@@ -1,0 +1,94 @@
+## E0014
+Comparison operators were chained. `a < b < c` is rejected to avoid C's `(a < b) < c` pitfall.
+
+Wrong:
+    if 0 < x < 10 { ... }
+Right:
+    if 0 < x && x < 10 { ... }
+
+## E1001
+The path in a `use` declaration was not found. Modules follow the file layout
+(src/net/http.tsr is `package.net.http`); the standard library starts with `std.`.
+
+## E1005
+Modules import each other in a cycle. Module dependencies must form a tree so modules can be
+compiled in parallel (L-S-03). Move the shared items into a separate module.
+
+## E2001
+The expected and actual types differ. Tsurugi performs no implicit conversions, not even numeric widening.
+
+Wrong:
+    let b: i64 = a      // a: i32
+Right:
+    let b: i64 = a as i64
+
+## E2006
+A returned `Result` was discarded. This is a compile error so errors are not silently ignored (L-E-02).
+Use `?`, handle it with `match`, or discard explicitly with `let _ = f()`.
+
+## E2007
+A `match` does not cover every value. The message shows an example of a missing value;
+add an arm for it or use `_ => ...`.
+
+## E2020
+A type does not implement a required trait. For your own types, `@derive(...)` can implement
+Debug, Clone, Copy, Eq, Ord, Default and Hash automatically.
+
+## E3001
+A moved value was used. Types that are not `Copy` (String, Vec, ...) move on assignment and
+argument passing. Use `.clone()` to copy, or borrow with `&`.
+
+## E3002
+A value was borrowed mutably while a shared borrow is still in use. Only one `&mut` may exist at a
+time and no other references may coexist with it. Borrows last until their last use.
+
+Wrong:
+    let first = &v[0]
+    v.push(10)
+    println("{}", first)
+Right:
+    let first = v[0]
+    v.push(10)
+
+## E3003
+A borrowed value is dropped while a reference to it is still used. A reference cannot outlive its referent.
+
+## E3004
+A reference to a local variable is returned. Locals are freed when the function returns; return an owned value instead.
+
+## E3005
+A variable that may be uninitialized was read (L-M-05).
+
+## E3007
+The lifetime of a returned reference cannot be determined. Public functions must annotate it:
+    pub fn longest['a](x: &'a str, y: &'a str) -> &'a str
+Private functions are inferred from their bodies.
+
+## E3010
+An immutable variable was assigned twice. Declare it with `let mut` (L-T-05).
+
+## E3012
+Data behind a shared reference `&T` was modified. Take `&mut T` instead.
+
+## E3013
+A value was moved out of a reference. Clone it or keep using the reference.
+
+## E3017
+The same value was borrowed mutably twice at the same time.
+
+## E3020
+A function returns data with a shorter lifetime than its signature promises. Fix the lifetime annotations.
+
+## E4001
+A `comptime` block used a run-time local variable.
+
+## E4002
+A `comptime` block attempted I/O. Compile-time evaluation is sandboxed for supply-chain safety and reproducible builds.
+
+## E4004
+Compile-time evaluation failed (panic, out-of-bounds access, or the step/memory/depth limit).
+Limits can be raised in Tsurugi.toml under `[comptime]` (max_steps / max_memory / max_depth).
+
+## E5001
+An unsafe function (including foreign functions) was called outside an `unsafe` block.
+Check its documented `# Safety` conditions and wrap the call in `unsafe { ... }`.

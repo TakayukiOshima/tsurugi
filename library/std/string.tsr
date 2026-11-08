@@ -11,6 +11,7 @@ impl String {
     pub fn len(&self) -> usize { self.vec.len() }
     pub fn is_empty(&self) -> bool { self.vec.len() == 0 }
     pub fn as_str(&self) -> &str {
+        // SAFETY: String は常に有効な UTF-8 を保持する（push_str / push だけが内容を変更する）
         unsafe { std.intrinsics.str_from_utf8_unchecked(self.vec.as_slice()) }
     }
     pub fn as_bytes(&self) -> &[]u8 { self.vec.as_slice() }

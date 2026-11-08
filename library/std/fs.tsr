@@ -13,6 +13,7 @@ impl std.fmt.Display for IoError {
 }
 
 pub fn read_to_string(path: &str) -> Result[String, IoError] {
+    // SAFETY: ランタイムは成功時に malloc した len バイトの領域を返す。UTF-8 であることを前提とし、読み終えたら free する
     unsafe {
         let mut len = 0usize
         let p = std.sys.tsr_read_file(path.as_ptr(), path.len(), &mut len as *mut usize)
@@ -25,6 +26,7 @@ pub fn read_to_string(path: &str) -> Result[String, IoError] {
 }
 
 pub fn write(path: &str, data: &str) -> Result[(), IoError] {
+    // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_write_file(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
     Ok(())

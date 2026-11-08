@@ -3,13 +3,22 @@
 impl[T] *const T {
     pub fn add(self, n: usize) -> *const T { std.intrinsics.ptr_offset(self, n) }
     pub fn is_null(self) -> bool { (self as usize) == 0 }
+    // SAFETY: read の呼出し側が、self が初期化済みの T を指すことを保証する（# Safety）
+    /// # Safety
+    /// self は初期化済みの T を指す、整列した有効なポインタであること。
     pub unsafe fn read(self) -> T { std.intrinsics.ptr_read(self) }
 }
 
 impl[T] *mut T {
     pub fn add(self, n: usize) -> *mut T { std.intrinsics.ptr_offset_mut(self, n) }
     pub fn is_null(self) -> bool { (self as usize) == 0 }
+    // SAFETY: read の呼出し側が、self が初期化済みの T を指すことを保証する（# Safety）
+    /// # Safety
+    /// self は初期化済みの T を指す、整列した有効なポインタであること。
     pub unsafe fn read(self) -> T { std.intrinsics.ptr_read(self as *const T) }
+    // SAFETY: write の呼出し側が、self が T を書き込める有効な領域を指すことを保証する（# Safety）
+    /// # Safety
+    /// self は T を書き込める整列した有効な領域を指すこと。元の値は解放されない。
     pub unsafe fn write(self, v: T) { std.intrinsics.ptr_write(self, v) }
 }
 

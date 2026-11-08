@@ -108,6 +108,7 @@ impl[T] std.ops.Index[std.ops.Range[usize]] for []T {
         if r.start > r.end || r.end > self.len() {
             panic("slice index {}..{} out of range for slice of length {}", r.start, r.end, self.len())
         }
+        // SAFETY: r.start <= r.end <= len を検査済みのため、部分スライスは元のスライスの範囲内にある
         unsafe { std.intrinsics.slice_from_raw_parts(self.as_ptr().add(r.start), r.end - r.start) }
     }
 }
@@ -116,6 +117,7 @@ impl[T] std.ops.IndexMut[std.ops.Range[usize]] for []T {
         if r.start > r.end || r.end > self.len() {
             panic("slice index {}..{} out of range for slice of length {}", r.start, r.end, self.len())
         }
+        // SAFETY: r.start <= r.end <= len を検査済みで、&mut self により一意にアクセスできる
         unsafe { std.intrinsics.slice_from_raw_parts_mut(std.intrinsics.slice_ptr_mut(self).add(r.start), r.end - r.start) }
     }
 }

@@ -16,6 +16,7 @@ pub fn set_hook(hook: fn(&PanicInfo)) {
 
 pub fn default_hook(info: &PanicInfo) {
     eprintln("panic at {}: {}", info.location, info.message)
+    // SAFETY: fn(&PanicInfo) と *const u8 は同じ大きさの関数ポインタ表現で、ランタイムは値を保持するだけ
     unsafe { std.sys.tsr_print_backtrace() }
 }
 

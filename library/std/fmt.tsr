@@ -176,6 +176,7 @@ pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
         x = x / 10
     }
     let s: &[]u8 = &buf
+    // SAFETY: buf[i..20] には ASCII の数字だけを書き込んだため有効な UTF-8 である
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..20]) })
 }
 
@@ -199,6 +200,7 @@ pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
         x = x / 10
     }
     let s: &[]u8 = &buf
+    // SAFETY: buf[i..40] には ASCII の数字だけを書き込んだため有効な UTF-8 である
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..40]) })
 }
 
@@ -222,14 +224,17 @@ pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result {
         x = x / 16
     }
     let s: &[]u8 = &buf
+    // SAFETY: buf[i..16] には ASCII の16進数字だけを書き込んだため有効な UTF-8 である
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..16]) })
 }
 
 pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result {
     let mut buf = [0u8; 64]
     let s: &mut []u8 = &mut buf
+    // SAFETY: buf は 64 バイトあり、tsr_fmt_f64 は最大 32 バイトしか書き込まない
     let n = unsafe { std.sys.tsr_fmt_f64(v, std.intrinsics.slice_ptr_mut(s)) }
     let s2: &[]u8 = &buf
+    // SAFETY: tsr_fmt_f64 は ASCII の文字だけを n バイト書き込む
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s2[0..n]) })
 }
 

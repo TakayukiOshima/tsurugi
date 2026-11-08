@@ -59,9 +59,11 @@ impl[T] Vec[T] {
     }
 
     pub fn as_slice(&self) -> &[]T {
+        // SAFETY: ptr は cap 個分の領域を指し、0..len は初期化済み
         unsafe { std.intrinsics.slice_from_raw_parts(self.ptr as *const T, self.len) }
     }
     pub fn as_mut_slice(&mut self) -> &mut []T {
+        // SAFETY: ptr は cap 個分の領域を指し、0..len は初期化済み。&mut self により一意にアクセスできる
         unsafe { std.intrinsics.slice_from_raw_parts_mut(self.ptr, self.len) }
     }
 
@@ -223,6 +225,7 @@ impl[T] std.iter.Iterator for IntoIter[T] {
         if self.pos >= self.len { return None }
         let i = self.pos
         self.pos += 1
+        // SAFETY: 0..len の要素は初期化済みで、IntoIter に所有権を移した後も ptr は cap 分の領域を指す
         unsafe { Some(std.intrinsics.ptr_read(self.ptr.add(i) as *const T)) }
     }
 }

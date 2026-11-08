@@ -6,6 +6,7 @@ pub struct Instant {
 }
 
 impl Instant {
+    // SAFETY: tsr_clock_ns は CLOCK_MONOTONIC を読むだけで、メモリに作用しない
     pub fn now() -> Instant { Instant { ns: unsafe { std.sys.tsr_clock_ns() } } }
     pub fn elapsed_ns(&self) -> u64 { Instant.now().ns - self.ns }
     pub fn elapsed_ms(&self) -> u64 { self.elapsed_ns() / 1000000 }

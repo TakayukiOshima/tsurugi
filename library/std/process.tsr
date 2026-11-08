@@ -1,9 +1,11 @@
 //! プロセス
 
 pub fn exit(code: i32) -> ! {
+    // SAFETY: tsr_exit は C の exit を呼ぶだけで、Tsurugi 側の不変条件に影響しない
     unsafe { std.sys.tsr_exit(code) }
 }
 pub fn abort() -> ! {
+    // SAFETY: tsr_abort は C の abort を呼ぶだけで、戻らない
     unsafe { std.sys.tsr_abort() }
 }
 

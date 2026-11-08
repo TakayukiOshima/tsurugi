@@ -41,6 +41,7 @@ impl str {
         if !is_char_boundary(b, start) || !is_char_boundary(b, end) {
             panic("byte index {}..{} is not a char boundary", start, end)
         }
+        // SAFETY: start と end が文字の境界であることを検査済みのため、部分列も有効な UTF-8 である
         unsafe { std.intrinsics.str_from_utf8_unchecked(&b[start..end]) }
     }
 
@@ -141,6 +142,7 @@ impl['a] std.iter.Iterator for Chars['a] {
             k += 1
         }
         self.i += n
+        // SAFETY: Chars は UTF-8 として正しく復号した値だけを作るため、有効な Unicode スカラー値である
         Some(unsafe { std.intrinsics.transmute[u32, char](c) })
     }
 }

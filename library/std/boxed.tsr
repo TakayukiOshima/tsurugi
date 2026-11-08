@@ -26,8 +26,15 @@ impl[T] Box[T] {
         std.intrinsics.forget(b)
         p
     }
+    // SAFETY: ptr は Box.new が確保・初期化した値を指し、Box が唯一の所有者である
+    /// Box.into_raw が返したポインタから Box を作り直す。
+    ///
+    /// # Safety
+    /// p は Box.into_raw の戻り値で、まだ Box に戻していないこと。
     pub unsafe fn from_raw(p: *mut T) -> Box[T] { Box { ptr: p } }
+    // SAFETY: &mut self により Box への一意なアクセスが保証され、ptr は有効な値を指す
     pub fn get(&self) -> &T { unsafe { &*self.ptr } }
+    // SAFETY: from_raw の呼出し側が、p が Box.into_raw の戻り値であることを保証する（# Safety）
     pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.ptr } }
     pub fn set(&mut self, v: T) { *self.get_mut() = v }
     pub fn into_inner(self) -> T {

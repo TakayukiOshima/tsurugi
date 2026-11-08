@@ -13,12 +13,15 @@ impl[T] Rc[T] {
     pub fn new(v: T) -> Rc[T] {
         Rc { ptr: Box.into_raw(Box.new(RcBox { strong: 1, value: v })) }
     }
+    // SAFETY: ptr は Rc.new が確保した RcBox を指し、強参照がある間は解放されない
     pub fn strong_count(this: &Rc[T]) -> usize { unsafe { (*this.ptr).strong } }
+    // SAFETY: ptr は強参照がある間は有効な RcBox を指す
     pub fn get(&self) -> &T { unsafe { &(*self.ptr).value } }
 }
 
 impl[T] std.clone.Clone for Rc[T] {
     fn clone(&self) -> Rc[T] {
+        // SAFETY: 単一スレッド用（Send でない）のため、参照数の更新は他と競合しない
         unsafe { (*self.ptr).strong += 1 }
         Rc { ptr: self.ptr }
     }
