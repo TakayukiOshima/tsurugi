@@ -1,0 +1,70 @@
+@derive(Debug, Clone, Eq)
+enum Shape {
+    Circle(f64)
+    Rect { w: f64, h: f64 }
+    Empty
+}
+
+fn area(s: &Shape) -> f64 {
+    match s {
+        Shape.Circle(r) => 3.14159 * r * r
+        Shape.Rect { w, h } => w * h
+        Shape.Empty => 0.0
+    }
+}
+
+struct Stack[T] {
+    items: Vec[T]
+}
+
+impl[T: Debug] Stack[T] {
+    fn new() -> Stack[T] { Stack { items: Vec.new() } }
+    fn push(&mut self, x: T) { self.items.push(x) }
+    fn pop(&mut self) -> Option[T] { self.items.pop() }
+    fn len(&self) -> usize { self.items.len() }
+}
+
+fn fib(n: u64) -> u64 {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+
+fn sum_to(n: i64) -> i64 {
+    let mut s = 0
+    for i in 0..n {
+        s += i
+    }
+    s
+}
+
+fn main() {
+    let shapes = [Shape.Circle(1.0), Shape.Rect { w: 2.0, h: 3.0 }, Shape.Empty]
+    for s in shapes.iter() {
+        println("{:?} area={}", s, area(s))
+    }
+    let mut st = Stack[String].new()
+    st.push(String.from("a"))
+    st.push(String.from("b"))
+    println("len={}", st.len())
+    match st.pop() {
+        Some(x) => println("popped {}", x)
+        None => println("empty")
+    }
+    println("fib(20)={}", fib(20))
+    println("sum={}", sum_to(100))
+    let v = Vec.from_slice(&[3, 1, 2])
+    let mut v2 = v.clone()
+    v2.sort()
+    println("{:?} {:?}", v, v2)
+    let words = "hello world tsurugi"
+    for w in words.split(" ") {
+        print("[{}]", w)
+    }
+    println("")
+    let n: i32 = "42".parse[i32]().unwrap()
+    println("parsed {}", n + 1)
+    let x = i32.MAX
+    println("max {}", x)
+    let o: Option[&str] = None
+    println("{:?} {}", o, o.is_none())
+}

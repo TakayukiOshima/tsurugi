@@ -1,0 +1,32 @@
+@derive(Debug, Eq)
+enum ParseError {
+    Empty
+    OutOfRange(u32)
+    Invalid
+}
+
+impl From[std.str.ParseIntError] for ParseError {
+    fn from(e: std.str.ParseIntError) -> ParseError { ParseError.Invalid }
+}
+
+pub fn parse_port(s: &str) -> Result[u16, ParseError] {
+    if s.is_empty() { return Err(ParseError.Empty) }
+    let n = s.parse[u32]()?
+    if n > 65535 { return Err(ParseError.OutOfRange(n)) }
+    Ok(n as u16)
+}
+
+fn first_even(v: &[]i32) -> Option[i32] {
+    let x = v.first()?
+    if *x % 2 == 0 { Some(*x) } else { None }
+}
+
+fn main() {
+    println("{:?}", parse_port("8080"))
+    println("{:?}", parse_port(""))
+    println("{:?}", parse_port("70000"))
+    println("{:?}", parse_port("12ab"))
+    println("{:?} {:?} {:?}", first_even(&[4, 1]), first_even(&[3]), first_even(&[]))
+    let r: Result[i32, String] = Err(String.from("boom"))
+    println("{} {}", r.is_err(), r.unwrap_or(7))
+}

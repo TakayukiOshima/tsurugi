@@ -1,0 +1,144 @@
+# Tsurugi（剣）
+
+C/C++ 並みの実行速度と、ガベージコレクタなしでのメモリ安全性を両立するプログラミング言語 Tsurugi の参照実装です。
+要件定義書・基本設計書・詳細設計書（2026-11-07 版）に基づき、ロードマップの **フェーズ1（プロトタイプ）** の範囲を中心に、フェーズ2〜3 の一部（core/alloc、C FFI、LSP・フォーマッタ、高速バックエンド、パッケージ管理）まで実装しています。
+
+```tsurugi
+use std.fmt
+
+@derive(Eq, Debug)
+enum ParseError {
+    Empty
+    OutOfRange(u32)
+    Invalid
+}
+
+impl From[std.str.ParseIntError] for ParseError {
+    fn from(e: std.str.ParseIntError) -> ParseError { ParseError.Invalid }
+}
+
+pub fn parse_port(s: &str) -> Result[u16, ParseError] {
+    if s.is_empty() { return Err(ParseError.Empty) }
+    let n = s.parse[u32]()?
+    if n > 65535 { return Err(ParseError.OutOfRange(n)) }
+    Ok(n as u16)
+}
+
+@test
+fn rejects_large_port() {
+    assert(parse_port("70000") == Err(ParseError.OutOfRange(70000)))
+}
+```
+
+## ビルドと使い方
+
+必要なもの：Rust 1.80 以降、clang（LLVM 16 以降、リンカとしても使用）。
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/tsr new hello && cd hello && ../target/release/tsr run
+```
+
+| コマンド | 内容 |
+|---|---|
+| `tsr new <名前> [--lib]` / `tsr init` | プロジェクト雛形の作成 |
+| `tsr build [--release]` / `tsr run` | ビルド・実行。既定（デバッグ）は Cranelift、`--release` は LLVM -O2 |
+| `tsr run --interp` | MIR インタプリタで実行し、未定義動作（範囲外・解放後使用・未初期化読み出し・二重解放）を検出 |
+| `tsr check [--json]` | 型検査・借用検査のみ |
+| `tsr test [filter]` / `tsr bench` | `@test` / `@bench` 関数を1件ずつ別プロセスで実行（パニックは abort のため） |
+| `tsr fmt [--check]` | 公式スタイルで整形（コメントを保持） |
+| `tsr lint` | 未使用変数・不要な mut・`# Safety` 節の欠落 |
+| `tsr doc` | 公開項目のドキュメントを `target/doc/*.md` に出力 |
+| `tsr audit` | unsafe の使用箇所と SAFETY コメントの有無、依存パッケージの検証状態 |
+| `tsr bindgen <header.h>` | C ヘッダから extern 宣言を生成 |
+| `tsr add` / `update` / `login` / `publish` / `yank` | 依存管理・署名付きレジストリ |
+| `tsr explain E3002` | エラーコードの詳しい説明 |
+| `tsr lsp` | 言語サーバー（診断・型表示・定義ジャンプ・整形） |
+
+単一ファイルも直接扱えます：`tsr run examples/basics.tsr`。エラーメッセージは `TSR_LANG=ja` / `en` で切り替わります。
+
+```
+error[E3002]: `v` は共有借用されているため、可変借用できません
+ --> r1.tsr:5:5
+  |
+4 |     let first = &v[0]
+  |                  ---- ここで共有借用されています
+5 |     v.push(10)
+  |     ^^^^^^^^^^ 可変借用が発生しています
+  |
+  = 注記: 値をコピーして取り出す（例 `let first = v[0]`）か、共有借用を使い終えてから変更してください
+```
+
+## 構成
+
+```
+crates/
+  tsr_diag      診断（構造化データ、Fluent 形式の日英カタログ、端末・JSON 出力）
+  tsr_syntax    字句解析（改行規則）・再帰下降＋Pratt パーサー
+  tsr_compiler  名前解決 → HIR → 型推論・トレイト解決・網羅性検査 → MIR → 借用検査（NLL）
+                → drop 展開 → 単相化 → LLVM IR / Cranelift、MIR インタプリタ（comptime・UB 検出）
+  tsr_fmt       フォーマッタ
+  tsr_driver    tsr コマンド、マニフェスト・ロックファイル、レジストリ、LSP
+library/std     標準ライブラリ（Tsurugi で記述、約3,700行）
+runtime/        C ランタイム（OS とのやり取りのみ）
+locales/        日英メッセージカタログ・エラー説明
+tests/          適合テスト・借用検査の反例集・UI スナップショット・差分テスト
+bench/          C との比較ベンチマーク
+docs/spec.md    言語仕様 v0.1
+```
+
+コンパイラ本体は約23,500行（Rust）。
+
+## テスト
+
+```bash
+cargo test --release
+```
+
+| スイート | 内容 |
+|---|---|
+| `tests/conformance` | 言語仕様の条項ごとの適合テスト（`// expect: ok` / `// expect: error E3002`） |
+| `tests/borrowck-reject` | 拒否されるべきプログラム 18 件。1件でも通れば失敗 |
+| `tests/ui` | 診断メッセージの日英スナップショット（更新は `TSR_BLESS=1`） |
+| `tests/run` | 同じプログラムを **Cranelift・LLVM・MIR インタプリタ** で実行し出力を照合する差分テスト |
+| tsr_diag | 日本語訳の欠落・未定義のメッセージ ID の検出 |
+
+## 計測結果（Linux x86_64、4コア）
+
+| 要件 | 目標 | 結果 |
+|---|---|---|
+| N-P-01 実行速度（C clang -O2 比） | 平均1.10倍以内 | `python3 bench/run.py`：nbody 1.08〜1.12、sieve 1.30〜1.36、hashing 1.17〜1.38、fib 1.8〜2.0（幾何平均 約1.36〜1.39）。**未達** |
+| N-P-02 検査のオーバーヘッド | 5%以内 | 幾何平均 1〜15%（計測のばらつきが大きい。fib 以外は 5% 以内） |
+| N-P-03 メモリ使用量 | C 比1.10倍以内 | 1.00 |
+| N-P-04 起動時間 | 1ms 以内 | 0.78ms（プロセス起動込み） |
+| N-P-05 フルビルド | 10万行を10秒以内 | 10.4万行の生成コードで `check` 2.3秒、デバッグビルド 2.4秒（単一スレッド） |
+| N-P-07 バイナリサイズ | 静的リンク 300KB 以内 | 動的リンク 15KB、glibc 静的リンク 760KB。**未達**（musl 未対応） |
+
+## 要件の実装状況
+
+| 区分 | 状態 |
+|---|---|
+| 型システム L-T-01〜07 | 実装済み（静的型・推論、null なし、ADT と網羅性検査、単相化ジェネリクスとトレイト・関連型、不変既定、暗黙変換なし、comptime と `type_info`）。L-T-08 は 1.0 以降 |
+| メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`）。`Arc` と L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
+| 並行性 L-C-01〜05 | **未実装**（スレッド・Send/Share・構造化並行性・async。ロードマップではフェーズ3） |
+| エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor は未実装 |
+| 構文・モジュール L-S-01〜06 | 実装済み（文脈自由・改行規則、ファイル＝モジュール、循環インポート禁止、C FFI 双方向・bindgen、マクロなし、edition 欄）。FFI の構造体の値渡しは未対応 |
+| ツール T-01〜10 | T-01〜06・08・09 は実装済み（LLVM＋Cranelift、統合コマンド、署名・ロックファイル付きパッケージ管理、LSP、フォーマッタ、テスト）。T-07 は LLVM デバッグビルドで `-g` のみ（Tsurugi の変数の DWARF は未出力）。T-10 は MIR インタプリタの UB 検出のみ。プロパティベーステスト・ドキュメント内テストは未実装 |
+| 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 48 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |
+| 品質 N-Q-01〜05 | Linux x86_64 のみ対応。日英の診断と欠落検出、仕様書（docs/spec.md）を用意 |
+
+### 設計書からの主な差異（v0.1 での判断）
+- 構文木はロスレス CST ではなく AST。フォーマッタはトークン列（コメント含む）から整形する。
+- クエリベースの増分コンパイル（salsa）は未導入。モジュール単位の並列コンパイルも未実装（現状でも N-P-05 の目標内）。
+- `@derive` はコンパイラが Tsurugi ソースを生成して通常の検査に通す方式。
+- `as` は Rust と同じ意味（設計書のサンプル `n as u16` と両立させるため）。
+- クロージャは捕捉なしのみ（関数ポインタとして扱う）。`dyn Trait` は vtable 未実装。
+- HashMap は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。
+- レジストリはローカルのディレクトリ（`TSR_REGISTRY`）。秘密鍵は OS の鍵ストアではなく `~/.tsurugi/credentials`。
+- comptime では標準ライブラリ内の監査済み unsafe を実行可能とした（利用者コードの unsafe は不可）。
+
+## ライセンス
+MIT

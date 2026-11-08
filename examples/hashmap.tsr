@@ -1,0 +1,25 @@
+@derive(Hash, Eq, Debug, Clone)
+struct Key { a: i32, b: String }
+
+fn main() {
+    let mut m = HashMap[String, i32].new()
+    let words = "the quick brown fox jumps over the lazy dog the end"
+    for w in words.split(" ") {
+        let k = String.from(w)
+        match m.get_mut(&k) {
+            Some(c) => *c += 1
+            None => { let _ = m.insert(k, 1) }
+        }
+    }
+    println("the={:?} fox={:?} cat={:?} len={}", m.get(&String.from("the")), m.get(&String.from("fox")), m.get(&String.from("cat")), m.len())
+    let _ = m.remove(&String.from("the"))
+    println("after remove: {}", m.len())
+    let mut m2 = HashMap[Key, u64].new()
+    let mut i = 0
+    while i < 1000 {
+        let _ = m2.insert(Key { a: i, b: format("k{}", i) }, i as u64 * 2)
+        i += 1
+    }
+    println("{:?} {}", m2.get(&Key { a: 500, b: String.from("k500") }), m2.len())
+    println("siphash(\"abc\") = {}", std.hash.hash_of(&"abc"))
+}
