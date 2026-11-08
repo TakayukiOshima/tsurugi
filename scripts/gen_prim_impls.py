@@ -47,7 +47,7 @@ impl std.default.Default for {t} {{
     fn default() -> {t} {{ 0 }}
 }}
 impl std.hash.Hash for {t} {{
-    fn hash(&self, h: &mut std.hash.Hasher) {{ h.write_u64(*self as u64){" ; h.write_u64((*self >> 64) as u64)" if t in ("i128","u128") else ""} }}
+    fn hash(&self, h: &mut std.hash.Hasher) {{ h.write_u64(*self as u64){"; h.write_u64((*self >> 64) as u64)" if t in ("i128","u128") else ""} }}
 }}
 impl std.iter.Iterator for std.ops.Range[{t}] {{
     type Item = {t}

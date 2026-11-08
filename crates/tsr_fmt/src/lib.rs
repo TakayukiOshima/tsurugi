@@ -65,6 +65,12 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
     let mut blank = 0;
     let mut stack: Vec<(K, bool)> = vec![];
     let mut prev_line_cont = false;
+    let mut bracket_kinds: Vec<u8> = vec![];
+    let mut last_bracket_impl = false;
+    let mut last_bracket_type_prefix = false;
+    let mut use_group = false;
+    let mut in_closure = false;
+    let mut closure_open_just = false;
     for line in &lines {
         if line.is_empty() {
             blank += 1;
@@ -85,7 +91,9 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
         }
         let open_at_line: i32 = stack.iter().filter(|(_, nl)| *nl).count() as i32;
         let _ = depth;
-        let mut indent = (open_at_line - lead_close.min(open_at_line)).max(0);
+        // 行頭の閉じ括弧のうち、行末で開いた括弧に対応するものだけ字下げを戻す
+        let closing_nl = stack.iter().rev().take(lead_close as usize).filter(|(_, nl)| *nl).count() as i32;
+        let mut indent = (open_at_line - closing_nl).max(0);
         // 行頭の . ? による継続行
         if matches!(line[0].kind, K::Dot | K::Question) || prev_line_cont {
             indent += 1;
@@ -97,9 +105,42 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
             let k = t.kind;
             let tx = text(t);
             if let Some(p) = prev {
-                if needs_space(p, k, prev_prev) {
+                // 型の []T・[N]T：要素型の前に空白を入れない
+                let type_prefix_close = p == K::RBracket && last_bracket_type_prefix;
+                let in_use_group = (p == K::LBrace && use_group) || (k == K::RBrace && use_group);
+                // クロージャの引数リスト |x: T| の内側には空白を入れない
+                let closure_inner = (p == K::Pipe && closure_open_just) || (k == K::Pipe && in_closure);
+                if type_prefix_close && matches!(k, K::Ident | K::KwSelfType | K::Amp | K::Star | K::LBracket | K::LParen | K::KwFn) {
+                } else if in_use_group || closure_inner {
+                } else if p == K::RBracket && last_bracket_impl {
+                    s.push(' ');
+                } else if needs_space(p, k, prev_prev) {
                     s.push(' ');
                 }
+            }
+            closure_open_just = false;
+            if k == K::Pipe {
+                if in_closure {
+                    in_closure = false;
+                } else if !prev.map(is_operand_end).unwrap_or(false) {
+                    in_closure = true;
+                    closure_open_just = true;
+                }
+            }
+            if k == K::LBrace && prev == Some(K::Dot) {
+                use_group = true;
+            } else if k == K::RBrace && use_group {
+                use_group = false;
+            }
+            if k == K::LBracket {
+                let next_close = line.get(i + 1).map(|x| x.kind == K::RBracket).unwrap_or(false);
+                let after_operand = prev.map(|p| is_operand_end(p) && p != K::Lifetime).unwrap_or(false);
+                bracket_kinds.push(if prev == Some(K::KwImpl) { 2 } else if next_close || !after_operand { 1 } else { 0 });
+            }
+            if k == K::RBracket {
+                let kind = bracket_kinds.pop().unwrap_or(0);
+                last_bracket_type_prefix = kind == 1;
+                last_bracket_impl = kind == 2;
             }
             if k == K::BlockComment && tx.contains('\n') {
                 s.push_str(tx);
@@ -146,12 +187,29 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
     if p.is_trivia() || k.is_trivia() {
         return !(k == LineComment && false);
     }
+    if p == Dot && k == LBrace {
+        return false;
+    }
+    if k == LBrace {
+        return true;
+    }
+    if p == Amp && k == Lifetime {
+        return false;
+    }
+    if p == Lifetime && k == LBracket {
+        return true;
+    }
+    if p == Star && matches!(k, KwMut | KwConst) {
+        return false;
+    }
     // 単項演算子の後には空白を入れない
     let unary_prev = matches!(p, Minus | Bang | Star | Amp | AndAnd) && !pp.map(is_operand_end).unwrap_or(false);
     if unary_prev {
         return false;
     }
     match (p, k) {
+        (KwFn, LParen) => false,
+        (a, Amp | Star | Minus | Bang | AndAnd) if is_keyword(a) => true,
         (_, Comma) | (_, Semi) => false,
         (Comma, _) | (Semi, _) => !matches!(k, RParen | RBracket),
         (_, Dot) | (Dot, _) => false,
@@ -193,5 +251,7 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.contains("let x = 1 + 2 // c"));
         assert!(a.contains("    if x > 2 { println(\"a\") }"));
+        let t = format_source("fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n", &Config::default()).unwrap();
+        assert_eq!(t, "fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n");
     }
 }

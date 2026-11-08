@@ -97,7 +97,7 @@ pub fn doc(f: &Flags) -> ExitCode {
         if matches!(def.kind, DefKind::Mod | DefKind::Impl | DefKind::Variant | DefKind::AssocTy) {
             continue;
         }
-        if def.name.starts_with('_') {
+        if def.name.starts_with('_') || (!def.span.is_dummy() && tcx.sm.file(def.span.file).path.starts_with("<derive")) {
             continue;
         }
         let module = tcx.mods[&def.module].path.join(".");

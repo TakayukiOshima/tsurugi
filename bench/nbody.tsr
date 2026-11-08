@@ -1,0 +1,69 @@
+// 浮動小数点の数値計算（簡略化した N 体シミュレーション）
+@derive(Clone, Copy)
+struct Body { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, m: f64 }
+
+fn energy(b: &[]Body) -> f64 {
+    let mut e = 0.0
+    let mut i = 0usize
+    while i < b.len() {
+        e += 0.5 * b[i].m * (b[i].vx * b[i].vx + b[i].vy * b[i].vy + b[i].vz * b[i].vz)
+        let mut j = i + 1
+        while j < b.len() {
+            let dx = b[i].x - b[j].x
+            let dy = b[i].y - b[j].y
+            let dz = b[i].z - b[j].z
+            e -= b[i].m * b[j].m / (dx * dx + dy * dy + dz * dz).sqrt()
+            j += 1
+        }
+        i += 1
+    }
+    e
+}
+
+fn advance(b: &mut []Body, dt: f64) {
+    let n = b.len()
+    let mut i = 0usize
+    while i < n {
+        let mut j = i + 1
+        while j < n {
+            let dx = b[i].x - b[j].x
+            let dy = b[i].y - b[j].y
+            let dz = b[i].z - b[j].z
+            let d2 = dx * dx + dy * dy + dz * dz
+            let mag = dt / (d2 * d2.sqrt())
+            let mj = b[j].m
+            let mi = b[i].m
+            b[i].vx -= dx * mj * mag
+            b[i].vy -= dy * mj * mag
+            b[i].vz -= dz * mj * mag
+            b[j].vx += dx * mi * mag
+            b[j].vy += dy * mi * mag
+            b[j].vz += dz * mi * mag
+            j += 1
+        }
+        i += 1
+    }
+    let mut k = 0usize
+    while k < n {
+        b[k].x += dt * b[k].vx
+        b[k].y += dt * b[k].vy
+        b[k].z += dt * b[k].vz
+        k += 1
+    }
+}
+
+fn main() {
+    let mut bodies = [
+        Body { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, m: 39.47 },
+        Body { x: 4.84, y: -1.16, z: -0.10, vx: 0.60, vy: 2.81, vz: -0.02, m: 0.037 },
+        Body { x: 8.34, y: 4.12, z: -0.40, vx: -1.01, vy: 1.82, vz: 0.008, m: 0.011 },
+        Body { x: 12.89, y: -15.11, z: -0.22, vx: 1.08, vy: 0.86, vz: -0.01, m: 0.0017 },
+        Body { x: 15.37, y: -25.91, z: 0.17, vx: 0.97, vy: 0.59, vz: -0.03, m: 0.002 }
+    ]
+    let mut i = 0
+    while i < 5000000 {
+        advance(&mut bodies, 0.01)
+        i += 1
+    }
+    println("{}", energy(&bodies))
+}

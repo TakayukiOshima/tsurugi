@@ -1,0 +1,22 @@
+// ハッシュ表への挿入・検索と文字列の組み立て
+fn main() {
+    let mut m = HashMap[u64, u64].new()
+    let mut i = 0u64
+    while i < 1000000 {
+        let _ = m.insert(i * 2654435761 % 1000003, i)
+        i += 1
+    }
+    let mut hits = 0u64
+    let mut k = 0u64
+    while k < 2000000 {
+        if m.contains_key(&k) { hits += 1 }
+        k += 1
+    }
+    let mut s = String.new()
+    let mut j = 0
+    while j < 200000 {
+        s.push_str("ab")
+        j += 1
+    }
+    println("{} {} {}", m.len(), hits, s.len())
+}

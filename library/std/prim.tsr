@@ -449,7 +449,7 @@ impl std.default.Default for i128 {
     fn default() -> i128 { 0 }
 }
 impl std.hash.Hash for i128 {
-    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) ; h.write_u64((*self >> 64) as u64) }
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64); h.write_u64((*self >> 64) as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[i128] {
     type Item = i128
@@ -1081,7 +1081,7 @@ impl std.default.Default for u128 {
     fn default() -> u128 { 0 }
 }
 impl std.hash.Hash for u128 {
-    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) ; h.write_u64((*self >> 64) as u64) }
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64); h.write_u64((*self >> 64) as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[u128] {
     type Item = u128

@@ -124,7 +124,7 @@ fn publish(a: &Analysis, uris: &[String]) {
         let msg = catalog().format(current_lang(), &d.msg, &d.args);
         let mut full = msg;
         for f in &d.fixes {
-            full.push_str(&format!("\n修正案: {}", catalog().format(current_lang(), &f.msg, &d.args)));
+            full.push_str(&format!("\n{}: {}", catalog().format(current_lang(), "diag-fix", &d.args), catalog().format(current_lang(), &f.msg, &d.args)));
         }
         let sev = match d.level {
             Level::Error => 1,
