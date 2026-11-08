@@ -1,0 +1,15 @@
+//! プロセス
+
+pub fn exit(code: i32) -> ! {
+    unsafe { std.sys.tsr_exit(code) }
+}
+pub fn abort() -> ! {
+    unsafe { std.sys.tsr_abort() }
+}
+
+/// main が Err を返したときの報告（終了コード 1）
+@lang("report_main_error")
+pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32 {
+    eprintln("Error: {:?}", e)
+    1
+}

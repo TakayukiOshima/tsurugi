@@ -1,0 +1,19 @@
+//! 生ポインタ
+
+impl[T] *const T {
+    pub fn add(self, n: usize) -> *const T { std.intrinsics.ptr_offset(self, n) }
+    pub fn is_null(self) -> bool { (self as usize) == 0 }
+    pub unsafe fn read(self) -> T { std.intrinsics.ptr_read(self) }
+}
+
+impl[T] *mut T {
+    pub fn add(self, n: usize) -> *mut T { std.intrinsics.ptr_offset_mut(self, n) }
+    pub fn is_null(self) -> bool { (self as usize) == 0 }
+    pub unsafe fn read(self) -> T { std.intrinsics.ptr_read(self as *const T) }
+    pub unsafe fn write(self, v: T) { std.intrinsics.ptr_write(self, v) }
+}
+
+pub fn null[T]() -> *const T { 0usize as *const T }
+pub fn null_mut[T]() -> *mut T { 0usize as *mut T }
+/// 確保していない、整列済みのダミーポインタ（長さ0の Vec 用）
+pub fn dangling[T]() -> *mut T { std.intrinsics.align_of[T]() as *mut T }

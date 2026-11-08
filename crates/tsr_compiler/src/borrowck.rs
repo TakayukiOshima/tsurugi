@@ -1,0 +1,1969 @@
+//! 借用検査（詳細設計書 7章）。ライフタイムを MIR 上の点の集合として表す非字句的方式（NLL）。
+//!
+//! 1. 初期化・ムーブ検査（ムーブパスの前方データフロー）
+//! 2. 生存解析（後方データフロー）
+//! 3. 領域の制約生成と不動点による解決
+//! 4. 有効な借用（ローン）の計算と衝突検査
+//! 5. 普遍領域（引数のライフタイム）の検査と、非公開関数のシグネチャ推論（7.5）
+//! 6. drop の展開（6.3）
+
+use crate::ctx::*;
+use crate::mir::*;
+use crate::typeck::traits::ParamEnv;
+use crate::ty::*;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use tsr_diag::{Diagnostic, Span};
+
+// ================= bitset =================
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    pub fn new(n: usize) -> BitSet {
+        BitSet { words: vec![0; n.div_ceil(64)] }
+    }
+    pub fn full(n: usize) -> BitSet {
+        let mut b = BitSet::new(n);
+        for i in 0..n {
+            b.insert(i);
+        }
+        b
+    }
+    pub fn insert(&mut self, i: usize) -> bool {
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        let old = self.words[w] & b != 0;
+        self.words[w] |= b;
+        !old
+    }
+    pub fn remove(&mut self, i: usize) {
+        self.words[i / 64] &= !(1u64 << (i % 64));
+    }
+    pub fn contains(&self, i: usize) -> bool {
+        self.words.get(i / 64).map(|w| w & (1u64 << (i % 64)) != 0).unwrap_or(false)
+    }
+    pub fn union(&mut self, o: &BitSet) -> bool {
+        let mut changed = false;
+        for (a, b) in self.words.iter_mut().zip(o.words.iter()) {
+            let n = *a | *b;
+            if n != *a {
+                *a = n;
+                changed = true;
+            }
+        }
+        changed
+    }
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, w)| (0..64).filter(move |b| w & (1u64 << b) != 0).map(move |b| wi * 64 + b))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| *w == 0)
+    }
+}
+
+// ================= move paths =================
+
+#[derive(Clone, Debug)]
+struct MovePath {
+    local: Local,
+    fields: Vec<u32>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+}
+
+struct MoveData {
+    paths: Vec<MovePath>,
+    index: HashMap<(Local, Vec<u32>), usize>,
+    local_root: Vec<usize>,
+}
+
+impl MoveData {
+    fn new(body: &Body) -> MoveData {
+        let mut md = MoveData { paths: vec![], index: HashMap::new(), local_root: vec![] };
+        for l in 0..body.locals.len() {
+            let id = md.paths.len();
+            md.paths.push(MovePath { local: l as Local, fields: vec![], parent: None, children: vec![] });
+            md.index.insert((l as Local, vec![]), id);
+            md.local_root.push(id);
+        }
+        // 現れるすべてのフィールドパスを登録する
+        let mut places: Vec<Place> = vec![];
+        for b in &body.blocks {
+            for s in &b.stmts {
+                if let StmtKind::Assign(p, rv) = &s.kind {
+                    places.push(p.clone());
+                    visit_rvalue_places(rv, &mut |p| places.push(p.clone()));
+                }
+            }
+            if let Some(t) = &b.term {
+                visit_term_places(t, &mut |p| places.push(p.clone()));
+            }
+        }
+        for p in places {
+            md.path_of(&p, true);
+        }
+        md
+    }
+
+    /// 場所に対応するムーブパス。参照外し・添字の先は追跡しない（None）。
+    /// 列挙型のバリアントのフィールドは列挙型全体として扱う
+    fn path_of(&mut self, p: &Place, create: bool) -> Option<usize> {
+        let mut cur = self.local_root[p.local as usize];
+        let mut fields: Vec<u32> = vec![];
+        let mut downcast = false;
+        for pr in p.proj.iter() {
+            match pr {
+                Proj::Field(i, _) => {
+                    if downcast {
+                        return Some(cur);
+                    }
+                    fields.push(*i);
+                    let key = (p.local, fields.clone());
+                    cur = match self.index.get(&key) {
+                        Some(x) => *x,
+                        None => {
+                            if !create {
+                                return Some(cur);
+                            }
+                            let id = self.paths.len();
+                            self.paths.push(MovePath { local: p.local, fields: fields.clone(), parent: Some(cur), children: vec![] });
+                            self.paths[cur].children.push(id);
+                            self.index.insert(key, id);
+                            id
+                        }
+                    };
+                }
+                Proj::Downcast(_) => downcast = true,
+                Proj::Deref | Proj::Index(_) | Proj::ConstIndex(_) => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    fn descendants(&self, p: usize, out: &mut Vec<usize>) {
+        out.push(p);
+        for c in &self.paths[p].children {
+            self.descendants(*c, out);
+        }
+    }
+    fn ancestors(&self, p: usize) -> Vec<usize> {
+        let mut v = vec![];
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            v.push(c);
+            cur = self.paths[c].parent;
+        }
+        v
+    }
+}
+
+fn visit_operand_places(o: &Operand, f: &mut dyn FnMut(&Place)) {
+    if let Operand::Copy(p) | Operand::Move(p) = o {
+        f(p)
+    }
+}
+fn visit_rvalue_places(rv: &Rvalue, f: &mut dyn FnMut(&Place)) {
+    match rv {
+        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => visit_operand_places(o, f),
+        Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => {
+            visit_operand_places(a, f);
+            visit_operand_places(b, f)
+        }
+        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| visit_operand_places(o, f)),
+        Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) | Rvalue::Len(p) | Rvalue::Discriminant(p) => f(p),
+    }
+}
+fn visit_term_places(t: &Terminator, f: &mut dyn FnMut(&Place)) {
+    match &t.kind {
+        TermKind::SwitchInt { discr, .. } => visit_operand_places(discr, f),
+        TermKind::Call { func, args, dest, .. } => {
+            visit_operand_places(func, f);
+            args.iter().for_each(|a| visit_operand_places(a, f));
+            f(dest)
+        }
+        TermKind::Drop { place, .. } => f(place),
+        TermKind::Assert { cond, msg, .. } => {
+            visit_operand_places(cond, f);
+            if let AssertMsg::Bounds { len, index } = msg {
+                visit_operand_places(len, f);
+                visit_operand_places(index, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ================= init dataflow =================
+
+#[derive(Clone)]
+struct InitState {
+    maybe_init: BitSet,
+    maybe_uninit: BitSet,
+    /// ムーブによって未初期化になった可能性（診断の区別用）
+    maybe_moved: BitSet,
+}
+
+impl InitState {
+    fn join(&mut self, o: &InitState) -> bool {
+        let a = self.maybe_init.union(&o.maybe_init);
+        let b = self.maybe_uninit.union(&o.maybe_uninit);
+        let c = self.maybe_moved.union(&o.maybe_moved);
+        a || b || c
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Loc {
+    pub bb: BB,
+    pub idx: usize,
+}
+
+struct InitAnalysis<'a> {
+    md: &'a mut MoveData,
+}
+
+impl InitAnalysis<'_> {
+    fn set_init(&mut self, s: &mut InitState, p: usize) {
+        let mut d = vec![];
+        self.md.descendants(p, &mut d);
+        for x in d {
+            s.maybe_init.insert(x);
+            s.maybe_uninit.remove(x);
+            s.maybe_moved.remove(x);
+        }
+    }
+    fn set_uninit(&mut self, s: &mut InitState, p: usize, moved: bool) {
+        let mut d = vec![];
+        self.md.descendants(p, &mut d);
+        for x in d {
+            s.maybe_init.remove(x);
+            s.maybe_uninit.insert(x);
+            if moved {
+                s.maybe_moved.insert(x);
+            }
+        }
+        // 祖先は部分的に未初期化
+        for a in self.md.ancestors(p).into_iter().skip(1) {
+            s.maybe_uninit.insert(a);
+            if moved {
+                s.maybe_moved.insert(a);
+            }
+        }
+    }
+    fn operand(&mut self, s: &mut InitState, o: &Operand) {
+        if let Operand::Move(p) = o {
+            if let Some(mp) = self.md.path_of(p, false) {
+                self.set_uninit(s, mp, true);
+            }
+        }
+    }
+    fn stmt(&mut self, s: &mut InitState, st: &Statement) {
+        match &st.kind {
+            StmtKind::Assign(p, rv) => {
+                visit_rvalue_ops(rv, &mut |o| self.operand(s, o));
+                if let Some(mp) = self.md.path_of(p, false) {
+                    self.set_init(s, mp);
+                }
+            }
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                let r = self.md.local_root[*l as usize];
+                self.set_uninit(s, r, false);
+            }
+            StmtKind::Nop => {}
+        }
+    }
+    fn term(&mut self, s: &mut InitState, t: &Terminator) {
+        match &t.kind {
+            TermKind::Call { func, args, dest, .. } => {
+                self.operand(s, func);
+                for a in args {
+                    self.operand(s, a);
+                }
+                if let Some(mp) = self.md.path_of(dest, false) {
+                    self.set_init(s, mp);
+                }
+            }
+            TermKind::Drop { place, .. } => {
+                if let Some(mp) = self.md.path_of(place, false) {
+                    self.set_uninit(s, mp, false);
+                }
+            }
+            TermKind::SwitchInt { discr, .. } => self.operand(s, discr),
+            TermKind::Assert { cond, .. } => self.operand(s, cond),
+            _ => {}
+        }
+    }
+}
+
+fn visit_rvalue_ops(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
+    match rv {
+        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => f(o),
+        Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => {
+            f(a);
+            f(b)
+        }
+        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| f(o)),
+        _ => {}
+    }
+}
+
+/// 各ブロック入口での初期化状態
+fn init_dataflow(body: &Body, md: &mut MoveData) -> Vec<InitState> {
+    let n = md.paths.len();
+    let empty = InitState { maybe_init: BitSet::new(n), maybe_uninit: BitSet::new(n), maybe_moved: BitSet::new(n) };
+    let mut entry = vec![empty.clone(); body.blocks.len()];
+    let mut start = empty.clone();
+    for p in 0..n {
+        let l = md.paths[p].local as usize;
+        if l >= 1 && l <= body.arg_count {
+            start.maybe_init.insert(p);
+        } else {
+            start.maybe_uninit.insert(p);
+        }
+    }
+    entry[0] = start;
+    let mut reached = vec![false; body.blocks.len()];
+    reached[0] = true;
+    let mut work: Vec<BB> = body.reverse_postorder();
+    work.reverse();
+    let mut in_work = vec![true; body.blocks.len()];
+    while let Some(b) = work.pop() {
+        in_work[b as usize] = false;
+        if !reached[b as usize] {
+            continue;
+        }
+        let mut s = entry[b as usize].clone();
+        let mut ia = InitAnalysis { md };
+        for st in &body.blocks[b as usize].stmts {
+            ia.stmt(&mut s, st);
+        }
+        let t = body.blocks[b as usize].term();
+        ia.term(&mut s, t);
+        for succ in t.successors() {
+            let si = succ as usize;
+            let changed = if !reached[si] {
+                reached[si] = true;
+                entry[si] = s.clone();
+                true
+            } else {
+                entry[si].join(&s)
+            };
+            if changed && !in_work[si] {
+                in_work[si] = true;
+                work.push(succ);
+            }
+        }
+    }
+    entry
+}
+
+// ================= liveness =================
+
+fn place_uses(p: &Place, out: &mut Vec<Local>) {
+    out.push(p.local);
+    for pr in p.proj.iter() {
+        if let Proj::Index(l) = pr {
+            out.push(*l);
+        }
+    }
+}
+
+/// 局所変数の生存（各ブロック入口・出口）
+fn liveness(body: &Body, tcx: &Tcx) -> (Vec<BitSet>, Vec<BitSet>) {
+    let n = body.locals.len();
+    let nb = body.blocks.len();
+    let mut live_in = vec![BitSet::new(n); nb];
+    let mut live_out = vec![BitSet::new(n); nb];
+    let mut changed = true;
+    let order = body.reverse_postorder();
+    while changed {
+        changed = false;
+        for &b in order.iter().rev() {
+            let blk = &body.blocks[b as usize];
+            let mut out = BitSet::new(n);
+            for s in blk.term().successors() {
+                out.union(&live_in[s as usize]);
+            }
+            let mut cur = out.clone();
+            transfer_term_live(blk.term(), &mut cur, body, tcx);
+            for st in blk.stmts.iter().rev() {
+                transfer_stmt_live(st, &mut cur);
+            }
+            if cur != live_in[b as usize] {
+                live_in[b as usize] = cur;
+                changed = true;
+            }
+            live_out[b as usize] = out;
+        }
+    }
+    (live_in, live_out)
+}
+
+fn transfer_stmt_live(st: &Statement, cur: &mut BitSet) {
+    match &st.kind {
+        StmtKind::Assign(p, rv) => {
+            if p.is_local() {
+                cur.remove(p.local as usize);
+            } else {
+                let mut v = vec![];
+                place_uses(p, &mut v);
+                v.iter().for_each(|l| {
+                    cur.insert(*l as usize);
+                });
+            }
+            let mut v = vec![];
+            visit_rvalue_places(rv, &mut |p| place_uses(p, &mut v));
+            v.iter().for_each(|l| {
+                cur.insert(*l as usize);
+            });
+        }
+        StmtKind::StorageDead(l) | StmtKind::StorageLive(l) => cur.remove(*l as usize),
+        StmtKind::Nop => {}
+    }
+}
+
+fn transfer_term_live(t: &Terminator, cur: &mut BitSet, body: &Body, tcx: &Tcx) {
+    if let TermKind::Call { dest, .. } = &t.kind {
+        if dest.is_local() {
+            cur.remove(dest.local as usize);
+        }
+    }
+    let mut v = vec![];
+    match &t.kind {
+        TermKind::Drop { place, .. } => {
+            // 解放処理が参照を使う可能性がある型のみ生存とみなす
+            if tcx.may_need_drop(&place_ty(body, tcx, place)) {
+                place_uses(place, &mut v);
+            }
+        }
+        TermKind::Call { dest, .. } if dest.is_local() => {
+            visit_term_places(t, &mut |p| {
+                if p != dest {
+                    place_uses(p, &mut v)
+                }
+            });
+        }
+        TermKind::Return => v.push(RETURN_PLACE),
+        _ => visit_term_places(t, &mut |p| place_uses(p, &mut v)),
+    }
+    v.iter().for_each(|l| {
+        cur.insert(*l as usize);
+    });
+}
+
+// ================= regions =================
+
+#[derive(Clone, Debug)]
+struct Loan {
+    place: Place,
+    region: u32,
+    kind: BorrowKind,
+    loc: Loc,
+    span: Span,
+    /// 2段階借用の一時変数（呼出しで使われる位置まで共有扱い）
+    temp: Option<Local>,
+}
+
+pub struct RegionCx {
+    /// (sup, sub)：sup ⊇ sub
+    constraints: Vec<(u32, u32)>,
+    nvars: u32,
+    /// 普遍領域の数（0 は 'static）
+    n_universal: u32,
+    liveness_pts: Vec<Vec<usize>>,
+}
+
+pub struct Checker<'a> {
+    tcx: &'a Tcx,
+    body: &'a Body,
+    env: ParamEnv,
+    owner: DefId,
+    rcx: RegionCx,
+    local_tys: Vec<Ty>,
+    loans: Vec<Loan>,
+    loan_at: HashMap<Loc, usize>,
+    point_index: Vec<usize>,
+    npoints: usize,
+    errors: Vec<Diagnostic>,
+    /// 普遍領域の番号 → ジェネリクス引数の位置
+    universal_params: Vec<Option<u32>>,
+    universal_names: Vec<String>,
+    infer_ret: Option<u32>,
+    reported: HashSet<(Span, &'static str)>,
+    in_progress: HashSet<DefId>,
+}
+
+thread_local! {
+    static IN_PROGRESS: std::cell::RefCell<HashSet<DefId>> = std::cell::RefCell::new(HashSet::new());
+}
+
+impl<'a> Checker<'a> {
+    fn new_var(&mut self) -> u32 {
+        self.rcx.nvars += 1;
+        self.rcx.nvars - 1
+    }
+    fn outlives(&mut self, sup: Region, sub: Region) {
+        let (a, b) = (self.rvar(sup), self.rvar(sub));
+        if a != b {
+            self.rcx.constraints.push((a, b));
+        }
+    }
+    fn rvar(&self, r: Region) -> u32 {
+        match r {
+            Region::Var(v) => v,
+            Region::Static => 0,
+            Region::Early(i) => {
+                // 普遍領域に対応付ける
+                self.universal_params.iter().position(|x| *x == Some(i)).map(|x| x as u32).unwrap_or(0)
+            }
+            Region::Erased => 0,
+        }
+    }
+
+    fn renumber(&mut self, t: &Ty) -> Ty {
+        struct R<'b, 'c>(&'b mut Checker<'c>);
+        impl TyFolder for R<'_, '_> {
+            fn fold_region(&mut self, r: Region) -> Region {
+                match r {
+                    Region::Erased => Region::Var(self.0.new_var()),
+                    Region::Early(i) => Region::Var(self.0.rvar(Region::Early(i))),
+                    x => x,
+                }
+            }
+        }
+        R(self).fold_ty(t)
+    }
+
+    /// a の値を b の場所に置く：a の領域は b の領域より長く生存する（共変）
+    fn relate(&mut self, a: &Ty, b: &Ty, invariant: bool, depth: u32) {
+        if depth > 32 {
+            return;
+        }
+        match (a.kind(), b.kind()) {
+            (TyKind::Ref(ra, m, ta), TyKind::Ref(rb, _, tb)) => {
+                self.outlives(*ra, *rb);
+                if invariant {
+                    self.outlives(*rb, *ra);
+                }
+                self.relate(ta, tb, invariant || *m == Mutbl::Mut, depth + 1);
+            }
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
+            (TyKind::Dyn(_, sa), TyKind::Dyn(_, sb)) => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
+            (TyKind::Tuple(x), TyKind::Tuple(y)) => {
+                for (p, q) in x.iter().zip(y.iter()) {
+                    self.relate(p, q, invariant, depth + 1);
+                }
+            }
+            (TyKind::Array(x, _), TyKind::Array(y, _))
+            | (TyKind::Slice(x), TyKind::Slice(y))
+            | (TyKind::Array(x, _), TyKind::Slice(y)) => self.relate(x, y, invariant, depth + 1),
+            (TyKind::Ptr(_, x), TyKind::Ptr(_, y)) => self.relate(x, y, true, depth + 1),
+            _ => {}
+        }
+    }
+    fn relate_substs(&mut self, a: &Substs, b: &Substs, invariant: bool, depth: u32) {
+        for (x, y) in a.iter().zip(b.iter()) {
+            match (x, y) {
+                (GenericArg::Region(ra), GenericArg::Region(rb)) => {
+                    self.outlives(*ra, *rb);
+                    if invariant {
+                        self.outlives(*rb, *ra);
+                    }
+                }
+                (GenericArg::Ty(ta), GenericArg::Ty(tb)) => self.relate(ta, tb, invariant, depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    fn regions_of(t: &Ty, out: &mut Vec<u32>) {
+        let mut v = vec![];
+        crate::collect::collect_regions(t, &mut v);
+        for r in v {
+            if let Region::Var(x) = r {
+                out.push(x);
+            }
+        }
+    }
+
+    /// 領域付きの場所の型
+    fn place_ty_r(&self, p: &Place) -> Ty {
+        let mut t = self.local_tys[p.local as usize].clone();
+        let mut variant: Option<u32> = None;
+        for pr in p.proj.iter() {
+            t = match pr {
+                Proj::Field(i, erased) => {
+                    let r = match t.kind() {
+                        TyKind::Adt(d, s) => {
+                            let a = self.tcx.adt(*d);
+                            let vi = variant.unwrap_or(0) as usize;
+                            match a.variants.get(vi).and_then(|v| v.fields.get(*i as usize)) {
+                                Some(f) => self.tcx.normalize_concrete_env(&subst(&f.ty, s), &self.env),
+                                None => erased.clone(),
+                            }
+                        }
+                        TyKind::Tuple(v) => v.get(*i as usize).cloned().unwrap_or_else(|| erased.clone()),
+                        _ => erased.clone(),
+                    };
+                    variant = None;
+                    r
+                }
+                Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                    TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                    _ => Ty::error(),
+                },
+                Proj::Downcast(v) => {
+                    variant = Some(*v);
+                    t
+                }
+            };
+        }
+        t
+    }
+
+    fn operand_ty_r(&mut self, o: &Operand) -> Ty {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty_r(p),
+            Operand::Const(c) => {
+                // 定数の中の参照は 'static
+                struct S;
+                impl TyFolder for S {
+                    fn fold_region(&mut self, _r: Region) -> Region {
+                        Region::Static
+                    }
+                }
+                S.fold_ty(&c.ty)
+            }
+        }
+    }
+
+    fn pt(&self, loc: Loc) -> usize {
+        self.point_index[loc.bb as usize] + loc.idx
+    }
+
+    // ---------------- constraint generation ----------------
+
+    fn gen_constraints(&mut self, live_in: &[BitSet], live_out: &[BitSet]) {
+        let body = self.body;
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let bb = bi as BB;
+            // 生存制約：各点で生きている変数の型の領域はその点を含む
+            let mut cur = live_out[bi].clone();
+            let n = blk.stmts.len();
+            let mut live_at: Vec<BitSet> = vec![BitSet::new(0); n + 1];
+            let mut c2 = cur.clone();
+            transfer_term_live(blk.term(), &mut c2, body, self.tcx);
+            // 終端の位置では、終端が使う変数と出口で生きている変数が生きている
+            let mut at_term = cur.clone();
+            at_term.union(&c2);
+            live_at[n] = at_term;
+            cur = c2;
+            for (i, st) in blk.stmts.iter().enumerate().rev() {
+                let mut before = cur.clone();
+                transfer_stmt_live(st, &mut before);
+                let mut here = cur.clone();
+                here.union(&before);
+                live_at[i] = here;
+                cur = before;
+            }
+            let _ = &live_in[bi];
+            for (i, live) in live_at.iter().enumerate() {
+                let p = self.pt(Loc { bb, idx: i });
+                for l in live.iter() {
+                    let mut rs = vec![];
+                    Self::regions_of(&self.local_tys[l].clone(), &mut rs);
+                    for r in rs {
+                        self.rcx.liveness_pts[r as usize].push(p);
+                    }
+                }
+            }
+            for (i, st) in blk.stmts.iter().enumerate() {
+                let loc = Loc { bb, idx: i };
+                if let StmtKind::Assign(p, rv) = &st.kind {
+                    let dest_ty = self.place_ty_r(p);
+                    self.rvalue_constraints(rv, &dest_ty, loc, st.span);
+                }
+            }
+            if let TermKind::Call { func, args, dest, .. } = &blk.term().kind {
+                let loc = Loc { bb, idx: n };
+                self.call_constraints(func, args, dest, loc);
+            }
+        }
+    }
+
+    fn rvalue_constraints(&mut self, rv: &Rvalue, dest_ty: &Ty, loc: Loc, span: Span) {
+        match rv {
+            Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
+                let t = self.operand_ty_r(o);
+                self.relate(&t, dest_ty, false, 0);
+            }
+            Rvalue::Repeat(o, _) => {
+                let t = self.operand_ty_r(o);
+                if let TyKind::Array(e, _) = dest_ty.kind() {
+                    let e = e.clone();
+                    self.relate(&t, &e, false, 0);
+                }
+            }
+            Rvalue::Ref(bk, place) => {
+                let r = self.new_var();
+                self.rcx.liveness_pts.push(vec![]);
+                let pty = self.place_ty_r(place);
+                let m = if *bk == BorrowKind::Shared { Mutbl::Not } else { Mutbl::Mut };
+                let rt = Ty::mk_ref(Region::Var(r), m, pty);
+                self.relate(&rt, dest_ty, false, 0);
+                // 参照外しを経由した再借用：外側の参照より長く生存できない
+                self.reborrow_constraints(place, r);
+                let idx = self.loans.len();
+                self.loans.push(Loan {
+                    place: place.clone(),
+                    region: r,
+                    kind: *bk,
+                    loc,
+                    span,
+                    temp: None,
+                });
+                self.loan_at.insert(loc, idx);
+            }
+            Rvalue::Aggregate(AggKind::Adt(d, vi, _), ops) => {
+                if let TyKind::Adt(_, s) = dest_ty.kind() {
+                    let a = self.tcx.adt(*d);
+                    let s = s.clone();
+                    if let Some(v) = a.variants.get(*vi as usize) {
+                        for (f, o) in v.fields.iter().zip(ops.iter()) {
+                            let ft = self.tcx.normalize_concrete_env(&subst(&f.ty, &s), &self.env);
+                            let ot = self.operand_ty_r(o);
+                            self.relate(&ot, &ft, false, 0);
+                        }
+                    }
+                }
+            }
+            Rvalue::Aggregate(AggKind::Tuple, ops) => {
+                if let TyKind::Tuple(ts) = dest_ty.kind() {
+                    let ts = ts.clone();
+                    for (t, o) in ts.iter().zip(ops.iter()) {
+                        let ot = self.operand_ty_r(o);
+                        self.relate(&ot, t, false, 0);
+                    }
+                }
+            }
+            Rvalue::Aggregate(AggKind::Array(_), ops) => {
+                if let TyKind::Array(e, _) = dest_ty.kind() {
+                    let e = e.clone();
+                    for o in ops {
+                        let ot = self.operand_ty_r(o);
+                        self.relate(&ot, &e, false, 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reborrow_constraints(&mut self, place: &Place, r: u32) {
+        let mut tys = vec![self.local_tys[place.local as usize].clone()];
+        for i in 0..place.proj.len() {
+            let sub = Place { local: place.local, proj: place.proj[..=i].to_vec().into() };
+            tys.push(self.place_ty_r(&sub));
+        }
+        // 後ろから見て、参照外しごとに外側の参照の領域 ⊇ r。共有参照で止める
+        for i in (0..place.proj.len()).rev() {
+            if place.proj[i] == Proj::Deref {
+                if let TyKind::Ref(rr, m, _) = tys[i].kind() {
+                    let rv = self.rvar(*rr);
+                    if rv != r {
+                        self.rcx.constraints.push((rv, r));
+                    }
+                    if *m == Mutbl::Not {
+                        break;
+                    }
+                } else {
+                    // 生ポインタの先：領域を追跡しない
+                    break;
+                }
+            }
+        }
+    }
+
+    fn call_constraints(&mut self, func: &Operand, args: &[Operand], dest: &Place, _loc: Loc) {
+        let dest_ty = self.place_ty_r(dest);
+        let ft = match func {
+            Operand::Const(c) => c.ty.clone(),
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty_r(p),
+        };
+        match ft.kind() {
+            TyKind::FnDef(d, substs) => {
+                let d = *d;
+                let def_kind = self.tcx.def(d).kind;
+                if !matches!(def_kind, DefKind::Fn | DefKind::AssocFn) {
+                    return;
+                }
+                // 呼出し先の領域引数を新しい変数で実体化する
+                let params = self.tcx.all_generic_params(d);
+                let mut s: Vec<GenericArg> = vec![];
+                let mut region_vars: HashMap<u32, u32> = HashMap::new();
+                let substs = self.tcx.complete_substs(d, substs);
+                for (i, a) in substs.iter().enumerate() {
+                    s.push(match a {
+                        GenericArg::Region(_) => {
+                            let v = self.new_var();
+                            self.rcx.liveness_pts.push(vec![]);
+                            region_vars.insert(i as u32, v);
+                            GenericArg::Region(Region::Var(v))
+                        }
+                        GenericArg::Ty(t) => {
+                            let t = self.renumber(t);
+                            let n = self.rcx.nvars as usize;
+                            while self.rcx.liveness_pts.len() < n {
+                                self.rcx.liveness_pts.push(vec![]);
+                            }
+                            GenericArg::Ty(t)
+                        }
+                        x => x.clone(),
+                    });
+                }
+                let s: Substs = s.into();
+                let sig = self.tcx.fn_sig(d).clone();
+                for (a, formal) in args.iter().zip(sig.inputs.iter()) {
+                    let f = self.tcx.normalize_concrete_env(&subst(formal, &s), &self.env);
+                    let at = self.operand_ty_r(a);
+                    self.relate(&at, &f, false, 0);
+                }
+                let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
+                self.relate(&out, &dest_ty, false, 0);
+                // 推論されたシグネチャの関係（7.5）
+                if let Some(p) = params.iter().find(|p| p.infer_from_body) {
+                    let rels = self.tcx.inferred_outlives_of(d);
+                    if let Some(ret_v) = region_vars.get(&p.index).copied() {
+                        for (from, _) in rels {
+                            if let Some(fv) = region_vars.get(&from).copied() {
+                                self.rcx.constraints.push((fv, ret_v));
+                            }
+                        }
+                    }
+                }
+            }
+            TyKind::FnPtr(_) => {
+                // 関数ポインタ：戻り値の参照はすべての引数の参照に紐づくとみなす
+                let mut ins = vec![];
+                for a in args {
+                    let t = self.operand_ty_r(a);
+                    Self::regions_of(&t, &mut ins);
+                }
+                let mut outs = vec![];
+                Self::regions_of(&dest_ty, &mut outs);
+                for o in outs {
+                    for i in &ins {
+                        if *i != o {
+                            self.rcx.constraints.push((*i, o));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------- solving ----------------
+
+    /// 各領域の値：点の集合と、普遍領域の終端マーカー
+    fn solve(&mut self) -> (Vec<BitSet>, Vec<BitSet>) {
+        let nv = self.rcx.nvars as usize;
+        let nu = self.rcx.n_universal as usize;
+        let mut pts = vec![BitSet::new(self.npoints); nv];
+        let mut ends = vec![BitSet::new(nu); nv];
+        for (v, ps) in self.rcx.liveness_pts.iter().enumerate().take(nv) {
+            for p in ps {
+                pts[v].insert(*p);
+            }
+        }
+        for u in 0..nu {
+            pts[u] = BitSet::full(self.npoints);
+            ends[u].insert(u);
+        }
+        // 'static はすべての普遍領域より長い
+        ends[0] = BitSet::full(nu);
+        let cons = self.rcx.constraints.clone();
+        let mut changed = true;
+        let mut iter = 0;
+        while changed && iter < 10000 {
+            changed = false;
+            iter += 1;
+            for (sup, sub) in &cons {
+                let (sup, sub) = (*sup as usize, *sub as usize);
+                if sup == sub || sup >= nv || sub >= nv {
+                    continue;
+                }
+                let sp = pts[sub].clone();
+                let se = ends[sub].clone();
+                if pts[sup].union(&sp) {
+                    changed = true;
+                }
+                if ends[sup].union(&se) {
+                    changed = true;
+                }
+            }
+        }
+        (pts, ends)
+    }
+}
+
+impl Tcx {
+    pub fn normalize_concrete_env(&self, t: &Ty, env: &ParamEnv) -> Ty {
+        let mut inf = crate::typeck::infer::InferTables::default();
+        self.normalize(&mut inf, env, t)
+    }
+
+    /// 非公開関数の推論されたライフタイム関係：(引数側の領域, 戻り値の領域)
+    pub fn inferred_outlives_of(&self, d: DefId) -> Vec<(u32, u32)> {
+        if let Some(v) = self.inferred_outlives.borrow().get(&d) {
+            return v.clone();
+        }
+        let recursive = IN_PROGRESS.with(|s| s.borrow().contains(&d));
+        let conservative = || -> Vec<(u32, u32)> {
+            // 再帰中：すべての参照引数に紐づくとみなす（保守的）
+            let params = self.all_generic_params(d);
+            let ret = params.iter().find(|p| p.infer_from_body).map(|p| p.index).unwrap_or(0);
+            params.iter().filter(|p| p.kind == GenericParamKind::Lifetime && !p.infer_from_body).map(|p| (p.index, ret)).collect()
+        };
+        if recursive {
+            return conservative();
+        }
+        let Some(body) = self.mir.get(&d).cloned() else { return conservative() };
+        let r = check_body_regions(self, &body, true);
+        let v = r.unwrap_or_else(conservative);
+        self.inferred_outlives.borrow_mut().insert(d, v.clone());
+        v
+    }
+}
+
+// ================= main entry =================
+
+/// 借用検査を行い、エラーを報告する。返り値は推論されたシグネチャ（7.5）
+fn check_body_regions(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
+    IN_PROGRESS.with(|s| s.borrow_mut().insert(body.owner));
+    let r = run_checker(tcx, body, quiet);
+    IN_PROGRESS.with(|s| s.borrow_mut().remove(&body.owner));
+    r
+}
+
+fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
+    let owner = body.owner;
+    let env = tcx.param_env(owner);
+    // 点の番号
+    let mut point_index = vec![];
+    let mut np = 0;
+    for b in &body.blocks {
+        point_index.push(np);
+        np += b.stmts.len() + 1;
+    }
+    let mut ck = Checker {
+        tcx,
+        body,
+        env,
+        owner,
+        rcx: RegionCx { constraints: vec![], nvars: 0, n_universal: 0, liveness_pts: vec![] },
+        local_tys: vec![],
+        loans: vec![],
+        loan_at: HashMap::new(),
+        point_index,
+        npoints: np,
+        errors: vec![],
+        universal_params: vec![None],
+        universal_names: vec!["'static".into()],
+        infer_ret: None,
+        reported: HashSet::new(),
+        in_progress: HashSet::new(),
+    };
+    ck.rcx.nvars = 1;
+    // 普遍領域：関数の（親を含む）ライフタイム引数
+    let is_fn = body.kind == BodyKind::Fn && matches!(tcx.def(owner).kind, DefKind::Fn | DefKind::AssocFn);
+    if is_fn {
+        for p in tcx.all_generic_params(owner) {
+            if p.kind == GenericParamKind::Lifetime {
+                ck.universal_params.push(Some(p.index));
+                ck.universal_names.push(if p.synthetic { "'_".into() } else { format!("'{}", p.name) });
+                if p.infer_from_body {
+                    ck.infer_ret = Some(ck.rcx.nvars);
+                }
+                ck.rcx.nvars += 1;
+            }
+        }
+    }
+    // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
+    let mut closure_rels: Vec<(u32, u32)> = vec![];
+    let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
+        let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
+            struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
+            impl TyFolder for U<'_, '_> {
+                fn fold_region(&mut self, _r: Region) -> Region {
+                    let v = self.0.rcx.nvars;
+                    self.0.rcx.nvars += 1;
+                    self.0.universal_params.push(None);
+                    self.0.universal_names.push("'_".into());
+                    self.1.push(v);
+                    Region::Var(v)
+                }
+            }
+            let mut u = U(ck, vec![]);
+            let r = u.fold_ty(t);
+            let vs = u.1;
+            (r, vs)
+        };
+        let mut ins = vec![];
+        let mut in_rs = vec![];
+        for a in body.args() {
+            let (t, rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            ins.push(t);
+            in_rs.extend(rs);
+        }
+        let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
+        for o in &out_rs {
+            for i in &in_rs {
+                closure_rels.push((*i, *o));
+            }
+        }
+        Some((ins, out))
+    } else {
+        None
+    };
+    ck.rcx.n_universal = ck.rcx.nvars;
+    // 局所変数の型に領域変数を付ける
+    let sig = if is_fn { Some(tcx.fn_sig(owner).clone()) } else { None };
+    for (i, l) in body.locals.iter().enumerate() {
+        let t = match (&sig, &closure_sig_tys) {
+            (Some(s), _) if i == 0 => ck.renumber(&tcx.normalize_concrete_env(&s.output, &ck.env)),
+            (Some(s), _) if i >= 1 && i <= body.arg_count => ck.renumber(&tcx.normalize_concrete_env(&s.inputs[i - 1], &ck.env)),
+            (None, Some((ins, out))) if i == 0 => out.clone(),
+            (None, Some((ins, _))) if i >= 1 && i <= body.arg_count => ins[i - 1].clone(),
+            _ => ck.renumber(&l.ty),
+        };
+        ck.local_tys.push(t);
+    }
+    ck.rcx.liveness_pts = vec![vec![]; ck.rcx.nvars as usize];
+    let mut md = MoveData::new(body);
+    let init_entry = init_dataflow(body, &mut md);
+    let (live_in, live_out) = liveness(body, tcx);
+    ck.gen_constraints(&live_in, &live_out);
+    while ck.rcx.liveness_pts.len() < ck.rcx.nvars as usize {
+        ck.rcx.liveness_pts.push(vec![]);
+    }
+    let (pts, ends) = ck.solve();
+    if std::env::var("TSR_DEBUG_BCK").ok().as_deref() == Some(tcx.def(owner).name.as_str()) && !quiet {
+        eprintln!("=== borrowck {} ===\n{}", tcx.def_path(owner), body.dump());
+        for (i, t) in ck.local_tys.iter().enumerate() {
+            eprintln!("  _{}: {:?}", i, t);
+        }
+        eprintln!("  constraints: {:?}", ck.rcx.constraints);
+        for (i, l) in ck.loans.iter().enumerate() {
+            eprintln!("  loan {} {:?} of {} region {} ends {:?}", i, l.kind, l.place, l.region, ends[l.region as usize].iter().collect::<Vec<_>>());
+        }
+    }
+
+    if !quiet {
+        ck.check_moves_and_mutability(&mut md, &init_entry);
+        ck.check_loans(&pts, &ends);
+    }
+    // 普遍領域の検査
+    let declared: HashSet<(u32, u32)> = closure_rels.iter().copied().collect();
+    let nu = ck.rcx.n_universal as usize;
+    let mut inferred = vec![];
+    for u in 1..nu {
+        for v in ends[u].iter() {
+            if v == u {
+                continue;
+            }
+            if Some(v as u32) == ck.infer_ret {
+                if let Some(pi) = ck.universal_params[u] {
+                    let ret_param = ck.universal_params[v].unwrap();
+                    inferred.push((pi, ret_param));
+                }
+                continue;
+            }
+            if declared.contains(&(u as u32, v as u32)) {
+                continue;
+            }
+            if !quiet {
+                let span = tcx.def(owner).span;
+                let (a, b) = (ck.universal_names[u].clone(), ck.universal_names[v].clone());
+                let d = Diagnostic::error("E3020", "borrowck-lifetime-mismatch")
+                    .arg("a", &a)
+                    .arg("b", &b)
+                    .span(span)
+                    .note("borrowck-lifetime-mismatch.note");
+                ck.err(d, "E3020");
+            }
+        }
+    }
+    if !quiet {
+        for e in ck.errors.drain(..) {
+            tcx.emit(e);
+        }
+    }
+    Some(inferred)
+}
+
+impl<'a> Checker<'a> {
+    fn err(&mut self, d: Diagnostic, key: &'static str) {
+        let sp = d.primary.unwrap_or(Span::DUMMY);
+        if self.reported.insert((sp, key)) {
+            self.errors.push(d);
+        }
+    }
+
+    fn local_name(&self, l: Local) -> Option<String> {
+        self.body.locals[l as usize].name.clone()
+    }
+
+    fn place_name(&self, p: &Place) -> String {
+        let base = self.local_name(p.local).unwrap_or_else(|| "<temporary>".into());
+        let mut s = base;
+        let mut t = self.body.locals[p.local as usize].ty.clone();
+        for pr in p.proj.iter() {
+            match pr {
+                Proj::Deref => {
+                    s = format!("*{}", s);
+                    t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                }
+                Proj::Field(i, ft) => {
+                    let name = match t.kind() {
+                        TyKind::Adt(d, _) => {
+                            let a = self.tcx.adt(*d);
+                            a.variants.first().and_then(|v| v.fields.get(*i as usize)).map(|f| f.name.clone()).unwrap_or(i.to_string())
+                        }
+                        _ => i.to_string(),
+                    };
+                    s = format!("{}.{}", s, name);
+                    t = ft.clone();
+                }
+                Proj::Index(_) | Proj::ConstIndex(_) => {
+                    s = format!("{}[..]", s);
+                    t = match t.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                }
+                Proj::Downcast(_) => {}
+            }
+        }
+        s
+    }
+
+    fn user_place(&self, p: &Place) -> bool {
+        self.body.locals[p.local as usize].is_user
+    }
+
+    // ---------------- moves / init / mutability ----------------
+
+    fn check_moves_and_mutability(&mut self, md: &mut MoveData, entry: &[InitState]) {
+        let body = self.body;
+        // ムーブした位置（診断用）
+        let mut move_sites: HashMap<usize, Span> = HashMap::new();
+        for b in &body.blocks {
+            for st in &b.stmts {
+                if let StmtKind::Assign(_, rv) = &st.kind {
+                    visit_rvalue_ops(rv, &mut |o| {
+                        if let Operand::Move(p) = o {
+                            if let Some(mp) = md.path_of(p, false) {
+                                move_sites.entry(mp).or_insert(st.span);
+                            }
+                        }
+                    });
+                }
+            }
+            if let TermKind::Call { args, .. } = &b.term().kind {
+                for a in args {
+                    if let Operand::Move(p) = a {
+                        if let Some(mp) = md.path_of(p, false) {
+                            move_sites.entry(mp).or_insert(b.term().span);
+                        }
+                    }
+                }
+            }
+        }
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let mut s = entry[bi].clone();
+            if s.maybe_init.is_empty() && s.maybe_uninit.is_empty() && bi != 0 {
+                // 到達不能
+                continue;
+            }
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(p, rv) => {
+                        self.check_rvalue_uses(rv, &s, md, &move_sites, st.span);
+                        self.check_assign_target(p, &s, md, st.span);
+                    }
+                    _ => {}
+                }
+                let mut ia = InitAnalysis { md };
+                ia.stmt(&mut s, st);
+            }
+            let t = blk.term();
+            match &t.kind {
+                TermKind::Call { func, args, dest, .. } => {
+                    self.check_operand_use(func, &s, md, &move_sites, t.span);
+                    for a in args {
+                        self.check_operand_use(a, &s, md, &move_sites, t.span);
+                    }
+                    self.check_assign_target(dest, &s, md, t.span);
+                }
+                TermKind::SwitchInt { discr, .. } => self.check_operand_use(discr, &s, md, &move_sites, t.span),
+                TermKind::Assert { cond, .. } => self.check_operand_use(cond, &s, md, &move_sites, t.span),
+                TermKind::Return => {
+                    self.check_place_init(&Place::local(RETURN_PLACE), &s, md, &move_sites, t.span, false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_rvalue_uses(&mut self, rv: &Rvalue, s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span) {
+        match rv {
+            Rvalue::Ref(bk, p) => {
+                self.check_place_init(p, s, md, ms, span, false);
+                if *bk != BorrowKind::Shared {
+                    self.check_mutable_place(p, span, true);
+                }
+            }
+            Rvalue::AddrOf(m, p) => {
+                self.check_place_init(p, s, md, ms, span, false);
+                if *m == Mutbl::Mut {
+                    self.check_mutable_place(p, span, true);
+                }
+            }
+            Rvalue::Len(p) | Rvalue::Discriminant(p) => self.check_place_init(p, s, md, ms, span, false),
+            _ => visit_rvalue_ops(rv, &mut |o| {
+                self.check_operand_use(o, s, md, ms, span);
+            }),
+        }
+    }
+
+    fn check_operand_use(&mut self, o: &Operand, s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span) {
+        match o {
+            Operand::Copy(p) => self.check_place_init(p, s, md, ms, span, false),
+            Operand::Move(p) => {
+                self.check_place_init(p, s, md, ms, span, true);
+                self.check_move_out(p, span);
+            }
+            Operand::Const(_) => {}
+        }
+    }
+
+    fn check_move_out(&mut self, p: &Place, span: Span) {
+        // 参照外し・添字の先からはムーブできない
+        let mut t = self.body.locals[p.local as usize].ty.clone();
+        for pr in p.proj.iter() {
+            match pr {
+                Proj::Deref => {
+                    if matches!(t.kind(), TyKind::Ref(..)) {
+                        let name = self.place_name(p);
+                        let d = Diagnostic::error("E3013", "borrowck-move-out-of-ref")
+                            .arg("name", &name)
+                            .arg("ty", self.tcx.ty_str(&place_ty(self.body, self.tcx, p)))
+                            .span(span)
+                            .primary_label("borrowck-move-out-of-ref.label")
+                            .note("borrowck-move-out-of-ref.note");
+                        self.err(d, "E3013");
+                        return;
+                    }
+                    t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                }
+                Proj::Index(_) | Proj::ConstIndex(_) => {
+                    let name = self.place_name(p);
+                    let d = Diagnostic::error("E3014", "borrowck-move-out-of-index")
+                        .arg("name", &name)
+                        .span(span)
+                        .note("borrowck-move-out-of-index.note");
+                    self.err(d, "E3014");
+                    return;
+                }
+                Proj::Field(_, ft) => {
+                    if let TyKind::Adt(d, _) = t.kind() {
+                        if self.tcx.drop_impl_of(*d).is_some() {
+                            let dg = Diagnostic::error("E3015", "borrowck-move-out-of-drop")
+                                .arg("ty", self.tcx.def_name(*d))
+                                .span(span);
+                            self.err(dg, "E3015");
+                            return;
+                        }
+                    }
+                    t = ft.clone();
+                }
+                Proj::Downcast(_) => {}
+            }
+        }
+    }
+
+    fn check_place_init(&mut self, p: &Place, s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span, _is_move: bool) {
+        let Some(mp) = md.path_of(p, false) else {
+            // 参照外しの場合、基底の変数（参照）が初期化済みか
+            let base = Place::local(p.local);
+            if p.has_deref() {
+                if let Some(bp) = md.path_of(&base, false) {
+                    if s.maybe_uninit.contains(bp) {
+                        self.report_uninit(&base, bp, s, ms, span);
+                    }
+                }
+            }
+            return;
+        };
+        let mut check = md.ancestors(mp);
+        let mut desc = vec![];
+        md.descendants(mp, &mut desc);
+        check.extend(desc);
+        for c in check {
+            if s.maybe_uninit.contains(c) {
+                self.report_uninit(p, c, s, ms, span);
+                return;
+            }
+        }
+    }
+
+    fn report_uninit(&mut self, p: &Place, path: usize, s: &InitState, ms: &HashMap<usize, Span>, span: Span) {
+        let name = self.place_name(p);
+        if !self.user_place(p) && self.local_name(p.local).is_none() {
+            // 一時変数：コンパイラ内部の問題は報告しない
+            return;
+        }
+        if s.maybe_moved.contains(path) {
+            let mut d = Diagnostic::error("E3001", "borrowck-use-after-move")
+                .arg("name", &name)
+                .arg("ty", self.tcx.ty_str(&self.body.locals[p.local as usize].ty))
+                .span(span)
+                .primary_label("borrowck-use-after-move.label");
+            if let Some(ms) = ms.get(&path).copied().or_else(|| ms.iter().find(|(k, _)| **k == path).map(|x| *x.1)) {
+                d = d.label(ms, "borrowck-use-after-move.moved-here");
+            }
+            d = d.note("borrowck-use-after-move.note");
+            let decl = self.body.locals[p.local as usize].span;
+            if !decl.is_dummy() {
+                let _ = decl;
+            }
+            self.err(d, "E3001");
+        } else {
+            let d = Diagnostic::error("E3005", "borrowck-uninit")
+                .arg("name", &name)
+                .span(span)
+                .primary_label("borrowck-uninit.label");
+            self.err(d, "E3005");
+        }
+    }
+
+    fn check_assign_target(&mut self, p: &Place, s: &InitState, md: &mut MoveData, span: Span) {
+        if p.has_deref() {
+            self.check_mutable_place(p, span, false);
+            return;
+        }
+        // 不変の変数への再代入
+        let decl = &self.body.locals[p.local as usize];
+        if !decl.mutable && decl.is_user {
+            if let Some(mp) = md.path_of(&Place::local(p.local), false) {
+                if s.maybe_init.contains(mp) || !p.is_local() {
+                    let name = self.place_name(p);
+                    let lname = decl.name.clone().unwrap_or_default();
+                    let d = Diagnostic::error("E3010", "borrowck-assign-immutable")
+                        .arg("name", &name)
+                        .span(span)
+                        .label(decl.span, "borrowck-assign-immutable.decl")
+                        .fix(decl.span, format!("mut {}", lname), "borrowck-assign-immutable.fix");
+                    self.err(d, "E3010");
+                }
+            }
+        }
+    }
+
+    /// 可変借用・参照外し経由の書込みが許されるか。最も内側の参照外しで判定する
+    fn check_mutable_place(&mut self, p: &Place, span: Span, borrow: bool) {
+        let mut cur = p.clone();
+        loop {
+            let last_deref = cur.proj.iter().rposition(|x| *x == Proj::Deref);
+            let Some(i) = last_deref else {
+                if borrow || cur.local != p.local || cur.proj.len() != p.proj.len() || true {
+                    let decl = &self.body.locals[cur.local as usize];
+                    // 参照外しを経由しない可変借用：変数自体が mut である必要がある
+                    if (borrow || cur.proj.len() != p.proj.len()) && !decl.mutable && decl.is_user {
+                        let name = self.place_name(p);
+                        let lname = decl.name.clone().unwrap_or_default();
+                        let d = Diagnostic::error("E3011", "borrowck-borrow-immutable-mut")
+                            .arg("name", &name)
+                            .span(span)
+                            .label(decl.span, "borrowck-assign-immutable.decl")
+                            .fix(decl.span, format!("mut {}", lname), "borrowck-assign-immutable.fix");
+                        self.err(d, "E3011");
+                    }
+                }
+                return;
+            };
+            let prefix = Place { local: cur.local, proj: cur.proj[..i].to_vec().into() };
+            let base_ty = place_ty(self.body, self.tcx, &prefix);
+            match base_ty.kind() {
+                TyKind::Ref(_, Mutbl::Not, _) => {
+                    let name = self.place_name(p);
+                    let d = Diagnostic::error("E3012", if borrow { "borrowck-borrow-through-shared" } else { "borrowck-assign-through-shared" })
+                        .arg("name", &name)
+                        .span(span)
+                        .note("borrowck-assign-through-shared.note");
+                    self.err(d, "E3012");
+                    return;
+                }
+                TyKind::Ptr(Mutbl::Not, _) => {
+                    let d = Diagnostic::error("E3012", "borrowck-assign-through-const-ptr").span(span);
+                    self.err(d, "E3012");
+                    return;
+                }
+                TyKind::Ptr(Mutbl::Mut, _) => return,
+                _ => {
+                    // &mut：その参照自体に一意にアクセスできる必要がある
+                    if prefix.proj.is_empty() {
+                        return;
+                    }
+                    cur = prefix;
+                }
+            }
+        }
+    }
+
+    // ---------------- loans ----------------
+
+    fn check_loans(&mut self, pts: &[BitSet], ends: &[BitSet]) {
+        let body = self.body;
+        let nl = self.loans.len();
+        if nl == 0 {
+            return;
+        }
+        // 2段階借用の一時変数
+        for (i, b) in body.blocks.iter().enumerate() {
+            for (j, st) in b.stmts.iter().enumerate() {
+                if let StmtKind::Assign(dest, Rvalue::Ref(BorrowKind::TwoPhase, _)) = &st.kind {
+                    if let Some(li) = self.loan_at.get(&Loc { bb: i as BB, idx: j }).copied() {
+                        if dest.is_local() {
+                            self.loans[li].temp = Some(dest.local);
+                        }
+                    }
+                }
+            }
+        }
+        // 有効なローンの前方データフロー：領域が点を含まなくなったら消える
+        let mut entry: Vec<Option<BitSet>> = vec![None; body.blocks.len()];
+        entry[0] = Some(BitSet::new(nl));
+        let order = body.reverse_postorder();
+        let mut changed = true;
+        let mut rounds = 0;
+        while changed && rounds < 100 {
+            changed = false;
+            rounds += 1;
+            for &b in &order {
+                let Some(mut s) = entry[b as usize].clone() else { continue };
+                let blk = &body.blocks[b as usize];
+                for j in 0..=blk.stmts.len() {
+                    let loc = Loc { bb: b, idx: j };
+                    self.kill_dead_loans(&mut s, loc, pts);
+                    if j < blk.stmts.len() {
+                        self.loan_effect(&mut s, &blk.stmts[j], loc);
+                    }
+                }
+                for succ in blk.term().successors() {
+                    let e = &mut entry[succ as usize];
+                    match e {
+                        None => {
+                            *e = Some(s.clone());
+                            changed = true;
+                        }
+                        Some(x) => {
+                            if x.union(&s) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 衝突検査
+        for &b in &order {
+            let Some(mut s) = entry[b as usize].clone() else { continue };
+            let blk = &body.blocks[b as usize];
+            for j in 0..=blk.stmts.len() {
+                let loc = Loc { bb: b, idx: j };
+                self.kill_dead_loans(&mut s, loc, pts);
+                if j < blk.stmts.len() {
+                    let st = &blk.stmts[j];
+                    self.check_stmt_access(&s, st, loc);
+                    self.loan_effect(&mut s, st, loc);
+                } else {
+                    self.check_term_access(&s, blk.term(), loc);
+                }
+            }
+        }
+        // 関数の外へ漏れるローン（局所変数への参照を返す）
+        for li in 0..nl {
+            let l = self.loans[li].clone();
+            let r = l.region as usize;
+            if r >= ends.len() || ends[r].is_empty() {
+                continue;
+            }
+            if self.borrows_local_storage(&l.place) {
+                let name = self.place_name(&l.place);
+                let d = Diagnostic::error("E3004", "borrowck-escaping-local")
+                    .arg("name", &name)
+                    .span(l.span)
+                    .primary_label("borrowck-escaping-local.label")
+                    .note("borrowck-escaping-local.note");
+                self.err(d, "E3004");
+            }
+        }
+    }
+
+    /// 借用の先が関数の局所変数の領域か（参照外しを経由しない）
+    fn borrows_local_storage(&self, p: &Place) -> bool {
+        !p.has_deref()
+    }
+
+    fn kill_dead_loans(&self, s: &mut BitSet, loc: Loc, pts: &[BitSet]) {
+        let p = self.pt(loc);
+        let ids: Vec<usize> = s.iter().collect();
+        for li in ids {
+            let r = self.loans[li].region as usize;
+            if !pts[r].contains(p) {
+                s.remove(li);
+            }
+        }
+    }
+
+    fn loan_effect(&self, s: &mut BitSet, st: &Statement, loc: Loc) {
+        if let StmtKind::Assign(dest, _) = &st.kind {
+            // 局所変数全体への再代入は、その変数の参照外しを経由したローンを消す
+            if dest.is_local() {
+                let ids: Vec<usize> = s.iter().collect();
+                for li in ids {
+                    let lp = &self.loans[li].place;
+                    if lp.local == dest.local && lp.has_deref() {
+                        s.remove(li);
+                    }
+                }
+            }
+        }
+        if let Some(li) = self.loan_at.get(&loc) {
+            s.insert(*li);
+        }
+        if let StmtKind::StorageDead(_) = st.kind {}
+    }
+
+    fn places_overlap(a: &Place, b: &Place) -> bool {
+        if a.local != b.local {
+            return false;
+        }
+        for (x, y) in a.proj.iter().zip(b.proj.iter()) {
+            match (x, y) {
+                (Proj::Field(i, _), Proj::Field(j, _)) if i != j => return false,
+                (Proj::ConstIndex(i), Proj::ConstIndex(j)) if i != j => return false,
+                (Proj::Downcast(i), Proj::Downcast(j)) if i != j => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// 2段階借用が既に有効化されたか（一時変数が使われた後か）
+    fn is_activated(&self, li: usize, at: Loc) -> bool {
+        let l = &self.loans[li];
+        let Some(t) = l.temp else { return true };
+        // 同じブロック内で、作成位置から at までにその一時変数が使われていれば有効化済み
+        if l.loc.bb != at.bb {
+            return true;
+        }
+        let blk = &self.body.blocks[at.bb as usize];
+        for j in (l.loc.idx + 1)..at.idx.min(blk.stmts.len()) {
+            let mut used = false;
+            if let StmtKind::Assign(_, rv) = &blk.stmts[j].kind {
+                visit_rvalue_places(rv, &mut |p| {
+                    if p.local == t {
+                        used = true
+                    }
+                });
+            }
+            if used {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn access(&mut self, s: &BitSet, place: &Place, kind: Access, loc: Loc, span: Span) {
+        let ids: Vec<usize> = s.iter().collect();
+        for li in ids {
+            let l = self.loans[li].clone();
+            if !Self::places_overlap(&l.place, place) {
+                continue;
+            }
+            if self.loan_at.get(&loc) == Some(&li) {
+                continue;
+            }
+            // 共有参照の先への読み出しは常に可
+            let loan_mut = match l.kind {
+                BorrowKind::Shared => false,
+                BorrowKind::Mut => true,
+                BorrowKind::TwoPhase => self.is_activated(li, loc),
+            };
+            // 2段階借用の一時変数そのものの使用（有効化）は衝突しない
+            if l.temp == Some(place.local) {
+                continue;
+            }
+            // 参照の先を借用したローンは、参照そのものの解放では無効にならない
+            if kind == Access::Dead && l.place.has_deref() {
+                continue;
+            }
+            // 借用した参照を通した読み書き（*r）は衝突ではない：再借用の連鎖
+            if place.has_deref() && !l.place.has_deref() && place.local != l.place.local {
+                continue;
+            }
+            let conflict = match kind {
+                Access::Read => loan_mut,
+                Access::Write | Access::Move | Access::BorrowMut | Access::Dead => true,
+                Access::BorrowShared => loan_mut,
+            };
+            if !conflict {
+                continue;
+            }
+            // 共有参照の先にある値が、それ自身の参照（借用元とは別）を経由して読まれる場合
+            let name = self.place_name(place);
+            let lname = self.place_name(&l.place);
+            let d = match kind {
+                Access::BorrowMut if !loan_mut => Diagnostic::error("E3002", "borrowck-mut-while-shared")
+                    .arg("name", &lname)
+                    .span(span)
+                    .primary_label("borrowck-mut-while-shared.mut-here")
+                    .label(l.span, "borrowck-mut-while-shared.borrowed-here")
+                    .note("borrowck-mut-while-shared.note"),
+                Access::BorrowMut => Diagnostic::error("E3017", "borrowck-mut-twice")
+                    .arg("name", &lname)
+                    .span(span)
+                    .primary_label("borrowck-mut-twice.second")
+                    .label(l.span, "borrowck-mut-twice.first"),
+                Access::BorrowShared | Access::Read => Diagnostic::error("E3016", "borrowck-shared-while-mut")
+                    .arg("name", &lname)
+                    .span(span)
+                    .primary_label("borrowck-shared-while-mut.use")
+                    .label(l.span, "borrowck-shared-while-mut.borrowed-here"),
+                Access::Write => Diagnostic::error("E3018", "borrowck-assign-while-borrowed")
+                    .arg("name", &name)
+                    .span(span)
+                    .primary_label("borrowck-assign-while-borrowed.label")
+                    .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
+                Access::Move => Diagnostic::error("E3006", "borrowck-move-while-borrowed")
+                    .arg("name", &name)
+                    .span(span)
+                    .primary_label("borrowck-move-while-borrowed.label")
+                    .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
+                Access::Dead => Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
+                    .arg("name", &lname)
+                    .span(l.span)
+                    .primary_label("borrowck-does-not-live-long-enough.label")
+                    .label(span, "borrowck-does-not-live-long-enough.dropped"),
+            };
+            let key = match kind {
+                Access::Dead => "E3003",
+                Access::Move => "E3006",
+                Access::Write => "E3018",
+                Access::BorrowMut if !loan_mut => "E3002",
+                Access::BorrowMut => "E3017",
+                _ => "E3016",
+            };
+            // 一時変数どうしの衝突は内部的なもののため、利用者の変数が関わる場合のみ報告
+            if self.local_name(place.local).is_none() && self.local_name(l.place.local).is_none() {
+                continue;
+            }
+            self.err(d, key);
+            return;
+        }
+    }
+
+    fn check_stmt_access(&mut self, s: &BitSet, st: &Statement, loc: Loc) {
+        match &st.kind {
+            StmtKind::Assign(dest, rv) => {
+                self.check_rvalue_access(s, rv, loc, st.span);
+                self.access(s, dest, Access::Write, loc, st.span);
+            }
+            StmtKind::StorageDead(l) => {
+                self.access(s, &Place::local(*l), Access::Dead, loc, st.span);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_rvalue_access(&mut self, s: &BitSet, rv: &Rvalue, loc: Loc, span: Span) {
+        match rv {
+            Rvalue::Ref(BorrowKind::Shared, p) => self.access(s, p, Access::BorrowShared, loc, span),
+            Rvalue::Ref(BorrowKind::Mut, p) => self.access(s, p, Access::BorrowMut, loc, span),
+            Rvalue::Ref(BorrowKind::TwoPhase, p) => self.access(s, p, Access::BorrowShared, loc, span),
+            Rvalue::AddrOf(_, p) | Rvalue::Len(p) | Rvalue::Discriminant(p) => self.access(s, p, Access::Read, loc, span),
+            _ => visit_rvalue_ops(rv, &mut |o| match o {
+                Operand::Copy(p) => self.access(s, p, Access::Read, loc, span),
+                Operand::Move(p) => self.access(s, p, Access::Move, loc, span),
+                _ => {}
+            }),
+        }
+    }
+
+    fn check_term_access(&mut self, s: &BitSet, t: &Terminator, loc: Loc) {
+        let span = t.span;
+        let op = |ck: &mut Self, o: &Operand| match o {
+            Operand::Copy(p) => ck.access(s, p, Access::Read, loc, span),
+            Operand::Move(p) => ck.access(s, p, Access::Move, loc, span),
+            _ => {}
+        };
+        match &t.kind {
+            TermKind::Call { func, args, dest, .. } => {
+                op(self, func);
+                // 2段階借用はここで有効化される：可変借用として他のローンと照合
+                for a in args {
+                    if let Operand::Move(p) | Operand::Copy(p) = a {
+                        if p.is_local() {
+                            let tp: Vec<usize> = s.iter().filter(|li| self.loans[*li].temp == Some(p.local)).collect();
+                            for li in tp {
+                                let lp = self.loans[li].place.clone();
+                                let mut others = s.clone();
+                                others.remove(li);
+                                // 自分より後に作られた共有借用（引数の評価中のもの）は既に死んでいる
+                                self.access(&others, &lp, Access::BorrowMut, loc, span);
+                            }
+                        }
+                    }
+                    op(self, a);
+                }
+                self.access(s, dest, Access::Write, loc, span);
+            }
+            TermKind::Drop { place, .. } => {
+                if self.tcx.may_need_drop(&place_ty(self.body, self.tcx, place)) {
+                    self.access(s, place, Access::Dead, loc, span);
+                }
+            }
+            TermKind::SwitchInt { discr, .. } => op(self, discr),
+            TermKind::Assert { cond, .. } => op(self, cond),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Access {
+    Read,
+    Write,
+    Move,
+    BorrowShared,
+    BorrowMut,
+    Dead,
+}
+
+// ================= drop elaboration =================
+
+/// 初期化状態に応じて Drop を削除・条件付き化する（詳細設計書 6.3）
+pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
+    let mut md = MoveData::new(body);
+    let entry = init_dataflow(body, &mut md);
+    // 各 Drop 位置の状態
+    let mut plans: Vec<(BB, DropPlan)> = vec![];
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let TermKind::Drop { place, target } = &blk.term().kind else { continue };
+        if !tcx.may_need_drop(&place_ty(body, tcx, place)) {
+            plans.push((bi as BB, DropPlan::Remove(*target)));
+            continue;
+        }
+        let Some(mp) = md.path_of(place, false) else { continue };
+        let mut s = entry[bi].clone();
+        if s.maybe_init.is_empty() && s.maybe_uninit.is_empty() && bi != 0 {
+            plans.push((bi as BB, DropPlan::Remove(*target)));
+            continue;
+        }
+        let mut ia = InitAnalysis { md: &mut md };
+        for st in &blk.stmts {
+            ia.stmt(&mut s, st);
+        }
+        let mut d = vec![];
+        md.descendants(mp, &mut d);
+        let any_init = d.iter().any(|x| s.maybe_init.contains(*x));
+        let all_init = d.iter().all(|x| !s.maybe_uninit.contains(*x));
+        if !any_init {
+            plans.push((bi as BB, DropPlan::Remove(*target)));
+        } else if all_init {
+            // 無条件に解放
+        } else {
+            let partial = d.len() > 1 && !s.maybe_uninit.contains(mp) || md.paths[mp].children.iter().any(|c| s.maybe_uninit.contains(*c) && s.maybe_init.contains(mp));
+            let _ = partial;
+            plans.push((bi as BB, DropPlan::Flag(mp)));
+        }
+    }
+    // 条件付きのものはフラグを用意する
+    let mut flags: HashMap<usize, Local> = HashMap::new();
+    for (_, p) in &plans {
+        if let DropPlan::Flag(mp) = p {
+            if !flags.contains_key(mp) {
+                body.locals.push(LocalDecl { ty: Ty::bool(), mutable: true, name: None, span: Span::DUMMY, is_user: false });
+                flags.insert(*mp, (body.locals.len() - 1) as Local);
+            }
+        }
+    }
+    for (bi, p) in &plans {
+        let blk = &mut body.blocks[*bi as usize];
+        match p {
+            DropPlan::Remove(t) => {
+                let span = blk.term().span;
+                blk.term = Some(Terminator { kind: TermKind::Goto(*t), span });
+            }
+            DropPlan::Flag(mp) => {
+                let flag = flags[mp];
+                let TermKind::Drop { place, target } = blk.term().kind.clone() else { continue };
+                let span = blk.term().span;
+                // 部分的にムーブされた構造体は、残ったフィールドごとに解放する
+                let drop_bb = body.blocks.len() as BB;
+                body.blocks.push(BlockData {
+                    stmts: vec![],
+                    term: Some(Terminator { kind: TermKind::Drop { place: place.clone(), target }, span }),
+                    is_unsafe: false,
+                });
+                let blk = &mut body.blocks[*bi as usize];
+                blk.term = Some(Terminator {
+                    kind: TermKind::SwitchInt { discr: Operand::Copy(Place::local(flag)), targets: vec![(0, target)], otherwise: drop_bb },
+                    span,
+                });
+            }
+        }
+    }
+    if flags.is_empty() {
+        body.elaborated = true;
+        return;
+    }
+    // フラグの更新：初期化で true、ムーブ・解放で false
+    let nb = body.blocks.len();
+    for bi in 0..nb {
+        let mut new_stmts = vec![];
+        let stmts = std::mem::take(&mut body.blocks[bi].stmts);
+        for st in stmts {
+            let span = st.span;
+            let mut after: Vec<Statement> = vec![];
+            if let StmtKind::Assign(dest, rv) = &st.kind {
+                visit_rvalue_ops(rv, &mut |o| {
+                    if let Operand::Move(p) = o {
+                        if let Some(mp) = md.path_of(p, false) {
+                            for (fp, fl) in &flags {
+                                if md.ancestors(mp).contains(fp) || md.ancestors(*fp).contains(&mp) {
+                                    after.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(false))), span });
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some(mp) = md.path_of(dest, false) {
+                    for (fp, fl) in &flags {
+                        if *fp == mp || md.ancestors(*fp).contains(&mp) {
+                            after.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(true))), span });
+                        }
+                    }
+                }
+            }
+            if let StmtKind::StorageLive(l) | StmtKind::StorageDead(l) = &st.kind {
+                let root = md.local_root[*l as usize];
+                for (fp, fl) in &flags {
+                    if md.paths[*fp].local == *l || *fp == root {
+                        after.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(false))), span });
+                    }
+                }
+            }
+            new_stmts.push(st);
+            new_stmts.extend(after);
+        }
+        // 呼出しの引数のムーブ・戻り値の初期化
+        let term = body.blocks[bi].term.clone();
+        if let Some(Terminator { kind: TermKind::Call { args, dest, target, .. }, span }) = &term {
+            for a in args {
+                if let Operand::Move(p) = a {
+                    if let Some(mp) = md.path_of(p, false) {
+                        for (fp, fl) in &flags {
+                            if md.ancestors(mp).contains(fp) || md.ancestors(*fp).contains(&mp) {
+                                new_stmts.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(false))), span: *span });
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(t), Some(mp)) = (target, md.path_of(dest, false)) {
+                let mut sets = vec![];
+                for (fp, fl) in &flags {
+                    if *fp == mp || md.ancestors(*fp).contains(&mp) {
+                        sets.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(true))), span: *span });
+                    }
+                }
+                if !sets.is_empty() {
+                    // 戻り先の手前に新しいブロックを挟む
+                    let nbb = body.blocks.len() as BB;
+                    body.blocks.push(BlockData { stmts: sets, term: Some(Terminator { kind: TermKind::Goto(*t), span: *span }), is_unsafe: false });
+                    if let Some(Terminator { kind: TermKind::Call { target, .. }, .. }) = &mut body.blocks[bi].term {
+                        *target = Some(nbb);
+                    }
+                }
+            }
+        }
+        if let Some(Terminator { kind: TermKind::Drop { place, .. }, span }) = &term {
+            if let Some(mp) = md.path_of(place, false) {
+                for (fp, fl) in &flags {
+                    if *fp == mp {
+                        new_stmts.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(false))), span: *span });
+                    }
+                }
+            }
+        }
+        body.blocks[bi].stmts = new_stmts;
+    }
+    // 入口：引数は true、その他は false
+    let mut init_stmts = vec![];
+    for (fp, fl) in &flags {
+        let l = md.paths[*fp].local as usize;
+        let v = l >= 1 && l <= body.arg_count;
+        init_stmts.push(Statement { kind: StmtKind::Assign(Place::local(*fl), Rvalue::Use(Operand::bool(v))), span: Span::DUMMY });
+    }
+    let mut b0 = std::mem::take(&mut body.blocks[0].stmts);
+    init_stmts.append(&mut b0);
+    body.blocks[0].stmts = init_stmts;
+    body.elaborated = true;
+}
+
+enum DropPlan {
+    Remove(BB),
+    Flag(usize),
+}
+
+pub fn borrowck_all(tcx: &mut Tcx) {
+    let mut ds: Vec<DefId> = tcx.mir.keys().copied().collect();
+    ds.sort();
+    for d in &ds {
+        let body = tcx.mir[d].clone();
+        if let Some(v) = check_body_regions(tcx, &body, false) {
+            let params = tcx.all_generic_params(*d);
+            if params.iter().any(|p| p.infer_from_body) {
+                tcx.inferred_outlives.borrow_mut().insert(*d, v);
+            }
+        }
+    }
+    let subs: Vec<(DefId, u32)> = tcx.mir_sub.keys().copied().collect();
+    for k in &subs {
+        let body = tcx.mir_sub[k].clone();
+        check_body_regions(tcx, &body, false);
+    }
+    if tcx.diags.has_errors() {
+        return;
+    }
+    for d in ds {
+        let mut b = (*tcx.mir[&d]).clone();
+        elaborate_drops(tcx, &mut b);
+        tcx.mir.insert(d, Rc::new(b));
+    }
+    for k in subs {
+        let mut b = (*tcx.mir_sub[&k]).clone();
+        elaborate_drops(tcx, &mut b);
+        tcx.mir_sub.insert(k, Rc::new(b));
+    }
+}

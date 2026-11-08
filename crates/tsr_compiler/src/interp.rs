@@ -1,0 +1,1570 @@
+//! MIR インタプリタ（詳細設計書 8章）。
+//!
+//! メモリは「割当て単位ごとの独立したバイト列」で表し、ポインタは「割当てID＋オフセット」
+//! で持つ（来歴 provenance）。範囲外アクセス・解放後使用・未初期化の読み出しを確実に検出する。
+//! コンパイル時評価（サンドボックス、I/O 禁止、命令数・メモリ・呼出し深さの上限）と、
+//! プログラム全体を実行して未定義動作を検出するモード（tsr run --interp）の両方に使う。
+
+use crate::ctx::*;
+use crate::layout::{Layout, LayoutCx, Prim, Variants};
+use crate::mir::*;
+use crate::mono::{mono_ty, InstKind, Instance};
+use crate::ty::*;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::rc::Rc;
+use tsr_diag::{Diagnostic, Span};
+use tsr_syntax::ast::BinOp;
+
+// ---------------- 評価結果（コード生成に渡す定数） ----------------
+
+#[derive(Debug, PartialEq)]
+pub struct ConstAlloc {
+    pub bytes: Vec<u8>,
+    /// (オフセット, 指す先, 指す先でのオフセット)
+    pub relocs: Vec<(u64, Rc<ConstAlloc>, u64)>,
+    pub align: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstValue {
+    pub alloc: Rc<ConstAlloc>,
+}
+
+// ---------------- メモリ ----------------
+
+type AllocId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocKind {
+    Stack,
+    Heap,
+    Static,
+}
+
+#[derive(Clone, Debug)]
+struct Alloc {
+    data: Vec<u8>,
+    init: Vec<bool>,
+    prov: BTreeMap<usize, AllocId>,
+    kind: AllocKind,
+    live: bool,
+    align: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ptr {
+    alloc: Option<AllocId>,
+    off: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Bytes {
+    data: Vec<u8>,
+    init: Vec<bool>,
+    prov: Vec<(usize, AllocId)>,
+}
+
+impl Bytes {
+    fn zeroed(n: usize) -> Bytes {
+        Bytes { data: vec![0; n], init: vec![true; n], prov: vec![] }
+    }
+    fn from_u128(v: u128, n: usize) -> Bytes {
+        let mut b = Bytes::zeroed(n);
+        b.data.copy_from_slice(&v.to_le_bytes()[..n]);
+        b
+    }
+    fn to_u128(&self) -> u128 {
+        let mut a = [0u8; 16];
+        a[..self.data.len().min(16)].copy_from_slice(&self.data[..self.data.len().min(16)]);
+        u128::from_le_bytes(a)
+    }
+    fn ptr(&self, at: usize) -> Ptr {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&self.data[at..at + 8]);
+        let off = u64::from_le_bytes(a);
+        let alloc = self.prov.iter().find(|(o, _)| *o == at).map(|x| x.1);
+        match alloc {
+            Some(id) => Ptr { alloc: Some(id), off },
+            None => Ptr { alloc: None, off },
+        }
+    }
+    fn set_ptr(&mut self, at: usize, p: Ptr) {
+        self.data[at..at + 8].copy_from_slice(&p.off.to_le_bytes());
+        for i in at..at + 8 {
+            self.init[i] = true;
+        }
+        self.prov.retain(|(o, _)| *o != at);
+        if let Some(a) = p.alloc {
+            self.prov.push((at, a));
+        }
+    }
+    fn slice(&self, at: usize, n: usize) -> Bytes {
+        Bytes {
+            data: self.data[at..at + n].to_vec(),
+            init: self.init[at..at + n].to_vec(),
+            prov: self.prov.iter().filter(|(o, _)| *o >= at && *o < at + n).map(|(o, a)| (o - at, *a)).collect(),
+        }
+    }
+    fn write(&mut self, at: usize, b: &Bytes) {
+        let n = b.data.len();
+        self.data[at..at + n].copy_from_slice(&b.data);
+        self.init[at..at + n].copy_from_slice(&b.init);
+        self.prov.retain(|(o, _)| *o < at || *o >= at + n);
+        for (o, a) in &b.prov {
+            self.prov.push((o + at, *a));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// コンパイル時評価：I/O 禁止、利用者コードの unsafe 禁止
+    Comptime,
+    /// プログラム全体の実行（未定義動作の検出）
+    Run,
+}
+
+pub struct Interp<'a> {
+    tcx: &'a Tcx,
+    lcx: &'a LayoutCx,
+    mode: Mode,
+    allocs: Vec<Alloc>,
+    steps: u64,
+    max_steps: u64,
+    mem_used: u64,
+    max_mem: u64,
+    depth: u32,
+    max_depth: u32,
+    str_cache: HashMap<Vec<u8>, AllocId>,
+    pub out: Vec<u8>,
+    panic_hook: Option<Ptr>,
+    panicking: bool,
+    fn_ptrs: Vec<Instance>,
+    call_stack: Vec<(DefId, Span)>,
+    pub exit_code: Option<i32>,
+}
+
+pub enum Halt {
+    Error(String, Span),
+    Panic(String),
+    Exit(i32),
+}
+
+type R<T> = Result<T, Halt>;
+
+struct Frame {
+    locals: Vec<Option<AllocId>>,
+    tys: Vec<Ty>,
+    substs: Substs,
+}
+
+#[derive(Clone, Debug)]
+struct PlaceRef {
+    ptr: Ptr,
+    meta: Option<u64>,
+    ty: Ty,
+    variant: Option<u32>,
+}
+
+const FN_PTR_BASE: u64 = 0x7000_0000_0000;
+
+impl<'a> Interp<'a> {
+    pub fn new(tcx: &'a Tcx, lcx: &'a LayoutCx, mode: Mode) -> Self {
+        let o = &tcx.opts;
+        Interp {
+            tcx,
+            lcx,
+            mode,
+            allocs: vec![],
+            steps: 0,
+            max_steps: if mode == Mode::Comptime { if o.comptime_max_steps > 0 { o.comptime_max_steps } else { 100_000_000 } } else { u64::MAX },
+            mem_used: 0,
+            max_mem: if mode == Mode::Comptime { if o.comptime_max_memory > 0 { o.comptime_max_memory } else { 512 << 20 } } else { 8 << 30 },
+            depth: 0,
+            max_depth: if mode == Mode::Comptime { if o.comptime_max_depth > 0 { o.comptime_max_depth } else { 1024 } } else { 20000 },
+            str_cache: HashMap::new(),
+            out: vec![],
+            panic_hook: None,
+            panicking: false,
+            fn_ptrs: vec![],
+            call_stack: vec![],
+            exit_code: None,
+        }
+    }
+
+    fn layout(&self, t: &Ty) -> Rc<Layout> {
+        self.lcx.of(self.tcx, t)
+    }
+
+    fn err<T>(&self, msg: impl Into<String>, span: Span) -> R<T> {
+        Err(Halt::Error(msg.into(), span))
+    }
+
+    fn alloc(&mut self, size: u64, align: u64, kind: AllocKind, span: Span) -> R<AllocId> {
+        self.mem_used += size;
+        if self.mem_used > self.max_mem {
+            return self.err(format!("memory limit exceeded ({} bytes)", self.max_mem), span);
+        }
+        self.allocs.push(Alloc {
+            data: vec![0; size as usize],
+            init: vec![false; size as usize],
+            prov: BTreeMap::new(),
+            kind,
+            live: true,
+            align,
+        });
+        Ok(self.allocs.len() - 1)
+    }
+
+    fn check_access(&self, p: Ptr, n: u64, span: Span) -> R<AllocId> {
+        let Some(a) = p.alloc else {
+            if n == 0 {
+                return Ok(usize::MAX);
+            }
+            return self.err(if p.off == 0 { "null pointer dereference".to_string() } else { "dereference of a dangling pointer (no allocation)".to_string() }, span);
+        };
+        let al = &self.allocs[a];
+        if !al.live {
+            return self.err("use after free: the allocation has already been freed", span);
+        }
+        if p.off + n > al.data.len() as u64 {
+            return self.err(format!("out-of-bounds memory access: offset {} + {} exceeds allocation of {} bytes", p.off, n, al.data.len()), span);
+        }
+        Ok(a)
+    }
+
+    fn read(&self, p: Ptr, n: u64, span: Span) -> R<Bytes> {
+        let a = self.check_access(p, n, span)?;
+        if n == 0 {
+            return Ok(Bytes::default());
+        }
+        let al = &self.allocs[a];
+        let o = p.off as usize;
+        let n = n as usize;
+        Ok(Bytes {
+            data: al.data[o..o + n].to_vec(),
+            init: al.init[o..o + n].to_vec(),
+            prov: al.prov.range(o..o + n).map(|(k, v)| (k - o, *v)).collect(),
+        })
+    }
+
+    fn write(&mut self, p: Ptr, b: &Bytes, span: Span) -> R<()> {
+        let n = b.data.len() as u64;
+        let a = self.check_access(p, n, span)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if self.allocs[a].kind == AllocKind::Static {
+            return self.err("write to read-only (static) memory", span);
+        }
+        let al = &mut self.allocs[a];
+        let o = p.off as usize;
+        al.data[o..o + n as usize].copy_from_slice(&b.data);
+        al.init[o..o + n as usize].copy_from_slice(&b.init);
+        let keys: Vec<usize> = al.prov.range(o.saturating_sub(7)..o + n as usize).map(|(k, _)| *k).collect();
+        for k in keys {
+            al.prov.remove(&k);
+        }
+        for (off, id) in &b.prov {
+            al.prov.insert(o + off, *id);
+        }
+        Ok(())
+    }
+
+    fn read_scalar(&self, p: Ptr, n: u64, span: Span) -> R<Bytes> {
+        let b = self.read(p, n, span)?;
+        if b.init.iter().any(|x| !x) {
+            return self.err("read of uninitialized memory", span);
+        }
+        Ok(b)
+    }
+
+    fn static_str(&mut self, s: &[u8]) -> R<AllocId> {
+        if let Some(a) = self.str_cache.get(s) {
+            return Ok(*a);
+        }
+        let a = self.alloc(s.len() as u64, 1, AllocKind::Static, Span::DUMMY)?;
+        self.allocs[a].data.copy_from_slice(s);
+        self.allocs[a].init.iter_mut().for_each(|x| *x = true);
+        self.str_cache.insert(s.to_vec(), a);
+        Ok(a)
+    }
+
+    fn fat(&self, p: Ptr, meta: u64) -> Bytes {
+        let mut b = Bytes::zeroed(16);
+        b.set_ptr(0, p);
+        b.data[8..16].copy_from_slice(&meta.to_le_bytes());
+        b
+    }
+
+    fn fn_ptr(&mut self, inst: Instance) -> Ptr {
+        let idx = match self.fn_ptrs.iter().position(|i| *i == inst) {
+            Some(i) => i,
+            None => {
+                self.fn_ptrs.push(inst);
+                self.fn_ptrs.len() - 1
+            }
+        };
+        Ptr { alloc: None, off: FN_PTR_BASE + idx as u64 * 16 }
+    }
+
+    // ---------------- entry points ----------------
+
+    pub fn call_instance(&mut self, inst: &Instance, args: Vec<Bytes>, span: Span) -> R<Bytes> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.depth -= 1;
+            let trace: Vec<String> = self.call_stack.iter().rev().take(10).map(|(d, _)| self.tcx.def_path(*d)).collect();
+            return self.err(format!("call depth limit {} exceeded (recent calls: {})", self.max_depth, trace.join(" <- ")), span);
+        }
+        let r = self.call_inner(inst, args, span);
+        self.depth -= 1;
+        r
+    }
+
+    fn call_inner(&mut self, inst: &Instance, args: Vec<Bytes>, span: Span) -> R<Bytes> {
+        if let InstKind::Item(d) = &inst.kind {
+            let sig = self.tcx.fn_sigs.get(d);
+            if let Some(sig) = sig {
+                if sig.abi_c && !sig.has_body {
+                    return self.extern_call(*d, &args, span);
+                }
+            }
+        }
+        let body = match self.tcx.instance_mir(inst) {
+            Some(b) => b,
+            None => return self.err(format!("cannot evaluate `{}`: no body available", self.inst_name(inst)), span),
+        };
+        let owner = body.owner;
+        self.call_stack.push((owner, span));
+        let r = self.run_body(&body, &inst.substs, args);
+        self.call_stack.pop();
+        r
+    }
+
+    fn inst_name(&self, inst: &Instance) -> String {
+        match &inst.kind {
+            InstKind::Item(d) | InstKind::Intrinsic(d) => self.tcx.def_path(*d),
+            InstKind::Closure(d, _) => format!("{}::{{closure}}", self.tcx.def_path(*d)),
+            InstKind::DropGlue(t) => format!("drop<{}>", self.tcx.ty_str(t)),
+        }
+    }
+
+    fn is_library(&self, d: DefId) -> bool {
+        let p = self.tcx.def(d).package;
+        self.tcx.packages.get(p as usize).map(|x| x.is_std).unwrap_or(false)
+    }
+
+    fn run_body(&mut self, body: &Body, substs: &Substs, args: Vec<Bytes>) -> R<Bytes> {
+        let tys: Vec<Ty> = body.locals.iter().map(|l| mono_ty(self.tcx, &l.ty, substs)).collect();
+        let mut frame = Frame { locals: vec![None; body.locals.len()], tys, substs: substs.clone() };
+        // 戻り値と引数は最初から領域を持つ
+        for i in 0..=body.arg_count {
+            let l = self.layout(&frame.tys[i].clone());
+            let a = self.alloc(l.size, l.align, AllocKind::Stack, body.span)?;
+            frame.locals[i] = Some(a);
+        }
+        for (i, a) in args.into_iter().enumerate() {
+            let id = frame.locals[i + 1].unwrap();
+            if !a.data.is_empty() {
+                self.write(Ptr { alloc: Some(id), off: 0 }, &a, body.span)?;
+            }
+        }
+        let user_code = !self.is_library(body.owner);
+        let mut bb: BB = 0;
+        loop {
+            let blk = &body.blocks[bb as usize];
+            if blk.is_unsafe && self.mode == Mode::Comptime && user_code {
+                return self.err("`unsafe` code cannot run at compile time", blk.term().span);
+            }
+            for st in &blk.stmts {
+                self.steps += 1;
+                if self.steps > self.max_steps {
+                    return self.err(format!("instruction limit of {} exceeded (possible infinite loop); raise it with `[comptime] max_steps` in Tsurugi.toml", self.max_steps), st.span);
+                }
+                self.stmt(&mut frame, st)?;
+            }
+            let t = blk.term();
+            self.steps += 1;
+            match &t.kind {
+                TermKind::Goto(b) => bb = *b,
+                TermKind::SwitchInt { discr, targets, otherwise } => {
+                    let v = self.operand(&mut frame, discr, t.span)?;
+                    if v.init.iter().any(|x| !x) {
+                        return self.err("branch on uninitialized value", t.span);
+                    }
+                    let x = v.to_u128();
+                    bb = targets.iter().find(|(val, _)| *val == x).map(|x| x.1).unwrap_or(*otherwise);
+                }
+                TermKind::Return => {
+                    let rid = frame.locals[0].unwrap();
+                    let n = self.layout(&frame.tys[0].clone()).size;
+                    let r = self.read(Ptr { alloc: Some(rid), off: 0 }, n, t.span)?;
+                    for a in frame.locals.iter().flatten() {
+                        self.allocs[*a].live = false;
+                        self.mem_used = self.mem_used.saturating_sub(self.allocs[*a].data.len() as u64);
+                    }
+                    return Ok(r);
+                }
+                TermKind::Unreachable => return self.err("entered unreachable code (undefined behavior)", t.span),
+                TermKind::Drop { place, target } => {
+                    let pr = self.place(&mut frame, place, t.span)?;
+                    self.drop_in_place(pr.ptr, &pr.ty, t.span)?;
+                    bb = *target;
+                }
+                TermKind::Assert { cond, expected, msg, target } => {
+                    let v = self.operand(&mut frame, cond, t.span)?;
+                    if (v.to_u128() != 0) != *expected {
+                        let m = match msg {
+                            AssertMsg::Bounds { len, index } => {
+                                let l = self.operand(&mut frame, len, t.span)?.to_u128();
+                                let i = self.operand(&mut frame, index, t.span)?.to_u128();
+                                format!("index out of bounds: the len is {} but the index is {}", l, i)
+                            }
+                            AssertMsg::Overflow(op) => format!("attempt to {} with overflow", match op {
+                                BinOp::Add => "add",
+                                BinOp::Sub => "subtract",
+                                BinOp::Mul => "multiply",
+                                BinOp::Div => "divide",
+                                BinOp::Shl => "shift left",
+                                BinOp::Shr => "shift right",
+                                _ => "compute",
+                            }),
+                            AssertMsg::NegOverflow => "attempt to negate with overflow".into(),
+                            AssertMsg::DivZero => "attempt to divide by zero".into(),
+                            AssertMsg::RemZero => "attempt to calculate the remainder with a divisor of zero".into(),
+                        };
+                        return self.do_panic(m, t.span);
+                    }
+                    bb = *target;
+                }
+                TermKind::Call { func, args, dest, target } => {
+                    self.call_term(&mut frame, func, args, dest, t.span)?;
+                    match target {
+                        Some(b) => bb = *b,
+                        None => return self.err("returned from a function that never returns", t.span),
+                    }
+                }
+            }
+        }
+    }
+
+    fn do_panic(&mut self, msg: String, span: Span) -> R<Bytes> {
+        if self.mode == Mode::Comptime {
+            return Err(Halt::Panic(msg));
+        }
+        // 実行モード：std のパニック処理を呼ぶ（フックを含む）
+        let loc = self.loc_str(span);
+        let p = self.tcx.lang_item("panic_impl");
+        let ma = self.static_str(msg.as_bytes())?;
+        let la = self.static_str(loc.as_bytes())?;
+        let m = self.fat(Ptr { alloc: Some(ma), off: 0 }, msg.len() as u64);
+        let l = self.fat(Ptr { alloc: Some(la), off: 0 }, loc.len() as u64);
+        self.call_instance(&Instance::item(p, empty_substs()), vec![m, l], span)
+    }
+
+    fn loc_str(&self, span: Span) -> String {
+        if span.is_dummy() {
+            return "<unknown>".into();
+        }
+        let f = self.tcx.sm.file(span.file);
+        let (l, c) = f.line_col(span.lo);
+        format!("{}:{}:{}", f.path, l, c)
+    }
+
+    // ---------------- places / operands ----------------
+
+    fn local_alloc(&mut self, f: &mut Frame, l: Local, span: Span) -> R<AllocId> {
+        if let Some(a) = f.locals[l as usize] {
+            if self.allocs[a].live {
+                return Ok(a);
+            }
+        }
+        let t = f.tys[l as usize].clone();
+        let lay = self.layout(&t);
+        let a = self.alloc(lay.size, lay.align, AllocKind::Stack, span)?;
+        f.locals[l as usize] = Some(a);
+        Ok(a)
+    }
+
+    fn field_ty(&self, t: &Ty, variant: Option<u32>, i: u32, fallback: &Ty, substs: &Substs) -> Ty {
+        match t.kind() {
+            TyKind::Adt(d, s) => {
+                let a = self.tcx.adt(*d);
+                match a.variants.get(variant.unwrap_or(0) as usize).and_then(|v| v.fields.get(i as usize)) {
+                    Some(f) => mono_ty(self.tcx, &f.ty, s),
+                    None => mono_ty(self.tcx, fallback, substs),
+                }
+            }
+            TyKind::Tuple(v) => v.get(i as usize).cloned().unwrap_or_else(Ty::error),
+            _ => mono_ty(self.tcx, fallback, substs),
+        }
+    }
+
+    fn place(&mut self, f: &mut Frame, p: &Place, span: Span) -> R<PlaceRef> {
+        let a = self.local_alloc(f, p.local, span)?;
+        let mut r = PlaceRef { ptr: Ptr { alloc: Some(a), off: 0 }, meta: None, ty: f.tys[p.local as usize].clone(), variant: None };
+        for pr in p.proj.iter() {
+            r = match pr {
+                Proj::Deref => {
+                    let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                    if pointee.is_unsized() {
+                        let b = self.read_scalar(r.ptr, 16, span)?;
+                        let ptr = b.ptr(0);
+                        let meta = u64::from_le_bytes(b.data[8..16].try_into().unwrap());
+                        PlaceRef { ptr, meta: Some(meta), ty: pointee, variant: None }
+                    } else {
+                        let b = self.read_scalar(r.ptr, 8, span)?;
+                        let ptr = b.ptr(0);
+                        let sz = self.layout(&pointee).size;
+                        if sz > 0 {
+                            self.check_access(ptr, sz, span)?;
+                        }
+                        PlaceRef { ptr, meta: None, ty: pointee, variant: None }
+                    }
+                }
+                Proj::Field(i, fty) => {
+                    let off = self.lcx.field_offset(self.tcx, &r.ty, r.variant, *i);
+                    let ft = self.field_ty(&r.ty, r.variant, *i, fty, &f.substs);
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + off }, meta: None, ty: ft, variant: None }
+                }
+                Proj::Index(l) => {
+                    let la = self.local_alloc(f, *l, span)?;
+                    let idx = self.read_scalar(Ptr { alloc: Some(la), off: 0 }, 8, span)?.to_u128() as u64;
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let el = self.layout(&et);
+                    let stride = el.size.div_ceil(el.align.max(1)) * el.align.max(1);
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + idx * stride }, meta: None, ty: et, variant: None }
+                }
+                Proj::ConstIndex(i) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + i * st }, meta: None, ty: et, variant: None }
+                }
+                Proj::Downcast(v) => PlaceRef { variant: Some(*v), ..r },
+            };
+        }
+        Ok(r)
+    }
+
+    fn operand_ty(&self, f: &Frame, o: &Operand) -> Ty {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let mut t = f.tys[p.local as usize].clone();
+                let mut variant = None;
+                for pr in p.proj.iter() {
+                    t = match pr {
+                        Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                        Proj::Field(i, ft) => {
+                            let r = self.field_ty(&t, variant, *i, ft, &f.substs);
+                            variant = None;
+                            r
+                        }
+                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                            TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                            _ => Ty::error(),
+                        },
+                        Proj::Downcast(v) => {
+                            variant = Some(*v);
+                            t
+                        }
+                    }
+                }
+                t
+            }
+            Operand::Const(c) => mono_ty(self.tcx, &c.ty, &f.substs),
+        }
+    }
+
+    fn operand(&mut self, f: &mut Frame, o: &Operand, span: Span) -> R<Bytes> {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let r = self.place(f, p, span)?;
+                let n = self.layout(&r.ty).size;
+                self.read(r.ptr, n, span)
+            }
+            Operand::Const(c) => self.constant(f, c, span),
+        }
+    }
+
+    fn constant(&mut self, f: &mut Frame, c: &Constant, span: Span) -> R<Bytes> {
+        let ty = mono_ty(self.tcx, &c.ty, &f.substs);
+        let lay = self.layout(&ty);
+        let n = lay.size as usize;
+        Ok(match &c.kind {
+            ConstKind::Int(v) => {
+                if matches!(lay.scalar, Some(Prim::F32)) {
+                    Bytes::from_u128((*v as f32).to_bits() as u128, 4)
+                } else if matches!(lay.scalar, Some(Prim::F64)) {
+                    Bytes::from_u128((*v as f64).to_bits() as u128, 8)
+                } else {
+                    Bytes::from_u128(*v, n)
+                }
+            }
+            ConstKind::Float(x) => {
+                if n == 4 {
+                    Bytes::from_u128((*x as f32).to_bits() as u128, 4)
+                } else {
+                    Bytes::from_u128(x.to_bits() as u128, 8)
+                }
+            }
+            ConstKind::Bool(b) => Bytes::from_u128(*b as u128, 1),
+            ConstKind::Char(ch) => Bytes::from_u128(*ch as u128, 4),
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) => Bytes::default(),
+            ConstKind::Str(s) => {
+                let a = self.static_str(s.as_bytes())?;
+                self.fat(Ptr { alloc: Some(a), off: 0 }, s.len() as u64)
+            }
+            ConstKind::ByteStr(b) => {
+                let a = self.static_str(b)?;
+                let mut x = Bytes::zeroed(8);
+                x.set_ptr(0, Ptr { alloc: Some(a), off: 0 });
+                x
+            }
+            ConstKind::Closure(d, e, s) => {
+                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(s, &f.substs)) };
+                let p = self.fn_ptr(inst);
+                let mut x = Bytes::zeroed(8);
+                x.set_ptr(0, p);
+                x
+            }
+            ConstKind::Item(d, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &f.substs));
+                let body = self.tcx.mir.get(d).cloned();
+                let Some(body) = body else { return self.err("constant has no body", span) };
+                self.depth += 1;
+                let r = self.run_body(&body, &s, vec![]);
+                self.depth -= 1;
+                r?
+            }
+            ConstKind::Comptime(d, e, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &f.substs));
+                let Some(body) = self.tcx.mir_sub.get(&(*d, *e)).cloned() else { return self.err("comptime block has no body", span) };
+                self.run_body(&body, &s, vec![])?
+            }
+            ConstKind::Value(cv) => self.import_const(&cv.alloc)?,
+        })
+    }
+
+    fn import_const(&mut self, a: &Rc<ConstAlloc>) -> R<Bytes> {
+        let mut b = Bytes { data: a.bytes.clone(), init: vec![true; a.bytes.len()], prov: vec![] };
+        for (off, target, toff) in &a.relocs {
+            let t = self.import_static(target)?;
+            b.set_ptr(*off as usize, Ptr { alloc: Some(t), off: *toff });
+        }
+        Ok(b)
+    }
+    fn import_static(&mut self, a: &Rc<ConstAlloc>) -> R<AllocId> {
+        let b = self.import_const(a)?;
+        let id = self.alloc(b.data.len() as u64, a.align, AllocKind::Static, Span::DUMMY)?;
+        let al = &mut self.allocs[id];
+        al.data = b.data;
+        al.init = b.init;
+        for (o, t) in b.prov {
+            al.prov.insert(o, t);
+        }
+        Ok(id)
+    }
+
+    // ---------------- statements ----------------
+
+    fn stmt(&mut self, f: &mut Frame, st: &Statement) -> R<()> {
+        match &st.kind {
+            StmtKind::Assign(p, rv) => {
+                let v = self.rvalue(f, rv, p, st.span)?;
+                if let Some(v) = v {
+                    let r = self.place(f, p, st.span)?;
+                    self.write(r.ptr, &v, st.span)?;
+                }
+            }
+            StmtKind::StorageLive(l) => {
+                if let Some(a) = f.locals[*l as usize] {
+                    // 生存区間の開始：未初期化に戻す
+                    let al = &mut self.allocs[a];
+                    al.live = true;
+                    al.init.iter_mut().for_each(|x| *x = false);
+                } else {
+                    self.local_alloc(f, *l, st.span)?;
+                }
+            }
+            StmtKind::StorageDead(l) => {
+                if let Some(a) = f.locals[*l as usize] {
+                    self.allocs[a].live = false;
+                }
+            }
+            StmtKind::Nop => {}
+        }
+        Ok(())
+    }
+
+    fn int_ty(t: &Ty) -> (u32, bool) {
+        match t.kind() {
+            TyKind::Int(i) => (i.bits(), i.signed()),
+            TyKind::Bool => (8, false),
+            TyKind::Char => (32, false),
+            _ => (64, false),
+        }
+    }
+
+    fn sext(v: u128, bits: u32) -> i128 {
+        if bits >= 128 {
+            return v as i128;
+        }
+        let shift = 128 - bits;
+        ((v << shift) as i128) >> shift
+    }
+
+    fn binop(&self, op: BinOp, t: &Ty, a: &Bytes, b: &Bytes, bt: &Ty, span: Span) -> R<(u128, bool)> {
+        if a.init.iter().any(|x| !x) || b.init.iter().any(|x| !x) {
+            return self.err("arithmetic on uninitialized value", span);
+        }
+        if let TyKind::Float(ft) = t.kind() {
+            let (x, y) = if *ft == FloatTy::F32 {
+                (f32::from_bits(a.to_u128() as u32) as f64, f32::from_bits(b.to_u128() as u32) as f64)
+            } else {
+                (f64::from_bits(a.to_u128() as u64), f64::from_bits(b.to_u128() as u64))
+            };
+            let r = match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                BinOp::Rem => x % y,
+                BinOp::Eq => return Ok(((x == y) as u128, false)),
+                BinOp::Ne => return Ok(((x != y) as u128, false)),
+                BinOp::Lt => return Ok(((x < y) as u128, false)),
+                BinOp::Le => return Ok(((x <= y) as u128, false)),
+                BinOp::Gt => return Ok(((x > y) as u128, false)),
+                BinOp::Ge => return Ok(((x >= y) as u128, false)),
+                _ => return self.err("invalid float operation", span),
+            };
+            return Ok((if *ft == FloatTy::F32 { (r as f32).to_bits() as u128 } else { r.to_bits() as u128 }, false));
+        }
+        // ポインタの比較
+        if matches!(t.kind(), TyKind::Ptr(..) | TyKind::FnPtr(_)) {
+            let pa = a.ptr(0);
+            let pb = b.ptr(0);
+            let eq = pa == pb;
+            return Ok(match op {
+                BinOp::Eq => (eq as u128, false),
+                BinOp::Ne => (!eq as u128, false),
+                _ => ((pa.off.cmp(&pb.off) as i8 == -1) as u128, false),
+            });
+        }
+        let (bits, signed) = Self::int_ty(t);
+        let m = crate::mir_build::mask(bits);
+        let x = a.to_u128() & m;
+        let y = b.to_u128() & crate::mir_build::mask(Self::int_ty(bt).0);
+        let (sx, sy) = (Self::sext(x, bits), Self::sext(y, bits));
+        let cmp = |o: BinOp| -> bool {
+            if signed {
+                match o {
+                    BinOp::Lt => sx < sy,
+                    BinOp::Le => sx <= sy,
+                    BinOp::Gt => sx > sy,
+                    _ => sx >= sy,
+                }
+            } else {
+                match o {
+                    BinOp::Lt => x < y,
+                    BinOp::Le => x <= y,
+                    BinOp::Gt => x > y,
+                    _ => x >= y,
+                }
+            }
+        };
+        let in_range = |v: i128| -> bool {
+            if signed {
+                bits == 128 || (v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1)))
+            } else if bits == 128 {
+                v >= 0
+            } else {
+                v >= 0 && (v as u128) <= m
+            }
+        };
+        Ok(match op {
+            BinOp::Eq => ((x == y) as u128, false),
+            BinOp::Ne => ((x != y) as u128, false),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => (cmp(op) as u128, false),
+            BinOp::Add => {
+                let r = x.wrapping_add(y) & m;
+                let of = if signed { sx.checked_add(sy).map(|v| !in_range(v)).unwrap_or(true) } else { x.checked_add(y).map(|v| v > m).unwrap_or(true) };
+                (r, of)
+            }
+            BinOp::Sub => {
+                let r = x.wrapping_sub(y) & m;
+                let of = if signed { sx.checked_sub(sy).map(|v| !in_range(v)).unwrap_or(true) } else { y > x };
+                (r, of)
+            }
+            BinOp::Mul => {
+                let r = x.wrapping_mul(y) & m;
+                let of = if signed { sx.checked_mul(sy).map(|v| !in_range(v)).unwrap_or(true) } else { x.checked_mul(y).map(|v| v > m).unwrap_or(true) };
+                (r, of)
+            }
+            BinOp::Div | BinOp::Rem => {
+                if y == 0 {
+                    return self.err("division by zero", span);
+                }
+                let r = if signed {
+                    let v = if op == BinOp::Div { sx.wrapping_div(sy) } else { sx.wrapping_rem(sy) };
+                    (v as u128) & m
+                } else if op == BinOp::Div {
+                    x / y
+                } else {
+                    x % y
+                };
+                (r, false)
+            }
+            BinOp::BitAnd => (x & y, false),
+            BinOp::BitOr => (x | y, false),
+            BinOp::BitXor => (x ^ y, false),
+            BinOp::Shl => ((x << (y as u32 % bits)) & m, y as u32 >= bits),
+            BinOp::Shr => {
+                let s = y as u32 % bits;
+                let r = if signed { ((sx >> s) as u128) & m } else { x >> s };
+                (r, y as u32 >= bits)
+            }
+            BinOp::And | BinOp::Or => return self.err("internal: short-circuit operator in MIR", span),
+        })
+    }
+
+    fn rvalue(&mut self, f: &mut Frame, rv: &Rvalue, dest: &Place, span: Span) -> R<Option<Bytes>> {
+        let dty = {
+            let o = Operand::Copy(dest.clone());
+            self.operand_ty(f, &o)
+        };
+        let dl = self.layout(&dty);
+        Ok(Some(match rv {
+            Rvalue::Use(o) => self.operand(f, o, span)?,
+            Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
+                let r = self.place(f, p, span)?;
+                if r.ty.is_unsized() {
+                    self.fat(r.ptr, r.meta.unwrap_or(0))
+                } else {
+                    let mut b = Bytes::zeroed(8);
+                    b.set_ptr(0, r.ptr);
+                    b
+                }
+            }
+            Rvalue::BinOp(op, a, b) => {
+                let at = self.operand_ty(f, a);
+                let bt = self.operand_ty(f, b);
+                let x = self.operand(f, a, span)?;
+                let y = self.operand(f, b, span)?;
+                let (r, _) = self.binop(*op, &at, &x, &y, &bt, span)?;
+                Bytes::from_u128(r, dl.size as usize)
+            }
+            Rvalue::CheckedBinOp(op, a, b) => {
+                let at = self.operand_ty(f, a);
+                let bt = self.operand_ty(f, b);
+                let x = self.operand(f, a, span)?;
+                let y = self.operand(f, b, span)?;
+                let (r, of) = self.binop(*op, &at, &x, &y, &bt, span)?;
+                let n = self.layout(&at).size as usize;
+                let mut out = Bytes::zeroed(dl.size as usize);
+                out.write(dl.fields[0] as usize, &Bytes::from_u128(r, n));
+                out.write(dl.fields[1] as usize, &Bytes::from_u128(of as u128, 1));
+                out
+            }
+            Rvalue::UnOp(op, a) => {
+                let at = self.operand_ty(f, a);
+                let x = self.operand(f, a, span)?;
+                let n = dl.size as usize;
+                match (op, at.kind()) {
+                    (UnOp::Neg, TyKind::Float(FloatTy::F64)) => Bytes::from_u128((-f64::from_bits(x.to_u128() as u64)).to_bits() as u128, 8),
+                    (UnOp::Neg, TyKind::Float(FloatTy::F32)) => Bytes::from_u128((-f32::from_bits(x.to_u128() as u32)).to_bits() as u128, 4),
+                    (UnOp::Neg, _) => Bytes::from_u128(0u128.wrapping_sub(x.to_u128()), n),
+                    (UnOp::Not, TyKind::Bool) => Bytes::from_u128((x.to_u128() == 0) as u128, 1),
+                    (UnOp::Not, _) => Bytes::from_u128(!x.to_u128(), n),
+                }
+            }
+            Rvalue::Cast(kind, o, t) => {
+                let to = mono_ty(self.tcx, t, &f.substs);
+                return Ok(Some(self.cast(f, *kind, o, &to, span)?));
+            }
+            Rvalue::Aggregate(kind, ops) => {
+                let mut out = Bytes { data: vec![0; dl.size as usize], init: vec![false; dl.size as usize], prov: vec![] };
+                match kind {
+                    AggKind::Tuple => {
+                        for (i, o) in ops.iter().enumerate() {
+                            let v = self.operand(f, o, span)?;
+                            out.write(dl.fields[i] as usize, &v);
+                        }
+                    }
+                    AggKind::Array(_) => {
+                        for (i, o) in ops.iter().enumerate() {
+                            let v = self.operand(f, o, span)?;
+                            out.write(dl.stride as usize * i, &v);
+                        }
+                    }
+                    AggKind::Adt(_, vi, _) => {
+                        for (i, o) in ops.iter().enumerate() {
+                            let v = self.operand(f, o, span)?;
+                            let off = self.lcx.field_offset(self.tcx, &dty, Some(*vi), i as u32);
+                            out.write(off as usize, &v);
+                        }
+                        match &dl.variants {
+                            Variants::Tagged { tag, tag_offset, .. } => {
+                                out.write(*tag_offset as usize, &Bytes::from_u128(*vi as u128, tag.size() as usize));
+                            }
+                            Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                                if *vi == *null_variant {
+                                    out.write(*ptr_offset as usize, &Bytes::zeroed(8));
+                                }
+                            }
+                            Variants::Single => {}
+                        }
+                    }
+                }
+                out
+            }
+            Rvalue::Len(p) => {
+                let r = self.place(f, p, span)?;
+                let n = match (r.meta, r.ty.kind()) {
+                    (_, TyKind::Array(_, Const::Val(n))) => *n,
+                    (Some(m), _) => m,
+                    _ => 0,
+                };
+                Bytes::from_u128(n as u128, 8)
+            }
+            Rvalue::Discriminant(p) => {
+                let r = self.place(f, p, span)?;
+                let d = self.discr(&r, span)?;
+                Bytes::from_u128(d as u128, dl.size as usize)
+            }
+            Rvalue::Repeat(o, n) => {
+                let v = self.operand(f, o, span)?;
+                let mut out = Bytes::zeroed(dl.size as usize);
+                for i in 0..*n {
+                    out.write((dl.stride * i) as usize, &v);
+                }
+                out
+            }
+        }))
+    }
+
+    fn discr(&self, r: &PlaceRef, span: Span) -> R<u32> {
+        let l = self.layout(&r.ty);
+        Ok(match &l.variants {
+            Variants::Single => 0,
+            Variants::Tagged { tag, tag_offset, .. } => {
+                let b = self.read_scalar(Ptr { alloc: r.ptr.alloc, off: r.ptr.off + tag_offset }, tag.size(), span)?;
+                b.to_u128() as u32
+            }
+            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
+                let b = self.read_scalar(Ptr { alloc: r.ptr.alloc, off: r.ptr.off + ptr_offset }, 8, span)?;
+                let p = b.ptr(0);
+                if p.alloc.is_none() && p.off == 0 {
+                    *null_variant
+                } else {
+                    *dataful
+                }
+            }
+        })
+    }
+
+    fn cast(&mut self, f: &mut Frame, kind: CastKind, o: &Operand, to: &Ty, span: Span) -> R<Bytes> {
+        let from = self.operand_ty(f, o);
+        let v = self.operand(f, o, span)?;
+        let tl = self.layout(to);
+        match kind {
+            CastKind::Unsize => {
+                let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
+                    Some(TyKind::Array(_, Const::Val(n))) => n,
+                    _ => 0,
+                };
+                return Ok(self.fat(v.ptr(0), n));
+            }
+            CastKind::ReifyFnPtr => {
+                if let TyKind::FnDef(d, s) = from.kind() {
+                    let inst = self.tcx.resolve_instance(*d, s);
+                    let p = self.fn_ptr(inst);
+                    let mut b = Bytes::zeroed(8);
+                    b.set_ptr(0, p);
+                    return Ok(b);
+                }
+                return Ok(v);
+            }
+            CastKind::RefToPtr => return Ok(v),
+            CastKind::Misc => {}
+        }
+        if let TyKind::Adt(..) = from.kind() {
+            // 列挙型の判別子
+            let tmp = self.alloc(v.data.len() as u64, 8, AllocKind::Stack, span)?;
+            self.write(Ptr { alloc: Some(tmp), off: 0 }, &v, span)?;
+            let d = self.discr(&PlaceRef { ptr: Ptr { alloc: Some(tmp), off: 0 }, meta: None, ty: from.clone(), variant: None }, span)?;
+            self.allocs[tmp].live = false;
+            return Ok(Bytes::from_u128(d as u128, tl.size as usize));
+        }
+        let fl = self.layout(&from);
+        let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else { return Ok(v) };
+        if v.init.iter().any(|x| !x) {
+            return self.err("cast of uninitialized value", span);
+        }
+        let n = tl.size as usize;
+        Ok(match (fp, tp) {
+            (Prim::Ptr, Prim::Ptr) => v,
+            (Prim::Ptr, _) => {
+                let p = v.ptr(0);
+                let addr = match p.alloc {
+                    Some(a) => ((a as u64 + 1) << 32) | p.off,
+                    None => p.off,
+                };
+                Bytes::from_u128(addr as u128, n)
+            }
+            (_, Prim::Ptr) => {
+                let x = v.to_u128() as u64;
+                let alloc = if x >> 32 != 0 && x < FN_PTR_BASE { Some(((x >> 32) - 1) as usize).filter(|a| *a < self.allocs.len()) } else { None };
+                let mut b = Bytes::zeroed(8);
+                b.set_ptr(0, Ptr { alloc, off: if alloc.is_some() { x & 0xffff_ffff } else { x } });
+                b
+            }
+            (Prim::F32 | Prim::F64, Prim::F32 | Prim::F64) => {
+                let x = if fp == Prim::F32 { f32::from_bits(v.to_u128() as u32) as f64 } else { f64::from_bits(v.to_u128() as u64) };
+                if tp == Prim::F32 {
+                    Bytes::from_u128((x as f32).to_bits() as u128, 4)
+                } else {
+                    Bytes::from_u128(x.to_bits() as u128, 8)
+                }
+            }
+            (Prim::F32 | Prim::F64, _) => {
+                let x = if fp == Prim::F32 { f32::from_bits(v.to_u128() as u32) as f64 } else { f64::from_bits(v.to_u128() as u64) };
+                let (bits, signed) = Self::int_ty(to);
+                let r: u128 = if signed {
+                    let lo = -(2f64.powi(bits as i32 - 1));
+                    let hi = 2f64.powi(bits as i32 - 1) - 1.0;
+                    (x.clamp(lo, hi).trunc() as i128 as u128) & crate::mir_build::mask(bits)
+                } else {
+                    x.clamp(0.0, 2f64.powi(bits as i32) - 1.0) as u128
+                };
+                Bytes::from_u128(if x.is_nan() { 0 } else { r }, n)
+            }
+            (_, Prim::F32 | Prim::F64) => {
+                let (bits, signed) = Self::int_ty(&from);
+                let raw = v.to_u128() & crate::mir_build::mask(bits);
+                let x = if signed { Self::sext(raw, bits) as f64 } else { raw as f64 };
+                if tp == Prim::F32 {
+                    Bytes::from_u128((x as f32).to_bits() as u128, 4)
+                } else {
+                    Bytes::from_u128(x.to_bits() as u128, 8)
+                }
+            }
+            _ => {
+                let (bits, signed) = Self::int_ty(&from);
+                let raw = v.to_u128() & crate::mir_build::mask(bits);
+                let x = if signed { Self::sext(raw, bits) as u128 } else { raw };
+                Bytes::from_u128(x, n)
+            }
+        })
+    }
+
+    // ---------------- calls ----------------
+
+    fn call_term(&mut self, f: &mut Frame, func: &Operand, args: &[Operand], dest: &Place, span: Span) -> R<()> {
+        let fty = self.operand_ty(f, func);
+        let inst = match fty.kind() {
+            TyKind::FnDef(d, s) => self.tcx.resolve_instance(*d, s),
+            _ => {
+                let v = self.operand(f, func, span)?;
+                let p = v.ptr(0);
+                if p.alloc.is_some() || p.off < FN_PTR_BASE || ((p.off - FN_PTR_BASE) / 16) as usize >= self.fn_ptrs.len() {
+                    return self.err("call through an invalid function pointer", span);
+                }
+                self.fn_ptrs[((p.off - FN_PTR_BASE) / 16) as usize].clone()
+            }
+        };
+        let mut argv = vec![];
+        let mut arg_tys = vec![];
+        for a in args {
+            arg_tys.push(self.operand_ty(f, a));
+            argv.push(self.operand(f, a, span)?);
+        }
+        let r = if let InstKind::Intrinsic(d) = &inst.kind {
+            let name = self.tcx.def(*d).name.clone();
+            let dty = self.operand_ty(f, &Operand::Copy(dest.clone()));
+            self.intrinsic(&name, &inst.substs, argv, &arg_tys, &dty, span)?
+        } else {
+            self.call_instance(&inst, argv, span)?
+        };
+        let dr = self.place(f, dest, span)?;
+        self.write(dr.ptr, &r, span)?;
+        Ok(())
+    }
+
+    fn drop_in_place(&mut self, p: Ptr, t: &Ty, span: Span) -> R<()> {
+        if !self.tcx.may_need_drop(t) {
+            return Ok(());
+        }
+        match t.kind() {
+            TyKind::Adt(d, s) => {
+                if self.tcx.drop_impl_of(*d).is_some() {
+                    let dr = self.tcx.lang_item("Drop");
+                    let m = self.tcx.traits[&dr].methods[0].1;
+                    let inst = self.tcx.resolve_instance(m, &vec![GenericArg::Ty(t.clone())].into());
+                    let mut b = Bytes::zeroed(8);
+                    b.set_ptr(0, p);
+                    self.call_instance(&inst, vec![b], span)?;
+                }
+                let a = self.tcx.adt(*d);
+                let l = self.layout(t);
+                let vi = self.discr(&PlaceRef { ptr: p, meta: None, ty: t.clone(), variant: None }, span)? as usize;
+                let v = &a.variants[if a.is_enum { vi } else { 0 }];
+                for (fi, fd) in v.fields.iter().enumerate() {
+                    let ft = mono_ty(self.tcx, &fd.ty, s);
+                    let off = match &l.variants {
+                        Variants::Tagged { variants, .. } => variants[vi][fi],
+                        Variants::NullPtr { .. } => 0,
+                        Variants::Single => l.fields[fi],
+                    };
+                    self.drop_in_place(Ptr { alloc: p.alloc, off: p.off + off }, &ft, span)?;
+                }
+            }
+            TyKind::Tuple(v) => {
+                let l = self.layout(t);
+                for (i, ft) in v.iter().enumerate() {
+                    self.drop_in_place(Ptr { alloc: p.alloc, off: p.off + l.fields[i] }, ft, span)?;
+                }
+            }
+            TyKind::Array(e, Const::Val(n)) => {
+                let st = self.layout(t).stride;
+                for i in 0..*n {
+                    self.drop_in_place(Ptr { alloc: p.alloc, off: p.off + i * st }, e, span)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn str_arg(&self, b: &Bytes, span: Span) -> R<Vec<u8>> {
+        let p = b.ptr(0);
+        let n = u64::from_le_bytes(b.data[8..16].try_into().unwrap());
+        Ok(self.read_scalar(p, n, span)?.data)
+    }
+
+    fn intrinsic(&mut self, name: &str, substs: &Substs, args: Vec<Bytes>, arg_tys: &[Ty], dty: &Ty, span: Span) -> R<Bytes> {
+        let ty0 = substs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(t.clone()) } else { None }).unwrap_or_else(Ty::error);
+        let dl = self.layout(dty);
+        let n = dl.size as usize;
+        Ok(match name {
+            "size_of" => Bytes::from_u128(self.layout(&ty0).size as u128, 8),
+            "align_of" => Bytes::from_u128(self.layout(&ty0).align as u128, 8),
+            "needs_drop" => Bytes::from_u128(self.tcx.may_need_drop(&ty0) as u128, 1),
+            "type_name" => {
+                let s = self.tcx.ty_str(&ty0);
+                let a = self.static_str(s.as_bytes())?;
+                self.fat(Ptr { alloc: Some(a), off: 0 }, s.len() as u64)
+            }
+            "drop_in_place" => {
+                self.drop_in_place(args[0].ptr(0), &ty0, span)?;
+                Bytes::default()
+            }
+            "ptr_read" => {
+                let sz = self.layout(&ty0).size;
+                self.read(args[0].ptr(0), sz, span)?
+            }
+            "ptr_write" => {
+                self.write(args[0].ptr(0), &args[1], span)?;
+                Bytes::default()
+            }
+            "ptr_offset" | "ptr_offset_mut" => {
+                let p = args[0].ptr(0);
+                let k = args[1].to_u128() as u64;
+                let sz = self.layout(&ty0).size;
+                let mut b = Bytes::zeroed(8);
+                b.set_ptr(0, Ptr { alloc: p.alloc, off: p.off.wrapping_add(k * sz) });
+                b
+            }
+            "copy_nonoverlapping" | "copy" => {
+                let src = args[0].ptr(0);
+                let dst = args[1].ptr(0);
+                let k = args[2].to_u128() as u64;
+                let sz = self.layout(&ty0).size * k;
+                if sz > 0 {
+                    let data = self.read(src, sz, span)?;
+                    if name == "copy_nonoverlapping" && src.alloc == dst.alloc && src.off < dst.off + sz && dst.off < src.off + sz {
+                        return self.err("copy_nonoverlapping called with overlapping regions", span);
+                    }
+                    self.write(dst, &data, span)?;
+                }
+                Bytes::default()
+            }
+            "slice_from_raw_parts" | "slice_from_raw_parts_mut" => self.fat(args[0].ptr(0), args[1].to_u128() as u64),
+            "slice_len" => Bytes::from_u128(u64::from_le_bytes(args[0].data[8..16].try_into().unwrap()) as u128, 8),
+            "slice_ptr" | "slice_ptr_mut" => {
+                let mut b = Bytes::zeroed(8);
+                b.set_ptr(0, args[0].ptr(0));
+                b
+            }
+            "str_from_utf8_unchecked" | "str_as_bytes" | "black_box" => args[0].clone(),
+            "transmute" => {
+                let a = &args[0];
+                if a.data.len() != n {
+                    return self.err(format!("transmute between types of different sizes ({} and {} bytes)", a.data.len(), n), span);
+                }
+                a.clone()
+            }
+            "forget" => Bytes::default(),
+            "abort" => return self.err("program aborted", span),
+            "is_comptime" => Bytes::from_u128((self.mode == Mode::Comptime) as u128, 1),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+                let op = if name.contains("add") { BinOp::Add } else if name.contains("sub") { BinOp::Sub } else { BinOp::Mul };
+                let at = arg_tys[0].clone();
+                let (r, of) = self.binop(op, &at, &args[0], &args[1], &at, span)?;
+                let sz = self.layout(&at).size as usize;
+                if name.starts_with("wrapping") {
+                    Bytes::from_u128(r, sz)
+                } else {
+                    let mut out = Bytes::zeroed(n);
+                    out.write(dl.fields[0] as usize, &Bytes::from_u128(r, sz));
+                    out.write(dl.fields[1] as usize, &Bytes::from_u128(of as u128, 1));
+                    out
+                }
+            }
+            "sqrt_f64" => Bytes::from_u128(f64::from_bits(args[0].to_u128() as u64).sqrt().to_bits() as u128, 8),
+            "floor_f64" => Bytes::from_u128(f64::from_bits(args[0].to_u128() as u64).floor().to_bits() as u128, 8),
+            "type_info" => match type_info_value(self.tcx, self.lcx, &ty0) {
+                Some(cv) => self.import_const(&cv.alloc)?,
+                None => return self.err("type_info is not available for this type", span),
+            },
+            other => return self.err(format!("intrinsic `{}` is not supported by the interpreter", other), span),
+        })
+    }
+
+    fn extern_call(&mut self, d: DefId, args: &[Bytes], span: Span) -> R<Bytes> {
+        let name = self.tcx.def(d).name.clone();
+        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_alloc_failed");
+        if self.mode == Mode::Comptime && !allowed_comptime {
+            return self.err(format!("`{}` performs I/O and cannot run at compile time", name), span);
+        }
+        let ptr_bytes = |p: Ptr| {
+            let mut b = Bytes::zeroed(8);
+            b.set_ptr(0, p);
+            b
+        };
+        Ok(match name.as_str() {
+            "malloc" => {
+                let n = args[0].to_u128() as u64;
+                let a = self.alloc(n, 16, AllocKind::Heap, span)?;
+                ptr_bytes(Ptr { alloc: Some(a), off: 0 })
+            }
+            "realloc" => {
+                let p = args[0].ptr(0);
+                let n = args[1].to_u128() as u64;
+                let a = self.alloc(n, 16, AllocKind::Heap, span)?;
+                if let Some(old) = p.alloc {
+                    if !self.allocs[old].live || self.allocs[old].kind != AllocKind::Heap || p.off != 0 {
+                        return self.err("realloc of a pointer that was not returned by malloc (or already freed)", span);
+                    }
+                    let k = self.allocs[old].data.len().min(n as usize);
+                    let b = self.read(Ptr { alloc: Some(old), off: 0 }, k as u64, span)?;
+                    self.write(Ptr { alloc: Some(a), off: 0 }, &b, span)?;
+                    self.allocs[old].live = false;
+                } else if p.off != 0 {
+                    return self.err("realloc of an invalid pointer", span);
+                }
+                ptr_bytes(Ptr { alloc: Some(a), off: 0 })
+            }
+            "free" => {
+                let p = args[0].ptr(0);
+                match p.alloc {
+                    Some(a) => {
+                        if !self.allocs[a].live {
+                            return self.err("double free detected", span);
+                        }
+                        if self.allocs[a].kind != AllocKind::Heap || p.off != 0 {
+                            return self.err("free of a pointer that was not returned by malloc", span);
+                        }
+                        self.allocs[a].live = false;
+                        self.mem_used = self.mem_used.saturating_sub(self.allocs[a].data.len() as u64);
+                    }
+                    None if p.off == 0 => {}
+                    None => return self.err("free of an invalid pointer", span),
+                }
+                Bytes::default()
+            }
+            "tsr_write" => {
+                let fd = args[0].to_u128() as i32;
+                let p = args[1].ptr(0);
+                let n = args[2].to_u128() as u64;
+                let data = self.read_scalar(p, n, span)?.data;
+                if fd == 2 {
+                    let _ = std::io::stderr().write_all(&data);
+                } else {
+                    self.out.extend_from_slice(&data);
+                    let _ = std::io::stdout().write_all(&data);
+                    let _ = std::io::stdout().flush();
+                }
+                Bytes::default()
+            }
+            "tsr_fmt_f64" => {
+                let v = f64::from_bits(args[0].to_u128() as u64);
+                let s = fmt_f64(v);
+                let p = args[1].ptr(0);
+                self.write(p, &Bytes { data: s.as_bytes().to_vec(), init: vec![true; s.len()], prov: vec![] }, span)?;
+                Bytes::from_u128(s.len() as u128, 8)
+            }
+            "tsr_begin_panic" => {
+                let was = self.panicking;
+                self.panicking = true;
+                Bytes::from_u128(was as u128, 1)
+            }
+            "tsr_set_hook" => {
+                self.panic_hook = Some(args[0].ptr(0));
+                Bytes::default()
+            }
+            "tsr_get_hook" => ptr_bytes(self.panic_hook.unwrap_or(Ptr { alloc: None, off: 0 })),
+            "tsr_print_backtrace" => Bytes::default(),
+            "tsr_abort" => return Err(Halt::Exit(134)),
+            "tsr_exit" => return Err(Halt::Exit(args[0].to_u128() as i32)),
+            "tsr_alloc_failed" => return self.err("memory allocation failed", span),
+            "tsr_argc" => Bytes::from_u128(std::env::args().count().saturating_sub(0) as u128, 8),
+            "tsr_clock_ns" => Bytes::from_u128(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0),
+                8,
+            ),
+            _ => return self.err(format!("external function `{}` is not supported by the interpreter", name), span),
+        })
+    }
+
+    /// 結果をコンパイル時定数に変換する（ヒープを指すポインタは不可）
+    fn freeze(&self, b: &Bytes, align: u64, span: Span, memo: &mut HashMap<AllocId, Rc<ConstAlloc>>) -> R<Rc<ConstAlloc>> {
+        let mut relocs = vec![];
+        for (off, a) in &b.prov {
+            let al = &self.allocs[*a];
+            if al.kind == AllocKind::Heap {
+                return self.err("a compile-time value cannot contain a pointer to heap memory (e.g. `String`, `Vec`); return plain data or `&'static str`", span);
+            }
+            if al.kind == AllocKind::Stack {
+                return self.err("a compile-time value cannot contain a reference to a local variable", span);
+            }
+            let target = match memo.get(a) {
+                Some(t) => t.clone(),
+                None => {
+                    let ab = Bytes { data: al.data.clone(), init: al.init.clone(), prov: al.prov.iter().map(|(k, v)| (*k, *v)).collect() };
+                    let t = self.freeze(&ab, al.align, span, memo)?;
+                    memo.insert(*a, t.clone());
+                    t
+                }
+            };
+            let mut x = [0u8; 8];
+            x.copy_from_slice(&b.data[*off..*off + 8]);
+            relocs.push((*off as u64, target, u64::from_le_bytes(x)));
+        }
+        let mut data = b.data.clone();
+        for (off, _) in &b.prov {
+            data[*off..*off + 8].copy_from_slice(&[0; 8]);
+        }
+        Ok(Rc::new(ConstAlloc { bytes: data, relocs, align }))
+    }
+}
+
+pub fn fmt_f64(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if v == v.trunc() && v.abs() < 1e16 {
+        return format!("{}", v as i64).replace("-0", if v.is_sign_negative() && v == 0.0 { "-0" } else { "-0" });
+    }
+    format!("{}", v)
+}
+
+// ---------------- コンパイラから使う入口 ----------------
+
+fn report(tcx: &Tcx, halt: Halt, what: &str, d: DefId) {
+    let span = tcx.def(d).span;
+    match halt {
+        Halt::Error(m, sp) => tcx.emit(
+            Diagnostic::error("E4004", "comptime-eval-failed").arg("what", what).arg("detail", m).span(if sp.is_dummy() { span } else { sp }),
+        ),
+        Halt::Panic(m) => tcx.emit(Diagnostic::error("E4004", "comptime-panic").arg("what", what).arg("detail", m).span(span)),
+        Halt::Exit(c) => tcx.emit(Diagnostic::error("E4004", "comptime-eval-failed").arg("what", what).arg("detail", format!("exit({})", c)).span(span)),
+    }
+}
+
+fn eval_body(tcx: &Tcx, body: &Body, substs: &Substs, what: &str, d: DefId, span: Span) -> Result<ConstValue, ()> {
+    let lcx = LayoutCx::default();
+    let mut it = Interp::new(tcx, &lcx, Mode::Comptime);
+    let r = it.run_body(body, substs, vec![]);
+    match r {
+        Ok(b) => {
+            let ty = mono_ty(tcx, body.return_ty(), substs);
+            let l = lcx.of(tcx, &ty);
+            if b.init.iter().any(|x| !x) && l.size > 0 && l.scalar.is_some() {
+                report(tcx, Halt::Error("result is not fully initialized".into(), span), what, d);
+                return Err(());
+            }
+            let mut memo = HashMap::new();
+            match it.freeze(&b, l.align, span, &mut memo) {
+                Ok(a) => Ok(ConstValue { alloc: a }),
+                Err(h) => {
+                    report(tcx, h, what, d);
+                    Err(())
+                }
+            }
+        }
+        Err(h) => {
+            report(tcx, h, what, d);
+            Err(())
+        }
+    }
+}
+
+pub fn eval_const_item(tcx: &Tcx, d: DefId, substs: &Substs) -> Result<ConstValue, ()> {
+    let key = (d, substs.clone());
+    if let Some(v) = tcx.const_values.borrow().get(&key) {
+        return v.clone();
+    }
+    let Some(body) = tcx.mir.get(&d).cloned() else { return Err(()) };
+    let r = eval_body(tcx, &body, substs, &format!("const {}", tcx.def_name(d)), d, tcx.def(d).span);
+    tcx.const_values.borrow_mut().insert(key, r.clone());
+    r
+}
+
+pub fn eval_comptime_block(tcx: &Tcx, owner: DefId, e: u32, substs: &Substs) -> Result<ConstValue, ()> {
+    let key = (owner, e, substs.clone());
+    if let Some(v) = tcx.comptime_blocks.borrow().get(&key) {
+        return v.clone();
+    }
+    let Some(body) = tcx.mir_sub.get(&(owner, e)).cloned() else { return Err(()) };
+    let span = tcx.hir.get(&owner).map(|h| h.expr(e).span).unwrap_or(Span::DUMMY);
+    let r = eval_body(tcx, &body, substs, "comptime block", owner, span);
+    tcx.comptime_blocks.borrow_mut().insert(key, r.clone());
+    r
+}
+
+/// プログラム全体を解釈実行する（tsr run --interp）。未定義動作を検出したら報告する
+pub fn run_program(tcx: &Tcx, main: &Instance) -> (i32, Option<String>) {
+    let lcx = LayoutCx::default();
+    let mut it = Interp::new(tcx, &lcx, Mode::Run);
+    match it.call_instance(main, vec![], Span::DUMMY) {
+        Ok(_) => (0, None),
+        Err(Halt::Exit(c)) => (c, None),
+        Err(Halt::Panic(m)) => (101, Some(m)),
+        Err(Halt::Error(m, sp)) => {
+            let loc = it.loc_str(sp);
+            (134, Some(format!("undefined behavior detected at {}: {}", loc, m)))
+        }
+    }
+}
+
+/// 型情報（std.meta.TypeInfo）を定数として作る
+pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> {
+    let meta_mod = tcx.roots.get("std").and_then(|r| tcx.mods.get(r)).and_then(|m| m.types.get("meta")).map(|b| b.res)?;
+    let Res::Def(mm) = meta_mod else { return None };
+    let find = |n: &str| -> Option<DefId> {
+        match tcx.mods.get(&mm)?.types.get(n)?.res {
+            Res::Def(d) => Some(d),
+            _ => None,
+        }
+    };
+    let ti = find("TypeInfo")?;
+    let fi = find("FieldInfo")?;
+    let tk = find("TypeKind")?;
+    let ti_ty = Ty::new(TyKind::Adt(ti, empty_substs()));
+    let fi_ty = Ty::new(TyKind::Adt(fi, empty_substs()));
+    let ti_l = lcx.of(tcx, &ti_ty);
+    let fi_l = lcx.of(tcx, &fi_ty);
+    let l = lcx.of(tcx, t);
+    let str_alloc = |s: &str| Rc::new(ConstAlloc { bytes: s.as_bytes().to_vec(), relocs: vec![], align: 1 });
+    let kind_name = match t.kind() {
+        TyKind::Int(_) => "Int",
+        TyKind::Float(_) => "Float",
+        TyKind::Bool => "Bool",
+        TyKind::Char => "Char",
+        TyKind::Str => "Str",
+        TyKind::Adt(d, _) if tcx.adt(*d).is_enum => "Enum",
+        TyKind::Adt(..) => "Struct",
+        TyKind::Tuple(v) if v.is_empty() => "Unit",
+        TyKind::Tuple(_) => "Tuple",
+        TyKind::Array(..) => "Array",
+        TyKind::Slice(_) => "Slice",
+        TyKind::Ref(..) => "Ref",
+        TyKind::Ptr(..) => "Ptr",
+        TyKind::FnPtr(_) | TyKind::FnDef(..) => "Fn",
+        TyKind::Never => "Never",
+        _ => "Other",
+    };
+    let kind_idx = tcx.variant_index_by_name(tk, kind_name);
+    // フィールド一覧
+    let mut fields: Vec<(String, Ty, u64)> = vec![];
+    let mut variants: Vec<String> = vec![];
+    match t.kind() {
+        TyKind::Adt(d, s) => {
+            let a = tcx.adt(*d);
+            if a.is_enum {
+                variants = a.variants.iter().map(|v| v.name.clone()).collect();
+            } else {
+                for (i, f) in a.variants[0].fields.iter().enumerate() {
+                    fields.push((f.name.clone(), mono_ty(tcx, &f.ty, s), l.fields.get(i).copied().unwrap_or(0)));
+                }
+            }
+        }
+        TyKind::Tuple(v) => {
+            for (i, ft) in v.iter().enumerate() {
+                fields.push((i.to_string(), ft.clone(), l.fields[i]));
+            }
+        }
+        _ => {}
+    }
+    let fsz = fi_l.size as usize;
+    let mut farr = vec![0u8; fsz * fields.len()];
+    let mut frel = vec![];
+    let fa = tcx.adt(fi);
+    let fidx = |n: &str| fa.variants[0].fields.iter().position(|f| f.name == n).unwrap();
+    for (k, (name, ft, off)) in fields.iter().enumerate() {
+        let base = k * fsz;
+        let tn = tcx.ty_str(ft);
+        let o_name = fi_l.fields[fidx("name")] as usize;
+        frel.push(((base + o_name) as u64, str_alloc(name), 0));
+        farr[base + o_name + 8..base + o_name + 16].copy_from_slice(&(name.len() as u64).to_le_bytes());
+        let o_tn = fi_l.fields[fidx("type_name")] as usize;
+        frel.push(((base + o_tn) as u64, str_alloc(&tn), 0));
+        farr[base + o_tn + 8..base + o_tn + 16].copy_from_slice(&(tn.len() as u64).to_le_bytes());
+        let o_off = fi_l.fields[fidx("offset")] as usize;
+        farr[base + o_off..base + o_off + 8].copy_from_slice(&off.to_le_bytes());
+        let o_sz = fi_l.fields[fidx("size")] as usize;
+        let fs = lcx.of(tcx, ft).size;
+        farr[base + o_sz..base + o_sz + 8].copy_from_slice(&fs.to_le_bytes());
+    }
+    let fields_alloc = Rc::new(ConstAlloc { bytes: farr, relocs: frel, align: 8 });
+    let mut varr = vec![0u8; 16 * variants.len()];
+    let mut vrel = vec![];
+    for (k, v) in variants.iter().enumerate() {
+        vrel.push(((k * 16) as u64, str_alloc(v), 0));
+        varr[k * 16 + 8..k * 16 + 16].copy_from_slice(&(v.len() as u64).to_le_bytes());
+    }
+    let variants_alloc = Rc::new(ConstAlloc { bytes: varr, relocs: vrel, align: 8 });
+    let ta = tcx.adt(ti);
+    let tidx = |n: &str| ta.variants[0].fields.iter().position(|f| f.name == n).unwrap();
+    let mut bytes = vec![0u8; ti_l.size as usize];
+    let mut rel = vec![];
+    let name = tcx.ty_str(t);
+    let o = ti_l.fields[tidx("name")] as usize;
+    rel.push((o as u64, str_alloc(&name), 0));
+    bytes[o + 8..o + 16].copy_from_slice(&(name.len() as u64).to_le_bytes());
+    let o = ti_l.fields[tidx("kind")] as usize;
+    let kl = lcx.of(tcx, &Ty::new(TyKind::Adt(tk, empty_substs())));
+    bytes[o..o + kl.size as usize].copy_from_slice(&(kind_idx as u64).to_le_bytes()[..kl.size as usize]);
+    let o = ti_l.fields[tidx("size")] as usize;
+    bytes[o..o + 8].copy_from_slice(&l.size.to_le_bytes());
+    let o = ti_l.fields[tidx("align")] as usize;
+    bytes[o..o + 8].copy_from_slice(&l.align.to_le_bytes());
+    let o = ti_l.fields[tidx("fields")] as usize;
+    rel.push((o as u64, fields_alloc, 0));
+    bytes[o + 8..o + 16].copy_from_slice(&(fields.len() as u64).to_le_bytes());
+    let o = ti_l.fields[tidx("variants")] as usize;
+    rel.push((o as u64, variants_alloc, 0));
+    bytes[o + 8..o + 16].copy_from_slice(&(variants.len() as u64).to_le_bytes());
+    Some(ConstValue { alloc: Rc::new(ConstAlloc { bytes, relocs: rel, align: ti_l.align }) })
+}

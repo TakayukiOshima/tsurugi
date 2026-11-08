@@ -1,0 +1,15 @@
+syntax-unknown-char = 不明な文字 `{ $ch }` です
+syntax-unterminated-string = 文字列リテラルが閉じていません
+syntax-unterminated-comment = ブロックコメントが閉じていません
+syntax-bad-escape = 不正なエスケープシーケンス `{ $esc }` です
+syntax-bad-number = 数値リテラルの形式が正しくありません
+syntax-reserved-word = この語は将来の拡張のために予約されています
+syntax-bad-char = 文字リテラルの形式が正しくありません
+syntax-expected = { $expected } が必要ですが、{ $found } があります
+syntax-expected-trait = `for` の前にはトレイト名が必要です
+syntax-chained-range = 範囲演算子は連続して使えません
+syntax-chained-comparison = 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`）
+    .first = 1つ目の比較はここです
+    .help = `&&` でつないだ2つの比較に分けてください。例: `a < b && b < c`
+syntax-rest-pattern-here = `..` はタプル・構造体のパターンの中でのみ使えます
+syntax-bad-pattern-literal = このパターンにはリテラルしか書けません

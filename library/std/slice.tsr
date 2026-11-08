@@ -1,0 +1,153 @@
+//! スライス。添字アクセスは範囲検査され、範囲外はパニックする（L-M-04）
+
+impl[T] []T {
+    pub fn len(&self) -> usize { std.intrinsics.slice_len(self) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn as_ptr(&self) -> *const T { std.intrinsics.slice_ptr(self) }
+    pub fn get(&self, i: usize) -> Option[&T] {
+        if i < self.len() { Some(&self[i]) } else { None }
+    }
+    pub fn first(&self) -> Option[&T] { self.get(0) }
+    pub fn last(&self) -> Option[&T] {
+        if self.is_empty() { None } else { self.get(self.len() - 1) }
+    }
+    pub fn iter(&self) -> Iter[T] {
+        Iter { s: self, i: 0 }
+    }
+    pub fn swap(&mut self, a: usize, b: usize) {
+        assert(a < self.len() && b < self.len(), "swap index out of bounds")
+        if a == b { return }
+        unsafe {
+            // SAFETY: a != b で、どちらも範囲内
+            let p = std.intrinsics.slice_ptr_mut(self)
+            let pa = p.add(a)
+            let pb = p.add(b)
+            let t = std.intrinsics.ptr_read(pa as *const T)
+            std.intrinsics.ptr_write(pa, std.intrinsics.ptr_read(pb as *const T))
+            std.intrinsics.ptr_write(pb, t)
+        }
+    }
+    pub fn reverse(&mut self) {
+        let n = self.len()
+        let mut i = 0usize
+        while i < n / 2 {
+            self.swap(i, n - 1 - i)
+            i += 1
+        }
+    }
+    pub fn split_at(&self, mid: usize) -> (&[]T, &[]T) {
+        assert(mid <= self.len(), "split_at: mid out of range")
+        (&self[0..mid], &self[mid..self.len()])
+    }
+    pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T) {
+        let n = self.len()
+        assert(mid <= n, "split_at_mut: mid out of range")
+        unsafe {
+            // SAFETY: 2つのスライスは重ならない
+            let p = std.intrinsics.slice_ptr_mut(self)
+            (std.intrinsics.slice_from_raw_parts_mut(p, mid), std.intrinsics.slice_from_raw_parts_mut(p.add(mid), n - mid))
+        }
+    }
+}
+
+impl[T: std.cmp.Eq] []T {
+    pub fn contains(&self, x: &T) -> bool {
+        let mut i = 0usize
+        while i < self.len() {
+            if self[i] == *x { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+impl[T: std.cmp.Ord] []T {
+    /// 挿入ソート（安定）。v0.1 の簡易実装
+    pub fn sort(&mut self) {
+        let n = self.len()
+        let mut i = 1usize
+        while i < n {
+            let mut j = i
+            while j > 0 && self[j - 1] > self[j] {
+                self.swap(j - 1, j)
+                j -= 1
+            }
+            i += 1
+        }
+    }
+    pub fn binary_search(&self, x: &T) -> Result[usize, usize] {
+        let mut lo = 0usize
+        let mut hi = self.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match self[mid].cmp(x) {
+                std.cmp.Ordering.Less => lo = mid + 1
+                std.cmp.Ordering.Greater => hi = mid
+                std.cmp.Ordering.Equal => return Ok(mid)
+            }
+        }
+        Err(lo)
+    }
+}
+
+impl[T: std.cmp.Eq] std.cmp.Eq for []T {
+    fn eq(&self, other: &[]T) -> bool {
+        if self.len() != other.len() { return false }
+        let mut i = 0usize
+        while i < self.len() {
+            if self[i] != other[i] { return false }
+            i += 1
+        }
+        true
+    }
+}
+
+impl[T] std.ops.Index[std.ops.Range[usize]] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.Range[usize]) -> &[]T {
+        if r.start > r.end || r.end > self.len() {
+            panic("slice index {}..{} out of range for slice of length {}", r.start, r.end, self.len())
+        }
+        unsafe { std.intrinsics.slice_from_raw_parts(self.as_ptr().add(r.start), r.end - r.start) }
+    }
+}
+impl[T] std.ops.IndexMut[std.ops.Range[usize]] for []T {
+    fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T {
+        if r.start > r.end || r.end > self.len() {
+            panic("slice index {}..{} out of range for slice of length {}", r.start, r.end, self.len())
+        }
+        unsafe { std.intrinsics.slice_from_raw_parts_mut(std.intrinsics.slice_ptr_mut(self).add(r.start), r.end - r.start) }
+    }
+}
+impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T { &self[r.start..self.len()] }
+}
+impl[T] std.ops.Index[std.ops.RangeTo[usize]] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T { &self[0..r.end] }
+}
+
+pub struct Iter['a, T] {
+    s: &'a []T
+    i: usize
+}
+
+impl['a, T] std.iter.Iterator for Iter['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        if self.i < self.s.len() {
+            let i = self.i
+            self.i += 1
+            Some(&self.s[i])
+        } else {
+            None
+        }
+    }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a []T {
+    type Item = &'a T
+    type IntoIter = Iter['a, T]
+    fn into_iter(self) -> Iter['a, T] { self.iter() }
+}

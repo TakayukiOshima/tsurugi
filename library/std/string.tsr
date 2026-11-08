@@ -1,0 +1,72 @@
+//! 所有する文字列（UTF-8）
+
+@lang("String")
+pub struct String {
+    vec: Vec[u8]
+}
+
+impl String {
+    pub fn new() -> String { String { vec: Vec.new() } }
+    pub fn with_capacity(n: usize) -> String { String { vec: Vec.with_capacity(n) } }
+    pub fn len(&self) -> usize { self.vec.len() }
+    pub fn is_empty(&self) -> bool { self.vec.len() == 0 }
+    pub fn as_str(&self) -> &str {
+        unsafe { std.intrinsics.str_from_utf8_unchecked(self.vec.as_slice()) }
+    }
+    pub fn as_bytes(&self) -> &[]u8 { self.vec.as_slice() }
+    pub fn push_str(&mut self, s: &str) {
+        self.vec.extend_from_slice(s.as_bytes())
+    }
+    pub fn push(&mut self, c: char) {
+        let v = c as u32
+        if v < 128u32 {
+            self.vec.push(v as u8)
+        } else if v < 2048u32 {
+            self.vec.push((192u32 | (v >> 6u32)) as u8)
+            self.vec.push((128u32 | (v & 63u32)) as u8)
+        } else if v < 65536u32 {
+            self.vec.push((224u32 | (v >> 12u32)) as u8)
+            self.vec.push((128u32 | ((v >> 6u32) & 63u32)) as u8)
+            self.vec.push((128u32 | (v & 63u32)) as u8)
+        } else {
+            self.vec.push((240u32 | (v >> 18u32)) as u8)
+            self.vec.push((128u32 | ((v >> 12u32) & 63u32)) as u8)
+            self.vec.push((128u32 | ((v >> 6u32) & 63u32)) as u8)
+            self.vec.push((128u32 | (v & 63u32)) as u8)
+        }
+    }
+    pub fn clear(&mut self) { self.vec.clear() }
+    pub fn into_bytes(self) -> Vec[u8] { self.vec }
+}
+
+impl std.ops.Deref for String {
+    type Target = str
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl['a] std.convert.From[&'a str] for String {
+    fn from(s: &str) -> String {
+        let mut r = String.with_capacity(s.len())
+        r.push_str(s)
+        r
+    }
+}
+
+impl std.clone.Clone for String {
+    fn clone(&self) -> String { String { vec: self.vec.clone() } }
+}
+impl std.cmp.Eq for String {
+    fn eq(&self, other: &String) -> bool { self.as_str() == other.as_str() }
+}
+impl std.cmp.Ord for String {
+    fn cmp(&self, other: &String) -> std.cmp.Ordering { std.cmp.Ord.cmp(self.as_str(), other.as_str()) }
+}
+impl std.fmt.Display for String {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.as_str()) }
+}
+impl std.fmt.Debug for String {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.as_str(), f) }
+}
+impl std.default.Default for String {
+    fn default() -> String { String.new() }
+}

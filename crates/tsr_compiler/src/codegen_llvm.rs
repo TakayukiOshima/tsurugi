@@ -1,0 +1,1616 @@
+//! LLVM IR（テキスト形式）を生成する（詳細設計書 10.3）。
+//! 局所変数はすべて alloca に置き、最適化（mem2reg・SROA）は LLVM に任せる。
+
+use crate::ctx::*;
+use crate::interp::{ConstAlloc, ConstValue};
+use crate::layout::{Layout, LayoutCx, Prim, Variants};
+use crate::mir::*;
+use crate::mono::{mono_ty, InstKind, Instance};
+use crate::mir_build::mask;
+use crate::ty::*;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::rc::Rc;
+use tsr_syntax::ast::BinOp;
+
+#[derive(Clone, Debug)]
+enum V {
+    Scalar(Prim, String),
+    Mem(String),
+    Zst,
+}
+
+#[derive(Clone, Debug)]
+struct PRef {
+    ptr: String,
+    meta: Option<String>,
+    ty: Ty,
+    variant: Option<u32>,
+}
+
+pub struct LlvmGen<'a> {
+    pub tcx: &'a Tcx,
+    pub lcx: LayoutCx,
+    globals: String,
+    fns: String,
+    decls: HashSet<String>,
+    decl_text: String,
+    str_cache: HashMap<Vec<u8>, String>,
+    nglobal: u32,
+    const_cache: HashMap<*const ConstAlloc, String>,
+    pub errors: Vec<String>,
+    glue_needed: HashSet<Ty>,
+    defined: HashSet<String>,
+}
+
+fn llvm_bytes(b: &[u8]) -> String {
+    let mut s = String::from("c\"");
+    for &c in b {
+        if (32..127).contains(&c) && c != b'"' && c != b'\\' {
+            s.push(c as char);
+        } else {
+            let _ = write!(s, "\\{:02X}", c);
+        }
+    }
+    s.push('"');
+    s
+}
+
+fn int_lit(v: u128, bits: u32) -> String {
+    let v = v & mask(bits);
+    // 符号付き10進で表す
+    if bits < 128 && v >> (bits - 1) & 1 == 1 {
+        let neg = (v as i128) - (1i128 << bits);
+        neg.to_string()
+    } else if bits == 128 {
+        (v as i128).to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn float_lit(v: f64, f32: bool) -> String {
+    let v = if f32 { v as f32 as f64 } else { v };
+    format!("0x{:016X}", v.to_bits())
+}
+
+fn prim_bits(p: Prim) -> u32 {
+    (p.size() * 8) as u32
+}
+
+impl<'a> LlvmGen<'a> {
+    pub fn new(tcx: &'a Tcx) -> Self {
+        LlvmGen {
+            tcx,
+            lcx: LayoutCx::default(),
+            globals: String::new(),
+            fns: String::new(),
+            decls: HashSet::new(),
+            decl_text: String::new(),
+            str_cache: HashMap::new(),
+            nglobal: 0,
+            const_cache: HashMap::new(),
+            errors: vec![],
+            glue_needed: HashSet::new(),
+            defined: HashSet::new(),
+        }
+    }
+
+    fn layout(&self, t: &Ty) -> Rc<Layout> {
+        self.lcx.of(self.tcx, t)
+    }
+
+    fn declare(&mut self, s: &str) {
+        if self.decls.insert(s.to_string()) {
+            self.decl_text.push_str(s);
+            self.decl_text.push('\n');
+        }
+    }
+
+    pub fn str_global(&mut self, b: &[u8]) -> String {
+        if let Some(g) = self.str_cache.get(b) {
+            return g.clone();
+        }
+        let name = format!("@.str.{}", self.nglobal);
+        self.nglobal += 1;
+        let _ = writeln!(self.globals, "{} = private unnamed_addr constant [{} x i8] {}, align 1", name, b.len(), llvm_bytes(b));
+        self.str_cache.insert(b.to_vec(), name.clone());
+        name
+    }
+
+    /// 評価済み定数の領域をグローバル変数として出力する
+    fn const_global(&mut self, a: &Rc<ConstAlloc>) -> String {
+        let key = Rc::as_ptr(a);
+        if let Some(g) = self.const_cache.get(&key) {
+            return g.clone();
+        }
+        let name = format!("@.const.{}", self.nglobal);
+        self.nglobal += 1;
+        self.const_cache.insert(key, name.clone());
+        // 再配置（ポインタ）の位置で区切って構造体として出力する
+        let mut parts: Vec<String> = vec![];
+        let mut tys: Vec<String> = vec![];
+        let mut pos = 0usize;
+        let mut relocs = a.relocs.clone();
+        relocs.sort_by_key(|r| r.0);
+        for (off, target, toff) in relocs {
+            let off = off as usize;
+            if off > pos {
+                tys.push(format!("[{} x i8]", off - pos));
+                parts.push(format!("[{} x i8] {}", off - pos, llvm_bytes(&a.bytes[pos..off])));
+            }
+            let tg = self.const_global(&target);
+            tys.push("ptr".into());
+            if toff == 0 {
+                parts.push(format!("ptr {}", tg));
+            } else {
+                parts.push(format!("ptr getelementptr (i8, ptr {}, i64 {})", tg, toff));
+            }
+            pos = off + 8;
+        }
+        if pos < a.bytes.len() {
+            tys.push(format!("[{} x i8]", a.bytes.len() - pos));
+            parts.push(format!("[{} x i8] {}", a.bytes.len() - pos, llvm_bytes(&a.bytes[pos..])));
+        }
+        let _ = writeln!(
+            self.globals,
+            "{} = private unnamed_addr constant <{{ {} }}> <{{ {} }}>, align {}",
+            name,
+            tys.join(", "),
+            parts.join(", "),
+            a.align.max(1)
+        );
+        name
+    }
+
+    pub fn fn_sym(&self, inst: &Instance) -> String {
+        if let InstKind::Item(d) = &inst.kind {
+            let def = self.tcx.def(*d);
+            let sig = self.tcx.fn_sigs.get(d);
+            if let Some(s) = sig {
+                if s.abi_c && (!s.has_body || def.has_attr("export")) {
+                    return format!("@{}", def.name);
+                }
+            }
+        }
+        format!("@\"{}\"", self.tcx.instance_name(inst))
+    }
+
+    fn is_extern_c(&self, inst: &Instance) -> bool {
+        if let InstKind::Item(d) = &inst.kind {
+            if let Some(s) = self.tcx.fn_sigs.get(d) {
+                return s.abi_c && !s.has_body;
+            }
+        }
+        false
+    }
+
+    /// 関数の引数・戻り値の渡し方
+    fn abi_param(&self, t: &Ty) -> Option<String> {
+        let l = self.layout(t);
+        if l.is_zst() || t.is_never() {
+            return None;
+        }
+        Some(match l.scalar {
+            Some(p) => p.llvm().to_string(),
+            None => "ptr".to_string(),
+        })
+    }
+    fn abi_ret(&self, t: &Ty) -> (String, bool) {
+        let l = self.layout(t);
+        if l.is_zst() || t.is_never() {
+            return ("void".into(), false);
+        }
+        match l.scalar {
+            Some(p) => (p.llvm().to_string(), false),
+            None => ("void".into(), true),
+        }
+    }
+
+    pub fn gen_instance(&mut self, inst: &Instance) {
+        let sym = self.fn_sym(inst);
+        if !self.defined.insert(sym.clone()) {
+            return;
+        }
+        if self.is_extern_c(inst) {
+            self.defined.remove(&sym);
+            return;
+        }
+        let Some(body) = self.tcx.instance_mir(inst) else { return };
+        let mut fx = FnCx::new(self, inst.clone(), body);
+        fx.gen();
+        let code = fx.finish();
+        self.fns.push_str(&code);
+    }
+
+    pub fn gen_drop_glue(&mut self, t: &Ty) {
+        let inst = Instance { kind: InstKind::DropGlue(t.clone()), substs: empty_substs() };
+        let sym = self.fn_sym(&inst);
+        if !self.defined.insert(sym.clone()) {
+            return;
+        }
+        let mut code = String::new();
+        let _ = writeln!(code, "define internal void {}(ptr %p) unnamed_addr #0 {{\nentry:", sym);
+        let mut n = 0u32;
+        let mut tmp = || {
+            n += 1;
+            format!("%g{}", n)
+        };
+        match t.kind() {
+            TyKind::Adt(d, s) => {
+                if self.tcx.drop_impl_of(*d).is_some() {
+                    let dr = self.tcx.lang_item("Drop");
+                    let m = self.tcx.traits[&dr].methods[0].1;
+                    let di = self.tcx.resolve_instance(m, &vec![GenericArg::Ty(t.clone())].into());
+                    let _ = writeln!(code, "  call void {}(ptr %p)", self.fn_sym(&di));
+                }
+                let a = self.tcx.adt(*d);
+                let l = self.layout(t);
+                match &l.variants {
+                    Variants::Tagged { tag, tag_offset, variants } => {
+                        let tv = tmp();
+                        let tp = if *tag_offset == 0 { "%p".to_string() } else {
+                            let x = tmp();
+                            let _ = writeln!(code, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", x, tag_offset);
+                            x
+                        };
+                        let _ = writeln!(code, "  {} = load {}, ptr {}", tv, tag.llvm(), tp);
+                        let mut cases = String::new();
+                        let mut blocks = String::new();
+                        for (vi, offs) in variants.iter().enumerate() {
+                            let mut body = String::new();
+                            for (fi, f) in a.variants[vi].fields.iter().enumerate() {
+                                let ft = mono_ty(self.tcx, &f.ty, s);
+                                if self.tcx.may_need_drop(&ft) {
+                                    self.glue_needed.insert(ft.clone());
+                                    let gi = Instance { kind: InstKind::DropGlue(ft.clone()), substs: empty_substs() };
+                                    let fp = tmp();
+                                    let _ = writeln!(body, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", fp, offs[fi]);
+                                    let _ = writeln!(body, "  call void {}(ptr {})", self.fn_sym(&gi), fp);
+                                }
+                            }
+                            if !body.is_empty() {
+                                let _ = write!(cases, " {} {}, label %v{}", tag.llvm(), vi, vi);
+                                let _ = writeln!(blocks, "v{}:\n{}  br label %done", vi, body);
+                            }
+                        }
+                        let _ = writeln!(code, "  switch {} {}, label %done [{} ]", tag.llvm(), tv, cases);
+                        code.push_str(&blocks);
+                        code.push_str("done:\n");
+                    }
+                    Variants::NullPtr { .. } => {}
+                    Variants::Single => {
+                        for (fi, f) in a.variants[0].fields.iter().enumerate() {
+                            let ft = mono_ty(self.tcx, &f.ty, s);
+                            if self.tcx.may_need_drop(&ft) {
+                                self.glue_needed.insert(ft.clone());
+                                let gi = Instance { kind: InstKind::DropGlue(ft.clone()), substs: empty_substs() };
+                                let fp = tmp();
+                                let _ = writeln!(code, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", fp, l.fields[fi]);
+                                let _ = writeln!(code, "  call void {}(ptr {})", self.fn_sym(&gi), fp);
+                            }
+                        }
+                    }
+                }
+            }
+            TyKind::Tuple(v) => {
+                let l = self.layout(t);
+                for (i, ft) in v.iter().enumerate() {
+                    if self.tcx.may_need_drop(ft) {
+                        self.glue_needed.insert(ft.clone());
+                        let gi = Instance { kind: InstKind::DropGlue(ft.clone()), substs: empty_substs() };
+                        let fp = tmp();
+                        let _ = writeln!(code, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", fp, l.fields[i]);
+                        let _ = writeln!(code, "  call void {}(ptr {})", self.fn_sym(&gi), fp);
+                    }
+                }
+            }
+            TyKind::Array(e, Const::Val(n)) => {
+                if self.tcx.may_need_drop(e) && *n > 0 {
+                    self.glue_needed.insert(e.clone());
+                    let gi = Instance { kind: InstKind::DropGlue(e.clone()), substs: empty_substs() };
+                    let stride = self.layout(t).stride;
+                    let _ = writeln!(code, "  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i2, %loop]");
+                    let _ = writeln!(code, "  %off = mul i64 %i, {}\n  %ep = getelementptr inbounds i8, ptr %p, i64 %off", stride);
+                    let _ = writeln!(code, "  call void {}(ptr %ep)", self.fn_sym(&gi));
+                    let _ = writeln!(code, "  %i2 = add i64 %i, 1\n  %c = icmp ult i64 %i2, {}\n  br i1 %c, label %loop, label %done\ndone:", n);
+                }
+            }
+            _ => {}
+        }
+        code.push_str("  ret void\n}\n\n");
+        self.fns.push_str(&code);
+    }
+
+    pub fn finish(mut self, entry: &str) -> String {
+        // 解放処理の連鎖で新たに必要になったもの
+        loop {
+            let pending: Vec<Ty> = self
+                .glue_needed
+                .iter()
+                .filter(|t| !self.defined.contains(&self.fn_sym(&Instance { kind: InstKind::DropGlue((*t).clone()), substs: empty_substs() })))
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for t in pending {
+                self.gen_drop_glue(&t);
+            }
+        }
+        let mut out = String::new();
+        out.push_str("; Tsurugi が生成した LLVM IR\n");
+        out.push_str("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+        out.push_str(&self.globals);
+        out.push('\n');
+        out.push_str(&self.decl_text);
+        out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+        out.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
+        out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
+        out.push_str("declare void @tsr_panic_bounds(i64, i64, ptr, i64) noreturn nounwind cold\n");
+        out.push_str("declare void @tsr_panic_msg(ptr, i64, ptr, i64) noreturn nounwind cold\n");
+        out.push('\n');
+        out.push_str(&self.fns);
+        out.push_str(entry);
+        out.push_str("\nattributes #0 = { nounwind }\n");
+        out
+    }
+}
+
+struct FnCx<'g, 'a> {
+    g: &'g mut LlvmGen<'a>,
+    inst: Instance,
+    body: Rc<Body>,
+    code: String,
+    allocas: String,
+    n: u32,
+    locals: Vec<String>,
+    local_tys: Vec<Ty>,
+    sret: bool,
+}
+
+impl<'g, 'a> FnCx<'g, 'a> {
+    fn new(g: &'g mut LlvmGen<'a>, inst: Instance, body: Rc<Body>) -> Self {
+        let local_tys = body.locals.iter().map(|l| mono_ty(g.tcx, &l.ty, &inst.substs)).collect();
+        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false }
+    }
+    fn tcx(&self) -> &'a Tcx {
+        self.g.tcx
+    }
+    fn tmp(&mut self) -> String {
+        self.n += 1;
+        format!("%t{}", self.n)
+    }
+    fn emit(&mut self, s: &str) {
+        self.code.push_str("  ");
+        self.code.push_str(s);
+        self.code.push('\n');
+    }
+    fn layout(&self, t: &Ty) -> Rc<Layout> {
+        self.g.layout(t)
+    }
+    fn mono(&self, t: &Ty) -> Ty {
+        mono_ty(self.tcx(), t, &self.inst.substs)
+    }
+    fn alloca(&mut self, size: u64, align: u64) -> String {
+        let t = self.tmp();
+        let _ = writeln!(self.allocas, "  {} = alloca [{} x i8], align {}", t, size.max(1), align.max(1));
+        t
+    }
+    fn gep(&mut self, base: &str, off: u64) -> String {
+        if off == 0 {
+            return base.to_string();
+        }
+        let t = self.tmp();
+        self.emit(&format!("{} = getelementptr inbounds i8, ptr {}, i64 {}", t, base, off));
+        t
+    }
+    fn load(&mut self, p: Prim, ptr: &str) -> String {
+        let t = self.tmp();
+        self.emit(&format!("{} = load {}, ptr {}", t, p.llvm(), ptr));
+        t
+    }
+    fn store(&mut self, p: Prim, v: &str, ptr: &str) {
+        self.emit(&format!("store {} {}, ptr {}", p.llvm(), v, ptr));
+    }
+    fn memcpy(&mut self, dst: &str, src: &str, size: u64) {
+        if size == 0 {
+            return;
+        }
+        self.emit(&format!("call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", dst, src, size));
+    }
+
+    fn gen(&mut self) {
+        let body = self.body.clone();
+        let ret_ty = self.local_tys[0].clone();
+        let (ret_llvm, sret) = self.g.abi_ret(&ret_ty);
+        self.sret = sret;
+        let mut params = vec![];
+        if sret {
+            params.push("ptr noalias %ret".to_string());
+        }
+        let mut arg_inits: Vec<(usize, Option<String>)> = vec![];
+        for a in body.args() {
+            let t = self.local_tys[a as usize].clone();
+            match self.g.abi_param(&t) {
+                Some(ty) => {
+                    let mut attrs = String::new();
+                    if let TyKind::Ref(_, Mutbl::Mut, p) = t.kind() {
+                        if !p.is_unsized() {
+                            let s = self.layout(p).size;
+                            attrs = if s > 0 { format!(" noalias nonnull dereferenceable({})", s) } else { " noalias nonnull".into() };
+                        }
+                    } else if let TyKind::Ref(_, Mutbl::Not, p) = t.kind() {
+                        if !p.is_unsized() {
+                            let s = self.layout(p).size;
+                            if s > 0 {
+                                attrs = format!(" nonnull dereferenceable({})", s);
+                            }
+                        }
+                    }
+                    params.push(format!("{}{} %a{}", ty, attrs, a));
+                    arg_inits.push((a as usize, Some(ty)));
+                }
+                None => arg_inits.push((a as usize, None)),
+            }
+        }
+        // 局所変数の領域
+        for (i, t) in self.local_tys.clone().iter().enumerate() {
+            let l = self.layout(t);
+            let is_arg = i >= 1 && i <= body.arg_count;
+            if i == 0 && sret {
+                self.locals.push("%ret".into());
+            } else if is_arg && l.scalar.is_none() && !l.is_zst() {
+                // 呼出し側が用意した複製をそのまま使う
+                self.locals.push(format!("%a{}", i));
+            } else {
+                let p = self.alloca(l.size, l.align);
+                self.locals.push(p);
+            }
+        }
+        for (a, ty) in arg_inits {
+            if let Some(ty) = ty {
+                let t = self.local_tys[a].clone();
+                if let Some(p) = self.layout(&t).scalar {
+                    let ptr = self.locals[a].clone();
+                    let _ = ty;
+                    self.store(p, &format!("%a{}", a), &ptr);
+                }
+            }
+        }
+        let linkage = if let InstKind::Item(d) = &self.inst.kind {
+            if self.tcx().def(*d).has_attr("export") {
+                ""
+            } else {
+                "internal "
+            }
+        } else {
+            "internal "
+        };
+        let sym = self.g.fn_sym(&self.inst);
+        let header = format!("define {}{} {}({}) unnamed_addr #0 {{\n", linkage, ret_llvm, sym, params.join(", "));
+        self.code.push_str("  br label %bb0\n");
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let _ = writeln!(self.code, "bb{}:", bi);
+            for st in &blk.stmts {
+                self.stmt(st);
+            }
+            self.term(blk.term());
+        }
+        let full = format!("{}entry:\n{}{}}}\n\n", header, std::mem::take(&mut self.allocas), std::mem::take(&mut self.code));
+        self.code = full;
+    }
+
+    fn finish(self) -> String {
+        self.code
+    }
+
+    // ---------------- places ----------------
+
+    fn place(&mut self, p: &Place) -> PRef {
+        let mut r = PRef { ptr: self.locals[p.local as usize].clone(), meta: None, ty: self.local_tys[p.local as usize].clone(), variant: None };
+        for pr in p.proj.iter() {
+            r = self.project(r, pr);
+        }
+        r
+    }
+
+    fn project(&mut self, r: PRef, pr: &Proj) -> PRef {
+        match pr {
+            Proj::Deref => {
+                let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                if pointee.is_unsized() {
+                    let ptr = self.load(Prim::Ptr, &r.ptr);
+                    let mp = self.gep(&r.ptr, 8);
+                    let meta = self.load(Prim::I64, &mp);
+                    PRef { ptr, meta: Some(meta), ty: pointee, variant: None }
+                } else {
+                    let ptr = self.load(Prim::Ptr, &r.ptr);
+                    PRef { ptr, meta: None, ty: pointee, variant: None }
+                }
+            }
+            Proj::Field(i, fty) => {
+                let off = self.g.lcx.field_offset(self.tcx(), &r.ty, r.variant, *i);
+                let ptr = self.gep(&r.ptr, off);
+                let ft = self.field_ty(&r.ty, r.variant, *i).unwrap_or_else(|| self.mono(fty));
+                PRef { ptr, meta: None, ty: ft, variant: None }
+            }
+            Proj::Index(l) => {
+                let et = match r.ty.kind() {
+                    TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                    _ => Ty::error(),
+                };
+                let stride = {
+                    let el = self.layout(&et);
+                    el.size.div_ceil(el.align.max(1)) * el.align.max(1)
+                };
+                let lp = self.locals[*l as usize].clone();
+                let idx = self.load(Prim::I64, &lp);
+                let off = self.tmp();
+                self.emit(&format!("{} = mul i64 {}, {}", off, idx, stride));
+                let ptr = self.tmp();
+                self.emit(&format!("{} = getelementptr inbounds i8, ptr {}, i64 {}", ptr, r.ptr, off));
+                PRef { ptr, meta: None, ty: et, variant: None }
+            }
+            Proj::ConstIndex(i) => {
+                let et = match r.ty.kind() {
+                    TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                    _ => Ty::error(),
+                };
+                let stride = self.layout(&et).size;
+                let ptr = self.gep(&r.ptr, stride * i);
+                PRef { ptr, meta: None, ty: et, variant: None }
+            }
+            Proj::Downcast(v) => PRef { variant: Some(*v), ..r },
+        }
+    }
+
+    fn field_ty(&self, t: &Ty, variant: Option<u32>, i: u32) -> Option<Ty> {
+        match t.kind() {
+            TyKind::Adt(d, s) => {
+                let a = self.tcx().adt(*d);
+                let f = a.variants.get(variant.unwrap_or(0) as usize)?.fields.get(i as usize)?;
+                Some(mono_ty(self.tcx(), &f.ty, s))
+            }
+            TyKind::Tuple(v) => v.get(i as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    fn load_place(&mut self, r: &PRef) -> V {
+        let l = self.layout(&r.ty);
+        if l.is_zst() {
+            return V::Zst;
+        }
+        match l.scalar {
+            Some(p) => {
+                let v = self.load(p, &r.ptr);
+                V::Scalar(p, v)
+            }
+            None => V::Mem(r.ptr.clone()),
+        }
+    }
+
+    fn store_to(&mut self, v: &V, dst: &str, t: &Ty) {
+        let l = self.layout(t);
+        match v {
+            V::Zst => {}
+            V::Scalar(p, val) => self.store(*p, val, dst),
+            V::Mem(src) => {
+                if src != dst {
+                    self.memcpy(dst, src, l.size)
+                }
+            }
+        }
+    }
+
+    fn to_scalar(&mut self, v: &V, p: Prim) -> String {
+        match v {
+            V::Scalar(_, s) => s.clone(),
+            V::Mem(ptr) => self.load(p, ptr),
+            V::Zst => "0".into(),
+        }
+    }
+
+    // ---------------- operands ----------------
+
+    fn operand_ty(&self, o: &Operand) -> Ty {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let mut t = self.local_tys[p.local as usize].clone();
+                let mut variant = None;
+                for pr in p.proj.iter() {
+                    t = match pr {
+                        Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                        Proj::Field(i, ft) => {
+                            let r = self.field_ty(&t, variant, *i).unwrap_or_else(|| self.mono(ft));
+                            variant = None;
+                            r
+                        }
+                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                            TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                            _ => Ty::error(),
+                        },
+                        Proj::Downcast(v) => {
+                            variant = Some(*v);
+                            t
+                        }
+                    };
+                }
+                t
+            }
+            Operand::Const(c) => self.mono(&c.ty),
+        }
+    }
+
+    fn operand(&mut self, o: &Operand) -> V {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let r = self.place(p);
+                self.load_place(&r)
+            }
+            Operand::Const(c) => self.constant(c),
+        }
+    }
+
+    fn constant(&mut self, c: &Constant) -> V {
+        let ty = self.mono(&c.ty);
+        let l = self.layout(&ty);
+        match &c.kind {
+            ConstKind::Int(v) => {
+                let p = l.scalar.unwrap_or(Prim::I64);
+                if matches!(p, Prim::F32 | Prim::F64) {
+                    return V::Scalar(p, float_lit(*v as f64, p == Prim::F32));
+                }
+                V::Scalar(p, int_lit(*v, prim_bits(p)))
+            }
+            ConstKind::Float(f) => {
+                let p = l.scalar.unwrap_or(Prim::F64);
+                V::Scalar(p, float_lit(*f, p == Prim::F32))
+            }
+            ConstKind::Bool(b) => V::Scalar(Prim::I8, if *b { "1".into() } else { "0".into() }),
+            ConstKind::Char(ch) => V::Scalar(Prim::I32, (*ch as u32).to_string()),
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) => V::Zst,
+            ConstKind::Str(s) => {
+                let g = self.g.str_global(s.as_bytes());
+                let tmp = self.alloca(16, 8);
+                self.store(Prim::Ptr, &g, &tmp);
+                let mp = self.gep(&tmp, 8);
+                self.store(Prim::I64, &s.len().to_string(), &mp);
+                V::Mem(tmp)
+            }
+            ConstKind::ByteStr(b) => {
+                let g = self.g.str_global(b);
+                V::Scalar(Prim::Ptr, g)
+            }
+            ConstKind::Closure(d, e, s) => {
+                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(s, &self.inst.substs)) };
+                V::Scalar(Prim::Ptr, self.g.fn_sym(&inst))
+            }
+            ConstKind::Item(d, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &self.inst.substs));
+                match crate::interp::eval_const_item(self.tcx(), *d, &s) {
+                    Ok(cv) => self.const_value(&cv, &ty),
+                    Err(()) => {
+                        self.g.errors.push(format!("failed to evaluate constant `{}`", self.tcx().def_name(*d)));
+                        V::Zst
+                    }
+                }
+            }
+            ConstKind::Comptime(d, e, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &self.inst.substs));
+                match crate::interp::eval_comptime_block(self.tcx(), *d, *e, &s) {
+                    Ok(cv) => self.const_value(&cv, &ty),
+                    Err(()) => V::Zst,
+                }
+            }
+            ConstKind::Value(cv) => self.const_value(cv, &ty),
+        }
+    }
+
+    fn const_value(&mut self, cv: &ConstValue, ty: &Ty) -> V {
+        let l = self.layout(ty);
+        if l.is_zst() {
+            return V::Zst;
+        }
+        let g = self.g.const_global(&cv.alloc);
+        match l.scalar {
+            Some(p) => {
+                let v = self.load(p, &g);
+                V::Scalar(p, v)
+            }
+            None => {
+                // グローバル定数は読み出し専用のため、書き換えに備えて複製する
+                let tmp = self.alloca(l.size, l.align);
+                self.memcpy(&tmp, &g, l.size);
+                V::Mem(tmp)
+            }
+        }
+    }
+
+    // ---------------- statements ----------------
+
+    fn stmt(&mut self, st: &Statement) {
+        if let StmtKind::Assign(p, rv) = &st.kind {
+            let dst = self.place(p);
+            self.rvalue(rv, &dst);
+        }
+    }
+
+    fn discr_of(&mut self, r: &PRef) -> String {
+        let l = self.layout(&r.ty);
+        match &l.variants {
+            Variants::Single => "0".into(),
+            Variants::Tagged { tag, tag_offset, .. } => {
+                let tp = self.gep(&r.ptr, *tag_offset);
+                let v = self.load(*tag, &tp);
+                if *tag == Prim::I32 {
+                    v
+                } else {
+                    let t = self.tmp();
+                    self.emit(&format!("{} = zext {} {} to i32", t, tag.llvm(), v));
+                    t
+                }
+            }
+            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
+                let pp = self.gep(&r.ptr, *ptr_offset);
+                let v = self.load(Prim::Ptr, &pp);
+                let c = self.tmp();
+                self.emit(&format!("{} = icmp eq ptr {}, null", c, v));
+                let t = self.tmp();
+                self.emit(&format!("{} = select i1 {}, i32 {}, i32 {}", t, c, null_variant, dataful));
+                t
+            }
+        }
+    }
+
+    fn int_info(&self, t: &Ty) -> Option<(u32, bool)> {
+        match t.kind() {
+            TyKind::Int(i) => Some((i.bits(), i.signed())),
+            TyKind::Bool => Some((8, false)),
+            TyKind::Char => Some((32, false)),
+            _ => None,
+        }
+    }
+
+    fn rvalue(&mut self, rv: &Rvalue, dst: &PRef) {
+        match rv {
+            Rvalue::Use(o) => {
+                let v = self.operand(o);
+                self.store_to(&v, &dst.ptr.clone(), &dst.ty.clone());
+            }
+            Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
+                let r = self.place(p);
+                self.store(Prim::Ptr, &r.ptr, &dst.ptr);
+                if r.ty.is_unsized() {
+                    let mp = self.gep(&dst.ptr, 8);
+                    let meta = r.meta.clone().unwrap_or_else(|| "0".into());
+                    self.store(Prim::I64, &meta, &mp);
+                }
+            }
+            Rvalue::BinOp(op, a, b) => {
+                let at = self.operand_ty(a);
+                let va = self.operand(a);
+                let vb = self.operand(b);
+                let bt = self.operand_ty(b);
+                let r = self.binop(*op, &at, &bt, &va, &vb);
+                let dl = self.layout(&dst.ty);
+                if let Some(p) = dl.scalar {
+                    self.store(p, &r, &dst.ptr);
+                }
+            }
+            Rvalue::CheckedBinOp(op, a, b) => {
+                let at = self.operand_ty(a);
+                let p = self.layout(&at).scalar.unwrap();
+                let va = self.operand(a);
+                let vb = self.operand(b);
+                let (x, y) = (self.to_scalar(&va, p), self.to_scalar(&vb, p));
+                let (_, signed) = self.int_info(&at).unwrap_or((64, true));
+                let name = match op {
+                    BinOp::Add => if signed { "sadd" } else { "uadd" },
+                    BinOp::Sub => if signed { "ssub" } else { "usub" },
+                    _ => if signed { "smul" } else { "umul" },
+                };
+                let ity = p.llvm();
+                let decl = format!("declare {{{}, i1}} @llvm.{}.with.overflow.{}({}, {})", ity, name, ity, ity, ity);
+                self.g.declare(&decl);
+                let r = self.tmp();
+                self.emit(&format!("{} = call {{{}, i1}} @llvm.{}.with.overflow.{}({} {}, {} {})", r, ity, name, ity, ity, x, ity, y));
+                let v0 = self.tmp();
+                self.emit(&format!("{} = extractvalue {{{}, i1}} {}, 0", v0, ity, r));
+                let v1 = self.tmp();
+                self.emit(&format!("{} = extractvalue {{{}, i1}} {}, 1", v1, ity, r));
+                let o8 = self.tmp();
+                self.emit(&format!("{} = zext i1 {} to i8", o8, v1));
+                let dl = self.layout(&dst.ty);
+                let p0 = self.gep(&dst.ptr, dl.fields[0]);
+                self.store(p, &v0, &p0);
+                let p1 = self.gep(&dst.ptr, dl.fields[1]);
+                self.store(Prim::I8, &o8, &p1);
+            }
+            Rvalue::UnOp(op, a) => {
+                let at = self.operand_ty(a);
+                let va = self.operand(a);
+                let p = self.layout(&at).scalar.unwrap_or(Prim::I8);
+                let x = self.to_scalar(&va, p);
+                let r = self.tmp();
+                match (op, p) {
+                    (UnOp::Neg, Prim::F32 | Prim::F64) => self.emit(&format!("{} = fneg {} {}", r, p.llvm(), x)),
+                    (UnOp::Neg, _) => self.emit(&format!("{} = sub {} 0, {}", r, p.llvm(), x)),
+                    (UnOp::Not, _) if matches!(at.kind(), TyKind::Bool) => self.emit(&format!("{} = xor i8 {}, 1", r, x)),
+                    (UnOp::Not, _) => self.emit(&format!("{} = xor {} {}, -1", r, p.llvm(), x)),
+                }
+                self.store(p, &r, &dst.ptr);
+            }
+            Rvalue::Cast(kind, o, t) => self.cast(*kind, o, &self.mono(t), dst),
+            Rvalue::Aggregate(kind, ops) => self.aggregate(kind, ops, dst),
+            Rvalue::Len(p) => {
+                let r = self.place(p);
+                let v = match (&r.meta, r.ty.kind()) {
+                    (_, TyKind::Array(_, Const::Val(n))) => n.to_string(),
+                    (Some(m), _) => m.clone(),
+                    _ => "0".into(),
+                };
+                self.store(Prim::I64, &v, &dst.ptr);
+            }
+            Rvalue::Discriminant(p) => {
+                let r = self.place(p);
+                let d = self.discr_of(&r);
+                self.store(Prim::I32, &d, &dst.ptr);
+            }
+            Rvalue::Repeat(o, n) => {
+                let et = match dst.ty.kind() {
+                    TyKind::Array(e, _) => e.clone(),
+                    _ => return,
+                };
+                let el = self.layout(&et);
+                if el.is_zst() || *n == 0 {
+                    return;
+                }
+                let v = self.operand(o);
+                let stride = el.size.div_ceil(el.align.max(1)) * el.align.max(1);
+                if *n <= 8 {
+                    for i in 0..*n {
+                        let p = self.gep(&dst.ptr, i * stride);
+                        self.store_to(&v, &p, &et);
+                    }
+                } else {
+                    let id = self.n;
+                    self.n += 1;
+                    let pre = format!("rep{}pre", id);
+                    let lp = format!("rep{}loop", id);
+                    let done = format!("rep{}done", id);
+                    self.emit(&format!("br label %{}", pre));
+                    let _ = writeln!(self.code, "{}:", pre);
+                    self.emit(&format!("br label %{}", lp));
+                    let _ = writeln!(self.code, "{}:", lp);
+                    let i = self.tmp();
+                    let i2 = self.tmp();
+                    self.emit(&format!("{} = phi i64 [0, %{}], [{}, %{}]", i, pre, i2, lp));
+                    let off = self.tmp();
+                    self.emit(&format!("{} = mul i64 {}, {}", off, i, stride));
+                    let ep = self.tmp();
+                    self.emit(&format!("{} = getelementptr inbounds i8, ptr {}, i64 {}", ep, dst.ptr, off));
+                    self.store_to(&v, &ep, &et);
+                    self.emit(&format!("{} = add i64 {}, 1", i2, i));
+                    let c = self.tmp();
+                    self.emit(&format!("{} = icmp ult i64 {}, {}", c, i2, n));
+                    self.emit(&format!("br i1 {}, label %{}, label %{}", c, lp, done));
+                    let _ = writeln!(self.code, "{}:", done);
+                }
+            }
+        }
+    }
+
+    fn binop(&mut self, op: BinOp, at: &Ty, bt: &Ty, va: &V, vb: &V) -> String {
+        let p = self.layout(at).scalar.unwrap_or(Prim::I8);
+        let pb = self.layout(bt).scalar.unwrap_or(p);
+        let x = self.to_scalar(va, p);
+        let mut y = self.to_scalar(vb, pb);
+        let ity = p.llvm();
+        let is_float = matches!(p, Prim::F32 | Prim::F64);
+        let signed = match at.kind() {
+            TyKind::Int(i) => i.signed(),
+            _ => false,
+        };
+        let r = self.tmp();
+        if op.is_comparison() {
+            let pred = if is_float {
+                match op {
+                    BinOp::Eq => "oeq",
+                    BinOp::Ne => "une",
+                    BinOp::Lt => "olt",
+                    BinOp::Le => "ole",
+                    BinOp::Gt => "ogt",
+                    _ => "oge",
+                }
+            } else {
+                match (op, signed) {
+                    (BinOp::Eq, _) => "eq",
+                    (BinOp::Ne, _) => "ne",
+                    (BinOp::Lt, true) => "slt",
+                    (BinOp::Lt, false) => "ult",
+                    (BinOp::Le, true) => "sle",
+                    (BinOp::Le, false) => "ule",
+                    (BinOp::Gt, true) => "sgt",
+                    (BinOp::Gt, false) => "ugt",
+                    (BinOp::Ge, true) => "sge",
+                    _ => "uge",
+                }
+            };
+            let c = self.tmp();
+            self.emit(&format!("{} = {} {} {} {}, {}", c, if is_float { "fcmp" } else { "icmp" }, pred, ity, x, y));
+            self.emit(&format!("{} = zext i1 {} to i8", r, c));
+            return r;
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            // 右辺の型を左辺に合わせ、ビット幅で剰余を取る
+            if pb != p {
+                let c = self.tmp();
+                let conv = if pb.size() > p.size() { "trunc" } else { "zext" };
+                self.emit(&format!("{} = {} {} {} to {}", c, conv, pb.llvm(), y, ity));
+                y = c;
+            }
+            let m = self.tmp();
+            self.emit(&format!("{} = and {} {}, {}", m, ity, y, prim_bits(p) - 1));
+            let inst = if op == BinOp::Shl { "shl" } else if signed { "ashr" } else { "lshr" };
+            self.emit(&format!("{} = {} {} {}, {}", r, inst, ity, x, m));
+            return r;
+        }
+        let inst = match (op, is_float, signed) {
+            (BinOp::Add, true, _) => "fadd",
+            (BinOp::Sub, true, _) => "fsub",
+            (BinOp::Mul, true, _) => "fmul",
+            (BinOp::Div, true, _) => "fdiv",
+            (BinOp::Rem, true, _) => "frem",
+            (BinOp::Add, _, _) => "add",
+            (BinOp::Sub, _, _) => "sub",
+            (BinOp::Mul, _, _) => "mul",
+            (BinOp::Div, _, true) => "sdiv",
+            (BinOp::Div, _, false) => "udiv",
+            (BinOp::Rem, _, true) => "srem",
+            (BinOp::Rem, _, false) => "urem",
+            (BinOp::BitAnd, _, _) => "and",
+            (BinOp::BitOr, _, _) => "or",
+            (BinOp::BitXor, _, _) => "xor",
+            _ => "add",
+        };
+        self.emit(&format!("{} = {} {} {}, {}", r, inst, ity, x, y));
+        r
+    }
+
+    fn cast(&mut self, kind: CastKind, o: &Operand, to: &Ty, dst: &PRef) {
+        let from = self.operand_ty(o);
+        let v = self.operand(o);
+        match kind {
+            CastKind::Unsize => {
+                // &[N]T → &[]T
+                let ptr = self.to_scalar(&v, Prim::Ptr);
+                let n = match from.builtin_deref().map(|x| x.1) {
+                    Some(t) => match t.kind() {
+                        TyKind::Array(_, Const::Val(n)) => *n,
+                        _ => 0,
+                    },
+                    None => 0,
+                };
+                self.store(Prim::Ptr, &ptr, &dst.ptr);
+                let mp = self.gep(&dst.ptr, 8);
+                self.store(Prim::I64, &n.to_string(), &mp);
+                return;
+            }
+            CastKind::ReifyFnPtr => {
+                if let TyKind::FnDef(d, s) = from.kind() {
+                    let inst = self.tcx().resolve_instance(*d, s);
+                    let sym = self.g.fn_sym(&inst);
+                    self.store(Prim::Ptr, &sym, &dst.ptr);
+                }
+                return;
+            }
+            CastKind::RefToPtr => {
+                self.store_to(&v, &dst.ptr.clone(), &from);
+                return;
+            }
+            CastKind::Misc => {}
+        }
+        // 列挙型 → 整数
+        if let TyKind::Adt(..) = from.kind() {
+            let r = match &v {
+                V::Mem(p) => PRef { ptr: p.clone(), meta: None, ty: from.clone(), variant: None },
+                V::Scalar(p, s) => {
+                    let tmp = self.alloca(p.size(), p.size());
+                    self.store(*p, s, &tmp);
+                    PRef { ptr: tmp, meta: None, ty: from.clone(), variant: None }
+                }
+                V::Zst => {
+                    let tl = self.layout(to).scalar.unwrap_or(Prim::I32);
+                    self.store(tl, "0", &dst.ptr);
+                    return;
+                }
+            };
+            let d = self.discr_of(&r);
+            let tp = self.layout(to).scalar.unwrap_or(Prim::I32);
+            let out = self.int_convert(&d, Prim::I32, tp, false);
+            self.store(tp, &out, &dst.ptr);
+            return;
+        }
+        let fl = self.layout(&from);
+        let tl = self.layout(to);
+        let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else {
+            // 太いポインタ同士など
+            self.store_to(&v, &dst.ptr.clone(), &from);
+            return;
+        };
+        let x = self.to_scalar(&v, fp);
+        let fsigned = matches!(from.kind(), TyKind::Int(i) if i.signed());
+        let tsigned = matches!(to.kind(), TyKind::Int(i) if i.signed());
+        let ffloat = matches!(fp, Prim::F32 | Prim::F64);
+        let tfloat = matches!(tp, Prim::F32 | Prim::F64);
+        let r = match (ffloat, tfloat) {
+            (false, false) => {
+                if fp == Prim::Ptr && tp == Prim::Ptr {
+                    x
+                } else if fp == Prim::Ptr {
+                    let t = self.tmp();
+                    self.emit(&format!("{} = ptrtoint ptr {} to {}", t, x, tp.llvm()));
+                    t
+                } else if tp == Prim::Ptr {
+                    let t = self.tmp();
+                    self.emit(&format!("{} = inttoptr {} {} to ptr", t, fp.llvm(), x));
+                    t
+                } else {
+                    self.int_convert(&x, fp, tp, fsigned)
+                }
+            }
+            (false, true) => {
+                let t = self.tmp();
+                self.emit(&format!("{} = {} {} {} to {}", t, if fsigned { "sitofp" } else { "uitofp" }, fp.llvm(), x, tp.llvm()));
+                t
+            }
+            (true, false) => {
+                // 飽和変換（NaN は 0）
+                let name = if tsigned { "fptosi" } else { "fptoui" };
+                let decl = format!("declare {} @llvm.{}.sat.{}.{}({})", tp.llvm(), name, tp.llvm(), if fp == Prim::F32 { "f32" } else { "f64" }, fp.llvm());
+                self.g.declare(&decl);
+                let t = self.tmp();
+                self.emit(&format!(
+                    "{} = call {} @llvm.{}.sat.{}.{}({} {})",
+                    t,
+                    tp.llvm(),
+                    name,
+                    tp.llvm(),
+                    if fp == Prim::F32 { "f32" } else { "f64" },
+                    fp.llvm(),
+                    x
+                ));
+                t
+            }
+            (true, true) => {
+                if fp == tp {
+                    x
+                } else {
+                    let t = self.tmp();
+                    self.emit(&format!("{} = {} {} {} to {}", t, if fp == Prim::F32 { "fpext" } else { "fptrunc" }, fp.llvm(), x, tp.llvm()));
+                    t
+                }
+            }
+        };
+        self.store(tp, &r, &dst.ptr);
+    }
+
+    fn int_convert(&mut self, x: &str, fp: Prim, tp: Prim, signed: bool) -> String {
+        if fp.size() == tp.size() {
+            return x.to_string();
+        }
+        let t = self.tmp();
+        if fp.size() > tp.size() {
+            self.emit(&format!("{} = trunc {} {} to {}", t, fp.llvm(), x, tp.llvm()));
+        } else {
+            self.emit(&format!("{} = {} {} {} to {}", t, if signed { "sext" } else { "zext" }, fp.llvm(), x, tp.llvm()));
+        }
+        t
+    }
+
+    fn aggregate(&mut self, kind: &AggKind, ops: &[Operand], dst: &PRef) {
+        let l = self.layout(&dst.ty);
+        match kind {
+            AggKind::Tuple => {
+                for (i, o) in ops.iter().enumerate() {
+                    let ft = self.operand_ty(o);
+                    let v = self.operand(o);
+                    let p = self.gep(&dst.ptr, l.fields.get(i).copied().unwrap_or(0));
+                    self.store_to(&v, &p, &ft);
+                }
+            }
+            AggKind::Array(_) => {
+                for (i, o) in ops.iter().enumerate() {
+                    let ft = self.operand_ty(o);
+                    let v = self.operand(o);
+                    let p = self.gep(&dst.ptr, l.stride * i as u64);
+                    self.store_to(&v, &p, &ft);
+                }
+            }
+            AggKind::Adt(_, vi, _) => {
+                for (i, o) in ops.iter().enumerate() {
+                    let ft = self.operand_ty(o);
+                    let v = self.operand(o);
+                    let off = self.g.lcx.field_offset(self.tcx(), &dst.ty, Some(*vi), i as u32);
+                    let p = self.gep(&dst.ptr, off);
+                    self.store_to(&v, &p, &ft);
+                }
+                match &l.variants {
+                    Variants::Tagged { tag, tag_offset, .. } => {
+                        let tp = self.gep(&dst.ptr, *tag_offset);
+                        self.store(*tag, &vi.to_string(), &tp);
+                    }
+                    Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                        if *vi == *null_variant {
+                            let pp = self.gep(&dst.ptr, *ptr_offset);
+                            self.store(Prim::Ptr, "null", &pp);
+                        }
+                    }
+                    Variants::Single => {}
+                }
+            }
+        }
+    }
+
+    // ---------------- terminators ----------------
+
+    fn term(&mut self, t: &Terminator) {
+        match &t.kind {
+            TermKind::Goto(b) => self.emit(&format!("br label %bb{}", b)),
+            TermKind::SwitchInt { discr, targets, otherwise } => {
+                let dt = self.operand_ty(discr);
+                let p = self.layout(&dt).scalar.unwrap_or(Prim::I32);
+                let v = self.operand(discr);
+                let x = self.to_scalar(&v, p);
+                let mut cases = String::new();
+                for (val, b) in targets {
+                    let _ = write!(cases, " {} {}, label %bb{}", p.llvm(), int_lit(*val, prim_bits(p)), b);
+                }
+                self.emit(&format!("switch {} {}, label %bb{} [{} ]", p.llvm(), x, otherwise, cases));
+            }
+            TermKind::Return => {
+                if self.sret {
+                    self.emit("ret void");
+                } else {
+                    let rt = self.local_tys[0].clone();
+                    let l = self.layout(&rt);
+                    match l.scalar {
+                        Some(p) if !rt.is_never() => {
+                            let ptr = self.locals[0].clone();
+                            let v = self.load(p, &ptr);
+                            self.emit(&format!("ret {} {}", p.llvm(), v));
+                        }
+                        _ => self.emit("ret void"),
+                    }
+                }
+            }
+            TermKind::Unreachable => self.emit("unreachable"),
+            TermKind::Drop { place, target } => {
+                let r = self.place(place);
+                if self.tcx().may_need_drop(&r.ty) {
+                    let gi = Instance { kind: InstKind::DropGlue(r.ty.clone()), substs: empty_substs() };
+                    self.g.glue_needed.insert(r.ty.clone());
+                    let sym = self.g.fn_sym(&gi);
+                    self.emit(&format!("call void {}(ptr {})", sym, r.ptr));
+                }
+                self.emit(&format!("br label %bb{}", target));
+            }
+            TermKind::Assert { cond, expected, msg, target } => {
+                let v = self.operand(cond);
+                let x = self.to_scalar(&v, Prim::I8);
+                let c = self.tmp();
+                self.emit(&format!("{} = icmp {} i8 {}, 0", c, if *expected { "ne" } else { "eq" }, x));
+                let id = self.n;
+                self.n += 1;
+                let fail = format!("assert{}fail", id);
+                self.emit(&format!("br i1 {}, label %bb{}, label %{}, !prof !0", c, target, fail));
+                let _ = writeln!(self.code, "{}:", fail);
+                let loc = self.loc_str(t.span);
+                let lg = self.g.str_global(loc.as_bytes());
+                match msg {
+                    AssertMsg::Bounds { len, index } => {
+                        let lv = self.operand(len);
+                        let iv = self.operand(index);
+                        let l = self.to_scalar(&lv, Prim::I64);
+                        let i = self.to_scalar(&iv, Prim::I64);
+                        self.emit(&format!("call void @tsr_panic_bounds(i64 {}, i64 {}, ptr {}, i64 {})", i, l, lg, loc.len()));
+                    }
+                    other => {
+                        let m = match other {
+                            AssertMsg::Overflow(BinOp::Add) => "attempt to add with overflow",
+                            AssertMsg::Overflow(BinOp::Sub) => "attempt to subtract with overflow",
+                            AssertMsg::Overflow(BinOp::Mul) => "attempt to multiply with overflow",
+                            AssertMsg::Overflow(BinOp::Div) => "attempt to divide with overflow",
+                            AssertMsg::Overflow(BinOp::Rem) => "attempt to calculate the remainder with overflow",
+                            AssertMsg::Overflow(BinOp::Shl) => "attempt to shift left with overflow",
+                            AssertMsg::Overflow(BinOp::Shr) => "attempt to shift right with overflow",
+                            AssertMsg::Overflow(_) => "arithmetic overflow",
+                            AssertMsg::NegOverflow => "attempt to negate with overflow",
+                            AssertMsg::DivZero => "attempt to divide by zero",
+                            AssertMsg::RemZero => "attempt to calculate the remainder with a divisor of zero",
+                            AssertMsg::Bounds { .. } => unreachable!(),
+                        };
+                        let mg = self.g.str_global(m.as_bytes());
+                        self.emit(&format!("call void @tsr_panic_msg(ptr {}, i64 {}, ptr {}, i64 {})", mg, m.len(), lg, loc.len()));
+                    }
+                }
+                self.emit("unreachable");
+            }
+            TermKind::Call { func, args, dest, target } => {
+                self.call(func, args, dest, *target, t);
+            }
+        }
+    }
+
+    fn loc_str(&self, span: tsr_diag::Span) -> String {
+        if span.is_dummy() {
+            return "<unknown>".into();
+        }
+        let f = self.tcx().sm.file(span.file);
+        let (l, c) = f.line_col(span.lo);
+        format!("{}:{}:{}", f.path, l, c)
+    }
+
+    /// 引数の渡し方：スカラーは値、集成体は複製へのポインタ
+    fn pass_arg(&mut self, o: &Operand) -> Option<(String, String)> {
+        let t = self.operand_ty(o);
+        let l = self.layout(&t);
+        if l.is_zst() || t.is_never() {
+            return None;
+        }
+        if let Some(p) = l.scalar {
+            let v = self.operand(o);
+            let x = self.to_scalar(&v, p);
+            return Some((p.llvm().to_string(), x));
+        }
+        match o {
+            Operand::Move(p) => {
+                let r = self.place(p);
+                Some(("ptr".into(), r.ptr))
+            }
+            _ => {
+                let v = self.operand(o);
+                let tmp = self.alloca(l.size, l.align);
+                self.store_to(&v, &tmp, &t);
+                Some(("ptr".into(), tmp))
+            }
+        }
+    }
+
+    fn call(&mut self, func: &Operand, args: &[Operand], dest: &Place, target: Option<BB>, t: &Terminator) {
+        let fty = self.operand_ty(func);
+        let dst = self.place(dest);
+        let callee: Result<Instance, String> = match fty.kind() {
+            TyKind::FnDef(d, s) => Ok(self.tcx().resolve_instance(*d, s)),
+            _ => {
+                let v = self.operand(func);
+                Err(self.to_scalar(&v, Prim::Ptr))
+            }
+        };
+        if let Ok(inst) = &callee {
+            if let InstKind::Intrinsic(d) = &inst.kind {
+                let name = self.tcx().def(*d).name.clone();
+                self.intrinsic(&name, &inst.substs, args, &dst, t);
+                match target {
+                    Some(b) => self.emit(&format!("br label %bb{}", b)),
+                    None => self.emit("unreachable"),
+                }
+                return;
+            }
+        }
+        let ret_ty = dst.ty.clone();
+        let (ret_llvm, sret) = self.g.abi_ret(&ret_ty);
+        let mut argv: Vec<String> = vec![];
+        // 戻り値の書き込み先が引数と重なる場合は一時領域を使う
+        let overlaps = args.iter().any(|a| a.place().map(|p| p.local == dest.local).unwrap_or(false));
+        let sret_ptr = if sret {
+            if overlaps {
+                let l = self.layout(&ret_ty);
+                Some(self.alloca(l.size, l.align))
+            } else {
+                Some(dst.ptr.clone())
+            }
+        } else {
+            None
+        };
+        if let Some(p) = &sret_ptr {
+            argv.push(format!("ptr {}", p));
+        }
+        let is_c = callee.as_ref().map(|i| self.g.is_extern_c(i)).unwrap_or(false);
+        for a in args {
+            if let Some((ty, v)) = self.pass_arg(a) {
+                if is_c && ty == "i8" && matches!(self.operand_ty(a).kind(), TyKind::Bool) {
+                    argv.push(format!("i8 zeroext {}", v));
+                } else {
+                    argv.push(format!("{} {}", ty, v));
+                }
+            }
+        }
+        let fname = match &callee {
+            Ok(inst) => {
+                let sym = self.g.fn_sym(inst);
+                if is_c {
+                    // C の関数を宣言する
+                    let InstKind::Item(d) = &inst.kind else { unreachable!() };
+                    let sig = self.tcx().fn_sig(*d).clone();
+                    let ps: Vec<String> = sig.inputs.iter().filter_map(|t| self.g.abi_param(&erase_regions(t))).collect();
+                    let (r, _) = self.g.abi_ret(&erase_regions(&sig.output));
+                    let noret = if sig.output.is_never() { " noreturn" } else { "" };
+                    let va = if sig.variadic { if ps.is_empty() { "..." } else { ", ..." } } else { "" };
+                    let decl = format!("declare {} {}({}{}) nounwind{}", r, sym, ps.join(", "), va, noret);
+                    self.g.declare(&decl);
+                    if sig.variadic {
+                        let fnty = format!("{} ({}{})", r, ps.join(", "), va);
+                        format!("{} {}", fnty, sym)
+                    } else {
+                        sym
+                    }
+                } else {
+                    sym
+                }
+            }
+            Err(ptr) => ptr.clone(),
+        };
+        let call_ret = if ret_ty.is_never() { "void".to_string() } else { ret_llvm.clone() };
+        let call_target = if fname.contains(" (") {
+            fname.clone()
+        } else {
+            format!("{} {}", call_ret, fname)
+        };
+        if call_ret != "void" && !sret {
+            let r = self.tmp();
+            self.emit(&format!("{} = call {}({})", r, call_target, argv.join(", ")));
+            let p = self.layout(&ret_ty).scalar.unwrap();
+            self.store(p, &r, &dst.ptr);
+        } else {
+            self.emit(&format!("call {}({})", call_target, argv.join(", ")));
+            if let (Some(p), true) = (&sret_ptr, overlaps) {
+                let l = self.layout(&ret_ty);
+                self.memcpy(&dst.ptr, p, l.size);
+            }
+        }
+        match target {
+            Some(b) => self.emit(&format!("br label %bb{}", b)),
+            None => self.emit("unreachable"),
+        }
+    }
+
+    fn intrinsic(&mut self, name: &str, substs: &Substs, args: &[Operand], dst: &PRef, _t: &Terminator) {
+        let ty0 = substs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(t.clone()) } else { None }).unwrap_or_else(Ty::error);
+        let dl = self.layout(&dst.ty);
+        match name {
+            "size_of" | "align_of" => {
+                let l = self.layout(&ty0);
+                let v = if name == "size_of" { l.size } else { l.align };
+                self.store(Prim::I64, &v.to_string(), &dst.ptr);
+            }
+            "needs_drop" => {
+                let v = self.tcx().may_need_drop(&ty0);
+                self.store(Prim::I8, if v { "1" } else { "0" }, &dst.ptr);
+            }
+            "type_name" => {
+                let s = self.tcx().ty_str(&ty0);
+                let g = self.g.str_global(s.as_bytes());
+                self.store(Prim::Ptr, &g, &dst.ptr);
+                let mp = self.gep(&dst.ptr, 8);
+                self.store(Prim::I64, &s.len().to_string(), &mp);
+            }
+            "drop_in_place" => {
+                if self.tcx().may_need_drop(&ty0) {
+                    let v = self.operand(&args[0]);
+                    let p = self.to_scalar(&v, Prim::Ptr);
+                    self.g.glue_needed.insert(ty0.clone());
+                    let gi = Instance { kind: InstKind::DropGlue(ty0.clone()), substs: empty_substs() };
+                    let sym = self.g.fn_sym(&gi);
+                    self.emit(&format!("call void {}(ptr {})", sym, p));
+                }
+            }
+            "ptr_read" => {
+                let v = self.operand(&args[0]);
+                let p = self.to_scalar(&v, Prim::Ptr);
+                let l = self.layout(&ty0);
+                match l.scalar {
+                    Some(sp) => {
+                        let x = self.load(sp, &p);
+                        self.store(sp, &x, &dst.ptr);
+                    }
+                    None => self.memcpy(&dst.ptr.clone(), &p, l.size),
+                }
+            }
+            "ptr_write" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let v = self.operand(&args[1]);
+                self.store_to(&v, &p, &ty0);
+            }
+            "ptr_offset" | "ptr_offset_mut" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let nv = self.operand(&args[1]);
+                let n = self.to_scalar(&nv, Prim::I64);
+                let sz = self.layout(&ty0).size;
+                let off = self.tmp();
+                self.emit(&format!("{} = mul i64 {}, {}", off, n, sz));
+                let r = self.tmp();
+                self.emit(&format!("{} = getelementptr i8, ptr {}, i64 {}", r, p, off));
+                self.store(Prim::Ptr, &r, &dst.ptr);
+            }
+            "copy_nonoverlapping" | "copy" => {
+                let sv = self.operand(&args[0]);
+                let s = self.to_scalar(&sv, Prim::Ptr);
+                let dv = self.operand(&args[1]);
+                let d = self.to_scalar(&dv, Prim::Ptr);
+                let nv = self.operand(&args[2]);
+                let n = self.to_scalar(&nv, Prim::I64);
+                let sz = self.layout(&ty0).size;
+                let bytes = self.tmp();
+                self.emit(&format!("{} = mul i64 {}, {}", bytes, n, sz));
+                let f = if name == "copy" { "memmove" } else { "memcpy" };
+                self.emit(&format!("call void @llvm.{}.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", f, d, s, bytes));
+            }
+            "slice_from_raw_parts" | "slice_from_raw_parts_mut" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let nv = self.operand(&args[1]);
+                let n = self.to_scalar(&nv, Prim::I64);
+                self.store(Prim::Ptr, &p, &dst.ptr);
+                let mp = self.gep(&dst.ptr, 8);
+                self.store(Prim::I64, &n, &mp);
+            }
+            "slice_len" | "slice_ptr" | "slice_ptr_mut" => {
+                let v = self.operand(&args[0]);
+                let V::Mem(fat) = v else { return };
+                if name == "slice_len" {
+                    let mp = self.gep(&fat, 8);
+                    let n = self.load(Prim::I64, &mp);
+                    self.store(Prim::I64, &n, &dst.ptr);
+                } else {
+                    let p = self.load(Prim::Ptr, &fat);
+                    self.store(Prim::Ptr, &p, &dst.ptr);
+                }
+            }
+            "str_from_utf8_unchecked" | "str_as_bytes" | "transmute" | "black_box" => {
+                let at = self.operand_ty(&args[0]);
+                let v = self.operand(&args[0]);
+                match (&v, dl.scalar) {
+                    (V::Scalar(p, x), Some(dp)) if *p == dp => self.store(dp, x, &dst.ptr),
+                    (V::Scalar(p, x), _) => {
+                        let tmp = self.alloca(p.size(), p.size());
+                        self.store(*p, x, &tmp);
+                        self.memcpy(&dst.ptr.clone(), &tmp, dl.size);
+                    }
+                    (V::Mem(src), _) => {
+                        let src = src.clone();
+                        self.memcpy(&dst.ptr.clone(), &src, dl.size.min(self.layout(&at).size));
+                    }
+                    (V::Zst, _) => {}
+                }
+            }
+            "forget" => {}
+            "abort" => {
+                self.g.declare("declare void @tsr_abort() nounwind noreturn");
+                self.emit("call void @tsr_abort()");
+            }
+            "is_comptime" => self.store(Prim::I8, "0", &dst.ptr),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                let op = match name {
+                    "wrapping_add" => BinOp::Add,
+                    "wrapping_sub" => BinOp::Sub,
+                    _ => BinOp::Mul,
+                };
+                let at = self.operand_ty(&args[0]);
+                let a = self.operand(&args[0]);
+                let b = self.operand(&args[1]);
+                let r = self.binop(op, &at, &at, &a, &b);
+                if let Some(p) = dl.scalar {
+                    self.store(p, &r, &dst.ptr);
+                }
+            }
+            "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+                let op = match name {
+                    "add_with_overflow" => BinOp::Add,
+                    "sub_with_overflow" => BinOp::Sub,
+                    _ => BinOp::Mul,
+                };
+                self.rvalue(&Rvalue::CheckedBinOp(op, args[0].clone(), args[1].clone()), dst);
+            }
+            "sqrt_f64" | "floor_f64" => {
+                let f = if name == "sqrt_f64" { "sqrt" } else { "floor" };
+                self.g.declare(&format!("declare double @llvm.{}.f64(double)", f));
+                let v = self.operand(&args[0]);
+                let x = self.to_scalar(&v, Prim::F64);
+                let r = self.tmp();
+                self.emit(&format!("{} = call double @llvm.{}.f64(double {})", r, f, x));
+                self.store(Prim::F64, &r, &dst.ptr);
+            }
+            "type_info" => {
+                match crate::interp::type_info_value(self.tcx(), &self.g.lcx, &ty0) {
+                    Some(cv) => {
+                        let v = self.const_value(&cv, &dst.ty);
+                        self.store_to(&v, &dst.ptr.clone(), &dst.ty.clone());
+                    }
+                    None => {}
+                }
+            }
+            other => self.g.errors.push(format!("unknown intrinsic `{}`", other)),
+        }
+    }
+}
+
+/// 実行ファイルの入口：利用者の main を呼び、戻り値から終了コードを決める（12.1）
+pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Instance>) -> String {
+    let tcx = gen.tcx;
+    let body = tcx.instance_mir(main).unwrap();
+    let rt = mono_ty(tcx, body.return_ty(), &main.substs);
+    let sym = gen.fn_sym(main);
+    let mut s = String::from("define i32 @tsr_main() #0 {\nentry:\n");
+    let l = gen.layout(&rt);
+    if l.is_zst() {
+        let _ = writeln!(s, "  call void {}()\n  ret i32 0", sym);
+    } else if let Some(rep) = report_err {
+        // Result[(), E]：Err なら内容を表示して終了コード1
+        let _ = writeln!(s, "  %r = alloca [{} x i8], align {}", l.size.max(1), l.align);
+        match l.scalar {
+            Some(p) => {
+                let _ = writeln!(s, "  %v = call {} {}()\n  store {} %v, ptr %r", p.llvm(), sym, p.llvm());
+            }
+            None => {
+                let _ = writeln!(s, "  call void {}(ptr %r)", sym);
+            }
+        }
+        let err_idx = tcx.variant_index_by_name(tcx.lang_item("Result"), "Err");
+        let (tag_load, err_ptr) = match &l.variants {
+            Variants::Tagged { tag, tag_offset, variants } => {
+                let off = variants[err_idx as usize].first().copied().unwrap_or(0);
+                (
+                    format!("  %tp = getelementptr inbounds i8, ptr %r, i64 {}\n  %tag = load {}, ptr %tp\n  %isok = icmp ne {} %tag, {}\n", tag_offset, tag.llvm(), tag.llvm(), err_idx),
+                    off,
+                )
+            }
+            _ => ("  %isok = icmp eq i8 1, 1\n".into(), 0),
+        };
+        s.push_str(&tag_load);
+        let _ = writeln!(s, "  br i1 %isok, label %ok, label %err\nok:\n  ret i32 0\nerr:");
+        let _ = writeln!(s, "  %ep = getelementptr inbounds i8, ptr %r, i64 {}", err_ptr);
+        let _ = writeln!(s, "  %code = call i32 {}(ptr %ep)\n  ret i32 %code", gen.fn_sym(rep));
+    } else {
+        let _ = writeln!(s, "  call void {}()\n  ret i32 0", sym);
+    }
+    s.push_str("}\n");
+    // ランタイムからパニック処理を呼ぶための入口
+    if let Some(p) = tcx.lang("panic_impl") {
+        let pi = Instance::item(p, empty_substs());
+        let _ = writeln!(
+            s,
+            "\ndefine void @tsr_rt_panic(ptr %m, i64 %ml, ptr %l, i64 %ll) #0 {{\nentry:\n  %a = alloca [16 x i8], align 8\n  %b = alloca [16 x i8], align 8\n  store ptr %m, ptr %a\n  %a1 = getelementptr inbounds i8, ptr %a, i64 8\n  store i64 %ml, ptr %a1\n  store ptr %l, ptr %b\n  %b1 = getelementptr inbounds i8, ptr %b, i64 8\n  store i64 %ll, ptr %b1\n  call void {}(ptr %a, ptr %b)\n  unreachable\n}}",
+            gen.fn_sym(&pi)
+        );
+    }
+    s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
+    s
+}
+
+/// テスト用の入口：TSR_TEST_INDEX のテストを1つだけ実行する
+pub fn test_entry_point(gen: &mut LlvmGen, tests: &[Instance]) -> String {
+    let mut s = String::from("declare i64 @tsr_test_index()\ndefine i32 @tsr_main() #0 {\nentry:\n  %i = call i64 @tsr_test_index()\n  switch i64 %i, label %none [");
+    for (i, _) in tests.iter().enumerate() {
+        let _ = write!(s, " i64 {}, label %t{}", i, i);
+    }
+    s.push_str(" ]\nnone:\n  ret i32 2\n");
+    for (i, t) in tests.iter().enumerate() {
+        let _ = writeln!(s, "t{}:\n  call void {}()\n  ret i32 0", i, gen.fn_sym(t));
+    }
+    s.push_str("}\n");
+    if let Some(p) = gen.tcx.lang("panic_impl") {
+        let pi = Instance::item(p, empty_substs());
+        let _ = writeln!(
+            s,
+            "\ndefine void @tsr_rt_panic(ptr %m, i64 %ml, ptr %l, i64 %ll) #0 {{\nentry:\n  %a = alloca [16 x i8], align 8\n  %b = alloca [16 x i8], align 8\n  store ptr %m, ptr %a\n  %a1 = getelementptr inbounds i8, ptr %a, i64 8\n  store i64 %ml, ptr %a1\n  store ptr %l, ptr %b\n  %b1 = getelementptr inbounds i8, ptr %b, i64 8\n  store i64 %ll, ptr %b1\n  call void {}(ptr %a, ptr %b)\n  unreachable\n}}",
+            gen.fn_sym(&pi)
+        );
+    }
+    s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
+    s
+}

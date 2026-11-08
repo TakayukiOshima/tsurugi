@@ -1,0 +1,247 @@
+//! 可変長配列（ヒープ確保）
+
+@lang("Vec")
+pub struct Vec[T] {
+    ptr: *mut T
+    cap: usize
+    len: usize
+}
+
+impl[T] Vec[T] {
+    pub fn new() -> Vec[T] {
+        Vec { ptr: std.ptr.dangling[T](), cap: 0, len: 0 }
+    }
+    pub fn with_capacity(n: usize) -> Vec[T] {
+        let mut v = Vec.new()
+        v.reserve(n)
+        v
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn capacity(&self) -> usize { self.cap }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    pub fn reserve(&mut self, additional: usize) {
+        let need = self.len + additional
+        if need <= self.cap { return }
+        let mut new_cap = if self.cap == 0 { 4usize } else { self.cap * 2 }
+        if new_cap < need { new_cap = need }
+        let size = std.intrinsics.size_of[T]()
+        if size == 0 {
+            self.cap = new_cap
+            return
+        }
+        unsafe {
+            // SAFETY: cap が 0 のときは未確保のダミーポインタのため null を渡して新規確保する
+            let old = if self.cap == 0 { std.ptr.null_mut[u8]() } else { self.ptr as *mut u8 }
+            let p = std.sys.realloc(old, new_cap * size)
+            if p.is_null() { std.sys.tsr_alloc_failed(new_cap * size) }
+            self.ptr = p as *mut T
+        }
+        self.cap = new_cap
+    }
+
+    pub fn push(&mut self, value: T) {
+        if self.len == self.cap { self.reserve(1) }
+        unsafe {
+            // SAFETY: reserve により len < cap が成り立つ
+            std.intrinsics.ptr_write(self.ptr.add(self.len), value)
+        }
+        self.len += 1
+    }
+
+    pub fn pop(&mut self) -> Option[T] {
+        if self.len == 0 { return None }
+        self.len -= 1
+        unsafe {
+            // SAFETY: 添字 len は初期化済みで、len を減らしたため二重に読み出されない
+            Some(std.intrinsics.ptr_read(self.ptr.add(self.len) as *const T))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[]T {
+        unsafe { std.intrinsics.slice_from_raw_parts(self.ptr as *const T, self.len) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut []T {
+        unsafe { std.intrinsics.slice_from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn get(&self, i: usize) -> Option[&T] {
+        if i < self.len { Some(&self.as_slice()[i]) } else { None }
+    }
+    pub fn first(&self) -> Option[&T] { self.get(0) }
+    pub fn last(&self) -> Option[&T] {
+        if self.len == 0 { None } else { self.get(self.len - 1) }
+    }
+
+    pub fn clear(&mut self) {
+        while self.len > 0 {
+            let _ = self.pop()
+        }
+    }
+
+    pub fn insert(&mut self, index: usize, value: T) {
+        assert(index <= self.len, "insertion index (is {}) should be <= len (is {})", index, self.len)
+        if self.len == self.cap { self.reserve(1) }
+        unsafe {
+            // SAFETY: index..len を1つ後ろへずらしてから書き込む
+            let p = self.ptr.add(index)
+            std.intrinsics.copy(p as *const T, p.add(1), self.len - index)
+            std.intrinsics.ptr_write(p, value)
+        }
+        self.len += 1
+    }
+
+    pub fn remove(&mut self, index: usize) -> T {
+        assert(index < self.len, "removal index (is {}) should be < len (is {})", index, self.len)
+        unsafe {
+            // SAFETY: 取り出した後、後続の要素を前へ詰める
+            let p = self.ptr.add(index)
+            let v = std.intrinsics.ptr_read(p as *const T)
+            std.intrinsics.copy(p.add(1) as *const T, p, self.len - index - 1)
+            self.len -= 1
+            v
+        }
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.as_mut_slice().swap(a, b)
+    }
+    pub fn reverse(&mut self) {
+        self.as_mut_slice().reverse()
+    }
+    pub fn truncate(&mut self, n: usize) {
+        while self.len > n {
+            let _ = self.pop()
+        }
+    }
+    pub fn iter(&self) -> std.slice.Iter[T] {
+        self.as_slice().iter()
+    }
+}
+
+impl[T: std.clone.Clone] Vec[T] {
+    pub fn extend_from_slice(&mut self, s: &[]T) {
+        self.reserve(s.len())
+        for x in s.iter() {
+            self.push(x.clone())
+        }
+    }
+    pub fn from_slice(s: &[]T) -> Vec[T] {
+        let mut v = Vec.new()
+        v.extend_from_slice(s)
+        v
+    }
+    pub fn repeat_value(value: T, n: usize) -> Vec[T] {
+        let mut v = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            v.push(value.clone())
+            i += 1
+        }
+        v
+    }
+}
+
+impl[T: std.cmp.Eq] Vec[T] {
+    pub fn contains(&self, x: &T) -> bool { self.as_slice().contains(x) }
+}
+
+impl[T: std.cmp.Ord] Vec[T] {
+    pub fn sort(&mut self) { self.as_mut_slice().sort() }
+}
+
+impl[T] std.ops.Drop for Vec[T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: 0..len は初期化済み。各要素を解放してから領域を返す
+            if std.intrinsics.needs_drop[T]() {
+                let mut i = 0usize
+                while i < self.len {
+                    std.intrinsics.drop_in_place(self.ptr.add(i))
+                    i += 1
+                }
+            }
+            if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
+                std.sys.free(self.ptr as *mut u8)
+            }
+        }
+    }
+}
+
+impl[T] std.ops.Deref for Vec[T] {
+    type Target = []T
+    fn deref(&self) -> &[]T { self.as_slice() }
+}
+
+impl[T] std.ops.Index[usize] for Vec[T] {
+    type Output = T
+    fn index(&self, i: usize) -> &T { &self.as_slice()[i] }
+}
+impl[T] std.ops.IndexMut[usize] for Vec[T] {
+    fn index_mut(&mut self, i: usize) -> &mut T { &mut self.as_mut_slice()[i] }
+}
+impl[T] std.ops.Index[std.ops.Range[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.Range[usize]) -> &[]T { &self.as_slice()[r] }
+}
+
+impl[T: std.clone.Clone] std.clone.Clone for Vec[T] {
+    fn clone(&self) -> Vec[T] { Vec.from_slice(self.as_slice()) }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for Vec[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.as_slice(), f) }
+}
+impl[T: std.cmp.Eq] std.cmp.Eq for Vec[T] {
+    fn eq(&self, other: &Vec[T]) -> bool { self.as_slice() == other.as_slice() }
+}
+impl[T] std.default.Default for Vec[T] {
+    fn default() -> Vec[T] { Vec.new() }
+}
+
+pub struct IntoIter[T] {
+    ptr: *mut T
+    cap: usize
+    pos: usize
+    len: usize
+}
+
+impl[T] std.iter.IntoIterator for Vec[T] {
+    type Item = T
+    type IntoIter = IntoIter[T]
+    fn into_iter(self) -> IntoIter[T] {
+        let it = IntoIter { ptr: self.ptr, cap: self.cap, pos: 0, len: self.len }
+        std.intrinsics.forget(self)
+        it
+    }
+}
+
+impl[T] std.iter.Iterator for IntoIter[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        if self.pos >= self.len { return None }
+        let i = self.pos
+        self.pos += 1
+        unsafe { Some(std.intrinsics.ptr_read(self.ptr.add(i) as *const T)) }
+    }
+}
+
+impl[T] std.ops.Drop for IntoIter[T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: pos..len は未読み出しの要素
+            while self.pos < self.len {
+                std.intrinsics.drop_in_place(self.ptr.add(self.pos))
+                self.pos += 1
+            }
+            if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
+                std.sys.free(self.ptr as *mut u8)
+            }
+        }
+    }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a Vec[T] {
+    type Item = &'a T
+    type IntoIter = std.slice.Iter['a, T]
+    fn into_iter(self) -> std.slice.Iter['a, T] { self.as_slice().iter() }
+}

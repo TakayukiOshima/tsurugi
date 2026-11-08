@@ -1,0 +1,34 @@
+//! コンパイラ組込み関数。本体はコード生成とコンパイル時評価インタプリタが実装する。
+
+@intrinsic pub fn size_of[T]() -> usize
+@intrinsic pub fn align_of[T]() -> usize
+@intrinsic pub fn needs_drop[T]() -> bool
+@intrinsic pub fn type_name[T]() -> &'static str
+@intrinsic pub unsafe fn drop_in_place[T](p: *mut T)
+@intrinsic pub unsafe fn ptr_read[T](p: *const T) -> T
+@intrinsic pub unsafe fn ptr_write[T](p: *mut T, v: T)
+@intrinsic pub fn ptr_offset[T](p: *const T, n: usize) -> *const T
+@intrinsic pub fn ptr_offset_mut[T](p: *mut T, n: usize) -> *mut T
+@intrinsic pub unsafe fn copy_nonoverlapping[T](src: *const T, dst: *mut T, n: usize)
+@intrinsic pub unsafe fn copy[T](src: *const T, dst: *mut T, n: usize)
+@intrinsic pub unsafe fn slice_from_raw_parts['a, T](p: *const T, len: usize) -> &'a []T
+@intrinsic pub unsafe fn slice_from_raw_parts_mut['a, T](p: *mut T, len: usize) -> &'a mut []T
+@intrinsic pub fn slice_len[T](s: &[]T) -> usize
+@intrinsic pub fn slice_ptr[T](s: &[]T) -> *const T
+@intrinsic pub fn slice_ptr_mut[T](s: &mut []T) -> *mut T
+@intrinsic pub unsafe fn str_from_utf8_unchecked['a](b: &'a []u8) -> &'a str
+@intrinsic pub fn str_as_bytes['a](s: &'a str) -> &'a []u8
+@intrinsic pub fn forget[T](v: T)
+@intrinsic pub unsafe fn transmute[T, U](v: T) -> U
+@intrinsic pub fn abort() -> !
+@intrinsic pub fn wrapping_add[T](a: T, b: T) -> T
+@intrinsic pub fn wrapping_sub[T](a: T, b: T) -> T
+@intrinsic pub fn wrapping_mul[T](a: T, b: T) -> T
+@intrinsic pub fn add_with_overflow[T](a: T, b: T) -> (T, bool)
+@intrinsic pub fn sub_with_overflow[T](a: T, b: T) -> (T, bool)
+@intrinsic pub fn mul_with_overflow[T](a: T, b: T) -> (T, bool)
+@intrinsic pub fn black_box[T](v: T) -> T
+@intrinsic pub fn is_comptime() -> bool
+@intrinsic pub fn sqrt_f64(x: f64) -> f64
+@intrinsic pub fn floor_f64(x: f64) -> f64
+@intrinsic pub fn type_info[T]() -> std.meta.TypeInfo

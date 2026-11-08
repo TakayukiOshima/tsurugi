@@ -1,0 +1,407 @@
+//! MIR：関数ごとの制御フローグラフ（詳細設計書 6章）。
+//! すべての一時値・ムーブ・借用・解放が明示される。パニックは巻き戻さないため
+//! Call と Drop は巻き戻し先を持たない。
+
+use crate::ty::*;
+use std::fmt;
+use std::rc::Rc;
+use tsr_diag::Span;
+use tsr_syntax::ast::BinOp;
+
+pub type Local = u32;
+pub type BB = u32;
+pub const RETURN_PLACE: Local = 0;
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub ty: Ty,
+    pub mutable: bool,
+    pub name: Option<String>,
+    pub span: Span,
+    /// 利用者が書いた変数（デバッグ情報・診断で名前を出す）
+    pub is_user: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Proj {
+    Field(u32, Ty),
+    Deref,
+    Index(Local),
+    ConstIndex(u64),
+    Downcast(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub local: Local,
+    pub proj: Rc<[Proj]>,
+}
+
+impl Place {
+    pub fn local(l: Local) -> Place {
+        Place { local: l, proj: Rc::from(Vec::new()) }
+    }
+    pub fn project(&self, p: Proj) -> Place {
+        let mut v = self.proj.to_vec();
+        v.push(p);
+        Place { local: self.local, proj: v.into() }
+    }
+    pub fn field(&self, i: u32, ty: Ty) -> Place {
+        self.project(Proj::Field(i, ty))
+    }
+    pub fn deref(&self) -> Place {
+        self.project(Proj::Deref)
+    }
+    pub fn is_local(&self) -> bool {
+        self.proj.is_empty()
+    }
+    pub fn has_deref(&self) -> bool {
+        self.proj.iter().any(|p| *p == Proj::Deref)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstKind {
+    /// 整数（ビット列。符号付きも2の補数で格納）
+    Int(u128),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Unit,
+    Str(Rc<str>),
+    ByteStr(Rc<[u8]>),
+    FnDef(DefId, Substs),
+    /// const 定義の値（単相化時に評価する）
+    Item(DefId, Substs),
+    /// comptime ブロック（owner 関数・式番号）：単相化時にインタプリタで評価する
+    Comptime(DefId, u32, Substs),
+    /// クロージャ本体（定義元関数・式番号）への関数ポインタ
+    Closure(DefId, u32, Substs),
+    /// 評価済みの値
+    Value(Rc<crate::interp::ConstValue>),
+    /// サイズ0の型の値
+    Zst,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constant {
+    pub kind: ConstKind,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Copy(Place),
+    Move(Place),
+    Const(Constant),
+}
+
+impl Operand {
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            Operand::Copy(p) | Operand::Move(p) => Some(p),
+            _ => None,
+        }
+    }
+    pub fn int(v: u128, ty: Ty) -> Operand {
+        Operand::Const(Constant { kind: ConstKind::Int(v), ty })
+    }
+    pub fn bool(b: bool) -> Operand {
+        Operand::Const(Constant { kind: ConstKind::Bool(b), ty: Ty::bool() })
+    }
+    pub fn unit() -> Operand {
+        Operand::Const(Constant { kind: ConstKind::Unit, ty: Ty::unit() })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorrowKind {
+    Shared,
+    Mut,
+    /// メソッド呼出しの &mut self：引数の評価が終わるまでは共有借用として扱う（7.1）
+    TwoPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastKind {
+    /// 数値・ポインタ間の変換
+    Misc,
+    /// &[N]T → &[]T
+    Unsize,
+    ReifyFnPtr,
+    /// 参照から生ポインタ
+    RefToPtr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AggKind {
+    Tuple,
+    Array(Ty),
+    Adt(DefId, u32, Substs),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rvalue {
+    Use(Operand),
+    Ref(BorrowKind, Place),
+    AddrOf(Mutbl, Place),
+    BinOp(BinOp, Operand, Operand),
+    /// (結果, 溢れたか) の組を返す
+    CheckedBinOp(BinOp, Operand, Operand),
+    UnOp(UnOp, Operand),
+    Cast(CastKind, Operand, Ty),
+    Aggregate(AggKind, Vec<Operand>),
+    Len(Place),
+    Discriminant(Place),
+    Repeat(Operand, u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    Assign(Place, Rvalue),
+    StorageLive(Local),
+    StorageDead(Local),
+    Nop,
+}
+
+#[derive(Clone, Debug)]
+pub struct Statement {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum AssertMsg {
+    Bounds { len: Operand, index: Operand },
+    Overflow(BinOp),
+    NegOverflow,
+    DivZero,
+    RemZero,
+}
+
+#[derive(Clone, Debug)]
+pub enum TermKind {
+    Goto(BB),
+    SwitchInt { discr: Operand, targets: Vec<(u128, BB)>, otherwise: BB },
+    Call { func: Operand, args: Vec<Operand>, dest: Place, target: Option<BB> },
+    Drop { place: Place, target: BB },
+    Assert { cond: Operand, expected: bool, msg: AssertMsg, target: BB },
+    Return,
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+pub struct Terminator {
+    pub kind: TermKind,
+    pub span: Span,
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<BB> {
+        match &self.kind {
+            TermKind::Goto(b) => vec![*b],
+            TermKind::SwitchInt { targets, otherwise, .. } => {
+                let mut v: Vec<BB> = targets.iter().map(|x| x.1).collect();
+                v.push(*otherwise);
+                v
+            }
+            TermKind::Call { target, .. } => target.iter().copied().collect(),
+            TermKind::Drop { target, .. } => vec![*target],
+            TermKind::Assert { target, .. } => vec![*target],
+            TermKind::Return | TermKind::Unreachable => vec![],
+        }
+    }
+    pub fn successors_mut(&mut self) -> Vec<&mut BB> {
+        match &mut self.kind {
+            TermKind::Goto(b) => vec![b],
+            TermKind::SwitchInt { targets, otherwise, .. } => {
+                let mut v: Vec<&mut BB> = targets.iter_mut().map(|x| &mut x.1).collect();
+                v.push(otherwise);
+                v
+            }
+            TermKind::Call { target, .. } => target.iter_mut().collect(),
+            TermKind::Drop { target, .. } => vec![target],
+            TermKind::Assert { target, .. } => vec![target],
+            TermKind::Return | TermKind::Unreachable => vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockData {
+    pub stmts: Vec<Statement>,
+    pub term: Option<Terminator>,
+    pub is_unsafe: bool,
+}
+
+impl BlockData {
+    pub fn term(&self) -> &Terminator {
+        self.term.as_ref().expect("block without terminator")
+    }
+}
+
+/// 2段階借用の情報：借用を作った位置と、それが使われる位置（呼出し）
+#[derive(Clone, Debug)]
+pub struct TwoPhaseInfo {
+    pub temp: Local,
+}
+
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub owner: DefId,
+    pub locals: Vec<LocalDecl>,
+    pub blocks: Vec<BlockData>,
+    pub arg_count: usize,
+    pub span: Span,
+    /// クロージャ・comptime ブロックなど、定義の一部を切り出した本体
+    pub kind: BodyKind,
+    /// 借用検査済みか（drop の展開後）
+    pub elaborated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyKind {
+    Fn,
+    Const,
+    Closure(u32),
+    Comptime(u32),
+}
+
+impl Body {
+    pub fn local_ty(&self, l: Local) -> &Ty {
+        &self.locals[l as usize].ty
+    }
+    pub fn return_ty(&self) -> &Ty {
+        &self.locals[0].ty
+    }
+    pub fn args(&self) -> std::ops::Range<Local> {
+        1..(self.arg_count as Local + 1)
+    }
+    pub fn predecessors(&self) -> Vec<Vec<BB>> {
+        let mut p = vec![vec![]; self.blocks.len()];
+        for (i, b) in self.blocks.iter().enumerate() {
+            if let Some(t) = &b.term {
+                for s in t.successors() {
+                    p[s as usize].push(i as BB);
+                }
+            }
+        }
+        p
+    }
+    /// 入口から到達できるブロック（逆後順）
+    pub fn reverse_postorder(&self) -> Vec<BB> {
+        let n = self.blocks.len();
+        let mut visited = vec![false; n];
+        let mut post = vec![];
+        let mut stack: Vec<(BB, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((b, i)) = stack.pop() {
+            let succ = self.blocks[b as usize].term.as_ref().map(|t| t.successors()).unwrap_or_default();
+            if i < succ.len() {
+                stack.push((b, i + 1));
+                let s = succ[i];
+                if !visited[s as usize] {
+                    visited[s as usize] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+        post.reverse();
+        post
+    }
+}
+
+/// 型を求める補助
+pub fn place_ty(body: &Body, tcx: &crate::ctx::Tcx, p: &Place) -> Ty {
+    let mut t = body.local_ty(p.local).clone();
+    for pr in p.proj.iter() {
+        t = proj_ty(tcx, &t, pr);
+    }
+    t
+}
+
+pub fn proj_ty(_tcx: &crate::ctx::Tcx, t: &Ty, pr: &Proj) -> Ty {
+    match pr {
+        Proj::Field(_, ft) => ft.clone(),
+        Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+            TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+            _ => Ty::error(),
+        },
+        Proj::Downcast(_) => t.clone(),
+    }
+}
+
+// ---------------- 表示（デバッグ用：tsr build --emit=mir） ----------------
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = format!("_{}", self.local);
+        for p in self.proj.iter() {
+            s = match p {
+                Proj::Field(i, _) => format!("{}.{}", s, i),
+                Proj::Deref => format!("(*{})", s),
+                Proj::Index(l) => format!("{}[_{}]", s, l),
+                Proj::ConstIndex(i) => format!("{}[{}]", s, i),
+                Proj::Downcast(v) => format!("({} as #{})", s, v),
+            };
+        }
+        write!(f, "{}", s)
+    }
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operand::Copy(p) => write!(f, "copy {}", p),
+            Operand::Move(p) => write!(f, "move {}", p),
+            Operand::Const(c) => match &c.kind {
+                ConstKind::Int(v) => write!(f, "const {}_{:?}", v, c.ty),
+                ConstKind::Float(v) => write!(f, "const {}", v),
+                ConstKind::Bool(b) => write!(f, "const {}", b),
+                ConstKind::Char(ch) => write!(f, "const {:?}", ch),
+                ConstKind::Unit => write!(f, "const ()"),
+                ConstKind::Str(s) => write!(f, "const {:?}", s),
+                ConstKind::ByteStr(_) => write!(f, "const b\"..\""),
+                ConstKind::FnDef(d, _) => write!(f, "fn#{}", d.0),
+                ConstKind::Item(d, _) => write!(f, "const#{}", d.0),
+                ConstKind::Comptime(d, e, _) => write!(f, "comptime#{}/{}", d.0, e),
+                ConstKind::Closure(d, e, _) => write!(f, "closure#{}/{}", d.0, e),
+                ConstKind::Value(_) => write!(f, "const <value>"),
+                ConstKind::Zst => write!(f, "const <zst>"),
+            },
+        }
+    }
+}
+
+impl Body {
+    pub fn dump(&self) -> String {
+        let mut s = String::new();
+        for (i, l) in self.locals.iter().enumerate() {
+            s.push_str(&format!("  let _{}: {:?}{}\n", i, l.ty, l.name.as_ref().map(|n| format!(" // {}", n)).unwrap_or_default()));
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            s.push_str(&format!("  bb{}{}:\n", i, if b.is_unsafe { " (unsafe)" } else { "" }));
+            for st in &b.stmts {
+                match &st.kind {
+                    StmtKind::Assign(p, rv) => s.push_str(&format!("    {} = {:?}\n", p, rv)),
+                    StmtKind::StorageLive(l) => s.push_str(&format!("    StorageLive(_{})\n", l)),
+                    StmtKind::StorageDead(l) => s.push_str(&format!("    StorageDead(_{})\n", l)),
+                    StmtKind::Nop => {}
+                }
+            }
+            if let Some(t) = &b.term {
+                s.push_str(&format!("    {:?}\n", t.kind));
+            }
+        }
+        s
+    }
+}

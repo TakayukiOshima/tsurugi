@@ -1,0 +1,199 @@
+//! Tsurugi 診断基盤（詳細設計書 15章）
+//! 診断は構造化データとして生成し、表示言語・出力形式への変換は最後に行う。
+
+pub mod catalog;
+pub mod render;
+
+use std::cell::RefCell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct Span {
+    pub file: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Span {
+    pub const DUMMY: Span = Span { file: u32::MAX, lo: 0, hi: 0 };
+    pub fn new(file: u32, lo: u32, hi: u32) -> Span {
+        Span { file, lo, hi }
+    }
+    pub fn to(self, other: Span) -> Span {
+        if self.file != other.file {
+            return self;
+        }
+        Span { file: self.file, lo: self.lo.min(other.lo), hi: self.hi.max(other.hi) }
+    }
+    pub fn is_dummy(&self) -> bool {
+        self.file == u32::MAX
+    }
+    pub fn shrink_to_lo(self) -> Span {
+        Span { hi: self.lo, ..self }
+    }
+    pub fn shrink_to_hi(self) -> Span {
+        Span { lo: self.hi, ..self }
+    }
+}
+
+pub struct SourceFile {
+    pub path: String,
+    pub text: String,
+    pub line_starts: Vec<u32>,
+    /// 標準ライブラリなど利用者のコードでないファイル
+    pub is_library: bool,
+}
+
+impl SourceFile {
+    pub fn line_col(&self, pos: u32) -> (usize, usize) {
+        let line = match self.line_starts.binary_search(&pos) {
+            Ok(l) => l,
+            Err(l) => l - 1,
+        };
+        let start = self.line_starts[line] as usize;
+        let end = (pos as usize).min(self.text.len());
+        let col = self.text.get(start..end).map(|s| s.chars().count()).unwrap_or(0);
+        (line + 1, col + 1)
+    }
+    pub fn line_text(&self, line: usize) -> &str {
+        let start = self.line_starts[line - 1] as usize;
+        let end = if line < self.line_starts.len() { self.line_starts[line] as usize } else { self.text.len() };
+        self.text[start..end].trim_end_matches(['\n', '\r'])
+    }
+}
+
+#[derive(Default)]
+pub struct SourceMap {
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn add(&mut self, path: String, text: String, is_library: bool) -> u32 {
+        let mut line_starts = vec![0u32];
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i as u32 + 1);
+            }
+        }
+        self.files.push(SourceFile { path, text, line_starts, is_library });
+        (self.files.len() - 1) as u32
+    }
+    pub fn file(&self, id: u32) -> &SourceFile {
+        &self.files[id as usize]
+    }
+    pub fn snippet(&self, span: Span) -> &str {
+        if span.is_dummy() {
+            return "";
+        }
+        let f = self.file(span.file);
+        f.text.get(span.lo as usize..span.hi as usize).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    Warning,
+    Note,
+}
+
+/// カタログのキーと差し込み値（引数は診断全体で共有する）
+#[derive(Clone, Debug)]
+pub struct Msg {
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Fix {
+    pub msg: String,
+    pub span: Span,
+    pub replacement: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub level: Level,
+    pub code: String,
+    pub msg: String,
+    pub args: Vec<(String, String)>,
+    pub primary: Option<Span>,
+    pub primary_label: Option<String>,
+    pub labels: Vec<(Span, String)>,
+    pub notes: Vec<String>,
+    pub fixes: Vec<Fix>,
+}
+
+impl Diagnostic {
+    pub fn new(level: Level, code: &str, msg: &str) -> Diagnostic {
+        Diagnostic {
+            level,
+            code: code.to_string(),
+            msg: msg.to_string(),
+            args: vec![],
+            primary: None,
+            primary_label: None,
+            labels: vec![],
+            notes: vec![],
+            fixes: vec![],
+        }
+    }
+    pub fn error(code: &str, msg: &str) -> Diagnostic {
+        Diagnostic::new(Level::Error, code, msg)
+    }
+    pub fn warning(code: &str, msg: &str) -> Diagnostic {
+        Diagnostic::new(Level::Warning, code, msg)
+    }
+    pub fn arg(mut self, k: &str, v: impl ToString) -> Self {
+        self.args.push((k.to_string(), v.to_string()));
+        self
+    }
+    pub fn span(mut self, s: Span) -> Self {
+        self.primary = Some(s);
+        self
+    }
+    pub fn primary_label(mut self, id: &str) -> Self {
+        self.primary_label = Some(id.to_string());
+        self
+    }
+    pub fn label(mut self, s: Span, id: &str) -> Self {
+        self.labels.push((s, id.to_string()));
+        self
+    }
+    pub fn note(mut self, id: &str) -> Self {
+        self.notes.push(id.to_string());
+        self
+    }
+    pub fn fix(mut self, s: Span, replacement: impl ToString, id: &str) -> Self {
+        self.fixes.push(Fix { msg: id.to_string(), span: s, replacement: replacement.to_string() });
+        self
+    }
+    pub fn is_error(&self) -> bool {
+        self.level == Level::Error
+    }
+}
+
+/// 診断の収集器。内部可変性で各段階から追加できるようにする。
+#[derive(Default)]
+pub struct Diags {
+    list: RefCell<Vec<Diagnostic>>,
+}
+
+impl Diags {
+    pub fn emit(&self, d: Diagnostic) {
+        self.list.borrow_mut().push(d);
+    }
+    pub fn has_errors(&self) -> bool {
+        self.list.borrow().iter().any(|d| d.is_error())
+    }
+    pub fn error_count(&self) -> usize {
+        self.list.borrow().iter().filter(|d| d.is_error()).count()
+    }
+    pub fn take(&self) -> Vec<Diagnostic> {
+        std::mem::take(&mut *self.list.borrow_mut())
+    }
+    pub fn len(&self) -> usize {
+        self.list.borrow().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}

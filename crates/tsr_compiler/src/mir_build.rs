@@ -1,0 +1,1709 @@
+//! HIR から MIR を作る（詳細設計書 6.2）
+
+use crate::ctx::*;
+use crate::hir::{self, Builtin, ExprId, ExprKind, LocalId, PatId, PatKind, Stmt};
+use crate::mir::*;
+use crate::typeck::traits::ParamEnv;
+use crate::typeck::{Adjust, BindingMode, FmtPiece, OpKind, TypeckResults};
+use crate::ty::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tsr_diag::Span;
+use tsr_syntax::ast::{BinOp, Lit, UnOp as AUnOp};
+
+enum Val {
+    Place(Place),
+    Rv(Rvalue),
+    Op(Operand),
+}
+
+struct LoopCtx {
+    brk: BB,
+    cont: BB,
+    dest: Option<Place>,
+    depth: usize,
+}
+
+pub struct Builder<'a> {
+    tcx: &'a Tcx,
+    hir: &'a hir::Body,
+    tr: &'a TypeckResults,
+    env: ParamEnv,
+    locals: Vec<LocalDecl>,
+    blocks: Vec<BlockData>,
+    cur: BB,
+    var_map: HashMap<LocalId, Local>,
+    scopes: Vec<Vec<Local>>,
+    /// スコープ終了時に StorageDead を出す変数
+    storage: Vec<Vec<Local>>,
+    loops: Vec<LoopCtx>,
+    unsafe_depth: u32,
+    owner: DefId,
+    ret_ty: Ty,
+    arg_count: usize,
+}
+
+impl Tcx {
+    /// 型が解放処理を必要とする可能性があるか（型引数は「可能性あり」）
+    pub fn may_need_drop(&self, t: &Ty) -> bool {
+        self.needs_drop_inner(t, 0)
+    }
+    fn needs_drop_inner(&self, t: &Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match t.kind() {
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never => false,
+            TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::FnPtr(_) | TyKind::Error => false,
+            TyKind::Tuple(v) => v.iter().any(|x| self.needs_drop_inner(x, depth + 1)),
+            TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop_inner(e, depth + 1),
+            TyKind::Adt(d, s) => {
+                if self.drop_impl_of(*d).is_some() {
+                    return true;
+                }
+                let a = self.adt(*d);
+                a.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_inner(&subst(&f.ty, s), depth + 1)))
+            }
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+        }
+    }
+    pub fn drop_impl_of(&self, adt: DefId) -> Option<DefId> {
+        let dr = self.lang("Drop")?;
+        self.trait_impls.get(&dr)?.iter().copied().find(|i| matches!(self.impls[i].self_ty.kind(), TyKind::Adt(a, _) if *a == adt))
+    }
+    pub fn variant_index_by_name(&self, adt: DefId, name: &str) -> u32 {
+        self.adt(adt).variants.iter().position(|v| v.name == name).unwrap_or(0) as u32
+    }
+}
+
+pub fn build_all(tcx: &mut Tcx) {
+    let mut ds: Vec<DefId> = tcx.typeck.keys().copied().collect();
+    ds.sort();
+    let mut out = vec![];
+    let mut subs = vec![];
+    for d in ds {
+        let tr = tcx.typeck[&d].clone();
+        if tr.tainted {
+            continue;
+        }
+        let hir = tcx.hir[&d].clone();
+        let b = build_body(tcx, d, &hir, &tr, BodyKind::Fn);
+        out.push((d, b));
+        for &c in &hir.closures {
+            let cb = build_body(tcx, d, &hir, &tr, BodyKind::Closure(c));
+            subs.push(((d, c), cb));
+        }
+        // comptime ブロック
+        for (i, e) in hir.exprs.iter().enumerate() {
+            if let ExprKind::Comptime(x, _) = e.kind {
+                let _ = x;
+                let cb = build_body(tcx, d, &hir, &tr, BodyKind::Comptime(i as u32));
+                subs.push(((d, i as u32), cb));
+            }
+        }
+    }
+    for (d, b) in out {
+        tcx.mir.insert(d, Rc::new(b));
+    }
+    for (k, b) in subs {
+        tcx.mir_sub.insert(k, Rc::new(b));
+    }
+}
+
+pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind: BodyKind) -> Body {
+    let env = tcx.param_env(d);
+    let (ret_ty, inputs, params, root): (Ty, Vec<Ty>, Vec<PatId>, ExprId) = match &kind {
+        BodyKind::Fn => match tcx.def(d).kind {
+            DefKind::Const => (erase_regions(&tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error)), vec![], vec![], hir.value),
+            _ => {
+                let sig = tcx.fn_sig(d);
+                (erase_regions(&sig.output), sig.inputs.iter().map(erase_regions).collect(), hir.params.clone(), hir.value)
+            }
+        },
+        BodyKind::Closure(e) => {
+            let ExprKind::Closure { params, body, .. } = &hir.expr(*e).kind else { unreachable!() };
+            let ci = &tr.closures[e];
+            (ci.output.clone(), ci.inputs.clone(), params.iter().map(|p| p.0).collect(), *body)
+        }
+        BodyKind::Comptime(e) => {
+            let ExprKind::Comptime(x, _) = &hir.expr(*e).kind else { unreachable!() };
+            (tr.expr_ty(*e).clone(), vec![], vec![], *x)
+        }
+        BodyKind::Const => unreachable!(),
+    };
+    let mut b = Builder {
+        tcx,
+        hir,
+        tr,
+        env,
+        locals: vec![],
+        blocks: vec![],
+        cur: 0,
+        var_map: HashMap::new(),
+        scopes: vec![vec![]],
+        storage: vec![vec![]],
+        loops: vec![],
+        unsafe_depth: if tcx.fn_sigs.get(&d).map(|s| s.is_unsafe).unwrap_or(false) && kind == BodyKind::Fn { 1 } else { 0 },
+        owner: d,
+        ret_ty: ret_ty.clone(),
+        arg_count: inputs.len(),
+    };
+    let span = hir.expr(root).span;
+    b.new_local(ret_ty.clone(), true, None, span, false);
+    for t in &inputs {
+        b.new_local(t.clone(), false, None, span, false);
+    }
+    b.cur = b.new_block();
+    // 引数パターン
+    for (i, p) in params.iter().enumerate() {
+        let arg = (i + 1) as Local;
+        match &hir.pat(*p).kind {
+            PatKind::Binding { local, sub: None } if tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Not)) && tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Mut)) => {
+                let ld = &hir.locals[*local as usize];
+                b.locals[arg as usize].mutable = ld.mutable;
+                b.locals[arg as usize].name = Some(ld.name.clone());
+                b.locals[arg as usize].is_user = true;
+                b.locals[arg as usize].span = ld.span;
+                b.var_map.insert(*local, arg);
+                b.schedule_drop(arg);
+            }
+            _ => {
+                b.schedule_drop(arg);
+                b.bind_pat(*p, Place::local(arg));
+            }
+        }
+    }
+    let ret = Place::local(RETURN_PLACE);
+    b.expr_into(ret.clone(), root);
+    b.exit_scopes(0, span);
+    b.terminate(TermKind::Return, span);
+    // 終端のないブロック（到達不能）を閉じる
+    for blk in b.blocks.iter_mut() {
+        if blk.term.is_none() {
+            blk.term = Some(Terminator { kind: TermKind::Unreachable, span });
+        }
+    }
+    Body {
+        owner: d,
+        locals: b.locals,
+        blocks: b.blocks,
+        arg_count: inputs.len(),
+        span: tcx.def(d).span,
+        kind,
+        elaborated: false,
+    }
+}
+
+impl<'a> Builder<'a> {
+    // ---------------- basic helpers ----------------
+    fn new_local(&mut self, ty: Ty, mutable: bool, name: Option<String>, span: Span, is_user: bool) -> Local {
+        self.locals.push(LocalDecl { ty, mutable, name, span, is_user });
+        (self.locals.len() - 1) as Local
+    }
+    fn temp(&mut self, ty: Ty, span: Span) -> Local {
+        let l = self.new_local(ty, true, None, span, false);
+        self.push(StmtKind::StorageLive(l), span);
+        self.storage.last_mut().unwrap().push(l);
+        l
+    }
+    fn mark_storage(&mut self, l: Local) {
+        if l as usize > self.arg_count_hint() {
+            self.storage.last_mut().unwrap().push(l);
+        }
+    }
+    fn arg_count_hint(&self) -> usize {
+        self.arg_count
+    }
+    fn new_block(&mut self) -> BB {
+        self.blocks.push(BlockData { stmts: vec![], term: None, is_unsafe: self.unsafe_depth > 0 });
+        (self.blocks.len() - 1) as BB
+    }
+    fn push(&mut self, k: StmtKind, span: Span) {
+        self.blocks[self.cur as usize].stmts.push(Statement { kind: k, span });
+    }
+    fn assign(&mut self, p: Place, rv: Rvalue, span: Span) {
+        self.push(StmtKind::Assign(p, rv), span);
+    }
+    fn terminate(&mut self, k: TermKind, span: Span) {
+        let blk = &mut self.blocks[self.cur as usize];
+        if blk.term.is_none() {
+            blk.term = Some(Terminator { kind: k, span });
+        }
+    }
+    fn goto(&mut self, target: BB, span: Span) {
+        self.terminate(TermKind::Goto(target), span);
+    }
+    /// 分岐後の継続ブロックへ移る
+    fn switch_to(&mut self, b: BB) {
+        self.cur = b;
+    }
+    fn dead_block(&mut self) {
+        let b = self.new_block();
+        self.cur = b;
+    }
+    fn span(&self, e: ExprId) -> Span {
+        self.hir.expr(e).span
+    }
+    fn ety(&self, e: ExprId) -> Ty {
+        self.tr.expr_ty(e).clone()
+    }
+    fn is_copy(&self, t: &Ty) -> bool {
+        self.tcx.is_copy(&self.env, t)
+    }
+    fn schedule_drop(&mut self, l: Local) {
+        let t = self.locals[l as usize].ty.clone();
+        if self.tcx.may_need_drop(&t) {
+            self.scopes.last_mut().unwrap().push(l);
+        }
+        self.mark_storage(l);
+    }
+    fn push_scope(&mut self) {
+        self.scopes.push(vec![]);
+        self.storage.push(vec![]);
+    }
+    fn pop_scope(&mut self, span: Span) {
+        let s = self.scopes.pop().unwrap();
+        for l in s.into_iter().rev() {
+            self.emit_drop(Place::local(l), span);
+        }
+        let st = self.storage.pop().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for l in st.into_iter().rev() {
+            if seen.insert(l) {
+                self.push(StmtKind::StorageDead(l), span);
+            }
+        }
+    }
+    fn emit_drop(&mut self, p: Place, span: Span) {
+        let next = self.new_block();
+        self.terminate(TermKind::Drop { place: p, target: next }, span);
+        self.switch_to(next);
+    }
+    /// 深さ depth より内側のスコープの解放処理を出力する（スコープ自体は残す）
+    fn exit_scopes(&mut self, depth: usize, span: Span) {
+        let drops: Vec<Local> = self.scopes[depth..].iter().rev().flat_map(|s| s.iter().rev().copied()).collect();
+        for l in drops {
+            self.emit_drop(Place::local(l), span);
+        }
+        let st: Vec<Local> = self.storage[depth..].iter().rev().flat_map(|s| s.iter().rev().copied()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for l in st {
+            if seen.insert(l) {
+                self.push(StmtKind::StorageDead(l), span);
+            }
+        }
+    }
+    fn loc_str(&self, span: Span) -> String {
+        if span.is_dummy() {
+            return "<unknown>".into();
+        }
+        let f = self.tcx.sm.file(span.file);
+        let (l, c) = f.line_col(span.lo);
+        format!("{}:{}:{}", f.path, l, c)
+    }
+    fn str_const(&self, s: &str) -> Operand {
+        Operand::Const(Constant { kind: ConstKind::Str(s.into()), ty: Ty::str_ref() })
+    }
+    fn fn_const(&self, d: DefId, substs: Substs) -> Operand {
+        Operand::Const(Constant { kind: ConstKind::FnDef(d, substs.clone()), ty: Ty::new(TyKind::FnDef(d, substs)) })
+    }
+    fn lang_fn(&self, name: &str) -> DefId {
+        self.tcx.lang_item(name)
+    }
+    fn call(&mut self, func: Operand, args: Vec<Operand>, dest: Place, diverges: bool, span: Span) {
+        if diverges {
+            self.terminate(TermKind::Call { func, args, dest, target: None }, span);
+            self.dead_block();
+        } else {
+            let next = self.new_block();
+            self.terminate(TermKind::Call { func, args, dest, target: Some(next) }, span);
+            self.switch_to(next);
+        }
+    }
+    fn local_of(&mut self, l: LocalId) -> Local {
+        if let Some(x) = self.var_map.get(&l) {
+            return *x;
+        }
+        let ld = &self.hir.locals[l as usize];
+        let ty = self.tr.local_tys[l as usize].clone();
+        let m = self.new_local(ty, ld.mutable, Some(ld.name.clone()), ld.span, true);
+        self.var_map.insert(l, m);
+        m
+    }
+
+    // ---------------- values ----------------
+
+    fn val_to_place(&mut self, v: Val, ty: &Ty, span: Span) -> Place {
+        match v {
+            Val::Place(p) => p,
+            Val::Rv(rv) => {
+                let t = self.temp(ty.clone(), span);
+                self.assign(Place::local(t), rv, span);
+                self.scopes.last_mut().unwrap().push(t);
+                Place::local(t)
+            }
+            Val::Op(op) => {
+                let t = self.temp(ty.clone(), span);
+                self.assign(Place::local(t), Rvalue::Use(op), span);
+                self.scopes.last_mut().unwrap().push(t);
+                Place::local(t)
+            }
+        }
+    }
+    fn val_to_operand(&mut self, v: Val, ty: &Ty, span: Span) -> Operand {
+        match v {
+            Val::Place(p) => {
+                if self.is_copy(ty) {
+                    Operand::Copy(p)
+                } else {
+                    Operand::Move(p)
+                }
+            }
+            Val::Op(o) => o,
+            Val::Rv(rv) => {
+                let t = self.temp(ty.clone(), span);
+                self.assign(Place::local(t), rv, span);
+                if !self.is_copy(ty) {
+                    self.scopes.last_mut().unwrap().push(t);
+                }
+                if self.is_copy(ty) {
+                    Operand::Copy(Place::local(t))
+                } else {
+                    Operand::Move(Place::local(t))
+                }
+            }
+        }
+    }
+
+    fn expr_place(&mut self, e: ExprId, mutable: bool) -> Place {
+        let v = self.lower_adjusted(e, mutable);
+        let t = self.tr.expr_ty_adjusted(e);
+        self.val_to_place(v, &t, self.span(e))
+    }
+    fn expr_operand(&mut self, e: ExprId) -> Operand {
+        let v = self.lower_adjusted(e, false);
+        let t = self.tr.expr_ty_adjusted(e);
+        self.val_to_operand(v, &t, self.span(e))
+    }
+    fn expr_into(&mut self, dest: Place, e: ExprId) {
+        let span = self.span(e);
+        // 制御フローを持つ式は直接書き込む
+        if self.tr.adjustments.get(&e).map(|a| a.iter().all(|x| matches!(x, Adjust::NeverToAny))).unwrap_or(true) {
+            if self.lower_control(dest.clone(), e) {
+                return;
+            }
+        }
+        let v = self.lower_adjusted(e, false);
+        let t = self.tr.expr_ty_adjusted(e);
+        let rv = match v {
+            Val::Place(p) => Rvalue::Use(if self.is_copy(&t) { Operand::Copy(p) } else { Operand::Move(p) }),
+            Val::Rv(rv) => rv,
+            Val::Op(o) => Rvalue::Use(o),
+        };
+        if t.is_never() {
+            return;
+        }
+        self.assign(dest, rv, span);
+    }
+
+    fn lower_adjusted(&mut self, e: ExprId, mutable: bool) -> Val {
+        let adj = self.tr.adjustments.get(&e).cloned().unwrap_or_default();
+        let span = self.span(e);
+        let base_mut = mutable || adj.iter().any(|a| matches!(a, Adjust::Borrow(Mutbl::Mut)));
+        let mut v = self.lower_unadjusted(e, base_mut);
+        let mut ty = self.ety(e);
+        let n = adj.len();
+        for (i, a) in adj.into_iter().enumerate() {
+            match a {
+                Adjust::NeverToAny => {}
+                Adjust::Deref(None) => {
+                    let p = self.val_to_place(v, &ty, span);
+                    ty = ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                    v = Val::Place(p.deref());
+                }
+                Adjust::Deref(Some((m, substs))) => {
+                    let p = self.val_to_place(v, &ty, span);
+                    let target = self.deref_target(&substs);
+                    let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, ty.clone()), span);
+                    self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Shared, p), span);
+                    let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, target.clone()), span);
+                    let f = self.fn_const(m, substs);
+                    self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                    ty = target;
+                    v = Val::Place(Place::local(res).deref());
+                }
+                Adjust::Borrow(m) => {
+                    let p = self.val_to_place(v, &ty, span);
+                    let two_phase = m == Mutbl::Mut && i == n - 1 && matches!(self.hir.expr(e).kind, _) && self.is_method_recv(e);
+                    let bk = match m {
+                        Mutbl::Not => BorrowKind::Shared,
+                        Mutbl::Mut if two_phase => BorrowKind::TwoPhase,
+                        Mutbl::Mut => BorrowKind::Mut,
+                    };
+                    v = Val::Rv(Rvalue::Ref(bk, p));
+                    ty = Ty::mk_ref(Region::Erased, m, ty);
+                }
+                Adjust::Unsize => {
+                    let op = self.val_to_operand(v, &ty, span);
+                    let nt = crate::typeck::apply_adjust_ty(&ty, &Adjust::Unsize);
+                    v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
+                    ty = nt;
+                }
+                Adjust::ReifyFnPtr => {
+                    let op = self.val_to_operand(v, &ty, span);
+                    let nt = self.reified_ty(&ty);
+                    v = Val::Rv(Rvalue::Cast(CastKind::ReifyFnPtr, op, nt.clone()));
+                    ty = nt;
+                }
+            }
+        }
+        v
+    }
+
+    fn is_method_recv(&self, e: ExprId) -> bool {
+        self.hir.exprs.iter().any(|x| matches!(&x.kind, ExprKind::MethodCall { recv, .. } if *recv == e))
+    }
+
+    fn deref_target(&self, substs: &Substs) -> Ty {
+        let deref = self.tcx.lang_item("Deref");
+        let ad = self.tcx.traits[&deref].assoc_tys.iter().find(|(n, _)| n == "Target").unwrap().1;
+        let p = Ty::new(TyKind::Projection(deref, substs.clone(), ad));
+        let mut inf = crate::typeck::infer::InferTables::default();
+        self.tcx.normalize(&mut inf, &self.env, &p)
+    }
+
+    fn reified_ty(&self, t: &Ty) -> Ty {
+        match t.kind() {
+            TyKind::FnDef(d, s) => {
+                let sig = self.tcx.fn_sig(*d);
+                Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig {
+                    inputs: sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect(),
+                    output: erase_regions(&subst(&sig.output, s)),
+                    abi_c: sig.abi_c,
+                })))
+            }
+            _ => t.clone(),
+        }
+    }
+
+    fn lower_unadjusted(&mut self, e: ExprId, mutable: bool) -> Val {
+        let span = self.span(e);
+        let ty = self.ety(e);
+        match &self.hir.expr(e).kind {
+            ExprKind::Local(l) => {
+                let m = self.local_of(*l);
+                Val::Place(Place::local(m))
+            }
+            ExprKind::Field(base, _) | ExprKind::TupleField(base, _) => {
+                let idx = self.tr.field_idx.get(&e).copied().unwrap_or(0);
+                let bp = self.expr_place(*base, mutable);
+                Val::Place(bp.field(idx as u32, ty))
+            }
+            ExprKind::Index(base, idx) => self.lower_index(e, *base, *idx, mutable),
+            ExprKind::Unary(AUnOp::Deref, x) => {
+                if let Some((m, substs)) = self.tr.deref_overloads.get(&e).cloned() {
+                    let p = self.expr_place(*x, false);
+                    let xt = self.tr.expr_ty_adjusted(*x);
+                    let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, xt), span);
+                    self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Shared, p), span);
+                    let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, ty), span);
+                    let f = self.fn_const(m, substs);
+                    self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                    return Val::Place(Place::local(res).deref());
+                }
+                let op = self.expr_operand(*x);
+                let xt = self.tr.expr_ty_adjusted(*x);
+                let p = match op {
+                    Operand::Copy(p) | Operand::Move(p) => p,
+                    o => {
+                        let t = self.temp(xt, span);
+                        self.assign(Place::local(t), Rvalue::Use(o), span);
+                        Place::local(t)
+                    }
+                };
+                Val::Place(p.deref())
+            }
+            _ => {
+                if ty.is_never() {
+                    let t = self.temp(Ty::unit(), span);
+                    self.expr_into(Place::local(t), e);
+                    return Val::Op(Operand::unit());
+                }
+                match self.lower_rvalue(e) {
+                    Some(v) => v,
+                    None => {
+                        let t = self.temp(ty.clone(), span);
+                        if !self.lower_control(Place::local(t), e) {
+                            self.terminate(TermKind::Unreachable, span);
+                            self.dead_block();
+                        }
+                        if self.tcx.may_need_drop(&ty) {
+                            self.scopes.last_mut().unwrap().push(t);
+                        }
+                        Val::Place(Place::local(t))
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_index(&mut self, e: ExprId, base: ExprId, idx: ExprId, mutable: bool) -> Val {
+        let span = self.span(e);
+        let ty = self.ety(e);
+        if let Some(ov) = self.tr.index_overloads.get(&e).cloned() {
+            let (m, substs, bk, rm) = match (mutable, ov.index_mut) {
+                (true, Some((m, s))) => (m, s, BorrowKind::Mut, Mutbl::Mut),
+                _ => (ov.index.0, ov.index.1, BorrowKind::Shared, Mutbl::Not),
+            };
+            let bp = self.expr_place(base, rm == Mutbl::Mut);
+            let bt = self.tr.expr_ty_adjusted(base);
+            let r = self.temp(Ty::mk_ref(Region::Erased, rm, bt), span);
+            self.assign(Place::local(r), Rvalue::Ref(bk, bp), span);
+            let i = self.expr_operand(idx);
+            let res = self.temp(Ty::mk_ref(Region::Erased, rm, ty), span);
+            let f = self.fn_const(m, substs);
+            self.call(f, vec![Operand::Move(Place::local(r)), i], Place::local(res), false, span);
+            return Val::Place(Place::local(res).deref());
+        }
+        let bp = self.expr_place(base, mutable);
+        let bt = self.tr.expr_ty_adjusted(base);
+        let iop = self.expr_operand(idx);
+        let il = self.temp(Ty::usize(), span);
+        self.assign(Place::local(il), Rvalue::Use(iop), span);
+        let len = match bt.kind() {
+            TyKind::Array(_, Const::Val(n)) => Operand::int(*n as u128, Ty::usize()),
+            _ => {
+                let lt = self.temp(Ty::usize(), span);
+                self.assign(Place::local(lt), Rvalue::Len(bp.clone()), span);
+                Operand::Copy(Place::local(lt))
+            }
+        };
+        let c = self.temp(Ty::bool(), span);
+        self.assign(Place::local(c), Rvalue::BinOp(BinOp::Lt, Operand::Copy(Place::local(il)), len.clone()), span);
+        let next = self.new_block();
+        self.terminate(
+            TermKind::Assert {
+                cond: Operand::Copy(Place::local(c)),
+                expected: true,
+                msg: AssertMsg::Bounds { len, index: Operand::Copy(Place::local(il)) },
+                target: next,
+            },
+            span,
+        );
+        self.switch_to(next);
+        Val::Place(bp.project(Proj::Index(il)))
+    }
+
+    /// 値を作る式（制御フローを持たないもの）
+    fn lower_rvalue(&mut self, e: ExprId) -> Option<Val> {
+        let span = self.span(e);
+        let ty = self.ety(e);
+        let hir = self.hir;
+        Some(match &hir.expr(e).kind {
+            ExprKind::Lit(l) => Val::Op(self.lit_operand(l, &ty, false)),
+            ExprKind::Path { res, .. } => self.lower_path(e, *res, &ty),
+            ExprKind::TypeRelative { .. } => {
+                let (d, substs) = self.tr.callees.get(&e).cloned()?;
+                if self.tcx.def(d).kind == DefKind::Const {
+                    Val::Op(Operand::Const(Constant { kind: ConstKind::Item(d, substs), ty }))
+                } else {
+                    Val::Op(self.fn_const(d, substs))
+                }
+            }
+            ExprKind::AddrOf(m, x) => {
+                let p = self.expr_place(*x, *m);
+                Val::Rv(Rvalue::Ref(if *m { BorrowKind::Mut } else { BorrowKind::Shared }, p))
+            }
+            ExprKind::Unary(AUnOp::Neg, x) => {
+                if let ExprKind::Lit(l) = &hir.expr(*x).kind {
+                    return Some(Val::Op(self.lit_operand(l, &ty, true)));
+                }
+                if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
+                    let a = self.expr_operand(*x);
+                    let t = self.temp(ty.clone(), span);
+                    let f = self.fn_const(method, substs);
+                    self.call(f, vec![a], Place::local(t), false, span);
+                    return Some(Val::Place(Place::local(t)));
+                }
+                let a = self.expr_operand(*x);
+                if self.tcx.opts.overflow_checks {
+                    if let TyKind::Int(it) = ty.kind() {
+                        if it.signed() {
+                            let min = (it.min() as u128) & mask(it.bits());
+                            let c = self.temp(Ty::bool(), span);
+                            self.assign(Place::local(c), Rvalue::BinOp(BinOp::Ne, a.clone(), Operand::int(min, ty.clone())), span);
+                            let next = self.new_block();
+                            self.terminate(
+                                TermKind::Assert { cond: Operand::Copy(Place::local(c)), expected: true, msg: AssertMsg::NegOverflow, target: next },
+                                span,
+                            );
+                            self.switch_to(next);
+                        }
+                    }
+                }
+                Val::Rv(Rvalue::UnOp(UnOp::Neg, a))
+            }
+            ExprKind::Unary(AUnOp::Not, x) => {
+                let a = self.expr_operand(*x);
+                Val::Rv(Rvalue::UnOp(UnOp::Not, a))
+            }
+            ExprKind::Binary(op, a, b) if !matches!(op, BinOp::And | BinOp::Or) => self.lower_binary(e, *op, *a, *b),
+            ExprKind::Cast(x, _) => {
+                let xt = self.tr.expr_ty_adjusted(*x);
+                let a = self.expr_operand(*x);
+                let kind = match (xt.kind(), ty.kind()) {
+                    (TyKind::Ref(..), TyKind::Ptr(..)) => CastKind::RefToPtr,
+                    (TyKind::FnDef(..), _) => CastKind::ReifyFnPtr,
+                    _ => CastKind::Misc,
+                };
+                Val::Rv(Rvalue::Cast(kind, a, ty))
+            }
+            ExprKind::Tuple(xs) => {
+                let ops = xs.iter().map(|x| self.expr_operand(*x)).collect();
+                Val::Rv(Rvalue::Aggregate(AggKind::Tuple, ops))
+            }
+            ExprKind::Array(xs) => {
+                let et = match ty.kind() {
+                    TyKind::Array(e, _) => e.clone(),
+                    _ => Ty::error(),
+                };
+                let ops = xs.iter().map(|x| self.expr_operand(*x)).collect();
+                Val::Rv(Rvalue::Aggregate(AggKind::Array(et), ops))
+            }
+            ExprKind::Repeat(x, n) => {
+                let op = self.expr_operand(*x);
+                let n = match n {
+                    Const::Val(v) => *v,
+                    _ => match ty.kind() {
+                        TyKind::Array(_, Const::Val(v)) => *v,
+                        _ => 0,
+                    },
+                };
+                Val::Rv(Rvalue::Repeat(op, n))
+            }
+            ExprKind::StructLit { fields, base, .. } => {
+                let (adt, vi, idxs) = self.tr.struct_lits.get(&e).cloned()?;
+                let TyKind::Adt(_, substs) = ty.kind() else { return None };
+                let substs = substs.clone();
+                let a = self.tcx.adt(adt);
+                let v = &a.variants[vi];
+                let n = v.fields.len();
+                let mut ops: Vec<Option<Operand>> = vec![None; n];
+                for ((_, x), fi) in fields.iter().zip(idxs.iter()) {
+                    let op = self.expr_operand(*x);
+                    if *fi < n {
+                        ops[*fi] = Some(op);
+                    }
+                }
+                if let Some(bx) = base {
+                    let bp = self.expr_place(*bx, false);
+                    for (i, o) in ops.iter_mut().enumerate() {
+                        if o.is_none() {
+                            let ft = self.tcx.normalize_concrete(&erase_regions(&subst(&v.fields[i].ty, &substs)));
+                            let fp = bp.field(i as u32, ft.clone());
+                            *o = Some(if self.is_copy(&ft) { Operand::Copy(fp) } else { Operand::Move(fp) });
+                        }
+                    }
+                }
+                let ops = ops.into_iter().map(|o| o.unwrap_or_else(Operand::unit)).collect();
+                Val::Rv(Rvalue::Aggregate(AggKind::Adt(adt, vi as u32, substs), ops))
+            }
+            ExprKind::Comptime(..) => {
+                let substs = self.tcx.identity_substs(self.owner);
+                Val::Op(Operand::Const(Constant { kind: ConstKind::Comptime(self.owner, e, substs), ty }))
+            }
+            ExprKind::Closure { .. } => {
+                let substs = self.tcx.identity_substs(self.owner);
+                Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(self.owner, e, substs), ty }))
+            }
+            _ => return None,
+        })
+    }
+
+    fn lit_operand(&self, l: &Lit, ty: &Ty, neg: bool) -> Operand {
+        let kind = match l {
+            Lit::Int(raw, _) => {
+                let bits = match ty.kind() {
+                    TyKind::Int(i) => i.bits(),
+                    _ => 64,
+                };
+                let v = if neg { (0u128.wrapping_sub(*raw)) & mask(bits) } else { *raw };
+                if let TyKind::Float(_) = ty.kind() {
+                    ConstKind::Float(if neg { -(*raw as f64) } else { *raw as f64 })
+                } else {
+                    ConstKind::Int(v)
+                }
+            }
+            Lit::Float(f, _) => ConstKind::Float(if neg { -f } else { *f }),
+            Lit::Bool(b) => ConstKind::Bool(*b),
+            Lit::Char(c) => ConstKind::Char(*c),
+            Lit::Byte(b) => ConstKind::Int(*b as u128),
+            Lit::Str(s) => ConstKind::Str(s.as_str().into()),
+            Lit::ByteStr(b) => ConstKind::ByteStr(b.clone().into()),
+        };
+        Operand::Const(Constant { kind, ty: ty.clone() })
+    }
+
+    fn lower_path(&mut self, e: ExprId, res: Res, ty: &Ty) -> Val {
+        let Res::Def(d) = res else { return Val::Op(Operand::unit()) };
+        let def = self.tcx.def(d);
+        match def.kind {
+            DefKind::Fn | DefKind::AssocFn => {
+                let (d, substs) = self.tr.callees.get(&e).cloned().unwrap_or((d, empty_substs()));
+                Val::Op(self.fn_const(d, substs))
+            }
+            DefKind::Const => {
+                let substs = self.tr.callees.get(&e).map(|x| x.1.clone()).unwrap_or_else(empty_substs);
+                Val::Op(Operand::Const(Constant { kind: ConstKind::Item(d, substs), ty: ty.clone() }))
+            }
+            DefKind::Struct | DefKind::Variant => match ty.kind() {
+                TyKind::Adt(adt, substs) => {
+                    let vi = self.tcx.adt(*adt).variant_index(d).unwrap_or(0);
+                    Val::Rv(Rvalue::Aggregate(AggKind::Adt(*adt, vi as u32, substs.clone()), vec![]))
+                }
+                TyKind::FnDef(d2, s) => Val::Op(self.fn_const(*d2, s.clone())),
+                _ => Val::Op(Operand::unit()),
+            },
+            _ => Val::Op(Operand::unit()),
+        }
+    }
+
+    fn checked_op(&mut self, op: BinOp, a: Operand, b: Operand, ty: &Ty, span: Span) -> Val {
+        let TyKind::Int(it) = ty.kind() else {
+            return Val::Rv(Rvalue::BinOp(op, a, b));
+        };
+        let it = *it;
+        // ゼロ除算は常に検査する（定数除数は最適化で省く）
+        if matches!(op, BinOp::Div | BinOp::Rem) {
+            let is_const_nonzero = matches!(&b, Operand::Const(Constant { kind: ConstKind::Int(v), .. }) if *v != 0);
+            if !is_const_nonzero {
+                let c = self.temp(Ty::bool(), span);
+                self.assign(Place::local(c), Rvalue::BinOp(BinOp::Ne, b.clone(), Operand::int(0, ty.clone())), span);
+                let next = self.new_block();
+                let msg = if op == BinOp::Div { AssertMsg::DivZero } else { AssertMsg::RemZero };
+                self.terminate(TermKind::Assert { cond: Operand::Copy(Place::local(c)), expected: true, msg, target: next }, span);
+                self.switch_to(next);
+            }
+            if it.signed() {
+                // MIN / -1 の溢れ
+                let is_neg1 = self.temp(Ty::bool(), span);
+                self.assign(Place::local(is_neg1), Rvalue::BinOp(BinOp::Eq, b.clone(), Operand::int(mask(it.bits()), ty.clone())), span);
+                let is_min = self.temp(Ty::bool(), span);
+                let min = (it.min() as u128) & mask(it.bits());
+                self.assign(Place::local(is_min), Rvalue::BinOp(BinOp::Eq, a.clone(), Operand::int(min, ty.clone())), span);
+                let both = self.temp(Ty::bool(), span);
+                self.assign(
+                    Place::local(both),
+                    Rvalue::BinOp(BinOp::BitAnd, Operand::Copy(Place::local(is_neg1)), Operand::Copy(Place::local(is_min))),
+                    span,
+                );
+                let next = self.new_block();
+                self.terminate(
+                    TermKind::Assert { cond: Operand::Copy(Place::local(both)), expected: false, msg: AssertMsg::Overflow(op), target: next },
+                    span,
+                );
+                self.switch_to(next);
+            }
+            return Val::Rv(Rvalue::BinOp(op, a, b));
+        }
+        if !self.tcx.opts.overflow_checks {
+            return Val::Rv(Rvalue::BinOp(op, a, b));
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            let c = self.temp(Ty::bool(), span);
+            let bt = match &b {
+                Operand::Const(c) => c.ty.clone(),
+                Operand::Copy(p) | Operand::Move(p) => place_ty_of(&self.locals, p),
+            };
+            self.assign(Place::local(c), Rvalue::BinOp(BinOp::Lt, b.clone(), Operand::int(it.bits() as u128, bt)), span);
+            let next = self.new_block();
+            self.terminate(TermKind::Assert { cond: Operand::Copy(Place::local(c)), expected: true, msg: AssertMsg::Overflow(op), target: next }, span);
+            self.switch_to(next);
+            return Val::Rv(Rvalue::BinOp(op, a, b));
+        }
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            return Val::Rv(Rvalue::BinOp(op, a, b));
+        }
+        let pair = Ty::new(TyKind::Tuple(vec![ty.clone(), Ty::bool()]));
+        let t = self.temp(pair, span);
+        self.assign(Place::local(t), Rvalue::CheckedBinOp(op, a, b), span);
+        let next = self.new_block();
+        self.terminate(
+            TermKind::Assert {
+                cond: Operand::Copy(Place::local(t).field(1, Ty::bool())),
+                expected: false,
+                msg: AssertMsg::Overflow(op),
+                target: next,
+            },
+            span,
+        );
+        self.switch_to(next);
+        Val::Op(Operand::Copy(Place::local(t).field(0, ty.clone())))
+    }
+
+    fn lower_binary(&mut self, e: ExprId, op: BinOp, a: ExprId, b: ExprId) -> Val {
+        let span = self.span(e);
+        let ty = self.ety(e);
+        if let Some(OpKind::Overloaded { method, substs, by_ref, negate }) = self.tr.op_kinds.get(&e).cloned() {
+            let (x, y) = if by_ref {
+                let pa = self.expr_place(a, false);
+                let pb = self.expr_place(b, false);
+                let ta = self.tr.expr_ty_adjusted(a);
+                let tb = self.tr.expr_ty_adjusted(b);
+                let ra = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, ta), span);
+                self.assign(Place::local(ra), Rvalue::Ref(BorrowKind::Shared, pa), span);
+                let rb = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, tb), span);
+                self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Shared, pb), span);
+                (Operand::Move(Place::local(ra)), Operand::Move(Place::local(rb)))
+            } else {
+                (self.expr_operand(a), self.expr_operand(b))
+            };
+            let rt = if negate { Ty::bool() } else { ty.clone() };
+            let t = self.temp(rt, span);
+            let f = self.fn_const(method, substs);
+            self.call(f, vec![x, y], Place::local(t), false, span);
+            if negate {
+                return Val::Rv(Rvalue::UnOp(UnOp::Not, Operand::Copy(Place::local(t))));
+            }
+            return Val::Place(Place::local(t));
+        }
+        let x = self.expr_operand(a);
+        let y = self.expr_operand(b);
+        if op.is_comparison() {
+            return Val::Rv(Rvalue::BinOp(op, x, y));
+        }
+        self.checked_op(op, x, y, &ty, span)
+    }
+
+    // ---------------- control flow ----------------
+
+    /// 制御フローを持つ式を dest へ書き込む。扱ったら true
+    fn lower_control(&mut self, dest: Place, e: ExprId) -> bool {
+        let span = self.span(e);
+        let hir = self.hir;
+        match &hir.expr(e).kind {
+            ExprKind::Block { stmts, tail, unsafe_ } => {
+                if *unsafe_ {
+                    self.unsafe_depth += 1;
+                    let b = self.new_block();
+                    self.goto(b, span);
+                    self.switch_to(b);
+                }
+                self.push_scope();
+                for s in stmts {
+                    self.lower_stmt(s);
+                }
+                match tail {
+                    Some(t) => {
+                        if self.tr.discarded_tails.contains(&e) {
+                            self.push_scope();
+                            let tt = self.tr.expr_ty_adjusted(*t);
+                            let tmp = self.temp(tt.clone(), span);
+                            self.expr_into(Place::local(tmp), *t);
+                            if self.tcx.may_need_drop(&tt) {
+                                self.scopes.last_mut().unwrap().push(tmp);
+                            }
+                            self.pop_scope(span);
+                            self.assign(dest, Rvalue::Use(Operand::unit()), span);
+                        } else {
+                            self.expr_into(dest, *t);
+                        }
+                    }
+                    None => {
+                        if !self.ety(e).is_never() {
+                            self.assign(dest, Rvalue::Use(Operand::unit()), span);
+                        }
+                    }
+                }
+                self.pop_scope(span);
+                if *unsafe_ {
+                    self.unsafe_depth -= 1;
+                    let b = self.new_block();
+                    self.goto(b, span);
+                    self.switch_to(b);
+                }
+                true
+            }
+            ExprKind::If(c, t, els) => {
+                let cop = self.expr_operand(*c);
+                let tb = self.new_block();
+                let eb = self.new_block();
+                let join = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: cop, targets: vec![(0, eb)], otherwise: tb }, span);
+                self.switch_to(tb);
+                self.expr_into(dest.clone(), *t);
+                self.goto(join, span);
+                self.switch_to(eb);
+                match els {
+                    Some(x) => self.expr_into(dest, *x),
+                    None => self.assign(dest, Rvalue::Use(Operand::unit()), span),
+                }
+                self.goto(join, span);
+                self.switch_to(join);
+                true
+            }
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                let x = self.expr_operand(*a);
+                let rhs = self.new_block();
+                let short = self.new_block();
+                let join = self.new_block();
+                let (t0, other) = if *op == BinOp::And { (short, rhs) } else { (rhs, short) };
+                self.terminate(TermKind::SwitchInt { discr: x, targets: vec![(0, t0)], otherwise: other }, span);
+                self.switch_to(short);
+                self.assign(dest.clone(), Rvalue::Use(Operand::bool(*op == BinOp::Or)), span);
+                self.goto(join, span);
+                self.switch_to(rhs);
+                let y = self.expr_operand(*b);
+                self.assign(dest, Rvalue::Use(y), span);
+                self.goto(join, span);
+                self.switch_to(join);
+                true
+            }
+            ExprKind::Match(s, arms) => {
+                self.lower_match(dest, *s, arms, span);
+                true
+            }
+            ExprKind::Loop(body, _) => {
+                let head = self.new_block();
+                let exit = self.new_block();
+                self.goto(head, span);
+                self.switch_to(head);
+                self.loops.push(LoopCtx { brk: exit, cont: head, dest: Some(dest.clone()), depth: self.scopes.len() });
+                let ut = self.temp(Ty::unit(), span);
+                self.expr_into(Place::local(ut), *body);
+                self.goto(head, span);
+                self.loops.pop();
+                self.switch_to(exit);
+                if self.ety(e).is_unit() {
+                    // while 由来のループは () を返す
+                }
+                true
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.lower_for(dest, e, *pat, *iter, *body, span);
+                true
+            }
+            ExprKind::Break(v) => {
+                let Some(lp) = self.loops.last() else { return true };
+                let (brk, ldest, depth) = (lp.brk, lp.dest.clone(), lp.depth);
+                match (v, ldest) {
+                    (Some(x), Some(d)) => self.expr_into(d, *x),
+                    (None, Some(d)) => self.assign(d, Rvalue::Use(Operand::unit()), span),
+                    _ => {}
+                }
+                self.exit_scopes(depth, span);
+                self.goto(brk, span);
+                self.dead_block();
+                true
+            }
+            ExprKind::Continue => {
+                let Some(lp) = self.loops.last() else { return true };
+                let (cont, depth) = (lp.cont, lp.depth);
+                self.exit_scopes(depth, span);
+                self.goto(cont, span);
+                self.dead_block();
+                true
+            }
+            ExprKind::Return(v) => {
+                match v {
+                    Some(x) => self.expr_into(Place::local(RETURN_PLACE), *x),
+                    None => self.assign(Place::local(RETURN_PLACE), Rvalue::Use(Operand::unit()), span),
+                }
+                self.exit_scopes(0, span);
+                self.terminate(TermKind::Return, span);
+                self.dead_block();
+                true
+            }
+            ExprKind::Call(callee, args) => {
+                self.lower_call(dest, e, *callee, args, span);
+                true
+            }
+            ExprKind::MethodCall { recv, args, .. } => {
+                let Some((m, substs)) = self.tr.callees.get(&e).cloned() else { return false };
+                let mut ops = vec![self.expr_operand(*recv)];
+                for a in args {
+                    ops.push(self.expr_operand(*a));
+                }
+                let f = self.fn_const(m, substs);
+                let div = self.ety(e).is_never();
+                self.call(f, ops, dest, div, span);
+                true
+            }
+            ExprKind::Assign(l, r) => {
+                let v = self.expr_operand(*r);
+                let p = self.expr_place(*l, true);
+                let lt = self.tr.expr_ty_adjusted(*l);
+                if self.tcx.may_need_drop(&lt) {
+                    self.emit_drop(p.clone(), span);
+                }
+                self.assign(p, Rvalue::Use(v), span);
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+                true
+            }
+            ExprKind::AssignOp(op, l, r) => {
+                let lt = self.tr.expr_ty_adjusted(*l);
+                if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
+                    let y = self.expr_operand(*r);
+                    let p = self.expr_place(*l, true);
+                    let x = if self.is_copy(&lt) { Operand::Copy(p.clone()) } else { Operand::Move(p.clone()) };
+                    let t = self.temp(lt.clone(), span);
+                    let f = self.fn_const(method, substs);
+                    self.call(f, vec![x, y], Place::local(t), false, span);
+                    self.assign(p, Rvalue::Use(Operand::Move(Place::local(t))), span);
+                } else {
+                    let y = self.expr_operand(*r);
+                    let p = self.expr_place(*l, true);
+                    let v = self.checked_op(*op, Operand::Copy(p.clone()), y, &lt, span);
+                    let rv = match v {
+                        Val::Rv(rv) => rv,
+                        Val::Op(o) => Rvalue::Use(o),
+                        Val::Place(pl) => Rvalue::Use(Operand::Copy(pl)),
+                    };
+                    self.assign(p, rv, span);
+                }
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+                true
+            }
+            ExprKind::Try(x) => {
+                self.lower_try(dest, e, *x, span);
+                true
+            }
+            ExprKind::Builtin { kind, args } => {
+                self.lower_builtin(dest, e, *kind, args, span);
+                true
+            }
+            ExprKind::Error => {
+                self.terminate(TermKind::Unreachable, span);
+                self.dead_block();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let { pat, init, span, .. } => {
+                // 単純な束縛は直接書き込む
+                let simple = match &self.hir.pat(*pat).kind {
+                    PatKind::Binding { local, sub: None } if self.tr.binding_modes.get(pat).copied().unwrap_or(BindingMode::ByValue) == BindingMode::ByValue => Some(*local),
+                    _ => None,
+                };
+                match (simple, init) {
+                    (Some(l), Some(i)) => {
+                        let m = self.local_of(l);
+                        self.push(StmtKind::StorageLive(m), *span);
+                        self.push_scope();
+                        self.expr_into(Place::local(m), *i);
+                        self.pop_scope(*span);
+                        self.schedule_drop(m);
+                    }
+                    (Some(l), None) => {
+                        let m = self.local_of(l);
+                        self.push(StmtKind::StorageLive(m), *span);
+                        self.schedule_drop(m);
+                    }
+                    (None, Some(i)) => {
+                        let it = self.tr.expr_ty_adjusted(*i);
+                        let t = self.new_local(it, false, None, *span, false);
+                        self.push(StmtKind::StorageLive(t), *span);
+                        self.push_scope();
+                        self.expr_into(Place::local(t), *i);
+                        self.pop_scope(*span);
+                        self.schedule_drop(t);
+                        self.bind_pat(*pat, Place::local(t));
+                    }
+                    (None, None) => {
+                        self.bind_pat_uninit(*pat);
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                let span = self.span(*expr);
+                self.push_scope();
+                let t = self.tr.expr_ty_adjusted(*expr);
+                let tmp = self.temp(t.clone(), span);
+                self.expr_into(Place::local(tmp), *expr);
+                if self.tcx.may_need_drop(&t) {
+                    self.scopes.last_mut().unwrap().push(tmp);
+                }
+                self.pop_scope(span);
+            }
+        }
+    }
+
+    fn bind_pat_uninit(&mut self, p: PatId) {
+        if let PatKind::Binding { local, .. } = &self.hir.pat(p).kind {
+            let m = self.local_of(*local);
+            self.schedule_drop(m);
+        }
+    }
+
+    fn lower_call(&mut self, dest: Place, e: ExprId, callee: ExprId, args: &[ExprId], span: Span) {
+        let ct = self.tr.expr_ty_adjusted(callee);
+        // タプル構造体・バリアントのコンストラクタ
+        if let TyKind::FnDef(d, substs) = ct.kind() {
+            let def = self.tcx.def(*d);
+            if matches!(def.kind, DefKind::Struct | DefKind::Variant) {
+                let adt = if def.kind == DefKind::Struct { *d } else { def.parent.unwrap() };
+                let vi = self.tcx.adt(adt).variant_index(*d).unwrap_or(0);
+                let ops = args.iter().map(|a| self.expr_operand(*a)).collect();
+                self.assign(dest, Rvalue::Aggregate(AggKind::Adt(adt, vi as u32, substs.clone()), ops), span);
+                return;
+            }
+        }
+        let func = self.expr_operand(callee);
+        let ops = args.iter().map(|a| self.expr_operand(*a)).collect();
+        let div = self.ety(e).is_never();
+        self.call(func, ops, dest, div, span);
+    }
+
+    // ---------------- patterns ----------------
+
+    fn pat_place(&self, p: PatId, place: Place) -> Place {
+        let mut pl = place;
+        if let Some(d) = self.tr.pat_derefs.get(&p) {
+            for _ in d {
+                pl = pl.deref();
+            }
+        }
+        pl
+    }
+
+    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）
+    fn bind_pat(&mut self, p: PatId, place: Place) {
+        let place = self.pat_place(p, place);
+        let span = self.hir.pat(p).span;
+        let ty = self.tr.pat_tys[p as usize].clone();
+        match &self.hir.pat(p).kind.clone() {
+            PatKind::Binding { local, sub } => {
+                let m = self.local_of(*local);
+                self.push(StmtKind::StorageLive(m), span);
+                let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let rv = match mode {
+                    BindingMode::ByValue => Rvalue::Use(if self.is_copy(&ty) { Operand::Copy(place.clone()) } else { Operand::Move(place.clone()) }),
+                    BindingMode::ByRef(Mutbl::Not) => Rvalue::Ref(BorrowKind::Shared, place.clone()),
+                    BindingMode::ByRef(Mutbl::Mut) => Rvalue::Ref(BorrowKind::Mut, place.clone()),
+                };
+                self.assign(Place::local(m), rv, span);
+                self.schedule_drop(m);
+                if let Some(s) = sub {
+                    self.bind_pat(*s, place);
+                }
+            }
+            PatKind::Tuple(elems, rest) => {
+                let tys = match ty.kind() {
+                    TyKind::Tuple(v) => v.clone(),
+                    _ => vec![],
+                };
+                let pos = expand_rest(elems.len(), *rest, tys.len());
+                for (pi, fi) in elems.iter().zip(pos) {
+                    self.bind_pat(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)));
+                }
+            }
+            PatKind::TupleStruct { elems, .. } => {
+                if let Some((adt, vi, idxs)) = self.tr.pat_adts.get(&p).cloned() {
+                    let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
+                    for (pi, fi) in elems.iter().zip(idxs) {
+                        let ft = self.field_ty(&ty, adt, vi, fi);
+                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                    }
+                }
+            }
+            PatKind::Struct { fields, .. } => {
+                if let Some((adt, vi, idxs)) = self.tr.pat_adts.get(&p).cloned() {
+                    let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
+                    for ((_, pi), fi) in fields.iter().zip(idxs) {
+                        if fi == usize::MAX {
+                            continue;
+                        }
+                        let ft = self.field_ty(&ty, adt, vi, fi);
+                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                    }
+                }
+            }
+            PatKind::Ref(_, inner) => self.bind_pat(*inner, place.deref()),
+            PatKind::Or(alts) => {
+                if let Some(a) = alts.first() {
+                    self.bind_pat(*a, place);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn field_ty(&self, ty: &Ty, adt: DefId, vi: usize, fi: usize) -> Ty {
+        let TyKind::Adt(_, s) = ty.kind() else { return Ty::error() };
+        let a = self.tcx.adt(adt);
+        let ft = erase_regions(&subst(&a.variants[vi].fields[fi].ty, s));
+        let mut inf = crate::typeck::infer::InferTables::default();
+        self.tcx.normalize(&mut inf, &self.env, &ft)
+    }
+
+    /// パターンを照合する。失敗したら fail へ飛ぶ。成功時は現在のブロックで続く
+    fn test_pat(&mut self, p: PatId, place: Place, fail: BB) {
+        let place = self.pat_place(p, place);
+        let span = self.hir.pat(p).span;
+        let ty = self.tr.pat_tys[p as usize].clone();
+        match &self.hir.pat(p).kind.clone() {
+            PatKind::Wild | PatKind::Error => {}
+            PatKind::Binding { sub, .. } => {
+                if let Some(s) = sub {
+                    self.test_pat(*s, place, fail);
+                }
+            }
+            PatKind::Lit(l, neg) => {
+                if let Lit::Str(s) = l {
+                    // 文字列は Eq.eq で比較する
+                    let eq = self.tcx.lang_item("Eq");
+                    let m = self.tcx.traits[&eq].methods.iter().find(|(n, _)| n == "eq").unwrap().1;
+                    let substs: Substs = vec![GenericArg::Ty(Ty::new(TyKind::Str))].into();
+                    let r = self.temp(Ty::bool(), span);
+                    let f = self.fn_const(m, substs);
+                    let lit = self.str_const(s);
+                    self.call(f, vec![Operand::Copy(place), lit], Place::local(r), false, span);
+                    self.branch_if(Operand::Copy(Place::local(r)), fail, span);
+                    return;
+                }
+                let c = self.lit_operand(l, &ty, *neg);
+                let r = self.temp(Ty::bool(), span);
+                self.assign(Place::local(r), Rvalue::BinOp(BinOp::Eq, Operand::Copy(place), c), span);
+                self.branch_if(Operand::Copy(Place::local(r)), fail, span);
+            }
+            PatKind::Range { lo, hi, inclusive } => {
+                let a = self.lit_operand(&lo.0, &ty, lo.1);
+                let b = self.lit_operand(&hi.0, &ty, hi.1);
+                let r1 = self.temp(Ty::bool(), span);
+                self.assign(Place::local(r1), Rvalue::BinOp(BinOp::Ge, Operand::Copy(place.clone()), a), span);
+                self.branch_if(Operand::Copy(Place::local(r1)), fail, span);
+                let r2 = self.temp(Ty::bool(), span);
+                let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                self.assign(Place::local(r2), Rvalue::BinOp(op, Operand::Copy(place), b), span);
+                self.branch_if(Operand::Copy(Place::local(r2)), fail, span);
+            }
+            PatKind::Tuple(elems, rest) => {
+                let tys = match ty.kind() {
+                    TyKind::Tuple(v) => v.clone(),
+                    _ => vec![],
+                };
+                let pos = expand_rest(elems.len(), *rest, tys.len());
+                for (pi, fi) in elems.iter().zip(pos) {
+                    self.test_pat(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)), fail);
+                }
+            }
+            PatKind::Path(res) => {
+                if let Some((adt, vi, _)) = self.tr.pat_adts.get(&p).cloned() {
+                    self.test_variant(adt, vi, &place, fail, span);
+                } else if let Res::Def(d) = res {
+                    if self.tcx.def(*d).kind == DefKind::Const {
+                        let c = Operand::Const(Constant { kind: ConstKind::Item(*d, empty_substs()), ty: ty.clone() });
+                        let r = self.temp(Ty::bool(), span);
+                        self.assign(Place::local(r), Rvalue::BinOp(BinOp::Eq, Operand::Copy(place), c), span);
+                        self.branch_if(Operand::Copy(Place::local(r)), fail, span);
+                    }
+                }
+            }
+            PatKind::TupleStruct { elems, .. } => {
+                if let Some((adt, vi, idxs)) = self.tr.pat_adts.get(&p).cloned() {
+                    self.test_variant(adt, vi, &place, fail, span);
+                    let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
+                    for (pi, fi) in elems.iter().zip(idxs) {
+                        let ft = self.field_ty(&ty, adt, vi, fi);
+                        self.test_pat(*pi, base.field(fi as u32, ft), fail);
+                    }
+                }
+            }
+            PatKind::Struct { fields, .. } => {
+                if let Some((adt, vi, idxs)) = self.tr.pat_adts.get(&p).cloned() {
+                    self.test_variant(adt, vi, &place, fail, span);
+                    let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
+                    for ((_, pi), fi) in fields.iter().zip(idxs) {
+                        if fi == usize::MAX {
+                            continue;
+                        }
+                        let ft = self.field_ty(&ty, adt, vi, fi);
+                        self.test_pat(*pi, base.field(fi as u32, ft), fail);
+                    }
+                }
+            }
+            PatKind::Ref(_, inner) => self.test_pat(*inner, place.deref(), fail),
+            PatKind::Or(alts) => {
+                let ok = self.new_block();
+                for a in alts {
+                    let next = self.new_block();
+                    self.test_pat(*a, place.clone(), next);
+                    self.goto(ok, span);
+                    self.switch_to(next);
+                }
+                self.goto(fail, span);
+                self.switch_to(ok);
+            }
+        }
+    }
+
+    fn test_variant(&mut self, adt: DefId, vi: usize, place: &Place, fail: BB, span: Span) {
+        if !self.tcx.adt(adt).is_enum {
+            return;
+        }
+        let d = self.temp(Ty::int(IntTy::U32), span);
+        self.assign(Place::local(d), Rvalue::Discriminant(place.clone()), span);
+        let ok = self.new_block();
+        self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(d)), targets: vec![(vi as u128, ok)], otherwise: fail }, span);
+        self.switch_to(ok);
+    }
+
+    fn branch_if(&mut self, cond: Operand, fail: BB, span: Span) {
+        let ok = self.new_block();
+        self.terminate(TermKind::SwitchInt { discr: cond, targets: vec![(0, fail)], otherwise: ok }, span);
+        self.switch_to(ok);
+    }
+
+    fn pat_has_bindings(&self, p: PatId) -> bool {
+        match &self.hir.pat(p).kind {
+            PatKind::Binding { .. } => true,
+            PatKind::Tuple(v, _) | PatKind::Or(v) => v.iter().any(|x| self.pat_has_bindings(*x)),
+            PatKind::TupleStruct { elems, .. } => elems.iter().any(|x| self.pat_has_bindings(*x)),
+            PatKind::Struct { fields, .. } => fields.iter().any(|(_, x)| self.pat_has_bindings(*x)),
+            PatKind::Ref(_, x) => self.pat_has_bindings(*x),
+            _ => false,
+        }
+    }
+
+    fn lower_match(&mut self, dest: Place, s: ExprId, arms: &[hir::Arm], span: Span) {
+        let sp = self.expr_place(s, false);
+        let join = self.new_block();
+        // 束縛を持つ or パターンは選択肢ごとの腕に展開する
+        let mut expanded: Vec<(PatId, &hir::Arm)> = vec![];
+        for a in arms {
+            match &self.hir.pat(a.pat).kind {
+                PatKind::Or(alts) if self.pat_has_bindings(a.pat) && self.tr.pat_derefs.get(&a.pat).is_none() => {
+                    for alt in alts {
+                        expanded.push((*alt, a));
+                    }
+                }
+                _ => expanded.push((a.pat, a)),
+            }
+        }
+        for (pat, arm) in expanded {
+            let fail = self.new_block();
+            self.test_pat(pat, sp.clone(), fail);
+            self.push_scope();
+            self.bind_pat(pat, sp.clone());
+            if let Some(g) = arm.guard {
+                let c = self.expr_operand(g);
+                let gfail = self.new_block();
+                let ok = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: c, targets: vec![(0, gfail)], otherwise: ok }, span);
+                self.switch_to(gfail);
+                let depth = self.scopes.len() - 1;
+                self.exit_scopes(depth, span);
+                self.goto(fail, span);
+                self.switch_to(ok);
+            }
+            self.expr_into(dest.clone(), arm.body);
+            self.pop_scope(span);
+            self.goto(join, span);
+            self.switch_to(fail);
+        }
+        self.terminate(TermKind::Unreachable, span);
+        self.switch_to(join);
+    }
+
+    fn lower_for(&mut self, dest: Place, e: ExprId, pat: PatId, iter: ExprId, body: ExprId, span: Span) {
+        let Some(fi) = self.tr.for_info.get(&e).cloned() else { return };
+        self.push_scope();
+        let it = self.new_local(fi.iter_ty.clone(), true, Some("<iter>".into()), span, false);
+        self.push(StmtKind::StorageLive(it), span);
+        self.mark_storage(it);
+        match &fi.into_iter {
+            Some((m, substs)) => {
+                let a = self.expr_operand(iter);
+                let f = self.fn_const(*m, substs.clone());
+                self.call(f, vec![a], Place::local(it), false, span);
+            }
+            None => self.expr_into(Place::local(it), iter),
+        }
+        self.schedule_drop(it);
+        let head = self.new_block();
+        let exit = self.new_block();
+        self.goto(head, span);
+        self.switch_to(head);
+        let opt_ty = self.tcx.option_ty(fi.item_ty.clone());
+        let next = self.temp(opt_ty, span);
+        let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fi.iter_ty.clone()), span);
+        self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, Place::local(it)), span);
+        let f = self.fn_const(fi.next.0, fi.next.1.clone());
+        self.call(f, vec![Operand::Move(Place::local(r))], Place::local(next), false, span);
+        let opt = self.tcx.lang_item("Option");
+        let some_idx = self.tcx.variant_index_by_name(opt, "Some");
+        let d = self.temp(Ty::int(IntTy::U32), span);
+        self.assign(Place::local(d), Rvalue::Discriminant(Place::local(next)), span);
+        let some_bb = self.new_block();
+        self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(d)), targets: vec![(some_idx as u128, some_bb)], otherwise: exit }, span);
+        self.switch_to(some_bb);
+        self.push_scope();
+        let item = self.new_local(fi.item_ty.clone(), false, None, span, false);
+        self.push(StmtKind::StorageLive(item), span);
+        self.mark_storage(item);
+        let payload = Place::local(next).project(Proj::Downcast(some_idx)).field(0, fi.item_ty.clone());
+        let op = if self.is_copy(&fi.item_ty) { Operand::Copy(payload) } else { Operand::Move(payload) };
+        self.assign(Place::local(item), Rvalue::Use(op), span);
+        self.schedule_drop(item);
+        self.bind_pat(pat, Place::local(item));
+        self.loops.push(LoopCtx { brk: exit, cont: head, dest: None, depth: self.scopes.len() - 1 });
+        let ut = self.temp(Ty::unit(), span);
+        self.expr_into(Place::local(ut), body);
+        self.loops.pop();
+        self.pop_scope(span);
+        self.goto(head, span);
+        self.switch_to(exit);
+        self.pop_scope(span);
+        self.assign(dest, Rvalue::Use(Operand::unit()), span);
+    }
+
+    fn lower_try(&mut self, dest: Place, e: ExprId, x: ExprId, span: Span) {
+        let Some(ti) = self.tr.try_info.get(&e).cloned() else { return };
+        let xt = self.tr.expr_ty_adjusted(x);
+        let t = self.new_local(xt.clone(), false, None, span, false);
+        self.push(StmtKind::StorageLive(t), span);
+        self.mark_storage(t);
+        self.expr_into(Place::local(t), x);
+        let TyKind::Adt(adt, _) = xt.kind() else { return };
+        let (ok_idx, err_idx) = if ti.is_option {
+            (self.tcx.variant_index_by_name(*adt, "Some"), self.tcx.variant_index_by_name(*adt, "None"))
+        } else {
+            (self.tcx.variant_index_by_name(*adt, "Ok"), self.tcx.variant_index_by_name(*adt, "Err"))
+        };
+        let d = self.temp(Ty::int(IntTy::U32), span);
+        self.assign(Place::local(d), Rvalue::Discriminant(Place::local(t)), span);
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(d)), targets: vec![(ok_idx as u128, ok_bb)], otherwise: err_bb }, span);
+        // エラー：早期リターン
+        self.switch_to(err_bb);
+        let ret_ty = self.ret_ty.clone();
+        let TyKind::Adt(radt, rsubsts) = ret_ty.kind() else { return };
+        if ti.is_option {
+            let none_idx = self.tcx.variant_index_by_name(*radt, "None");
+            self.assign(Place::local(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(*radt, none_idx, rsubsts.clone()), vec![]), span);
+        } else {
+            let err_ty = ti.err_ty.clone();
+            let ep = Place::local(t).project(Proj::Downcast(err_idx)).field(0, err_ty.clone());
+            let mut eop = if self.is_copy(&err_ty) { Operand::Copy(ep) } else { Operand::Move(ep) };
+            if let Some((m, substs)) = &ti.from {
+                let target = rsubsts[1].ty();
+                let conv = self.temp(target, span);
+                let f = self.fn_const(*m, substs.clone());
+                self.call(f, vec![eop], Place::local(conv), false, span);
+                eop = Operand::Move(Place::local(conv));
+            }
+            let rerr = self.tcx.variant_index_by_name(*radt, "Err");
+            self.assign(Place::local(RETURN_PLACE), Rvalue::Aggregate(AggKind::Adt(*radt, rerr, rsubsts.clone()), vec![eop]), span);
+        }
+        self.exit_scopes(0, span);
+        self.terminate(TermKind::Return, span);
+        // 成功：値を取り出す
+        self.switch_to(ok_bb);
+        let op = Place::local(t).project(Proj::Downcast(ok_idx)).field(0, ti.ok_ty.clone());
+        let o = if self.is_copy(&ti.ok_ty) { Operand::Copy(op) } else { Operand::Move(op) };
+        self.assign(dest, Rvalue::Use(o), span);
+    }
+
+    // ---------------- builtins ----------------
+
+    fn build_formatter(&mut self, e: ExprId, args: &[ExprId], span: Span) -> Option<Local> {
+        let fi = self.tr.fmt_info.get(&e).cloned()?;
+        let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
+        let f = self.new_local(fmt_ty.clone(), true, None, span, false);
+        self.push(StmtKind::StorageLive(f), span);
+        self.mark_storage(f);
+        let newf = self.fn_const(self.lang_fn("fmt_new"), empty_substs());
+        self.call(newf, vec![], Place::local(f), false, span);
+        let write_str = self.lang_fn("fmt_write_str");
+        let res_ty = self.tcx.fn_sig(write_str).output.clone();
+        let rest = &args[(fi.first_arg + 1).min(args.len())..];
+        // 引数は先に評価する（左から右）
+        let mut arg_places = vec![];
+        let fmt_offset = fi.arg_fns.len() - rest.len();
+        for a in rest {
+            let p = self.expr_place(*a, false);
+            arg_places.push(p);
+        }
+        for piece in &fi.pieces {
+            let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+            self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+            let out = self.temp(res_ty.clone(), span);
+            match piece {
+                FmtPiece::Lit(s) => {
+                    let func = self.fn_const(write_str, empty_substs());
+                    let lit = self.str_const(s);
+                    self.call(func, vec![Operand::Move(Place::local(r)), lit], Place::local(out), false, span);
+                }
+                FmtPiece::Arg { index, .. } => {
+                    let Some(p) = arg_places.get(*index).cloned() else { continue };
+                    let (m, substs) = fi.arg_fns[fmt_offset + *index].clone();
+                    let at = self.tr.expr_ty_adjusted(rest[*index]);
+                    let ar = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, at), span);
+                    self.assign(Place::local(ar), Rvalue::Ref(BorrowKind::Shared, p), span);
+                    let func = self.fn_const(m, substs);
+                    self.call(func, vec![Operand::Move(Place::local(ar)), Operand::Move(Place::local(r))], Place::local(out), false, span);
+                }
+            }
+        }
+        Some(f)
+    }
+
+    fn panic_with(&mut self, f: Local, span: Span) {
+        let pf = self.fn_const(self.lang_fn("panic_fmt"), empty_substs());
+        let loc = self.loc_str(span);
+        let l = self.str_const(&loc);
+        let t = self.temp(Ty::never(), span);
+        self.call(pf, vec![Operand::Move(Place::local(f)), l], Place::local(t), true, span);
+    }
+
+    fn panic_str(&mut self, msg: &str, span: Span) {
+        let pf = self.fn_const(self.lang_fn("panic_impl"), empty_substs());
+        let loc = self.loc_str(span);
+        let l = self.str_const(&loc);
+        let m = self.str_const(msg);
+        let t = self.temp(Ty::never(), span);
+        self.call(pf, vec![m, l], Place::local(t), true, span);
+    }
+
+    fn lower_builtin(&mut self, dest: Place, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) {
+        match kind {
+            Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => {
+                let Some(f) = self.build_formatter(e, args, span) else { return };
+                let pf = self.fn_const(self.lang_fn("fmt_print"), empty_substs());
+                let nl = matches!(kind, Builtin::Println | Builtin::Eprintln);
+                let err = matches!(kind, Builtin::Eprint | Builtin::Eprintln);
+                self.call(pf, vec![Operand::Move(Place::local(f)), Operand::bool(nl), Operand::bool(err)], dest, false, span);
+            }
+            Builtin::Format => {
+                let Some(f) = self.build_formatter(e, args, span) else { return };
+                let ff = self.fn_const(self.lang_fn("fmt_finish"), empty_substs());
+                self.call(ff, vec![Operand::Move(Place::local(f))], dest, false, span);
+            }
+            Builtin::Panic => {
+                let Some(f) = self.build_formatter(e, args, span) else { return };
+                self.panic_with(f, span);
+            }
+            Builtin::Unreachable | Builtin::Todo => {
+                let base = if kind == Builtin::Todo { "not yet implemented" } else { "internal error: entered unreachable code" };
+                if args.is_empty() {
+                    self.panic_str(base, span);
+                } else {
+                    let Some(f) = self.build_formatter(e, args, span) else { return };
+                    self.panic_with(f, span);
+                }
+            }
+            Builtin::Assert => {
+                let Some(c) = args.first() else { return };
+                let cop = self.expr_operand(*c);
+                let fail = self.new_block();
+                let ok = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: cop, targets: vec![(0, fail)], otherwise: ok }, span);
+                self.switch_to(fail);
+                if args.len() > 1 {
+                    if let Some(f) = self.build_formatter(e, args, span) {
+                        self.panic_with(f, span);
+                    }
+                } else {
+                    let src = self.tcx.sm.snippet(self.span(*c)).to_string();
+                    self.panic_str(&format!("assertion failed: {}", src), span);
+                }
+                self.switch_to(ok);
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+            }
+            Builtin::AssertEq => {
+                let Some(fi) = self.tr.fmt_info.get(&e).cloned() else { return };
+                if args.len() < 2 || fi.arg_fns.len() < 2 {
+                    return;
+                }
+                let pa = self.expr_place(args[0], false);
+                let pb = self.expr_place(args[1], false);
+                let at = self.tr.expr_ty_adjusted(args[0]);
+                let rty = Ty::mk_ref(Region::Erased, Mutbl::Not, at.clone());
+                let ra = self.temp(rty.clone(), span);
+                self.assign(Place::local(ra), Rvalue::Ref(BorrowKind::Shared, pa), span);
+                let rb = self.temp(rty.clone(), span);
+                self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Shared, pb), span);
+                let eq = self.temp(Ty::bool(), span);
+                let (em, es) = fi.arg_fns[0].clone();
+                let ef = self.fn_const(em, es);
+                self.call(ef, vec![Operand::Copy(Place::local(ra)), Operand::Copy(Place::local(rb))], Place::local(eq), false, span);
+                let fail = self.new_block();
+                let ok = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: Operand::Copy(Place::local(eq)), targets: vec![(0, fail)], otherwise: ok }, span);
+                self.switch_to(fail);
+                // 失敗時のメッセージ：left / right を Debug で表示
+                let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
+                let f = self.new_local(fmt_ty.clone(), true, None, span, false);
+                let newf = self.fn_const(self.lang_fn("fmt_new"), empty_substs());
+                self.call(newf, vec![], Place::local(f), false, span);
+                let write_str = self.lang_fn("fmt_write_str");
+                let res_ty = self.tcx.fn_sig(write_str).output.clone();
+                let (dm, ds) = fi.arg_fns[1].clone();
+                let parts: Vec<(Option<&str>, Option<Local>)> = vec![
+                    (Some("assertion `left == right` failed\n  left: "), None),
+                    (None, Some(ra)),
+                    (Some("\n right: "), None),
+                    (None, Some(rb)),
+                ];
+                for (s, r) in parts {
+                    let fr = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                    self.assign(Place::local(fr), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                    let out = self.temp(res_ty.clone(), span);
+                    if let Some(s) = s {
+                        let func = self.fn_const(write_str, empty_substs());
+                        let lit = self.str_const(s);
+                        self.call(func, vec![Operand::Move(Place::local(fr)), lit], Place::local(out), false, span);
+                    } else if let Some(r) = r {
+                        let func = self.fn_const(dm, ds.clone());
+                        self.call(func, vec![Operand::Copy(Place::local(r)), Operand::Move(Place::local(fr))], Place::local(out), false, span);
+                    }
+                }
+                self.panic_with(f, span);
+                self.switch_to(ok);
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+            }
+            Builtin::SizeOf | Builtin::TypeName => {}
+        }
+    }
+}
+
+pub fn mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn place_ty_of(locals: &[LocalDecl], p: &Place) -> Ty {
+    let mut t = locals[p.local as usize].ty.clone();
+    for pr in p.proj.iter() {
+        t = match pr {
+            Proj::Field(_, ft) => ft.clone(),
+            Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+            Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                _ => Ty::error(),
+            },
+            Proj::Downcast(_) => t,
+        };
+    }
+    t
+}
+
+fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Vec<usize> {
+    match rest {
+        None => (0..n_pats).collect(),
+        Some(r) => {
+            let mut v: Vec<usize> = (0..r).collect();
+            let tail = n_pats.saturating_sub(r);
+            v.extend(n_fields.saturating_sub(tail)..n_fields);
+            v
+        }
+    }
+}

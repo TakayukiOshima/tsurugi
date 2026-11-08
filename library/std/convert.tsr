@@ -1,0 +1,12 @@
+@lang("From")
+pub trait From[T] {
+    fn from(value: T) -> Self
+}
+
+pub trait Into[T] {
+    fn into(self) -> T
+}
+
+pub trait AsRef[T] {
+    fn as_ref(&self) -> &T
+}

@@ -1,0 +1,42 @@
+//! パニック（回復不能なエラー）。フックを実行した後、プロセスを即時停止する（L-E-03, L-E-05）
+
+@lang("PanicInfo")
+pub struct PanicInfo['a] {
+    pub message: &'a str
+    pub location: &'a str
+}
+
+/// パニックフックを登録する。停止前に呼ばれ、ログ出力などに使う
+pub fn set_hook(hook: fn(&PanicInfo)) {
+    unsafe {
+        // SAFETY: 関数ポインタは実行中ずっと有効
+        std.sys.tsr_set_hook(std.intrinsics.transmute[fn(&PanicInfo), *const u8](hook))
+    }
+}
+
+pub fn default_hook(info: &PanicInfo) {
+    eprintln("panic at {}: {}", info.location, info.message)
+    unsafe { std.sys.tsr_print_backtrace() }
+}
+
+@lang("panic_impl")
+pub fn panic_impl(msg: &str, location: &str) -> ! {
+    unsafe {
+        // SAFETY: 二重パニックは直ちに停止する
+        if std.sys.tsr_begin_panic() { std.sys.tsr_abort() }
+        let info = PanicInfo { message: msg, location: location }
+        let h = std.sys.tsr_get_hook()
+        if h.is_null() {
+            default_hook(&info)
+        } else {
+            let f = std.intrinsics.transmute[*const u8, fn(&PanicInfo)](h)
+            f(&info)
+        }
+        std.sys.tsr_abort()
+    }
+}
+
+@lang("panic_fmt")
+pub fn panic_formatter(f: std.fmt.Formatter, location: &str) -> ! {
+    panic_impl(f.as_str(), location)
+}

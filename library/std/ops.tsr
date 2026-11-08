@@ -1,0 +1,92 @@
+//! 演算子トレイトと範囲型
+
+@lang("Drop")
+pub trait Drop {
+    fn drop(&mut self)
+}
+
+@lang("Deref")
+pub trait Deref {
+    type Target
+    fn deref(&self) -> &Self.Target
+}
+
+@lang("Index")
+pub trait Index[Idx] {
+    type Output
+    fn index(&self, idx: Idx) -> &Self.Output
+}
+
+@lang("IndexMut")
+pub trait IndexMut[Idx]: Index[Idx] {
+    fn index_mut(&mut self, idx: Idx) -> &mut Self.Output
+}
+
+@lang("Add")
+pub trait Add {
+    type Output
+    fn add(self, rhs: Self) -> Self.Output
+}
+@lang("Sub")
+pub trait Sub {
+    type Output
+    fn sub(self, rhs: Self) -> Self.Output
+}
+@lang("Mul")
+pub trait Mul {
+    type Output
+    fn mul(self, rhs: Self) -> Self.Output
+}
+@lang("Div")
+pub trait Div {
+    type Output
+    fn div(self, rhs: Self) -> Self.Output
+}
+@lang("Rem")
+pub trait Rem {
+    type Output
+    fn rem(self, rhs: Self) -> Self.Output
+}
+@lang("Neg")
+pub trait Neg {
+    type Output
+    fn neg(self) -> Self.Output
+}
+
+@lang("Range")
+@derive(Debug, Clone, Copy, Eq)
+pub struct Range[T] {
+    pub start: T
+    pub end: T
+}
+@lang("RangeInclusive")
+@derive(Debug, Clone, Copy, Eq)
+pub struct RangeInclusive[T] {
+    pub start: T
+    pub end: T
+}
+@lang("RangeFrom")
+@derive(Debug, Clone, Copy)
+pub struct RangeFrom[T] {
+    pub start: T
+}
+@lang("RangeTo")
+@derive(Debug, Clone, Copy)
+pub struct RangeTo[T] {
+    pub end: T
+}
+@lang("RangeToInclusive")
+@derive(Debug, Clone, Copy)
+pub struct RangeToInclusive[T] {
+    pub end: T
+}
+@lang("RangeFull")
+@derive(Debug, Clone, Copy)
+pub struct RangeFull
+
+impl[T: std.cmp.Ord] Range[T] {
+    pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.lt(&self.end) }
+}
+impl[T: std.cmp.Ord] RangeInclusive[T] {
+    pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.le(&self.end) }
+}

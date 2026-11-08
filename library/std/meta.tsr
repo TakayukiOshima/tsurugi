@@ -1,0 +1,56 @@
+//! コンパイル時の型情報（基本設計書 8.2）。実行時リフレクションではなく、
+//! type_info[T]() はコンパイル時に確定する定数データを返す。
+
+@derive(Debug, Eq, Clone, Copy)
+pub enum TypeKind {
+    Int
+    Float
+    Bool
+    Char
+    Str
+    Struct
+    Enum
+    Tuple
+    Array
+    Slice
+    Ref
+    Ptr
+    Fn
+    Unit
+    Never
+    Other
+}
+
+pub struct FieldInfo {
+    pub name: &'static str
+    pub type_name: &'static str
+    pub offset: usize
+    pub size: usize
+}
+
+pub struct TypeInfo {
+    pub name: &'static str
+    pub kind: TypeKind
+    pub size: usize
+    pub align: usize
+    pub fields: &'static []FieldInfo
+    pub variants: &'static []&'static str
+}
+
+pub fn type_info[T]() -> TypeInfo {
+    std.intrinsics.type_info[T]()
+}
+
+impl TypeInfo {
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+    pub fn has_field(&self, name: &str) -> bool {
+        let mut i = 0usize
+        while i < self.fields.len() {
+            if self.fields[i].name == name { return true }
+            i += 1
+        }
+        false
+    }
+}

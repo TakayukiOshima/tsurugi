@@ -1,0 +1,219 @@
+//! 文字列スライス（常に有効な UTF-8）
+
+impl str {
+    pub fn len(&self) -> usize { std.intrinsics.str_as_bytes(self).len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn as_bytes(&self) -> &[]u8 { std.intrinsics.str_as_bytes(self) }
+    pub fn as_ptr(&self) -> *const u8 { std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(self)) }
+    pub fn to_string(&self) -> String { String.from(self) }
+    pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0 } }
+    pub fn bytes(&self) -> std.slice.Iter[u8] { self.as_bytes().iter() }
+
+    pub fn starts_with(&self, p: &str) -> bool {
+        let a = self.as_bytes()
+        let b = p.as_bytes()
+        b.len() <= a.len() && &a[0..b.len()] == b
+    }
+    pub fn ends_with(&self, p: &str) -> bool {
+        let a = self.as_bytes()
+        let b = p.as_bytes()
+        b.len() <= a.len() && &a[a.len() - b.len()..a.len()] == b
+    }
+    pub fn find(&self, p: &str) -> Option[usize] {
+        let a = self.as_bytes()
+        let b = p.as_bytes()
+        if b.len() > a.len() { return None }
+        let mut i = 0usize
+        while i + b.len() <= a.len() {
+            if &a[i..i + b.len()] == b { return Some(i) }
+            i += 1
+        }
+        None
+    }
+    pub fn contains(&self, p: &str) -> bool { self.find(p).is_some() }
+
+    /// バイト位置で部分文字列を取り出す。文字の境界でなければパニック
+    pub fn slice(&self, start: usize, end: usize) -> &str {
+        let b = self.as_bytes()
+        if start > end || end > b.len() {
+            panic("byte range {}..{} out of range for string of length {}", start, end, b.len())
+        }
+        if !is_char_boundary(b, start) || !is_char_boundary(b, end) {
+            panic("byte index {}..{} is not a char boundary", start, end)
+        }
+        unsafe { std.intrinsics.str_from_utf8_unchecked(&b[start..end]) }
+    }
+
+    pub fn trim(&self) -> &str { self.trim_start().trim_end() }
+    pub fn trim_start(&self) -> &str {
+        let b = self.as_bytes()
+        let mut i = 0usize
+        while i < b.len() && is_space(b[i]) { i += 1 }
+        self.slice(i, b.len())
+    }
+    pub fn trim_end(&self) -> &str {
+        let b = self.as_bytes()
+        let mut j = b.len()
+        while j > 0 && is_space(b[j - 1]) { j -= 1 }
+        self.slice(0, j)
+    }
+    pub fn split['a](&'a self, sep: &'a str) -> Split['a] {
+        Split { s: self, sep: sep, done: false }
+    }
+    pub fn lines(&self) -> Split {
+        Split { s: self, sep: "\n", done: false }
+    }
+    pub fn parse[F: FromStr](&self) -> Result[F, F.Err] {
+        FromStr.from_str(self)
+    }
+    pub fn repeat(&self, n: usize) -> String {
+        let mut s = String.new()
+        let mut i = 0usize
+        while i < n {
+            s.push_str(self)
+            i += 1
+        }
+        s
+    }
+    pub fn to_uppercase(&self) -> String {
+        let mut s = String.new()
+        for c in self.chars() {
+            if c >= 'a' && c <= 'z' { s.push(((c as u32) - 32u32) as u8 as char) } else { s.push(c) }
+        }
+        s
+    }
+    pub fn to_lowercase(&self) -> String {
+        let mut s = String.new()
+        for c in self.chars() {
+            if c >= 'A' && c <= 'Z' { s.push(((c as u32) + 32u32) as u8 as char) } else { s.push(c) }
+        }
+        s
+    }
+}
+
+fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+fn is_char_boundary(b: &[]u8, i: usize) -> bool {
+    if i == 0 || i == b.len() { return true }
+    (b[i] & 192u8) != 128u8
+}
+
+impl std.cmp.Eq for str {
+    fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
+}
+impl std.cmp.Ord for str {
+    fn cmp(&self, other: &str) -> std.cmp.Ordering {
+        let a = self.as_bytes()
+        let b = other.as_bytes()
+        let mut i = 0usize
+        while i < a.len() && i < b.len() {
+            if a[i] < b[i] { return std.cmp.Ordering.Less }
+            if a[i] > b[i] { return std.cmp.Ordering.Greater }
+            i += 1
+        }
+        std.cmp.Ord.cmp(&a.len(), &b.len())
+    }
+}
+
+pub struct Chars['a] {
+    b: &'a []u8
+    i: usize
+}
+
+impl['a] std.iter.Iterator for Chars['a] {
+    type Item = char
+    fn next(&mut self) -> Option[char] {
+        if self.i >= self.b.len() { return None }
+        let b0 = self.b[self.i] as u32
+        let (n, init) = if b0 < 128u32 {
+            (1usize, b0)
+        } else if b0 < 224u32 {
+            (2usize, b0 & 31u32)
+        } else if b0 < 240u32 {
+            (3usize, b0 & 15u32)
+        } else {
+            (4usize, b0 & 7u32)
+        }
+        let mut c = init
+        let mut k = 1usize
+        while k < n {
+            c = (c << 6u32) | ((self.b[self.i + k] as u32) & 63u32)
+            k += 1
+        }
+        self.i += n
+        Some(unsafe { std.intrinsics.transmute[u32, char](c) })
+    }
+}
+
+pub struct Split['a] {
+    s: &'a str
+    sep: &'a str
+    done: bool
+}
+
+impl['a] std.iter.Iterator for Split['a] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        if self.done { return None }
+        let s = self.s
+        match s.find(self.sep) {
+            Some(i) => {
+                let head = s.slice(0, i)
+                self.s = s.slice(i + self.sep.len(), s.len())
+                Some(head)
+            }
+            None => {
+                self.done = true
+                Some(s)
+            }
+        }
+    }
+}
+
+/// 文字列からの変換（str.parse で使う）
+pub trait FromStr {
+    type Err
+    fn from_str(s: &str) -> Result[Self, Self.Err]
+}
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseIntError {
+    Empty
+    InvalidDigit
+    Overflow
+}
+
+impl std.fmt.Display for ParseIntError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            ParseIntError.Empty => f.write_str("cannot parse integer from empty string")
+            ParseIntError.InvalidDigit => f.write_str("invalid digit found in string")
+            ParseIntError.Overflow => f.write_str("number too large or too small to fit in target type")
+        }
+    }
+}
+
+/// 10進の整数を解析する（符号付き）。範囲は [min, max]
+pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError] {
+    let b = s.as_bytes()
+    if b.len() == 0 { return Err(ParseIntError.Empty) }
+    let mut i = 0usize
+    let mut neg = false
+    if b[0] == 45u8 {
+        neg = true
+        i = 1
+    } else if b[0] == 43u8 {
+        i = 1
+    }
+    if i == b.len() { return Err(ParseIntError.InvalidDigit) }
+    let mut v: i128 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return Err(ParseIntError.InvalidDigit) }
+        let d = (c - 48u8) as i128
+        v = v * 10 + d
+        if (!neg && v > max) || (neg && -v < min) { return Err(ParseIntError.Overflow) }
+        i += 1
+    }
+    Ok(if neg { -v } else { v })
+}

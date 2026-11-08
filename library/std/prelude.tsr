@@ -1,0 +1,19 @@
+//! すべてのモジュールで自動的に使える名前
+
+pub use std.option.Option
+pub use std.option.Option.{Some, None}
+pub use std.result.Result
+pub use std.result.Result.{Ok, Err}
+pub use std.vec.Vec
+pub use std.string.String
+pub use std.boxed.Box
+pub use std.rc.Rc
+pub use std.clone.Clone
+pub use std.marker.Copy
+pub use std.default.Default
+pub use std.cmp.{Eq, Ord, Ordering}
+pub use std.ops.Drop
+pub use std.iter.{Iterator, IntoIterator}
+pub use std.fmt.{Display, Debug}
+pub use std.convert.{From, Into}
+pub use std.str.FromStr

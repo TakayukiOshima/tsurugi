@@ -1,0 +1,34 @@
+//! アプリケーション向けの汎用エラー型（基本設計書 7.1）
+
+@derive(Debug, Clone)
+pub struct Error {
+    message: String
+}
+
+impl Error {
+    pub fn new(msg: &str) -> Error { Error { message: String.from(msg) } }
+    pub fn with_context(ctx: &str, cause: String) -> Error {
+        let mut m = String.from(ctx)
+        m.push_str(": ")
+        m.push_str(cause.as_str())
+        Error { message: m }
+    }
+    pub fn message(&self) -> &str { self.message.as_str() }
+}
+
+impl std.fmt.Display for Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.message.as_str()) }
+}
+
+impl std.convert.From[std.str.ParseIntError] for Error {
+    fn from(e: std.str.ParseIntError) -> Error { Error { message: format("{}", e) } }
+}
+impl std.convert.From[std.fs.IoError] for Error {
+    fn from(e: std.fs.IoError) -> Error { Error { message: format("{}", e) } }
+}
+impl['a] std.convert.From[&'a str] for Error {
+    fn from(s: &str) -> Error { Error.new(s) }
+}
+impl std.convert.From[String] for Error {
+    fn from(s: String) -> Error { Error { message: s } }
+}

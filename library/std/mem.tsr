@@ -1,0 +1,33 @@
+//! メモリ操作
+
+pub fn size_of[T]() -> usize { std.intrinsics.size_of[T]() }
+pub fn align_of[T]() -> usize { std.intrinsics.align_of[T]() }
+pub fn forget[T](v: T) { std.intrinsics.forget(v) }
+
+/// dest の値を v に置き換え、元の値を返す
+pub fn replace[T](dest: &mut T, v: T) -> T {
+    unsafe {
+        // SAFETY: dest は有効な可変参照。読み出した値の所有権を戻り値に移し、直後に v を書き込む
+        let p = dest as *mut T
+        let old = std.intrinsics.ptr_read(p as *const T)
+        std.intrinsics.ptr_write(p, v)
+        old
+    }
+}
+
+pub fn swap[T](a: &mut T, b: &mut T) {
+    unsafe {
+        // SAFETY: a と b は借用規則により別の領域を指す
+        let pa = a as *mut T
+        let pb = b as *mut T
+        let t = std.intrinsics.ptr_read(pa as *const T)
+        std.intrinsics.ptr_write(pa, std.intrinsics.ptr_read(pb as *const T))
+        std.intrinsics.ptr_write(pb, t)
+    }
+}
+
+pub fn take[T: std.default.Default](dest: &mut T) -> T {
+    replace(dest, std.default.Default.default())
+}
+
+pub fn drop[T](v: T) {}

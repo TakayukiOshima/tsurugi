@@ -1,0 +1,218 @@
+//! 反復子
+
+@lang("Iterator")
+pub trait Iterator {
+    type Item
+    fn next(&mut self) -> Option[Self.Item]
+
+    fn count(mut self) -> usize {
+        let mut n = 0usize
+        loop {
+            match self.next() {
+                Some(_) => n += 1
+                None => return n
+            }
+        }
+    }
+    fn last(mut self) -> Option[Self.Item] {
+        let mut last = None
+        loop {
+            match self.next() {
+                Some(x) => last = Some(x)
+                None => return last
+            }
+        }
+    }
+    fn nth(&mut self, n: usize) -> Option[Self.Item] {
+        let mut i = 0usize
+        while i < n {
+            match self.next() {
+                Some(_) => {}
+                None => return None
+            }
+            i += 1
+        }
+        self.next()
+    }
+    fn enumerate(self) -> Enumerate[Self] {
+        Enumerate { it: self, i: 0 }
+    }
+    fn take(self, n: usize) -> Take[Self] {
+        Take { it: self, n: n }
+    }
+    fn skip(self, n: usize) -> Skip[Self] {
+        Skip { it: self, n: n }
+    }
+    fn step_by(self, step: usize) -> StepBy[Self] {
+        assert(step > 0, "step_by: step must be positive")
+        StepBy { it: self, step: step, first: true }
+    }
+    fn zip[U: Iterator](self, other: U) -> Zip[Self, U] {
+        Zip { a: self, b: other }
+    }
+    fn to_vec(mut self) -> Vec[Self.Item] {
+        let mut v = Vec.new()
+        loop {
+            match self.next() {
+                Some(x) => v.push(x)
+                None => return v
+            }
+        }
+    }
+    fn map[B](self, f: fn(Self.Item) -> B) -> Map[Self, B] {
+        Map { it: self, f: f }
+    }
+    fn filter(self, f: fn(&Self.Item) -> bool) -> Filter[Self] {
+        Filter { it: self, f: f }
+    }
+    fn fold[B](mut self, init: B, f: fn(B, Self.Item) -> B) -> B {
+        let mut acc = init
+        loop {
+            match self.next() {
+                Some(x) => acc = f(acc, x)
+                None => return acc
+            }
+        }
+    }
+    fn any(&mut self, f: fn(Self.Item) -> bool) -> bool {
+        loop {
+            match self.next() {
+                Some(x) => if f(x) { return true }
+                None => return false
+            }
+        }
+    }
+    fn all(&mut self, f: fn(Self.Item) -> bool) -> bool {
+        loop {
+            match self.next() {
+                Some(x) => if !f(x) { return false }
+                None => return true
+            }
+        }
+    }
+}
+
+@lang("IntoIterator")
+pub trait IntoIterator {
+    type Item
+    type IntoIter
+    fn into_iter(self) -> Self.IntoIter
+}
+
+pub struct Enumerate[I] {
+    it: I
+    i: usize
+}
+impl[I: Iterator] Iterator for Enumerate[I] {
+    type Item = (usize, I.Item)
+    fn next(&mut self) -> Option[(usize, I.Item)] {
+        match self.it.next() {
+            Some(x) => {
+                let i = self.i
+                self.i += 1
+                Some((i, x))
+            }
+            None => None
+        }
+    }
+}
+
+pub struct Take[I] {
+    it: I
+    n: usize
+}
+impl[I: Iterator] Iterator for Take[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        if self.n == 0 { return None }
+        self.n -= 1
+        self.it.next()
+    }
+}
+
+pub struct Skip[I] {
+    it: I
+    n: usize
+}
+impl[I: Iterator] Iterator for Skip[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        while self.n > 0 {
+            self.n -= 1
+            match self.it.next() {
+                Some(_) => {}
+                None => return None
+            }
+        }
+        self.it.next()
+    }
+}
+
+pub struct StepBy[I] {
+    it: I
+    step: usize
+    first: bool
+}
+impl[I: Iterator] Iterator for StepBy[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        if self.first {
+            self.first = false
+            return self.it.next()
+        }
+        self.it.nth(self.step - 1)
+    }
+}
+
+pub struct Zip[A, B] {
+    a: A
+    b: B
+}
+impl[A: Iterator, B: Iterator] Iterator for Zip[A, B] {
+    type Item = (A.Item, B.Item)
+    fn next(&mut self) -> Option[(A.Item, B.Item)] {
+        match self.a.next() {
+            Some(x) => match self.b.next() {
+                Some(y) => Some((x, y))
+                None => None
+            }
+            None => None
+        }
+    }
+}
+
+pub struct Map[I: Iterator, B] {
+    it: I
+    f: fn(I.Item) -> B
+}
+impl[I: Iterator, B] Iterator for Map[I, B] {
+    type Item = B
+    fn next(&mut self) -> Option[B] {
+        match self.it.next() {
+            Some(x) => {
+                let f = self.f
+                Some(f(x))
+            }
+            None => None
+        }
+    }
+}
+
+pub struct Filter[I: Iterator] {
+    it: I
+    f: fn(&I.Item) -> bool
+}
+impl[I: Iterator] Iterator for Filter[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        loop {
+            match self.it.next() {
+                Some(x) => {
+                    let f = self.f
+                    if f(&x) { return Some(x) }
+                }
+                None => return None
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+syntax-unknown-char = unknown character `{ $ch }`
+syntax-unterminated-string = unterminated string literal
+syntax-unterminated-comment = unterminated block comment
+syntax-bad-escape = invalid escape sequence `{ $esc }`
+syntax-bad-number = invalid number literal
+syntax-reserved-word = this word is reserved for future use
+syntax-bad-char = invalid character literal
+syntax-expected = expected { $expected }, found { $found }
+syntax-expected-trait = expected a trait name before `for`
+syntax-chained-range = range operators cannot be chained
+syntax-chained-comparison = comparison operators cannot be chained (`{ $a }` followed by `{ $b }`)
+    .first = first comparison here
+    .help = split it into two comparisons joined with `&&`, e.g. `a < b && b < c`
+syntax-rest-pattern-here = `..` is only allowed inside tuple and struct patterns
+syntax-bad-pattern-literal = only literals can be used in this pattern

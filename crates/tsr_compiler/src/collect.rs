@@ -1,0 +1,1097 @@
+//! シグネチャの収集（ジェネリクス・関数シグネチャ・構造体・impl ヘッダ）と
+//! ライフタイム省略規則の適用（基本設計書 5.3）
+
+use crate::ctx::*;
+use crate::resolve::Ns;
+use crate::ty::*;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tsr_diag::{Diagnostic, Span};
+use tsr_syntax::ast;
+
+/// 型を書ける位置の名前解決の文脈
+#[derive(Clone)]
+pub struct TyScope {
+    pub module: DefId,
+    /// 名前 → ジェネリクス引数
+    pub params: Vec<(String, GenericArg)>,
+    pub self_ty: Option<Ty>,
+    /// トレイト定義の内側なら、そのトレイト（Self.Item の解決用）
+    pub in_trait: Option<DefId>,
+    /// impl の内側なら impl（Self.Item の解決用）
+    pub in_impl: Option<DefId>,
+    /// 関数のジェネリクス（T.Item の境界探索用）
+    pub owner: Option<DefId>,
+}
+
+/// 省略された要素の扱い
+pub enum Holes<'a> {
+    /// シグネチャ：エラーにする
+    Forbid,
+    /// 本体：新しい推論変数を作る
+    Infer(&'a mut dyn FnMut() -> Ty),
+}
+
+pub enum Elided<'a> {
+    Erased,
+    Forbid,
+    Synth(&'a mut dyn FnMut(Span) -> Region),
+}
+
+impl Tcx {
+    pub fn scope_for(&self, d: DefId) -> TyScope {
+        let def = self.def(d);
+        let mut params = vec![];
+        for p in self.all_generic_params(d) {
+            let arg = match &p.kind {
+                GenericParamKind::Type => GenericArg::Ty(Ty::new(TyKind::Param(p.index, p.name.as_str().into()))),
+                GenericParamKind::Lifetime => GenericArg::Region(Region::Early(p.index)),
+                GenericParamKind::Const(_) => GenericArg::Const(Const::Param(p.index, p.name.as_str().into())),
+            };
+            params.push((p.name.clone(), arg));
+        }
+        let (mut in_trait, mut in_impl, mut self_ty) = (None, None, None);
+        let container = match def.kind {
+            DefKind::Trait | DefKind::Impl => Some(d),
+            DefKind::AssocFn | DefKind::AssocTy | DefKind::Const => def.parent,
+            _ => None,
+        };
+        if let Some(c) = container {
+            match self.def(c).kind {
+                DefKind::Trait => {
+                    in_trait = Some(c);
+                    self_ty = Some(Ty::new(TyKind::Param(0, "Self".into())));
+                }
+                DefKind::Impl => {
+                    in_impl = Some(c);
+                    let st = &self.impls[&c].self_ty;
+                    if !st.is_error() {
+                        self_ty = Some(st.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(def.kind, DefKind::Struct | DefKind::Enum) {
+            self_ty = Some(Ty::new(TyKind::Adt(d, self.identity_substs(d))));
+        }
+        TyScope { module: def.module, params, self_ty, in_trait, in_impl, owner: Some(d) }
+    }
+
+    fn scope_param(&self, scope: &TyScope, name: &str) -> Option<GenericArg> {
+        scope.params.iter().rev().find(|(n, _)| n == name).map(|(_, a)| a.clone())
+    }
+
+    pub fn lower_region(&self, scope: &TyScope, lt: &Option<ast::Ident>, span: Span, elided: &mut Elided) -> Region {
+        match lt {
+            Some(id) if id.name == "static" => Region::Static,
+            Some(id) if id.name == "_" => self.elided_region(span, elided),
+            Some(id) => match self.scope_param(scope, &id.name) {
+                Some(GenericArg::Region(r)) => r,
+                _ => {
+                    self.emit(Diagnostic::error("E3009", "borrowck-undeclared-lifetime").arg("name", &id.name).span(id.span));
+                    Region::Erased
+                }
+            },
+            None => self.elided_region(span, elided),
+        }
+    }
+
+    fn elided_region(&self, span: Span, elided: &mut Elided) -> Region {
+        match elided {
+            Elided::Erased => Region::Erased,
+            Elided::Synth(f) => f(span),
+            Elided::Forbid => {
+                self.emit(
+                    Diagnostic::error("E3008", "borrowck-missing-lifetime-struct")
+                        .span(span)
+                        .fix(span, "&'a ", "borrowck-missing-lifetime-struct.fix"),
+                );
+                Region::Erased
+            }
+        }
+    }
+
+    pub fn lower_ty(&self, scope: &TyScope, t: &ast::Type, elided: &mut Elided, holes: &mut Holes) -> Ty {
+        use ast::TypeKind as T;
+        match &t.kind {
+            T::Ref { lifetime, mutable, inner } => {
+                let r = self.lower_region(scope, lifetime, t.span, elided);
+                let inner = self.lower_ty(scope, inner, elided, holes);
+                Ty::new(TyKind::Ref(r, if *mutable { Mutbl::Mut } else { Mutbl::Not }, inner))
+            }
+            T::Ptr { mutable, inner } => {
+                Ty::new(TyKind::Ptr(if *mutable { Mutbl::Mut } else { Mutbl::Not }, self.lower_ty(scope, inner, elided, holes)))
+            }
+            T::Array { len, elem } => {
+                let e = self.lower_ty(scope, elem, elided, holes);
+                let c = self.lower_const_expr(scope, len);
+                Ty::new(TyKind::Array(e, c))
+            }
+            T::Slice(e) => Ty::new(TyKind::Slice(self.lower_ty(scope, e, elided, holes))),
+            T::Tuple(v) => Ty::new(TyKind::Tuple(v.iter().map(|x| self.lower_ty(scope, x, elided, holes)).collect())),
+            T::Never => Ty::never(),
+            T::Fn { params, ret } => {
+                // 関数ポインタ型の中の参照は 'static 以外を許さない（v0.1）
+                let mut er = Elided::Erased;
+                let inputs = params.iter().map(|p| self.lower_ty(scope, p, &mut er, holes)).collect();
+                let output = ret.as_ref().map(|r| self.lower_ty(scope, r, &mut er, holes)).unwrap_or_else(Ty::unit);
+                Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })))
+            }
+            T::Infer => match holes {
+                Holes::Infer(f) => f(),
+                Holes::Forbid => {
+                    self.emit(Diagnostic::error("E2002", "typeck-hole-in-signature").span(t.span));
+                    Ty::error()
+                }
+            },
+            T::Dyn(bounds) => {
+                let Some(b) = bounds.first() else { return Ty::error() };
+                match self.lower_trait_path(scope, b, Ty::error(), elided, holes) {
+                    Some(tr) => Ty::new(TyKind::Dyn(tr.def, tr.substs)),
+                    None => Ty::error(),
+                }
+            }
+            T::Path(p) => self.lower_path_ty(scope, p, elided, holes, t.span),
+        }
+    }
+
+    pub fn lower_const_expr(&self, scope: &TyScope, e: &ast::Expr) -> Const {
+        match self.fold_const_usize(scope, e, 0) {
+            Some(v) => Const::Val(v),
+            None => {
+                if let ast::ExprKind::Name(id) = &e.kind {
+                    if let Some(GenericArg::Const(c)) = self.scope_param(scope, &id.name) {
+                        return c;
+                    }
+                }
+                self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));
+                Const::Error
+            }
+        }
+    }
+
+    /// 配列長などの単純な定数式の畳み込み（整数リテラル・const・四則演算）
+    pub fn fold_const_usize(&self, scope: &TyScope, e: &ast::Expr, depth: u32) -> Option<u64> {
+        if depth > 32 {
+            return None;
+        }
+        match &e.kind {
+            ast::ExprKind::Lit(ast::Lit::Int(v, _)) => u64::try_from(*v).ok(),
+            ast::ExprKind::Binary(op, a, b) => {
+                let a = self.fold_const_usize(scope, a, depth + 1)?;
+                let b = self.fold_const_usize(scope, b, depth + 1)?;
+                match op {
+                    ast::BinOp::Add => a.checked_add(b),
+                    ast::BinOp::Sub => a.checked_sub(b),
+                    ast::BinOp::Mul => a.checked_mul(b),
+                    ast::BinOp::Div => a.checked_div(b),
+                    ast::BinOp::Rem => a.checked_rem(b),
+                    ast::BinOp::Shl => a.checked_shl(b as u32),
+                    _ => None,
+                }
+            }
+            ast::ExprKind::Name(id) => match self.lookup_scope(scope.module, &id.name, Ns::Value) {
+                Some(Res::Def(d)) if self.def(d).kind == DefKind::Const => {
+                    if let DefAst::Const(c) = &self.def(d).ast {
+                        let s = self.scope_for(d);
+                        return self.fold_const_usize(&s, &c.value, depth + 1);
+                    }
+                    None
+                }
+                _ => None,
+            },
+            ast::ExprKind::Block(b) if b.stmts.is_empty() => self.fold_const_usize(scope, b.tail.as_ref()?, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn lower_generic_args(
+        &self,
+        scope: &TyScope,
+        def: DefId,
+        args: Option<&Vec<ast::GenericArg>>,
+        span: Span,
+        elided: &mut Elided,
+        holes: &mut Holes,
+        parent_substs: &[GenericArg],
+    ) -> Substs {
+        let mut g = self.generics_of(def).clone();
+        let mut out: Vec<GenericArg> = parent_substs.to_vec();
+        // トレイトの Self は呼出し側が与える
+        if g.has_self {
+            g.params.retain(|p| p.index != 0);
+        }
+        let empty = vec![];
+        let args = args.unwrap_or(&empty);
+        let n_lt = g.params.iter().filter(|p| p.kind == GenericParamKind::Lifetime && !p.synthetic).count();
+        let given_lt = args.iter().filter(|a| matches!(a, ast::GenericArg::Lifetime(_))).count();
+        let mut lts = args.iter().filter_map(|a| if let ast::GenericArg::Lifetime(l) = a { Some(l) } else { None });
+        let mut others = args.iter().filter(|a| !matches!(a, ast::GenericArg::Lifetime(_)));
+        let n_other = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime).count();
+        let given_other = args.len() - given_lt;
+        if (given_other != n_other && given_other != 0) || (given_lt != 0 && given_lt != n_lt) {
+            self.emit(
+                Diagnostic::error("E2010", "typeck-wrong-generic-count")
+                    .arg("name", self.def_name(def))
+                    .arg("expected", n_other)
+                    .arg("found", given_other)
+                    .span(span),
+            );
+        }
+        for p in &g.params {
+            match &p.kind {
+                GenericParamKind::Lifetime => {
+                    let lt = lts.next().cloned();
+                    out.push(GenericArg::Region(self.lower_region(scope, &lt, span, elided)));
+                }
+                GenericParamKind::Type => {
+                    let t = match others.next() {
+                        Some(ast::GenericArg::Type(t)) => self.lower_ty(scope, t, elided, holes),
+                        Some(ast::GenericArg::Const(e)) => {
+                            self.emit(Diagnostic::error("E2011", "typeck-expected-type-arg").span(e.span));
+                            Ty::error()
+                        }
+                        _ => match holes {
+                            Holes::Infer(f) => f(),
+                            Holes::Forbid => {
+                                if given_other == 0 && n_other > 0 {
+                                    self.emit(
+                                        Diagnostic::error("E2010", "typeck-wrong-generic-count")
+                                            .arg("name", self.def_name(def))
+                                            .arg("expected", n_other)
+                                            .arg("found", 0)
+                                            .span(span),
+                                    );
+                                }
+                                Ty::error()
+                            }
+                        },
+                    };
+                    out.push(GenericArg::Ty(t));
+                }
+                GenericParamKind::Const(_) => {
+                    let c = match others.next() {
+                        Some(ast::GenericArg::Const(e)) => self.lower_const_expr(scope, e),
+                        Some(ast::GenericArg::Type(t)) => {
+                            // 名前だけの型は const 引数の名前かもしれない
+                            if let ast::TypeKind::Path(p) = &t.kind {
+                                if p.segments.len() == 1 {
+                                    let e = ast::Expr {
+                                        kind: ast::ExprKind::Name(p.segments[0].ident.clone()),
+                                        span: t.span,
+                                    };
+                                    self.lower_const_expr(scope, &e)
+                                } else {
+                                    Const::Error
+                                }
+                            } else {
+                                Const::Error
+                            }
+                        }
+                        _ => Const::Error,
+                    };
+                    out.push(GenericArg::Const(c));
+                }
+            }
+        }
+        out.into()
+    }
+
+    fn lower_path_ty(&self, scope: &TyScope, p: &ast::Path, elided: &mut Elided, holes: &mut Holes, span: Span) -> Ty {
+        let segs = &p.segments;
+        let first = &segs[0];
+        // Self / 型引数 から始まる関連型パス：Self.Item / T.Item
+        let base: Option<Ty> = if first.ident.name == "Self" {
+            match &scope.self_ty {
+                Some(t) => Some(t.clone()),
+                None => {
+                    self.emit(Diagnostic::error("E1006", "resolve-self-outside-impl").span(first.ident.span));
+                    return Ty::error();
+                }
+            }
+        } else if let Some(GenericArg::Ty(t)) = self.scope_param(scope, &first.ident.name) {
+            Some(t)
+        } else {
+            None
+        };
+        if let Some(b) = base {
+            if segs.len() == 1 {
+                return b;
+            }
+            if segs.len() == 2 {
+                return self.lower_assoc_projection(scope, b, &segs[1].ident);
+            }
+            self.emit(Diagnostic::error("E1004", "resolve-bad-path").span(span));
+            return Ty::error();
+        }
+        // 通常のパス
+        let mut res = match self.lookup_scope(scope.module, &first.ident.name, Ns::Type) {
+            Some(r) => r,
+            None => {
+                let mut d = Diagnostic::error("E1007", "resolve-unknown-type")
+                    .arg("name", &first.ident.name)
+                    .span(first.ident.span)
+                    .primary_label("resolve-unknown-type.label");
+                if let Some(h) = self.suggest_name(scope.module, &first.ident.name) {
+                    d = d.arg("suggestion", &h).fix(first.ident.span, &h, "resolve-did-you-mean");
+                }
+                self.emit(d);
+                return Ty::error();
+            }
+        };
+        let mut i = 1;
+        while i < segs.len() {
+            match self.lookup_member(res, &segs[i].ident.name, Ns::Type, scope.module) {
+                Some(r) => res = r,
+                None => {
+                    // 型のあとに .Name が続く：関連型
+                    if let Res::Def(d) = res {
+                        if matches!(self.def(d).kind, DefKind::Struct | DefKind::Enum | DefKind::TypeAlias) {
+                            let base =
+                                self.lower_res_ty(scope, res, segs[i - 1].args.as_ref(), elided, holes, segs[i - 1].ident.span);
+                            if i == segs.len() - 1 {
+                                return self.lower_assoc_projection(scope, base, &segs[i].ident);
+                            }
+                        }
+                    }
+                    self.emit(
+                        Diagnostic::error("E1007", "resolve-unknown-type")
+                            .arg("name", &segs[i].ident.name)
+                            .span(segs[i].ident.span)
+                            .primary_label("resolve-unknown-type.label"),
+                    );
+                    return Ty::error();
+                }
+            }
+            if i < segs.len() - 1 && segs[i].args.is_some() {
+                self.emit(Diagnostic::error("E1004", "resolve-bad-path").span(span));
+            }
+            i += 1;
+        }
+        self.lower_res_ty(scope, res, segs.last().unwrap().args.as_ref(), elided, holes, span)
+    }
+
+    fn lower_res_ty(
+        &self,
+        scope: &TyScope,
+        res: Res,
+        args: Option<&Vec<ast::GenericArg>>,
+        elided: &mut Elided,
+        holes: &mut Holes,
+        span: Span,
+    ) -> Ty {
+        match res {
+            Res::Prim(p) => {
+                if args.is_some() {
+                    self.emit(Diagnostic::error("E2010", "typeck-no-generics").arg("name", format!("{:?}", p.to_ty())).span(span));
+                }
+                p.to_ty()
+            }
+            Res::Def(d) => match self.def(d).kind {
+                DefKind::Struct | DefKind::Enum => {
+                    let s = self.lower_generic_args(scope, d, args, span, elided, holes, &[]);
+                    Ty::new(TyKind::Adt(d, s))
+                }
+                DefKind::TypeAlias => {
+                    let s = self.lower_generic_args(scope, d, args, span, elided, holes, &[]);
+                    let DefAst::TypeAlias(a) = &self.def(d).ast else { return Ty::error() };
+                    let Some(at) = &a.ty else { return Ty::error() };
+                    let inner_scope = self.scope_for(d);
+                    let t = self.lower_ty(&inner_scope, at, &mut Elided::Erased, &mut Holes::Forbid);
+                    subst(&t, &s)
+                }
+                DefKind::Trait => {
+                    self.emit(
+                        Diagnostic::error("E2012", "typeck-trait-as-type")
+                            .arg("name", &self.def(d).name)
+                            .span(span)
+                            .fix(span, format!("dyn {}", self.def(d).name), "typeck-trait-as-type.fix"),
+                    );
+                    Ty::error()
+                }
+                _ => {
+                    self.emit(
+                        Diagnostic::error("E1008", "resolve-not-a-type").arg("name", &self.def(d).name).span(span),
+                    );
+                    Ty::error()
+                }
+            },
+            Res::Err => Ty::error(),
+        }
+    }
+
+    /// base.Name の関連型を解決する
+    pub fn lower_assoc_projection(&self, scope: &TyScope, base: Ty, name: &ast::Ident) -> Ty {
+        // impl の中の Self.Name
+        if let Some(imp) = scope.in_impl {
+            if Some(&base) == scope.self_ty.as_ref() {
+                if let Some(d) = self.impls[&imp].items.get(&name.name) {
+                    if self.def(*d).kind == DefKind::AssocTy {
+                        if let DefAst::TypeAlias(a) = &self.def(*d).ast {
+                            if let Some(t) = &a.ty {
+                                return self.lower_ty(scope, t, &mut Elided::Erased, &mut Holes::Forbid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 境界から探す：トレイト内の Self、または T: Trait
+        let mut traits: Vec<TraitRef> = vec![];
+        if let Some(tr) = scope.in_trait {
+            if matches!(base.kind(), TyKind::Param(0, _)) {
+                traits.push(TraitRef { def: tr, substs: self.identity_substs(tr) });
+            }
+        }
+        if let Some(owner) = scope.owner {
+            for p in self.all_predicates(owner) {
+                if let Predicate::Trait(tr) = p {
+                    if tr.self_ty() == base {
+                        traits.push(tr);
+                    }
+                }
+            }
+        }
+        // 上位トレイトも含めて探す
+        let mut i = 0;
+        while i < traits.len() {
+            let tr = traits[i].clone();
+            if let Some(td) = self.traits.get(&tr.def) {
+                if let Some((_, ad)) = td.assoc_tys.iter().find(|(n, _)| *n == name.name) {
+                    return Ty::new(TyKind::Projection(tr.def, tr.substs.clone(), *ad));
+                }
+                for sup in &td.supertraits {
+                    traits.push(TraitRef { def: sup.def, substs: subst_substs(&sup.substs, &tr.substs) });
+                }
+            }
+            i += 1;
+            if i > 64 {
+                break;
+            }
+        }
+        // 具体型の関連型：既知の impl から探す
+        if !base.has_params() {
+            for imps in self.trait_impls.values() {
+                for imp in imps {
+                    let id = &self.impls[imp];
+                    if id.self_ty == base {
+                        if let Some(t) = id.assoc_tys.get(&name.name) {
+                            return t.clone();
+                        }
+                    }
+                }
+            }
+        }
+        self.emit(
+            Diagnostic::error("E2013", "typeck-unknown-assoc-type")
+                .arg("name", &name.name)
+                .arg("ty", self.ty_str(&base))
+                .span(name.span),
+        );
+        Ty::error()
+    }
+
+    pub fn lower_trait_path(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided, holes: &mut Holes) -> Option<TraitRef> {
+        let mut res = self.lookup_scope(scope.module, &p.segments[0].ident.name, Ns::Type);
+        for s in &p.segments[1..] {
+            res = res.and_then(|r| self.lookup_member(r, &s.ident.name, Ns::Type, scope.module));
+        }
+        match res {
+            Some(Res::Def(d)) if self.def(d).kind == DefKind::Trait => {
+                let s = self.lower_generic_args(
+                    scope,
+                    d,
+                    p.segments.last().unwrap().args.as_ref(),
+                    p.span,
+                    elided,
+                    holes,
+                    &[GenericArg::Ty(self_ty)],
+                );
+                Some(TraitRef { def: d, substs: s })
+            }
+            Some(_) => {
+                self.emit(
+                    Diagnostic::error("E2014", "typeck-not-a-trait")
+                        .arg("name", p.segments.last().unwrap().ident.name.clone())
+                        .span(p.span),
+                );
+                None
+            }
+            None => {
+                let name = p.segments.last().unwrap().ident.name.clone();
+                let mut d = Diagnostic::error("E1009", "resolve-unknown-trait").arg("name", &name).span(p.span);
+                if let Some(h) = self.suggest_name(scope.module, &name) {
+                    d = d.arg("suggestion", &h).fix(p.span, &h, "resolve-did-you-mean");
+                }
+                self.emit(d);
+                None
+            }
+        }
+    }
+
+    // ================= collection passes =================
+
+    pub fn collect_signatures(&mut self) {
+        let n = self.defs.len();
+        // 1. ジェネリクス（述語なし）
+        for i in 0..n {
+            let d = DefId(i as u32);
+            let g = self.compute_generics(d);
+            if let Some(g) = g {
+                self.generics.insert(d, g);
+            }
+        }
+        // 2. impl ヘッダ（Self 型とトレイト）
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if self.def(d).kind != DefKind::Impl {
+                continue;
+            }
+            let DefAst::Impl(ast) = self.def(d).ast.clone() else { continue };
+            let scope = self.scope_for(d);
+            let self_ty = self.lower_ty(&scope, &ast.self_ty, &mut Elided::Forbid, &mut Holes::Forbid);
+            let trait_ref = ast.trait_.as_ref().and_then(|tp| {
+                self.lower_trait_path(&scope, tp, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid)
+            });
+            let imp = self.impls.get_mut(&d).unwrap();
+            imp.self_ty = self_ty;
+            imp.trait_ref = trait_ref;
+        }
+        // 2.5 述語（境界）
+        for i in 0..n {
+            let d = DefId(i as u32);
+            let preds = self.compute_predicates(d);
+            if !preds.is_empty() {
+                self.predicates.insert(d, preds);
+            }
+        }
+        // 3. impl の関連型
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if self.def(d).kind != DefKind::Impl {
+                continue;
+            }
+            let items = self.impls[&d].items.clone();
+            let scope = self.scope_for(d);
+            let mut assoc = HashMap::new();
+            for (name, it) in items {
+                if self.def(it).kind == DefKind::AssocTy {
+                    if let DefAst::TypeAlias(a) = &self.def(it).ast {
+                        if let Some(t) = &a.ty {
+                            assoc.insert(name, self.lower_ty(&scope, t, &mut Elided::Forbid, &mut Holes::Forbid));
+                        }
+                    }
+                }
+            }
+            self.impls.get_mut(&d).unwrap().assoc_tys = assoc;
+        }
+        // 4. impl の索引
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if self.def(d).kind != DefKind::Impl {
+                continue;
+            }
+            let imp = &self.impls[&d];
+            match &imp.trait_ref {
+                Some(tr) => self.trait_impls.entry(tr.def).or_default().push(d),
+                None => {
+                    if imp.self_ty.is_error() {
+                        continue;
+                    }
+                    match simplify_ty(&imp.self_ty) {
+                        Some(s) => {
+                            // 固有 impl は型を定義したパッケージでのみ可能
+                            if let SimpleTy::Adt(a) = s {
+                                if self.def(a).package != self.def(d).package {
+                                    self.emit(
+                                        Diagnostic::error("E2031", "typeck-inherent-impl-foreign")
+                                            .arg("ty", self.ty_str(&imp.self_ty))
+                                            .span(imp.span),
+                                    );
+                                }
+                            } else if !self.packages[self.def(d).package as usize].is_std {
+                                self.emit(
+                                    Diagnostic::error("E2031", "typeck-inherent-impl-foreign")
+                                        .arg("ty", self.ty_str(&imp.self_ty))
+                                        .span(imp.span),
+                                );
+                            }
+                            self.inherent_impls.entry(s).or_default().push(d)
+                        }
+                        None => self.emit(Diagnostic::error("E2031", "typeck-inherent-impl-foreign").arg("ty", self.ty_str(&imp.self_ty)).span(imp.span)),
+                    }
+                }
+            }
+        }
+        // 5. 構造体・列挙型・関数・定数・トレイト
+        for i in 0..n {
+            let d = DefId(i as u32);
+            match self.def(d).kind {
+                DefKind::Struct | DefKind::Enum => {
+                    let a = self.compute_adt(d);
+                    self.adts.insert(d, Rc::new(a));
+                }
+                DefKind::Fn | DefKind::AssocFn => self.compute_fn_sig(d),
+                DefKind::Const => {
+                    if let DefAst::Const(c) = self.def(d).ast.clone() {
+                        if let Some(t) = &c.ty {
+                            let scope = self.scope_for(d);
+                            let ty = self.lower_ty(&scope, t, &mut Elided::Erased, &mut Holes::Forbid);
+                            let ty = match ty.kind() {
+                                TyKind::Ref(Region::Erased, m, i) => Ty::mk_ref(Region::Static, *m, i.clone()),
+                                _ => ty,
+                            };
+                            self.const_tys.insert(d, ty);
+                        }
+                    }
+                }
+                DefKind::Trait => {
+                    let DefAst::Trait(t) = self.def(d).ast.clone() else { continue };
+                    let scope = self.scope_for(d);
+                    let self_ty = Ty::new(TyKind::Param(0, "Self".into()));
+                    let sups: Vec<TraitRef> = t
+                        .supertraits
+                        .iter()
+                        .filter_map(|p| self.lower_trait_path(&scope, p, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid))
+                        .collect();
+                    self.traits.get_mut(&d).unwrap().supertraits = sups;
+                }
+                _ => {}
+            }
+        }
+        // 7. 検査
+        self.check_impls();
+        for (k, v) in self.lang.clone() {
+            if k == "main" {
+                let _ = v;
+            }
+        }
+    }
+
+    fn generics_ast(&self, d: DefId) -> Option<ast::Generics> {
+        Some(match &self.def(d).ast {
+            DefAst::Fn(f) => f.generics.clone(),
+            DefAst::Struct(s) => s.generics.clone(),
+            DefAst::Enum(e) => e.generics.clone(),
+            DefAst::Trait(t) => t.generics.clone(),
+            DefAst::Impl(i) => i.generics.clone(),
+            DefAst::TypeAlias(a) => a.generics.clone(),
+            _ => return None,
+        })
+    }
+
+    fn compute_generics(&self, d: DefId) -> Option<Generics> {
+        let def = self.def(d);
+        let parent = match def.kind {
+            DefKind::AssocFn | DefKind::AssocTy | DefKind::Variant | DefKind::Const => def.parent,
+            _ => None,
+        };
+        let parent_count = parent.map(|p| self.generics_count_raw(p)).unwrap_or(0);
+        let mut g = Generics { parent, parent_count, params: vec![], has_self: false };
+        let mut idx = parent_count as u32;
+        if def.kind == DefKind::Trait {
+            g.has_self = true;
+            g.params.push(GenericParamDef {
+                name: "Self".into(),
+                index: 0,
+                kind: GenericParamKind::Type,
+                span: def.span,
+                synthetic: false,
+                infer_from_body: false,
+            });
+            idx += 1;
+        }
+        if def.kind == DefKind::Variant {
+            return Some(g);
+        }
+        let Some(ga) = self.generics_ast(d) else {
+            return if parent.is_some() { Some(g) } else { None };
+        };
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        for p in &ga.params {
+            if let Some(prev) = seen.insert(p.name.name.clone(), p.name.span) {
+                self.emit(
+                    Diagnostic::error("E1002", "resolve-duplicate").arg("name", &p.name.name).span(p.name.span).label(prev, "resolve-duplicate.previous"),
+                );
+            }
+            let kind = match &p.kind {
+                ast::GenericParamKind::Lifetime => GenericParamKind::Lifetime,
+                ast::GenericParamKind::Type { .. } => GenericParamKind::Type,
+                ast::GenericParamKind::Const { ty } => {
+                    let scope = TyScope { module: def.module, params: vec![], self_ty: None, in_trait: None, in_impl: None, owner: None };
+                    GenericParamKind::Const(self.lower_ty(&scope, ty, &mut Elided::Forbid, &mut Holes::Forbid))
+                }
+            };
+            g.params.push(GenericParamDef {
+                name: p.name.name.clone(),
+                index: idx,
+                kind,
+                span: p.name.span,
+                synthetic: false,
+                infer_from_body: false,
+            });
+            idx += 1;
+        }
+        Some(g)
+    }
+
+    fn generics_count_raw(&self, d: DefId) -> usize {
+        // 親のジェネリクス数（この時点では generics 表が埋まりかけのため AST から数える）
+        if let Some(g) = self.generics.get(&d) {
+            return g.count();
+        }
+        let def = self.def(d);
+        let own = self.generics_ast(d).map(|g| g.params.len()).unwrap_or(0);
+        own + if def.kind == DefKind::Trait { 1 } else { 0 }
+    }
+
+    fn compute_adt(&mut self, d: DefId) -> AdtDef {
+        let scope = self.scope_for(d);
+        let def = self.def(d).clone();
+        let repr_c = def
+            .attr("repr")
+            .map(|a| a.args.iter().any(|x| matches!(x, ast::AttrArg::Ident(i) if i.name == "C")))
+            .unwrap_or(false);
+        let lower_fields = |tcx: &Tcx, data: &ast::VariantData, force_pub: bool| -> (Vec<FieldDef>, CtorKind) {
+            let (fs, ck) = match data {
+                ast::VariantData::Unit => (vec![], CtorKind::Unit),
+                ast::VariantData::Tuple(f) => (f.clone(), CtorKind::Tuple),
+                ast::VariantData::Named(f) => (f.clone(), CtorKind::Named),
+            };
+            let mut seen = HashMap::new();
+            let fields = fs
+                .iter()
+                .map(|f| {
+                    if let Some(prev) = seen.insert(f.name.name.clone(), f.name.span) {
+                        tcx.emit(
+                            Diagnostic::error("E1002", "resolve-duplicate")
+                                .arg("name", &f.name.name)
+                                .span(f.name.span)
+                                .label(prev, "resolve-duplicate.previous"),
+                        );
+                    }
+                    FieldDef {
+                        name: f.name.name.clone(),
+                        ty: tcx.lower_ty(&scope, &f.ty, &mut Elided::Forbid, &mut Holes::Forbid),
+                        is_pub: f.is_pub || force_pub,
+                        span: f.name.span,
+                    }
+                })
+                .collect();
+            (fields, ck)
+        };
+        match &def.ast {
+            DefAst::Struct(s) => {
+                let (fields, ctor) = lower_fields(self, &s.data, false);
+                AdtDef { def: d, is_enum: false, variants: vec![VariantDef { def: d, name: def.name.clone(), fields, ctor }], repr_c }
+            }
+            DefAst::Enum(e) => {
+                let mut variants = vec![];
+                for v in &e.variants {
+                    let vd = self.enum_ns[&d][&v.name.name];
+                    let (fields, ctor) = lower_fields(self, &v.data, true);
+                    variants.push(VariantDef { def: vd, name: v.name.name.clone(), fields, ctor });
+                }
+                AdtDef { def: d, is_enum: true, variants, repr_c }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn compute_fn_sig(&mut self, d: DefId) {
+        let DefAst::Fn(f) = self.def(d).ast.clone() else { return };
+        let def = self.def(d).clone();
+        let mut synth: Vec<GenericParamDef> = vec![];
+        let base_idx = self.generics.get(&d).map(|g| g.count()).unwrap_or(0) as u32;
+        let scope = self.scope_for(d);
+        let is_intrinsic = def.has_attr("intrinsic");
+        let mut input_regions: Vec<Region> = vec![];
+        let mut self_region: Option<Region> = None;
+        let mut inputs = vec![];
+        let mut self_kind = None;
+        {
+            let mut mk = |span: Span| -> Region {
+                let i = base_idx + synth.len() as u32;
+                synth.push(GenericParamDef {
+                    name: format!("'_{}", synth.len()),
+                    index: i,
+                    kind: GenericParamKind::Lifetime,
+                    span,
+                    synthetic: true,
+                    infer_from_body: false,
+                });
+                Region::Early(i)
+            };
+            if let Some(sp) = &f.self_param {
+                let st = scope.self_ty.clone().unwrap_or_else(|| {
+                    self.emit(Diagnostic::error("E1006", "resolve-self-outside-impl").span(sp.span));
+                    Ty::error()
+                });
+                let t = match sp.kind {
+                    ast::SelfKind::Value { .. } => {
+                        self_kind = Some(SelfKind::Value);
+                        st
+                    }
+                    ast::SelfKind::Ref | ast::SelfKind::RefMut => {
+                        let mut el = Elided::Synth(&mut mk);
+                        let r = self.lower_region(&scope, &sp.lifetime, sp.span, &mut el);
+                        self_region = Some(r);
+                        let m = if sp.kind == ast::SelfKind::Ref { Mutbl::Not } else { Mutbl::Mut };
+                        self_kind = Some(if m == Mutbl::Mut { SelfKind::RefMut } else { SelfKind::Ref });
+                        Ty::mk_ref(r, m, st)
+                    }
+                };
+                inputs.push(t);
+            }
+            for p in &f.params {
+                let mut el = Elided::Synth(&mut mk);
+                let t = self.lower_ty(&scope, &p.ty, &mut el, &mut Holes::Forbid);
+                inputs.push(t);
+            }
+        }
+        for t in &inputs {
+            collect_regions(t, &mut input_regions);
+        }
+        input_regions.dedup();
+        let distinct: Vec<Region> = {
+            let mut v: Vec<Region> = vec![];
+            for r in &input_regions {
+                if !v.contains(r) && *r != Region::Static {
+                    v.push(*r);
+                }
+            }
+            v
+        };
+        // 戻り値の省略規則
+        let is_private_fn = !def.is_pub
+            && match def.parent {
+                Some(p) => self.def(p).kind == DefKind::Impl && self.impls[&p].trait_ref.is_none(),
+                None => true,
+            };
+        let mut output_err: Option<Span> = None;
+        let mut infer_param: Option<u32> = None;
+        let output = match &f.ret {
+            None => Ty::unit(),
+            Some(rt) => {
+                let mut out_mk = |span: Span| -> Region {
+                    if let Some(r) = self_region {
+                        return r;
+                    }
+                    if distinct.len() == 1 {
+                        return distinct[0];
+                    }
+                    if is_private_fn && !distinct.is_empty() {
+                        let i = match infer_param {
+                            Some(i) => i,
+                            None => {
+                                let i = base_idx + synth.len() as u32;
+                                synth.push(GenericParamDef {
+                                    name: "'_ret".into(),
+                                    index: i,
+                                    kind: GenericParamKind::Lifetime,
+                                    span,
+                                    synthetic: true,
+                                    infer_from_body: true,
+                                });
+                                infer_param = Some(i);
+                                i
+                            }
+                        };
+                        return Region::Early(i);
+                    }
+                    output_err.get_or_insert(span);
+                    Region::Erased
+                };
+                let mut el = Elided::Synth(&mut out_mk);
+                self.lower_ty(&scope, rt, &mut el, &mut Holes::Forbid)
+            }
+        };
+        if let Some(span) = output_err {
+            let msg = if distinct.is_empty() { "borrowck-missing-lifetime-ret-none" } else { "borrowck-missing-lifetime-ret" };
+            let fix = if distinct.is_empty() { "&'static " } else { "&'a " };
+            self.emit(
+                Diagnostic::error("E3007", msg)
+                    .arg("name", &def.name)
+                    .span(span)
+                    .fix(span, fix, "borrowck-missing-lifetime-ret.fix"),
+            );
+        }
+        if !synth.is_empty() {
+            let g = self.generics.entry(d).or_default();
+            g.params.extend(synth);
+        }
+        let must_use = def.has_attr("must_use");
+        let sig = FnSig {
+            inputs,
+            output,
+            is_unsafe: f.is_unsafe,
+            abi_c: f.abi.is_some(),
+            variadic: f.variadic,
+            self_kind,
+            has_body: f.body.is_some(),
+            is_intrinsic,
+            must_use,
+        };
+        if f.body.is_none() && f.abi.is_none() && !is_intrinsic && def.kind == DefKind::Fn {
+            self.emit(Diagnostic::error("E2015", "typeck-fn-without-body").span(f.name.span));
+        }
+        self.fn_sigs.insert(d, sig);
+    }
+
+    fn compute_predicates(&self, d: DefId) -> Vec<Predicate> {
+        let def = self.def(d);
+        let mut out = vec![];
+        if def.kind == DefKind::Trait {
+            out.push(Predicate::Trait(TraitRef { def: d, substs: self.identity_substs(d) }));
+        }
+        let Some(ga) = self.generics_ast(d) else { return out };
+        let scope = self.scope_for(d);
+        for p in &ga.params {
+            if let ast::GenericParamKind::Type { bounds } = &p.kind {
+                let Some(GenericArg::Ty(pt)) = self.scope_param(&scope, &p.name.name) else { continue };
+                for b in bounds {
+                    if let Some(tr) =
+                        self.lower_trait_path(&scope, b, pt.clone(), &mut Elided::Erased, &mut Holes::Forbid)
+                    {
+                        out.push(Predicate::Trait(tr));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// トレイト実装の検査：必須メソッドの有無、シグネチャの一致、孤児規則
+    fn check_impls(&self) {
+        for (tr, imps) in &self.trait_impls {
+            let td = &self.traits[tr];
+            for imp in imps {
+                let id = &self.impls[imp];
+                let trait_ref = id.trait_ref.as_ref().unwrap();
+                // 孤児規則：トレイトか型の少なくとも一方が同じパッケージ
+                let pkg = self.def(*imp).package;
+                let trait_local = self.def(*tr).package == pkg;
+                let ty_local = match id.self_ty.kind() {
+                    TyKind::Adt(a, _) => self.def(*a).package == pkg,
+                    TyKind::Ref(_, _, t) => matches!(t.kind(), TyKind::Adt(a, _) if self.def(*a).package == pkg),
+                    _ => false,
+                };
+                if !trait_local && !ty_local {
+                    self.emit(
+                        Diagnostic::error("E2032", "typeck-orphan-impl")
+                            .arg("trait", self.def_name(*tr))
+                            .arg("ty", self.ty_str(&id.self_ty))
+                            .span(id.span)
+                            .note("typeck-orphan-impl.note"),
+                    );
+                }
+                for (name, m) in &td.methods {
+                    match id.items.get(name) {
+                        Some(im) => self.check_method_compat(*im, *m, trait_ref, &id.self_ty),
+                        None => {
+                            let has_default = matches!(&self.def(*m).ast, DefAst::Fn(f) if f.body.is_some());
+                            if !has_default {
+                                self.emit(
+                                    Diagnostic::error("E2033", "typeck-missing-trait-item")
+                                        .arg("name", name)
+                                        .arg("trait", self.def_name(*tr))
+                                        .span(id.span),
+                                );
+                            }
+                        }
+                    }
+                }
+                for (name, _) in &td.assoc_tys {
+                    if !id.assoc_tys.contains_key(name) {
+                        self.emit(
+                            Diagnostic::error("E2033", "typeck-missing-trait-item")
+                                .arg("name", name)
+                                .arg("trait", self.def_name(*tr))
+                                .span(id.span),
+                        );
+                    }
+                }
+                for (name, it) in &id.items {
+                    let known = td.methods.iter().any(|(n, _)| n == name) || td.assoc_tys.iter().any(|(n, _)| n == name);
+                    if !known {
+                        self.emit(
+                            Diagnostic::error("E2034", "typeck-not-member-of-trait")
+                                .arg("name", name)
+                                .arg("trait", self.def_name(*tr))
+                                .span(self.def(*it).span),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_method_compat(&self, imp_m: DefId, tr_m: DefId, trait_ref: &TraitRef, _self_ty: &Ty) {
+        let (Some(isig), Some(tsig)) = (self.fn_sigs.get(&imp_m), self.fn_sigs.get(&tr_m)) else { return };
+        if isig.inputs.len() != tsig.inputs.len() || isig.self_kind != tsig.self_kind {
+            self.emit(
+                Diagnostic::error("E2035", "typeck-impl-sig-mismatch")
+                    .arg("name", &self.def(imp_m).name)
+                    .span(self.def(imp_m).span)
+                    .label(self.def(tr_m).span, "typeck-impl-sig-mismatch.trait"),
+            );
+            return;
+        }
+        // トレイト側のシグネチャを impl の型で具体化して比較する
+        let mut substs: Vec<GenericArg> = trait_ref.substs.to_vec();
+        let ig = self.all_generic_params(imp_m);
+        let tg = self.generics_of(tr_m);
+        let imp_own: Vec<&GenericParamDef> = ig.iter().filter(|p| !p.synthetic).skip(self.generics_of(imp_m).parent_count).collect();
+        for (k, p) in tg.params.iter().enumerate() {
+            substs.push(match &p.kind {
+                GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
+                GenericParamKind::Type => match imp_own.get(k) {
+                    Some(ip) => GenericArg::Ty(Ty::new(TyKind::Param(ip.index, ip.name.as_str().into()))),
+                    None => GenericArg::Ty(Ty::error()),
+                },
+                GenericParamKind::Const(_) => GenericArg::Const(Const::Error),
+            });
+        }
+        let env = self.param_env(imp_m);
+        let mut inf = crate::typeck::infer::InferTables::default();
+        for (a, b) in isig.inputs.iter().zip(&tsig.inputs).chain(std::iter::once((&isig.output, &tsig.output))) {
+            let expected = erase_regions(&subst(b, &substs));
+            let expected = self.normalize(&mut inf, &env, &expected);
+            let got = erase_regions(a);
+            let got = self.normalize(&mut inf, &env, &got);
+            if expected != got && !expected.has_error() && !got.has_error() && !matches!(expected.kind(), TyKind::Projection(..)) {
+                self.emit(
+                    Diagnostic::error("E2035", "typeck-impl-sig-mismatch")
+                        .arg("name", &self.def(imp_m).name)
+                        .arg("expected", self.ty_str(&expected))
+                        .arg("found", self.ty_str(&got))
+                        .span(self.def(imp_m).span)
+                        .label(self.def(tr_m).span, "typeck-impl-sig-mismatch.trait"),
+                );
+                return;
+            }
+        }
+    }
+}
+
+pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
+    match t.kind() {
+        TyKind::Ref(r, _, i) => {
+            out.push(*r);
+            collect_regions(i, out);
+        }
+        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s) => {
+            for a in s.iter() {
+                match a {
+                    GenericArg::Ty(t) => collect_regions(t, out),
+                    GenericArg::Region(r) => out.push(*r),
+                    _ => {}
+                }
+            }
+        }
+        TyKind::Tuple(v) => v.iter().for_each(|t| collect_regions(t, out)),
+        TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ptr(_, t) => collect_regions(t, out),
+        _ => {}
+    }
+}

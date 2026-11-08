@@ -1,0 +1,68 @@
+//! 比較トレイト。== は Eq.eq、< などは Ord の lt/le/gt/ge になる。
+
+@lang("Eq")
+pub trait Eq {
+    fn eq(&self, other: &Self) -> bool
+    fn ne(&self, other: &Self) -> bool { !self.eq(other) }
+}
+
+@lang("Ordering")
+@derive(Debug, Clone, Copy)
+pub enum Ordering {
+    Less
+    Equal
+    Greater
+}
+
+impl Eq for Ordering {
+    fn eq(&self, other: &Ordering) -> bool {
+        match (self, other) {
+            (Ordering.Less, Ordering.Less) => true
+            (Ordering.Equal, Ordering.Equal) => true
+            (Ordering.Greater, Ordering.Greater) => true
+            _ => false
+        }
+    }
+}
+
+impl Ordering {
+    pub fn reverse(self) -> Ordering {
+        match self {
+            Ordering.Less => Ordering.Greater
+            Ordering.Equal => Ordering.Equal
+            Ordering.Greater => Ordering.Less
+        }
+    }
+    pub fn is_lt(self) -> bool { match self { Ordering.Less => true, _ => false } }
+    pub fn is_eq(self) -> bool { match self { Ordering.Equal => true, _ => false } }
+    pub fn is_gt(self) -> bool { match self { Ordering.Greater => true, _ => false } }
+}
+
+@lang("Ord")
+pub trait Ord: Eq {
+    fn cmp(&self, other: &Self) -> Ordering
+    fn lt(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Less => true, _ => false } }
+    fn le(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Greater => false, _ => true } }
+    fn gt(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Greater => true, _ => false } }
+    fn ge(&self, other: &Self) -> bool { match self.cmp(other) { Ordering.Less => false, _ => true } }
+}
+
+pub fn max[T: Ord](a: T, b: T) -> T {
+    if a.ge(&b) { a } else { b }
+}
+pub fn min[T: Ord](a: T, b: T) -> T {
+    if a.le(&b) { a } else { b }
+}
+
+impl['a, T: Eq] Eq for &'a T {
+    fn eq(&self, other: &Self) -> bool { Eq.eq(*self, *other) }
+}
+impl['a, T: Ord] Ord for &'a T {
+    fn cmp(&self, other: &Self) -> Ordering { Ord.cmp(*self, *other) }
+}
+impl Eq for () {
+    fn eq(&self, other: &()) -> bool { true }
+}
+impl[A: Eq, B: Eq] Eq for (A, B) {
+    fn eq(&self, other: &(A, B)) -> bool { self.0 == other.0 && self.1 == other.1 }
+}

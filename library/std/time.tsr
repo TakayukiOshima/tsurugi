@@ -1,0 +1,12 @@
+//! 時刻
+
+@derive(Debug, Clone, Copy, Eq)
+pub struct Instant {
+    ns: u64
+}
+
+impl Instant {
+    pub fn now() -> Instant { Instant { ns: unsafe { std.sys.tsr_clock_ns() } } }
+    pub fn elapsed_ns(&self) -> u64 { Instant.now().ns - self.ns }
+    pub fn elapsed_ms(&self) -> u64 { self.elapsed_ns() / 1000000 }
+}

@@ -1,0 +1,15 @@
+@lang("Clone")
+pub trait Clone {
+    fn clone(&self) -> Self
+}
+
+impl['a, T] Clone for &'a T {
+    fn clone(&self) -> Self { *self }
+}
+impl[T] Clone for *const T {
+    fn clone(&self) -> Self { *self }
+}
+impl[T] Clone for *mut T {
+    fn clone(&self) -> Self { *self }
+}
+impl['a, T] std.marker.Copy for &'a T {}

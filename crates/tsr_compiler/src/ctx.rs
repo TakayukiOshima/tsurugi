@@ -1,0 +1,547 @@
+//! コンパイラ全体の文脈（定義表・シグネチャ・各段階の結果）
+
+use crate::ty::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use tsr_diag::{Diagnostic, Diags, SourceMap, Span};
+use tsr_syntax::ast;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefKind {
+    Mod,
+    Struct,
+    Enum,
+    Variant,
+    Trait,
+    Impl,
+    Fn,
+    AssocFn,
+    AssocTy,
+    TypeAlias,
+    Const,
+}
+
+#[derive(Clone, Debug)]
+pub enum DefAst {
+    None,
+    Fn(Rc<ast::FnDecl>),
+    Struct(Rc<ast::StructDef>),
+    Enum(Rc<ast::EnumDef>),
+    Trait(Rc<ast::TraitDef>),
+    Impl(Rc<ast::ImplDef>),
+    TypeAlias(Rc<ast::TypeAlias>),
+    Const(Rc<ast::ConstDef>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Def {
+    pub kind: DefKind,
+    pub name: String,
+    pub span: Span,
+    /// impl・trait・enum など直接の親
+    pub parent: Option<DefId>,
+    /// 名前解決に使うモジュール
+    pub module: DefId,
+    pub is_pub: bool,
+    pub ast: DefAst,
+    pub attrs: Vec<ast::Attr>,
+    pub package: u32,
+    pub doc: String,
+}
+
+impl Def {
+    pub fn has_attr(&self, n: &str) -> bool {
+        self.attrs.iter().any(|a| a.name.name == n)
+    }
+    pub fn attr(&self, n: &str) -> Option<&ast::Attr> {
+        self.attrs.iter().find(|a| a.name.name == n)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrimTy {
+    Int(IntTy),
+    Float(FloatTy),
+    Bool,
+    Char,
+    Str,
+}
+
+impl PrimTy {
+    pub fn from_name(s: &str) -> Option<PrimTy> {
+        if let Some(i) = IntTy::from_name(s) {
+            return Some(PrimTy::Int(i));
+        }
+        Some(match s {
+            "f32" => PrimTy::Float(FloatTy::F32),
+            "f64" => PrimTy::Float(FloatTy::F64),
+            "bool" => PrimTy::Bool,
+            "char" => PrimTy::Char,
+            "str" => PrimTy::Str,
+            _ => return None,
+        })
+    }
+    pub fn to_ty(self) -> Ty {
+        Ty::new(match self {
+            PrimTy::Int(i) => TyKind::Int(i),
+            PrimTy::Float(f) => TyKind::Float(f),
+            PrimTy::Bool => TyKind::Bool,
+            PrimTy::Char => TyKind::Char,
+            PrimTy::Str => TyKind::Str,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Res {
+    Def(DefId),
+    Prim(PrimTy),
+    Err,
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub res: Res,
+    pub is_pub: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModData {
+    pub parent: Option<DefId>,
+    pub types: HashMap<String, Binding>,
+    pub values: HashMap<String, Binding>,
+    pub uses: Vec<(Rc<ast::UseDecl>, bool)>,
+    pub globs: Vec<(DefId, bool)>,
+    pub package: u32,
+    pub path: Vec<String>,
+    pub file: u32,
+    /// 利用者のモジュールが use で参照するモジュール（循環検出用）
+    pub use_deps: Vec<(DefId, Span)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub name: String,
+    pub root: DefId,
+    pub is_std: bool,
+    /// 循環インポートの検査やunsafe監査の対象か
+    pub is_user: bool,
+}
+
+// ---------------- signatures ----------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GenericParamKind {
+    Type,
+    Lifetime,
+    Const(Ty),
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericParamDef {
+    pub name: String,
+    pub index: u32,
+    pub kind: GenericParamKind,
+    pub span: Span,
+    /// 省略されたライフタイムを補った仮の引数
+    pub synthetic: bool,
+    /// 非公開関数の戻り値の領域を本体から推論する（詳細設計 7.5）
+    pub infer_from_body: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Generics {
+    pub parent: Option<DefId>,
+    pub parent_count: usize,
+    pub params: Vec<GenericParamDef>,
+    pub has_self: bool,
+}
+
+impl Generics {
+    pub fn count(&self) -> usize {
+        self.parent_count + self.params.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TraitRef {
+    pub def: DefId,
+    /// [0] は Self 型
+    pub substs: Substs,
+}
+
+impl TraitRef {
+    pub fn self_ty(&self) -> Ty {
+        self.substs[0].ty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Predicate {
+    Trait(TraitRef),
+    /// 'a: 'b
+    Outlives(Region, Region),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfKind {
+    Value,
+    Ref,
+    RefMut,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnSig {
+    pub inputs: Vec<Ty>,
+    pub output: Ty,
+    pub is_unsafe: bool,
+    pub abi_c: bool,
+    pub variadic: bool,
+    pub self_kind: Option<SelfKind>,
+    pub has_body: bool,
+    pub is_intrinsic: bool,
+    pub must_use: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtorKind {
+    Unit,
+    Tuple,
+    Named,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: Ty,
+    pub is_pub: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDef {
+    pub def: DefId,
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub ctor: CtorKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct AdtDef {
+    pub def: DefId,
+    pub is_enum: bool,
+    pub variants: Vec<VariantDef>,
+    pub repr_c: bool,
+}
+
+impl AdtDef {
+    pub fn non_enum_variant(&self) -> &VariantDef {
+        &self.variants[0]
+    }
+    pub fn variant_index(&self, def: DefId) -> Option<usize> {
+        self.variants.iter().position(|v| v.def == def)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TraitData {
+    pub methods: Vec<(String, DefId)>,
+    pub assoc_tys: Vec<(String, DefId)>,
+    pub supertraits: Vec<TraitRef>,
+    pub is_marker_builtin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplData {
+    pub trait_ref: Option<TraitRef>,
+    pub self_ty: Ty,
+    pub items: HashMap<String, DefId>,
+    pub assoc_tys: HashMap<String, Ty>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SimpleTy {
+    Adt(DefId),
+    Int(IntTy),
+    Float(FloatTy),
+    Bool,
+    Char,
+    Str,
+    Slice,
+    Array,
+    Ref,
+    Ptr,
+    Tuple,
+    Never,
+    FnPtr,
+    Dyn(DefId),
+}
+
+pub fn simplify_ty(t: &Ty) -> Option<SimpleTy> {
+    Some(match t.kind() {
+        TyKind::Adt(d, _) => SimpleTy::Adt(*d),
+        TyKind::Int(i) => SimpleTy::Int(*i),
+        TyKind::Float(f) => SimpleTy::Float(*f),
+        TyKind::Bool => SimpleTy::Bool,
+        TyKind::Char => SimpleTy::Char,
+        TyKind::Str => SimpleTy::Str,
+        TyKind::Slice(_) => SimpleTy::Slice,
+        TyKind::Array(..) => SimpleTy::Array,
+        TyKind::Ref(..) => SimpleTy::Ref,
+        TyKind::Ptr(..) => SimpleTy::Ptr,
+        TyKind::Tuple(_) => SimpleTy::Tuple,
+        TyKind::Never => SimpleTy::Never,
+        TyKind::FnPtr(_) => SimpleTy::FnPtr,
+        TyKind::Dyn(d, _) => SimpleTy::Dyn(*d),
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub overflow_checks: bool,
+    pub release: bool,
+    pub comptime_max_steps: u64,
+    pub comptime_max_memory: u64,
+    pub comptime_max_depth: u32,
+    pub test_mode: bool,
+}
+
+pub struct Tcx {
+    pub sm: SourceMap,
+    pub diags: Diags,
+    pub opts: Options,
+    pub defs: Vec<Def>,
+    pub mods: HashMap<DefId, ModData>,
+    pub enum_ns: HashMap<DefId, HashMap<String, DefId>>,
+    pub packages: Vec<Package>,
+    pub roots: HashMap<String, DefId>,
+    pub prelude: Option<DefId>,
+    pub lang: HashMap<String, DefId>,
+    pub generics: HashMap<DefId, Generics>,
+    pub predicates: HashMap<DefId, Vec<Predicate>>,
+    pub fn_sigs: HashMap<DefId, FnSig>,
+    pub adts: HashMap<DefId, Rc<AdtDef>>,
+    pub traits: HashMap<DefId, TraitData>,
+    pub impls: HashMap<DefId, ImplData>,
+    pub trait_impls: HashMap<DefId, Vec<DefId>>,
+    pub inherent_impls: HashMap<SimpleTy, Vec<DefId>>,
+    pub alias_tys: HashMap<DefId, Ty>,
+    pub const_tys: HashMap<DefId, Ty>,
+    pub hir: HashMap<DefId, Rc<crate::hir::Body>>,
+    pub typeck: HashMap<DefId, Rc<crate::typeck::TypeckResults>>,
+    pub mir: HashMap<DefId, Rc<crate::mir::Body>>,
+    /// クロージャ・comptime ブロックの本体（定義元関数, 式番号）
+    pub mir_sub: HashMap<(DefId, u32), Rc<crate::mir::Body>>,
+    /// 非公開関数の推論されたライフタイム関係（戻り値の領域 → 紐づく引数の領域）
+    pub inferred_outlives: RefCell<HashMap<DefId, Vec<(u32, u32)>>>,
+    pub const_values: RefCell<HashMap<(DefId, Substs), Result<crate::interp::ConstValue, ()>>>,
+    pub comptime_blocks: RefCell<HashMap<(DefId, u32, Substs), Result<crate::interp::ConstValue, ()>>>,
+    /// 関数ごとの unsafe ブロックの位置（tsr audit）
+    pub unsafe_sites: RefCell<Vec<(DefId, Span)>>,
+    pub test_fns: Vec<DefId>,
+    pub empty_generics: Generics,
+}
+
+impl Tcx {
+    pub fn new(sm: SourceMap, opts: Options) -> Tcx {
+        Tcx {
+            sm,
+            diags: Diags::default(),
+            opts,
+            defs: vec![],
+            mods: HashMap::new(),
+            enum_ns: HashMap::new(),
+            packages: vec![],
+            roots: HashMap::new(),
+            prelude: None,
+            lang: HashMap::new(),
+            generics: HashMap::new(),
+            predicates: HashMap::new(),
+            fn_sigs: HashMap::new(),
+            adts: HashMap::new(),
+            traits: HashMap::new(),
+            impls: HashMap::new(),
+            trait_impls: HashMap::new(),
+            inherent_impls: HashMap::new(),
+            alias_tys: HashMap::new(),
+            const_tys: HashMap::new(),
+            hir: HashMap::new(),
+            typeck: HashMap::new(),
+            mir: HashMap::new(),
+            mir_sub: HashMap::new(),
+            inferred_outlives: RefCell::new(HashMap::new()),
+            const_values: RefCell::new(HashMap::new()),
+            comptime_blocks: RefCell::new(HashMap::new()),
+            unsafe_sites: RefCell::new(vec![]),
+            test_fns: vec![],
+            empty_generics: Generics::default(),
+        }
+    }
+
+    pub fn def(&self, d: DefId) -> &Def {
+        &self.defs[d.0 as usize]
+    }
+    pub fn add_def(&mut self, def: Def) -> DefId {
+        self.defs.push(def);
+        DefId((self.defs.len() - 1) as u32)
+    }
+    pub fn emit(&self, d: Diagnostic) {
+        self.diags.emit(d);
+    }
+    pub fn lang(&self, name: &str) -> Option<DefId> {
+        self.lang.get(name).copied()
+    }
+    pub fn lang_item(&self, name: &str) -> DefId {
+        match self.lang.get(name) {
+            Some(d) => *d,
+            None => panic!("lang item `{}` missing from the standard library", name),
+        }
+    }
+    pub fn is_lang(&self, d: DefId, name: &str) -> bool {
+        self.lang.get(name) == Some(&d)
+    }
+
+    /// 利用者向けの完全な名前（例 Option、std.fmt.Formatter は Formatter）
+    pub fn def_name(&self, d: DefId) -> String {
+        let def = self.def(d);
+        match def.kind {
+            DefKind::Variant => {
+                let p = def.parent.map(|p| self.def(p).name.clone()).unwrap_or_default();
+                format!("{}.{}", p, def.name)
+            }
+            DefKind::AssocFn => {
+                let p = def.parent.map(|p| self.container_name(p)).unwrap_or_default();
+                format!("{}.{}", p, def.name)
+            }
+            _ => def.name.clone(),
+        }
+    }
+    fn container_name(&self, p: DefId) -> String {
+        match self.def(p).kind {
+            DefKind::Impl => {
+                let i = &self.impls[&p];
+                self.ty_str(&i.self_ty)
+            }
+            _ => self.def(p).name.clone(),
+        }
+    }
+    pub fn def_path(&self, d: DefId) -> String {
+        let def = self.def(d);
+        let m = &self.mods[&def.module];
+        let mut p = m.path.join(".");
+        if def.kind != DefKind::Mod {
+            if !p.is_empty() {
+                p.push('.');
+            }
+            p.push_str(&self.def_name(d));
+        }
+        p
+    }
+    pub fn ty_str(&self, t: &Ty) -> String {
+        let f = |d: DefId| self.def_name(d);
+        format!("{}", TyDisplay { ty: t, names: &f })
+    }
+
+    pub fn generics_of(&self, d: DefId) -> &Generics {
+        self.generics.get(&d).unwrap_or(&self.empty_generics)
+    }
+    /// 定義自身の引数をすべて Param / Early にした恒等代入
+    pub fn identity_substs(&self, d: DefId) -> Substs {
+        let mut out = vec![];
+        self.push_identity(d, &mut out);
+        out.into()
+    }
+    fn push_identity(&self, d: DefId, out: &mut Vec<GenericArg>) {
+        let g = self.generics_of(d).clone();
+        if let Some(p) = g.parent {
+            self.push_identity(p, out);
+        }
+        for p in &g.params {
+            out.push(match &p.kind {
+                GenericParamKind::Type => GenericArg::Ty(Ty::new(TyKind::Param(p.index, p.name.as_str().into()))),
+                GenericParamKind::Lifetime => GenericArg::Region(Region::Early(p.index)),
+                GenericParamKind::Const(_) => GenericArg::Const(Const::Param(p.index, p.name.as_str().into())),
+            });
+        }
+    }
+    /// 代入列が定義のジェネリクスより短い場合（メソッド自身の省略ライフタイムなど）に補う
+    pub fn complete_substs(&self, d: DefId, s: &Substs) -> Substs {
+        let params = self.all_generic_params(d);
+        if s.len() >= params.len() {
+            return s.clone();
+        }
+        let mut v = s.to_vec();
+        for p in &params[s.len()..] {
+            v.push(match p.kind {
+                GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
+                GenericParamKind::Type => GenericArg::Ty(Ty::error()),
+                GenericParamKind::Const(_) => GenericArg::Const(Const::Error),
+            });
+        }
+        v.into()
+    }
+    pub fn all_generic_params(&self, d: DefId) -> Vec<GenericParamDef> {
+        let mut out = vec![];
+        let g = self.generics_of(d);
+        if let Some(p) = g.parent {
+            out.extend(self.all_generic_params(p));
+        }
+        out.extend(g.params.iter().cloned());
+        out
+    }
+    /// 親を含む全ての述語
+    pub fn all_predicates(&self, d: DefId) -> Vec<Predicate> {
+        let mut out = vec![];
+        if let Some(p) = self.generics_of(d).parent {
+            out.extend(self.all_predicates(p));
+        }
+        if let Some(v) = self.predicates.get(&d) {
+            out.extend(v.iter().cloned());
+        }
+        out
+    }
+    pub fn adt(&self, d: DefId) -> Rc<AdtDef> {
+        self.adts[&d].clone()
+    }
+    pub fn fn_sig(&self, d: DefId) -> &FnSig {
+        &self.fn_sigs[&d]
+    }
+    pub fn trait_of_method(&self, d: DefId) -> Option<DefId> {
+        let def = self.def(d);
+        if def.kind == DefKind::AssocFn {
+            let p = def.parent?;
+            if self.def(p).kind == DefKind::Trait {
+                return Some(p);
+            }
+        }
+        None
+    }
+    pub fn is_user_def(&self, d: DefId) -> bool {
+        let p = self.def(d).package;
+        self.packages.get(p as usize).map(|p| p.is_user).unwrap_or(false)
+    }
+    pub fn module_is_descendant(&self, m: DefId, ancestor: DefId) -> bool {
+        let mut cur = Some(m);
+        while let Some(c) = cur {
+            if c == ancestor {
+                return true;
+            }
+            cur = self.mods.get(&c).and_then(|x| x.parent);
+        }
+        false
+    }
+
+    pub fn option_ty(&self, t: Ty) -> Ty {
+        Ty::new(TyKind::Adt(self.lang_item("Option"), vec![GenericArg::Ty(t)].into()))
+    }
+    pub fn string_ty(&self) -> Ty {
+        Ty::new(TyKind::Adt(self.lang_item("String"), empty_substs()))
+    }
+    pub fn is_result(&self, t: &Ty) -> bool {
+        matches!(t.kind(), TyKind::Adt(d, _) if self.is_lang(*d, "Result"))
+    }
+}

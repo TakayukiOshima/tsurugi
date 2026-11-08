@@ -1,0 +1,8 @@
+[package]
+name = "tsr_syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tsr_diag = { path = "../tsr_diag" }

@@ -1,0 +1,2833 @@
+//! 型検査（詳細設計書 5章）。関数単位で独立に行い、シグネチャを境界とする。
+
+pub mod exhaust;
+pub mod infer;
+pub mod traits;
+
+use crate::ctx::*;
+use crate::hir::{self, Builtin, ExprId, ExprKind, LocalId, PatId, PatKind, Stmt};
+use crate::ty::*;
+use infer::{InferTables, VarKind};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use traits::{ParamEnv, SelectResult, Selection};
+use tsr_diag::{Diagnostic, Span};
+use tsr_syntax::ast::{BinOp, Lit, UnOp};
+
+#[derive(Clone, Debug)]
+pub enum Adjust {
+    NeverToAny,
+    /// 参照外し：None は組込み、Some は Deref トレイト
+    Deref(Option<(DefId, Substs)>),
+    Borrow(Mutbl),
+    /// &[N]T → &[]T
+    Unsize,
+    ReifyFnPtr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingMode {
+    ByValue,
+    ByRef(Mutbl),
+}
+
+#[derive(Clone, Debug)]
+pub struct ForInfo {
+    pub into_iter: Option<(DefId, Substs)>,
+    pub next: (DefId, Substs),
+    pub iter_ty: Ty,
+    pub item_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct TryInfo {
+    pub is_option: bool,
+    /// エラー型の変換（From.from）
+    pub from: Option<(DefId, Substs)>,
+    pub ok_ty: Ty,
+    pub err_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub enum FmtPiece {
+    Lit(String),
+    Arg { index: usize, debug: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct FmtInfo {
+    pub pieces: Vec<FmtPiece>,
+    /// 各引数の書式化関数（Display.fmt / Debug.fmt）
+    pub arg_fns: Vec<(DefId, Substs)>,
+    /// 第1引数（書式文字列）の位置
+    pub first_arg: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum OpKind {
+    Builtin,
+    /// 演算子トレイトのメソッド呼出し（Add.add など）。by_ref は引数を参照で渡すか
+    Overloaded { method: DefId, substs: Substs, by_ref: bool, negate: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexOverload {
+    pub index: (DefId, Substs),
+    pub index_mut: Option<(DefId, Substs)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureInfo {
+    pub inputs: Vec<Ty>,
+    pub output: Ty,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TypeckResults {
+    pub owner: Option<DefId>,
+    pub expr_tys: Vec<Ty>,
+    pub pat_tys: Vec<Ty>,
+    pub local_tys: Vec<Ty>,
+    pub adjustments: HashMap<ExprId, Vec<Adjust>>,
+    /// Path・TypeRelative・MethodCall の呼出し先
+    pub callees: HashMap<ExprId, (DefId, Substs)>,
+    pub field_idx: HashMap<ExprId, usize>,
+    /// 構造体リテラル：(ADT, バリアント番号, 各フィールドの番号)
+    pub struct_lits: HashMap<ExprId, (DefId, usize, Vec<usize>)>,
+    /// 構造体・バリアントのパターン：(ADT, バリアント番号, 各フィールドの番号)
+    pub pat_adts: HashMap<PatId, (DefId, usize, Vec<usize>)>,
+    /// マッチの省略記法で暗黙に外した参照
+    pub pat_derefs: HashMap<PatId, Vec<Mutbl>>,
+    pub binding_modes: HashMap<PatId, BindingMode>,
+    pub for_info: HashMap<ExprId, ForInfo>,
+    pub try_info: HashMap<ExprId, TryInfo>,
+    pub fmt_info: HashMap<ExprId, FmtInfo>,
+    pub op_kinds: HashMap<ExprId, OpKind>,
+    pub index_overloads: HashMap<ExprId, IndexOverload>,
+    pub deref_overloads: HashMap<ExprId, (DefId, Substs)>,
+    /// 末尾の値を捨てるブロック（unit が期待される位置）
+    pub discarded_tails: HashSet<ExprId>,
+    pub closures: HashMap<ExprId, ClosureInfo>,
+    pub tainted: bool,
+}
+
+impl TypeckResults {
+    pub fn expr_ty(&self, e: ExprId) -> &Ty {
+        &self.expr_tys[e as usize]
+    }
+    /// 調整（自動参照外し・借用など）を適用した後の型
+    pub fn expr_ty_adjusted(&self, e: ExprId) -> Ty {
+        let mut t = self.expr_tys[e as usize].clone();
+        if let Some(adj) = self.adjustments.get(&e) {
+            for a in adj {
+                t = apply_adjust_ty(&t, a);
+            }
+        }
+        t
+    }
+}
+
+pub fn apply_adjust_ty(t: &Ty, a: &Adjust) -> Ty {
+    match a {
+        Adjust::NeverToAny => t.clone(),
+        Adjust::Deref(None) => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+        Adjust::Deref(Some(_)) => t.clone(),
+        Adjust::Borrow(m) => Ty::mk_ref(Region::Erased, *m, t.clone()),
+        Adjust::Unsize => match t.kind() {
+            TyKind::Ref(r, m, inner) => match inner.kind() {
+                TyKind::Array(e, _) => Ty::mk_ref(*r, *m, Ty::new(TyKind::Slice(e.clone()))),
+                _ => t.clone(),
+            },
+            _ => t.clone(),
+        },
+        Adjust::ReifyFnPtr => t.clone(),
+    }
+}
+
+#[derive(Clone)]
+enum Expect {
+    None,
+    Has(Ty),
+}
+
+impl Expect {
+    fn only_has_type(&self) -> Option<Ty> {
+        match self {
+            Expect::Has(t) => Some(t.clone()),
+            Expect::None => None,
+        }
+    }
+}
+
+struct LoopCtx {
+    break_ty: Option<Ty>,
+    is_loop: bool,
+    has_break: bool,
+}
+
+struct Obligation {
+    tr: TraitRef,
+    span: Span,
+}
+
+pub struct FnCtxt<'a> {
+    pub tcx: &'a Tcx,
+    body: &'a hir::Body,
+    pub inf: InferTables,
+    env: ParamEnv,
+    owner: DefId,
+    res: TypeckResults,
+    ret_ty: Ty,
+    loops: Vec<LoopCtx>,
+    pending: Vec<Obligation>,
+    pending_proj: Vec<(Ty, Ty, Span)>,
+    casts: Vec<(ExprId, Ty, Ty)>,
+    int_lits: Vec<(ExprId, u128, bool)>,
+    matches: Vec<(ExprId, bool)>,
+    repeats: Vec<(ExprId, Ty, u64)>,
+    in_unsafe: u32,
+    comptime_floor: Option<LocalId>,
+    diverges: bool,
+    reported_unknown: HashSet<Span>,
+    closure_rets: Vec<Ty>,
+    closure_floor: Option<LocalId>,
+}
+
+pub fn typeck_all(tcx: &mut Tcx) {
+    // 型注釈のない const を先に検査して型を確定する
+    let mut consts: Vec<DefId> = tcx.hir.keys().copied().filter(|d| tcx.def(*d).kind == DefKind::Const).collect();
+    consts.sort();
+    for d in consts {
+        let r = typeck_body(tcx, d);
+        if !tcx.const_tys.contains_key(&d) {
+            let b = &tcx.hir[&d];
+            let t = r.expr_ty(b.value).clone();
+            let t = match t.kind() {
+                TyKind::Ref(_, m, i) => Ty::mk_ref(Region::Static, *m, i.clone()),
+                _ => t,
+            };
+            tcx.const_tys.insert(d, t);
+        }
+        tcx.typeck.insert(d, Rc::new(r));
+    }
+    let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| tcx.def(*d).kind != DefKind::Const).collect();
+    ds.sort();
+    for d in ds {
+        let r = typeck_body(tcx, d);
+        tcx.typeck.insert(d, Rc::new(r));
+    }
+}
+
+pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
+    let body = tcx.hir[&d].clone();
+    let env = tcx.param_env(d);
+    let (ret_ty, param_tys): (Ty, Vec<Ty>) = match tcx.def(d).kind {
+        DefKind::Const => (tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error), vec![]),
+        _ => {
+            let sig = tcx.fn_sig(d);
+            (sig.output.clone(), sig.inputs.clone())
+        }
+    };
+    let mut fcx = FnCtxt {
+        tcx,
+        body: &body,
+        inf: InferTables::default(),
+        env,
+        owner: d,
+        res: TypeckResults {
+            owner: Some(d),
+            expr_tys: vec![Ty::error(); body.exprs.len()],
+            pat_tys: vec![Ty::error(); body.pats.len()],
+            local_tys: vec![Ty::error(); body.locals.len()],
+            ..Default::default()
+        },
+        ret_ty: erase_regions(&ret_ty),
+        loops: vec![],
+        pending: vec![],
+        pending_proj: vec![],
+        casts: vec![],
+        int_lits: vec![],
+        matches: vec![],
+        repeats: vec![],
+        in_unsafe: if tcx.fn_sigs.get(&d).map(|s| s.is_unsafe).unwrap_or(false) { 1 } else { 0 },
+        comptime_floor: None,
+        diverges: false,
+        reported_unknown: HashSet::new(),
+        closure_rets: vec![],
+        closure_floor: None,
+    };
+    let const_unknown = tcx.def(d).kind == DefKind::Const && !tcx.const_tys.contains_key(&d);
+    if const_unknown {
+        fcx.ret_ty = fcx.inf.new_var();
+    }
+    // 引数
+    for (p, t) in body.params.iter().zip(param_tys.iter()) {
+        let t = erase_regions(t);
+        fcx.check_pat(*p, &t, BindingMode::ByValue);
+        fcx.check_irrefutable(*p);
+    }
+    let ret = fcx.ret_ty.clone();
+    let value = body.value;
+    let t = fcx.check_expr_with(value, Expect::Has(ret.clone()));
+    if !(ret.is_unit() && fcx.is_block(value)) || !t.is_unit() {
+        fcx.coerce(value, &t, &ret);
+    }
+    fcx.finish();
+    fcx.res
+}
+
+impl<'a> FnCtxt<'a> {
+    fn err(&mut self, d: Diagnostic) {
+        self.res.tainted = true;
+        self.tcx.emit(d);
+    }
+    fn ty_str(&self, t: &Ty) -> String {
+        self.tcx.ty_str(&self.inf.resolve(t))
+    }
+    fn span(&self, e: ExprId) -> Span {
+        self.body.expr(e).span
+    }
+    fn is_block(&self, e: ExprId) -> bool {
+        matches!(self.body.expr(e).kind, ExprKind::Block { .. })
+    }
+    fn resolve(&self, t: &Ty) -> Ty {
+        self.inf.resolve(t)
+    }
+    fn shallow(&mut self, t: &Ty) -> Ty {
+        let t = self.inf.shallow(t);
+        if let TyKind::Projection(..) = t.kind() {
+            let n = self.tcx.normalize(&mut self.inf, &self.env, &t);
+            return self.inf.shallow(&n);
+        }
+        t
+    }
+    fn normalize(&mut self, t: &Ty) -> Ty {
+        let t = self.inf.resolve(t);
+        self.tcx.normalize(&mut self.inf, &self.env, &t)
+    }
+
+    /// 型が決まっている必要がある箇所：保留中の義務を進めてから解決する
+    fn structurally_resolve(&mut self, t: &Ty, span: Span) -> Ty {
+        let mut s = self.shallow(t);
+        if let TyKind::Infer(InferTy::Var(_)) = s.kind() {
+            self.select_where_possible();
+            s = self.shallow(t);
+        }
+        if let TyKind::Infer(InferTy::Var(_)) = s.kind() {
+            if self.reported_unknown.insert(span) {
+                self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+            }
+            return Ty::error();
+        }
+        s
+    }
+
+    /// lowering の穴（_）を新しい推論変数に置き換える
+    fn instantiate_holes(&mut self, t: &Ty) -> Ty {
+        struct H<'b>(&'b mut InferTables);
+        impl TyFolder for H<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                if let TyKind::Infer(InferTy::Var(u32::MAX)) = t.kind() {
+                    return self.0.new_var();
+                }
+                self.super_fold_ty(t)
+            }
+            fn fold_const(&mut self, c: &Const) -> Const {
+                if let Const::Infer(u32::MAX) = c {
+                    return self.0.new_const_var();
+                }
+                c.clone()
+            }
+        }
+        H(&mut self.inf).fold_ty(t)
+    }
+
+    fn demand_eq(&mut self, span: Span, expected: &Ty, found: &Ty) -> bool {
+        if self.inf.unify(expected, found).is_err() {
+            let (e, f) = (self.resolve(expected), self.resolve(found));
+            if e.has_error() || f.has_error() {
+                return false;
+            }
+            self.err(
+                Diagnostic::error("E2001", "typeck-mismatch")
+                    .arg("expected", self.tcx.ty_str(&e))
+                    .arg("found", self.tcx.ty_str(&f))
+                    .span(span)
+                    .primary_label("typeck-mismatch.label"),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn add_adjust(&mut self, e: ExprId, a: Adjust) {
+        self.res.adjustments.entry(e).or_default().push(a);
+    }
+
+    fn register(&mut self, tr: TraitRef, span: Span) {
+        self.pending.push(Obligation { tr, span });
+    }
+
+    fn register_predicates(&mut self, d: DefId, substs: &Substs, span: Span) {
+        for p in self.tcx.all_predicates(d) {
+            if let Predicate::Trait(tr) = p {
+                let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
+                self.register(tr, span);
+            }
+        }
+    }
+
+    pub fn select_where_possible(&mut self) {
+        loop {
+            let mut progress = false;
+            let pend = std::mem::take(&mut self.pending);
+            for o in pend {
+                match self.tcx.select(&mut self.inf, &self.env, &o.tr) {
+                    SelectResult::Ok(_) => progress = true,
+                    SelectResult::Ambiguous => self.pending.push(o),
+                    SelectResult::NoImpl => {
+                        progress = true;
+                        self.report_unsatisfied(&o.tr, o.span);
+                    }
+                }
+            }
+            let pp = std::mem::take(&mut self.pending_proj);
+            for (proj, var, span) in pp {
+                let TyKind::Projection(tr, s, a) = proj.kind() else { continue };
+                match self.tcx.normalize_projection(&mut self.inf, &self.env, *tr, s, *a) {
+                    Ok(Some(t)) => {
+                        let _ = self.inf.unify(&var, &t);
+                        progress = true;
+                    }
+                    Ok(None) => self.pending_proj.push((proj.clone(), var, span)),
+                    Err(()) => progress = true,
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn report_unsatisfied(&mut self, tr: &TraitRef, span: Span) {
+        let st = self.resolve(&tr.self_ty());
+        if st.has_error() {
+            return;
+        }
+        let tname = self.tcx.def_name(tr.def);
+        let mut d = Diagnostic::error("E2020", "typeck-trait-not-impl").arg("ty", self.tcx.ty_str(&st)).arg("trait", &tname).span(span);
+        if matches!(tname.as_str(), "Debug" | "Clone" | "Eq" | "Ord" | "Copy" | "Default") {
+            if let TyKind::Adt(a, _) = st.kind() {
+                if self.tcx.is_user_def(*a) {
+                    let def_span = self.tcx.def(*a).span;
+                    d = d.arg("trait", &tname).fix(def_span.shrink_to_lo(), format!("@derive({})\n", tname), "typeck-trait-not-impl.derive");
+                }
+            }
+        }
+        self.err(d);
+    }
+
+    // ================= coercion =================
+
+    fn coerce(&mut self, e: ExprId, src: &Ty, target: &Ty) {
+        let s = self.shallow(src);
+        let t = self.shallow(target);
+        if s.is_never() {
+            if !t.is_never() {
+                self.add_adjust(e, Adjust::NeverToAny);
+            }
+            return;
+        }
+        match (s.kind(), t.kind()) {
+            (TyKind::Ref(_, ms, a), TyKind::Ref(_, mt, b)) => {
+                if *ms == Mutbl::Not && *mt == Mutbl::Mut {
+                    self.demand_eq(self.span(e), &t, &s);
+                    return;
+                }
+                let mut probe = self.inf.clone();
+                if probe.unify(a, b).is_ok() {
+                    self.inf = probe;
+                    // &mut は暗黙に再借用する（&mut *x）。共有への変換も同様
+                    if ms != mt || *ms == Mutbl::Mut {
+                        self.add_adjust(e, Adjust::Deref(None));
+                        self.add_adjust(e, Adjust::Borrow(*mt));
+                    }
+                    return;
+                }
+                // &[N]T → &[]T
+                let a_s = self.shallow(a);
+                let b_s = self.shallow(b);
+                if let (TyKind::Array(ea, _), TyKind::Slice(eb)) = (a_s.kind(), b_s.kind()) {
+                    if self.demand_eq(self.span(e), eb, ea) {
+                        if ms != mt {
+                            self.add_adjust(e, Adjust::Deref(None));
+                            self.add_adjust(e, Adjust::Borrow(*mt));
+                        }
+                        self.add_adjust(e, Adjust::Unsize);
+                    }
+                    return;
+                }
+                // 参照外しによる変換：&String → &str、&Vec[T] → &[]T
+                let mut cur = a_s.clone();
+                let mut adjs = vec![Adjust::Deref(None)];
+                for _ in 0..4 {
+                    match self.overloaded_deref_target(&cur) {
+                        Some((target_ty, m)) => {
+                            adjs.push(Adjust::Deref(Some(m)));
+                            let mut probe = self.inf.clone();
+                            if probe.unify(&target_ty, b).is_ok() {
+                                self.inf = probe;
+                                adjs.push(Adjust::Borrow(*mt));
+                                for a in adjs {
+                                    self.add_adjust(e, a);
+                                }
+                                return;
+                            }
+                            cur = target_ty;
+                        }
+                        None => break,
+                    }
+                }
+                self.demand_eq(self.span(e), &t, &s);
+            }
+            (TyKind::FnDef(d, substs), TyKind::FnPtr(sig)) => {
+                if let Some((inputs, output)) = self.fn_def_sig(*d, substs) {
+                    let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: sig.abi_c })));
+                    if self.demand_eq(self.span(e), &t, &fp) {
+                        self.add_adjust(e, Adjust::ReifyFnPtr);
+                    }
+                }
+            }
+            _ => {
+                self.demand_eq(self.span(e), &t, &s);
+            }
+        }
+    }
+
+    /// Deref トレイトによる参照外しの先の型
+    fn overloaded_deref_target(&mut self, t: &Ty) -> Option<(Ty, (DefId, Substs))> {
+        let deref = self.tcx.lang("Deref")?;
+        let t = self.shallow(t);
+        if !matches!(t.kind(), TyKind::Adt(..)) {
+            return None;
+        }
+        let tr = TraitRef { def: deref, substs: vec![GenericArg::Ty(t.clone())].into() };
+        let mut probe = self.inf.clone();
+        match self.tcx.select(&mut probe, &self.env, &tr) {
+            SelectResult::Ok(_) => {
+                self.inf = probe;
+                let target_def = self.tcx.traits[&deref].assoc_tys.iter().find(|(n, _)| n == "Target")?.1;
+                let proj = Ty::new(TyKind::Projection(deref, tr.substs.clone(), target_def));
+                let n = self.normalize(&proj);
+                let m = self.tcx.traits[&deref].methods.iter().find(|(n, _)| n == "deref")?.1;
+                Some((n, (m, tr.substs)))
+            }
+            _ => None,
+        }
+    }
+
+    fn fn_def_sig(&mut self, d: DefId, substs: &Substs) -> Option<(Vec<Ty>, Ty)> {
+        let def = self.tcx.def(d);
+        match def.kind {
+            DefKind::Fn | DefKind::AssocFn => {
+                let sig = self.tcx.fn_sig(d);
+                let inputs: Vec<Ty> = sig.inputs.iter().map(|t| erase_regions(&subst(t, substs))).collect();
+                let output = erase_regions(&subst(&sig.output, substs));
+                let inputs = inputs.iter().map(|t| self.normalize(t)).collect();
+                let output = self.normalize(&output);
+                Some((inputs, output))
+            }
+            DefKind::Struct | DefKind::Variant => {
+                let adt_def = if def.kind == DefKind::Struct { d } else { def.parent.unwrap() };
+                let adt = self.tcx.adt(adt_def);
+                let vi = adt.variant_index(d).unwrap_or(0);
+                let v = &adt.variants[vi];
+                let inputs = v.fields.iter().map(|f| erase_regions(&subst(&f.ty, substs))).collect();
+                let output = Ty::new(TyKind::Adt(adt_def, substs.clone()));
+                Some((inputs, output))
+            }
+            _ => None,
+        }
+    }
+
+    // ================= expressions =================
+
+    fn check_expr_with(&mut self, e: ExprId, expect: Expect) -> Ty {
+        let old_div = self.diverges;
+        self.diverges = false;
+        let t = self.check_expr_kind(e, expect);
+        let t = if self.diverges && !t.is_never() && self.is_diverging_expr(e) { Ty::never() } else { t };
+        if t.is_never() {
+            self.diverges = true;
+        }
+        self.diverges |= old_div;
+        self.res.expr_tys[e as usize] = t.clone();
+        t
+    }
+
+    fn is_diverging_expr(&self, e: ExprId) -> bool {
+        matches!(self.body.expr(e).kind, ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue)
+    }
+
+    fn check_expr(&mut self, e: ExprId) -> Ty {
+        self.check_expr_with(e, Expect::None)
+    }
+
+    fn check_coerce(&mut self, e: ExprId, target: &Ty) {
+        let t = self.check_expr_with(e, Expect::Has(target.clone()));
+        self.coerce(e, &t, target);
+    }
+
+    fn check_has_type(&mut self, e: ExprId, target: &Ty) -> Ty {
+        let t = self.check_expr_with(e, Expect::Has(target.clone()));
+        if !t.is_never() {
+            self.demand_eq(self.span(e), target, &t);
+        } else {
+            self.add_adjust(e, Adjust::NeverToAny);
+        }
+        t
+    }
+
+    fn check_expr_kind(&mut self, e: ExprId, expect: Expect) -> Ty {
+        let body = self.body;
+        let expr = body.expr(e);
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Lit(l) => self.check_lit(e, l, false, &expect),
+            ExprKind::Local(l) => {
+                if let Some(floor) = self.comptime_floor {
+                    if *l < floor {
+                        self.err(
+                            Diagnostic::error("E4001", "comptime-runtime-local")
+                                .arg("name", &body.locals[*l as usize].name)
+                                .span(span),
+                        );
+                    }
+                }
+                if let Some(floor) = self.closure_floor {
+                    if *l < floor {
+                        self.err(
+                            Diagnostic::error("E2019", "typeck-closure-capture")
+                                .arg("name", &body.locals[*l as usize].name)
+                                .span(span)
+                                .note("typeck-closure-capture.note"),
+                        );
+                    }
+                }
+                self.res.local_tys[*l as usize].clone()
+            }
+            ExprKind::Path { res, generic_args } => self.check_path(e, *res, generic_args.as_ref(), span),
+            ExprKind::TypeRelative { ty, name, generic_args } => {
+                let ty = self.instantiate_holes(ty);
+                self.check_type_relative(e, &ty, name, generic_args.as_ref(), span)
+            }
+            ExprKind::Call(callee, args) => self.check_call(e, *callee, args, &expect),
+            ExprKind::MethodCall { recv, name, generic_args, args } => {
+                self.check_method_call(e, *recv, name, generic_args.as_ref(), args)
+            }
+            ExprKind::Field(base, name) => self.check_field(e, *base, name),
+            ExprKind::TupleField(base, idx) => self.check_tuple_field(e, *base, *idx),
+            ExprKind::Index(base, idx) => self.check_index(e, *base, *idx),
+            ExprKind::Unary(op, x) => self.check_unary(e, *op, *x, &expect),
+            ExprKind::AddrOf(m, x) => {
+                let inner_expect = match expect.only_has_type().map(|t| self.shallow(&t)) {
+                    Some(t) => match t.kind() {
+                        TyKind::Ref(_, _, i) => Expect::Has(i.clone()),
+                        _ => Expect::None,
+                    },
+                    None => Expect::None,
+                };
+                let t = self.check_expr_with(*x, inner_expect);
+                if *m {
+                    self.check_place_mutability(*x);
+                }
+                Ty::mk_ref(Region::Erased, if *m { Mutbl::Mut } else { Mutbl::Not }, t)
+            }
+            ExprKind::Binary(op, a, b) => self.check_binary(e, *op, *a, *b, &expect),
+            ExprKind::Cast(x, t) => {
+                let t = self.instantiate_holes(t);
+                let xe = match self.shallow(&t).kind() {
+                    TyKind::Int(_) | TyKind::Float(_) => Expect::None,
+                    _ => Expect::None,
+                };
+                let xt = self.check_expr_with(*x, xe);
+                self.casts.push((e, xt, t.clone()));
+                t
+            }
+            ExprKind::Assign(l, r) => {
+                if !self.is_place_expr(*l) {
+                    self.err(Diagnostic::error("E2023", "typeck-invalid-assign-lhs").span(self.span(*l)));
+                }
+                let lt = self.check_expr(*l);
+                self.check_coerce(*r, &lt);
+                Ty::unit()
+            }
+            ExprKind::AssignOp(op, l, r) => {
+                if !self.is_place_expr(*l) {
+                    self.err(Diagnostic::error("E2023", "typeck-invalid-assign-lhs").span(self.span(*l)));
+                }
+                let lt = self.check_expr(*l);
+                let lts = self.shallow(&lt);
+                if lts.is_numeric() || matches!(lts.kind(), TyKind::Bool) {
+                    let rt = if matches!(op, BinOp::Shl | BinOp::Shr) { self.check_expr(*r) } else { self.check_has_type(*r, &lt) };
+                    let _ = rt;
+                    self.check_builtin_arith(e, *op, &lts, span);
+                } else {
+                    // 複合代入の演算子オーバーロード：a = a + b と同じ意味（a は Copy かムーブ後再代入）
+                    let rt = self.check_expr(*r);
+                    match self.lookup_op_trait(*op, &lts, &rt, span) {
+                        Some(k) => {
+                            self.res.op_kinds.insert(e, k);
+                        }
+                        None => {
+                            self.err(
+                                Diagnostic::error("E2025", "typeck-binop-unsupported")
+                                    .arg("op", format!("{}=", op.symbol()))
+                                    .arg("ty", self.ty_str(&lts))
+                                    .span(span),
+                            );
+                        }
+                    }
+                }
+                Ty::unit()
+            }
+            ExprKind::If(c, t, els) => {
+                self.check_has_type(*c, &Ty::bool());
+                let cond_div = self.diverges;
+                match els {
+                    None => {
+                        self.diverges = false;
+                        let tt = self.check_expr_with(*t, Expect::Has(Ty::unit()));
+                        self.unit_block_result(*t, &tt);
+                        self.diverges = cond_div;
+                        Ty::unit()
+                    }
+                    Some(el) => {
+                        self.diverges = false;
+                        let tt = self.check_expr_with(*t, expect.clone());
+                        let td = self.diverges;
+                        self.diverges = false;
+                        let et = self.check_expr_with(*el, expect.clone());
+                        let ed = self.diverges;
+                        self.diverges = cond_div || (td && ed);
+                        self.unify_branches(&[(*t, tt), (*el, et)], &expect)
+                    }
+                }
+            }
+            ExprKind::Match(s, arms) => {
+                let st = self.check_expr(*s);
+                let sdiv = self.diverges;
+                let mut results = vec![];
+                let mut all_div = !arms.is_empty();
+                for arm in arms {
+                    self.check_pat(arm.pat, &st, BindingMode::ByValue);
+                    if let Some(g) = arm.guard {
+                        self.check_has_type(g, &Ty::bool());
+                    }
+                    self.diverges = false;
+                    let t = self.check_expr_with(arm.body, expect.clone());
+                    all_div &= self.diverges;
+                    results.push((arm.body, t));
+                }
+                self.diverges = sdiv || all_div;
+                self.matches.push((e, false));
+                if arms.is_empty() {
+                    return Ty::never();
+                }
+                self.unify_branches(&results, &expect)
+            }
+            ExprKind::Loop(b, src) => {
+                self.loops.push(LoopCtx {
+                    break_ty: if *src == hir::LoopSource::Loop { expect.only_has_type() } else { None },
+                    is_loop: *src == hir::LoopSource::Loop,
+                    has_break: false,
+                });
+                let bt = self.check_expr_with(*b, Expect::Has(Ty::unit()));
+                self.unit_block_result(*b, &bt);
+                let ctx = self.loops.pop().unwrap();
+                self.diverges = false;
+                if ctx.is_loop {
+                    if !ctx.has_break {
+                        self.diverges = true;
+                        Ty::never()
+                    } else {
+                        ctx.break_ty.unwrap_or_else(Ty::unit)
+                    }
+                } else {
+                    Ty::unit()
+                }
+            }
+            ExprKind::For { pat, iter, body: b } => {
+                self.check_for(e, *pat, *iter, *b);
+                Ty::unit()
+            }
+            ExprKind::Break(v) => {
+                let has_loop = !self.loops.is_empty();
+                match v {
+                    Some(x) => {
+                        let bt = self.loops.last().and_then(|l| l.break_ty.clone());
+                        let is_loop = self.loops.last().map(|l| l.is_loop).unwrap_or(false);
+                        if !is_loop && has_loop {
+                            self.err(Diagnostic::error("E2026", "typeck-break-value-in-while").span(span));
+                        }
+                        match bt {
+                            Some(t) => self.check_coerce(*x, &t),
+                            None => {
+                                let t = self.check_expr(*x);
+                                if let Some(l) = self.loops.last_mut() {
+                                    l.break_ty = Some(t);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(l) = self.loops.last_mut() {
+                            if l.is_loop {
+                                match &l.break_ty {
+                                    Some(t) => {
+                                        let t = t.clone();
+                                        self.demand_eq(span, &t, &Ty::unit());
+                                    }
+                                    None => l.break_ty = Some(Ty::unit()),
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(l) = self.loops.last_mut() {
+                    l.has_break = true;
+                }
+                Ty::never()
+            }
+            ExprKind::Continue => Ty::never(),
+            ExprKind::Return(v) => {
+                let ret = self.closure_rets.last().cloned().unwrap_or_else(|| self.ret_ty.clone());
+                if self.comptime_floor.is_some() {
+                    self.err(Diagnostic::error("E4006", "comptime-return").span(span));
+                }
+                match v {
+                    Some(x) => self.check_coerce(*x, &ret),
+                    None => {
+                        self.demand_eq(span, &ret, &Ty::unit());
+                    }
+                }
+                Ty::never()
+            }
+            ExprKind::Block { stmts, tail, unsafe_ } => self.check_block(e, stmts, *tail, *unsafe_, &expect),
+            ExprKind::StructLit { res, ty, fields, base } => self.check_struct_lit(e, *res, ty.as_ref(), fields, *base, span),
+            ExprKind::Tuple(elems) => {
+                let exp: Option<Vec<Ty>> = match expect.only_has_type().map(|t| self.shallow(&t)) {
+                    Some(t) => match t.kind() {
+                        TyKind::Tuple(v) if v.len() == elems.len() => Some(v.clone()),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                let mut tys = vec![];
+                for (i, x) in elems.iter().enumerate() {
+                    match &exp {
+                        Some(v) => {
+                            self.check_coerce(*x, &v[i]);
+                            tys.push(v[i].clone());
+                        }
+                        None => tys.push(self.check_expr(*x)),
+                    }
+                }
+                Ty::new(TyKind::Tuple(tys))
+            }
+            ExprKind::Array(elems) => {
+                let elem_ty = match expect.only_has_type().map(|t| self.shallow(&t)) {
+                    Some(t) => match t.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => self.inf.new_var(),
+                    },
+                    None => self.inf.new_var(),
+                };
+                for x in elems {
+                    self.check_coerce(*x, &elem_ty);
+                }
+                Ty::new(TyKind::Array(elem_ty, Const::Val(elems.len() as u64)))
+            }
+            ExprKind::Repeat(x, n) => {
+                let elem_exp = match expect.only_has_type().map(|t| self.shallow(&t)) {
+                    Some(t) => match t.kind() {
+                        TyKind::Array(e, _) => Expect::Has(e.clone()),
+                        _ => Expect::None,
+                    },
+                    None => Expect::None,
+                };
+                let t = self.check_expr_with(*x, elem_exp);
+                if let Const::Val(v) = n {
+                    self.repeats.push((e, t.clone(), *v));
+                }
+                Ty::new(TyKind::Array(t, n.clone()))
+            }
+            ExprKind::Try(x) => self.check_try(e, *x, span),
+            ExprKind::Closure { params, ret, body: cb, first_local } => self.check_closure(e, params, ret.as_ref(), *cb, *first_local, &expect),
+            ExprKind::Comptime(x, first) => {
+                let saved = self.comptime_floor;
+                self.comptime_floor = Some(*first);
+                let t = self.check_expr_with(*x, expect.clone());
+                self.comptime_floor = saved;
+                t
+            }
+            ExprKind::Builtin { kind, args } => self.check_builtin(e, *kind, args, span),
+            ExprKind::Error => {
+                self.res.tainted = true;
+                Ty::error()
+            }
+        }
+    }
+
+    fn unit_block_result(&mut self, e: ExprId, t: &Ty) {
+        let s = self.shallow(t);
+        if !s.is_unit() && !s.is_never() && !s.is_error() {
+            self.demand_eq(self.span(e), &Ty::unit(), &s);
+        }
+    }
+
+    fn unify_branches(&mut self, results: &[(ExprId, Ty)], expect: &Expect) -> Ty {
+        if let Some(t) = expect.only_has_type() {
+            let ts = self.shallow(&t);
+            if !matches!(ts.kind(), TyKind::Infer(InferTy::Var(_))) {
+                for (e, rt) in results {
+                    self.coerce(*e, rt, &t);
+                }
+                return t;
+            }
+        }
+        // 最初の never でない型に合わせる
+        let mut target: Option<Ty> = None;
+        for (_, rt) in results {
+            let s = self.shallow(rt);
+            if !s.is_never() {
+                target = Some(rt.clone());
+                break;
+            }
+        }
+        let Some(target) = target else { return Ty::never() };
+        for (e, rt) in results {
+            self.coerce(*e, rt, &target);
+        }
+        target
+    }
+
+    fn check_lit(&mut self, e: ExprId, l: &Lit, neg: bool, expect: &Expect) -> Ty {
+        match l {
+            Lit::Int(v, suf) => {
+                self.int_lits.push((e, *v, neg));
+                if let Some(s) = suf {
+                    return Ty::int(IntTy::from_name(s).unwrap());
+                }
+                if let Some(t) = expect.only_has_type() {
+                    let s = self.shallow(&t);
+                    if matches!(s.kind(), TyKind::Int(_) | TyKind::Infer(InferTy::Int(_))) {
+                        return s;
+                    }
+                }
+                self.inf.new_int_var()
+            }
+            Lit::Float(_, suf) => {
+                if let Some(s) = suf {
+                    return Ty::new(TyKind::Float(if s == "f32" { FloatTy::F32 } else { FloatTy::F64 }));
+                }
+                if let Some(t) = expect.only_has_type() {
+                    let s = self.shallow(&t);
+                    if matches!(s.kind(), TyKind::Float(_) | TyKind::Infer(InferTy::Float(_))) {
+                        return s;
+                    }
+                }
+                self.inf.new_float_var()
+            }
+            Lit::Bool(_) => Ty::bool(),
+            Lit::Char(_) => Ty::new(TyKind::Char),
+            Lit::Byte(_) => Ty::int(IntTy::U8),
+            Lit::Str(_) => Ty::mk_ref(Region::Erased, Mutbl::Not, Ty::new(TyKind::Str)),
+            Lit::ByteStr(b) => Ty::mk_ref(
+                Region::Erased,
+                Mutbl::Not,
+                Ty::new(TyKind::Array(Ty::int(IntTy::U8), Const::Val(b.len() as u64))),
+            ),
+        }
+    }
+
+    fn own_substs_with(&mut self, d: DefId, parent: &[GenericArg], explicit: Option<&Vec<hir::GenericArgHir>>, span: Span) -> Substs {
+        let g = self.tcx.generics_of(d).clone();
+        let mut out: Vec<GenericArg> = parent.to_vec();
+        let own_nonlt: Vec<&GenericParamDef> = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime).collect();
+        if let Some(ex) = explicit {
+            if ex.len() != own_nonlt.len() {
+                self.err(
+                    Diagnostic::error("E2010", "typeck-wrong-generic-count")
+                        .arg("name", self.tcx.def_name(d))
+                        .arg("expected", own_nonlt.len())
+                        .arg("found", ex.len())
+                        .span(span),
+                );
+            }
+        }
+        let mut it = explicit.map(|v| v.iter()).into_iter().flatten();
+        for p in &g.params {
+            out.push(match &p.kind {
+                GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
+                GenericParamKind::Type => match it.next() {
+                    Some(hir::GenericArgHir::Ty(t)) => {
+                        let t = self.instantiate_holes(t);
+                        GenericArg::Ty(t)
+                    }
+                    _ => GenericArg::Ty(self.inf.new_var()),
+                },
+                GenericParamKind::Const(_) => match it.next() {
+                    Some(hir::GenericArgHir::Const(v)) => GenericArg::Const(Const::Val(*v)),
+                    _ => GenericArg::Const(self.inf.new_const_var()),
+                },
+            });
+        }
+        out.into()
+    }
+
+    fn check_path(&mut self, e: ExprId, res: Res, generic_args: Option<&Vec<hir::GenericArgHir>>, span: Span) -> Ty {
+        let Res::Def(d) = res else {
+            self.res.tainted = true;
+            return Ty::error();
+        };
+        let def = self.tcx.def(d);
+        match def.kind {
+            DefKind::Fn | DefKind::AssocFn => {
+                let parent_substs: Vec<GenericArg> = match def.parent {
+                    Some(p) => {
+                        let s = self.tcx.fresh_substs_for(&mut self.inf, p);
+                        s.to_vec()
+                    }
+                    None => vec![],
+                };
+                let substs = self.own_substs_with(d, &parent_substs, generic_args, span);
+                self.register_predicates(d, &substs, span);
+                self.res.callees.insert(e, (d, substs.clone()));
+                Ty::new(TyKind::FnDef(d, substs))
+            }
+            DefKind::Const => {
+                if let Some(t) = self.tcx.const_tys.get(&d) {
+                    self.res.callees.insert(e, (d, empty_substs()));
+                    erase_regions(t)
+                } else {
+                    self.err(Diagnostic::error("E2027", "typeck-const-needs-type").arg("name", &def.name).span(span));
+                    Ty::error()
+                }
+            }
+            DefKind::Struct | DefKind::Variant => {
+                let adt_def = if def.kind == DefKind::Struct { d } else { def.parent.unwrap() };
+                let substs = self.own_substs_with(adt_def, &[], generic_args, span);
+                let adt = self.tcx.adt(adt_def);
+                let vi = adt.variant_index(d).unwrap_or(0);
+                self.res.callees.insert(e, (d, substs.clone()));
+                match adt.variants[vi].ctor {
+                    CtorKind::Unit => Ty::new(TyKind::Adt(adt_def, substs)),
+                    CtorKind::Tuple => Ty::new(TyKind::FnDef(d, substs)),
+                    CtorKind::Named => {
+                        self.err(
+                            Diagnostic::error("E2028", "typeck-struct-variant-as-value")
+                                .arg("name", self.tcx.def_name(d))
+                                .span(span),
+                        );
+                        Ty::error()
+                    }
+                }
+            }
+            _ => {
+                self.err(Diagnostic::error("E1016", "resolve-type-as-value").arg("name", self.tcx.def_name(d)).span(span));
+                Ty::error()
+            }
+        }
+    }
+
+    /// 型に対する関連関数（T.new()、String.from(...)）
+    fn check_type_relative(&mut self, e: ExprId, ty: &Ty, name: &tsr_syntax::ast::Ident, ga: Option<&Vec<hir::GenericArgHir>>, span: Span) -> Ty {
+        let ty = self.shallow(ty);
+        // 固有 impl
+        if let Some(st) = simplify_ty(&ty) {
+            let imps = self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default();
+            for imp in imps {
+                let Some(m) = self.tcx.impls[&imp].items.get(&name.name).copied() else { continue };
+                if self.tcx.def(m).kind == DefKind::Const {
+                    let mut probe = self.inf.clone();
+                    let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
+                    let ist = subst(&self.tcx.impls[&imp].self_ty, &fresh);
+                    if probe.unify(&ist, &ty).is_err() {
+                        continue;
+                    }
+                    self.inf = probe;
+                    self.check_visibility(m, span);
+                    self.res.callees.insert(e, (m, fresh.clone()));
+                    return match self.tcx.const_tys.get(&m) {
+                        Some(t) => erase_regions(&subst(t, &fresh)),
+                        None => {
+                            self.err(Diagnostic::error("E2027", "typeck-const-needs-type").arg("name", &name.name).span(span));
+                            Ty::error()
+                        }
+                    };
+                }
+                if self.tcx.def(m).kind != DefKind::AssocFn {
+                    continue;
+                }
+                let mut probe = self.inf.clone();
+                let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
+                let ist = subst(&self.tcx.impls[&imp].self_ty, &fresh);
+                if probe.unify(&ist, &ty).is_err() {
+                    continue;
+                }
+                self.inf = probe;
+                self.check_visibility(m, span);
+                let substs = self.own_substs_with(m, &fresh, ga, span);
+                self.register_predicates(m, &substs, span);
+                self.res.callees.insert(e, (m, substs.clone()));
+                return Ty::new(TyKind::FnDef(m, substs));
+            }
+        }
+        // トレイトの関連関数：境界または impl から探す
+        let mut traits_with: Vec<(DefId, DefId)> = vec![];
+        for (tr, td) in &self.tcx.traits {
+            if let Some((_, m)) = td.methods.iter().find(|(n, _)| *n == name.name) {
+                traits_with.push((*tr, *m));
+            }
+        }
+        traits_with.sort();
+        for (tr, m) in traits_with {
+            let mut probe = self.inf.clone();
+            let tsub = self.tcx.fresh_substs_for(&mut probe, tr);
+            let mut tsub_v = tsub.to_vec();
+            tsub_v[0] = GenericArg::Ty(ty.clone());
+            let trf = TraitRef { def: tr, substs: tsub_v.clone().into() };
+            match self.tcx.select(&mut probe, &self.env, &trf) {
+                SelectResult::Ok(_) => {
+                    self.inf = probe;
+                    let substs = self.own_substs_with(m, &tsub_v, ga, span);
+                    self.register_predicates(m, &substs, span);
+                    self.res.callees.insert(e, (m, substs.clone()));
+                    return Ty::new(TyKind::FnDef(m, substs));
+                }
+                _ => continue,
+            }
+        }
+        if !ty.has_error() {
+            self.err(
+                Diagnostic::error("E2029", "typeck-no-assoc-fn")
+                    .arg("name", &name.name)
+                    .arg("ty", self.ty_str(&ty))
+                    .span(name.span)
+                    .primary_label("typeck-no-assoc-fn.label"),
+            );
+        }
+        Ty::error()
+    }
+
+    fn check_visibility(&mut self, d: DefId, span: Span) {
+        let def = self.tcx.def(d);
+        if def.is_pub {
+            return;
+        }
+        let from = self.tcx.def(self.owner).module;
+        if !self.tcx.module_is_descendant(from, def.module) {
+            self.err(Diagnostic::error("E1019", "resolve-private").arg("name", self.tcx.def_name(d)).span(span));
+        }
+    }
+
+    fn check_call(&mut self, e: ExprId, callee: ExprId, args: &[ExprId], expect: &Expect) -> Ty {
+        let ct = self.check_expr(callee);
+        let ct = self.shallow(&ct);
+        let span = self.span(e);
+        match ct.kind() {
+            TyKind::FnDef(d, substs) => {
+                let d = *d;
+                let substs = substs.clone();
+                let Some((inputs, output)) = self.fn_def_sig(d, &substs) else { return Ty::error() };
+                // 戻り値の期待型を先に単一化すると、引数のクロージャ・リテラルの推論が進む
+                if let Some(t) = expect.only_has_type() {
+                    let mut probe = self.inf.clone();
+                    if probe.unify(&t, &output).is_ok() && !output.has_params() {
+                        let o = self.shallow(&output);
+                        if matches!(o.kind(), TyKind::Adt(..)) {
+                            self.inf = probe;
+                        }
+                    }
+                }
+                let (is_unsafe, variadic) = match self.tcx.def(d).kind {
+                    DefKind::Fn | DefKind::AssocFn => {
+                        let s = self.tcx.fn_sig(d);
+                        (s.is_unsafe, s.variadic)
+                    }
+                    _ => (false, false),
+                };
+                if is_unsafe && self.in_unsafe == 0 {
+                    self.err(
+                        Diagnostic::error("E5001", "unsafe-call-requires-unsafe")
+                            .arg("name", self.tcx.def_name(d))
+                            .span(span)
+                            .fix(span, format!("unsafe {{ {} }}", self.tcx.sm.snippet(span)), "unsafe-call-requires-unsafe.fix"),
+                    );
+                }
+                if self.comptime_floor.is_some() && self.tcx.fn_sigs.get(&d).map(|s| s.abi_c).unwrap_or(false) {
+                    self.err(Diagnostic::error("E4002", "comptime-io").arg("name", self.tcx.def_name(d)).span(span));
+                }
+                self.check_args(span, &inputs, args, variadic, d);
+                output
+            }
+            TyKind::FnPtr(sig) => {
+                let sig = sig.clone();
+                self.check_args(span, &sig.inputs, args, false, self.owner);
+                sig.output.clone()
+            }
+            TyKind::Closure(_, idx, _) => {
+                let info = self.res.closures.get(idx).cloned();
+                match info {
+                    Some(ci) => {
+                        self.check_args(span, &ci.inputs, args, false, self.owner);
+                        ci.output
+                    }
+                    None => Ty::error(),
+                }
+            }
+            TyKind::Error => {
+                for a in args {
+                    self.check_expr(*a);
+                }
+                Ty::error()
+            }
+            _ => {
+                for a in args {
+                    self.check_expr(*a);
+                }
+                self.err(Diagnostic::error("E2021", "typeck-not-callable").arg("ty", self.ty_str(&ct)).span(self.span(callee)));
+                Ty::error()
+            }
+        }
+    }
+
+    fn check_args(&mut self, span: Span, inputs: &[Ty], args: &[ExprId], variadic: bool, d: DefId) {
+        if args.len() != inputs.len() && !(variadic && args.len() >= inputs.len()) {
+            self.err(
+                Diagnostic::error("E2030", "typeck-arg-count")
+                    .arg("name", self.tcx.def_name(d))
+                    .arg("expected", inputs.len())
+                    .arg("found", args.len())
+                    .span(span),
+            );
+        }
+        for (i, a) in args.iter().enumerate() {
+            match inputs.get(i) {
+                Some(t) => self.check_coerce(*a, t),
+                None => {
+                    self.check_expr(*a);
+                }
+            }
+        }
+    }
+
+    // ---------------- methods ----------------
+
+    /// 自動参照外しの列：(型, そこまでの調整)
+    fn autoderef_steps(&mut self, t: &Ty, span: Span) -> Vec<(Ty, Vec<Adjust>)> {
+        let mut out = vec![];
+        let mut cur = self.structurally_resolve(t, span);
+        let mut adj = vec![];
+        for _ in 0..8 {
+            out.push((cur.clone(), adj.clone()));
+            match cur.kind() {
+                TyKind::Ref(_, _, inner) => {
+                    adj.push(Adjust::Deref(None));
+                    cur = self.shallow(inner);
+                }
+                TyKind::Adt(..) => match self.overloaded_deref_target(&cur) {
+                    Some((target, m)) => {
+                        adj.push(Adjust::Deref(Some(m)));
+                        cur = self.shallow(&target);
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+            if matches!(cur.kind(), TyKind::Infer(InferTy::Var(_))) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// メソッドを探す：(メソッド, 代入, 受け手の調整)
+    fn lookup_method(&mut self, recv_ty: &Ty, name: &str, span: Span) -> Option<(DefId, Substs, Vec<Adjust>)> {
+        let steps = self.autoderef_steps(recv_ty, span);
+        for (s, adj) in &steps {
+            // 値渡しの探索：&U に対しては U の &self メソッドがそのまま当たる
+            if let TyKind::Ref(_, m, u) = s.kind() {
+                let u = self.shallow(u);
+                let allow = |k: SelfKind| k == SelfKind::Ref || (*m == Mutbl::Mut && k == SelfKind::RefMut);
+                if let Some((meth, ps)) = self.probe_step(&u, name, &allow) {
+                    let sk = self.tcx.fn_sig(meth).self_kind.unwrap();
+                    let mut adj = adj.clone();
+                    if *m == Mutbl::Mut && sk == SelfKind::Ref {
+                        adj.push(Adjust::Deref(None));
+                        adj.push(Adjust::Borrow(Mutbl::Not));
+                    } else if *m == Mutbl::Mut {
+                        // 可変参照の再借用
+                        adj.push(Adjust::Deref(None));
+                        adj.push(Adjust::Borrow(Mutbl::Mut));
+                    }
+                    return Some((meth, ps, adj));
+                }
+            }
+            if let Some((m, parent_substs)) = self.probe_step(s, name, &|_| true) {
+                let sk = self.tcx.fn_sig(m).self_kind;
+                let mut adj = adj.clone();
+                match sk {
+                    Some(SelfKind::Value) => {}
+                    Some(SelfKind::Ref) => adj.push(Adjust::Borrow(Mutbl::Not)),
+                    Some(SelfKind::RefMut) => adj.push(Adjust::Borrow(Mutbl::Mut)),
+                    None => return None,
+                }
+                return Some((m, parent_substs, adj));
+            }
+        }
+        None
+    }
+
+    fn probe_step(&mut self, s: &Ty, name: &str, allow: &dyn Fn(SelfKind) -> bool) -> Option<(DefId, Substs)> {
+        let ok_kind = |tcx: &Tcx, m: DefId| tcx.fn_sigs.get(&m).and_then(|x| x.self_kind).map(|k| allow(k)).unwrap_or(false);
+        // 1. 固有メソッド
+        if let Some(st) = simplify_ty(s) {
+            let imps = self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default();
+            for imp in imps {
+                let Some(m) = self.tcx.impls[&imp].items.get(name).copied() else { continue };
+                if !ok_kind(self.tcx, m) {
+                    continue;
+                }
+                let mut probe = self.inf.clone();
+                let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
+                let ist = subst(&self.tcx.impls[&imp].self_ty, &fresh);
+                if probe.unify(&ist, s).is_ok() {
+                    self.inf = probe;
+                    return Some((m, fresh));
+                }
+            }
+        }
+        // 2. 境界のトレイト（型引数）
+        let env_preds = self.env.preds.clone();
+        for p in &env_preds {
+            if p.self_ty() != *s {
+                continue;
+            }
+            if let Some((_, m)) = self.tcx.traits[&p.def].methods.iter().find(|(n, _)| n == name) {
+                if ok_kind(self.tcx, *m) {
+                    return Some((*m, p.substs.clone()));
+                }
+            }
+        }
+        // 3. impl のあるトレイト
+        let mut cands: Vec<(DefId, DefId)> = vec![];
+        for (tr, td) in &self.tcx.traits {
+            if let Some((_, m)) = td.methods.iter().find(|(n, _)| n == name) {
+                if ok_kind(self.tcx, *m) {
+                    cands.push((*tr, *m));
+                }
+            }
+        }
+        cands.sort();
+        let mut ambiguous_hit: Option<(DefId, Substs, InferTables)> = None;
+        for (tr, m) in cands {
+            let mut probe = self.inf.clone();
+            let fresh = self.tcx.fresh_substs_for(&mut probe, tr);
+            let mut v = fresh.to_vec();
+            v[0] = GenericArg::Ty(s.clone());
+            let trf = TraitRef { def: tr, substs: v.into() };
+            match self.tcx.select(&mut probe, &self.env, &trf) {
+                SelectResult::Ok(_) => {
+                    self.inf = probe;
+                    return Some((m, trf.substs));
+                }
+                SelectResult::Ambiguous => {
+                    if ambiguous_hit.is_none() {
+                        ambiguous_hit = Some((m, trf.substs.clone(), probe));
+                    }
+                }
+                SelectResult::NoImpl => {}
+            }
+        }
+        if let Some((m, substs, probe)) = ambiguous_hit {
+            // 整数リテラルなどで未確定：保留して進める
+            self.inf = probe;
+            let tr = self.tcx.def(m).parent.unwrap();
+            self.register(TraitRef { def: tr, substs: substs.clone() }, Span::DUMMY);
+            return Some((m, substs));
+        }
+        None
+    }
+
+    fn check_method_call(&mut self, e: ExprId, recv: ExprId, name: &tsr_syntax::ast::Ident, ga: Option<&Vec<hir::GenericArgHir>>, args: &[ExprId]) -> Ty {
+        let rt = self.check_expr(recv);
+        let span = self.span(e);
+        let rts = self.shallow(&rt);
+        if rts.is_error() {
+            for a in args {
+                self.check_expr(*a);
+            }
+            return Ty::error();
+        }
+        let Some((m, parent_substs, adj)) = self.lookup_method(&rt, &name.name, name.span) else {
+            for a in args {
+                self.check_expr(*a);
+            }
+            let rts = self.resolve(&rt);
+            if rts.has_error() {
+                return Ty::error();
+            }
+            let mut d = Diagnostic::error("E2036", "typeck-no-method")
+                .arg("name", &name.name)
+                .arg("ty", self.tcx.ty_str(&rts))
+                .span(name.span)
+                .primary_label("typeck-no-method.label");
+            // フィールドなら () を外す案内
+            if let TyKind::Adt(a, _) = rts.kind() {
+                if self.tcx.adt(*a).variants[0].fields.iter().any(|f| f.name == name.name) && !self.tcx.adt(*a).is_enum {
+                    d = d.note("typeck-no-method.is-field");
+                }
+            }
+            self.err(d);
+            return Ty::error();
+        };
+        self.check_visibility(m, name.span);
+        let substs = self.own_substs_with(m, &parent_substs, ga, span);
+        self.register_predicates(m, &substs, span);
+        let Some((inputs, output)) = self.fn_def_sig(m, &substs) else { return Ty::error() };
+        if self.tcx.fn_sig(m).is_unsafe && self.in_unsafe == 0 {
+            self.err(Diagnostic::error("E5001", "unsafe-call-requires-unsafe").arg("name", self.tcx.def_name(m)).span(span));
+        }
+        // 受け手
+        let mut adjusted = rt.clone();
+        for a in &adj {
+            adjusted = apply_adjust_ty(&self.shallow(&adjusted), a);
+        }
+        if let Some(Adjust::Borrow(Mutbl::Mut)) = adj.last() {
+            self.check_place_mutability_soft(recv);
+        }
+        for a in adj {
+            self.add_adjust(recv, a);
+        }
+        if let Some(first) = inputs.first() {
+            self.demand_eq(self.span(recv), first, &adjusted);
+        }
+        self.res.callees.insert(e, (m, substs));
+        self.check_args(span, &inputs[1.min(inputs.len())..], args, false, m);
+        output
+    }
+
+    // ---------------- fields ----------------
+
+    fn check_field(&mut self, e: ExprId, base: ExprId, name: &tsr_syntax::ast::Ident) -> Ty {
+        let bt = self.check_expr(base);
+        if self.shallow(&bt).is_error() {
+            return Ty::error();
+        }
+        let steps = self.autoderef_steps(&bt, self.span(base));
+        for (s, adj) in steps {
+            if let TyKind::Adt(d, substs) = s.kind() {
+                let adt = self.tcx.adt(*d);
+                if adt.is_enum {
+                    continue;
+                }
+                if let Some(i) = adt.variants[0].fields.iter().position(|f| f.name == name.name) {
+                    let f = &adt.variants[0].fields[i];
+                    let from = self.tcx.def(self.owner).module;
+                    if !f.is_pub && !self.tcx.module_is_descendant(from, self.tcx.def(*d).module) {
+                        self.err(
+                            Diagnostic::error("E1020", "resolve-private-field")
+                                .arg("name", &name.name)
+                                .arg("ty", self.tcx.def_name(*d))
+                                .span(name.span),
+                        );
+                    }
+                    for a in adj {
+                        self.add_adjust(base, a);
+                    }
+                    self.res.field_idx.insert(e, i);
+                    let ft = erase_regions(&subst(&f.ty, substs));
+                    return self.normalize(&ft);
+                }
+            }
+        }
+        let bts = self.resolve(&bt);
+        let mut d = Diagnostic::error("E2022", "typeck-no-field")
+            .arg("name", &name.name)
+            .arg("ty", self.tcx.ty_str(&bts))
+            .span(name.span)
+            .primary_label("typeck-no-field.label");
+        if let TyKind::Adt(a, _) = bts.kind() {
+            let names: Vec<String> = self.tcx.adt(*a).variants[0].fields.iter().map(|f| f.name.clone()).collect();
+            if let Some(h) = crate::resolve::best_match(&name.name, names.iter().map(|s| s.as_str())) {
+                d = d.arg("suggestion", &h).fix(name.span, &h, "resolve-did-you-mean");
+            }
+        }
+        self.err(d);
+        Ty::error()
+    }
+
+    fn check_tuple_field(&mut self, e: ExprId, base: ExprId, idx: u32) -> Ty {
+        let bt = self.check_expr(base);
+        if self.shallow(&bt).is_error() {
+            return Ty::error();
+        }
+        let steps = self.autoderef_steps(&bt, self.span(base));
+        for (s, adj) in steps {
+            let ft = match s.kind() {
+                TyKind::Tuple(v) => v.get(idx as usize).cloned(),
+                TyKind::Adt(d, substs) => {
+                    let adt = self.tcx.adt(*d);
+                    if !adt.is_enum && adt.variants[0].ctor == CtorKind::Tuple {
+                        adt.variants[0].fields.get(idx as usize).map(|f| erase_regions(&subst(&f.ty, substs)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ft) = ft {
+                for a in adj {
+                    self.add_adjust(base, a);
+                }
+                self.res.field_idx.insert(e, idx as usize);
+                return self.normalize(&ft);
+            }
+        }
+        let bts = self.resolve(&bt);
+        self.err(
+            Diagnostic::error("E2022", "typeck-no-field")
+                .arg("name", idx)
+                .arg("ty", self.tcx.ty_str(&bts))
+                .span(self.span(e)),
+        );
+        Ty::error()
+    }
+
+    fn check_index(&mut self, e: ExprId, base: ExprId, idx: ExprId) -> Ty {
+        let bt = self.check_expr(base);
+        let it = self.check_expr(idx);
+        if self.shallow(&bt).is_error() {
+            return Ty::error();
+        }
+        let steps = self.autoderef_steps(&bt, self.span(base));
+        let its = self.shallow(&it);
+        let idx_is_int = its.is_integral();
+        for (s, adj) in steps.iter() {
+            match s.kind() {
+                TyKind::Array(el, _) | TyKind::Slice(el) if idx_is_int => {
+                    self.demand_eq(self.span(idx), &Ty::usize(), &it);
+                    for a in adj.clone() {
+                        self.add_adjust(base, a);
+                    }
+                    return el.clone();
+                }
+                _ => {}
+            }
+            // Index トレイト
+            if let Some(index_tr) = self.tcx.lang("Index") {
+                let trf = TraitRef { def: index_tr, substs: vec![GenericArg::Ty(s.clone()), GenericArg::Ty(it.clone())].into() };
+                let mut probe = self.inf.clone();
+                if let SelectResult::Ok(_) = self.tcx.select(&mut probe, &self.env, &trf) {
+                    self.inf = probe;
+                    for a in adj.clone() {
+                        self.add_adjust(base, a);
+                    }
+                    let td = &self.tcx.traits[&index_tr];
+                    let m = td.methods.iter().find(|(n, _)| n == "index").map(|x| x.1).unwrap();
+                    let out_def = td.assoc_tys.iter().find(|(n, _)| n == "Output").map(|x| x.1).unwrap();
+                    let out = self.normalize(&Ty::new(TyKind::Projection(index_tr, trf.substs.clone(), out_def)));
+                    let index_mut = self.tcx.lang("IndexMut").and_then(|im| {
+                        let trm = TraitRef { def: im, substs: trf.substs.clone() };
+                        let mut p2 = self.inf.clone();
+                        match self.tcx.select(&mut p2, &self.env, &trm) {
+                            SelectResult::Ok(_) => {
+                                let mm = self.tcx.traits[&im].methods.iter().find(|(n, _)| n == "index_mut").map(|x| x.1)?;
+                                Some((mm, trm.substs))
+                            }
+                            _ => None,
+                        }
+                    });
+                    self.res.index_overloads.insert(e, IndexOverload { index: (m, trf.substs), index_mut });
+                    return out;
+                }
+            }
+        }
+        let bts = self.resolve(&bt);
+        self.err(
+            Diagnostic::error("E2017", "typeck-cannot-index")
+                .arg("ty", self.tcx.ty_str(&bts))
+                .arg("idx", self.ty_str(&it))
+                .span(self.span(e)),
+        );
+        Ty::error()
+    }
+
+    fn is_place_expr(&self, e: ExprId) -> bool {
+        match &self.body.expr(e).kind {
+            ExprKind::Local(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) => true,
+            ExprKind::Unary(UnOp::Deref, _) => true,
+            ExprKind::Error => true,
+            _ => false,
+        }
+    }
+
+    fn check_place_mutability(&mut self, _e: ExprId) {
+        // 可変性の検査は借用検査で行う（MIR上の位置で判定するため）
+    }
+    fn check_place_mutability_soft(&mut self, _e: ExprId) {}
+
+    // ---------------- operators ----------------
+
+    fn check_unary(&mut self, e: ExprId, op: UnOp, x: ExprId, expect: &Expect) -> Ty {
+        match op {
+            UnOp::Neg => {
+                if let ExprKind::Lit(l @ (Lit::Int(..) | Lit::Float(..))) = &self.body.expr(x).kind {
+                    let l = l.clone();
+                    let t = self.check_lit(x, &l, true, expect);
+                    // 負のリテラルとして範囲検査するため、元の正の登録を除く
+                    if let Some(pos) = self.int_lits.iter().rposition(|(id, _, _)| *id == x) {
+                        self.int_lits[pos].2 = true;
+                    }
+                    self.res.expr_tys[x as usize] = t.clone();
+                    self.check_neg_type(e, &t);
+                    return t;
+                }
+                let t = self.check_expr_with(x, expect.clone());
+                self.check_neg_type(e, &t);
+                t
+            }
+            UnOp::Not => {
+                let t = self.check_expr_with(x, expect.clone());
+                let s = self.shallow(&t);
+                if !matches!(s.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Infer(InferTy::Int(_)) | TyKind::Error) {
+                    self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "!").arg("ty", self.ty_str(&s)).span(self.span(e)));
+                }
+                t
+            }
+            UnOp::Deref => {
+                let t = self.check_expr(x);
+                let s = self.structurally_resolve(&t, self.span(x));
+                match s.kind() {
+                    TyKind::Ref(_, _, i) => i.clone(),
+                    TyKind::Ptr(_, i) => {
+                        if self.in_unsafe == 0 {
+                            self.err(
+                                Diagnostic::error("E5002", "unsafe-deref-raw")
+                                    .span(self.span(e))
+                                    .fix(self.span(e), format!("unsafe {{ {} }}", self.tcx.sm.snippet(self.span(e))), "unsafe-call-requires-unsafe.fix"),
+                            );
+                        }
+                        i.clone()
+                    }
+                    TyKind::Error => Ty::error(),
+                    _ => match self.overloaded_deref_target(&s) {
+                        Some((target, m)) => {
+                            self.res.deref_overloads.insert(e, m);
+                            target
+                        }
+                        None => {
+                            self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "*").arg("ty", self.ty_str(&s)).span(self.span(e)));
+                            Ty::error()
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    fn check_neg_type(&mut self, e: ExprId, t: &Ty) {
+        let s = self.shallow(t);
+        match s.kind() {
+            TyKind::Int(i) if !i.signed() => {
+                self.err(Diagnostic::error("E2004", "typeck-neg-unsigned").arg("ty", i.name()).span(self.span(e)));
+            }
+            TyKind::Int(_) | TyKind::Float(_) | TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error => {}
+            TyKind::Adt(..) => {
+                if let Some(k) = self.lookup_unary_trait("Neg", "neg", &s, self.span(e)) {
+                    self.res.op_kinds.insert(e, k);
+                }
+            }
+            _ => self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "-").arg("ty", self.ty_str(&s)).span(self.span(e))),
+        }
+    }
+
+    fn lookup_unary_trait(&mut self, tr_name: &str, m_name: &str, t: &Ty, span: Span) -> Option<OpKind> {
+        let tr = self.tcx.lang(tr_name)?;
+        let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t.clone())].into() };
+        match self.tcx.select(&mut self.inf, &self.env, &trf) {
+            SelectResult::Ok(_) => {
+                let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == m_name)?.1;
+                Some(OpKind::Overloaded { method: m, substs: trf.substs, by_ref: false, negate: false })
+            }
+            _ => {
+                self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", tr_name).arg("ty", self.ty_str(t)).span(span));
+                None
+            }
+        }
+    }
+
+    fn check_builtin_arith(&mut self, _e: ExprId, op: BinOp, t: &Ty, span: Span) {
+        let s = self.shallow(t);
+        let ok = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => s.is_numeric(),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => s.is_integral() || matches!(s.kind(), TyKind::Bool),
+            BinOp::Shl | BinOp::Shr => s.is_integral(),
+            _ => true,
+        };
+        if !ok && !s.is_error() {
+            self.err(Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", op.symbol()).arg("ty", self.ty_str(&s)).span(span));
+        }
+    }
+
+    fn op_trait_name(op: BinOp) -> Option<(&'static str, &'static str)> {
+        Some(match op {
+            BinOp::Add => ("Add", "add"),
+            BinOp::Sub => ("Sub", "sub"),
+            BinOp::Mul => ("Mul", "mul"),
+            BinOp::Div => ("Div", "div"),
+            BinOp::Rem => ("Rem", "rem"),
+            _ => return None,
+        })
+    }
+
+    fn lookup_op_trait(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Option<OpKind> {
+        let (tn, mn) = Self::op_trait_name(op)?;
+        let tr = self.tcx.lang(tn)?;
+        let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(lt.clone())].into() };
+        match self.tcx.select(&mut self.inf, &self.env, &trf) {
+            SelectResult::Ok(_) => {
+                self.demand_eq(span, lt, rt);
+                let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| *n == mn)?.1;
+                Some(OpKind::Overloaded { method: m, substs: trf.substs, by_ref: false, negate: false })
+            }
+            _ => None,
+        }
+    }
+
+    fn check_binary(&mut self, e: ExprId, op: BinOp, a: ExprId, b: ExprId, expect: &Expect) -> Ty {
+        let span = self.span(e);
+        match op {
+            BinOp::And | BinOp::Or => {
+                self.check_has_type(a, &Ty::bool());
+                let d = self.diverges;
+                self.check_has_type(b, &Ty::bool());
+                self.diverges = d;
+                Ty::bool()
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let lt = self.check_expr(a);
+                let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
+                // 参照同士はその先を比較する
+                let mut l = self.shallow(&lt);
+                let mut r = self.shallow(&rt);
+                let mut depth = 0;
+                while let (TyKind::Ref(_, _, li), TyKind::Ref(_, _, ri)) = (l.kind(), r.kind()) {
+                    let (li, ri) = (li.clone(), ri.clone());
+                    l = self.shallow(&li);
+                    r = self.shallow(&ri);
+                    depth += 1;
+                }
+                let builtin = matches!(
+                    l.kind(),
+                    TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Ptr(..) | TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error
+                ) || l.is_unit();
+                if builtin && depth == 0 {
+                    self.demand_eq(span, &l, &r);
+                    return Ty::bool();
+                }
+                self.demand_eq(span, &l, &r);
+                // Eq / Ord トレイト（引数は参照で渡す）
+                let (tn, mn, negate) = match op {
+                    BinOp::Eq => ("Eq", "eq", false),
+                    BinOp::Ne => ("Eq", "eq", true),
+                    BinOp::Lt => ("Ord", "lt", false),
+                    BinOp::Le => ("Ord", "le", false),
+                    BinOp::Gt => ("Ord", "gt", false),
+                    _ => ("Ord", "ge", false),
+                };
+                let Some(tr) = self.tcx.lang(tn) else { return Ty::bool() };
+                let l = self.resolve(&l);
+                let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(l.clone())].into() };
+                let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| *n == mn).map(|x| x.1).unwrap();
+                self.register(trf.clone(), span);
+                self.res.op_kinds.insert(e, OpKind::Overloaded { method: m, substs: trf.substs, by_ref: true, negate });
+                // 参照の深さ分だけ参照外しの調整を付ける
+                for _ in 0..depth {
+                    self.add_adjust(a, Adjust::Deref(None));
+                    self.add_adjust(b, Adjust::Deref(None));
+                }
+                Ty::bool()
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let lt = self.check_expr_with(a, expect.clone());
+                let rt = self.check_expr(b);
+                let ls = self.shallow(&lt);
+                let rs = self.shallow(&rt);
+                if !ls.is_integral() && !ls.is_error() || !rs.is_integral() && !rs.is_error() {
+                    self.err(Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", op.symbol()).arg("ty", self.ty_str(&ls)).span(span));
+                }
+                lt
+            }
+            _ => {
+                let lt = self.check_expr_with(a, expect.clone());
+                let ls = self.shallow(&lt);
+                if matches!(ls.kind(), TyKind::Adt(..) | TyKind::Param(..)) {
+                    let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
+                    return match self.lookup_op_trait(op, &ls, &rt, span) {
+                        Some(k) => {
+                            let OpKind::Overloaded { method, ref substs, .. } = k else { unreachable!() };
+                            let _ = method;
+                            let tr = self.tcx.lang(Self::op_trait_name(op).unwrap().0).unwrap();
+                            let out_def = self.tcx.traits[&tr].assoc_tys.iter().find(|(n, _)| n == "Output").map(|x| x.1);
+                            let out = match out_def {
+                                Some(od) => self.normalize(&Ty::new(TyKind::Projection(tr, substs.clone(), od))),
+                                None => ls.clone(),
+                            };
+                            self.res.op_kinds.insert(e, k);
+                            out
+                        }
+                        None => {
+                            self.err(
+                                Diagnostic::error("E2025", "typeck-binop-unsupported")
+                                    .arg("op", op.symbol())
+                                    .arg("ty", self.ty_str(&ls))
+                                    .span(span),
+                            );
+                            Ty::error()
+                        }
+                    };
+                }
+                let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
+                self.demand_eq(self.span(b), &lt, &rt);
+                self.check_builtin_arith(e, op, &lt, span);
+                lt
+            }
+        }
+    }
+
+    // ---------------- blocks ----------------
+
+    fn check_block(&mut self, e: ExprId, stmts: &[Stmt], tail: Option<ExprId>, unsafe_: bool, expect: &Expect) -> Ty {
+        if unsafe_ {
+            self.in_unsafe += 1;
+            if self.comptime_floor.is_some() {
+                self.err(Diagnostic::error("E4003", "comptime-unsafe").span(self.span(e)));
+            }
+        }
+        let saved_div = self.diverges;
+        self.diverges = false;
+        for s in stmts {
+            match s {
+                Stmt::Let { pat, ty, init, span } => {
+                    let t = match ty {
+                        Some(t) => self.instantiate_holes(t),
+                        None => self.inf.new_var(),
+                    };
+                    if let Some(i) = init {
+                        if ty.is_some() {
+                            self.check_coerce(*i, &t);
+                        } else {
+                            let it = self.check_expr(*i);
+                            let its = self.shallow(&it);
+                            if its.is_never() {
+                                self.add_adjust(*i, Adjust::NeverToAny);
+                            } else {
+                                self.demand_eq(*span, &t, &it);
+                            }
+                        }
+                    }
+                    self.check_pat(*pat, &t, BindingMode::ByValue);
+                    self.check_irrefutable(*pat);
+                }
+                Stmt::Expr { expr, .. } => {
+                    let t = self.check_expr(*expr);
+                    self.check_must_use(*expr, &t);
+                }
+            }
+        }
+        let stmt_div = self.diverges;
+        let t = match tail {
+            Some(x) => {
+                let unit_expected = matches!(expect.only_has_type().map(|t| self.shallow(&t)), Some(t) if t.is_unit());
+                if unit_expected {
+                    let t = self.check_expr(x);
+                    let s = self.shallow(&t);
+                    if !s.is_unit() && !s.is_never() && !s.is_error() {
+                        if matches!(s.kind(), TyKind::Infer(_)) {
+                            self.demand_eq(self.span(x), &Ty::unit(), &s);
+                        } else {
+                            self.check_must_use(x, &t);
+                            self.res.discarded_tails.insert(e);
+                        }
+                        Ty::unit()
+                    } else {
+                        t
+                    }
+                } else {
+                    self.check_expr_with(x, expect.clone())
+                }
+            }
+            None => {
+                if stmt_div {
+                    Ty::never()
+                } else {
+                    Ty::unit()
+                }
+            }
+        };
+        if unsafe_ {
+            self.in_unsafe -= 1;
+        }
+        self.diverges = saved_div || stmt_div || self.diverges;
+        t
+    }
+
+    fn check_must_use(&mut self, e: ExprId, t: &Ty) {
+        let s = self.resolve(t);
+        if self.tcx.is_result(&s) && !matches!(self.body.expr(e).kind, ExprKind::Assign(..) | ExprKind::AssignOp(..)) {
+            let sp = self.span(e);
+            self.err(
+                Diagnostic::error("E2006", "typeck-unused-result")
+                    .span(sp)
+                    .primary_label("typeck-unused-result.label")
+                    .fix(sp.shrink_to_lo(), "let _ = ", "typeck-unused-result.fix"),
+            );
+        }
+    }
+
+    // ---------------- struct literals ----------------
+
+    fn check_struct_lit(&mut self, e: ExprId, res: Res, ty: Option<&Ty>, fields: &[(tsr_syntax::ast::Ident, ExprId)], base: Option<ExprId>, span: Span) -> Ty {
+        let Res::Def(d) = res else {
+            for (_, x) in fields {
+                self.check_expr(*x);
+            }
+            return Ty::error();
+        };
+        let def = self.tcx.def(d);
+        let (adt_def, vi) = match def.kind {
+            DefKind::Struct => (d, 0usize),
+            DefKind::Variant => {
+                let p = def.parent.unwrap();
+                (p, self.tcx.adt(p).variant_index(d).unwrap())
+            }
+            _ => {
+                self.err(Diagnostic::error("E1015", "resolve-not-a-struct").span(span));
+                return Ty::error();
+            }
+        };
+        let substs = match ty {
+            Some(t) => {
+                let t = self.instantiate_holes(t);
+                match t.kind() {
+                    TyKind::Adt(_, s) => s.clone(),
+                    _ => self.tcx.fresh_substs_for(&mut self.inf, adt_def),
+                }
+            }
+            None => self.tcx.fresh_substs_for(&mut self.inf, adt_def),
+        };
+        let adt = self.tcx.adt(adt_def);
+        let v = &adt.variants[vi];
+        let mut seen = vec![false; v.fields.len()];
+        let mut idxs = vec![];
+        let from = self.tcx.def(self.owner).module;
+        for (name, x) in fields {
+            match v.fields.iter().position(|f| f.name == name.name) {
+                Some(i) => {
+                    if seen[i] {
+                        self.err(Diagnostic::error("E2037", "typeck-field-twice").arg("name", &name.name).span(name.span));
+                    }
+                    seen[i] = true;
+                    let f = &v.fields[i];
+                    if !f.is_pub && !self.tcx.module_is_descendant(from, self.tcx.def(adt_def).module) {
+                        self.err(
+                            Diagnostic::error("E1020", "resolve-private-field")
+                                .arg("name", &name.name)
+                                .arg("ty", self.tcx.def_name(adt_def))
+                                .span(name.span),
+                        );
+                    }
+                    let ft = erase_regions(&subst(&f.ty, &substs));
+                    let ft = self.normalize(&ft);
+                    self.check_coerce(*x, &ft);
+                    idxs.push(i);
+                }
+                None => {
+                    self.check_expr(*x);
+                    let names: Vec<String> = v.fields.iter().map(|f| f.name.clone()).collect();
+                    let mut dg = Diagnostic::error("E2022", "typeck-no-field")
+                        .arg("name", &name.name)
+                        .arg("ty", self.tcx.def_name(d))
+                        .span(name.span);
+                    if let Some(h) = crate::resolve::best_match(&name.name, names.iter().map(|s| s.as_str())) {
+                        dg = dg.arg("suggestion", &h).fix(name.span, &h, "resolve-did-you-mean");
+                    }
+                    self.err(dg);
+                    idxs.push(usize::MAX);
+                }
+            }
+        }
+        let ty = Ty::new(TyKind::Adt(adt_def, substs));
+        match base {
+            Some(b) => {
+                self.check_coerce(b, &ty);
+            }
+            None => {
+                let missing: Vec<String> = v.fields.iter().zip(&seen).filter(|(_, s)| !**s).map(|(f, _)| f.name.clone()).collect();
+                if !missing.is_empty() {
+                    self.err(
+                        Diagnostic::error("E2038", "typeck-missing-fields")
+                            .arg("fields", missing.join(", "))
+                            .arg("ty", self.tcx.def_name(d))
+                            .span(span),
+                    );
+                }
+            }
+        }
+        self.res.struct_lits.insert(e, (adt_def, vi, idxs));
+        ty
+    }
+
+    // ---------------- for / try ----------------
+
+    fn check_for(&mut self, e: ExprId, pat: PatId, iter: ExprId, body: ExprId) {
+        let it = self.check_expr(iter);
+        let span = self.span(iter);
+        let its = self.structurally_resolve(&it, span);
+        let (Some(iter_tr), Some(into_tr)) = (self.tcx.lang("Iterator"), self.tcx.lang("IntoIterator")) else { return };
+        let mut into_iter = None;
+        let iter_ty;
+        let trf = TraitRef { def: iter_tr, substs: vec![GenericArg::Ty(its.clone())].into() };
+        let mut probe = self.inf.clone();
+        if its.is_error() {
+            iter_ty = Ty::error();
+        } else if let SelectResult::Ok(_) = self.tcx.select(&mut probe, &self.env, &trf) {
+            self.inf = probe;
+            iter_ty = its.clone();
+        } else {
+            let trf2 = TraitRef { def: into_tr, substs: vec![GenericArg::Ty(its.clone())].into() };
+            let mut probe = self.inf.clone();
+            match self.tcx.select(&mut probe, &self.env, &trf2) {
+                SelectResult::Ok(_) => {
+                    self.inf = probe;
+                    let td = &self.tcx.traits[&into_tr];
+                    let m = td.methods.iter().find(|(n, _)| n == "into_iter").unwrap().1;
+                    let ad = td.assoc_tys.iter().find(|(n, _)| n == "IntoIter").unwrap().1;
+                    iter_ty = self.normalize(&Ty::new(TyKind::Projection(into_tr, trf2.substs.clone(), ad)));
+                    into_iter = Some((m, trf2.substs));
+                }
+                _ => {
+                    self.err(Diagnostic::error("E2039", "typeck-not-iterable").arg("ty", self.ty_str(&its)).span(span));
+                    iter_ty = Ty::error();
+                }
+            }
+        }
+        let item_ty = if iter_ty.is_error() {
+            Ty::error()
+        } else {
+            let td = &self.tcx.traits[&iter_tr];
+            let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;
+            self.normalize(&Ty::new(TyKind::Projection(iter_tr, vec![GenericArg::Ty(iter_ty.clone())].into(), ad)))
+        };
+        self.check_pat(pat, &item_ty, BindingMode::ByValue);
+        self.check_irrefutable(pat);
+        let next = self.tcx.traits[&iter_tr].methods.iter().find(|(n, _)| n == "next").unwrap().1;
+        self.loops.push(LoopCtx { break_ty: None, is_loop: false, has_break: false });
+        let bt = self.check_expr_with(body, Expect::Has(Ty::unit()));
+        self.unit_block_result(body, &bt);
+        self.loops.pop();
+        self.diverges = false;
+        self.res.for_info.insert(e, ForInfo { into_iter, next: (next, vec![GenericArg::Ty(iter_ty.clone())].into()), iter_ty, item_ty });
+    }
+
+    fn check_try(&mut self, e: ExprId, x: ExprId, span: Span) -> Ty {
+        let t = self.check_expr(x);
+        let s = self.structurally_resolve(&t, self.span(x));
+        let ret = self.closure_rets.last().cloned().unwrap_or_else(|| self.ret_ty.clone());
+        let rs = self.shallow(&ret);
+        let (Some(opt), Some(resl)) = (self.tcx.lang("Option"), self.tcx.lang("Result")) else { return Ty::error() };
+        match s.kind() {
+            TyKind::Adt(d, sub) if *d == resl => {
+                let ok = sub[0].ty();
+                let err = sub[1].ty();
+                match rs.kind() {
+                    TyKind::Adt(rd, rsub) if *rd == resl => {
+                        let ret_err = rsub[1].ty();
+                        let mut probe = self.inf.clone();
+                        let from = if probe.unify(&ret_err, &err).is_ok() {
+                            self.inf = probe;
+                            None
+                        } else {
+                            // From による変換
+                            let Some(from_tr) = self.tcx.lang("From") else { return ok };
+                            let trf = TraitRef { def: from_tr, substs: vec![GenericArg::Ty(ret_err.clone()), GenericArg::Ty(err.clone())].into() };
+                            match self.tcx.select(&mut self.inf, &self.env, &trf) {
+                                SelectResult::Ok(_) | SelectResult::Ambiguous => {
+                                    let m = self.tcx.traits[&from_tr].methods.iter().find(|(n, _)| n == "from").unwrap().1;
+                                    Some((m, trf.substs))
+                                }
+                                SelectResult::NoImpl => {
+                                    self.err(
+                                        Diagnostic::error("E2041", "typeck-try-convert")
+                                            .arg("from", self.ty_str(&err))
+                                            .arg("to", self.ty_str(&ret_err))
+                                            .span(span)
+                                            .note("typeck-try-convert.note"),
+                                    );
+                                    None
+                                }
+                            }
+                        };
+                        self.res.try_info.insert(e, TryInfo { is_option: false, from, ok_ty: ok.clone(), err_ty: err });
+                        ok
+                    }
+                    TyKind::Error => ok,
+                    _ => {
+                        self.err(Diagnostic::error("E2024", "typeck-try-wrong-return").arg("ty", self.ty_str(&rs)).span(span));
+                        ok
+                    }
+                }
+            }
+            TyKind::Adt(d, sub) if *d == opt => {
+                let some = sub[0].ty();
+                match rs.kind() {
+                    TyKind::Adt(rd, _) if *rd == opt => {}
+                    TyKind::Error => {}
+                    _ => {
+                        self.err(Diagnostic::error("E2024", "typeck-try-wrong-return").arg("ty", self.ty_str(&rs)).span(span));
+                    }
+                }
+                self.res.try_info.insert(e, TryInfo { is_option: true, from: None, ok_ty: some.clone(), err_ty: Ty::unit() });
+                some
+            }
+            TyKind::Error => Ty::error(),
+            _ => {
+                self.err(Diagnostic::error("E2024", "typeck-try-on-non-result").arg("ty", self.ty_str(&s)).span(span));
+                Ty::error()
+            }
+        }
+    }
+
+    fn check_closure(&mut self, e: ExprId, params: &[(PatId, Option<Ty>)], ret: Option<&Ty>, body: ExprId, first_local: LocalId, expect: &Expect) -> Ty {
+        // 期待型が関数ポインタなら引数型を伝播する
+        let exp_sig = match expect.only_has_type().map(|t| self.shallow(&t)) {
+            Some(t) => match t.kind() {
+                TyKind::FnPtr(s) if s.inputs.len() == params.len() => Some(s.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut inputs = vec![];
+        for (i, (p, t)) in params.iter().enumerate() {
+            let t = match t {
+                Some(t) => self.instantiate_holes(t),
+                None => match &exp_sig {
+                    Some(s) => s.inputs[i].clone(),
+                    None => self.inf.new_var(),
+                },
+            };
+            self.check_pat(*p, &t, BindingMode::ByValue);
+            inputs.push(t);
+        }
+        let output = match ret {
+            Some(t) => self.instantiate_holes(t),
+            None => match &exp_sig {
+                Some(s) => s.output.clone(),
+                None => self.inf.new_var(),
+            },
+        };
+        self.res.closures.insert(e, ClosureInfo { inputs: inputs.clone(), output: output.clone() });
+        self.closure_rets.push(output.clone());
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_div = self.diverges;
+        let saved_floor = self.closure_floor.replace(first_local);
+        self.check_coerce(body, &output);
+        self.closure_floor = saved_floor;
+        self.diverges = saved_div;
+        self.loops = saved_loops;
+        self.closure_rets.pop();
+        // v0.1 のクロージャは外側の変数を捕捉しない：関数ポインタとして扱う
+        Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })))
+    }
+
+    // ---------------- builtins (書式化) ----------------
+
+    fn check_builtin(&mut self, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) -> Ty {
+        let (fmt_start, ret) = match kind {
+            Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => (0, Ty::unit()),
+            Builtin::Format => (0, self.tcx.string_ty()),
+            Builtin::Panic | Builtin::Unreachable | Builtin::Todo => (0, Ty::never()),
+            Builtin::Assert => (1, Ty::unit()),
+            Builtin::AssertEq => (2, Ty::unit()),
+            Builtin::SizeOf | Builtin::TypeName => (0, Ty::usize()),
+        };
+        if self.comptime_floor.is_some() && matches!(kind, Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln) {
+            self.err(Diagnostic::error("E4002", "comptime-io").arg("name", format!("{:?}", kind).to_lowercase()).span(span));
+        }
+        if kind == Builtin::Assert {
+            match args.first() {
+                Some(c) => {
+                    self.check_has_type(*c, &Ty::bool());
+                }
+                None => self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "assert").arg("expected", 1).arg("found", 0).span(span)),
+            }
+        }
+        let mut arg_fns = vec![];
+        if kind == Builtin::AssertEq {
+            if args.len() < 2 {
+                self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "assert_eq").arg("expected", 2).arg("found", args.len()).span(span));
+                return ret;
+            }
+            let a = self.check_expr(args[0]);
+            let b = self.check_expr_with(args[1], Expect::Has(a.clone()));
+            self.demand_eq(self.span(args[1]), &a, &b);
+            // 比較は Eq、失敗時の表示は Debug
+            for tn in ["Eq", "Debug"] {
+                if let Some(tr) = self.tcx.lang(tn) {
+                    let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(a.clone())].into() };
+                    self.register(trf.clone(), span);
+                    let mname = if tn == "Eq" { "eq" } else { "fmt" };
+                    let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == mname).unwrap().1;
+                    arg_fns.push((m, trf.substs));
+                }
+            }
+        }
+        // 書式文字列
+        let mut pieces = vec![];
+        if args.len() > fmt_start {
+            let fs = args[fmt_start];
+            let lit = match &self.body.expr(fs).kind {
+                ExprKind::Lit(Lit::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+            self.check_expr(fs);
+            let Some(lit) = lit else {
+                self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(self.span(fs)));
+                for a in &args[fmt_start + 1..] {
+                    self.check_expr(*a);
+                }
+                return ret;
+            };
+            match parse_fmt(&lit) {
+                Ok(p) => pieces = p,
+                Err(msg) => {
+                    self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", msg).span(self.span(fs)));
+                }
+            }
+            let n_holes = pieces.iter().filter(|p| matches!(p, FmtPiece::Arg { .. })).count();
+            let rest = &args[fmt_start + 1..];
+            if n_holes != rest.len() {
+                self.err(
+                    Diagnostic::error("E2062", "typeck-fmt-arg-count")
+                        .arg("holes", n_holes)
+                        .arg("args", rest.len())
+                        .span(self.span(fs)),
+                );
+            }
+            let mut hole_kinds = pieces.iter().filter_map(|p| if let FmtPiece::Arg { debug, .. } = p { Some(*debug) } else { None });
+            for a in rest {
+                let t = self.check_expr(*a);
+                let debug = hole_kinds.next().unwrap_or(false);
+                let tn = if debug { "Debug" } else { "Display" };
+                if let Some(tr) = self.tcx.lang(tn) {
+                    let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t.clone())].into() };
+                    self.register(trf.clone(), self.span(*a));
+                    let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == "fmt").unwrap().1;
+                    arg_fns.push((m, trf.substs));
+                }
+            }
+        } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln {
+            self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(span));
+        }
+        self.res.fmt_info.insert(e, FmtInfo { pieces, arg_fns, first_arg: fmt_start });
+        ret
+    }
+
+    // ================= patterns =================
+
+    fn check_pat(&mut self, p: PatId, expected: &Ty, def_bm: BindingMode) {
+        let pat = self.body.pat(p).clone();
+        let mut expected = expected.clone();
+        let mut bm = def_bm;
+        // マッチの省略記法：参照でない型のパターンが参照に当たったら暗黙に参照を外す
+        let peels = matches!(
+            pat.kind,
+            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Tuple(..) | PatKind::Path(_) | PatKind::Range { .. }
+        ) || matches!(&pat.kind, PatKind::Lit(l, _) if !matches!(l, Lit::Str(_)));
+        if peels {
+            let mut derefs = vec![];
+            loop {
+                let s = self.shallow(&expected);
+                match s.kind() {
+                    TyKind::Ref(_, m, inner) => {
+                        derefs.push(*m);
+                        bm = match (bm, m) {
+                            (BindingMode::ByRef(Mutbl::Not), _) => BindingMode::ByRef(Mutbl::Not),
+                            (_, m) => BindingMode::ByRef(*m),
+                        };
+                        expected = inner.clone();
+                    }
+                    _ => break,
+                }
+            }
+            if !derefs.is_empty() {
+                self.res.pat_derefs.insert(p, derefs);
+            }
+        }
+        let t = match &pat.kind {
+            PatKind::Wild | PatKind::Error => expected.clone(),
+            PatKind::Binding { local, sub } => {
+                let mutable = self.body.locals[*local as usize].mutable;
+                let mode = if mutable { BindingMode::ByValue } else { bm };
+                self.res.binding_modes.insert(p, mode);
+                let lt = match mode {
+                    BindingMode::ByValue => expected.clone(),
+                    BindingMode::ByRef(m) => Ty::mk_ref(Region::Erased, m, expected.clone()),
+                };
+                // or パターンで共有される局所変数は型を単一化する
+                let prev = self.res.local_tys[*local as usize].clone();
+                if prev.is_error() {
+                    self.res.local_tys[*local as usize] = lt;
+                } else {
+                    self.demand_eq(pat.span, &prev, &lt);
+                }
+                if let Some(s) = sub {
+                    self.check_pat(*s, &expected, bm);
+                }
+                expected.clone()
+            }
+            PatKind::Lit(l, neg) => {
+                let lt = match l {
+                    Lit::Str(_) => Ty::mk_ref(Region::Erased, Mutbl::Not, Ty::new(TyKind::Str)),
+                    _ => {
+                        let fake = 0;
+                        let _ = fake;
+                        self.lit_ty_for_pat(l, &expected)
+                    }
+                };
+                if *neg {
+                    if let TyKind::Int(i) = self.shallow(&lt).kind() {
+                        if !i.signed() {
+                            self.err(Diagnostic::error("E2004", "typeck-neg-unsigned").arg("ty", i.name()).span(pat.span));
+                        }
+                    }
+                }
+                self.demand_eq(pat.span, &expected, &lt);
+                expected.clone()
+            }
+            PatKind::Range { lo, hi, .. } => {
+                let a = self.lit_ty_for_pat(&lo.0, &expected);
+                let b = self.lit_ty_for_pat(&hi.0, &expected);
+                self.demand_eq(pat.span, &expected, &a);
+                self.demand_eq(pat.span, &expected, &b);
+                let s = self.shallow(&expected);
+                if !s.is_integral() && !matches!(s.kind(), TyKind::Char | TyKind::Error) {
+                    self.err(Diagnostic::error("E2043", "typeck-range-pattern-type").arg("ty", self.ty_str(&s)).span(pat.span));
+                }
+                expected.clone()
+            }
+            PatKind::Tuple(elems, rest) => {
+                let s = self.shallow(&expected);
+                let tys: Vec<Ty> = match s.kind() {
+                    TyKind::Tuple(v) => v.clone(),
+                    _ => {
+                        let n = if rest.is_some() { elems.len() } else { elems.len() };
+                        let v: Vec<Ty> = (0..n).map(|_| self.inf.new_var()).collect();
+                        self.demand_eq(pat.span, &expected, &Ty::new(TyKind::Tuple(v.clone())));
+                        v
+                    }
+                };
+                let positions = expand_rest(elems.len(), *rest, tys.len());
+                match positions {
+                    Some(pos) => {
+                        for (pi, ti) in elems.iter().zip(pos) {
+                            self.check_pat(*pi, &tys[ti], bm);
+                        }
+                    }
+                    None => {
+                        self.err(
+                            Diagnostic::error("E2044", "typeck-pattern-arity")
+                                .arg("expected", tys.len())
+                                .arg("found", elems.len())
+                                .span(pat.span),
+                        );
+                    }
+                }
+                expected.clone()
+            }
+            PatKind::Path(res) => {
+                if let Res::Def(d) = res {
+                    if self.tcx.def(*d).kind == DefKind::Const {
+                        let ct = self.tcx.const_tys.get(d).cloned().unwrap_or_else(Ty::error);
+                        self.demand_eq(pat.span, &expected, &erase_regions(&ct));
+                        return self.write_pat(p, expected);
+                    }
+                }
+                match self.pat_adt(p, *res, &expected, pat.span) {
+                    Some((adt, vi, _substs)) => {
+                        let a = self.tcx.adt(adt);
+                        if a.variants[vi].ctor != CtorKind::Unit {
+                            self.err(
+                                Diagnostic::error("E2045", "typeck-pattern-needs-fields")
+                                    .arg("name", self.tcx.def_name(a.variants[vi].def))
+                                    .span(pat.span),
+                            );
+                        }
+                        self.res.pat_adts.insert(p, (adt, vi, vec![]));
+                    }
+                    None => {}
+                }
+                expected.clone()
+            }
+            PatKind::TupleStruct { res, elems, rest } => {
+                if let Some((adt, vi, substs)) = self.pat_adt(p, *res, &expected, pat.span) {
+                    let a = self.tcx.adt(adt);
+                    let v = &a.variants[vi];
+                    if v.ctor != CtorKind::Tuple {
+                        self.err(Diagnostic::error("E2045", "typeck-pattern-needs-fields").arg("name", self.tcx.def_name(v.def)).span(pat.span));
+                    }
+                    match expand_rest(elems.len(), *rest, v.fields.len()) {
+                        Some(pos) => {
+                            let mut idxs = vec![];
+                            for (pi, fi) in elems.iter().zip(pos) {
+                                let ft = erase_regions(&subst(&v.fields[fi].ty, &substs));
+                                let ft = self.normalize(&ft);
+                                self.check_pat(*pi, &ft, bm);
+                                idxs.push(fi);
+                            }
+                            self.res.pat_adts.insert(p, (adt, vi, idxs));
+                        }
+                        None => {
+                            self.err(
+                                Diagnostic::error("E2044", "typeck-pattern-arity")
+                                    .arg("expected", v.fields.len())
+                                    .arg("found", elems.len())
+                                    .span(pat.span),
+                            );
+                        }
+                    }
+                } else {
+                    for pi in elems {
+                        self.check_pat(*pi, &Ty::error(), bm);
+                    }
+                }
+                expected.clone()
+            }
+            PatKind::Struct { res, fields, rest } => {
+                if let Some((adt, vi, substs)) = self.pat_adt(p, *res, &expected, pat.span) {
+                    let a = self.tcx.adt(adt);
+                    let v = &a.variants[vi];
+                    let mut idxs = vec![];
+                    let mut seen = vec![false; v.fields.len()];
+                    for (name, fp) in fields {
+                        match v.fields.iter().position(|f| f.name == name.name) {
+                            Some(fi) => {
+                                seen[fi] = true;
+                                let ft = erase_regions(&subst(&v.fields[fi].ty, &substs));
+                                let ft = self.normalize(&ft);
+                                self.check_pat(*fp, &ft, bm);
+                                idxs.push(fi);
+                            }
+                            None => {
+                                self.err(Diagnostic::error("E2022", "typeck-no-field").arg("name", &name.name).arg("ty", self.tcx.def_name(v.def)).span(name.span));
+                                self.check_pat(*fp, &Ty::error(), bm);
+                                idxs.push(usize::MAX);
+                            }
+                        }
+                    }
+                    if !rest && seen.iter().any(|s| !s) {
+                        let missing: Vec<String> = v.fields.iter().zip(&seen).filter(|(_, s)| !**s).map(|(f, _)| f.name.clone()).collect();
+                        self.err(
+                            Diagnostic::error("E2038", "typeck-pattern-missing-fields")
+                                .arg("fields", missing.join(", "))
+                                .arg("ty", self.tcx.def_name(v.def))
+                                .span(pat.span)
+                                .fix(pat.span.shrink_to_hi(), "", "typeck-pattern-missing-fields.fix"),
+                        );
+                    }
+                    self.res.pat_adts.insert(p, (adt, vi, idxs));
+                } else {
+                    for (_, fp) in fields {
+                        self.check_pat(*fp, &Ty::error(), bm);
+                    }
+                }
+                expected.clone()
+            }
+            PatKind::Ref(m, inner) => {
+                let mt = if *m { Mutbl::Mut } else { Mutbl::Not };
+                let s = self.shallow(&expected);
+                let inner_ty = match s.kind() {
+                    TyKind::Ref(_, em, i) => {
+                        if *em != mt {
+                            self.demand_eq(pat.span, &expected, &Ty::mk_ref(Region::Erased, mt, i.clone()));
+                        }
+                        i.clone()
+                    }
+                    _ => {
+                        let v = self.inf.new_var();
+                        self.demand_eq(pat.span, &expected, &Ty::mk_ref(Region::Erased, mt, v.clone()));
+                        v
+                    }
+                };
+                self.check_pat(*inner, &inner_ty, BindingMode::ByValue);
+                expected.clone()
+            }
+            PatKind::Or(alts) => {
+                for a in alts {
+                    self.check_pat(*a, &expected, bm);
+                }
+                expected.clone()
+            }
+        };
+        self.write_pat(p, t);
+    }
+
+    fn write_pat(&mut self, p: PatId, t: Ty) {
+        self.res.pat_tys[p as usize] = t;
+    }
+
+    fn lit_ty_for_pat(&mut self, l: &Lit, expected: &Ty) -> Ty {
+        match l {
+            Lit::Int(_, Some(s)) => Ty::int(IntTy::from_name(s).unwrap()),
+            Lit::Int(..) => {
+                let s = self.shallow(expected);
+                if s.is_integral() {
+                    s
+                } else {
+                    self.inf.new_int_var()
+                }
+            }
+            Lit::Float(..) => {
+                self.err(Diagnostic::error("E2046", "typeck-float-pattern").span(Span::DUMMY));
+                Ty::error()
+            }
+            Lit::Bool(_) => Ty::bool(),
+            Lit::Char(_) => Ty::new(TyKind::Char),
+            Lit::Byte(_) => Ty::int(IntTy::U8),
+            Lit::Str(_) => Ty::mk_ref(Region::Erased, Mutbl::Not, Ty::new(TyKind::Str)),
+            Lit::ByteStr(_) => Ty::error(),
+        }
+    }
+
+    fn pat_adt(&mut self, _p: PatId, res: Res, expected: &Ty, span: Span) -> Option<(DefId, usize, Substs)> {
+        let Res::Def(d) = res else { return None };
+        let def = self.tcx.def(d);
+        let (adt, vi) = match def.kind {
+            DefKind::Struct => (d, 0),
+            DefKind::Variant => {
+                let p = def.parent.unwrap();
+                (p, self.tcx.adt(p).variant_index(d).unwrap())
+            }
+            _ => {
+                self.err(Diagnostic::error("E2047", "typeck-not-a-pattern").arg("name", self.tcx.def_name(d)).span(span));
+                return None;
+            }
+        };
+        let substs = self.tcx.fresh_substs_for(&mut self.inf, adt);
+        let t = Ty::new(TyKind::Adt(adt, substs.clone()));
+        if !self.demand_eq(span, expected, &t) {
+            return None;
+        }
+        Some((adt, vi, substs))
+    }
+
+    fn check_irrefutable(&mut self, p: PatId) {
+        self.matches.push((p, true));
+    }
+
+    // ================= finish =================
+
+    fn finish(&mut self) {
+        self.select_where_possible();
+        // 整数・浮動小数点の既定型
+        for i in 0..self.inf.vars.len() {
+            if self.inf.vars[i].0.is_none() {
+                match self.inf.vars[i].1 {
+                    VarKind::Int => self.inf.vars[i].0 = Some(Ty::int(IntTy::I32)),
+                    VarKind::Float => self.inf.vars[i].0 = Some(Ty::new(TyKind::Float(FloatTy::F64))),
+                    _ => {}
+                }
+            }
+        }
+        self.select_where_possible();
+        for o in std::mem::take(&mut self.pending) {
+            match self.tcx.select(&mut self.inf, &self.env, &o.tr) {
+                SelectResult::Ok(_) => {}
+                SelectResult::NoImpl => self.report_unsatisfied(&o.tr, o.span),
+                SelectResult::Ambiguous => {
+                    let st = self.resolve(&o.tr.self_ty());
+                    if !st.has_error() && o.span != Span::DUMMY && self.reported_unknown.insert(o.span) {
+                        self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(o.span));
+                    }
+                }
+            }
+        }
+        // 書き戻し：すべての型を確定させる
+        let n = self.res.expr_tys.len();
+        for i in 0..n {
+            let t = self.res.expr_tys[i].clone();
+            let r = self.final_ty(&t, self.body.exprs[i].span);
+            self.res.expr_tys[i] = r;
+        }
+        for i in 0..self.res.pat_tys.len() {
+            let t = self.res.pat_tys[i].clone();
+            let r = self.final_ty(&t, self.body.pats[i].span);
+            self.res.pat_tys[i] = r;
+        }
+        for i in 0..self.res.local_tys.len() {
+            let t = self.res.local_tys[i].clone();
+            let r = self.final_ty(&t, self.body.locals[i].span);
+            self.res.local_tys[i] = r;
+        }
+        let fix_substs = |fcx: &mut Self, s: &Substs| -> Substs {
+            s.iter()
+                .map(|a| match a {
+                    GenericArg::Ty(t) => GenericArg::Ty(fcx.final_ty(t, Span::DUMMY)),
+                    GenericArg::Const(c) => GenericArg::Const(match fcx.inf.shallow_const(c) {
+                        Const::Infer(_) => Const::Error,
+                        x => x,
+                    }),
+                    x => x.clone(),
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let callees: Vec<(ExprId, (DefId, Substs))> = self.res.callees.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, (d, s)) in callees {
+            let s2 = fix_substs(self, &s);
+            self.res.callees.insert(k, (d, s2));
+        }
+        let ops: Vec<(ExprId, OpKind)> = self.res.op_kinds.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, o) in ops {
+            if let OpKind::Overloaded { method, substs, by_ref, negate } = o {
+                let s2 = fix_substs(self, &substs);
+                // 組込み型どうしの比較は組込み演算にする
+                let st = s2[0].ty();
+                let is_prim = matches!(st.kind(), TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_)) || st.is_unit();
+                if is_prim && by_ref {
+                    self.res.op_kinds.insert(k, OpKind::Builtin);
+                    continue;
+                }
+                self.res.op_kinds.insert(k, OpKind::Overloaded { method, substs: s2, by_ref, negate });
+            }
+        }
+        let adjs: Vec<(ExprId, Vec<Adjust>)> = self.res.adjustments.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, v) in adjs {
+            let v2 = v
+                .into_iter()
+                .map(|a| match a {
+                    Adjust::Deref(Some((d, s))) => Adjust::Deref(Some((d, fix_substs(self, &s)))),
+                    x => x,
+                })
+                .collect();
+            self.res.adjustments.insert(k, v2);
+        }
+        let fors: Vec<(ExprId, ForInfo)> = self.res.for_info.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, f) in fors {
+            let fi = ForInfo {
+                into_iter: f.into_iter.map(|(d, s)| (d, fix_substs(self, &s))),
+                next: (f.next.0, fix_substs(self, &f.next.1)),
+                iter_ty: self.final_ty(&f.iter_ty, Span::DUMMY),
+                item_ty: self.final_ty(&f.item_ty, Span::DUMMY),
+            };
+            self.res.for_info.insert(k, fi);
+        }
+        let tries: Vec<(ExprId, TryInfo)> = self.res.try_info.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, t) in tries {
+            let ti = TryInfo {
+                is_option: t.is_option,
+                from: t.from.map(|(d, s)| (d, fix_substs(self, &s))),
+                ok_ty: self.final_ty(&t.ok_ty, Span::DUMMY),
+                err_ty: self.final_ty(&t.err_ty, Span::DUMMY),
+            };
+            self.res.try_info.insert(k, ti);
+        }
+        let fmts: Vec<(ExprId, FmtInfo)> = self.res.fmt_info.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, f) in fmts {
+            let arg_fns = f.arg_fns.iter().map(|(d, s)| (*d, fix_substs(self, s))).collect();
+            self.res.fmt_info.insert(k, FmtInfo { pieces: f.pieces, arg_fns, first_arg: f.first_arg });
+        }
+        let idx: Vec<(ExprId, IndexOverload)> = self.res.index_overloads.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, o) in idx {
+            let io = IndexOverload {
+                index: (o.index.0, fix_substs(self, &o.index.1)),
+                index_mut: o.index_mut.map(|(d, s)| (d, fix_substs(self, &s))),
+            };
+            self.res.index_overloads.insert(k, io);
+        }
+        let ders: Vec<(ExprId, (DefId, Substs))> = self.res.deref_overloads.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, (d, s)) in ders {
+            let s2 = fix_substs(self, &s);
+            self.res.deref_overloads.insert(k, (d, s2));
+        }
+        let cls: Vec<(ExprId, ClosureInfo)> = self.res.closures.iter().map(|(k, v)| (*k, v.clone())).collect();
+        for (k, c) in cls {
+            let ci = ClosureInfo {
+                inputs: c.inputs.iter().map(|t| self.final_ty(t, Span::DUMMY)).collect(),
+                output: self.final_ty(&c.output, Span::DUMMY),
+            };
+            self.res.closures.insert(k, ci);
+        }
+        self.check_casts();
+        self.check_int_lits();
+        for (e, t, n) in std::mem::take(&mut self.repeats) {
+            let t = self.resolve(&t);
+            if n > 1 && !self.tcx.builtin_copy(&self.inf, &self.env, &t, 0).unwrap_or(true) {
+                self.err(Diagnostic::error("E2048", "typeck-repeat-not-copy").arg("ty", self.tcx.ty_str(&t)).span(self.span(e)));
+            }
+        }
+        if !self.res.tainted {
+            for (id, is_let) in std::mem::take(&mut self.matches) {
+                exhaust::check(self.tcx, self.body, &self.res, id, is_let);
+            }
+        }
+    }
+
+    fn final_ty(&mut self, t: &Ty, span: Span) -> Ty {
+        let r = self.resolve(t);
+        let r = self.tcx.normalize(&mut self.inf, &self.env, &r);
+        let r = self.resolve(&r);
+        if r.has_infer() || infer::has_const_infer(&r) {
+            if !self.res.tainted && span != Span::DUMMY && self.reported_unknown.insert(span) {
+                self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+            }
+            self.res.tainted = true;
+            struct E;
+            impl TyFolder for E {
+                fn fold_ty(&mut self, t: &Ty) -> Ty {
+                    if let TyKind::Infer(_) = t.kind() {
+                        return Ty::error();
+                    }
+                    self.super_fold_ty(t)
+                }
+                fn fold_const(&mut self, c: &Const) -> Const {
+                    if let Const::Infer(_) = c {
+                        return Const::Error;
+                    }
+                    c.clone()
+                }
+            }
+            return E.fold_ty(&r);
+        }
+        r
+    }
+
+    fn check_casts(&mut self) {
+        for (e, from, to) in std::mem::take(&mut self.casts) {
+            let f = self.resolve(&from);
+            let t = self.resolve(&to);
+            use TyKind::*;
+            let ok = match (f.kind(), t.kind()) {
+                (Error, _) | (_, Error) => true,
+                (Int(_), Int(_)) | (Int(_), Float(_)) | (Float(_), Int(_)) | (Float(_), Float(_)) => true,
+                (Bool, Int(_)) | (Char, Int(_)) => true,
+                (Int(IntTy::U8), Char) => true,
+                (Ptr(..), Ptr(..)) | (Ptr(..), Int(_)) | (Int(_), Ptr(..)) => true,
+                (Ref(_, m1, a), Ptr(m2, b)) => (m1 == m2 || *m2 == Mutbl::Not) && (a == b || matches!((a.kind(), b.kind()), (Array(x, _), _) if x == b)),
+                (FnPtr(_), Ptr(..)) | (FnPtr(_), Int(_)) | (FnDef(..), Ptr(..)) => true,
+                (Adt(d, _), Int(_)) => {
+                    let a = self.tcx.adt(*d);
+                    a.is_enum && a.variants.iter().all(|v| v.fields.is_empty())
+                }
+                _ => f == t,
+            };
+            if !ok {
+                self.err(
+                    Diagnostic::error("E2049", "typeck-bad-cast")
+                        .arg("from", self.tcx.ty_str(&f))
+                        .arg("to", self.tcx.ty_str(&t))
+                        .span(self.span(e)),
+                );
+            }
+        }
+    }
+
+    fn check_int_lits(&mut self) {
+        for (e, v, neg) in std::mem::take(&mut self.int_lits) {
+            let t = self.resolve(&self.res.expr_tys[e as usize].clone());
+            if let TyKind::Int(i) = t.kind() {
+                let fits = if neg { v <= i.min().unsigned_abs() } else { v <= i.max() };
+                if !fits {
+                    self.err(
+                        Diagnostic::error("E2003", "typeck-int-lit-range")
+                            .arg("value", if neg { format!("-{}", v) } else { v.to_string() })
+                            .arg("ty", i.name())
+                            .arg("min", i.min())
+                            .arg("max", i.max())
+                            .span(self.span(e)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `..` を含むパターン要素の位置を、実際のフィールド番号に対応付ける
+fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Option<Vec<usize>> {
+    match rest {
+        None => {
+            if n_pats != n_fields {
+                return None;
+            }
+            Some((0..n_pats).collect())
+        }
+        Some(r) => {
+            if n_pats > n_fields {
+                return None;
+            }
+            let mut v: Vec<usize> = (0..r).collect();
+            let tail = n_pats - r;
+            v.extend(n_fields - tail..n_fields);
+            Some(v)
+        }
+    }
+}
+
+/// 書式文字列を解析する：{} は Display、{:?} は Debug、{{ }} はエスケープ
+pub fn parse_fmt(s: &str) -> Result<Vec<FmtPiece>, String> {
+    let mut out = vec![];
+    let mut lit = String::new();
+    let mut chars = s.chars().peekable();
+    let mut idx = 0;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                lit.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                lit.push('}');
+            }
+            '{' => {
+                let mut spec = String::new();
+                loop {
+                    match chars.next() {
+                        Some('}') => break,
+                        Some(c) => spec.push(c),
+                        None => return Err("unterminated `{`".into()),
+                    }
+                }
+                let debug = match spec.as_str() {
+                    "" => false,
+                    ":?" => true,
+                    other => return Err(format!("unsupported format spec `{{{}}}`", other)),
+                };
+                if !lit.is_empty() {
+                    out.push(FmtPiece::Lit(std::mem::take(&mut lit)));
+                }
+                out.push(FmtPiece::Arg { index: idx, debug });
+                idx += 1;
+            }
+            '}' => return Err("unmatched `}`".into()),
+            c => lit.push(c),
+        }
+    }
+    if !lit.is_empty() {
+        out.push(FmtPiece::Lit(lit));
+    }
+    Ok(out)
+}

@@ -1,0 +1,427 @@
+//! 抽象構文木。脱糖前の、利用者が書いたとおりの構造を表す。
+
+use std::rc::Rc;
+use tsr_diag::Span;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Attr {
+    pub name: Ident,
+    pub args: Vec<AttrArg>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum AttrArg {
+    Ident(Ident),
+    Str(String, Span),
+    Int(u128, Span),
+}
+
+#[derive(Clone, Debug)]
+pub struct File {
+    pub file: u32,
+    pub attrs: Vec<Attr>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub kind: ItemKind,
+    pub span: Span,
+    /// 直前のドキュメントコメント（/// 行）
+    pub doc: String,
+}
+
+impl Item {
+    pub fn has_attr(&self, n: &str) -> bool {
+        self.attrs.iter().any(|a| a.name.name == n)
+    }
+    pub fn attr(&self, n: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|a| a.name.name == n)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemKind {
+    Fn(Rc<FnDecl>),
+    Struct(Rc<StructDef>),
+    Enum(Rc<EnumDef>),
+    Trait(Rc<TraitDef>),
+    Impl(Rc<ImplDef>),
+    TypeAlias(Rc<TypeAlias>),
+    Const(Rc<ConstDef>),
+    Use(Rc<UseDecl>),
+    Extern(Rc<ExternBlock>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Generics {
+    pub params: Vec<GenericParam>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum GenericParamKind {
+    Lifetime,
+    Type { bounds: Vec<Path> },
+    Const { ty: Type },
+}
+
+#[derive(Clone, Debug)]
+pub struct GenericParam {
+    pub name: Ident,
+    pub kind: GenericParamKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfKind {
+    Value { mutable: bool },
+    Ref,
+    RefMut,
+}
+
+#[derive(Clone, Debug)]
+pub struct SelfParam {
+    pub kind: SelfKind,
+    pub lifetime: Option<Ident>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub pat: Pat,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub name: Ident,
+    pub generics: Generics,
+    pub self_param: Option<SelfParam>,
+    pub params: Vec<Param>,
+    pub ret: Option<Type>,
+    pub body: Option<Block>,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    /// extern "C" fn 定義（Cから呼べる関数）
+    pub abi: Option<String>,
+    pub variadic: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug)]
+pub enum VariantData {
+    Unit,
+    Tuple(Vec<FieldDef>),
+    Named(Vec<FieldDef>),
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub name: Ident,
+    pub generics: Generics,
+    pub data: VariantData,
+}
+
+#[derive(Clone, Debug)]
+pub struct Variant {
+    pub name: Ident,
+    pub data: VariantData,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub name: Ident,
+    pub generics: Generics,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitDef {
+    pub name: Ident,
+    pub generics: Generics,
+    pub supertraits: Vec<Path>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplDef {
+    pub generics: Generics,
+    pub trait_: Option<Path>,
+    pub self_ty: Type,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAlias {
+    pub name: Ident,
+    pub generics: Generics,
+    pub bounds: Vec<Path>,
+    pub ty: Option<Type>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDef {
+    pub name: Ident,
+    pub ty: Option<Type>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub enum UseTree {
+    /// use a.b.c [as d]
+    Simple { path: Vec<Ident>, rename: Option<Ident> },
+    /// use a.b.{c, d}
+    Group { prefix: Vec<Ident>, names: Vec<(Ident, Option<Ident>)> },
+    /// use a.b.*
+    Glob { prefix: Vec<Ident> },
+}
+
+#[derive(Clone, Debug)]
+pub struct UseDecl {
+    pub tree: UseTree,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternBlock {
+    pub abi: String,
+    pub items: Vec<Item>,
+}
+
+// ---------------- types ----------------
+
+#[derive(Clone, Debug)]
+pub enum GenericArg {
+    Type(Type),
+    Lifetime(Ident),
+    Const(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub struct PathSegment {
+    pub ident: Ident,
+    pub args: Option<Vec<GenericArg>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub segments: Vec<PathSegment>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeKind {
+    Path(Path),
+    Ref { lifetime: Option<Ident>, mutable: bool, inner: Box<Type> },
+    Ptr { mutable: bool, inner: Box<Type> },
+    Array { len: Box<Expr>, elem: Box<Type> },
+    Slice(Box<Type>),
+    Tuple(Vec<Type>),
+    Fn { params: Vec<Type>, ret: Option<Box<Type>> },
+    Never,
+    Dyn(Vec<Path>),
+    Infer,
+}
+
+// ---------------- patterns ----------------
+
+#[derive(Clone, Debug)]
+pub struct Pat {
+    pub kind: PatKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum PatKind {
+    Wild,
+    /// 識別子1語。束縛か、単位バリアント・定数の参照かは名前解決で決める
+    Ident { name: Ident, mutable: bool },
+    Lit(Box<Expr>),
+    Range { lo: Box<Expr>, hi: Box<Expr>, inclusive: bool },
+    Tuple(Vec<Pat>),
+    Path(Path),
+    TupleStruct { path: Path, elems: Vec<Pat>, rest: bool },
+    Struct { path: Path, fields: Vec<(Ident, Pat)>, rest: bool },
+    Ref { mutable: bool, inner: Box<Pat> },
+    Or(Vec<Pat>),
+    Rest,
+}
+
+// ---------------- expressions ----------------
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    /// 末尾の値（; で終わらない最後の式）
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let { pat: Pat, ty: Option<Type>, init: Option<Expr>, span: Span },
+    Expr { expr: Expr, semi: bool },
+    Assign { lhs: Expr, op: Option<BinOp>, rhs: Expr, span: Span },
+    Item(Item),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn is_comparison(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+    pub fn symbol(self) -> &'static str {
+        use BinOp::*;
+        match self {
+            Add => "+",
+            Sub => "-",
+            Mul => "*",
+            Div => "/",
+            Rem => "%",
+            BitAnd => "&",
+            BitOr => "|",
+            BitXor => "^",
+            Shl => "<<",
+            Shr => ">>",
+            Eq => "==",
+            Ne => "!=",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            And => "&&",
+            Or => "||",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    Deref,
+}
+
+#[derive(Clone, Debug)]
+pub enum Lit {
+    Int(u128, Option<String>),
+    Float(f64, Option<String>),
+    Bool(bool),
+    Char(char),
+    Byte(u8),
+    Str(String),
+    ByteStr(Vec<u8>),
+}
+
+/// a[b] の [ ] 内。型としても式としても読める場合は両方を保持する（3.3）
+#[derive(Clone, Debug)]
+pub struct IndexArg {
+    pub as_type: Option<GenericArg>,
+    pub as_expr: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureParam {
+    pub pat: Pat,
+    pub ty: Option<Type>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Lit(Lit),
+    Name(Ident),
+    SelfValue,
+    SelfType,
+    Field(Box<Expr>, Ident),
+    TupleField(Box<Expr>, u32, Span),
+    IndexOrGeneric(Box<Expr>, Vec<IndexArg>),
+    Call(Box<Expr>, Vec<Expr>),
+    MethodCall { recv: Box<Expr>, name: Ident, generics: Option<Vec<GenericArg>>, args: Vec<Expr> },
+    Unary(UnOp, Box<Expr>),
+    Ref { mutable: bool, inner: Box<Expr> },
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Cast(Box<Expr>, Type),
+    If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    Match { scrut: Box<Expr>, arms: Vec<MatchArm> },
+    Loop(Block),
+    While { cond: Box<Expr>, body: Block },
+    For { pat: Pat, iter: Box<Expr>, body: Block },
+    Block(Block),
+    Unsafe(Block),
+    Comptime(Block),
+    Break(Option<Box<Expr>>),
+    Continue,
+    Return(Option<Box<Expr>>),
+    StructLit { path: Box<Expr>, fields: Vec<(Ident, Expr)>, base: Option<Box<Expr>> },
+    Tuple(Vec<Expr>),
+    Array(Vec<Expr>),
+    ArrayRepeat(Box<Expr>, Box<Expr>),
+    Try(Box<Expr>),
+    Range { lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, inclusive: bool },
+    Closure { params: Vec<ClosureParam>, ret: Option<Type>, body: Box<Expr> },
+    Await(Box<Expr>),
+    /// match の腕などに書かれた代入（値は ()）
+    Assign { lhs: Box<Expr>, op: Option<BinOp>, rhs: Box<Expr> },
+    /// 型が書かれた位置（ジェネリクス引数の解釈で使う：Vec[i32].new()）
+    TypeExpr(Type),
+    Error,
+}

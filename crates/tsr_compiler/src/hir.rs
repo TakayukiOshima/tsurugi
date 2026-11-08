@@ -1,0 +1,176 @@
+//! HIR：名前解決済み・脱糖済みの関数本体（詳細設計書 4.2〜4.3）
+
+use crate::ctx::Res;
+use crate::ty::{DefId, Ty};
+use tsr_diag::Span;
+use tsr_syntax::ast::{BinOp, Ident, Lit, UnOp};
+
+pub type ExprId = u32;
+pub type PatId = u32;
+pub type LocalId = u32;
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub name: String,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub owner: DefId,
+    pub exprs: Vec<Expr>,
+    pub pats: Vec<Pat>,
+    pub locals: Vec<LocalDecl>,
+    pub params: Vec<PatId>,
+    pub value: ExprId,
+    /// クロージャ本体の式（定義元関数の中にある）
+    pub closures: Vec<ExprId>,
+}
+
+impl Body {
+    pub fn expr(&self, e: ExprId) -> &Expr {
+        &self.exprs[e as usize]
+    }
+    pub fn pat(&self, p: PatId) -> &Pat {
+        &self.pats[p as usize]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum GenericArgHir {
+    Ty(Ty),
+    Const(u64),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let { pat: PatId, ty: Option<Ty>, init: Option<ExprId>, span: Span },
+    Expr { expr: ExprId, semi: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pat: PatId,
+    pub guard: Option<ExprId>,
+    pub body: ExprId,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopSource {
+    Loop,
+    While,
+    For,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Lit(Lit),
+    Local(LocalId),
+    /// 定義への参照（関数・定数・コンストラクタ）。generic_args は明示された引数
+    Path { res: Res, generic_args: Option<Vec<GenericArgHir>> },
+    /// 型に対する関連関数：Vec[i32].new、T.default
+    TypeRelative { ty: Ty, name: Ident, generic_args: Option<Vec<GenericArgHir>> },
+    Call(ExprId, Vec<ExprId>),
+    MethodCall { recv: ExprId, name: Ident, generic_args: Option<Vec<GenericArgHir>>, args: Vec<ExprId> },
+    Field(ExprId, Ident),
+    TupleField(ExprId, u32),
+    Index(ExprId, ExprId),
+    Unary(UnOp, ExprId),
+    AddrOf(bool, ExprId),
+    Binary(BinOp, ExprId, ExprId),
+    Cast(ExprId, Ty),
+    Assign(ExprId, ExprId),
+    AssignOp(BinOp, ExprId, ExprId),
+    If(ExprId, ExprId, Option<ExprId>),
+    Match(ExprId, Vec<Arm>),
+    Loop(ExprId, LoopSource),
+    /// for p in iter { body }：反復子の取得は型検査で決める
+    For { pat: PatId, iter: ExprId, body: ExprId },
+    Break(Option<ExprId>),
+    Continue,
+    Return(Option<ExprId>),
+    Block { stmts: Vec<Stmt>, tail: Option<ExprId>, unsafe_: bool },
+    StructLit { res: Res, ty: Option<Ty>, fields: Vec<(Ident, ExprId)>, base: Option<ExprId> },
+    Tuple(Vec<ExprId>),
+    Array(Vec<ExprId>),
+    Repeat(ExprId, crate::ty::Const),
+    Try(ExprId),
+    Closure { params: Vec<(PatId, Option<Ty>)>, ret: Option<Ty>, body: ExprId, first_local: LocalId },
+    /// comptime ブロック。第2要素はブロック内で最初に宣言される局所変数の番号
+    Comptime(ExprId, LocalId),
+    /// 書式化の組込み（print/println/format/eprintln/panic/assert）
+    Builtin { kind: Builtin, args: Vec<ExprId> },
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    Print,
+    Println,
+    Eprint,
+    Eprintln,
+    Format,
+    Panic,
+    Assert,
+    AssertEq,
+    Unreachable,
+    Todo,
+    SizeOf,
+    TypeName,
+}
+
+impl Builtin {
+    pub fn from_name(s: &str) -> Option<Builtin> {
+        Some(match s {
+            "print" => Builtin::Print,
+            "println" => Builtin::Println,
+            "eprint" => Builtin::Eprint,
+            "eprintln" => Builtin::Eprintln,
+            "format" => Builtin::Format,
+            "panic" => Builtin::Panic,
+            "assert" => Builtin::Assert,
+            "assert_eq" => Builtin::AssertEq,
+            "unreachable" => Builtin::Unreachable,
+            "todo" => Builtin::Todo,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Pat {
+    pub kind: PatKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum PatKind {
+    Wild,
+    Binding { local: LocalId, sub: Option<PatId> },
+    Lit(Lit, bool /* negative */),
+    Range { lo: (Lit, bool), hi: (Lit, bool), inclusive: bool },
+    Tuple(Vec<PatId>, Option<usize> /* .. の位置 */),
+    /// 構造体・バリアント：(フィールド番号ではなく名前, パターン)
+    Struct { res: Res, fields: Vec<(Ident, PatId)>, rest: bool },
+    TupleStruct { res: Res, elems: Vec<PatId>, rest: Option<usize> },
+    /// 単位バリアント・単位構造体・定数
+    Path(Res),
+    Ref(bool, PatId),
+    Or(Vec<PatId>),
+    Error,
+}
+
+pub fn def_of(res: &Res) -> Option<DefId> {
+    match res {
+        Res::Def(d) => Some(*d),
+        _ => None,
+    }
+}

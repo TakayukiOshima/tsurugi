@@ -1,0 +1,70 @@
+//! ヒープ上の単一の値
+
+@lang("Box")
+pub struct Box[T] {
+    ptr: *mut T
+}
+
+impl[T] Box[T] {
+    pub fn new(v: T) -> Box[T] {
+        let size = std.intrinsics.size_of[T]()
+        unsafe {
+            // SAFETY: サイズ0の型は確保しない。確保失敗は停止する
+            let p = if size == 0 {
+                std.ptr.dangling[T]()
+            } else {
+                let raw = std.sys.malloc(size)
+                if raw.is_null() { std.sys.tsr_alloc_failed(size) }
+                raw as *mut T
+            }
+            std.intrinsics.ptr_write(p, v)
+            Box { ptr: p }
+        }
+    }
+    pub fn into_raw(b: Box[T]) -> *mut T {
+        let p = b.ptr
+        std.intrinsics.forget(b)
+        p
+    }
+    pub unsafe fn from_raw(p: *mut T) -> Box[T] { Box { ptr: p } }
+    pub fn get(&self) -> &T { unsafe { &*self.ptr } }
+    pub fn get_mut(&mut self) -> &mut T { unsafe { &mut *self.ptr } }
+    pub fn set(&mut self, v: T) { *self.get_mut() = v }
+    pub fn into_inner(self) -> T {
+        unsafe {
+            // SAFETY: 値を取り出してから領域だけを解放し、Box の drop は行わない
+            let v = std.intrinsics.ptr_read(self.ptr as *const T)
+            if std.intrinsics.size_of[T]() > 0 { std.sys.free(self.ptr as *mut u8) }
+            std.intrinsics.forget(self)
+            v
+        }
+    }
+}
+
+impl[T] std.ops.Deref for Box[T] {
+    type Target = T
+    fn deref(&self) -> &T { self.get() }
+}
+
+impl[T] std.ops.Drop for Box[T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: ptr は new で確保した、初期化済みの値を指す
+            std.intrinsics.drop_in_place(self.ptr)
+            if std.intrinsics.size_of[T]() > 0 { std.sys.free(self.ptr as *mut u8) }
+        }
+    }
+}
+
+impl[T: std.clone.Clone] std.clone.Clone for Box[T] {
+    fn clone(&self) -> Box[T] { Box.new(self.get().clone()) }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for Box[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.get(), f) }
+}
+impl[T: std.fmt.Display] std.fmt.Display for Box[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(self.get(), f) }
+}
+impl[T: std.cmp.Eq] std.cmp.Eq for Box[T] {
+    fn eq(&self, other: &Box[T]) -> bool { self.get() == other.get() }
+}

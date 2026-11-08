@@ -1,0 +1,247 @@
+//! 書式化。print / println / format の書式文字列はコンパイル時に検査される（L-T-07）。
+
+@derive(Debug, Clone, Copy, Eq)
+pub struct Error
+
+pub type Result = std.result.Result[(), Error]
+
+@lang("Formatter")
+pub struct Formatter {
+    buf: String
+}
+
+impl Formatter {
+    @lang("fmt_new")
+    pub fn new() -> Formatter {
+        Formatter { buf: String.new() }
+    }
+    @lang("fmt_write_str")
+    pub fn write_str(&mut self, s: &str) -> Result {
+        self.buf.push_str(s)
+        Ok(())
+    }
+    pub fn write_char(&mut self, c: char) -> Result {
+        self.buf.push(c)
+        Ok(())
+    }
+    pub fn as_str(&self) -> &str {
+        self.buf.as_str()
+    }
+}
+
+@lang("Display")
+pub trait Display {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+
+@lang("Debug")
+pub trait Debug {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+
+@lang("fmt_print")
+pub fn print_formatter(f: Formatter, newline: bool, stderr: bool) {
+    let mut f = f
+    if newline {
+        f.buf.push_str("\n")
+    }
+    let s = f.buf.as_str()
+    let fd = if stderr { 2 } else { 1 }
+    unsafe {
+        // SAFETY: s は有効な UTF-8 のバイト列
+        std.sys.tsr_write(fd, std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(s)), s.len())
+    }
+}
+
+@lang("fmt_finish")
+pub fn finish(f: Formatter) -> String {
+    f.buf
+}
+
+// ---- 参照・基本型の実装 ----
+
+impl['a, T: Display] Display for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Display.fmt(*self, f) }
+}
+impl['a, T: Debug] Debug for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Debug.fmt(*self, f) }
+}
+impl['a, T: Display] Display for &'a mut T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Display.fmt(*self, f) }
+}
+impl['a, T: Debug] Debug for &'a mut T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Debug.fmt(*self, f) }
+}
+
+impl Display for str {
+    fn fmt(&self, f: &mut Formatter) -> Result { f.write_str(self) }
+}
+impl Debug for str {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_char('"')?
+        for c in self.chars() {
+            write_escaped(f, c, '"')?
+        }
+        f.write_char('"')
+    }
+}
+
+fn write_escaped(f: &mut Formatter, c: char, quote: char) -> Result {
+    if c == '\n' { return f.write_str("\\n") }
+    if c == '\t' { return f.write_str("\\t") }
+    if c == '\r' { return f.write_str("\\r") }
+    if c == '\\' { return f.write_str("\\\\") }
+    if c == quote { f.write_char('\\')? }
+    f.write_char(c)
+}
+
+impl Display for bool {
+    fn fmt(&self, f: &mut Formatter) -> Result { f.write_str(if *self { "true" } else { "false" }) }
+}
+impl Debug for bool {
+    fn fmt(&self, f: &mut Formatter) -> Result { Display.fmt(self, f) }
+}
+impl Display for char {
+    fn fmt(&self, f: &mut Formatter) -> Result { f.write_char(*self) }
+}
+impl Debug for char {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_char('\'')?
+        write_escaped(f, *self, '\'')?
+        f.write_char('\'')
+    }
+}
+impl Debug for () {
+    fn fmt(&self, f: &mut Formatter) -> Result { f.write_str("()") }
+}
+impl[A: Debug, B: Debug] Debug for (A, B) {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("(")?
+        Debug.fmt(&self.0, f)?
+        f.write_str(", ")?
+        Debug.fmt(&self.1, f)?
+        f.write_str(")")
+    }
+}
+impl[A: Debug, B: Debug, C: Debug] Debug for (A, B, C) {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("(")?
+        Debug.fmt(&self.0, f)?
+        f.write_str(", ")?
+        Debug.fmt(&self.1, f)?
+        f.write_str(", ")?
+        Debug.fmt(&self.2, f)?
+        f.write_str(")")
+    }
+}
+impl[T: Debug] Debug for []T {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("[")?
+        let mut i = 0usize
+        while i < self.len() {
+            if i > 0 { f.write_str(", ")? }
+            Debug.fmt(&self[i], f)?
+            i += 1
+        }
+        f.write_str("]")
+    }
+}
+impl[T: Debug, comptime N: usize] Debug for [N]T {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        let s: &[]T = self
+        Debug.fmt(s, f)
+    }
+}
+impl[T] Debug for *const T {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("0x")?
+        fmt_hex(*self as usize as u64, f)
+    }
+}
+impl[T] Debug for *mut T {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        f.write_str("0x")?
+        fmt_hex(*self as usize as u64, f)
+    }
+}
+
+pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
+    if v == 0 { return f.write_str("0") }
+    let mut buf = [0u8; 20]
+    let mut i = 20usize
+    let mut x = v
+    while x > 0 {
+        i -= 1
+        buf[i] = (x % 10) as u8 + 48u8
+        x = x / 10
+    }
+    let s: &[]u8 = &buf
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..20]) })
+}
+
+pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result {
+    if v < 0 {
+        f.write_str("-")?
+        // i64 の最小値も扱えるよう符号なしで反転する
+        return fmt_u64(std.intrinsics.wrapping_sub(0u64, v as u64), f)
+    }
+    fmt_u64(v as u64, f)
+}
+
+pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
+    if v == 0 { return f.write_str("0") }
+    let mut buf = [0u8; 40]
+    let mut i = 40usize
+    let mut x = v
+    while x > 0 {
+        i -= 1
+        buf[i] = (x % 10) as u8 + 48u8
+        x = x / 10
+    }
+    let s: &[]u8 = &buf
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..40]) })
+}
+
+pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result {
+    if v < 0 {
+        f.write_str("-")?
+        return fmt_u128(std.intrinsics.wrapping_sub(0u128, v as u128), f)
+    }
+    fmt_u128(v as u128, f)
+}
+
+pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result {
+    if v == 0 { return f.write_str("0") }
+    let mut buf = [0u8; 16]
+    let mut i = 16usize
+    let mut x = v
+    let digits = "0123456789abcdef".as_bytes()
+    while x > 0 {
+        i -= 1
+        buf[i] = digits[(x % 16) as usize]
+        x = x / 16
+    }
+    let s: &[]u8 = &buf
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..16]) })
+}
+
+pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result {
+    let mut buf = [0u8; 64]
+    let s: &mut []u8 = &mut buf
+    let n = unsafe { std.sys.tsr_fmt_f64(v, std.intrinsics.slice_ptr_mut(s)) }
+    let s2: &[]u8 = &buf
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s2[0..n]) })
+}
+
+impl Display for f64 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self, f) }
+}
+impl Debug for f64 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self, f) }
+}
+impl Display for f32 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }
+}
+impl Debug for f32 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }
+}

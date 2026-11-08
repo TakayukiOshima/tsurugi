@@ -1,0 +1,77 @@
+//! 値の欠如を表す型（null の代わり、L-T-02）
+
+@lang("Option")
+@derive(Debug, Clone, Eq)
+pub enum Option[T] {
+    None
+    Some(T)
+}
+
+impl[T] Option[T] {
+    pub fn is_some(&self) -> bool { match self { Some(_) => true, None => false } }
+    pub fn is_none(&self) -> bool { match self { Some(_) => false, None => true } }
+    pub fn unwrap(self) -> T {
+        match self {
+            Some(v) => v
+            None => panic("called `Option.unwrap()` on a `None` value")
+        }
+    }
+    pub fn expect(self, msg: &str) -> T {
+        match self {
+            Some(v) => v
+            None => panic("{}", msg)
+        }
+    }
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Some(v) => v
+            None => default
+        }
+    }
+    pub fn ok_or[E](self, err: E) -> Result[T, E] {
+        match self {
+            Some(v) => Ok(v)
+            None => Err(err)
+        }
+    }
+    pub fn as_ref(&self) -> Option[&T] {
+        match self {
+            Some(v) => Some(v)
+            None => None
+        }
+    }
+    pub fn as_mut(&mut self) -> Option[&mut T] {
+        match self {
+            Some(v) => Some(v)
+            None => None
+        }
+    }
+    pub fn take(&mut self) -> Option[T] {
+        std.mem.replace(self, None)
+    }
+    pub fn map[U](self, f: fn(T) -> U) -> Option[U] {
+        match self {
+            Some(v) => Some(f(v))
+            None => None
+        }
+    }
+    pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U] {
+        match self {
+            Some(v) => f(v)
+            None => None
+        }
+    }
+}
+
+impl[T: std.default.Default] Option[T] {
+    pub fn unwrap_or_default(self) -> T {
+        match self {
+            Some(v) => v
+            None => std.default.Default.default()
+        }
+    }
+}
+
+impl[T] std.default.Default for Option[T] {
+    fn default() -> Option[T] { None }
+}

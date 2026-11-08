@@ -1,0 +1,324 @@
+//! @derive の展開（基本設計書 8.3）
+//!
+//! @derive(T) は「トレイト T を実装する impl」を宣言する意味とする。v0.1 では、
+//! 型情報をたどってフィールドごとの処理を展開する部分をコンパイラが Tsurugi の
+//! ソースとして生成し、通常のコードと同じく型検査・借用検査に通す。
+
+use crate::ctx::Tcx;
+use std::fmt::Write;
+use tsr_diag::Diagnostic;
+use tsr_syntax::ast::{self, AttrArg, ItemKind, VariantData};
+
+const SUPPORTED: &[&str] = &["Debug", "Clone", "Copy", "Eq", "Ord", "Default"];
+
+pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
+    let mut out = String::new();
+    for item in items {
+        let Some(attr) = item.attr("derive") else { continue };
+        let (name, generics, shape) = match &item.kind {
+            ItemKind::Struct(s) => (s.name.name.clone(), &s.generics, Shape::Struct(&s.data)),
+            ItemKind::Enum(e) => (e.name.name.clone(), &e.generics, Shape::Enum(&e.variants)),
+            _ => {
+                tcx.emit(Diagnostic::error("E2050", "typeck-derive-bad-item").span(attr.span));
+                continue;
+            }
+        };
+        for a in &attr.args {
+            let AttrArg::Ident(tr) = a else { continue };
+            if !SUPPORTED.contains(&tr.name.as_str()) {
+                tcx.emit(
+                    Diagnostic::error("E2051", "typeck-derive-unknown")
+                        .arg("name", &tr.name)
+                        .arg("list", SUPPORTED.join(", "))
+                        .span(tr.span),
+                );
+                continue;
+            }
+            let path = trait_path(&tr.name);
+            let (params, args) = generic_text(tcx, generics, &path);
+            let _ = writeln!(out, "impl{} {} for {}{} {{", params, path, name, args);
+            out.push_str(&body(&tr.name, &name, &shape));
+            out.push_str("}\n");
+        }
+    }
+    out
+}
+
+enum Shape<'a> {
+    Struct(&'a VariantData),
+    Enum(&'a [ast::Variant]),
+}
+
+fn trait_path(n: &str) -> String {
+    match n {
+        "Debug" => "std.fmt.Debug".into(),
+        "Clone" => "std.clone.Clone".into(),
+        "Copy" => "std.marker.Copy".into(),
+        "Eq" => "std.cmp.Eq".into(),
+        "Ord" => "std.cmp.Ord".into(),
+        "Default" => "std.default.Default".into(),
+        _ => n.into(),
+    }
+}
+
+fn generic_text(tcx: &Tcx, g: &ast::Generics, bound: &str) -> (String, String) {
+    if g.params.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut params = vec![];
+    let mut args = vec![];
+    for p in &g.params {
+        match &p.kind {
+            ast::GenericParamKind::Lifetime => {
+                params.push(format!("'{}", p.name.name));
+                args.push(format!("'{}", p.name.name));
+            }
+            ast::GenericParamKind::Type { bounds } => {
+                let mut bs: Vec<String> = bounds.iter().map(|b| tcx.sm.snippet(b.span).to_string()).collect();
+                bs.push(bound.to_string());
+                params.push(format!("{}: {}", p.name.name, bs.join(" + ")));
+                args.push(p.name.name.clone());
+            }
+            ast::GenericParamKind::Const { ty } => {
+                params.push(format!("comptime {}: {}", p.name.name, tcx.sm.snippet(ty.span)));
+                args.push(p.name.name.clone());
+            }
+        }
+    }
+    (format!("[{}]", params.join(", ")), format!("[{}]", args.join(", ")))
+}
+
+fn fields_of(d: &VariantData) -> Vec<String> {
+    match d {
+        VariantData::Unit => vec![],
+        VariantData::Tuple(f) | VariantData::Named(f) => f.iter().map(|f| f.name.name.clone()).collect(),
+    }
+}
+
+/// enum のバリアントを束縛するパターン（束縛名 prefix0, prefix1 ...）
+fn variant_pat(ty: &str, v: &ast::Variant, prefix: &str) -> (String, Vec<String>) {
+    match &v.data {
+        VariantData::Unit => (format!("{}.{}", ty, v.name.name), vec![]),
+        VariantData::Tuple(f) => {
+            let names: Vec<String> = (0..f.len()).map(|i| format!("{}{}", prefix, i)).collect();
+            (format!("{}.{}({})", ty, v.name.name, names.join(", ")), names)
+        }
+        VariantData::Named(f) => {
+            let names: Vec<String> = (0..f.len()).map(|i| format!("{}{}", prefix, i)).collect();
+            let binds: Vec<String> = f.iter().zip(&names).map(|(f, n)| format!("{}: {}", f.name.name, n)).collect();
+            (format!("{}.{} {{ {} }}", ty, v.name.name, binds.join(", ")), names)
+        }
+    }
+}
+
+fn body(tr: &str, ty: &str, shape: &Shape) -> String {
+    let mut s = String::new();
+    match (tr, shape) {
+        ("Copy", _) => {}
+        ("Debug", Shape::Struct(d)) => {
+            s.push_str("    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {\n");
+            match d {
+                VariantData::Unit => {
+                    let _ = writeln!(s, "        f.write_str(\"{}\")", ty);
+                }
+                VariantData::Tuple(fs) => {
+                    let _ = writeln!(s, "        f.write_str(\"{}(\")?", ty);
+                    for i in 0..fs.len() {
+                        if i > 0 {
+                            s.push_str("        f.write_str(\", \")?\n");
+                        }
+                        let _ = writeln!(s, "        std.fmt.Debug.fmt(&self.{}, f)?", i);
+                    }
+                    s.push_str("        f.write_str(\")\")\n");
+                }
+                VariantData::Named(fs) => {
+                    let _ = writeln!(s, "        f.write_str(\"{} {{ \")?", ty);
+                    for (i, fd) in fs.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str("        f.write_str(\", \")?\n");
+                        }
+                        let _ = writeln!(s, "        f.write_str(\"{}: \")?", fd.name.name);
+                        let _ = writeln!(s, "        std.fmt.Debug.fmt(&self.{}, f)?", fd.name.name);
+                    }
+                    s.push_str("        f.write_str(\" }\")\n");
+                }
+            }
+            s.push_str("    }\n");
+        }
+        ("Debug", Shape::Enum(vs)) => {
+            s.push_str("    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {\n        match self {\n");
+            for v in vs.iter() {
+                let (pat, names) = variant_pat(ty, v, "x");
+                let _ = writeln!(s, "            {} => {{", pat);
+                match &v.data {
+                    VariantData::Unit => {
+                        let _ = writeln!(s, "                f.write_str(\"{}\")", v.name.name);
+                    }
+                    VariantData::Tuple(_) => {
+                        let _ = writeln!(s, "                f.write_str(\"{}(\")?", v.name.name);
+                        for (i, n) in names.iter().enumerate() {
+                            if i > 0 {
+                                s.push_str("                f.write_str(\", \")?\n");
+                            }
+                            let _ = writeln!(s, "                std.fmt.Debug.fmt({}, f)?", n);
+                        }
+                        s.push_str("                f.write_str(\")\")\n");
+                    }
+                    VariantData::Named(fs) => {
+                        let _ = writeln!(s, "                f.write_str(\"{} {{ \")?", v.name.name);
+                        for (i, (fd, n)) in fs.iter().zip(&names).enumerate() {
+                            if i > 0 {
+                                s.push_str("                f.write_str(\", \")?\n");
+                            }
+                            let _ = writeln!(s, "                f.write_str(\"{}: \")?", fd.name.name);
+                            let _ = writeln!(s, "                std.fmt.Debug.fmt({}, f)?", n);
+                        }
+                        s.push_str("                f.write_str(\" }\")\n");
+                    }
+                }
+                s.push_str("            }\n");
+            }
+            s.push_str("        }\n    }\n");
+        }
+        ("Clone", Shape::Struct(d)) => {
+            s.push_str("    fn clone(&self) -> Self {\n");
+            match d {
+                VariantData::Unit => {
+                    let _ = writeln!(s, "        {}", ty);
+                }
+                VariantData::Tuple(fs) => {
+                    let parts: Vec<String> = (0..fs.len()).map(|i| format!("std.clone.Clone.clone(&self.{})", i)).collect();
+                    let _ = writeln!(s, "        {}({})", ty, parts.join(", "));
+                }
+                VariantData::Named(fs) => {
+                    let parts: Vec<String> = fs
+                        .iter()
+                        .map(|f| format!("{}: std.clone.Clone.clone(&self.{})", f.name.name, f.name.name))
+                        .collect();
+                    let _ = writeln!(s, "        {} {{ {} }}", ty, parts.join(", "));
+                }
+            }
+            s.push_str("    }\n");
+        }
+        ("Clone", Shape::Enum(vs)) => {
+            s.push_str("    fn clone(&self) -> Self {\n        match self {\n");
+            for v in vs.iter() {
+                let (pat, names) = variant_pat(ty, v, "x");
+                let cloned: Vec<String> = names.iter().map(|n| format!("std.clone.Clone.clone({})", n)).collect();
+                let rebuilt = match &v.data {
+                    VariantData::Unit => format!("{}.{}", ty, v.name.name),
+                    VariantData::Tuple(_) => format!("{}.{}({})", ty, v.name.name, cloned.join(", ")),
+                    VariantData::Named(fs) => {
+                        let parts: Vec<String> =
+                            fs.iter().zip(&cloned).map(|(f, c)| format!("{}: {}", f.name.name, c)).collect();
+                        format!("{}.{} {{ {} }}", ty, v.name.name, parts.join(", "))
+                    }
+                };
+                let _ = writeln!(s, "            {} => {}", pat, rebuilt);
+            }
+            s.push_str("        }\n    }\n");
+        }
+        ("Eq", Shape::Struct(d)) => {
+            s.push_str("    fn eq(&self, other: &Self) -> bool {\n");
+            let fs = fields_of(d);
+            if fs.is_empty() {
+                s.push_str("        true\n");
+            } else {
+                let parts: Vec<String> =
+                    fs.iter().map(|f| format!("std.cmp.Eq.eq(&self.{}, &other.{})", f, f)).collect();
+                let _ = writeln!(s, "        {}", parts.join(" && "));
+            }
+            s.push_str("    }\n");
+        }
+        ("Eq", Shape::Enum(vs)) => {
+            s.push_str("    fn eq(&self, other: &Self) -> bool {\n        match (self, other) {\n");
+            for v in vs.iter() {
+                let (pa, na) = variant_pat(ty, v, "a");
+                let (pb, nb) = variant_pat(ty, v, "b");
+                let cond = if na.is_empty() {
+                    "true".to_string()
+                } else {
+                    na.iter().zip(&nb).map(|(a, b)| format!("std.cmp.Eq.eq({}, {})", a, b)).collect::<Vec<_>>().join(" && ")
+                };
+                let _ = writeln!(s, "            ({}, {}) => {}", pa, pb, cond);
+            }
+            if vs.len() > 1 {
+                s.push_str("            _ => false\n");
+            }
+            s.push_str("        }\n    }\n");
+        }
+        ("Ord", Shape::Struct(d)) => {
+            s.push_str("    fn cmp(&self, other: &Self) -> std.cmp.Ordering {\n");
+            for f in fields_of(d) {
+                let _ = writeln!(
+                    s,
+                    "        let c = std.cmp.Ord.cmp(&self.{}, &other.{})\n        if c != std.cmp.Ordering.Equal {{ return c }}",
+                    f, f
+                );
+            }
+            s.push_str("        std.cmp.Ordering.Equal\n    }\n");
+        }
+        ("Ord", Shape::Enum(vs)) => {
+            s.push_str("    fn cmp(&self, other: &Self) -> std.cmp.Ordering {\n");
+            s.push_str("        let ia: u32 = match self {\n");
+            for (i, v) in vs.iter().enumerate() {
+                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i);
+            }
+            s.push_str("        }\n        let ib: u32 = match other {\n");
+            for (i, v) in vs.iter().enumerate() {
+                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i);
+            }
+            s.push_str("        }\n        if ia != ib { return std.cmp.Ord.cmp(&ia, &ib) }\n        match (self, other) {\n");
+            for v in vs.iter() {
+                let (pa, na) = variant_pat(ty, v, "a");
+                let (pb, nb) = variant_pat(ty, v, "b");
+                let _ = writeln!(s, "            ({}, {}) => {{", pa, pb);
+                for (a, b) in na.iter().zip(&nb) {
+                    let _ = writeln!(
+                        s,
+                        "                let c = std.cmp.Ord.cmp({}, {})\n                if c != std.cmp.Ordering.Equal {{ return c }}",
+                        a, b
+                    );
+                }
+                s.push_str("                std.cmp.Ordering.Equal\n            }\n");
+            }
+            if vs.len() > 1 {
+                s.push_str("            _ => std.cmp.Ordering.Equal\n");
+            }
+            s.push_str("        }\n    }\n");
+        }
+        ("Default", Shape::Struct(d)) => {
+            s.push_str("    fn default() -> Self {\n");
+            match d {
+                VariantData::Unit => {
+                    let _ = writeln!(s, "        {}", ty);
+                }
+                VariantData::Tuple(fs) => {
+                    let parts: Vec<String> = fs.iter().map(|_| "std.default.Default.default()".to_string()).collect();
+                    let _ = writeln!(s, "        {}({})", ty, parts.join(", "));
+                }
+                VariantData::Named(fs) => {
+                    let parts: Vec<String> =
+                        fs.iter().map(|f| format!("{}: std.default.Default.default()", f.name.name)).collect();
+                    let _ = writeln!(s, "        {} {{ {} }}", ty, parts.join(", "));
+                }
+            }
+            s.push_str("    }\n");
+        }
+        ("Default", Shape::Enum(vs)) => {
+            // 最初のバリアント（データを持たないもの）を既定値とする
+            let v = &vs[0];
+            let _ = writeln!(s, "    fn default() -> Self {{\n        {}.{}\n    }}", ty, v.name.name);
+        }
+        _ => {}
+    }
+    s
+}
+
+fn rest_pat(ty: &str, v: &ast::Variant) -> String {
+    match &v.data {
+        VariantData::Unit => format!("{}.{}", ty, v.name.name),
+        VariantData::Tuple(_) => format!("{}.{}(..)", ty, v.name.name),
+        VariantData::Named(_) => format!("{}.{} {{ .. }}", ty, v.name.name),
+    }
+}

@@ -1,0 +1,10 @@
+//! tsr コマンド（基本設計書 11.1）
+mod build;
+mod project;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    project::run_cli(args)
+}

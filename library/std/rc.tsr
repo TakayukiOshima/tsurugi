@@ -1,0 +1,46 @@
+//! 単一スレッド用の参照カウント（L-M-08）
+
+struct RcBox[T] {
+    strong: usize
+    value: T
+}
+
+pub struct Rc[T] {
+    ptr: *mut RcBox[T]
+}
+
+impl[T] Rc[T] {
+    pub fn new(v: T) -> Rc[T] {
+        Rc { ptr: Box.into_raw(Box.new(RcBox { strong: 1, value: v })) }
+    }
+    pub fn strong_count(this: &Rc[T]) -> usize { unsafe { (*this.ptr).strong } }
+    pub fn get(&self) -> &T { unsafe { &(*self.ptr).value } }
+}
+
+impl[T] std.clone.Clone for Rc[T] {
+    fn clone(&self) -> Rc[T] {
+        unsafe { (*self.ptr).strong += 1 }
+        Rc { ptr: self.ptr }
+    }
+}
+
+impl[T] std.ops.Deref for Rc[T] {
+    type Target = T
+    fn deref(&self) -> &T { self.get() }
+}
+
+impl[T] std.ops.Drop for Rc[T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: 強参照が0になったときだけ中身と領域を解放する
+            (*self.ptr).strong -= 1
+            if (*self.ptr).strong == 0 {
+                std.mem.drop(Box.from_raw(self.ptr))
+            }
+        }
+    }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for Rc[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.get(), f) }
+}

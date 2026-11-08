@@ -1,0 +1,1714 @@
+//! 再帰下降＋Pratt法のパーサー（詳細設計書 3章）。
+//! 改行の文終端規則（2.4）はトークン列の前処理で適用する。
+
+use crate::ast::*;
+use crate::lexer::{self, lex};
+use crate::token::{Token, K};
+use std::collections::HashMap;
+use std::rc::Rc;
+use tsr_diag::{Diagnostic, Diags, Span};
+
+/// 改行規則（2.4）を適用し、意味を持つトークンだけを残す。
+/// ドキュメントコメントは直後のトークン位置に紐づけて返す。
+pub fn significant(tokens: &[Token], text: &str) -> (Vec<Token>, HashMap<usize, String>) {
+    let mut out: Vec<Token> = Vec::new();
+    let mut docs: HashMap<usize, String> = HashMap::new();
+    let mut pending_doc = String::new();
+    let mut stack: Vec<K> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        match t.kind {
+            K::DocComment => {
+                let s = &text[t.span.lo as usize..t.span.hi as usize];
+                let s = s.trim_start_matches('/');
+                let s = s.strip_prefix(' ').unwrap_or(s);
+                pending_doc.push_str(s);
+                pending_doc.push('\n');
+                i += 1;
+                continue;
+            }
+            k if k.is_trivia() => {
+                i += 1;
+                continue;
+            }
+            K::Newline => {
+                // 連続する改行をまとめ、次の意味のあるトークンを探す
+                let mut j = i;
+                while j < tokens.len() && (tokens[j].kind == K::Newline || tokens[j].kind.is_trivia()) {
+                    if tokens[j].kind == K::DocComment {
+                        break;
+                    }
+                    j += 1;
+                }
+                let next = tokens.get(j).map(|t| t.kind).unwrap_or(K::Eof);
+                let prev = out.last().map(|t| t.kind);
+                let keep = match prev {
+                    None => false,
+                    Some(p) => {
+                        let cont_prev = p.is_binop()
+                            || p.is_assign_op()
+                            || matches!(
+                                p,
+                                K::Comma
+                                    | K::Dot
+                                    | K::Arrow
+                                    | K::FatArrow
+                                    | K::LParen
+                                    | K::LBracket
+                                    | K::LBrace
+                                    | K::Colon
+                                    | K::Newline
+                                    | K::Semi
+                                    | K::At
+                            );
+                        let in_paren = matches!(stack.last(), Some(K::LParen) | Some(K::LBracket));
+                        let cont_next = matches!(
+                            next,
+                            K::Dot | K::Question | K::KwElse | K::RParen | K::RBracket | K::Eof
+                        );
+                        !(cont_prev || in_paren || cont_next)
+                    }
+                };
+                if keep {
+                    out.push(Token { kind: K::Newline, span: t.span });
+                }
+                i = j;
+                continue;
+            }
+            K::LParen | K::LBracket | K::LBrace => stack.push(t.kind),
+            K::RParen | K::RBracket | K::RBrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        if !pending_doc.is_empty() {
+            docs.insert(out.len(), std::mem::take(&mut pending_doc));
+        }
+        out.push(t);
+        i += 1;
+    }
+    (out, docs)
+}
+
+pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
+    let toks = lex(text, file, diags);
+    let (toks, docs) = significant(&toks, text);
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let f = p.file();
+    for e in p.errors {
+        diags.emit(e);
+    }
+    f
+}
+
+/// 単独の式を解析する（テスト・REPL用）
+pub fn parse_expr_str(text: &str, file: u32, diags: &Diags) -> Expr {
+    let toks = lex(text, file, diags);
+    let (toks, docs) = significant(&toks, text);
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let e = p.expr().unwrap_or(Expr { kind: ExprKind::Error, span: Span::new(file, 0, 0) });
+    for d in p.errors {
+        diags.emit(d);
+    }
+    e
+}
+
+struct Parser<'a> {
+    toks: Vec<Token>,
+    docs: HashMap<usize, String>,
+    text: &'a str,
+    pos: usize,
+    errors: Vec<Diagnostic>,
+    file: u32,
+    no_struct: bool,
+}
+
+type PResult<T> = Result<T, ()>;
+
+impl<'a> Parser<'a> {
+    // ------------- basics -------------
+    fn peek(&self) -> K {
+        self.toks.get(self.pos).map(|t| t.kind).unwrap_or(K::Eof)
+    }
+    fn peek_n(&self, n: usize) -> K {
+        self.toks.get(self.pos + n).map(|t| t.kind).unwrap_or(K::Eof)
+    }
+    fn tok(&self) -> Token {
+        self.toks.get(self.pos).copied().unwrap_or(Token { kind: K::Eof, span: self.eof_span() })
+    }
+    fn eof_span(&self) -> Span {
+        let n = self.text.len() as u32;
+        Span::new(self.file, n, n)
+    }
+    fn span(&self) -> Span {
+        self.tok().span
+    }
+    fn prev_span(&self) -> Span {
+        if self.pos == 0 {
+            return self.span();
+        }
+        self.toks[self.pos - 1].span
+    }
+    fn text_of(&self, t: Token) -> &'a str {
+        &self.text[t.span.lo as usize..t.span.hi as usize]
+    }
+    fn at(&self, k: K) -> bool {
+        self.peek() == k
+    }
+    fn bump(&mut self) -> Token {
+        let t = self.tok();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn eat(&mut self, k: K) -> bool {
+        if self.at(k) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn error_at(&mut self, span: Span, code: &str, msg: &str, args: &[(&str, String)]) {
+        let mut d = Diagnostic::error(code, msg).span(span);
+        for (k, v) in args {
+            d = d.arg(k, v);
+        }
+        self.errors.push(d);
+    }
+    fn expected(&mut self, what: &str) {
+        let t = self.tok();
+        let found = if t.kind == K::Eof || t.kind == K::Newline {
+            t.kind.describe().to_string()
+        } else {
+            format!("`{}`", self.text_of(t))
+        };
+        self.error_at(t.span, "E0010", "syntax-expected", &[("expected", what.to_string()), ("found", found)]);
+    }
+    fn expect(&mut self, k: K) -> PResult<Token> {
+        if self.at(k) {
+            Ok(self.bump())
+        } else {
+            self.expected(k.describe());
+            Err(())
+        }
+    }
+    fn skip_nl(&mut self) {
+        while matches!(self.peek(), K::Newline) {
+            self.bump();
+        }
+    }
+    fn skip_seps(&mut self) {
+        while matches!(self.peek(), K::Newline | K::Semi) {
+            self.bump();
+        }
+    }
+    fn ident(&mut self) -> PResult<Ident> {
+        let t = self.tok();
+        match t.kind {
+            K::Ident => {
+                self.bump();
+                Ok(Ident { name: self.text_of(t).to_string(), span: t.span })
+            }
+            K::RawIdent => {
+                self.bump();
+                Ok(Ident { name: self.text_of(t)[2..].to_string(), span: t.span })
+            }
+            _ => {
+                self.expected("identifier");
+                Err(())
+            }
+        }
+    }
+    /// エラー回復：同期トークンまで読み飛ばす（3.4）
+    fn recover(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.peek() {
+                K::Eof => return,
+                K::LBrace | K::LParen | K::LBracket => depth += 1,
+                K::RBrace | K::RParen | K::RBracket => {
+                    if depth == 0 {
+                        return;
+                    }
+                    depth -= 1;
+                }
+                K::Newline | K::Semi if depth == 0 => return,
+                K::KwFn | K::KwStruct | K::KwLet if depth == 0 => return,
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    // ------------- items -------------
+    fn file(&mut self) -> File {
+        let mut items = vec![];
+        loop {
+            self.skip_seps();
+            if self.at(K::Eof) {
+                break;
+            }
+            let start = self.pos;
+            match self.item() {
+                Ok(it) => items.push(it),
+                Err(()) => {
+                    self.recover();
+                    if self.pos == start {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        File { file: self.file, attrs: vec![], items }
+    }
+
+    fn attr(&mut self) -> PResult<Attr> {
+        let at = self.expect(K::At)?;
+        let name = self.ident()?;
+        let mut args = vec![];
+        if self.eat(K::LParen) {
+            while !self.at(K::RParen) {
+                let t = self.tok();
+                match t.kind {
+                    K::Ident | K::KwExtern | K::KwUnsafe => {
+                        self.bump();
+                        args.push(AttrArg::Ident(Ident { name: self.text_of(t).to_string(), span: t.span }));
+                    }
+                    K::Str => {
+                        self.bump();
+                        let s = self.text_of(t);
+                        let v = lexer::unescape(&s[1..s.len() - 1]).unwrap_or_default();
+                        args.push(AttrArg::Str(String::from_utf8_lossy(&v).into_owned(), t.span));
+                    }
+                    K::Int => {
+                        self.bump();
+                        let v = lexer::parse_int(self.text_of(t)).map(|x| x.0).unwrap_or(0);
+                        args.push(AttrArg::Int(v, t.span));
+                    }
+                    _ => {
+                        self.expected("attribute argument");
+                        return Err(());
+                    }
+                }
+                if !self.eat(K::Comma) {
+                    break;
+                }
+            }
+            self.expect(K::RParen)?;
+        }
+        Ok(Attr { name, args, span: at.span.to(self.prev_span()) })
+    }
+
+    fn item(&mut self) -> PResult<Item> {
+        let start_pos = self.pos;
+        let mut attrs = vec![];
+        while self.at(K::At) {
+            attrs.push(self.attr()?);
+            self.skip_nl();
+        }
+        let doc = self.docs.get(&start_pos).cloned().unwrap_or_default();
+        let lo = self.span();
+        let is_pub = self.eat(K::KwPub);
+        let kind = match self.peek() {
+            K::KwFn => ItemKind::Fn(Rc::new(self.fn_decl(false, false, None)?)),
+            K::KwUnsafe if self.peek_n(1) == K::KwFn => {
+                self.bump();
+                ItemKind::Fn(Rc::new(self.fn_decl(true, false, None)?))
+            }
+            K::KwAsync => {
+                self.bump();
+                ItemKind::Fn(Rc::new(self.fn_decl(false, true, None)?))
+            }
+            K::KwExtern => {
+                self.bump();
+                let abi = if self.at(K::Str) {
+                    let t = self.bump();
+                    let s = self.text_of(t);
+                    s[1..s.len() - 1].to_string()
+                } else {
+                    "C".to_string()
+                };
+                if self.at(K::KwFn) {
+                    ItemKind::Fn(Rc::new(self.fn_decl(false, false, Some(abi))?))
+                } else {
+                    self.expect(K::LBrace)?;
+                    let mut items = vec![];
+                    loop {
+                        self.skip_seps();
+                        if self.at(K::RBrace) || self.at(K::Eof) {
+                            break;
+                        }
+                        let mut a = vec![];
+                        while self.at(K::At) {
+                            a.push(self.attr()?);
+                            self.skip_nl();
+                        }
+                        let ilo = self.span();
+                        let p = self.eat(K::KwPub);
+                        let mut f = self.fn_decl(false, false, Some(abi.clone()))?;
+                        f.is_unsafe = true;
+                        items.push(Item {
+                            attrs: a,
+                            is_pub: p,
+                            kind: ItemKind::Fn(Rc::new(f)),
+                            span: ilo.to(self.prev_span()),
+                            doc: String::new(),
+                        });
+                    }
+                    self.expect(K::RBrace)?;
+                    ItemKind::Extern(Rc::new(ExternBlock { abi, items }))
+                }
+            }
+            K::KwStruct => ItemKind::Struct(Rc::new(self.struct_def()?)),
+            K::KwEnum => ItemKind::Enum(Rc::new(self.enum_def()?)),
+            K::KwTrait => ItemKind::Trait(Rc::new(self.trait_def()?)),
+            K::KwImpl => ItemKind::Impl(Rc::new(self.impl_def()?)),
+            K::KwType => ItemKind::TypeAlias(Rc::new(self.type_alias()?)),
+            K::KwConst => {
+                self.bump();
+                let name = self.ident()?;
+                let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
+                self.expect(K::Eq)?;
+                let value = self.expr()?;
+                ItemKind::Const(Rc::new(ConstDef { name, ty, value }))
+            }
+            K::KwUse => ItemKind::Use(Rc::new(self.use_decl()?)),
+            _ => {
+                self.expected("item (fn, struct, enum, trait, impl, type, const, use)");
+                return Err(());
+            }
+        };
+        Ok(Item { attrs, is_pub, kind, span: lo.to(self.prev_span()), doc })
+    }
+
+    fn generics(&mut self) -> PResult<Generics> {
+        let lo = self.span();
+        let mut params = vec![];
+        if !self.at(K::LBracket) {
+            return Ok(Generics { params, span: lo.shrink_to_lo() });
+        }
+        self.bump();
+        while !self.at(K::RBracket) {
+            if self.at(K::Lifetime) {
+                let t = self.bump();
+                params.push(GenericParam {
+                    name: Ident { name: self.text_of(t)[1..].to_string(), span: t.span },
+                    kind: GenericParamKind::Lifetime,
+                });
+            } else if self.eat(K::KwComptime) {
+                let name = self.ident()?;
+                self.expect(K::Colon)?;
+                let ty = self.ty()?;
+                params.push(GenericParam { name, kind: GenericParamKind::Const { ty } });
+            } else {
+                let name = self.ident()?;
+                let mut bounds = vec![];
+                if self.eat(K::Colon) {
+                    bounds = self.bounds()?;
+                }
+                params.push(GenericParam { name, kind: GenericParamKind::Type { bounds } });
+            }
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RBracket)?;
+        Ok(Generics { params, span: lo.to(self.prev_span()) })
+    }
+
+    fn bounds(&mut self) -> PResult<Vec<Path>> {
+        let mut v = vec![self.path_ty()?];
+        while self.eat(K::Plus) {
+            v.push(self.path_ty()?);
+        }
+        Ok(v)
+    }
+
+    fn fn_decl(&mut self, is_unsafe: bool, is_async: bool, abi: Option<String>) -> PResult<FnDecl> {
+        let lo = self.span();
+        self.expect(K::KwFn)?;
+        let name = self.ident()?;
+        let generics = self.generics()?;
+        self.expect(K::LParen)?;
+        let mut self_param = None;
+        let mut params = vec![];
+        let mut variadic = false;
+        // self 引数
+        let sp = self.span();
+        if self.at(K::KwSelfValue) {
+            self.bump();
+            self_param = Some(SelfParam { kind: SelfKind::Value { mutable: false }, lifetime: None, span: sp });
+        } else if self.at(K::KwMut) && self.peek_n(1) == K::KwSelfValue {
+            self.bump();
+            self.bump();
+            self_param =
+                Some(SelfParam { kind: SelfKind::Value { mutable: true }, lifetime: None, span: sp.to(self.prev_span()) });
+        } else if self.at(K::Amp) {
+            let save = self.pos;
+            self.bump();
+            let lt = if self.at(K::Lifetime) {
+                let t = self.bump();
+                Some(Ident { name: self.text_of(t)[1..].to_string(), span: t.span })
+            } else {
+                None
+            };
+            let m = self.eat(K::KwMut);
+            if self.eat(K::KwSelfValue) {
+                self_param = Some(SelfParam {
+                    kind: if m { SelfKind::RefMut } else { SelfKind::Ref },
+                    lifetime: lt,
+                    span: sp.to(self.prev_span()),
+                });
+            } else {
+                self.pos = save;
+            }
+        }
+        if self_param.is_some() && !self.at(K::RParen) {
+            self.expect(K::Comma)?;
+        }
+        while !self.at(K::RParen) {
+            if self.at(K::DotDot) && self.peek_n(1) == K::Dot {
+                self.bump();
+                self.bump();
+                variadic = true;
+                break;
+            }
+            let pat = self.pat_no_or()?;
+            self.expect(K::Colon)?;
+            let ty = self.ty()?;
+            params.push(Param { pat, ty });
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen)?;
+        let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
+        let body = if self.at(K::LBrace) { Some(self.block()?) } else { None };
+        Ok(FnDecl {
+            name,
+            generics,
+            self_param,
+            params,
+            ret,
+            body,
+            is_unsafe,
+            is_async,
+            abi,
+            variadic,
+            span: lo.to(self.prev_span()),
+        })
+    }
+
+    fn fields_named(&mut self) -> PResult<Vec<FieldDef>> {
+        self.expect(K::LBrace)?;
+        let mut fields = vec![];
+        loop {
+            while self.eat(K::Newline) || self.eat(K::Comma) {}
+            if self.at(K::RBrace) {
+                break;
+            }
+            let is_pub = self.eat(K::KwPub);
+            let name = self.ident()?;
+            self.expect(K::Colon)?;
+            let ty = self.ty()?;
+            fields.push(FieldDef { is_pub, name, ty });
+            if !(self.at(K::Comma) || self.at(K::Newline) || self.at(K::RBrace)) {
+                self.expected("`,` or newline");
+                return Err(());
+            }
+        }
+        self.expect(K::RBrace)?;
+        Ok(fields)
+    }
+
+    fn fields_tuple(&mut self) -> PResult<Vec<FieldDef>> {
+        self.expect(K::LParen)?;
+        let mut fields = vec![];
+        let mut i = 0;
+        while !self.at(K::RParen) {
+            let is_pub = self.eat(K::KwPub);
+            let ty = self.ty()?;
+            fields.push(FieldDef { is_pub, name: Ident { name: i.to_string(), span: ty.span }, ty });
+            i += 1;
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen)?;
+        Ok(fields)
+    }
+
+    fn struct_def(&mut self) -> PResult<StructDef> {
+        self.expect(K::KwStruct)?;
+        let name = self.ident()?;
+        let generics = self.generics()?;
+        let data = if self.at(K::LBrace) {
+            VariantData::Named(self.fields_named()?)
+        } else if self.at(K::LParen) {
+            VariantData::Tuple(self.fields_tuple()?)
+        } else {
+            VariantData::Unit
+        };
+        Ok(StructDef { name, generics, data })
+    }
+
+    fn enum_def(&mut self) -> PResult<EnumDef> {
+        self.expect(K::KwEnum)?;
+        let name = self.ident()?;
+        let generics = self.generics()?;
+        self.expect(K::LBrace)?;
+        let mut variants = vec![];
+        loop {
+            while self.eat(K::Newline) || self.eat(K::Comma) {}
+            if self.at(K::RBrace) {
+                break;
+            }
+            let vname = self.ident()?;
+            let data = if self.at(K::LParen) {
+                VariantData::Tuple(self.fields_tuple()?)
+            } else if self.at(K::LBrace) {
+                VariantData::Named(self.fields_named()?)
+            } else {
+                VariantData::Unit
+            };
+            let span = vname.span.to(self.prev_span());
+            variants.push(Variant { name: vname, data, span });
+        }
+        self.expect(K::RBrace)?;
+        Ok(EnumDef { name, generics, variants })
+    }
+
+    fn assoc_items(&mut self) -> PResult<Vec<Item>> {
+        self.expect(K::LBrace)?;
+        let mut items = vec![];
+        loop {
+            self.skip_seps();
+            if self.at(K::RBrace) || self.at(K::Eof) {
+                break;
+            }
+            let start = self.pos;
+            match self.item() {
+                Ok(i) => items.push(i),
+                Err(()) => {
+                    self.recover();
+                    if self.pos == start {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        self.expect(K::RBrace)?;
+        Ok(items)
+    }
+
+    fn trait_def(&mut self) -> PResult<TraitDef> {
+        self.expect(K::KwTrait)?;
+        let name = self.ident()?;
+        let generics = self.generics()?;
+        let supertraits = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
+        let items = self.assoc_items()?;
+        Ok(TraitDef { name, generics, supertraits, items })
+    }
+
+    fn impl_def(&mut self) -> PResult<ImplDef> {
+        self.expect(K::KwImpl)?;
+        let generics = self.generics()?;
+        let first = self.ty()?;
+        let (trait_, self_ty) = if self.eat(K::KwFor) {
+            let p = match first.kind {
+                TypeKind::Path(p) => p,
+                _ => {
+                    self.error_at(first.span, "E0012", "syntax-expected-trait", &[]);
+                    return Err(());
+                }
+            };
+            (Some(p), self.ty()?)
+        } else {
+            (None, first)
+        };
+        let items = self.assoc_items()?;
+        Ok(ImplDef { generics, trait_, self_ty, items })
+    }
+
+    fn type_alias(&mut self) -> PResult<TypeAlias> {
+        self.expect(K::KwType)?;
+        let name = self.ident()?;
+        let generics = self.generics()?;
+        let bounds = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
+        let ty = if self.eat(K::Eq) { Some(self.ty()?) } else { None };
+        Ok(TypeAlias { name, generics, bounds, ty })
+    }
+
+    fn use_decl(&mut self) -> PResult<UseDecl> {
+        let lo = self.expect(K::KwUse)?.span;
+        let mut prefix = vec![];
+        loop {
+            if self.at(K::LBrace) {
+                self.bump();
+                let mut names = vec![];
+                loop {
+                    while self.eat(K::Newline) {}
+                    if self.at(K::RBrace) {
+                        break;
+                    }
+                    let n = self.use_ident()?;
+                    let r = if self.eat(K::KwAs) { Some(self.ident()?) } else { None };
+                    names.push((n, r));
+                    while self.eat(K::Newline) {}
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                while self.eat(K::Newline) {}
+                self.expect(K::RBrace)?;
+                return Ok(UseDecl { tree: UseTree::Group { prefix, names }, span: lo.to(self.prev_span()) });
+            }
+            if self.eat(K::Star) {
+                return Ok(UseDecl { tree: UseTree::Glob { prefix }, span: lo.to(self.prev_span()) });
+            }
+            prefix.push(self.use_ident()?);
+            if !self.eat(K::Dot) {
+                break;
+            }
+        }
+        let rename = if self.eat(K::KwAs) { Some(self.ident()?) } else { None };
+        Ok(UseDecl { tree: UseTree::Simple { path: prefix, rename }, span: lo.to(self.prev_span()) })
+    }
+
+    fn use_ident(&mut self) -> PResult<Ident> {
+        let t = self.tok();
+        if matches!(t.kind, K::KwSelfValue | K::KwSelfType) {
+            self.bump();
+            return Ok(Ident { name: self.text_of(t).to_string(), span: t.span });
+        }
+        self.ident()
+    }
+
+    // ------------- types -------------
+    fn ty(&mut self) -> PResult<Type> {
+        let lo = self.span();
+        let kind = match self.peek() {
+            K::Amp | K::AndAnd => {
+                let double = self.at(K::AndAnd);
+                self.bump();
+                let lifetime = if self.at(K::Lifetime) {
+                    let t = self.bump();
+                    Some(Ident { name: self.text_of(t)[1..].to_string(), span: t.span })
+                } else {
+                    None
+                };
+                let mutable = self.eat(K::KwMut);
+                let inner = self.ty()?;
+                let k = TypeKind::Ref { lifetime, mutable, inner: Box::new(inner) };
+                if double {
+                    let sp = lo.to(self.prev_span());
+                    TypeKind::Ref { lifetime: None, mutable: false, inner: Box::new(Type { kind: k, span: sp }) }
+                } else {
+                    k
+                }
+            }
+            K::Star => {
+                self.bump();
+                let mutable = if self.eat(K::KwMut) {
+                    true
+                } else {
+                    self.expect(K::KwConst)?;
+                    false
+                };
+                TypeKind::Ptr { mutable, inner: Box::new(self.ty()?) }
+            }
+            K::LBracket => {
+                self.bump();
+                if self.eat(K::RBracket) {
+                    TypeKind::Slice(Box::new(self.ty()?))
+                } else {
+                    let save = self.no_struct;
+                    self.no_struct = false;
+                    let len = self.expr();
+                    self.no_struct = save;
+                    let len = len?;
+                    self.expect(K::RBracket)?;
+                    TypeKind::Array { len: Box::new(len), elem: Box::new(self.ty()?) }
+                }
+            }
+            K::LParen => {
+                self.bump();
+                let mut elems = vec![];
+                let mut trailing_comma = false;
+                while !self.at(K::RParen) {
+                    elems.push(self.ty()?);
+                    trailing_comma = false;
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                    trailing_comma = true;
+                }
+                self.expect(K::RParen)?;
+                if elems.len() == 1 && !trailing_comma {
+                    return Ok(elems.pop().unwrap());
+                }
+                TypeKind::Tuple(elems)
+            }
+            K::Bang => {
+                self.bump();
+                TypeKind::Never
+            }
+            K::Underscore => {
+                self.bump();
+                TypeKind::Infer
+            }
+            K::KwFn => {
+                self.bump();
+                self.expect(K::LParen)?;
+                let mut params = vec![];
+                while !self.at(K::RParen) {
+                    params.push(self.ty()?);
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                self.expect(K::RParen)?;
+                let ret = if self.eat(K::Arrow) { Some(Box::new(self.ty()?)) } else { None };
+                TypeKind::Fn { params, ret }
+            }
+            K::KwDyn => {
+                self.bump();
+                TypeKind::Dyn(self.bounds()?)
+            }
+            K::Ident | K::KwSelfType | K::RawIdent => TypeKind::Path(self.path_ty()?),
+            _ => {
+                self.expected("type");
+                return Err(());
+            }
+        };
+        Ok(Type { kind, span: lo.to(self.prev_span()) })
+    }
+
+    fn path_ty(&mut self) -> PResult<Path> {
+        let lo = self.span();
+        let mut segments = vec![];
+        loop {
+            let ident = if self.at(K::KwSelfType) {
+                let t = self.bump();
+                Ident { name: "Self".into(), span: t.span }
+            } else {
+                self.ident()?
+            };
+            let args = if self.at(K::LBracket) { Some(self.generic_args()?) } else { None };
+            segments.push(PathSegment { ident, args });
+            if self.at(K::Dot) && matches!(self.peek_n(1), K::Ident | K::RawIdent) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(Path { segments, span: lo.to(self.prev_span()) })
+    }
+
+    fn generic_args(&mut self) -> PResult<Vec<GenericArg>> {
+        self.expect(K::LBracket)?;
+        let mut args = vec![];
+        while !self.at(K::RBracket) {
+            args.push(self.generic_arg()?);
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RBracket)?;
+        Ok(args)
+    }
+
+    fn generic_arg(&mut self) -> PResult<GenericArg> {
+        if self.at(K::Lifetime) {
+            let t = self.bump();
+            return Ok(GenericArg::Lifetime(Ident { name: self.text_of(t)[1..].to_string(), span: t.span }));
+        }
+        if matches!(self.peek(), K::Int | K::LBrace | K::Minus) {
+            let e = self.unary()?;
+            return Ok(GenericArg::Const(e));
+        }
+        Ok(GenericArg::Type(self.ty()?))
+    }
+
+    // ------------- patterns -------------
+    fn pat(&mut self) -> PResult<Pat> {
+        let lo = self.span();
+        let mut first = self.pat_no_or()?;
+        if self.at(K::Pipe) {
+            let mut alts = vec![first];
+            while self.eat(K::Pipe) {
+                alts.push(self.pat_no_or()?);
+            }
+            first = Pat { kind: PatKind::Or(alts), span: lo.to(self.prev_span()) };
+        }
+        Ok(first)
+    }
+
+    fn lit_pat_expr(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        if self.eat(K::Minus) {
+            let e = self.primary()?;
+            return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(e)), span: lo.to(self.prev_span()) });
+        }
+        self.primary()
+    }
+
+    fn pat_no_or(&mut self) -> PResult<Pat> {
+        let lo = self.span();
+        let kind = match self.peek() {
+            K::Underscore => {
+                self.bump();
+                PatKind::Wild
+            }
+            K::DotDot => {
+                self.bump();
+                PatKind::Rest
+            }
+            K::KwMut => {
+                self.bump();
+                let name = self.ident()?;
+                PatKind::Ident { name, mutable: true }
+            }
+            K::Amp | K::AndAnd => {
+                let dbl = self.at(K::AndAnd);
+                self.bump();
+                let mutable = self.eat(K::KwMut);
+                let inner = self.pat_no_or()?;
+                let p = PatKind::Ref { mutable, inner: Box::new(inner) };
+                if dbl {
+                    let sp = lo.to(self.prev_span());
+                    PatKind::Ref { mutable: false, inner: Box::new(Pat { kind: p, span: sp }) }
+                } else {
+                    p
+                }
+            }
+            K::LParen => {
+                self.bump();
+                let mut elems = vec![];
+                let mut trailing = false;
+                while !self.at(K::RParen) {
+                    elems.push(self.pat()?);
+                    trailing = false;
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                    trailing = true;
+                }
+                self.expect(K::RParen)?;
+                if elems.len() == 1 && !trailing {
+                    return Ok(elems.pop().unwrap());
+                }
+                PatKind::Tuple(elems)
+            }
+            K::Int | K::Float | K::Str | K::RawStr | K::Char | K::Byte | K::KwTrue | K::KwFalse | K::Minus => {
+                let e = self.lit_pat_expr()?;
+                if self.at(K::DotDot) || self.at(K::DotDotEq) {
+                    let inclusive = self.bump().kind == K::DotDotEq;
+                    let hi = self.lit_pat_expr()?;
+                    PatKind::Range { lo: Box::new(e), hi: Box::new(hi), inclusive }
+                } else {
+                    PatKind::Lit(Box::new(e))
+                }
+            }
+            K::Ident | K::KwSelfType | K::RawIdent => {
+                let path = self.path_ty()?;
+                if self.at(K::LParen) {
+                    self.bump();
+                    let mut elems = vec![];
+                    let mut rest = false;
+                    while !self.at(K::RParen) {
+                        if self.at(K::DotDot) && matches!(self.peek_n(1), K::RParen | K::Comma) {
+                            self.bump();
+                            rest = true;
+                        } else {
+                            elems.push(self.pat()?);
+                        }
+                        if !self.eat(K::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(K::RParen)?;
+                    PatKind::TupleStruct { path, elems, rest }
+                } else if self.at(K::LBrace) && !self.no_struct {
+                    self.bump();
+                    let mut fields = vec![];
+                    let mut rest = false;
+                    loop {
+                        while self.eat(K::Newline) {}
+                        if self.at(K::RBrace) {
+                            break;
+                        }
+                        if self.eat(K::DotDot) {
+                            rest = true;
+                            while self.eat(K::Newline) {}
+                            break;
+                        }
+                        let mutable = self.eat(K::KwMut);
+                        let name = self.ident()?;
+                        let p = if !mutable && self.eat(K::Colon) {
+                            self.pat()?
+                        } else {
+                            Pat { kind: PatKind::Ident { name: name.clone(), mutable }, span: name.span }
+                        };
+                        fields.push((name, p));
+                        while self.eat(K::Newline) {}
+                        if !self.eat(K::Comma) {
+                            break;
+                        }
+                    }
+                    while self.eat(K::Newline) {}
+                    self.expect(K::RBrace)?;
+                    PatKind::Struct { path, fields, rest }
+                } else if path.segments.len() == 1 && path.segments[0].args.is_none() && path.segments[0].ident.name != "Self" {
+                    PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                } else {
+                    PatKind::Path(path)
+                }
+            }
+            _ => {
+                self.expected("pattern");
+                return Err(());
+            }
+        };
+        Ok(Pat { kind, span: lo.to(self.prev_span()) })
+    }
+
+    // ------------- statements / blocks -------------
+    fn block(&mut self) -> PResult<Block> {
+        let lo = self.expect(K::LBrace)?.span;
+        let save = self.no_struct;
+        self.no_struct = false;
+        let mut stmts: Vec<Stmt> = vec![];
+        loop {
+            self.skip_seps();
+            if self.at(K::RBrace) || self.at(K::Eof) {
+                break;
+            }
+            let start = self.pos;
+            match self.stmt() {
+                Ok(s) => stmts.push(s),
+                Err(()) => {
+                    self.recover();
+                    if self.pos == start {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        self.no_struct = save;
+        self.expect(K::RBrace)?;
+        let mut tail = None;
+        if let Some(Stmt::Expr { semi: false, .. }) = stmts.last() {
+            if let Some(Stmt::Expr { expr, .. }) = stmts.pop() {
+                tail = Some(Box::new(expr));
+            }
+        }
+        Ok(Block { stmts, tail, span: lo.to(self.prev_span()) })
+    }
+
+    fn end_stmt(&mut self) -> PResult<bool> {
+        match self.peek() {
+            K::Semi => {
+                self.bump();
+                Ok(true)
+            }
+            K::Newline => {
+                self.bump();
+                Ok(false)
+            }
+            K::RBrace | K::Eof => Ok(false),
+            _ => {
+                self.expected("newline or `;`");
+                Err(())
+            }
+        }
+    }
+
+    fn stmt(&mut self) -> PResult<Stmt> {
+        let lo = self.span();
+        match self.peek() {
+            K::KwLet => {
+                self.bump();
+                let pat = self.pat()?;
+                let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
+                let init = if self.eat(K::Eq) { Some(self.expr()?) } else { None };
+                let span = lo.to(self.prev_span());
+                self.end_stmt()?;
+                Ok(Stmt::Let { pat, ty, init, span })
+            }
+            K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst => {
+                Ok(Stmt::Item(self.item()?))
+            }
+            K::KwUnsafe if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),
+            _ => {
+                let e = self.expr()?;
+                let k = self.peek();
+                if k.is_assign_op() {
+                    self.bump();
+                    let op = match k {
+                        K::Eq => None,
+                        K::PlusEq => Some(BinOp::Add),
+                        K::MinusEq => Some(BinOp::Sub),
+                        K::StarEq => Some(BinOp::Mul),
+                        K::SlashEq => Some(BinOp::Div),
+                        K::PercentEq => Some(BinOp::Rem),
+                        K::CaretEq => Some(BinOp::BitXor),
+                        K::AmpEq => Some(BinOp::BitAnd),
+                        K::PipeEq => Some(BinOp::BitOr),
+                        K::ShlEq => Some(BinOp::Shl),
+                        _ => Some(BinOp::Shr),
+                    };
+                    let rhs = self.expr()?;
+                    let span = lo.to(self.prev_span());
+                    self.end_stmt()?;
+                    return Ok(Stmt::Assign { lhs: e, op, rhs, span });
+                }
+                let semi = self.end_stmt()?;
+                Ok(Stmt::Expr { expr: e, semi })
+            }
+        }
+    }
+
+    // ------------- expressions -------------
+    fn expr(&mut self) -> PResult<Expr> {
+        self.range_expr()
+    }
+
+    fn assign_op(k: K) -> Option<Option<BinOp>> {
+        Some(match k {
+            K::Eq => None,
+            K::PlusEq => Some(BinOp::Add),
+            K::MinusEq => Some(BinOp::Sub),
+            K::StarEq => Some(BinOp::Mul),
+            K::SlashEq => Some(BinOp::Div),
+            K::PercentEq => Some(BinOp::Rem),
+            K::CaretEq => Some(BinOp::BitXor),
+            K::AmpEq => Some(BinOp::BitAnd),
+            K::PipeEq => Some(BinOp::BitOr),
+            K::ShlEq => Some(BinOp::Shl),
+            K::ShrEq => Some(BinOp::Shr),
+            _ => return None,
+        })
+    }
+
+    /// 式、または代入（match の腕・クロージャ本体で使う）
+    fn expr_or_assign(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        let e = self.expr()?;
+        if let Some(op) = Self::assign_op(self.peek()) {
+            self.bump();
+            let rhs = self.expr()?;
+            return Ok(Expr { kind: ExprKind::Assign { lhs: Box::new(e), op, rhs: Box::new(rhs) }, span: lo.to(self.prev_span()) });
+        }
+        Ok(e)
+    }
+
+    fn expr_no_struct(&mut self) -> PResult<Expr> {
+        let save = self.no_struct;
+        self.no_struct = true;
+        let r = self.expr();
+        self.no_struct = save;
+        r
+    }
+
+    fn can_start_expr(&self) -> bool {
+        !matches!(
+            self.peek(),
+            K::RParen | K::RBracket | K::RBrace | K::Comma | K::Newline | K::Semi | K::Eof | K::FatArrow | K::Eq
+        ) && !(self.no_struct && self.at(K::LBrace))
+    }
+
+    fn range_expr(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        if self.at(K::DotDot) || self.at(K::DotDotEq) {
+            let inclusive = self.bump().kind == K::DotDotEq;
+            let hi = if self.can_start_expr() { Some(Box::new(self.binary(1)?)) } else { None };
+            return Ok(Expr { kind: ExprKind::Range { lo: None, hi, inclusive }, span: lo.to(self.prev_span()) });
+        }
+        let e = self.binary(1)?;
+        if self.at(K::DotDot) || self.at(K::DotDotEq) {
+            let inclusive = self.bump().kind == K::DotDotEq;
+            let hi = if self.can_start_expr() { Some(Box::new(self.binary(1)?)) } else { None };
+            let r = Expr { kind: ExprKind::Range { lo: Some(Box::new(e)), hi, inclusive }, span: lo.to(self.prev_span()) };
+            if self.at(K::DotDot) || self.at(K::DotDotEq) {
+                self.error_at(self.span(), "E0013", "syntax-chained-range", &[]);
+                return Err(());
+            }
+            return Ok(r);
+        }
+        Ok(e)
+    }
+
+    fn binop_info(&self) -> Option<(BinOp, u8)> {
+        Some(match self.peek() {
+            K::OrOr => (BinOp::Or, 1),
+            K::AndAnd => (BinOp::And, 2),
+            K::EqEq => (BinOp::Eq, 3),
+            K::Ne => (BinOp::Ne, 3),
+            K::Lt => (BinOp::Lt, 3),
+            K::Le => (BinOp::Le, 3),
+            K::Gt => (BinOp::Gt, 3),
+            K::Ge => (BinOp::Ge, 3),
+            K::Pipe => (BinOp::BitOr, 4),
+            K::Caret => (BinOp::BitXor, 5),
+            K::Amp => (BinOp::BitAnd, 6),
+            K::Shl => (BinOp::Shl, 7),
+            K::Shr => (BinOp::Shr, 7),
+            K::Plus => (BinOp::Add, 8),
+            K::Minus => (BinOp::Sub, 8),
+            K::Star => (BinOp::Mul, 9),
+            K::Slash => (BinOp::Div, 9),
+            K::Percent => (BinOp::Rem, 9),
+            _ => return None,
+        })
+    }
+
+    fn binary(&mut self, min: u8) -> PResult<Expr> {
+        let lo = self.span();
+        let mut lhs = self.cast_expr()?;
+        loop {
+            let Some((op, prec)) = self.binop_info() else { break };
+            if prec < min {
+                break;
+            }
+            let op_span = self.bump().span;
+            let rhs = self.binary(prec + 1)?;
+            lhs = Expr { kind: ExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span: lo.to(self.prev_span()) };
+            if op.is_comparison() {
+                if let Some((op2, 3)) = self.binop_info() {
+                    let sp = self.span();
+                    self.errors.push(
+                        Diagnostic::error("E0014", "syntax-chained-comparison")
+                            .arg("a", op.symbol())
+                            .arg("b", op2.symbol())
+                            .span(sp)
+                            .label(op_span, "syntax-chained-comparison.first")
+                            .note("syntax-chained-comparison.help"),
+                    );
+                    return Err(());
+                }
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn cast_expr(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        let mut e = self.unary()?;
+        while self.at(K::KwAs) {
+            self.bump();
+            let t = self.ty()?;
+            e = Expr { kind: ExprKind::Cast(Box::new(e), t), span: lo.to(self.prev_span()) };
+        }
+        Ok(e)
+    }
+
+    fn unary(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        let kind = match self.peek() {
+            K::Minus => {
+                self.bump();
+                ExprKind::Unary(UnOp::Neg, Box::new(self.unary()?))
+            }
+            K::Bang => {
+                self.bump();
+                ExprKind::Unary(UnOp::Not, Box::new(self.unary()?))
+            }
+            K::Star => {
+                self.bump();
+                ExprKind::Unary(UnOp::Deref, Box::new(self.unary()?))
+            }
+            K::Amp => {
+                self.bump();
+                let mutable = self.eat(K::KwMut);
+                ExprKind::Ref { mutable, inner: Box::new(self.unary()?) }
+            }
+            K::AndAnd => {
+                self.bump();
+                let mutable = self.eat(K::KwMut);
+                let inner = self.unary()?;
+                let sp = lo.to(self.prev_span());
+                ExprKind::Ref {
+                    mutable: false,
+                    inner: Box::new(Expr { kind: ExprKind::Ref { mutable, inner: Box::new(inner) }, span: sp }),
+                }
+            }
+            _ => return self.postfix(),
+        };
+        Ok(Expr { kind, span: lo.to(self.prev_span()) })
+    }
+
+    fn call_args(&mut self) -> PResult<Vec<Expr>> {
+        self.expect(K::LParen)?;
+        let save = self.no_struct;
+        self.no_struct = false;
+        let mut args = vec![];
+        while !self.at(K::RParen) {
+            args.push(self.expr()?);
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.no_struct = save;
+        self.expect(K::RParen)?;
+        Ok(args)
+    }
+
+    /// [ ... ] の中身を型・式の両方で試す（3.3）
+    fn index_args(&mut self) -> PResult<Vec<IndexArg>> {
+        self.expect(K::LBracket)?;
+        let save_ns = self.no_struct;
+        self.no_struct = false;
+        let mut args = vec![];
+        while !self.at(K::RBracket) {
+            let start = self.pos;
+            let nerr = self.errors.len();
+            let lo = self.span();
+            // 型として
+            let as_type = match self.generic_arg() {
+                Ok(t) if matches!(self.peek(), K::Comma | K::RBracket) => Some((t, self.pos)),
+                _ => None,
+            };
+            self.errors.truncate(nerr);
+            self.pos = start;
+            let as_expr = match self.expr() {
+                Ok(e) if matches!(self.peek(), K::Comma | K::RBracket) => Some((e, self.pos)),
+                _ => None,
+            };
+            if as_type.is_none() && as_expr.is_none() {
+                // 式としてのエラーを残す
+                self.pos = start;
+                self.errors.truncate(nerr);
+                let _ = self.expr();
+                if self.errors.len() == nerr {
+                    self.expected("`,` or `]`");
+                }
+                self.no_struct = save_ns;
+                return Err(());
+            }
+            self.errors.truncate(nerr);
+            let end = match (&as_type, &as_expr) {
+                (_, Some((_, p))) => *p,
+                (Some((_, p)), None) => *p,
+                _ => unreachable!(),
+            };
+            let (as_type, as_expr) = match (as_type, as_expr) {
+                (Some((t, pt)), Some((e, pe))) if pt == pe => (Some(t), Some(e)),
+                (Some((_, _)), Some((e, _))) => (None, Some(e)),
+                (t, e) => (t.map(|x| x.0), e.map(|x| x.0)),
+            };
+            self.pos = end;
+            args.push(IndexArg { as_type, as_expr, span: lo.to(self.prev_span()) });
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.no_struct = save_ns;
+        self.expect(K::RBracket)?;
+        Ok(args)
+    }
+
+    fn postfix(&mut self) -> PResult<Expr> {
+        let lo = self.span();
+        let mut e = self.primary()?;
+        loop {
+            match self.peek() {
+                K::Dot => {
+                    self.bump();
+                    let t = self.tok();
+                    match t.kind {
+                        K::Ident | K::RawIdent => {
+                            let name = self.ident()?;
+                            if self.at(K::LParen) {
+                                let args = self.call_args()?;
+                                e = Expr {
+                                    kind: ExprKind::MethodCall { recv: Box::new(e), name, generics: None, args },
+                                    span: lo.to(self.prev_span()),
+                                };
+                            } else if self.at(K::LBracket) {
+                                let save = self.pos;
+                                let nerr = self.errors.len();
+                                // メソッドのジェネリクス引数か、フィールドの添字か
+                                if let Ok(ga) = self.generic_args() {
+                                    if self.at(K::LParen) {
+                                        let args = self.call_args()?;
+                                        e = Expr {
+                                            kind: ExprKind::MethodCall {
+                                                recv: Box::new(e),
+                                                name,
+                                                generics: Some(ga),
+                                                args,
+                                            },
+                                            span: lo.to(self.prev_span()),
+                                        };
+                                        continue;
+                                    }
+                                }
+                                self.errors.truncate(nerr);
+                                self.pos = save;
+                                e = Expr { kind: ExprKind::Field(Box::new(e), name), span: lo.to(self.prev_span()) };
+                            } else {
+                                e = Expr { kind: ExprKind::Field(Box::new(e), name), span: lo.to(self.prev_span()) };
+                            }
+                        }
+                        K::Int => {
+                            self.bump();
+                            let idx: u32 = self.text_of(t).parse().unwrap_or(0);
+                            e = Expr { kind: ExprKind::TupleField(Box::new(e), idx, t.span), span: lo.to(t.span) };
+                        }
+                        K::Float => {
+                            // t.0.1 は字句上 0.1 という浮動小数点になるため分解する
+                            self.bump();
+                            let s = self.text_of(t);
+                            let mut parts = s.split('.');
+                            let a: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let b: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+                            let e1 = Expr { kind: ExprKind::TupleField(Box::new(e), a, t.span), span: lo.to(t.span) };
+                            e = Expr { kind: ExprKind::TupleField(Box::new(e1), b, t.span), span: lo.to(t.span) };
+                        }
+                        K::KwAwait => {
+                            self.bump();
+                            e = Expr { kind: ExprKind::Await(Box::new(e)), span: lo.to(self.prev_span()) };
+                        }
+                        _ => {
+                            self.expected("field or method name");
+                            return Err(());
+                        }
+                    }
+                }
+                K::LParen => {
+                    let args = self.call_args()?;
+                    e = Expr { kind: ExprKind::Call(Box::new(e), args), span: lo.to(self.prev_span()) };
+                }
+                K::LBracket => {
+                    let args = self.index_args()?;
+                    e = Expr { kind: ExprKind::IndexOrGeneric(Box::new(e), args), span: lo.to(self.prev_span()) };
+                }
+                K::Question => {
+                    self.bump();
+                    e = Expr { kind: ExprKind::Try(Box::new(e)), span: lo.to(self.prev_span()) };
+                }
+                K::LBrace if !self.no_struct && is_path_like(&e) => {
+                    e = self.struct_lit(e)?;
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn struct_lit(&mut self, path: Expr) -> PResult<Expr> {
+        let lo = path.span;
+        self.expect(K::LBrace)?;
+        let mut fields = vec![];
+        let mut base = None;
+        loop {
+            while self.eat(K::Newline) || self.eat(K::Comma) {}
+            if self.at(K::RBrace) {
+                break;
+            }
+            if self.eat(K::DotDot) {
+                base = Some(Box::new(self.expr()?));
+                while self.eat(K::Newline) {}
+                break;
+            }
+            let name = if self.at(K::Int) {
+                let t = self.bump();
+                Ident { name: self.text_of(t).to_string(), span: t.span }
+            } else {
+                self.ident()?
+            };
+            let value = if self.eat(K::Colon) {
+                self.expr()?
+            } else {
+                Expr { kind: ExprKind::Name(name.clone()), span: name.span }
+            };
+            fields.push((name, value));
+            if !(self.at(K::Comma) || self.at(K::Newline) || self.at(K::RBrace)) {
+                self.expected("`,` or `}`");
+                return Err(());
+            }
+        }
+        self.expect(K::RBrace)?;
+        Ok(Expr { kind: ExprKind::StructLit { path: Box::new(path), fields, base }, span: lo.to(self.prev_span()) })
+    }
+
+    fn primary(&mut self) -> PResult<Expr> {
+        let t = self.tok();
+        let lo = t.span;
+        let kind = match t.kind {
+            K::Int => {
+                self.bump();
+                match lexer::parse_int(self.text_of(t)) {
+                    Some((v, s)) => ExprKind::Lit(Lit::Int(v, s)),
+                    None => {
+                        self.error_at(t.span, "E0004", "syntax-bad-number", &[]);
+                        ExprKind::Error
+                    }
+                }
+            }
+            K::Float => {
+                self.bump();
+                match lexer::parse_float(self.text_of(t)) {
+                    Some((v, s)) => ExprKind::Lit(Lit::Float(v, s)),
+                    None => {
+                        self.error_at(t.span, "E0004", "syntax-bad-number", &[]);
+                        ExprKind::Error
+                    }
+                }
+            }
+            K::KwTrue => {
+                self.bump();
+                ExprKind::Lit(Lit::Bool(true))
+            }
+            K::KwFalse => {
+                self.bump();
+                ExprKind::Lit(Lit::Bool(false))
+            }
+            K::Str => {
+                self.bump();
+                let s = self.text_of(t);
+                let r = if s.starts_with("\"\"\"") {
+                    let body = &s[3..s.len() - 3];
+                    lexer::unescape(&lexer::dedent_multiline(body))
+                } else {
+                    lexer::unescape(&s[1..s.len() - 1])
+                };
+                match r {
+                    Ok(v) => ExprKind::Lit(Lit::Str(String::from_utf8_lossy(&v).into_owned())),
+                    Err(esc) => {
+                        self.error_at(t.span, "E0003", "syntax-bad-escape", &[("esc", esc)]);
+                        ExprKind::Error
+                    }
+                }
+            }
+            K::RawStr => {
+                self.bump();
+                let s = self.text_of(t);
+                ExprKind::Lit(Lit::Str(s[2..s.len() - 1].to_string()))
+            }
+            K::ByteStr => {
+                self.bump();
+                let s = self.text_of(t);
+                match lexer::unescape(&s[2..s.len() - 1]) {
+                    Ok(v) => ExprKind::Lit(Lit::ByteStr(v)),
+                    Err(esc) => {
+                        self.error_at(t.span, "E0003", "syntax-bad-escape", &[("esc", esc)]);
+                        ExprKind::Error
+                    }
+                }
+            }
+            K::Char | K::Byte => {
+                self.bump();
+                let s = self.text_of(t);
+                let body = if t.kind == K::Byte { &s[2..s.len() - 1] } else { &s[1..s.len() - 1] };
+                match lexer::unescape(body) {
+                    Ok(v) => {
+                        let st = String::from_utf8_lossy(&v).into_owned();
+                        let mut cs = st.chars();
+                        match (cs.next(), cs.next()) {
+                            (Some(c), None) if t.kind == K::Char => ExprKind::Lit(Lit::Char(c)),
+                            (Some(c), None) if (c as u32) < 256 => ExprKind::Lit(Lit::Byte(c as u8)),
+                            _ => {
+                                self.error_at(t.span, "E0007", "syntax-bad-char", &[]);
+                                ExprKind::Error
+                            }
+                        }
+                    }
+                    Err(esc) => {
+                        self.error_at(t.span, "E0003", "syntax-bad-escape", &[("esc", esc)]);
+                        ExprKind::Error
+                    }
+                }
+            }
+            K::Ident | K::RawIdent => ExprKind::Name(self.ident()?),
+            K::KwSelfValue => {
+                self.bump();
+                ExprKind::SelfValue
+            }
+            K::KwSelfType => {
+                self.bump();
+                ExprKind::SelfType
+            }
+            K::LParen => {
+                self.bump();
+                let save = self.no_struct;
+                self.no_struct = false;
+                let mut elems = vec![];
+                let mut trailing = false;
+                while !self.at(K::RParen) {
+                    elems.push(self.expr()?);
+                    trailing = false;
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                    trailing = true;
+                }
+                self.no_struct = save;
+                self.expect(K::RParen)?;
+                if elems.len() == 1 && !trailing {
+                    let mut e = elems.pop().unwrap();
+                    e.span = lo.to(self.prev_span());
+                    return Ok(e);
+                }
+                ExprKind::Tuple(elems)
+            }
+            K::LBracket => {
+                self.bump();
+                let save = self.no_struct;
+                self.no_struct = false;
+                let mut elems = vec![];
+                if !self.at(K::RBracket) {
+                    let first = self.expr()?;
+                    if self.eat(K::Semi) {
+                        let n = self.expr()?;
+                        self.no_struct = save;
+                        self.expect(K::RBracket)?;
+                        return Ok(Expr {
+                            kind: ExprKind::ArrayRepeat(Box::new(first), Box::new(n)),
+                            span: lo.to(self.prev_span()),
+                        });
+                    }
+                    elems.push(first);
+                    while self.eat(K::Comma) {
+                        if self.at(K::RBracket) {
+                            break;
+                        }
+                        elems.push(self.expr()?);
+                    }
+                }
+                self.no_struct = save;
+                self.expect(K::RBracket)?;
+                ExprKind::Array(elems)
+            }
+            K::LBrace => ExprKind::Block(self.block()?),
+            K::KwUnsafe => {
+                self.bump();
+                ExprKind::Unsafe(self.block()?)
+            }
+            K::KwComptime => {
+                self.bump();
+                ExprKind::Comptime(self.block()?)
+            }
+            K::KwIf => return self.if_expr(),
+            K::KwMatch => {
+                self.bump();
+                let scrut = self.expr_no_struct()?;
+                self.expect(K::LBrace)?;
+                let save = self.no_struct;
+                self.no_struct = false;
+                let mut arms = vec![];
+                loop {
+                    while self.eat(K::Newline) || self.eat(K::Comma) {}
+                    if self.at(K::RBrace) || self.at(K::Eof) {
+                        break;
+                    }
+                    let alo = self.span();
+                    let pat = self.pat()?;
+                    let guard = if self.eat(K::KwIf) { Some(self.expr()?) } else { None };
+                    self.expect(K::FatArrow)?;
+                    let body = self.expr_or_assign()?;
+                    arms.push(MatchArm { pat, guard, body, span: alo.to(self.prev_span()) });
+                    if !(self.at(K::Comma) || self.at(K::Newline) || self.at(K::RBrace)) {
+                        self.expected("`,` or newline");
+                        self.no_struct = save;
+                        return Err(());
+                    }
+                }
+                self.no_struct = save;
+                self.expect(K::RBrace)?;
+                ExprKind::Match { scrut: Box::new(scrut), arms }
+            }
+            K::KwLoop => {
+                self.bump();
+                ExprKind::Loop(self.block()?)
+            }
+            K::KwWhile => {
+                self.bump();
+                let cond = self.expr_no_struct()?;
+                let body = self.block()?;
+                ExprKind::While { cond: Box::new(cond), body }
+            }
+            K::KwFor => {
+                self.bump();
+                let pat = self.pat()?;
+                self.expect(K::KwIn)?;
+                let iter = self.expr_no_struct()?;
+                let body = self.block()?;
+                ExprKind::For { pat, iter: Box::new(iter), body }
+            }
+            K::KwReturn => {
+                self.bump();
+                let v = if self.can_start_expr() { Some(Box::new(self.expr()?)) } else { None };
+                ExprKind::Return(v)
+            }
+            K::KwBreak => {
+                self.bump();
+                let v = if self.can_start_expr() { Some(Box::new(self.expr()?)) } else { None };
+                ExprKind::Break(v)
+            }
+            K::KwContinue => {
+                self.bump();
+                ExprKind::Continue
+            }
+            K::Pipe | K::OrOr => {
+                let mut params = vec![];
+                if self.bump().kind == K::Pipe {
+                    while !self.at(K::Pipe) {
+                        let pat = self.pat_no_or()?;
+                        let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
+                        params.push(ClosureParam { pat, ty });
+                        if !self.eat(K::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(K::Pipe)?;
+                }
+                let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
+                let body = if ret.is_some() {
+                    let b = self.block()?;
+                    let sp = b.span;
+                    Expr { kind: ExprKind::Block(b), span: sp }
+                } else {
+                    self.expr()?
+                };
+                ExprKind::Closure { params, ret, body: Box::new(body) }
+            }
+            _ => {
+                self.expected("expression");
+                return Err(());
+            }
+        };
+        Ok(Expr { kind, span: lo.to(self.prev_span()) })
+    }
+
+    fn if_expr(&mut self) -> PResult<Expr> {
+        let lo = self.expect(K::KwIf)?.span;
+        let cond = self.expr_no_struct()?;
+        let then = self.block()?;
+        let els = if self.eat(K::KwElse) {
+            if self.at(K::KwIf) {
+                Some(Box::new(self.if_expr()?))
+            } else {
+                let b = self.block()?;
+                let sp = b.span;
+                Some(Box::new(Expr { kind: ExprKind::Block(b), span: sp }))
+            }
+        } else {
+            None
+        };
+        Ok(Expr { kind: ExprKind::If { cond: Box::new(cond), then, els }, span: lo.to(self.prev_span()) })
+    }
+}
+
+fn is_path_like(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Name(_) | ExprKind::SelfType => true,
+        ExprKind::Field(b, _) => is_path_like(b),
+        ExprKind::IndexOrGeneric(b, args) => is_path_like(b) && args.iter().all(|a| a.as_type.is_some()),
+        _ => false,
+    }
+}

@@ -1,0 +1,1311 @@
+// 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。
+
+impl std.fmt.Display for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.fmt.Debug for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.clone.Clone for i8 {
+    fn clone(&self) -> i8 { *self }
+}
+impl std.cmp.Eq for i8 {
+    fn eq(&self, other: &i8) -> bool { *self == *other }
+}
+impl std.cmp.Ord for i8 {
+    fn cmp(&self, other: &i8) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &i8) -> bool { *self < *other }
+    fn le(&self, other: &i8) -> bool { *self <= *other }
+    fn gt(&self, other: &i8) -> bool { *self > *other }
+    fn ge(&self, other: &i8) -> bool { *self >= *other }
+}
+impl std.default.Default for i8 {
+    fn default() -> i8 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[i8] {
+    type Item = i8
+    fn next(&mut self) -> Option[i8] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[i8] {
+    type Item = i8
+    fn next(&mut self) -> Option[i8] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > i8.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for i8 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[i8, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -128, 127) {
+            Ok(v) => Ok(v as i8)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl i8 {
+    pub const MIN: i8 = -127 - 1
+    pub const MAX: i8 = 127
+    pub fn min(self, other: i8) -> i8 { if self < other { self } else { other } }
+    pub fn max(self, other: i8) -> i8 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> i8 {
+        let mut r: i8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: i8) -> i8 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: i8) -> i8 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: i8) -> i8 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: i8) -> Option[i8] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: i8) -> Option[i8] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: i8) -> Option[i8] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: i8) -> i8 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: i8) -> i8 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { i8.MAX } else { i8.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> i8 { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.fmt.Debug for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.clone.Clone for i16 {
+    fn clone(&self) -> i16 { *self }
+}
+impl std.cmp.Eq for i16 {
+    fn eq(&self, other: &i16) -> bool { *self == *other }
+}
+impl std.cmp.Ord for i16 {
+    fn cmp(&self, other: &i16) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &i16) -> bool { *self < *other }
+    fn le(&self, other: &i16) -> bool { *self <= *other }
+    fn gt(&self, other: &i16) -> bool { *self > *other }
+    fn ge(&self, other: &i16) -> bool { *self >= *other }
+}
+impl std.default.Default for i16 {
+    fn default() -> i16 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[i16] {
+    type Item = i16
+    fn next(&mut self) -> Option[i16] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[i16] {
+    type Item = i16
+    fn next(&mut self) -> Option[i16] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > i16.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for i16 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[i16, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -32768, 32767) {
+            Ok(v) => Ok(v as i16)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl i16 {
+    pub const MIN: i16 = -32767 - 1
+    pub const MAX: i16 = 32767
+    pub fn min(self, other: i16) -> i16 { if self < other { self } else { other } }
+    pub fn max(self, other: i16) -> i16 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> i16 {
+        let mut r: i16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: i16) -> i16 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: i16) -> i16 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: i16) -> i16 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: i16) -> Option[i16] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: i16) -> Option[i16] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: i16) -> Option[i16] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: i16) -> i16 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: i16) -> i16 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { i16.MAX } else { i16.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> i16 { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.fmt.Debug for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.clone.Clone for i32 {
+    fn clone(&self) -> i32 { *self }
+}
+impl std.cmp.Eq for i32 {
+    fn eq(&self, other: &i32) -> bool { *self == *other }
+}
+impl std.cmp.Ord for i32 {
+    fn cmp(&self, other: &i32) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &i32) -> bool { *self < *other }
+    fn le(&self, other: &i32) -> bool { *self <= *other }
+    fn gt(&self, other: &i32) -> bool { *self > *other }
+    fn ge(&self, other: &i32) -> bool { *self >= *other }
+}
+impl std.default.Default for i32 {
+    fn default() -> i32 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[i32] {
+    type Item = i32
+    fn next(&mut self) -> Option[i32] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[i32] {
+    type Item = i32
+    fn next(&mut self) -> Option[i32] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > i32.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for i32 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[i32, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -2147483648, 2147483647) {
+            Ok(v) => Ok(v as i32)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl i32 {
+    pub const MIN: i32 = -2147483647 - 1
+    pub const MAX: i32 = 2147483647
+    pub fn min(self, other: i32) -> i32 { if self < other { self } else { other } }
+    pub fn max(self, other: i32) -> i32 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> i32 {
+        let mut r: i32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: i32) -> i32 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: i32) -> i32 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: i32) -> i32 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: i32) -> Option[i32] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: i32) -> Option[i32] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: i32) -> Option[i32] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: i32) -> i32 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: i32) -> i32 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { i32.MAX } else { i32.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> i32 { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.fmt.Debug for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.clone.Clone for i64 {
+    fn clone(&self) -> i64 { *self }
+}
+impl std.cmp.Eq for i64 {
+    fn eq(&self, other: &i64) -> bool { *self == *other }
+}
+impl std.cmp.Ord for i64 {
+    fn cmp(&self, other: &i64) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &i64) -> bool { *self < *other }
+    fn le(&self, other: &i64) -> bool { *self <= *other }
+    fn gt(&self, other: &i64) -> bool { *self > *other }
+    fn ge(&self, other: &i64) -> bool { *self >= *other }
+}
+impl std.default.Default for i64 {
+    fn default() -> i64 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[i64] {
+    type Item = i64
+    fn next(&mut self) -> Option[i64] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[i64] {
+    type Item = i64
+    fn next(&mut self) -> Option[i64] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > i64.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for i64 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[i64, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -9223372036854775808, 9223372036854775807) {
+            Ok(v) => Ok(v as i64)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl i64 {
+    pub const MIN: i64 = -9223372036854775807 - 1
+    pub const MAX: i64 = 9223372036854775807
+    pub fn min(self, other: i64) -> i64 { if self < other { self } else { other } }
+    pub fn max(self, other: i64) -> i64 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> i64 {
+        let mut r: i64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: i64) -> i64 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: i64) -> i64 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: i64) -> i64 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: i64) -> Option[i64] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: i64) -> Option[i64] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: i64) -> Option[i64] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: i64) -> i64 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: i64) -> i64 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { i64.MAX } else { i64.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> i64 { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
+}
+impl std.fmt.Debug for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
+}
+impl std.clone.Clone for i128 {
+    fn clone(&self) -> i128 { *self }
+}
+impl std.cmp.Eq for i128 {
+    fn eq(&self, other: &i128) -> bool { *self == *other }
+}
+impl std.cmp.Ord for i128 {
+    fn cmp(&self, other: &i128) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &i128) -> bool { *self < *other }
+    fn le(&self, other: &i128) -> bool { *self <= *other }
+    fn gt(&self, other: &i128) -> bool { *self > *other }
+    fn ge(&self, other: &i128) -> bool { *self >= *other }
+}
+impl std.default.Default for i128 {
+    fn default() -> i128 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[i128] {
+    type Item = i128
+    fn next(&mut self) -> Option[i128] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[i128] {
+    type Item = i128
+    fn next(&mut self) -> Option[i128] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > i128.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for i128 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[i128, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -170141183460469231731687303715884105728, 170141183460469231731687303715884105727) {
+            Ok(v) => Ok(v as i128)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl i128 {
+    pub const MIN: i128 = -170141183460469231731687303715884105727 - 1
+    pub const MAX: i128 = 170141183460469231731687303715884105727
+    pub fn min(self, other: i128) -> i128 { if self < other { self } else { other } }
+    pub fn max(self, other: i128) -> i128 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> i128 {
+        let mut r: i128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: i128) -> i128 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: i128) -> i128 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: i128) -> i128 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: i128) -> Option[i128] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: i128) -> Option[i128] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: i128) -> Option[i128] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: i128) -> i128 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { i128.MIN } else { i128.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: i128) -> i128 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { i128.MAX } else { i128.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> i128 { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.fmt.Debug for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+}
+impl std.clone.Clone for isize {
+    fn clone(&self) -> isize { *self }
+}
+impl std.cmp.Eq for isize {
+    fn eq(&self, other: &isize) -> bool { *self == *other }
+}
+impl std.cmp.Ord for isize {
+    fn cmp(&self, other: &isize) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &isize) -> bool { *self < *other }
+    fn le(&self, other: &isize) -> bool { *self <= *other }
+    fn gt(&self, other: &isize) -> bool { *self > *other }
+    fn ge(&self, other: &isize) -> bool { *self >= *other }
+}
+impl std.default.Default for isize {
+    fn default() -> isize { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[isize] {
+    type Item = isize
+    fn next(&mut self) -> Option[isize] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[isize] {
+    type Item = isize
+    fn next(&mut self) -> Option[isize] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > isize.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for isize {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[isize, std.str.ParseIntError] {
+        match std.str.parse_i128(s, -9223372036854775808, 9223372036854775807) {
+            Ok(v) => Ok(v as isize)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl isize {
+    pub const MIN: isize = -9223372036854775807 - 1
+    pub const MAX: isize = 9223372036854775807
+    pub fn min(self, other: isize) -> isize { if self < other { self } else { other } }
+    pub fn max(self, other: isize) -> isize { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> isize {
+        let mut r: isize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: isize) -> isize { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: isize) -> isize { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: isize) -> isize { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: isize) -> Option[isize] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: isize) -> Option[isize] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: isize) -> Option[isize] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: isize) -> isize {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if other < 0 { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: isize) -> isize {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if other < 0 { isize.MAX } else { isize.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+    pub fn abs(self) -> isize { if self < 0 { -self } else { self } }
+}
+
+impl std.fmt.Display for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.fmt.Debug for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.clone.Clone for u8 {
+    fn clone(&self) -> u8 { *self }
+}
+impl std.cmp.Eq for u8 {
+    fn eq(&self, other: &u8) -> bool { *self == *other }
+}
+impl std.cmp.Ord for u8 {
+    fn cmp(&self, other: &u8) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &u8) -> bool { *self < *other }
+    fn le(&self, other: &u8) -> bool { *self <= *other }
+    fn gt(&self, other: &u8) -> bool { *self > *other }
+    fn ge(&self, other: &u8) -> bool { *self >= *other }
+}
+impl std.default.Default for u8 {
+    fn default() -> u8 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[u8] {
+    type Item = u8
+    fn next(&mut self) -> Option[u8] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[u8] {
+    type Item = u8
+    fn next(&mut self) -> Option[u8] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > u8.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for u8 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[u8, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 255) {
+            Ok(v) => Ok(v as u8)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl u8 {
+    pub const MIN: u8 = 0
+    pub const MAX: u8 = 255
+    pub fn min(self, other: u8) -> u8 { if self < other { self } else { other } }
+    pub fn max(self, other: u8) -> u8 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> u8 {
+        let mut r: u8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: u8) -> u8 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: u8) -> u8 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: u8) -> u8 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: u8) -> Option[u8] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: u8) -> Option[u8] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: u8) -> Option[u8] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: u8) -> u8 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: u8) -> u8 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { u8.MAX } else { u8.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.fmt.Display for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.fmt.Debug for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.clone.Clone for u16 {
+    fn clone(&self) -> u16 { *self }
+}
+impl std.cmp.Eq for u16 {
+    fn eq(&self, other: &u16) -> bool { *self == *other }
+}
+impl std.cmp.Ord for u16 {
+    fn cmp(&self, other: &u16) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &u16) -> bool { *self < *other }
+    fn le(&self, other: &u16) -> bool { *self <= *other }
+    fn gt(&self, other: &u16) -> bool { *self > *other }
+    fn ge(&self, other: &u16) -> bool { *self >= *other }
+}
+impl std.default.Default for u16 {
+    fn default() -> u16 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[u16] {
+    type Item = u16
+    fn next(&mut self) -> Option[u16] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[u16] {
+    type Item = u16
+    fn next(&mut self) -> Option[u16] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > u16.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for u16 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[u16, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 65535) {
+            Ok(v) => Ok(v as u16)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl u16 {
+    pub const MIN: u16 = 0
+    pub const MAX: u16 = 65535
+    pub fn min(self, other: u16) -> u16 { if self < other { self } else { other } }
+    pub fn max(self, other: u16) -> u16 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> u16 {
+        let mut r: u16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: u16) -> u16 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: u16) -> u16 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: u16) -> u16 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: u16) -> Option[u16] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: u16) -> Option[u16] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: u16) -> Option[u16] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: u16) -> u16 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: u16) -> u16 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { u16.MAX } else { u16.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.fmt.Display for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.fmt.Debug for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.clone.Clone for u32 {
+    fn clone(&self) -> u32 { *self }
+}
+impl std.cmp.Eq for u32 {
+    fn eq(&self, other: &u32) -> bool { *self == *other }
+}
+impl std.cmp.Ord for u32 {
+    fn cmp(&self, other: &u32) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &u32) -> bool { *self < *other }
+    fn le(&self, other: &u32) -> bool { *self <= *other }
+    fn gt(&self, other: &u32) -> bool { *self > *other }
+    fn ge(&self, other: &u32) -> bool { *self >= *other }
+}
+impl std.default.Default for u32 {
+    fn default() -> u32 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[u32] {
+    type Item = u32
+    fn next(&mut self) -> Option[u32] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[u32] {
+    type Item = u32
+    fn next(&mut self) -> Option[u32] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > u32.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for u32 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[u32, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 4294967295) {
+            Ok(v) => Ok(v as u32)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl u32 {
+    pub const MIN: u32 = 0
+    pub const MAX: u32 = 4294967295
+    pub fn min(self, other: u32) -> u32 { if self < other { self } else { other } }
+    pub fn max(self, other: u32) -> u32 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> u32 {
+        let mut r: u32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: u32) -> u32 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: u32) -> u32 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: u32) -> u32 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: u32) -> Option[u32] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: u32) -> Option[u32] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: u32) -> Option[u32] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: u32) -> u32 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: u32) -> u32 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { u32.MAX } else { u32.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.fmt.Display for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.fmt.Debug for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.clone.Clone for u64 {
+    fn clone(&self) -> u64 { *self }
+}
+impl std.cmp.Eq for u64 {
+    fn eq(&self, other: &u64) -> bool { *self == *other }
+}
+impl std.cmp.Ord for u64 {
+    fn cmp(&self, other: &u64) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &u64) -> bool { *self < *other }
+    fn le(&self, other: &u64) -> bool { *self <= *other }
+    fn gt(&self, other: &u64) -> bool { *self > *other }
+    fn ge(&self, other: &u64) -> bool { *self >= *other }
+}
+impl std.default.Default for u64 {
+    fn default() -> u64 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[u64] {
+    type Item = u64
+    fn next(&mut self) -> Option[u64] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[u64] {
+    type Item = u64
+    fn next(&mut self) -> Option[u64] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > u64.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for u64 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[u64, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 18446744073709551615) {
+            Ok(v) => Ok(v as u64)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl u64 {
+    pub const MIN: u64 = 0
+    pub const MAX: u64 = 18446744073709551615
+    pub fn min(self, other: u64) -> u64 { if self < other { self } else { other } }
+    pub fn max(self, other: u64) -> u64 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> u64 {
+        let mut r: u64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: u64) -> u64 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: u64) -> u64 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: u64) -> u64 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: u64) -> Option[u64] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: u64) -> Option[u64] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: u64) -> Option[u64] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: u64) -> u64 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: u64) -> u64 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { u64.MAX } else { u64.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.fmt.Display for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
+}
+impl std.fmt.Debug for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
+}
+impl std.clone.Clone for u128 {
+    fn clone(&self) -> u128 { *self }
+}
+impl std.cmp.Eq for u128 {
+    fn eq(&self, other: &u128) -> bool { *self == *other }
+}
+impl std.cmp.Ord for u128 {
+    fn cmp(&self, other: &u128) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &u128) -> bool { *self < *other }
+    fn le(&self, other: &u128) -> bool { *self <= *other }
+    fn gt(&self, other: &u128) -> bool { *self > *other }
+    fn ge(&self, other: &u128) -> bool { *self >= *other }
+}
+impl std.default.Default for u128 {
+    fn default() -> u128 { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[u128] {
+    type Item = u128
+    fn next(&mut self) -> Option[u128] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[u128] {
+    type Item = u128
+    fn next(&mut self) -> Option[u128] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > u128.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for u128 {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[u128, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 170141183460469231731687303715884105727) {
+            Ok(v) => Ok(v as u128)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl u128 {
+    pub const MIN: u128 = 0
+    pub const MAX: u128 = 340282366920938463463374607431768211455
+    pub fn min(self, other: u128) -> u128 { if self < other { self } else { other } }
+    pub fn max(self, other: u128) -> u128 { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> u128 {
+        let mut r: u128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: u128) -> u128 { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: u128) -> u128 { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: u128) -> u128 { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: u128) -> Option[u128] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: u128) -> Option[u128] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: u128) -> Option[u128] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: u128) -> u128 {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { u128.MIN } else { u128.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: u128) -> u128 {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { u128.MAX } else { u128.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.fmt.Display for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.fmt.Debug for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+}
+impl std.clone.Clone for usize {
+    fn clone(&self) -> usize { *self }
+}
+impl std.cmp.Eq for usize {
+    fn eq(&self, other: &usize) -> bool { *self == *other }
+}
+impl std.cmp.Ord for usize {
+    fn cmp(&self, other: &usize) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    fn lt(&self, other: &usize) -> bool { *self < *other }
+    fn le(&self, other: &usize) -> bool { *self <= *other }
+    fn gt(&self, other: &usize) -> bool { *self > *other }
+    fn ge(&self, other: &usize) -> bool { *self >= *other }
+}
+impl std.default.Default for usize {
+    fn default() -> usize { 0 }
+}
+impl std.iter.Iterator for std.ops.Range[usize] {
+    type Item = usize
+    fn next(&mut self) -> Option[usize] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = v + 1
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[usize] {
+    type Item = usize
+    fn next(&mut self) -> Option[usize] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > usize.MIN { self.end = v - 1 } else { self.start = v + 1 }
+        } else {
+            self.start = v + 1
+        }
+        Some(v)
+    }
+}
+impl std.str.FromStr for usize {
+    type Err = std.str.ParseIntError
+    fn from_str(s: &str) -> Result[usize, std.str.ParseIntError] {
+        match std.str.parse_i128(s, 0, 18446744073709551615) {
+            Ok(v) => Ok(v as usize)
+            Err(e) => Err(e)
+        }
+    }
+}
+impl usize {
+    pub const MIN: usize = 0
+    pub const MAX: usize = 18446744073709551615
+    pub fn min(self, other: usize) -> usize { if self < other { self } else { other } }
+    pub fn max(self, other: usize) -> usize { if self > other { self } else { other } }
+    pub fn pow(self, exp: u32) -> usize {
+        let mut r: usize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r * self
+            i += 1
+        }
+        r
+    }
+    pub fn wrapping_add(self, other: usize) -> usize { std.intrinsics.wrapping_add(self, other) }
+    pub fn wrapping_sub(self, other: usize) -> usize { std.intrinsics.wrapping_sub(self, other) }
+    pub fn wrapping_mul(self, other: usize) -> usize { std.intrinsics.wrapping_mul(self, other) }
+    pub fn checked_add(self, other: usize) -> Option[usize] {
+        let (v, o) = std.intrinsics.add_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_sub(self, other: usize) -> Option[usize] {
+        let (v, o) = std.intrinsics.sub_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn checked_mul(self, other: usize) -> Option[usize] {
+        let (v, o) = std.intrinsics.mul_with_overflow(self, other)
+        if o { None } else { Some(v) }
+    }
+    pub fn saturating_add(self, other: usize) -> usize {
+        match self.checked_add(other) {
+            Some(v) => v
+            None => if false { usize.MIN } else { usize.MAX }
+        }
+    }
+    pub fn saturating_sub(self, other: usize) -> usize {
+        match self.checked_sub(other) {
+            Some(v) => v
+            None => if false { usize.MAX } else { usize.MIN }
+        }
+    }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.clone.Clone for f64 {
+    fn clone(&self) -> f64 { *self }
+}
+impl std.cmp.Eq for f64 {
+    fn eq(&self, other: &f64) -> bool { *self == *other }
+}
+impl std.default.Default for f64 {
+    fn default() -> f64 { 0.0 }
+}
+impl f64 {
+    pub fn abs(self) -> f64 { if self < 0.0 { -self } else { self } }
+    pub fn min(self, other: f64) -> f64 { if self < other { self } else { other } }
+    pub fn max(self, other: f64) -> f64 { if self > other { self } else { other } }
+    pub fn sqrt(self) -> f64 { std.intrinsics.sqrt_f64(self as f64) as f64 }
+    pub fn floor(self) -> f64 { std.intrinsics.floor_f64(self as f64) as f64 }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.clone.Clone for f32 {
+    fn clone(&self) -> f32 { *self }
+}
+impl std.cmp.Eq for f32 {
+    fn eq(&self, other: &f32) -> bool { *self == *other }
+}
+impl std.default.Default for f32 {
+    fn default() -> f32 { 0.0 }
+}
+impl f32 {
+    pub fn abs(self) -> f32 { if self < 0.0 { -self } else { self } }
+    pub fn min(self, other: f32) -> f32 { if self < other { self } else { other } }
+    pub fn max(self, other: f32) -> f32 { if self > other { self } else { other } }
+    pub fn sqrt(self) -> f32 { std.intrinsics.sqrt_f64(self as f64) as f32 }
+    pub fn floor(self) -> f32 { std.intrinsics.floor_f64(self as f64) as f32 }
+    pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.clone.Clone for bool {
+    fn clone(&self) -> bool { *self }
+}
+impl std.cmp.Eq for bool {
+    fn eq(&self, other: &bool) -> bool { *self == *other }
+}
+impl std.cmp.Ord for bool {
+    fn cmp(&self, other: &bool) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+}
+impl std.default.Default for bool {
+    fn default() -> bool { false }
+}
+
+impl std.clone.Clone for char {
+    fn clone(&self) -> char { *self }
+}
+impl std.cmp.Eq for char {
+    fn eq(&self, other: &char) -> bool { *self == *other }
+}
+impl std.cmp.Ord for char {
+    fn cmp(&self, other: &char) -> std.cmp.Ordering {
+        if *self < *other { std.cmp.Ordering.Less } else if *self > *other { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+}
+impl std.default.Default for char {
+    fn default() -> char { '\0' }
+}
+
+impl std.clone.Clone for () {
+    fn clone(&self) -> () { () }
+}
+impl std.default.Default for () {
+    fn default() -> () { () }
+}
+impl char {
+    pub fn is_digit(self) -> bool { self >= '0' && self <= '9' }
+    pub fn is_alphabetic(self) -> bool { (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z') }
+    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\n' || self == '\t' || self == '\r' }
+    pub fn to_digit(self) -> Option[u32] { if self.is_digit() { Some((self as u32) - 48u32) } else { None } }
+}
+
