@@ -9,7 +9,7 @@ use std::fmt::Write;
 use tsr_diag::Diagnostic;
 use tsr_syntax::ast::{self, AttrArg, ItemKind, VariantData};
 
-const SUPPORTED: &[&str] = &["Debug", "Clone", "Copy", "Eq", "Ord", "Default"];
+const SUPPORTED: &[&str] = &["Debug", "Clone", "Copy", "Eq", "Ord", "Default", "Hash"];
 
 pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
     let mut out = String::new();
@@ -57,6 +57,7 @@ fn trait_path(n: &str) -> String {
         "Eq" => "std.cmp.Eq".into(),
         "Ord" => "std.cmp.Ord".into(),
         "Default" => "std.default.Default".into(),
+        "Hash" => "std.hash.Hash".into(),
         _ => n.into(),
     }
 }
@@ -304,6 +305,25 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
                 }
             }
             s.push_str("    }\n");
+        }
+        ("Hash", Shape::Struct(d)) => {
+            s.push_str("    fn hash(&self, h: &mut std.hash.Hasher) {\n");
+            for f in fields_of(d) {
+                let _ = writeln!(s, "        std.hash.Hash.hash(&self.{}, h)", f);
+            }
+            s.push_str("    }\n");
+        }
+        ("Hash", Shape::Enum(vs)) => {
+            s.push_str("    fn hash(&self, h: &mut std.hash.Hasher) {\n        match self {\n");
+            for (i, v) in vs.iter().enumerate() {
+                let (pat, names) = variant_pat(ty, v, "x");
+                let _ = writeln!(s, "            {} => {{\n                h.write_u64({})", pat, i);
+                for n in names {
+                    let _ = writeln!(s, "                std.hash.Hash.hash({}, h)", n);
+                }
+                s.push_str("            }\n");
+            }
+            s.push_str("        }\n    }\n");
         }
         ("Default", Shape::Enum(vs)) => {
             // 最初のバリアント（データを持たないもの）を既定値とする

@@ -142,7 +142,7 @@ impl Tcx {
                 ItemKind::Fn(f) => {
                     let d = self.mk_def(DefKind::Fn, &f.name, None, m, item, DefAst::Fn(f.clone()), pkg);
                     self.define(m, Ns::Value, &f.name.name, Res::Def(d), item.is_pub, f.name.span);
-                    if item.has_attr("test") {
+                    if item.has_attr("test") || item.has_attr("bench") {
                         self.test_fns.push(d);
                     }
                 }
@@ -408,6 +408,9 @@ impl Tcx {
                 let mut found = false;
                 for ns in [Ns::Type, Ns::Value] {
                     if let Ok(res) = self.resolve_use_path(m, &path, ns) {
+                        if !self.res_fits_ns(res, ns) {
+                            continue;
+                        }
                         // 自分自身への解決（use a.b がまだ未解決の自分を指す）は除く
                         let already = match ns {
                             Ns::Type => self.mods[&m].types.get(&name.name).map(|b| b.span == span).unwrap_or(false),
@@ -529,6 +532,20 @@ impl Tcx {
                 );
                 reported = true;
             }
+        }
+    }
+
+    /// 定義がその名前空間に属するか（型名前空間：モジュール・型・トレイト、値名前空間：関数・定数・コンストラクタ）
+    fn res_fits_ns(&self, res: Res, ns: Ns) -> bool {
+        let Res::Def(d) = res else { return ns == Ns::Type };
+        let k = self.def(d).kind;
+        match ns {
+            Ns::Type => matches!(k, DefKind::Mod | DefKind::Struct | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias | DefKind::Variant),
+            Ns::Value => match k {
+                DefKind::Fn | DefKind::Const | DefKind::Variant => true,
+                DefKind::Struct => self.mods[&self.def(d).module].values.get(&self.def(d).name).map(|b| b.res == res).unwrap_or(false),
+                _ => false,
+            },
         }
     }
 

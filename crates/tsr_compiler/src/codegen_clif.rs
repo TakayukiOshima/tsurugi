@@ -1592,7 +1592,7 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind) -> Result<Vec<u8>, String>
         }
         crate::BuildKind::Test => {
             for t in &tcx.test_fns {
-                if tcx.is_user_def(*t) {
+                if tcx.is_root_def(*t) {
                     let i = Instance::item(*t, empty_substs());
                     roots.push(i.clone());
                     tests.push(i);

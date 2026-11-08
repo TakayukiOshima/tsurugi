@@ -630,7 +630,7 @@ fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
         .test_fns
         .iter()
         .copied()
-        .filter(|d| tcx.is_user_def(*d))
+        .filter(|d| tcx.is_root_def(*d))
         .filter(|d| tcx.def(*d).has_attr(if bench { "bench" } else { "test" }))
         .collect();
     let mut flags = Flags { release, ..parse_flags(&[]) };
@@ -641,7 +641,7 @@ fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
         Ok(e) => e,
         Err(e) => return fail(&e),
     };
-    let all: Vec<tsr_compiler::ty::DefId> = tcx.test_fns.iter().copied().filter(|d| tcx.is_user_def(*d)).collect();
+    let all: Vec<tsr_compiler::ty::DefId> = tcx.test_fns.iter().copied().filter(|d| tcx.is_root_def(*d)).collect();
     println!("{}", t("driver-running-tests", &[("count", tests.len().to_string())]));
     let mut passed = 0;
     let mut failed = vec![];

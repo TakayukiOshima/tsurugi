@@ -86,7 +86,7 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
         }
         BuildKind::Test => {
             for t in &tcx.test_fns {
-                if tcx.is_user_def(*t) {
+                if tcx.is_root_def(*t) {
                     let i = Instance::item(*t, ty::empty_substs());
                     roots.push(i.clone());
                     tests.push(i);

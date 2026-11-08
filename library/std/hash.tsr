@@ -1,0 +1,144 @@
+//! ハッシュ。既定のハッシュ関数は SipHash-1-3（ハッシュ衝突攻撃への耐性、詳細設計書 12.4）
+
+@lang("Hash")
+pub trait Hash {
+    fn hash(&self, h: &mut Hasher)
+}
+
+/// SipHash-1-3
+pub struct Hasher {
+    v0: u64
+    v1: u64
+    v2: u64
+    v3: u64
+    tail: u64
+    ntail: u32
+    length: u64
+}
+
+fn rotl(x: u64, b: u32) -> u64 {
+    (x << b) | (x >> (64u32 - b))
+}
+
+impl Hasher {
+    pub fn new_with_keys(k0: u64, k1: u64) -> Hasher {
+        Hasher {
+            v0: k0 ^ 0x736f6d6570736575
+            v1: k1 ^ 0x646f72616e646f6d
+            v2: k0 ^ 0x6c7967656e657261
+            v3: k1 ^ 0x7465646279746573
+            tail: 0
+            ntail: 0
+            length: 0
+        }
+    }
+    pub fn new() -> Hasher {
+        Hasher.new_with_keys(0x0706050403020100, 0x0f0e0d0c0b0a0908)
+    }
+
+    fn round(&mut self) {
+        self.v0 = self.v0.wrapping_add(self.v1)
+        self.v1 = rotl(self.v1, 13)
+        self.v1 = self.v1 ^ self.v0
+        self.v0 = rotl(self.v0, 32)
+        self.v2 = self.v2.wrapping_add(self.v3)
+        self.v3 = rotl(self.v3, 16)
+        self.v3 = self.v3 ^ self.v2
+        self.v0 = self.v0.wrapping_add(self.v3)
+        self.v3 = rotl(self.v3, 21)
+        self.v3 = self.v3 ^ self.v0
+        self.v2 = self.v2.wrapping_add(self.v1)
+        self.v1 = rotl(self.v1, 17)
+        self.v1 = self.v1 ^ self.v2
+        self.v2 = rotl(self.v2, 32)
+    }
+
+    fn process(&mut self, m: u64) {
+        self.v3 = self.v3 ^ m
+        self.round()
+        self.v0 = self.v0 ^ m
+    }
+
+    pub fn write_u8(&mut self, b: u8) {
+        self.tail = self.tail | ((b as u64) << (8u32 * self.ntail))
+        self.ntail += 1
+        self.length += 1
+        if self.ntail == 8 {
+            let m = self.tail
+            self.process(m)
+            self.tail = 0
+            self.ntail = 0
+        }
+    }
+
+    pub fn write(&mut self, bytes: &[]u8) {
+        let mut i = 0usize
+        while i < bytes.len() {
+            self.write_u8(bytes[i])
+            i += 1
+        }
+    }
+
+    pub fn write_u64(&mut self, v: u64) {
+        let mut i = 0u32
+        while i < 8 {
+            self.write_u8(((v >> (8u32 * i)) & 255) as u8)
+            i += 1
+        }
+    }
+
+    pub fn finish(&self) -> u64 {
+        let mut s = Hasher { v0: self.v0, v1: self.v1, v2: self.v2, v3: self.v3, tail: 0, ntail: 0, length: 0 }
+        let b = ((self.length & 255) << 56) | self.tail
+        s.process(b)
+        s.v2 = s.v2 ^ 0xff
+        s.round()
+        s.round()
+        s.round()
+        s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+    }
+}
+
+pub fn hash_of[T: Hash](v: &T) -> u64 {
+    let mut h = Hasher.new()
+    v.hash(&mut h)
+    h.finish()
+}
+
+impl Hash for str {
+    fn hash(&self, h: &mut Hasher) {
+        h.write(self.as_bytes())
+        h.write_u8(0xff)
+    }
+}
+impl Hash for String {
+    fn hash(&self, h: &mut Hasher) { Hash.hash(self.as_str(), h) }
+}
+impl Hash for bool {
+    fn hash(&self, h: &mut Hasher) { h.write_u8(*self as u8) }
+}
+impl Hash for char {
+    fn hash(&self, h: &mut Hasher) { h.write_u64(*self as u64) }
+}
+impl['a, T: Hash] Hash for &'a T {
+    fn hash(&self, h: &mut Hasher) { Hash.hash(*self, h) }
+}
+impl[T: Hash] Hash for []T {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(self.len() as u64)
+        let mut i = 0usize
+        while i < self.len() {
+            self[i].hash(h)
+            i += 1
+        }
+    }
+}
+impl[T: Hash] Hash for Vec[T] {
+    fn hash(&self, h: &mut Hasher) { Hash.hash(self.as_slice(), h) }
+}
+impl[A: Hash, B: Hash] Hash for (A, B) {
+    fn hash(&self, h: &mut Hasher) {
+        self.0.hash(h)
+        self.1.hash(h)
+    }
+}

@@ -22,6 +22,7 @@ static EN_SOURCES: &[&str] = &[
     include_str!("../../../locales/en/typeck.ftl"),
     include_str!("../../../locales/en/borrowck.ftl"),
     include_str!("../../../locales/en/comptime.ftl"),
+    include_str!("../../../locales/en/driver.ftl"),
 ];
 static JA_SOURCES: &[&str] = &[
     include_str!("../../../locales/ja/diag.ftl"),
@@ -30,6 +31,7 @@ static JA_SOURCES: &[&str] = &[
     include_str!("../../../locales/ja/typeck.ftl"),
     include_str!("../../../locales/ja/borrowck.ftl"),
     include_str!("../../../locales/ja/comptime.ftl"),
+    include_str!("../../../locales/ja/driver.ftl"),
 ];
 pub static EXPLAIN_EN: &str = include_str!("../../../locales/en/explain.txt");
 pub static EXPLAIN_JA: &str = include_str!("../../../locales/ja/explain.txt");

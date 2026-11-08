@@ -17,3 +17,5 @@ pub use std.iter.{Iterator, IntoIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr
+pub use std.collections.HashMap
+pub use std.hash.Hash

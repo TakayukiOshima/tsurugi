@@ -1617,6 +1617,13 @@ impl<'a> Checker<'a> {
             if kind == Access::Dead && l.place.has_deref() {
                 continue;
             }
+            // 参照そのものへの書込みは、その参照の先へのローンと衝突しない（s = ... のとき *s の借用は有効のまま）
+            if kind == Access::Write {
+                let n = place.proj.len();
+                if l.place.proj.len() > n && l.place.proj[..n] == place.proj[..] && l.place.proj[n] == Proj::Deref {
+                    continue;
+                }
+            }
             // 借用した参照を通した読み書き（*r）は衝突ではない：再借用の連鎖
             if place.has_deref() && !l.place.has_deref() && place.local != l.place.local {
                 continue;

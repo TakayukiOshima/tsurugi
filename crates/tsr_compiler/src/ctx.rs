@@ -522,6 +522,11 @@ impl Tcx {
         }
         None
     }
+    /// ビルド対象（最後に読み込んだ利用者パッケージ）の定義か
+    pub fn is_root_def(&self, d: DefId) -> bool {
+        let p = self.def(d).package as usize;
+        self.packages.iter().rposition(|x| x.is_user) == Some(p)
+    }
     pub fn is_user_def(&self, d: DefId) -> bool {
         let p = self.def(d).package;
         self.packages.get(p as usize).map(|p| p.is_user).unwrap_or(false)

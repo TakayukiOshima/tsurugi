@@ -1,6 +1,6 @@
 //! アプリケーション向けの汎用エラー型（基本設計書 7.1）
 
-@derive(Debug, Clone)
+@derive(Clone)
 pub struct Error {
     message: String
 }
@@ -14,6 +14,10 @@ impl Error {
         Error { message: m }
     }
     pub fn message(&self) -> &str { self.message.as_str() }
+}
+
+impl std.fmt.Debug for Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.message.as_str()) }
 }
 
 impl std.fmt.Display for Error {

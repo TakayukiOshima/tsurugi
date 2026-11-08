@@ -24,6 +24,9 @@ impl std.cmp.Ord for i8 {
 impl std.default.Default for i8 {
     fn default() -> i8 { 0 }
 }
+impl std.hash.Hash for i8 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[i8] {
     type Item = i8
     fn next(&mut self) -> Option[i8] {
@@ -126,6 +129,9 @@ impl std.cmp.Ord for i16 {
 }
 impl std.default.Default for i16 {
     fn default() -> i16 { 0 }
+}
+impl std.hash.Hash for i16 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[i16] {
     type Item = i16
@@ -230,6 +236,9 @@ impl std.cmp.Ord for i32 {
 impl std.default.Default for i32 {
     fn default() -> i32 { 0 }
 }
+impl std.hash.Hash for i32 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[i32] {
     type Item = i32
     fn next(&mut self) -> Option[i32] {
@@ -332,6 +341,9 @@ impl std.cmp.Ord for i64 {
 }
 impl std.default.Default for i64 {
     fn default() -> i64 { 0 }
+}
+impl std.hash.Hash for i64 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[i64] {
     type Item = i64
@@ -436,6 +448,9 @@ impl std.cmp.Ord for i128 {
 impl std.default.Default for i128 {
     fn default() -> i128 { 0 }
 }
+impl std.hash.Hash for i128 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) ; h.write_u64((*self >> 64) as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[i128] {
     type Item = i128
     fn next(&mut self) -> Option[i128] {
@@ -538,6 +553,9 @@ impl std.cmp.Ord for isize {
 }
 impl std.default.Default for isize {
     fn default() -> isize { 0 }
+}
+impl std.hash.Hash for isize {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[isize] {
     type Item = isize
@@ -642,6 +660,9 @@ impl std.cmp.Ord for u8 {
 impl std.default.Default for u8 {
     fn default() -> u8 { 0 }
 }
+impl std.hash.Hash for u8 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[u8] {
     type Item = u8
     fn next(&mut self) -> Option[u8] {
@@ -743,6 +764,9 @@ impl std.cmp.Ord for u16 {
 }
 impl std.default.Default for u16 {
     fn default() -> u16 { 0 }
+}
+impl std.hash.Hash for u16 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[u16] {
     type Item = u16
@@ -846,6 +870,9 @@ impl std.cmp.Ord for u32 {
 impl std.default.Default for u32 {
     fn default() -> u32 { 0 }
 }
+impl std.hash.Hash for u32 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[u32] {
     type Item = u32
     fn next(&mut self) -> Option[u32] {
@@ -947,6 +974,9 @@ impl std.cmp.Ord for u64 {
 }
 impl std.default.Default for u64 {
     fn default() -> u64 { 0 }
+}
+impl std.hash.Hash for u64 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[u64] {
     type Item = u64
@@ -1050,6 +1080,9 @@ impl std.cmp.Ord for u128 {
 impl std.default.Default for u128 {
     fn default() -> u128 { 0 }
 }
+impl std.hash.Hash for u128 {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) ; h.write_u64((*self >> 64) as u64) }
+}
 impl std.iter.Iterator for std.ops.Range[u128] {
     type Item = u128
     fn next(&mut self) -> Option[u128] {
@@ -1151,6 +1184,9 @@ impl std.cmp.Ord for usize {
 }
 impl std.default.Default for usize {
     fn default() -> usize { 0 }
+}
+impl std.hash.Hash for usize {
+    fn hash(&self, h: &mut std.hash.Hasher) { h.write_u64(*self as u64) }
 }
 impl std.iter.Iterator for std.ops.Range[usize] {
     type Item = usize
