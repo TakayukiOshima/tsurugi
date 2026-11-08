@@ -1,0 +1,6 @@
+// expect: error E3001
+fn main() {
+    let s = String.from("a")
+    let t = s
+    println("{}", s)
+}

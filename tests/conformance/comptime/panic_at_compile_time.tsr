@@ -1,0 +1,4 @@
+// expect: error E4004
+const TABLE: [3]i32 = [1, 2, 3]
+const BAD: i32 = comptime { TABLE[5] }
+fn main() { println("{}", BAD) }

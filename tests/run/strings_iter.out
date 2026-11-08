@@ -1,0 +1,10 @@
+[Tsurugi: 剣 language] len=21
+ascii letters: 15
+TSURUGI: 剣 LANGUAGE
+["a", "b", "", "c"]
+sum 1..=10 = 55
+[0, 4, 16, 36, 64]
+0=a 1=b 2=c 
+["apple", "fig", "pear"] true
+x-42 true
+[exit 0]

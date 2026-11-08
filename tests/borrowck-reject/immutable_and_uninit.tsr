@@ -1,0 +1,7 @@
+// expect: error E3010
+fn main() {
+    let x = 5
+    x = 6
+    let y: i32
+    println("{}", y)
+}

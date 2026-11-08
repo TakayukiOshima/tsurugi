@@ -1,0 +1,5 @@
+fn main() {
+    let names = Vec.from_slice(&["a", "b"])
+    let moved = names
+    println("{}", names.len())
+}

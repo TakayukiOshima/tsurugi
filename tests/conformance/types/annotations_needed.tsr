@@ -1,0 +1,4 @@
+// expect: error E2005
+fn main() {
+    let v = Vec.new()
+}

@@ -1,0 +1,25 @@
+fn main() {
+    let s = "  Tsurugi: 剣 language  "
+    let t = s.trim()
+    println("[{}] len={}", t, t.len())
+    let mut n = 0
+    for c in t.chars() {
+        if c.is_alphabetic() { n += 1 }
+    }
+    println("ascii letters: {}", n)
+    println("{}", t.to_uppercase())
+    println("{:?}", "a,b,,c".split(",").to_vec())
+    let total = (1..=10).fold(0, |acc: i32, x: i32| acc + x)
+    println("sum 1..=10 = {}", total)
+    let evens = (0..10).filter(|x: &i32| *x % 2 == 0).map(|x: i32| x * x).to_vec()
+    println("{:?}", evens)
+    for (i, w) in "a b c".split(" ").enumerate() {
+        print("{}={} ", i, w)
+    }
+    println("")
+    let mut words = Vec.from_slice(&["pear", "apple", "fig"])
+    words.sort()
+    println("{:?} {}", words, words.contains(&"fig"))
+    let joined = format("{}-{}", "x", 42)
+    println("{} {}", joined, joined.starts_with("x-"))
+}

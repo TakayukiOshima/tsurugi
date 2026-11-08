@@ -1,0 +1,10 @@
+// expect: error E3003
+struct Holder['a] { r: &'a i32 }
+fn main() {
+    let h: Holder
+    {
+        let x = 1
+        h = Holder { r: &x }
+    }
+    println("{}", h.r)
+}

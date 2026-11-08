@@ -1,0 +1,10 @@
+// expect: ok
+enum T { A(i32), B(i32), C }
+fn main() {
+    let v = T.B(3)
+    let n = match v {
+        T.A(x) | T.B(x) => x
+        T.C => 0
+    }
+    assert(n == 3)
+}

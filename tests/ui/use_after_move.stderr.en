@@ -1,0 +1,19 @@
+warning[W0001]: unused variable: `moved`
+ --> use_after_move.tsr:3:9
+  |
+3 |     let moved = names
+  |         ^^^^^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_moved`
+
+error[E3001]: use of moved value: `names`
+ --> use_after_move.tsr:4:19
+  |
+3 |     let moved = names
+  |                 ----- value moved here
+4 |     println("{}", names.len())
+  |                   ^^^^^ value used here after move
+  |
+  = note: the type `Vec[&str]` is not `Copy`, so assignment and argument passing move it; use `.clone()` to keep a copy, or borrow it with `&`
+
+aborting due to 1 previous error(s)

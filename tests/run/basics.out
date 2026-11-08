@@ -1,0 +1,13 @@
+Circle(1.0) area=3.14159
+Rect { w: 2.0, h: 3.0 } area=6
+Empty area=0
+len=2
+popped b
+fib(20)=6765
+sum=4950
+[3, 1, 2] [1, 2, 3]
+[hello][world][tsurugi]
+parsed 43
+max 2147483647
+None true
+[exit 0]

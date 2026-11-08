@@ -1,0 +1,10 @@
+// expect: ok
+extern "C" {
+    fn abs(x: i32) -> i32
+    fn strlen(s: *const u8) -> usize
+}
+fn main() {
+    let a = unsafe { abs(-3) }
+    let n = unsafe { strlen(b"hello\0" as *const u8) }
+    assert(a == 3 && n == 5)
+}

@@ -1,0 +1,10 @@
+// expect: ok
+// L-T-01：局所変数・クロージャは型推論で注釈を省略できる
+fn main() {
+    let mut v = Vec.new()
+    v.push(1u16)
+    let f = |x: u16| x * 2
+    let y = f(v[0])
+    let z: u16 = y
+    assert(z == 2)
+}

@@ -1,0 +1,7 @@
+// expect: error E3016
+fn main() {
+    let mut n = 1
+    let r = &mut n
+    println("{}", n)
+    *r += 1
+}

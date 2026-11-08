@@ -444,9 +444,8 @@ impl<'a> Builder<'a> {
                     ty = ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
                     v = Val::Place(p.deref());
                 }
-                Adjust::Deref(Some((m, substs))) => {
+                Adjust::Deref(Some((m, substs, target))) => {
                     let p = self.val_to_place(v, &ty, span);
-                    let target = self.deref_target(&substs);
                     let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, ty.clone()), span);
                     self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Shared, p), span);
                     let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, target.clone()), span);

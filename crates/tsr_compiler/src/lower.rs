@@ -174,6 +174,7 @@ impl<'t> Lowerer<'t> {
                 let b = self.classify(base)?;
                 let generics = self.index_args_as_generics(args)?;
                 match b {
+                    Target::Value(Res::Def(d), None) if self.tcx.def(d).kind == DefKind::Const => None,
                     Target::Value(r, None) => Some(Target::Value(r, Some(generics))),
                     Target::TypeRelative(t, n, None) => Some(Target::TypeRelative(t, n, Some(generics))),
                     Target::Type(t) => {

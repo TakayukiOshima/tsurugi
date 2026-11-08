@@ -1,0 +1,6 @@
+// expect: error E3004
+fn dangle() -> &'static i32 {
+    let x = 5
+    &x
+}
+fn main() {}

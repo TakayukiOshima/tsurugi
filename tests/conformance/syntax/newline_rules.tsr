@@ -1,0 +1,21 @@
+// expect: ok
+// 2.4 改行による文終端：行末の演算子・カンマ、行頭の . ? else、括弧の内側
+fn main() {
+    let a = 1 +
+        2
+    let v = Vec.from_slice(&[
+        1,
+        2,
+    ])
+    let n = v
+        .iter()
+        .count()
+    if a > 2 {
+        println("{}", n)
+    }
+    else {
+        println("no")
+    }
+    let x = 1; let y = 2
+    println("{}", x + y)
+}

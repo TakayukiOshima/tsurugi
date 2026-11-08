@@ -1,0 +1,10 @@
+// expect: error E2007
+enum Dir { N, E, S, W }
+fn f(d: Dir) -> i32 {
+    match d {
+        Dir.N => 0
+        Dir.E => 1
+        Dir.S => 2
+    }
+}
+fn main() {}

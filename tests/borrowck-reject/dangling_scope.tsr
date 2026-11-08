@@ -1,0 +1,9 @@
+// expect: error E3003
+fn main() {
+    let r: &i32
+    {
+        let x = 5
+        r = &x
+    }
+    println("{}", r)
+}

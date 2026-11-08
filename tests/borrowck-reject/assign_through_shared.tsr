@@ -1,0 +1,5 @@
+// expect: error E3012
+fn bump(x: &i32) {
+    *x = 5
+}
+fn main() {}

@@ -1,0 +1,3 @@
+before
+custom hook: attempt to add with overflow
+[exit 134]

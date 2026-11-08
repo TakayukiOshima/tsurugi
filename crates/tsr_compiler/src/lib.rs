@@ -31,6 +31,9 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
         mir_build::build_all(&mut tcx);
         borrowck::borrowck_all(&mut tcx);
     }
+    if !tcx.diags.has_errors() {
+        eval_consts(&tcx);
+    }
     tcx
 }
 
@@ -105,5 +108,32 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             }
             Ok(gen.finish(&entry))
         }
+    }
+}
+
+/// ジェネリクスを持たない const と comptime ブロックを前もって評価し、誤りを報告する
+fn eval_consts(tcx: &Tcx) {
+    let mut ds: Vec<ty::DefId> = tcx.mir.keys().copied().collect();
+    ds.sort();
+    for d in ds {
+        if tcx.all_generic_params(d).iter().any(|p| p.kind != ctx::GenericParamKind::Lifetime) {
+            continue;
+        }
+        if tcx.def(d).kind == ctx::DefKind::Const {
+            let _ = interp::eval_const_item(tcx, d, &ty::empty_substs());
+        }
+    }
+    let mut subs: Vec<(ty::DefId, u32)> = tcx.mir_sub.keys().copied().collect();
+    subs.sort();
+    for (d, e) in subs {
+        if tcx.mir_sub[&(d, e)].kind != mir::BodyKind::Comptime(e) {
+            continue;
+        }
+        if tcx.all_generic_params(d).iter().any(|p| p.kind != ctx::GenericParamKind::Lifetime) {
+            continue;
+        }
+        let substs = tcx.identity_substs(d);
+        let substs = ty::erase_regions_substs(&substs);
+        let _ = interp::eval_comptime_block(tcx, d, e, &substs);
     }
 }

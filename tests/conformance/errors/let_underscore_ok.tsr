@@ -1,0 +1,5 @@
+// expect: ok
+fn may_fail() -> Result[i32, String] { Err(String.from("e")) }
+fn main() {
+    let _ = may_fail()
+}

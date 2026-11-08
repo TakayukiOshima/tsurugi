@@ -1,0 +1,7 @@
+// expect: ok
+fn take(s: String) -> usize { s.len() }
+fn main() {
+    let s = String.from("abc")
+    let n = take(s.clone())
+    assert(n == s.len())
+}

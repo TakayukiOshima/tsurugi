@@ -1,0 +1,18 @@
+// expect: ok
+// 5.3 引数が1つなら戻り値はそれに紐づく。&self なら self に紐づく。非公開関数は本体から推論
+struct Text { s: String }
+impl Text {
+    fn get(&self) -> &str { self.s.as_str() }
+}
+fn first_word(s: &str) -> &str {
+    match s.find(" ") {
+        Some(i) => s.slice(0, i)
+        None => s
+    }
+}
+fn pick(a: &str, b: &str) -> &str { if a.len() >= b.len() { a } else { b } }
+fn main() {
+    let t = Text { s: String.from("hello world") }
+    assert(first_word(t.get()) == "hello")
+    assert(pick("ab", "c") == "ab")
+}

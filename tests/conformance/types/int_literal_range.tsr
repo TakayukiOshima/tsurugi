@@ -1,0 +1,4 @@
+// expect: error E2003
+fn main() {
+    let a: u8 = 256
+}

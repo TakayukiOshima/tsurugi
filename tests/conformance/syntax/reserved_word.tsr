@@ -1,0 +1,4 @@
+// expect: error E0006
+fn main() {
+    let yield = 1
+}

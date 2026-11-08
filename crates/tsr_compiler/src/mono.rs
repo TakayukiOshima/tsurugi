@@ -33,7 +33,14 @@ pub fn subst_erase(t: &Ty, s: &Substs) -> Ty {
 impl Tcx {
     /// 具体的な呼出し先を決める（トレイトメソッドなら impl のメソッドへ）
     pub fn resolve_instance(&self, d: DefId, substs: &Substs) -> Instance {
-        let substs = erase_regions_substs(&self.complete_substs(d, substs));
+        let substs: Substs = erase_regions_substs(&self.complete_substs(d, substs))
+            .iter()
+            .map(|a| match a {
+                GenericArg::Ty(t) => GenericArg::Ty(self.normalize_concrete(t)),
+                x => x.clone(),
+            })
+            .collect::<Vec<_>>()
+            .into();
         if let Some(sig) = self.fn_sigs.get(&d) {
             if sig.is_intrinsic {
                 return Instance { kind: InstKind::Intrinsic(d), substs };
@@ -190,7 +197,7 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                 }
             }
             ConstKind::Closure(d, e, cs) => {
-                let i = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(cs, &s)) };
+                let i = Instance { kind: InstKind::Closure(*d, *e), substs: norm_substs(tcx, &erase_regions_substs(&subst_substs(cs, &s))) };
                 if seen.insert(i.clone()) {
                     queue.push_back(i);
                 }
@@ -248,4 +255,14 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
     }
     let _ = HashMap::<u8, u8>::new();
     MonoItems { fns, drop_glues: glues }
+}
+
+pub fn norm_substs(tcx: &Tcx, s: &Substs) -> Substs {
+    s.iter()
+        .map(|a| match a {
+            GenericArg::Ty(t) => GenericArg::Ty(tcx.normalize_concrete(t)),
+            x => x.clone(),
+        })
+        .collect::<Vec<_>>()
+        .into()
 }

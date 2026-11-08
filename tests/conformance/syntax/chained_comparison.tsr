@@ -1,0 +1,5 @@
+// expect: error E0014
+fn main() {
+    let a = 1
+    let ok = 0 < a < 5
+}

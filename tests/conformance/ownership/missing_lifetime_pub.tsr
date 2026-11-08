@@ -1,0 +1,3 @@
+// expect: error E3007
+pub fn longest(a: &str, b: &str) -> &str { a }
+fn main() {}

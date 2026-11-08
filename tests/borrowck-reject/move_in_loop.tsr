@@ -1,0 +1,10 @@
+// expect: error E3001
+fn consume(s: String) {}
+fn main() {
+    let s = String.from("x")
+    let mut i = 0
+    while i < 2 {
+        consume(s)
+        i += 1
+    }
+}

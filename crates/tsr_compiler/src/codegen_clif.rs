@@ -802,7 +802,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 V::Scalar(Prim::Ptr, self.data_addr(id))
             }
             ConstKind::Closure(d, e, s) => {
-                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(s, &self.inst.substs)) };
+                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: crate::mono::norm_substs(self.tcx(), &erase_regions_substs(&subst_substs(s, &self.inst.substs))) };
                 let f = self.g.inst_func(&inst);
                 let fr = self.fref(f);
                 V::Scalar(Prim::Ptr, self.b.ins().func_addr(types::I64, fr))

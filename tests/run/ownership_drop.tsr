@@ -1,0 +1,41 @@
+// 解放は宣言の逆順。ムーブされた値は二重に解放されない
+struct Noisy { name: String }
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println("drop {}", self.name)
+    }
+}
+
+fn make(n: &str) -> Noisy { Noisy { name: String.from(n) } }
+
+fn consume(n: Noisy) {
+    println("consume {}", n.name)
+}
+
+fn maybe(flag: bool) {
+    let a = make("maybe-a")
+    if flag {
+        consume(a)
+    }
+    println("end of maybe({})", flag)
+}
+
+fn main() {
+    let _x = make("x")
+    let y = make("y")
+    {
+        let _z = make("z")
+        println("inner scope")
+    }
+    consume(y)
+    maybe(true)
+    maybe(false)
+    let v = Vec.from_slice(&[1, 2, 3])
+    let boxed = Box.new(make("boxed"))
+    println("boxed name {}", boxed.get().name)
+    let mut opt = Some(make("opt"))
+    let taken = opt.take()
+    println("taken some={} opt none={}", taken.is_some(), opt.is_none())
+    println("end of main {}", v.len())
+}

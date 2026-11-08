@@ -1,0 +1,11 @@
+error[E3002]: cannot borrow `v` as mutable because it is also borrowed as immutable
+ --> borrow_conflict.tsr:5:5
+  |
+4 |     let first = &v[0]
+  |                  ---- immutable borrow occurs here, and is still used later
+5 |     v.push(10)
+  |     ^^^^^^^^^^ mutable borrow occurs here
+  |
+  = note: copy the value out (e.g. `let first = v[0]`) or finish using the shared borrow before modifying
+
+aborting due to 1 previous error(s)

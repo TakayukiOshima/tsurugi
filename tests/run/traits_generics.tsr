@@ -1,0 +1,49 @@
+trait Shape {
+    fn area(&self) -> f64
+    fn name(&self) -> String { String.from("shape") }
+}
+
+struct Square { s: f64 }
+struct Circle { r: f64 }
+
+impl Shape for Square {
+    fn area(&self) -> f64 { self.s * self.s }
+    fn name(&self) -> String { String.from("square") }
+}
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+}
+
+fn describe[T: Shape](x: &T) -> String {
+    format("{} with area {}", x.name(), x.area())
+}
+
+fn largest[T: Ord + Copy](xs: &[]T) -> T {
+    let mut m = xs[0]
+    for x in xs.iter() {
+        if *x > m { m = *x }
+    }
+    m
+}
+
+@derive(Debug, Clone, Copy, Eq, Ord)
+enum Level { Low, Mid, High }
+
+struct Meters(f64)
+
+impl std.ops.Add for Meters {
+    type Output = Meters
+    fn add(self, o: Meters) -> Meters { Meters(self.0 + o.0) }
+}
+
+fn main() {
+    println("{}", describe(&Square { s: 2.0 }))
+    println("{}", describe(&Circle { r: 1.0 }))
+    println("{}", largest(&[3, 9, 2]))
+    println("{:?}", largest(&[Level.Mid, Level.High, Level.Low]))
+    let m = Meters(1.5) + Meters(2.0)
+    println("{}", m.0)
+    println("{}", std.cmp.max(4, 7) + std.cmp.min(4, 7))
+    let p = (1, "two")
+    println("{:?}", p)
+}

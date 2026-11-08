@@ -1,0 +1,11 @@
+// expect: ok
+// 5.2 借用は最後に使われた位置まで（非字句的）
+fn main() {
+    let mut v = Vec.from_slice(&[1, 2])
+    let first = &v[0]
+    println("{}", first)
+    v.push(3)
+    let r = &mut v
+    r.push(4)
+    assert(v.len() == 4)
+}

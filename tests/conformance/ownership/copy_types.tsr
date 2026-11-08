@@ -1,0 +1,9 @@
+// expect: ok
+// 5.1 Copy 型は複製される
+@derive(Clone, Copy)
+struct P { x: i32 }
+fn main() {
+    let a = P { x: 1 }
+    let b = a
+    assert(a.x + b.x == 2)
+}

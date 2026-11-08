@@ -1,0 +1,16 @@
+inner scope
+drop z
+consume y
+drop y
+consume maybe-a
+drop maybe-a
+end of maybe(true)
+end of maybe(false)
+drop maybe-a
+boxed name boxed
+taken some=true opt none=true
+end of main 3
+drop opt
+drop boxed
+drop x
+[exit 0]

@@ -1,0 +1,7 @@
+fn describe(o: Option[i32]) -> &'static str {
+    match o {
+        Some(0) => "zero"
+        Some(_) => "some"
+    }
+}
+fn main() {}

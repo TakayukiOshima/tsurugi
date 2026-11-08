@@ -1,0 +1,15 @@
+use std.panic
+
+fn hook(info: &panic.PanicInfo) {
+    println("custom hook: {}", info.message)
+}
+
+fn main() {
+    panic.set_hook(hook)
+    let v = Vec.from_slice(&[1, 2, 3])
+    let i = v.len()
+    println("before")
+    let x: i32 = 2147483647
+    let y = x + v[i - 3]
+    println("unreachable {}", y)
+}

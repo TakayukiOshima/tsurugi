@@ -1,0 +1,8 @@
+// expect: error E3006
+fn consume(s: String) {}
+fn main() {
+    let s = String.from("x")
+    let r = &s
+    consume(s)
+    println("{}", r)
+}

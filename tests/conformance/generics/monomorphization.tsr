@@ -1,0 +1,12 @@
+// expect: ok
+fn id[T](x: T) -> T { x }
+struct Wrap[T] { v: T }
+impl[T: Clone] Wrap[T] {
+    fn get(&self) -> T { self.v.clone() }
+}
+fn main() {
+    assert(id(3) == 3)
+    assert(id("s") == "s")
+    let w = Wrap { v: String.from("x") }
+    assert(w.get() == String.from("x"))
+}

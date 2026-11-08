@@ -17,8 +17,8 @@ use tsr_syntax::ast::{BinOp, Lit, UnOp};
 #[derive(Clone, Debug)]
 pub enum Adjust {
     NeverToAny,
-    /// 参照外し：None は組込み、Some は Deref トレイト
-    Deref(Option<(DefId, Substs)>),
+    /// 参照外し：None は組込み、Some は Deref トレイト（メソッド・代入・参照外し後の型）
+    Deref(Option<(DefId, Substs, Ty)>),
     Borrow(Mutbl),
     /// &[N]T → &[]T
     Unsize,
@@ -132,7 +132,7 @@ pub fn apply_adjust_ty(t: &Ty, a: &Adjust) -> Ty {
     match a {
         Adjust::NeverToAny => t.clone(),
         Adjust::Deref(None) => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-        Adjust::Deref(Some(_)) => t.clone(),
+        Adjust::Deref(Some((_, _, target))) => target.clone(),
         Adjust::Borrow(m) => Ty::mk_ref(Region::Erased, *m, t.clone()),
         Adjust::Unsize => match t.kind() {
             TyKind::Ref(r, m, inner) => match inner.kind() {
@@ -304,7 +304,36 @@ impl<'a> FnCtxt<'a> {
     }
     fn normalize(&mut self, t: &Ty) -> Ty {
         let t = self.inf.resolve(t);
-        self.tcx.normalize(&mut self.inf, &self.env, &t)
+        let n = self.tcx.normalize(&mut self.inf, &self.env, &t);
+        // 推論変数を含むため確定できない関連型は、新しい推論変数に置き換えて後で解く
+        struct D<'b> {
+            inf: &'b mut InferTables,
+            pending: &'b mut Vec<(Ty, Ty, Span)>,
+        }
+        impl TyFolder for D<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                let t = self.super_fold_ty(t);
+                if let TyKind::Projection(_, s, _) = t.kind() {
+                    let has_infer = s.iter().any(|a| matches!(a, GenericArg::Ty(x) if x.has_infer()));
+                    if has_infer {
+                        let v = self.inf.new_var();
+                        self.pending.push((t.clone(), v.clone(), Span::DUMMY));
+                        return v;
+                    }
+                }
+                t
+            }
+        }
+        let mut has_proj = false;
+        n.walk(&mut |x| {
+            if matches!(x.kind(), TyKind::Projection(..)) {
+                has_proj = true
+            }
+        });
+        if !has_proj {
+            return n;
+        }
+        D { inf: &mut self.inf, pending: &mut self.pending_proj }.fold_ty(&n)
     }
 
     /// 型が決まっている必要がある箇所：保留中の義務を進めてから解決する
@@ -474,7 +503,7 @@ impl<'a> FnCtxt<'a> {
                 for _ in 0..4 {
                     match self.overloaded_deref_target(&cur) {
                         Some((target_ty, m)) => {
-                            adjs.push(Adjust::Deref(Some(m)));
+                            adjs.push(Adjust::Deref(Some((m.0, m.1, target_ty.clone()))));
                             let mut probe = self.inf.clone();
                             if probe.unify(&target_ty, b).is_ok() {
                                 self.inf = probe;
@@ -1240,7 +1269,7 @@ impl<'a> FnCtxt<'a> {
                 }
                 TyKind::Adt(..) => match self.overloaded_deref_target(&cur) {
                     Some((target, m)) => {
-                        adj.push(Adjust::Deref(Some(m)));
+                        adj.push(Adjust::Deref(Some((m.0, m.1, target.clone()))));
                         cur = self.shallow(&target);
                     }
                     None => break,
@@ -2657,7 +2686,7 @@ impl<'a> FnCtxt<'a> {
             let v2 = v
                 .into_iter()
                 .map(|a| match a {
-                    Adjust::Deref(Some((d, s))) => Adjust::Deref(Some((d, fix_substs(self, &s)))),
+                    Adjust::Deref(Some((d, s, t))) => Adjust::Deref(Some((d, fix_substs(self, &s), self.final_ty(&t, Span::DUMMY)))),
                     Adjust::ReifyFnPtr(t) => Adjust::ReifyFnPtr(self.final_ty(&t, Span::DUMMY)),
                     x => x,
                 })

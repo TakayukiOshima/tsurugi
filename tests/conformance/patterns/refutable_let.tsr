@@ -1,0 +1,5 @@
+// expect: error E2042
+fn main() {
+    let o = Some(1)
+    let Some(x) = o
+}

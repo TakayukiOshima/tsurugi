@@ -1,0 +1,8 @@
+// expect: error E4004
+// run-env: TSR_COMPTIME_MAX_STEPS=100000
+fn spin() -> u64 {
+    let mut i = 0u64
+    loop { i = i.wrapping_add(1) }
+}
+const X: u64 = comptime { spin() }
+fn main() { println("{}", X) }

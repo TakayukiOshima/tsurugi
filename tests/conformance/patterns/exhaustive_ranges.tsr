@@ -1,0 +1,11 @@
+// expect: ok
+fn class(b: u8) -> &'static str {
+    match b {
+        0..=31 => "control"
+        32..=126 => "printable"
+        127..=255 => "high"
+    }
+}
+fn main() {
+    assert(class(65) == "printable")
+}

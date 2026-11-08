@@ -1,0 +1,14 @@
+// expect: ok
+// L-T-02：値の欠如は Option で表す
+fn find(v: &[]i32, x: i32) -> Option[usize] {
+    let mut i = 0usize
+    while i < v.len() {
+        if v[i] == x { return Some(i) }
+        i += 1
+    }
+    None
+}
+fn main() {
+    assert(find(&[1, 2, 3], 2) == Some(1))
+    assert(find(&[1, 2, 3], 9).is_none())
+}

@@ -1,0 +1,5 @@
+// expect: error E4001
+fn main() {
+    let a = 5
+    let b = comptime { a + 1 }
+}

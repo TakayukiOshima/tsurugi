@@ -1,0 +1,5 @@
+the=Some(3) fox=Some(1) cat=None len=9
+after remove: 8
+Some(1000) 1000
+siphash("abc") = 12614893632492321140
+[exit 0]

@@ -1,0 +1,5 @@
+// expect: error E3013
+fn take(v: &Vec[String]) -> String {
+    v[0]
+}
+fn main() {}

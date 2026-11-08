@@ -1,0 +1,5 @@
+// expect: error E2006
+fn may_fail() -> Result[i32, String] { Ok(1) }
+fn main() {
+    may_fail()
+}

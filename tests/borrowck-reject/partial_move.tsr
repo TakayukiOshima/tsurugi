@@ -1,0 +1,7 @@
+// expect: error E3001
+struct Pair { a: String, b: String }
+fn main() {
+    let p = Pair { a: String.from("a"), b: String.from("b") }
+    let a = p.a
+    let q = p
+}

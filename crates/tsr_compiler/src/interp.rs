@@ -637,7 +637,7 @@ impl<'a> Interp<'a> {
                 x
             }
             ConstKind::Closure(d, e, s) => {
-                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(s, &f.substs)) };
+                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: crate::mono::norm_substs(self.tcx, &erase_regions_substs(&subst_substs(s, &f.substs))) };
                 let p = self.fn_ptr(inst);
                 let mut x = Bytes::zeroed(8);
                 x.set_ptr(0, p);
@@ -1329,7 +1329,18 @@ impl<'a> Interp<'a> {
                 Bytes::default()
             }
             "tsr_get_hook" => ptr_bytes(self.panic_hook.unwrap_or(Ptr { alloc: None, off: 0 })),
-            "tsr_print_backtrace" => Bytes::default(),
+            "tsr_print_backtrace" => {
+                if std::env::var("TSR_BACKTRACE").as_deref() == Ok("1") {
+                    let mut s = String::from("stack backtrace (interpreter):\n");
+                    for (d, _) in self.call_stack.iter().rev() {
+                        s.push_str(&format!("  {}\n", self.tcx.def_path(*d)));
+                    }
+                    let _ = std::io::stderr().write_all(s.as_bytes());
+                } else {
+                    let _ = std::io::stderr().write_all(b"note: run with `TSR_BACKTRACE=1` to display a backtrace\n");
+                }
+                Bytes::default()
+            }
             "tsr_abort" => return Err(Halt::Exit(134)),
             "tsr_exit" => return Err(Halt::Exit(args[0].to_u128() as i32)),
             "tsr_alloc_failed" => return self.err("memory allocation failed", span),

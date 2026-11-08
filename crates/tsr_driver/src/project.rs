@@ -316,6 +316,12 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
         o.comptime_max_memory = m.comptime_max_memory.unwrap_or(0);
         o.comptime_max_depth = m.comptime_max_depth.unwrap_or(0);
     }
+    if std::env::var("TSR_OVERFLOW").as_deref() == Ok("wrap") {
+        o.overflow_checks = false;
+    }
+    if let Some(v) = std::env::var("TSR_COMPTIME_MAX_STEPS").ok().and_then(|v| v.parse().ok()) {
+        o.comptime_max_steps = v;
+    }
     o
 }
 
@@ -364,7 +370,10 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
                 }
                 return Ok(exe);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                render_diags(&tcx.sm, tcx.diags.take(), false);
+                return Err(e);
+            }
         }
     }
     let ll = tsr_compiler::emit_llvm(tcx, kind).map_err(|errs| {

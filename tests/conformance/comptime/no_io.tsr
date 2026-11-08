@@ -1,0 +1,4 @@
+// expect: error E4002
+fn main() {
+    let x = comptime { println("hi"); 1 }
+}

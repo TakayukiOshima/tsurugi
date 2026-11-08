@@ -1,0 +1,7 @@
+// expect: ok
+// 3.2 ビット演算子は比較より優先される：x & 1 == 0 は (x & 1) == 0
+fn main() {
+    let x = 4
+    assert(x & 1 == 0)
+    assert(x | 1 == 5)
+}

@@ -1,0 +1,9 @@
+error[E2007]: non-exhaustive patterns: `None` not covered
+ --> non_exhaustive.tsr:2:11
+  |
+2 |     match o {
+  |           ^ pattern `None` not covered
+  |
+  = help: add a match arm for `None`
+
+aborting due to 1 previous error(s)

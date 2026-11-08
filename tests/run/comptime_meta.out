@@ -1,0 +1,6 @@
+[1, 2, 6, 24, 120, 720]
+hello 6765
+Config (32 bytes): port: u16 host: String debug: bool
+has port: true has x: false
+Option[&str]
+[exit 0]

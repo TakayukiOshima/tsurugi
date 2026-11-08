@@ -1,0 +1,24 @@
+warning[W0001]: unused variable: `n`
+ --> type_mismatch.tsr:4:9
+  |
+4 |     let n: i32 = p.x
+  |         ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_n`
+
+error[E2001]: mismatched types: expected `i32`, found `f64`
+ --> type_mismatch.tsr:4:18
+  |
+4 |     let n: i32 = p.x
+  |                  ^^^ expected `i32`
+  |
+
+error[E2022]: no field `z` on type `Point`
+ --> type_mismatch.tsr:5:21
+  |
+5 |     println("{}", p.z)
+  |                     ^ unknown field
+  |
+  = help: a similar name exists: `x`
+
+aborting due to 2 previous error(s)
