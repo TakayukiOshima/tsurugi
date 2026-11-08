@@ -922,6 +922,16 @@ impl Tcx {
             g.params.extend(synth);
         }
         let must_use = def.has_attr("must_use");
+        let mut track_caller = def.has_attr("track_caller");
+        if let Some(p) = def.parent {
+            if let Some(imp) = self.impls.get(&p) {
+                if let Some(tr) = &imp.trait_ref {
+                    if let Some((_, tm)) = self.traits.get(&tr.def).and_then(|t| t.methods.iter().find(|(n, _)| *n == def.name)) {
+                        track_caller |= self.def(*tm).has_attr("track_caller");
+                    }
+                }
+            }
+        }
         let sig = FnSig {
             inputs,
             output,
@@ -932,6 +942,7 @@ impl Tcx {
             has_body: f.body.is_some(),
             is_intrinsic,
             must_use,
+            track_caller,
         };
         if f.body.is_none() && f.abi.is_none() && !is_intrinsic && def.kind == DefKind::Fn {
             self.emit(Diagnostic::error("E2015", "typeck-fn-without-body").span(f.name.span));

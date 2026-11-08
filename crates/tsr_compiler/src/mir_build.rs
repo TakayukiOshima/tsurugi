@@ -41,6 +41,7 @@ pub struct Builder<'a> {
     owner: DefId,
     ret_ty: Ty,
     arg_count: usize,
+    caller_loc: Option<Local>,
 }
 
 impl Tcx {
@@ -147,11 +148,18 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         owner: d,
         ret_ty: ret_ty.clone(),
         arg_count: inputs.len(),
+        caller_loc: None,
     };
     let span = hir.expr(root).span;
     b.new_local(ret_ty.clone(), true, None, span, false);
     for t in &inputs {
         b.new_local(t.clone(), false, None, span, false);
+    }
+    let track = kind == BodyKind::Fn && tcx.fn_sigs.get(&d).map(|s| s.track_caller).unwrap_or(false);
+    if track {
+        let l = b.new_local(Ty::str_ref(), false, None, span, false);
+        b.caller_loc = Some(l);
+        b.arg_count += 1;
     }
     b.cur = b.new_block();
     // 引数パターン
@@ -187,10 +195,11 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         owner: d,
         locals: b.locals,
         blocks: b.blocks,
-        arg_count: inputs.len(),
+        arg_count: b.arg_count,
         span: tcx.def(d).span,
         kind,
         elaborated: false,
+        caller_loc: b.caller_loc,
     }
 }
 
@@ -310,7 +319,21 @@ impl<'a> Builder<'a> {
     fn lang_fn(&self, name: &str) -> DefId {
         self.tcx.lang_item(name)
     }
-    fn call(&mut self, func: Operand, args: Vec<Operand>, dest: Place, diverges: bool, span: Span) {
+    fn loc_operand(&self, span: Span) -> Operand {
+        match self.caller_loc {
+            Some(l) => Operand::Copy(Place::local(l)),
+            None => {
+                let s = self.loc_str(span);
+                self.str_const(&s)
+            }
+        }
+    }
+    fn call(&mut self, func: Operand, mut args: Vec<Operand>, dest: Place, diverges: bool, span: Span) {
+        if let Operand::Const(Constant { kind: ConstKind::FnDef(d, _), .. }) = &func {
+            if self.tcx.fn_sigs.get(d).map(|s| s.track_caller).unwrap_or(false) {
+                args.push(self.loc_operand(span));
+            }
+        }
         if diverges {
             self.terminate(TermKind::Call { func, args, dest, target: None }, span);
             self.dead_block();
@@ -449,9 +472,8 @@ impl<'a> Builder<'a> {
                     v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
                     ty = nt;
                 }
-                Adjust::ReifyFnPtr => {
+                Adjust::ReifyFnPtr(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
-                    let nt = self.reified_ty(&ty);
                     v = Val::Rv(Rvalue::Cast(CastKind::ReifyFnPtr, op, nt.clone()));
                     ty = nt;
                 }
@@ -1555,16 +1577,14 @@ impl<'a> Builder<'a> {
 
     fn panic_with(&mut self, f: Local, span: Span) {
         let pf = self.fn_const(self.lang_fn("panic_fmt"), empty_substs());
-        let loc = self.loc_str(span);
-        let l = self.str_const(&loc);
+        let l = self.loc_operand(span);
         let t = self.temp(Ty::never(), span);
         self.call(pf, vec![Operand::Move(Place::local(f)), l], Place::local(t), true, span);
     }
 
     fn panic_str(&mut self, msg: &str, span: Span) {
         let pf = self.fn_const(self.lang_fn("panic_impl"), empty_substs());
-        let loc = self.loc_str(span);
-        let l = self.str_const(&loc);
+        let l = self.loc_operand(span);
         let m = self.str_const(msg);
         let t = self.temp(Ty::never(), span);
         self.call(pf, vec![m, l], Place::local(t), true, span);

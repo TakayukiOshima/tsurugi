@@ -14,11 +14,13 @@ pub trait Deref {
 @lang("Index")
 pub trait Index[Idx] {
     type Output
+    @track_caller
     fn index(&self, idx: Idx) -> &Self.Output
 }
 
 @lang("IndexMut")
 pub trait IndexMut[Idx]: Index[Idx] {
+    @track_caller
     fn index_mut(&mut self, idx: Idx) -> &mut Self.Output
 }
 

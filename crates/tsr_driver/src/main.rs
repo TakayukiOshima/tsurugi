@@ -1,6 +1,12 @@
 //! tsr コマンド（基本設計書 11.1）
 mod build;
+mod fast;
+mod fmt_cmd;
+mod lsp;
+mod manifest;
 mod project;
+mod registry;
+mod tools;
 
 use std::process::ExitCode;
 

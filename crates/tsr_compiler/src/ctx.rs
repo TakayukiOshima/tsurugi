@@ -203,6 +203,8 @@ pub struct FnSig {
     pub has_body: bool,
     pub is_intrinsic: bool,
     pub must_use: bool,
+    /// パニックの位置として呼出し元の位置を報告する（隠れ引数で受け取る）
+    pub track_caller: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

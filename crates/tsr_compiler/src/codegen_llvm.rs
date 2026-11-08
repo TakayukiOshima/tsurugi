@@ -1207,15 +1207,28 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let fail = format!("assert{}fail", id);
                 self.emit(&format!("br i1 {}, label %bb{}, label %{}, !prof !0", c, target, fail));
                 let _ = writeln!(self.code, "{}:", fail);
-                let loc = self.loc_str(t.span);
-                let lg = self.g.str_global(loc.as_bytes());
+                let (lg, loclen) = match self.body.caller_loc {
+                    Some(l) => {
+                        let fat = self.locals[l as usize].clone();
+                        let p = self.load(Prim::Ptr, &fat);
+                        let mp = self.gep(&fat, 8);
+                        let n = self.load(Prim::I64, &mp);
+                        (p, n)
+                    }
+                    None => {
+                        let loc = self.loc_str(t.span);
+                        (self.g.str_global(loc.as_bytes()), loc.len().to_string())
+                    }
+                };
+                let loc = ();
+                let _ = loc;
                 match msg {
                     AssertMsg::Bounds { len, index } => {
                         let lv = self.operand(len);
                         let iv = self.operand(index);
                         let l = self.to_scalar(&lv, Prim::I64);
                         let i = self.to_scalar(&iv, Prim::I64);
-                        self.emit(&format!("call void @tsr_panic_bounds(i64 {}, i64 {}, ptr {}, i64 {})", i, l, lg, loc.len()));
+                        self.emit(&format!("call void @tsr_panic_bounds(i64 {}, i64 {}, ptr {}, i64 {})", i, l, lg, loclen));
                     }
                     other => {
                         let m = match other {
@@ -1233,7 +1246,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
                             AssertMsg::Bounds { .. } => unreachable!(),
                         };
                         let mg = self.g.str_global(m.as_bytes());
-                        self.emit(&format!("call void @tsr_panic_msg(ptr {}, i64 {}, ptr {}, i64 {})", mg, m.len(), lg, loc.len()));
+                        self.emit(&format!("call void @tsr_panic_msg(ptr {}, i64 {}, ptr {}, i64 {})", mg, m.len(), lg, loclen));
                     }
                 }
                 self.emit("unreachable");

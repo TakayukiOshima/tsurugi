@@ -79,6 +79,7 @@ impl[T] Vec[T] {
         }
     }
 
+    @track_caller
     pub fn insert(&mut self, index: usize, value: T) {
         assert(index <= self.len, "insertion index (is {}) should be <= len (is {})", index, self.len)
         if self.len == self.cap { self.reserve(1) }
@@ -91,6 +92,7 @@ impl[T] Vec[T] {
         self.len += 1
     }
 
+    @track_caller
     pub fn remove(&mut self, index: usize) -> T {
         assert(index < self.len, "removal index (is {}) should be < len (is {})", index, self.len)
         unsafe {

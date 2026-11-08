@@ -55,3 +55,26 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     }
     Ok(())
 }
+
+/// Cranelift が出力したオブジェクトファイルをランタイムとリンクする
+pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search: &[String], static_link: bool) -> Result<(), String> {
+    let rt = work.join("tsr_rt.c");
+    std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
+    let clang = find_clang();
+    let mut cmd = Command::new(&clang);
+    cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm");
+    if static_link {
+        cmd.arg("-static");
+    }
+    for s in search {
+        cmd.arg(format!("-L{}", s));
+    }
+    for l in libs {
+        cmd.arg(format!("-l{}", l));
+    }
+    let o = cmd.output().map_err(|e| format!("failed to run `{}`: {}", clang, e))?;
+    if !o.status.success() {
+        return Err(format!("linker failed:\n{}", String::from_utf8_lossy(&o.stderr)));
+    }
+    Ok(())
+}

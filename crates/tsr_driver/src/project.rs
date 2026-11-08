@@ -1,5 +1,8 @@
-//! プロジェクトの読み込みとサブコマンド
+//! tsr コマンド（基本設計書 11章、詳細設計書 14章）：プロジェクトの読み込みとサブコマンド
 
+use crate::manifest::{self, DepSource, LockEntry, Manifest};
+use crate::registry;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tsr_compiler::ctx::{Options, Tcx};
@@ -15,6 +18,10 @@ pub mod embedded {
 pub fn t(id: &str, args: &[(&str, String)]) -> String {
     let a: Vec<(String, String)> = args.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     catalog().format(current_lang(), id, &a)
+}
+
+fn info(msg: &str) {
+    eprintln!("{}", msg);
 }
 
 /// 標準ライブラリを読み込む。TSR_LIBRARY があればそのディレクトリを優先する
@@ -65,23 +72,21 @@ pub fn module_path_of(rel: &str) -> Vec<String> {
     parts
 }
 
-pub fn render_diags(tcx_sm: &SourceMap, diags: Vec<tsr_diag::Diagnostic>, json: bool) -> (usize, usize) {
-    let r = Renderer { sm: tcx_sm, lang: current_lang(), color: !json && std::env::var("NO_COLOR").is_err() && is_tty() };
+pub fn render_diags(sm: &SourceMap, diags: Vec<tsr_diag::Diagnostic>, json: bool) -> (usize, usize) {
+    let r = Renderer { sm, lang: current_lang(), color: !json && std::env::var("NO_COLOR").is_err() && is_tty() };
     let mut errors = 0;
     let mut warnings = 0;
     let mut sorted = diags;
     sorted.sort_by_key(|d| (d.primary.map(|s| (s.file, s.lo)).unwrap_or((u32::MAX, 0))));
     let mut seen = std::collections::HashSet::new();
     for d in sorted {
-        // 同じ位置・同じ内容の重複を除く
         let key = (d.code.clone(), d.primary, d.msg.clone());
         if !seen.insert(key) {
             continue;
         }
-        // 標準ライブラリ内の警告は表示しない
         if !d.is_error() {
             if let Some(p) = d.primary {
-                if !p.is_dummy() && tcx_sm.file(p.file).is_library {
+                if !p.is_dummy() && sm.file(p.file).is_library {
                     continue;
                 }
             }
@@ -107,111 +112,666 @@ fn is_tty() -> bool {
     unsafe { isatty(2) == 1 }
 }
 
-pub fn single_file_package(sm: &mut SourceMap, path: &Path, diags: &tsr_diag::Diags) -> Option<SourcePackage> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let name = path.file_stem()?.to_string_lossy().replace('-', "_");
-    let fid = sm.add(path.to_string_lossy().into_owned(), text, false);
-    let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, diags);
-    Some(SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] })
+fn read_package_dir(sm: &mut SourceMap, name: &str, src_dir: &Path, diags: &tsr_diag::Diags, is_user: bool) -> SourcePackage {
+    let mut v = vec![];
+    collect_tsr(src_dir, src_dir, &mut v);
+    let mut files = vec![];
+    for (rel, p) in v {
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
+        let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, diags);
+        files.push((module_path_of(&rel), fid, ast));
+    }
+    SourcePackage { name: name.replace('-', "_"), is_std: false, is_user, files }
 }
 
-pub fn frontend(paths: &[PathBuf], opts: Options) -> Tcx {
+pub struct Loaded {
+    pub sm: SourceMap,
+    pub pkgs: Vec<SourcePackage>,
+    pub manifest: Option<Manifest>,
+    pub pre_diags: tsr_diag::Diags,
+}
+
+/// プロジェクト（または単一ファイル）を読み込む
+pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> Result<Loaded, String> {
     let mut sm = SourceMap::default();
     let pre = tsr_diag::Diags::default();
     let mut pkgs = vec![load_std(&mut sm, &pre)];
-    for p in paths {
-        match single_file_package(&mut sm, p, &pre) {
-            Some(pk) => pkgs.push(pk),
-            None => eprintln!("{}", t("driver-cannot-read", &[("path", p.display().to_string())])),
+    if !files.is_empty() {
+        for p in files {
+            let text = std::fs::read_to_string(p).map_err(|_| t("driver-cannot-read", &[("path", p.display().to_string())]))?;
+            let name = p.file_stem().unwrap().to_string_lossy().replace('-', "_");
+            let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
+            let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
+            pkgs.push(SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] });
+        }
+        return Ok(Loaded { sm, pkgs, manifest: None, pre_diags: pre });
+    }
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let dir = manifest::find_manifest(&cwd).ok_or_else(|| t("driver-no-manifest", &[]))?;
+    let m = manifest::load_manifest(&dir)?;
+    // 依存（深さ優先、名前で重複除去）
+    let lock = manifest::read_lock(&dir);
+    let mut new_lock: Vec<LockEntry> = vec![];
+    let mut loaded: HashMap<String, ()> = HashMap::new();
+    let mut dep_pkgs = vec![];
+    fn load_deps(
+        m: &Manifest,
+        sm: &mut SourceMap,
+        pre: &tsr_diag::Diags,
+        lock: &[LockEntry],
+        new_lock: &mut Vec<LockEntry>,
+        loaded: &mut HashMap<String, ()>,
+        out: &mut Vec<SourcePackage>,
+        accept_signer: bool,
+        depth: u32,
+    ) -> Result<(), String> {
+        if depth > 32 {
+            return Err("dependency graph is too deep (cycle?)".into());
+        }
+        for d in &m.deps {
+            if loaded.contains_key(&d.name) {
+                continue;
+            }
+            loaded.insert(d.name.clone(), ());
+            let (dir, entry) = match &d.source {
+                DepSource::Path(p) => {
+                    let dm = manifest::load_manifest(p)?;
+                    let sha = registry::digest(&registry::package_files(p));
+                    (
+                        p.clone(),
+                        LockEntry {
+                            name: d.name.clone(),
+                            version: dm.version.clone(),
+                            source: format!("path+{}", p.display()),
+                            sha256: sha,
+                            signer: None,
+                            dependencies: dm.deps.iter().map(|x| x.name.clone()).collect(),
+                        },
+                    )
+                }
+                DepSource::Registry { version_req, .. } => {
+                    let le = lock.iter().find(|l| l.name == d.name);
+                    let r = registry::resolve(&d.name, version_req, le.map(|l| (l.version.as_str(), l.sha256.as_str(), l.signer.as_deref())), accept_signer)?;
+                    let dm = manifest::load_manifest(&r.dir)?;
+                    (
+                        r.dir.clone(),
+                        LockEntry {
+                            name: d.name.clone(),
+                            version: r.version,
+                            source: format!("registry+{}", registry::registry_dir().display()),
+                            sha256: r.sha256,
+                            signer: Some(r.signer),
+                            dependencies: dm.deps.iter().map(|x| x.name.clone()).collect(),
+                        },
+                    )
+                }
+            };
+            let dm = manifest::load_manifest(&dir)?;
+            load_deps(&dm, sm, pre, lock, new_lock, loaded, out, accept_signer, depth + 1)?;
+            out.push(read_package_dir(sm, &d.name, &dir.join("src"), pre, true));
+            new_lock.push(entry);
+        }
+        Ok(())
+    }
+    load_deps(&m, &mut sm, &pre, &lock, &mut new_lock, &mut loaded, &mut dep_pkgs, accept_signer, 0)?;
+    pkgs.extend(dep_pkgs);
+    if !m.deps.is_empty() || dir.join("Tsurugi.lock").exists() {
+        new_lock.sort_by(|a, b| a.name.cmp(&b.name));
+        let _ = manifest::write_lock(&dir, &new_lock);
+    }
+    let mut root = read_package_dir(&mut sm, &m.name, &dir.join("src"), &pre, true);
+    if extra_test_files {
+        // 結合テスト（tests/ 以下）はパッケージ内のモジュール tests.<名前> として加える
+        let mut v = vec![];
+        collect_tsr(&dir.join("tests"), &dir.join("tests"), &mut v);
+        for (rel, p) in v {
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
+            let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
+            let mut mp = vec!["tests".to_string()];
+            mp.extend(module_path_of(&rel));
+            root.files.push((mp, fid, ast));
         }
     }
-    let tcx = tsr_compiler::analyze(sm, opts, pkgs);
-    for d in pre.take() {
+    pkgs.push(root);
+    Ok(Loaded { sm, pkgs, manifest: Some(m), pre_diags: pre })
+}
+
+pub struct Flags {
+    pub release: bool,
+    pub json: bool,
+    pub interp: bool,
+    pub emit_ll: Option<PathBuf>,
+    pub emit_mir: bool,
+    pub backend: String,
+    pub static_link: bool,
+    pub accept_signer: bool,
+    pub files: Vec<PathBuf>,
+    pub prog_args: Vec<String>,
+    pub positional: Vec<String>,
+    pub check: bool,
+    pub timings: bool,
+    pub lib: bool,
+}
+
+fn parse_flags(rest: &[String]) -> Flags {
+    let mut f = Flags {
+        release: false,
+        json: false,
+        interp: false,
+        emit_ll: None,
+        emit_mir: false,
+        backend: String::new(),
+        static_link: false,
+        accept_signer: false,
+        files: vec![],
+        prog_args: vec![],
+        positional: vec![],
+        check: false,
+        timings: false,
+        lib: false,
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        let a = &rest[i];
+        match a.as_str() {
+            "--" => {
+                f.prog_args = rest[i + 1..].to_vec();
+                break;
+            }
+            "--release" => f.release = true,
+            "--json" => f.json = true,
+            "--interp" => f.interp = true,
+            "--emit-mir" => f.emit_mir = true,
+            "--static" => f.static_link = true,
+            "--accept-signer" => f.accept_signer = true,
+            "--check" => f.check = true,
+            "--timings" => f.timings = true,
+            "--lib" => f.lib = true,
+            "--emit-llvm" => {
+                f.emit_ll = rest.get(i + 1).map(PathBuf::from);
+                i += 1;
+            }
+            x if x.starts_with("--backend=") => f.backend = x["--backend=".len()..].to_string(),
+            x if x.ends_with(".tsr") => f.files.push(PathBuf::from(x)),
+            x => f.positional.push(x.to_string()),
+        }
+        i += 1;
+    }
+    f
+}
+
+pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
+    let mut o = Options { overflow_checks: true, release, test_mode: test, ..Default::default() };
+    if let Some(m) = m {
+        let prof = m.profiles.get(if release { "release" } else { "debug" });
+        if let Some(p) = prof {
+            if let Some(ov) = &p.overflow {
+                // 既定は trap（詳細設計書 1.1）。wrap を選んだ場合のみ検査を外す
+                o.overflow_checks = ov != "wrap";
+            }
+        }
+        o.comptime_max_steps = m.comptime_max_steps.unwrap_or(0);
+        o.comptime_max_memory = m.comptime_max_memory.unwrap_or(0);
+        o.comptime_max_depth = m.comptime_max_depth.unwrap_or(0);
+    }
+    o
+}
+
+/// 名前解決〜借用検査まで
+pub fn analyze(files: &[PathBuf], release: bool, test: bool, accept_signer: bool) -> Result<(Tcx, Option<Manifest>), String> {
+    let l = load(files, accept_signer, test)?;
+    let opts = options_for(l.manifest.as_ref(), release, test);
+    let tcx = tsr_compiler::analyze(l.sm, opts, l.pkgs);
+    for d in l.pre_diags.take() {
         tcx.diags.emit(d);
     }
-    tcx
+    Ok((tcx, l.manifest))
+}
+
+fn report_and_abort(tcx: &Tcx, json: bool) -> bool {
+    let (e, _) = render_diags(&tcx.sm, tcx.diags.take(), json);
+    if e > 0 {
+        if !json {
+            eprintln!("{}", t("diag-aborting", &[("count", e.to_string())]));
+        }
+        return true;
+    }
+    false
+}
+
+fn target_dir(m: Option<&Manifest>, release: bool) -> PathBuf {
+    match m {
+        Some(m) => m.dir.join("target").join(if release { "release" } else { "debug" }),
+        None => std::env::temp_dir().join(format!("tsr-{}", std::process::id())),
+    }
+}
+
+fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::BuildKind, name: &str) -> Result<PathBuf, String> {
+    let start = std::time::Instant::now();
+    let work = target_dir(m, f.release);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let exe = work.join(name);
+    let backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
+    let (link_libs, link_search) = m.map(|m| (m.native_link.clone(), m.native_search.clone())).unwrap_or_default();
+    if backend == "fast" {
+        // 高速バックエンド（Cranelift）：デバッグビルドの既定
+        match crate::fast::build(tcx, kind, &exe, &work, &link_libs, &link_search, f.static_link) {
+            Ok(()) => {
+                if f.timings {
+                    info(&format!("codegen+link (cranelift): {:?}", start.elapsed()));
+                }
+                return Ok(exe);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let ll = tsr_compiler::emit_llvm(tcx, kind).map_err(|errs| {
+        render_diags(&tcx.sm, tcx.diags.take(), false);
+        errs.join("\n")
+    })?;
+    let lo = crate::build::LinkOpts { release: f.release, static_link: f.static_link, link_libs, link_search, emit_ll: f.emit_ll.clone() };
+    crate::build::compile(&ll, &exe, &work.join("llvm"), &lo)?;
+    if f.timings {
+        info(&format!("codegen+link (llvm): {:?}", start.elapsed()));
+    }
+    Ok(exe)
+}
+
+fn exit_of(st: std::process::ExitStatus) -> ExitCode {
+    match st.code() {
+        Some(c) => ExitCode::from(c as u8),
+        None => ExitCode::from(134),
+    }
 }
 
 pub fn run_cli(args: Vec<String>) -> ExitCode {
     let Some(cmd) = args.first().cloned() else {
-        eprintln!("usage: tsr <new|init|build|run|check|test|fmt|lint|doc|audit|explain|lsp> ...");
+        eprintln!("{}", USAGE);
         return ExitCode::from(2);
     };
     let rest: Vec<String> = args[1..].to_vec();
+    let f = parse_flags(&rest);
     match cmd.as_str() {
+        "new" | "init" => cmd_new(&cmd, &f),
         "check" => {
-            let json = rest.iter().any(|a| a == "--json");
-            let files: Vec<PathBuf> = rest.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
-            let tcx = frontend(&files, Options::default());
-            let (e, _) = render_diags(&tcx.sm, tcx.diags.take(), json);
+            let (tcx, _) = match analyze(&f.files, f.release, false, f.accept_signer) {
+                Ok(x) => x,
+                Err(e) => return fail(&e),
+            };
+            if f.emit_mir {
+                for (d, b) in &tcx.mir {
+                    if tcx.is_user_def(*d) {
+                        println!("fn {}:\n{}", tcx.def_path(*d), b.dump());
+                    }
+                }
+            }
+            for w in tsr_compiler::lint::lints(&tcx) {
+                tcx.diags.emit(w);
+            }
+            if report_and_abort(&tcx, f.json) {
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        "build" | "run" => {
+            let started = std::time::Instant::now();
+            let (tcx, m) = match analyze(&f.files, f.release, false, f.accept_signer) {
+                Ok(x) => x,
+                Err(e) => return fail(&e),
+            };
+            if f.timings {
+                info(&format!("frontend+borrowck: {:?}", started.elapsed()));
+            }
+            if report_and_abort(&tcx, false) {
+                return ExitCode::from(1);
+            }
+            if f.interp {
+                let Some(main) = tsr_compiler::find_main(&tcx) else { return fail(&t("driver-no-main", &[])) };
+                let inst = tsr_compiler::mono::Instance::item(main, tsr_compiler::ty::empty_substs());
+                let (code, msg) = std::thread::Builder::new()
+                    .stack_size(1 << 30)
+                    .spawn_scoped_compat(&tcx, inst)
+                    .unwrap_or((1, Some("interpreter failed to start".into())));
+                if let Some(m) = msg {
+                    eprintln!("{}", m);
+                }
+                return ExitCode::from(code as u8);
+            }
+            let name = m.as_ref().map(|m| m.name.clone()).or_else(|| f.files.first().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned())).unwrap_or("main".into());
+            let exe = match build_exe(&tcx, m.as_ref(), &f, tsr_compiler::BuildKind::Bin, &name) {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            if f.timings {
+                info(&format!("total: {:?}", started.elapsed()));
+            }
+            if cmd == "build" {
+                if m.is_none() {
+                    let dest = PathBuf::from(&name);
+                    let _ = std::fs::copy(&exe, &dest);
+                    let _ = std::fs::remove_file(&exe);
+                    info(&t("driver-built", &[("path", dest.display().to_string())]));
+                } else {
+                    info(&t("driver-built", &[("path", exe.display().to_string())]));
+                }
+                return ExitCode::SUCCESS;
+            }
+            let st = std::process::Command::new(&exe).args(&f.prog_args).status();
+            if m.is_none() {
+                let _ = std::fs::remove_file(&exe);
+            }
+            match st {
+                Ok(s) => exit_of(s),
+                Err(e) => fail(&e.to_string()),
+            }
+        }
+        "test" | "bench" => cmd_test(&cmd, &f),
+        "fmt" => crate::fmt_cmd::run(&f),
+        "lint" => {
+            let (tcx, _) = match analyze(&f.files, false, false, f.accept_signer) {
+                Ok(x) => x,
+                Err(e) => return fail(&e),
+            };
+            for w in tsr_compiler::lint::lints(&tcx) {
+                tcx.diags.emit(w);
+            }
+            let (e, w) = render_diags(&tcx.sm, tcx.diags.take(), f.json);
+            info(&t("driver-lint-summary", &[("errors", e.to_string()), ("warnings", w.to_string())]));
             if e > 0 {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
             }
         }
-        "run" | "build" => {
-            let release = rest.iter().any(|a| a == "--release");
-            let interp = rest.iter().any(|a| a == "--interp");
-            let emit_ll = rest.iter().position(|a| a == "--emit-llvm").and_then(|i| rest.get(i + 1)).map(PathBuf::from);
-            let files: Vec<PathBuf> = rest.iter().filter(|a| a.ends_with(".tsr")).map(PathBuf::from).collect();
-            let prog_args: Vec<String> = match rest.iter().position(|a| a == "--") {
-                Some(i) => rest[i + 1..].to_vec(),
-                None => vec![],
-            };
-            let opts = Options { overflow_checks: true, release, ..Default::default() };
-            let tcx = frontend(&files, opts);
-            let (e, _) = render_diags(&tcx.sm, tcx.diags.take(), false);
-            if e > 0 {
-                eprintln!("{}", t("diag-aborting", &[("count", e.to_string())]));
-                return ExitCode::from(1);
-            }
-            if interp {
-                let Some(m) = tsr_compiler::find_main(&tcx) else { return ExitCode::from(1) };
-                let (code, msg) = tsr_compiler::interp::run_program(&tcx, &tsr_compiler::mono::Instance::item(m, tsr_compiler::ty::empty_substs()));
-                if let Some(m) = msg {
-                    eprintln!("{}", m);
+        "audit" => crate::tools::audit(&f),
+        "doc" => crate::tools::doc(&f),
+        "bindgen" => crate::tools::bindgen(&f),
+        "explain" => {
+            let Some(code) = f.positional.first() else { return fail("usage: tsr explain <E0000>") };
+            match tsr_diag::catalog::explain(current_lang(), &code.to_uppercase()) {
+                Some(s) => {
+                    println!("{}", s);
+                    ExitCode::SUCCESS
                 }
-                return ExitCode::from(code as u8);
-            }
-            let ll = match tsr_compiler::emit_llvm(&tcx, tsr_compiler::BuildKind::Bin) {
-                Ok(ll) => ll,
-                Err(errs) => {
-                    render_diags(&tcx.sm, tcx.diags.take(), false);
-                    for e in errs {
-                        eprintln!("error: {}", e);
-                    }
-                    return ExitCode::from(1);
-                }
-            };
-            let stem = files.first().and_then(|f| f.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or("main".into());
-            let work = std::env::temp_dir().join(format!("tsr-build-{}-{}", stem, std::process::id()));
-            let exe = PathBuf::from(if cmd == "build" { stem.clone() } else { work.join(&stem).to_string_lossy().into_owned() });
-            let lo = crate::build::LinkOpts { release, static_link: false, link_libs: vec![], link_search: vec![], emit_ll };
-            if let Err(e) = crate::build::compile(&ll, &exe, &work, &lo) {
-                eprintln!("error: {}", e);
-                return ExitCode::from(1);
-            }
-            if cmd == "build" {
-                let _ = std::fs::remove_dir_all(&work);
-                return ExitCode::SUCCESS;
-            }
-            let st = std::process::Command::new(&exe).args(&prog_args).status();
-            let _ = std::fs::remove_dir_all(&work);
-            match st {
-                Ok(s) => match s.code() {
-                    Some(c) => ExitCode::from(c as u8),
-                    None => ExitCode::from(134),
-                },
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    ExitCode::from(1)
-                }
+                None => fail(&t("driver-no-explain", &[("code", code.clone())])),
             }
         }
+        "demangle" => {
+            for s in &f.positional {
+                println!("{}", crate::tools::demangle(s));
+            }
+            ExitCode::SUCCESS
+        }
+        "lsp" => crate::lsp::run(),
+        "login" => match registry::login() {
+            Ok(pk) => {
+                println!("{}", t("driver-login", &[("key", pk)]));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        },
+        "publish" => cmd_publish(&f),
+        "yank" => {
+            let (Some(n), Some(v)) = (f.positional.first(), f.positional.get(1)) else { return fail("usage: tsr yank <name> <version>") };
+            match registry::yank(n, v) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            }
+        }
+        "add" => cmd_add(&f),
+        "update" => match analyze(&[], false, false, f.accept_signer) {
+            Ok(_) => {
+                info(&t("driver-updated", &[]));
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        },
+        "version" | "--version" | "-V" => {
+            println!("tsr {} (Tsurugi language, edition 2031, spec v0.1)", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "help" | "--help" | "-h" => {
+            println!("{}", USAGE);
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("unknown command: {}", cmd);
+            eprintln!("unknown command: {}\n{}", cmd, USAGE);
             ExitCode::from(2)
         }
     }
+}
+
+trait SpawnCompat {
+    fn spawn_scoped_compat(self, tcx: &Tcx, inst: tsr_compiler::mono::Instance) -> Option<(i32, Option<String>)>;
+}
+impl SpawnCompat for std::thread::Builder {
+    fn spawn_scoped_compat(self, tcx: &Tcx, inst: tsr_compiler::mono::Instance) -> Option<(i32, Option<String>)> {
+        // Tcx は Send ではないため、現在のスレッドで実行する（スタックは環境変数で調整）
+        let _ = self;
+        Some(tsr_compiler::interp::run_program(tcx, &inst))
+    }
+}
+
+pub const USAGE: &str = "usage: tsr <command> [options]
+
+commands:
+  new <name> [--lib]   create a new project
+  init                 create a project in the current directory
+  build [--release]    build (debug: Cranelift backend, --release: LLVM -O2)
+  run [--release] [--interp] [-- args]
+                       build and run (--interp: run in the MIR interpreter with UB checks)
+  check [--json]       type and borrow check only
+  test [filter]        run @test functions (each in its own process)
+  bench                run @bench functions in release mode
+  fmt [--check]        format sources in the official style
+  lint                 static analysis warnings
+  doc                  generate documentation into target/doc
+  audit                list unsafe code and verify dependency signatures
+  bindgen <header.h>   generate extern declarations from a C header
+  add <pkg>[@ver] [--path=dir]   add a dependency
+  update [--accept-signer]       re-resolve dependencies and refresh Tsurugi.lock
+  login | publish | yank <pkg> <ver>   package registry
+  explain <code>       explain an error code (e.g. tsr explain E3002)
+  lsp                  start the language server (stdio)
+
+options: --backend=llvm|fast  --emit-llvm <file>  --emit-mir  --static  --timings
+environment: TSR_LANG=ja|en  TSR_BACKTRACE=1  TSR_REGISTRY=<dir>";
+
+pub fn fail(msg: &str) -> ExitCode {
+    eprintln!("error: {}", msg);
+    ExitCode::from(1)
+}
+
+fn cmd_new(cmd: &str, f: &Flags) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap();
+    let (dir, name) = if cmd == "new" {
+        let Some(n) = f.positional.first() else { return fail("usage: tsr new <name> [--lib]") };
+        (cwd.join(n), n.clone())
+    } else {
+        (cwd.clone(), cwd.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or("app".into()))
+    };
+    if dir.join("Tsurugi.toml").exists() {
+        return fail(&t("driver-already-project", &[("path", dir.display().to_string())]));
+    }
+    let _ = std::fs::create_dir_all(dir.join("src"));
+    let _ = std::fs::create_dir_all(dir.join("tests"));
+    let toml = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2031\"\nlicense = \"MIT\"\nstd = \"full\"\n\n[dependencies]\n\n[profile.release]\noverflow = \"trap\" # trap | wrap\n",
+        name
+    );
+    let _ = std::fs::write(dir.join("Tsurugi.toml"), toml);
+    if f.lib {
+        let _ = std::fs::write(
+            dir.join("src/lib.tsr"),
+            "/// 2つの数を足す\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n@test\nfn adds() {\n    assert_eq(add(2, 3), 5)\n}\n",
+        );
+    } else {
+        let _ = std::fs::write(dir.join("src/main.tsr"), "fn main() {\n    println(\"Hello, Tsurugi!\")\n}\n");
+    }
+    let _ = std::fs::write(dir.join(".gitignore"), "/target\n");
+    info(&t("driver-created", &[("name", name), ("path", dir.display().to_string())]));
+    ExitCode::SUCCESS
+}
+
+fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
+    let bench = cmd == "bench";
+    let release = f.release || bench;
+    let (tcx, m) = match analyze(&f.files, release, true, f.accept_signer) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if report_and_abort(&tcx, false) {
+        return ExitCode::from(1);
+    }
+    let filter = f.positional.first().cloned().unwrap_or_default();
+    let tests: Vec<tsr_compiler::ty::DefId> = tcx
+        .test_fns
+        .iter()
+        .copied()
+        .filter(|d| tcx.is_user_def(*d))
+        .filter(|d| tcx.def(*d).has_attr(if bench { "bench" } else { "test" }))
+        .collect();
+    let mut flags = Flags { release, ..parse_flags(&[]) };
+    flags.backend = f.backend.clone();
+    flags.timings = f.timings;
+    let name = format!("{}-{}", m.as_ref().map(|m| m.name.as_str()).unwrap_or("tests"), if bench { "bench" } else { "test" });
+    let exe = match build_exe(&tcx, m.as_ref(), &flags, tsr_compiler::BuildKind::Test, &name) {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    let all: Vec<tsr_compiler::ty::DefId> = tcx.test_fns.iter().copied().filter(|d| tcx.is_user_def(*d)).collect();
+    println!("{}", t("driver-running-tests", &[("count", tests.len().to_string())]));
+    let mut passed = 0;
+    let mut failed = vec![];
+    let start = std::time::Instant::now();
+    for d in &tests {
+        let tname = tcx.def_path(*d);
+        if !filter.is_empty() && !tname.contains(&filter) {
+            continue;
+        }
+        let idx = all.iter().position(|x| x == d).unwrap();
+        let iters = if bench { 10 } else { 1 };
+        let t0 = std::time::Instant::now();
+        let mut ok = true;
+        let mut output = String::new();
+        for _ in 0..iters {
+            let out = std::process::Command::new(&exe).env("TSR_TEST_INDEX", idx.to_string()).output();
+            match out {
+                Ok(o) => {
+                    if !o.status.success() {
+                        ok = false;
+                        output = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    ok = false;
+                    output = e.to_string();
+                    break;
+                }
+            }
+        }
+        if bench {
+            println!("bench {} ... {:?}/iter", tname, t0.elapsed() / iters);
+        } else if ok {
+            println!("test {} ... ok", tname);
+        } else {
+            println!("test {} ... FAILED", tname);
+        }
+        if ok {
+            passed += 1;
+        } else {
+            failed.push((tname, output));
+        }
+    }
+    for (n, o) in &failed {
+        println!("\n---- {} ----\n{}", n, o.trim_end());
+    }
+    println!(
+        "\n{}",
+        t(
+            "driver-test-result",
+            &[
+                ("result", if failed.is_empty() { "ok".into() } else { "FAILED".into() }),
+                ("passed", passed.to_string()),
+                ("failed", failed.len().to_string()),
+                ("time", format!("{:.2?}", start.elapsed())),
+            ]
+        )
+    );
+    if m.is_none() {
+        let _ = std::fs::remove_file(&exe);
+    }
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(101)
+    }
+}
+
+fn cmd_publish(f: &Flags) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap();
+    let Some(dir) = manifest::find_manifest(&cwd) else { return fail(&t("driver-no-manifest", &[])) };
+    let m = match manifest::load_manifest(&dir) {
+        Ok(m) => m,
+        Err(e) => return fail(&e),
+    };
+    if m.license.is_none() {
+        return fail("`license` is required in [package] to publish");
+    }
+    // ビルドできないものは公開しない
+    let (tcx, _) = match analyze(&[], false, false, f.accept_signer) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if report_and_abort(&tcx, false) {
+        return ExitCode::from(1);
+    }
+    match registry::publish(&dir, &m.name, &m.version) {
+        Ok(sha) => {
+            info(&t("driver-published", &[("name", m.name), ("version", m.version), ("sha", sha)]));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+fn cmd_add(f: &Flags) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap();
+    let Some(dir) = manifest::find_manifest(&cwd) else { return fail(&t("driver-no-manifest", &[])) };
+    let Some(spec) = f.positional.first() else { return fail("usage: tsr add <pkg>[@version] [--path=<dir>]") };
+    let path = f.positional.iter().find_map(|a| a.strip_prefix("--path=").map(|s| s.to_string()));
+    let (name, line) = match &path {
+        Some(p) => (spec.clone(), format!("{} = {{ path = \"{}\" }}", spec, p)),
+        None => {
+            let (n, v) = match spec.split_once('@') {
+                Some((n, v)) => (n.to_string(), v.to_string()),
+                None => {
+                    let idx = registry::read_index(spec);
+                    let v = idx.iter().filter(|e| !e.yanked).map(|e| e.version.clone()).last().unwrap_or("*".into());
+                    (spec.clone(), v)
+                }
+            };
+            (n.clone(), format!("{} = \"{}\"", n, v))
+        }
+    };
+    let mp = dir.join("Tsurugi.toml");
+    let mut s = std::fs::read_to_string(&mp).unwrap_or_default();
+    if s.lines().any(|l| l.trim_start().starts_with(&format!("{} ", name)) || l.trim_start().starts_with(&format!("{}=", name))) {
+        return fail(&format!("dependency `{}` already exists", name));
+    }
+    match s.find("[dependencies]") {
+        Some(i) => {
+            let end = i + "[dependencies]".len();
+            s.insert_str(end, &format!("\n{}", line));
+        }
+        None => s.push_str(&format!("\n[dependencies]\n{}\n", line)),
+    }
+    if let Err(e) = std::fs::write(&mp, s) {
+        return fail(&e.to_string());
+    }
+    info(&t("driver-added", &[("dep", line)]));
+    ExitCode::SUCCESS
 }

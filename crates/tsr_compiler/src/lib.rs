@@ -8,6 +8,8 @@ pub mod layout;
 pub mod lower;
 pub mod mono;
 pub mod codegen_llvm;
+pub mod codegen_clif;
+pub mod lint;
 pub mod mir;
 pub mod mir_build;
 pub mod borrowck;

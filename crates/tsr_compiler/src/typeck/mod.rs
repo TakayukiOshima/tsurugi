@@ -22,7 +22,8 @@ pub enum Adjust {
     Borrow(Mutbl),
     /// &[N]T → &[]T
     Unsize,
-    ReifyFnPtr,
+    /// 関数定義から関数ポインタへ（変換先の型）
+    ReifyFnPtr(Ty),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +141,7 @@ pub fn apply_adjust_ty(t: &Ty, a: &Adjust) -> Ty {
             },
             _ => t.clone(),
         },
-        Adjust::ReifyFnPtr => t.clone(),
+        Adjust::ReifyFnPtr(t2) => t2.clone(),
     }
 }
 
@@ -494,7 +495,7 @@ impl<'a> FnCtxt<'a> {
                 if let Some((inputs, output)) = self.fn_def_sig(*d, substs) {
                     let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: sig.abi_c })));
                     if self.demand_eq(self.span(e), &t, &fp) {
-                        self.add_adjust(e, Adjust::ReifyFnPtr);
+                        self.add_adjust(e, Adjust::ReifyFnPtr(fp.clone()));
                     }
                 }
             }
@@ -1250,7 +1251,33 @@ impl<'a> FnCtxt<'a> {
                 break;
             }
         }
+        // 配列はスライスとしても扱う（[N]T → []T）
+        if let Some((last, adj)) = out.last().cloned() {
+            if let TyKind::Array(e, _) = last.kind() {
+                let mut a = adj.clone();
+                a.push(Adjust::Borrow(Mutbl::Not));
+                a.push(Adjust::Unsize);
+                a.push(Adjust::Deref(None));
+                out.push((Ty::new(TyKind::Slice(e.clone())), a));
+            }
+        }
         out
+    }
+
+    /// 数値・bool・char への参照は算術演算で自動的に参照を外す
+    fn auto_deref_prim(&mut self, e: ExprId, t: &Ty) -> Ty {
+        let mut cur = self.shallow(t);
+        for _ in 0..4 {
+            let TyKind::Ref(_, _, inner) = cur.kind() else { break };
+            let inner = self.shallow(inner);
+            if inner.is_numeric() || matches!(inner.kind(), TyKind::Bool | TyKind::Char) {
+                self.add_adjust(e, Adjust::Deref(None));
+                cur = inner;
+            } else {
+                break;
+            }
+        }
+        cur
     }
 
     /// メソッドを探す：(メソッド, 代入, 受け手の調整)
@@ -1278,6 +1305,14 @@ impl<'a> FnCtxt<'a> {
             if let Some((m, parent_substs)) = self.probe_step(s, name, &|_| true) {
                 let sk = self.tcx.fn_sig(m).self_kind;
                 let mut adj = adj.clone();
+                // 配列をスライスとして可変借用するメソッド
+                if sk == Some(SelfKind::RefMut) && adj.iter().any(|a| matches!(a, Adjust::Unsize)) {
+                    for a in adj.iter_mut() {
+                        if let Adjust::Borrow(m) = a {
+                            *m = Mutbl::Mut;
+                        }
+                    }
+                }
                 match sk {
                     Some(SelfKind::Value) => {}
                     Some(SelfKind::Ref) => adj.push(Adjust::Borrow(Mutbl::Not)),
@@ -1595,7 +1630,8 @@ impl<'a> FnCtxt<'a> {
                     self.check_neg_type(e, &t);
                     return t;
                 }
-                let t = self.check_expr_with(x, expect.clone());
+                let t0 = self.check_expr_with(x, expect.clone());
+                let t = self.auto_deref_prim(x, &t0);
                 self.check_neg_type(e, &t);
                 t
             }
@@ -1772,7 +1808,8 @@ impl<'a> FnCtxt<'a> {
                 lt
             }
             _ => {
-                let lt = self.check_expr_with(a, expect.clone());
+                let lt0 = self.check_expr_with(a, expect.clone());
+                let lt = self.auto_deref_prim(a, &lt0);
                 let ls = self.shallow(&lt);
                 if matches!(ls.kind(), TyKind::Adt(..) | TyKind::Param(..)) {
                     let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
@@ -1800,7 +1837,8 @@ impl<'a> FnCtxt<'a> {
                         }
                     };
                 }
-                let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
+                let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
+                let rt = self.auto_deref_prim(b, &rt0);
                 self.demand_eq(self.span(b), &lt, &rt);
                 self.check_builtin_arith(e, op, &lt, span);
                 lt
@@ -2620,6 +2658,7 @@ impl<'a> FnCtxt<'a> {
                 .into_iter()
                 .map(|a| match a {
                     Adjust::Deref(Some((d, s))) => Adjust::Deref(Some((d, fix_substs(self, &s)))),
+                    Adjust::ReifyFnPtr(t) => Adjust::ReifyFnPtr(self.final_ty(&t, Span::DUMMY)),
                     x => x,
                 })
                 .collect();

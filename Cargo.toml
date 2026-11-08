@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tsr_diag", "crates/tsr_syntax", "crates/tsr_compiler", "crates/tsr_driver"]
+members = ["crates/tsr_diag", "crates/tsr_syntax", "crates/tsr_compiler", "crates/tsr_driver", "crates/tsr_fmt"]
 
 [workspace.package]
 version = "0.1.0"

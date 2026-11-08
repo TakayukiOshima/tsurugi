@@ -435,7 +435,16 @@ impl<'a> Interp<'a> {
                             AssertMsg::DivZero => "attempt to divide by zero".into(),
                             AssertMsg::RemZero => "attempt to calculate the remainder with a divisor of zero".into(),
                         };
-                        return self.do_panic(m, t.span);
+                        let loc = match body.caller_loc {
+                            Some(l) => {
+                                let a = frame.locals[l as usize].unwrap();
+                                let b = self.read(Ptr { alloc: Some(a), off: 0 }, 16, t.span)?;
+                                let n = u64::from_le_bytes(b.data[8..16].try_into().unwrap());
+                                String::from_utf8_lossy(&self.read(b.ptr(0), n, t.span)?.data).into_owned()
+                            }
+                            None => self.loc_str(t.span),
+                        };
+                        return self.do_panic(m, loc, t.span);
                     }
                     bb = *target;
                 }
@@ -450,12 +459,11 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn do_panic(&mut self, msg: String, span: Span) -> R<Bytes> {
+    fn do_panic(&mut self, msg: String, loc: String, span: Span) -> R<Bytes> {
         if self.mode == Mode::Comptime {
-            return Err(Halt::Panic(msg));
+            return Err(Halt::Panic(format!("{} (at {})", msg, loc)));
         }
         // 実行モード：std のパニック処理を呼ぶ（フックを含む）
-        let loc = self.loc_str(span);
         let p = self.tcx.lang_item("panic_impl");
         let ma = self.static_str(msg.as_bytes())?;
         let la = self.static_str(loc.as_bytes())?;

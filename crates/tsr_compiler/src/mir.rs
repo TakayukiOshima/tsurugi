@@ -263,6 +263,8 @@ pub struct Body {
     pub kind: BodyKind,
     /// 借用検査済みか（drop の展開後）
     pub elaborated: bool,
+    /// @track_caller：呼出し元の位置を受け取る隠れ引数
+    pub caller_loc: Option<Local>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

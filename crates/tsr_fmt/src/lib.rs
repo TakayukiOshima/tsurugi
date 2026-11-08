@@ -1,0 +1,197 @@
+//! 公式スタイルのフォーマッタ（T-05）。設定項目は行長のみ。
+//!
+//! ロスレスなトークン列（コメント・改行を含む）から出力を組み立て直すため、
+//! コメントは失われない。v0.1 では行の折り返しは行わず、次を正規化する：
+//! 字下げ（4空白）、演算子・カンマ・コロンの前後の空白、連続する空行（最大1行）、
+//! 行末の空白、ファイル末尾の改行。
+
+use tsr_diag::Diags;
+use tsr_syntax::lexer::lex;
+use tsr_syntax::token::{Token, K};
+
+pub struct Config {
+    pub max_width: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { max_width: 100 }
+    }
+}
+
+fn is_operand_end(k: K) -> bool {
+    use K::*;
+    matches!(
+        k,
+        Ident | RawIdent | Int | Float | Str | RawStr | ByteStr | Char | Byte | Lifetime | RParen | RBracket | RBrace | KwTrue
+            | KwFalse | KwSelfValue | KwSelfType | Question | Underscore
+    )
+}
+
+fn is_keyword(k: K) -> bool {
+    use K::*;
+    matches!(
+        k,
+        KwFn | KwLet | KwMut | KwStruct | KwEnum | KwTrait | KwImpl | KwType | KwMatch | KwIf | KwElse | KwWhile | KwFor
+            | KwIn | KwLoop | KwBreak | KwContinue | KwReturn | KwPub | KwUse | KwAs | KwUnsafe | KwAsync | KwComptime
+            | KwExtern | KwConst | KwDyn
+    )
+}
+
+/// ソースを整形する。構文エラーがある場合は None（壊さないため）
+pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
+    let diags = Diags::default();
+    let _ = tsr_syntax::parse_file(src, 0, &diags);
+    if diags.has_errors() {
+        return None;
+    }
+    let toks = lex(src, 0, &diags);
+    let text = |t: &Token| &src[t.span.lo as usize..t.span.hi as usize];
+    // 行ごとにトークンを分ける（改行トークンで区切る）
+    let mut lines: Vec<Vec<Token>> = vec![vec![]];
+    for t in &toks {
+        match t.kind {
+            K::Newline => lines.push(vec![]),
+            K::Whitespace | K::Eof => {}
+            K::BlockComment => {
+                // 複数行のブロックコメントはそのまま1要素として扱う
+                lines.last_mut().unwrap().push(*t);
+            }
+            _ => lines.last_mut().unwrap().push(*t),
+        }
+    }
+    let mut out = String::new();
+    let mut depth: i32 = 0;
+    let mut blank = 0;
+    let mut stack: Vec<(K, bool)> = vec![];
+    let mut prev_line_cont = false;
+    for line in &lines {
+        if line.is_empty() {
+            blank += 1;
+            continue;
+        }
+        if blank > 0 && !out.is_empty() && !out.ends_with("{\n") {
+            out.push('\n');
+        }
+        blank = 0;
+        // 行頭の閉じ括弧は字下げを1段戻す
+        let mut lead_close = 0;
+        for t in line {
+            if matches!(t.kind, K::RBrace | K::RParen | K::RBracket) {
+                lead_close += 1;
+            } else {
+                break;
+            }
+        }
+        let open_at_line: i32 = stack.iter().filter(|(_, nl)| *nl).count() as i32;
+        let _ = depth;
+        let mut indent = (open_at_line - lead_close.min(open_at_line)).max(0);
+        // 行頭の . ? による継続行
+        if matches!(line[0].kind, K::Dot | K::Question) || prev_line_cont {
+            indent += 1;
+        }
+        let mut s = "    ".repeat(indent as usize);
+        let mut prev: Option<K> = None;
+        let mut prev_prev: Option<K> = None;
+        for (i, t) in line.iter().enumerate() {
+            let k = t.kind;
+            let tx = text(t);
+            if let Some(p) = prev {
+                if needs_space(p, k, prev_prev) {
+                    s.push(' ');
+                }
+            }
+            if k == K::BlockComment && tx.contains('\n') {
+                s.push_str(tx);
+            } else {
+                s.push_str(tx);
+            }
+            match k {
+                K::LBrace | K::LParen | K::LBracket => {
+                    // 行末で開いた括弧だけが字下げを増やす
+                    let ends_line = line[i + 1..].iter().all(|x| x.kind.is_trivia());
+                    stack.push((k, ends_line));
+                }
+                K::RBrace | K::RParen | K::RBracket => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            if !k.is_trivia() {
+                prev_prev = prev;
+                prev = Some(k);
+            }
+        }
+        let last = line.iter().rev().find(|t| !t.kind.is_trivia()).map(|t| t.kind);
+        prev_line_cont = matches!(last, Some(k) if (k.is_binop() && k != K::Pipe) || k.is_assign_op() || matches!(k, K::Arrow | K::FatArrow | K::Dot))
+            && !matches!(last, Some(K::LBrace));
+        depth = stack.len() as i32;
+        out.push_str(s.trim_end());
+        out.push('\n');
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        return Some(String::new());
+    }
+    Some(out)
+}
+
+fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
+    use K::*;
+    if p.is_trivia() || k.is_trivia() {
+        return !(k == LineComment && false);
+    }
+    // 単項演算子の後には空白を入れない
+    let unary_prev = matches!(p, Minus | Bang | Star | Amp | AndAnd) && !pp.map(is_operand_end).unwrap_or(false);
+    if unary_prev {
+        return false;
+    }
+    match (p, k) {
+        (_, Comma) | (_, Semi) => false,
+        (Comma, _) | (Semi, _) => !matches!(k, RParen | RBracket),
+        (_, Dot) | (Dot, _) => false,
+        (_, DotDot) | (DotDot, _) | (_, DotDotEq) | (DotDotEq, _) => false,
+        (_, Question) => false,
+        (At, _) => false,
+        (_, Colon) => false,
+        (Colon, _) => true,
+        (LParen, _) | (LBracket, _) => false,
+        (_, RParen) | (_, RBracket) => false,
+        (LBrace, RBrace) => false,
+        (LBrace, _) | (_, RBrace) => true,
+        (_, LParen) => !(is_operand_end(p) || matches!(p, Pipe | KwFn) && false) && !is_operand_end(p) || is_keyword(p) && !matches!(p, KwSelfValue | KwSelfType),
+        (_, LBracket) => !is_operand_end(p) && !matches!(p, KwImpl),
+        (_, LBrace) => true,
+        (Arrow, _) | (_, Arrow) | (FatArrow, _) | (_, FatArrow) => true,
+        (a, _) if a.is_assign_op() => true,
+        (_, b) if b.is_assign_op() => true,
+        (a, _) if a.is_binop() => !(a == Pipe && !pp.map(is_operand_end).unwrap_or(false)) || true,
+        (_, b) if b.is_binop() => is_operand_end(p) || matches!(p, KwAs),
+        (Pipe, _) => true,
+        (a, _) if is_keyword(a) => true,
+        (_, b) if is_keyword(b) => true,
+        (Lifetime, _) => true,
+        (_, LineComment) | (_, DocComment) | (_, BlockComment) => true,
+        (Ident, Ident) | (Int, Ident) | (Ident, Int) => true,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idempotent() {
+        let src = "fn  main( ) {\nlet x=1+2   // c\n    if x>2 {println(\"a\")}\n\n\n  let v = [1,2, 3]\n}\n";
+        let a = format_source(src, &Config::default()).unwrap();
+        let b = format_source(&a, &Config::default()).unwrap();
+        assert_eq!(a, b);
+        assert!(a.contains("let x = 1 + 2 // c"));
+        assert!(a.contains("    if x > 2 { println(\"a\") }"));
+    }
+}

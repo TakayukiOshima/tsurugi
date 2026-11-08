@@ -1,0 +1,1617 @@
+//! 高速バックエンド（Cranelift、詳細設計書 10.4）。デバッグビルドの既定。
+//! MIR のブロックをそのまま Cranelift のブロックに対応させ、最適化は行わない。
+//! データレイアウトと呼出規約は LLVM バックエンドと共有する（差分テストの前提）。
+
+use crate::ctx::*;
+use crate::interp::ConstAlloc;
+use crate::layout::{Layout, LayoutCx, Prim, Variants};
+use crate::mir::*;
+use crate::mir_build::mask;
+use crate::mono::{mono_ty, InstKind, Instance};
+use crate::ty::*;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
+use cranelift_codegen::ir::{self, types, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, TrapCode, Type, Value};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use tsr_syntax::ast::BinOp;
+
+fn clif_ty(p: Prim) -> Type {
+    match p {
+        Prim::I8 => types::I8,
+        Prim::I16 => types::I16,
+        Prim::I32 => types::I32,
+        Prim::I64 | Prim::Ptr => types::I64,
+        Prim::I128 => types::I128,
+        Prim::F32 => types::F32,
+        Prim::F64 => types::F64,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum V {
+    Scalar(Prim, Value),
+    Mem(Value),
+    Zst,
+}
+
+#[derive(Clone)]
+struct PRef {
+    ptr: Value,
+    meta: Option<Value>,
+    ty: Ty,
+    variant: Option<u32>,
+}
+
+pub struct ClifGen<'a> {
+    tcx: &'a Tcx,
+    lcx: LayoutCx,
+    module: ObjectModule,
+    funcs: HashMap<String, FuncId>,
+    datas: HashMap<Vec<u8>, DataId>,
+    const_datas: HashMap<*const ConstAlloc, DataId>,
+    ndata: u32,
+    defined: HashSet<String>,
+    glue_needed: Vec<Ty>,
+    glue_done: HashSet<Ty>,
+    pub errors: Vec<String>,
+    fctx: FunctionBuilderContext,
+}
+
+impl<'a> ClifGen<'a> {
+    pub fn new(tcx: &'a Tcx) -> Result<Self, String> {
+        let mut flags = settings::builder();
+        flags.set("opt_level", "none").map_err(|e| e.to_string())?;
+        flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+        flags.set("enable_llvm_abi_extensions", "true").map_err(|e| e.to_string())?;
+        let isa = cranelift_native::builder()
+            .map_err(|e| e.to_string())?
+            .finish(settings::Flags::new(flags))
+            .map_err(|e| e.to_string())?;
+        let ob = ObjectBuilder::new(isa, "tsurugi", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
+        Ok(ClifGen {
+            tcx,
+            lcx: LayoutCx::default(),
+            module: ObjectModule::new(ob),
+            funcs: HashMap::new(),
+            datas: HashMap::new(),
+            const_datas: HashMap::new(),
+            ndata: 0,
+            defined: HashSet::new(),
+            glue_needed: vec![],
+            glue_done: HashSet::new(),
+            errors: vec![],
+            fctx: FunctionBuilderContext::new(),
+        })
+    }
+
+    fn layout(&self, t: &Ty) -> Rc<Layout> {
+        self.lcx.of(self.tcx, t)
+    }
+
+    fn sym(&self, inst: &Instance) -> String {
+        if let InstKind::Item(d) = &inst.kind {
+            let def = self.tcx.def(*d);
+            if let Some(s) = self.tcx.fn_sigs.get(d) {
+                if s.abi_c && (!s.has_body || def.has_attr("export")) {
+                    return def.name.clone();
+                }
+            }
+        }
+        self.tcx.instance_name(inst)
+    }
+
+    fn is_extern_c(&self, inst: &Instance) -> bool {
+        if let InstKind::Item(d) = &inst.kind {
+            if let Some(s) = self.tcx.fn_sigs.get(d) {
+                return s.abi_c && !s.has_body;
+            }
+        }
+        false
+    }
+
+    /// 引数・戻り値の型から関数のシグネチャを作る（LLVM バックエンドと同じ規約）
+    fn make_sig(&self, inputs: &[Ty], output: &Ty, c_abi: bool) -> (Signature, bool) {
+        let mut sig = self.module.make_signature();
+        let ol = self.layout(output);
+        let sret = !output.is_never() && !ol.is_zst() && ol.scalar.is_none();
+        if sret {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        for t in inputs {
+            let l = self.layout(t);
+            if l.is_zst() || t.is_never() {
+                continue;
+            }
+            match l.scalar {
+                Some(p) => {
+                    let mut a = AbiParam::new(clif_ty(p));
+                    if c_abi && matches!(p, Prim::I8 | Prim::I16) {
+                        let signed = matches!(t.kind(), TyKind::Int(i) if i.signed());
+                        a = if signed { a.sext() } else { a.uext() };
+                    }
+                    sig.params.push(a)
+                }
+                None => sig.params.push(AbiParam::new(types::I64)),
+            }
+        }
+        if !sret && !output.is_never() && !ol.is_zst() {
+            let p = ol.scalar.unwrap();
+            let mut a = AbiParam::new(clif_ty(p));
+            if c_abi && matches!(p, Prim::I8 | Prim::I16) {
+                a = a.uext();
+            }
+            sig.returns.push(a);
+        }
+        (sig, sret)
+    }
+
+    fn inst_sig(&self, inst: &Instance) -> (Signature, bool) {
+        if let Some(body) = self.tcx.instance_mir(inst) {
+            let tys: Vec<Ty> = body.locals.iter().take(body.arg_count + 1).map(|l| mono_ty(self.tcx, &l.ty, &inst.substs)).collect();
+            return self.make_sig(&tys[1..], &tys[0], false);
+        }
+        if let InstKind::Item(d) = &inst.kind {
+            if let Some(s) = self.tcx.fn_sigs.get(d) {
+                let ins: Vec<Ty> = s.inputs.iter().map(|t| mono_ty(self.tcx, t, &inst.substs)).collect();
+                return self.make_sig(&ins, &mono_ty(self.tcx, &s.output, &inst.substs), s.abi_c);
+            }
+        }
+        (self.module.make_signature(), false)
+    }
+
+    fn func_id(&mut self, name: &str, sig: &Signature, linkage: Linkage) -> FuncId {
+        if let Some(id) = self.funcs.get(name) {
+            return *id;
+        }
+        let id = self.module.declare_function(name, linkage, sig).unwrap_or_else(|e| panic!("declare {}: {}", name, e));
+        self.funcs.insert(name.to_string(), id);
+        id
+    }
+
+    fn inst_func(&mut self, inst: &Instance) -> FuncId {
+        let name = self.sym(inst);
+        let (sig, _) = self.inst_sig(inst);
+        let linkage = if self.is_extern_c(inst) {
+            Linkage::Import
+        } else if matches!(&inst.kind, InstKind::Item(d) if self.tcx.def(*d).has_attr("export")) {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
+        self.func_id(&name, &sig, linkage)
+    }
+
+    fn glue_func(&mut self, t: &Ty) -> FuncId {
+        let inst = Instance { kind: InstKind::DropGlue(t.clone()), substs: empty_substs() };
+        let name = self.tcx.instance_name(&inst);
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        if !self.glue_done.contains(t) {
+            self.glue_done.insert(t.clone());
+            self.glue_needed.push(t.clone());
+        }
+        self.func_id(&name, &sig, Linkage::Local)
+    }
+
+    fn rt_func(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncId {
+        let mut sig = self.module.make_signature();
+        for p in params {
+            sig.params.push(AbiParam::new(*p));
+        }
+        if let Some(r) = ret {
+            sig.returns.push(AbiParam::new(r));
+        }
+        self.func_id(name, &sig, Linkage::Import)
+    }
+
+    fn data_bytes(&mut self, b: &[u8]) -> DataId {
+        if let Some(d) = self.datas.get(b) {
+            return *d;
+        }
+        let name = format!(".tsr.str.{}", self.ndata);
+        self.ndata += 1;
+        let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
+        let mut desc = DataDescription::new();
+        desc.define(b.to_vec().into_boxed_slice());
+        self.module.define_data(id, &desc).unwrap();
+        self.datas.insert(b.to_vec(), id);
+        id
+    }
+
+    fn const_data(&mut self, a: &Rc<ConstAlloc>) -> DataId {
+        let key = Rc::as_ptr(a);
+        if let Some(d) = self.const_datas.get(&key) {
+            return *d;
+        }
+        let name = format!(".tsr.const.{}", self.ndata);
+        self.ndata += 1;
+        let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
+        self.const_datas.insert(key, id);
+        let mut desc = DataDescription::new();
+        let mut bytes = a.bytes.clone();
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        desc.define(bytes.into_boxed_slice());
+        desc.set_align(a.align.max(1));
+        for (off, target, toff) in &a.relocs {
+            let tid = self.const_data(target);
+            let gv = self.module.declare_data_in_data(tid, &mut desc);
+            desc.write_data_addr(*off as u32, gv, *toff as i64);
+        }
+        self.module.define_data(id, &desc).unwrap();
+        id
+    }
+
+    pub fn gen_instance(&mut self, inst: &Instance) {
+        let name = self.sym(inst);
+        if self.is_extern_c(inst) || !self.defined.insert(name.clone()) {
+            return;
+        }
+        let Some(body) = self.tcx.instance_mir(inst) else { return };
+        let fid = self.inst_func(inst);
+        let (sig, sret) = self.inst_sig(inst);
+        let mut func = ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.as_u32()), sig);
+        let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
+        {
+            let b = FunctionBuilder::new(&mut func, &mut fctx);
+            let mut fx = FnCx { g: self, b, inst: inst.clone(), body: body.clone(), locals: vec![], local_tys: vec![], blocks: vec![], sret: None, frefs: HashMap::new() };
+            fx.gen(sret);
+            let cfg = fx.g.module.target_config();
+            fx.b.seal_all_blocks();
+            fx.b.finalize(cfg);
+        }
+        self.fctx = fctx;
+        let mut ctx = Context::for_function(func);
+        if let Err(e) = self.module.define_function(fid, &mut ctx) {
+            self.errors.push(format!("cranelift: failed to compile `{}`: {:?}", name, e));
+        }
+    }
+
+    fn gen_glue(&mut self, t: &Ty) {
+        let fid = self.glue_func(t);
+        let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        let mut func = ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.as_u32()), sig);
+        let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let p = b.block_params(entry)[0];
+            let mut calls: Vec<(FuncId, Value)> = vec![];
+            let mut drop_fields = |g: &mut Self, b: &mut FunctionBuilder, offs: &[(u64, Ty)]| {
+                for (off, ft) in offs {
+                    if g.tcx.may_need_drop(ft) {
+                        let f = g.glue_func(ft);
+                        let fr = g.module.declare_func_in_func(f, b.func);
+                        let fp = b.ins().iadd_imm(p, *off as i64);
+                        b.ins().call(fr, &[fp]);
+                    }
+                }
+            };
+            let _ = &mut calls;
+            match t.kind() {
+                TyKind::Adt(d, s) => {
+                    if self.tcx.drop_impl_of(*d).is_some() {
+                        let dr = self.tcx.lang_item("Drop");
+                        let m = self.tcx.traits[&dr].methods[0].1;
+                        let di = self.tcx.resolve_instance(m, &vec![GenericArg::Ty(t.clone())].into());
+                        let f = self.inst_func(&di);
+                        let fr = self.module.declare_func_in_func(f, b.func);
+                        b.ins().call(fr, &[p]);
+                    }
+                    let a = self.tcx.adt(*d);
+                    let l = self.layout(t);
+                    match &l.variants {
+                        Variants::Single => {
+                            let offs: Vec<(u64, Ty)> = a.variants[0].fields.iter().enumerate().map(|(i, f)| (l.fields[i], mono_ty(self.tcx, &f.ty, s))).collect();
+                            drop_fields(self, &mut b, &offs);
+                        }
+                        Variants::Tagged { tag, tag_offset, variants } => {
+                            let tv = b.ins().load(clif_ty(*tag), MemFlagsData::new(), p, *tag_offset as i32);
+                            let done = b.create_block();
+                            let mut sw = Switch::new();
+                            let mut vblocks = vec![];
+                            for (vi, offs) in variants.iter().enumerate() {
+                                let fo: Vec<(u64, Ty)> = a.variants[vi].fields.iter().enumerate().map(|(i, f)| (offs[i], mono_ty(self.tcx, &f.ty, s))).collect();
+                                if fo.iter().any(|(_, t)| self.tcx.may_need_drop(t)) {
+                                    let vb = b.create_block();
+                                    sw.set_entry(vi as u128, vb);
+                                    vblocks.push((vb, fo));
+                                }
+                            }
+                            sw.emit(&mut b, tv, done);
+                            for (vb, fo) in vblocks {
+                                b.switch_to_block(vb);
+                                drop_fields(self, &mut b, &fo);
+                                b.ins().jump(done, &[]);
+                            }
+                            b.switch_to_block(done);
+                        }
+                        Variants::NullPtr { .. } => {}
+                    }
+                }
+                TyKind::Tuple(v) => {
+                    let l = self.layout(t);
+                    let offs: Vec<(u64, Ty)> = v.iter().enumerate().map(|(i, ft)| (l.fields[i], ft.clone())).collect();
+                    drop_fields(self, &mut b, &offs);
+                }
+                TyKind::Array(e, Const::Val(n)) => {
+                    let st = self.layout(t).stride;
+                    let offs: Vec<(u64, Ty)> = (0..*n).map(|i| (i * st, e.clone())).collect();
+                    drop_fields(self, &mut b, &offs);
+                }
+                _ => {}
+            }
+            b.ins().return_(&[]);
+            b.seal_all_blocks();
+            let cfg = self.module.target_config();
+            b.finalize(cfg);
+        }
+        self.fctx = fctx;
+        let mut ctx = Context::for_function(func);
+        if let Err(e) = self.module.define_function(fid, &mut ctx) {
+            self.errors.push(format!("cranelift: drop glue: {:?}", e));
+        }
+    }
+
+    /// tsr_main とパニック処理の入口
+    fn gen_entry(&mut self, main: Option<&Instance>, report: Option<&Instance>, tests: &[Instance]) {
+        let mut sig = self.module.make_signature();
+        sig.returns.push(AbiParam::new(types::I32));
+        let fid = self.func_id("tsr_main", &sig, Linkage::Export);
+        let mut func = ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.as_u32()), sig);
+        let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
+        {
+            let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            match main {
+                Some(mi) => {
+                    let f = self.inst_func(mi);
+                    let fr = self.module.declare_func_in_func(f, b.func);
+                    let body = self.tcx.instance_mir(mi).unwrap();
+                    let rt = mono_ty(self.tcx, body.return_ty(), &mi.substs);
+                    let l = self.layout(&rt);
+                    if let (Some(rep), false) = (report, l.is_zst()) {
+                        let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, l.size.max(1) as u32, 4));
+                        let addr = b.ins().stack_addr(types::I64, ss, 0);
+                        match l.scalar {
+                            Some(p) => {
+                                let c = b.ins().call(fr, &[]);
+                                let v = b.inst_results(c)[0];
+                                b.ins().store(MemFlagsData::new(), v, addr, 0);
+                                let _ = p;
+                            }
+                            None => {
+                                b.ins().call(fr, &[addr]);
+                            }
+                        }
+                        let err_idx = self.tcx.variant_index_by_name(self.tcx.lang_item("Result"), "Err");
+                        let ok_b = b.create_block();
+                        let err_b = b.create_block();
+                        if let Variants::Tagged { tag, tag_offset, variants } = &l.variants {
+                            let tv = b.ins().load(clif_ty(*tag), MemFlagsData::new(), addr, *tag_offset as i32);
+                            let is_err = b.ins().icmp_imm(IntCC::Equal, tv, err_idx as i64);
+                            b.ins().brif(is_err, err_b, &[], ok_b, &[]);
+                            b.switch_to_block(err_b);
+                            let off = variants[err_idx as usize].first().copied().unwrap_or(0);
+                            let ep = b.ins().iadd_imm(addr, off as i64);
+                            let rf = self.inst_func(rep);
+                            let rr = self.module.declare_func_in_func(rf, b.func);
+                            let c = b.ins().call(rr, &[ep]);
+                            let code = b.inst_results(c)[0];
+                            b.ins().return_(&[code]);
+                        } else {
+                            b.ins().jump(ok_b, &[]);
+                            b.switch_to_block(err_b);
+                            b.ins().trap(TrapCode::unwrap_user(1));
+                        }
+                        b.switch_to_block(ok_b);
+                        let z = b.ins().iconst(types::I32, 0);
+                        b.ins().return_(&[z]);
+                    } else {
+                        b.ins().call(fr, &[]);
+                        let z = b.ins().iconst(types::I32, 0);
+                        b.ins().return_(&[z]);
+                    }
+                }
+                None => {
+                    let ti = self.rt_func("tsr_test_index", &[], Some(types::I64));
+                    let tr = self.module.declare_func_in_func(ti, b.func);
+                    let c = b.ins().call(tr, &[]);
+                    let idx = b.inst_results(c)[0];
+                    let none = b.create_block();
+                    let mut sw = Switch::new();
+                    let mut blocks = vec![];
+                    for (i, t) in tests.iter().enumerate() {
+                        let tb = b.create_block();
+                        sw.set_entry(i as u128, tb);
+                        blocks.push((tb, t.clone()));
+                    }
+                    sw.emit(&mut b, idx, none);
+                    for (tb, t) in blocks {
+                        b.switch_to_block(tb);
+                        let f = self.inst_func(&t);
+                        let fr = self.module.declare_func_in_func(f, b.func);
+                        b.ins().call(fr, &[]);
+                        let z = b.ins().iconst(types::I32, 0);
+                        b.ins().return_(&[z]);
+                    }
+                    b.switch_to_block(none);
+                    let two = b.ins().iconst(types::I32, 2);
+                    b.ins().return_(&[two]);
+                }
+            }
+            b.seal_all_blocks();
+            let cfg = self.module.target_config();
+            b.finalize(cfg);
+        }
+        let mut ctx = Context::for_function(func);
+        if let Err(e) = self.module.define_function(fid, &mut ctx) {
+            self.errors.push(format!("cranelift: entry: {:?}", e));
+        }
+        // tsr_rt_panic(msg, len, loc, loclen)
+        if let Some(p) = self.tcx.lang("panic_impl") {
+            let pi = Instance::item(p, empty_substs());
+            let mut sig = self.module.make_signature();
+            for _ in 0..4 {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            let fid = self.func_id("tsr_rt_panic", &sig, Linkage::Export);
+            let mut func = ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.as_u32()), sig);
+            {
+                let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+                let entry = b.create_block();
+                b.append_block_params_for_function_params(entry);
+                b.switch_to_block(entry);
+                let ps: Vec<Value> = b.block_params(entry).to_vec();
+                let a = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+                let c = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+                let pa = b.ins().stack_addr(types::I64, a, 0);
+                let pc = b.ins().stack_addr(types::I64, c, 0);
+                b.ins().store(MemFlagsData::new(), ps[0], pa, 0);
+                b.ins().store(MemFlagsData::new(), ps[1], pa, 8);
+                b.ins().store(MemFlagsData::new(), ps[2], pc, 0);
+                b.ins().store(MemFlagsData::new(), ps[3], pc, 8);
+                let f = self.inst_func(&pi);
+                let fr = self.module.declare_func_in_func(f, b.func);
+                b.ins().call(fr, &[pa, pc]);
+                b.ins().trap(TrapCode::unwrap_user(1));
+                b.seal_all_blocks();
+                let cfg = self.module.target_config();
+                b.finalize(cfg);
+            }
+            let mut ctx = Context::for_function(func);
+            if let Err(e) = self.module.define_function(fid, &mut ctx) {
+                self.errors.push(format!("cranelift: panic entry: {:?}", e));
+            }
+        }
+        self.fctx = fctx;
+    }
+
+    fn finish_glues(&mut self) {
+        let mut i = 0;
+        while i < self.glue_needed.len() {
+            let t = self.glue_needed[i].clone();
+            self.gen_glue(&t);
+            i += 1;
+        }
+    }
+}
+
+struct FnCx<'g, 'a, 'f> {
+    g: &'g mut ClifGen<'a>,
+    b: FunctionBuilder<'f>,
+    inst: Instance,
+    body: Rc<Body>,
+    locals: Vec<Value>,
+    local_tys: Vec<Ty>,
+    blocks: Vec<Block>,
+    sret: Option<Value>,
+    frefs: HashMap<FuncId, ir::FuncRef>,
+}
+
+impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
+    fn tcx(&self) -> &'a Tcx {
+        self.g.tcx
+    }
+    fn layout(&self, t: &Ty) -> Rc<Layout> {
+        self.g.layout(t)
+    }
+    fn mono(&self, t: &Ty) -> Ty {
+        mono_ty(self.tcx(), t, &self.inst.substs)
+    }
+    fn fref(&mut self, f: FuncId) -> ir::FuncRef {
+        if let Some(r) = self.frefs.get(&f) {
+            return *r;
+        }
+        let r = self.g.module.declare_func_in_func(f, self.b.func);
+        self.frefs.insert(f, r);
+        r
+    }
+    fn slot(&mut self, size: u64, align: u64) -> Value {
+        let shift = align.max(1).trailing_zeros() as u8;
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size.max(1) as u32, shift));
+        self.b.ins().stack_addr(types::I64, ss, 0)
+    }
+    fn iconst(&mut self, p: Prim, v: u128) -> Value {
+        let ty = clif_ty(p);
+        if p == Prim::I128 {
+            let lo = self.b.ins().iconst(types::I64, v as u64 as i64);
+            let hi = self.b.ins().iconst(types::I64, (v >> 64) as u64 as i64);
+            return self.b.ins().iconcat(lo, hi);
+        }
+        let bits = p.size() * 8;
+        let v = (v & mask(bits as u32)) as u64;
+        // Cranelift の iconst は符号拡張済みの値を期待する
+        let sv = if bits < 64 && (v >> (bits - 1)) & 1 == 1 { (v | !((1u64 << bits) - 1)) as i64 } else { v as i64 };
+        self.b.ins().iconst(ty, sv)
+    }
+    fn load(&mut self, p: Prim, ptr: Value, off: i32) -> Value {
+        self.b.ins().load(clif_ty(p), MemFlagsData::new(), ptr, off)
+    }
+    fn store(&mut self, v: Value, ptr: Value, off: i32) {
+        self.b.ins().store(MemFlagsData::new(), v, ptr, off);
+    }
+    fn memcpy(&mut self, dst: Value, src: Value, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let cfg = self.g.module.target_config();
+        let n = self.b.ins().iconst(types::I64, size as i64);
+        self.b.call_memcpy(cfg, dst, src, n);
+    }
+    fn gep(&mut self, p: Value, off: u64) -> Value {
+        if off == 0 {
+            p
+        } else {
+            self.b.ins().iadd_imm(p, off as i64)
+        }
+    }
+
+    fn gen(&mut self, sret: bool) {
+        let body = self.body.clone();
+        self.local_tys = body.locals.iter().map(|l| self.mono(&l.ty)).collect();
+        let entry = self.b.create_block();
+        self.b.append_block_params_for_function_params(entry);
+        for _ in &body.blocks {
+            let bb = self.b.create_block();
+            self.blocks.push(bb);
+        }
+        self.b.switch_to_block(entry);
+        let params: Vec<Value> = self.b.block_params(entry).to_vec();
+        let mut pi = 0;
+        if sret {
+            self.sret = Some(params[0]);
+            pi = 1;
+        }
+        for (i, t) in self.local_tys.clone().iter().enumerate() {
+            let l = self.layout(t);
+            let is_arg = i >= 1 && i <= body.arg_count;
+            if i == 0 && sret {
+                let p = self.sret.unwrap();
+                self.locals.push(p);
+            } else if is_arg && !l.is_zst() && !t.is_never() {
+                let pv = params[pi];
+                pi += 1;
+                match l.scalar {
+                    None => self.locals.push(pv),
+                    Some(_) => {
+                        let s = self.slot(l.size, l.align);
+                        self.store(pv, s, 0);
+                        self.locals.push(s);
+                    }
+                }
+            } else {
+                let s = self.slot(l.size, l.align);
+                self.locals.push(s);
+            }
+        }
+        let b0 = self.blocks[0];
+        self.b.ins().jump(b0, &[]);
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let bb = self.blocks[bi];
+            self.b.switch_to_block(bb);
+            for st in &blk.stmts {
+                if let StmtKind::Assign(p, rv) = &st.kind {
+                    let dst = self.place(p);
+                    self.rvalue(rv, &dst);
+                }
+            }
+            self.term(blk.term());
+        }
+    }
+
+    // ---------------- places ----------------
+
+    fn field_ty(&self, t: &Ty, variant: Option<u32>, i: u32) -> Option<Ty> {
+        match t.kind() {
+            TyKind::Adt(d, s) => {
+                let a = self.tcx().adt(*d);
+                let f = a.variants.get(variant.unwrap_or(0) as usize)?.fields.get(i as usize)?;
+                Some(mono_ty(self.tcx(), &f.ty, s))
+            }
+            TyKind::Tuple(v) => v.get(i as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    fn place(&mut self, p: &Place) -> PRef {
+        let mut r = PRef { ptr: self.locals[p.local as usize], meta: None, ty: self.local_tys[p.local as usize].clone(), variant: None };
+        for pr in p.proj.iter() {
+            r = match pr {
+                Proj::Deref => {
+                    let pointee = r.ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                    let ptr = self.load(Prim::Ptr, r.ptr, 0);
+                    let meta = if pointee.is_unsized() { Some(self.load(Prim::I64, r.ptr, 8)) } else { None };
+                    PRef { ptr, meta, ty: pointee, variant: None }
+                }
+                Proj::Field(i, fty) => {
+                    let off = self.g.lcx.field_offset(self.tcx(), &r.ty, r.variant, *i);
+                    let ft = self.field_ty(&r.ty, r.variant, *i).unwrap_or_else(|| self.mono(fty));
+                    let ptr = self.gep(r.ptr, off);
+                    PRef { ptr, meta: None, ty: ft, variant: None }
+                }
+                Proj::Index(l) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let el = self.layout(&et);
+                    let stride = el.size.div_ceil(el.align.max(1)) * el.align.max(1);
+                    let lp = self.locals[*l as usize];
+                    let idx = self.load(Prim::I64, lp, 0);
+                    let off = self.b.ins().imul_imm(idx, stride as i64);
+                    let ptr = self.b.ins().iadd(r.ptr, off);
+                    PRef { ptr, meta: None, ty: et, variant: None }
+                }
+                Proj::ConstIndex(i) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let ptr = self.gep(r.ptr, st * i);
+                    PRef { ptr, meta: None, ty: et, variant: None }
+                }
+                Proj::Downcast(v) => PRef { variant: Some(*v), ..r },
+            };
+        }
+        r
+    }
+
+    fn operand_ty(&self, o: &Operand) -> Ty {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let mut t = self.local_tys[p.local as usize].clone();
+                let mut variant = None;
+                for pr in p.proj.iter() {
+                    t = match pr {
+                        Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                        Proj::Field(i, ft) => {
+                            let r = self.field_ty(&t, variant, *i).unwrap_or_else(|| self.mono(ft));
+                            variant = None;
+                            r
+                        }
+                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                            TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                            _ => Ty::error(),
+                        },
+                        Proj::Downcast(v) => {
+                            variant = Some(*v);
+                            t
+                        }
+                    }
+                }
+                t
+            }
+            Operand::Const(c) => self.mono(&c.ty),
+        }
+    }
+
+    fn load_place(&mut self, r: &PRef) -> V {
+        let l = self.layout(&r.ty);
+        if l.is_zst() {
+            return V::Zst;
+        }
+        match l.scalar {
+            Some(p) => V::Scalar(p, self.load(p, r.ptr, 0)),
+            None => V::Mem(r.ptr),
+        }
+    }
+
+    fn store_to(&mut self, v: V, dst: Value, t: &Ty) {
+        let l = self.layout(t);
+        match v {
+            V::Zst => {}
+            V::Scalar(_, x) => self.store(x, dst, 0),
+            V::Mem(src) => {
+                if src != dst {
+                    self.memcpy(dst, src, l.size);
+                }
+            }
+        }
+    }
+
+    fn scalar(&mut self, v: V, p: Prim) -> Value {
+        match v {
+            V::Scalar(_, x) => x,
+            V::Mem(ptr) => self.load(p, ptr, 0),
+            V::Zst => self.iconst(p, 0),
+        }
+    }
+
+    fn operand(&mut self, o: &Operand) -> V {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => {
+                let r = self.place(p);
+                self.load_place(&r)
+            }
+            Operand::Const(c) => self.constant(c),
+        }
+    }
+
+    fn data_addr(&mut self, id: DataId) -> Value {
+        let gv = self.g.module.declare_data_in_func(id, self.b.func);
+        self.b.ins().symbol_value(types::I64, gv)
+    }
+
+    fn constant(&mut self, c: &Constant) -> V {
+        let ty = self.mono(&c.ty);
+        let l = self.layout(&ty);
+        match &c.kind {
+            ConstKind::Int(v) => {
+                let p = l.scalar.unwrap_or(Prim::I64);
+                match p {
+                    Prim::F64 => V::Scalar(p, self.b.ins().f64const(Ieee64::with_bits((*v as f64).to_bits()))),
+                    Prim::F32 => V::Scalar(p, self.b.ins().f32const(Ieee32::with_bits((*v as f32).to_bits()))),
+                    _ => V::Scalar(p, self.iconst(p, *v)),
+                }
+            }
+            ConstKind::Float(f) => {
+                let p = l.scalar.unwrap_or(Prim::F64);
+                if p == Prim::F32 {
+                    V::Scalar(p, self.b.ins().f32const(Ieee32::with_bits((*f as f32).to_bits())))
+                } else {
+                    V::Scalar(p, self.b.ins().f64const(Ieee64::with_bits(f.to_bits())))
+                }
+            }
+            ConstKind::Bool(b) => V::Scalar(Prim::I8, self.iconst(Prim::I8, *b as u128)),
+            ConstKind::Char(ch) => V::Scalar(Prim::I32, self.iconst(Prim::I32, *ch as u128)),
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) => V::Zst,
+            ConstKind::Str(s) => {
+                let id = self.g.data_bytes(s.as_bytes());
+                let a = self.data_addr(id);
+                let tmp = self.slot(16, 8);
+                self.store(a, tmp, 0);
+                let n = self.b.ins().iconst(types::I64, s.len() as i64);
+                self.store(n, tmp, 8);
+                V::Mem(tmp)
+            }
+            ConstKind::ByteStr(b) => {
+                let id = self.g.data_bytes(b);
+                V::Scalar(Prim::Ptr, self.data_addr(id))
+            }
+            ConstKind::Closure(d, e, s) => {
+                let inst = Instance { kind: InstKind::Closure(*d, *e), substs: erase_regions_substs(&subst_substs(s, &self.inst.substs)) };
+                let f = self.g.inst_func(&inst);
+                let fr = self.fref(f);
+                V::Scalar(Prim::Ptr, self.b.ins().func_addr(types::I64, fr))
+            }
+            ConstKind::Item(d, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &self.inst.substs));
+                match crate::interp::eval_const_item(self.tcx(), *d, &s) {
+                    Ok(cv) => self.const_value(&cv.alloc, &ty),
+                    Err(()) => V::Zst,
+                }
+            }
+            ConstKind::Comptime(d, e, s) => {
+                let s = erase_regions_substs(&subst_substs(s, &self.inst.substs));
+                match crate::interp::eval_comptime_block(self.tcx(), *d, *e, &s) {
+                    Ok(cv) => self.const_value(&cv.alloc, &ty),
+                    Err(()) => V::Zst,
+                }
+            }
+            ConstKind::Value(cv) => self.const_value(&cv.alloc.clone(), &ty),
+        }
+    }
+
+    fn const_value(&mut self, a: &Rc<ConstAlloc>, ty: &Ty) -> V {
+        let l = self.layout(ty);
+        if l.is_zst() {
+            return V::Zst;
+        }
+        let id = self.g.const_data(a);
+        let addr = self.data_addr(id);
+        match l.scalar {
+            Some(p) => V::Scalar(p, self.load(p, addr, 0)),
+            None => {
+                let tmp = self.slot(l.size, l.align);
+                self.memcpy(tmp, addr, l.size);
+                V::Mem(tmp)
+            }
+        }
+    }
+
+    fn discr(&mut self, r: &PRef) -> Value {
+        let l = self.layout(&r.ty);
+        match &l.variants {
+            Variants::Single => self.b.ins().iconst(types::I32, 0),
+            Variants::Tagged { tag, tag_offset, .. } => {
+                let v = self.load(*tag, r.ptr, *tag_offset as i32);
+                if *tag == Prim::I32 {
+                    v
+                } else {
+                    self.b.ins().uextend(types::I32, v)
+                }
+            }
+            Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
+                let v = self.load(Prim::Ptr, r.ptr, *ptr_offset as i32);
+                let c = self.b.ins().icmp_imm(IntCC::Equal, v, 0);
+                let a = self.b.ins().iconst(types::I32, *null_variant as i64);
+                let d = self.b.ins().iconst(types::I32, *dataful as i64);
+                self.b.ins().select(c, a, d)
+            }
+        }
+    }
+
+    fn signed(t: &Ty) -> bool {
+        matches!(t.kind(), TyKind::Int(i) if i.signed())
+    }
+
+    fn binop(&mut self, op: BinOp, at: &Ty, bt: &Ty, va: V, vb: V) -> Value {
+        let p = self.layout(at).scalar.unwrap_or(Prim::I8);
+        let pb = self.layout(bt).scalar.unwrap_or(p);
+        let x = self.scalar(va, p);
+        let mut y = self.scalar(vb, pb);
+        let is_float = matches!(p, Prim::F32 | Prim::F64);
+        let signed = Self::signed(at);
+        if op.is_comparison() {
+            return if is_float {
+                let cc = match op {
+                    BinOp::Eq => FloatCC::Equal,
+                    BinOp::Ne => FloatCC::NotEqual,
+                    BinOp::Lt => FloatCC::LessThan,
+                    BinOp::Le => FloatCC::LessThanOrEqual,
+                    BinOp::Gt => FloatCC::GreaterThan,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                self.b.ins().fcmp(cc, x, y)
+            } else {
+                let cc = match (op, signed) {
+                    (BinOp::Eq, _) => IntCC::Equal,
+                    (BinOp::Ne, _) => IntCC::NotEqual,
+                    (BinOp::Lt, true) => IntCC::SignedLessThan,
+                    (BinOp::Lt, false) => IntCC::UnsignedLessThan,
+                    (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
+                    (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+                    (BinOp::Gt, true) => IntCC::SignedGreaterThan,
+                    (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
+                    (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+                    _ => IntCC::UnsignedGreaterThanOrEqual,
+                };
+                self.b.ins().icmp(cc, x, y)
+            };
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if pb != p {
+                y = if pb.size() > p.size() { self.b.ins().ireduce(clif_ty(p), y) } else { self.b.ins().uextend(clif_ty(p), y) };
+            }
+            return match (op, signed) {
+                (BinOp::Shl, _) => self.b.ins().ishl(x, y),
+                (_, true) => self.b.ins().sshr(x, y),
+                _ => self.b.ins().ushr(x, y),
+            };
+        }
+        let i = self.b.ins();
+        match (op, is_float, signed) {
+            (BinOp::Add, true, _) => i.fadd(x, y),
+            (BinOp::Sub, true, _) => i.fsub(x, y),
+            (BinOp::Mul, true, _) => i.fmul(x, y),
+            (BinOp::Div, true, _) => i.fdiv(x, y),
+            (BinOp::Rem, true, _) => {
+                // 浮動小数点の剰余は libm の fmod を呼ぶ
+                let fm = self.g.rt_func(if p == Prim::F32 { "fmodf" } else { "fmod" }, &[clif_ty(p), clif_ty(p)], Some(clif_ty(p)));
+                let fr = self.fref(fm);
+                let c = self.b.ins().call(fr, &[x, y]);
+                self.b.inst_results(c)[0]
+            }
+            (BinOp::Add, _, _) => i.iadd(x, y),
+            (BinOp::Sub, _, _) => i.isub(x, y),
+            (BinOp::Mul, _, _) => i.imul(x, y),
+            (BinOp::Div, _, true) => i.sdiv(x, y),
+            (BinOp::Div, _, false) => i.udiv(x, y),
+            (BinOp::Rem, _, true) => i.srem(x, y),
+            (BinOp::Rem, _, false) => i.urem(x, y),
+            (BinOp::BitAnd, _, _) => i.band(x, y),
+            (BinOp::BitOr, _, _) => i.bor(x, y),
+            (BinOp::BitXor, _, _) => i.bxor(x, y),
+            _ => i.iadd(x, y),
+        }
+    }
+
+    fn checked(&mut self, op: BinOp, at: &Ty, a: &Operand, b: &Operand, dst: &PRef) {
+        let p = self.layout(at).scalar.unwrap();
+        let va = self.operand(a);
+        let vb = self.operand(b);
+        let x = self.scalar(va, p);
+        let y = self.scalar(vb, p);
+        let signed = Self::signed(at);
+        let (r, of) = if p == Prim::I128 {
+            // i128 の溢れ検出は v0.1 では行わない
+            let r = match op {
+                BinOp::Add => self.b.ins().iadd(x, y),
+                BinOp::Sub => self.b.ins().isub(x, y),
+                _ => self.b.ins().imul(x, y),
+            };
+            (r, self.b.ins().iconst(types::I8, 0))
+        } else {
+            match (op, signed) {
+                (BinOp::Add, true) => self.b.ins().sadd_overflow(x, y),
+                (BinOp::Add, false) => self.b.ins().uadd_overflow(x, y),
+                (BinOp::Sub, true) => self.b.ins().ssub_overflow(x, y),
+                (BinOp::Sub, false) => self.b.ins().usub_overflow(x, y),
+                (_, true) => self.b.ins().smul_overflow(x, y),
+                _ => self.b.ins().umul_overflow(x, y),
+            }
+        };
+        let dl = self.layout(&dst.ty);
+        let p0 = self.gep(dst.ptr, dl.fields[0]);
+        self.store(r, p0, 0);
+        let p1 = self.gep(dst.ptr, dl.fields[1]);
+        self.store(of, p1, 0);
+    }
+
+    fn rvalue(&mut self, rv: &Rvalue, dst: &PRef) {
+        match rv {
+            Rvalue::Use(o) => {
+                let v = self.operand(o);
+                let t = dst.ty.clone();
+                self.store_to(v, dst.ptr, &t);
+            }
+            Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) => {
+                let r = self.place(p);
+                self.store(r.ptr, dst.ptr, 0);
+                if r.ty.is_unsized() {
+                    let m = r.meta.unwrap_or_else(|| self.b.ins().iconst(types::I64, 0));
+                    self.store(m, dst.ptr, 8);
+                }
+            }
+            Rvalue::BinOp(op, a, b) => {
+                let at = self.operand_ty(a);
+                let bt = self.operand_ty(b);
+                let va = self.operand(a);
+                let vb = self.operand(b);
+                let r = self.binop(*op, &at, &bt, va, vb);
+                if self.layout(&dst.ty).scalar.is_some() {
+                    self.store(r, dst.ptr, 0);
+                }
+            }
+            Rvalue::CheckedBinOp(op, a, b) => {
+                let at = self.operand_ty(a);
+                self.checked(*op, &at, a, b, dst);
+            }
+            Rvalue::UnOp(op, a) => {
+                let at = self.operand_ty(a);
+                let p = self.layout(&at).scalar.unwrap_or(Prim::I8);
+                let v = self.operand(a);
+                let x = self.scalar(v, p);
+                let r = match (op, p) {
+                    (UnOp::Neg, Prim::F32 | Prim::F64) => self.b.ins().fneg(x),
+                    (UnOp::Neg, _) => self.b.ins().ineg(x),
+                    (UnOp::Not, _) if matches!(at.kind(), TyKind::Bool) => self.b.ins().bxor_imm(x, 1),
+                    (UnOp::Not, _) => self.b.ins().bnot(x),
+                };
+                self.store(r, dst.ptr, 0);
+            }
+            Rvalue::Cast(kind, o, t) => {
+                let to = self.mono(t);
+                self.cast(*kind, o, &to, dst);
+            }
+            Rvalue::Aggregate(kind, ops) => {
+                let l = self.layout(&dst.ty);
+                for (i, o) in ops.iter().enumerate() {
+                    let ft = self.operand_ty(o);
+                    let v = self.operand(o);
+                    let off = match kind {
+                        AggKind::Tuple => l.fields.get(i).copied().unwrap_or(0),
+                        AggKind::Array(_) => l.stride * i as u64,
+                        AggKind::Adt(_, vi, _) => self.g.lcx.field_offset(self.tcx(), &dst.ty, Some(*vi), i as u32),
+                    };
+                    let p = self.gep(dst.ptr, off);
+                    self.store_to(v, p, &ft);
+                }
+                if let AggKind::Adt(_, vi, _) = kind {
+                    match &l.variants {
+                        Variants::Tagged { tag, tag_offset, .. } => {
+                            let tv = self.iconst(*tag, *vi as u128);
+                            self.store(tv, dst.ptr, *tag_offset as i32);
+                        }
+                        Variants::NullPtr { null_variant, ptr_offset, .. } => {
+                            if *vi == *null_variant {
+                                let z = self.b.ins().iconst(types::I64, 0);
+                                self.store(z, dst.ptr, *ptr_offset as i32);
+                            }
+                        }
+                        Variants::Single => {}
+                    }
+                }
+            }
+            Rvalue::Len(p) => {
+                let r = self.place(p);
+                let v = match (r.meta, r.ty.kind()) {
+                    (_, TyKind::Array(_, Const::Val(n))) => self.b.ins().iconst(types::I64, *n as i64),
+                    (Some(m), _) => m,
+                    _ => self.b.ins().iconst(types::I64, 0),
+                };
+                self.store(v, dst.ptr, 0);
+            }
+            Rvalue::Discriminant(p) => {
+                let r = self.place(p);
+                let d = self.discr(&r);
+                self.store(d, dst.ptr, 0);
+            }
+            Rvalue::Repeat(o, n) => {
+                let et = match dst.ty.kind() {
+                    TyKind::Array(e, _) => e.clone(),
+                    _ => return,
+                };
+                let el = self.layout(&et);
+                if el.is_zst() {
+                    return;
+                }
+                let v = self.operand(o);
+                let st = el.size.div_ceil(el.align.max(1)) * el.align.max(1);
+                for i in 0..*n {
+                    let p = self.gep(dst.ptr, i * st);
+                    self.store_to(v, p, &et);
+                }
+            }
+        }
+    }
+
+    fn cast(&mut self, kind: CastKind, o: &Operand, to: &Ty, dst: &PRef) {
+        let from = self.operand_ty(o);
+        let v = self.operand(o);
+        match kind {
+            CastKind::Unsize => {
+                let ptr = self.scalar(v, Prim::Ptr);
+                let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
+                    Some(TyKind::Array(_, Const::Val(n))) => n,
+                    _ => 0,
+                };
+                self.store(ptr, dst.ptr, 0);
+                let nv = self.b.ins().iconst(types::I64, n as i64);
+                self.store(nv, dst.ptr, 8);
+                return;
+            }
+            CastKind::ReifyFnPtr => {
+                if let TyKind::FnDef(d, s) = from.kind() {
+                    let inst = self.tcx().resolve_instance(*d, s);
+                    let f = self.g.inst_func(&inst);
+                    let fr = self.fref(f);
+                    let a = self.b.ins().func_addr(types::I64, fr);
+                    self.store(a, dst.ptr, 0);
+                }
+                return;
+            }
+            CastKind::RefToPtr => {
+                self.store_to(v, dst.ptr, &from);
+                return;
+            }
+            CastKind::Misc => {}
+        }
+        if let TyKind::Adt(..) = from.kind() {
+            let ptr = match v {
+                V::Mem(p) => p,
+                V::Scalar(p, x) => {
+                    let s = self.slot(p.size(), p.size());
+                    self.store(x, s, 0);
+                    s
+                }
+                V::Zst => {
+                    let tp = self.layout(to).scalar.unwrap_or(Prim::I32);
+                    let z = self.iconst(tp, 0);
+                    self.store(z, dst.ptr, 0);
+                    return;
+                }
+            };
+            let d = self.discr(&PRef { ptr, meta: None, ty: from.clone(), variant: None });
+            let tp = self.layout(to).scalar.unwrap_or(Prim::I32);
+            let r = self.int_conv(d, Prim::I32, tp, false);
+            self.store(r, dst.ptr, 0);
+            return;
+        }
+        let fl = self.layout(&from);
+        let tl = self.layout(to);
+        let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else {
+            self.store_to(v, dst.ptr, &from);
+            return;
+        };
+        let x = self.scalar(v, fp);
+        let ff = matches!(fp, Prim::F32 | Prim::F64);
+        let tf = matches!(tp, Prim::F32 | Prim::F64);
+        let r = match (ff, tf) {
+            (false, false) => self.int_conv(x, fp, tp, Self::signed(&from)),
+            (false, true) => {
+                if Self::signed(&from) {
+                    self.b.ins().fcvt_from_sint(clif_ty(tp), x)
+                } else {
+                    self.b.ins().fcvt_from_uint(clif_ty(tp), x)
+                }
+            }
+            (true, false) => {
+                if Self::signed(to) {
+                    self.b.ins().fcvt_to_sint_sat(clif_ty(tp), x)
+                } else {
+                    self.b.ins().fcvt_to_uint_sat(clif_ty(tp), x)
+                }
+            }
+            (true, true) => {
+                if fp == tp {
+                    x
+                } else if fp == Prim::F32 {
+                    self.b.ins().fpromote(types::F64, x)
+                } else {
+                    self.b.ins().fdemote(types::F32, x)
+                }
+            }
+        };
+        self.store(r, dst.ptr, 0);
+    }
+
+    fn int_conv(&mut self, x: Value, fp: Prim, tp: Prim, signed: bool) -> Value {
+        let (fs, ts) = (fp.size(), tp.size());
+        if fs == ts {
+            x
+        } else if fs > ts {
+            self.b.ins().ireduce(clif_ty(tp), x)
+        } else if signed {
+            self.b.ins().sextend(clif_ty(tp), x)
+        } else {
+            self.b.ins().uextend(clif_ty(tp), x)
+        }
+    }
+
+    fn loc_args(&mut self, span: tsr_diag::Span) -> (Value, Value) {
+        match self.body.caller_loc {
+            Some(l) => {
+                let fat = self.locals[l as usize];
+                (self.load(Prim::Ptr, fat, 0), self.load(Prim::I64, fat, 8))
+            }
+            None => {
+                let s = if span.is_dummy() {
+                    "<unknown>".to_string()
+                } else {
+                    let f = self.tcx().sm.file(span.file);
+                    let (l, c) = f.line_col(span.lo);
+                    format!("{}:{}:{}", f.path, l, c)
+                };
+                let id = self.g.data_bytes(s.as_bytes());
+                let a = self.data_addr(id);
+                let n = self.b.ins().iconst(types::I64, s.len() as i64);
+                (a, n)
+            }
+        }
+    }
+
+    fn term(&mut self, t: &Terminator) {
+        match &t.kind {
+            TermKind::Goto(b) => {
+                let bb = self.blocks[*b as usize];
+                self.b.ins().jump(bb, &[]);
+            }
+            TermKind::SwitchInt { discr, targets, otherwise } => {
+                let dt = self.operand_ty(discr);
+                let p = self.layout(&dt).scalar.unwrap_or(Prim::I32);
+                let v = self.operand(discr);
+                let x = self.scalar(v, p);
+                let mut sw = Switch::new();
+                for (val, b) in targets {
+                    sw.set_entry(*val & mask((p.size() * 8) as u32), self.blocks[*b as usize]);
+                }
+                let ob = self.blocks[*otherwise as usize];
+                sw.emit(&mut self.b, x, ob);
+            }
+            TermKind::Return => {
+                if self.sret.is_some() {
+                    self.b.ins().return_(&[]);
+                } else {
+                    let rt = self.local_tys[0].clone();
+                    let l = self.layout(&rt);
+                    match l.scalar {
+                        Some(p) if !rt.is_never() => {
+                            let v = self.load(p, self.locals[0], 0);
+                            self.b.ins().return_(&[v]);
+                        }
+                        _ => {
+                            self.b.ins().return_(&[]);
+                        }
+                    }
+                }
+            }
+            TermKind::Unreachable => {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+            }
+            TermKind::Drop { place, target } => {
+                let r = self.place(place);
+                if self.tcx().may_need_drop(&r.ty) {
+                    let f = self.g.glue_func(&r.ty);
+                    let fr = self.fref(f);
+                    self.b.ins().call(fr, &[r.ptr]);
+                }
+                let bb = self.blocks[*target as usize];
+                self.b.ins().jump(bb, &[]);
+            }
+            TermKind::Assert { cond, expected, msg, target } => {
+                let v = self.operand(cond);
+                let x = self.scalar(v, Prim::I8);
+                let fail = self.b.create_block();
+                let ok = self.blocks[*target as usize];
+                if *expected {
+                    self.b.ins().brif(x, ok, &[], fail, &[]);
+                } else {
+                    self.b.ins().brif(x, fail, &[], ok, &[]);
+                }
+                self.b.switch_to_block(fail);
+                self.b.set_cold_block(fail);
+                let (lp, ll) = self.loc_args(t.span);
+                match msg {
+                    AssertMsg::Bounds { len, index } => {
+                        let lv = self.operand(len);
+                        let iv = self.operand(index);
+                        let l = self.scalar(lv, Prim::I64);
+                        let i = self.scalar(iv, Prim::I64);
+                        let f = self.g.rt_func("tsr_panic_bounds", &[types::I64; 4], None);
+                        let fr = self.fref(f);
+                        self.b.ins().call(fr, &[i, l, lp, ll]);
+                    }
+                    other => {
+                        let m = match other {
+                            AssertMsg::Overflow(BinOp::Add) => "attempt to add with overflow",
+                            AssertMsg::Overflow(BinOp::Sub) => "attempt to subtract with overflow",
+                            AssertMsg::Overflow(BinOp::Mul) => "attempt to multiply with overflow",
+                            AssertMsg::Overflow(BinOp::Div) => "attempt to divide with overflow",
+                            AssertMsg::Overflow(BinOp::Shl) => "attempt to shift left with overflow",
+                            AssertMsg::Overflow(BinOp::Shr) => "attempt to shift right with overflow",
+                            AssertMsg::Overflow(_) => "arithmetic overflow",
+                            AssertMsg::NegOverflow => "attempt to negate with overflow",
+                            AssertMsg::DivZero => "attempt to divide by zero",
+                            AssertMsg::RemZero => "attempt to calculate the remainder with a divisor of zero",
+                            AssertMsg::Bounds { .. } => unreachable!(),
+                        };
+                        let id = self.g.data_bytes(m.as_bytes());
+                        let mp = self.data_addr(id);
+                        let ml = self.b.ins().iconst(types::I64, m.len() as i64);
+                        let f = self.g.rt_func("tsr_panic_msg", &[types::I64; 4], None);
+                        let fr = self.fref(f);
+                        self.b.ins().call(fr, &[mp, ml, lp, ll]);
+                    }
+                }
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+            }
+            TermKind::Call { func, args, dest, target } => self.call(func, args, dest, *target),
+        }
+    }
+
+    fn pass_arg(&mut self, o: &Operand, c_abi: bool) -> Option<Value> {
+        let t = self.operand_ty(o);
+        let l = self.layout(&t);
+        if l.is_zst() || t.is_never() {
+            return None;
+        }
+        if let Some(p) = l.scalar {
+            let v = self.operand(o);
+            let _ = c_abi;
+            return Some(self.scalar(v, p));
+        }
+        match o {
+            Operand::Move(p) => {
+                let r = self.place(p);
+                Some(r.ptr)
+            }
+            _ => {
+                let v = self.operand(o);
+                let tmp = self.slot(l.size, l.align);
+                self.store_to(v, tmp, &t);
+                Some(tmp)
+            }
+        }
+    }
+
+    fn call(&mut self, func: &Operand, args: &[Operand], dest: &Place, target: Option<BB>) {
+        let fty = self.operand_ty(func);
+        let dst = self.place(dest);
+        let ret_ty = dst.ty.clone();
+        let rl = self.layout(&ret_ty);
+        let sret = !ret_ty.is_never() && !rl.is_zst() && rl.scalar.is_none();
+        let overlaps = args.iter().any(|a| a.place().map(|p| p.local == dest.local).unwrap_or(false));
+        let call_inst = match fty.kind() {
+            TyKind::FnDef(d, s) => {
+                let inst = self.tcx().resolve_instance(*d, s);
+                if let InstKind::Intrinsic(d) = &inst.kind {
+                    let name = self.tcx().def(*d).name.clone();
+                    self.intrinsic(&name, &inst.substs, args, &dst);
+                    self.after_call(target);
+                    return;
+                }
+                let c_abi = self.g.is_extern_c(&inst);
+                let mut argv = vec![];
+                let sret_ptr = if sret {
+                    let p = if overlaps { self.slot(rl.size, rl.align) } else { dst.ptr };
+                    argv.push(p);
+                    Some(p)
+                } else {
+                    None
+                };
+                for a in args {
+                    if let Some(v) = self.pass_arg(a, c_abi) {
+                        argv.push(v);
+                    }
+                }
+                let f = self.g.inst_func(&inst);
+                let fr = self.fref(f);
+                let variadic = matches!(&inst.kind, InstKind::Item(d) if self.tcx().fn_sigs.get(d).map(|s| s.variadic).unwrap_or(false));
+                let c = if variadic {
+                    // 可変長引数：実際の引数に合わせたシグネチャで間接呼出し
+                    let mut sig = self.g.module.make_signature();
+                    for a in &argv {
+                        let ty = self.b.func.dfg.value_type(*a);
+                        sig.params.push(AbiParam::new(ty));
+                    }
+                    let (orig, _) = self.g.inst_sig(&inst);
+                    sig.returns = orig.returns.clone();
+                    let sr = self.b.import_signature(sig);
+                    let fp = self.b.ins().func_addr(types::I64, fr);
+                    self.b.ins().call_indirect(sr, fp, &argv)
+                } else {
+                    self.b.ins().call(fr, &argv)
+                };
+                (c, sret_ptr)
+            }
+            _ => {
+                let fv = self.operand(func);
+                let fp = self.scalar(fv, Prim::Ptr);
+                let (ins, out) = match fty.kind() {
+                    TyKind::FnPtr(s) => (s.inputs.clone(), s.output.clone()),
+                    _ => (vec![], Ty::unit()),
+                };
+                let (sig, _) = self.g.make_sig(&ins, &out, false);
+                let mut argv = vec![];
+                let sret_ptr = if sret {
+                    let p = if overlaps { self.slot(rl.size, rl.align) } else { dst.ptr };
+                    argv.push(p);
+                    Some(p)
+                } else {
+                    None
+                };
+                for a in args {
+                    if let Some(v) = self.pass_arg(a, false) {
+                        argv.push(v);
+                    }
+                }
+                let sr = self.b.import_signature(sig);
+                (self.b.ins().call_indirect(sr, fp, &argv), sret_ptr)
+            }
+        };
+        let (c, sret_ptr) = call_inst;
+        if !sret && !ret_ty.is_never() && !rl.is_zst() {
+            let r = self.b.inst_results(c).first().copied();
+            if let Some(r) = r {
+                self.store(r, dst.ptr, 0);
+            }
+        }
+        if let (Some(p), true) = (sret_ptr, overlaps) {
+            self.memcpy(dst.ptr, p, rl.size);
+        }
+        self.after_call(target);
+    }
+
+    fn after_call(&mut self, target: Option<BB>) {
+        match target {
+            Some(b) => {
+                let bb = self.blocks[b as usize];
+                self.b.ins().jump(bb, &[]);
+            }
+            None => {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+            }
+        }
+    }
+
+    fn intrinsic(&mut self, name: &str, substs: &Substs, args: &[Operand], dst: &PRef) {
+        let ty0 = substs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(t.clone()) } else { None }).unwrap_or_else(Ty::error);
+        let dl = self.layout(&dst.ty);
+        match name {
+            "size_of" | "align_of" => {
+                let l = self.layout(&ty0);
+                let v = self.b.ins().iconst(types::I64, if name == "size_of" { l.size } else { l.align } as i64);
+                self.store(v, dst.ptr, 0);
+            }
+            "needs_drop" => {
+                let nd = self.tcx().may_need_drop(&ty0) as i64;
+                let v = self.b.ins().iconst(types::I8, nd);
+                self.store(v, dst.ptr, 0);
+            }
+            "type_name" => {
+                let s = self.tcx().ty_str(&ty0);
+                let id = self.g.data_bytes(s.as_bytes());
+                let a = self.data_addr(id);
+                self.store(a, dst.ptr, 0);
+                let n = self.b.ins().iconst(types::I64, s.len() as i64);
+                self.store(n, dst.ptr, 8);
+            }
+            "drop_in_place" => {
+                if self.tcx().may_need_drop(&ty0) {
+                    let v = self.operand(&args[0]);
+                    let p = self.scalar(v, Prim::Ptr);
+                    let f = self.g.glue_func(&ty0);
+                    let fr = self.fref(f);
+                    self.b.ins().call(fr, &[p]);
+                }
+            }
+            "ptr_read" => {
+                let v = self.operand(&args[0]);
+                let p = self.scalar(v, Prim::Ptr);
+                let l = self.layout(&ty0);
+                match l.scalar {
+                    Some(sp) => {
+                        let x = self.load(sp, p, 0);
+                        self.store(x, dst.ptr, 0);
+                    }
+                    None => self.memcpy(dst.ptr, p, l.size),
+                }
+            }
+            "ptr_write" => {
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let v = self.operand(&args[1]);
+                self.store_to(v, p, &ty0);
+            }
+            "ptr_offset" | "ptr_offset_mut" => {
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let nv = self.operand(&args[1]);
+                let n = self.scalar(nv, Prim::I64);
+                let sz = self.layout(&ty0).size;
+                let off = self.b.ins().imul_imm(n, sz as i64);
+                let r = self.b.ins().iadd(p, off);
+                self.store(r, dst.ptr, 0);
+            }
+            "copy_nonoverlapping" | "copy" => {
+                let sv = self.operand(&args[0]);
+                let s = self.scalar(sv, Prim::Ptr);
+                let dv = self.operand(&args[1]);
+                let d = self.scalar(dv, Prim::Ptr);
+                let nv = self.operand(&args[2]);
+                let n = self.scalar(nv, Prim::I64);
+                let sz = self.layout(&ty0).size;
+                let bytes = self.b.ins().imul_imm(n, sz as i64);
+                let cfg = self.g.module.target_config();
+                self.b.call_memmove(cfg, d, s, bytes);
+            }
+            "slice_from_raw_parts" | "slice_from_raw_parts_mut" => {
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let nv = self.operand(&args[1]);
+                let n = self.scalar(nv, Prim::I64);
+                self.store(p, dst.ptr, 0);
+                self.store(n, dst.ptr, 8);
+            }
+            "slice_len" | "slice_ptr" | "slice_ptr_mut" => {
+                let V::Mem(fat) = self.operand(&args[0]) else { return };
+                let v = if name == "slice_len" { self.load(Prim::I64, fat, 8) } else { self.load(Prim::Ptr, fat, 0) };
+                self.store(v, dst.ptr, 0);
+            }
+            "str_from_utf8_unchecked" | "str_as_bytes" | "transmute" | "black_box" => {
+                let at = self.operand_ty(&args[0]);
+                let v = self.operand(&args[0]);
+                match v {
+                    V::Scalar(_, x) => {
+                        let s = self.slot(16, 8);
+                        self.store(x, s, 0);
+                        self.memcpy(dst.ptr, s, dl.size);
+                    }
+                    V::Mem(src) => {
+                        let n = dl.size.min(self.layout(&at).size);
+                        self.memcpy(dst.ptr, src, n);
+                    }
+                    V::Zst => {}
+                }
+            }
+            "forget" => {}
+            "abort" => {
+                let f = self.g.rt_func("tsr_abort", &[], None);
+                let fr = self.fref(f);
+                self.b.ins().call(fr, &[]);
+            }
+            "is_comptime" => {
+                let z = self.b.ins().iconst(types::I8, 0);
+                self.store(z, dst.ptr, 0);
+            }
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                let op = if name == "wrapping_add" { BinOp::Add } else if name == "wrapping_sub" { BinOp::Sub } else { BinOp::Mul };
+                let at = self.operand_ty(&args[0]);
+                let a = self.operand(&args[0]);
+                let b = self.operand(&args[1]);
+                let r = self.binop(op, &at, &at, a, b);
+                self.store(r, dst.ptr, 0);
+            }
+            "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+                let op = if name.starts_with("add") { BinOp::Add } else if name.starts_with("sub") { BinOp::Sub } else { BinOp::Mul };
+                let at = self.operand_ty(&args[0]);
+                self.checked(op, &at, &args[0], &args[1], dst);
+            }
+            "sqrt_f64" | "floor_f64" => {
+                let v = self.operand(&args[0]);
+                let x = self.scalar(v, Prim::F64);
+                let r = if name == "sqrt_f64" { self.b.ins().sqrt(x) } else { self.b.ins().floor(x) };
+                self.store(r, dst.ptr, 0);
+            }
+            "type_info" => {
+                if let Some(cv) = crate::interp::type_info_value(self.tcx(), &self.g.lcx, &ty0) {
+                    let t = dst.ty.clone();
+                    let v = self.const_value(&cv.alloc, &t);
+                    self.store_to(v, dst.ptr, &t);
+                }
+            }
+            other => self.g.errors.push(format!("unknown intrinsic `{}`", other)),
+        }
+    }
+}
+
+/// オブジェクトファイルを生成する
+pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind) -> Result<Vec<u8>, String> {
+    let mut g = ClifGen::new(tcx)?;
+    let mut roots = vec![];
+    let mut main = None;
+    let mut report = None;
+    let mut tests = vec![];
+    match kind {
+        crate::BuildKind::Bin => {
+            let m = crate::find_main(tcx).ok_or("no `main` function found in the package root")?;
+            let mi = Instance::item(m, empty_substs());
+            roots.push(mi.clone());
+            if let TyKind::Adt(d, s) = tcx.fn_sig(m).output.kind() {
+                if tcx.is_lang(*d, "Result") {
+                    let ri = Instance::item(tcx.lang_item("report_main_error"), vec![s[1].clone()].into());
+                    roots.push(ri.clone());
+                    report = Some(ri);
+                }
+            }
+            main = Some(mi);
+        }
+        crate::BuildKind::Test => {
+            for t in &tcx.test_fns {
+                if tcx.is_user_def(*t) {
+                    let i = Instance::item(*t, empty_substs());
+                    roots.push(i.clone());
+                    tests.push(i);
+                }
+            }
+        }
+    }
+    let items = crate::mono::collect(tcx, roots);
+    for f in &items.fns {
+        g.gen_instance(f);
+    }
+    for t in &items.drop_glues {
+        g.glue_func(t);
+    }
+    g.gen_entry(main.as_ref(), report.as_ref(), &tests);
+    g.finish_glues();
+    if !g.errors.is_empty() || tcx.diags.has_errors() {
+        return Err(g.errors.join("\n"));
+    }
+    let product = g.module.finish();
+    product.emit().map_err(|e| e.to_string())
+}

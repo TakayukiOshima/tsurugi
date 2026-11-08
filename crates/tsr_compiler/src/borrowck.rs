@@ -1038,7 +1038,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     for (i, l) in body.locals.iter().enumerate() {
         let t = match (&sig, &closure_sig_tys) {
             (Some(s), _) if i == 0 => ck.renumber(&tcx.normalize_concrete_env(&s.output, &ck.env)),
-            (Some(s), _) if i >= 1 && i <= body.arg_count => ck.renumber(&tcx.normalize_concrete_env(&s.inputs[i - 1], &ck.env)),
+            (Some(s), _) if i >= 1 && i <= s.inputs.len() => ck.renumber(&tcx.normalize_concrete_env(&s.inputs[i - 1], &ck.env)),
             (None, Some((ins, out))) if i == 0 => out.clone(),
             (None, Some((ins, _))) if i >= 1 && i <= body.arg_count => ins[i - 1].clone(),
             _ => ck.renumber(&l.ty),

@@ -49,12 +49,14 @@ impl[T, E] Result[T, E] {
 }
 
 impl[T, E: std.fmt.Debug] Result[T, E] {
+    @track_caller
     pub fn unwrap(self) -> T {
         match self {
             Ok(v) => v
             Err(e) => panic("called `Result.unwrap()` on an `Err` value: {:?}", e)
         }
     }
+    @track_caller
     pub fn expect(self, msg: &str) -> T {
         match self {
             Ok(v) => v

@@ -237,7 +237,13 @@ impl Display for f64 {
     fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self, f) }
 }
 impl Debug for f64 {
-    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self, f) }
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        fmt_f64(*self, f)?
+        // 整数値でも浮動小数点であることが分かるよう .0 を付ける
+        let v = *self
+        if v == std.intrinsics.floor_f64(v) && v < 1e16 && v > -1e16 { f.write_str(".0")? }
+        Ok(())
+    }
 }
 impl Display for f32 {
     fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }

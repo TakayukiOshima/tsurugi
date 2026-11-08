@@ -98,7 +98,7 @@ impl Tcx {
         match &inst.kind {
             InstKind::Item(d) => {
                 let p = self.def_path(*d).replace(['<', '>', ' ', '[', ']', ',', '&', '(', ')', '"', '\\'], "_");
-                format!("_T{}$h{:x}", p, h)
+                format!("_T{}$d{}$h{:x}", p, d.0, h)
             }
             InstKind::Closure(d, e) => format!("_T{}$closure{}$h{:x}", self.def_path(*d).replace(['<', '>', ' '], "_"), e, h),
             InstKind::DropGlue(t) => {
