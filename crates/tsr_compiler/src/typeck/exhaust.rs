@@ -15,6 +15,9 @@ enum Ctor {
     Single,
     Bool(bool),
     Range(i128, i128),
+    /// 文字列リテラル：同じ文字列どうしだけが等しい
+    Str(String),
+    /// 照合できない構成子（浮動小数点など）。どの行も覆わない
     Opaque,
 }
 
@@ -59,14 +62,16 @@ impl<'a> Cx<'a> {
     /// パターンを分解する（or パターンは選択肢の列に展開）
     fn lower(&self, p: PatId) -> Vec<DPat> {
         let pat = self.body.pat(p);
-        let mut ty = self.res.pat_tys[p as usize].clone();
+        // pat_tys は暗黙の参照外しをした後（内側）の型。外側の参照の型を組み立て直す
+        let ty = self.res.pat_tys[p as usize].clone();
         let derefs = self.res.pat_derefs.get(&p).cloned().unwrap_or_default();
-        // 参照外しの内側の型
         let mut ref_tys = vec![];
-        for _ in &derefs {
-            ref_tys.push(ty.clone());
-            ty = ty.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+        let mut cur = ty.clone();
+        for m in derefs.iter().rev() {
+            cur = Ty::mk_ref(Region::Erased, *m, cur);
+            ref_tys.push(cur.clone());
         }
+        ref_tys.reverse(); // ref_tys[0] が最も外側
         let inner = self.lower_inner(&pat.kind, ty.clone(), p);
         // 外側に Ref の Single を被せる
         inner
@@ -89,6 +94,7 @@ impl<'a> Cx<'a> {
             },
             PatKind::Lit(l, neg) => match l {
                 Lit::Bool(b) => vec![DPat { ctor: Ctor::Bool(*b), fields: vec![], ty }],
+                Lit::Str(st) => vec![DPat { ctor: Ctor::Str(st.clone()), fields: vec![], ty }],
                 _ => match lit_value(l, *neg) {
                     Some(v) => vec![DPat { ctor: Ctor::Range(v, v), fields: vec![], ty }],
                     None => vec![DPat { ctor: Ctor::Opaque, fields: vec![], ty }],
@@ -215,6 +221,7 @@ impl<'a> Cx<'a> {
         match (row_ctor, c) {
             (Ctor::Wild, _) => true,
             (Ctor::Range(a, b), Ctor::Range(x, y)) => a <= x && y <= b,
+            (Ctor::Opaque, _) | (_, Ctor::Opaque) => false,
             (a, b) => a == b,
         }
     }
@@ -311,6 +318,7 @@ impl<'a> Cx<'a> {
         match (&d.ctor, d.ty.kind()) {
             (Ctor::Wild, _) => "_".into(),
             (Ctor::Bool(b), _) => b.to_string(),
+            (Ctor::Str(s), _) => format!("{:?}", s),
             (Ctor::Range(a, b), k) => {
                 let f = |v: i128| -> String {
                     if let TyKind::Char = k {

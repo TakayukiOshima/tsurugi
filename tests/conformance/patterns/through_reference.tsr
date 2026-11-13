@@ -1,0 +1,6 @@
+// expect: error E2007
+// §6.5 参照を通した照合でも網羅性を検査する
+fn f(r: &&Result[u8, bool]) -> i32 {
+    match r { Ok(0) => 1, Ok(_) => 2, Err(true) => 3 }
+}
+fn main() {}

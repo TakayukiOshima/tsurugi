@@ -1,0 +1,8 @@
+// expect: ok
+// §6.2 文字列リテラルのパターンと、参照に対する既定の束縛方式（§6.5）
+fn kind(s: &str) -> i32 { match s { "a" => 1, "b" | "c" => 2, _ => 0 } }
+fn main() {
+    let opt = Some(String.from("hi"))
+    let n = match &opt { Some(s) => s.len(), None => 0 }
+    assert(n == 2 && kind("c") == 2 && kind("z") == 0)
+}
