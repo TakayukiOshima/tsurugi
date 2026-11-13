@@ -655,6 +655,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
 
     fn constant(&mut self, c: &Constant) -> V {
         let ty = self.mono(&c.ty);
+        if let ConstKind::Param(i) = &c.kind {
+            let k = crate::mir::resolve_param_const(&self.inst.substs, *i, &ty);
+            return self.constant(&Constant { kind: k, ty });
+        }
         let l = self.layout(&ty);
         match &c.kind {
             ConstKind::Int(v) => {
@@ -670,7 +674,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             }
             ConstKind::Bool(b) => V::Scalar(Prim::I8, if *b { "1".into() } else { "0".into() }),
             ConstKind::Char(ch) => V::Scalar(Prim::I32, (*ch as u32).to_string()),
-            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) => V::Zst,
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) => V::Zst,
             ConstKind::Str(s) => {
                 let g = self.g.str_global(s.as_bytes());
                 let tmp = self.alloca(16, 8);

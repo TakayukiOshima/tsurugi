@@ -622,6 +622,7 @@ impl<'a> Builder<'a> {
         let hir = self.hir;
         Some(match &hir.expr(e).kind {
             ExprKind::Lit(l) => Val::Op(self.lit_operand(l, &ty, false)),
+            ExprKind::ConstParam(i, _) => Val::Op(Operand::Const(Constant { kind: ConstKind::Param(*i), ty: ty.clone() })),
             ExprKind::Path { res, .. } => self.lower_path(e, *res, &ty),
             ExprKind::TypeRelative { .. } => {
                 let (d, substs) = self.tr.callees.get(&e).cloned()?;

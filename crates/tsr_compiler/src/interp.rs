@@ -604,6 +604,10 @@ impl<'a> Interp<'a> {
 
     fn constant(&mut self, f: &mut Frame, c: &Constant, span: Span) -> R<Bytes> {
         let ty = mono_ty(self.tcx, &c.ty, &f.substs);
+        if let ConstKind::Param(i) = &c.kind {
+            let k = crate::mir::resolve_param_const(&f.substs, *i, &ty);
+            return self.constant(f, &Constant { kind: k, ty }, span);
+        }
         let lay = self.layout(&ty);
         let n = lay.size as usize;
         Ok(match &c.kind {
@@ -625,7 +629,7 @@ impl<'a> Interp<'a> {
             }
             ConstKind::Bool(b) => Bytes::from_u128(*b as u128, 1),
             ConstKind::Char(ch) => Bytes::from_u128(*ch as u128, 4),
-            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) => Bytes::default(),
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) => Bytes::default(),
             ConstKind::Str(s) => {
                 let a = self.static_str(s.as_bytes())?;
                 self.fat(Ptr { alloc: Some(a), off: 0 }, s.len() as u64)

@@ -528,8 +528,24 @@ impl<'t> Lowerer<'t> {
         let kind = match &e.kind {
             A::Lit(l) => ExprKind::Lit(l.clone()),
             A::Name(id) => {
+                let const_param = match self.scope.params.iter().rev().find(|(n, _)| n == &id.name) {
+                    Some((_, GenericArg::Const(Const::Param(i, _)))) => Some(*i),
+                    _ => None,
+                };
                 if let Some(l) = self.find_local(&id.name) {
                     ExprKind::Local(l)
+                } else if let Some(i) = const_param {
+                    let ty = self
+                        .scope
+                        .owner
+                        .and_then(|o| {
+                            self.tcx.all_generic_params(o).iter().find(|p| p.index == i).and_then(|p| match &p.kind {
+                                GenericParamKind::Const(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_else(Ty::error);
+                    ExprKind::ConstParam(i, ty)
                 } else {
                     match self.classify(e) {
                         Some(t) => self.target_to_expr(t, span),

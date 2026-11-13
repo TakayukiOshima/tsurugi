@@ -73,6 +73,8 @@ pub enum LoopSource {
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Lit(Lit),
+    /// 関数・impl の値引数（`comptime N: usize`）の参照：引数の番号と宣言された型
+    ConstParam(u32, Ty),
     Local(LocalId),
     /// 定義への参照（関数・定数・コンストラクタ）。generic_args は明示された引数
     Path { res: Res, generic_args: Option<Vec<GenericArgHir>> },

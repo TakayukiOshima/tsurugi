@@ -1,0 +1,16 @@
+// 値引数（comptime N: usize）を関数本体・impl の中で値として使う（§10.5）
+fn sum[comptime N: usize](a: [N]i32) -> i32 {
+    let mut s = 0
+    for i in 0..N { s += a[i] }
+    s
+}
+struct Buf[comptime CAP: usize] { data: [CAP]u8, len: usize }
+impl[comptime CAP: usize] Buf[CAP] {
+    fn new() -> Buf[CAP] { Buf { data: [0u8; CAP], len: 0 } }
+    fn capacity(&self) -> usize { CAP }
+}
+const K: usize = comptime { sum([4, 5, 6]) as usize }
+fn main() {
+    let b = Buf[16].new()
+    println("{} {} {} {}", sum([1, 2, 3]), sum[2]([5, 6]), b.capacity(), K)
+}

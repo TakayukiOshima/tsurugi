@@ -624,6 +624,7 @@ impl<'a> FnCtxt<'a> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Lit(l) => self.check_lit(e, l, false, &expect),
+            ExprKind::ConstParam(_, t) => t.clone(),
             ExprKind::Local(l) => {
                 if let Some(floor) = self.comptime_floor {
                     if *l < floor {

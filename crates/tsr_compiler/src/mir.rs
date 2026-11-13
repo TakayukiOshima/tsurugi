@@ -81,6 +81,21 @@ pub enum ConstKind {
     Value(Rc<crate::interp::ConstValue>),
     /// サイズ0の型の値
     Zst,
+    /// 値引数（`comptime N: usize`）の値。単相化時に代入から決まる
+    Param(u32),
+}
+
+/// 値引数の定数を、具体的な代入のもとでの値（整数・bool・char）に置き換える
+pub fn resolve_param_const(substs: &Substs, i: u32, ty: &Ty) -> ConstKind {
+    let v = match substs.get(i as usize) {
+        Some(GenericArg::Const(Const::Val(v))) => *v,
+        _ => 0,
+    };
+    match ty.kind() {
+        TyKind::Bool => ConstKind::Bool(v != 0),
+        TyKind::Char => ConstKind::Char(char::from_u32(v as u32).unwrap_or('\0')),
+        _ => ConstKind::Int(v as u128),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -375,6 +390,7 @@ impl fmt::Display for Operand {
                 ConstKind::ByteStr(_) => write!(f, "const b\"..\""),
                 ConstKind::FnDef(d, _) => write!(f, "fn#{}", d.0),
                 ConstKind::Item(d, _) => write!(f, "const#{}", d.0),
+                ConstKind::Param(i) => write!(f, "param#{}", i),
                 ConstKind::Comptime(d, e, _) => write!(f, "comptime#{}/{}", d.0, e),
                 ConstKind::Closure(d, e, _) => write!(f, "closure#{}/{}", d.0, e),
                 ConstKind::Value(_) => write!(f, "const <value>"),
