@@ -2069,8 +2069,24 @@ impl<'a> FnCtxt<'a> {
         let iter_ty;
         let trf = TraitRef { def: iter_tr, substs: vec![GenericArg::Ty(its.clone())].into() };
         let mut probe = self.inf.clone();
+        // 整数リテラルの範囲（`0..4`）は型が未確定でも反復できる。
+        // 整数型の Range / RangeInclusive の実装はすべて Item = T なので、要素型は T とし、
+        // 実装の選択は整数の既定型が決まった後（単相化時）に行う。
+        let int_range_elem = match its.kind() {
+            TyKind::Adt(d, s) if Some(*d) == self.tcx.lang("Range") || Some(*d) == self.tcx.lang("RangeInclusive") => {
+                let a = self.shallow(&s[0].ty());
+                if matches!(a.kind(), TyKind::Infer(InferTy::Int(_))) {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         if its.is_error() {
             iter_ty = Ty::error();
+        } else if int_range_elem.is_some() {
+            iter_ty = its.clone();
         } else if let SelectResult::Ok(_) = self.tcx.select(&mut probe, &self.env, &trf) {
             self.inf = probe;
             iter_ty = its.clone();
@@ -2094,6 +2110,8 @@ impl<'a> FnCtxt<'a> {
         }
         let item_ty = if iter_ty.is_error() {
             Ty::error()
+        } else if let Some(t) = int_range_elem {
+            t
         } else {
             let td = &self.tcx.traits[&iter_tr];
             let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;

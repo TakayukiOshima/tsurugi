@@ -1,0 +1,27 @@
+// 浮動小数点から整数への飽和変換・128ビット演算・整数リテラルの範囲の反復（§5.9, §5.6）
+use std.intrinsics.black_box
+
+fn main() {
+    let one = black_box(1.0)
+    let big = 1.0e10 * one
+    let neg = -1.0e10 * one
+    println("{} {} {} {}", big as u8, neg as u8, big as i8, neg as i8)
+    println("{} {} {} {}", big as u16, neg as u16, big as i16, neg as i16)
+    println("{} {} {}", (one * 200.7) as u8, (one * -100.2) as i8, (one * 70000.0) as i16)
+    println("{} {}", big as i128, (neg * 1.0e30) as i128)
+    println("{} {}", (3.9e38 * one) as u128, (-1.0 * one) as u128)
+    let nan = black_box(0.0) / black_box(0.0)
+    println("{} {} {}", nan as u8, nan as i16, nan as i128)
+
+    let x = black_box(1i128)
+    let a: i128 = 170141183460469231731687303715884105727 / (x + 6)
+    let b: u128 = 340282366920938463463374607431768211455u128 % (x as u128 + 999)
+    println("{} {} {} {}", a, b, -a / 7, (-a) % 1000)
+    println("{} {}", a as f64, b as f32)
+
+    let mut s = 0
+    for i in 0..4 { s += i }
+    let mut t = 0
+    for i in 1..=4 { t += i }
+    println("{} {}", s, t)
+}

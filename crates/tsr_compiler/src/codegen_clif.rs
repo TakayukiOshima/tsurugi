@@ -912,6 +912,19 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 _ => self.b.ins().ushr(x, y),
             };
         }
+        if p == Prim::I128 && matches!(op, BinOp::Div | BinOp::Rem) {
+            // x64 の Cranelift は 128 ビットの除算を持たないため、compiler-rt / libgcc の関数を呼ぶ
+            let name = match (op, signed) {
+                (BinOp::Div, true) => "__divti3",
+                (BinOp::Div, false) => "__udivti3",
+                (_, true) => "__modti3",
+                _ => "__umodti3",
+            };
+            let f = self.g.rt_func(name, &[types::I128, types::I128], Some(types::I128));
+            let fr = self.fref(f);
+            let c = self.b.ins().call(fr, &[x, y]);
+            return self.b.inst_results(c)[0];
+        }
         let i = self.b.ins();
         match (op, is_float, signed) {
             (BinOp::Add, true, _) => i.fadd(x, y),
@@ -1142,6 +1155,18 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let tf = matches!(tp, Prim::F32 | Prim::F64);
         let r = match (ff, tf) {
             (false, false) => self.int_conv(x, fp, tp, Self::signed(&from)),
+            (false, true) if fp == Prim::I128 => {
+                let name = match (Self::signed(&from), tp) {
+                    (true, Prim::F32) => "__floattisf",
+                    (true, _) => "__floattidf",
+                    (false, Prim::F32) => "__floatuntisf",
+                    (false, _) => "__floatuntidf",
+                };
+                let f = self.g.rt_func(name, &[types::I128], Some(clif_ty(tp)));
+                let fr = self.fref(f);
+                let c = self.b.ins().call(fr, &[x]);
+                self.b.inst_results(c)[0]
+            }
             (false, true) => {
                 if Self::signed(&from) {
                     self.b.ins().fcvt_from_sint(clif_ty(tp), x)
@@ -1150,7 +1175,54 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 }
             }
             (true, false) => {
-                if Self::signed(to) {
+                let signed = Self::signed(to);
+                if matches!(tp, Prim::I8 | Prim::I16) {
+                    // x64 の Cranelift は 8・16 ビットへの飽和変換を持たないため、
+                    // 32 ビットへ飽和変換してから目的の型の範囲に切り詰める
+                    let bits = if tp == Prim::I8 { 8 } else { 16 };
+                    let w = if signed {
+                        let v = self.b.ins().fcvt_to_sint_sat(types::I32, x);
+                        let lo = self.b.ins().iconst(types::I32, -(1i64 << (bits - 1)));
+                        let hi = self.b.ins().iconst(types::I32, (1i64 << (bits - 1)) - 1);
+                        let v = self.b.ins().smax(v, lo);
+                        self.b.ins().smin(v, hi)
+                    } else {
+                        let v = self.b.ins().fcvt_to_uint_sat(types::I32, x);
+                        let hi = self.b.ins().iconst(types::I32, (1i64 << bits) - 1);
+                        self.b.ins().umin(v, hi)
+                    };
+                    self.b.ins().ireduce(clif_ty(tp), w)
+                } else if tp == Prim::I128 {
+                    // 128 ビットへの飽和変換：範囲外と NaN をここで処理し、範囲内だけを libgcc に任せる
+                    let xd = if fp == Prim::F32 { self.b.ins().fpromote(types::F64, x) } else { x };
+                    let (lo_f, hi_f, lo_i, hi_i): (f64, f64, i128, i128) = if signed {
+                        (-(2f64.powi(127)), 2f64.powi(127), i128::MIN, i128::MAX)
+                    } else {
+                        (0.0, 2f64.powi(128), 0, -1)
+                    };
+                    let name = if signed { "__fixdfti" } else { "__fixunsdfti" };
+                    let lo_c = self.b.ins().f64const(lo_f);
+                    let hi_c = self.b.ins().f64const(hi_f);
+                    let zero = self.b.ins().f64const(0.0);
+                    // 範囲内に収めてから変換し（上端は変換後に差し替える）、結果を選ぶ
+                    let clamped = self.b.ins().fmax(xd, lo_c);
+                    let clamped = self.b.ins().fmin(clamped, hi_c);
+                    let is_nan = self.b.ins().fcmp(FloatCC::Unordered, xd, xd);
+                    let safe = self.b.ins().select(is_nan, zero, clamped);
+                    let too_big = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, xd, hi_c);
+                    let too_small = self.b.ins().fcmp(FloatCC::LessThanOrEqual, xd, lo_c);
+                    let safe = self.b.ins().select(too_big, zero, safe);
+                    let f = self.g.rt_func(name, &[types::F64], Some(types::I128));
+                    let fr = self.fref(f);
+                    let c = self.b.ins().call(fr, &[safe]);
+                    let v = self.b.inst_results(c)[0];
+                    let lo_v = self.iconst(Prim::I128, (lo_i) as u128);
+                    let hi_v = self.iconst(Prim::I128, (hi_i) as u128);
+                    let zero_i = self.iconst(Prim::I128, (0) as u128);
+                    let v = self.b.ins().select(too_small, lo_v, v);
+                    let v = self.b.ins().select(too_big, hi_v, v);
+                    self.b.ins().select(is_nan, zero_i, v)
+                } else if signed {
                     self.b.ins().fcvt_to_sint_sat(clif_ty(tp), x)
                 } else {
                     self.b.ins().fcvt_to_uint_sat(clif_ty(tp), x)

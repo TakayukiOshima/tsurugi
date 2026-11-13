@@ -1393,9 +1393,38 @@ pub fn fmt_f64(v: f64) -> String {
         return if v > 0.0 { "inf".into() } else { "-inf".into() };
     }
     if v == v.trunc() && v.abs() < 1e16 {
-        return format!("{}", v as i64).replace("-0", if v.is_sign_negative() && v == 0.0 { "-0" } else { "-0" });
+        if v == 0.0 && v.is_sign_negative() {
+            return "-0".into();
+        }
+        return format!("{}", v as i64);
     }
-    format!("{}", v)
+    // ランタイム（tsr_fmt_f64）と同じく、往復で同じ値に戻る最小の精度で C の `%.*g` 形式にする
+    for prec in 1..=17usize {
+        let s = fmt_g(v, prec);
+        if s.parse::<f64>().ok() == Some(v) || prec == 17 {
+            return s;
+        }
+    }
+    unreachable!()
+}
+
+/// C の `printf("%.*g", prec, v)` と同じ文字列を作る（有限の値のみ）
+fn fmt_g(v: f64, prec: usize) -> String {
+    let e = format!("{:.*e}", prec - 1, v);
+    let (mant, exp) = e.split_once('e').unwrap();
+    let x: i32 = exp.parse().unwrap();
+    let strip = |s: &str| -> String {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if x < -4 || x >= prec as i32 {
+        format!("{}e{}{:02}", strip(mant), if x < 0 { '-' } else { '+' }, x.abs())
+    } else {
+        strip(&format!("{:.*}", (prec as i32 - 1 - x) as usize, v))
+    }
 }
 
 // ---------------- コンパイラから使う入口 ----------------
