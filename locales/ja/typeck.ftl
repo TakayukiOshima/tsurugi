@@ -77,3 +77,6 @@ typeck-no-trait-method = トレイト `{ $trait }` にメソッド `{ $name }` �
 unsafe-call-requires-unsafe = unsafe 関数 `{ $name }` の呼出しには `unsafe` ブロックが必要です
     .fix = 文書化された安全条件を確認したうえで `unsafe { ... }` で囲んでください
 unsafe-deref-raw = 生ポインタの参照外しには `unsafe` ブロックが必要です
+typeck-overlapping-impls = トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています
+    .first = 最初の実装はここです
+typeck-dyn-unsupported = `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください

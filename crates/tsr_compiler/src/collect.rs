@@ -146,6 +146,8 @@ impl Tcx {
                 }
             },
             T::Dyn(bounds) => {
+                // v0.1 では vtable を生成しないため、型の段階で拒否する
+                self.emit(Diagnostic::error("E2019", "typeck-dyn-unsupported").span(t.span));
                 let Some(b) = bounds.first() else { return Ty::error() };
                 match self.lower_trait_path(scope, b, Ty::error(), elided, holes) {
                     Some(tr) => Ty::new(TyKind::Dyn(tr.def, tr.substs)),
@@ -974,8 +976,47 @@ impl Tcx {
     }
 
     /// トレイト実装の検査：必須メソッドの有無、シグネチャの一致、孤児規則
+    /// 2つのトレイト実装が同じ型に当てはまりうるか（一貫性：実装の重なりの禁止）
+    fn impls_overlap(&self, a: DefId, b: DefId) -> bool {
+        use crate::typeck::infer::InferTables;
+        use crate::typeck::traits::{ParamEnv, SelectResult};
+        let (Some(ta), Some(tb)) = (&self.impls[&a].trait_ref, &self.impls[&b].trait_ref) else { return false };
+        let mut inf = InferTables::default();
+        let sa = self.fresh_substs_for(&mut inf, a);
+        let sb = self.fresh_substs_for(&mut inf, b);
+        let ra = subst_substs(&ta.substs, &sa);
+        let rb = subst_substs(&tb.substs, &sb);
+        if inf.unify_substs(&ra, &rb).is_err() {
+            return false;
+        }
+        // 型が一致しても、どちらかの境界が満たされないことが分かれば重ならない
+        for (imp, s) in [(a, &sa), (b, &sb)] {
+            for p in self.param_env(imp).preds {
+                let tr = TraitRef { def: p.def, substs: subst_substs(&p.substs, s) };
+                if matches!(self.select(&mut inf, &ParamEnv::default(), &tr), SelectResult::NoImpl) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn check_impls(&self) {
         for (tr, imps) in &self.trait_impls {
+            for (i, a) in imps.iter().enumerate() {
+                for b in &imps[i + 1..] {
+                    if self.impls_overlap(*a, *b) {
+                        let ib = &self.impls[b];
+                        self.emit(
+                            Diagnostic::error("E2052", "typeck-overlapping-impls")
+                                .arg("trait", self.def_name(*tr))
+                                .arg("ty", self.ty_str(&ib.self_ty))
+                                .span(ib.span)
+                                .label(self.impls[a].span, "typeck-overlapping-impls.first"),
+                        );
+                    }
+                }
+            }
             let td = &self.traits[tr];
             for imp in imps {
                 let id = &self.impls[imp];

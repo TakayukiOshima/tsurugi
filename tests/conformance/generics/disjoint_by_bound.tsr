@@ -1,0 +1,13 @@
+// expect: ok
+// §8.6 境界が満たされない型については重ならない
+trait Marker {}
+impl Marker for u8 {}
+trait Describe { fn describe(&self) -> i32 }
+impl[T: Marker] Describe for T { fn describe(&self) -> i32 { 1 } }
+impl Describe for bool { fn describe(&self) -> i32 { 2 } }
+struct Meters(f64)
+impl Meters { fn from_feet(f: f64) -> Meters { Meters(f * 0.3048) } }
+fn main() {
+    assert(5u8.describe() == 1 && true.describe() == 2)
+    assert(Meters.from_feet(10.0).0 > 3.0)    // §3.3 タプル構造体の関連関数
+}

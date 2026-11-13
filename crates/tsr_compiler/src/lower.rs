@@ -185,7 +185,14 @@ impl<'t> Lowerer<'t> {
                     _ => None,
                 }
             }
-            ast::ExprKind::Field(base, name) => match self.classify(base)? {
+            ast::ExprKind::Field(base, name) => match self.classify(base).map(|b| match b {
+                // タプル構造体・単位構造体の名前は値（コンストラクタ）でもあるが、
+                // `Meters.from_feet(…)` のような関連項目への参照では型として扱う
+                Target::Value(Res::Def(d), None) if self.tcx.def(d).kind == DefKind::Struct => {
+                    self.target_of_type_def(d, None, base.span).unwrap_or(b)
+                }
+                b => b,
+            })? {
                 Target::Module(m) => {
                     if let Some(r) = self.tcx.lookup_in_module(m, &name.name, Ns::Value, self.scope.module) {
                         return Some(Target::Value(r, None));

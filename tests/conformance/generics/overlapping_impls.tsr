@@ -1,0 +1,6 @@
+// expect: error E2052
+// §8.6 同じトレイトの実装が同じ型に重なってはならない
+trait Describe { fn describe(&self) -> i32 }
+impl[T: Clone] Describe for T { fn describe(&self) -> i32 { 1 } }
+impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
+fn main() {}

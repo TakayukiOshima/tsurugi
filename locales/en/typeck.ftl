@@ -77,3 +77,6 @@ typeck-no-trait-method = trait `{ $trait }` has no method `{ $name }`
 unsafe-call-requires-unsafe = call to unsafe function `{ $name }` requires an `unsafe` block
     .fix = wrap the operation in `unsafe { ... }` after checking the documented safety conditions
 unsafe-deref-raw = dereference of a raw pointer requires an `unsafe` block
+typeck-overlapping-impls = conflicting implementations of trait `{ $trait }` for type `{ $ty }`
+    .first = first implementation here
+typeck-dyn-unsupported = `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum

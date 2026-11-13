@@ -1,0 +1,5 @@
+// expect: error E2019
+// §8.10 v0.1 ではトレイトオブジェクトは未対応
+trait Shape { fn area(&self) -> f64 }
+fn total(s: &dyn Shape) -> f64 { s.area() }
+fn main() {}
