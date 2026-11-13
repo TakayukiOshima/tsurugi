@@ -1,0 +1,1403 @@
+# 付録D　標準ライブラリ API
+
+> この付録は `scripts/gen_spec_appendix.py` が `library/std` から生成する。直接編集しないこと。
+
+標準ライブラリの構成と規範的な要件は [第13章](13-stdlib.md) を参照。ここでは各モジュールの公開項目のシグネチャと説明を列挙する。`impl` ブロックの中の項目は、その `impl` の見出しの下に示す。`prim` モジュールは基本型の実装を一括生成したもので、`i32` の節で代表させる。
+
+## `std.prelude`
+
+すべてのモジュールで自動的に使える名前
+
+```tsurugi
+pub use std.option.Option
+pub use std.option.Option.{Some, None}
+pub use std.result.Result
+pub use std.result.Result.{Ok, Err}
+pub use std.vec.Vec
+pub use std.string.String
+pub use std.boxed.Box
+pub use std.rc.Rc
+pub use std.clone.Clone
+pub use std.marker.Copy
+pub use std.default.Default
+pub use std.cmp.{Eq, Ord, Ordering}
+pub use std.ops.Drop
+pub use std.iter.{Iterator, IntoIterator}
+pub use std.fmt.{Display, Debug}
+pub use std.convert.{From, Into}
+pub use std.str.FromStr
+pub use std.collections.HashMap
+pub use std.hash.Hash
+```
+
+## `std.option`
+
+値の欠如を表す型（null の代わり、L-T-02）
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub enum Option[T]
+```
+
+**`impl[T] Option[T]`**
+
+- `pub fn is_some(&self) -> bool`
+- `pub fn is_none(&self) -> bool`
+- `@track_caller pub fn unwrap(self) -> T`
+- `@track_caller pub fn expect(self, msg: &str) -> T`
+- `pub fn unwrap_or(self, default: T) -> T`
+- `pub fn ok_or[E](self, err: E) -> Result[T, E]`
+- `pub fn as_ref(&self) -> Option[&T]`
+- `pub fn as_mut(&mut self) -> Option[&mut T]`
+- `pub fn take(&mut self) -> Option[T]`
+- `pub fn map[U](self, f: fn(T) -> U) -> Option[U]`
+- `pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U]`
+
+**`impl[T: std.default.Default] Option[T]`**
+
+- `pub fn unwrap_or_default(self) -> T`
+
+**`impl[T] std.default.Default for Option[T]`**
+
+- `fn default() -> Option[T]`
+
+## `std.result`
+
+回復可能なエラー（L-E-01）。戻り値の Result を捨てるとコンパイルエラーになる（L-E-02）。
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub enum Result[T, E]
+```
+
+**`impl[T, E] Result[T, E]`**
+
+- `pub fn is_ok(&self) -> bool`
+- `pub fn is_err(&self) -> bool`
+- `pub fn ok(self) -> Option[T]`
+- `pub fn err(self) -> Option[E]`
+- `pub fn unwrap_or(self, default: T) -> T`
+- `pub fn as_ref(&self) -> Result[&T, &E]`
+- `pub fn map[U](self, f: fn(T) -> U) -> Result[U, E]`
+- `pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F]`
+
+**`impl[T, E: std.fmt.Debug] Result[T, E]`**
+
+- `@track_caller pub fn unwrap(self) -> T`
+- `@track_caller pub fn expect(self, msg: &str) -> T`
+
+**`impl[T, E: std.fmt.Display] Result[T, E]`**
+
+- `pub fn context(self, msg: &str) -> Result[T, std.error.Error]` — 元のエラーを保持したまま説明を追加する（L-E-04）
+
+## `std.cmp`
+
+比較トレイト。== は Eq.eq、< などは Ord の lt/le/gt/ge になる。
+
+```tsurugi
+pub trait Eq
+```
+
+- `fn eq(&self, other: &Self) -> bool`
+- `fn ne(&self, other: &Self) -> bool`
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub enum Ordering
+```
+
+**`impl Eq for Ordering`**
+
+- `fn eq(&self, other: &Ordering) -> bool`
+
+**`impl Ordering`**
+
+- `pub fn reverse(self) -> Ordering`
+- `pub fn is_lt(self) -> bool`
+- `pub fn is_eq(self) -> bool`
+- `pub fn is_gt(self) -> bool`
+
+```tsurugi
+pub trait Ord: Eq
+```
+
+- `fn cmp(&self, other: &Self) -> Ordering`
+- `fn lt(&self, other: &Self) -> bool`
+- `fn le(&self, other: &Self) -> bool`
+- `fn gt(&self, other: &Self) -> bool`
+- `fn ge(&self, other: &Self) -> bool`
+
+```tsurugi
+pub fn max[T: Ord](a: T, b: T) -> T
+```
+
+```tsurugi
+pub fn min[T: Ord](a: T, b: T) -> T
+```
+
+**`impl['a, T: Eq] Eq for &'a T`**
+
+- `fn eq(&self, other: &Self) -> bool`
+
+**`impl['a, T: Ord] Ord for &'a T`**
+
+- `fn cmp(&self, other: &Self) -> Ordering`
+
+**`impl Eq for ()`**
+
+- `fn eq(&self, other: &()) -> bool`
+
+**`impl[A: Eq, B: Eq] Eq for (A, B)`**
+
+- `fn eq(&self, other: &(A, B)) -> bool`
+
+## `std.clone`
+
+```tsurugi
+pub trait Clone
+```
+
+- `fn clone(&self) -> Self`
+
+**`impl['a, T] Clone for &'a T`**
+
+- `fn clone(&self) -> Self`
+
+**`impl[T] Clone for *const T`**
+
+- `fn clone(&self) -> Self`
+
+**`impl[T] Clone for *mut T`**
+
+- `fn clone(&self) -> Self`
+
+- `impl['a, T] std.marker.Copy for &'a T {}`
+
+## `std.marker`
+
+マーカートレイト
+
+```tsurugi
+pub trait Copy: std.clone.Clone
+```
+
+## `std.default`
+
+```tsurugi
+pub trait Default
+```
+
+- `fn default() -> Self`
+
+## `std.convert`
+
+```tsurugi
+pub trait From[T]
+```
+
+- `fn from(value: T) -> Self`
+
+```tsurugi
+pub trait Into[T]
+```
+
+- `fn into(self) -> T`
+
+```tsurugi
+pub trait AsRef[T]
+```
+
+- `fn as_ref(&self) -> &T`
+
+## `std.ops`
+
+演算子トレイトと範囲型
+
+```tsurugi
+pub trait Drop
+```
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub trait Deref
+```
+
+- `type Target`
+- `fn deref(&self) -> &Self.Target`
+
+```tsurugi
+pub trait Index[Idx]
+```
+
+- `type Output`
+- `@track_caller fn index(&self, idx: Idx) -> &Self.Output`
+
+```tsurugi
+pub trait IndexMut[Idx]: Index[Idx]
+```
+
+- `@track_caller fn index_mut(&mut self, idx: Idx) -> &mut Self.Output`
+
+```tsurugi
+pub trait Add
+```
+
+- `type Output`
+- `fn add(self, rhs: Self) -> Self.Output`
+
+```tsurugi
+pub trait Sub
+```
+
+- `type Output`
+- `fn sub(self, rhs: Self) -> Self.Output`
+
+```tsurugi
+pub trait Mul
+```
+
+- `type Output`
+- `fn mul(self, rhs: Self) -> Self.Output`
+
+```tsurugi
+pub trait Div
+```
+
+- `type Output`
+- `fn div(self, rhs: Self) -> Self.Output`
+
+```tsurugi
+pub trait Rem
+```
+
+- `type Output`
+- `fn rem(self, rhs: Self) -> Self.Output`
+
+```tsurugi
+pub trait Neg
+```
+
+- `type Output`
+- `fn neg(self) -> Self.Output`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Range[T]
+```
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct RangeInclusive[T]
+```
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub struct RangeFrom[T]
+```
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub struct RangeTo[T]
+```
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub struct RangeToInclusive[T]
+```
+
+```tsurugi
+@derive(Debug, Clone, Copy)
+pub struct RangeFull
+```
+
+**`impl[T: std.cmp.Ord] Range[T]`**
+
+- `pub fn contains(&self, v: &T) -> bool`
+
+**`impl[T: std.cmp.Ord] RangeInclusive[T]`**
+
+- `pub fn contains(&self, v: &T) -> bool`
+
+## `std.iter`
+
+反復子
+
+```tsurugi
+pub trait Iterator
+```
+
+- `type Item`
+- `fn next(&mut self) -> Option[Self.Item]`
+- `fn count(mut self) -> usize`
+- `fn last(mut self) -> Option[Self.Item]`
+- `fn nth(&mut self, n: usize) -> Option[Self.Item]`
+- `fn enumerate(self) -> Enumerate[Self]`
+- `fn take(self, n: usize) -> Take[Self]`
+- `fn skip(self, n: usize) -> Skip[Self]`
+- `fn step_by(self, step: usize) -> StepBy[Self]`
+- `fn zip[U: Iterator](self, other: U) -> Zip[Self, U]`
+- `fn to_vec(mut self) -> Vec[Self.Item]`
+- `fn map[B](self, f: fn(Self.Item) -> B) -> Map[Self, B]`
+- `fn filter(self, f: fn(&Self.Item) -> bool) -> Filter[Self]`
+- `fn fold[B](mut self, init: B, f: fn(B, Self.Item) -> B) -> B`
+- `fn any(&mut self, f: fn(Self.Item) -> bool) -> bool`
+- `fn all(&mut self, f: fn(Self.Item) -> bool) -> bool`
+
+```tsurugi
+pub trait IntoIterator
+```
+
+- `type Item`
+- `type IntoIter`
+- `fn into_iter(self) -> Self.IntoIter`
+
+```tsurugi
+pub struct Enumerate[I]
+```
+
+**`impl[I: Iterator] Iterator for Enumerate[I]`**
+
+- `type Item = (usize, I.Item)`
+- `fn next(&mut self) -> Option[(usize, I.Item)]`
+
+```tsurugi
+pub struct Take[I]
+```
+
+**`impl[I: Iterator] Iterator for Take[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Skip[I]
+```
+
+**`impl[I: Iterator] Iterator for Skip[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct StepBy[I]
+```
+
+**`impl[I: Iterator] Iterator for StepBy[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Zip[A, B]
+```
+
+**`impl[A: Iterator, B: Iterator] Iterator for Zip[A, B]`**
+
+- `type Item = (A.Item, B.Item)`
+- `fn next(&mut self) -> Option[(A.Item, B.Item)]`
+
+```tsurugi
+pub struct Map[I: Iterator, B]
+```
+
+**`impl[I: Iterator, B] Iterator for Map[I, B]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+```tsurugi
+pub struct Filter[I: Iterator]
+```
+
+**`impl[I: Iterator] Iterator for Filter[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+## `std.mem`
+
+メモリ操作
+
+```tsurugi
+pub fn size_of[T]() -> usize
+```
+
+```tsurugi
+pub fn align_of[T]() -> usize
+```
+
+```tsurugi
+pub fn forget[T](v: T)
+```
+
+```tsurugi
+pub fn replace[T](dest: &mut T, v: T) -> T
+```
+dest の値を v に置き換え、元の値を返す
+
+```tsurugi
+pub fn swap[T](a: &mut T, b: &mut T)
+```
+
+```tsurugi
+pub fn take[T: std.default.Default](dest: &mut T) -> T
+```
+
+```tsurugi
+pub fn drop[T](v: T)
+```
+
+## `std.ptr`
+
+生ポインタ
+
+**`impl[T] *const T`**
+
+- `pub fn add(self, n: usize) -> *const T`
+- `pub fn is_null(self) -> bool`
+- `pub unsafe fn read(self) -> T` — # Safety self は初期化済みの T を指す、整列した有効なポインタであること。
+
+**`impl[T] *mut T`**
+
+- `pub fn add(self, n: usize) -> *mut T`
+- `pub fn is_null(self) -> bool`
+- `pub unsafe fn read(self) -> T` — # Safety self は初期化済みの T を指す、整列した有効なポインタであること。
+- `pub unsafe fn write(self, v: T)` — # Safety self は T を書き込める整列した有効な領域を指すこと。元の値は解放されない。
+
+```tsurugi
+pub fn null[T]() -> *const T
+```
+
+```tsurugi
+pub fn null_mut[T]() -> *mut T
+```
+
+```tsurugi
+pub fn dangling[T]() -> *mut T
+```
+確保していない、整列済みのダミーポインタ（長さ0の Vec 用）
+
+## `std.intrinsics`
+
+コンパイラ組込み関数。本体はコード生成とコンパイル時評価インタプリタが実装する。
+
+## `std.meta`
+
+コンパイル時の型情報（基本設計書 8.2）。実行時リフレクションではなく、 type_info[T]() はコンパイル時に確定する定数データを返す。
+
+```tsurugi
+@derive(Debug, Eq, Clone, Copy)
+pub enum TypeKind
+```
+
+```tsurugi
+pub struct FieldInfo
+```
+
+```tsurugi
+pub struct TypeInfo
+```
+
+```tsurugi
+pub fn type_info[T]() -> TypeInfo
+```
+
+**`impl TypeInfo`**
+
+- `pub fn field_count(&self) -> usize`
+- `pub fn has_field(&self, name: &str) -> bool`
+
+## `std.fmt`
+
+書式化。print / println / format の書式文字列はコンパイル時に検査される（L-T-07）。
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Error
+```
+
+```tsurugi
+pub type Result = std.result.Result[(), Error]
+```
+
+```tsurugi
+pub struct Formatter
+```
+
+**`impl Formatter`**
+
+- `pub fn new() -> Formatter`
+- `pub fn write_str(&mut self, s: &str) -> Result`
+- `pub fn write_char(&mut self, c: char) -> Result`
+- `pub fn as_str(&self) -> &str`
+
+```tsurugi
+pub trait Display
+```
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait Debug
+```
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub fn print_formatter(f: Formatter, newline: bool, stderr: bool)
+```
+
+```tsurugi
+pub fn finish(f: Formatter) -> String
+```
+
+**`impl['a, T: Display] Display for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Debug] Debug for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Display] Display for &'a mut T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Debug] Debug for &'a mut T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Display for str`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for str`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Display for bool`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for bool`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Display for char`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for char`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for ()`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[A: Debug, B: Debug] Debug for (A, B)`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[A: Debug, B: Debug, C: Debug] Debug for (A, B, C)`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[T: Debug] Debug for []T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[T: Debug, comptime N: usize] Debug for [N]T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[T] Debug for *const T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl[T] Debug for *mut T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result
+```
+
+```tsurugi
+pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result
+```
+
+```tsurugi
+pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result
+```
+
+```tsurugi
+pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result
+```
+
+```tsurugi
+pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result
+```
+
+```tsurugi
+pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result
+```
+
+**`impl Display for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Display for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl Debug for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+## `std.hash`
+
+ハッシュ。既定のハッシュ関数は SipHash-1-3（ハッシュ衝突攻撃への耐性、詳細設計書 12.4）
+
+```tsurugi
+pub trait Hash
+```
+
+- `fn hash(&self, h: &mut Hasher)`
+
+```tsurugi
+pub struct Hasher
+```
+SipHash-1-3
+
+**`impl Hasher`**
+
+- `pub fn new_with_keys(k0: u64, k1: u64) -> Hasher`
+- `pub fn new() -> Hasher`
+- `fn round(&mut self)`
+- `fn process(&mut self, m: u64)`
+- `pub fn write_u8(&mut self, b: u8)`
+- `pub fn write(&mut self, bytes: &[]u8)`
+- `pub fn write_u64(&mut self, v: u64)`
+- `pub fn finish(&self) -> u64`
+
+```tsurugi
+pub fn hash_of[T: Hash](v: &T) -> u64
+```
+
+**`impl Hash for str`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl Hash for String`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl Hash for bool`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl Hash for char`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl['a, T: Hash] Hash for &'a T`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl[T: Hash] Hash for []T`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl[T: Hash] Hash for Vec[T]`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+**`impl[A: Hash, B: Hash] Hash for (A, B)`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
+## `std.slice`
+
+スライス。添字アクセスは範囲検査され、範囲外はパニックする（L-M-04）
+
+**`impl[T] []T`**
+
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn as_ptr(&self) -> *const T`
+- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn first(&self) -> Option[&T]`
+- `pub fn last(&self) -> Option[&T]`
+- `pub fn iter(&self) -> Iter[T]`
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, T]` — 要素を可変参照で順に返す反復子
+- `pub fn swap(&mut self, a: usize, b: usize)`
+- `pub fn reverse(&mut self)`
+- `pub fn split_at(&self, mid: usize) -> (&[]T, &[]T)`
+- `pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T)`
+
+**`impl[T: std.cmp.Eq] []T`**
+
+- `pub fn contains(&self, x: &T) -> bool`
+
+**`impl[T: std.cmp.Ord] []T`**
+
+- `pub fn sort(&mut self)` — 挿入ソート（安定）。v0.1 の簡易実装
+- `pub fn binary_search(&self, x: &T) -> Result[usize, usize]`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for []T`**
+
+- `fn eq(&self, other: &[]T) -> bool`
+
+**`impl[T] std.ops.Index[std.ops.Range[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.Range[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.Range[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T`
+
+**`impl[T] std.ops.Index[std.ops.RangeTo[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
+
+```tsurugi
+pub struct Iter['a, T]
+```
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct IterMut['a, T]
+```
+スライスの要素を可変参照で返す反復子。`IterMut['a, T]` が生きている間、元のスライスは可変借用されたままになる
+
+**`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut []T`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = IterMut['a, T]`
+- `fn into_iter(self) -> IterMut['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a []T`**
+
+- `type Item = &'a T`
+- `type IntoIter = Iter['a, T]`
+- `fn into_iter(self) -> Iter['a, T]`
+
+## `std.str`
+
+文字列スライス（常に有効な UTF-8）
+
+**`impl str`**
+
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn as_bytes(&self) -> &[]u8`
+- `pub fn as_ptr(&self) -> *const u8`
+- `pub fn to_string(&self) -> String`
+- `pub fn chars(&self) -> Chars`
+- `pub fn bytes(&self) -> std.slice.Iter[u8]`
+- `pub fn starts_with(&self, p: &str) -> bool`
+- `pub fn ends_with(&self, p: &str) -> bool`
+- `pub fn find(&self, p: &str) -> Option[usize]`
+- `pub fn contains(&self, p: &str) -> bool`
+- `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
+- `pub fn trim(&self) -> &str`
+- `pub fn trim_start(&self) -> &str`
+- `pub fn trim_end(&self) -> &str`
+- `pub fn split['a](&'a self, sep: &'a str) -> Split['a]`
+- `pub fn lines(&self) -> Split`
+- `pub fn parse[F: FromStr](&self) -> Result[F, F.Err]`
+- `pub fn repeat(&self, n: usize) -> String`
+- `pub fn to_uppercase(&self) -> String`
+- `pub fn to_lowercase(&self) -> String`
+
+**`impl std.cmp.Eq for str`**
+
+- `fn eq(&self, other: &str) -> bool`
+
+**`impl std.cmp.Ord for str`**
+
+- `fn cmp(&self, other: &str) -> std.cmp.Ordering`
+
+```tsurugi
+pub struct Chars['a]
+```
+
+**`impl['a] std.iter.Iterator for Chars['a]`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+```tsurugi
+pub struct Split['a]
+```
+
+**`impl['a] std.iter.Iterator for Split['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub trait FromStr
+```
+文字列からの変換（str.parse で使う）
+
+- `type Err`
+- `fn from_str(s: &str) -> Result[Self, Self.Err]`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseIntError
+```
+
+**`impl std.fmt.Display for ParseIntError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError]
+```
+10進の整数を解析する（符号付き）。範囲は [min, max]
+
+## `std.string`
+
+所有する文字列（UTF-8）
+
+```tsurugi
+pub struct String
+```
+
+**`impl String`**
+
+- `pub fn new() -> String`
+- `pub fn with_capacity(n: usize) -> String`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn as_str(&self) -> &str`
+- `pub fn as_bytes(&self) -> &[]u8`
+- `pub fn push_str(&mut self, s: &str)`
+- `pub fn push(&mut self, c: char)`
+- `pub fn clear(&mut self)`
+- `pub fn into_bytes(self) -> Vec[u8]`
+
+**`impl std.ops.Deref for String`**
+
+- `type Target = str`
+- `fn deref(&self) -> &str`
+
+**`impl['a] std.convert.From[&'a str] for String`**
+
+- `fn from(s: &str) -> String`
+
+**`impl std.clone.Clone for String`**
+
+- `fn clone(&self) -> String`
+
+**`impl std.cmp.Eq for String`**
+
+- `fn eq(&self, other: &String) -> bool`
+
+**`impl std.cmp.Ord for String`**
+
+- `fn cmp(&self, other: &String) -> std.cmp.Ordering`
+
+**`impl std.fmt.Display for String`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for String`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.default.Default for String`**
+
+- `fn default() -> String`
+
+## `std.vec`
+
+可変長配列（ヒープ確保）
+
+```tsurugi
+pub struct Vec[T]
+```
+
+**`impl[T] Vec[T]`**
+
+- `pub fn new() -> Vec[T]`
+- `pub fn with_capacity(n: usize) -> Vec[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn capacity(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn reserve(&mut self, additional: usize)`
+- `pub fn push(&mut self, value: T)`
+- `pub fn pop(&mut self) -> Option[T]`
+- `pub fn as_slice(&self) -> &[]T`
+- `pub fn as_mut_slice(&mut self) -> &mut []T`
+- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn first(&self) -> Option[&T]`
+- `pub fn last(&self) -> Option[&T]`
+- `pub fn clear(&mut self)`
+- `@track_caller pub fn insert(&mut self, index: usize, value: T)`
+- `@track_caller pub fn remove(&mut self, index: usize) -> T`
+- `pub fn swap(&mut self, a: usize, b: usize)`
+- `pub fn reverse(&mut self)`
+- `pub fn truncate(&mut self, n: usize)`
+- `pub fn iter(&self) -> std.slice.Iter[T]`
+
+**`impl[T: std.clone.Clone] Vec[T]`**
+
+- `pub fn extend_from_slice(&mut self, s: &[]T)`
+- `pub fn from_slice(s: &[]T) -> Vec[T]`
+- `pub fn repeat_value(value: T, n: usize) -> Vec[T]`
+
+**`impl[T: std.cmp.Eq] Vec[T]`**
+
+- `pub fn contains(&self, x: &T) -> bool`
+
+**`impl[T: std.cmp.Ord] Vec[T]`**
+
+- `pub fn sort(&mut self)`
+
+**`impl[T] std.ops.Drop for Vec[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.ops.Deref for Vec[T]`**
+
+- `type Target = []T`
+- `fn deref(&self) -> &[]T`
+
+**`impl[T] std.ops.Index[usize] for Vec[T]`**
+
+- `type Output = T`
+- `fn index(&self, i: usize) -> &T`
+
+**`impl[T] std.ops.IndexMut[usize] for Vec[T]`**
+
+- `fn index_mut(&mut self, i: usize) -> &mut T`
+
+**`impl[T] std.ops.Index[std.ops.Range[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.Range[usize]) -> &[]T`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for Vec[T]`**
+
+- `fn clone(&self) -> Vec[T]`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Vec[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for Vec[T]`**
+
+- `fn eq(&self, other: &Vec[T]) -> bool`
+
+**`impl[T] std.default.Default for Vec[T]`**
+
+- `fn default() -> Vec[T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+
+**`impl[T] std.iter.IntoIterator for Vec[T]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.ops.Drop for IntoIter[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut Vec[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = std.slice.IterMut['a, T]`
+- `fn into_iter(self) -> std.slice.IterMut['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a Vec[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = std.slice.Iter['a, T]`
+- `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+## `std.boxed`
+
+ヒープ上の単一の値
+
+```tsurugi
+pub struct Box[T]
+```
+
+**`impl[T] Box[T]`**
+
+- `pub fn new(v: T) -> Box[T]`
+- `pub fn into_raw(b: Box[T]) -> *mut T`
+- `pub unsafe fn from_raw(p: *mut T) -> Box[T]` — Box.into_raw が返したポインタから Box を作り直す。  # Safety p は Box.into_raw の戻り値で、まだ Box に戻していないこと。
+- `pub fn get(&self) -> &T`
+- `pub fn get_mut(&mut self) -> &mut T`
+- `pub fn set(&mut self, v: T)`
+- `pub fn into_inner(self) -> T`
+
+**`impl[T] std.ops.Deref for Box[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.Drop for Box[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for Box[T]`**
+
+- `fn clone(&self) -> Box[T]`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Box[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.fmt.Display] std.fmt.Display for Box[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for Box[T]`**
+
+- `fn eq(&self, other: &Box[T]) -> bool`
+
+## `std.rc`
+
+単一スレッド用の参照カウント（L-M-08）
+
+```tsurugi
+pub struct Rc[T]
+```
+
+**`impl[T] Rc[T]`**
+
+- `pub fn new(v: T) -> Rc[T]`
+- `pub fn strong_count(this: &Rc[T]) -> usize`
+- `pub fn get(&self) -> &T`
+
+**`impl[T] std.clone.Clone for Rc[T]`**
+
+- `fn clone(&self) -> Rc[T]`
+
+**`impl[T] std.ops.Deref for Rc[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.Drop for Rc[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Rc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+## `std.collections`
+
+コレクション：HashMap（開番地法・線形探索。v0.1 の簡易実装）
+
+```tsurugi
+pub struct HashMap[K: Hash + Eq, V]
+```
+
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `pub fn new() -> HashMap[K, V]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `fn index_of(&self, k: &K) -> usize`
+- `fn grow(&mut self)`
+- `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 値を挿入する。既にあれば古い値を返す
+- `pub fn get(&self, k: &K) -> Option[&V]`
+- `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
+- `pub fn contains_key(&self, k: &K) -> bool`
+- `pub fn remove(&mut self, k: &K) -> Option[V]`
+- `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
+- `pub fn entries(&self) -> Vec[(&K, &V)]`
+
+**`impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V]`**
+
+- `fn default() -> HashMap[K, V]`
+
+## `std.error`
+
+アプリケーション向けの汎用エラー型（基本設計書 7.1）
+
+```tsurugi
+@derive(Clone)
+pub struct Error
+```
+
+**`impl Error`**
+
+- `pub fn new(msg: &str) -> Error`
+- `pub fn with_context(ctx: &str, cause: String) -> Error`
+- `pub fn message(&self) -> &str`
+
+**`impl std.fmt.Debug for Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Display for Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.convert.From[std.str.ParseIntError] for Error`**
+
+- `fn from(e: std.str.ParseIntError) -> Error`
+
+**`impl std.convert.From[std.fs.IoError] for Error`**
+
+- `fn from(e: std.fs.IoError) -> Error`
+
+**`impl['a] std.convert.From[&'a str] for Error`**
+
+- `fn from(s: &str) -> Error`
+
+**`impl std.convert.From[String] for Error`**
+
+- `fn from(s: String) -> Error`
+
+## `std.panic`
+
+パニック（回復不能なエラー）。フックを実行した後、プロセスを即時停止する（L-E-03, L-E-05）
+
+```tsurugi
+pub struct PanicInfo['a]
+```
+
+```tsurugi
+pub fn set_hook(hook: fn(&PanicInfo))
+```
+パニックフックを登録する。停止前に呼ばれ、ログ出力などに使う
+
+```tsurugi
+pub fn default_hook(info: &PanicInfo)
+```
+
+```tsurugi
+pub fn panic_impl(msg: &str, location: &str) -> !
+```
+
+```tsurugi
+pub fn panic_formatter(f: std.fmt.Formatter, location: &str) -> !
+```
+
+## `std.process`
+
+プロセス
+
+```tsurugi
+pub fn exit(code: i32) -> !
+```
+
+```tsurugi
+pub fn abort() -> !
+```
+
+```tsurugi
+pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
+```
+main が Err を返したときの報告（終了コード 1）
+
+## `std.env`
+
+コマンドライン引数・環境変数
+
+```tsurugi
+pub fn args() -> Vec[String]
+```
+
+```tsurugi
+pub fn var(name: &str) -> Option[String]
+```
+
+## `std.fs`
+
+ファイル入出力（v0.1 は全体の読み書きのみ）
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct IoError
+```
+
+**`impl std.fmt.Display for IoError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn read_to_string(path: &str) -> Result[String, IoError]
+```
+
+```tsurugi
+pub fn write(path: &str, data: &str) -> Result[(), IoError]
+```
+
+## `std.time`
+
+時刻
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Instant
+```
+
+**`impl Instant`**
+
+- `pub fn now() -> Instant`
+- `pub fn elapsed_ns(&self) -> u64`
+- `pub fn elapsed_ms(&self) -> u64`
+
+## `std.sys`
+
+OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。実装は runtime/tsr_rt.c。
+
+## `std.prim`
+
+**`impl std.fmt.Display for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Debug for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.clone.Clone for i32`**
+
+- `fn clone(&self) -> i32`
+
+**`impl std.cmp.Eq for i32`**
+
+- `fn eq(&self, other: &i32) -> bool`
+
+**`impl std.cmp.Ord for i32`**
+
+- `fn cmp(&self, other: &i32) -> std.cmp.Ordering`
+- `fn lt(&self, other: &i32) -> bool`
+- `fn le(&self, other: &i32) -> bool`
+- `fn gt(&self, other: &i32) -> bool`
+- `fn ge(&self, other: &i32) -> bool`
+
+**`impl std.default.Default for i32`**
+
+- `fn default() -> i32`
+
+**`impl std.hash.Hash for i32`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
+
+**`impl std.str.FromStr for i32`**
+
+- `type Err = std.str.ParseIntError`
+- `fn from_str(s: &str) -> Result[i32, std.str.ParseIntError]`
+
+**`impl i32`**
+
+- `pub const MIN: i32 = -2147483647 - 1`
+- `pub const MAX: i32 = 2147483647`
+- `pub fn min(self, other: i32) -> i32`
+- `pub fn max(self, other: i32) -> i32`
+- `pub fn pow(self, exp: u32) -> i32`
+- `pub fn wrapping_add(self, other: i32) -> i32`
+- `pub fn wrapping_sub(self, other: i32) -> i32`
+- `pub fn wrapping_mul(self, other: i32) -> i32`
+- `pub fn checked_add(self, other: i32) -> Option[i32]`
+- `pub fn checked_sub(self, other: i32) -> Option[i32]`
+- `pub fn checked_mul(self, other: i32) -> Option[i32]`
+- `pub fn saturating_add(self, other: i32) -> i32`
+- `pub fn saturating_sub(self, other: i32) -> i32`
+- `pub fn to_string(self) -> String`
+- `pub fn abs(self) -> i32`
+
+**`impl std.clone.Clone for f64`**
+
+- `fn clone(&self) -> f64`
+
+**`impl std.cmp.Eq for f64`**
+
+- `fn eq(&self, other: &f64) -> bool`
+
+**`impl std.default.Default for f64`**
+
+- `fn default() -> f64`
+
+**`impl f64`**
+
+- `pub fn abs(self) -> f64`
+- `pub fn min(self, other: f64) -> f64`
+- `pub fn max(self, other: f64) -> f64`
+- `pub fn sqrt(self) -> f64`
+- `pub fn floor(self) -> f64`
+- `pub fn to_string(self) -> String`
+
+**`impl std.clone.Clone for bool`**
+
+- `fn clone(&self) -> bool`
+
+**`impl std.cmp.Eq for bool`**
+
+- `fn eq(&self, other: &bool) -> bool`
+
+**`impl std.cmp.Ord for bool`**
+
+- `fn cmp(&self, other: &bool) -> std.cmp.Ordering`
+
+**`impl std.default.Default for bool`**
+
+- `fn default() -> bool`
+
+**`impl std.clone.Clone for char`**
+
+- `fn clone(&self) -> char`
+
+**`impl std.cmp.Eq for char`**
+
+- `fn eq(&self, other: &char) -> bool`
+
+**`impl std.cmp.Ord for char`**
+
+- `fn cmp(&self, other: &char) -> std.cmp.Ordering`
+
+**`impl std.default.Default for char`**
+
+- `fn default() -> char`
+
+**`impl char`**
+
+- `pub fn is_digit(self) -> bool`
+- `pub fn is_alphabetic(self) -> bool`
+- `pub fn is_whitespace(self) -> bool`
+- `pub fn to_digit(self) -> Option[u32]`
+
+

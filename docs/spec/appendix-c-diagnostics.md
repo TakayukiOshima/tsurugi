@@ -1,0 +1,179 @@
+# 付録C　診断一覧
+
+> この付録は `scripts/gen_spec_appendix.py` が実装（コンパイラのソースと `locales/*.ftl`）から生成する。直接編集しないこと。
+
+診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
+「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
+
+収録数：118 コード、130 種類のメッセージ。
+
+## 字句・構文（E0xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E0001 | 不明な文字 `{ $ch }` です | unknown character `{ $ch }` |  |
+| E0002 | 文字列リテラルが閉じていません | unterminated string literal |  |
+| E0003 | 不正なエスケープシーケンス `{ $esc }` です | invalid escape sequence `{ $esc }` |  |
+| E0004 | 数値リテラルの形式が正しくありません | invalid number literal |  |
+| E0005 | ブロックコメントが閉じていません | unterminated block comment |  |
+| E0006 | この語は将来の拡張のために予約されています | this word is reserved for future use |  |
+| E0007 | 文字リテラルの形式が正しくありません | invalid character literal |  |
+| E0010 | { $expected } が必要ですが、{ $found } があります | expected { $expected }, found { $found } |  |
+| E0012 | `for` の前にはトレイト名が必要です | expected a trait name before `for` |  |
+| E0013 | 範囲演算子は連続して使えません | range operators cannot be chained |  |
+| E0014 | 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`） | comparison operators cannot be chained (`{ $a }` followed by `{ $b }`) | ✓ |
+| E0015 | `..` はタプル・構造体のパターンの中でのみ使えます | `..` is only allowed inside tuple and struct patterns |  |
+| E0016 | このパターンにはリテラルしか書けません | only literals can be used in this pattern |  |
+
+## 名前解決・モジュール（E1xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E1001 | インポート `{ $path }` を解決できません | unresolved import `{ $path }` | ✓ |
+| E1002 | 名前 `{ $name }` が重複して定義されています | the name `{ $name }` is defined multiple times |  |
+| E1003 | impl には関数・関連型・定数だけを書けます | only functions, associated types and constants can appear in an impl |  |
+| E1003 | トレイトには関数と関連型だけを書けます | only functions and associated types can appear in a trait |  |
+| E1004 | パスの形式が正しくありません | invalid path |  |
+| E1005 | モジュール間の循環インポートがあります: { $cycle } | circular import between modules: { $cycle } | ✓ |
+| E1006 | `Self` は `impl` または `trait` の内側でのみ使えます | `Self` can only be used inside an `impl` or `trait` |  |
+| E1007 | 型 `{ $name }` がこのスコープに見つかりません | cannot find type `{ $name }` in this scope |  |
+| E1008 | `{ $name }` は型ではありません | `{ $name }` is not a type |  |
+| E1009 | トレイト `{ $name }` がこのスコープに見つかりません | cannot find trait `{ $name }` in this scope |  |
+| E1010 | 関数本体の中の定義は v0.1 では未対応です。モジュールの最上位に移してください | items nested inside function bodies are not supported in v0.1; move this item to module level |  |
+| E1011 | モジュール `{ $module }` に `{ $name }` がありません | cannot find `{ $name }` in module `{ $module }` |  |
+| E1012 | `{ $name }` がこのスコープに見つかりません | cannot find `{ $name }` in this scope |  |
+| E1013 | 値 `{ $name }` がこのスコープに見つかりません | cannot find value `{ $name }` in this scope |  |
+| E1014 | `self` は `self` 引数を持つメソッドの中でのみ使えます | `self` is only available in methods with a `self` parameter |  |
+| E1015 | 構造体、または構造体形式の列挙型バリアントが必要です | expected a struct or a struct-like enum variant |  |
+| E1016 | 値が必要ですが、型 `{ $name }` が書かれています | expected a value, found type `{ $name }` |  |
+| E1017 | 値が必要ですが、モジュール `{ $name }` が書かれています | expected a value, found module `{ $name }` |  |
+| E1018 | 値が必要ですが、トレイト `{ $name }` が書かれています | expected a value, found trait `{ $name }` |  |
+| E1019 | `{ $name }` は非公開です | `{ $name }` is private |  |
+| E1020 | `{ $ty }` のフィールド `{ $name }` は非公開です | field `{ $name }` of `{ $ty }` is private |  |
+
+## 型検査・トレイト（E2xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E2001 | 型が一致しません: `{ $expected }` が必要ですが `{ $found }` です | mismatched types: expected `{ $expected }`, found `{ $found }` | ✓ |
+| E2002 | 定義のシグネチャに `_` は書けません。型を明示してください | the placeholder `_` is not allowed in item signatures; write the type explicitly |  |
+| E2003 | リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています | literal `{ $value }` out of range for `{ $ty }` ({ $min }..={ $max }) |  |
+| E2004 | 符号なし型 `{ $ty }` の値は符号反転できません | cannot negate a value of unsigned type `{ $ty }` |  |
+| E2005 | 型を推論できません。型注釈を追加してください | type annotations needed: cannot infer the type here |  |
+| E2006 | `Result` の値が使われていません | unused `Result` value | ✓ |
+| E2007 | パターンが網羅されていません: `{ $pat }` が漏れています | non-exhaustive patterns: `{ $pat }` not covered | ✓ |
+| E2010 | 型 `{ $name }` はジェネリクス引数を取りません | type `{ $name }` does not take generic arguments |  |
+| E2010 | `{ $name }` のジェネリクス引数の数が違います: { $expected } 個必要ですが { $found } 個あります | wrong number of generic arguments for `{ $name }`: expected { $expected }, found { $found } |  |
+| E2011 | 型引数が必要です | expected a type argument |  |
+| E2012 | トレイト `{ $name }` は型として使えません | trait `{ $name }` cannot be used as a type |  |
+| E2013 | `{ $ty }` の関連型 `{ $name }` が見つかりません | cannot find associated type `{ $name }` for `{ $ty }` |  |
+| E2014 | `{ $name }` はトレイトではありません | `{ $name }` is not a trait |  |
+| E2015 | 関数に本体がありません | function without a body |  |
+| E2016 | トレイト `{ $trait }` にメソッド `{ $name }` はありません | trait `{ $trait }` has no method `{ $name }` |  |
+| E2017 | 添字には式を1つだけ書いてください | expected a single index expression |  |
+| E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
+| E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
+| E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
+| E2019 | v0.1 のクロージャは局所変数 `{ $name }` を捕捉できません | closures cannot capture the local variable `{ $name }` in v0.1 |  |
+| E2019 | `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください | `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum |  |
+| E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
+| E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
+| E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |
+| E2023 | 代入の左辺が正しくありません | invalid left-hand side of assignment |  |
+| E2024 | `?` は型 `{ $ty }` に使えません | `?` cannot be applied to type `{ $ty }` |  |
+| E2024 | `?` は `Result` か `Option` を返す関数の中でのみ使えます（この関数の戻り値は `{ $ty }`） | `?` can only be used in a function returning `Result` or `Option` (this returns `{ $ty }`) |  |
+| E2025 | 演算子 `{ $op }` は型 `{ $ty }` に使えません | operator `{ $op }` cannot be applied to type `{ $ty }` |  |
+| E2025 | 演算子 `{ $op }` は型 `{ $ty }` に使えません | operator `{ $op }` cannot be applied to type `{ $ty }` |  |
+| E2026 | 値付きの `break` は `loop` の中でのみ使えます | `break` with a value is only allowed inside `loop` |  |
+| E2027 | 定数 `{ $name }` をここで使うには型注釈が必要です | constant `{ $name }` needs a type annotation to be used here |  |
+| E2028 | `{ $name }` は名前付きフィールドを持つため `{ $name } {"{"} ... {"}"}` の形で作ってください | `{ $name }` has named fields; construct it with `{ $name } {"{"} ... {"}"}` |  |
+| E2029 | 型 `{ $ty }` に関数・定数 `{ $name }` がありません | no function or constant named `{ $name }` for type `{ $ty }` |  |
+| E2030 | `{ $name }` の引数は { $expected } 個ですが、{ $found } 個渡されています | `{ $name }` takes { $expected } argument(s) but { $found } were given |  |
+| E2031 | `{ $ty }` を定義したパッケージの外では固有メソッドを定義できません | cannot define inherent methods for `{ $ty }` outside the package that defines it |  |
+| E2032 | ここでは `impl { $trait } for { $ty }` を書けません | `impl { $trait } for { $ty }` is not allowed here |  |
+| E2033 | トレイト `{ $trait }` の実装に `{ $name }` がありません | missing `{ $name }` in implementation of trait `{ $trait }` |  |
+| E2034 | `{ $name }` はトレイト `{ $trait }` のメンバーではありません | `{ $name }` is not a member of trait `{ $trait }` |  |
+| E2035 | メソッド `{ $name }` のシグネチャがトレイトの宣言と一致しません | method `{ $name }` has a signature incompatible with the trait |  |
+| E2036 | `{ $ty }` にメソッド `{ $name }` がありません | no method named `{ $name }` found for `{ $ty }` |  |
+| E2037 | フィールド `{ $name }` が複数回指定されています | field `{ $name }` specified more than once |  |
+| E2038 | `{ $ty }` の初期化にフィールド { $fields } がありません | missing field(s) { $fields } in initializer of `{ $ty }` |  |
+| E2038 | パターンに `{ $ty }` のフィールド { $fields } がありません | pattern does not mention field(s) { $fields } of `{ $ty }` |  |
+| E2039 | `{ $ty }` は反復子ではなく、`IntoIterator` も実装していません | `{ $ty }` is not an iterator and does not implement `IntoIterator` |  |
+| E2040 | 変数 `{ $name }` がこのパターンのすべての選択肢で束縛されていません | variable `{ $name }` is not bound in all alternatives of this pattern |  |
+| E2041 | `?` はエラー型 `{ $from }` を `{ $to }` に変換できません | `?` cannot convert error type `{ $from }` into `{ $to }` |  |
+| E2042 | `let` のパターンが値を網羅していません: `{ $pat }` が漏れています | refutable pattern in `let`: `{ $pat }` not covered |  |
+| E2043 | 範囲パターンは整数と `char` にのみ使えます（`{ $ty }` には使えません） | range patterns are only allowed for integers and `char`, not `{ $ty }` |  |
+| E2044 | このパターンのフィールドは { $found } 個ですが、型のフィールドは { $expected } 個です | this pattern has { $found } field(s), but the type has { $expected } |  |
+| E2045 | `{ $name }` はこのパターンの形と一致しません | `{ $name }` does not match the form of this pattern |  |
+| E2046 | 浮動小数点のリテラルはパターンに使えません | floating point literals cannot be used in patterns |  |
+| E2047 | `{ $name }` はパターンとして使えません | `{ $name }` cannot be used as a pattern |  |
+| E2048 | 配列の繰り返し式には `{ $ty }` が `Copy` である必要があります | array repeat expression requires `{ $ty }` to be `Copy` |  |
+| E2049 | `{ $from }` を `{ $to }` に変換（as）できません | cannot cast `{ $from }` as `{ $to }` |  |
+| E2050 | `@derive` は構造体と列挙型にのみ付けられます | `@derive` can only be applied to structs and enums |  |
+| E2051 | `{ $name }` は derive できません（対応: { $list }） | cannot derive `{ $name }` (supported: { $list }) |  |
+| E2052 | トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています | conflicting implementations of trait `{ $trait }` for type `{ $ty }` |  |
+| E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
+| E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
+| E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |
+
+## 所有権・借用・初期化・ライフタイム（E3xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E3001 | ムーブ済みの値 `{ $name }` が使われています | use of moved value: `{ $name }` | ✓ |
+| E3002 | `{ $name }` は共有借用されているため、可変借用できません | cannot borrow `{ $name }` as mutable because it is also borrowed as immutable | ✓ |
+| E3003 | `{ $name }` の生存期間が足りません | `{ $name }` does not live long enough | ✓ |
+| E3004 | 局所変数 `{ $name }` への参照は返せません | cannot return a reference to local data `{ $name }` | ✓ |
+| E3005 | 初期化前の変数 `{ $name }` が使われています | used binding `{ $name }` before it is initialized | ✓ |
+| E3006 | `{ $name }` は借用されているためムーブできません | cannot move out of `{ $name }` because it is borrowed |  |
+| E3007 | `{ $name }` が返す参照のライフタイムを推論できません | cannot infer the lifetime of the returned reference in `{ $name }` | ✓ |
+| E3007 | `{ $name }` は参照を返しますが、借用元になる参照の引数がありません | `{ $name }` returns a reference but has no reference arguments to borrow from | ✓ |
+| E3008 | 構造体に格納する参照にはライフタイム注釈が必要です | references stored in a struct need a lifetime annotation |  |
+| E3009 | 宣言されていないライフタイム `'{ $name }` が使われています | use of undeclared lifetime `'{ $name }` |  |
+| E3010 | 不変の変数 `{ $name }` に2回代入できません | cannot assign twice to immutable variable `{ $name }` | ✓ |
+| E3011 | `{ $name }` は `mut` で宣言されていないため、可変借用できません | cannot borrow `{ $name }` as mutable, as it is not declared as mutable |  |
+| E3012 | `*const` ポインタを通して書き込めません。`*mut` を使ってください | cannot write through a `*const` pointer; use `*mut` | ✓ |
+| E3012 | `&` 参照の先にある `{ $name }` には代入できません | cannot assign to `{ $name }`, which is behind a `&` reference | ✓ |
+| E3012 | `&` 参照の先にある `{ $name }` は可変借用できません | cannot borrow `{ $name }` as mutable, as it is behind a `&` reference | ✓ |
+| E3013 | 参照の先にある `{ $name }` からはムーブできません | cannot move out of `{ $name }`, which is behind a reference | ✓ |
+| E3014 | 添字で取り出した要素 `{ $name }` からはムーブできません | cannot move out of an indexed element `{ $name }` |  |
+| E3015 | `Drop` を実装する `{ $ty }` のフィールドからはムーブできません | cannot move out of a field of `{ $ty }`, which implements `Drop` |  |
+| E3016 | `{ $name }` は可変借用されているため使えません | cannot use `{ $name }` because it is mutably borrowed |  |
+| E3017 | `{ $name }` を同時に2回可変借用することはできません | cannot borrow `{ $name }` as mutable more than once at a time | ✓ |
+| E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
+| E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
+
+## コンパイル時評価（E4xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E4001 | 局所変数 `{ $name }` は実行時の値のため、`comptime` の中では使えません | the local variable `{ $name }` is a run-time value and cannot be used inside `comptime` | ✓ |
+| E4002 | `{ $name }` は入出力を行うため、コンパイル時には実行できません | `{ $name }` performs I/O and cannot run at compile time | ✓ |
+| E4003 | `unsafe` のコードはコンパイル時には実行できません | `unsafe` code cannot run at compile time |  |
+| E4004 | { $what } の評価に失敗しました: { $detail } | evaluation of { $what } failed: { $detail } | ✓ |
+| E4004 | { $what } の評価中にパニックしました: { $detail } | evaluation of { $what } panicked: { $detail } | ✓ |
+| E4005 | 配列の長さはコンパイル時定数（整数リテラル・`const`・`comptime` 引数）である必要があります | array length must be a compile-time constant (an integer literal, a `const`, or a `comptime` parameter) |  |
+| E4006 | `comptime` ブロックの中では `return` を使えません | `return` is not allowed inside a `comptime` block |  |
+
+## unsafe・FFI（E5xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E5001 | unsafe 関数 `{ $name }` の呼出しには `unsafe` ブロックが必要です | call to unsafe function `{ $name }` requires an `unsafe` block | ✓ |
+| E5002 | 生ポインタの参照外しには `unsafe` ブロックが必要です | dereference of a raw pointer requires an `unsafe` block |  |
+
+## コンパイラ内部エラー（E9xxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| E9001 | 内部エラー: 標準ライブラリに `{ $name }` が定義されていません | internal error: the standard library does not define `{ $name }` |  |
+
+## 警告（Wxxx）
+
+| コード | 日本語 | English | 説明 |
+|---|---|---|---|
+| W0001 | 変数 `{ $name }` は使われていません | unused variable: `{ $name }` |  |
+| W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
+| W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
+| W0010 | unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません | unsafe function `{ $name }` has no `# Safety` section in its documentation comment |  |
+

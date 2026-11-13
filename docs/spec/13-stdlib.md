@@ -1,0 +1,125 @@
+# 第13章　標準ライブラリ
+
+本章は標準ライブラリの構成と、言語仕様の一部として規範的に定める性質を述べる。公開項目の一覧とシグネチャは[付録D](appendix-d-std-api.md)にある。
+
+## 13.1 層の構成
+
+標準ライブラリは依存する環境によって3つの層に分かれる。`std.` の下にまとめて置き、`core.`・`alloc.` は `std.` の別名である。
+
+| 層 | 前提 | モジュール |
+|---|---|---|
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt` `hash` `slice` `str` `prim` |
+| alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
+| std | OS あり | `panic` `process` `env` `fs` `time` `sys`、および出力の組込み関数 |
+
+1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
+2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
+
+## 13.2 プレリュード
+
+次の名前は、すべてのモジュールで `use` なしに使える。
+
+| 分類 | 名前 |
+|---|---|
+| 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
+| 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
+
+利用者の定義はプレリュードの名前を隠す（§3.10）。
+
+## 13.3 組込み関数と書式文字列
+
+| 関数 | 型 | 内容 |
+|---|---|---|
+| `print(fmt, args…)` / `println(fmt, args…)` | `()` | 標準出力に書く（`println` は改行を加える） |
+| `eprint(fmt, args…)` / `eprintln(fmt, args…)` | `()` | 標準エラー出力に書く |
+| `format(fmt, args…)` | `String` | 書式化した文字列を返す |
+| `panic(fmt, args…)` | `!` | パニックする（§9.5） |
+| `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
+| `assert_eq(a, b)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す |
+| `unreachable()` / `todo()` | `!` | 到達しないはずの箇所・未実装の箇所でパニックする |
+
+**条項 13.3（書式文字列）**：
+1. 書式文字列は文字列リテラルでなければならない（E2060）。`println()` のように引数なしで呼べるものもある。
+2. `{}` は次の引数を `Display` で、`{:?}` は `Debug` で書式化する。`{{` と `}}` はそれぞれ `{`・`}` を表す。それ以外の `{…}` の指定（幅・精度・位置・名前）は v0.1 では使えず、エラー（E2061）。
+3. プレースホルダの数と引数の数が一致しなければエラー（E2062）。各引数の型が対応するトレイトを実装していなければエラー（E2020）。
+4. これらの検査はすべてコンパイル時に行い、実行時に書式文字列を解析しない。
+5. 引数は借用して書式化する（ムーブしない）。
+
+## 13.4 書式化のトレイト
+
+```
+trait Display { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
+trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
+```
+- `Display` は利用者向けの表示、`Debug` は開発者向けの表示である。`@derive(Debug)` で生成できる。
+- 基本型の表示：
+
+| 型 | `Display` | `Debug` |
+|---|---|---|
+| 整数 | 10 進数 | 同じ |
+| 浮動小数点 | 下記 | `Display` と同じ。ただし整数値で `1e16` 未満なら `.0` を付ける |
+| `bool` | `true` / `false` | 同じ |
+| `char` | 文字そのもの | `'a'`（エスケープ付き） |
+| `str` / `String` | 内容そのもの | `"…"`（エスケープ付き） |
+| `Option`・`Result`・`Vec`・タプル・配列 | — | `Some(1)`、`Ok("x")`、`[1, 2]`、`(1, 'a')` |
+
+**浮動小数点の表示**：NaN は `NaN`、無限大は `inf`・`-inf`。絶対値が `1e16` 未満の整数値は整数として（`2.0` → `2`、`-0.0` → `-0`）。それ以外は、読み戻したときに同じ値になる最小の有効桁数 *p*（1〜17）で、C の `printf("%.*g", p, v)` と同じ形式にする（`0.1`、`1e-05`、`1e+16`、`6.02e+23`、`0.3333333333333333`）。
+
+## 13.5 文字列
+
+- `str` は UTF-8 のバイト列のスライス、`String` は所有する可変長の UTF-8 文字列である。`String` は `Deref[Target = str]` を実装し、`&String` は `&str` に変換される。
+- 長さ（`len()`）はバイト数である。文字の反復は `chars()`、バイトは `as_bytes()`。
+- 部分文字列の境界が文字の途中にあればパニックする。
+- `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す（整数は `ParseIntError`）。
+
+## 13.6 コレクション
+
+| 型 | 規範的な性質 |
+|---|---|
+| `Vec[T]` | 連続したメモリに要素を置く可変長配列。`push` は償却 O(1)、添字アクセスは O(1) で範囲検査付き。容量が足りなければ再確保し、要素はムーブされる（要素への参照は再確保をまたいで生存できない。借用検査で保証される） |
+| `HashMap[K, V]` | `K: Hash + Eq`。挿入・検索・削除は平均 O(1)。既定のハッシュ関数は HashDoS 耐性のある鍵付きハッシュ（SipHash-1-3）で、反復の順序は定めない |
+| `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する |
+| `Rc[T]` | 参照カウントによる共有所有（§7.11） |
+
+> **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装する。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
+
+## 13.7 反復子
+
+```
+trait Iterator {
+    type Item
+    fn next(&mut self) -> Option[Self.Item]
+    // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all to_vec
+}
+trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
+```
+1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。
+2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
+3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、`str.chars()`・`split()` など。
+
+> **[v0.1 実装]** 捕捉するクロージャがないため、`map`・`filter` などに渡す関数は関数ポインタ（捕捉のないクロージャ）に限られる。
+
+## 13.8 メモリとポインタ
+
+- `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`。
+- `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
+- メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
+
+## 13.9 OS とのやり取り
+
+| モジュール | 主な機能 |
+|---|---|
+| `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
+| `std.fs` | `read_to_string(path)`、`write(path, data)`。失敗は `Result[_, IoError]` |
+| `std.process` | `exit(code)`、`abort()` |
+| `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計） |
+| `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
+
+## 13.10 エラー型
+
+`std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`IoError` から `From` で変換できる。`Result.context` の結果の型である（§9.4）。
+
+## 13.11 互換性
+
+標準ライブラリの公開 API は edition の中で後方互換を保つ。項目の追加は互換な変更、既存の項目のシグネチャの変更と削除は非互換な変更である。
