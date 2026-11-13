@@ -1,0 +1,19 @@
+// 配列・スライス・Vec の可変参照による反復（§5.6）
+fn main() {
+    let v = [3, 1, 4, 1, 5]
+    let mut total = 0
+    for x in &v { total += *x }
+    let mut w = [1, 2, 3]
+    for x in &mut w { *x *= 10 }
+    for x in &w { total += *x }
+    println("{} {:?}", total, w)
+    more()
+}
+fn more() {
+    let mut v = Vec[i32].new()
+    v.push(1)
+    v.push(2)
+    for x in &mut v { *x += 100 }
+    for x in v.as_mut_slice().iter_mut() { *x *= 2 }
+    println("{:?}", v)
+}

@@ -1,5 +1,6 @@
 //! トレイト解決（詳細設計書 5.3）
 
+use std::collections::HashMap;
 use super::infer::InferTables;
 use crate::ctx::*;
 use crate::ty::*;
@@ -221,6 +222,29 @@ impl Tcx {
         match self.select(inf, env, &trf) {
             SelectResult::Ok(Selection::Impl(imp, isubsts)) => {
                 let Some(t) = self.impls[&imp].assoc_tys.get(&name) else { return Err(()) };
+                // 選択では impl のライフタイム引数を消去するため、impl の宣言（`impl['a] … for &'a Vec[T]`）を
+                // 実際のトレイト参照と照合して、ライフタイム引数を取り戻す。借用検査が関連型の結果
+                // （`Iter['a, T]` など）と引数の借用とを結び付けるために必要
+                let mut isubsts = isubsts;
+                if let Some(itr) = &self.impls[&imp].trait_ref {
+                    let mut found: HashMap<u32, Region> = HashMap::new();
+                    for (pa, aa) in itr.substs.iter().zip(substs.iter()) {
+                        if let (GenericArg::Ty(pt), GenericArg::Ty(at)) = (pa, aa) {
+                            match_regions(pt, &inf.resolve(at), &mut found);
+                        }
+                    }
+                    if !found.is_empty() {
+                        let v: Vec<GenericArg> = isubsts
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| match (a, found.get(&(i as u32))) {
+                                (GenericArg::Region(Region::Erased), Some(r)) => GenericArg::Region(r.clone()),
+                                (x, _) => x.clone(),
+                            })
+                            .collect();
+                        isubsts = v.into();
+                    }
+                }
                 let t = inf.resolve(&subst(t, &isubsts));
                 let n = self.normalize(inf, env, &t);
                 Ok(Some(inf.resolve(&n)))
@@ -297,5 +321,40 @@ impl Tcx {
     pub fn normalize_concrete(&self, t: &Ty) -> Ty {
         let mut inf = InferTables::default();
         self.normalize(&mut inf, &ParamEnv::default(), t)
+    }
+}
+
+/// impl の宣言側の型 `pat`（ライフタイム引数は `Region::Early`）を実際の型 `actual` と構造的に照合し、
+/// ライフタイム引数の番号から実際の領域への対応を集める
+fn match_regions(pat: &Ty, actual: &Ty, out: &mut HashMap<u32, Region>) {
+    match (pat.kind(), actual.kind()) {
+        (TyKind::Ref(rp, _, a), TyKind::Ref(ra, _, b)) => {
+            if let Region::Early(i) = rp {
+                if !matches!(ra, Region::Erased) {
+                    out.entry(*i).or_insert_with(|| ra.clone());
+                }
+            }
+            match_regions(a, b, out);
+        }
+        (TyKind::Adt(d1, s1), TyKind::Adt(d2, s2)) if d1 == d2 => {
+            for (x, y) in s1.iter().zip(s2.iter()) {
+                match (x, y) {
+                    (GenericArg::Ty(a), GenericArg::Ty(b)) => match_regions(a, b, out),
+                    (GenericArg::Region(Region::Early(i)), GenericArg::Region(r)) if !matches!(r, Region::Erased) => {
+                        out.entry(*i).or_insert_with(|| r.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (TyKind::Ptr(_, a), TyKind::Ptr(_, b)) | (TyKind::Slice(a), TyKind::Slice(b)) | (TyKind::Array(a, _), TyKind::Array(b, _)) => {
+            match_regions(a, b, out)
+        }
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match_regions(x, y, out);
+            }
+        }
+        _ => {}
     }
 }

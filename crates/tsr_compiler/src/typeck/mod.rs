@@ -2063,7 +2063,16 @@ impl<'a> FnCtxt<'a> {
     fn check_for(&mut self, e: ExprId, pat: PatId, iter: ExprId, body: ExprId) {
         let it = self.check_expr(iter);
         let span = self.span(iter);
-        let its = self.structurally_resolve(&it, span);
+        let mut its = self.structurally_resolve(&it, span);
+        // `for x in &arr` / `&mut arr`：配列への参照はスライスへの参照として反復する（§5.6）
+        if let TyKind::Ref(r, m, inner) = its.kind() {
+            let inner = self.shallow(inner);
+            if let TyKind::Array(elem, _) = inner.kind() {
+                let target = Ty::mk_ref(r.clone(), *m, Ty::new(TyKind::Slice(elem.clone())));
+                self.coerce(iter, &its, &target);
+                its = target;
+            }
+        }
         let (Some(iter_tr), Some(into_tr)) = (self.tcx.lang("Iterator"), self.tcx.lang("IntoIterator")) else { return };
         let mut into_iter = None;
         let iter_ty;

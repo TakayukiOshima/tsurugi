@@ -14,6 +14,10 @@ impl[T] []T {
     pub fn iter(&self) -> Iter[T] {
         Iter { s: self, i: 0 }
     }
+    /// 要素を可変参照で順に返す反復子
+    pub fn iter_mut['a](&'a mut self) -> IterMut['a, T] {
+        IterMut { p: std.intrinsics.slice_ptr_mut(self), len: self.len(), i: 0 }
+    }
     pub fn swap(&mut self, a: usize, b: usize) {
         assert(a < self.len() && b < self.len(), "swap index out of bounds")
         if a == b { return }
@@ -146,6 +150,34 @@ impl['a, T] std.iter.Iterator for Iter['a, T] {
             None
         }
     }
+}
+
+/// スライスの要素を可変参照で返す反復子。`IterMut['a, T]` が生きている間、元のスライスは可変借用されたままになる
+pub struct IterMut['a, T] {
+    p: *mut T
+    len: usize
+    i: usize
+}
+
+impl['a, T] std.iter.Iterator for IterMut['a, T] {
+    type Item = &'a mut T
+    fn next(&mut self) -> Option[&'a mut T] {
+        if self.i < self.len {
+            let i = self.i
+            self.i += 1
+            // SAFETY: p は 'a の間可変借用されたスライスの先頭で、i < len。
+            // 各要素は高々1回しか返さないため、返す可変参照どうしは重ならない
+            Some(unsafe { &mut *self.p.add(i) })
+        } else {
+            None
+        }
+    }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a mut []T {
+    type Item = &'a mut T
+    type IntoIter = IterMut['a, T]
+    fn into_iter(self) -> IterMut['a, T] { self.iter_mut() }
 }
 
 impl['a, T] std.iter.IntoIterator for &'a []T {

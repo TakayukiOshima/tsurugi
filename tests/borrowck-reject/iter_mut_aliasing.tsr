@@ -1,0 +1,7 @@
+// expect: error E3018
+fn main() {
+    let mut a = [1, 2]
+    let it = a.iter_mut()
+    a[0] = 5
+    for y in it { *y += 1 }
+}

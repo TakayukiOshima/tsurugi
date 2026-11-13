@@ -245,6 +245,12 @@ impl[T] std.ops.Drop for IntoIter[T] {
     }
 }
 
+impl['a, T] std.iter.IntoIterator for &'a mut Vec[T] {
+    type Item = &'a mut T
+    type IntoIter = std.slice.IterMut['a, T]
+    fn into_iter(self) -> std.slice.IterMut['a, T] { self.as_mut_slice().iter_mut() }
+}
+
 impl['a, T] std.iter.IntoIterator for &'a Vec[T] {
     type Item = &'a T
     type IntoIter = std.slice.Iter['a, T]
