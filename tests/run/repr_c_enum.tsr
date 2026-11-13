@@ -1,0 +1,12 @@
+// @repr(C) の列挙型は C の enum と同じく 4 バイトの判別値を持つ（§11.5.4）
+@repr(C)
+@derive(Debug, Eq, Clone, Copy)
+enum Color { Red, Green, Blue }
+@repr(C)
+struct Px { c: Color, v: u8 }
+fn pick(n: usize) -> Color { match n { 0 => Color.Red, 1 => Color.Green, _ => Color.Blue } }
+fn main() {
+    let p = Px { c: pick(std.intrinsics.black_box(2)), v: 7 }
+    println("{} {} {:?} {} {}", std.intrinsics.size_of[Color](), std.intrinsics.size_of[Px](), p.c, p.c as i32, p.v)
+    assert(p.c == Color.Blue)
+}

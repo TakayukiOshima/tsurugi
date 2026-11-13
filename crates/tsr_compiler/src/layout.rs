@@ -214,7 +214,8 @@ impl LayoutCx {
                         }
                     }
                 }
-                let tag = if nv <= 256 { Prim::I8 } else if nv <= 65536 { Prim::I16 } else { Prim::I32 };
+                // @repr(C) の列挙型の判別値は C の enum と同じく int（4 バイト）
+                let tag = if a.repr_c || nv > 65536 { Prim::I32 } else if nv <= 256 { Prim::I8 } else { Prim::I16 };
                 let mut max_size = 0u64;
                 let mut align = tag.size();
                 let mut vs = vec![];
