@@ -1,0 +1,156 @@
+//! fumi（フェーズB：コマンドライン版、詳細設計書 15.1）
+//!
+//!   fumi [--home DIR] init --name NAME [--restore]
+//!   fumi [--home DIR] run [--bind IP] [--port N]
+//!   fumi version
+
+use fumi.app.store.Store
+use fumi.app.identity
+use fumi.app.identity.Identity
+use fumi.app.node.Node
+
+pub const VERSION: &str = "0.1.0"
+
+fn default_home() -> String {
+    match std.env.var("FUMI_HOME") {
+        Some(h) => h,
+        None => match std.env.var("LOCALAPPDATA") {
+            Some(l) => format("{}/Fumi", l),
+            None => match std.env.var("HOME") { Some(h) => format("{}/.fumi", h), None => String.from(".fumi") },
+        },
+    }
+}
+
+fn arg_value(args: &[]String, name: &str) -> Option[String] {
+    let mut i = 0usize
+    while i + 1 < args.len() {
+        if args[i].as_str() == name { return Some(args[i + 1].clone()) }
+        i += 1
+    }
+    None
+}
+
+fn has_flag(args: &[]String, name: &str) -> bool {
+    for a in args.iter() { if a.as_str() == name { return true } }
+    false
+}
+
+fn open_store(home: &str) -> Result[Store, String] {
+    std.fs.create_dir_all(home).map_err(io_err)?
+    let key = identity.db_key(home, std.env.var("FUMI_PASSPHRASE"))?
+    Store.open(format("{}/fumi.db", home).as_str(), &key).map_err(db_err)
+}
+
+fn io_err(e: std.fs.IoError) -> String { format("{}", e) }
+fn db_err(e: fumi.base.db.DbError) -> String { format("{}", e) }
+
+fn read_line_blocking() -> String {
+    let mut s = Vec.new()
+    loop {
+        match fumi.base.sys.read_stdin() {
+            Some(b) => {
+                if b.is_empty() { continue }
+                s.extend_from_slice(b.as_slice())
+                if s.contains(&10u8) { break }
+            }
+            None => break,
+        }
+    }
+    String.from_utf8_lossy(s.as_slice())
+}
+
+fn init(home: &str, args: &[]String) -> Result[(), String] {
+    let store = open_store(home)?
+    match Identity.load(&store)? { Some(_) => return Err(String.from("already initialized")), None => {} }
+    let name = arg_value(args, "--name").unwrap_or(String.from(""))
+    let entropy = if has_flag(args, "--restore") {
+        println("復旧フレーズ（24 語）を入力してください (enter the 24-word recovery phrase):")
+        let line = read_line_blocking()
+        match fumi.session.bip39.decode(fumi.session.bip39.split_phrase(line.as_str()).as_slice()) {
+            Some(e) => Some(e),
+            None => return Err(String.from("復旧フレーズが正しくありません (invalid recovery phrase)")),
+        }
+    } else { None }
+    let me = Identity.create(&store, name.as_str(), entropy)?
+    println("[init] {} id={}", me.name, fumi.base.enc.hex(&me.id.public))
+    if !has_flag(args, "--restore") {
+        let lang = if store.setting("lang").as_str() == "en" { fumi.session.bip39.Lang.En } else { fumi.session.bip39.Lang.Ja }
+        let w = me.recovery_phrase(lang)
+        let mut s = String.new()
+        for x in w.iter() { if !s.is_empty() { s.push(' ') }; s.push_str(x.as_str()) }
+        println("[phrase] {}", s)
+        println("[info] 復旧フレーズを控えてください。端末を失ったとき、ID と連絡先の復元に使います (write down the recovery phrase)")
+    }
+    // F-N-06：中継は既定オン。初回に1行で説明する
+    println("[info] 連絡先が直接つながらないとき、暗号化されたまま中継します。設定でいつでもオフにできます (/set relay.contacts off)")
+    // F-W-05：受信の許可
+    println("[info] 初回の待ち受け時に OS のファイアウォールの許可を求められることがあります。許可しなくても中継経由で動作します")
+    Ok(())
+}
+
+fn run(home: &str, args: &[]String) -> Result[(), String] {
+    let store = open_store(home)?
+    let me = match Identity.load(&store)? { Some(m) => m, None => return Err(String.from("not initialized; run `fumi init --name NAME` first")) }
+    let bind = arg_value(args, "--bind").unwrap_or(String.from("0.0.0.0"))
+    let port = match arg_value(args, "--port") { Some(p) => p.as_str().parse[u16]().unwrap_or(0), None => 0 }
+    let mut node = Node.open(home, bind.as_str(), port, store, me)?
+    fumi.base.sys.stdin_nonblocking()
+    let _ = node.net.quic.epoll.add(0, 1)
+    println("[ready] {} port={} id={}", node.me.name, node.net.port, fumi.base.enc.hex(&node.me.id.public[0..4]))
+    let mut buf = Vec.new()
+    let mut eof = false
+    while !node.quit {
+        let readable = node.step(100)
+        if readable && !eof {
+            match fumi.base.sys.read_stdin() {
+                Some(b) => buf.extend_from_slice(b.as_slice()),
+                None => eof = true,
+            }
+            loop {
+                let pos = match buf.iter().position_of(10u8) { Some(p) => p, None => break }
+                let line = String.from_utf8_lossy(&buf.as_slice()[0..pos])
+                buf.drain_front(pos + 1)
+                node.command(line.as_str())
+            }
+        }
+        for l in std.mem.take(&mut node.out) { println("{}", l) }
+        if eof && std.env.var("FUMI_STAY").is_none() { node.quit = true }
+    }
+    node.shutdown()
+    for l in std.mem.take(&mut node.out) { println("{}", l) }
+    Ok(())
+}
+
+trait PositionOf { fn position_of(self, b: u8) -> Option[usize] }
+impl['a] PositionOf for std.slice.Iter['a, u8] {
+    fn position_of(mut self, b: u8) -> Option[usize] {
+        let mut i = 0usize
+        loop {
+            match self.next() {
+                Some(x) => if *x == b { return Some(i) },
+                None => return None,
+            }
+            i += 1
+        }
+    }
+}
+
+fn main() -> Result[(), String] {
+    if !fumi.base.crypto.init() { return Err(String.from("libsodium init failed")) }
+    let args = std.env.args()
+    let a = args.as_slice()
+    let home = arg_value(a, "--home").unwrap_or(default_home())
+    let mut cmd = String.from("run")
+    let mut i = 1usize
+    while i < a.len() {
+        let x = a[i].as_str()
+        if x == "--home" || x == "--name" || x == "--bind" || x == "--port" { i += 2; continue }
+        if !x.starts_with("--") { cmd = String.from(x); break }
+        i += 1
+    }
+    let c = cmd.as_str()
+    if c == "version" { println("fumi {}", VERSION); return Ok(()) }
+    if c == "init" { return init(home.as_str(), a) }
+    if c == "run" { return run(home.as_str(), a) }
+    Err(format("unknown command: {}", c))
+}

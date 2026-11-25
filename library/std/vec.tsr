@@ -265,6 +265,7 @@ impl[T] std.default.Default for Vec[T] {
     fn default() -> Vec[T] { Vec.new() }
 }
 
+@lang("VecIntoIter")
 pub struct IntoIter[T] {
     ptr: *mut T
     cap: usize

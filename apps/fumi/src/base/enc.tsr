@@ -1,0 +1,143 @@
+//! 文字列への符号化：16進、Base32（招待コード）、Base64url（RPC のバイナリ値）
+
+pub fn hex(b: &[]u8) -> String {
+    let digits = b"0123456789abcdef"
+    let mut s = String.with_capacity(b.len() * 2)
+    for x in b.iter() {
+        s.push(digits[(*x >> 4) as usize] as char)
+        s.push(digits[(*x & 15u8) as usize] as char)
+    }
+    s
+}
+
+fn hex_val(c: u8) -> Option[u8] {
+    if c >= 48u8 && c <= 57u8 { Some(c - 48u8) }
+    else if c >= 97u8 && c <= 102u8 { Some(c - 87u8) }
+    else if c >= 65u8 && c <= 70u8 { Some(c - 55u8) }
+    else { None }
+}
+
+pub fn unhex(s: &str) -> Option[Vec[u8]] {
+    let b = s.as_bytes()
+    if b.len() % 2 != 0 { return None }
+    let mut v = Vec.with_capacity(b.len() / 2)
+    let mut i = 0usize
+    while i < b.len() {
+        let hi = hex_val(b[i])?
+        let lo = hex_val(b[i + 1])?
+        v.push((hi << 4) | lo)
+        i += 2
+    }
+    Some(v)
+}
+
+const B32: &str = "abcdefghijklmnopqrstuvwxyz234567"
+
+/// RFC 4648 の Base32（小文字、パディングなし）
+pub fn base32(b: &[]u8) -> String {
+    let alpha = B32.as_bytes()
+    let mut s = String.new()
+    let mut acc = 0u32
+    let mut bits = 0u32
+    for x in b.iter() {
+        acc = (acc << 8) | (*x as u32)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            s.push(alpha[((acc >> bits) & 31u32) as usize] as char)
+        }
+        acc = acc & ((1u32 << bits) - 1)
+    }
+    if bits > 0 {
+        s.push(alpha[((acc << (5 - bits)) & 31u32) as usize] as char)
+    }
+    s
+}
+
+pub fn unbase32(s: &str) -> Option[Vec[u8]] {
+    let mut v = Vec.new()
+    let mut acc = 0u32
+    let mut bits = 0u32
+    for c in s.bytes() {
+        let d = if *c >= 97u8 && *c <= 122u8 { (*c - 97u8) as u32 }
+            else if *c >= 65u8 && *c <= 90u8 { (*c - 65u8) as u32 }
+            else if *c >= 50u8 && *c <= 55u8 { (*c - 24u8) as u32 }
+            else { return None }
+        acc = (acc << 5) | d
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            v.push(((acc >> bits) & 255u32) as u8)
+            acc = acc & ((1u32 << bits) - 1)
+        }
+    }
+    // 余りのビットはすべて 0 でなければならない（同じデータの別表現を拒否する）
+    if bits >= 5 || acc != 0 { return None }
+    Some(v)
+}
+
+const B64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// Base64url（パディングなし）
+pub fn base64url(b: &[]u8) -> String {
+    let alpha = B64.as_bytes()
+    let mut s = String.new()
+    let mut acc = 0u32
+    let mut bits = 0u32
+    for x in b.iter() {
+        acc = (acc << 8) | (*x as u32)
+        bits += 8
+        while bits >= 6 {
+            bits -= 6
+            s.push(alpha[((acc >> bits) & 63u32) as usize] as char)
+        }
+        acc = acc & ((1u32 << bits) - 1)
+    }
+    if bits > 0 {
+        s.push(alpha[((acc << (6 - bits)) & 63u32) as usize] as char)
+    }
+    s
+}
+
+pub fn unbase64url(s: &str) -> Option[Vec[u8]] {
+    let mut v = Vec.new()
+    let mut acc = 0u32
+    let mut bits = 0u32
+    for c in s.bytes() {
+        let x = *c
+        let d = if x >= 65u8 && x <= 90u8 { (x - 65u8) as u32 }
+            else if x >= 97u8 && x <= 122u8 { (x - 71u8) as u32 }
+            else if x >= 48u8 && x <= 57u8 { (x as u32) + 4u32 }
+            else if x == 45u8 { 62u32 }
+            else if x == 95u8 { 63u32 }
+            else { return None }
+        acc = (acc << 6) | d
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            v.push(((acc >> bits) & 255u32) as u8)
+            acc = acc & ((1u32 << bits) - 1)
+        }
+    }
+    if bits >= 6 || acc != 0 { return None }
+    Some(v)
+}
+
+@test
+fn base32_roundtrip() {
+    assert(base32(b"foobar").as_str() == "mzxw6ytboi")
+    assert(unbase32("mzxw6ytboi").unwrap() == Vec.from_slice(b"foobar"))
+    assert(unbase32("mzxw6ytboj").is_none())
+}
+
+@test
+fn base64url_roundtrip() {
+    assert(base64url(b"\xfb\xff").as_str() == "-_8")
+    assert(unbase64url("-_8").unwrap() == Vec.from_slice(b"\xfb\xff"))
+}
+
+@test
+fn hex_roundtrip() {
+    assert(hex(b"\x01\xab").as_str() == "01ab")
+    assert(unhex("01ab").unwrap() == Vec.from_slice(b"\x01\xab"))
+}

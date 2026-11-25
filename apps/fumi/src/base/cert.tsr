@@ -1,0 +1,125 @@
+//! QUIC 用の証明書（詳細設計書 5.3）。Schannel が Ed25519 証明書に対応しないため、
+//! 端末ごとに ECDSA P-256 の自己署名証明書を作り、デバイス鍵で別途「紐付け」に署名する。
+//! フェーズB（Linux）では OpenSSL の libcrypto で生成・解析する。
+
+extern "C" {
+    fn EVP_PKEY_CTX_new_from_name(libctx: *mut u8, name: *const u8, propq: *const u8) -> *mut u8
+    fn EVP_PKEY_keygen_init(ctx: *mut u8) -> i32
+    fn EVP_PKEY_CTX_set_group_name(ctx: *mut u8, name: *const u8) -> i32
+    fn EVP_PKEY_generate(ctx: *mut u8, out: *mut *mut u8) -> i32
+    fn EVP_PKEY_CTX_free(ctx: *mut u8)
+    fn EVP_PKEY_free(k: *mut u8)
+    fn X509_new() -> *mut u8
+    fn X509_free(x: *mut u8)
+    fn X509_set_version(x: *mut u8, v: i64) -> i32
+    fn X509_get_serialNumber(x: *mut u8) -> *mut u8
+    fn ASN1_INTEGER_set(a: *mut u8, v: i64) -> i32
+    fn X509_getm_notBefore(x: *mut u8) -> *mut u8
+    fn X509_getm_notAfter(x: *mut u8) -> *mut u8
+    fn X509_gmtime_adj(t: *mut u8, adj: i64) -> *mut u8
+    fn X509_set_pubkey(x: *mut u8, k: *mut u8) -> i32
+    fn X509_get_subject_name(x: *mut u8) -> *mut u8
+    fn X509_set_issuer_name(x: *mut u8, n: *mut u8) -> i32
+    fn X509_NAME_add_entry_by_txt(n: *mut u8, field: *const u8, ty: i32, bytes: *const u8, len: i32, loc: i32, set: i32) -> i32
+    fn X509_sign(x: *mut u8, k: *mut u8, md: *const u8) -> i32
+    fn EVP_sha256() -> *const u8
+    fn BIO_new_file(path: *const u8, mode: *const u8) -> *mut u8
+    fn BIO_free(b: *mut u8) -> i32
+    fn PEM_write_bio_PrivateKey(b: *mut u8, k: *mut u8, enc: *const u8, kstr: *const u8, klen: i32, cb: *const u8, u: *const u8) -> i32
+    fn PEM_write_bio_X509(b: *mut u8, x: *mut u8) -> i32
+    fn i2d_X509(x: *mut u8, out: *mut *mut u8) -> i32
+    fn d2i_X509(x: *mut *mut u8, inp: *mut *const u8, len: i64) -> *mut u8
+    fn X509_get_X509_PUBKEY(x: *mut u8) -> *mut u8
+    fn i2d_X509_PUBKEY(p: *mut u8, out: *mut *mut u8) -> i32
+}
+
+fn cstr(s: &str) -> Vec[u8] {
+    let mut v = Vec.from_slice(s.as_bytes())
+    v.push(0u8)
+    v
+}
+
+/// 自己署名証明書を作り、秘密鍵と証明書を PEM で書き出す。証明書の DER を返す
+pub fn generate(key_path: &str, cert_path: &str) -> Option[Vec[u8]] {
+    let ec = cstr("EC")
+    let curve = cstr("P-256")
+    let cn = cstr("CN")
+    let subject = cstr("fumi")
+    let kp = cstr(key_path)
+    let cp = cstr(cert_path)
+    let w = cstr("w")
+    // SAFETY: OpenSSL のオブジェクトはこの関数の中で作り、すべての経路で解放する。文字列は NUL 終端
+    unsafe {
+        let ctx = EVP_PKEY_CTX_new_from_name(std.ptr.null_mut[u8](), ec.as_ptr(), std.ptr.null[u8]())
+        if ctx.is_null() { return None }
+        let mut pkey = std.ptr.null_mut[u8]()
+        let ok = EVP_PKEY_keygen_init(ctx) == 1 && EVP_PKEY_CTX_set_group_name(ctx, curve.as_ptr()) == 1 &&
+            EVP_PKEY_generate(ctx, &mut pkey as *mut *mut u8) == 1
+        EVP_PKEY_CTX_free(ctx)
+        if !ok { return None }
+        let x = X509_new()
+        let _ = X509_set_version(x, 2)
+        let _ = ASN1_INTEGER_set(X509_get_serialNumber(x), (fumi.base.crypto.random_u64() >> 2) as i64)
+        let _ = X509_gmtime_adj(X509_getm_notBefore(x), -86400)
+        let _ = X509_gmtime_adj(X509_getm_notAfter(x), 315360000)
+        let _ = X509_set_pubkey(x, pkey)
+        let name = X509_get_subject_name(x)
+        let _ = X509_NAME_add_entry_by_txt(name, cn.as_ptr(), 4097, subject.as_ptr(), -1, -1, 0)
+        let _ = X509_set_issuer_name(x, name)
+        let mut result: Option[Vec[u8]] = None
+        if X509_sign(x, pkey, EVP_sha256()) > 0 {
+            let kb = BIO_new_file(kp.as_ptr(), w.as_ptr())
+            let cb = BIO_new_file(cp.as_ptr(), w.as_ptr())
+            if !kb.is_null() && !cb.is_null() {
+                let ok1 = PEM_write_bio_PrivateKey(kb, pkey, std.ptr.null[u8](), std.ptr.null[u8](), 0, std.ptr.null[u8](), std.ptr.null[u8]()) == 1
+                let ok2 = PEM_write_bio_X509(cb, x) == 1
+                if ok1 && ok2 {
+                    let n = i2d_X509(x, std.ptr.null_mut[*mut u8]())
+                    if n > 0 {
+                        let mut der = Vec.repeat_value(0u8, n as usize)
+                        let mut p = der.as_mut_ptr()
+                        let _ = i2d_X509(x, &mut p as *mut *mut u8)
+                        result = Some(der)
+                    }
+                }
+            }
+            if !kb.is_null() { let _ = BIO_free(kb) }
+            if !cb.is_null() { let _ = BIO_free(cb) }
+        }
+        X509_free(x)
+        EVP_PKEY_free(pkey)
+        result
+    }
+}
+
+/// 証明書（DER）の公開鍵情報（SubjectPublicKeyInfo）の SHA-256。解析できなければ None
+pub fn spki_hash(der: &[]u8) -> Option[fumi.base.crypto.Key] {
+    if der.is_empty() || der.len() > 65536 { return None }
+    // SAFETY: d2i_X509 は der の範囲だけを読み、成功時に確保した X509 を X509_free で解放する
+    unsafe {
+        let mut p = der.as_ptr()
+        let x = d2i_X509(std.ptr.null_mut[*mut u8](), &mut p as *mut *const u8, der.len() as i64)
+        if x.is_null() { return None }
+        let pk = X509_get_X509_PUBKEY(x)
+        let mut out: Option[fumi.base.crypto.Key] = None
+        if !pk.is_null() {
+            let n = i2d_X509_PUBKEY(pk, std.ptr.null_mut[*mut u8]())
+            if n > 0 {
+                let mut buf = Vec.repeat_value(0u8, n as usize)
+                let mut q = buf.as_mut_ptr()
+                let _ = i2d_X509_PUBKEY(pk, &mut q as *mut *mut u8)
+                out = Some(fumi.base.crypto.sha256(buf.as_slice()))
+            }
+        }
+        X509_free(x)
+        out
+    }
+}
+
+@test
+fn generate_and_hash() {
+    let der = generate("/tmp/fumi-cert-test.key", "/tmp/fumi-cert-test.crt").unwrap()
+    assert(der.len() > 200)
+    assert(spki_hash(der.as_slice()).is_some())
+    assert(spki_hash(b"garbage").is_none())
+}

@@ -1,0 +1,108 @@
+//! 復旧フレーズ（基本設計書 4.2）：256 ビットの乱数を BIP39 の 24 語にする。
+//! ID 鍵の種は、BIP39 の PBKDF2 によるシードではなく、乱数から HKDF（fumi-id-v1）で導出する。
+
+use fumi.base.crypto
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum Lang {
+    En
+    Ja
+}
+
+fn words(lang: Lang) -> Vec[&'static str] {
+    let src = match lang { Lang.En => fumi.session.wordlist.ENGLISH, Lang.Ja => fumi.session.wordlist.JAPANESE }
+    let mut v = Vec.with_capacity(2048)
+    for w in src.split(" ") { v.push(w) }
+    v
+}
+
+/// 32 バイトの乱数を 24 語にする（最後の 8 ビットは SHA-256 のチェックサム）
+pub fn encode(entropy: &crypto.Key, lang: Lang) -> Vec[String] {
+    let list = words(lang)
+    let check = crypto.sha256(entropy)
+    let mut bits = Vec.from_slice(entropy)
+    bits.push(check[0])
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < 24 {
+        let mut idx = 0usize
+        let mut k = 0usize
+        while k < 11 {
+            let bit = i * 11 + k
+            let b = (bits[bit / 8] >> (7 - (bit % 8) as u8)) & 1u8
+            idx = (idx << 1) | (b as usize)
+            k += 1
+        }
+        out.push(String.from(list[idx]))
+        i += 1
+    }
+    out
+}
+
+/// 24 語から乱数を戻す。単語表にない語・チェックサムの不一致なら None。英語・日本語のどちらでもよい
+pub fn decode(phrase: &[]String) -> Option[crypto.Key] {
+    if phrase.len() != 24 { return None }
+    let en = words(Lang.En)
+    let ja = words(Lang.Ja)
+    let mut bits = Vec.repeat_value(0u8, 33)
+    let mut i = 0usize
+    while i < 24 {
+        let w = phrase[i].as_str()
+        let mut idx = 2048usize
+        let mut j = 0usize
+        while j < 2048 {
+            if en[j] == w || ja[j] == w { idx = j; break }
+            j += 1
+        }
+        if idx == 2048 { return None }
+        let mut k = 0usize
+        while k < 11 {
+            let bit = i * 11 + k
+            if (idx >> (10 - k)) & 1 == 1 { bits[bit / 8] = bits[bit / 8] | (128u8 >> (bit % 8) as u8) }
+            k += 1
+        }
+        i += 1
+    }
+    let ent = crypto.to_key(&bits.as_slice()[0..32])
+    if crypto.sha256(&ent)[0] != bits[32] { return None }
+    Some(ent)
+}
+
+/// 空白（半角・全角）で区切られたフレーズを語に分ける
+pub fn split_phrase(s: &str) -> Vec[String] {
+    let mut out = Vec.new()
+    let mut cur = String.new()
+    for c in s.chars() {
+        if c == ' ' || c == '\u{3000}' || c == '\n' || c == '\t' {
+            if !cur.is_empty() { out.push(cur.clone()); cur.clear() }
+        } else {
+            cur.push(c)
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+@test
+fn bip39_vector() {
+    // BIP39 の公式テストベクタ（256 ビット、全ビット 0）
+    let z = [0u8; 32]
+    let w = encode(&z, Lang.En)
+    assert(w[0].as_str() == "abandon" && w[22].as_str() == "abandon" && w[23].as_str() == "art")
+    // 全ビット 0x7f
+    let s = encode(&[127u8; 32], Lang.En)
+    assert(s[0].as_str() == "legal" && s[1].as_str() == "winner" && s[23].as_str() == "title")
+    assert(decode(w.as_slice()).unwrap() == z)
+}
+
+@test
+fn bip39_roundtrip_ja() {
+    let e = crypto.random_key()
+    let w = encode(&e, Lang.Ja)
+    let mut joined = String.new()
+    for x in w.iter() { joined.push_str(x.as_str()); joined.push('\u{3000}') }
+    assert(decode(split_phrase(joined.as_str()).as_slice()).unwrap() == e)
+    let mut bad = w.clone()
+    bad.swap(0, 1)
+    if bad[0] != bad[1] { assert(decode(bad.as_slice()).is_none() || decode(bad.as_slice()).unwrap() != e) }
+}

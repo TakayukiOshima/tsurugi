@@ -1,0 +1,140 @@
+//! DHT の利用（基本設計書 7章）：連絡先同士しか計算できない待ち合わせキーの下に、暗号化した接続先を置く。
+//! DHT の参加者からは、誰が誰を探しているかも、どこにいるかも分からない。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.session.derive
+use fumi.net.dht
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+
+const TAG_BOOT: u64 = 1
+const TAG_RDV: u64 = 2
+const TAG_STORE: u64 = 3
+
+impl Node {
+    fn seed_addrs(&self) -> Vec[String] {
+        let mut v = Vec.new()
+        match self.store.db.query("SELECT addr FROM peers ORDER BY last_ok_at DESC LIMIT 200", &[]) {
+            Ok(rows) => for r in rows.iter() { v.push(r[0].text()) },
+            Err(_) => {}
+        }
+        for c in Contact.all(&self.store).iter() { for a in c.addrs.iter() { if !v.contains(a) { v.push(a.clone()) } } }
+        // 設定画面から手入力したアドレス（F-D-04）
+        for a in self.store.setting("dht.bootstrap").as_str().split(",") { if !a.is_empty() { v.push(String.from(a)) } }
+        v
+    }
+
+    /// 起動時：既知ピア表・連絡先・手入力のアドレスから DHT に参加する（F-D-04・05）
+    pub fn dht_bootstrap(&mut self) {
+        if std.env.var("FUMI_NO_DHT").is_some() { return }
+        let seeds = self.seed_addrs()
+        if seeds.is_empty() { return }
+        let me = self.dht.node_id
+        let _ = self.dht.start(&mut self.net, me, dht.KIND_NODE, TAG_BOOT, Vec.new(), 0, seeds.as_slice())
+    }
+
+    pub fn dht_add_seed(&mut self, addr: &str) {
+        if self.dht.node_count() >= dht.K { return }
+        let me = self.dht.node_id
+        let _ = self.dht.start(&mut self.net, me, dht.KIND_NODE, TAG_BOOT, Vec.new(), 0, &[String.from(addr)])
+    }
+
+    pub fn on_dht_request(&mut self, conn: u64, stream: u64, data: Vec[u8], remote: String) {
+        let _ = conn
+        self.dht.handle_request(&mut self.net, stream, data.as_slice(), remote.as_str())
+    }
+
+    pub fn on_dht_response(&mut self, conn: u64, stream: u64, data: Vec[u8]) {
+        let _ = conn
+        self.dht.handle_response(&mut self.net, stream, data.as_slice())
+    }
+
+    pub fn dht_tick(&mut self) {
+        self.dht.tick(&mut self.net)
+        let results = std.mem.take(&mut self.dht.results)
+        for r in results.iter() {
+            if r.tag == TAG_BOOT && !self.store.db.one("SELECT 1 FROM settings WHERE key = 'internal.rdv_published'", &[]).ok().unwrap_or(None).is_some() {
+                let _ = self.store.set_setting("internal.rdv_published", "1")
+                self.rendezvous_publish()
+            }
+            if r.tag == TAG_RDV { self.on_rendezvous_values(&r.target, r.values.as_slice()) }
+        }
+    }
+
+    /// 連絡先ごとの待ち合わせ記録を登録する（起動時、日付の変わり目、アドレスの変化時）
+    pub fn rendezvous_publish(&mut self) {
+        let addrs = self.my_addrs()
+        let mut a = Vec.new()
+        for x in addrs.iter() { a.push(Cbor.Text(x.clone())) }
+        let t = now()
+        for c in Contact.all(&self.store).iter() {
+            if c.blocked || c.secret == [0u8; 32] { continue }
+            let key = derive.rendezvous_key(&c.secret, t)
+            // 平文 = { 接続先アドレス一覧, 時刻, デバイス鍵による署名 }（7.2）。署名は暗号化された中身に入れる
+            let mut body = MapB.new()
+            body.put(0, Cbor.Array(a.clone()))
+            body.u(1, t)
+            body.b(2, &self.me.device.public)
+            let signed = body.encode()
+            let sig = msg.sign_labeled(&self.me.device, "fumi-rdv-v1", signed.as_slice())
+            let mut whole = MapB.new()
+            whole.b(0, signed.as_slice())
+            whole.b(1, &sig)
+            let ct = crypto.seal(&derive.rendezvous_enc_key(&c.secret), whole.encode().as_slice(), &key)
+            if ct.len() > dht.MAX_VALUE { continue }
+            let seeds = self.seed_addrs()
+            let _ = self.dht.start(&mut self.net, key, dht.KIND_STORE, TAG_STORE, ct, dht.MAX_TTL, seeds.as_slice())
+        }
+    }
+
+    /// 相手の現在のアドレスを探す。日付の境目では前日と当日の両方のキーを検索する
+    pub fn rendezvous_lookup(&mut self, c: &Contact) {
+        if c.secret == [0u8; 32] || self.dht.active_lookups() > 32 { return }
+        let t = now()
+        let seeds = self.seed_addrs()
+        let k1 = derive.rendezvous_key(&c.secret, t)
+        let _ = self.dht.start(&mut self.net, k1, dht.KIND_VALUE, TAG_RDV, Vec.new(), 0, seeds.as_slice())
+        if t % derive.DAY < 3600 {
+            let k0 = derive.rendezvous_key(&c.secret, t - derive.DAY)
+            let _ = self.dht.start(&mut self.net, k0, dht.KIND_VALUE, TAG_RDV, Vec.new(), 0, seeds.as_slice())
+        }
+    }
+
+    /// 復号して署名を検証し、偽の接続先を捨てる（要件定義書 12章の対策）
+    fn on_rendezvous_values(&mut self, key: &Key, values: &[]Vec[u8]) {
+        let t = now()
+        for c in Contact.all(&self.store).iter() {
+            if c.secret == [0u8; 32] { continue }
+            let k1 = derive.rendezvous_key(&c.secret, t)
+            let k0 = derive.rendezvous_key(&c.secret, t - derive.DAY)
+            if k1 != *key && k0 != *key { continue }
+            for v in values.iter() {
+                let plain = match crypto.open(&derive.rendezvous_enc_key(&c.secret), v.as_slice(), key) { Some(p) => p, None => continue }
+                let whole = match Cbor.decode(plain.as_slice()) { Ok(w) => w, Err(_) => continue }
+                let (signed, sig) = match (whole.bytes(0), whole.bytes(1)) { (Some(a), Some(b)) => (a, b), _ => continue }
+                let body = match Cbor.decode(signed.as_slice()) { Ok(b) => b, Err(_) => continue }
+                let dev = match body.key32(2) { Some(d) => d, None => continue }
+                // 自分の記録は飛ばし、相手のデバイス鍵の署名だけを受け入れる
+                if dev == self.me.device.public || !c.device_list.contains(&dev) { continue }
+                if !msg.verify_labeled(&dev, "fumi-rdv-v1", signed.as_slice(), sig.as_slice()) { continue }
+                let mut addrs = Vec.new()
+                match body.array(0) { Some(a) => for x in a.iter() { match x.as_text() { Some(s) => if addrs.len() < 4 { addrs.push(s.clone()) }, None => {} } }, None => {} }
+                if addrs.is_empty() { continue }
+                let mut changed = false
+                for a in addrs.iter() { if !c.addrs.contains(a) { changed = true } }
+                if changed {
+                    let mut all = addrs.clone()
+                    for a in c.addrs.iter() { if !all.contains(a) && all.len() < 6 { all.push(a.clone()) } }
+                    Contact.set_field(&self.store, &c.id_key, "addrs", db.text(fumi.app.contacts.join_list(all.as_slice()).as_str()))
+                    self.say(format("[dht] {} の接続先を待ち合わせ記録で見つけました (found via rendezvous)", c.label()))
+                    let _ = self.dials.remove(&c.device_ref())
+                    match Contact.get(&self.store, &c.id_key) { Some(nc) => self.dial(&nc), None => {} }
+                }
+            }
+        }
+    }
+}

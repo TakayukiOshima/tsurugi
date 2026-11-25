@@ -1,0 +1,443 @@
+//! グループ（要件 5.2、基本設計書 6章、詳細設計書 9章）。
+//! メンバー記録（GroupOp）は1対1セッションで配り、メッセージは各メンバーの送信鍵（Sender Keys）で暗号化する。
+//! 中心となる端末は持たず、送信者がメンバー全員へ直接送り、メンバー同士が欠けたメッセージを補い合う。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.{Envelope, Payload}
+use fumi.session.group
+use fumi.session.group.{GroupOp, GroupState, Op}
+use fumi.session.sender_keys.{Distribution, GroupBody, OwnSenderKey, PeerSenderKey}
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+use fumi.app.messaging
+
+pub const SYNC_DAYS: u64 = 7
+pub const SYNC_INTERVAL: u64 = 600
+
+pub struct GroupInfo {
+    pub id: Vec[u8]
+    pub state: GroupState
+}
+
+fn hash16(b: &[]u8) -> Vec[u8] { crypto.blake2b(16, b, b"fumi-gmsg-v1") }
+
+impl Node {
+    // ------------------------------------------------------------ 状態
+
+    pub fn group_ops(&self, gid: &[]u8) -> Vec[GroupOp] {
+        let mut v = Vec.new()
+        match self.store.db.query("SELECT op FROM group_ops WHERE group_id = ? ORDER BY seq", &[db.blob(gid)]) {
+            Ok(rows) => for r in rows.iter() { match GroupOp.decode(r[0].blob().as_slice()) { Some(o) => v.push(o), None => {} } },
+            Err(_) => {}
+        }
+        v
+    }
+
+    pub fn group_state(&self, gid: &[]u8) -> Option[GroupState] {
+        let ops = self.group_ops(gid)
+        if ops.is_empty() { return None }
+        Some(GroupState.replay(gid, ops.as_slice()).0)
+    }
+
+    pub fn groups(&self) -> Vec[GroupInfo] {
+        let mut v = Vec.new()
+        match self.store.db.query("SELECT group_id FROM groups ORDER BY name", &[]) {
+            Ok(rows) => for r in rows.iter() {
+                let id = r[0].blob()
+                match self.group_state(id.as_slice()) { Some(s) => v.push(GroupInfo { id: id, state: s }), None => {} }
+            },
+            Err(_) => {}
+        }
+        v
+    }
+
+    pub fn find_group(&self, q: &str) -> Option[GroupInfo] {
+        for g in self.groups() {
+            if g.state.name.as_str() == q || fumi.base.enc.hex(g.id.as_slice()).starts_with(q) { return Some(g) }
+        }
+        None
+    }
+
+    fn store_ops(&self, gid: &[]u8, ops: &[]GroupOp) {
+        let _ = self.store.db.run_sql("DELETE FROM group_ops WHERE group_id = ?", &[db.blob(gid)])
+        for o in ops.iter() {
+            let _ = self.store.db.run_sql("INSERT INTO group_ops(group_id, seq, op, hash) VALUES (?, ?, ?, ?)", &[db.blob(gid), db.int(o.seq as i64), db.blob(o.encode().as_slice()), db.blob(o.hash().as_slice())])
+        }
+        let st = GroupState.replay(gid, ops).0
+        let _ = self.store.db.run_sql("INSERT INTO groups(group_id, name, state, last_seq) VALUES (?, ?, ?, ?) ON CONFLICT(group_id) DO UPDATE SET name = excluded.name, last_seq = excluded.last_seq",
+            &[db.blob(gid), db.text(st.name.as_str()), db.blob(b""), db.int(st.seq as i64)])
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO conversations(conv_id, kind, last_msg_at) VALUES (?, 1, ?)", &[db.blob(gid), db.int(now() as i64)])
+    }
+
+    /// メンバーの連絡先（自分以外）。連絡先でないメンバーは、Add 記録の鍵一式から「グループで知り合ったメンバー」として登録する
+    fn member_contacts(&mut self, st: &GroupState) -> Vec[Contact] {
+        let mut v = Vec.new()
+        for m in st.members.iter() {
+            if *m == self.me.id.public { continue }
+            match Contact.get(&self.store, m) { Some(c) => if !c.blocked { v.push(c) }, None => {} }
+        }
+        v
+    }
+
+    fn learn_members(&mut self, ops: &[]GroupOp) {
+        for o in ops.iter() {
+            match &o.op {
+                Op.Add { member, bundle } => {
+                    if *member == self.me.id.public || Contact.get(&self.store, member).is_some() { continue }
+                    match msg.PrekeyBundle.decode_with_addrs(bundle.as_slice()) {
+                        Some((b, addrs, name)) => {
+                            let stored = msg.PrekeyBundle.strip_opk(bundle.as_slice())
+                            let _ = Contact.insert(&self.store, member, name.as_str(), &b.device_list, &[0u8; 32], fumi.app.contacts.KIND_GROUP_ONLY, stored, addrs.as_slice())
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 操作（管理者）
+
+    fn member_bundle(&self, c: &Contact) -> Result[Vec[u8], String] {
+        match &c.bundle { Some(b) => Ok(b.clone()), None => Err(format("{} の鍵一式がありません。相手と一度接続してください (no prekey bundle)", c.label())) }
+    }
+
+    /// グループの作成と招待（F-G-01、最大 50 人）
+    pub fn create_group(&mut self, name: &str, members: Vec[Contact]) -> Result[Vec[u8], String] {
+        if members.len() + 1 > group.MAX_MEMBERS { return Err(String.from("グループは最大 50 人です (max 50 members)")) }
+        let gid = crypto.random_bytes(16)
+        let mut ops = Vec.new()
+        let o1 = GroupOp.make(&self.me.id, gid.as_slice(), 1, b"", Op.Create { name: String.from(name) })
+        let mut st = GroupState.empty(gid.as_slice()).apply(&o1).map_err(rej)?
+        ops.push(o1)
+        for c in members.iter() {
+            let b = self.member_bundle(c)?
+            let o = GroupOp.make(&self.me.id, gid.as_slice(), st.seq + 1, st.last_hash.as_slice(), Op.Add { member: c.id_key, bundle: b })
+            st = st.apply(&o).map_err(rej)?
+            ops.push(o)
+        }
+        self.store_ops(gid.as_slice(), ops.as_slice())
+        self.publish_ops(gid.as_slice(), &st)
+        self.rotate_sender_key(gid.as_slice(), &st)
+        Ok(gid)
+    }
+
+    /// 記録を1つ加えて全員に配る（F-G-06）
+    pub fn group_apply_local(&mut self, gid: &[]u8, op: Op) -> Result[(), String] {
+        let mut ops = self.group_ops(gid)
+        let st = GroupState.replay(gid, ops.as_slice()).0
+        let o = GroupOp.make(&self.me.id, gid, st.seq + 1, st.last_hash.as_slice(), op.clone())
+        let st2 = st.apply(&o).map_err(rej)?
+        ops.push(o)
+        self.store_ops(gid, ops.as_slice())
+        // 退出・削除の記録は、外れたメンバーにも届ける（自分が外れたことを知らせる）
+        let mut notify = st.clone()
+        notify.members = st.members.clone()
+        self.publish_ops(gid, &notify)
+        match &op {
+            Op.Remove { .. } => self.rotate_sender_key(gid, &st2),
+            Op.Leave => {
+                let _ = self.store.db.run_sql("DELETE FROM sender_keys WHERE group_id = ?", &[db.blob(gid)])
+            }
+            Op.Add { member, .. } => {
+                self.learn_members(self.group_ops(gid).as_slice())
+                // 既存メンバーは現在の送信鍵を新メンバーへ配る（追加前の履歴は読めない）
+                match Contact.get(&self.store, member) { Some(c) => self.send_own_key_to(gid, &c), None => {} }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn group_add(&mut self, gid: &[]u8, c: &Contact) -> Result[(), String] {
+        let b = self.member_bundle(c)?
+        self.group_apply_local(gid, Op.Add { member: c.id_key, bundle: b })
+    }
+    pub fn group_remove(&mut self, gid: &[]u8, member: &Key) -> Result[(), String] { self.group_apply_local(gid, Op.Remove { member: *member }) }
+    pub fn group_leave(&mut self, gid: &[]u8) -> Result[(), String] {
+        let st = match self.group_state(gid) { Some(s) => s, None => return Err(String.from("no such group")) }
+        if st.is_last_admin(&self.me.id.public) && st.members.len() > 1 { return Err(String.from("3002 最後の管理者は退出できません。先に他のメンバーを管理者にしてください (last admin)")) }
+        self.group_apply_local(gid, Op.Leave)
+    }
+    pub fn group_set_admin(&mut self, gid: &[]u8, member: &Key, on: bool) -> Result[(), String] { self.group_apply_local(gid, Op.SetAdmin { member: *member, on: on }) }
+    pub fn group_rename(&mut self, gid: &[]u8, name: &str) -> Result[(), String] { self.group_apply_local(gid, Op.Rename { name: String.from(name) }) }
+
+    /// 記録の連なり全体を、指定の状態のメンバー全員へ1対1セッションで送る（9.1.2）
+    fn publish_ops(&mut self, gid: &[]u8, st: &GroupState) {
+        let ops = self.group_ops(gid)
+        let mut a = Vec.new()
+        for o in ops.iter() { a.push(Cbor.Bytes(o.encode())) }
+        self.learn_members(ops.as_slice())
+        for c in self.member_contacts(st).iter() {
+            let mut m = MapB.new()
+            m.b(0, gid)
+            m.put(1, Cbor.Array(a.clone()))
+            match self.send_payload(c, msg.T_GROUP_OP, m.build(), 0, false) {
+                Ok(_) => {}
+                Err(e) => self.say(format("[warn] {}: {}", c.label(), e)),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 記録の受信
+
+    pub fn on_group_op_msg(&mut self, c: &Contact, p: &Payload) {
+        self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        let gid = match p.data.fixed(0, 16) { Some(g) => g, None => return }
+        let arr = match p.data.array(1) { Some(a) => a.clone(), None => return }
+        if arr.len() > 1000 { return }
+        let mut incoming = Vec.new()
+        for x in arr.iter() {
+            match x.as_bytes() { Some(b) => match GroupOp.decode(b.as_slice()) { Some(o) => if o.group_id == gid { incoming.push(o) }, None => return }, None => return }
+        }
+        let mine = self.group_ops(gid.as_slice())
+        let old_state = GroupState.replay(gid.as_slice(), mine.as_slice()).0
+        // 受け取った連なりを先頭から適用し、署名・prev・権限を検証できない記録は捨てる
+        let (new_state, n) = GroupState.replay(gid.as_slice(), incoming.as_slice())
+        if n == 0 { return }
+        let mut accepted = Vec.from_slice(&incoming.as_slice()[0..n])
+        // 分岐の解消（9.1.1）：自分の連なりと食い違う場合はハッシュ値の小さい方を正とする
+        let mut i = 0usize
+        let mut diverge: Option[usize] = None
+        while i < mine.len() && i < accepted.len() {
+            if mine[i] != accepted[i] { diverge = Some(i); break }
+            i += 1
+        }
+        match diverge {
+            Some(d) => {
+                let mine_wins = mine[d].hash().cmp(&accepted[d].hash()).is_lt()
+                if mine_wins { return }
+                for o in mine.as_slice()[d..mine.len()].iter() {
+                    if o.by == self.me.id.public { self.say(format("[group] {} 操作が取り消されました。もう一度実行してください (your operation was superseded)", new_state.name)) }
+                }
+            }
+            None => if accepted.len() <= mine.len() { return },
+        }
+        // 送り手もメンバー（または外された本人への通知）であること
+        if !new_state.is_member(&c.id_key) && !old_state.is_member(&c.id_key) { return }
+        let was_member = old_state.is_member(&self.me.id.public)
+        self.store_ops(gid.as_slice(), accepted.as_slice())
+        self.learn_members(accepted.as_slice())
+        let is_member = new_state.is_member(&self.me.id.public)
+        if !is_member {
+            if was_member || old_state.seq == 0 { self.say(format("[group] {} から外れました (removed from group)", new_state.name)) }
+            let _ = self.store.db.run_sql("DELETE FROM sender_keys WHERE group_id = ?", &[db.blob(gid.as_slice())])
+            return
+        }
+        if old_state.seq == 0 {
+            self.say(format("[group] {} に参加しました（{} 人） (joined)", new_state.name, new_state.members.len()))
+            self.rotate_sender_key(gid.as_slice(), &new_state)
+            return
+        }
+        // メンバー変更時（6.2）：削除・退出なら送信鍵を作り直し、追加なら現在の送信鍵を新メンバーへ配る
+        let mut removed = false
+        for m in old_state.members.iter() { if !new_state.is_member(m) { removed = true } }
+        if removed {
+            self.rotate_sender_key(gid.as_slice(), &new_state)
+        } else {
+            for m in new_state.members.iter() {
+                if !old_state.is_member(m) && *m != self.me.id.public {
+                    match Contact.get(&self.store, m) { Some(nc) => self.send_own_key_to(gid.as_slice(), &nc), None => {} }
+                }
+            }
+        }
+        if new_state.name != old_state.name { self.say(format("[group] 名前が {} になりました (renamed)", new_state.name)) }
+    }
+
+    // ------------------------------------------------------------ 送信鍵
+
+    fn own_key(&self, gid: &[]u8) -> Option[OwnSenderKey] {
+        let r = self.store.db.one("SELECT state FROM sender_keys WHERE group_id = ? AND own = 1 ORDER BY key_no DESC LIMIT 1", &[db.blob(gid)]).ok()??
+        OwnSenderKey.decode(r[0].blob().as_slice())
+    }
+
+    fn save_own_key(&self, gid: &[]u8, k: &OwnSenderKey) {
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO sender_keys(group_id, device_ref, key_no, state, created_at, own) VALUES (?, ?, ?, ?, ?, 1)",
+            &[db.blob(gid), db.blob(self.me.device_ref().as_slice()), db.int(k.key_no as i64), db.blob(k.encode().as_slice()), db.int(k.created_at as i64)])
+    }
+
+    /// 自分の送信鍵を作り直して全メンバーへ配る（F-G-02・05）
+    fn rotate_sender_key(&mut self, gid: &[]u8, st: &GroupState) {
+        let next = match self.own_key(gid) { Some(k) => k.key_no + 1, None => 1 }
+        let k = OwnSenderKey.generate(next)
+        self.save_own_key(gid, &k)
+        // 古い自分の鍵は 7 日間だけ残す必要はない（自分の送信用）ので消す
+        let _ = self.store.db.run_sql("DELETE FROM sender_keys WHERE group_id = ? AND own = 1 AND key_no < ?", &[db.blob(gid), db.int(next as i64)])
+        let d = k.distribution(gid)
+        for c in self.member_contacts(st).iter() {
+            let mut m = MapB.new()
+            m.put(0, d.to_cbor())
+            match self.send_payload(c, msg.T_SENDER_KEY, m.build(), 0, false) {
+                Ok(_) => {}
+                Err(e) => self.say(format("[warn] {}: {}", c.label(), e)),
+            }
+        }
+    }
+
+    fn send_own_key_to(&mut self, gid: &[]u8, c: &Contact) {
+        let k = match self.own_key(gid) { Some(k) => k, None => return }
+        let mut m = MapB.new()
+        m.put(0, k.distribution(gid).to_cbor())
+        let _ = self.send_payload(c, msg.T_SENDER_KEY, m.build(), 0, false)
+    }
+
+    pub fn on_sender_key_msg(&mut self, c: &Contact, p: &Payload) {
+        self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        let d = match p.data.get(0) { Some(x) => match Distribution.from_cbor(x) { Some(d) => d, None => return }, None => return }
+        let st = match self.group_state(d.group_id.as_slice()) { Some(s) => s, None => return }
+        if !st.is_member(&c.id_key) || !st.is_member(&self.me.id.public) { return }
+        let pk = PeerSenderKey.from_dist(&d)
+        let dref = c.device_ref()
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO sender_keys(group_id, device_ref, key_no, state, created_at, own) VALUES (?, ?, ?, ?, ?, 0)",
+            &[db.blob(d.group_id.as_slice()), db.blob(dref.as_slice()), db.int(d.key_no as i64), db.blob(pk.encode().as_slice()), db.int(now() as i64)])
+        // 古い送信鍵は 7 日間だけ受信用に保持する（4.5）
+        let _ = self.store.db.run_sql("DELETE FROM sender_keys WHERE own = 0 AND created_at < ?", &[db.int(now() as i64 - 604800)])
+        // 鍵が届くのを待っていたメッセージを処理する
+        let rows = match self.store.db.query("SELECT hash, envelope FROM group_pending", &[]) { Ok(r) => r, Err(_) => return }
+        for r in rows.iter() {
+            let _ = self.store.db.run_sql("DELETE FROM group_pending WHERE hash = ?", &[db.blob(r[0].blob().as_slice())])
+            match Envelope.decode(r[1].blob().as_slice()) { Some(env) => self.on_group_envelope(&env, r[0].blob().as_slice()), None => {} }
+        }
+    }
+
+    // ------------------------------------------------------------ メッセージ
+
+    /// グループへ送る（F-G-04）。送信者がメンバー全員へ直接送る
+    pub fn send_group_text(&mut self, gid: &[]u8, text: &str) -> Result[Vec[u8], String] {
+        if text.chars().count() > msg.MAX_TEXT_CHARS { return Err(String.from("1001 本文が長すぎます (text too long)")) }
+        let st = match self.group_state(gid) { Some(s) => s, None => return Err(String.from("no such group")) }
+        if !st.is_member(&self.me.id.public) { return Err(String.from("このグループのメンバーではありません (not a member)")) }
+        let mut k = match self.own_key(gid) { Some(k) => k, None => { self.rotate_sender_key(gid, &st); match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) } } }
+        // 100 通ごと、または 7 日ごとに作り直す（F-G-05）
+        if k.needs_rotation(now()) {
+            self.rotate_sender_key(gid, &st)
+            k = match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) }
+        }
+        let seq = self.next_seq(gid)
+        let mut m = MapB.new()
+        m.t(0, text)
+        let p = Payload.new(seq, msg.T_TEXT, m.build())
+        let gref = group.group_ref(gid)
+        let body = k.encrypt(gref.as_slice(), &self.me.id.public, p.encode().as_slice())
+        self.save_own_key(gid, &k)
+        let env = Envelope { kind: msg.KIND_GROUP, to: gref, body: body.encode() }.encode()
+        let members = self.member_contacts(&st)
+        let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, recipients) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(p.id.as_slice()), db.blob(gid), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_TEXT as i64), db.text(text),
+              db.int(messaging.ST_SENDING), db.int(p.sent_at as i64), db.int(members.len() as i64)])
+        let h = crypto.blake2b(32, env.as_slice(), b"")
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_msgs(group_id, hash, envelope, at) VALUES (?, ?, ?, ?)", &[db.blob(gid), db.blob(hash16(env.as_slice()).as_slice()), db.blob(env.as_slice()), db.int(now() as i64)])
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(h.as_slice()), db.Val.Null, db.blob(&self.me.id.public), db.int(now() as i64)])
+        let t = now() as i64
+        for c in members.iter() {
+            let dref = c.device_ref()
+            let _ = self.store.db.run_sql("INSERT OR REPLACE INTO outbox(msg_id, recipient, peer, envelope, state, control, next_try_at, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                &[db.blob(p.id.as_slice()), db.blob(dref.as_slice()), db.blob(&c.id_key), db.blob(env.as_slice()), db.int(messaging.ST_SENDING), db.int(t + 30), db.int(t)])
+            if self.reachable(&dref) { let _ = self.deliver(&dref, env.as_slice(), p.id.as_slice(), false) } else { self.dial(c) }
+        }
+        Ok(p.id)
+    }
+
+    pub fn on_group_envelope(&mut self, env: &Envelope, hash: &[]u8) {
+        let body = match GroupBody.decode(env.body.as_slice()) { Some(b) => b, None => return }
+        let mut found: Option[GroupInfo] = None
+        for g in self.groups() { if group.group_ref(g.id.as_slice()) == env.to { found = Some(g); break } }
+        let g = match found { Some(g) => g, None => return }
+        if !g.state.is_member(&body.sender) || body.sender == self.me.id.public || !g.state.is_member(&self.me.id.public) { return }
+        let c = match Contact.get(&self.store, &body.sender) { Some(c) => c, None => return }
+        if c.blocked { return }
+        let raw = env.encode()
+        let dref = c.device_ref()
+        let row = self.store.db.one("SELECT state FROM sender_keys WHERE group_id = ? AND device_ref = ? AND key_no = ? AND own = 0",
+            &[db.blob(g.id.as_slice()), db.blob(dref.as_slice()), db.int(body.key_no as i64)])
+        let mut pk = match row {
+            Ok(Some(r)) => match PeerSenderKey.decode(r[0].blob().as_slice()) { Some(k) => k, None => return },
+            _ => {
+                // 送信鍵がまだ届いていない：届くまで保留する
+                let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_pending(hash, envelope, at) VALUES (?, ?, ?)", &[db.blob(hash), db.blob(raw.as_slice()), db.int(now() as i64)])
+                return
+            }
+        }
+        let plain = match pk.decrypt(env.to.as_slice(), &body) { Some(p) => p, None => return }
+        let p = match Payload.decode(plain.as_slice()) { Some(p) => p, None => return }
+        let _ = self.store.db.begin()
+        let _ = self.store.db.run_sql("UPDATE sender_keys SET state = ? WHERE group_id = ? AND device_ref = ? AND key_no = ? AND own = 0",
+            &[db.blob(pk.encode().as_slice()), db.blob(g.id.as_slice()), db.blob(dref.as_slice()), db.int(body.key_no as i64)])
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(p.id.as_slice()), db.blob(&c.id_key), db.int(now() as i64)])
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_msgs(group_id, hash, envelope, at) VALUES (?, ?, ?, ?)", &[db.blob(g.id.as_slice()), db.blob(hash16(raw.as_slice()).as_slice()), db.blob(raw.as_slice()), db.int(now() as i64)])
+        let _ = self.store.db.commit()
+        if p.ty == msg.T_TEXT {
+            let text = match p.data.text(0) { Some(t) => t, None => return }
+            let n = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &[db.blob(p.id.as_slice()), db.blob(g.id.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_TEXT as i64), db.text(text.as_str()),
+                  db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)]).unwrap_or(0)
+            if n > 0 { self.say(format("[gmsg] {}/{}: {}", g.state.name, c.label(), text)) }
+        }
+        self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+    }
+
+    // ------------------------------------------------------------ 補い合い（9.3）
+
+    /// メンバーと接続したとき、直近 7 日分のメッセージの一覧を交換する
+    pub fn group_sync_with(&mut self, c: &Contact, conn: u64) {
+        let since = now() as i64 - (SYNC_DAYS * 86400) as i64
+        for g in self.groups() {
+            if !g.state.is_member(&c.id_key) || !g.state.is_member(&self.me.id.public) { continue }
+            let mut ids = Vec.new()
+            match self.store.db.query("SELECT hash FROM group_msgs WHERE group_id = ? AND at > ? LIMIT 2000", &[db.blob(g.id.as_slice()), db.int(since)]) {
+                Ok(rows) => for r in rows.iter() { ids.push(Cbor.Bytes(r[0].blob())) },
+                Err(_) => {}
+            }
+            let mut m = MapB.new()
+            m.b(0, group.group_ref(g.id.as_slice()).as_slice())
+            m.put(1, Cbor.Array(ids))
+            let _ = self.net.send_frame(conn, msg.F_GROUP_SYNC, m.build())
+        }
+    }
+
+    pub fn on_group_sync_frame(&mut self, conn: u64, ty: u64, body: &Cbor) {
+        let gref = match body.fixed(0, 16) { Some(g) => g, None => return }
+        let peer = match self.net.conns.get(&conn) { Some(c) => match &c.peer_hello { Some(h) => h.binding.device_list.id_key, None => return }, None => return }
+        let mut found: Option[GroupInfo] = None
+        for g in self.groups() { if group.group_ref(g.id.as_slice()) == gref { found = Some(g); break } }
+        let g = match found { Some(g) => g, None => return }
+        if !g.state.is_member(&peer) { return }
+        if ty == msg.F_GROUP_SYNC {
+            let theirs = match body.array(1) { Some(a) => a.clone(), None => return }
+            let since = now() as i64 - (SYNC_DAYS * 86400) as i64
+            let rows = match self.store.db.query("SELECT hash, envelope FROM group_msgs WHERE group_id = ? AND at > ?", &[db.blob(g.id.as_slice()), db.int(since)]) { Ok(r) => r, Err(_) => return }
+            let mut missing = Vec.new()
+            for r in rows.iter() {
+                let h = Cbor.Bytes(r[0].blob())
+                if !theirs.contains(&h) { missing.push(Cbor.Bytes(r[1].blob())) }
+                if missing.len() >= 200 { break }
+            }
+            if missing.is_empty() { return }
+            let mut m = MapB.new()
+            m.b(0, gref.as_slice())
+            m.put(1, Cbor.Array(missing))
+            let _ = self.net.send_frame(conn, msg.F_GROUP_SYNC_DATA, m.build())
+        } else {
+            // 相手が持っていたメッセージを暗号文のまま受け取る（送信者の署名で改ざんを検出できる）
+            let envs = match body.array(1) { Some(a) => a.clone(), None => return }
+            for e in envs.iter() {
+                match e.as_bytes() {
+                    Some(b) => {
+                        let h = crypto.blake2b(32, b.as_slice(), b"")
+                        let seen = match self.store.db.one("SELECT 1 FROM seen WHERE hash = ?", &[db.blob(h.as_slice())]) { Ok(Some(_)) => true, _ => false }
+                        if seen { continue }
+                        match Envelope.decode(b.as_slice()) { Some(env) => if env.kind == msg.KIND_GROUP && env.to == gref { self.on_group_envelope(&env, h.as_slice()) }, None => {} }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+fn rej(r: group.Reject) -> String { format("group operation rejected: {:?}", r) }

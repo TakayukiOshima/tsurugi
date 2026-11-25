@@ -1,0 +1,398 @@
+//! 相手デバイスとの接続の確立・維持（基本設計書 3章のネットワーク層、詳細設計書 5.3）。
+//! この層は暗号文（Envelope のバイト列）と制御フレームしか扱わず、平文に触れない。
+//!
+//! - 制御ストリーム：接続した側が開く双方向ストリーム1本。長さ付きフレーム（Hello・制御メッセージ）
+//! - メッセージ：1通ごとに単方向ストリーム（F_ENVELOPE フレーム）
+//! - DHT（ALPN fumi-dht/1）：要求ごとに双方向ストリーム。身元を明かさない
+
+use fumi.base.quic.{Quic, QEvent}
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.proto.cbor.Cbor
+use fumi.proto.msg
+use fumi.proto.msg.Hello
+
+pub const ALPN: &str = "fumi/1"
+pub const ALPN_DHT: &str = "fumi-dht/1"
+/// 制御フレームの上限
+pub const MAX_FRAME: usize = 1048576
+/// 認証前に保留する単方向ストリームの数
+const MAX_PENDING: usize = 32
+/// Hello が届くまでの猶予（5.3）
+pub const HELLO_TIMEOUT_MS: u64 = 5000
+/// 使われていない接続を閉じるまで（7.4）
+pub const IDLE_CLOSE_MS: u64 = 600000
+
+@derive(Debug)
+pub enum NetEvent {
+    /// 相手の Hello を受け取った（証明書との一致・署名は確認済み）。アプリは accept か close を呼ぶ
+    HelloReceived { conn: u64, hello: Hello }
+    /// 接続した側：制御ストリームを開いたので、アプリは Hello を送る
+    NeedHello { conn: u64 }
+    /// 接続が認証済みになった
+    PeerUp { conn: u64 }
+    PeerDown { conn: u64, device: Option[Key], was_authed: bool }
+    Frame { conn: u64, ty: u64, body: Cbor }
+    Envelope { conn: u64, data: Vec[u8] }
+    DhtRequest { conn: u64, stream: u64, data: Vec[u8], remote: String }
+    DhtResponse { conn: u64, stream: u64, data: Vec[u8] }
+    /// 接続できなかった・切れた DHT の接続
+    DhtDown { conn: u64 }
+    ConnectFailed { conn: u64 }
+    /// 診断用：接続の終了理由
+    Shutdown { conn: u64, by_peer: bool, status: u64 }
+}
+
+pub struct Conn {
+    pub id: u64
+    pub outbound: bool
+    pub dht: bool
+    pub remote: String
+    pub connected: bool
+    pub peer_spki: Option[Key]
+    pub ctrl: Option[u64]
+    pub ctrl_buf: Vec[u8]
+    pub hello_sent: bool
+    pub peer_hello: Option[Hello]
+    pub authed: bool
+    pub pending: Vec[Vec[u8]]
+    pub opened_ms: u64
+    pub last_active_ms: u64
+    /// 不正なデータの件数（14.1：1分間に100件を超えたら切断）
+    pub bad: u64
+    pub bad_window_ms: u64
+    /// 招待の合言葉を提示する接続
+    pub invite_pass: Option[Vec[u8]]
+}
+
+struct StreamBuf {
+    conn: u64
+    buf: Vec[u8]
+    ctrl: bool
+    /// DHT の要求（自分が開いた）ストリーム
+    dht_req: bool
+}
+
+pub struct Net {
+    pub quic: Quic
+    pub cfg_client: *mut u8
+    pub cfg_dht_client: *mut u8
+    pub port: u16
+    pub my_spki: Key
+    pub conns: HashMap[u64, Conn]
+    streams: HashMap[u64, StreamBuf]
+    pub events: Vec[NetEvent]
+    pub start: std.time.Instant
+    /// 診断用の記録（FUMI_DEBUG のときアプリが表示する）
+    pub log: Vec[String]
+}
+
+pub fn now_ms(start: &std.time.Instant) -> u64 { start.elapsed_ms() }
+
+/// "ip:port" を分ける
+pub fn split_addr(a: &str) -> Option[(String, u16)] {
+    let mut ip = String.new()
+    let mut port = 0u16
+    let mut n = 0
+    for part in a.split(":") {
+        if n == 0 { ip = String.from(part) } else if n == 1 { port = part.parse[u16]().ok()? } else { return None }
+        n += 1
+    }
+    if n != 2 || port == 0 { return None }
+    Some((ip, port))
+}
+
+impl Net {
+    /// 証明書を用意して待ち受けを始める。bind は待ち受ける IPv4 アドレス
+    pub fn open(home: &str, bind: &str, port: u16) -> Result[Net, String] {
+        let key = format("{}/quic.key", home)
+        let cert = format("{}/quic.crt", home)
+        let der_path = format("{}/quic.der", home)
+        if !std.fs.exists(der_path.as_str()) {
+            let der = match fumi.base.cert.generate(key.as_str(), cert.as_str()) { Some(d) => d, None => return Err(String.from("cannot create the QUIC certificate")) }
+            let _ = std.fs.write_private(der_path.as_str(), der.as_slice())
+        }
+        let der = std.fs.read(der_path.as_str()).map_err(io_err)?
+        let spki = match fumi.base.cert.spki_hash(der.as_slice()) { Some(h) => h, None => return Err(String.from("bad QUIC certificate")) }
+        // DHT 用の使い捨て証明書（起動ごと、6.1）
+        let dkey = format("{}/dht.key", home)
+        let dcert = format("{}/dht.crt", home)
+        if fumi.base.cert.generate(dkey.as_str(), dcert.as_str()).is_none() { return Err(String.from("cannot create the DHT certificate")) }
+        let mut q = Quic.open("fumi")?
+        let cfg_server = q.configuration(ALPN, key.as_str(), cert.as_str(), false, 60000)?
+        let cfg_client = q.configuration(ALPN, key.as_str(), cert.as_str(), true, 60000)?
+        let dht_server = q.configuration(ALPN_DHT, dkey.as_str(), dcert.as_str(), false, 30000)?
+        let dht_client = q.configuration(ALPN_DHT, dkey.as_str(), dcert.as_str(), true, 30000)?
+        let (_l, actual) = q.listen2(ALPN, cfg_server, ALPN_DHT, dht_server, bind, port)?
+        Ok(Net { quic: q, cfg_client: cfg_client, cfg_dht_client: dht_client, port: actual, my_spki: spki, conns: HashMap.new(), streams: HashMap.new(), events: Vec.new(), start: std.time.Instant.now(), log: Vec.new() })
+    }
+
+    pub fn now(&self) -> u64 { self.start.elapsed_ms() }
+
+    fn new_conn(&self, id: u64, outbound: bool, dht: bool, remote: String) -> Conn {
+        let t = self.now()
+        Conn { id: id, outbound: outbound, dht: dht, remote: remote, connected: false, peer_spki: None, ctrl: None, ctrl_buf: Vec.new(), hello_sent: false,
+            peer_hello: None, authed: false, pending: Vec.new(), opened_ms: t, last_active_ms: t, bad: 0, bad_window_ms: t, invite_pass: None }
+    }
+
+    /// 相手のアドレス "ip:port" へ接続を始める
+    pub fn connect(&mut self, addr: &str, dht: bool) -> Option[u64] {
+        let (ip, port) = split_addr(addr)?
+        let cfg = if dht { self.cfg_dht_client } else { self.cfg_client }
+        let id = self.quic.connect(cfg, ip.as_str(), port).ok()?
+        let c = self.new_conn(id, true, dht, String.from(addr))
+        let _ = self.conns.insert(id, c)
+        Some(id)
+    }
+
+    pub fn close(&mut self, conn: u64) { self.quic.shutdown_conn(conn, 0) }
+
+    /// Hello を送る（接続した側は接続直後、受けた側は相手の Hello を受け入れた後）
+    pub fn send_hello(&mut self, conn: u64, hello: &Hello) {
+        let data = msg.length_prefixed(msg.frame(msg.F_HELLO, Cbor.Bytes(hello.encode())).as_slice())
+        let ctrl = match self.conns.get(&conn) { Some(c) => c.ctrl, None => None }
+        match ctrl {
+            Some(s) => { let _ = self.quic.send(s, data, false) }
+            None => {}
+        }
+        match self.conns.get_mut(&conn) { Some(c) => c.hello_sent = true, None => {} }
+    }
+
+    /// Hello を受け入れて認証済みにする。保留していたストリームを処理する
+    pub fn accept(&mut self, conn: u64) {
+        let pending = match self.conns.get_mut(&conn) {
+            Some(c) => { c.authed = true; std.mem.take(&mut c.pending) }
+            None => return,
+        }
+        self.events.push(NetEvent.PeerUp { conn: conn })
+        for p in pending.iter() { self.on_uni_frame(conn, p.as_slice()) }
+    }
+
+    pub fn is_authed(&self, conn: u64) -> bool { match self.conns.get(&conn) { Some(c) => c.authed, None => false } }
+
+    pub fn peer_device(&self, conn: u64) -> Option[Key] {
+        let c = self.conns.get(&conn)?
+        if !c.authed { return None }
+        Some(c.peer_hello.as_ref()?.binding.device_key)
+    }
+
+    /// 制御フレームを送る
+    pub fn send_frame(&mut self, conn: u64, ty: u64, body: Cbor) -> bool {
+        let s = match self.conns.get(&conn) { Some(c) => if c.authed { c.ctrl } else { None }, None => None }
+        match s {
+            Some(st) => {
+                if let_touch(self, conn) {}
+                self.quic.send(st, msg.length_prefixed(msg.frame(ty, body).as_slice()), false)
+            }
+            None => false,
+        }
+    }
+
+    /// Envelope を単方向ストリームで送る
+    pub fn send_envelope(&mut self, conn: u64, env: &[]u8) -> bool {
+        if !self.is_authed(conn) { return false }
+        if let_touch(self, conn) {}
+        self.quic.send_oneshot(conn, msg.frame(msg.F_ENVELOPE, Cbor.Bytes(Vec.from_slice(env))))
+    }
+
+    /// DHT の要求を送る。応答は DhtResponse で届く
+    pub fn dht_request(&mut self, conn: u64, data: Vec[u8]) -> Option[u64] {
+        let s = self.quic.open_stream(conn, true)?
+        let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: false, dht_req: true })
+        if !self.quic.send(s, data, true) { return None }
+        Some(s)
+    }
+
+    pub fn dht_reply(&mut self, stream: u64, data: Vec[u8]) { let _ = self.quic.send(stream, data, true) }
+
+    pub fn conn_connected(&self, conn: u64) -> bool { match self.conns.get(&conn) { Some(c) => c.connected, None => false } }
+
+    fn bad_input(&mut self, conn: u64) {
+        let t = self.now()
+        let mut kill = false
+        match self.conns.get_mut(&conn) {
+            Some(c) => {
+                if t - c.bad_window_ms > 60000 { c.bad = 0; c.bad_window_ms = t }
+                c.bad += 1
+                if c.bad > 100 { kill = true }
+            }
+            None => {}
+        }
+        if kill { self.close(conn) }
+    }
+
+    /// QUIC のイベントを処理して NetEvent にする
+    pub fn process(&mut self) {
+        let evs = self.quic.take_events()
+        for e in evs {
+            match &e {
+                QEvent.StreamData { conn, stream, data, fin } => self.log.push(format("q data conn={} stream={} len={} fin={}", conn, stream, data.len(), fin)),
+                other => self.log.push(format("q {:?}", other)),
+            }
+            match e {
+                QEvent.NewConnection { listener, conn, remote, alpn } => {
+                    let _ = listener
+                    let c = self.new_conn(conn, false, alpn.as_str() == ALPN_DHT, remote)
+                    let _ = self.conns.insert(conn, c)
+                }
+                QEvent.PeerCert { conn, der } => {
+                    let h = if std.env.var("FUMI_BISECT_NOSPKI").is_some() { None } else { fumi.base.cert.spki_hash(der.as_slice()) }
+                    match self.conns.get_mut(&conn) { Some(c) => c.peer_spki = h, None => {} }
+                }
+                QEvent.Connected { conn } => self.on_connected(conn),
+                QEvent.ConnShutdown { conn, by_peer, status } => self.events.push(NetEvent.Shutdown { conn: conn, by_peer: by_peer, status: status }),
+                QEvent.ConnClosed { conn } => {
+                    match self.conns.remove(&conn) {
+                        Some(c) => {
+                            if c.dht { self.events.push(NetEvent.DhtDown { conn: conn }) }
+                            else if !c.connected && c.outbound { self.events.push(NetEvent.ConnectFailed { conn: conn }) }
+                            else {
+                                let dev = match &c.peer_hello { Some(h) => Some(h.binding.device_key), None => None }
+                                self.events.push(NetEvent.PeerDown { conn: conn, device: dev, was_authed: c.authed })
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                QEvent.PeerStream { conn, stream, bidi } => {
+                    let (is_dht, has_ctrl) = match self.conns.get(&conn) { Some(c) => (c.dht, c.ctrl.is_some()), None => (false, true) }
+                    let ctrl = bidi && !is_dht && !has_ctrl
+                    if ctrl { match self.conns.get_mut(&conn) { Some(c) => c.ctrl = Some(stream), None => {} } }
+                    let _ = self.streams.insert(stream, StreamBuf { conn: conn, buf: Vec.new(), ctrl: ctrl, dht_req: false })
+                }
+                QEvent.StreamData { conn, stream, data, fin } => self.on_data(conn, stream, data, fin),
+                QEvent.StreamAborted { conn, stream } => { let _ = conn; let _ = self.streams.remove(&stream) }
+                QEvent.StreamClosed { conn, stream } => { let _ = conn; let _ = self.streams.remove(&stream) }
+            }
+        }
+    }
+
+    fn on_connected(&mut self, conn: u64) {
+        let (outbound, dht) = match self.conns.get_mut(&conn) {
+            Some(c) => { c.connected = true; (c.outbound, c.dht) }
+            None => return,
+        }
+        if outbound && !dht {
+            match self.quic.open_stream(conn, true) {
+                Some(s) => {
+                    match self.conns.get_mut(&conn) { Some(c) => c.ctrl = Some(s), None => {} }
+                    let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: true, dht_req: false })
+                    // 接続した側は Hello を最初に送る。内容はアプリが用意する
+                    self.events.push(NetEvent.NeedHello { conn: conn })
+                }
+                None => self.close(conn),
+            }
+        }
+    }
+
+    fn on_data(&mut self, conn: u64, stream: u64, data: Vec[u8], fin: bool) {
+        let (ctrl, dht_req, is_dht) = match self.streams.get(&stream) {
+            Some(s) => (s.ctrl, s.dht_req, match self.conns.get(&s.conn) { Some(c) => c.dht, None => false }),
+            None => return,
+        }
+        match self.conns.get_mut(&conn) { Some(c) => c.last_active_ms = self.start.elapsed_ms(), None => {} }
+        if ctrl {
+            let frames = {
+                let sb = match self.streams.get_mut(&stream) { Some(s) => s, None => return }
+                sb.buf.extend_from_slice(data.as_slice())
+                msg.take_frames(&mut sb.buf, MAX_FRAME)
+            }
+            match frames {
+                Ok(fs) => for f in fs.iter() { self.on_ctrl_frame(conn, f.as_slice()) },
+                Err(_) => self.close(conn),
+            }
+            return
+        }
+        let total = {
+            let sb = match self.streams.get_mut(&stream) { Some(s) => s, None => return }
+            sb.buf.extend_from_slice(data.as_slice())
+            sb.buf.len()
+        }
+        if total > msg.MAX_ENVELOPE + 64 && !is_dht {
+            let _ = self.streams.remove(&stream)
+            self.quic.close_stream(stream, true)
+            self.bad_input(conn)
+            return
+        }
+        if !fin { return }
+        let buf = match self.streams.get_mut(&stream) { Some(s) => std.mem.take(&mut s.buf), None => return }
+        if is_dht {
+            if dht_req {
+                self.events.push(NetEvent.DhtResponse { conn: conn, stream: stream, data: buf })
+            } else {
+                let remote = match self.conns.get(&conn) { Some(c) => c.remote.clone(), None => String.new() }
+                self.events.push(NetEvent.DhtRequest { conn: conn, stream: stream, data: buf, remote: remote })
+            }
+            return
+        }
+        let authed = self.is_authed(conn)
+        if !authed {
+            match self.conns.get_mut(&conn) {
+                Some(c) => if c.pending.len() < MAX_PENDING { c.pending.push(buf) },
+                None => {}
+            }
+            return
+        }
+        self.on_uni_frame(conn, buf.as_slice())
+    }
+
+    fn on_uni_frame(&mut self, conn: u64, b: &[]u8) {
+        match msg.parse_frame(b) {
+            Some((t, Cbor.Bytes(env))) => {
+                if t == msg.F_ENVELOPE { self.events.push(NetEvent.Envelope { conn: conn, data: env }) } else { self.bad_input(conn) }
+            }
+            _ => self.bad_input(conn),
+        }
+    }
+
+    fn on_ctrl_frame(&mut self, conn: u64, b: &[]u8) {
+        let (t, body) = match msg.parse_frame(b) { Some(x) => x, None => { self.bad_input(conn); return } }
+        let (authed, has_hello) = match self.conns.get(&conn) { Some(c) => (c.authed, c.peer_hello.is_some()), None => return }
+        if t == msg.F_HELLO {
+            if has_hello { self.bad_input(conn); return }
+            let hb = match body { Cbor.Bytes(x) => x, _ => { self.close(conn); return } }
+            let hello = match Hello.decode(hb.as_slice()) { Some(h) => h, None => { self.close(conn); return } }
+            // ① TLS で見た証明書の公開鍵と紐付けのハッシュが一致すること（②③は Hello.decode で検証済み）
+            let spki = match self.conns.get(&conn) { Some(c) => c.peer_spki, None => None }
+            match spki {
+                Some(s) => if s != hello.binding.spki_hash { self.close(conn); return },
+                None => { self.close(conn); return }
+            }
+            if hello.version != msg.PROTOCOL_VERSION { self.close(conn); return }
+            match self.conns.get_mut(&conn) { Some(c) => c.peer_hello = Some(hello.clone()), None => {} }
+            self.events.push(NetEvent.HelloReceived { conn: conn, hello: hello })
+            return
+        }
+        // 認証が終わるまで他の制御メッセージは受け付けない（5.3）
+        if !authed { self.close(conn); return }
+        self.events.push(NetEvent.Frame { conn: conn, ty: t, body: body })
+    }
+
+    /// 定期処理：Hello の期限、使われていない接続
+    pub fn tick(&mut self) {
+        let t = self.now()
+        let mut kill = Vec.new()
+        for e in self.conns.entries().iter() {
+            let c = e.1
+            if !c.dht && !c.authed && c.connected && t - c.opened_ms > HELLO_TIMEOUT_MS { kill.push(c.id) }
+            if t - c.last_active_ms > IDLE_CLOSE_MS { kill.push(c.id) }
+            if c.dht && t - c.last_active_ms > 60000 { kill.push(c.id) }
+        }
+        for k in kill.iter() { self.close(*k) }
+    }
+
+    /// 認証済みの接続の一覧
+    pub fn authed_conns(&self) -> Vec[u64] {
+        let mut v = Vec.new()
+        for e in self.conns.entries().iter() { if e.1.authed { v.push(*e.0) } }
+        v
+    }
+}
+
+fn let_touch(n: &mut Net, conn: u64) -> bool {
+    let t = n.start.elapsed_ms()
+    match n.conns.get_mut(&conn) { Some(c) => { c.last_active_ms = t; true }, None => false }
+}
+
+fn io_err(e: std.fs.IoError) -> String { format("{}", e) }
+

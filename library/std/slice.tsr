@@ -274,3 +274,9 @@ impl['a, T] std.iter.IntoIterator for &'a []T {
     type IntoIter = Iter['a, T]
     fn into_iter(self) -> Iter['a, T] { self.iter() }
 }
+
+impl[T, comptime N: usize] [N]T {
+    pub fn as_slice(&self) -> &[]T { self }
+    pub fn as_mut_slice(&mut self) -> &mut []T { self }
+    pub fn len(&self) -> usize { N }
+}

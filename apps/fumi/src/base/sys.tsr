@@ -1,0 +1,140 @@
+//! OS とのやり取り（epoll・標準入力・ネットワークインターフェース）。
+//! フェーズB（詳細設計書 15章）は Linux で試験するため POSIX の API を使い、Windows 版は fumi.base.win で置き換える。
+
+extern "C" {
+    fn epoll_create1(flags: i32) -> i32
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *mut u8) -> i32
+    fn epoll_wait(epfd: i32, evs: *mut u8, max: i32, timeout: i32) -> i32
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+    fn close(fd: i32) -> i32
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+    fn getifaddrs(out: *mut *mut u8) -> i32
+    fn freeifaddrs(p: *mut u8)
+    fn getpid() -> i32
+}
+
+pub const EPOLLIN: u32 = 1
+const EPOLL_CTL_ADD: i32 = 1
+/// epoll_event は x86_64 では詰め込み配置（12 バイト）
+pub const EPOLL_EVENT_SIZE: usize = 12
+
+pub struct Epoll {
+    pub fd: i32
+}
+
+/// epoll_wait が返した1件
+pub struct Ready {
+    pub events: u32
+    pub data: u64
+    /// msquic の完了処理に渡す epoll_event の位置
+    pub raw: *mut u8
+}
+
+impl Epoll {
+    pub fn new() -> Epoll {
+        // SAFETY: 引数はフラグだけ
+        Epoll { fd: unsafe { epoll_create1(0) } }
+    }
+    /// fd を読込み可能の監視に加える。data は Ready.data として返る
+    pub fn add(&self, fd: i32, data: u64) -> bool {
+        let mut ev = [0u8; 12]
+        write_u32(&mut ev, 0, EPOLLIN)
+        write_u64(&mut ev, 4, data)
+        // SAFETY: ev は epoll_event と同じ 12 バイトの配置
+        unsafe { epoll_ctl(self.fd, EPOLL_CTL_ADD, fd, &mut ev as *mut u8) == 0 }
+    }
+    /// 待つ。buf は呼出し側が保持する作業領域（max 件 × 12 バイト）
+    pub fn wait(&self, buf: &mut Vec[u8], max: usize, timeout_ms: i32) -> Vec[Ready] {
+        let need = max * EPOLL_EVENT_SIZE
+        if buf.len() < need {
+            let more = Vec.repeat_value(0u8, need - buf.len())
+            buf.extend_from_slice(more.as_slice())
+        }
+        // SAFETY: buf は max 件分の epoll_event を書き込める
+        let n = unsafe { epoll_wait(self.fd, buf.as_mut_ptr(), max as i32, timeout_ms) }
+        let mut out = Vec.new()
+        let mut i = 0i32
+        while i < n {
+            let off = (i as usize) * EPOLL_EVENT_SIZE
+            // SAFETY: off は buf の範囲内（i < n <= max）
+            let raw = unsafe { buf.as_mut_ptr().add(off) }
+            let s = buf.as_slice()
+            out.push(Ready { events: read_u32(s, off), data: read_u64(s, off + 4), raw: raw })
+            i += 1
+        }
+        out
+    }
+}
+
+fn write_u32(b: &mut []u8, off: usize, v: u32) {
+    let mut i = 0usize
+    while i < 4 { b[off + i] = ((v >> ((i as u32) * 8)) & 255u32) as u8; i += 1 }
+}
+fn write_u64(b: &mut []u8, off: usize, v: u64) {
+    let mut i = 0usize
+    while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+}
+pub fn read_u32(b: &[]u8, off: usize) -> u32 {
+    let mut v = 0u32
+    let mut i = 0usize
+    while i < 4 { v = v | ((b[off + i] as u32) << ((i as u32) * 8)); i += 1 }
+    v
+}
+pub fn read_u64(b: &[]u8, off: usize) -> u64 {
+    let mut v = 0u64
+    let mut i = 0usize
+    while i < 8 { v = v | ((b[off + i] as u64) << ((i as u64) * 8)); i += 1 }
+    v
+}
+
+/// 標準入力を非ブロッキングにする
+pub fn stdin_nonblocking() {
+    // SAFETY: fd 0 に対する F_GETFL(3) / F_SETFL(4)。O_NONBLOCK = 2048
+    unsafe {
+        let fl = fcntl(0, 3, 0)
+        let _ = fcntl(0, 4, fl | 2048)
+    }
+}
+
+/// 標準入力から読めるだけ読む。終端なら None
+pub fn read_stdin() -> Option[Vec[u8]] {
+    let mut buf = Vec.repeat_value(0u8, 4096)
+    // SAFETY: buf は 4096 バイトの書込み可能な領域
+    let n = unsafe { read(0, buf.as_mut_ptr(), 4096) }
+    if n == 0 { return None }
+    if n < 0 { return Some(Vec.new()) }
+    buf.truncate(n as usize)
+    Some(buf)
+}
+
+pub fn pid() -> i32 {
+    // SAFETY: 引数なし
+    unsafe { getpid() }
+}
+
+/// ループバック以外の IPv4 アドレス（招待・待ち合わせ記録に載せる候補）
+pub fn local_ipv4_addrs() -> Vec[String] {
+    let mut out = Vec.new()
+    let mut head = std.ptr.null_mut[u8]()
+    // SAFETY: getifaddrs が確保したリストを読み、freeifaddrs で解放する。
+    // struct ifaddrs の配置（x86_64）：ifa_next@0、ifa_name@8、ifa_flags@16、ifa_addr@24
+    unsafe {
+        if getifaddrs(&mut head as *mut *mut u8) != 0 { return out }
+        let mut p = head
+        while !p.is_null() {
+            let addr = std.intrinsics.ptr_read((p as *const u8).add(24) as *const *const u8)
+            if !addr.is_null() {
+                let fam = std.intrinsics.ptr_read(addr as *const u16)
+                if fam == 2u16 {
+                    let a = std.intrinsics.slice_from_raw_parts(addr.add(4), 4)
+                    if a[0] != 127u8 {
+                        out.push(format("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+                    }
+                }
+            }
+            p = std.intrinsics.ptr_read(p as *const *mut u8)
+        }
+        freeifaddrs(head)
+    }
+    out
+}

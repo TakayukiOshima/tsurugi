@@ -1,0 +1,243 @@
+//! 二重ラチェット（Signal の公開仕様、詳細設計書 4.4）。
+//! 飛ばしたメッセージ鍵は1会話あたり 1,000 個・14 日まで保持する。復号に失敗した場合は状態を変えない。
+
+use fumi.base.crypto
+use fumi.base.crypto.{DhKey, Key}
+use fumi.proto.cbor.{Cbor, MapB}
+
+pub const MAX_SKIP: u64 = 1000
+pub const SKIP_KEEP_SECS: u64 = 1209600
+
+@derive(Clone)
+pub struct Skipped {
+    pub dh: Key
+    pub n: u64
+    pub mk: Key
+    pub at: u64
+}
+
+@derive(Clone)
+pub struct Ratchet {
+    dhs: DhKey
+    dhr: Option[Key]
+    rk: Key
+    cks: Option[Key]
+    ckr: Option[Key]
+    ns: u64
+    nr: u64
+    pn: u64
+    skipped: Vec[Skipped]
+}
+
+/// 送信するメッセージの見出しと暗号文（詳細設計書 3.2 の DirectBody）
+@derive(Debug, Clone, Eq)
+pub struct Header {
+    pub dh: Key
+    pub pn: u64
+    pub n: u64
+}
+
+impl Header {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, &self.dh)
+        m.u(1, self.pn)
+        m.u(2, self.n)
+        m.encode()
+    }
+}
+
+fn kdf_rk(rk: &Key, dh_out: &Key) -> (Key, Key) {
+    let out = crypto.hkdf(rk, dh_out, b"fumi-dr-root-v1", 64)
+    (crypto.to_key(&out.as_slice()[0..32]), crypto.to_key(&out.as_slice()[32..64]))
+}
+
+/// 連鎖鍵からメッセージ鍵と次の連鎖鍵を作る（HMAC、ラベル fumi-dr-chain-v1）
+fn kdf_ck(ck: &Key) -> (Key, Key) {
+    let mut a = Vec.from_slice(b"fumi-dr-chain-v1")
+    a.push(1u8)
+    let mk = crypto.hmac_sha256(ck, a.as_slice())
+    let mut b = Vec.from_slice(b"fumi-dr-chain-v1")
+    b.push(2u8)
+    let next = crypto.hmac_sha256(ck, b.as_slice())
+    (next, mk)
+}
+
+fn full_ad(ad: &[]u8, h: &Header) -> Vec[u8] {
+    let mut v = Vec.from_slice(ad)
+    v.extend_from_slice(h.encode().as_slice())
+    v
+}
+
+impl Ratchet {
+    /// 送り始める側（X3DH の共有秘密と、相手の署名付き事前鍵）
+    pub fn init_initiator(shared: &Key, peer_spk: &Key) -> Option[Ratchet] {
+        let dhs = DhKey.generate()
+        let out = dhs.dh(peer_spk)?
+        let (rk, cks) = kdf_rk(shared, &out)
+        Some(Ratchet { dhs: dhs, dhr: Some(*peer_spk), rk: rk, cks: Some(cks), ckr: None, ns: 0, nr: 0, pn: 0, skipped: Vec.new() })
+    }
+
+    /// 受け取る側（自分の署名付き事前鍵の組）
+    pub fn init_responder(shared: &Key, my_spk: DhKey) -> Ratchet {
+        Ratchet { dhs: my_spk, dhr: None, rk: *shared, cks: None, ckr: None, ns: 0, nr: 0, pn: 0, skipped: Vec.new() }
+    }
+
+    /// 暗号化する。ad は送信者・受信者の ID 鍵と Envelope の Kind・To（4.4）
+    pub fn encrypt(&mut self, plain: &[]u8, ad: &[]u8) -> Option[(Header, Vec[u8])] {
+        let ck = self.cks?
+        let (next, mk) = kdf_ck(&ck)
+        self.cks = Some(next)
+        let h = Header { dh: self.dhs.public, pn: self.pn, n: self.ns }
+        self.ns += 1
+        let ct = crypto.seal(&mk, plain, full_ad(ad, &h).as_slice())
+        Some((h, ct))
+    }
+
+    /// 復号する。成功したときだけ状態を進める
+    pub fn decrypt(&mut self, h: &Header, ct: &[]u8, ad: &[]u8) -> Option[Vec[u8]] {
+        let mut st = self.clone()
+        let r = st.decrypt_inner(h, ct, ad)
+        if r.is_some() { *self = st }
+        r
+    }
+
+    fn decrypt_inner(&mut self, h: &Header, ct: &[]u8, ad: &[]u8) -> Option[Vec[u8]] {
+        let fad = full_ad(ad, h)
+        // 飛ばした鍵
+        let mut i = 0usize
+        while i < self.skipped.len() {
+            if self.skipped[i].dh == h.dh && self.skipped[i].n == h.n {
+                let mk = self.skipped[i].mk
+                let p = crypto.open(&mk, ct, fad.as_slice())?
+                let _ = self.skipped.remove(i)
+                return Some(p)
+            }
+            i += 1
+        }
+        let new_chain = match self.dhr { Some(d) => d != h.dh, None => true }
+        if new_chain {
+            self.skip_until(h.pn)?
+            self.pn = self.ns
+            self.ns = 0
+            self.nr = 0
+            self.dhr = Some(h.dh)
+            let o1 = self.dhs.dh(&h.dh)?
+            let (rk1, ckr) = kdf_rk(&self.rk, &o1)
+            self.rk = rk1
+            self.ckr = Some(ckr)
+            self.dhs = DhKey.generate()
+            let o2 = self.dhs.dh(&h.dh)?
+            let (rk2, cks) = kdf_rk(&self.rk, &o2)
+            self.rk = rk2
+            self.cks = Some(cks)
+        }
+        self.skip_until(h.n)?
+        let ck = self.ckr?
+        let (next, mk) = kdf_ck(&ck)
+        self.ckr = Some(next)
+        self.nr += 1
+        crypto.open(&mk, ct, fad.as_slice())
+    }
+
+    /// 現在の受信連鎖で until の手前までの鍵を保存する
+    fn skip_until(&mut self, until: u64) -> Option[()] {
+        let ck0 = match self.ckr { Some(c) => c, None => return Some(()) }
+        if until < self.nr { return Some(()) }
+        if until - self.nr > MAX_SKIP { return None }
+        let dhr = self.dhr?
+        let now = std.time.unix_secs()
+        let mut ck = ck0
+        while self.nr < until {
+            let (next, mk) = kdf_ck(&ck)
+            self.skipped.push(Skipped { dh: dhr, n: self.nr, mk: mk, at: now })
+            ck = next
+            self.nr += 1
+        }
+        self.ckr = Some(ck)
+        // 上限と保持期間
+        let limit = now - (if now > SKIP_KEEP_SECS { SKIP_KEEP_SECS } else { now })
+        let mut k = 0usize
+        while k < self.skipped.len() {
+            if self.skipped[k].at < limit { let _ = self.skipped.remove(k) } else { k += 1 }
+        }
+        while self.skipped.len() as u64 > MAX_SKIP { let _ = self.skipped.remove(0) }
+        Some(())
+    }
+
+    pub fn can_send(&self) -> bool { self.cks.is_some() }
+
+    // ---- DB への保存（sessions.ratchet_state、CBOR） ----
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, &self.dhs.secret_bytes())
+        match self.dhr { Some(d) => m.b(1, &d), None => m.put(1, Cbor.Null) }
+        m.b(2, &self.rk)
+        match self.cks { Some(d) => m.b(3, &d), None => m.put(3, Cbor.Null) }
+        match self.ckr { Some(d) => m.b(4, &d), None => m.put(4, Cbor.Null) }
+        m.u(5, self.ns)
+        m.u(6, self.nr)
+        m.u(7, self.pn)
+        let mut a = Vec.new()
+        for s in self.skipped.iter() {
+            let mut sm = MapB.new()
+            sm.b(0, &s.dh)
+            sm.u(1, s.n)
+            sm.b(2, &s.mk)
+            sm.u(3, s.at)
+            a.push(sm.build())
+        }
+        m.put(8, Cbor.Array(a))
+        m.encode()
+    }
+
+    pub fn decode(b: &[]u8) -> Option[Ratchet] {
+        let c = Cbor.decode(b).ok()?
+        let opt = |k: Option[&Cbor]| -> Option[Option[Key]] {
+            match k {
+                Some(Cbor.Null) => Some(None),
+                Some(Cbor.Bytes(v)) => Some(Some(crypto.key_from(v.as_slice())?)),
+                _ => None,
+            }
+        }
+        let mut skipped = Vec.new()
+        for s in c.array(8)?.iter() {
+            skipped.push(Skipped { dh: s.key32(0)?, n: s.uint(1)?, mk: s.key32(2)?, at: s.uint(3)? })
+        }
+        Some(Ratchet { dhs: DhKey.from_secret(c.key32(0)?), dhr: opt(c.get(1))?, rk: c.key32(2)?, cks: opt(c.get(3))?, ckr: opt(c.get(4))?,
+            ns: c.uint(5)?, nr: c.uint(6)?, pn: c.uint(7)?, skipped: skipped })
+    }
+}
+
+@test
+fn ratchet_conversation() {
+    let sk = crypto.random_key()
+    let bob_spk = DhKey.generate()
+    let mut a = Ratchet.init_initiator(&sk, &bob_spk.public).unwrap()
+    let mut b = Ratchet.init_responder(&sk, bob_spk)
+    let ad = b"ad"
+    let (h1, c1) = a.encrypt(b"hello", ad).unwrap()
+    let (h2, c2) = a.encrypt(b"second", ad).unwrap()
+    let (h3, c3) = a.encrypt(b"third", ad).unwrap()
+    // 順序の入れ替わり：3 通目を先に
+    assert(b.decrypt(&h3, c3.as_slice(), ad).unwrap() == Vec.from_slice(b"third"))
+    assert(b.decrypt(&h1, c1.as_slice(), ad).unwrap() == Vec.from_slice(b"hello"))
+    // 改ざんは拒否され、状態は変わらない
+    let mut bad = c2.clone()
+    bad[30] = bad[30] ^ 1u8
+    assert(b.decrypt(&h2, bad.as_slice(), ad).is_none())
+    assert(b.decrypt(&h2, c2.as_slice(), ad).unwrap() == Vec.from_slice(b"second"))
+    // 同じメッセージの再送は復号できない（鍵は使い捨て）
+    assert(b.decrypt(&h2, c2.as_slice(), ad).is_none())
+    // 返信と DH の更新
+    let (h4, c4) = b.encrypt(b"reply", ad).unwrap()
+    assert(a.decrypt(&h4, c4.as_slice(), ad).unwrap() == Vec.from_slice(b"reply"))
+    // 保存と復元
+    let saved = Ratchet.decode(a.encode().as_slice()).unwrap()
+    let mut a2 = saved
+    let (h5, c5) = a2.encrypt(b"after restore", ad).unwrap()
+    assert(b.decrypt(&h5, c5.as_slice(), ad).unwrap() == Vec.from_slice(b"after restore"))
+    // 関連データが違えば復号できない
+    let (h6, c6) = a2.encrypt(b"x", ad).unwrap()
+    assert(b.decrypt(&h6, c6.as_slice(), b"other").is_none())
+}

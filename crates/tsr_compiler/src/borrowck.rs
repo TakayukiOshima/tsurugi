@@ -452,8 +452,8 @@ fn transfer_term_live(t: &Terminator, cur: &mut BitSet, body: &Body, tcx: &Tcx) 
     let mut v = vec![];
     match &t.kind {
         TermKind::Drop { place, .. } => {
-            // 解放処理が参照を使う可能性がある型のみ生存とみなす
-            if tcx.may_need_drop(&place_ty(body, tcx, place)) {
+            // 解放処理が参照の先を読む可能性がある型のみ生存とみなす
+            if tcx.drop_observes_refs(&place_ty(body, tcx, place)) {
                 place_uses(place, &mut v);
             }
         }
@@ -1593,25 +1593,75 @@ impl<'a> Checker<'a> {
     }
 
     /// 2段階借用が既に有効化されたか（一時変数が使われた後か）
+    /// 2段階借用が at の時点で有効化済み（一時変数が使われた）でありうるか。
+    /// 作成位置から at までの経路のうち、一時変数の使用を通るものが1つでもあれば有効化済みとみなす
     fn is_activated(&self, li: usize, at: Loc) -> bool {
         let l = &self.loans[li];
         let Some(t) = l.temp else { return true };
-        // 同じブロック内で、作成位置から at までにその一時変数が使われていれば有効化済み
-        if l.loc.bb != at.bb {
-            return true;
-        }
-        let blk = &self.body.blocks[at.bb as usize];
-        for j in (l.loc.idx + 1)..at.idx.min(blk.stmts.len()) {
+        let uses_temp_stmt = |st: &Statement| -> bool {
             let mut used = false;
-            if let StmtKind::Assign(_, rv) = &blk.stmts[j].kind {
+            if let StmtKind::Assign(_, rv) = &st.kind {
                 visit_rvalue_places(rv, &mut |p| {
                     if p.local == t {
                         used = true
                     }
                 });
             }
-            if used {
+            used
+        };
+        let uses_temp_term = |tm: &Terminator| -> bool {
+            let mut used = false;
+            visit_term_places(tm, &mut |p| {
+                if p.local == t {
+                    used = true
+                }
+            });
+            used
+        };
+        let nb = self.body.blocks.len();
+        let mut visited = vec![[false; 2]; nb];
+        let mut work: Vec<(BB, usize, bool)> = vec![(l.loc.bb, l.loc.idx + 1, false)];
+        let mut steps = 0usize;
+        while let Some((bb, start, used0)) = work.pop() {
+            steps += 1;
+            if steps > 4 * nb + 16 {
                 return true;
+            }
+            let blk = &self.body.blocks[bb as usize];
+            let mut used = used0;
+            let mut stopped = false;
+            for j in start..blk.stmts.len() {
+                if bb == at.bb && j == at.idx {
+                    if used {
+                        return true;
+                    }
+                    stopped = true;
+                    break;
+                }
+                if uses_temp_stmt(&blk.stmts[j]) {
+                    used = true;
+                }
+            }
+            if stopped {
+                continue;
+            }
+            if bb == at.bb && at.idx >= blk.stmts.len() && start <= blk.stmts.len() {
+                if used {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(tm) = &blk.term {
+                if uses_temp_term(tm) {
+                    used = true;
+                }
+                for succ in tm.successors() {
+                    let k = if used { 1 } else { 0 };
+                    if !visited[succ as usize][k] {
+                        visited[succ as usize][k] = true;
+                        work.push((succ, 0, used));
+                    }
+                }
             }
         }
         false
