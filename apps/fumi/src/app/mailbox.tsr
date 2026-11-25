@@ -1,0 +1,230 @@
+//! 預かり配送（要件 6.3、基本設計書 9章、詳細設計書 8章）。
+//! 預け先は郵便受け ID と暗号文だけを保管し、宛先も内容も分からない。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.Payload
+use fumi.session.derive
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.{Contact, keys_blob}
+use fumi.app.messaging
+
+pub const MAX_HOLDERS: usize = 5
+pub const MAX_DEPOSIT_TARGETS: usize = 3
+pub const KEEP_SECS: u64 = 604800
+pub const FETCH_DAYS: u64 = 7
+pub const MAX_FETCH_IDS: usize = 1000
+pub const FETCH_RESULT_BYTES: usize = 16777216
+
+// MailboxHolders の操作
+const H_ASK: u64 = 0
+const H_ACCEPT: u64 = 1
+const H_ANNOUNCE: u64 = 2
+const H_DECLINE: u64 = 3
+
+impl Node {
+    fn my_holders(&self) -> Vec[Key] {
+        let mut v = Vec.new()
+        for c in Contact.all(&self.store).iter() { if c.holder_ok && !c.blocked { v.push(c.id_key) } }
+        v
+    }
+
+    /// 送信者の側：受信者と共通の連絡先で、受信者が指名した預け先のうち、今接続できる端末（最大 3 台）に預ける
+    pub fn try_deposit(&mut self, peer: &Key, dref: &Vec[u8], msg_id: &[]u8, env: &[]u8) -> bool {
+        let c = match Contact.get(&self.store, peer) { Some(c) => c, None => return false }
+        let mbox = derive.mailbox_id(&c.secret, now(), peer)
+        self.debug(format("deposit for {} secret={} mbox={}", c.label(), fumi.base.enc.hex(&c.secret[0..4]), fumi.base.enc.hex(&mbox[0..4])))
+        let mut sent = 0usize
+        for h in c.holders.iter() {
+            if sent >= MAX_DEPOSIT_TARGETS { break }
+            let hc = match Contact.get(&self.store, h) { Some(x) => x, None => continue }
+            if hc.blocked || hc.kind != fumi.app.contacts.KIND_CONTACT { continue }
+            let conn = match self.direct.get(&hc.device_ref()) { Some(x) => *x, None => continue }
+            let mut m = MapB.new()
+            m.b(0, &mbox)
+            m.b(1, env)
+            m.u(2, now() + KEEP_SECS)
+            if self.net.send_frame(conn, msg.F_DEPOSIT, m.build()) { sent += 1 }
+        }
+        if sent > 0 {
+            let _ = self.deposits.insert(crypto.blake2b(32, env, b""), (Vec.from_slice(msg_id), dref.clone()))
+        }
+        sent > 0
+    }
+
+    /// 受信者の側：接続できた連絡先に、自分宛ての直近 7 日分の郵便受け ID を問い合わせる（8.4）
+    pub fn mailbox_fetch(&mut self, conn: u64) {
+        self.debug(format("mailbox fetch on {}", conn))
+        let mut ids = Vec.new()
+        let t = now()
+        for c in Contact.all(&self.store).iter() {
+            if c.blocked { continue }
+            self.debug(format("fetch for {} secret={} today={}", c.label(), fumi.base.enc.hex(&c.secret[0..4]), fumi.base.enc.hex(&derive.mailbox_id(&c.secret, t, &self.me.id.public)[0..4])))
+            let mut d = 0u64
+            while d < FETCH_DAYS {
+                if ids.len() >= MAX_FETCH_IDS { break }
+                ids.push(Cbor.Bytes(Vec.from_slice(&derive.mailbox_id(&c.secret, t - d * derive.DAY, &self.me.id.public))))
+                d += 1
+            }
+        }
+        if ids.is_empty() { return }
+        let mut m = MapB.new()
+        m.put(0, Cbor.Array(ids))
+        let _ = self.net.send_frame(conn, msg.F_FETCH, m.build())
+    }
+
+    /// 郵便受け ID から、それを使う連絡先を探す
+    fn contact_of_mailbox(&self, id: &[]u8) -> Option[Contact] {
+        let t = now()
+        for c in Contact.all(&self.store).iter() {
+            let mut d = 0u64
+            while d < FETCH_DAYS {
+                if derive.mailbox_id(&c.secret, t - d * derive.DAY, &self.me.id.public).as_slice() == id { return Some(c.clone()) }
+                d += 1
+            }
+        }
+        None
+    }
+
+    pub fn on_mailbox_frame(&mut self, conn: u64, ty: u64, body: &Cbor) {
+        let peer = match self.net.conns.get(&conn) { Some(c) => match &c.peer_hello { Some(h) => h.binding.device_list.id_key, None => return }, None => return }
+        let pc = match Contact.get(&self.store, &peer) { Some(c) => c, None => return }
+        if pc.kind != fumi.app.contacts.KIND_CONTACT { return }
+        if ty == msg.F_DEPOSIT {
+            // 預け先の処理（8.3）：ブロック中でない、容量以内、期限 7 日以内
+            if pc.blocked || !self.store.setting_on("mailbox.hold") { return }
+            let (id, data, exp) = match (body.fixed(0, 32), body.bytes(1), body.uint(2)) { (Some(a), Some(b), Some(c)) => (a, b, c), _ => return }
+            if data.len() > msg.MAX_ENVELOPE || exp > now() + KEEP_SECS + 3600 { return }
+            let used = match self.store.db.one("SELECT COALESCE(SUM(length(data)), 0) FROM mailbox", &[]) { Ok(Some(r)) => r[0].int() as u64, _ => 0 }
+            let cap = self.store.setting_u64("mailbox.capacity_mb") * 1048576
+            if used + data.len() as u64 > cap { return }
+            let hash = crypto.blake2b(32, data.as_slice(), b"")
+            self.debug(format("deposit from {} id={}", pc.label(), fumi.base.enc.hex(&id.as_slice()[0..4])))
+            let _ = self.store.db.run_sql("INSERT OR IGNORE INTO mailbox(mailbox_id, data_hash, data, depositor, deposited_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                &[db.blob(id.as_slice()), db.blob(hash.as_slice()), db.blob(data.as_slice()), db.blob(&peer), db.int(now() as i64), db.int(exp as i64)])
+            let mut m = MapB.new()
+            m.b(0, hash.as_slice())
+            let _ = self.net.send_frame(conn, msg.F_DEPOSIT_ACK, m.build())
+        } else if ty == msg.F_DEPOSIT_ACK {
+            let hash = match body.fixed(0, 32) { Some(h) => h, None => return }
+            match self.deposits.get(&hash) {
+                Some(x) => {
+                    let (id, dref) = x.clone()
+                    let _ = self.store.db.run_sql("UPDATE outbox SET state = ?, next_try_at = ? WHERE msg_id = ? AND recipient = ?",
+                        &[db.int(messaging.ST_DEPOSITED), db.int(now() as i64 + 600), db.blob(id.as_slice()), db.blob(dref.as_slice())])
+                    self.set_status(id.as_slice(), messaging.ST_DEPOSITED)
+                }
+                None => {}
+            }
+        } else if ty == msg.F_FETCH {
+            let ids = match body.array(0) { Some(a) => a, None => return }
+            if ids.len() > MAX_FETCH_IDS { return }
+            let mut out = Vec.new()
+            let mut total = 0usize
+            for i in ids.iter() {
+                let id = match i.as_bytes() { Some(b) => b, None => continue }
+                let rows = match self.store.db.query("SELECT data, deposited_at FROM mailbox WHERE mailbox_id = ? AND expires_at > ?", &[db.blob(id.as_slice()), db.int(now() as i64)]) { Ok(r) => r, Err(_) => continue }
+                for r in rows.iter() {
+                    let d = r[0].blob()
+                    total += d.len()
+                    if total > FETCH_RESULT_BYTES { break }
+                    let mut e = MapB.new()
+                    e.b(0, id.as_slice())
+                    e.b(1, d.as_slice())
+                    e.u(2, r[1].int() as u64)
+                    out.push(e.build())
+                }
+            }
+            let total_rows = match self.store.db.one("SELECT count(*) FROM mailbox", &[]) { Ok(Some(r)) => r[0].int(), _ => -1 }
+            self.debug(format("fetch from {}: {} ids, {} found, {} stored", pc.label(), ids.len(), out.len(), total_rows))
+            if out.is_empty() { return }
+            let mut m = MapB.new()
+            m.put(0, Cbor.Array(out))
+            let _ = self.net.send_frame(conn, msg.F_FETCH_RESULT, m.build())
+        } else if ty == msg.F_FETCH_RESULT {
+            let items = match body.array(0) { Some(a) => a.clone(), None => return }
+            self.debug(format("fetch result from {}: {} items", pc.label(), items.len()))
+            let mut acks = Vec.new()
+            for it in items.iter() {
+                let (id, data) = match (it.fixed(0, 32), it.bytes(1)) { (Some(a), Some(b)) => (a, b), _ => continue }
+                let sender = match self.contact_of_mailbox(id.as_slice()) { Some(c) => c, None => continue }
+                acks.push(Cbor.Bytes(crypto.blake2b(32, data.as_slice(), b"")))
+                // 回収したメッセージは通常の受信と同じ復号・重複検出を経て保存する
+                let dev = sender.device_key()
+                self.on_envelope(&dev, data.as_slice(), 0)
+            }
+            if !acks.is_empty() {
+                let mut m = MapB.new()
+                m.put(0, Cbor.Array(acks))
+                let _ = self.net.send_frame(conn, msg.F_MAILBOX_ACK, m.build())
+            }
+        } else if ty == msg.F_MAILBOX_ACK {
+            match body.array(0) {
+                Some(hs) => for h in hs.iter() {
+                    match h.as_bytes() { Some(b) => { let _ = self.store.db.run_sql("DELETE FROM mailbox WHERE data_hash = ?", &[db.blob(b.as_slice())]) }, None => {} }
+                },
+                None => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 預け先候補の指名（8.1）
+
+    /// 預かりを引き受ける連絡先に打診する（候補は最大 5 人）
+    pub fn maybe_ask_holder(&mut self, c: &Contact) {
+        self.debug(format("maybe ask {} holder_ok={} feat={}", c.label(), c.holder_ok, c.has(msg.FEAT_MAILBOX)))
+        if !self.store.setting_on("mailbox.announce") || c.holder_ok || !c.has(msg.FEAT_MAILBOX) { return }
+        if self.my_holders().len() >= MAX_HOLDERS { return }
+        let mut m = MapB.new()
+        m.u(0, H_ASK)
+        let _ = self.send_payload(c, msg.T_MAILBOX_HOLDERS, m.build(), 0, true)
+    }
+
+    pub fn on_holders_msg(&mut self, c: &Contact, p: &Payload) {
+        let op = p.data.uint(0).unwrap_or(99)
+        self.debug(format("holders msg from {} op={}", c.label(), op))
+        if op == H_ASK {
+            let mut m = MapB.new()
+            m.u(0, if self.store.setting_on("mailbox.hold") && !c.blocked { H_ACCEPT } else { H_DECLINE })
+            let _ = self.send_payload(c, msg.T_MAILBOX_HOLDERS, m.build(), 0, true)
+        } else if op == H_ACCEPT {
+            if self.my_holders().len() < MAX_HOLDERS {
+                Contact.set_field(&self.store, &c.id_key, "holder_ok", db.int(1))
+                self.announce_holders()
+            }
+        } else if op == H_ANNOUNCE {
+            let mut ks = Vec.new()
+            match p.data.array(1) {
+                Some(a) => for k in a.iter() {
+                    match k.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(x) => if ks.len() < MAX_HOLDERS { ks.push(x) }, None => {} }, None => {} }
+                },
+                None => {}
+            }
+            Contact.set_field(&self.store, &c.id_key, "holders", db.blob(keys_blob(ks.as_slice()).as_slice()))
+        } else if op == H_DECLINE {
+            Contact.set_field(&self.store, &c.id_key, "holder_ok", db.int(0))
+        }
+    }
+
+    /// 決まった候補の ID 鍵一覧を全連絡先に送る（7 日ごと、または候補の変更時）
+    pub fn announce_holders(&mut self) {
+        for c in Contact.all(&self.store).iter() { self.announce_holders_to(c) }
+    }
+
+    /// 1人の連絡先に預け先候補を知らせる（接続したときにも送り、後から連絡先になった相手にも伝わるようにする）
+    pub fn announce_holders_to(&mut self, c: &Contact) {
+        if !self.store.setting_on("mailbox.announce") || c.blocked || c.kind != fumi.app.contacts.KIND_CONTACT { return }
+        let hs = self.my_holders()
+        self.debug(format("announce {} holders to {}", hs.len(), c.label()))
+        if hs.is_empty() { return }
+        let mut a = Vec.new()
+        for h in hs.iter() { if *h != c.id_key { a.push(Cbor.Bytes(Vec.from_slice(h))) } }
+        let mut m = MapB.new()
+        m.u(0, H_ANNOUNCE)
+        m.put(1, Cbor.Array(a))
+        let _ = self.send_payload(c, msg.T_MAILBOX_HOLDERS, m.build(), 0, true)
+    }
+}

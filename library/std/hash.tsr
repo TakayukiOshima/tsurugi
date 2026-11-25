@@ -142,3 +142,9 @@ impl[A: Hash, B: Hash] Hash for (A, B) {
         self.1.hash(h)
     }
 }
+impl[T: Hash, comptime N: usize] Hash for [N]T {
+    fn hash(&self, h: &mut Hasher) {
+        let s: &[]T = self
+        s.hash(h)
+    }
+}

@@ -760,8 +760,18 @@ impl<'a> Parser<'a> {
                 self.bump();
                 TypeKind::Infer
             }
-            K::KwFn => {
-                self.bump();
+            K::KwExtern | K::KwFn => {
+                // `extern "C" fn(…) -> R`（C の呼出し規約の関数ポインタ、§11.5.3）
+                let abi_c = if self.at(K::KwExtern) {
+                    self.bump();
+                    if self.at(K::Str) {
+                        self.bump();
+                    }
+                    true
+                } else {
+                    false
+                };
+                self.expect(K::KwFn)?;
                 self.expect(K::LParen)?;
                 let mut params = vec![];
                 while !self.at(K::RParen) {
@@ -772,7 +782,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(K::RParen)?;
                 let ret = if self.eat(K::Arrow) { Some(Box::new(self.ty()?)) } else { None };
-                TypeKind::Fn { params, ret }
+                TypeKind::Fn { params, ret, abi_c }
             }
             K::KwDyn => {
                 self.bump();

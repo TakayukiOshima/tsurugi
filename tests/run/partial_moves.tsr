@@ -1,0 +1,59 @@
+// 部分的なムーブ：残ったフィールドはフィールドごとに解放される。
+// 列挙子の別々のフィールドを1つずつムーブでき、Copy のフィールドはムーブの後でも読める。
+// フィールドへの代入の後、構造体全体を再び使える。
+struct D(u32)
+impl Drop for D { fn drop(&mut self) { println("drop {}", self.0) } }
+struct S { a: D, b: D, n: u32 }
+enum E {
+    A { a: D, b: D, n: u32 }
+    B(D)
+}
+
+fn pick(c: bool) -> E { if c { E.A { a: D(30), b: D(31), n: 7 } } else { E.B(D(32)) } }
+
+fn reassign() -> S {
+    let mut s = S { a: D(40), b: D(41), n: 0 }
+    s.a = D(42)
+    s.n = s.n + 1
+    s
+}
+
+fn main() {
+    {
+        let s = S { a: D(1), b: D(2), n: 3 }
+        let x = s.a
+        println("moved a, n={}", s.n)
+    }
+    println("--")
+    {
+        let s = S { a: D(4), b: D(5), n: 0 }
+        let x = s.a
+        let y = s.b
+        println("moved both")
+    }
+    println("--")
+    for c in [true, false].iter() {
+        let s = S { a: D(10), b: D(11), n: 0 }
+        if *c { let y = s.b }
+        println("end {}", *c)
+    }
+    println("--")
+    {
+        let e = E.A { a: D(20), b: D(21), n: 9 }
+        match e {
+            E.A { a, b, n } => println("a={} b={} n={}", a.0, b.0, n)
+            E.B(_) => {}
+        }
+    }
+    println("--")
+    for c in [true, false].iter() {
+        let e = pick(*c)
+        match e {
+            E.A { a, .. } => println("got a {}", a.0)
+            E.B(_) => println("other")
+        }
+    }
+    println("--")
+    let r = reassign()
+    println("n={}", r.n)
+}

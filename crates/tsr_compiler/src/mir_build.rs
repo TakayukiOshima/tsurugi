@@ -68,6 +68,38 @@ impl Tcx {
             TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
         }
     }
+    /// 値の解放処理が、その型に含まれる参照の先を読む可能性があるか（借用の生存期間の計算に使う）。
+    /// 標準ライブラリの入れ物（Vec・Box・Rc・HashMap など）の解放は中身を解放するだけなので、
+    /// 中身の型が参照の先を読まなければ読まない（Rust の may_dangle に相当）
+    pub fn drop_observes_refs(&self, t: &Ty) -> bool {
+        self.drop_observes_inner(t, 0)
+    }
+    fn drop_observes_inner(&self, t: &Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match t.kind() {
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never => false,
+            TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::FnPtr(_) | TyKind::Error => false,
+            TyKind::Tuple(v) => v.iter().any(|x| self.drop_observes_inner(x, depth + 1)),
+            TyKind::Array(e, _) | TyKind::Slice(e) => self.drop_observes_inner(e, depth + 1),
+            TyKind::Adt(d, s) => {
+                if self.drop_impl_of(*d).is_some() {
+                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
+                    if !container {
+                        return self.may_need_drop(t);
+                    }
+                    return s.iter().any(|g| match g {
+                        GenericArg::Ty(x) => self.drop_observes_inner(x, depth + 1),
+                        _ => false,
+                    });
+                }
+                let a = self.adt(*d);
+                a.variants.iter().any(|v| v.fields.iter().any(|f| self.drop_observes_inner(&subst(&f.ty, s), depth + 1)))
+            }
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+        }
+    }
     pub fn drop_impl_of(&self, adt: DefId) -> Option<DefId> {
         let dr = self.lang("Drop")?;
         self.trait_impls.get(&dr)?.iter().copied().find(|i| matches!(self.impls[i].self_ty.kind(), TyKind::Adt(a, _) if *a == adt))
@@ -1192,13 +1224,29 @@ impl<'a> Builder<'a> {
         pl
     }
 
-    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）
+    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）。
+    /// ムーブを伴わない束縛（Copy・参照）を先に、ムーブする束縛を後に行う。列挙子のフィールドの
+    /// ムーブは値全体のムーブとして追跡されるため、`E.A { v, n }` で v をムーブした後に n を
+    /// 読むと「ムーブ後の使用」と誤って判定されるのを避ける。
     fn bind_pat(&mut self, p: PatId, place: Place) {
+        self.bind_pat_phase(p, place.clone(), false);
+        self.bind_pat_phase(p, place, true);
+    }
+
+    fn bind_pat_phase(&mut self, p: PatId, place: Place, moving: bool) {
         let place = self.pat_place(p, place);
         let span = self.hir.pat(p).span;
         let ty = self.tr.pat_tys[p as usize].clone();
         match &self.hir.pat(p).kind.clone() {
             PatKind::Binding { local, sub } => {
+                let mode0 = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let moves = mode0 == BindingMode::ByValue && !self.is_copy(&ty);
+                if moves != moving {
+                    if let Some(s) = sub {
+                        self.bind_pat_phase(*s, place, moving);
+                    }
+                    return;
+                }
                 let m = self.local_of(*local);
                 self.push(StmtKind::StorageLive(m), span);
                 let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
@@ -1210,7 +1258,7 @@ impl<'a> Builder<'a> {
                 self.assign(Place::local(m), rv, span);
                 self.schedule_drop(m);
                 if let Some(s) = sub {
-                    self.bind_pat(*s, place);
+                    self.bind_pat_phase(*s, place, moving);
                 }
             }
             PatKind::Tuple(elems, rest) => {
@@ -1220,7 +1268,7 @@ impl<'a> Builder<'a> {
                 };
                 let pos = expand_rest(elems.len(), *rest, tys.len());
                 for (pi, fi) in elems.iter().zip(pos) {
-                    self.bind_pat(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)));
+                    self.bind_pat_phase(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)), moving);
                 }
             }
             PatKind::TupleStruct { elems, .. } => {
@@ -1228,7 +1276,7 @@ impl<'a> Builder<'a> {
                     let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
                     for (pi, fi) in elems.iter().zip(idxs) {
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
@@ -1240,14 +1288,14 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
-            PatKind::Ref(_, inner) => self.bind_pat(*inner, place.deref()),
+            PatKind::Ref(_, inner) => self.bind_pat_phase(*inner, place.deref(), moving),
             PatKind::Or(alts) => {
                 if let Some(a) = alts.first() {
-                    self.bind_pat(*a, place);
+                    self.bind_pat_phase(*a, place, moving);
                 }
             }
             _ => {}

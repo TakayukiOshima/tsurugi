@@ -1,0 +1,93 @@
+//! 外部入力を解析するコードの頑健性試験（要件 N-S-07、詳細設計書 16.1 のファジング）。
+//! 正しい符号化を元に、ビット反転・切り詰め・追加・置換で壊した入力を各デコーダに与え、
+//! パニックせずに拒否（または正しく復号）することを確かめる。CI では回数を増やして毎日実行する。
+
+use fumi.base.crypto
+use fumi.proto.cbor.Cbor
+use fumi.proto.msg
+
+fn rnd(n: u64) -> u64 { if n == 0 { 0 } else { crypto.random_u64() % n } }
+
+/// 1回分の変異
+pub fn mutate(src: &[]u8) -> Vec[u8] {
+    let mut v = Vec.from_slice(src)
+    let kinds = rnd(5)
+    let mut k = 0u64
+    while k <= kinds {
+        let op = rnd(5)
+        if v.is_empty() { v.push(rnd(256) as u8) }
+        let pos = rnd(v.len() as u64) as usize
+        if op == 0 { v[pos] = v[pos] ^ (1u8 << rnd(8) as u8) }
+        else if op == 1 { v.truncate(pos) }
+        else if op == 2 { v.insert(pos, rnd(256) as u8) }
+        else if op == 3 { v[pos] = rnd(256) as u8 }
+        else { let extra = crypto.random_bytes(rnd(16) as usize); v.extend_from_slice(extra.as_slice()) }
+        k += 1
+    }
+    v
+}
+
+fn iterations() -> u64 {
+    match std.env.var("FUMI_FUZZ_ITERS") { Some(s) => s.as_str().parse[u64]().unwrap_or(2000), None => 2000 }
+}
+
+fn sample_invite() -> msg.Invite {
+    let id = crypto.SignKey.generate()
+    let dev = crypto.SignKey.generate()
+    let dl = msg.DeviceList.signed(&id, 1, Vec.from_slice(&[msg.Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
+    let spk = msg.SignedPrekey.sign(&dev, 1, crypto.DhKey.generate().public)
+    msg.Invite { bundle: msg.PrekeyBundle { device_list: dl, device_key: dev.public, spk: spk, opk: Some(msg.OneTimePrekey { id: 3, public: crypto.random_key() }) },
+        addrs: Vec.from_slice(&[String.from("192.0.2.1:4433")]), expires_at: 99, passphrase: crypto.random_bytes(16), display_name: String.from("試験") }
+}
+
+@test
+fn fuzz_decoders() {
+    let inv = sample_invite()
+    let inv_cbor = inv.to_cbor().encode()
+    let code = inv.to_code()
+    let env = msg.Envelope { kind: msg.KIND_DIRECT, to: crypto.random_bytes(8), body: crypto.random_bytes(40) }.encode()
+    let pay = msg.Payload.new(1, msg.T_TEXT, fumi.proto.cbor.text("こんにちは")).encode()
+    let dev = crypto.SignKey.generate()
+    let idk = crypto.SignKey.generate()
+    let dl = msg.DeviceList.signed(&idk, 1, Vec.from_slice(&[msg.Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
+    let binding = msg.CertBinding.make(&dev, crypto.random_key(), dl)
+    let hello = msg.Hello { binding: binding, version: 1, features: Vec.from_slice(&[1u64, 3u64]), passphrase: None, observed: Some(String.from("192.0.2.2:5")),
+        listen_port: 4433, addrs: Vec.new() }.encode()
+    let gid = crypto.random_bytes(16)
+    let gop = fumi.session.group.GroupOp.make(&dev, gid.as_slice(), 1, b"", fumi.session.group.Op.Create { name: String.from("g") }).encode()
+    let bundle = inv.bundle.encode_with_addrs(&[String.from("192.0.2.1:1")], "x")
+    let mut own = fumi.session.sender_keys.OwnSenderKey.generate(1)
+    let gb = own.encrypt(b"0123456789abcdef", &dev.public, b"plain").encode()
+    let frame = msg.frame(msg.F_FETCH, fumi.proto.cbor.bytes(b"x"))
+    let seeds = [inv_cbor, env, pay, hello.clone(), gop, bundle, gb, frame]
+    let n = iterations()
+    let mut i = 0u64
+    while i < n {
+        for s in seeds.iter() {
+            let m = mutate(s.as_slice())
+            let _ = Cbor.decode(m.as_slice())
+            let _ = msg.Envelope.decode(m.as_slice())
+            let _ = msg.Payload.decode(m.as_slice())
+            let _ = msg.Hello.decode(m.as_slice())
+            let _ = msg.DeviceList.decode(m.as_slice())
+            let _ = msg.PrekeyBundle.decode_with_addrs(m.as_slice())
+            let _ = fumi.session.group.GroupOp.decode(m.as_slice())
+            let _ = fumi.session.sender_keys.GroupBody.decode(m.as_slice())
+            let _ = fumi.session.sender_keys.OwnSenderKey.decode(m.as_slice())
+            let _ = fumi.session.ratchet.Ratchet.decode(m.as_slice())
+            let _ = msg.parse_frame(m.as_slice())
+            let mut b = m.clone()
+            let _ = msg.take_frames(&mut b, 65536)
+            let _ = fumi.app.files.sanitize_name(String.from_utf8_lossy(m.as_slice()).as_str())
+        }
+        // 招待コードの文字列
+        let mut cs = Vec.from_slice(code.as_bytes())
+        let p = rnd(cs.len() as u64) as usize
+        cs[p] = (97 + rnd(26)) as u8
+        let _ = msg.Invite.from_code(String.from_utf8_lossy(cs.as_slice()).as_str())
+        i += 1
+    }
+    // 変異していない入力は復号できる
+    assert(msg.Invite.from_code(code.as_str()).is_some())
+    assert(msg.Hello.decode(hello.as_slice()).is_some())
+}

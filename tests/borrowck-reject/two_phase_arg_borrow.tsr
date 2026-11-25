@@ -1,0 +1,8 @@
+// expect: error E3002
+// &mut self の2段階借用：引数の共有借用が呼出し時点で生きていれば衝突する
+struct N { port: u32 }
+impl N { fn f(&mut self, x: &u32) { self.port = *x } }
+fn main() {
+    let mut n = N { port: 1 }
+    n.f(&n.port)
+}

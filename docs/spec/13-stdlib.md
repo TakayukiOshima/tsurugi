@@ -72,6 +72,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - 長さ（`len()`）はバイト数である。文字の反復は `chars()`、バイトは `as_bytes()`。
 - 部分文字列の境界が文字の途中にあればパニックする。
 - `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す（整数は `ParseIntError`）。
+- `std.str.from_utf8(b)`・`String.from_utf8(v)` はバイト列を検査して文字列にする（不正なら `Utf8Error`）。`String.from_utf8_lossy(b)` は不正な部分を U+FFFD に置き換える。
 
 ## 13.6 コレクション
 
@@ -82,7 +83,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する |
 | `Rc[T]` | 参照カウントによる共有所有（§7.11） |
 
-> **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装する。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
+> **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
 
 ## 13.7 反復子
 
@@ -111,9 +112,9 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 | モジュール | 主な機能 |
 |---|---|
 | `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
-| `std.fs` | `read_to_string(path)`、`write(path, data)`。失敗は `Result[_, IoError]` |
+| `std.fs` | `read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
 | `std.process` | `exit(code)`、`abort()` |
-| `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計） |
+| `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計）、`SystemTime.now()`・`unix_secs()`・`unix_ms()`（実時間） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
 
 ## 13.10 エラー型

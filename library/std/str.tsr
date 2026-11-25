@@ -219,3 +219,51 @@ pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError] 
     }
     Ok(if neg { -v } else { v })
 }
+
+/// 不正な UTF-8 のバイト列を検出した位置
+@derive(Debug, Clone, Copy, Eq)
+pub struct Utf8Error {
+    pub valid_up_to: usize
+}
+
+impl std.fmt.Display for Utf8Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("invalid utf-8 sequence at byte ")?
+        std.fmt.Display.fmt(&self.valid_up_to, f)
+    }
+}
+
+/// バイト列が有効な UTF-8 なら最初の不正な位置を、有効なら None を返す
+pub fn utf8_error_pos(b: &[]u8) -> Option[usize] {
+    let n = b.len()
+    let mut i = 0usize
+    while i < n {
+        let c = b[i]
+        if c < 128u8 { i += 1; continue }
+        let (len, min) = if c & 224u8 == 192u8 { (2usize, 128u32) }
+            else if c & 240u8 == 224u8 { (3usize, 2048u32) }
+            else if c & 248u8 == 240u8 { (4usize, 65536u32) }
+            else { return Some(i) }
+        if i + len > n { return Some(i) }
+        let mut v = (c as u32) & (127u32 >> (len as u32))
+        let mut k = 1usize
+        while k < len {
+            let d = b[i + k]
+            if d & 192u8 != 128u8 { return Some(i) }
+            v = (v << 6u32) | ((d as u32) & 63u32)
+            k += 1
+        }
+        if v < min || v > 1114111u32 || (v >= 55296u32 && v <= 57343u32) { return Some(i) }
+        i += len
+    }
+    None
+}
+
+/// バイト列を検査して &str にする
+pub fn from_utf8(b: &[]u8) -> Result[&str, Utf8Error] {
+    match utf8_error_pos(b) {
+        Some(p) => Err(Utf8Error { valid_up_to: p }),
+        // SAFETY: utf8_error_pos で全体が有効な UTF-8 であることを確認した
+        None => Ok(unsafe { std.intrinsics.str_from_utf8_unchecked(b) }),
+    }
+}

@@ -1,0 +1,78 @@
+//! 連絡先ごとの共有秘密 S から日ごとに導出する値（基本設計書 7.2・9.1、詳細設計書 4.2）。
+//! キーは毎日変わるため、DHT のノード・預け先が同じ組を長期間追跡できない。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+
+pub const DAY: u64 = 86400
+
+/// UTC の日付 "YYYY-MM-DD"
+pub fn date_string(unix: u64) -> String {
+    let days = (unix / DAY) as i64
+    // Howard Hinnant の civil_from_days
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    let mut s = format("{}-", yy)
+    if m < 10 { s.push('0') }
+    s.push_str(format("{}-", m).as_str())
+    if d < 10 { s.push('0') }
+    s.push_str(format("{}", d).as_str())
+    s
+}
+
+fn labeled(label: &str, date: &str) -> Vec[u8] {
+    let mut v = Vec.from_slice(label.as_bytes())
+    v.extend_from_slice(date.as_bytes())
+    v
+}
+
+/// 待ち合わせキー = BLAKE2b(S, "fumi-rdv-v1" || 日付)
+pub fn rendezvous_key(s: &Key, unix: u64) -> Key {
+    crypto.blake2b_32(labeled("fumi-rdv-v1", date_string(unix).as_str()).as_slice(), s)
+}
+
+/// 待ち合わせ記録の値の暗号鍵
+pub fn rendezvous_enc_key(s: &Key) -> Key {
+    let zero = [0u8; 32]
+    crypto.hkdf_key(&zero, s, "fumi-rdv-enc-v1")
+}
+
+/// 郵便受け ID = BLAKE2b(S, "fumi-mailbox-v1" || 日付 || 受信者の ID 鍵)。
+/// S は両方向で同じため、受信者の ID 鍵を加えて向きを区別する
+pub fn mailbox_id(s: &Key, unix: u64, recipient: &Key) -> Key {
+    let mut m = labeled("fumi-mailbox-v1", date_string(unix).as_str())
+    m.extend_from_slice(recipient)
+    crypto.blake2b_32(m.as_slice(), s)
+}
+
+/// 連絡先一覧のバックアップの検索キー・暗号鍵（基本設計書 4.2）
+pub fn backup_lookup_key(entropy: &Key) -> Key { crypto.blake2b_32(b"fumi-backup-v1", entropy) }
+pub fn backup_enc_key(entropy: &Key) -> Key {
+    let zero = [0u8; 32]
+    crypto.hkdf_key(&zero, entropy, "fumi-backup-enc-v1")
+}
+
+@test
+fn dates() {
+    assert(date_string(0).as_str() == "1970-01-01")
+    assert(date_string(1930435200).as_str() == "2031-03-05")
+    assert(date_string(951782400).as_str() == "2000-02-29")
+}
+
+@test
+fn mailbox_direction() {
+    let s = crypto.random_key()
+    let a = crypto.random_key()
+    let b = crypto.random_key()
+    assert(mailbox_id(&s, 1000, &a) != mailbox_id(&s, 1000, &b))
+    assert(mailbox_id(&s, 1000, &a) == mailbox_id(&s, 2000, &a))
+    assert(mailbox_id(&s, 1000, &a) != mailbox_id(&s, 1000 + DAY, &a))
+}

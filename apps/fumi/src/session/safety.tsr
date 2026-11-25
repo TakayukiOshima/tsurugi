@@ -1,0 +1,44 @@
+//! 安全番号（基本設計書 4.4）：2人の ID 鍵を辞書順に連結し、BLAKE2b を 5,200 回反復した結果から
+//! 60 桁（5 桁 × 12 組）の数字を作る。双方の画面に同じ番号が出れば中間者はいない。
+
+use fumi.base.crypto
+
+pub const ITERATIONS: usize = 5200
+
+pub fn safety_number(a: &crypto.Key, b: &crypto.Key) -> String {
+    let mut both = Vec.new()
+    if a.cmp(b).is_lt() { both.extend_from_slice(a); both.extend_from_slice(b) } else { both.extend_from_slice(b); both.extend_from_slice(a) }
+    let mut h = crypto.blake2b(64, both.as_slice(), b"fumi-safety-v1")
+    let mut i = 1usize
+    while i < ITERATIONS {
+        let mut m = h.clone()
+        m.extend_from_slice(both.as_slice())
+        h = crypto.blake2b(64, m.as_slice(), b"fumi-safety-v1")
+        i += 1
+    }
+    let mut s = String.new()
+    let mut g = 0usize
+    while g < 12 {
+        let mut v = 0u64
+        let mut k = 0usize
+        while k < 5 { v = (v << 8) | (h[g * 5 + k] as u64); k += 1 }
+        let d = v % 100000
+        if g > 0 { s.push(' ') }
+        let t = format("{}", d)
+        let mut pad = 5 - t.len()
+        while pad > 0 { s.push('0'); pad -= 1 }
+        s.push_str(t.as_str())
+        g += 1
+    }
+    s
+}
+
+@test
+fn safety_symmetric() {
+    let a = crypto.random_key()
+    let b = crypto.random_key()
+    let x = safety_number(&a, &b)
+    assert(x == safety_number(&b, &a))
+    assert(x.len() == 71)
+    assert(x != safety_number(&a, &crypto.random_key()))
+}

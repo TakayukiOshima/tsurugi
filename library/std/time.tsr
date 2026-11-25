@@ -11,3 +11,22 @@ impl Instant {
     pub fn elapsed_ns(&self) -> u64 { Instant.now().ns - self.ns }
     pub fn elapsed_ms(&self) -> u64 { self.elapsed_ns() / 1000000 }
 }
+
+/// 実時間（UNIX 時刻）。単調ではなく、OS の時刻合わせで戻ることがある
+@derive(Debug, Clone, Copy, Eq)
+pub struct SystemTime {
+    ns: u64
+}
+
+impl SystemTime {
+    // SAFETY: tsr_clock_realtime_ns は CLOCK_REALTIME を読むだけで、メモリに作用しない
+    pub fn now() -> SystemTime { SystemTime { ns: unsafe { std.sys.tsr_clock_realtime_ns() } } }
+    pub fn unix_secs(&self) -> u64 { self.ns / 1000000000 }
+    pub fn unix_ms(&self) -> u64 { self.ns / 1000000 }
+    pub fn unix_ns(&self) -> u64 { self.ns }
+}
+
+/// 現在の UNIX 時刻（秒）
+pub fn unix_secs() -> u64 { SystemTime.now().unix_secs() }
+/// 現在の UNIX 時刻（ミリ秒）
+pub fn unix_ms() -> u64 { SystemTime.now().unix_ms() }

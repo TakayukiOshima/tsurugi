@@ -61,6 +61,8 @@ pub enum Option[T]
 
 - `fn default() -> Option[T]`
 
+- `impl[T: std.marker.Copy] std.marker.Copy for Option[T] {}`
+
 ## `std.result`
 
 回復可能なエラー（L-E-01）。戻り値の Result を捨てるとコンパイルエラーになる（L-E-02）。
@@ -90,6 +92,8 @@ pub enum Result[T, E]
 
 - `pub fn context(self, msg: &str) -> Result[T, std.error.Error]` — 元のエラーを保持したまま説明を追加する（L-E-04）
 
+- `impl[T: std.marker.Copy, E: std.marker.Copy] std.marker.Copy for Result[T, E] {}`
+
 ## `std.cmp`
 
 比較トレイト。== は Eq.eq、< などは Ord の lt/le/gt/ge になる。
@@ -114,6 +118,9 @@ pub enum Ordering
 
 - `pub fn reverse(self) -> Ordering`
 - `pub fn is_lt(self) -> bool`
+- `pub fn is_le(self) -> bool`
+- `pub fn is_ge(self) -> bool`
+- `pub fn is_ne(self) -> bool`
 - `pub fn is_eq(self) -> bool`
 - `pub fn is_gt(self) -> bool`
 
@@ -151,6 +158,22 @@ pub fn min[T: Ord](a: T, b: T) -> T
 
 - `fn eq(&self, other: &(A, B)) -> bool`
 
+**`impl[T: Eq, comptime N: usize] Eq for [N]T`**
+
+- `fn eq(&self, other: &[N]T) -> bool`
+
+**`impl[T: Ord, comptime N: usize] Ord for [N]T`**
+
+- `fn cmp(&self, other: &[N]T) -> Ordering`
+
+**`impl[A: Eq, B: Eq, C: Eq] Eq for (A, B, C)`**
+
+- `fn eq(&self, other: &(A, B, C)) -> bool`
+
+**`impl[A: Ord, B: Ord] Ord for (A, B)`**
+
+- `fn cmp(&self, other: &(A, B)) -> Ordering`
+
 ## `std.clone`
 
 ```tsurugi
@@ -172,6 +195,17 @@ pub trait Clone
 - `fn clone(&self) -> Self`
 
 - `impl['a, T] std.marker.Copy for &'a T {}`
+**`impl[T: std.marker.Copy, comptime N: usize] Clone for [N]T`**
+
+- `fn clone(&self) -> [N]T`
+
+**`impl[A: Clone, B: Clone] Clone for (A, B)`**
+
+- `fn clone(&self) -> (A, B)`
+
+**`impl[A: Clone, B: Clone, C: Clone] Clone for (A, B, C)`**
+
+- `fn clone(&self) -> (A, B, C)`
 
 ## `std.marker`
 
@@ -722,6 +756,10 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 - `fn hash(&self, h: &mut Hasher)`
 
+**`impl[T: Hash, comptime N: usize] Hash for [N]T`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
 ## `std.slice`
 
 スライス。添字アクセスは範囲検査され、範囲外はパニックする（L-M-04）
@@ -731,6 +769,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_ptr(&self) -> *const T`
+- `pub fn as_mut_ptr(&mut self) -> *mut T`
 - `pub fn get(&self, i: usize) -> Option[&T]`
 - `pub fn first(&self) -> Option[&T]`
 - `pub fn last(&self) -> Option[&T]`
@@ -745,9 +784,25 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 - `pub fn contains(&self, x: &T) -> bool`
 
+**`impl[T] []T`**
+
+- `pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering)` — 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `pub fn to_vec(&self) -> Vec[T]`
+
+**`impl[T: std.cmp.Eq] []T`**
+
+- `pub fn starts_with(&self, p: &[]T) -> bool`
+
+**`impl[T: std.cmp.Ord] std.cmp.Ord for []T`**
+
+- `fn cmp(&self, other: &[]T) -> std.cmp.Ordering` — 辞書式順序
+
 **`impl[T: std.cmp.Ord] []T`**
 
-- `pub fn sort(&mut self)` — 挿入ソート（安定）。v0.1 の簡易実装
+- `pub fn sort(&mut self)` — 安定な並べ替え
 - `pub fn binary_search(&self, x: &T) -> Result[usize, usize]`
 
 **`impl[T: std.cmp.Eq] std.cmp.Eq for []T`**
@@ -803,6 +858,12 @@ pub struct IterMut['a, T]
 - `type Item = &'a T`
 - `type IntoIter = Iter['a, T]`
 - `fn into_iter(self) -> Iter['a, T]`
+
+**`impl[T, comptime N: usize] [N]T`**
+
+- `pub fn as_slice(&self) -> &[]T`
+- `pub fn as_mut_slice(&mut self) -> &mut []T`
+- `pub fn len(&self) -> usize`
 
 ## `std.str`
 
@@ -880,6 +941,26 @@ pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError]
 ```
 10進の整数を解析する（符号付き）。範囲は [min, max]
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Utf8Error
+```
+不正な UTF-8 のバイト列を検出した位置
+
+**`impl std.fmt.Display for Utf8Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn utf8_error_pos(b: &[]u8) -> Option[usize]
+```
+バイト列が有効な UTF-8 なら最初の不正な位置を、有効なら None を返す
+
+```tsurugi
+pub fn from_utf8(b: &[]u8) -> Result[&str, Utf8Error]
+```
+バイト列を検査して &str にする
+
 ## `std.string`
 
 所有する文字列（UTF-8）
@@ -900,6 +981,8 @@ pub struct String
 - `pub fn push(&mut self, c: char)`
 - `pub fn clear(&mut self)`
 - `pub fn into_bytes(self) -> Vec[u8]`
+- `pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error]` — バイト列を検査して String にする
+- `pub fn from_utf8_lossy(b: &[]u8) -> String` — 不正な部分を U+FFFD に置き換えて String にする
 
 **`impl std.ops.Deref for String`**
 
@@ -949,6 +1032,8 @@ pub struct Vec[T]
 - `pub fn len(&self) -> usize`
 - `pub fn capacity(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
+- `pub fn as_ptr(&self) -> *const T`
+- `pub fn as_mut_ptr(&mut self) -> *mut T`
 - `pub fn reserve(&mut self, additional: usize)`
 - `pub fn push(&mut self, value: T)`
 - `pub fn pop(&mut self) -> Option[T]`
@@ -964,6 +1049,14 @@ pub struct Vec[T]
 - `pub fn reverse(&mut self)`
 - `pub fn truncate(&mut self, n: usize)`
 - `pub fn iter(&self) -> std.slice.Iter[T]`
+- `pub fn iter_mut['a](&'a mut self) -> std.slice.IterMut['a, T]`
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]`
+- `pub fn last_mut(&mut self) -> Option[&mut T]`
+- `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
+- `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す
+- `pub fn drain_front(&mut self, n: usize)` — 先頭の n 個の要素を取り除く
+- `pub fn retain(&mut self, f: fn(&T) -> bool)` — f が true を返す要素だけを残す（順序は保つ）
+- `pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering)` — 比較関数で並べ替える（安定）
 
 **`impl[T: std.clone.Clone] Vec[T]`**
 
@@ -1009,6 +1102,10 @@ pub struct Vec[T]
 **`impl[T: std.fmt.Debug] std.fmt.Debug for Vec[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Ord] std.cmp.Ord for Vec[T]`**
+
+- `fn cmp(&self, other: &Vec[T]) -> std.cmp.Ordering`
 
 **`impl[T: std.cmp.Eq] std.cmp.Eq for Vec[T]`**
 
@@ -1137,7 +1234,7 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `fn index_of(&self, k: &K) -> usize`
-- `fn grow(&mut self)`
+- `fn grow(&mut self)` — 作り直す。要素が多ければ倍に広げ、そうでなければ同じ大きさで削除済みの印を取り除く
 - `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 値を挿入する。既にあれば古い値を返す
 - `pub fn get(&self, k: &K) -> Option[&V]`
 - `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
@@ -1245,7 +1342,7 @@ pub fn var(name: &str) -> Option[String]
 
 ## `std.fs`
 
-ファイル入出力（v0.1 は全体の読み書きのみ）
+ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）
 
 ```tsurugi
 @derive(Debug, Clone, Eq)
@@ -1264,6 +1361,62 @@ pub fn read_to_string(path: &str) -> Result[String, IoError]
 pub fn write(path: &str, data: &str) -> Result[(), IoError]
 ```
 
+```tsurugi
+pub fn read(path: &str) -> Result[Vec[u8], IoError]
+```
+ファイル全体をバイト列として読む
+
+```tsurugi
+pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError]
+```
+バイト列をファイルに書く（既存の内容は置き換える）
+
+```tsurugi
+pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError]
+```
+所有者だけが読み書きできる権限（0600）でバイト列を書く
+
+```tsurugi
+pub fn exists(path: &str) -> bool
+```
+パスが存在するか
+
+```tsurugi
+pub fn is_dir(path: &str) -> bool
+```
+パスがディレクトリか
+
+```tsurugi
+pub fn create_dir_all(path: &str) -> Result[(), IoError]
+```
+ディレクトリを親から順に作る（既にあれば何もしない）
+
+```tsurugi
+pub fn remove_file(path: &str) -> Result[(), IoError]
+```
+
+```tsurugi
+pub fn rename(from: &str, to: &str) -> Result[(), IoError]
+```
+
+```tsurugi
+pub struct File
+```
+開いたファイル。位置を指定して読み書きする（大きなファイルを全体を読まずに扱う）
+
+**`impl File`**
+
+- `pub fn open(path: &str) -> Result[File, IoError]` — 読込み用に開く
+- `pub fn open_rw(path: &str) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+- `pub fn len(&self) -> Result[u64, IoError]`
+- `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
+- `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError]`
+- `pub fn sync(&self) -> Result[(), IoError]`
+
+**`impl std.ops.Drop for File`**
+
+- `fn drop(&mut self)`
+
 ## `std.time`
 
 時刻
@@ -1278,6 +1431,29 @@ pub struct Instant
 - `pub fn now() -> Instant`
 - `pub fn elapsed_ns(&self) -> u64`
 - `pub fn elapsed_ms(&self) -> u64`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct SystemTime
+```
+実時間（UNIX 時刻）。単調ではなく、OS の時刻合わせで戻ることがある
+
+**`impl SystemTime`**
+
+- `pub fn now() -> SystemTime`
+- `pub fn unix_secs(&self) -> u64`
+- `pub fn unix_ms(&self) -> u64`
+- `pub fn unix_ns(&self) -> u64`
+
+```tsurugi
+pub fn unix_secs() -> u64
+```
+現在の UNIX 時刻（秒）
+
+```tsurugi
+pub fn unix_ms() -> u64
+```
+現在の UNIX 時刻（ミリ秒）
 
 ## `std.sys`
 

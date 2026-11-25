@@ -1,0 +1,255 @@
+//! グループのメンバー記録（基本設計書 6.1、詳細設計書 9.1）。
+//! 状態は記録（GroupOp）の連なりを先頭から適用した結果として常に再計算できる。
+
+use fumi.base.crypto
+use fumi.base.crypto.{Key, SignKey}
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.msg
+
+pub const MAX_MEMBERS: usize = 50
+
+@derive(Debug, Clone, Eq)
+pub enum Op {
+    Create { name: String }
+    /// 追加するメンバーの ID 鍵と、他のメンバーが1対1セッションを始めるための鍵一式・アドレス
+    Add { member: Key, bundle: Vec[u8] }
+    Remove { member: Key }
+    Leave
+    Rename { name: String }
+    SetAdmin { member: Key, on: bool }
+}
+
+@derive(Debug, Clone, Eq)
+pub struct GroupOp {
+    pub group_id: Vec[u8]
+    pub seq: u64
+    pub prev: Vec[u8]
+    pub op: Op
+    pub by: Key
+    pub sig: Vec[u8]
+}
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum Reject {
+    Gap
+    Fork
+    BadSig
+    NotAllowed
+    Invalid
+}
+
+fn op_cbor(op: &Op) -> Cbor {
+    let mut m = MapB.new()
+    match op {
+        Op.Create { name } => { m.u(0, 0); m.t(1, name.as_str()) }
+        Op.Add { member, bundle } => { m.u(0, 1); m.b(1, member); m.b(2, bundle.as_slice()) }
+        Op.Remove { member } => { m.u(0, 2); m.b(1, member) }
+        Op.Leave => m.u(0, 3),
+        Op.Rename { name } => { m.u(0, 4); m.t(1, name.as_str()) }
+        Op.SetAdmin { member, on } => { m.u(0, 5); m.b(1, member); m.flag(2, *on) }
+    }
+    m.build()
+}
+
+fn op_from(c: &Cbor) -> Option[Op] {
+    let k = c.uint(0)?
+    if k == 0 || k == 4 {
+        let name = c.text(1)?
+        if name.chars().count() > 100 { return None }
+        return Some(if k == 0 { Op.Create { name: name } } else { Op.Rename { name: name } })
+    }
+    if k == 1 { return Some(Op.Add { member: c.key32(1)?, bundle: c.bytes(2)? }) }
+    if k == 2 { return Some(Op.Remove { member: c.key32(1)? }) }
+    if k == 3 { return Some(Op.Leave) }
+    if k == 5 { return Some(Op.SetAdmin { member: c.key32(1)?, on: c.boolean(2)? }) }
+    None
+}
+
+impl GroupOp {
+    fn body(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, self.group_id.as_slice())
+        m.u(1, self.seq)
+        m.b(2, self.prev.as_slice())
+        m.put(3, op_cbor(&self.op))
+        m.b(4, &self.by)
+        m.encode()
+    }
+    pub fn make(id: &SignKey, group_id: &[]u8, seq: u64, prev: &[]u8, op: Op) -> GroupOp {
+        let mut g = GroupOp { group_id: Vec.from_slice(group_id), seq: seq, prev: Vec.from_slice(prev), op: op, by: id.public, sig: Vec.new() }
+        g.sig = Vec.from_slice(&msg.sign_labeled(id, "fumi-groupop-v1", g.body().as_slice()))
+        g
+    }
+    pub fn verify_sig(&self) -> bool { msg.verify_labeled(&self.by, "fumi-groupop-v1", self.body().as_slice(), self.sig.as_slice()) }
+    pub fn hash(&self) -> Vec[u8] { crypto.blake2b(32, self.encode().as_slice(), b"") }
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, self.group_id.as_slice())
+        m.u(1, self.seq)
+        m.b(2, self.prev.as_slice())
+        m.put(3, op_cbor(&self.op))
+        m.b(4, &self.by)
+        m.b(5, self.sig.as_slice())
+        m.encode()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[GroupOp] {
+        let prev = c.bytes(2)?
+        if prev.len() != 0 && prev.len() != 32 { return None }
+        Some(GroupOp { group_id: c.fixed(0, 16)?, seq: c.uint(1)?, prev: prev, op: op_from(c.get(3)?)?, by: c.key32(4)?, sig: c.fixed(5, 64)? })
+    }
+    pub fn decode(b: &[]u8) -> Option[GroupOp] { GroupOp.from_cbor(&Cbor.decode(b).ok()?) }
+}
+
+@derive(Debug, Clone, Eq)
+pub struct GroupState {
+    pub group_id: Vec[u8]
+    pub name: String
+    pub members: Vec[Key]
+    pub admins: Vec[Key]
+    pub seq: u64
+    pub last_hash: Vec[u8]
+}
+
+impl GroupState {
+    pub fn empty(group_id: &[]u8) -> GroupState {
+        GroupState { group_id: Vec.from_slice(group_id), name: String.new(), members: Vec.new(), admins: Vec.new(), seq: 0, last_hash: Vec.new() }
+    }
+    pub fn is_member(&self, k: &Key) -> bool { self.members.contains(k) }
+    pub fn is_admin(&self, k: &Key) -> bool { self.admins.contains(k) }
+    pub fn is_last_admin(&self, k: &Key) -> bool { self.is_admin(k) && self.admins.len() == 1 }
+
+    /// 記録を1つ適用する（詳細設計書 9.1 の apply）
+    pub fn apply(&self, op: &GroupOp) -> Result[GroupState, Reject] {
+        if op.group_id != self.group_id { return Err(Reject.Invalid) }
+        if op.seq != self.seq + 1 { return if op.seq > self.seq + 1 { Err(Reject.Gap) } else { Err(Reject.Fork) } }
+        if op.prev != self.last_hash { return Err(Reject.Fork) }
+        if !op.verify_sig() { return Err(Reject.BadSig) }
+        let mut s = self.clone()
+        match &op.op {
+            Op.Create { name } => {
+                if op.seq != 1 { return Err(Reject.NotAllowed) }
+                s.name = name.clone()
+                s.members.push(op.by)
+                s.admins.push(op.by)
+            }
+            Op.Leave => {
+                if !self.is_member(&op.by) || self.is_last_admin(&op.by) { return Err(Reject.NotAllowed) }
+                s.members.retain_eq(&op.by)
+                s.admins.retain_eq(&op.by)
+            }
+            _ => {
+                if !self.is_admin(&op.by) { return Err(Reject.NotAllowed) }
+                match &op.op {
+                    Op.Add { member, bundle } => {
+                        if self.is_member(member) || self.members.len() >= MAX_MEMBERS { return Err(Reject.NotAllowed) }
+                        // 鍵一式はメンバー本人のものであること
+                        match msg.PrekeyBundle.decode_with_addrs(bundle.as_slice()) {
+                            Some((b, _, _)) => if b.device_list.id_key != *member { return Err(Reject.Invalid) },
+                            None => return Err(Reject.Invalid),
+                        }
+                        s.members.push(*member)
+                    }
+                    Op.Remove { member } => {
+                        if !self.is_member(member) || *member == op.by { return Err(Reject.NotAllowed) }
+                        s.members.retain_eq(member)
+                        s.admins.retain_eq(member)
+                    }
+                    Op.Rename { name } => s.name = name.clone(),
+                    Op.SetAdmin { member, on } => {
+                        if !self.is_member(member) { return Err(Reject.NotAllowed) }
+                        if *on {
+                            if !s.admins.contains(member) { s.admins.push(*member) }
+                        } else {
+                            if *member == op.by && self.is_last_admin(member) { return Err(Reject.NotAllowed) }
+                            s.admins.retain_eq(member)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s.seq = op.seq
+        s.last_hash = op.hash()
+        Ok(s)
+    }
+
+    /// 記録の列から状態を作る。適用できない記録があればその位置で止め、(状態, 適用できた数) を返す
+    pub fn replay(group_id: &[]u8, ops: &[]GroupOp) -> (GroupState, usize) {
+        let mut s = GroupState.empty(group_id)
+        let mut n = 0usize
+        for op in ops.iter() {
+            match s.apply(op) {
+                Ok(t) => { s = t; n += 1 }
+                Err(_) => return (s, n),
+            }
+        }
+        (s, n)
+    }
+}
+
+/// Vec[Key] から一致する要素を取り除く
+trait RetainEq {
+    fn retain_eq(&mut self, k: &Key)
+}
+impl RetainEq for Vec[Key] {
+    fn retain_eq(&mut self, k: &Key) {
+        let mut i = 0usize
+        while i < self.len() {
+            if self[i] == *k { let _ = self.remove(i) } else { i += 1 }
+        }
+    }
+}
+
+/// 同じ seq に2つの記録ができた場合、ハッシュ値の小さい方を正とする（9.1.1）。
+/// ops は現在の連なり、incoming は届いた記録。新しい連なりと、取り消された記録を返す
+pub fn resolve_fork(ops: &[]GroupOp, incoming: &GroupOp) -> Option[(Vec[GroupOp], Vec[GroupOp])] {
+    if incoming.seq == 0 || incoming.seq as usize > ops.len() { return None }
+    let idx = (incoming.seq - 1) as usize
+    let existing = &ops[idx]
+    if existing == incoming { return None }
+    if !incoming.hash().cmp(&existing.hash()).is_lt() { return None }
+    let mut prefix = Vec.from_slice(&ops[0..idx])
+    let (base, n) = GroupState.replay(incoming.group_id.as_slice(), prefix.as_slice())
+    if n != prefix.len() { return None }
+    if base.apply(incoming).is_err() { return None }
+    let dropped = Vec.from_slice(&ops[idx..ops.len()])
+    prefix.push(incoming.clone())
+    Some((prefix, dropped))
+}
+
+/// グループ ID を隠した宛先（詳細設計書 3.1 の GroupRef）
+pub fn group_ref(group_id: &[]u8) -> Vec[u8] { crypto.blake2b(16, group_id, b"fumi-groupref-v1") }
+
+@test
+fn group_ops_apply() {
+    let a = SignKey.generate()
+    let b = SignKey.generate()
+    let c = SignKey.generate()
+    let gid = crypto.random_bytes(16)
+    let o1 = GroupOp.make(&a, gid.as_slice(), 1, b"", Op.Create { name: String.from("g") })
+    let s1 = GroupState.empty(gid.as_slice()).apply(&o1).unwrap()
+    let bundle_b = msg.PrekeyBundle.test_bundle(&b)
+    let o2 = GroupOp.make(&a, gid.as_slice(), 2, s1.last_hash.as_slice(), Op.Add { member: b.public, bundle: bundle_b })
+    let s2 = s1.apply(&o2).unwrap()
+    assert(s2.members.len() == 2)
+    // 管理者でない b は追加できない
+    let bundle_c = msg.PrekeyBundle.test_bundle(&c)
+    let bad = GroupOp.make(&b, gid.as_slice(), 3, s2.last_hash.as_slice(), Op.Add { member: c.public, bundle: bundle_c.clone() })
+    assert(s2.apply(&bad) == Err(Reject.NotAllowed))
+    // 最後の管理者は退出できない
+    let leave = GroupOp.make(&a, gid.as_slice(), 3, s2.last_hash.as_slice(), Op.Leave)
+    assert(s2.apply(&leave) == Err(Reject.NotAllowed))
+    // 署名の改ざん
+    let mut forged = GroupOp.make(&a, gid.as_slice(), 3, s2.last_hash.as_slice(), Op.Rename { name: String.from("x") })
+    forged.by = b.public
+    assert(s2.apply(&forged) == Err(Reject.BadSig))
+    // 分岐：同じ seq の2つの記録はハッシュの小さい方が勝つ
+    let r1 = GroupOp.make(&a, gid.as_slice(), 3, s2.last_hash.as_slice(), Op.Rename { name: String.from("one") })
+    let r2 = GroupOp.make(&a, gid.as_slice(), 3, s2.last_hash.as_slice(), Op.Rename { name: String.from("two") })
+    let ops = Vec.from_slice(&[o1.clone(), o2.clone(), r1.clone()])
+    let res = resolve_fork(ops.as_slice(), &r2)
+    let r2_wins = r2.hash().cmp(&r1.hash()).is_lt()
+    assert(res.is_some() == r2_wins)
+    let rev = Vec.from_slice(&[o1, o2, r2.clone()])
+    assert(resolve_fork(rev.as_slice(), &r1).is_some() == !r2_wins)
+}

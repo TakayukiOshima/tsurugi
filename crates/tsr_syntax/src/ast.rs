@@ -240,7 +240,7 @@ pub enum TypeKind {
     Array { len: Box<Expr>, elem: Box<Type> },
     Slice(Box<Type>),
     Tuple(Vec<Type>),
-    Fn { params: Vec<Type>, ret: Option<Box<Type>> },
+    Fn { params: Vec<Type>, ret: Option<Box<Type>>, abi_c: bool },
     Never,
     Dyn(Vec<Path>),
     Infer,
