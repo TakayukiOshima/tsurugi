@@ -77,3 +77,6 @@ impl[T: std.default.Default] Option[T] {
 impl[T] std.default.Default for Option[T] {
     fn default() -> Option[T] { None }
 }
+
+/// 中身が Copy なら Option も Copy
+impl[T: std.marker.Copy] std.marker.Copy for Option[T] {}

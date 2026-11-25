@@ -1,4 +1,4 @@
-//! ファイル入出力（v0.1 は全体の読み書きのみ）
+//! ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）
 
 @derive(Debug, Clone, Eq)
 pub struct IoError {
@@ -29,5 +29,69 @@ pub fn write(path: &str, data: &str) -> Result[(), IoError] {
     // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
     let r = unsafe { std.sys.tsr_write_file(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
     if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// ファイル全体をバイト列として読む
+pub fn read(path: &str) -> Result[Vec[u8], IoError] {
+    // SAFETY: ランタイムは成功時に malloc した len バイトの領域を返す。Vec にコピーしてから free する
+    unsafe {
+        let mut len = 0usize
+        let p = std.sys.tsr_read_file(path.as_ptr(), path.len(), &mut len as *mut usize)
+        if p.is_null() { return Err(IoError { path: String.from(path) }) }
+        let b = std.intrinsics.slice_from_raw_parts(p as *const u8, len)
+        let v = Vec.from_slice(b)
+        std.sys.free(p)
+        Ok(v)
+    }
+}
+
+/// バイト列をファイルに書く（既存の内容は置き換える）
+pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError] {
+    // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
+    let r = unsafe { std.sys.tsr_write_file(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// 所有者だけが読み書きできる権限（0600）でバイト列を書く
+pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError] {
+    // SAFETY: path と data は有効なスライスで、ランタイムはそれぞれの長さだけを読む
+    let r = unsafe { std.sys.tsr_write_file_private(path.as_ptr(), path.len(), data.as_ptr(), data.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// パスが存在するか
+pub fn exists(path: &str) -> bool {
+    // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+    unsafe { std.sys.tsr_path_kind(path.as_ptr(), path.len()) != 0 }
+}
+
+/// パスがディレクトリか
+pub fn is_dir(path: &str) -> bool {
+    // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+    unsafe { std.sys.tsr_path_kind(path.as_ptr(), path.len()) == 2 }
+}
+
+/// ディレクトリを親から順に作る（既にあれば何もしない）
+pub fn create_dir_all(path: &str) -> Result[(), IoError] {
+    // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+    let r = unsafe { std.sys.tsr_create_dir_all(path.as_ptr(), path.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+pub fn remove_file(path: &str) -> Result[(), IoError] {
+    // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+    let r = unsafe { std.sys.tsr_remove_file(path.as_ptr(), path.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+pub fn rename(from: &str, to: &str) -> Result[(), IoError] {
+    // SAFETY: from と to は有効なスライスで、ランタイムはそれぞれの長さだけを読む
+    let r = unsafe { std.sys.tsr_rename_file(from.as_ptr(), from.len(), to.as_ptr(), to.len()) }
+    if r != 0 { return Err(IoError { path: String.from(from) }) }
     Ok(())
 }

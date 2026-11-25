@@ -158,6 +158,71 @@ int32_t tsr_write_file(const uint8_t *path, size_t path_len, const uint8_t *data
     return 0;
 }
 
+static int path_cstr(char *dst, size_t cap, const uint8_t *p, size_t len) {
+    if (len >= cap) return -1;
+    memcpy(dst, p, len);
+    dst[len] = 0;
+    return 0;
+}
+
+/* 0=なし、1=ファイル、2=ディレクトリ */
+int32_t tsr_path_kind(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return 0;
+    struct stat st;
+    if (stat(p, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 2 : 1;
+}
+
+int32_t tsr_create_dir_all(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    for (size_t i = 1; i <= path_len; i++) {
+        if (p[i] == '/' || p[i] == 0) {
+            char c = p[i];
+            p[i] = 0;
+            struct stat st;
+            if (stat(p, &st) != 0 && mkdir(p, 0700) != 0) return -1;
+            p[i] = c;
+        }
+    }
+    return 0;
+}
+
+int32_t tsr_remove_file(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return unlink(p) == 0 ? 0 : -1;
+}
+
+int32_t tsr_rename_file(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    char a[4096], b[4096];
+    if (path_cstr(a, sizeof a, from, from_len) || path_cstr(b, sizeof b, to, to_len)) return -1;
+    return rename(a, b) == 0 ? 0 : -1;
+}
+
+/* 書込み権限を所有者だけにしたファイルへ書く（鍵などの保存用） */
+int32_t tsr_write_file_private(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n <= 0) { close(fd); return -1; }
+        data += n;
+        len -= (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+uint64_t tsr_clock_realtime_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 uint64_t tsr_clock_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

@@ -1192,13 +1192,29 @@ impl<'a> Builder<'a> {
         pl
     }
 
-    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）
+    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）。
+    /// ムーブを伴わない束縛（Copy・参照）を先に、ムーブする束縛を後に行う。列挙子のフィールドの
+    /// ムーブは値全体のムーブとして追跡されるため、`E.A { v, n }` で v をムーブした後に n を
+    /// 読むと「ムーブ後の使用」と誤って判定されるのを避ける。
     fn bind_pat(&mut self, p: PatId, place: Place) {
+        self.bind_pat_phase(p, place.clone(), false);
+        self.bind_pat_phase(p, place, true);
+    }
+
+    fn bind_pat_phase(&mut self, p: PatId, place: Place, moving: bool) {
         let place = self.pat_place(p, place);
         let span = self.hir.pat(p).span;
         let ty = self.tr.pat_tys[p as usize].clone();
         match &self.hir.pat(p).kind.clone() {
             PatKind::Binding { local, sub } => {
+                let mode0 = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let moves = mode0 == BindingMode::ByValue && !self.is_copy(&ty);
+                if moves != moving {
+                    if let Some(s) = sub {
+                        self.bind_pat_phase(*s, place, moving);
+                    }
+                    return;
+                }
                 let m = self.local_of(*local);
                 self.push(StmtKind::StorageLive(m), span);
                 let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
@@ -1210,7 +1226,7 @@ impl<'a> Builder<'a> {
                 self.assign(Place::local(m), rv, span);
                 self.schedule_drop(m);
                 if let Some(s) = sub {
-                    self.bind_pat(*s, place);
+                    self.bind_pat_phase(*s, place, moving);
                 }
             }
             PatKind::Tuple(elems, rest) => {
@@ -1220,7 +1236,7 @@ impl<'a> Builder<'a> {
                 };
                 let pos = expand_rest(elems.len(), *rest, tys.len());
                 for (pi, fi) in elems.iter().zip(pos) {
-                    self.bind_pat(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)));
+                    self.bind_pat_phase(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)), moving);
                 }
             }
             PatKind::TupleStruct { elems, .. } => {
@@ -1228,7 +1244,7 @@ impl<'a> Builder<'a> {
                     let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
                     for (pi, fi) in elems.iter().zip(idxs) {
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
@@ -1240,14 +1256,14 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
-            PatKind::Ref(_, inner) => self.bind_pat(*inner, place.deref()),
+            PatKind::Ref(_, inner) => self.bind_pat_phase(*inner, place.deref(), moving),
             PatKind::Or(alts) => {
                 if let Some(a) = alts.first() {
-                    self.bind_pat(*a, place);
+                    self.bind_pat_phase(*a, place, moving);
                 }
             }
             _ => {}
