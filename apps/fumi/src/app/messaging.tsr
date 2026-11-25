@@ -502,6 +502,7 @@ impl Node {
                 None => {}
             }
         } else if t == msg.T_MAILBOX_HOLDERS { self.on_holders_msg(&c, &p) }
+        else if t == msg.T_FILE_OFFER { self.on_file_offer(&c, &p) }
         else if t == msg.T_GROUP_OP { self.on_group_op_msg(&c, &p) }
         else if t == msg.T_SENDER_KEY { self.on_sender_key_msg(&c, &p) }
         else if t == msg.T_DEVICE_LIST {
@@ -551,6 +552,7 @@ impl Node {
     }
 
     fn on_receipt(&mut self, c: &Contact, id: &[]u8, kind: u64) {
+        if kind == 2 { self.on_file_done_receipt(c, id); return }
         let dref = c.device_ref()
         let n = self.store.db.run_sql("DELETE FROM outbox WHERE msg_id = ? AND recipient = ?", &[db.blob(id), db.blob(dref.as_slice())]).unwrap_or(0)
         if kind == 1 {

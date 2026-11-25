@@ -122,6 +122,22 @@ CREATE TABLE IF NOT EXISTS group_msgs (
 CREATE TABLE IF NOT EXISTS group_pending (
   hash BLOB PRIMARY KEY, envelope BLOB NOT NULL, at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS files (
+  file_id BLOB PRIMARY KEY,
+  conv_id BLOB NOT NULL,
+  peer BLOB NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mime TEXT NOT NULL,
+  merkle_root BLOB NOT NULL,
+  file_key BLOB NOT NULL,
+  leaves BLOB,
+  bitmap BLOB NOT NULL,
+  local_path TEXT,
+  direction INTEGER NOT NULL,
+  state INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS peers (
   addr TEXT PRIMARY KEY, last_ok_at INTEGER NOT NULL
 );

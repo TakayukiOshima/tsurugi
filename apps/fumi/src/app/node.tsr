@@ -70,6 +70,8 @@ pub struct Node {
     pub deposits: HashMap[Vec[u8], (Vec[u8], Vec[u8])]
     pub started: bool
     pub debug_on: bool
+    pub uploads: HashMap[u64, fumi.app.files.Upload]
+    pub downloads: HashMap[u64, fumi.app.files.Download]
 }
 
 pub fn now() -> u64 { std.time.unix_secs() }
@@ -80,7 +82,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), uploads: HashMap.new(), downloads: HashMap.new() }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         Ok(n)
@@ -188,6 +190,10 @@ impl Node {
             NetEvent.DhtResponse { conn, stream, data } => self.on_dht_response(conn, stream, data),
             NetEvent.DhtDown { conn } => self.dht.on_conn_closed(conn),
             NetEvent.Shutdown { conn, by_peer, status } => self.debug(format("conn {} shutdown by_peer={} status={}", conn, by_peer, status)),
+            NetEvent.FileRequest { conn, stream, data } => self.on_file_request(conn, stream, data),
+            NetEvent.FileData { conn, stream, data, fin } => { let _ = conn; self.on_file_data(stream, data, fin) }
+            NetEvent.FileStreamClosed { stream } => { let _ = self.uploads.remove(&stream); let _ = self.downloads.remove(&stream) }
+            NetEvent.StreamSent { stream } => self.on_stream_sent(stream),
         }
     }
 
@@ -326,6 +332,7 @@ impl Node {
         self.mailbox_fetch(conn)
         self.maybe_ask_holder(c)
         self.announce_holders_to(c)
+        self.resume_downloads(c)
         self.group_sync_with(c, conn)
     }
 

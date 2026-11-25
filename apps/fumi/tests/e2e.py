@@ -24,6 +24,7 @@ class Peer:
         self.env["FUMI_HOME"] = self.home
         self.env["FUMI_STAY"] = "1"
         self.env["FUMI_ARGON2_MEM"] = "8388608"
+        self.env["TSR_BACKTRACE"] = "1"
         if not ipv6_available():
             self.env["LD_PRELOAD"] = SHIM
         if env_extra:
@@ -230,7 +231,54 @@ def scenario_restore(base):
     assert id1 in out.stdout, (id1, out.stdout)
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "restore": scenario_restore}
+def scenario_files(base):
+    """ファイル：自動受信（50MB 未満）、承認が必要な大きなファイル、内容の一致、名前の無害化、実行形式の警告"""
+    import hashlib
+    dl_a = os.path.join(base, "dl-alice"); dl_b = os.path.join(base, "dl-bob")
+    a = Peer("alice", base, {"FUMI_DOWNLOADS": dl_a}); b = Peer("bob", base, {"FUMI_DOWNLOADS": dl_b})
+    a.init(); b.init(); a.start(); b.start()
+    try:
+        befriend(a, b)
+        small = os.path.join(base, "報告書.pdf")
+        with open(small, "wb") as f: f.write(os.urandom(3 * 1048576 + 12345))
+        a.send(f"/send bob {small}")
+        b.wait(r"\[file\] alice: 報告書.pdf \(3\.0MB\)")
+        b.wait(r"\[file\] 報告書.pdf を受信しました", 60)
+        a.wait(r"\[file\] 報告書.pdf が bob に届きました", 30)
+        got = open(os.path.join(dl_b, "報告書.pdf"), "rb").read()
+        assert hashlib.sha256(got).digest() == hashlib.sha256(open(small, "rb").read()).digest()
+        # 実行形式は警告する
+        exe = os.path.join(base, "setup.jpg.exe")
+        with open(exe, "wb") as f: f.write(b"MZ" + os.urandom(1000))
+        a.send(f"/send bob {exe}")
+        b.wait(r"\[warn\] setup.jpg.exe は実行形式です")
+        b.wait(r"\[file\] setup.jpg.exe を受信しました", 30)
+        # 50MB 以上は承認を待つ
+        big = os.path.join(base, "big.bin")
+        with open(big, "wb") as f:
+            for _ in range(55): f.write(os.urandom(1048576))
+        b.send(f"/send alice {big}")
+        line = a.wait(r"/getfile (\w+)", 30)
+        fid = re.search(r"/getfile (\w+)", line).group(1)
+        time.sleep(1)
+        assert not os.path.exists(os.path.join(dl_a, "big.bin"))
+        a.send(f"/getfile {fid}")
+        # 途中で受信側を止め、再起動後に受信済みの断片から再開する（F-F-02）
+        a.wait(r"\[file\] big.bin 10/55", 60)
+        a.proc.kill(); a.proc.wait(); a.proc = None
+        assert not os.path.exists(os.path.join(dl_a, "big.bin")), "killed too late"
+        mark = len(a.lines)
+        a.start()
+        a.wait(r"\[file\] big.bin を受信しました", 120)
+        after = [int(m.group(1)) for m in (re.search(r"big.bin (\d+)/55", l) for l in a.lines[mark:]) if m]
+        assert after and after[0] > 10, after
+        b.wait(r"\[file\] big.bin が alice に届きました", 30)
+        assert hashlib.sha256(open(os.path.join(dl_a, "big.bin"), "rb").read()).digest() == hashlib.sha256(open(big, "rb").read()).digest()
+    finally:
+        a.stop(); b.stop()
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore}
 
 def main():
     global BIN

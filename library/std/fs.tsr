@@ -95,3 +95,59 @@ pub fn rename(from: &str, to: &str) -> Result[(), IoError] {
     if r != 0 { return Err(IoError { path: String.from(from) }) }
     Ok(())
 }
+
+/// 開いたファイル。位置を指定して読み書きする（大きなファイルを全体を読まずに扱う）
+pub struct File {
+    fd: i32
+    path: String
+}
+
+impl File {
+    /// 読込み用に開く
+    pub fn open(path: &str) -> Result[File, IoError] {
+        // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+        let fd = unsafe { std.sys.tsr_file_open(path.as_ptr(), path.len(), 0) }
+        if fd < 0 { return Err(IoError { path: String.from(path) }) }
+        Ok(File { fd: fd, path: String.from(path) })
+    }
+    /// 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+    pub fn open_rw(path: &str) -> Result[File, IoError] {
+        // SAFETY: 同上
+        let fd = unsafe { std.sys.tsr_file_open(path.as_ptr(), path.len(), 1) }
+        if fd < 0 { return Err(IoError { path: String.from(path) }) }
+        Ok(File { fd: fd, path: String.from(path) })
+    }
+    pub fn len(&self) -> Result[u64, IoError] {
+        // SAFETY: fd はこの File が所有する開いたファイル
+        let n = unsafe { std.sys.tsr_file_len(self.fd) }
+        if n < 0 { return Err(IoError { path: self.path.clone() }) }
+        Ok(n as u64)
+    }
+    /// off から最大 len バイトを読む（ファイルの終わりでは短くなる）
+    pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError] {
+        let mut buf = Vec.repeat_value(0u8, len)
+        // SAFETY: buf は len バイトの書込み可能な領域
+        let n = unsafe { std.sys.tsr_file_read_at(self.fd, buf.as_mut_ptr(), len, off) }
+        if n < 0 { return Err(IoError { path: self.path.clone() }) }
+        buf.truncate(n as usize)
+        Ok(buf)
+    }
+    pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError] {
+        // SAFETY: data は len バイトの読込み可能な領域
+        let n = unsafe { std.sys.tsr_file_write_at(self.fd, data.as_ptr(), data.len(), off) }
+        if n < 0 { return Err(IoError { path: self.path.clone() }) }
+        Ok(())
+    }
+    pub fn sync(&self) -> Result[(), IoError] {
+        // SAFETY: fd はこの File が所有する開いたファイル
+        if unsafe { std.sys.tsr_file_sync(self.fd) } != 0 { return Err(IoError { path: self.path.clone() }) }
+        Ok(())
+    }
+}
+
+impl std.ops.Drop for File {
+    fn drop(&mut self) {
+        // SAFETY: fd はこの File だけが所有し、ここで1回だけ閉じる
+        unsafe { let _ = std.sys.tsr_file_close(self.fd) }
+    }
+}

@@ -29,6 +29,9 @@ pub const HELP: &str = "commands:
   /group create <name> <m1,m2,...>
   /group add|remove <group> <member> | /group leave <group>
   /group admin <group> <member> on|off | /group rename <group> <new>
+  /send <name> <path>         ファイルを送る (max 2GB)
+  /getfile <id>               大きなファイルを受け取る
+  /files                      転送の一覧
   /groups                     グループの一覧
   /gmsg <group> <text>        グループへ送る
   /status                     接続状態・DHT・中継量
@@ -184,6 +187,20 @@ impl Node {
             let secs = if a.as_str() == "off" { None } else { Some(a.as_str().parse[u64]().unwrap_or(0)) }
             let r = self.set_disappear(&ct, secs)
             self.report(r)
+        } else if c == "/send" {
+            let ct = match self.contact_arg(word(l, 1).as_str()) { Some(x) => x, None => return }
+            match self.offer_file(&ct, rest(l, 2).as_str()) {
+                Ok(id) => self.say(format("[sent] #{} (file)", enc.hex(&id.as_slice()[0..4]))),
+                Err(e) => self.say(format("[error] {}", e)),
+            }
+        } else if c == "/getfile" {
+            let pat = format("{}%", word(l, 1).to_uppercase())
+            match self.store.db.one("SELECT file_id FROM files WHERE hex(file_id) LIKE ? AND direction = 1", &[db.text(pat.as_str())]) {
+                Ok(Some(r)) => self.accept_file(r[0].blob().as_slice()),
+                _ => self.say(String.from("[error] ファイルが見つかりません (no such file)")),
+            }
+        } else if c == "/files" {
+            for x in self.file_list() { self.say(x) }
         } else if c == "/group" { self.group_command(l) }
         else if c == "/groups" {
             for g in self.groups() {

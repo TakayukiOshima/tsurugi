@@ -100,6 +100,8 @@ pub enum QEvent {
     StreamData { conn: u64, stream: u64, data: Vec[u8], fin: bool }
     StreamAborted { conn: u64, stream: u64 }
     StreamClosed { conn: u64, stream: u64 }
+    /// 送ったデータを msquic が送り終えた（大きな転送の送信量を調整するため）
+    SendComplete { conn: u64, stream: u64 }
 }
 
 /// コールバックと共有する状態（ヒープ上に置き、ポインタで渡す）
@@ -312,6 +314,7 @@ extern "C" fn stream_cb(stream: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
         } else if ty == STREAM_SEND_COMPLETE {
             let sb = rd_ptr(ev, 16)
             if !sb.is_null() { let _ = Box.from_raw(sb as *mut SendBuf) }
+            (*sh).events.push(QEvent.SendComplete { conn: conn, stream: id })
         } else if ty == STREAM_PEER_SEND_SHUTDOWN {
             (*sh).events.push(QEvent.StreamData { conn: conn, stream: id, data: Vec.new(), fin: true })
         } else if ty == STREAM_PEER_SEND_ABORTED {

@@ -41,6 +41,12 @@ pub enum NetEvent {
     ConnectFailed { conn: u64 }
     /// 診断用：接続の終了理由
     Shutdown { conn: u64, by_peer: bool, status: u64 }
+    /// 相手がファイルの断片を要求してきた（双方向ストリーム、要求は FIN まで受け取った）
+    FileRequest { conn: u64, stream: u64, data: Vec[u8] }
+    /// 自分が要求したファイルの断片の受信（届いた分だけ順に渡す）
+    FileData { conn: u64, stream: u64, data: Vec[u8], fin: bool }
+    FileStreamClosed { stream: u64 }
+    StreamSent { stream: u64 }
 }
 
 pub struct Conn {
@@ -71,6 +77,8 @@ struct StreamBuf {
     ctrl: bool
     /// DHT の要求（自分が開いた）ストリーム
     dht_req: bool
+    /// ファイル転送：1=相手からの要求を受ける、2=自分が要求した受信
+    file: u8
 }
 
 pub struct Net {
@@ -198,12 +206,26 @@ impl Net {
     /// DHT の要求を送る。応答は DhtResponse で届く
     pub fn dht_request(&mut self, conn: u64, data: Vec[u8]) -> Option[u64] {
         let s = self.quic.open_stream(conn, true)?
-        let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: false, dht_req: true })
+        let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: false, dht_req: true, file: 0 })
         if !self.quic.send(s, data, true) { return None }
         Some(s)
     }
 
     pub fn dht_reply(&mut self, stream: u64, data: Vec[u8]) { let _ = self.quic.send(stream, data, true) }
+
+    /// ファイルの断片を要求する（受信する側が開く双方向ストリーム、詳細設計書 10.2）
+    pub fn file_request(&mut self, conn: u64, req: Vec[u8]) -> Option[u64] {
+        if !self.is_authed(conn) { return None }
+        let s = self.quic.open_stream(conn, true)?
+        let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: false, dht_req: false, file: 2 })
+        if !self.quic.send(s, req, false) { return None }
+        Some(s)
+    }
+
+    /// 要求に応えて断片を送る
+    pub fn file_send(&mut self, stream: u64, data: Vec[u8], fin: bool) -> bool { self.quic.send(stream, data, fin) }
+
+    pub fn file_close(&mut self, stream: u64) { self.quic.close_stream(stream, true) }
 
     pub fn conn_connected(&self, conn: u64) -> bool { match self.conns.get(&conn) { Some(c) => c.connected, None => false } }
 
@@ -258,11 +280,18 @@ impl Net {
                     let (is_dht, has_ctrl) = match self.conns.get(&conn) { Some(c) => (c.dht, c.ctrl.is_some()), None => (false, true) }
                     let ctrl = bidi && !is_dht && !has_ctrl
                     if ctrl { match self.conns.get_mut(&conn) { Some(c) => c.ctrl = Some(stream), None => {} } }
-                    let _ = self.streams.insert(stream, StreamBuf { conn: conn, buf: Vec.new(), ctrl: ctrl, dht_req: false })
+                    let _ = self.streams.insert(stream, StreamBuf { conn: conn, buf: Vec.new(), ctrl: ctrl, dht_req: false, file: if bidi && !ctrl && !is_dht { 1u8 } else { 0u8 } })
                 }
                 QEvent.StreamData { conn, stream, data, fin } => self.on_data(conn, stream, data, fin),
-                QEvent.StreamAborted { conn, stream } => { let _ = conn; let _ = self.streams.remove(&stream) }
-                QEvent.StreamClosed { conn, stream } => { let _ = conn; let _ = self.streams.remove(&stream) }
+                QEvent.StreamAborted { conn, stream } => {
+                    let _ = conn
+                    match self.streams.remove(&stream) { Some(sb) => if sb.file != 0 { self.events.push(NetEvent.FileStreamClosed { stream: stream }) }, None => {} }
+                }
+                QEvent.StreamClosed { conn, stream } => {
+                    let _ = conn
+                    match self.streams.remove(&stream) { Some(sb) => if sb.file != 0 { self.events.push(NetEvent.FileStreamClosed { stream: stream }) }, None => {} }
+                }
+                QEvent.SendComplete { conn, stream } => { let _ = conn; self.events.push(NetEvent.StreamSent { stream: stream }) }
             }
         }
     }
@@ -276,7 +305,7 @@ impl Net {
             match self.quic.open_stream(conn, true) {
                 Some(s) => {
                     match self.conns.get_mut(&conn) { Some(c) => c.ctrl = Some(s), None => {} }
-                    let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: true, dht_req: false })
+                    let _ = self.streams.insert(s, StreamBuf { conn: conn, buf: Vec.new(), ctrl: true, dht_req: false, file: 0 })
                     // 接続した側は Hello を最初に送る。内容はアプリが用意する
                     self.events.push(NetEvent.NeedHello { conn: conn })
                 }
@@ -286,9 +315,26 @@ impl Net {
     }
 
     fn on_data(&mut self, conn: u64, stream: u64, data: Vec[u8], fin: bool) {
-        let (ctrl, dht_req, is_dht) = match self.streams.get(&stream) {
-            Some(s) => (s.ctrl, s.dht_req, match self.conns.get(&s.conn) { Some(c) => c.dht, None => false }),
+        let (ctrl, dht_req, is_dht, file) = match self.streams.get(&stream) {
+            Some(s) => (s.ctrl, s.dht_req, match self.conns.get(&s.conn) { Some(c) => c.dht, None => false }, s.file),
             None => return,
+        }
+        if file == 2 {
+            if !data.is_empty() || fin { self.events.push(NetEvent.FileData { conn: conn, stream: stream, data: data, fin: fin }) }
+            return
+        }
+        if file == 1 {
+            if !self.is_authed(conn) { self.quic.close_stream(stream, true); return }
+            let total = match self.streams.get_mut(&stream) { Some(sb) => { sb.buf.extend_from_slice(data.as_slice()); sb.buf.len() }, None => return }
+            if total > 65536 { self.quic.close_stream(stream, true); self.bad_input(conn); return }
+            // 要求は長さ付きのフレーム。揃ったら FIN を待たずに（長さを除いて）渡す
+            let frames = match self.streams.get_mut(&stream) { Some(sb) => msg.take_frames(&mut sb.buf, 65536), None => return }
+            match frames {
+                Ok(fs) => for f in fs { self.events.push(NetEvent.FileRequest { conn: conn, stream: stream, data: f }) },
+                Err(_) => self.quic.close_stream(stream, true),
+            }
+            let _ = fin
+            return
         }
         match self.conns.get_mut(&conn) { Some(c) => c.last_active_ms = self.start.elapsed_ms(), None => {} }
         if ctrl {

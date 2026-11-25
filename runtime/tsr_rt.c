@@ -217,6 +217,43 @@ int32_t tsr_write_file_private(const uint8_t *path, size_t path_len, const uint8
     return 0;
 }
 
+/* ファイルを開く。mode 0=読込み、1=読み書き（なければ作る） */
+int32_t tsr_file_open(const uint8_t *path, size_t path_len, int32_t mode) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return mode == 0 ? open(p, O_RDONLY) : open(p, O_RDWR | O_CREAT, 0600);
+}
+
+int64_t tsr_file_read_at(int32_t fd, uint8_t *buf, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, (off_t)(off + done));
+        if (n < 0) return -1;
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    return (int64_t)done;
+}
+
+int64_t tsr_file_write_at(int32_t fd, const uint8_t *buf, size_t len, uint64_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, buf + done, len - done, (off_t)(off + done));
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return (int64_t)done;
+}
+
+int64_t tsr_file_len(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+int32_t tsr_file_sync(int32_t fd) { return fsync(fd) == 0 ? 0 : -1; }
+int32_t tsr_file_close(int32_t fd) { return close(fd) == 0 ? 0 : -1; }
+
 uint64_t tsr_clock_realtime_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
