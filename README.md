@@ -88,7 +88,14 @@ locales/        日英メッセージカタログ・エラー説明
 tests/          適合テスト・借用検査の反例集・UI スナップショット・差分テスト
 bench/          C との比較ベンチマーク
 docs/spec/      言語仕様 v0.2（全15章＋付録。付録C・D は実装から自動生成）
+apps/fumi/      Tsurugi で書いたピュアP2Pメッセージアプリ Fumi の通信コア（約8,500行、ゲート G3 の題材）
 ```
+
+## アプリ：Fumi
+
+[apps/fumi](apps/fumi/README.md) は、Tsurugi の実用性を検証する題材（ゲート G3「1万行の実用プログラムが動作」）として開発しているメッセージアプリです。
+libsodium・SQLCipher・msquic・OpenSSL を C FFI で使い、QUIC 上の E2E 暗号化（X3DH・二重ラチェット・Sender Keys）、DHT、中継、預かり配送、グループ、ファイル転送を実装しています。
+開発中に見つかった言語・標準ライブラリの不具合と不足（部分的なムーブ、二段階借用、drop の漏れ、HashMap の無限ループ、`std.fs` の不足など）は本リポジトリで修正済みです。
 
 コンパイラ本体は約23,500行（Rust）。
 
