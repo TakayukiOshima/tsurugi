@@ -68,8 +68,8 @@ impl Node {
         match r.opk_id { Some(o) => m.u(6, o), None => m.put(6, Cbor.Null) }
         // 使い捨て事前鍵は1回限りなので、鍵一式から外す
         match msg.PrekeyBundle.strip_opk(b.as_slice()) { Some(nb) => Contact.set_field(&self.store, &c.id_key, "bundle", db.blob(nb.as_slice())), None => {} }
-        // グループで知り合ったメンバーとは、ここで初めて共有秘密ができる
-        if c.secret == [0u8; 32] { Contact.set_field(&self.store, &c.id_key, "shared_secret", db.blob(&r.shared)) }
+        // 共有秘密 S は常に最新の X3DH のものを使う（グループで知り合ったメンバーとは、ここで初めてできる）
+        Contact.set_field(&self.store, &c.id_key, "shared_secret", db.blob(&r.shared))
         Ok((rat, Some(m.encode()), r.shared))
     }
 
@@ -117,6 +117,12 @@ impl Node {
             let _ = self.deliver(&dref, env.as_slice(), p.id.as_slice(), control)
         } else {
             self.dial(c)
+            self.debug(format("{} unreachable; control={} holders={}", c.label(), control, c.holders.len()))
+            // 到達確認などの制御メッセージは、相手がオフラインならすぐに預ける（基本設計書 9.2 の 6）
+            if control && self.try_deposit(&c.id_key, &dref, p.id.as_slice(), env.as_slice()) {
+                let _ = self.store.db.run_sql("UPDATE outbox SET state = ?, next_try_at = ? WHERE msg_id = ? AND recipient = ?",
+                    &[db.int(ST_DEPOSITED), db.int(t + 600), db.blob(p.id.as_slice()), db.blob(dref.as_slice())])
+            }
         }
         Ok(())
     }
@@ -294,7 +300,10 @@ impl Node {
         let mut m = MapB.new()
         m.put(0, Cbor.Array(ids))
         m.u(1, kind)
-        let _ = self.send_payload(c, msg.T_RECEIPT, m.build(), 0, true)
+        match self.send_payload(c, msg.T_RECEIPT, m.build(), 0, true) {
+            Ok(_) => {}
+            Err(e) => self.debug(format("receipt to {} failed: {}", c.label(), e)),
+        }
     }
 
     pub fn send_typing(&mut self, c: &Contact, on: bool) {
@@ -411,19 +420,34 @@ impl Node {
         }
         let p = match plain { Some(p) => p, None => return }
         let payload = match Payload.decode(p.as_slice()) { Some(x) => x, None => return }
+        let pid = payload.id.clone()
+        // 招待の受け入れ（相手がまだ連絡先でない）：先に連絡先を登録してからセッションを保存する（外部キー）
+        if contact.is_none() {
+            if payload.ty != msg.T_HANDSHAKE || !self.handshake_register(&peer_id, from_dev, &payload, conn, new_secret) { return }
+            let _ = self.store.db.begin()
+            match &state { Some((r, i)) => self.save_session(dref.as_slice(), &peer_id, from_dev, r, i), None => {} }
+            match used_opk { Some(o) => { let _ = self.me.take_opk(&self.store, o) }, None => {} }
+            let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(pid.as_slice()), db.blob(&peer_id), db.int(now() as i64)])
+            let _ = self.store.db.commit()
+            self.handshake_finish(&peer_id, pid.as_slice(), conn)
+            return
+        }
         // セッション状態の更新と受信の記録をまとめて確定する（基本設計書 14.3）
         let _ = self.store.db.begin()
         match &state { Some((r, i)) => self.save_session(dref.as_slice(), &peer_id, from_dev, r, i), None => {} }
         match used_opk { Some(o) => { let _ = self.me.take_opk(&self.store, o) }, None => {} }
-        match &new_secret { Some(s) => if contact.is_some() { Contact.set_field(&self.store, &peer_id, "shared_secret", db.blob(s)) }, None => {} }
-        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(payload.id.as_slice()), db.blob(&peer_id), db.int(now() as i64)])
+        // 共有秘密 S は常に最新の X3DH のものを使う（待ち合わせキー・郵便受け ID の導出元）
+        match &new_secret { Some(s) => Contact.set_field(&self.store, &peer_id, "shared_secret", db.blob(s)), None => {} }
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(pid.as_slice()), db.blob(&peer_id), db.int(now() as i64)])
         let _ = self.store.db.commit()
         self.dispatch(&peer_id, from_dev, payload, conn, new_secret)
     }
 
     fn dispatch(&mut self, peer_id: &Key, from_dev: &Key, p: Payload, conn: u64, new_secret: Option[Key]) {
         if p.ty == msg.T_HANDSHAKE {
-            self.on_handshake(peer_id, from_dev, &p, conn, new_secret)
+            // 既に連絡先なら到達確認だけ返す（再送）
+            match Contact.get(&self.store, peer_id) { Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0), None => {} }
+            let _ = new_secret
             return
         }
         let c = match Contact.get(&self.store, peer_id) { Some(c) => c, None => return }
@@ -639,36 +663,36 @@ impl Node {
         }
     }
 
-    /// 招待者の側：受け入れ側の初回メッセージで連絡先に登録する（5.2 の 4）
-    fn on_handshake(&mut self, peer_id: &Key, from_dev: &Key, p: &Payload, conn: u64, secret: Option[Key]) {
-        let pass = match self.purposes.get(&conn) { Some(Purpose.InviteIn { passphrase }) => passphrase.clone(), _ => {
-            // 既に連絡先なら到達確認だけ返す（再送）
-            match Contact.get(&self.store, peer_id) { Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0), None => {} }
-            return
-        } }
-        let secret = match secret { Some(s) => s, None => return }
-        if !self.invite_valid(pass.as_slice()) { return }
+    /// 招待者の側：受け入れ側の初回メッセージで連絡先に登録する（5.2 の 4）。登録できたら true
+    fn handshake_register(&mut self, peer_id: &Key, from_dev: &Key, p: &Payload, conn: u64, secret: Option[Key]) -> bool {
+        let pass = match self.purposes.get(&conn) { Some(Purpose.InviteIn { passphrase }) => passphrase.clone(), _ => return false }
+        let secret = match secret { Some(s) => s, None => return false }
+        if !self.invite_valid(pass.as_slice()) { return false }
         // 1日に受け付ける招待の上限（要件 7.3、既定 20 件）
         let day = now() as i64 - 86400
         let used = match self.store.db.one("SELECT count(*) FROM invites WHERE used_at > ?", &[db.int(day)]) { Ok(Some(r)) => r[0].int(), _ => 0 }
-        if used as u64 >= self.store.setting_u64("invites.daily_limit") { self.say(String.from("[warn] 本日の招待の受け付け上限に達しました (daily invite limit)")); return }
-        let dl = match msg.DeviceList.from_cbor(match p.data.get(0) { Some(x) => x, None => return }) { Some(d) => d, None => return }
-        if dl.id_key != *peer_id || !dl.contains(from_dev) { return }
+        if used as u64 >= self.store.setting_u64("invites.daily_limit") { self.say(String.from("[warn] 本日の招待の受け付け上限に達しました (daily invite limit)")); return false }
+        let dl = match p.data.get(0) { Some(x) => match msg.DeviceList.from_cbor(x) { Some(d) => d, None => return false }, None => return false }
+        if dl.id_key != *peer_id || !dl.contains(from_dev) { return false }
         let bundle = p.data.bytes(1)
         let (addrs, name) = match &bundle {
-            Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) { Some((bb, a, n)) => if bb.device_list.id_key == *peer_id { (a, n) } else { return }, None => return },
+            Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) { Some((bb, a, n)) => if bb.device_list.id_key == *peer_id { (a, n) } else { return false }, None => return false },
             None => (Vec.new(), p.data.text(2).unwrap_or(String.new())),
         }
         let _ = self.store.db.run_sql("UPDATE invites SET used_at = ? WHERE passphrase = ?", &[db.int(now() as i64), db.blob(pass.as_slice())])
         let stored = match &bundle { Some(b) => msg.PrekeyBundle.strip_opk(b.as_slice()), None => None }
-        if Contact.insert(&self.store, peer_id, name.as_str(), &dl, &secret, fumi.app.contacts.KIND_CONTACT, stored, addrs.as_slice()).is_err() { return }
+        if Contact.insert(&self.store, peer_id, name.as_str(), &dl, &secret, fumi.app.contacts.KIND_CONTACT, stored, addrs.as_slice()).is_err() { return false }
         Contact.set_field(&self.store, peer_id, "kind", db.int(fumi.app.contacts.KIND_CONTACT))
         let _ = self.purposes.insert(conn, Purpose.Normal)
+        true
+    }
+
+    /// セッションを保存した後：到達確認と、連絡先と接続したときの処理
+    fn handshake_finish(&mut self, peer_id: &Key, msg_id: &[]u8, conn: u64) {
         let c = match Contact.get(&self.store, peer_id) { Some(c) => c, None => return }
-        let dref = c.device_ref()
-        let _ = self.direct.insert(dref, conn)
+        let _ = self.direct.insert(c.device_ref(), conn)
         self.say(format("[contact] {} を連絡先に追加しました。安全番号を照合してください (added; verify the safety number)", c.label()))
-        self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(Vec.from_slice(msg_id))]), 0)
         self.after_contact_up(&c, conn)
     }
 

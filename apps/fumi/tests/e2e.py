@@ -161,13 +161,20 @@ def scenario_relay_and_mailbox(base):
         c.ask("/status", r"\[relay\] (alice|bob): \d+ bytes")
         # bob がオフラインの間に送ると carol が預かる
         b.stop()
-        a.wait(r"\[conn\] bob offline|relay", 20)
+        a.wait(r"\[conn\] bob offline \(relay closed\)", 20)
         time.sleep(1)
         a.send("/msg bob 預かってください")
         a.wait(r"\[status\] \w+ 預かり中 deposited", 60)
+        # 送信者もオフラインにしてから受信者が起動する：carol の預かりから受け取る
+        a.stop()
         b.start()
         b.wait(r"\[msg\] alice: 預かってください", 60)
+        # 到達確認も預かり配送で送信者へ届く
+        time.sleep(2)
+        b.stop()
+        a.start()
         a.wait(r"\[status\] \w+ 到達 delivered", 60)
+        c.ask("/status", r"\[status\]")
     finally:
         for p in (a, b, c): p.stop()
 

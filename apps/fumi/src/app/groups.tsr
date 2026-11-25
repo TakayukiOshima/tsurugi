@@ -135,9 +135,9 @@ impl Node {
         let st2 = st.apply(&o).map_err(rej)?
         ops.push(o)
         self.store_ops(gid, ops.as_slice())
-        // 退出・削除の記録は、外れたメンバーにも届ける（自分が外れたことを知らせる）
-        let mut notify = st.clone()
-        notify.members = st.members.clone()
+        // 変更前後のメンバー全員に届ける（追加されたメンバーにも、外れたメンバーにも知らせる）
+        let mut notify = st2.clone()
+        for m in st.members.iter() { if !notify.members.contains(m) { notify.members.push(*m) } }
         self.publish_ops(gid, &notify)
         match &op {
             Op.Remove { .. } => self.rotate_sender_key(gid, &st2),

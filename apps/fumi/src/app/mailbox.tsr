@@ -36,6 +36,7 @@ impl Node {
     pub fn try_deposit(&mut self, peer: &Key, dref: &Vec[u8], msg_id: &[]u8, env: &[]u8) -> bool {
         let c = match Contact.get(&self.store, peer) { Some(c) => c, None => return false }
         let mbox = derive.mailbox_id(&c.secret, now(), peer)
+        self.debug(format("deposit for {} secret={} mbox={}", c.label(), fumi.base.enc.hex(&c.secret[0..4]), fumi.base.enc.hex(&mbox[0..4])))
         let mut sent = 0usize
         for h in c.holders.iter() {
             if sent >= MAX_DEPOSIT_TARGETS { break }
@@ -56,10 +57,12 @@ impl Node {
 
     /// 受信者の側：接続できた連絡先に、自分宛ての直近 7 日分の郵便受け ID を問い合わせる（8.4）
     pub fn mailbox_fetch(&mut self, conn: u64) {
+        self.debug(format("mailbox fetch on {}", conn))
         let mut ids = Vec.new()
         let t = now()
         for c in Contact.all(&self.store).iter() {
             if c.blocked { continue }
+            self.debug(format("fetch for {} secret={} today={}", c.label(), fumi.base.enc.hex(&c.secret[0..4]), fumi.base.enc.hex(&derive.mailbox_id(&c.secret, t, &self.me.id.public)[0..4])))
             let mut d = 0u64
             while d < FETCH_DAYS {
                 if ids.len() >= MAX_FETCH_IDS { break }
@@ -99,6 +102,7 @@ impl Node {
             let cap = self.store.setting_u64("mailbox.capacity_mb") * 1048576
             if used + data.len() as u64 > cap { return }
             let hash = crypto.blake2b(32, data.as_slice(), b"")
+            self.debug(format("deposit from {} id={}", pc.label(), fumi.base.enc.hex(&id.as_slice()[0..4])))
             let _ = self.store.db.run_sql("INSERT OR IGNORE INTO mailbox(mailbox_id, data_hash, data, depositor, deposited_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
                 &[db.blob(id.as_slice()), db.blob(hash.as_slice()), db.blob(data.as_slice()), db.blob(&peer), db.int(now() as i64), db.int(exp as i64)])
             let mut m = MapB.new()
@@ -134,12 +138,15 @@ impl Node {
                     out.push(e.build())
                 }
             }
+            let total_rows = match self.store.db.one("SELECT count(*) FROM mailbox", &[]) { Ok(Some(r)) => r[0].int(), _ => -1 }
+            self.debug(format("fetch from {}: {} ids, {} found, {} stored", pc.label(), ids.len(), out.len(), total_rows))
             if out.is_empty() { return }
             let mut m = MapB.new()
             m.put(0, Cbor.Array(out))
             let _ = self.net.send_frame(conn, msg.F_FETCH_RESULT, m.build())
         } else if ty == msg.F_FETCH_RESULT {
             let items = match body.array(0) { Some(a) => a.clone(), None => return }
+            self.debug(format("fetch result from {}: {} items", pc.label(), items.len()))
             let mut acks = Vec.new()
             for it in items.iter() {
                 let (id, data) = match (it.fixed(0, 32), it.bytes(1)) { (Some(a), Some(b)) => (a, b), _ => continue }
@@ -168,6 +175,7 @@ impl Node {
 
     /// 預かりを引き受ける連絡先に打診する（候補は最大 5 人）
     pub fn maybe_ask_holder(&mut self, c: &Contact) {
+        self.debug(format("maybe ask {} holder_ok={} feat={}", c.label(), c.holder_ok, c.has(msg.FEAT_MAILBOX)))
         if !self.store.setting_on("mailbox.announce") || c.holder_ok || !c.has(msg.FEAT_MAILBOX) { return }
         if self.my_holders().len() >= MAX_HOLDERS { return }
         let mut m = MapB.new()
@@ -177,6 +185,7 @@ impl Node {
 
     pub fn on_holders_msg(&mut self, c: &Contact, p: &Payload) {
         let op = p.data.uint(0).unwrap_or(99)
+        self.debug(format("holders msg from {} op={}", c.label(), op))
         if op == H_ASK {
             let mut m = MapB.new()
             m.u(0, if self.store.setting_on("mailbox.hold") && !c.blocked { H_ACCEPT } else { H_DECLINE })
@@ -202,16 +211,20 @@ impl Node {
 
     /// 決まった候補の ID 鍵一覧を全連絡先に送る（7 日ごと、または候補の変更時）
     pub fn announce_holders(&mut self) {
-        if !self.store.setting_on("mailbox.announce") { return }
+        for c in Contact.all(&self.store).iter() { self.announce_holders_to(c) }
+    }
+
+    /// 1人の連絡先に預け先候補を知らせる（接続したときにも送り、後から連絡先になった相手にも伝わるようにする）
+    pub fn announce_holders_to(&mut self, c: &Contact) {
+        if !self.store.setting_on("mailbox.announce") || c.blocked || c.kind != fumi.app.contacts.KIND_CONTACT { return }
         let hs = self.my_holders()
-        for c in Contact.all(&self.store).iter() {
-            if c.blocked || c.kind != fumi.app.contacts.KIND_CONTACT { continue }
-            let mut a = Vec.new()
-            for h in hs.iter() { if *h != c.id_key { a.push(Cbor.Bytes(Vec.from_slice(h))) } }
-            let mut m = MapB.new()
-            m.u(0, H_ANNOUNCE)
-            m.put(1, Cbor.Array(a))
-            let _ = self.send_payload(c, msg.T_MAILBOX_HOLDERS, m.build(), 0, true)
-        }
+        self.debug(format("announce {} holders to {}", hs.len(), c.label()))
+        if hs.is_empty() { return }
+        let mut a = Vec.new()
+        for h in hs.iter() { if *h != c.id_key { a.push(Cbor.Bytes(Vec.from_slice(h))) } }
+        let mut m = MapB.new()
+        m.u(0, H_ANNOUNCE)
+        m.put(1, Cbor.Array(a))
+        let _ = self.send_payload(c, msg.T_MAILBOX_HOLDERS, m.build(), 0, true)
     }
 }

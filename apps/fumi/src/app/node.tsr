@@ -311,9 +311,10 @@ impl Node {
             let _ = self.store.db.run_sql("INSERT INTO peers(addr, last_ok_at) VALUES (?, ?) ON CONFLICT(addr) DO UPDATE SET last_ok_at = excluded.last_ok_at", &[db.text(addr.as_str()), db.int(now() as i64)])
             self.dht_add_seed(addr.as_str())
         }
-        match &contact {
+        // アドレス・対応機能を更新した後の連絡先で処理する
+        match Contact.get(&self.store, &peer_id) {
             Some(c) => {
-                if c.kind == fumi.app.contacts.KIND_CONTACT { self.after_contact_up(c, conn) } else { self.flush_outbox_for(&dref) }
+                if c.kind == fumi.app.contacts.KIND_CONTACT { self.after_contact_up(&c, conn) } else { self.flush_outbox_for(&dref) }
             }
             None => {}
         }
@@ -324,6 +325,7 @@ impl Node {
         self.flush_outbox_for(&c.device_ref())
         self.mailbox_fetch(conn)
         self.maybe_ask_holder(c)
+        self.announce_holders_to(c)
         self.group_sync_with(c, conn)
     }
 

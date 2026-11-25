@@ -173,9 +173,14 @@ impl Node {
         } else if ty == msg.F_RELAY_REJECT {
             let rid = body.uint(0).unwrap_or(0)
             let target = body.bytes(2).unwrap_or(Vec.new())
+            let mut gone = false
             match self.routes.get(&target) {
-                Some(r) => if r.1 == rid && r.0 == conn { let _ = self.routes.remove(&target) },
+                Some(r) => if r.1 == rid && r.0 == conn { gone = true },
                 None => {}
+            }
+            if gone {
+                let _ = self.routes.remove(&target)
+                match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => self.say(format("[conn] {} offline (relay closed)", c.label())), None => {} }
             }
             // 中継ピアとして：片方が拒否したらもう片方へ伝える
             match self.relays.remove(&rid) {
@@ -271,7 +276,10 @@ impl Node {
         }
         let mut dead = Vec.new()
         for e in self.routes.entries().iter() { if (e.1).0 == conn { dead.push((*e.0).clone()) } }
-        for d in dead.iter() { let _ = self.routes.remove(d) }
+        for d in dead.iter() {
+            let _ = self.routes.remove(d)
+            match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => self.say(format("[conn] {} offline (relay closed)", c.label())), None => {} }
+        }
     }
 
     /// 制御フレームの振り分け
