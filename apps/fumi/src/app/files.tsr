@@ -262,8 +262,11 @@ impl Node {
         fo.t(3, mime)
         fo.b(4, &root)
         fo.b(5, &key)
-        // 縮小画像は送信側が作る（基本設計書 10.4）。フェーズB は画像の縮小を行わず送らない
-        fo.put(6, Cbor.Null)
+        // 縮小画像は送信側が作る（基本設計書 10.4：64KB 以内の JPEG）
+        let thumb = if mime.starts_with("image/") && size <= 52428800 {
+            match f.read_at(0, size as usize) { Ok(all) => fumi.base.image.thumbnail(all.as_slice()), Err(_) => None }
+        } else { None }
+        match &thumb { Some(t) => fo.b(6, t.as_slice()), None => fo.put(6, Cbor.Null) }
         let p = Payload { id: fid.clone(), seq: seq, sent_at: p0.sent_at, ty: msg.T_FILE_OFFER, data: fo.build() }
         let mut lb = Vec.new()
         for l in leaves.iter() { lb.extend_from_slice(l) }
@@ -288,6 +291,8 @@ impl Node {
             _ => return,
         }
         if size > MAX_SIZE || name.chars().count() > 255 || fid != p.id || mime.len() > 100 { return }
+        // 縮小画像は受信側で解析せず、大きさだけ確かめて保存する（画面がそのまま表示する）
+        let thumb = match d.get(6) { Some(Cbor.Bytes(b)) => if b.len() <= fumi.base.image.MAX_THUMB { Some(b.clone()) } else { None }, _ => None }
         let safe = sanitize_name(name.as_str())
         let conv = self.ensure_conv(&c.id_key)
         let n = chunk_count(size)
@@ -297,10 +302,12 @@ impl Node {
               db.blob(bm.as_slice()), db.int(F_OFFERED), db.int(now() as i64)])
         let ins = match ins { Ok(n) => n, Err(e) => { self.debug(format("file offer insert failed: {}", e)); 0 } }
         if ins == 0 { return }
+        match &thumb { Some(t) => { let _ = self.store.db.run_sql("UPDATE files SET thumb = ? WHERE file_id = ?", &[db.blob(t.as_slice()), db.blob(fid.as_slice())]) }, None => {} }
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_FILE_OFFER as i64),
               db.text(format("[file] {} ({})", safe, fmt_size(size)).as_str()), db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)])
-        self.say(format("[file] {}: {} ({}) #{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4])))
+        let th = match &thumb { Some(t) => format(" thumbnail={}B", t.len()), None => String.new() }
+        self.say(format("[file] {}: {} ({}) #{}{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4]), th))
         if is_executable(safe.as_str()) { self.say(format("[warn] {} は実行形式です。開く前に送り主を確認してください (executable file)", safe)) }
         // 50MB 以上は承認を待つ（F-F-03）
         if size >= ASK_SIZE {

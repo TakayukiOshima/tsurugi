@@ -50,6 +50,16 @@ impl Node {
         Some((Ratchet.decode(r[0].blob().as_slice())?, r[1].opt_blob()))
     }
 
+    fn load_prev_session(&self, dref: &[]u8) -> Option[Ratchet] {
+        let r = self.store.db.one("SELECT prev_state FROM sessions WHERE device_ref = ?", &[db.blob(dref)]).ok()??
+        Ratchet.decode(r[0].opt_blob()?.as_slice())
+    }
+
+    /// 現在のセッションを「1つ前」へ移す（新しいセッションに置き換える前、または前のセッションに戻す前）
+    fn rotate_prev(&self, dref: &[]u8) {
+        let _ = self.store.db.run_sql("UPDATE sessions SET prev_state = ratchet_state WHERE device_ref = ?", &[db.blob(dref)])
+    }
+
     fn save_session(&self, dref: &[]u8, peer: &Key, device: &Key, r: &Ratchet, initial: &Option[Vec[u8]]) {
         let _ = self.store.db.run_sql("INSERT INTO sessions(device_ref, id_key, device_key, ratchet_state, initial, updated_at) VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_ref) DO UPDATE SET ratchet_state = excluded.ratchet_state, initial = excluded.initial, updated_at = excluded.updated_at, id_key = excluded.id_key, device_key = excluded.device_key",
@@ -87,6 +97,13 @@ impl Node {
         let (mut rat, initial) = match self.load_session(dref.as_slice()) {
             Some(x) => x,
             None => {
+                if c.bundle.is_none() {
+                    // 相手の鍵一式が届くまで保留し、接続して受け取る（Hello に載る）
+                    let _ = self.store.db.run_sql("INSERT OR REPLACE INTO deferred(msg_id, peer, payload, control, created_at) VALUES (?, ?, ?, ?, ?)",
+                        &[db.blob(p.id.as_slice()), db.blob(&c.id_key), db.blob(p.encode().as_slice()), db.int(if control { 1 } else { 0 }), db.int(now() as i64)])
+                    self.dial(c)
+                    return Ok(())
+                }
                 let (r, i, _) = self.new_session(c)?
                 (r, i)
             }
@@ -125,6 +142,18 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// 鍵一式が届くのを待っていた送信を処理する
+    pub fn send_deferred(&mut self, c: &Contact) {
+        let rows = match self.store.db.query("SELECT msg_id, payload, control FROM deferred WHERE peer = ? ORDER BY created_at", &[db.blob(&c.id_key)]) { Ok(r) => r, Err(_) => return }
+        if rows.is_empty() { return }
+        let fresh = match Contact.get(&self.store, &c.id_key) { Some(x) => x, None => return }
+        if fresh.bundle.is_none() && self.load_session(fresh.device_ref().as_slice()).is_none() { return }
+        for r in rows.iter() {
+            let _ = self.store.db.run_sql("DELETE FROM deferred WHERE msg_id = ?", &[db.blob(r[0].blob().as_slice())])
+            match Payload.decode(r[1].blob().as_slice()) { Some(p) => { let _ = self.send_built(&fresh, &p, r[2].int() != 0) }, None => {} }
+        }
     }
 
     /// 接続（直接・中継）があれば送る
@@ -381,6 +410,8 @@ impl Node {
         let mut new_secret: Option[Key] = None
         let mut used_opk: Option[u64] = None
         let mut state: Option[(Ratchet, Option[Vec[u8]])] = None
+        let mut swap_prev = false
+        let mut replaced_current = false
         match self.load_session(dref.as_slice()) {
             Some((mut r, init)) => {
                 match r.decrypt(&h, ct.as_slice(), ad.as_slice()) {
@@ -389,6 +420,16 @@ impl Node {
                 }
             }
             None => {}
+        }
+        // 双方が同時に X3DH を始めた場合に備え、1つ前のセッションでも試す。相手が使っている方を現在のセッションにする
+        if plain.is_none() {
+            match self.load_prev_session(dref.as_slice()) {
+                Some(mut r) => match r.decrypt(&h, ct.as_slice(), ad.as_slice()) {
+                    Some(p) => { plain = Some(p); state = Some((r, None)); swap_prev = true }
+                    None => {}
+                },
+                None => {}
+            }
         }
         // X3DH の初回メッセージ（相手が送り始めた）
         if plain.is_none() {
@@ -411,6 +452,7 @@ impl Node {
                             state = Some((r, None))
                             new_secret = Some(shared)
                             used_opk = opk_id
+                            replaced_current = true
                         }
                         None => {}
                     }
@@ -434,6 +476,7 @@ impl Node {
         }
         // セッション状態の更新と受信の記録をまとめて確定する（基本設計書 14.3）
         let _ = self.store.db.begin()
+        if swap_prev || replaced_current { self.rotate_prev(dref.as_slice()) }
         match &state { Some((r, i)) => self.save_session(dref.as_slice(), &peer_id, from_dev, r, i), None => {} }
         match used_opk { Some(o) => { let _ = self.me.take_opk(&self.store, o) }, None => {} }
         // 共有秘密 S は常に最新の X3DH のものを使う（待ち合わせキー・郵便受け ID の導出元）
@@ -502,6 +545,9 @@ impl Node {
                 None => {}
             }
         } else if t == msg.T_MAILBOX_HOLDERS { self.on_holders_msg(&c, &p) }
+        else if t == msg.T_RESEND_REQUEST { self.on_resend_request(&c, &p) }
+        else if t == msg.T_BACKUP_DEPOSIT { self.on_backup_deposit(&c, &p) }
+        else if t == msg.T_ID_CHANGE { self.on_id_change_msg(&c, &p) }
         else if t == msg.T_FILE_OFFER { self.on_file_offer(&c, &p) }
         else if t == msg.T_GROUP_OP { self.on_group_op_msg(&c, &p) }
         else if t == msg.T_SENDER_KEY { self.on_sender_key_msg(&c, &p) }
@@ -631,6 +677,7 @@ impl Node {
         let _ = self.send_payload(&c, msg.T_HANDSHAKE, hs.build(), 0, false)?
         let _ = self.store.db.run_sql("INSERT OR REPLACE INTO pending_invites(code, expires_at, next_try_at) VALUES (?, ?, ?)", &[db.text(code), db.int(inv.expires_at as i64), db.int(now() as i64 + 600)])
         self.connect_invite(&inv, code)
+        self.mark_backup_dirty()
         Ok(c)
     }
 
@@ -686,6 +733,7 @@ impl Node {
         if Contact.insert(&self.store, peer_id, name.as_str(), &dl, &secret, fumi.app.contacts.KIND_CONTACT, stored, addrs.as_slice()).is_err() { return false }
         Contact.set_field(&self.store, peer_id, "kind", db.int(fumi.app.contacts.KIND_CONTACT))
         let _ = self.purposes.insert(conn, Purpose.Normal)
+        self.mark_backup_dirty()
         true
     }
 

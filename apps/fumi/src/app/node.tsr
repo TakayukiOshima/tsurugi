@@ -21,6 +21,8 @@ pub enum Purpose {
     InviteOut { inviter: Key, code: String }
     /// 招待の合言葉を提示して接続してきた相手
     InviteIn { passphrase: Vec[u8] }
+    /// 復元：連絡先一覧のバックアップを預けた相手へ接続した（基本設計書 4.2）
+    Restore
 }
 
 /// 接続の試み（詳細設計書 7.4：直接 2 秒 → 穴あけ 5 秒 → 中継 5 秒）
@@ -70,6 +72,7 @@ pub struct Node {
     pub deposits: HashMap[Vec[u8], (Vec[u8], Vec[u8])]
     pub started: bool
     pub debug_on: bool
+    pub last_restore: u64
     pub uploads: HashMap[u64, fumi.app.files.Upload]
     pub downloads: HashMap[u64, fumi.app.files.Download]
 }
@@ -82,7 +85,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), uploads: HashMap.new(), downloads: HashMap.new() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), last_restore: 0, uploads: HashMap.new(), downloads: HashMap.new() }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         Ok(n)
@@ -128,11 +131,18 @@ impl Node {
         self.store.setting_on("relay.contacts") && fumi.app.platform.on_ac_power() && !fumi.app.platform.metered_network()
     }
 
+    /// Hello に載せる鍵一式（使い捨て事前鍵は含めない）
+    fn hello_bundle(&self) -> Option[Vec[u8]] {
+        let spk = self.me.current_spk(&self.store).ok()?
+        let b = msg.PrekeyBundle { device_list: self.me.device_list.clone(), device_key: self.me.device.public, spk: spk, opk: None }
+        Some(b.encode_with_addrs(self.my_addrs().as_slice(), self.me.name.as_str()))
+    }
+
     pub fn hello(&self, conn: u64, passphrase: Option[Vec[u8]]) -> Hello {
         let binding = msg.CertBinding.make(&self.me.device, self.net.my_spki, self.me.device_list.clone())
         let observed = match self.net.conns.get(&conn) { Some(c) => if c.outbound { None } else { Some(c.remote.clone()) }, None => None }
         Hello { binding: binding, version: msg.PROTOCOL_VERSION, features: self.features(), passphrase: passphrase, observed: observed,
-            listen_port: self.net.port as u64, addrs: self.my_addrs() }
+            listen_port: self.net.port as u64, addrs: self.my_addrs(), id_proof: self.current_id_proof(), bundle: self.hello_bundle() }
     }
 
     // ------------------------------------------------------------ イベントループ
@@ -229,7 +239,24 @@ impl Node {
                 let _ = code
                 ok = *inviter == peer_id
             }
+            // 復元中は連絡先がないため、バックアップを預けた相手（DHT で見つけた）を受け入れる
+            Purpose.Restore => ok = true,
             _ => {}
+        }
+        // 復元の途中は、連絡先を名乗る相手からの接続も受け入れてバックアップを問い合わせる（連絡先でない相手のメッセージは捨てる）
+        if !ok && contact.is_none() && hello.passphrase.is_none() && self.store.setting("restore.pending").as_str() == "1" { ok = true }
+        // ID を作り直した連絡先（旧 ID 鍵の署名付きの証明、F-K-04）
+        if !ok && contact.is_none() {
+            match &hello.id_proof {
+                Some(p) => match Contact.get(&self.store, &p.old_id) {
+                    Some(old) => if !old.blocked {
+                        self.apply_id_change(&old, &hello.binding.device_list, None)
+                        ok = true
+                    },
+                    None => {}
+                },
+                None => {}
+            }
         }
         if !ok && !outbound {
             match &hello.passphrase {
@@ -293,6 +320,7 @@ impl Node {
         }
         let _ = self.direct.insert(dref.clone(), conn)
         let _ = self.dials.remove(&dref)
+        if self.store.setting("restore.pending").as_str() == "1" { self.restore_fetch(conn) }
         // 中継経由だった相手は直接経路へ切り替える（8.3）
         let had_route = self.routes.remove(&dref).is_some()
         let contact = Contact.get(&self.store, &peer_id)
@@ -317,6 +345,17 @@ impl Node {
             let _ = self.store.db.run_sql("INSERT INTO peers(addr, last_ok_at) VALUES (?, ?) ON CONFLICT(addr) DO UPDATE SET last_ok_at = excluded.last_ok_at", &[db.text(addr.as_str()), db.int(now() as i64)])
             self.dht_add_seed(addr.as_str())
         }
+        // 相手の現在の鍵一式（デバイスが変わった・鍵一式を持っていない場合に更新する）
+        match (&contact, &hello.bundle) {
+            (Some(c), Some(b)) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) {
+                Some((bb, _, _)) => {
+                    let stale = match &c.bundle { Some(cb) => match msg.PrekeyBundle.decode_with_addrs(cb.as_slice()) { Some((ob, _, _)) => ob.device_key != bb.device_key || ob.spk.id < bb.spk.id, None => true }, None => true }
+                    if bb.device_list.id_key == c.id_key && bb.device_key == hello.binding.device_key && stale { Contact.set_field(&self.store, &c.id_key, "bundle", db.blob(b.as_slice())) }
+                }
+                None => {}
+            },
+            _ => {}
+        }
         // アドレス・対応機能を更新した後の連絡先で処理する
         match Contact.get(&self.store, &peer_id) {
             Some(c) => {
@@ -328,6 +367,7 @@ impl Node {
 
     /// 連絡先と接続したとき：未送信の再送、預かりの回収、預け先候補の打診、グループの補い合い
     pub fn after_contact_up(&mut self, c: &Contact, conn: u64) {
+        self.send_deferred(c)
         self.flush_outbox_for(&c.device_ref())
         self.mailbox_fetch(conn)
         self.maybe_ask_holder(c)
@@ -356,6 +396,15 @@ impl Node {
 
     pub fn on_device_list_changed(&mut self, c: &Contact, dl: &msg.DeviceList) {
         Contact.set_field(&self.store, &c.id_key, "device_list", db.blob(dl.encode().as_slice()))
+        // 旧デバイスとのセッションと鍵一式は使えない（新しいデバイスの事前鍵が届くか、相手から X3DH が始まるのを待つ）
+        let _ = self.store.db.run_sql("DELETE FROM sessions WHERE device_ref = ?", &[db.blob(c.device_ref().as_slice())])
+        match &c.bundle {
+            Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) {
+                Some((bb, _, _)) => if !dl.contains(&bb.device_key) { Contact.set_field(&self.store, &c.id_key, "bundle", db.Val.Null) },
+                None => {}
+            },
+            None => {}
+        }
         Contact.set_field(&self.store, &c.id_key, "verified", db.int(0))
         self.say(format("[warn] {} の鍵が変わりました。安全番号を再確認してください (key changed)", c.label()))
     }
@@ -418,12 +467,14 @@ impl Node {
             }
         }
         self.net.tick()
+        if t0_restore(self) { self.restore_tick() }
         self.advance_dials()
         self.process_outbox()
         self.dht_tick()
         let t = now()
         if t - self.last_minute >= 60 {
             self.last_minute = t
+            self.backup_if_dirty()
             self.retry_pending_invites()
             self.expire_disappearing()
         }
@@ -460,6 +511,17 @@ impl Node {
 
     fn daily(&mut self) {
         self.rendezvous_publish()
+        self.publish_held_backups()
+        self.mark_backup_dirty()
         self.announce_holders()
     }
+}
+
+/// 復元中は 10 秒ごとに預け先を探す
+fn t0_restore(n: &mut Node) -> bool {
+    if n.store.setting("restore.pending").as_str() != "1" { return false }
+    let t = now()
+    if t < n.last_restore + 10 { return false }
+    n.last_restore = t
+    true
 }

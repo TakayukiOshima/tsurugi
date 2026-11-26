@@ -6,4 +6,4 @@ license = "MIT"
 
 [native]
 # libsodium（暗号）、SQLCipher（暗号化DB）、msquic（QUIC）、OpenSSL libcrypto（QUIC 証明書の生成・解析）
-link = ["sodium", "sqlcipher", ":libmsquic.so.2", "crypto"]
+link = ["sodium", "sqlcipher", ":libmsquic.so.2", "crypto", "png", "turbojpeg"]

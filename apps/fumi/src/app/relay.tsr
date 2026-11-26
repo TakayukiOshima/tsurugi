@@ -295,5 +295,6 @@ impl Node {
             return
         }
         if ty == msg.F_GROUP_SYNC || ty == msg.F_GROUP_SYNC_DATA { self.on_group_sync_frame(conn, ty, &body); return }
+        if ty == msg.F_BACKUP_FETCH || ty == msg.F_BACKUP_DATA { self.on_backup_frame(conn, ty, &body); return }
     }
 }

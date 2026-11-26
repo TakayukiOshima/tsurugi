@@ -96,6 +96,14 @@ impl Identity {
 
     pub fn device_ref(&self) -> Vec[u8] { fumi.proto.msg.device_ref(&self.device.public) }
 
+    /// 新しい ID を作り、DB の identity を置き換える（F-K-04）。事前鍵も作り直す
+    pub fn replace(store: &Store, name: &str) -> Result[Identity, String] {
+        let _ = store.db.run_sql("DELETE FROM identity", &[]).map_err(db_err)?
+        let _ = store.db.run_sql("DELETE FROM one_time_prekeys", &[]).map_err(db_err)?
+        let _ = store.db.run_sql("UPDATE signed_prekeys SET retired_at = ? WHERE retired_at IS NULL", &[db.int(std.time.unix_secs() as i64)]).map_err(db_err)?
+        Identity.create(store, name, None)
+    }
+
     fn new_spk(&self, store: &Store) -> Result[(), String] {
         let next = match store.db.one("SELECT COALESCE(MAX(id), 0) + 1 FROM signed_prekeys", &[]).map_err(db_err)? { Some(r) => r[0].int(), None => 1 }
         let k = DhKey.generate()

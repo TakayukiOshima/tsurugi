@@ -278,7 +278,50 @@ def scenario_files(base):
         a.stop(); b.stop()
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore}
+def scenario_recovery(base):
+    """端末の紛失→復旧フレーズで復元（連絡先一覧は連絡先が預かる）、履歴の暗号化バックアップ、ID の作り直し"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base)
+    for p in (a, b, c): p.init()
+    for p in (a, b, c): p.start()
+    try:
+        befriend(a, b)
+        befriend(a, c)
+        b.send("/msg alice 紛失前のメッセージ")
+        a.wait(r"\[msg\] bob: 紛失前のメッセージ")
+        bk = os.path.join(base, "alice.fumibak")
+        a.ask(f"/backup export {bk} correct-horse-battery", r"\[backup\] export ok")
+        a.ask("/backup contacts", r"\[backup\]")
+        time.sleep(3)
+        phrase = a.phrase
+        a.stop()
+        shutil.rmtree(a.home)
+        # 新しい端末：復旧フレーズと、知っている端末（bob）のアドレスだけで復元する
+        n = Peer("alice", base)
+        out = subprocess.run([BIN, "init", "--name", "alice", "--restore", "--peer", f"127.0.0.1:{b.port}"], env=n.env, input=phrase + "\n", capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stdout + out.stderr
+        n.start()
+        n.wait(r"\[restore\] 連絡先 2 件を復元しました", 90)
+        b.wait(r"alice の鍵が変わりました", 60)
+        n.ask(f"/backup import {bk} correct-horse-battery", r"\[backup\] import ok")
+        n.send("/history bob")
+        n.wait(r"\[history\] #\w+ bob: 紛失前のメッセージ")
+        n.send("/msg bob 復元しました")
+        b.wait(r"\[msg\] alice: 復元しました", 60)
+        b.send("/msg alice おかえり")
+        n.wait(r"\[msg\] bob: おかえり", 60)
+        # ID の作り直し：旧 ID の署名付きで通知され、連絡先は新しい ID でやり取りを続けられる
+        c.send("/newid confirm")
+        c.wait(r"\[me\] 新しい ID")
+        n.wait(r"carol の ID が作り直されました", 60)
+        c.send("/msg alice 新しい ID です")
+        n.wait(r"\[msg\] carol: 新しい ID です", 60)
+    finally:
+        for p in (b, c): p.stop()
+        try: n.stop()
+        except Exception: pass
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery}
 
 def main():
     global BIN

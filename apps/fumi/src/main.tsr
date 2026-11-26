@@ -71,7 +71,13 @@ fn init(home: &str, args: &[]String) -> Result[(), String] {
             None => return Err(String.from("復旧フレーズが正しくありません (invalid recovery phrase)")),
         }
     } else { None }
+    let restoring = entropy.is_some()
     let me = Identity.create(&store, name.as_str(), entropy)?
+    if restoring {
+        // 連絡先一覧は、預けた連絡先から受け取って戻す（基本設計書 4.2）
+        let _ = store.set_setting("restore.pending", "1")
+        match arg_value(args, "--peer") { Some(p) => { let _ = store.set_setting("dht.bootstrap", p.as_str()) }, None => {} }
+    }
     println("[init] {} id={}", me.name, fumi.base.enc.hex(&me.id.public))
     if !has_flag(args, "--restore") {
         let lang = if store.setting("lang").as_str() == "en" { fumi.session.bip39.Lang.En } else { fumi.session.bip39.Lang.Ja }
@@ -144,7 +150,7 @@ fn main() -> Result[(), String] {
     let mut i = 1usize
     while i < a.len() {
         let x = a[i].as_str()
-        if x == "--home" || x == "--name" || x == "--bind" || x == "--port" { i += 2; continue }
+        if x == "--home" || x == "--name" || x == "--bind" || x == "--port" || x == "--peer" { i += 2; continue }
         if !x.starts_with("--") { cmd = String.from(x); break }
         i += 1
     }

@@ -62,6 +62,7 @@ impl Node {
                 self.rendezvous_publish()
             }
             if r.tag == TAG_RDV { self.on_rendezvous_values(&r.target, r.values.as_slice()) }
+            if r.tag == 4 { self.on_restore_values(r.values.as_slice()) }
         }
     }
 
