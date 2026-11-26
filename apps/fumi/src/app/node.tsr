@@ -72,6 +72,8 @@ pub struct Node {
     pub deposits: HashMap[Vec[u8], (Vec[u8], Vec[u8])]
     pub started: bool
     pub debug_on: bool
+    pub lan: fumi.app.lan.Lan
+    pub portmap: fumi.app.portmap.PortMap
     pub last_restore: u64
     pub probed: bool
     pub uploads: HashMap[u64, fumi.app.files.Upload]
@@ -86,9 +88,10 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new() }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
+        n.lan_start()
         Ok(n)
     }
 
@@ -100,6 +103,8 @@ impl Node {
     pub fn my_addrs(&self) -> Vec[String] {
         let mut v = Vec.new()
         let port = self.net.port
+        // ルーターで開放した外部アドレス（F-N-03）を先に載せる
+        match &self.portmap.external { Some(a) => v.push(a.clone()), None => {} }
         if self.bind.as_str() != "0.0.0.0" && self.bind.as_str() != "::" {
             v.push(fumi.net.peer.join_addr(self.bind.as_str(), port))
         } else {
@@ -158,12 +163,16 @@ impl Node {
         if self.debug_on && std.env.var("FUMI_DEBUG_QUIC").is_some() { for l in logs { self.debug(l) } }
         let evs = std.mem.take(&mut self.net.events)
         for e in evs { self.on_net(e) }
+        let mut stdin = false
+        for o in others.iter() {
+            if *o == fumi.app.lan.EPOLL_MDNS || *o == fumi.app.lan.EPOLL_PAIR { self.lan_readable(*o) } else { stdin = true }
+        }
         let t = self.net.now()
         if t - self.last_tick_ms >= 1000 {
             self.last_tick_ms = t
             self.tick()
         }
-        !others.is_empty()
+        stdin
     }
 
     fn on_net(&mut self, e: NetEvent) {
@@ -465,11 +474,16 @@ impl Node {
         if !self.started {
             // 起動時：連絡先へ接続し、預かりの回収と未送信の再送を行う（基本設計書 9.2 の 4）
             self.started = true
+            self.portmap_start()
+            let skip = self.store.setting_on("debug.no_startup_dial")
             for c in Contact.all(&self.store).iter() {
+                if skip { break }
                 if !c.blocked && c.kind == fumi.app.contacts.KIND_CONTACT { self.dial(c) }
             }
         }
         self.net.tick()
+        self.lan_tick()
+        self.portmap_tick()
         if t0_restore(self) { self.restore_tick() }
         self.advance_dials()
         self.process_outbox()

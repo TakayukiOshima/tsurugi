@@ -37,6 +37,8 @@ pub const HELP: &str = "commands:
   /status                     接続状態・DHT・中継量
   /set <key> <value> | /get <key>
   /peer <ip:port>             DHT の初期接続先を追加
+  /portmap                    ルーターのポート開放を今すぐ試す（UPnP-IGD → PCP → NAT-PMP）
+  /nearby on|off | /nearby | /nearby add <名前> | /nearby accept <名前>   同じ LAN の近くの端末から追加
   /phrase                     復旧フレーズを表示
   /newid confirm              ID を作り直す（旧 ID は失効、連絡先へ通知）
   /backup export <path> <pass> | /backup import <path> <pass>   履歴の暗号化バックアップ
@@ -242,6 +244,16 @@ impl Node {
             cur.push_str(a.as_str())
             let _ = self.store.set_setting("dht.bootstrap", cur.as_str())
             self.dht_add_seed(a.as_str())
+        } else if c == "/portmap" {
+            self.portmap_run()
+            match &self.portmap.external { Some(a) => { let m = format("[nat] {} ({})", a, self.portmap.method); self.say(m) }, None => self.say(String.from("[nat] ポートを開放できませんでした (no mapping)")) }
+        } else if c == "/nearby" {
+            let sub = word(l, 1)
+            let s2 = sub.as_str()
+            if s2 == "on" || s2 == "off" { self.nearby_set(s2 == "on"); self.say(format("[nearby] {}", s2)) }
+            else if s2 == "add" { let r = self.nearby_add(rest(l, 2).as_str()); match r { Ok(()) => self.say(String.from("[nearby] 申し出を送りました (request sent)")), Err(e) => self.say(format("[error] {}", e)) } }
+            else if s2 == "accept" { let r = self.nearby_accept(rest(l, 2).as_str()); self.report(r) }
+            else { for x in self.nearby_list() { self.say(x) } }
         } else if c == "/newid" {
             if word(l, 1).as_str() != "confirm" { self.say(String.from("[info] ID を作り直すと旧 ID は失効し、連絡先は安全番号の再確認が必要になります。実行するには /newid confirm")); return }
             match self.recreate_identity() { Ok(id) => self.say(format("[me] 新しい ID: {}", id)), Err(e) => self.say(format("[error] {}", e)) }

@@ -97,6 +97,13 @@ fn init(home: &str, args: &[]String) -> Result[(), String] {
 fn run(home: &str, args: &[]String) -> Result[(), String] {
     let store = open_store(home)?
     let me = match Identity.load(&store)? { Some(m) => m, None => return Err(String.from("not initialized; run `fumi init --name NAME` first")) }
+    // 試験・診断用：FUMI_SETTINGS="key=value;key=value" を起動時に設定へ書き込む
+    match std.env.var("FUMI_SETTINGS") {
+        Some(sv) => for kvs in sv.as_str().split(";") {
+            match kvs.find("=") { Some(i) => { let _ = store.set_setting(kvs.slice(0, i), kvs.slice(i + 1, kvs.len())) }, None => {} }
+        },
+        None => {}
+    }
     let bind = arg_value(args, "--bind").unwrap_or(String.from("0.0.0.0"))
     let port = match arg_value(args, "--port") { Some(p) => p.as_str().parse[u16]().unwrap_or(0), None => 0 }
     let mut node = Node.open(home, bind.as_str(), port, store, me)?

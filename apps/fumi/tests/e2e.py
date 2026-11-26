@@ -25,6 +25,8 @@ class Peer:
         self.env["FUMI_STAY"] = "1"
         self.env["FUMI_ARGON2_MEM"] = "8388608"
         self.env["TSR_BACKTRACE"] = "1"
+        # mDNS はループバックだけで行い、ポート開放は対応する試験以外では行わない
+        self.env["FUMI_SETTINGS"] = "mdns.iface=127.0.0.1;portmap.enabled=off"
         if not ipv6_available():
             self.env["LD_PRELOAD"] = SHIM
         if env_extra:
@@ -322,7 +324,69 @@ def scenario_recovery(base):
         except Exception: pass
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery}
+def scenario_lan(base):
+    """同じ LAN での発見（mDNS、ID は載せない）と、近くの端末一覧からの追加（双方の承認）"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base)
+    for p in (a, b, c): p.init()
+    a.start(); b.start()
+    try:
+        befriend(a, b)
+        b.stop()
+        # bob は新しいポートで起動し、自分からは接続しない。alice は mDNS の告知で bob を見つける
+        b.env["FUMI_SETTINGS"] += ";debug.no_startup_dial=on"
+        b.start()
+        # どちらかが相手の告知を先に受け取り、LAN 内で直接接続する
+        deadline = time.time() + 30
+        found = False
+        while time.time() < deadline and not found:
+            for p, other in ((a, "bob"), (b, "alice")):
+                try:
+                    p.wait(rf"\[lan\] {other} を同じ LAN で見つけました", 0.5); found = True; break
+                except AssertionError:
+                    pass
+        assert found, "no LAN discovery"
+        time.sleep(1)
+        a.ask("/contacts", r"\[contact\] bob \w+.* direct", 10)
+        c.start()
+        c.ask("/nearby on", r"\[nearby\] on")
+        a.wait(r"\[nearby\] carol", 30)
+        a.ask("/nearby add carol", r"申し出を送りました")
+        c.wait(r"\[nearby\] alice .*が連絡先の追加を求めています", 20)
+        c.send("/nearby accept alice")
+        c.wait(r"\[contact\] alice を連絡先に追加しました", 30)
+        a.send("/msg carol 近くから追加しました")
+        c.wait(r"\[msg\] alice: 近くから追加しました", 30)
+    finally:
+        for p in (a, b, c): p.stop()
+
+
+def scenario_portmap(base):
+    """ルーターのポート開放：UPnP-IGD、PCP、NAT-PMP（模擬ゲートウェイ）"""
+    tool = os.path.join(ROOT, "tests", "tools", "fake_gateway.py")
+    a = Peer("alice", base)
+    a.env["FUMI_SETTINGS"] = "mdns.iface=127.0.0.1;nat.gateway=127.0.0.1;portmap.enabled=on"
+    a.init()
+    for mode, method, delta in (("upnp", "UPnP-IGD", 0), ("pcp", "PCP", 1000), ("natpmp", "NAT-PMP", 2000)):
+        gw = subprocess.Popen([sys.executable, tool, "--mode", mode], stdout=subprocess.PIPE, text=True)
+        assert gw.stdout.readline().strip() == "ready"
+        try:
+            if a.proc is None:
+                a.start()
+            else:
+                a.send("/portmap")
+            line = a.wait(rf"\[nat\] .*203\.0\.113\.7:(\d+) \({method}\)", 30)
+            port = int(re.search(r"203\.0\.113\.7:(\d+)", line).group(1))
+            assert port == a.port + delta, (port, a.port)
+            req = gw.stdout.readline()
+            assert str(a.port) in req, req
+            a.send("/me")
+            a.wait(rf"\[me\] .*addrs=203\.0\.113\.7:{port}")
+        finally:
+            gw.kill(); gw.wait()
+    a.stop()
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap}
 
 def main():
     global BIN

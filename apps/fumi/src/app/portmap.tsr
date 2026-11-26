@@ -1,0 +1,237 @@
+//! ルーターのポート開放（要件 F-N-03、詳細設計書 7.1 の 3）。
+//! 起動時に UPnP-IGD、続いて PCP / NAT-PMP を試み、成功すればその外部アドレスを公開アドレスに加える。
+//! 有効期限は 1 時間で、30 分ごとに更新する。
+
+use fumi.base.udp
+use fumi.base.udp.Udp
+use fumi.base.crypto
+use fumi.app.node.{Node, now}
+
+pub const LEASE_SECS: u32 = 3600
+pub const REFRESH_SECS: u64 = 1800
+const PMP_PORT: u16 = 5351
+
+pub struct PortMap {
+    pub external: Option[String]
+    pub method: String
+    pub last: u64
+    pub tried: bool
+}
+
+impl PortMap {
+    pub fn none() -> PortMap { PortMap { external: None, method: String.new(), last: 0, tried: false } }
+}
+
+/// 既定の経路のゲートウェイ（/proc/net/route）。Windows 版は GetBestRoute2 で求める
+pub fn default_gateway() -> Option[String] {
+    let t = std.fs.read_to_string("/proc/net/route").ok()?
+    for line in t.lines() {
+        let mut f = Vec.new()
+        for x in line.split("\t") { if !x.is_empty() { f.push(x) } }
+        if f.len() > 2 && f[1] == "00000000" {
+            let g = fumi.base.enc.unhex(f[2])?
+            if g.len() == 4 { return Some(format("{}.{}.{}.{}", g[3], g[2], g[1], g[0])) }
+        }
+    }
+    None
+}
+
+fn header(resp: &str, name: &str) -> Option[String] {
+    let lname = name.to_lowercase()
+    for line in resp.lines() {
+        let l = line.trim()
+        match l.find(":") {
+            Some(i) => if l.slice(0, i).trim().to_lowercase() == lname { return Some(String.from(l.slice(i + 1, l.len()).trim())) },
+            None => {}
+        }
+    }
+    None
+}
+
+/// "http://host:port/path" を分ける
+fn parse_url(u: &str) -> Option[(String, u16, String)] {
+    if !u.starts_with("http://") { return None }
+    let rest = u.slice(7, u.len())
+    let (hp, path) = match rest.find("/") { Some(i) => (rest.slice(0, i), String.from(rest.slice(i, rest.len()))), None => (rest, String.from("/")) }
+    let (h, p) = match hp.find(":") { Some(i) => (String.from(hp.slice(0, i)), hp.slice(i + 1, hp.len()).parse[u16]().ok()?), None => (String.from(hp), 80u16) }
+    Some((h, p, path))
+}
+
+fn tag(xml: &str, start_at: usize, name: &str) -> Option[(String, usize)] {
+    let open = format("<{}>", name)
+    let close = format("</{}>", name)
+    let s = xml.slice(start_at, xml.len())
+    let i = s.find(open.as_str())?
+    let body = s.slice(i + open.len(), s.len())
+    let j = body.find(close.as_str())?
+    Some((String.from(body.slice(0, j).trim()), start_at + i + open.len() + j))
+}
+
+fn http_body(resp: &[]u8) -> (u32, String) {
+    let t = String.from_utf8_lossy(resp)
+    let code = match t.as_str().split(" ").nth(1) { Some(c) => c.parse[u32]().unwrap_or(0), None => 0 }
+    let body = match t.as_str().find("\r\n\r\n") { Some(i) => String.from(t.as_str().slice(i + 4, t.len())), None => String.new() }
+    (code, body)
+}
+
+fn soap(host: &str, port: u16, path: &str, service: &str, action: &str, args: &str) -> Option[String] {
+    let body = format("<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{} xmlns:u=\"{}\">{}</u:{}></s:Body></s:Envelope>",
+        action, service, args, action)
+    let req = format("POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{}#{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path, host, port, service, action, body.len(), body)
+    let resp = udp.http_request(host, port, req.as_bytes(), 2000)?
+    let (code, b) = http_body(resp.as_slice())
+    if code != 200 { return None }
+    Some(b)
+}
+
+/// UPnP-IGD：SSDP で探し、機器記述から WANIPConnection の制御 URL を得て、ポートを開放する
+pub fn upnp_map(iface: &str, local_ip: &str, port: u16) -> Option[String] {
+    let s = Udp.bind("0.0.0.0", 0, false)?
+    let _ = s.join("239.255.255.250", iface)
+    let search = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    if !s.send_to("239.255.255.250", 1900, search.as_bytes()) { return None }
+    let start = std.time.Instant.now()
+    let mut location: Option[String] = None
+    while start.elapsed_ms() < 1500 && location.is_none() {
+        if !s.wait(200) { continue }
+        match s.recv_from() {
+            Some((d, _, _)) => location = header(String.from_utf8_lossy(d.as_slice()).as_str(), "location"),
+            None => {}
+        }
+    }
+    let (host, hport, path) = parse_url(location?.as_str())?
+    let get = format("GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", path, host, hport)
+    let (code, desc) = http_body(udp.http_request(host.as_str(), hport, get.as_bytes(), 2000)?.as_slice())
+    if code != 200 { return None }
+    // WANIPConnection（v2・v1）か WANPPPConnection のサービスの制御 URL
+    let kinds = ["urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1"]
+    let mut found: Option[(String, String)] = None
+    for k in kinds.iter() {
+        let mut pos = 0usize
+        loop {
+            match tag(desc.as_str(), pos, "serviceType") {
+                Some((st, next)) => {
+                    if st.as_str() == *k {
+                        match tag(desc.as_str(), next, "controlURL") { Some((cu, _)) => { found = Some((String.from(*k), cu)); break }, None => break }
+                    }
+                    pos = next
+                }
+                None => break,
+            }
+        }
+        if found.is_some() { break }
+    }
+    let (service, ctl) = found?
+    let ctl_path = if ctl.starts_with("http://") { parse_url(ctl.as_str())?.2 } else { ctl }
+    let add = format("<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Fumi</NewPortMappingDescription><NewLeaseDuration>{}</NewLeaseDuration>",
+        port, port, local_ip, LEASE_SECS)
+    let _ = soap(host.as_str(), hport, ctl_path.as_str(), service.as_str(), "AddPortMapping", add.as_str())?
+    let r = soap(host.as_str(), hport, ctl_path.as_str(), service.as_str(), "GetExternalIPAddress", "")?
+    let (ip, _) = tag(r.as_str(), 0, "NewExternalIPAddress")?
+    if udp.ipv4(ip.as_str()).is_none() { return None }
+    Some(format("{}:{}", ip, port))
+}
+
+fn be16(b: &[]u8, o: usize) -> u16 { ((b[o] as u16) << 8) | (b[o + 1] as u16) }
+fn be32(b: &[]u8, o: usize) -> u32 { ((b[o] as u32) << 24) | ((b[o + 1] as u32) << 16) | ((b[o + 2] as u32) << 8) | (b[o + 3] as u32) }
+fn push16(v: &mut Vec[u8], x: u16) { v.push((x >> 8) as u8); v.push(x as u8) }
+fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
+
+fn ask(gw: &str, req: &[]u8) -> Option[Vec[u8]] {
+    let s = Udp.bind("0.0.0.0", 0, false)?
+    // 再送は 250ms・500ms・1000ms（RFC 6886 の間隔を短くしたもの）
+    let mut wait = 250
+    while wait <= 1000 {
+        if !s.send_to(gw, PMP_PORT, req) { return None }
+        if s.wait(wait) {
+            match s.recv_from() { Some((d, ip, _)) => if ip.as_str() == gw { return Some(d) }, None => {} }
+        }
+        wait = wait * 2
+    }
+    None
+}
+
+/// PCP（RFC 6887）の MAP。PCP に対応しないゲートウェイは版 0 の応答（NAT-PMP）を返す
+pub fn pcp_map(gw: &str, local_ip: &str, port: u16) -> Option[String] {
+    let lip = udp.ipv4(local_ip)?
+    let mut r = Vec.new()
+    r.push(2u8)
+    r.push(1u8)
+    push16(&mut r, 0)
+    push32(&mut r, LEASE_SECS)
+    // 送信元 IP（IPv4 射影の IPv6）
+    let mut k = 0
+    while k < 10 { r.push(0u8); k += 1 }
+    r.push(255u8); r.push(255u8)
+    r.extend_from_slice(&lip)
+    let nonce = crypto.random_bytes(12)
+    r.extend_from_slice(nonce.as_slice())
+    r.push(17u8)
+    r.push(0u8); r.push(0u8); r.push(0u8)
+    push16(&mut r, port)
+    push16(&mut r, port)
+    k = 0
+    while k < 16 { r.push(0u8); k += 1 }
+    let d = ask(gw, r.as_slice())?
+    if d.len() < 60 || d[0] != 2u8 || d[1] != 129u8 || d[3] != 0u8 { return None }
+    if &d.as_slice()[24..36] != nonce.as_slice() { return None }
+    let ext_port = be16(d.as_slice(), 42)
+    let ip = &d.as_slice()[44..60]
+    Some(format("{}.{}.{}.{}:{}", ip[12], ip[13], ip[14], ip[15], ext_port))
+}
+
+/// NAT-PMP（RFC 6886）：外部アドレスの問合せと UDP のマッピング
+pub fn natpmp_map(gw: &str, port: u16) -> Option[String] {
+    let a = ask(gw, &[0u8, 0u8])?
+    if a.len() < 12 || a[0] != 0u8 || a[1] != 128u8 || be16(a.as_slice(), 2) != 0 { return None }
+    let ip = udp.ipv4_text(&a.as_slice()[8..12])
+    let mut r = Vec.from_slice(&[0u8, 1u8, 0u8, 0u8])
+    push16(&mut r, port)
+    push16(&mut r, port)
+    push32(&mut r, LEASE_SECS)
+    let m = ask(gw, r.as_slice())?
+    if m.len() < 16 || m[1] != 129u8 || be16(m.as_slice(), 2) != 0 { return None }
+    let ext = be16(m.as_slice(), 10)
+    let _ = be32(m.as_slice(), 12)
+    Some(format("{}:{}", ip, ext))
+}
+
+impl Node {
+    pub fn portmap_start(&mut self) { self.portmap_run() }
+
+    pub fn portmap_tick(&mut self) {
+        if now() >= self.portmap.last + REFRESH_SECS && self.portmap.tried { self.portmap_run() }
+    }
+
+    /// ポート開放を試みる（起動時と 30 分ごと、/portmap で今すぐ）
+    pub fn portmap_run(&mut self) {
+        self.portmap.tried = true
+        self.portmap.last = now()
+        if !self.store.setting_on("portmap.enabled") { return }
+        let gw = match std.env.var("FUMI_NAT_GATEWAY") { Some(g) => Some(g), None => { let s = self.store.setting("nat.gateway"); if s.is_empty() { default_gateway() } else { Some(s) } } }
+        let gw = match gw { Some(g) => g, None => return }
+        let local = if self.bind.as_str() != "0.0.0.0" && !self.bind.contains(":") { self.bind.clone() } else {
+            match fumi.base.sys.local_ipv4_addrs().first() { Some(a) => a.clone(), None => return }
+        }
+        let iface = { let s = self.store.setting("mdns.iface"); if s.is_empty() { String.from("0.0.0.0") } else { s } }
+        let port = self.net.port
+        let mut result: Option[(String, &'static str)] = None
+        match upnp_map(iface.as_str(), local.as_str(), port) { Some(a) => result = Some((a, "UPnP-IGD")), None => {} }
+        if result.is_none() { match pcp_map(gw.as_str(), local.as_str(), port) { Some(a) => result = Some((a, "PCP")), None => {} } }
+        if result.is_none() { match natpmp_map(gw.as_str(), port) { Some(a) => result = Some((a, "NAT-PMP")), None => {} } }
+        match result {
+            Some((a, m)) => {
+                let changed = self.portmap.external.as_ref() != Some(&a)
+                self.portmap.external = Some(a.clone())
+                self.portmap.method = String.from(m)
+                if changed {
+                    self.say(format("[nat] ポートを開放しました: {} ({}) (port mapped)", a, m))
+                    // アドレスが変わったので待ち合わせ記録を登録し直す（7.2）
+                    self.rendezvous_publish()
+                }
+            }
+            None => self.debug(String.from("portmap: no gateway responded")),
+        }
+    }
+}
