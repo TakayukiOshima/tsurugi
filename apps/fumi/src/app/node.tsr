@@ -73,6 +73,7 @@ pub struct Node {
     pub started: bool
     pub debug_on: bool
     pub last_restore: u64
+    pub probed: bool
     pub uploads: HashMap[u64, fumi.app.files.Upload]
     pub downloads: HashMap[u64, fumi.app.files.Download]
 }
@@ -85,7 +86,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), last_restore: 0, uploads: HashMap.new(), downloads: HashMap.new() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new() }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         Ok(n)
@@ -99,16 +100,18 @@ impl Node {
     pub fn my_addrs(&self) -> Vec[String] {
         let mut v = Vec.new()
         let port = self.net.port
-        if self.bind.as_str() != "0.0.0.0" {
-            v.push(format("{}:{}", self.bind, port))
+        if self.bind.as_str() != "0.0.0.0" && self.bind.as_str() != "::" {
+            v.push(fumi.net.peer.join_addr(self.bind.as_str(), port))
         } else {
+            // IPv6 で直接到達できるならそれを先に載せる（F-N-02）
+            for a in fumi.base.sys.global_ipv6_addrs().iter() { if v.len() < 2 { v.push(fumi.net.peer.join_addr(a.as_str(), port)) } }
             for a in fumi.base.sys.local_ipv4_addrs().iter() { v.push(format("{}:{}", a, port)) }
             if v.is_empty() { v.push(format("127.0.0.1:{}", port)) }
         }
         for o in self.observed.iter() {
             match fumi.net.peer.split_addr(o.as_str()) {
                 Some((ip, _)) => {
-                    let a = format("{}:{}", ip, port)
+                    let a = fumi.net.peer.join_addr(ip.as_str(), port)
                     if !v.contains(&a) && v.len() < 4 { v.push(a) }
                 }
                 None => {}
@@ -128,7 +131,7 @@ impl Node {
 
     /// 中継を行う条件（F-N-08）：外部から到達でき、電源に接続中で、従量制でないこと
     pub fn relay_allowed(&self) -> bool {
-        self.store.setting_on("relay.contacts") && fumi.app.platform.on_ac_power() && !fumi.app.platform.metered_network()
+        self.store.setting_on("relay.contacts") && self.dht.reachable && fumi.app.platform.on_ac_power() && !fumi.app.platform.metered_network()
     }
 
     /// Hello に載せる鍵一式（使い捨て事前鍵は含めない）
@@ -325,7 +328,7 @@ impl Node {
         let had_route = self.routes.remove(&dref).is_some()
         let contact = Contact.get(&self.store, &peer_id)
         let remote = match self.net.conns.get(&conn) { Some(c) => c.remote.clone(), None => String.new() }
-        let addr = match fumi.net.peer.split_addr(remote.as_str()) { Some((ip, _)) => format("{}:{}", ip, hello.listen_port), None => String.new() }
+        let addr = match fumi.net.peer.split_addr(remote.as_str()) { Some((ip, _)) => fumi.net.peer.join_addr(ip.as_str(), hello.listen_port as u16), None => String.new() }
         match &contact {
             Some(c) => {
                 let mut addrs = hello.addrs.clone()
@@ -497,6 +500,8 @@ impl Node {
     }
 
     fn hourly(&mut self) {
+        let n = self.dht.replicate(&mut self.net)
+        if n > 0 { self.debug(format("dht: replicating {} records", n)) }
         // 期限切れの預かりデータ・7 日を過ぎた未送信の掃除（基本設計書 11.3）
         let t = now() as i64
         let _ = self.store.db.run_sql("DELETE FROM mailbox WHERE expires_at < ?", &[db.int(t)])

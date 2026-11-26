@@ -159,7 +159,8 @@ def scenario_relay_and_mailbox(base):
         b.wait(r"\[msg\] alice: 中継で届きますか", 40)
         a.wait(r"\[conn\] bob relayed via carol", 40)
         a.wait(r"\[status\] \w+ 到達 delivered", 40)
-        c.ask("/status", r"\[relay\] (alice|bob): \d+ bytes")
+        c.ask("/status", r"\[status\] .*reachable=true probes=[1-9]")
+        c.wait(r"\[relay\] (alice|bob): \d+ bytes")
         # bob がオフラインの間に送ると carol が預かる
         b.stop()
         a.wait(r"\[conn\] bob offline \(relay closed\)", 20)

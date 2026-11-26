@@ -138,3 +138,29 @@ pub fn local_ipv4_addrs() -> Vec[String] {
     }
     out
 }
+
+/// グローバルな IPv6 アドレス（F-N-02：直接到達できる場合は直接接続する）。リンクローカル・ループバックは除く
+pub fn global_ipv6_addrs() -> Vec[String] {
+    let mut out = Vec.new()
+    let mut head = std.ptr.null_mut[u8]()
+    // SAFETY: getifaddrs のリストを読み、freeifaddrs で解放する。sockaddr_in6 の sin6_addr は 8 バイト目から 16 バイト
+    unsafe {
+        if getifaddrs(&mut head as *mut *mut u8) != 0 { return out }
+        let mut p = head
+        while !p.is_null() {
+            let addr = std.intrinsics.ptr_read((p as *const u8).add(24) as *const *const u8)
+            if !addr.is_null() {
+                let fam = std.intrinsics.ptr_read(addr as *const u16)
+                if fam == 10u16 {
+                    let a = std.intrinsics.slice_from_raw_parts(addr.add(8), 16)
+                    let loopback = a[15] == 1u8 && a[0..15] == [0u8; 15][0..15]
+                    let link_local = a[0] == 254u8 && (a[1] & 192u8) == 128u8
+                    if !loopback && !link_local { out.push(fumi.base.quic.format_ipv6(a)) }
+                }
+            }
+            p = std.intrinsics.ptr_read(p as *const *mut u8)
+        }
+        freeifaddrs(head)
+    }
+    out
+}
