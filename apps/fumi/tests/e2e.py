@@ -594,7 +594,155 @@ def scenario_rpc(base):
     b.stop()
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc}
+def wait_for(fn, timeout=30, what="condition"):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as e:  # 接続の作り直しの途中など
+            last = e
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for {what}: {last}")
+
+
+def rpc_try(sock, method, params=None, role="ui"):
+    c = Rpc(sock, role=role)
+    try:
+        return c.call(method, params)
+    finally:
+        c.close()
+
+
+def scenario_update(base):
+    """監視プロセスとアップデート（13.2）：GitHub（模擬）からの検知と取得、署名・巻き戻しの検証、
+    連絡先からの P2P 取得、通知、承認と適用（実行ファイルの置き換え）、コアの再起動（Supervisor）"""
+    import http.server
+    rel = os.path.join(base, "release"); os.makedirs(rel)
+    keyfile = os.path.join(base, "release.key")
+    pub = subprocess.run([BIN, "release", "keygen", keyfile], capture_output=True, text=True, timeout=30).stdout.strip()
+    assert len(b64d(pub)) == 32
+    # 新しい版のパッケージ（試験では同じ実行ファイル）
+    pkg = os.path.join(rel, "fumi-linux-x86_64")
+    shutil.copy(BIN, pkg)
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k): super().__init__(*a, directory=rel, **k)
+        def log_message(self, *a): pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    out = subprocess.run([BIN, "release", "sign", keyfile, "0.2.0", pkg, "--notes", "test release", "--critical", "--url-base", url],
+                         cwd=rel, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    with open(os.path.join(rel, "latest"), "w") as f:
+        json.dump({"tag_name": "v0.2.0", "assets": [
+            {"name": "fumi-release.json", "browser_download_url": f"{url}/fumi-release.json"},
+            {"name": "fumi-release.json.sig", "browser_download_url": f"{url}/fumi-release.json.sig"}]}, f)
+    # alice は監視プロセスの下で動く（実行ファイルは置き換えのため別の場所へ写す）
+    inst = os.path.join(base, "install"); os.makedirs(inst)
+    exe = os.path.join(inst, "fumi"); shutil.copy(BIN, exe)
+    notes = os.path.join(base, "notify.log")
+    env = {"FUMI_DEBUG_GUARD": "1", "FUMI_UPDATE_TRUST": pub, "FUMI_RPC_ANY_CLIENT": "1", "FUMI_NOTIFY_LOG": notes, "FUMI_UPDATE_CHECK_NOW": "1", "FUMI_NO_AUTOSTART": "1"}
+    a = Peer("alice", base, env); a.init()
+    a.env["FUMI_SETTINGS"] += f";update.source={url}/latest"
+    b = Peer("bob", base, {"FUMI_UPDATE_TRUST": pub}); b.init()
+    b.env["FUMI_SETTINGS"] += ";update.github=off"
+    guard = subprocess.Popen([exe, "--home", a.home, "guard", "--bind", "127.0.0.1"], env=a.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    glines = []
+    threading.Thread(target=lambda: [glines.append(l.rstrip()) for l in guard.stdout], daemon=True).start()
+    sock = os.path.join(a.home, "fumi.sock")
+    try:
+        try:
+            st = wait_for(lambda: (lambda s: s if s["available"] and s["available"]["downloaded"] else None)(rpc_try(sock, "update.status", role="guard")), 60, "update from GitHub")
+        except AssertionError as e:
+            raise AssertionError(f"{e}\n--- guard:\n" + "\n".join(glines[-30:]))
+        av = st["available"]
+        assert av["version"] == "0.2.0" and av["critical"] and av["notes"] == "test release" and av["source"] == "github", av
+        # 巻き戻し（古い版）と改ざんは受け付けない
+        out = subprocess.run([BIN, "release", "sign", keyfile, "0.0.9", pkg], cwd=base, capture_output=True, text=True, timeout=60)
+        old = open(os.path.join(base, "fumi-release.json"), "rb").read(); oldsig = open(os.path.join(base, "fumi-release.json.sig"), "rb").read()
+        g = Rpc(sock, role="guard")
+        assert g.call("update.offer", {"manifest": base64.urlsafe_b64encode(old).decode().rstrip("="), "sig": base64.urlsafe_b64encode(oldsig).decode().rstrip("=")})["accepted"] is False
+        bad = old.replace(b"0.0.9", b"9.9.9")
+        assert g.error("update.offer", {"manifest": base64.urlsafe_b64encode(bad).decode().rstrip("="), "sig": base64.urlsafe_b64encode(oldsig).decode().rstrip("=")}) == 3005
+        g.close()
+        # bob と連絡先になると、版の交換（VersionInfo）で bob も新版を知り、alice から直接取り寄せる
+        b.start()
+        inv = rpc_try(sock, "contacts.invite.create")
+        b.send(f"/accept {inv['code']}")
+        b.wait(r"\[update\] 新しい版 0.2.0 があります", 30)
+        b.wait(r"\[update\] 0.2.0 のパッケージを受け取りました", 60)
+        # 通知（監視プロセス）
+        b.send("/msg alice notify me")
+        wait_for(lambda: os.path.exists(notes) and "bob\tnotify me" in open(notes).read(), 30, "notification")
+        # Supervisor：コアが異常終了すると再起動する
+        pid1 = rpc_try(sock, "system.ping", role="guard")["pid"]
+        os.kill(pid1, 9)
+        pid2 = wait_for(lambda: (lambda p: p if p != pid1 else None)(rpc_try(sock, "system.ping", role="guard")["pid"]), 30, "core restart")
+        assert any("restarted" in l for l in glines), glines
+        # 承認すると、監視プロセスが実行ファイルを置き換えて再起動する
+        rpc_try(sock, "update.approve", {"version": "0.2.0"})
+        try:
+            wait_for(lambda: os.path.exists(exe + ".old"), 30, "executable replaced")
+        except AssertionError as e:
+            raise AssertionError(f"{e}\n--- guard:\n" + "\n".join(glines[-30:]))
+        guard.wait(timeout=30)
+        pid3 = wait_for(lambda: (lambda p: p if p not in (pid1, pid2) else None)(rpc_try(sock, "system.ping", role="guard")["pid"]), 30, "new core")
+        st = rpc_try(sock, "update.status", role="guard")
+        assert st["available"] is None, st
+        with open(exe, "rb") as f1, open(pkg, "rb") as f2:
+            assert f1.read() == f2.read()
+        assert "版 0.2.0 に更新しています" in open(notes).read()
+        rpc_try(sock, "system.shutdown", role="guard")
+        wait_for(lambda: not os.path.exists(sock) or subprocess.run(["pgrep", "-f", f"{a.home} guard"], capture_output=True).returncode != 0, 30, "guard exit")
+    finally:
+        subprocess.run(["pkill", "-f", f"--home {a.home}"], capture_output=True)
+        guard.kill() if guard.poll() is None else None
+        srv.shutdown()
+        b.stop()
+
+
+def scenario_passphrase(base):
+    """パスフレーズ（N-S-02）：設定（DB の鍵の掛け替え）、鍵の掛かった起動と画面からの解除、変更に再認証"""
+    a = Peer("alice", base, {"FUMI_RPC_ANY_CLIENT": "1"}); a.init(); a.start()
+    sock = os.path.join(a.home, "fumi.sock")
+    ui = Rpc(sock)
+    assert ui.error("security.setPassphrase", {"passphrase": "short"}) == 1001
+    ui.call("security.setPassphrase", {"passphrase": "correct horse battery"})
+    assert ui.call("me.get")["passphrase"]
+    # 変更・解除には再認証（パスフレーズ）が要る
+    assert ui.error("security.setPassphrase", {"passphrase": ""}) == 3003
+    assert ui.error("security.reauth", {"passphrase": "wrong one!!"}) == 3003
+    ui.call("system.shutdown") if False else None
+    ui.close()
+    a.stop()
+    # 環境変数なしで起動すると、解除を待つ
+    a.proc = subprocess.Popen([BIN, "run", "--bind", "127.0.0.1"], env=a.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    a.lines = []; a.idx = 0; a.q = queue.Queue()
+    threading.Thread(target=a._reader, daemon=True).start()
+    a.wait(r"\[locked\]", 20)
+    lk = Rpc(sock, hello=False)
+    assert lk.call("session.hello", {"role": "ui"})["locked"]
+    assert lk.error("contacts.list") == 3007
+    assert lk.error("security.unlock", {"passphrase": "nope nope"}) == 3003
+    lk.call("security.unlock", {"passphrase": "correct horse battery"})
+    a.wait(r"\[ready\]", 30)
+    ui = wait_for(lambda: Rpc(sock), 10, "reconnect")
+    assert ui.call("me.get")["name"] == "alice"
+    tok = ui.call("security.reauth", {"passphrase": "correct horse battery"})["reauth_token"]
+    ui.call("security.setPassphrase", {"passphrase": "", "reauth_token": tok})
+    assert not ui.call("me.get")["passphrase"]
+    ui.close()
+    a.stop()
+    a.start()
+    assert rpc_try(sock, "me.get")["name"] == "alice"
+    a.stop()
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase}
 
 def main():
     global BIN

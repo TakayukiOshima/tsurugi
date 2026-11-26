@@ -165,6 +165,9 @@ impl Node {
         let s = enc.unbase64url(self.store.setting("internal.update.sig").as_str())?
         let r = verify_release(m.as_slice(), s.as_slice(), self.update_extra_keys().as_str()).ok()?
         if !newer(r.version.as_str(), fumi.app.platform.VERSION) { return None }
+        // 適用済みの版（監視プロセスが置き換えた版）は、もう新版として扱わない
+        let applied = self.store.setting("internal.update.applied_version")
+        if !applied.is_empty() && !newer(r.version.as_str(), applied.as_str()) { return None }
         Some(r)
     }
 
@@ -193,8 +196,10 @@ impl Node {
             }
             None => {}
         }
-        // 巻き戻し防止（N-U-04）：現在の版と、既に知っている版より新しいものだけ
+        // 巻き戻し防止（N-U-04）：現在の版・適用済みの版・既に知っている版より新しいものだけ
         if !newer(r.version.as_str(), fumi.app.platform.VERSION) { return Ok(false) }
+        let applied = self.store.setting("internal.update.applied_version")
+        if !applied.is_empty() && !newer(r.version.as_str(), applied.as_str()) { return Ok(false) }
         match self.pending_release() { Some(p) => if !newer(r.version.as_str(), p.version.as_str()) { return Ok(false) }, None => {} }
         let _ = self.store.set_setting("internal.update.manifest", enc.base64url(manifest).as_str())
         let _ = self.store.set_setting("internal.update.sig", enc.base64url(r.sig.as_slice()).as_str())
@@ -269,8 +274,12 @@ impl Node {
         }
         if m == "update.applied" {
             // 監視プロセスが適用を終えた（新しいコアの起動前に呼ぶ）。記録を消す
+            let r = match self.pending_release() { Some(r) => r, None => return Err(fail(fumi.app.rpc.E_STATE, "no update available")) }
             let _ = self.store.set_setting("internal.update.applied_manifest", self.store.setting("internal.update.manifest").as_str())
             let _ = self.store.set_setting("internal.update.applied_sig", self.store.setting("internal.update.sig").as_str())
+            let _ = self.store.set_setting("internal.update.applied_version", r.version.as_str())
+            let _ = self.store.set_setting("internal.update.approved", "")
+            // 置き換えたパッケージは連絡先へ配るために残す（package_path）
             return Ok(json.obj())
         }
         Err(fail(fumi.app.rpc.E_METHOD, format("method not found: {}", m).as_str()))

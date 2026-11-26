@@ -96,3 +96,16 @@ pub fn get(url: &str, accept: &str, max: usize, timeout_ms: i64) -> Result[Vec[u
     }
     Ok(sink.buf)
 }
+
+@test
+fn http_get_local() {
+    // FUMI_HTTP_TEST_URL があるときだけ（tests/e2e.py の update 試験が使う）
+    match std.env.var("FUMI_HTTP_TEST_URL") {
+        Some(u) => {
+            let r = get(u.as_str(), "*/*", 1048576, 5000)
+            println("http_get_local: {:?}", match &r { Ok(b) => b.len() as i64, Err(_) => -1 })
+            match r { Err(e) => println("{}", e), Ok(_) => {} }
+        }
+        None => {}
+    }
+}

@@ -235,7 +235,7 @@ impl Node {
                 ui_lines.push(e.encode())
                 // 監視プロセスは通知に使う分だけ受け取る。本文を通知に出さない設定なら本文を除く（F-W-02）
                 let m = match e.str_of("method") { Some(m) => m, None => String.new() }
-                if m.as_str() == "message.received" || m.as_str() == "update.available" || m.as_str() == "contact.keyChanged" {
+                if m.as_str() == "message.received" || m.as_str() == "update.available" || m.as_str() == "update.approved" || m.as_str() == "contact.keyChanged" {
                     if preview || m.as_str() != "message.received" { guard_lines.push(e.encode()) } else {
                         let mut g = e.clone()
                         match e.get("params") {

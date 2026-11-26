@@ -26,6 +26,8 @@ fn arg_value(args: &[]String, name: &str) -> Option[String] {
 
 fn now() -> u64 { std.time.unix_secs() }
 
+fn dbg(s: String) { if std.env.var("FUMI_DEBUG_GUARD").is_some() { println("[guard:debug] {}", s) } }
+
 /// 通知を出す（F-W-01）。FUMI_NOTIFY_LOG があればそのファイルにも1行ずつ書く（試験用）
 pub fn notify(title: &str, body: &str) {
     match std.env.var("FUMI_NOTIFY_LOG") {
@@ -119,17 +121,20 @@ impl Guard {
     /// 手順 1・2：GitHub Releases を確かめ、新しいリリース情報とパッケージをコアへ渡す
     fn check_github(&mut self) {
         if self.locked || self.checking_disabled { return }
-        let st = match self.call("update.status", json.obj()) { Some(s) => s, None => return }
+        let st = match self.call("update.status", json.obj()) { Some(s) => s, None => { dbg(String.from("update.status failed")); return } }
+        dbg(format("status {}", st.encode()))
         if !st.bool_of("github").unwrap_or(false) { return }
         let last = st.int_of("last_check").unwrap_or(0) as u64
         if now() - last < CHECK_INTERVAL || now() - self.started_at < 60 && std.env.var("FUMI_UPDATE_CHECK_NOW").is_none() { return }
         let url = st.str_of("source_url").unwrap_or(String.from(update.DEFAULT_SOURCE))
         let _ = self.call("update.checked", json.obj())
         let rel = match fumi.base.http.get(url.as_str(), "application/vnd.github+json", 1048576, 20000) { Ok(b) => b, Err(e) => { println("[guard] update check failed: {}", e); return } }
-        let (murl, surl, _) = match update.asset_urls(rel.as_slice()) { Some(x) => x, None => return }
+        dbg(format("release json {} bytes", rel.len()))
+        let (murl, surl, _) = match update.asset_urls(rel.as_slice()) { Some(x) => x, None => { dbg(String.from("no assets")); return } }
         let manifest = match fumi.base.http.get(murl.as_str(), "application/octet-stream", 65536, 20000) { Ok(b) => b, Err(_) => return }
         let sig = match fumi.base.http.get(surl.as_str(), "application/octet-stream", 1024, 20000) { Ok(b) => b, Err(_) => return }
         let r = self.call("update.offer", json.obj().with("manifest", json.b64(manifest.as_slice())).with("sig", json.b64(sig.as_slice())))
+        dbg(format("offer {}", match &r { Some(v) => v.encode(), None => String.from("failed") }))
         if r.is_none() { return }
         // コアが受け入れた新版のパッケージを取る（コアが BLAKE2b を検証して置く）
         let st2 = match self.call("update.status", json.obj()) { Some(s) => s, None => return }
@@ -230,7 +235,10 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
                 return Err(format("core keeps failing ({:?}); gave up after {} restarts in 10 minutes", st, MAX_RESTARTS))
             }
         }
+        let was = g.rpc.is_some()
         g.connect()
+        // つなぎ直したときは、その間に承認された更新がないか確かめる
+        if !was && g.rpc.is_some() && !g.locked { g.try_apply() }
         // 鍵の掛かったコアが解除されたら、つなぎ直す
         if g.locked {
             let unlocked = match g.call("system.ping", json.obj()) { Some(v) => !v.bool_of("locked").unwrap_or(false), None => false }
@@ -254,7 +262,7 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
         let closed = match &g.rpc { Some(c) => c.conn.closed, None => false }
         if closed { g.drop_rpc() }
         match ev { Some(e) => g.on_event(&e), None => {} }
-        if now() - last_check_try >= 60 {
+        if g.rpc.is_some() && !g.locked && now() - last_check_try >= 60 {
             last_check_try = now()
             g.check_github()
             g.try_apply()
