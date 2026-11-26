@@ -11,6 +11,10 @@
 #include <time.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <spawn.h>
+extern char **environ;
 #if defined(__GLIBC__)
 #include <execinfo.h>
 #endif
@@ -253,6 +257,40 @@ int64_t tsr_file_len(int32_t fd) {
 
 int32_t tsr_file_sync(int32_t fd) { return fsync(fd) == 0 ? 0 : -1; }
 int32_t tsr_file_close(int32_t fd) { return close(fd) == 0 ? 0 : -1; }
+
+/* 子プロセスを起動する。args は NUL 区切りの引数（先頭が実行ファイル）、n は引数の数。失敗なら -1 */
+int64_t tsr_spawn(const uint8_t *args, size_t len, size_t n) {
+    char *buf = malloc(len + 1);
+    if (!buf) return -1;
+    memcpy(buf, args, len);
+    buf[len] = 0;
+    char **argv = calloc(n + 1, sizeof(char *));
+    if (!argv) { free(buf); return -1; }
+    size_t k = 0;
+    char *p = buf;
+    while (k < n && p <= buf + len) { argv[k++] = p; p += strlen(p) + 1; }
+    argv[k] = NULL;
+    pid_t pid;
+    int r = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    free(argv);
+    free(buf);
+    return r == 0 ? (int64_t)pid : -1;
+}
+
+/* 子プロセスの終了を待つ。block=0 なら待たない。戻り値：-2=まだ動いている、-1=誤り、
+ * それ以外は (終了コード) または 256+シグナル番号 */
+int64_t tsr_wait(int64_t pid, int32_t block) {
+    int st = 0;
+    pid_t r = waitpid((pid_t)pid, &st, block ? 0 : WNOHANG);
+    if (r == 0) return -2;
+    if (r < 0) return -1;
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 256 + WTERMSIG(st);
+    return -1;
+}
+
+int32_t tsr_kill(int64_t pid, int32_t sig) { return kill((pid_t)pid, sig) == 0 ? 0 : -1; }
+int64_t tsr_getpid(void) { return (int64_t)getpid(); }
 
 uint64_t tsr_clock_realtime_ns(void) {
     struct timespec ts;
