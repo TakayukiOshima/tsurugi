@@ -160,6 +160,8 @@ fn run(home: &str, args: &[]String) -> Result[(), String] {
     println("[ready] {} port={} id={}", node.me.name, node.net.port, fumi.base.enc.hex(&node.me.id.public[0..4]))
     let mut buf = Vec.new()
     let mut eof = false
+    // 画面版（監視プロセスの下）では標準出力の代わりに、内容を絞ったログへ書く（14.3）
+    let mut log = fumi.app.log.Log.open(home)
     while !node.quit {
         let readable = node.step(100)
         if readable && !eof {
@@ -174,7 +176,7 @@ fn run(home: &str, args: &[]String) -> Result[(), String] {
                 node.command(line.as_str())
             }
         }
-        for l in std.mem.take(&mut node.out) { println("{}", l) }
+        for l in std.mem.take(&mut node.out) { if headless && !node.debug_on { log.record(l.as_str()) } else { println("{}", l) } }
         if eof && !headless && std.env.var("FUMI_STAY").is_none() { node.quit = true }
     }
     node.shutdown()

@@ -3,6 +3,25 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import { RpcError, type Transport } from "./transport";
 import { errorText, setLang, t } from "./i18n";
+import jsQR from "jsqr";
+
+/** 画像（ファイル・貼付け・カメラの1コマ）から QR を読む（F-U-01 の招待の読取り） */
+async function readQr(src: Blob | HTMLVideoElement): Promise<string | null> {
+  let w: number, h: number, draw: (c: CanvasRenderingContext2D) => void;
+  if (src instanceof Blob) {
+    const bmp = await createImageBitmap(src);
+    w = bmp.width; h = bmp.height; draw = (c) => c.drawImage(bmp, 0, 0);
+  } else {
+    w = src.videoWidth; h = src.videoHeight; draw = (c) => c.drawImage(src, 0, 0);
+  }
+  if (!w || !h) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+  draw(ctx);
+  const r = jsQR(ctx.getImageData(0, 0, w, h).data, w, h);
+  return r ? r.data : null;
+}
 
 type Contact = { id_key: string; name: string; short: string; verified: boolean; blocked: boolean; connection: string; kind: string; conv: string };
 type FileInfo = { file_id: string; name: string; size: number; state: string; chunks: number; received_chunks: number; thumb_jpeg: string | null; executable: boolean };
@@ -44,6 +63,11 @@ function size(n: number): string {
 }
 
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ComponentChildren }) {
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, []);
   return (
     <div class="modal-back" onClick={onClose}>
       <div class="modal" role="dialog" aria-label={title} onClick={(e) => e.stopPropagation()}>
@@ -401,7 +425,11 @@ function Chat(props: { rpc: Transport; reload: () => void; conv: Conv; msgs: Msg
         <button type="button" class="small" onClick={() => fileInput.current?.click()} disabled={conv.kind !== "direct"}>{t("attach")}</button>
         <input ref={fileInput} type="file" multiple hidden onChange={(e) => { const f = (e.target as HTMLInputElement).files; if (f) sendFiles(f); }} data-testid="file-input" />
         <textarea value={text} rows={2} placeholder={t("composer-placeholder")} onInput={(e) => onInput((e.target as HTMLTextAreaElement).value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }} data-testid="composer" />
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }}
+          onPaste={(e) => {
+            const fs = Array.from(e.clipboardData?.files ?? []);
+            if (fs.length > 0 && conv.kind === "direct") { e.preventDefault(); sendFiles(fs.map((f, i) => (f.name && f.name !== "image.png") ? f : new File([f], `pasted-${Date.now()}-${i}.png`, { type: f.type }))); }
+          }} data-testid="composer" />
         <button type="submit" data-testid="send">{t("send")}</button>
       </form>
     </section>
@@ -425,14 +453,45 @@ function InviteCreate({ rpc, onError }: { rpc: Transport; onError: (e: any) => v
 
 function InviteAccept({ rpc, onDone, onError }: { rpc: Transport; onDone: (name: string) => void; onError: (e: any) => void }) {
   const [code, setCode] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  async function fromImage(f: Blob) {
+    const q = await readQr(f);
+    if (q) setCode(q); else setNote(t("qr-not-found"));
+  }
+  useEffect(() => {
+    if (!scanning) return;
+    let stream: MediaStream | null = null;
+    let timer = 0;
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }).then((s) => {
+      stream = s;
+      if (video.current) { video.current.srcObject = s; video.current.play(); }
+      timer = window.setInterval(async () => {
+        if (!video.current) return;
+        const q = await readQr(video.current);
+        if (q) { setCode(q); setScanning(false); }
+      }, 300);
+    }).catch(() => { setNote(t("camera-unavailable")); setScanning(false); });
+    return () => { clearInterval(timer); stream?.getTracks().forEach((tr) => tr.stop()); };
+  }, [scanning]);
   return (
     <form onSubmit={async (e) => {
       e.preventDefault();
       try { const r = await rpc.call("contacts.invite.accept", { code: code.trim() }); onDone(r.contact.name); } catch (x) { onError(x); }
+    }} onPaste={(e) => {
+      const f = Array.from(e.clipboardData?.files ?? []).find((x) => x.type.startsWith("image/"));
+      if (f) { e.preventDefault(); fromImage(f); }
     }}>
       <label>{t("invite-code-label")}</label>
       <textarea rows={4} value={code} onInput={(e) => setCode((e.target as HTMLTextAreaElement).value)} data-testid="invite-input" />
-      <button type="submit" data-testid="invite-submit">{t("invite-accept-button")}</button>
+      <div class="actions">
+        <label class="button">{t("qr-from-image")}<input type="file" accept="image/*" hidden onChange={(e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) fromImage(f); }} data-testid="qr-file" /></label>
+        <button type="button" onClick={() => setScanning(!scanning)}>{t("qr-camera")}</button>
+      </div>
+      {scanning && <video ref={video} class="scan" muted playsInline />}
+      {note && <div class="muted">{note}</div>}
+      <button type="submit" data-testid="invite-submit" disabled={!code.trim()}>{t("invite-accept-button")}</button>
     </form>
   );
 }
@@ -558,6 +617,7 @@ function Settings({ rpc, me, onError, onToast, openModal }: { rpc: Transport; me
         <h3>{me?.name}</h3>
         <div class="muted mono">{me?.short}</div>
         {status && <div class="muted" data-testid="status-line">{t("status")}: {t("status-line", { direct: status.direct, relayed: status.relayed, nodes: status.dht_nodes })}</div>}
+        {status && !status.reachable && <div class="muted">{t("firewall-note")}</div>}
       </section>
       <section>
         {SETTINGS.map(([k, label]) => (

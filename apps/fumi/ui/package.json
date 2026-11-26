@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@fluent/bundle": "0.18.0",
+    "jsqr": "1.4.0",
     "preact": "10.24.3"
   },
   "devDependencies": {

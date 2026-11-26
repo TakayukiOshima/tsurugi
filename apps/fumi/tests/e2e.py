@@ -496,7 +496,8 @@ def scenario_rpc(base):
     inv = ui.call("contacts.invite.create", {"expires_sec": 3600})
     assert inv["code"].startswith("fumi:") and inv["qr_png"]
     q = qr_text(inv["qr_png"])
-    if q is not None:
+    # OpenCV の検出器は大きな QR をまれに見つけられない（空を返す）。読めたときは内容が一致すること
+    if q:
         assert q == inv["code"].upper(), "QR does not decode to the invite code"
         inv["code"] = q
     b.send(f"/accept {inv['code']}")
@@ -575,6 +576,9 @@ def scenario_rpc(base):
     assert any(x["msg_id"] == fo["file_id"] and x["file"]["name"] == "note.txt" for x in fl)
     st = ui.call("status.get")
     assert st["direct"] == 1 and st["online"]
+    # ネットワークの変化（F-W-06）の再接続の経路
+    b.send("/netchange")
+    b.wait(r"\[net\] ネットワークの変化を検出しました", 10)
     # 接続元の検査：Fumi の実行ファイル以外は受け付けない（FUMI_RPC_ANY_CLIENT なしの bob）
     try:
         x = Rpc(os.path.join(b.home, "fumi.sock"))

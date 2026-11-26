@@ -95,7 +95,7 @@ function assert(c, m) { if (!c) throw new Error("assertion failed: " + m); }
     procs.push(bob);
     await bob.wait(/\[ready\]/);
     const urlFile = path.join(base, "ui-url");
-    const ui = new Proc("ui", ["--home", path.join(base, "alice"), "ui"], env("alice", { FUMI_UI_URL_FILE: urlFile, FUMI_UI_DIR: path.join(ROOT, "ui", "dist") }));
+    const ui = new Proc("ui", ["--home", path.join(base, "alice"), "ui", "--no-guard"], env("alice", { FUMI_UI_URL_FILE: urlFile, FUMI_UI_DIR: path.join(ROOT, "ui", "dist") }));
     procs.push(ui);
     const url = (await ui.wait(/\[ui\] (http\S+)/))[1];
 
@@ -122,8 +122,9 @@ function assert(c, m) { if (!c) throw new Error("assertion failed: " + m); }
     assert(code.startsWith("fumi:"), "invite code");
     assert(await page.locator('[data-testid="invite-qr"]').isVisible(), "invite QR");
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "invite.png") });
+    // Esc で閉じる（F-U-04）
     await page.keyboard.press("Escape");
-    await page.click(".modal-back", { position: { x: 5, y: 5 } });
+    await page.locator(".modal").waitFor({ state: "detached" });
     bob.send(`/accept ${code}`);
     await bob.wait(/\[conn\] alice direct/);
     await page.locator('[data-testid="contact"]').filter({ hasText: "bob" }).waitFor();
@@ -179,6 +180,19 @@ function assert(c, m) { if (!c) throw new Error("assertion failed: " + m); }
     const bsn = (await bob.wait(/\[safety\] alice (.+)/))[1].trim();
     assert(bsn === sn.trim(), "safety numbers match");
     await page.click(".modal-back", { position: { x: 5, y: 5 } });
+
+    // 招待の QR を画像から読む（F-U-01）：bob の招待（fumi rpc で作る）の QR 画像を選ぶ
+    const r = spawnSync(BIN, ["--home", path.join(base, "bob"), "rpc", "contacts.invite.create"], { env: env("bob"), encoding: "utf8" });
+    const binv = JSON.parse(r.stdout);
+    const qrFile = path.join(base, "invite-qr.png");
+    fs.writeFileSync(qrFile, Buffer.from(binv.qr_png.replace(/-/g, "+").replace(/_/g, "/"), "base64"));
+    await page.click('[data-testid="invite-accept"]');
+    await page.setInputFiles('[data-testid="qr-file"]', qrFile);
+    await page.waitForFunction(() => document.querySelector('[data-testid="invite-input"]').value.length > 0);
+    const read = await page.locator('[data-testid="invite-input"]').inputValue();
+    assert(read === binv.code.toUpperCase(), "QR read from image");
+    await page.keyboard.press("Escape");
+    await page.locator(".modal").waitFor({ state: "detached" });
 
     // グループ
     await page.click('[data-testid="tab-chats"]');

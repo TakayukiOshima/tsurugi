@@ -80,7 +80,13 @@ pub struct Node {
     pub downloads: HashMap[u64, fumi.app.files.Download]
     /// 画面・監視プロセスとの JSON-RPC（13章）
     pub rpc: fumi.app.rpc.Rpc
+    /// ネットワークの変化の通知（F-W-06）と、まだ処理していない変化の時刻（ミリ秒、0 ならなし）
+    pub netlink: i32
+    pub net_changed_ms: u64
 }
+
+/// epoll の印：ネットワークの変化（netlink）
+pub const EPOLL_NETLINK: u64 = 5
 
 pub fn now() -> u64 { std.time.unix_secs() }
 
@@ -90,10 +96,12 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0 }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
+        n.netlink = fumi.base.sys.netlink_route()
+        if n.netlink >= 0 { let _ = n.net.quic.epoll.add(n.netlink, EPOLL_NETLINK) }
         Ok(n)
     }
 
@@ -169,6 +177,7 @@ impl Node {
         for o in others.iter() {
             if *o == fumi.app.lan.EPOLL_MDNS || *o == fumi.app.lan.EPOLL_PAIR { self.lan_readable(*o) }
             else if *o == fumi.app.rpc.EPOLL_RPC || *o >= fumi.app.rpc.EPOLL_CLIENT { self.rpc_ready(*o) }
+            else if *o == EPOLL_NETLINK { if fumi.base.sys.drain(self.netlink) && self.net_changed_ms == 0 { self.net_changed_ms = self.net.now() } }
             else { stdin = true }
         }
         let t = self.net.now()
@@ -492,6 +501,11 @@ impl Node {
                 if !c.blocked && c.kind == fumi.app.contacts.KIND_CONTACT { self.dial(c) }
             }
         }
+        // ネットワークの変化（F-W-06）：落ち着くまで 2 秒待ってから、8.3 の再接続を行う
+        if self.net_changed_ms != 0 && self.net.now() - self.net_changed_ms >= 2000 {
+            self.net_changed_ms = 0
+            self.on_network_change()
+        }
         self.net.tick()
         self.lan_tick()
         self.portmap_tick()
@@ -513,6 +527,19 @@ impl Node {
         if t / fumi.session.derive.DAY != self.last_daily {
             self.last_daily = t / fumi.session.derive.DAY
             self.daily()
+        }
+    }
+
+    /// アドレスが変わった・回線が戻った（スリープ復帰を含む）：アドレスを公開し直し、つながっていない連絡先へ接続する
+    pub fn on_network_change(&mut self) {
+        self.debug(String.from("network changed"))
+        self.say(String.from("[net] ネットワークの変化を検出しました。接続し直します (network changed; reconnecting)"))
+        self.portmap.last = 0
+        self.lan_announce()
+        self.rendezvous_publish()
+        for c in Contact.all(&self.store).iter() {
+            if c.blocked || c.kind != fumi.app.contacts.KIND_CONTACT { continue }
+            if !self.direct.contains_key(&c.device_ref()) { self.dial(c) }
         }
     }
 

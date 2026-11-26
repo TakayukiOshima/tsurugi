@@ -11,6 +11,8 @@ extern "C" {
     fn getifaddrs(out: *mut *mut u8) -> i32
     fn freeifaddrs(p: *mut u8)
     fn getpid() -> i32
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32
 }
 
 pub const EPOLLIN: u32 = 1
@@ -163,4 +165,33 @@ pub fn global_ipv6_addrs() -> Vec[String] {
         freeifaddrs(head)
     }
     out
+}
+
+/// ネットワークの変化（アドレス・リンクの増減）を知らせる netlink ソケット（F-W-06）。
+/// Windows 版は NotifyIpInterfaceChange で同じ役割を果たす。作れなければ -1
+pub fn netlink_route() -> i32 {
+    // sockaddr_nl：nl_family(u16)=AF_NETLINK、nl_pad、nl_pid(u32)=0、nl_groups(u32)
+    // RTMGRP_LINK(1) | RTMGRP_IPV4_IFADDR(0x10) | RTMGRP_IPV6_IFADDR(0x100)
+    let mut sa = [0u8; 12]
+    sa[0] = 16u8
+    write_u32(&mut sa, 8, 273u32)
+    // SAFETY: AF_NETLINK(16)、SOCK_RAW(3)|SOCK_NONBLOCK|SOCK_CLOEXEC、NETLINK_ROUTE(0)。sa は sockaddr_nl と同じ 12 バイト
+    unsafe {
+        let fd = socket(16, 3 | 2048 | 524288, 0)
+        if fd < 0 { return -1 }
+        if bind(fd, &sa as *const u8, 12) != 0 { let _ = close(fd); return -1 }
+        fd
+    }
+}
+
+/// fd から読めるだけ読み捨てる（変化があったことだけを使う）。読めたら true
+pub fn drain(fd: i32) -> bool {
+    let mut buf = Vec.repeat_value(0u8, 8192)
+    let mut any = false
+    loop {
+        // SAFETY: buf は 8192 バイトの書込み可能な領域
+        let n = unsafe { read(fd, buf.as_mut_ptr(), 8192) }
+        if n <= 0 { return any }
+        any = true
+    }
 }

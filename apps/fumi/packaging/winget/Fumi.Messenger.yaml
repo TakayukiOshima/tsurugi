@@ -1,0 +1,17 @@
+# winget のマニフェスト（N-U-07：GitHub Releases を参照する補助の配布経路）。{Version} と {Sha256} はリリース時に置き換える。
+# 更新の検証（リリース用署名・MSIX のコード署名・巻き戻し防止）はアプリ側で行うため、winget 経由でも同じ検査を通る。
+PackageIdentifier: Fumi.Messenger
+PackageVersion: "{Version}"
+PackageLocale: ja-JP
+Publisher: Fumi
+PackageName: Fumi
+License: MIT
+ShortDescription: 開発者のサーバーを持たない、端末同士で直接つながる E2E 暗号化メッセージアプリ
+Installers:
+  - Architecture: x64
+    InstallerType: msix
+    InstallerUrl: https://github.com/TakayukiOshima/tsurugi/releases/download/v{Version}/Fumi_{Version}_x64.msix
+    InstallerSha256: "{Sha256}"
+    PackageFamilyName: Fumi.Messenger_{PublisherHash}
+ManifestType: singleton
+ManifestVersion: 1.6.0

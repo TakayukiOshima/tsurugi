@@ -38,6 +38,7 @@ pub const HELP: &str = "commands:
   /set <key> <value> | /get <key>
   /peer <ip:port>             DHT の初期接続先を追加
   /portmap                    ルーターのポート開放を今すぐ試す（UPnP-IGD → PCP → NAT-PMP）
+  /netchange                  ネットワークが変わったときの再接続を今すぐ行う（診断用）
   /nearby on|off | /nearby | /nearby add <名前> | /nearby accept <名前>   同じ LAN の近くの端末から追加
   /phrase                     復旧フレーズを表示
   /newid confirm              ID を作り直す（旧 ID は失効、連絡先へ通知）
@@ -244,6 +245,9 @@ impl Node {
             cur.push_str(a.as_str())
             let _ = self.store.set_setting("dht.bootstrap", cur.as_str())
             self.dht_add_seed(a.as_str())
+        } else if c == "/netchange" {
+            // 診断用：ネットワークの変化を受けたときと同じ再接続を行う
+            self.on_network_change()
         } else if c == "/portmap" {
             self.portmap_run()
             match &self.portmap.external { Some(a) => { let m = format("[nat] {} ({})", a, self.portmap.method); self.say(m) }, None => self.say(String.from("[nat] ポートを開放できませんでした (no mapping)")) }

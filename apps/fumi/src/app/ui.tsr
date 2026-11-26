@@ -252,6 +252,13 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
     let l = match TcpListener.bind("127.0.0.1", port) { Some(l) => l, None => return Err(String.from("cannot listen on 127.0.0.1")) }
     let token = enc.base64url(fumi.base.crypto.random_bytes(24).as_slice())
     let mut b = Bridge { home: String.from(home), sock: fumi.app.rpc.socket_path(home), token: token.clone(), host: format("127.0.0.1:{}", l.port), dir: ui_dir(), core: None, last_try: 0 }
+    // コアが動いていなければ、監視プロセスを起こす（監視プロセスがコアを起動する）
+    if !b.ensure_core() && !args.iter().any_is("--no-guard") {
+        match ipc.exe_path(0) {
+            Some(exe) => { let _ = std.process.Command.new(exe.as_str()).arg("--home").arg(home).arg("guard").spawn(); println("[ui] starting the core") }
+            None => {}
+        }
+    }
     let url = format("http://127.0.0.1:{}/?t={}", l.port, token)
     println("[ui] {}", url)
     match std.env.var("FUMI_UI_URL_FILE") { Some(f) => { let _ = std.fs.write_private(f.as_str(), url.as_bytes()) }, None => {} }
