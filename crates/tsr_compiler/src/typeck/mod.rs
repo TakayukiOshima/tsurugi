@@ -1248,7 +1248,19 @@ impl<'a> FnCtxt<'a> {
             match inputs.get(i) {
                 Some(t) => self.check_coerce(*a, t),
                 None => {
-                    self.check_expr(*a);
+                    // 可変長引数の関数項目は関数ポインタにする（C の関数から関数ポインタへの変換と同じ）
+                    let t = self.check_expr(*a);
+                    let t = self.shallow(&t);
+                    if let TyKind::FnDef(d2, substs) = t.kind() {
+                        let (d2, substs) = (*d2, substs.clone());
+                        if matches!(self.tcx.def(d2).kind, DefKind::Fn | DefKind::AssocFn) {
+                            let abi_c = self.tcx.fn_sig(d2).abi_c;
+                            if let Some((inputs, output)) = self.fn_def_sig(d2, &substs) {
+                                let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c })));
+                                self.add_adjust(*a, Adjust::ReifyFnPtr(fp));
+                            }
+                        }
+                    }
                 }
             }
         }
