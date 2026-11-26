@@ -1,0 +1,11 @@
+// str.replace と 4 要素のタプルの Clone
+fn main() {
+    let s = String.from("a-b-c")
+    println("{}", s.replace("-", "+"))
+    println("{}", "aaa".replace("aa", "b"))
+    println("{}", "héllo".replace("é", "e"))
+    println("[{}]", "x".replace("", "y"))
+    let t = (String.from("n"), 3u64, Vec.from_slice(&[1u8, 2]), String.from("u"))
+    let u = t.clone()
+    println("{} {} {} {}", u.0, u.1, u.2.len(), u.3)
+}

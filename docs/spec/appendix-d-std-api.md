@@ -207,6 +207,10 @@ pub trait Clone
 
 - `fn clone(&self) -> (A, B, C)`
 
+**`impl[A: Clone, B: Clone, C: Clone, D: Clone] Clone for (A, B, C, D)`**
+
+- `fn clone(&self) -> (A, B, C, D)`
+
 ## `std.marker`
 
 マーカートレイト
@@ -882,6 +886,7 @@ pub struct IterMut['a, T]
 - `pub fn ends_with(&self, p: &str) -> bool`
 - `pub fn find(&self, p: &str) -> Option[usize]`
 - `pub fn contains(&self, p: &str) -> bool`
+- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
