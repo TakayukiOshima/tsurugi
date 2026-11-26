@@ -78,6 +78,8 @@ pub struct Node {
     pub probed: bool
     pub uploads: HashMap[u64, fumi.app.files.Upload]
     pub downloads: HashMap[u64, fumi.app.files.Download]
+    /// 画面・監視プロセスとの JSON-RPC（13章）
+    pub rpc: fumi.app.rpc.Rpc
 }
 
 pub fn now() -> u64 { std.time.unix_secs() }
@@ -88,7 +90,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new() }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off() }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
@@ -165,13 +167,16 @@ impl Node {
         for e in evs { self.on_net(e) }
         let mut stdin = false
         for o in others.iter() {
-            if *o == fumi.app.lan.EPOLL_MDNS || *o == fumi.app.lan.EPOLL_PAIR { self.lan_readable(*o) } else { stdin = true }
+            if *o == fumi.app.lan.EPOLL_MDNS || *o == fumi.app.lan.EPOLL_PAIR { self.lan_readable(*o) }
+            else if *o == fumi.app.rpc.EPOLL_RPC || *o >= fumi.app.rpc.EPOLL_CLIENT { self.rpc_ready(*o) }
+            else { stdin = true }
         }
         let t = self.net.now()
         if t - self.last_tick_ms >= 1000 {
             self.last_tick_ms = t
             self.tick()
         }
+        self.rpc_flush()
         stdin
     }
 
@@ -349,6 +354,8 @@ impl Node {
                 Contact.set_field(&self.store, &peer_id, "features", db.text(fumi.app.contacts.join_list(fs.as_slice()).as_str()))
                 Contact.set_field(&self.store, &peer_id, "last_seen", db.int(now() as i64))
                 self.say(format("[conn] {} {} ({})", c.label(), if had_route { "direct (was relayed)" } else { "direct" }, remote))
+                let cc = c.clone()
+                self.emit_connection(&cc)
             }
             None => {}
         }
@@ -386,6 +393,9 @@ impl Node {
         self.announce_holders_to(c)
         self.resume_downloads(c)
         self.group_sync_with(c, conn)
+        // 版の交換（N-U-01）
+        if self.store.setting_on("update.p2p") && self.direct.get(&c.device_ref()) == Some(&conn) { self.send_version_info(conn) }
+        self.emit_connection(c)
     }
 
     fn on_peer_down(&mut self, conn: u64, device: Option[Key], was_authed: bool) {
@@ -397,7 +407,7 @@ impl Node {
                 if cur == conn {
                     let _ = self.direct.remove(&dref)
                     if was_authed {
-                        match Contact.by_device(&self.store, &d) { Some(c) => self.say(format("[conn] {} offline", c.label())), None => {} }
+                        match Contact.by_device(&self.store, &d) { Some(c) => { self.say(format("[conn] {} offline", c.label())); self.emit_connection(&c) }, None => {} }
                     }
                 }
             }
@@ -419,6 +429,7 @@ impl Node {
         }
         Contact.set_field(&self.store, &c.id_key, "verified", db.int(0))
         self.say(format("[warn] {} の鍵が変わりました。安全番号を再確認してください (key changed)", c.label()))
+        self.emit("contact.keyChanged", fumi.base.json.obj().with("id_key", fumi.base.json.b64(&c.id_key)).with("name", fumi.base.json.Json.Str(c.label())))
     }
 
     // ------------------------------------------------------------ 接続の試み

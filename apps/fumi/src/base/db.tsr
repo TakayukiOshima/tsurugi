@@ -5,6 +5,7 @@ extern "C" {
     fn sqlite3_open_v2(filename: *const u8, db: *mut *mut u8, flags: i32, vfs: *const u8) -> i32
     fn sqlite3_close_v2(db: *mut u8) -> i32
     fn sqlite3_key(db: *mut u8, key: *const u8, n: i32) -> i32
+    fn sqlite3_rekey(db: *mut u8, key: *const u8, n: i32) -> i32
     fn sqlite3_exec(db: *mut u8, sql: *const u8, cb: *const u8, arg: *const u8, err: *mut *mut u8) -> i32
     fn sqlite3_free(p: *mut u8)
     fn sqlite3_errmsg(db: *mut u8) -> *const u8
@@ -106,6 +107,14 @@ impl Db {
         db.exec("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON")?
         let _ = db.query("SELECT count(*) FROM sqlite_master", &[])?
         Ok(db)
+    }
+
+    /// 鍵を掛け替える（SQLCipher の sqlite3_rekey）。全ページを新しい鍵で暗号化し直す
+    pub fn rekey(&self, key: &[]u8) -> Result[(), DbError] {
+        // SAFETY: key は len バイトの読込み可能な領域
+        let rc = unsafe { sqlite3_rekey(self.h, key.as_ptr(), key.len() as i32) }
+        if rc != SQLITE_OK { return Err(self.error(rc)) }
+        Ok(())
     }
 
     fn error(&self, rc: i32) -> DbError {

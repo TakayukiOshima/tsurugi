@@ -13,6 +13,8 @@ extern "C" {
     fn getsockname(fd: i32, addr: *mut u8, alen: *mut u32) -> i32
     fn close(fd: i32) -> i32
     fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32
+    fn listen(fd: i32, backlog: i32) -> i32
+    fn accept4(fd: i32, addr: *mut u8, len: *mut u32, flags: i32) -> i32
 }
 
 const AF_INET: i32 = 2
@@ -170,5 +172,37 @@ pub fn http_request(ip: &str, port: u16, req: &[]u8, timeout_ms: i32) -> Option[
         }
         let _ = close(fd)
         if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+/// TCP の待受け（画面の橋渡し `fumi ui` がループバックだけで使う）
+pub struct TcpListener {
+    pub fd: i32
+    pub port: u16
+}
+
+impl TcpListener {
+    pub fn bind(ip: &str, port: u16) -> Option[TcpListener] {
+        let a = ipv4(ip)?
+        // SAFETY: 引数はすべて値かこの関数の局所変数へのポインタ。失敗したら fd を閉じる
+        unsafe {
+            let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | 524288, 6)
+            if fd < 0 { return None }
+            let one = 1i32
+            let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one as *const i32 as *const u8, 4)
+            let sa = sockaddr(&a, port)
+            if bind(fd, &sa as *const u8, 16) != 0 || listen(fd, 32) != 0 { let _ = close(fd); return None }
+            let mut out = [0u8; 16]
+            let mut len = 16u32
+            let _ = getsockname(fd, &mut out as *mut u8, &mut len as *mut u32)
+            Some(TcpListener { fd: fd, port: ((out[2] as u16) << 8) | (out[3] as u16) })
+        }
+    }
+
+    /// 待っている接続を1つ受け取る（非ブロッキングの fd）
+    pub fn accept(&self) -> Option[i32] {
+        // SAFETY: 接続元のアドレスは使わない
+        let fd = unsafe { accept4(self.fd, std.ptr.null_mut[u8](), std.ptr.null_mut[u32](), SOCK_NONBLOCK | 524288) }
+        if fd < 0 { None } else { Some(fd) }
     }
 }

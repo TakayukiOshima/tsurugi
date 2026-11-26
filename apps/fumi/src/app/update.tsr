@@ -1,0 +1,401 @@
+//! アップデート（要件 9.5、基本設計書 13.2）。
+//!
+//! リリースは「リリース情報（fumi-release.json）」と、その Ed25519 署名（fumi-release.json.sig）で配る。
+//! リリース情報には版、重要度、パッケージごとの大きさと BLAKE2b-256 を入れる。署名はアプリに埋め込んだ公開鍵で検証する。
+//!
+//!   1. 検知：監視プロセスが1日1回 GitHub Releases を確かめ（コアのイベントループを止めないため）、コアへ update.offer で渡す。
+//!      連絡先と直接つながったときは VersionInfo（制御フレーム 16）で互いの最新のリリース情報を交換する
+//!   2. 取得：GitHub（監視プロセス）または新版を持つ連絡先（直接接続のときだけ、ファイル転送の仕組みで）
+//!   3. 検証：①リリース用署名 ②パッケージの BLAKE2b-256（Windows ではさらに MSIX のコード署名）③版が現在より新しいこと
+//!   4. 承認：画面が update.approve を呼ぶ。重要（セキュリティ修正）は画面で強調する
+//!   5. 適用：監視プロセスが行う（Windows は PackageManager.AddPackageAsync、Linux は実行ファイルの置き換え）
+//!
+//! 鍵の交換：リリース情報に next_key と、署名した鍵による next_key_sig を入れる。検証できたら next_key を信頼する鍵に加える。
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.crypto
+use fumi.base.db
+use fumi.base.enc
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+use fumi.app.rpc.{RpcError, fail}
+
+/// アプリに埋め込んだリリース用公開鍵（Base64url）。初版の鍵は開発者がオフラインで保管する。
+/// 鍵を作るには `fumi release keygen <秘密鍵のファイル>`。下は配布前に置き換える仮の値で、どの署名も通らない
+pub const RELEASE_KEYS: [1]&str = ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+
+pub const MANIFEST_NAME: &str = "fumi-release.json"
+pub const SIG_NAME: &str = "fumi-release.json.sig"
+pub const DEFAULT_SOURCE: &str = "https://api.github.com/repos/TakayukiOshima/tsurugi/releases/latest"
+/// パッケージの上限
+pub const MAX_PACKAGE: usize = 268435456
+
+/// このビルドのパッケージの種類
+pub fn platform() -> &'static str { if std.env.var("WINDIR").is_some() { "windows-x64" } else { "linux-x86_64" } }
+
+/// 版の比較（"1.2.3"）。数でない部分は 0 とみなす
+pub fn version_cmp(a: &str, b: &str) -> std.cmp.Ordering {
+    let pa = version_parts(a)
+    let pb = version_parts(b)
+    let mut i = 0usize
+    while i < 3 {
+        if pa[i] < pb[i] { return std.cmp.Ordering.Less }
+        if pa[i] > pb[i] { return std.cmp.Ordering.Greater }
+        i += 1
+    }
+    std.cmp.Ordering.Equal
+}
+
+fn version_parts(v: &str) -> [3]u64 {
+    let mut out = [0u64; 3]
+    let mut i = 0usize
+    let s = if v.starts_with("v") { v.slice(1, v.len()) } else { v }
+    for part in s.split(".") {
+        if i >= 3 { break }
+        let mut n = 0u64
+        for b in part.bytes() { if *b >= 48u8 && *b <= 57u8 { n = n * 10 + (*b - 48u8) as u64 } else { break } }
+        out[i] = n
+        i += 1
+    }
+    out
+}
+
+pub fn newer(a: &str, b: &str) -> bool { version_cmp(a, b) == std.cmp.Ordering.Greater }
+
+/// 信頼する鍵：埋め込みの鍵、鍵の交換で加わった鍵、試験用の FUMI_UPDATE_TRUST
+pub fn trusted_keys(extra: &str) -> Vec[Vec[u8]] {
+    let mut v = Vec.new()
+    for k in RELEASE_KEYS.iter() { match enc.unbase64url(*k) { Some(b) => if b.len() == 32 { v.push(b) }, None => {} } }
+    for k in extra.split(",") { match enc.unbase64url(k) { Some(b) => if b.len() == 32 { v.push(b) }, None => {} } }
+    match std.env.var("FUMI_UPDATE_TRUST") {
+        Some(t) => for k in t.as_str().split(",") { match enc.unbase64url(k) { Some(b) => if b.len() == 32 { v.push(b) }, None => {} } },
+        None => {}
+    }
+    v
+}
+
+/// 検証済みのリリース情報
+@derive(Clone)
+pub struct Release {
+    pub manifest: Vec[u8]
+    pub sig: Vec[u8]
+    pub version: String
+    pub critical: bool
+    pub notes: String
+    /// このビルドのパッケージ（名前、大きさ、BLAKE2b-256、URL）
+    pub package: Option[(String, u64, Vec[u8], String)]
+    /// 鍵の交換で信頼に加える鍵
+    pub next_key: Option[Vec[u8]]
+}
+
+pub fn key_rotation_message(k: &[]u8) -> Vec[u8] {
+    let mut m = Vec.from_slice(b"fumi-release-key-v1")
+    m.extend_from_slice(k)
+    m
+}
+
+/// 署名と内容を検証する（手順 3 の ①）。sig は 64 バイトそのもの、または Base64url の文字列
+pub fn verify_release(manifest: &[]u8, sig_in: &[]u8, extra_keys: &str) -> Result[Release, String] {
+    let sig = if sig_in.len() == 64 { Vec.from_slice(sig_in) } else {
+        match enc.unbase64url(String.from_utf8_lossy(sig_in).trim()) { Some(s) => s, None => return Err(String.from("bad signature encoding")) }
+    }
+    if sig.len() != 64 { return Err(String.from("bad signature length")) }
+    let mut signer: Option[Vec[u8]] = None
+    for k in trusted_keys(extra_keys).iter() {
+        if crypto.verify(k.as_slice(), manifest, sig.as_slice()) { signer = Some(k.clone()); break }
+    }
+    let signer = match signer { Some(k) => k, None => return Err(String.from("release signature does not verify")) }
+    let j = match json.parse_bytes(manifest) { Ok(v) => v, Err(_) => return Err(String.from("bad release manifest")) }
+    if j.str_of("app").unwrap_or(String.new()).as_str() != "fumi" { return Err(String.from("not a fumi release")) }
+    let version = match j.str_of("version") { Some(v) => v, None => return Err(String.from("release without version")) }
+    let mut package = None
+    match j.get("packages") {
+        Some(Json.Arr(list)) => for p in list.iter() {
+            if p.str_of("platform").unwrap_or(String.new()).as_str() != platform() { continue }
+            match (p.str_of("name"), p.int_of("size"), p.bytes_of("blake2b")) {
+                (Some(n), Some(sz), Some(h)) => if h.len() == 32 && sz > 0 && (sz as u64) <= MAX_PACKAGE as u64 && !n.contains("/") && !n.contains("\\") {
+                    package = Some((n, sz as u64, h, p.str_of("url").unwrap_or(String.new())))
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    let next_key = match (j.bytes_of("next_key"), j.bytes_of("next_key_sig")) {
+        (Some(k), Some(s)) => if k.len() == 32 && crypto.verify(signer.as_slice(), key_rotation_message(k.as_slice()).as_slice(), s.as_slice()) { Some(k) } else { None },
+        _ => None,
+    }
+    Ok(Release { manifest: Vec.from_slice(manifest), sig: sig, version: version, critical: j.bool_of("critical").unwrap_or(false),
+        notes: j.str_of("notes").unwrap_or(String.new()), package: package, next_key: next_key })
+}
+
+/// パッケージの検証（手順 3 の ②）
+pub fn verify_package(r: &Release, path: &str) -> bool {
+    let (_, size, hash, _) = match &r.package { Some(p) => p.clone(), None => return false }
+    let data = match std.fs.read(path) { Ok(d) => d, Err(_) => return false }
+    if data.len() as u64 != size { return false }
+    crypto.ct_eq(crypto.blake2b(32, data.as_slice(), b"").as_slice(), hash.as_slice())
+}
+
+/// GitHub Releases の最新版情報（JSON）から、リリース情報と署名の URL を取り出す
+pub fn asset_urls(release_json: &[]u8) -> Option[(String, String, Json)] {
+    let j = json.parse_bytes(release_json).ok()?
+    let mut m = None
+    let mut s = None
+    match j.get("assets") {
+        Some(Json.Arr(list)) => for a in list.iter() {
+            let name = a.str_of("name").unwrap_or(String.new())
+            let url = a.str_of("browser_download_url").unwrap_or(String.new())
+            if name.as_str() == MANIFEST_NAME { m = Some(url) } else if name.as_str() == SIG_NAME { s = Some(url) }
+        },
+        _ => {}
+    }
+    match (m, s) { (Some(a), Some(b)) => Some((a, b, j)), _ => None }
+}
+
+impl Node {
+    fn update_extra_keys(&self) -> String { self.store.setting("internal.update.keys") }
+
+    /// いま知っている最新の検証済みリリース（現在の版より新しいもの）
+    pub fn pending_release(&self) -> Option[Release] {
+        let m = enc.unbase64url(self.store.setting("internal.update.manifest").as_str())?
+        let s = enc.unbase64url(self.store.setting("internal.update.sig").as_str())?
+        let r = verify_release(m.as_slice(), s.as_slice(), self.update_extra_keys().as_str()).ok()?
+        if !newer(r.version.as_str(), fumi.app.platform.VERSION) { return None }
+        Some(r)
+    }
+
+    fn package_path(&self, r: &Release) -> Option[String] {
+        let (name, _, _, _) = r.package.clone()?
+        Some(format("{}/updates/{}", self.home, name))
+    }
+
+    fn package_ready(&self, r: &Release) -> bool {
+        match self.package_path(r) { Some(p) => std.fs.exists(p.as_str()) && verify_package(r, p.as_str()), None => false }
+    }
+
+    /// 検証できたリリース情報を受け入れる。新しければ記録して画面へ知らせる。受け入れたら true
+    pub fn consider_release(&mut self, manifest: &[]u8, sig: &[]u8, source: &str) -> Result[bool, String] {
+        let r = verify_release(manifest, sig, self.update_extra_keys().as_str())?
+        // 鍵の交換（13.2）
+        match &r.next_key {
+            Some(k) => {
+                let kb = enc.base64url(k.as_slice())
+                let mut cur = self.update_extra_keys()
+                if !cur.contains(kb.as_str()) {
+                    if !cur.is_empty() { cur.push(',') }
+                    cur.push_str(kb.as_str())
+                    let _ = self.store.set_setting("internal.update.keys", cur.as_str())
+                }
+            }
+            None => {}
+        }
+        // 巻き戻し防止（N-U-04）：現在の版と、既に知っている版より新しいものだけ
+        if !newer(r.version.as_str(), fumi.app.platform.VERSION) { return Ok(false) }
+        match self.pending_release() { Some(p) => if !newer(r.version.as_str(), p.version.as_str()) { return Ok(false) }, None => {} }
+        let _ = self.store.set_setting("internal.update.manifest", enc.base64url(manifest).as_str())
+        let _ = self.store.set_setting("internal.update.sig", enc.base64url(r.sig.as_slice()).as_str())
+        let _ = self.store.set_setting("internal.update.source", source)
+        let _ = self.store.set_setting("internal.update.approved", "")
+        self.say(format("[update] 新しい版 {} があります{} (update available from {})", r.version, if r.critical { "（重要：セキュリティ修正）" } else { "" }, source))
+        let ev = self.update_info(&r)
+        self.emit("update.available", ev)
+        Ok(true)
+    }
+
+    fn update_info(&self, r: &Release) -> Json {
+        json.obj().with("version", Json.Str(r.version.clone())).with("critical", Json.Bool(r.critical)).with("notes", Json.Str(r.notes.clone()))
+            .with("source", Json.Str(self.store.setting("internal.update.source")))
+            .with("downloaded", Json.Bool(self.package_ready(r)))
+            .with("approved", Json.Bool(self.store.setting("internal.update.approved").as_str() == r.version.as_str()))
+            .with("package_path", match self.package_path(r) { Some(p) => if self.package_ready(r) { Json.Str(p) } else { Json.Null }, None => Json.Null })
+            .with("package_url", match &r.package { Some(p) => if p.3.is_empty() { Json.Null } else { Json.Str(p.3.clone()) }, None => Json.Null })
+    }
+
+    // ------------------------------------------------------------ RPC（update.*）
+
+    pub fn update_call(&mut self, m: &str, p: &Json) -> Result[Json, RpcError] {
+        if m == "update.status" {
+            let avail = match self.pending_release() { Some(r) => self.update_info(&r), None => Json.Null }
+            return Ok(json.obj().with("current", json.s(fumi.app.platform.VERSION)).with("platform", json.s(platform()))
+                .with("github", Json.Bool(self.store.setting_on("update.github"))).with("source_url", Json.Str(self.update_source_url()))
+                .with("last_check", json.int(self.store.setting("internal.update.last_check").as_str().parse[i64]().unwrap_or(0)))
+                .with("available", avail))
+        }
+        if m == "update.offer" {
+            // 監視プロセスが GitHub から取ったリリース情報（とパッケージ）を渡す
+            let manifest = match p.bytes_of("manifest") { Some(b) => b, None => return Err(fail(fumi.app.rpc.E_PARAMS, "missing manifest")) }
+            let sig = match p.bytes_of("sig") { Some(b) => b, None => return Err(fail(fumi.app.rpc.E_PARAMS, "missing sig")) }
+            let _ = self.store.set_setting("internal.update.last_check", format("{}", now()).as_str())
+            let accepted = self.consider_release(manifest.as_slice(), sig.as_slice(), "github").map_err(fumi.app.rpc.from_err)?
+            match p.str_of("package_path") {
+                Some(path) => match self.pending_release() {
+                    Some(r) => if verify_package(&r, path.as_str()) {
+                        match self.package_path(&r) {
+                            Some(dst) => {
+                                let _ = std.fs.create_dir_all(format("{}/updates", self.home).as_str())
+                                if path.as_str() != dst.as_str() { let _ = std.fs.rename(path.as_str(), dst.as_str()) }
+                                let ev = self.update_info(&r)
+                                self.emit("update.available", ev)
+                            }
+                            None => {}
+                        }
+                    },
+                    None => {}
+                },
+                None => {}
+            }
+            return Ok(json.obj().with("accepted", Json.Bool(accepted)))
+        }
+        if m == "update.manifest" {
+            return Ok(json.obj().with("manifest", Json.Str(self.store.setting("internal.update.manifest"))).with("sig", Json.Str(self.store.setting("internal.update.sig")))
+                .with("extra_keys", Json.Str(self.update_extra_keys())))
+        }
+        if m == "update.checked" {
+            let _ = self.store.set_setting("internal.update.last_check", format("{}", now()).as_str())
+            return Ok(json.obj())
+        }
+        if m == "update.approve" {
+            let v = match p.str_of("version") { Some(v) => v, None => return Err(fail(fumi.app.rpc.E_PARAMS, "missing version")) }
+            let r = match self.pending_release() { Some(r) => r, None => return Err(fail(fumi.app.rpc.E_STATE, "no update available")) }
+            if r.version.as_str() != v.as_str() { return Err(fail(fumi.app.rpc.E_STATE, "a different version is available")) }
+            let _ = self.store.set_setting("internal.update.approved", v.as_str())
+            let ev = self.update_info(&r)
+            self.emit("update.approved", ev)
+            return Ok(json.obj())
+        }
+        if m == "update.applied" {
+            // 監視プロセスが適用を終えた（新しいコアの起動前に呼ぶ）。記録を消す
+            let _ = self.store.set_setting("internal.update.applied_manifest", self.store.setting("internal.update.manifest").as_str())
+            let _ = self.store.set_setting("internal.update.applied_sig", self.store.setting("internal.update.sig").as_str())
+            return Ok(json.obj())
+        }
+        Err(fail(fumi.app.rpc.E_METHOD, format("method not found: {}", m).as_str()))
+    }
+
+    pub fn update_source_url(&self) -> String {
+        let s = self.store.setting("update.source")
+        if s.is_empty() { String.from(DEFAULT_SOURCE) } else { s }
+    }
+
+    // ------------------------------------------------------------ P2P（VersionInfo、N-U-01・02）
+
+    /// 直接つながった連絡先へ、自分の版と知っている最新のリリース情報を送る
+    pub fn send_version_info(&mut self, conn: u64) {
+        let mut m = MapB.new()
+        m.t(0, fumi.app.platform.VERSION)
+        // 未適用の新版があればそれを、なければ適用済みの版のリリース情報を渡す
+        let (mf, sg, have) = match self.pending_release() {
+            Some(r) => { let h = self.package_ready(&r); (r.manifest.clone(), r.sig.clone(), h) }
+            None => match (enc.unbase64url(self.store.setting("internal.update.applied_manifest").as_str()), enc.unbase64url(self.store.setting("internal.update.applied_sig").as_str())) {
+                (Some(a), Some(b)) => (a, b, false),
+                _ => (Vec.new(), Vec.new(), false),
+            },
+        }
+        if !mf.is_empty() { m.b(1, mf.as_slice()); m.b(2, sg.as_slice()); m.flag(3, have) }
+        let _ = self.net.send_frame(conn, msg.F_VERSION_INFO, m.build())
+    }
+
+    pub fn on_version_info(&mut self, conn: u64, body: &Cbor, from: &Contact) {
+        let peer_version = body.text(0).unwrap_or(String.new())
+        if peer_version.len() > 32 { return }
+        match (body.bytes(1), body.bytes(2)) {
+            (Some(mf), Some(sg)) => {
+                if mf.len() > 65536 { return }
+                match self.consider_release(mf.as_slice(), sg.as_slice(), format("contact:{}", from.label()).as_str()) {
+                    Ok(_) => {}
+                    Err(e) => { self.debug(format("version info from {}: {}", from.label(), e)); return }
+                }
+                // 相手がパッケージを持っていて、自分がまだなら、直接接続で取り寄せる（中継は使わない）
+                let has = body.boolean(3).unwrap_or(false)
+                match self.pending_release() {
+                    Some(r) => if has && !self.package_ready(&r) && self.direct.contains_key(&from.device_ref()) && !self.update_download_running(&r) {
+                        let mut q = MapB.new()
+                        q.t(0, r.version.as_str())
+                        let _ = self.net.send_frame(conn, msg.F_UPDATE_REQUEST, q.build())
+                    },
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn update_download_running(&self, r: &Release) -> bool {
+        match self.store.db.one("SELECT f.state FROM update_files u JOIN files f ON f.file_id = u.file_id WHERE u.version = ? ORDER BY f.created_at DESC LIMIT 1", &[db.text(r.version.as_str())]) {
+            Ok(Some(row)) => row[0].int() == fumi.app.files.F_REQUESTED || row[0].int() == fumi.app.files.F_OFFERED,
+            _ => false,
+        }
+    }
+
+    /// 連絡先からパッケージを求められた：直接接続なら、ファイル転送の申し出として送る
+    pub fn on_update_request(&mut self, conn: u64, body: &Cbor, from: &Contact) {
+        let v = body.text(0).unwrap_or(String.new())
+        let r = match self.pending_release() { Some(r) => r, None => return }
+        if r.version.as_str() != v.as_str() || !self.package_ready(&r) { return }
+        match self.direct.get(&from.device_ref()) { Some(c) => if *c != conn { return }, None => return }
+        let path = match self.package_path(&r) { Some(p) => p, None => return }
+        match self.offer_update_file(from, path.as_str(), r.version.as_str()) {
+            Ok(_) => self.debug(format("offered update {} to {}", r.version, from.label())),
+            Err(e) => self.debug(format("update offer failed: {}", e)),
+        }
+    }
+
+    /// 受信側：更新パッケージの申し出か。そうなら記録して受け取りを始め、true を返す
+    pub fn on_update_file_offer(&mut self, c: &Contact, fid: &[]u8, version: &str, name: &str, size: u64) -> bool {
+        let r = match self.pending_release() { Some(r) => r, None => return false }
+        let ok = match &r.package { Some(p) => p.0.as_str() == name && p.1 == size && r.version.as_str() == version, None => false }
+        if !ok { self.debug(format("unexpected update package from {}", c.label())); return false }
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO update_files(file_id, version) VALUES (?, ?)", &[db.blob(fid), db.text(version)])
+        true
+    }
+
+    pub fn is_update_file(&self, fid: &[]u8) -> Option[String] {
+        match self.store.db.one("SELECT version FROM update_files WHERE file_id = ?", &[db.blob(fid)]) { Ok(Some(r)) => Some(r[0].text()), _ => None }
+    }
+
+    /// 受信を終えた更新パッケージを検証して置く
+    pub fn finish_update_download(&mut self, fid: &[]u8, tmp: &str) {
+        let r = match self.pending_release() { Some(r) => r, None => { let _ = std.fs.remove_file(tmp); return } }
+        if !verify_package(&r, tmp) {
+            self.say(String.from("[update] 連絡先から受け取ったパッケージを検証できませんでした。破棄します (package verification failed)"))
+            let _ = std.fs.remove_file(tmp)
+            let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(fumi.app.files.F_FAILED), db.blob(fid)])
+            return
+        }
+        let dst = match self.package_path(&r) { Some(p) => p, None => return }
+        let _ = std.fs.create_dir_all(format("{}/updates", self.home).as_str())
+        if std.fs.rename(tmp, dst.as_str()).is_err() { return }
+        let _ = self.store.db.run_sql("UPDATE files SET state = ?, local_path = ? WHERE file_id = ?", &[db.int(fumi.app.files.F_DONE), db.text(dst.as_str()), db.blob(fid)])
+        self.say(format("[update] {} のパッケージを受け取りました (package ready)", r.version))
+        let ev = self.update_info(&r)
+        self.emit("update.available", ev)
+    }
+}
+
+@test
+fn versions() {
+    assert(newer("0.2.0", "0.1.9") && newer("1.0.0", "0.99.99") && !newer("0.1.0", "0.1.0") && newer("v0.10.0", "0.9.0"))
+}
+
+@test
+fn release_signature() {
+    let k = crypto.SignKey.generate()
+    let kb = enc.base64url(&k.public)
+    let k2 = crypto.SignKey.generate()
+    let rot = k.sign(key_rotation_message(&k2.public).as_slice())
+    let m = json.obj().with("app", json.s("fumi")).with("version", json.s("9.0.0")).with("critical", Json.Bool(true))
+        .with("packages", json.arr().with_item(json.obj().with("platform", json.s(platform())).with("name", json.s("fumi")).with("size", json.int(3)).with("blake2b", json.b64(crypto.blake2b(32, b"abc", b"").as_slice()))))
+        .with("next_key", json.b64(&k2.public)).with("next_key_sig", json.b64(&rot))
+        .encode()
+    let sig = k.sign(m.as_bytes())
+    let r = verify_release(m.as_bytes(), &sig, kb.as_str()).unwrap()
+    assert(r.version.as_str() == "9.0.0" && r.critical && r.package.is_some())
+    assert(r.next_key.unwrap().as_slice() == &k2.public[0..32])
+    // 改ざん・信頼しない鍵
+    assert(verify_release(m.replace("9.0.0", "9.0.1").as_bytes(), &sig, kb.as_str()).is_err())
+    assert(verify_release(m.as_bytes(), &sig, "").is_err())
+}

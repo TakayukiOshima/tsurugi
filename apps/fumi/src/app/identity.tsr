@@ -51,17 +51,55 @@ pub fn db_key(home: &str, passphrase: Option[String]) -> Result[Key, String] {
                 std.fs.write_private(salt_path.as_str(), s.as_slice()).map_err(err_str)?
                 s
             }
-            if salt_v.len() != 16 { return Err(String.from("dbkey.salt is corrupt")) }
-            let mut salt = [0u8; 16]
-            let mut i = 0usize
-            while i < 16 { salt[i] = salt_v[i]; i += 1 }
-            let mem = match std.env.var("FUMI_ARGON2_MEM") { Some(v) => v.as_str().parse[usize]().unwrap_or(crypto.ARGON2_MEM), None => crypto.ARGON2_MEM }
-            let pk = match crypto.argon2id(p.as_bytes(), &salt, mem, crypto.ARGON2_OPS) { Some(k) => k, None => return Err(String.from("argon2id failed")) }
-            let mut ikm = Vec.from_slice(&base)
-            ikm.extend_from_slice(&pk)
-            Ok(crypto.hkdf_key(b"fumi-dbkey-v1", ikm.as_slice(), "fumi-dbkey-v1"))
+            passphrase_key(&base, p.as_str(), salt_v.as_slice())
         }
     }
+}
+
+/// パスフレーズを設定・変更・解除する（security.setPassphrase、N-S-02）。
+/// 新しい塩を dbkey.salt.new に書いてから DB の鍵を掛け替え、最後に dbkey.salt へ置き換える。
+/// 掛け替えの途中で止まった場合は、起動時に dbkey.salt.new でも開けるか試す（main.open_store）
+pub fn change_passphrase(home: &str, store: &Store, passphrase: Option[String]) -> Result[(), String] {
+    let salt_path = format("{}/dbkey.salt", home)
+    let new_path = format("{}/dbkey.salt.new", home)
+    match passphrase {
+        None => {
+            let key = db_key_with(home, None, None)?
+            store.db.rekey(&key).map_err(db_err)?
+            if std.fs.exists(salt_path.as_str()) { std.fs.remove_file(salt_path.as_str()).map_err(err_str)? }
+        }
+        Some(p) => {
+            if p.chars().count() < 8 { return Err(String.from("1001 パスフレーズは8文字以上にしてください (passphrase must be at least 8 characters)")) }
+            let salt = crypto.random_bytes(16)
+            std.fs.write_private(new_path.as_str(), salt.as_slice()).map_err(err_str)?
+            let key = db_key_with(home, Some(p), Some(salt))?
+            store.db.rekey(&key).map_err(db_err)?
+            std.fs.rename(new_path.as_str(), salt_path.as_str()).map_err(err_str)?
+        }
+    }
+    Ok(())
+}
+
+/// 塩を指定して DB の鍵を導く（None なら dbkey.salt を読む）
+pub fn db_key_with(home: &str, passphrase: Option[String], salt: Option[Vec[u8]]) -> Result[Key, String] {
+    let path = format("{}/dbkey.bin", home)
+    let b = std.fs.read(path.as_str()).map_err(err_str)?
+    let base = match crypto.key_from(b.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
+    let p = match passphrase { Some(p) => p, None => return Ok(base) }
+    let salt_v = match salt { Some(s) => s, None => std.fs.read(format("{}/dbkey.salt", home).as_str()).map_err(err_str)? }
+    passphrase_key(&base, p.as_str(), salt_v.as_slice())
+}
+
+fn passphrase_key(base: &Key, p: &str, salt_v: &[]u8) -> Result[Key, String] {
+    if salt_v.len() != 16 { return Err(String.from("dbkey.salt is corrupt")) }
+    let mut salt = [0u8; 16]
+    let mut i = 0usize
+    while i < 16 { salt[i] = salt_v[i]; i += 1 }
+    let mem = match std.env.var("FUMI_ARGON2_MEM") { Some(v) => v.as_str().parse[usize]().unwrap_or(crypto.ARGON2_MEM), None => crypto.ARGON2_MEM }
+    let pk = match crypto.argon2id(p.as_bytes(), &salt, mem, crypto.ARGON2_OPS) { Some(k) => k, None => return Err(String.from("argon2id failed")) }
+    let mut ikm = Vec.from_slice(base)
+    ikm.extend_from_slice(&pk)
+    Ok(crypto.hkdf_key(b"fumi-dbkey-v1", ikm.as_slice(), "fumi-dbkey-v1"))
 }
 
 fn err_str(e: std.fs.IoError) -> String { format("{}", e) }

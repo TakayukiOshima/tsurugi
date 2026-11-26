@@ -1,0 +1,841 @@
+//! 画面・監視プロセスとの JSON-RPC 2.0（詳細設計書 13章）。改行区切りの JSON を1接続に流す。
+//! 接続の検査（13.1）：Windows はパイプの ACL と GetNamedPipeClientProcessId、Linux はソケットの権限 0600 と
+//! SO_PEERCRED（同じ利用者 ID）、接続元の実行ファイルが Fumi と同じディレクトリにあること。
+//! 役割は session.hello で決まり、監視プロセス（guard）は system.* と update.* だけを呼べる。
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.ipc
+use fumi.base.db
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.enc
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+use fumi.app.messaging
+use fumi.app.files
+use fumi.proto.msg
+
+pub const EPOLL_RPC: u64 = 4
+/// 接続ごとの epoll の印（この値 + fd）。4096 以上は msquic の印なので、それより小さくする（quic.poll）
+pub const EPOLL_CLIENT: u64 = 1024
+
+pub const ROLE_NONE: i64 = 0
+pub const ROLE_UI: i64 = 1
+pub const ROLE_GUARD: i64 = 2
+
+// JSON-RPC 2.0 の誤り
+pub const E_PARSE: i64 = -32700
+pub const E_REQUEST: i64 = -32600
+pub const E_METHOD: i64 = -32601
+pub const E_PARAMS: i64 = -32602
+// 14.2 のエラーコード（例の他に、API で使うものを加えた）
+pub const E_TOO_LONG: i64 = 1001
+pub const E_INVITE_FORMAT: i64 = 1002
+pub const E_INVITE_EXPIRED: i64 = 1003
+pub const E_NOT_FOUND: i64 = 1004
+pub const E_UNREACHABLE: i64 = 2001
+pub const E_NOT_ADMIN: i64 = 3001
+pub const E_LAST_ADMIN: i64 = 3002
+pub const E_REAUTH: i64 = 3003
+pub const E_ROLE: i64 = 3004
+pub const E_STATE: i64 = 3005
+pub const E_CONFIRM: i64 = 3006
+pub const E_FILE: i64 = 4002
+pub const E_INTERNAL: i64 = 9001
+
+/// 再認証の有効期間（13.2：60秒）
+pub const REAUTH_SECS: u64 = 60
+
+pub struct Client {
+    pub conn: ipc.Conn
+    pub role: i64
+    pub pid: i32
+}
+
+pub struct Rpc {
+    pub listener: Option[ipc.Listener]
+    pub clients: Vec[Client]
+    /// 再認証の印（印 → 期限）。使うと消える
+    pub tokens: Vec[(String, u64)]
+    pub events: Vec[Json]
+    /// 試験用：接続元の実行ファイルを検査しない（FUMI_RPC_ANY_CLIENT=1）
+    pub any_client: bool
+    /// file.progress を1秒に1回までにするための最後の送信時刻（ファイル ID → ミリ秒）
+    pub progress_at: Vec[(Vec[u8], u64)]
+}
+
+impl Rpc {
+    pub fn off() -> Rpc {
+        Rpc { listener: None, clients: Vec.new(), tokens: Vec.new(), events: Vec.new(), any_client: std.env.var("FUMI_RPC_ANY_CLIENT").is_some(), progress_at: Vec.new() }
+    }
+}
+
+/// 待受けの場所。Windows 版は \\.\pipe\fumi-<SID>
+pub fn socket_path(home: &str) -> String {
+    match std.env.var("FUMI_RPC_SOCKET") { Some(p) => p, None => format("{}/fumi.sock", home) }
+}
+
+pub struct RpcError {
+    pub code: i64
+    pub message: String
+}
+
+pub fn fail(code: i64, m: &str) -> RpcError { RpcError { code: code, message: String.from(m) } }
+
+/// コアの誤り文字列（先頭に4桁のコードを付けたものがある）を応答の誤りにする
+pub fn from_err(e: String) -> RpcError {
+    let b = e.as_bytes()
+    if b.len() > 5 && b[4] == 32u8 {
+        match e.as_str().slice(0, 4).parse[i64]() {
+            Ok(c) => if c >= 1000 && c < 10000 { return RpcError { code: c, message: String.from(e.as_str().slice(5, e.len())) } },
+            Err(_) => {}
+        }
+    }
+    RpcError { code: E_STATE, message: e }
+}
+
+fn ok_response(id: &Json, result: Json) -> String {
+    json.obj().with("jsonrpc", json.s("2.0")).with("id", id.clone()).with("result", result).encode()
+}
+
+fn err_response(id: &Json, e: &RpcError) -> String {
+    // error.data.message_id は画面の表示文（Fluent）のキー（13.4）
+    let data = json.obj().with("message_id", Json.Str(format("error-{}", e.code)))
+    let err = json.obj().with("code", json.int(e.code)).with("message", Json.Str(e.message.clone())).with("data", data)
+    json.obj().with("jsonrpc", json.s("2.0")).with("id", id.clone()).with("error", err).encode()
+}
+
+fn need_str(p: &Json, k: &str) -> Result[String, RpcError] {
+    match p.str_of(k) { Some(v) => Ok(v), None => Err(RpcError { code: E_PARAMS, message: format("missing string parameter: {}", k) }) }
+}
+fn need_bytes(p: &Json, k: &str) -> Result[Vec[u8], RpcError] {
+    match p.bytes_of(k) { Some(v) => Ok(v), None => Err(RpcError { code: E_PARAMS, message: format("missing base64url parameter: {}", k) }) }
+}
+fn need_key(p: &Json, k: &str) -> Result[Key, RpcError] {
+    let b = need_bytes(p, k)?
+    match crypto.key_from(b.as_slice()) { Some(x) => Ok(x), None => Err(RpcError { code: E_PARAMS, message: format("{} must be 32 bytes", k) }) }
+}
+
+pub fn status_key(s: i64) -> &'static str {
+    if s == messaging.ST_SENDING { "sending" } else if s == messaging.ST_DELIVERED { "delivered" } else if s == messaging.ST_DEPOSITED { "deposited" }
+    else if s == messaging.ST_WAITING { "waiting" } else if s == messaging.ST_FAILED { "failed" } else if s == messaging.ST_READ { "read" } else { "received" }
+}
+
+fn file_state_key(s: i64) -> &'static str {
+    if s == files.F_DONE { "done" } else if s == files.F_REQUESTED { "transferring" } else if s == files.F_FAILED { "failed" } else { "offered" }
+}
+
+/// 会話の相手
+pub enum Target {
+    Direct(Contact)
+    Group(Vec[u8])
+}
+
+const MSG_COLS: &str = "m.msg_id, m.conv_id, m.sender, m.type, m.body, m.reply_to, m.status, m.sent_at, m.edited, m.deleted, m.expires_at, f.name, f.size, f.state, f.thumb, f.direction, f.bitmap FROM messages m LEFT JOIN files f ON f.file_id = m.msg_id"
+
+fn popcount(b: &[]u8) -> i64 {
+    let mut n = 0i64
+    for x in b.iter() { let mut v = *x; while v != 0u8 { n += (v & 1u8) as i64; v = v >> 1 } }
+    n
+}
+
+impl Node {
+    // ------------------------------------------------------------ 待受けと接続
+
+    pub fn rpc_start(&mut self) -> Result[String, String] {
+        let path = socket_path(self.home.as_str())
+        let l = ipc.Listener.bind(path.as_str())?
+        let _ = self.net.quic.epoll.add(l.fd, EPOLL_RPC)
+        self.rpc.listener = Some(l)
+        Ok(path)
+    }
+
+    pub fn rpc_stop(&mut self) {
+        for c in self.rpc.clients.iter_mut() { c.conn.flush(); c.conn.close() }
+        self.rpc.clients.clear()
+        match &self.rpc.listener { Some(l) => l.close(), None => {} }
+        self.rpc.listener = None
+    }
+
+    /// epoll が知らせた RPC の読込み可能（待受けまたは接続）
+    pub fn rpc_ready(&mut self, tag: u64) {
+        if tag == EPOLL_RPC {
+            loop {
+                let c = match &self.rpc.listener { Some(l) => match l.accept() { Some(c) => c, None => break }, None => break }
+                self.rpc_admit(c)
+            }
+            return
+        }
+        let fd = (tag - EPOLL_CLIENT) as i32
+        let mut lines = Vec.new()
+        let mut role = ROLE_NONE
+        let mut found = false
+        for c in self.rpc.clients.iter_mut() {
+            if c.conn.fd == fd {
+                c.conn.fill()
+                loop { match c.conn.next_line() { Some(l) => lines.push(l), None => break } }
+                role = c.role
+                found = true
+            }
+        }
+        if !found { return }
+        for l in lines.iter() {
+            if l.trim().is_empty() { continue }
+            let (resp, new_role) = self.rpc_line(role, l.as_str())
+            role = new_role
+            for c in self.rpc.clients.iter_mut() {
+                if c.conn.fd == fd {
+                    c.role = new_role
+                    match &resp { Some(r) => c.conn.send_line(r.as_str()), None => {} }
+                }
+            }
+        }
+        self.rpc_reap()
+    }
+
+    /// 接続元を検査して受け入れる（13.1 の 1・2）
+    fn rpc_admit(&mut self, mut c: ipc.Conn) {
+        let cred = match c.peer() { Some(p) => p, None => { c.close(); return } }
+        if cred.uid != ipc.my_uid() { self.debug(String.from("rpc: rejected client of another user")); c.close(); return }
+        if !self.rpc.any_client {
+            let mine = match ipc.exe_path(0) { Some(p) => ipc.dir_of(p.as_str()), None => String.new() }
+            let theirs = match ipc.exe_path(cred.pid) { Some(p) => ipc.dir_of(p.as_str()), None => String.from("?") }
+            if mine.as_str() != theirs.as_str() { self.debug(format("rpc: rejected client outside the package ({})", theirs)); c.close(); return }
+        }
+        if c.fd as u64 + EPOLL_CLIENT >= 4096 { c.close(); return }
+        let _ = self.net.quic.epoll.add(c.fd, EPOLL_CLIENT + c.fd as u64)
+        self.rpc.clients.push(Client { conn: c, role: ROLE_NONE, pid: cred.pid })
+    }
+
+    fn rpc_reap(&mut self) {
+        let mut i = 0usize
+        while i < self.rpc.clients.len() {
+            if self.rpc.clients[i].conn.closed {
+                let mut c = self.rpc.clients.remove(i)
+                c.conn.close()
+            } else { i += 1 }
+        }
+    }
+
+    /// イベントを画面へ送る（13.3）。接続がなければ捨てる
+    pub fn emit(&mut self, method: &str, params: Json) {
+        if self.rpc.clients.is_empty() { return }
+        self.rpc.events.push(json.obj().with("jsonrpc", json.s("2.0")).with("method", json.s(method)).with("params", params))
+    }
+
+    /// たまったイベントを送り、送り残しを流す（イベントループの最後に呼ぶ）
+    pub fn rpc_flush(&mut self) {
+        let evs = std.mem.take(&mut self.rpc.events)
+        if !evs.is_empty() {
+            let preview = self.store.setting_on("notify.preview")
+            let mut ui_lines = Vec.new()
+            let mut guard_lines = Vec.new()
+            for e in evs.iter() {
+                ui_lines.push(e.encode())
+                // 監視プロセスは通知に使う分だけ受け取る。本文を通知に出さない設定なら本文を除く（F-W-02）
+                let m = match e.str_of("method") { Some(m) => m, None => String.new() }
+                if m.as_str() == "message.received" || m.as_str() == "update.available" || m.as_str() == "contact.keyChanged" {
+                    if preview || m.as_str() != "message.received" { guard_lines.push(e.encode()) } else {
+                        let mut g = e.clone()
+                        match e.get("params") {
+                            Some(p) => {
+                                let mut p2 = p.clone()
+                                match p.get("message") { Some(msg) => { let mut m2 = msg.clone(); m2.set("text", Json.Null); p2.set("message", m2) }, None => {} }
+                                g.set("params", p2)
+                            }
+                            None => {}
+                        }
+                        guard_lines.push(g.encode())
+                    }
+                }
+            }
+            for c in self.rpc.clients.iter_mut() {
+                if c.role == ROLE_UI { for l in ui_lines.iter() { c.conn.send_line(l.as_str()) } }
+                else if c.role == ROLE_GUARD { for l in guard_lines.iter() { c.conn.send_line(l.as_str()) } }
+            }
+        }
+        for c in self.rpc.clients.iter_mut() { if !c.conn.outbuf.is_empty() { c.conn.flush() } }
+        self.rpc_reap()
+    }
+
+    /// 1行の要求を処理する。応答（通知なら None）と、新しい役割を返す
+    pub fn rpc_line(&mut self, role: i64, line: &str) -> (Option[String], i64) {
+        let req = match json.parse(line) {
+            Ok(v) => v,
+            Err(_) => return (Some(err_response(&Json.Null, &fail(E_PARSE, "parse error"))), role),
+        }
+        let id = match req.get("id") { Some(v) => v.clone(), None => Json.Null }
+        let is_notification = req.get("id").is_none()
+        let method = match req.str_of("method") { Some(m) => m, None => return (Some(err_response(&id, &fail(E_REQUEST, "invalid request"))), role) }
+        if req.str_of("jsonrpc").unwrap_or(String.new()).as_str() != "2.0" { return (Some(err_response(&id, &fail(E_REQUEST, "jsonrpc must be \"2.0\""))), role) }
+        let params = match req.get("params") { Some(p) => p.clone(), None => json.obj() }
+        let m = method.as_str()
+        let mut new_role = role
+        let r = if m == "session.hello" {
+            let want = params.str_of("role").unwrap_or(String.new())
+            if want.as_str() == "ui" { new_role = ROLE_UI } else if want.as_str() == "guard" { new_role = ROLE_GUARD } else { new_role = ROLE_NONE }
+            if new_role == ROLE_NONE { Err(fail(E_PARAMS, "role must be \"ui\" or \"guard\"")) } else {
+                Ok(json.obj().with("version", json.s(fumi.app.platform.VERSION)).with("role", Json.Str(want)).with("id_key", json.b64(&self.me.id.public)).with("name", Json.Str(self.me.name.clone())))
+            }
+        } else if role == ROLE_NONE {
+            Err(fail(E_ROLE, "send session.hello first"))
+        } else if role == ROLE_GUARD && !(m.starts_with("system.") || m.starts_with("update.")) {
+            Err(fail(E_ROLE, "the guard process may call only system.* and update.*"))
+        } else {
+            self.rpc_call(m, &params)
+        }
+        if is_notification { return (None, new_role) }
+        match r {
+            Ok(v) => (Some(ok_response(&id, v)), new_role),
+            Err(e) => (Some(err_response(&id, &e)), new_role),
+        }
+    }
+
+    // ------------------------------------------------------------ JSON にする
+
+    pub fn contact_json(&self, c: &Contact) -> Json {
+        let dref = c.device_ref()
+        let via = if self.direct.contains_key(&dref) { "direct" } else if self.routes.contains_key(&dref) { "relay" } else { "none" }
+        json.obj().with("id_key", json.b64(&c.id_key)).with("name", Json.Str(c.label())).with("short", Json.Str(c.short()))
+            .with("verified", Json.Bool(c.verified)).with("blocked", Json.Bool(c.blocked)).with("connection", json.s(via))
+            .with("kind", json.s(if c.kind == fumi.app.contacts.KIND_GROUP_ONLY { "group_member" } else { "contact" }))
+            .with("conv", json.b64(messaging.conv_of(&c.id_key).as_slice())).with("last_seen", json.int(c.last_seen))
+    }
+
+    fn sender_name(&self, sender: &[]u8) -> String {
+        if sender == &self.me.id.public[0..32] { return self.me.name.clone() }
+        match crypto.key_from(sender) { Some(k) => match Contact.get(&self.store, &k) { Some(c) => c.label(), None => enc.hex(&sender[0..4]) }, None => String.new() }
+    }
+
+    fn msg_row_json(&self, r: &db.Row) -> Json {
+        let sender = r[2].blob()
+        let mine = sender.as_slice() == &self.me.id.public[0..32]
+        let deleted = r[9].int() != 0
+        let ty = r[3].int()
+        let mut j = json.obj().with("msg_id", json.b64(r[0].blob().as_slice())).with("conv", json.b64(r[1].blob().as_slice()))
+            .with("sender", json.b64(sender.as_slice())).with("sender_name", Json.Str(self.sender_name(sender.as_slice()))).with("mine", Json.Bool(mine))
+            .with("type", json.s(if ty == msg.T_FILE_OFFER as i64 { "file" } else { "text" }))
+            .with("text", if deleted || r[4].is_null() { Json.Null } else { Json.Str(r[4].text()) })
+            .with("reply_to", match r[5].opt_blob() { Some(b) => json.b64(b.as_slice()), None => Json.Null })
+            .with("status", json.s(status_key(r[6].int()))).with("sent_at", json.int(r[7].int()))
+            .with("edited", Json.Bool(r[8].int() != 0)).with("deleted", Json.Bool(deleted))
+            .with("expires_at", match r[10].opt_int() { Some(v) => json.int(v), None => Json.Null })
+        if !r[11].is_null() {
+            let size = r[12].int()
+            let n = if size == 0 { 1 } else { (size + files.CHUNK as i64 - 1) / files.CHUNK as i64 }
+            let got = if r[15].int() == 0 || r[13].int() == files.F_DONE { n } else { popcount(r[16].blob().as_slice()) }
+            j.set("file", json.obj().with("file_id", json.b64(r[0].blob().as_slice())).with("name", Json.Str(r[11].text())).with("size", json.int(size))
+                .with("state", json.s(file_state_key(r[13].int()))).with("chunks", json.int(n)).with("received_chunks", json.int(got))
+                .with("thumb_jpeg", match r[14].opt_blob() { Some(t) => json.b64(t.as_slice()), None => Json.Null })
+                .with("executable", Json.Bool(files.is_executable(r[11].text().as_str()))))
+        }
+        j
+    }
+
+    pub fn message_json(&self, msg_id: &[]u8) -> Option[Json] {
+        let r = self.store.db.one(format("SELECT {} WHERE m.msg_id = ?", MSG_COLS).as_str(), &[db.blob(msg_id)]).ok()??
+        Some(self.msg_row_json(&r))
+    }
+
+    // ------------------------------------------------------------ イベント（13.3）
+
+    pub fn emit_message(&mut self, event: &str, msg_id: &[]u8) {
+        if self.rpc.clients.is_empty() { return }
+        match self.message_json(msg_id) {
+            Some(m) => {
+                let conv = match m.get("conv") { Some(c) => c.clone(), None => Json.Null }
+                self.emit(event, json.obj().with("conv", conv).with("message", m))
+            }
+            None => {}
+        }
+    }
+
+    pub fn emit_status(&mut self, msg_id: &[]u8, st: i64) {
+        if self.rpc.clients.is_empty() { return }
+        let conv = match self.store.db.one("SELECT conv_id FROM messages WHERE msg_id = ?", &[db.blob(msg_id)]) { Ok(Some(r)) => json.b64(r[0].blob().as_slice()), _ => Json.Null }
+        self.emit("message.status", json.obj().with("conv", conv).with("msg_id", json.b64(msg_id)).with("status", json.s(status_key(st))))
+    }
+
+    pub fn emit_connection(&mut self, c: &Contact) {
+        if self.rpc.clients.is_empty() { return }
+        let j = self.contact_json(c)
+        let via = match j.get("connection") { Some(v) => v.clone(), None => Json.Null }
+        self.emit("connection.status", json.obj().with("id_key", json.b64(&c.id_key)).with("connection", via))
+    }
+
+    pub fn emit_progress(&mut self, fid: &[]u8, got: usize, total: usize) {
+        if self.rpc.clients.is_empty() { return }
+        // 1秒に1回まで（終わりは必ず送る）
+        let t = self.net.now()
+        let mut idx: Option[usize] = None
+        let mut i = 0usize
+        while i < self.rpc.progress_at.len() { if self.rpc.progress_at[i].0.as_slice() == fid { idx = Some(i) }; i += 1 }
+        match idx {
+            Some(i) => { if got < total && t - self.rpc.progress_at[i].1 < 1000 { return }; self.rpc.progress_at[i].1 = t }
+            None => self.rpc.progress_at.push((Vec.from_slice(fid), t)),
+        }
+        if got >= total { match idx { Some(i) => { let _ = self.rpc.progress_at.remove(i) }, None => {} } }
+        self.emit("file.progress", json.obj().with("file_id", json.b64(fid)).with("received_chunks", json.int(got as i64)).with("chunks", json.int(total as i64)))
+    }
+
+    // ------------------------------------------------------------ 会話
+
+    pub fn conv_target(&self, conv: &[]u8) -> Result[Target, RpcError] {
+        match self.store.db.one("SELECT group_id FROM groups WHERE group_id = ?", &[db.blob(conv)]) {
+            Ok(Some(_)) => return Ok(Target.Group(Vec.from_slice(conv))),
+            _ => {}
+        }
+        match self.store.db.one("SELECT peer FROM conversations WHERE conv_id = ? AND kind = 0", &[db.blob(conv)]) {
+            Ok(Some(r)) => match crypto.key_from(r[0].blob().as_slice()) {
+                Some(k) => match Contact.get(&self.store, &k) { Some(c) => return Ok(Target.Direct(c)), None => {} },
+                None => {}
+            },
+            _ => {}
+        }
+        // まだ会話のない連絡先
+        for c in Contact.all(&self.store).iter() {
+            if messaging.conv_of(&c.id_key).as_slice() == conv { return Ok(Target.Direct(c.clone())) }
+        }
+        Err(fail(E_NOT_FOUND, "no such conversation"))
+    }
+
+    fn last_message(&self, conv: &[]u8) -> Option[Json] {
+        let r = self.store.db.one(format("SELECT {} WHERE m.conv_id = ? ORDER BY m.sent_at DESC, m.rowid DESC LIMIT 1", MSG_COLS).as_str(), &[db.blob(conv)]).ok()??
+        Some(self.msg_row_json(&r))
+    }
+
+    fn unread_count(&self, conv: &[]u8) -> i64 {
+        match self.store.db.one("SELECT count(*) FROM messages WHERE conv_id = ? AND status = ?", &[db.blob(conv), db.int(messaging.ST_RECEIVED)]) { Ok(Some(r)) => r[0].int(), _ => 0 }
+    }
+
+    fn conversations_list(&self, p: &Json) -> Json {
+        let limit = p.int_of("limit").unwrap_or(100)
+        let before = p.int_of("before")
+        let mut items: Vec[(i64, Json)] = Vec.new()
+        match self.store.db.query("SELECT conv_id, peer, COALESCE(last_msg_at, 0), disappear_sec FROM conversations WHERE kind = 0", &[]) {
+            Ok(rows) => for r in rows.iter() {
+                let conv = r[0].blob()
+                let peer = match crypto.key_from(r[1].blob().as_slice()) { Some(k) => k, None => continue }
+                let c = match Contact.get(&self.store, &peer) { Some(c) => c, None => continue }
+                let last = self.last_message(conv.as_slice())
+                let at = match &last { Some(m) => m.int_of("sent_at").unwrap_or(r[2].int()), None => r[2].int() }
+                let j = json.obj().with("conv", json.b64(conv.as_slice())).with("kind", json.s("direct")).with("name", Json.Str(c.label()))
+                    .with("peer", self.contact_json(&c)).with("last", match last { Some(m) => m, None => Json.Null })
+                    .with("unread", json.int(self.unread_count(conv.as_slice()))).with("last_at", json.int(at))
+                    .with("disappear_sec", match r[3].opt_int() { Some(v) => json.int(v), None => Json.Null })
+                items.push((at, j))
+            },
+            Err(_) => {}
+        }
+        for g in self.groups() {
+            if !g.state.is_member(&self.me.id.public) { continue }
+            let last = self.last_message(g.id.as_slice())
+            let at = match &last { Some(m) => m.int_of("sent_at").unwrap_or(0), None => 0 }
+            let j = json.obj().with("conv", json.b64(g.id.as_slice())).with("kind", json.s("group")).with("name", Json.Str(g.state.name.clone()))
+                .with("members", json.int(g.state.members.len() as i64)).with("last", match last { Some(m) => m, None => Json.Null })
+                .with("unread", json.int(self.unread_count(g.id.as_slice()))).with("last_at", json.int(at))
+            items.push((at, j))
+        }
+        items.sort_by(|a: &(i64, Json), b: &(i64, Json)| -> std.cmp.Ordering { b.0.cmp(&a.0) })
+        let mut out = json.arr()
+        let mut n = 0i64
+        for it in items.iter() {
+            match before { Some(b) => if it.0 >= b { continue }, None => {} }
+            if n >= limit { break }
+            out.push(it.1.clone())
+            n += 1
+        }
+        out
+    }
+
+    fn messages_page(&self, p: &Json) -> Result[Json, RpcError] {
+        let conv = need_bytes(p, "conv")?
+        let limit = p.int_of("limit").unwrap_or(50)
+        if limit < 1 || limit > 500 { return Err(fail(E_PARAMS, "limit must be 1..500")) }
+        let rows = match p.bytes_of("before") {
+            Some(b) => {
+                let at = match self.store.db.one("SELECT sent_at, rowid FROM messages WHERE msg_id = ?", &[db.blob(b.as_slice())]) { Ok(Some(r)) => r, _ => return Err(fail(E_NOT_FOUND, "no such message")) }
+                self.store.db.query(format("SELECT {} WHERE m.conv_id = ? AND (m.sent_at < ? OR (m.sent_at = ? AND m.rowid < ?)) ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?", MSG_COLS).as_str(),
+                    &[db.blob(conv.as_slice()), db.int(at[0].int()), db.int(at[0].int()), db.int(at[1].int()), db.int(limit)])
+            }
+            None => self.store.db.query(format("SELECT {} WHERE m.conv_id = ? ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?", MSG_COLS).as_str(), &[db.blob(conv.as_slice()), db.int(limit)]),
+        }
+        let mut out = json.arr()
+        for r in rows.unwrap_or(Vec.new()).iter() { out.push(self.msg_row_json(r)) }
+        Ok(out)
+    }
+
+    fn messages_search(&self, p: &Json) -> Result[Json, RpcError] {
+        let q = need_str(p, "query")?
+        let limit = p.int_of("limit").unwrap_or(50)
+        let conv = p.bytes_of("conv")
+        let ids = if self.store.fts && q.chars().count() >= 3 {
+            self.store.db.query("SELECT m.msg_id, m.conv_id FROM messages_fts f JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ? ORDER BY m.sent_at DESC LIMIT ?", &[db.text(format("\"{}\"", q.replace("\"", "\"\"")).as_str()), db.int(limit * 4)])
+        } else {
+            self.store.db.query("SELECT msg_id, conv_id FROM messages WHERE instr(body, ?) > 0 ORDER BY sent_at DESC LIMIT ?", &[db.text(q.as_str()), db.int(limit * 4)])
+        }
+        let mut out = json.arr()
+        let mut n = 0i64
+        for r in ids.unwrap_or(Vec.new()).iter() {
+            match &conv { Some(c) => if r[1].blob().as_slice() != c.as_slice() { continue }, None => {} }
+            match self.message_json(r[0].blob().as_slice()) { Some(m) => { out.push(m); n += 1 }, None => {} }
+            if n >= limit { break }
+        }
+        Ok(out)
+    }
+
+    /// 自分のメッセージの宛先（1対1だけ）
+    fn own_direct_message(&self, msg_id: &[]u8) -> Result[Contact, RpcError] {
+        let r = match self.store.db.one("SELECT conv_id, sender FROM messages WHERE msg_id = ?", &[db.blob(msg_id)]) { Ok(Some(r)) => r, _ => return Err(fail(E_NOT_FOUND, "no such message")) }
+        if r[1].blob().as_slice() != &self.me.id.public[0..32] { return Err(fail(E_STATE, "not your message")) }
+        match self.conv_target(r[0].blob().as_slice())? {
+            Target.Direct(c) => Ok(c),
+            Target.Group(_) => Err(fail(E_STATE, "editing group messages is not supported")),
+        }
+    }
+
+    fn need_contact(&self, p: &Json) -> Result[Contact, RpcError] {
+        let k = need_key(p, "id_key")?
+        match Contact.get(&self.store, &k) { Some(c) => Ok(c), None => Err(fail(E_NOT_FOUND, "no such contact")) }
+    }
+
+    fn need_group(&self, p: &Json) -> Result[Vec[u8], RpcError] {
+        let g = need_bytes(p, "group_id")?
+        match self.group_state(g.as_slice()) { Some(_) => Ok(g), None => Err(fail(E_NOT_FOUND, "no such group")) }
+    }
+
+    fn group_json(&self, gid: &[]u8) -> Option[Json] {
+        let st = self.group_state(gid)?
+        let mut members = json.arr()
+        for m in st.members.iter() {
+            let name = if *m == self.me.id.public { self.me.name.clone() } else { match Contact.get(&self.store, m) { Some(c) => c.label(), None => enc.hex(&m[0..4]) } }
+            members.push(json.obj().with("id_key", json.b64(m)).with("name", Json.Str(name)).with("admin", Json.Bool(st.is_admin(m))).with("me", Json.Bool(*m == self.me.id.public)))
+        }
+        Some(json.obj().with("group_id", json.b64(gid)).with("conv", json.b64(gid)).with("name", Json.Str(st.name.clone())).with("members", members)
+            .with("me_admin", Json.Bool(st.is_admin(&self.me.id.public))).with("me_member", Json.Bool(st.is_member(&self.me.id.public))))
+    }
+
+    pub fn status_json(&self) -> Json {
+        let nat = match &self.portmap.external { Some(a) => json.obj().with("external", Json.Str(a.clone())).with("method", Json.Str(self.portmap.method.clone())), None => Json.Null }
+        json.obj().with("online", Json.Bool(true)).with("port", json.int(self.net.port as i64)).with("direct", json.int(self.direct.len() as i64))
+            .with("relayed", json.int(self.routes.len() as i64)).with("relaying", json.int(self.relays.len() as i64))
+            .with("dht_nodes", json.int(self.dht.node_count() as i64)).with("reachable", Json.Bool(self.dht.reachable))
+            .with("relay_month_bytes", json.int(self.relay_month_bytes() as i64)).with("nat", nat)
+    }
+
+    // ------------------------------------------------------------ 再認証（13.2）
+
+    fn new_reauth_token(&mut self) -> String {
+        let t = enc.base64url(crypto.random_bytes(24).as_slice())
+        let exp = now() + REAUTH_SECS
+        let mut i = 0usize
+        while i < self.rpc.tokens.len() { if self.rpc.tokens[i].1 < now() { let _ = self.rpc.tokens.remove(i) } else { i += 1 } }
+        self.rpc.tokens.push((t.clone(), exp))
+        t
+    }
+
+    /// 印を確かめて消費する
+    fn take_reauth_token(&mut self, p: &Json) -> Result[(), RpcError] {
+        let t = match p.str_of("reauth_token") { Some(t) => t, None => return Err(fail(E_REAUTH, "re-authentication required")) }
+        let mut i = 0usize
+        while i < self.rpc.tokens.len() {
+            if self.rpc.tokens[i].0.as_str() == t.as_str() {
+                let exp = self.rpc.tokens[i].1
+                let _ = self.rpc.tokens.remove(i)
+                if exp >= now() { return Ok(()) }
+                return Err(fail(E_REAUTH, "re-authentication expired"))
+            }
+            i += 1
+        }
+        Err(fail(E_REAUTH, "re-authentication required"))
+    }
+
+    fn has_passphrase(&self) -> bool { std.fs.exists(format("{}/dbkey.salt", self.home).as_str()) }
+
+    /// 再認証。Windows は Windows Hello（UserConsentVerifier）またはパスフレーズ。
+    /// Linux 版はパスフレーズを設定していればその照合、設定していなければ画面での確認（confirm: true）で代える
+    fn reauth(&mut self, p: &Json) -> Result[Json, RpcError] {
+        if self.has_passphrase() {
+            let pass = need_str(p, "passphrase")?
+            let key = match fumi.app.identity.db_key(self.home.as_str(), Some(pass)) { Ok(k) => k, Err(e) => return Err(fail(E_INTERNAL, e.as_str())) }
+            let ok = fumi.base.db.Db.open(format("{}/fumi.db", self.home).as_str(), &key).is_ok()
+            if !ok { return Err(fail(E_REAUTH, "wrong passphrase")) }
+        } else if !p.bool_of("confirm").unwrap_or(false) {
+            return Err(fail(E_REAUTH, "confirmation required"))
+        }
+        let t = self.new_reauth_token()
+        Ok(json.obj().with("reauth_token", Json.Str(t)).with("expires_in", json.int(REAUTH_SECS as i64)))
+    }
+
+    // ------------------------------------------------------------ メソッド（13.2）
+
+    pub fn rpc_call(&mut self, m: &str, p: &Json) -> Result[Json, RpcError] {
+        if m == "system.ping" {
+            return Ok(json.obj().with("version", json.s(fumi.app.platform.VERSION)).with("pid", json.int(fumi.base.sys.pid() as i64)))
+        }
+        if m == "system.shutdown" { self.quit = true; return Ok(json.obj()) }
+        if m == "system.config" {
+            return Ok(json.obj().with("autostart", Json.Str(self.store.setting("autostart"))).with("notify_preview", Json.Str(self.store.setting("notify.preview")))
+                .with("lang", Json.Str(self.store.setting("lang"))))
+        }
+        if m == "system.status" || m == "status.get" { return Ok(self.status_json()) }
+        if m.starts_with("update.") { return self.update_call(m, p) }
+        if m == "me.get" {
+            let mut addrs = json.arr()
+            for a in self.my_addrs().iter() { addrs.push(Json.Str(a.clone())) }
+            return Ok(json.obj().with("name", Json.Str(self.me.name.clone())).with("id_key", json.b64(&self.me.id.public))
+                .with("short", Json.Str(enc.hex(&self.me.id.public[0..4]))).with("port", json.int(self.net.port as i64)).with("addrs", addrs)
+                .with("passphrase", Json.Bool(self.has_passphrase())))
+        }
+        if m == "conversations.list" { return Ok(self.conversations_list(p)) }
+        if m == "messages.page" { return self.messages_page(p) }
+        if m == "messages.search" { return self.messages_search(p) }
+        if m == "messages.send" {
+            let conv = need_bytes(p, "conv")?
+            let text = need_str(p, "text")?
+            if text.is_empty() { return Err(fail(E_PARAMS, "text is empty")) }
+            let id = match self.conv_target(conv.as_slice())? {
+                Target.Direct(c) => self.send_text(&c, text.as_str(), p.bytes_of("reply_to")).map_err(from_err)?,
+                Target.Group(g) => self.send_group_text(g.as_slice(), text.as_str()).map_err(from_err)?,
+            }
+            return Ok(json.obj().with("msg_id", json.b64(id.as_slice())))
+        }
+        if m == "messages.edit" {
+            let id = need_bytes(p, "msg_id")?
+            let text = need_str(p, "text")?
+            let c = self.own_direct_message(id.as_slice())?
+            self.edit_message(&c, id.as_slice(), text.as_str()).map_err(from_err)?
+            self.emit_message("message.updated", id.as_slice())
+            return Ok(json.obj())
+        }
+        if m == "messages.delete" {
+            let id = need_bytes(p, "msg_id")?
+            let c = self.own_direct_message(id.as_slice())?
+            self.delete_message(&c, id.as_slice()).map_err(from_err)?
+            self.emit_message("message.updated", id.as_slice())
+            return Ok(json.obj())
+        }
+        if m == "messages.markRead" {
+            let conv = need_bytes(p, "conv")?
+            match self.conv_target(conv.as_slice())? {
+                Target.Direct(c) => self.mark_read(&c),
+                Target.Group(g) => {
+                    let _ = self.store.db.run_sql("UPDATE messages SET status = ? WHERE conv_id = ? AND status = ?", &[db.int(messaging.ST_READ), db.blob(g.as_slice()), db.int(messaging.ST_RECEIVED)])
+                }
+            }
+            return Ok(json.obj())
+        }
+        if m == "messages.typing" {
+            let conv = need_bytes(p, "conv")?
+            match self.conv_target(conv.as_slice())? { Target.Direct(c) => self.send_typing(&c, p.bool_of("on").unwrap_or(true)), Target.Group(_) => {} }
+            return Ok(json.obj())
+        }
+        if m == "messages.setDisappear" {
+            let conv = need_bytes(p, "conv")?
+            let secs = match p.int_of("seconds") { Some(s) => if s <= 0 { None } else { Some(s as u64) }, None => None }
+            match self.conv_target(conv.as_slice())? {
+                Target.Direct(c) => self.set_disappear(&c, secs).map_err(from_err)?,
+                Target.Group(_) => return Err(fail(E_STATE, "disappearing messages are per contact")),
+            }
+            return Ok(json.obj())
+        }
+        if m == "files.offer" {
+            let conv = need_bytes(p, "conv")?
+            let path = need_str(p, "path")?
+            if !std.fs.exists(path.as_str()) { return Err(fail(E_FILE, "file not found")) }
+            let id = match self.conv_target(conv.as_slice())? {
+                Target.Direct(c) => self.offer_file(&c, path.as_str()).map_err(from_err)?,
+                Target.Group(_) => return Err(fail(E_STATE, "files are sent to one contact at a time")),
+            }
+            return Ok(json.obj().with("file_id", json.b64(id.as_slice())))
+        }
+        if m == "files.accept" { let id = need_bytes(p, "file_id")?; self.accept_file(id.as_slice()); return Ok(json.obj()) }
+        if m == "files.cancel" { let id = need_bytes(p, "file_id")?; self.cancel_file(id.as_slice()); return Ok(json.obj()) }
+        if m == "files.open" {
+            let id = need_bytes(p, "file_id")?
+            let r = match self.store.db.one("SELECT COALESCE(local_path, ''), name, state, direction FROM files WHERE file_id = ?", &[db.blob(id.as_slice())]) { Ok(Some(r)) => r, _ => return Err(fail(E_NOT_FOUND, "no such file")) }
+            let path = r[0].text()
+            if path.is_empty() || !std.fs.exists(path.as_str()) { return Err(fail(E_FILE, "file not found")) }
+            // 実行形式は確認してから開く（F-F-04）
+            if files.is_executable(r[1].text().as_str()) && !p.bool_of("confirm").unwrap_or(false) { return Err(fail(E_CONFIRM, "executable file; confirm before opening")) }
+            fumi.app.platform.open_file(path.as_str()).map_err(from_err)?
+            return Ok(json.obj().with("path", Json.Str(path)))
+        }
+        if m == "files.list" {
+            let mut out = json.arr()
+            match self.store.db.query("SELECT file_id FROM files ORDER BY created_at DESC LIMIT 100", &[]) {
+                Ok(rows) => for r in rows.iter() {
+                    match self.message_json(r[0].blob().as_slice()) { Some(j) => out.push(j), None => {} }
+                },
+                Err(_) => {}
+            }
+            return Ok(out)
+        }
+        if m == "contacts.list" {
+            let mut out = json.arr()
+            for c in Contact.all(&self.store).iter() { out.push(self.contact_json(c)) }
+            return Ok(out)
+        }
+        if m == "contacts.invite.create" {
+            let secs = p.int_of("expires_sec").unwrap_or(86400)
+            if secs < 60 || secs > 604800 { return Err(fail(E_PARAMS, "expires_sec must be 60..604800")) }
+            let code = self.create_invite(secs as u64).map_err(from_err)?
+            let png = fumi.base.qr.png_of(code.to_uppercase().as_str())
+            return Ok(json.obj().with("code", Json.Str(code)).with("qr_png", match png { Some(b) => json.b64(b.as_slice()), None => Json.Null })
+                .with("expires_at", json.int(now() as i64 + secs)))
+        }
+        if m == "contacts.invite.accept" {
+            let code = need_str(p, "code")?
+            let c = self.accept_invite(code.trim()).map_err(from_err)?
+            return Ok(json.obj().with("contact", self.contact_json(&c)))
+        }
+        if m == "contacts.safetyNumber" {
+            let c = self.need_contact(p)?
+            let n = fumi.session.safety.safety_number(&self.me.id.public, &c.id_key)
+            let png = fumi.base.qr.png_of(format("FUMI-SAFETY:{}", n.replace(" ", "")).as_str())
+            return Ok(json.obj().with("number", Json.Str(n)).with("qr_png", match png { Some(b) => json.b64(b.as_slice()), None => Json.Null }))
+        }
+        if m == "contacts.setVerified" {
+            let c = self.need_contact(p)?
+            Contact.set_field(&self.store, &c.id_key, "verified", db.int(if p.bool_of("verified").unwrap_or(true) { 1 } else { 0 }))
+            return Ok(json.obj())
+        }
+        if m == "contacts.block" {
+            let c = self.need_contact(p)?
+            let on = p.bool_of("blocked").unwrap_or(true)
+            Contact.set_field(&self.store, &c.id_key, "blocked", db.int(if on { 1 } else { 0 }))
+            if on { match self.direct.get(&c.device_ref()) { Some(conn) => { let k = *conn; self.net.close(k) }, None => {} } }
+            return Ok(json.obj())
+        }
+        if m == "contacts.rename" {
+            let c = self.need_contact(p)?
+            let name = need_str(p, "name")?
+            if name.chars().count() > 64 { return Err(fail(E_TOO_LONG, "name too long")) }
+            Contact.set_field(&self.store, &c.id_key, "display_name", db.text(name.as_str()))
+            return Ok(json.obj())
+        }
+        if m == "contacts.nearby" {
+            match p.bool_of("on") { Some(on) => self.nearby_set(on), None => {} }
+            let mut out = json.arr()
+            for x in self.nearby_list() { out.push(Json.Str(x)) }
+            return Ok(out)
+        }
+        if m == "groups.list" {
+            let mut out = json.arr()
+            for g in self.groups() { match self.group_json(g.id.as_slice()) { Some(j) => out.push(j), None => {} } }
+            return Ok(out)
+        }
+        if m == "groups.create" {
+            let name = need_str(p, "name")?
+            let mut members = Vec.new()
+            match p.get("members") {
+                Some(Json.Arr(list)) => for x in list.iter() {
+                    let k = match x.as_str() { Some(s) => match enc.unbase64url(s) { Some(b) => crypto.key_from(b.as_slice()), None => None }, None => None }
+                    match k { Some(k) => match Contact.get(&self.store, &k) { Some(c) => members.push(c), None => return Err(fail(E_NOT_FOUND, "no such contact")) }, None => return Err(fail(E_PARAMS, "members must be id_key strings")) }
+                },
+                _ => return Err(fail(E_PARAMS, "missing members")),
+            }
+            let id = self.create_group(name.as_str(), members).map_err(from_err)?
+            return Ok(json.obj().with("group_id", json.b64(id.as_slice())))
+        }
+        if m == "groups.add" { let g = self.need_group(p)?; let c = self.need_contact(p)?; self.group_add(g.as_slice(), &c).map_err(from_err)?; return Ok(json.obj()) }
+        if m == "groups.remove" { let g = self.need_group(p)?; let k = need_key(p, "id_key")?; self.group_remove(g.as_slice(), &k).map_err(from_err)?; return Ok(json.obj()) }
+        if m == "groups.leave" { let g = self.need_group(p)?; self.group_leave(g.as_slice()).map_err(from_err)?; return Ok(json.obj()) }
+        if m == "groups.setAdmin" {
+            let g = self.need_group(p)?
+            let k = need_key(p, "id_key")?
+            self.group_set_admin(g.as_slice(), &k, p.bool_of("admin").unwrap_or(true)).map_err(from_err)?
+            return Ok(json.obj())
+        }
+        if m == "groups.rename" { let g = self.need_group(p)?; let n = need_str(p, "name")?; self.group_rename(g.as_slice(), n.as_str()).map_err(from_err)?; return Ok(json.obj()) }
+        if m == "settings.get" {
+            let k = need_str(p, "key")?
+            if k.starts_with("internal.") { return Err(fail(E_PARAMS, "internal setting")) }
+            return Ok(json.obj().with("key", Json.Str(k.clone())).with("value", Json.Str(self.store.setting(k.as_str()))))
+        }
+        if m == "settings.set" {
+            let k = need_str(p, "key")?
+            let v = need_str(p, "value")?
+            if k.starts_with("internal.") || k.starts_with("restore.") || k.starts_with("update.key") { return Err(fail(E_PARAMS, "read-only setting")) }
+            self.store.set_setting(k.as_str(), v.as_str()).map_err(|e: db.DbError| -> RpcError { fail(E_INTERNAL, e.message.as_str()) })?
+            if k.as_str() == "mdns.enabled" || k.as_str() == "portmap.enabled" { self.say(format("[set] {} = {}", k, v)) }
+            return Ok(json.obj())
+        }
+        if m == "security.reauth" { return self.reauth(p) }
+        if m == "security.showRecoveryPhrase" {
+            self.take_reauth_token(p)?
+            let lang = if self.store.setting("lang").as_str() == "en" { fumi.session.bip39.Lang.En } else { fumi.session.bip39.Lang.Ja }
+            let mut words = json.arr()
+            for w in self.me.recovery_phrase(lang).iter() { words.push(Json.Str(w.clone())) }
+            return Ok(json.obj().with("words", words))
+        }
+        if m == "security.setPassphrase" {
+            // 既にパスフレーズがあるときは変更・解除に再認証を求める
+            if self.has_passphrase() { self.take_reauth_token(p)? }
+            let pass = p.str_of("passphrase").unwrap_or(String.new())
+            let np = if pass.is_empty() { None } else { Some(pass) }
+            fumi.app.identity.change_passphrase(self.home.as_str(), &self.store, np).map_err(from_err)?
+            return Ok(json.obj())
+        }
+        if m == "backup.export" || m == "backup.import" {
+            let path = need_str(p, "path")?
+            let pass = need_str(p, "passphrase")?
+            let n = if m == "backup.export" { self.export_backup(path.as_str(), pass.as_str()) } else { self.import_backup(path.as_str(), pass.as_str()) }
+            return Ok(json.obj().with("messages", json.int(n.map_err(from_err)? as i64)))
+        }
+        if m == "backup.contacts" { self.deposit_contact_backup(); return Ok(json.obj()) }
+        if m == "identity.recreate" {
+            self.take_reauth_token(p)?
+            let id = self.recreate_identity().map_err(from_err)?
+            return Ok(json.obj().with("id", Json.Str(id)))
+        }
+        Err(RpcError { code: E_METHOD, message: format("method not found: {}", m) })
+    }
+}
+
+// ------------------------------------------------------------ 画面・監視プロセス側の接続
+
+/// コアへの接続（画面・監視プロセスが使う）。要求を送り、応答を待つ間に届いたイベントは events にためる
+pub struct RpcClient {
+    pub conn: ipc.Conn
+    pub next_id: i64
+    pub events: Vec[Json]
+}
+
+impl RpcClient {
+    pub fn connect(path: &str, role: &str) -> Result[RpcClient, String] {
+        let conn = ipc.Conn.connect(path)?
+        let mut c = RpcClient { conn: conn, next_id: 1, events: Vec.new() }
+        let _ = c.call("session.hello", json.obj().with("role", json.s(role)), 5000)?
+        Ok(c)
+    }
+
+    /// 要求を送り、結果を待つ
+    pub fn call(&mut self, method: &str, params: Json, timeout_ms: i32) -> Result[Json, String] {
+        let id = self.next_id
+        self.next_id += 1
+        let req = json.obj().with("jsonrpc", json.s("2.0")).with("id", json.int(id)).with("method", json.s(method)).with("params", params)
+        self.conn.send_line(req.encode().as_str())
+        loop {
+            let line = match self.conn.read_line_wait(timeout_ms) { Some(l) => l, None => return Err(String.from("no response from the core")) }
+            let v = match json.parse(line.as_str()) { Ok(v) => v, Err(_) => continue }
+            if v.get("method").is_some() && v.get("id").is_none() { self.events.push(v); continue }
+            if v.int_of("id") != Some(id) { continue }
+            match v.get("error") {
+                Some(e) => return Err(format("{} {}", e.int_of("code").unwrap_or(0), e.str_of("message").unwrap_or(String.new()))),
+                None => {}
+            }
+            return Ok(match v.get("result") { Some(r) => r.clone(), None => Json.Null })
+        }
+    }
+
+    /// イベントを1件待つ（届いていれば直ちに返す）
+    pub fn next_event(&mut self, timeout_ms: i32) -> Option[Json] {
+        if !self.events.is_empty() { return Some(self.events.remove(0)) }
+        loop {
+            let line = self.conn.read_line_wait(timeout_ms)?
+            match json.parse(line.as_str()) { Ok(v) => if v.get("method").is_some() { return Some(v) }, Err(_) => {} }
+        }
+    }
+}

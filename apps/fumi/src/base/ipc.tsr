@@ -1,0 +1,293 @@
+//! プロセス間通信（詳細設計書 13章）。画面・監視プロセスとコアを、改行区切りの JSON-RPC でつなぐ。
+//! Windows 版は名前付きパイプ \\.\pipe\fumi-<SID>（ACL で同じ利用者に限る）を使う。
+//! Linux 版は同じ役割を Unix ドメインソケット（権限 0600 のディレクトリ内）で果たし、
+//! 接続元の検査は SO_PEERCRED（利用者 ID とプロセス ID）と /proc/<pid>/exe で行う。
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32
+    fn listen(fd: i32, backlog: i32) -> i32
+    fn accept4(fd: i32, addr: *mut u8, len: *mut u32, flags: i32) -> i32
+    fn connect(fd: i32, addr: *const u8, len: u32) -> i32
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+    fn send(fd: i32, buf: *const u8, n: usize, flags: i32) -> isize
+    fn close(fd: i32) -> i32
+    fn unlink(path: *const u8) -> i32
+    fn chmod(path: *const u8, mode: u32) -> i32
+    fn getuid() -> u32
+    fn readlink(path: *const u8, buf: *mut u8, n: usize) -> isize
+    fn __errno_location() -> *mut i32
+    fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32
+}
+
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SOCK_NONBLOCK: i32 = 2048
+const SOCK_CLOEXEC: i32 = 524288
+const SOL_SOCKET: i32 = 1
+const SO_PEERCRED: i32 = 17
+const MSG_NOSIGNAL: i32 = 16384
+const EAGAIN: i32 = 11
+const EINTR: i32 = 4
+/// 1行の上限（ファイル名・本文を含む要求でも十分な大きさ）。超えた接続は切る
+pub const MAX_LINE: usize = 4194304
+
+fn errno() -> i32 {
+    // SAFETY: スレッドごとの errno の位置を読むだけ
+    unsafe { std.intrinsics.ptr_read(__errno_location() as *const i32) }
+}
+
+fn cstr(s: &str) -> Vec[u8] {
+    let mut v = Vec.new()
+    v.extend_from_slice(s.as_bytes())
+    v.push(0u8)
+    v
+}
+
+fn sockaddr(path: &str) -> Option[[110]u8] {
+    let p = path.as_bytes()
+    if p.len() >= 108 { return None }
+    let mut a = [0u8; 110]
+    a[0] = 1u8
+    let mut i = 0usize
+    while i < p.len() { a[2 + i] = p[i]; i += 1 }
+    Some(a)
+}
+
+/// 接続元のプロセス（SO_PEERCRED）
+@derive(Debug, Clone, Copy)
+pub struct PeerCred {
+    pub pid: i32
+    pub uid: u32
+}
+
+pub struct Listener {
+    pub fd: i32
+    pub path: String
+}
+
+impl Listener {
+    /// path に待ち受ける。前回の残りは消す。ソケットは所有者だけが読み書きできる
+    pub fn bind(path: &str) -> Result[Listener, String] {
+        let addr = match sockaddr(path) { Some(a) => a, None => return Err(String.from("socket path too long")) }
+        let c = cstr(path)
+        // SAFETY: 引数はすべてこの関数内の有効な領域
+        unsafe {
+            let _ = unlink(c.as_ptr())
+            let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+            if fd < 0 { return Err(format("socket failed ({})", errno())) }
+            if bind(fd, &addr as *const u8, 110u32) != 0 { let e = errno(); let _ = close(fd); return Err(format("bind {} failed ({})", path, e)) }
+            let _ = chmod(c.as_ptr(), 384u32)
+            if listen(fd, 16) != 0 { let e = errno(); let _ = close(fd); return Err(format("listen failed ({})", e)) }
+            Ok(Listener { fd: fd, path: String.from(path) })
+        }
+    }
+
+    /// 待っている接続を1つ受け取る
+    pub fn accept(&self) -> Option[Conn] {
+        // SAFETY: 接続元のアドレスは使わない
+        let fd = unsafe { accept4(self.fd, std.ptr.null_mut[u8](), std.ptr.null_mut[u32](), SOCK_NONBLOCK | SOCK_CLOEXEC) }
+        if fd < 0 { return None }
+        Some(Conn.from_fd(fd))
+    }
+
+    pub fn close(&self) {
+        let c = cstr(self.path.as_str())
+        // SAFETY: 自分の fd と、自分が作ったソケットのパス
+        unsafe { let _ = close(self.fd); let _ = unlink(c.as_ptr()) }
+    }
+}
+
+/// 改行区切りの1接続
+pub struct Conn {
+    pub fd: i32
+    pub inbuf: Vec[u8]
+    pub outbuf: Vec[u8]
+    pub closed: bool
+}
+
+impl Conn {
+    pub fn from_fd(fd: i32) -> Conn { Conn { fd: fd, inbuf: Vec.new(), outbuf: Vec.new(), closed: false } }
+
+    /// path のソケットへ接続する（画面・監視プロセス側）
+    pub fn connect(path: &str) -> Result[Conn, String] {
+        let addr = match sockaddr(path) { Some(a) => a, None => return Err(String.from("socket path too long")) }
+        // SAFETY: addr はこの関数内の有効な sockaddr_un
+        unsafe {
+            let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+            if fd < 0 { return Err(format("socket failed ({})", errno())) }
+            if connect(fd, &addr as *const u8, 110u32) != 0 { let e = errno(); let _ = close(fd); return Err(format("connect {} failed ({})", path, e)) }
+            Ok(Conn.from_fd(fd))
+        }
+    }
+
+    pub fn peer(&self) -> Option[PeerCred] {
+        let mut buf = [0u8; 12]
+        let mut len = 12u32
+        // SAFETY: struct ucred { pid_t pid; uid_t uid; gid_t gid; } は 12 バイト
+        let r = unsafe { getsockopt(self.fd, SOL_SOCKET, SO_PEERCRED, &mut buf as *mut u8, &mut len as *mut u32) }
+        if r != 0 { return None }
+        let pid = fumi.base.sys.read_u32(&buf, 0) as i32
+        let uid = fumi.base.sys.read_u32(&buf, 4)
+        Some(PeerCred { pid: pid, uid: uid })
+    }
+
+    /// 読めるだけ読む。相手が閉じたら closed になる
+    pub fn fill(&mut self) {
+        let mut buf = Vec.repeat_value(0u8, 65536)
+        loop {
+            // SAFETY: buf は 65536 バイトの書込み可能な領域
+            let n = unsafe { read(self.fd, buf.as_mut_ptr(), 65536) }
+            if n == 0 { self.closed = true; return }
+            if n < 0 {
+                let e = errno()
+                if e == EINTR { continue }
+                if e != EAGAIN { self.closed = true }
+                return
+            }
+            self.inbuf.extend_from_slice(&buf.as_slice()[0..n as usize])
+            if self.inbuf.len() > MAX_LINE * 2 { self.closed = true; return }
+            if (n as usize) < 65536 { return }
+        }
+    }
+
+    /// 上限なしで読む（HTTP の本文用）。1回に読むのは最大 max バイト
+    pub fn fill_max(&mut self, max: usize) {
+        let mut buf = Vec.repeat_value(0u8, 65536)
+        let mut got = 0usize
+        while got < max {
+            // SAFETY: buf は 65536 バイトの書込み可能な領域
+            let n = unsafe { read(self.fd, buf.as_mut_ptr(), 65536) }
+            if n == 0 { self.closed = true; return }
+            if n < 0 {
+                let e = errno()
+                if e == EINTR { continue }
+                if e != EAGAIN { self.closed = true }
+                return
+            }
+            self.inbuf.extend_from_slice(&buf.as_slice()[0..n as usize])
+            got += n as usize
+        }
+    }
+
+    /// 受け取った1行（改行を除く）。まだ揃っていなければ None
+    pub fn next_line(&mut self) -> Option[String] {
+        let mut i = 0usize
+        while i < self.inbuf.len() {
+            if self.inbuf[i] == 10u8 {
+                let line = String.from_utf8_lossy(&self.inbuf.as_slice()[0..i])
+                self.inbuf.drain_front(i + 1)
+                return Some(line)
+            }
+            i += 1
+        }
+        if self.inbuf.len() > MAX_LINE { self.closed = true }
+        None
+    }
+
+    /// 1行送る（送り切れない分は outbuf に残り、flush で続きを送る）
+    pub fn send_line(&mut self, line: &str) {
+        self.outbuf.extend_from_slice(line.as_bytes())
+        self.outbuf.push(10u8)
+        self.flush()
+    }
+
+    pub fn flush(&mut self) {
+        while !self.outbuf.is_empty() && !self.closed {
+            // SAFETY: outbuf の範囲を送る。MSG_NOSIGNAL で SIGPIPE を避ける
+            let n = unsafe { send(self.fd, self.outbuf.as_ptr(), self.outbuf.len(), MSG_NOSIGNAL) }
+            if n < 0 {
+                let e = errno()
+                if e == EINTR { continue }
+                if e != EAGAIN { self.closed = true }
+                return
+            }
+            self.outbuf.drain_front(n as usize)
+        }
+    }
+
+    /// 1行を受け取るまで待つ（画面・監視プロセス側のブロッキング接続用）。timeout_ms を過ぎたら None
+    pub fn read_line_wait(&mut self, timeout_ms: i32) -> Option[String] {
+        loop {
+            match self.next_line() { Some(l) => return Some(l), None => {} }
+            if self.closed { return None }
+            if !self.wait_readable(timeout_ms) { return None }
+            self.fill()
+        }
+    }
+
+    pub fn wait_readable(&self, timeout_ms: i32) -> bool { wait_readable(self.fd, timeout_ms) }
+
+    pub fn close(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: 自分の fd
+            unsafe { let _ = close(self.fd) }
+            self.fd = -1
+        }
+        self.closed = true
+    }
+}
+
+/// fd が読めるようになるまで待つ（poll）
+pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
+    // struct pollfd { int fd; short events; short revents; }、POLLIN = 1
+    let mut p = [0u8; 8]
+    let fdb = fd as u32
+    p[0] = (fdb & 255u32) as u8; p[1] = ((fdb >> 8) & 255u32) as u8; p[2] = ((fdb >> 16) & 255u32) as u8; p[3] = ((fdb >> 24) & 255u32) as u8
+    p[4] = 1u8
+    // SAFETY: p は pollfd 1件分
+    unsafe { poll(&mut p as *mut u8, 1u64, timeout_ms) > 0 }
+}
+
+/// 複数の fd のうち読めるものを待つ。読める fd の一覧を返す
+pub fn wait_any(fds: &[]i32, timeout_ms: i32) -> Vec[i32] {
+    let mut p = Vec.repeat_value(0u8, fds.len() * 8)
+    let mut i = 0usize
+    while i < fds.len() {
+        let fdb = fds[i] as u32
+        p[i * 8] = (fdb & 255u32) as u8; p[i * 8 + 1] = ((fdb >> 8) & 255u32) as u8; p[i * 8 + 2] = ((fdb >> 16) & 255u32) as u8; p[i * 8 + 3] = ((fdb >> 24) & 255u32) as u8
+        p[i * 8 + 4] = 1u8
+        i += 1
+    }
+    // SAFETY: p は pollfd fds.len() 件分
+    let n = unsafe { poll(p.as_mut_ptr(), fds.len() as u64, timeout_ms) }
+    let mut out = Vec.new()
+    if n <= 0 { return out }
+    i = 0
+    // revents（6 バイト目からの 2 バイト）が 0 でないもの
+    while i < fds.len() { if p[i * 8 + 6] != 0u8 || p[i * 8 + 7] != 0u8 { out.push(fds[i]) }; i += 1 }
+    out
+}
+
+/// パスの権限を変える（更新した実行ファイルを 0755 にするなど）
+pub fn chmod_path(path: &str, mode: u32) -> bool {
+    let c = cstr(path)
+    // SAFETY: c は NUL 終端
+    unsafe { chmod(c.as_ptr(), mode) == 0 }
+}
+
+pub fn my_uid() -> u32 {
+    // SAFETY: 引数なし
+    unsafe { getuid() }
+}
+
+/// プロセスの実行ファイルのパス（/proc/<pid>/exe）。pid 0 は自分
+pub fn exe_path(pid: i32) -> Option[String] {
+    let p = if pid == 0 { String.from("/proc/self/exe") } else { format("/proc/{}/exe", pid) }
+    let c = cstr(p.as_str())
+    let mut buf = Vec.repeat_value(0u8, 4096)
+    // SAFETY: buf は 4096 バイト
+    let n = unsafe { readlink(c.as_ptr(), buf.as_mut_ptr(), 4096) }
+    if n <= 0 { return None }
+    buf.truncate(n as usize)
+    Some(String.from_utf8_lossy(buf.as_slice()))
+}
+
+/// パスの親ディレクトリ
+pub fn dir_of(p: &str) -> String {
+    let b = p.as_bytes()
+    let mut i = b.len()
+    while i > 0 { i -= 1; if b[i] == 47u8 { return String.from(p.slice(0, i)) } }
+    String.from(".")
+}

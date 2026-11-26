@@ -246,6 +246,7 @@ impl Node {
         if st != ST_FAILED && rank(st) <= rank(old) { return }
         let _ = self.store.db.run_sql("UPDATE messages SET status = ? WHERE msg_id = ?", &[db.int(st), db.blob(msg_id)])
         self.say(format("[status] {} {}", short_id(msg_id), status_name(st)))
+        self.emit_status(msg_id, st)
     }
 
     // ------------------------------------------------------------ 利用者の操作
@@ -356,6 +357,15 @@ impl Node {
     }
 
     pub fn expire_disappearing(&mut self) {
+        // 期限切れの削除を画面へ知らせる（13.3 message.updated）
+        if !self.rpc.clients.is_empty() {
+            match self.store.db.query("SELECT msg_id, conv_id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?", &[db.int(now() as i64)]) {
+                Ok(rows) => for r in rows.iter() {
+                    self.emit("message.updated", fumi.base.json.obj().with("conv", fumi.base.json.b64(r[1].blob().as_slice())).with("msg_id", fumi.base.json.b64(r[0].blob().as_slice())).with("expired", fumi.base.json.Json.Bool(true)))
+                },
+                Err(_) => {}
+            }
+        }
         let _ = self.store.db.run_sql("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?", &[db.int(now() as i64)])
     }
 
@@ -500,7 +510,7 @@ impl Node {
             match (p.data.bytes(0), p.data.text(1)) {
                 (Some(target), Some(text)) => {
                     let n = self.store.db.run_sql("UPDATE messages SET body = ?, edited = 1 WHERE msg_id = ? AND sender = ?", &[db.text(text.as_str()), db.blob(target.as_slice()), db.blob(&c.id_key)]).unwrap_or(0)
-                    if n > 0 { self.say(format("[edit] {} {}: {}", c.label(), short_id(target.as_slice()), text)) }
+                    if n > 0 { self.say(format("[edit] {} {}: {}", c.label(), short_id(target.as_slice()), text)); self.emit_message("message.updated", target.as_slice()) }
                 }
                 _ => {}
             }
@@ -509,7 +519,7 @@ impl Node {
             match p.data.bytes(0) {
                 Some(target) => {
                     let n = self.store.db.run_sql("UPDATE messages SET body = NULL, deleted = 1 WHERE msg_id = ? AND sender = ?", &[db.blob(target.as_slice()), db.blob(&c.id_key)]).unwrap_or(0)
-                    if n > 0 { self.say(format("[delete] {} {}", c.label(), short_id(target.as_slice()))) }
+                    if n > 0 { self.say(format("[delete] {} {}", c.label(), short_id(target.as_slice()))); self.emit_message("message.updated", target.as_slice()) }
                 }
                 None => {}
             }
@@ -529,6 +539,7 @@ impl Node {
             if self.store.setting_on("typing") {
                 let on = p.data.boolean(0).unwrap_or(false)
                 self.say(format("[typing] {} {}", c.label(), if on { "入力中 typing" } else { "停止 stopped" }))
+                self.emit("typing", fumi.base.json.obj().with("conv", fumi.base.json.b64(conv_of(&c.id_key).as_slice())).with("id_key", fumi.base.json.b64(&c.id_key)).with("on", fumi.base.json.Json.Bool(on)))
             }
         } else if t == msg.T_DISAPPEAR {
             let conv = self.ensure_conv(&c.id_key)
@@ -580,6 +591,7 @@ impl Node {
         self.check_gap(c, conv.as_slice(), p.seq)
         let rpl = match &reply { Some(r) => format(" (re {})", short_id(r.as_slice())), None => String.new() }
         self.say(format("[msg] {}: {}{} #{}", c.label(), text, rpl, short_id(p.id.as_slice())))
+        self.emit_message("message.received", p.id.as_slice())
     }
 
     /// 通番の欠落を検出したら再送を要求する（F-M-07）

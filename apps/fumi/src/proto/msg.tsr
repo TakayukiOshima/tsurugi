@@ -59,6 +59,8 @@ pub const F_BACKUP_FETCH: u64 = 22
 pub const F_BACKUP_DATA: u64 = 23
 /// 到達性の確認（詳細設計書 6.1）は DHT のメッセージで行う
 pub const F_RESERVED_24: u64 = 24
+/// 更新パッケージの要求（基本設計書 13.2 の手順 2：直接接続の連絡先から）
+pub const F_UPDATE_REQUEST: u64 = 25
 
 // Hello の対応機能
 pub const FEAT_RELAY: u64 = 1
@@ -315,7 +317,8 @@ impl Invite {
     /// 署名を検証する（期限は呼出し側で確認する）
     pub fn from_code(code: &str) -> Option[Invite] {
         let t = code.trim()
-        if !t.starts_with("fumi:") || t.len() > 4096 { return None }
+        // QR では英数字モードに収めるため大文字（FUMI:…）で表す
+        if !(t.starts_with("fumi:") || t.starts_with("FUMI:")) || t.len() > 4096 { return None }
         let raw = fumi.base.enc.unbase32(t.slice(5, t.len()))?
         let c = Cbor.decode(raw.as_slice()).ok()?
         if c.uint(0)? != 1 { return None }

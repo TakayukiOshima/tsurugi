@@ -152,6 +152,9 @@ CREATE TABLE IF NOT EXISTS peers (
 CREATE TABLE IF NOT EXISTS relay_stats (
   month TEXT NOT NULL, id_key BLOB NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (month, id_key)
 );
+CREATE TABLE IF NOT EXISTS update_files (
+  file_id BLOB PRIMARY KEY, version TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY, value TEXT NOT NULL
 );
@@ -172,6 +175,7 @@ pub fn default_setting(key: &str) -> &'static str {
     if key == "notify.preview" { return "on" }
     if key == "autostart" { return "on" }
     if key == "update.github" { return "on" }
+    if key == "update.p2p" { return "on" }
     if key == "invites.daily_limit" { return "20" }
     if key == "lang" { return "ja" }
     if key == "mdns.enabled" { return "on" }

@@ -7,7 +7,7 @@ IPv6 を無効にしたカーネル（ipv6.disable=1）では msquic がデュ�
 
   python3 tests/e2e.py [--bin target/debug/fumi] [scenario ...]
 """
-import os, re, subprocess, sys, tempfile, threading, time, queue, shutil
+import os, re, subprocess, sys, tempfile, threading, time, queue, shutil, socket, json, base64
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target", "debug", "fumi")
@@ -386,7 +386,215 @@ def scenario_portmap(base):
     a.stop()
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap}
+class Rpc:
+    """コアの JSON-RPC（Unix ドメインソケット、改行区切り）"""
+    def __init__(self, path, role="ui", hello=True):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+        self.s.settimeout(30)
+        self.buf = b""
+        self.next = 1
+        self.events = []
+        if hello:
+            self.call("session.hello", {"role": role})
+
+    def _line(self):
+        while b"\n" not in self.buf:
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError("rpc connection closed")
+            self.buf += d
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def raw(self, text):
+        self.s.sendall(text.encode() + b"\n")
+        return self._line()
+
+    def request(self, method, params=None):
+        i = self.next; self.next += 1
+        self.s.sendall(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}).encode() + b"\n")
+        while True:
+            v = self._line()
+            if "method" in v and "id" not in v:
+                self.events.append(v); continue
+            if v.get("id") == i:
+                return v
+
+    def call(self, method, params=None):
+        v = self.request(method, params)
+        if "error" in v:
+            raise AssertionError(f"{method}: {v['error']}")
+        return v["result"]
+
+    def error(self, method, params=None):
+        v = self.request(method, params)
+        assert "error" in v, f"{method} should fail: {v}"
+        return v["error"]["code"]
+
+    def event(self, method, pred=lambda p: True, timeout=30):
+        deadline = time.time() + timeout
+        while True:
+            for k, e in enumerate(self.events):
+                if e["method"] == method and pred(e["params"]):
+                    return self.events.pop(k)["params"]
+            left = deadline - time.time()
+            if left <= 0:
+                raise AssertionError(f"timed out waiting for event {method}; got {[e['method'] for e in self.events]}")
+            self.s.settimeout(left)
+            try:
+                v = self._line()
+            except socket.timeout:
+                continue
+            finally:
+                self.s.settimeout(30)
+            if "method" in v and "id" not in v:
+                self.events.append(v)
+
+    def close(self):
+        self.s.close()
+
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def qr_text(png_b64):
+    """QR の PNG を読む（OpenCV があれば）。なければ None"""
+    try:
+        import cv2, numpy
+    except ImportError:
+        return None
+    img = cv2.imdecode(numpy.frombuffer(b64d(png_b64), numpy.uint8), cv2.IMREAD_GRAYSCALE)
+    t, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+    return t
+
+
+def scenario_rpc(base):
+    """画面用 JSON-RPC（13章）：認証と役割、会話・メッセージ・イベント、招待と QR、安全番号、再認証、グループ、設定、誤り応答"""
+    env = {"FUMI_RPC_ANY_CLIENT": "1"}
+    a = Peer("alice", base, env); a.init(); a.start()
+    b = Peer("bob", base); b.init(); b.start()
+    sock = os.path.join(a.home, "fumi.sock")
+    ui = Rpc(sock)
+    me = ui.call("me.get")
+    assert me["name"] == "alice" and len(b64d(me["id_key"])) == 32
+    # 誤り応答（JSON-RPC と 14.2 のコード）
+    assert ui.raw("{nope")["error"]["code"] == -32700
+    assert ui.error("no.such") == -32601
+    assert ui.error("messages.page", {}) == -32602
+    r = ui.request("messages.send", {"conv": "AAAA", "text": "x"})
+    assert r["error"]["code"] == 1004 and r["error"]["data"]["message_id"] == "error-1004"
+    # hello の前は呼べない、監視プロセスは system.* と update.* だけ
+    raw = Rpc(sock, hello=False)
+    assert raw.error("contacts.list") == 3004
+    guard = Rpc(sock, role="guard")
+    assert guard.error("contacts.list") == 3004
+    assert guard.call("system.ping")["version"]
+    assert guard.call("update.status")["current"]
+    # 招待（QR 付き）を画面から作り、bob が受け入れる
+    inv = ui.call("contacts.invite.create", {"expires_sec": 3600})
+    assert inv["code"].startswith("fumi:") and inv["qr_png"]
+    q = qr_text(inv["qr_png"])
+    if q is not None:
+        assert q == inv["code"].upper(), "QR does not decode to the invite code"
+        inv["code"] = q
+    b.send(f"/accept {inv['code']}")
+    b.wait(r"\[conn\] alice direct", 30)
+    contacts = []
+    for _ in range(100):
+        contacts = ui.call("contacts.list")
+        if contacts and contacts[0]["connection"] == "direct":
+            break
+        time.sleep(0.1)
+    assert contacts and contacts[0]["name"] == "bob", contacts
+    bob = contacts[0]
+    ui.event("connection.status", lambda p: p["id_key"] == bob["id_key"])
+    # 受信のイベントと、画面からの送信・状態の変化
+    b.send("/msg alice こんにちは from bob")
+    ev = ui.event("message.received", lambda p: p["message"]["text"] == "こんにちは from bob")
+    assert ev["conv"] == bob["conv"] and not ev["message"]["mine"] and ev["message"]["sender_name"] == "bob"
+    # 監視プロセスにも通知用に届く
+    guard.event("message.received", lambda p: p["message"]["text"] == "こんにちは from bob")
+    sent = ui.call("messages.send", {"conv": bob["conv"], "text": "hi bob, via RPC"})
+    b.wait(r"\[msg\] alice: hi bob, via RPC", 20)
+    ui.event("message.status", lambda p: p["msg_id"] == sent["msg_id"] and p["status"] == "delivered")
+    convs = ui.call("conversations.list")
+    assert convs[0]["conv"] == bob["conv"] and convs[0]["last"]["text"] == "hi bob, via RPC" and convs[0]["unread"] == 1, convs
+    page = ui.call("messages.page", {"conv": bob["conv"], "limit": 10})
+    assert [m["text"] for m in page] == ["hi bob, via RPC", "こんにちは from bob"], page
+    older = ui.call("messages.page", {"conv": bob["conv"], "before": page[0]["msg_id"]})
+    assert len(older) == 1 and older[0]["text"] == "こんにちは from bob"
+    ui.call("messages.markRead", {"conv": bob["conv"]})
+    assert ui.call("conversations.list")[0]["unread"] == 0
+    b.wait(r"\[status\] .* 既読 read", 20)
+    found = ui.call("messages.search", {"query": "via RPC"})
+    assert len(found) == 1 and found[0]["msg_id"] == sent["msg_id"]
+    ui.call("messages.edit", {"msg_id": sent["msg_id"], "text": "edited via RPC"})
+    b.wait(r"\[edit\] alice .*: edited via RPC", 20)
+    # 入力中
+    b.send("/typing alice on")
+    ui.event("typing", lambda p: p["on"] and p["conv"] == bob["conv"])
+    # 安全番号（QR 付き）と確認済み
+    sn = ui.call("contacts.safetyNumber", {"id_key": bob["id_key"]})
+    assert re.fullmatch(r"(\d{5} ){11}\d{5}", sn["number"]), sn["number"]
+    q = qr_text(sn["qr_png"])
+    if q:
+        assert q == "FUMI-SAFETY:" + sn["number"].replace(" ", "")
+    ui.call("contacts.setVerified", {"id_key": bob["id_key"], "verified": True})
+    assert ui.call("contacts.list")[0]["verified"]
+    # 復旧フレーズは再認証の印がなければ拒否（13.2）。印は1回だけ使える
+    assert ui.error("security.showRecoveryPhrase", {}) == 3003
+    tok = ui.call("security.reauth", {"confirm": True})["reauth_token"]
+    words = ui.call("security.showRecoveryPhrase", {"reauth_token": tok})["words"]
+    assert len(words) == 24 and " ".join(words) == a.phrase
+    assert ui.error("security.showRecoveryPhrase", {"reauth_token": tok}) == 3003
+    # 設定
+    ui.call("settings.set", {"key": "typing", "value": "off"})
+    assert ui.call("settings.get", {"key": "typing"})["value"] == "off"
+    assert ui.error("settings.set", {"key": "internal.update.manifest", "value": "x"}) == -32602
+    # グループ
+    g = ui.call("groups.create", {"name": "rpcgroup", "members": [bob["id_key"]]})
+    b.wait(r"\[group\] rpcgroup に参加しました", 30)
+    ui.call("messages.send", {"conv": g["group_id"], "text": "hello group"})
+    b.wait(r"\[gmsg\] rpcgroup/alice: hello group", 30)
+    b.send("/gmsg rpcgroup group reply")
+    ev = ui.event("message.received", lambda p: p["message"]["text"] == "group reply")
+    assert ev["conv"] == g["group_id"]
+    gl = ui.call("groups.list")
+    assert gl[0]["name"] == "rpcgroup" and gl[0]["me_admin"] and len(gl[0]["members"]) == 2
+    kinds = sorted(c["kind"] for c in ui.call("conversations.list"))
+    assert kinds == ["direct", "group"], kinds
+    # ファイル（画面から送る）
+    path = os.path.join(base, "note.txt")
+    with open(path, "w") as f:
+        f.write("file via rpc\n")
+    fo = ui.call("files.offer", {"conv": bob["conv"], "path": path})
+    b.wait(r"\[file\] note.txt を受信しました", 30)
+    fl = ui.call("files.list")
+    assert any(x["msg_id"] == fo["file_id"] and x["file"]["name"] == "note.txt" for x in fl)
+    st = ui.call("status.get")
+    assert st["direct"] == 1 and st["online"]
+    # 接続元の検査：Fumi の実行ファイル以外は受け付けない（FUMI_RPC_ANY_CLIENT なしの bob）
+    try:
+        x = Rpc(os.path.join(b.home, "fumi.sock"))
+        rejected = False
+    except (EOFError, ConnectionResetError, BrokenPipeError):
+        rejected = True
+    assert rejected, "a client outside the package must be rejected"
+    # fumi rpc（同じ実行ファイルなので受け付けられる）
+    out = subprocess.run([BIN, "--home", b.home, "rpc", "me.get"], env=b.env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and json.loads(out.stdout)["name"] == "bob", out.stdout + out.stderr
+    # system.shutdown で正常終了する
+    guard.call("system.shutdown")
+    a.proc.wait(timeout=20)
+    assert a.proc.returncode == 0
+    for c in (ui, guard, raw):
+        c.close()
+    b.stop()
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc}
 
 def main():
     global BIN
