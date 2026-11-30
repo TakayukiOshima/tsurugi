@@ -78,7 +78,7 @@ class Node:
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
-            f.write("%s => %s\n" % (k, v.replace("\n", "\\n")))
+            f.write("%s => %s\n" % (k, v.replace("\\", "\\\\").replace("\n", "\\n")))
 
 
 def scenario_apps(tmp):
@@ -144,7 +144,7 @@ def scenario_edit(tmp):
         a.ask("/apply", r"\[ok\] .* を反映しました（切り戻し用のタグ pre-", 600)
         a.ask("/call memo.add_note(text=\"x\")", r"\[ok\] .* => 1")
         a.ask("/call memo.count_notes()", r"\[ok\] memo\.count_notes\(\) => 1")
-        a.ask("/history memo", r"\[log\] \w+ AI AI: メモの件数を返す操作を足して「メモの件数を返す操作を足して」")
+        a.ask("/history memo", r"\[log\] \w+ AI AI: メモの件数を返す操作を足して 「メモの件数を返す操作を足して」")
         a.ask("/rollback memo", r"\[ok\] memo を直前の版に戻しました", 600)
         a.ask("/call memo.count_notes()", r"\[err\] R1: memo に操作 count_notes はありません")
         # 中核のパスは書き換えられない（EDIT-06）

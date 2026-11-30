@@ -201,7 +201,7 @@ pub struct LocalModel {
 }
 
 impl Backend {
-    /// 台本ファイル：各行が「語 => 応答」（応答の中の \n は改行）
+    /// 台本ファイル：各行が「語 => 応答」（応答の中の \n は改行、\\ は \）
     pub fn scripted_from_file(path: &str) -> Option[Backend] {
         if !std.fs.exists(path) { return None }
         Some(Backend.ScriptFile(String.from(path)))
@@ -217,7 +217,7 @@ impl Backend {
                     let r = line.slice(i + 4, line.len())
                     let rb = r.as_bytes()
                     let mut k = 0usize
-                    while k < rb.len() { if k + 1 < rb.len() && rb[k] == 92u8 && rb[k + 1] == 110u8 { resp.push('\n'); k += 2 } else { let st = k; k += 1; while k < rb.len() && (rb[k] & 192u8) == 128u8 { k += 1 }; resp.push_str(r.slice(st, k)) } }
+                    while k < rb.len() { if k + 1 < rb.len() && rb[k] == 92u8 && rb[k + 1] == 92u8 { resp.push('\\'); k += 2 } else if k + 1 < rb.len() && rb[k] == 92u8 && rb[k + 1] == 110u8 { resp.push('\n'); k += 2 } else { let st = k; k += 1; while k < rb.len() && (rb[k] & 192u8) == 128u8 { k += 1 }; resp.push_str(r.slice(st, k)) } }
                     v.push((String.from(line.slice(0, i)), resp))
                 }
                 None => {}
