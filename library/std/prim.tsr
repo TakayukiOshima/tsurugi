@@ -1281,6 +1281,19 @@ impl f64 {
     pub fn max(self, other: f64) -> f64 { if self > other { self } else { other } }
     pub fn sqrt(self) -> f64 { std.intrinsics.sqrt_f64(self as f64) as f64 }
     pub fn floor(self) -> f64 { std.intrinsics.floor_f64(self as f64) as f64 }
+    /// e の self 乗
+    pub fn exp(self) -> f64 { std.math.exp(self as f64) as f64 }
+    /// 自然対数
+    pub fn ln(self) -> f64 { std.math.ln(self as f64) as f64 }
+    pub fn sin(self) -> f64 { std.math.sin(self as f64) as f64 }
+    pub fn cos(self) -> f64 { std.math.cos(self as f64) as f64 }
+    pub fn tanh(self) -> f64 { std.math.tanh(self as f64) as f64 }
+    /// self の e 乗
+    pub fn powf(self, e: f64) -> f64 { std.math.pow(self as f64, e as f64) as f64 }
+    pub fn is_nan(self) -> bool { self != self }
+    /// IEEE 754 のビット列
+    pub fn to_bits(self) -> u64 { std.math.f64_to_bits(self) }
+    pub fn from_bits(b: u64) -> f64 { std.math.f64_from_bits(b) }
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
@@ -1299,6 +1312,19 @@ impl f32 {
     pub fn max(self, other: f32) -> f32 { if self > other { self } else { other } }
     pub fn sqrt(self) -> f32 { std.intrinsics.sqrt_f64(self as f64) as f32 }
     pub fn floor(self) -> f32 { std.intrinsics.floor_f64(self as f64) as f32 }
+    /// e の self 乗
+    pub fn exp(self) -> f32 { std.math.exp(self as f64) as f32 }
+    /// 自然対数
+    pub fn ln(self) -> f32 { std.math.ln(self as f64) as f32 }
+    pub fn sin(self) -> f32 { std.math.sin(self as f64) as f32 }
+    pub fn cos(self) -> f32 { std.math.cos(self as f64) as f32 }
+    pub fn tanh(self) -> f32 { std.math.tanh(self as f64) as f32 }
+    /// self の e 乗
+    pub fn powf(self, e: f32) -> f32 { std.math.pow(self as f64, e as f64) as f32 }
+    pub fn is_nan(self) -> bool { self != self }
+    /// IEEE 754 のビット列
+    pub fn to_bits(self) -> u32 { std.math.f32_to_bits(self) }
+    pub fn from_bits(b: u32) -> f32 { std.math.f32_from_bits(b) }
     pub fn to_string(self) -> String { format("{}", self) }
 }
 

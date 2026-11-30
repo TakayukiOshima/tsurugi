@@ -1,0 +1,3 @@
+// expect: error E6001
+@app(name = "x", version = "1.0", license = "MIT")
+fn main() {}

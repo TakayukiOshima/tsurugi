@@ -270,36 +270,69 @@ impl<'a> Parser<'a> {
         let name = self.ident()?;
         let mut args = vec![];
         if self.eat(K::LParen) {
-            while !self.at(K::RParen) {
-                let t = self.tok();
-                match t.kind {
-                    K::Ident | K::KwExtern | K::KwUnsafe => {
-                        self.bump();
-                        args.push(AttrArg::Ident(Ident { name: self.text_of(t).to_string(), span: t.span }));
-                    }
-                    K::Str => {
-                        self.bump();
-                        let s = self.text_of(t);
-                        let v = lexer::unescape(&s[1..s.len() - 1]).unwrap_or_default();
-                        args.push(AttrArg::Str(String::from_utf8_lossy(&v).into_owned(), t.span));
-                    }
-                    K::Int => {
-                        self.bump();
-                        let v = lexer::parse_int(self.text_of(t)).map(|x| x.0).unwrap_or(0);
-                        args.push(AttrArg::Int(v, t.span));
-                    }
-                    _ => {
-                        self.expected("attribute argument");
-                        return Err(());
-                    }
-                }
-                if !self.eat(K::Comma) {
-                    break;
-                }
-            }
-            self.expect(K::RParen)?;
+            args = self.attr_args(0)?;
         }
         Ok(Attr { name, args, span: at.span.to(self.prev_span()) })
+    }
+
+    /// 属性の引数の並び（開き括弧の直後から閉じ括弧まで）。`key = 値` と `名前(…)` の入れ子を許す
+    fn attr_args(&mut self, depth: u32) -> PResult<Vec<AttrArg>> {
+        let mut args = vec![];
+        while !self.at(K::RParen) {
+            self.skip_nl();
+            if self.at(K::RParen) {
+                break;
+            }
+            let t = self.tok();
+            if t.kind == K::Ident && self.peek_n(1) == K::Eq {
+                self.bump();
+                self.bump();
+                let key = Ident { name: self.text_of(t).to_string(), span: t.span };
+                let v = self.attr_scalar()?;
+                args.push(AttrArg::KeyValue(key, Box::new(v)));
+            } else if t.kind == K::Ident && self.peek_n(1) == K::LParen && depth < 4 {
+                self.bump();
+                self.bump();
+                let n = Ident { name: self.text_of(t).to_string(), span: t.span };
+                let inner = self.attr_args(depth + 1)?;
+                args.push(AttrArg::Nested(n, inner));
+            } else {
+                let v = self.attr_scalar()?;
+                args.push(v);
+            }
+            self.skip_nl();
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.skip_nl();
+        self.expect(K::RParen)?;
+        Ok(args)
+    }
+
+    fn attr_scalar(&mut self) -> PResult<AttrArg> {
+        let t = self.tok();
+        match t.kind {
+            K::Ident | K::KwExtern | K::KwUnsafe => {
+                self.bump();
+                Ok(AttrArg::Ident(Ident { name: self.text_of(t).to_string(), span: t.span }))
+            }
+            K::Str => {
+                self.bump();
+                let s = self.text_of(t);
+                let v = lexer::unescape(&s[1..s.len() - 1]).unwrap_or_default();
+                Ok(AttrArg::Str(String::from_utf8_lossy(&v).into_owned(), t.span))
+            }
+            K::Int => {
+                self.bump();
+                let v = lexer::parse_int(self.text_of(t)).map(|x| x.0).unwrap_or(0);
+                Ok(AttrArg::Int(v, t.span))
+            }
+            _ => {
+                self.expected("attribute argument");
+                Err(())
+            }
+        }
     }
 
     fn item(&mut self) -> PResult<Item> {

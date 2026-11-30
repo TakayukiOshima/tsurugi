@@ -1,0 +1,4 @@
+// expect: error E6002
+@app(name = "x", version = "0.1.0", license = "MIT")
+@permission(everything)
+fn main() {}

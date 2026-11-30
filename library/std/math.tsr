@@ -1,0 +1,49 @@
+//! 浮動小数点の数学関数（C の libm を使う）とビット列との変換。
+//! 利用者は `x.exp()`・`x.sin()`・`f32.from_bits(b)` などのメソッドとして使う。
+
+pub const PI: f64 = 3.141592653589793
+pub const E: f64 = 2.718281828459045
+
+// 以下の libm の関数は、どの引数に対しても未定義動作を起こさない（NaN・無限大を返す）
+
+pub fn exp(x: f64) -> f64 {
+    // SAFETY: libm の exp は任意の f64 を受け付け、メモリに触れない
+    unsafe { std.sys.exp(x) }
+}
+pub fn ln(x: f64) -> f64 {
+    // SAFETY: 同上（負の数には NaN を返す）
+    unsafe { std.sys.log(x) }
+}
+pub fn sin(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.sin(x) }
+}
+pub fn cos(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.cos(x) }
+}
+pub fn tanh(x: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.tanh(x) }
+}
+pub fn pow(x: f64, y: f64) -> f64 {
+    // SAFETY: 同上
+    unsafe { std.sys.pow(x, y) }
+}
+
+pub fn f64_to_bits(x: f64) -> u64 {
+    // SAFETY: f64 と u64 は同じ大きさ（8 バイト）で、どのビット列も u64 として有効
+    unsafe { std.intrinsics.ptr_read(&x as *const f64 as *const u64) }
+}
+pub fn f64_from_bits(b: u64) -> f64 {
+    // SAFETY: 同じ大きさで、どのビット列も f64 として有効（NaN を含む）
+    unsafe { std.intrinsics.ptr_read(&b as *const u64 as *const f64) }
+}
+pub fn f32_to_bits(x: f32) -> u32 {
+    // SAFETY: f32 と u32 は同じ大きさ（4 バイト）
+    unsafe { std.intrinsics.ptr_read(&x as *const f32 as *const u32) }
+}
+pub fn f32_from_bits(b: u32) -> f32 {
+    // SAFETY: 同じ大きさで、どのビット列も f32 として有効
+    unsafe { std.intrinsics.ptr_read(&b as *const u32 as *const f32) }
+}

@@ -1328,6 +1328,33 @@ pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
 ```
 main が Err を返したときの報告（終了コード 1）
 
+```tsurugi
+@derive(Debug, Clone)
+pub struct Output
+```
+子プロセスの実行結果
+
+**`impl Output`**
+
+- `pub fn success(&self) -> bool`
+
+```tsurugi
+@derive(Debug, Clone)
+pub struct Command
+```
+子プロセスの起動設定。`Command.new("tsr")` に引数などを足してから `output()` で実行する
+
+**`impl Command`**
+
+- `pub fn new(program: &str) -> Command`
+- `pub fn arg(&mut self, a: &str)`
+- `pub fn args(&mut self, a: &[]&str)`
+- `pub fn current_dir(&mut self, dir: &str)` — 作業ディレクトリ（空なら親と同じ）
+- `pub fn env(&mut self, key: &str, value: &str)` — 環境変数を追加・上書きする
+- `pub fn stdin(&mut self, data: &[]u8)` — 標準入力に渡すデータ
+- `pub fn timeout_ms(&mut self, ms: u64)` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+- `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待つ。起動できなければ Err
+
 ## `std.env`
 
 コマンドライン引数・環境変数
@@ -1398,6 +1425,27 @@ pub fn remove_file(path: &str) -> Result[(), IoError]
 ```tsurugi
 pub fn rename(from: &str, to: &str) -> Result[(), IoError]
 ```
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct DirEntry
+```
+ディレクトリの1項目（read_dir の結果）
+
+```tsurugi
+pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError]
+```
+ディレクトリの項目を名前順に返す（"." と ".." は含まない）
+
+```tsurugi
+pub fn remove_dir_all(path: &str) -> Result[(), IoError]
+```
+ディレクトリを中身ごと削除する（存在しなければ何もしない）
+
+```tsurugi
+pub fn current_dir() -> Result[String, IoError]
+```
+現在の作業ディレクトリ
 
 ```tsurugi
 pub struct File

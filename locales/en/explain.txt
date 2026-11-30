@@ -92,3 +92,22 @@ Limits can be raised in Tsurugi.toml under `[comptime]` (max_steps / max_memory 
 ## E5001
 An unsafe function (including foreign functions) was called outside an `unsafe` block.
 Check its documented `# Safety` conditions and wrap the call in `unsafe { ... }`.
+
+## E6001
+The arguments of `@app` are invalid. Write `name`, `version` (`MAJOR.MINOR.PATCH`) and `license` as `key = value` (§3.1.2).
+
+## E6002
+Unknown permission kind or parameter in `@permission`. The kinds are storage, user_files, net, p2p, device, apps, ai and notify.
+`net` names exactly one host (no wildcards).
+
+## E6003
+`@app` and `@permission` belong on the root module's `main`. A package that uses `@operation` needs `@app`.
+
+## E6004
+Invalid `@operation` arguments: `desc` is required and `risk` is `normal` or `needs_approval`. Only `pub fn` items can be operations.
+
+## E6005
+An operation argument or return type cannot be checked by the AI shell. Use primitive types, `String`, `Vec[u8]` and similar.
+
+## E6006
+The `undo` operation does not exist, or two operations share a name.

@@ -15,3 +15,73 @@ pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32 {
     eprintln("Error: {:?}", e)
     1
 }
+
+/// 子プロセスの実行結果
+@derive(Debug, Clone)
+pub struct Output {
+    /// 終了コード（シグナルで終わった場合は 128＋シグナル番号）
+    pub status: i32
+    pub stdout: Vec[u8]
+    pub stderr: Vec[u8]
+    /// 時間の上限を超えて強制終了した
+    pub timed_out: bool
+}
+
+impl Output {
+    pub fn success(&self) -> bool { self.status == 0 && !self.timed_out }
+}
+
+/// 子プロセスの起動設定。`Command.new("tsr")` に引数などを足してから `output()` で実行する
+@derive(Debug, Clone)
+pub struct Command {
+    program: String
+    args: Vec[String]
+    cwd: String
+    env: Vec[String]
+    input: Vec[u8]
+    timeout_ms: u64
+}
+
+impl Command {
+    pub fn new(program: &str) -> Command {
+        Command { program: String.from(program), args: Vec.new(), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0 }
+    }
+    pub fn arg(&mut self, a: &str) { self.args.push(String.from(a)) }
+    pub fn args(&mut self, a: &[]&str) { for x in a.iter() { self.args.push(String.from(*x)) } }
+    /// 作業ディレクトリ（空なら親と同じ）
+    pub fn current_dir(&mut self, dir: &str) { self.cwd = String.from(dir) }
+    /// 環境変数を追加・上書きする
+    pub fn env(&mut self, key: &str, value: &str) { self.env.push(format("{}={}", key, value)) }
+    /// 標準入力に渡すデータ
+    pub fn stdin(&mut self, data: &[]u8) { self.input = Vec.from_slice(data) }
+    /// 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+    pub fn timeout_ms(&mut self, ms: u64) { self.timeout_ms = ms }
+
+    /// 実行して終了を待つ。起動できなければ Err
+    pub fn output(&self) -> Result[Output, std.fs.IoError] {
+        let mut argv = Vec[u8].new()
+        argv.extend_from_slice(self.program.as_bytes())
+        argv.push(0u8)
+        for a in self.args.iter() { argv.extend_from_slice(a.as_bytes()); argv.push(0u8) }
+        let mut envb = Vec[u8].new()
+        for e in self.env.iter() { envb.extend_from_slice(e.as_bytes()); envb.push(0u8) }
+        let mut res = [0i32; 2]
+        // SAFETY: すべてのバッファは有効なスライス。ランタイムは成功時に malloc した出力領域（空なら null）を返すので、
+        // Vec にコピーしてから free する
+        unsafe {
+            let mut op = std.ptr.null_mut[u8]()
+            let mut ol = 0usize
+            let mut ep = std.ptr.null_mut[u8]()
+            let mut el = 0usize
+            let r = std.sys.tsr_process_run(argv.as_ptr(), argv.len(), self.args.len() + 1, self.cwd.as_ptr(), self.cwd.len(),
+                envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms,
+                &mut res as *mut i32, &mut op as *mut *mut u8, &mut ol as *mut usize, &mut ep as *mut *mut u8, &mut el as *mut usize)
+            if r != 0 { return Err(std.fs.IoError { path: self.program.clone() }) }
+            let mut out = Vec.new()
+            let mut err = Vec.new()
+            if !op.is_null() { out = Vec.from_slice(std.intrinsics.slice_from_raw_parts(op as *const u8, ol)); std.sys.free(op) }
+            if !ep.is_null() { err = Vec.from_slice(std.intrinsics.slice_from_raw_parts(ep as *const u8, el)); std.sys.free(ep) }
+            Ok(Output { status: res[0], stdout: out, stderr: err, timed_out: res[1] != 0 })
+        }
+    }
+}

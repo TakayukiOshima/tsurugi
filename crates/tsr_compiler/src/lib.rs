@@ -1,4 +1,5 @@
 //! Tsurugi コンパイラ本体：名前解決 → 型検査 → MIR → 借用検査 → 単相化 → コード生成
+pub mod appmanifest;
 pub mod collect;
 pub mod ctx;
 pub mod derive;

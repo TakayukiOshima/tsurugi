@@ -1,0 +1,5 @@
+// expect: error E6006
+@app(name = "x", version = "0.1.0", license = "MIT")
+fn main() {}
+@operation(desc = "d", undo = nothing)
+pub fn f() -> Result[(), String] { Ok(()) }

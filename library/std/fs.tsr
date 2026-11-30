@@ -96,6 +96,60 @@ pub fn rename(from: &str, to: &str) -> Result[(), IoError] {
     Ok(())
 }
 
+/// ディレクトリの1項目（read_dir の結果）
+@derive(Debug, Clone, Eq)
+pub struct DirEntry {
+    pub name: String
+    pub is_dir: bool
+}
+
+fn cmp_entry(a: &DirEntry, b: &DirEntry) -> std.cmp.Ordering { a.name.cmp(&b.name) }
+
+/// ディレクトリの項目を名前順に返す（"." と ".." は含まない）
+pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError] {
+    let mut out = Vec.new()
+    // SAFETY: ランタイムは成功時に malloc した len バイトの領域（種別＋名前＋NUL の並び）を返す。読み終えたら free する
+    unsafe {
+        let mut len = 0usize
+        let p = std.sys.tsr_read_dir(path.as_ptr(), path.len(), &mut len as *mut usize)
+        if p.is_null() { return Err(IoError { path: String.from(path) }) }
+        let b = std.intrinsics.slice_from_raw_parts(p as *const u8, len)
+        let mut i = 0usize
+        while i < len {
+            let kind = b[i]
+            let start = i + 1
+            let mut end = start
+            while end < len && b[end] != 0u8 { end += 1 }
+            out.push(DirEntry { name: String.from_utf8_lossy(&b[start..end]), is_dir: kind == 100u8 })
+            i = end + 1
+        }
+        std.sys.free(p)
+    }
+    out.sort_by(cmp_entry)
+    Ok(out)
+}
+
+/// ディレクトリを中身ごと削除する（存在しなければ何もしない）
+pub fn remove_dir_all(path: &str) -> Result[(), IoError] {
+    // SAFETY: path は有効なスライスで、ランタイムは長さだけを読む
+    let r = unsafe { std.sys.tsr_remove_dir_all(path.as_ptr(), path.len()) }
+    if r != 0 { return Err(IoError { path: String.from(path) }) }
+    Ok(())
+}
+
+/// 現在の作業ディレクトリ
+pub fn current_dir() -> Result[String, IoError] {
+    // SAFETY: ランタイムは malloc した len バイトの領域を返す。String にコピーしてから free する
+    unsafe {
+        let mut len = 0usize
+        let p = std.sys.tsr_getcwd(&mut len as *mut usize)
+        if p.is_null() { return Err(IoError { path: String.from(".") }) }
+        let s = String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(p as *const u8, len))
+        std.sys.free(p)
+        Ok(s)
+    }
+}
+
 /// 開いたファイル。位置を指定して読み書きする（大きなファイルを全体を読まずに扱う）
 pub struct File {
     fd: i32

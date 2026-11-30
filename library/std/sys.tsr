@@ -31,4 +31,15 @@ extern "C" {
     pub fn tsr_file_close(fd: i32) -> i32
     pub fn tsr_write_file_private(path: *const u8, path_len: usize, data: *const u8, len: usize) -> i32
     pub fn tsr_alloc_failed(size: usize) -> !
+    // libm（std.math から使う）
+    pub fn exp(x: f64) -> f64
+    pub fn log(x: f64) -> f64
+    pub fn sin(x: f64) -> f64
+    pub fn cos(x: f64) -> f64
+    pub fn tanh(x: f64) -> f64
+    pub fn pow(x: f64, y: f64) -> f64
+    pub fn tsr_read_dir(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8
+    pub fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32
+    pub fn tsr_getcwd(out_len: *mut usize) -> *mut u8
+    pub fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32
 }

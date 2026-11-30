@@ -1,0 +1,4 @@
+// expect: error E6003
+fn main() {}
+@operation(desc = "d")
+pub fn f() -> Result[(), String] { Ok(()) }

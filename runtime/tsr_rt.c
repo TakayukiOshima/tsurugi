@@ -11,6 +11,11 @@
 #include <time.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #if defined(__GLIBC__)
 #include <execinfo.h>
 #endif
@@ -253,6 +258,176 @@ int64_t tsr_file_len(int32_t fd) {
 
 int32_t tsr_file_sync(int32_t fd) { return fsync(fd) == 0 ? 0 : -1; }
 int32_t tsr_file_close(int32_t fd) { return close(fd) == 0 ? 0 : -1; }
+
+/* ディレクトリの項目一覧。各項目は「種別（'d' / 'f'）＋名前＋\0」を連ねた malloc 領域で返す。"." と ".." は含めない */
+uint8_t *tsr_read_dir(const uint8_t *path, size_t path_len, size_t *out_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return NULL;
+    DIR *d = opendir(p);
+    if (!d) return NULL;
+    size_t cap = 256, len = 0;
+    uint8_t *buf = malloc(cap);
+    if (!buf) { closedir(d); return NULL; }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        size_t n = strlen(e->d_name);
+        int is_dir = 0;
+        if (e->d_type == DT_DIR) is_dir = 1;
+        else if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) {
+            char full[4096];
+            struct stat st;
+            if (snprintf(full, sizeof full, "%s/%s", p, e->d_name) < (int)sizeof full && stat(full, &st) == 0) is_dir = S_ISDIR(st.st_mode);
+        }
+        while (len + n + 2 > cap) {
+            cap *= 2;
+            uint8_t *nb = realloc(buf, cap);
+            if (!nb) { free(buf); closedir(d); return NULL; }
+            buf = nb;
+        }
+        buf[len++] = is_dir ? 'd' : 'f';
+        memcpy(buf + len, e->d_name, n);
+        len += n;
+        buf[len++] = 0;
+    }
+    closedir(d);
+    *out_len = len;
+    return buf;
+}
+
+static int remove_tree(const char *p) {
+    struct stat st;
+    if (lstat(p, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(p) == 0 ? 0 : -1;
+    DIR *d = opendir(p);
+    if (!d) return -1;
+    struct dirent *e;
+    int rc = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        char full[4096];
+        if (snprintf(full, sizeof full, "%s/%s", p, e->d_name) >= (int)sizeof full) { rc = -1; continue; }
+        if (remove_tree(full) != 0) rc = -1;
+    }
+    closedir(d);
+    if (rmdir(p) != 0) rc = -1;
+    return rc;
+}
+
+/* ディレクトリを中身ごと削除する（存在しなければ成功）。シンボリックリンクはたどらない */
+int32_t tsr_remove_dir_all(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (path_cstr(p, sizeof p, path, path_len)) return -1;
+    return remove_tree(p);
+}
+
+static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    while (*len + n > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        uint8_t *nb = realloc(*buf, nc);
+        if (!nb) return -1;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    return 0;
+}
+
+/* 子プロセスを実行し、終了を待って標準出力・標準エラー出力を集める。
+ * argv・envp は「\0 で終わる文字列」を連ねたもの（envp は追加・上書きする変数 "K=V"）。
+ * timeout_ms > 0 で時間を超えたら SIGKILL する。戻り値：0=実行した、-1=起動できなかった。
+ * res[0]=終了コード（シグナルなら 128+番号）、res[1]=時間切れなら 1 */
+int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
+                        const uint8_t *cwd, size_t cwd_len,
+                        const uint8_t *env_buf, size_t env_len, size_t envc,
+                        const uint8_t *in, size_t in_len, uint64_t timeout_ms,
+                        int32_t *res, uint8_t **out, size_t *out_len, uint8_t **err, size_t *err_len) {
+    if (argc == 0) return -1;
+    char **argv = calloc(argc + 1, sizeof(char *));
+    char *abuf = malloc(argv_len + 1);
+    char *ebuf = malloc(env_len + 1);
+    if (!argv || !abuf || !ebuf) { free(argv); free(abuf); free(ebuf); return -1; }
+    memcpy(abuf, argv_buf, argv_len);
+    abuf[argv_len] = 0;
+    memcpy(ebuf, env_buf, env_len);
+    ebuf[env_len] = 0;
+    size_t off = 0;
+    for (size_t i = 0; i < argc; i++) { argv[i] = abuf + off; off += strlen(abuf + off) + 1; }
+    char dir[4096];
+    int has_dir = cwd_len > 0 && path_cstr(dir, sizeof dir, cwd, cwd_len) == 0;
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin) || pipe(pout) || pipe(perr)) { free(argv); free(abuf); free(ebuf); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { free(argv); free(abuf); free(ebuf); return -1; }
+    if (pid == 0) {
+        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        setpgid(0, 0);
+        if (has_dir && chdir(dir) != 0) _exit(127);
+        size_t eo = 0;
+        for (size_t i = 0; i < envc; i++) { putenv(ebuf + eo); eo += strlen(ebuf + eo) + 1; }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pin[0]); close(pout[1]); close(perr[1]);
+    fcntl(pin[1], F_SETFL, O_NONBLOCK);
+    signal(SIGPIPE, SIG_IGN);
+    size_t in_off = 0;
+    if (in_len == 0) { close(pin[1]); pin[1] = -1; }
+    uint8_t *ob = NULL, *eb = NULL;
+    size_t ol = 0, oc = 0, el = 0, ec = 0;
+    int open_out = 1, open_err = 1, timed_out = 0;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (open_out || open_err) {
+        struct pollfd fds[3];
+        int nf = 0, iout = -1, ierr = -1, iin = -1;
+        if (open_out) { fds[nf].fd = pout[0]; fds[nf].events = POLLIN; iout = nf++; }
+        if (open_err) { fds[nf].fd = perr[0]; fds[nf].events = POLLIN; ierr = nf++; }
+        if (pin[1] >= 0) { fds[nf].fd = pin[1]; fds[nf].events = POLLOUT; iin = nf++; }
+        int wait_ms = 100;
+        int r = poll(fds, nf, wait_ms);
+        if (r < 0 && errno != EINTR) break;
+        uint8_t tmp[65536];
+        if (iout >= 0 && (fds[iout].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(pout[0], tmp, sizeof tmp);
+            if (n > 0) append_buf(&ob, &ol, &oc, tmp, (size_t)n); else { open_out = 0; close(pout[0]); }
+        }
+        if (ierr >= 0 && (fds[ierr].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(perr[0], tmp, sizeof tmp);
+            if (n > 0) append_buf(&eb, &el, &ec, tmp, (size_t)n); else { open_err = 0; close(perr[0]); }
+        }
+        if (iin >= 0 && (fds[iin].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t n = write(pin[1], in + in_off, in_len - in_off);
+            if (n > 0) in_off += (size_t)n;
+            if (n < 0 && errno != EAGAIN) in_off = in_len;
+            if (in_off >= in_len) { close(pin[1]); pin[1] = -1; }
+        }
+        if (timeout_ms > 0) {
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            uint64_t el_ms = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000ull + (uint64_t)((t1.tv_nsec - t0.tv_nsec) / 1000000);
+            if (el_ms > timeout_ms && !timed_out) { timed_out = 1; kill(-pid, SIGKILL); kill(pid, SIGKILL); }
+        }
+    }
+    if (pin[1] >= 0) close(pin[1]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    res[0] = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    res[1] = timed_out;
+    *out = ob; *out_len = ol; *err = eb; *err_len = el;
+    free(argv); free(abuf); free(ebuf);
+    return 0;
+}
+
+/* 現在の作業ディレクトリ（malloc 領域） */
+uint8_t *tsr_getcwd(size_t *out_len) {
+    char *p = getcwd(NULL, 0);
+    if (!p) return NULL;
+    *out_len = strlen(p);
+    return (uint8_t *)p;
+}
 
 uint64_t tsr_clock_realtime_ns(void) {
     struct timespec ts;

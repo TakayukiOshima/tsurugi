@@ -21,3 +21,7 @@ lint-unused-mut = variable `{ $name }` does not need to be mutable
 lint-unsafe-fn-no-safety = unsafe function `{ $name }` has no `# Safety` section in its documentation comment
 comptime-eval-failed = evaluation of { $what } failed: { $detail }
 comptime-panic = evaluation of { $what } panicked: { $detail }
+manifest-invalid = invalid app manifest attribute: { $detail }
+manifest-risky-normal = operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval`
+driver-manifest-written = wrote the manifest to { $path }
+driver-no-app = this package has no `@app` attribute

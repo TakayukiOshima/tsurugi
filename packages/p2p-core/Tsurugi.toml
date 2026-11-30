@@ -1,0 +1,9 @@
+[package]
+name = "p2p-core"
+version = "1.0.0"
+edition = "2031"
+license = "MIT"
+
+[native]
+# libsodium（署名・鍵交換・AEAD・SHA-256）
+link = ["sodium"]

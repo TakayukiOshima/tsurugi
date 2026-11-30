@@ -113,3 +113,22 @@ Tsurugi では `a < b < c` は書けません（C のように `(a < b) < c` と
 ## E5001
 unsafe 関数（外部関数を含む）を `unsafe` ブロックの外で呼びました。
 文書化された安全条件（`# Safety` 節）を確認し、`unsafe { ... }` で囲んでください。
+
+## E6001
+`@app` の引数が正しくありません。`name`・`version`（`MAJOR.MINOR.PATCH`）・`license` を `キー = 値` の形で書いてください（§3.1.2）。
+
+## E6002
+`@permission` の権限の種類またはパラメータが正しくありません。使える種類は storage・user_files・net・p2p・device・apps・ai・notify です。
+`net` の宛先は1つの完全なホスト名で書きます（ワイルドカード不可）。
+
+## E6003
+`@app`・`@permission` はルートモジュールの `main` 関数に付けます。`@operation` を使うパッケージには `@app` が必要です。
+
+## E6004
+`@operation` の引数が正しくありません。`desc` は必須、`risk` は `normal` か `needs_approval` です。`@operation` は公開関数にだけ付けられます。
+
+## E6005
+操作 API の引数・戻り値に、AI シェルが検査できない型を使っています。基本型・`String`・`Vec[u8]` などに変換してください。
+
+## E6006
+`undo` に指定した操作が見つからないか、同じ名前の操作が2つあります。

@@ -172,9 +172,14 @@ impl<'t> Lowerer<'t> {
             ast::ExprKind::SelfType => self.scope.self_ty.clone().map(Target::Type),
             ast::ExprKind::IndexOrGeneric(base, args) => {
                 let b = self.classify(base)?;
+                // 定数（配列の定数など）への `[…]` は添字。引数を型として解釈しようとしない
+                if let Target::Value(Res::Def(d), None) = &b {
+                    if self.tcx.def(*d).kind == DefKind::Const {
+                        return None;
+                    }
+                }
                 let generics = self.index_args_as_generics(args)?;
                 match b {
-                    Target::Value(Res::Def(d), None) if self.tcx.def(d).kind == DefKind::Const => None,
                     Target::Value(r, None) => Some(Target::Value(r, Some(generics))),
                     Target::TypeRelative(t, n, None) => Some(Target::TypeRelative(t, n, Some(generics))),
                     Target::Type(t) => {

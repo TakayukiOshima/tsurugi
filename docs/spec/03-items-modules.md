@@ -25,7 +25,38 @@
 | `@lang("…")` | 標準ライブラリ内部 | 言語機能と結び付く項目（言語項目）を示す。利用者コードでは使わない |
 | `@intrinsic` | 標準ライブラリ内部 | 組込み関数の宣言（§11.6） |
 
+| `@app(name = "…", version = "…", license = "…", description = "…")` | ルートモジュールの `main` | アプリのマニフェスト（§3.1.2） |
+| `@permission(種類(…))` | ルートモジュールの `main` | アプリが要求する権限（§3.1.2） |
+| `@operation(desc = "…", risk = …, undo = …)` | 公開関数 | AI から呼び出せる操作 API（§3.1.2） |
+
 利用者が定義できる属性はない。上記以外の属性名は将来の版のために予約する。
+
+属性の引数は、識別子・文字列・整数のほか、`キー = 値`（値は識別子・文字列・整数）と、`名前(引数, …)` の入れ子（4段まで）を書ける。
+
+### 3.1.2 アプリのマニフェスト属性
+
+Tsumugi（P2P 分散 AI OS）のアプリは、マニフェストと操作 API をソースに属性として書く。別ファイルにするとソースと食い違うためである。`tsr check`・`tsr build`・`tsr manifest` が検査し、`tsr build` は `target/<プロファイル>/manifest.cbor`（決定的 CBOR）と `manifest.json` を出力する。
+
+```tsurugi
+@app(name = "家計簿", version = "1.2.0", license = "MIT")
+@permission(user_files(read_write, scope = "user_selected"))
+@permission(notify)
+fn main() { … }
+
+@operation(desc = "支出を1件追加する", risk = normal, undo = remove_expense)
+pub fn add_expense(date: String, amount: i64, category: String) -> Result[u64, AppError] { … }
+
+@operation(desc = "指定した月の支出をすべて削除する", risk = needs_approval)
+pub fn delete_month(month: String) -> Result[u32, AppError] { … }
+```
+
+1. `@app` と `@permission` はルートモジュールの `main` にだけ付けられる（E6003）。`@app` には `name`・3段の `version`・`license` が必要（E6001）。
+2. 権限の種類は `storage`・`user_files(read | read_write, scope = "…")`・`net(host = "…")`（宛先は1つ、ワイルドカード不可）・`p2p`・`device(camera | microphone | location)`・`apps(target = "…", operation = "…")`・`ai(local | distributed)`・`notify` である。それ以外は E6002。
+3. `@operation` は公開関数にだけ付けられ、`desc` が必要。`risk` は `normal`（既定）か `needs_approval`（E6004）。
+4. 操作の引数・戻り値（`Result[T, E]` なら `T`）は、AI シェルが実行前に型を検査できる型（`bool`・整数・`f64`・`String`・`&str`・`Vec[u8]`・`Vec[String]`・`Vec[i64]`・`()` と、それらの `Option`）に限る（E6005）。ジェネリクスは不可。
+5. `undo` は同じパッケージの `@operation` を指す（E6006）。
+6. 名前に削除・送信・決済・権限変更を表す語（`delete`・`remove`・`send`・`pay`・`grant` など）を含む操作に `risk = normal` を付けると警告する（W0020）。ただし他の操作の `undo` に指定された操作は除く。
+7. マニフェストには、呼び出している外部パッケージのモジュール（`uses`、標準ライブラリを除く）と unsafe ブロックの数も記録する。Tsumugi はこれを宣言された権限と照合する。
 
 > **[v0.1 実装]** 未知の属性は診断なしに無視される。
 

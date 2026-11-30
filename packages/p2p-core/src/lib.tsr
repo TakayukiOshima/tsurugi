@@ -1,0 +1,27 @@
+//! p2p-core：ピュア P2P の共通基盤（Tsumugi 詳細設計書 3章、Fumi と共通）。
+//!
+//! Fumi（メッセージアプリ）と Tsumugi（P2P 分散 AI OS）が同じ版を使う独立パッケージ。どちらの製品名も含まない中立な名前にしている。
+//! OS に依存する処理は `platform` に閉じ込め、Linux 版を同梱する（Kura 版・Windows 版は同じ関数を実装して差し替える）。
+//!
+//! | サブモジュール | 責務 |
+//! |---|---|
+//! | cbor | 決定的 CBOR（署名対象）と外部入力の厳格な復号 |
+//! | crypto | Ed25519・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・SHA-256・BLAKE2s・HKDF |
+//! | identity | 鍵ペア、NodeId、用途タグ付きの署名 |
+//! | noise | Noise_XX_25519_ChaChaPoly_BLAKE2s のハンドシェイクと暗号化 |
+//! | transport | UDP 上の信頼性付き転送（再送・CUBIC 相当の輻輳制御） |
+//! | mux | チャネルとストリームの多重化、優先度と最低保証帯域 |
+//! | dht | Kademlia DHT（k=20、α=3） |
+//! | nat | ホールパンチングと中継 |
+//! | liveness | 生存確認、往復時間、時刻差 |
+//! | platform | OS 依存部分（ソケット、時刻、乱数、鍵の保管、LAN 内の自動検出） |
+//! | endpoint | 以上をまとめた1ノードの通信口 |
+//!
+//! 版は「大・中・小」の3段とし、通信形式を変える変更は「大」を上げる（詳細設計書 3.1）。
+
+pub const VERSION_MAJOR: u32 = 1
+pub const VERSION_MINOR: u32 = 0
+pub const VERSION_PATCH: u32 = 0
+
+/// 対応するプロトコルの「大」版（現行版と直前の版。基本設計書 3.3）
+pub const SUPPORTED_MAJORS: [2]u32 = [1, 0]

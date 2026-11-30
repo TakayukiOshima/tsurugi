@@ -21,6 +21,21 @@ pub enum AttrArg {
     Ident(Ident),
     Str(String, Span),
     Int(u128, Span),
+    /// `key = 値`（マニフェスト属性 `@app(name = "…")` など）
+    KeyValue(Ident, Box<AttrArg>),
+    /// `名前(引数, …)`（`@permission(user_files(read_write))` など）
+    Nested(Ident, Vec<AttrArg>),
+}
+
+impl AttrArg {
+    pub fn span(&self) -> Span {
+        match self {
+            AttrArg::Ident(i) => i.span,
+            AttrArg::Str(_, s) | AttrArg::Int(_, s) => *s,
+            AttrArg::KeyValue(k, v) => k.span.to(v.span()),
+            AttrArg::Nested(n, a) => a.last().map(|x| n.span.to(x.span())).unwrap_or(n.span),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
