@@ -1,0 +1,4 @@
+//! Tsumugi（紡）— P2P 分散 AI OS（Linux 上の試作版）
+fn main() {
+    println("tsumugi")
+}

@@ -1,0 +1,12 @@
+[package]
+name = "tsumugi"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[dependencies]
+# ピュア P2P の共通基盤（Fumi と共通）
+p2p-core = { path = "../../packages/p2p-core" }
+
+[native]
+link = ["sodium"]

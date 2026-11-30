@@ -8,7 +8,7 @@
 use fumi.base.quic.{Quic, QEvent}
 use fumi.base.crypto
 use fumi.base.crypto.Key
-use fumi.proto.cbor.Cbor
+use p2p_core.cbor.Cbor
 use fumi.proto.msg
 use fumi.proto.msg.Hello
 

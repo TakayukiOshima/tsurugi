@@ -5,7 +5,7 @@
 use fumi.base.crypto
 use fumi.base.crypto.Key
 use fumi.base.db
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 use fumi.proto.msg
 use fumi.app.node.{Node, RelaySession, now}
 use fumi.app.contacts.Contact

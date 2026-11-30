@@ -3,7 +3,7 @@
 
 use fumi.base.crypto
 use fumi.base.crypto.{DhKey, Key}
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 
 pub const MAX_SKIP: u64 = 1000
 pub const SKIP_KEEP_SECS: u64 = 1209600

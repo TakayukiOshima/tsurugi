@@ -4,7 +4,7 @@
 
 use fumi.base.crypto
 use fumi.base.crypto.Key
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 use fumi.net.peer.Net
 
 pub const K: usize = 20
@@ -87,24 +87,12 @@ pub struct Dht {
     pub results: Vec[LookupResult]
 }
 
-fn xor(a: &Key, b: &Key) -> Key {
-    let mut o = [0u8; 32]
-    let mut i = 0usize
-    while i < 32 { o[i] = a[i] ^ b[i]; i += 1 }
-    o
-}
+// XOR 距離と区間の番号は p2p-core（Tsumugi と共通の Kademlia 実装）のものを使う
+fn xor(a: &Key, b: &Key) -> Key { p2p_core.dht.xor(a, b) }
 
 fn bucket_index(a: &Key, b: &Key) -> usize {
-    let d = xor(a, b)
-    let mut i = 0usize
-    while i < 32 {
-        if d[i] != 0u8 {
-            let mut bit = 0usize
-            while bit < 8 { if (d[i] & (128u8 >> bit as u8)) != 0u8 { return i * 8 + bit }; bit += 1 }
-        }
-        i += 1
-    }
-    255
+    let c = p2p_core.dht.common_prefix(a, b)
+    if c >= 256 { 255 } else { c }
 }
 
 fn now_s() -> u64 { std.time.unix_secs() }

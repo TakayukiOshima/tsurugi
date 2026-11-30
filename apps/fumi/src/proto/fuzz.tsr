@@ -3,7 +3,7 @@
 //! パニックせずに拒否（または正しく復号）することを確かめる。CI では回数を増やして毎日実行する。
 
 use fumi.base.crypto
-use fumi.proto.cbor.Cbor
+use p2p_core.cbor.Cbor
 use fumi.proto.msg
 
 fn rnd(n: u64) -> u64 { if n == 0 { 0 } else { crypto.random_u64() % n } }
@@ -46,7 +46,7 @@ fn fuzz_decoders() {
     let inv_cbor = inv.to_cbor().encode()
     let code = inv.to_code()
     let env = msg.Envelope { kind: msg.KIND_DIRECT, to: crypto.random_bytes(8), body: crypto.random_bytes(40) }.encode()
-    let pay = msg.Payload.new(1, msg.T_TEXT, fumi.proto.cbor.text("こんにちは")).encode()
+    let pay = msg.Payload.new(1, msg.T_TEXT, p2p_core.cbor.text("こんにちは")).encode()
     let dev = crypto.SignKey.generate()
     let idk = crypto.SignKey.generate()
     let dl = msg.DeviceList.signed(&idk, 1, Vec.from_slice(&[msg.Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
@@ -58,7 +58,7 @@ fn fuzz_decoders() {
     let bundle = inv.bundle.encode_with_addrs(&[String.from("192.0.2.1:1")], "x")
     let mut own = fumi.session.sender_keys.OwnSenderKey.generate(1)
     let gb = own.encrypt(b"0123456789abcdef", &dev.public, b"plain").encode()
-    let frame = msg.frame(msg.F_FETCH, fumi.proto.cbor.bytes(b"x"))
+    let frame = msg.frame(msg.F_FETCH, p2p_core.cbor.bytes(b"x"))
     let seeds = [inv_cbor, env, pay, hello.clone(), gop, bundle, gb, frame]
     let n = iterations()
     let mut i = 0u64

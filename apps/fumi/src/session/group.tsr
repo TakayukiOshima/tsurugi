@@ -3,7 +3,7 @@
 
 use fumi.base.crypto
 use fumi.base.crypto.{Key, SignKey}
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 use fumi.proto.msg
 
 pub const MAX_MEMBERS: usize = 50

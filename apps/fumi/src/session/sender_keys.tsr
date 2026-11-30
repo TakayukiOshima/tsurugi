@@ -4,7 +4,7 @@
 
 use fumi.base.crypto
 use fumi.base.crypto.{Key, SignKey}
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 
 /// 100 通ごと、または 7 日ごとに作り直す（F-G-05）
 pub const ROTATE_MESSAGES: u64 = 100

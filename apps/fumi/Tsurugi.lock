@@ -1,0 +1,9 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "p2p-core"
+version = "1.0.0"
+source = "path+/home/user/tsurugi/apps/fumi/../../packages/p2p-core"
+sha256 = "7010fdecf0f4b089d255126c98e970d35519d84dc3d6a5b788cbe20ec85eb7cd"
+dependencies = []

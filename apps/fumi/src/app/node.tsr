@@ -4,7 +4,7 @@
 use fumi.base.crypto
 use fumi.base.crypto.Key
 use fumi.base.db
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 use fumi.proto.msg
 use fumi.proto.msg.Hello
 use fumi.net.peer.{Net, NetEvent}

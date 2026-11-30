@@ -1,7 +1,7 @@
 //! 通信メッセージの定義（詳細設計書 3章・5章）。キーは小さな整数。
 //! 復号関数は外部入力を受けるため、型・長さ・上限をすべて検査し、満たさなければ None を返す。
 
-use fumi.proto.cbor.{Cbor, MapB}
+use p2p_core.cbor.{Cbor, MapB}
 use fumi.base.crypto
 
 pub const PROTOCOL_VERSION: u64 = 1
@@ -395,7 +395,7 @@ impl Hello {
         let mut f = Vec.new()
         for x in self.features.iter() { f.push(Cbor.Uint(*x)) }
         m.put(2, Cbor.Array(f))
-        m.put(3, fumi.proto.cbor.opt_bytes(&self.passphrase))
+        m.put(3, p2p_core.cbor.opt_bytes(&self.passphrase))
         match &self.observed { Some(o) => m.t(4, o.as_str()), None => m.put(4, Cbor.Null) }
         m.u(5, self.listen_port)
         let mut a = Vec.new()

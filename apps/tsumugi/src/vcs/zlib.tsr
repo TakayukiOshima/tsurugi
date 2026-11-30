@@ -1,0 +1,254 @@
+//! zlib（RFC 1950）と DEFLATE（RFC 1951）。Git のオブジェクトは zlib で圧縮して保存されるため、
+//! 書き出しは無圧縮ブロック（Git が読める最小の形）、読み込みは固定・動的ハフマンを含む完全な展開器とする。
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum ZError {
+    Truncated
+    BadHeader
+    BadBlock
+    BadCode
+    BadChecksum
+    TooLarge
+}
+
+pub fn adler32(b: &[]u8) -> u32 {
+    let mut a = 1u32
+    let mut s = 0u32
+    let mut i = 0usize
+    while i < b.len() {
+        a = (a + (b[i] as u32)) % 65521u32
+        s = (s + a) % 65521u32
+        i += 1
+    }
+    (s << 16) | a
+}
+
+/// 無圧縮ブロックで zlib の形にする
+pub fn compress_stored(data: &[]u8) -> Vec[u8] {
+    let mut out = Vec.with_capacity(data.len() + data.len() / 65535 * 5 + 16)
+    out.push(120u8)
+    out.push(1u8)
+    let mut off = 0usize
+    loop {
+        let n = if data.len() - off > 65535 { 65535 } else { data.len() - off }
+        let last = off + n == data.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        out.push((n & 255) as u8)
+        out.push((n >> 8) as u8)
+        out.push((!(n as u16) & 255u16) as u8)
+        out.push((!(n as u16) >> 8) as u8)
+        out.extend_from_slice(&data[off..off + n])
+        off += n
+        if last { break }
+    }
+    let a = adler32(data)
+    out.push((a >> 24) as u8)
+    out.push(((a >> 16) & 255u32) as u8)
+    out.push(((a >> 8) & 255u32) as u8)
+    out.push((a & 255u32) as u8)
+    out
+}
+
+struct Bits['a] {
+    b: &'a []u8
+    pos: usize
+    bit: u32
+    nbits: u32
+}
+
+impl['a] Bits['a] {
+    fn need(&mut self, n: u32) -> Result[(), ZError] {
+        while self.nbits < n {
+            if self.pos >= self.b.len() { return Err(ZError.Truncated) }
+            self.bit = self.bit | ((self.b[self.pos] as u32) << self.nbits)
+            self.pos += 1
+            self.nbits += 8
+        }
+        Ok(())
+    }
+    fn take(&mut self, n: u32) -> Result[u32, ZError] {
+        if n == 0 { return Ok(0) }
+        self.need(n)?
+        let v = self.bit & ((1u32 << n) - 1u32)
+        self.bit = self.bit >> n
+        self.nbits -= n
+        Ok(v)
+    }
+    fn align(&mut self) { self.bit = 0; self.nbits = 0 }
+}
+
+/// 正規ハフマン符号（長さごとの数と、符号順の記号）
+struct Huff {
+    counts: [16]u16
+    symbols: Vec[u16]
+}
+
+fn build(lengths: &[]u8) -> Result[Huff, ZError] {
+    let mut counts = [0u16; 16]
+    for l in lengths.iter() { counts[*l as usize] += 1 }
+    counts[0] = 0
+    let mut offs = [0u16; 16]
+    let mut i = 1usize
+    while i < 15 { offs[i + 1] = offs[i] + counts[i]; i += 1 }
+    let mut symbols = Vec.repeat_value(0u16, lengths.len())
+    let mut s = 0usize
+    while s < lengths.len() {
+        let l = lengths[s] as usize
+        if l != 0 { symbols[offs[l] as usize] = s as u16; offs[l] += 1 }
+        s += 1
+    }
+    Ok(Huff { counts: counts, symbols: symbols })
+}
+
+fn decode_sym(bits: &mut Bits, h: &Huff) -> Result[u16, ZError] {
+    let mut code = 0i32
+    let mut first = 0i32
+    let mut index = 0i32
+    let mut len = 1usize
+    while len <= 15 {
+        code = code | (bits.take(1)? as i32)
+        let count = h.counts[len] as i32
+        if code - count < first { return Ok(h.symbols[(index + (code - first)) as usize]) }
+        index += count
+        first += count
+        first = first << 1
+        code = code << 1
+        len += 1
+    }
+    Err(ZError.BadCode)
+}
+
+const LEN_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LEN_EXTRA: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const DIST_EXTRA: [30]u8 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const CL_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn inflate_block(bits: &mut Bits, out: &mut Vec[u8], lit: &Huff, dist: &Huff, limit: usize) -> Result[(), ZError] {
+    loop {
+        let sym = decode_sym(bits, lit)?
+        if sym < 256u16 {
+            out.push(sym as u8)
+        } else if sym == 256u16 {
+            return Ok(())
+        } else {
+            let li = (sym - 257u16) as usize
+            if li >= 29 { return Err(ZError.BadCode) }
+            let len = (LEN_BASE[li] as usize) + (bits.take(LEN_EXTRA[li] as u32)? as usize)
+            let ds = decode_sym(bits, dist)? as usize
+            if ds >= 30 { return Err(ZError.BadCode) }
+            let d = (DIST_BASE[ds] as usize) + (bits.take(DIST_EXTRA[ds] as u32)? as usize)
+            if d > out.len() { return Err(ZError.BadCode) }
+            let start = out.len() - d
+            let mut k = 0usize
+            while k < len { let v = out[start + k]; out.push(v); k += 1 }
+        }
+        if out.len() > limit { return Err(ZError.TooLarge) }
+    }
+}
+
+/// DEFLATE を展開する（limit を超える出力は拒否する）
+pub fn inflate_raw(b: &[]u8, limit: usize) -> Result[(Vec[u8], usize), ZError] {
+    let mut bits = Bits { b: b, pos: 0, bit: 0, nbits: 0 }
+    let mut out = Vec.new()
+    loop {
+        let last = bits.take(1)?
+        let ty = bits.take(2)?
+        if ty == 0u32 {
+            bits.align()
+            if bits.pos + 4 > b.len() { return Err(ZError.Truncated) }
+            let n = (b[bits.pos] as usize) | ((b[bits.pos + 1] as usize) << 8)
+            let nn = (b[bits.pos + 2] as usize) | ((b[bits.pos + 3] as usize) << 8)
+            if n != (!nn & 65535) { return Err(ZError.BadBlock) }
+            bits.pos += 4
+            if bits.pos + n > b.len() { return Err(ZError.Truncated) }
+            out.extend_from_slice(&b[bits.pos..bits.pos + n])
+            bits.pos += n
+        } else if ty == 1u32 {
+            let mut ll = Vec.repeat_value(8u8, 288)
+            let mut i = 144usize
+            while i < 256 { ll[i] = 9u8; i += 1 }
+            while i < 280 { ll[i] = 7u8; i += 1 }
+            let dl = Vec.repeat_value(5u8, 30)
+            let lit = build(ll.as_slice())?
+            let dist = build(dl.as_slice())?
+            inflate_block(&mut bits, &mut out, &lit, &dist, limit)?
+        } else if ty == 2u32 {
+            let hlit = bits.take(5)? as usize + 257
+            let hdist = bits.take(5)? as usize + 1
+            let hclen = bits.take(4)? as usize + 4
+            let mut cl = [0u8; 19]
+            let mut i = 0usize
+            while i < hclen { cl[CL_ORDER[i] as usize] = bits.take(3)? as u8; i += 1 }
+            let clh = build(&cl)?
+            let mut lens = Vec[u8].new()
+            while lens.len() < hlit + hdist {
+                let sym = decode_sym(&mut bits, &clh)?
+                if sym < 16u16 {
+                    lens.push(sym as u8)
+                } else if sym == 16u16 {
+                    if lens.is_empty() { return Err(ZError.BadBlock) }
+                    let prev = lens[lens.len() - 1]
+                    let r = 3 + bits.take(2)? as usize
+                    let mut k = 0usize
+                    while k < r { lens.push(prev); k += 1 }
+                } else if sym == 17u16 {
+                    let r = 3 + bits.take(3)? as usize
+                    let mut k = 0usize
+                    while k < r { lens.push(0u8); k += 1 }
+                } else {
+                    let r = 11 + bits.take(7)? as usize
+                    let mut k = 0usize
+                    while k < r { lens.push(0u8); k += 1 }
+                }
+            }
+            if lens.len() > hlit + hdist { return Err(ZError.BadBlock) }
+            let lit = build(&lens[0..hlit])?
+            let dist = build(&lens[hlit..hlit + hdist])?
+            inflate_block(&mut bits, &mut out, &lit, &dist, limit)?
+        } else {
+            return Err(ZError.BadBlock)
+        }
+        if out.len() > limit { return Err(ZError.TooLarge) }
+        if last == 1u32 { break }
+    }
+    Ok((out, bits.pos))
+}
+
+/// zlib を展開してチェックサムを確かめる
+pub fn decompress(b: &[]u8, limit: usize) -> Result[Vec[u8], ZError] {
+    if b.len() < 6 { return Err(ZError.Truncated) }
+    let cmf = b[0] as u32
+    let flg = b[1] as u32
+    if (cmf & 15u32) != 8u32 || ((cmf << 8) | flg) % 31u32 != 0u32 || (flg & 32u32) != 0u32 { return Err(ZError.BadHeader) }
+    let (out, used) = inflate_raw(&b[2..b.len()], limit)?
+    let p = 2 + used
+    if p + 4 > b.len() { return Err(ZError.Truncated) }
+    let want = ((b[p] as u32) << 24) | ((b[p + 1] as u32) << 16) | ((b[p + 2] as u32) << 8) | (b[p + 3] as u32)
+    if want != adler32(out.as_slice()) { return Err(ZError.BadChecksum) }
+    Ok(out)
+}
+
+@test
+fn stored_roundtrip_and_known_streams() {
+    let data = Vec.from_slice(b"hello hello hello hello")
+    let z = compress_stored(data.as_slice())
+    assert(decompress(z.as_slice(), 1000).unwrap() == data)
+    let big = Vec.repeat_value(7u8, 200000)
+    assert(decompress(compress_stored(big.as_slice()).as_slice(), 300000).unwrap() == big)
+    // Python の zlib.compress(b"hello hello hello hello") の出力（固定ハフマン・距離の参照を含む）
+    let fixed = [120u8, 156u8, 203u8, 72u8, 205u8, 201u8, 201u8, 87u8, 200u8, 64u8, 39u8, 1u8, 104u8, 3u8, 8u8, 177u8]
+    assert(decompress(&fixed, 1000).unwrap() == data)
+    // 動的ハフマンのブロック（Python の zlib.compress(…, 9)、展開後 3,424 バイト）
+    let dynz = p2p_core.crypto.unhex("78da95964956c4300c44f79cc247b025d94eb80d43030d4d87a9994ecf1057f67f9d574f91f45da5c3feb84bf93cbdddedd2f3697ff5902e5f968f63ba593ed3fde9f1e9352defbb97ffcf878befaf74bddca67c76f85315a62aabca982a569533d5bcaa02fe615b6595c9acaeb2c6643eaa753890d1dbc4646d0c7266b2696cad40444a162494125345084a89d16171baf531d1427199c7060b0546c49446495345088d4dea1162e3a6a9ce946ebd77484e881c83e444a822b59869f468909c6a63aa06c9a97decd120394de41824a76d1521397deb1192d3b7a952cbd11e1d92338b1c87e4cc62d5a9e7643d0fa7a693f5229dba4e910978a5d62a7abc51a5acce213ec5e5ae3e613fd76c2140a52a4382a65613424163ab29298332d415cd41199a740b044e2e1d1f41a32b8ba1a0d955745e050d2fcbea1332649e355bc890451efbac9966b418aa90216b5b4dc89075f5599d1e069a6d850cd9bc9dcb9021df18aaf4642ee2b6767cc7a84f7a01b9de67a52750fc7ac20fc18a85de").unwrap()
+    let plain = decompress(dynz.as_slice(), 10000).unwrap()
+    assert(plain.len() == 3424)
+    assert(p2p_core.crypto.hex(&p2p_core.crypto.sha256(plain.as_slice())).as_str() == "043c5ca2eadad12111344379e0e91f04a642d06ecada567ae9946435691a507f")
+    assert(decompress(dynz.as_slice(), 1000) == Err(ZError.TooLarge))
+    assert(adler32(b"Wikipedia") == 300286872u32)
+    // 壊れたチェックサム
+    let mut bad = z.clone()
+    let l = bad.len() - 1
+    bad[l] = bad[l] ^ 1u8
+    assert(decompress(bad.as_slice(), 1000) == Err(ZError.BadChecksum))
+}
