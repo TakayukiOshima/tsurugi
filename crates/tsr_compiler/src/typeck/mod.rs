@@ -1057,7 +1057,7 @@ impl<'a> FnCtxt<'a> {
                     );
                 }
                 if self.comptime_floor.is_some() || self.tcx.def(self.owner).kind != DefKind::Fn && self.tcx.def(self.owner).kind != DefKind::AssocFn {
-                    self.err(Diagnostic::error("E5004", "static-in-const").arg("name", &def.name).span(span));
+                    self.err(Diagnostic::error("E5004", "typeck-static-in-const").arg("name", &def.name).span(span));
                 }
                 self.res.callees.insert(e, (d, empty_substs()));
                 erase_regions(&self.tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error))
@@ -2383,7 +2383,7 @@ impl<'a> FnCtxt<'a> {
             }
             let t = self.structurally_resolve(&t, self.span(*a));
             if !matches!(t.kind(), TyKind::Int(_) | TyKind::Bool | TyKind::Ptr(..) | TyKind::Error | TyKind::Infer(InferTy::Int(_))) {
-                self.err(Diagnostic::error("E5006", "asm-operand-type").arg("ty", self.ty_str(&t)).span(self.span(*a)));
+                self.err(Diagnostic::error("E5006", "typeck-asm-operand-type").arg("ty", self.ty_str(&t)).span(self.span(*a)));
             }
         }
         Ty::int(IntTy::U64)

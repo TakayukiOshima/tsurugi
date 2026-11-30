@@ -1,0 +1,34 @@
+use std.atomic.{AtomicU64, AtomicBool, Ordering}
+use std.atomic
+
+struct Counter { n: u64, tag: [4]u8 }
+static mut COUNTER: Counter = Counter { n: 5, tag: [1, 2, 3, 4] }
+static LIMIT: u64 = 40 + 2
+static HITS: AtomicU64 = AtomicU64.new(0)
+@align(4096)
+static mut PAGE: [512]u64 = [0; 512]
+
+fn bump() -> u64 {
+    // SAFETY: 単一スレッド
+    unsafe {
+        COUNTER.n += 1
+        COUNTER.n
+    }
+}
+
+fn main() {
+    bump()
+    let v = bump()
+    unsafe { PAGE[3] = LIMIT }
+    let a = AtomicU64.new(5)
+    assert(a.fetch_add(3, Ordering.SeqCst) == 5)
+    assert(a.compare_exchange(8, 100, Ordering.AcqRel) == Ok(8))
+    assert(a.compare_exchange(8, 1, Ordering.AcqRel) == Err(100))
+    let b = AtomicBool.new(false)
+    assert(!b.swap(true, Ordering.Acquire))
+    atomic.fence(Ordering.SeqCst)
+    let mut x: u32 = 1
+    unsafe { atomic.write_volatile(&mut x as *mut u32, 9) }
+    HITS.fetch_add(2, Ordering.Relaxed)
+    println("{} {} {} {} {} {}", v, LIMIT, unsafe { COUNTER.tag[2] }, unsafe { PAGE[3] }, unsafe { atomic.read_volatile(&x as *const u32) }, HITS.load(Ordering.Relaxed))
+}

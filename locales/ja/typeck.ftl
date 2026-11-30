@@ -80,3 +80,10 @@ unsafe-deref-raw = 生ポインタの参照外しには `unsafe` ブロックが
 typeck-overlapping-impls = トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています
     .first = 最初の実装はここです
 typeck-dyn-unsupported = `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください
+unsafe-static-mut = `static mut` の `{ $name }` へのアクセスには `unsafe` ブロックが必要です（他の経路と同時に書き換えられうるため）
+    .fix = 排他の根拠を確認したうえで `unsafe { ... }` で囲んでください
+typeck-static-in-const = static `{ $name }` はコンパイル時評価（const・comptime・static の初期値）の中では使えません
+unsafe-asm = インラインアセンブリ `asm(...)` には `unsafe` ブロックが必要です
+typeck-asm-operand-type = `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません）
+typeck-core-heap-use = `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07）
+typeck-core-no-panic-handler = `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です

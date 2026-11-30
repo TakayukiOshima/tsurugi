@@ -1,0 +1,6 @@
+// expect: error E5006
+struct S { a: u64 }
+fn main() {
+    let s = S { a: 1 }
+    let t = unsafe { asm("nop", "r", s) }
+}

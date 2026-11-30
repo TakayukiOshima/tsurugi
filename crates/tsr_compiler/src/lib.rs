@@ -84,7 +84,7 @@ pub fn check_core_layer(tcx: &Tcx, items: &mono::MonoItems) {
             if let Some(m) = heap_module_of(tcx, *d) {
                 if reported.insert((caller, *d)) {
                     tcx.diags.emit(
-                        tsr_diag::Diagnostic::error("E5010", "core-heap-use")
+                        tsr_diag::Diagnostic::error("E5010", "typeck-core-heap-use")
                             .arg("name", tcx.def_path(*d))
                             .arg("module", m)
                             .span(t.span),
@@ -151,7 +151,7 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
                 roots.push(Instance::item(d, ty::empty_substs()));
             }
             if tcx.lang("panic_impl").map(|p| !tcx.is_user_def(p)).unwrap_or(true) {
-                tcx.diags.emit(tsr_diag::Diagnostic::error("E5011", "core-no-panic-handler"));
+                tcx.diags.emit(tsr_diag::Diagnostic::error("E5011", "typeck-core-no-panic-handler"));
                 return Err(vec![]);
             }
             let items = mono::collect(tcx, roots);

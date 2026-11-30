@@ -60,7 +60,29 @@ search = ["/opt/lib"]   # ライブラリの検索パス（-L）
 | `comptime` | コンパイル時評価の上限 |
 | `native` | C のライブラリとのリンク |
 
-> **[v0.1 実装]** `package.std` の層の制限（`core` で `Vec` を使えなくするなど）はまだ強制しない。
+> **[v0.1 実装]** `package.std = "core"` の層の制限は、実行ファイルのビルド時（単相化の後）に強制する（§11.6c）。`alloc` 層の制限はまだ強制しない。
+
+### 12.2a ベアメタル向けの出力（[target]）
+
+```toml
+[package]
+std = "core"
+
+[target]
+kind = "kernel"                 # kernel | freestanding | uefi
+linker-script = "kernel.ld"     # リンカスクリプト（LR-03）
+asm = ["src/arch/entry.S"]      # 一緒にアセンブルするファイル
+entry = "_start"                # 入口の記号
+cflags = []                     # コード生成への追加の指定
+ldflags = []
+```
+| kind | 出力 | 主な指定 |
+|---|---|---|
+| `kernel` | x86-64 ELF、位置独立（ブートローダが再配置する） | red zone なし、汎用レジスタのみ（SSE を使わない） |
+| `freestanding` | x86-64 ELF、静的リンク | OS なしのユーザプログラム |
+| `uefi` | PE/COFF の UEFI アプリ（`.efi`） | Microsoft x64 呼出し規約、red zone なし |
+
+`[target]` のあるパッケージの `tsr build` は常に LLVM でコード生成し（インラインアセンブリのため）、`clang` と `ld.lld`（UEFI では `lld-link`）でリンクする。未知のキーは誤りである。
 
 ## 12.3 依存関係とバージョン要件
 

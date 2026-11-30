@@ -8,7 +8,7 @@
 
 | 層 | 前提 | モジュール |
 |---|---|---|
-| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt` `hash` `slice` `str` `prim` |
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `str` `prim` `atomic` |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
 | std | OS あり | `panic` `process` `env` `fs` `time` `sys`、および出力の組込み関数 |
 
@@ -106,6 +106,10 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 - `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`。
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
+
+## 13.8a アトミック型（std.atomic、core 層）
+
+`AtomicU64`・`AtomicU32`・`AtomicBool` は `&self` のメソッドで値を変えられる型で、`load`・`store`・`swap`・`compare_exchange`・`fetch_add` などに `Ordering`（`Relaxed`・`Release`・`Acquire`・`AcqRel`・`SeqCst`）を渡す。`static` に置いて共有できる。`fence(o)`、`read_volatile(p)`・`write_volatile(p, v)`（unsafe）も持つ。参照実装は `&T` に readonly・noalias を付けないため、アトミック型の内部はアトミック命令でのみ読み書きする。
 
 ## 13.9 OS とのやり取り
 

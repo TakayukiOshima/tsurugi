@@ -1576,4 +1576,74 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_whitespace(self) -> bool`
 - `pub fn to_digit(self) -> Option[u32]`
 
+## `std.atomic`
+
+アトミック型（LR-04）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。
+
+```tsurugi
+@derive(Clone, Copy, Eq, Debug)
+pub enum Ordering
+```
+メモリオーダリング（C++ / LLVM と同じ意味）
+
+```tsurugi
+pub struct AtomicU64
+```
+64 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicU32
+```
+32 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicBool
+```
+アトミックな真偽値（内部は u8）
+
+**`impl AtomicU64`**
+
+- `pub fn new(v: u64) -> AtomicU64`
+- `fn ptr(&self) -> *mut u64`
+- `pub fn load(&self, o: Ordering) -> u64`
+- `pub fn store(&self, v: u64, o: Ordering)`
+- `pub fn swap(&self, v: u64, o: Ordering) -> u64`
+- `pub fn compare_exchange(&self, current: u64, new: u64, o: Ordering) -> Result[u64, u64]` — 現在値が current なら new にする。成功なら Ok(直前の値)、失敗なら Err(現在値)
+- `pub fn fetch_add(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_or(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_and(&self, v: u64, o: Ordering) -> u64`
+
+**`impl AtomicU32`**
+
+- `pub fn new(v: u32) -> AtomicU32`
+- `fn ptr(&self) -> *mut u32`
+- `pub fn load(&self, o: Ordering) -> u32`
+- `pub fn store(&self, v: u32, o: Ordering)`
+- `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
+- `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
+
+**`impl AtomicBool`**
+
+- `pub fn new(v: bool) -> AtomicBool`
+- `fn ptr(&self) -> *mut u8`
+- `pub fn load(&self, o: Ordering) -> bool`
+- `pub fn store(&self, v: bool, o: Ordering)`
+- `pub fn swap(&self, v: bool, o: Ordering) -> bool` — v に置き換え、直前の値を返す（スピンロックの取得に使う）
+
+```tsurugi
+pub fn fence(o: Ordering)
+```
+メモリフェンス
+
+```tsurugi
+pub unsafe fn read_volatile[T](p: *const T) -> T
+```
+volatile 読み出し（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+```tsurugi
+pub unsafe fn write_volatile[T](p: *mut T, v: T)
+```
+volatile 書込み（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
 
