@@ -1,0 +1,1040 @@
+//! 1 ノードの通信口（詳細設計書 3.3〜3.8 の公開インターフェース）。
+//!
+//! UDP ソケット 1 つの上で、ハンドシェイク・接続・生存確認・DHT・NAT 越え・中継・LAN 内の自動検出を行う。
+//! 単一スレッドのイベントループで、利用側は `poll()` を呼んで出来事（Event）を受け取る。
+//! Tsurugi v0.1 には環境を捕捉するクロージャがないため、関数を登録する代わりに出来事の列を返す方式にしている
+//! （詳細設計書 3.8 の on_stream・on_peer_event に当たる）。
+//!
+//! 身元情報（用途タグ tsumugi/identity/v1）：Ed25519 公開鍵、X25519 静的鍵、対応プロトコル版、アプリ種別、時刻。
+//! 受け取った側は Ed25519 で署名を検証し、署名に含まれる X25519 鍵がハンドシェイクの静的鍵と一致することを確かめる。
+//! アプリ種別が異なる相手とは DHT と制御のチャネルだけを共有する（3.3）。
+
+use p2p_core.crypto
+use p2p_core.crypto.{Key, DhKey}
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord, node_id_of, verify_tagged, short}
+use p2p_core.noise.Handshake
+use p2p_core.transport.{Conn, Header, RecvEvent, put_u64, get_u64}
+use p2p_core.transport
+use p2p_core.dht
+use p2p_core.dht.{RoutingTable, RecordStore, Lookup, NodeEntry, Validator}
+use p2p_core.platform.{SocketAddr, UdpSocket, LanDiscovery}
+
+pub const IDENTITY_TAG: &str = "tsumugi/identity/v1"
+pub const PEER_ADDR_TAG: &str = "tsumugi/peer-addr/v1"
+const PROLOGUE: &[]u8 = b"p2p-core/1"
+const LAN_MAGIC: &str = "p2p-core-lan/1"
+
+// 制御チャネルのメッセージ
+const C_PUNCH_REQUEST: u64 = 1
+const C_PUNCH_NOTIFY: u64 = 2
+const C_RELAY_SEND: u64 = 3
+const C_RELAY_DELIVER: u64 = 4
+const C_ADDR_OBSERVED: u64 = 6
+
+pub struct Config {
+    /// "fumi" または "tsumugi"
+    pub app_kind: String
+    pub bind: SocketAddr
+    /// 生存確認の間隔と、離脱とみなす連続無応答回数（30 秒 × 3 回）
+    pub ping_interval_ms: u64
+    pub ping_misses: u32
+    /// ハンドシェイクを諦めるまでの時間（NAT 越えは 3 秒以内）
+    pub handshake_timeout_ms: u64
+    /// 中継を引き受けるか、接続 1 本あたりの上限（1 MB/s）
+    pub relay_enabled: bool
+    pub relay_rate_bps: u64
+    /// LAN 内の自動検出（0 で無効）
+    pub lan_port: u16
+    pub lan_interval_ms: u64
+    /// DHT の記録の検証規則
+    pub validator: Validator
+    /// 自分の記録を再登録する間隔
+    pub republish_ms: u64
+    /// 時刻のずれの警告閾値
+    pub max_clock_skew_ms: i64
+}
+
+impl Config {
+    pub fn new(app_kind: &str, bind: SocketAddr) -> Config {
+        Config {
+            app_kind: String.from(app_kind), bind: bind, ping_interval_ms: 30000, ping_misses: 3, handshake_timeout_ms: 3000,
+            relay_enabled: true, relay_rate_bps: 1000000, lan_port: 0, lan_interval_ms: 10000, validator: dht.accept_all,
+            republish_ms: dht.REPUBLISH_MS, max_clock_skew_ms: 60000,
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub enum Event {
+    Connected { peer: NodeId, addr: SocketAddr, kind: String, inbound: bool, relayed: bool }
+    Disconnected { peer: NodeId, reason: String }
+    /// 相手のアドレスが変わった（接続 ID で同じ接続を続けている）
+    AddressChanged { peer: NodeId, addr: SocketAddr }
+    Message { peer: NodeId, ch: u8, stream: u32, data: Vec[u8] }
+    /// DHT の検索・登録が終わった（kind 0=FIND_NODE、1=FIND_VALUE、2=STORE）
+    DhtDone { tag: u64, kind: u8, key: [32]u8, records: Vec[SignedRecord], nodes: Vec[NodeEntry], stored: usize }
+    /// 他ノードのために中継した量（貢献の記録に使う）
+    Relayed { from: NodeId, to: NodeId, bytes: u64 }
+    /// 時刻のずれ（接続中のピアとの差の中央値）が閾値を超えた・戻った
+    ClockSkew { offset_ms: i64, exceeded: bool }
+    /// LAN 内の自動検出で見つけた
+    LanPeer { id: NodeId, addr: SocketAddr }
+    /// 接続を試みたが成立しなかった
+    ConnectFailed { addr: SocketAddr, expect: Option[NodeId] }
+}
+
+/// 中継の経路（自分が中継を使う側として）
+@derive(Clone, Copy, Eq)
+enum Path {
+    Direct
+    /// 中継ノード経由
+    Relay(NodeId)
+}
+
+struct Pending {
+    hs: Handshake
+    addr: SocketAddr
+    path: Path
+    expect: Option[NodeId]
+    last_pkt: Vec[u8]
+    sent_at: u64
+    started: u64
+    tries: u32
+}
+
+struct ConnState {
+    conn: Conn
+    peer: NodeId
+    addr: SocketAddr
+    path: Path
+    kind: String
+    initiator_is_me: bool
+    last_recv: u64
+    last_ping: u64
+    misses: u32
+    pub offset_ms: i64
+    has_offset: bool
+}
+
+struct PeerInfo {
+    /// 送信に使う接続
+    primary: u64
+    conns: Vec[u64]
+    kind: String
+}
+
+struct RelayFlow {
+    window_start: u64
+    bytes: u64
+}
+
+struct Rpc {
+    lookup: u64
+    node: NodeId
+    sent: u64
+}
+
+pub struct Endpoint {
+    pub id: Identity
+    pub cfg: Config
+    sock: UdpSocket
+    lan: Option[LanDiscovery]
+    static_key: DhKey
+    identity_payload: Vec[u8]
+    pending: HashMap[u64, Pending]
+    conns: HashMap[u64, ConnState]
+    peers: HashMap[NodeId, PeerInfo]
+    pub routing: RoutingTable
+    pub records: RecordStore
+    lookups: HashMap[u64, Lookup]
+    rpcs: HashMap[u64, Rpc]
+    /// 接続待ちの間に送る予定の DHT 要求（相手、メッセージ）
+    queued: Vec[(NodeId, Vec[u8])]
+    next_id: u64
+    published: Vec[([32]u8, SignedRecord)]
+    last_republish: u64
+    last_expire: u64
+    last_lan: u64
+    relay_flows: HashMap[u64, RelayFlow]
+    /// 外から見た自分のアドレス（ピアの観測の多数決）
+    observed: Vec[SocketAddr]
+    skew_reported: bool
+    /// 接続したいピア（DHT で所在を探している）
+    want: Vec[(NodeId, u64)]
+    events: Vec[Event]
+    pub relayed_bytes: u64
+    /// 中継経由の相手と、その仮のアドレス
+    relay_targets: Vec[(NodeId, SocketAddr)]
+    /// 進行中のホールパンチング（相手、アドレス、開始時刻、送った探査の数）
+    punches: Vec[(NodeId, SocketAddr, u64, u32)]
+}
+
+fn identity_body(ed: &Key, x: &Key, kind: &str, now: u64) -> Cbor {
+    let mut m = MapB.new()
+    m.b(0, ed)
+    m.b(1, x)
+    let mut majors = Vec.new()
+    for v in p2p_core.SUPPORTED_MAJORS.iter() { majors.push(Cbor.Uint(*v as u64)) }
+    m.put(2, Cbor.Array(majors))
+    m.t(3, kind)
+    m.u(4, now)
+    m.build()
+}
+
+/// 身元情報を検証し、(NodeId, アプリ種別) を返す
+fn verify_identity(payload: &[]u8, handshake_static: &Key) -> Option[(NodeId, String)] {
+    let c = Cbor.decode(payload).ok()?
+    let ed = c.key32(0)?
+    let x = c.key32(1)?
+    let kind = c.text(3)?
+    let ts = c.uint(4)?
+    let sig = crypto.sig_from(c.bytes(5)?.as_slice())?
+    if x != *handshake_static { return None }
+    let body = identity_body(&ed, &x, kind.as_str(), ts).encode()
+    if !verify_tagged(&ed, IDENTITY_TAG, body.as_slice(), &sig) { return None }
+    // 共通する「大」版があること
+    let mut ok = false
+    match c.array(2) {
+        Some(a) => { for v in a.iter() { let mv = v.as_uint().unwrap_or(9999); for s in p2p_core.SUPPORTED_MAJORS.iter() { if mv == *s as u64 { ok = true } } } }
+        None => {}
+    }
+    if !ok { return None }
+    Some((node_id_of(&ed), kind))
+}
+
+fn flow_key(a: &NodeId, b: &NodeId) -> u64 { get_u64(&crypto.sha256_parts(&[a.as_slice(), b.as_slice()]), 0) }
+
+fn median_i64(v: &mut Vec[i64]) -> i64 {
+    v.sort()
+    if v.is_empty() { 0 } else { v[v.len() / 2] }
+}
+
+impl Endpoint {
+    pub fn new(id: Identity, cfg: Config) -> Option[Endpoint] {
+        let sock = UdpSocket.bind(cfg.bind)?
+        let lan = if cfg.lan_port > 0u16 { Some(LanDiscovery.open(cfg.lan_port)) } else { None }
+        let sk = DhKey.generate()
+        let now = std.time.unix_ms()
+        let body = identity_body(&id.key.public, &sk.public, cfg.app_kind.as_str(), now)
+        let sig = id.sign_tagged(IDENTITY_TAG, body.encode().as_slice())
+        let mut payload = match body { Cbor.Map(m) => m, _ => Vec.new() }
+        payload.push((Cbor.Uint(5), p2p_core.cbor.bytes(&sig)))
+        let ip = Cbor.Map(payload).encode()
+        let mut rt = RoutingTable.new(id.node_id)
+        rt.limit_same_net = true
+        Some(Endpoint {
+            id: id, cfg: cfg, sock: sock, lan: lan, static_key: sk, identity_payload: ip, pending: HashMap.new(), conns: HashMap.new(),
+            peers: HashMap.new(), routing: rt, records: RecordStore.new(), lookups: HashMap.new(), rpcs: HashMap.new(), queued: Vec.new(),
+            next_id: 1, published: Vec.new(), last_republish: 0, last_expire: 0, last_lan: 0, relay_flows: HashMap.new(), observed: Vec.new(),
+            skew_reported: false, want: Vec.new(), events: Vec.new(), relayed_bytes: 0, relay_targets: Vec.new(), punches: Vec.new(),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr { self.sock.local }
+    pub fn node_id(&self) -> NodeId { self.id.node_id }
+    pub fn socket_fd(&self) -> i32 { self.sock.fd() }
+
+    /// 外から見た自分のアドレス（分からなければ待ち受けアドレス）
+    pub fn public_addr(&self) -> SocketAddr {
+        if self.observed.is_empty() { return self.sock.local }
+        let mut best = self.observed[0]
+        let mut best_n = 0usize
+        for a in self.observed.iter() {
+            let mut n = 0usize
+            for b in self.observed.iter() { if a == b { n += 1 } }
+            if n > best_n { best = *a; best_n = n }
+        }
+        best
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        let v = self.next_id
+        self.next_id += 1
+        v
+    }
+
+    pub fn is_connected(&self, peer: &NodeId) -> bool { self.peers.contains_key(peer) }
+    pub fn connected_peers(&self) -> Vec[NodeId] {
+        let mut v = Vec.new()
+        for k in self.peers.keys() { v.push(*k) }
+        v
+    }
+    pub fn peer_kind(&self, peer: &NodeId) -> Option[String] { match self.peers.get(peer) { Some(p) => Some(p.kind.clone()), None => None } }
+    pub fn peer_addr(&self, peer: &NodeId) -> Option[SocketAddr] {
+        let p = self.peers.get(peer)?
+        Some(self.conns.get(&p.primary)?.addr)
+    }
+    /// 相手との往復時間の推定（ミリ秒）
+    pub fn peer_rtt(&self, peer: &NodeId) -> Option[f64] {
+        let p = self.peers.get(peer)?
+        Some(self.conns.get(&p.primary)?.conn.srtt)
+    }
+
+    // ---------------- 接続 ----------------
+
+    /// アドレスへ接続する。expect を指定すれば、その NodeId でなければ接続しない
+    pub fn connect(&mut self, addr: SocketAddr, expect: Option[NodeId]) {
+        self.connect_path(addr, expect, Path.Direct)
+    }
+
+    fn connect_path(&mut self, addr: SocketAddr, expect: Option[NodeId], path: Path) {
+        match expect { Some(e) => if self.peers.contains_key(&e) || e == self.id.node_id { return }, None => {} }
+        // 同じ相手・アドレスへの試行中のものがあれば重ねない
+        for p in self.pending.entries() { if p.1.hs.initiator && p.1.addr == addr && p.1.expect == expect && p.1.path == path { return } }
+        let now = std.time.unix_ms()
+        let conn_id = crypto.random_u64()
+        let mut hs = Handshake.new(true, self.static_key.clone(), PROLOGUE)
+        let msg = match hs.write(&[]) { Ok(m) => m, Err(_) => return }
+        let h = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: conn_id, pn: 1 }
+        let mut pkt = h.encode()
+        pkt.extend_from_slice(msg.as_slice())
+        self.send_raw(&pkt, addr, path)
+        let _ = self.pending.insert(conn_id, Pending { hs: hs, addr: addr, path: path, expect: expect, last_pkt: pkt, sent_at: now, started: now, tries: 1 })
+    }
+
+    /// NodeId だけ分かっているピアに接続する（経路表 → DHT の接続先記録の順に探す）
+    pub fn connect_peer(&mut self, peer: &NodeId) {
+        if self.peers.contains_key(peer) || *peer == self.id.node_id { return }
+        match self.routing.get(peer) {
+            Some(e) => { self.connect(e.addr, Some(*peer)); return }
+            None => {}
+        }
+        let now = std.time.unix_ms()
+        for w in self.want.iter() { if w.0 == *peer { return } }
+        let tag = self.dht_find_value(peer)
+        self.want.push((*peer, tag))
+        let _ = now
+    }
+
+    pub fn disconnect(&mut self, peer: &NodeId) {
+        let ids = match self.peers.get(peer) { Some(p) => p.conns.clone(), None => return }
+        for c in ids.iter() {
+            match self.conns.get_mut(c) { Some(cs) => cs.conn.queue_close(), None => {} }
+        }
+        self.flush(std.time.unix_ms())
+        self.drop_peer(peer, "closed by us")
+    }
+
+    fn drop_peer(&mut self, peer: &NodeId, reason: &str) {
+        match self.peers.remove(peer) {
+            Some(p) => {
+                for c in p.conns.iter() { let _ = self.conns.remove(c) }
+                self.routing.remove(peer)
+                self.events.push(Event.Disconnected { peer: *peer, reason: String.from(reason) })
+            }
+            None => {}
+        }
+    }
+
+    fn send_raw(&mut self, pkt: &Vec[u8], addr: SocketAddr, path: Path) {
+        match path {
+            Path.Direct => { let _ = self.sock.send_to(pkt.as_slice(), &addr) }
+            Path.Relay(r) => {
+                // 中継ノードへ制御チャネルで包んで送る（中身は端点間で暗号化されたまま）
+                let mut m = MapB.new()
+                m.u(0, C_RELAY_SEND)
+                m.b(1, &self.target_of_relay(&addr))
+                m.b(2, pkt.as_slice())
+                let _ = self.send(&r, transport.CH_CONTROL, 1, m.encode().as_slice())
+            }
+        }
+    }
+
+    /// 中継経由の相手は、仮のアドレス（0.0.0.0:0）と別表で管理する
+    fn target_of_relay(&self, addr: &SocketAddr) -> NodeId {
+        for e in self.relay_targets.iter() { if e.1 == *addr { return e.0 } }
+        [0u8; 32]
+    }
+
+    /// メッセージを送る（接続していなければ false）
+    pub fn send(&mut self, peer: &NodeId, ch: u8, stream: u32, data: &[]u8) -> bool {
+        let primary = match self.peers.get(peer) { Some(p) => p.primary, None => return false }
+        match self.conns.get_mut(&primary) {
+            Some(cs) => {
+                cs.conn.send_message(ch, stream, data)
+                true
+            }
+            None => false
+        }
+    }
+
+    // ---------------- 受信処理 ----------------
+
+    fn on_datagram(&mut self, pkt: &[]u8, from: SocketAddr, path: Path, now: u64) {
+        let h = match Header.decode(pkt) { Some(h) => h, None => return }
+        if h.version != transport.WIRE_VERSION { return }
+        if h.ptype == transport.PT_HANDSHAKE {
+            self.on_handshake(&h, &pkt[transport.HEADER_LEN..pkt.len()], from, path, now)
+        } else if h.ptype == transport.PT_DATA {
+            self.on_data(&h, pkt, from, path, now)
+        } else if h.ptype == transport.PT_PROBE {
+            // NAT の穴あけ用の探査。応答は不要（相手側の NAT に穴を開けるのが目的）
+        }
+    }
+
+    fn on_handshake(&mut self, h: &Header, msg: &[]u8, from: SocketAddr, path: Path, now: u64) {
+        if h.pn == 1 {
+            if self.pending.contains_key(&h.conn_id) {
+                // 2 通目を再送する（1 通目が再送されてきた）
+                let p = self.pending.get(&h.conn_id).unwrap()
+                if !p.hs.initiator { let pk = p.last_pkt.clone(); let a = p.addr; let pa = p.path; self.send_raw(&pk, a, pa) }
+                return
+            }
+            if self.conns.contains_key(&h.conn_id) { return }
+            if self.pending.len() > 1024 { return }
+            let mut hs = Handshake.new(false, self.static_key.clone(), PROLOGUE)
+            if hs.read(msg).is_err() { return }
+            let ip = self.identity_payload.clone()
+            let m2 = match hs.write(ip.as_slice()) { Ok(m) => m, Err(_) => return }
+            let hh = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: h.conn_id, pn: 2 }
+            let mut pkt = hh.encode()
+            pkt.extend_from_slice(m2.as_slice())
+            self.send_raw(&pkt, from, path)
+            let _ = self.pending.insert(h.conn_id, Pending { hs: hs, addr: from, path: path, expect: None, last_pkt: pkt, sent_at: now, started: now, tries: 1 })
+        } else if h.pn == 2 {
+            let mut p = match self.pending.remove(&h.conn_id) { Some(p) => p, None => return }
+            if !p.hs.initiator || p.hs.step != 2u8 { let _ = self.pending.insert(h.conn_id, p); return }
+            let payload = match p.hs.read(msg) { Ok(x) => x, Err(_) => { let _ = self.pending.insert(h.conn_id, p); return } }
+            let rs = p.hs.rs
+            let (peer, kind) = match verify_identity(payload.as_slice(), &rs) { Some(x) => x, None => return }
+            match p.expect { Some(e) => if e != peer { self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect }); return }, None => {} }
+            let ip = self.identity_payload.clone()
+            let m3 = match p.hs.write(ip.as_slice()) { Ok(m) => m, Err(_) => return }
+            let hh = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: h.conn_id, pn: 3 }
+            let mut pkt = hh.encode()
+            pkt.extend_from_slice(m3.as_slice())
+            // 3 通目は失われても、最初のデータパケットの受信で相手は完了できないため、念のため 2 回送る
+            self.send_raw(&pkt, from, p.path)
+            self.send_raw(&pkt, from, p.path)
+            let tx = match p.hs.split() { Ok(t) => t, Err(_) => return }
+            self.establish(h.conn_id, Conn.new(h.conn_id, tx), peer, kind, from, p.path, true, now)
+        } else if h.pn == 3 {
+            let mut p = match self.pending.remove(&h.conn_id) { Some(p) => p, None => return }
+            if p.hs.initiator || p.hs.step != 3u8 { let _ = self.pending.insert(h.conn_id, p); return }
+            let payload = match p.hs.read(msg) { Ok(x) => x, Err(_) => { let _ = self.pending.insert(h.conn_id, p); return } }
+            let rs = p.hs.rs
+            let (peer, kind) = match verify_identity(payload.as_slice(), &rs) { Some(x) => x, None => return }
+            let tx = match p.hs.split() { Ok(t) => t, Err(_) => return }
+            self.establish(h.conn_id, Conn.new(h.conn_id, tx), peer, kind, from, p.path, false, now)
+            // 相手から見た外向きアドレスを知らせる
+            if p.path == Path.Direct {
+                let mut m = MapB.new()
+                m.u(0, C_ADDR_OBSERVED)
+                m.t(1, from.to_string().as_str())
+                let _ = self.send(&peer, transport.CH_CONTROL, 0, m.encode().as_slice())
+            }
+        }
+    }
+
+    fn establish(&mut self, conn_id: u64, conn: Conn, peer: NodeId, kind: String, addr: SocketAddr, path: Path, initiator_is_me: bool, now: u64) {
+        if peer == self.id.node_id { return }
+        let _ = self.conns.insert(conn_id, ConnState { conn: conn, peer: peer, addr: addr, path: path, kind: kind.clone(), initiator_is_me: initiator_is_me,
+            last_recv: now, last_ping: now, misses: 0, offset_ms: 0, has_offset: false })
+        let is_new = !self.peers.contains_key(&peer)
+        if is_new {
+            let _ = self.peers.insert(peer, PeerInfo { primary: conn_id, conns: Vec.from_slice(&[conn_id]), kind: kind.clone() })
+        } else {
+            // 同時に接続した場合：NodeId の小さい側が始めた接続を、双方が送信用に選ぶ
+            let my_small = self.id.node_id.as_slice().cmp(peer.as_slice()).is_lt()
+            let pi = self.peers.get_mut(&peer).unwrap()
+            pi.conns.push(conn_id)
+            if initiator_is_me == my_small { pi.primary = conn_id }
+        }
+        if path == Path.Direct { let _ = self.routing.add(&peer, addr, now) }
+        if is_new {
+            self.events.push(Event.Connected { peer: peer, addr: addr, kind: kind, inbound: !initiator_is_me, relayed: path != Path.Direct })
+            // DHT 要求で接続を待っていたものを送る
+            let mut rest = Vec.new()
+            let q = std.mem.replace(&mut self.queued, Vec.new())
+            for item in q.into_iter() {
+                if item.0 == peer { let _ = self.send(&peer, transport.CH_DHT, 0, item.1.as_slice()) } else { rest.push(item) }
+            }
+            self.queued = rest
+        }
+    }
+
+    fn on_data(&mut self, h: &Header, pkt: &[]u8, from: SocketAddr, path: Path, now: u64) {
+        let evs = match self.conns.get_mut(&h.conn_id) {
+            Some(cs) => match cs.conn.on_packet(pkt, now) { Some(e) => e, None => return },
+            None => return,
+        }
+        let (peer, kind, moved) = {
+            let cs = self.conns.get_mut(&h.conn_id).unwrap()
+            cs.last_recv = now
+            cs.misses = 0
+            let mut moved = false
+            // 認証済みのパケットが別のアドレスから届いたら、接続はそのままアドレスを更新する
+            if path == Path.Direct && cs.path == Path.Direct && cs.addr != from { cs.addr = from; moved = true }
+            (cs.peer, cs.kind.clone(), moved)
+        }
+        if moved {
+            let _ = self.routing.add(&peer, from, now)
+            self.events.push(Event.AddressChanged { peer: peer, addr: from })
+        }
+        for e in evs.into_iter() {
+            match e {
+                RecvEvent.Message { ch, stream, data } => {
+                    if ch == transport.CH_DHT {
+                        self.on_dht_message(&peer, data.as_slice(), now)
+                    } else if ch == transport.CH_CONTROL {
+                        self.on_control(&peer, data.as_slice(), now)
+                    } else if kind == self.cfg.app_kind {
+                        self.events.push(Event.Message { peer: peer, ch: ch, stream: stream, data: data })
+                    }
+                }
+                RecvEvent.Pong { rtt_ms, offset_ms } => {
+                    let _ = rtt_ms
+                    let cs = self.conns.get_mut(&h.conn_id).unwrap()
+                    cs.offset_ms = offset_ms
+                    cs.has_offset = true
+                    self.check_skew()
+                }
+                RecvEvent.Ping { their_ms } => { let _ = their_ms }
+                RecvEvent.Closed => {
+                    let p = peer
+                    self.drop_peer(&p, "closed by peer")
+                    return
+                }
+            }
+        }
+    }
+
+    /// 接続中のピアとの時刻差の中央値（相手 − 自分、ミリ秒。詳細設計書 2.4）
+    pub fn clock_offset_ms(&self) -> i64 {
+        let mut v = Vec.new()
+        for e in self.conns.entries() { if e.1.has_offset { v.push(e.1.offset_ms) } }
+        median_i64(&mut v)
+    }
+
+    fn check_skew(&mut self) {
+        let off = self.clock_offset_ms()
+        let exceeded = off > self.cfg.max_clock_skew_ms || off < -self.cfg.max_clock_skew_ms
+        if exceeded != self.skew_reported {
+            self.skew_reported = exceeded
+            self.events.push(Event.ClockSkew { offset_ms: off, exceeded: exceeded })
+        }
+    }
+    pub fn clock_skewed(&self) -> bool { self.skew_reported }
+
+    // ---------------- 制御チャネル（NAT 越え・中継） ----------------
+
+    fn on_control(&mut self, from: &NodeId, data: &[]u8, now: u64) {
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
+        let t = c.uint(0).unwrap_or(0)
+        if t == C_ADDR_OBSERVED {
+            match c.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => { self.observed.push(a); if self.observed.len() > 16 { let _ = self.observed.remove(0) } }, None => {} }, None => {} }
+        } else if t == C_PUNCH_REQUEST {
+            // 仲介者：双方に相手の外向きアドレスを知らせる
+            let target = match c.key32(1) { Some(x) => x, None => return }
+            let (a_addr, b_addr) = match (self.peer_addr(from), self.peer_addr(&target)) { (Some(a), Some(b)) => (a, b), _ => return }
+            let mut m1 = MapB.new()
+            m1.u(0, C_PUNCH_NOTIFY)
+            m1.b(1, &target)
+            m1.t(2, b_addr.to_string().as_str())
+            let _ = self.send(from, transport.CH_CONTROL, 0, m1.encode().as_slice())
+            let mut m2 = MapB.new()
+            m2.u(0, C_PUNCH_NOTIFY)
+            m2.b(1, from)
+            m2.t(2, a_addr.to_string().as_str())
+            let _ = self.send(&target, transport.CH_CONTROL, 0, m2.encode().as_slice())
+        } else if t == C_PUNCH_NOTIFY {
+            let peer = match c.key32(1) { Some(x) => x, None => return }
+            let addr = match c.text(2) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => a, None => return }, None => return }
+            // 双方が同時に探査パケットを送り、NodeId の小さい側からハンドシェイクを始める
+            self.punches.push((peer, addr, now, 0))
+        } else if t == C_RELAY_SEND {
+            // 中継者：宛先へそのまま渡す（中身は端点間で暗号化されており読めない）
+            if !self.cfg.relay_enabled { return }
+            let to = match c.key32(1) { Some(x) => x, None => return }
+            let pkt = match c.bytes(2) { Some(b) => b, None => return }
+            if pkt.len() > transport.MAX_PACKET + 64 { return }
+            let fk = flow_key(from, &to)
+            if !self.relay_flows.contains_key(&fk) { self.relay_flows.insert(fk, RelayFlow { window_start: now, bytes: 0 }) }
+            let f = self.relay_flows.get_mut(&fk).unwrap()
+            if now >= f.window_start + 1000 { f.window_start = now; f.bytes = 0 }
+            if f.bytes + (pkt.len() as u64) > self.cfg.relay_rate_bps { return }
+            f.bytes += pkt.len() as u64
+            let mut m = MapB.new()
+            m.u(0, C_RELAY_DELIVER)
+            m.b(1, from)
+            m.b(2, pkt.as_slice())
+            if self.send(&to, transport.CH_CONTROL, 1, m.encode().as_slice()) {
+                self.relayed_bytes += pkt.len() as u64
+                self.events.push(Event.Relayed { from: *from, to: to, bytes: pkt.len() as u64 })
+            }
+        } else if t == C_RELAY_DELIVER {
+            let src = match c.key32(1) { Some(x) => x, None => return }
+            let pkt = match c.bytes(2) { Some(b) => b, None => return }
+            let vaddr = self.relay_vaddr(&src)
+            self.on_datagram(pkt.as_slice(), vaddr, Path.Relay(*from), now)
+        }
+    }
+
+    /// 中継経由の相手に割り当てる仮のアドレス（0.0.0.x:n）
+    fn relay_vaddr(&mut self, target: &NodeId) -> SocketAddr {
+        for e in self.relay_targets.iter() { if e.0 == *target { return e.1 } }
+        let n = self.relay_targets.len() as u16 + 1u16
+        let a = SocketAddr.new([0u8, 0u8, 0u8, 1u8], n)
+        self.relay_targets.push((*target, a))
+        a
+    }
+
+    /// 仲介者に頼んでホールパンチングを試みる（詳細設計書 3.6）
+    pub fn punch_via(&mut self, intermediary: &NodeId, target: &NodeId) -> bool {
+        let mut m = MapB.new()
+        m.u(0, C_PUNCH_REQUEST)
+        m.b(1, target)
+        self.send(intermediary, transport.CH_CONTROL, 0, m.encode().as_slice())
+    }
+
+    /// 中継ノード経由で接続する（ホールパンチングも失敗した場合）
+    pub fn connect_via_relay(&mut self, relay: &NodeId, target: &NodeId) {
+        if self.peers.contains_key(target) { return }
+        let vaddr = self.relay_vaddr(target)
+        self.connect_path(vaddr, Some(*target), Path.Relay(*relay))
+    }
+
+    // ---------------- DHT ----------------
+
+    fn on_dht_message(&mut self, from: &NodeId, data: &[]u8, now: u64) {
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
+        let t = c.uint(0).unwrap_or(0)
+        let req = c.uint(1).unwrap_or(0)
+        // 問い合わせてきたノードも経路表に加える（直接つながっている場合のみ）
+        match self.peer_conn(from) { Some(cs) => if cs.path == Path.Direct { let a = cs.addr; let _ = self.routing.add(from, a, now) }, None => {} }
+        if t == dht.M_FIND_NODE {
+            let target = match c.key32(2) { Some(x) => x, None => return }
+            let nodes = self.routing.closest(&target, dht.K)
+            let _ = self.send(from, transport.CH_DHT, 0, dht.nodes_reply(req, nodes.as_slice()).as_slice())
+        } else if t == dht.M_FIND_VALUE {
+            let target = match c.key32(2) { Some(x) => x, None => return }
+            let nodes = self.routing.closest(&target, dht.K)
+            let recs = self.records.get(&target, now)
+            let _ = self.send(from, transport.CH_DHT, 0, dht.values_reply(req, nodes.as_slice(), recs.as_slice()).as_slice())
+        } else if t == dht.M_STORE {
+            let key = match c.key32(2) { Some(x) => x, None => return }
+            let ok = match c.get(5) {
+                Some(rc) => match SignedRecord.from_cbor(rc) { Ok(r) => self.records.put(&key, r, now, self.cfg.validator), Err(_) => false },
+                None => false,
+            }
+            let _ = self.send(from, transport.CH_DHT, 0, dht.stored_reply(req, ok).as_slice())
+        } else if t == dht.M_NODES || t == dht.M_VALUES || t == dht.M_STORED {
+            let rpc = match self.rpcs.remove(&req) { Some(r) => r, None => return }
+            if rpc.node != *from { return }
+            let mut nodes = Vec.new()
+            for nd in dht.decode_nodes(c.get(3)).iter() { if nd.id != self.id.node_id { nodes.push(*nd) } }
+            let mut recs = Vec.new()
+            for r in dht.decode_records(c.get(4)).into_iter() {
+                // 受け取った記録も検証してから使う
+                let ok = match self.lookups.get(&rpc.lookup) { Some(l) => match dht.body_key(&r) { Some(k) => k == l.target && r.verify_any().is_ok() && (self.cfg.validator)(&k, &r), None => false }, None => false }
+                if ok { recs.push(r) }
+            }
+            match self.lookups.get_mut(&rpc.lookup) {
+                Some(l) => {
+                    if t == dht.M_STORED { if c.boolean(6).unwrap_or(false) { l.stored_at += 1 } }
+                    else { l.on_response(from, nodes.as_slice(), recs.as_slice()) }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn peer_conn(&self, peer: &NodeId) -> Option[&ConnState] {
+        let p = self.peers.get(peer)?
+        self.conns.get(&p.primary)
+    }
+
+    fn start_lookup(&mut self, kind: u8, target: [32]u8, store: Option[SignedRecord]) -> u64 {
+        let tag = self.fresh_id()
+        let now = std.time.unix_ms()
+        let seeds = self.routing.closest(&target, dht.K)
+        let mut l = Lookup.new(tag, target, kind, seeds.as_slice(), now)
+        l.to_store = store
+        let _ = self.lookups.insert(tag, l)
+        tag
+    }
+
+    pub fn dht_find_node(&mut self, target: &[32]u8) -> u64 { self.start_lookup(0, *target, None) }
+    pub fn dht_find_value(&mut self, key: &[32]u8) -> u64 { self.start_lookup(1, *key, None) }
+
+    /// 署名付きの記録を登録する（自分でも保管し、republish で 1 時間ごとに再登録する）
+    pub fn dht_put(&mut self, key: &[32]u8, r: SignedRecord) -> u64 {
+        let now = std.time.unix_ms()
+        let _ = self.records.put(key, r.clone(), now, self.cfg.validator)
+        let mut replaced = false
+        let mut i = 0usize
+        while i < self.published.len() { if self.published[i].0 == *key { self.published[i].1 = r.clone(); replaced = true }; i += 1 }
+        if !replaced { self.published.push((*key, r.clone())) }
+        self.start_lookup(2, *key, Some(r))
+    }
+
+    /// 手元に保管している記録（検索せずに）
+    pub fn dht_local(&self, key: &[32]u8) -> Vec[SignedRecord] { self.records.get(key, std.time.unix_ms()) }
+
+    /// 自分の接続先記録を DHT に登録する
+    pub fn publish_address(&mut self) -> u64 {
+        let me = self.id.node_id
+        let mut m = MapB.new()
+        dht.bind_key(&mut m, &me)
+        m.t(1, self.public_addr().to_string().as_str())
+        m.t(2, self.cfg.app_kind.as_str())
+        m.u(3, std.time.unix_ms())
+        let r = self.id.sign_record(PEER_ADDR_TAG, m.build())
+        self.dht_put(&me, r)
+    }
+
+    fn drive_lookups(&mut self, now: u64) {
+        let ids: Vec[u64] = { let mut v = Vec.new(); for k in self.lookups.keys() { v.push(*k) }; v }
+        for lid in ids.iter() {
+            let qs = { let l = self.lookups.get_mut(lid).unwrap(); l.next_queries(now) }
+            for q in qs.iter() {
+                let (kind, target) = { let l = self.lookups.get(lid).unwrap(); (l.kind, l.target) }
+                let req = self.fresh_id()
+                let mtype = if kind == 1u8 { dht.M_FIND_VALUE } else { dht.M_FIND_NODE }
+                let msg = dht.request(mtype, req, &target)
+                let _ = self.rpcs.insert(req, Rpc { lookup: *lid, node: q.id, sent: now })
+                if !self.send(&q.id, transport.CH_DHT, 0, msg.as_slice()) {
+                    self.queued.push((q.id, msg))
+                    self.connect(q.addr, Some(q.id))
+                }
+            }
+            let done = self.lookups.get(lid).unwrap().done
+            if done {
+                let l = self.lookups.remove(lid).unwrap()
+                if l.kind == 2u8 {
+                    // 近いノードに登録する
+                    match &l.to_store {
+                        Some(r) => {
+                            let targets = l.closest_answered(dht.K)
+                            for t in targets.iter() {
+                                let req = self.fresh_id()
+                                let msg = dht.store_request(req, &l.target, r)
+                                let _ = self.send(&t.id, transport.CH_DHT, 0, msg.as_slice())
+                            }
+                            self.events.push(Event.DhtDone { tag: l.id, kind: 2, key: l.target, records: Vec.new(), nodes: targets.clone(), stored: targets.len() })
+                        }
+                        None => {}
+                    }
+                } else {
+                    let mut recs = l.records.clone()
+                    if l.kind == 1u8 { for r in self.records.get(&l.target, now).iter() { recs.push(r.clone()) } }
+                    let nodes = l.closest_answered(dht.K)
+                    self.on_lookup_done(l.id, l.target, &recs)
+                    self.events.push(Event.DhtDone { tag: l.id, kind: l.kind, key: l.target, records: recs, nodes: nodes, stored: 0 })
+                }
+            }
+        }
+        // 時間切れの要求
+        let stale: Vec[u64] = { let mut v = Vec.new(); for e in self.rpcs.entries() { if e.1.sent + dht.REQUEST_TIMEOUT_MS <= now { v.push(*e.0) } }; v }
+        for r in stale.iter() {
+            let rpc = self.rpcs.remove(r).unwrap()
+            match self.lookups.get_mut(&rpc.lookup) { Some(l) => l.on_failure(&rpc.node), None => {} }
+        }
+    }
+
+    /// connect_peer で探していたピアの接続先記録が見つかったら接続する
+    fn on_lookup_done(&mut self, tag: u64, key: [32]u8, recs: &Vec[SignedRecord]) {
+        let mut i = 0usize
+        while i < self.want.len() {
+            if self.want[i].1 == tag {
+                let _ = self.want.remove(i)
+                for r in recs.iter() {
+                    if r.tag.as_str() == PEER_ADDR_TAG && r.signer == key {
+                        match r.body.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => { self.connect(a, Some(key)); return }, None => {} }, None => {} }
+                    }
+                }
+                self.events.push(Event.ConnectFailed { addr: SocketAddr.any(0), expect: Some(key) })
+                return
+            }
+            i += 1
+        }
+    }
+
+    // ---------------- イベントループ ----------------
+
+    /// 受信・タイマー・送信を1回分進め、たまった出来事を返す。timeout_ms まで受信を待つ
+    pub fn poll(&mut self, timeout_ms: i32) -> Vec[Event] {
+        let mut fds = Vec.new()
+        fds.push(self.sock.fd())
+        let _ = p2p_core.platform.wait_any(fds.as_slice(), if self.has_work() { 0 } else { timeout_ms })
+        let now = std.time.unix_ms()
+        let mut buf = Vec.new()
+        let mut n = 0
+        loop {
+            match self.sock.try_recv(&mut buf) {
+                Some(from) => {
+                    let pkt = buf.clone()
+                    self.on_datagram(pkt.as_slice(), from, Path.Direct, now)
+                    n += 1
+                    if n >= 4096 { break }
+                }
+                None => break,
+            }
+        }
+        self.tick(now)
+        self.flush(now)
+        std.mem.replace(&mut self.events, Vec.new())
+    }
+
+    fn has_work(&self) -> bool {
+        if !self.events.is_empty() { return true }
+        for e in self.conns.entries() { if !e.1.conn.idle() { return true } }
+        false
+    }
+
+    fn tick(&mut self, now: u64) {
+        // ハンドシェイクの再送と時間切れ
+        let pids: Vec[u64] = { let mut v = Vec.new(); for k in self.pending.keys() { v.push(*k) }; v }
+        for pid in pids.iter() {
+            let (expired, resend) = {
+                let p = self.pending.get(pid).unwrap()
+                (p.started + self.cfg.handshake_timeout_ms <= now, p.sent_at + 500 <= now)
+            }
+            if expired {
+                let p = self.pending.remove(pid).unwrap()
+                if p.hs.initiator { self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect }) }
+            } else if resend {
+                let (pk, a, pa) = { let p = self.pending.get_mut(pid).unwrap(); p.sent_at = now; p.tries += 1; (p.last_pkt.clone(), p.addr, p.path) }
+                self.send_raw(&pk, a, pa)
+            }
+        }
+        // ホールパンチング：100 ms 間隔で 10 回探査を送り、NodeId の小さい側がハンドシェイクを始める
+        let mut keep = Vec.new()
+        let punches = std.mem.replace(&mut self.punches, Vec.new())
+        for p in punches.into_iter() {
+            let (peer, addr, start, sent) = p
+            if sent < 10 && now >= start + (sent as u64) * 100 {
+                let h = Header { version: transport.WIRE_VERSION, ptype: transport.PT_PROBE, conn_id: 0, pn: 0 }
+                let mut pk = h.encode()
+                pk.extend_from_slice(&self.id.node_id)
+                let _ = self.sock.send_to(pk.as_slice(), &addr)
+                if sent == 1 && self.id.node_id.as_slice().cmp(peer.as_slice()).is_lt() { self.connect(addr, Some(peer)) }
+                keep.push((peer, addr, start, sent + 1))
+            } else if sent < 10 {
+                keep.push((peer, addr, start, sent))
+            }
+        }
+        self.punches = keep
+        // 生存確認：通信が ping 間隔ない接続に PING。連続で応答がなければ離脱
+        let cids: Vec[u64] = { let mut v = Vec.new(); for k in self.conns.keys() { v.push(*k) }; v }
+        let mut dead = Vec.new()
+        for cid in cids.iter() {
+            let cs = self.conns.get_mut(cid).unwrap()
+            cs.conn.on_timer(now)
+            let since = if now > cs.last_recv { now - cs.last_recv } else { 0 }
+            if since >= self.cfg.ping_interval_ms * (cs.misses as u64 + 1) {
+                if cs.misses >= self.cfg.ping_misses { dead.push(cs.peer) } else { cs.conn.queue_ping(); cs.misses += 1; cs.last_ping = now }
+            }
+        }
+        for d in dead.iter() { self.drop_peer(d, "no response to liveness checks") }
+        self.drive_lookups(now)
+        // 期限切れの記録と再登録
+        if now >= self.last_expire + 60000 { self.records.expire(now); self.last_expire = now }
+        if self.last_republish == 0 { self.last_republish = now }
+        if now >= self.last_republish + self.cfg.republish_ms {
+            self.last_republish = now
+            let pubs = self.published.clone()
+            for p in pubs.iter() { let _ = self.start_lookup(2, p.0, Some(p.1.clone())) }
+        }
+        // LAN 内の自動検出
+        let mut found = Vec.new()
+        match &self.lan {
+            Some(l) => {
+                if now >= self.last_lan + self.cfg.lan_interval_ms {
+                    let mut m = MapB.new()
+                    m.t(0, LAN_MAGIC)
+                    m.b(1, &self.id.node_id)
+                    m.u(2, self.sock.local.port as u64)
+                    m.t(3, self.cfg.app_kind.as_str())
+                    l.announce(m.encode().as_slice())
+                    self.last_lan = now
+                }
+                for (from, data) in l.poll().into_iter() {
+                    match Cbor.decode(data.as_slice()) {
+                        Ok(c) => {
+                            if c.text(0).unwrap_or(String.new()).as_str() != LAN_MAGIC { continue }
+                            let id = match c.key32(1) { Some(x) => x, None => continue }
+                            if id == self.id.node_id { continue }
+                            let port = c.uint(2).unwrap_or(0) as u16
+                            found.push((id, SocketAddr.new(from.ip, port)))
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        for f in found.iter() {
+            if !self.peers.contains_key(&f.0) {
+                self.events.push(Event.LanPeer { id: f.0, addr: f.1 })
+                self.connect(f.1, Some(f.0))
+            }
+        }
+    }
+
+    fn flush(&mut self, now: u64) {
+        let cids: Vec[u64] = { let mut v = Vec.new(); for k in self.conns.keys() { v.push(*k) }; v }
+        for cid in cids.iter() {
+            let (pkts, addr, path) = {
+                let cs = self.conns.get_mut(cid).unwrap()
+                (cs.conn.poll_transmit(now), cs.addr, cs.path)
+            }
+            for p in pkts.iter() { self.send_raw(p, addr, path) }
+        }
+    }
+
+    /// 統計：(接続数, 経路表のノード数, 保管している記録数)
+    pub fn stats(&self) -> (usize, usize, usize) { (self.peers.len(), self.routing.len(), self.records.len()) }
+}
+
+// ---------------- 試験（同じプロセスの中で複数ノードを動かす） ----------------
+
+fn test_cfg(kind: &str) -> Config {
+    let mut c = Config.new(kind, SocketAddr.localhost(0))
+    c.ping_interval_ms = 200
+    c.handshake_timeout_ms = 1500
+    c
+}
+
+fn run(eps: &mut Vec[Endpoint], ms: u64, log: &mut Vec[(usize, Event)]) {
+    let start = std.time.unix_ms()
+    while std.time.unix_ms() < start + ms {
+        let mut i = 0usize
+        while i < eps.len() {
+            for e in eps[i].poll(2).into_iter() { log.push((i, e)) }
+            i += 1
+        }
+    }
+}
+
+fn got_message(log: &Vec[(usize, Event)], who: usize, ch: u8, body: &str) -> bool {
+    for e in log.iter() {
+        if e.0 == who {
+            match &e.1 { Event.Message { ch: c, data, .. } => if *c == ch && *data == Vec.from_slice(body.as_bytes()) { return true }, _ => {} }
+        }
+    }
+    false
+}
+
+@test
+fn three_nodes_connect_exchange_and_use_dht() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let (a, b, c) = (eps[0].node_id(), eps[1].node_id(), eps[2].node_id())
+    let b_addr = eps[1].local_addr()
+    eps[0].connect(b_addr, Some(b))
+    eps[2].connect(b_addr, Some(b))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    assert(eps[0].is_connected(&b) && eps[1].is_connected(&a) && eps[1].is_connected(&c))
+    // メッセージ
+    assert(eps[0].send(&b, transport.CH_APP, 3, b"hello b"))
+    run(&mut eps, 100, &mut log)
+    assert(got_message(&log, 1, transport.CH_APP, "hello b"))
+    // 期待した NodeId と違う相手には接続しない
+    let c_addr = eps[2].local_addr()
+    eps[0].connect(c_addr, Some(a))
+    run(&mut eps, 100, &mut log)
+    assert(!eps[0].is_connected(&c))
+    // DHT：C が登録した記録を A が B 経由で見つける
+    let key = crypto.sha256(b"app-info/kakeibo")
+    let mut m = MapB.new()
+    dht.bind_key(&mut m, &key)
+    m.t(1, "家計簿")
+    let rec = eps[2].id.sign_record("tsumugi/app-info/v1", m.build())
+    let _ = eps[2].dht_put(&key, rec)
+    run(&mut eps, 300, &mut log)
+    let tag = eps[0].dht_find_value(&key)
+    run(&mut eps, 800, &mut log)
+    let mut found = false
+    for e in log.iter() {
+        match &e.1 { Event.DhtDone { tag: t, records, .. } => if *t == tag && e.0 == 0 { for r in records.iter() { if r.body.text(1).unwrap_or(String.new()).as_str() == "家計簿" && r.signer == c { found = true } } }, _ => {} }
+    }
+    assert(found)
+    // 接続先記録から NodeId だけで接続する
+    let _ = eps[2].publish_address()
+    run(&mut eps, 300, &mut log)
+    eps[0].connect_peer(&c)
+    run(&mut eps, 800, &mut log)
+    assert(eps[0].is_connected(&c))
+}
+
+@test
+fn relay_carries_end_to_end_encrypted_traffic() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let (a, r, c) = (eps[0].node_id(), eps[1].node_id(), eps[2].node_id())
+    let r_addr = eps[1].local_addr()
+    eps[0].connect(r_addr, Some(r))
+    eps[2].connect(r_addr, Some(r))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    eps[0].connect_via_relay(&r, &c)
+    run(&mut eps, 500, &mut log)
+    assert(eps[0].is_connected(&c) && eps[2].is_connected(&a))
+    assert(eps[0].send(&c, transport.CH_APP, 0, b"via relay"))
+    run(&mut eps, 300, &mut log)
+    assert(got_message(&log, 2, transport.CH_APP, "via relay"))
+    // 中継者は中継量を記録している（貢献）
+    let mut relayed = 0u64
+    for e in log.iter() { match &e.1 { Event.Relayed { bytes, .. } => if e.0 == 1 { relayed += *bytes }, _ => {} } }
+    assert(relayed > 0 && eps[1].relayed_bytes == relayed)
+    // 中継者は中身を読めない（アプリのメッセージとしては届いていない）
+    assert(!got_message(&log, 1, transport.CH_APP, "via relay"))
+}
+
+@test
+fn liveness_detects_departure_and_kinds_are_separated() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("fumi")).unwrap())
+    let f = eps[1].node_id()
+    let addr = eps[1].local_addr()
+    eps[0].connect(addr, Some(f))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    assert(eps[0].is_connected(&f))
+    assert(eps[0].peer_kind(&f).unwrap().as_str() == "fumi")
+    // 種別の違う相手のアプリのメッセージは渡さない
+    let _ = eps[0].send(&f, transport.CH_APP, 0, b"app msg")
+    run(&mut eps, 200, &mut log)
+    assert(!got_message(&log, 1, transport.CH_APP, "app msg"))
+    // 相手が止まったら（poll しない）、生存確認 3 回で離脱と判定する
+    let mut alone = Vec.new()
+    alone.push(eps.remove(0))
+    run(&mut alone, 1200, &mut log)
+    let mut gone = false
+    for e in log.iter() { match &e.1 { Event.Disconnected { peer, .. } => if *peer == f { gone = true }, _ => {} } }
+    assert(gone && !alone[0].is_connected(&f))
+}
+
+@test
+fn hole_punch_via_intermediary_connects_directly() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let (a, m, c) = (eps[0].node_id(), eps[1].node_id(), eps[2].node_id())
+    let m_addr = eps[1].local_addr()
+    eps[0].connect(m_addr, Some(m))
+    eps[2].connect(m_addr, Some(m))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    assert(!eps[0].is_connected(&c))
+    assert(eps[0].punch_via(&m, &c))
+    run(&mut eps, 800, &mut log)
+    // 仲介者が知らせた外向きアドレスへ、双方が探査を送ってから直接つながる
+    assert(eps[0].is_connected(&c) && eps[2].is_connected(&a))
+    let mut direct = false
+    for e in log.iter() { match &e.1 { Event.Connected { peer, relayed, .. } => if *peer == c && !*relayed { direct = true }, _ => {} } }
+    assert(direct)
+}

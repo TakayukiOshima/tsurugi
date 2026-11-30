@@ -1,0 +1,148 @@
+//! ノードの鍵と ID、用途タグ付きの署名（Tsumugi 詳細設計書 2.1・2.3、基本設計書 3.2）。
+//!
+//! - 署名用の鍵は Ed25519。NodeId は公開鍵の SHA-256（256 ビット）
+//! - 同じ鍵を、通信の相互認証・コミット署名・アプリ署名・観測値への署名に使う
+//! - 署名は「用途タグ ‖ 本体の決定的 CBOR」に対して行う。用途タグは "tsumugi/<対象>/v<版>"
+
+use p2p_core.crypto
+use p2p_core.crypto.{Key, Sig, SignKey}
+use p2p_core.cbor.{Cbor, MapB}
+
+pub type NodeId = [32]u8
+
+pub fn node_id_of(public: &Key) -> NodeId { crypto.sha256(public) }
+
+/// ノードの身元（署名鍵と NodeId）
+@derive(Clone)
+pub struct Identity {
+    pub key: SignKey
+    pub node_id: NodeId
+}
+
+impl Identity {
+    pub fn generate() -> Identity {
+        let k = SignKey.generate()
+        let id = node_id_of(&k.public)
+        Identity { key: k, node_id: id }
+    }
+    pub fn from_seed(seed: &Key) -> Identity {
+        let k = SignKey.from_seed(seed)
+        let id = node_id_of(&k.public)
+        Identity { key: k, node_id: id }
+    }
+    pub fn public(&self) -> Key { self.key.public }
+
+    /// 用途タグ付きの署名（tag ‖ body）
+    pub fn sign_tagged(&self, tag: &str, body: &[]u8) -> Sig {
+        let mut m = Vec.from_slice(tag.as_bytes())
+        m.extend_from_slice(body)
+        self.key.sign(m.as_slice())
+    }
+
+    /// 本体に署名して SignedRecord を作る
+    pub fn sign_record(&self, tag: &str, body: Cbor) -> SignedRecord {
+        let enc = body.encode()
+        let sig = self.sign_tagged(tag, enc.as_slice())
+        SignedRecord { tag: String.from(tag), body: body, signer: self.node_id, pubkey: self.key.public, sig: sig }
+    }
+}
+
+pub fn verify_tagged(public: &Key, tag: &str, body: &[]u8, sig: &Sig) -> bool {
+    let mut m = Vec.from_slice(tag.as_bytes())
+    m.extend_from_slice(body)
+    crypto.verify(public, m.as_slice(), sig)
+}
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum SigError {
+    /// 公開鍵のハッシュが署名者の NodeId と一致しない
+    SignerMismatch
+    BadSignature
+    WrongTag
+    Malformed
+}
+
+/// 署名付きの記録（詳細設計書 2.3 の Signed<T>）。本体は CBOR の値のまま持ち、署名は決定的符号化に対して行う
+@derive(Clone, Debug)
+pub struct SignedRecord {
+    pub tag: String
+    pub body: Cbor
+    pub signer: NodeId
+    pub pubkey: Key
+    pub sig: Sig
+}
+
+impl SignedRecord {
+    /// 公開鍵のハッシュが signer と一致し、署名が正しく、用途タグが期待どおりであることを確かめる
+    pub fn verify(&self, tag: &str) -> Result[(), SigError] {
+        if self.tag.as_str() != tag { return Err(SigError.WrongTag) }
+        self.verify_any()
+    }
+    /// 用途タグを問わず署名だけを確かめる（DHT の中継などで種類を後で判定する場合）
+    pub fn verify_any(&self) -> Result[(), SigError] {
+        if node_id_of(&self.pubkey) != self.signer { return Err(SigError.SignerMismatch) }
+        let enc = self.body.encode()
+        if !verify_tagged(&self.pubkey, self.tag.as_str(), enc.as_slice(), &self.sig) { return Err(SigError.BadSignature) }
+        Ok(())
+    }
+
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.t(0, self.tag.as_str())
+        m.put(1, self.body.clone())
+        m.b(2, &self.signer)
+        m.b(3, &self.pubkey)
+        m.b(4, &self.sig)
+        m.build()
+    }
+    pub fn encode(&self) -> Vec[u8] { self.to_cbor().encode() }
+
+    pub fn from_cbor(c: &Cbor) -> Result[SignedRecord, SigError] {
+        let tag = c.text(0).ok_or(SigError.Malformed)?
+        let body = c.get(1).ok_or(SigError.Malformed)?.clone()
+        let signer = c.key32(2).ok_or(SigError.Malformed)?
+        let pubkey = c.key32(3).ok_or(SigError.Malformed)?
+        let sig = crypto.sig_from(c.bytes(4).ok_or(SigError.Malformed)?.as_slice()).ok_or(SigError.Malformed)?
+        Ok(SignedRecord { tag: tag, body: body, signer: signer, pubkey: pubkey, sig: sig })
+    }
+    pub fn decode(b: &[]u8) -> Result[SignedRecord, SigError] {
+        match Cbor.decode(b) {
+            Ok(c) => SignedRecord.from_cbor(&c),
+            Err(_) => Err(SigError.Malformed),
+        }
+    }
+    /// 記録の識別子（符号化全体の SHA-256）
+    pub fn id(&self) -> [32]u8 { crypto.sha256(self.encode().as_slice()) }
+}
+
+/// NodeId の短い表示（先頭 8 バイトの 16 進）
+pub fn short(id: &NodeId) -> String { crypto.hex(&id[0..8]) }
+
+@test
+fn signed_record_roundtrip_and_tamper() {
+    assert(crypto.init())
+    let me = Identity.generate()
+    let mut b = MapB.new()
+    b.u(0, 42)
+    b.t(1, "x")
+    let r = me.sign_record("tsumugi/test/v1", b.build())
+    assert(r.verify("tsumugi/test/v1").is_ok())
+    assert(r.verify("tsumugi/other/v1") == Err(SigError.WrongTag))
+    let d = SignedRecord.decode(r.encode().as_slice()).unwrap()
+    assert(d.verify("tsumugi/test/v1").is_ok())
+    // 本体の改ざん
+    let mut b2 = MapB.new()
+    b2.u(0, 43)
+    b2.t(1, "x")
+    let mut bad = d.clone()
+    bad.body = b2.build()
+    assert(bad.verify("tsumugi/test/v1") == Err(SigError.BadSignature))
+    // 他人の公開鍵へのすり替え
+    let other = Identity.generate()
+    let mut bad2 = d.clone()
+    bad2.pubkey = other.public()
+    assert(bad2.verify("tsumugi/test/v1") == Err(SigError.SignerMismatch))
+    // 用途タグを変えると別の署名になる（流用の防止）
+    let s1 = me.sign_tagged("tsumugi/a/v1", b"body")
+    assert(!verify_tagged(&me.public(), "tsumugi/b/v1", b"body", &s1))
+}

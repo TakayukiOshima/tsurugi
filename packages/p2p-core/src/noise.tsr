@@ -1,0 +1,274 @@
+//! Noise_XX_25519_ChaChaPoly_BLAKE2s（Noise Protocol Framework rev.34、詳細設計書 3.3）。
+//!
+//!     -> e
+//!     <- e, ee, s, es
+//!     -> s, se
+//!
+//! 3通で相互認証を完了する。2通目・3通目の本体（ペイロード）には「身元情報」を入れ、
+//! 呼出し側（endpoint）が Ed25519 の署名とハンドシェイクの静的鍵との一致を確かめる。
+//! 転送時の暗号化は、UDP の到着順が入れ替わっても復号できるよう、パケット番号を明示的な nonce として使う（WireGuard と同じ方式）。
+
+use p2p_core.crypto
+use p2p_core.crypto.{Key, DhKey}
+
+pub const PROTOCOL_NAME: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s"
+pub const DH_LEN: usize = 32
+pub const TAG_LEN: usize = 16
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum NoiseError {
+    Decrypt
+    BadLength
+    BadDh
+    WrongState
+}
+
+struct Symmetric {
+    ck: Key
+    h: Key
+    k: Key
+    has_key: bool
+    n: u64
+}
+
+impl Symmetric {
+    fn new() -> Symmetric {
+        // 名前は 33 バイトで HASHLEN を超えるため、ハッシュしたものを h とする
+        let h = crypto.blake2s_32(PROTOCOL_NAME.as_bytes())
+        Symmetric { ck: h, h: h, k: [0u8; 32], has_key: false, n: 0 }
+    }
+    fn mix_hash(&mut self, data: &[]u8) {
+        let mut m = Vec.from_slice(&self.h)
+        m.extend_from_slice(data)
+        self.h = crypto.blake2s_32(m.as_slice())
+    }
+    fn mix_key(&mut self, ikm: &[]u8) {
+        let o = crypto.noise_hkdf(&self.ck, ikm, 2)
+        self.ck = o[0]
+        self.k = o[1]
+        self.has_key = true
+        self.n = 0
+    }
+    fn encrypt_and_hash(&mut self, pt: &[]u8) -> Vec[u8] {
+        let ct = if self.has_key {
+            let c = crypto.chachapoly_encrypt(&self.k, self.n, &self.h, pt)
+            self.n += 1
+            c
+        } else {
+            Vec.from_slice(pt)
+        }
+        self.mix_hash(ct.as_slice())
+        ct
+    }
+    fn decrypt_and_hash(&mut self, ct: &[]u8) -> Result[Vec[u8], NoiseError] {
+        let pt = if self.has_key {
+            match crypto.chachapoly_decrypt(&self.k, self.n, &self.h, ct) {
+                Some(p) => { self.n += 1; p }
+                None => return Err(NoiseError.Decrypt),
+            }
+        } else {
+            Vec.from_slice(ct)
+        }
+        self.mix_hash(ct)
+        Ok(pt)
+    }
+    fn split(&self) -> (Key, Key) {
+        let o = crypto.noise_hkdf(&self.ck, &[], 2)
+        (o[0], o[1])
+    }
+}
+
+/// ハンドシェイクの進行状態
+pub struct Handshake {
+    pub initiator: bool
+    sym: Symmetric
+    s: DhKey
+    e: DhKey
+    has_e: bool
+    pub re: Key
+    /// 相手の静的鍵（2通目・3通目で判明）
+    pub rs: Key
+    pub has_rs: bool
+    /// 次に処理する通数（1〜3）。4 なら完了
+    pub step: u8
+}
+
+/// 完了後の送受信鍵
+@derive(Clone)
+pub struct Transport {
+    pub send_key: Key
+    pub recv_key: Key
+    /// ハンドシェイクのハッシュ（チャネル結合に使える）
+    pub handshake_hash: Key
+}
+
+impl Transport {
+    /// パケット番号 n を nonce として暗号化する。ad はパケットの見出し
+    pub fn seal(&self, n: u64, ad: &[]u8, pt: &[]u8) -> Vec[u8] { crypto.chachapoly_encrypt(&self.send_key, n, ad, pt) }
+    pub fn open(&self, n: u64, ad: &[]u8, ct: &[]u8) -> Option[Vec[u8]] { crypto.chachapoly_decrypt(&self.recv_key, n, ad, ct) }
+}
+
+impl Handshake {
+    /// prologue は双方で一致している必要がある（プロトコルの版などを入れる）
+    pub fn new(initiator: bool, s: DhKey, prologue: &[]u8) -> Handshake {
+        let mut sym = Symmetric.new()
+        sym.mix_hash(prologue)
+        Handshake { initiator: initiator, sym: sym, s: s, e: DhKey.from_secret([1u8; 32]), has_e: false, re: [0u8; 32], rs: [0u8; 32], has_rs: false, step: 1 }
+    }
+
+    pub fn is_done(&self) -> bool { self.step >= 4 }
+
+    /// 一時鍵を固定する（試験ベクタとの照合専用。通常は write が乱数で作る）
+    pub fn fix_ephemeral(&mut self, secret: Key) {
+        self.e = DhKey.from_secret(secret)
+        self.has_e = true
+    }
+
+    /// 次の自分の番のメッセージを書く
+    pub fn write(&mut self, payload: &[]u8) -> Result[Vec[u8], NoiseError] {
+        let mut out = Vec.new()
+        if self.initiator && self.step == 1 {
+            if !self.has_e { self.e = DhKey.generate(); self.has_e = true }
+            out.extend_from_slice(&self.e.public)
+            let ep = self.e.public
+            self.sym.mix_hash(&ep)
+            out.extend_from_slice(self.sym.encrypt_and_hash(payload).as_slice())
+        } else if !self.initiator && self.step == 2 {
+            if !self.has_e { self.e = DhKey.generate(); self.has_e = true }
+            out.extend_from_slice(&self.e.public)
+            let ep = self.e.public
+            self.sym.mix_hash(&ep)
+            let ee = self.e.dh(&self.re).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&ee)
+            let sp = self.s.public
+            out.extend_from_slice(self.sym.encrypt_and_hash(&sp).as_slice())
+            let es = self.s.dh(&self.re).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&es)
+            out.extend_from_slice(self.sym.encrypt_and_hash(payload).as_slice())
+        } else if self.initiator && self.step == 3 {
+            let sp = self.s.public
+            out.extend_from_slice(self.sym.encrypt_and_hash(&sp).as_slice())
+            let se = self.s.dh(&self.re).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&se)
+            out.extend_from_slice(self.sym.encrypt_and_hash(payload).as_slice())
+        } else {
+            return Err(NoiseError.WrongState)
+        }
+        self.step += 1
+        Ok(out)
+    }
+
+    /// 相手のメッセージを読み、ペイロードを返す
+    pub fn read(&mut self, msg: &[]u8) -> Result[Vec[u8], NoiseError] {
+        let payload = if !self.initiator && self.step == 1 {
+            if msg.len() < DH_LEN { return Err(NoiseError.BadLength) }
+            self.re = crypto.to_key(&msg[0..32])
+            let re = self.re
+            self.sym.mix_hash(&re)
+            self.sym.decrypt_and_hash(&msg[32..msg.len()])?
+        } else if self.initiator && self.step == 2 {
+            if msg.len() < DH_LEN + DH_LEN + TAG_LEN + TAG_LEN { return Err(NoiseError.BadLength) }
+            self.re = crypto.to_key(&msg[0..32])
+            let re = self.re
+            self.sym.mix_hash(&re)
+            let ee = self.e.dh(&self.re).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&ee)
+            let rs = self.sym.decrypt_and_hash(&msg[32..80])?
+            self.rs = crypto.to_key(rs.as_slice())
+            self.has_rs = true
+            let es = self.e.dh(&self.rs).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&es)
+            self.sym.decrypt_and_hash(&msg[80..msg.len()])?
+        } else if !self.initiator && self.step == 3 {
+            if msg.len() < DH_LEN + TAG_LEN + TAG_LEN { return Err(NoiseError.BadLength) }
+            let rs = self.sym.decrypt_and_hash(&msg[0..48])?
+            self.rs = crypto.to_key(rs.as_slice())
+            self.has_rs = true
+            let se = self.e.dh(&self.rs).ok_or(NoiseError.BadDh)?
+            self.sym.mix_key(&se)
+            self.sym.decrypt_and_hash(&msg[48..msg.len()])?
+        } else {
+            return Err(NoiseError.WrongState)
+        }
+        self.step += 1
+        Ok(payload)
+    }
+
+    /// 完了後の送受信鍵（始動側は k1 で送り k2 で受ける）
+    pub fn split(&self) -> Result[Transport, NoiseError] {
+        if !self.is_done() { return Err(NoiseError.WrongState) }
+        let (k1, k2) = self.sym.split()
+        if self.initiator {
+            Ok(Transport { send_key: k1, recv_key: k2, handshake_hash: self.sym.h })
+        } else {
+            Ok(Transport { send_key: k2, recv_key: k1, handshake_hash: self.sym.h })
+        }
+    }
+}
+
+@test
+fn xx_handshake_and_transport() {
+    assert(crypto.init())
+    let a_s = DhKey.generate()
+    let b_s = DhKey.generate()
+    let a_pub = a_s.public
+    let b_pub = b_s.public
+    let mut a = Handshake.new(true, a_s, b"tsumugi/1")
+    let mut b = Handshake.new(false, b_s, b"tsumugi/1")
+    let m1 = a.write(b"").unwrap()
+    assert(b.read(m1.as_slice()).unwrap().is_empty())
+    let m2 = b.write(b"identity-b").unwrap()
+    assert(a.read(m2.as_slice()).unwrap() == Vec.from_slice(b"identity-b"))
+    assert(a.rs == b_pub)
+    let m3 = a.write(b"identity-a").unwrap()
+    assert(b.read(m3.as_slice()).unwrap() == Vec.from_slice(b"identity-a"))
+    assert(b.rs == a_pub)
+    let ta = a.split().unwrap()
+    let tb = b.split().unwrap()
+    assert(ta.handshake_hash == tb.handshake_hash)
+    let c = ta.seal(5u64, b"hdr", b"hello")
+    assert(tb.open(5u64, b"hdr", c.as_slice()).unwrap() == Vec.from_slice(b"hello"))
+    assert(tb.open(6u64, b"hdr", c.as_slice()).is_none())
+    let c2 = tb.seal(0u64, b"", b"back")
+    assert(ta.open(0u64, b"", c2.as_slice()).unwrap() == Vec.from_slice(b"back"))
+    // 2通目の改ざんは検出される
+    let mut x = Handshake.new(true, DhKey.generate(), b"p")
+    let mut y = Handshake.new(false, DhKey.generate(), b"p")
+    let n1 = x.write(b"").unwrap()
+    let _ = y.read(n1.as_slice()).unwrap()
+    let mut n2 = y.write(b"id").unwrap()
+    let last = n2.len() - 1
+    n2[last] = n2[last] ^ 1u8
+    assert(x.read(n2.as_slice()).is_err())
+    // prologue が違えば失敗する
+    let mut p = Handshake.new(true, DhKey.generate(), b"v1")
+    let mut q = Handshake.new(false, DhKey.generate(), b"v2")
+    let o1 = p.write(b"").unwrap()
+    let _ = q.read(o1.as_slice()).unwrap()
+    let o2 = q.write(b"").unwrap()
+    assert(p.read(o2.as_slice()).is_err())
+}
+
+@test
+fn xx_matches_independent_reference() {
+    // tests の外の Python 実装（Noise 仕様から独立に書いたもの、cryptography＋hashlib）で求めた値。
+    // 静的鍵 01…/03…、一時鍵 02…/04…、prologue "tsumugi/1"、ペイロード "B"・"A"
+    assert(crypto.init())
+    let mut a = Handshake.new(true, DhKey.from_secret([1u8; 32]), b"tsumugi/1")
+    let mut b = Handshake.new(false, DhKey.from_secret([3u8; 32]), b"tsumugi/1")
+    a.fix_ephemeral([2u8; 32])
+    b.fix_ephemeral([4u8; 32])
+    let m1 = a.write(b"").unwrap()
+    assert(crypto.hex(m1.as_slice()).as_str() == "ce8d3ad1ccb633ec7b70c17814a5c76ecd029685050d344745ba05870e587d59")
+    let _ = b.read(m1.as_slice()).unwrap()
+    let m2 = b.write(b"B").unwrap()
+    assert(crypto.hex(m2.as_slice()).as_str() == "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10bd79d2e51b86962d5759770fd5394c7a3d176a38a7f9c9cb2967adadd5eace0b4b7f078bbfcda08e6deaf8cd86602ed1545ed3cf627a92dea00487ef2d0acb00bda")
+    let _ = a.read(m2.as_slice()).unwrap()
+    let m3 = a.write(b"A").unwrap()
+    assert(crypto.hex(m3.as_slice()).as_str() == "951423d8da4503430f19aa0ec8b533fddf9d0688be87c3486e53fd6916eb8627c8a2be9775ef86e92d35bb4bfa59bac6a04117bf83ed6e8ce31e0ab56b49c7d889")
+    let _ = b.read(m3.as_slice()).unwrap()
+    let t = a.split().unwrap()
+    assert(crypto.hex(&t.send_key).as_str() == "48e7caed022edfaee586f54d0e367363c77df4094e4ff53a5fbaa73d4808881d")
+    assert(crypto.hex(&t.recv_key).as_str() == "97936d4246f49091be4b42fde57fa96ecd2237faf2fdbf276579e3bc1450ceb8")
+    assert(crypto.hex(&t.handshake_hash).as_str() == "8f4a50d8f7c35c048fff92aba871caeb47e73a8827ef583ba6d71325873ecfc2")
+}
