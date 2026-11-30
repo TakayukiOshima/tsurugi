@@ -13,6 +13,8 @@ extern "C" {
     fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize
     fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32
     fn close(fd: i32) -> i32
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
 }
 
 const AF_INET: i32 = 2
@@ -162,6 +164,28 @@ pub fn now_ms() -> u64 { std.time.unix_ms() }
 pub fn mono_ms() -> u64 { std.time.Instant.now().elapsed_ns() / 1000000 }
 
 pub fn random(buf: &mut []u8) { p2p_core.crypto.random_fill(buf) }
+
+// ---------------- 端末の入力 ----------------
+
+/// 標準入力を待たずに読めるようにする（イベントループで UDP と一緒に待つため）
+pub fn stdin_nonblocking() {
+    // SAFETY: fd 0 に対する F_GETFL(3) / F_SETFL(4)。O_NONBLOCK = 2048
+    unsafe {
+        let fl = fcntl(0, 3, 0)
+        let _ = fcntl(0, 4, fl | 2048)
+    }
+}
+
+/// 標準入力から読めるだけ読む。終端なら None、読むものがなければ空
+pub fn read_stdin() -> Option[Vec[u8]] {
+    let mut buf = Vec.repeat_value(0u8, 65536)
+    // SAFETY: buf は 65536 バイトの書込み可能な領域
+    let n = unsafe { read(0, buf.as_mut_ptr(), 65536) }
+    if n == 0 { return None }
+    if n < 0 { return Some(Vec.new()) }
+    buf.truncate(n as usize)
+    Some(buf)
+}
 
 // ---------------- 鍵の保管 ----------------
 

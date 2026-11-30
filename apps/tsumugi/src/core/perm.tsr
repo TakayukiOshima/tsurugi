@@ -166,7 +166,12 @@ impl Value {
             Value.Bool(b) => format("{}", b),
             Value.Int(i) => format("{}", i),
             Value.Float(f) => format("{}", f),
-            Value.Text(t) => format("\"{}\"", t),
+            Value.Text(t) => {
+                let mut e = String.from("\"")
+                for c in t.chars() { if c == '\n' { e.push_str("\\n") } else if c == '"' { e.push_str("\\\"") } else if c == '\\' { e.push_str("\\\\") } else { e.push(c) } }
+                e.push('"')
+                e
+            }
             Value.List(l) => { let mut v = Vec.new(); for x in l.iter() { v.push(x.show()) }; format("[{}]", join(&v, ", ")) }
         }
     }

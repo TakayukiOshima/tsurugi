@@ -1,4 +1,279 @@
-//! Tsumugi（紡）— P2P 分散 AI OS（Linux 上の試作版）
+//! Tsumugi（紡）— P2P 分散 AI OS の試作版（Linux 上で動くユーザー空間の実装）。
+//!
+//! チャット（行頭が / でない入力）は AI シェルへ、/ で始まる入力は手動操作（CHAT-05）として扱う。
+//! 出力は [chat]・[card]・[ok]・[err] などの接頭辞付きの行で、試験スクリプトからも扱いやすくしている。
+
+use p2p_core.crypto
+use p2p_core.identity.short
+use p2p_core.platform
+use p2p_core.platform.SocketAddr
+use p2p_core.cbor.{Cbor, MapB}
+use tsumugi.node.Node
+use tsumugi.dev.pipeline.Toolchain
+use tsumugi.shell.ai as shell_ai
+use tsumugi.shell.ai.{Backend, Outcome, Reply}
+use tsumugi.core.perm
+use tsumugi.core.peers
+use tsumugi.core.kura
+use tsumugi.dist.dist.Visibility
+use tsumugi.vcs.repo.{Repo, MAIN}
+use tsumugi.common.err.hex
+
+const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
+
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /publish <アプリ> [public|private]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /quit"
+
+fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
+    let mut i = 0usize
+    while i + 1 < args.len() { if args[i].as_str() == key { return Some(args[i + 1].clone()) }; i += 1 }
+    None
+}
+fn has_flag(args: &Vec[String], key: &str) -> bool { args.contains(&String.from(key)) }
+
+fn toolchain() -> Toolchain {
+    let tsr = match std.env.var("TSUMUGI_TSR") { Some(t) => t, None => String.from("tsr") }
+    let sdk = match std.env.var("TSUMUGI_SDK") { Some(s) => s, None => String.from("/usr/lib/tsumugi/packages") }
+    Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3 }
+}
+
+fn backend_from(args: &Vec[String]) -> Backend {
+    match arg_value(args, "--script") {
+        Some(p) => match Backend.scripted_from_file(p.as_str()) { Some(b) => return b, None => {} },
+        None => {}
+    }
+    if arg_value(args, "--model").unwrap_or(String.new()).as_str() == "tiny" {
+        // 試作の小型モデル（構造は qwen-moe、重みは種値から作る試験用）。実際のモデルの重みは M08 で配布する
+        let cfg = tsumugi.ai.engine.Config.tiny()
+        let (ends, layers) = tsumugi.ai.engine.random_model(&cfg, b"tsumugi-local-small")
+        return Backend.Model(tsumugi.shell.ai.LocalModel { ends: ends, stage: tsumugi.ai.engine.Stage.new(cfg, 0, layers), name: String.from("tiny-qwen-moe (test weights)"), max_new: 64 })
+    }
+    Backend.Unavailable
+}
+
 fn main() {
-    println("tsumugi")
+    if !crypto.init() { eprintln("libsodium を初期化できません"); std.process.exit(1) }
+    let args = std.env.args()
+    if args.len() < 2 { println("{}", HELP); return }
+    let home = arg_value(&args, "--home").unwrap_or(String.from(".tsumugi"))
+    let cmd = args[1].clone()
+    if cmd.as_str() == "init" { init(&args, home.as_str()); return }
+    if cmd.as_str() == "run" { run(&args, home.as_str()); return }
+    eprintln("使い方: tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model tiny]")
+    std.process.exit(2)
+}
+
+fn init(args: &Vec[String], home: &str) {
+    let mut n = match Node.open(home, 0, toolchain(), Backend.Unavailable) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+    println("[init] node id {}", hex(&n.id.node_id))
+    println("{}", CONSENT_TEXT)
+    if has_flag(args, "--consent") { n.give_consent(); println("[init] ピア情報の保存に同意しました") } else { println("[init] 同意は --consent で行えます（同意しない場合もローカルでは使えます）") }
+    let _ = std.fs.write(format("{}/core/limits", home).as_str(), format("cpu={} memory={}", arg_value(args, "--cpu").unwrap_or(String.from("50")), arg_value(args, "--memory").unwrap_or(String.from("2048"))).as_str())
+}
+
+/// 中核だけが表示できる確認（Kura では専用の画面領域。ここでは確認コードを打ち込ませる）
+fn core_confirm(what: &str, input: &mut Vec[String]) -> bool {
+    let code = kura.confirmation_code()
+    println("[core] {} を行うには、次の確認コードを入力してください: {}", what, code)
+    loop {
+        match platform.read_stdin() {
+            Some(b) => { for l in String.from_utf8_lossy(b.as_slice()).lines() { input.push(String.from(l.trim())) } }
+            None => return false,
+        }
+        if !input.is_empty() { let l = input.remove(0); return l == code }
+        let _ = platform.wait_any(&[0], 200)
+    }
+}
+
+fn run(args: &Vec[String], home: &str) {
+    let port = arg_value(args, "--port").unwrap_or(String.from("0")).parse[u16]().unwrap_or(0)
+    let mut n = match Node.open(home, port, toolchain(), backend_from(args)) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+    println("[ready] id={} port={} model={}", short(&n.id.node_id), n.ep.local_addr().port, n.backend.name())
+    if !n.consent { println("[warn] ピア情報の保存に同意していないため、P2P には参加せずローカルだけで動きます（tsumugi init --consent）") }
+    else {
+        // ブートストラップ：過去の接続履歴 → 指定されたピア（招待コード・既知ピア）
+        for k in n.peers.known_addresses(16).iter() { let _ = k }
+        let mut i = 0usize
+        while i + 1 < args.len() {
+            if args[i].as_str() == "--peer" { match SocketAddr.parse(args[i + 1].as_str()) { Some(a) => n.ep.connect(a, None), None => println("[err] アドレスが読めません: {}", args[i + 1]) } }
+            i += 1
+        }
+    }
+    platform.stdin_nonblocking()
+    let mut pending_lines = Vec[String].new()
+    let mut partial = String.new()
+    loop {
+        let _ = platform.wait_any(&[n.ep.socket_fd(), 0], 50)
+        match platform.read_stdin() {
+            Some(b) => {
+                partial.push_str(String.from_utf8_lossy(b.as_slice()).as_str())
+                loop {
+                    match partial.find("\n") {
+                        Some(i) => { pending_lines.push(String.from(partial.slice(0, i).trim())); partial = String.from(partial.slice(i + 1, partial.len())) }
+                        None => break,
+                    }
+                }
+            }
+            None => { if pending_lines.is_empty() { break } }
+        }
+        if n.consent { n.tick(0) }
+        flush(&mut n)
+        while !pending_lines.is_empty() {
+            let line = pending_lines.remove(0)
+            if line.is_empty() { continue }
+            if line.as_str() == "/quit" { flush(&mut n); return }
+            command(&mut n, line.as_str(), &mut pending_lines)
+            flush(&mut n)
+        }
+    }
+    // 標準入力が閉じたあとも、少しのあいだ他ノードの要求に答える
+    let until = std.time.unix_ms() + match std.env.var("TSUMUGI_LINGER_MS") { Some(v) => v.parse[u64]().unwrap_or(0), None => 0 }
+    while std.time.unix_ms() < until { n.tick(50); flush(&mut n) }
+}
+
+fn flush(n: &mut Node) {
+    for l in std.mem.replace(&mut n.log, Vec.new()).iter() { println("{}", l) }
+}
+
+fn show_outcome(o: Outcome) {
+    match o {
+        Outcome.Answer(a) => println("[chat] {}", a),
+        Outcome.Question(q) => println("[chat] 確認: {}", q),
+        Outcome.Card { plan, reasons } => {
+            println("[card] ┌ 計画（{} 手順）", plan.steps.len())
+            let mut i = 0usize
+            while i < plan.steps.len() { println("[card] │ {}. {}", i + 1, plan.steps[i].show()); i += 1 }
+            for r in reasons.iter() { println("[card] │ 要承認: {}", r) }
+            println("[card] └ /approve で実行、/cancel で中止")
+        }
+        Outcome.Executed(res) => { for r in res.iter() { match &r.1 { Ok(v) => println("[ok] {} => {}", r.0, v.show()), Err(e) => println("[err] {} => {}", r.0, e) } } }
+        Outcome.Rejected(w) => println("[err] {}", w),
+        Outcome.Failed { done, error, undo_offer } => {
+            println("[err] 失敗: {}", error)
+            for d in done.iter() { println("[err] 完了済み: {}", d) }
+            if undo_offer { println("[err] /undo で完了済みの手順を取り消せます") }
+        }
+    }
+}
+
+fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
+    if !line.starts_with("/") {
+        let r = n.shell.instruct(line, &mut n.rt, &mut n.backend)
+        show_outcome(r)
+        for app in n.rt.apps.clone().iter() { match n.rt.crash_policy(app.name.as_str(), std.time.unix_ms()) { Some(m) => println("[warn] {}", m), None => {} } }
+        return
+    }
+    let parts: Vec[&str] = line.split(" ").to_vec()
+    let c = parts[0]
+    let tail = |p: &Vec[&str], k: usize| -> String { let mut s = String.new(); let mut i = k; while i < p.len() { if i > k { s.push(' ') }; s.push_str(p[i]); i += 1 }; s }
+    if c == "/help" { println("{}", HELP) }
+    else if c == "/status" { println("{}", n.status()) }
+    else if c == "/peers" { for p in n.ep.connected_peers().iter() { println("[peer] {} {} rtt={}ms", short(p), match n.ep.peer_addr(p) { Some(a) => a.to_string(), None => String.new() }, n.ep.peer_rtt(p).unwrap_or(0.0) as u64) } }
+    else if c == "/invite" {
+        let mut m = MapB.new()
+        m.b(0, &n.id.node_id)
+        m.t(1, n.ep.public_addr().to_string().as_str())
+        println("[invite] tsumugi:{}", hex(m.encode().as_slice()))
+    }
+    else if c == "/connect" && parts.len() >= 2 {
+        let target = parts[1]
+        if target.starts_with("tsumugi:") {
+            match crypto.unhex(target.slice(8, target.len())) { Some(b) => match Cbor.decode(b.as_slice()) { Ok(cb) => match (cb.key32(0), cb.text(1)) { (Some(id), Some(a)) => match SocketAddr.parse(a.as_str()) { Some(sa) => n.ep.connect(sa, Some(id)), None => {} }, _ => {} }, Err(_) => {} }, None => {} }
+        } else { match SocketAddr.parse(target) { Some(a) => n.ep.connect(a, None), None => println("[err] アドレスが読めません") } }
+    }
+    else if c == "/apps" { for a in n.rt.apps.iter() { println("[app] {} {} v{} ops={}{}", a.name, a.manifest.name, a.manifest.version, a.manifest.operations.len(), if a.stopped { " (停止中)" } else { "" }) } }
+    else if c == "/new" && parts.len() >= 4 {
+        match n.create_app(parts[1], parts[2], tail(&parts, 3).as_str(), line) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) }
+    }
+    else if c == "/call" && parts.len() >= 2 {
+        // 手動の呼出しも同じ検査規則を通す
+        match shell_ai.parse_reply(format("CALL {}", tail(&parts, 1)).as_str()) {
+            Ok(Reply.Calls(plan)) => {
+                let reg = n.rt.registry()
+                match perm.check(&plan, &reg, None, false) {
+                    perm.Verdict.Reject(w) => println("[err] {}", w),
+                    perm.Verdict.NeedsApproval(w) => { for x in w.iter() { println("[card] 要承認: {}", x) }; println("[card] 内容を確かめて、実行するには /call! で同じ操作を入力してください") }
+                    _ => { let s = &plan.steps[0]; match n.rt.call(s.app.as_str(), s.op.as_str(), &s.args) { Ok(v) => println("[ok] {} => {}", s.show(), v.show()), Err(e) => println("[err] {}", e) } }
+                }
+            }
+            _ => println("[err] 書式: /call アプリ.操作(引数=値, …)"),
+        }
+    }
+    else if c == "/call!" && parts.len() >= 2 {
+        match shell_ai.parse_reply(format("CALL {}", tail(&parts, 1)).as_str()) {
+            Ok(Reply.Calls(plan)) => { let s = &plan.steps[0]; match n.rt.call(s.app.as_str(), s.op.as_str(), &s.args) { Ok(v) => println("[ok] {} => {}", s.show(), v.show()), Err(e) => println("[err] {}", e) } }
+            _ => println("[err] 書式: /call! アプリ.操作(引数=値, …)"),
+        }
+    }
+    else if c == "/approve" { let o = n.shell.approve(&mut n.rt); show_outcome(o) }
+    else if c == "/cancel" { n.shell.cancel(); n.install = None; println("[ok] 中止しました") }
+    else if c == "/undo" { match n.shell.undo_last(&mut n.rt) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/edit" && parts.len() >= 3 {
+        match n.edit_app(parts[1], tail(&parts, 2).as_str()) { Ok(card) => { for l in card.lines() { println("[card] {}", l) } }, Err(e) => println("[err] {}", e) }
+    }
+    else if c == "/diff" { match &n.card { Some(cd) => { for l in cd.1.diff.lines() { println("[diff] {}", l) } }, None => println("[err] 変更はありません") } }
+    else if c == "/apply" {
+        // 権限が増える場合は先に中核の確認を求める
+        let needs = match &n.card { Some(cd) => !cd.1.perm_added.is_empty(), None => false }
+        if needs && !core_confirm("権限の追加を伴う変更の反映", input) { println("[err] 確認コードが違います"); return }
+        match n.apply_card() { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) }
+    }
+    else if c == "/discard" { n.card = None; println("[ok] 変更を破棄しました") }
+    else if c == "/rollback" && parts.len() >= 2 { match n.rollback_app(parts[1]) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/history" && parts.len() >= 2 {
+        match Repo.open(n.repo_dir(parts[1]).as_str()) {
+            Ok(r) => match r.head() { Some(h) => match r.log(&h, 20) { Ok(l) => for x in l.iter() {
+                println("[log] {} {} {} {}{}", tsumugi.common.err.short(&x.0), match x.1.author_kind { tsumugi.vcs.object.AuthorKind.Ai => "AI", _ => "人" }, x.1.summary(),
+                    if x.1.instruction.is_empty() { String.new() } else { format("「{}」", x.1.instruction) }, if x.1.is_signed() { "" } else { " (署名なし・外部由来)" })
+            }, Err(e) => println("[err] {}", e) }, None => {} },
+            Err(e) => println("[err] {}", e),
+        }
+    }
+    else if c == "/publish" && parts.len() >= 2 {
+        if !n.consent { println("[err] P2P に参加していません"); return }
+        let vis = if parts.len() >= 3 && parts[2] == "private" { Visibility.Private } else { Visibility.Public }
+        match n.publish(parts[1], vis) { Ok(app) => println("[ok] 公開しました app={}", hex(&app)), Err(e) => println("[err] {}", e) }
+    }
+    else if c == "/search" {
+        let q = tail(&parts, 1)
+        let res = n.index.search(q.as_str())
+        if res.is_empty() { println("[search] 見つかりません") }
+        for a in res.iter() { println("[search] {} {} v{} 作成者={} 権限={}", a.package, a.name, a.version, short(&a.creator), tsumugi.common.err.join(&a.permissions, ",")) }
+    }
+    else if c == "/install" && parts.len() >= 2 {
+        let mut found = None
+        for a in n.index.apps.iter() { if a.package.as_str() == parts[1] && a.creator != n.id.node_id { found = Some(a.clone()) } }
+        match found {
+            Some(info) => match n.fetch_app(&info) { Ok(card) => { for l in card.lines() { println("[card] {}", l) } }, Err(e) => println("[err] {}", e) },
+            None => println("[err] 索引にありません（/search で探してください）"),
+        }
+    }
+    else if c == "/approve-install" { match n.approve_install(false) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/review" && parts.len() >= 3 { match n.review(parts[1], parts[2].parse[u64]().unwrap_or(0), None, tail(&parts, 3).as_str()) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/report" && parts.len() >= 3 { match n.review(parts[1], 0, Some(parts[2]), tail(&parts, 3).as_str()) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/grant" && parts.len() >= 3 {
+        if !core_confirm(format("{} への権限 {} の付与", parts[1], parts[2]).as_str(), input) { println("[err] 確認コードが違います"); return }
+        match n.rt.get_mut(parts[1]) { Some(a) => { a.granted.push(String.from(parts[2])); println("[ok] 権限 {} を付与しました", parts[2]) }, None => println("[err] アプリがありません") }
+        n.save_apps()
+    }
+    else if c == "/devmode" && parts.len() >= 2 {
+        if parts[1] == "on" {
+            if !core_confirm("開発者モードの有効化（中核の改修を許可）", input) { println("[err] 確認コードが違います"); return }
+            n.dev_mode = true
+        } else { n.dev_mode = false }
+        println("[ok] 開発者モード: {}", n.dev_mode)
+    }
+    else if c == "/local" && parts.len() >= 2 { n.local_only = parts[1] == "on"; println("[ok] ローカル限定モード: {}", n.local_only) }
+    else if c == "/peerinfo" {
+        let sub = if parts.len() >= 2 { parts[1] } else { "count" }
+        if sub == "count" { println("[peerinfo] 保存件数 {}、保存期間 {} 日", n.peers.count(), n.peers.retention.normal_days) }
+        else if sub == "clear" { n.peers.delete_all(); let _ = n.peers.save(); println("[ok] ピア情報をすべて削除しました") }
+        else if sub == "retention" && parts.len() >= 3 { if n.peers.retention.shorten(parts[2].parse[u64]().unwrap_or(0)) { let _ = n.peers.save(); println("[ok] 保存期間を変更しました") } else { println("[err] 1〜90 日の範囲で、今より短くだけできます") } }
+        else if sub == "delete-request" {
+            let req = peers.delete_request(&n.id)
+            let mut sent = 0
+            for p in n.ep.connected_peers().iter() { if n.ep.send(p, p2p_core.transport.CH_CONTROL, 9, req.encode().as_slice()) { sent += 1 } }
+            println("[ok] 削除依頼を {} 台に送りました", sent)
+        }
+    }
+    else { println("[err] 不明な操作です。/help を見てください") }
 }

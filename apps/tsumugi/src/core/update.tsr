@@ -1,0 +1,297 @@
+//! システム更新と署名鍵の管理（M15、詳細設計書 10 章、基本設計書 12.4）。
+//!
+//! 鍵は「ルート鍵」と「用途別の署名鍵」の 2 段階。ルート鍵は証明書と失効一覧の署名にだけ使い、ネットワークにつながない。
+//! 「次のルート鍵」の公開鍵のハッシュを OS に入れておき、ルート鍵が漏れても失っても、再インストールなしで切り替えられる。
+//! 更新はシステム領域の A 面・B 面の使っていない側に書き、起動に 3 回失敗したら元の面に戻す。
+//! 版は TPM の単調増加カウンターと比べ、古い版への戻し攻撃を防ぐ（Linux 版の試作ではファイルで代替する）。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, SignedRecord, verify_tagged}
+use tsumugi.common.err.{Error, Hash, upd, hex, write_atomic}
+use tsumugi.core.rank.NetParams
+
+pub const CERT_TAG: &str = "tsumugi/key-cert/v1"
+pub const REVOKE_TAG: &str = "tsumugi/revocation/v1"
+pub const ROTATE_TAG: &str = "tsumugi/root-rotation/v1"
+pub const UPDATE_TAG: &str = "tsumugi/os-update/v1"
+pub const NETCFG_TAG: &str = "tsumugi/network-config/v1"
+
+pub const P_OS_UPDATE: &str = "os-update"
+pub const P_NETWORK_CONFIG: &str = "network-config"
+pub const P_MODEL: &str = "model-distribution"
+
+/// 信頼の起点（OS に入っている値）
+@derive(Clone, Debug)
+pub struct TrustRoot {
+    pub root_pub: Hash
+    /// 次のルート鍵の公開鍵のハッシュ
+    pub next_root_hash: Hash
+    /// 失効した証明書の通し番号
+    pub revoked: Vec[u64]
+    pub revocation_version: u64
+}
+
+/// ルート鍵が用途別の鍵に発行する証明書
+pub fn issue_cert(root: &Identity, key: &Hash, purpose: &str, not_before: u64, not_after: u64, serial: u64) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, key)
+    m.t(1, purpose)
+    m.u(2, not_before)
+    m.u(3, not_after)
+    m.u(4, serial)
+    root.sign_record(CERT_TAG, m.build())
+}
+
+impl TrustRoot {
+    /// 証明書の署名・用途・有効期間・失効を確かめ、用途別の鍵を返す
+    pub fn check_cert(&self, cert: &SignedRecord, purpose: &str, now: u64) -> Result[Hash, Error] {
+        if cert.verify(CERT_TAG).is_err() || cert.pubkey != self.root_pub { return Err(upd("cert-not-from-root")) }
+        let b = &cert.body
+        if b.text(1).unwrap_or(String.new()).as_str() != purpose { return Err(upd("cert-wrong-purpose")) }
+        if now < b.uint(2).unwrap_or(0) || now > b.uint(3).unwrap_or(0) { return Err(upd("cert-expired")) }
+        if self.revoked.contains(&b.uint(4).unwrap_or(0)) { return Err(upd("cert-revoked")) }
+        match b.key32(0) { Some(k) => Ok(k), None => Err(upd("cert-malformed")) }
+    }
+
+    /// 証明書の連鎖で署名を確かめる（用途別の鍵による署名 → ルートによる証明書）
+    pub fn verify_signed(&self, r: &SignedRecord, tag: &str, cert: &SignedRecord, purpose: &str, now: u64) -> Result[(), Error] {
+        let k = self.check_cert(cert, purpose, now)?
+        if r.pubkey != k || r.verify(tag).is_err() { return Err(upd("signature-not-by-certified-key")) }
+        Ok(())
+    }
+
+    /// 失効一覧の更新（ルート鍵の署名、版が新しいものだけ）
+    pub fn apply_revocation(&mut self, r: &SignedRecord) -> Result[(), Error] {
+        if r.verify(REVOKE_TAG).is_err() || r.pubkey != self.root_pub { return Err(upd("revocation-not-from-root")) }
+        let v = r.body.uint(0).unwrap_or(0)
+        if v <= self.revocation_version { return Err(upd("revocation-stale")) }
+        let mut list = Vec.new()
+        match r.body.array(1) { Some(a) => for x in a.iter() { match x.as_uint() { Some(n) => list.push(n), None => {} } }, None => {} }
+        self.revoked = list
+        self.revocation_version = v
+        Ok(())
+    }
+
+    /// ルート鍵の切り替え：次のルート鍵が署名し、その公開鍵のハッシュが OS に入っている値と一致すれば受け入れる。
+    /// 切り替えの内容には、さらに次のルート鍵のハッシュが入っている
+    pub fn apply_rotation(&mut self, r: &SignedRecord) -> Result[(), Error] {
+        if r.verify(ROTATE_TAG).is_err() { return Err(upd("rotation-bad-signature")) }
+        if crypto.sha256(&r.pubkey) != self.next_root_hash { return Err(upd("rotation-not-by-next-root")) }
+        let next = match r.body.key32(0) { Some(h) => h, None => return Err(upd("rotation-malformed")) }
+        self.root_pub = r.pubkey
+        self.next_root_hash = next
+        self.revoked = Vec.new()
+        self.revocation_version = 0
+        Ok(())
+    }
+}
+
+pub fn revocation(root: &Identity, version: u64, serials: &Vec[u64]) -> SignedRecord {
+    let mut m = MapB.new()
+    m.u(0, version)
+    let mut a = Vec.new()
+    for s in serials.iter() { a.push(Cbor.Uint(*s)) }
+    m.put(1, Cbor.Array(a))
+    root.sign_record(REVOKE_TAG, m.build())
+}
+
+pub fn rotation(next_root: &Identity, next_next_hash: &Hash) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, next_next_hash)
+    next_root.sign_record(ROTATE_TAG, m.build())
+}
+
+// ---------------- OS 更新（詳細設計書 10.3） ----------------
+
+/// 更新イメージのマニフェスト（版、チャンク一覧、重要度）
+pub fn update_manifest(signer: &Identity, version: u64, chunks: &Vec[Hash], security: bool) -> SignedRecord {
+    let mut m = MapB.new()
+    m.u(0, version)
+    let mut a = Vec.new()
+    for c in chunks.iter() { a.push(p2p_core.cbor.bytes(c)) }
+    m.put(1, Cbor.Array(a))
+    m.flag(2, security)
+    signer.sign_record(UPDATE_TAG, m.build())
+}
+
+/// システム領域の A 面・B 面と起動管理（Kura の起動切り替えと TPM のカウンターを代替するファイル）
+pub struct Slots {
+    dir: String
+}
+
+@derive(Clone, Debug)
+pub struct SlotState {
+    pub active: u8
+    pub versions: [2]u64
+    /// 次回だけ試す面（255 はなし）
+    pub trial: u8
+    pub failures: u32
+    /// これまでに入れた最新の版（TPM の単調増加カウンター）
+    pub counter: u64
+}
+
+impl Slots {
+    pub fn open(dir: &str) -> Slots { let _ = std.fs.create_dir_all(dir); Slots { dir: String.from(dir) } }
+    pub fn state(&self) -> SlotState {
+        match std.fs.read(format("{}/slots.cbor", self.dir).as_str()) {
+            Ok(b) => match Cbor.decode(b.as_slice()) {
+                Ok(c) => SlotState { active: c.uint(0).unwrap_or(0) as u8, versions: [c.uint(1).unwrap_or(0), c.uint(2).unwrap_or(0)], trial: c.uint(3).unwrap_or(255) as u8,
+                    failures: c.uint(4).unwrap_or(0) as u32, counter: c.uint(5).unwrap_or(0) },
+                Err(_) => SlotState { active: 0, versions: [0u64, 0u64], trial: 255, failures: 0, counter: 0 },
+            },
+            Err(_) => SlotState { active: 0, versions: [0u64, 0u64], trial: 255, failures: 0, counter: 0 },
+        }
+    }
+    fn save(&self, s: &SlotState) {
+        let mut m = MapB.new()
+        m.u(0, s.active as u64); m.u(1, s.versions[0]); m.u(2, s.versions[1]); m.u(3, s.trial as u64); m.u(4, s.failures as u64); m.u(5, s.counter)
+        let _ = write_atomic(format("{}/slots.cbor", self.dir).as_str(), m.encode().as_slice())
+    }
+
+    /// 更新を使っていない面に書き、「次回だけ新しい面で起動」の印を付ける
+    pub fn stage(&self, trust: &TrustRoot, manifest: &SignedRecord, cert: &SignedRecord, chunks: &Vec[Vec[u8]], now: u64) -> Result[u8, Error] {
+        trust.verify_signed(manifest, UPDATE_TAG, cert, P_OS_UPDATE, now)?
+        let version = manifest.body.uint(0).unwrap_or(0)
+        let mut s = self.state()
+        if version <= s.counter { return Err(upd("version-rollback")) }
+        let ids = match manifest.body.array(1) { Some(a) => a.clone(), None => return Err(upd("no-chunks")) }
+        if ids.len() != chunks.len() { return Err(upd("chunk-count")) }
+        let target = 1u8 - s.active
+        let mut image = Vec.new()
+        let mut i = 0usize
+        while i < ids.len() {
+            let want = match ids[i].as_bytes() { Some(b) => crypto.key_from(b.as_slice()), None => None }
+            match want { Some(h) => if crypto.sha256(chunks[i].as_slice()) != h { return Err(tsumugi.common.err.sig("chunk-hash")) }, None => return Err(upd("bad-chunk-id")) }
+            image.extend_from_slice(chunks[i].as_slice())
+            i += 1
+        }
+        write_atomic(format("{}/slot{}.img", self.dir, target).as_str(), image.as_slice())?
+        s.versions[target as usize] = version
+        s.trial = target
+        s.failures = 0
+        self.save(&s)
+        Ok(target)
+    }
+
+    /// 起動管理：試す面があればそこで起動する。3 回続けて失敗していたら元の面に戻す
+    pub fn boot_slot(&self) -> u8 {
+        let mut s = self.state()
+        if s.trial != 255u8 {
+            if s.failures >= 3 { s.trial = 255; s.failures = 0; self.save(&s); return s.active }
+            s.failures += 1
+            self.save(&s)
+            return s.trial
+        }
+        s.active
+    }
+
+    /// 新しい面で「カーネルと中核の起動」と「5 分以内の P2P 参加」ができたら正式に採用し、カウンターを進める
+    pub fn confirm(&self) {
+        let mut s = self.state()
+        if s.trial == 255u8 { return }
+        s.active = s.trial
+        s.trial = 255
+        s.failures = 0
+        s.counter = s.versions[s.active as usize]
+        self.save(&s)
+    }
+}
+
+// ---------------- ネットワーク設定（詳細設計書 10.4） ----------------
+
+pub fn network_config(signer: &Identity, version: u64, start_epoch: u64, p: &NetParams) -> SignedRecord {
+    let mut m = MapB.new()
+    m.u(0, version)
+    m.u(1, start_epoch)
+    m.u(2, (p.w_uptime * 1000.0) as u64); m.u(3, (p.w_speed * 1000.0) as u64); m.u(4, (p.w_net * 1000.0) as u64); m.u(5, (p.w_res * 1000.0) as u64)
+    m.u(6, p.min_share_pct)
+    m.u(7, p.queue_max as u64)
+    m.u(8, p.verify_rate_pct)
+    signer.sign_record(NETCFG_TAG, m.build())
+}
+
+/// 署名付きの設定を検証し、適用を始めるエポックに達していれば反映した値を返す（全ノードが同じエポックから一斉に切り替える）
+pub fn effective_params(trust: &TrustRoot, cfg: &SignedRecord, cert: &SignedRecord, now: u64, current: &NetParams) -> Result[NetParams, Error] {
+    trust.verify_signed(cfg, NETCFG_TAG, cert, P_NETWORK_CONFIG, now)?
+    let b = &cfg.body
+    if tsumugi.common.err.epoch_of(now) < b.uint(1).unwrap_or(0) { return Ok(*current) }
+    let mut p = *current
+    p.w_uptime = (b.uint(2).unwrap_or(300) as f64) / 1000.0
+    p.w_speed = (b.uint(3).unwrap_or(300) as f64) / 1000.0
+    p.w_net = (b.uint(4).unwrap_or(200) as f64) / 1000.0
+    p.w_res = (b.uint(5).unwrap_or(200) as f64) / 1000.0
+    p.min_share_pct = b.uint(6).unwrap_or(20)
+    p.queue_max = b.uint(7).unwrap_or(256) as usize
+    p.verify_rate_pct = b.uint(8).unwrap_or(5)
+    Ok(p)
+}
+
+@test
+fn key_hierarchy_revocation_and_root_rotation() {
+    assert(crypto.init())
+    let root = Identity.generate()
+    let next = Identity.generate()
+    let next2 = Identity.generate()
+    let upd_key = Identity.generate()
+    let mut trust = TrustRoot { root_pub: root.public(), next_root_hash: crypto.sha256(&next.public()), revoked: Vec.new(), revocation_version: 0 }
+    let now = 1000000u64
+    let cert = issue_cert(&root, &upd_key.public(), P_OS_UPDATE, 0, 2000000, 7)
+    assert(trust.check_cert(&cert, P_OS_UPDATE, now).unwrap() == upd_key.public())
+    // 用途違い・期限切れ・ルート以外の発行
+    assert(trust.check_cert(&cert, P_MODEL, now).is_err())
+    assert(trust.check_cert(&cert, P_OS_UPDATE, 3000000).is_err())
+    assert(trust.check_cert(&issue_cert(&upd_key, &upd_key.public(), P_OS_UPDATE, 0, 2000000, 8), P_OS_UPDATE, now).is_err())
+    // 失効
+    trust.apply_revocation(&revocation(&root, 1, &Vec.from_slice(&[7u64]))).unwrap()
+    assert(trust.check_cert(&cert, P_OS_UPDATE, now).unwrap_err().code.as_str() == "cert-revoked")
+    assert(trust.apply_revocation(&revocation(&root, 1, &Vec.new())).is_err())
+    // 盗まれたルート鍵だけではルートを切り替えられない
+    assert(trust.apply_rotation(&rotation(&root, &crypto.sha256(&next2.public()))).is_err())
+    // 次のルート鍵で切り替え
+    trust.apply_rotation(&rotation(&next, &crypto.sha256(&next2.public()))).unwrap()
+    assert(trust.root_pub == next.public() && trust.next_root_hash == crypto.sha256(&next2.public()))
+    assert(trust.check_cert(&cert, P_OS_UPDATE, now).is_err())
+    assert(trust.check_cert(&issue_cert(&next, &upd_key.public(), P_OS_UPDATE, 0, 2000000, 9), P_OS_UPDATE, now).is_ok())
+}
+
+@test
+fn ab_update_with_fallback_and_anti_rollback() {
+    assert(crypto.init())
+    let root = Identity.generate()
+    let k = Identity.generate()
+    let trust = TrustRoot { root_pub: root.public(), next_root_hash: [0u8; 32], revoked: Vec.new(), revocation_version: 0 }
+    let cert = issue_cert(&root, &k.public(), P_OS_UPDATE, 0, 99999999999999, 1)
+    let dir = format("/tmp/tsumugi-slots-{}", crypto.random_u64())
+    let slots = Slots.open(dir.as_str())
+    let chunks = Vec.from_slice(&[Vec.from_slice(b"kernel+core v2 part1"), Vec.from_slice(b"part2")])
+    let ids = Vec.from_slice(&[crypto.sha256(chunks[0].as_slice()), crypto.sha256(chunks[1].as_slice())])
+    let man = update_manifest(&k, 2, &ids, true)
+    assert(slots.stage(&trust, &man, &cert, &chunks, 1000).unwrap() == 1u8)
+    // 新しい面で 3 回起動に失敗すると元の面に戻る
+    assert(slots.boot_slot() == 1u8 && slots.boot_slot() == 1u8 && slots.boot_slot() == 1u8)
+    assert(slots.boot_slot() == 0u8 && slots.state().active == 0u8)
+    // もう一度入れて、今度は起動に成功して採用
+    assert(slots.stage(&trust, &man, &cert, &chunks, 1000).is_ok())
+    assert(slots.boot_slot() == 1u8)
+    slots.confirm()
+    assert(slots.state().active == 1u8 && slots.state().counter == 2)
+    // 古い版・同じ版への戻しは拒否
+    assert(slots.stage(&trust, &man, &cert, &chunks, 1000).unwrap_err().code.as_str() == "version-rollback")
+    // 中身の改ざん
+    let man3 = update_manifest(&k, 3, &ids, false)
+    let bad = Vec.from_slice(&[Vec.from_slice(b"evil"), Vec.from_slice(b"part2")])
+    assert(slots.stage(&trust, &man3, &cert, &bad, 1000).is_err())
+    // 証明書のない鍵の署名
+    assert(slots.stage(&trust, &update_manifest(&root, 4, &ids, false), &cert, &chunks, 1000).is_err())
+    // ネットワーク設定は適用開始のエポックから
+    let ncert = issue_cert(&root, &k.public(), P_NETWORK_CONFIG, 0, 99999999999999, 2)
+    let mut np = NetParams.defaults()
+    np.min_share_pct = 30
+    let cfg = network_config(&k, 2, 100, &np)
+    assert(effective_params(&trust, &cfg, &ncert, 99 * 3600000, &NetParams.defaults()).unwrap().min_share_pct == 20)
+    assert(effective_params(&trust, &cfg, &ncert, 100 * 3600000, &NetParams.defaults()).unwrap().min_share_pct == 30)
+    let _ = hex(&[0u8])
+    let _ = verify_tagged
+    let _ = std.fs.remove_dir_all(dir.as_str())
+}

@@ -1,0 +1,495 @@
+//! アプリ配布（M13、基本設計書 7 章、詳細設計書 8 章）。
+//!
+//! アプリはリポジトリ（ソースコード）ごと配布し、受け取った側が自分でビルドする。配布元のバイナリは実行しない（DIST-04）。
+//! DHT 上の 3 種類の署名付き記録（公開情報・保持者・評価と通報）と、各ノードが手元に作る索引で成り立つ。
+//!
+//! | 記録 | キー | 登録者 |
+//! |---|---|---|
+//! | 公開情報 | SHA-256("app-info" ‖ AppId) | 作成者のみ |
+//! | 保持者 | SHA-256("app-holder" ‖ AppId) | 各保持ノード |
+//! | 評価・通報 | SHA-256("app-review" ‖ AppId) | 各利用ノード（1 ノード 1 件、上書き可） |
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord}
+use p2p_core.dht
+use tsumugi.common.err.{Error, Hash, dist, hex, join}
+use tsumugi.vcs.repo.{Repo, MAIN}
+use tsumugi.vcs.object
+use tsumugi.ai.router.Link
+
+pub const INFO_TAG: &str = "tsumugi/app-info/v1"
+pub const HOLDER_TAG: &str = "tsumugi/app-holder/v1"
+pub const REVIEW_TAG: &str = "tsumugi/app-review/v1"
+pub const STATE_TAG: &str = "tsumugi/repo-state/v1"
+pub const PROPOSAL_TAG: &str = "tsumugi/proposal/v1"
+pub const BATCH_BYTES: usize = 1048576
+
+pub fn app_id(creator: &NodeId, name: &str) -> Hash { crypto.sha256_parts(&[b"tsumugi/app", creator.as_slice(), name.as_bytes()]) }
+pub fn info_key(app: &Hash) -> Hash { crypto.sha256_parts(&[b"app-info", app.as_slice()]) }
+pub fn holder_key(app: &Hash) -> Hash { crypto.sha256_parts(&[b"app-holder", app.as_slice()]) }
+pub fn review_key(app: &Hash) -> Hash { crypto.sha256_parts(&[b"app-review", app.as_slice()]) }
+
+/// 公開範囲（DIST-01）
+@derive(Clone, Debug, Eq)
+pub enum Visibility {
+    Private
+    Peers(Vec[NodeId])
+    Public
+}
+
+/// 公開情報
+@derive(Clone, Debug)
+pub struct AppInfo {
+    pub app: Hash
+    pub package: String
+    pub name: String
+    pub description: String
+    pub version: String
+    pub permissions: Vec[String]
+    pub license: String
+    pub state_hash: Hash
+    pub creator: NodeId
+    pub upstream: Option[Hash]
+}
+
+pub fn info_record(me: &Identity, i: &AppInfo) -> SignedRecord {
+    let mut m = MapB.new()
+    dht.bind_key(&mut m, &info_key(&i.app))
+    m.b(0, &i.app)
+    m.t(1, i.package.as_str())
+    m.t(2, i.name.as_str())
+    m.t(3, i.description.as_str())
+    m.t(4, i.version.as_str())
+    let mut ps = Vec.new()
+    for p in i.permissions.iter() { ps.push(Cbor.Text(p.clone())) }
+    m.put(5, Cbor.Array(ps))
+    m.t(6, i.license.as_str())
+    m.b(7, &i.state_hash)
+    match &i.upstream { Some(u) => m.b(8, u), None => {} }
+    me.sign_record(INFO_TAG, m.build())
+}
+
+pub fn parse_info(r: &SignedRecord) -> Option[AppInfo] {
+    if r.verify(INFO_TAG).is_err() { return None }
+    let b = &r.body
+    let mut ps = Vec.new()
+    match b.array(5) { Some(a) => { for x in a.iter() { match x.as_text() { Some(t) => ps.push(t.clone()), None => {} } } }, None => {} }
+    let info = AppInfo { app: b.key32(0)?, package: b.text(1)?, name: b.text(2)?, description: b.text(3).unwrap_or(String.new()), version: b.text(4).unwrap_or(String.new()),
+        permissions: ps, license: b.text(6).unwrap_or(String.new()), state_hash: b.key32(7)?, creator: r.signer, upstream: b.key32(8) }
+    // 公開情報は作成者だけが登録できる（AppId に作成者の NodeId が入っている）
+    if app_id(&r.signer, info.package.as_str()) != info.app { return None }
+    Some(info)
+}
+
+pub fn holder_record(me: &Identity, app: &Hash, tag: &str) -> SignedRecord {
+    let mut m = MapB.new()
+    dht.bind_key(&mut m, &holder_key(app))
+    m.b(0, app)
+    m.t(1, tag)
+    me.sign_record(HOLDER_TAG, m.build())
+}
+
+/// 評価（1〜5）または通報（理由の分類）
+pub fn review_record(me: &Identity, app: &Hash, rating: u64, report: Option[&str], comment: &str) -> SignedRecord {
+    let mut m = MapB.new()
+    dht.bind_key(&mut m, &review_key(app))
+    m.b(0, app)
+    m.u(1, rating)
+    match report { Some(r) => m.t(2, r), None => {} }
+    m.t(3, comment)
+    me.sign_record(REVIEW_TAG, m.build())
+}
+
+pub const REPORT_REASONS: [4]&str = ["undeclared-behavior", "data-exfiltration", "fraud-impersonation", "other"]
+
+/// DHT に登録できる記録かの規則（種類ごと）
+pub fn validate(key: &[32]u8, r: &SignedRecord) -> bool {
+    let t = r.tag.as_str()
+    if t == INFO_TAG { return match parse_info(r) { Some(i) => info_key(&i.app) == *key, None => false } }
+    if t == HOLDER_TAG { return match r.body.key32(0) { Some(a) => holder_key(&a) == *key, None => false } }
+    if t == REVIEW_TAG {
+        let rating = r.body.uint(1).unwrap_or(0)
+        let ok_reason = match r.body.text(2) { Some(x) => REPORT_REASONS.contains(&x.as_str()), None => rating >= 1 && rating <= 5 }
+        return ok_reason && r.body.text(3).unwrap_or(String.new()).len() <= 280 && match r.body.key32(0) { Some(a) => review_key(&a) == *key, None => false }
+    }
+    true
+}
+
+// ---------------- 評価と通報の集計（詳細設計書 8.4） ----------------
+
+@derive(Clone, Debug)
+pub struct ReviewSummary {
+    pub votes: u64
+    pub average: f64
+    pub reports: u64
+    /// 通報多数：通報が 10 件以上、かつ評価と通報の合計の 20% 以上
+    pub flagged: bool
+}
+
+/// eligible：順位記録を持ち参加から 7 日以上経ったノード。1 ノード 1 票（順位による重み付けはしない）
+pub fn summarize(reviews: &Vec[SignedRecord], eligible: &Vec[NodeId]) -> ReviewSummary {
+    let mut seen = Vec.new()
+    let mut sum = 0u64
+    let mut n = 0u64
+    let mut reports = 0u64
+    for r in reviews.iter() {
+        if r.verify(REVIEW_TAG).is_err() || !eligible.contains(&r.signer) || seen.contains(&r.signer) { continue }
+        seen.push(r.signer)
+        if r.body.text(2).is_some() { reports += 1 } else { sum += r.body.uint(1).unwrap_or(0); n += 1 }
+    }
+    let total = n + reports
+    ReviewSummary { votes: n, average: if n == 0 { 0.0 } else { (sum as f64) / (n as f64) }, reports: reports, flagged: reports >= 10 && reports * 100 >= 20 * total }
+}
+
+// ---------------- 索引と検索（詳細設計書 8.2） ----------------
+
+fn grams(s: &str) -> Vec[String] {
+    let mut out = Vec.new()
+    let lower = s.to_lowercase()
+    let cs: Vec[char] = lower.chars().to_vec()
+    let mut i = 0usize
+    while i < cs.len() {
+        let mut g = String.new()
+        g.push(cs[i])
+        if i + 1 < cs.len() { g.push(cs[i + 1]) }
+        if !out.contains(&g) { out.push(g) }
+        i += 1
+    }
+    out
+}
+
+pub struct Index {
+    pub apps: Vec[AppInfo]
+}
+
+impl Index {
+    pub fn new() -> Index { Index { apps: Vec.new() } }
+    pub fn add(&mut self, i: AppInfo) {
+        let mut k = 0usize
+        while k < self.apps.len() { if self.apps[k].app == i.app { self.apps[k] = i; return }; k += 1 }
+        self.apps.push(i)
+    }
+    /// 名前・説明の 2 文字単位の一致で順位を付ける（日本語も分かち書きなしで検索できる）
+    pub fn search(&self, q: &str) -> Vec[AppInfo] {
+        let qg = grams(q)
+        let mut scored = Vec.new()
+        for a in self.apps.iter() {
+            let text = format("{} {} {}", a.name, a.package, a.description)
+            let tg = grams(text.as_str())
+            let mut hit = 0u64
+            for g in qg.iter() { if tg.contains(g) { hit += 1 } }
+            if hit > 0 { scored.push((hit, a.clone())) }
+        }
+        scored.sort_by(cmp_hits)
+        let mut out = Vec.new()
+        for s in scored.into_iter() { out.push(s.1) }
+        out
+    }
+}
+fn cmp_hits(a: &(u64, AppInfo), b: &(u64, AppInfo)) -> std.cmp.Ordering { b.0.cmp(&a.0) }
+
+// ---------------- 安全性レビュー（詳細設計書 8.3。ローカル限定） ----------------
+
+@derive(Clone, Copy, Debug, Eq)
+pub enum Verdict {
+    Ok
+    Caution
+    Danger
+}
+
+pub fn verdict_name(v: Verdict) -> &'static str { match v { Verdict.Ok => "問題なし", Verdict.Caution => "要注意", Verdict.Danger => "危険" } }
+
+/// 取得したソースを他ノードに渡さず、手元の規則で調べる（AI による確認はローカルモデルで追加できる）
+pub fn safety_review(m: &tsumugi.core.perm.Manifest, sources: &Vec[(String, String)], warnings: &Vec[String]) -> (Verdict, Vec[String]) {
+    let mut v = Verdict.Ok
+    let mut why = Vec.new()
+    let desc = format("{} {}", m.name, m.description).to_lowercase()
+    // 権限と処理の食い違い
+    for p in m.permissions.iter() {
+        let k = p.kind.as_str()
+        let mentions = if k == "net" { desc.contains("通信") || desc.contains("web") || desc.contains("同期") || desc.contains("送") }
+            else if k == "device" { desc.contains("カメラ") || desc.contains("マイク") || desc.contains("位置") || desc.contains("camera") }
+            else if k == "user_files" { desc.contains("ファイル") || desc.contains("file") || desc.contains("書類") }
+            else { true }
+        if !mentions { why.push(format("説明に対して不自然な権限: {}", p.describe())); v = Verdict.Caution }
+        if k == "net" { why.push(format("外部通信の宛先: {}", p.describe())) }
+    }
+    // 危険度の付け忘れ（静的解析の W0020）
+    for w in warnings.iter() { if w.contains("W0020") { why.push(String.from("削除・送信などの操作に危険度 normal が付いています")); if v == Verdict.Ok { v = Verdict.Caution } } }
+    // 安全でないコード
+    if m.unsafe_blocks > 0 { why.push(format("安全でないコードが {} か所あります", m.unsafe_blocks)); v = Verdict.Danger }
+    // 難読化：極端に長い行・長い 16 進や Base64 の文字列
+    for f in sources.iter() {
+        for line in f.1.lines() {
+            if line.len() > 2000 { why.push(format("{} に極端に長い行があります", f.0)); v = Verdict.Danger; break }
+            let mut run = 0usize
+            let mut longest = 0usize
+            for c in line.chars() { if c.is_ascii_alphanumeric_or_plus() { run += 1; if run > longest { longest = run } } else { run = 0 } }
+            if longest > 400 { why.push(format("{} に長い符号化された文字列があります（難読化の疑い）", f.0)); if v == Verdict.Ok { v = Verdict.Caution }; break }
+        }
+    }
+    (v, why)
+}
+
+trait AlnumPlus { fn is_ascii_alphanumeric_or_plus(&self) -> bool }
+impl AlnumPlus for char {
+    fn is_ascii_alphanumeric_or_plus(&self) -> bool {
+        let c = *self
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+    }
+}
+
+// ---------------- リポジトリの同期（詳細設計書 7.3） ----------------
+
+pub const D_GET_STATE: u64 = 1
+pub const D_STATE: u64 = 2
+pub const D_GET_OBJECTS: u64 = 3
+pub const D_OBJECTS: u64 = 4
+pub const D_PROPOSE: u64 = 5
+pub const D_OK: u64 = 6
+pub const D_ERR: u64 = 7
+
+/// リポジトリ状態（main とタグの位置、作成者の署名付き）
+pub fn state_record(me: &Identity, app: &Hash, repo: &Repo) -> Result[SignedRecord, Error] {
+    let mut m = MapB.new()
+    m.b(0, app)
+    let main = match repo.head() { Some(h) => h, None => return Err(dist("empty-repository")) }
+    m.b(1, &main)
+    let mut tags = Vec.new()
+    for t in repo.list_refs("refs/tags").iter() { let mut x = MapB.new(); x.t(0, t.0.as_str()); x.b(1, &t.1); tags.push(x.build()) }
+    m.put(2, Cbor.Array(tags))
+    m.u(3, std.time.unix_ms())
+    Ok(me.sign_record(STATE_TAG, m.build()))
+}
+
+/// 公開しているリポジトリ（配布する側）
+@derive(Clone)
+pub struct Published {
+    pub app: Hash
+    pub repo_dir: String
+    pub visibility: Visibility
+    pub state: SignedRecord
+}
+
+/// 配布する側の処理：状態とオブジェクトの要求に答える。提案は refs/proposals に置く
+pub fn serve(pubs: &Vec[Published], from: &NodeId, req: &[]u8) -> Vec[u8] {
+    let c = match Cbor.decode(req) { Ok(c) => c, Err(_) => return err_reply("malformed") }
+    let t = c.uint(0).unwrap_or(0)
+    let app = match c.key32(1) { Some(a) => a, None => return err_reply("no-app") }
+    let mut found: Option[&Published] = None
+    for p in pubs.iter() { if p.app == app { found = Some(p) } }
+    let p = match found { Some(p) => p, None => return err_reply("unknown-app") }
+    match &p.visibility {
+        Visibility.Private => return err_reply("private"),
+        Visibility.Peers(list) => if !list.contains(from) { return err_reply("not-allowed") },
+        Visibility.Public => {}
+    }
+    let repo = match Repo.open(p.repo_dir.as_str()) { Ok(r) => r, Err(_) => return err_reply("repo") }
+    if t == D_GET_STATE {
+        let mut m = MapB.new()
+        m.u(0, D_STATE)
+        m.put(1, p.state.to_cbor())
+        return m.encode()
+    }
+    if t == D_GET_OBJECTS {
+        let mut items = Vec.new()
+        let mut size = 0usize
+        match c.array(2) {
+            Some(a) => for h in a.iter() {
+                let hh = match h.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(x) => x, None => continue }, None => continue }
+                match repo.store.read_raw(&hh) { Ok(raw) => { size += raw.len(); items.push(p2p_core.cbor.bytes(raw.as_slice())) }, Err(_) => {} }
+                if size >= BATCH_BYTES { break }
+            },
+            None => {}
+        }
+        let mut m = MapB.new()
+        m.u(0, D_OBJECTS)
+        m.put(2, Cbor.Array(items))
+        return m.encode()
+    }
+    err_reply("unknown")
+}
+
+fn err_reply(why: &str) -> Vec[u8] { let mut m = MapB.new(); m.u(0, D_ERR); m.t(1, why); m.encode() }
+
+/// 取得する側：リポジトリ状態の署名を検証し、手元にないオブジェクトだけを取り寄せる（複数の保持ノードから）。
+/// 作成者の NodeId（AppId から確かめる）と一致しない署名の状態は受け入れない（DIST-03）
+pub fn fetch[L: Link](link: &mut L, holders: &Vec[NodeId], app: &Hash, package: &str, creator: &NodeId, dest: &str) -> Result[(Repo, SignedRecord), Error] {
+    if app_id(creator, package) != *app { return Err(dist("app-id-mismatch")) }
+    let repo = Repo.init(dest)?
+    let mut state: Option[SignedRecord] = None
+    for h in holders.iter() {
+        let mut m = MapB.new()
+        m.u(0, D_GET_STATE)
+        m.b(1, app)
+        match link.call(h, &m.encode(), 5000) {
+            Some(resp) => match Cbor.decode(resp.as_slice()) {
+                Ok(c) => if c.uint(0) == Some(D_STATE) { match c.get(1) { Some(sc) => match SignedRecord.from_cbor(sc) { Ok(r) => if r.verify(STATE_TAG).is_ok() && r.signer == *creator && r.body.key32(0) == Some(*app) { state = Some(r); break }, Err(_) => {} }, None => {} } },
+                Err(_) => {}
+            },
+            None => {}
+        }
+    }
+    let st = match state { Some(s) => s, None => return Err(dist("no-holder-answered")) }
+    let main = match st.body.key32(1) { Some(h) => h, None => return Err(dist("bad-state")) }
+    // 必要なオブジェクトを幅優先で取り寄せ、ハッシュを確かめて保存する
+    let mut want = Vec.from_slice(&[main])
+    match st.body.array(2) { Some(a) => for x in a.iter() { match x.key32(1) { Some(h) => want.push(h), None => {} } }, None => {} }
+    let mut rounds = 0
+    let mut hi = 0usize
+    while !want.is_empty() && rounds < 10000 {
+        rounds += 1
+        let mut batch = Vec.new()
+        while !want.is_empty() && batch.len() < 256 {
+            let h = want.pop().unwrap()
+            if !repo.store.has(&h) && !batch.contains(&h) { batch.push(h) }
+        }
+        if batch.is_empty() { continue }
+        let mut m = MapB.new()
+        m.u(0, D_GET_OBJECTS)
+        m.b(1, app)
+        let mut a = Vec.new()
+        for h in batch.iter() { a.push(p2p_core.cbor.bytes(h)) }
+        m.put(2, Cbor.Array(a))
+        let req = m.encode()
+        // 保持ノードを順に使う（配布元がオフラインでも他の保持ノードから取れる）
+        let mut got = false
+        let mut tries = 0usize
+        while tries < holders.len() && !got {
+            let h = holders[(hi + tries) % holders.len()]
+            tries += 1
+            match link.call(&h, &req, 10000) {
+                Some(resp) => match Cbor.decode(resp.as_slice()) {
+                    Ok(c) => if c.uint(0) == Some(D_OBJECTS) {
+                        match c.array(2) { Some(items) => for it in items.iter() {
+                            let raw = match it.as_bytes() { Some(b) => b.clone(), None => continue }
+                            let hh = crypto.sha256(raw.as_slice())
+                            if !batch.contains(&hh) { continue }
+                            repo.store.write_raw(&hh, raw.as_slice())?
+                            got = true
+                        }, None => {} }
+                    },
+                    Err(_) => {}
+                },
+                None => {}
+            }
+        }
+        hi += 1
+        if !got { return Err(dist("objects-unavailable")) }
+        // 取れたものから次に必要なものを辿る。足りないものは次の回で取る
+        for h in batch.iter() {
+            if !repo.store.has(h) { want.push(*h); continue }
+            let (k, body) = repo.store.read(h)?
+            if k == object.Kind.Commit {
+                let cm = object.Commit.decode(body.as_slice())?
+                want.push(cm.tree)
+                for pp in cm.parents.iter() { want.push(*pp) }
+            } else if k == object.Kind.Tree {
+                for e in object.decode_tree(body.as_slice())?.iter() { want.push(e.hash) }
+            } else if k == object.Kind.Tag {
+                let text = String.from_utf8_lossy(body.as_slice())
+                match text.lines().next() { Some(l) => if l.starts_with("object ") { match tsumugi.common.err.hash_from_hex(l.slice(7, l.len())) { Some(x) => want.push(x), None => {} } }, None => {} }
+            }
+        }
+    }
+    repo.write_ref(MAIN, &main)?
+    match st.body.array(2) { Some(a) => for x in a.iter() { match (x.text(0), x.key32(1)) { (Some(n), Some(h)) => if n.starts_with("refs/tags/") { repo.write_ref(n.as_str(), &h)? }, _ => {} } }, None => {} }
+    // 作成者の署名を確かめる（main のコミット）
+    let head = repo.read_commit(&main)?
+    if head.is_signed() && !head.verify() { return Err(tsumugi.common.err.sig("commit-signature")) }
+    repo.checkout_tree(&head.tree)?
+    Ok((repo, st))
+}
+
+// ---------------- 試験 ----------------
+
+struct DistNet {
+    ids: Vec[NodeId]
+    pubs: Vec[Vec[Published]]
+    down: Vec[NodeId]
+    me: NodeId
+}
+
+impl Link for DistNet {
+    fn call(&mut self, to: &NodeId, req: &Vec[u8], timeout_ms: u64) -> Option[Vec[u8]] {
+        let _ = timeout_ms
+        if self.down.contains(to) { return None }
+        let mut i = 0usize
+        while i < self.ids.len() { if self.ids[i] == *to { let me = self.me; return Some(serve(&self.pubs[i], &me, req.as_slice())) }; i += 1 }
+        None
+    }
+}
+
+@test
+fn publish_search_fetch_and_review() {
+    assert(crypto.init())
+    let author = Identity.generate()
+    let mirror = Identity.generate()
+    let me = Identity.generate()
+    let base = format("/tmp/tsumugi-dist-{}", crypto.random_u64())
+    let r = Repo.init(format("{}/a/kakeibo", base).as_str()).unwrap()
+    r.write_work("src/main.tsr", "fn main() {}\n").unwrap()
+    r.write_work("README.md", "家計簿\n").unwrap()
+    let c = r.commit(MAIN, "初版", tsumugi.vcs.object.AuthorKind.Human, "", "", "", &author).unwrap()
+    let _ = r.tag("v1.0.0", &c, "1.0.0", &author).unwrap()
+    let app = app_id(&author.node_id, "kakeibo")
+    let st = state_record(&author, &app, &r).unwrap()
+    let info = AppInfo { app: app, package: String.from("kakeibo"), name: String.from("家計簿"), description: String.from("毎日の支出を記録して集計します"), version: String.from("1.0.0"),
+        permissions: Vec.new(), license: String.from("MIT"), state_hash: st.id(), creator: author.node_id, upstream: None }
+    let ir = info_record(&author, &info)
+    assert(validate(&info_key(&app), &ir))
+    // 他人が作成者になりすました公開情報は無効
+    assert(parse_info(&info_record(&me, &info)).is_none())
+    let mut idx = Index.new()
+    idx.add(parse_info(&ir).unwrap())
+    idx.add(AppInfo { app: app_id(&me.node_id, "todo"), package: String.from("todo"), name: String.from("ToDo"), description: String.from("やることの一覧"), version: String.from("0.1.0"),
+        permissions: Vec.new(), license: String.from("MIT"), state_hash: [0u8; 32], creator: me.node_id, upstream: None })
+    let res = idx.search("家計簿アプリ")
+    assert(res.len() >= 1 && res[0].package.as_str() == "kakeibo")
+    // 取得：配布元はオフライン、ミラー（同じリポジトリを持つ他のピア）から取る（DIST-06）
+    let mr = format("{}/m/kakeibo", base)
+    let mut net0 = DistNet { ids: Vec.from_slice(&[author.node_id]), pubs: Vec.from_slice(&[Vec.from_slice(&[Published { app: app, repo_dir: r.root.clone(), visibility: Visibility.Public, state: st.clone() }])]), down: Vec.new(), me: mirror.node_id }
+    let _ = fetch(&mut net0, &Vec.from_slice(&[author.node_id]), &app, "kakeibo", &author.node_id, mr.as_str()).unwrap()
+    let mut net = DistNet { ids: Vec.from_slice(&[author.node_id, mirror.node_id]),
+        pubs: Vec.from_slice(&[Vec.from_slice(&[Published { app: app, repo_dir: r.root.clone(), visibility: Visibility.Public, state: st.clone() }]), Vec.from_slice(&[Published { app: app, repo_dir: mr.clone(), visibility: Visibility.Public, state: st.clone() }])]),
+        down: Vec.from_slice(&[author.node_id]), me: me.node_id }
+    let (got, _) = fetch(&mut net, &Vec.from_slice(&[author.node_id, mirror.node_id]), &app, "kakeibo", &author.node_id, format("{}/me/kakeibo", base).as_str()).unwrap()
+    assert(got.head().unwrap() == c && got.read_work("README.md").unwrap().as_str() == "家計簿\n")
+    assert(got.tag_target("v1.0.0").unwrap() == c)
+    // 作成者を偽ると拒否
+    assert(fetch(&mut net, &Vec.from_slice(&[mirror.node_id]), &app, "kakeibo", &me.node_id, format("{}/x", base).as_str()).is_err())
+    // 指定ピアのみの公開
+    let mut net2 = DistNet { ids: Vec.from_slice(&[author.node_id]), pubs: Vec.from_slice(&[Vec.from_slice(&[Published { app: app, repo_dir: r.root.clone(), visibility: Visibility.Peers(Vec.from_slice(&[mirror.node_id])), state: st.clone() }])]), down: Vec.new(), me: me.node_id }
+    assert(fetch(&mut net2, &Vec.from_slice(&[author.node_id]), &app, "kakeibo", &author.node_id, format("{}/y", base).as_str()).is_err())
+    // 評価と通報：参加 7 日未満の票は数えない。1 ノード 1 票
+    let mut voters = Vec.new()
+    let mut eligible = Vec.new()
+    let mut reviews = Vec.new()
+    let mut i = 0
+    while i < 30 { let v = Identity.generate(); eligible.push(v.node_id); voters.push(v); i += 1 }
+    i = 0
+    while i < 30 {
+        let rr = if i < 12 { review_record(&voters[i], &app, 0, Some("data-exfiltration"), "怪しい") } else { review_record(&voters[i], &app, 4, None, "便利") }
+        assert(validate(&review_key(&app), &rr))
+        reviews.push(rr)
+        i += 1
+    }
+    reviews.push(review_record(&voters[20], &app, 5, None, "二重投票"))
+    let s = summarize(&reviews, &eligible)
+    assert(s.reports == 12 && s.votes == 18 && s.flagged)
+    let s2 = summarize(&reviews, &Vec.from_slice(&eligible[12..30]))
+    assert(s2.reports == 0 && !s2.flagged)
+    let _ = std.fs.remove_dir_all(base.as_str())
+}
+
+@test
+fn safety_review_flags_mismatch_and_unsafe() {
+    let mut m = tsumugi.core.perm.Manifest { name: String.from("電卓"), version: String.from("1.0.0"), license: String.from("MIT"), description: String.from("計算をする"),
+        package: String.from("calc"), permissions: Vec.new(), operations: Vec.new(), uses: Vec.new(), unsafe_blocks: 0 }
+    assert(safety_review(&m, &Vec.new(), &Vec.new()).0 == Verdict.Ok)
+    m.permissions.push(tsumugi.core.perm.Perm { kind: String.from("device"), params: Vec.from_slice(&[(String.from("microphone"), String.from("true"))]) })
+    assert(safety_review(&m, &Vec.new(), &Vec.new()).0 == Verdict.Caution)
+    m.unsafe_blocks = 2
+    assert(safety_review(&m, &Vec.new(), &Vec.new()).0 == Verdict.Danger)
+}

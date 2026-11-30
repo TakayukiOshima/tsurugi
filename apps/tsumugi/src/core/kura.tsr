@@ -1,0 +1,64 @@
+//! カーネル（M01）とのインターフェース。Tsumugi が Kura のデスクトップ向け拡張に求める機能（詳細設計書 13.2）を、
+//! ここに 1 か所に集める。Kura の拡張が揃うまでは、Linux の上で同じ関数を代替実装して動かす（この試作版）。
+//!
+//! | Kura に求める機能 | Linux 版の代替 |
+//! |---|---|
+//! | ケーパビリティの作成・譲渡・失効 | アプリのプロセスに渡す環境変数と作業ディレクトリ、ネットワーク名前空間（shell.apps） |
+//! | サンドボックスごとの CPU・メモリ・帯域の上限 | 子プロセスの時間の上限。CPU・メモリは prlimit があれば使う（ResourceLimits） |
+//! | TPM：鍵の封印と解除、単調増加カウンター | 0600 のマスター鍵ファイル（p2p_core.platform.KeyStore）、カウンターはファイル（core.update.Slots） |
+//! | A 面・B 面の起動切り替えと起動失敗回数 | core.update.Slots（ファイル） |
+//! | UDP ソケットと LAN 内の自動検出 | p2p_core.platform（POSIX ソケット、ブロードキャスト） |
+//! | 中核だけが描画できる画面領域と入力の合成の禁止 | 端末で確認コードを入力させる（ui.cli の core_confirm） |
+//! | AVX2・AVX-512、将来は GPU | 推論エンジンはスカラーの CPU 実装（ベクトル命令は Tsurugi のコンパイラの最適化に任せる） |
+
+use p2p_core.crypto
+
+/// 資源提供の上限（AI-07、基本設計書 4.7）。利用者が初回設定で決める
+@derive(Clone, Copy, Debug)
+pub struct ResourceLimits {
+    /// CPU の上限（%）
+    pub cpu_pct: u64
+    pub memory_mb: u64
+    pub bandwidth_kbps: u64
+    /// 提供する時間帯（UTC の時、start <= h < end。start == end なら終日）
+    pub hours_start: u64
+    pub hours_end: u64
+    pub gpu: bool
+}
+
+impl ResourceLimits {
+    pub fn defaults() -> ResourceLimits { ResourceLimits { cpu_pct: 50, memory_mb: 2048, bandwidth_kbps: 4096, hours_start: 0, hours_end: 0, gpu: false } }
+    /// いま他ノード向けの計算を提供してよいか
+    pub fn providing_now(&self, now_ms: u64) -> bool {
+        if self.cpu_pct == 0 || self.memory_mb == 0 { return false }
+        if self.hours_start == self.hours_end { return true }
+        let h = (now_ms / 3600000) % 24
+        if self.hours_start < self.hours_end { h >= self.hours_start && h < self.hours_end } else { h >= self.hours_start || h < self.hours_end }
+    }
+    /// メモリの上限に収まる層の数（1 層あたりのバイト数から）
+    pub fn layers_that_fit(&self, bytes_per_layer: u64) -> usize {
+        if bytes_per_layer == 0 { return 0 }
+        ((self.memory_mb * 1048576) / bytes_per_layer) as usize
+    }
+}
+
+/// 利用者が操作中は他ノード向けの計算の優先度を下げる（基本設計書 4.7）。最後の操作からの経過で判断する
+pub fn user_active(last_input_ms: u64, now_ms: u64) -> bool { now_ms < last_input_ms + 5000 }
+
+/// 中核だけが表示できる確認（基本設計書 11 章、詳細設計書 11.2）。AI シェルやアプリは呼べない。
+/// Kura では専用の画面領域に描画し入力の合成を禁じる。Linux 版では端末に乱数の確認コードを出し、利用者に打ち込ませる
+pub fn confirmation_code() -> String {
+    let n = crypto.random_below(900000) + 100000
+    format("{}", n)
+}
+
+@test
+fn resource_limits_hours() {
+    let mut l = ResourceLimits.defaults()
+    assert(l.providing_now(0))
+    l.hours_start = 22
+    l.hours_end = 6
+    assert(l.providing_now(23 * 3600000) && l.providing_now(3 * 3600000) && !l.providing_now(12 * 3600000))
+    assert(l.layers_that_fit(1048576) == 2048)
+    assert(confirmation_code().len() == 6)
+}

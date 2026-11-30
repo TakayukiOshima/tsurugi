@@ -1407,7 +1407,13 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
     fn call(&mut self, func: &Operand, args: &[Operand], dest: &Place, target: Option<BB>) {
         let fty = self.operand_ty(func);
         let dst = self.place(dest);
-        let ret_ty = dst.ty.clone();
+        // 呼び出す関数が戻らない（`-> !`）なら、行き先の型が構造体でも sret にしない（宣言の ABI に合わせる）
+        let callee_never = match fty.kind() {
+            TyKind::FnDef(d, _) => self.tcx().fn_sig(*d).output.is_never(),
+            TyKind::FnPtr(sig) => sig.output.is_never(),
+            _ => false,
+        };
+        let ret_ty = if callee_never { Ty::new(TyKind::Never) } else { dst.ty.clone() };
         let rl = self.layout(&ret_ty);
         let sret = !ret_ty.is_never() && !rl.is_zst() && rl.scalar.is_none();
         let overlaps = args.iter().any(|a| a.place().map(|p| p.local == dest.local).unwrap_or(false));
