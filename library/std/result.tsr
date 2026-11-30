@@ -48,6 +48,17 @@ impl[T, E] Result[T, E] {
     }
 }
 
+impl[T: std.fmt.Debug, E] Result[T, E] {
+    /// Err の中身を取り出す。Ok ならパニックする（主に試験で使う）
+    @track_caller
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(v) => panic("called `Result.unwrap_err()` on an `Ok` value: {:?}", v)
+            Err(e) => e
+        }
+    }
+}
+
 impl[T, E: std.fmt.Debug] Result[T, E] {
     @track_caller
     pub fn unwrap(self) -> T {

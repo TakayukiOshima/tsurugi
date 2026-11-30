@@ -1,0 +1,267 @@
+//! ピア情報ストア（M03、中核。要件 PEER-01〜06、基本設計書 9 章、詳細設計書 4.3）。
+//!
+//! - 接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存する
+//! - 目的は再接続の高速化と不正ノードの識別に限る。一般アプリと AI シェルには参照の口を設けない（このモジュールの公開関数は中核だけが使う）
+//! - 保存は中核の暗号化領域（鍵ストアで導出した鍵による XChaCha20-Poly1305）
+//! - 保存期間：通常 30 日（最終接続から）、LAN 外から申告された MAC 7 日（取得から）、不正 90 日（確認から）。利用者は 1〜90 日の範囲で短くできる
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{NodeId, SignedRecord}
+use tsumugi.common.err.{Error, Hash, io}
+
+pub const DAY_MS: u64 = 86400000
+pub const DELETE_TAG: &str = "tsumugi/peer-delete/v1"
+
+@derive(Clone, Copy, Debug, Eq)
+pub enum MacSource {
+    /// 同一 LAN 内で実測
+    Measured
+    /// LAN 外のピアの自己申告
+    Declared
+}
+
+@derive(Clone, Debug)
+pub struct PeerRecord {
+    pub id: NodeId
+    /// (IP アドレス, 最終確認日時)。直近 3 件まで
+    pub ips: Vec[(String, u64)]
+    pub mac: Option[(String, MacSource, u64)]
+    pub last_contact: u64
+    /// (確認日時, 根拠となった検証記録の ID)
+    pub fraud: Option[(u64, Hash)]
+}
+
+/// 保存期間の設定（日）
+@derive(Clone, Copy, Debug)
+pub struct Retention {
+    pub normal_days: u64
+    pub declared_mac_days: u64
+    pub fraud_days: u64
+}
+
+impl Retention {
+    pub fn defaults() -> Retention { Retention { normal_days: 30, declared_mac_days: 7, fraud_days: 90 } }
+    /// 利用者が設定を変える。1〜90 日の範囲で、既定値より長くはできない
+    pub fn shorten(&mut self, days: u64) -> bool {
+        if days < 1 || days > 90 { return false }
+        if days < self.normal_days { self.normal_days = days }
+        if days < self.declared_mac_days { self.declared_mac_days = days }
+        if days < self.fraud_days { self.fraud_days = days }
+        true
+    }
+}
+
+pub struct PeerStore {
+    path: String
+    key: [32]u8
+    recs: HashMap[NodeId, PeerRecord]
+    pub retention: Retention
+}
+
+impl PeerStore {
+    /// core_dir は中核の暗号化領域、key は鍵ストアで導出した保存用の鍵
+    pub fn open(core_dir: &str, key: [32]u8) -> PeerStore {
+        let path = format("{}/peers.sealed", core_dir)
+        let mut s = PeerStore { path: path, key: key, recs: HashMap.new(), retention: Retention.defaults() }
+        s.load()
+        s
+    }
+
+    fn load(&mut self) {
+        let raw = match std.fs.read(self.path.as_str()) { Ok(b) => b, Err(_) => return }
+        let pt = match crypto.open(&self.key, b"tsumugi/peers", raw.as_slice()) { Some(p) => p, None => return }
+        let c = match Cbor.decode(pt.as_slice()) { Ok(c) => c, Err(_) => return }
+        self.retention.normal_days = c.uint(1).unwrap_or(30)
+        self.retention.declared_mac_days = c.uint(2).unwrap_or(7)
+        self.retention.fraud_days = c.uint(3).unwrap_or(90)
+        match c.array(0) {
+            Some(a) => {
+                for x in a.iter() {
+                    let id = match x.key32(0) { Some(v) => v, None => continue }
+                    let mut ips = Vec.new()
+                    match x.array(1) { Some(l) => { for y in l.iter() { ips.push((y.text(0).unwrap_or(String.new()), y.uint(1).unwrap_or(0))) } }, None => {} }
+                    let mac = match x.text(2) { Some(m) => Some((m, if x.uint(3).unwrap_or(0) == 1 { MacSource.Declared } else { MacSource.Measured }, x.uint(4).unwrap_or(0))), None => None }
+                    let fraud = match x.uint(6) { Some(t) => Some((t, x.key32(7).unwrap_or([0u8; 32]))), None => None }
+                    let _ = self.recs.insert(id, PeerRecord { id: id, ips: ips, mac: mac, last_contact: x.uint(5).unwrap_or(0), fraud: fraud })
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub fn save(&self) -> Result[(), Error] {
+        let mut a = Vec.new()
+        for e in self.recs.entries() {
+            let r = e.1
+            let mut m = MapB.new()
+            m.b(0, &r.id)
+            let mut ips = Vec.new()
+            for ip in r.ips.iter() { let mut y = MapB.new(); y.t(0, ip.0.as_str()); y.u(1, ip.1); ips.push(y.build()) }
+            m.put(1, Cbor.Array(ips))
+            match &r.mac { Some(x) => { m.t(2, x.0.as_str()); m.u(3, if x.1 == MacSource.Declared { 1 } else { 0 }); m.u(4, x.2) }, None => {} }
+            m.u(5, r.last_contact)
+            match &r.fraud { Some(f) => { m.u(6, f.0); m.b(7, &f.1) }, None => {} }
+            a.push(m.build())
+        }
+        let mut top = MapB.new()
+        top.put(0, Cbor.Array(a))
+        top.u(1, self.retention.normal_days)
+        top.u(2, self.retention.declared_mac_days)
+        top.u(3, self.retention.fraud_days)
+        let sealed = crypto.seal(&self.key, b"tsumugi/peers", top.encode().as_slice())
+        if std.fs.write_private(self.path.as_str(), sealed.as_slice()).is_err() { return Err(io("peers-save")) }
+        Ok(())
+    }
+
+    /// 接続を記録する。IP アドレスが既存の 3 件になければ最も古いものと入れ替える
+    pub fn record_contact(&mut self, id: &NodeId, ip: &str, mac: Option[String], src: MacSource, now: u64) {
+        if !self.recs.contains_key(id) {
+            let _ = self.recs.insert(*id, PeerRecord { id: *id, ips: Vec.new(), mac: None, last_contact: now, fraud: None })
+        }
+        let r = self.recs.get_mut(id).unwrap()
+        r.last_contact = now
+        let mut found = false
+        let mut i = 0usize
+        while i < r.ips.len() { if r.ips[i].0.as_str() == ip { r.ips[i].1 = now; found = true }; i += 1 }
+        if !found {
+            if r.ips.len() >= 3 {
+                let mut oldest = 0usize
+                i = 1
+                while i < r.ips.len() { if r.ips[i].1 < r.ips[oldest].1 { oldest = i }; i += 1 }
+                let _ = r.ips.remove(oldest)
+            }
+            r.ips.push((String.from(ip), now))
+        }
+        match mac {
+            Some(m) => {
+                // 実測値は申告値で上書きしない
+                let keep_measured = match &r.mac { Some(x) => x.1 == MacSource.Measured && src == MacSource.Declared, None => false }
+                if !keep_measured { r.mac = Some((m, src, now)) }
+            }
+            None => {}
+        }
+    }
+
+    pub fn mark_fraud(&mut self, id: &NodeId, evidence: &Hash, now: u64) {
+        if !self.recs.contains_key(id) {
+            let _ = self.recs.insert(*id, PeerRecord { id: *id, ips: Vec.new(), mac: None, last_contact: now, fraud: None })
+        }
+        self.recs.get_mut(id).unwrap().fraud = Some((now, *evidence))
+    }
+
+    /// 不正の判定が取り消されたら、記録ごとただちに削除する
+    pub fn clear_fraud(&mut self, id: &NodeId) { let _ = self.recs.remove(id) }
+
+    /// 期限切れの記録を消す（1 時間ごとに実行）
+    pub fn purge_expired(&mut self, now: u64) -> usize {
+        let ids: Vec[NodeId] = { let mut v = Vec.new(); for k in self.recs.keys() { v.push(*k) }; v }
+        let mut removed = 0usize
+        for id in ids.iter() {
+            let r = self.recs.get_mut(id).unwrap()
+            match &r.mac {
+                Some(m) => if m.1 == MacSource.Declared && m.2 + self.retention.declared_mac_days * DAY_MS <= now { r.mac = None },
+                None => {}
+            }
+            let expired = match &r.fraud {
+                Some(f) => f.0 + self.retention.fraud_days * DAY_MS <= now,
+                None => r.last_contact + self.retention.normal_days * DAY_MS <= now,
+            }
+            if expired { let _ = self.recs.remove(id); removed += 1 }
+        }
+        removed
+    }
+
+    pub fn delete_all(&mut self) { self.recs = HashMap.new() }
+    pub fn count(&self) -> u32 { self.recs.len() as u32 }
+
+    /// 過去に接続したピアの直近のアドレス（ブートストラップ用、新しい順）
+    pub fn known_addresses(&self, limit: usize) -> Vec[(NodeId, String)] {
+        let mut v = Vec.new()
+        for e in self.recs.entries() {
+            if e.1.fraud.is_some() { continue }
+            let mut best: Option[(String, u64)] = None
+            for ip in e.1.ips.iter() { match &best { Some(b) => if ip.1 > b.1 { best = Some(ip.clone()) }, None => best = Some(ip.clone()) } }
+            match best { Some(b) => v.push((b.1, *e.0, b.0)), None => {} }
+        }
+        v.sort_by(cmp_recent)
+        let mut out = Vec.new()
+        for x in v.iter() { out.push((x.1, x.2.clone())); if out.len() >= limit { break } }
+        out
+    }
+
+    pub fn is_fraud(&self, id: &NodeId) -> bool { match self.recs.get(id) { Some(r) => r.fraud.is_some(), None => false } }
+
+    /// 他ノードからの削除依頼。依頼者自身の記録で署名が正しい場合だけ受け付け、不正の記録は目的上消さない
+    pub fn handle_delete_request(&mut self, req: &SignedRecord) -> bool {
+        if req.verify(DELETE_TAG).is_err() { return false }
+        let target = match req.body.key32(0) { Some(t) => t, None => return false }
+        if target != req.signer { return false }
+        match self.recs.get(&target) {
+            Some(r) => if r.fraud.is_some() { return false },
+            None => return true,
+        }
+        let _ = self.recs.remove(&target)
+        true
+    }
+}
+
+fn cmp_recent(a: &(u64, NodeId, String), b: &(u64, NodeId, String)) -> std.cmp.Ordering { b.0.cmp(&a.0) }
+
+/// 自分に関する記録の削除依頼を作る
+pub fn delete_request(me: &p2p_core.identity.Identity) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, &me.node_id)
+    m.u(1, std.time.unix_ms())
+    me.sign_record(DELETE_TAG, m.build())
+}
+
+@test
+fn retention_rotation_fraud_and_delete_requests() {
+    assert(crypto.init())
+    let dir = format("/tmp/tsumugi-peers-{}", crypto.random_u64())
+    let _ = std.fs.create_dir_all(dir.as_str())
+    let key = crypto.random_key()
+    let mut s = PeerStore.open(dir.as_str(), key)
+    let a = p2p_core.identity.Identity.generate()
+    let b = p2p_core.identity.Identity.generate()
+    let t0 = 1000000000000u64
+    s.record_contact(&a.node_id, "192.0.2.1", Some(String.from("aa:bb:cc:00:00:01")), MacSource.Measured, t0)
+    s.record_contact(&a.node_id, "192.0.2.2", None, MacSource.Measured, t0 + 1)
+    s.record_contact(&a.node_id, "192.0.2.3", None, MacSource.Measured, t0 + 2)
+    s.record_contact(&a.node_id, "192.0.2.4", None, MacSource.Measured, t0 + 3)
+    // 直近 3 件だけ
+    assert(s.recs.get(&a.node_id).unwrap().ips.len() == 3)
+    assert(s.known_addresses(5)[0].1.as_str() == "192.0.2.4")
+    // 申告の MAC は 7 日で消え、記録自体は 30 日残る
+    s.record_contact(&b.node_id, "198.51.100.7", Some(String.from("de:ad:be:ef:00:01")), MacSource.Declared, t0)
+    s.save().unwrap()
+    // 保存ファイルは暗号化されている
+    let raw = std.fs.read(format("{}/peers.sealed", dir).as_str()).unwrap()
+    let mut leak = false
+    let mut i = 0usize
+    while i + 9 < raw.len() { if raw[i..raw.len()].starts_with(b"192.0.2.4") { leak = true }; i += 1 }
+    assert(!leak)
+    let mut s2 = PeerStore.open(dir.as_str(), key)
+    assert(s2.count() == 2)
+    let _ = s2.purge_expired(t0 + 8 * DAY_MS)
+    assert(s2.recs.get(&b.node_id).unwrap().mac.is_none() && s2.count() == 2)
+    assert(s2.purge_expired(t0 + 31 * DAY_MS) == 2 && s2.count() == 0)
+    // 不正の記録は 90 日。削除依頼では消えない
+    s2.mark_fraud(&a.node_id, &[7u8; 32], t0)
+    assert(!s2.handle_delete_request(&delete_request(&a)))
+    let _ = s2.purge_expired(t0 + 60 * DAY_MS)
+    assert(s2.is_fraud(&a.node_id))
+    s2.clear_fraud(&a.node_id)
+    assert(s2.count() == 0)
+    // 通常の記録は本人の削除依頼で消える。他人の名義の依頼は拒否
+    s2.record_contact(&b.node_id, "198.51.100.7", None, MacSource.Measured, t0)
+    let mut forged = delete_request(&a)
+    forged.body = { let mut m = MapB.new(); m.b(0, &b.node_id); m.build() }
+    assert(!s2.handle_delete_request(&forged))
+    assert(s2.handle_delete_request(&delete_request(&b)) && s2.count() == 0)
+    // 期間は短くできるが長くはできない
+    let mut r = Retention.defaults()
+    assert(!r.shorten(91) && r.shorten(14) && r.normal_days == 14 && r.declared_mac_days == 7)
+    let _ = std.fs.remove_dir_all(dir.as_str())
+}
