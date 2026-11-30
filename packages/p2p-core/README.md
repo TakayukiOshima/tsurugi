@@ -1,0 +1,23 @@
+# p2p-core — ピュア P2P の共通基盤
+
+[Fumi](../../apps/fumi)（メッセージアプリ）と [Tsumugi](../../apps/tsumugi)（P2P 分散 AI OS）が同じ版を使う、Tsurugi で書いた P2P の共通基盤です
+（Tsumugi 詳細設計書 3 章）。どちらの製品名も含まない中立な名前にしています。
+
+| モジュール | 内容 |
+|---|---|
+| `cbor` | 決定的 CBOR（RFC 8949 4.2.1、署名の対象）と外部入力の厳格な復号（Fumi から移した） |
+| `crypto` | libsodium（Ed25519・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・SHA-256・HMAC）と、Tsurugi で書いた BLAKE2s（RFC 7693）・Noise の HKDF |
+| `identity` | 鍵ペア、NodeId（公開鍵の SHA-256）、用途タグ付きの署名と `SignedRecord` |
+| `noise` | Noise_XX_25519_ChaChaPoly_BLAKE2s。独立に書いた参照実装と 1 バイト単位で一致することを試験で確認 |
+| `transport` | UDP 上の信頼性付き転送（最大 1,200 B、再送、再生の検出、CUBIC 相当）、チャネルの優先度と最低保証帯域、メッセージの区切り |
+| `dht` | Kademlia（k=20、α=3、/24 あたり 2 台、署名付き記録とキーの結び付け、24 時間の有効期限） |
+| `endpoint` | ハンドシェイクと身元情報の検証、接続 ID による移動への追従、生存確認（30 秒×3 回）、時刻差の推定、DHT の RPC、ホールパンチング、中継（1 MB/s、中継量の記録）、LAN 内の自動検出 |
+| `platform` | OS 依存部分（Linux 版）：ソケット、時刻、乱数、鍵の保管、LAN 内の自動検出、標準入力 |
+
+版は「大・中・小」の 3 段で、通信形式を変える変更は「大」を上げます。ハンドシェイクで対応する「大」版を交換し、現行版と直前の版の 2 つに対応します。
+
+Fumi は現在、`cbor` と `dht` の距離計算を使っています。Fumi の通信路（msquic による QUIC）を `transport`・`noise`・`endpoint` に移すのは、Fumi のフェーズC（Windows 版）と合わせて行う予定です（Fumi 側の設計書の更新が必要）。
+
+```bash
+cd packages/p2p-core && ../../target/release/tsr test
+```

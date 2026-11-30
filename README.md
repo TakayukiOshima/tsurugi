@@ -89,7 +89,18 @@ tests/          適合テスト・借用検査の反例集・UI スナップシ�
 bench/          C との比較ベンチマーク
 docs/spec/      言語仕様 v0.2（全15章＋付録。付録C・D は実装から自動生成）
 apps/fumi/      Tsurugi で書いたピュアP2Pメッセージアプリ Fumi の通信コア（約8,500行、ゲート G3 の題材）
+apps/tsumugi/   Tsurugi で書いた P2P 分散 AI OS Tsumugi の OS 層（試作版、Linux 上で動く）
+packages/       p2p-core（Fumi と Tsumugi の共通 P2P 基盤）、tsumugi-sdk（Tsumugi のアプリ用 SDK）
+docs/tsumugi/   Tsumugi が Kura に求めるインターフェース
 ```
+
+## アプリ：Tsumugi
+
+[apps/tsumugi](apps/tsumugi/README.md) は、ピュア P2P で結ばれた PC 群の計算資源で LLM を動かし、チャットの指示だけでアプリを操作・改修・生成できる OS「Tsumugi」の OS 層です（要件定義書・基本設計書・詳細設計書 2026-11-29〜30 版）。
+Kura のデスクトップ向け拡張ができるまでは Linux 上のプロセスとして動き、P2P 層は Fumi と共通の [packages/p2p-core](packages/p2p-core/README.md) を使います。
+Tsumugi の開発で必要になった言語・標準ライブラリの機能と不具合の修正（アプリのマニフェスト属性 `@app`・`@permission`・`@operation` と `tsr manifest`、
+`std.fs.read_dir`・`remove_dir_all`・`current_dir`、`std.process.Command`、浮動小数点の数学関数とビット変換、`Result.unwrap_err`、依存パッケージのネイティブライブラリのリンク、
+定数の配列への添字、戻らない関数の呼出しの Cranelift でのコード生成）は本リポジトリで行いました。
 
 ## アプリ：Fumi
 

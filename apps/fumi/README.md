@@ -70,13 +70,19 @@ python3 tests/e2e.py                               # 複数プロセスの結合
 > AF_INET6 のソケットを AF_INET に置き換える試験用の `tests/tools/v4shim.c` を `LD_PRELOAD` で読み込みます
 > （`cc -shared -fPIC tests/tools/v4shim.c -o target/libv4shim.so -ldl`）。製品のコードには含みません。
 
+## P2P 共通基盤（p2p-core）
+
+Tsumugi 詳細設計書 3.1 の決定により、P2P の共通部分は独立パッケージ [p2p-core](../../packages/p2p-core/README.md) にまとめ、Fumi と Tsumugi が同じ版を使います。
+現在 Fumi は、決定的 CBOR（`p2p_core.cbor`、旧 `fumi.proto.cbor`）と Kademlia の距離計算（`p2p_core.dht`）を使っています。
+通信路を msquic から p2p-core の Noise・UDP 転送に移すかは、Fumi の設計書（基本設計書 8 章・詳細設計書 5〜7 章）の更新とあわせて決めます。
+
 ## 構成（詳細設計書 15.3 との対応）
 
 ```
 src/
   main.tsr        コマンドライン版（フェーズB）。フェーズCで core/guard/ui の3プロセスに分ける
   base/           基盤層（unsafe はここだけ）：crypto（libsodium）、db（SQLCipher）、quic（msquic）、cert（OpenSSL）、sys（epoll 等）、enc
-  proto/          CBOR（決定的符号化・厳格な復号）、通信メッセージ（3章）、fuzz（変異試験）
+  proto/          通信メッセージ（3章）、fuzz（変異試験）。CBOR は p2p-core のものを使う
   session/        X3DH、二重ラチェット、Sender Keys、メンバー記録（GroupOp）、安全番号、BIP39、日ごとの導出値
   net/            peer（接続・Hello による認証・ストリーム）、dht（Kademlia）
   app/            node（イベントループ・接続方針）、messaging、mailbox、relay、groups、files、rendezvous、identity、contacts、store、cli
