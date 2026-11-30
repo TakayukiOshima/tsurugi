@@ -20,7 +20,7 @@ use tsumugi.vcs.diff
 pub const MAIN: &str = "refs/heads/main"
 
 /// 作業ディレクトリのうち、版管理の対象外とする名前
-fn ignored(name: &str) -> bool { name == ".git" || name == "target" || name == ".tsumugi" }
+fn ignored(name: &str) -> bool { name == ".git" || name == "target" || name == ".tsumugi" || name == ".sdk" }
 
 /// ファイルの変更
 @derive(Clone, Debug)
@@ -200,7 +200,7 @@ impl Repo {
     /// 作業ディレクトリのファイルを読む
     pub fn read_work(&self, path: &str) -> Option[String] { std.fs.read_to_string(format("{}/{}", self.root, path).as_str()).ok() }
     pub fn write_work(&self, path: &str, text: &str) -> Result[(), Error] {
-        if path.contains("..") || path.starts_with("/") || path.starts_with(".git") { return Err(vcs("bad-path")) }
+        if path.contains("..") || path.starts_with("/") || path == ".git" || path.starts_with(".git/") { return Err(vcs("bad-path")) }
         let p = format("{}/{}", self.root, path)
         ensure_parent(p.as_str())?
         write_atomic(p.as_str(), text.as_bytes())

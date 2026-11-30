@@ -560,6 +560,9 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             if let Some(out) = f.positional.first() {
                 let mut cb = vec![];
                 tsr_compiler::appmanifest::encode_cbor(&v, &mut cb);
+                if let Some(parent) = std::path::Path::new(out).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
                 if std::fs::write(out, &cb).is_err() {
                     return fail(&format!("cannot write {}", out));
                 }

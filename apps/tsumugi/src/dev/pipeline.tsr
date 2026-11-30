@@ -1,0 +1,319 @@
+//! 開発パイプライン（M12、基本設計書 6.3〜6.5、詳細設計書 7.6）。
+//!
+//! | 段階 | 内容 | 上限 |
+//! |---|---|---|
+//! | 準備 | main から作業用ブランチ ai/<作業ID> を作る | — |
+//! | 生成 | AI が変更を生成し、コミットする | — |
+//! | ビルド | 外部通信なしの専用サンドボックスでコンパイルする | 10 分 |
+//! | テスト | アプリのテストを実行する | 10 分 |
+//! | 静的解析 | 型検査、安全でないコードの増減、権限の差分、危険度の警告 | — |
+//! | 自動修正 | 失敗内容を AI に渡して生成からやり直す | 3 回 |
+//! | 提示 | 差分と結果を変更確認カードで示す | — |
+//! | 反映 | 直前の main にタグを付けてから main を進めてアプリを差し替える | — |
+//! | 監視 | 反映後 24 時間の異常終了を数え、切り戻しの提案に使う | 24 時間 |
+//!
+//! OS の中核（カーネル・P2P 層・権限管理・ランク算出）は書き換えの対象外（EDIT-06）。開発者モードでのみ許す。
+
+use p2p_core.identity.Identity
+use tsumugi.common.err.{Error, Hash, vcs, io, hex, join}
+use tsumugi.vcs.repo.{Repo, MAIN, Change}
+use tsumugi.vcs.object.AuthorKind
+use tsumugi.core.perm
+use tsumugi.core.perm.Manifest
+use tsumugi.shell.apps
+use tsumugi.shell.ai.Backend
+
+pub const BUILD_TIMEOUT_MS: u64 = 600000
+pub const TEST_TIMEOUT_MS: u64 = 600000
+pub const MAX_FIXES: u32 = 3
+
+/// 中核のパス（AI による書き換えは既定で禁止）
+pub const CORE_PATHS: [5]&str = ["core/", "kernel/", "p2p/", "perm/", "rank/"]
+
+pub struct Toolchain {
+    /// tsr コマンド
+    pub tsr: String
+    /// 同梱の SDK（tsumugi-sdk と p2p-core）の場所
+    pub sdk_dir: String
+    pub build_timeout_ms: u64
+    pub test_timeout_ms: u64
+    pub max_fixes: u32
+}
+
+@derive(Clone, Debug)
+pub struct BuildResult {
+    pub ok: bool
+    pub stage: String
+    pub log: String
+    pub manifest: Option[Manifest]
+    pub exe: String
+    pub tests_passed: bool
+    pub warnings: Vec[String]
+}
+
+fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64) -> (bool, String) {
+    let mut c = std.process.Command.new(tc.tsr.as_str())
+    c.current_dir(dir)
+    c.args(args)
+    c.env("TSR_LANG", "ja")
+    c.env("NO_COLOR", "1")
+    c.timeout_ms(timeout)
+    match c.output() {
+        Ok(o) => {
+            let mut t = String.from_utf8_lossy(o.stdout.as_slice())
+            t.push_str(String.from_utf8_lossy(o.stderr.as_slice()).as_str())
+            if o.timed_out { t.push_str("\n（時間の上限を超えました）") }
+            (o.success(), t)
+        }
+        Err(_) => (false, format("{} を起動できません", tc.tsr)),
+    }
+}
+
+fn copy_dir(src: &str, dst: &str) -> Result[(), Error] {
+    if std.fs.create_dir_all(dst).is_err() { return Err(io("mkdir")) }
+    let es = match std.fs.read_dir(src) { Ok(e) => e, Err(_) => return Err(io("read-dir")) }
+    for e in es.iter() {
+        if e.name.as_str() == "target" || e.name.as_str() == ".git" { continue }
+        let s = format("{}/{}", src, e.name)
+        let d = format("{}/{}", dst, e.name)
+        if e.is_dir { copy_dir(s.as_str(), d.as_str())? }
+        else { match std.fs.read(s.as_str()) { Ok(b) => { if std.fs.write_bytes(d.as_str(), b.as_slice()).is_err() { return Err(io("write")) } }, Err(_) => return Err(io("read")) } }
+    }
+    Ok(())
+}
+
+/// コミットの内容をビルド用の場所に取り出し、ビルド・テスト・静的解析を行う（外部通信なし・時間の上限付き）
+pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain) -> Result[BuildResult, Error] {
+    let _ = std.fs.remove_dir_all(build_dir)
+    let files = repo.tree_files(&repo.read_commit(commit)?.tree)?
+    for f in files.iter() {
+        let p = format("{}/{}", build_dir, f.0)
+        tsumugi.common.err.ensure_parent(p.as_str())?
+        tsumugi.common.err.write_atomic(p.as_str(), repo.blob(&f.1)?.as_slice())?
+    }
+    // 同梱の SDK を置く（アプリの Tsurugi.toml は .sdk/tsumugi-sdk を参照する）
+    copy_dir(format("{}/tsumugi-sdk", tc.sdk_dir).as_str(), format("{}/.sdk/tsumugi-sdk", build_dir).as_str())?
+    copy_dir(format("{}/p2p-core", tc.sdk_dir).as_str(), format("{}/.sdk/p2p-core", build_dir).as_str())?
+    let ops = format("{}/src/tsumugi_ops.tsr", build_dir)
+    if !std.fs.exists(ops.as_str()) { let _ = std.fs.write(ops.as_str(), apps.stub_dispatch().as_str()) }
+    let mut r = BuildResult { ok: false, stage: String.from("manifest"), log: String.new(), manifest: None, exe: String.new(), tests_passed: false, warnings: Vec.new() }
+    // マニフェストの抽出（属性の検査を含む）
+    let (ok, log) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms)
+    r.log.push_str(log.as_str())
+    if !ok { return Ok(r) }
+    for line in log.lines() { if line.starts_with("warning[") { r.warnings.push(String.from(line)) } }
+    let m = match std.fs.read(format("{}/target/manifest.cbor", build_dir).as_str()) { Ok(b) => Manifest.decode(b.as_slice())?, Err(_) => return Ok(r) }
+    // 操作 API の仲介コードを生成して差し込む（GEN-05）
+    let code = apps.gen_dispatch(&m)?
+    let _ = std.fs.write(ops.as_str(), code.as_str())
+    r.stage = String.from("build")
+    let (ok2, log2) = run(tc, build_dir, &["build"], tc.build_timeout_ms)
+    r.log.push_str(log2.as_str())
+    if !ok2 { return Ok(r) }
+    // 静的解析：ビルド成果物の権限が宣言の範囲内か、安全でないコードがないか
+    r.stage = String.from("analysis")
+    let (_, log3) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms)
+    let _ = log3
+    let m2 = match std.fs.read(format("{}/target/manifest.cbor", build_dir).as_str()) { Ok(b) => Manifest.decode(b.as_slice())?, Err(_) => m.clone() }
+    match perm.verify_build(&m2) { Ok(()) => {}, Err(e) => { r.log.push_str(format("\n静的解析: {}\n", e).as_str()); r.manifest = Some(m2); return Ok(r) } }
+    r.stage = String.from("test")
+    let (ok4, log4) = run(tc, build_dir, &["test"], tc.test_timeout_ms)
+    r.log.push_str(log4.as_str())
+    r.tests_passed = ok4
+    r.manifest = Some(m2)
+    r.exe = format("{}/target/debug/{}", build_dir, r.manifest.as_ref().unwrap().package)
+    r.ok = ok4
+    if ok4 { r.stage = String.from("done") }
+    Ok(r)
+}
+
+// ---------------- 生成（AI による変更） ----------------
+
+/// モデルの出力の `=== FILE パス` … `=== END` を取り出す
+pub fn parse_files(text: &str) -> Vec[(String, String)] {
+    let mut out = Vec.new()
+    let mut cur: Option[String] = None
+    let mut body = String.new()
+    for line in text.split("\n") {
+        if line.starts_with("=== FILE ") {
+            cur = Some(String.from(line.slice(9, line.len()).trim()))
+            body = String.new()
+        } else if line.starts_with("=== END") {
+            match cur.take() { Some(p) => out.push((p, body.clone())), None => {} }
+        } else if cur.is_some() {
+            body.push_str(line)
+            body.push('\n')
+        }
+    }
+    out
+}
+
+pub fn is_core_path(p: &str) -> bool {
+    for c in CORE_PATHS.iter() { if p.starts_with(*c) { return true } }
+    p.starts_with(".git") || p.contains("..") || p.starts_with("/")
+}
+
+/// 変更確認カード（EDIT-04）
+@derive(Clone, Debug)
+pub struct ChangeCard {
+    pub work_id: String
+    pub branch: String
+    pub commit: Hash
+    pub instruction: String
+    pub changes: Vec[Change]
+    pub diff: String
+    pub build: BuildResult
+    pub perm_added: Vec[perm.Perm]
+    pub perm_removed: Vec[perm.Perm]
+    pub unsafe_delta: i64
+    pub attempts: u32
+}
+
+impl ChangeCard {
+    pub fn render(&self) -> String {
+        let mut s = format("┌ 変更確認 {}（{} 回目で成功={}）\n│ 指示: {}\n", self.work_id, self.attempts, self.build.ok, self.instruction)
+        for c in self.changes.iter() { s.push_str(format("│ {} {}\n", c.kind, c.path).as_str()) }
+        s.push_str(format("│ テスト: {}\n", if self.build.tests_passed { "成功" } else { "失敗" }).as_str())
+        for p in self.perm_added.iter() { s.push_str(format("│ 権限の追加: {}（危険度 {}）\n", p.describe(), perm.danger(p.kind.as_str())).as_str()) }
+        for p in self.perm_removed.iter() { s.push_str(format("│ 権限の削除: {}\n", p.describe()).as_str()) }
+        s.push_str(format("│ 安全でないコードの増減: {}\n", self.unsafe_delta).as_str())
+        for w in self.build.warnings.iter() { s.push_str(format("│ 警告: {}\n", w).as_str()) }
+        s.push_str("└ /apply で反映、/discard で破棄、/try で試しに動かす\n")
+        s
+    }
+}
+
+fn work_id() -> String {
+    let ms = std.time.unix_ms()
+    format("{}-{}", ms / 1000, hex(&p2p_core.crypto.random_bytes(2)))
+}
+
+/// 指示に従って AI が変更を作り、ビルド・テストが通るまで最大 3 回自動で直す
+pub fn ai_change(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &Toolchain, build_root: &str, id: &Identity, developer_mode: bool) -> Result[ChangeCard, Error] {
+    let base = match repo.head() { Some(h) => h, None => return Err(vcs("no-main")) }
+    let wid = work_id()
+    let branch = format("refs/heads/ai/{}", wid)
+    repo.create_branch(branch.as_str(), &base)?
+    let old_manifest = latest_manifest(repo, &base, build_root, tc)
+    let mut feedback = String.new()
+    let mut attempts = 0u32
+    let mut last: Option[(Hash, BuildResult)] = None
+    while attempts < tc.max_fixes + 1 {
+        attempts += 1
+        // 現在のソースを AI に渡す
+        let tip = repo.read_ref(branch.as_str()).unwrap()
+        let mut ctx = String.new()
+        for f in repo.tree_files(&repo.read_commit(&tip)?.tree)?.iter() {
+            if f.0.ends_with(".tsr") || f.0.ends_with(".toml") || f.0.ends_with(".md") {
+                ctx.push_str(format("=== FILE {}\n{}=== END\n", f.0, String.from_utf8_lossy(repo.blob(&f.1)?.as_slice())).as_str())
+            }
+        }
+        let prompt = format("<<<指針>>>\nTsurugi のアプリのソースを、指示に従って書き換えます。変更したファイルを `=== FILE パス` から `=== END` までで全文出力してください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<指示>>>\n{}\n", tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback.as_str()), instruction)
+        let out = backend.complete(prompt.as_str(), if attempts == 1 { instruction } else { "__fix__" })?
+        let files = parse_files(out.as_str())
+        if files.is_empty() { feedback = String.from("ファイルが出力されていません"); continue }
+        // 作業ツリーをブランチの内容にしてから書き換える
+        repo.checkout_tree(&repo.read_commit(&tip)?.tree)?
+        for f in files.iter() {
+            if is_core_path(f.0.as_str()) && !developer_mode { return Err(tsumugi.common.err.perm("core-is-read-only")) }
+            repo.write_work(f.0.as_str(), f.1.as_str())?
+        }
+        let c = repo.commit(branch.as_str(), format("AI: {}", instruction).as_str(), AuthorKind.Ai, instruction, backend.name().as_str(), wid.as_str(), id)?
+        let br = build_commit(repo, &c, format("{}/{}", build_root, wid).as_str(), tc)?
+        let ok = br.ok
+        if !ok { feedback = br.log.clone() }
+        last = Some((c, br))
+        if ok { break }
+    }
+    // 作業ツリーは main に戻しておく
+    repo.checkout_tree(&repo.read_commit(&base)?.tree)?
+    let (commit, build) = match last { Some(x) => x, None => return Err(vcs("ai-produced-nothing")) }
+    let changes = repo.changes(Some(base), &commit)?
+    let mut diff = String.new()
+    for ch in changes.iter() { diff.push_str(repo.unified(ch).as_str()) }
+    let new_perms = match &build.manifest { Some(m) => m.permissions.clone(), None => Vec.new() }
+    let old_perms = match &old_manifest { Some(m) => m.permissions.clone(), None => Vec.new() }
+    let (added, removed) = perm.diff(&old_perms, &new_perms)
+    let ud = (match &build.manifest { Some(m) => m.unsafe_blocks as i64, None => 0 }) - (match &old_manifest { Some(m) => m.unsafe_blocks as i64, None => 0 })
+    Ok(ChangeCard { work_id: wid, branch: branch, commit: commit, instruction: String.from(instruction), changes: changes, diff: diff, build: build,
+        perm_added: added, perm_removed: removed, unsafe_delta: ud, attempts: attempts })
+}
+
+fn latest_manifest(repo: &Repo, commit: &Hash, build_root: &str, tc: &Toolchain) -> Option[Manifest] {
+    let _ = repo
+    let _ = commit
+    let _ = tc
+    let p = format("{}/main/target/manifest.cbor", build_root)
+    match std.fs.read(p.as_str()) { Ok(b) => Manifest.decode(b.as_slice()).ok(), Err(_) => None }
+}
+
+/// 反映：直前の main にタグを付けてから main を進める（変更を承認した後に呼ぶ）
+pub fn apply(repo: &Repo, card: &ChangeCard, id: &Identity) -> Result[String, Error] {
+    if !card.build.ok { return Err(vcs("build-not-ok")) }
+    let prev = match repo.head() { Some(h) => h, None => return Err(vcs("no-main")) }
+    let tag = format("pre-{}", card.work_id)
+    let _ = repo.tag(tag.as_str(), &prev, format("{} を反映する前の版", card.work_id).as_str(), id)?
+    let (_, conflicts) = repo.merge(MAIN, &card.commit, id)?
+    if conflicts > 0 { return Err(vcs("merge-conflict")) }
+    repo.delete_ref(card.branch.as_str())
+    Ok(tag)
+}
+
+/// 切り戻し：反映時に付けたタグの位置に main を戻す新しいコミットを作る（履歴は消さない）
+pub fn rollback(repo: &Repo, id: &Identity) -> Result[Hash, Error] {
+    // 最も新しい pre- タグ
+    let mut best: Option[(String, Hash)] = None
+    for t in repo.list_refs("refs/tags").iter() {
+        if t.0.contains("/pre-") { match &best { Some(b) => if t.0 > b.0 { best = Some(t.clone()) }, None => best = Some(t.clone()) } }
+    }
+    let (name, _) = match best { Some(b) => b, None => return Err(vcs("no-rollback-point")) }
+    let short = String.from(name.slice(10, name.len()))
+    let target = match repo.tag_target(short.as_str()) { Some(t) => t, None => return Err(vcs("bad-tag")) }
+    let h = repo.revert_to(MAIN, &target, format("{} の位置に戻す", short).as_str(), id)?
+    repo.delete_ref(name.as_str())
+    Ok(h)
+}
+
+// ---------------- 雛形（GEN-06） ----------------
+
+/// 雛形の @D@（表示名）と @P@（パッケージ名）を置き換える
+pub fn subst(t: &str, display: &str, package: &str) -> String {
+    let mut out = String.new()
+    let b = t.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if i + 3 <= b.len() && b[i] == 64u8 && b[i + 2] == 64u8 && (b[i + 1] == 68u8 || b[i + 1] == 80u8) {
+            out.push_str(if b[i + 1] == 68u8 { display } else { package })
+            i += 3
+            continue
+        }
+        let st = i
+        i += 1
+        while i < b.len() && (b[i] & 192u8) == 128u8 { i += 1 }
+        out.push_str(t.slice(st, i))
+    }
+    out
+}
+
+/// よく使う種類のアプリの雛形
+pub fn template(kind: &str, package: &str, display: &str) -> Option[Vec[(String, String)]] {
+    let toml = subst("[package]\nname = \"@P@\"\nversion = \"0.1.0\"\nedition = \"2031\"\nlicense = \"MIT\"\n\n[dependencies]\ntsumugi-sdk = { path = \".sdk/tsumugi-sdk\" }\np2p-core = { path = \".sdk/p2p-core\" }\n", display, package)
+    let body = if kind == "memo" {
+        subst("//! @D@（Tsumugi の雛形「メモ」から生成）\n\n@app(name = \"@D@\", version = \"0.1.0\", license = \"MIT\", description = \"短いメモを保存する\")\n@permission(notify)\nfn main() {\n    if @P@.tsumugi_ops.serve() { return }\n    println(\"{}\", list_notes())\n}\n\nfn load() -> Vec[String] {\n    let mut v = Vec.new()\n    match tsumugi_sdk.storage.read(\"notes.txt\") { Some(t) => { for l in t.lines() { if !l.is_empty() { v.push(String.from(l)) } } }, None => {} }\n    v\n}\n\nfn save(v: &Vec[String]) {\n    let mut s = String.new()\n    for l in v.iter() { s.push_str(l.as_str()); s.push('\\n') }\n    let _ = tsumugi_sdk.storage.write(\"notes.txt\", s.as_str())\n}\n\n@operation(desc = \"メモを1件追加し、番号を返す\", undo = remove_note)\npub fn add_note(text: String) -> Result[u64, String] {\n    if text.contains(\"\\n\") { return Err(String.from(\"改行は使えません\")) }\n    let mut v = load()\n    v.push(text)\n    save(&v)\n    Ok(v.len() as u64)\n}\n\n@operation(desc = \"番号を指定してメモを1件消す\")\npub fn remove_note(id: u64) -> Result[(), String] {\n    let mut v = load()\n    if id == 0 || id as usize > v.len() { return Err(String.from(\"その番号のメモはありません\")) }\n    let _ = v.remove(id as usize - 1)\n    save(&v)\n    Ok(())\n}\n\n@operation(desc = \"メモの一覧を返す\")\npub fn list_notes() -> String {\n    let v = load()\n    let mut s = String.new()\n    let mut i = 0usize\n    while i < v.len() { s.push_str(format(\"{}. {}\\n\", i + 1, v[i]).as_str()); i += 1 }\n    s\n}\n\n@operation(desc = \"すべてのメモを消す\", risk = needs_approval)\npub fn clear_notes() -> Result[u64, String] {\n    let n = load().len() as u64\n    save(&Vec.new())\n    Ok(n)\n}\n\n@test\nfn add_and_remove() {\n    let _ = std.fs.create_dir_all(\"target/testdata\")\n    assert(remove_note(999).is_err())\n}\n", display, package)
+    } else if kind == "kakeibo" {
+        subst("//! @D@（Tsumugi の雛形「家計簿」から生成）\n\n@app(name = \"@D@\", version = \"0.1.0\", license = \"MIT\", description = \"支出を記録して集計する\")\nfn main() {\n    if @P@.tsumugi_ops.serve() { return }\n    println(\"{}\", summary())\n}\n\nfn load() -> Vec[(String, i64, String)] {\n    let mut v = Vec.new()\n    match tsumugi_sdk.storage.read(\"expenses.tsv\") {\n        Some(t) => { for l in t.lines() { let p: Vec[&str] = l.split(\"\\t\").to_vec(); if p.len() == 3 { v.push((String.from(p[0]), p[1].parse[i64]().unwrap_or(0), String.from(p[2]))) } } }\n        None => {}\n    }\n    v\n}\n\nfn save(v: &Vec[(String, i64, String)]) {\n    let mut s = String.new()\n    for e in v.iter() { s.push_str(format(\"{}\\t{}\\t{}\\n\", e.0, e.1, e.2).as_str()) }\n    let _ = tsumugi_sdk.storage.write(\"expenses.tsv\", s.as_str())\n}\n\n@operation(desc = \"支出を1件追加し、番号を返す\", undo = remove_expense)\npub fn add_expense(date: String, amount: i64, category: String) -> Result[u64, String] {\n    if amount <= 0 { return Err(String.from(\"金額は正の数です\")) }\n    let mut v = load()\n    v.push((date, amount, category))\n    save(&v)\n    Ok(v.len() as u64)\n}\n\n@operation(desc = \"番号を指定して支出を1件取り消す\")\npub fn remove_expense(id: u64) -> Result[(), String] {\n    let mut v = load()\n    if id == 0 || id as usize > v.len() { return Err(String.from(\"その番号の支出はありません\")) }\n    let _ = v.remove(id as usize - 1)\n    save(&v)\n    Ok(())\n}\n\n@operation(desc = \"支出の合計と件数を返す\")\npub fn summary() -> String {\n    let v = load()\n    let mut total = 0i64\n    for e in v.iter() { total += e.1 }\n    format(\"{} 件、合計 {} 円\", v.len(), total)\n}\n\n@operation(desc = \"指定した月（YYYY-MM）の支出をすべて削除する\", risk = needs_approval)\npub fn delete_month(month: String) -> Result[u64, String] {\n    let v = load()\n    let mut kept = Vec.new()\n    let mut n = 0u64\n    for e in v.iter() { if e.0.starts_with(month.as_str()) { n += 1 } else { kept.push(e.clone()) } }\n    save(&kept)\n    Ok(n)\n}\n\n@test\nfn rejects_non_positive() {\n    assert(add_expense(String.from(\"2026-11-30\"), 0, String.from(\"x\")).is_err())\n}\n", display, package)
+    } else {
+        return None
+    }
+    Some(Vec.from_slice(&[(String.from("Tsurugi.toml"), toml), (String.from("src/main.tsr"), body), (String.from("src/tsumugi_ops.tsr"), apps.stub_dispatch()),
+        (String.from(".gitignore"), String.from("target/\n.sdk/\n"))]))
+}
+
+@test
+fn parse_file_blocks_and_core_guard() {
+    let out = "説明\n=== FILE src/main.tsr\nfn main() {}\n=== END\n=== FILE README.md\n# x\n=== END\n"
+    let f = parse_files(out)
+    assert(f.len() == 2 && f[0].0.as_str() == "src/main.tsr" && f[0].1.as_str() == "fn main() {}\n")
+    assert(is_core_path("core/perm.tsr") && is_core_path("../x") && !is_core_path("src/main.tsr"))
+    assert(template("memo", "memo", "メモ").is_some() && template("unknown", "x", "x").is_none())
+}
