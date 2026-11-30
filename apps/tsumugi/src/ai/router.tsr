@@ -1,0 +1,568 @@
+//! 分散推論調整（M07、基本設計書 4 章、詳細設計書 5.4〜5.6）。
+//!
+//! - 経路：層 0 から最終層までを連続した区間で覆うノードの列を動的計画法で求める。
+//!   cost = Σ d(n_{i-1}, n_i) + λ Σ load(n_i) − μ Σ S(n_i)（λ=50、μ=20）。ステージは最大 8、各ステージに次点を予備として付ける
+//! - 入力の文章は他ノードに渡さない：要求元が最初の層（埋め込み）と最後の層（出力への変換）を計算し、途中の計算値だけを送る
+//! - 切替：応答が移動平均の 3 倍を超えて遅れるか失敗したら予備ノードへ。予備はそれまでの入力を再計算してから続ける。
+//!   予備も使えなければ経路を組み直し、それも無理ならローカル小型モデルに切り替える
+//! - 検証：要求元が手ごとに 5% の確率で秘密裏に選び、同じ入力を予備ノードでも計算して比べる。不一致なら 3 台目で多数決
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.NodeId
+use tsumugi.common.err.{Error, Hash, ai}
+use tsumugi.ai.engine
+use tsumugi.ai.engine.{Stage, Session, Ends, Config}
+
+pub const LAMBDA: f64 = 50.0
+pub const MU: f64 = 20.0
+pub const MAX_STAGES: usize = 8
+pub const SLOW_FACTOR: f64 = 3.0
+
+// ---------------- 経路 ----------------
+
+@derive(Clone, Copy, Debug)
+pub struct Holder {
+    pub id: NodeId
+    pub start: usize
+    pub end: usize
+    /// 自ノードとの往復時間（ms）
+    pub rtt_ms: f64
+    /// 現在のセッション数の割合（0〜1）
+    pub load: f64
+    /// ノードスコア（0〜1）
+    pub score: f64
+}
+
+@derive(Clone, Copy, Debug)
+pub struct Hop {
+    pub node: Holder
+    pub start: usize
+    pub end: usize
+    pub backup: Option[Holder]
+}
+
+/// ノード間の往復時間の推定：互いの値を知らないため、自ノードとの往復時間の平均で近似する
+fn dist(a: Option[&Holder], b: &Holder) -> f64 {
+    match a { Some(x) => (x.rtt_ms + b.rtt_ms) / 2.0, None => b.rtt_ms }
+}
+
+fn node_cost(prev: Option[&Holder], h: &Holder) -> f64 { dist(prev, h) + LAMBDA * h.load - MU * h.score }
+
+/// 層 [0, layers) を覆う最小コストの経路（使えないノードは除いて渡す）
+pub fn plan_route(holders: &Vec[Holder], layers: usize) -> Option[Vec[Hop]] {
+    // best[(i, s)]：層 i まで s ステージで覆ったときの最小コストと経路
+    let mut best: Vec[Vec[Option[(f64, Vec[Hop])]]] = Vec.new()
+    let mut i = 0usize
+    while i <= layers { let mut row = Vec.new(); let mut s = 0usize; while s <= MAX_STAGES { row.push(None); s += 1 }; best.push(row); i += 1 }
+    best[0][0] = Some((0.0, Vec.new()))
+    i = 0
+    while i < layers {
+        let mut s = 0usize
+        while s < MAX_STAGES {
+            let cur = best[i][s].clone()
+            match cur {
+                Some((c, path)) => {
+                    let prev_h = match path.last() { Some(hp) => Some(hp.node), None => None }
+                    let prev = prev_h.as_ref()
+                    for h in holders.iter() {
+                        if h.start <= i && i < h.end {
+                            let j = if h.end > layers { layers } else { h.end }
+                            let nc = c + node_cost(prev, h)
+                            let better = match &best[j][s + 1] { Some(x) => nc < x.0, None => true }
+                            if better {
+                                let mut np = path.clone()
+                                np.push(Hop { node: *h, start: i, end: j, backup: None })
+                                best[j][s + 1] = Some((nc, np))
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            s += 1
+        }
+        i += 1
+    }
+    let mut out: Option[(f64, Vec[Hop])] = None
+    let mut s = 1usize
+    while s <= MAX_STAGES {
+        match &best[layers][s] { Some(x) => { let better = match &out { Some(o) => x.0 < o.0, None => true }; if better { out = Some(x.clone()) } }, None => {} }
+        s += 1
+    }
+    let mut path = out?.1
+    // 予備：同じ区間を計算できる次点のノード
+    let mut k = 0usize
+    while k < path.len() {
+        let prev = if k == 0 { None } else { Some(path[k - 1].node) }
+        let mut bb: Option[(f64, Holder)] = None
+        for h in holders.iter() {
+            if h.id == path[k].node.id || h.start > path[k].start || h.end < path[k].end { continue }
+            let c = node_cost(prev.as_ref(), h)
+            let better = match &bb { Some(x) => c < x.0, None => true }
+            if better { bb = Some((c, *h)) }
+        }
+        path[k].backup = match bb { Some(x) => Some(x.1), None => None }
+        k += 1
+    }
+    Some(path)
+}
+
+// ---------------- 通信（推論チャネルのメッセージ） ----------------
+
+pub const T_OPEN: u64 = 1
+pub const T_FORWARD: u64 = 2
+pub const T_RESULT: u64 = 3
+pub const T_RECOMPUTE: u64 = 4
+pub const T_VERIFY: u64 = 5
+pub const T_CLOSE: u64 = 6
+pub const T_ERROR: u64 = 7
+
+/// 計算値の転送：セッション ID、手番号、層の区間、bf16 の配列（詳細設計書 5.6）
+pub fn msg(t: u64, session: u64, step: u64, start: usize, end: usize, model: &Hash, data: &Vec[Vec[f32]]) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, t)
+    m.u(1, session)
+    m.u(2, step)
+    m.u(3, start as u64)
+    m.u(4, end as u64)
+    m.b(5, model)
+    let mut a = Vec.new()
+    for x in data.iter() { a.push(p2p_core.cbor.bytes(engine.encode_activations(x).as_slice())) }
+    m.put(6, Cbor.Array(a))
+    m.encode()
+}
+
+pub struct Decoded {
+    pub t: u64
+    pub session: u64
+    pub step: u64
+    pub start: usize
+    pub end: usize
+    pub model: Hash
+    pub data: Vec[Vec[f32]]
+}
+
+pub fn decode(b: &[]u8) -> Result[Decoded, Error] {
+    let c = match Cbor.decode(b) { Ok(c) => c, Err(_) => return Err(ai("bad-infer-message")) }
+    let mut data = Vec.new()
+    match c.array(6) { Some(a) => { for x in a.iter() { match x.as_bytes() { Some(bb) => data.push(engine.decode_activations(bb.as_slice())?), None => return Err(ai("bad-activations")) } } }, None => {} }
+    Ok(Decoded { t: c.uint(0).unwrap_or(0), session: c.uint(1).unwrap_or(0), step: c.uint(2).unwrap_or(0), start: c.uint(3).unwrap_or(0) as usize,
+        end: c.uint(4).unwrap_or(0) as usize, model: c.key32(5).unwrap_or([0u8; 32]), data: data })
+}
+
+/// 同期的な呼出し（node では endpoint の poll を回して応答を待つ。試験では仮想のノードを直接呼ぶ）
+pub trait Link {
+    fn call(&mut self, to: &NodeId, req: &Vec[u8], timeout_ms: u64) -> Option[Vec[u8]]
+}
+
+// ---------------- 計算を引き受ける側 ----------------
+
+/// 他ノード向けの計算（利用者のデータに触れない専用の領域で動かす。セッション終了時に KV キャッシュを消す）
+pub struct StageServer {
+    pub model: Hash
+    pub stage: Stage
+    sessions: Vec[(NodeId, u64, Session)]
+    pub max_sessions: usize
+    /// 試験用：わざと計算結果を変える不正なノード
+    pub tamper: bool
+    pub served_tokens: u64
+}
+
+impl StageServer {
+    pub fn new(model: Hash, stage: Stage, max_sessions: usize) -> StageServer { StageServer { model: model, stage: stage, sessions: Vec.new(), max_sessions: max_sessions, tamper: false, served_tokens: 0 } }
+    pub fn load(&self) -> f64 { (self.sessions.len() as f64) / (self.max_sessions as f64) }
+
+    fn find(&self, from: &NodeId, sid: u64) -> Option[usize] {
+        let mut i = 0usize
+        while i < self.sessions.len() { if self.sessions[i].0 == *from && self.sessions[i].1 == sid { return Some(i) }; i += 1 }
+        None
+    }
+
+    fn run(&mut self, idx: usize, start: usize, end: usize, x: &Vec[f32]) -> Result[Vec[f32], Error] {
+        if start != self.stage.start || end != self.stage.end {
+            // 持っている区間の一部だけを計算する場合は、その層だけの一時的なステージを使う（区間の一致を要求して単純にする）
+            return Err(ai("range-mismatch"))
+        }
+        let mut y = self.stage.forward(&mut self.sessions[idx].2, x)?
+        self.served_tokens += 1
+        if self.tamper && !y.is_empty() { y[0] = y[0] + 1.0f32 }
+        Ok(y)
+    }
+
+    /// 要求を処理して応答を返す
+    pub fn handle(&mut self, from: &NodeId, req: &[]u8) -> Vec[u8] {
+        let d = match decode(req) { Ok(d) => d, Err(_) => return msg(T_ERROR, 0, 0, 0, 0, &self.model, &Vec.new()) }
+        if d.model != self.model { return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
+        if d.t == T_OPEN {
+            if self.sessions.len() >= self.max_sessions { return msg(T_ERROR, d.session, 0, 0, 0, &self.model, &Vec.new()) }
+            let s = self.stage.open_session(4096)
+            self.sessions.push((*from, d.session, s))
+            return msg(T_RESULT, d.session, 0, d.start, d.end, &self.model, &Vec.new())
+        }
+        if d.t == T_CLOSE {
+            match self.find(from, d.session) { Some(i) => { let _ = self.sessions.remove(i) }, None => {} }
+            return msg(T_RESULT, d.session, 0, 0, 0, &self.model, &Vec.new())
+        }
+        if d.t == T_FORWARD || d.t == T_RECOMPUTE {
+            let idx = match self.find(from, d.session) { Some(i) => i, None => {
+                self.sessions.push((*from, d.session, self.stage.open_session(4096)))
+                self.sessions.len() - 1
+            } }
+            if d.t == T_RECOMPUTE {
+                // 履歴を作り直してから最後の入力の結果を返す
+                self.sessions[idx].2 = self.stage.open_session(4096)
+            }
+            let mut out = Vec.new()
+            for x in d.data.iter() {
+                match self.run(idx, d.start, d.end, x) { Ok(y) => out = y, Err(_) => return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
+            }
+            return msg(T_RESULT, d.session, d.step, d.start, d.end, &self.model, &Vec.from_slice(&[out]))
+        }
+        if d.t == T_VERIFY {
+            // 検証用：一時的なセッションで履歴を計算し、最後の出力を返して捨てる
+            let mut s = self.stage.open_session(4096)
+            let mut out = Vec.new()
+            for x in d.data.iter() {
+                match self.stage.forward(&mut s, x) { Ok(y) => out = y, Err(_) => return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
+            }
+            if self.tamper && !out.is_empty() { out[0] = out[0] + 1.0f32 }
+            return msg(T_RESULT, d.session, d.step, d.start, d.end, &self.model, &Vec.from_slice(&[out]))
+        }
+        msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new())
+    }
+}
+
+// ---------------- 要求元のセッション ----------------
+
+/// 推論セッションの状態（詳細設計書 5.5 の 7 状態）
+@derive(Clone, Copy, Debug, Eq)
+pub enum State {
+    Queued
+    Routing
+    Prefill
+    Generating
+    Switching
+    Local
+    Done
+}
+
+/// 不正の根拠（入力と各ノードの出力のハッシュ）。集計委員とピア情報ストアへ送る
+@derive(Clone, Debug)
+pub struct Fraud {
+    pub node: NodeId
+    pub evidence: Hash
+}
+
+pub struct Requester {
+    pub model: Hash
+    pub cfg: Config
+    pub ends: Ends
+    pub session: u64
+    pub state: State
+    pub route: Vec[Hop]
+    /// ステージごとの入力の履歴（切替・検証で再計算に使う）
+    history: Vec[Vec[Vec[f32]]]
+    /// ステージごとの応答時間の移動平均（ms）
+    avg_ms: Vec[f64]
+    pub excluded: Vec[NodeId]
+    pub frauds: Vec[Fraud]
+    pub verify_pct: u64
+    pub switches: u32
+    pub verifications: u32
+    pub step: u64
+    pub timeout_ms: u64
+    /// (ノード, 計算したトークン数) — 受領証を作るのに使う
+    pub served: Vec[(NodeId, u64)]
+    /// 不一致のときに 3 台目として使える候補（同じ区間を持つノード）
+    pub third_candidates: Vec[NodeId]
+}
+
+impl Requester {
+    pub fn new(model: Hash, cfg: Config, ends: Ends) -> Requester {
+        Requester { model: model, cfg: cfg, ends: ends, session: crypto.random_u64(), state: State.Queued, route: Vec.new(), history: Vec.new(), avg_ms: Vec.new(),
+            excluded: Vec.new(), frauds: Vec.new(), verify_pct: 5, switches: 0, verifications: 0, step: 0, timeout_ms: 3000, served: Vec.new(), third_candidates: Vec.new() }
+    }
+
+    /// 経路を組む（除外したノードを除いて）。組めなければ Local
+    pub fn route_with(&mut self, holders: &Vec[Holder]) -> bool {
+        self.state = State.Routing
+        let mut hs = Vec.new()
+        for h in holders.iter() { if !self.excluded.contains(&h.id) { hs.push(*h) } }
+        match plan_route(&hs, self.cfg.layers) {
+            Some(r) => {
+                self.history = Vec.new()
+                self.avg_ms = Vec.new()
+                for _x in r.iter() { self.history.push(Vec.new()); self.avg_ms.push(0.0) }
+                self.route = r
+                self.state = State.Prefill
+                true
+            }
+            None => { self.state = State.Local; false }
+        }
+    }
+
+    fn credit(&mut self, node: &NodeId) {
+        let mut i = 0usize
+        while i < self.served.len() { if self.served[i].0 == *node { self.served[i].1 += 1; return }; i += 1 }
+        self.served.push((*node, 1))
+    }
+
+    fn call_stage[L: Link](&mut self, link: &mut L, k: usize, node: &NodeId, t: u64, data: &Vec[Vec[f32]]) -> Option[Vec[f32]] {
+        let h = self.route[k]
+        let req = msg(t, self.session, self.step, h.start, h.end, &self.model, data)
+        let started = std.time.Instant.now()
+        let resp = link.call(node, &req, self.timeout_ms)?
+        let ms = started.elapsed_ms() as f64
+        let d = decode(resp.as_slice()).ok()?
+        if d.t != T_RESULT || d.data.len() != 1 { return None }
+        // 応答が移動平均の 3 倍を超えて遅れたら遅延として扱う（最初の数手は様子を見る）
+        let avg = self.avg_ms[k]
+        if avg > 0.0 && ms > SLOW_FACTOR * avg + 20.0 { return None }
+        self.avg_ms[k] = if avg == 0.0 { ms } else { 0.8 * avg + 0.2 * ms }
+        Some(d.data[0].clone())
+    }
+
+    /// 1 トークン分の計算値を経路に通す。失敗すれば切替・経路の組み直しを行う
+    pub fn forward_token[L: Link](&mut self, link: &mut L, x: &Vec[f32], holders: &Vec[Holder]) -> Result[Vec[f32], Error] {
+        if self.state == State.Local || self.route.is_empty() { return Err(ai("no-route")) }
+        let mut h = x.clone()
+        let mut k = 0usize
+        while k < self.route.len() {
+            self.history[k].push(h.clone())
+            let primary = self.route[k].node.id
+            let out = self.call_stage(link, k, &primary, T_FORWARD, &Vec.from_slice(&[h.clone()]))
+            let y = match out {
+                Some(y) => { self.credit(&primary); y }
+                None => {
+                    // 切替：予備ノードがそれまでの入力を再計算してから続ける
+                    self.state = State.Switching
+                    self.switches += 1
+                    self.excluded.push(primary)
+                    let hist = self.history[k].clone()
+                    let backup = match self.route[k].backup { Some(b) => Some(b.id), None => None }
+                    let r = match backup {
+                        Some(b) => {
+                            let y = self.call_stage(link, k, &b, T_RECOMPUTE, &hist)
+                            match y { Some(v) => { self.route[k].node = self.route[k].backup.unwrap(); self.route[k].backup = None; self.credit(&b); Some(v) }, None => { self.excluded.push(b); None } }
+                        }
+                        None => None,
+                    }
+                    match r {
+                        Some(v) => v,
+                        None => {
+                            // 経路を組み直し、最初のステージから履歴を再計算する
+                            let inputs = self.history[0].clone()
+                            if !self.route_with(holders) { return Err(ai("fallback-local")) }
+                            return self.replay(link, &inputs, holders)
+                        }
+                    }
+                }
+            }
+            // 検証：秘密裏に選んだ手で予備ノードにも計算させる
+            if self.route[k].backup.is_some() && crypto.random_below(100) < self.verify_pct {
+                self.verify(link, k, &y)
+            }
+            h = y
+            k += 1
+        }
+        self.state = State.Generating
+        self.step += 1
+        Ok(h)
+    }
+
+    /// 組み直した経路で、それまでの入力をすべて流し直す（最後の出力を返す）
+    fn replay[L: Link](&mut self, link: &mut L, inputs: &Vec[Vec[f32]], holders: &Vec[Holder]) -> Result[Vec[f32], Error] {
+        let mut last = Vec.new()
+        for x in inputs.iter() { last = self.forward_token(link, x, holders)? }
+        Ok(last)
+    }
+
+    fn verify[L: Link](&mut self, link: &mut L, k: usize, primary_out: &Vec[f32]) {
+        self.verifications += 1
+        let b = self.route[k].backup.unwrap().id
+        let hist = self.history[k].clone()
+        let check = match self.call_stage_verify(link, k, &b, &hist) { Some(v) => v, None => return }
+        if engine.outputs_match(primary_out, &check, 0.999, 0.01) { return }
+        // 不一致：3 台目で多数決
+        let p = self.route[k].node.id
+        let mut third: Option[NodeId] = None
+        // 経路の他の候補は呼出し側が持っていないため、予備の予備として除外済み以外の誰かを使う
+        for t in self.third_candidates.iter() { if *t != p && *t != b { third = Some(*t) } }
+        let t = match third { Some(t) => t, None => return }
+        let tv = match self.call_stage_verify(link, k, &t, &hist) { Some(v) => v, None => return }
+        let primary_ok = engine.outputs_match(primary_out, &tv, 0.999, 0.01)
+        let backup_ok = engine.outputs_match(&check, &tv, 0.999, 0.01)
+        let mut ev = Vec.new()
+        for x in hist.iter() { ev.extend_from_slice(engine.encode_activations(x).as_slice()) }
+        let evidence = crypto.sha256(ev.as_slice())
+        if !primary_ok && backup_ok {
+            self.frauds.push(Fraud { node: p, evidence: evidence })
+            self.excluded.push(p)
+            self.route[k].node = self.route[k].backup.unwrap()
+            self.route[k].backup = None
+        } else if primary_ok && !backup_ok {
+            self.frauds.push(Fraud { node: b, evidence: evidence })
+            self.excluded.push(b)
+            self.route[k].backup = None
+        }
+    }
+
+    fn call_stage_verify[L: Link](&mut self, link: &mut L, k: usize, node: &NodeId, hist: &Vec[Vec[f32]]) -> Option[Vec[f32]] {
+        let h = self.route[k]
+        let req = msg(T_VERIFY, self.session, self.step, h.start, h.end, &self.model, hist)
+        let resp = link.call(node, &req, self.timeout_ms)?
+        let d = decode(resp.as_slice()).ok()?
+        if d.t != T_RESULT || d.data.len() != 1 { return None }
+        Some(d.data[0].clone())
+    }
+
+    /// 文字列（トークン列）から続きを貪欲に生成する
+    pub fn generate[L: Link](&mut self, link: &mut L, prompt: &Vec[usize], max_new: usize, holders: &Vec[Holder]) -> Result[Vec[usize], Error] {
+        let mut last = Vec.new()
+        for t in prompt.iter() { last = self.forward_token(link, &self.ends.embed_token(*t), holders)? }
+        let mut out = Vec.new()
+        while out.len() < max_new {
+            let logits = self.ends.logits(last.as_slice())
+            let tok = engine.argmax(&logits)
+            out.push(tok)
+            last = self.forward_token(link, &self.ends.embed_token(tok), holders)?
+        }
+        self.state = State.Done
+        Ok(out)
+    }
+
+    pub fn close[L: Link](&mut self, link: &mut L) {
+        let mut k = 0usize
+        while k < self.route.len() {
+            let id = self.route[k].node.id
+            let _ = link.call(&id, &msg(T_CLOSE, self.session, 0, 0, 0, &self.model, &Vec.new()), 500)
+            k += 1
+        }
+        self.state = State.Done
+    }
+}
+
+// ---------------- 試験（仮想ノードの網） ----------------
+
+struct SimNet {
+    ids: Vec[NodeId]
+    servers: Vec[StageServer]
+    down: Vec[NodeId]
+    me: NodeId
+}
+
+impl Link for SimNet {
+    fn call(&mut self, to: &NodeId, req: &Vec[u8], timeout_ms: u64) -> Option[Vec[u8]] {
+        let _ = timeout_ms
+        if self.down.contains(to) { return None }
+        let mut i = 0usize
+        while i < self.ids.len() {
+            if self.ids[i] == *to { let me = self.me; return Some(self.servers[i].handle(&me, req.as_slice())) }
+            i += 1
+        }
+        None
+    }
+}
+
+fn sim(cfg: Config, layers: &Vec[engine.Layer]) -> (SimNet, Vec[Holder]) {
+    let model = crypto.sha256(b"tiny")
+    // 区間 [0,2) を 3 台、[2,4) を 3 台が持つ
+    let mut ids = Vec.new()
+    let mut servers = Vec.new()
+    let mut holders = Vec.new()
+    let mut i = 0usize
+    while i < 6 {
+        let id = crypto.sha256(format("stage{}", i).as_bytes())
+        let (s, e) = if i < 3 { (0usize, 2usize) } else { (2usize, 4usize) }
+        servers.push(StageServer.new(model, Stage.new(cfg, s, Vec.from_slice(&layers[s..e])), 8))
+        holders.push(Holder { id: id, start: s, end: e, rtt_ms: 10.0 + (i as f64) * 5.0, load: 0.0, score: 0.5 })
+        ids.push(id)
+        i += 1
+    }
+    (SimNet { ids: ids, servers: servers, down: Vec.new(), me: crypto.sha256(b"me") }, holders)
+}
+
+@test
+fn route_planning_prefers_low_latency_and_assigns_backups() {
+    let a = crypto.sha256(b"a")
+    let b = crypto.sha256(b"b")
+    let c = crypto.sha256(b"c")
+    let hs = Vec.from_slice(&[
+        Holder { id: a, start: 0, end: 4, rtt_ms: 200.0, load: 0.0, score: 0.5 },
+        Holder { id: b, start: 0, end: 2, rtt_ms: 10.0, load: 0.0, score: 0.5 },
+        Holder { id: c, start: 2, end: 4, rtt_ms: 10.0, load: 0.0, score: 0.5 },
+    ])
+    let r = plan_route(&hs, 4).unwrap()
+    // 遅いノード 1 台より、速いノード 2 台の方が安い
+    assert(r.len() == 2 && r[0].node.id == b && r[1].node.id == c)
+    // 予備：同じ区間を計算できる a
+    assert(r[0].backup.unwrap().id == a && r[1].backup.unwrap().id == a)
+    // 覆えなければ None
+    assert(plan_route(&Vec.from_slice(&[hs[1]]), 4).is_none())
+    // 負荷が高いと避ける（λ=50）
+    let mut busy = hs.clone()
+    busy[1].load = 1.0
+    busy[2].load = 1.0
+    busy[0].rtt_ms = 30.0
+    let r2 = plan_route(&busy, 4).unwrap()
+    assert(r2.len() == 1 && r2[0].node.id == a)
+}
+
+@test
+fn distributed_generation_matches_local_and_survives_failures() {
+    assert(crypto.init())
+    let cfg = Config.tiny()
+    let (ends, layers) = engine.random_model(&cfg, b"tiny-qwen-moe")
+    let prompt = Vec.from_slice(&[72usize, 101usize, 108usize])
+    // 基準：自ノードで全層を計算
+    let full = Stage.new(cfg, 0, layers.clone())
+    let mut fs = full.open_session(64)
+    let mut last = Vec.new()
+    for t in prompt.iter() { last = full.forward(&mut fs, &ends.embed_token(*t)).unwrap() }
+    let mut expect = Vec.new()
+    while expect.len() < 4 { let tok = engine.argmax(&ends.logits(last.as_slice())); expect.push(tok); last = full.forward(&mut fs, &ends.embed_token(tok)).unwrap() }
+    // 分散：同じ結果
+    let (mut net, holders) = sim(cfg, &layers)
+    let mut r = Requester.new(crypto.sha256(b"tiny"), cfg, ends.clone())
+    assert(r.route_with(&holders))
+    assert(r.route.len() == 2)
+    let out = r.generate(&mut net, &prompt, 4, &holders).unwrap()
+    assert(out == expect && r.state == State.Done)
+    // 途中で経路のノードが離脱しても、予備が再計算して同じ結果を出す
+    let (mut net2, holders2) = sim(cfg, &layers)
+    let mut r2 = Requester.new(crypto.sha256(b"tiny"), cfg, ends.clone())
+    assert(r2.route_with(&holders2))
+    let mut last2 = Vec.new()
+    for t in prompt.iter() { last2 = r2.forward_token(&mut net2, &ends.embed_token(*t), &holders2).unwrap() }
+    net2.down.push(r2.route[1].node.id)
+    let mut got = Vec.new()
+    while got.len() < 4 { let tok = engine.argmax(&ends.logits(last2.as_slice())); got.push(tok); last2 = r2.forward_token(&mut net2, &ends.embed_token(tok), &holders2).unwrap() }
+    assert(got == expect && r2.switches >= 1)
+    // 全ノードが落ちたらローカルへ
+    let (mut net3, holders3) = sim(cfg, &layers)
+    for id in net3.ids.clone().iter() { net3.down.push(*id) }
+    let mut r3 = Requester.new(crypto.sha256(b"tiny"), cfg, ends.clone())
+    assert(r3.route_with(&holders3))
+    assert(r3.forward_token(&mut net3, &ends.embed_token(1), &holders3).is_err())
+    assert(r3.state == State.Local)
+}
+
+@test
+fn verification_detects_tampering_node() {
+    assert(crypto.init())
+    let cfg = Config.tiny()
+    let (ends, layers) = engine.random_model(&cfg, b"tiny-qwen-moe")
+    let (mut net, holders) = sim(cfg, &layers)
+    let mut r = Requester.new(crypto.sha256(b"tiny"), cfg, ends.clone())
+    r.verify_pct = 100
+    assert(r.route_with(&holders))
+    // 経路の 2 番目のステージを不正なノードにする
+    let bad = r.route[1].node.id
+    let mut i = 0usize
+    while i < net.ids.len() { if net.ids[i] == bad { net.servers[i].tamper = true }; i += 1 }
+    r.third_candidates = net.ids.clone()
+    let _ = r.forward_token(&mut net, &ends.embed_token(5), &holders).unwrap()
+    assert(r.frauds.len() == 1 && r.frauds[0].node == bad)
+    assert(r.route[1].node.id != bad)
+}

@@ -1,0 +1,230 @@
+//! モデル管理（M08、詳細設計書 5.3・5.7、要件 LLM-01〜06・AI-04）。
+//!
+//! モデルは「モデルマニフェスト」と層ごとのチャンクで配布する。マニフェストの署名とライセンス（MIT または Apache-2.0）、
+//! 構造の系統（初期版は qwen-moe のみ）を確かめてから取得し、チャンクごとにハッシュを検証する。
+//! 利用者が持ち込んだモデル（配布用の署名がない）は「自分のノードでのみ使う」扱いとする。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord}
+use p2p_core.dht
+use tsumugi.common.err.{Error, Hash, ai, hex, write_atomic}
+use tsumugi.ai.engine.{Config, Layer, Ends}
+
+pub const MANIFEST_TAG: &str = "tsumugi/model-manifest/v1"
+pub const LAYER_HOLDER_TAG: &str = "tsumugi/layer-holder/v1"
+pub const FAMILY: &str = "qwen-moe"
+pub const MIN_HOLDERS: u64 = 3
+pub const SWITCH_HOLDERS: u64 = 6
+
+@derive(Clone, Debug)
+pub struct ModelManifest {
+    pub name: String
+    pub version: String
+    pub family: String
+    pub cfg: Config
+    /// "large"（分散推論）または "small"（ローカル）
+    pub purpose: String
+    pub license: String
+    pub quant: String
+    /// 埋め込み・出力側のチャンク
+    pub ends_chunk: Hash
+    /// 層ごとのチャンク
+    pub layer_chunks: Vec[Hash]
+}
+
+impl ModelManifest {
+    pub fn body(&self) -> Cbor {
+        let c = self.cfg
+        let mut m = MapB.new()
+        m.t(0, self.name.as_str())
+        m.t(1, self.version.as_str())
+        m.t(2, self.family.as_str())
+        let mut s = MapB.new()
+        s.u(0, c.vocab as u64); s.u(1, c.hidden as u64); s.u(2, c.layers as u64); s.u(3, c.heads as u64); s.u(4, c.kv_heads as u64)
+        s.u(5, c.head_dim as u64); s.u(6, c.experts as u64); s.u(7, c.top_k as u64); s.u(8, c.expert_ffn as u64); s.u(9, c.rope_theta_milli)
+        m.put(3, s.build())
+        m.t(4, self.purpose.as_str())
+        m.t(5, self.license.as_str())
+        m.t(6, self.quant.as_str())
+        m.b(7, &self.ends_chunk)
+        let mut a = Vec.new()
+        for h in self.layer_chunks.iter() { a.push(p2p_core.cbor.bytes(h)) }
+        m.put(8, Cbor.Array(a))
+        m.build()
+    }
+
+    pub fn from_body(c: &Cbor) -> Result[ModelManifest, Error] {
+        let s = match c.get(3) { Some(x) => x, None => return Err(ai("manifest-no-structure")) }
+        let cfg = Config { vocab: s.uint(0).unwrap_or(0) as usize, hidden: s.uint(1).unwrap_or(0) as usize, layers: s.uint(2).unwrap_or(0) as usize,
+            heads: s.uint(3).unwrap_or(0) as usize, kv_heads: s.uint(4).unwrap_or(0) as usize, head_dim: s.uint(5).unwrap_or(0) as usize,
+            experts: s.uint(6).unwrap_or(0) as usize, top_k: s.uint(7).unwrap_or(0) as usize, expert_ffn: s.uint(8).unwrap_or(0) as usize, rope_theta_milli: s.uint(9).unwrap_or(0) }
+        let mut chunks = Vec.new()
+        match c.array(8) { Some(a) => { for x in a.iter() { match x.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(h) => chunks.push(h), None => return Err(ai("bad-chunk-id")) }, None => return Err(ai("bad-chunk-id")) } } }, None => {} }
+        Ok(ModelManifest { name: c.text(0).unwrap_or(String.new()), version: c.text(1).unwrap_or(String.new()), family: c.text(2).unwrap_or(String.new()), cfg: cfg,
+            purpose: c.text(4).unwrap_or(String.new()), license: c.text(5).unwrap_or(String.new()), quant: c.text(6).unwrap_or(String.new()),
+            ends_chunk: c.key32(7).unwrap_or([0u8; 32]), layer_chunks: chunks })
+    }
+
+    /// ModelId（署名を除いたマニフェストのハッシュ）
+    pub fn model_id(&self) -> Hash { crypto.sha256(self.body().encode().as_slice()) }
+
+    /// 受け入れの検査（LLM-01・LLM-05）
+    pub fn check(&self) -> Result[(), Error] {
+        if self.family.as_str() != FAMILY { return Err(ai("unsupported-family")) }
+        if self.license.as_str() != "MIT" && self.license.as_str() != "Apache-2.0" { return Err(ai("license-not-allowed")) }
+        let c = self.cfg
+        if c.layers == 0 || c.layers != self.layer_chunks.len() || c.heads == 0 || c.kv_heads == 0 || c.heads % c.kv_heads != 0 || c.top_k == 0 || c.top_k > c.experts || c.hidden % 32 != 0 {
+            return Err(ai("bad-structure"))
+        }
+        if self.quant.as_str() != "q4g32" { return Err(ai("unsupported-quant")) }
+        Ok(())
+    }
+}
+
+/// 署名付きのマニフェストを検証する。trusted は配布用の署名鍵（M15 の証明書で確かめた公開鍵）
+pub fn verify_manifest(r: &SignedRecord, trusted: &Vec[Hash]) -> Result[(ModelManifest, bool), Error] {
+    if r.verify(MANIFEST_TAG).is_err() { return Err(tsumugi.common.err.sig("model-manifest-signature")) }
+    let m = ModelManifest.from_body(&r.body)?
+    m.check()?
+    // 配布用の鍵でなければ「自分のノードでのみ使う」
+    let distributable = trusted.contains(&r.pubkey)
+    Ok((m, distributable))
+}
+
+/// モデルのチャンク置き場（モデル領域：担当する層だけを置く）
+pub struct ChunkStore {
+    pub dir: String
+}
+
+impl ChunkStore {
+    pub fn new(dir: &str) -> ChunkStore { let _ = std.fs.create_dir_all(dir); ChunkStore { dir: String.from(dir) } }
+    pub fn path(&self, h: &Hash) -> String { format("{}/{}", self.dir, hex(h)) }
+    pub fn has(&self, h: &Hash) -> bool { std.fs.exists(self.path(h).as_str()) }
+    /// ハッシュを検証して保存する。不一致なら捨てる
+    pub fn put(&self, h: &Hash, data: &[]u8) -> Result[(), Error] {
+        if crypto.sha256(data) != *h { return Err(tsumugi.common.err.sig("chunk-hash-mismatch")) }
+        write_atomic(self.path(h).as_str(), data)
+    }
+    pub fn get(&self, h: &Hash) -> Result[Vec[u8], Error] {
+        let b = match std.fs.read(self.path(h).as_str()) { Ok(b) => b, Err(_) => return Err(ai("chunk-missing")) }
+        if crypto.sha256(b.as_slice()) != *h { return Err(tsumugi.common.err.sig("chunk-tampered")) }
+        Ok(b)
+    }
+    pub fn remove(&self, h: &Hash) { let _ = std.fs.remove_file(self.path(h).as_str()) }
+}
+
+/// 試験用のモデルを作り、チャンクを保存して署名付きマニフェストを返す
+pub fn build_test_model(cfg: &Config, seed: &[]u8, name: &str, license: &str, store: &ChunkStore, signer: &Identity) -> Result[(ModelManifest, SignedRecord), Error] {
+    let (ends, layers) = tsumugi.ai.engine.random_model(cfg, seed)
+    let eb = ends.encode()
+    let eh = crypto.sha256(eb.as_slice())
+    store.put(&eh, eb.as_slice())?
+    let mut chunks = Vec.new()
+    for l in layers.iter() {
+        let b = l.encode()
+        let h = crypto.sha256(b.as_slice())
+        store.put(&h, b.as_slice())?
+        chunks.push(h)
+    }
+    let m = ModelManifest { name: String.from(name), version: String.from("1.0.0"), family: String.from(FAMILY), cfg: *cfg, purpose: String.from("large"),
+        license: String.from(license), quant: String.from("q4g32"), ends_chunk: eh, layer_chunks: chunks }
+    let r = signer.sign_record(MANIFEST_TAG, m.body())
+    Ok((m, r))
+}
+
+pub fn load_layers(m: &ModelManifest, store: &ChunkStore, start: usize, end: usize) -> Result[Vec[Layer], Error] {
+    let mut v = Vec.new()
+    let mut i = start
+    while i < end { v.push(Layer.decode(store.get(&m.layer_chunks[i])?.as_slice())?); i += 1 }
+    Ok(v)
+}
+pub fn load_ends(m: &ModelManifest, store: &ChunkStore) -> Result[Ends, Error] { Ends.decode(store.get(&m.ends_chunk)?.as_slice()) }
+
+// ---------------- 層の保持の割り当て（詳細設計書 5.3） ----------------
+
+/// 「層の担当者」記録の DHT キー：SHA-256(ModelId ‖ 層番号)
+pub fn layer_key(model: &Hash, layer: u64) -> Hash { crypto.sha256_parts(&[model.as_slice(), &tsumugi.common.err.u64_be(layer)]) }
+
+/// 層の担当者の記録（モデル、区間、同時セッション数の上限）。区間の各層のキーに登録する
+pub fn holder_record(me: &Identity, model: &Hash, layer: u64, start: u64, end: u64, max_sessions: u64, addr: &str) -> SignedRecord {
+    let mut m = MapB.new()
+    dht.bind_key(&mut m, &layer_key(model, layer))
+    m.b(0, model)
+    m.u(1, start)
+    m.u(2, end)
+    m.u(3, max_sessions)
+    m.t(4, addr)
+    m.u(5, std.time.unix_ms())
+    me.sign_record(LAYER_HOLDER_TAG, m.build())
+}
+
+/// 自分が保持する連続した区間を決める。holders[i] は層 i の保持ノード数、fit は自分のメモリに収まる層数。
+/// 保持ノード数の合計が最も少ない区間を選び、同点なら NodeId から決まる位置を選ぶ（全ノードが同じ結果になる）
+pub fn choose_range(holders: &Vec[u64], fit: usize, me: &NodeId) -> (usize, usize) {
+    let n = holders.len()
+    let w = if fit > n { n } else { fit }
+    if w == 0 { return (0, 0) }
+    let mut best = Vec.new()
+    let mut best_sum = 18446744073709551615u64
+    let mut s = 0usize
+    while s + w <= n {
+        let mut sum = 0u64
+        let mut i = s
+        while i < s + w { sum += holders[i]; i += 1 }
+        if sum < best_sum { best_sum = sum; best = Vec.new() }
+        if sum == best_sum { best.push(s) }
+        s += 1
+    }
+    let pick = (me[0] as usize) % best.len()
+    (best[pick], best[pick] + w)
+}
+
+/// 入れ替えるべきか：今の区間の保持ノード数がすべて 6 以上で、他に 3 未満の層がある場合だけ
+pub fn should_switch(holders: &Vec[u64], cur: (usize, usize)) -> bool {
+    let mut i = cur.0
+    while i < cur.1 { if holders[i] < SWITCH_HOLDERS { return false }; i += 1 }
+    for h in holders.iter() { if *h < MIN_HOLDERS { return true } }
+    false
+}
+
+@test
+fn manifest_license_family_and_chunks() {
+    assert(crypto.init())
+    let dir = format("/tmp/tsumugi-model-{}", crypto.random_u64())
+    let store = ChunkStore.new(dir.as_str())
+    let signer = Identity.generate()
+    let cfg = Config.tiny()
+    let (m, rec) = build_test_model(&cfg, b"seed", "tiny-qwen", "Apache-2.0", &store, &signer).unwrap()
+    let trusted = Vec.from_slice(&[signer.public()])
+    let (m2, dist) = verify_manifest(&rec, &trusted).unwrap()
+    assert(dist && m2.model_id() == m.model_id() && m2.cfg == cfg)
+    // 配布用でない鍵の署名なら自ノードのみ
+    let (_, dist2) = verify_manifest(&rec, &Vec.new()).unwrap()
+    assert(!dist2)
+    // 収益条件付きなどのライセンスは受け入れない
+    let (_, bad) = build_test_model(&cfg, b"seed", "x", "Custom-Community", &store, &signer).unwrap()
+    assert(verify_manifest(&bad, &trusted).unwrap_err().code.as_str() == "license-not-allowed")
+    // 層の読み込みと、改ざんの検出
+    let ls = load_layers(&m, &store, 1, 3).unwrap()
+    assert(ls.len() == 2)
+    let p = store.path(&m.layer_chunks[0])
+    let _ = std.fs.write_bytes(p.as_str(), b"TSMLxxxx")
+    assert(load_layers(&m, &store, 0, 1).is_err())
+    assert(store.put(&m.layer_chunks[0], b"wrong").is_err())
+    let _ = std.fs.remove_dir_all(dir.as_str())
+}
+
+@test
+fn layer_assignment_fills_gaps() {
+    let me = [5u8; 32]
+    // 層 4〜6 の保持が少ない
+    let h = Vec.from_slice(&[6u64, 6u64, 6u64, 6u64, 0u64, 1u64, 0u64, 7u64])
+    assert(choose_range(&h, 3, &me) == (4, 7))
+    assert(should_switch(&h, (0, 3)))
+    assert(!should_switch(&h, (3, 6)))
+    // 全層が十分なら入れ替えない
+    assert(!should_switch(&Vec.repeat_value(6u64, 8), (0, 3)))
+    // メモリに全層が収まる
+    assert(choose_range(&h, 20, &me) == (0, 8))
+}
