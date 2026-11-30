@@ -1,0 +1,10 @@
+//! 専用領域：アプリ専用の保存領域（全アプリに既定で付与）。アプリ実行環境が TSUMUGI_DATA で場所を渡す
+
+pub fn dir() -> String {
+    let d = match std.env.var("TSUMUGI_DATA") { Some(d) => d, None => String.from("./data") }
+    let _ = std.fs.create_dir_all(d.as_str())
+    d
+}
+pub fn path(name: &str) -> String { format("{}/{}", dir(), name) }
+pub fn read(name: &str) -> Option[String] { std.fs.read_to_string(path(name).as_str()).ok() }
+pub fn write(name: &str, data: &str) -> bool { std.fs.write(path(name).as_str(), data).is_ok() }

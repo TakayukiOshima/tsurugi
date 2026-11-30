@@ -1,0 +1,254 @@
+//! アプリ実行環境（M10、基本設計書 5.6、詳細設計書 6.3・6.7）。
+//!
+//! 各アプリは独立したサンドボックスのプロセスで動き、他アプリとはここを経由した操作 API でしかやり取りできない。
+//! Linux 版の試作では、Kura のケーパビリティの代わりに次で隔離する：環境変数を空にして必要なものだけ渡す、作業ディレクトリを
+//! アプリ専用領域にする、外部通信の権限がなければネットワーク名前空間を分ける（unshare が使える場合）、時間の上限。
+//! 承認済みの権限に対応するものだけを渡す（利用者ファイルの場所、通知口など）。
+
+use p2p_core.cbor.Cbor
+use tsumugi.common.err.{Error, io}
+use tsumugi.common.err.perm as deny
+use tsumugi.core.perm.{Manifest, Value}
+use tsumugi.core.perm
+
+pub const OP_TIMEOUT_MS: u64 = 10000
+pub const CRASH_WINDOW_MS: u64 = 600000
+pub const CRASH_LIMIT: usize = 3
+pub const RECENT_UPDATE_MS: u64 = 86400000
+
+@derive(Clone, Debug)
+pub struct Installed {
+    /// パッケージ名（アプリの呼び名）
+    pub name: String
+    pub repo_dir: String
+    pub exe: String
+    pub manifest: Manifest
+    pub data_dir: String
+    /// 承認済みの高危険度の権限（初回使用時の承認を含む）
+    pub granted: Vec[String]
+    /// 利用者が選んだフォルダ（user_files 権限）
+    pub user_dir: String
+    pub updated_ms: u64
+    pub stopped: bool
+}
+
+pub fn to_cbor(v: &Value) -> Cbor {
+    match v {
+        Value.Null => Cbor.Null,
+        Value.Bool(b) => Cbor.Bool(*b),
+        Value.Int(i) => if *i >= 0 { Cbor.Uint(*i as u64) } else { Cbor.Nint((-1 - *i) as u64) },
+        Value.Float(f) => Cbor.Text(format("{}", f)),
+        Value.Text(t) => Cbor.Text(t.clone()),
+        Value.List(l) => { let mut a = Vec.new(); for x in l.iter() { a.push(to_cbor(x)) }; Cbor.Array(a) }
+    }
+}
+
+pub fn from_cbor(c: &Cbor) -> Value {
+    match c {
+        Cbor.Null => Value.Null,
+        Cbor.Bool(b) => Value.Bool(*b),
+        Cbor.Uint(u) => Value.Int(*u as i64),
+        Cbor.Nint(n) => Value.Int(-1 - (*n as i64)),
+        Cbor.Text(t) => Value.Text(t.clone()),
+        Cbor.Bytes(b) => { let mut l = Vec.new(); for x in b.iter() { l.push(Value.Int(*x as i64)) }; Value.List(l) }
+        Cbor.Array(a) => { let mut l = Vec.new(); for x in a.iter() { l.push(from_cbor(x)) }; Value.List(l) }
+        Cbor.Map(_) => Value.Text(String.from("(map)")),
+    }
+}
+
+pub struct Runtime {
+    pub apps: Vec[Installed]
+    crashes: Vec[(String, u64)]
+    /// アプリからの通知（UI シェルが表示する）
+    pub notices: Vec[(String, String)]
+    pub use_netns: bool
+}
+
+impl Runtime {
+    pub fn new() -> Runtime {
+        // ネットワーク名前空間が使えるか（使えない環境では時間と環境の制限だけになる）
+        let mut c = std.process.Command.new("unshare")
+        c.args(&["-rn", "true"])
+        c.timeout_ms(2000)
+        let ok = match c.output() { Ok(o) => o.success(), Err(_) => false }
+        Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok }
+    }
+
+    pub fn get(&self, name: &str) -> Option[&Installed] {
+        for a in self.apps.iter() { if a.name.as_str() == name { return Some(a) } }
+        None
+    }
+    pub fn get_mut(&mut self, name: &str) -> Option[&mut Installed] {
+        for a in self.apps.iter_mut() { if a.name.as_str() == name { return Some(a) } }
+        None
+    }
+    pub fn install(&mut self, app: Installed) {
+        let mut i = 0usize
+        while i < self.apps.len() { if self.apps[i].name == app.name { let _ = self.apps.remove(i); break }; i += 1 }
+        self.apps.push(app)
+    }
+    pub fn registry(&self) -> perm.Registry {
+        let mut r = perm.Registry.new()
+        for a in self.apps.iter() { if !a.stopped { r.add(a.name.as_str(), a.manifest.clone()) } }
+        r
+    }
+
+    /// 操作を呼ぶ。呼出しごとに権限を再確認する（基本設計書 5.4 の 6）
+    pub fn call(&mut self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[Value, Error] {
+        let a = match self.get(app) { Some(a) => a.clone(), None => return Err(deny("no-such-app")) }
+        if a.stopped { return Err(deny("app-stopped")) }
+        if a.manifest.op(op).is_none() { return Err(deny("no-such-operation")) }
+        perm.verify_build(&a.manifest)?
+        for p in a.manifest.permissions.iter() {
+            if perm.is_high(p.kind.as_str()) && !a.granted.contains(&p.kind) { return Err(deny(format("not-granted:{}", p.kind).as_str())) }
+        }
+        let mut pairs = Vec.new()
+        for x in args.iter() { pairs.push((Cbor.Text(x.0.clone()), to_cbor(&x.1))) }
+        let argx = p2p_core.crypto.hex(Cbor.Map(pairs).encode().as_slice())
+        let _ = std.fs.create_dir_all(a.data_dir.as_str())
+        let use_ns = self.use_netns && !a.manifest.has_perm("net")
+        let mut c = if use_ns { let mut x = std.process.Command.new("unshare"); x.args(&["-rn", "--", a.exe.as_str()]); x } else { std.process.Command.new(a.exe.as_str()) }
+        c.current_dir(a.data_dir.as_str())
+        c.env("TSUMUGI_OP", op)
+        c.env("TSUMUGI_ARGS", argx.as_str())
+        c.env("TSUMUGI_DATA", a.data_dir.as_str())
+        if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
+        c.timeout_ms(OP_TIMEOUT_MS)
+        let out = match c.output() { Ok(o) => o, Err(_) => return Err(io("cannot-start-app")) }
+        let text = String.from_utf8_lossy(out.stdout.as_slice())
+        let mut result: Option[Result[Value, Error]] = None
+        for line in text.lines() {
+            if line.starts_with("TSUMUGI-RESULT ") {
+                let v = match p2p_core.crypto.unhex(line.slice(15, line.len())) { Some(b) => match Cbor.decode(b.as_slice()) { Ok(c) => from_cbor(&c), Err(_) => Value.Null }, None => Value.Null }
+                result = Some(Ok(v))
+            } else if line.starts_with("TSUMUGI-ERROR ") {
+                result = Some(Err(Error.new(tsumugi.common.err.Class.Perm, line.slice(14, line.len()))))
+            } else if line.starts_with("TSUMUGI-NOTIFY ") && a.manifest.has_perm("notify") {
+                self.notices.push((String.from(app), String.from(line.slice(15, line.len()))))
+            }
+        }
+        match result {
+            Some(r) => r,
+            None => {
+                // 異常終了：記録して再起動の判断に使う
+                self.crashes.push((String.from(app), std.time.unix_ms()))
+                Err(io(if out.timed_out { "app-timeout" } else { "app-crashed" }))
+            }
+        }
+    }
+
+    /// 直近 10 分の異常終了の回数
+    pub fn recent_crashes(&self, app: &str, now: u64) -> usize {
+        let mut n = 0usize
+        for c in self.crashes.iter() { if c.0.as_str() == app && c.1 + CRASH_WINDOW_MS > now { n += 1 } }
+        n
+    }
+
+    /// 10 分間に 3 回異常終了したら再起動を止め、24 時間以内に更新されたアプリなら切り戻しを提案する（EDIT-05）
+    pub fn crash_policy(&mut self, app: &str, now: u64) -> Option[String] {
+        if self.recent_crashes(app, now) < CRASH_LIMIT { return None }
+        let recent = match self.get_mut(app) { Some(a) => { a.stopped = true; a.updated_ms + RECENT_UPDATE_MS > now }, None => return None }
+        if recent { Some(format("{} が 10 分間に {} 回異常終了したため止めました。直前の版に戻しますか？（/rollback {}）", app, CRASH_LIMIT, app)) }
+        else { Some(format("{} が 10 分間に {} 回異常終了したため止めました", app, CRASH_LIMIT)) }
+    }
+}
+
+// ---------------- 操作 API の仲介コードの生成（GEN-05） ----------------
+
+fn arg_expr(ty: &str, name: &str) -> Option[String] {
+    let n = format("\"{}\"", name)
+    if ty.starts_with("Option[") {
+        let inner = arg_expr(ty.slice(7, ty.len() - 1), name)?
+        return Some(format("if tsumugi_sdk.app.has(&a, {}) {{ Some({}) }} else {{ None }}", n, inner))
+    }
+    if ty == "String" { return Some(format("tsumugi_sdk.app.text(&a, {})?", n)) }
+    if ty == "&str" { return Some(format("tsumugi_sdk.app.text(&a, {})?.as_str()", n)) }
+    if ty == "i64" { return Some(format("tsumugi_sdk.app.int(&a, {})?", n)) }
+    if ty == "i32" { return Some(format("tsumugi_sdk.app.int(&a, {})? as i32", n)) }
+    if ty == "u64" { return Some(format("tsumugi_sdk.app.uint(&a, {})?", n)) }
+    if ty == "u32" { return Some(format("tsumugi_sdk.app.uint(&a, {})? as u32", n)) }
+    if ty == "usize" { return Some(format("tsumugi_sdk.app.uint(&a, {})? as usize", n)) }
+    if ty == "bool" { return Some(format("tsumugi_sdk.app.boolean(&a, {})?", n)) }
+    if ty == "f64" { return Some(format("tsumugi_sdk.app.float(&a, {})?", n)) }
+    if ty == "Vec[u8]" { return Some(format("tsumugi_sdk.app.bytes(&a, {})?", n)) }
+    if ty == "Vec[String]" { return Some(format("tsumugi_sdk.app.texts(&a, {})?", n)) }
+    if ty == "Vec[i64]" { return Some(format("tsumugi_sdk.app.ints(&a, {})?", n)) }
+    None
+}
+
+fn ret_fn(ty: &str) -> String {
+    if ty.starts_with("Option[") { return format("|x: {}| match x {{ Some(v) => ({})(v), None => p2p_core.cbor.Cbor.Null }}", ty, ret_fn(ty.slice(7, ty.len() - 1))) }
+    let f = if ty == "String" { "ret_text" } else if ty == "i64" { "ret_int" } else if ty == "i32" { "ret_int_i32" } else if ty == "u64" { "ret_uint" }
+        else if ty == "u32" || ty == "usize" { "ret_uint_small" } else if ty == "bool" { "ret_bool" } else if ty == "f64" { "ret_float" } else if ty == "()" { "ret_unit" }
+        else if ty == "Vec[u8]" { "ret_bytes" } else if ty == "Vec[String]" { "ret_texts" } else if ty == "Vec[i64]" { "ret_ints" } else { "ret_unit" }
+    String.from(f)
+}
+
+fn conv(ty: &str, v: &str) -> String {
+    if ty == "u32" || ty == "usize" { return format("tsumugi_sdk.app.ret_uint({} as u64)", v) }
+    if ty == "i32" { return format("tsumugi_sdk.app.ret_int({} as i64)", v) }
+    if ty == "&str" { return format("tsumugi_sdk.app.ret_str({})", v) }
+    if ty.starts_with("Option[") {
+        let inner = ty.slice(7, ty.len() - 1)
+        return format("match {} {{ Some(x) => {}, None => p2p_core.cbor.Cbor.Null }}", v, conv(inner, "x"))
+    }
+    format("tsumugi_sdk.app.{}({})", ret_fn(ty), v)
+}
+
+/// マニフェストから、操作名で関数を呼び分ける仲介コード（src/tsumugi_ops.tsr）を作る
+pub fn gen_dispatch(m: &Manifest) -> Result[String, Error] {
+    let mut s = String.from("//! 自動生成：Tsumugi のアプリ実行環境が操作 API を呼ぶための仲介コード。直接編集しないこと（ビルド時に作り直す）\n\n")
+    s.push_str("use p2p_core.cbor.Cbor\n\npub fn dispatch(op: &str) -> Result[Cbor, String] {\n    let a = tsumugi_sdk.app.args()\n    let _ = &a\n")
+    for o in m.operations.iter() {
+        let mut call_args = Vec.new()
+        for p in o.params.iter() {
+            match arg_expr(p.1.as_str(), p.0.as_str()) { Some(e) => call_args.push(e), None => return Err(deny(format("unsupported-type:{}", p.1).as_str())) }
+        }
+        let path = format("{}.{}", m.package, o.name)
+        let call = format("{}({})", path, tsumugi.common.err.join(&call_args, ", "))
+        let ret = o.returns.as_str()
+        let body = if ret.starts_with("Result[") {
+            let inner = result_ok_type(ret)
+            format("match {} {{ Ok(v) => Ok({}), Err(e) => Err(format(\"{{:?}}\", e)) }}", call, conv(inner.as_str(), "v"))
+        } else {
+            format("Ok({})", conv(ret, call.as_str()))
+        }
+        s.push_str(format("    if op == \"{}\" {{ return {} }}\n", o.name, body).as_str())
+    }
+    s.push_str("    Err(format(\"no such operation: {}\", op))\n}\n\n/// main の最初で呼ぶ：操作の呼出しとして起動されていれば処理して true\npub fn serve() -> bool {\n    match tsumugi_sdk.app.requested() {\n        Some(op) => { tsumugi_sdk.app.reply(dispatch(op.as_str())); true }\n        None => false,\n    }\n}\n")
+    Ok(s)
+}
+
+/// "Result[T,E]" の T
+pub fn result_ok_type(ret: &str) -> String {
+    let body = ret.slice(7, ret.len() - 1)
+    let mut depth = 0i32
+    let mut i = 0usize
+    let b = body.as_bytes()
+    while i < b.len() {
+        let c = b[i]
+        if c == 91u8 || c == 40u8 { depth += 1 } else if c == 93u8 || c == 41u8 { depth -= 1 } else if c == 44u8 && depth == 0 { return String.from(body.slice(0, i)) }
+        i += 1
+    }
+    String.from(body)
+}
+
+/// 仮の仲介コード（マニフェストを抽出する前の 1 回目のビルド用）
+pub fn stub_dispatch() -> String {
+    String.from("//! 自動生成（仮）。ビルド時に作り直す\npub fn serve() -> bool { false }\n")
+}
+
+@test
+fn dispatch_code_generation() {
+    let mut m = tsumugi.core.perm.Manifest { name: String.from("家計簿"), version: String.from("1.0.0"), license: String.from("MIT"), description: String.new(),
+        package: String.from("kakeibo"), permissions: Vec.new(), operations: Vec.new(), uses: Vec.new(), unsafe_blocks: 0 }
+    m.operations.push(tsumugi.core.perm.OpDecl { name: String.from("add"), desc: String.new(), risk: String.from("normal"), undo: None,
+        params: Vec.from_slice(&[(String.from("amount"), String.from("i64")), (String.from("memo"), String.from("Option[String]"))]), returns: String.from("Result[u64,String]") })
+    let code = gen_dispatch(&m).unwrap()
+    assert(code.contains("if op == \"add\""))
+    assert(code.contains("kakeibo.add(tsumugi_sdk.app.int(&a, \"amount\")?"))
+    assert(code.contains("tsumugi_sdk.app.ret_uint(v)"))
+    assert(result_ok_type("Result[Vec[String],AppError]").as_str() == "Vec[String]")
+    let v = from_cbor(&to_cbor(&Value.List(Vec.from_slice(&[Value.Int(-3), Value.Text(String.from("x"))]))))
+    assert(v.show().as_str() == "[-3, \"x\"]")
+}

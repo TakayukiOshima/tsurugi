@@ -1,0 +1,8 @@
+[package]
+name = "tsumugi-sdk"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[dependencies]
+p2p-core = { path = "../p2p-core" }

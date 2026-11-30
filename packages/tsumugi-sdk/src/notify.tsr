@@ -1,0 +1,2 @@
+//! 通知：利用者への通知（UI シェルの通知口）。アプリ実行環境が標準出力の行を拾う
+pub fn send(text: &str) { println("TSUMUGI-NOTIFY {}", text) }
