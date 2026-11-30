@@ -147,7 +147,7 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
     let env = tcx.param_env(d);
     let (ret_ty, inputs, params, root): (Ty, Vec<Ty>, Vec<PatId>, ExprId) = match &kind {
         BodyKind::Fn => match tcx.def(d).kind {
-            DefKind::Const => (erase_regions(&tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error)), vec![], vec![], hir.value),
+            DefKind::Const | DefKind::Static => (erase_regions(&tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error)), vec![], vec![], hir.value),
             _ => {
                 let sig = tcx.fn_sig(d);
                 (erase_regions(&sig.output), sig.inputs.iter().map(erase_regions).collect(), hir.params.clone(), hir.value)
@@ -809,6 +809,16 @@ impl<'a> Builder<'a> {
             DefKind::Const => {
                 let substs = self.tr.callees.get(&e).map(|x| x.1.clone()).unwrap_or_else(empty_substs);
                 Val::Op(Operand::Const(Constant { kind: ConstKind::Item(d, substs), ty: ty.clone() }))
+            }
+            DefKind::Static => {
+                // static はアドレス定数を経由した場所として扱う：*(&STATIC)
+                let span = self.span(e);
+                // static（mut なし）は *const 経由にし、書込み・可変借用を借用検査で拒否する（E3012）
+                let m = match &def.ast { DefAst::Const(c) if c.static_mut == Some(true) => Mutbl::Mut, _ => Mutbl::Not };
+                let pt = Ty::new(TyKind::Ptr(m, ty.clone()));
+                let t = self.temp(pt.clone(), span);
+                self.assign(Place::local(t), Rvalue::Use(Operand::Const(Constant { kind: ConstKind::StaticAddr(d), ty: pt })), span);
+                Val::Place(Place::local(t).deref())
             }
             DefKind::Struct | DefKind::Variant => match ty.kind() {
                 TyKind::Adt(adt, substs) => {
@@ -1638,7 +1648,53 @@ impl<'a> Builder<'a> {
         self.call(pf, vec![m, l], Place::local(t), true, span);
     }
 
+    /// フリースタンディングでは書式化（ヒープを使う Formatter）を使えないため、書式文字列をそのまま停止理由にする
+    fn bare_panic(&mut self, kind: Builtin, args: &[ExprId], span: Span) -> bool {
+        if !self.tcx.opts.freestanding || self.tcx.opts.test_mode {
+            return false;
+        }
+        let first = match kind {
+            Builtin::Assert => 1,
+            Builtin::AssertEq => 2,
+            _ => 0,
+        };
+        let lit = match args.get(first).map(|a| &self.hir.expr(*a).kind) {
+            Some(ExprKind::Lit(Lit::Str(s))) => Some(s.to_string()),
+            _ => None,
+        };
+        match kind {
+            Builtin::Panic | Builtin::Unreachable | Builtin::Todo => {
+                let base = match kind {
+                    Builtin::Todo => "not yet implemented",
+                    Builtin::Unreachable => "internal error: entered unreachable code",
+                    _ => "explicit panic",
+                };
+                self.panic_str(lit.as_deref().unwrap_or(base), span);
+            }
+            Builtin::Assert => {
+                let Some(c) = args.first() else { return true };
+                let cop = self.expr_operand(*c);
+                let fail = self.new_block();
+                let ok = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: cop, targets: vec![(0, fail)], otherwise: ok }, span);
+                self.switch_to(fail);
+                let src = self.tcx.sm.snippet(self.span(*c)).to_string();
+                let m = lit.unwrap_or_else(|| format!("assertion failed: {}", src));
+                self.panic_str(&m, span);
+                self.switch_to(ok);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn lower_builtin(&mut self, dest: Place, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) {
+        if matches!(kind, Builtin::Panic | Builtin::Unreachable | Builtin::Todo | Builtin::Assert) && self.bare_panic(kind, args, span) {
+            if kind == Builtin::Assert {
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+            }
+            return;
+        }
         match kind {
             Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => {
                 let Some(f) = self.build_formatter(e, args, span) else { return };
@@ -1736,6 +1792,18 @@ impl<'a> Builder<'a> {
                 self.assign(dest, Rvalue::Use(Operand::unit()), span);
             }
             Builtin::SizeOf | Builtin::TypeName => {}
+            Builtin::Asm => {
+                let lit = |b: &Self, i: usize| -> Rc<str> {
+                    match args.get(i).map(|a| &b.hir.expr(*a).kind) {
+                        Some(ExprKind::Lit(Lit::Str(s))) => s.as_str().into(),
+                        _ => "".into(),
+                    }
+                };
+                let tpl = lit(self, 0);
+                let cons = lit(self, 1);
+                let ops: Vec<Operand> = args.iter().skip(2).map(|a| self.expr_operand(*a)).collect();
+                self.assign(dest, Rvalue::InlineAsm(tpl, cons, ops), span);
+            }
         }
     }
 }

@@ -55,6 +55,7 @@ pub struct ClifGen<'a> {
     funcs: HashMap<String, FuncId>,
     datas: HashMap<Vec<u8>, DataId>,
     const_datas: HashMap<*const ConstAlloc, DataId>,
+    static_datas: HashMap<DefId, DataId>,
     ndata: u32,
     defined: HashSet<String>,
     glue_needed: Vec<Ty>,
@@ -81,6 +82,7 @@ impl<'a> ClifGen<'a> {
             funcs: HashMap::new(),
             datas: HashMap::new(),
             const_datas: HashMap::new(),
+            static_datas: HashMap::new(),
             ndata: 0,
             defined: HashSet::new(),
             glue_needed: vec![],
@@ -240,6 +242,35 @@ impl<'a> ClifGen<'a> {
         }
         desc.define(bytes.into_boxed_slice());
         desc.set_align(a.align.max(1));
+        for (off, target, toff) in &a.relocs {
+            let tid = self.const_data(target);
+            let gv = self.module.declare_data_in_data(tid, &mut desc);
+            desc.write_data_addr(*off as u32, gv, *toff as i64);
+        }
+        self.module.define_data(id, &desc).unwrap();
+        id
+    }
+
+    /// static 項目の書込み可能なデータ
+    fn static_data(&mut self, d: DefId) -> DataId {
+        if let Some(x) = self.static_datas.get(&d) {
+            return *x;
+        }
+        let def = self.tcx.def(d);
+        let export = def.has_attr("export");
+        let id = self.module.declare_data(&self.tcx.static_sym(d), if export { Linkage::Export } else { Linkage::Local }, true, false).unwrap();
+        self.static_datas.insert(d, id);
+        let a = match crate::interp::eval_const_item(self.tcx, d, &empty_substs()) {
+            Ok(cv) => cv.alloc.clone(),
+            Err(()) => Rc::new(ConstAlloc { bytes: vec![0], relocs: vec![], align: 1 }),
+        };
+        let mut desc = DataDescription::new();
+        let mut bytes = a.bytes.clone();
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        desc.define(bytes.into_boxed_slice());
+        desc.set_align(a.align.max(def.attr_int("align").unwrap_or(1) as u64).max(1));
         for (off, target, toff) in &a.relocs {
             let tid = self.const_data(target);
             let gv = self.module.declare_data_in_data(tid, &mut desc);
@@ -826,6 +857,10 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 }
             }
             ConstKind::Value(cv) => self.const_value(&cv.alloc.clone(), &ty),
+            ConstKind::StaticAddr(d) => {
+                let id = self.g.static_data(*d);
+                V::Scalar(Prim::Ptr, self.data_addr(id))
+            }
         }
     }
 
@@ -1076,6 +1111,12 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 let r = self.place(p);
                 let d = self.discr(&r);
                 self.store(d, dst.ptr, 0);
+            }
+            Rvalue::InlineAsm(..) => {
+                // Cranelift はインラインアセンブリを持たない：実行されたら停止する（カーネルは LLVM でビルドする）
+                self.b.ins().trap(TrapCode::unwrap_user(3));
+                let blk = self.b.create_block();
+                self.b.switch_to_block(blk);
             }
             Rvalue::Repeat(o, n) => {
                 let et = match dst.ty.kind() {
@@ -1640,6 +1681,61 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     self.store_to(v, dst.ptr, &t);
                 }
             }
+            "volatile_load" | "atomic_load" => {
+                let v = self.operand(&args[0]);
+                let p = self.scalar(v, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let x = if name == "atomic_load" && sp != Prim::I128 {
+                    self.b.ins().atomic_load(clif_ty(sp), MemFlagsData::trusted(), p)
+                } else {
+                    self.load(sp, p, 0)
+                };
+                self.store(x, dst.ptr, 0);
+            }
+            "volatile_store" | "atomic_store" => {
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let vv = self.operand(&args[1]);
+                let v = self.scalar(vv, sp);
+                if name == "atomic_store" {
+                    self.b.ins().atomic_store(MemFlagsData::trusted(), v, p);
+                } else {
+                    self.store(v, p, 0);
+                }
+            }
+            "atomic_swap" | "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and" | "atomic_fetch_or" | "atomic_fetch_xor" => {
+                use cranelift_codegen::ir::AtomicRmwOp as A;
+                let op = match name {
+                    "atomic_swap" => A::Xchg,
+                    "atomic_fetch_add" => A::Add,
+                    "atomic_fetch_sub" => A::Sub,
+                    "atomic_fetch_and" => A::And,
+                    "atomic_fetch_or" => A::Or,
+                    _ => A::Xor,
+                };
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let vv = self.operand(&args[1]);
+                let v = self.scalar(vv, sp);
+                let x = self.b.ins().atomic_rmw(clif_ty(sp), MemFlagsData::trusted(), op, p, v);
+                self.store(x, dst.ptr, 0);
+            }
+            "atomic_cas" => {
+                let pv = self.operand(&args[0]);
+                let p = self.scalar(pv, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let ov = self.operand(&args[1]);
+                let o = self.scalar(ov, sp);
+                let nv = self.operand(&args[2]);
+                let n = self.scalar(nv, sp);
+                let x = self.b.ins().atomic_cas(MemFlagsData::trusted(), p, o, n);
+                self.store(x, dst.ptr, 0);
+            }
+            "fence" => {
+                self.b.ins().fence();
+            }
             other => self.g.errors.push(format!("unknown intrinsic `{}`", other)),
         }
     }
@@ -1653,6 +1749,7 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind) -> Result<Vec<u8>, String>
     let mut report = None;
     let mut tests = vec![];
     match kind {
+        crate::BuildKind::Freestanding => return Err("freestanding builds use the LLVM backend".into()),
         crate::BuildKind::Bin => {
             let m = crate::find_main(tcx).ok_or("no `main` function found in the package root")?;
             let mi = Instance::item(m, empty_substs());

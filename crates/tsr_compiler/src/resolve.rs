@@ -133,6 +133,10 @@ impl Tcx {
                 self.lang.insert(s.clone(), d);
             }
         }
+        // フリースタンディングでは利用者の @panic_handler がパニック処理を担う（LR-06：停止のみ）
+        if item.attr("panic_handler").is_some() && self.opts.freestanding && !self.opts.test_mode {
+            self.lang.insert("panic_impl".into(), d);
+        }
         d
     }
 
@@ -243,6 +247,10 @@ impl Tcx {
                 }
                 ItemKind::Const(c) => {
                     let d = self.mk_def(DefKind::Const, &c.name, None, m, item, DefAst::Const(c.clone()), pkg);
+                    self.define(m, Ns::Value, &c.name.name, Res::Def(d), item.is_pub, c.name.span);
+                }
+                ItemKind::Static(c) => {
+                    let d = self.mk_def(DefKind::Static, &c.name, None, m, item, DefAst::Const(c.clone()), pkg);
                     self.define(m, Ns::Value, &c.name.name, Res::Def(d), item.is_pub, c.name.span);
                 }
                 ItemKind::Use(u) => {
@@ -542,7 +550,7 @@ impl Tcx {
         match ns {
             Ns::Type => matches!(k, DefKind::Mod | DefKind::Struct | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias | DefKind::Variant),
             Ns::Value => match k {
-                DefKind::Fn | DefKind::Const | DefKind::Variant => true,
+                DefKind::Fn | DefKind::Const | DefKind::Static | DefKind::Variant => true,
                 DefKind::Struct => self.mods[&self.def(d).module].values.get(&self.def(d).name).map(|b| b.res == res).unwrap_or(false),
                 _ => false,
             },

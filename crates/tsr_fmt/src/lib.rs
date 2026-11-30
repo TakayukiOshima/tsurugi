@@ -34,7 +34,7 @@ fn is_keyword(k: K) -> bool {
         k,
         KwFn | KwLet | KwMut | KwStruct | KwEnum | KwTrait | KwImpl | KwType | KwMatch | KwIf | KwElse | KwWhile | KwFor
             | KwIn | KwLoop | KwBreak | KwContinue | KwReturn | KwPub | KwUse | KwAs | KwUnsafe | KwAsync | KwComptime
-            | KwExtern | KwConst | KwDyn
+            | KwExtern | KwConst | KwDyn | KwStatic
     )
 }
 
