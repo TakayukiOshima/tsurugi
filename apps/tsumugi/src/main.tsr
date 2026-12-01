@@ -70,13 +70,26 @@ fn init(args: &Vec[String], home: &str) {
     let _ = std.fs.write(format("{}/core/limits", home).as_str(), format("cpu={} memory={}", arg_value(args, "--cpu").unwrap_or(String.from("50")), arg_value(args, "--memory").unwrap_or(String.from("2048"))).as_str())
 }
 
+/// 標準入力から届いたバイト列を行に分ける。行の途中や文字の途中で届いても、行がそろってから UTF-8 として読む
+fn take_lines(partial: &mut Vec[u8], b: &[]u8, out: &mut Vec[String]) {
+    for x in b.iter() {
+        if *x == 10u8 {
+            out.push(String.from(String.from_utf8_lossy(partial.as_slice()).trim()))
+            partial.clear()
+        } else {
+            partial.push(*x)
+        }
+    }
+}
+
 /// 中核だけが表示できる確認（Kura では専用の画面領域。ここでは確認コードを打ち込ませる）
 fn core_confirm(what: &str, input: &mut Vec[String]) -> bool {
     let code = kura.confirmation_code()
     println("[core] {} を行うには、次の確認コードを入力してください: {}", what, code)
+    let mut partial = Vec[u8].new()
     loop {
         match platform.read_stdin() {
-            Some(b) => { for l in String.from_utf8_lossy(b.as_slice()).lines() { input.push(String.from(l.trim())) } }
+            Some(b) => take_lines(&mut partial, b.as_slice(), input),
             None => return false,
         }
         if !input.is_empty() { let l = input.remove(0); return l == code }
@@ -100,19 +113,11 @@ fn run(args: &Vec[String], home: &str) {
     }
     platform.stdin_nonblocking()
     let mut pending_lines = Vec[String].new()
-    let mut partial = String.new()
+    let mut partial = Vec[u8].new()
     loop {
         let _ = platform.wait_any(&[n.ep.socket_fd(), 0], 50)
         match platform.read_stdin() {
-            Some(b) => {
-                partial.push_str(String.from_utf8_lossy(b.as_slice()).as_str())
-                loop {
-                    match partial.find("\n") {
-                        Some(i) => { pending_lines.push(String.from(partial.slice(0, i).trim())); partial = String.from(partial.slice(i + 1, partial.len())) }
-                        None => break,
-                    }
-                }
-            }
+            Some(b) => take_lines(&mut partial, b.as_slice(), &mut pending_lines),
             None => { if pending_lines.is_empty() { break } }
         }
         if n.consent { n.tick(0) }

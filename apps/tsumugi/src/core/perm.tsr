@@ -46,6 +46,8 @@ pub struct Manifest {
     pub unsafe_blocks: u64
 }
 
+fn tk(k: &str) -> Cbor { Cbor.Text(String.from(k)) }
+
 /// 文字列キーのマップから値を取り出す（tsr が出力する manifest.cbor は文字列キー）
 pub fn field['a](c: &'a Cbor, key: &str) -> Option[&'a Cbor] {
     match c {
@@ -91,6 +93,30 @@ impl Manifest {
             package: ftext(&c, "package"), permissions: perms, operations: ops, uses: uses, unsafe_blocks: ub }
         if m.name.is_empty() || m.version.is_empty() { return Err(perm("manifest-incomplete")) }
         Ok(m)
+    }
+
+    /// decode と同じ形（文字列キーのマップ）に書き出す。ビルドを他ノードに頼んだとき、結果を受け渡すのに使う
+    pub fn encode(&self) -> Vec[u8] {
+        let mut perms = Vec.new()
+        for p in self.permissions.iter() {
+            let mut m = Vec.from_slice(&[(Cbor.Text(String.from("kind")), Cbor.Text(p.kind.clone()))])
+            for kv in p.params.iter() { m.push((Cbor.Text(kv.0.clone()), Cbor.Text(kv.1.clone()))) }
+            perms.push(Cbor.Map(m))
+        }
+        let mut ops = Vec.new()
+        for o in self.operations.iter() {
+            let mut ps = Vec.new()
+            for p in o.params.iter() { ps.push(Cbor.Map(Vec.from_slice(&[(tk("name"), Cbor.Text(p.0.clone())), (tk("type"), Cbor.Text(p.1.clone()))]))) }
+            let mut m = Vec.from_slice(&[(tk("name"), Cbor.Text(o.name.clone())), (tk("desc"), Cbor.Text(o.desc.clone())), (tk("risk"), Cbor.Text(o.risk.clone())),
+                (tk("params"), Cbor.Array(ps)), (tk("returns"), Cbor.Text(o.returns.clone()))])
+            match &o.undo { Some(u) => m.push((tk("undo"), Cbor.Text(u.clone()))), None => {} }
+            ops.push(Cbor.Map(m))
+        }
+        let mut uses = Vec.new()
+        for u in self.uses.iter() { uses.push(Cbor.Text(u.clone())) }
+        Cbor.Map(Vec.from_slice(&[(tk("name"), Cbor.Text(self.name.clone())), (tk("version"), Cbor.Text(self.version.clone())), (tk("license"), Cbor.Text(self.license.clone())),
+            (tk("description"), Cbor.Text(self.description.clone())), (tk("package"), Cbor.Text(self.package.clone())), (tk("permissions"), Cbor.Array(perms)),
+            (tk("operations"), Cbor.Array(ops)), (tk("uses"), Cbor.Array(uses)), (tk("unsafe_blocks"), Cbor.Uint(self.unsafe_blocks))])).encode()
     }
 
     pub fn op(&self, name: &str) -> Option[&OpDecl] {

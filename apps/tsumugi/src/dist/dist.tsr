@@ -249,6 +249,10 @@ pub const D_OBJECTS: u64 = 4
 pub const D_PROPOSE: u64 = 5
 pub const D_OK: u64 = 6
 pub const D_ERR: u64 = 7
+/// ビルドと AI 改修の委譲（ビルドできないノード、たとえば Kura の上の Tsumugi が、Linux の上のノードに頼む）
+pub const D_BUILD: u64 = 8
+pub const D_EDIT: u64 = 9
+pub const D_BUILT: u64 = 10
 
 /// リポジトリ状態（main とタグの位置、作成者の署名付き）
 pub fn state_record(me: &Identity, app: &Hash, repo: &Repo) -> Result[SignedRecord, Error] {
@@ -334,8 +338,21 @@ pub fn fetch[L: Link](link: &mut L, holders: &Vec[NodeId], app: &Hash, package: 
     let st = match state { Some(s) => s, None => return Err(dist("no-holder-answered")) }
     let main = match st.body.key32(1) { Some(h) => h, None => return Err(dist("bad-state")) }
     // 必要なオブジェクトを幅優先で取り寄せ、ハッシュを確かめて保存する
-    let mut want = Vec.from_slice(&[main])
-    match st.body.array(2) { Some(a) => for x in a.iter() { match x.key32(1) { Some(h) => want.push(h), None => {} } }, None => {} }
+    let mut roots = Vec.from_slice(&[main])
+    match st.body.array(2) { Some(a) => for x in a.iter() { match x.key32(1) { Some(h) => roots.push(h), None => {} } }, None => {} }
+    fetch_objects(link, holders, app, &roots, &repo)?
+    repo.write_ref(MAIN, &main)?
+    match st.body.array(2) { Some(a) => for x in a.iter() { match (x.text(0), x.key32(1)) { (Some(n), Some(h)) => if n.starts_with("refs/tags/") { repo.write_ref(n.as_str(), &h)? }, _ => {} } }, None => {} }
+    // 作成者の署名を確かめる（main のコミット）
+    let head = repo.read_commit(&main)?
+    if head.is_signed() && !head.verify() { return Err(tsumugi.common.err.sig("commit-signature")) }
+    repo.checkout_tree(&head.tree)?
+    Ok((repo, st))
+}
+
+/// roots から到達できるオブジェクトのうち、手元にないものを保持ノードから取り寄せ、ハッシュを確かめて保存する
+pub fn fetch_objects[L: Link](link: &mut L, holders: &Vec[NodeId], app: &Hash, roots: &Vec[Hash], repo: &Repo) -> Result[(), Error] {
+    let mut want = roots.clone()
     let mut rounds = 0
     let mut hi = 0usize
     while !want.is_empty() && rounds < 10000 {
@@ -393,13 +410,7 @@ pub fn fetch[L: Link](link: &mut L, holders: &Vec[NodeId], app: &Hash, package: 
             }
         }
     }
-    repo.write_ref(MAIN, &main)?
-    match st.body.array(2) { Some(a) => for x in a.iter() { match (x.text(0), x.key32(1)) { (Some(n), Some(h)) => if n.starts_with("refs/tags/") { repo.write_ref(n.as_str(), &h)? }, _ => {} } }, None => {} }
-    // 作成者の署名を確かめる（main のコミット）
-    let head = repo.read_commit(&main)?
-    if head.is_signed() && !head.verify() { return Err(tsumugi.common.err.sig("commit-signature")) }
-    repo.checkout_tree(&head.tree)?
-    Ok((repo, st))
+    Ok(())
 }
 
 // ---------------- 試験 ----------------

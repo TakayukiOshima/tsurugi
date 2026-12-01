@@ -64,6 +64,12 @@ fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64) -> (bool, String)
     }
 }
 
+/// このノードでビルドできるか（tsr を起動でき、同梱の SDK がある）。Kura の上では起動できないので false
+pub fn toolchain_available(tc: &Toolchain) -> bool {
+    if !std.fs.exists(format("{}/tsumugi-sdk", tc.sdk_dir).as_str()) { return false }
+    match std.process.Command.new(tc.tsr.as_str()).arg("--version").timeout_ms(10000).output() { Ok(o) => o.success(), Err(_) => false }
+}
+
 fn copy_dir(src: &str, dst: &str) -> Result[(), Error] {
     if std.fs.create_dir_all(dst).is_err() { return Err(io("mkdir")) }
     let es = match std.fs.read_dir(src) { Ok(e) => e, Err(_) => return Err(io("read-dir")) }
@@ -178,7 +184,7 @@ impl ChangeCard {
     }
 }
 
-fn work_id() -> String {
+pub fn work_id() -> String {
     let ms = std.time.unix_ms()
     format("{}-{}", ms / 1000, hex(&p2p_core.crypto.random_bytes(2)))
 }
