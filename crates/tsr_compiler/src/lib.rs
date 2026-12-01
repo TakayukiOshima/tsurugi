@@ -151,12 +151,24 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             for d in ds {
                 roots.push(Instance::item(d, ty::empty_substs()));
             }
+            // std 層を使うフリースタンディングのプログラム（OS の上のランタイムを利用者が用意する）は main を持てる。
+            // 入口（@export の _start など）から C の名前 tsr_main で呼ぶ
+            let mut main_inst = None;
+            if !tcx.opts.core_only {
+                if let Some(m) = find_main(tcx) {
+                    let mi = Instance::item(m, ty::empty_substs());
+                    roots.push(mi.clone());
+                    main_inst = Some(mi);
+                }
+            }
             if tcx.lang("panic_impl").map(|p| !tcx.is_user_def(p)).unwrap_or(true) {
                 tcx.diags.emit(tsr_diag::Diagnostic::error("E5011", "typeck-core-no-panic-handler"));
                 return Err(vec![]);
             }
             let items = mono::collect(tcx, roots);
-            check_core_layer(tcx, &items);
+            if tcx.opts.core_only {
+                check_core_layer(tcx, &items);
+            }
             if tcx.diags.has_errors() {
                 return Err(vec![]);
             }
@@ -166,7 +178,10 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             for g in &items.drop_glues {
                 gen.gen_drop_glue(g);
             }
-            let entry = codegen_llvm::freestanding_support(&mut gen);
+            let mut entry = codegen_llvm::freestanding_support(&mut gen);
+            if let Some(mi) = &main_inst {
+                entry.push_str(&codegen_llvm::freestanding_main(&mut gen, mi));
+            }
             if !gen.errors.is_empty() || tcx.diags.has_errors() {
                 return Err(gen.errors.clone());
             }

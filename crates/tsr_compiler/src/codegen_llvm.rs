@@ -1760,6 +1760,18 @@ pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Insta
 }
 
 /// フリースタンディング用の補助：パニックの入口と、LLVM が暗黙に呼ぶ mem* 関数（C ランタイムの代わり）
+/// フリースタンディングで main を持つプログラムの `i32 tsr_main()`（戻り値が () の main のみ）
+pub fn freestanding_main(gen: &mut LlvmGen, main: &Instance) -> String {
+    let sym = gen.fn_sym(main);
+    let body = gen.tcx.instance_mir(main).unwrap();
+    let rt = mono_ty(gen.tcx, body.return_ty(), &main.substs);
+    if !gen.layout(&rt).is_zst() {
+        gen.errors.push("a freestanding `main` must return `()`".into());
+        return String::new();
+    }
+    format!("\ndefine i32 @tsr_main() #0 {{\nentry:\n  call void {}()\n  ret i32 0\n}}\n", sym)
+}
+
 pub fn freestanding_support(gen: &mut LlvmGen) -> String {
     let mut s = String::new();
     let Some(p) = gen.tcx.lang("panic_impl") else { return s };

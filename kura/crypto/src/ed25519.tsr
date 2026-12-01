@@ -339,3 +339,123 @@ fn scalar_lt_l(s: &[32]u8) -> bool {
     }
     false
 }
+
+// ---------------- 署名（TweetNaCl の crypto_sign を値渡しで書き直したもの） ----------------
+
+/// 32 バイトの種から鍵の組を作る（libsodium の crypto_sign_seed_keypair と同じ結果）。秘密鍵は種 ‖ 公開鍵の 64 バイト
+pub fn keypair_from_seed(seed: &[32]u8) -> ([32]u8, [64]u8) {
+    let d = sha512.hash(seed)
+    let mut a: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { a[i] = d[i]; i += 1 }
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    let pk = pack(scalarbase(&a))
+    let mut sk: [64]u8 = [0; 64]
+    i = 0
+    while i < 32 { sk[i] = seed[i]; sk[32 + i] = pk[i]; i += 1 }
+    (pk, sk)
+}
+
+/// Ed25519 の署名（RFC 8032 5.1.6）。sk は keypair_from_seed の 64 バイト
+pub fn sign(sk: &[64]u8, msg: &[]u8) -> [64]u8 {
+    let mut seed: [32]u8 = [0; 32]
+    let mut pk: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { seed[i] = sk[i]; pk[i] = sk[32 + i]; i += 1 }
+    let d = sha512.hash(&seed)
+    let mut a: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { a[i] = d[i]; i += 1 }
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    let mut h = sha512.Sha512.new()
+    h.update(&d[32..64])
+    h.update(msg)
+    let rh = h.finish()
+    let r = reduce(&rh)
+    let rp = pack(scalarbase(&r))
+    let mut h2 = sha512.Sha512.new()
+    h2.update(&rp)
+    h2.update(&pk)
+    h2.update(msg)
+    let kh = h2.finish()
+    let k = reduce(&kh)
+    let mut x: [64]i64 = [0; 64]
+    i = 0
+    while i < 32 { x[i] = r[i] as i64; i += 1 }
+    i = 0
+    while i < 32 {
+        let mut j = 0
+        while j < 32 { x[i + j] += (k[i] as i64) * (a[j] as i64); j += 1 }
+        i += 1
+    }
+    let s = mod_l(x)
+    let mut sig: [64]u8 = [0; 64]
+    i = 0
+    while i < 32 { sig[i] = rp[i]; sig[32 + i] = s[i]; i += 1 }
+    sig
+}
+
+// ---------------- X25519（RFC 7748。TweetNaCl の crypto_scalarmult） ----------------
+
+const C121665: Gf = [0xDB41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// n·P。結果がすべて 0（小位数の点）なら None（libsodium と同じく拒否する）
+pub fn x25519(n: &[32]u8, p: &[32]u8) -> Option[[32]u8] {
+    let mut z: [32]u8 = [0; 32]
+    let mut i = 0
+    while i < 32 { z[i] = n[i]; i += 1 }
+    z[31] = (n[31] & 127) | 64
+    z[0] &= 248
+    let x = unpack25519(p)
+    let mut a: Gf = GF0
+    let mut b: Gf = x
+    let mut c: Gf = GF0
+    let mut d: Gf = GF0
+    a[0] = 1
+    d[0] = 1
+    let mut k: i64 = 254
+    while k >= 0 {
+        let r = ((z[(k >> 3) as usize] >> ((k & 7) as u8)) & 1) as i64
+        let (a1, b1) = sel(a, b, r)
+        let (c1, d1) = sel(c, d, r)
+        a = a1; b = b1; c = c1; d = d1
+        let mut e = add_f(a, c)
+        a = sub_f(a, c)
+        c = add_f(b, d)
+        b = sub_f(b, d)
+        d = sq(e)
+        let f = sq(a)
+        a = mul(c, a)
+        c = mul(b, e)
+        e = add_f(a, c)
+        a = sub_f(a, c)
+        b = sq(a)
+        c = sub_f(d, f)
+        a = mul(c, C121665)
+        a = add_f(a, d)
+        c = mul(c, a)
+        a = mul(d, f)
+        d = mul(b, x)
+        b = sq(e)
+        let (a2, b2) = sel(a, b, r)
+        let (c2, d2) = sel(c, d, r)
+        a = a2; b = b2; c = c2; d = d2
+        k -= 1
+    }
+    let out = pack25519(mul(a, inv(c)))
+    let mut nz: u8 = 0
+    i = 0
+    while i < 32 { nz |= out[i]; i += 1 }
+    if nz == 0 { None } else { Some(out) }
+}
+
+/// n·基点（9）
+pub fn x25519_base(n: &[32]u8) -> [32]u8 {
+    let mut nine: [32]u8 = [0; 32]
+    nine[0] = 9
+    match x25519(n, &nine) { Some(v) => v, None => [0; 32] }
+}

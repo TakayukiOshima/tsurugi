@@ -342,6 +342,7 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
         o.comptime_max_depth = m.comptime_max_depth.unwrap_or(0);
         // std = "core" の層は OS もヒープも持たない（LR-01、LR-07）
         o.freestanding = m.std_layer == "core" || m.target.is_some();
+        o.core_only = m.std_layer == "core";
         if let Some(t) = &m.target {
             o.target_triple = t.triple().to_string();
         }

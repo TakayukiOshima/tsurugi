@@ -4,6 +4,8 @@
 //!
 //! - SHA-256 / SHA-512（FIPS 180-4）
 //! - HMAC-SHA256（RFC 2104）
-//! - Ed25519 署名の検証（RFC 8032。TweetNaCl の実装を値渡しで書き直したもの）
+//! - Ed25519 の署名と検証（RFC 8032。TweetNaCl の実装を値渡しで書き直したもの）、X25519（RFC 7748）
+//! - ChaCha20-Poly1305（RFC 8439）、XChaCha20-Poly1305、BLAKE2b（RFC 7693）
+//!   Tsumugi（P2P 層の Noise・保存データの暗号化）が Kura 上で使う。libsodium と同じ出力
 //!
 //! いずれも公開テストベクタと、Python の cryptography パッケージが作った署名で確認している（tests）。

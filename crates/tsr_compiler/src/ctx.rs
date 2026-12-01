@@ -322,6 +322,9 @@ pub struct Options {
     pub test_mode: bool,
     /// フリースタンディング（std = "core"）：OS・ヒープなし。@panic_handler を使い、alloc/std 層を禁止する（LR-01、LR-07）
     pub freestanding: bool,
+    /// std = "core" のパッケージ（alloc・std 層の使用を E5010 で拒否する）。
+    /// フリースタンディングでも std = "alloc" / "full" なら、ランタイムの関数（malloc・tsr_write など）は利用者が別のパッケージで用意する
+    pub core_only: bool,
     /// 出力の対象（"x86_64-unknown-none-elf" など）。空なら Linux x86_64
     pub target_triple: String,
 }
