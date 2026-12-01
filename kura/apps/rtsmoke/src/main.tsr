@@ -50,6 +50,30 @@ fn main() {
         }
     }
     check("noise handshake and message over loopback", got)
+    // 子プロセス（initrd の rootfs/bin/rtchild）
+    let _ = std.fs.create_dir_all("/work")
+    let _ = std.fs.write("/work/in.txt", "hello")
+    let t0 = std.time.unix_ms()
+    let o = std.process.Command.new("/bin/rtchild").args(&["a", "b"]).current_dir("/work").env("CHILD_X", "42").stdin(b"from parent").timeout_ms(30000).output()
+    check("child process starts", o.is_ok())
+    let o = o.unwrap()
+    let text = String.from_utf8_lossy(o.stdout.as_slice())
+    println("RTSMOKE: child took {} ms: {}", std.time.unix_ms() - t0, text.trim())
+    check("child exit code", o.status == 3 && !o.timed_out)
+    check("child args, env, stdin, cwd", text.contains("args=3 x=42 stdin=from parent in=hello cwd=/work"))
+    check("child stderr", String.from_utf8_lossy(o.stderr.as_slice()).contains("to stderr"))
+    check("child file changes come back", std.fs.read_to_string("/work/out.txt").unwrap_or(String.new()).as_str() == "hello+42"
+        && std.fs.read_to_string("/work/sub/deep.txt").unwrap_or(String.new()).as_str() == "deep")
+    // 2 回目（子のメモリは毎回回収される）と、パニック・時間切れ
+    let o2 = std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap()
+    check("child runs again", o2.status == 3)
+    let p = std.process.Command.new("/bin/rtchild").arg("panic").current_dir("/work").output().unwrap()
+    check("child panic is reported", p.status == 101 && String.from_utf8_lossy(p.stderr.as_slice()).contains("on purpose"))
+    let l = std.process.Command.new("/bin/rtchild").arg("loop").current_dir("/work").timeout_ms(300).output().unwrap()
+    check("child timeout", l.timed_out)
+    let mut k = 0
+    while k < 5 { check("repeated children", std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap().status == 3); k += 1 }
+    check("missing program", std.process.Command.new("/bin/nothing").output().is_err())
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }

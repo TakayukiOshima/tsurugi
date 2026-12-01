@@ -86,7 +86,8 @@ fn retype_from(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_i
     let device = is_device(u)
     // 引数の範囲
     if t == kura_abi.OBJ_NULL || t > kura_abi.OBJ_FRAME { return kura_abi.E_INVALID_ARGUMENT }
-    if t == kura_abi.OBJ_UNTYPED && (size_bits < 4 || size_bits >= u.size_bits()) { return kura_abi.E_RANGE }
+    // 同じ大きさの子 Untyped も作れる（親の全体を 1 つの子に渡し、親の revoke でまとめて回収するため）
+    if t == kura_abi.OBJ_UNTYPED && (size_bits < 4 || size_bits > u.size_bits()) { return kura_abi.E_RANGE }
     if t == kura_abi.OBJ_CNODE && (size_bits < 1 || size_bits > 24) { return kura_abi.E_RANGE }
     if t == kura_abi.OBJ_FRAME && size_bits != 12 && size_bits != 21 { return kura_abi.E_INVALID_ARGUMENT }
     // デバイス領域からは Frame しか作れない（通常メモリとして使わせない、基本設計書 5.1）

@@ -1,0 +1,14 @@
+# kura_rt の子プロセスの試験用プログラム（rtsmoke が std.process.Command で起動する）
+[package]
+name = "rtchild"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+
+[dependencies]
+kura_rt = { path = "../../rt" }

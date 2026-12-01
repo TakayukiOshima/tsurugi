@@ -19,5 +19,7 @@ period_us = 10000
 memory_mib = 128
 heap_mib = 96
 stack_mib = 8
+# 子プロセス（rootfs/bin/rtchild）を作る
+spawn_mib = 64
 initrd = true
 caps = []

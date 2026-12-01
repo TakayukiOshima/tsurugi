@@ -7,9 +7,10 @@ use kura_abi.boot
 
 @export
 extern "C" fn tsr_write(fd: i32, p: *const u8, len: usize) {
-    let _ = fd
     // SAFETY: p は len バイトの読込み可能な領域
     let b = unsafe { std.intrinsics.slice_from_raw_parts(p, len) }
+    // 子プロセスの標準出力・標準エラー出力は親に返すためにためておく
+    if child() { let c = child_state(); if fd == 2 { c.err.extend_from_slice(b) } else { c.out.extend_from_slice(b) }; return }
     let mut i = 0usize
     while i < len { if b[i] == 10u8 { sys.putc(13u8) }; sys.putc(b[i]); i += 1 }
 }
@@ -41,6 +42,15 @@ pub fn pump_stdin() -> bool {
 }
 
 pub fn read_stdin(buf: *mut u8, n: usize) -> isize {
+    if child() {
+        // 子プロセス：親から渡された標準入力（読み終えたら EOF）
+        let c = child_state()
+        let k = if n < c.stdin.len() - c.stdin_pos { n } else { c.stdin.len() - c.stdin_pos }
+        // SAFETY: buf は n バイトの書込み可能な領域
+        unsafe { std.intrinsics.copy_nonoverlapping(c.stdin.as_ptr().add(c.stdin_pos), buf, k) }
+        c.stdin_pos += k
+        return k as isize
+    }
     let _ = pump_stdin()
     // SAFETY: 単一スレッド。buf は n バイトの書込み可能な領域
     unsafe {
@@ -80,6 +90,7 @@ pub fn exit_code(code: i32) -> ! { tsr_exit(code) }
 
 @export
 extern "C" fn tsr_exit(code: i32) -> ! {
+    if child() { let c = child_state(); kura_rt.spawn.finish(code, c.out.as_slice(), c.err.as_slice(), &c.share) }
     kura_libos.io.puts("\nkura_rt: program exited with code ")
     kura_libos.io.dec(code as u64)
     kura_libos.io.puts("\n")
@@ -143,11 +154,40 @@ fn lines_of(b: &[]u8) -> Vec[String] {
     v
 }
 
+// ---------------- 子プロセスとして動いているときの状態 ----------------
+
+pub struct Child { pub out: Vec[u8], pub err: Vec[u8], pub stdin: Vec[u8], pub stdin_pos: usize, pub share: Vec[String] }
+
+static mut CHILD: u64 = 0
+
+pub fn child() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { CHILD != 0 }
+}
+
+pub fn child_state() -> &'static mut Child {
+    // SAFETY: init_child で設定済み。単一スレッド
+    unsafe { &mut *(CHILD as *mut Child) }
+}
+
+/// 子プロセスの入力（引数・環境変数・作業ディレクトリ・ファイル）を読む
+pub fn init_child() {
+    let inp = match kura_rt.spawn.read_input() { Some(x) => x, None => kura_libos.rt.die("bad child input") }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe {
+        ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(inp.args)) as u64
+        ENV = std.boxed.Box.into_raw(std.boxed.Box.new(inp.env)) as u64
+        CHILD = std.boxed.Box.into_raw(std.boxed.Box.new(Child { out: Vec.new(), err: Vec.new(), stdin: inp.stdin, stdin_pos: 0, share: inp.share })) as u64
+    }
+}
+
 pub fn init_args() {
     let nm = String.from_utf8_lossy(kura_libos.rt.name())
     let mut args = Vec.from_slice(&[nm.clone()])
     match initrd_file(format("{}.args", nm).as_str()) { Some(b) => { for l in lines_of(b).into_iter() { args.push(l) } }, None => {} }
-    let env = match initrd_file(format("{}.env", nm).as_str()) { Some(b) => lines_of(b), None => Vec.new() }
+    let mut env = match initrd_file(format("{}.env", nm).as_str()) { Some(b) => lines_of(b), None => Vec.new() }
+    // 子プロセスを作れるサーバでは、プログラムに知らせる（std.process.Command で Kura の ELF を動かせる）
+    if kura_rt.spawn.available() { env.push(String.from("KURA_SPAWN=1")) }
     // SAFETY: 起動時に 1 回だけ。Box の中身はプログラムの終わりまで使う
     unsafe {
         ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(args)) as u64
@@ -206,9 +246,50 @@ extern "C" fn tsr_kill(pid: i64, sig: i32) -> i32 { let _ = pid; let _ = sig; -1
 extern "C" fn tsr_getpid() -> i64 { server.info().id as i64 }
 @export
 extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
-    let _ = argv; let _ = argv_len; let _ = argc; let _ = cwd; let _ = cwd_len; let _ = env; let _ = env_len; let _ = envc
-    let _ = inp; let _ = in_len; let _ = timeout_ms; let _ = res; let _ = out; let _ = out_len; let _ = err; let _ = err_len
-    -1
+    // Kura の ELF を子プロセスとして動かす（spawn_mib のあるサーバだけ）
+    let _ = argc
+    let _ = envc
+    // SAFETY: 各バッファは呼出し側が渡した長さの読込み可能な領域
+    let (args, envs, dir, input) = unsafe {
+        (split_nul(std.intrinsics.slice_from_raw_parts(argv, argv_len)), split_nul(std.intrinsics.slice_from_raw_parts(env, env_len)),
+         String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(cwd, cwd_len)), Vec.from_slice(std.intrinsics.slice_from_raw_parts(inp, in_len)))
+    }
+    if args.is_empty() { return -1 }
+    // 環境変数は親のものを引き継ぎ、指定されたもので上書きする
+    let mut all: Vec[String] = Vec.new()
+    // SAFETY: ENV は init_args で設定済み
+    unsafe { if ENV != 0 { for e in (&*(ENV as *const Vec[String])).iter() { all.push(e.clone()) } } }
+    for e in envs.iter() {
+        let key = match e.find("=") { Some(p) => String.from(e.slice(0, p + 1)), None => continue }
+        let mut i = 0usize
+        while i < all.len() { if all[i].starts_with(key.as_str()) { let _ = all.remove(i) } else { i += 1 } }
+        all.push(e.clone())
+    }
+    let d = if dir.is_empty() { kura_rt.fs.cwd() } else { dir }
+    let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms) { Some(o) => o, None => return -1 }
+    // SAFETY: 出力先は書込み可能。出力領域は呼出し側が free する
+    unsafe {
+        *res = o.status
+        *res.add(1) = if o.timed_out { 1 } else { 0 }
+        *out = if o.out.is_empty() { 0 as *mut u8 } else { copy_out(o.out.as_slice()) }
+        *out_len = o.out.len()
+        *err = if o.err.is_empty() { 0 as *mut u8 } else { copy_out(o.err.as_slice()) }
+        *err_len = o.err.len()
+    }
+    0
+}
+
+fn split_nul(b: &[]u8) -> Vec[String] {
+    let mut v = Vec.new()
+    let mut st = 0usize
+    let mut i = 0usize
+    while i < b.len() { if b[i] == 0u8 { v.push(String.from_utf8_lossy(&b[st..i])); st = i + 1 }; i += 1 }
+    v
+}
+
+fn copy_out(b: &[]u8) -> *mut u8 {
+    // SAFETY: malloc はこのランタイムのもの。b.len() バイトを写す
+    unsafe { let p = std.sys.malloc(b.len()); std.intrinsics.copy_nonoverlapping(b.as_ptr(), p, b.len()); p }
 }
 
 // ---------------- 浮動小数点の表示 ----------------

@@ -19,5 +19,5 @@ dependencies = []
 name = "kura_libos"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/tests/ktest/../../libos"
-sha256 = "dbe9efd00257b902985afc2cbd0b1e22b937e9eb7fa271d729f350e9b7264183"
+sha256 = "0bb48ac673a0dfda3a0c5f5cbcf33ff30da5f7213c6bcee9997df87c6005dcd3"
 dependencies = ["kura_abi"]

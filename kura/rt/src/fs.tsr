@@ -10,6 +10,8 @@ struct Fs {
     /// 開いたファイル（fd → パス）
     open: Vec[(i32, String)]
     next_fd: i32
+    /// 作業ディレクトリ（相対パスの基準）
+    cwd: String
 }
 
 static mut FS: u64 = 0
@@ -35,8 +37,36 @@ pub fn norm(p: &str) -> String {
 
 fn path_of(p: *const u8, n: usize) -> String {
     // SAFETY: p は n バイトの読込み可能な領域
-    norm(String.from_utf8_lossy(unsafe { std.intrinsics.slice_from_raw_parts(p, n) }).as_str())
+    resolve(String.from_utf8_lossy(unsafe { std.intrinsics.slice_from_raw_parts(p, n) }).as_str())
 }
+
+/// 作業ディレクトリを基準に絶対パスにする
+pub fn resolve(p: &str) -> String {
+    if p.starts_with("/") { norm(p) } else { norm(format("{}/{}", fs().cwd, p).as_str()) }
+}
+
+// ---------------- 子プロセスとの受け渡しに使う操作 ----------------
+
+pub fn set_cwd(p: &str) { let n = norm(p); mkdirs(n.as_str()); fs().cwd = n }
+pub fn cwd() -> String { fs().cwd.clone() }
+pub fn read(p: &str) -> Option[Vec[u8]] { match fs().files.get(&resolve(p)) { Some(d) => Some(d.clone()), None => None } }
+pub fn is_dir(p: &str) -> bool { fs().dirs.contains(&resolve(p)) }
+/// ファイルを置く（途中のディレクトリも作る）
+pub fn put(p: &str, data: &[]u8) {
+    let n = resolve(p)
+    mkdirs(parent(n.as_str()).as_str())
+    let _ = fs().files.insert(n, Vec.from_slice(data))
+}
+pub fn remove(p: &str) { let _ = fs().files.remove(&resolve(p)) }
+/// dir（絶対パス）の下にあるファイルのパスをすべて
+pub fn files_under(dir: &str) -> Vec[String] {
+    let d = norm(dir)
+    let prefix = if d.as_str() == "/" { String.from("/") } else { format("{}/", d) }
+    let mut v = Vec.new()
+    for k in fs().files.keys() { if k.starts_with(prefix.as_str()) { v.push(k.clone()) } }
+    v
+}
+pub fn mkdir_p(p: &str) { mkdirs(resolve(p).as_str()) }
 
 fn parent(p: &str) -> String {
     match p.rfind_slash() { Some(i) => if i == 0 { String.from("/") } else { String.from(p.slice(0, i)) }, None => String.from("/") }
@@ -64,7 +94,7 @@ fn mkdirs(p: &str) {
 }
 
 pub fn init() {
-    let f = Fs { files: HashMap.new(), dirs: Vec.from_slice(&[String.from("/")]), open: Vec.new(), next_fd: 100 }
+    let f = Fs { files: HashMap.new(), dirs: Vec.from_slice(&[String.from("/")]), open: Vec.new(), next_fd: 100, cwd: String.from("/") }
     // SAFETY: 起動時に 1 回だけ
     unsafe { FS = std.boxed.Box.into_raw(std.boxed.Box.new(f)) as u64 }
     let n = server.info().initrd_len
@@ -188,7 +218,7 @@ extern "C" fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32 {
 }
 
 @export
-extern "C" fn tsr_getcwd(out_len: *mut usize) -> *mut u8 { out_bytes(b"/", out_len) }
+extern "C" fn tsr_getcwd(out_len: *mut usize) -> *mut u8 { let c = fs().cwd.clone(); out_bytes(c.as_bytes(), out_len) }
 
 // ---------------- 開いたファイル ----------------
 

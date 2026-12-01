@@ -33,7 +33,7 @@ PROFILES = {
                  ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
                  ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")], 1024,
                 ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
-    "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
+    "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke"), ("rootfs/bin/rtchild", "apps/rtchild")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
                ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt")], 1024, []),
 }

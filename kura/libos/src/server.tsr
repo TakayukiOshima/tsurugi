@@ -1,6 +1,6 @@
 //! root task が各サーバに渡すもの（スロットの配置と起動情報のページ）
 
-/// サーバの CNode（256 スロット、ガード 56 ビット）の固定スロット
+/// サーバの CNode（4096 スロット、ガード 52 ビット）の固定スロット
 pub const S_CNODE: u64 = 1
 /// 自分のサービスの Endpoint（受信用）
 pub const S_SERVICE: u64 = 2
@@ -13,13 +13,17 @@ pub const S_TCB: u64 = 5
 pub const S_VSPACE: u64 = 6
 pub const S_UNTYPED: u64 = 7
 pub const S_SCHED_CONTROL: u64 = 9
+/// spawn_mib のサーバだけ：子プロセス用の Untyped（子を消すたびに revoke してまとめて回収する）
+pub const S_SPAWN_UNTYPED: u64 = 10
+/// 子プロセスだけ：親への Endpoint（終了の知らせ）
+pub const S_PARENT: u64 = 11
 /// devices = true のサーバ：デバイス Untyped の先頭のスロット
 pub const S_DEVICE_UNTYPED: u64 = 32
 /// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
 pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
 pub const S_FREE: u64 = 64
-pub const SERVER_CNODE_BITS: u64 = 8
+pub const SERVER_CNODE_BITS: u64 = 12
 
 /// 起動情報のページ（BOOTINFO_VA に読取専用でマップ）
 pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
@@ -50,6 +54,15 @@ pub struct ServerInfo {
     pub dev_bits: [16]u64
     /// PCI Express の設定空間（ECAM）の物理アドレス（devices = true のサーバだけ。なければ 0）
     pub pcie_ecam: u64
+    /// サーバの優先度と CPU 予算（子プロセスに同じ値を使う）
+    pub priority: u64
+    pub budget_us: u64
+    pub period_us: u64
+    /// spawn_mib のサーバ：子プロセス用の Untyped の大きさ（ビット数、なければ 0）
+    pub spawn_bits: u64
+    /// 子プロセスだけ：親と共有する領域（引数・環境変数・ファイル・結果の受け渡し）
+    pub child_region_va: u64
+    pub child_region_len: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

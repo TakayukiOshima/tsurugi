@@ -1,0 +1,28 @@
+//! 子プロセスの試験：引数・環境変数・標準入力・作業ディレクトリのファイルを読み、結果を標準出力とファイルに書いて終了コード 3 で終わる。
+//! 引数が panic ならパニックし、loop なら終わらない（時間切れの試験）
+
+extern "C" {
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+}
+
+fn main() {
+    let args = std.env.args()
+    if args.len() > 1 && args[1].as_str() == "panic" { panic("child panics on purpose") }
+    if args.len() > 1 && args[1].as_str() == "loop" { loop {} }
+    let mut input = Vec[u8].new()
+    let mut buf = [0u8; 64]
+    loop {
+        // SAFETY: buf は 64 バイトの書込み可能な領域
+        let n = unsafe { read(0, &mut buf as *mut u8, 64) }
+        if n <= 0 { break }
+        input.extend_from_slice(&buf[0..n as usize])
+    }
+    let x = std.env.var("CHILD_X").unwrap_or(String.from("?"))
+    let inf = std.fs.read_to_string("in.txt").unwrap_or(String.from("(none)"))
+    println("child: args={} x={} stdin={} in={} cwd={}", args.len(), x, String.from_utf8_lossy(input.as_slice()), inf, std.fs.current_dir().ok().unwrap_or(String.new()))
+    eprintln("child: to stderr")
+    let _ = std.fs.write("out.txt", format("{}+{}", inf, x).as_str())
+    let _ = std.fs.create_dir_all("sub")
+    let _ = std.fs.write("sub/deep.txt", "deep")
+    std.process.exit(3)
+}

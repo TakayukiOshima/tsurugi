@@ -23,6 +23,8 @@ const SLOT_SCRATCH: u64 = 902
 /// サーバ i の Untyped（予算）とサービス Endpoint
 fn slot_untyped(i: u64) -> u64 { 920 + i }
 fn slot_service(i: u64) -> u64 { 940 + i }
+/// サーバ i の子プロセス用 Untyped（spawn_mib）
+fn slot_spawn(i: u64) -> u64 { 960 + i }
 /// サーバ i のオブジェクトを置くスロットの範囲（256 個ずつ）
 /// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバにも足りるよう 2048）
 const SERVER_SLOTS: u64 = 2048
@@ -200,7 +202,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     let cn = b.make(kura_abi.OBJ_CNODE, server.SERVER_CNODE_BITS)
     let cn_g = b.take()
     // ガード（64 - 8 ビット）付きの CNode ケイパビリティ（CPtr = スロット番号）
-    check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, (56u64 << 58)), "mint cnode guard")
+    check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, ((64 - server.SERVER_CNODE_BITS) << 58)), "mint cnode guard")
     b.vs = b.make(kura_abi.OBJ_VSPACE, 0)
     let tcb = b.make(kura_abi.OBJ_TCB, 0)
     let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
@@ -270,6 +272,12 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.heap_len = p.heap_mib * 1048576
     info.dev_count = 0
     info.pcie_ecam = if p.devices { bi().pcie_ecam } else { 0 }
+    info.priority = p.priority
+    info.budget_us = p.budget_us
+    info.period_us = p.period_us
+    info.spawn_bits = if p.spawn_mib > 0 { bits_for_mib(p.spawn_mib) } else { 0 }
+    info.child_region_va = 0
+    info.child_region_len = 0
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
@@ -310,12 +318,23 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
     }
-    if p.devices {
-        // デバイスを扱うサーバ：自分の VSpace（ページ表を足す）、DMA とページ表用の Untyped（8 MiB）、デバイス Untyped の複製
+    if p.devices || p.spawn_mib > 0 {
+        // デバイスを扱う・子プロセスを作るサーバ：自分の VSpace（ページ表を足す）、DMA とページ表用の Untyped（8 MiB）
         check(inv.copy(cn, server.S_VSPACE, ROOT_CN, b.vs, kura_abi.R_ALL), "copy vspace (devices)")
         let u = b.take()
         check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 23, ROOT_CN, u, 1), "dma untyped")
         check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move dma untyped")
+    }
+    if p.spawn_mib > 0 {
+        // 子プロセス：自分の TCB（優先度の権限）・SchedControl・子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って移す。
+        // サーバを消すときは親を revoke すれば子プロセスの分もまとめて戻る）
+        check(inv.copy(cn, server.S_TCB, ROOT_CN, tcb, kura_abi.R_ALL), "copy tcb (spawn)")
+        check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control (spawn)")
+        let su = b.take()
+        check(inv.retype(slot_spawn(i), kura_abi.OBJ_UNTYPED, bits_for_mib(p.spawn_mib), ROOT_CN, su, 1), "spawn untyped")
+        check(inv.move_cap(cn, server.S_SPAWN_UNTYPED, ROOT_CN, su), "move spawn untyped")
+    }
+    if p.devices {
         let mut d: u64 = 0
         let mut k = bi().untyped_start
         while k < bi().untyped_end && d < 16 {
@@ -369,6 +388,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
 /// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
 fn destroy(i: u64) {
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
+    let _ = inv.revoke(ROOT_CN, slot_spawn(i))
     let mut s = slot_base(i)
     while s < slot_base(i) + SERVER_SLOTS {
         inv.delete(ROOT_CN, s)
@@ -412,6 +432,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     while i < n as u64 {
         check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, slot_service(i)), "service endpoint")
         check(alloc_general(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].memory_mib), slot_untyped(i)), "server untyped (memory_mib)")
+        if ps[i as usize].spawn_mib > 0 { check(alloc_general(kura_abi.OBJ_UNTYPED, bits_for_mib(ps[i as usize].spawn_mib), slot_spawn(i)), "spawn untyped (spawn_mib)") }
         i += 1
     }
     // 依存順（ポリシーに書いた順）に起動する

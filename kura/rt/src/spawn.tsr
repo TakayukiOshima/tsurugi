@@ -1,0 +1,352 @@
+//! 子プロセス：Kura の ELF を読み込み、自分の CSpace と VSpace を持つ別のスレッドとして動かして、終わるのを待つ。
+//! policy で spawn_mib を持つサーバ（Tsumugi）が、アプリの操作を呼ぶたびに使う（std.process.Command.output の Kura 版）。
+//!
+//! 子には、親と共有する領域（CHILD_REGION_VA）で引数・環境変数・作業ディレクトリ・標準入力と、共有するディレクトリ
+//! （作業ディレクトリなど）の中身を渡す。子は終わるときに、終了コード・標準出力・標準エラー出力・共有ディレクトリの中身を
+//! 同じ領域に書き、親への Endpoint で知らせる。子が壊れたときはフォールトが親に届く。
+//! 子のオブジェクトはすべて子プロセス用の Untyped（S_SPAWN_UNTYPED）から作り、終わったら revoke でまとめて消す。
+
+use kura_libos.{inv, server, sys, io}
+use kura_abi
+use kura_abi.elf
+use kura_rt.dev
+use kura_rt.fs
+
+const SLOT_FIRST: u64 = 1024
+const SLOT_END: u64 = 4096
+const SLOT_TMP: u64 = 1020
+const SLOT_FAULT: u64 = 1021
+/// 親の空間：子のページに書き込むための窓と、共有領域
+const PARENT_SCRATCH_VA: u64 = 0x0000_5200_0000_0000
+const PARENT_REGION_VA: u64 = 0x0000_5300_0000_0000
+/// 子の空間
+pub const CHILD_REGION_VA: u64 = 0x0000_6800_0000_0000
+const REGION_FRAMES: u64 = 4
+const CHILD_HEAP_FRAMES: u64 = 16
+const CHILD_STACK_FRAMES: u64 = 2
+const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
+const MAGIC_IN: u64 = 0x314E_4957_5053_524B
+const MAGIC_OUT: u64 = 0x3154_554F_5053_524B
+const BADGE_EXIT: u64 = 1
+const BADGE_FAULT: u64 = 2
+/// 子の識別番号（ServerInfo.id）
+static mut SEQ: u64 = 1000
+
+pub fn available() -> bool { server.info().spawn_bits > 0 }
+
+/// 子プロセスの結果
+pub struct Outcome {
+    pub status: i32
+    pub out: Vec[u8]
+    pub err: Vec[u8]
+    pub timed_out: bool
+}
+
+// ---------------- 共有領域の読み書き ----------------
+
+pub struct Writer { base: u64, cap: u64, pos: u64, pub overflow: bool }
+
+impl Writer {
+    pub fn new(base: u64, cap: u64) -> Writer { Writer { base: base, cap: cap, pos: 0, overflow: false } }
+    pub fn u64(&mut self, v: u64) {
+        if self.pos + 8 > self.cap { self.overflow = true; return }
+        // SAFETY: base から cap バイトは書込み可能な共有領域
+        unsafe { *((self.base + self.pos) as *mut u64) = v }
+        self.pos += 8
+    }
+    pub fn bytes(&mut self, b: &[]u8) {
+        if self.pos + 8 + b.len() as u64 > self.cap { self.overflow = true; return }
+        self.u64(b.len() as u64)
+        // SAFETY: 上で大きさを確かめた
+        unsafe { std.intrinsics.copy_nonoverlapping(b.as_ptr(), (self.base + self.pos) as *mut u8, b.len()) }
+        self.pos += b.len() as u64
+    }
+    pub fn strings(&mut self, v: &Vec[String]) { self.u64(v.len() as u64); for s in v.iter() { self.bytes(s.as_bytes()) } }
+}
+
+pub struct Reader { base: u64, cap: u64, pos: u64 }
+
+impl Reader {
+    pub fn new(base: u64, cap: u64) -> Reader { Reader { base: base, cap: cap, pos: 0 } }
+    pub fn u64(&mut self) -> Option[u64] {
+        if self.pos + 8 > self.cap { return None }
+        // SAFETY: base から cap バイトは読込み可能な共有領域
+        let v = unsafe { *((self.base + self.pos) as *const u64) }
+        self.pos += 8
+        Some(v)
+    }
+    pub fn bytes(&mut self) -> Option[Vec[u8]] {
+        let n = self.u64()?
+        if n > self.cap - self.pos { return None }
+        // SAFETY: 上で大きさを確かめた
+        let v = Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.base + self.pos) as *const u8, n as usize) })
+        self.pos += n
+        Some(v)
+    }
+    pub fn strings(&mut self) -> Option[Vec[String]] {
+        let n = self.u64()?
+        if n > 100000 { return None }
+        let mut v = Vec.new()
+        let mut i = 0u64
+        while i < n { v.push(String.from_utf8_lossy(self.bytes()?.as_slice())); i += 1 }
+        Some(v)
+    }
+}
+
+/// 共有するディレクトリの中身を書く（パス・内容の組の並び）
+pub fn write_files(w: &mut Writer, dirs: &Vec[String]) {
+    let mut all = Vec.new()
+    for d in dirs.iter() { for f in fs.files_under(d.as_str()).into_iter() { if !all.contains(&f) { all.push(f) } } }
+    w.u64(all.len() as u64)
+    for f in all.iter() { w.bytes(f.as_bytes()); w.bytes(fs.read(f.as_str()).unwrap_or(Vec.new()).as_slice()) }
+}
+
+pub fn read_files(r: &mut Reader) -> Option[Vec[(String, Vec[u8])]] {
+    let n = r.u64()?
+    let mut v = Vec.new()
+    let mut i = 0u64
+    while i < n { let p = String.from_utf8_lossy(r.bytes()?.as_slice()); let d = r.bytes()?; v.push((p, d)); i += 1 }
+    Some(v)
+}
+
+// ---------------- 親の側 ----------------
+
+struct Builder { next: u64, ok: bool }
+
+impl Builder {
+    fn take(&mut self) -> u64 {
+        let s = self.next
+        self.next += 1
+        if self.next > SLOT_END { self.ok = false; return SLOT_END - 1 }
+        s
+    }
+    fn make(&mut self, typ: u64, bits: u64) -> u64 {
+        let s = self.take()
+        if inv.retype(server.S_SPAWN_UNTYPED, typ, bits, server.S_CNODE, s, 1) != kura_abi.OK { self.ok = false }
+        s
+    }
+    /// 子の空間に写す（途中の表は子プロセス用の Untyped から作る）
+    fn map(&mut self, frame: u64, vs: u64, va: u64, perm: u64) {
+        let mut tries = 0
+        loop {
+            let e = inv.frame_map(frame, vs, va, perm)
+            if e == kura_abi.OK { return }
+            if e != kura_abi.E_FAILED_LOOKUP || tries > 3 { self.ok = false; return }
+            let pt = self.make(kura_abi.OBJ_PAGE_TABLE, 0)
+            let _ = inv.pt_map(pt, vs, va)
+            tries += 1
+        }
+    }
+    /// 子の Frame（4 KiB）に書く：複製を自分の空間の窓に写して書く
+    fn fill(&mut self, frame: u64, data: &[]u8, off: u64) {
+        if inv.copy(server.S_CNODE, SLOT_TMP, server.S_CNODE, frame, kura_abi.R_ALL) != kura_abi.OK { self.ok = false; return }
+        if !dev.map_at(SLOT_TMP, PARENT_SCRATCH_VA, kura_abi.MAP_RW) { self.ok = false; let _ = inv.delete(server.S_CNODE, SLOT_TMP); return }
+        let n = if data.len() as u64 > 4096 - off { 4096 - off } else { data.len() as u64 }
+        // SAFETY: PARENT_SCRATCH_VA に 4 KiB の Frame を写した
+        unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr(), (PARENT_SCRATCH_VA + off) as *mut u8, n as usize) }
+        let _ = inv.frame_unmap(SLOT_TMP)
+        let _ = inv.delete(server.S_CNODE, SLOT_TMP)
+    }
+}
+
+/// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
+pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64) -> Option[Outcome] {
+    if !available() { return None }
+    let img = fs.read(path)?
+    let el = elf.parse(img.as_slice())?
+    let me = server.info()
+    let mut b = Builder { next: SLOT_FIRST, ok: true }
+    // ---- オブジェクト ----
+    let cn = b.make(kura_abi.OBJ_CNODE, 8)
+    let cn_g = b.take()
+    if inv.mint(server.S_CNODE, cn_g, server.S_CNODE, cn, kura_abi.R_ALL, (56u64 << 58)) != kura_abi.OK { b.ok = false }
+    let vs = b.make(kura_abi.OBJ_VSPACE, 0)
+    let tcb = b.make(kura_abi.OBJ_TCB, 0)
+    let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
+    let infof = b.make(kura_abi.OBJ_FRAME, 12)
+    let ep = b.make(kura_abi.OBJ_ENDPOINT, 0)
+    if !b.ok { cleanup(); return None }
+    // ---- ELF（W^X を守る） ----
+    let mut i = 0u64
+    while i < el.phnum && b.ok {
+        let ph = match elf.phdr(img.as_slice(), &el, i) { Some(x) => x, None => { cleanup(); return None } }
+        if ph.kind == elf.PT_LOAD {
+            let w = ph.flags & elf.PF_W != 0
+            let x = ph.flags & elf.PF_X != 0
+            if w && x { cleanup(); return None }
+            let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+            let mut va = ph.vaddr & !4095
+            while va < ph.vaddr + ph.memsz && b.ok {
+                let f = b.make(kura_abi.OBJ_FRAME, 12)
+                let lo = if va > ph.vaddr { va } else { ph.vaddr }
+                let hi = ph.vaddr + ph.filesz
+                if lo < hi && lo < va + 4096 {
+                    let end = if hi < va + 4096 { hi } else { va + 4096 }
+                    let s = (ph.offset + lo - ph.vaddr) as usize
+                    if s + (end - lo) as usize > img.len() { cleanup(); return None }
+                    b.fill(f, &img.as_slice()[s..s + (end - lo) as usize], lo - va)
+                }
+                b.map(f, vs, va, perm)
+                va += 4096
+            }
+        }
+        i += 1
+    }
+    // ---- スタック・ヒープ・IPC バッファ ----
+    let mut k = 0u64
+    while k < CHILD_STACK_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, STACK_TOP - (k + 1) * 2097152, kura_abi.MAP_RW); k += 1 }
+    k = 0
+    while k < CHILD_HEAP_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, server.HEAP_VA + k * 2097152, kura_abi.MAP_RW); k += 1 }
+    b.map(ipcbuf, vs, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
+    // ---- 共有領域：子と自分の両方に写す ----
+    k = 0
+    while k < REGION_FRAMES && b.ok {
+        let f = b.make(kura_abi.OBJ_FRAME, 21)
+        let c = b.take()
+        if inv.copy(server.S_CNODE, c, server.S_CNODE, f, kura_abi.R_ALL) != kura_abi.OK { b.ok = false }
+        if !dev.map_at(c, PARENT_REGION_VA + k * 2097152, kura_abi.MAP_RW) { b.ok = false }
+        b.map(f, vs, CHILD_REGION_VA + k * 2097152, kura_abi.MAP_RW)
+        k += 1
+    }
+    if !b.ok { cleanup(); return None }
+    let region_len = REGION_FRAMES * 2097152
+    let mut share = Vec.from_slice(&[fs.resolve(cwd)])
+    for e in env.iter() {
+        match e.find("=") { Some(p) => { let v = e.slice(p + 1, e.len()); if v.starts_with("/") && fs.is_dir(v) && v != "/" && !share.contains(&fs.resolve(v)) { share.push(fs.resolve(v)) } }, None => {} }
+    }
+    let mut w = Writer.new(PARENT_REGION_VA, region_len)
+    w.u64(MAGIC_IN)
+    w.strings(args)
+    w.strings(env)
+    w.bytes(fs.resolve(cwd).as_bytes())
+    w.bytes(stdin)
+    w.strings(&share)
+    write_files(&mut w, &share)
+    if w.overflow { cleanup(); return None }
+    // ---- 起動情報 ----
+    let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
+        heap_va: server.HEAP_VA, heap_len: CHILD_HEAP_FRAMES * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
+        priority: me.priority, budget_us: me.budget_us, period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len }
+    // SAFETY: 単一スレッド
+    info.id = unsafe { SEQ += 1; SEQ }
+    let nm = "app".as_bytes()
+    let mut c = 0usize
+    while c < nm.len() { info.name[c] = nm[c]; c += 1 }
+    // SAFETY: ServerInfo は 4 KiB に収まる値の並び
+    let ib = unsafe { std.intrinsics.slice_from_raw_parts(&info as *const server.ServerInfo as *const u8, std.mem.size_of[server.ServerInfo]()) }
+    b.fill(infof, ib, 0)
+    b.map(infof, vs, server.INFO_VA, kura_abi.MAP_R)
+    // ---- 親への口とスレッド ----
+    if inv.mint(cn, server.S_PARENT, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_EXIT) != kura_abi.OK { b.ok = false }
+    let _ = inv.delete(server.S_CNODE, SLOT_FAULT)
+    if inv.mint(server.S_CNODE, SLOT_FAULT, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
+    if inv.tcb_configure(tcb, SLOT_FAULT, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
+    if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { b.ok = false }
+    let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
+    if inv.sc_bind(sc, tcb) != kura_abi.OK { b.ok = false }
+    if !b.ok { cleanup(); return None }
+    if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { cleanup(); return None }
+    // ---- 終わるのを待つ ----
+    let start = sys.time_ns()
+    let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
+    let mut result = Outcome { status: 124, out: Vec.new(), err: Vec.new(), timed_out: true }
+    loop {
+        let now = sys.time_ns()
+        if now >= start + limit { break }
+        let r = sys.recv_timeout(ep, 0, start + limit - now)
+        if r.err() != kura_abi.OK { continue }
+        if r.badge() == BADGE_FAULT {
+            let _ = inv.tcb_suspend(tcb)
+            io.puts("kura_rt: child process faulted (label ")
+            io.hex(r.label())
+            io.puts(", addr ")
+            io.hex(r.mr(0))
+            io.puts(", rip ")
+            io.hex(r.mr(2))
+            io.puts(")\n")
+            result = Outcome { status: 139, out: Vec.new(), err: Vec.new(), timed_out: false }
+            break
+        }
+        if r.badge() == BADGE_EXIT {
+            let _ = inv.tcb_suspend(tcb)
+            match read_outcome(&share) { Some(o) => result = o, None => result = Outcome { status: 125, out: Vec.new(), err: Vec.new(), timed_out: false } }
+            break
+        }
+    }
+    let _ = inv.tcb_suspend(tcb)
+    cleanup()
+    Some(result)
+}
+
+/// 子が書いた結果を読み、共有したディレクトリの中身を置き換える
+fn read_outcome(share: &Vec[String]) -> Option[Outcome] {
+    let mut r = Reader.new(PARENT_REGION_VA, REGION_FRAMES * 2097152)
+    if r.u64()? != MAGIC_OUT { return None }
+    let status = r.u64()? as i32
+    let out = r.bytes()?
+    let err = r.bytes()?
+    let files = read_files(&mut r)?
+    for d in share.iter() { for f in fs.files_under(d.as_str()).iter() { fs.remove(f.as_str()) } }
+    for f in files.iter() {
+        let mut inside = false
+        for d in share.iter() { if f.0.starts_with(format("{}/", d).as_str()) { inside = true } }
+        if inside { fs.put(f.0.as_str(), f.1.as_slice()) }
+    }
+    Some(Outcome { status: status, out: out, err: err, timed_out: false })
+}
+
+/// 子のオブジェクトをすべて消す（子プロセス用の Untyped を revoke すると、そこから作ったものがすべて消え、自分の空間の写しも外れる）
+fn cleanup() {
+    let _ = inv.delete(server.S_CNODE, SLOT_TMP)
+    let _ = inv.delete(server.S_CNODE, SLOT_FAULT)
+    let _ = inv.revoke(server.S_CNODE, server.S_SPAWN_UNTYPED)
+    let mut s = SLOT_FIRST
+    while s < SLOT_END { let _ = inv.delete(server.S_CNODE, s); s += 1 }
+}
+
+// ---------------- 子の側 ----------------
+
+/// 子として起動したか
+pub fn is_child() -> bool { server.info().child_region_len > 0 }
+
+/// 子の入力（親が書いたもの）
+pub struct ChildInput { pub args: Vec[String], pub env: Vec[String], pub cwd: String, pub stdin: Vec[u8], pub share: Vec[String] }
+
+pub fn read_input() -> Option[ChildInput] {
+    let i = server.info()
+    let mut r = Reader.new(i.child_region_va, i.child_region_len)
+    if r.u64()? != MAGIC_IN { return None }
+    let args = r.strings()?
+    let env = r.strings()?
+    let cwd = String.from_utf8_lossy(r.bytes()?.as_slice())
+    let stdin = r.bytes()?
+    let share = r.strings()?
+    let files = read_files(&mut r)?
+    for f in files.iter() { fs.put(f.0.as_str(), f.1.as_slice()) }
+    for d in share.iter() { fs.mkdir_p(d.as_str()) }
+    fs.set_cwd(cwd.as_str())
+    Some(ChildInput { args: args, env: env, cwd: cwd, stdin: stdin, share: share })
+}
+
+/// 子の終わり：結果を共有領域に書いて親に知らせる（戻らない）
+pub fn finish(code: i32, out: &[]u8, err: &[]u8, share: &Vec[String]) -> ! {
+    let i = server.info()
+    let mut w = Writer.new(i.child_region_va, i.child_region_len)
+    w.u64(MAGIC_OUT)
+    w.u64(code as u32 as u64)
+    w.bytes(out)
+    w.bytes(err)
+    write_files(&mut w, share)
+    if w.overflow {
+        // 入りきらないときは結果だけを返す（ファイルの変更は捨てる）
+        let mut w2 = Writer.new(i.child_region_va, i.child_region_len)
+        w2.u64(MAGIC_OUT)
+        w2.u64(code as u32 as u64)
+        let o = if out.len() > 1048576 { &out[0..1048576] } else { out }
+        w2.bytes(o)
+        w2.bytes("kura_rt: output too large; file changes were discarded".as_bytes())
+        w2.u64(0)
+    }
+    loop { let _ = sys.send(server.S_PARENT, 1, 0, [0, 0, 0, 0]); sys.yield_now() }
+}

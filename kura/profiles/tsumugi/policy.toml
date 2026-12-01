@@ -22,5 +22,7 @@ stack_mib = 8
 initrd = true
 # virtio-net を直接扱う（PCI の設定空間・BAR・DMA）
 devices = true
+# アプリ（Kura 用の ELF）を子プロセスとして動かす
+spawn_mib = 64
 restart = "always"
 caps = []

@@ -125,8 +125,8 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 ## Kura の上の Tsumugi（`--profile tsumugi`）
 
 Tsumugi（`apps/tsumugi`）の中核を、ソースを変えずに Kura のサーバとして動かします。QEMU の中の Tsumugi は、Linux の上の Tsumugi と
-P2P でつながり（Noise XX・DHT）、アプリの検索・取得・配布ができます。Kura の上ではビルドできないため、アプリのビルドと AI 改修は
-接続中の Linux のノードに頼みます（下記の「委譲」）。
+P2P でつながり（Noise XX・DHT）、アプリの検索・取得・配布・実行ができます。Kura の上ではビルドできないため、アプリのビルドと AI 改修は
+接続中の Linux のノードに頼みます（下記の「委譲」）。アプリは Kura 用の ELF として受け取り、操作を呼ぶたびに子プロセスとして動かします（下記の「子プロセス」）。
 
 ```bash
 python3 kura/tools/kura.py run --profile tsumugi
@@ -138,7 +138,7 @@ python3 kura/tests/tsumugi/e2e.py
 
 `run` するとシリアルコンソールが Tsumugi の AI シェルになります（UDP 47100 はホストの 47100 に転送）。
 ホストで `tsumugi run --peer 127.0.0.1:47100` とすれば、Linux のノードとつながります。
-`e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → AI 改修の委譲 → 反映 → 新しいアプリの作成までを確かめます。
+`e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → Kura の上での操作の実行 → AI 改修の委譲 → 反映と実行 → 新しいアプリの作成と実行までを確かめます。
 
 | 層 | 内容 |
 |---|---|
@@ -158,6 +158,9 @@ python3 kura/tests/tsumugi/e2e.py
 | BootInfo の `pcie_ecam` | ACPI の MCFG から得た ECAM の物理アドレス |
 | デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
 | policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
+| policy の `spawn_mib` | 子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って `S_SPAWN_UNTYPED` に移す）と、自分の TCB・SchedControl・VSpace を渡す |
+| 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
+| サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
 
@@ -173,9 +176,25 @@ Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使え
 
 ビルド結果（マニフェスト・テスト結果）は頼まれたノードの申告で、手元では検証できません。カードには頼んだ先を表示します。
 
+### 子プロセス（`kura/rt/src/spawn.tsr`）
+
+`spawn_mib` を持つサーバでは、`std.process.Command.output()` が Kura の ELF を子プロセスとして動かします（RAM のファイルシステムにある ELF）。
+
+1. 子の CNode・VSpace・TCB・SchedContext・ELF のページ・スタック・ヒープ（32 MiB）を子プロセス用の Untyped から作る（W^X を守る）
+2. 親と子の両方に写す共有領域（8 MiB）に、引数・環境変数・作業ディレクトリ・標準入力と、共有するディレクトリ（作業ディレクトリと、環境変数で渡したディレクトリ）の中身を書く
+3. 子の kura_rt はそれを読んで動き、終わると終了コード・標準出力・標準エラー出力・共有ディレクトリの中身を書いて、親への Endpoint で知らせる。パニックは終了コード 101、フォールトは 139、時間切れは timed_out
+4. 親は共有ディレクトリの中身を子の結果で置き換え、子プロセス用の Untyped を revoke してすべてを回収する
+
+子が見られるのは共有したディレクトリだけで、ネットワークは使えません（Tsumugi のアプリは作業ディレクトリが専用領域）。
+子の優先度と CPU 予算は親と同じです。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます。
+
+Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼むときに Kura 用の ELF も作ってもらいます。頼まれた Linux のノードは、
+通常のビルドと試験のあとで、同じソースに `[target] kind = "freestanding"` と `kura_rt` への依存を足して Kura 用にビルドし（`TSUMUGI_KURA`、
+既定は SDK の隣の `kura/`）、ELF を一時的な ID で渡します。Kura のノードは少しずつ取り寄せ、SHA-256 を確かめてから保存します。
+
 ### 制限
 
-- アプリを実行できません（Kura にはまだプロセスを作る仕組みがない）。インストール・配布・改修はできますが、`/call` は失敗します
+- 子プロセスはネットワーク（`net` 権限）と利用者のファイル以外の場所を使えません。一度に 1 つだけ動きます
 - ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
 - コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
 - 割込みを使わずポーリングで待つため、待っている間も CPU を使います
@@ -197,5 +216,5 @@ Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使え
 ## 今後の作業
 
 SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
-プロセスの生成（Tsumugi のアプリの実行）、
+子プロセスのネットワークと同時実行、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
