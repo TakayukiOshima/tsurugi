@@ -635,7 +635,7 @@ impl Tcx {
                     self.adts.insert(d, Rc::new(a));
                 }
                 DefKind::Fn | DefKind::AssocFn => self.compute_fn_sig(d),
-                DefKind::Const => {
+                DefKind::Const | DefKind::Static => {
                     if let DefAst::Const(c) = self.def(d).ast.clone() {
                         if let Some(t) = &c.ty {
                             let scope = self.scope_for(d);

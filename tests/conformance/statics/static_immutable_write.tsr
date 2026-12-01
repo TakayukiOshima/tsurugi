@@ -1,0 +1,5 @@
+// expect: error E3012
+static LIMIT: u64 = 10
+fn main() {
+    unsafe { LIMIT = 11 }
+}

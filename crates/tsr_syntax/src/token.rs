@@ -23,7 +23,7 @@ pub enum K {
     KwFn, KwLet, KwMut, KwStruct, KwEnum, KwTrait, KwImpl, KwType, KwMatch, KwIf, KwElse,
     KwWhile, KwFor, KwIn, KwLoop, KwBreak, KwContinue, KwReturn, KwPub, KwUse, KwAs,
     KwUnsafe, KwAsync, KwAwait, KwComptime, KwExtern, KwSelfValue, KwSelfType, KwTrue,
-    KwFalse, KwConst, KwDyn,
+    KwFalse, KwConst, KwDyn, KwStatic,
     // reserved for future use
     KwReserved,
     // punctuation
@@ -116,6 +116,7 @@ pub fn keyword(s: &str) -> Option<K> {
         "true" => KwTrue,
         "false" => KwFalse,
         "const" => KwConst,
+        "static" => KwStatic,
         "dyn" => KwDyn,
         "macro" | "yield" | "try" | "virtual" => KwReserved,
         "_" => Underscore,

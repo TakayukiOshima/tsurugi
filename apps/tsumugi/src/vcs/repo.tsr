@@ -427,9 +427,7 @@ pub fn diff_file_lists(old: &Vec[(String, Hash)], new: &Vec[(String, Hash)]) -> 
 fn trim_slash(s: &str) -> String { if s.ends_with("/") { String.from(s.slice(0, s.len() - 1)) } else { String.from(s) } }
 
 fn git(dir: &str, args: &[]&str) -> (i32, String) {
-    let mut c = std.process.Command.new("git")
-    c.current_dir(dir)
-    c.args(args)
+    let c = std.process.Command.new("git").current_dir(dir).args(args)
     match c.output() {
         Ok(o) => { let mut t = String.from_utf8_lossy(o.stdout.as_slice()); t.push_str(String.from_utf8_lossy(o.stderr.as_slice()).as_str()); (o.status, t) }
         Err(_) => (-1, String.new()),

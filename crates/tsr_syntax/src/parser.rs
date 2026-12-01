@@ -406,11 +406,21 @@ impl<'a> Parser<'a> {
                 let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
                 self.expect(K::Eq)?;
                 let value = self.expr()?;
-                ItemKind::Const(Rc::new(ConstDef { name, ty, value }))
+                ItemKind::Const(Rc::new(ConstDef { name, ty, value, static_mut: None }))
+            }
+            K::KwStatic => {
+                self.bump();
+                let mutable = self.eat(K::KwMut);
+                let name = self.ident()?;
+                self.expect(K::Colon)?;
+                let ty = Some(self.ty()?);
+                self.expect(K::Eq)?;
+                let value = self.expr()?;
+                ItemKind::Static(Rc::new(ConstDef { name, ty, value, static_mut: Some(mutable) }))
             }
             K::KwUse => ItemKind::Use(Rc::new(self.use_decl()?)),
             _ => {
-                self.expected("item (fn, struct, enum, trait, impl, type, const, use)");
+                self.expected("item (fn, struct, enum, trait, impl, type, const, static, use)");
                 return Err(());
             }
         };
@@ -1082,7 +1092,7 @@ impl<'a> Parser<'a> {
                 self.end_stmt()?;
                 Ok(Stmt::Let { pat, ty, init, span })
             }
-            K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst => {
+            K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst | K::KwStatic => {
                 Ok(Stmt::Item(self.item()?))
             }
             K::KwUnsafe if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),

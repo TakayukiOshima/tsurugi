@@ -32,6 +32,8 @@ pub const T_DISAPPEAR: u64 = 13
 pub const T_BACKUP_DEPOSIT: u64 = 14
 /// 招待の受け入れ（X3DH の初回メッセージの中身。受け入れ側の情報を伝える）
 pub const T_HANDSHAKE: u64 = 15
+/// ID の作り直し（F-K-04）：旧 ID 鍵で署名した新しい ID の通知
+pub const T_ID_CHANGE: u64 = 16
 
 // 制御ストリームのフレーム（3.4）
 pub const F_HELLO: u64 = 1
@@ -52,6 +54,13 @@ pub const F_VERSION_INFO: u64 = 16
 /// メッセージ用の単方向ストリームに入る Envelope
 pub const F_ENVELOPE: u64 = 20
 pub const F_GROUP_SYNC_DATA: u64 = 21
+/// 連絡先一覧のバックアップの受け取り（基本設計書 4.2 の復元）
+pub const F_BACKUP_FETCH: u64 = 22
+pub const F_BACKUP_DATA: u64 = 23
+/// 到達性の確認（詳細設計書 6.1）は DHT のメッセージで行う
+pub const F_RESERVED_24: u64 = 24
+/// 更新パッケージの要求（基本設計書 13.2 の手順 2：直接接続の連絡先から）
+pub const F_UPDATE_REQUEST: u64 = 25
 
 // Hello の対応機能
 pub const FEAT_RELAY: u64 = 1
@@ -308,7 +317,8 @@ impl Invite {
     /// 署名を検証する（期限は呼出し側で確認する）
     pub fn from_code(code: &str) -> Option[Invite] {
         let t = code.trim()
-        if !t.starts_with("fumi:") || t.len() > 4096 { return None }
+        // QR では英数字モードに収めるため大文字（FUMI:…）で表す
+        if !(t.starts_with("fumi:") || t.starts_with("FUMI:")) || t.len() > 4096 { return None }
         let raw = fumi.base.enc.unbase32(t.slice(5, t.len()))?
         let c = Cbor.decode(raw.as_slice()).ok()?
         if c.uint(0)? != 1 { return None }
@@ -372,6 +382,40 @@ impl CertBinding {
     }
 }
 
+/// ID の作り直しの証明：旧 ID 鍵が新しい ID 鍵に署名したもの
+@derive(Debug, Clone, Eq)
+pub struct IdProof {
+    pub old_id: crypto.Key
+    pub new_id: crypto.Key
+    pub sig: Vec[u8]
+}
+
+impl IdProof {
+    fn body(old_id: &crypto.Key, new_id: &crypto.Key) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, old_id)
+        m.b(1, new_id)
+        m.encode()
+    }
+    pub fn make(old: &crypto.SignKey, new_id: &crypto.Key) -> IdProof {
+        let sig = sign_labeled(old, "fumi-idchange-v1", IdProof.body(&old.public, new_id).as_slice())
+        IdProof { old_id: old.public, new_id: *new_id, sig: Vec.from_slice(&sig) }
+    }
+    pub fn verify(&self) -> bool { verify_labeled(&self.old_id, "fumi-idchange-v1", IdProof.body(&self.old_id, &self.new_id).as_slice(), self.sig.as_slice()) }
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, &self.old_id)
+        m.b(1, &self.new_id)
+        m.b(2, self.sig.as_slice())
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[IdProof] {
+        let p = IdProof { old_id: c.key32(0)?, new_id: c.key32(1)?, sig: c.fixed(2, 64)? }
+        if !p.verify() { return None }
+        Some(p)
+    }
+}
+
 @derive(Debug, Clone)
 pub struct Hello {
     pub binding: CertBinding
@@ -385,6 +429,10 @@ pub struct Hello {
     pub listen_port: u64
     /// 自分の公開アドレス一覧
     pub addrs: Vec[String]
+    /// ID を作り直した場合、旧 ID からの証明（F-K-04）
+    pub id_proof: Option[IdProof]
+    /// 現在の鍵一式（署名付き事前鍵のみ。相手がこちらとの X3DH を始められるようにする）
+    pub bundle: Option[Vec[u8]]
 }
 
 impl Hello {
@@ -401,6 +449,8 @@ impl Hello {
         let mut a = Vec.new()
         for s in self.addrs.iter() { a.push(Cbor.Text(s.clone())) }
         m.put(6, Cbor.Array(a))
+        match &self.id_proof { Some(p) => m.put(7, p.to_cbor()), None => {} }
+        match &self.bundle { Some(b) => m.b(8, b.as_slice()), None => {} }
         m.encode()
     }
     pub fn decode(b: &[]u8) -> Option[Hello] {
@@ -421,7 +471,11 @@ impl Hello {
             if s.len() > 64 { return None }
             addrs.push(s.clone())
         }
-        Some(Hello { binding: CertBinding.from_cbor(c.get(0)?)?, version: c.uint(1)?, features: features, passphrase: pass, observed: observed, listen_port: port, addrs: addrs })
+        let proof = match c.get(7) { Some(x) => Some(IdProof.from_cbor(x)?), None => None }
+        let binding = CertBinding.from_cbor(c.get(0)?)?
+        match &proof { Some(p) => if p.new_id != binding.device_list.id_key { return None }, None => {} }
+        let bundle = match c.get(8) { Some(x) => { let b = x.as_bytes()?; if b.len() > 4096 { return None }; Some(b.clone()) }, None => None }
+        Some(Hello { binding: binding, version: c.uint(1)?, features: features, passphrase: pass, observed: observed, listen_port: port, addrs: addrs, id_proof: proof, bundle: bundle })
     }
     pub fn has(&self, f: u64) -> bool { self.features.contains(&f) }
 }

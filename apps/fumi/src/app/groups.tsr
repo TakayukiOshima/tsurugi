@@ -376,7 +376,7 @@ impl Node {
             let n = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[db.blob(p.id.as_slice()), db.blob(g.id.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_TEXT as i64), db.text(text.as_str()),
                   db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)]).unwrap_or(0)
-            if n > 0 { self.say(format("[gmsg] {}/{}: {}", g.state.name, c.label(), text)) }
+            if n > 0 { self.say(format("[gmsg] {}/{}: {}", g.state.name, c.label(), text)); self.emit_message("message.received", p.id.as_slice()) }
         }
         self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
     }

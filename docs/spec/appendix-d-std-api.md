@@ -83,6 +83,10 @@ pub enum Result[T, E]
 - `pub fn map[U](self, f: fn(T) -> U) -> Result[U, E]`
 - `pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F]`
 
+**`impl[T: std.fmt.Debug, E] Result[T, E]`**
+
+- `@track_caller pub fn unwrap_err(self) -> E` — Err の中身を取り出す。Ok ならパニックする（主に試験で使う）
+
 **`impl[T, E: std.fmt.Debug] Result[T, E]`**
 
 - `@track_caller pub fn unwrap(self) -> T`
@@ -206,6 +210,10 @@ pub trait Clone
 **`impl[A: Clone, B: Clone, C: Clone] Clone for (A, B, C)`**
 
 - `fn clone(&self) -> (A, B, C)`
+
+**`impl[A: Clone, B: Clone, C: Clone, D: Clone] Clone for (A, B, C, D)`**
+
+- `fn clone(&self) -> (A, B, C, D)`
 
 ## `std.marker`
 
@@ -882,6 +890,7 @@ pub struct IterMut['a, T]
 - `pub fn ends_with(&self, p: &str) -> bool`
 - `pub fn find(&self, p: &str) -> Option[usize]`
 - `pub fn contains(&self, p: &str) -> bool`
+- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
@@ -1329,31 +1338,78 @@ pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
 main が Err を返したときの報告（終了コード 1）
 
 ```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ExitStatus
+```
+子プロセスの終わり方
+
+**`impl ExitStatus`**
+
+- `pub fn success(&self) -> bool`
+
+```tsurugi
+pub struct Child
+```
+起動した子プロセス
+
+**`impl Child`**
+
+- `pub fn id(&self) -> i64`
+- `pub fn try_wait(&mut self) -> Option[ExitStatus]` — 終わっていれば終わり方を返す（待たない）
+- `pub fn wait(&mut self) -> Option[ExitStatus]` — 終わるまで待つ
+- `pub fn kill(&mut self) -> bool` — 終了を求める（SIGTERM）
+
+```tsurugi
 @derive(Debug, Clone)
 pub struct Output
 ```
-子プロセスの実行結果
+子プロセスの実行結果（output の戻り値）
 
 **`impl Output`**
 
 - `pub fn success(&self) -> bool`
 
 ```tsurugi
-@derive(Debug, Clone)
 pub struct Command
 ```
-子プロセスの起動設定。`Command.new("tsr")` に引数などを足してから `output()` で実行する
+起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。 spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output だけが使う）
 
 **`impl Command`**
 
 - `pub fn new(program: &str) -> Command`
-- `pub fn arg(&mut self, a: &str)`
-- `pub fn args(&mut self, a: &[]&str)`
-- `pub fn current_dir(&mut self, dir: &str)` — 作業ディレクトリ（空なら親と同じ）
-- `pub fn env(&mut self, key: &str, value: &str)` — 環境変数を追加・上書きする
-- `pub fn stdin(&mut self, data: &[]u8)` — 標準入力に渡すデータ
-- `pub fn timeout_ms(&mut self, ms: u64)` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
-- `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待つ。起動できなければ Err
+- `pub fn arg(mut self, a: &str) -> Command`
+- `pub fn args(mut self, a: &[]&str) -> Command`
+- `pub fn current_dir(mut self, dir: &str) -> Command` — 作業ディレクトリ（空なら親と同じ）
+- `pub fn env(mut self, key: &str, value: &str) -> Command` — 環境変数を追加・上書きする
+- `pub fn stdin(mut self, data: &[]u8) -> Command` — 標準入力に渡すデータ
+- `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+- `pub fn spawn(&self) -> Result[Child, std.error.Error]`
+- `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
+
+```tsurugi
+pub fn id() -> i64
+```
+現在のプロセスの ID
+
+```tsurugi
+pub struct Supervisor
+```
+子プロセスを監視し、異常終了したら再起動する（L-E-06）。 window_ms の間に max_restarts 回を超えて異常終了したら、再起動をやめて諦める
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum SupervisorEvent
+```
+Supervisor.poll の結果
+
+**`impl Supervisor`**
+
+- `pub fn new(command: Command, max_restarts: usize, window_ms: u64) -> Supervisor`
+- `pub fn start(&mut self) -> Result[(), std.error.Error]`
+- `pub fn pid(&self) -> Option[i64]`
+- `pub fn gave_up(&self) -> bool`
+- `pub fn poll(&mut self) -> SupervisorEvent` — 子プロセスの状態を確かめ、必要なら再起動する
+- `pub fn stop(&mut self)` — 子プロセスを止める
 
 ## `std.env`
 
@@ -1583,6 +1639,15 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn max(self, other: f64) -> f64`
 - `pub fn sqrt(self) -> f64`
 - `pub fn floor(self) -> f64`
+- `pub fn exp(self) -> f64` — e の self 乗
+- `pub fn ln(self) -> f64` — 自然対数
+- `pub fn sin(self) -> f64`
+- `pub fn cos(self) -> f64`
+- `pub fn tanh(self) -> f64`
+- `pub fn powf(self, e: f64) -> f64` — self の e 乗
+- `pub fn is_nan(self) -> bool`
+- `pub fn to_bits(self) -> u64` — IEEE 754 のビット列
+- `pub fn from_bits(b: u64) -> f64`
 - `pub fn to_string(self) -> String`
 
 **`impl std.clone.Clone for bool`**
@@ -1623,5 +1688,127 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_alphabetic(self) -> bool`
 - `pub fn is_whitespace(self) -> bool`
 - `pub fn to_digit(self) -> Option[u32]`
+
+## `std.atomic`
+
+アトミック型（LR-04）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。
+
+```tsurugi
+@derive(Clone, Copy, Eq, Debug)
+pub enum Ordering
+```
+メモリオーダリング（C++ / LLVM と同じ意味）
+
+```tsurugi
+pub struct AtomicU64
+```
+64 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicU32
+```
+32 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicBool
+```
+アトミックな真偽値（内部は u8）
+
+**`impl AtomicU64`**
+
+- `pub fn new(v: u64) -> AtomicU64`
+- `fn ptr(&self) -> *mut u64`
+- `pub fn load(&self, o: Ordering) -> u64`
+- `pub fn store(&self, v: u64, o: Ordering)`
+- `pub fn swap(&self, v: u64, o: Ordering) -> u64`
+- `pub fn compare_exchange(&self, current: u64, new: u64, o: Ordering) -> Result[u64, u64]` — 現在値が current なら new にする。成功なら Ok(直前の値)、失敗なら Err(現在値)
+- `pub fn fetch_add(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_or(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_and(&self, v: u64, o: Ordering) -> u64`
+
+**`impl AtomicU32`**
+
+- `pub fn new(v: u32) -> AtomicU32`
+- `fn ptr(&self) -> *mut u32`
+- `pub fn load(&self, o: Ordering) -> u32`
+- `pub fn store(&self, v: u32, o: Ordering)`
+- `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
+- `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
+
+**`impl AtomicBool`**
+
+- `pub fn new(v: bool) -> AtomicBool`
+- `fn ptr(&self) -> *mut u8`
+- `pub fn load(&self, o: Ordering) -> bool`
+- `pub fn store(&self, v: bool, o: Ordering)`
+- `pub fn swap(&self, v: bool, o: Ordering) -> bool` — v に置き換え、直前の値を返す（スピンロックの取得に使う）
+
+```tsurugi
+pub fn fence(o: Ordering)
+```
+メモリフェンス
+
+```tsurugi
+pub unsafe fn read_volatile[T](p: *const T) -> T
+```
+volatile 読み出し（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+```tsurugi
+pub unsafe fn write_volatile[T](p: *mut T, v: T)
+```
+volatile 書込み（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+## `std.math`
+
+浮動小数点の数学関数（C の libm を使う）とビット列との変換。 利用者は `x.exp()`・`x.sin()`・`f32.from_bits(b)` などのメソッドとして使う。
+
+```tsurugi
+pub const PI: f64 = 3.141592653589793
+```
+
+```tsurugi
+pub const E: f64 = 2.718281828459045
+```
+
+```tsurugi
+pub fn exp(x: f64) -> f64
+```
+
+```tsurugi
+pub fn ln(x: f64) -> f64
+```
+
+```tsurugi
+pub fn sin(x: f64) -> f64
+```
+
+```tsurugi
+pub fn cos(x: f64) -> f64
+```
+
+```tsurugi
+pub fn tanh(x: f64) -> f64
+```
+
+```tsurugi
+pub fn pow(x: f64, y: f64) -> f64
+```
+
+```tsurugi
+pub fn f64_to_bits(x: f64) -> u64
+```
+
+```tsurugi
+pub fn f64_from_bits(b: u64) -> f64
+```
+
+```tsurugi
+pub fn f32_to_bits(x: f32) -> u32
+```
+
+```tsurugi
+pub fn f32_from_bits(b: u32) -> f32
+```
 
 

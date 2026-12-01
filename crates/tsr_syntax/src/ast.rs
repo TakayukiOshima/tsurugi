@@ -73,6 +73,7 @@ pub enum ItemKind {
     Impl(Rc<ImplDef>),
     TypeAlias(Rc<TypeAlias>),
     Const(Rc<ConstDef>),
+    Static(Rc<ConstDef>),
     Use(Rc<UseDecl>),
     Extern(Rc<ExternBlock>),
 }
@@ -196,6 +197,8 @@ pub struct ConstDef {
     pub name: Ident,
     pub ty: Option<Type>,
     pub value: Expr,
+    /// `static`（`static mut` なら Some(true)）。`const` なら None
+    pub static_mut: Option<bool>,
 }
 
 #[derive(Clone, Debug)]

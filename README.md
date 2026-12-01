@@ -88,6 +88,7 @@ locales/        日英メッセージカタログ・エラー説明
 tests/          適合テスト・借用検査の反例集・UI スナップショット・差分テスト
 bench/          C との比較ベンチマーク
 docs/spec/      言語仕様 v0.2（全15章＋付録。付録C・D は実装から自動生成）
+kura/           Tsurugi で書いたマイクロカーネル Kura（カーネル・UEFI ブートローダ・サーバ・結合テスト・形式検証）
 apps/fumi/      Tsurugi で書いたピュアP2Pメッセージアプリ Fumi の通信コア（約8,500行、ゲート G3 の題材）
 apps/tsumugi/   Tsurugi で書いた P2P 分散 AI OS Tsumugi の OS 層（試作版、Linux 上で動く）
 packages/       p2p-core（Fumi と Tsumugi の共通 P2P 基盤）、tsumugi-sdk（Tsumugi のアプリ用 SDK）
@@ -109,6 +110,21 @@ libsodium・SQLCipher・msquic・OpenSSL を C FFI で使い、QUIC 上の E2E �
 開発中に見つかった言語・標準ライブラリの不具合と不足（部分的なムーブ、二段階借用、drop の漏れ、HashMap の無限ループ、`std.fs` の不足など）は本リポジトリで修正済みです。
 
 コンパイラ本体は約23,500行（Rust）。
+
+## OS：Kura
+
+[kura/](kura/README.md) は、Tsurugi で書いたケイパビリティ型マイクロカーネル Kura と、その UEFI ブートローダ・ユーザ空間のサーバ群です。
+QEMU（UEFI）上で起動し、結合テスト（詳細設計書 10.3 の T-01〜T-11）に合格します。Kura のために言語へ次を加えました（Kura 要件定義書 7章）。
+
+| 機能 | 内容 | 要件 |
+|---|---|---|
+| `static` / `static mut` | 大域変数。`static mut` は unsafe（E5003）、`@align(N)`・`@section`・`@export` | LR-04 |
+| `asm("命令", "制約", 入力…)` | インラインアセンブリ（LLVM の制約形式、unsafe のみ、E5005・E5006） | LR-03 |
+| volatile・アトミック | `std.intrinsics` の組込み関数と `std.atomic`（`AtomicU64` など、メモリオーダリング指定） | LR-04 |
+| `std = "core"` | ヒープ・OS を使う関数をコンパイル時に拒否（E5010）、`@panic_handler`（E5011）、C ランタイムなしの出力 | LR-01、LR-06、LR-07 |
+| `[target]` | `kernel`（位置独立 ELF）・`freestanding`・`uefi`（PE/COFF）、リンカスクリプト・アセンブリファイルの指定 | LR-01、LR-03 |
+
+仕様は §3.5a・§11.6a〜c・§12.2a・§13.8a に追記しています。
 
 ## テスト
 

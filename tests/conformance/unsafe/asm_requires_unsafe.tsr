@@ -1,0 +1,4 @@
+// expect: error E5005
+fn main() {
+    let t = asm("rdtsc", "={rax},~{rdx}")
+}

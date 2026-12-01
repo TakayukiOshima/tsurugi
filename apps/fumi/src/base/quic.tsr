@@ -170,24 +170,100 @@ pub fn parse_addr(a: &[]u8) -> (String, u16) {
         let mut i = 0usize
         while i < 10 { if ip[i] != 0u8 { mapped = false }; i += 1 }
         if mapped { return (format("{}.{}.{}.{}", ip[12], ip[13], ip[14], ip[15]), port) }
-        let mut s = String.new()
-        let mut k = 0usize
-        while k < 16 {
-            if k > 0 { s.push(':') }
-            s.push_str(fumi.base.enc.hex(&ip[k..k + 2]).as_str())
-            k += 2
-        }
-        return (s, port)
+        return (format_ipv6(ip), port)
     }
     (String.from("?"), port)
 }
 
-/// "a.b.c.d" とポートから QUIC_ADDR を作る。IPv4 以外・解析できない文字列は None
+/// IPv6 の文字列（"2001:db8::1" など、:: の省略を含む）を 16 バイトにする
+pub fn parse_ipv6(s: &str) -> Option[[16]u8] {
+    if s.is_empty() || s.len() > 45 { return None }
+    let mut head = Vec.new()
+    let mut tail = Vec.new()
+    let mut seen_gap = false
+    let parts_src = s
+    let gap = parts_src.find("::")
+    let (left, right) = match gap {
+        Some(g) => { seen_gap = true; (parts_src.slice(0, g), parts_src.slice(g + 2, parts_src.len())) }
+        None => (parts_src, ""),
+    }
+    if right.contains("::") { return None }
+    for (side, out) in [(left, 0u8), (right, 1u8)].iter() {
+        if side.is_empty() { continue }
+        for g in side.split(":") {
+            if g.is_empty() || g.len() > 4 { return None }
+            let mut v = 0u32
+            for ch in g.bytes() {
+                let d = if *ch >= 48u8 && *ch <= 57u8 { (*ch - 48u8) as u32 } else if *ch >= 97u8 && *ch <= 102u8 { (*ch - 87u8) as u32 } else if *ch >= 65u8 && *ch <= 70u8 { (*ch - 55u8) as u32 } else { return None }
+                v = v * 16 + d
+            }
+            if *out == 0u8 { head.push(v as u16) } else { tail.push(v as u16) }
+        }
+    }
+    let total = head.len() + tail.len()
+    if (!seen_gap && total != 8) || (seen_gap && total > 7) { return None }
+    let mut words = head.clone()
+    while words.len() + tail.len() < 8 { words.push(0u16) }
+    for t in tail.iter() { words.push(*t) }
+    let mut out = [0u8; 16]
+    let mut i = 0usize
+    while i < 8 { out[2 * i] = (words[i] >> 8) as u8; out[2 * i + 1] = (words[i] & 255u16) as u8; i += 1 }
+    Some(out)
+}
+
+/// 16 バイトの IPv6 を短い形式（最長の 0 の並びを :: にする）の文字列にする
+pub fn format_ipv6(b: &[]u8) -> String {
+    let mut w = Vec.new()
+    let mut i = 0usize
+    while i < 8 { w.push(((b[2 * i] as u16) << 8) | (b[2 * i + 1] as u16)); i += 1 }
+    let mut best_s = 8usize
+    let mut best_l = 0usize
+    let mut j = 0usize
+    while j < 8 {
+        if w[j] == 0u16 {
+            let mut k = j
+            while k < 8 && w[k] == 0u16 { k += 1 }
+            if k - j > best_l && k - j >= 2 { best_s = j; best_l = k - j }
+            j = k
+        } else { j += 1 }
+    }
+    let mut s = String.new()
+    let mut x = 0usize
+    while x < 8 {
+        if x == best_s { s.push_str("::"); x += best_l; continue }
+        if !s.is_empty() && !s.ends_with(":") { s.push(':') }
+        let h = fumi.base.enc.hex(&[(w[x] >> 8) as u8, (w[x] & 255u16) as u8])
+        let t = h.as_str().trim_start_zeros()
+        s.push_str(t.as_str())
+        x += 1
+    }
+    s
+}
+
+trait TrimZeros { fn trim_start_zeros(&self) -> String }
+impl TrimZeros for str {
+    fn trim_start_zeros(&self) -> String {
+        let b = self.as_bytes()
+        let mut i = 0usize
+        while i + 1 < b.len() && b[i] == 48u8 { i += 1 }
+        String.from(self.slice(i, b.len()))
+    }
+}
+
+/// "a.b.c.d" または IPv6 とポートから QUIC_ADDR を作る。"0.0.0.0" と "::" は両方のアドレス族を待ち受ける（family=UNSPEC）
 pub fn make_addr(ip: &str, port: u16) -> Option[[28]u8] {
     let mut a = [0u8; 28]
-    a[0] = 2u8
     a[2] = ((port >> 8) & 255u16) as u8
     a[3] = (port & 255u16) as u8
+    if ip == "0.0.0.0" || ip == "::" { return Some(a) }
+    if ip.contains(":") {
+        let v6 = parse_ipv6(ip)?
+        a[0] = 10u8
+        let mut k = 0usize
+        while k < 16 { a[8 + k] = v6[k]; k += 1 }
+        return Some(a)
+    }
+    a[0] = 2u8
     let mut i = 0usize
     for part in ip.split(".") {
         if i >= 4 { return None }
@@ -253,7 +329,7 @@ extern "C" fn listener_cb(_l: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
         let set_cb = (*t).set_callback_handler
         set_cb(conn, conn_cb, new_ctx(sh, id, 0))
         (*sh).created.push((id, conn, 1u8))
-        (*sh).events.push(QEvent.NewConnection { listener: (*c).id, conn: id, remote: format("{}:{}", remote.0, remote.1), alpn: String.from_utf8_lossy(alpn.as_slice()) })
+        (*sh).events.push(QEvent.NewConnection { listener: (*c).id, conn: id, remote: if remote.0.contains(":") { format("[{}]:{}", remote.0, remote.1) } else { format("{}:{}", remote.0, remote.1) }, alpn: String.from_utf8_lossy(alpn.as_slice()) })
         let set_cfg = (*t).connection_set_configuration
         set_cfg(conn, if use2 { (*c).server_cfg2 } else { (*c).server_cfg })
     }
@@ -511,8 +587,9 @@ impl Quic {
             }
             let _ = self.handles.insert(id, Handle { h: c, kind: 1u8 })
             let start = (*self.table).connection_start
-            // QUIC_ADDRESS_FAMILY_INET = 2
-            let st = start(c, cfg, 2u16, name.as_ptr(), port)
+            // QUIC_ADDRESS_FAMILY_INET = 2、INET6 = 10
+            let fam = if host.contains(":") { 10u16 } else { 2u16 }
+            let st = start(c, cfg, fam, name.as_ptr(), port)
             if !succeeded(st) {
                 // 失敗時も SHUTDOWN_COMPLETE が届き、そこでハンドルを閉じる
                 return Err(format("ConnectionStart failed: {}", st))
@@ -533,7 +610,7 @@ impl Quic {
         }
         if !succeeded(st) { return None }
         let (ip, port) = parse_addr(&out)
-        Some(format("{}:{}", ip, port))
+        Some(if ip.contains(":") { format("[{}]:{}", ip, port) } else { format("{}:{}", ip, port) })
     }
 
     /// ストリームを開く（bidi=false なら単方向）
@@ -777,4 +854,15 @@ fn inbound_after_failed_dial_two_alpns() {
     }
     println("connected={:?} want {} {} {}", connected, c1, c2, c3)
     assert(connected.contains(&c1) && connected.contains(&c2) && connected.contains(&c3))
+}
+
+@test
+fn ipv6_text() {
+    let a = parse_ipv6("2001:db8::1").unwrap()
+    assert(format_ipv6(&a).as_str() == "2001:db8::1")
+    assert(format_ipv6(&parse_ipv6("::").unwrap()).as_str() == "::")
+    assert(format_ipv6(&parse_ipv6("fe80:0:0:0:1:2:3:4").unwrap()).as_str() == "fe80::1:2:3:4")
+    assert(parse_ipv6("1:2:3:4:5:6:7:8:9").is_none() && parse_ipv6("1::2::3").is_none() && parse_ipv6("g::1").is_none())
+    let m = make_addr("2001:db8::1", 443).unwrap()
+    assert(m[0] == 10u8 && parse_addr(&m).0.as_str() == "2001:db8::1" && parse_addr(&m).1 == 443)
 }

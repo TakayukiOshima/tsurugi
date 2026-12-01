@@ -8,7 +8,7 @@
 
 | 層 | 前提 | モジュール |
 |---|---|---|
-| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt` `hash` `slice` `str` `prim` |
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `str` `prim` `atomic` |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
 | std | OS あり | `panic` `process` `env` `fs` `time` `sys`、および出力の組込み関数 |
 
@@ -107,13 +107,17 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
 
+## 13.8a アトミック型（std.atomic、core 層）
+
+`AtomicU64`・`AtomicU32`・`AtomicBool` は `&self` のメソッドで値を変えられる型で、`load`・`store`・`swap`・`compare_exchange`・`fetch_add` などに `Ordering`（`Relaxed`・`Release`・`Acquire`・`AcqRel`・`SeqCst`）を渡す。`static` に置いて共有できる。`fence(o)`、`read_volatile(p)`・`write_volatile(p, v)`（unsafe）も持つ。参照実装は `&T` に readonly・noalias を付けないため、アトミック型の内部はアトミック命令でのみ読み書きする。
+
 ## 13.9 OS とのやり取り
 
 | モジュール | 主な機能 |
 |---|---|
 | `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
 | `std.fs` | `read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
-| `std.process` | `exit(code)`、`abort()` |
+| `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計）、`SystemTime.now()`・`unix_secs()`・`unix_ms()`（実時間） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
 

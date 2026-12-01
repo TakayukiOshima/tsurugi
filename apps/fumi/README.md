@@ -1,21 +1,36 @@
-# Fumi（文）— ピュアP2Pメッセージアプリ（フェーズB：通信コア）
+# Fumi（文）— ピュアP2Pメッセージアプリ
 
 Fumi は開発者が運用するサーバーを一切持たない、端末同士が直接通信するメッセージアプリです。
-本ディレクトリは、Fumi 要件定義書・基本設計書・詳細設計書（2026-11-19〜23 版）に基づき、
-**Tsurugi で書いた通信コアとコマンドライン版**（ロードマップのフェーズB）を実装したものです。
+本ディレクトリは、Fumi 要件定義書・基本設計書・詳細設計書（2026-11-19〜23 版）に基づく実装で、
+**通信コア（フェーズB）と、画面・監視プロセス・JSON-RPC・アップデート（フェーズC のうち OS に依らない部分と Linux 版）** を含みます。
 
-- 実装言語は Tsurugi（約 8,500 行、`src/`）。C のライブラリ（libsodium・SQLCipher・msquic・OpenSSL）は FFI で使い、
-  `unsafe` は `src/base/` の FFI ラッパーだけに閉じ込めています（`tsr audit`：64 箇所すべて `fumi.base`、すべてに SAFETY 根拠）。
-- 別々のプロセス（＝別々の端末）の間で、QUIC 上の E2E 暗号化メッセージ・グループ・ファイルが、
-  直接接続・中継ピア・預かり配送のいずれでも届くことを、複数プロセスの試験で確認しています。
+- コアは Tsurugi（約 14,000 行、`src/`）。C のライブラリ（libsodium・SQLCipher・msquic・OpenSSL・libpng・TurboJPEG・libcurl）は FFI で使い、
+  `unsafe` は `src/base/` の FFI ラッパーだけに閉じ込めています（`tsr audit`：99 箇所すべて `fumi.base`、すべてに SAFETY 根拠。N-S-06）。
+- 画面は TypeScript + Preact（`ui/`）。Windows 版の WebView2 と、Linux 版のブラウザで同じものを使います。
+- 別々のプロセス（＝別々の端末）の間で、E2E 暗号化メッセージ・グループ・ファイルが直接接続・中継・預かり配送のいずれでも届くこと、
+  画面からの操作・監視プロセスによる再起動と更新の適用までを、複数プロセスの試験とブラウザの試験で確認しています。
+
+## 3つのプロセス（基本設計書 2章）
+
+```
+fumi guard ──起動・見張り（Supervisor）──▶ fumi run --headless（コア）◀──JSON-RPC──▶ fumi ui（画面の橋渡し）◀──HTTP/SSE──▶ ブラウザ（ui/dist）
+     ▲                                          │  Unix ドメインソケット <home>/fumi.sock（Windows は名前付きパイプ）
+     └────────── JSON-RPC（guard の役割：system.* と update.*）、通知・更新の適用
+```
+
+| プロセス | 役割 |
+|---|---|
+| コア `fumi run` | 通信・暗号・DB のすべて。画面・監視プロセスには JSON-RPC 2.0（13章）で機能を出す。パスフレーズで保護したプロファイルは、画面から `security.unlock` を受けるまで DB を開かない |
+| 監視 `fumi guard` | コアの起動と再起動（10 分間に 5 回を超えて落ちたら諦めて通知）、新着の通知（Linux は `notify-send`）、自動起動（XDG autostart）、1日1回の GitHub Releases の確認と取得、承認された更新の適用 |
+| 画面 `fumi ui` | 127.0.0.1 だけで待ち受ける HTTP サーバー。起動ごとの印（token）と Host ヘッダーを検査し、`POST /rpc`・`GET /events`（Server-Sent Events）・`POST /upload` で画面とコアをつなぐ。CSP は自分の生成元だけ |
 
 ## ビルド
 
 必要なもの：Tsurugi コンパイラ（リポジトリのルートで `cargo build --release`）、clang、
-libsodium（1.0.18 以降）、SQLCipher 4、OpenSSL 3（libcrypto）、msquic 2.6 以降（`libmsquic.so.2`）。
+libsodium（1.0.18 以降）、SQLCipher 4、OpenSSL 3、msquic 2.6 以降（`libmsquic.so.2`）、libpng、TurboJPEG、libcurl。
 
 ```bash
-sudo apt-get install -y libsodium-dev libsqlcipher-dev libssl-dev
+sudo apt-get install -y libsodium-dev libsqlcipher-dev libssl-dev libpng-dev libturbojpeg0-dev libcurl4-openssl-dev
 ```
 
 msquic は Microsoft のパッケージリポジトリの `libmsquic`（Ubuntu 24.04 では 2.6.4 で確認）を使います。
@@ -24,49 +39,96 @@ msquic は Microsoft のパッケージリポジトリの `libmsquic`（Ubuntu 2
 cd apps/fumi && ../../target/release/tsr build
 ```
 
-成果物は `target/debug/fumi`（`--release` で LLVM 最適化版）です。
+```bash
+cd apps/fumi/ui && npm ci && npm run build
+```
+
+成果物は `target/debug/fumi`（`--release` で LLVM 最適化版）と `ui/dist/`（組み立て済みのものをリポジトリに含めています）です。
 
 ## 使い方
 
 ```bash
-fumi --home ~/.fumi-alice init --name alice      # ID の生成。24 語の復旧フレーズを表示
-fumi --home ~/.fumi-alice run --port 4433        # 待ち受けて、標準入力からコマンドを読む
-fumi --home ~/.fumi-alice2 init --name alice --restore   # 復旧フレーズから同じ ID を復元
+fumi --home ~/.fumi init --name alice          # ID の生成。24 語の復旧フレーズを表示
+fumi --home ~/.fumi ui --open                  # 画面を開く（コアが動いていなければ監視プロセスを起こす）
+fumi --home ~/.fumi guard                      # 監視プロセス（コアを起動する）。自動起動の項目もこれが作る
+fumi --home ~/.fumi run --port 4433            # コアをコマンドライン版として動かす（標準入力からコマンド。/help）
+fumi --home ~/.fumi rpc conversations.list     # API を1回呼ぶ（診断・スクリプト用）
+fumi --home ~/.fumi2 init --name alice --restore   # 復旧フレーズから同じ ID を復元（連絡先一覧は連絡先から戻る）
 ```
 
-主なコマンド（`/help` で一覧）：
+コマンドライン版の主なコマンド：
 
 | コマンド | 内容 |
 |---|---|
-| `/invite` → `/accept <code>` | 招待コード（`fumi:` ＋ Base32）で連絡先を追加 |
+| `/invite` → `/accept <code>` | 招待コード（`fumi:` ＋ Base32。QR は英数字モードのため大文字）で連絡先を追加 |
 | `/msg <名前> <本文>`、`/reply`・`/edit`・`/delete`・`/read`・`/typing` | 1対1のメッセージ |
 | `/safety <名前>`・`/verify <名前>` | 60 桁の安全番号の照合 |
 | `/group create <名前> <m1,m2>`・`/group add|remove|leave|admin|rename`・`/gmsg` | グループ |
 | `/send <名前> <パス>`・`/getfile <id>`・`/files` | ファイル（最大 2GB、50MB 以上は承認制） |
 | `/history`・`/search`・`/disappear <名前> <秒>` | 履歴・検索・消えるメッセージ |
-| `/status`・`/set <キー> <値>`・`/peer <ip:port>` | 接続状態と中継量・設定・DHT の初期接続先 |
+| `/nearby on`・`/nearby add <名前>`・`/nearby accept <名前>` | 同じ LAN の近くの端末から追加（双方の承認） |
+| `/backup export|import <パス> <パスフレーズ>`・`/newid confirm`・`/phrase` | 履歴のバックアップ・ID の作り直し・復旧フレーズ |
+| `/status`・`/set <キー> <値>`・`/peer <ip:port>`・`/portmap`・`/netchange` | 接続状態・設定・DHT の初期接続先・ポート開放・再接続 |
 
-出力は `[msg]`・`[status]`・`[conn]` などの接頭辞付きの1行で、試験スクリプトや画面版から扱いやすくしています。
+## JSON-RPC API（詳細設計書 13章）
+
+改行区切りの JSON-RPC 2.0。最初に `session.hello {role: "ui"|"guard"}` を送ります。バイナリ値（鍵・ID）は Base64url。
+誤りは `error.code` に 14.2 のコード（JSON-RPC 標準の -32700〜-32602 も使う）、`error.data.message_id` に画面の表示文のキー（Fluent）。
+
+| 種類 | メソッド |
+|---|---|
+| 会話・メッセージ | `conversations.list` `messages.page` `messages.send` `messages.edit` `messages.delete` `messages.markRead` `messages.search` `messages.typing` `messages.setDisappear` |
+| ファイル | `files.offer` `files.accept` `files.cancel` `files.open`（実行形式は `confirm` が要る） `files.list` |
+| 連絡先 | `contacts.list` `contacts.invite.create`（`qr_png`）`contacts.invite.accept` `contacts.safetyNumber`（`qr_png`）`contacts.setVerified` `contacts.block` `contacts.rename` `contacts.nearby` |
+| グループ | `groups.create` `groups.add` `groups.remove` `groups.leave` `groups.setAdmin` `groups.rename` `groups.list` |
+| 設定・安全 | `settings.get` `settings.set` `security.reauth` `security.showRecoveryPhrase`（60 秒・1回限りの再認証の印が要る）`security.setPassphrase` `security.unlock` `backup.export` `backup.import` `backup.contacts` `identity.recreate` `me.get` `status.get` |
+| 監視プロセス | `system.ping` `system.status` `system.config` `system.shutdown` `update.status` `update.offer` `update.checked` `update.manifest` `update.approve` `update.applied` |
+
+イベント（13.3）：`message.received` `message.status` `message.updated` `typing` `contact.keyChanged` `connection.status` `file.progress` `update.available`（と `update.approved`）。
+監視プロセスへは通知に使うものだけを送り、「通知に本文を出す」がオフなら本文を除きます。
+
+接続元の検査（13.1）：ソケットは所有者だけが読み書きでき（0600）、`SO_PEERCRED` で同じ利用者か、接続元の実行ファイルが Fumi と同じディレクトリかを確かめます。
+
+## アップデート（要件 9.5、基本設計書 13.2）
+
+リリースは `fumi-release.json`（版・重要度・パッケージごとの大きさと BLAKE2b-256）と、その Ed25519 署名 `fumi-release.json.sig` で配ります
+（作り方は [packaging/README.md](packaging/README.md)）。
+
+1. **検知**：監視プロセスが1日1回 GitHub Releases の最新版情報を取得してコアへ渡す（`User-Agent: fumi-update` のみ、Cookie なし。N-U-01）。
+   連絡先と直接つながったときは制御フレーム VersionInfo で互いの最新のリリース情報を交換する
+2. **取得**：GitHub（監視プロセス）、または新版を持つ連絡先から**直接接続のときだけ**ファイル転送の仕組みで取り寄せる（N-U-02）
+3. **検証**：リリース用署名、パッケージの BLAKE2b-256、版が現在・適用済み・既知の版より新しいこと（巻き戻し防止、N-U-04）。監視プロセスも適用前に検証し直す
+4. **承認**：画面に版・重要度・内容を出し、`update.approve` を待つ（N-U-05）
+5. **適用**：Linux は実行ファイルを置き換え（古い版は `.old`）、新しい監視プロセスがコアを起動し直す。Windows は `PackageManager.AddPackageAsync`
+
+設定 `update.github` をオフにすると GitHub へは問い合わせず、連絡先との交換だけで新版を知ります（N-U-06）。
+鍵の交換は、古い鍵で署名した `next_key` を検証できたときだけ新しい鍵を信頼に加えます。
 
 ## 試験
 
 ```bash
-../../target/release/tsr test                      # 単体試験 32 件（暗号・CBOR・ラチェット・BIP39 公式ベクタ・ファジング等）
-python3 tests/e2e.py                               # 複数プロセスの結合試験
+../../target/release/tsr test         # 単体試験 45 件（暗号・CBOR・ラチェット・BIP39 公式ベクタ・JSON・QR・リリース署名・ログ・ファジング等）
+python3 tests/e2e.py                  # 複数プロセスの結合試験（11 シナリオ）
+cd ui && npm test                     # 画面の試験（Playwright。実際のコア2つと fumi ui）
 ```
 
 | e2e シナリオ | 内容 |
 |---|---|
 | `direct` | 招待、QUIC 直接接続、送受信、到達・既読、編集・取り消し、安全番号の一致、再起動後の継続、全文検索 |
-| `relay_mailbox` | 直接つながらない 2 台を共通の連絡先が中継（中継量の記録を含む）／受信者も送信者もオフラインの間に共通の連絡先が預かり、受信者が回収、到達確認も預かり配送で返る／DHT の待ち合わせ記録で新しいアドレスを発見 |
+| `relay_mailbox` | 直接つながらない 2 台を共通の連絡先が中継／オフラインの間に共通の連絡先が預かり、受信者が回収／DHT の待ち合わせ記録で新しいアドレスを発見 |
 | `group` | 作成・送受信、連絡先でないメンバー同士の接続、追加、削除（削除後の新しいメッセージは読めない） |
-| `files` | 自動受信、実行形式の警告、55MB の承認制ファイル、受信中に強制終了→再起動後に受信済みの断片から再開、SHA-256 の一致 |
-| `restore` | 復旧フレーズから同じ ID を復元 |
+| `files` | 自動受信、実行形式の警告、承認制の大きなファイル、強制終了からの再開、内容の一致 |
+| `restore`・`recovery` | 復旧フレーズからの復元、連絡先が預かった連絡先一覧の回収、履歴の暗号化バックアップ、ID の作り直し |
+| `lan`・`portmap` | mDNS の発見と近くの端末からの追加／UPnP-IGD・PCP・NAT-PMP（模擬ゲートウェイ） |
+| `rpc` | 役割と認証、誤り応答、イベント、招待と QR（OpenCV で読取り）、会話・ページ送り・検索・既読・編集・入力中、安全番号、再認証、設定、グループ、ファイル、接続元の検査、`fumi rpc`、`system.shutdown` |
+| `update` | GitHub（模擬サーバー）からの検知と取得、巻き戻し・改ざんの拒否、VersionInfo と連絡先からの P2P 取得、監視プロセスの通知、コアの強制終了からの再起動、承認と実行ファイルの置き換え |
+| `passphrase` | パスフレーズの設定（DB の鍵の掛け替え）、鍵の掛かった起動と解除、変更・解除に再認証 |
 
-ファジング（N-S-07）は `tsr test fuzz` で、正しい符号化を変異させた入力をすべてのデコーダに与えます（`FUMI_FUZZ_ITERS=20000` で約 200 万回、CI では毎日回数を増やして実行する想定）。
+画面の試験（`ui/tests/ui.test.cjs`）は、印のない要求の拒否と CSP、招待の作成と QR、受信・未読・既読・到達、入力中、ファイルの送受信（縮小画像）、
+検索、安全番号、QR 画像からの招待の読取り、Esc での操作、グループ、復旧フレーズ（再認証）、設定と表示の言語を確かめます。
 
 > **IPv6 のない環境での試験**：msquic の Linux 版は常に IPv6 のデュアルスタックソケットを作るため、
-> カーネルで IPv6 を無効にした CI コンテナ（`ipv6.disable=1`）では待ち受けられません。`tests/e2e.py` はその場合だけ、
+> カーネルで IPv6 を無効にした CI コンテナ（`ipv6.disable=1`）では待ち受けられません。試験はその場合だけ、
 > AF_INET6 のソケットを AF_INET に置き換える試験用の `tests/tools/v4shim.c` を `LD_PRELOAD` で読み込みます
 > （`cc -shared -fPIC tests/tools/v4shim.c -o target/libv4shim.so -ldl`）。製品のコードには含みません。
 
@@ -80,57 +142,81 @@ Tsumugi 詳細設計書 3.1 の決定により、P2P の共通部分は独立パ
 
 ```
 src/
-  main.tsr        コマンドライン版（フェーズB）。フェーズCで core/guard/ui の3プロセスに分ける
-  base/           基盤層（unsafe はここだけ）：crypto（libsodium）、db（SQLCipher）、quic（msquic）、cert（OpenSSL）、sys（epoll 等）、enc
-  proto/          通信メッセージ（3章）、fuzz（変異試験）。CBOR は p2p-core のものを使う
+  main.tsr        起動（init / run / guard / ui / rpc / release）
+  base/           基盤層（unsafe はここだけ）：crypto、db（SQLCipher）、quic（msquic）、cert、sys（epoll・netlink）、enc、
+                  json、qr（QR 符号化・PNG）、ipc（Unix ドメインソケット）、http（libcurl）、image（縮小画像）、udp（mDNS・ポート開放・TCP）
+  proto/          通信メッセージ（3章）、dns、fuzz。CBOR は p2p-core のものを使う
   session/        X3DH、二重ラチェット、Sender Keys、メンバー記録（GroupOp）、安全番号、BIP39、日ごとの導出値
   net/            peer（接続・Hello による認証・ストリーム）、dht（Kademlia）
-  app/            node（イベントループ・接続方針）、messaging、mailbox、relay、groups、files、rendezvous、identity、contacts、store、cli
-tests/            e2e.py、tools/v4shim.c
+  app/            node（イベントループ・接続方針）、messaging、mailbox、relay、groups、files、rendezvous、recovery、lan、portmap、
+                  identity、contacts、store、cli、rpc（13章）、locked、update、guard、ui、release、log、platform
+ui/               画面（src/：transport・i18n・app、locales/ja.ftl・en.ftl、tests/ui.test.cjs、dist/）
+packaging/        MSIX のマニフェスト、winget、Linux のデスクトップ項目
+tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 ```
 
 ネットワーク層（`net/`）は暗号文（Envelope のバイト列）と制御フレームだけを扱い、平文に触れません。
 
-## 要件の実装状況（フェーズB）
+## 要件の実装状況
 
 | 区分 | 状態 |
 |---|---|
-| メッセージ F-M-01〜07 | 実装（10,000 字、送信状態 6 種、既読の有効・無効、入力中、返信・編集・取り消し、消えるメッセージ、通番と重複排除）。F-M-07 の欠落検出で ResendRequest を送るが、送信側の再送処理は未実装 |
-| グループ F-G-01〜06 | 実装（最大 50 人、管理者の署名付きメンバー記録の連なり、分岐はハッシュの小さい方を正、メンバー変更・100 通／7 日での送信鍵の作り直し、送信者が全員へ直接送る＋メンバー同士の補い合い GroupSync） |
-| ファイル F-F-01〜04 | 実装（1MiB 断片、マークル木、再開、50MB 以上は承認、名前の無害化、実行形式の警告、Windows では Mark of the Web）。縮小画像は未生成。中継経由の転送は行わず直接接続を待つ |
-| 履歴 F-H-01〜03 | F-H-01（SQLCipher）・F-H-02（全文検索：FTS5 trigram、FTS5 のない SQLCipher では部分一致）は実装。F-H-03 バックアップの書出し・読込みは未実装 |
-| ピア発見 F-D-01〜05 | F-D-01・02（Kademlia、待ち合わせキーと暗号化・署名付きの値）、F-D-04・05（招待のアドレス・手入力・既知ピア表）は実装。F-D-03 mDNS は未実装 |
-| 接続 F-N-01〜10 | QUIC＋証明書の紐付けによるピア認証、直接接続、穴あけの仲介、中継（連絡先のためだけ・既定オン、2 Mbps・月間 5GB の上限、中継量と相手の表示）は実装。F-N-03 UPnP/PCP は未実装。F-N-02 は IPv4 のみ（IPv6 アドレスの公開は未実装） |
-| 預かり配送 F-O-01〜05 | 実装（預け先候補の指名と同意、最大 3 台、7 日・100MB、郵便受け ID は宛先も分からない日ごとの値、共通の連絡先がいなければ再送を続ける） |
-| ID・鍵 F-K-01〜07 | F-K-01・03・05〜07 は実装（復旧フレーズからの ID 鍵の導出、デバイス鍵の分離、デバイス一覧）。F-K-02 は Linux では所有者のみ読める dbkey.bin＋任意のパスフレーズ（Argon2id）で、DPAPI・Windows Hello はフェーズC。F-K-04 ID の作り直しは未実装 |
-| 連絡先 F-C-01〜05 | F-C-01・03・04・05 と 1 日の招待上限は実装。F-C-02（LAN 内の近くの端末一覧）は未実装 |
-| UI・Windows F-U・F-W、更新 N-U | フェーズC（WebView2 画面、JSON-RPC、トースト・トレイ・自動起動、MSIX と更新）。本フェーズでは未実装 |
-| セキュリティ N-S | N-S-01〜03 は設計どおりの方式、N-S-04 テレメトリなし、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit` で確認、N-S-07 変異試験。N-S-08 は フェーズD |
+| メッセージ F-M-01〜07 | 実装（10,000 字、送信状態 6 種、既読の有効・無効、入力中、返信・編集・取り消し、消えるメッセージ、通番と重複排除、欠落の再送要求と再送） |
+| グループ F-G-01〜06 | 実装（最大 50 人、管理者の署名付きメンバー記録の連なり、分岐の解消、送信鍵の作り直し、送信者が全員へ直接送る＋メンバー同士の補い合い） |
+| ファイル F-F-01〜04 | 実装（1MiB 断片、マークル木、再開、50MB 以上は承認、名前の無害化、実行形式の警告と開く前の確認、縮小画像、Windows では Mark of the Web） |
+| 履歴 F-H-01〜03 | 実装（SQLCipher、全文検索、Argon2id で守るバックアップの書出し・読込み） |
+| ピア発見 F-D-01〜05 | 実装（Kademlia と待ち合わせキー、mDNS（ID を載せない）、招待のアドレス・手入力・既知ピア表） |
+| 接続 F-N-01〜10 | 実装（QUIC＋証明書の紐付け、IPv4・IPv6 の直接接続、UPnP-IGD・PCP・NAT-PMP、穴あけの仲介、連絡先のための中継と上限・表示、電源・従量制による中継の制限） |
+| 預かり配送 F-O-01〜05 | 実装 |
+| ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`＋任意のパスフレーズ（Windows は DPAPI） |
+| 連絡先 F-C-01〜05 | 実装（招待と QR の表示・画像やカメラからの読取り、近くの端末からの追加、安全番号と QR、鍵の変化の警告、1 日の招待上限） |
+| 画面 F-U-01〜05 | 実装（会話一覧・会話・連絡先・グループ設定・アプリ設定・招待、ライト／ダーク（OS に追従）、日本語・英語、キーボード操作と ARIA、接続状態の表示） |
+| OS 連携 F-W-01〜06 | Linux 版で実装：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイは Windows 版 |
+| 更新 N-U-01〜07 | 実装（上記）。N-U-03 の MSIX のコード署名の検証と N-U-07 の winget は Windows 版（マニフェストの雛形は `packaging/`） |
+| エラー・ログ 14章 | 14.2 のエラーコードを API の応答に使う。ログは `<home>/logs/fumi.log`（10MB×5 世代、時刻・種類・コードだけ） |
+| セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験。N-S-08 は フェーズD |
+
+### Windows 版（未実装の部分）
+
+Windows に固有の部分は、**Tsurugi が Windows を対象にコンパイルできない**（Linux x86_64 だけ。コンパイル時の対象 OS の選択もない）ため、まだ作れません。
+OS に依らない部分（コア・API・画面・更新の検証）は共通で、次を Windows 版の層として置き換える設計です。
+
+| 部分 | Windows 版 | Linux 版（実装済み） |
+|---|---|---|
+| 画面の窓 | fumi-ui.exe（WebView2。`ui/src/transport.ts` の `WebViewTransport` が postMessage で中継） | `fumi ui`（ブラウザ） |
+| プロセス間通信 | 名前付きパイプ `\\.\pipe\fumi-<SID>`（ACL、GetNamedPipeClientProcessId） | Unix ドメインソケット（0600、SO_PEERCRED） |
+| DB の鍵・再認証 | DPAPI、Windows Hello（UserConsentVerifier） | 0600 の `dbkey.bin`、パスフレーズまたは画面での確認 |
+| 通知・トレイ・自動起動 | トースト、Shell_NotifyIcon、MSIX の StartupTask | notify-send、—、XDG autostart |
+| ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | netlink |
+| 更新の適用 | PackageManager.AddPackageAsync（MSIX のコード署名を検証） | 実行ファイルの置き換え |
 
 ## 設計からの詳細化・差異（実装時の判断）
 
-1. **単一スレッドのイベントループ**：Tsurugi α版相当（スレッド・非同期なし）のため、msquic の「実行コンテキスト」API（`ExecutionCreate`/`ExecutionPoll`、プレビュー機能）で
-   msquic をアプリの epoll ループから駆動します。詳細設計書 15.1 の「OS スレッド＋チャネル」の代わりで、コールバックはイベントを積むだけにして再入を避けています。
-2. **中継の転送単位**：msquic には任意の経路上で QUIC 接続を張る API がないため、中継ピアは A–B 間の QUIC パケットではなく、
-   セッション層で暗号化済みの Envelope を制御フレーム（RelayData）で転送します（基本設計書 8.2 の「暗号文をそのまま転送」と同じ安全性）。
-3. **穴あけ**：仲介（PunchCoordinate）と同時接続の試行は実装しましたが、msquic のクライアント接続は待ち受けと別の UDP ポートを使うため、実際の NAT ではほとんど効きません。
-   対称型 NAT と同じく中継で補います（詳細設計書 7.1 の判断と同じ方向）。
-4. **X3DH の識別鍵**：デバイス鍵（Ed25519）を libsodium の変換関数で X25519 にして使います。初回メッセージは X3DH の見出し（一時鍵・事前鍵の番号）を相手から返信が届くまで付けます。
-5. **郵便受け ID**：S は両方向で同じなので、受信者の ID 鍵を加えて向きを区別しています（`BLAKE2b(S, "fumi-mailbox-v1" || 日付 || 受信者の ID 鍵)`）。
-6. **グループの Add 記録**：連絡先でないメンバー同士が1対1セッションを張れるよう、Add 記録に追加するメンバーの鍵一式（デバイス一覧・署名付き事前鍵・アドレス）を入れます。
-7. **HKDF**：libsodium 1.0.18 には HKDF がないため、`crypto_auth_hmacsha256` から RFC 5869 どおりに組み立てています（公式ベクタで確認）。
-8. **DB の鍵**：Linux では DPAPI の代わりに 0600 の `dbkey.bin`。Windows 版で DPAPI に置き換えます。
+1. **単一スレッドのイベントループ**：Tsurugi にスレッド・非同期がないため、msquic の「実行コンテキスト」API で msquic をアプリの epoll ループから駆動します。
+   JSON-RPC の待受け・接続・netlink も同じ epoll に載せています。
+2. **中継の転送単位**：中継ピアは QUIC パケットではなく、暗号化済みの Envelope を制御フレームで転送します（基本設計書 8.2 と同じ安全性）。
+3. **穴あけ**：msquic のクライアント接続は待ち受けと別の UDP ポートを使うため、実際の NAT ではほとんど効きません。中継で補います。
+4. **X3DH の識別鍵**：デバイス鍵（Ed25519）を X25519 に変換して使います。
+5. **郵便受け ID**：受信者の ID 鍵を加えて向きを区別しています。
+6. **グループの Add 記録**：追加するメンバーの鍵一式を入れ、連絡先でないメンバー同士が1対1セッションを張れるようにしています。
+7. **HKDF**：libsodium 1.0.18 の HMAC から RFC 5869 どおりに組み立てています。
+8. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
+   取得は監視プロセスが行い、検証と記録はコアが行います（監視プロセスも適用前に検証し直します）。
+9. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
+10. **鍵の掛かったプロファイル**：Windows では DPAPI と Windows Hello で起動時の解除を行いますが、Linux 版ではパスフレーズを画面から `security.unlock` で渡します。
+11. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
 
 ## Tsurugi への還元
 
-Fumi を書く中で見つかった言語・標準ライブラリの不足と不具合は、要件定義書 10 章の方針どおりアプリ側で回避せず、Tsurugi 側で修正しました
-（`tests/run/partial_moves`・`two_phase_format`・`hashmap_churn`、`tests/borrowck-reject/two_phase_arg_borrow` を追加）。
+Fumi を書く中で見つかった言語・標準ライブラリの不足と不具合は、要件定義書 10 章の方針どおりアプリ側で回避せず、Tsurugi 側で修正しました。
 
-- 構文：`extern "C" fn(…)` の関数ポインタ型（仕様 11.5.3 にあるが解析できなかった）
-- 借用検査：構造体・列挙子の別々のフィールドの部分的なムーブ、フィールドへの代入後の全体の再利用、`self.f(format("{}", self.x))` の二段階借用（複数ブロックにまたがる引数）、
-  入れ物の drop が要素の借用を延ばさない（may_dangle 相当）
-- drop：部分的にムーブされた値の残りのフィールドが解放されず漏れていた不具合
-- std：HashMap の挿入が削除を繰り返すと無限ループになる不具合、`std.fs`（バイト列・ディレクトリ・位置指定の `File`）、
-  `std.time.SystemTime`、`str.from_utf8`、`sort_by`（安定なマージソート）、配列・タプル・Option の Clone/Eq/Ord/Hash/Copy ほか
+- 構文：`extern "C" fn(…)` の関数ポインタ型
+- 名前解決：定数の配列への添字 `TABLE[i]` を型引数と取り違えていた（`tests/run/const_array_index`）
+- 型検査：可変長引数（`...`）に渡した関数の名前が関数ポインタにならず、libcurl の書込み関数が渡らなかった（`tests/run/variadic_fn_pointer`）
+- 借用検査：部分的なムーブ、フィールドへの代入後の再利用、複数ブロックにまたがる二段階借用、入れ物の drop が要素の借用を延ばさない
+- drop：部分的にムーブされた値の残りのフィールドが解放されず漏れていた
+- std：`std.process`（`Command`・`Child`・`Supervisor`、L-E-06 をプロセス単位で提供。`tests/run/process_supervisor`）、`str.replace`、
+  HashMap の無限ループ、`std.fs`、`std.time.SystemTime`、`str.from_utf8`、`sort_by`、配列・タプル（4 要素まで）・Option の Clone/Eq/Ord/Hash/Copy ほか
 
-未解決のまま記録する課題：スレッド・非同期（L-C、フェーズ3）、値を捕捉するクロージャ、`String == &str` の比較、行頭の二項演算子（`&&` で始まる行）が書けない点。
+未解決のまま記録する課題：Windows を対象にしたコンパイル（コンパイル時の対象 OS の選択を含む）、スレッド・非同期（L-C）、値を捕捉するクロージャ、
+`String == &str` の比較、行頭の二項演算子（`&&` で始まる行）が書けない点、`関数名 as fn(…)` の明示的な変換（型注釈による変換はできる）。

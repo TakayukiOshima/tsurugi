@@ -32,3 +32,19 @@
 @intrinsic pub fn sqrt_f64(x: f64) -> f64
 @intrinsic pub fn floor_f64(x: f64) -> f64
 @intrinsic pub fn type_info[T]() -> std.meta.TypeInfo
+
+// ---- ベアメタル向け（LR-04）：volatile アクセスとアトミック操作 ----
+// ORD はメモリオーダリング：0 Relaxed、1 Release、2 Acquire、3 AcqRel、4 SeqCst（std.sync.atomic.Ordering を参照）
+@intrinsic pub unsafe fn volatile_load[T](p: *const T) -> T
+@intrinsic pub unsafe fn volatile_store[T](p: *mut T, v: T)
+@intrinsic pub unsafe fn atomic_load[T, comptime ORD: u8](p: *const T) -> T
+@intrinsic pub unsafe fn atomic_store[T, comptime ORD: u8](p: *mut T, v: T)
+@intrinsic pub unsafe fn atomic_swap[T, comptime ORD: u8](p: *mut T, v: T) -> T
+/// 比較交換：*p == old なら new を書く。戻り値は直前の値（== old なら成功）
+@intrinsic pub unsafe fn atomic_cas[T, comptime ORD: u8](p: *mut T, old: T, new: T) -> T
+@intrinsic pub unsafe fn atomic_fetch_add[T, comptime ORD: u8](p: *mut T, v: T) -> T
+@intrinsic pub unsafe fn atomic_fetch_sub[T, comptime ORD: u8](p: *mut T, v: T) -> T
+@intrinsic pub unsafe fn atomic_fetch_and[T, comptime ORD: u8](p: *mut T, v: T) -> T
+@intrinsic pub unsafe fn atomic_fetch_or[T, comptime ORD: u8](p: *mut T, v: T) -> T
+@intrinsic pub unsafe fn atomic_fetch_xor[T, comptime ORD: u8](p: *mut T, v: T) -> T
+@intrinsic pub fn fence[comptime ORD: u8]()

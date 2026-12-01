@@ -1,0 +1,22 @@
+{
+  "name": "fumi-ui",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Fumi の画面（WebView2 / ブラウザ）。コアとは JSON-RPC（詳細設計書 13章）で話す",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node tests/ui.test.cjs"
+  },
+  "dependencies": {
+    "@fluent/bundle": "0.18.0",
+    "jsqr": "1.4.0",
+    "preact": "10.24.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0",
+    "typescript": "5.6.3"
+  }
+}

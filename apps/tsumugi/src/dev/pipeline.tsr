@@ -52,12 +52,7 @@ pub struct BuildResult {
 }
 
 fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64) -> (bool, String) {
-    let mut c = std.process.Command.new(tc.tsr.as_str())
-    c.current_dir(dir)
-    c.args(args)
-    c.env("TSR_LANG", "ja")
-    c.env("NO_COLOR", "1")
-    c.timeout_ms(timeout)
+    let c = std.process.Command.new(tc.tsr.as_str()).current_dir(dir).args(args).env("TSR_LANG", "ja").env("NO_COLOR", "1").timeout_ms(timeout)
     match c.output() {
         Ok(o) => {
             let mut t = String.from_utf8_lossy(o.stdout.as_slice())

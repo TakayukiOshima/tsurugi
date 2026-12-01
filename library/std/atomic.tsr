@@ -1,0 +1,256 @@
+//! アトミック型（LR-04）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。
+//! アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、
+//! 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。
+
+use std.intrinsics
+
+/// メモリオーダリング（C++ / LLVM と同じ意味）
+@derive(Clone, Copy, Eq, Debug)
+pub enum Ordering {
+    Relaxed
+    Release
+    Acquire
+    AcqRel
+    SeqCst
+}
+
+/// 64 ビットのアトミック整数
+@repr(C)
+pub struct AtomicU64 {
+    v: u64
+}
+
+/// 32 ビットのアトミック整数
+@repr(C)
+pub struct AtomicU32 {
+    v: u32
+}
+
+/// アトミックな真偽値（内部は u8）
+@repr(C)
+pub struct AtomicBool {
+    v: u8
+}
+
+impl AtomicU64 {
+    pub fn new(v: u64) -> AtomicU64 { AtomicU64 { v: v } }
+    fn ptr(&self) -> *mut u64 { &self.v as *const u64 as *mut u64 }
+    pub fn load(&self, o: Ordering) -> u64 {
+        let p = &self.v as *const u64
+        // SAFETY: p は self が生きている間有効で、整列している
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_load[u64, 0](p)
+                Ordering.Acquire => intrinsics.atomic_load[u64, 2](p)
+                _ => intrinsics.atomic_load[u64, 4](p)
+            }
+        }
+    }
+    pub fn store(&self, v: u64, o: Ordering) {
+        let p = self.ptr()
+        // SAFETY: p は self が生きている間有効で、整列している
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_store[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_store[u64, 1](p, v)
+                _ => intrinsics.atomic_store[u64, 4](p, v)
+            }
+        }
+    }
+    pub fn swap(&self, v: u64, o: Ordering) -> u64 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_swap[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_swap[u64, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_swap[u64, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_swap[u64, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_swap[u64, 4](p, v)
+            }
+        }
+    }
+    /// 現在値が current なら new にする。成功なら Ok(直前の値)、失敗なら Err(現在値)
+    pub fn compare_exchange(&self, current: u64, new: u64, o: Ordering) -> Result[u64, u64] {
+        let p = self.ptr()
+        // SAFETY: 同上
+        let prev = unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_cas[u64, 0](p, current, new)
+                Ordering.Release => intrinsics.atomic_cas[u64, 1](p, current, new)
+                Ordering.Acquire => intrinsics.atomic_cas[u64, 2](p, current, new)
+                Ordering.AcqRel => intrinsics.atomic_cas[u64, 3](p, current, new)
+                Ordering.SeqCst => intrinsics.atomic_cas[u64, 4](p, current, new)
+            }
+        }
+        if prev == current { Ok(prev) } else { Err(prev) }
+    }
+    pub fn fetch_add(&self, v: u64, o: Ordering) -> u64 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_add[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_fetch_add[u64, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_fetch_add[u64, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_fetch_add[u64, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_fetch_add[u64, 4](p, v)
+            }
+        }
+    }
+    pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_sub[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_fetch_sub[u64, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_fetch_sub[u64, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_fetch_sub[u64, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_fetch_sub[u64, 4](p, v)
+            }
+        }
+    }
+    pub fn fetch_or(&self, v: u64, o: Ordering) -> u64 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_or[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_fetch_or[u64, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_fetch_or[u64, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_fetch_or[u64, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_fetch_or[u64, 4](p, v)
+            }
+        }
+    }
+    pub fn fetch_and(&self, v: u64, o: Ordering) -> u64 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_and[u64, 0](p, v)
+                Ordering.Release => intrinsics.atomic_fetch_and[u64, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_fetch_and[u64, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_fetch_and[u64, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_fetch_and[u64, 4](p, v)
+            }
+        }
+    }
+}
+
+impl AtomicU32 {
+    pub fn new(v: u32) -> AtomicU32 { AtomicU32 { v: v } }
+    fn ptr(&self) -> *mut u32 { &self.v as *const u32 as *mut u32 }
+    pub fn load(&self, o: Ordering) -> u32 {
+        let p = &self.v as *const u32
+        // SAFETY: p は self が生きている間有効で、整列している
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_load[u32, 0](p)
+                Ordering.Acquire => intrinsics.atomic_load[u32, 2](p)
+                _ => intrinsics.atomic_load[u32, 4](p)
+            }
+        }
+    }
+    pub fn store(&self, v: u32, o: Ordering) {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_store[u32, 0](p, v)
+                Ordering.Release => intrinsics.atomic_store[u32, 1](p, v)
+                _ => intrinsics.atomic_store[u32, 4](p, v)
+            }
+        }
+    }
+    pub fn fetch_add(&self, v: u32, o: Ordering) -> u32 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_add[u32, 0](p, v)
+                _ => intrinsics.atomic_fetch_add[u32, 4](p, v)
+            }
+        }
+    }
+    pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32] {
+        let p = self.ptr()
+        // SAFETY: 同上
+        let prev = unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_cas[u32, 0](p, current, new)
+                Ordering.Acquire => intrinsics.atomic_cas[u32, 2](p, current, new)
+                _ => intrinsics.atomic_cas[u32, 4](p, current, new)
+            }
+        }
+        if prev == current { Ok(prev) } else { Err(prev) }
+    }
+}
+
+impl AtomicBool {
+    pub fn new(v: bool) -> AtomicBool { AtomicBool { v: if v { 1 } else { 0 } } }
+    fn ptr(&self) -> *mut u8 { &self.v as *const u8 as *mut u8 }
+    pub fn load(&self, o: Ordering) -> bool {
+        let p = &self.v as *const u8
+        // SAFETY: p は self が生きている間有効
+        let x = unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_load[u8, 0](p)
+                Ordering.Acquire => intrinsics.atomic_load[u8, 2](p)
+                _ => intrinsics.atomic_load[u8, 4](p)
+            }
+        }
+        x != 0
+    }
+    pub fn store(&self, v: bool, o: Ordering) {
+        let p = self.ptr()
+        let x: u8 = if v { 1 } else { 0 }
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_store[u8, 0](p, x)
+                Ordering.Release => intrinsics.atomic_store[u8, 1](p, x)
+                _ => intrinsics.atomic_store[u8, 4](p, x)
+            }
+        }
+    }
+    /// v に置き換え、直前の値を返す（スピンロックの取得に使う）
+    pub fn swap(&self, v: bool, o: Ordering) -> bool {
+        let p = self.ptr()
+        let x: u8 = if v { 1 } else { 0 }
+        // SAFETY: 同上
+        let r = unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_swap[u8, 0](p, x)
+                Ordering.Acquire => intrinsics.atomic_swap[u8, 2](p, x)
+                Ordering.AcqRel => intrinsics.atomic_swap[u8, 3](p, x)
+                _ => intrinsics.atomic_swap[u8, 4](p, x)
+            }
+        }
+        r != 0
+    }
+}
+
+/// メモリフェンス
+pub fn fence(o: Ordering) {
+    match o {
+        Ordering.Relaxed => {}
+        Ordering.Release => intrinsics.fence[1]()
+        Ordering.Acquire => intrinsics.fence[2]()
+        Ordering.AcqRel => intrinsics.fence[3]()
+        Ordering.SeqCst => intrinsics.fence[4]()
+    }
+}
+
+/// volatile 読み出し（MMIO 用）
+///
+/// # Safety
+/// p は有効で整列した T を指すこと
+pub unsafe fn read_volatile[T](p: *const T) -> T { intrinsics.volatile_load(p) }
+
+/// volatile 書込み（MMIO 用）
+///
+/// # Safety
+/// p は有効で整列した T を指すこと
+pub unsafe fn write_volatile[T](p: *mut T, v: T) { intrinsics.volatile_store(p, v) }

@@ -67,9 +67,7 @@ pub struct Runtime {
 impl Runtime {
     pub fn new() -> Runtime {
         // ネットワーク名前空間が使えるか（使えない環境では時間と環境の制限だけになる）
-        let mut c = std.process.Command.new("unshare")
-        c.args(&["-rn", "true"])
-        c.timeout_ms(2000)
+        let c = std.process.Command.new("unshare").args(&["-rn", "true"]).timeout_ms(2000)
         let ok = match c.output() { Ok(o) => o.success(), Err(_) => false }
         Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok }
     }
@@ -107,13 +105,9 @@ impl Runtime {
         let argx = p2p_core.crypto.hex(Cbor.Map(pairs).encode().as_slice())
         let _ = std.fs.create_dir_all(a.data_dir.as_str())
         let use_ns = self.use_netns && !a.manifest.has_perm("net")
-        let mut c = if use_ns { let mut x = std.process.Command.new("unshare"); x.args(&["-rn", "--", a.exe.as_str()]); x } else { std.process.Command.new(a.exe.as_str()) }
-        c.current_dir(a.data_dir.as_str())
-        c.env("TSUMUGI_OP", op)
-        c.env("TSUMUGI_ARGS", argx.as_str())
-        c.env("TSUMUGI_DATA", a.data_dir.as_str())
-        if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
-        c.timeout_ms(OP_TIMEOUT_MS)
+        let base = if use_ns { std.process.Command.new("unshare").args(&["-rn", "--", a.exe.as_str()]) } else { std.process.Command.new(a.exe.as_str()) }
+        let mut c = base.current_dir(a.data_dir.as_str()).env("TSUMUGI_OP", op).env("TSUMUGI_ARGS", argx.as_str()).env("TSUMUGI_DATA", a.data_dir.as_str()).timeout_ms(OP_TIMEOUT_MS)
+        if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c = c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
         let out = match c.output() { Ok(o) => o, Err(_) => return Err(io("cannot-start-app")) }
         let text = String.from_utf8_lossy(out.stdout.as_slice())
         let mut result: Option[Result[Value, Error]] = None

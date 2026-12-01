@@ -1,0 +1,111 @@
+//! HTTPS の取得（アップデートの確認・取得だけに使う。基本設計書 13.2、N-S-04）。libcurl の easy API。
+//! 利用者を識別する情報は送らない（N-U-01）：Cookie を使わず、User-Agent は版を含まない固定の文字列にする。
+//! 試験のため http:// は 127.0.0.1 宛てに限って許す。
+
+extern "C" {
+    fn curl_easy_init() -> *mut u8
+    fn curl_easy_setopt(h: *mut u8, opt: i32, ...) -> i32
+    fn curl_easy_perform(h: *mut u8) -> i32
+    fn curl_easy_getinfo(h: *mut u8, info: i32, ...) -> i32
+    fn curl_easy_cleanup(h: *mut u8)
+    fn curl_easy_strerror(code: i32) -> *const u8
+    fn curl_slist_append(list: *mut u8, s: *const u8) -> *mut u8
+    fn curl_slist_free_all(list: *mut u8)
+    fn strlen(p: *const u8) -> usize
+}
+
+const OPT_WRITEDATA: i32 = 10001
+const OPT_URL: i32 = 10002
+const OPT_USERAGENT: i32 = 10018
+const OPT_HTTPHEADER: i32 = 10023
+const OPT_FAILONERROR: i32 = 45
+const OPT_FOLLOWLOCATION: i32 = 52
+const OPT_NOSIGNAL: i32 = 99
+const OPT_WRITEFUNCTION: i32 = 20011
+const OPT_TIMEOUT_MS: i32 = 155
+const OPT_CONNECTTIMEOUT_MS: i32 = 156
+const OPT_PROTOCOLS_STR: i32 = 10318
+const OPT_REDIR_PROTOCOLS_STR: i32 = 10319
+const INFO_RESPONSE_CODE: i32 = 2097154
+
+pub const USER_AGENT: &str = "fumi-update"
+
+/// 受け取り中の本文（上限を超えたら止める）
+struct Sink {
+    buf: Vec[u8]
+    max: usize
+    over: bool
+}
+
+extern "C" fn write_cb(p: *const u8, size: usize, n: usize, ud: *mut u8) -> usize {
+    let len = size * n
+    // SAFETY: ud は get が渡した Sink、p は libcurl の len バイトの領域（コールバックの間だけ有効）
+    unsafe {
+        let s = ud as *mut Sink
+        if (*s).buf.len() + len > (*s).max { (*s).over = true; return 0 }
+        (*s).buf.extend_from_slice(std.intrinsics.slice_from_raw_parts(p, len))
+    }
+    len
+}
+
+fn cstr(s: &str) -> Vec[u8] {
+    let mut v = Vec.from_slice(s.as_bytes())
+    v.push(0u8)
+    v
+}
+
+pub fn allowed_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
+}
+
+/// GET。成功（2xx）なら本文。max を超えたら失敗にする
+pub fn get(url: &str, accept: &str, max: usize, timeout_ms: i64) -> Result[Vec[u8], String] {
+    if !allowed_url(url) { return Err(String.from("only https:// URLs are allowed")) }
+    let u = cstr(url)
+    let ua = cstr(USER_AGENT)
+    let protos = cstr(if url.starts_with("https://") { "https" } else { "http" })
+    let hdr = cstr(format("Accept: {}", accept).as_str())
+    let mut sink = Sink { buf: Vec.new(), max: max, over: false }
+    // SAFETY: easy ハンドルはこの関数の中で作り、必ず解放する。渡す文字列と sink は perform が終わるまで生きている
+    unsafe {
+        let h = curl_easy_init()
+        if h.is_null() { return Err(String.from("curl_easy_init failed")) }
+        let list = curl_slist_append(std.ptr.null_mut[u8](), hdr.as_ptr())
+        let _ = curl_easy_setopt(h, OPT_URL, u.as_ptr())
+        let _ = curl_easy_setopt(h, OPT_USERAGENT, ua.as_ptr())
+        let _ = curl_easy_setopt(h, OPT_HTTPHEADER, list)
+        let _ = curl_easy_setopt(h, OPT_PROTOCOLS_STR, protos.as_ptr())
+        let _ = curl_easy_setopt(h, OPT_REDIR_PROTOCOLS_STR, protos.as_ptr())
+        let _ = curl_easy_setopt(h, OPT_FOLLOWLOCATION, 1i64)
+        let _ = curl_easy_setopt(h, OPT_FAILONERROR, 1i64)
+        let _ = curl_easy_setopt(h, OPT_NOSIGNAL, 1i64)
+        let _ = curl_easy_setopt(h, OPT_TIMEOUT_MS, timeout_ms)
+        let _ = curl_easy_setopt(h, OPT_CONNECTTIMEOUT_MS, if timeout_ms < 15000 { timeout_ms } else { 15000i64 })
+        let _ = curl_easy_setopt(h, OPT_WRITEFUNCTION, write_cb)
+        let _ = curl_easy_setopt(h, OPT_WRITEDATA, &mut sink as *mut Sink as *mut u8)
+        let rc = curl_easy_perform(h)
+        let mut code = 0i64
+        let _ = curl_easy_getinfo(h, INFO_RESPONSE_CODE, &mut code as *mut i64)
+        curl_easy_cleanup(h)
+        curl_slist_free_all(list)
+        if sink.over { return Err(String.from("response too large")) }
+        if rc != 0 {
+            let m = curl_easy_strerror(rc)
+            return Err(format("http error: {} (HTTP {})", String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(m, strlen(m))), code))
+        }
+    }
+    Ok(sink.buf)
+}
+
+@test
+fn http_get_local() {
+    // FUMI_HTTP_TEST_URL があるときだけ（tests/e2e.py の update 試験が使う）
+    match std.env.var("FUMI_HTTP_TEST_URL") {
+        Some(u) => {
+            let r = get(u.as_str(), "*/*", 1048576, 5000)
+            println("http_get_local: {:?}", match &r { Ok(b) => b.len() as i64, Err(_) => -1 })
+            match r { Err(e) => println("{}", e), Ok(_) => {} }
+        }
+        None => {}
+    }
+}

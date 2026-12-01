@@ -1,0 +1,25 @@
+// 子プロセスの起動と、異常終了したときの再起動（L-E-06）
+use std.process.{Command, Supervisor, SupervisorEvent, ExitStatus}
+
+fn main() {
+    let mut c = Command.new("sh").arg("-c").arg("exit 3").spawn().unwrap()
+    println("{:?}", c.wait())
+    let mut ok = Command.new("true").spawn().unwrap()
+    println("{:?}", ok.wait())
+    // 常に失敗する子：2 回までは再起動し、3 回目で諦める
+    let mut s = Supervisor.new(Command.new("false"), 2, 60000)
+    s.start().unwrap()
+    let mut restarts = 0
+    loop {
+        match s.poll() {
+            SupervisorEvent.Running => {}
+            SupervisorEvent.Restarted(_) => restarts += 1
+            SupervisorEvent.GaveUp(st) => { println("gave up after {} restarts: {:?}", restarts, st); break }
+            SupervisorEvent.Exited => { println("exited"); break }
+        }
+    }
+    let mut g = Supervisor.new(Command.new("true"), 2, 60000)
+    g.start().unwrap()
+    loop { match g.poll() { SupervisorEvent.Running => {}, e => { println("{:?}", e); break } } }
+    println("{}", Command.new("/nonexistent-binary").spawn().is_err())
+}

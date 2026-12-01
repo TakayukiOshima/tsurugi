@@ -125,6 +125,7 @@ impl Node {
                     m.u(0, rid)
                     let _ = self.net.send_frame(conn, msg.F_RELAY_ACCEPT, m.build())
                     self.say(format("[conn] {} relayed via {}", from.label(), match &peer_contact { Some(p) => p.label(), None => String.from("?") }))
+                    self.emit_connection(&from)
                     self.flush_outbox_for(&target)
                 }
                 // 依頼者から（7.3 の 1 → 2）
@@ -151,7 +152,7 @@ impl Node {
                 Some(target) => {
                     let _ = self.routes.insert(target.clone(), (conn, rid))
                     match Contact.by_device_ref(&self.store, target.as_slice()) {
-                        Some(c) => self.say(format("[conn] {} relayed via {}", c.label(), match &peer_contact { Some(p) => p.label(), None => String.from("?") })),
+                        Some(c) => { self.say(format("[conn] {} relayed via {}", c.label(), match &peer_contact { Some(p) => p.label(), None => String.from("?") })); self.emit_connection(&c) },
                         None => {}
                     }
                     let _ = self.dials.remove(&target)
@@ -180,7 +181,7 @@ impl Node {
             }
             if gone {
                 let _ = self.routes.remove(&target)
-                match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => self.say(format("[conn] {} offline (relay closed)", c.label())), None => {} }
+                match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => { self.say(format("[conn] {} offline (relay closed)", c.label())); self.emit_connection(&c) }, None => {} }
             }
             // 中継ピアとして：片方が拒否したらもう片方へ伝える
             match self.relays.remove(&rid) {
@@ -278,7 +279,7 @@ impl Node {
         for e in self.routes.entries().iter() { if (e.1).0 == conn { dead.push((*e.0).clone()) } }
         for d in dead.iter() {
             let _ = self.routes.remove(d)
-            match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => self.say(format("[conn] {} offline (relay closed)", c.label())), None => {} }
+            match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => { self.say(format("[conn] {} offline (relay closed)", c.label())); self.emit_connection(&c) }, None => {} }
         }
     }
 
@@ -295,5 +296,14 @@ impl Node {
             return
         }
         if ty == msg.F_GROUP_SYNC || ty == msg.F_GROUP_SYNC_DATA { self.on_group_sync_frame(conn, ty, &body); return }
+        if ty == msg.F_BACKUP_FETCH || ty == msg.F_BACKUP_DATA { self.on_backup_frame(conn, ty, &body); return }
+        if ty == msg.F_VERSION_INFO || ty == msg.F_UPDATE_REQUEST {
+            // 版の交換は認証済みの連絡先との直接接続だけで行う（N-U-02）
+            let mut dref: Option[Vec[u8]] = None
+            for e in self.direct.entries().iter() { if *e.1 == conn { dref = Some((*e.0).clone()) } }
+            let from = match dref { Some(d) => match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => c, None => return }, None => return }
+            if from.blocked || !self.store.setting_on("update.p2p") { return }
+            if ty == msg.F_VERSION_INFO { self.on_version_info(conn, &body, &from) } else { self.on_update_request(conn, &body, &from) }
+        }
     }
 }

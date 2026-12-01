@@ -1,6 +1,9 @@
 //! OS の状態（F-N-08 の中継条件）。Windows 版は WinRT の PowerManager・NetworkInformation で判定する。
 //! フェーズB（Linux）では /sys の電源情報を読み、従量制の判定は設定 debug.metered で代替する。
 
+/// アプリの版（更新の確認・VersionInfo で使う。13.2）
+pub const VERSION: &str = "0.1.0"
+
 pub fn on_ac_power() -> bool {
     // AC アダプタの情報がなければ据え置き型とみなす
     let paths = ["/sys/class/power_supply/AC/online", "/sys/class/power_supply/ADP1/online", "/sys/class/power_supply/AC0/online"]
@@ -22,5 +25,14 @@ pub fn metered_network() -> bool {
 pub fn mark_of_the_web(path: &str) {
     if std.env.var("WINDIR").is_some() {
         let _ = std.fs.write(format("{}:Zone.Identifier", path).as_str(), "[ZoneTransfer]\r\nZoneId=3\r\n")
+    }
+}
+
+/// ファイルを既定のアプリで開く（files.open）。Windows は ShellExecuteW、Linux は xdg-open
+pub fn open_file(path: &str) -> Result[(), String] {
+    let opener = match std.env.var("FUMI_OPENER") { Some(o) => o, None => String.from("xdg-open") }
+    match std.process.Command.new(opener.as_str()).arg(path).spawn() {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format("4002 cannot open the file: {}", e)),
     }
 }

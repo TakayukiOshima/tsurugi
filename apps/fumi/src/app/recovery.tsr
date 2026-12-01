@@ -1,0 +1,416 @@
+//! 復旧と継続（要件 F-K-03・04、F-H-03、F-M-07、基本設計書 4.2）
+//!
+//! - 連絡先一覧の暗号化バックアップを連絡先（最大 5 人）に預け、預かった連絡先は検索キーの下に自分の接続先を DHT へ登録する。
+//!   復旧フレーズから検索キーを計算して預け先を見つけ、バックアップを受け取って連絡先一覧を戻す
+//! - ID の作り直し：旧 ID 鍵で新しい ID 鍵に署名した証明を連絡先へ配り、Hello にも載せる
+//! - 履歴の暗号化バックアップの書出し・読込み（パスフレーズを Argon2id で鍵にする）
+//! - 通番の欠落に対する再送要求への応答
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.{DeviceList, IdProof, Payload}
+use fumi.session.derive
+use fumi.net.dht
+use fumi.app.node.{Node, Purpose, now}
+use fumi.app.contacts.{Contact, join_list}
+use fumi.app.messaging
+
+pub const MAX_BACKUP: usize = 65536
+pub const BACKUP_HOLDERS: usize = 5
+const TAG_RESTORE: u64 = 4
+const MAGIC: &str = "FUMIBAK1"
+
+fn addr_key(entropy: &Key) -> Key {
+    let zero = [0u8; 32]
+    crypto.hkdf_key(&zero, entropy, "fumi-backup-addr-v1")
+}
+
+fn contact_entry(c: &Contact, with_bundle: bool) -> Cbor {
+    let mut m = MapB.new()
+    m.b(0, &c.id_key)
+    m.t(1, c.name.as_str())
+    m.put(2, c.device_list.to_cbor())
+    match (&c.bundle, with_bundle) { (Some(b), true) => m.b(3, b.as_slice()), _ => m.put(3, Cbor.Null) }
+    let mut a = Vec.new()
+    for x in c.addrs.iter() { a.push(Cbor.Text(x.clone())) }
+    m.put(4, Cbor.Array(a))
+    m.flag(5, c.verified)
+    m.build()
+}
+
+impl Node {
+    // ------------------------------------------------------------ 連絡先一覧のバックアップ（基本設計書 4.2）
+
+    pub fn mark_backup_dirty(&mut self) { let _ = self.store.set_setting("internal.backup_dirty", "1") }
+
+    pub fn backup_if_dirty(&mut self) {
+        if self.store.setting("internal.backup_dirty").as_str() != "1" { return }
+        if self.store.setting("restore.pending").as_str() == "1" { return }
+        let _ = self.store.set_setting("internal.backup_dirty", "0")
+        self.deposit_contact_backup()
+    }
+
+    /// 連絡先一覧を復旧フレーズ由来の鍵で暗号化し、連絡先のうち最大 5 人に預ける
+    pub fn deposit_contact_backup(&mut self) {
+        let all = Contact.all(&self.store)
+        let mut mine = Vec.new()
+        for c in all.iter() { if c.kind == fumi.app.contacts.KIND_CONTACT && !c.blocked { mine.push(c.clone()) } }
+        if mine.is_empty() { return }
+        // 64KB に収まらなければ鍵一式を省く（復元後に接続した時点で鍵を交換し直す）
+        let mut with_bundle = true
+        let mut blob = Vec.new()
+        loop {
+            let mut a = Vec.new()
+            for c in mine.iter() { a.push(contact_entry(c, with_bundle)) }
+            let mut m = MapB.new()
+            m.u(0, 1)
+            m.put(1, Cbor.Array(a))
+            m.u(2, now())
+            blob = crypto.seal(&derive.backup_enc_key(&self.me.entropy), m.encode().as_slice(), b"fumi-backup")
+            if blob.len() <= MAX_BACKUP || !with_bundle { break }
+            with_bundle = false
+        }
+        if blob.len() > MAX_BACKUP { self.say(String.from("[warn] 連絡先一覧が大きすぎてバックアップを預けられません (backup too large)")); return }
+        // 預け先：預かりを引き受けている連絡先を優先し、最近接続した順
+        let mut cands = Vec.new()
+        for c in mine.iter() { if c.holder_ok { cands.push(c.clone()) } }
+        let mut rest = Vec.new()
+        for c in mine.iter() { if !c.holder_ok { rest.push(c.clone()) } }
+        rest.sort_by(by_last_seen)
+        for c in rest { cands.push(c) }
+        cands.truncate(BACKUP_HOLDERS)
+        let lk = derive.backup_lookup_key(&self.me.entropy)
+        let ak = addr_key(&self.me.entropy)
+        let mut n = 0
+        for c in cands.iter() {
+            let mut m = MapB.new()
+            m.b(0, &lk)
+            m.b(1, &ak)
+            m.b(2, blob.as_slice())
+            if self.send_payload(c, msg.T_BACKUP_DEPOSIT, m.build(), 0, false).is_ok() { n += 1 }
+        }
+        self.debug(format("contact backup deposited to {} contacts", n))
+    }
+
+    /// 預かる側：受け取って保存し、DHT へ自分の接続先を登録する
+    pub fn on_backup_deposit(&mut self, c: &Contact, p: &Payload) {
+        self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        let (lk, ak, data) = match (p.data.fixed(0, 32), p.data.fixed(1, 32), p.data.bytes(2)) { (Some(a), Some(b), Some(d)) => (a, b, d), _ => return }
+        if data.len() > MAX_BACKUP || c.kind != fumi.app.contacts.KIND_CONTACT { return }
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO backups_held(owner, lookup_key, addr_key, data, updated_at) VALUES (?, ?, ?, ?, ?)",
+            &[db.blob(&c.id_key), db.blob(lk.as_slice()), db.blob(ak.as_slice()), db.blob(data.as_slice()), db.int(now() as i64)])
+        self.publish_held_backups()
+    }
+
+    /// 預かったバックアップごとに、検索キーの下へ自分の接続先を暗号化して登録する（毎日）
+    pub fn publish_held_backups(&mut self) {
+        let rows = match self.store.db.query("SELECT lookup_key, addr_key FROM backups_held", &[]) { Ok(r) => r, Err(_) => return }
+        let mut a = Vec.new()
+        for x in self.my_addrs().iter() { a.push(Cbor.Text(x.clone())) }
+        let seeds = self.seed_list()
+        for r in rows.iter() {
+            let lk = match crypto.key_from(r[0].blob().as_slice()) { Some(k) => k, None => continue }
+            let ak = match crypto.key_from(r[1].blob().as_slice()) { Some(k) => k, None => continue }
+            let mut m = MapB.new()
+            m.put(0, Cbor.Array(a.clone()))
+            m.u(1, now())
+            let ct = crypto.seal(&ak, m.encode().as_slice(), &lk)
+            let _ = self.dht.start(&mut self.net, lk, dht.KIND_STORE, 3, ct, dht.MAX_TTL, seeds.as_slice())
+        }
+    }
+
+    // ------------------------------------------------------------ 復元
+
+    /// 復元を始める（init --restore の後）。DHT で預け先を探す
+    pub fn restore_tick(&mut self) {
+        if self.store.setting("restore.pending").as_str() != "1" { return }
+        let seeds = self.seed_list()
+        if seeds.is_empty() {
+            self.say(String.from("[restore] 初期接続先がありません。/peer <ip:port> で知っている端末のアドレスを入力してください (no bootstrap address)"))
+            return
+        }
+        let lk = derive.backup_lookup_key(&self.me.entropy)
+        let _ = self.dht.start(&mut self.net, lk, dht.KIND_VALUE, TAG_RESTORE, Vec.new(), 0, seeds.as_slice())
+    }
+
+    /// DHT で見つけた預け先へ接続する
+    pub fn on_restore_values(&mut self, values: &[]Vec[u8]) {
+        if self.store.setting("restore.pending").as_str() != "1" { return }
+        let lk = derive.backup_lookup_key(&self.me.entropy)
+        let ak = addr_key(&self.me.entropy)
+        for v in values.iter() {
+            let plain = match crypto.open(&ak, v.as_slice(), &lk) { Some(p) => p, None => continue }
+            let c = match Cbor.decode(plain.as_slice()) { Ok(c) => c, Err(_) => continue }
+            match c.array(0) {
+                Some(addrs) => for a in addrs.iter() {
+                    match a.as_text() {
+                        Some(s) => match self.net.connect(s.as_str(), false) { Some(conn) => { let _ = self.purposes.insert(conn, Purpose.Restore) }, None => {} },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        }
+    }
+
+    pub fn restore_fetch(&mut self, conn: u64) {
+        let mut m = MapB.new()
+        m.b(0, &derive.backup_lookup_key(&self.me.entropy))
+        let _ = self.net.send_frame(conn, msg.F_BACKUP_FETCH, m.build())
+    }
+
+    pub fn on_backup_frame(&mut self, conn: u64, ty: u64, body: &Cbor) {
+        let peer = match self.net.conns.get(&conn) { Some(c) => match &c.peer_hello { Some(h) => h.binding.device_list.id_key, None => return }, None => return }
+        if ty == msg.F_BACKUP_FETCH {
+            // 本人（同じ ID 鍵の新しい端末）にだけ返す
+            let lk = match body.fixed(0, 32) { Some(k) => k, None => return }
+            match self.store.db.one("SELECT data FROM backups_held WHERE owner = ? AND lookup_key = ?", &[db.blob(&peer), db.blob(lk.as_slice())]) {
+                Ok(Some(r)) => {
+                    let mut m = MapB.new()
+                    m.b(0, r[0].blob().as_slice())
+                    let _ = self.net.send_frame(conn, msg.F_BACKUP_DATA, m.build())
+                }
+                _ => {}
+            }
+        } else {
+            if self.store.setting("restore.pending").as_str() != "1" { return }
+            let data = match body.bytes(0) { Some(d) => d, None => return }
+            let plain = match crypto.open(&derive.backup_enc_key(&self.me.entropy), data.as_slice(), b"fumi-backup") { Some(p) => p, None => return }
+            let c = match Cbor.decode(plain.as_slice()) { Ok(c) => c, Err(_) => return }
+            let entries = match c.array(1) { Some(a) => a.clone(), None => return }
+            let mut n = 0
+            for e in entries.iter() {
+                let (id, name, dl) = match (e.key32(0), e.text(1), e.get(2)) { (Some(a), Some(b), Some(x)) => (a, b, x), _ => continue }
+                let dl = match DeviceList.from_cbor(dl) { Some(d) => d, None => continue }
+                if dl.id_key != id || id == self.me.id.public { continue }
+                let bundle = e.bytes(3)
+                let mut addrs = Vec.new()
+                match e.array(4) { Some(a) => for x in a.iter() { match x.as_text() { Some(s) => addrs.push(s.clone()), None => {} } }, None => {} }
+                if Contact.insert(&self.store, &id, name.as_str(), &dl, &[0u8; 32], fumi.app.contacts.KIND_CONTACT, bundle, addrs.as_slice()).is_ok() {
+                    if e.boolean(5).unwrap_or(false) { Contact.set_field(&self.store, &id, "verified", db.int(1)) }
+                    n += 1
+                }
+            }
+            let _ = self.store.set_setting("restore.pending", "0")
+            self.say(format("[restore] 連絡先 {} 件を復元しました (restored contacts)", n))
+            // 新しいデバイス鍵を載せたデバイス一覧と事前鍵を全連絡先に配る（デバイス一覧は接続時の Hello でも伝わる）
+            for ct in Contact.all(&self.store).iter() { self.dial(ct) }
+            self.broadcast_prekeys()
+        }
+    }
+
+    pub fn seed_list(&self) -> Vec[String] {
+        let mut v = Vec.new()
+        match self.store.db.query("SELECT addr FROM peers ORDER BY last_ok_at DESC LIMIT 200", &[]) { Ok(rows) => for r in rows.iter() { v.push(r[0].text()) }, Err(_) => {} }
+        for c in Contact.all(&self.store).iter() { for a in c.addrs.iter() { if !v.contains(a) { v.push(a.clone()) } } }
+        for a in self.store.setting("dht.bootstrap").as_str().split(",") { if !a.is_empty() && !v.contains(&String.from(a)) { v.push(String.from(a)) } }
+        v
+    }
+
+    // ------------------------------------------------------------ ID の作り直し（F-K-04）
+
+    pub fn current_id_proof(&self) -> Option[IdProof] {
+        let h = self.store.setting("id.proof")
+        if h.is_empty() { return None }
+        let b = fumi.base.enc.unhex(h.as_str())?
+        let p = IdProof.from_cbor(&Cbor.decode(b.as_slice()).ok()?)?
+        if p.new_id != self.me.id.public { return None }
+        Some(p)
+    }
+
+    /// 新しい ID を作り、旧 ID 鍵で署名した証明を全連絡先へ送る。以後の Hello にも証明を載せる
+    pub fn recreate_identity(&mut self) -> Result[String, String] {
+        let old = self.me.id.clone()
+        let name = self.me.name.clone()
+        let contacts = Contact.all(&self.store)
+        let new_me = fumi.app.identity.Identity.replace(&self.store, name.as_str())?
+        let proof = IdProof.make(&old, &new_me.id.public)
+        let _ = self.store.set_setting("id.proof", fumi.base.enc.hex(proof.to_cbor().encode().as_slice()).as_str())
+        let bundle = new_me.bundle(&self.store)?
+        // 旧 ID のセッションで通知を送ってから ID を切り替える（送れなかった分は預かり配送・次の接続の Hello で伝わる）
+        for c in contacts.iter() {
+            if c.blocked { continue }
+            let mut m = MapB.new()
+            m.put(0, proof.to_cbor())
+            m.put(1, new_me.device_list.to_cbor())
+            m.b(2, bundle.encode_with_addrs(self.my_addrs().as_slice(), name.as_str()).as_slice())
+            let _ = self.send_payload(c, msg.T_ID_CHANGE, m.build(), 0, false)
+        }
+        self.me = new_me
+        // 自分のデバイス鍵が変わったため、各連絡先とは X3DH からやり直す（送信済みの通知は outbox に暗号化済み）
+        let _ = self.store.db.run_sql("DELETE FROM sessions", &[])
+        let conns = self.net.authed_conns()
+        for cn in conns.iter() { self.net.close(*cn) }
+        self.mark_backup_dirty()
+        Ok(fumi.base.enc.hex(&self.me.id.public))
+    }
+
+    pub fn on_id_change_msg(&mut self, c: &Contact, p: &Payload) {
+        let proof = match p.data.get(0) { Some(x) => match IdProof.from_cbor(x) { Some(pr) => pr, None => return }, None => return }
+        if proof.old_id != c.id_key { return }
+        let dl = match p.data.get(1) { Some(x) => match DeviceList.from_cbor(x) { Some(d) => d, None => return }, None => return }
+        if dl.id_key != proof.new_id { return }
+        self.apply_id_change(c, &dl, p.data.bytes(2))
+    }
+
+    /// 連絡先の ID を新しいものに置き換える。確認済みの印は外し、旧 ID は失効させる
+    pub fn apply_id_change(&mut self, old: &Contact, dl: &DeviceList, bundle: Option[Vec[u8]]) {
+        if Contact.get(&self.store, &dl.id_key).is_some() { return }
+        let stored = match &bundle { Some(b) => msg.PrekeyBundle.strip_opk(b.as_slice()), None => None }
+        if Contact.insert(&self.store, &dl.id_key, old.name.as_str(), dl, &[0u8; 32], old.kind, stored, old.addrs.as_slice()).is_err() { return }
+        Contact.set_field(&self.store, &dl.id_key, "holders", db.blob(fumi.app.contacts.keys_blob(old.holders.as_slice()).as_slice()))
+        Contact.set_field(&self.store, &dl.id_key, "holder_ok", db.int(if old.holder_ok { 1 } else { 0 }))
+        let _ = self.store.db.run_sql("DELETE FROM contacts WHERE id_key = ?", &[db.blob(&old.id_key)])
+        // グループのメンバー記録は旧 ID のまま残るため、管理者が作り直した ID を追加し直す必要がある
+        self.say(format("[warn] {} の ID が作り直されました。旧 ID は失効しました。安全番号を再確認してください (contact recreated their ID)", old.label()))
+        self.mark_backup_dirty()
+    }
+
+    // ------------------------------------------------------------ 履歴の暗号化バックアップ（F-H-03）
+
+    pub fn export_backup(&mut self, path: &str, passphrase: &str) -> Result[usize, String] {
+        if passphrase.len() < 8 { return Err(String.from("パスフレーズは 8 文字以上にしてください (passphrase too short)")) }
+        let mut m = MapB.new()
+        m.u(0, 1)
+        let mut cs = Vec.new()
+        for c in Contact.all(&self.store).iter() { cs.push(contact_entry(c, true)) }
+        m.put(1, Cbor.Array(cs))
+        let mut convs = Vec.new()
+        for r in self.store.db.query("SELECT conv_id, kind, peer, disappear_sec FROM conversations", &[]).map_err(dberr)?.iter() {
+            let mut e = MapB.new()
+            e.b(0, r[0].blob().as_slice())
+            e.u(1, r[1].int() as u64)
+            match r[2].opt_blob() { Some(b) => e.b(2, b.as_slice()), None => e.put(2, Cbor.Null) }
+            convs.push(e.build())
+        }
+        m.put(2, Cbor.Array(convs))
+        let mut msgs = Vec.new()
+        let rows = self.store.db.query("SELECT msg_id, conv_id, sender, seq, type, COALESCE(body, ''), status, sent_at, deleted, edited FROM messages WHERE expires_at IS NULL", &[]).map_err(dberr)?
+        for r in rows.iter() {
+            let mut e = MapB.new()
+            e.b(0, r[0].blob().as_slice())
+            e.b(1, r[1].blob().as_slice())
+            e.b(2, r[2].blob().as_slice())
+            e.u(3, r[3].int() as u64)
+            e.u(4, r[4].int() as u64)
+            e.t(5, r[5].text().as_str())
+            e.u(6, r[6].int() as u64)
+            e.u(7, r[7].int() as u64)
+            e.u(8, r[8].int() as u64)
+            e.u(9, r[9].int() as u64)
+            msgs.push(e.build())
+        }
+        let count = msgs.len()
+        m.put(3, Cbor.Array(msgs))
+        let mut ops = Vec.new()
+        for r in self.store.db.query("SELECT op FROM group_ops ORDER BY group_id, seq", &[]).map_err(dberr)?.iter() { ops.push(Cbor.Bytes(r[0].blob())) }
+        m.put(4, Cbor.Array(ops))
+        let salt_v = crypto.random_bytes(16)
+        let key = self.passphrase_key(passphrase, salt_v.as_slice())?
+        let mut out = Vec.from_slice(MAGIC.as_bytes())
+        out.extend_from_slice(salt_v.as_slice())
+        out.extend_from_slice(crypto.seal(&key, m.encode().as_slice(), MAGIC.as_bytes()).as_slice())
+        std.fs.write_private(path, out.as_slice()).map_err(ioerr)?
+        Ok(count)
+    }
+
+    fn passphrase_key(&self, passphrase: &str, salt_v: &[]u8) -> Result[Key, String] {
+        let mut salt = [0u8; 16]
+        let mut i = 0usize
+        while i < 16 { salt[i] = salt_v[i]; i += 1 }
+        let mem = match std.env.var("FUMI_ARGON2_MEM") { Some(v) => v.as_str().parse[usize]().unwrap_or(crypto.ARGON2_MEM), None => crypto.ARGON2_MEM }
+        match crypto.argon2id(passphrase.as_bytes(), &salt, mem, crypto.ARGON2_OPS) { Some(k) => Ok(k), None => Err(String.from("argon2id failed")) }
+    }
+
+    /// 読込み：既にあるものは残し、ないものを加える
+    pub fn import_backup(&mut self, path: &str, passphrase: &str) -> Result[usize, String] {
+        let raw = std.fs.read(path).map_err(ioerr)?
+        if raw.len() < 8 + 16 + 40 || &raw.as_slice()[0..8] != MAGIC.as_bytes() { return Err(String.from("バックアップの形式が正しくありません (not a Fumi backup)")) }
+        let key = self.passphrase_key(passphrase, &raw.as_slice()[8..24])?
+        let plain = match crypto.open(&key, &raw.as_slice()[24..raw.len()], MAGIC.as_bytes()) { Some(p) => p, None => return Err(String.from("パスフレーズが違うか、ファイルが壊れています (wrong passphrase)")) }
+        let c = Cbor.decode(plain.as_slice()).map_err(cberr)?
+        match c.array(1) {
+            Some(cs) => for e in cs.iter() {
+                match (e.key32(0), e.text(1), e.get(2)) {
+                    (Some(id), Some(name), Some(d)) => match DeviceList.from_cbor(d) {
+                        Some(dl) => if Contact.get(&self.store, &id).is_none() && id != self.me.id.public {
+                            let mut addrs = Vec.new()
+                            match e.array(4) { Some(a) => for x in a.iter() { match x.as_text() { Some(s) => addrs.push(s.clone()), None => {} } }, None => {} }
+                            let _ = Contact.insert(&self.store, &id, name.as_str(), &dl, &[0u8; 32], fumi.app.contacts.KIND_CONTACT, e.bytes(3), addrs.as_slice())
+                        },
+                        None => {}
+                    },
+                    _ => {}
+                }
+            },
+            None => {}
+        }
+        match c.array(2) {
+            Some(vs) => for e in vs.iter() {
+                match (e.bytes(0), e.uint(1)) {
+                    (Some(id), Some(k)) => { let _ = self.store.db.run_sql("INSERT OR IGNORE INTO conversations(conv_id, kind, peer, last_msg_at) VALUES (?, ?, ?, ?)", &[db.blob(id.as_slice()), db.int(k as i64), fumi.base.db.opt_blob(&e.bytes(2)), db.int(now() as i64)]) }
+                    _ => {}
+                }
+            },
+            None => {}
+        }
+        let mut n = 0usize
+        match c.array(3) {
+            Some(ms) => for e in ms.iter() {
+                match (e.bytes(0), e.bytes(1), e.bytes(2), e.uint(3), e.uint(4), e.text(5), e.uint(6), e.uint(7)) {
+                    (Some(id), Some(cv), Some(snd), Some(seq), Some(ty), Some(body), Some(st), Some(at)) => {
+                        n += self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, deleted, edited) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            &[db.blob(id.as_slice()), db.blob(cv.as_slice()), db.blob(snd.as_slice()), db.int(seq as i64), db.int(ty as i64), db.text(body.as_str()), db.int(st as i64), db.int(at as i64),
+                              db.int(e.uint(8).unwrap_or(0) as i64), db.int(e.uint(9).unwrap_or(0) as i64)]).unwrap_or(0)
+                    }
+                    _ => {}
+                }
+            },
+            None => {}
+        }
+        match c.array(4) {
+            Some(os) => for o in os.iter() {
+                match o.as_bytes() { Some(b) => match fumi.session.group.GroupOp.decode(b.as_slice()) {
+                    Some(op) => { let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_ops(group_id, seq, op, hash) VALUES (?, ?, ?, ?)", &[db.blob(op.group_id.as_slice()), db.int(op.seq as i64), db.blob(b.as_slice()), db.blob(op.hash().as_slice())]) }
+                    None => {}
+                }, None => {} }
+            },
+            None => {}
+        }
+        // グループの一覧を記録から作り直す
+        let gids = self.store.db.query("SELECT DISTINCT group_id FROM group_ops", &[]).unwrap_or(Vec.new())
+        for g in gids.iter() {
+            let ops = self.group_ops(g[0].blob().as_slice())
+            let st = fumi.session.group.GroupState.replay(g[0].blob().as_slice(), ops.as_slice()).0
+            let _ = self.store.db.run_sql("INSERT OR IGNORE INTO groups(group_id, name, state, last_seq) VALUES (?, ?, ?, ?)", &[db.blob(g[0].blob().as_slice()), db.text(st.name.as_str()), db.blob(b""), db.int(st.seq as i64)])
+        }
+        Ok(n)
+    }
+
+    // ------------------------------------------------------------ 再送要求（F-M-07）
+
+    /// 相手が欠けている通番を同じメッセージ ID・通番のまま送り直す（受信側は ID で重複を除く）
+    pub fn on_resend_request(&mut self, c: &Contact, p: &Payload) {
+        let (from, to) = match (p.data.uint(0), p.data.uint(1)) { (Some(a), Some(b)) => (a, b), _ => return }
+        if to < from || to - from > 1000 { return }
+        let conv = messaging.conv_of(&c.id_key)
+        let rows = match self.store.db.query("SELECT msg_id, seq, sent_at, body, reply_to FROM messages WHERE conv_id = ? AND sender = ? AND type = ? AND seq >= ? AND seq <= ? AND deleted = 0 LIMIT 200",
+            &[db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(msg.T_TEXT as i64), db.int(from as i64), db.int(to as i64)]) { Ok(r) => r, Err(_) => return }
+        for r in rows.iter() {
+            let mut m = MapB.new()
+            m.t(0, r[3].text().as_str())
+            match r[4].opt_blob() { Some(b) => m.b(1, b.as_slice()), None => {} }
+            let pl = Payload { id: r[0].blob(), seq: r[1].int() as u64, sent_at: r[2].int() as u64, ty: msg.T_TEXT, data: m.build() }
+            let _ = self.send_built(c, &pl, false)
+        }
+        if !rows.is_empty() { self.debug(format("resent {} messages to {}", rows.len(), c.label())) }
+    }
+}
+
+fn by_last_seen(a: &Contact, b: &Contact) -> std.cmp.Ordering { b.last_seen.cmp(&a.last_seen) }
+fn dberr(e: db.DbError) -> String { format("{}", e) }
+fn ioerr(e: std.fs.IoError) -> String { format("{}", e) }
+fn cberr(e: p2p_core.cbor.CborError) -> String { format("bad backup: {:?}", e) }

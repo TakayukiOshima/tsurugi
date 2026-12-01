@@ -16,7 +16,48 @@ pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32 {
     1
 }
 
-/// 子プロセスの実行結果
+/// 子プロセスの終わり方
+@derive(Debug, Clone, Copy, Eq)
+pub enum ExitStatus {
+    /// 終了コード
+    Code(i32)
+    /// シグナル（パニックによる abort は 6 = SIGABRT）
+    Signal(i32)
+}
+
+impl ExitStatus {
+    pub fn success(&self) -> bool { match self { ExitStatus.Code(c) => *c == 0, _ => false } }
+}
+
+fn status_of(v: i64) -> ExitStatus { if v >= 256 { ExitStatus.Signal((v - 256) as i32) } else { ExitStatus.Code(v as i32) } }
+
+/// 起動した子プロセス
+pub struct Child {
+    pid: i64
+}
+
+impl Child {
+    pub fn id(&self) -> i64 { self.pid }
+    /// 終わっていれば終わり方を返す（待たない）
+    pub fn try_wait(&mut self) -> Option[ExitStatus] {
+        // SAFETY: tsr_wait は waitpid を呼ぶだけ
+        let v = unsafe { std.sys.tsr_wait(self.pid, 0) }
+        if v < 0 { None } else { Some(status_of(v)) }
+    }
+    /// 終わるまで待つ
+    pub fn wait(&mut self) -> Option[ExitStatus] {
+        // SAFETY: 同上
+        let v = unsafe { std.sys.tsr_wait(self.pid, 1) }
+        if v < 0 { None } else { Some(status_of(v)) }
+    }
+    /// 終了を求める（SIGTERM）
+    pub fn kill(&mut self) -> bool {
+        // SAFETY: tsr_kill は kill を呼ぶだけ
+        unsafe { std.sys.tsr_kill(self.pid, 15) == 0 }
+    }
+}
+
+/// 子プロセスの実行結果（output の戻り値）
 @derive(Debug, Clone)
 pub struct Output {
     /// 終了コード（シグナルで終わった場合は 128＋シグナル番号）
@@ -31,10 +72,9 @@ impl Output {
     pub fn success(&self) -> bool { self.status == 0 && !self.timed_out }
 }
 
-/// 子プロセスの起動設定。`Command.new("tsr")` に引数などを足してから `output()` で実行する
-@derive(Debug, Clone)
+/// 起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。
+/// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output だけが使う）
 pub struct Command {
-    program: String
     args: Vec[String]
     cwd: String
     env: Vec[String]
@@ -43,25 +83,34 @@ pub struct Command {
 }
 
 impl Command {
-    pub fn new(program: &str) -> Command {
-        Command { program: String.from(program), args: Vec.new(), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0 }
-    }
-    pub fn arg(&mut self, a: &str) { self.args.push(String.from(a)) }
-    pub fn args(&mut self, a: &[]&str) { for x in a.iter() { self.args.push(String.from(*x)) } }
+    pub fn new(program: &str) -> Command { Command { args: Vec.from_slice(&[String.from(program)]), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0 } }
+    pub fn arg(mut self, a: &str) -> Command { self.args.push(String.from(a)); self }
+    pub fn args(mut self, a: &[]&str) -> Command { for x in a.iter() { self.args.push(String.from(*x)) }; self }
     /// 作業ディレクトリ（空なら親と同じ）
-    pub fn current_dir(&mut self, dir: &str) { self.cwd = String.from(dir) }
+    pub fn current_dir(mut self, dir: &str) -> Command { self.cwd = String.from(dir); self }
     /// 環境変数を追加・上書きする
-    pub fn env(&mut self, key: &str, value: &str) { self.env.push(format("{}={}", key, value)) }
+    pub fn env(mut self, key: &str, value: &str) -> Command { self.env.push(format("{}={}", key, value)); self }
     /// 標準入力に渡すデータ
-    pub fn stdin(&mut self, data: &[]u8) { self.input = Vec.from_slice(data) }
+    pub fn stdin(mut self, data: &[]u8) -> Command { self.input = Vec.from_slice(data); self }
     /// 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
-    pub fn timeout_ms(&mut self, ms: u64) { self.timeout_ms = ms }
+    pub fn timeout_ms(mut self, ms: u64) -> Command { self.timeout_ms = ms; self }
 
-    /// 実行して終了を待つ。起動できなければ Err
+    pub fn spawn(&self) -> Result[Child, std.error.Error] {
+        let mut buf = Vec[u8].new()
+        for a in self.args.iter() {
+            if a.as_bytes().contains(&0u8) { return Err(std.error.Error.new("argument contains NUL")) }
+            buf.extend_from_slice(a.as_bytes())
+            buf.push(0u8)
+        }
+        // SAFETY: buf は NUL 区切りの引数で、len と個数は buf と一致する
+        let pid = unsafe { std.sys.tsr_spawn(buf.as_ptr(), buf.len(), self.args.len()) }
+        if pid < 0 { return Err(std.error.Error.new(format("cannot start {}", self.args[0]).as_str())) }
+        Ok(Child { pid: pid })
+    }
+
+    /// 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
     pub fn output(&self) -> Result[Output, std.fs.IoError] {
         let mut argv = Vec[u8].new()
-        argv.extend_from_slice(self.program.as_bytes())
-        argv.push(0u8)
         for a in self.args.iter() { argv.extend_from_slice(a.as_bytes()); argv.push(0u8) }
         let mut envb = Vec[u8].new()
         for e in self.env.iter() { envb.extend_from_slice(e.as_bytes()); envb.push(0u8) }
@@ -73,15 +122,79 @@ impl Command {
             let mut ol = 0usize
             let mut ep = std.ptr.null_mut[u8]()
             let mut el = 0usize
-            let r = std.sys.tsr_process_run(argv.as_ptr(), argv.len(), self.args.len() + 1, self.cwd.as_ptr(), self.cwd.len(),
+            let r = std.sys.tsr_process_run(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
                 envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms,
                 &mut res as *mut i32, &mut op as *mut *mut u8, &mut ol as *mut usize, &mut ep as *mut *mut u8, &mut el as *mut usize)
-            if r != 0 { return Err(std.fs.IoError { path: self.program.clone() }) }
+            if r != 0 { return Err(std.fs.IoError { path: self.args[0].clone() }) }
             let mut out = Vec.new()
             let mut err = Vec.new()
             if !op.is_null() { out = Vec.from_slice(std.intrinsics.slice_from_raw_parts(op as *const u8, ol)); std.sys.free(op) }
             if !ep.is_null() { err = Vec.from_slice(std.intrinsics.slice_from_raw_parts(ep as *const u8, el)); std.sys.free(ep) }
             Ok(Output { status: res[0], stdout: out, stderr: err, timed_out: res[1] != 0 })
         }
+    }
+}
+
+/// 現在のプロセスの ID
+pub fn id() -> i64 {
+    // SAFETY: 引数なし
+    unsafe { std.sys.tsr_getpid() }
+}
+
+/// 子プロセスを監視し、異常終了したら再起動する（L-E-06）。
+/// window_ms の間に max_restarts 回を超えて異常終了したら、再起動をやめて諦める
+pub struct Supervisor {
+    command: Command
+    child: Option[Child]
+    max_restarts: usize
+    window_ms: u64
+    failures: Vec[u64]
+    started: std.time.Instant
+    gave_up: bool
+}
+
+/// Supervisor.poll の結果
+@derive(Debug, Clone, Copy, Eq)
+pub enum SupervisorEvent {
+    Running
+    /// 正常に終了した（再起動しない）
+    Exited
+    /// 異常終了したので再起動した
+    Restarted(ExitStatus)
+    /// 再起動の上限を超えたので諦めた
+    GaveUp(ExitStatus)
+}
+
+impl Supervisor {
+    pub fn new(command: Command, max_restarts: usize, window_ms: u64) -> Supervisor {
+        Supervisor { command: command, child: None, max_restarts: max_restarts, window_ms: window_ms, failures: Vec.new(), started: std.time.Instant.now(), gave_up: false }
+    }
+    pub fn start(&mut self) -> Result[(), std.error.Error] {
+        self.child = Some(self.command.spawn()?)
+        Ok(())
+    }
+    pub fn pid(&self) -> Option[i64] { match &self.child { Some(c) => Some(c.id()), None => None } }
+    pub fn gave_up(&self) -> bool { self.gave_up }
+    /// 子プロセスの状態を確かめ、必要なら再起動する
+    pub fn poll(&mut self) -> SupervisorEvent {
+        let st = match &mut self.child { Some(c) => c.try_wait(), None => return if self.gave_up { SupervisorEvent.GaveUp(ExitStatus.Code(-1)) } else { SupervisorEvent.Exited } }
+        let st = match st { Some(s) => s, None => return SupervisorEvent.Running }
+        self.child = None
+        if st.success() { return SupervisorEvent.Exited }
+        let t = self.started.elapsed_ms()
+        let w = self.window_ms
+        self.failures.push(t)
+        let mut i = 0usize
+        while i < self.failures.len() { if t - self.failures[i] > w { let _ = self.failures.remove(i) } else { i += 1 } }
+        if self.failures.len() > self.max_restarts { self.gave_up = true; return SupervisorEvent.GaveUp(st) }
+        match self.command.spawn() {
+            Ok(c) => { self.child = Some(c); SupervisorEvent.Restarted(st) }
+            Err(_) => { self.gave_up = true; SupervisorEvent.GaveUp(st) }
+        }
+    }
+    /// 子プロセスを止める
+    pub fn stop(&mut self) {
+        match &mut self.child { Some(c) => { let _ = c.kill(); let _ = c.wait() }, None => {} }
+        self.child = None
     }
 }

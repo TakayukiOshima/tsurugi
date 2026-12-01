@@ -196,7 +196,7 @@ pub struct FnCtxt<'a> {
 
 pub fn typeck_all(tcx: &mut Tcx) {
     // 型注釈のない const を先に検査して型を確定する
-    let mut consts: Vec<DefId> = tcx.hir.keys().copied().filter(|d| tcx.def(*d).kind == DefKind::Const).collect();
+    let mut consts: Vec<DefId> = tcx.hir.keys().copied().filter(|d| matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     consts.sort();
     for d in consts {
         let r = typeck_body(tcx, d);
@@ -211,7 +211,7 @@ pub fn typeck_all(tcx: &mut Tcx) {
         }
         tcx.typeck.insert(d, Rc::new(r));
     }
-    let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| tcx.def(*d).kind != DefKind::Const).collect();
+    let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| !matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     ds.sort();
     for d in ds {
         let r = typeck_body(tcx, d);
@@ -223,7 +223,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
     let body = tcx.hir[&d].clone();
     let env = tcx.param_env(d);
     let (ret_ty, param_tys): (Ty, Vec<Ty>) = match tcx.def(d).kind {
-        DefKind::Const => (tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error), vec![]),
+        DefKind::Const | DefKind::Static => (tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error), vec![]),
         _ => {
             let sig = tcx.fn_sig(d);
             (sig.output.clone(), sig.inputs.clone())
@@ -1046,6 +1046,22 @@ impl<'a> FnCtxt<'a> {
                     Ty::error()
                 }
             }
+            DefKind::Static => {
+                let DefAst::Const(c) = &def.ast else { return Ty::error() };
+                if c.static_mut == Some(true) && self.in_unsafe == 0 {
+                    self.err(
+                        Diagnostic::error("E5003", "unsafe-static-mut")
+                            .arg("name", &def.name)
+                            .span(span)
+                            .fix(span, format!("unsafe {{ {} }}", self.tcx.sm.snippet(span)), "unsafe-call-requires-unsafe.fix"),
+                    );
+                }
+                if self.comptime_floor.is_some() || self.tcx.def(self.owner).kind != DefKind::Fn && self.tcx.def(self.owner).kind != DefKind::AssocFn {
+                    self.err(Diagnostic::error("E5004", "typeck-static-in-const").arg("name", &def.name).span(span));
+                }
+                self.res.callees.insert(e, (d, empty_substs()));
+                erase_regions(&self.tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error))
+            }
             DefKind::Struct | DefKind::Variant => {
                 let adt_def = if def.kind == DefKind::Struct { d } else { def.parent.unwrap() };
                 let substs = self.own_substs_with(adt_def, &[], generic_args, span);
@@ -1248,7 +1264,19 @@ impl<'a> FnCtxt<'a> {
             match inputs.get(i) {
                 Some(t) => self.check_coerce(*a, t),
                 None => {
-                    self.check_expr(*a);
+                    // 可変長引数の関数項目は関数ポインタにする（C の関数から関数ポインタへの変換と同じ）
+                    let t = self.check_expr(*a);
+                    let t = self.shallow(&t);
+                    if let TyKind::FnDef(d2, substs) = t.kind() {
+                        let (d2, substs) = (*d2, substs.clone());
+                        if matches!(self.tcx.def(d2).kind, DefKind::Fn | DefKind::AssocFn) {
+                            let abi_c = self.tcx.fn_sig(d2).abi_c;
+                            if let Some((inputs, output)) = self.fn_def_sig(d2, &substs) {
+                                let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c })));
+                                self.add_adjust(*a, Adjust::ReifyFnPtr(fp));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1634,6 +1662,7 @@ impl<'a> FnCtxt<'a> {
         match &self.body.expr(e).kind {
             ExprKind::Local(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) => true,
             ExprKind::Unary(UnOp::Deref, _) => true,
+            ExprKind::Path { res: Res::Def(d), .. } => self.tcx.def(*d).kind == DefKind::Static,
             ExprKind::Error => true,
             _ => false,
         }
@@ -2251,6 +2280,9 @@ impl<'a> FnCtxt<'a> {
     // ---------------- builtins (書式化) ----------------
 
     fn check_builtin(&mut self, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) -> Ty {
+        if kind == Builtin::Asm {
+            return self.check_asm(args, span);
+        }
         let (fmt_start, ret) = match kind {
             Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => (0, Ty::unit()),
             Builtin::Format => (0, self.tcx.string_ty()),
@@ -2258,6 +2290,7 @@ impl<'a> FnCtxt<'a> {
             Builtin::Assert => (1, Ty::unit()),
             Builtin::AssertEq => (2, Ty::unit()),
             Builtin::SizeOf | Builtin::TypeName => (0, Ty::usize()),
+            Builtin::Asm => (0, Ty::int(IntTy::U64)),
         };
         if self.comptime_floor.is_some() && matches!(kind, Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln) {
             self.err(Diagnostic::error("E4002", "comptime-io").arg("name", format!("{:?}", kind).to_lowercase()).span(span));
@@ -2339,6 +2372,33 @@ impl<'a> FnCtxt<'a> {
         }
         self.res.fmt_info.insert(e, FmtInfo { pieces, arg_fns, first_arg: fmt_start });
         ret
+    }
+
+    /// asm("命令", "制約", 入力…)：unsafe の中でのみ使え、u64 を返す（LR-03）
+    fn check_asm(&mut self, args: &[ExprId], span: Span) -> Ty {
+        if self.in_unsafe == 0 {
+            self.err(Diagnostic::error("E5005", "unsafe-asm").span(span));
+        }
+        if self.comptime_floor.is_some() {
+            self.err(Diagnostic::error("E4002", "comptime-io").arg("name", "asm").span(span));
+        }
+        if args.len() < 2 {
+            self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "asm").arg("expected", 2).arg("found", args.len()).span(span));
+        }
+        for (i, a) in args.iter().enumerate() {
+            let t = self.check_expr(*a);
+            if i < 2 {
+                if !matches!(&self.body.expr(*a).kind, ExprKind::Lit(Lit::Str(_))) {
+                    self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(self.span(*a)));
+                }
+                continue;
+            }
+            let t = self.structurally_resolve(&t, self.span(*a));
+            if !matches!(t.kind(), TyKind::Int(_) | TyKind::Bool | TyKind::Ptr(..) | TyKind::Error | TyKind::Infer(InferTy::Int(_))) {
+                self.err(Diagnostic::error("E5006", "typeck-asm-operand-type").arg("ty", self.ty_str(&t)).span(self.span(*a)));
+            }
+        }
+        Ty::int(IntTy::U64)
     }
 
     // ================= patterns =================

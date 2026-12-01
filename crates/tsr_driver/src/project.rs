@@ -340,6 +340,11 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
         o.comptime_max_steps = m.comptime_max_steps.unwrap_or(0);
         o.comptime_max_memory = m.comptime_max_memory.unwrap_or(0);
         o.comptime_max_depth = m.comptime_max_depth.unwrap_or(0);
+        // std = "core" の層は OS もヒープも持たない（LR-01、LR-07）
+        o.freestanding = m.std_layer == "core" || m.target.is_some();
+        if let Some(t) = &m.target {
+            o.target_triple = t.triple().to_string();
+        }
     }
     if std::env::var("TSR_OVERFLOW").as_deref() == Ok("wrap") {
         o.overflow_checks = false;
@@ -384,6 +389,20 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
     let work = target_dir(m, f.release);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let exe = work.join(name);
+    if let (Some(m), tsr_compiler::BuildKind::Bin) = (m, &kind) {
+        if let Some(t) = &m.target {
+            let ll = tsr_compiler::emit_llvm(tcx, tsr_compiler::BuildKind::Freestanding).map_err(|errs| {
+                render_diags(&tcx.sm, tcx.diags.take(), false);
+                errs.join("\n")
+            })?;
+            let out = if t.kind == "uefi" { work.join(format!("{}.efi", name)) } else { exe.clone() };
+            crate::build::compile_bare(&ll, &out, &work.join("llvm"), t, f.release, f.emit_ll.as_deref())?;
+            if f.timings {
+                info(&format!("codegen+link (llvm, {}): {:?}", t.kind, start.elapsed()));
+            }
+            return Ok(out);
+        }
+    }
     let backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
     let (link_libs, link_search) = m.map(|m| (m.native_link.clone(), m.native_search.clone())).unwrap_or_default();
     if backend == "fast" {
