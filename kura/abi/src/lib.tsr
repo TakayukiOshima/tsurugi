@@ -20,6 +20,10 @@ pub const SYS_DEBUG_PUTC: u64 = 0xFF00
 pub const SYS_DEBUG_TIME: u64 = 0xFF01
 /// デバッグ用：システムを停止する（QEMU の結合テスト用。RDI が終了コード）
 pub const SYS_DEBUG_HALT: u64 = 0xFF02
+/// シリアルコンソール（COM1）から 1 文字読む（待たない）。RDX = 文字、なければ RAX = E_TIMEOUT 相当の値を返す
+pub const SYS_DEBUG_GETC: u64 = 0xFF03
+/// CMOS の RTC から読んだ UTC の UNIX 秒（RDX）。起動時に読み、以後は単調時計を足す
+pub const SYS_DEBUG_WALLCLOCK: u64 = 0xFF04
 
 // ---------------- エラーコード（2.3） ----------------
 pub const OK: u64 = 0

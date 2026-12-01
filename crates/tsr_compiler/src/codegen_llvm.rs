@@ -383,7 +383,22 @@ impl<'a> LlvmGen<'a> {
         let _ = writeln!(out, "target triple = \"{}\"\n", triple);
         out.push_str(&self.globals);
         out.push('\n');
-        out.push_str(&self.decl_text);
+        // 同じ記号をこのモジュールで定義している外部関数（@export で C の関数を自分で用意した場合など）は宣言しない
+        let mut defs_here: HashSet<String> = HashSet::new();
+        for l in self.fns.lines().chain(entry.lines()) {
+            if l.starts_with("define") {
+                if let Some(sym) = l.split('@').nth(1).and_then(|r| r.split('(').next()) {
+                    defs_here.insert(sym.trim_matches('"').to_string());
+                }
+            }
+        }
+        for line in self.decl_text.lines() {
+            let sym = line.split('@').nth(1).and_then(|r| r.split('(').next()).unwrap_or("").trim_matches('"');
+            if !(line.starts_with("declare") && defs_here.contains(sym)) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");

@@ -257,3 +257,17 @@ pub fn halt(code: u64) -> ! {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_HALT, code, 0)
     loop { syscall(&mut r) }
 }
+
+/// シリアルコンソールから 1 文字読む（待たない。デバッグ用の syscall）
+pub fn getc() -> Option[u8] {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_GETC, 0, 0)
+    syscall(&mut r)
+    if r.rax == kura_abi.OK { Some(r.rdx as u8) } else { None }
+}
+
+/// RTC から読んだ UTC の UNIX 秒
+pub fn wallclock_secs() -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_WALLCLOCK, 0, 0)
+    syscall(&mut r)
+    r.rdx
+}

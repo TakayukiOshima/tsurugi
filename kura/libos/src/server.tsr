@@ -25,6 +25,8 @@ pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
 pub const INITRD_VA: u64 = 0x0000_7FFE_0000_0000
 /// 監査リングを写す位置（監査サーバ）
 pub const AUDIT_RING_VA: u64 = 0x0000_7FFD_0000_0000
+/// ヒープを写す位置（2 MiB の Frame を並べる）
+pub const HEAP_VA: u64 = 0x0000_6000_0000_0000
 
 @repr(C)
 pub struct ServerInfo {
@@ -37,6 +39,9 @@ pub struct ServerInfo {
     pub untyped_bits: u64
     /// 各 caps の宛先サーバ名の先頭4文字（デバッグ用）
     pub cap_tags: [32]u64
+    /// ヒープの位置と大きさ（policy の heap_mib。なければ 0）
+    pub heap_va: u64
+    pub heap_len: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

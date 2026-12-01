@@ -159,6 +159,17 @@ extern "C" fn kura_syscall() {
             t.ctx[ipc.R8] = cpu.rdtsc()
             t.ctx[ipc.RAX] = kura_abi.OK
         }
+        kura_abi.SYS_DEBUG_GETC => {
+            // SAFETY: 起動時に一度だけ書かれる
+            match if unsafe { DEBUG_SYSCALLS } { console.getc() } else { None } {
+                Some(c) => { t.ctx[ipc.RDX] = c as u64; t.ctx[ipc.RAX] = kura_abi.OK }
+                None => { t.ctx[ipc.RAX] = kura_abi.E_TIMEOUT }
+            }
+        }
+        kura_abi.SYS_DEBUG_WALLCLOCK => {
+            t.ctx[ipc.RDX] = console.rtc_unix_secs()
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
         kura_abi.SYS_DEBUG_HALT => {
             // SAFETY: 同上
             if unsafe { DEBUG_SYSCALLS } {
