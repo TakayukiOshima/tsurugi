@@ -27,6 +27,7 @@ version = "0.1.0"       # 必須。セマンティックバージョニング
 edition = "2031"        # 必須。言語の版（§12.7）
 license = "MIT"         # 任意。SPDX 識別子
 std = "full"            # 任意。core | alloc | full（既定 full）
+src = "src"             # 任意。ソースのディレクトリ（既定 src）
 
 [dependencies]
 tsurugi-json = "1.2"                          # レジストリ：キャレット互換（>=1.2.0, <2.0.0）
@@ -55,6 +56,7 @@ search = ["/opt/lib"]   # ライブラリの検索パス（-L）
 |---|---|
 | `package.name` | パッケージ名。依存側からは `use 名前.…` で参照する（`-` はそのまま名前の一部） |
 | `package.std` | 使う標準ライブラリの層（§13.1）。`core` は OS とヒープに依存しない層、`alloc` はヒープを使う層 |
+| `package.src` | ソースのディレクトリ（マニフェストのあるディレクトリからの相対パス）。別のパッケージのソースを別の出力向けにビルドするときに使う（例：`kura/apps/tsumugi` は `apps/tsumugi/src` を Kura 向けにビルドする） |
 | `dependencies` | 依存関係（§12.3） |
 | `profile.debug` / `profile.release` | `tsr build` / `tsr build --release` の設定 |
 | `comptime` | コンパイル時評価の上限 |
@@ -81,6 +83,10 @@ ldflags = []
 | `kernel` | x86-64 ELF、位置独立（ブートローダが再配置する） | red zone なし、汎用レジスタのみ（SSE を使わない） |
 | `freestanding` | x86-64 ELF、静的リンク | OS なしのユーザプログラム |
 | `uefi` | PE/COFF の UEFI アプリ（`.efi`） | Microsoft x64 呼出し規約、red zone なし |
+
+`freestanding` では `std` を `alloc` や `full` にしてもよい。その場合、標準ライブラリが使う C の記号（`malloc`・`free`、`tsr_write` などの入出力・時計・ファイル）は
+プログラム側（依存するランタイムのパッケージ）が `@export extern "C" fn` で用意する（例：`kura/rt`）。`main` があれば、コンパイラは `main` を呼ぶ `tsr_main` を生成し、
+ランタイムの入口（`entry`）がそれを呼ぶ。ヒープの禁止（E5010）は `std = "core"` のときだけ検査する。
 
 `[target]` のあるパッケージの `tsr build` は常に LLVM でコード生成し（インラインアセンブリのため）、`clang` と `ld.lld`（UEFI では `lld-link`）でリンクする。未知のキーは誤りである。
 
