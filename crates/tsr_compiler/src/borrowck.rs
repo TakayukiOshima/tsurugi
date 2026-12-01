@@ -168,7 +168,7 @@ fn visit_rvalue_places(rv: &Rvalue, f: &mut dyn FnMut(&Place)) {
             visit_operand_places(a, f);
             visit_operand_places(b, f)
         }
-        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| visit_operand_places(o, f)),
+        Rvalue::Aggregate(_, ops) | Rvalue::InlineAsm(_, _, ops) => ops.iter().for_each(|o| visit_operand_places(o, f)),
         Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) | Rvalue::Len(p) | Rvalue::Discriminant(p) => f(p),
     }
 }
@@ -322,7 +322,7 @@ fn visit_rvalue_ops(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
             f(a);
             f(b)
         }
-        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| f(o)),
+        Rvalue::Aggregate(_, ops) | Rvalue::InlineAsm(_, _, ops) => ops.iter().for_each(|o| f(o)),
         _ => {}
     }
 }

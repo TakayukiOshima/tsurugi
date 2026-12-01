@@ -127,6 +127,8 @@ pub enum Builtin {
     Todo,
     SizeOf,
     TypeName,
+    /// インラインアセンブリ asm("命令", "制約", 引数…) -> u64
+    Asm,
 }
 
 impl Builtin {
@@ -142,6 +144,7 @@ impl Builtin {
             "assert_eq" => Builtin::AssertEq,
             "unreachable" => Builtin::Unreachable,
             "todo" => Builtin::Todo,
+            "asm" => Builtin::Asm,
             _ => return None,
         })
     }

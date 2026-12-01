@@ -80,3 +80,10 @@ unsafe-deref-raw = dereference of a raw pointer requires an `unsafe` block
 typeck-overlapping-impls = conflicting implementations of trait `{ $trait }` for type `{ $ty }`
     .first = first implementation here
 typeck-dyn-unsupported = `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum
+unsafe-static-mut = access to `static mut` `{ $name }` requires an `unsafe` block (it may be modified through other paths)
+    .fix = check why the access is exclusive, then wrap it in `unsafe { ... }`
+typeck-static-in-const = static `{ $name }` cannot be used during compile-time evaluation (const, comptime or a static initializer)
+unsafe-asm = inline assembly `asm(...)` requires an `unsafe` block
+typeck-asm-operand-type = `asm` operands must be integers, bool or raw pointers (found `{ $ty }`)
+typeck-core-heap-use = `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07)
+typeck-core-no-panic-handler = a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`)

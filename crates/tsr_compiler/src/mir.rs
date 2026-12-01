@@ -83,6 +83,8 @@ pub enum ConstKind {
     Zst,
     /// 値引数（`comptime N: usize`）の値。単相化時に代入から決まる
     Param(u32),
+    /// static 項目のアドレス（型は *mut T）
+    StaticAddr(DefId),
 }
 
 /// 値引数の定数を、具体的な代入のもとでの値（整数・bool・char）に置き換える
@@ -175,6 +177,8 @@ pub enum Rvalue {
     Len(Place),
     Discriminant(Place),
     Repeat(Operand, u64),
+    /// インラインアセンブリ（命令テンプレート、LLVM の制約文字列、入力）。結果は u64
+    InlineAsm(Rc<str>, Rc<str>, Vec<Operand>),
 }
 
 #[derive(Clone, Debug)]
@@ -386,6 +390,7 @@ impl fmt::Display for Operand {
                 ConstKind::Bool(b) => write!(f, "const {}", b),
                 ConstKind::Char(ch) => write!(f, "const {:?}", ch),
                 ConstKind::Unit => write!(f, "const ()"),
+                ConstKind::StaticAddr(d) => write!(f, "const &static#{}", d.0),
                 ConstKind::Str(s) => write!(f, "const {:?}", s),
                 ConstKind::ByteStr(_) => write!(f, "const b\"..\""),
                 ConstKind::FnDef(d, _) => write!(f, "fn#{}", d.0),

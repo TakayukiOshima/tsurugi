@@ -137,6 +137,7 @@ pub struct Interp<'a> {
     depth: u32,
     max_depth: u32,
     str_cache: HashMap<Vec<u8>, AllocId>,
+    statics: HashMap<DefId, AllocId>,
     pub out: Vec<u8>,
     panic_hook: Option<Ptr>,
     /// std.process で起動した子プロセス（pid → 子）
@@ -186,6 +187,7 @@ impl<'a> Interp<'a> {
             depth: 0,
             max_depth: if mode == Mode::Comptime { if o.comptime_max_depth > 0 { o.comptime_max_depth } else { 1024 } } else { 20000 },
             str_cache: HashMap::new(),
+            statics: HashMap::new(),
             out: vec![],
             panic_hook: None,
             children: HashMap::new(),
@@ -665,6 +667,30 @@ impl<'a> Interp<'a> {
                 self.run_body(&body, &s, vec![])?
             }
             ConstKind::Value(cv) => self.import_const(&cv.alloc)?,
+            ConstKind::StaticAddr(d) => {
+                if self.mode == Mode::Comptime {
+                    return self.err(format!("static `{}` cannot be accessed during compile-time evaluation", self.tcx.def(*d).name), span);
+                }
+                let id = match self.statics.get(d) {
+                    Some(a) => *a,
+                    None => {
+                        let Some(body) = self.tcx.mir.get(d).cloned() else { return self.err("static has no body", span) };
+                        self.depth += 1;
+                        let init = self.run_body(&body, &empty_substs(), vec![]);
+                        self.depth -= 1;
+                        let init = init?;
+                        let st = self.tcx.const_tys.get(d).cloned().unwrap_or_else(Ty::error);
+                        let al = self.layout(&st).align.max(self.tcx.def(*d).attr_int("align").unwrap_or(1) as u64);
+                        let id = self.alloc(init.data.len() as u64, al, AllocKind::Stack, span)?;
+                        self.write(Ptr { alloc: Some(id), off: 0 }, &init, span)?;
+                        self.statics.insert(*d, id);
+                        id
+                    }
+                };
+                let mut x = Bytes::zeroed(8);
+                x.set_ptr(0, Ptr { alloc: Some(id), off: 0 });
+                x
+            }
         })
     }
 
@@ -954,6 +980,7 @@ impl<'a> Interp<'a> {
                 let d = self.discr(&r, span)?;
                 Bytes::from_u128(d as u128, dl.size as usize)
             }
+            Rvalue::InlineAsm(..) => return self.err("inline assembly cannot be executed by the interpreter", span),
             Rvalue::Repeat(o, n) => {
                 let v = self.operand(f, o, span)?;
                 let mut out = Bytes::zeroed(dl.size as usize);
@@ -1181,6 +1208,40 @@ impl<'a> Interp<'a> {
                 self.drop_in_place(args[0].ptr(0), &ty0, span)?;
                 Bytes::default()
             }
+            "volatile_load" | "atomic_load" => {
+                let sz = self.layout(&ty0).size;
+                self.read(args[0].ptr(0), sz, span)?
+            }
+            "volatile_store" | "atomic_store" => {
+                self.write(args[0].ptr(0), &args[1], span)?;
+                Bytes::default()
+            }
+            "atomic_swap" | "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and" | "atomic_fetch_or" | "atomic_fetch_xor" | "atomic_cas" => {
+                let sz = self.layout(&ty0).size;
+                let old = self.read_scalar(args[0].ptr(0), sz, span)?;
+                let a = old.to_u128();
+                let b = args[1].to_u128();
+                let m = if sz >= 16 { u128::MAX } else { (1u128 << (sz * 8)) - 1 };
+                let new = match name {
+                    "atomic_swap" => Some(b),
+                    "atomic_fetch_add" => Some(a.wrapping_add(b) & m),
+                    "atomic_fetch_sub" => Some(a.wrapping_sub(b) & m),
+                    "atomic_fetch_and" => Some(a & b),
+                    "atomic_fetch_or" => Some(a | b),
+                    "atomic_fetch_xor" => Some(a ^ b),
+                    _ => if a == b { Some(args[2].to_u128()) } else { None },
+                };
+                if let Some(nv) = new {
+                    if name == "atomic_swap" || name == "atomic_cas" {
+                        let v = if name == "atomic_cas" { args[2].clone() } else { args[1].clone() };
+                        self.write(args[0].ptr(0), &v, span)?;
+                    } else {
+                        self.write(args[0].ptr(0), &Bytes::from_u128(nv, sz as usize), span)?;
+                    }
+                }
+                old
+            }
+            "fence" => Bytes::default(),
             "ptr_read" => {
                 let sz = self.layout(&ty0).size;
                 self.read(args[0].ptr(0), sz, span)?

@@ -19,6 +19,7 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/std");
     let mut files = vec![];
+    println!("cargo:rerun-if-changed={}", root.display());
     walk(&root, &root, &mut files);
     let mut code = String::from("pub static STD_FILES: &[(&str, &str)] = &[\n");
     for (rel, abs) in files {

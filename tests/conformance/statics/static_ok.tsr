@@ -1,0 +1,9 @@
+// expect: ok
+static LIMIT: u64 = 40 + 2
+@align(4096)
+static mut TABLE: [512]u64 = [0; 512]
+fn main() {
+    // SAFETY: 単一スレッド
+    unsafe { TABLE[1] = LIMIT }
+    let x = LIMIT
+}

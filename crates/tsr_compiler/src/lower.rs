@@ -172,9 +172,9 @@ impl<'t> Lowerer<'t> {
             ast::ExprKind::SelfType => self.scope.self_ty.clone().map(Target::Type),
             ast::ExprKind::IndexOrGeneric(base, args) => {
                 let b = self.classify(base)?;
-                // 定数（配列）への添字：CONST[i]。添字を型として解釈しない
+                // 定数・static の添字（TABLE[i]）は型引数として解釈しない
                 if let Target::Value(Res::Def(d), None) = &b {
-                    if self.tcx.def(*d).kind == DefKind::Const {
+                    if matches!(self.tcx.def(*d).kind, DefKind::Const | DefKind::Static) {
                         return None;
                     }
                 }
@@ -870,7 +870,7 @@ pub fn lower_all(tcx: &mut Tcx) {
                     bodies.push((d, b));
                 }
             }
-            DefKind::Const => {
+            DefKind::Const | DefKind::Static => {
                 if let Some(b) = lower_const_body(tcx, d) {
                     bodies.push((d, b));
                 }
