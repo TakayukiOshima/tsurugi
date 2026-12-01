@@ -253,6 +253,9 @@ pub const D_ERR: u64 = 7
 pub const D_BUILD: u64 = 8
 pub const D_EDIT: u64 = 9
 pub const D_BUILT: u64 = 10
+/// 委譲でできたファイル（Kura 用の ELF）の取り寄せ
+pub const D_GET_FILE: u64 = 11
+pub const D_FILE: u64 = 12
 
 /// リポジトリ状態（main とタグの位置、作成者の署名付き）
 pub fn state_record(me: &Identity, app: &Hash, repo: &Repo) -> Result[SignedRecord, Error] {

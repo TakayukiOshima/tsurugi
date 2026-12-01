@@ -43,6 +43,10 @@ impl ResourceLimits {
 }
 
 /// 利用者が操作中は他ノード向けの計算の優先度を下げる（基本設計書 4.7）。最後の操作からの経過で判断する
+/// Kura の上で、Kura 用の ELF を子プロセスとして動かせるか（kura_rt が KURA_SPAWN=1 を渡す）。
+/// できれば、アプリのビルドを頼むときに Kura 用の ELF も作ってもらい、操作の呼出しはその ELF を子プロセスとして動かす
+pub fn can_spawn() -> bool { match std.env.var("KURA_SPAWN") { Some(v) => v.as_str() == "1", None => false } }
+
 pub fn user_active(last_input_ms: u64, now_ms: u64) -> bool { now_ms < last_input_ms + 5000 }
 
 /// 中核だけが表示できる確認（基本設計書 11 章、詳細設計書 11.2）。AI シェルやアプリは呼べない。

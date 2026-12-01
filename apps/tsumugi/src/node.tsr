@@ -74,6 +74,8 @@ pub struct Node {
     reviews: Vec[SignedRecord]
     /// このノードでビルドできるか（できなければ、ビルドと AI 改修を他のノードに頼む）
     pub tc_ok: bool
+    /// このノードで Kura の ELF を子プロセスとして動かせるか（Kura の上で spawn_mib がある）
+    pub spawn_ok: bool
     /// 委譲を受けて作った作業用リポジトリ（貸出 ID, 場所, 作った時刻）。頼んだノードが結果を取り寄せ終わるまで残す
     delegated: Vec[(Hash, String, u64)]
 }
@@ -109,8 +111,9 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), consent: consent, dev_mode: false, local_only: false, card: None, install: None,
-            stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, delegated: Vec.new() }
+            stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
+        n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
         Ok(n)
     }
@@ -244,10 +247,42 @@ impl Node {
         let mut m = MapB.new()
         m.u(0, dist.D_BUILD)
         m.b(2, c)
+        // Kura の上なら、ここで動かせる ELF（Kura 用）も作ってもらう
+        if self.spawn_ok { m.flag(16, true) }
         let (resp, builder) = self.delegate(r, m)?
-        let br = parse_built(&resp)?
-        self.say(format("[info] {} のビルドを {} に頼みました（{}）", name, short(&builder), if br.ok { "成功" } else { "失敗" }))
+        let mut br = parse_built(&resp)?
+        if br.ok && self.spawn_ok {
+            match (resp.uint(17), resp.key32(18), resp.key32(19)) {
+                (Some(size), Some(sum), Some(file)) => {
+                    let data = self.download(&builder, &file, size)?
+                    if crypto.sha256(data.as_slice()) != sum { return Err(tsumugi.common.err.dist("delegate:exe-hash-mismatch")) }
+                    let path = format("{}/build/{}/kura/{}", self.home, name, name)
+                    tsumugi.common.err.ensure_parent(path.as_str())?
+                    tsumugi.common.err.write_atomic(path.as_str(), data.as_slice())?
+                    br.exe = path
+                }
+                _ => {}
+            }
+        }
+        self.say(format("[info] {} のビルドを {} に頼みました（{}{}）", name, short(&builder), if br.ok { "成功" } else { "失敗" }, if br.exe.is_empty() { "" } else { "、Kura 用の実行ファイルあり" }))
         Ok(br)
+    }
+
+    /// 委譲先にあるファイルを少しずつ取り寄せる
+    fn download(&mut self, from: &NodeId, file: &Hash, size: u64) -> Result[Vec[u8], Error] {
+        let mut data = Vec[u8].new()
+        while (data.len() as u64) < size {
+            let mut m = MapB.new()
+            m.u(0, dist.D_GET_FILE)
+            m.b(1, file)
+            m.u(2, data.len() as u64)
+            let resp = match self.call(from, &m.encode(), 60000) { Some(b) => b, None => return Err(tsumugi.common.err.dist("delegate:download-timeout")) }
+            let c = match Cbor.decode(resp.as_slice()) { Ok(c) => c, Err(_) => return Err(tsumugi.common.err.dist("delegate:download")) }
+            let part = match (c.uint(0), c.bytes(2)) { (Some(t), Some(b)) => if t == dist.D_FILE && !b.is_empty() { b } else { return Err(tsumugi.common.err.dist("delegate:download")) }, _ => return Err(tsumugi.common.err.dist("delegate:download")) }
+            data.extend_from_slice(part.as_slice())
+        }
+        if data.len() as u64 != size { return Err(tsumugi.common.err.dist("delegate:download-size")) }
+        Ok(data)
     }
 
     /// AI 改修を頼む。頼まれたノードが作ったコミットを取り寄せ、ハッシュを確かめてから変更確認カードを組み立てる
@@ -308,6 +343,23 @@ impl Node {
     /// 委譲の要求に答える：頼んだノードからリポジトリを取り寄せ、ビルド（と AI 改修）をして結果を返す
     fn serve_delegation(&mut self, peer: &NodeId, payload: &[]u8) -> Vec[u8] {
         let c = match Cbor.decode(payload) { Ok(c) => c, Err(_) => return delegation_err("malformed") }
+        if c.uint(0) == Some(dist.D_GET_FILE) {
+            // 委譲でできたファイル：頼んだノードだけに、少しずつ渡す
+            let id = match c.key32(1) { Some(h) => h, None => return delegation_err("no-file") }
+            let off = c.uint(2).unwrap_or(0) as usize
+            for d in self.delegated.iter() {
+                if d.0 == id {
+                    let data = match std.fs.read(format("{}/kura.elf", d.1).as_str()) { Ok(b) => b, Err(_) => return delegation_err("no-file") }
+                    if off >= data.len() { return delegation_err("offset") }
+                    let end = if off + 524288 < data.len() { off + 524288 } else { data.len() }
+                    let mut m = MapB.new()
+                    m.u(0, dist.D_FILE)
+                    m.b(2, &data.as_slice()[off..end])
+                    return m.encode()
+                }
+            }
+            return delegation_err("no-file")
+        }
         if !self.tc_ok { return delegation_err("no-toolchain") }
         if !self.consent || self.local_only { return delegation_err("not-serving") }
         let lend = match c.key32(1) { Some(h) => h, None => return delegation_err("no-lend") }
@@ -331,11 +383,33 @@ impl Node {
         if r.write_ref(MAIN, &commit).is_err() { return delegation_err("repo") }
         let build_root = format("{}/build/delegated-{}", self.home, hex(&lend).slice(0, 12))
         if t == dist.D_BUILD {
-            self.say(format("[info] {} からビルドを頼まれました", short(peer)))
-            let res = pipeline.build_commit(&r, &commit, format("{}/main", build_root).as_str(), &self.tc)
+            let want_kura = c.boolean(16).unwrap_or(false)
+            if want_kura && !pipeline.kura_available(&self.tc) { let _ = std.fs.remove_dir_all(dir.as_str()); return delegation_err("no-kura-sdk") }
+            self.say(format("[info] {} からビルドを頼まれました{}", short(peer), if want_kura { "（Kura 用）" } else { "" }))
+            let bdir = format("{}/main", build_root)
+            let mut br = match pipeline.build_commit(&r, &commit, bdir.as_str(), &self.tc) { Ok(b) => b, Err(_) => { let _ = std.fs.remove_dir_all(build_root.as_str()); let _ = std.fs.remove_dir_all(dir.as_str()); return delegation_err("build") } }
+            let mut extra = MapB.new()
+            if br.ok && want_kura {
+                match pipeline.build_for_kura(bdir.as_str(), &self.tc) {
+                    Ok(exe) => match std.fs.read(exe.as_str()) {
+                        Ok(data) => {
+                            // ELF は頼んだノードが取り寄せ終わるまで残す（貸出 ID で引く）
+                            let _ = std.fs.write_bytes(format("{}/kura.elf", dir).as_str(), data.as_slice())
+                            extra.u(17, data.len() as u64)
+                            extra.b(18, &crypto.sha256(data.as_slice()))
+                            extra.b(19, &lend)
+                            self.delegated.push((lend, dir.clone(), now))
+                        }
+                        Err(_) => { br.ok = false; br.stage = String.from("kura"); br.log.push_str("Kura 用の ELF を読めません") }
+                    },
+                    Err(log) => { br.ok = false; br.stage = String.from("kura"); br.log.push_str(format("\nKura 用のビルド:\n{}", log).as_str()) }
+                }
+            } else {
+                let _ = std.fs.remove_dir_all(dir.as_str())
+            }
             let _ = std.fs.remove_dir_all(build_root.as_str())
-            let _ = std.fs.remove_dir_all(dir.as_str())
-            return match res { Ok(br) => build_reply(&br, MapB.new()), Err(_) => delegation_err("build") }
+            let _ = std.fs.remove_dir_all(format("{}/main-kura", build_root).as_str())
+            return build_reply(&br, extra)
         }
         // AI 改修：結果のコミットは、頼んだノードだけが取り寄せられるように貸し出しておく
         self.say(format("[info] {} から改修を頼まれました", short(peer)))
@@ -528,7 +602,7 @@ impl Node {
 fn delegation_err(why: &str) -> Vec[u8] { let mut m = MapB.new(); m.u(0, dist.D_ERR); m.t(1, why); m.encode() }
 
 fn is_delegation(payload: &[]u8) -> bool {
-    match Cbor.decode(payload) { Ok(c) => { let t = c.uint(0).unwrap_or(0); t == dist.D_BUILD || t == dist.D_EDIT }, Err(_) => false }
+    match Cbor.decode(payload) { Ok(c) => { let t = c.uint(0).unwrap_or(0); t == dist.D_BUILD || t == dist.D_EDIT || t == dist.D_GET_FILE }, Err(_) => false }
 }
 
 /// ビルド結果を委譲の応答に書く

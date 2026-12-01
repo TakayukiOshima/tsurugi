@@ -13,7 +13,7 @@ use tsumugi.core.perm.Value
 pub fn toolchain() -> Toolchain {
     let cwd = std.fs.current_dir().unwrap()
     let root = match std.env.var("TSUMUGI_SRC_ROOT") { Some(r) => r, None => format("{}/../..", cwd) }
-    Toolchain { tsr: format("{}/target/release/tsr", root), sdk_dir: format("{}/packages", root), build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3 }
+    Toolchain { tsr: format("{}/target/release/tsr", root), sdk_dir: format("{}/packages", root), build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: format("{}/kura", root) }
 }
 
 @test

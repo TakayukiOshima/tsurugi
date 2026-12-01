@@ -3,7 +3,7 @@
 Tsumugi は、ピュア P2P で結ばれた PC 群の計算資源で大規模言語モデルを動かし、チャットの指示だけでアプリの操作・改修・生成ができる OS です。
 本ディレクトリは、Tsumugi 要件定義書・基本設計書・詳細設計書（2026-11-29〜30 版）に基づき、**カーネル上の OS 層（15 モジュール）を Tsurugi で実装した試作版**です。
 
-- **Linux の上でユーザー空間のプロセスとして**動かすほか、同じソースのまま **Kura の上のサーバとしても動きます**（QEMU、[Kura の上の Tsumugi](../../kura/README.md)）。Kura 上のノードは Linux のノードと P2P でつながってアプリの発見・取得・配布を行い、ビルドと AI 改修は Linux のノードに委譲します。Tsumugi が Kura に求める機能は `src/core/kura.tsr` に 1 か所に集めています（[Kura に求めるインターフェース](../../docs/tsumugi/kura-interface.md)）。
+- **Linux の上でユーザー空間のプロセスとして**動かすほか、同じソースのまま **Kura の上のサーバとしても動きます**（QEMU、[Kura の上の Tsumugi](../../kura/README.md)）。Kura 上のノードは Linux のノードと P2P でつながってアプリの発見・取得・配布・実行を行い、ビルドと AI 改修は Linux のノードに委譲します（アプリは Kura 用の ELF として受け取り、子プロセスとして動かす）。Tsumugi が Kura に求める機能は `src/core/kura.tsr` に 1 か所に集めています（[Kura に求めるインターフェース](../../docs/tsumugi/kura-interface.md)）。
 - P2P 層は Fumi と共通の [`p2p-core`](../../packages/p2p-core/README.md)（Noise XX・UDP 上の信頼性付き転送・Kademlia DHT・NAT 越え・中継）を使います。
 - 実装言語は Tsurugi（`src/` 約 7,100 行、`p2p-core`・`tsumugi-sdk` 約 4,000 行）。C のライブラリは libsodium だけを FFI で使い、`unsafe` は `p2p-core` の `crypto`・`platform` に閉じ込めています。
 
@@ -31,7 +31,7 @@ python3 tests/e2e.py
 |---|---|
 | `tsr test`（32 件） | 各モジュールの単体試験と、雛形アプリを実際に `tsr` でビルドして操作する結合試験（`tests/pipeline_e2e.tsr`） |
 | `p2p-core` の `tsr test`（22 件） | BLAKE2s・HKDF の公式ベクタ、Noise XX の独立実装（Python）との一致、損失のある回線での再送、DHT の 300 台シミュレーション、3 台のノードでの接続・DHT・中継・穴あけ・生存確認 |
-| `kura/tests/tsumugi/e2e.py` | QEMU の Kura の上のノードと Linux のノード：接続、AI シェル、発見・取得、ビルドの委譲によるインストール、AI 改修の委譲と反映、アプリの作成 |
+| `kura/tests/tsumugi/e2e.py` | QEMU の Kura の上のノードと Linux のノード：接続、AI シェル、発見・取得、ビルドの委譲によるインストール、Kura の上でのアプリの実行、AI 改修の委譲と反映、アプリの作成 |
 | `tests/e2e.py` | 別々のプロセスの 2〜3 台：AI シェル（承認・計画・元に戻す・確認の質問・R2 の拒否）、AI 改修（自動修正→反映→切り戻し、中核の保護）、配布（公開→発見→取得→自分でビルド→レビュー→インストール→操作）、中核の確認コード、ピア情報 |
 
 ## 使い方
@@ -132,3 +132,4 @@ pub fn add_expense(date: String, amount: i64, category: String) -> Result[u64, S
 8. **SDK の場所**：ビルド時にノードに同梱の SDK を `.sdk/` に置き、アプリの `Tsurugi.toml` はそこを参照する（リポジトリの内容は変えない）。
 9. **ビルドと改修の委譲**：`tsr` と SDK が使えないノード（Kura の上など）は、ビルド（`D_BUILD`）と AI 改修（`D_EDIT`）を接続中のノードに頼む。リポジトリは一時的な ID で相手だけに見せ、相手が作ったコミットはハッシュと親子関係を確かめてから取り込み、差分と権限の増減は手元で計算する。ビルド結果は頼んだ先の申告として扱い、カードに頼んだ先を表示する。
 10. **標準入力**：行がそろってから UTF-8 として読む（シリアルのように文字の途中で区切られて届いても壊れない）。
+11. **Kura 用のビルド**：Kura の上のノード（`KURA_SPAWN=1`）に頼まれたビルドでは、通常のビルドと試験のあとで、同じソースを `kura_rt` をランタイムにした freestanding の ELF としてもビルドして渡す（`TSUMUGI_KURA` で Kura のパッケージの場所を指定。既定は SDK の隣の `kura/`）。

@@ -38,6 +38,8 @@ pub struct Toolchain {
     pub build_timeout_ms: u64
     pub test_timeout_ms: u64
     pub max_fixes: u32
+    /// Kura のランタイムのパッケージ（abi・libos・crypto・rt）の場所。Kura の上のノードに頼まれて Kura 用にビルドするのに使う（空ならできない）
+    pub kura_dir: String
 }
 
 @derive(Clone, Debug)
@@ -126,6 +128,45 @@ pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain)
     r.ok = ok4
     if ok4 { r.stage = String.from("done") }
     Ok(r)
+}
+
+// ---------------- Kura 用のビルド ----------------
+
+/// Kura 用にビルドできるか（Kura のランタイムのパッケージがある）
+pub fn kura_available(tc: &Toolchain) -> bool { !tc.kura_dir.is_empty() && std.fs.exists(format("{}/rt/Tsurugi.toml", tc.kura_dir).as_str()) }
+
+/// build_commit で用意したビルド用のディレクトリを写し、Kura の ELF（kura_rt をランタイムにした freestanding）としてビルドする。
+/// 成功すれば ELF のパス、失敗すればログを返す
+pub fn build_for_kura(build_dir: &str, tc: &Toolchain) -> Result[String, String] {
+    let kdir = format("{}-kura", build_dir)
+    let _ = std.fs.remove_dir_all(kdir.as_str())
+    if copy_dir(build_dir, kdir.as_str()).is_err() { return Err(String.from("copy")) }
+    for p in ["abi", "libos", "crypto", "rt"].iter() {
+        if copy_dir(format("{}/{}", tc.kura_dir, p).as_str(), format("{}/.sdk/kura/{}", kdir, p).as_str()).is_err() { return Err(format("kura sdk: {}", p)) }
+    }
+    let toml_path = format("{}/Tsurugi.toml", kdir)
+    let toml = match std.fs.read_to_string(toml_path.as_str()) { Ok(t) => t, Err(_) => return Err(String.from("no Tsurugi.toml")) }
+    let mut out = String.new()
+    let mut name = String.new()
+    let mut section = String.new()
+    let mut has_deps = false
+    for line in toml.lines() {
+        let t = line.trim()
+        if t.starts_with("[") { section = String.from(t) }
+        if section.as_str() == "[package]" && t.starts_with("name") { match t.find("\"") { Some(a) => { let rest = t.slice(a + 1, t.len()); match rest.find("\"") { Some(b) => name = String.from(rest.slice(0, b)), None => {} } }, None => {} } }
+        if section.as_str() == "[target]" { continue }
+        out.push_str(line)
+        out.push('\n')
+        if t == "[dependencies]" { has_deps = true; out.push_str("kura_rt = { path = \".sdk/kura/rt\" }\n") }
+    }
+    if !has_deps { out.push_str("\n[dependencies]\nkura_rt = { path = \".sdk/kura/rt\" }\n") }
+    out.push_str("\n[target]\nkind = \"freestanding\"\nlinker-script = \".sdk/kura/libos/user.ld\"\nentry = \"_start\"\n")
+    if name.is_empty() || std.fs.write(toml_path.as_str(), out.as_str()).is_err() { return Err(String.from("manifest")) }
+    let (ok, log) = run(tc, kdir.as_str(), &["build", "--release"], tc.build_timeout_ms)
+    if !ok { return Err(log) }
+    let exe = format("{}/target/release/{}", kdir, name)
+    if !std.fs.exists(exe.as_str()) { return Err(format("no output: {}", exe)) }
+    Ok(exe)
 }
 
 // ---------------- 生成（AI による変更） ----------------

@@ -33,7 +33,8 @@ fn has_flag(args: &Vec[String], key: &str) -> bool { args.contains(&String.from(
 fn toolchain() -> Toolchain {
     let tsr = match std.env.var("TSUMUGI_TSR") { Some(t) => t, None => String.from("tsr") }
     let sdk = match std.env.var("TSUMUGI_SDK") { Some(s) => s, None => String.from("/usr/lib/tsumugi/packages") }
-    Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3 }
+    let kura = match std.env.var("TSUMUGI_KURA") { Some(k) => k, None => format("{}/../kura", sdk) }
+    Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: kura }
 }
 
 fn backend_from(args: &Vec[String]) -> Backend {
