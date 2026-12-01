@@ -1,7 +1,411 @@
-//! ネットワークサーバへの IPC（段階 2 で実装する。いまは何もしない）
-pub fn init() {}
-pub fn listen(port: u16) { let _ = port }
-pub fn unlisten(port: u16) { let _ = port }
-pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool { let _ = src_port; let _ = ip; let _ = port; let _ = data; false }
-pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] { Vec.new() }
-pub fn wait(timeout_ns: u64) { let _ = timeout_ns; kura_libos.sys.yield_now() }
+//! ネットワーク：virtio-net（PCI、virtio 1.0 の modern）のドライバと、最小限の Ethernet・ARP・IPv4・UDP。
+//! 割込みは使わずに受信リングを見に行く（ポーリング）。IP アドレスは環境変数 KURA_IP・KURA_GATEWAY（既定は QEMU の
+//! ユーザーモードネットワークの 10.0.2.15 / 10.0.2.2）。
+//!
+//! この試作版では、ドライバと IP の処理を Tsumugi のサーバの中（このランタイム）で動かす。Kura の設計どおりの
+//! 独立したネットワークサーバ（IPC と共有リング）に分けるのは今後の作業
+
+use kura_rt.dev
+use kura_rt.dev.{r8, r16, r32, w8, w16, w32, w64}
+use kura_libos.{io, sys}
+
+const QN: u64 = 64
+const BUF: u64 = 2048
+const HDR: usize = 12
+
+struct Nic {
+    common: u64
+    notify: u64
+    notify_mult: u32
+    devcfg: u64
+    rx_notify_off: u16
+    tx_notify_off: u16
+    va: u64
+    pa: u64
+    rx_last: u16
+    tx_idx: u16
+    tx_last: u16
+    mac: [6]u8
+    ip: [4]u8
+    gw: [4]u8
+    arp: Vec[([4]u8, [6]u8)]
+    pending: Vec[([4]u8, Vec[u8])]
+    ports: Vec[u16]
+    inbox: Vec[(u16, [4]u8, u16, Vec[u8])]
+}
+
+static mut NIC: u64 = 0
+
+fn nic() -> &'static mut Nic {
+    // SAFETY: init で設定済み。単一スレッド
+    unsafe { &mut *(NIC as *mut Nic) }
+}
+
+fn env_ip(key: &str, default: [4]u8) -> [4]u8 {
+    match std.env.var(key) {
+        Some(v) => {
+            let mut ip = [0u8; 4]
+            let mut k = 0usize
+            for p in v.as_str().split(".") { if k < 4 { ip[k] = p.parse[u8]().unwrap_or(0); k += 1 } }
+            if k == 4 { ip } else { default }
+        }
+        None => default,
+    }
+}
+
+// ---------------- PCI ----------------
+
+fn cfg_base(dev: u64) -> u64 {
+    let e = kura_libos.server.info().pcie_ecam
+    (if e != 0 { e } else { 0xB000_0000 }) + (dev << 15)
+}
+
+/// BAR の大きさ（メモリ空間の BAR。デコードを止めて全ビット 1 を書き、戻す）
+fn bar_size(cfg: u64, off: u64) -> u64 {
+    let orig = r32(cfg + off)
+    w32(cfg + off, 4294967295u32)
+    let v = r32(cfg + off) & 4294967280u32
+    w32(cfg + off, orig)
+    if v == 0u32 { 0 } else { ((!v) as u64 & 4294967295u64) + 1 }
+}
+
+pub fn init() {
+    if !dev.available() { return }
+    // バス 0 の各デバイスを調べる（設定空間のページは小さい順に写す）
+    let mut found: Option[(u64, u64)] = None
+    let mut max_end: u64 = 0xC000_0000
+    let mut d = 0u64
+    while d < 32 {
+        let (cfg, slot) = match dev.map_device_page(cfg_base(d)) { Some(x) => x, None => { d += 1; continue } }
+        let vendor = r16(cfg)
+        if vendor != 65535u16 {
+            let cmd = r16(cfg + 4)
+            w16(cfg + 4, cmd & !2u16)
+            let mut b = 0u64
+            while b < 6 {
+                let v = r32(cfg + 0x10 + 4 * b)
+                if v & 1u32 == 0u32 {
+                    let is64 = (v >> 1) & 3u32 == 2u32
+                    let base = (v & 4294967280u32) as u64 | (if is64 { (r32(cfg + 0x14 + 4 * b) as u64) << 32 } else { 0 })
+                    let size = bar_size(cfg, 0x10 + 4 * b)
+                    if base != 0 && base < 0x1_0000_0000 && base + size > max_end { max_end = base + size }
+                    if is64 { b += 1 }
+                }
+                b += 1
+            }
+            w16(cfg + 4, cmd)
+            if vendor == 6900u16 && r16(cfg + 2) == 4161u16 && found.is_none() {
+                found = Some((cfg, slot))
+                d += 1
+                continue
+            }
+        }
+        dev.unmap(slot)
+        d += 1
+    }
+    let (cfg, _) = match found { Some(x) => x, None => { io.puts("kura_rt: no virtio-net device\n"); return } }
+    // virtio の構造体（common・notify・device）の場所
+    let mut caps: [5](u64, u64, u64) = [(0, 0, 0); 5]
+    let mut mult = 0u32
+    let mut p = r8(cfg + 0x34) as u64
+    while p != 0 {
+        if r8(cfg + p) == 9u8 {
+            let t = r8(cfg + p + 3) as usize
+            if t >= 1 && t <= 4 { caps[t] = (r8(cfg + p + 4) as u64, r32(cfg + p + 8) as u64, r32(cfg + p + 12) as u64) }
+            if t == 2 { mult = r32(cfg + p + 16) }
+        }
+        p = r8(cfg + p + 1) as u64
+    }
+    let bar = caps[1].0
+    let boff = 0x10 + 4 * bar
+    let mut base = (r32(cfg + boff) & 4294967280u32) as u64
+    let is64 = (r32(cfg + boff) >> 1) & 3u32 == 2u32
+    if is64 { base = base | ((r32(cfg + boff + 4) as u64) << 32) }
+    let cmd = r16(cfg + 4)
+    w16(cfg + 4, cmd & !6u16)
+    let size = bar_size(cfg, boff)
+    if base == 0 || base >= 0x1_0000_0000 {
+        // 4 GiB より上に置かれた BAR は、写せる 32 ビットの窓の空いた所へ置き直す
+        base = (max_end + size - 1) & !(size - 1)
+        w32(cfg + boff, base as u32)
+        if is64 { w32(cfg + boff + 4, 0u32) }
+    }
+    // メモリ空間とバスマスタを有効にする
+    w16(cfg + 4, cmd | 6u16)
+    let mut span = 0u64
+    let mut k = 1usize
+    while k <= 4 { if caps[k].0 == bar && caps[k].1 + caps[k].2 > span { span = caps[k].1 + caps[k].2 }; k += 1 }
+    let pages = (span + 4095) / 4096
+    let mut va0 = 0u64
+    let mut i = 0u64
+    while i < pages {
+        match dev.map_device_page(base + i * 4096) { Some((va, _)) => { if i == 0 { va0 = va } }, None => { io.puts("kura_rt: cannot map virtio BAR\n"); return } }
+        i += 1
+    }
+    let common = va0 + caps[1].1
+    let notify = va0 + caps[2].1
+    let devcfg = va0 + caps[4].1
+    let (dva, dpa) = match dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return } }
+    // 初期化（virtio 1.0 の 3.1.1）
+    w8(common + 20, 0u8)
+    w8(common + 20, 1u8)
+    w8(common + 20, 3u8)
+    w32(common + 8, 1u32)
+    w32(common + 12, 1u32)
+    w32(common + 8, 0u32)
+    w32(common + 12, 32u32)
+    w8(common + 20, 11u8)
+    if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-net rejected features\n"); return }
+    let mut mac = [0u8; 6]
+    i = 0
+    while i < 6 { mac[i as usize] = r8(devcfg + i); i += 1 }
+    let mut q = 0u64
+    let mut offs = [0u16; 2]
+    while q < 2 {
+        w16(common + 22, q as u16)
+        let max = r16(common + 24) as u64
+        let n = if max < QN { max } else { QN }
+        w16(common + 24, n as u16)
+        let qb = q * 4096
+        w64(common + 32, dpa + qb)
+        w64(common + 40, dpa + qb + 1024)
+        w64(common + 48, dpa + qb + 2048)
+        offs[q as usize] = r16(common + 30)
+        w16(common + 28, 1u16)
+        q += 1
+    }
+    let ip = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
+    let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
+    let n = Nic { common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
+        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new() }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
+    // 受信バッファを全部渡す
+    let rx = dva
+    i = 0
+    while i < QN {
+        let dsc = rx + i * 16
+        w64(dsc, dpa + 0x10000 + i * BUF)
+        w32(dsc + 8, BUF as u32)
+        w16(dsc + 12, 2u16)
+        w16(dsc + 14, 0u16)
+        w16(rx + 1024 + 4 + 2 * i, i as u16)
+        i += 1
+    }
+    w16(rx + 1024 + 2, QN as u16)
+    w8(common + 20, 15u8)
+    kick(0)
+    kura_rt.netif.configure(ip)
+    io.puts("kura_rt: virtio-net up, mac ")
+    i = 0
+    while i < 6 {
+        let b = mac[i as usize]
+        let hx = "0123456789abcdef".as_bytes()
+        let pair = [hx[(b >> 4) as usize], hx[(b & 15u8) as usize]]
+        if i > 0 { io.puts(":") }
+        io.put_bytes(&pair)
+        i += 1
+    }
+    io.puts(" ip ")
+    io.dec(ip[0] as u64); io.puts("."); io.dec(ip[1] as u64); io.puts("."); io.dec(ip[2] as u64); io.puts("."); io.dec(ip[3] as u64)
+    io.puts("\n")
+    // ゲートウェイの MAC を先に調べる
+    arp_request(gw)
+}
+
+fn kick(q: u16) {
+    let n = nic()
+    let off = if q == 0u16 { n.rx_notify_off } else { n.tx_notify_off }
+    w16(n.notify + (off as u64) * (n.notify_mult as u64), q)
+}
+
+// ---------------- 送信 ----------------
+
+fn send_frame(frame: &[]u8) {
+    let n = nic()
+    let tx = n.va + 4096
+    // 使い終わった送信の記述子を回収する（送信は同期的に扱い、記述子は順に使い回す）
+    n.tx_last = r16(tx + 2048 + 2)
+    if n.tx_idx.wrapping_sub(n.tx_last) as u64 >= QN { return }
+    let slot = (n.tx_idx as u64) % QN
+    let buf_va = n.va + 0x50000 + slot * BUF
+    let len = HDR + frame.len()
+    if len as u64 > BUF { return }
+    let mut i = 0usize
+    // SAFETY: buf_va は DMA 領域の中の BUF バイト
+    unsafe {
+        while i < HDR { *((buf_va + i as u64) as *mut u8) = 0u8; i += 1 }
+        i = 0
+        while i < frame.len() { *((buf_va + (HDR + i) as u64) as *mut u8) = frame[i]; i += 1 }
+    }
+    let dsc = tx + slot * 16
+    w64(dsc, n.pa + 0x50000 + slot * BUF)
+    w32(dsc + 8, len as u32)
+    w16(dsc + 12, 0u16)
+    w16(dsc + 14, 0u16)
+    w16(tx + 1024 + 4 + 2 * slot, slot as u16)
+    n.tx_idx = n.tx_idx.wrapping_add(1)
+    w16(tx + 1024 + 2, n.tx_idx)
+    kick(1)
+}
+
+fn eth(dst: &[6]u8, ty: u16, payload: &[]u8) -> Vec[u8] {
+    let n = nic()
+    let mut f = Vec.from_slice(dst)
+    f.extend_from_slice(&n.mac)
+    f.push((ty >> 8) as u8)
+    f.push((ty & 255u16) as u8)
+    f.extend_from_slice(payload)
+    while f.len() < 60 { f.push(0u8) }
+    f
+}
+
+fn arp_packet(op: u16, tha: &[6]u8, tpa: &[4]u8) -> Vec[u8] {
+    let n = nic()
+    let mut a = Vec.from_slice(&[0u8, 1u8, 8u8, 0u8, 6u8, 4u8, 0u8, op as u8])
+    a.extend_from_slice(&n.mac)
+    a.extend_from_slice(&n.ip)
+    a.extend_from_slice(tha)
+    a.extend_from_slice(tpa)
+    a
+}
+
+fn arp_request(ip: [4]u8) {
+    let f = eth(&[255u8; 6], 2054u16, arp_packet(1u16, &[0u8; 6], &ip).as_slice())
+    send_frame(f.as_slice())
+}
+
+fn checksum(b: &[]u8) -> u16 {
+    let mut s = 0u32
+    let mut i = 0usize
+    while i + 1 < b.len() { s += ((b[i] as u32) << 8) | (b[i + 1] as u32); i += 2 }
+    if i < b.len() { s += (b[i] as u32) << 8 }
+    while s > 65535u32 { s = (s & 65535u32) + (s >> 16) }
+    !(s as u16)
+}
+
+fn ip_packet(dst: &[4]u8, proto: u8, payload: &[]u8) -> Vec[u8] {
+    let n = nic()
+    let total = 20 + payload.len()
+    let mut h = Vec.from_slice(&[69u8, 0u8, (total >> 8) as u8, (total & 255) as u8, 0u8, 0u8, 64u8, 0u8, 64u8, proto, 0u8, 0u8])
+    h.extend_from_slice(&n.ip)
+    h.extend_from_slice(dst)
+    let c = checksum(h.as_slice())
+    h[10] = (c >> 8) as u8
+    h[11] = (c & 255u16) as u8
+    h.extend_from_slice(payload)
+    h
+}
+
+fn next_hop(dst: &[4]u8) -> [4]u8 {
+    let n = nic()
+    if dst[0] == n.ip[0] && dst[1] == n.ip[1] && dst[2] == n.ip[2] { *dst } else { n.gw }
+}
+
+fn mac_of(ip: &[4]u8) -> Option[[6]u8] {
+    for e in nic().arp.iter() { if e.0 == *ip { return Some(e.1) } }
+    None
+}
+
+pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool {
+    if !kura_rt.netif.present() { return false }
+    let mut u = Vec.from_slice(&[(src_port >> 8) as u8, (src_port & 255u16) as u8, (port >> 8) as u8, (port & 255u16) as u8])
+    let ul = 8 + data.len()
+    u.push((ul >> 8) as u8)
+    u.push((ul & 255) as u8)
+    u.push(0u8)
+    u.push(0u8)
+    u.extend_from_slice(data)
+    let pkt = ip_packet(&ip, 17u8, u.as_slice())
+    let hop = next_hop(&ip)
+    match mac_of(&hop) {
+        Some(m) => { let f = eth(&m, 2048u16, pkt.as_slice()); send_frame(f.as_slice()) }
+        None => { if nic().pending.len() < 64 { nic().pending.push((hop, pkt)) }; arp_request(hop) }
+    }
+    true
+}
+
+// ---------------- 受信 ----------------
+
+fn handle(f: &[]u8) {
+    if f.len() < 14 { return }
+    let ty = ((f[12] as u16) << 8) | (f[13] as u16)
+    let p = &f[14..f.len()]
+    if ty == 2054u16 && p.len() >= 28 {
+        let op = ((p[6] as u16) << 8) | (p[7] as u16)
+        let sha = [p[8], p[9], p[10], p[11], p[12], p[13]]
+        let spa = [p[14], p[15], p[16], p[17]]
+        let tpa = [p[24], p[25], p[26], p[27]]
+        if mac_of(&spa).is_none() { nic().arp.push((spa, sha)) }
+        if op == 1u16 && tpa == nic().ip {
+            let r = eth(&sha, 2054u16, arp_packet(2u16, &sha, &spa).as_slice())
+            send_frame(r.as_slice())
+        }
+        // 解決を待っていたものを送る
+        let pend = std.mem.replace(&mut nic().pending, Vec.new())
+        for x in pend.into_iter() {
+            match mac_of(&x.0) { Some(m) => { let fr = eth(&m, 2048u16, x.1.as_slice()); send_frame(fr.as_slice()) }, None => nic().pending.push(x) }
+        }
+        return
+    }
+    if ty != 2048u16 || p.len() < 20 { return }
+    let ihl = ((p[0] & 15u8) as usize) * 4
+    let total = ((p[2] as usize) << 8) | (p[3] as usize)
+    if p[9] != 17u8 || total > p.len() || ihl < 20 || total < ihl + 8 { return }
+    let dst = [p[16], p[17], p[18], p[19]]
+    if dst != nic().ip { return }
+    let src = [p[12], p[13], p[14], p[15]]
+    let u = &p[ihl..total]
+    let sport = ((u[0] as u16) << 8) | (u[1] as u16)
+    let dport = ((u[2] as u16) << 8) | (u[3] as u16)
+    if !nic().ports.contains(&dport) { return }
+    if nic().inbox.len() < 1024 { nic().inbox.push((dport, src, sport, Vec.from_slice(&u[8..u.len()]))) }
+}
+
+/// 受信リングに届いたものを処理する。何か届いていれば true
+fn pump() -> bool {
+    if !kura_rt.netif.present() { return false }
+    let n = nic()
+    let rx = n.va
+    let used_idx = r16(rx + 2048 + 2)
+    let mut any = false
+    while n.rx_last != used_idx {
+        let e = rx + 2048 + 4 + ((n.rx_last as u64) % QN) * 8
+        let id = r32(e) as u64
+        let len = r32(e + 4) as usize
+        let va = n.va + 0x10000 + id * BUF
+        // SAFETY: デバイスが書いた受信バッファ（len バイト）
+        let data = unsafe { std.intrinsics.slice_from_raw_parts(va as *const u8, len) }
+        if len > HDR { let fr = Vec.from_slice(&data[HDR..len]); handle(fr.as_slice()) }
+        // バッファを返す
+        let avail = r16(rx + 1024 + 2)
+        w16(rx + 1024 + 4 + 2 * ((avail as u64) % QN), id as u16)
+        w16(rx + 1024 + 2, avail.wrapping_add(1))
+        n.rx_last = n.rx_last.wrapping_add(1)
+        any = true
+    }
+    if any { kick(0) }
+    any
+}
+
+pub fn listen(port: u16) { if kura_rt.netif.present() && !nic().ports.contains(&port) { nic().ports.push(port) } }
+pub fn unlisten(port: u16) {
+    if !kura_rt.netif.present() { return }
+    let ps = &mut nic().ports
+    let mut i = 0usize
+    while i < ps.len() { if ps[i] == port { let _ = ps.remove(i) } else { i += 1 } }
+}
+
+pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] {
+    if !kura_rt.netif.present() { return Vec.new() }
+    let _ = pump()
+    std.mem.replace(&mut nic().inbox, Vec.new())
+}
+
+pub fn wait(timeout_ns: u64) {
+    let end = sys.time_ns() + timeout_ns
+    while sys.time_ns() < end {
+        if pump() || !nic().inbox.is_empty() { return }
+        sys.yield_now()
+    }
+}

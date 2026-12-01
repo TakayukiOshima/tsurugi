@@ -1,15 +1,14 @@
-//! ネットワークサーバ（netstack）との取り決め。ネットワークサーバへの送信権が policy で渡されていなければ、
+//! ネットワークの有無の切り替え。virtio-net が見つからなければ（policy で devices = true でないなど）、
 //! 外部との通信はできない（同じサーバの中のループバックだけ）
 
 use kura_libos.sys
 
 static mut HAVE_NET: bool = false
-static mut NET_EP: u64 = 0
 static mut LOCAL_IP: [4]u8 = [127u8, 0u8, 0u8, 1u8]
 
-pub fn configure(ep: u64, ip: [4]u8) {
+pub fn configure(ip: [4]u8) {
     // SAFETY: 起動時に 1 回だけ
-    unsafe { HAVE_NET = true; NET_EP = ep; LOCAL_IP = ip }
+    unsafe { HAVE_NET = true; LOCAL_IP = ip }
 }
 pub fn present() -> bool {
     // SAFETY: 読むだけ
@@ -18,10 +17,6 @@ pub fn present() -> bool {
 pub fn local_ip() -> [4]u8 {
     // SAFETY: 読むだけ
     unsafe { LOCAL_IP }
-}
-pub fn endpoint() -> u64 {
-    // SAFETY: 読むだけ
-    unsafe { NET_EP }
 }
 
 pub fn listen(port: u16) { if present() { kura_rt.netclient.listen(port) } }

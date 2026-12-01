@@ -122,6 +122,64 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 性能要件（PR-01〜PR-10）は、この環境に KVM がなく実機・クラウドで測れないため未評価です。
 
+## Kura の上の Tsumugi（`--profile tsumugi`）
+
+Tsumugi（`apps/tsumugi`）の中核を、ソースを変えずに Kura のサーバとして動かします。QEMU の中の Tsumugi は、Linux の上の Tsumugi と
+P2P でつながり（Noise XX・DHT）、アプリの検索・取得・配布ができます。Kura の上ではビルドできないため、アプリのビルドと AI 改修は
+接続中の Linux のノードに頼みます（下記の「委譲」）。
+
+```bash
+python3 kura/tools/kura.py run --profile tsumugi
+```
+
+```bash
+python3 kura/tests/tsumugi/e2e.py
+```
+
+`run` するとシリアルコンソールが Tsumugi の AI シェルになります（UDP 47100 はホストの 47100 に転送）。
+ホストで `tsumugi run --peer 127.0.0.1:47100` とすれば、Linux のノードとつながります。
+`e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → AI 改修の委譲 → 反映 → 新しいアプリの作成までを確かめます。
+
+| 層 | 内容 |
+|---|---|
+| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・UDP。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
+| `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
+| `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
+| `profiles/tsumugi/` | policy.toml（`heap_mib`・`stack_mib`・`devices`）、引数・環境変数、台本 |
+
+カーネルと root task に足したもの：
+
+| 追加 | 内容 |
+|---|---|
+| `SYS_DEBUG_GETC`（0xFF03）・`SYS_DEBUG_WALLCLOCK`（0xFF04） | シリアル（COM1）からの 1 文字の読取り、RTC の UNIX 時刻 |
+| `Untyped.RetypeAt`（0x02） | デバイス Untyped の指定位置から Frame を切り出す（PCI の設定空間・BAR を写すため） |
+| `Frame.GetAddress`（0x44） | Frame の物理アドレス（DMA の宛先をデバイスに教えるため） |
+| BootInfo の `pcie_ecam` | ACPI の MCFG から得た ECAM の物理アドレス |
+| デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
+| policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
+| policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
+| root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
+
+ブートローダの ACPI 2.0 の GUID の誤り（末尾 2 バイト）も直しました。
+
+### 委譲（Kura の上ではビルドしない）
+
+Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使えなければビルドと AI 改修を接続中のノードに頼みます（配布チャネルの `D_BUILD`・`D_EDIT`）。
+
+1. 頼む側は、リポジトリを一時的な ID で相手だけに見せ（`Visibility.Peers`）、要求を送る
+2. 頼まれた側は、そのリポジトリのオブジェクトを取り寄せ（ハッシュを確かめる）、ビルド（または AI 改修とビルド）をして、結果（成否・テスト・警告・マニフェスト）を返す
+3. AI 改修では、頼んだ側が新しいコミットを取り寄せてハッシュと親子関係を確かめ、差分と権限の増減を自分で計算して変更確認カードを出す。反映（`/apply`）は手元でマージし、もう一度ビルドを頼む
+
+ビルド結果（マニフェスト・テスト結果）は頼まれたノードの申告で、手元では検証できません。カードには頼んだ先を表示します。
+
+### 制限
+
+- アプリを実行できません（Kura にはまだプロセスを作る仕組みがない）。インストール・配布・改修はできますが、`/call` は失敗します
+- ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
+- コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
+- 割込みを使わずポーリングで待つため、待っている間も CPU を使います
+
 ## 詳細設計書との違い
 
 | 項目 | 設計書 | この実装 | 理由 |
@@ -138,5 +196,6 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-net / virtio-blk のドライバと TCP/IP スタック、
+SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
+プロセスの生成（Tsumugi のアプリの実行）、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

@@ -68,6 +68,20 @@ fn free_asids() -> u64 {
 /// Retype：untyped_slot の Untyped から、型 t のオブジェクトを count 個作り、dst_cnode の dst_index から順に置く。
 /// 4.2 の順に検査し、すべて通るまで状態を変えない
 pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_index: u64, count: u64) -> u64 {
+    retype_from(untyped_slot, t, size_bits, dst_cnode, dst_index, count, None)
+}
+
+/// デバイス Untyped から、指定したオフセットの Frame を 1 つ作る（PCI の設定空間・BAR を写すため）。
+/// オフセットは現在の切り出し位置（watermark）以上でなければならず、切り出しは常に前へ進む（重なりを作らない）
+pub fn retype_at(untyped_slot: u64, size_bits: u64, dst_cnode: &Cap, dst_index: u64, offset: u64) -> u64 {
+    let u = &cte(untyped_slot).cap
+    if !is_device(u) { return kura_abi.E_INVALID_ARGUMENT }
+    // デバイスのページは中身を持たないので、切り出し位置は前後どちらでもよい（同じページを二度切り出してもよい）
+    if offset & ((1u64 << size_bits) - 1) != 0 { return kura_abi.E_RANGE }
+    retype_from(untyped_slot, kura_abi.OBJ_FRAME, size_bits, dst_cnode, dst_index, 1, Some(offset))
+}
+
+fn retype_from(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_index: u64, count: u64, at: Option[u64]) -> u64 {
     let u = &cte(untyped_slot).cap
     let device = is_device(u)
     // 引数の範囲
@@ -89,7 +103,8 @@ pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_in
         i += 1
     }
     // 残量
-    let start = match plan(u.size_bits(), watermark(u), obj_bits, count) {
+    let wm = match at { Some(o) => o, None => watermark(u) }
+    let start = match plan(u.size_bits(), wm, obj_bits, count) {
         Ok(s) => s
         Err(e) => return e
     }
@@ -111,6 +126,8 @@ pub fn retype(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_in
         i += 1
     }
     let nu = &mut cte(untyped_slot).cap
-    nu.w1 = (nu.w1 & DEVICE_BIT) | ((start + count * (1u64 << obj_bits)) & 0xFFFF_FFFF_FFFF)
+    let end = start + count * (1u64 << obj_bits)
+    let new_wm = if at.is_some() && watermark(nu) > end { watermark(nu) } else { end }
+    nu.w1 = (nu.w1 & DEVICE_BIT) | (new_wm & 0xFFFF_FFFF_FFFF)
     kura_abi.OK
 }

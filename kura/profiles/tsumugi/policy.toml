@@ -20,5 +20,7 @@ memory_mib = 128
 heap_mib = 96
 stack_mib = 8
 initrd = true
+# virtio-net を直接扱う（PCI の設定空間・BAR・DMA）
+devices = true
 restart = "always"
 caps = []

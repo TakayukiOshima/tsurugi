@@ -5,3 +5,4 @@ kura/*/target/
 kura/build/
 kura/keys/
 kura/boot/src/pubkey.tsr
+__pycache__/

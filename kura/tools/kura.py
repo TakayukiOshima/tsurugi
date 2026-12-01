@@ -31,7 +31,8 @@ PROFILES = {
     "tsumugi": (BASE + [("tsumugi.elf", "apps/tsumugi")],
                 [("policy.toml", "profiles/tsumugi/policy.toml"), ("tsumugi.args", "profiles/tsumugi/tsumugi.args"),
                  ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
-                 ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")], 1024, []),
+                 ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")], 1024,
+                ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
     "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
                ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt")], 1024, []),
@@ -128,7 +129,7 @@ def build(tamper=False):
     print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
 
 
-def qemu(timeout=120, extra=()):
+def qemu_cmd(extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
     _, _, mem, net = PROFILES[PROFILE]
@@ -141,6 +142,11 @@ def qemu(timeout=120, extra=()):
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
+    return cmd
+
+
+def qemu(timeout=120, extra=()):
+    cmd = qemu_cmd(extra)
     start = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     import threading

@@ -1,2 +1,3 @@
 牛乳 => CALL memo.add_note(text="牛乳を買う")
 こんにちは => SAY こんにちは。Kura の上の Tsumugi です
+ping => SAY pong

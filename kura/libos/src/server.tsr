@@ -13,6 +13,8 @@ pub const S_TCB: u64 = 5
 pub const S_VSPACE: u64 = 6
 pub const S_UNTYPED: u64 = 7
 pub const S_SCHED_CONTROL: u64 = 9
+/// devices = true のサーバ：デバイス Untyped の先頭のスロット
+pub const S_DEVICE_UNTYPED: u64 = 32
 /// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
 pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
@@ -42,6 +44,12 @@ pub struct ServerInfo {
     /// ヒープの位置と大きさ（policy の heap_mib。なければ 0）
     pub heap_va: u64
     pub heap_len: u64
+    /// devices = true のサーバ：デバイス Untyped の数と、それぞれの物理アドレス・大きさのビット数（S_DEVICE_UNTYPED から並ぶ）
+    pub dev_count: u64
+    pub dev_paddr: [16]u64
+    pub dev_bits: [16]u64
+    /// PCI Express の設定空間（ECAM）の物理アドレス（devices = true のサーバだけ。なければ 0）
+    pub pcie_ecam: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

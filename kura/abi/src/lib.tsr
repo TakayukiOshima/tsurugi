@@ -106,6 +106,8 @@ pub const R_ALL: u64 = 31
 
 // ---------------- invocation のラベル（4.1） ----------------
 pub const L_UNTYPED_RETYPE: u64 = 0x01
+/// デバイス Untyped の指定したオフセットに Frame を作る（MR：大きさのビット数、宛先スロット、オフセット）
+pub const L_UNTYPED_RETYPE_AT: u64 = 0x02
 pub const L_CNODE_COPY: u64 = 0x10
 pub const L_CNODE_MINT: u64 = 0x11
 pub const L_CNODE_MOVE: u64 = 0x12
@@ -122,6 +124,8 @@ pub const L_SC_CONFIGURE: u64 = 0x30
 pub const L_SC_BIND: u64 = 0x31
 pub const L_FRAME_MAP: u64 = 0x40
 pub const L_FRAME_UNMAP: u64 = 0x41
+/// Frame の物理アドレス（MR0）。DMA の宛先をデバイスに教えるため
+pub const L_FRAME_GET_ADDRESS: u64 = 0x44
 pub const L_PT_MAP: u64 = 0x42
 pub const L_PT_UNMAP: u64 = 0x43
 pub const L_IRQ_GET: u64 = 0x50
@@ -232,6 +236,8 @@ pub struct BootInfo {
     pub bootinfo_vaddr: u64
     /// 起動時の乱数（ブートローダが RDRAND から得た値。libos の配置ランダム化に使う）
     pub random_seed: u64
+    /// PCI Express の設定空間（ECAM）の物理アドレス（ACPI の MCFG から。なければ 0）
+    pub pcie_ecam: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

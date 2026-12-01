@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Tsumugi を Kura の上で動かす結合試験：QEMU の中の Kura の Tsumugi と、Linux の Tsumugi が P2P でつながる。
+
+  python3 kura/tests/tsumugi/e2e.py
+
+必要なもの：kura/tools/kura.py の準備一式（QEMU・OVMF・clang・ld.lld）、apps/tsumugi の Linux 版（tsr build 済み）。
+QEMU のユーザーモードネットワークで UDP 47100 番をホストへ転送し、Linux のノードは 127.0.0.1:47100 に接続する。
+"""
+import os, queue, re, shutil, subprocess, sys, tempfile, threading, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KURA = os.path.dirname(os.path.dirname(HERE))
+ROOT = os.path.dirname(KURA)
+sys.path.insert(0, os.path.join(KURA, "tools"))
+import kura  # noqa: E402
+
+TSR = os.path.join(ROOT, "target", "release", "tsr")
+LINUX_EXE = os.path.join(ROOT, "apps", "tsumugi", "target", "debug", "tsumugi")
+
+
+MEMO_EXTRA = '''
+@operation(desc = "メモの件数を返す")
+pub fn count_notes() -> u64 {
+    load().len() as u64
+}
+'''
+
+
+def write_script(path, rules):
+    with open(path, "w", encoding="utf-8") as f:
+        for k, v in rules:
+            f.write("%s => %s\n" % (k, v.replace("\\", "\\\\").replace("\n", "\\n")))
+
+
+class Proc:
+    def __init__(self, name, cmd, env=None):
+        self.name = name
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.q = queue.Queue()
+        self.lines = []
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        buf = b""
+        while True:
+            b = self.p.stdout.read1(4096) if hasattr(self.p.stdout, "read1") else self.p.stdout.read(1)
+            if not b:
+                break
+            buf += b
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self.q.put(line.decode("utf-8", "replace").replace("\r", "").replace("\x1b", ""))
+
+    def send(self, line, slow=False):
+        data = (line + "\n").encode()
+        if slow:
+            # シリアルの受信バッファ（16 バイト）があふれないよう少しずつ送る
+            for i in range(0, len(data), 8):
+                self.p.stdin.write(data[i:i + 8])
+                self.p.stdin.flush()
+                time.sleep(0.05)
+        else:
+            self.p.stdin.write(data)
+            self.p.stdin.flush()
+
+    def expect(self, pattern, timeout=120):
+        rx = re.compile(pattern)
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self.lines.append(line)
+            m = rx.search(line)
+            if m:
+                return m
+        raise AssertionError("%s: timed out waiting for /%s/\n--- last output:\n%s" % (self.name, pattern, "\n".join(self.lines[-40:])))
+
+    def dump(self):
+        while True:
+            try:
+                self.lines.append(self.q.get_nowait())
+            except queue.Empty:
+                break
+        sys.stderr.write("--- %s output (last 60 lines):\n%s\n" % (self.name, "\n".join(self.lines[-60:])))
+
+    def close(self):
+        try:
+            self.p.kill()
+        except Exception:
+            pass
+
+
+def main():
+    kura.PROFILE = "tsumugi"
+    kura.build()
+    if not os.path.exists(LINUX_EXE):
+        subprocess.run([TSR, "build"], cwd=os.path.join(ROOT, "apps", "tsumugi"), check=True)
+    tmp = tempfile.mkdtemp(prefix="tsumugi-kura-")
+    vm = Proc("kura", kura.qemu_cmd())
+    lin = None
+    try:
+        m = vm.expect(r"\[ready\] id=(\w+) port=47100", 600)
+        kura_id = m.group(1)
+        print("ok   boot: Tsumugi on Kura is ready (id %s)" % kura_id, flush=True)
+        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=os.path.join(ROOT, "packages"), NO_COLOR="1")
+        home = os.path.join(tmp, "linux")
+        script = os.path.join(tmp, "script.txt")
+        write_script(script, [("x", "SAY x")])
+        subprocess.run([LINUX_EXE, "init", "--home", home, "--consent"], env=env, check=True, capture_output=True)
+        lin = Proc("linux", [LINUX_EXE, "run", "--home", home, "--port", "0", "--script", script, "--peer", "127.0.0.1:47100"], env=env)
+        lin_id = lin.expect(r"\[ready\] id=(\w+)").group(1)
+        # 接続（Noise XX の相互認証）
+        lin.expect(r"\[conn\] %s 127\.0\.0\.1:47100 tsumugi" % kura_id, 180)
+        vm.expect(r"\[conn\] %s 10\.0\.2\.2:\d+ tsumugi" % lin_id, 180)
+        print("ok   connect: Linux <-> Kura (Noise XX over virtio-net and UDP/IP)", flush=True)
+        # Kura のチャット（AI シェル）
+        vm.send("こんにちは", slow=True)
+        vm.expect(r"\[chat\] こんにちは。Kura の上の Tsumugi です", 120)
+        print("ok   chat: AI shell on Kura", flush=True)
+        # Linux で作ったアプリが Kura に知らされ、Kura が検索してソースごと取得する
+        lin.send("/new memo memo メモ")
+        lin.expect(r"\[ok\] メモ（memo）を作成しました", 600)
+        lin.send("/publish memo public")
+        lin.expect(r"\[ok\] 公開しました")
+        vm.expect(r"\[app\] メモ を見つけました（memo）", 180)
+        vm.send("/search メモ", slow=True)
+        vm.expect(r"\[search\] memo メモ v0\.1\.0 作成者=%s" % lin_id, 60)
+        print("ok   discover: app announced over P2P and found by search on Kura", flush=True)
+        vm.send("/install memo", slow=True)
+        vm.expect(r"\[card\] ┌ インストールの確認: メモ", 600)
+        print("ok   fetch: repository fetched over P2P and verified on Kura", flush=True)
+        vm.send("/approve-install", slow=True)
+        vm.expect(r"\[ok\] メモ をインストールしました", 120)
+        print("ok   install: build delegated to the Linux node, app installed on Kura", flush=True)
+        # 改修の委譲：Kura が指示を出し、Linux のノードが AI 改修とビルドをして、Kura がコミットを取り寄せて確かめる
+        main = open(os.path.join(home, "apps", "memo", "src", "main.tsr"), encoding="utf-8").read()
+        write_script(script, [("件数", "=== FILE src/main.tsr\n" + main + MEMO_EXTRA + "=== END"), ("x", "SAY x")])
+        vm.send("/edit memo メモの件数を返す操作を足して", slow=True)
+        vm.expect(r"\[card\] ┌ 変更確認 .*（1 回目で成功=true）", 900)
+        vm.expect(r"\[card\] │ M src/main.tsr", 30)
+        vm.send("/apply", slow=True)
+        vm.expect(r"\[ok\] .* を反映しました（切り戻し用のタグ pre-", 900)
+        vm.send("/apps", slow=True)
+        vm.expect(r"\[app\] memo メモ v0\.1\.0 ops=5", 60)
+        print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied on Kura", flush=True)
+        # 新しいアプリの作成（ひな形からのコミットは Kura で作り、ビルドだけを頼む）
+        vm.send("/new memo note ノート", slow=True)
+        vm.expect(r"\[ok\] ノート（note）を作成しました", 900)
+        print("ok   create: new app on Kura, build delegated", flush=True)
+        vm.send("/status", slow=True)
+        vm.expect(r"\[status\] id=\w+ .* peers=1", 60)
+        print("PASSED", flush=True)
+    except BaseException:
+        vm.dump()
+        if lin:
+            lin.dump()
+        raise
+    finally:
+        vm.close()
+        if lin:
+            lin.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

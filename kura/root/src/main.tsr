@@ -268,6 +268,20 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.has_audit_ring = if p.audit_ring { 1 } else { 0 }
     info.heap_va = if p.heap_mib > 0 { server.HEAP_VA } else { 0 }
     info.heap_len = p.heap_mib * 1048576
+    info.dev_count = 0
+    info.pcie_ecam = if p.devices { bi().pcie_ecam } else { 0 }
+    if p.devices {
+        let mut k = bi().untyped_start
+        while k < bi().untyped_end && info.dev_count < 16 {
+            let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
+            if desc.is_device != 0 {
+                info.dev_paddr[info.dev_count as usize] = desc.paddr
+                info.dev_bits[info.dev_count as usize] = desc.size_bits as u64
+                info.dev_count += 1
+            }
+            k += 1
+        }
+    }
     // SAFETY: 同上
     b.fill(infof, unsafe { &INFO_PAGE }, 0)
     b.map(infof, server.INFO_VA, kura_abi.MAP_R)
@@ -295,6 +309,24 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     match find_server(ps, n, "audit".as_bytes()) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
+    }
+    if p.devices {
+        // デバイスを扱うサーバ：自分の VSpace（ページ表を足す）、DMA とページ表用の Untyped（8 MiB）、デバイス Untyped の複製
+        check(inv.copy(cn, server.S_VSPACE, ROOT_CN, b.vs, kura_abi.R_ALL), "copy vspace (devices)")
+        let u = b.take()
+        check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 23, ROOT_CN, u, 1), "dma untyped")
+        check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move dma untyped")
+        let mut d: u64 = 0
+        let mut k = bi().untyped_start
+        while k < bi().untyped_end && d < 16 {
+            let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
+            if desc.is_device != 0 {
+                // Untyped は複製できない（ウォーターマークを共有しない）ので移す。devices を持てるサーバは 1 つだけ
+                check(inv.move_cap(cn, server.S_DEVICE_UNTYPED + d, ROOT_CN, k), "move device untyped")
+                d += 1
+            }
+            k += 1
+        }
     }
     if p.test_privileges {
         // 結合テスト用のプログラムには、自分の TCB・VSpace・Untyped・SchedControl を渡す

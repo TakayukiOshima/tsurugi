@@ -61,3 +61,14 @@ pub fn irq_set_notification(handler: u64, ntfn: u64) -> u64 {
     sys.call_caps(handler, kura_abi.L_IRQ_SET_NOTIFICATION, 0, [0, 0, 0, 0], &[ntfn]).err()
 }
 pub fn irq_ack(handler: u64) -> u64 { sys.call(handler, kura_abi.L_IRQ_ACK, 0, [0, 0, 0, 0]).err() }
+
+/// デバイス Untyped の offset に Frame（2^size_bits バイト）を作る
+pub fn retype_at(untyped: u64, size_bits: u64, cnode: u64, slot: u64, offset: u64) -> u64 {
+    sys.call_caps(untyped, kura_abi.L_UNTYPED_RETYPE_AT, 3, [size_bits, slot, offset, 0], &[cnode]).err()
+}
+
+/// Frame の物理アドレス
+pub fn frame_address(frame: u64) -> Option[u64] {
+    let r = sys.call_caps(frame, kura_abi.L_FRAME_GET_ADDRESS, 0, [0, 0, 0, 0], &[])
+    if r.err() == kura_abi.OK { Some(r.mr(0)) } else { None }
+}
