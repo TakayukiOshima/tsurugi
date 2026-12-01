@@ -1,0 +1,41 @@
+//! ネットワークサーバ（netstack）との取り決め。ネットワークサーバへの送信権が policy で渡されていなければ、
+//! 外部との通信はできない（同じサーバの中のループバックだけ）
+
+use kura_libos.sys
+
+static mut HAVE_NET: bool = false
+static mut NET_EP: u64 = 0
+static mut LOCAL_IP: [4]u8 = [127u8, 0u8, 0u8, 1u8]
+
+pub fn configure(ep: u64, ip: [4]u8) {
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { HAVE_NET = true; NET_EP = ep; LOCAL_IP = ip }
+}
+pub fn present() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { HAVE_NET }
+}
+pub fn local_ip() -> [4]u8 {
+    // SAFETY: 読むだけ
+    unsafe { LOCAL_IP }
+}
+pub fn endpoint() -> u64 {
+    // SAFETY: 読むだけ
+    unsafe { NET_EP }
+}
+
+pub fn listen(port: u16) { if present() { kura_rt.netclient.listen(port) } }
+pub fn unlisten(port: u16) { if present() { kura_rt.netclient.unlisten(port) } }
+pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool {
+    if !present() { return false }
+    kura_rt.netclient.send(src_port, ip, port, data)
+}
+/// 届いた UDP（宛先ポート, 送信元 IP, 送信元ポート, データ）
+pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] {
+    if !present() { return Vec.new() }
+    kura_rt.netclient.poll()
+}
+/// 何か届くか timeout_ns が過ぎるまで待つ
+pub fn wait(timeout_ns: u64) {
+    if present() { kura_rt.netclient.wait(timeout_ns) } else { sys.yield_now() }
+}

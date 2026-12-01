@@ -222,7 +222,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
                 }
             }
             load_deps(&dm, sm, pre, lock, new_lock, loaded, out, accept_signer, depth + 1, natives)?;
-            out.push(read_package_dir(sm, &d.name, &dir.join("src"), pre, true));
+            out.push(read_package_dir(sm, &d.name, &dm.src_dir, pre, true));
             new_lock.push(entry);
         }
         Ok(())
@@ -245,7 +245,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
         new_lock.sort_by(|a, b| a.name.cmp(&b.name));
         let _ = manifest::write_lock(&dir, &new_lock);
     }
-    let mut root = read_package_dir(&mut sm, &m.name, &dir.join("src"), &pre, true);
+    let mut root = read_package_dir(&mut sm, &m.name, &m.src_dir, &pre, true);
     if extra_test_files {
         // 結合テスト（tests/ 以下）はパッケージ内のモジュール tests.<名前> として加える
         let mut v = vec![];

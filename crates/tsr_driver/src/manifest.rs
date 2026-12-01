@@ -235,6 +235,8 @@ pub struct Manifest {
     pub comptime_max_depth: Option<u32>,
     pub native_link: Vec<String>,
     pub native_search: Vec<String>,
+    /// ソースの場所（package.src。既定は src/）。同じソースを別の対象（Kura など）向けにビルドするマニフェストで使う
+    pub src_dir: PathBuf,
     /// [target]：ベアメタル向けの出力（LR-01、LR-03）
     pub target: Option<TargetSpec>,
 }
@@ -355,6 +357,7 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
         comptime_max_depth: cti("max_depth").map(|x| x as u32),
         native_link: native.and_then(|n| n.get("link")).map(|x| x.as_str_array()).unwrap_or_default(),
         native_search: native.and_then(|n| n.get("search")).map(|x| x.as_str_array()).unwrap_or_default(),
+        src_dir: dir.join(get("src").unwrap_or_else(|| "src".into())),
         target,
     })
 }

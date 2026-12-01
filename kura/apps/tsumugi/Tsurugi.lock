@@ -1,0 +1,37 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "kura_abi"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../rt/../abi"
+sha256 = "9062286502d3268af63fc8b8990a1693baeaa0bf315d0311489fd5c4aca01e6a"
+dependencies = []
+
+[[package]]
+name = "kura_crypto"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../rt/../crypto"
+sha256 = "023b1b73347897f42d2d0b8aa93b4e58f8cb14ba666928b0bc36fd8479fc5a2c"
+dependencies = []
+
+[[package]]
+name = "kura_libos"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../rt/../libos"
+sha256 = "4df5c808f305fd81021d0ff87bef3797a7c45904a0653de01506db4b065f71d5"
+dependencies = ["kura_abi"]
+
+[[package]]
+name = "kura_rt"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../rt"
+sha256 = "75328525928e9709c30c4966f9ca3ad61d96e0529f88152ad89ea7a73fc46f5c"
+dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
+
+[[package]]
+name = "p2p-core"
+version = "1.0.0"
+source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../../packages/p2p-core"
+sha256 = "5b8534ccc5584940bc88205aa840c6087abcdf6fe9bb1fe7b473aa5bc9c62341"
+dependencies = []

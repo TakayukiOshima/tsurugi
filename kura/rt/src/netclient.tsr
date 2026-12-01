@@ -1,0 +1,7 @@
+//! ネットワークサーバへの IPC（段階 2 で実装する。いまは何もしない）
+pub fn init() {}
+pub fn listen(port: u16) { let _ = port }
+pub fn unlisten(port: u16) { let _ = port }
+pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool { let _ = src_port; let _ = ip; let _ = port; let _ = data; false }
+pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] { Vec.new() }
+pub fn wait(timeout_ns: u64) { let _ = timeout_ns; kura_libos.sys.yield_now() }

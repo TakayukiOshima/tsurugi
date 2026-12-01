@@ -1,0 +1,228 @@
+//! libsodium 互換の関数（p2p-core の crypto が使うものだけ）。中身は kura_crypto
+
+use kura_crypto.{sha256, ed25519, chacha, blake2b}
+
+fn rdrand() -> u64 {
+    // SAFETY: RDRAND（QEMU の -cpu max・実機の x86-64）。キャリーが立つまで再試行する
+    unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
+}
+
+fn sl['a](p: *const u8, n: usize) -> &'a []u8 {
+    // SAFETY: 呼出し側（libsodium の API の取り決め）が p に n バイトを用意している
+    unsafe { std.intrinsics.slice_from_raw_parts(p, n) }
+}
+fn slm['a](p: *mut u8, n: usize) -> &'a mut []u8 {
+    // SAFETY: 同上（書込み可能）
+    unsafe { std.intrinsics.slice_from_raw_parts_mut(p, n) }
+}
+fn k32(p: *const u8) -> [32]u8 {
+    let s = sl(p, 32)
+    let mut k: [32]u8 = [0; 32]
+    let mut i = 0usize
+    while i < 32 { k[i] = s[i]; i += 1 }
+    k
+}
+
+@export
+extern "C" fn sodium_init() -> i32 { 0 }
+
+@export
+extern "C" fn randombytes_buf(buf: *mut u8, size: usize) {
+    let b = slm(buf, size)
+    let mut i = 0usize
+    while i < size {
+        let v = rdrand()
+        let mut j = 0usize
+        while j < 8 && i + j < size { b[i + j] = ((v >> (8 * j as u64)) & 255) as u8; j += 1 }
+        i += 8
+    }
+}
+
+@export
+extern "C" fn sodium_memzero(p: *mut u8, len: usize) {
+    let b = slm(p, len)
+    let mut i = 0usize
+    while i < len { b[i] = 0u8; i += 1 }
+}
+
+@export
+extern "C" fn sodium_memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+    let x = sl(a, len)
+    let y = sl(b, len)
+    let mut d = 0u8
+    let mut i = 0usize
+    while i < len { d |= x[i] ^ y[i]; i += 1 }
+    if d == 0u8 { 0 } else { -1 }
+}
+
+@export
+extern "C" fn crypto_generichash(out: *mut u8, outlen: usize, inp: *const u8, inlen: u64, key: *const u8, keylen: usize) -> i32 {
+    let k = if keylen == 0 || key.is_null() { sl(inp, 0) } else { sl(key, keylen) }
+    let mut h = blake2b.Blake2b.new(outlen, k)
+    h.update(sl(inp, inlen as usize))
+    h.finish(slm(out, outlen))
+    0
+}
+
+@export
+extern "C" fn crypto_hash_sha256(out: *mut u8, inp: *const u8, inlen: u64) -> i32 {
+    let d = sha256.hash(sl(inp, inlen as usize))
+    let o = slm(out, 32)
+    let mut i = 0usize
+    while i < 32 { o[i] = d[i]; i += 1 }
+    0
+}
+
+struct Hmac {
+    inner: sha256.Sha256
+    outer: sha256.Sha256
+}
+
+@export
+extern "C" fn crypto_auth_hmacsha256_statebytes() -> usize { std.mem.size_of[Hmac]() }
+
+@export
+extern "C" fn crypto_auth_hmacsha256_init(state: *mut u8, key: *const u8, keylen: usize) -> i32 {
+    let mut k: [64]u8 = [0; 64]
+    if keylen > 64 {
+        let d = sha256.hash(sl(key, keylen))
+        let mut i = 0usize
+        while i < 32 { k[i] = d[i]; i += 1 }
+    } else {
+        let s = sl(key, keylen)
+        let mut i = 0usize
+        while i < keylen { k[i] = s[i]; i += 1 }
+    }
+    let mut ip: [64]u8 = [0; 64]
+    let mut op: [64]u8 = [0; 64]
+    let mut i = 0usize
+    while i < 64 { ip[i] = k[i] ^ 54u8; op[i] = k[i] ^ 92u8; i += 1 }
+    let mut inner = sha256.Sha256.new()
+    inner.update(&ip)
+    let mut outer = sha256.Sha256.new()
+    outer.update(&op)
+    // SAFETY: state は statebytes 以上の、8 バイト境界の領域
+    unsafe { std.intrinsics.ptr_write(state as *mut Hmac, Hmac { inner: inner, outer: outer }) }
+    0
+}
+
+@export
+extern "C" fn crypto_auth_hmacsha256_update(state: *mut u8, inp: *const u8, inlen: u64) -> i32 {
+    // SAFETY: init 済みの状態
+    let h = unsafe { &mut *(state as *mut Hmac) }
+    h.inner.update(sl(inp, inlen as usize))
+    0
+}
+
+@export
+extern "C" fn crypto_auth_hmacsha256_final(state: *mut u8, out: *mut u8) -> i32 {
+    // SAFETY: init 済みの状態
+    let h = unsafe { &mut *(state as *mut Hmac) }
+    let d = h.inner.finish()
+    h.outer.update(&d)
+    let r = h.outer.finish()
+    let o = slm(out, 32)
+    let mut i = 0usize
+    while i < 32 { o[i] = r[i]; i += 1 }
+    0
+}
+
+@export
+extern "C" fn crypto_sign_seed_keypair(pk: *mut u8, sk: *mut u8, seed: *const u8) -> i32 {
+    let s = k32(seed)
+    let (p, k) = ed25519.keypair_from_seed(&s)
+    let po = slm(pk, 32)
+    let ko = slm(sk, 64)
+    let mut i = 0usize
+    while i < 32 { po[i] = p[i]; i += 1 }
+    i = 0
+    while i < 64 { ko[i] = k[i]; i += 1 }
+    0
+}
+
+@export
+extern "C" fn crypto_sign_detached(sig: *mut u8, siglen: *mut u64, m: *const u8, mlen: u64, sk: *const u8) -> i32 {
+    let ks = sl(sk, 64)
+    let mut k: [64]u8 = [0; 64]
+    let mut i = 0usize
+    while i < 64 { k[i] = ks[i]; i += 1 }
+    let s = ed25519.sign(&k, sl(m, mlen as usize))
+    let o = slm(sig, 64)
+    i = 0
+    while i < 64 { o[i] = s[i]; i += 1 }
+    // SAFETY: siglen は null でなければ書込み可能
+    if !siglen.is_null() { unsafe { *siglen = 64 } }
+    0
+}
+
+@export
+extern "C" fn crypto_sign_verify_detached(sig: *const u8, m: *const u8, mlen: u64, pk: *const u8) -> i32 {
+    let ss = sl(sig, 64)
+    let mut s: [64]u8 = [0; 64]
+    let mut i = 0usize
+    while i < 64 { s[i] = ss[i]; i += 1 }
+    if ed25519.verify(&k32(pk), sl(m, mlen as usize), &s) { 0 } else { -1 }
+}
+
+@export
+extern "C" fn crypto_scalarmult(q: *mut u8, n: *const u8, p: *const u8) -> i32 {
+    match ed25519.x25519(&k32(n), &k32(p)) {
+        Some(r) => { let o = slm(q, 32); let mut i = 0usize; while i < 32 { o[i] = r[i]; i += 1 }; 0 }
+        None => -1,
+    }
+}
+
+@export
+extern "C" fn crypto_scalarmult_base(q: *mut u8, n: *const u8) -> i32 {
+    let r = ed25519.x25519_base(&k32(n))
+    let o = slm(q, 32)
+    let mut i = 0usize
+    while i < 32 { o[i] = r[i]; i += 1 }
+    0
+}
+
+fn n12(p: *const u8) -> [12]u8 {
+    let s = sl(p, 12)
+    let mut n: [12]u8 = [0; 12]
+    let mut i = 0usize
+    while i < 12 { n[i] = s[i]; i += 1 }
+    n
+}
+
+@export
+extern "C" fn crypto_aead_chacha20poly1305_ietf_encrypt(c: *mut u8, clen: *mut u64, m: *const u8, mlen: u64, ad: *const u8, adlen: u64, nsec: *const u8, npub: *const u8, k: *const u8) -> i32 {
+    let _ = nsec
+    chacha.aead_encrypt(&k32(k), &n12(npub), sl(ad, adlen as usize), sl(m, mlen as usize), slm(c, mlen as usize + 16))
+    // SAFETY: clen は null でなければ書込み可能
+    if !clen.is_null() { unsafe { *clen = mlen + 16 } }
+    0
+}
+
+@export
+extern "C" fn crypto_aead_chacha20poly1305_ietf_decrypt(m: *mut u8, mlen: *mut u64, nsec: *mut u8, c: *const u8, clen: u64, ad: *const u8, adlen: u64, npub: *const u8, k: *const u8) -> i32 {
+    let _ = nsec
+    if clen < 16 { return -1 }
+    if !chacha.aead_decrypt(&k32(k), &n12(npub), sl(ad, adlen as usize), sl(c, clen as usize), slm(m, clen as usize - 16)) { return -1 }
+    // SAFETY: mlen は null でなければ書込み可能
+    if !mlen.is_null() { unsafe { *mlen = clen - 16 } }
+    0
+}
+
+@export
+extern "C" fn crypto_aead_xchacha20poly1305_ietf_encrypt(c: *mut u8, clen: *mut u64, m: *const u8, mlen: u64, ad: *const u8, adlen: u64, nsec: *const u8, npub: *const u8, k: *const u8) -> i32 {
+    let _ = nsec
+    chacha.xaead_encrypt(&k32(k), sl(npub, 24), sl(ad, adlen as usize), sl(m, mlen as usize), slm(c, mlen as usize + 16))
+    // SAFETY: 同上
+    if !clen.is_null() { unsafe { *clen = mlen + 16 } }
+    0
+}
+
+@export
+extern "C" fn crypto_aead_xchacha20poly1305_ietf_decrypt(m: *mut u8, mlen: *mut u64, nsec: *mut u8, c: *const u8, clen: u64, ad: *const u8, adlen: u64, npub: *const u8, k: *const u8) -> i32 {
+    let _ = nsec
+    if clen < 16 { return -1 }
+    if !chacha.xaead_decrypt(&k32(k), sl(npub, 24), sl(ad, adlen as usize), sl(c, clen as usize), slm(m, clen as usize - 16)) { return -1 }
+    // SAFETY: 同上
+    if !mlen.is_null() { unsafe { *mlen = clen - 16 } }
+    0
+}

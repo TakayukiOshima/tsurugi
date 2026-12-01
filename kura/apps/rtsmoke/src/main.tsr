@@ -1,0 +1,55 @@
+//! kura_rt の動作確認：標準ライブラリ（Vec・HashMap・String・書式化・ファイル）、浮動小数点の数学関数、
+//! p2p-core の暗号（libsodium 互換の関数）と、同じサーバの中の 2 つのノードの Noise ハンドシェイク・メッセージ
+
+use p2p_core.crypto
+use p2p_core.identity.Identity
+use p2p_core.endpoint.{Endpoint, Config, Event}
+use p2p_core.platform.SocketAddr
+use p2p_core.transport
+
+fn check(name: &str, ok: bool) {
+    println("RTSMOKE: {} {}", if ok { "PASS" } else { "FAIL" }, name)
+}
+
+fn main() {
+    let args = std.env.args()
+    check("args from initrd", args.len() >= 2 && args[1].as_str() == "--smoke")
+    let mut m = HashMap[String, u64].new()
+    let mut i = 0u64
+    while i < 1000 { let _ = m.insert(format("k{}", i), i * i); i += 1 }
+    check("hashmap", m.len() == 1000 && *m.get(&String.from("k999")).unwrap() == 998001)
+    check("file system", std.fs.create_dir_all("/data/x").is_ok() && std.fs.write("/data/x/a.txt", "紡").is_ok()
+        && std.fs.read_to_string("/data/x/a.txt").unwrap().as_str() == "紡" && std.fs.read_dir("/data/x").unwrap().len() == 1)
+    check("rootfs from initrd", std.fs.read_to_string("/etc/hello.txt").unwrap_or(String.new()).contains("Kura"))
+    let e = (1.0f64).exp()
+    check("libm", e > 2.71828 && e < 2.71829 && (2.0f64).ln() > 0.6931 && (0.5f64).sin() > 0.4794 && (0.5f64).sin() < 0.4795 && (2.0f64).powf(10.0) > 1023.99)
+    println("RTSMOKE: format {} {}", 1.5f64, std.time.unix_secs())
+    check("wall clock", std.time.unix_secs() > 1700000000)
+    check("sodium init", crypto.init())
+    let me = Identity.generate()
+    let sig = me.sign_tagged("tsumugi/test/v1", b"hello")
+    check("ed25519", p2p_core.identity.verify_tagged(&me.public(), "tsumugi/test/v1", b"hello", &sig))
+    check("sha256", crypto.hex(&crypto.sha256(b"abc")).as_str() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let k = crypto.random_key()
+    let sealed = crypto.seal(&k, b"ad", b"secret")
+    check("xchacha", crypto.open(&k, b"ad", sealed.as_slice()).unwrap() == Vec.from_slice(b"secret"))
+    // 2 つのノード（同じサーバの中のループバック）
+    let mut a = Endpoint.new(Identity.generate(), Config.new("tsumugi", SocketAddr.localhost(0))).unwrap()
+    let mut b = Endpoint.new(Identity.generate(), Config.new("tsumugi", SocketAddr.localhost(0))).unwrap()
+    let bid = b.node_id()
+    let baddr = b.local_addr()
+    a.connect(baddr, Some(bid))
+    let start = std.time.unix_ms()
+    let mut got = false
+    let mut sent = false
+    while std.time.unix_ms() < start + 20000 && !got {
+        let _ = a.poll(1)
+        if a.is_connected(&bid) && !sent { sent = a.send(&bid, transport.CH_APP, 0, b"kura!") }
+        for ev in b.poll(1).into_iter() {
+            match ev { Event.Message { data, .. } => if data == Vec.from_slice(b"kura!") { got = true }, _ => {} }
+        }
+    }
+    check("noise handshake and message over loopback", got)
+    println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
+    println("RTSMOKE: DONE")
+}

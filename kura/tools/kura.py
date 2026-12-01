@@ -5,6 +5,8 @@
   python3 kura/tools/kura.py run              # QEMU（OVMF）で起動し、シリアル出力を表示する
   python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
+  python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
+  python3 kura/tools/kura.py --profile tsumugi run   # Tsumugi（P2P 分散 AI OS）を起動する
 
 署名鍵（開発用）は kura/keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
 """
@@ -20,6 +22,21 @@ IMAGE_VERSION = 1
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
             ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
+BASE = [p for p in PROGRAMS if p[0] != "ktest.elf"]
+# 構成（--profile）：(initrd に入れるプログラム, その他のファイル [(名前, パス)], メモリ（MiB）, QEMU への追加の指定)
+PROFILES = {
+    "test": (PROGRAMS, EXTRA, 512, []),
+    # kura_rt（標準ライブラリのランタイム）の動作確認
+    # Tsumugi（P2P 分散 AI OS）。シリアルコンソールがチャットの画面になる
+    "tsumugi": (BASE + [("tsumugi.elf", "apps/tsumugi")],
+                [("policy.toml", "profiles/tsumugi/policy.toml"), ("tsumugi.args", "profiles/tsumugi/tsumugi.args"),
+                 ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
+                 ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")], 1024, []),
+    "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
+              [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
+               ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt")], 1024, []),
+}
+PROFILE = "test"
 
 
 def sh(cmd, cwd=None):
@@ -76,13 +93,18 @@ def mkinitrd(files):
 
 
 def build(tamper=False):
+    programs, extra, _, _ = PROFILES[PROFILE]
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
     files = []
-    for name, d in PROGRAMS:
-        files.append((name, open(os.path.join(build_pkg(d), "kura_" + os.path.basename(d)), "rb").read()))
-    for name, p in EXTRA:
+    for name, d in programs:
+        out = build_pkg(d)
+        binary = os.path.join(out, "kura_" + os.path.basename(d))
+        if not os.path.exists(binary):
+            binary = os.path.join(out, os.path.basename(d))
+        files.append((name, open(binary, "rb").read()))
+    for name, p in extra:
         files.append((name, open(os.path.join(KURA, p), "rb").read()))
     initrd = mkinitrd(files)
     kimg = open(kernel, "rb").read()
@@ -109,11 +131,14 @@ def build(tamper=False):
 def qemu(timeout=120, extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "512", "-nographic", "-no-reboot",
+    _, _, mem, net = PROFILES[PROFILE]
+    if net:
+        extra = list(net) + list(extra)
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", str(mem), "-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
-           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio", "-net", "none"] + list(extra)
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     start = time.time()
@@ -143,7 +168,13 @@ def qemu(timeout=120, extra=()):
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
+    global PROFILE
+    args = sys.argv[1:]
+    if "--profile" in args:
+        i = args.index("--profile")
+        PROFILE = args[i + 1]
+        del args[i:i + 2]
+    cmd = args[0] if args else "build"
     if cmd == "build":
         build()
     elif cmd == "run":
@@ -154,6 +185,13 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = "KTEST: ALL PASSED" in out
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
+        sys.exit(0 if ok else 1)
+    elif cmd == "smoke":
+        PROFILE = "smoke"
+        build()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        ok = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
+        print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

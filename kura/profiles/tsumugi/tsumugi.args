@@ -1,0 +1,7 @@
+run
+--home
+/tsumugi
+--port
+47100
+--script
+/tsumugi/script.txt

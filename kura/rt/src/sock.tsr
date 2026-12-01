@@ -1,0 +1,179 @@
+//! UDP ソケット（p2p-core の platform が使う POSIX の関数）。同じサーバの中の宛先にはそのまま渡し、
+//! それ以外は netif（ネットワークサーバへの IPC）で送る。標準入力（fd 0）の read・poll も扱う
+
+use kura_libos.sys
+use kura_rt.sys as rtsys
+use kura_rt.netif
+
+struct Sock {
+    fd: i32
+    port: u16
+    /// (送信元の IPv4, 送信元のポート, データ)
+    rx: Vec[([4]u8, u16, Vec[u8])]
+}
+
+static mut SOCKS: u64 = 0
+static mut NEXT_FD: i32 = 3
+static mut NEXT_PORT: u16 = 40000
+
+fn socks() -> &'static mut Vec[Sock] {
+    // SAFETY: 単一スレッド。初回に作る
+    unsafe {
+        if SOCKS == 0 { SOCKS = std.boxed.Box.into_raw(std.boxed.Box.new(Vec[Sock].new())) as u64 }
+        &mut *(SOCKS as *mut Vec[Sock])
+    }
+}
+
+fn find(fd: i32) -> Option[usize] {
+    let s = socks()
+    let mut i = 0usize
+    while i < s.len() { if s[i].fd == fd { return Some(i) }; i += 1 }
+    None
+}
+
+fn raw_addr(p: *const u8) -> ([4]u8, u16) {
+    // SAFETY: p は 16 バイトの sockaddr_in
+    let b = unsafe { std.intrinsics.slice_from_raw_parts(p, 16) }
+    ([b[4], b[5], b[6], b[7]], ((b[2] as u16) << 8) | (b[3] as u16))
+}
+
+fn write_addr(p: *mut u8, ip: [4]u8, port: u16) {
+    // SAFETY: p は 16 バイトの書込み可能な領域
+    let b = unsafe { std.intrinsics.slice_from_raw_parts_mut(p, 16) }
+    let mut i = 0usize
+    while i < 16 { b[i] = 0u8; i += 1 }
+    b[0] = 2u8
+    b[2] = (port >> 8) as u8
+    b[3] = (port & 255u16) as u8
+    b[4] = ip[0]; b[5] = ip[1]; b[6] = ip[2]; b[7] = ip[3]
+}
+
+/// ネットワークサーバから届いたものを各ソケットの受信列に配る
+pub fn pump_net() -> bool {
+    let mut any = false
+    for p in netif.poll().into_iter() {
+        let (dst_port, src_ip, src_port, data) = p
+        let s = socks()
+        let mut i = 0usize
+        while i < s.len() { if s[i].port == dst_port { s[i].rx.push((src_ip, src_port, data.clone())); any = true }; i += 1 }
+    }
+    any
+}
+
+@export
+extern "C" fn socket(domain: i32, ty: i32, proto: i32) -> i32 {
+    let _ = proto
+    if domain != 2 || ty != 2 { return -1 }
+    // SAFETY: 単一スレッド
+    let fd = unsafe { let f = NEXT_FD; NEXT_FD += 1; f }
+    socks().push(Sock { fd: fd, port: 0, rx: Vec.new() })
+    fd
+}
+
+@export
+extern "C" fn bind(fd: i32, addr: *const u8, len: u32) -> i32 {
+    let _ = len
+    let i = match find(fd) { Some(i) => i, None => return -1 }
+    let (_, mut port) = raw_addr(addr)
+    if port == 0u16 {
+        // SAFETY: 単一スレッド
+        port = unsafe { let p = NEXT_PORT; NEXT_PORT += 1; p }
+    }
+    for s in socks().iter() { if s.port == port { return -1 } }
+    socks()[i].port = port
+    netif.listen(port)
+    0
+}
+
+@export
+extern "C" fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32 { let _ = fd; let _ = level; let _ = name; let _ = val; let _ = len; 0 }
+
+@export
+extern "C" fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
+    let i = match find(fd) { Some(i) => i, None => return -1 }
+    write_addr(addr, netif.local_ip(), socks()[i].port)
+    // SAFETY: len は書込み可能
+    unsafe { *len = 16u32 }
+    0
+}
+
+@export
+extern "C" fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize {
+    let _ = flags
+    let _ = alen
+    let i = match find(fd) { Some(i) => i, None => return -1 }
+    let src_port = socks()[i].port
+    let (ip, port) = raw_addr(addr)
+    // SAFETY: buf は len バイト
+    let data = Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts(buf, len) })
+    let me = netif.local_ip()
+    if ip[0] == 127u8 || ip == me {
+        // 同じサーバの中のソケット
+        let s = socks()
+        let mut k = 0usize
+        while k < s.len() { if s[k].port == port { s[k].rx.push(([127u8, 0u8, 0u8, 1u8], src_port, data.clone())) }; k += 1 }
+        return len as isize
+    }
+    if netif.send(src_port, ip, port, data.as_slice()) { len as isize } else { -1 }
+}
+
+@export
+extern "C" fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize {
+    let _ = flags
+    let _ = pump_net()
+    let i = match find(fd) { Some(i) => i, None => return -1 }
+    let s = &mut socks()[i]
+    if s.rx.is_empty() { return -1 }
+    let (ip, port, data) = s.rx.remove(0)
+    let n = if data.len() < len { data.len() } else { len }
+    // SAFETY: buf は len バイト以上、addr は 16 バイト、alen は書込み可能
+    unsafe {
+        std.intrinsics.copy_nonoverlapping(data.as_ptr(), buf, n)
+        if !addr.is_null() { write_addr(addr, ip, port) }
+        if !alen.is_null() { *alen = 16u32 }
+    }
+    n as isize
+}
+
+@export
+extern "C" fn close(fd: i32) -> i32 {
+    match find(fd) { Some(i) => { let s = socks().remove(i); netif.unlisten(s.port); 0 }, None => -1 }
+}
+
+@export
+extern "C" fn read(fd: i32, buf: *mut u8, n: usize) -> isize {
+    if fd == 0 { return rtsys.read_stdin(buf, n) }
+    -1
+}
+
+@export
+extern "C" fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 { let _ = fd; let _ = cmd; let _ = arg; 0 }
+
+fn readable(fd: i32) -> bool {
+    if fd == 0 { return rtsys.pump_stdin() }
+    match find(fd) { Some(i) => !socks()[i].rx.is_empty(), None => false }
+}
+
+/// 複数の fd を待つ（struct pollfd：fd 4 バイト、events 2 バイト、revents 2 バイト）
+@export
+extern "C" fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32 {
+    let deadline = sys.time_ns() + (if timeout < 0 { 3600000u64 } else { timeout as u64 }) * 1000000
+    loop {
+        let _ = pump_net()
+        let mut ready = 0i32
+        let mut i = 0u64
+        while i < n {
+            // SAFETY: fds は n 個の pollfd
+            unsafe {
+                let p = fds.add((i * 8) as usize)
+                let fd = *(p as *const i32)
+                let r = readable(fd)
+                *(p.add(6) as *mut i16) = if r { 1i16 } else { 0i16 }
+                if r { ready += 1 }
+            }
+            i += 1
+        }
+        if ready > 0 || sys.time_ns() >= deadline { return ready }
+        netif.wait(1000000)
+    }
+}

@@ -1,0 +1,17 @@
+//! Kura の上で Tsurugi の標準ライブラリ（alloc・std 層）を使うためのランタイム。
+//!
+//! Linux では標準ライブラリの下に C のランタイム（runtime/tsr_rt.c）と libc・libm・libsodium がある。Kura にはそれがないため、
+//! 同じ名前・同じ呼出し規約の関数をこのパッケージが `@export` で用意する。これにより、p2p-core や Tsumugi のような
+//! 標準ライブラリを使うプログラムを、ソースを変えずに Kura のサーバとしてビルドできる。
+//!
+//! | 分類 | 実装 |
+//! |---|---|
+//! | メモリ（malloc・free・realloc） | root task が policy の heap_mib で写したヒープに、大きさの区分ごとの空きリスト |
+//! | 出力・入力 | デバッグ用 syscall（COM1） |
+//! | 時刻 | 起動からの時刻と、起動時に RTC から読んだ UTC |
+//! | ファイル | メモリ上のファイルシステム（起動時に initrd の `rootfs/` 以下を読み込む）。電源を切ると消える |
+//! | 引数・環境変数 | initrd の `<サーバ名>.args`・`<サーバ名>.env` |
+//! | 子プロセス | 使えない（失敗を返す） |
+//! | UDP ソケット | 同じサーバの中のループバックと、ネットワークサーバ（netstack）への IPC |
+//! | 数学関数 | exp・log・sin・cos・tanh・pow |
+//! | libsodium 互換 | kura_crypto（Ed25519・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・SHA-256・HMAC・BLAKE2b） |

@@ -1,0 +1,24 @@
+# Tsumugi（P2P 分散 AI OS）を Kura の上で動かす構成（tools/kura.py --profile tsumugi run）
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []
+
+[[server]]
+name = "tsumugi"
+image = "tsumugi.elf"
+priority = 100
+budget_us = 9000
+period_us = 10000
+memory_mib = 128
+heap_mib = 96
+stack_mib = 8
+initrd = true
+restart = "always"
+caps = []

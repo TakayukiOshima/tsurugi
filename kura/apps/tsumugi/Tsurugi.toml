@@ -1,0 +1,17 @@
+# Tsumugi（P2P 分散 AI OS）を Kura のサーバとしてビルドする。ソースは apps/tsumugi/src をそのまま使い、
+# 標準ライブラリの下のランタイム（C ランタイム・libc・libm・libsodium の代わり）は kura_rt が用意する
+[package]
+name = "tsumugi"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+src = "../../../apps/tsumugi/src"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+
+[dependencies]
+kura_rt = { path = "../../rt" }
+p2p-core = { path = "../../../packages/p2p-core" }
