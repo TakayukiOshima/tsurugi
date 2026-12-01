@@ -52,7 +52,7 @@ fn fuzz_decoders() {
     let dl = msg.DeviceList.signed(&idk, 1, Vec.from_slice(&[msg.Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
     let binding = msg.CertBinding.make(&dev, crypto.random_key(), dl)
     let hello = msg.Hello { binding: binding, version: 1, features: Vec.from_slice(&[1u64, 3u64]), passphrase: None, observed: Some(String.from("192.0.2.2:5")),
-        listen_port: 4433, addrs: Vec.new() }.encode()
+        listen_port: 4433, addrs: Vec.new(), id_proof: None, bundle: None }.encode()
     let gid = crypto.random_bytes(16)
     let gop = fumi.session.group.GroupOp.make(&dev, gid.as_slice(), 1, b"", fumi.session.group.Op.Create { name: String.from("g") }).encode()
     let bundle = inv.bundle.encode_with_addrs(&[String.from("192.0.2.1:1")], "x")

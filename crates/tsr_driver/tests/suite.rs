@@ -106,7 +106,10 @@ fn differential() {
     let mut failures = vec![];
     for f in files("run") {
         let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
-        for mode in ["--backend=fast", "--backend=llvm", "--interp"] {
+        // `// backends: native` の試験は、インタプリタが扱わない C の関数を呼ぶので機械語の2つだけで照合する
+        let native_only = std::fs::read_to_string(&f).map(|s| s.lines().take(3).any(|l| l.trim() == "// backends: native")).unwrap_or(false);
+        let modes: &[&str] = if native_only { &["--backend=fast", "--backend=llvm"] } else { &["--backend=fast", "--backend=llvm", "--interp"] };
+        for mode in modes.iter().copied() {
             let out = tsr().current_dir(f.parent().unwrap()).arg("run").arg(mode).arg(f.file_name().unwrap()).output().unwrap();
             let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
             if got != want {

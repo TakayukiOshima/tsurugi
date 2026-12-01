@@ -1,0 +1,141 @@
+//! 送信側で作る縮小画像（基本設計書 10.4：最大 64KB の JPEG。受信側では画像形式を解析しない）。
+//! PNG は libpng の簡易 API、JPEG は TurboJPEG で復号し、最近傍法で縮めて JPEG に符号化する。
+
+extern "C" {
+    fn png_image_begin_read_from_memory(image: *mut u8, mem: *const u8, size: usize) -> i32
+    fn png_image_finish_read(image: *mut u8, background: *const u8, buffer: *mut u8, row_stride: i32, colormap: *mut u8) -> i32
+    fn png_image_free(image: *mut u8)
+    fn tjInitDecompress() -> *mut u8
+    fn tjInitCompress() -> *mut u8
+    fn tjDestroy(h: *mut u8) -> i32
+    fn tjDecompressHeader3(h: *mut u8, buf: *const u8, size: u64, w: *mut i32, hgt: *mut i32, subsamp: *mut i32, cs: *mut i32) -> i32
+    fn tjDecompress2(h: *mut u8, buf: *const u8, size: u64, dst: *mut u8, w: i32, pitch: i32, hgt: i32, pf: i32, flags: i32) -> i32
+    fn tjCompress2(h: *mut u8, src: *const u8, w: i32, pitch: i32, hgt: i32, pf: i32, out: *mut *mut u8, out_size: *mut u64, subsamp: i32, quality: i32, flags: i32) -> i32
+    fn tjFree(p: *mut u8)
+}
+
+pub const MAX_THUMB: usize = 65536
+const MAX_SOURCE: usize = 52428800
+const MAX_PIXELS: u64 = 40000000
+
+/// RGB（1画素 3 バイト）の画像
+pub struct Rgb {
+    pub w: usize
+    pub h: usize
+    pub px: Vec[u8]
+}
+
+fn rd32(b: &[]u8, off: usize) -> u32 { (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24) }
+fn wr32(b: &mut []u8, off: usize, v: u32) { b[off] = v as u8; b[off + 1] = (v >> 8) as u8; b[off + 2] = (v >> 16) as u8; b[off + 3] = (v >> 24) as u8 }
+
+pub fn decode_png(data: &[]u8) -> Option[Rgb] {
+    // png_image（104 バイト）：version@8、width@12、height@16、format@20
+    let mut img = [0u8; 104]
+    wr32(&mut img, 8, 1)
+    // SAFETY: img は png_image と同じ大きさ・配置。data は len バイト。失敗時も png_image_free で解放する
+    unsafe {
+        if png_image_begin_read_from_memory(&mut img as *mut u8, data.as_ptr(), data.len()) == 0 { return None }
+        let w = rd32(&img, 12) as usize
+        let h = rd32(&img, 16) as usize
+        if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_PIXELS { png_image_free(&mut img as *mut u8); return None }
+        wr32(&mut img, 20, 2)
+        let mut px = Vec.repeat_value(0u8, w * h * 3)
+        let ok = png_image_finish_read(&mut img as *mut u8, std.ptr.null[u8](), px.as_mut_ptr(), (w * 3) as i32, std.ptr.null_mut[u8]())
+        png_image_free(&mut img as *mut u8)
+        if ok == 0 { return None }
+        Some(Rgb { w: w, h: h, px: px })
+    }
+}
+
+pub fn decode_jpeg(data: &[]u8) -> Option[Rgb] {
+    // SAFETY: ハンドルはこの関数の中で作って必ず破棄する。出力領域は w*h*3 バイト
+    unsafe {
+        let t = tjInitDecompress()
+        if t.is_null() { return None }
+        let mut w = 0i32
+        let mut h = 0i32
+        let mut ss = 0i32
+        let mut cs = 0i32
+        if tjDecompressHeader3(t, data.as_ptr(), data.len() as u64, &mut w as *mut i32, &mut h as *mut i32, &mut ss as *mut i32, &mut cs as *mut i32) != 0 || w <= 0 || h <= 0 ||
+            (w as u64) * (h as u64) > MAX_PIXELS {
+            let _ = tjDestroy(t)
+            return None
+        }
+        let mut px = Vec.repeat_value(0u8, (w as usize) * (h as usize) * 3)
+        let r = tjDecompress2(t, data.as_ptr(), data.len() as u64, px.as_mut_ptr(), w, w * 3, h, 0, 0)
+        let _ = tjDestroy(t)
+        if r != 0 { return None }
+        Some(Rgb { w: w as usize, h: h as usize, px: px })
+    }
+}
+
+pub fn encode_jpeg(img: &Rgb, quality: i32) -> Option[Vec[u8]] {
+    // SAFETY: TurboJPEG が確保した出力は tjFree で解放する
+    unsafe {
+        let t = tjInitCompress()
+        if t.is_null() { return None }
+        let mut out = std.ptr.null_mut[u8]()
+        let mut size = 0u64
+        let r = tjCompress2(t, img.px.as_ptr(), img.w as i32, (img.w * 3) as i32, img.h as i32, 0, &mut out as *mut *mut u8, &mut size as *mut u64, 2, quality, 0)
+        let _ = tjDestroy(t)
+        if r != 0 || out.is_null() { return None }
+        let v = Vec.from_slice(std.intrinsics.slice_from_raw_parts(out as *const u8, size as usize))
+        tjFree(out)
+        Some(v)
+    }
+}
+
+/// 長辺が max 以下になるよう最近傍法で縮める
+pub fn shrink(img: &Rgb, max: usize) -> Rgb {
+    let long = if img.w > img.h { img.w } else { img.h }
+    if long <= max { return Rgb { w: img.w, h: img.h, px: img.px.clone() } }
+    let w = if img.w * max / long < 1 { 1 } else { img.w * max / long }
+    let h = if img.h * max / long < 1 { 1 } else { img.h * max / long }
+    let mut px = Vec.with_capacity(w * h * 3)
+    let mut y = 0usize
+    while y < h {
+        let sy = y * img.h / h
+        let mut x = 0usize
+        while x < w {
+            let sx = x * img.w / w
+            let o = (sy * img.w + sx) * 3
+            px.push(img.px[o])
+            px.push(img.px[o + 1])
+            px.push(img.px[o + 2])
+            x += 1
+        }
+        y += 1
+    }
+    Rgb { w: w, h: h, px: px }
+}
+
+/// 画像ファイルの縮小画像（64KB 以内の JPEG）。画像でない・解析できなければ None
+pub fn thumbnail(data: &[]u8) -> Option[Vec[u8]] {
+    if data.len() > MAX_SOURCE || data.len() < 8 { return None }
+    let png = data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8
+    let jpg = data[0] == 255u8 && data[1] == 216u8
+    let img = if png { decode_png(data)? } else if jpg { decode_jpeg(data)? } else { return None }
+    let mut max = 320usize
+    let mut q = 80i32
+    loop {
+        let small = shrink(&img, max)
+        let out = encode_jpeg(&small, q)?
+        if out.len() <= MAX_THUMB { return Some(out) }
+        if q > 40 { q -= 20 } else if max > 64 { max = max / 2 } else { return None }
+    }
+}
+
+@test
+fn thumbnails_png_and_jpeg() {
+    // 100x60 の RGB を JPEG に符号化して縮小画像を作る
+    let mut px = Vec.new()
+    let mut i = 0usize
+    while i < 100 * 60 { px.push((i % 256) as u8); px.push(((i / 100) * 4) as u8); px.push(128u8); i += 1 }
+    let big = shrink(&Rgb { w: 100, h: 60, px: px.clone() }, 1000)
+    let jpg = encode_jpeg(&big, 90).unwrap()
+    let t = thumbnail(jpg.as_slice()).unwrap()
+    assert(t.len() <= MAX_THUMB && t[0] == 255u8 && t[1] == 216u8)
+    let back = decode_jpeg(t.as_slice()).unwrap()
+    assert(back.w == 100 && back.h == 60)
+    assert(thumbnail(b"not an image at all").is_none())
+}

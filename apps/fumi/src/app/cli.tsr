@@ -37,7 +37,13 @@ pub const HELP: &str = "commands:
   /status                     接続状態・DHT・中継量
   /set <key> <value> | /get <key>
   /peer <ip:port>             DHT の初期接続先を追加
+  /portmap                    ルーターのポート開放を今すぐ試す（UPnP-IGD → PCP → NAT-PMP）
+  /netchange                  ネットワークが変わったときの再接続を今すぐ行う（診断用）
+  /nearby on|off | /nearby | /nearby add <名前> | /nearby accept <名前>   同じ LAN の近くの端末から追加
   /phrase                     復旧フレーズを表示
+  /newid confirm              ID を作り直す（旧 ID は失効、連絡先へ通知）
+  /backup export <path> <pass> | /backup import <path> <pass>   履歴の暗号化バックアップ
+  /backup contacts            連絡先一覧のバックアップを連絡先に預け直す
   /quit"
 
 fn word(s: &str, n: usize) -> String {
@@ -221,8 +227,8 @@ impl Node {
         } else if c == "/status" {
             let direct = self.direct.len()
             let relayed = self.routes.len()
-            self.say(format("[status] online port={} direct={} relayed={} relaying={} dht_nodes={} relay_this_month={} bytes",
-                self.net.port, direct, relayed, self.relays.len(), self.dht.node_count(), self.relay_month_bytes()))
+            self.say(format("[status] online port={} direct={} relayed={} relaying={} dht_nodes={} reachable={} probes={}/{} relay_this_month={} bytes",
+                self.net.port, direct, relayed, self.relays.len(), self.dht.node_count(), self.dht.reachable, self.dht.probe_ok, self.dht.probe_fail, self.relay_month_bytes()))
             for x in self.relay_report() { self.say(format("[relay] {}", x)) }
         } else if c == "/set" {
             let k = word(l, 1)
@@ -239,6 +245,29 @@ impl Node {
             cur.push_str(a.as_str())
             let _ = self.store.set_setting("dht.bootstrap", cur.as_str())
             self.dht_add_seed(a.as_str())
+        } else if c == "/netchange" {
+            // 診断用：ネットワークの変化を受けたときと同じ再接続を行う
+            self.on_network_change()
+        } else if c == "/portmap" {
+            self.portmap_run()
+            match &self.portmap.external { Some(a) => { let m = format("[nat] {} ({})", a, self.portmap.method); self.say(m) }, None => self.say(String.from("[nat] ポートを開放できませんでした (no mapping)")) }
+        } else if c == "/nearby" {
+            let sub = word(l, 1)
+            let s2 = sub.as_str()
+            if s2 == "on" || s2 == "off" { self.nearby_set(s2 == "on"); self.say(format("[nearby] {}", s2)) }
+            else if s2 == "add" { let r = self.nearby_add(rest(l, 2).as_str()); match r { Ok(()) => self.say(String.from("[nearby] 申し出を送りました (request sent)")), Err(e) => self.say(format("[error] {}", e)) } }
+            else if s2 == "accept" { let r = self.nearby_accept(rest(l, 2).as_str()); self.report(r) }
+            else { for x in self.nearby_list() { self.say(x) } }
+        } else if c == "/newid" {
+            if word(l, 1).as_str() != "confirm" { self.say(String.from("[info] ID を作り直すと旧 ID は失効し、連絡先は安全番号の再確認が必要になります。実行するには /newid confirm")); return }
+            match self.recreate_identity() { Ok(id) => self.say(format("[me] 新しい ID: {}", id)), Err(e) => self.say(format("[error] {}", e)) }
+        } else if c == "/backup" {
+            let sub = word(l, 1)
+            if sub.as_str() == "contacts" { self.deposit_contact_backup(); self.say(String.from("[backup] 連絡先一覧を預けました (deposited)")); return }
+            let path = word(l, 2)
+            let pass = rest(l, 3)
+            let r = if sub.as_str() == "export" { self.export_backup(path.as_str(), pass.as_str()) } else if sub.as_str() == "import" { self.import_backup(path.as_str(), pass.as_str()) } else { Err(String.from("usage: /backup export|import <path> <passphrase>")) }
+            match r { Ok(n) => self.say(format("[backup] {} ok ({} messages)", sub, n)), Err(e) => self.say(format("[error] {}", e)) }
         } else if c == "/phrase" {
             let lang = if self.store.setting("lang").as_str() == "en" { fumi.session.bip39.Lang.En } else { fumi.session.bip39.Lang.Ja }
             let w = self.me.recovery_phrase(lang)

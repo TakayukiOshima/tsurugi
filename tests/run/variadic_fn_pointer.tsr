@@ -1,0 +1,22 @@
+// backends: native
+// 可変長引数の C 関数に関数項目を渡すと、関数ポインタとして渡る（C の関数から関数ポインタへの変換）
+extern "C" {
+    fn snprintf(buf: *mut u8, n: usize, fmt: *const u8, ...) -> i32
+}
+
+extern "C" fn callback(x: i32) -> i32 { x + 1 }
+
+fn text(buf: &[64]u8, n: i32) -> String { String.from_utf8_lossy(&buf[0..n as usize]) }
+
+fn main() {
+    let mut a = [0u8; 64]
+    let mut b = [0u8; 64]
+    let p: extern "C" fn(i32) -> i32 = callback
+    // SAFETY: 書式は NUL 終端、buf は 64 バイト
+    let (na, nb) = unsafe {
+        (snprintf(&mut a as *mut u8, 64, b"%p\0".as_ptr(), callback), snprintf(&mut b as *mut u8, 64, b"%p\0".as_ptr(), p))
+    }
+    let sa = text(&a, na)
+    println("{}", sa == text(&b, nb) && sa.as_str() != "(nil)" && sa.starts_with("0x"))
+    println("{}", p(41))
+}

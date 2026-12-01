@@ -21,6 +21,9 @@ const T_PING: u64 = 1
 const T_FIND_NODE: u64 = 2
 const T_STORE: u64 = 3
 const T_FIND_VALUE: u64 = 4
+/// 到達性の確認：「自分のアドレスへ折り返し接続して」（詳細設計書 6.1）
+const T_PROBE: u64 = 5
+const PROBE_TIMEOUT_MS: u64 = 8000
 
 pub const KIND_NODE: u8 = 0
 pub const KIND_VALUE: u8 = 1
@@ -85,6 +88,12 @@ pub struct Dht {
     /// 外部から到達できない端末は記録を保管せず検索だけを行う（6.1）
     pub reachable: bool
     pub results: Vec[LookupResult]
+    /// 自分が送った確認（ストリーム → 送った時刻）
+    probes: HashMap[u64, u64]
+    /// 相手の依頼で送った折り返しの PING（PING のストリーム → (依頼のストリーム, 時刻)）
+    probe_pings: HashMap[u64, (u64, u64)]
+    pub probe_ok: u32
+    pub probe_fail: u32
 }
 
 fn xor(a: &Key, b: &Key) -> Key {
@@ -110,7 +119,7 @@ fn bucket_index(a: &Key, b: &Key) -> usize {
 fn now_s() -> u64 { std.time.unix_secs() }
 
 fn ip_of(addr: &str) -> String {
-    match addr.find(":") { Some(i) => String.from(addr.slice(0, i)), None => String.from(addr) }
+    match fumi.net.peer.split_addr(addr) { Some((ip, _)) => ip, None => String.from(addr) }
 }
 
 impl Dht {
@@ -119,7 +128,7 @@ impl Dht {
         let mut i = 0
         while i < 256 { b.push(Vec.new()); i += 1 }
         Dht { node_id: crypto.random_key(), self_addr: String.new(), buckets: b, records: HashMap.new(), record_count: 0, rate: HashMap.new(),
-            secret: crypto.random_key(), conns: HashMap.new(), inflight: HashMap.new(), lookups: HashMap.new(), next_lookup: 1, reachable: true, results: Vec.new() }
+            secret: crypto.random_key(), conns: HashMap.new(), inflight: HashMap.new(), lookups: HashMap.new(), next_lookup: 1, reachable: true, results: Vec.new(), probes: HashMap.new(), probe_pings: HashMap.new(), probe_ok: 0, probe_fail: 0 }
     }
 
     pub fn node_count(&self) -> usize {
@@ -210,8 +219,22 @@ impl Dht {
         let port = c.uint(2).unwrap_or(0)
         let target = c.key32(3).unwrap_or([0u8; 32])
         // 送信元アドレスは接続の相手（IP）と、相手の待ち受けポート
-        let sender_addr = if port > 0 && port < 65536 { format("{}:{}", ip_of(remote), port) } else { String.new() }
+        let sender_addr = if port > 0 && port < 65536 { fumi.net.peer.join_addr(ip_of(remote).as_str(), port as u16) } else { String.new() }
         if !sender_addr.is_empty() { self.add_node(&sender, sender_addr.as_str()) }
+        if ty == T_PROBE {
+            // 折り返しの接続先は依頼元の IP に限る（第三者への反射に使われないようにする）
+            if sender_addr.is_empty() { return }
+            let ping = self.request(T_PING, self.my_port(), &[0u8; 32], b"", 0, b"")
+            let started = net.now()
+            match self.fresh_conn(net, sender_addr.as_str()) {
+                Some(conn) => match net.dht_request(conn, ping) {
+                    Some(ps) => { let _ = self.probe_pings.insert(ps, (stream, started)) }
+                    None => self.reply_probe(net, stream, false),
+                },
+                None => self.reply_probe(net, stream, false),
+            }
+            return
+        }
         let mut r = MapB.new()
         r.u(0, ty)
         r.b(1, &self.node_id)
@@ -367,7 +390,47 @@ impl Dht {
         self.results.push(LookupResult { tag: l.tag, target: l.target, kind: l.kind, values: values, responded: responded })
     }
 
+    fn reply_probe(&mut self, net: &mut Net, stream: u64, ok: bool) {
+        let mut r = MapB.new()
+        r.u(0, T_PROBE)
+        r.b(1, &self.node_id)
+        r.flag(5, ok)
+        net.dht_reply(stream, r.encode())
+    }
+
+    /// 既存の接続を使わず新しく接続する（折り返しの確認は新しい接続でないと意味がない）
+    fn fresh_conn(&mut self, net: &mut Net, addr: &str) -> Option[u64] { net.connect(addr, true) }
+
+    /// 既知ノード（最大 3 台）に到達性の確認を依頼する
+    pub fn probe_reachability(&mut self, net: &mut Net, addrs: &[]String) {
+        let mut n = 0usize
+        let port = self.my_port()
+        for a in addrs.iter() {
+            if n >= 3 || a.as_str() == self.self_addr.as_str() { continue }
+            let req = self.request(T_PROBE, port, &[0u8; 32], b"", 0, b"")
+            match self.conn_for(net, a.as_str()) {
+                Some(conn) => match net.dht_request(conn, req) { Some(st) => { let _ = self.probes.insert(st, net.now()); n += 1 }, None => {} },
+                None => {}
+            }
+        }
+    }
+
+    fn probe_result(&mut self, ok: bool) {
+        if ok { self.probe_ok += 1 } else { self.probe_fail += 1 }
+        // 1台でも折り返しに成功すれば到達できる。すべて失敗したら記録を保管しない
+        if self.probe_ok > 0 { self.reachable = true } else if self.probes.is_empty() && self.probe_fail > 0 { self.reachable = false }
+    }
+
     pub fn handle_response(&mut self, net: &mut Net, stream: u64, data: &[]u8) {
+        match self.probe_pings.remove(&stream) {
+            Some((req, _)) => { self.reply_probe(net, req, true); return }
+            None => {}
+        }
+        if self.probes.remove(&stream).is_some() {
+            let ok = match Cbor.decode(data) { Ok(c) => c.boolean(5).unwrap_or(false), Err(_) => false }
+            self.probe_result(ok)
+            return
+        }
         let inf = match self.inflight.remove(&stream) { Some(i) => i, None => return }
         let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => { self.mark(inf.lookup, inf.addr.as_str(), 3); self.advance(net, inf.lookup); return } }
         let sender = match c.key32(1) { Some(s) => s, None => return }
@@ -406,6 +469,12 @@ impl Dht {
     /// 定期処理：応答のない要求・時間切れの検索
     pub fn tick(&mut self, net: &mut Net) {
         let t = net.now()
+        let mut late_pings = Vec.new()
+        for e in self.probe_pings.entries().iter() { if t - (e.1).1 > REQUEST_TIMEOUT_MS { late_pings.push(*e.0) } }
+        for p in late_pings.iter() { match self.probe_pings.remove(p) { Some((req, _)) => self.reply_probe(net, req, false), None => {} } }
+        let mut late_probes = Vec.new()
+        for e in self.probes.entries().iter() { if t - *e.1 > PROBE_TIMEOUT_MS { late_probes.push(*e.0) } }
+        for p in late_probes.iter() { let _ = self.probes.remove(p); self.probe_result(false) }
         let mut timed = Vec.new()
         for e in self.inflight.entries().iter() { if t - e.1.sent_ms > REQUEST_TIMEOUT_MS { timed.push(*e.0) } }
         for s in timed.iter() {
@@ -437,6 +506,24 @@ impl Dht {
     }
 
     pub fn active_lookups(&self) -> usize { self.lookups.len() }
+
+    /// 自分が保管する記録を、キーに近いノードへ複製する（ノードの入れ替わりに備える、6.3。1時間ごと）
+    pub fn replicate(&mut self, net: &mut Net) -> usize {
+        let t = now_s()
+        let mut items = Vec.new()
+        for e in self.records.entries().iter() {
+            for v in e.1.iter() { if v.1 > t { items.push(((*e.0).clone(), v.0.clone(), v.1 - t)) } }
+        }
+        let mut n = 0usize
+        for it in items.iter() {
+            if n >= 500 { break }
+            match fumi.base.crypto.key_from(it.0.as_slice()) {
+                Some(k) => { let _ = self.start(net, k, KIND_STORE, 0, it.1.clone(), it.2, &[]); n += 1 }
+                None => {}
+            }
+        }
+        n
+    }
 }
 
 fn cmp_first(a: &(Key, NodeEntry), b: &(Key, NodeEntry)) -> std.cmp.Ordering { a.0.cmp(&b.0) }

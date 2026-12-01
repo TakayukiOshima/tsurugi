@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Fumi
+Comment=Pure P2P end-to-end encrypted messenger
+# 監視プロセスがコアを起動する。画面は `fumi ui --open` でブラウザに開く
+Exec=fumi ui --open
+Categories=Network;InstantMessaging;
+Terminal=false

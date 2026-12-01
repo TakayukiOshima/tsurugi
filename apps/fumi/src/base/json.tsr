@@ -1,0 +1,332 @@
+//! JSON（RFC 8259）の符号化と復号。画面・監視プロセスとの JSON-RPC 2.0（詳細設計書 13章）で使う。
+//! 数は整数だけを扱う（API に小数はない）。小数・指数を含む数は拒否する。
+//! 接続元は同じ利用者のプロセスに限るが、入力は外部入力として厳格に扱う（深さ・長さの上限）。
+
+@derive(Debug, Clone, Eq)
+pub enum Json {
+    Null
+    Bool(bool)
+    Int(i64)
+    Str(String)
+    Arr(Vec[Json])
+    /// キーの順序は保つ（出力を読みやすくするため）
+    Obj(Vec[(String, Json)])
+}
+
+pub const MAX_DEPTH: usize = 32
+
+pub fn obj() -> Json { Json.Obj(Vec.new()) }
+pub fn arr() -> Json { Json.Arr(Vec.new()) }
+pub fn s(v: &str) -> Json { Json.Str(String.from(v)) }
+pub fn int(v: i64) -> Json { Json.Int(v) }
+/// バイナリ値（鍵・ID）は Base64url 文字列で表す（13章）
+pub fn b64(v: &[]u8) -> Json { Json.Str(fumi.base.enc.base64url(v)) }
+
+impl Json {
+    /// オブジェクトにキーを加える（同じキーがあれば置き換える）
+    pub fn with(mut self, k: &str, v: Json) -> Json {
+        self.set(k, v)
+        self
+    }
+    pub fn set(&mut self, k: &str, v: Json) {
+        match self {
+            Json.Obj(items) => {
+                for it in items.iter_mut() { if it.0.as_str() == k { it.1 = v; return } }
+                items.push((String.from(k), v))
+            }
+            _ => {}
+        }
+    }
+    pub fn with_item(mut self, v: Json) -> Json {
+        self.push(v)
+        self
+    }
+    pub fn push(&mut self, v: Json) {
+        match self { Json.Arr(items) => items.push(v), _ => {} }
+    }
+    pub fn get(&self, k: &str) -> Option[&Json] {
+        match self {
+            Json.Obj(items) => {
+                for it in items.iter() { if it.0.as_str() == k { return Some(&it.1) } }
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option[&str] { match self { Json.Str(v) => Some(v.as_str()), _ => None } }
+    pub fn as_int(&self) -> Option[i64] { match self { Json.Int(v) => Some(*v), _ => None } }
+    pub fn as_bool(&self) -> Option[bool] { match self { Json.Bool(v) => Some(*v), _ => None } }
+    pub fn as_arr(&self) -> Option[&Vec[Json]] { match self { Json.Arr(v) => Some(v), _ => None } }
+    pub fn is_null(&self) -> bool { match self { Json.Null => true, _ => false } }
+    /// キーの文字列値（なければ None）
+    pub fn str_of(&self, k: &str) -> Option[String] {
+        match self.get(k) { Some(v) => match v.as_str() { Some(x) => Some(String.from(x)), None => None }, None => None }
+    }
+    pub fn int_of(&self, k: &str) -> Option[i64] {
+        match self.get(k) { Some(v) => v.as_int(), None => None }
+    }
+    pub fn bool_of(&self, k: &str) -> Option[bool] {
+        match self.get(k) { Some(v) => v.as_bool(), None => None }
+    }
+    /// Base64url のキー値を復号する
+    pub fn bytes_of(&self, k: &str) -> Option[Vec[u8]] {
+        match self.get(k) { Some(v) => match v.as_str() { Some(x) => fumi.base.enc.unbase64url(x), None => None }, None => None }
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = Vec.new()
+        self.encode_into(&mut out)
+        String.from_utf8_lossy(out.as_slice())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec[u8]) {
+        match self {
+            Json.Null => out.extend_from_slice(b"null"),
+            Json.Bool(v) => out.extend_from_slice(if *v { b"true".as_slice() } else { b"false".as_slice() }),
+            Json.Int(v) => out.extend_from_slice(format("{}", v).as_bytes()),
+            Json.Str(v) => encode_str(v.as_str(), out),
+            Json.Arr(items) => {
+                out.push(91u8)
+                let mut first = true
+                for it in items.iter() {
+                    if !first { out.push(44u8) }
+                    first = false
+                    it.encode_into(out)
+                }
+                out.push(93u8)
+            }
+            Json.Obj(items) => {
+                out.push(123u8)
+                let mut first = true
+                for it in items.iter() {
+                    if !first { out.push(44u8) }
+                    first = false
+                    encode_str(it.0.as_str(), out)
+                    out.push(58u8)
+                    it.1.encode_into(out)
+                }
+                out.push(125u8)
+            }
+        }
+    }
+}
+
+const HEXD: &str = "0123456789abcdef"
+
+fn encode_str(v: &str, out: &mut Vec[u8]) {
+    out.push(34u8)
+    for b in v.as_bytes().iter() {
+        let c = *b
+        if c == 34u8 { out.extend_from_slice(b"\\\"") }
+        else if c == 92u8 { out.extend_from_slice(b"\\\\") }
+        else if c == 10u8 { out.extend_from_slice(b"\\n") }
+        else if c == 13u8 { out.extend_from_slice(b"\\r") }
+        else if c == 9u8 { out.extend_from_slice(b"\\t") }
+        else if c < 32u8 || c == 127u8 {
+            out.extend_from_slice(b"\\u00")
+            out.push(HEXD.as_bytes()[(c >> 4) as usize])
+            out.push(HEXD.as_bytes()[(c & 15u8) as usize])
+        } else { out.push(c) }
+    }
+    out.push(34u8)
+}
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum JsonError {
+    Syntax(usize)
+    TooDeep
+    Number(usize)
+    BadUtf8
+}
+
+struct Parser['a] {
+    b: &'a []u8
+    i: usize
+}
+
+pub fn parse(text: &str) -> Result[Json, JsonError] { parse_bytes(text.as_bytes()) }
+
+pub fn parse_bytes(b: &[]u8) -> Result[Json, JsonError] {
+    let mut p = Parser { b: b, i: 0 }
+    let v = p.value(0)?
+    p.ws()
+    if p.i != p.b.len() { return Err(JsonError.Syntax(p.i)) }
+    Ok(v)
+}
+
+impl['a] Parser['a] {
+    fn ws(&mut self) {
+        while self.i < self.b.len() {
+            let c = self.b[self.i]
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { self.i += 1 } else { break }
+        }
+    }
+    fn peek(&self) -> u8 { if self.i < self.b.len() { self.b[self.i] } else { 0u8 } }
+    fn lit(&mut self, w: &[]u8) -> bool {
+        if self.i + w.len() > self.b.len() { return false }
+        if &self.b[self.i..self.i + w.len()] != w { return false }
+        self.i += w.len()
+        true
+    }
+    fn value(&mut self, depth: usize) -> Result[Json, JsonError] {
+        if depth > MAX_DEPTH { return Err(JsonError.TooDeep) }
+        self.ws()
+        let c = self.peek()
+        if c == 123u8 {
+            self.i += 1
+            let mut items = Vec.new()
+            self.ws()
+            if self.peek() == 125u8 { self.i += 1; return Ok(Json.Obj(items)) }
+            loop {
+                self.ws()
+                if self.peek() != 34u8 { return Err(JsonError.Syntax(self.i)) }
+                let k = self.string()?
+                self.ws()
+                if self.peek() != 58u8 { return Err(JsonError.Syntax(self.i)) }
+                self.i += 1
+                let v = self.value(depth + 1)?
+                items.push((k, v))
+                self.ws()
+                let d = self.peek()
+                if d == 44u8 { self.i += 1; continue }
+                if d == 125u8 { self.i += 1; break }
+                return Err(JsonError.Syntax(self.i))
+            }
+            Ok(Json.Obj(items))
+        } else if c == 91u8 {
+            self.i += 1
+            let mut items = Vec.new()
+            self.ws()
+            if self.peek() == 93u8 { self.i += 1; return Ok(Json.Arr(items)) }
+            loop {
+                let v = self.value(depth + 1)?
+                items.push(v)
+                self.ws()
+                let d = self.peek()
+                if d == 44u8 { self.i += 1; continue }
+                if d == 93u8 { self.i += 1; break }
+                return Err(JsonError.Syntax(self.i))
+            }
+            Ok(Json.Arr(items))
+        } else if c == 34u8 {
+            Ok(Json.Str(self.string()?))
+        } else if c == 116u8 {
+            if self.lit(b"true") { Ok(Json.Bool(true)) } else { Err(JsonError.Syntax(self.i)) }
+        } else if c == 102u8 {
+            if self.lit(b"false") { Ok(Json.Bool(false)) } else { Err(JsonError.Syntax(self.i)) }
+        } else if c == 110u8 {
+            if self.lit(b"null") { Ok(Json.Null) } else { Err(JsonError.Syntax(self.i)) }
+        } else if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+            self.number()
+        } else {
+            Err(JsonError.Syntax(self.i))
+        }
+    }
+    fn number(&mut self) -> Result[Json, JsonError] {
+        let start = self.i
+        let neg = self.peek() == 45u8
+        if neg { self.i += 1 }
+        let first = self.i
+        let mut v: i64 = 0
+        while self.i < self.b.len() && self.b[self.i] >= 48u8 && self.b[self.i] <= 57u8 {
+            let d = (self.b[self.i] - 48u8) as i64
+            match v.checked_mul(10) { Some(x) => v = x, None => return Err(JsonError.Number(start)) }
+            match if neg { v.checked_sub(d) } else { v.checked_add(d) } { Some(x) => v = x, None => return Err(JsonError.Number(start)) }
+            self.i += 1
+        }
+        let digits = self.i - first
+        if digits == 0 { return Err(JsonError.Syntax(start)) }
+        // 先頭の 0 の後に数字を続けない（RFC 8259）
+        if digits > 1 && self.b[first] == 48u8 { return Err(JsonError.Syntax(start)) }
+        let c = self.peek()
+        if c == 46u8 || c == 101u8 || c == 69u8 { return Err(JsonError.Number(start)) }
+        Ok(Json.Int(v))
+    }
+    fn hex4(&mut self) -> Result[u32, JsonError] {
+        if self.i + 4 > self.b.len() { return Err(JsonError.Syntax(self.i)) }
+        let mut v = 0u32
+        let mut k = 0usize
+        while k < 4 {
+            let c = self.b[self.i + k]
+            let d = if c >= 48u8 && c <= 57u8 { (c - 48u8) as u32 }
+                else if c >= 97u8 && c <= 102u8 { (c - 87u8) as u32 }
+                else if c >= 65u8 && c <= 70u8 { (c - 55u8) as u32 }
+                else { return Err(JsonError.Syntax(self.i + k)) }
+            v = v * 16u32 + d
+            k += 1
+        }
+        self.i += 4
+        Ok(v)
+    }
+    fn string(&mut self) -> Result[String, JsonError] {
+        self.i += 1
+        let mut out = Vec.new()
+        loop {
+            if self.i >= self.b.len() { return Err(JsonError.Syntax(self.i)) }
+            let c = self.b[self.i]
+            if c == 34u8 { self.i += 1; break }
+            if c < 32u8 { return Err(JsonError.Syntax(self.i)) }
+            if c != 92u8 { out.push(c); self.i += 1; continue }
+            self.i += 1
+            let e = self.peek()
+            self.i += 1
+            if e == 34u8 { out.push(34u8) }
+            else if e == 92u8 { out.push(92u8) }
+            else if e == 47u8 { out.push(47u8) }
+            else if e == 98u8 { out.push(8u8) }
+            else if e == 102u8 { out.push(12u8) }
+            else if e == 110u8 { out.push(10u8) }
+            else if e == 114u8 { out.push(13u8) }
+            else if e == 116u8 { out.push(9u8) }
+            else if e == 117u8 {
+                let mut cp = self.hex4()?
+                if cp >= 55296u32 && cp <= 56319u32 {
+                    // サロゲートの組
+                    if !self.lit(b"\\u") { return Err(JsonError.Syntax(self.i)) }
+                    let lo = self.hex4()?
+                    if lo < 56320u32 || lo > 57343u32 { return Err(JsonError.Syntax(self.i)) }
+                    cp = 65536u32 + ((cp - 55296u32) << 10) + (lo - 56320u32)
+                } else if cp >= 56320u32 && cp <= 57343u32 { return Err(JsonError.Syntax(self.i)) }
+                push_utf8(&mut out, cp)
+            } else { return Err(JsonError.Syntax(self.i)) }
+        }
+        match String.from_utf8(out) { Ok(v) => Ok(v), Err(_) => Err(JsonError.BadUtf8) }
+    }
+}
+
+fn push_utf8(out: &mut Vec[u8], cp: u32) {
+    if cp < 128u32 { out.push(cp as u8) }
+    else if cp < 2048u32 { out.push((192u32 | (cp >> 6)) as u8); out.push((128u32 | (cp & 63u32)) as u8) }
+    else if cp < 65536u32 {
+        out.push((224u32 | (cp >> 12)) as u8); out.push((128u32 | ((cp >> 6) & 63u32)) as u8); out.push((128u32 | (cp & 63u32)) as u8)
+    } else {
+        out.push((240u32 | (cp >> 18)) as u8); out.push((128u32 | ((cp >> 12) & 63u32)) as u8)
+        out.push((128u32 | ((cp >> 6) & 63u32)) as u8); out.push((128u32 | (cp & 63u32)) as u8)
+    }
+}
+
+@test
+fn json_roundtrip() {
+    let v = parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"params\":{\"text\":\"a\\n\\u3042\\ud83d\\ude00\",\"n\":-12,\"l\":[true,false,null]}}").unwrap()
+    assert(v.int_of("id") == Some(7))
+    let p = v.get("params").unwrap()
+    assert(p.str_of("text").unwrap().as_str() == "a\nあ😀")
+    assert(p.int_of("n") == Some(-12))
+    let e = v.encode()
+    assert(parse(e.as_str()).unwrap() == v)
+    assert(obj().with("k", s("\"x\u{1}")).encode().as_str() == "{\"k\":\"\\\"x\\u0001\"}")
+}
+
+@test
+fn json_rejects() {
+    assert(parse("1.5").is_err())
+    assert(parse("01").is_err())
+    assert(parse("[1,]").is_err())
+    assert(parse("{\"a\":1} x").is_err())
+    assert(parse("\"\\ud800\"").is_err())
+    assert(parse("99999999999999999999").is_err())
+    let mut deep = String.new()
+    let mut i = 0
+    while i < 40 { deep.push('['); i += 1 }
+    assert(parse(deep.as_str()).is_err())
+}

@@ -57,11 +57,18 @@ impl Node {
         self.dht.tick(&mut self.net)
         let results = std.mem.take(&mut self.dht.results)
         for r in results.iter() {
+            if r.tag == TAG_BOOT && !self.probed {
+                self.probed = true
+                let mut addrs = Vec.new()
+                for e in self.dht.all_nodes().iter() { addrs.push(e.addr.clone()) }
+                self.dht.probe_reachability(&mut self.net, addrs.as_slice())
+            }
             if r.tag == TAG_BOOT && !self.store.db.one("SELECT 1 FROM settings WHERE key = 'internal.rdv_published'", &[]).ok().unwrap_or(None).is_some() {
                 let _ = self.store.set_setting("internal.rdv_published", "1")
                 self.rendezvous_publish()
             }
             if r.tag == TAG_RDV { self.on_rendezvous_values(&r.target, r.values.as_slice()) }
+            if r.tag == 4 { self.on_restore_values(r.values.as_slice()) }
         }
     }
 

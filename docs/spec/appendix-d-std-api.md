@@ -207,6 +207,10 @@ pub trait Clone
 
 - `fn clone(&self) -> (A, B, C)`
 
+**`impl[A: Clone, B: Clone, C: Clone, D: Clone] Clone for (A, B, C, D)`**
+
+- `fn clone(&self) -> (A, B, C, D)`
+
 ## `std.marker`
 
 マーカートレイト
@@ -882,6 +886,7 @@ pub struct IterMut['a, T]
 - `pub fn ends_with(&self, p: &str) -> bool`
 - `pub fn find(&self, p: &str) -> Option[usize]`
 - `pub fn contains(&self, p: &str) -> bool`
+- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
@@ -1327,6 +1332,64 @@ pub fn abort() -> !
 pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
 ```
 main が Err を返したときの報告（終了コード 1）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ExitStatus
+```
+子プロセスの終わり方
+
+**`impl ExitStatus`**
+
+- `pub fn success(&self) -> bool`
+
+```tsurugi
+pub struct Child
+```
+起動した子プロセス
+
+**`impl Child`**
+
+- `pub fn id(&self) -> i64`
+- `pub fn try_wait(&mut self) -> Option[ExitStatus]` — 終わっていれば終わり方を返す（待たない）
+- `pub fn wait(&mut self) -> Option[ExitStatus]` — 終わるまで待つ
+- `pub fn kill(&mut self) -> bool` — 終了を求める（SIGTERM）
+
+```tsurugi
+pub struct Command
+```
+起動するプロセスの指定
+
+**`impl Command`**
+
+- `pub fn new(program: &str) -> Command`
+- `pub fn arg(mut self, a: &str) -> Command`
+- `pub fn spawn(&self) -> Result[Child, std.error.Error]`
+
+```tsurugi
+pub fn id() -> i64
+```
+現在のプロセスの ID
+
+```tsurugi
+pub struct Supervisor
+```
+子プロセスを監視し、異常終了したら再起動する（L-E-06）。 window_ms の間に max_restarts 回を超えて異常終了したら、再起動をやめて諦める
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum SupervisorEvent
+```
+Supervisor.poll の結果
+
+**`impl Supervisor`**
+
+- `pub fn new(command: Command, max_restarts: usize, window_ms: u64) -> Supervisor`
+- `pub fn start(&mut self) -> Result[(), std.error.Error]`
+- `pub fn pid(&self) -> Option[i64]`
+- `pub fn gave_up(&self) -> bool`
+- `pub fn poll(&mut self) -> SupervisorEvent` — 子プロセスの状態を確かめ、必要なら再起動する
+- `pub fn stop(&mut self)` — 子プロセスを止める
 
 ## `std.env`
 

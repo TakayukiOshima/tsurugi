@@ -117,7 +117,7 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 |---|---|
 | `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
 | `std.fs` | `read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
-| `std.process` | `exit(code)`、`abort()` |
+| `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計）、`SystemTime.now()`・`unix_secs()`・`unix_ms()`（実時間） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
 

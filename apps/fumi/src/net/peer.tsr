@@ -99,6 +99,13 @@ pub fn now_ms(start: &std.time.Instant) -> u64 { start.elapsed_ms() }
 
 /// "ip:port" を分ける
 pub fn split_addr(a: &str) -> Option[(String, u16)] {
+    // IPv6 は "[2001:db8::1]:4433"
+    if a.starts_with("[") {
+        let end = a.find("]:")?
+        let port = a.slice(end + 2, a.len()).parse[u16]().ok()?
+        if port == 0 { return None }
+        return Some((String.from(a.slice(1, end)), port))
+    }
     let mut ip = String.new()
     let mut port = 0u16
     let mut n = 0
@@ -147,6 +154,8 @@ impl Net {
     pub fn connect(&mut self, addr: &str, dht: bool) -> Option[u64] {
         let (ip, port) = split_addr(addr)?
         let cfg = if dht { self.cfg_dht_client } else { self.cfg_client }
+        // ループバック以外の IPv6 リンクローカルは使わない（インターフェースの指定が要るため）
+        if ip.starts_with("fe80") { return None }
         let id = self.quic.connect(cfg, ip.as_str(), port).ok()?
         let c = self.new_conn(id, true, dht, String.from(addr))
         let _ = self.conns.insert(id, c)
@@ -442,3 +451,16 @@ fn let_touch(n: &mut Net, conn: u64) -> bool {
 
 fn io_err(e: std.fs.IoError) -> String { format("{}", e) }
 
+
+/// アドレスとポートを "ip:port"（IPv6 は "[ip]:port"）にする
+pub fn join_addr(ip: &str, port: u16) -> String {
+    if ip.contains(":") { format("[{}]:{}", ip, port) } else { format("{}:{}", ip, port) }
+}
+
+@test
+fn addr_split_join() {
+    assert(split_addr("[2001:db8::1]:4433").unwrap().0.as_str() == "2001:db8::1")
+    assert(split_addr("192.0.2.1:80").unwrap().1 == 80)
+    assert(join_addr("2001:db8::1", 1).as_str() == "[2001:db8::1]:1")
+    assert(split_addr("[::1]").is_none())
+}

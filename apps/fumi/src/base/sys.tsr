@@ -11,6 +11,8 @@ extern "C" {
     fn getifaddrs(out: *mut *mut u8) -> i32
     fn freeifaddrs(p: *mut u8)
     fn getpid() -> i32
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32
 }
 
 pub const EPOLLIN: u32 = 1
@@ -137,4 +139,59 @@ pub fn local_ipv4_addrs() -> Vec[String] {
         freeifaddrs(head)
     }
     out
+}
+
+/// グローバルな IPv6 アドレス（F-N-02：直接到達できる場合は直接接続する）。リンクローカル・ループバックは除く
+pub fn global_ipv6_addrs() -> Vec[String] {
+    let mut out = Vec.new()
+    let mut head = std.ptr.null_mut[u8]()
+    // SAFETY: getifaddrs のリストを読み、freeifaddrs で解放する。sockaddr_in6 の sin6_addr は 8 バイト目から 16 バイト
+    unsafe {
+        if getifaddrs(&mut head as *mut *mut u8) != 0 { return out }
+        let mut p = head
+        while !p.is_null() {
+            let addr = std.intrinsics.ptr_read((p as *const u8).add(24) as *const *const u8)
+            if !addr.is_null() {
+                let fam = std.intrinsics.ptr_read(addr as *const u16)
+                if fam == 10u16 {
+                    let a = std.intrinsics.slice_from_raw_parts(addr.add(8), 16)
+                    let loopback = a[15] == 1u8 && a[0..15] == [0u8; 15][0..15]
+                    let link_local = a[0] == 254u8 && (a[1] & 192u8) == 128u8
+                    if !loopback && !link_local { out.push(fumi.base.quic.format_ipv6(a)) }
+                }
+            }
+            p = std.intrinsics.ptr_read(p as *const *mut u8)
+        }
+        freeifaddrs(head)
+    }
+    out
+}
+
+/// ネットワークの変化（アドレス・リンクの増減）を知らせる netlink ソケット（F-W-06）。
+/// Windows 版は NotifyIpInterfaceChange で同じ役割を果たす。作れなければ -1
+pub fn netlink_route() -> i32 {
+    // sockaddr_nl：nl_family(u16)=AF_NETLINK、nl_pad、nl_pid(u32)=0、nl_groups(u32)
+    // RTMGRP_LINK(1) | RTMGRP_IPV4_IFADDR(0x10) | RTMGRP_IPV6_IFADDR(0x100)
+    let mut sa = [0u8; 12]
+    sa[0] = 16u8
+    write_u32(&mut sa, 8, 273u32)
+    // SAFETY: AF_NETLINK(16)、SOCK_RAW(3)|SOCK_NONBLOCK|SOCK_CLOEXEC、NETLINK_ROUTE(0)。sa は sockaddr_nl と同じ 12 バイト
+    unsafe {
+        let fd = socket(16, 3 | 2048 | 524288, 0)
+        if fd < 0 { return -1 }
+        if bind(fd, &sa as *const u8, 12) != 0 { let _ = close(fd); return -1 }
+        fd
+    }
+}
+
+/// fd から読めるだけ読み捨てる（変化があったことだけを使う）。読めたら true
+pub fn drain(fd: i32) -> bool {
+    let mut buf = Vec.repeat_value(0u8, 8192)
+    let mut any = false
+    loop {
+        // SAFETY: buf は 8192 バイトの書込み可能な領域
+        let n = unsafe { read(fd, buf.as_mut_ptr(), 8192) }
+        if n <= 0 { return any }
+        any = true
+    }
 }

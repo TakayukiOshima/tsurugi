@@ -1,0 +1,284 @@
+//! 同じ LAN の中での発見（要件 F-D-03、詳細設計書 6.5）と、近くの端末一覧からの追加（F-C-02）。
+//!
+//! mDNS で _fumi._udp.local を告知する。TXT には当日の待ち合わせキーの先頭 8 バイト（最大 20 件）と
+//! 待ち受けポートだけを載せ、ID は載せない。同じキーを計算できる連絡先だけが、それが自分の連絡先だと分かる。
+//! 「近くの端末一覧」は利用者が /nearby on にしたときだけ表示名と使い捨ての札を載せ、双方の承認で招待を交換する。
+
+use fumi.base.crypto
+use fumi.base.udp.Udp
+use fumi.base.db
+use fumi.proto.cbor.{Cbor, MapB}
+use fumi.proto.dns
+use fumi.proto.dns.{Message, Record}
+use fumi.session.derive
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+
+pub const SERVICE: &str = "_fumi._udp.local"
+pub const GROUP: &str = "224.0.0.251"
+pub const EPOLL_MDNS: u64 = 2
+pub const EPOLL_PAIR: u64 = 3
+const MAX_KEYS: usize = 20
+
+/// 近くで告知している端末
+@derive(Clone)
+pub struct Nearby {
+    pub name: String
+    pub ip: String
+    pub pair_port: u16
+    pub token: String
+    pub seen: u64
+}
+
+/// 承認待ちの追加の申し出
+@derive(Clone)
+pub struct PairRequest {
+    pub name: String
+    pub ip: String
+    pub pair_port: u16
+}
+
+pub struct Lan {
+    pub mdns: Option[Udp]
+    pub pair: Option[Udp]
+    pub instance: String
+    pub announced: u32
+    pub last_announce: u64
+    pub nearby_on: bool
+    pub token: String
+    pub nearby: Vec[Nearby]
+    pub requests: Vec[PairRequest]
+    /// 自分から追加を申し出た相手の IP
+    pub asked: Vec[String]
+}
+
+impl Lan {
+    pub fn off() -> Lan {
+        Lan { mdns: None, pair: None, instance: fumi.base.enc.hex(crypto.random_bytes(6).as_slice()), announced: 0, last_announce: 0, nearby_on: false,
+            token: fumi.base.enc.hex(crypto.random_bytes(8).as_slice()), nearby: Vec.new(), requests: Vec.new(), asked: Vec.new() }
+    }
+}
+
+fn kv(s: &str) -> (String, String) {
+    match s.find("=") { Some(i) => (String.from(s.slice(0, i)), String.from(s.slice(i + 1, s.len()))), None => (String.from(s), String.new()) }
+}
+
+impl Node {
+    /// mDNS のソケットを開いて epoll に登録する
+    pub fn lan_start(&mut self) {
+        if !self.store.setting_on("mdns.enabled") { return }
+        let iface = self.store.setting("mdns.iface")
+        let iface = if iface.is_empty() { String.from("0.0.0.0") } else { iface }
+        let port = match self.store.setting("mdns.port").as_str().parse[u16]() { Ok(p) => p, Err(_) => 5353 }
+        match Udp.bind("0.0.0.0", port, true) {
+            Some(u) => {
+                if u.join(GROUP, iface.as_str()) {
+                    let _ = self.net.quic.epoll.add(u.fd, EPOLL_MDNS)
+                    self.lan.mdns = Some(u)
+                } else {
+                    self.debug(String.from("mdns: cannot join the multicast group"))
+                }
+            }
+            None => self.debug(String.from("mdns: cannot bind")),
+        }
+        let bind_ip = if self.bind.as_str() == "0.0.0.0" || self.bind.contains(":") { String.from("0.0.0.0") } else { self.bind.clone() }
+        match Udp.bind(bind_ip.as_str(), 0, false) {
+            Some(u) => { let _ = self.net.quic.epoll.add(u.fd, EPOLL_PAIR); self.lan.pair = Some(u) }
+            None => {}
+        }
+    }
+
+    /// 当日の待ち合わせキーの先頭 8 バイト（直近にやり取りした連絡先から最大 20 件）
+    fn lan_keys(&self, t: u64) -> Vec[(String, Contact)] {
+        let mut cs = Vec.new()
+        for c in Contact.all(&self.store).iter() { if !c.blocked && c.secret != [0u8; 32] { cs.push(c.clone()) } }
+        cs.sort_by(recent_first)
+        cs.truncate(MAX_KEYS)
+        let mut out = Vec.new()
+        for c in cs.iter() {
+            let k = derive.rendezvous_key(&c.secret, t)
+            out.push((fumi.base.enc.hex(&k[0..8]), c.clone()))
+        }
+        out
+    }
+
+    pub fn lan_announce(&mut self) {
+        let port = self.net.port
+        let mut txt = Vec.new()
+        txt.push(String.from("v=1"))
+        txt.push(format("p={}", port))
+        match &self.lan.pair { Some(u) => txt.push(format("u={}", u.local_port())), None => {} }
+        for (k, _) in self.lan_keys(now()).iter() { txt.push(format("k={}", k)) }
+        if self.lan.nearby_on {
+            txt.push(format("n={}", self.me.name))
+            txt.push(format("t={}", self.lan.token))
+        }
+        let inst = format("{}.{}", self.lan.instance, SERVICE)
+        let mut ptr = Vec.new()
+        dns.encode_name(&mut ptr, inst.as_str())
+        let m = Message { response: true, questions: Vec.new(), answers: Vec.from_slice(&[
+            Record { name: String.from(SERVICE), ty: dns.TYPE_PTR, data: ptr },
+            Record { name: inst, ty: dns.TYPE_TXT, data: dns.txt_data(txt.as_slice()) }]) }
+        let mport = match self.store.setting("mdns.port").as_str().parse[u16]() { Ok(p) => p, Err(_) => 5353 }
+        match &self.lan.mdns { Some(u) => { let _ = u.send_to(GROUP, mport, m.encode().as_slice()) }, None => {} }
+    }
+
+    /// 告知の時機：起動直後に 3 回、その後は 60 秒ごと（6.5）
+    pub fn lan_tick(&mut self) {
+        if self.lan.mdns.is_none() { return }
+        let t = now()
+        let interval = match self.store.setting("mdns.interval").as_str().parse[u64]() { Ok(v) => v, Err(_) => 60 }
+        let due = if self.lan.announced < 3 { t >= self.lan.last_announce + 1 } else { t >= self.lan.last_announce + interval }
+        if due {
+            self.lan.last_announce = t
+            self.lan.announced += 1
+            self.lan_announce()
+        }
+        self.lan.nearby.retain(nearby_fresh)
+    }
+
+    pub fn lan_readable(&mut self, which: u64) {
+        loop {
+            let got = if which == EPOLL_MDNS { match &self.lan.mdns { Some(u) => u.recv_from(), None => None } } else { match &self.lan.pair { Some(u) => u.recv_from(), None => None } }
+            let (data, ip, port) = match got { Some(x) => x, None => return }
+            if which == EPOLL_MDNS { self.on_mdns(data.as_slice(), ip.as_str()) } else { self.on_pair_packet(data.as_slice(), ip.as_str(), port) }
+        }
+    }
+
+    fn on_mdns(&mut self, data: &[]u8, ip: &str) {
+        let m = match Message.decode(data) { Some(m) => m, None => return }
+        // 問合せには告知で答える
+        if !m.response {
+            for q in m.questions.iter() { if q.0.as_str() == SERVICE { self.lan_announce(); return } }
+            return
+        }
+        for a in m.answers.iter() {
+            if a.ty != dns.TYPE_TXT || !a.name.ends_with(SERVICE) { continue }
+            if a.name.starts_with(self.lan.instance.as_str()) { continue }
+            let mut port = 0u16
+            let mut pair_port = 0u16
+            let mut keys = Vec.new()
+            let mut name = String.new()
+            let mut token = String.new()
+            for s in dns.parse_txt(a.data.as_slice()).iter() {
+                let (k, v) = kv(s.as_str())
+                if k.as_str() == "p" { port = v.as_str().parse[u16]().unwrap_or(0) }
+                else if k.as_str() == "u" { pair_port = v.as_str().parse[u16]().unwrap_or(0) }
+                else if k.as_str() == "k" && v.len() == 16 { keys.push(v) }
+                else if k.as_str() == "n" { name = v }
+                else if k.as_str() == "t" { token = v }
+            }
+            if port == 0 { continue }
+            // 同じキーを計算できる連絡先なら、インターネットを経由せずに直接接続する（F-D-03）
+            let addr = format("{}:{}", ip, port)
+            let t = now()
+            let mut mine = self.lan_keys(t)
+            for x in self.lan_keys(t - derive.DAY) { mine.push(x) }
+            for (k, c) in mine.iter() {
+                if !keys.contains(k) { continue }
+                if !c.addrs.contains(&addr) {
+                    let mut all = Vec.from_slice(&[addr.clone()])
+                    for x in c.addrs.iter() { if all.len() < 6 && *x != addr { all.push(x.clone()) } }
+                    Contact.set_field(&self.store, &c.id_key, "addrs", db.text(fumi.app.contacts.join_list(all.as_slice()).as_str()))
+                }
+                if !self.reachable(&c.device_ref()) {
+                    self.say(format("[lan] {} を同じ LAN で見つけました ({}) (found on LAN)", c.label(), addr))
+                    let _ = self.dials.remove(&c.device_ref())
+                    match Contact.get(&self.store, &c.id_key) { Some(nc) => self.dial(&nc), None => {} }
+                }
+            }
+            if !name.is_empty() && !token.is_empty() && pair_port != 0 {
+                let mut found = false
+                for n in self.lan.nearby.iter_mut() { if n.ip.as_str() == ip && n.pair_port == pair_port { n.seen = t; n.name = name.clone(); n.token = token.clone(); found = true } }
+                if !found {
+                    self.say(format("[nearby] {} ({})", name, ip))
+                    self.lan.nearby.push(Nearby { name: name.clone(), ip: String.from(ip), pair_port: pair_port, token: token.clone(), seen: t })
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 近くの端末から追加（F-C-02）
+
+    pub fn nearby_set(&mut self, on: bool) {
+        self.lan.nearby_on = on
+        if on { self.lan.token = fumi.base.enc.hex(crypto.random_bytes(8).as_slice()) }
+        self.lan_announce()
+    }
+
+    /// 一覧から選んで追加を申し出る（1 つ目の承認）
+    pub fn nearby_add(&mut self, name: &str) -> Result[(), String] {
+        let n = match self.lan.nearby.iter().position_where(name) { Some(i) => self.lan.nearby[i].clone(), None => return Err(format("近くに {} が見つかりません (not nearby)", name)) }
+        let mut m = MapB.new()
+        m.t(0, "fumi-pair-req")
+        m.t(1, n.token.as_str())
+        m.t(2, self.me.name.as_str())
+        let ok = match &self.lan.pair { Some(u) => u.send_to(n.ip.as_str(), n.pair_port, m.encode().as_slice()), None => false }
+        if !ok { return Err(String.from("送れませんでした (send failed)")) }
+        if !self.lan.asked.contains(&n.ip) { self.lan.asked.push(n.ip.clone()) }
+        Ok(())
+    }
+
+    /// 申し出を承認する（2 つ目の承認）：招待コードを相手へ直接送る
+    pub fn nearby_accept(&mut self, name: &str) -> Result[(), String] {
+        let mut idx: Option[usize] = None
+        let mut i = 0usize
+        while i < self.lan.requests.len() { if self.lan.requests[i].name.as_str() == name { idx = Some(i) }; i += 1 }
+        let r = match idx { Some(i) => self.lan.requests.remove(i), None => return Err(format("{} からの申し出はありません (no request)", name)) }
+        let code = self.create_invite(3600)?
+        let mut m = MapB.new()
+        m.t(0, "fumi-pair-inv")
+        m.t(1, code.as_str())
+        match &self.lan.pair { Some(u) => { let _ = u.send_to(r.ip.as_str(), r.pair_port, m.encode().as_slice()) }, None => {} }
+        Ok(())
+    }
+
+    fn on_pair_packet(&mut self, data: &[]u8, ip: &str, port: u16) {
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
+        let kind = match c.text(0) { Some(k) => k, None => return }
+        if kind.as_str() == "fumi-pair-req" {
+            if !self.lan.nearby_on { return }
+            let (tok, name) = match (c.text(1), c.text(2)) { (Some(a), Some(b)) => (a, b), _ => return }
+            if !crypto.ct_eq(tok.as_bytes(), self.lan.token.as_bytes()) || name.chars().count() > 64 || self.lan.requests.len() >= 16 { return }
+            self.say(format("[nearby] {} ({}) が連絡先の追加を求めています。承認: /nearby accept {}", name, ip, name))
+            self.lan.requests.push(PairRequest { name: name, ip: String.from(ip), pair_port: port })
+        } else if kind.as_str() == "fumi-pair-inv" {
+            // 自分が申し出た相手からの招待だけを受け入れる
+            if !self.lan.asked.contains(&String.from(ip)) { return }
+            let code = match c.text(1) { Some(x) => x, None => return }
+            self.lan.asked.retain_str(ip)
+            match self.accept_invite(code.as_str()) {
+                Ok(ct) => self.say(format("[contact] {} を追加しています… (adding)", ct.label())),
+                Err(e) => self.say(format("[error] {}", e)),
+            }
+        }
+    }
+
+    pub fn nearby_list(&self) -> Vec[String] {
+        let mut out = Vec.new()
+        for n in self.lan.nearby.iter() { out.push(format("[nearby] {} ({})", n.name, n.ip)) }
+        out
+    }
+}
+
+fn recent_first(a: &Contact, b: &Contact) -> std.cmp.Ordering { b.last_seen.cmp(&a.last_seen) }
+fn nearby_fresh(n: &Nearby) -> bool { now() < n.seen + 300 }
+
+trait PositionWhere { fn position_where(self, name: &str) -> Option[usize] }
+impl['a] PositionWhere for std.slice.Iter['a, Nearby] {
+    fn position_where(mut self, name: &str) -> Option[usize] {
+        let mut i = 0usize
+        loop {
+            match self.next() { Some(n) => if n.name.as_str() == name { return Some(i) }, None => return None }
+            i += 1
+        }
+    }
+}
+
+trait RetainStr { fn retain_str(&mut self, s: &str) }
+impl RetainStr for Vec[String] {
+    fn retain_str(&mut self, s: &str) {
+        let mut i = 0usize
+        while i < self.len() { if self[i].as_str() == s { let _ = self.remove(i) } else { i += 1 } }
+    }
+}

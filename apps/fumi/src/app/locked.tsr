@@ -1,0 +1,80 @@
+//! パスフレーズで保護したプロファイルの起動（N-S-02、13章）。DB を開く前は、画面から security.unlock を受けるまで待つ。
+//! この間に呼べるのは session.hello、security.unlock、system.ping、system.shutdown だけ。
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.ipc
+
+pub const E_LOCKED: i64 = 3007
+
+fn reply(c: &mut ipc.Conn, id: &Json, r: Result[Json, (i64, String)]) {
+    let mut o = json.obj().with("jsonrpc", json.s("2.0")).with("id", id.clone())
+    match r {
+        Ok(v) => o.set("result", v),
+        Err((code, m)) => o.set("error", json.obj().with("code", json.int(code)).with("message", Json.Str(m)).with("data", json.obj().with("message_id", Json.Str(format("error-{}", code))))),
+    }
+    c.send_line(o.encode().as_str())
+}
+
+/// 正しいパスフレーズを受け取るまで待つ
+pub fn wait_unlock(path: &str) -> Result[String, String] {
+    let home = ipc.dir_of(path)
+    let l = ipc.Listener.bind(path)?
+    let any = std.env.var("FUMI_RPC_ANY_CLIENT").is_some()
+    let mine = match ipc.exe_path(0) { Some(p) => ipc.dir_of(p.as_str()), None => String.new() }
+    let mut clients: Vec[ipc.Conn] = Vec.new()
+    println("[locked] パスフレーズで保護されています。画面から解除してください (waiting for security.unlock)")
+    loop {
+        let mut fds = Vec.new()
+        fds.push(l.fd)
+        for c in clients.iter() { fds.push(c.fd) }
+        let ready = ipc.wait_any(fds.as_slice(), 1000)
+        if ready.contains(&l.fd) {
+            loop {
+                match l.accept() {
+                    Some(mut c) => {
+                        let ok = match c.peer() {
+                            Some(p) => p.uid == ipc.my_uid() && (any || match ipc.exe_path(p.pid) { Some(e) => ipc.dir_of(e.as_str()).as_str() == mine.as_str(), None => false }),
+                            None => false,
+                        }
+                        if ok { clients.push(c) } else { c.close() }
+                    }
+                    None => break,
+                }
+            }
+        }
+        let mut unlocked: Option[String] = None
+        for c in clients.iter_mut() {
+            if !ready.contains(&c.fd) { continue }
+            c.fill()
+            loop {
+                let line = match c.next_line() { Some(x) => x, None => break }
+                let req = match json.parse(line.as_str()) { Ok(v) => v, Err(_) => { reply(c, &Json.Null, Err((-32700, String.from("parse error")))); continue } }
+                let id = match req.get("id") { Some(v) => v.clone(), None => Json.Null }
+                let m = req.str_of("method").unwrap_or(String.new())
+                let p = match req.get("params") { Some(p) => p.clone(), None => json.obj() }
+                if m.as_str() == "session.hello" { reply(c, &id, Ok(json.obj().with("locked", Json.Bool(true)).with("version", json.s(fumi.app.platform.VERSION)))) }
+                else if m.as_str() == "system.ping" { reply(c, &id, Ok(json.obj().with("locked", Json.Bool(true)).with("pid", json.int(fumi.base.sys.pid() as i64)))) }
+                else if m.as_str() == "system.shutdown" { reply(c, &id, Ok(json.obj())); c.flush(); l.close(); std.process.exit(0) }
+                else if m.as_str() == "security.unlock" {
+                    let pass = p.str_of("passphrase").unwrap_or(String.new())
+                    let ok = match fumi.app.identity.db_key(home.as_str(), Some(pass.clone())) {
+                        Ok(k) => fumi.base.db.Db.open(format("{}/fumi.db", home).as_str(), &k).is_ok(),
+                        Err(_) => false,
+                    }
+                    if ok { reply(c, &id, Ok(json.obj())); unlocked = Some(pass) } else { reply(c, &id, Err((fumi.app.rpc.E_REAUTH, String.from("wrong passphrase")))) }
+                } else { reply(c, &id, Err((E_LOCKED, String.from("locked: call security.unlock first")))) }
+            }
+        }
+        let mut i = 0usize
+        while i < clients.len() { if clients[i].closed { let mut c = clients.remove(i); c.close() } else { i += 1 } }
+        match unlocked {
+            Some(p) => {
+                for c in clients.iter_mut() { c.flush(); c.close() }
+                l.close()
+                return Ok(p)
+            }
+            None => {}
+        }
+    }
+}
