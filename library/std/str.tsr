@@ -31,6 +31,25 @@ impl str {
         None
     }
     pub fn contains(&self, p: &str) -> bool { self.find(p).is_some() }
+    /// from をすべて to に置き換えた新しい文字列。from が空なら元の写し
+    pub fn replace(&self, from: &str, to: &str) -> String {
+        let a = self.as_bytes()
+        let f = from.as_bytes()
+        let mut out = String.new()
+        if f.is_empty() { out.push_str(self); return out }
+        let mut i = 0usize
+        let mut start = 0usize
+        while i + f.len() <= a.len() {
+            if &a[i..i + f.len()] == f {
+                out.push_str(self.slice(start, i))
+                out.push_str(to)
+                i += f.len()
+                start = i
+            } else { i += 1 }
+        }
+        out.push_str(self.slice(start, a.len()))
+        out
+    }
 
     /// バイト位置で部分文字列を取り出す。文字の境界でなければパニック
     pub fn slice(&self, start: usize, end: usize) -> &str {

@@ -232,7 +232,12 @@ impl Node {
     }
 
     /// ファイルを送る（F-F-01）。全体を一度読んで断片ハッシュの木を作り、申し出を送る
-    pub fn offer_file(&mut self, c: &Contact, path: &str) -> Result[Vec[u8], String] {
+    pub fn offer_file(&mut self, c: &Contact, path: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, None) }
+
+    /// 更新パッケージを連絡先へ送る（基本設計書 13.2 の手順 2。直接接続のときだけ）。メッセージとしては残さない
+    pub fn offer_update_file(&mut self, c: &Contact, path: &str, version: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, Some(String.from(version))) }
+
+    fn offer_file_as(&mut self, c: &Contact, path: &str, update: Option[String]) -> Result[Vec[u8], String] {
         let f = std.fs.File.open(path).map_err(io_err)?
         let size = f.len().map_err(io_err)?
         if size > MAX_SIZE { return Err(String.from("1件 2GB までです (max 2GB)")) }
@@ -252,7 +257,8 @@ impl Node {
         let mut m = MapB.new()
         m.u(1, 0)
         let conv = self.ensure_conv(&c.id_key)
-        let seq = self.next_seq(conv.as_slice())
+        // 更新パッケージは会話の通番を使わない（受信側で欠落と見なされないように）
+        let seq = if update.is_some() { 0 } else { self.next_seq(conv.as_slice()) }
         let mut fo = MapB.new()
         let p0 = Payload.new(seq, msg.T_FILE_OFFER, Cbor.Null)
         let fid = p0.id.clone()
@@ -262,8 +268,12 @@ impl Node {
         fo.t(3, mime)
         fo.b(4, &root)
         fo.b(5, &key)
-        // 縮小画像は送信側が作る（基本設計書 10.4）。フェーズB は画像の縮小を行わず送らない
-        fo.put(6, Cbor.Null)
+        // 縮小画像は送信側が作る（基本設計書 10.4：64KB 以内の JPEG）
+        let thumb = if update.is_none() && mime.starts_with("image/") && size <= 52428800 {
+            match f.read_at(0, size as usize) { Ok(all) => fumi.base.image.thumbnail(all.as_slice()), Err(_) => None }
+        } else { None }
+        match &thumb { Some(t) => fo.b(6, t.as_slice()), None => fo.put(6, Cbor.Null) }
+        match &update { Some(v) => fo.t(7, v.as_str()), None => {} }
         let p = Payload { id: fid.clone(), seq: seq, sent_at: p0.sent_at, ty: msg.T_FILE_OFFER, data: fo.build() }
         let mut lb = Vec.new()
         for l in leaves.iter() { lb.extend_from_slice(l) }
@@ -271,9 +281,11 @@ impl Node {
         let _ = self.store.db.run_sql("INSERT INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, leaves, bitmap, local_path, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
             &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.text(name.as_str()), db.int(size as i64), db.text(mime), db.blob(&root), db.blob(&key),
               db.blob(lb.as_slice()), db.blob(bm.as_slice()), db.text(path), db.int(F_OFFERED), db.int(now() as i64)])
-        let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_FILE_OFFER as i64),
-              db.text(format("[file] {} ({})", name, fmt_size(size)).as_str()), db.int(messaging.ST_SENDING), db.int(p.sent_at as i64)])
+        if update.is_none() {
+            let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_FILE_OFFER as i64),
+                  db.text(format("[file] {} ({})", name, fmt_size(size)).as_str()), db.int(messaging.ST_SENDING), db.int(p.sent_at as i64)])
+        }
         let _ = m
         self.send_built(c, &p, false)?
         Ok(fid)
@@ -288,7 +300,14 @@ impl Node {
             _ => return,
         }
         if size > MAX_SIZE || name.chars().count() > 255 || fid != p.id || mime.len() > 100 { return }
+        // 縮小画像は受信側で解析せず、大きさだけ確かめて保存する（画面がそのまま表示する）
+        let thumb = match d.get(6) { Some(Cbor.Bytes(b)) => if b.len() <= fumi.base.image.MAX_THUMB { Some(b.clone()) } else { None }, _ => None }
         let safe = sanitize_name(name.as_str())
+        let update = d.text(7)
+        match &update {
+            Some(v) => if !self.on_update_file_offer(c, fid.as_slice(), v.as_str(), safe.as_str(), size) { return },
+            None => {}
+        }
         let conv = self.ensure_conv(&c.id_key)
         let n = chunk_count(size)
         let bm = Vec.repeat_value(0u8, (n + 7) / 8)
@@ -297,10 +316,15 @@ impl Node {
               db.blob(bm.as_slice()), db.int(F_OFFERED), db.int(now() as i64)])
         let ins = match ins { Ok(n) => n, Err(e) => { self.debug(format("file offer insert failed: {}", e)); 0 } }
         if ins == 0 { return }
+        match &thumb { Some(t) => { let _ = self.store.db.run_sql("UPDATE files SET thumb = ? WHERE file_id = ?", &[db.blob(t.as_slice()), db.blob(fid.as_slice())]) }, None => {} }
+        // 更新パッケージは会話に出さず、すぐに受け取る（検証は受信後にリリース情報の BLAKE2b で行う）
+        if update.is_some() { self.accept_file(fid.as_slice()); return }
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_FILE_OFFER as i64),
               db.text(format("[file] {} ({})", safe, fmt_size(size)).as_str()), db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)])
-        self.say(format("[file] {}: {} ({}) #{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4])))
+        let th = match &thumb { Some(t) => format(" thumbnail={}B", t.len()), None => String.new() }
+        self.say(format("[file] {}: {} ({}) #{}{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4]), th))
+        self.emit_message("message.received", fid.as_slice())
         if is_executable(safe.as_str()) { self.say(format("[warn] {} は実行形式です。開く前に送り主を確認してください (executable file)", safe)) }
         // 50MB 以上は承認を待つ（F-F-03）
         if size >= ASK_SIZE {
@@ -444,6 +468,7 @@ impl Node {
             let _ = self.store.db.run_sql("UPDATE files SET bitmap = ? WHERE file_id = ?", &[db.blob(f.bitmap.as_slice()), db.blob(fid.as_slice())])
         }
         if changed > 0 && n >= 10 && got % (n / 10) == 0 { self.say(format("[file] {} {}/{}", f.name, got, n)) }
+        if changed > 0 { self.emit_progress(fid.as_slice(), got, n) }
         if got == n {
             let _ = self.downloads.remove(&stream)
             let _ = h.sync()
@@ -456,6 +481,7 @@ impl Node {
     }
 
     fn finish_download(&mut self, f: &FileRow, tmp: &str) {
+        if self.is_update_file(f.id.as_slice()).is_some() { self.finish_update_download(f.id.as_slice(), tmp); return }
         let dir = self.downloads_dir()
         let _ = std.fs.create_dir_all(dir.as_str())
         // 同名があれば (1) を付ける
@@ -467,6 +493,7 @@ impl Node {
         fumi.app.platform.mark_of_the_web(target.as_str())
         let _ = self.store.db.run_sql("UPDATE files SET state = ?, local_path = ? WHERE file_id = ?", &[db.int(F_DONE), db.text(target.as_str()), db.blob(f.id.as_slice())])
         self.say(format("[file] {} を受信しました: {} (saved)", f.name, target))
+        self.emit_message("message.updated", f.id.as_slice())
         if is_executable(f.name.as_str()) { self.say(String.from("[warn] 実行形式のファイルです。開く前に送り主を確認してください (executable)")) }
         // 受信完了を送信者へ知らせる（送信者は元ファイルへの参照を解放する）
         match Contact.get(&self.store, &f.peer) { Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(f.id.clone())]), 2), None => {} }
@@ -486,6 +513,20 @@ impl Node {
             },
             None => {}
         }
+    }
+
+    /// 転送をやめる（files.cancel）。受信途中のものは一時ファイルを消す
+    pub fn cancel_file(&mut self, fid: &[]u8) {
+        let f = match self.file_row(fid) { Some(f) => f, None => return }
+        if f.state == F_DONE { return }
+        let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_FAILED), db.blob(fid)])
+        let mut ds = Vec.new()
+        for d in self.downloads.entries().iter() { if d.1.file_id.as_slice() == fid { ds.push(*d.0) } }
+        for s in ds.iter() { let _ = self.downloads.remove(s); self.net.file_close(*s) }
+        let mut us = Vec.new()
+        for u in self.uploads.entries().iter() { if u.1.file_id.as_slice() == fid { us.push(*u.0) } }
+        for s in us.iter() { let _ = self.uploads.remove(s); self.net.file_close(*s) }
+        if f.direction == 1 { let _ = std.fs.remove_file(format("{}/files/tmp/{}.part", self.home, fumi.base.enc.hex(fid)).as_str()) }
     }
 
     pub fn file_list(&self) -> Vec[String] {

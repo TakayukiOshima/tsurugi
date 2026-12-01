@@ -139,6 +139,8 @@ pub struct Interp<'a> {
     str_cache: HashMap<Vec<u8>, AllocId>,
     pub out: Vec<u8>,
     panic_hook: Option<Ptr>,
+    /// std.process で起動した子プロセス（pid → 子）
+    children: HashMap<i64, std::process::Child>,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
     call_stack: Vec<(DefId, Span)>,
@@ -186,6 +188,7 @@ impl<'a> Interp<'a> {
             str_cache: HashMap::new(),
             out: vec![],
             panic_hook: None,
+            children: HashMap::new(),
             panicking: false,
             fn_ptrs: vec![],
             call_stack: vec![],
@@ -1353,6 +1356,58 @@ impl<'a> Interp<'a> {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0),
                 8,
             ),
+            "tsr_clock_realtime_ns" => Bytes::from_u128(
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0),
+                8,
+            ),
+            "tsr_getpid" => Bytes::from_u128(std::process::id() as u128, 8),
+            "tsr_spawn" => {
+                let p = args[0].ptr(0);
+                let n = args[1].to_u128() as u64;
+                let data = self.read_scalar(p, n, span)?.data;
+                let parts: Vec<String> = data.split(|b| *b == 0).filter(|x| !x.is_empty()).map(|x| String::from_utf8_lossy(x).into_owned()).collect();
+                let r: i64 = match parts.split_first() {
+                    Some((prog, rest)) => match std::process::Command::new(prog).args(rest).spawn() {
+                        Ok(c) => {
+                            let id = c.id() as i64;
+                            self.children.insert(id, c);
+                            id
+                        }
+                        Err(_) => -1,
+                    },
+                    None => -1,
+                };
+                Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_wait" => {
+                use std::os::unix::process::ExitStatusExt;
+                let pid = args[0].to_u128() as u64 as i64;
+                let block = args[1].to_u128() != 0;
+                let r: i64 = match self.children.get_mut(&pid) {
+                    Some(c) => {
+                        let st = if block { c.wait().ok() } else { c.try_wait().ok().flatten() };
+                        match st {
+                            Some(st) => {
+                                self.children.remove(&pid);
+                                match (st.code(), st.signal()) {
+                                    (Some(code), _) => code as i64,
+                                    (None, Some(sig)) => 256 + sig as i64,
+                                    _ => -1,
+                                }
+                            }
+                            None if block => -1,
+                            None => -2,
+                        }
+                    }
+                    None => -1,
+                };
+                Bytes::from_u128(r as u64 as u128, 8)
+            }
+            "tsr_kill" => {
+                let pid = args[0].to_u128() as u64 as i64;
+                let r: i32 = match self.children.get_mut(&pid) { Some(c) => if c.kill().is_ok() { 0 } else { -1 }, None => -1 };
+                Bytes::from_u128(r as u32 as u128, 4)
+            }
             _ => return self.err(format!("external function `{}` is not supported by the interpreter", name), span),
         })
     }

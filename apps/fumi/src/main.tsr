@@ -2,6 +2,11 @@
 //!
 //!   fumi [--home DIR] init --name NAME [--restore]
 //!   fumi [--home DIR] run [--bind IP] [--port N]
+//!   fumi [--home DIR] run [--bind IP] [--port N] [--headless]   コア（画面・監視プロセスとは JSON-RPC、13章）
+//!   fumi [--home DIR] guard [--ui]                              監視プロセス（コアの起動・再起動、通知、更新の適用）
+//!   fumi [--home DIR] ui [--port N]                             画面（Linux 版：ブラウザで開く。Windows 版は fumi-ui.exe）
+//!   fumi [--home DIR] rpc METHOD [PARAMS_JSON]                  コアの API を1回呼ぶ（診断・スクリプト用）
+//!   fumi release keygen KEYFILE | release sign KEYFILE VERSION PACKAGE... [--critical] [--notes TEXT]
 //!   fumi version
 
 use fumi.app.store.Store
@@ -9,7 +14,7 @@ use fumi.app.identity
 use fumi.app.identity.Identity
 use fumi.app.node.Node
 
-pub const VERSION: &str = "0.1.0"
+pub const VERSION: &str = fumi.app.platform.VERSION
 
 fn default_home() -> String {
     match std.env.var("FUMI_HOME") {
@@ -37,9 +42,30 @@ fn has_flag(args: &[]String, name: &str) -> bool {
 
 fn open_store(home: &str) -> Result[Store, String] {
     std.fs.create_dir_all(home).map_err(io_err)?
-    let key = identity.db_key(home, std.env.var("FUMI_PASSPHRASE"))?
-    Store.open(format("{}/fumi.db", home).as_str(), &key).map_err(db_err)
+    open_store_with(home, std.env.var("FUMI_PASSPHRASE"))
 }
+
+fn open_store_with(home: &str, pass: Option[String]) -> Result[Store, String] {
+    let key = identity.db_key(home, pass.clone())?
+    match Store.open(format("{}/fumi.db", home).as_str(), &key) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            // パスフレーズの掛け替えの途中で止まった場合（identity.change_passphrase）
+            let pending = format("{}/dbkey.salt.new", home)
+            if std.fs.exists(pending.as_str()) {
+                let salt = std.fs.read(pending.as_str()).map_err(io_err)?
+                let alt = match &pass { Some(_) => identity.db_key_with(home, pass.clone(), Some(salt))?, None => identity.db_key_with(home, None, None)? }
+                match Store.open(format("{}/fumi.db", home).as_str(), &alt) {
+                    Ok(s) => { let _ = std.fs.rename(pending.as_str(), format("{}/dbkey.salt", home).as_str()); return Ok(s) }
+                    Err(_) => {}
+                }
+            }
+            Err(db_err(e))
+        }
+    }
+}
+
+fn has_passphrase(home: &str) -> bool { std.fs.exists(format("{}/dbkey.salt", home).as_str()) }
 
 fn io_err(e: std.fs.IoError) -> String { format("{}", e) }
 fn db_err(e: fumi.base.db.DbError) -> String { format("{}", e) }
@@ -71,7 +97,13 @@ fn init(home: &str, args: &[]String) -> Result[(), String] {
             None => return Err(String.from("復旧フレーズが正しくありません (invalid recovery phrase)")),
         }
     } else { None }
+    let restoring = entropy.is_some()
     let me = Identity.create(&store, name.as_str(), entropy)?
+    if restoring {
+        // 連絡先一覧は、預けた連絡先から受け取って戻す（基本設計書 4.2）
+        let _ = store.set_setting("restore.pending", "1")
+        match arg_value(args, "--peer") { Some(p) => { let _ = store.set_setting("dht.bootstrap", p.as_str()) }, None => {} }
+    }
     println("[init] {} id={}", me.name, fumi.base.enc.hex(&me.id.public))
     if !has_flag(args, "--restore") {
         let lang = if store.setting("lang").as_str() == "en" { fumi.session.bip39.Lang.En } else { fumi.session.bip39.Lang.Ja }
@@ -89,16 +121,47 @@ fn init(home: &str, args: &[]String) -> Result[(), String] {
 }
 
 fn run(home: &str, args: &[]String) -> Result[(), String] {
-    let store = open_store(home)?
+    std.fs.create_dir_all(home).map_err(io_err)?
+    let headless = has_flag(args, "--headless")
+    let no_rpc = has_flag(args, "--no-rpc")
+    // パスフレーズを設定したプロファイルは、画面から security.unlock で受け取るまで開けない
+    let store = if has_passphrase(home) && std.env.var("FUMI_PASSPHRASE").is_none() && !no_rpc {
+        let mut st: Option[Store] = None
+        loop {
+            let pass = fumi.app.locked.wait_unlock(fumi.app.rpc.socket_path(home).as_str())?
+            match open_store_with(home, Some(pass)) {
+                Ok(s) => { st = Some(s); break }
+                Err(_) => { println("[locked] パスフレーズが違います (wrong passphrase)") }
+            }
+        }
+        st.unwrap()
+    } else { open_store(home)? }
     let me = match Identity.load(&store)? { Some(m) => m, None => return Err(String.from("not initialized; run `fumi init --name NAME` first")) }
+    // 試験・診断用：FUMI_SETTINGS="key=value;key=value" を起動時に設定へ書き込む
+    match std.env.var("FUMI_SETTINGS") {
+        Some(sv) => for kvs in sv.as_str().split(";") {
+            match kvs.find("=") { Some(i) => { let _ = store.set_setting(kvs.slice(0, i), kvs.slice(i + 1, kvs.len())) }, None => {} }
+        },
+        None => {}
+    }
     let bind = arg_value(args, "--bind").unwrap_or(String.from("0.0.0.0"))
     let port = match arg_value(args, "--port") { Some(p) => p.as_str().parse[u16]().unwrap_or(0), None => 0 }
     let mut node = Node.open(home, bind.as_str(), port, store, me)?
-    fumi.base.sys.stdin_nonblocking()
-    let _ = node.net.quic.epoll.add(0, 1)
+    if !headless {
+        fumi.base.sys.stdin_nonblocking()
+        let _ = node.net.quic.epoll.add(0, 1)
+    }
+    if !no_rpc {
+        match node.rpc_start() {
+            Ok(p) => if node.debug_on { println("[rpc] {}", p) },
+            Err(e) => println("[warn] JSON-RPC を開始できません: {} (rpc disabled)", e),
+        }
+    }
     println("[ready] {} port={} id={}", node.me.name, node.net.port, fumi.base.enc.hex(&node.me.id.public[0..4]))
     let mut buf = Vec.new()
     let mut eof = false
+    // 画面版（監視プロセスの下）では標準出力の代わりに、内容を絞ったログへ書く（14.3）
+    let mut log = fumi.app.log.Log.open(home)
     while !node.quit {
         let readable = node.step(100)
         if readable && !eof {
@@ -113,11 +176,33 @@ fn run(home: &str, args: &[]String) -> Result[(), String] {
                 node.command(line.as_str())
             }
         }
-        for l in std.mem.take(&mut node.out) { println("{}", l) }
-        if eof && std.env.var("FUMI_STAY").is_none() { node.quit = true }
+        for l in std.mem.take(&mut node.out) { if headless && !node.debug_on { log.record(l.as_str()) } else { println("{}", l) } }
+        if eof && !headless && std.env.var("FUMI_STAY").is_none() { node.quit = true }
     }
     node.shutdown()
+    node.rpc_flush()
+    node.rpc_stop()
     for l in std.mem.take(&mut node.out) { println("{}", l) }
+    Ok(())
+}
+
+/// コアの API を1回呼んで結果を表示する
+fn rpc_once(home: &str, args: &[]String) -> Result[(), String] {
+    let mut pos = Vec.new()
+    let mut i = 1usize
+    let mut seen_cmd = false
+    while i < args.len() {
+        let x = args[i].as_str()
+        if x == "--home" { i += 2; continue }
+        if seen_cmd { pos.push(args[i].clone()) } else if x == "rpc" { seen_cmd = true }
+        i += 1
+    }
+    if pos.is_empty() { return Err(String.from("usage: fumi rpc METHOD [PARAMS_JSON]")) }
+    let params = if pos.len() > 1 { fumi.base.json.parse(pos[1].as_str()).map_err(|e: fumi.base.json.JsonError| -> String { format("bad params: {:?}", e) })? } else { fumi.base.json.obj() }
+    let role = if pos[0].as_str().starts_with("system.") || pos[0].as_str().starts_with("update.") { "guard" } else { "ui" }
+    let mut c = fumi.app.rpc.RpcClient.connect(fumi.app.rpc.socket_path(home).as_str(), role)?
+    let r = c.call(pos[0].as_str(), params, 30000)?
+    println("{}", r.encode())
     Ok(())
 }
 
@@ -144,7 +229,7 @@ fn main() -> Result[(), String] {
     let mut i = 1usize
     while i < a.len() {
         let x = a[i].as_str()
-        if x == "--home" || x == "--name" || x == "--bind" || x == "--port" { i += 2; continue }
+        if x == "--home" || x == "--name" || x == "--bind" || x == "--port" || x == "--peer" || x == "--notes" { i += 2; continue }
         if !x.starts_with("--") { cmd = String.from(x); break }
         i += 1
     }
@@ -152,5 +237,9 @@ fn main() -> Result[(), String] {
     if c == "version" { println("fumi {}", VERSION); return Ok(()) }
     if c == "init" { return init(home.as_str(), a) }
     if c == "run" { return run(home.as_str(), a) }
+    if c == "guard" { return fumi.app.guard.run(home.as_str(), a) }
+    if c == "ui" { return fumi.app.ui.run(home.as_str(), a) }
+    if c == "rpc" { return rpc_once(home.as_str(), a) }
+    if c == "release" { return fumi.app.release.run(a) }
     Err(format("unknown command: {}", c))
 }

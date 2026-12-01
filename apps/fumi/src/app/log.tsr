@@ -1,0 +1,88 @@
+//! ログ（詳細設計書 14.3）。<home>/logs/fumi.log、1ファイル 10MB、5世代まで。
+//! 記録するのは時刻・種類・エラーコードだけで、本文・鍵・連絡先の名前・相手の IP アドレスは書かない。
+//! 自動送信はしない（N-S-04）。不具合の報告のときに利用者が中身を確かめて添付する。
+
+pub const MAX_BYTES: u64 = 10485760
+pub const GENERATIONS: usize = 5
+
+/// 記録する種類（コアの出力行の [種類]）
+const KINDS: [6]&str = ["error", "warn", "net", "update", "locked", "restore"]
+
+pub struct Log {
+    dir: String
+    size: u64
+}
+
+/// 行の [種類] と、続く4桁のエラーコード（なければ "-"）
+pub fn summarize(line: &str) -> Option[(String, String)] {
+    if !line.starts_with("[") { return None }
+    let end = line.find("]")?
+    let kind = line.slice(1, end)
+    let mut ok = false
+    for k in KINDS.iter() { if *k == kind { ok = true } }
+    if !ok { return None }
+    let rest = line.slice(end + 1, line.len()).trim()
+    let b = rest.as_bytes()
+    let code = if b.len() >= 4 && b[0] >= 49u8 && b[0] <= 57u8 && b[1] >= 48u8 && b[1] <= 57u8 && b[2] >= 48u8 && b[2] <= 57u8 && b[3] >= 48u8 && b[3] <= 57u8 && (b.len() == 4 || b[4] == 32u8) {
+        String.from(rest.slice(0, 4))
+    } else { String.from("-") }
+    Some((String.from(kind), code))
+}
+
+impl Log {
+    pub fn open(home: &str) -> Log {
+        let dir = format("{}/logs", home)
+        let _ = std.fs.create_dir_all(dir.as_str())
+        let path = format("{}/fumi.log", dir)
+        let size = match std.fs.File.open(path.as_str()) { Ok(f) => f.len().unwrap_or(0), Err(_) => 0 }
+        Log { dir: dir, size: size }
+    }
+
+    fn rotate(&mut self) {
+        let mut i = GENERATIONS - 1
+        while i >= 1 {
+            let from = if i == 1 { format("{}/fumi.log", self.dir) } else { format("{}/fumi.log.{}", self.dir, i - 1) }
+            let to = format("{}/fumi.log.{}", self.dir, i)
+            if std.fs.exists(from.as_str()) { let _ = std.fs.rename(from.as_str(), to.as_str()) }
+            i -= 1
+        }
+        self.size = 0
+    }
+
+    /// コアの出力行を、許された内容だけに縮めて書く
+    pub fn record(&mut self, line: &str) {
+        let (kind, code) = match summarize(line) { Some(x) => x, None => return }
+        let entry = format("{} {} {}\n", std.time.unix_secs(), kind, code)
+        if self.size + entry.len() as u64 > MAX_BYTES { self.rotate() }
+        let path = format("{}/fumi.log", self.dir)
+        let f = match std.fs.File.open_rw(path.as_str()) { Ok(f) => f, Err(_) => return }
+        let at = f.len().unwrap_or(0)
+        if f.write_at(at, entry.as_bytes()).is_ok() { self.size = at + entry.len() as u64 }
+    }
+}
+
+@test
+fn log_summaries() {
+    assert(summarize("[error] 1001 本文が長すぎます").unwrap().1.as_str() == "1001")
+    assert(summarize("[error] bob に接続できません").unwrap().1.as_str() == "-")
+    assert(summarize("[msg] bob: secret text").is_none())
+    assert(summarize("[conn] bob direct (1.2.3.4:5)").is_none())
+}
+
+@test
+fn log_rotation() {
+    let home = "/tmp/fumi-log-test"
+    let _ = std.fs.create_dir_all(home)
+    let _ = std.fs.remove_file("/tmp/fumi-log-test/logs/fumi.log")
+    let mut g = 1
+    while g < 5 { let _ = std.fs.remove_file(format("/tmp/fumi-log-test/logs/fumi.log.{}", g).as_str()); g += 1 }
+    let mut l = Log.open(home)
+    l.record("[warn] 2000 w")
+    l.size = MAX_BYTES
+    l.record("[warn] 2001 x")
+    l.size = MAX_BYTES
+    l.record("[warn] 2002 y")
+    assert(std.fs.exists("/tmp/fumi-log-test/logs/fumi.log.1") && std.fs.exists("/tmp/fumi-log-test/logs/fumi.log.2"))
+    let s = std.fs.read_to_string("/tmp/fumi-log-test/logs/fumi.log").unwrap()
+    assert(s.contains(" warn 2002") && !s.contains("y"))
+}
