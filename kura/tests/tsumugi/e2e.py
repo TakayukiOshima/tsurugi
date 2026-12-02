@@ -31,6 +31,15 @@ PING_EXTRA = '''
 pub fn ping(addr: String) -> String {
     match tsumugi_sdk.net.request(addr.as_str(), b"ping", 3000) { Some(b) => String.from_utf8_lossy(b.as_slice()), None => String.from("no-answer") }
 }
+
+@operation(desc = "外部のサーバと TCP でやり取りする")
+pub fn fetch(addr: String) -> String {
+    let body = Vec.repeat_value(97u8, 50000)
+    match tsumugi_sdk.net.tcp_request(addr.as_str(), body.as_slice(), 20000) {
+        Some(b) => format("{} bytes, head={}", b.len(), String.from_utf8_lossy(&b.as_slice()[0..if b.len() < 10 { b.len() } else { 10 }])),
+        None => String.from("no-answer"),
+    }
+}
 '''
 
 
@@ -44,6 +53,32 @@ def udp_echo():
         while True:
             data, addr = s.recvfrom(2048)
             s.sendto(b"pong:" + data, addr)
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+
+
+def tcp_server():
+    """ホストの TCP サーバ：相手が送り終えるまで読み、「tcp:受け取った長さ:」と 100 KB を返して閉じる"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(4)
+
+    def serve(c):
+        data = b""
+        while True:
+            b = c.recv(65536)
+            if not b:
+                break
+            data += b
+        c.sendall(b"tcp:%d:" % len(data) + b"z" * 100000)
+        c.close()
+
+    def loop():
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     return s.getsockname()[1]
 
@@ -194,7 +229,12 @@ def main():
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*pong:ping", 120)
         vm.send('/call memo.ping(addr="10.0.2.3:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
-        print("ok   net: app with the net permission talks to a host outside Kura; other hosts are refused", flush=True)
+        tport = tcp_server()
+        vm.send('/call memo.fetch(addr="10.0.2.2:%d")' % tport, slow=True)
+        vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*100010 bytes, head=tcp:50000:", 180)
+        vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
+        vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*no-answer", 180)
+        print("ok   net: app with the net permission talks UDP and TCP to a host outside Kura; other hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)
         # 新しいアプリの作成（ひな形からのコミットは Kura で作り、ビルドだけを頼む）
         vm.send("/new memo note ノート", slow=True)

@@ -12,6 +12,25 @@ extern "C" {
     fn close(fd: i32) -> i32
 }
 
+use p2p_core.platform.{TcpStream, TcpListener, SocketAddr}
+
+/// TCP の試験：子の中で待ち受けて自分に接続し 100 KB を送り合う。親の待受け（port）には接続できないことを確かめる
+fn tcp_test(parent_port: u16) {
+    let l = match TcpListener.bind(SocketAddr.localhost(0)) { Some(l) => l, None => { println("tcp=denied"); return } }
+    let c = TcpStream.connect(&l.local, 5000).unwrap()
+    let a = l.accept(5000).unwrap()
+    let big = Vec.repeat_value(9u8, 100000)
+    let ok1 = c.write_all(big.as_slice())
+    c.shutdown_write()
+    let got = a.read_to_end(10000).unwrap_or(Vec.new())
+    let ok2 = a.write_all(b"done")
+    a.shutdown_write()
+    let back = c.read_to_end(10000).unwrap_or(Vec.new())
+    let ok = ok1 && ok2 && got.len() == 100000 && back == Vec.from_slice(b"done")
+    let to_parent = TcpStream.connect(&SocketAddr.localhost(parent_port), 2000)
+    println("tcp-loop={} tcp-to-parent={}", if ok { "ok" } else { "ng" }, if to_parent.is_none() { "denied" } else { "connected" })
+}
+
 fn addr(ip: [4]u8, port: u16) -> [16]u8 {
     let mut a = [0u8; 16]
     a[0] = 2u8
@@ -59,6 +78,7 @@ fn main() {
     if args.len() > 1 && args[1].as_str() == "panic" { panic("child panics on purpose") }
     if args.len() > 1 && args[1].as_str() == "loop" { loop {} }
     if args.len() > 2 && args[1].as_str() == "net" { net_test(args[2].parse[u16]().unwrap_or(1)); return }
+    if args.len() > 2 && args[1].as_str() == "tcp" { tcp_test(args[2].parse[u16]().unwrap_or(1)); return }
     let mut input = Vec[u8].new()
     let mut buf = [0u8; 64]
     loop {

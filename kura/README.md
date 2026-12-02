@@ -139,12 +139,14 @@ python3 kura/tests/tsumugi/e2e.py
 `run` するとシリアルコンソールが Tsumugi の AI シェルになります（UDP 47100 はホストの 47100 に転送）。
 ホストで `tsumugi run --peer 127.0.0.1:47100` とすれば、Linux のノードとつながります。
 `e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → Kura の上での操作の実行 → AI 改修の委譲 → 反映と実行 →
-外部通信の権限を足す改修・付与と、Kura の上のアプリからホストの UDP サーバへの問い合わせ（宣言していない宛先は拒否）→ 新しいアプリの作成と実行までを確かめます。
+外部通信の権限を足す改修・付与と、Kura の上のアプリからホストの UDP サーバ・TCP サーバとのやり取り（50 KB 送って 100 KB 受け取る。宣言していない宛先は拒否）→ 新しいアプリの作成と実行までを確かめます。
 
 | 層 | 内容 |
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
 | `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・UDP。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
+| `rt/src/tcp.tsr` | TCP：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
+| `rt/src/sock.tsr` | POSIX のソケット（SOCK_DGRAM・SOCK_STREAM）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
 | `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
 | `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
 | `profiles/tsumugi/` | policy.toml（`heap_mib`・`stack_mib`・`devices`）、引数・環境変数、台本 |
@@ -189,9 +191,10 @@ Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使え
 子が見られるのは共有したディレクトリだけです（Tsumugi のアプリは作業ディレクトリが専用領域）。
 
 **外部通信**：呼出し側が環境変数 `KURA_NET`（許す宛先の IPv4 か `IPv4:ポート` のカンマ区切り、`*` ならどこへでも）を付けたときだけ、
-子はソケットを使えます。子の kura_rt はソケットの操作（socket・bind・getsockname・sendto・recvfrom・close・poll）を IPC で親に頼み、
+子はソケット（UDP と TCP）を使えます。子の kura_rt はソケットの操作（socket・bind・listen・accept・connect・send・recv・sendto・recvfrom・shutdown・close・poll など）を IPC で親に頼み、
 データは共有領域の末尾（128 KiB）で受け渡します。親は自分のネットワーク（virtio-net のドライバ）で代わりに行い、そのときに
-宛先を検査します：許した宛先以外、親自身のソケット（Tsumugi の P2P のポートなど）への送信は拒みます（ループバックは子自身のソケットだけ）。
+宛先を検査します：許した宛先以外への送信と接続、親自身のソケット（Tsumugi の P2P のポートなど）への送信と接続は拒みます（ループバックは子自身のソケットだけ）。
+親の側の操作は待たないもの（送信列に入るだけ入れる・届いているものだけ受け取る）で、待つのは子の側です（親に poll を頼んで待つ）。
 子のソケットは 16 個まで、終われば親が閉じます。`KURA_NET` のない子は socket が失敗します。名前の解決（DNS）はありません。
 Tsumugi は `net` 権限（`@permission(net(host = "…"))`）を宣言し、付与されたアプリにだけ、`host` の値を `KURA_NET` で渡します。
 子の優先度と CPU 予算は親と同じです。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます（外部通信も含む）。
@@ -202,7 +205,8 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ### 制限
 
-- 子プロセスは一度に 1 つだけ動きます。子の外部通信は UDP だけで、宛先は IPv4 のアドレスで書きます（DNS なし）
+- 子プロセスは一度に 1 つだけ動きます。宛先は IPv4 のアドレスで書きます（DNS なし）
+- TCP は順序の違うセグメントを捨てる（再送を待つ）ため、損失の多い回線では遅くなります。輻輳制御はなく、送る量は相手の窓（最大 64 KiB）で決まります
 - ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
 - コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
 - 割込みを使わずポーリングで待つため、待っている間も CPU を使います
@@ -224,5 +228,5 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 ## 今後の作業
 
 SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
-子プロセスの同時実行と TCP・DNS、
+子プロセスの同時実行、DNS、TCP の輻輳制御と順序の違うセグメントの保持、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

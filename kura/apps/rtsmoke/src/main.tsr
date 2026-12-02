@@ -4,7 +4,7 @@
 use p2p_core.crypto
 use p2p_core.identity.Identity
 use p2p_core.endpoint.{Endpoint, Config, Event}
-use p2p_core.platform.SocketAddr
+use p2p_core.platform.{SocketAddr, TcpStream, TcpListener}
 use p2p_core.transport
 
 fn check(name: &str, ok: bool) {
@@ -85,6 +85,27 @@ fn main() {
     check("parent socket untouched", ps.try_recv(&mut pb).is_none())
     let n2 = std.process.Command.new("/bin/rtchild").args(&["net", "1"]).current_dir("/work").output().unwrap()
     check("child without KURA_NET has no network", String.from_utf8_lossy(n2.stdout.as_slice()).contains("socket=denied"))
+    // TCP（同じサーバの中の折り返し）
+    let l = TcpListener.bind(SocketAddr.localhost(0)).unwrap()
+    let c = TcpStream.connect(&l.local, 5000)
+    check("tcp connect", c.is_some())
+    let c = c.unwrap()
+    let a = l.accept(5000).unwrap()
+    let big = Vec.repeat_value(5u8, 300000)
+    check("tcp send 300 KB", c.write_all(big.as_slice()))
+    c.shutdown_write()
+    let got = a.read_to_end(20000).unwrap_or(Vec.new())
+    check("tcp receive 300 KB", got.len() == 300000 && got[299999] == 5u8)
+    check("tcp reply and close", a.write_all(b"bye") && { a.shutdown_write(); c.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"bye") })
+    check("tcp refused port", TcpStream.connect(&SocketAddr.localhost(1), 2000).is_none())
+    // 子の TCP：子の中の折り返しは使えるが、親の待受けには接続できない
+    let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
+    let tt = String.from_utf8_lossy(t1.stdout.as_slice())
+    println("RTSMOKE: child tcp: {}", tt.trim())
+    check("child tcp through the parent", tt.contains("tcp-loop=ok tcp-to-parent=denied"))
+    check("parent listener untouched", l.accept(100).is_none())
+    let t2 = std.process.Command.new("/bin/rtchild").args(&["tcp", "1"]).current_dir("/work").output().unwrap()
+    check("child without KURA_NET has no tcp", String.from_utf8_lossy(t2.stdout.as_slice()).contains("tcp=denied"))
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }

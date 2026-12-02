@@ -32,6 +32,8 @@ struct Nic {
     pending: Vec[([4]u8, Vec[u8])]
     ports: Vec[u16]
     inbox: Vec[(u16, [4]u8, u16, Vec[u8])]
+    /// 届いた TCP（送信元, 宛先, セグメント）
+    tcp_inbox: Vec[([4]u8, [4]u8, Vec[u8])]
 }
 
 static mut NIC: u64 = 0
@@ -177,7 +179,7 @@ pub fn init() {
     let ip = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
     let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
     let n = Nic { common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
-        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new() }
+        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -316,7 +318,13 @@ pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool {
     u.push(0u8)
     u.push(0u8)
     u.extend_from_slice(data)
-    let pkt = ip_packet(&ip, 17u8, u.as_slice())
+    send_ip(ip, 17u8, u.as_slice())
+}
+
+/// IP パケットを送る（宛先の MAC が分からなければ ARP で調べてから）
+pub fn send_ip(ip: [4]u8, proto: u8, payload: &[]u8) -> bool {
+    if !kura_rt.netif.present() { return false }
+    let pkt = ip_packet(&ip, proto, payload)
     let hop = next_hop(&ip)
     match mac_of(&hop) {
         Some(m) => { let f = eth(&m, 2048u16, pkt.as_slice()); send_frame(f.as_slice()) }
@@ -351,10 +359,14 @@ fn handle(f: &[]u8) {
     if ty != 2048u16 || p.len() < 20 { return }
     let ihl = ((p[0] & 15u8) as usize) * 4
     let total = ((p[2] as usize) << 8) | (p[3] as usize)
-    if p[9] != 17u8 || total > p.len() || ihl < 20 || total < ihl + 8 { return }
+    if (p[9] != 17u8 && p[9] != 6u8) || total > p.len() || ihl < 20 || total < ihl + 8 { return }
     let dst = [p[16], p[17], p[18], p[19]]
     if dst != nic().ip { return }
     let src = [p[12], p[13], p[14], p[15]]
+    if p[9] == 6u8 {
+        if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((src, dst, Vec.from_slice(&p[ihl..total]))) }
+        return
+    }
     let u = &p[ihl..total]
     let sport = ((u[0] as u16) << 8) | (u[1] as u16)
     let dport = ((u[2] as u16) << 8) | (u[3] as u16)
@@ -402,10 +414,16 @@ pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] {
     std.mem.replace(&mut nic().inbox, Vec.new())
 }
 
+pub fn poll_tcp() -> Vec[([4]u8, [4]u8, Vec[u8])] {
+    if !kura_rt.netif.present() { return Vec.new() }
+    let _ = pump()
+    std.mem.replace(&mut nic().tcp_inbox, Vec.new())
+}
+
 pub fn wait(timeout_ns: u64) {
     let end = sys.time_ns() + timeout_ns
     while sys.time_ns() < end {
-        if pump() || !nic().inbox.is_empty() { return }
+        if pump() || !nic().inbox.is_empty() || !nic().tcp_inbox.is_empty() { return }
         sys.yield_now()
     }
 }

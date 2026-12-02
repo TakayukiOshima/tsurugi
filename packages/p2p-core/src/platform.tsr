@@ -15,6 +15,13 @@ extern "C" {
     fn close(fd: i32) -> i32
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+    fn connect(fd: i32, addr: *const u8, len: u32) -> i32
+    fn listen(fd: i32, backlog: i32) -> i32
+    fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32
+    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize
+    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize
+    fn shutdown(fd: i32, how: i32) -> i32
+    fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32
 }
 
 const AF_INET: i32 = 2
@@ -24,6 +31,14 @@ const SO_REUSEADDR: i32 = 2
 const SO_BROADCAST: i32 = 6
 const SO_RCVBUF: i32 = 8
 const MSG_DONTWAIT: i32 = 64
+const SOCK_STREAM: i32 = 1
+const MSG_NOSIGNAL: i32 = 16384
+const F_GETFL: i32 = 3
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i32 = 2048
+const SHUT_WR: i32 = 1
+const POLLIN: u8 = 1
+const POLLOUT: u8 = 4
 
 /// IPv4 のアドレスとポート
 @derive(Clone, Copy, Debug, Eq, Hash)
@@ -135,6 +150,156 @@ impl UdpSocket {
 impl std.ops.Drop for UdpSocket {
     fn drop(&mut self) {
         // SAFETY: fd はこのソケットだけが所有し、ここで1回だけ閉じる
+        unsafe { let _ = close(self.fd) }
+    }
+}
+
+// ---------------- TCP ----------------
+
+/// 1 つの fd が events（POLLIN・POLLOUT）になるまで待つ
+fn wait_fd(fd: i32, events: u8, timeout_ms: i32) -> bool {
+    let mut pf = [0u8; 8]
+    pf[0] = (fd & 255) as u8
+    pf[1] = ((fd >> 8) & 255) as u8
+    pf[2] = ((fd >> 16) & 255) as u8
+    pf[3] = ((fd >> 24) & 255) as u8
+    pf[4] = events
+    // SAFETY: pf は struct pollfd 1 個
+    let r = unsafe { poll(&mut pf as *mut u8, 1, timeout_ms) }
+    r > 0 && pf[6] & (events | 8u8 | 16u8) != 0u8
+}
+
+/// 読んだ結果
+@derive(Debug)
+pub enum TcpRead {
+    Data(Vec[u8])
+    /// 相手が送るのを終えた
+    Eof
+    Timeout
+    Error
+}
+
+/// TCP の接続
+pub struct TcpStream {
+    fd: i32
+    pub peer: SocketAddr
+}
+
+impl TcpStream {
+    /// 接続する。timeout_ms までに接続できなければ None
+    pub fn connect(to: &SocketAddr, timeout_ms: i32) -> Option[TcpStream] {
+        // SAFETY: 長さを渡した固定長の領域だけを渡す
+        unsafe {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 { return None }
+            let fl = fcntl(fd, F_GETFL, 0)
+            let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK)
+            let raw = to.to_raw()
+            let r = connect(fd, &raw as *const u8, 16u32)
+            // 接続が終わる（または失敗する）まで待ち、相手のアドレスが取れるかで成否を見る
+            if r != 0 { let _ = wait_fd(fd, POLLOUT, timeout_ms) }
+            let mut out = [0u8; 16]
+            let mut len = 16u32
+            if getpeername(fd, &mut out as *mut u8, &mut len as *mut u32) != 0 { let _ = close(fd); return None }
+            let _ = fcntl(fd, F_SETFL, fl & !O_NONBLOCK)
+            Some(TcpStream { fd: fd, peer: SocketAddr.from_raw(&out) })
+        }
+    }
+
+    /// すべて送る（送り終えるまで待つ）
+    pub fn write_all(&self, data: &[]u8) -> bool {
+        let mut done = 0usize
+        while done < data.len() {
+            // SAFETY: data の残りの部分を渡す
+            let n = unsafe { send(self.fd, data.as_ptr().add(done), data.len() - done, MSG_NOSIGNAL) }
+            if n <= 0 { return false }
+            done += n as usize
+        }
+        true
+    }
+
+    /// 届いたものを読む（timeout_ms まで待つ）
+    pub fn read(&self, timeout_ms: i32) -> TcpRead {
+        if !wait_fd(self.fd, POLLIN, timeout_ms) { return TcpRead.Timeout }
+        let mut buf = Vec.repeat_value(0u8, 65536)
+        // SAFETY: buf は 65536 バイトの書込み可能な領域
+        let n = unsafe { recv(self.fd, buf.as_mut_ptr(), 65536, 0) }
+        if n < 0 { return TcpRead.Error }
+        if n == 0 { return TcpRead.Eof }
+        buf.truncate(n as usize)
+        TcpRead.Data(buf)
+    }
+
+    /// 相手が閉じるまで読む（全体で timeout_ms まで）
+    pub fn read_to_end(&self, timeout_ms: u64) -> Option[Vec[u8]] {
+        let end = std.time.unix_ms() + timeout_ms
+        let mut all = Vec.new()
+        loop {
+            let now = std.time.unix_ms()
+            if now >= end { return None }
+            match self.read((end - now) as i32) {
+                TcpRead.Data(d) => all.extend_from_slice(d.as_slice()),
+                TcpRead.Eof => return Some(all),
+                _ => return None,
+            }
+        }
+    }
+
+    /// 送る側を閉じる（相手には終わりが届く）
+    pub fn shutdown_write(&self) {
+        // SAFETY: fd はこの接続のもの
+        unsafe { let _ = shutdown(self.fd, SHUT_WR) }
+    }
+
+    pub fn fd(&self) -> i32 { self.fd }
+}
+
+impl std.ops.Drop for TcpStream {
+    fn drop(&mut self) {
+        // SAFETY: fd はこの接続だけが所有し、ここで1回だけ閉じる
+        unsafe { let _ = close(self.fd) }
+    }
+}
+
+/// TCP の待受け
+pub struct TcpListener {
+    fd: i32
+    pub local: SocketAddr
+}
+
+impl TcpListener {
+    /// 待ち受ける。port 0 なら空きポートを選ぶ
+    pub fn bind(addr: SocketAddr) -> Option[TcpListener] {
+        // SAFETY: 長さを渡した固定長の領域だけを渡す
+        unsafe {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            if fd < 0 { return None }
+            let one = 1i32
+            let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one as *const i32 as *const u8, 4u32)
+            let raw = addr.to_raw()
+            if bind(fd, &raw as *const u8, 16u32) != 0 || listen(fd, 16) != 0 { let _ = close(fd); return None }
+            let mut out = [0u8; 16]
+            let mut len = 16u32
+            let _ = getsockname(fd, &mut out as *mut u8, &mut len as *mut u32)
+            Some(TcpListener { fd: fd, local: SocketAddr.from_raw(&out) })
+        }
+    }
+
+    /// 接続を 1 つ受け付ける（timeout_ms まで待つ）
+    pub fn accept(&self, timeout_ms: i32) -> Option[TcpStream] {
+        if !wait_fd(self.fd, POLLIN, timeout_ms) { return None }
+        let mut out = [0u8; 16]
+        let mut len = 16u32
+        // SAFETY: out は 16 バイト
+        let fd = unsafe { accept(self.fd, &mut out as *mut u8, &mut len as *mut u32) }
+        if fd < 0 { return None }
+        Some(TcpStream { fd: fd, peer: SocketAddr.from_raw(&out) })
+    }
+}
+
+impl std.ops.Drop for TcpListener {
+    fn drop(&mut self) {
+        // SAFETY: fd はこの待受けだけが所有し、ここで1回だけ閉じる
         unsafe { let _ = close(self.fd) }
     }
 }
@@ -285,6 +450,25 @@ fn addr_parse_and_udp_loopback() {
     let from = s2.try_recv(&mut buf).unwrap()
     assert(buf == Vec.from_slice(b"ping") && from == s1.local)
     assert(s2.try_recv(&mut buf).is_none())
+}
+
+@test
+fn tcp_loopback() {
+    let l = TcpListener.bind(SocketAddr.localhost(0)).unwrap()
+    let c = TcpStream.connect(&l.local, 5000).unwrap()
+    let a = l.accept(5000).unwrap()
+    let big = Vec.repeat_value(7u8, 300000)
+    assert(c.write_all(big.as_slice()))
+    c.shutdown_write()
+    let got = a.read_to_end(10000).unwrap()
+    assert(got.len() == 300000 && got[299999] == 7u8)
+    assert(a.write_all(b"ok"))
+    a.shutdown_write()
+    assert(c.read_to_end(5000).unwrap() == Vec.from_slice(b"ok"))
+    // 待ち受けていないポートには接続できない
+    let port = l.local.port
+    std.mem.drop(l)
+    assert(TcpStream.connect(&SocketAddr.localhost(port), 2000).is_none())
 }
 
 @test

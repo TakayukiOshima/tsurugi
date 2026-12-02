@@ -30,6 +30,8 @@ pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] {
     if !present() { return Vec.new() }
     kura_rt.netclient.poll()
 }
+pub fn send_tcp(ip: [4]u8, seg: &[]u8) -> bool { if !present() { return false }; kura_rt.netclient.send_ip(ip, 6u8, seg) }
+pub fn poll_tcp() -> Vec[([4]u8, [4]u8, Vec[u8])] { if !present() { return Vec.new() }; kura_rt.netclient.poll_tcp() }
 /// 何か届くか timeout_ns が過ぎるまで待つ
 pub fn wait(timeout_ns: u64) {
     if present() { kura_rt.netclient.wait(timeout_ns) } else { sys.yield_now() }

@@ -1,8 +1,8 @@
-//! 外部通信（net 権限）：UDP で送り、返事を待つ。宛先は IPv4 のアドレスとポート（"192.0.2.1:9999"）で、名前の解決はしない。
+//! 外部通信（net 権限）：UDP と TCP。宛先は IPv4 のアドレスとポート（"192.0.2.1:9999"）で、名前の解決はしない。
 //! 送れるのは、マニフェストの `@permission(net, host = "…")` に書いた宛先だけ（Kura では親が検査し、Linux では
 //! 外部通信の権限がないアプリをネットワーク名前空間で切り離す）
 
-use p2p_core.platform.{UdpSocket, SocketAddr}
+use p2p_core.platform.{UdpSocket, SocketAddr, TcpStream}
 
 /// to に data を送り、そこからの返事を timeout_ms まで待つ
 pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
@@ -26,4 +26,18 @@ pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
 /// to に data を送るだけ（返事を待たない）
 pub fn send(to: &str, data: &[]u8) -> bool {
     match (SocketAddr.parse(to), UdpSocket.bind(SocketAddr.any(0))) { (Some(a), Some(s)) => s.send_to(data, &a), _ => false }
+}
+
+/// TCP で接続する（読み書きは TcpStream の write_all・read・read_to_end・shutdown_write）
+pub fn tcp_connect(to: &str, timeout_ms: u64) -> Option[TcpStream] {
+    let addr = SocketAddr.parse(to)?
+    TcpStream.connect(&addr, timeout_ms as i32)
+}
+
+/// TCP で接続して data を送り、送る側を閉じてから、相手が閉じるまでの返事を受け取る
+pub fn tcp_request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
+    let s = tcp_connect(to, timeout_ms)?
+    if !s.write_all(data) { return None }
+    s.shutdown_write()
+    s.read_to_end(timeout_ms)
 }

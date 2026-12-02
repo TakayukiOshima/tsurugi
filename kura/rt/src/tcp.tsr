@@ -1,0 +1,469 @@
+//! TCP（RFC 9293 の最小限）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK を返す）、
+//! go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN による終了と RST。TIME_WAIT は置かない（すぐに閉じる）。
+//! 127.0.0.0/8 と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
+//! ソケットの番号（fd）との対応は sock.tsr が持つ。ここでは接続を id で扱う
+
+use kura_libos.sys
+use kura_rt.netif
+
+const MSS: usize = 1400
+pub const SNDBUF: usize = 262144
+const RCVBUF: usize = 262144
+const RTO_INIT: u64 = 300000000
+const RTO_MAX: u64 = 4000000000
+const MAX_RETRIES: u32 = 8
+
+const FIN: u8 = 1
+const SYN: u8 = 2
+const RST: u8 = 4
+const PSH: u8 = 8
+const ACK: u8 = 16
+
+pub const CLOSED: u8 = 0
+pub const LISTEN: u8 = 1
+pub const SYN_SENT: u8 = 2
+pub const SYN_RCVD: u8 = 3
+pub const ESTABLISHED: u8 = 4
+pub const FIN_WAIT1: u8 = 5
+pub const FIN_WAIT2: u8 = 6
+pub const CLOSE_WAIT: u8 = 7
+pub const CLOSING: u8 = 8
+pub const LAST_ACK: u8 = 9
+
+struct Tcb {
+    id: i32
+    state: u8
+    lip: [4]u8
+    lport: u16
+    rip: [4]u8
+    rport: u16
+    iss: u32
+    snd_una: u32
+    snd_nxt: u32
+    snd_wnd: u32
+    rcv_nxt: u32
+    /// snd_una から先のデータ（送ったが確認されていないもの＋まだ送っていないもの）
+    sendq: Vec[u8]
+    recvq: Vec[u8]
+    fin_wanted: bool
+    fin_sent: bool
+    fin_seq: u32
+    peer_fin: bool
+    err: bool
+    rto: u64
+    deadline: u64
+    retries: u32
+    /// 受動オープンでできた接続の、待受けの id（なければ -1）
+    listener: i32
+    backlog: Vec[i32]
+    /// アプリが閉じた（閉じ終わったら表から消す）
+    released: bool
+}
+
+struct Stack { tcbs: Vec[Tcb], next_id: i32, lo: Vec[([4]u8, [4]u8, Vec[u8])] }
+
+static mut STACK: u64 = 0
+
+fn st() -> &'static mut Stack {
+    // SAFETY: 単一スレッド。初回に作る
+    unsafe {
+        if STACK == 0 { STACK = std.boxed.Box.into_raw(std.boxed.Box.new(Stack { tcbs: Vec.new(), next_id: 1, lo: Vec.new() })) as u64 }
+        &mut *(STACK as *mut Stack)
+    }
+}
+
+fn idx(id: i32) -> Option[usize] {
+    let s = st()
+    let mut i = 0usize
+    while i < s.tcbs.len() { if s.tcbs[i].id == id { return Some(i) }; i += 1 }
+    None
+}
+
+fn tcb(id: i32) -> Option[&'static mut Tcb] { match idx(id) { Some(i) => Some(&mut st().tcbs[i]), None => None } }
+
+fn lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
+fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
+
+fn is_local(ip: [4]u8) -> bool { ip[0] == 127u8 || ip == netif.local_ip() }
+
+fn new_tcb(state: u8) -> Tcb {
+    let s = st()
+    let id = s.next_id
+    s.next_id += 1
+    let iss = (sys.rdtsc() as u32).wrapping_mul(2654435761u32)
+    Tcb { id: id, state: state, lip: [0u8; 4], lport: 0, rip: [0u8; 4], rport: 0, iss: iss, snd_una: iss, snd_nxt: iss, snd_wnd: 65535, rcv_nxt: 0,
+        sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: RTO_INIT, deadline: 0,
+        retries: 0, listener: -1, backlog: Vec.new(), released: false }
+}
+
+// ---------------- 送信 ----------------
+
+fn csum(src: [4]u8, dst: [4]u8, seg: &[]u8) -> u16 {
+    let mut s = 0u32
+    s += ((src[0] as u32) << 8) | (src[1] as u32)
+    s += ((src[2] as u32) << 8) | (src[3] as u32)
+    s += ((dst[0] as u32) << 8) | (dst[1] as u32)
+    s += ((dst[2] as u32) << 8) | (dst[3] as u32)
+    s += 6u32
+    s += seg.len() as u32
+    let mut i = 0usize
+    while i + 1 < seg.len() { s += ((seg[i] as u32) << 8) | (seg[i + 1] as u32); i += 2 }
+    if i < seg.len() { s += (seg[i] as u32) << 8 }
+    while s > 65535u32 { s = (s & 65535u32) + (s >> 16) }
+    !(s as u16)
+}
+
+fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
+
+fn raw(lip: [4]u8, rip: [4]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) {
+    let mut v = Vec.new()
+    v.push((sport >> 8) as u8); v.push(sport as u8)
+    v.push((dport >> 8) as u8); v.push(dport as u8)
+    push32(&mut v, seq)
+    push32(&mut v, ack)
+    let syn = flags & SYN != 0u8
+    v.push(if syn { 96u8 } else { 80u8 })
+    v.push(flags)
+    v.push((wnd >> 8) as u8); v.push(wnd as u8)
+    v.push(0u8); v.push(0u8); v.push(0u8); v.push(0u8)
+    if syn { v.push(2u8); v.push(4u8); v.push((MSS >> 8) as u8); v.push(MSS as u8) }
+    v.extend_from_slice(data)
+    let c = csum(lip, rip, v.as_slice())
+    v[16] = (c >> 8) as u8
+    v[17] = c as u8
+    if is_local(rip) { st().lo.push((lip, rip, v)) } else { let _ = netif.send_tcp(rip, v.as_slice()) }
+}
+
+fn emit(t: &Tcb, flags: u8, seq: u32, data: &[]u8) {
+    let room = if t.recvq.len() < RCVBUF { RCVBUF - t.recvq.len() } else { 0 }
+    let wnd = if room > 65535 { 65535u16 } else { room as u16 }
+    raw(t.lip, t.rip, t.lport, t.rport, seq, t.rcv_nxt, flags, wnd, data)
+}
+
+fn arm(t: &mut Tcb) { if t.deadline == 0 { t.deadline = sys.time_ns() + t.rto } }
+
+/// 送れるだけ送る（データと FIN）
+fn output(t: &mut Tcb) {
+    let s = t.state
+    if s != ESTABLISHED && s != CLOSE_WAIT && s != FIN_WAIT1 && s != CLOSING && s != LAST_ACK { return }
+    let wnd = if t.snd_wnd > 65536u32 { 65536usize } else { t.snd_wnd as usize }
+    loop {
+        if t.fin_sent { break }
+        let off = t.snd_nxt.wrapping_sub(t.snd_una) as usize
+        if off >= t.sendq.len() { break }
+        if off >= wnd { arm(t); break }
+        let mut n = t.sendq.len() - off
+        if n > MSS { n = MSS }
+        if n > wnd - off { n = wnd - off }
+        let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
+        emit(t, ACK | PSH, t.snd_nxt, chunk.as_slice())
+        t.snd_nxt = t.snd_nxt.wrapping_add(n as u32)
+        arm(t)
+    }
+    let off = t.snd_nxt.wrapping_sub(t.snd_una) as usize
+    if t.fin_wanted && !t.fin_sent && off >= t.sendq.len() {
+        t.fin_seq = t.snd_nxt
+        emit(t, FIN | ACK, t.snd_nxt, &[])
+        t.snd_nxt = t.snd_nxt.wrapping_add(1)
+        t.fin_sent = true
+        if t.state == ESTABLISHED { t.state = FIN_WAIT1 } else if t.state == CLOSE_WAIT { t.state = LAST_ACK }
+        arm(t)
+    }
+}
+
+// ---------------- 受信 ----------------
+
+fn rd16(b: &[]u8, i: usize) -> u16 { ((b[i] as u16) << 8) | (b[i + 1] as u16) }
+fn rd32(b: &[]u8, i: usize) -> u32 { ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32) }
+
+fn input(src: [4]u8, dst: [4]u8, seg: &[]u8) {
+    if seg.len() < 20 || csum(src, dst, seg) != 0u16 { return }
+    let sport = rd16(seg, 0)
+    let dport = rd16(seg, 2)
+    let seq = rd32(seg, 4)
+    let ack = rd32(seg, 8)
+    let hl = ((seg[12] >> 4) as usize) * 4
+    let flags = seg[13]
+    let wnd = rd16(seg, 14) as u32
+    if hl < 20 || hl > seg.len() { return }
+    let data = &seg[hl..seg.len()]
+    // 接続を探す（なければ待受け）
+    let s = st()
+    let mut found: Option[usize] = None
+    let mut lis: Option[usize] = None
+    let mut i = 0usize
+    while i < s.tcbs.len() {
+        let t = &s.tcbs[i]
+        if t.state != CLOSED && t.state != LISTEN && t.lport == dport && t.rport == sport && t.rip == src { found = Some(i) }
+        if t.state == LISTEN && t.lport == dport { lis = Some(i) }
+        i += 1
+    }
+    let ti = match found {
+        Some(x) => x,
+        None => {
+            if flags & RST != 0u8 { return }
+            match lis {
+                Some(l) => {
+                    if flags & SYN == 0u8 || flags & ACK != 0u8 {
+                        if flags & ACK != 0u8 { raw(dst, src, dport, sport, ack, 0, RST, 0, &[]) }
+                        return
+                    }
+                    if st().tcbs[l].backlog.len() >= 64 { return }
+                    let lid = st().tcbs[l].id
+                    let mut t = new_tcb(SYN_RCVD)
+                    t.lip = dst; t.lport = dport; t.rip = src; t.rport = sport
+                    t.rcv_nxt = seq.wrapping_add(1)
+                    t.snd_wnd = wnd
+                    t.listener = lid
+                    emit(&t, SYN | ACK, t.iss, &[])
+                    t.snd_nxt = t.iss.wrapping_add(1)
+                    arm(&mut t)
+                    st().tcbs.push(t)
+                }
+                None => {
+                    // 相手のない宛先：RST を返す
+                    if flags & ACK != 0u8 { raw(dst, src, dport, sport, ack, 0, RST, 0, &[]) }
+                    else { raw(dst, src, dport, sport, 0, seq.wrapping_add(data.len() as u32).wrapping_add(if flags & SYN != 0u8 { 1 } else { 0 }), RST | ACK, 0, &[]) }
+                }
+            }
+            return
+        }
+    }
+    let t = &mut st().tcbs[ti]
+    if t.state == SYN_SENT {
+        if flags & ACK != 0u8 && ack != t.snd_nxt { if flags & RST == 0u8 { raw(dst, src, dport, sport, ack, 0, RST, 0, &[]) }; return }
+        if flags & RST != 0u8 { if flags & ACK != 0u8 { t.err = true; t.state = CLOSED; t.deadline = 0 }; return }
+        if flags & SYN != 0u8 && flags & ACK != 0u8 {
+            t.rcv_nxt = seq.wrapping_add(1)
+            t.snd_una = ack
+            t.snd_wnd = wnd
+            t.state = ESTABLISHED
+            t.deadline = 0
+            t.retries = 0
+            t.rto = RTO_INIT
+            emit(t, ACK, t.snd_nxt, &[])
+            output(t)
+        }
+        return
+    }
+    if flags & RST != 0u8 {
+        // 受信窓の中の RST だけを受け入れる
+        if seq == t.rcv_nxt || (le(t.rcv_nxt, seq) && lt(seq, t.rcv_nxt.wrapping_add(RCVBUF as u32))) {
+            if t.state != CLOSED { t.err = !(t.released || t.state == LAST_ACK || t.state == CLOSING) }
+            t.state = CLOSED
+            t.deadline = 0
+        }
+        return
+    }
+    if flags & SYN != 0u8 {
+        // 再送された SYN：こちらの SYN+ACK（または ACK）をもう一度送る
+        if t.state == SYN_RCVD { emit(t, SYN | ACK, t.iss, &[]) } else { emit(t, ACK, t.snd_nxt, &[]) }
+        return
+    }
+    if flags & ACK == 0u8 { return }
+    // ---- ACK ----
+    if lt(t.snd_una, ack) && le(ack, t.snd_nxt) {
+        let mut n = ack.wrapping_sub(t.snd_una) as usize
+        if t.snd_una == t.iss { n -= 1 }   // SYN の分
+        let fin_acked = t.fin_sent && ack == t.fin_seq.wrapping_add(1)
+        if fin_acked { n -= 1 }
+        if n > t.sendq.len() { n = t.sendq.len() }
+        t.sendq.drain_front(n)
+        t.snd_una = ack
+        t.retries = 0
+        t.rto = RTO_INIT
+        t.deadline = if t.snd_una != t.snd_nxt { sys.time_ns() + t.rto } else { 0 }
+        if t.state == SYN_RCVD {
+            t.state = ESTABLISHED
+            let l = t.listener
+            let me = t.id
+            match tcb(l) { Some(x) => if x.state == LISTEN { x.backlog.push(me) }, None => {} }
+        }
+        let t = &mut st().tcbs[ti]
+        if fin_acked {
+            if t.state == FIN_WAIT1 { t.state = FIN_WAIT2 }
+            else if t.state == CLOSING || t.state == LAST_ACK { t.state = CLOSED; t.deadline = 0 }
+        }
+    }
+    let t = &mut st().tcbs[ti]
+    if t.state == SYN_RCVD { return }
+    t.snd_wnd = wnd
+    // ---- データと FIN ----
+    let has_fin = flags & FIN != 0u8
+    if !data.is_empty() || has_fin {
+        if seq == t.rcv_nxt && !t.peer_fin {
+            let room = if t.recvq.len() < RCVBUF { RCVBUF - t.recvq.len() } else { 0 }
+            let take = if data.len() < room { data.len() } else { room }
+            t.recvq.extend_from_slice(&data[0..take])
+            t.rcv_nxt = t.rcv_nxt.wrapping_add(take as u32)
+            if has_fin && take == data.len() {
+                t.rcv_nxt = t.rcv_nxt.wrapping_add(1)
+                t.peer_fin = true
+                if t.state == ESTABLISHED { t.state = CLOSE_WAIT }
+                else if t.state == FIN_WAIT1 { t.state = CLOSING }
+                else if t.state == FIN_WAIT2 { t.state = CLOSED; t.deadline = 0 }
+            }
+        }
+        emit(t, ACK, t.snd_nxt, &[])
+    }
+    output(t)
+}
+
+/// 届いたもの（折り返し・ネットワーク）を処理し、再送の時間を見る。閉じ終わったものを片付ける
+pub fn tick() {
+    let mut rounds = 0
+    loop {
+        let lo = std.mem.replace(&mut st().lo, Vec.new())
+        let net = netif.poll_tcp()
+        if lo.is_empty() && net.is_empty() { break }
+        for x in lo.iter() { input(x.0, x.1, x.2.as_slice()) }
+        for x in net.iter() { input(x.0, x.1, x.2.as_slice()) }
+        rounds += 1
+        if rounds > 64 { break }
+    }
+    let now = sys.time_ns()
+    let s = st()
+    let mut i = 0usize
+    while i < s.tcbs.len() {
+        let t = &mut s.tcbs[i]
+        if t.deadline != 0 && now >= t.deadline {
+            t.retries += 1
+            if t.retries > MAX_RETRIES {
+                t.err = true
+                t.state = CLOSED
+                t.deadline = 0
+                raw(t.lip, t.rip, t.lport, t.rport, t.snd_nxt, t.rcv_nxt, RST | ACK, 0, &[])
+            } else {
+                t.rto = if t.rto * 2 > RTO_MAX { RTO_MAX } else { t.rto * 2 }
+                t.deadline = now + t.rto
+                if t.state == SYN_SENT { emit(t, SYN, t.iss, &[]) }
+                else if t.state == SYN_RCVD { emit(t, SYN | ACK, t.iss, &[]) }
+                else {
+                    // go-back-N：確認されていないところから送り直す（窓が 0 なら 1 区切り分を送って窓を確かめる）
+                    t.snd_nxt = t.snd_una
+                    if t.fin_sent && le(t.snd_una, t.fin_seq) { t.fin_sent = false }
+                    let w = t.snd_wnd
+                    if t.snd_wnd == 0u32 { t.snd_wnd = MSS as u32 }
+                    t.deadline = 0
+                    output(t)
+                    t.snd_wnd = w
+                    if t.deadline == 0 { t.deadline = now + t.rto }
+                }
+            }
+        }
+        i += 1
+    }
+    // アプリが閉じ、相手とのやり取りも終わったもの
+    let mut k = 0usize
+    while k < s.tcbs.len() {
+        if s.tcbs[k].released && s.tcbs[k].state == CLOSED { let _ = s.tcbs.remove(k) } else { k += 1 }
+    }
+}
+
+// ---------------- ソケット層からの操作 ----------------
+
+pub fn open() -> i32 { let t = new_tcb(CLOSED); let id = t.id; st().tcbs.push(t); id }
+
+/// 使っていないポートか（待受け・接続のどちらも）
+pub fn port_free(port: u16) -> bool { for t in st().tcbs.iter() { if t.lport == port { return false } }; true }
+
+pub fn bind(id: i32, port: u16) -> bool {
+    if !port_free(port) { return false }
+    match tcb(id) { Some(t) => { t.lport = port; true }, None => false }
+}
+
+pub fn listen(id: i32) -> bool {
+    match tcb(id) { Some(t) => { if t.state != CLOSED || t.lport == 0u16 { return false }; t.state = LISTEN; true }, None => false }
+}
+
+/// 待受けに届いた接続を 1 つ取り出す（待たない）
+pub fn accept(id: i32) -> Option[(i32, [4]u8, u16)] {
+    let t = tcb(id)?
+    if t.state != LISTEN || t.backlog.is_empty() { return None }
+    let c = t.backlog.remove(0)
+    let x = tcb(c)?
+    Some((c, x.rip, x.rport))
+}
+
+/// 接続を始める（待たない）。lport が 0 なら呼出し側が先に bind しておく
+pub fn connect(id: i32, ip: [4]u8, port: u16) -> bool {
+    let t = match tcb(id) { Some(t) => t, None => return false }
+    if t.state != CLOSED || t.lport == 0u16 { return false }
+    t.rip = ip
+    t.rport = port
+    t.lip = if ip[0] == 127u8 { [127u8, 0u8, 0u8, 1u8] } else { netif.local_ip() }
+    t.state = SYN_SENT
+    emit(t, SYN, t.iss, &[])
+    t.snd_nxt = t.iss.wrapping_add(1)
+    arm(t)
+    true
+}
+
+pub fn state(id: i32) -> u8 { match tcb(id) { Some(t) => t.state, None => CLOSED } }
+pub fn failed(id: i32) -> bool { match tcb(id) { Some(t) => t.err, None => true } }
+pub fn local(id: i32) -> ([4]u8, u16) { match tcb(id) { Some(t) => (t.lip, t.lport), None => ([0u8; 4], 0) } }
+pub fn peer(id: i32) -> ([4]u8, u16) { match tcb(id) { Some(t) => (t.rip, t.rport), None => ([0u8; 4], 0) } }
+
+/// 送る（入るだけ送信列に入れる）。入れたバイト数、送れない状態なら -1
+pub fn send(id: i32, data: &[]u8) -> isize {
+    let t = match tcb(id) { Some(t) => t, None => return -1 }
+    if t.err || t.fin_wanted || (t.state != ESTABLISHED && t.state != CLOSE_WAIT) { return -1 }
+    let room = if t.sendq.len() < SNDBUF { SNDBUF - t.sendq.len() } else { 0 }
+    let n = if data.len() < room { data.len() } else { room }
+    t.sendq.extend_from_slice(&data[0..n])
+    output(t)
+    n as isize
+}
+
+/// 受け取る（待たない）。データ、終わり（空の Vec）、まだない（None）。壊れた接続は Some(Err)
+pub enum Recv { Data(Vec[u8]), Eof, WouldBlock, Error }
+
+pub fn recv(id: i32, max: usize) -> Recv {
+    let t = match tcb(id) { Some(t) => t, None => return Recv.Error }
+    if !t.recvq.is_empty() {
+        let n = if t.recvq.len() < max { t.recvq.len() } else { max }
+        let v = Vec.from_slice(&t.recvq.as_slice()[0..n])
+        t.recvq.drain_front(n)
+        // 窓が開いたことを知らせる
+        if t.state == ESTABLISHED || t.state == FIN_WAIT1 || t.state == FIN_WAIT2 { emit(t, ACK, t.snd_nxt, &[]) }
+        return Recv.Data(v)
+    }
+    if t.err { return Recv.Error }
+    if t.peer_fin || t.state == CLOSED { return Recv.Eof }
+    Recv.WouldBlock
+}
+
+pub fn readable(id: i32) -> bool {
+    match tcb(id) {
+        Some(t) => !t.recvq.is_empty() || t.peer_fin || t.err || (t.state == CLOSED && t.lport != 0u16 && t.rport != 0u16) || (t.state == LISTEN && !t.backlog.is_empty()),
+        None => true,
+    }
+}
+
+pub fn writable(id: i32) -> bool {
+    match tcb(id) {
+        // 閉じている（接続していない・失敗した）ソケットもすぐに返す（Linux と同じく POLLOUT。接続の成否は getpeername で見る）
+        Some(t) => t.err || ((t.state == ESTABLISHED || t.state == CLOSE_WAIT) && t.sendq.len() < SNDBUF) || t.state == CLOSED,
+        None => true,
+    }
+}
+
+/// 送る側を閉じる（FIN）
+pub fn shutdown(id: i32) {
+    match tcb(id) { Some(t) => { if t.state == ESTABLISHED || t.state == CLOSE_WAIT { t.fin_wanted = true; output(t) } }, None => {} }
+}
+
+/// アプリが閉じる。接続中なら FIN を送って、終わったら消す。待受けなら、まだ受け取っていない接続も閉じる
+pub fn close(id: i32) {
+    let i = match idx(id) { Some(i) => i, None => return }
+    let t = &mut st().tcbs[i]
+    t.released = true
+    if t.state == LISTEN {
+        let b = std.mem.replace(&mut t.backlog, Vec.new())
+        t.state = CLOSED
+        for c in b.iter() { close(*c) }
+        return
+    }
+    if t.state == SYN_SENT || t.state == SYN_RCVD { raw(t.lip, t.rip, t.lport, t.rport, t.snd_nxt, t.rcv_nxt, RST | ACK, 0, &[]); t.state = CLOSED; t.deadline = 0; return }
+    if t.state == ESTABLISHED || t.state == CLOSE_WAIT { t.fin_wanted = true; output(t) }
+}
