@@ -1,0 +1,281 @@
+//! HTTP/2 のクライアント（RFC 9113）。TLS の ALPN で h2 に決まった接続で、1 つのストリームで 1 つの要求をする。
+//! ヘッダは HPACK（p2p_core.hpack）、流量制御は送受信の両方、SETTINGS・PING・WINDOW_UPDATE・RST_STREAM・GOAWAY に答える。
+//! サーバプッシュは使わない（SETTINGS_ENABLE_PUSH = 0）。優先度は送らない
+
+use p2p_core.platform.TcpRead
+use p2p_core.tls.client.TlsStream
+use p2p_core.http.{Url, Response}
+use p2p_core.hpack
+
+const PREFACE: &str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+const DATA: u8 = 0
+const HEADERS: u8 = 1
+const RST_STREAM: u8 = 3
+const SETTINGS: u8 = 4
+const PUSH_PROMISE: u8 = 5
+const PING: u8 = 6
+const GOAWAY: u8 = 7
+const WINDOW_UPDATE: u8 = 8
+const CONTINUATION: u8 = 9
+const END_STREAM: u8 = 1
+const ACK: u8 = 1
+const END_HEADERS: u8 = 4
+const PADDED: u8 = 8
+const PRIORITY: u8 = 32
+/// 受け取る側の窓（16 MiB）と、受け取れる枠の大きさ
+const RECV_WINDOW: u32 = 16777216
+const MAX_FRAME: usize = 16384
+
+pub fn frame(ty: u8, flags: u8, stream: u32, payload: &[]u8) -> Vec[u8] {
+    let n = payload.len()
+    let mut f = Vec.from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8, ty, flags, (stream >> 24) as u8 & 127u8, (stream >> 16) as u8, (stream >> 8) as u8, stream as u8])
+    f.extend_from_slice(payload)
+    f
+}
+
+fn u32be(b: &[]u8, i: usize) -> u32 { ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32) }
+
+/// 接続を流れるものの状態
+struct Conn {
+    tls: TlsStream
+    rx: Vec[u8]
+    deadline: u64
+    max_frame: usize
+    init_window: i64
+    conn_window: i64
+    stream_window: i64
+    consumed_conn: u32
+    consumed_stream: u32
+    decoder: hpack.Decoder
+    // 応答
+    block: Vec[u8]
+    in_block: bool
+    block_end_stream: bool
+    status: u16
+    headers: Vec[(String, String)]
+    body: Vec[u8]
+    done: bool
+}
+
+/// 枠を 1 つ読む（種類, フラグ, ストリーム, 中身）
+fn read_frame(c: &mut Conn) -> Result[(u8, u8, u32, Vec[u8]), String] {
+    loop {
+        if c.rx.len() >= 9 {
+            let n = ((c.rx[0] as usize) << 16) | ((c.rx[1] as usize) << 8) | (c.rx[2] as usize)
+            if n > MAX_FRAME { return Err(String.from("frame-too-large")) }
+            if c.rx.len() >= 9 + n {
+                let ty = c.rx[3]
+                let fl = c.rx[4]
+                let sid = u32be(c.rx.as_slice(), 5) & 0x7fffffffu32
+                let p = Vec.from_slice(&c.rx.as_slice()[9..9 + n])
+                c.rx.drain_front(9 + n)
+                return Ok((ty, fl, sid, p))
+            }
+        }
+        let now = std.time.unix_ms()
+        if now >= c.deadline { return Err(String.from("timeout")) }
+        match c.tls.read(c.deadline - now) {
+            TcpRead.Data(d) => c.rx.extend_from_slice(d.as_slice()),
+            TcpRead.Timeout => return Err(String.from("timeout")),
+            _ => return Err(String.from("connection-closed")),
+        }
+    }
+}
+
+fn send(c: &mut Conn, f: Vec[u8]) -> Result[(), String] { if c.tls.write_all(f.as_slice()) { Ok(()) } else { Err(String.from("write-failed")) } }
+
+/// ヘッダの塊を 1 つ処理する（最初のものは状態とヘッダ、1xx は読み飛ばし、本文のあとのものは trailer）
+fn finish_block(c: &mut Conn) -> Result[(), String] {
+    let blk = std.mem.replace(&mut c.block, Vec.new())
+    let hs = c.decoder.decode(blk.as_slice())?
+    if c.status == 0u16 || (c.status >= 100u16 && c.status < 200u16) {
+        let mut st = 0u16
+        let mut rest = Vec.new()
+        for h in hs.iter() {
+            if h.0.as_str() == ":status" { st = h.1.parse[u16]().unwrap_or(0) }
+            else if h.0.starts_with(":") { return Err(String.from("bad-pseudo-header")) }
+            else { rest.push(h.clone()) }
+        }
+        if st < 100u16 || st > 999u16 { return Err(String.from("bad-status")) }
+        c.status = st
+        if st >= 200u16 { c.headers = rest }
+    } else {
+        for h in hs.iter() { if !h.0.starts_with(":") { c.headers.push(h.clone()) } }
+    }
+    if c.block_end_stream { c.done = true }
+    Ok(())
+}
+
+/// 届いた枠を 1 つ処理する
+fn handle(c: &mut Conn, ty: u8, fl: u8, sid: u32, p: Vec[u8]) -> Result[(), String] {
+    if c.in_block && ty != CONTINUATION { return Err(String.from("expected-continuation")) }
+    if ty == SETTINGS {
+        if sid != 0u32 { return Err(String.from("bad-settings")) }
+        if fl & ACK != 0u8 { return Ok(()) }
+        if p.len() % 6 != 0 { return Err(String.from("bad-settings")) }
+        let mut i = 0usize
+        while i < p.len() {
+            let id = ((p[i] as u16) << 8) | (p[i + 1] as u16)
+            let v = u32be(p.as_slice(), i + 2)
+            if id == 4u16 {
+                if v > 0x7fffffffu32 { return Err(String.from("bad-window")) }
+                c.stream_window += (v as i64) - c.init_window
+                c.init_window = v as i64
+            }
+            if id == 5u16 { if v < 16384u32 || v > 16777215u32 { return Err(String.from("bad-max-frame")) }; c.max_frame = v as usize }
+            i += 6
+        }
+        return send(c, frame(SETTINGS, ACK, 0, &[]))
+    }
+    if ty == PING { if p.len() != 8 { return Err(String.from("bad-ping")) }; if fl & ACK == 0u8 { return send(c, frame(PING, ACK, 0, p.as_slice())) }; return Ok(()) }
+    if ty == WINDOW_UPDATE {
+        if p.len() != 4 { return Err(String.from("bad-window-update")) }
+        let inc = (u32be(p.as_slice(), 0) & 0x7fffffffu32) as i64
+        if sid == 0u32 { c.conn_window += inc } else if sid == 1u32 { c.stream_window += inc }
+        return Ok(())
+    }
+    if ty == GOAWAY {
+        if p.len() < 8 { return Err(String.from("bad-goaway")) }
+        let last = u32be(p.as_slice(), 0) & 0x7fffffffu32
+        if last < 1u32 && !c.done { return Err(format("goaway-{}", u32be(p.as_slice(), 4))) }
+        return Ok(())
+    }
+    if ty == PUSH_PROMISE { return Err(String.from("unexpected-push")) }
+    if ty == RST_STREAM { if sid == 1u32 { return Err(format("stream-reset-{}", if p.len() >= 4 { u32be(p.as_slice(), 0) } else { 0 })) }; return Ok(()) }
+    if sid != 1u32 { return Ok(()) }
+    if ty == HEADERS || ty == CONTINUATION {
+        let mut d = p.as_slice()
+        if ty == HEADERS {
+            if fl & PADDED != 0u8 { if d.is_empty() || (d[0] as usize) >= d.len() { return Err(String.from("bad-padding")) }; let pad = d[0] as usize; d = &d[1..d.len() - pad] }
+            if fl & PRIORITY != 0u8 { if d.len() < 5 { return Err(String.from("bad-priority")) }; d = &d[5..d.len()] }
+            c.block_end_stream = fl & END_STREAM != 0u8
+        } else if !c.in_block { return Err(String.from("unexpected-continuation")) }
+        c.block.extend_from_slice(d)
+        if c.block.len() > 1048576 { return Err(String.from("headers-too-large")) }
+        if fl & END_HEADERS != 0u8 { c.in_block = false; return finish_block(c) }
+        c.in_block = true
+        return Ok(())
+    }
+    if ty == DATA {
+        if c.status < 200u16 { return Err(String.from("data-before-headers")) }
+        let mut d = p.as_slice()
+        if fl & PADDED != 0u8 { if d.is_empty() || (d[0] as usize) >= d.len() { return Err(String.from("bad-padding")) }; let pad = d[0] as usize; d = &d[1..d.len() - pad] }
+        c.body.extend_from_slice(d)
+        if c.body.len() > p2p_core.http.MAX_BODY { return Err(String.from("body-too-large")) }
+        // 受け取った分の窓を返す（1 MiB ごと）
+        c.consumed_conn += p.len() as u32
+        c.consumed_stream += p.len() as u32
+        if c.consumed_conn >= 1048576u32 {
+            let n = c.consumed_conn
+            c.consumed_conn = 0
+            send(c, frame(WINDOW_UPDATE, 0, 0, &[(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]))?
+        }
+        if c.consumed_stream >= 1048576u32 && fl & END_STREAM == 0u8 {
+            let n = c.consumed_stream
+            c.consumed_stream = 0
+            send(c, frame(WINDOW_UPDATE, 0, 1, &[(n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8]))?
+        }
+        if fl & END_STREAM != 0u8 { c.done = true }
+        return Ok(())
+    }
+    Ok(())
+}
+
+/// 接続を問わないヘッダ（HTTP/2 では送ってはいけないもの）
+fn hop_by_hop(n: &str) -> bool { n == "connection" || n == "keep-alive" || n == "proxy-connection" || n == "transfer-encoding" || n == "upgrade" || n == "host" || n == "te" || n == "content-length" }
+
+/// h2 に決まった TLS の接続で要求を 1 つ送り、応答を受け取る
+pub fn request(tls: TlsStream, url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64) -> Result[Response, String] {
+    let mut c = Conn { tls: tls, rx: Vec.new(), deadline: std.time.unix_ms() + timeout_ms, max_frame: 16384, init_window: 65535, conn_window: 65535, stream_window: 65535,
+        consumed_conn: 0, consumed_stream: 0, decoder: hpack.Decoder.new(4096), block: Vec.new(), in_block: false, block_end_stream: false, status: 0, headers: Vec.new(), body: Vec.new(), done: false }
+    // 接続の始め：前置き、SETTINGS（プッシュなし・受信の窓）、接続の窓を広げる
+    let mut start = Vec.from_slice(PREFACE.as_bytes())
+    start.extend_from_slice(frame(SETTINGS, 0, 0, &[0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, (RECV_WINDOW >> 24) as u8, (RECV_WINDOW >> 16) as u8, (RECV_WINDOW >> 8) as u8, RECV_WINDOW as u8]).as_slice())
+    let inc = RECV_WINDOW - 65535u32
+    start.extend_from_slice(frame(WINDOW_UPDATE, 0, 0, &[(inc >> 24) as u8, (inc >> 16) as u8, (inc >> 8) as u8, inc as u8]).as_slice())
+    send(&mut c, start)?
+    // ヘッダ（疑似ヘッダが先、名前は小文字）
+    let mut hs = Vec.from_slice(&[(String.from(":method"), String.from(method)), (String.from(":scheme"), String.from("https")),
+        (String.from(":authority"), url.host_header()), (String.from(":path"), url.path.clone())])
+    let mut has_ua = false
+    for h in headers.iter() {
+        let n = h.0.to_lowercase()
+        if hop_by_hop(n.as_str()) || h.1.contains("\r") || h.1.contains("\n") || n.contains(":") { continue }
+        if n.as_str() == "user-agent" { has_ua = true }
+        hs.push((n, h.1.clone()))
+    }
+    if !has_ua { hs.push((String.from("user-agent"), String.from("tsumugi/0.1"))) }
+    if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" { hs.push((String.from("content-length"), format("{}", body.len()))) }
+    let block = hpack.encode(&hs)
+    let mut off = 0usize
+    let mut first = true
+    loop {
+        let n = if block.len() - off > c.max_frame { c.max_frame } else { block.len() - off }
+        let last = off + n >= block.len()
+        let ty = if first { HEADERS } else { CONTINUATION }
+        let fl = (if last { END_HEADERS } else { 0u8 }) | (if first && body.is_empty() { END_STREAM } else { 0u8 })
+        send(&mut c, frame(ty, fl, 1, &block.as_slice()[off..off + n]))?
+        off += n
+        first = false
+        if last { break }
+    }
+    // 本文（相手の窓と枠の大きさに合わせて送る）
+    let mut sent = 0usize
+    while sent < body.len() {
+        let allow = { let w = if c.conn_window < c.stream_window { c.conn_window } else { c.stream_window }; if w < 0 { 0usize } else { w as usize } }
+        if allow == 0 {
+            let (ty, fl, sid, p) = read_frame(&mut c)?
+            handle(&mut c, ty, fl, sid, p)?
+            continue
+        }
+        let mut n = body.len() - sent
+        if n > allow { n = allow }
+        if n > c.max_frame { n = c.max_frame }
+        let end = sent + n >= body.len()
+        send(&mut c, frame(DATA, if end { END_STREAM } else { 0u8 }, 1, &body[sent..sent + n]))?
+        c.conn_window -= n as i64
+        c.stream_window -= n as i64
+        sent += n
+    }
+    // 応答
+    while !c.done {
+        let (ty, fl, sid, p) = read_frame(&mut c)?
+        handle(&mut c, ty, fl, sid, p)?
+    }
+    let _ = c.tls.write_all(frame(GOAWAY, 0, 0, &[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).as_slice())
+    c.tls.close()
+    Ok(Response { status: c.status, reason: String.new(), headers: c.headers, body: c.body, url: String.new(), version: String.from("HTTP/2") })
+}
+
+@test
+fn h2_frames() {
+    assert(p2p_core.crypto.hex(frame(SETTINGS, ACK, 0, &[]).as_slice()).as_str() == "000000040100000000")
+    assert(p2p_core.crypto.hex(frame(DATA, END_STREAM, 1, b"hi").as_slice()).as_str() == "0000020001000000016869")
+}
+
+/// 相互接続の試験（tests/h2_interop.py が Python の h2 のサーバを立てる。環境変数がなければ何もしない）
+@test
+fn h2_interop_with_python() {
+    let p = match std.env.var("H2_TEST_PORT") { Some(p) => p, None => return }
+    let fb = std.env.var("H1TLS_TEST_PORT").unwrap()
+    let base = format("https://localhost:{}", p)
+    let r = p2p_core.http.get(format("{}/hello", base).as_str()).unwrap()
+    assert(r.version.as_str() == "HTTP/2" && r.status == 200u16 && r.text().as_str() == "hello h2" && r.header("content-type").unwrap().as_str() == "text/plain")
+    let r = p2p_core.http.get(format("{}/big", base).as_str()).unwrap()
+    assert(r.body.len() == 1048576 && r.body[1048575] == 122u8)
+    let up = Vec.repeat_value(117u8, 500000)
+    let r = p2p_core.http.post(format("{}/echo", base).as_str(), "application/octet-stream", up.as_slice()).unwrap()
+    assert(r.text().as_str() == "len:500000 type:application/octet-stream")
+    let r = p2p_core.http.get(format("{}/redirect", base).as_str()).unwrap()
+    assert(r.status == 200u16 && r.text().as_str() == "hello h2" && r.url.ends_with("/hello"))
+    let r = p2p_core.http.get(format("{}/trailers", base).as_str()).unwrap()
+    assert(r.text().as_str() == "body" && r.header("x-trailer").unwrap().as_str() == "yes")
+    let r = p2p_core.http.get(format("{}/bigheader", base).as_str()).unwrap()
+    assert(r.header("x-big").unwrap().len() == 20000)
+    assert(p2p_core.http.get(format("{}/reset", base).as_str()).unwrap_err().starts_with("stream-reset"))
+    let r = p2p_core.http.Request.new("GET", format("{}/hello", base).as_str()).http1_only().send()
+    println("http1-only to an h2 server: {:?}", r.as_ref().map(|x| x.version.clone()))
+    // HTTP/1.1 だけのサーバ（ALPN で http/1.1 が選ばれる）
+    let r = p2p_core.http.get(format("https://localhost:{}/hello", fb).as_str()).unwrap()
+    assert(r.version.as_str() == "HTTP/1.1" && r.text().as_str() == "hello h1")
+}

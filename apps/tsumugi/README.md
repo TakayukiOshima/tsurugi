@@ -30,7 +30,7 @@ python3 tests/e2e.py
 | 試験 | 内容 |
 |---|---|
 | `tsr test`（32 件） | 各モジュールの単体試験と、雛形アプリを実際に `tsr` でビルドして操作する結合試験（`tests/pipeline_e2e.tsr`） |
-| `p2p-core` の `tsr test`（34 件）と `tests/tls_interop.py`・`tests/http_interop.py`・`tests/websocket_interop.py` | BLAKE2s・HKDF・AES-GCM・SHA-384/512 の公式ベクタ、RSA・ECDSA P-256 の署名の検証、TLS 1.3 の OpenSSL との相互接続（ECDSA・RSA の中間 CA・Ed25519・IP アドレス・AES-128-GCM、名前の違い・信頼されない CA・期限切れの拒否）、HTTP/1.1 の Python との相互接続（chunked・転送・POST・1 MB・HEAD、https）、WebSocket の Python の websockets との相互接続（ws・wss、分割・ping・1 MB・閉じるやり取り）、TCP の折り返し、名前の解決、Noise XX の独立実装（Python）との一致、損失のある回線での再送、DHT の 300 台シミュレーション、3 台のノードでの接続・DHT・中継・穴あけ・生存確認 |
+| `p2p-core` の `tsr test`（37 件）と `tests/tls_interop.py`・`tests/http_interop.py`・`tests/websocket_interop.py`・`tests/h2_interop.py` | BLAKE2s・HKDF・AES-GCM・SHA-384/512 の公式ベクタ、RSA・ECDSA P-256 の署名の検証、TLS 1.3 の OpenSSL との相互接続（ECDSA・RSA の中間 CA・Ed25519・IP アドレス・AES-128-GCM、名前の違い・信頼されない CA・期限切れの拒否）、HTTP/1.1 の Python との相互接続（chunked・転送・POST・1 MB・HEAD、https）、WebSocket の Python の websockets との相互接続（ws・wss、分割・ping・1 MB・閉じるやり取り）、HTTP/2 の Python の h2 との相互接続（1 MB の受信・500 KB の送信・転送・trailer・CONTINUATION・RST_STREAM、HTTP/1.1 への切り替え）、TCP の折り返し、名前の解決、Noise XX の独立実装（Python）との一致、損失のある回線での再送、DHT の 300 台シミュレーション、3 台のノードでの接続・DHT・中継・穴あけ・生存確認 |
 | `kura/tests/tsumugi/e2e.py` | QEMU の Kura の上のノードと Linux のノード：接続、AI シェル、発見・取得、ビルドの委譲によるインストール、Kura の上でのアプリの実行、AI 改修の委譲と反映、アプリの作成 |
 | `tests/e2e.py` | 別々のプロセスの 2〜3 台：AI シェル（承認・計画・元に戻す・確認の質問・R2 の拒否）、AI 改修（自動修正→反映→切り戻し、中核の保護）、配布（公開→発見→取得→自分でビルド→レビュー→インストール→操作）、中核の確認コード、ピア情報 |
 
@@ -133,5 +133,5 @@ pub fn add_expense(date: String, amount: i64, category: String) -> Result[u64, S
 9. **ビルドと改修の委譲**：`tsr` と SDK が使えないノード（Kura の上など）は、ビルド（`D_BUILD`）と AI 改修（`D_EDIT`）を接続中のノードに頼む。リポジトリは一時的な ID で相手だけに見せ、相手が作ったコミットはハッシュと親子関係を確かめてから取り込み、差分と権限の増減は手元で計算する。ビルド結果は頼んだ先の申告として扱い、カードに頼んだ先を表示する。
 10. **標準入力**：行がそろってから UTF-8 として読む（シリアルのように文字の途中で区切られて届いても壊れない）。
 11. **Kura 用のビルド**：Kura の上のノード（`KURA_SPAWN=1`）に頼まれたビルドでは、通常のビルドと試験のあとで、同じソースを `kura_rt` をランタイムにした freestanding の ELF としてもビルドして渡す（`TSUMUGI_KURA` で Kura のパッケージの場所を指定。既定は SDK の隣の `kura/`）。
-12. **外部通信**：アプリは `tsumugi_sdk.http`（HTTP/1.1 の get・post・request、http と https）、`tsumugi_sdk.websocket`（ws と wss）と `tsumugi_sdk.net`（UDP の request・send、TCP の tcp_request・tcp_connect、TLS 1.3 の tls_request・tls_connect。宛先は「名前:ポート」「IPv4:ポート」「[IPv6]:ポート」で、名前は DNS（A・AAAA）で引く）を使い、`@permission(net(host = "…"))` で宛先（名前・IPv4・IPv6）を宣言する。Kura では宣言した宛先を `KURA_NET` で渡し、親（Tsumugi のサーバ）がその宛先だけに送らせる。Linux では外部通信の権限がないアプリをネットワーク名前空間で切り離す（宛先までは制限しない）。
+12. **外部通信**：アプリは `tsumugi_sdk.http`（get・post・request、http と https。https では HTTP/2 も）、`tsumugi_sdk.websocket`（ws と wss）と `tsumugi_sdk.net`（UDP の request・send、TCP の tcp_request・tcp_connect、TLS 1.3 の tls_request・tls_connect。宛先は「名前:ポート」「IPv4:ポート」「[IPv6]:ポート」で、名前は DNS（A・AAAA）で引く）を使い、`@permission(net(host = "…"))` で宛先（名前・IPv4・IPv6）を宣言する。Kura では宣言した宛先を `KURA_NET` で渡し、親（Tsumugi のサーバ）がその宛先だけに送らせる。Linux では外部通信の権限がないアプリをネットワーク名前空間で切り離す（宛先までは制限しない）。
 13. **TLS**：アプリの TLS は p2p-core の TLS 1.3 のクライアント（Tsurugi で記述）を使う。Tsumugi は net 権限のあるアプリに、信頼する CA の束（`TSUMUGI_TLS_CA`、なければ OS の束）のパスを渡す（Kura ではそのファイルだけが読める形で渡る）。

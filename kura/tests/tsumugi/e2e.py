@@ -47,6 +47,14 @@ pub fn chat(url: String, text: String) -> String {
     reply
 }
 
+@operation(desc = "Web のページを取ってきて、HTTP の版も返す")
+pub fn web2(url: String) -> String {
+    match tsumugi_sdk.http.get(url.as_str()) {
+        Ok(r) => format("{} {} {}", r.version, r.status, r.text()),
+        Err(e) => format("http-error:{}", e),
+    }
+}
+
 @operation(desc = "Web のページを取ってくる")
 pub fn web(url: String) -> String {
     match tsumugi_sdk.http.get(url.as_str()) {
@@ -118,6 +126,7 @@ DNS_QUERIES = []
 TLS_PORTS = [0, 0]
 HTTP_PORTS = [0, 0]
 WS_PORTS = [0, 0]
+H2_PORT = [None]
 
 
 def dns_server():
@@ -336,6 +345,36 @@ def ws_servers(d):
     return ports[0], ports[1]
 
 
+def h2_server(d):
+    """ホストの HTTP/2 のサーバ（TLS、ALPN は h2。p2p-core の tests/h2_interop.py のものを使う）。Python の h2 がなければ None"""
+    import socket, ssl
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "packages", "p2p-core", "tests"))
+        import h2_interop
+    except ImportError:
+        return None
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(os.path.join(d, "good.pem"), os.path.join(d, "good.key"))
+    ctx.set_alpn_protocols(["h2"])
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(4)
+
+    def loop():
+        while True:
+            c, _ = s.accept()
+            try:
+                t = ctx.wrap_socket(c, server_side=True)
+            except Exception:
+                c.close()
+                continue
+            threading.Thread(target=h2_interop.h2_serve, args=(t,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -429,6 +468,7 @@ def main():
     ca_pem, TLS_PORTS[0], TLS_PORTS[1] = tls_servers(os.path.dirname(envf))
     HTTP_PORTS[0], HTTP_PORTS[1] = http_servers(os.path.dirname(envf))
     WS_PORTS[0], WS_PORTS[1] = ws_servers(os.path.dirname(envf))
+    H2_PORT[0] = h2_server(os.path.dirname(envf))
     extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -533,6 +573,16 @@ def main():
         vm.send('/call memo.chat(url="ws://other.tsumugi.test:%d/", text="x")' % WS_PORTS[0], slow=True)
         vm.expect(r"\[ok\] memo\.chat\(.*\) => .*ws-error:cannot-resolve", 120)
         print("ok   websocket: ws and wss from a Kura app; undeclared hosts are refused", flush=True)
+        if H2_PORT[0] is None:
+            print("skip http2: Python's h2 is not installed (pip install h2)", flush=True)
+        else:
+            vm.send('/call memo.web2(url="https://echo.tsumugi.test:%d/hello")' % H2_PORT[0], slow=True)
+            vm.expect(r"\[ok\] memo\.web2\(.*\) => .*HTTP/2 200 hello h2", 300)
+            vm.send('/call memo.web2(url="https://echo.tsumugi.test:%d/redirect")' % H2_PORT[0], slow=True)
+            vm.expect(r"\[ok\] memo\.web2\(.*\) => .*HTTP/2 200 hello h2", 300)
+            vm.send('/call memo.web2(url="https://echo.tsumugi.test:%d/hello")' % HTTP_PORTS[1], slow=True)
+            vm.expect(r"\[ok\] memo\.web2\(.*\) => .*HTTP/1\.1 200 hello web", 300)
+            print("ok   http2: HTTP/2 over TLS (ALPN h2) from a Kura app, with redirect; HTTP/1.1 fallback", flush=True)
         assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
         print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)

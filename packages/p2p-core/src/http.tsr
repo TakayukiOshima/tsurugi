@@ -1,4 +1,5 @@
-//! HTTP/1.1 のクライアント（RFC 9110・9112）。http と https（p2p_core.tls の TLS 1.3）、Content-Length・chunked・閉じるまでの本文、
+//! HTTP/1.1 と HTTP/2 のクライアント（RFC 9110・9112・9113）。http と https（p2p_core.tls の TLS 1.3）。https では ALPN で
+//! h2 と http/1.1 を申し出て、サーバが h2 を選べば HTTP/2（p2p_core.h2）で送る。HTTP/1.1 では Content-Length・chunked・閉じるまでの本文、
 //! 転送（301・302・303・307・308、最大 5 回。https から http へは移らない）。圧縮と接続の再利用はしない（Connection: close）
 
 use p2p_core.platform.{Addr, TcpStream, TcpRead}
@@ -72,6 +73,8 @@ pub struct Response {
     pub body: Vec[u8]
     /// 転送のあとの最終的な URL
     pub url: String
+    /// "HTTP/1.1" か "HTTP/2"
+    pub version: String
 }
 
 fn lower(s: &str) -> String {
@@ -99,15 +102,19 @@ pub struct Request {
     pub body: Vec[u8]
     pub timeout_ms: u64
     pub max_redirects: u32
+    /// https で HTTP/2 を申し出るか（既定は true）
+    pub http2: bool
 }
 
 impl Request {
     pub fn new(method: &str, url: &str) -> Request {
-        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5 }
+        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5, http2: true }
     }
     pub fn header(mut self, name: &str, value: &str) -> Request { self.headers.push((String.from(name), String.from(value))); self }
     pub fn body(mut self, b: &[]u8) -> Request { self.body = Vec.from_slice(b); self }
     pub fn timeout_ms(mut self, ms: u64) -> Request { self.timeout_ms = ms; self }
+    /// HTTP/2 を使わない
+    pub fn http1_only(mut self) -> Request { self.http2 = false; self }
 
     /// 送って応答を受け取る（転送をたどる）
     pub fn send(&self) -> Result[Response, String] {
@@ -116,7 +123,7 @@ impl Request {
         let mut body = self.body.clone()
         let mut n = 0u32
         loop {
-            let mut r = once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms)?
+            let mut r = once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)?
             let s = r.status
             if (s == 301u16 || s == 302u16 || s == 303u16 || s == 307u16 || s == 308u16) && n < self.max_redirects {
                 let loc = match r.header("location") { Some(l) => l, None => return Ok(r) }
@@ -236,9 +243,16 @@ pub fn dechunk(b: &[]u8) -> Result[Option[Vec[u8]], String] {
     }
 }
 
-fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64) -> Result[Response, String] {
+fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64, http2: bool) -> Result[Response, String] {
     let deadline = std.time.unix_ms() + timeout_ms
-    let mut c = Conn.open(url, timeout_ms)?
+    let mut c = if url.https && http2 {
+        // ALPN で h2 を申し出る。選ばれなければ同じ接続で HTTP/1.1
+        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
+        let protos = Vec.from_slice(&[String.from("h2"), String.from("http/1.1")])
+        let t = TlsStream.connect_alpn(&addr, url.host.as_str(), &Roots.system(), &protos, timeout_ms)?
+        if t.alpn == Some(String.from("h2")) { return p2p_core.h2.request(t, url, method, headers, body, timeout_ms) }
+        Conn.Tls(t)
+    } else { Conn.open(url, timeout_ms)? }
     if !c.write_all(encode_request(url, method, headers, body).as_slice()) { return Err(String.from("write-failed")) }
     let mut buf = Vec[u8].new()
     let mut eof = false
@@ -258,7 +272,7 @@ fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, t
         }
         match &head {
             Some((st, rs, hs, start)) => {
-                let resp = Response { status: *st, reason: rs.clone(), headers: hs.clone(), body: Vec.new(), url: String.new() }
+                let resp = Response { status: *st, reason: rs.clone(), headers: hs.clone(), body: Vec.new(), url: String.new(), version: String.from("HTTP/1.1") }
                 let rest = &buf.as_slice()[*start..buf.len()]
                 let no_body = method == "HEAD" || *st == 204u16 || *st == 304u16
                 if no_body { c.close(); return Ok(resp) }

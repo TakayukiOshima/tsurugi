@@ -1,4 +1,4 @@
-//! HTTP（net 権限）：HTTP/1.1 の http と https（TLS 1.3、証明書を確かめる）。転送は 5 回までたどる（https から http へは移らない）。
+//! HTTP（net 権限）：http と https（TLS 1.3、証明書を確かめる。サーバが ALPN で h2 を選べば HTTP/2、`Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
 //! 宛先の名前は `@permission(net(host = "…"))` に書いたものだけ（Kura では転送先も親が検査する）
 //!
 //! ```

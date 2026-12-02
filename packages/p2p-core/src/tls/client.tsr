@@ -105,6 +105,8 @@ pub struct TlsStream {
     write_keys: Keys
     eof: bool
     failed: bool
+    /// ALPN で決まったプロトコル（"h2" など。使わなければ None）
+    pub alpn: Option[String]
 }
 
 fn u16be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 8) | (b[i + 1] as usize) }
@@ -169,6 +171,11 @@ impl TlsStream {
 
     /// addr に接続し、server_name（SNI と証明書の名前）で TLS 1.3 のハンドシェイクをする
     pub fn connect(addr: &Addr, server_name: &str, roots: &Roots, timeout_ms: u64) -> Result[TlsStream, String] {
+        TlsStream.connect_alpn(addr, server_name, roots, &Vec.new(), timeout_ms)
+    }
+
+    /// ALPN（RFC 7301）でプロトコルを申し出て接続する（決まったものは .alpn）
+    pub fn connect_alpn(addr: &Addr, server_name: &str, roots: &Roots, alpn: &Vec[String], timeout_ms: u64) -> Result[TlsStream, String] {
         let deadline = std.time.unix_ms() + timeout_ms
         let tcp = match TcpStream.connect(addr, timeout_ms as i32) { Some(t) => t, None => return Err(String.from("tcp-connect-failed")) }
         // 名前が IP アドレスなら SNI は送らず、証明書の iPAddress と比べる
@@ -191,6 +198,14 @@ impl TlsStream {
             push16(&mut sn, server_name.len())
             sn.extend_from_slice(server_name.as_bytes())
             ext(&mut exts, 0, sn.as_slice())
+        }
+        if !alpn.is_empty() {
+            let mut list = Vec.new()
+            for a in alpn.iter() { if a.is_empty() || a.len() > 255 { return Err(String.from("bad-alpn")) }; list.push(a.len() as u8); list.extend_from_slice(a.as_bytes()) }
+            let mut body2 = Vec.new()
+            push16(&mut body2, list.len())
+            body2.extend_from_slice(list.as_slice())
+            ext(&mut exts, 16, body2.as_slice())
         }
         ext(&mut exts, 10, &[0u8, 2u8, 0u8, 29u8])
         ext(&mut exts, 13, &[0u8, 16u8, 4u8, 3u8, 8u8, 4u8, 8u8, 5u8, 8u8, 6u8, 8u8, 7u8, 4u8, 1u8, 5u8, 1u8, 6u8, 1u8])
@@ -259,6 +274,7 @@ impl TlsStream {
         // ---- 暗号化されたハンドシェイク ----
         let mut certs: Vec[Cert] = Vec.new()
         let mut verified = false
+        let mut chosen: Option[String] = None
         loop {
             // 揃っているメッセージを処理する
             while hs.len() >= 4 && hs.len() >= 4 + u24be(hs.as_slice(), 1) {
@@ -266,7 +282,28 @@ impl TlsStream {
                 let m = Vec.from_slice(&hs.as_slice()[0..n])
                 hs.drain_front(n)
                 let mb = &m.as_slice()[4..m.len()]
-                if m[0] == 8u8 { transcript.extend_from_slice(m.as_slice()); continue }
+                if m[0] == 8u8 {
+                    // EncryptedExtensions：ALPN で選ばれたプロトコル（申し出たものであること）
+                    if mb.len() >= 2 {
+                        let el = u16be(mb, 0)
+                        let mut q = 2usize
+                        while q + 4 <= 2 + el && q + 4 <= mb.len() {
+                            let ty = u16be(mb, q)
+                            let l = u16be(mb, q + 2)
+                            if q + 4 + l > mb.len() { return Err(String.from("bad-encrypted-extensions")) }
+                            if ty == 16 && l >= 3 {
+                                let n = mb[q + 6] as usize
+                                if 3 + n != l { return Err(String.from("bad-alpn")) }
+                                let name = String.from_utf8_lossy(&mb[q + 7..q + 7 + n])
+                                if !alpn.contains(&name) { return Err(String.from("unexpected-alpn")) }
+                                chosen = Some(name)
+                            }
+                            q += 4 + l
+                        }
+                    }
+                    transcript.extend_from_slice(m.as_slice())
+                    continue
+                }
                 if m[0] == 13u8 { return Err(String.from("client-certificate-unsupported")) }
                 if m[0] == 11u8 {
                     // Certificate：文脈（空）、証明書の並び
@@ -321,7 +358,7 @@ impl TlsStream {
                     let mut out = Vec.from_slice(&[20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
                     out.extend_from_slice(ck.seal(22u8, cf.as_slice()).as_slice())
                     if !tcp.write_all(out.as_slice()) { return Err(String.from("write-failed")) }
-                    return Ok(TlsStream { tcp: tcp, rx: rx, plain: Vec.new(), read_keys: Keys.new(suite, s_ap), write_keys: Keys.new(suite, c_ap), eof: false, failed: false })
+                    return Ok(TlsStream { tcp: tcp, rx: rx, plain: Vec.new(), read_keys: Keys.new(suite, s_ap), write_keys: Keys.new(suite, c_ap), eof: false, failed: false, alpn: chosen })
                 }
                 return Err(format("unexpected-handshake-{}", m[0]))
             }
