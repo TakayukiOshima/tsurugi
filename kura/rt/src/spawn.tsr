@@ -47,6 +47,10 @@ pub const L_LISTEN: u64 = 20
 pub const L_ACCEPT: u64 = 21
 pub const L_SHUTDOWN: u64 = 22
 pub const L_GETPEERNAME: u64 = 23
+pub const L_RESOLVE: u64 = 24
+
+/// 子に許す外部通信の宛先（KURA_NET）。any ならどこへでも。名前は、子が引いたときに分かったアドレスを ips に足す
+pub struct NetAllow { pub any: bool, pub ips: Vec[([4]u8, u16)], pub names: Vec[(String, u16)] }
 /// 子の識別番号（ServerInfo.id）
 static mut SEQ: u64 = 1000
 
@@ -168,8 +172,8 @@ impl Builder {
 }
 
 /// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
-/// net：外部通信を許すか。許すなら、宛先の IPv4（ポートは 0 なら任意）の一覧（空ならどこへでも）
-pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[Vec[([4]u8, u16)]]) -> Option[Outcome] {
+/// net：外部通信を許すか。許すなら、その宛先
+pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Outcome] {
     if !available() { return None }
     let img = fs.read(path)?
     let el = elf.parse(img.as_slice())?
@@ -277,7 +281,7 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
         if now >= start + limit { break }
         let r = sys.recv_timeout(ep, reply, start + limit - now)
         if r.err() != kura_abi.OK { continue }
-        if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_GETPEERNAME {
+        if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_RESOLVE {
             // 子のソケットの操作を、自分のネットワークで代わりに行う
             let out = proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], PARENT_REGION_VA + region_len - MAILBOX)
             let _ = sys.reply(reply, 0, 4, out)
@@ -322,7 +326,7 @@ fn sockaddr(ip: [4]u8, port: u16) -> [16]u8 {
 }
 
 /// 子のソケット（親の fd）と、許された宛先
-struct NetProxy { allow: Option[Vec[([4]u8, u16)]], fds: Vec[i32] }
+struct NetProxy { allow: Option[NetAllow], fds: Vec[i32] }
 
 impl NetProxy {
     fn owns(&self, fd: i32) -> bool { self.fds.contains(&fd) }
@@ -334,8 +338,8 @@ impl NetProxy {
             for fd in self.fds.iter() { if kura_rt.sock.is_stream(*fd) == stream && kura_rt.sock.local_port(*fd) == port { return true } }
             return false
         }
-        if allow.is_empty() { return true }
-        for x in allow.iter() { if x.0 == ip && (x.1 == 0u16 || x.1 == port) { return true } }
+        if allow.any { return true }
+        for x in allow.ips.iter() { if x.0 == ip && (x.1 == 0u16 || x.1 == port) { return true } }
         false
     }
 
@@ -349,6 +353,21 @@ impl NetProxy {
             if fd < 0 { return fail }
             self.fds.push(fd)
             return [fd as i64 as u64, 0, 0, 0]
+        }
+        if label == L_RESOLVE {
+            // 名前を引く：許された名前（KURA_NET）だけ。分かったアドレスは、その名前に書いたポートで送れるようにする
+            let n = if mr[0] > 253 { 253 } else { mr[0] }
+            // SAFETY: mbox は共有領域の受け渡し用の部分
+            let raw = unsafe { std.intrinsics.slice_from_raw_parts(mbox as *const u8, n as usize) }
+            let name = kura_rt.dns.normalize(String.from_utf8_lossy(raw).as_str())
+            match kura_rt.dns.parse_ipv4(name.as_str()) { Some((ip, p)) => if p == 0u16 { return [0, ip_u32(ip), 0, 0] }, None => {} }
+            let a = match &mut self.allow { Some(a) => a, None => return fail }
+            let mut ports = Vec.new()
+            for x in a.names.iter() { if x.0 == name { ports.push(x.1) } }
+            if !a.any && ports.is_empty() { return fail }
+            let ip = match kura_rt.dns.resolve(name.as_str()) { Some(ip) => ip, None => return fail }
+            for p in ports.iter() { if !a.ips.contains(&(ip, *p)) { a.ips.push((ip, *p)) } }
+            return [0, ip_u32(ip), 0, 0]
         }
         if label == L_POLL {
             // mbox：fd（i32）の並び（mr[0] 個、最大 16）、+64 から events、+96 に結果。待つ時間は mr[1] ミリ秒（最大 1 秒）

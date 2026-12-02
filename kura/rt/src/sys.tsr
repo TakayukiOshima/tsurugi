@@ -273,21 +273,27 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
     }
     let d = if dir.is_empty() { kura_rt.fs.cwd() } else { dir }
     // 外部通信：呼出し側が KURA_NET を付けたときだけ（値は許す宛先の IPv4 のカンマ区切り、* ならどこへでも）。親から引き継いだものは使わない
-    let mut net: Option[Vec[([4]u8, u16)]] = None
+    let mut net: Option[kura_rt.spawn.NetAllow] = None
     let mut i = 0usize
     while i < all.len() { if all[i].starts_with("KURA_NET=") { let _ = all.remove(i) } else { i += 1 } }
     for e in envs.iter() {
         if e.starts_with("KURA_NET=") {
             all.push(e.clone())
-            let mut v = Vec.new()
-            let mut any = false
+            // 宛先：* はどこへでも、IPv4（:ポート）はそのアドレス、それ以外は名前（:ポート）。名前は子が引いたときに分かったアドレスを許す
+            let mut a = kura_rt.spawn.NetAllow { any: false, ips: Vec.new(), names: Vec.new() }
             for x in e.slice(9, e.len()).split(",") {
                 let t = x.trim()
-                if t == "*" { any = true; continue }
-                match parse_ipv4(t) { Some(a) => v.push(a), None => {} }
+                if t.is_empty() { continue }
+                if t == "*" { a.any = true; continue }
+                match kura_rt.dns.parse_ipv4(t) {
+                    Some(ip) => a.ips.push(ip),
+                    None => {
+                        let (h, p) = match t.find(":") { Some(i) => (t.slice(0, i), t.slice(i + 1, t.len()).parse[u16]().unwrap_or(0)), None => (t, 0u16) }
+                        a.names.push((kura_rt.dns.normalize(h), p))
+                    }
+                }
             }
-            // 解決できない名前だけが書かれていたら、どこへも送れない（* のときだけ制限なし）
-            net = Some(if any { Vec.new() } else if v.is_empty() { Vec.from_slice(&[([0u8, 0u8, 0u8, 0u8], 1u16)]) } else { v })
+            net = Some(a)
         }
     }
     let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms, net) { Some(o) => o, None => return -1 }
@@ -301,16 +307,6 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
         *err_len = o.err.len()
     }
     0
-}
-
-/// "a.b.c.d" または "a.b.c.d:port"
-fn parse_ipv4(s: &str) -> Option[([4]u8, u16)] {
-    let (host, port) = match s.find(":") { Some(p) => (s.slice(0, p), s.slice(p + 1, s.len()).parse[u16]().ok()?), None => (s, 0u16) }
-    let mut ip = [0u8; 4]
-    let mut i = 0usize
-    for part in host.split(".") { if i >= 4 { return None }; ip[i] = part.parse[u8]().ok()?; i += 1 }
-    if i != 4 { return None }
-    Some((ip, port))
 }
 
 fn split_nul(b: &[]u8) -> Vec[String] {

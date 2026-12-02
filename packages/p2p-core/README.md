@@ -12,7 +12,7 @@
 | `transport` | UDP 上の信頼性付き転送（最大 1,200 B、再送、再生の検出、CUBIC 相当）、チャネルの優先度と最低保証帯域、メッセージの区切り |
 | `dht` | Kademlia（k=20、α=3、/24 あたり 2 台、署名付き記録とキーの結び付け、24 時間の有効期限） |
 | `endpoint` | ハンドシェイクと身元情報の検証、接続 ID による移動への追従、生存確認（30 秒×3 回）、時刻差の推定、DHT の RPC、ホールパンチング、中継（1 MB/s、中継量の記録）、LAN 内の自動検出 |
-| `platform` | OS 依存部分（Linux 版。Kura では kura_rt が同じ関数を用意する）：UDP・TCP（TcpStream・TcpListener）のソケット、時刻、乱数、鍵の保管、LAN 内の自動検出、標準入力 |
+| `platform` | OS 依存部分（Linux 版。Kura では kura_rt が同じ関数を用意する）：UDP・TCP（TcpStream・TcpListener）のソケット、名前の解決（resolve_ipv4・SocketAddr.resolve）、時刻、乱数、鍵の保管、LAN 内の自動検出、標準入力 |
 
 版は「大・中・小」の 3 段で、通信形式を変える変更は「大」を上げます。ハンドシェイクで対応する「大」版を交換し、現行版と直前の版の 2 つに対応します。
 

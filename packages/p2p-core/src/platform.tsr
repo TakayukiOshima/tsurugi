@@ -22,6 +22,8 @@ extern "C" {
     fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize
     fn shutdown(fd: i32, how: i32) -> i32
     fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32
+    fn getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, res: *mut *mut u8) -> i32
+    fn freeaddrinfo(res: *mut u8)
 }
 
 const AF_INET: i32 = 2
@@ -51,6 +53,18 @@ impl SocketAddr {
     pub fn new(ip: [4]u8, port: u16) -> SocketAddr { SocketAddr { ip: ip, port: port } }
     pub fn any(port: u16) -> SocketAddr { SocketAddr { ip: [0u8; 4], port: port } }
     pub fn localhost(port: u16) -> SocketAddr { SocketAddr { ip: [127u8, 0u8, 0u8, 1u8], port: port } }
+
+    /// "名前:port" または "a.b.c.d:port" を読み、名前なら DNS で IPv4 のアドレスを引く
+    pub fn resolve(s: &str) -> Option[SocketAddr] {
+        match SocketAddr.parse(s) { Some(a) => return Some(a), None => {} }
+        let b = s.as_bytes()
+        let mut p = b.len()
+        while p > 0 && b[p - 1] != 58u8 { p -= 1 }
+        if p == 0 { return None }
+        let p = p - 1
+        let port = s.slice(p + 1, s.len()).parse[u16]().ok()?
+        Some(SocketAddr { ip: resolve_ipv4(s.slice(0, p))?, port: port })
+    }
 
     /// "a.b.c.d:port" を読む
     pub fn parse(s: &str) -> Option[SocketAddr] {
@@ -151,6 +165,33 @@ impl std.ops.Drop for UdpSocket {
     fn drop(&mut self) {
         // SAFETY: fd はこのソケットだけが所有し、ここで1回だけ閉じる
         unsafe { let _ = close(self.fd) }
+    }
+}
+
+// ---------------- 名前の解決 ----------------
+
+/// 名前から IPv4 のアドレスを引く（Linux は libc の getaddrinfo、Kura は kura_rt の DNS の問い合わせ）
+pub fn resolve_ipv4(name: &str) -> Option[[4]u8] {
+    if name.is_empty() || name.len() > 253 || name.as_bytes().contains(&0u8) { return None }
+    let mut node = Vec.from_slice(name.as_bytes())
+    node.push(0u8)
+    // struct addrinfo（x86-64 の Linux：48 バイト。ai_family は 4 バイト目、ai_addr は 24 バイト目、ai_next は 40 バイト目）
+    let mut hints = [0u8; 48]
+    hints[4] = AF_INET as u8
+    // SAFETY: node は NUL 終端、hints は struct addrinfo の大きさ。結果の並びは読み終えてから freeaddrinfo で返す
+    unsafe {
+        let mut res = std.ptr.null_mut[u8]()
+        if getaddrinfo(node.as_ptr(), std.ptr.null[u8](), &hints as *const u8, &mut res as *mut *mut u8) != 0 || res.is_null() { return None }
+        let mut cur = res
+        let mut out: Option[[4]u8] = None
+        while !cur.is_null() && out.is_none() {
+            let family = *(cur.add(4) as *const i32)
+            let sa = *(cur.add(24) as *const *const u8)
+            if family == AF_INET && !sa.is_null() { out = Some([*sa.add(4), *sa.add(5), *sa.add(6), *sa.add(7)]) }
+            cur = *(cur.add(40) as *const *mut u8)
+        }
+        freeaddrinfo(res)
+        out
     }
 }
 
@@ -450,6 +491,14 @@ fn addr_parse_and_udp_loopback() {
     let from = s2.try_recv(&mut buf).unwrap()
     assert(buf == Vec.from_slice(b"ping") && from == s1.local)
     assert(s2.try_recv(&mut buf).is_none())
+}
+
+@test
+fn resolve_names() {
+    assert(resolve_ipv4("localhost").unwrap() == [127u8, 0u8, 0u8, 1u8])
+    assert(SocketAddr.resolve("localhost:80").unwrap().port == 80u16)
+    assert(SocketAddr.resolve("10.1.2.3:9").unwrap().ip == [10u8, 1u8, 2u8, 3u8])
+    assert(resolve_ipv4("no-such-host.invalid").is_none())
 }
 
 @test

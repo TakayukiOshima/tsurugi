@@ -106,6 +106,17 @@ fn main() {
     check("parent listener untouched", l.accept(100).is_none())
     let t2 = std.process.Command.new("/bin/rtchild").args(&["tcp", "1"]).current_dir("/work").output().unwrap()
     check("child without KURA_NET has no tcp", String.from_utf8_lossy(t2.stdout.as_slice()).contains("tcp=denied"))
+    // 名前の解決：子は許された名前だけを引ける（親が引く）
+    check("resolve in the server", p2p_core.platform.resolve_ipv4("localhost").unwrap_or([0u8; 4]) == [127u8, 0u8, 0u8, 1u8] && p2p_core.platform.resolve_ipv4("10.9.8.7").unwrap_or([0u8; 4]) == [10u8, 9u8, 8u8, 7u8])
+    let dns = |net: Option[&str], name: &str| -> String {
+        let mut c = std.process.Command.new("/bin/rtchild").args(&["dns", name]).current_dir("/work")
+        match net { Some(n) => c = c.env("KURA_NET", n), None => {} }
+        String.from_utf8_lossy(c.output().unwrap().stdout.as_slice())
+    }
+    check("child resolves an allowed name", dns(Some("LocalHost:80"), "localhost").contains("dns localhost=127.0.0.1"))
+    check("child resolves anything with *", dns(Some("*"), "localhost").contains("dns localhost=127.0.0.1"))
+    check("child cannot resolve other names", dns(Some("example.test"), "localhost").contains("dns localhost=none"))
+    check("child without KURA_NET cannot resolve", dns(None, "localhost").contains("dns localhost=none"))
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }

@@ -579,6 +579,48 @@ fn poll_proxied(fds: *mut u8, n: u64, deadline: u64) -> i32 {
     }
 }
 
+// ---------------- 名前の解決（getaddrinfo） ----------------
+
+/// 名前から IPv4 のアドレスを引く。子プロセスは親に頼む（親は許された名前だけを引く）
+@export
+extern "C" fn getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, res: *mut *mut u8) -> i32 {
+    let _ = service
+    let _ = hints
+    if node.is_null() || res.is_null() { return -2 }
+    let mut n = 0usize
+    // SAFETY: node は NUL 終端の文字列（253 バイトまで読む）
+    unsafe { while n < 254 && *node.add(n) != 0u8 { n += 1 } }
+    if n == 0 || n > 253 { return -2 }
+    // SAFETY: node は n バイト
+    let name = String.from_utf8_lossy(unsafe { std.intrinsics.slice_from_raw_parts(node, n) })
+    let ip = if denied() { None } else if proxied() {
+        // SAFETY: 受け渡し用の領域は MAILBOX バイト
+        unsafe { std.intrinsics.copy_nonoverlapping(name.as_ptr(), spawn.mailbox() as *mut u8, name.len()) }
+        let r = pcall(spawn.L_RESOLVE, name.len() as u64, 0, 0, 0)
+        if ret(r[0]) == 0 { Some(int2ip(r[1])) } else { None }
+    } else { kura_rt.dns.resolve(name.as_str()) }
+    let a = match ip { Some(a) => a, None => return -2 }
+    // struct addrinfo（48 バイト）と sockaddr_in（16 バイト）を 1 つの領域に置く。freeaddrinfo で返す
+    // SAFETY: 64 バイトを確保して書く
+    unsafe {
+        let p = std.sys.malloc(64)
+        let mut i = 0usize
+        while i < 64 { *p.add(i) = 0u8; i += 1 }
+        *(p.add(4) as *mut i32) = 2
+        *(p.add(16) as *mut u32) = 16u32
+        *(p.add(24) as *mut *mut u8) = p.add(48)
+        write_addr(p.add(48), a, 0)
+        *res = p
+    }
+    0
+}
+
+@export
+extern "C" fn freeaddrinfo(p: *mut u8) {
+    // SAFETY: getaddrinfo が malloc した領域
+    unsafe { if !p.is_null() { std.sys.free(p) } }
+}
+
 // ---------------- 親が子のために使う入口（spawn.tsr の NetProxy）。待たない ----------------
 
 pub fn p_socket(ty: i32) -> i32 { socket(2, ty | O_NONBLOCK, 0) }

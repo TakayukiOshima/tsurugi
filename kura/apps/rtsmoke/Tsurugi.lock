@@ -26,12 +26,12 @@ dependencies = ["kura_abi"]
 name = "kura_rt"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtsmoke/../../rt"
-sha256 = "62fccc21572c2fb1904a045903f0de0b63642e2e58f480617bd91f7e276d7217"
+sha256 = "136e26e54fd4f3a1f4bc8b2a2af4b1f18e444135327da68bc7089f93ab2499c0"
 dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]
 name = "p2p-core"
 version = "1.0.0"
 source = "path+/home/user/tsurugi/kura/apps/rtsmoke/../../../packages/p2p-core"
-sha256 = "7f138470432981f49cf86fa18317b55ca44003bc0bec469bf32f35fb0438f9ca"
+sha256 = "d73f461d78b7774dfc55ee175cbe41ebae7228e1bec370a40832c3c67cdafa68"
 dependencies = []

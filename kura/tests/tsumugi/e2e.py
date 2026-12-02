@@ -83,6 +83,34 @@ def tcp_server():
     return s.getsockname()[1]
 
 
+DNS_QUERIES = []
+
+
+def dns_server():
+    """ホストの DNS サーバ（試験用）：*.tsumugi.test を 10.0.2.2（QEMU から見たホスト）に答え、ほかは NXDOMAIN"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+
+    def loop():
+        while True:
+            q, addr = s.recvfrom(512)
+            i, labels = 12, []
+            while q[i] != 0:
+                labels.append(q[i + 1:i + 1 + q[i]].decode())
+                i += 1 + q[i]
+            name = ".".join(labels).lower()
+            DNS_QUESTIONS = q[12:i + 5]
+            DNS_QUERIES.append(name)
+            if name.endswith(".tsumugi.test"):
+                r = q[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + DNS_QUESTIONS + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + bytes([10, 0, 2, 2])
+            else:
+                r = q[:2] + b"\x81\x83\x00\x01\x00\x00\x00\x00\x00\x00" + DNS_QUESTIONS
+            s.sendto(r, addr)
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -151,6 +179,13 @@ class Proc:
 
 def main():
     kura.PROFILE = "tsumugi"
+    # 名前の解決は試験用の DNS サーバに問い合わせる（環境変数 KURA_DNS を足した tsumugi.env で作る）
+    dport = dns_server()
+    progs, extra, mem, qargs = kura.PROFILES["tsumugi"]
+    envf = os.path.join(tempfile.mkdtemp(prefix="tsumugi-env-"), "tsumugi.env")
+    with open(envf, "w") as f:
+        f.write(open(os.path.join(KURA, "profiles", "tsumugi", "tsumugi.env")).read().rstrip("\n") + "\nKURA_DNS=10.0.2.2:%d\n" % dport)
+    kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
     if not os.path.exists(LINUX_EXE):
         subprocess.run([TSR, "build"], cwd=os.path.join(ROOT, "apps", "tsumugi"), check=True)
@@ -211,30 +246,31 @@ def main():
         vm.expect(r"\[ok\] memo\.count_notes\(\) => 1", 120)
         # 外部通信：net 権限（宛先 10.0.2.2）を足す改修 → 中核の確認 → 権限の付与 → Kura の上のアプリから外へ送る
         port = udp_echo()
-        net_main = (main + MEMO_EXTRA).replace("@permission(notify)\n", "@permission(notify)\n@permission(net(host = \"10.0.2.2\"))\n") + PING_EXTRA
+        net_main = (main + MEMO_EXTRA).replace("@permission(notify)\n", "@permission(notify)\n@permission(net(host = \"echo.tsumugi.test\"))\n") + PING_EXTRA
         write_script(script, [("外部", "=== FILE src/main.tsr\n" + net_main + "=== END"), ("x", "SAY x")])
         vm.send("/edit memo 外部のサーバに問い合わせる操作を足して", slow=True)
-        vm.expect(r"\[card\] │ 権限の追加: net\(host=10\.0\.2\.2\)", 900)
+        vm.expect(r"\[card\] │ 権限の追加: net\(host=echo\.tsumugi\.test\)", 900)
         vm.send("/apply", slow=True)
         code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
         vm.send(code, slow=True)
         vm.expect(r"\[ok\] .* を反映しました", 900)
-        vm.send('/call memo.ping(addr="10.0.2.2:%d")' % port, slow=True)
+        vm.send('/call memo.ping(addr="echo.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[err\] .*not-granted:net", 60)
         vm.send("/grant memo net", slow=True)
         code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
         vm.send(code, slow=True)
         vm.expect(r"\[ok\] 権限 net を付与しました", 60)
-        vm.send('/call memo.ping(addr="10.0.2.2:%d")' % port, slow=True)
+        vm.send('/call memo.ping(addr="echo.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*pong:ping", 120)
-        vm.send('/call memo.ping(addr="10.0.2.3:%d")' % port, slow=True)
+        vm.send('/call memo.ping(addr="other.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
         tport = tcp_server()
-        vm.send('/call memo.fetch(addr="10.0.2.2:%d")' % tport, slow=True)
+        vm.send('/call memo.fetch(addr="echo.tsumugi.test:%d")' % tport, slow=True)
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*100010 bytes, head=tcp:50000:", 180)
         vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*no-answer", 180)
-        print("ok   net: app with the net permission talks UDP and TCP to a host outside Kura; other hosts are refused", flush=True)
+        assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
+        print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)
         # 新しいアプリの作成（ひな形からのコミットは Kura で作り、ビルドだけを頼む）
         vm.send("/new memo note ノート", slow=True)
