@@ -1,0 +1,174 @@
+//! アドレス：IPv4 と IPv6 を同じ 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d の形、RFC 4291 2.5.5.2）。
+//! 文字列との変換、ループバックの判定、UDP・TCP・ICMPv6 の検査和
+
+pub const UNSPECIFIED: [16]u8 = [0u8; 16]
+pub const LOOPBACK6: [16]u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+
+/// IPv4 を 16 バイトにする
+pub fn v4(a: [4]u8) -> [16]u8 {
+    let mut x = [0u8; 16]
+    x[10] = 255u8; x[11] = 255u8
+    x[12] = a[0]; x[13] = a[1]; x[14] = a[2]; x[15] = a[3]
+    x
+}
+
+pub fn is_v4(a: &[16]u8) -> bool {
+    let mut i = 0usize
+    while i < 10 { if a[i] != 0u8 { return false }; i += 1 }
+    a[10] == 255u8 && a[11] == 255u8
+}
+
+pub fn to_v4(a: &[16]u8) -> [4]u8 { [a[12], a[13], a[14], a[15]] }
+
+pub fn is_loopback(a: &[16]u8) -> bool { *a == LOOPBACK6 || (is_v4(a) && a[12] == 127u8) }
+pub fn is_unspecified(a: &[16]u8) -> bool { *a == UNSPECIFIED || (is_v4(a) && a[12] == 0u8 && a[13] == 0u8 && a[14] == 0u8 && a[15] == 0u8) }
+pub fn is_link_local(a: &[16]u8) -> bool { a[0] == 254u8 && (a[1] & 192u8) == 128u8 }
+pub fn is_multicast6(a: &[16]u8) -> bool { a[0] == 255u8 }
+
+fn hexval(c: u8) -> Option[u16] {
+    if c >= 48u8 && c <= 57u8 { Some((c - 48u8) as u16) }
+    else if c >= 97u8 && c <= 102u8 { Some((c - 87u8) as u16) }
+    else if c >= 65u8 && c <= 70u8 { Some((c - 55u8) as u16) }
+    else { None }
+}
+
+fn parse4(s: &str) -> Option[[4]u8] {
+    let mut ip = [0u8; 4]
+    let mut i = 0usize
+    for part in s.split(".") { if i >= 4 || part.is_empty() || part.len() > 3 { return None }; ip[i] = part.parse[u8]().ok()?; i += 1 }
+    if i != 4 { return None }
+    Some(ip)
+}
+
+/// IPv6 の文字列（"::" の省略、末尾の IPv4 の形も読む）
+fn parse6(s: &str) -> Option[[16]u8] {
+    if s.is_empty() || !s.contains(":") { return None }
+    let b = s.as_bytes()
+    let mut head: Vec[u16] = Vec.new()
+    let mut tail: Vec[u16] = Vec.new()
+    let mut gap = false
+    let mut i = 0usize
+    if b.len() >= 2 && b[0] == 58u8 && b[1] == 58u8 { gap = true; i = 2 }
+    else if b[0] == 58u8 { return None }
+    while i < b.len() {
+        // IPv4 の形（最後の 32 ビット）
+        let rest = s.slice(i, s.len())
+        if rest.contains(".") && !rest.contains(":") {
+            let a = parse4(rest)?
+            let v = if gap { &mut tail } else { &mut head }
+            v.push(((a[0] as u16) << 8) | (a[1] as u16))
+            v.push(((a[2] as u16) << 8) | (a[3] as u16))
+            break
+        }
+        let mut val = 0u16
+        let mut n = 0
+        while i < b.len() && b[i] != 58u8 { val = (val << 4) | hexval(b[i])?; n += 1; if n > 4 { return None }; i += 1 }
+        if n == 0 { return None }
+        if gap { tail.push(val) } else { head.push(val) }
+        if i < b.len() {
+            i += 1
+            if i < b.len() && b[i] == 58u8 { if gap { return None }; gap = true; i += 1 }
+            else if i == b.len() { return None }
+        }
+    }
+    let total = head.len() + tail.len()
+    if (gap && total > 7) || (!gap && total != 8) { return None }
+    let mut w = [0u16; 8]
+    let mut k = 0usize
+    for x in head.iter() { w[k] = *x; k += 1 }
+    k = 8 - tail.len()
+    for x in tail.iter() { w[k] = *x; k += 1 }
+    let mut out = [0u8; 16]
+    k = 0
+    while k < 8 { out[k * 2] = (w[k] >> 8) as u8; out[k * 2 + 1] = w[k] as u8; k += 1 }
+    Some(out)
+}
+
+/// "a.b.c.d"・IPv6 の文字列（[] で囲んでもよい）
+pub fn parse(s: &str) -> Option[[16]u8] {
+    let t = s.trim()
+    if t.starts_with("[") && t.ends_with("]") { return parse6(t.slice(1, t.len() - 1)) }
+    match parse4(t) { Some(a) => Some(v4(a)), None => parse6(t) }
+}
+
+/// "a.b.c.d:port"・"[v6]:port"・ポートのない形（ポートは 0）
+pub fn parse_with_port(s: &str) -> Option[([16]u8, u16)] {
+    let t = s.trim()
+    if t.starts_with("[") {
+        let e = t.find("]")?
+        let a = parse6(t.slice(1, e))?
+        let rest = t.slice(e + 1, t.len())
+        if rest.is_empty() { return Some((a, 0u16)) }
+        if !rest.starts_with(":") { return None }
+        return Some((a, rest.slice(1, rest.len()).parse[u16]().ok()?))
+    }
+    match parse6(t) { Some(a) => return Some((a, 0u16)), None => {} }
+    match t.find(":") {
+        Some(p) => Some((v4(parse4(t.slice(0, p))?), t.slice(p + 1, t.len()).parse[u16]().ok()?)),
+        None => Some((v4(parse4(t)?), 0u16)),
+    }
+}
+
+/// 文字列にする（IPv4 は a.b.c.d、IPv6 は最も長い 0 の並びを :: にする）
+pub fn fmt(a: &[16]u8) -> String {
+    if is_v4(a) { return format("{}.{}.{}.{}", a[12], a[13], a[14], a[15]) }
+    let mut w = [0u16; 8]
+    let mut i = 0usize
+    while i < 8 { w[i] = ((a[i * 2] as u16) << 8) | (a[i * 2 + 1] as u16); i += 1 }
+    let mut best = (8usize, 0usize)
+    i = 0
+    while i < 8 {
+        if w[i] == 0u16 { let mut j = i; while j < 8 && w[j] == 0u16 { j += 1 }; if j - i > best.1 && j - i > 1 { best = (i, j - i) }; i = j } else { i += 1 }
+    }
+    let hx = "0123456789abcdef".as_bytes()
+    let mut s = String.new()
+    i = 0
+    while i < 8 {
+        if i == best.0 { s.push_str("::"); i += best.1; continue }
+        if !s.is_empty() && !s.ends_with(":") { s.push(':') }
+        let v = w[i]
+        let mut started = false
+        let mut k = 0
+        while k < 4 {
+            let d = ((v >> (12 - k * 4)) & 15u16) as usize
+            if d != 0 || started || k == 3 { s.push(hx[d] as char); started = true }
+            k += 1
+        }
+        i += 1
+    }
+    s
+}
+
+/// UDP・TCP・ICMPv6 の検査和（擬似ヘッダを含む。IPv4 の形なら IPv4 の擬似ヘッダ）
+pub fn l4_csum(src: &[16]u8, dst: &[16]u8, proto: u8, seg: &[]u8) -> u16 {
+    let mut s = 0u32
+    if is_v4(src) {
+        s += ((src[12] as u32) << 8) | (src[13] as u32)
+        s += ((src[14] as u32) << 8) | (src[15] as u32)
+        s += ((dst[12] as u32) << 8) | (dst[13] as u32)
+        s += ((dst[14] as u32) << 8) | (dst[15] as u32)
+    } else {
+        let mut i = 0usize
+        while i < 16 { s += ((src[i] as u32) << 8) | (src[i + 1] as u32); s += ((dst[i] as u32) << 8) | (dst[i + 1] as u32); i += 2 }
+    }
+    s += proto as u32
+    s += (seg.len() as u32) >> 16
+    s += (seg.len() as u32) & 65535u32
+    let mut i = 0usize
+    while i + 1 < seg.len() { s += ((seg[i] as u32) << 8) | (seg[i + 1] as u32); i += 2 }
+    if i < seg.len() { s += (seg[i] as u32) << 8 }
+    while s > 65535u32 { s = (s & 65535u32) + (s >> 16) }
+    !(s as u16)
+}
+
+@test
+fn parse_and_format() {
+    assert(fmt(&parse("fec0::15").unwrap()).as_str() == "fec0::15")
+    assert(fmt(&parse("[::1]").unwrap()).as_str() == "::1")
+    assert(fmt(&parse("2001:db8:0:0:1:0:0:1").unwrap()).as_str() == "2001:db8::1:0:0:1")
+    assert(fmt(&parse("10.0.2.2").unwrap()).as_str() == "10.0.2.2")
+    assert(is_v4(&parse("::ffff:1.2.3.4").unwrap()))
+    assert(parse_with_port("[fec0::2]:8080").unwrap().1 == 8080u16)
+    assert(parse_with_port("10.0.2.2:53").unwrap().0 == v4([10u8, 0u8, 2u8, 2u8]))
+    assert(parse("1::2::3").is_none() && parse("example.com").is_none() && parse(":1").is_none())
+}

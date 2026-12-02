@@ -1,6 +1,9 @@
-//! ネットワーク：virtio-net（PCI、virtio 1.0 の modern）のドライバと、最小限の Ethernet・ARP・IPv4・UDP。
-//! 割込みは使わずに受信リングを見に行く（ポーリング）。IP アドレスは環境変数 KURA_IP・KURA_GATEWAY（既定は QEMU の
-//! ユーザーモードネットワークの 10.0.2.15 / 10.0.2.2）。
+//! ネットワーク：virtio-net（PCI、virtio 1.0 の modern）のドライバと、最小限の Ethernet・ARP・IPv4・IPv6・UDP。
+//! IPv6 の近隣探索（NS・NA）と ICMPv6 のエコーにも答える。拡張ヘッダは扱わない（そのパケットは捨てる）。
+//! 割込みは使わずに受信リングを見に行く（ポーリング）。アドレスは環境変数 KURA_IP・KURA_GATEWAY・KURA_IP6・KURA_GATEWAY6
+//! （既定は QEMU のユーザーモードネットワークの 10.0.2.15 / 10.0.2.2 と fec0::2 のゲートウェイ）。IPv6 のアドレスの既定は、
+//! 接頭辞 KURA_PREFIX6（既定 fec0::、/64）に MAC から作る EUI-64 をつないだもの（SLAAC と同じ形）。
+//! リンクローカルのアドレス fe80::（MAC から作る EUI-64）も持つ。
 //!
 //! この試作版では、ドライバと IP の処理を Tsumugi のサーバの中（このランタイム）で動かす。Kura の設計どおりの
 //! 独立したネットワークサーバ（IPC と共有リング）に分けるのは今後の作業
@@ -8,6 +11,7 @@
 use kura_rt.dev
 use kura_rt.dev.{r8, r16, r32, w8, w16, w32, w64}
 use kura_libos.{io, sys}
+use kura_rt.ip
 
 const QN: u64 = 64
 const BUF: u64 = 2048
@@ -31,9 +35,14 @@ struct Nic {
     arp: Vec[([4]u8, [6]u8)]
     pending: Vec[([4]u8, Vec[u8])]
     ports: Vec[u16]
-    inbox: Vec[(u16, [4]u8, u16, Vec[u8])]
-    /// 届いた TCP（送信元, 宛先, セグメント）
-    tcp_inbox: Vec[([4]u8, [4]u8, Vec[u8])]
+    inbox: Vec[(u16, [16]u8, u16, Vec[u8])]
+    /// 届いた TCP（送信元, 宛先, セグメント）。アドレスは 16 バイト（IPv4 は ::ffff:a.b.c.d）
+    tcp_inbox: Vec[([16]u8, [16]u8, Vec[u8])]
+    ip6: [16]u8
+    ll6: [16]u8
+    gw6: [16]u8
+    ndp: Vec[([16]u8, [6]u8)]
+    pending6: Vec[([16]u8, Vec[u8])]
 }
 
 static mut NIC: u64 = 0
@@ -41,6 +50,11 @@ static mut NIC: u64 = 0
 fn nic() -> &'static mut Nic {
     // SAFETY: init で設定済み。単一スレッド
     unsafe { &mut *(NIC as *mut Nic) }
+}
+
+fn env_ip6(key: &str, default: &str) -> [16]u8 {
+    let d = ip.parse(default).unwrap()
+    match std.env.var(key) { Some(v) => match ip.parse(v.as_str()) { Some(a) => if ip.is_v4(&a) { d } else { a }, None => d }, None => d }
 }
 
 fn env_ip(key: &str, default: [4]u8) -> [4]u8 {
@@ -176,10 +190,18 @@ pub fn init() {
         w16(common + 28, 1u16)
         q += 1
     }
-    let ip = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
+    let ip4 = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
     let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
+    let gw6 = env_ip6("KURA_GATEWAY6", "fec0::2")
+    // リンクローカル：fe80::（MAC の EUI-64）。グローバル：接頭辞（/64）＋ EUI-64
+    let ll6 = [254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, mac[0] ^ 2u8, mac[1], mac[2], 255u8, 254u8, mac[3], mac[4], mac[5]]
+    let mut ip6 = env_ip6("KURA_PREFIX6", "fec0::")
+    let mut k = 8usize
+    while k < 16 { ip6[k] = ll6[k]; k += 1 }
+    match std.env.var("KURA_IP6") { Some(v) => match ip.parse(v.as_str()) { Some(a) => if !ip.is_v4(&a) { ip6 = a }, None => {} }, None => {} }
     let n = Nic { common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
-        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new() }
+        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip4, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
+        ip6: ip6, ll6: ll6, gw6: gw6, ndp: Vec.new(), pending6: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -197,7 +219,7 @@ pub fn init() {
     w16(rx + 1024 + 2, QN as u16)
     w8(common + 20, 15u8)
     kick(0)
-    kura_rt.netif.configure(ip)
+    kura_rt.netif.configure(ip4, ip6, ll6)
     io.puts("kura_rt: virtio-net up, mac ")
     i = 0
     while i < 6 {
@@ -209,10 +231,13 @@ pub fn init() {
         i += 1
     }
     io.puts(" ip ")
-    io.dec(ip[0] as u64); io.puts("."); io.dec(ip[1] as u64); io.puts("."); io.dec(ip[2] as u64); io.puts("."); io.dec(ip[3] as u64)
+    io.dec(ip4[0] as u64); io.puts("."); io.dec(ip4[1] as u64); io.puts("."); io.dec(ip4[2] as u64); io.puts("."); io.dec(ip4[3] as u64)
+    io.puts(" ip6 ")
+    io.puts(ip.fmt(&ip6).as_str())
     io.puts("\n")
     // ゲートウェイの MAC を先に調べる
     arp_request(gw)
+    neighbor_solicit(gw6)
 }
 
 fn kick(q: u16) {
@@ -309,7 +334,7 @@ fn mac_of(ip: &[4]u8) -> Option[[6]u8] {
     None
 }
 
-pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool {
+pub fn send(src_port: u16, dst: [16]u8, port: u16, data: &[]u8) -> bool {
     if !kura_rt.netif.present() { return false }
     let mut u = Vec.from_slice(&[(src_port >> 8) as u8, (src_port & 255u16) as u8, (port >> 8) as u8, (port & 255u16) as u8])
     let ul = 8 + data.len()
@@ -318,19 +343,179 @@ pub fn send(src_port: u16, ip: [4]u8, port: u16, data: &[]u8) -> bool {
     u.push(0u8)
     u.push(0u8)
     u.extend_from_slice(data)
-    send_ip(ip, 17u8, u.as_slice())
+    if !ip.is_v4(&dst) {
+        // IPv6 の UDP は検査和が必須
+        let src = source6(&dst)
+        let mut c = ip.l4_csum(&src, &dst, 17u8, u.as_slice())
+        if c == 0u16 { c = 65535u16 }
+        u[6] = (c >> 8) as u8
+        u[7] = c as u8
+    }
+    send_ip(dst, 17u8, u.as_slice())
 }
 
-/// IP パケットを送る（宛先の MAC が分からなければ ARP で調べてから）
-pub fn send_ip(ip: [4]u8, proto: u8, payload: &[]u8) -> bool {
+/// 宛先に合わせた自分の IPv6 のアドレス（リンクローカルの宛先にはリンクローカル）
+pub fn source6(dst: &[16]u8) -> [16]u8 { if ip.is_link_local(dst) || ip.is_multicast6(dst) { nic().ll6 } else { nic().ip6 } }
+
+/// IP パケットを送る（宛先の MAC が分からなければ ARP・近隣探索で調べてから）
+pub fn send_ip(dst: [16]u8, proto: u8, payload: &[]u8) -> bool {
     if !kura_rt.netif.present() { return false }
-    let pkt = ip_packet(&ip, proto, payload)
-    let hop = next_hop(&ip)
+    if !ip.is_v4(&dst) { send6(dst, proto, payload, 64u8); return true }
+    let d4 = ip.to_v4(&dst)
+    let pkt = ip_packet(&d4, proto, payload)
+    let hop = next_hop(&d4)
     match mac_of(&hop) {
         Some(m) => { let f = eth(&m, 2048u16, pkt.as_slice()); send_frame(f.as_slice()) }
         None => { if nic().pending.len() < 64 { nic().pending.push((hop, pkt)) }; arp_request(hop) }
     }
     true
+}
+
+// ---------------- IPv6 ----------------
+
+fn ip6_packet(src: &[16]u8, dst: &[16]u8, nh: u8, hop: u8, payload: &[]u8) -> Vec[u8] {
+    let l = payload.len()
+    let mut h = Vec.from_slice(&[96u8, 0u8, 0u8, 0u8, (l >> 8) as u8, l as u8, nh, hop])
+    h.extend_from_slice(src)
+    h.extend_from_slice(dst)
+    h.extend_from_slice(payload)
+    h
+}
+
+/// 同じリンク（/64 の接頭辞が同じか、リンクローカル）ならそのまま、ほかはゲートウェイへ
+fn next_hop6(dst: &[16]u8) -> [16]u8 {
+    let n = nic()
+    if ip.is_link_local(dst) { return *dst }
+    let mut i = 0usize
+    while i < 8 { if dst[i] != n.ip6[i] { return n.gw6 }; i += 1 }
+    *dst
+}
+
+fn mac_of6(a: &[16]u8) -> Option[[6]u8] {
+    if ip.is_multicast6(a) { return Some([51u8, 51u8, a[12], a[13], a[14], a[15]]) }
+    for e in nic().ndp.iter() { if e.0 == *a { return Some(e.1) } }
+    None
+}
+
+fn solicited_node(t: &[16]u8) -> [16]u8 { [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 255u8, t[13], t[14], t[15]] }
+
+fn icmp6(src: &[16]u8, dst: &[16]u8, body: &mut Vec[u8]) {
+    let c = ip.l4_csum(src, dst, 58u8, body.as_slice())
+    body[2] = (c >> 8) as u8
+    body[3] = c as u8
+}
+
+fn send6(dst: [16]u8, nh: u8, payload: &[]u8, hop: u8) {
+    let src = source6(&dst)
+    let pkt = ip6_packet(&src, &dst, nh, hop, payload)
+    let nhop = next_hop6(&dst)
+    match mac_of6(&nhop) {
+        Some(m) => { let f = eth(&m, 34525u16, pkt.as_slice()); send_frame(f.as_slice()) }
+        None => { if nic().pending6.len() < 64 { nic().pending6.push((nhop, pkt)) }; neighbor_solicit(nhop) }
+    }
+}
+
+/// 近隣要請（NS）：target の MAC を尋ねる
+fn neighbor_solicit(target: [16]u8) {
+    let n = nic()
+    let dst = solicited_node(&target)
+    let mut b = Vec.from_slice(&[135u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.extend_from_slice(&target)
+    b.extend_from_slice(&[1u8, 1u8])
+    b.extend_from_slice(&n.mac)
+    let src = if ip.is_link_local(&target) { n.ll6 } else { n.ip6 }
+    icmp6(&src, &dst, &mut b)
+    let pkt = ip6_packet(&src, &dst, 58u8, 255u8, b.as_slice())
+    let f = eth(&mac_of6(&dst).unwrap(), 34525u16, pkt.as_slice())
+    send_frame(f.as_slice())
+}
+
+fn learn6(a: [16]u8, m: [6]u8) {
+    let n = nic()
+    let mut found = false
+    for e in n.ndp.iter_mut() { if e.0 == a { e.1 = m; found = true } }
+    if !found { n.ndp.push((a, m)) }
+    let pend = std.mem.replace(&mut n.pending6, Vec.new())
+    for x in pend.into_iter() {
+        match mac_of6(&x.0) { Some(mm) => { let fr = eth(&mm, 34525u16, x.1.as_slice()); send_frame(fr.as_slice()) }, None => nic().pending6.push(x) }
+    }
+}
+
+/// ICMPv6 の選択肢から、リンク層アドレス（type 1 = 送信元、2 = 目標）を探す
+fn ll_option(opts: &[]u8, ty: u8) -> Option[[6]u8] {
+    let mut i = 0usize
+    while i + 2 <= opts.len() {
+        let l = (opts[i + 1] as usize) * 8
+        if l == 0 || i + l > opts.len() { return None }
+        if opts[i] == ty && l >= 8 { return Some([opts[i + 2], opts[i + 3], opts[i + 4], opts[i + 5], opts[i + 6], opts[i + 7]]) }
+        i += l
+    }
+    None
+}
+
+fn handle6(p: &[]u8) {
+    if p.len() < 40 || p[0] >> 4 != 6u8 { return }
+    let plen = ((p[4] as usize) << 8) | (p[5] as usize)
+    if 40 + plen > p.len() { return }
+    let nh = p[6]
+    let mut src = [0u8; 16]
+    let mut dst = [0u8; 16]
+    let mut i = 0usize
+    while i < 16 { src[i] = p[8 + i]; dst[i] = p[24 + i]; i += 1 }
+    let n = nic()
+    let mine = dst == n.ip6 || dst == n.ll6
+    let mcast = ip.is_multicast6(&dst)
+    if !mine && !mcast { return }
+    let body = &p[40..40 + plen]
+    if nh == 58u8 {
+        if body.len() < 4 || ip.l4_csum(&src, &dst, 58u8, body) != 0u16 { return }
+        let ty = body[0]
+        if ty == 135u8 && body.len() >= 24 {
+            // 近隣要請：自分のアドレスなら近隣広告（NA）で答える
+            let mut t = [0u8; 16]
+            i = 0
+            while i < 16 { t[i] = body[8 + i]; i += 1 }
+            if t != n.ip6 && t != n.ll6 { return }
+            let unspec = ip.is_unspecified(&src)
+            match ll_option(&body[24..body.len()], 1u8) { Some(m) => if !unspec { learn6(src, m) }, None => {} }
+            let to = if unspec { [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] } else { src }
+            let mut b = Vec.from_slice(&[136u8, 0u8, 0u8, 0u8, if unspec { 32u8 } else { 96u8 }, 0u8, 0u8, 0u8])
+            b.extend_from_slice(&t)
+            b.extend_from_slice(&[2u8, 1u8])
+            b.extend_from_slice(&nic().mac)
+            icmp6(&t, &to, &mut b)
+            let pkt = ip6_packet(&t, &to, 58u8, 255u8, b.as_slice())
+            match mac_of6(&to) { Some(m) => { let f = eth(&m, 34525u16, pkt.as_slice()); send_frame(f.as_slice()) }, None => {} }
+        } else if ty == 136u8 && body.len() >= 24 {
+            // 近隣広告：覚える
+            let mut t = [0u8; 16]
+            i = 0
+            while i < 16 { t[i] = body[8 + i]; i += 1 }
+            match ll_option(&body[24..body.len()], 2u8) { Some(m) => learn6(t, m), None => {} }
+        } else if ty == 128u8 && mine {
+            // エコー要求：同じ中身で答える
+            let mut b = Vec.from_slice(body)
+            b[0] = 129u8
+            b[2] = 0u8
+            b[3] = 0u8
+            icmp6(&dst, &src, &mut b)
+            send6(src, 58u8, b.as_slice(), 64u8)
+        }
+        return
+    }
+    if !mine { return }
+    if nh == 6u8 {
+        if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((src, dst, Vec.from_slice(body))) }
+        return
+    }
+    if nh == 17u8 && body.len() >= 8 {
+        if ip.l4_csum(&src, &dst, 17u8, body) != 0u16 { return }
+        let sport = ((body[0] as u16) << 8) | (body[1] as u16)
+        let dport = ((body[2] as u16) << 8) | (body[3] as u16)
+        let ul = ((body[4] as usize) << 8) | (body[5] as usize)
+        if ul < 8 || ul > body.len() || !nic().ports.contains(&dport) { return }
+        if nic().inbox.len() < 1024 { nic().inbox.push((dport, src, sport, Vec.from_slice(&body[8..ul]))) }
+    }
 }
 
 // ---------------- 受信 ----------------
@@ -339,6 +524,7 @@ fn handle(f: &[]u8) {
     if f.len() < 14 { return }
     let ty = ((f[12] as u16) << 8) | (f[13] as u16)
     let p = &f[14..f.len()]
+    if ty == 34525u16 { handle6(p); return }
     if ty == 2054u16 && p.len() >= 28 {
         let op = ((p[6] as u16) << 8) | (p[7] as u16)
         let sha = [p[8], p[9], p[10], p[11], p[12], p[13]]
@@ -364,14 +550,14 @@ fn handle(f: &[]u8) {
     if dst != nic().ip { return }
     let src = [p[12], p[13], p[14], p[15]]
     if p[9] == 6u8 {
-        if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((src, dst, Vec.from_slice(&p[ihl..total]))) }
+        if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((ip.v4(src), ip.v4(dst), Vec.from_slice(&p[ihl..total]))) }
         return
     }
     let u = &p[ihl..total]
     let sport = ((u[0] as u16) << 8) | (u[1] as u16)
     let dport = ((u[2] as u16) << 8) | (u[3] as u16)
     if !nic().ports.contains(&dport) { return }
-    if nic().inbox.len() < 1024 { nic().inbox.push((dport, src, sport, Vec.from_slice(&u[8..u.len()]))) }
+    if nic().inbox.len() < 1024 { nic().inbox.push((dport, ip.v4(src), sport, Vec.from_slice(&u[8..u.len()]))) }
 }
 
 /// 受信リングに届いたものを処理する。何か届いていれば true
@@ -408,13 +594,16 @@ pub fn unlisten(port: u16) {
     while i < ps.len() { if ps[i] == port { let _ = ps.remove(i) } else { i += 1 } }
 }
 
-pub fn poll() -> Vec[(u16, [4]u8, u16, Vec[u8])] {
+pub fn poll() -> Vec[(u16, [16]u8, u16, Vec[u8])] {
     if !kura_rt.netif.present() { return Vec.new() }
     let _ = pump()
     std.mem.replace(&mut nic().inbox, Vec.new())
 }
 
-pub fn poll_tcp() -> Vec[([4]u8, [4]u8, Vec[u8])] {
+/// この NIC の MAC アドレス（ネットワークがなければ 0）
+pub fn mac() -> [6]u8 { if kura_rt.netif.present() { nic().mac } else { [0u8; 6] } }
+
+pub fn poll_tcp() -> Vec[([16]u8, [16]u8, Vec[u8])] {
     if !kura_rt.netif.present() { return Vec.new() }
     let _ = pump()
     std.mem.replace(&mut nic().tcp_inbox, Vec.new())

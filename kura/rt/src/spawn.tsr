@@ -31,6 +31,9 @@ const BADGE_EXIT: u64 = 1
 const BADGE_FAULT: u64 = 2
 /// 共有領域の末尾：外部通信の受け渡し（子が親にソケットの操作を頼むときのデータ）
 pub const MAILBOX: u64 = 131072
+/// 受け渡し用の領域の中のアドレスの欄（16 バイトのアドレスと 2 バイトのポート）。データはその手前まで
+pub const ADDR_SLOT: u64 = MAILBOX - 32
+pub const DATA_MAX: u64 = MAILBOX - 64
 /// 子から親への要求（ラベル）
 const L_EXIT: u64 = 1
 pub const L_SOCKET: u64 = 10
@@ -50,7 +53,7 @@ pub const L_GETPEERNAME: u64 = 23
 pub const L_RESOLVE: u64 = 24
 
 /// 子に許す外部通信の宛先（KURA_NET）。any ならどこへでも。名前は、子が引いたときに分かったアドレスを ips に足す
-pub struct NetAllow { pub any: bool, pub ips: Vec[([4]u8, u16)], pub names: Vec[(String, u16)] }
+pub struct NetAllow { pub any: bool, pub ips: Vec[([16]u8, u16)], pub names: Vec[(String, u16)] }
 /// 子の識別番号（ServerInfo.id）
 static mut SEQ: u64 = 1000
 
@@ -313,16 +316,14 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
 
 // ---------------- 子の外部通信（親が代わりに行う） ----------------
 
-fn ip_u32(ip: [4]u8) -> u64 { ((ip[0] as u64) << 24) | ((ip[1] as u64) << 16) | ((ip[2] as u64) << 8) | (ip[3] as u64) }
-fn u32_ip(v: u64) -> [4]u8 { [(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8] }
-
-fn sockaddr(ip: [4]u8, port: u16) -> [16]u8 {
+fn put_addr(mbox: u64, a: [16]u8, port: u16) {
+    // SAFETY: アドレスの欄は 32 バイト
+    unsafe { let mut i = 0u64; while i < 16 { *((mbox + ADDR_SLOT + i) as *mut u8) = a[i as usize]; i += 1 }; *((mbox + ADDR_SLOT + 16) as *mut u16) = port }
+}
+fn get_addr(mbox: u64) -> ([16]u8, u16) {
     let mut a = [0u8; 16]
-    a[0] = 2u8
-    a[2] = (port >> 8) as u8
-    a[3] = port as u8
-    a[4] = ip[0]; a[5] = ip[1]; a[6] = ip[2]; a[7] = ip[3]
-    a
+    // SAFETY: 同上
+    unsafe { let mut i = 0u64; while i < 16 { a[i as usize] = *((mbox + ADDR_SLOT + i) as *const u8); i += 1 }; (a, *((mbox + ADDR_SLOT + 16) as *const u16)) }
 }
 
 /// 子のソケット（親の fd）と、許された宛先
@@ -332,9 +333,9 @@ impl NetProxy {
     fn owns(&self, fd: i32) -> bool { self.fds.contains(&fd) }
 
     /// 宛先を許すか。親自身のソケット（Tsumugi の P2P のポートなど）へは送らせない：ループバックは、子自身のソケットのポートだけ
-    fn may_send(&self, ip: [4]u8, port: u16, stream: bool) -> bool {
+    fn may_send(&self, ip: [16]u8, port: u16, stream: bool) -> bool {
         let allow = match &self.allow { Some(a) => a, None => return false }
-        if ip[0] == 127u8 || ip == kura_rt.netif.local_ip() {
+        if kura_rt.netif.is_local(&ip) {
             for fd in self.fds.iter() { if kura_rt.sock.is_stream(*fd) == stream && kura_rt.sock.local_port(*fd) == port { return true } }
             return false
         }
@@ -349,25 +350,36 @@ impl NetProxy {
         if label == L_SOCKET {
             if self.fds.len() >= 16 { return fail }
             let ty = if mr[0] == 1 { 1 } else { 2 }
-            let fd = kura_rt.sock.p_socket(ty)
+            let fd = kura_rt.sock.p_socket(ty, mr[1] == 1)
             if fd < 0 { return fail }
             self.fds.push(fd)
             return [fd as i64 as u64, 0, 0, 0]
         }
         if label == L_RESOLVE {
-            // 名前を引く：許された名前（KURA_NET）だけ。分かったアドレスは、その名前に書いたポートで送れるようにする
+            // 名前を引く：許された名前（KURA_NET）だけ。分かったアドレスは、その名前に書いたポートで送れるようにする。
+            // 結果は mbox の 512 バイト目から 16 バイトずつ（数は mr[1]）。mr[1] の入力は 4・6・0（両方）
             let n = if mr[0] > 253 { 253 } else { mr[0] }
             // SAFETY: mbox は共有領域の受け渡し用の部分
             let raw = unsafe { std.intrinsics.slice_from_raw_parts(mbox as *const u8, n as usize) }
             let name = kura_rt.dns.normalize(String.from_utf8_lossy(raw).as_str())
-            match kura_rt.dns.parse_ipv4(name.as_str()) { Some((ip, p)) => if p == 0u16 { return [0, ip_u32(ip), 0, 0] }, None => {} }
-            let a = match &mut self.allow { Some(a) => a, None => return fail }
-            let mut ports = Vec.new()
-            for x in a.names.iter() { if x.0 == name { ports.push(x.1) } }
-            if !a.any && ports.is_empty() { return fail }
-            let ip = match kura_rt.dns.resolve(name.as_str()) { Some(ip) => ip, None => return fail }
-            for p in ports.iter() { if !a.ips.contains(&(ip, *p)) { a.ips.push((ip, *p)) } }
-            return [0, ip_u32(ip), 0, 0]
+            let want = mr[1] as u8
+            let list = match kura_rt.ip.parse(name.as_str()) {
+                Some(x) => Vec.from_slice(&[x]),
+                None => {
+                    let a = match &mut self.allow { Some(a) => a, None => return fail }
+                    let mut ports = Vec.new()
+                    for x in a.names.iter() { if x.0 == name { ports.push(x.1) } }
+                    if !a.any && ports.is_empty() { return fail }
+                    let l = kura_rt.dns.resolve_all(name.as_str(), want)
+                    for x in l.iter() { for p in ports.iter() { if !a.ips.contains(&(*x, *p)) { a.ips.push((*x, *p)) } } }
+                    l
+                }
+            }
+            if list.is_empty() { return fail }
+            let mut k = 0u64
+            // SAFETY: mbox の 512 バイト目から 8 個分（128 バイト）
+            for x in list.iter() { if k < 8 { unsafe { std.intrinsics.copy_nonoverlapping(x.as_ptr(), (mbox + 512 + k * 16) as *mut u8, 16) }; k += 1 } }
+            return [0, k, 0, 0]
         }
         if label == L_POLL {
             // mbox：fd（i32）の並び（mr[0] 個、最大 16）、+64 から events、+96 に結果。待つ時間は mr[1] ミリ秒（最大 1 秒）
@@ -391,51 +403,42 @@ impl NetProxy {
         }
         let fd = mr[0] as i64 as i32
         if !self.owns(fd) { return fail }
-        if label == L_BIND {
-            let a = sockaddr([0u8; 4], mr[1] as u16)
-            return [kura_rt.sock.p_bind(fd, &a as *const u8) as i64 as u64, 0, 0, 0]
-        }
+        if label == L_BIND { return [kura_rt.sock.p_bind(fd, mr[1] as u16) as i64 as u64, 0, 0, 0] }
         if label == L_GETSOCKNAME || label == L_GETPEERNAME {
-            let mut a = [0u8; 16]
-            let mut n = 16u32
-            let r = if label == L_GETSOCKNAME { kura_rt.sock.p_getsockname(fd, &mut a as *mut u8, &mut n as *mut u32) } else { kura_rt.sock.p_getpeername(fd, &mut a as *mut u8, &mut n as *mut u32) }
-            return [r as i64 as u64, ip_u32([a[4], a[5], a[6], a[7]]), (((a[2] as u16) << 8) | (a[3] as u16)) as u64, 0]
+            let r = if label == L_GETSOCKNAME { kura_rt.sock.p_getsockname(fd) } else { kura_rt.sock.p_getpeername(fd) }
+            return match r { Some((a, p)) => { put_addr(mbox, a, p); [0, 0, 0, 0] }, None => fail }
         }
         if label == L_SENDTO {
-            let ip = u32_ip(mr[1])
-            let port = mr[2] as u16
-            let len = mr[3]
-            if len > MAILBOX || !self.may_send(ip, port, false) { return fail }
-            let a = sockaddr(ip, port)
-            return [kura_rt.sock.p_sendto(fd, mbox as *const u8, len as usize, &a as *const u8) as i64 as u64, 0, 0, 0]
+            let (to, port) = get_addr(mbox)
+            let len = mr[1]
+            if len > DATA_MAX || !self.may_send(to, port, false) { return fail }
+            return [kura_rt.sock.p_sendto(fd, mbox as *const u8, len as usize, to, port) as i64 as u64, 0, 0, 0]
         }
         if label == L_RECVFROM {
-            let max = if mr[1] > MAILBOX { MAILBOX } else { mr[1] }
-            let mut a = [0u8; 16]
-            let mut n = 16u32
-            let r = kura_rt.sock.p_recvfrom(fd, mbox as *mut u8, max as usize, &mut a as *mut u8, &mut n as *mut u32)
-            return [r as i64 as u64, ip_u32([a[4], a[5], a[6], a[7]]), (((a[2] as u16) << 8) | (a[3] as u16)) as u64, 0]
+            let max = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
+            let (r, a, p) = kura_rt.sock.p_recvfrom(fd, mbox as *mut u8, max as usize)
+            if r >= 0 { put_addr(mbox, a, p) }
+            return [r as i64 as u64, 0, 0, 0]
         }
         if label == L_CONNECT {
-            let ip = u32_ip(mr[1])
-            let port = mr[2] as u16
-            if !self.may_send(ip, port, true) { return fail }
-            return [kura_rt.sock.p_connect(fd, ip, port, mr[3] == 0) as i64 as u64, 0, 0, 0]
+            let (to, port) = get_addr(mbox)
+            if !self.may_send(to, port, true) { return fail }
+            return [kura_rt.sock.p_connect(fd, to, port, mr[1] == 0) as i64 as u64, 0, 0, 0]
         }
         if label == L_SEND {
-            let len = if mr[1] > MAILBOX { MAILBOX } else { mr[1] }
+            let len = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
             return [kura_rt.sock.p_send(fd, mbox as *const u8, len as usize) as i64 as u64, 0, 0, 0]
         }
         if label == L_RECV {
-            let max = if mr[1] > MAILBOX { MAILBOX } else { mr[1] }
+            let max = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
             return [kura_rt.sock.p_recv(fd, mbox as *mut u8, max as usize) as i64 as u64, 0, 0, 0]
         }
         if label == L_LISTEN { return [kura_rt.sock.p_listen(fd) as i64 as u64, 0, 0, 0] }
         if label == L_ACCEPT {
             if self.fds.len() >= 16 { return fail }
-            let (nfd, ip, port) = kura_rt.sock.p_accept(fd)
-            if nfd >= 0 { self.fds.push(nfd) }
-            return [nfd as i64 as u64, ip_u32(ip), port as u64, 0]
+            let (nfd, a, port) = kura_rt.sock.p_accept(fd)
+            if nfd >= 0 { self.fds.push(nfd); put_addr(mbox, a, port) }
+            return [nfd as i64 as u64, 0, 0, 0]
         }
         if label == L_SHUTDOWN { return [kura_rt.sock.p_shutdown(fd, mr[1] as i32) as i64 as u64, 0, 0, 0] }
         if label == L_CLOSE {

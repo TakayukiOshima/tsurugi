@@ -1,10 +1,12 @@
 //! TCP（RFC 9293 の最小限）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK を返す）、
 //! go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN による終了と RST。TIME_WAIT は置かない（すぐに閉じる）。
-//! 127.0.0.0/8 と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
+//! IPv4 と IPv6 の両方（アドレスは 16 バイト、IPv4 は ::ffff:a.b.c.d）。
+//! ループバック（127.0.0.0/8・::1）と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
 //! ソケットの番号（fd）との対応は sock.tsr が持つ。ここでは接続を id で扱う
 
 use kura_libos.sys
 use kura_rt.netif
+use kura_rt.ip
 
 const MSS: usize = 1400
 pub const SNDBUF: usize = 262144
@@ -33,9 +35,9 @@ pub const LAST_ACK: u8 = 9
 struct Tcb {
     id: i32
     state: u8
-    lip: [4]u8
+    lip: [16]u8
     lport: u16
-    rip: [4]u8
+    rip: [16]u8
     rport: u16
     iss: u32
     snd_una: u32
@@ -58,9 +60,11 @@ struct Tcb {
     backlog: Vec[i32]
     /// アプリが閉じた（閉じ終わったら表から消す）
     released: bool
+    /// 待受けが IPv6 の接続も受けるか（AF_INET6 のソケット。IPv4 の接続も受ける）
+    dual: bool
 }
 
-struct Stack { tcbs: Vec[Tcb], next_id: i32, lo: Vec[([4]u8, [4]u8, Vec[u8])] }
+struct Stack { tcbs: Vec[Tcb], next_id: i32, lo: Vec[([16]u8, [16]u8, Vec[u8])] }
 
 static mut STACK: u64 = 0
 
@@ -84,38 +88,22 @@ fn tcb(id: i32) -> Option[&'static mut Tcb] { match idx(id) { Some(i) => Some(&m
 fn lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
 fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
 
-fn is_local(ip: [4]u8) -> bool { ip[0] == 127u8 || ip == netif.local_ip() }
 
 fn new_tcb(state: u8) -> Tcb {
     let s = st()
     let id = s.next_id
     s.next_id += 1
     let iss = (sys.rdtsc() as u32).wrapping_mul(2654435761u32)
-    Tcb { id: id, state: state, lip: [0u8; 4], lport: 0, rip: [0u8; 4], rport: 0, iss: iss, snd_una: iss, snd_nxt: iss, snd_wnd: 65535, rcv_nxt: 0,
+    Tcb { id: id, state: state, lip: [0u8; 16], lport: 0, rip: [0u8; 16], rport: 0, iss: iss, snd_una: iss, snd_nxt: iss, snd_wnd: 65535, rcv_nxt: 0,
         sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: RTO_INIT, deadline: 0,
-        retries: 0, listener: -1, backlog: Vec.new(), released: false }
+        retries: 0, listener: -1, backlog: Vec.new(), released: false, dual: false }
 }
 
 // ---------------- 送信 ----------------
 
-fn csum(src: [4]u8, dst: [4]u8, seg: &[]u8) -> u16 {
-    let mut s = 0u32
-    s += ((src[0] as u32) << 8) | (src[1] as u32)
-    s += ((src[2] as u32) << 8) | (src[3] as u32)
-    s += ((dst[0] as u32) << 8) | (dst[1] as u32)
-    s += ((dst[2] as u32) << 8) | (dst[3] as u32)
-    s += 6u32
-    s += seg.len() as u32
-    let mut i = 0usize
-    while i + 1 < seg.len() { s += ((seg[i] as u32) << 8) | (seg[i + 1] as u32); i += 2 }
-    if i < seg.len() { s += (seg[i] as u32) << 8 }
-    while s > 65535u32 { s = (s & 65535u32) + (s >> 16) }
-    !(s as u16)
-}
-
 fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
 
-fn raw(lip: [4]u8, rip: [4]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) {
+fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) {
     let mut v = Vec.new()
     v.push((sport >> 8) as u8); v.push(sport as u8)
     v.push((dport >> 8) as u8); v.push(dport as u8)
@@ -128,10 +116,10 @@ fn raw(lip: [4]u8, rip: [4]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags
     v.push(0u8); v.push(0u8); v.push(0u8); v.push(0u8)
     if syn { v.push(2u8); v.push(4u8); v.push((MSS >> 8) as u8); v.push(MSS as u8) }
     v.extend_from_slice(data)
-    let c = csum(lip, rip, v.as_slice())
+    let c = ip.l4_csum(&lip, &rip, 6u8, v.as_slice())
     v[16] = (c >> 8) as u8
     v[17] = c as u8
-    if is_local(rip) { st().lo.push((lip, rip, v)) } else { let _ = netif.send_tcp(rip, v.as_slice()) }
+    if netif.is_local(&rip) { st().lo.push((lip, rip, v)) } else { let _ = netif.send_tcp(rip, v.as_slice()) }
 }
 
 fn emit(t: &Tcb, flags: u8, seq: u32, data: &[]u8) {
@@ -176,8 +164,8 @@ fn output(t: &mut Tcb) {
 fn rd16(b: &[]u8, i: usize) -> u16 { ((b[i] as u16) << 8) | (b[i + 1] as u16) }
 fn rd32(b: &[]u8, i: usize) -> u32 { ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32) }
 
-fn input(src: [4]u8, dst: [4]u8, seg: &[]u8) {
-    if seg.len() < 20 || csum(src, dst, seg) != 0u16 { return }
+fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
+    if seg.len() < 20 || ip.l4_csum(&src, &dst, 6u8, seg) != 0u16 { return }
     let sport = rd16(seg, 0)
     let dport = rd16(seg, 2)
     let seq = rd32(seg, 4)
@@ -195,7 +183,7 @@ fn input(src: [4]u8, dst: [4]u8, seg: &[]u8) {
     while i < s.tcbs.len() {
         let t = &s.tcbs[i]
         if t.state != CLOSED && t.state != LISTEN && t.lport == dport && t.rport == sport && t.rip == src { found = Some(i) }
-        if t.state == LISTEN && t.lport == dport { lis = Some(i) }
+        if t.state == LISTEN && t.lport == dport && (t.dual || ip.is_v4(&dst)) { lis = Some(i) }
         i += 1
     }
     let ti = match found {
@@ -372,12 +360,12 @@ pub fn bind(id: i32, port: u16) -> bool {
     match tcb(id) { Some(t) => { t.lport = port; true }, None => false }
 }
 
-pub fn listen(id: i32) -> bool {
-    match tcb(id) { Some(t) => { if t.state != CLOSED || t.lport == 0u16 { return false }; t.state = LISTEN; true }, None => false }
+pub fn listen(id: i32, dual: bool) -> bool {
+    match tcb(id) { Some(t) => { if t.state != CLOSED || t.lport == 0u16 { return false }; t.state = LISTEN; t.dual = dual; true }, None => false }
 }
 
 /// 待受けに届いた接続を 1 つ取り出す（待たない）
-pub fn accept(id: i32) -> Option[(i32, [4]u8, u16)] {
+pub fn accept(id: i32) -> Option[(i32, [16]u8, u16)] {
     let t = tcb(id)?
     if t.state != LISTEN || t.backlog.is_empty() { return None }
     let c = t.backlog.remove(0)
@@ -386,12 +374,12 @@ pub fn accept(id: i32) -> Option[(i32, [4]u8, u16)] {
 }
 
 /// 接続を始める（待たない）。lport が 0 なら呼出し側が先に bind しておく
-pub fn connect(id: i32, ip: [4]u8, port: u16) -> bool {
+pub fn connect(id: i32, to: [16]u8, port: u16) -> bool {
     let t = match tcb(id) { Some(t) => t, None => return false }
     if t.state != CLOSED || t.lport == 0u16 { return false }
-    t.rip = ip
+    t.rip = to
     t.rport = port
-    t.lip = if ip[0] == 127u8 { [127u8, 0u8, 0u8, 1u8] } else { netif.local_ip() }
+    t.lip = netif.source_for(&to)
     t.state = SYN_SENT
     emit(t, SYN, t.iss, &[])
     t.snd_nxt = t.iss.wrapping_add(1)
@@ -401,8 +389,8 @@ pub fn connect(id: i32, ip: [4]u8, port: u16) -> bool {
 
 pub fn state(id: i32) -> u8 { match tcb(id) { Some(t) => t.state, None => CLOSED } }
 pub fn failed(id: i32) -> bool { match tcb(id) { Some(t) => t.err, None => true } }
-pub fn local(id: i32) -> ([4]u8, u16) { match tcb(id) { Some(t) => (t.lip, t.lport), None => ([0u8; 4], 0) } }
-pub fn peer(id: i32) -> ([4]u8, u16) { match tcb(id) { Some(t) => (t.rip, t.rport), None => ([0u8; 4], 0) } }
+pub fn local(id: i32) -> ([16]u8, u16) { match tcb(id) { Some(t) => (t.lip, t.lport), None => ([0u8; 16], 0) } }
+pub fn peer(id: i32) -> ([16]u8, u16) { match tcb(id) { Some(t) => (t.rip, t.rport), None => ([0u8; 16], 0) } }
 
 /// 送る（入るだけ送信列に入れる）。入れたバイト数、送れない状態なら -1
 pub fn send(id: i32, data: &[]u8) -> isize {

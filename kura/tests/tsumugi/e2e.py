@@ -117,6 +117,9 @@ def write_script(path, rules):
             f.write("%s => %s\n" % (k, v.replace("\\", "\\\\").replace("\n", "\\n")))
 
 
+AUDIT_TAIL = re.compile(r"audit: #\d+ \S+ \(kernel\) .*chain=[0-9a-f]+$")
+
+
 class Proc:
     def __init__(self, name, cmd, env=None):
         self.name = name
@@ -134,7 +137,19 @@ class Proc:
             buf += b
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                self.q.put(line.decode("utf-8", "replace").replace("\r", "").replace("\x1b", ""))
+                text = line.decode("utf-8", "replace").replace("\r", "").replace("\x1b", "")
+                # 監査サーバの行が、ほかの行の途中に割り込むことがある（シリアルを共有している）。割り込んだ部分を除き、続きの行とつなぐ
+                m = AUDIT_TAIL.search(text)
+                if m and m.start() > 0:
+                    self.q.put(text[m.start():])
+                    carry = text[:m.start()]
+                    if b"\n" in buf:
+                        nxt, buf = buf.split(b"\n", 1)
+                        text = carry + nxt.decode("utf-8", "replace").replace("\r", "").replace("\x1b", "")
+                    else:
+                        buf = carry.encode() + buf
+                        continue
+                self.q.put(text)
 
     def send(self, line, slow=False):
         data = (line + "\n").encode()

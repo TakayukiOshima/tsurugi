@@ -1,11 +1,12 @@
-//! 名前の解決（DNS の A レコード、UDP）。問い合わせ先は環境変数 KURA_DNS（"a.b.c.d" か "a.b.c.d:port"、既定は QEMU の
-//! ユーザーモードネットワークの 10.0.2.3:53）。答えは TTL（最大 5 分）のあいだ覚えておく。
+//! 名前の解決（DNS の A・AAAA レコード、UDP）。問い合わせ先は環境変数 KURA_DNS（"a.b.c.d"・"a.b.c.d:port"・"[v6]:port"、
+//! 既定は QEMU のユーザーモードネットワークの 10.0.2.3:53）。答えは TTL（最大 5 分）のあいだ覚えておく。
 //! 子プロセスは直接は問い合わせず、親に頼む（spawn.tsr。親は許された名前だけを引く）
 
 use kura_libos.sys
 use kura_rt.sock
+use kura_rt.ip
 
-struct Cache { entries: Vec[(String, [4]u8, u64)] }
+struct Cache { entries: Vec[(String, u16, Vec[[16]u8], u64)] }
 
 static mut CACHE: u64 = 0
 
@@ -17,16 +18,6 @@ fn cache() -> &'static mut Cache {
     }
 }
 
-/// "a.b.c.d" または "a.b.c.d:port"
-pub fn parse_ipv4(s: &str) -> Option[([4]u8, u16)] {
-    let (host, port) = match s.find(":") { Some(p) => (s.slice(0, p), s.slice(p + 1, s.len()).parse[u16]().ok()?), None => (s, 0u16) }
-    let mut ip = [0u8; 4]
-    let mut i = 0usize
-    for part in host.split(".") { if i >= 4 || part.is_empty() { return None }; ip[i] = part.parse[u8]().ok()?; i += 1 }
-    if i != 4 { return None }
-    Some((ip, port))
-}
-
 /// 名前を小文字にし、末尾の "." を取る
 pub fn normalize(name: &str) -> String {
     let mut s = String.from(name.trim())
@@ -36,14 +27,15 @@ pub fn normalize(name: &str) -> String {
     out
 }
 
-fn server() -> ([4]u8, u16) {
+fn server() -> ([16]u8, u16) {
+    let d = (ip.v4([10u8, 0u8, 2u8, 3u8]), 53u16)
     match std.env.var("KURA_DNS") {
-        Some(v) => match parse_ipv4(v.as_str()) { Some((ip, p)) => (ip, if p == 0u16 { 53u16 } else { p }), None => ([10u8, 0u8, 2u8, 3u8], 53u16) },
-        None => ([10u8, 0u8, 2u8, 3u8], 53u16),
+        Some(v) => match ip.parse_with_port(v.as_str()) { Some((a, p)) => (a, if p == 0u16 { 53u16 } else { p }), None => d },
+        None => d,
     }
 }
 
-fn query(id: u16, name: &str) -> Option[Vec[u8]] {
+fn query(id: u16, name: &str, qtype: u16) -> Option[Vec[u8]] {
     let mut q = Vec.from_slice(&[(id >> 8) as u8, id as u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
     for label in name.split(".") {
         if label.is_empty() || label.len() > 63 { return None }
@@ -51,7 +43,7 @@ fn query(id: u16, name: &str) -> Option[Vec[u8]] {
         q.extend_from_slice(label.as_bytes())
     }
     q.push(0u8)
-    q.extend_from_slice(&[0u8, 1u8, 0u8, 1u8])
+    q.extend_from_slice(&[(qtype >> 8) as u8, qtype as u8, 0u8, 1u8])
     Some(q)
 }
 
@@ -66,14 +58,20 @@ fn skip_name(m: &[]u8, mut i: usize) -> Option[usize] {
     }
 }
 
-fn parse_answer(m: &[]u8, id: u16) -> Option[([4]u8, u64)] {
-    if m.len() < 12 || (((m[0] as u16) << 8) | (m[1] as u16)) != id || m[2] & 128u8 == 0u8 || m[3] & 15u8 != 0u8 { return None }
+/// 答えのうち qtype（A = 1、AAAA = 28）のアドレスと、最小の TTL。名前がない（NXDOMAIN）なら空
+fn parse_answer(m: &[]u8, id: u16, qtype: u16) -> Option[(Vec[[16]u8], u64)] {
+    if m.len() < 12 || (((m[0] as u16) << 8) | (m[1] as u16)) != id || m[2] & 128u8 == 0u8 { return None }
+    let rcode = m[3] & 15u8
+    if rcode == 3u8 { return Some((Vec.new(), 60)) }
+    if rcode != 0u8 { return None }
     let qd = ((m[4] as usize) << 8) | (m[5] as usize)
     let an = ((m[6] as usize) << 8) | (m[7] as usize)
     let mut i = 12usize
     let mut k = 0usize
     while k < qd { i = skip_name(m, i)? + 4; k += 1 }
     k = 0
+    let mut out = Vec.new()
+    let mut ttl_min = 300u64
     while k < an {
         i = skip_name(m, i)?
         if i + 10 > m.len() { return None }
@@ -83,36 +81,34 @@ fn parse_answer(m: &[]u8, id: u16) -> Option[([4]u8, u64)] {
         let rl = ((m[i + 8] as usize) << 8) | (m[i + 9] as usize)
         i += 10
         if i + rl > m.len() { return None }
-        if ty == 1u16 && class == 1u16 && rl == 4 { return Some(([m[i], m[i + 1], m[i + 2], m[i + 3]], ttl)) }
+        if class == 1u16 && ty == qtype && qtype == 1u16 && rl == 4 { out.push(ip.v4([m[i], m[i + 1], m[i + 2], m[i + 3]])); if ttl < ttl_min { ttl_min = ttl } }
+        if class == 1u16 && ty == qtype && qtype == 28u16 && rl == 16 {
+            let mut a = [0u8; 16]
+            let mut j = 0usize
+            while j < 16 { a[j] = m[i + j]; j += 1 }
+            out.push(a)
+            if ttl < ttl_min { ttl_min = ttl }
+        }
         i += rl
         k += 1
     }
-    None
+    Some((out, ttl_min))
 }
 
-/// 名前から IPv4 のアドレスを引く（アドレスの形ならそのまま）
-pub fn resolve(name: &str) -> Option[[4]u8] {
-    match parse_ipv4(name) { Some((ip, p)) => if p == 0u16 { return Some(ip) }, None => {} }
-    let n = normalize(name)
-    if n.as_str() == "localhost" { return Some([127u8, 0u8, 0u8, 1u8]) }
+/// 1 種類（A か AAAA）を問い合わせる
+fn lookup(n: &str, qtype: u16) -> Vec[[16]u8] {
     let now = sys.time_ns()
-    for e in cache().entries.iter() { if e.0 == n && e.2 > now { return Some(e.1) } }
-    let (sip, sport) = server()
-    let fd = sock.p_socket(2)
-    if fd < 0 { return None }
-    let any = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let _ = sock.p_bind(fd, &any as *const u8)
-    let mut sa = [0u8; 16]
-    sa[0] = 2u8
-    sa[2] = (sport >> 8) as u8
-    sa[3] = sport as u8
-    sa[4] = sip[0]; sa[5] = sip[1]; sa[6] = sip[2]; sa[7] = sip[3]
-    let mut result: Option[[4]u8] = None
+    for e in cache().entries.iter() { if e.0.as_str() == n && e.1 == qtype && e.3 > now { return e.2.clone() } }
+    let (srv, sport) = server()
+    let fd = sock.p_socket(2, true)
+    if fd < 0 { return Vec.new() }
+    let _ = sock.p_bind(fd, 0)
+    let mut result: Option[Vec[[16]u8]] = None
     let mut attempt = 0
     while attempt < 3 && result.is_none() {
         let id = (sys.rdtsc() as u16) ^ (attempt as u16 * 40503u16)
-        let q = match query(id, n.as_str()) { Some(q) => q, None => break }
-        let _ = sock.p_sendto(fd, q.as_ptr(), q.len(), &sa as *const u8)
+        let q = match query(id, n, qtype) { Some(q) => q, None => break }
+        let _ = sock.p_sendto(fd, q.as_ptr(), q.len(), srv, sport)
         let end = sys.time_ns() + 1000000000
         while sys.time_ns() < end && result.is_none() {
             let mut pfd = [0u8; 8]
@@ -120,15 +116,13 @@ pub fn resolve(name: &str) -> Option[[4]u8] {
             pfd[4] = 1u8
             let _ = sock.p_poll(&mut pfd as *mut u8, 1, 200)
             let mut buf = [0u8; 1500]
-            let mut from = [0u8; 16]
-            let mut fl = 16u32
-            let r = sock.p_recvfrom(fd, &mut buf as *mut u8, 1500, &mut from as *mut u8, &mut fl as *mut u32)
+            let (r, _, _) = sock.p_recvfrom(fd, &mut buf as *mut u8, 1500)
             if r > 0 {
-                match parse_answer(&buf[0..r as usize], id) {
-                    Some((ip, ttl)) => {
-                        result = Some(ip)
+                match parse_answer(&buf[0..r as usize], id, qtype) {
+                    Some((list, ttl)) => {
                         let t = if ttl > 300 { 300 } else { ttl }
-                        cache().entries.push((n.clone(), ip, sys.time_ns() + t * 1000000000))
+                        cache().entries.push((String.from(n), qtype, list.clone(), sys.time_ns() + t * 1000000000))
+                        result = Some(list)
                     }
                     None => {}
                 }
@@ -138,5 +132,20 @@ pub fn resolve(name: &str) -> Option[[4]u8] {
     }
     let _ = sock.p_close(fd)
     if cache().entries.len() > 256 { cache().entries.drain_front(128) }
-    result
+    result.unwrap_or(Vec.new())
+}
+
+/// 名前からアドレスを引く（want：4 なら IPv4、6 なら IPv6、0 なら両方で IPv6 を先に）。アドレスの形ならそのまま
+pub fn resolve_all(name: &str, want: u8) -> Vec[[16]u8] {
+    match ip.parse(name) { Some(a) => return Vec.from_slice(&[a]), None => {} }
+    let n = normalize(name)
+    let mut out = Vec.new()
+    if n.as_str() == "localhost" {
+        if want != 4u8 { out.push(ip.LOOPBACK6) }
+        if want != 6u8 { out.push(ip.v4([127u8, 0u8, 0u8, 1u8])) }
+        return out
+    }
+    if want != 4u8 { for a in lookup(n.as_str(), 28u16).iter() { out.push(*a) } }
+    if want != 6u8 { for a in lookup(n.as_str(), 1u16).iter() { out.push(*a) } }
+    out
 }

@@ -285,8 +285,8 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
                 let t = x.trim()
                 if t.is_empty() { continue }
                 if t == "*" { a.any = true; continue }
-                match kura_rt.dns.parse_ipv4(t) {
-                    Some(ip) => a.ips.push(ip),
+                match kura_rt.ip.parse_with_port(t) {
+                    Some(x) => a.ips.push(x),
                     None => {
                         let (h, p) = match t.find(":") { Some(i) => (t.slice(0, i), t.slice(i + 1, t.len()).parse[u16]().unwrap_or(0)), None => (t, 0u16) }
                         a.names.push((kura_rt.dns.normalize(h), p))

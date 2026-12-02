@@ -1,20 +1,20 @@
-//! 外部通信（net 権限）：UDP と TCP。宛先は「名前:ポート」か「IPv4:ポート」（"example.com:443"、"192.0.2.1:9999"）。
+//! 外部通信（net 権限）：UDP と TCP。宛先は「名前:ポート」「IPv4:ポート」「[IPv6]:ポート」（"example.com:443"、"192.0.2.1:9999"、"[2001:db8::1]:53"）。
 //! 名前は DNS で IPv4 のアドレスを引く（Kura では親が、許された名前だけを引く）。
 //! 送れるのは、マニフェストの `@permission(net, host = "…")` に書いた宛先だけ（Kura では親が検査し、Linux では
 //! 外部通信の権限がないアプリをネットワーク名前空間で切り離す）
 
-use p2p_core.platform.{UdpSocket, SocketAddr, TcpStream}
+use p2p_core.platform.{UdpSocket, Addr, TcpStream}
 
 /// to に data を送り、そこからの返事を timeout_ms まで待つ
 pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
-    let addr = SocketAddr.resolve(to)?
-    let s = UdpSocket.bind(SocketAddr.any(0))?
-    if !s.send_to(data, &addr) { return None }
+    let addr = Addr.resolve(to)?
+    let s = UdpSocket.bind_for(&addr)?
+    if !s.send_to_addr(data, &addr) { return None }
     let start = std.time.unix_ms()
     loop {
         let mut buf = Vec.new()
-        match s.try_recv(&mut buf) {
-            Some(from) => if from.ip == addr.ip && from.port == addr.port { return Some(buf) },
+        match s.try_recv_addr(&mut buf) {
+            Some(from) => if from.port() == addr.port() && same_host(&from, &addr) { return Some(buf) },
             None => {}
         }
         let now = std.time.unix_ms()
@@ -24,14 +24,19 @@ pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
     }
 }
 
+fn same_host(a: &Addr, b: &Addr) -> bool {
+    match (a, b) { (Addr.V4(x), Addr.V4(y)) => x.ip == y.ip, (Addr.V6(x), Addr.V6(y)) => x.ip == y.ip, _ => false }
+}
+
 /// to に data を送るだけ（返事を待たない）
 pub fn send(to: &str, data: &[]u8) -> bool {
-    match (SocketAddr.resolve(to), UdpSocket.bind(SocketAddr.any(0))) { (Some(a), Some(s)) => s.send_to(data, &a), _ => false }
+    let addr = match Addr.resolve(to) { Some(a) => a, None => return false }
+    match UdpSocket.bind_for(&addr) { Some(s) => s.send_to_addr(data, &addr), None => false }
 }
 
 /// TCP で接続する（読み書きは TcpStream の write_all・read・read_to_end・shutdown_write）
 pub fn tcp_connect(to: &str, timeout_ms: u64) -> Option[TcpStream] {
-    let addr = SocketAddr.resolve(to)?
+    let addr = Addr.resolve(to)?
     TcpStream.connect(&addr, timeout_ms as i32)
 }
 

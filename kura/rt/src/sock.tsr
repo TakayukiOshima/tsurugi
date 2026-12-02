@@ -1,4 +1,5 @@
-//! ソケット（p2p-core の platform が使う POSIX の関数）。UDP（SOCK_DGRAM）と TCP（SOCK_STREAM、tcp.tsr）。
+//! ソケット（p2p-core の platform が使う POSIX の関数）。UDP（SOCK_DGRAM）と TCP（SOCK_STREAM、tcp.tsr）、
+//! AF_INET と AF_INET6（AF_INET6 のソケットは IPv4 にも使える。アドレスは ::ffff:a.b.c.d の形）。
 //! 同じサーバの中の宛先にはそのまま渡し、それ以外は netif で送る。標準入力（fd 0）の read・poll も扱う。
 //! 外部通信を許された子プロセス（spawn.tsr）では、ソケットの操作を親に頼む（親が宛先を検査する）
 
@@ -7,6 +8,7 @@ use kura_rt.sys as rtsys
 use kura_rt.netif
 use kura_rt.spawn
 use kura_rt.tcp
+use kura_rt.ip
 
 const SOCK_STREAM: i32 = 1
 const SOCK_DGRAM: i32 = 2
@@ -20,11 +22,13 @@ const CONNECT_TIMEOUT_NS: u64 = 10000000000
 struct Sock {
     fd: i32
     port: u16
-    /// (送信元の IPv4, 送信元のポート, データ)。UDP だけ
-    rx: Vec[([4]u8, u16, Vec[u8])]
+    /// (送信元, 送信元のポート, データ)。UDP だけ
+    rx: Vec[([16]u8, u16, Vec[u8])]
     /// TCP の接続の id（UDP なら 0）
     tcp: i32
     nonblock: bool
+    /// AF_INET6 のソケット
+    v6: bool
 }
 
 static mut SOCKS: u64 = 0
@@ -61,28 +65,43 @@ fn ephemeral(stream: bool) -> u16 {
     }
 }
 
-fn raw_addr(p: *const u8) -> ([4]u8, u16) {
-    // SAFETY: p は 16 バイトの sockaddr_in
-    let b = unsafe { std.intrinsics.slice_from_raw_parts(p, 16) }
-    ([b[4], b[5], b[6], b[7]], ((b[2] as u16) << 8) | (b[3] as u16))
+/// sockaddr_in（16 バイト）・sockaddr_in6（28 バイト）を読む
+fn read_sa(p: *const u8) -> ([16]u8, u16) {
+    // SAFETY: p は sockaddr（ファミリを見てから、その大きさだけ読む）
+    unsafe {
+        let fam = (*p as u16) | ((*p.add(1) as u16) << 8)
+        let port = ((*p.add(2) as u16) << 8) | (*p.add(3) as u16)
+        if fam == 10u16 {
+            let mut a = [0u8; 16]
+            let mut i = 0usize
+            while i < 16 { a[i] = *p.add(8 + i); i += 1 }
+            return (a, port)
+        }
+        (ip.v4([*p.add(4), *p.add(5), *p.add(6), *p.add(7)]), port)
+    }
 }
 
-fn write_addr(p: *mut u8, ip: [4]u8, port: u16) {
+/// ソケットのファミリに合わせて書く（AF_INET のソケットには IPv4 の形のアドレスだけ）
+fn write_sa(p: *mut u8, a: [16]u8, port: u16, v6: bool) {
     if p.is_null() { return }
-    // SAFETY: p は 16 バイトの書込み可能な領域
-    let b = unsafe { std.intrinsics.slice_from_raw_parts_mut(p, 16) }
+    let n = if v6 { 28usize } else { 16usize }
+    // SAFETY: p は n バイトの書込み可能な領域
+    let b = unsafe { std.intrinsics.slice_from_raw_parts_mut(p, n) }
     let mut i = 0usize
-    while i < 16 { b[i] = 0u8; i += 1 }
-    b[0] = 2u8
+    while i < n { b[i] = 0u8; i += 1 }
+    b[0] = if v6 { 10u8 } else { 2u8 }
     b[2] = (port >> 8) as u8
     b[3] = (port & 255u16) as u8
-    b[4] = ip[0]; b[5] = ip[1]; b[6] = ip[2]; b[7] = ip[3]
+    if v6 { i = 0; while i < 16 { b[8 + i] = a[i]; i += 1 } }
+    else { b[4] = a[12]; b[5] = a[13]; b[6] = a[14]; b[7] = a[15] }
 }
 
-fn set_len(len: *mut u32) {
+fn set_len(len: *mut u32, v6: bool) {
     // SAFETY: len は書込み可能（null なら書かない）
-    unsafe { if !len.is_null() { *len = 16u32 } }
+    unsafe { if !len.is_null() { *len = if v6 { 28u32 } else { 16u32 } } }
 }
+
+fn sock_v6(fd: i32) -> bool { match find(fd) { Some(i) => socks()[i].v6, None => false } }
 
 /// ネットワークから届いたものを配る（UDP は各ソケットの受信列へ、TCP は tcp.tsr へ）
 pub fn pump_net() -> bool {
@@ -91,7 +110,7 @@ pub fn pump_net() -> bool {
         let (dst_port, src_ip, src_port, data) = p
         let s = socks()
         let mut i = 0usize
-        while i < s.len() { if s[i].tcp == 0 && s[i].port == dst_port { s[i].rx.push((src_ip, src_port, data.clone())); any = true }; i += 1 }
+        while i < s.len() { if s[i].tcp == 0 && s[i].port == dst_port && (s[i].v6 || ip.is_v4(&src_ip)) { s[i].rx.push((src_ip, src_port, data.clone())); any = true }; i += 1 }
     }
     tcp.tick()
     any
@@ -100,8 +119,6 @@ pub fn pump_net() -> bool {
 /// 何かが届くか 1 ミリ秒たつまで待つ
 fn idle() { netif.wait(1000000); let _ = pump_net() }
 
-fn int2ip(v: u64) -> [4]u8 { [(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8] }
-fn ip2int(ip: [4]u8) -> u64 { ((ip[0] as u64) << 24) | ((ip[1] as u64) << 16) | ((ip[2] as u64) << 8) | (ip[3] as u64) }
 
 // ---------------- 子プロセス：親に頼む ----------------
 
@@ -121,6 +138,29 @@ fn child_nb() -> &'static mut Vec[i32] {
     }
 }
 
+/// 子：AF_INET6 のソケット
+static mut CHILD_V6: u64 = 0
+fn child_v6() -> &'static mut Vec[i32] {
+    // SAFETY: 単一スレッド。初回に作る
+    unsafe {
+        if CHILD_V6 == 0 { CHILD_V6 = std.boxed.Box.into_raw(std.boxed.Box.new(Vec[i32].new())) as u64 }
+        &mut *(CHILD_V6 as *mut Vec[i32])
+    }
+}
+
+/// 子：受け渡し用の領域のアドレスの欄に書く・読む
+fn put_addr(a: [16]u8, port: u16) {
+    let p = spawn.mailbox() + spawn.ADDR_SLOT
+    // SAFETY: アドレスの欄は 32 バイト
+    unsafe { let mut i = 0u64; while i < 16 { *((p + i) as *mut u8) = a[i as usize]; i += 1 }; *((p + 16) as *mut u16) = port }
+}
+fn get_addr() -> ([16]u8, u16) {
+    let p = spawn.mailbox() + spawn.ADDR_SLOT
+    let mut a = [0u8; 16]
+    // SAFETY: 同上
+    unsafe { let mut i = 0u64; while i < 16 { a[i as usize] = *((p + i) as *const u8); i += 1 }; (a, *((p + 16) as *const u16)) }
+}
+
 /// 子：1 つの fd が events になるまで（最大 ms ミリ秒）親に待ってもらう
 fn child_wait(fd: i32, events: i16, ms: u64) {
     // SAFETY: 受け渡し用の領域は十分に大きい
@@ -137,26 +177,28 @@ fn child_wait(fd: i32, events: i16, ms: u64) {
 extern "C" fn socket(domain: i32, ty: i32, proto: i32) -> i32 {
     let _ = proto
     let base = ty & 15
-    if domain != 2 || (base != SOCK_DGRAM && base != SOCK_STREAM) { return -1 }
+    if (domain != 2 && domain != 10) || (base != SOCK_DGRAM && base != SOCK_STREAM) { return -1 }
+    let v6 = domain == 10
     // 外部通信を許されていない子プロセスはソケットを作れない
     if denied() { return -1 }
     if proxied() {
-        let fd = ret(pcall(spawn.L_SOCKET, base as u64, 0, 0, 0)[0]) as i32
+        let fd = ret(pcall(spawn.L_SOCKET, base as u64, if v6 { 1 } else { 0 }, 0, 0)[0]) as i32
         if fd >= 0 && ty & O_NONBLOCK != 0 { child_nb().push(fd) }
+        if fd >= 0 && v6 { child_v6().push(fd) }
         return fd
     }
     let fd = new_fd()
     let t = if base == SOCK_STREAM { tcp.open() } else { 0 }
-    socks().push(Sock { fd: fd, port: 0, rx: Vec.new(), tcp: t, nonblock: ty & O_NONBLOCK != 0 })
+    socks().push(Sock { fd: fd, port: 0, rx: Vec.new(), tcp: t, nonblock: ty & O_NONBLOCK != 0, v6: v6 })
     fd
 }
 
 @export
 extern "C" fn bind(fd: i32, addr: *const u8, len: u32) -> i32 {
     let _ = len
-    if proxied() { let (_, p) = raw_addr(addr); return ret(pcall(spawn.L_BIND, fd as i64 as u64, p as u64, 0, 0)[0]) as i32 }
+    if proxied() { let (_, p) = read_sa(addr); return ret(pcall(spawn.L_BIND, fd as i64 as u64, p as u64, 0, 0)[0]) as i32 }
     let i = match find(fd) { Some(i) => i, None => return -1 }
-    let (_, mut port) = raw_addr(addr)
+    let (_, mut port) = read_sa(addr)
     let s = &socks()[i]
     if s.tcp != 0 {
         if port == 0u16 { port = ephemeral(true) }
@@ -179,19 +221,22 @@ extern "C" fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
     if proxied() {
         let r = pcall(spawn.L_GETSOCKNAME, fd as i64 as u64, 0, 0, 0)
         if ret(r[0]) != 0 { return -1 }
-        write_addr(addr, int2ip(r[1]), r[2] as u16)
-        set_len(len)
+        let (a, p) = get_addr()
+        let v6 = child_v6().contains(&fd)
+        write_sa(addr, a, p, v6)
+        set_len(len, v6)
         return 0
     }
     let i = match find(fd) { Some(i) => i, None => return -1 }
     let s = &socks()[i]
+    let mine = if s.v6 { netif.local_ip6() } else { ip.v4(netif.local_ip()) }
     if s.tcp != 0 {
-        let (ip, p) = tcp.local(s.tcp)
-        write_addr(addr, if ip == [0u8; 4] { netif.local_ip() } else { ip }, if p == 0u16 { s.port } else { p })
+        let (a, p) = tcp.local(s.tcp)
+        write_sa(addr, if ip.is_unspecified(&a) || (!s.v6 && !ip.is_v4(&a)) { mine } else { a }, if p == 0u16 { s.port } else { p }, s.v6)
     } else {
-        write_addr(addr, netif.local_ip(), s.port)
+        write_sa(addr, mine, s.port, s.v6)
     }
-    set_len(len)
+    set_len(len, s.v6)
     0
 }
 
@@ -200,8 +245,10 @@ extern "C" fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
     if proxied() {
         let r = pcall(spawn.L_GETPEERNAME, fd as i64 as u64, 0, 0, 0)
         if ret(r[0]) != 0 { return -1 }
-        write_addr(addr, int2ip(r[1]), r[2] as u16)
-        set_len(len)
+        let (a, p) = get_addr()
+        let v6 = child_v6().contains(&fd)
+        write_sa(addr, a, p, v6)
+        set_len(len, v6)
         return 0
     }
     let i = match find(fd) { Some(i) => i, None => return -1 }
@@ -210,9 +257,10 @@ extern "C" fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
     // 接続が成り立っているときだけ（非ブロッキングの connect の成否を調べるのに使われる）
     let s = tcp.state(t)
     if s == tcp.CLOSED || s == tcp.LISTEN || s == tcp.SYN_SENT || s == tcp.SYN_RCVD || tcp.failed(t) { return -1 }
-    let (ip, p) = tcp.peer(t)
-    write_addr(addr, ip, p)
-    set_len(len)
+    let (a, p) = tcp.peer(t)
+    let v6 = socks()[i].v6
+    write_sa(addr, a, p, v6)
+    set_len(len, v6)
     0
 }
 
@@ -224,7 +272,7 @@ extern "C" fn listen(fd: i32, backlog: i32) -> i32 {
     let t = socks()[i].tcp
     if t == 0 { return -1 }
     if socks()[i].port == 0u16 { let p = ephemeral(true); if !tcp.bind(t, p) { return -1 }; socks()[i].port = p }
-    if tcp.listen(t) { 0 } else { -1 }
+    if tcp.listen(t, socks()[i].v6) { 0 } else { -1 }
 }
 
 @export
@@ -233,7 +281,14 @@ extern "C" fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
         loop {
             let r = pcall(spawn.L_ACCEPT, fd as i64 as u64, 0, 0, 0)
             let v = ret(r[0])
-            if v >= 0 { write_addr(addr, int2ip(r[1]), r[2] as u16); set_len(len); return v as i32 }
+            if v >= 0 {
+                let (a, p) = get_addr()
+                let v6 = child_v6().contains(&fd)
+                if v6 { child_v6().push(v as i32) }
+                write_sa(addr, a, p, v6)
+                set_len(len, v6)
+                return v as i32
+            }
             if v != -2 || child_nb().contains(&fd) { return -1 }
             child_wait(fd, POLLIN, 500)
         }
@@ -242,15 +297,16 @@ extern "C" fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
     let t = socks()[i].tcp
     let nb = socks()[i].nonblock
     let port = socks()[i].port
+    let v6 = socks()[i].v6
     if t == 0 { return -1 }
     loop {
         let _ = pump_net()
         match tcp.accept(t) {
-            Some((c, ip, p)) => {
+            Some((c, a, p)) => {
                 let nfd = new_fd()
-                socks().push(Sock { fd: nfd, port: port, rx: Vec.new(), tcp: c, nonblock: false })
-                write_addr(addr, ip, p)
-                set_len(len)
+                socks().push(Sock { fd: nfd, port: port, rx: Vec.new(), tcp: c, nonblock: false, v6: v6 })
+                write_sa(addr, a, p, v6)
+                set_len(len, v6)
                 return nfd
             }
             None => {}
@@ -263,18 +319,18 @@ extern "C" fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
 @export
 extern "C" fn connect(fd: i32, addr: *const u8, len: u32) -> i32 {
     let _ = len
-    let (ip, port) = raw_addr(addr)
-    if proxied() { return ret(pcall(spawn.L_CONNECT, fd as i64 as u64, ip2int(ip), port as u64, if child_nb().contains(&fd) { 1 } else { 0 })[0]) as i32 }
+    let (a, port) = read_sa(addr)
+    if proxied() { put_addr(a, port); return ret(pcall(spawn.L_CONNECT, fd as i64 as u64, if child_nb().contains(&fd) { 1 } else { 0 }, 0, 0)[0]) as i32 }
     let i = match find(fd) { Some(i) => i, None => return -1 }
-    do_connect(i, ip, port, !socks()[i].nonblock)
+    do_connect(i, a, port, !socks()[i].nonblock)
 }
 
 /// 接続する。block なら終わるまで（最大 10 秒）待つ。待たないなら始めるだけで -1（EINPROGRESS にあたる。poll の POLLOUT で待つ）
-fn do_connect(i: usize, ip: [4]u8, port: u16, block: bool) -> i32 {
+fn do_connect(i: usize, to: [16]u8, port: u16, block: bool) -> i32 {
     let t = socks()[i].tcp
-    if t == 0 { return -1 }
+    if t == 0 || (!socks()[i].v6 && !ip.is_v4(&to)) { return -1 }
     if socks()[i].port == 0u16 { let p = ephemeral(true); if !tcp.bind(t, p) { return -1 }; socks()[i].port = p }
-    if !tcp.connect(t, ip, port) { return -1 }
+    if !tcp.connect(t, to, port) { return -1 }
     let _ = pump_net()
     if !block { let s = tcp.state(t); return if s == tcp.ESTABLISHED { 0 } else { -1 } }
     let end = sys.time_ns() + CONNECT_TIMEOUT_NS
@@ -326,7 +382,7 @@ fn child_send(fd: i32, buf: *const u8, len: usize, dontwait: bool) -> isize {
     let nb = dontwait || child_nb().contains(&fd)
     let mut done = 0usize
     loop {
-        let n = { let m = len - done; if m as u64 > spawn.MAILBOX { spawn.MAILBOX as usize } else { m } }
+        let n = { let m = len - done; if m as u64 > spawn.DATA_MAX { spawn.DATA_MAX as usize } else { m } }
         // SAFETY: buf は len バイト、受け渡し用の領域は MAILBOX バイト
         unsafe { std.intrinsics.copy_nonoverlapping(buf.add(done), spawn.mailbox() as *mut u8, n) }
         let r = ret(pcall(spawn.L_SEND, fd as i64 as u64, n as u64, 0, 0)[0])
@@ -340,7 +396,7 @@ fn child_send(fd: i32, buf: *const u8, len: usize, dontwait: bool) -> isize {
 
 fn child_recv(fd: i32, buf: *mut u8, len: usize, dontwait: bool) -> isize {
     let nb = dontwait || child_nb().contains(&fd)
-    let max = if len as u64 > spawn.MAILBOX { spawn.MAILBOX as usize } else { len }
+    let max = if len as u64 > spawn.DATA_MAX { spawn.DATA_MAX as usize } else { len }
     loop {
         let r = pcall(spawn.L_RECV, fd as i64 as u64, max as u64, 0, 0)
         let n = ret(r[0])
@@ -377,29 +433,31 @@ extern "C" fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *con
     let _ = alen
     if proxied() {
         if addr.is_null() { return child_send(fd, buf, len, flags & MSG_DONTWAIT != 0) }
-        let (ip, port) = raw_addr(addr)
-        if len as u64 > spawn.MAILBOX { return -1 }
-        // SAFETY: buf は len バイト、受け渡し用の領域は MAILBOX バイト
+        let (a, port) = read_sa(addr)
+        if len as u64 > spawn.DATA_MAX { return -1 }
+        // SAFETY: buf は len バイト、受け渡し用の領域は DATA_MAX バイト以上
         unsafe { std.intrinsics.copy_nonoverlapping(buf, spawn.mailbox() as *mut u8, len) }
-        return ret(pcall(spawn.L_SENDTO, fd as i64 as u64, ip2int(ip), port as u64, len as u64)[0]) as isize
+        put_addr(a, port)
+        return ret(pcall(spawn.L_SENDTO, fd as i64 as u64, len as u64, 0, 0)[0]) as isize
     }
     let i = match find(fd) { Some(i) => i, None => return -1 }
     // SAFETY: buf は len バイト
     let data = unsafe { std.intrinsics.slice_from_raw_parts(buf, len) }
     if socks()[i].tcp != 0 { return stream_send(i, data, flags & MSG_DONTWAIT != 0) }
     if addr.is_null() { return -1 }
+    let (to, port) = read_sa(addr)
+    if !socks()[i].v6 && !ip.is_v4(&to) { return -1 }
     if socks()[i].port == 0u16 { let p = ephemeral(false); socks()[i].port = p; netif.listen(p) }
     let src_port = socks()[i].port
-    let (ip, port) = raw_addr(addr)
-    let me = netif.local_ip()
-    if ip[0] == 127u8 || ip == me {
+    if netif.is_local(&to) {
         // 同じサーバの中のソケット
+        let from = netif.source_for(&to)
         let s = socks()
         let mut k = 0usize
-        while k < s.len() { if s[k].tcp == 0 && s[k].port == port { s[k].rx.push(([127u8, 0u8, 0u8, 1u8], src_port, Vec.from_slice(data))) }; k += 1 }
+        while k < s.len() { if s[k].tcp == 0 && s[k].port == port && (s[k].v6 || ip.is_v4(&from)) { s[k].rx.push((from, src_port, Vec.from_slice(data))) }; k += 1 }
         return len as isize
     }
-    if netif.send(src_port, ip, port, data) { len as isize } else { -1 }
+    if netif.send(src_port, to, port, data) { len as isize } else { -1 }
 }
 
 @export
@@ -410,26 +468,30 @@ extern "C" fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut
         if n < 0 { return -1 }
         // SAFETY: 親が受け渡し用の領域に n バイト書いた（n <= len）
         unsafe { std.intrinsics.copy_nonoverlapping(spawn.mailbox() as *const u8, buf, n as usize) }
-        write_addr(addr, int2ip(r[1]), r[2] as u16)
-        set_len(alen)
+        let (a, p) = get_addr()
+        let v6 = child_v6().contains(&fd)
+        write_sa(addr, a, p, v6)
+        set_len(alen, v6)
         return n as isize
     }
     let _ = pump_net()
     let i = match find(fd) { Some(i) => i, None => return -1 }
     if socks()[i].tcp != 0 {
         let t = socks()[i].tcp
+        let v6 = socks()[i].v6
         let n = stream_recv(i, buf, len, flags & MSG_DONTWAIT != 0)
-        if n >= 0 { let (ip, p) = tcp.peer(t); write_addr(addr, ip, p); set_len(alen) }
+        if n >= 0 { let (a, p) = tcp.peer(t); write_sa(addr, a, p, v6); set_len(alen, v6) }
         return n
     }
     let s = &mut socks()[i]
     if s.rx.is_empty() { return -1 }
-    let (ip, port, data) = s.rx.remove(0)
+    let v6 = s.v6
+    let (a, port, data) = s.rx.remove(0)
     let n = if data.len() < len { data.len() } else { len }
     // SAFETY: buf は len バイト以上
     unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr(), buf, n) }
-    write_addr(addr, ip, port)
-    set_len(alen)
+    write_sa(addr, a, port, v6)
+    set_len(alen, v6)
     n as isize
 }
 
@@ -449,6 +511,8 @@ extern "C" fn close(fd: i32) -> i32 {
     if proxied() && fd > 2 {
         let mut k = 0usize
         while k < child_nb().len() { if child_nb()[k] == fd { let _ = child_nb().remove(k) } else { k += 1 } }
+        k = 0
+        while k < child_v6().len() { if child_v6()[k] == fd { let _ = child_v6().remove(k) } else { k += 1 } }
         return ret(pcall(spawn.L_CLOSE, fd as i64 as u64, 0, 0, 0)[0]) as i32
     }
     match find(fd) {
@@ -581,60 +645,110 @@ fn poll_proxied(fds: *mut u8, n: u64, deadline: u64) -> i32 {
 
 // ---------------- 名前の解決（getaddrinfo） ----------------
 
-/// 名前から IPv4 のアドレスを引く。子プロセスは親に頼む（親は許された名前だけを引く）
+/// 名前からアドレスを引く（hints の ai_family：0 なら IPv6・IPv4 の両方、2 なら IPv4、10 なら IPv6）。
+/// 子プロセスは親に頼む（親は許された名前だけを引く）
 @export
 extern "C" fn getaddrinfo(node: *const u8, service: *const u8, hints: *const u8, res: *mut *mut u8) -> i32 {
     let _ = service
-    let _ = hints
     if node.is_null() || res.is_null() { return -2 }
+    // SAFETY: hints は struct addrinfo（null なら指定なし）
+    let fam = if hints.is_null() { 0 } else { unsafe { *(hints.add(4) as *const i32) } }
+    let want = if fam == 2 { 4u8 } else if fam == 10 { 6u8 } else { 0u8 }
     let mut n = 0usize
     // SAFETY: node は NUL 終端の文字列（253 バイトまで読む）
     unsafe { while n < 254 && *node.add(n) != 0u8 { n += 1 } }
     if n == 0 || n > 253 { return -2 }
     // SAFETY: node は n バイト
     let name = String.from_utf8_lossy(unsafe { std.intrinsics.slice_from_raw_parts(node, n) })
-    let ip = if denied() { None } else if proxied() {
-        // SAFETY: 受け渡し用の領域は MAILBOX バイト
+    let addrs: Vec[[16]u8] = if denied() { Vec.new() } else if proxied() {
+        // SAFETY: 受け渡し用の領域は十分に大きい
         unsafe { std.intrinsics.copy_nonoverlapping(name.as_ptr(), spawn.mailbox() as *mut u8, name.len()) }
-        let r = pcall(spawn.L_RESOLVE, name.len() as u64, 0, 0, 0)
-        if ret(r[0]) == 0 { Some(int2ip(r[1])) } else { None }
-    } else { kura_rt.dns.resolve(name.as_str()) }
-    let a = match ip { Some(a) => a, None => return -2 }
-    // struct addrinfo（48 バイト）と sockaddr_in（16 バイト）を 1 つの領域に置く。freeaddrinfo で返す
-    // SAFETY: 64 バイトを確保して書く
-    unsafe {
-        let p = std.sys.malloc(64)
-        let mut i = 0usize
-        while i < 64 { *p.add(i) = 0u8; i += 1 }
-        *(p.add(4) as *mut i32) = 2
-        *(p.add(16) as *mut u32) = 16u32
-        *(p.add(24) as *mut *mut u8) = p.add(48)
-        write_addr(p.add(48), a, 0)
-        *res = p
+        let r = pcall(spawn.L_RESOLVE, name.len() as u64, want as u64, 0, 0)
+        let mut v = Vec.new()
+        if ret(r[0]) == 0 {
+            let mut k = 0u64
+            while k < r[1] && k < 8 {
+                let mut a = [0u8; 16]
+                let mut j = 0u64
+                // SAFETY: 親が結果を 512 バイト目から 16 バイトずつ書いた
+                unsafe { while j < 16 { a[j as usize] = *((spawn.mailbox() + 512 + k * 16 + j) as *const u8); j += 1 } }
+                v.push(a)
+                k += 1
+            }
+        }
+        v
+    } else { kura_rt.dns.resolve_all(name.as_str(), want) }
+    if addrs.is_empty() { return -2 }
+    // struct addrinfo（48 バイト）と sockaddr（IPv4 は 16、IPv6 は 28 バイト）を 1 つの領域に置き、ai_next でつなぐ。freeaddrinfo で返す
+    let mut head = 0 as *mut u8
+    let mut k = addrs.len()
+    while k > 0 {
+        k -= 1
+        let a = addrs[k]
+        let v6 = !ip.is_v4(&a)
+        // SAFETY: 80 バイトを確保して書く
+        unsafe {
+            let p = std.sys.malloc(80)
+            let mut i = 0usize
+            while i < 80 { *p.add(i) = 0u8; i += 1 }
+            *(p.add(4) as *mut i32) = if v6 { 10 } else { 2 }
+            *(p.add(16) as *mut u32) = if v6 { 28u32 } else { 16u32 }
+            *(p.add(24) as *mut *mut u8) = p.add(48)
+            *(p.add(40) as *mut *mut u8) = head
+            write_sa(p.add(48), a, 0, v6)
+            head = p
+        }
     }
+    // SAFETY: res は書込み可能
+    unsafe { *res = head }
     0
 }
 
 @export
 extern "C" fn freeaddrinfo(p: *mut u8) {
-    // SAFETY: getaddrinfo が malloc した領域
-    unsafe { if !p.is_null() { std.sys.free(p) } }
+    let mut cur = p
+    // SAFETY: getaddrinfo が malloc してつないだ領域
+    unsafe { while !cur.is_null() { let next = *(cur.add(40) as *const *mut u8); std.sys.free(cur); cur = next } }
 }
 
 // ---------------- 親が子のために使う入口（spawn.tsr の NetProxy）。待たない ----------------
 
-pub fn p_socket(ty: i32) -> i32 { socket(2, ty | O_NONBLOCK, 0) }
-pub fn p_bind(fd: i32, a: *const u8) -> i32 { bind(fd, a, 16) }
-pub fn p_getsockname(fd: i32, a: *mut u8, n: *mut u32) -> i32 { getsockname(fd, a, n) }
-pub fn p_getpeername(fd: i32, a: *mut u8, n: *mut u32) -> i32 { getpeername(fd, a, n) }
-pub fn p_sendto(fd: i32, buf: *const u8, len: usize, a: *const u8) -> isize { sendto(fd, buf, len, MSG_DONTWAIT, a, 16) }
-pub fn p_recvfrom(fd: i32, buf: *mut u8, len: usize, a: *mut u8, n: *mut u32) -> isize { recvfrom(fd, buf, len, MSG_DONTWAIT, a, n) }
+pub fn p_socket(ty: i32, v6: bool) -> i32 { socket(if v6 { 10 } else { 2 }, ty | O_NONBLOCK, 0) }
+pub fn p_bind(fd: i32, port: u16) -> i32 { let mut a = [0u8; 28]; let v6 = sock_v6(fd); write_sa(&mut a as *mut u8, ip.UNSPECIFIED, port, v6); bind(fd, &a as *const u8, if v6 { 28 } else { 16 }) }
+pub fn p_getsockname(fd: i32) -> Option[([16]u8, u16)] {
+    let mut a = [0u8; 28]
+    let mut n = 28u32
+    if getsockname(fd, &mut a as *mut u8, &mut n as *mut u32) != 0 { return None }
+    Some(read_sa(&a as *const u8))
+}
+pub fn p_getpeername(fd: i32) -> Option[([16]u8, u16)] {
+    let mut a = [0u8; 28]
+    let mut n = 28u32
+    if getpeername(fd, &mut a as *mut u8, &mut n as *mut u32) != 0 { return None }
+    Some(read_sa(&a as *const u8))
+}
+pub fn p_sendto(fd: i32, buf: *const u8, len: usize, to: [16]u8, port: u16) -> isize {
+    let mut a = [0u8; 28]
+    let v6 = sock_v6(fd)
+    if !v6 && !ip.is_v4(&to) { return -1 }
+    write_sa(&mut a as *mut u8, to, port, v6)
+    sendto(fd, buf, len, MSG_DONTWAIT, &a as *const u8, if v6 { 28 } else { 16 })
+}
+/// 受け取る（待たない）。(バイト数, 送信元, ポート)
+pub fn p_recvfrom(fd: i32, buf: *mut u8, len: usize) -> (isize, [16]u8, u16) {
+    let mut a = [0u8; 28]
+    let mut n = 28u32
+    let r = recvfrom(fd, buf, len, MSG_DONTWAIT, &mut a as *mut u8, &mut n as *mut u32)
+    if r < 0 { return (r, ip.UNSPECIFIED, 0) }
+    let (x, p) = read_sa(&a as *const u8)
+    (r, x, p)
+}
 pub fn p_close(fd: i32) -> i32 { close(fd) }
 pub fn p_poll(fds: *mut u8, n: u64, timeout: i32) -> i32 { poll(fds, n, timeout) }
 pub fn p_listen(fd: i32) -> i32 { listen(fd, 16) }
 pub fn p_shutdown(fd: i32, how: i32) -> i32 { shutdown(fd, how) }
 /// 接続する。block なら親の中で接続が終わるまで待つ（最大 10 秒）
-pub fn p_connect(fd: i32, ip: [4]u8, port: u16, block: bool) -> i32 { match find(fd) { Some(i) => do_connect(i, ip, port, block), None => -1 } }
+pub fn p_connect(fd: i32, to: [16]u8, port: u16, block: bool) -> i32 { match find(fd) { Some(i) => do_connect(i, to, port, block), None => -1 } }
 pub fn is_stream(fd: i32) -> bool { match find(fd) { Some(i) => socks()[i].tcp != 0, None => false } }
 pub fn local_port(fd: i32) -> u16 { match find(fd) { Some(i) => socks()[i].port, None => 0 } }
 /// 送る（待たない）。入れたバイト数（0 なら空きなし）、-1 なら送れない
@@ -662,14 +776,12 @@ pub fn p_recv(fd: i32, buf: *mut u8, len: usize) -> isize {
         tcp.Recv.WouldBlock => -2,
     }
 }
-/// 待受けから 1 つ取り出す（待たない）。(fd, IP, ポート)、なければ fd = -2
-pub fn p_accept(fd: i32) -> (i32, [4]u8, u16) {
-    let mut a = [0u8; 16]
-    let mut n = 16u32
+/// 待受けから 1 つ取り出す（待たない）。(fd, アドレス, ポート)、なければ fd = -2
+pub fn p_accept(fd: i32) -> (i32, [16]u8, u16) {
+    let mut a = [0u8; 28]
+    let mut n = 28u32
     let r = accept(fd, &mut a as *mut u8, &mut n as *mut u32)
-    if r < 0 { return (if is_stream(fd) { -2 } else { -1 }, [0u8; 4], 0) }
-    ([a[4], a[5], a[6], a[7]], ((a[2] as u16) << 8) | (a[3] as u16)).into_triple(r)
+    if r < 0 { return (if is_stream(fd) { -2 } else { -1 }, ip.UNSPECIFIED, 0) }
+    let (x, p) = read_sa(&a as *const u8)
+    (r, x, p)
 }
-
-trait Triple { fn into_triple(self, fd: i32) -> (i32, [4]u8, u16) }
-impl Triple for ([4]u8, u16) { fn into_triple(self, fd: i32) -> (i32, [4]u8, u16) { (fd, self.0, self.1) } }

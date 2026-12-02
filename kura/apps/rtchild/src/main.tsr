@@ -12,11 +12,11 @@ extern "C" {
     fn close(fd: i32) -> i32
 }
 
-use p2p_core.platform.{TcpStream, TcpListener, SocketAddr}
+use p2p_core.platform.{TcpStream, TcpListener, SocketAddr, SocketAddr6, Addr, UdpSocket}
 
 /// TCP の試験：子の中で待ち受けて自分に接続し 100 KB を送り合う。親の待受け（port）には接続できないことを確かめる
 fn tcp_test(parent_port: u16) {
-    let l = match TcpListener.bind(SocketAddr.localhost(0)) { Some(l) => l, None => { println("tcp=denied"); return } }
+    let l = match TcpListener.bind(SocketAddr.localhost(0).to_addr()) { Some(l) => l, None => { println("tcp=denied"); return } }
     let c = TcpStream.connect(&l.local, 5000).unwrap()
     let a = l.accept(5000).unwrap()
     let big = Vec.repeat_value(9u8, 100000)
@@ -27,8 +27,21 @@ fn tcp_test(parent_port: u16) {
     a.shutdown_write()
     let back = c.read_to_end(10000).unwrap_or(Vec.new())
     let ok = ok1 && ok2 && got.len() == 100000 && back == Vec.from_slice(b"done")
-    let to_parent = TcpStream.connect(&SocketAddr.localhost(parent_port), 2000)
-    println("tcp-loop={} tcp-to-parent={}", if ok { "ok" } else { "ng" }, if to_parent.is_none() { "denied" } else { "connected" })
+    let to_parent = TcpStream.connect(&SocketAddr.localhost(parent_port).to_addr(), 2000)
+    // IPv6（::1）：TCP と UDP
+    let l6 = TcpListener.bind(Addr.V6(SocketAddr6.localhost(0))).unwrap()
+    let c6 = TcpStream.connect(&l6.local, 5000).unwrap()
+    let a6 = l6.accept(5000).unwrap()
+    let ok6 = c6.write_all(b"six") && { c6.shutdown_write(); a6.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"six") } && a6.peer.is_v6()
+    let u1 = UdpSocket.bind_for(&l6.local).unwrap()
+    let u2 = UdpSocket.bind_for(&l6.local).unwrap()
+    let mut got = Vec.new()
+    let mut port2 = 0u16
+    match u2.local_addr6() { Some(p) => port2 = p, None => {} }
+    let okudp = u1.send_to_addr(b"u6", &Addr.V6(SocketAddr6.localhost(port2))) && u2.wait(2000) && u2.try_recv_addr(&mut got).map(|a| a.is_v6()).unwrap_or(false) && got == Vec.from_slice(b"u6")
+    let r6 = p2p_core.platform.resolve_all("localhost")
+    println("tcp-loop={} tcp-to-parent={} v6-tcp={} v6-udp={} aaaa={}", if ok { "ok" } else { "ng" }, if to_parent.is_none() { "denied" } else { "connected" },
+        if ok6 { "ok" } else { "ng" }, if okudp { "ok" } else { "ng" }, if !r6.is_empty() && r6[0].is_v6() { "ok" } else { "ng" })
 }
 
 fn addr(ip: [4]u8, port: u16) -> [16]u8 {

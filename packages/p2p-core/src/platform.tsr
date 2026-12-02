@@ -41,6 +41,7 @@ const O_NONBLOCK: i32 = 2048
 const SHUT_WR: i32 = 1
 const POLLIN: u8 = 1
 const POLLOUT: u8 = 4
+const AF_INET6: i32 = 10
 
 /// IPv4 のアドレスとポート
 @derive(Clone, Copy, Debug, Eq, Hash)
@@ -156,6 +157,54 @@ impl UdpSocket {
         Some(SocketAddr.from_raw(&raw))
     }
 
+    /// 宛先と同じファミリ（IPv4・IPv6）の、空きポートのソケット（アプリの外部通信に使う）
+    pub fn bind_for(to: &Addr) -> Option[UdpSocket] {
+        if to.is_v6() { UdpSocket.bind_addr(Addr.V6(SocketAddr6.any(0))) } else { UdpSocket.bind(SocketAddr.any(0)) }
+    }
+
+    /// IPv4・IPv6 のどちらのアドレスでも待ち受ける
+    pub fn bind_addr(addr: Addr) -> Option[UdpSocket] {
+        let v4 = match addr { Addr.V4(a) => Some(a), _ => None }
+        match v4 { Some(a) => return UdpSocket.bind(a), None => {} }
+        // SAFETY: 長さを渡した固定長の領域だけを渡す
+        unsafe {
+            let fd = socket(AF_INET6, SOCK_DGRAM, 0)
+            if fd < 0 { return None }
+            let (raw, rl) = addr.raw()
+            if bind(fd, &raw as *const u8, rl) != 0 { let _ = close(fd); return None }
+            Some(UdpSocket { fd: fd, local: SocketAddr.any(0) })
+        }
+    }
+
+    /// ソケットのポート（bind_for で作った IPv6 のソケットにも使える）
+    pub fn local_addr6(&self) -> Option[u16] {
+        let mut raw = [0u8; 28]
+        let mut n = 28u32
+        // SAFETY: raw は 28 バイト
+        if unsafe { getsockname(self.fd, &mut raw as *mut u8, &mut n as *mut u32) } != 0 { return None }
+        Some(Addr.from_raw(&raw)?.port())
+    }
+
+    /// IPv4・IPv6 のどちらの宛先にも送る（ソケットのファミリと同じであること）
+    pub fn send_to_addr(&self, data: &[]u8, to: &Addr) -> bool {
+        let (raw, rl) = to.raw()
+        // SAFETY: data は len バイト、raw は rl バイトの sockaddr
+        let n = unsafe { sendto(self.fd, data.as_ptr(), data.len(), MSG_DONTWAIT, &raw as *const u8, rl) }
+        n == data.len() as isize
+    }
+
+    /// 受信できるものがあれば 1 件読む（待たない）。送信元は IPv4 か IPv6
+    pub fn try_recv_addr(&self, buf: &mut Vec[u8]) -> Option[Addr] {
+        if buf.len() < 2048 { buf.extend_from_slice(Vec.repeat_value(0u8, 2048 - buf.len()).as_slice()) }
+        let mut raw = [0u8; 28]
+        let mut alen = 28u32
+        // SAFETY: buf は 2048 バイト以上、raw は 28 バイト
+        let n = unsafe { recvfrom(self.fd, buf.as_mut_ptr(), 2048, MSG_DONTWAIT, &mut raw as *mut u8, &mut alen as *mut u32) }
+        if n < 0 { return None }
+        buf.truncate(n as usize)
+        Addr.from_raw(&raw)
+    }
+
     /// 読める状態になるか timeout_ms が過ぎるまで待つ
     pub fn wait(&self, timeout_ms: i32) -> bool { wait_any(&[self.fd], timeout_ms) }
     pub fn fd(&self) -> i32 { self.fd }
@@ -166,6 +215,155 @@ impl std.ops.Drop for UdpSocket {
         // SAFETY: fd はこのソケットだけが所有し、ここで1回だけ閉じる
         unsafe { let _ = close(self.fd) }
     }
+}
+
+// ---------------- IPv6 と、IPv4・IPv6 のどちらかのアドレス ----------------
+
+/// IPv6 のアドレスとポート
+@derive(Clone, Copy, Debug, Eq, Hash)
+pub struct SocketAddr6 {
+    pub ip: [16]u8
+    pub port: u16
+}
+
+fn hexval(c: u8) -> Option[u16] {
+    if c >= 48u8 && c <= 57u8 { Some((c - 48u8) as u16) } else if c >= 97u8 && c <= 102u8 { Some((c - 87u8) as u16) } else if c >= 65u8 && c <= 70u8 { Some((c - 55u8) as u16) } else { None }
+}
+
+/// IPv6 の文字列（"::" の省略を含む）
+pub fn parse_ipv6(s: &str) -> Option[[16]u8] {
+    if s.is_empty() || !s.contains(":") { return None }
+    let b = s.as_bytes()
+    let mut head: Vec[u16] = Vec.new()
+    let mut tail: Vec[u16] = Vec.new()
+    let mut gap = false
+    let mut i = 0usize
+    if b.len() >= 2 && b[0] == 58u8 && b[1] == 58u8 { gap = true; i = 2 } else if b[0] == 58u8 { return None }
+    while i < b.len() {
+        let mut val = 0u16
+        let mut n = 0
+        while i < b.len() && b[i] != 58u8 { val = (val << 4) | hexval(b[i])?; n += 1; if n > 4 { return None }; i += 1 }
+        if n == 0 { return None }
+        if gap { tail.push(val) } else { head.push(val) }
+        if i < b.len() {
+            i += 1
+            if i < b.len() && b[i] == 58u8 { if gap { return None }; gap = true; i += 1 } else if i == b.len() { return None }
+        }
+    }
+    let total = head.len() + tail.len()
+    if (gap && total > 7) || (!gap && total != 8) { return None }
+    let mut out = [0u8; 16]
+    let mut k = 0usize
+    for x in head.iter() { out[k * 2] = (*x >> 8) as u8; out[k * 2 + 1] = *x as u8; k += 1 }
+    k = 8 - tail.len()
+    for x in tail.iter() { out[k * 2] = (*x >> 8) as u8; out[k * 2 + 1] = *x as u8; k += 1 }
+    Some(out)
+}
+
+/// IPv6 のアドレスを文字列にする（最も長い 0 の並びを :: にする）
+pub fn fmt_ipv6(a: &[16]u8) -> String {
+    let mut w = [0u16; 8]
+    let mut i = 0usize
+    while i < 8 { w[i] = ((a[i * 2] as u16) << 8) | (a[i * 2 + 1] as u16); i += 1 }
+    let mut best = (8usize, 0usize)
+    i = 0
+    while i < 8 {
+        if w[i] == 0u16 { let mut j = i; while j < 8 && w[j] == 0u16 { j += 1 }; if j - i > best.1 && j - i > 1 { best = (i, j - i) }; i = j } else { i += 1 }
+    }
+    let hx = "0123456789abcdef".as_bytes()
+    let mut s = String.new()
+    i = 0
+    while i < 8 {
+        if i == best.0 { s.push_str("::"); i += best.1; continue }
+        if !s.is_empty() && !s.ends_with(":") { s.push(':') }
+        let mut started = false
+        let mut k = 0
+        while k < 4 { let d = ((w[i] >> (12 - k * 4)) & 15u16) as usize; if d != 0 || started || k == 3 { s.push(hx[d] as char); started = true }; k += 1 }
+        i += 1
+    }
+    s
+}
+
+impl SocketAddr6 {
+    pub fn new(ip: [16]u8, port: u16) -> SocketAddr6 { SocketAddr6 { ip: ip, port: port } }
+    pub fn localhost(port: u16) -> SocketAddr6 { let mut a = [0u8; 16]; a[15] = 1u8; SocketAddr6 { ip: a, port: port } }
+    pub fn any(port: u16) -> SocketAddr6 { SocketAddr6 { ip: [0u8; 16], port: port } }
+    /// "[v6]:port" を読む
+    pub fn parse(s: &str) -> Option[SocketAddr6] {
+        if !s.starts_with("[") { return None }
+        let e = s.find("]")?
+        let ip = parse_ipv6(s.slice(1, e))?
+        let rest = s.slice(e + 1, s.len())
+        if !rest.starts_with(":") { return None }
+        Some(SocketAddr6 { ip: ip, port: rest.slice(1, rest.len()).parse[u16]().ok()? })
+    }
+    pub fn to_string(&self) -> String { format("[{}]:{}", fmt_ipv6(&self.ip), self.port) }
+    /// struct sockaddr_in6（28 バイト）
+    pub fn to_raw(&self) -> [28]u8 {
+        let mut b = [0u8; 28]
+        b[0] = AF_INET6 as u8
+        b[2] = (self.port >> 8) as u8
+        b[3] = self.port as u8
+        let mut i = 0usize
+        while i < 16 { b[8 + i] = self.ip[i]; i += 1 }
+        b
+    }
+}
+
+/// IPv4 か IPv6 のアドレスとポート
+@derive(Clone, Copy, Debug, Eq)
+pub enum Addr {
+    V4(SocketAddr)
+    V6(SocketAddr6)
+}
+
+impl Addr {
+    /// "a.b.c.d:port" か "[v6]:port"
+    pub fn parse(s: &str) -> Option[Addr] {
+        match SocketAddr6.parse(s) { Some(a) => return Some(Addr.V6(a)), None => {} }
+        Some(Addr.V4(SocketAddr.parse(s)?))
+    }
+    /// アドレスの形でなければ「名前:port」として DNS で引く（IPv6 と IPv4 の両方があれば、名前の解決が返した順の最初）
+    pub fn resolve(s: &str) -> Option[Addr] {
+        match Addr.parse(s) { Some(a) => return Some(a), None => {} }
+        let b = s.as_bytes()
+        let mut p = b.len()
+        while p > 0 && b[p - 1] != 58u8 { p -= 1 }
+        if p == 0 { return None }
+        let port = s.slice(p, s.len()).parse[u16]().ok()?
+        let host = s.slice(0, p - 1)
+        let list = resolve_all(host)
+        if list.is_empty() { return None }
+        Some(list[0].with_port(port))
+    }
+    pub fn port(&self) -> u16 { match self { Addr.V4(a) => a.port, Addr.V6(a) => a.port } }
+    pub fn with_port(&self, port: u16) -> Addr { match self { Addr.V4(a) => Addr.V4(SocketAddr { ip: a.ip, port: port }), Addr.V6(a) => Addr.V6(SocketAddr6 { ip: a.ip, port: port }) } }
+    pub fn is_v6(&self) -> bool { match self { Addr.V6(_) => true, _ => false } }
+    pub fn to_string(&self) -> String { match self { Addr.V4(a) => a.to_string(), Addr.V6(a) => a.to_string() } }
+    /// sockaddr（IPv4 は 16 バイト、IPv6 は 28 バイト）と長さ
+    fn raw(&self) -> ([28]u8, u32) {
+        match self {
+            Addr.V4(a) => { let r = a.to_raw(); let mut b = [0u8; 28]; let mut i = 0usize; while i < 16 { b[i] = r[i]; i += 1 }; (b, 16u32) }
+            Addr.V6(a) => (a.to_raw(), 28u32),
+        }
+    }
+    fn from_raw(b: &[28]u8) -> Option[Addr] {
+        let fam = (b[0] as i32) | ((b[1] as i32) << 8)
+        let port = ((b[2] as u16) << 8) | (b[3] as u16)
+        if fam == AF_INET { return Some(Addr.V4(SocketAddr { ip: [b[4], b[5], b[6], b[7]], port: port })) }
+        if fam == AF_INET6 {
+            let mut ip = [0u8; 16]
+            let mut i = 0usize
+            while i < 16 { ip[i] = b[8 + i]; i += 1 }
+            return Some(Addr.V6(SocketAddr6 { ip: ip, port: port }))
+        }
+        None
+    }
+    fn family(&self) -> i32 { if self.is_v6() { AF_INET6 } else { AF_INET } }
+}
+
+impl SocketAddr {
+    pub fn to_addr(&self) -> Addr { Addr.V4(*self) }
 }
 
 // ---------------- 名前の解決 ----------------
@@ -193,6 +391,36 @@ pub fn resolve_ipv4(name: &str) -> Option[[4]u8] {
         freeaddrinfo(res)
         out
     }
+}
+
+/// 名前から IPv6・IPv4 のアドレスをすべて引く（ポートは 0）
+pub fn resolve_all(name: &str) -> Vec[Addr] {
+    let mut out = Vec.new()
+    match parse_ipv6(name) { Some(a) => { out.push(Addr.V6(SocketAddr6 { ip: a, port: 0 })); return out }, None => {} }
+    if name.is_empty() || name.len() > 253 || name.as_bytes().contains(&0u8) { return out }
+    let mut node = Vec.from_slice(name.as_bytes())
+    node.push(0u8)
+    let hints = [0u8; 48]
+    // SAFETY: node は NUL 終端、hints は struct addrinfo の大きさ。結果の並びは読み終えてから freeaddrinfo で返す
+    unsafe {
+        let mut res = std.ptr.null_mut[u8]()
+        if getaddrinfo(node.as_ptr(), std.ptr.null[u8](), &hints as *const u8, &mut res as *mut *mut u8) != 0 || res.is_null() { return out }
+        let mut cur = res
+        while !cur.is_null() {
+            let sa = *(cur.add(24) as *const *const u8)
+            if !sa.is_null() {
+                let fam = *(cur.add(4) as *const i32)
+                let mut b = [0u8; 28]
+                let n = if fam == AF_INET6 { 28usize } else { 16usize }
+                let mut i = 0usize
+                while i < n { b[i] = *sa.add(i); i += 1 }
+                match Addr.from_raw(&b) { Some(a) => if (fam == AF_INET || fam == AF_INET6) && !out.contains(&a) { out.push(a) }, None => {} }
+            }
+            cur = *(cur.add(40) as *const *mut u8)
+        }
+        freeaddrinfo(res)
+    }
+    out
 }
 
 // ---------------- TCP ----------------
@@ -223,27 +451,27 @@ pub enum TcpRead {
 /// TCP の接続
 pub struct TcpStream {
     fd: i32
-    pub peer: SocketAddr
+    pub peer: Addr
 }
 
 impl TcpStream {
-    /// 接続する。timeout_ms までに接続できなければ None
-    pub fn connect(to: &SocketAddr, timeout_ms: i32) -> Option[TcpStream] {
+    /// 接続する（IPv4 か IPv6）。timeout_ms までに接続できなければ None
+    pub fn connect(to: &Addr, timeout_ms: i32) -> Option[TcpStream] {
         // SAFETY: 長さを渡した固定長の領域だけを渡す
         unsafe {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            let fd = socket(to.family(), SOCK_STREAM, 0)
             if fd < 0 { return None }
             let fl = fcntl(fd, F_GETFL, 0)
             let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK)
-            let raw = to.to_raw()
-            let r = connect(fd, &raw as *const u8, 16u32)
+            let (raw, rl) = to.raw()
+            let r = connect(fd, &raw as *const u8, rl)
             // 接続が終わる（または失敗する）まで待ち、相手のアドレスが取れるかで成否を見る
             if r != 0 { let _ = wait_fd(fd, POLLOUT, timeout_ms) }
-            let mut out = [0u8; 16]
-            let mut len = 16u32
+            let mut out = [0u8; 28]
+            let mut len = 28u32
             if getpeername(fd, &mut out as *mut u8, &mut len as *mut u32) != 0 { let _ = close(fd); return None }
             let _ = fcntl(fd, F_SETFL, fl & !O_NONBLOCK)
-            Some(TcpStream { fd: fd, peer: SocketAddr.from_raw(&out) })
+            Some(TcpStream { fd: fd, peer: Addr.from_raw(&out).unwrap_or(*to) })
         }
     }
 
@@ -305,36 +533,36 @@ impl std.ops.Drop for TcpStream {
 /// TCP の待受け
 pub struct TcpListener {
     fd: i32
-    pub local: SocketAddr
+    pub local: Addr
 }
 
 impl TcpListener {
-    /// 待ち受ける。port 0 なら空きポートを選ぶ
-    pub fn bind(addr: SocketAddr) -> Option[TcpListener] {
+    /// 待ち受ける（IPv4 か IPv6）。port 0 なら空きポートを選ぶ
+    pub fn bind(addr: Addr) -> Option[TcpListener] {
         // SAFETY: 長さを渡した固定長の領域だけを渡す
         unsafe {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            let fd = socket(addr.family(), SOCK_STREAM, 0)
             if fd < 0 { return None }
             let one = 1i32
             let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one as *const i32 as *const u8, 4u32)
-            let raw = addr.to_raw()
-            if bind(fd, &raw as *const u8, 16u32) != 0 || listen(fd, 16) != 0 { let _ = close(fd); return None }
-            let mut out = [0u8; 16]
-            let mut len = 16u32
+            let (raw, rl) = addr.raw()
+            if bind(fd, &raw as *const u8, rl) != 0 || listen(fd, 16) != 0 { let _ = close(fd); return None }
+            let mut out = [0u8; 28]
+            let mut len = 28u32
             let _ = getsockname(fd, &mut out as *mut u8, &mut len as *mut u32)
-            Some(TcpListener { fd: fd, local: SocketAddr.from_raw(&out) })
+            Some(TcpListener { fd: fd, local: Addr.from_raw(&out).unwrap_or(addr) })
         }
     }
 
     /// 接続を 1 つ受け付ける（timeout_ms まで待つ）
     pub fn accept(&self, timeout_ms: i32) -> Option[TcpStream] {
         if !wait_fd(self.fd, POLLIN, timeout_ms) { return None }
-        let mut out = [0u8; 16]
-        let mut len = 16u32
-        // SAFETY: out は 16 バイト
+        let mut out = [0u8; 28]
+        let mut len = 28u32
+        // SAFETY: out は 28 バイト
         let fd = unsafe { accept(self.fd, &mut out as *mut u8, &mut len as *mut u32) }
         if fd < 0 { return None }
-        Some(TcpStream { fd: fd, peer: SocketAddr.from_raw(&out) })
+        Some(TcpStream { fd: fd, peer: Addr.from_raw(&out).unwrap_or(self.local) })
     }
 }
 
@@ -502,8 +730,35 @@ fn resolve_names() {
 }
 
 @test
+fn ipv6_addresses_and_loopback() {
+    assert(fmt_ipv6(&parse_ipv6("2001:db8:0:0:1:0:0:1").unwrap()).as_str() == "2001:db8::1:0:0:1")
+    assert(Addr.parse("[::1]:80").unwrap() == Addr.V6(SocketAddr6.localhost(80)))
+    assert(Addr.parse("10.0.0.1:5").unwrap().to_string().as_str() == "10.0.0.1:5")
+    assert(Addr.resolve("[fe80::1]:7").unwrap().is_v6())
+    // ::1 が使える環境だけ（コンテナでは IPv6 が無効なことがある）
+    match TcpListener.bind(Addr.V6(SocketAddr6.localhost(0))) {
+        Some(l) => {
+            let c = TcpStream.connect(&l.local, 5000).unwrap()
+            let a = l.accept(5000).unwrap()
+            assert(a.peer.is_v6())
+            assert(c.write_all(b"v6"))
+            c.shutdown_write()
+            assert(a.read_to_end(5000).unwrap() == Vec.from_slice(b"v6"))
+            let u = UdpSocket.bind_for(&Addr.V6(SocketAddr6.localhost(0))).unwrap()
+            let v = UdpSocket.bind_for(&Addr.V6(SocketAddr6.localhost(0))).unwrap()
+            let to = Addr.V6(SocketAddr6.localhost(v.local_addr6().unwrap()))
+            assert(u.send_to_addr(b"udp6", &to))
+            assert(v.wait(2000))
+            let mut buf = Vec.new()
+            assert(v.try_recv_addr(&mut buf).unwrap().is_v6() && buf == Vec.from_slice(b"udp6"))
+        }
+        None => {}
+    }
+}
+
+@test
 fn tcp_loopback() {
-    let l = TcpListener.bind(SocketAddr.localhost(0)).unwrap()
+    let l = TcpListener.bind(SocketAddr.localhost(0).to_addr()).unwrap()
     let c = TcpStream.connect(&l.local, 5000).unwrap()
     let a = l.accept(5000).unwrap()
     let big = Vec.repeat_value(7u8, 300000)
@@ -515,9 +770,9 @@ fn tcp_loopback() {
     a.shutdown_write()
     assert(c.read_to_end(5000).unwrap() == Vec.from_slice(b"ok"))
     // 待ち受けていないポートには接続できない
-    let port = l.local.port
+    let port = l.local.port()
     std.mem.drop(l)
-    assert(TcpStream.connect(&SocketAddr.localhost(port), 2000).is_none())
+    assert(TcpStream.connect(&SocketAddr.localhost(port).to_addr(), 2000).is_none())
 }
 
 @test

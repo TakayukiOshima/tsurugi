@@ -4,7 +4,7 @@
 use p2p_core.crypto
 use p2p_core.identity.Identity
 use p2p_core.endpoint.{Endpoint, Config, Event}
-use p2p_core.platform.{SocketAddr, TcpStream, TcpListener}
+use p2p_core.platform.{SocketAddr, SocketAddr6, Addr, TcpStream, TcpListener, UdpSocket}
 use p2p_core.transport
 
 fn check(name: &str, ok: bool) {
@@ -86,7 +86,7 @@ fn main() {
     let n2 = std.process.Command.new("/bin/rtchild").args(&["net", "1"]).current_dir("/work").output().unwrap()
     check("child without KURA_NET has no network", String.from_utf8_lossy(n2.stdout.as_slice()).contains("socket=denied"))
     // TCP（同じサーバの中の折り返し）
-    let l = TcpListener.bind(SocketAddr.localhost(0)).unwrap()
+    let l = TcpListener.bind(SocketAddr.localhost(0).to_addr()).unwrap()
     let c = TcpStream.connect(&l.local, 5000)
     check("tcp connect", c.is_some())
     let c = c.unwrap()
@@ -97,12 +97,22 @@ fn main() {
     let got = a.read_to_end(20000).unwrap_or(Vec.new())
     check("tcp receive 300 KB", got.len() == 300000 && got[299999] == 5u8)
     check("tcp reply and close", a.write_all(b"bye") && { a.shutdown_write(); c.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"bye") })
-    check("tcp refused port", TcpStream.connect(&SocketAddr.localhost(1), 2000).is_none())
+    check("tcp refused port", TcpStream.connect(&SocketAddr.localhost(1).to_addr(), 2000).is_none())
+    // IPv6（::1）の TCP、IPv6 の待受けへの IPv4 の接続（デュアルスタック）、IPv4 の待受けには IPv6 では届かない
+    let l6 = TcpListener.bind(Addr.V6(SocketAddr6.any(0))).unwrap()
+    let c6 = TcpStream.connect(&Addr.V6(SocketAddr6.localhost(l6.local.port())), 5000)
+    check("tcp over ::1", c6.is_some() && { let c6 = c6.unwrap(); let a6 = l6.accept(5000).unwrap(); c6.write_all(b"hello6") && { c6.shutdown_write(); a6.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"hello6") } && a6.peer.is_v6() })
+    let c4 = TcpStream.connect(&SocketAddr.localhost(l6.local.port()).to_addr(), 5000)
+    check("ipv4 into a dual-stack listener", c4.is_some() && l6.accept(5000).is_some())
+    check("ipv6 cannot reach an ipv4-only listener", TcpStream.connect(&Addr.V6(SocketAddr6.localhost(l.local.port())), 2000).is_none())
+    let aaaa = p2p_core.platform.resolve_all("localhost")
+    check("localhost resolves to ::1 and 127.0.0.1", aaaa.len() == 2 && aaaa[0].is_v6() && !aaaa[1].is_v6())
     // 子の TCP：子の中の折り返しは使えるが、親の待受けには接続できない
-    let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
+    let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port()).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
     let tt = String.from_utf8_lossy(t1.stdout.as_slice())
     println("RTSMOKE: child tcp: {}", tt.trim())
     check("child tcp through the parent", tt.contains("tcp-loop=ok tcp-to-parent=denied"))
+    check("child ipv6 tcp, udp and aaaa through the parent", tt.contains("v6-tcp=ok v6-udp=ok aaaa=ok"))
     check("parent listener untouched", l.accept(100).is_none())
     let t2 = std.process.Command.new("/bin/rtchild").args(&["tcp", "1"]).current_dir("/work").output().unwrap()
     check("child without KURA_NET has no tcp", String.from_utf8_lossy(t2.stdout.as_slice()).contains("tcp=denied"))

@@ -136,6 +136,13 @@ python3 kura/tools/kura.py run --profile tsumugi
 python3 kura/tests/tsumugi/e2e.py
 ```
 
+```bash
+python3 kura/tests/net6/run.py
+```
+
+`net6/run.py` は 2 台の Kura を仮想の Ethernet（QEMU の `-netdev socket`）でつなぎ、IPv6 の近隣探索・UDP（グローバルとリンクローカル）・TCP（200 KB の往復）を確かめます
+（この環境のホストは IPv6 を使えないため、ホストとの間ではなく Kura どうしで試します）。IPv6 のループバック（`::1`、子プロセスからも）は `smoke` が確かめます。
+
 `run` するとシリアルコンソールが Tsumugi の AI シェルになります（UDP 47100 はホストの 47100 に転送）。
 ホストで `tsumugi run --peer 127.0.0.1:47100` とすれば、Linux のノードとつながります。
 `e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → Kura の上での操作の実行 → AI 改修の委譲 → 反映と実行 →
@@ -144,10 +151,11 @@ python3 kura/tests/tsumugi/e2e.py
 | 層 | 内容 |
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
-| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・UDP。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
-| `rt/src/tcp.tsr` | TCP：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
-| `rt/src/dns.tsr` | 名前の解決（DNS の A レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える）。問い合わせ先は `KURA_DNS`（既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
-| `rt/src/sock.tsr` | POSIX のソケット（SOCK_DGRAM・SOCK_STREAM）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
+| `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
+| `rt/src/tcp.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
+| `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`、既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
+| `rt/src/sock.tsr` | POSIX のソケット（AF_INET・AF_INET6、SOCK_DGRAM・SOCK_STREAM。AF_INET6 のソケットは IPv4 にも使える）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
 | `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
 | `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
 | `profiles/tsumugi/` | policy.toml（`heap_mib`・`stack_mib`・`devices`）、引数・環境変数、台本 |
@@ -191,9 +199,9 @@ Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使え
 
 子が見られるのは共有したディレクトリだけです（Tsumugi のアプリは作業ディレクトリが専用領域）。
 
-**外部通信**：呼出し側が環境変数 `KURA_NET`（許す宛先のカンマ区切り。`IPv4`・`IPv4:ポート`・`名前`・`名前:ポート`、`*` ならどこへでも）を付けたときだけ、
+**外部通信**：呼出し側が環境変数 `KURA_NET`（許す宛先のカンマ区切り。`IPv4`・`IPv4:ポート`・`[IPv6]`・`[IPv6]:ポート`・`名前`・`名前:ポート`、`*` ならどこへでも）を付けたときだけ、
 子はソケット（UDP と TCP）を使えます。子の kura_rt はソケットの操作（socket・bind・listen・accept・connect・send・recv・sendto・recvfrom・shutdown・close・poll など）を IPC で親に頼み、
-データは共有領域の末尾（128 KiB）で受け渡します。親は自分のネットワーク（virtio-net のドライバ）で代わりに行い、そのときに
+データとアドレス（16 バイト）は共有領域の末尾（128 KiB）で受け渡します。親は自分のネットワーク（virtio-net のドライバ）で代わりに行い、そのときに
 宛先を検査します：許した宛先以外への送信と接続、親自身のソケット（Tsumugi の P2P のポートなど）への送信と接続は拒みます（ループバックは子自身のソケットだけ）。
 **名前の解決**：子は DNS に直接は問い合わせられず（DNS サーバも許された宛先ではない）、`getaddrinfo` を親に頼みます。親は `KURA_NET` に書かれた名前
 （`*` なら何でも）だけを引き、分かったアドレスを、その名前に書いたポートで送れる宛先に加えます。書かれていない名前は、問い合わせもしません。
@@ -208,7 +216,8 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ### 制限
 
-- 子プロセスは一度に 1 つだけ動きます。名前の解決は IPv4（A レコード）だけで、/etc/hosts や検索ドメインはありません
+- 子プロセスは一度に 1 つだけ動きます。名前の解決に /etc/hosts や検索ドメインはありません
+- IPv6 のアドレスは固定（接頭辞＋EUI-64）で、ルータ広告（SLAAC）や DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
 - TCP は順序の違うセグメントを捨てる（再送を待つ）ため、損失の多い回線では遅くなります。輻輳制御はなく、送る量は相手の窓（最大 64 KiB）で決まります
 - ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
 - コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
@@ -231,5 +240,5 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 ## 今後の作業
 
 SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
-子プロセスの同時実行、IPv6、TCP の輻輳制御と順序の違うセグメントの保持、
+子プロセスの同時実行、ルータ広告による IPv6 のアドレスの設定、TCP の輻輳制御と順序の違うセグメントの保持、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
