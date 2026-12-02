@@ -139,12 +139,19 @@ pub fn post(url: &str, content_type: &str, body: &[]u8) -> Result[Response, Stri
 
 // ---------------- 1 回のやり取り ----------------
 
-enum Conn { Plain(TcpStream), Tls(TlsStream) }
+/// 平文の TCP か TLS の接続（websocket と共用）
+pub enum Conn { Plain(TcpStream), Tls(TlsStream) }
 
 impl Conn {
-    fn write_all(&mut self, d: &[]u8) -> bool { match self { Conn.Plain(t) => t.write_all(d), Conn.Tls(t) => t.write_all(d) } }
-    fn read(&mut self, ms: u64) -> TcpRead { match self { Conn.Plain(t) => t.read(ms as i32), Conn.Tls(t) => t.read(ms) } }
-    fn close(&mut self) { match self { Conn.Plain(t) => t.shutdown_write(), Conn.Tls(t) => t.close() } }
+    /// URL の宛先に接続する（https なら TLS 1.3 で、証明書は Roots.system() で確かめる）
+    pub fn open(url: &Url, timeout_ms: u64) -> Result[Conn, String] {
+        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
+        if url.https { return Ok(Conn.Tls(TlsStream.connect(&addr, url.host.as_str(), &Roots.system(), timeout_ms)?)) }
+        match TcpStream.connect(&addr, timeout_ms as i32) { Some(t) => Ok(Conn.Plain(t)), None => Err(String.from("tcp-connect-failed")) }
+    }
+    pub fn write_all(&mut self, d: &[]u8) -> bool { match self { Conn.Plain(t) => t.write_all(d), Conn.Tls(t) => t.write_all(d) } }
+    pub fn read(&mut self, ms: u64) -> TcpRead { match self { Conn.Plain(t) => t.read(ms as i32), Conn.Tls(t) => t.read(ms) } }
+    pub fn close(&mut self) { match self { Conn.Plain(t) => t.shutdown_write(), Conn.Tls(t) => t.close() } }
 }
 
 /// 要求の文面
@@ -169,7 +176,7 @@ pub fn encode_request(url: &Url, method: &str, headers: &Vec[(String, String)], 
     v
 }
 
-fn find_crlf2(b: &[]u8) -> Option[usize] {
+pub fn find_crlf2(b: &[]u8) -> Option[usize] {
     let mut i = 0usize
     while i + 3 < b.len() { if b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8 { return Some(i) }; i += 1 }
     None
@@ -231,13 +238,7 @@ pub fn dechunk(b: &[]u8) -> Result[Option[Vec[u8]], String] {
 
 fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64) -> Result[Response, String] {
     let deadline = std.time.unix_ms() + timeout_ms
-    let mut c = if url.https {
-        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
-        Conn.Tls(TlsStream.connect(&addr, url.host.as_str(), &Roots.system(), timeout_ms)?)
-    } else {
-        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
-        match TcpStream.connect(&addr, timeout_ms as i32) { Some(t) => Conn.Plain(t), None => return Err(String.from("tcp-connect-failed")) }
-    }
+    let mut c = Conn.open(url, timeout_ms)?
     if !c.write_all(encode_request(url, method, headers, body).as_slice()) { return Err(String.from("write-failed")) }
     let mut buf = Vec[u8].new()
     let mut eof = false

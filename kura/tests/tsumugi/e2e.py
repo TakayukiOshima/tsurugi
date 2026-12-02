@@ -32,6 +32,21 @@ pub fn ping(addr: String) -> String {
     match tsumugi_sdk.net.request(addr.as_str(), b"ping", 3000) { Some(b) => String.from_utf8_lossy(b.as_slice()), None => String.from("no-answer") }
 }
 
+@operation(desc = "WebSocket で 1 往復する")
+pub fn chat(url: String, text: String) -> String {
+    let mut ws = match tsumugi_sdk.websocket.connect(url.as_str()) { Ok(w) => w, Err(e) => return format("ws-error:{}", e) }
+    if !ws.send_text(text.as_str()) { return String.from("ws-error:send") }
+    let reply = match ws.recv(20000) {
+        tsumugi_sdk.websocket.WsEvent.Text(t) => t,
+        tsumugi_sdk.websocket.WsEvent.Binary(b) => format("binary {} bytes", b.len()),
+        tsumugi_sdk.websocket.WsEvent.Closed(c, r) => format("closed {} {}", c, r),
+        tsumugi_sdk.websocket.WsEvent.Timeout => String.from("timeout"),
+        tsumugi_sdk.websocket.WsEvent.Error(e) => format("ws-error:{}", e),
+    }
+    ws.close(1000, "bye")
+    reply
+}
+
 @operation(desc = "Web のページを取ってくる")
 pub fn web(url: String) -> String {
     match tsumugi_sdk.http.get(url.as_str()) {
@@ -102,6 +117,7 @@ def tcp_server():
 DNS_QUERIES = []
 TLS_PORTS = [0, 0]
 HTTP_PORTS = [0, 0]
+WS_PORTS = [0, 0]
 
 
 def dns_server():
@@ -250,6 +266,76 @@ def http_servers(d):
     return ports["http"], ports["https"]
 
 
+def ws_servers(d):
+    """ホストの WebSocket のエコーサーバ（標準ライブラリだけの最小限の実装）。ws と wss（試験用の CA の連鎖の証明書）。ポートを返す"""
+    import base64, hashlib, socket, ssl, struct
+
+    def recv_exact(c, n):
+        b = b""
+        while len(b) < n:
+            x = c.recv(n - len(b))
+            if not x:
+                raise EOFError
+            b += x
+        return b
+
+    def serve(c):
+        try:
+            req = b""
+            while b"\r\n\r\n" not in req:
+                x = c.recv(4096)
+                if not x:
+                    return
+                req += x
+            key = [l.split(b":", 1)[1].strip() for l in req.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + b"\r\n\r\n")
+            while True:
+                h = recv_exact(c, 2)
+                op, n = h[0] & 15, h[1] & 127
+                if n == 126:
+                    n = struct.unpack(">H", recv_exact(c, 2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", recv_exact(c, 8))[0]
+                mask = recv_exact(c, 4)
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(recv_exact(c, n)))
+                if op == 8:
+                    c.sendall(bytes([0x88, len(data[:2])]) + data[:2])
+                    return
+                if op == 1:
+                    out = ("echo:" + data.decode()).encode()
+                    hdr = bytes([0x81, len(out)]) if len(out) < 126 else bytes([0x81, 126]) + struct.pack(">H", len(out))
+                    c.sendall(hdr + out)
+        except Exception:
+            pass
+        finally:
+            c.close()
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(os.path.join(d, "good.pem"), os.path.join(d, "good.key"))
+    ports = []
+    for tls in (False, True):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        s.listen(4)
+
+        def loop(s=s, tls=tls):
+            while True:
+                c, _ = s.accept()
+                if tls:
+                    try:
+                        c = ctx.wrap_socket(c, server_side=True)
+                    except Exception:
+                        c.close()
+                        continue
+                threading.Thread(target=serve, args=(c,), daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        ports.append(s.getsockname()[1])
+    return ports[0], ports[1]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -342,6 +428,7 @@ def main():
     # TLS：信頼する CA は試験用の CA だけ（Kura の /etc/ssl/certs/ca-certificates.crt に入れる）
     ca_pem, TLS_PORTS[0], TLS_PORTS[1] = tls_servers(os.path.dirname(envf))
     HTTP_PORTS[0], HTTP_PORTS[1] = http_servers(os.path.dirname(envf))
+    WS_PORTS[0], WS_PORTS[1] = ws_servers(os.path.dirname(envf))
     extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -439,6 +526,13 @@ def main():
         vm.send('/call memo.web(url="http://other.tsumugi.test:%d/hello")' % HTTP_PORTS[0], slow=True)
         vm.expect(r"\[ok\] memo\.web\(.*\) => .*http-error:cannot-resolve", 120)
         print("ok   http: HTTP and HTTPS (chunked, redirect from http to https) from a Kura app; undeclared hosts are refused", flush=True)
+        vm.send('/call memo.chat(url="ws://echo.tsumugi.test:%d/", text="やあ")' % WS_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.chat\(.*\) => .*echo:やあ", 300)
+        vm.send('/call memo.chat(url="wss://echo.tsumugi.test:%d/chat", text="secure")' % WS_PORTS[1], slow=True)
+        vm.expect(r"\[ok\] memo\.chat\(.*\) => .*echo:secure", 300)
+        vm.send('/call memo.chat(url="ws://other.tsumugi.test:%d/", text="x")' % WS_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.chat\(.*\) => .*ws-error:cannot-resolve", 120)
+        print("ok   websocket: ws and wss from a Kura app; undeclared hosts are refused", flush=True)
         assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
         print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)
