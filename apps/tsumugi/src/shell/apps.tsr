@@ -64,6 +64,13 @@ pub struct Runtime {
     pub use_netns: bool
 }
 
+/// アプリに渡す CA の束：環境変数 TSUMUGI_TLS_CA、なければ OS の束
+pub fn tls_ca() -> Option[String] {
+    match std.env.var("TSUMUGI_TLS_CA") { Some(p) => return Some(p), None => {} }
+    for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"].iter() { if std.fs.exists(*p) { return Some(String.from(*p)) } }
+    None
+}
+
 /// net 権限の宛先（host の値のカンマ区切り。書かれていなければ *）
 pub fn net_hosts(m: &perm.Manifest) -> String {
     let mut hosts = Vec.new()
@@ -117,7 +124,11 @@ impl Runtime {
         if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c = c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
         // 外部通信の権限：宛先（host）を Kura に渡す。Kura は子プロセスのソケットの操作を代わりに行い、この宛先だけに送らせる
         // （Linux では使わない。権限のないアプリはネットワーク名前空間で切り離す）
-        if a.manifest.has_perm("net") { c = c.env("KURA_NET", net_hosts(&a.manifest).as_str()) }
+        if a.manifest.has_perm("net") {
+            c = c.env("KURA_NET", net_hosts(&a.manifest).as_str())
+            // TLS の信頼する CA（Kura では、このファイルだけが読める形でアプリに渡る）
+            match tls_ca() { Some(p) => c = c.env("TSUMUGI_TLS_CA", p.as_str()), None => {} }
+        }
         let out = match c.output() { Ok(o) => o, Err(_) => return Err(io("cannot-start-app")) }
         let text = String.from_utf8_lossy(out.stdout.as_slice())
         let mut result: Option[Result[Value, Error]] = None

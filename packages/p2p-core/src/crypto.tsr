@@ -462,6 +462,32 @@ pub fn chachapoly_decrypt(key: &Key, n: u64, ad: &[]u8, ct: &[]u8) -> Option[Vec
     Some(out)
 }
 
+/// ChaCha20-Poly1305（IETF）を 12 バイトの nonce で（TLS 1.3 の TLS_CHACHA20_POLY1305_SHA256）。出力は暗号文 ‖ タグ
+pub fn chachapoly_ietf_seal(key: &[]u8, nonce: &[12]u8, ad: &[]u8, pt: &[]u8) -> Vec[u8] {
+    assert(key.len() == 32, "chacha20-poly1305 key must be 32 bytes")
+    let mut out = Vec.repeat_value(0u8, pt.len() + TAG_LEN)
+    // SAFETY: out は平文＋タグの長さ、他はそれぞれの長さだけ読まれる
+    unsafe {
+        let mut cl = 0u64
+        let _ = crypto_aead_chacha20poly1305_ietf_encrypt(out.as_mut_ptr(), &mut cl as *mut u64, pt.as_ptr(), pt.len() as u64,
+            ad.as_ptr(), ad.len() as u64, std.ptr.null[u8](), nonce as *const u8, key.as_ptr())
+    }
+    out
+}
+
+pub fn chachapoly_ietf_open(key: &[]u8, nonce: &[12]u8, ad: &[]u8, ct: &[]u8) -> Option[Vec[u8]] {
+    if ct.len() < TAG_LEN || key.len() != 32 { return None }
+    let mut out = Vec.repeat_value(0u8, ct.len() - TAG_LEN)
+    // SAFETY: out は暗号文からタグを除いた長さ、他はそれぞれの長さだけ読まれる
+    let r = unsafe {
+        let mut ml = 0u64
+        crypto_aead_chacha20poly1305_ietf_decrypt(out.as_mut_ptr(), &mut ml as *mut u64, std.ptr.null_mut[u8](), ct.as_ptr(), ct.len() as u64,
+            ad.as_ptr(), ad.len() as u64, nonce as *const u8, key.as_ptr())
+    }
+    if r != 0 { return None }
+    Some(out)
+}
+
 /// XChaCha20-Poly1305（保存データの暗号化。出力は nonce 24 バイト ‖ 暗号文 ‖ タグ）
 pub fn seal(key: &Key, ad: &[]u8, pt: &[]u8) -> Vec[u8] {
     let nonce = random_bytes(XNONCE_LEN)

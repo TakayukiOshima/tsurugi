@@ -14,6 +14,7 @@
 //! | dht | Kademlia DHT（k=20、α=3） |
 //! | nat | ホールパンチングと中継 |
 //! | liveness | 生存確認、往復時間、時刻差 |
+//! | tls | TLS 1.3 のクライアント（client）、X.509（x509）、AES-GCM・SHA-384/512・RSA・P-256（Tsurugi で記述） |
 //! | platform | OS 依存部分（ソケット、時刻、乱数、鍵の保管、LAN 内の自動検出） |
 //! | endpoint | 以上をまとめた1ノードの通信口 |
 //!

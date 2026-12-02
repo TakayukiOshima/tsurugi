@@ -12,6 +12,7 @@
 | `transport` | UDP 上の信頼性付き転送（最大 1,200 B、再送、再生の検出、CUBIC 相当）、チャネルの優先度と最低保証帯域、メッセージの区切り |
 | `dht` | Kademlia（k=20、α=3、/24 あたり 2 台、署名付き記録とキーの結び付け、24 時間の有効期限） |
 | `endpoint` | ハンドシェイクと身元情報の検証、接続 ID による移動への追従、生存確認（30 秒×3 回）、時刻差の推定、DHT の RPC、ホールパンチング、中継（1 MB/s、中継量の記録）、LAN 内の自動検出 |
+| `tls` | TLS 1.3 のクライアント（RFC 8446、Tsurugi で記述）：X25519、TLS_CHACHA20_POLY1305_SHA256・TLS_AES_128_GCM_SHA256、相手の署名は Ed25519・ECDSA P-256・RSA-PSS、証明書（X.509）の連鎖・有効期間・名前（subjectAltName）の確認。AES-GCM・SHA-384/512・RSA（PKCS#1 v1.5・PSS）・P-256 も Tsurugi で書いた。信頼する CA は `TSUMUGI_TLS_CA` の PEM か OS の束。再開・0-RTT・クライアント証明書・HelloRetryRequest は扱わない。`tests/tls_interop.py` が OpenSSL のサーバと相互接続して確かめる |
 | `platform` | OS 依存部分（Linux 版。Kura では kura_rt が同じ関数を用意する）：UDP・TCP（TcpStream・TcpListener）のソケット（P2P の通信は IPv4、アプリ向けの Addr・SocketAddr6 は IPv6 も）、名前の解決（resolve_ipv4・resolve_all・Addr.resolve）、時刻、乱数、鍵の保管、LAN 内の自動検出、標準入力 |
 
 版は「大・中・小」の 3 段で、通信形式を変える変更は「大」を上げます。ハンドシェイクで対応する「大」版を交換し、現行版と直前の版の 2 つに対応します。

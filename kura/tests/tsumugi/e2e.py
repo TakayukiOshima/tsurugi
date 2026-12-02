@@ -32,6 +32,14 @@ pub fn ping(addr: String) -> String {
     match tsumugi_sdk.net.request(addr.as_str(), b"ping", 3000) { Some(b) => String.from_utf8_lossy(b.as_slice()), None => String.from("no-answer") }
 }
 
+@operation(desc = "外部のサーバと TLS でやり取りする")
+pub fn secure(addr: String) -> String {
+    match tsumugi_sdk.net.tls_request(addr.as_str(), b"hello\n", 30000) {
+        Ok(b) => String.from_utf8_lossy(b.as_slice()),
+        Err(e) => format("tls-error:{}", e),
+    }
+}
+
 @operation(desc = "外部のサーバと TCP でやり取りする")
 pub fn fetch(addr: String) -> String {
     let body = Vec.repeat_value(97u8, 50000)
@@ -84,6 +92,7 @@ def tcp_server():
 
 
 DNS_QUERIES = []
+TLS_PORTS = [0, 0]
 
 
 def dns_server():
@@ -109,6 +118,79 @@ def dns_server():
             s.sendto(r, addr)
     threading.Thread(target=loop, daemon=True).start()
     return s.getsockname()[1]
+
+
+def tls_servers(d):
+    """ホストの TLS 1.3 のサーバ 2 つ：試験用の CA が（中間の CA を経て）発行した echo.tsumugi.test の RSA の証明書のものと、
+    信頼されない自己署名のもの。1 行読んで "tls:" をつけて返す。試験用の CA の PEM のパスとポートを返す"""
+    import datetime, socket, ssl
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def mk(key, cn, issuer, ikey, ca=False, sans=()):
+        b = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+             .issuer_name(issuer.subject if issuer else x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+             .public_key(key.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+        if sans:
+            b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(s) for s in sans]), critical=False)
+        return b.sign(ikey, hashes.SHA256())
+
+    def pem(c):
+        return c.public_bytes(serialization.Encoding.PEM)
+
+    def kpem(k):
+        return k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+
+    cak = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca = mk(cak, "Tsumugi Test CA", None, cak, ca=True)
+    ik = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ic = mk(ik, "Tsumugi Test Intermediate", ca, cak, ca=True)
+    lk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    lc = mk(lk, "echo", ic, ik, sans=["echo.tsumugi.test"])
+    sk = ec.generate_private_key(ec.SECP256R1())
+    sc = mk(sk, "echo", None, sk, sans=["echo.tsumugi.test"])
+    files = {}
+    for n, data in [("ca.pem", pem(ca)), ("good.pem", pem(lc) + pem(ic)), ("good.key", kpem(lk)), ("self.pem", pem(sc)), ("self.key", kpem(sk))]:
+        files[n] = os.path.join(d, n)
+        open(files[n], "wb").write(data)
+    ports = []
+    for c, k in [("good.pem", "good.key"), ("self.pem", "self.key")]:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(files[c], files[k])
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        s.listen(4)
+
+        def serve(conn, ctx=ctx):
+            try:
+                t = ctx.wrap_socket(conn, server_side=True)
+                data = b""
+                while b"\n" not in data:
+                    x = t.recv(4096)
+                    if not x:
+                        break
+                    data += x
+                t.sendall(b"tls:" + data)
+                t.unwrap()
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+        def loop(s=s, serve=serve):
+            while True:
+                c2, _ = s.accept()
+                threading.Thread(target=serve, args=(c2,), daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        ports.append(s.getsockname()[1])
+    return files["ca.pem"], ports[0], ports[1]
 
 
 def write_script(path, rules):
@@ -200,6 +282,9 @@ def main():
     envf = os.path.join(tempfile.mkdtemp(prefix="tsumugi-env-"), "tsumugi.env")
     with open(envf, "w") as f:
         f.write(open(os.path.join(KURA, "profiles", "tsumugi", "tsumugi.env")).read().rstrip("\n") + "\nKURA_DNS=10.0.2.2:%d\n" % dport)
+    # TLS：信頼する CA は試験用の CA だけ（Kura の /etc/ssl/certs/ca-certificates.crt に入れる）
+    ca_pem, TLS_PORTS[0], TLS_PORTS[1] = tls_servers(os.path.dirname(envf))
+    extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
     if not os.path.exists(LINUX_EXE):
@@ -284,6 +369,11 @@ def main():
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*100010 bytes, head=tcp:50000:", 180)
         vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*no-answer", 180)
+        vm.send('/call memo.secure(addr="echo.tsumugi.test:%d")' % TLS_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.secure\(.*\) => .*tls:hello", 300)
+        vm.send('/call memo.secure(addr="echo.tsumugi.test:%d")' % TLS_PORTS[1], slow=True)
+        vm.expect(r"\[ok\] memo\.secure\(.*\) => .*tls-error:certificate:untrusted-issuer", 300)
+        print("ok   tls: TLS 1.3 from a Kura app (RSA chain verified against the CA bundle); an untrusted certificate is refused", flush=True)
         assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
         print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)

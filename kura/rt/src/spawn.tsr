@@ -118,10 +118,13 @@ impl Reader {
     }
 }
 
-/// 共有するディレクトリの中身を書く（パス・内容の組の並び）
-pub fn write_files(w: &mut Writer, dirs: &Vec[String]) {
+/// 共有するディレクトリの中身と、読むだけのファイルを書く（パス・内容の組の並び）
+pub fn write_files(w: &mut Writer, dirs: &Vec[String]) { write_files_with(w, dirs, &Vec.new()) }
+
+pub fn write_files_with(w: &mut Writer, dirs: &Vec[String], extra: &Vec[String]) {
     let mut all = Vec.new()
     for d in dirs.iter() { for f in fs.files_under(d.as_str()).into_iter() { if !all.contains(&f) { all.push(f) } } }
+    for f in extra.iter() { if !all.contains(f) { all.push(f.clone()) } }
     w.u64(all.len() as u64)
     for f in all.iter() { w.bytes(f.as_bytes()); w.bytes(fs.read(f.as_str()).unwrap_or(Vec.new()).as_slice()) }
 }
@@ -237,9 +240,18 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     }
     if !b.ok { cleanup(); return None }
     let region_len = REGION_FRAMES * 2097152
+    // 共有するもの：作業ディレクトリと、環境変数で渡したディレクトリ（書き戻す）、環境変数で渡したファイル（読むだけ。CA の束など）
     let mut share = Vec.from_slice(&[fs.resolve(cwd)])
+    let mut ro = Vec.new()
     for e in env.iter() {
-        match e.find("=") { Some(p) => { let v = e.slice(p + 1, e.len()); if v.starts_with("/") && fs.is_dir(v) && v != "/" && !share.contains(&fs.resolve(v)) { share.push(fs.resolve(v)) } }, None => {} }
+        match e.find("=") {
+            Some(p) => {
+                let v = e.slice(p + 1, e.len())
+                if v.starts_with("/") && fs.is_dir(v) && v != "/" && !share.contains(&fs.resolve(v)) { share.push(fs.resolve(v)) }
+                else if v.starts_with("/") && fs.read(v).is_some() && !ro.contains(&fs.resolve(v)) { ro.push(fs.resolve(v)) }
+            }
+            None => {}
+        }
     }
     let mut w = Writer.new(PARENT_REGION_VA, region_len - MAILBOX)
     w.u64(MAGIC_IN)
@@ -248,7 +260,7 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     w.bytes(fs.resolve(cwd).as_bytes())
     w.bytes(stdin)
     w.strings(&share)
-    write_files(&mut w, &share)
+    write_files_with(&mut w, &share, &ro)
     if w.overflow { cleanup(); return None }
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],

@@ -1,0 +1,329 @@
+//! X.509 の証明書（RFC 5280）：DER の読み取り、署名の検証（RSA PKCS#1 v1.5・ECDSA P-256・Ed25519）、
+//! 信頼する証明書（PEM）までの連鎖の確認、有効期間、名前（subjectAltName の dNSName と iPAddress）の照合
+
+use p2p_core.tls.rsa
+use p2p_core.tls.rsa.Hash
+
+// ---------------- DER ----------------
+
+/// 位置 pos の TLV：(タグ, 中身の始め, 終わり)
+pub fn tlv(b: &[]u8, pos: usize) -> Option[(u8, usize, usize)] {
+    if pos + 2 > b.len() { return None }
+    let tag = b[pos]
+    let l0 = b[pos + 1] as usize
+    let (len, start) = if l0 < 128 { (l0, pos + 2) } else {
+        let n = l0 - 128
+        if n == 0 || n > 4 || pos + 2 + n > b.len() { return None }
+        let mut v = 0usize
+        let mut i = 0usize
+        while i < n { v = (v << 8) | (b[pos + 2 + i] as usize); i += 1 }
+        (v, pos + 2 + n)
+    }
+    if start + len > b.len() { return None }
+    Some((tag, start, start + len))
+}
+
+/// 中身の中の TLV を順に
+pub fn children(b: &[]u8, start: usize, end: usize) -> Option[Vec[(u8, usize, usize)]] {
+    let mut v = Vec.new()
+    let mut p = start
+    while p < end {
+        let t = tlv(b, p)?
+        if t.2 > end { return None }
+        v.push(t)
+        p = t.2
+    }
+    Some(v)
+}
+
+/// INTEGER の中身（先頭の 0 を除く）
+pub fn int_bytes(b: &[]u8, s: usize, e: usize) -> Vec[u8] {
+    let mut i = s
+    while i + 1 < e && b[i] == 0u8 { i += 1 }
+    Vec.from_slice(&b[i..e])
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y2 = if m <= 2 { y - 1 } else { y }
+    let era = (if y2 >= 0 { y2 } else { y2 - 399 }) / 400
+    let yoe = y2 - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// UTCTime（23）・GeneralizedTime（24）を UNIX 秒に
+fn digits(s: &[]u8, i: usize, n: usize) -> Option[i64] {
+    let mut v = 0i64
+    let mut k = 0usize
+    while k < n { let c = s.get(i + k)?; if *c < 48u8 || *c > 57u8 { return None }; v = v * 10 + ((*c - 48u8) as i64); k += 1 }
+    Some(v)
+}
+
+fn parse_time(tag: u8, s: &[]u8) -> Option[i64] {
+    let (y, off) = if tag == 23u8 { let yy = digits(s, 0, 2)?; (if yy < 50 { 2000 + yy } else { 1900 + yy }, 2usize) } else { (digits(s, 0, 4)?, 4usize) }
+    let mo = digits(s, off, 2)?
+    let d = digits(s, off + 2, 2)?
+    let h = digits(s, off + 4, 2)?
+    let mi = digits(s, off + 6, 2)?
+    let se = digits(s, off + 8, 2)?
+    if s.len() != off + 11 || s[off + 10] != 90u8 { return None }
+    Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se)
+}
+
+// ---------------- 証明書 ----------------
+
+const OID_RSA: &str = "2a864886f70d010101"
+const OID_SHA256_RSA: &str = "2a864886f70d01010b"
+const OID_SHA384_RSA: &str = "2a864886f70d01010c"
+const OID_SHA512_RSA: &str = "2a864886f70d01010d"
+const OID_EC: &str = "2a8648ce3d0201"
+const OID_P256: &str = "2a8648ce3d030107"
+const OID_ECDSA_SHA256: &str = "2a8648ce3d040302"
+const OID_ECDSA_SHA384: &str = "2a8648ce3d040303"
+const OID_ED25519: &str = "2b6570"
+const OID_SAN: &str = "551d11"
+const OID_BC: &str = "551d13"
+
+/// 公開鍵
+@derive(Clone, Debug)
+pub enum PubKey {
+    Rsa(Vec[u8], Vec[u8])
+    P256(Vec[u8])
+    Ed25519([32]u8)
+    Unsupported
+}
+
+@derive(Clone, Debug)
+pub struct Cert {
+    pub raw: Vec[u8]
+    pub tbs: Vec[u8]
+    pub sig_alg: String
+    pub sig: Vec[u8]
+    pub issuer: Vec[u8]
+    pub subject: Vec[u8]
+    pub not_before: i64
+    pub not_after: i64
+    pub key: PubKey
+    pub dns_names: Vec[String]
+    pub ip_addrs: Vec[Vec[u8]]
+    pub is_ca: bool
+}
+
+fn hex(b: &[]u8) -> String { p2p_core.crypto.hex(b) }
+
+/// DER の証明書を読む
+pub fn parse(der: &[]u8) -> Option[Cert] {
+    let (t0, s0, e0) = tlv(der, 0)?
+    if t0 != 48u8 || e0 != der.len() { return None }
+    let top = children(der, s0, e0)?
+    if top.len() != 3 || top[0].0 != 48u8 || top[2].0 != 3u8 { return None }
+    let tbs_hdr = tlv(der, s0)?
+    let tbs = Vec.from_slice(&der[s0..tbs_hdr.2])
+    let alg = children(der, top[1].1, top[1].2)?
+    let sig_alg = hex(&der[alg.get(0)?.1..alg.get(0)?.2])
+    let sigb = &der[top[2].1..top[2].2]
+    if sigb.is_empty() || sigb[0] != 0u8 { return None }
+    let sig = Vec.from_slice(&sigb[1..sigb.len()])
+    let f = children(der, top[0].1, top[0].2)?
+    // [0] version があれば 1 つずれる
+    let o = if f.get(0)?.0 == 160u8 { 1usize } else { 0usize }
+    let issuer = f.get(o + 2)?
+    let validity = children(der, f.get(o + 3)?.1, f.get(o + 3)?.2)?
+    let subject = f.get(o + 4)?
+    let spki = f.get(o + 5)?
+    let nb = parse_time(validity.get(0)?.0, &der[validity.get(0)?.1..validity.get(0)?.2])?
+    let na = parse_time(validity.get(1)?.0, &der[validity.get(1)?.1..validity.get(1)?.2])?
+    // 公開鍵
+    let sp = children(der, spki.1, spki.2)?
+    let ka = children(der, sp.get(0)?.1, sp.get(0)?.2)?
+    let koid = hex(&der[ka.get(0)?.1..ka.get(0)?.2])
+    let kbits = &der[sp.get(1)?.1..sp.get(1)?.2]
+    if kbits.is_empty() { return None }
+    let kb = &kbits[1..kbits.len()]
+    let key = if koid.as_str() == OID_RSA {
+        match tlv(kb, 0) {
+            Some((48u8, s, e)) => match children(kb, s, e) {
+                Some(ne) => if ne.len() == 2 { PubKey.Rsa(int_bytes(kb, ne[0].1, ne[0].2), int_bytes(kb, ne[1].1, ne[1].2)) } else { PubKey.Unsupported },
+                None => PubKey.Unsupported,
+            },
+            _ => PubKey.Unsupported,
+        }
+    } else if koid.as_str() == OID_EC {
+        let curve = match ka.get(1) { Some(c) => hex(&der[c.1..c.2]), None => String.new() }
+        if curve.as_str() == OID_P256 && kb.len() == 65 { PubKey.P256(Vec.from_slice(kb)) } else { PubKey.Unsupported }
+    } else if koid.as_str() == OID_ED25519 && kb.len() == 32 {
+        let mut k = [0u8; 32]
+        let mut i = 0usize
+        while i < 32 { k[i] = kb[i]; i += 1 }
+        PubKey.Ed25519(k)
+    } else { PubKey.Unsupported }
+    // 拡張（[3]）
+    let mut dns = Vec.new()
+    let mut ips = Vec.new()
+    let mut is_ca = false
+    for x in f.iter() {
+        if x.0 != 163u8 { continue }
+        let (t, s, e) = tlv(der, x.1)?
+        if t != 48u8 { return None }
+        for ext in children(der, s, e)?.iter() {
+            let parts = children(der, ext.1, ext.2)?
+            let oid = hex(&der[parts.get(0)?.1..parts.get(0)?.2])
+            let val = parts.get(parts.len() - 1)?
+            if val.0 != 4u8 { continue }
+            if oid.as_str() == OID_SAN {
+                let (t2, s2, e2) = tlv(der, val.1)?
+                if t2 != 48u8 { return None }
+                for n in children(der, s2, e2)?.iter() {
+                    if n.0 == 130u8 { dns.push(String.from_utf8_lossy(&der[n.1..n.2])) }
+                    if n.0 == 135u8 { ips.push(Vec.from_slice(&der[n.1..n.2])) }
+                }
+            }
+            if oid.as_str() == OID_BC {
+                let (t2, s2, e2) = tlv(der, val.1)?
+                if t2 == 48u8 { for c in children(der, s2, e2)?.iter() { if c.0 == 1u8 && c.2 > c.1 && der[c.1] != 0u8 { is_ca = true } } }
+            }
+        }
+    }
+    Some(Cert { raw: Vec.from_slice(der), tbs: tbs, sig_alg: sig_alg, sig: sig, issuer: Vec.from_slice(&der[issuer.1..issuer.2]),
+        subject: Vec.from_slice(&der[subject.1..subject.2]), not_before: nb, not_after: na, key: key, dns_names: dns, ip_addrs: ips, is_ca: is_ca })
+}
+
+/// ECDSA の署名（DER の SEQUENCE { r, s }）
+pub fn ecdsa_rs(sig: &[]u8) -> Option[(Vec[u8], Vec[u8])] {
+    let (t, s, e) = tlv(sig, 0)?
+    if t != 48u8 || e != sig.len() { return None }
+    let c = children(sig, s, e)?
+    if c.len() != 2 || c[0].0 != 2u8 || c[1].0 != 2u8 { return None }
+    Some((int_bytes(sig, c[0].1, c[0].2), int_bytes(sig, c[1].1, c[1].2)))
+}
+
+/// 証明書の署名を、発行者の鍵で確かめる
+pub fn verify_signed(issuer_key: &PubKey, alg: &str, msg: &[]u8, sig: &[]u8) -> bool {
+    match issuer_key {
+        PubKey.Rsa(n, e) => {
+            let h = if alg == OID_SHA256_RSA { Hash.Sha256 } else if alg == OID_SHA384_RSA { Hash.Sha384 } else if alg == OID_SHA512_RSA { Hash.Sha512 } else { return false }
+            rsa.verify_pkcs1(n.as_slice(), e.as_slice(), h, msg, sig)
+        }
+        PubKey.P256(q) => {
+            let h = if alg == OID_ECDSA_SHA256 { Vec.from_slice(&p2p_core.crypto.sha256(msg)) } else if alg == OID_ECDSA_SHA384 { p2p_core.tls.sha512.sha384(msg) } else { return false }
+            match ecdsa_rs(sig) { Some((r, s)) => p2p_core.tls.p256.verify(q.as_slice(), h.as_slice(), r.as_slice(), s.as_slice()), None => false }
+        }
+        PubKey.Ed25519(k) => {
+            if alg != OID_ED25519 { return false }
+            match p2p_core.crypto.sig_from(sig) { Some(s) => p2p_core.crypto.verify(k, msg, &s), None => false }
+        }
+        PubKey.Unsupported => false,
+    }
+}
+
+// ---------------- PEM と信頼する証明書 ----------------
+
+fn b64val(c: u8) -> Option[u32] {
+    if c >= 65u8 && c <= 90u8 { Some((c - 65u8) as u32) } else if c >= 97u8 && c <= 122u8 { Some((c - 71u8) as u32) }
+    else if c >= 48u8 && c <= 57u8 { Some((c + 4u8) as u32) } else if c == 43u8 { Some(62) } else if c == 47u8 { Some(63) } else { None }
+}
+
+pub fn base64_decode(s: &str) -> Option[Vec[u8]] {
+    let mut out = Vec.new()
+    let mut acc = 0u32
+    let mut n = 0
+    for c in s.as_bytes().iter() {
+        if *c == 61u8 { break }
+        if *c == 10u8 || *c == 13u8 || *c == 32u8 || *c == 9u8 { continue }
+        acc = (acc << 6) | b64val(*c)?
+        n += 1
+        if n == 4 { out.push((acc >> 16) as u8); out.push((acc >> 8) as u8); out.push(acc as u8); acc = 0; n = 0 }
+    }
+    if n == 2 { out.push((acc >> 4) as u8) } else if n == 3 { out.push((acc >> 10) as u8); out.push((acc >> 2) as u8) } else if n == 1 { return None }
+    Some(out)
+}
+
+/// PEM の中の証明書をすべて（読めないものは飛ばす）
+pub fn parse_pem(text: &str) -> Vec[Cert] {
+    let mut v = Vec.new()
+    let mut rest = text
+    loop {
+        let b = match rest.find("-----BEGIN CERTIFICATE-----") { Some(i) => i, None => break }
+        let body = rest.slice(b + 27, rest.len())
+        let e = match body.find("-----END CERTIFICATE-----") { Some(i) => i, None => break }
+        match base64_decode(body.slice(0, e)) { Some(der) => match parse(der.as_slice()) { Some(c) => v.push(c), None => {} }, None => {} }
+        rest = body.slice(e + 25, body.len())
+    }
+    v
+}
+
+/// 信頼する証明書（ルート）
+pub struct Roots { pub certs: Vec[Cert] }
+
+impl Roots {
+    pub fn empty() -> Roots { Roots { certs: Vec.new() } }
+    pub fn from_pem(text: &str) -> Roots { Roots { certs: parse_pem(text) } }
+    /// 環境変数 TSUMUGI_TLS_CA（PEM のファイル）、なければ OS の CA の束
+    pub fn system() -> Roots {
+        let mut paths = Vec.new()
+        match std.env.var("TSUMUGI_TLS_CA") { Some(p) => paths.push(p), None => {} }
+        paths.push(String.from("/etc/ssl/certs/ca-certificates.crt"))
+        paths.push(String.from("/etc/pki/tls/certs/ca-bundle.crt"))
+        for p in paths.iter() { match std.fs.read_to_string(p.as_str()) { Ok(t) => return Roots.from_pem(t.as_str()), Err(_) => {} } }
+        Roots.empty()
+    }
+}
+
+// ---------------- 連鎖と名前の確認 ----------------
+
+fn lower(s: &str) -> String {
+    let mut o = String.new()
+    for b in s.as_bytes().iter() { o.push(if *b >= 65u8 && *b <= 90u8 { (*b + 32u8) as char } else { *b as char }) }
+    o
+}
+
+fn dots(s: &str) -> usize { let mut n = 0usize; for b in s.as_bytes().iter() { if *b == 46u8 { n += 1 } }; n }
+
+/// 名前の照合（RFC 6125。ワイルドカードは左端のラベルの全体だけ）。host が IP アドレスなら iPAddress と比べる
+pub fn name_matches(c: &Cert, host: &str, ip: Option[Vec[u8]]) -> bool {
+    match ip {
+        Some(a) => { for x in c.ip_addrs.iter() { if *x == a { return true } }; return false }
+        None => {}
+    }
+    let h = lower(if host.ends_with(".") { host.slice(0, host.len() - 1) } else { host })
+    for n in c.dns_names.iter() {
+        let p = lower(n.as_str())
+        if p == h { return true }
+        if p.starts_with("*.") {
+            let suffix = p.slice(1, p.len())
+            match h.find(".") { Some(i) => if i > 0 && h.slice(i, h.len()) == suffix && dots(suffix) >= 2 { return true }, None => {} }
+        }
+    }
+    false
+}
+
+/// 相手が送った証明書の並び（先頭が相手自身）を、信頼する証明書までたどれるか確かめる。now は UNIX 秒
+pub fn verify_chain(chain: &Vec[Cert], roots: &Roots, host: &str, ip: Option[Vec[u8]], now: i64) -> Result[(), String] {
+    if chain.is_empty() { return Err(String.from("no-certificate")) }
+    let leaf = &chain[0]
+    if !name_matches(leaf, host, ip) { return Err(String.from("name-mismatch")) }
+    let mut cur = leaf.clone()
+    let mut depth = 0
+    loop {
+        if now < cur.not_before || now > cur.not_after { return Err(String.from("expired-or-not-yet-valid")) }
+        // 信頼する証明書そのもの（自己署名の相手を直接信頼している場合も含む）
+        for r in roots.certs.iter() { if r.raw == cur.raw { return Ok(()) } }
+        // 信頼する証明書が発行したもの
+        for r in roots.certs.iter() {
+            if r.subject == cur.issuer && verify_signed(&r.key, cur.sig_alg.as_str(), cur.tbs.as_slice(), cur.sig.as_slice()) {
+                if now < r.not_before || now > r.not_after { return Err(String.from("root-expired")) }
+                return Ok(())
+            }
+        }
+        // 相手が送った中間の証明書
+        let mut next: Option[Cert] = None
+        for c in chain.iter() {
+            if c.subject == cur.issuer && c.is_ca && c.raw != cur.raw && verify_signed(&c.key, cur.sig_alg.as_str(), cur.tbs.as_slice(), cur.sig.as_slice()) { next = Some(c.clone()); break }
+        }
+        match next { Some(n) => cur = n, None => return Err(String.from("untrusted-issuer")) }
+        depth += 1
+        if depth > 8 { return Err(String.from("chain-too-long")) }
+    }
+}

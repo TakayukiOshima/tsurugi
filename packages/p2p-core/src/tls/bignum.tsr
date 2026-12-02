@@ -1,0 +1,159 @@
+//! 大きな整数（64 ビットの語の並び、下位の語が先）とモンゴメリ乗算。RSA と P-256 の検証に使う（秘密の値は扱わない）
+
+/// a >= b（同じ長さ）
+pub fn ge(a: &[]u64, b: &[]u64) -> bool {
+    let mut i = a.len()
+    while i > 0 { i -= 1; if a[i] != b[i] { return a[i] > b[i] } }
+    true
+}
+
+/// a -= b（同じ長さ）。借りが出れば true
+pub fn sub_in(a: &mut []u64, b: &[]u64) -> bool {
+    let mut borrow = 0u64
+    let mut i = 0usize
+    while i < a.len() {
+        let d = (a[i] as u128).wrapping_sub(b[i] as u128).wrapping_sub(borrow as u128)
+        a[i] = d as u64
+        borrow = ((d >> 64) as u64) & 1u64
+        i += 1
+    }
+    borrow != 0
+}
+
+/// a += b（同じ長さ）。桁上がりを返す
+pub fn add_in(a: &mut []u64, b: &[]u64) -> bool {
+    let mut carry = 0u64
+    let mut i = 0usize
+    while i < a.len() {
+        let t = (a[i] as u128) + (b[i] as u128) + (carry as u128)
+        a[i] = t as u64
+        carry = (t >> 64) as u64
+        i += 1
+    }
+    carry != 0
+}
+
+pub fn is_zero(a: &[]u64) -> bool { for x in a.iter() { if *x != 0u64 { return false } }; true }
+
+/// ビッグエンディアンのバイト列を k 語に（長すぎれば None）
+pub fn from_be(b: &[]u8, k: usize) -> Option[Vec[u64]] {
+    let mut start = 0usize
+    while start < b.len() && b[start] == 0u8 { start += 1 }
+    if b.len() - start > k * 8 { return None }
+    let mut v = Vec.repeat_value(0u64, k)
+    let mut i = 0usize
+    while i < b.len() - start {
+        let byte = b[b.len() - 1 - i] as u64
+        v[i / 8] |= byte << ((i % 8) as u64 * 8)
+        i += 1
+    }
+    Some(v)
+}
+
+pub fn to_be(a: &[]u64, len: usize) -> Vec[u8] {
+    let mut out = Vec.repeat_value(0u8, len)
+    let mut i = 0usize
+    while i < len && i < a.len() * 8 {
+        out[len - 1 - i] = (a[i / 8] >> ((i % 8) as u64 * 8)) as u8
+        i += 1
+    }
+    out
+}
+
+pub fn bit_len(a: &[]u64) -> usize {
+    let mut i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != 0u64 { let mut b = 64usize; while (a[i] >> ((b - 1) as u64)) & 1u64 == 0u64 { b -= 1 }; return i * 64 + b }
+    }
+    0
+}
+
+/// 奇数の法 n のモンゴメリ乗算（R = 2^(64k)）
+pub struct Mont {
+    pub n: Vec[u64]
+    pub k: usize
+    ninv: u64
+    rr: Vec[u64]
+}
+
+impl Mont {
+    pub fn new(n: Vec[u64]) -> Mont {
+        let k = n.len()
+        // -n^-1 mod 2^64（ニュートン法）
+        let mut x = 1u64
+        let mut i = 0
+        while i < 7 { x = x.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(x))); i += 1 }
+        let ninv = 0u64.wrapping_sub(x)
+        // R^2 mod n：1 を 2 倍しては n を引くのを 128k 回
+        let mut r = Vec.repeat_value(0u64, k)
+        r[0] = 1
+        let mut j = 0usize
+        while j < 128 * k {
+            let mut carry = 0u64
+            let mut t = 0usize
+            while t < k { let nc = r[t] >> 63; r[t] = (r[t] << 1) | carry; carry = nc; t += 1 }
+            if carry != 0u64 || ge(r.as_slice(), n.as_slice()) { let _ = sub_in(r.as_mut_slice(), n.as_slice()) }
+            j += 1
+        }
+        Mont { n: n, k: k, ninv: ninv, rr: r }
+    }
+
+    /// a * b * R^-1 mod n（a, b < n）
+    pub fn mul(&self, a: &[]u64, b: &[]u64) -> Vec[u64] {
+        let k = self.k
+        let mut t = Vec.repeat_value(0u64, k + 2)
+        let mut i = 0usize
+        while i < k {
+            let mut c = 0u128
+            let mut j = 0usize
+            while j < k {
+                let s = (t[j] as u128) + (a[j] as u128) * (b[i] as u128) + c
+                t[j] = s as u64
+                c = s >> 64
+                j += 1
+            }
+            let s = (t[k] as u128) + c
+            t[k] = s as u64
+            t[k + 1] = (s >> 64) as u64
+            let m = t[0].wrapping_mul(self.ninv)
+            let s0 = (t[0] as u128) + (m as u128) * (self.n[0] as u128)
+            let mut c2 = s0 >> 64
+            j = 1
+            while j < k {
+                let s = (t[j] as u128) + (m as u128) * (self.n[j] as u128) + c2
+                t[j - 1] = s as u64
+                c2 = s >> 64
+                j += 1
+            }
+            let s = (t[k] as u128) + c2
+            t[k - 1] = s as u64
+            t[k] = t[k + 1] + ((s >> 64) as u64)
+            i += 1
+        }
+        let mut r = Vec.from_slice(&t.as_slice()[0..k])
+        if t[k] != 0u64 || ge(r.as_slice(), self.n.as_slice()) { let _ = sub_in(r.as_mut_slice(), self.n.as_slice()) }
+        r
+    }
+
+    pub fn to_mont(&self, a: &[]u64) -> Vec[u64] { self.mul(a, self.rr.as_slice()) }
+    pub fn from_mont(&self, a: &[]u64) -> Vec[u64] { let mut one = Vec.repeat_value(0u64, self.k); one[0] = 1; self.mul(a, one.as_slice()) }
+    pub fn one(&self) -> Vec[u64] { let mut one = Vec.repeat_value(0u64, self.k); one[0] = 1; self.to_mont(one.as_slice()) }
+    /// a * b mod n（通常の表現）
+    pub fn modmul(&self, a: &[]u64, b: &[]u64) -> Vec[u64] { self.mul(self.mul(a, b).as_slice(), self.rr.as_slice()) }
+
+    /// base^e mod n（通常の表現。e はビッグエンディアンのバイト列）
+    pub fn pow(&self, base: &[]u64, e: &[]u8) -> Vec[u64] {
+        let b = self.to_mont(base)
+        let mut r = self.one()
+        for byte in e.iter() {
+            let mut bit = 8
+            while bit > 0 {
+                bit -= 1
+                r = self.mul(r.as_slice(), r.as_slice())
+                if (*byte >> (bit as u8)) & 1u8 == 1u8 { r = self.mul(r.as_slice(), b.as_slice()) }
+            }
+        }
+        self.from_mont(r.as_slice())
+    }
+}

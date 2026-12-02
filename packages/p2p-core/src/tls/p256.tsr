@@ -1,0 +1,150 @@
+//! P-256（secp256r1）の ECDSA の検証（FIPS 186-4、SEC 1）。ヤコビ座標とモンゴメリ乗算。秘密の値は扱わない
+
+use p2p_core.tls.bignum
+use p2p_core.tls.bignum.Mont
+
+const P: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+const N: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+const B: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+const GX: &str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+const GY: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+
+fn hexv(s: &str) -> Vec[u64] { bignum.from_be(p2p_core.crypto.unhex(s).unwrap().as_slice(), 4).unwrap() }
+
+struct Field { m: Mont }
+
+impl Field {
+    fn add(&self, a: &[]u64, b: &[]u64) -> Vec[u64] {
+        let mut r = Vec.from_slice(a)
+        let c = bignum.add_in(r.as_mut_slice(), b)
+        if c || bignum.ge(r.as_slice(), self.m.n.as_slice()) { let _ = bignum.sub_in(r.as_mut_slice(), self.m.n.as_slice()) }
+        r
+    }
+    fn sub(&self, a: &[]u64, b: &[]u64) -> Vec[u64] {
+        let mut r = Vec.from_slice(a)
+        if bignum.sub_in(r.as_mut_slice(), b) { let _ = bignum.add_in(r.as_mut_slice(), self.m.n.as_slice()) }
+        r
+    }
+    fn mul(&self, a: &[]u64, b: &[]u64) -> Vec[u64] { self.m.mul(a, b) }
+}
+
+/// ヤコビ座標の点（モンゴメリ表現。Z = 0 は無限遠点）
+@derive(Clone)
+struct Pt { x: Vec[u64], y: Vec[u64], z: Vec[u64] }
+
+fn double(f: &Field, p: &Pt) -> Pt {
+    if bignum.is_zero(p.z.as_slice()) || bignum.is_zero(p.y.as_slice()) { return Pt { x: p.x.clone(), y: p.y.clone(), z: Vec.repeat_value(0u64, 4) } }
+    let delta = f.mul(p.z.as_slice(), p.z.as_slice())
+    let gamma = f.mul(p.y.as_slice(), p.y.as_slice())
+    let beta = f.mul(p.x.as_slice(), gamma.as_slice())
+    let t = f.mul(f.sub(p.x.as_slice(), delta.as_slice()).as_slice(), f.add(p.x.as_slice(), delta.as_slice()).as_slice())
+    let alpha = f.add(f.add(t.as_slice(), t.as_slice()).as_slice(), t.as_slice())
+    let beta4 = f.add(f.add(beta.as_slice(), beta.as_slice()).as_slice(), f.add(beta.as_slice(), beta.as_slice()).as_slice())
+    let beta8 = f.add(beta4.as_slice(), beta4.as_slice())
+    let x3 = f.sub(f.mul(alpha.as_slice(), alpha.as_slice()).as_slice(), beta8.as_slice())
+    let yz = f.add(p.y.as_slice(), p.z.as_slice())
+    let z3 = f.sub(f.sub(f.mul(yz.as_slice(), yz.as_slice()).as_slice(), gamma.as_slice()).as_slice(), delta.as_slice())
+    let g2 = f.mul(gamma.as_slice(), gamma.as_slice())
+    let g4 = f.add(g2.as_slice(), g2.as_slice())
+    let g8 = f.add(f.add(g4.as_slice(), g4.as_slice()).as_slice(), f.add(g4.as_slice(), g4.as_slice()).as_slice())
+    let y3 = f.sub(f.mul(alpha.as_slice(), f.sub(beta4.as_slice(), x3.as_slice()).as_slice()).as_slice(), g8.as_slice())
+    Pt { x: x3, y: y3, z: z3 }
+}
+
+fn add(f: &Field, p: &Pt, q: &Pt) -> Pt {
+    if bignum.is_zero(p.z.as_slice()) { return q.clone() }
+    if bignum.is_zero(q.z.as_slice()) { return p.clone() }
+    let z1z1 = f.mul(p.z.as_slice(), p.z.as_slice())
+    let z2z2 = f.mul(q.z.as_slice(), q.z.as_slice())
+    let u1 = f.mul(p.x.as_slice(), z2z2.as_slice())
+    let u2 = f.mul(q.x.as_slice(), z1z1.as_slice())
+    let s1 = f.mul(f.mul(p.y.as_slice(), q.z.as_slice()).as_slice(), z2z2.as_slice())
+    let s2 = f.mul(f.mul(q.y.as_slice(), p.z.as_slice()).as_slice(), z1z1.as_slice())
+    if u1 == u2 { if s1 == s2 { return double(f, p) }; return Pt { x: p.x.clone(), y: p.y.clone(), z: Vec.repeat_value(0u64, 4) } }
+    let h = f.sub(u2.as_slice(), u1.as_slice())
+    let h2 = f.add(h.as_slice(), h.as_slice())
+    let i = f.mul(h2.as_slice(), h2.as_slice())
+    let j = f.mul(h.as_slice(), i.as_slice())
+    let ds = f.sub(s2.as_slice(), s1.as_slice())
+    let r = f.add(ds.as_slice(), ds.as_slice())
+    let v = f.mul(u1.as_slice(), i.as_slice())
+    let x3 = f.sub(f.sub(f.mul(r.as_slice(), r.as_slice()).as_slice(), j.as_slice()).as_slice(), f.add(v.as_slice(), v.as_slice()).as_slice())
+    let sj = f.mul(s1.as_slice(), j.as_slice())
+    let y3 = f.sub(f.mul(r.as_slice(), f.sub(v.as_slice(), x3.as_slice()).as_slice()).as_slice(), f.add(sj.as_slice(), sj.as_slice()).as_slice())
+    let zz = f.add(p.z.as_slice(), q.z.as_slice())
+    let z3 = f.mul(f.sub(f.sub(f.mul(zz.as_slice(), zz.as_slice()).as_slice(), z1z1.as_slice()).as_slice(), z2z2.as_slice()).as_slice(), h.as_slice())
+    Pt { x: x3, y: y3, z: z3 }
+}
+
+fn scalar_mul(f: &Field, p: &Pt, k: &[]u64) -> Pt {
+    let mut r = Pt { x: f.m.one(), y: f.m.one(), z: Vec.repeat_value(0u64, 4) }
+    let mut i = 256
+    while i > 0 {
+        i -= 1
+        r = double(f, &r)
+        if (k[i / 64] >> ((i % 64) as u64)) & 1u64 == 1u64 { r = add(f, &r, p) }
+    }
+    r
+}
+
+/// 公開鍵（非圧縮 65 バイト：04 ‖ x ‖ y）、署名の r・s（32 バイトまでのビッグエンディアン）、ハッシュ（左から 256 ビットを使う）
+pub fn verify(pubkey: &[]u8, hash: &[]u8, r: &[]u8, s: &[]u8) -> bool {
+    if pubkey.len() != 65 || pubkey[0] != 4u8 || hash.is_empty() { return false }
+    let pv = hexv(P)
+    let nv = hexv(N)
+    let f = Field { m: Mont.new(pv.clone()) }
+    let fnn = Mont.new(nv.clone())
+    let rv = match bignum.from_be(r, 4) { Some(x) => x, None => return false }
+    let sv = match bignum.from_be(s, 4) { Some(x) => x, None => return false }
+    if bignum.is_zero(rv.as_slice()) || bignum.is_zero(sv.as_slice()) || bignum.ge(rv.as_slice(), nv.as_slice()) || bignum.ge(sv.as_slice(), nv.as_slice()) { return false }
+    let qx = bignum.from_be(&pubkey[1..33], 4).unwrap()
+    let qy = bignum.from_be(&pubkey[33..65], 4).unwrap()
+    if bignum.ge(qx.as_slice(), pv.as_slice()) || bignum.ge(qy.as_slice(), pv.as_slice()) { return false }
+    // 曲線の上の点か：y^2 = x^3 - 3x + b
+    let xm = f.m.to_mont(qx.as_slice())
+    let ym = f.m.to_mont(qy.as_slice())
+    let bm = f.m.to_mont(hexv(B).as_slice())
+    let x3 = f.mul(f.mul(xm.as_slice(), xm.as_slice()).as_slice(), xm.as_slice())
+    let tx = f.add(f.add(xm.as_slice(), xm.as_slice()).as_slice(), xm.as_slice())
+    let rhs = f.add(f.sub(x3.as_slice(), tx.as_slice()).as_slice(), bm.as_slice())
+    if f.mul(ym.as_slice(), ym.as_slice()) != rhs { return false }
+    // e = ハッシュの左 256 ビット mod n
+    let hb = if hash.len() > 32 { &hash[0..32] } else { hash }
+    let mut e = bignum.from_be(hb, 4).unwrap()
+    if bignum.ge(e.as_slice(), nv.as_slice()) { let _ = bignum.sub_in(e.as_mut_slice(), nv.as_slice()) }
+    let mut n2 = nv.clone()
+    let mut two = Vec.repeat_value(0u64, 4)
+    two[0] = 2
+    let _ = bignum.sub_in(n2.as_mut_slice(), two.as_slice())
+    let w = fnn.pow(sv.as_slice(), bignum.to_be(n2.as_slice(), 32).as_slice())
+    let u1 = fnn.modmul(e.as_slice(), w.as_slice())
+    let u2 = fnn.modmul(rv.as_slice(), w.as_slice())
+    let g = Pt { x: f.m.to_mont(hexv(GX).as_slice()), y: f.m.to_mont(hexv(GY).as_slice()), z: f.m.one() }
+    let q = Pt { x: xm, y: ym, z: f.m.one() }
+    let rp = add(&f, &scalar_mul(&f, &g, u1.as_slice()), &scalar_mul(&f, &q, u2.as_slice()))
+    if bignum.is_zero(rp.z.as_slice()) { return false }
+    // x = X / Z^2（Z^-1 はフェルマーの小定理で）
+    let mut p2 = pv.clone()
+    let _ = bignum.sub_in(p2.as_mut_slice(), two.as_slice())
+    let z = f.m.from_mont(rp.z.as_slice())
+    let zi = f.m.pow(z.as_slice(), bignum.to_be(p2.as_slice(), 32).as_slice())
+    let zi2 = f.m.modmul(zi.as_slice(), zi.as_slice())
+    let mut x = f.m.modmul(f.m.from_mont(rp.x.as_slice()).as_slice(), zi2.as_slice())
+    if bignum.ge(x.as_slice(), nv.as_slice()) { let _ = bignum.sub_in(x.as_mut_slice(), nv.as_slice()) }
+    x == rv
+}
+
+@test
+fn ecdsa_p256_vector() {
+    let uh = |s: &str| -> Vec[u8] { p2p_core.crypto.unhex(s).unwrap() }
+    let pk = uh("0437472cce6eff565a36b162416bdb3cc81d6abf5029450627678b96c407220557d62a0f8d4ccba2c90e3720e7e708638090c174d3699dfa6e5d39b76db08e721b")
+    let r = uh("5b9213f3e920f581fd70207a74c29df0a4e048585f2316e3a39b302a26242ce4")
+    let s = uh("a761de7f97683fe8ac21c0cb0cae0b06bd8494e68b6107170f45e8edd6111e65")
+    let h = p2p_core.crypto.sha256(b"tsumugi tls test")
+    assert(verify(pk.as_slice(), &h, r.as_slice(), s.as_slice()))
+    let h2 = p2p_core.crypto.sha256(b"tsumugi tls tesT")
+    assert(!verify(pk.as_slice(), &h2, r.as_slice(), s.as_slice()))
+    let mut bad = pk.clone()
+    bad[40] ^= 1u8
+    assert(!verify(bad.as_slice(), &h, r.as_slice(), s.as_slice()))
+}

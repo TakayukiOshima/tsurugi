@@ -5,7 +5,7 @@
 //! | app・storage | 専用領域（全アプリに既定で付与） |
 //! | files | user_files |
 //! | notify | notify |
-//! | net | net（UDP・TCP・名前の解決、IPv4・IPv6。宛先は `host` に書いたもの（名前・IPv4・IPv6）だけ） |
+//! | net | net（UDP・TCP・TLS 1.3・名前の解決、IPv4・IPv6。宛先は `host` に書いたもの（名前・IPv4・IPv6）だけ） |
 //!
 //! 操作 API の呼出し：アプリ実行環境（M10）は環境変数 TSUMUGI_OP（操作名）と TSUMUGI_ARGS（引数の CBOR の 16 進）を付けて
 //! アプリを起動する。アプリの main は `tsumugi_sdk.app.requested()` を見て、生成された `tsumugi_ops.dispatch` を呼ぶ。

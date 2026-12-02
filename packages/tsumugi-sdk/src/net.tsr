@@ -1,9 +1,11 @@
 //! 外部通信（net 権限）：UDP と TCP。宛先は「名前:ポート」「IPv4:ポート」「[IPv6]:ポート」（"example.com:443"、"192.0.2.1:9999"、"[2001:db8::1]:53"）。
-//! 名前は DNS で IPv4 のアドレスを引く（Kura では親が、許された名前だけを引く）。
+//! 名前は DNS で引く（Kura では親が、許された名前だけを引く）。TLS 1.3（証明書の連鎖と名前を確かめる。信頼する CA は
+//! 環境変数 TSUMUGI_TLS_CA の PEM、なければ OS の CA の束）も使える。
 //! 送れるのは、マニフェストの `@permission(net, host = "…")` に書いた宛先だけ（Kura では親が検査し、Linux では
 //! 外部通信の権限がないアプリをネットワーク名前空間で切り離す）
 
 use p2p_core.platform.{UdpSocket, Addr, TcpStream}
+use p2p_core.tls.client.TlsStream
 
 /// to に data を送り、そこからの返事を timeout_ms まで待つ
 pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
@@ -46,4 +48,14 @@ pub fn tcp_request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
     if !s.write_all(data) { return None }
     s.shutdown_write()
     s.read_to_end(timeout_ms)
+}
+
+/// TLS 1.3 で接続する（証明書を確かめる）。読み書きは TlsStream の write_all・read・read_to_end・close
+pub fn tls_connect(to: &str, timeout_ms: u64) -> Result[TlsStream, String] { TlsStream.connect_to(to, timeout_ms) }
+
+/// TLS 1.3 で接続して data を送り、相手が閉じるまで（close_notify か TCP の終わり）の返事を受け取る
+pub fn tls_request(to: &str, data: &[]u8, timeout_ms: u64) -> Result[Vec[u8], String] {
+    let mut s = tls_connect(to, timeout_ms)?
+    if !s.write_all(data) { return Err(String.from("write-failed")) }
+    match s.read_to_end(timeout_ms) { Some(v) => { s.close(); Ok(v) }, None => Err(String.from("read-failed")) }
 }

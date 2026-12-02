@@ -31,7 +31,8 @@ PROFILES = {
     "tsumugi": (BASE + [("tsumugi.elf", "apps/tsumugi")],
                 [("policy.toml", "profiles/tsumugi/policy.toml"), ("tsumugi.args", "profiles/tsumugi/tsumugi.args"),
                  ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
-                 ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")], 1024,
+                 ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")]
+                + ([("rootfs/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt")] if os.path.exists("/etc/ssl/certs/ca-certificates.crt") else []), 1024,
                 ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
     # IPv6 の試験（tests/net6/run.py が 2 台を仮想の Ethernet でつないで起動する）
     "net6": (BASE + [("rtnet6.elf", "apps/rtnet6")], [("policy.toml", "profiles/net6/policy.toml"), ("rtnet6.env", "profiles/net6/rtnet6.env")], 512, []),

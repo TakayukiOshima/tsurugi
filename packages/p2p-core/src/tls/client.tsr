@@ -1,0 +1,418 @@
+//! TLS 1.3 のクライアント（RFC 8446）。鍵の共有は X25519、暗号は TLS_CHACHA20_POLY1305_SHA256 と TLS_AES_128_GCM_SHA256、
+//! 相手の署名は ed25519・ecdsa_secp256r1_sha256・rsa_pss_rsae_sha256/384/512。証明書の連鎖と名前を必ず確かめる。
+//! 再開（PSK）・0-RTT・クライアント証明書・HelloRetryRequest は扱わない（使われたら接続をやめる）
+
+use p2p_core.crypto
+use p2p_core.platform.{Addr, TcpStream, TcpRead}
+use p2p_core.tls.x509
+use p2p_core.tls.x509.{Cert, Roots, PubKey}
+use p2p_core.tls.rsa
+use p2p_core.tls.rsa.Hash
+
+const CHACHA: u16 = 4867
+const AES128: u16 = 4865
+const MAX_PLAIN: usize = 16384
+
+// ---------------- 鍵の導出（SHA-256） ----------------
+
+fn extract(salt: &[]u8, ikm: &[]u8) -> Vec[u8] {
+    let zero = [0u8; 32]
+    Vec.from_slice(&crypto.hmac_sha256(if salt.is_empty() { &zero } else { salt }, ikm))
+}
+
+fn expand(prk: &[]u8, info: &[]u8, len: usize) -> Vec[u8] {
+    let mut out = Vec.new()
+    let mut t = Vec[u8].new()
+    let mut c = 1u8
+    while out.len() < len {
+        let mut m = t.clone()
+        m.extend_from_slice(info)
+        m.push(c)
+        t = Vec.from_slice(&crypto.hmac_sha256(prk, m.as_slice()))
+        out.extend_from_slice(t.as_slice())
+        c += 1
+    }
+    out.truncate(len)
+    out
+}
+
+fn expand_label(secret: &[]u8, label: &str, ctx: &[]u8, len: usize) -> Vec[u8] {
+    let full = format("tls13 {}", label)
+    let mut info = Vec.from_slice(&[(len >> 8) as u8, len as u8, full.len() as u8])
+    info.extend_from_slice(full.as_bytes())
+    info.push(ctx.len() as u8)
+    info.extend_from_slice(ctx)
+    expand(secret, info.as_slice(), len)
+}
+
+fn hash(b: &[]u8) -> Vec[u8] { Vec.from_slice(&crypto.sha256(b)) }
+
+// ---------------- 暗号化された記録 ----------------
+
+struct Keys { suite: u16, secret: Vec[u8], key: Vec[u8], iv: Vec[u8], seq: u64 }
+
+impl Keys {
+    fn new(suite: u16, secret: Vec[u8]) -> Keys {
+        let kl = if suite == AES128 { 16 } else { 32 }
+        let key = expand_label(secret.as_slice(), "key", &[], kl)
+        let iv = expand_label(secret.as_slice(), "iv", &[], 12)
+        Keys { suite: suite, secret: secret, key: key, iv: iv, seq: 0 }
+    }
+    fn nonce(&self) -> [12]u8 {
+        let mut n = [0u8; 12]
+        let mut i = 0usize
+        while i < 12 { n[i] = self.iv[i]; i += 1 }
+        i = 0
+        while i < 8 { n[4 + i] ^= (self.seq >> (56 - i * 8) as u64) as u8; i += 1 }
+        n
+    }
+    fn seal(&mut self, ctype: u8, data: &[]u8) -> Vec[u8] {
+        let mut inner = Vec.from_slice(data)
+        inner.push(ctype)
+        let len = inner.len() + 16
+        let hdr = [23u8, 3u8, 3u8, (len >> 8) as u8, len as u8]
+        let n = self.nonce()
+        let ct = if self.suite == AES128 { p2p_core.tls.aesgcm.seal(self.key.as_slice(), &n, &hdr, inner.as_slice()) } else { crypto.chachapoly_ietf_seal(self.key.as_slice(), &n, &hdr, inner.as_slice()) }
+        self.seq += 1
+        let mut out = Vec.from_slice(&hdr)
+        out.extend_from_slice(ct.as_slice())
+        out
+    }
+    /// 復号して (内側の種類, 中身)
+    fn open(&mut self, hdr: &[]u8, body: &[]u8) -> Option[(u8, Vec[u8])] {
+        let n = self.nonce()
+        let mut pt = if self.suite == AES128 { p2p_core.tls.aesgcm.open(self.key.as_slice(), &n, hdr, body)? } else { crypto.chachapoly_ietf_open(self.key.as_slice(), &n, hdr, body)? }
+        self.seq += 1
+        while !pt.is_empty() && pt[pt.len() - 1] == 0u8 { let _ = pt.pop() }
+        let t = pt.pop()?
+        Some((t, pt))
+    }
+    fn update(&mut self) {
+        let s = expand_label(self.secret.as_slice(), "traffic upd", &[], 32)
+        let k = Keys.new(self.suite, s)
+        self.secret = k.secret; self.key = k.key; self.iv = k.iv; self.seq = 0
+    }
+}
+
+// ---------------- 接続 ----------------
+
+/// TLS の接続
+pub struct TlsStream {
+    tcp: TcpStream
+    rx: Vec[u8]
+    plain: Vec[u8]
+    read_keys: Keys
+    write_keys: Keys
+    eof: bool
+    failed: bool
+}
+
+fn u16be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 8) | (b[i + 1] as usize) }
+fn u24be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 16) | ((b[i + 1] as usize) << 8) | (b[i + 2] as usize) }
+fn push16(v: &mut Vec[u8], x: usize) { v.push((x >> 8) as u8); v.push(x as u8) }
+fn push24(v: &mut Vec[u8], x: usize) { v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
+
+fn ext(v: &mut Vec[u8], ty: usize, body: &[]u8) { push16(v, ty); push16(v, body.len()); v.extend_from_slice(body) }
+
+fn handshake_msg(ty: u8, body: &[]u8) -> Vec[u8] { let mut m = Vec.from_slice(&[ty]); push24(&mut m, body.len()); m.extend_from_slice(body); m }
+
+/// 記録を 1 つ読む（ヘッダ 5 バイト, 中身）。deadline は UNIX ミリ秒
+fn read_record(tcp: &TcpStream, rx: &mut Vec[u8], deadline: u64) -> Result[(Vec[u8], Vec[u8]), String] {
+    loop {
+        if rx.len() >= 5 {
+            let len = u16be(rx.as_slice(), 3)
+            if len > MAX_PLAIN + 256 { return Err(String.from("record-too-large")) }
+            if rx.len() >= 5 + len {
+                let hdr = Vec.from_slice(&rx.as_slice()[0..5])
+                let body = Vec.from_slice(&rx.as_slice()[5..5 + len])
+                rx.drain_front(5 + len)
+                return Ok((hdr, body))
+            }
+        }
+        let now = std.time.unix_ms()
+        if now >= deadline { return Err(String.from("timeout")) }
+        match tcp.read((deadline - now) as i32) {
+            TcpRead.Data(d) => rx.extend_from_slice(d.as_slice()),
+            TcpRead.Eof => return Err(String.from("connection-closed")),
+            TcpRead.Timeout => return Err(String.from("timeout")),
+            TcpRead.Error => return Err(String.from("connection-error")),
+        }
+    }
+}
+
+fn alert_name(d: u8) -> String { format("alert-{}", d) }
+
+/// CertificateVerify の署名を確かめる
+fn verify_cv(key: &PubKey, scheme: usize, msg: &[]u8, sig: &[]u8) -> bool {
+    match key {
+        PubKey.Ed25519(k) => scheme == 2055 && match crypto.sig_from(sig) { Some(s) => crypto.verify(k, msg, &s), None => false },
+        PubKey.P256(q) => scheme == 1027 && match x509.ecdsa_rs(sig) { Some((r, s)) => p2p_core.tls.p256.verify(q.as_slice(), &crypto.sha256(msg), r.as_slice(), s.as_slice()), None => false },
+        PubKey.Rsa(n, e) => {
+            let h = if scheme == 2052 { Hash.Sha256 } else if scheme == 2053 { Hash.Sha384 } else if scheme == 2054 { Hash.Sha512 } else { return false }
+            rsa.verify_pss(n.as_slice(), e.as_slice(), h, msg, sig)
+        }
+        PubKey.Unsupported => false,
+    }
+}
+
+impl TlsStream {
+    /// "名前:ポート"（または IP アドレス）に TLS で接続する。証明書は Roots.system() で確かめる
+    pub fn connect_to(target: &str, timeout_ms: u64) -> Result[TlsStream, String] {
+        let addr = match Addr.resolve(target) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
+        let b = target.as_bytes()
+        let mut p = b.len()
+        while p > 0 && b[p - 1] != 58u8 { p -= 1 }
+        let mut host = String.from(if p > 0 { target.slice(0, p - 1) } else { target })
+        if host.starts_with("[") && host.ends_with("]") { host = String.from(host.slice(1, host.len() - 1)) }
+        TlsStream.connect(&addr, host.as_str(), &Roots.system(), timeout_ms)
+    }
+
+    /// addr に接続し、server_name（SNI と証明書の名前）で TLS 1.3 のハンドシェイクをする
+    pub fn connect(addr: &Addr, server_name: &str, roots: &Roots, timeout_ms: u64) -> Result[TlsStream, String] {
+        let deadline = std.time.unix_ms() + timeout_ms
+        let tcp = match TcpStream.connect(addr, timeout_ms as i32) { Some(t) => t, None => return Err(String.from("tcp-connect-failed")) }
+        // 名前が IP アドレスなら SNI は送らず、証明書の iPAddress と比べる
+        let ip: Option[Vec[u8]] = match Addr.parse(format("{}:0", server_name).as_str()) {
+            Some(Addr.V4(a)) => Some(Vec.from_slice(&a.ip)),
+            _ => match p2p_core.platform.parse_ipv6(server_name) { Some(a) => Some(Vec.from_slice(&a)), None => None },
+        }
+        // ---- ClientHello ----
+        let dh = crypto.DhKey.generate()
+        let mut body = Vec.from_slice(&[3u8, 3u8])
+        body.extend_from_slice(crypto.random_bytes(32).as_slice())
+        body.push(32u8)
+        body.extend_from_slice(crypto.random_bytes(32).as_slice())
+        body.extend_from_slice(&[0u8, 4u8, 19u8, 3u8, 19u8, 1u8, 1u8, 0u8])
+        let mut exts = Vec.new()
+        if ip.is_none() {
+            let mut sn = Vec.new()
+            push16(&mut sn, server_name.len() + 3)
+            sn.push(0u8)
+            push16(&mut sn, server_name.len())
+            sn.extend_from_slice(server_name.as_bytes())
+            ext(&mut exts, 0, sn.as_slice())
+        }
+        ext(&mut exts, 10, &[0u8, 2u8, 0u8, 29u8])
+        ext(&mut exts, 13, &[0u8, 16u8, 4u8, 3u8, 8u8, 4u8, 8u8, 5u8, 8u8, 6u8, 8u8, 7u8, 4u8, 1u8, 5u8, 1u8, 6u8, 1u8])
+        ext(&mut exts, 43, &[2u8, 3u8, 4u8])
+        let mut ks = Vec.from_slice(&[0u8, 36u8, 0u8, 29u8, 0u8, 32u8])
+        ks.extend_from_slice(&dh.public)
+        ext(&mut exts, 51, ks.as_slice())
+        push16(&mut body, exts.len())
+        body.extend_from_slice(exts.as_slice())
+        let ch = handshake_msg(1u8, body.as_slice())
+        let mut rec = Vec.from_slice(&[22u8, 3u8, 1u8])
+        push16(&mut rec, ch.len())
+        rec.extend_from_slice(ch.as_slice())
+        if !tcp.write_all(rec.as_slice()) { return Err(String.from("write-failed")) }
+        let mut transcript = ch.clone()
+        let mut rx = Vec.new()
+        // ---- ServerHello ----
+        let mut hs = Vec.new()
+        let sh = loop {
+            let (hdr, b) = read_record(&tcp, &mut rx, deadline)?
+            if hdr[0] == 21u8 { return Err(alert_name(if b.len() > 1 { b[1] } else { 0 })) }
+            if hdr[0] != 22u8 { return Err(String.from("unexpected-record")) }
+            hs.extend_from_slice(b.as_slice())
+            if hs.len() >= 4 && hs.len() >= 4 + u24be(hs.as_slice(), 1) { let n = 4 + u24be(hs.as_slice(), 1); let m = Vec.from_slice(&hs.as_slice()[0..n]); hs.drain_front(n); break m }
+        }
+        if sh[0] != 2u8 || sh.len() < 4 + 2 + 32 + 1 { return Err(String.from("expected-server-hello")) }
+        let shb = &sh.as_slice()[4..sh.len()]
+        let hrr = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+        if crypto.hex(&shb[2..34]).as_str() == hrr { return Err(String.from("hello-retry-request-unsupported")) }
+        let sid = shb[34] as usize
+        let mut i = 35 + sid
+        if i + 5 > shb.len() { return Err(String.from("bad-server-hello")) }
+        let suite = u16be(shb, i) as u16
+        if suite != CHACHA && suite != AES128 { return Err(String.from("bad-cipher-suite")) }
+        i += 3
+        let el = u16be(shb, i)
+        i += 2
+        let end = i + el
+        if end > shb.len() { return Err(String.from("bad-server-hello")) }
+        let mut version_ok = false
+        let mut server_pub: Option[[32]u8] = None
+        while i + 4 <= end {
+            let ty = u16be(shb, i)
+            let l = u16be(shb, i + 2)
+            let d = &shb[i + 4..i + 4 + l]
+            if ty == 43 && l == 2 && d[0] == 3u8 && d[1] == 4u8 { version_ok = true }
+            if ty == 51 && l == 36 && d[0] == 0u8 && d[1] == 29u8 { server_pub = crypto.key_from(&d[4..36]) }
+            i += 4 + l
+        }
+        if !version_ok { return Err(String.from("server-does-not-support-tls13")) }
+        let spub = match server_pub { Some(k) => k, None => return Err(String.from("no-key-share")) }
+        let shared = match dh.dh(&spub) { Some(s) => s, None => return Err(String.from("bad-key-share")) }
+        transcript.extend_from_slice(sh.as_slice())
+        // ---- 鍵の導出 ----
+        let empty = hash(&[])
+        let early = extract(&[], &[0u8; 32])
+        let derived = expand_label(early.as_slice(), "derived", empty.as_slice(), 32)
+        let hsec = extract(derived.as_slice(), &shared)
+        let th = hash(transcript.as_slice())
+        let c_hs = expand_label(hsec.as_slice(), "c hs traffic", th.as_slice(), 32)
+        let s_hs = expand_label(hsec.as_slice(), "s hs traffic", th.as_slice(), 32)
+        let derived2 = expand_label(hsec.as_slice(), "derived", empty.as_slice(), 32)
+        let master = extract(derived2.as_slice(), &[0u8; 32])
+        let mut sk = Keys.new(suite, s_hs.clone())
+        let mut ck = Keys.new(suite, c_hs.clone())
+        // ---- 暗号化されたハンドシェイク ----
+        let mut certs: Vec[Cert] = Vec.new()
+        let mut verified = false
+        loop {
+            // 揃っているメッセージを処理する
+            while hs.len() >= 4 && hs.len() >= 4 + u24be(hs.as_slice(), 1) {
+                let n = 4 + u24be(hs.as_slice(), 1)
+                let m = Vec.from_slice(&hs.as_slice()[0..n])
+                hs.drain_front(n)
+                let mb = &m.as_slice()[4..m.len()]
+                if m[0] == 8u8 { transcript.extend_from_slice(m.as_slice()); continue }
+                if m[0] == 13u8 { return Err(String.from("client-certificate-unsupported")) }
+                if m[0] == 11u8 {
+                    // Certificate：文脈（空）、証明書の並び
+                    if mb.len() < 4 { return Err(String.from("bad-certificate")) }
+                    let mut p = 1 + mb[0] as usize
+                    let total = u24be(mb, p)
+                    p += 3
+                    let lend = p + total
+                    if lend > mb.len() { return Err(String.from("bad-certificate")) }
+                    while p + 3 <= lend {
+                        let cl = u24be(mb, p)
+                        p += 3
+                        if p + cl + 2 > lend { return Err(String.from("bad-certificate")) }
+                        match x509.parse(&mb[p..p + cl]) { Some(c) => certs.push(c), None => return Err(String.from("unparsable-certificate")) }
+                        p += cl
+                        p += 2 + u16be(mb, p)
+                    }
+                    match x509.verify_chain(&certs, roots, server_name, ip.clone(), (std.time.unix_ms() / 1000) as i64) {
+                        Ok(()) => {}
+                        Err(e) => return Err(format("certificate:{}", e)),
+                    }
+                    transcript.extend_from_slice(m.as_slice())
+                    continue
+                }
+                if m[0] == 15u8 {
+                    // CertificateVerify：相手の鍵で、ここまでのやり取りへの署名を確かめる
+                    if certs.is_empty() || mb.len() < 4 { return Err(String.from("bad-certificate-verify")) }
+                    let scheme = u16be(mb, 0)
+                    let sl = u16be(mb, 2)
+                    if 4 + sl > mb.len() { return Err(String.from("bad-certificate-verify")) }
+                    let mut signed = Vec.repeat_value(32u8, 64)
+                    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify")
+                    signed.push(0u8)
+                    signed.extend_from_slice(hash(transcript.as_slice()).as_slice())
+                    if !verify_cv(&certs[0].key, scheme, signed.as_slice(), &mb[4..4 + sl]) { return Err(String.from("bad-certificate-verify-signature")) }
+                    verified = true
+                    transcript.extend_from_slice(m.as_slice())
+                    continue
+                }
+                if m[0] == 20u8 {
+                    if !verified { return Err(String.from("server-not-authenticated")) }
+                    let fk = expand_label(s_hs.as_slice(), "finished", &[], 32)
+                    let want = crypto.hmac_sha256(fk.as_slice(), hash(transcript.as_slice()).as_slice())
+                    if !crypto.ct_eq(&want, mb) { return Err(String.from("bad-server-finished")) }
+                    transcript.extend_from_slice(m.as_slice())
+                    // 自分の Finished と、アプリケーションの鍵
+                    let th2 = hash(transcript.as_slice())
+                    let c_ap = expand_label(master.as_slice(), "c ap traffic", th2.as_slice(), 32)
+                    let s_ap = expand_label(master.as_slice(), "s ap traffic", th2.as_slice(), 32)
+                    let cfk = expand_label(c_hs.as_slice(), "finished", &[], 32)
+                    let cf = handshake_msg(20u8, &crypto.hmac_sha256(cfk.as_slice(), th2.as_slice()))
+                    let mut out = Vec.from_slice(&[20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
+                    out.extend_from_slice(ck.seal(22u8, cf.as_slice()).as_slice())
+                    if !tcp.write_all(out.as_slice()) { return Err(String.from("write-failed")) }
+                    return Ok(TlsStream { tcp: tcp, rx: rx, plain: Vec.new(), read_keys: Keys.new(suite, s_ap), write_keys: Keys.new(suite, c_ap), eof: false, failed: false })
+                }
+                return Err(format("unexpected-handshake-{}", m[0]))
+            }
+            let (hdr, b) = read_record(&tcp, &mut rx, deadline)?
+            if hdr[0] == 20u8 { continue }
+            if hdr[0] == 21u8 { return Err(alert_name(if b.len() > 1 { b[1] } else { 0 })) }
+            if hdr[0] != 23u8 { return Err(String.from("unexpected-record")) }
+            let (t, pt) = match sk.open(hdr.as_slice(), b.as_slice()) { Some(x) => x, None => return Err(String.from("decrypt-failed")) }
+            if t == 21u8 { return Err(alert_name(if pt.len() > 1 { pt[1] } else { 0 })) }
+            if t != 22u8 { return Err(String.from("unexpected-record")) }
+            hs.extend_from_slice(pt.as_slice())
+        }
+    }
+
+    /// すべて送る
+    pub fn write_all(&mut self, data: &[]u8) -> bool {
+        if self.failed { return false }
+        let mut off = 0usize
+        while off < data.len() {
+            let n = if data.len() - off > MAX_PLAIN { MAX_PLAIN } else { data.len() - off }
+            let r = self.write_keys.seal(23u8, &data[off..off + n])
+            if !self.tcp.write_all(r.as_slice()) { self.failed = true; return false }
+            off += n
+        }
+        true
+    }
+
+    /// 届いたものを読む（timeout_ms まで待つ）。相手が close_notify を送れば Eof
+    pub fn read(&mut self, timeout_ms: u64) -> TcpRead {
+        if !self.plain.is_empty() { let v = std.mem.replace(&mut self.plain, Vec.new()); return TcpRead.Data(v) }
+        if self.eof { return TcpRead.Eof }
+        if self.failed { return TcpRead.Error }
+        let deadline = std.time.unix_ms() + timeout_ms
+        loop {
+            let (hdr, b) = match read_record(&self.tcp, &mut self.rx, deadline) {
+                Ok(x) => x,
+                Err(e) => { if e.as_str() == "timeout" { return TcpRead.Timeout }; self.failed = true; return TcpRead.Error }
+            }
+            if hdr[0] == 20u8 { continue }
+            if hdr[0] != 23u8 { self.failed = true; return TcpRead.Error }
+            let (t, pt) = match self.read_keys.open(hdr.as_slice(), b.as_slice()) { Some(x) => x, None => { self.failed = true; return TcpRead.Error } }
+            if t == 23u8 { if pt.is_empty() { continue }; return TcpRead.Data(pt) }
+            if t == 21u8 {
+                if pt.len() >= 2 && pt[1] == 0u8 { self.eof = true; return TcpRead.Eof }
+                self.failed = true
+                return TcpRead.Error
+            }
+            if t == 22u8 {
+                // ハンドシェイクの後のメッセージ：NewSessionTicket は使わない、KeyUpdate は鍵を進める
+                let mut p = 0usize
+                while p + 4 <= pt.len() {
+                    let l = u24be(pt.as_slice(), p + 1)
+                    if pt[p] == 24u8 && l == 1 {
+                        self.read_keys.update()
+                        if pt[p + 4] == 1u8 {
+                            let ku = handshake_msg(24u8, &[0u8])
+                            let r = self.write_keys.seal(22u8, ku.as_slice())
+                            let _ = self.tcp.write_all(r.as_slice())
+                            self.write_keys.update()
+                        }
+                    }
+                    p += 4 + l
+                }
+                continue
+            }
+            self.failed = true
+            return TcpRead.Error
+        }
+    }
+
+    /// 相手が閉じるまで読む（全体で timeout_ms まで）。close_notify なしで TCP が閉じても、それまでのものを返す
+    pub fn read_to_end(&mut self, timeout_ms: u64) -> Option[Vec[u8]] {
+        let end = std.time.unix_ms() + timeout_ms
+        let mut all = Vec.new()
+        loop {
+            let now = std.time.unix_ms()
+            if now >= end { return None }
+            match self.read(end - now) {
+                TcpRead.Data(d) => all.extend_from_slice(d.as_slice()),
+                TcpRead.Eof => return Some(all),
+                TcpRead.Error => return if self.eof || !all.is_empty() { Some(all) } else { None },
+                TcpRead.Timeout => return None,
+            }
+        }
+    }
+
+    /// 送る側を閉じる（close_notify）
+    pub fn close(&mut self) {
+        if self.failed { return }
+        let r = self.write_keys.seal(21u8, &[1u8, 0u8])
+        let _ = self.tcp.write_all(r.as_slice())
+        self.tcp.shutdown_write()
+    }
+}
