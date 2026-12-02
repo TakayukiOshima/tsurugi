@@ -64,6 +64,13 @@ pub struct Runtime {
     pub use_netns: bool
 }
 
+/// net 権限の宛先（host の値のカンマ区切り。書かれていなければ *）
+pub fn net_hosts(m: &perm.Manifest) -> String {
+    let mut hosts = Vec.new()
+    for p in m.permissions.iter() { if p.kind.as_str() == "net" { for kv in p.params.iter() { if kv.0.as_str() == "host" { hosts.push(kv.1.clone()) } } } }
+    if hosts.is_empty() { String.from("*") } else { tsumugi.common.err.join(&hosts, ",") }
+}
+
 impl Runtime {
     pub fn new() -> Runtime {
         // ネットワーク名前空間が使えるか（使えない環境では時間と環境の制限だけになる）
@@ -108,6 +115,9 @@ impl Runtime {
         let base = if use_ns { std.process.Command.new("unshare").args(&["-rn", "--", a.exe.as_str()]) } else { std.process.Command.new(a.exe.as_str()) }
         let mut c = base.current_dir(a.data_dir.as_str()).env("TSUMUGI_OP", op).env("TSUMUGI_ARGS", argx.as_str()).env("TSUMUGI_DATA", a.data_dir.as_str()).timeout_ms(OP_TIMEOUT_MS)
         if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c = c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
+        // 外部通信の権限：宛先（host）を Kura に渡す。Kura は子プロセスのソケットの操作を代わりに行い、この宛先だけに送らせる
+        // （Linux では使わない。権限のないアプリはネットワーク名前空間で切り離す）
+        if a.manifest.has_perm("net") { c = c.env("KURA_NET", net_hosts(&a.manifest).as_str()) }
         let out = match c.output() { Ok(o) => o, Err(_) => return Err(io("cannot-start-app")) }
         let text = String.from_utf8_lossy(out.stdout.as_slice())
         let mut result: Option[Result[Value, Error]] = None

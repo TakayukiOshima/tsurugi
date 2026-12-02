@@ -29,6 +29,17 @@ const MAGIC_IN: u64 = 0x314E_4957_5053_524B
 const MAGIC_OUT: u64 = 0x3154_554F_5053_524B
 const BADGE_EXIT: u64 = 1
 const BADGE_FAULT: u64 = 2
+/// 共有領域の末尾：外部通信の受け渡し（子が親にソケットの操作を頼むときのデータ）
+pub const MAILBOX: u64 = 131072
+/// 子から親への要求（ラベル）
+const L_EXIT: u64 = 1
+pub const L_SOCKET: u64 = 10
+pub const L_BIND: u64 = 11
+pub const L_GETSOCKNAME: u64 = 12
+pub const L_SENDTO: u64 = 13
+pub const L_RECVFROM: u64 = 14
+pub const L_CLOSE: u64 = 15
+pub const L_POLL: u64 = 16
 /// 子の識別番号（ServerInfo.id）
 static mut SEQ: u64 = 1000
 
@@ -150,7 +161,8 @@ impl Builder {
 }
 
 /// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
-pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64) -> Option[Outcome] {
+/// net：外部通信を許すか。許すなら、宛先の IPv4（ポートは 0 なら任意）の一覧（空ならどこへでも）
+pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[Vec[([4]u8, u16)]]) -> Option[Outcome] {
     if !available() { return None }
     let img = fs.read(path)?
     let el = elf.parse(img.as_slice())?
@@ -165,6 +177,7 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     let ipcbuf = b.make(kura_abi.OBJ_FRAME, 12)
     let infof = b.make(kura_abi.OBJ_FRAME, 12)
     let ep = b.make(kura_abi.OBJ_ENDPOINT, 0)
+    let reply = b.make(kura_abi.OBJ_REPLY, 0)
     if !b.ok { cleanup(); return None }
     // ---- ELF（W^X を守る） ----
     let mut i = 0u64
@@ -214,7 +227,7 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     for e in env.iter() {
         match e.find("=") { Some(p) => { let v = e.slice(p + 1, e.len()); if v.starts_with("/") && fs.is_dir(v) && v != "/" && !share.contains(&fs.resolve(v)) { share.push(fs.resolve(v)) } }, None => {} }
     }
-    let mut w = Writer.new(PARENT_REGION_VA, region_len)
+    let mut w = Writer.new(PARENT_REGION_VA, region_len - MAILBOX)
     w.u64(MAGIC_IN)
     w.strings(args)
     w.strings(env)
@@ -251,11 +264,18 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     let start = sys.time_ns()
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
     let mut result = Outcome { status: 124, out: Vec.new(), err: Vec.new(), timed_out: true }
+    let mut proxy = NetProxy { allow: net, fds: Vec.new() }
     loop {
         let now = sys.time_ns()
         if now >= start + limit { break }
-        let r = sys.recv_timeout(ep, 0, start + limit - now)
+        let r = sys.recv_timeout(ep, reply, start + limit - now)
         if r.err() != kura_abi.OK { continue }
+        if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_POLL {
+            // 子のソケットの操作を、自分のネットワークで代わりに行う
+            let out = proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], PARENT_REGION_VA + region_len - MAILBOX)
+            let _ = sys.reply(reply, 0, 4, out)
+            continue
+        }
         if r.badge() == BADGE_FAULT {
             let _ = inv.tcb_suspend(tcb)
             io.puts("kura_rt: child process faulted (label ")
@@ -275,8 +295,112 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
         }
     }
     let _ = inv.tcb_suspend(tcb)
+    for fd in proxy.fds.iter() { let _ = kura_rt.sock.p_close(*fd) }
     cleanup()
     Some(result)
+}
+
+// ---------------- 子の外部通信（親が代わりに行う） ----------------
+
+fn ip_u32(ip: [4]u8) -> u64 { ((ip[0] as u64) << 24) | ((ip[1] as u64) << 16) | ((ip[2] as u64) << 8) | (ip[3] as u64) }
+fn u32_ip(v: u64) -> [4]u8 { [(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8] }
+
+fn sockaddr(ip: [4]u8, port: u16) -> [16]u8 {
+    let mut a = [0u8; 16]
+    a[0] = 2u8
+    a[2] = (port >> 8) as u8
+    a[3] = port as u8
+    a[4] = ip[0]; a[5] = ip[1]; a[6] = ip[2]; a[7] = ip[3]
+    a
+}
+
+/// 子のソケット（親の fd）と、許された宛先
+struct NetProxy { allow: Option[Vec[([4]u8, u16)]], fds: Vec[i32] }
+
+impl NetProxy {
+    fn owns(&self, fd: i32) -> bool { self.fds.contains(&fd) }
+
+    /// 宛先を許すか。自分（親）のソケットへは送らせない（ループバックは子自身のソケットだけ）
+    fn may_send(&self, ip: [4]u8, port: u16) -> bool {
+        let allow = match &self.allow { Some(a) => a, None => return false }
+        if ip[0] == 127u8 || ip == kura_rt.netif.local_ip() {
+            for fd in self.fds.iter() {
+                let mut a = [0u8; 16]
+                let mut n = 16u32
+                if kura_rt.sock.p_getsockname(*fd, &mut a as *mut u8, &mut n as *mut u32) == 0 && (((a[2] as u16) << 8) | (a[3] as u16)) == port { return true }
+            }
+            return false
+        }
+        if allow.is_empty() { return true }
+        for x in allow.iter() { if x.0 == ip && (x.1 == 0u16 || x.1 == port) { return true } }
+        false
+    }
+
+    fn handle(&mut self, label: u64, mr: [4]u64, mbox: u64) -> [4]u64 {
+        let fail = [(-1i64) as u64, 0, 0, 0]
+        if self.allow.is_none() { return fail }
+        if label == L_SOCKET {
+            if self.fds.len() >= 16 { return fail }
+            let fd = kura_rt.sock.p_socket()
+            if fd < 0 { return fail }
+            self.fds.push(fd)
+            return [fd as i64 as u64, 0, 0, 0]
+        }
+        if label == L_POLL {
+            // mbox：fd（i32）の並び（mr[0] 個）。待つ時間は mr[1] ミリ秒（最大 1 秒）。結果は fd ごとに 1 バイト
+            let n = if mr[0] > 16 { 16 } else { mr[0] }
+            let mut pfd = [0u8; 128]
+            let mut i = 0u64
+            while i < n {
+                // SAFETY: mbox は共有領域の受け渡し用の部分
+                let fd = unsafe { *((mbox + i * 4) as *const i32) }
+                let f = if self.owns(fd) { fd } else { -1 }
+                let u = f as u32
+                pfd[(i * 8) as usize] = u as u8; pfd[(i * 8 + 1) as usize] = (u >> 8) as u8; pfd[(i * 8 + 2) as usize] = (u >> 16) as u8; pfd[(i * 8 + 3) as usize] = (u >> 24) as u8
+                pfd[(i * 8 + 4) as usize] = 1u8
+                i += 1
+            }
+            let t = if mr[1] > 1000 { 1000 } else { mr[1] }
+            let ready = kura_rt.sock.p_poll(&mut pfd as *mut u8, n, t as i32)
+            i = 0
+            // SAFETY: 同上
+            while i < n { unsafe { *((mbox + 64 + i) as *mut u8) = pfd[(i * 8 + 6) as usize] }; i += 1 }
+            return [ready as i64 as u64, 0, 0, 0]
+        }
+        let fd = mr[0] as i64 as i32
+        if !self.owns(fd) { return fail }
+        if label == L_BIND {
+            let a = sockaddr([0u8; 4], mr[1] as u16)
+            return [kura_rt.sock.p_bind(fd, &a as *const u8) as i64 as u64, 0, 0, 0]
+        }
+        if label == L_GETSOCKNAME {
+            let mut a = [0u8; 16]
+            let mut n = 16u32
+            let r = kura_rt.sock.p_getsockname(fd, &mut a as *mut u8, &mut n as *mut u32)
+            return [r as i64 as u64, ip_u32([a[4], a[5], a[6], a[7]]), (((a[2] as u16) << 8) | (a[3] as u16)) as u64, 0]
+        }
+        if label == L_SENDTO {
+            let ip = u32_ip(mr[1])
+            let port = mr[2] as u16
+            let len = mr[3]
+            if len > MAILBOX || !self.may_send(ip, port) { return fail }
+            let a = sockaddr(ip, port)
+            return [kura_rt.sock.p_sendto(fd, mbox as *const u8, len as usize, &a as *const u8) as i64 as u64, 0, 0, 0]
+        }
+        if label == L_RECVFROM {
+            let max = if mr[1] > MAILBOX { MAILBOX } else { mr[1] }
+            let mut a = [0u8; 16]
+            let mut n = 16u32
+            let r = kura_rt.sock.p_recvfrom(fd, mbox as *mut u8, max as usize, &mut a as *mut u8, &mut n as *mut u32)
+            return [r as i64 as u64, ip_u32([a[4], a[5], a[6], a[7]]), (((a[2] as u16) << 8) | (a[3] as u16)) as u64, 0]
+        }
+        if label == L_CLOSE {
+            let mut i = 0usize
+            while i < self.fds.len() { if self.fds[i] == fd { let _ = self.fds.remove(i) } else { i += 1 } }
+            return [kura_rt.sock.p_close(fd) as i64 as u64, 0, 0, 0]
+        }
+        fail
+    }
 }
 
 /// 子が書いた結果を読み、共有したディレクトリの中身を置き換える
@@ -332,7 +456,7 @@ pub fn read_input() -> Option[ChildInput] {
 /// 子の終わり：結果を共有領域に書いて親に知らせる（戻らない）
 pub fn finish(code: i32, out: &[]u8, err: &[]u8, share: &Vec[String]) -> ! {
     let i = server.info()
-    let mut w = Writer.new(i.child_region_va, i.child_region_len)
+    let mut w = Writer.new(i.child_region_va, i.child_region_len - MAILBOX)
     w.u64(MAGIC_OUT)
     w.u64(code as u32 as u64)
     w.bytes(out)
@@ -340,7 +464,7 @@ pub fn finish(code: i32, out: &[]u8, err: &[]u8, share: &Vec[String]) -> ! {
     write_files(&mut w, share)
     if w.overflow {
         // 入りきらないときは結果だけを返す（ファイルの変更は捨てる）
-        let mut w2 = Writer.new(i.child_region_va, i.child_region_len)
+        let mut w2 = Writer.new(i.child_region_va, i.child_region_len - MAILBOX)
         w2.u64(MAGIC_OUT)
         w2.u64(code as u32 as u64)
         let o = if out.len() > 1048576 { &out[0..1048576] } else { out }
@@ -348,5 +472,15 @@ pub fn finish(code: i32, out: &[]u8, err: &[]u8, share: &Vec[String]) -> ! {
         w2.bytes("kura_rt: output too large; file changes were discarded".as_bytes())
         w2.u64(0)
     }
-    loop { let _ = sys.send(server.S_PARENT, 1, 0, [0, 0, 0, 0]); sys.yield_now() }
+    loop { let _ = sys.send(server.S_PARENT, L_EXIT, 0, [0, 0, 0, 0]); sys.yield_now() }
 }
+
+/// 子：親にソケットの操作を頼む
+pub fn net_call(label: u64, mr: [4]u64) -> [4]u64 {
+    let r = sys.call(server.S_PARENT, label, 4, mr)
+    if r.err() != kura_abi.OK { return [(-1i64) as u64, 0, 0, 0] }
+    [r.mr(0), r.mr(1), r.mr(2), r.mr(3)]
+}
+
+/// 子：受け渡し用の領域
+pub fn mailbox() -> u64 { let i = server.info(); i.child_region_va + i.child_region_len - MAILBOX }

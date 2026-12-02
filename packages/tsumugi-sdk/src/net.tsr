@@ -1,0 +1,29 @@
+//! 外部通信（net 権限）：UDP で送り、返事を待つ。宛先は IPv4 のアドレスとポート（"192.0.2.1:9999"）で、名前の解決はしない。
+//! 送れるのは、マニフェストの `@permission(net, host = "…")` に書いた宛先だけ（Kura では親が検査し、Linux では
+//! 外部通信の権限がないアプリをネットワーク名前空間で切り離す）
+
+use p2p_core.platform.{UdpSocket, SocketAddr}
+
+/// to に data を送り、そこからの返事を timeout_ms まで待つ
+pub fn request(to: &str, data: &[]u8, timeout_ms: u64) -> Option[Vec[u8]] {
+    let addr = SocketAddr.parse(to)?
+    let s = UdpSocket.bind(SocketAddr.any(0))?
+    if !s.send_to(data, &addr) { return None }
+    let start = std.time.unix_ms()
+    loop {
+        let mut buf = Vec.new()
+        match s.try_recv(&mut buf) {
+            Some(from) => if from.ip == addr.ip && from.port == addr.port { return Some(buf) },
+            None => {}
+        }
+        let now = std.time.unix_ms()
+        if now >= start + timeout_ms { return None }
+        let left = start + timeout_ms - now
+        let _ = s.wait(if left > 200 { 200 } else { left as i32 })
+    }
+}
+
+/// to に data を送るだけ（返事を待たない）
+pub fn send(to: &str, data: &[]u8) -> bool {
+    match (SocketAddr.parse(to), UdpSocket.bind(SocketAddr.any(0))) { (Some(a), Some(s)) => s.send_to(data, &a), _ => false }
+}

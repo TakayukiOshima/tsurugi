@@ -26,6 +26,28 @@ pub fn count_notes() -> u64 {
 '''
 
 
+PING_EXTRA = '''
+@operation(desc = "外部のサーバに問い合わせる")
+pub fn ping(addr: String) -> String {
+    match tsumugi_sdk.net.request(addr.as_str(), b"ping", 3000) { Some(b) => String.from_utf8_lossy(b.as_slice()), None => String.from("no-answer") }
+}
+'''
+
+
+def udp_echo():
+    """ホストの UDP エコー（QEMU の中からは 10.0.2.2 に見える）。ポート番号を返す"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+
+    def loop():
+        while True:
+            data, addr = s.recvfrom(2048)
+            s.sendto(b"pong:" + data, addr)
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -152,6 +174,27 @@ def main():
         vm.expect(r"\[app\] memo メモ v0\.1\.0 ops=5", 60)
         vm.send("/call memo.count_notes()", slow=True)
         vm.expect(r"\[ok\] memo\.count_notes\(\) => 1", 120)
+        # 外部通信：net 権限（宛先 10.0.2.2）を足す改修 → 中核の確認 → 権限の付与 → Kura の上のアプリから外へ送る
+        port = udp_echo()
+        net_main = (main + MEMO_EXTRA).replace("@permission(notify)\n", "@permission(notify)\n@permission(net(host = \"10.0.2.2\"))\n") + PING_EXTRA
+        write_script(script, [("外部", "=== FILE src/main.tsr\n" + net_main + "=== END"), ("x", "SAY x")])
+        vm.send("/edit memo 外部のサーバに問い合わせる操作を足して", slow=True)
+        vm.expect(r"\[card\] │ 権限の追加: net\(host=10\.0\.2\.2\)", 900)
+        vm.send("/apply", slow=True)
+        code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
+        vm.send(code, slow=True)
+        vm.expect(r"\[ok\] .* を反映しました", 900)
+        vm.send('/call memo.ping(addr="10.0.2.2:%d")' % port, slow=True)
+        vm.expect(r"\[err\] .*not-granted:net", 60)
+        vm.send("/grant memo net", slow=True)
+        code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
+        vm.send(code, slow=True)
+        vm.expect(r"\[ok\] 権限 net を付与しました", 60)
+        vm.send('/call memo.ping(addr="10.0.2.2:%d")' % port, slow=True)
+        vm.expect(r"\[ok\] memo\.ping\(.*\) => .*pong:ping", 120)
+        vm.send('/call memo.ping(addr="10.0.2.3:%d")' % port, slow=True)
+        vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
+        print("ok   net: app with the net permission talks to a host outside Kura; other hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)
         # 新しいアプリの作成（ひな形からのコミットは Kura で作り、ビルドだけを頼む）
         vm.send("/new memo note ノート", slow=True)

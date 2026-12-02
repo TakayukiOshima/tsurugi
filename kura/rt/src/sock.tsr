@@ -4,6 +4,7 @@
 use kura_libos.sys
 use kura_rt.sys as rtsys
 use kura_rt.netif
+use kura_rt.spawn
 
 struct Sock {
     fd: i32
@@ -60,10 +61,18 @@ pub fn pump_net() -> bool {
     any
 }
 
+/// 子プロセスで、ソケットの操作を親に頼むか
+fn proxied() -> bool { rtsys.child() && rtsys.child_state().net }
+fn denied() -> bool { rtsys.child() && !rtsys.child_state().net }
+fn ret(v: u64) -> i64 { v as i64 }
+
 @export
 extern "C" fn socket(domain: i32, ty: i32, proto: i32) -> i32 {
     let _ = proto
     if domain != 2 || ty != 2 { return -1 }
+    // 外部通信を許されていない子プロセスはソケットを作れない
+    if denied() { return -1 }
+    if proxied() { return ret(spawn.net_call(spawn.L_SOCKET, [0, 0, 0, 0])[0]) as i32 }
     // SAFETY: 単一スレッド
     let fd = unsafe { let f = NEXT_FD; NEXT_FD += 1; f }
     socks().push(Sock { fd: fd, port: 0, rx: Vec.new() })
@@ -73,6 +82,7 @@ extern "C" fn socket(domain: i32, ty: i32, proto: i32) -> i32 {
 @export
 extern "C" fn bind(fd: i32, addr: *const u8, len: u32) -> i32 {
     let _ = len
+    if proxied() { let (_, p) = raw_addr(addr); return ret(spawn.net_call(spawn.L_BIND, [fd as i64 as u64, p as u64, 0, 0])[0]) as i32 }
     let i = match find(fd) { Some(i) => i, None => return -1 }
     let (_, mut port) = raw_addr(addr)
     if port == 0u16 {
@@ -90,6 +100,14 @@ extern "C" fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u3
 
 @export
 extern "C" fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
+    if proxied() {
+        let r = spawn.net_call(spawn.L_GETSOCKNAME, [fd as i64 as u64, 0, 0, 0])
+        if ret(r[0]) != 0 { return -1 }
+        write_addr(addr, [(r[1] >> 24) as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8], r[2] as u16)
+        // SAFETY: len は書込み可能
+        unsafe { *len = 16u32 }
+        return 0
+    }
     let i = match find(fd) { Some(i) => i, None => return -1 }
     write_addr(addr, netif.local_ip(), socks()[i].port)
     // SAFETY: len は書込み可能
@@ -101,6 +119,14 @@ extern "C" fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32 {
 extern "C" fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize {
     let _ = flags
     let _ = alen
+    if proxied() {
+        let (ip, port) = raw_addr(addr)
+        if len as u64 > spawn.MAILBOX { return -1 }
+        // SAFETY: buf は len バイト、受け渡し用の領域は MAILBOX バイト
+        unsafe { std.intrinsics.copy_nonoverlapping(buf, spawn.mailbox() as *mut u8, len) }
+        let v = ((ip[0] as u64) << 24) | ((ip[1] as u64) << 16) | ((ip[2] as u64) << 8) | (ip[3] as u64)
+        return ret(spawn.net_call(spawn.L_SENDTO, [fd as i64 as u64, v, port as u64, len as u64])[0]) as isize
+    }
     let i = match find(fd) { Some(i) => i, None => return -1 }
     let src_port = socks()[i].port
     let (ip, port) = raw_addr(addr)
@@ -120,6 +146,18 @@ extern "C" fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *con
 @export
 extern "C" fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize {
     let _ = flags
+    if proxied() {
+        let r = spawn.net_call(spawn.L_RECVFROM, [fd as i64 as u64, len as u64, 0, 0])
+        let n = ret(r[0])
+        if n < 0 { return -1 }
+        // SAFETY: 親が受け渡し用の領域に n バイト書いた（n <= len）
+        unsafe {
+            std.intrinsics.copy_nonoverlapping(spawn.mailbox() as *const u8, buf, n as usize)
+            if !addr.is_null() { write_addr(addr, [(r[1] >> 24) as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8], r[2] as u16) }
+            if !alen.is_null() { *alen = 16u32 }
+        }
+        return n as isize
+    }
     let _ = pump_net()
     let i = match find(fd) { Some(i) => i, None => return -1 }
     let s = &mut socks()[i]
@@ -137,6 +175,7 @@ extern "C" fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut
 
 @export
 extern "C" fn close(fd: i32) -> i32 {
+    if proxied() && fd > 2 { return ret(spawn.net_call(spawn.L_CLOSE, [fd as i64 as u64, 0, 0, 0])[0]) as i32 }
     match find(fd) { Some(i) => { let s = socks().remove(i); netif.unlisten(s.port); 0 }, None => -1 }
 }
 
@@ -158,6 +197,7 @@ fn readable(fd: i32) -> bool {
 @export
 extern "C" fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32 {
     let deadline = sys.time_ns() + (if timeout < 0 { 3600000u64 } else { timeout as u64 }) * 1000000
+    if proxied() { return poll_proxied(fds, n, deadline) }
     loop {
         let _ = pump_net()
         let mut ready = 0i32
@@ -177,3 +217,54 @@ extern "C" fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32 {
         netif.wait(1000000)
     }
 }
+
+/// 子プロセスの poll：標準入力は手元で、ソケットは親に頼んで調べる
+fn poll_proxied(fds: *mut u8, n: u64, deadline: u64) -> i32 {
+    loop {
+        let mut ready = 0i32
+        let mut socks_n = 0u64
+        let mut i = 0u64
+        // SAFETY: fds は n 個の pollfd、受け渡し用の領域は十分に大きい
+        unsafe {
+            while i < n {
+                let p = fds.add((i * 8) as usize)
+                let fd = *(p as *const i32)
+                *(p.add(6) as *mut i16) = 0i16
+                if fd == 0 { if rtsys.read_stdin_ready() { *(p.add(6) as *mut i16) = 1i16; ready += 1 } }
+                else if socks_n < 16 { *((spawn.mailbox() + socks_n * 4) as *mut i32) = fd; socks_n += 1 }
+                i += 1
+            }
+        }
+        let now = sys.time_ns()
+        let wait_ms = if ready > 0 || now >= deadline { 0 } else { let ms = (deadline - now) / 1000000; if ms > 500 { 500 } else { ms } }
+        if socks_n > 0 {
+            let _ = spawn.net_call(spawn.L_POLL, [socks_n, wait_ms, 0, 0])
+            let mut k = 0u64
+            i = 0
+            // SAFETY: 同上
+            unsafe {
+                while i < n {
+                    let p = fds.add((i * 8) as usize)
+                    let fd = *(p as *const i32)
+                    if fd != 0 && k < 16 {
+                        if *((spawn.mailbox() + 64 + k) as *const u8) != 0u8 { *(p.add(6) as *mut i16) = 1i16; ready += 1 }
+                        k += 1
+                    }
+                    i += 1
+                }
+            }
+        }
+        if ready > 0 || sys.time_ns() >= deadline { return ready }
+        if socks_n == 0 { sys.yield_now() }
+    }
+}
+
+// ---------------- 親が子のために使う入口（spawn.tsr の NetProxy） ----------------
+
+pub fn p_socket() -> i32 { socket(2, 2, 0) }
+pub fn p_bind(fd: i32, a: *const u8) -> i32 { bind(fd, a, 16) }
+pub fn p_getsockname(fd: i32, a: *mut u8, n: *mut u32) -> i32 { getsockname(fd, a, n) }
+pub fn p_sendto(fd: i32, buf: *const u8, len: usize, a: *const u8) -> isize { sendto(fd, buf, len, 0, a, 16) }
+pub fn p_recvfrom(fd: i32, buf: *mut u8, len: usize, a: *mut u8, n: *mut u32) -> isize { recvfrom(fd, buf, len, 0, a, n) }
+pub fn p_close(fd: i32) -> i32 { close(fd) }
+pub fn p_poll(fds: *mut u8, n: u64, timeout: i32) -> i32 { poll(fds, n, timeout) }

@@ -3,12 +3,62 @@
 
 extern "C" {
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32
+    fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32
+    fn sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const u8, alen: u32) -> isize
+    fn recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut u8, alen: *mut u32) -> isize
+    fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32
+    fn close(fd: i32) -> i32
+}
+
+fn addr(ip: [4]u8, port: u16) -> [16]u8 {
+    let mut a = [0u8; 16]
+    a[0] = 2u8
+    a[2] = (port >> 8) as u8
+    a[3] = port as u8
+    a[4] = ip[0]; a[5] = ip[1]; a[6] = ip[2]; a[7] = ip[3]
+    a
+}
+
+/// 外部通信の試験：子の中の 2 つのソケットの間でやり取りし、親のソケット（port）には送れないことを確かめる
+fn net_test(parent_port: u16) {
+    // SAFETY: すべてのバッファは有効な配列
+    unsafe {
+        let a = socket(2, 2, 0)
+        let b = socket(2, 2, 0)
+        if a < 0 || b < 0 { println("socket=denied"); return }
+        let any = addr([0u8; 4], 0u16)
+        let _ = bind(a, &any as *const u8, 16)
+        let _ = bind(b, &any as *const u8, 16)
+        let mut sa = [0u8; 16]
+        let mut n = 16u32
+        let _ = getsockname(b, &mut sa as *mut u8, &mut n as *mut u32)
+        let pb = ((sa[2] as u16) << 8) | (sa[3] as u16)
+        let to = addr([127u8, 0u8, 0u8, 1u8], pb)
+        let sent = sendto(a, b"hi from child".as_ptr(), 13, 0, &to as *const u8, 16)
+        let mut pfd = [0u8; 8]
+        pfd[0] = b as u8
+        pfd[4] = 1u8
+        let ready = poll(&mut pfd as *mut u8, 1, 2000)
+        let mut buf = [0u8; 64]
+        let mut from = [0u8; 16]
+        let mut fl = 16u32
+        let got = recvfrom(b, &mut buf as *mut u8, 64, 0, &mut from as *mut u8, &mut fl as *mut u32)
+        let ok = sent == 13 && ready == 1 && got == 13 && String.from_utf8_lossy(&buf[0..13]).as_str() == "hi from child"
+        let tp = addr([127u8, 0u8, 0u8, 1u8], parent_port)
+        let to_parent = sendto(a, b"x".as_ptr(), 1, 0, &tp as *const u8, 16)
+        println("net-loop={} to-parent={}", if ok { "ok" } else { "ng" }, if to_parent < 0 { "denied" } else { "sent" })
+        let _ = close(a)
+        let _ = close(b)
+    }
 }
 
 fn main() {
     let args = std.env.args()
     if args.len() > 1 && args[1].as_str() == "panic" { panic("child panics on purpose") }
     if args.len() > 1 && args[1].as_str() == "loop" { loop {} }
+    if args.len() > 2 && args[1].as_str() == "net" { net_test(args[2].parse[u16]().unwrap_or(1)); return }
     let mut input = Vec[u8].new()
     let mut buf = [0u8; 64]
     loop {

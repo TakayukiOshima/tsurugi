@@ -74,6 +74,17 @@ fn main() {
     let mut k = 0
     while k < 5 { check("repeated children", std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap().status == 3); k += 1 }
     check("missing program", std.process.Command.new("/bin/nothing").output().is_err())
+    // 子の外部通信：KURA_NET を付けたときだけソケットを使える（親が代わりに送受信する）。親のソケットへは送れない
+    let ps = p2p_core.platform.UdpSocket.bind(SocketAddr.localhost(0)).unwrap()
+    let pport = ps.local.port
+    let n1 = std.process.Command.new("/bin/rtchild").args(&["net", format("{}", pport).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(30000).output().unwrap()
+    let t1 = String.from_utf8_lossy(n1.stdout.as_slice())
+    println("RTSMOKE: child net: {}", t1.trim())
+    check("child network through the parent", t1.contains("net-loop=ok to-parent=denied"))
+    let mut pb = Vec.new()
+    check("parent socket untouched", ps.try_recv(&mut pb).is_none())
+    let n2 = std.process.Command.new("/bin/rtchild").args(&["net", "1"]).current_dir("/work").output().unwrap()
+    check("child without KURA_NET has no network", String.from_utf8_lossy(n2.stdout.as_slice()).contains("socket=denied"))
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }

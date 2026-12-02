@@ -41,6 +41,9 @@ pub fn pump_stdin() -> bool {
     }
 }
 
+/// 子プロセス：標準入力に読めるものが残っているか
+pub fn read_stdin_ready() -> bool { if child() { let c = child_state(); c.stdin_pos < c.stdin.len() } else { pump_stdin() } }
+
 pub fn read_stdin(buf: *mut u8, n: usize) -> isize {
     if child() {
         // 子プロセス：親から渡された標準入力（読み終えたら EOF）
@@ -156,7 +159,7 @@ fn lines_of(b: &[]u8) -> Vec[String] {
 
 // ---------------- 子プロセスとして動いているときの状態 ----------------
 
-pub struct Child { pub out: Vec[u8], pub err: Vec[u8], pub stdin: Vec[u8], pub stdin_pos: usize, pub share: Vec[String] }
+pub struct Child { pub out: Vec[u8], pub err: Vec[u8], pub stdin: Vec[u8], pub stdin_pos: usize, pub share: Vec[String], pub net: bool }
 
 static mut CHILD: u64 = 0
 
@@ -173,11 +176,14 @@ pub fn child_state() -> &'static mut Child {
 /// 子プロセスの入力（引数・環境変数・作業ディレクトリ・ファイル）を読む
 pub fn init_child() {
     let inp = match kura_rt.spawn.read_input() { Some(x) => x, None => kura_libos.rt.die("bad child input") }
+    // 外部通信を許された子（KURA_NET）は、ソケットの操作を親に頼む（親が宛先を検査する）
+    let mut net = false
+    for e in inp.env.iter() { if e.starts_with("KURA_NET=") { net = true } }
     // SAFETY: 起動時に 1 回だけ
     unsafe {
         ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(inp.args)) as u64
         ENV = std.boxed.Box.into_raw(std.boxed.Box.new(inp.env)) as u64
-        CHILD = std.boxed.Box.into_raw(std.boxed.Box.new(Child { out: Vec.new(), err: Vec.new(), stdin: inp.stdin, stdin_pos: 0, share: inp.share })) as u64
+        CHILD = std.boxed.Box.into_raw(std.boxed.Box.new(Child { out: Vec.new(), err: Vec.new(), stdin: inp.stdin, stdin_pos: 0, share: inp.share, net: net })) as u64
     }
 }
 
@@ -266,7 +272,25 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
         all.push(e.clone())
     }
     let d = if dir.is_empty() { kura_rt.fs.cwd() } else { dir }
-    let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms) { Some(o) => o, None => return -1 }
+    // 外部通信：呼出し側が KURA_NET を付けたときだけ（値は許す宛先の IPv4 のカンマ区切り、* ならどこへでも）。親から引き継いだものは使わない
+    let mut net: Option[Vec[([4]u8, u16)]] = None
+    let mut i = 0usize
+    while i < all.len() { if all[i].starts_with("KURA_NET=") { let _ = all.remove(i) } else { i += 1 } }
+    for e in envs.iter() {
+        if e.starts_with("KURA_NET=") {
+            all.push(e.clone())
+            let mut v = Vec.new()
+            let mut any = false
+            for x in e.slice(9, e.len()).split(",") {
+                let t = x.trim()
+                if t == "*" { any = true; continue }
+                match parse_ipv4(t) { Some(a) => v.push(a), None => {} }
+            }
+            // 解決できない名前だけが書かれていたら、どこへも送れない（* のときだけ制限なし）
+            net = Some(if any { Vec.new() } else if v.is_empty() { Vec.from_slice(&[([0u8, 0u8, 0u8, 0u8], 1u16)]) } else { v })
+        }
+    }
+    let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms, net) { Some(o) => o, None => return -1 }
     // SAFETY: 出力先は書込み可能。出力領域は呼出し側が free する
     unsafe {
         *res = o.status
@@ -277,6 +301,16 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
         *err_len = o.err.len()
     }
     0
+}
+
+/// "a.b.c.d" または "a.b.c.d:port"
+fn parse_ipv4(s: &str) -> Option[([4]u8, u16)] {
+    let (host, port) = match s.find(":") { Some(p) => (s.slice(0, p), s.slice(p + 1, s.len()).parse[u16]().ok()?), None => (s, 0u16) }
+    let mut ip = [0u8; 4]
+    let mut i = 0usize
+    for part in host.split(".") { if i >= 4 { return None }; ip[i] = part.parse[u8]().ok()?; i += 1 }
+    if i != 4 { return None }
+    Some((ip, port))
 }
 
 fn split_nul(b: &[]u8) -> Vec[String] {
