@@ -17,6 +17,7 @@
 //! | tls | TLS 1.3 のクライアント（client）、X.509（x509）、AES-GCM・SHA-384/512・RSA・P-256（Tsurugi で記述） |
 //! | http | HTTP/1.1 と HTTP/2 のクライアント（http・https、chunked、転送。https では ALPN で h2） |
 //! | h2・hpack | HTTP/2 の枠と流量制御、HPACK |
+//! | quic・qpack | QUIC v1 のクライアントと HTTP/3、QPACK |
 //! | websocket | WebSocket のクライアント（ws・wss） |
 //! | platform | OS 依存部分（ソケット、時刻、乱数、鍵の保管、LAN 内の自動検出） |
 //! | endpoint | 以上をまとめた1ノードの通信口 |

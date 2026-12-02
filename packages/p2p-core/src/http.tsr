@@ -104,17 +104,21 @@ pub struct Request {
     pub max_redirects: u32
     /// https で HTTP/2 を申し出るか（既定は true）
     pub http2: bool
+    /// https を HTTP/3（QUIC）で送るか（既定は false。サーバが HTTP/3 に対応していると分かっているとき）
+    pub http3: bool
 }
 
 impl Request {
     pub fn new(method: &str, url: &str) -> Request {
-        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5, http2: true }
+        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5, http2: true, http3: false }
     }
     pub fn header(mut self, name: &str, value: &str) -> Request { self.headers.push((String.from(name), String.from(value))); self }
     pub fn body(mut self, b: &[]u8) -> Request { self.body = Vec.from_slice(b); self }
     pub fn timeout_ms(mut self, ms: u64) -> Request { self.timeout_ms = ms; self }
     /// HTTP/2 を使わない
     pub fn http1_only(mut self) -> Request { self.http2 = false; self }
+    /// https を HTTP/3（QUIC、UDP）で送る
+    pub fn http3(mut self) -> Request { self.http3 = true; self }
 
     /// 送って応答を受け取る（転送をたどる）
     pub fn send(&self) -> Result[Response, String] {
@@ -123,7 +127,8 @@ impl Request {
         let mut body = self.body.clone()
         let mut n = 0u32
         loop {
-            let mut r = once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)?
+            let mut r = if url.https && self.http3 { p2p_core.quic.request(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms)? }
+                else { once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)? }
             let s = r.status
             if (s == 301u16 || s == 302u16 || s == 303u16 || s == 307u16 || s == 308u16) && n < self.max_redirects {
                 let loc = match r.header("location") { Some(l) => l, None => return Ok(r) }

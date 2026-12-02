@@ -1,4 +1,5 @@
-//! HTTP（net 権限）：http と https（TLS 1.3、証明書を確かめる。サーバが ALPN で h2 を選べば HTTP/2、`Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
+//! HTTP（net 権限）：http と https（TLS 1.3、証明書を確かめる。サーバが ALPN で h2 を選べば HTTP/2、`.http3()` なら QUIC の HTTP/3。
+//! `Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
 //! 宛先の名前は `@permission(net(host = "…"))` に書いたものだけ（Kura では転送先も親が検査する）
 //!
 //! ```
@@ -12,5 +13,8 @@ pub fn get(url: &str) -> Result[Response, String] { p2p_core.http.get(url) }
 
 pub fn post(url: &str, content_type: &str, body: &[]u8) -> Result[Response, String] { p2p_core.http.post(url, content_type, body) }
 
-/// 細かく指定する要求（ヘッダ・本文・時間の上限）。`.send()` で送る
+/// HTTP/3（QUIC、UDP）で GET する（サーバが HTTP/3 に対応していると分かっているとき）
+pub fn get_http3(url: &str) -> Result[Response, String] { Request.new("GET", url).http3().send() }
+
+/// 細かく指定する要求（ヘッダ・本文・時間の上限・`.http3()`）。`.send()` で送る
 pub fn request(method: &str, url: &str) -> Request { Request.new(method, url) }

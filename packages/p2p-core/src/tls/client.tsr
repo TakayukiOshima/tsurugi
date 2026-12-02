@@ -15,12 +15,12 @@ const MAX_PLAIN: usize = 16384
 
 // ---------------- 鍵の導出（SHA-256） ----------------
 
-fn extract(salt: &[]u8, ikm: &[]u8) -> Vec[u8] {
+pub fn extract(salt: &[]u8, ikm: &[]u8) -> Vec[u8] {
     let zero = [0u8; 32]
     Vec.from_slice(&crypto.hmac_sha256(if salt.is_empty() { &zero } else { salt }, ikm))
 }
 
-fn expand(prk: &[]u8, info: &[]u8, len: usize) -> Vec[u8] {
+pub fn expand(prk: &[]u8, info: &[]u8, len: usize) -> Vec[u8] {
     let mut out = Vec.new()
     let mut t = Vec[u8].new()
     let mut c = 1u8
@@ -36,7 +36,7 @@ fn expand(prk: &[]u8, info: &[]u8, len: usize) -> Vec[u8] {
     out
 }
 
-fn expand_label(secret: &[]u8, label: &str, ctx: &[]u8, len: usize) -> Vec[u8] {
+pub fn expand_label(secret: &[]u8, label: &str, ctx: &[]u8, len: usize) -> Vec[u8] {
     let full = format("tls13 {}", label)
     let mut info = Vec.from_slice(&[(len >> 8) as u8, len as u8, full.len() as u8])
     info.extend_from_slice(full.as_bytes())
@@ -45,7 +45,7 @@ fn expand_label(secret: &[]u8, label: &str, ctx: &[]u8, len: usize) -> Vec[u8] {
     expand(secret, info.as_slice(), len)
 }
 
-fn hash(b: &[]u8) -> Vec[u8] { Vec.from_slice(&crypto.sha256(b)) }
+pub fn hash(b: &[]u8) -> Vec[u8] { Vec.from_slice(&crypto.sha256(b)) }
 
 // ---------------- 暗号化された記録 ----------------
 
@@ -109,14 +109,14 @@ pub struct TlsStream {
     pub alpn: Option[String]
 }
 
-fn u16be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 8) | (b[i + 1] as usize) }
-fn u24be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 16) | ((b[i + 1] as usize) << 8) | (b[i + 2] as usize) }
+pub fn u16be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 8) | (b[i + 1] as usize) }
+pub fn u24be(b: &[]u8, i: usize) -> usize { ((b[i] as usize) << 16) | ((b[i + 1] as usize) << 8) | (b[i + 2] as usize) }
 fn push16(v: &mut Vec[u8], x: usize) { v.push((x >> 8) as u8); v.push(x as u8) }
 fn push24(v: &mut Vec[u8], x: usize) { v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
 
 fn ext(v: &mut Vec[u8], ty: usize, body: &[]u8) { push16(v, ty); push16(v, body.len()); v.extend_from_slice(body) }
 
-fn handshake_msg(ty: u8, body: &[]u8) -> Vec[u8] { let mut m = Vec.from_slice(&[ty]); push24(&mut m, body.len()); m.extend_from_slice(body); m }
+pub fn handshake_msg(ty: u8, body: &[]u8) -> Vec[u8] { let mut m = Vec.from_slice(&[ty]); push24(&mut m, body.len()); m.extend_from_slice(body); m }
 
 /// 記録を 1 つ読む（ヘッダ 5 バイト, 中身）。deadline は UNIX ミリ秒
 fn read_record(tcp: &TcpStream, rx: &mut Vec[u8], deadline: u64) -> Result[(Vec[u8], Vec[u8]), String] {
@@ -145,7 +145,7 @@ fn read_record(tcp: &TcpStream, rx: &mut Vec[u8], deadline: u64) -> Result[(Vec[
 fn alert_name(d: u8) -> String { format("alert-{}", d) }
 
 /// CertificateVerify の署名を確かめる
-fn verify_cv(key: &PubKey, scheme: usize, msg: &[]u8, sig: &[]u8) -> bool {
+pub fn verify_cv(key: &PubKey, scheme: usize, msg: &[]u8, sig: &[]u8) -> bool {
     match key {
         PubKey.Ed25519(k) => scheme == 2055 && match crypto.sig_from(sig) { Some(s) => crypto.verify(k, msg, &s), None => false },
         PubKey.P256(q) => scheme == 1027 && match x509.ecdsa_rs(sig) { Some((r, s)) => p2p_core.tls.p256.verify(q.as_slice(), &crypto.sha256(msg), r.as_slice(), s.as_slice()), None => false },

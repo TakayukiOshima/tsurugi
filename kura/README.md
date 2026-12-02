@@ -148,7 +148,8 @@ python3 kura/tests/net6/run.py
 `e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → Kura の上での操作の実行 → AI 改修の委譲 → 反映と実行 →
 外部通信の権限を足す改修・付与と、Kura の上のアプリが宣言した名前を DNS で引き（試験用の DNS サーバ）、ホストの UDP サーバ・TCP サーバとやり取りする（50 KB 送って 100 KB 受け取る。宣言していない名前は引かず、宣言していない宛先は拒否）、
 TLS 1.3 のサーバ（試験用の CA から中間の CA を経た RSA の証明書）とやり取りする（信頼されない証明書は拒否）、
-HTTP と HTTPS で Web のページを取る（chunked、http から https への転送。宣言していない名前は拒否）、WebSocket（ws と wss）で 1 往復する、HTTP/2 のサーバ（ALPN で h2）から取る（転送を含む。HTTP/1.1 だけのサーバには HTTP/1.1。ホストに Python の h2 があるとき）→ 新しいアプリの作成と実行までを確かめます。
+HTTP と HTTPS で Web のページを取る（chunked、http から https への転送。宣言していない名前は拒否）、WebSocket（ws と wss）で 1 往復する、HTTP/2 のサーバ（ALPN で h2）から取る（転送を含む。HTTP/1.1 だけのサーバには HTTP/1.1。ホストに Python の h2 があるとき）、
+HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行までを確かめます。
 
 | 層 | 内容 |
 |---|---|
@@ -158,7 +159,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `rt/src/tcp.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
 | `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`、既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
 | WebSocket | p2p-core の `websocket`（ws と wss）を、同じく kura_rt の TCP と p2p-core の TLS の上でそのまま使う |
-| HTTP | p2p-core の `http`（HTTP/1.1 と HTTP/2。https では ALPN で h2 を申し出る）を、kura_rt の TCP と p2p-core の TLS の上でそのまま使う。転送先の名前も `KURA_NET` で検査される |
+| HTTP | p2p-core の `http`（HTTP/1.1 と HTTP/2。https では ALPN で h2 を申し出る。`.http3()` なら QUIC の HTTP/3 を kura_rt の UDP の上で）を、kura_rt の TCP と p2p-core の TLS の上でそのまま使う。転送先の名前も `KURA_NET` で検査される |
 | TLS | p2p-core の `tls`（Tsurugi で書いた TLS 1.3 のクライアント）を、kura_rt の TCP の上でそのまま使う。アプリには Tsumugi が CA の束（`TSUMUGI_TLS_CA`、Kura の像では `/etc/ssl/certs/ca-certificates.crt`。ビルドしたホストの束を入れる）を読むだけのファイルとして渡す |
 | `rt/src/sock.tsr` | POSIX のソケット（AF_INET・AF_INET6、SOCK_DGRAM・SOCK_STREAM。AF_INET6 のソケットは IPv4 にも使える）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
 | `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |

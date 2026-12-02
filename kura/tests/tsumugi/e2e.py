@@ -47,6 +47,14 @@ pub fn chat(url: String, text: String) -> String {
     reply
 }
 
+@operation(desc = "HTTP/3（QUIC）で Web のページを取ってくる")
+pub fn web3(url: String) -> String {
+    match tsumugi_sdk.http.get_http3(url.as_str()) {
+        Ok(r) => format("{} {} {}", r.version, r.status, r.text()),
+        Err(e) => format("http-error:{}", e),
+    }
+}
+
 @operation(desc = "Web のページを取ってきて、HTTP の版も返す")
 pub fn web2(url: String) -> String {
     match tsumugi_sdk.http.get(url.as_str()) {
@@ -127,6 +135,7 @@ TLS_PORTS = [0, 0]
 HTTP_PORTS = [0, 0]
 WS_PORTS = [0, 0]
 H2_PORT = [None]
+H3_PORT = [None]
 
 
 def dns_server():
@@ -375,6 +384,16 @@ def h2_server(d):
     return s.getsockname()[1]
 
 
+def h3_server(d):
+    """ホストの HTTP/3 のサーバ（QUIC、UDP。p2p-core の tests/h3_interop.py のものを使う）。Python の aioquic がなければ None"""
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "packages", "p2p-core", "tests"))
+        import h3_interop
+    except ImportError:
+        return None
+    return h3_interop.start(d, cert="good.pem", key="good.key")[0]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -469,6 +488,7 @@ def main():
     HTTP_PORTS[0], HTTP_PORTS[1] = http_servers(os.path.dirname(envf))
     WS_PORTS[0], WS_PORTS[1] = ws_servers(os.path.dirname(envf))
     H2_PORT[0] = h2_server(os.path.dirname(envf))
+    H3_PORT[0] = h3_server(os.path.dirname(envf))
     extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -583,6 +603,16 @@ def main():
             vm.send('/call memo.web2(url="https://echo.tsumugi.test:%d/hello")' % HTTP_PORTS[1], slow=True)
             vm.expect(r"\[ok\] memo\.web2\(.*\) => .*HTTP/1\.1 200 hello web", 300)
             print("ok   http2: HTTP/2 over TLS (ALPN h2) from a Kura app, with redirect; HTTP/1.1 fallback", flush=True)
+        if H3_PORT[0] is None:
+            print("skip http3: Python's aioquic is not installed (pip install aioquic)", flush=True)
+        else:
+            vm.send('/call memo.web3(url="https://echo.tsumugi.test:%d/hello")' % H3_PORT[0], slow=True)
+            vm.expect(r"\[ok\] memo\.web3\(.*\) => .*HTTP/3 200 hello h3", 300)
+            vm.send('/call memo.web3(url="https://echo.tsumugi.test:%d/redirect")' % H3_PORT[0], slow=True)
+            vm.expect(r"\[ok\] memo\.web3\(.*\) => .*HTTP/3 200 hello h3", 300)
+            vm.send('/call memo.web3(url="https://other.tsumugi.test:%d/hello")' % H3_PORT[0], slow=True)
+            vm.expect(r"\[ok\] memo\.web3\(.*\) => .*http-error:cannot-resolve", 120)
+            print("ok   http3: HTTP/3 over QUIC (UDP) from a Kura app, with redirect; undeclared hosts are refused", flush=True)
         assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
         print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)

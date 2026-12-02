@@ -1,0 +1,105 @@
+//! QPACK（RFC 9204）：HTTP/3 のヘッダの圧縮。動的表は使わない（SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0）ので、
+//! 復号は静的表とリテラル（ハフマン符号は HPACK と同じ）、符号化はリテラル（名前もリテラル）
+
+use p2p_core.hpack
+
+/// 静的表（RFC 9204 付録 A。99 項目、Python の pylsqpack と一致することを確かめてある）
+const STATIC: [99](&str, &str) = [
+    (":authority", ""), (":path", "/"), ("age", "0"), ("content-disposition", ""), ("content-length", "0"), ("cookie", ""), ("date", ""),
+    ("etag", ""), ("if-modified-since", ""), ("if-none-match", ""), ("last-modified", ""), ("link", ""), ("location", ""), ("referer", ""),
+    ("set-cookie", ""), (":method", "CONNECT"), (":method", "DELETE"), (":method", "GET"), (":method", "HEAD"), (":method", "OPTIONS"),
+    (":method", "POST"), (":method", "PUT"), (":scheme", "http"), (":scheme", "https"), (":status", "103"), (":status", "200"), (":status", "304"),
+    (":status", "404"), (":status", "503"), ("accept", "*/*"), ("accept", "application/dns-message"), ("accept-encoding", "gzip, deflate, br"),
+    ("accept-ranges", "bytes"), ("access-control-allow-headers", "cache-control"), ("access-control-allow-headers", "content-type"),
+    ("access-control-allow-origin", "*"), ("cache-control", "max-age=0"), ("cache-control", "max-age=2592000"), ("cache-control", "max-age=604800"),
+    ("cache-control", "no-cache"), ("cache-control", "no-store"), ("cache-control", "public, max-age=31536000"), ("content-encoding", "br"),
+    ("content-encoding", "gzip"), ("content-type", "application/dns-message"), ("content-type", "application/javascript"),
+    ("content-type", "application/json"), ("content-type", "application/x-www-form-urlencoded"), ("content-type", "image/gif"),
+    ("content-type", "image/jpeg"), ("content-type", "image/png"), ("content-type", "text/css"), ("content-type", "text/html; charset=utf-8"),
+    ("content-type", "text/plain"), ("content-type", "text/plain;charset=utf-8"), ("range", "bytes=0-"),
+    ("strict-transport-security", "max-age=31536000"), ("strict-transport-security", "max-age=31536000; includesubdomains"),
+    ("strict-transport-security", "max-age=31536000; includesubdomains; preload"), ("vary", "accept-encoding"), ("vary", "origin"),
+    ("x-content-type-options", "nosniff"), ("x-xss-protection", "1; mode=block"), (":status", "100"), (":status", "204"), (":status", "206"),
+    (":status", "302"), (":status", "400"), (":status", "403"), (":status", "421"), (":status", "425"), (":status", "500"), ("accept-language", ""),
+    ("access-control-allow-credentials", "FALSE"), ("access-control-allow-credentials", "TRUE"), ("access-control-allow-headers", "*"),
+    ("access-control-allow-methods", "get"), ("access-control-allow-methods", "get, post, options"), ("access-control-allow-methods", "options"),
+    ("access-control-expose-headers", "content-length"), ("access-control-request-headers", "content-type"),
+    ("access-control-request-method", "get"), ("access-control-request-method", "post"), ("alt-svc", "clear"), ("authorization", ""),
+    ("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"), ("early-data", "1"), ("expect-ct", ""), ("forwarded", ""),
+    ("if-range", ""), ("origin", ""), ("purpose", "prefetch"), ("server", ""), ("timing-allow-origin", "*"), ("upgrade-insecure-requests", "1"),
+    ("user-agent", ""), ("x-forwarded-for", ""), ("x-frame-options", "deny"), ("x-frame-options", "sameorigin")]
+
+fn string(b: &[]u8, pos: usize, prefix: u32) -> Result[(Vec[u8], usize), String] {
+    if pos >= b.len() { return Err(String.from("truncated")) }
+    let huff = (b[pos] >> (prefix as u8)) & 1u8 == 1u8
+    let (n, p) = hpack.decode_int(b, pos, prefix)?
+    if p + n > b.len() { return Err(String.from("truncated")) }
+    let raw = &b[p..p + n]
+    Ok((if huff { hpack.huffman_decode(raw)? } else { Vec.from_slice(raw) }, p + n))
+}
+
+fn static_entry(i: usize) -> Result[(String, String), String] {
+    if i >= 99 { return Err(String.from("bad-static-index")) }
+    Ok((String.from(STATIC[i].0), String.from(STATIC[i].1)))
+}
+
+/// フィールドの区切り（HEADERS の中身）を復号する。動的表を参照するものは誤り
+pub fn decode(b: &[]u8) -> Result[Vec[(String, String)], String] {
+    let (ric, p1) = hpack.decode_int(b, 0, 8)?
+    if ric != 0 { return Err(String.from("dynamic-table-not-allowed")) }
+    let (_, mut p) = hpack.decode_int(b, p1, 7)?
+    let mut out = Vec.new()
+    while p < b.len() {
+        let c = b[p]
+        if c & 128u8 != 0u8 {
+            // 索引付き（1 T index6）
+            if c & 64u8 == 0u8 { return Err(String.from("dynamic-table-not-allowed")) }
+            let (i, np) = hpack.decode_int(b, p, 6)?
+            out.push(static_entry(i)?)
+            p = np
+        } else if c & 192u8 == 64u8 {
+            // 名前を参照するリテラル（01 N T index4）
+            if c & 16u8 == 0u8 { return Err(String.from("dynamic-table-not-allowed")) }
+            let (i, np) = hpack.decode_int(b, p, 4)?
+            let name = static_entry(i)?.0
+            let (v, np2) = string(b, np, 7)?
+            out.push((name, String.from_utf8_lossy(v.as_slice())))
+            p = np2
+        } else if c & 224u8 == 32u8 {
+            // 名前もリテラル（001 N H len3）
+            let (n, np) = string(b, p, 3)?
+            let (v, np2) = string(b, np, 7)?
+            out.push((String.from_utf8_lossy(n.as_slice()), String.from_utf8_lossy(v.as_slice())))
+            p = np2
+        } else {
+            return Err(String.from("dynamic-table-not-allowed"))
+        }
+    }
+    Ok(out)
+}
+
+/// 符号化（接頭部は 0、すべて名前もリテラル。名前は小文字にしておくこと）
+pub fn encode(headers: &Vec[(String, String)]) -> Vec[u8] {
+    let mut out = Vec.from_slice(&[0u8, 0u8])
+    for h in headers.iter() {
+        hpack.encode_int(&mut out, 32u8, h.0.len(), 3)
+        out.extend_from_slice(h.0.as_bytes())
+        hpack.encode_int(&mut out, 0u8, h.1.len(), 7)
+        out.extend_from_slice(h.1.as_bytes())
+    }
+    out
+}
+
+@test
+fn qpack_vectors() {
+    // Python の pylsqpack が符号化したもの（静的表の索引・名前の参照・ハフマン符号・知らない名前）
+    let b = p2p_core.crypto.unhex("0000c0c1c2d1d9f6ff23e95f1d8e1d75d0620d263d4c795896a127a72f00f2b2516d36cc6f03e7b4a1").unwrap()
+    let h = decode(b.as_slice()).unwrap()
+    assert(h.len() == 10)
+    assert(h[0].0.as_str() == ":authority" && h[1].1.as_str() == "/" && h[3].1.as_str() == "GET" && h[4].1.as_str() == "200")
+    assert(h[5].1.as_str() == "text/plain;charset=utf-8" && h[6].1.as_str() == "sameorigin" && h[7].1.as_str() == "public, max-age=31536000")
+    assert(h[8].0.as_str() == "content-type" && h[8].1.as_str() == "application/x-custom" && h[9].0.as_str() == "x-tsumugi" && h[9].1.as_str() == "紡")
+    let hs = Vec.from_slice(&[(String.from(":method"), String.from("POST")), (String.from("x-long"), String.from_utf8_lossy(Vec.repeat_value(98u8, 200).as_slice()))])
+    assert(decode(encode(&hs).as_slice()).unwrap() == hs)
+    assert(decode(&[1u8, 0u8]).is_err() && decode(&[0u8, 0u8, 128u8]).is_err())
+}
