@@ -32,6 +32,14 @@ pub fn ping(addr: String) -> String {
     match tsumugi_sdk.net.request(addr.as_str(), b"ping", 3000) { Some(b) => String.from_utf8_lossy(b.as_slice()), None => String.from("no-answer") }
 }
 
+@operation(desc = "Web のページを取ってくる")
+pub fn web(url: String) -> String {
+    match tsumugi_sdk.http.get(url.as_str()) {
+        Ok(r) => format("{} {} {}", r.status, r.url, r.text()),
+        Err(e) => format("http-error:{}", e),
+    }
+}
+
 @operation(desc = "外部のサーバと TLS でやり取りする")
 pub fn secure(addr: String) -> String {
     match tsumugi_sdk.net.tls_request(addr.as_str(), b"hello\n", 30000) {
@@ -93,6 +101,7 @@ def tcp_server():
 
 DNS_QUERIES = []
 TLS_PORTS = [0, 0]
+HTTP_PORTS = [0, 0]
 
 
 def dns_server():
@@ -193,6 +202,54 @@ def tls_servers(d):
     return files["ca.pem"], ports[0], ports[1]
 
 
+def http_servers(d):
+    """ホストの HTTP と HTTPS のサーバ（HTTPS の証明書は tls_servers が作った試験用の CA の連鎖）。ポートを返す"""
+    import ssl
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    ports = {}
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/hello":
+                body = b"hello web"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://echo.tsumugi.test:%d/chunked" % ports["https"])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/chunked":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in [b"chunked", b"-", b"ok"]:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    h = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(os.path.join(d, "good.pem"), os.path.join(d, "good.key"))
+    s.socket = ctx.wrap_socket(s.socket, server_side=True)
+    for name, srv in [("http", h), ("https", s)]:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        ports[name] = srv.server_address[1]
+    return ports["http"], ports["https"]
+
+
 def write_script(path, rules):
     with open(path, "w", encoding="utf-8") as f:
         for k, v in rules:
@@ -284,6 +341,7 @@ def main():
         f.write(open(os.path.join(KURA, "profiles", "tsumugi", "tsumugi.env")).read().rstrip("\n") + "\nKURA_DNS=10.0.2.2:%d\n" % dport)
     # TLS：信頼する CA は試験用の CA だけ（Kura の /etc/ssl/certs/ca-certificates.crt に入れる）
     ca_pem, TLS_PORTS[0], TLS_PORTS[1] = tls_servers(os.path.dirname(envf))
+    HTTP_PORTS[0], HTTP_PORTS[1] = http_servers(os.path.dirname(envf))
     extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -374,6 +432,13 @@ def main():
         vm.send('/call memo.secure(addr="echo.tsumugi.test:%d")' % TLS_PORTS[1], slow=True)
         vm.expect(r"\[ok\] memo\.secure\(.*\) => .*tls-error:certificate:untrusted-issuer", 300)
         print("ok   tls: TLS 1.3 from a Kura app (RSA chain verified against the CA bundle); an untrusted certificate is refused", flush=True)
+        vm.send('/call memo.web(url="http://echo.tsumugi.test:%d/hello")' % HTTP_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.web\(.*\) => .*200 http://echo\.tsumugi\.test:%d/hello hello web" % HTTP_PORTS[0], 300)
+        vm.send('/call memo.web(url="http://echo.tsumugi.test:%d/redirect")' % HTTP_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.web\(.*\) => .*200 https://echo\.tsumugi\.test:%d/chunked chunked-ok" % HTTP_PORTS[1], 300)
+        vm.send('/call memo.web(url="http://other.tsumugi.test:%d/hello")' % HTTP_PORTS[0], slow=True)
+        vm.expect(r"\[ok\] memo\.web\(.*\) => .*http-error:cannot-resolve", 120)
+        print("ok   http: HTTP and HTTPS (chunked, redirect from http to https) from a Kura app; undeclared hosts are refused", flush=True)
         assert "echo.tsumugi.test" in DNS_QUERIES and "other.tsumugi.test" not in DNS_QUERIES, DNS_QUERIES
         print("ok   net: app with the net permission resolves its declared name over DNS and talks UDP and TCP to it; other names and hosts are refused", flush=True)
         print("ok   edit: AI change delegated to Linux, commit fetched and verified, applied and run on Kura", flush=True)

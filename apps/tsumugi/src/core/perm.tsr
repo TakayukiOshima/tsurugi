@@ -141,7 +141,7 @@ pub fn is_high(kind: &str) -> bool { danger(kind) == "高" }
 /// SDK のモジュールと、それを使うのに必要な権限
 pub fn required_permission(module: &str) -> Option[&'static str] {
     if module == "tsumugi_sdk.files" { Some("user_files") }
-    else if module == "tsumugi_sdk.net" { Some("net") }
+    else if module == "tsumugi_sdk.net" || module == "tsumugi_sdk.http" { Some("net") }
     else if module == "tsumugi_sdk.p2p" { Some("p2p") }
     else if module == "tsumugi_sdk.device" { Some("device") }
     else if module == "tsumugi_sdk.apps" { Some("apps") }
@@ -395,6 +395,9 @@ fn build_must_stay_within_declared_permissions() {
     assert(verify_build(&m).is_ok())
     m.uses.push(String.from("tsumugi_sdk.net"))
     assert(verify_build(&m).unwrap_err().code.as_str() == "undeclared-permission:net")
+    let mut m2 = kakeibo()
+    m2.uses.push(String.from("tsumugi_sdk.http"))
+    assert(verify_build(&m2).unwrap_err().code.as_str() == "undeclared-permission:net")
     m.permissions.push(Perm { kind: String.from("net"), params: Vec.from_slice(&[(String.from("host"), String.from("api.example.com"))]) })
     assert(verify_build(&m).is_ok())
     m.unsafe_blocks = 1

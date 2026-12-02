@@ -1,0 +1,343 @@
+//! HTTP/1.1 のクライアント（RFC 9110・9112）。http と https（p2p_core.tls の TLS 1.3）、Content-Length・chunked・閉じるまでの本文、
+//! 転送（301・302・303・307・308、最大 5 回。https から http へは移らない）。圧縮と接続の再利用はしない（Connection: close）
+
+use p2p_core.platform.{Addr, TcpStream, TcpRead}
+use p2p_core.tls.client.TlsStream
+use p2p_core.tls.x509.Roots
+
+/// 本文の上限（16 MiB）
+pub const MAX_BODY: usize = 16777216
+const MAX_HEADER: usize = 65536
+
+/// URL の部品
+@derive(Clone, Debug, Eq)
+pub struct Url {
+    pub https: bool
+    pub host: String
+    pub port: u16
+    /// パスとクエリ（"/" から始まる）
+    pub path: String
+}
+
+impl Url {
+    pub fn parse(s: &str) -> Option[Url] {
+        let (https, rest) = if s.starts_with("https://") { (true, s.slice(8, s.len())) } else if s.starts_with("http://") { (false, s.slice(7, s.len())) } else { return None }
+        let (auth, path) = match rest.find("/") { Some(i) => (rest.slice(0, i), String.from(rest.slice(i, rest.len()))), None => (rest, String.from("/")) }
+        let auth = match auth.find("@") { Some(_) => return None, None => auth }
+        let path = match path.find("#") { Some(i) => String.from(path.slice(0, i)), None => path }
+        let default = if https { 443u16 } else { 80u16 }
+        let (host, port) = if auth.starts_with("[") {
+            let e = auth.find("]")?
+            let h = auth.slice(1, e)
+            let r = auth.slice(e + 1, auth.len())
+            (String.from(h), if r.is_empty() { default } else if r.starts_with(":") { r.slice(1, r.len()).parse[u16]().ok()? } else { return None })
+        } else {
+            match auth.find(":") { Some(i) => (String.from(auth.slice(0, i)), auth.slice(i + 1, auth.len()).parse[u16]().ok()?), None => (String.from(auth), default) }
+        }
+        if host.is_empty() { return None }
+        Some(Url { https: https, host: host, port: port, path: if path.is_empty() { String.from("/") } else { path } })
+    }
+
+    /// 接続先（"名前:ポート" か "[v6]:ポート"）
+    pub fn target(&self) -> String { if self.host.contains(":") { format("[{}]:{}", self.host, self.port) } else { format("{}:{}", self.host, self.port) } }
+
+    /// Host ヘッダの値
+    pub fn host_header(&self) -> String {
+        let h = if self.host.contains(":") { format("[{}]", self.host) } else { self.host.clone() }
+        if (self.https && self.port == 443u16) || (!self.https && self.port == 80u16) { h } else { format("{}:{}", h, self.port) }
+    }
+
+    /// Location の値を、この URL を基準に解決する（絶対 URL・"/" から始まるパス・相対パス）
+    pub fn join(&self, loc: &str) -> Option[Url] {
+        if loc.starts_with("http://") || loc.starts_with("https://") { return Url.parse(loc) }
+        if loc.starts_with("//") { return Url.parse(format("{}:{}", if self.https { "https" } else { "http" }, loc).as_str()) }
+        let mut u = self.clone()
+        if loc.starts_with("/") { u.path = String.from(loc) } else {
+            let base = match self.path.find("?") { Some(i) => self.path.slice(0, i), None => self.path.as_str() }
+            let b = base.as_bytes()
+            let mut k = b.len()
+            while k > 0 && b[k - 1] != 47u8 { k -= 1 }
+            u.path = format("{}{}", base.slice(0, k), loc)
+        }
+        Some(u)
+    }
+}
+
+/// 応答
+@derive(Clone, Debug)
+pub struct Response {
+    pub status: u16
+    pub reason: String
+    pub headers: Vec[(String, String)]
+    pub body: Vec[u8]
+    /// 転送のあとの最終的な URL
+    pub url: String
+}
+
+fn lower(s: &str) -> String {
+    let mut o = String.new()
+    for b in s.as_bytes().iter() { o.push(if *b >= 65u8 && *b <= 90u8 { (*b + 32u8) as char } else { *b as char }) }
+    o
+}
+
+impl Response {
+    /// ヘッダの値（名前の大文字と小文字は区別しない。最初のもの）
+    pub fn header(&self, name: &str) -> Option[String] {
+        let n = lower(name)
+        for h in self.headers.iter() { if lower(h.0.as_str()) == n { return Some(h.1.clone()) } }
+        None
+    }
+    pub fn text(&self) -> String { String.from_utf8_lossy(self.body.as_slice()) }
+}
+
+/// 要求
+@derive(Clone, Debug)
+pub struct Request {
+    pub method: String
+    pub url: String
+    pub headers: Vec[(String, String)]
+    pub body: Vec[u8]
+    pub timeout_ms: u64
+    pub max_redirects: u32
+}
+
+impl Request {
+    pub fn new(method: &str, url: &str) -> Request {
+        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5 }
+    }
+    pub fn header(mut self, name: &str, value: &str) -> Request { self.headers.push((String.from(name), String.from(value))); self }
+    pub fn body(mut self, b: &[]u8) -> Request { self.body = Vec.from_slice(b); self }
+    pub fn timeout_ms(mut self, ms: u64) -> Request { self.timeout_ms = ms; self }
+
+    /// 送って応答を受け取る（転送をたどる）
+    pub fn send(&self) -> Result[Response, String] {
+        let mut url = match Url.parse(self.url.as_str()) { Some(u) => u, None => return Err(String.from("bad-url")) }
+        let mut method = self.method.clone()
+        let mut body = self.body.clone()
+        let mut n = 0u32
+        loop {
+            let mut r = once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms)?
+            let s = r.status
+            if (s == 301u16 || s == 302u16 || s == 303u16 || s == 307u16 || s == 308u16) && n < self.max_redirects {
+                let loc = match r.header("location") { Some(l) => l, None => return Ok(r) }
+                let next = match url.join(loc.trim()) { Some(u) => u, None => return Err(String.from("bad-redirect")) }
+                if url.https && !next.https { return Err(String.from("redirect-to-insecure-http")) }
+                // 303 と、POST への 301・302 は GET に変える（本文は送らない）
+                if s == 303u16 || ((s == 301u16 || s == 302u16) && method.as_str() == "POST") { method = String.from("GET"); body = Vec.new() }
+                url = next
+                n += 1
+                continue
+            }
+            r.url = format("{}://{}{}", if url.https { "https" } else { "http" }, url.host_header(), url.path)
+            return Ok(r)
+        }
+    }
+}
+
+pub fn get(url: &str) -> Result[Response, String] { Request.new("GET", url).send() }
+pub fn post(url: &str, content_type: &str, body: &[]u8) -> Result[Response, String] { Request.new("POST", url).header("Content-Type", content_type).body(body).send() }
+
+// ---------------- 1 回のやり取り ----------------
+
+enum Conn { Plain(TcpStream), Tls(TlsStream) }
+
+impl Conn {
+    fn write_all(&mut self, d: &[]u8) -> bool { match self { Conn.Plain(t) => t.write_all(d), Conn.Tls(t) => t.write_all(d) } }
+    fn read(&mut self, ms: u64) -> TcpRead { match self { Conn.Plain(t) => t.read(ms as i32), Conn.Tls(t) => t.read(ms) } }
+    fn close(&mut self) { match self { Conn.Plain(t) => t.shutdown_write(), Conn.Tls(t) => t.close() } }
+}
+
+/// 要求の文面
+pub fn encode_request(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8) -> Vec[u8] {
+    let mut s = format("{} {} HTTP/1.1\r\nHost: {}\r\n", method, url.path, url.host_header())
+    let mut has_ua = false
+    let mut has_accept = false
+    for h in headers.iter() {
+        let n = lower(h.0.as_str())
+        if n.as_str() == "host" || n.as_str() == "content-length" || n.as_str() == "connection" || n.as_str() == "transfer-encoding" { continue }
+        if h.0.contains("\r") || h.0.contains("\n") || h.1.contains("\r") || h.1.contains("\n") { continue }
+        if n.as_str() == "user-agent" { has_ua = true }
+        if n.as_str() == "accept-encoding" { has_accept = true }
+        s.push_str(format("{}: {}\r\n", h.0, h.1).as_str())
+    }
+    if !has_ua { s.push_str("User-Agent: tsumugi/0.1\r\n") }
+    if !has_accept { s.push_str("Accept-Encoding: identity\r\n") }
+    if !body.is_empty() || method == "POST" || method == "PUT" || method == "PATCH" { s.push_str(format("Content-Length: {}\r\n", body.len()).as_str()) }
+    s.push_str("Connection: close\r\n\r\n")
+    let mut v = Vec.from_slice(s.as_bytes())
+    v.extend_from_slice(body)
+    v
+}
+
+fn find_crlf2(b: &[]u8) -> Option[usize] {
+    let mut i = 0usize
+    while i + 3 < b.len() { if b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8 { return Some(i) }; i += 1 }
+    None
+}
+
+/// 状態行とヘッダ（"\r\n\r\n" の手前まで）を読む
+pub fn parse_head(h: &[]u8) -> Option[(u16, String, Vec[(String, String)])] {
+    let text = String.from_utf8_lossy(h)
+    let mut lines = text.split("\r\n")
+    let status = lines.next()?
+    if !status.starts_with("HTTP/1.") { return None }
+    let sp = status.find(" ")?
+    let rest = status.slice(sp + 1, status.len())
+    let code = rest.slice(0, if rest.len() >= 3 { 3 } else { rest.len() }).parse[u16]().ok()?
+    let reason = String.from(if rest.len() > 4 { rest.slice(4, rest.len()) } else { "" })
+    let mut hs = Vec.new()
+    for l in lines {
+        if l.is_empty() { continue }
+        let c = l.find(":")?
+        hs.push((String.from(l.slice(0, c).trim()), String.from(l.slice(c + 1, l.len()).trim())))
+    }
+    Some((code, reason, hs))
+}
+
+/// chunked の本文を解く。足りなければ None（続きを読む）、壊れていれば Err
+pub fn dechunk(b: &[]u8) -> Result[Option[Vec[u8]], String] {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    loop {
+        let mut j = i
+        while j + 1 < b.len() && !(b[j] == 13u8 && b[j + 1] == 10u8) { j += 1 }
+        if j + 1 >= b.len() { return Ok(None) }
+        let line = String.from_utf8_lossy(&b[i..j])
+        let hexpart = match line.find(";") { Some(k) => String.from(line.slice(0, k).trim()), None => String.from(line.trim()) }
+        let mut n = 0usize
+        if hexpart.is_empty() { return Err(String.from("bad-chunk")) }
+        for c in hexpart.as_bytes().iter() {
+            let d = if *c >= 48u8 && *c <= 57u8 { *c - 48u8 } else if *c >= 97u8 && *c <= 102u8 { *c - 87u8 } else if *c >= 65u8 && *c <= 70u8 { *c - 55u8 } else { return Err(String.from("bad-chunk")) }
+            n = n * 16 + d as usize
+            if n > MAX_BODY { return Err(String.from("body-too-large")) }
+        }
+        i = j + 2
+        if n == 0 {
+            // 末尾のヘッダ（trailer）を空行まで読み飛ばす
+            loop {
+                let mut k = i
+                while k + 1 < b.len() && !(b[k] == 13u8 && b[k + 1] == 10u8) { k += 1 }
+                if k + 1 >= b.len() { return Ok(None) }
+                if k == i { return Ok(Some(out)) }
+                i = k + 2
+            }
+        }
+        if i + n + 2 > b.len() { return Ok(None) }
+        out.extend_from_slice(&b[i..i + n])
+        if out.len() > MAX_BODY { return Err(String.from("body-too-large")) }
+        i += n + 2
+    }
+}
+
+fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64) -> Result[Response, String] {
+    let deadline = std.time.unix_ms() + timeout_ms
+    let mut c = if url.https {
+        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
+        Conn.Tls(TlsStream.connect(&addr, url.host.as_str(), &Roots.system(), timeout_ms)?)
+    } else {
+        let addr = match Addr.resolve(url.target().as_str()) { Some(a) => a, None => return Err(String.from("cannot-resolve")) }
+        match TcpStream.connect(&addr, timeout_ms as i32) { Some(t) => Conn.Plain(t), None => return Err(String.from("tcp-connect-failed")) }
+    }
+    if !c.write_all(encode_request(url, method, headers, body).as_slice()) { return Err(String.from("write-failed")) }
+    let mut buf = Vec[u8].new()
+    let mut eof = false
+    let mut head: Option[(u16, String, Vec[(String, String)], usize)] = None
+    loop {
+        // ヘッダがそろったら、本文の終わりを判断する
+        if head.is_none() {
+            match find_crlf2(buf.as_slice()) {
+                Some(e) => match parse_head(&buf.as_slice()[0..e]) {
+                    Some((st, rs, hs)) => head = Some((st, rs, hs, e + 4)),
+                    None => return Err(String.from("bad-response")),
+                },
+                None => { if buf.len() > MAX_HEADER { return Err(String.from("header-too-large")) } }
+            }
+            // 1xx（100 Continue など）は読み飛ばす
+            match &head { Some(h) => if h.0 >= 100u16 && h.0 < 200u16 { let n = h.3; buf.drain_front(n); head = None; continue }, None => {} }
+        }
+        match &head {
+            Some((st, rs, hs, start)) => {
+                let resp = Response { status: *st, reason: rs.clone(), headers: hs.clone(), body: Vec.new(), url: String.new() }
+                let rest = &buf.as_slice()[*start..buf.len()]
+                let no_body = method == "HEAD" || *st == 204u16 || *st == 304u16
+                if no_body { c.close(); return Ok(resp) }
+                let te = resp.header("transfer-encoding").map(|v| lower(v.as_str())).unwrap_or(String.new())
+                if te.contains("chunked") {
+                    match dechunk(rest)? { Some(b) => { c.close(); let mut r = resp; r.body = b; return Ok(r) }, None => {} }
+                } else {
+                    match resp.header("content-length") {
+                        Some(l) => {
+                            let n = match l.trim().parse[usize]() { Ok(n) => n, Err(_) => return Err(String.from("bad-content-length")) }
+                            if n > MAX_BODY { return Err(String.from("body-too-large")) }
+                            if rest.len() >= n { c.close(); let mut r = resp; r.body = Vec.from_slice(&rest[0..n]); return Ok(r) }
+                        }
+                        None => { if eof { let mut r = resp; r.body = Vec.from_slice(rest); return Ok(r) } }
+                    }
+                }
+                if eof { return Err(String.from("truncated-response")) }
+                if rest.len() > MAX_BODY + MAX_HEADER { return Err(String.from("body-too-large")) }
+            }
+            None => { if eof { return Err(String.from("no-response")) } }
+        }
+        let now = std.time.unix_ms()
+        if now >= deadline { return Err(String.from("timeout")) }
+        match c.read(deadline - now) {
+            TcpRead.Data(d) => buf.extend_from_slice(d.as_slice()),
+            TcpRead.Eof => eof = true,
+            TcpRead.Timeout => return Err(String.from("timeout")),
+            TcpRead.Error => { if head.is_some() { eof = true } else { return Err(String.from("connection-error")) } }
+        }
+    }
+}
+
+@test
+fn urls_and_parsing() {
+    let u = Url.parse("https://example.com/a/b?x=1#frag").unwrap()
+    assert(u.https && u.host.as_str() == "example.com" && u.port == 443u16 && u.path.as_str() == "/a/b?x=1")
+    let v = Url.parse("http://[::1]:8080").unwrap()
+    assert(!v.https && v.host.as_str() == "::1" && v.port == 8080u16 && v.path.as_str() == "/" && v.target().as_str() == "[::1]:8080" && v.host_header().as_str() == "[::1]:8080")
+    assert(Url.parse("ftp://x/").is_none() && Url.parse("http://user@x/").is_none() && Url.parse("http://:80/").is_none())
+    assert(u.join("/c").unwrap().path.as_str() == "/c" && u.join("d").unwrap().path.as_str() == "/a/d" && u.join("http://other/").unwrap().host.as_str() == "other")
+    let req = String.from_utf8_lossy(encode_request(&Url.parse("http://h:81/p").unwrap(), "POST", &Vec.from_slice(&[(String.from("X-A"), String.from("1")), (String.from("Bad"), String.from("a\r\nInjected: 1"))]), b"body").as_slice())
+    assert(req.starts_with("POST /p HTTP/1.1\r\nHost: h:81\r\nX-A: 1\r\n") && req.contains("Content-Length: 4\r\n") && !req.contains("Injected") && req.ends_with("\r\n\r\nbody"))
+    let (st, rs, hs) = parse_head(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-Y:  z ").unwrap()
+    assert(st == 404u16 && rs.as_str() == "Not Found" && hs.len() == 2 && hs[1].1.as_str() == "z")
+    assert(dechunk(b"4\r\nWiki\r\n5;ext\r\npedia\r\n0\r\nT: 1\r\n\r\n").unwrap().unwrap() == Vec.from_slice(b"Wikipedia"))
+    assert(dechunk(b"4\r\nWiki\r\n5\r\nped").unwrap().is_none())
+    assert(dechunk(b"zz\r\n").is_err())
+}
+
+/// 相互接続の試験（tests/http_interop.py が Python のサーバを立て、環境変数で場所を渡す。なければ何もしない）
+@test
+fn http_interop_with_python() {
+    let hp = match std.env.var("HTTP_TEST_PORT") { Some(p) => p, None => return }
+    let sp = std.env.var("HTTPS_TEST_PORT").unwrap()
+    let base = format("http://127.0.0.1:{}", hp)
+    let sbase = format("https://localhost:{}", sp)
+    let r = get(format("{}/hello", base).as_str()).unwrap()
+    assert(r.status == 200u16 && r.text().as_str() == "hello" && r.header("content-type").unwrap().as_str() == "text/plain")
+    let r = get(format("{}/chunked", base).as_str()).unwrap()
+    println("chunked: {} bytes, transfer-encoding {:?}", r.body.len(), r.header("Transfer-Encoding"))
+    assert(r.status == 200u16 && r.body.len() == 6000 && r.header("transfer-encoding").unwrap().as_str() == "chunked")
+    let r = get(format("{}/close", base).as_str()).unwrap()
+    assert(r.text().as_str() == "until close")
+    let r = post(format("{}/echo", base).as_str(), "application/json", b"{\"a\":1}").unwrap()
+    assert(r.status == 200u16 && r.text().as_str() == "application/json {\"a\":1}")
+    let r = get(format("{}/big", base).as_str()).unwrap()
+    assert(r.body.len() == 1048576 && r.body[1048575] == 98u8)
+    let r = get(format("{}/redirect", base).as_str()).unwrap()
+    assert(r.status == 200u16 && r.text().as_str() == "hello" && r.url.ends_with("/hello"))
+    let r = get(format("{}/missing", base).as_str()).unwrap()
+    assert(r.status == 404u16)
+    let r = Request.new("HEAD", format("{}/big", base).as_str()).send().unwrap()
+    assert(r.status == 200u16 && r.body.is_empty())
+    // https（試験用の CA を TSUMUGI_TLS_CA で信頼する）
+    let r = get(format("{}/hello", sbase).as_str()).unwrap()
+    assert(r.status == 200u16 && r.text().as_str() == "hello")
+    let r = get(format("{}/chunked", sbase).as_str()).unwrap()
+    assert(r.body.len() == 6000)
+    let r = get(format("{}/tohttps", base).as_str()).unwrap()
+    assert(r.status == 200u16 && r.url.starts_with("https://") && r.text().as_str() == "hello")
+    assert(get(format("{}/tohttp", sbase).as_str()).unwrap_err().as_str() == "redirect-to-insecure-http")
+    assert(get(format("https://127.0.0.1:{}/hello", sp).as_str()).unwrap_err().as_str() == "certificate:name-mismatch")
+}
