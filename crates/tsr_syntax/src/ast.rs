@@ -417,7 +417,8 @@ pub enum ExprKind {
     ArrayRepeat(Box<Expr>, Box<Expr>),
     Try(Box<Expr>),
     Range { lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, inclusive: bool },
-    Closure { params: Vec<ClosureParam>, ret: Option<Type>, body: Box<Expr> },
+    /// `move` を付けたクロージャは捕捉する変数をすべて値で取り込む
+    Closure { params: Vec<ClosureParam>, ret: Option<Type>, body: Box<Expr>, is_move: bool },
     Await(Box<Expr>),
     /// match の腕などに書かれた代入（値は ()）
     Assign { lhs: Box<Expr>, op: Option<BinOp>, rhs: Box<Expr> },

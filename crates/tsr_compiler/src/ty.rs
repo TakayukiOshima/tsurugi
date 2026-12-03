@@ -176,7 +176,8 @@ pub enum TyKind {
     Adt(DefId, Substs),
     FnDef(DefId, Substs),
     FnPtr(Rc<FnPtrSig>),
-    /// クロージャ：定義元のDefId（関数）と本体内の式番号、外側のジェネリクス引数
+    /// クロージャ：定義元のDefId（関数）と本体内の式番号。代入は外側のジェネリクス引数の後に、
+    /// 捕捉した変数の型を並べたタプル（環境のフィールド）を1つ加えたもの
     Closure(DefId, u32, Substs),
     Param(u32, Rc<str>),
     /// <Self as Trait>.Name ：トレイト DefId、トレイト引数（[0]は Self）、関連型 DefId
@@ -189,7 +190,59 @@ pub enum TyKind {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Ty(pub Rc<TyKind>);
 
+/// クロージャの呼出し方（捕捉した変数の使い方から決まる）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ClosureKind {
+    /// 共有参照を通して呼べる
+    Fn,
+    /// 可変参照を通して呼べる（捕捉した変数を書き換える）
+    FnMut,
+    /// 値として1回だけ呼べる（捕捉した変数を消費する）
+    FnOnce,
+}
+
+impl ClosureKind {
+    pub fn trait_name(self) -> &'static str {
+        match self {
+            ClosureKind::Fn => "Fn",
+            ClosureKind::FnMut => "FnMut",
+            ClosureKind::FnOnce => "FnOnce",
+        }
+    }
+    /// このクロージャがトレイト `want` を満たすか（Fn ⊂ FnMut ⊂ FnOnce）
+    pub fn satisfies(self, want: ClosureKind) -> bool {
+        self <= want
+    }
+}
+
+/// 型検査が決めたクロージャのシグネチャ（定義元のジェネリクスで書かれる）
+#[derive(Clone, Debug)]
+pub struct ClosureSig {
+    pub inputs: Vec<Ty>,
+    pub output: Ty,
+    pub kind: ClosureKind,
+    /// 捕捉した変数がある（本体は環境を第1引数に取る）
+    pub has_env: bool,
+}
+
 impl Ty {
+    /// クロージャ型の環境（捕捉した変数の型）
+    pub fn closure_upvars(&self) -> Option<Vec<Ty>> {
+        match self.kind() {
+            TyKind::Closure(_, _, s) => match s.last() {
+                Some(GenericArg::Ty(t)) => match t.kind() {
+                    TyKind::Tuple(v) => Some(v.clone()),
+                    _ => Some(vec![]),
+                },
+                _ => Some(vec![]),
+            },
+            _ => None,
+        }
+    }
+    /// クロージャ型と同じ配置を持つタプル型
+    pub fn closure_env_tuple(&self) -> Option<Ty> {
+        self.closure_upvars().map(|v| Ty::new(TyKind::Tuple(v)))
+    }
     pub fn new(k: TyKind) -> Ty {
         Ty(Rc::new(k))
     }
@@ -512,7 +565,15 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             write!(f, "{}", names(*d))?;
             write_substs(f, s, names)
         }
-        TyKind::FnDef(d, _) => write!(f, "fn {}", names(*d)),
+        TyKind::FnDef(d, s) => {
+            let n = names(*d);
+            write!(f, "fn {}", n)?;
+            // 内部表現（Debug、記号名の生成に使う）では代入も区別する
+            if n.starts_with('#') {
+                write_substs(f, s, names)?;
+            }
+            Ok(())
+        }
         TyKind::FnPtr(sig) => {
             write!(f, "fn(")?;
             for (i, t) in sig.inputs.iter().enumerate() {
@@ -528,7 +589,17 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             }
             Ok(())
         }
-        TyKind::Closure(..) => write!(f, "{{closure}}"),
+        TyKind::Closure(d, e, s) => {
+            let n = names(*d);
+            if n.starts_with('#') {
+                // 内部表現：定義元・式番号・代入（捕捉した変数の型を含む）で区別する
+                write!(f, "{{closure{}:{}", n, e)?;
+                write_substs(f, s, names)?;
+                write!(f, "}}")
+            } else {
+                write!(f, "{{closure}}")
+            }
+        }
         TyKind::Param(_, n) => write!(f, "{}", n),
         TyKind::Projection(_tr, s, a) => {
             if let Some(GenericArg::Ty(st)) = s.first() {

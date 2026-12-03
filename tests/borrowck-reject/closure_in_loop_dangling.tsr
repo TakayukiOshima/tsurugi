@@ -1,0 +1,10 @@
+// expect: error E3018
+// §5.11 ループ内の局所変数を借用するクロージャ
+fn main() {
+    let mut fs = Vec.new()
+    for i in 0..3 {
+        let x = i * 2
+        fs.push(|| x)
+    }
+    println("{}", fs.len())
+}

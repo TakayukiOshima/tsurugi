@@ -34,16 +34,29 @@ impl[T, E] Result[T, E] {
             Err(e) => Err(e)
         }
     }
-    pub fn map[U](self, f: fn(T) -> U) -> Result[U, E] {
+    pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Result[U, E] {
         match self {
             Ok(v) => Ok(f(v))
             Err(e) => Err(e)
         }
     }
-    pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F] {
+    pub fn map_err[G, F: FnOnce(E) -> G](self, f: F) -> Result[T, G] {
         match self {
             Ok(v) => Ok(v)
             Err(e) => Err(f(e))
+        }
+    }
+    pub fn and_then[U, F: FnOnce(T) -> Result[U, E]](self, f: F) -> Result[U, E] {
+        match self {
+            Ok(v) => f(v)
+            Err(e) => Err(e)
+        }
+    }
+    /// Err なら f(e) の結果を返す
+    pub fn unwrap_or_else[F: FnOnce(E) -> T](self, f: F) -> T {
+        match self {
+            Ok(v) => v
+            Err(e) => f(e)
         }
     }
 }

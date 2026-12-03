@@ -90,7 +90,8 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 trait Iterator {
     type Item
     fn next(&mut self) -> Option[Self.Item]
-    // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all to_vec
+    // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all
+    //               for_each find position to_vec
 }
 trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
 ```
@@ -98,7 +99,8 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
 3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、`str.chars()`・`split()` など。
 
-> **[v0.1 実装]** 捕捉するクロージャがないため、`map`・`filter` などに渡す関数は関数ポインタ（捕捉のないクロージャ）に限られる。
+4. クロージャを受け取るメソッドの境界：`map[B, F: FnMut(Self.Item) -> B]`、`filter[P: FnMut(&Self.Item) -> bool]`、`fold[B, F: FnMut(B, Self.Item) -> B]`、`any`・`all`・`find`・`position`（`FnMut`）、`for_each[F: FnMut(Self.Item)]`。`map`・`filter` は適合子 `Map[I, F]`・`Filter[I, P]` を返す。
+5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`（`FnMut`。`Vec[T]` でも使える）。
 
 ## 13.8 メモリとポインタ
 

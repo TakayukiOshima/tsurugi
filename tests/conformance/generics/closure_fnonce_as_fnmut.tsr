@@ -1,0 +1,12 @@
+// expect: error E2020
+// §5.11 FnOnce クロージャは FnMut を要求する引数に渡せない
+fn twice[F: FnMut() -> usize](mut f: F) -> usize {
+    f() + f()
+}
+fn main() {
+    let s = String.from("a")
+    println("{}", twice(move || {
+        let t = s
+        t.len()
+    }))
+}

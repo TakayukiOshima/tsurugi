@@ -1,0 +1,51 @@
+// §5.11 メソッド内の self 捕捉、ジェネリック、? 演算子、comptime、move
+struct Counter { step: i32, total: i32 }
+impl Counter {
+    fn run(&mut self, n: i32) {
+        let step = self.step
+        let mut bump = || self.total += step
+        let mut i = 0
+        while i < n {
+            bump()
+            i += 1
+        }
+    }
+    fn scaled(&self) -> Vec[i32] {
+        (1..4).map(|x| x * self.step).to_vec()
+    }
+}
+fn once[F: FnOnce() -> i32](f: F) -> i32 { f() }
+fn tag[T: Clone + Debug](x: T) -> String {
+    let show = || format("<{:?}>", x.clone())
+    show()
+}
+fn parse_all(items: &[]&str) -> Result[Vec[i32], std.str.ParseIntError] {
+    let mut out = Vec.new()
+    let mut add = |s: &str| -> Result[(), std.str.ParseIntError] {
+        out.push(s.parse[i32]()?)
+        Ok(())
+    }
+    for s in items {
+        add(*s)?
+    }
+    Ok(out)
+}
+const SQUARES: i32 = comptime {
+    let k = 2
+    (1..4).map(|x| x * k).fold(0, |a, b| a + b)
+}
+fn main() {
+    let mut c = Counter { step: 3, total: 0 }
+    c.run(4)
+    println("{} {:?}", c.total, c.scaled())
+    println("{} {}", once(|| 1), once(|| 2))
+    println("{} {}", tag(5), tag("s"))
+    println("{:?}", parse_all(&["1", "2"]))
+    println("{}", parse_all(&["1", "x"]).is_err())
+    let x = 5
+    let f = move || x + 1
+    println("{} {}", f(), x)
+    println("{}", SQUARES)
+    let len = |s: &str| s.len()
+    println("{}", len("abc"))
+}

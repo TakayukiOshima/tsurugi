@@ -136,6 +136,42 @@ impl Tcx {
                 None => SelectResult::Ambiguous,
             };
         }
+        // Fn・FnMut・FnOnce：クロージャ・関数・関数ポインタとそれらへの参照に組込みの実装がある
+        if let Some(want) = self.fn_trait_kind(tr.def) {
+            if !matches!(self_ty.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
+                let Some((inputs, output, kind)) = self.callable_sig(inf, env, &self_ty, depth) else { return SelectResult::NoImpl };
+                if !kind.satisfies(want) {
+                    return SelectResult::NoImpl;
+                }
+                let mut probe = inf.clone();
+                let want_args = match tr.substs.get(1) {
+                    Some(GenericArg::Ty(t)) => self.normalize(&mut probe, env, t),
+                    _ => return SelectResult::NoImpl,
+                };
+                let want_ret = match tr.substs.get(2) {
+                    Some(GenericArg::Ty(t)) => self.normalize(&mut probe, env, t),
+                    _ => return SelectResult::NoImpl,
+                };
+                // 推論変数を含むため正規化できない関連型が残っていれば、後でもう一度試す
+                let mut unresolved = false;
+                for t in [&want_args, &want_ret] {
+                    probe.resolve(t).walk(&mut |x| {
+                        if matches!(x.kind(), TyKind::Projection(..)) {
+                            unresolved = true;
+                        }
+                    });
+                }
+                if unresolved {
+                    return SelectResult::Ambiguous;
+                }
+                let args = Ty::new(TyKind::Tuple(inputs));
+                if probe.unify(&want_args, &args).is_err() || probe.unify(&want_ret, &output).is_err() {
+                    return SelectResult::NoImpl;
+                }
+                *inf = probe;
+                return SelectResult::Ok(Selection::Builtin);
+            }
+        }
         // dyn Trait
         if let TyKind::Dyn(d, _) = self_ty.kind() {
             let mut all = vec![];
@@ -204,6 +240,67 @@ impl Tcx {
                 SelectResult::Ok(Selection::Impl(imp, fresh))
             }
             _ => SelectResult::Ambiguous,
+        }
+    }
+
+    /// トレイトが Fn・FnMut・FnOnce のどれか
+    pub fn fn_trait_kind(&self, tr: DefId) -> Option<ClosureKind> {
+        if self.is_lang(tr, "Fn") {
+            Some(ClosureKind::Fn)
+        } else if self.is_lang(tr, "FnMut") {
+            Some(ClosureKind::FnMut)
+        } else if self.is_lang(tr, "FnOnce") {
+            Some(ClosureKind::FnOnce)
+        } else {
+            None
+        }
+    }
+
+    /// 呼び出せる型の（引数の型, 戻り値の型, 呼出し方）。呼び出せなければ None
+    pub fn callable_sig(&self, inf: &mut InferTables, env: &ParamEnv, t: &Ty, depth: u32) -> Option<(Vec<Ty>, Ty, ClosureKind)> {
+        if depth > 16 {
+            return None;
+        }
+        let t = inf.shallow(t);
+        match t.kind() {
+            TyKind::Closure(d, e, s) => {
+                let sig = self.closure_sigs.borrow().get(&(*d, *e)).cloned()?;
+                let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
+                Some((inputs, erase_regions(&subst(&sig.output, s)), sig.kind))
+            }
+            TyKind::FnPtr(sig) => Some((sig.inputs.clone(), sig.output.clone(), ClosureKind::Fn)),
+            TyKind::FnDef(d, s) if matches!(self.def(*d).kind, DefKind::Fn | DefKind::AssocFn) => {
+                let sig = self.fn_sig(*d);
+                let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
+                Some((inputs, erase_regions(&subst(&sig.output, s)), ClosureKind::Fn))
+            }
+            TyKind::Ref(_, m, inner) => {
+                let (i, o, k) = self.callable_sig(inf, env, inner, depth + 1)?;
+                match m {
+                    // &F は F: Fn のときに限り呼べる。&mut F は F: FnMut のとき
+                    Mutbl::Not if k == ClosureKind::Fn => Some((i, o, ClosureKind::Fn)),
+                    Mutbl::Mut if k != ClosureKind::FnOnce => Some((i, o, ClosureKind::FnMut)),
+                    _ => None,
+                }
+            }
+            TyKind::Param(..) | TyKind::Projection(..) => {
+                // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）
+                let mut best: Option<(Vec<Ty>, Ty, ClosureKind)> = None;
+                for p in &env.preds {
+                    let Some(k) = self.fn_trait_kind(p.def) else { continue };
+                    if p.self_ty() != t {
+                        continue;
+                    }
+                    let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (p.substs.get(1), p.substs.get(2)) else { continue };
+                    let a = self.normalize(inf, env, a);
+                    let TyKind::Tuple(ins) = a.kind() else { continue };
+                    if best.as_ref().map(|b| k < b.2).unwrap_or(true) {
+                        best = Some((ins.clone(), self.normalize(inf, env, r), k));
+                    }
+                }
+                best
+            }
+            _ => None,
         }
     }
 

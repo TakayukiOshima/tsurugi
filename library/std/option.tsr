@@ -51,15 +51,29 @@ impl[T] Option[T] {
     pub fn take(&mut self) -> Option[T] {
         std.mem.replace(self, None)
     }
-    pub fn map[U](self, f: fn(T) -> U) -> Option[U] {
+    pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Option[U] {
         match self {
             Some(v) => Some(f(v))
             None => None
         }
     }
-    pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U] {
+    pub fn and_then[U, F: FnOnce(T) -> Option[U]](self, f: F) -> Option[U] {
         match self {
             Some(v) => f(v)
+            None => None
+        }
+    }
+    /// None なら f の結果を返す（f は必要なときだけ呼ばれる）
+    pub fn unwrap_or_else[F: FnOnce() -> T](self, f: F) -> T {
+        match self {
+            Some(v) => v
+            None => f()
+        }
+    }
+    /// p が true を返す Some だけを残す
+    pub fn filter[P: FnOnce(&T) -> bool](self, p: P) -> Option[T] {
+        match self {
+            Some(v) => if p(&v) { Some(v) } else { None }
             None => None
         }
     }

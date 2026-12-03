@@ -1,0 +1,8 @@
+// expect: error E3001
+// §5.11 move で捕捉した変数は使えない
+fn main() {
+    let s = String.from("a")
+    let f = move || s.len()
+    println("{}", s.len())
+    println("{}", f())
+}

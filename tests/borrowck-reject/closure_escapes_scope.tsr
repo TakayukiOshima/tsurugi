@@ -1,0 +1,10 @@
+// expect: error E3003
+// §5.11 捕捉した変数より長く生きるクロージャ
+fn id[F: Fn() -> i32](f: F) -> F { f }
+fn main() {
+    let g = {
+        let x = 1
+        id(|| x)
+    }
+    println("{}", g())
+}

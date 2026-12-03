@@ -1,0 +1,7 @@
+// expect: error E3011
+// §5.11 FnMut クロージャを mut でない変数から呼ぶ
+fn main() {
+    let mut c = 0
+    let f = || c += 1
+    f()
+}

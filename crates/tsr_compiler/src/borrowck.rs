@@ -70,6 +70,8 @@ impl BitSet {
 struct MovePath {
     local: Local,
     fields: Vec<u32>,
+    /// このパスが表す場所（フィールドの型付き）
+    place: Place,
     parent: Option<usize>,
     children: Vec<usize>,
 }
@@ -81,11 +83,11 @@ struct MoveData {
 }
 
 impl MoveData {
-    fn new(body: &Body) -> MoveData {
+    fn new(tcx: &Tcx, body: &Body) -> MoveData {
         let mut md = MoveData { paths: vec![], index: HashMap::new(), local_root: vec![] };
         for l in 0..body.locals.len() {
             let id = md.paths.len();
-            md.paths.push(MovePath { local: l as Local, fields: vec![], parent: None, children: vec![] });
+            md.paths.push(MovePath { local: l as Local, fields: vec![], place: Place::local(l as Local), parent: None, children: vec![] });
             md.index.insert((l as Local, vec![]), id);
             md.local_root.push(id);
         }
@@ -104,6 +106,29 @@ impl MoveData {
         }
         for p in places {
             md.path_of(&p, true);
+        }
+        // フィールドのパスがある場所には、兄弟のフィールドすべてのパスを作る。部分的にムーブされた値を
+        // 解放するとき、残ったフィールドを1つずつ解放するために必要
+        let mut i = 0;
+        while i < md.paths.len() {
+            if let Some(parent) = md.paths[i].parent {
+                if md.paths[parent].children.len() == 1 || md.paths[parent].children.first() == Some(&i) {
+                    let pp = md.paths[parent].place.clone();
+                    let pt = place_ty(body, tcx, &pp);
+                    let ftys: Vec<Ty> = match pt.kind() {
+                        TyKind::Tuple(v) => v.clone(),
+                        TyKind::Closure(..) => pt.closure_upvars().unwrap_or_default(),
+                        TyKind::Adt(d, sub) if !tcx.adt(*d).is_enum => {
+                            tcx.adt(*d).variants[0].fields.iter().map(|f| erase_regions(&subst(&f.ty, sub))).collect()
+                        }
+                        _ => vec![],
+                    };
+                    for (fi, ft) in ftys.into_iter().enumerate() {
+                        md.path_of(&pp.field(fi as u32, ft), true);
+                    }
+                }
+            }
+            i += 1;
         }
         md
     }
@@ -129,7 +154,8 @@ impl MoveData {
                                 return Some(cur);
                             }
                             let id = self.paths.len();
-                            self.paths.push(MovePath { local: p.local, fields: fields.clone(), parent: Some(cur), children: vec![] });
+                            let place = Place { local: p.local, proj: p.proj[..fields.len()].to_vec().into() };
+                            self.paths.push(MovePath { local: p.local, fields: fields.clone(), place, parent: Some(cur), children: vec![] });
                             self.paths[cur].children.push(id);
                             self.index.insert(key, id);
                             id
@@ -552,6 +578,7 @@ impl<'a> Checker<'a> {
             }
             (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
+            (TyKind::Closure(_, _, sa), TyKind::Closure(_, _, sb)) => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::Dyn(_, sa), TyKind::Dyn(_, sb)) => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Tuple(x), TyKind::Tuple(y)) => {
@@ -608,6 +635,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                         TyKind::Tuple(v) => v.get(*i as usize).cloned().unwrap_or_else(|| erased.clone()),
+                        TyKind::Closure(..) => t.closure_upvars().and_then(|v| v.get(*i as usize).cloned()).unwrap_or_else(|| erased.clone()),
                         _ => erased.clone(),
                     };
                     variant = None;
@@ -744,6 +772,8 @@ impl<'a> Checker<'a> {
                 }
             }
             Rvalue::Aggregate(AggKind::Tuple, ops) => {
+                // クロージャの環境はタプルと同じに扱う
+                let dest_ty = &dest_ty.closure_env_tuple().unwrap_or_else(|| dest_ty.clone());
                 if let TyKind::Tuple(ts) = dest_ty.kind() {
                     let ts = ts.clone();
                     for (t, o) in ts.iter().zip(ops.iter()) {
@@ -836,6 +866,31 @@ impl<'a> Checker<'a> {
                 }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
+                // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
+                // （`apply(|| &v[0])` の結果は v を借用している）
+                let mut cap_rs = vec![];
+                for a in s.iter() {
+                    if let GenericArg::Ty(t) = a {
+                        t.walk(&mut |x| {
+                            if let Some(ups) = x.closure_upvars() {
+                                for u in ups {
+                                    Self::regions_of(&u, &mut cap_rs);
+                                }
+                            }
+                        });
+                    }
+                }
+                if !cap_rs.is_empty() {
+                    let mut outs = vec![];
+                    Self::regions_of(&dest_ty, &mut outs);
+                    for o in outs {
+                        for i in &cap_rs {
+                            if *i != o {
+                                self.rcx.constraints.push((*i, o));
+                            }
+                        }
+                    }
+                }
                 // 推論されたシグネチャの関係（7.5）
                 if let Some(p) = params.iter().find(|p| p.infer_from_body) {
                     let rels = self.tcx.inferred_outlives_of(d);
@@ -848,9 +903,13 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            TyKind::FnPtr(_) => {
-                // 関数ポインタ：戻り値の参照はすべての引数の参照に紐づくとみなす
+            TyKind::FnPtr(_) | TyKind::Ref(..) | TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) => {
+                // 関数ポインタ・クロージャ・Fn 境界を持つ値：戻り値の参照はすべての引数の参照と、
+                // 呼び出す値（クロージャが捕捉した参照）に紐づくとみなす
                 let mut ins = vec![];
+                if !matches!(ft.kind(), TyKind::FnPtr(_)) {
+                    Self::regions_of(&ft, &mut ins);
+                }
                 for a in args {
                     let t = self.operand_ty_r(a);
                     Self::regions_of(&t, &mut ins);
@@ -997,6 +1056,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     }
     // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
     let mut closure_rels: Vec<(u32, u32)> = vec![];
+    let mut env_region: Option<u32> = None;
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
@@ -1015,10 +1075,22 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             let vs = u.1;
             (r, vs)
         };
+        let has_env = match body.kind {
+            BodyKind::Closure(e) => tcx.typeck.get(&owner).and_then(|r| r.closures.get(&e)).map(|c| !c.captures.is_empty()).unwrap_or(false),
+            _ => false,
+        };
         let mut ins = vec![];
         let mut in_rs = vec![];
         for a in body.args() {
-            let (t, rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            let (t, mut rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            // 環境への参照（&self に当たる）の領域は戻り値に紐づけない：戻り値は捕捉した参照の先は指せるが、
+            // 値で捕捉した変数（環境そのもの）は指せない。環境は呼出しの後に解放されうる
+            if has_env && a == 1 {
+                if let TyKind::Ref(Region::Var(v), _, _) = t.kind() {
+                    rs.retain(|x| x != v);
+                    env_region = Some(*v);
+                }
+            }
             ins.push(t);
             in_rs.extend(rs);
         }
@@ -1046,7 +1118,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         ck.local_tys.push(t);
     }
     ck.rcx.liveness_pts = vec![vec![]; ck.rcx.nvars as usize];
-    let mut md = MoveData::new(body);
+    let mut md = MoveData::new(tcx, body);
     let init_entry = init_dataflow(body, &mut md);
     let (live_in, live_out) = liveness(body, tcx);
     ck.gen_constraints(&live_in, &live_out);
@@ -1087,6 +1159,14 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
             if declared.contains(&(u as u32, v as u32)) {
                 continue;
+            }
+            if !quiet && env_region == Some(u as u32) {
+                if let BodyKind::Closure(e) = body.kind {
+                    let span = tcx.hir[&owner].expr(e).span;
+                    let d = Diagnostic::error("E3021", "borrowck-closure-returns-env").span(span).note("borrowck-closure-returns-env.note");
+                    ck.err(d, "E3021");
+                    continue;
+                }
             }
             if !quiet {
                 let span = tcx.def(owner).span;
@@ -1312,10 +1392,10 @@ impl<'a> Checker<'a> {
             }
             return;
         };
-        let mut check = md.ancestors(mp);
-        let mut desc = vec![];
-        md.descendants(mp, &mut desc);
-        check.extend(desc);
+        // 場所自身とその子孫を調べる。祖先全体のムーブは子孫にも反映されるため、祖先は見ない
+        // （p.0 をムーブした後も p.1 は使える）
+        let mut check = vec![];
+        md.descendants(mp, &mut check);
         for c in check {
             if s.maybe_uninit.contains(c) {
                 self.report_uninit(p, c, s, ms, span);
@@ -1770,7 +1850,7 @@ enum Access {
 
 /// 初期化状態に応じて Drop を削除・条件付き化する（詳細設計書 6.3）
 pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
-    let mut md = MoveData::new(body);
+    let mut md = MoveData::new(tcx, body);
     let entry = init_dataflow(body, &mut md);
     // 各 Drop 位置の状態
     let mut plans: Vec<(BB, DropPlan)> = vec![];
@@ -1799,18 +1879,25 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
         } else if all_init {
             // 無条件に解放
         } else {
-            let partial = d.len() > 1 && !s.maybe_uninit.contains(mp) || md.paths[mp].children.iter().any(|c| s.maybe_uninit.contains(*c) && s.maybe_init.contains(mp));
-            let _ = partial;
-            plans.push((bi as BB, DropPlan::Flag(mp)));
+            // 部分的にムーブされた値は、フィールドごとに（無条件・フラグ付き・なし）解放する
+            let mut parts = vec![];
+            split_drop(tcx, body, &md, &s, mp, &mut parts);
+            plans.push((bi as BB, DropPlan::Split(parts, *target)));
         }
     }
     // 条件付きのものはフラグを用意する
     let mut flags: HashMap<usize, Local> = HashMap::new();
     for (_, p) in &plans {
-        if let DropPlan::Flag(mp) = p {
-            if !flags.contains_key(mp) {
+        let mut need = vec![];
+        match p {
+            DropPlan::Flag(mp) => need.push(*mp),
+            DropPlan::Split(parts, _) => need.extend(parts.iter().filter(|x| x.1).map(|x| x.0)),
+            DropPlan::Remove(_) => {}
+        }
+        for mp in need {
+            if !flags.contains_key(&mp) {
                 body.locals.push(LocalDecl { ty: Ty::bool(), mutable: true, name: None, span: Span::DUMMY, is_user: false });
-                flags.insert(*mp, (body.locals.len() - 1) as Local);
+                flags.insert(mp, (body.locals.len() - 1) as Local);
             }
         }
     }
@@ -1820,6 +1907,31 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
             DropPlan::Remove(t) => {
                 let span = blk.term().span;
                 blk.term = Some(Terminator { kind: TermKind::Goto(*t), span });
+            }
+            DropPlan::Split(parts, target) => {
+                // 後ろから連鎖を作る：各フィールドの解放（フラグ付きなら分岐）を順にたどって target へ
+                let span = blk.term().span;
+                let mut next = *target;
+                for (mp, flagged) in parts.iter().rev() {
+                    let place = md.paths[*mp].place.clone();
+                    let drop_bb = body.blocks.len() as BB;
+                    body.blocks.push(BlockData { stmts: vec![], term: Some(Terminator { kind: TermKind::Drop { place, target: next }, span }), is_unsafe: false });
+                    next = drop_bb;
+                    if *flagged {
+                        let sw = body.blocks.len() as BB;
+                        body.blocks.push(BlockData {
+                            stmts: vec![],
+                            term: Some(Terminator {
+                                kind: TermKind::SwitchInt { discr: Operand::Copy(Place::local(flags[mp])), targets: vec![(0, drop_bb_target(&body.blocks[drop_bb as usize]))], otherwise: drop_bb },
+                                span,
+                            }),
+                            is_unsafe: false,
+                        });
+                        next = sw;
+                    }
+                }
+                let blk = &mut body.blocks[*bi as usize];
+                blk.term = Some(Terminator { kind: TermKind::Goto(next), span });
             }
             DropPlan::Flag(mp) => {
                 let flag = flags[mp];
@@ -1941,6 +2053,49 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
 enum DropPlan {
     Remove(BB),
     Flag(usize),
+    /// 部分的に初期化された値：（パス, フラグが必要か）の列を順に解放して、最後に BB へ
+    Split(Vec<(usize, bool)>, BB),
+}
+
+fn drop_bb_target(b: &BlockData) -> BB {
+    match &b.term().kind {
+        TermKind::Drop { target, .. } => *target,
+        _ => unreachable!(),
+    }
+}
+
+/// 部分的に初期化された値の解放を、フィールドごとの解放に分ける
+fn split_drop(tcx: &Tcx, body: &Body, md: &MoveData, s: &InitState, mp: usize, out: &mut Vec<(usize, bool)>) {
+    let mut d = vec![];
+    md.descendants(mp, &mut d);
+    if !d.iter().any(|x| s.maybe_init.contains(*x)) {
+        return;
+    }
+    let ty = place_ty(body, tcx, &md.paths[mp].place);
+    if !tcx.may_need_drop(&ty) {
+        return;
+    }
+    if d.iter().all(|x| !s.maybe_uninit.contains(*x)) {
+        out.push((mp, false));
+        return;
+    }
+    // 子が部分的に初期化されていて、型自身に Drop の実装がなければフィールドに分ける
+    let has_drop_impl = matches!(ty.kind(), TyKind::Adt(a, _) if tcx.drop_impl_of(*a).is_some());
+    // フィールドの宣言順に解放する
+    let mut children = md.paths[mp].children.clone();
+    children.sort_by_key(|c| md.paths[*c].fields.last().copied().unwrap_or(0));
+    let partial_children = children.iter().any(|c| {
+        let mut cd = vec![];
+        md.descendants(*c, &mut cd);
+        cd.iter().any(|x| s.maybe_uninit.contains(*x))
+    });
+    if !children.is_empty() && !has_drop_impl && partial_children {
+        for c in children {
+            split_drop(tcx, body, md, s, c, out);
+        }
+    } else {
+        out.push((mp, true));
+    }
 }
 
 pub fn borrowck_all(tcx: &mut Tcx) {

@@ -298,7 +298,7 @@ impl<'a> ClifGen<'a> {
                 }
             };
             let _ = &mut calls;
-            match t.kind() {
+            match t.closure_env_tuple().unwrap_or_else(|| t.clone()).kind() {
                 TyKind::Adt(d, s) => {
                     if self.tcx.drop_impl_of(*d).is_some() {
                         let dr = self.tcx.lang_item("Drop");
@@ -641,6 +641,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 Some(mono_ty(self.tcx(), &f.ty, s))
             }
             TyKind::Tuple(v) => v.get(i as usize).cloned(),
+            TyKind::Closure(..) => t.closure_upvars()?.get(i as usize).cloned(),
             _ => None,
         }
     }

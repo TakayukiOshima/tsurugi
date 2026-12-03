@@ -1,0 +1,15 @@
+// expect: ok
+// §5.11 捕捉の種類：共有参照・可変参照・値（move）
+fn main() {
+    let v = Vec.from_slice(&[1, 2, 3])
+    let len = || v.len()
+    assert(len() == 3 && v.len() == 3)    // 共有参照による捕捉中も読める
+    let mut n = 0
+    let mut inc = || n += 2
+    inc()
+    inc()
+    assert(n == 4)                        // クロージャの最後の使用後は読める
+    let s = String.from("abc")
+    let f = move || s.len()
+    assert(f() == 3 && f() == 3)          // move しても Fn なら何度でも呼べる
+}

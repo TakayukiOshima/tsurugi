@@ -39,6 +39,12 @@ pub fn lints(tcx: &Tcx) -> Vec<Diagnostic> {
                         mutated.insert(r);
                     }
                 }
+                // FnMut の呼出しは呼び出す値を可変借用する
+                ExprKind::Call(callee, _) if tr.closure_calls.get(&(i as u32)).map(|c| c.mode == crate::typeck::CallMode::Mut && c.derefs == 0).unwrap_or(false) => {
+                    if let Some(r) = root_local(*callee) {
+                        mutated.insert(r);
+                    }
+                }
                 ExprKind::AddrOf(true, x) => {
                     if let Some(r) = root_local(*x) {
                         mutated.insert(r);

@@ -1,0 +1,8 @@
+// expect: ok
+// §7 部分ムーブ後も、ムーブしていないフィールドは使える
+fn main() {
+    let p = (String.from("x"), String.from("yy"))
+    let a = p.0
+    let b = &p.1
+    assert(a.len() + b.len() == 3)
+}

@@ -1,0 +1,122 @@
+// §5.11 捕捉するクロージャ：入れ子、構造体への格納、参照経由の呼び出し、std アダプタ、drop
+struct Noisy { name: String }
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+
+struct Compose[F, G] { f: F, g: G }
+impl[F: Fn(i32) -> i32, G: Fn(i32) -> i32] Compose[F, G] {
+    fn call(&self, x: i32) -> i32 { (self.g)((self.f)(x)) }
+}
+fn compose[F: Fn(i32) -> i32, G: Fn(i32) -> i32](f: F, g: G) -> Compose[F, G] {
+    Compose { f: f, g: g }
+}
+
+fn apply_ref[F: Fn() -> i32](f: &F) -> i32 { f() }
+fn apply_mut[F: FnMut()](f: &mut F) {
+    f()
+    f()
+}
+fn once[F: FnOnce() -> usize](f: F) -> usize { f() }
+fn by_val[F: Fn() -> usize](f: F) -> usize { f() + f() }
+
+fn push_all(v: &mut Vec[i32], n: i32) {
+    let mut add = |x: i32| v.push(x)
+    let mut i = 0
+    while i < n {
+        add(i)
+        i += 1
+    }
+}
+
+fn largest_by[T, K: Ord, F: Fn(&T) -> K](items: &[]T, key: F) -> Option[&T] {
+    let mut best: Option[&T] = None
+    for x in items {
+        best = match best {
+            None => Some(x)
+            Some(b) => if key(x) > key(b) { Some(x) } else { Some(b) }
+        }
+    }
+    best
+}
+
+fn main() {
+    // nested closures
+    let base = 100
+    let outer = |x: i32| {
+        let inner = |y: i32| y + base
+        inner(x) * 2
+    }
+    println("nested {}", outer(1))
+
+    // struct holding closures
+    let k = 3
+    let c = compose(|x: i32| x + k, |x: i32| x * k)
+    println("compose {}", c.call(2))
+
+    // calls through references
+    let n = 7
+    let f = || n * 2
+    println("ref {}", apply_ref(&f))
+    let mut hits = 0
+    let mut g = || hits += 1
+    apply_mut(&mut g)
+    apply_mut(&mut g)
+    println("hits {}", hits)
+
+    // reborrow capture of a &mut parameter
+    let mut v = Vec[i32].new()
+    push_all(&mut v, 4)
+    println("pushed {:?}", v)
+
+    // closures created in a loop, stored in a Vec (same type)
+    let mut fs = Vec.new()
+    for i in 0..3 {
+        fs.push(move || i * 10)
+    }
+    for f in &fs {
+        print("{} ", f())
+    }
+    println("")
+
+    // drops: FnOnce consumes the captured value exactly once
+    let a = Noisy { name: String.from("a") }
+    let r = once(move || {
+        let x = a
+        x.name.len()
+    })
+    println("once {}", r)
+    // a Fn closure passed by value is dropped after the call
+    let b = Noisy { name: String.from("b") }
+    let r2 = by_val(move || b.name.len())
+    println("by_val {}", r2)
+    let cnoisy = Noisy { name: String.from("c") }
+    let r3 = once(move || cnoisy.name.len())
+    println("fn as once {}", r3)
+
+    // std adapters with captures
+    let words = Vec.from_slice(&["pear", "fig", "banana", "kiwi"])
+    let min_len = 4
+    let long = words.iter().filter(|w| w.len() >= min_len).map(|w| w.len()).to_vec()
+    println("long {:?}", long)
+    let total = words.iter().fold(0usize, |acc, w| acc + w.len() * k as usize)
+    println("total {}", total)
+    let mut nums = Vec.from_slice(&[5, 3, 9, 1, 7])
+    let pivot = 4
+    nums.retain(|x| *x > pivot)
+    println("retain {:?}", nums)
+    nums.sort_by(|a, b| b.cmp(a))
+    println("sorted {:?}", nums)
+    let target = 9
+    println("pos {:?}", nums.iter().position(|x| *x == target))
+    println("any {}", nums.iter().any(|x| *x > target))
+    let o: Option[i32] = None
+    println("unwrap_or_else {}", o.unwrap_or_else(|| k * 100))
+    println("opt map {:?}", Some(2).map(|x| x + k))
+    let best = largest_by(words.as_slice(), |w| w.len())
+    println("largest {:?}", best)
+    let mut sum = 0
+    (1..=4).for_each(|x| sum += x)
+    println("sum {}", sum)
+    println("end")
+}

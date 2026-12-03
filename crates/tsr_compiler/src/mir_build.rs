@@ -4,7 +4,7 @@ use crate::ctx::*;
 use crate::hir::{self, Builtin, ExprId, ExprKind, LocalId, PatId, PatKind, Stmt};
 use crate::mir::*;
 use crate::typeck::traits::ParamEnv;
-use crate::typeck::{Adjust, BindingMode, FmtPiece, OpKind, TypeckResults};
+use crate::typeck::{Adjust, BindingMode, CallMode, CaptureMode, FmtPiece, OpKind, TypeckResults};
 use crate::ty::*;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -33,6 +33,8 @@ pub struct Builder<'a> {
     blocks: Vec<BlockData>,
     cur: BB,
     var_map: HashMap<LocalId, Local>,
+    /// クロージャ本体の中で、捕捉した外側の変数を指す場所（環境のフィールド）
+    upvar_map: HashMap<LocalId, Place>,
     scopes: Vec<Vec<Local>>,
     /// スコープ終了時に StorageDead を出す変数
     storage: Vec<Vec<Local>>,
@@ -65,7 +67,8 @@ impl Tcx {
                 let a = self.adt(*d);
                 a.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_inner(&subst(&f.ty, s), depth + 1)))
             }
-            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+            TyKind::Closure(..) => t.closure_upvars().unwrap_or_default().iter().any(|x| self.needs_drop_inner(x, depth + 1)),
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Infer(_) => true,
         }
     }
     pub fn drop_impl_of(&self, adt: DefId) -> Option<DefId> {
@@ -124,7 +127,13 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         BodyKind::Closure(e) => {
             let ExprKind::Closure { params, body, .. } = &hir.expr(*e).kind else { unreachable!() };
             let ci = &tr.closures[e];
-            (ci.output.clone(), ci.inputs.clone(), params.iter().map(|p| p.0).collect(), *body)
+            // 捕捉した変数があれば、環境を第1引数に取る（Fn は &環境、FnMut は &mut 環境、FnOnce は環境の値）
+            let mut inputs = vec![];
+            if !ci.captures.is_empty() {
+                inputs.push(closure_env_param_ty(tcx, d, *e, ci));
+            }
+            inputs.extend(ci.inputs.iter().cloned());
+            (ci.output.clone(), inputs, params.iter().map(|p| p.0).collect(), *body)
         }
         BodyKind::Comptime(e) => {
             let ExprKind::Comptime(x, _) = &hir.expr(*e).kind else { unreachable!() };
@@ -141,6 +150,7 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         blocks: vec![],
         cur: 0,
         var_map: HashMap::new(),
+        upvar_map: HashMap::new(),
         scopes: vec![vec![]],
         storage: vec![vec![]],
         loops: vec![],
@@ -162,9 +172,30 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         b.arg_count += 1;
     }
     b.cur = b.new_block();
+    // クロージャの環境：捕捉した変数を環境のフィールドとして参照する
+    let mut first_arg = 1;
+    if let BodyKind::Closure(e) = &kind {
+        let ci = &tr.closures[e];
+        if !ci.captures.is_empty() {
+            first_arg = 2;
+            b.locals[1].name = Some("<closure env>".into());
+            let env = if ci.kind == ClosureKind::FnOnce { Place::local(1) } else { Place::local(1).deref() };
+            for (i, c) in ci.captures.iter().enumerate() {
+                let f = env.field(i as u32, c.ty.clone());
+                let p = match c.mode {
+                    CaptureMode::ByRef | CaptureMode::ByMut => f.deref(),
+                    CaptureMode::ByValue | CaptureMode::Reborrow => f,
+                };
+                b.upvar_map.insert(c.local, p);
+            }
+            if ci.kind == ClosureKind::FnOnce {
+                b.schedule_drop(1);
+            }
+        }
+    }
     // 引数パターン
     for (i, p) in params.iter().enumerate() {
-        let arg = (i + 1) as Local;
+        let arg = (i + first_arg) as Local;
         match &hir.pat(*p).kind {
             PatKind::Binding { local, sub: None } if tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Not)) && tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Mut)) => {
                 let ld = &hir.locals[*local as usize];
@@ -471,6 +502,14 @@ impl<'a> Builder<'a> {
                     v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
                     ty = nt;
                 }
+                Adjust::ReifyFnPtr(nt) if matches!(ty.kind(), TyKind::Closure(..)) => {
+                    // 捕捉のないクロージャ：本体への関数ポインタ（環境は空なので値は捨てる）
+                    let TyKind::Closure(cd, ce, _) = ty.kind() else { unreachable!() };
+                    let _ = self.val_to_operand(v, &ty, span);
+                    let substs = closure_fn_substs(self.tcx, *cd, vec![]);
+                    v = Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(*cd, *ce, substs), ty: nt.clone() }));
+                    ty = nt;
+                }
                 Adjust::ReifyFnPtr(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
                     v = Val::Rv(Rvalue::Cast(CastKind::ReifyFnPtr, op, nt.clone()));
@@ -512,6 +551,9 @@ impl<'a> Builder<'a> {
         let ty = self.ety(e);
         match &self.hir.expr(e).kind {
             ExprKind::Local(l) => {
+                if let Some(p) = self.upvar_map.get(l) {
+                    return Val::Place(p.clone());
+                }
                 let m = self.local_of(*l);
                 Val::Place(Place::local(m))
             }
@@ -735,8 +777,39 @@ impl<'a> Builder<'a> {
                 Val::Op(Operand::Const(Constant { kind: ConstKind::Comptime(self.owner, e, substs), ty }))
             }
             ExprKind::Closure { .. } => {
-                let substs = self.tcx.identity_substs(self.owner);
-                Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(self.owner, e, substs), ty }))
+                let ci = &self.tr.closures[&e];
+                if ci.as_fn_ptr {
+                    let substs = closure_fn_substs(self.tcx, self.owner, vec![]);
+                    return Some(Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(self.owner, e, substs), ty })));
+                }
+                // 環境（捕捉した変数の参照・値の組）を作る
+                let caps = ci.captures.clone();
+                let mut ops = vec![];
+                for c in caps {
+                    let p = self.var_place(c.local);
+                    let op = match c.mode {
+                        CaptureMode::ByRef | CaptureMode::ByMut | CaptureMode::Reborrow => {
+                            let (bk, target, m) = match c.mode {
+                                CaptureMode::ByRef => (BorrowKind::Shared, p, Mutbl::Not),
+                                CaptureMode::ByMut => (BorrowKind::Mut, p, Mutbl::Mut),
+                                _ => (BorrowKind::Mut, p.deref(), Mutbl::Mut),
+                            };
+                            let tt = self.place_ty(&target);
+                            let t = self.temp(Ty::mk_ref(Region::Erased, m, tt), span);
+                            self.assign(Place::local(t), Rvalue::Ref(bk, target), span);
+                            Operand::Move(Place::local(t))
+                        }
+                        CaptureMode::ByValue => {
+                            if self.is_copy(&c.ty) {
+                                Operand::Copy(p)
+                            } else {
+                                Operand::Move(p)
+                            }
+                        }
+                    };
+                    ops.push(op);
+                }
+                Val::Rv(Rvalue::Aggregate(AggKind::Tuple, ops))
             }
             _ => return None,
         })
@@ -1174,10 +1247,59 @@ impl<'a> Builder<'a> {
                 return;
             }
         }
-        let func = self.expr_operand(callee);
+        let func = match self.tr.closure_calls.get(&e).copied() {
+            // クロージャ・Fn 境界を持つ値：呼び出す値（またはその参照）を渡し、単相化で具体的な呼出しに置き換える
+            Some(cc) => {
+                let mut p = self.expr_place(callee, cc.mode == CallMode::Mut);
+                for _ in 0..cc.derefs {
+                    p = p.deref();
+                }
+                let pt = self.place_ty(&p);
+                match cc.mode {
+                    CallMode::Value => {
+                        if self.is_copy(&pt) {
+                            Operand::Copy(p)
+                        } else {
+                            Operand::Move(p)
+                        }
+                    }
+                    CallMode::Ref | CallMode::Mut => {
+                        let (bk, m) = if cc.mode == CallMode::Ref { (BorrowKind::Shared, Mutbl::Not) } else { (BorrowKind::Mut, Mutbl::Mut) };
+                        let t = self.temp(Ty::mk_ref(Region::Erased, m, pt), span);
+                        self.assign(Place::local(t), Rvalue::Ref(bk, p), span);
+                        Operand::Move(Place::local(t))
+                    }
+                }
+            }
+            None => self.expr_operand(callee),
+        };
         let ops = args.iter().map(|a| self.expr_operand(*a)).collect();
         let div = self.ety(e).is_never();
         self.call(func, ops, dest, div, span);
+    }
+
+    /// 変数の場所（クロージャ本体の中では、捕捉した変数は環境のフィールド）
+    fn var_place(&mut self, l: LocalId) -> Place {
+        if let Some(p) = self.upvar_map.get(&l) {
+            return p.clone();
+        }
+        Place::local(self.local_of(l))
+    }
+
+    fn place_ty(&self, p: &Place) -> Ty {
+        let mut t = self.locals[p.local as usize].ty.clone();
+        for pr in p.proj.iter() {
+            t = match pr {
+                Proj::Field(_, ft) => ft.clone(),
+                Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                    TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                    _ => Ty::error(),
+                },
+                Proj::Downcast(_) => t,
+            };
+        }
+        t
     }
 
     // ---------------- patterns ----------------
@@ -1726,4 +1848,22 @@ fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Vec<usize
             v
         }
     }
+}
+
+/// クロージャ本体の環境引数の型
+pub fn closure_env_param_ty(tcx: &Tcx, owner: DefId, e: ExprId, ci: &crate::typeck::ClosureInfo) -> Ty {
+    let upvars: Vec<Ty> = ci.captures.iter().map(|c| c.ty.clone()).collect();
+    let env = Ty::new(TyKind::Closure(owner, e, closure_fn_substs(tcx, owner, upvars)));
+    match ci.kind {
+        ClosureKind::Fn => Ty::mk_ref(Region::Erased, Mutbl::Not, env),
+        ClosureKind::FnMut => Ty::mk_ref(Region::Erased, Mutbl::Mut, env),
+        ClosureKind::FnOnce => env,
+    }
+}
+
+/// クロージャ型の代入（定義元の恒等代入 + 環境のタプル）
+pub fn closure_fn_substs(tcx: &Tcx, owner: DefId, upvars: Vec<Ty>) -> Substs {
+    let mut v: Vec<GenericArg> = erase_regions_substs(&tcx.identity_substs(owner)).iter().cloned().collect();
+    v.push(GenericArg::Ty(Ty::new(TyKind::Tuple(upvars))));
+    v.into()
 }

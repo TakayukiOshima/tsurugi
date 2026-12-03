@@ -1,0 +1,24 @@
+nested 202
+compose 15
+ref 14
+hits 4
+pushed [0, 1, 2, 3]
+0 10 20 
+drop a
+once 1
+drop b
+by_val 2
+drop c
+fn as once 1
+long [4, 6, 4]
+total 51
+retain [5, 9, 7]
+sorted [9, 7, 5]
+pos Some(0)
+any false
+unwrap_or_else 300
+opt map Some(5)
+largest Some("banana")
+sum 10
+end
+[exit 0]

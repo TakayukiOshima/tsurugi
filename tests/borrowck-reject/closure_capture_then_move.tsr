@@ -1,0 +1,8 @@
+// expect: error E3006
+// §5.11 捕捉中の変数はムーブできない
+fn main() {
+    let s = String.from("a")
+    let f = || s.len()
+    let t = s
+    println("{}", f())
+}
