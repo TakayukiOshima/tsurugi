@@ -1,0 +1,4 @@
+// expect: error E6002
+@app(name = "x", version = "0.1.0", license = "MIT")
+@permission(net(host = "*.example.com"))
+fn main() {}

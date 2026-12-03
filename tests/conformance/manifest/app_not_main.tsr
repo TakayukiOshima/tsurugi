@@ -1,0 +1,4 @@
+// expect: error E6003
+fn main() {}
+@app(name = "x", version = "0.1.0", license = "MIT")
+fn other() {}

@@ -131,12 +131,12 @@ impl Tcx {
             T::Slice(e) => Ty::new(TyKind::Slice(self.lower_ty(scope, e, elided, holes))),
             T::Tuple(v) => Ty::new(TyKind::Tuple(v.iter().map(|x| self.lower_ty(scope, x, elided, holes)).collect())),
             T::Never => Ty::never(),
-            T::Fn { params, ret } => {
+            T::Fn { params, ret, abi_c } => {
                 // 関数ポインタ型の中の参照は 'static 以外を許さない（v0.1）
                 let mut er = Elided::Erased;
                 let inputs = params.iter().map(|p| self.lower_ty(scope, p, &mut er, holes)).collect();
                 let output = ret.as_ref().map(|r| self.lower_ty(scope, r, &mut er, holes)).unwrap_or_else(Ty::unit);
-                Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })))
+                Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: *abi_c })))
             }
             T::Infer => match holes {
                 Holes::Infer(f) => f(),
@@ -635,7 +635,7 @@ impl Tcx {
                     self.adts.insert(d, Rc::new(a));
                 }
                 DefKind::Fn | DefKind::AssocFn => self.compute_fn_sig(d),
-                DefKind::Const => {
+                DefKind::Const | DefKind::Static => {
                     if let DefAst::Const(c) = self.def(d).ast.clone() {
                         if let Some(t) = &c.ty {
                             let scope = self.scope_for(d);

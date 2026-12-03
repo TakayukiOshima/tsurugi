@@ -1,0 +1,234 @@
+//! Sender Keys（詳細設計書 4.5・9.2）。各メンバー（デバイス）が自分の送信鍵を持ち、1通ごとに
+//! 連鎖鍵からメッセージ鍵を導出する。暗号文全体に送信鍵の署名鍵で署名し、グループ内の他メンバーによる
+//! なりすましを防ぐ。
+
+use fumi.base.crypto
+use fumi.base.crypto.{Key, SignKey}
+use p2p_core.cbor.{Cbor, MapB}
+
+/// 100 通ごと、または 7 日ごとに作り直す（F-G-05）
+pub const ROTATE_MESSAGES: u64 = 100
+pub const ROTATE_SECS: u64 = 604800
+pub const MAX_SKIP: u64 = 1000
+
+fn message_key(ck: &Key) -> Key {
+    let zero = [0u8; 32]
+    crypto.hkdf_key(&zero, ck, "fumi-sk-msg-v1")
+}
+fn next_chain(ck: &Key) -> Key { crypto.blake2b_32(&[2u8], ck) }
+
+/// 自分の送信鍵
+@derive(Clone)
+pub struct OwnSenderKey {
+    pub key_no: u64
+    chain: Key
+    pub iteration: u64
+    sign: SignKey
+    pub created_at: u64
+}
+
+/// SenderKeyDist（9.2）
+@derive(Debug, Clone, Eq)
+pub struct Distribution {
+    pub group_id: Vec[u8]
+    pub key_no: u64
+    pub chain: Key
+    pub iteration: u64
+    pub sign_pub: Key
+}
+
+impl Distribution {
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, self.group_id.as_slice())
+        m.u(1, self.key_no)
+        m.b(2, &self.chain)
+        m.u(3, self.iteration)
+        m.b(4, &self.sign_pub)
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[Distribution] {
+        Some(Distribution { group_id: c.fixed(0, 16)?, key_no: c.uint(1)?, chain: c.key32(2)?, iteration: c.uint(3)?, sign_pub: c.key32(4)? })
+    }
+}
+
+/// グループ宛ての本体（Envelope.body、Kind=Group）
+@derive(Debug, Clone, Eq)
+pub struct GroupBody {
+    pub sender: Key
+    pub key_no: u64
+    pub iteration: u64
+    pub ct: Vec[u8]
+    pub sig: Vec[u8]
+}
+
+fn signed_part(group_ref: &[]u8, sender: &Key, key_no: u64, iteration: u64, ct: &[]u8) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.b(0, group_ref)
+    m.b(1, sender)
+    m.u(2, key_no)
+    m.u(3, iteration)
+    m.b(4, ct)
+    m.encode()
+}
+
+fn ad_of(group_ref: &[]u8, sender: &Key, key_no: u64, iteration: u64) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.b(0, group_ref)
+    m.b(1, sender)
+    m.u(2, key_no)
+    m.u(3, iteration)
+    m.encode()
+}
+
+impl GroupBody {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, &self.sender)
+        m.u(1, self.key_no)
+        m.u(2, self.iteration)
+        m.b(3, self.ct.as_slice())
+        m.b(4, self.sig.as_slice())
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[GroupBody] {
+        let c = Cbor.decode(b).ok()?
+        Some(GroupBody { sender: c.key32(0)?, key_no: c.uint(1)?, iteration: c.uint(2)?, ct: c.bytes(3)?, sig: c.fixed(4, 64)? })
+    }
+}
+
+impl OwnSenderKey {
+    pub fn generate(key_no: u64) -> OwnSenderKey {
+        OwnSenderKey { key_no: key_no, chain: crypto.random_key(), iteration: 0, sign: SignKey.generate(), created_at: std.time.unix_secs() }
+    }
+    /// 現在の位置から配る（新メンバーは追加前のメッセージを読めない）
+    pub fn distribution(&self, group_id: &[]u8) -> Distribution {
+        Distribution { group_id: Vec.from_slice(group_id), key_no: self.key_no, chain: self.chain, iteration: self.iteration, sign_pub: self.sign.public }
+    }
+    pub fn needs_rotation(&self, now: u64) -> bool {
+        self.iteration >= ROTATE_MESSAGES || now >= self.created_at + ROTATE_SECS
+    }
+    /// 暗号化して署名する。sender は送信者の ID 鍵
+    pub fn encrypt(&mut self, group_ref: &[]u8, sender: &Key, plain: &[]u8) -> GroupBody {
+        let mk = message_key(&self.chain)
+        let it = self.iteration
+        self.chain = next_chain(&self.chain)
+        self.iteration += 1
+        let ct = crypto.seal(&mk, plain, ad_of(group_ref, sender, self.key_no, it).as_slice())
+        let sig = self.sign.sign(signed_part(group_ref, sender, self.key_no, it, ct.as_slice()).as_slice())
+        GroupBody { sender: *sender, key_no: self.key_no, iteration: it, ct: ct, sig: Vec.from_slice(&sig) }
+    }
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.u(0, self.key_no)
+        m.b(1, &self.chain)
+        m.u(2, self.iteration)
+        m.b(3, &self.sign.seed())
+        m.u(4, self.created_at)
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[OwnSenderKey] {
+        let c = Cbor.decode(b).ok()?
+        Some(OwnSenderKey { key_no: c.uint(0)?, chain: c.key32(1)?, iteration: c.uint(2)?, sign: SignKey.from_seed(&c.key32(3)?), created_at: c.uint(4)? })
+    }
+}
+
+/// 他のメンバーから受け取った送信鍵
+@derive(Clone)
+pub struct PeerSenderKey {
+    pub key_no: u64
+    chain: Key
+    iteration: u64
+    pub sign_pub: Key
+    skipped: Vec[(u64, Key)]
+    pub received_at: u64
+}
+
+impl PeerSenderKey {
+    pub fn from_dist(d: &Distribution) -> PeerSenderKey {
+        PeerSenderKey { key_no: d.key_no, chain: d.chain, iteration: d.iteration, sign_pub: d.sign_pub, skipped: Vec.new(), received_at: std.time.unix_secs() }
+    }
+    /// 署名を検証して復号する。成功したときだけ状態を進める
+    pub fn decrypt(&mut self, group_ref: &[]u8, body: &GroupBody) -> Option[Vec[u8]] {
+        if body.key_no != self.key_no { return None }
+        if !crypto.verify(&self.sign_pub, signed_part(group_ref, &body.sender, body.key_no, body.iteration, body.ct.as_slice()).as_slice(), body.sig.as_slice()) {
+            return None
+        }
+        let ad = ad_of(group_ref, &body.sender, body.key_no, body.iteration)
+        if body.iteration < self.iteration {
+            let mut i = 0usize
+            while i < self.skipped.len() {
+                if self.skipped[i].0 == body.iteration {
+                    let mk = self.skipped[i].1
+                    let p = crypto.open(&mk, body.ct.as_slice(), ad.as_slice())?
+                    let _ = self.skipped.remove(i)
+                    return Some(p)
+                }
+                i += 1
+            }
+            return None
+        }
+        if body.iteration - self.iteration > MAX_SKIP { return None }
+        let mut ck = self.chain
+        let mut it = self.iteration
+        let mut skipped = self.skipped.clone()
+        while it < body.iteration {
+            skipped.push((it, message_key(&ck)))
+            ck = next_chain(&ck)
+            it += 1
+        }
+        let mk = message_key(&ck)
+        let p = crypto.open(&mk, body.ct.as_slice(), ad.as_slice())?
+        self.chain = next_chain(&ck)
+        self.iteration = it + 1
+        while skipped.len() as u64 > MAX_SKIP { let _ = skipped.remove(0) }
+        self.skipped = skipped
+        Some(p)
+    }
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.u(0, self.key_no)
+        m.b(1, &self.chain)
+        m.u(2, self.iteration)
+        m.b(3, &self.sign_pub)
+        let mut a = Vec.new()
+        for s in self.skipped.iter() {
+            let mut sm = MapB.new()
+            sm.u(0, s.0)
+            sm.b(1, &s.1)
+            a.push(sm.build())
+        }
+        m.put(4, Cbor.Array(a))
+        m.u(5, self.received_at)
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[PeerSenderKey] {
+        let c = Cbor.decode(b).ok()?
+        let mut skipped = Vec.new()
+        for s in c.array(4)?.iter() { skipped.push((s.uint(0)?, s.key32(1)?)) }
+        Some(PeerSenderKey { key_no: c.uint(0)?, chain: c.key32(1)?, iteration: c.uint(2)?, sign_pub: c.key32(3)?, skipped: skipped, received_at: c.uint(5)? })
+    }
+}
+
+@test
+fn sender_keys_roundtrip() {
+    let gref = crypto.random_bytes(16)
+    let gid = crypto.random_bytes(16)
+    let sender = crypto.random_key()
+    let mut own = OwnSenderKey.generate(1)
+    let b0 = own.encrypt(gref.as_slice(), &sender, b"before")
+    let mut peer = PeerSenderKey.from_dist(&own.distribution(gid.as_slice()))
+    let b1 = own.encrypt(gref.as_slice(), &sender, b"one")
+    let b2 = own.encrypt(gref.as_slice(), &sender, b"two")
+    // 配布より前のメッセージは読めない
+    assert(peer.decrypt(gref.as_slice(), &b0).is_none())
+    assert(peer.decrypt(gref.as_slice(), &b2).unwrap() == Vec.from_slice(b"two"))
+    assert(peer.decrypt(gref.as_slice(), &b1).unwrap() == Vec.from_slice(b"one"))
+    // 署名の改ざん
+    let mut b3 = own.encrypt(gref.as_slice(), &sender, b"three")
+    b3.sender = crypto.random_key()
+    assert(peer.decrypt(gref.as_slice(), &b3).is_none())
+    let mut p2 = PeerSenderKey.decode(peer.encode().as_slice()).unwrap()
+    let b4 = own.encrypt(gref.as_slice(), &sender, b"four")
+    assert(p2.decrypt(gref.as_slice(), &GroupBody.decode(b4.encode().as_slice()).unwrap()).unwrap() == Vec.from_slice(b"four"))
+}

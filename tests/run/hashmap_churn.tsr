@@ -1,0 +1,15 @@
+// 挿入と削除を繰り返しても（削除済みの印が溜まっても）挿入が終わること
+fn main() {
+    let mut m = HashMap[u64, u64].new()
+    let mut i = 0u64
+    while i < 20000 {
+        let _ = m.insert(i, i * 2)
+        if i >= 3 { let _ = m.remove(&(i - 3)) }
+        i += 1
+    }
+    println("len={} last={:?} gone={:?}", m.len(), m.get(&19999), m.get(&100))
+    let mut k = 0u64
+    let mut sum = 0u64
+    while k < 20000 { match m.get(&k) { Some(v) => sum += *v, None => {} }; k += 1 }
+    println("sum={}", sum)
+}

@@ -71,6 +71,38 @@ impl Tcx {
             TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Infer(_) => true,
         }
     }
+    /// 値の解放処理が、その型に含まれる参照の先を読む可能性があるか（借用の生存期間の計算に使う）。
+    /// 標準ライブラリの入れ物（Vec・Box・Rc・HashMap など）の解放は中身を解放するだけなので、
+    /// 中身の型が参照の先を読まなければ読まない（Rust の may_dangle に相当）
+    pub fn drop_observes_refs(&self, t: &Ty) -> bool {
+        self.drop_observes_inner(t, 0)
+    }
+    fn drop_observes_inner(&self, t: &Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        match t.kind() {
+            TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Float(_) | TyKind::Str | TyKind::Never => false,
+            TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::FnPtr(_) | TyKind::Error => false,
+            TyKind::Tuple(v) => v.iter().any(|x| self.drop_observes_inner(x, depth + 1)),
+            TyKind::Array(e, _) | TyKind::Slice(e) => self.drop_observes_inner(e, depth + 1),
+            TyKind::Adt(d, s) => {
+                if self.drop_impl_of(*d).is_some() {
+                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
+                    if !container {
+                        return self.may_need_drop(t);
+                    }
+                    return s.iter().any(|g| match g {
+                        GenericArg::Ty(x) => self.drop_observes_inner(x, depth + 1),
+                        _ => false,
+                    });
+                }
+                let a = self.adt(*d);
+                a.variants.iter().any(|v| v.fields.iter().any(|f| self.drop_observes_inner(&subst(&f.ty, s), depth + 1)))
+            }
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+        }
+    }
     pub fn drop_impl_of(&self, adt: DefId) -> Option<DefId> {
         let dr = self.lang("Drop")?;
         self.trait_impls.get(&dr)?.iter().copied().find(|i| matches!(self.impls[i].self_ty.kind(), TyKind::Adt(a, _) if *a == adt))
@@ -118,7 +150,7 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
     let env = tcx.param_env(d);
     let (ret_ty, inputs, params, root): (Ty, Vec<Ty>, Vec<PatId>, ExprId) = match &kind {
         BodyKind::Fn => match tcx.def(d).kind {
-            DefKind::Const => (erase_regions(&tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error)), vec![], vec![], hir.value),
+            DefKind::Const | DefKind::Static => (erase_regions(&tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error)), vec![], vec![], hir.value),
             _ => {
                 let sig = tcx.fn_sig(d);
                 (erase_regions(&sig.output), sig.inputs.iter().map(erase_regions).collect(), hir.params.clone(), hir.value)
@@ -851,6 +883,16 @@ impl<'a> Builder<'a> {
                 let substs = self.tr.callees.get(&e).map(|x| x.1.clone()).unwrap_or_else(empty_substs);
                 Val::Op(Operand::Const(Constant { kind: ConstKind::Item(d, substs), ty: ty.clone() }))
             }
+            DefKind::Static => {
+                // static はアドレス定数を経由した場所として扱う：*(&STATIC)
+                let span = self.span(e);
+                // static（mut なし）は *const 経由にし、書込み・可変借用を借用検査で拒否する（E3012）
+                let m = match &def.ast { DefAst::Const(c) if c.static_mut == Some(true) => Mutbl::Mut, _ => Mutbl::Not };
+                let pt = Ty::new(TyKind::Ptr(m, ty.clone()));
+                let t = self.temp(pt.clone(), span);
+                self.assign(Place::local(t), Rvalue::Use(Operand::Const(Constant { kind: ConstKind::StaticAddr(d), ty: pt })), span);
+                Val::Place(Place::local(t).deref())
+            }
             DefKind::Struct | DefKind::Variant => match ty.kind() {
                 TyKind::Adt(adt, substs) => {
                     let vi = self.tcx.adt(*adt).variant_index(d).unwrap_or(0);
@@ -1314,13 +1356,29 @@ impl<'a> Builder<'a> {
         pl
     }
 
-    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）
+    /// パターンに束縛された変数へ値を移す（照合は済んでいる前提）。
+    /// ムーブを伴わない束縛（Copy・参照）を先に、ムーブする束縛を後に行う。列挙子のフィールドの
+    /// ムーブは値全体のムーブとして追跡されるため、`E.A { v, n }` で v をムーブした後に n を
+    /// 読むと「ムーブ後の使用」と誤って判定されるのを避ける。
     fn bind_pat(&mut self, p: PatId, place: Place) {
+        self.bind_pat_phase(p, place.clone(), false);
+        self.bind_pat_phase(p, place, true);
+    }
+
+    fn bind_pat_phase(&mut self, p: PatId, place: Place, moving: bool) {
         let place = self.pat_place(p, place);
         let span = self.hir.pat(p).span;
         let ty = self.tr.pat_tys[p as usize].clone();
         match &self.hir.pat(p).kind.clone() {
             PatKind::Binding { local, sub } => {
+                let mode0 = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let moves = mode0 == BindingMode::ByValue && !self.is_copy(&ty);
+                if moves != moving {
+                    if let Some(s) = sub {
+                        self.bind_pat_phase(*s, place, moving);
+                    }
+                    return;
+                }
                 let m = self.local_of(*local);
                 self.push(StmtKind::StorageLive(m), span);
                 let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
@@ -1332,7 +1390,7 @@ impl<'a> Builder<'a> {
                 self.assign(Place::local(m), rv, span);
                 self.schedule_drop(m);
                 if let Some(s) = sub {
-                    self.bind_pat(*s, place);
+                    self.bind_pat_phase(*s, place, moving);
                 }
             }
             PatKind::Tuple(elems, rest) => {
@@ -1342,7 +1400,7 @@ impl<'a> Builder<'a> {
                 };
                 let pos = expand_rest(elems.len(), *rest, tys.len());
                 for (pi, fi) in elems.iter().zip(pos) {
-                    self.bind_pat(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)));
+                    self.bind_pat_phase(*pi, place.field(fi as u32, tys.get(fi).cloned().unwrap_or_else(Ty::error)), moving);
                 }
             }
             PatKind::TupleStruct { elems, .. } => {
@@ -1350,7 +1408,7 @@ impl<'a> Builder<'a> {
                     let base = if self.tcx.adt(adt).is_enum { place.project(Proj::Downcast(vi as u32)) } else { place };
                     for (pi, fi) in elems.iter().zip(idxs) {
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
@@ -1362,14 +1420,14 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                         let ft = self.field_ty(&ty, adt, vi, fi);
-                        self.bind_pat(*pi, base.field(fi as u32, ft));
+                        self.bind_pat_phase(*pi, base.field(fi as u32, ft), moving);
                     }
                 }
             }
-            PatKind::Ref(_, inner) => self.bind_pat(*inner, place.deref()),
+            PatKind::Ref(_, inner) => self.bind_pat_phase(*inner, place.deref(), moving),
             PatKind::Or(alts) => {
                 if let Some(a) = alts.first() {
-                    self.bind_pat(*a, place);
+                    self.bind_pat_phase(*a, place, moving);
                 }
             }
             _ => {}
@@ -1712,7 +1770,53 @@ impl<'a> Builder<'a> {
         self.call(pf, vec![m, l], Place::local(t), true, span);
     }
 
+    /// フリースタンディングでは書式化（ヒープを使う Formatter）を使えないため、書式文字列をそのまま停止理由にする
+    fn bare_panic(&mut self, kind: Builtin, args: &[ExprId], span: Span) -> bool {
+        if !self.tcx.opts.freestanding || self.tcx.opts.test_mode {
+            return false;
+        }
+        let first = match kind {
+            Builtin::Assert => 1,
+            Builtin::AssertEq => 2,
+            _ => 0,
+        };
+        let lit = match args.get(first).map(|a| &self.hir.expr(*a).kind) {
+            Some(ExprKind::Lit(Lit::Str(s))) => Some(s.to_string()),
+            _ => None,
+        };
+        match kind {
+            Builtin::Panic | Builtin::Unreachable | Builtin::Todo => {
+                let base = match kind {
+                    Builtin::Todo => "not yet implemented",
+                    Builtin::Unreachable => "internal error: entered unreachable code",
+                    _ => "explicit panic",
+                };
+                self.panic_str(lit.as_deref().unwrap_or(base), span);
+            }
+            Builtin::Assert => {
+                let Some(c) = args.first() else { return true };
+                let cop = self.expr_operand(*c);
+                let fail = self.new_block();
+                let ok = self.new_block();
+                self.terminate(TermKind::SwitchInt { discr: cop, targets: vec![(0, fail)], otherwise: ok }, span);
+                self.switch_to(fail);
+                let src = self.tcx.sm.snippet(self.span(*c)).to_string();
+                let m = lit.unwrap_or_else(|| format!("assertion failed: {}", src));
+                self.panic_str(&m, span);
+                self.switch_to(ok);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn lower_builtin(&mut self, dest: Place, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) {
+        if matches!(kind, Builtin::Panic | Builtin::Unreachable | Builtin::Todo | Builtin::Assert) && self.bare_panic(kind, args, span) {
+            if kind == Builtin::Assert {
+                self.assign(dest, Rvalue::Use(Operand::unit()), span);
+            }
+            return;
+        }
         match kind {
             Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => {
                 let Some(f) = self.build_formatter(e, args, span) else { return };
@@ -1810,6 +1914,18 @@ impl<'a> Builder<'a> {
                 self.assign(dest, Rvalue::Use(Operand::unit()), span);
             }
             Builtin::SizeOf | Builtin::TypeName => {}
+            Builtin::Asm => {
+                let lit = |b: &Self, i: usize| -> Rc<str> {
+                    match args.get(i).map(|a| &b.hir.expr(*a).kind) {
+                        Some(ExprKind::Lit(Lit::Str(s))) => s.as_str().into(),
+                        _ => "".into(),
+                    }
+                };
+                let tpl = lit(self, 0);
+                let cons = lit(self, 1);
+                let ops: Vec<Operand> = args.iter().skip(2).map(|a| self.expr_operand(*a)).collect();
+                self.assign(dest, Rvalue::InlineAsm(tpl, cons, ops), span);
+            }
         }
     }
 }

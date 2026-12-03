@@ -5,6 +5,7 @@ struct RcBox[T] {
     value: T
 }
 
+@lang("Rc")
 pub struct Rc[T] {
     ptr: *mut RcBox[T]
 }

@@ -1,0 +1,329 @@
+//! 画面（Linux 版）の橋渡し `fumi ui`。Windows 版の fumi-ui.exe（WebView2）と同じ画面（ui/dist）を、ブラウザで開く。
+//!
+//! 127.0.0.1 だけで待ち受ける小さな HTTP サーバーで、次を提供する：
+//!   GET  /            画面の静的ファイル（Content-Security-Policy 付き）
+//!   POST /rpc         JSON-RPC の要求を1件、コアへ中継して応答を返す
+//!   GET  /events      コアのイベント（13.3）を Server-Sent Events で流す
+//!   POST /upload      ファイルを送るための一時置き場（ブラウザはファイルのパスを渡せないため。WebView2 版はパスを直接渡す）
+//!
+//! 起動ごとに作る印（token）を URL で渡し、/rpc・/events・/upload は印と Host ヘッダー（DNS rebinding 対策）を検査する。
+//! 画面はコアへ ui の役割でつながる（13.1）。
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.ipc
+use fumi.base.udp.TcpListener
+use fumi.base.enc
+use fumi.app.rpc.RpcClient
+
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+const MAX_BODY: usize = 4194304
+const MAX_UPLOAD: usize = 2147483648
+
+struct Http {
+    conn: ipc.Conn
+    /// SSE の接続か
+    sse: bool
+    /// 受信中のアップロード（ファイル、残りバイト数、書いた位置、パス）
+    upload: Option[(std.fs.File, usize, usize, String)]
+    /// 応答を書き終えた（送り切ったら閉じる）
+    done: bool
+}
+
+struct Bridge {
+    home: String
+    sock: String
+    token: String
+    host: String
+    dir: String
+    core: Option[RpcClient]
+    last_try: u64
+}
+
+fn arg_value(args: &[]String, name: &str) -> Option[String] {
+    let mut i = 0usize
+    while i + 1 < args.len() { if args[i].as_str() == name { return Some(args[i + 1].clone()) }; i += 1 }
+    None
+}
+
+fn find(hay: &[]u8, needle: &[]u8) -> Option[usize] {
+    if needle.len() > hay.len() { return None }
+    let mut i = 0usize
+    while i + needle.len() <= hay.len() { if &hay[i..i + needle.len()] == needle { return Some(i) }; i += 1 }
+    None
+}
+
+fn mime(path: &str) -> &'static str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" } else if path.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" } else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" } else if path.ends_with(".json") { "application/json" } else if path.ends_with(".ftl") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+fn response(status: &str, ctype: &str, body: &[]u8) -> Vec[u8] {
+    let head = format("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", status, ctype, body.len(), CSP)
+    let mut v = Vec.from_slice(head.as_bytes())
+    v.extend_from_slice(body)
+    v
+}
+
+/// クエリ文字列の値（%xx は使わない値だけを扱う）
+fn query_value(target: &str, key: &str) -> Option[String] {
+    let q = match target.find("?") { Some(i) => target.slice(i + 1, target.len()), None => return None }
+    for kv in q.split("&") {
+        match kv.find("=") { Some(i) => if kv.slice(0, i) == key { return Some(String.from(kv.slice(i + 1, kv.len()))) }, None => {} }
+    }
+    None
+}
+
+fn header(head: &str, name: &str) -> Option[String] {
+    let lname = name.to_lowercase()
+    for line in head.split("\r\n") {
+        match line.find(":") {
+            Some(i) => if line.slice(0, i).to_lowercase().as_str() == lname.as_str() { return Some(String.from(line.slice(i + 1, line.len()).trim())) },
+            None => {}
+        }
+    }
+    None
+}
+
+fn safe_name(n: &str) -> String {
+    let mut o = String.new()
+    for ch in n.chars() {
+        if ch == '/' || ch == '\\' || ch == ':' || (ch as u32) < 32u32 { o.push('_') } else { o.push(ch) }
+    }
+    if o.is_empty() || o.as_str() == "." || o.as_str() == ".." { String.from("file") } else { o }
+}
+
+/// %xx を戻す（ファイル名用）
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes()
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2 < b.len() {
+            match enc.unhex(s.slice(i + 1, i + 3)) { Some(v) => { out.push(v[0]); i += 3; continue }, None => {} }
+        }
+        out.push(if b[i] == 43u8 { 32u8 } else { b[i] })
+        i += 1
+    }
+    String.from_utf8_lossy(out.as_slice())
+}
+
+impl Bridge {
+    fn ensure_core(&mut self) -> bool {
+        if self.core.is_some() { return true }
+        let t = std.time.unix_ms()
+        if t - self.last_try < 300 { return false }
+        self.last_try = t
+        match RpcClient.connect(self.sock.as_str(), "ui") { Ok(c) => { self.core = Some(c); true }, Err(_) => false }
+    }
+
+    fn drop_core(&mut self) {
+        match &mut self.core { Some(c) => c.conn.close(), None => {} }
+        self.core = None
+    }
+
+    /// 1件の JSON-RPC 要求を中継する。応答の id は要求の id に戻す
+    fn relay(&mut self, body: &[]u8) -> Vec[u8] {
+        let req = match json.parse_bytes(body) { Ok(v) => v, Err(_) => return response("400 Bad Request", "application/json", b"{\"error\":\"bad json\"}") }
+        let id = match req.get("id") { Some(v) => v.clone(), None => Json.Null }
+        let method = req.str_of("method").unwrap_or(String.new())
+        let params = match req.get("params") { Some(p) => p.clone(), None => json.obj() }
+        if !self.ensure_core() {
+            let e = json.obj().with("jsonrpc", json.s("2.0")).with("id", id).with("error", json.obj().with("code", json.int(2001)).with("message", json.s("core not running")).with("data", json.obj().with("message_id", json.s("error-core-down"))))
+            return response("200 OK", "application/json", e.encode().as_bytes())
+        }
+        let r = match &mut self.core { Some(c) => c.call(method.as_str(), params, 60000), None => Err(String.from("0 core not running")) }
+        let out = match r {
+            Ok(v) => json.obj().with("jsonrpc", json.s("2.0")).with("id", id).with("result", v),
+            Err(e) => {
+                let (code, msg) = match e.find(" ") { Some(i) => (e.as_str().slice(0, i).parse[i64]().unwrap_or(9001), String.from(e.as_str().slice(i + 1, e.len()))), None => (9001, e.clone()) }
+                if e.as_str().starts_with("no response") { self.drop_core() }
+                json.obj().with("jsonrpc", json.s("2.0")).with("id", id).with("error", json.obj().with("code", json.int(code)).with("message", Json.Str(msg)).with("data", json.obj().with("message_id", Json.Str(format("error-{}", code)))))
+            }
+        }
+        // 鍵の解除のあと、コアは待受けを作り直すのでつなぎ直す
+        if method.as_str() == "security.unlock" { self.drop_core() }
+        response("200 OK", "application/json", out.encode().as_bytes())
+    }
+
+    fn static_file(&self, target: &str) -> Vec[u8] {
+        let path = match target.find("?") { Some(i) => target.slice(0, i), None => target }
+        let rel = if path == "/" { "/index.html" } else { path }
+        if rel.contains("..") || rel.contains("\\") { return response("404 Not Found", "text/plain", b"not found") }
+        match std.fs.read(format("{}{}", self.dir, rel).as_str()) {
+            Ok(b) => response("200 OK", mime(rel), b.as_slice()),
+            Err(_) => response("404 Not Found", "text/plain", b"not found"),
+        }
+    }
+
+    /// HTTP の要求を処理する。応答を書いたら true（接続を閉じる）。SSE なら h.sse を立てて false
+    fn handle(&mut self, h: &mut Http) -> bool {
+        // アップロードの続き
+        let mut done_upload: Option[String] = None
+        match &mut h.upload {
+            Some(u) => {
+                let n = if h.conn.inbuf.len() > u.1 { u.1 } else { h.conn.inbuf.len() }
+                if n > 0 {
+                    let off = u.2 as u64
+                    if u.0.write_at(off, &h.conn.inbuf.as_slice()[0..n]).is_err() { h.conn.outbuf.extend_from_slice(response("500 Internal Server Error", "text/plain", b"write failed").as_slice()); return true }
+                    h.conn.inbuf.drain_front(n)
+                    u.1 -= n
+                    u.2 += n
+                }
+                if u.1 == 0 { done_upload = Some(u.3.clone()) } else { return false }
+            }
+            None => {}
+        }
+        match done_upload {
+            Some(p) => {
+                h.upload = None
+                let body = json.obj().with("path", Json.Str(p)).encode()
+                h.conn.outbuf.extend_from_slice(response("200 OK", "application/json", body.as_bytes()).as_slice())
+                return true
+            }
+            None => {}
+        }
+        let end = match find(h.conn.inbuf.as_slice(), b"\r\n\r\n") { Some(e) => e, None => return false }
+        let head = String.from_utf8_lossy(&h.conn.inbuf.as_slice()[0..end])
+        let first = match head.as_str().split("\r\n").next() { Some(l) => String.from(l), None => String.new() }
+        let mut parts = first.as_str().split(" ")
+        let method = String.from(parts.next().unwrap_or(""))
+        let target = String.from(parts.next().unwrap_or("/"))
+        // Host の検査（DNS rebinding 対策）
+        let host_ok = match header(head.as_str(), "host") { Some(v) => v.as_str() == self.host.as_str(), None => false }
+        if !host_ok { h.conn.outbuf.extend_from_slice(response("421 Misdirected Request", "text/plain", b"bad host").as_slice()); return true }
+        let tok = match query_value(target.as_str(), "t") { Some(t) => t, None => header(head.as_str(), "x-fumi-token").unwrap_or(String.new()) }
+        let authed = fumi.base.crypto.ct_eq(tok.as_bytes(), self.token.as_bytes())
+        let len = match header(head.as_str(), "content-length") { Some(v) => v.as_str().parse[usize]().unwrap_or(0), None => 0 }
+        let path_only = match target.find("?") { Some(i) => String.from(target.as_str().slice(0, i)), None => target.clone() }
+        let p = path_only.as_str()
+        if method.as_str() == "GET" && p != "/events" {
+            h.conn.inbuf.drain_front(end + 4)
+            let r = self.static_file(target.as_str())
+            h.conn.outbuf.extend_from_slice(r.as_slice())
+            return true
+        }
+        if !authed { h.conn.outbuf.extend_from_slice(response("403 Forbidden", "text/plain", b"forbidden").as_slice()); return true }
+        if method.as_str() == "GET" && p == "/events" {
+            h.conn.inbuf.drain_front(end + 4)
+            h.sse = true
+            h.conn.outbuf.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n: fumi\n\n")
+            return false
+        }
+        if method.as_str() == "POST" && p == "/upload" {
+            if len == 0 || len > MAX_UPLOAD { h.conn.outbuf.extend_from_slice(response("413 Payload Too Large", "text/plain", b"too large").as_slice()); return true }
+            let name = safe_name(percent_decode(query_value(target.as_str(), "name").unwrap_or(String.from("file")).as_str()).as_str())
+            let dir = format("{}/outgoing/{}", self.home, enc.hex(fumi.base.crypto.random_bytes(8).as_slice()))
+            let _ = std.fs.create_dir_all(dir.as_str())
+            let path = format("{}/{}", dir, name)
+            let f = match std.fs.File.open_rw(path.as_str()) { Ok(f) => f, Err(_) => { h.conn.outbuf.extend_from_slice(response("500 Internal Server Error", "text/plain", b"cannot create").as_slice()); return true } }
+            h.conn.inbuf.drain_front(end + 4)
+            h.upload = Some((f, len, 0, path))
+            return self.handle(h)
+        }
+        if method.as_str() == "POST" && p == "/rpc" {
+            if len > MAX_BODY { h.conn.outbuf.extend_from_slice(response("413 Payload Too Large", "text/plain", b"too large").as_slice()); return true }
+            if h.conn.inbuf.len() < end + 4 + len { return false }
+            let body = Vec.from_slice(&h.conn.inbuf.as_slice()[end + 4..end + 4 + len])
+            h.conn.inbuf.drain_front(end + 4 + len)
+            let r = self.relay(body.as_slice())
+            h.conn.outbuf.extend_from_slice(r.as_slice())
+            return true
+        }
+        h.conn.outbuf.extend_from_slice(response("404 Not Found", "text/plain", b"not found").as_slice())
+        true
+    }
+}
+
+fn ui_dir() -> String {
+    match std.env.var("FUMI_UI_DIR") { Some(d) => return d, None => {} }
+    let exe = ipc.exe_path(0).unwrap_or(String.from("."))
+    let d = ipc.dir_of(exe.as_str())
+    let near = format("{}/ui", d)
+    if std.fs.exists(format("{}/index.html", near).as_str()) { return near }
+    // 開発時の配置（apps/fumi/target/debug/fumi → apps/fumi/ui/dist）
+    format("{}/ui/dist", ipc.dir_of(ipc.dir_of(d.as_str()).as_str()))
+}
+
+pub fn run(home: &str, args: &[]String) -> Result[(), String] {
+    let port = match arg_value(args, "--port") { Some(p) => p.as_str().parse[u16]().unwrap_or(0), None => 0 }
+    let l = match TcpListener.bind("127.0.0.1", port) { Some(l) => l, None => return Err(String.from("cannot listen on 127.0.0.1")) }
+    let token = enc.base64url(fumi.base.crypto.random_bytes(24).as_slice())
+    let mut b = Bridge { home: String.from(home), sock: fumi.app.rpc.socket_path(home), token: token.clone(), host: format("127.0.0.1:{}", l.port), dir: ui_dir(), core: None, last_try: 0 }
+    // コアが動いていなければ、監視プロセスを起こす（監視プロセスがコアを起動する）
+    if !b.ensure_core() && !args.iter().any_is("--no-guard") {
+        match ipc.exe_path(0) {
+            Some(exe) => { let _ = std.process.Command.new(exe.as_str()).arg("--home").arg(home).arg("guard").spawn(); println("[ui] starting the core") }
+            None => {}
+        }
+    }
+    let url = format("http://127.0.0.1:{}/?t={}", l.port, token)
+    println("[ui] {}", url)
+    match std.env.var("FUMI_UI_URL_FILE") { Some(f) => { let _ = std.fs.write_private(f.as_str(), url.as_bytes()) }, None => {} }
+    if args.iter().any_is("--open") { let _ = std.process.Command.new("xdg-open").arg(url.as_str()).spawn() }
+    let mut https: Vec[Http] = Vec.new()
+    let mut last_beat = std.time.unix_ms()
+    loop {
+        let _ = b.ensure_core()
+        let mut fds = Vec.new()
+        fds.push(l.fd)
+        match &b.core { Some(c) => fds.push(c.conn.fd), None => {} }
+        let mut pending_out = false
+        for h in https.iter() { fds.push(h.conn.fd); if !h.conn.outbuf.is_empty() { pending_out = true } }
+        let ready = ipc.wait_any(fds.as_slice(), if pending_out { 5 } else { 500 })
+        if ready.contains(&l.fd) {
+            loop { match l.accept() { Some(fd) => https.push(Http { conn: ipc.Conn.from_fd(fd), sse: false, upload: None, done: false }), None => break } }
+        }
+        // コアのイベントを SSE へ
+        let mut evs = Vec.new()
+        let mut core_closed = false
+        match &mut b.core {
+            Some(c) => {
+                if ready.contains(&c.conn.fd) { c.conn.fill() }
+                for e in std.mem.take(&mut c.events) { evs.push(e) }
+                loop {
+                    match c.conn.next_line() {
+                        Some(line) => match json.parse(line.as_str()) { Ok(v) => if v.get("method").is_some() { evs.push(v) }, Err(_) => {} },
+                        None => break,
+                    }
+                }
+                core_closed = c.conn.closed
+            }
+            None => {}
+        }
+        if core_closed {
+            b.drop_core()
+            evs.push(json.obj().with("jsonrpc", json.s("2.0")).with("method", json.s("bridge.coreDown")).with("params", json.obj()))
+        }
+        let beat = std.time.unix_ms() - last_beat > 15000
+        if beat { last_beat = std.time.unix_ms() }
+        for h in https.iter_mut() {
+            if h.sse {
+                for e in evs.iter() { h.conn.outbuf.extend_from_slice(format("data: {}\n\n", e.encode()).as_bytes()) }
+                if beat { h.conn.outbuf.extend_from_slice(b": beat\n\n") }
+                if ready.contains(&h.conn.fd) { h.conn.fill() ; h.conn.inbuf.clear() }
+                h.conn.flush()
+                continue
+            }
+            if ready.contains(&h.conn.fd) && !h.done {
+                h.conn.fill_max(8388608)
+                if b.handle(h) { h.done = true }
+            }
+            h.conn.flush()
+        }
+        let mut i = 0usize
+        while i < https.len() {
+            // 応答を送り切ってから閉じる
+            if https[i].conn.closed || (https[i].done && https[i].conn.outbuf.is_empty()) { let mut h = https.remove(i); h.conn.close() } else { i += 1 }
+        }
+    }
+}
+
+trait AnyIs { fn any_is(self, s: &str) -> bool }
+impl['a] AnyIs for std.slice.Iter['a, String] {
+    fn any_is(mut self, s: &str) -> bool {
+        loop { match self.next() { Some(x) => if x.as_str() == s { return true }, None => return false } }
+    }
+}

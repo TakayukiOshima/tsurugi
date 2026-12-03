@@ -1,0 +1,30 @@
+moved a, n=3
+drop 1
+drop 2
+--
+moved both
+drop 5
+drop 4
+--
+drop 11
+end true
+drop 10
+end false
+drop 10
+drop 11
+--
+a=20 b=21 n=9
+drop 21
+drop 20
+--
+got a 30
+drop 30
+drop 31
+other
+drop 32
+--
+drop 40
+n=1
+drop 42
+drop 41
+[exit 0]

@@ -270,36 +270,69 @@ impl<'a> Parser<'a> {
         let name = self.ident()?;
         let mut args = vec![];
         if self.eat(K::LParen) {
-            while !self.at(K::RParen) {
-                let t = self.tok();
-                match t.kind {
-                    K::Ident | K::KwExtern | K::KwUnsafe => {
-                        self.bump();
-                        args.push(AttrArg::Ident(Ident { name: self.text_of(t).to_string(), span: t.span }));
-                    }
-                    K::Str => {
-                        self.bump();
-                        let s = self.text_of(t);
-                        let v = lexer::unescape(&s[1..s.len() - 1]).unwrap_or_default();
-                        args.push(AttrArg::Str(String::from_utf8_lossy(&v).into_owned(), t.span));
-                    }
-                    K::Int => {
-                        self.bump();
-                        let v = lexer::parse_int(self.text_of(t)).map(|x| x.0).unwrap_or(0);
-                        args.push(AttrArg::Int(v, t.span));
-                    }
-                    _ => {
-                        self.expected("attribute argument");
-                        return Err(());
-                    }
-                }
-                if !self.eat(K::Comma) {
-                    break;
-                }
-            }
-            self.expect(K::RParen)?;
+            args = self.attr_args(0)?;
         }
         Ok(Attr { name, args, span: at.span.to(self.prev_span()) })
+    }
+
+    /// 属性の引数の並び（開き括弧の直後から閉じ括弧まで）。`key = 値` と `名前(…)` の入れ子を許す
+    fn attr_args(&mut self, depth: u32) -> PResult<Vec<AttrArg>> {
+        let mut args = vec![];
+        while !self.at(K::RParen) {
+            self.skip_nl();
+            if self.at(K::RParen) {
+                break;
+            }
+            let t = self.tok();
+            if t.kind == K::Ident && self.peek_n(1) == K::Eq {
+                self.bump();
+                self.bump();
+                let key = Ident { name: self.text_of(t).to_string(), span: t.span };
+                let v = self.attr_scalar()?;
+                args.push(AttrArg::KeyValue(key, Box::new(v)));
+            } else if t.kind == K::Ident && self.peek_n(1) == K::LParen && depth < 4 {
+                self.bump();
+                self.bump();
+                let n = Ident { name: self.text_of(t).to_string(), span: t.span };
+                let inner = self.attr_args(depth + 1)?;
+                args.push(AttrArg::Nested(n, inner));
+            } else {
+                let v = self.attr_scalar()?;
+                args.push(v);
+            }
+            self.skip_nl();
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.skip_nl();
+        self.expect(K::RParen)?;
+        Ok(args)
+    }
+
+    fn attr_scalar(&mut self) -> PResult<AttrArg> {
+        let t = self.tok();
+        match t.kind {
+            K::Ident | K::KwExtern | K::KwUnsafe => {
+                self.bump();
+                Ok(AttrArg::Ident(Ident { name: self.text_of(t).to_string(), span: t.span }))
+            }
+            K::Str => {
+                self.bump();
+                let s = self.text_of(t);
+                let v = lexer::unescape(&s[1..s.len() - 1]).unwrap_or_default();
+                Ok(AttrArg::Str(String::from_utf8_lossy(&v).into_owned(), t.span))
+            }
+            K::Int => {
+                self.bump();
+                let v = lexer::parse_int(self.text_of(t)).map(|x| x.0).unwrap_or(0);
+                Ok(AttrArg::Int(v, t.span))
+            }
+            _ => {
+                self.expected("attribute argument");
+                Err(())
+            }
+        }
     }
 
     fn item(&mut self) -> PResult<Item> {
@@ -373,11 +406,21 @@ impl<'a> Parser<'a> {
                 let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
                 self.expect(K::Eq)?;
                 let value = self.expr()?;
-                ItemKind::Const(Rc::new(ConstDef { name, ty, value }))
+                ItemKind::Const(Rc::new(ConstDef { name, ty, value, static_mut: None }))
+            }
+            K::KwStatic => {
+                self.bump();
+                let mutable = self.eat(K::KwMut);
+                let name = self.ident()?;
+                self.expect(K::Colon)?;
+                let ty = Some(self.ty()?);
+                self.expect(K::Eq)?;
+                let value = self.expr()?;
+                ItemKind::Static(Rc::new(ConstDef { name, ty, value, static_mut: Some(mutable) }))
             }
             K::KwUse => ItemKind::Use(Rc::new(self.use_decl()?)),
             _ => {
-                self.expected("item (fn, struct, enum, trait, impl, type, const, use)");
+                self.expected("item (fn, struct, enum, trait, impl, type, const, static, use)");
                 return Err(());
             }
         };
@@ -760,8 +803,18 @@ impl<'a> Parser<'a> {
                 self.bump();
                 TypeKind::Infer
             }
-            K::KwFn => {
-                self.bump();
+            K::KwExtern | K::KwFn => {
+                // `extern "C" fn(…) -> R`（C の呼出し規約の関数ポインタ、§11.5.3）
+                let abi_c = if self.at(K::KwExtern) {
+                    self.bump();
+                    if self.at(K::Str) {
+                        self.bump();
+                    }
+                    true
+                } else {
+                    false
+                };
+                self.expect(K::KwFn)?;
                 self.expect(K::LParen)?;
                 let mut params = vec![];
                 while !self.at(K::RParen) {
@@ -772,7 +825,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(K::RParen)?;
                 let ret = if self.eat(K::Arrow) { Some(Box::new(self.ty()?)) } else { None };
-                TypeKind::Fn { params, ret }
+                TypeKind::Fn { params, ret, abi_c }
             }
             K::KwDyn => {
                 self.bump();
@@ -1062,7 +1115,7 @@ impl<'a> Parser<'a> {
                 self.end_stmt()?;
                 Ok(Stmt::Let { pat, ty, init, span })
             }
-            K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst => {
+            K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst | K::KwStatic => {
                 Ok(Stmt::Item(self.item()?))
             }
             K::KwUnsafe if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),

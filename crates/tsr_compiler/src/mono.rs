@@ -308,7 +308,7 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                             ops.push(a);
                             ops.push(b)
                         }
-                        Rvalue::Aggregate(_, v) => ops.extend(v.iter()),
+                        Rvalue::Aggregate(_, v) | Rvalue::InlineAsm(_, _, v) => ops.extend(v.iter()),
                         _ => {}
                     }
                     for o in ops {

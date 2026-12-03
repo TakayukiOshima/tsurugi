@@ -1,0 +1,632 @@
+//! ノード評価（M05、中核。要件 RANK-01〜12、基本設計書 8 章、詳細設計書 9 章）。
+//!
+//! 計測は「対象がごまかせず、観測者が安く確かめられる」課題で行い、本人ではなく抽選で選ばれた観測者が測る。
+//! スコア S = c × (0.3 P稼働 + 0.3 P速度 + 0.2 P通信 + 0.2 P資源)。P は全ノード中のパーセンタイル（0〜1）、c は信頼係数。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord}
+use p2p_core.dht
+use tsumugi.common.err.{Hash, u64_be}
+
+// ---------------- ネットワーク設定（詳細設計書 12.2 の「ネットワーク」） ----------------
+
+/// 全ノード共通の値。署名付きのネットワーク設定（M15）で一斉に変える
+@derive(Clone, Copy, Debug)
+pub struct NetParams {
+    pub w_uptime: f64
+    pub w_speed: f64
+    pub w_net: f64
+    pub w_res: f64
+    /// 減衰の半減期（エポック）
+    pub half_life_epochs: f64
+    pub provisional_days: u64
+    pub provisional_cap: f64
+    pub observers: usize
+    pub committee: usize
+    pub min_share_pct: u64
+    pub drr_weights: [4]u64
+    pub queue_max: usize
+    pub verify_rate_pct: u64
+    pub fraud_trust_cap: f64
+    pub sample_size: usize
+}
+
+impl NetParams {
+    pub fn defaults() -> NetParams {
+        NetParams { w_uptime: 0.3, w_speed: 0.3, w_net: 0.2, w_res: 0.2, half_life_epochs: 168.0, provisional_days: 7, provisional_cap: 0.5,
+            observers: 5, committee: 7, min_share_pct: 20, drr_weights: [4u64, 3u64, 2u64, 1u64], queue_max: 256, verify_rate_pct: 5,
+            fraud_trust_cap: 0.3, sample_size: 256 }
+    }
+}
+
+// ---------------- 決定的な乱数（種値から観測者と対象が同じ課題を作る） ----------------
+
+pub struct Prng {
+    s: [4]u64
+}
+
+fn splitmix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(11400714819323198485u64)
+    let mut z = *x
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929u64)
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931u64)
+    z ^ (z >> 31)
+}
+
+impl Prng {
+    pub fn new(seed: &[]u8) -> Prng {
+        let h = crypto.sha256(seed)
+        let mut x = 0u64
+        let mut i = 0usize
+        while i < 8 { x = (x << 8) | (h[i] as u64); i += 1 }
+        Prng { s: [splitmix(&mut x), splitmix(&mut x), splitmix(&mut x), splitmix(&mut x)] }
+    }
+    /// xoshiro256**
+    pub fn next(&mut self) -> u64 {
+        let r = rotl(self.s[1].wrapping_mul(5u64), 7).wrapping_mul(9u64)
+        let t = self.s[1] << 17
+        self.s[2] = self.s[2] ^ self.s[0]
+        self.s[3] = self.s[3] ^ self.s[1]
+        self.s[1] = self.s[1] ^ self.s[2]
+        self.s[0] = self.s[0] ^ self.s[3]
+        self.s[2] = self.s[2] ^ t
+        self.s[3] = rotl(self.s[3], 45)
+        r
+    }
+    /// [-1, 1) の f32
+    pub fn unit_f32(&mut self) -> f32 { (((self.next() >> 40) as f64) / 8388608.0 - 1.0) as f32 }
+}
+
+fn rotl(x: u64, k: u64) -> u64 { (x << k) | (x >> (64u64 - k)) }
+
+// ---------------- 計算処理速度：行列積を Freivalds 法で検証（詳細設計書 9.1） ----------------
+
+pub fn gen_matrix(rng: &mut Prng, n: usize) -> Vec[f32] {
+    let mut m = Vec.with_capacity(n * n)
+    let mut i = 0usize
+    while i < n * n { m.push(rng.unit_f32()); i += 1 }
+    m
+}
+
+/// 種値から A・B を作る（観測者と対象が同じものを作れる）
+pub fn bench_inputs(seed: &[]u8, n: usize) -> (Vec[f32], Vec[f32]) {
+    let mut r = Prng.new(seed)
+    let a = gen_matrix(&mut r, n)
+    let b = gen_matrix(&mut r, n)
+    (a, b)
+}
+
+/// 対象が行う計算：C = A·B
+pub fn matmul(a: &Vec[f32], b: &Vec[f32], n: usize) -> Vec[f32] {
+    let mut c = Vec.repeat_value(0.0f32, n * n)
+    let mut i = 0usize
+    while i < n {
+        let mut k = 0usize
+        while k < n {
+            let aik = a[i * n + k]
+            let mut j = 0usize
+            let row = k * n
+            let out = i * n
+            while j < n { c[out + j] = c[out + j] + aik * b[row + j]; j += 1 }
+            k += 1
+        }
+        i += 1
+    }
+    c
+}
+
+fn matvec(m: &Vec[f32], v: &Vec[f64], n: usize) -> Vec[f64] {
+    let mut out = Vec.repeat_value(0.0f64, n)
+    let mut i = 0usize
+    while i < n {
+        let mut s = 0.0f64
+        let mut j = 0usize
+        while j < n { s += (m[i * n + j] as f64) * v[j]; j += 1 }
+        out[i] = s
+        i += 1
+    }
+    out
+}
+
+/// Freivalds 法：乱数ベクトル r で C·r と A·(B·r) を比べる（3 本、相対誤差 1e-3 以内で合格）。計算量は O(n²)
+pub fn freivalds(a: &Vec[f32], b: &Vec[f32], c: &Vec[f32], n: usize, vectors: usize) -> bool {
+    if c.len() != n * n { return false }
+    let mut t = 0usize
+    while t < vectors {
+        let mut r = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n { r.push(if crypto.random_u64() % 2 == 0 { 1.0f64 } else { -1.0f64 }); i += 1 }
+        let cr = matvec(c, &r, n)
+        let br = matvec(b, &r, n)
+        let abr = matvec(a, &br, n)
+        let mut num = 0.0f64
+        let mut den = 0.0f64
+        i = 0
+        while i < n { let d = cr[i] - abr[i]; num += d * d; den += abr[i] * abr[i]; i += 1 }
+        if !(num <= 0.000001 * den + 0.000000000001) { return false }
+        t += 1
+    }
+    true
+}
+
+// ---------------- 計算資源量：申告量を実際に保持しているか（詳細設計書 9.1） ----------------
+
+/// 申告量を保持させるデータの 1 ブロック（64 KiB）。ブロック i は種値と i から作れるが、作るのに時間がかかる（反復ハッシュ）。
+/// 対象は全ブロックを保持していれば即答でき、持っていなければ時間内（50 ms）に作れない
+pub const MEM_BLOCK: usize = 65536
+
+pub fn mem_block_digest(seed: &[]u8, index: u64, work: u32) -> Hash {
+    let mut h = crypto.sha256_parts(&[b"tsumugi/mem", seed, &u64_be(index)])
+    let mut i = 0u32
+    while i < work { h = crypto.sha256(&h); i += 1 }
+    h
+}
+
+/// 位置 index の問いへの答え：ブロックの要約と、問いごとの一時値のハッシュ
+pub fn mem_answer(block_digest: &Hash, nonce: &[]u8) -> Hash { crypto.sha256_parts(&[block_digest.as_slice(), nonce]) }
+
+/// 対象側：申告量のデータ（ブロックの要約の列）を作って保持する
+pub struct MemHolder {
+    pub digests: Vec[Hash]
+}
+
+impl MemHolder {
+    pub fn build(seed: &[]u8, bytes: u64, work: u32) -> MemHolder {
+        let n = bytes / (MEM_BLOCK as u64)
+        let mut d = Vec.with_capacity(n as usize)
+        let mut i = 0u64
+        while i < n { d.push(mem_block_digest(seed, i, work)); i += 1 }
+        MemHolder { digests: d }
+    }
+    pub fn answer(&self, index: u64, nonce: &[]u8) -> Option[Hash] {
+        if index >= self.digests.len() as u64 { return None }
+        Some(mem_answer(&self.digests[index as usize], nonce))
+    }
+}
+
+// ---------------- 計測記録 ----------------
+
+pub const MEASURE_TAG: &str = "tsumugi/measure/v1"
+pub const M_UPTIME: u64 = 0
+pub const M_SPEED: u64 = 1
+pub const M_NET: u64 = 2
+pub const M_RES: u64 = 3
+
+/// 観測者が署名する計測記録
+pub fn measure_record(observer: &Identity, target: &NodeId, epoch: u64, metric: u64, value: f64, ok: bool, evidence: &Hash) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, target)
+    m.u(1, epoch)
+    m.u(2, metric)
+    // 値は 1e6 倍した整数で持つ（CBOR の浮動小数点は使わない）
+    m.u(3, if value < 0.0 { 0 } else { (value * 1000000.0) as u64 })
+    m.flag(4, ok)
+    m.b(5, evidence)
+    observer.sign_record(MEASURE_TAG, m.build())
+}
+
+pub fn record_value(r: &SignedRecord) -> f64 { (r.body.uint(3).unwrap_or(0) as f64) / 1000000.0 }
+
+// ---------------- 観測者と集計委員の選出（詳細設計書 9.2） ----------------
+
+/// 基準のハッシュに XOR 距離で近いノードから n 台（対象自身と参加 7 日未満のノードを除く）
+pub fn select(seed: &Hash, candidates: &Vec[(NodeId, u64)], target: &NodeId, now: u64, n: usize, min_age_days: u64) -> Vec[NodeId] {
+    let mut es = Vec.new()
+    for c in candidates.iter() {
+        if c.0 == *target { continue }
+        if c.1 + min_age_days * 86400000 > now { continue }
+        es.push(dht.NodeEntry { id: c.0, addr: p2p_core.platform.SocketAddr.any(0), last_seen: 0 })
+    }
+    let sorted = dht.sort_by_distance(seed, es.as_slice())
+    let mut out = Vec.new()
+    for e in sorted.iter() { out.push(e.id); if out.len() >= n { break } }
+    out
+}
+
+pub fn observer_seed(target: &NodeId, day: u64) -> Hash { crypto.sha256_parts(&[b"observer", target.as_slice(), &u64_be(day)]) }
+pub fn committee_seed(target: &NodeId, epoch: u64) -> Hash { crypto.sha256_parts(&[b"committee", target.as_slice(), &u64_be(epoch)]) }
+pub fn sample_seed(day: u64) -> Hash { crypto.sha256_parts(&[b"sample", &u64_be(day)]) }
+
+// ---------------- スコアの計算（詳細設計書 9.3） ----------------
+
+pub fn median(v: &Vec[f64]) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let mut s = v.clone()
+    s.sort_by(cmp_f64)
+    let n = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+fn cmp_f64(a: &f64, b: &f64) -> std.cmp.Ordering { if *a < *b { std.cmp.Ordering.Less } else if *a > *b { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal } }
+
+/// 標本の中での順位（0〜1、小数第 2 位で丸める）。値が大きいほど高い
+pub fn percentile(value: f64, sample: &Vec[f64]) -> f64 {
+    if sample.is_empty() { return 0.5 }
+    let mut below = 0.0f64
+    for x in sample.iter() { if *x < value { below += 1.0 } else if *x == value { below += 0.5 } }
+    let p = below / (sample.len() as f64)
+    ((p * 100.0) + 0.5).floor() / 100.0
+}
+
+/// 減衰の係数 α = 1 − 2^(−1/半減期)
+pub fn decay_alpha(half_life_epochs: f64) -> f64 { 1.0 - (2.0f64).powf(-1.0 / half_life_epochs) }
+
+/// 指標ごとの値（減衰付きの加重平均を保持する）
+@derive(Clone, Copy, Debug)
+pub struct Metrics {
+    pub uptime: f64
+    pub speed: f64
+    pub net: f64
+    pub res: f64
+}
+
+impl Metrics {
+    pub fn zero() -> Metrics { Metrics { uptime: 0.0, speed: 0.0, net: 0.0, res: 0.0 } }
+    pub fn blend(&self, x: &Metrics, alpha: f64) -> Metrics {
+        Metrics { uptime: alpha * x.uptime + (1.0 - alpha) * self.uptime, speed: alpha * x.speed + (1.0 - alpha) * self.speed,
+            net: alpha * x.net + (1.0 - alpha) * self.net, res: alpha * x.res + (1.0 - alpha) * self.res }
+    }
+}
+
+/// 信頼係数：直近 30 日の検証・計測の合格率。不正の判定から 7 日間は上限 0.3
+pub fn trust(passed: u64, total: u64, last_fraud_ms: Option[u64], now: u64, p: &NetParams) -> f64 {
+    let mut c = if total == 0 { 1.0 } else { (passed as f64) / (total as f64) }
+    match last_fraud_ms { Some(t) => if now < t + 7 * 86400000 && c > p.fraud_trust_cap { c = p.fraud_trust_cap }, None => {} }
+    c
+}
+
+/// S = c × Σ 重み × パーセンタイル。参加から 7 日間は上限 0.5（仮スコア）
+pub fn score(pct: &Metrics, c: f64, joined_ms: u64, now: u64, p: &NetParams) -> f64 {
+    let s = c * (p.w_uptime * pct.uptime + p.w_speed * pct.speed + p.w_net * pct.net + p.w_res * pct.res)
+    if now < joined_ms + p.provisional_days * 86400000 && s > p.provisional_cap { p.provisional_cap } else { s }
+}
+
+/// 順位帯（A 上位 10%、B 10〜30%、C 30〜60%、D それ以外・記録なし）
+pub fn band(percentile_of_score: Option[f64]) -> u8 {
+    match percentile_of_score {
+        Some(x) => if x >= 0.9 { 0u8 } else if x >= 0.7 { 1u8 } else if x >= 0.4 { 2u8 } else { 3u8 },
+        None => 3u8,
+    }
+}
+pub fn band_name(b: u8) -> &'static str { if b == 0u8 { "A" } else if b == 1u8 { "B" } else if b == 2u8 { "C" } else { "D" } }
+
+// ---------------- 公平な待ち行列（詳細設計書 9.4） ----------------
+
+@derive(Clone, Debug)
+pub struct Request {
+    pub id: u64
+    pub from: NodeId
+    /// 要求元の順位帯（0=A … 3=D）
+    pub band: u8
+    /// 計算量（CU）
+    pub cost: u64
+    pub arrived: u64
+}
+
+/// 3 つの枠（貢献枠・最低枠・順位枠）で処理順を決める
+pub struct FairQueue {
+    pub params: NetParams
+    contrib: Vec[Request]
+    minq: Vec[Request]
+    rankq: Vec[Vec[Request]]
+    deficit: [4]u64
+    rr_last: Vec[NodeId]
+    /// 直近に処理した量（枠ごと）。最低枠 20%：順位枠 80% の比を保つ
+    served_min: u64
+    served_rank: u64
+    /// 要求元ごとの貢献の残高（CU）
+    pub balances: HashMap[NodeId, u64]
+    pub rejected: u64
+}
+
+pub const QUANTUM: u64 = 100
+
+impl FairQueue {
+    pub fn new(p: NetParams) -> FairQueue {
+        FairQueue { params: p, contrib: Vec.new(), minq: Vec.new(), rankq: Vec.from_slice(&[Vec.new(), Vec.new(), Vec.new(), Vec.new()]), deficit: [0u64; 4],
+            rr_last: Vec.new(), served_min: 0, served_rank: 0, balances: HashMap.new(), rejected: 0 }
+    }
+    pub fn len(&self) -> usize {
+        // 最低枠と順位枠には同じ要求が両方に入っているため、片方だけを数える
+        self.contrib.len() + self.minq.len()
+    }
+
+    /// 要求を受け付ける。あふれた場合は順位枠の最も低い帯の最も新しい要求から断る（最低枠の要求は断らない）
+    pub fn push(&mut self, r: Request) -> bool {
+        let bal = match self.balances.get(&r.from) { Some(b) => *b, None => 0 }
+        if bal >= r.cost {
+            let _ = self.balances.insert(r.from, bal - r.cost)
+            self.contrib.push(r)
+            return true
+        }
+        // 最低枠と順位枠の両方に候補として入れる（どちらかで処理されたら他方から消す）
+        if self.len() >= self.params.queue_max {
+            let mut b = 3i32
+            let mut dropped = false
+            while b >= 0 && !dropped {
+                let bi = b as usize
+                if !self.rankq[bi].is_empty() && (bi as u8) >= r.band {
+                    let victim = self.rankq[bi].pop().unwrap()
+                    self.remove_min(victim.id)
+                    self.rejected += 1
+                    dropped = true
+                }
+                b -= 1
+            }
+            if !dropped { self.rejected += 1; return false }
+        }
+        self.minq.push(r.clone())
+        self.rankq[r.band as usize].push(r)
+        true
+    }
+
+    fn remove_min(&mut self, id: u64) {
+        let mut i = 0usize
+        while i < self.minq.len() { if self.minq[i].id == id { let _ = self.minq.remove(i); return }; i += 1 }
+    }
+    fn remove_rank(&mut self, id: u64) {
+        let mut b = 0usize
+        while b < 4 {
+            let mut i = 0usize
+            while i < self.rankq[b].len() { if self.rankq[b][i].id == id { let _ = self.rankq[b].remove(i); return }; i += 1 }
+            b += 1
+        }
+    }
+
+    /// 次に処理する要求
+    pub fn pop(&mut self) -> Option[Request] {
+        if !self.contrib.is_empty() { return Some(self.contrib.remove(0)) }
+        let has_min = !self.minq.is_empty()
+        if !has_min { return None }
+        // 最低枠の取り分を下回っていれば最低枠から（要求元ごとの順番）
+        let total = self.served_min + self.served_rank
+        let use_min = self.served_min * 100 < self.params.min_share_pct * (total + 1)
+        if use_min {
+            let r = self.pop_round_robin()
+            self.served_min += r.cost
+            self.remove_rank(r.id)
+            return Some(r)
+        }
+        let r = self.pop_drr()
+        self.served_rank += r.cost
+        self.remove_min(r.id)
+        Some(r)
+    }
+
+    fn pop_round_robin(&mut self) -> Request {
+        // 最近処理していない要求元を優先する
+        let mut best = 0usize
+        let mut best_age = 0usize
+        let mut i = 0usize
+        while i < self.minq.len() {
+            let from = self.minq[i].from
+            let mut age = self.rr_last.len() + 1
+            let mut k = 0usize
+            while k < self.rr_last.len() { if self.rr_last[k] == from { age = self.rr_last.len() - k } ; k += 1 }
+            if age > best_age { best_age = age; best = i }
+            i += 1
+        }
+        let r = self.minq.remove(best)
+        self.rr_last.push(r.from)
+        if self.rr_last.len() > 1024 { let _ = self.rr_last.remove(0) }
+        r
+    }
+
+    fn pop_drr(&mut self) -> Request {
+        loop {
+            let mut b = 0usize
+            while b < 4 {
+                if !self.rankq[b].is_empty() {
+                    let head_cost = self.rankq[b][0].cost
+                    if self.deficit[b] >= head_cost {
+                        self.deficit[b] -= head_cost
+                        let r = self.rankq[b].remove(0)
+                        if self.rankq[b].is_empty() { self.deficit[b] = 0 }
+                        return r
+                    }
+                }
+                b += 1
+            }
+            b = 0
+            while b < 4 { if !self.rankq[b].is_empty() { self.deficit[b] += QUANTUM * self.params.drr_weights[b] }; b += 1 }
+        }
+    }
+}
+
+// ---------------- 貢献の記録（詳細設計書 9.5） ----------------
+
+pub const RECEIPT_TAG: &str = "tsumugi/receipt/v1"
+pub const K_INFER: u64 = 0
+pub const K_RELAY: u64 = 1
+pub const K_DIST: u64 = 2
+pub const K_ROLE: u64 = 3
+
+/// 計算単位：推論は「層数 × トークン数 × 1 層あたりの活性パラメータ数」を 1e9 で割った値
+pub fn infer_cu(layers: u64, tokens: u64, active_params_per_layer: u64) -> u64 {
+    let v = (layers as f64) * (tokens as f64) * (active_params_per_layer as f64) / 1000000000.0
+    if v < 1.0 { 1 } else { v as u64 }
+}
+/// 中継・配布は転送量（MB）に係数を掛けた値
+pub fn transfer_cu(bytes: u64) -> u64 { bytes / 1048576 + 1 }
+
+/// 要求元が提供元に渡す受領証
+pub fn receipt(requester: &Identity, provider: &NodeId, kind: u64, cu: u64, epoch: u64) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, provider)
+    m.u(1, kind)
+    m.u(2, cu)
+    m.u(3, epoch)
+    requester.sign_record(RECEIPT_TAG, m.build())
+}
+
+/// 貢献の帳簿（集計委員が受領証から累計する）
+pub struct Ledger {
+    /// (提供元, エポック, CU)
+    provided: Vec[(NodeId, u64, u64)]
+    /// (利用者, エポック, CU)
+    used: Vec[(NodeId, u64, u64)]
+    seen: Vec[Hash]
+}
+
+impl Ledger {
+    pub fn new() -> Ledger { Ledger { provided: Vec.new(), used: Vec.new(), seen: Vec.new() }
+    }
+    /// 受領証を検証して記帳する（同じ受領証は 1 回だけ）
+    pub fn add_receipt(&mut self, r: &SignedRecord, now_epoch: u64) -> bool {
+        if r.verify(RECEIPT_TAG).is_err() { return false }
+        let id = r.id()
+        if self.seen.contains(&id) { return false }
+        let provider = match r.body.key32(0) { Some(p) => p, None => return false }
+        if provider == r.signer { return false }
+        let cu = r.body.uint(2).unwrap_or(0)
+        let ep = r.body.uint(3).unwrap_or(0)
+        if ep > now_epoch + 1 || ep + 24 * 30 < now_epoch { return false }
+        self.seen.push(id)
+        self.provided.push((provider, ep, cu))
+        self.used.push((r.signer, ep, cu))
+        true
+    }
+    pub fn provided_since(&self, who: &NodeId, from_epoch: u64) -> u64 {
+        let mut s = 0u64
+        for x in self.provided.iter() { if x.0 == *who && x.1 >= from_epoch { s += x.2 } }
+        s
+    }
+    pub fn used_since(&self, who: &NodeId, from_epoch: u64) -> u64 {
+        let mut s = 0u64
+        for x in self.used.iter() { if x.0 == *who && x.1 >= from_epoch { s += x.2 } }
+        s
+    }
+    /// 残高 = 提供 − 利用。上限は直近 30 日の提供量
+    pub fn balance(&self, who: &NodeId, now_epoch: u64) -> u64 {
+        let p = self.provided_since(who, 0)
+        let u = self.used_since(who, 0)
+        let b = if p > u { p - u } else { 0 }
+        let cap = self.provided_since(who, if now_epoch > 720 { now_epoch - 720 } else { 0 })
+        if b > cap { cap } else { b }
+    }
+}
+
+// ---------------- 試験 ----------------
+
+@test
+fn freivalds_accepts_correct_and_rejects_forged_products() {
+    assert(crypto.init())
+    let n = 48usize
+    let (a, b) = bench_inputs(b"seed-1", n)
+    let (a2, _) = bench_inputs(b"seed-1", n)
+    assert(a == a2)
+    let c = matmul(&a, &b, n)
+    assert(freivalds(&a, &b, &c, n, 3))
+    // 1 要素だけ改ざん
+    let mut bad = c.clone()
+    bad[n * 7 + 3] = bad[n * 7 + 3] + 0.5f32
+    assert(!freivalds(&a, &b, &bad, n, 3))
+    // 計算を省いた（ゼロを返した）
+    assert(!freivalds(&a, &b, &Vec.repeat_value(0.0f32, n * n), n, 3))
+}
+
+@test
+fn memory_challenge_needs_the_data() {
+    assert(crypto.init())
+    let seed = b"mem-seed"
+    let h = MemHolder.build(seed, 64 * (MEM_BLOCK as u64), 200)
+    let nonce = crypto.random_bytes(16)
+    let i = 37u64
+    let ans = h.answer(i, nonce.as_slice()).unwrap()
+    // 観測者はその位置だけを計算して照合する
+    assert(ans == mem_answer(&mem_block_digest(seed, i, 200), nonce.as_slice()))
+    assert(h.answer(64, nonce.as_slice()).is_none())
+}
+
+@test
+fn score_formula_decay_and_provisional_cap() {
+    let p = NetParams.defaults()
+    let a = decay_alpha(168.0)
+    // 168 エポック後に過去の値の影響が半分になる
+    let mut x = Metrics { uptime: 1.0, speed: 1.0, net: 1.0, res: 1.0 }
+    let mut i = 0
+    while i < 168 { x = x.blend(&Metrics.zero(), a); i += 1 }
+    assert(x.uptime > 0.4999 && x.uptime < 0.5001)
+    let pct = Metrics { uptime: 1.0, speed: 0.8, net: 0.5, res: 0.5 }
+    let s = score(&pct, 1.0, 0, 30 * 86400000, &p)
+    assert(s > 0.739 && s < 0.741)
+    // 新規ノードは 0.5 まで
+    assert(score(&pct, 1.0, 29 * 86400000, 30 * 86400000, &p) == 0.5)
+    // 不正の判定から 7 日間は信頼係数 0.3 まで
+    assert(trust(99, 100, Some(1000), 2000, &p) == 0.3 && trust(99, 100, None, 2000, &p) == 0.99)
+    assert(percentile(5.0, &Vec.from_slice(&[1.0, 2.0, 3.0, 4.0])) == 1.0)
+    assert(median(&Vec.from_slice(&[3.0, 100.0, 1.0, 2.0, 2.5])) == 2.5)
+    assert(band(Some(0.95)) == 0u8 && band(Some(0.5)) == 2u8 && band(None) == 3u8)
+}
+
+@test
+fn fair_queue_guarantees_minimum_and_weights_bands() {
+    assert(crypto.init())
+    let p = NetParams.defaults()
+    let mut q = FairQueue.new(p)
+    let top = crypto.sha256(b"top")
+    let low = crypto.sha256(b"low")
+    let mut id = 1u64
+    // 上位帯（A）が 200 件、下位帯（D）が 50 件を同時に要求する
+    let mut i = 0
+    while i < 200 { assert(q.push(Request { id: id, from: top, band: 0, cost: 10, arrived: 0 })); id += 1; i += 1 }
+    i = 0
+    while i < 50 { assert(q.push(Request { id: id, from: low, band: 3, cost: 10, arrived: 0 })); id += 1; i += 1 }
+    let mut served_low = 0
+    let mut first_low = 0
+    i = 0
+    while i < 100 {
+        let r = q.pop().unwrap()
+        if r.from == low { served_low += 1; if first_low == 0 { first_low = i + 1 } }
+        i += 1
+    }
+    // 下位も待てば必ず処理され、最低枠と DRR の重み 1 で 100 件中おおむね 2〜4 割を得る
+    assert(served_low >= 20 && served_low <= 45)
+    assert(first_low > 0 && first_low <= 10)
+    // 貢献枠：残高があれば順位に関係なく最優先
+    let _ = q.balances.insert(low, 100)
+    assert(q.push(Request { id: 9999, from: low, band: 3, cost: 50, arrived: 0 }))
+    assert(q.pop().unwrap().id == 9999)
+    assert(*q.balances.get(&low).unwrap() == 50)
+    // あふれたら下位帯の新しい要求から断る
+    let mut full = FairQueue.new(NetParams { queue_max: 4, ..p })
+    let mut k = 0u64
+    while k < 4 { assert(full.push(Request { id: k, from: top, band: 3, cost: 1, arrived: 0 })); k += 1 }
+    assert(full.push(Request { id: 10, from: top, band: 0, cost: 1, arrived: 0 }))
+    assert(full.rejected == 1 && full.len() == 4)
+}
+
+@test
+fn receipts_and_balance_cap() {
+    assert(crypto.init())
+    let req = Identity.generate()
+    let prov = Identity.generate()
+    let mut l = Ledger.new()
+    let r = receipt(&req, &prov.node_id, K_INFER, 40, 1000)
+    assert(l.add_receipt(&r, 1000))
+    assert(!l.add_receipt(&r, 1000))
+    // 自分宛ての受領証は無効（自作自演の防止）
+    assert(!l.add_receipt(&receipt(&prov, &prov.node_id, K_INFER, 1000, 1000), 1000))
+    assert(l.balance(&prov.node_id, 1000) == 40 && l.balance(&req.node_id, 1000) == 0)
+    // 古い提供分は上限の計算から外れる
+    assert(l.balance(&prov.node_id, 1000 + 721) == 0)
+    assert(infer_cu(10, 100, 3000000000) == 3000)
+}
+
+@test
+fn selection_is_deterministic_and_excludes_target_and_newcomers() {
+    assert(crypto.init())
+    let mut cands = Vec.new()
+    let mut i = 0
+    while i < 40 { cands.push((crypto.sha256(format("n{}", i).as_bytes()), if i < 5 { 1000 * 86400000u64 } else { 0u64 })); i += 1 }
+    let target = cands[7].0
+    let seed = committee_seed(&target, 500000)
+    let c1 = select(&seed, &cands, &target, 1000 * 86400000, 7, 7)
+    let c2 = select(&seed, &cands, &target, 1000 * 86400000, 7, 7)
+    assert(c1 == c2 && c1.len() == 7 && !c1.contains(&target))
+    // 参加 7 日未満（最初の 5 台）は選ばれない
+    let mut k = 0
+    while k < 5 { assert(!c1.contains(&cands[k].0)); k += 1 }
+    // 期間が変われば顔ぶれも変わる
+    assert(select(&committee_seed(&target, 500001), &cands, &target, 1000 * 86400000, 7, 7) != c1)
+}

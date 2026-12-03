@@ -1,0 +1,297 @@
+//! CBOR（RFC 8949）の決定的符号化（4.2 節）と、外部入力のための厳格な復号。
+//! 外部から届くデータを最初に解析する場所であり、ファジングの主対象。Fumi と Tsumugi が共通に使う。
+//! 復号は次を拒否する：最短でない長さ・整数、不定長、タグ、浮動小数点、キーの重複・順序違反、
+//! 入れ子の深さ超過、入力の残りより長い長さ。
+
+/// CBOR の値。整数キーのマップを多用する（詳細設計書 3章）
+@derive(Debug, Clone, Eq)
+pub enum Cbor {
+    Uint(u64)
+    /// 負の整数 -1 - n
+    Nint(u64)
+    Bytes(Vec[u8])
+    Text(String)
+    Array(Vec[Cbor])
+    Map(Vec[(Cbor, Cbor)])
+    Bool(bool)
+    Null
+}
+
+@derive(Debug, Clone, Copy, Eq)
+pub enum CborError {
+    Truncated
+    NotShortest
+    Unsupported
+    BadUtf8
+    MapOrder
+    TooDeep
+    TrailingData
+    TooLarge
+}
+
+pub const MAX_DEPTH: usize = 16
+
+fn head(out: &mut Vec[u8], major: u8, v: u64) {
+    let m = major << 5
+    if v < 24 { out.push(m | (v as u8)) }
+    else if v < 256 { out.push(m | 24u8); out.push(v as u8) }
+    else if v < 65536 { out.push(m | 25u8); out.push((v >> 8) as u8); out.push(v as u8) }
+    else if v < 4294967296 {
+        out.push(m | 26u8)
+        let mut i = 3i32
+        while i >= 0 { out.push((v >> ((i as u64) * 8)) as u8); i -= 1 }
+    } else {
+        out.push(m | 27u8)
+        let mut i = 7i32
+        while i >= 0 { out.push((v >> ((i as u64) * 8)) as u8); i -= 1 }
+    }
+}
+
+fn cmp_entry(a: &(Vec[u8], Vec[u8]), b: &(Vec[u8], Vec[u8])) -> std.cmp.Ordering { a.0.cmp(&b.0) }
+
+impl Cbor {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut out = Vec.new()
+        self.encode_into(&mut out)
+        out
+    }
+
+    pub fn encode_into(&self, out: &mut Vec[u8]) {
+        match self {
+            Cbor.Uint(v) => head(out, 0u8, *v),
+            Cbor.Nint(v) => head(out, 1u8, *v),
+            Cbor.Bytes(b) => { head(out, 2u8, b.len() as u64); out.extend_from_slice(b.as_slice()) }
+            Cbor.Text(t) => { head(out, 3u8, t.len() as u64); out.extend_from_slice(t.as_bytes()) }
+            Cbor.Array(a) => {
+                head(out, 4u8, a.len() as u64)
+                for x in a.iter() { x.encode_into(out) }
+            }
+            Cbor.Map(m) => {
+                // キーを符号化したバイト列の辞書順に並べる（RFC 8949 4.2.1）
+                let mut es = Vec.new()
+                for kv in m.iter() { es.push((kv.0.encode(), kv.1.encode())) }
+                es.sort_by(cmp_entry)
+                head(out, 5u8, es.len() as u64)
+                for e in es.iter() {
+                    out.extend_from_slice(e.0.as_slice())
+                    out.extend_from_slice(e.1.as_slice())
+                }
+            }
+            Cbor.Bool(b) => out.push(if *b { 245u8 } else { 244u8 }),
+            Cbor.Null => out.push(246u8),
+        }
+    }
+
+    /// 入力全体がちょうど1つの値であることを要求して復号する
+    pub fn decode(b: &[]u8) -> Result[Cbor, CborError] {
+        let mut d = Decoder { b: b, pos: 0 }
+        let v = d.value(0)?
+        if d.pos != b.len() { return Err(CborError.TrailingData) }
+        Ok(v)
+    }
+
+    // ---- 取り出し用の補助 ----
+    pub fn as_uint(&self) -> Option[u64] { match self { Cbor.Uint(v) => Some(*v), _ => None } }
+    pub fn as_bytes(&self) -> Option[&Vec[u8]] { match self { Cbor.Bytes(b) => Some(b), _ => None } }
+    pub fn as_text(&self) -> Option[&String] { match self { Cbor.Text(t) => Some(t), _ => None } }
+    pub fn as_array(&self) -> Option[&Vec[Cbor]] { match self { Cbor.Array(a) => Some(a), _ => None } }
+    pub fn as_bool(&self) -> Option[bool] { match self { Cbor.Bool(b) => Some(*b), _ => None } }
+    pub fn is_null(&self) -> bool { match self { Cbor.Null => true, _ => false } }
+
+    /// 整数キーのマップから値を探す
+    pub fn get(&self, key: u64) -> Option[&Cbor] {
+        match self {
+            Cbor.Map(m) => {
+                for kv in m.iter() {
+                    match &kv.0 { Cbor.Uint(k) => if *k == key { return Some(&kv.1) }, _ => {} }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    pub fn uint(&self, key: u64) -> Option[u64] { self.get(key)?.as_uint() }
+    pub fn bytes(&self, key: u64) -> Option[Vec[u8]] { Some(self.get(key)?.as_bytes()?.clone()) }
+    pub fn text(&self, key: u64) -> Option[String] { Some(self.get(key)?.as_text()?.clone()) }
+    pub fn array(&self, key: u64) -> Option[&Vec[Cbor]] { self.get(key)?.as_array() }
+    pub fn boolean(&self, key: u64) -> Option[bool] { self.get(key)?.as_bool() }
+    /// 長さが n のバイト列
+    pub fn fixed(&self, key: u64, n: usize) -> Option[Vec[u8]] {
+        let b = self.bytes(key)?
+        if b.len() == n { Some(b) } else { None }
+    }
+    pub fn key32(&self, key: u64) -> Option[[32]u8] {
+        p2p_core.crypto.key_from(self.bytes(key)?.as_slice())
+    }
+}
+
+pub fn bytes(b: &[]u8) -> Cbor { Cbor.Bytes(Vec.from_slice(b)) }
+pub fn text(s: &str) -> Cbor { Cbor.Text(String.from(s)) }
+pub fn uint(v: u64) -> Cbor { Cbor.Uint(v) }
+pub fn opt_bytes(b: &Option[Vec[u8]]) -> Cbor { match b { Some(x) => Cbor.Bytes(x.clone()), None => Cbor.Null } }
+
+/// 整数キーのマップを組み立てる
+pub struct MapB {
+    m: Vec[(Cbor, Cbor)]
+}
+
+impl MapB {
+    pub fn new() -> MapB { MapB { m: Vec.new() } }
+    pub fn put(&mut self, k: u64, v: Cbor) { self.m.push((Cbor.Uint(k), v)) }
+    pub fn u(&mut self, k: u64, v: u64) { self.put(k, Cbor.Uint(v)) }
+    pub fn b(&mut self, k: u64, v: &[]u8) { self.put(k, bytes(v)) }
+    pub fn t(&mut self, k: u64, v: &str) { self.put(k, text(v)) }
+    pub fn flag(&mut self, k: u64, v: bool) { self.put(k, Cbor.Bool(v)) }
+    pub fn build(self) -> Cbor { Cbor.Map(self.m) }
+    pub fn encode(self) -> Vec[u8] { self.build().encode() }
+}
+
+struct Decoder['a] {
+    b: &'a []u8
+    pos: usize
+}
+
+impl['a] Decoder['a] {
+    fn byte(&mut self) -> Result[u8, CborError] {
+        if self.pos >= self.b.len() { return Err(CborError.Truncated) }
+        let v = self.b[self.pos]
+        self.pos += 1
+        Ok(v)
+    }
+
+    /// 長さ・値の部分を読む（最短の形式であることを確認）
+    fn arg(&mut self, info: u8) -> Result[u64, CborError] {
+        if info < 24u8 { return Ok(info as u64) }
+        let n = if info == 24u8 { 1usize } else if info == 25u8 { 2usize } else if info == 26u8 { 4usize } else if info == 27u8 { 8usize } else { return Err(CborError.Unsupported) }
+        let mut v = 0u64
+        let mut i = 0usize
+        while i < n { v = (v << 8) | (self.byte()? as u64); i += 1 }
+        let min = if n == 1 { 24u64 } else if n == 2 { 256u64 } else if n == 4 { 65536u64 } else { 4294967296u64 }
+        if v < min { return Err(CborError.NotShortest) }
+        Ok(v)
+    }
+
+    fn take(&mut self, n: u64) -> Result[&'a []u8, CborError] {
+        let rest = (self.b.len() - self.pos) as u64
+        if n > rest { return Err(CborError.Truncated) }
+        let s = &self.b[self.pos..self.pos + (n as usize)]
+        self.pos += n as usize
+        Ok(s)
+    }
+
+    fn value(&mut self, depth: usize) -> Result[Cbor, CborError] {
+        if depth > MAX_DEPTH { return Err(CborError.TooDeep) }
+        let ib = self.byte()?
+        let major = ib >> 5
+        let info = ib & 31u8
+        if major == 7u8 {
+            if ib == 244u8 { return Ok(Cbor.Bool(false)) }
+            if ib == 245u8 { return Ok(Cbor.Bool(true)) }
+            if ib == 246u8 { return Ok(Cbor.Null) }
+            return Err(CborError.Unsupported)
+        }
+        if major == 6u8 { return Err(CborError.Unsupported) }
+        let v = self.arg(info)?
+        if major == 0u8 { return Ok(Cbor.Uint(v)) }
+        if major == 1u8 { return Ok(Cbor.Nint(v)) }
+        if major == 2u8 { return Ok(Cbor.Bytes(Vec.from_slice(self.take(v)?))) }
+        if major == 3u8 {
+            let s = self.take(v)?
+            return match std.str.from_utf8(s) {
+                Ok(t) => Ok(Cbor.Text(String.from(t))),
+                Err(_) => Err(CborError.BadUtf8),
+            }
+        }
+        // 要素は最低1バイトなので、残りより多い要素数は不正
+        let rest = (self.b.len() - self.pos) as u64
+        if major == 4u8 {
+            if v > rest { return Err(CborError.Truncated) }
+            let mut a = Vec.with_capacity(v as usize)
+            let mut i = 0u64
+            while i < v { a.push(self.value(depth + 1)?); i += 1 }
+            return Ok(Cbor.Array(a))
+        }
+        // major == 5：マップ。キーの符号化が厳密に昇順であること（重複も拒否）
+        if v > rest / 2 { return Err(CborError.Truncated) }
+        let mut m = Vec.with_capacity(v as usize)
+        let mut prev_start = 0usize
+        let mut prev_end = 0usize
+        let mut i = 0u64
+        while i < v {
+            let ks = self.pos
+            let k = self.value(depth + 1)?
+            let ke = self.pos
+            if i > 0 {
+                let a = &self.b[prev_start..prev_end]
+                let b = &self.b[ks..ke]
+                if !a.cmp(b).is_lt() { return Err(CborError.MapOrder) }
+            }
+            prev_start = ks
+            prev_end = ke
+            let val = self.value(depth + 1)?
+            m.push((k, val))
+            i += 1
+        }
+        Ok(Cbor.Map(m))
+    }
+}
+
+@test
+fn encode_known_values() {
+    assert(uint(0).encode() == Vec.from_slice(b"\x00"))
+    assert(uint(23).encode() == Vec.from_slice(b"\x17"))
+    assert(uint(24).encode() == Vec.from_slice(b"\x18\x18"))
+    assert(uint(1000).encode() == Vec.from_slice(b"\x19\x03\xe8"))
+    assert(uint(1000000000000).encode() == Vec.from_slice(b"\x1b\x00\x00\x00\xe8\xd4\xa5\x10\x00"))
+    assert(text("IETF").encode() == Vec.from_slice(b"\x64IETF"))
+    let mut m = MapB.new()
+    m.u(10, 1)
+    m.u(1, 2)
+    // キー 1 が 10 より先に並ぶ
+    assert(m.encode() == Vec.from_slice(b"\xa2\x01\x02\x0a\x01"))
+}
+
+@test
+fn decode_roundtrip_and_strictness() {
+    let mut m = MapB.new()
+    m.b(0, b"abc")
+    m.t(1, "あいう")
+    m.put(2, Cbor.Array(Vec.from_slice(&[uint(1), Cbor.Null, Cbor.Bool(true)])))
+    let enc = m.encode()
+    let d = Cbor.decode(enc.as_slice()).unwrap()
+    assert(d.bytes(0).unwrap() == Vec.from_slice(b"abc"))
+    assert(d.text(1).unwrap().as_str() == "あいう")
+    assert(d.encode() == enc)
+    // 最短でない整数
+    assert(Cbor.decode(b"\x18\x05") == Err(CborError.NotShortest))
+    // キーの順序違反・重複
+    assert(Cbor.decode(b"\xa2\x0a\x01\x01\x02") == Err(CborError.MapOrder))
+    assert(Cbor.decode(b"\xa2\x01\x01\x01\x02") == Err(CborError.MapOrder))
+    // 不定長・タグ・浮動小数点
+    assert(Cbor.decode(b"\x9f\xff").is_err())
+    assert(Cbor.decode(b"\xc1\x00").is_err())
+    assert(Cbor.decode(b"\xf9\x00\x00").is_err())
+    // 長すぎる長さ
+    assert(Cbor.decode(b"\x5a\xff\xff\xff\xff") == Err(CborError.Truncated))
+    // 余分なデータ
+    assert(Cbor.decode(b"\x00\x00") == Err(CborError.TrailingData))
+    // 深すぎる入れ子
+    let deep = Vec.repeat_value(129u8, 40)
+    assert(Cbor.decode(deep.as_slice()).is_err())
+    // 不正な UTF-8
+    assert(Cbor.decode(b"\x61\xff") == Err(CborError.BadUtf8))
+}
+
+@test
+fn decode_random_inputs_never_panics() {
+    let mut i = 0
+    while i < 3000 {
+        let n = (p2p_core.crypto.random_u64() % 64) as usize
+        let b = p2p_core.crypto.random_bytes(n)
+        match Cbor.decode(b.as_slice()) {
+            Ok(v) => assert(v.encode() == b),
+            Err(_) => {}
+        }
+        i += 1
+    }
+}

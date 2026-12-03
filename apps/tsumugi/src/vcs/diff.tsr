@@ -1,0 +1,231 @@
+//! 行単位の差分（Myers の O(ND) 法）と 3 方向マージ（diff3、詳細設計書 7.5）。
+
+@derive(Clone, Copy, Debug, Eq)
+pub enum Op {
+    Same
+    Del
+    Add
+}
+
+@derive(Clone, Debug)
+pub struct Line {
+    pub op: Op
+    pub text: String
+}
+
+pub fn split_lines(s: &str) -> Vec[String] {
+    let mut v = Vec.new()
+    if s.is_empty() { return v }
+    for l in s.split("\n") { v.push(String.from(l)) }
+    // 末尾の改行による空の要素は除く
+    if s.ends_with("\n") { let _ = v.pop() }
+    v
+}
+
+/// a を b にする編集の列（Myers）
+pub fn diff_lines(a: &Vec[String], b: &Vec[String]) -> Vec[Line] {
+    let n = a.len() as i64
+    let m = b.len() as i64
+    let max = n + m
+    let off = max + 1
+    let size = (2 * max + 3) as usize
+    let mut v = Vec.repeat_value(0i64, size)
+    let mut trace: Vec[Vec[i64]] = Vec.new()
+    let mut d = 0i64
+    let mut found = false
+    while d <= max && !found {
+        trace.push(v.clone())
+        let mut k = -d
+        while k <= d {
+            let ki = (k + off) as usize
+            let mut x = if k == -d || (k != d && v[ki - 1] < v[ki + 1]) { v[ki + 1] } else { v[ki - 1] + 1 }
+            let mut y = x - k
+            while x < n && y < m && a[x as usize] == b[y as usize] { x += 1; y += 1 }
+            v[ki] = x
+            if x >= n && y >= m { found = true; break }
+            k += 2
+        }
+        if !found { d += 1 }
+    }
+    // 経路を逆にたどる
+    let mut out = Vec.new()
+    let mut x = n
+    let mut y = m
+    let mut dd = d
+    while dd > 0 || x > 0 || y > 0 {
+        if dd == 0 {
+            while x > 0 && y > 0 { x -= 1; y -= 1; out.push(Line { op: Op.Same, text: a[x as usize].clone() }) }
+            break
+        }
+        let vv = &trace[dd as usize]
+        let k = x - y
+        let ki = (k + off) as usize
+        let prev_k = if k == -dd || (k != dd && vv[ki - 1] < vv[ki + 1]) { k + 1 } else { k - 1 }
+        let prev_x = vv[(prev_k + off) as usize]
+        let prev_y = prev_x - prev_k
+        while x > prev_x && y > prev_y { x -= 1; y -= 1; out.push(Line { op: Op.Same, text: a[x as usize].clone() }) }
+        if x == prev_x { y -= 1; out.push(Line { op: Op.Add, text: b[y as usize].clone() }) }
+        else { x -= 1; out.push(Line { op: Op.Del, text: a[x as usize].clone() }) }
+        dd -= 1
+    }
+    out.reverse()
+    out
+}
+
+/// 追加・削除の行数
+pub fn stats(d: &Vec[Line]) -> (usize, usize) {
+    let mut add = 0usize
+    let mut del = 0usize
+    for l in d.iter() { match l.op { Op.Add => add += 1, Op.Del => del += 1, Op.Same => {} } }
+    (add, del)
+}
+
+/// 統一形式の差分（前後 3 行の文脈）
+pub fn unified(path: &str, old: &str, new: &str) -> String {
+    let a = split_lines(old)
+    let b = split_lines(new)
+    let d = diff_lines(&a, &b)
+    let mut s = format("--- a/{}\n+++ b/{}\n", path, path)
+    let ctx = 3usize
+    let mut i = 0usize
+    let mut ai = 0usize
+    let mut bi = 0usize
+    while i < d.len() {
+        if d[i].op == Op.Same { i += 1; ai += 1; bi += 1; continue }
+        // 変更のまとまりを見つける
+        let start = if i > ctx { i - ctx } else { 0 }
+        let mut end = i
+        let mut same_run = 0usize
+        let mut j = i
+        while j < d.len() {
+            if d[j].op == Op.Same { same_run += 1; if same_run > ctx * 2 { break } } else { same_run = 0; end = j }
+            j += 1
+        }
+        let stop = if end + ctx + 1 < d.len() { end + ctx + 1 } else { d.len() }
+        // 見出しの位置を数える
+        let mut a0 = ai
+        let mut b0 = bi
+        let mut k = i
+        while k > start { k -= 1; if d[k].op != Op.Add { a0 -= 1 } ; if d[k].op != Op.Del { b0 -= 1 } }
+        let mut al = 0usize
+        let mut bl = 0usize
+        k = start
+        while k < stop { if d[k].op != Op.Add { al += 1 }; if d[k].op != Op.Del { bl += 1 }; k += 1 }
+        s.push_str(format("@@ -{},{} +{},{} @@\n", a0 + 1, al, b0 + 1, bl).as_str())
+        k = start
+        while k < stop {
+            let p = match d[k].op { Op.Same => " ", Op.Del => "-", Op.Add => "+" }
+            s.push_str(p)
+            s.push_str(d[k].text.as_str())
+            s.push('\n')
+            k += 1
+        }
+        // 位置を進める
+        k = i
+        while k < stop { if d[k].op != Op.Add { ai += 1 }; if d[k].op != Op.Del { bi += 1 }; k += 1 }
+        i = stop
+    }
+    s
+}
+
+/// 3 方向マージの結果
+@derive(Clone, Debug)
+pub struct Merged {
+    pub text: String
+    pub conflicts: usize
+}
+
+/// base からの ours・theirs の変更を行単位で合わせる。衝突箇所は <<<<<<< / ======= / >>>>>>> で囲む
+pub fn merge3(base: &str, ours: &str, theirs: &str) -> Merged {
+    let o = split_lines(base)
+    let a = split_lines(ours)
+    let b = split_lines(theirs)
+    // base の各行が ours・theirs のどの行に対応するか
+    let ma = matching(&o, &a)
+    let mb = matching(&o, &b)
+    let mut out = Vec[String].new()
+    let mut conflicts = 0usize
+    let mut io = 0usize
+    let mut ia = 0usize
+    let mut ib = 0usize
+    loop {
+        // 3 者で一致している行（安定点）を探す
+        let mut j = io
+        while j < o.len() && !(ma[j] >= 0 && mb[j] >= 0 && (ma[j] as usize) >= ia && (mb[j] as usize) >= ib) { j += 1 }
+        let (ea, eb) = if j < o.len() { (ma[j] as usize, mb[j] as usize) } else { (a.len(), b.len()) }
+        // 安定点までの区間
+        let ob = slice_lines(&o, io, j)
+        let ab = slice_lines(&a, ia, ea)
+        let bb = slice_lines(&b, ib, eb)
+        if ab == ob { for l in bb.iter() { out.push(l.clone()) } }
+        else if bb == ob || ab == bb { for l in ab.iter() { out.push(l.clone()) } }
+        else {
+            conflicts += 1
+            out.push(String.from("<<<<<<< ours"))
+            for l in ab.iter() { out.push(l.clone()) }
+            out.push(String.from("======="))
+            for l in bb.iter() { out.push(l.clone()) }
+            out.push(String.from(">>>>>>> theirs"))
+        }
+        if j >= o.len() { break }
+        out.push(o[j].clone())
+        io = j + 1
+        ia = ea + 1
+        ib = eb + 1
+    }
+    let mut text = tsumugi.common.err.join(&out, "\n")
+    if !out.is_empty() { text.push('\n') }
+    Merged { text: text, conflicts: conflicts }
+}
+
+fn slice_lines(v: &Vec[String], s: usize, e: usize) -> Vec[String] {
+    let mut out = Vec.new()
+    let mut i = s
+    while i < e && i < v.len() { out.push(v[i].clone()); i += 1 }
+    out
+}
+
+/// base の各行に対応する相手の行番号（対応がなければ -1）
+fn matching(o: &Vec[String], x: &Vec[String]) -> Vec[i64] {
+    let d = diff_lines(o, x)
+    let mut m = Vec.repeat_value(-1i64, o.len())
+    let mut io = 0usize
+    let mut ix = 0usize
+    for l in d.iter() {
+        match l.op {
+            Op.Same => { m[io] = ix as i64; io += 1; ix += 1 }
+            Op.Del => io += 1,
+            Op.Add => ix += 1,
+        }
+    }
+    m
+}
+
+fn lines(s: &str) -> Vec[String] { split_lines(s) }
+
+@test
+fn myers_diff_and_unified() {
+    let a = lines("a\nb\nc\nd\n")
+    let b = lines("a\nc\nd\ne\n")
+    let d = diff_lines(&a, &b)
+    assert(stats(&d) == (1, 1))
+    let u = unified("x.txt", "a\nb\nc\nd\n", "a\nc\nd\ne\n")
+    assert(u.contains("-b\n") && u.contains("+e\n") && u.contains("@@ -1,4 +1,4 @@"))
+    assert(stats(&diff_lines(&lines(""), &lines("x\ny\n"))) == (2, 0))
+    assert(diff_lines(&a, &a).len() == 4)
+}
+
+@test
+fn three_way_merge_clean_and_conflict() {
+    let base = "one\ntwo\nthree\nfour\n"
+    let ours = "ONE\ntwo\nthree\nfour\n"
+    let theirs = "one\ntwo\nthree\nFOUR\n"
+    let m = merge3(base, ours, theirs)
+    assert(m.conflicts == 0)
+    assert(m.text.as_str() == "ONE\ntwo\nthree\nFOUR\n")
+    let c = merge3(base, "one\n2\nthree\nfour\n", "one\nTWO\nthree\nfour\n")
+    assert(c.conflicts == 1)
+    assert(c.text.contains("<<<<<<< ours\n2\n=======\nTWO\n>>>>>>> theirs"))
+    // 同じ変更は衝突しない
+    assert(merge3(base, "one\nX\nthree\nfour\n", "one\nX\nthree\nfour\n").conflicts == 0)
+}

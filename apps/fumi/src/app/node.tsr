@@ -1,0 +1,584 @@
+//! アプリ層の中心（基本設計書 3章）。1つのスレッドのイベントループで、ネットワークのイベント・
+//! 利用者のコマンド・タイマーを順に処理する（詳細設計書 15章：フェーズBは非同期ランタイムなし）。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.Hello
+use fumi.net.peer.{Net, NetEvent}
+use fumi.net.dht.Dht
+use fumi.app.store.Store
+use fumi.app.identity.Identity
+use fumi.app.contacts.Contact
+
+/// 接続の目的
+@derive(Clone)
+pub enum Purpose {
+    Normal
+    /// 招待を受け入れるために招待者へ接続した（相手の ID 鍵が一致すること）
+    InviteOut { inviter: Key, code: String }
+    /// 招待の合言葉を提示して接続してきた相手
+    InviteIn { passphrase: Vec[u8] }
+    /// 復元：連絡先一覧のバックアップを預けた相手へ接続した（基本設計書 4.2）
+    Restore
+}
+
+/// 接続の試み（詳細設計書 7.4：直接 2 秒 → 穴あけ 5 秒 → 中継 5 秒）
+pub struct Dial {
+    pub peer: Key
+    pub started_ms: u64
+    pub stage: u32
+    pub conns: Vec[u64]
+}
+
+/// 自分が中継している組（7.3）
+pub struct RelaySession {
+    pub a_conn: u64
+    pub b_conn: u64
+    pub a_id: Key
+    pub b_id: Key
+    pub a_dref: Vec[u8]
+    pub b_dref: Vec[u8]
+    pub accepted: bool
+    pub window_ms: u64
+    pub window_bytes: u64
+}
+
+pub struct Node {
+    pub home: String
+    pub store: Store
+    pub me: Identity
+    pub net: Net
+    pub dht: Dht
+    pub out: Vec[String]
+    /// 認証済みの直接接続（相手のデバイス参照 → 接続）
+    pub direct: HashMap[Vec[u8], u64]
+    /// 中継経由の経路（相手のデバイス参照 → (中継ピアへの接続, 中継 ID)）
+    pub routes: HashMap[Vec[u8], (u64, u64)]
+    pub relays: HashMap[u64, RelaySession]
+    pub purposes: HashMap[u64, Purpose]
+    pub dials: HashMap[Vec[u8], Dial]
+    /// 相手から見た自分のアドレス（7.1）
+    pub observed: Vec[String]
+    pub bind: String
+    pub quit: bool
+    pub last_tick_ms: u64
+    pub last_hourly: u64
+    pub last_daily: u64
+    pub last_minute: u64
+    /// 送信済みの預け入れ（データのハッシュ → (msg_id, 宛先デバイス参照)）
+    pub deposits: HashMap[Vec[u8], (Vec[u8], Vec[u8])]
+    pub started: bool
+    pub debug_on: bool
+    pub lan: fumi.app.lan.Lan
+    pub portmap: fumi.app.portmap.PortMap
+    pub last_restore: u64
+    pub probed: bool
+    pub uploads: HashMap[u64, fumi.app.files.Upload]
+    pub downloads: HashMap[u64, fumi.app.files.Download]
+    /// 画面・監視プロセスとの JSON-RPC（13章）
+    pub rpc: fumi.app.rpc.Rpc
+    /// ネットワークの変化の通知（F-W-06）と、まだ処理していない変化の時刻（ミリ秒、0 ならなし）
+    pub netlink: i32
+    pub net_changed_ms: u64
+}
+
+/// epoll の印：ネットワークの変化（netlink）
+pub const EPOLL_NETLINK: u64 = 5
+
+pub fn now() -> u64 { std.time.unix_secs() }
+
+impl Node {
+    pub fn open(home: &str, bind: &str, port: u16, store: Store, me: Identity) -> Result[Node, String] {
+        let net = Net.open(home, bind, port)?
+        let dht = Dht.new()
+        let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
+            relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0 }
+        n.dht.self_addr = format("{}:{}", bind, n.net.port)
+        n.dht_bootstrap()
+        n.lan_start()
+        n.netlink = fumi.base.sys.netlink_route()
+        if n.netlink >= 0 { let _ = n.net.quic.epoll.add(n.netlink, EPOLL_NETLINK) }
+        Ok(n)
+    }
+
+    pub fn say(&mut self, s: String) { self.out.push(s) }
+    /// FUMI_DEBUG=1 のときだけ出す診断（ログには本文・鍵・IP を書かない方針だが、試験時の診断用）
+    pub fn debug(&mut self, s: String) { if self.debug_on { self.out.push(format("[debug] {}", s)) } }
+
+    /// 自分の公開アドレス（招待・Hello・待ち合わせ記録に載せる）
+    pub fn my_addrs(&self) -> Vec[String] {
+        let mut v = Vec.new()
+        let port = self.net.port
+        // ルーターで開放した外部アドレス（F-N-03）を先に載せる
+        match &self.portmap.external { Some(a) => v.push(a.clone()), None => {} }
+        if self.bind.as_str() != "0.0.0.0" && self.bind.as_str() != "::" {
+            v.push(fumi.net.peer.join_addr(self.bind.as_str(), port))
+        } else {
+            // IPv6 で直接到達できるならそれを先に載せる（F-N-02）
+            for a in fumi.base.sys.global_ipv6_addrs().iter() { if v.len() < 2 { v.push(fumi.net.peer.join_addr(a.as_str(), port)) } }
+            for a in fumi.base.sys.local_ipv4_addrs().iter() { v.push(format("{}:{}", a, port)) }
+            if v.is_empty() { v.push(format("127.0.0.1:{}", port)) }
+        }
+        for o in self.observed.iter() {
+            match fumi.net.peer.split_addr(o.as_str()) {
+                Some((ip, _)) => {
+                    let a = fumi.net.peer.join_addr(ip.as_str(), port)
+                    if !v.contains(&a) && v.len() < 4 { v.push(a) }
+                }
+                None => {}
+            }
+        }
+        v.truncate(4)
+        v
+    }
+
+    pub fn features(&self) -> Vec[u64] {
+        let mut f = Vec.new()
+        if self.relay_allowed() { f.push(msg.FEAT_RELAY) }
+        if self.relay_allowed() && self.store.setting_on("relay.anyone") { f.push(msg.FEAT_RELAY_ANYONE) }
+        if self.store.setting_on("mailbox.hold") { f.push(msg.FEAT_MAILBOX) }
+        f
+    }
+
+    /// 中継を行う条件（F-N-08）：外部から到達でき、電源に接続中で、従量制でないこと
+    pub fn relay_allowed(&self) -> bool {
+        self.store.setting_on("relay.contacts") && self.dht.reachable && fumi.app.platform.on_ac_power() && !fumi.app.platform.metered_network()
+    }
+
+    /// Hello に載せる鍵一式（使い捨て事前鍵は含めない）
+    fn hello_bundle(&self) -> Option[Vec[u8]] {
+        let spk = self.me.current_spk(&self.store).ok()?
+        let b = msg.PrekeyBundle { device_list: self.me.device_list.clone(), device_key: self.me.device.public, spk: spk, opk: None }
+        Some(b.encode_with_addrs(self.my_addrs().as_slice(), self.me.name.as_str()))
+    }
+
+    pub fn hello(&self, conn: u64, passphrase: Option[Vec[u8]]) -> Hello {
+        let binding = msg.CertBinding.make(&self.me.device, self.net.my_spki, self.me.device_list.clone())
+        let observed = match self.net.conns.get(&conn) { Some(c) => if c.outbound { None } else { Some(c.remote.clone()) }, None => None }
+        Hello { binding: binding, version: msg.PROTOCOL_VERSION, features: self.features(), passphrase: passphrase, observed: observed,
+            listen_port: self.net.port as u64, addrs: self.my_addrs(), id_proof: self.current_id_proof(), bundle: self.hello_bundle() }
+    }
+
+    // ------------------------------------------------------------ イベントループ
+
+    /// 1回分の処理。timeout_ms だけ待つ。標準入力が読めるようになったら true
+    pub fn step(&mut self, timeout_ms: u32) -> bool {
+        let others = self.net.quic.poll(timeout_ms)
+        self.net.process()
+        let logs = std.mem.take(&mut self.net.log)
+        if self.debug_on && std.env.var("FUMI_DEBUG_QUIC").is_some() { for l in logs { self.debug(l) } }
+        let evs = std.mem.take(&mut self.net.events)
+        for e in evs { self.on_net(e) }
+        let mut stdin = false
+        for o in others.iter() {
+            if *o == fumi.app.lan.EPOLL_MDNS || *o == fumi.app.lan.EPOLL_PAIR { self.lan_readable(*o) }
+            else if *o == fumi.app.rpc.EPOLL_RPC || *o >= fumi.app.rpc.EPOLL_CLIENT { self.rpc_ready(*o) }
+            else if *o == EPOLL_NETLINK { if fumi.base.sys.drain(self.netlink) && self.net_changed_ms == 0 { self.net_changed_ms = self.net.now() } }
+            else { stdin = true }
+        }
+        let t = self.net.now()
+        if t - self.last_tick_ms >= 1000 {
+            self.last_tick_ms = t
+            self.tick()
+        }
+        self.rpc_flush()
+        stdin
+    }
+
+    fn on_net(&mut self, e: NetEvent) {
+        match e {
+            NetEvent.NeedHello { conn } => {
+                let pass = match self.purposes.get(&conn) {
+                    Some(Purpose.InviteOut { inviter, code }) => {
+                        let _ = inviter
+                        match msg.Invite.from_code(code.as_str()) { Some(i) => Some(i.passphrase), None => None }
+                    }
+                    _ => None,
+                }
+                self.debug(format("send hello on {} invite={}", conn, pass.is_some()))
+                let h = self.hello(conn, pass)
+                self.net.send_hello(conn, &h)
+            }
+            NetEvent.HelloReceived { conn, hello } => {
+                self.debug(format("hello on {} from {} pass={}", conn, fumi.base.enc.hex(&hello.binding.device_list.id_key[0..4]), hello.passphrase.is_some()))
+                self.on_hello(conn, hello)
+            }
+            NetEvent.PeerUp { conn } => { self.debug(format("peer up {}", conn)); self.on_peer_up(conn) }
+            NetEvent.PeerDown { conn, device, was_authed } => self.on_peer_down(conn, device, was_authed),
+            NetEvent.ConnectFailed { conn } => {
+                self.debug(format("connect failed {}", conn))
+                let _ = self.purposes.remove(&conn)
+                self.dht.on_conn_closed(conn)
+            }
+            NetEvent.Frame { conn, ty, body } => self.on_frame(conn, ty, body),
+            NetEvent.Envelope { conn, data } => {
+                let dev = self.net.peer_device(conn)
+                match dev {
+                    Some(d) => self.on_envelope(&d, data.as_slice(), conn),
+                    None => {}
+                }
+            }
+            NetEvent.DhtRequest { conn, stream, data, remote } => self.on_dht_request(conn, stream, data, remote),
+            NetEvent.DhtResponse { conn, stream, data } => self.on_dht_response(conn, stream, data),
+            NetEvent.DhtDown { conn } => self.dht.on_conn_closed(conn),
+            NetEvent.Shutdown { conn, by_peer, status } => self.debug(format("conn {} shutdown by_peer={} status={}", conn, by_peer, status)),
+            NetEvent.FileRequest { conn, stream, data } => self.on_file_request(conn, stream, data),
+            NetEvent.FileData { conn, stream, data, fin } => { let _ = conn; self.on_file_data(stream, data, fin) }
+            NetEvent.FileStreamClosed { stream } => { let _ = self.uploads.remove(&stream); let _ = self.downloads.remove(&stream) }
+            NetEvent.StreamSent { stream } => self.on_stream_sent(stream),
+        }
+    }
+
+    /// 接続の受け入れ判断（詳細設計書 5.3 の最後の段落）
+    fn on_hello(&mut self, conn: u64, hello: Hello) {
+        let peer_id = hello.binding.device_list.id_key
+        let peer_dev = hello.binding.device_key
+        if peer_id == self.me.id.public { self.net.close(conn); return }
+        let outbound = match self.net.conns.get(&conn) { Some(c) => c.outbound, None => return }
+        let purpose = match self.purposes.get(&conn) { Some(p) => p.clone(), None => Purpose.Normal }
+        let contact = Contact.get(&self.store, &peer_id)
+        let mut ok = false
+        match &contact {
+            Some(c) => {
+                if c.blocked { self.net.close(conn); return }
+                // 鍵の変化（F-C-04）：新しいデバイス一覧は ID 鍵の署名が正しく、版が新しいこと
+                if !c.device_list.contains(&peer_dev) {
+                    if hello.binding.device_list.version > c.device_list.version {
+                        self.on_device_list_changed(c, &hello.binding.device_list)
+                        ok = true
+                    }
+                } else {
+                    if hello.binding.device_list.version > c.device_list.version {
+                        Contact.set_field(&self.store, &peer_id, "device_list", db.blob(hello.binding.device_list.encode().as_slice()))
+                    }
+                    ok = true
+                }
+            }
+            None => {}
+        }
+        match &purpose {
+            Purpose.InviteOut { inviter, code } => {
+                let _ = code
+                ok = *inviter == peer_id
+            }
+            // 復元中は連絡先がないため、バックアップを預けた相手（DHT で見つけた）を受け入れる
+            Purpose.Restore => ok = true,
+            _ => {}
+        }
+        // 復元の途中は、連絡先を名乗る相手からの接続も受け入れてバックアップを問い合わせる（連絡先でない相手のメッセージは捨てる）
+        if !ok && contact.is_none() && hello.passphrase.is_none() && self.store.setting("restore.pending").as_str() == "1" { ok = true }
+        // ID を作り直した連絡先（旧 ID 鍵の署名付きの証明、F-K-04）
+        if !ok && contact.is_none() {
+            match &hello.id_proof {
+                Some(p) => match Contact.get(&self.store, &p.old_id) {
+                    Some(old) => if !old.blocked {
+                        self.apply_id_change(&old, &hello.binding.device_list, None)
+                        ok = true
+                    },
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        if !ok && !outbound {
+            match &hello.passphrase {
+                Some(p) => {
+                    if self.invite_valid(p.as_slice()) {
+                        let _ = self.purposes.insert(conn, Purpose.InviteIn { passphrase: p.clone() })
+                        ok = true
+                    }
+                }
+                None => {}
+            }
+        }
+        // 「連絡先以外も中継する」端末は、中継依頼のためだけに未知の相手を受け入れる
+        if !ok && !outbound && hello.passphrase.is_none() && self.relay_allowed() && self.store.setting_on("relay.anyone") { ok = true }
+        if ok {
+            match &contact {
+                Some(c) => if self.direct_denied(c) { ok = false },
+                None => {}
+            }
+        }
+        if !ok {
+            self.debug(format("reject hello from {} outbound={} contact={}", fumi.base.enc.hex(&peer_id[0..4]), outbound, contact.is_some()))
+            self.net.close(conn)
+            return
+        }
+        match &hello.observed {
+            Some(o) => if !self.observed.contains(o) { self.observed.push(o.clone()); if self.observed.len() > 4 { self.observed.drain_front(1) } },
+            None => {}
+        }
+        if !outbound {
+            let h = self.hello(conn, None)
+            self.net.send_hello(conn, &h)
+        }
+        self.net.accept(conn)
+    }
+
+    /// 試験用：設定 debug.deny_direct に名前がある相手とは直接接続しない（NAT の内側を模擬する）
+    pub fn direct_denied(&self, c: &Contact) -> bool {
+        let d = self.store.setting("debug.deny_direct")
+        for n in d.as_str().split(",") { if !n.is_empty() && n == c.name.as_str() { return true } }
+        false
+    }
+
+    fn on_peer_up(&mut self, conn: u64) {
+        let hello = match self.net.conns.get(&conn) { Some(c) => c.peer_hello.clone(), None => None }
+        let hello = match hello { Some(h) => h, None => return }
+        let peer_id = hello.binding.device_list.id_key
+        let dref = msg.device_ref(&hello.binding.device_key)
+        // 同じ相手との二重の接続は、デバイス鍵の小さい側が開いた接続を残す（7.2）
+        let existing = match self.direct.get(&dref) { Some(c) => Some(*c), None => None }
+        match existing {
+            Some(old) => if old != conn && self.net.is_authed(old) {
+                let outbound = match self.net.conns.get(&conn) { Some(c) => c.outbound, None => false }
+                let old_out = match self.net.conns.get(&old) { Some(c) => c.outbound, None => false }
+                let i_am_smaller = self.me.device.public.cmp(&hello.binding.device_key).is_lt()
+                // 同じ側が開き直した接続なら新しい方（相手の再起動など）、そうでなければ小さい側が開いた方を残す
+                let keep_new = outbound == old_out || outbound == i_am_smaller
+                if keep_new { self.net.close(old) } else { self.net.close(conn); return }
+            },
+            None => {}
+        }
+        let _ = self.direct.insert(dref.clone(), conn)
+        let _ = self.dials.remove(&dref)
+        if self.store.setting("restore.pending").as_str() == "1" { self.restore_fetch(conn) }
+        // 中継経由だった相手は直接経路へ切り替える（8.3）
+        let had_route = self.routes.remove(&dref).is_some()
+        let contact = Contact.get(&self.store, &peer_id)
+        let remote = match self.net.conns.get(&conn) { Some(c) => c.remote.clone(), None => String.new() }
+        let addr = match fumi.net.peer.split_addr(remote.as_str()) { Some((ip, _)) => fumi.net.peer.join_addr(ip.as_str(), hello.listen_port as u16), None => String.new() }
+        match &contact {
+            Some(c) => {
+                let mut addrs = hello.addrs.clone()
+                if !addr.is_empty() && !addrs.contains(&addr) { addrs.insert(0, addr.clone()) }
+                addrs.truncate(6)
+                let mut fs = Vec.new()
+                for f in hello.features.iter() { fs.push(format("{}", f)) }
+                Contact.set_field(&self.store, &peer_id, "addrs", db.text(fumi.app.contacts.join_list(addrs.as_slice()).as_str()))
+                Contact.set_field(&self.store, &peer_id, "features", db.text(fumi.app.contacts.join_list(fs.as_slice()).as_str()))
+                Contact.set_field(&self.store, &peer_id, "last_seen", db.int(now() as i64))
+                self.say(format("[conn] {} {} ({})", c.label(), if had_route { "direct (was relayed)" } else { "direct" }, remote))
+                let cc = c.clone()
+                self.emit_connection(&cc)
+            }
+            None => {}
+        }
+        // 既知ピア表（F-D-05）と DHT の経路表
+        if !addr.is_empty() {
+            let _ = self.store.db.run_sql("INSERT INTO peers(addr, last_ok_at) VALUES (?, ?) ON CONFLICT(addr) DO UPDATE SET last_ok_at = excluded.last_ok_at", &[db.text(addr.as_str()), db.int(now() as i64)])
+            self.dht_add_seed(addr.as_str())
+        }
+        // 相手の現在の鍵一式（デバイスが変わった・鍵一式を持っていない場合に更新する）
+        match (&contact, &hello.bundle) {
+            (Some(c), Some(b)) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) {
+                Some((bb, _, _)) => {
+                    let stale = match &c.bundle { Some(cb) => match msg.PrekeyBundle.decode_with_addrs(cb.as_slice()) { Some((ob, _, _)) => ob.device_key != bb.device_key || ob.spk.id < bb.spk.id, None => true }, None => true }
+                    if bb.device_list.id_key == c.id_key && bb.device_key == hello.binding.device_key && stale { Contact.set_field(&self.store, &c.id_key, "bundle", db.blob(b.as_slice())) }
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        // アドレス・対応機能を更新した後の連絡先で処理する
+        match Contact.get(&self.store, &peer_id) {
+            Some(c) => {
+                if c.kind == fumi.app.contacts.KIND_CONTACT { self.after_contact_up(&c, conn) } else { self.flush_outbox_for(&dref) }
+            }
+            None => {}
+        }
+    }
+
+    /// 連絡先と接続したとき：未送信の再送、預かりの回収、預け先候補の打診、グループの補い合い
+    pub fn after_contact_up(&mut self, c: &Contact, conn: u64) {
+        self.send_deferred(c)
+        self.flush_outbox_for(&c.device_ref())
+        self.mailbox_fetch(conn)
+        self.maybe_ask_holder(c)
+        self.announce_holders_to(c)
+        self.resume_downloads(c)
+        self.group_sync_with(c, conn)
+        // 版の交換（N-U-01）
+        if self.store.setting_on("update.p2p") && self.direct.get(&c.device_ref()) == Some(&conn) { self.send_version_info(conn) }
+        self.emit_connection(c)
+    }
+
+    fn on_peer_down(&mut self, conn: u64, device: Option[Key], was_authed: bool) {
+        let _ = self.purposes.remove(&conn)
+        match device {
+            Some(d) => {
+                let dref = msg.device_ref(&d)
+                let cur = match self.direct.get(&dref) { Some(c) => *c, None => 0 }
+                if cur == conn {
+                    let _ = self.direct.remove(&dref)
+                    if was_authed {
+                        match Contact.by_device(&self.store, &d) { Some(c) => { self.say(format("[conn] {} offline", c.label())); self.emit_connection(&c) }, None => {} }
+                    }
+                }
+            }
+            None => {}
+        }
+        self.relay_conn_closed(conn)
+    }
+
+    pub fn on_device_list_changed(&mut self, c: &Contact, dl: &msg.DeviceList) {
+        Contact.set_field(&self.store, &c.id_key, "device_list", db.blob(dl.encode().as_slice()))
+        // 旧デバイスとのセッションと鍵一式は使えない（新しいデバイスの事前鍵が届くか、相手から X3DH が始まるのを待つ）
+        let _ = self.store.db.run_sql("DELETE FROM sessions WHERE device_ref = ?", &[db.blob(c.device_ref().as_slice())])
+        match &c.bundle {
+            Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) {
+                Some((bb, _, _)) => if !dl.contains(&bb.device_key) { Contact.set_field(&self.store, &c.id_key, "bundle", db.Val.Null) },
+                None => {}
+            },
+            None => {}
+        }
+        Contact.set_field(&self.store, &c.id_key, "verified", db.int(0))
+        self.say(format("[warn] {} の鍵が変わりました。安全番号を再確認してください (key changed)", c.label()))
+        self.emit("contact.keyChanged", fumi.base.json.obj().with("id_key", fumi.base.json.b64(&c.id_key)).with("name", fumi.base.json.Json.Str(c.label())))
+    }
+
+    // ------------------------------------------------------------ 接続の試み
+
+    /// 相手と通信できるか（直接または中継）
+    pub fn reachable(&self, dref: &Vec[u8]) -> bool {
+        match self.direct.get(dref) { Some(c) => if self.net.is_authed(*c) { return true }, None => {} }
+        self.routes.contains_key(dref)
+    }
+
+    /// 相手への接続を始める（すでに試行中なら何もしない）
+    pub fn dial(&mut self, peer: &Contact) {
+        let dref = peer.device_ref()
+        if self.reachable(&dref) || self.dials.contains_key(&dref) { return }
+        let mut conns = Vec.new()
+        if !self.direct_denied(peer) {
+            for a in peer.addrs.iter() {
+                match self.net.connect(a.as_str(), false) { Some(c) => conns.push(c), None => {} }
+            }
+        }
+        self.debug(format("dial {} addrs={} conns={}", peer.label(), fumi.app.contacts.join_list(peer.addrs.as_slice()), conns.len()))
+        let _ = self.dials.insert(dref, Dial { peer: peer.id_key, started_ms: self.net.now(), stage: 0, conns: conns })
+        // 待ち合わせ記録で現在のアドレスを探す（F-D-02）
+        self.rendezvous_lookup(peer)
+    }
+
+    fn advance_dials(&mut self) {
+        let t = self.net.now()
+        let keys = self.dials.keys()
+        let mut ks = Vec.new()
+        for k in keys.iter() { ks.push((*k).clone()) }
+        for k in ks.iter() {
+            let (peer, started, stage) = match self.dials.get(k) { Some(d) => (d.peer, d.started_ms, d.stage), None => continue }
+            if self.reachable(k) { let _ = self.dials.remove(k); continue }
+            let c = match Contact.get(&self.store, &peer) { Some(c) => c, None => { let _ = self.dials.remove(k); continue } }
+            if stage == 0 && t - started >= 2000 {
+                // ② 穴あけ：双方と接続中の連絡先に仲介を頼む
+                self.request_punch(&c)
+                match self.dials.get_mut(k) { Some(d) => d.stage = 1, None => {} }
+            } else if stage == 1 && t - started >= 7000 {
+                // ③ 中継
+                self.request_relay(&c)
+                match self.dials.get_mut(k) { Some(d) => d.stage = 2, None => {} }
+            } else if stage == 2 && t - started >= 12000 {
+                let _ = self.dials.remove(k)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ 定期処理
+
+    fn tick(&mut self) {
+        if !self.started {
+            // 起動時：連絡先へ接続し、預かりの回収と未送信の再送を行う（基本設計書 9.2 の 4）
+            self.started = true
+            self.portmap_start()
+            let skip = self.store.setting_on("debug.no_startup_dial")
+            for c in Contact.all(&self.store).iter() {
+                if skip { break }
+                if !c.blocked && c.kind == fumi.app.contacts.KIND_CONTACT { self.dial(c) }
+            }
+        }
+        // ネットワークの変化（F-W-06）：落ち着くまで 2 秒待ってから、8.3 の再接続を行う
+        if self.net_changed_ms != 0 && self.net.now() - self.net_changed_ms >= 2000 {
+            self.net_changed_ms = 0
+            self.on_network_change()
+        }
+        self.net.tick()
+        self.lan_tick()
+        self.portmap_tick()
+        if t0_restore(self) { self.restore_tick() }
+        self.advance_dials()
+        self.process_outbox()
+        self.dht_tick()
+        let t = now()
+        if t - self.last_minute >= 60 {
+            self.last_minute = t
+            self.backup_if_dirty()
+            self.retry_pending_invites()
+            self.expire_disappearing()
+        }
+        if t - self.last_hourly >= 3600 {
+            self.last_hourly = t
+            self.hourly()
+        }
+        if t / fumi.session.derive.DAY != self.last_daily {
+            self.last_daily = t / fumi.session.derive.DAY
+            self.daily()
+        }
+    }
+
+    /// アドレスが変わった・回線が戻った（スリープ復帰を含む）：アドレスを公開し直し、つながっていない連絡先へ接続する
+    pub fn on_network_change(&mut self) {
+        self.debug(String.from("network changed"))
+        self.say(String.from("[net] ネットワークの変化を検出しました。接続し直します (network changed; reconnecting)"))
+        self.portmap.last = 0
+        self.lan_announce()
+        self.rendezvous_publish()
+        for c in Contact.all(&self.store).iter() {
+            if c.blocked || c.kind != fumi.app.contacts.KIND_CONTACT { continue }
+            if !self.direct.contains_key(&c.device_ref()) { self.dial(c) }
+        }
+    }
+
+    /// 終了時：接続を閉じて相手に知らせる
+    pub fn shutdown(&mut self) {
+        let conns = self.net.authed_conns()
+        for c in conns.iter() { self.net.close(*c) }
+        let mut i = 0
+        while i < 5 { let _ = self.step(40); i += 1 }
+    }
+
+    fn hourly(&mut self) {
+        let n = self.dht.replicate(&mut self.net)
+        if n > 0 { self.debug(format("dht: replicating {} records", n)) }
+        // 期限切れの預かりデータ・7 日を過ぎた未送信の掃除（基本設計書 11.3）
+        let t = now() as i64
+        let _ = self.store.db.run_sql("DELETE FROM mailbox WHERE expires_at < ?", &[db.int(t)])
+        let _ = self.store.db.run_sql("DELETE FROM seen WHERE at < ?", &[db.int(t - 1209600)])
+        let conns = self.net.authed_conns()
+        for c in conns.iter() { self.mailbox_fetch(*c) }
+        match self.me.maintain_prekeys(&self.store) {
+            Ok(true) => self.broadcast_prekeys(),
+            _ => {}
+        }
+    }
+
+    fn daily(&mut self) {
+        self.rendezvous_publish()
+        self.publish_held_backups()
+        self.mark_backup_dirty()
+        self.announce_holders()
+    }
+}
+
+/// 復元中は 10 秒ごとに預け先を探す
+fn t0_restore(n: &mut Node) -> bool {
+    if n.store.setting("restore.pending").as_str() != "1" { return false }
+    let t = now()
+    if t < n.last_restore + 10 { return false }
+    n.last_restore = t
+    true
+}

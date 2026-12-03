@@ -1,0 +1,60 @@
+//! TLS の相互接続の試験（tests/tls_interop.py が OpenSSL のサーバを立て、環境変数で場所を渡して `tsr test tls_interop` を実行する）。
+//! 環境変数がなければ何もしない
+
+use p2p_core.platform.{Addr, SocketAddr, TcpRead}
+use p2p_core.tls.client.TlsStream
+use p2p_core.tls.x509.Roots
+
+fn port(name: &str) -> u16 { std.env.var(name).unwrap_or(String.from("0")).parse[u16]().unwrap_or(0) }
+
+/// 1 行送り、改行までの返事を受け取る
+fn exchange(p: u16, name: &str, roots: &Roots) -> Result[String, String] {
+    let mut s = TlsStream.connect(&Addr.V4(SocketAddr.localhost(p)), name, roots, 15000)?
+    if !s.write_all(b"hello\n") { return Err(String.from("write")) }
+    let mut got = Vec.new()
+    while !got.contains(&10u8) {
+        match s.read(10000) { TcpRead.Data(d) => got.extend_from_slice(d.as_slice()), _ => break }
+    }
+    s.close()
+    Ok(String.from(String.from_utf8_lossy(got.as_slice()).trim()))
+}
+
+@test
+fn tls_interop_with_openssl() {
+    let ca = match std.env.var("TLS_TEST_CA") { Some(p) => p, None => return }
+    let roots = Roots.from_pem(std.fs.read_to_string(ca.as_str()).unwrap().as_str())
+    assert(roots.certs.len() == 2)
+    // ECDSA P-256 の連鎖（ChaCha20-Poly1305）
+    let r = exchange(port("TLS_TEST_EC"), "localhost", &roots)
+    println("ec: {:?}", r)
+    assert(r == Ok(String.from("tls:hello")))
+    // RSA（中間の CA を含む連鎖、rsa_pss_rsae_sha256）
+    let r = exchange(port("TLS_TEST_RSA"), "echo.tsumugi.test", &roots)
+    println("rsa: {:?}", r)
+    assert(r == Ok(String.from("tls:hello")))
+    // Ed25519 の相手
+    let r = exchange(port("TLS_TEST_ED"), "localhost", &roots)
+    println("ed25519: {:?}", r)
+    assert(r == Ok(String.from("tls:hello")))
+    // IP アドレスの名前（subjectAltName の iPAddress）
+    let r = exchange(port("TLS_TEST_EC"), "127.0.0.1", &roots)
+    println("ip: {:?}", r)
+    assert(r == Ok(String.from("tls:hello")))
+    // AES-128-GCM だけのサーバ（openssl s_server -rev は行を逆にして返す）
+    let r = exchange(port("TLS_TEST_AES"), "localhost", &roots)
+    println("aes: {:?}", r)
+    assert(r == Ok(String.from("olleh")))
+    // 確かめられないもの
+    let r = exchange(port("TLS_TEST_EC"), "other.test", &roots)
+    println("wrong name: {:?}", r)
+    assert(r == Err(String.from("certificate:name-mismatch")))
+    let r = exchange(port("TLS_TEST_EC"), "localhost", &Roots.empty())
+    println("untrusted: {:?}", r)
+    assert(r == Err(String.from("certificate:untrusted-issuer")))
+    let r = exchange(port("TLS_TEST_EXPIRED"), "localhost", &roots)
+    println("expired: {:?}", r)
+    assert(r == Err(String.from("certificate:expired-or-not-yet-valid")))
+    let r = exchange(port("TLS_TEST_WRONG"), "localhost", &roots)
+    println("other cert: {:?}", r)
+    assert(r == Err(String.from("certificate:name-mismatch")))
+}

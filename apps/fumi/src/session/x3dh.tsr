@@ -1,0 +1,71 @@
+//! X3DH（Signal の公開仕様、詳細設計書 4.3）。識別鍵はデバイス鍵（Ed25519）を X25519 に変換したもの。
+//! 共有秘密 S = HKDF(0, F || DH1 || DH2 || DH3 [|| DH4], "fumi-x3dh-v1")、F は 0xFF が 32 バイト。
+
+use fumi.base.crypto
+use fumi.base.crypto.{DhKey, Key, SignKey}
+use fumi.proto.msg.PrekeyBundle
+
+pub struct InitiatorResult {
+    pub shared: Key
+    pub ephemeral: Key
+    pub spk_id: u64
+    pub opk_id: Option[u64]
+}
+
+fn kdf(parts: &[]Key) -> Key {
+    let mut ikm = Vec.repeat_value(255u8, 32)
+    for p in parts.iter() { ikm.extend_from_slice(p) }
+    let zero = [0u8; 32]
+    let k = crypto.hkdf_key(&zero, ikm.as_slice(), "fumi-x3dh-v1")
+    crypto.wipe(ikm.as_mut_slice())
+    k
+}
+
+/// 送り始める側。相手の鍵一式は署名を検証済みであること
+pub fn initiate(my_device: &SignKey, peer: &PrekeyBundle) -> Option[InitiatorResult] {
+    if !peer.verify() { return None }
+    let ik_a = my_device.to_dh()
+    let ik_b = crypto.ed_to_x25519(&peer.device_key)?
+    let ek = DhKey.generate()
+    let dh1 = ik_a.dh(&peer.spk.public)?
+    let dh2 = ek.dh(&ik_b)?
+    let dh3 = ek.dh(&peer.spk.public)?
+    let shared = match &peer.opk {
+        Some(o) => kdf(&[dh1, dh2, dh3, ek.dh(&o.public)?]),
+        None => kdf(&[dh1, dh2, dh3]),
+    }
+    let opk_id = match &peer.opk { Some(o) => Some(o.id), None => None }
+    Some(InitiatorResult { shared: shared, ephemeral: ek.public, spk_id: peer.spk.id, opk_id: opk_id })
+}
+
+/// 受け取る側。spk・opk は自分の秘密の事前鍵
+pub fn respond(my_device: &SignKey, peer_device_key: &Key, ephemeral: &Key, spk: &DhKey, opk: Option[&DhKey]) -> Option[Key] {
+    let ik_b = my_device.to_dh()
+    let ik_a = crypto.ed_to_x25519(peer_device_key)?
+    let dh1 = spk.dh(&ik_a)?
+    let dh2 = ik_b.dh(ephemeral)?
+    let dh3 = spk.dh(ephemeral)?
+    match opk {
+        Some(o) => Some(kdf(&[dh1, dh2, dh3, o.dh(ephemeral)?])),
+        None => Some(kdf(&[dh1, dh2, dh3])),
+    }
+}
+
+@test
+fn x3dh_agrees() {
+    let a_id = SignKey.generate()
+    let a_dev = SignKey.generate()
+    let b_id = SignKey.generate()
+    let b_dev = SignKey.generate()
+    let b_spk = DhKey.generate()
+    let b_opk = DhKey.generate()
+    let dl = fumi.proto.msg.DeviceList.signed(&b_id, 1, Vec.from_slice(&[fumi.proto.msg.Device { device_key: b_dev.public, added_at: 0, name: String.new() }]))
+    let bundle = PrekeyBundle { device_list: dl, device_key: b_dev.public, spk: fumi.proto.msg.SignedPrekey.sign(&b_dev, 7, b_spk.public),
+        opk: Some(fumi.proto.msg.OneTimePrekey { id: 9, public: b_opk.public }) }
+    let r = initiate(&a_dev, &bundle).unwrap()
+    let s = respond(&b_dev, &a_dev.public, &r.ephemeral, &b_spk, Some(&b_opk)).unwrap()
+    assert(r.shared == s && r.spk_id == 7 && r.opk_id == Some(9u64))
+    // 使い捨て事前鍵なしでは一致しない
+    assert(respond(&b_dev, &a_dev.public, &r.ephemeral, &b_spk, None).unwrap() != s)
+    let _ = a_id
+}

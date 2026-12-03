@@ -87,3 +87,10 @@ typeck-call-fnonce-through-ref = `FnOnce` のクロージャを参照を通し�
 typeck-fn-trait-impl = トレイト `Fn`・`FnMut`・`FnOnce` を手で実装することはできません
 typeck-closure-kind-fnmut = このクロージャは捕捉した変数 `{ $name }` を書き換えるため、`FnMut` にしかなりません
 typeck-closure-kind-fnonce = このクロージャは捕捉した変数 `{ $name }` をムーブして取り出すため、`FnOnce` にしかなりません
+unsafe-static-mut = `static mut` の `{ $name }` へのアクセスには `unsafe` ブロックが必要です（他の経路と同時に書き換えられうるため）
+    .fix = 排他の根拠を確認したうえで `unsafe { ... }` で囲んでください
+typeck-static-in-const = static `{ $name }` はコンパイル時評価（const・comptime・static の初期値）の中では使えません
+unsafe-asm = インラインアセンブリ `asm(...)` には `unsafe` ブロックが必要です
+typeck-asm-operand-type = `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません）
+typeck-core-heap-use = `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07）
+typeck-core-no-panic-handler = `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です

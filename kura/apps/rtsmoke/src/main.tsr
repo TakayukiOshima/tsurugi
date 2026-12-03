@@ -1,0 +1,132 @@
+//! kura_rt の動作確認：標準ライブラリ（Vec・HashMap・String・書式化・ファイル）、浮動小数点の数学関数、
+//! p2p-core の暗号（libsodium 互換の関数）と、同じサーバの中の 2 つのノードの Noise ハンドシェイク・メッセージ
+
+use p2p_core.crypto
+use p2p_core.identity.Identity
+use p2p_core.endpoint.{Endpoint, Config, Event}
+use p2p_core.platform.{SocketAddr, SocketAddr6, Addr, TcpStream, TcpListener, UdpSocket}
+use p2p_core.transport
+
+fn check(name: &str, ok: bool) {
+    println("RTSMOKE: {} {}", if ok { "PASS" } else { "FAIL" }, name)
+}
+
+fn main() {
+    let args = std.env.args()
+    check("args from initrd", args.len() >= 2 && args[1].as_str() == "--smoke")
+    let mut m = HashMap[String, u64].new()
+    let mut i = 0u64
+    while i < 1000 { let _ = m.insert(format("k{}", i), i * i); i += 1 }
+    check("hashmap", m.len() == 1000 && *m.get(&String.from("k999")).unwrap() == 998001)
+    check("file system", std.fs.create_dir_all("/data/x").is_ok() && std.fs.write("/data/x/a.txt", "紡").is_ok()
+        && std.fs.read_to_string("/data/x/a.txt").unwrap().as_str() == "紡" && std.fs.read_dir("/data/x").unwrap().len() == 1)
+    check("rootfs from initrd", std.fs.read_to_string("/etc/hello.txt").unwrap_or(String.new()).contains("Kura"))
+    let e = (1.0f64).exp()
+    check("libm", e > 2.71828 && e < 2.71829 && (2.0f64).ln() > 0.6931 && (0.5f64).sin() > 0.4794 && (0.5f64).sin() < 0.4795 && (2.0f64).powf(10.0) > 1023.99)
+    println("RTSMOKE: format {} {}", 1.5f64, std.time.unix_secs())
+    check("wall clock", std.time.unix_secs() > 1700000000)
+    check("sodium init", crypto.init())
+    let me = Identity.generate()
+    let sig = me.sign_tagged("tsumugi/test/v1", b"hello")
+    check("ed25519", p2p_core.identity.verify_tagged(&me.public(), "tsumugi/test/v1", b"hello", &sig))
+    check("sha256", crypto.hex(&crypto.sha256(b"abc")).as_str() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let k = crypto.random_key()
+    let sealed = crypto.seal(&k, b"ad", b"secret")
+    check("xchacha", crypto.open(&k, b"ad", sealed.as_slice()).unwrap() == Vec.from_slice(b"secret"))
+    // 2 つのノード（同じサーバの中のループバック）
+    let mut a = Endpoint.new(Identity.generate(), Config.new("tsumugi", SocketAddr.localhost(0))).unwrap()
+    let mut b = Endpoint.new(Identity.generate(), Config.new("tsumugi", SocketAddr.localhost(0))).unwrap()
+    let bid = b.node_id()
+    let baddr = b.local_addr()
+    a.connect(baddr, Some(bid))
+    let start = std.time.unix_ms()
+    let mut got = false
+    let mut sent = false
+    while std.time.unix_ms() < start + 20000 && !got {
+        let _ = a.poll(1)
+        if a.is_connected(&bid) && !sent { sent = a.send(&bid, transport.CH_APP, 0, b"kura!") }
+        for ev in b.poll(1).into_iter() {
+            match ev { Event.Message { data, .. } => if data == Vec.from_slice(b"kura!") { got = true }, _ => {} }
+        }
+    }
+    check("noise handshake and message over loopback", got)
+    // 子プロセス（initrd の rootfs/bin/rtchild）
+    let _ = std.fs.create_dir_all("/work")
+    let _ = std.fs.write("/work/in.txt", "hello")
+    let t0 = std.time.unix_ms()
+    let o = std.process.Command.new("/bin/rtchild").args(&["a", "b"]).current_dir("/work").env("CHILD_X", "42").stdin(b"from parent").timeout_ms(30000).output()
+    check("child process starts", o.is_ok())
+    let o = o.unwrap()
+    let text = String.from_utf8_lossy(o.stdout.as_slice())
+    println("RTSMOKE: child took {} ms: {}", std.time.unix_ms() - t0, text.trim())
+    check("child exit code", o.status == 3 && !o.timed_out)
+    check("child args, env, stdin, cwd", text.contains("args=3 x=42 stdin=from parent in=hello cwd=/work"))
+    check("child stderr", String.from_utf8_lossy(o.stderr.as_slice()).contains("to stderr"))
+    check("child file changes come back", std.fs.read_to_string("/work/out.txt").unwrap_or(String.new()).as_str() == "hello+42"
+        && std.fs.read_to_string("/work/sub/deep.txt").unwrap_or(String.new()).as_str() == "deep")
+    // 2 回目（子のメモリは毎回回収される）と、パニック・時間切れ
+    let o2 = std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap()
+    check("child runs again", o2.status == 3)
+    let p = std.process.Command.new("/bin/rtchild").arg("panic").current_dir("/work").output().unwrap()
+    check("child panic is reported", p.status == 101 && String.from_utf8_lossy(p.stderr.as_slice()).contains("on purpose"))
+    let l = std.process.Command.new("/bin/rtchild").arg("loop").current_dir("/work").timeout_ms(300).output().unwrap()
+    check("child timeout", l.timed_out)
+    let mut k = 0
+    while k < 5 { check("repeated children", std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap().status == 3); k += 1 }
+    check("missing program", std.process.Command.new("/bin/nothing").output().is_err())
+    // 子の外部通信：KURA_NET を付けたときだけソケットを使える（親が代わりに送受信する）。親のソケットへは送れない
+    let ps = p2p_core.platform.UdpSocket.bind(SocketAddr.localhost(0)).unwrap()
+    let pport = ps.local.port
+    let n1 = std.process.Command.new("/bin/rtchild").args(&["net", format("{}", pport).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(30000).output().unwrap()
+    let t1 = String.from_utf8_lossy(n1.stdout.as_slice())
+    println("RTSMOKE: child net: {}", t1.trim())
+    check("child network through the parent", t1.contains("net-loop=ok to-parent=denied"))
+    let mut pb = Vec.new()
+    check("parent socket untouched", ps.try_recv(&mut pb).is_none())
+    let n2 = std.process.Command.new("/bin/rtchild").args(&["net", "1"]).current_dir("/work").output().unwrap()
+    check("child without KURA_NET has no network", String.from_utf8_lossy(n2.stdout.as_slice()).contains("socket=denied"))
+    // TCP（同じサーバの中の折り返し）
+    let l = TcpListener.bind(SocketAddr.localhost(0).to_addr()).unwrap()
+    let c = TcpStream.connect(&l.local, 5000)
+    check("tcp connect", c.is_some())
+    let c = c.unwrap()
+    let a = l.accept(5000).unwrap()
+    let big = Vec.repeat_value(5u8, 300000)
+    check("tcp send 300 KB", c.write_all(big.as_slice()))
+    c.shutdown_write()
+    let got = a.read_to_end(20000).unwrap_or(Vec.new())
+    check("tcp receive 300 KB", got.len() == 300000 && got[299999] == 5u8)
+    check("tcp reply and close", a.write_all(b"bye") && { a.shutdown_write(); c.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"bye") })
+    check("tcp refused port", TcpStream.connect(&SocketAddr.localhost(1).to_addr(), 2000).is_none())
+    // IPv6（::1）の TCP、IPv6 の待受けへの IPv4 の接続（デュアルスタック）、IPv4 の待受けには IPv6 では届かない
+    let l6 = TcpListener.bind(Addr.V6(SocketAddr6.any(0))).unwrap()
+    let c6 = TcpStream.connect(&Addr.V6(SocketAddr6.localhost(l6.local.port())), 5000)
+    check("tcp over ::1", c6.is_some() && { let c6 = c6.unwrap(); let a6 = l6.accept(5000).unwrap(); c6.write_all(b"hello6") && { c6.shutdown_write(); a6.read_to_end(5000).unwrap_or(Vec.new()) == Vec.from_slice(b"hello6") } && a6.peer.is_v6() })
+    let c4 = TcpStream.connect(&SocketAddr.localhost(l6.local.port()).to_addr(), 5000)
+    check("ipv4 into a dual-stack listener", c4.is_some() && l6.accept(5000).is_some())
+    check("ipv6 cannot reach an ipv4-only listener", TcpStream.connect(&Addr.V6(SocketAddr6.localhost(l.local.port())), 2000).is_none())
+    let aaaa = p2p_core.platform.resolve_all("localhost")
+    check("localhost resolves to ::1 and 127.0.0.1", aaaa.len() == 2 && aaaa[0].is_v6() && !aaaa[1].is_v6())
+    // 子の TCP：子の中の折り返しは使えるが、親の待受けには接続できない
+    let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port()).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
+    let tt = String.from_utf8_lossy(t1.stdout.as_slice())
+    println("RTSMOKE: child tcp: {}", tt.trim())
+    check("child tcp through the parent", tt.contains("tcp-loop=ok tcp-to-parent=denied"))
+    check("child ipv6 tcp, udp and aaaa through the parent", tt.contains("v6-tcp=ok v6-udp=ok aaaa=ok"))
+    check("parent listener untouched", l.accept(100).is_none())
+    let t2 = std.process.Command.new("/bin/rtchild").args(&["tcp", "1"]).current_dir("/work").output().unwrap()
+    check("child without KURA_NET has no tcp", String.from_utf8_lossy(t2.stdout.as_slice()).contains("tcp=denied"))
+    // 名前の解決：子は許された名前だけを引ける（親が引く）
+    check("resolve in the server", p2p_core.platform.resolve_ipv4("localhost").unwrap_or([0u8; 4]) == [127u8, 0u8, 0u8, 1u8] && p2p_core.platform.resolve_ipv4("10.9.8.7").unwrap_or([0u8; 4]) == [10u8, 9u8, 8u8, 7u8])
+    let dns = |net: Option[&str], name: &str| -> String {
+        let mut c = std.process.Command.new("/bin/rtchild").args(&["dns", name]).current_dir("/work")
+        match net { Some(n) => c = c.env("KURA_NET", n), None => {} }
+        String.from_utf8_lossy(c.output().unwrap().stdout.as_slice())
+    }
+    check("child resolves an allowed name", dns(Some("LocalHost:80"), "localhost").contains("dns localhost=127.0.0.1"))
+    check("child resolves anything with *", dns(Some("*"), "localhost").contains("dns localhost=127.0.0.1"))
+    check("child cannot resolve other names", dns(Some("example.test"), "localhost").contains("dns localhost=none"))
+    check("child without KURA_NET cannot resolve", dns(None, "localhost").contains("dns localhost=none"))
+    println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
+    println("RTSMOKE: DONE")
+}

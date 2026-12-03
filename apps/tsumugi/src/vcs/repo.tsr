@@ -1,0 +1,488 @@
+//! リポジトリ（M11、基本設計書 6.1・6.2、詳細設計書 7.2〜7.5）。
+//!
+//! 作業ディレクトリと .git（SHA-256 形式の Git リポジトリ）を持ち、Git 相当のコミット・ブランチ・マージ・タグ・
+//! 差分・履歴・リバートを提供する（VCS-01）。Git の CLI でもそのまま読める。
+//!
+//! | 参照 | 用途 |
+//! |---|---|
+//! | refs/heads/main | 稼働版 |
+//! | refs/heads/ai/<作業ID> | AI の作業用ブランチ |
+//! | refs/tags/* | 公開版。署名付き |
+//! | refs/upstream/main | フォーク元（上流）の稼働版 |
+//! | refs/proposals/<提案ID> | 他ノードから届いた変更の提案 |
+
+use p2p_core.crypto
+use p2p_core.identity.Identity
+use tsumugi.common.err.{Error, Hash, vcs, io, hex, hash_from_hex, write_atomic, ensure_parent}
+use tsumugi.vcs.object.{Store, Kind, TreeEntry, Commit, AuthorKind, encode_tree, decode_tree, MODE_FILE, MODE_TREE}
+use tsumugi.vcs.diff
+
+pub const MAIN: &str = "refs/heads/main"
+
+/// 作業ディレクトリのうち、版管理の対象外とする名前
+fn ignored(name: &str) -> bool { name == ".git" || name == "target" || name == ".tsumugi" || name == ".sdk" }
+
+/// ファイルの変更
+@derive(Clone, Debug)
+pub struct Change {
+    pub path: String
+    /// 'A' 追加、'D' 削除、'M' 変更
+    pub kind: char
+    pub old: Option[Hash]
+    pub new: Option[Hash]
+}
+
+pub struct Repo {
+    pub root: String
+    pub gitdir: String
+    pub store: Store
+}
+
+impl Repo {
+    /// 新しいリポジトリを作る（Git の SHA-256 形式）
+    pub fn init(root: &str) -> Result[Repo, Error] {
+        let gitdir = format("{}/.git", root)
+        for d in ["objects", "refs/heads", "refs/tags"].iter() {
+            if std.fs.create_dir_all(format("{}/{}", gitdir, *d).as_str()).is_err() { return Err(io("mkdir")) }
+        }
+        let cfg = "[core]\n\trepositoryformatversion = 1\n\tfilemode = false\n\tbare = false\n[extensions]\n\tobjectformat = sha256\n"
+        if !std.fs.exists(format("{}/config", gitdir).as_str()) {
+            write_atomic(format("{}/config", gitdir).as_str(), cfg.as_bytes())?
+            write_atomic(format("{}/HEAD", gitdir).as_str(), b"ref: refs/heads/main\n")?
+        }
+        Repo.open(root)
+    }
+
+    pub fn open(root: &str) -> Result[Repo, Error] {
+        let gitdir = format("{}/.git", root)
+        if !std.fs.exists(format("{}/HEAD", gitdir).as_str()) { return Err(vcs("not-a-repository")) }
+        let store = Store.new(gitdir.as_str())
+        Ok(Repo { root: String.from(root), gitdir: gitdir, store: store })
+    }
+
+    // ---------------- 参照 ----------------
+
+    pub fn read_ref(&self, name: &str) -> Option[Hash] {
+        let s = std.fs.read_to_string(format("{}/{}", self.gitdir, name).as_str()).ok()?
+        hash_from_hex(s.trim())
+    }
+    pub fn write_ref(&self, name: &str, h: &Hash) -> Result[(), Error] {
+        if name.contains("..") || !name.starts_with("refs/") { return Err(vcs("bad-ref")) }
+        let p = format("{}/{}", self.gitdir, name)
+        ensure_parent(p.as_str())?
+        write_atomic(p.as_str(), format("{}\n", hex(h)).as_bytes())
+    }
+    pub fn delete_ref(&self, name: &str) { let _ = std.fs.remove_file(format("{}/{}", self.gitdir, name).as_str()) }
+
+    /// 接頭辞（refs/heads/ など）の下の参照の一覧
+    pub fn list_refs(&self, prefix: &str) -> Vec[(String, Hash)] {
+        let mut out = Vec.new()
+        self.walk_refs(prefix, &mut out)
+        out
+    }
+    fn walk_refs(&self, prefix: &str, out: &mut Vec[(String, Hash)]) {
+        let pre = trim_slash(prefix)
+        let dir = format("{}/{}", self.gitdir, pre)
+        match std.fs.read_dir(dir.as_str()) {
+            Ok(es) => {
+                for e in es.iter() {
+                    let name = format("{}/{}", pre, e.name)
+                    if e.is_dir { self.walk_refs(name.as_str(), out) }
+                    else { match self.read_ref(name.as_str()) { Some(h) => out.push((name, h)), None => {} } }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    pub fn head(&self) -> Option[Hash] { self.read_ref(MAIN) }
+
+    /// ブランチを作る（from の位置から）
+    pub fn create_branch(&self, name: &str, from: &Hash) -> Result[(), Error] { self.write_ref(name, from) }
+
+    // ---------------- ツリー ----------------
+
+    /// ディレクトリの内容からツリーを作る
+    pub fn write_tree_dir(&self, dir: &str) -> Result[Hash, Error] {
+        let es = match std.fs.read_dir(dir) { Ok(e) => e, Err(_) => return Err(io("read-dir")) }
+        let mut entries = Vec.new()
+        for e in es.iter() {
+            if ignored(e.name.as_str()) { continue }
+            let p = format("{}/{}", dir, e.name)
+            if e.is_dir {
+                let h = self.write_tree_dir(p.as_str())?
+                entries.push(TreeEntry { mode: String.from(MODE_TREE), name: e.name.clone(), hash: h })
+            } else {
+                let data = match std.fs.read(p.as_str()) { Ok(d) => d, Err(_) => return Err(io("read-file")) }
+                let h = self.store.write(Kind.Blob, data.as_slice())?
+                entries.push(TreeEntry { mode: String.from(MODE_FILE), name: e.name.clone(), hash: h })
+            }
+        }
+        self.store.write(Kind.Tree, encode_tree(&entries).as_slice())
+    }
+
+    /// ツリーをファイルの一覧（パス, ハッシュ）に平らにする
+    pub fn tree_files(&self, tree: &Hash) -> Result[Vec[(String, Hash)], Error] {
+        let mut out = Vec.new()
+        self.flatten(tree, "", &mut out)?
+        Ok(out)
+    }
+    fn flatten(&self, tree: &Hash, prefix: &str, out: &mut Vec[(String, Hash)]) -> Result[(), Error] {
+        let (k, body) = self.store.read(tree)?
+        if k != Kind.Tree { return Err(vcs("not-a-tree")) }
+        for e in decode_tree(body.as_slice())?.iter() {
+            let p = if prefix.is_empty() { e.name.clone() } else { format("{}/{}", prefix, e.name) }
+            if e.is_tree() { self.flatten(&e.hash, p.as_str(), out)? } else { out.push((p, e.hash)) }
+        }
+        Ok(())
+    }
+
+    /// ファイルの一覧からツリーを作る（パスは "/" 区切り）
+    pub fn write_tree_files(&self, files: &Vec[(String, Hash)]) -> Result[Hash, Error] { self.build_tree(files, "") }
+    fn build_tree(&self, files: &Vec[(String, Hash)], prefix: &str) -> Result[Hash, Error] {
+        let mut entries = Vec.new()
+        let mut subdirs = Vec[String].new()
+        for f in files.iter() {
+            let p = f.0.as_str()
+            if !prefix.is_empty() && !p.starts_with(format("{}/", prefix).as_str()) { continue }
+            let rest = if prefix.is_empty() { p } else { p.slice(prefix.len() + 1, p.len()) }
+            match rest.find("/") {
+                Some(i) => { let d = String.from(rest.slice(0, i)); if !subdirs.contains(&d) { subdirs.push(d) } }
+                None => entries.push(TreeEntry { mode: String.from(MODE_FILE), name: String.from(rest), hash: f.1 }),
+            }
+        }
+        for d in subdirs.iter() {
+            let sp = if prefix.is_empty() { d.clone() } else { format("{}/{}", prefix, d) }
+            let h = self.build_tree(files, sp.as_str())?
+            entries.push(TreeEntry { mode: String.from(MODE_TREE), name: d.clone(), hash: h })
+        }
+        self.store.write(Kind.Tree, encode_tree(&entries).as_slice())
+    }
+
+    pub fn blob(&self, h: &Hash) -> Result[Vec[u8], Error] {
+        let (k, b) = self.store.read(h)?
+        if k != Kind.Blob { return Err(vcs("not-a-blob")) }
+        Ok(b)
+    }
+
+    /// 作業ディレクトリをツリーの内容にする（対象外の名前以外の、ツリーにないファイルは消す）
+    pub fn checkout_tree(&self, tree: &Hash) -> Result[(), Error] {
+        let files = self.tree_files(tree)?
+        let mut present = Vec.new()
+        self.list_work(self.root.as_str(), "", &mut present)
+        for p in present.iter() {
+            let mut keep = false
+            for f in files.iter() { if f.0 == *p { keep = true } }
+            if !keep { let _ = std.fs.remove_file(format("{}/{}", self.root, p).as_str()) }
+        }
+        for f in files.iter() {
+            let path = format("{}/{}", self.root, f.0)
+            ensure_parent(path.as_str())?
+            let data = self.blob(&f.1)?
+            write_atomic(path.as_str(), data.as_slice())?
+        }
+        Ok(())
+    }
+
+    fn list_work(&self, dir: &str, prefix: &str, out: &mut Vec[String]) {
+        match std.fs.read_dir(dir) {
+            Ok(es) => {
+                for e in es.iter() {
+                    if ignored(e.name.as_str()) { continue }
+                    let rel = if prefix.is_empty() { e.name.clone() } else { format("{}/{}", prefix, e.name) }
+                    if e.is_dir { self.list_work(format("{}/{}", dir, e.name).as_str(), rel.as_str(), out) } else { out.push(rel) }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// 作業ディレクトリのファイルを読む
+    pub fn read_work(&self, path: &str) -> Option[String] { std.fs.read_to_string(format("{}/{}", self.root, path).as_str()).ok() }
+    pub fn write_work(&self, path: &str, text: &str) -> Result[(), Error] {
+        if path.contains("..") || path.starts_with("/") || path == ".git" || path.starts_with(".git/") { return Err(vcs("bad-path")) }
+        let p = format("{}/{}", self.root, path)
+        ensure_parent(p.as_str())?
+        write_atomic(p.as_str(), text.as_bytes())
+    }
+    pub fn work_files(&self) -> Vec[String] {
+        let mut v = Vec.new()
+        self.list_work(self.root.as_str(), "", &mut v)
+        v
+    }
+
+    // ---------------- コミット ----------------
+
+    pub fn read_commit(&self, h: &Hash) -> Result[Commit, Error] {
+        let (k, body) = self.store.read(h)?
+        if k != Kind.Commit { return Err(vcs("not-a-commit")) }
+        Commit.decode(body.as_slice())
+    }
+
+    /// ツリーを指定してコミットし、ブランチを進める
+    pub fn commit_tree(&self, branch: &str, tree: &Hash, parents: Vec[Hash], message: &str, kind: AuthorKind, instruction: &str, model: &str, work_id: &str, id: &Identity) -> Result[Hash, Error] {
+        let mut c = Commit { tree: *tree, parents: parents, author_node: hex(&id.node_id), author_kind: kind, time: std.time.unix_ms(),
+            message: String.from(message), instruction: String.from(instruction), model: String.from(model), work_id: String.from(work_id), signer_pub: None, sig: None }
+        c.sign(id)
+        let h = self.store.write(Kind.Commit, c.encode().as_slice())?
+        self.write_ref(branch, &h)?
+        Ok(h)
+    }
+
+    /// 作業ディレクトリの内容をブランチにコミットする（VCS-03・04）
+    pub fn commit(&self, branch: &str, message: &str, kind: AuthorKind, instruction: &str, model: &str, work_id: &str, id: &Identity) -> Result[Hash, Error] {
+        let root = self.root.clone()
+        let tree = self.write_tree_dir(root.as_str())?
+        let parents = match self.read_ref(branch) { Some(p) => Vec.from_slice(&[p]), None => Vec.new() }
+        self.commit_tree(branch, &tree, parents, message, kind, instruction, model, work_id, id)
+    }
+
+    /// 第一の親をたどった履歴
+    pub fn log(&self, start: &Hash, limit: usize) -> Result[Vec[(Hash, Commit)], Error] {
+        let mut out = Vec.new()
+        let mut cur = Some(*start)
+        while out.len() < limit {
+            let h = match cur { Some(h) => h, None => break }
+            let c = self.read_commit(&h)?
+            cur = c.parents.first().map(copy_hash)
+            out.push((h, c))
+        }
+        Ok(out)
+    }
+
+    /// 2 つのコミットの間の変更
+    pub fn changes(&self, from: Option[Hash], to: &Hash) -> Result[Vec[Change], Error] {
+        let new_files = self.tree_files(&self.read_commit(to)?.tree)?
+        let old_files = match from { Some(f) => self.tree_files(&self.read_commit(&f)?.tree)?, None => Vec.new() }
+        diff_file_lists(&old_files, &new_files)
+    }
+
+    /// 変更の統一形式の差分
+    pub fn unified(&self, ch: &Change) -> String {
+        let old = match ch.old { Some(h) => String.from_utf8_lossy(self.blob(&h).unwrap_or(Vec.new()).as_slice()), None => String.new() }
+        let new = match ch.new { Some(h) => String.from_utf8_lossy(self.blob(&h).unwrap_or(Vec.new()).as_slice()), None => String.new() }
+        diff.unified(ch.path.as_str(), old.as_str(), new.as_str())
+    }
+
+    /// 祖先の集合
+    pub fn ancestors(&self, h: &Hash) -> Vec[Hash] {
+        let mut seen = Vec.new()
+        let mut stack = Vec.from_slice(&[*h])
+        while !stack.is_empty() {
+            let x = stack.pop().unwrap()
+            if seen.contains(&x) { continue }
+            seen.push(x)
+            match self.read_commit(&x) { Ok(c) => { for p in c.parents.iter() { stack.push(*p) } }, Err(_) => {} }
+            if seen.len() > 100000 { break }
+        }
+        seen
+    }
+
+    /// 共通の祖先（a の祖先のうち、b から幅優先でたどって最初に見つかるもの）
+    pub fn merge_base(&self, a: &Hash, b: &Hash) -> Option[Hash] {
+        let aa = self.ancestors(a)
+        let mut queue = Vec.from_slice(&[*b])
+        let mut seen = Vec.new()
+        while !queue.is_empty() {
+            let x = queue.remove(0)
+            if aa.contains(&x) { return Some(x) }
+            if seen.contains(&x) { continue }
+            seen.push(x)
+            match self.read_commit(&x) { Ok(c) => { for p in c.parents.iter() { queue.push(*p) } }, Err(_) => {} }
+        }
+        None
+    }
+
+    /// theirs をブランチに 3 方向マージする。衝突がなければマージコミットを作って (コミット, 0) を返す。
+    /// 衝突があれば、衝突の印を入れた内容を作業ディレクトリに書いて (ブランチの先頭, 衝突数) を返す（AI が解消案を作る：VCS-07）
+    pub fn merge(&self, branch: &str, theirs: &Hash, id: &Identity) -> Result[(Hash, usize), Error] {
+        let ours = match self.read_ref(branch) { Some(h) => h, None => { self.write_ref(branch, theirs)?; return Ok((*theirs, 0)) } }
+        if ours == *theirs || self.ancestors(&ours).contains(theirs) { return Ok((ours, 0)) }
+        if self.ancestors(theirs).contains(&ours) {
+            // 早送り
+            self.write_ref(branch, theirs)?
+            self.checkout_tree(&self.read_commit(theirs)?.tree)?
+            return Ok((*theirs, 0))
+        }
+        let base = self.merge_base(&ours, theirs)
+        let bf = match base { Some(b) => self.tree_files(&self.read_commit(&b)?.tree)?, None => Vec.new() }
+        let of = self.tree_files(&self.read_commit(&ours)?.tree)?
+        let tf = self.tree_files(&self.read_commit(theirs)?.tree)?
+        let mut paths = Vec[String].new()
+        for f in of.iter() { if !paths.contains(&f.0) { paths.push(f.0.clone()) } }
+        for f in tf.iter() { if !paths.contains(&f.0) { paths.push(f.0.clone()) } }
+        let mut result = Vec.new()
+        let mut conflicts = 0usize
+        for p in paths.iter() {
+            let b = find(&bf, p)
+            let o = find(&of, p)
+            let t = find(&tf, p)
+            let pick = if o == t { o } else if o == b { t } else if t == b { o } else { None }
+            if o == t || o == b || t == b {
+                match pick { Some(h) => result.push((p.clone(), h)), None => {} }
+                continue
+            }
+            let bs = self.text_of(b)
+            let os = self.text_of(o)
+            let ts = self.text_of(t)
+            let m = diff.merge3(bs.as_str(), os.as_str(), ts.as_str())
+            conflicts += m.conflicts
+            let h = self.store.write(Kind.Blob, m.text.as_bytes())?
+            result.push((p.clone(), h))
+        }
+        let tree = self.write_tree_files(&result)?
+        if conflicts > 0 {
+            self.checkout_tree(&tree)?
+            return Ok((ours, conflicts))
+        }
+        let msg = format("Merge {}", hex(&theirs[0..6]))
+        let h = self.commit_tree(branch, &tree, Vec.from_slice(&[ours, *theirs]), msg.as_str(), AuthorKind.Human, "", "", "", id)?
+        self.checkout_tree(&tree)?
+        Ok((h, 0))
+    }
+
+    fn text_of(&self, h: Option[Hash]) -> String {
+        match h { Some(x) => String.from_utf8_lossy(self.blob(&x).unwrap_or(Vec.new()).as_slice()), None => String.new() }
+    }
+
+    /// 署名付きのタグを作る
+    pub fn tag(&self, name: &str, target: &Hash, message: &str, id: &Identity) -> Result[Hash, Error] {
+        let mut s = format("object {}\ntype commit\ntag {}\ntagger tsumugi-{} <{}@tsumugi.invalid> {} +0000\n", hex(target), name, tsumugi.common.err.short(&id.node_id), hex(&id.node_id), std.time.unix_secs())
+        let body = format("{}\n", message.trim_end())
+        let mut signed = s.clone()
+        signed.push('\n')
+        signed.push_str(body.as_str())
+        let sig = id.sign_tagged("tsumugi/tag/v1", signed.as_bytes())
+        s.push_str(format("tsumugi-sig {} {}\n\n", hex(&id.public()), hex(&sig)).as_str())
+        s.push_str(body.as_str())
+        let h = self.store.write(Kind.Tag, s.as_bytes())?
+        self.write_ref(format("refs/tags/{}", name).as_str(), &h)?
+        Ok(h)
+    }
+
+    /// タグが指すコミット
+    pub fn tag_target(&self, name: &str) -> Option[Hash] {
+        let t = self.read_ref(format("refs/tags/{}", name).as_str())?
+        let (k, body) = self.store.read(&t).ok()?
+        if k == Kind.Commit { return Some(t) }
+        let text = String.from_utf8_lossy(body.as_slice())
+        let line = text.lines().next()?
+        if !line.starts_with("object ") { return None }
+        hash_from_hex(line.slice(7, line.len()))
+    }
+
+    /// 指定したコミットの内容に戻す新しいコミットを作る（履歴は消さない。詳細設計書 7.6）
+    pub fn revert_to(&self, branch: &str, target: &Hash, message: &str, id: &Identity) -> Result[Hash, Error] {
+        let tree = self.read_commit(target)?.tree
+        let parent = match self.read_ref(branch) { Some(p) => Vec.from_slice(&[p]), None => Vec.new() }
+        let h = self.commit_tree(branch, &tree, parent, message, AuthorKind.Human, "", "", "", id)?
+        if branch == MAIN { self.checkout_tree(&tree)? }
+        Ok(h)
+    }
+
+    /// コミットから到達できるすべてのオブジェクト（同期で送る候補）
+    pub fn reachable(&self, from: &Hash, out: &mut Vec[Hash]) -> Result[(), Error] {
+        let mut stack = Vec.from_slice(&[*from])
+        while !stack.is_empty() {
+            let h = stack.pop().unwrap()
+            if out.contains(&h) { continue }
+            out.push(h)
+            let (k, body) = self.store.read(&h)?
+            if k == Kind.Commit {
+                let c = Commit.decode(body.as_slice())?
+                stack.push(c.tree)
+                for p in c.parents.iter() { stack.push(*p) }
+            } else if k == Kind.Tree {
+                for e in decode_tree(body.as_slice())?.iter() { stack.push(e.hash) }
+            } else if k == Kind.Tag {
+                let text = String.from_utf8_lossy(body.as_slice())
+                match text.lines().next() { Some(l) => if l.starts_with("object ") { match hash_from_hex(l.slice(7, l.len())) { Some(x) => stack.push(x), None => {} } }, None => {} }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn copy_hash(h: &Hash) -> Hash { *h }
+
+fn find(v: &Vec[(String, Hash)], p: &String) -> Option[Hash] {
+    for x in v.iter() { if x.0 == *p { return Some(x.1) } }
+    None
+}
+
+pub fn diff_file_lists(old: &Vec[(String, Hash)], new: &Vec[(String, Hash)]) -> Result[Vec[Change], Error] {
+    let mut out = Vec.new()
+    for n in new.iter() {
+        match find(old, &n.0) {
+            Some(o) => if o != n.1 { out.push(Change { path: n.0.clone(), kind: 'M', old: Some(o), new: Some(n.1) }) },
+            None => out.push(Change { path: n.0.clone(), kind: 'A', old: None, new: Some(n.1) }),
+        }
+    }
+    for o in old.iter() {
+        if find(new, &o.0).is_none() { out.push(Change { path: o.0.clone(), kind: 'D', old: Some(o.1), new: None }) }
+    }
+    Ok(out)
+}
+
+fn trim_slash(s: &str) -> String { if s.ends_with("/") { String.from(s.slice(0, s.len() - 1)) } else { String.from(s) } }
+
+fn git(dir: &str, args: &[]&str) -> (i32, String) {
+    let c = std.process.Command.new("git").current_dir(dir).args(args)
+    match c.output() {
+        Ok(o) => { let mut t = String.from_utf8_lossy(o.stdout.as_slice()); t.push_str(String.from_utf8_lossy(o.stderr.as_slice()).as_str()); (o.status, t) }
+        Err(_) => (-1, String.new()),
+    }
+}
+
+@test
+fn repository_is_readable_by_git_and_supports_merge_revert() {
+    assert(crypto.init())
+    let me = Identity.generate()
+    let dir = format("/tmp/tsumugi-vcs-{}", crypto.random_u64())
+    let r = Repo.init(dir.as_str()).unwrap()
+    r.write_work("src/main.tsr", "fn main() {\n    println(\"v1\")\n}\n").unwrap()
+    r.write_work("README.md", "家計簿\n").unwrap()
+    let c1 = r.commit(MAIN, "初回コミット", AuthorKind.Human, "", "", "", &me).unwrap()
+    let _ = r.tag("v1.0.0", &c1, "公開版 1.0.0", &me).unwrap()
+    // AI の作業ブランチ
+    r.create_branch("refs/heads/ai/20261130-0001", &c1).unwrap()
+    r.write_work("src/main.tsr", "fn main() {\n    println(\"v2\")\n}\n").unwrap()
+    let c2 = r.commit("refs/heads/ai/20261130-0001", "グラフを追加", AuthorKind.Ai, "家計簿アプリにカテゴリ別グラフを足して", "9f2c", "20261130-0001", &me).unwrap()
+    let cc = r.read_commit(&c2).unwrap()
+    assert(cc.verify() && cc.author_kind == AuthorKind.Ai)
+    assert(cc.instruction.as_str() == "家計簿アプリにカテゴリ別グラフを足して" && cc.work_id.as_str() == "20261130-0001")
+    assert(cc.parents.len() == 1 && cc.parents[0] == c1)
+    // Git がそのまま読めること
+    let (st, out) = git(dir.as_str(), &["fsck", "--strict"])
+    assert(st == 0)
+    let _ = out
+    let (st2, lg) = git(dir.as_str(), &["log", "--format=%H %s", "refs/heads/ai/20261130-0001"])
+    assert(st2 == 0 && lg.contains(hex(&c2).as_str()) && lg.contains("初回コミット"))
+    let (_, cat) = git(dir.as_str(), &["cat-file", "-p", hex(&c2).as_str()])
+    assert(cat.contains("tsumugi-sig ") && cat.contains("Tsumugi-Author-Kind: ai"))
+    assert(r.tag_target("v1.0.0").unwrap() == c1)
+    // 変更と差分
+    let ch = r.changes(Some(c1), &c2).unwrap()
+    assert(ch.len() == 1 && ch[0].kind == 'M')
+    assert(r.unified(&ch[0]).contains("+    println(\"v2\")"))
+    // 3 方向マージ（衝突なし）：main 側で README を変え、AI ブランチを取り込む
+    r.checkout_tree(&r.read_commit(&c1).unwrap().tree).unwrap()
+    r.write_work("README.md", "家計簿アプリ\n").unwrap()
+    let c3 = r.commit(MAIN, "README", AuthorKind.Human, "", "", "", &me).unwrap()
+    let (m, conflicts) = r.merge(MAIN, &c2, &me).unwrap()
+    assert(conflicts == 0 && m != c3)
+    assert(r.read_work("src/main.tsr").unwrap().contains("v2") && r.read_work("README.md").unwrap().as_str() == "家計簿アプリ\n")
+    assert(r.read_commit(&m).unwrap().parents.len() == 2)
+    // 切り戻し（新しいコミットで c1 の内容に戻す。履歴は残る）
+    let rv = r.revert_to(MAIN, &c1, "1.0.0 に戻す", &me).unwrap()
+    assert(r.read_work("src/main.tsr").unwrap().contains("v1"))
+    assert(r.log(&rv, 10).unwrap().len() >= 4)
+    // 改ざんの検出：オブジェクトの中身を書き換えると読めない
+    let p = r.store.path_of(&c1)
+    let mut raw = std.fs.read(p.as_str()).unwrap()
+    let l = raw.len() - 6
+    raw[l] = raw[l] ^ 1u8
+    let _ = std.fs.write_bytes(p.as_str(), raw.as_slice())
+    assert(r.read_commit(&c1).is_err())
+    let _ = std.fs.remove_dir_all(dir.as_str())
+}

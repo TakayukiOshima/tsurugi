@@ -1,0 +1,411 @@
+//! 権限管理（M04、中核）。マニフェストの検証、権限の差分、操作計画の検査規則（詳細設計書 6.1〜6.4）。
+//!
+//! 計画が許されるかの判定は AI ではなく、ここに書いた規則（コード）で行う。AI の判断は入らない。
+
+use p2p_core.cbor.Cbor
+use tsumugi.common.err.{Error, perm, join}
+
+// ---------------- マニフェスト ----------------
+
+@derive(Clone, Debug, Eq)
+pub struct Perm {
+    pub kind: String
+    /// (パラメータ, 値)。read_write のような値のない指定は "true"
+    pub params: Vec[(String, String)]
+}
+
+impl Perm {
+    pub fn describe(&self) -> String {
+        let mut ps = Vec.new()
+        for p in self.params.iter() { if p.1.as_str() == "true" { ps.push(p.0.clone()) } else { ps.push(format("{}={}", p.0, p.1)) } }
+        if ps.is_empty() { self.kind.clone() } else { format("{}({})", self.kind, join(&ps, ", ")) }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct OpDecl {
+    pub name: String
+    pub desc: String
+    /// "normal" または "needs_approval"
+    pub risk: String
+    pub undo: Option[String]
+    pub params: Vec[(String, String)]
+    pub returns: String
+}
+
+@derive(Clone, Debug)
+pub struct Manifest {
+    pub name: String
+    pub version: String
+    pub license: String
+    pub description: String
+    pub package: String
+    pub permissions: Vec[Perm]
+    pub operations: Vec[OpDecl]
+    pub uses: Vec[String]
+    pub unsafe_blocks: u64
+}
+
+fn tk(k: &str) -> Cbor { Cbor.Text(String.from(k)) }
+
+/// 文字列キーのマップから値を取り出す（tsr が出力する manifest.cbor は文字列キー）
+pub fn field['a](c: &'a Cbor, key: &str) -> Option[&'a Cbor] {
+    match c {
+        Cbor.Map(m) => {
+            for kv in m.iter() { match &kv.0 { Cbor.Text(k) => if k.as_str() == key { return Some(&kv.1) }, _ => {} } }
+            None
+        }
+        _ => None,
+    }
+}
+pub fn ftext(c: &Cbor, key: &str) -> String { match field(c, key) { Some(Cbor.Text(t)) => t.clone(), _ => String.new() } }
+
+impl Manifest {
+    pub fn decode(b: &[]u8) -> Result[Manifest, Error] {
+        let c = match Cbor.decode(b) { Ok(c) => c, Err(_) => return Err(perm("manifest-malformed")) }
+        let mut perms = Vec.new()
+        match field(&c, "permissions") {
+            Some(Cbor.Array(a)) => {
+                for p in a.iter() {
+                    let mut params = Vec.new()
+                    match p { Cbor.Map(m) => { for kv in m.iter() { match (&kv.0, &kv.1) { (Cbor.Text(k), Cbor.Text(v)) => if k.as_str() != "kind" { params.push((k.clone(), v.clone())) }, _ => {} } } }, _ => {} }
+                    perms.push(Perm { kind: ftext(p, "kind"), params: params })
+                }
+            }
+            _ => {}
+        }
+        let mut ops = Vec.new()
+        match field(&c, "operations") {
+            Some(Cbor.Array(a)) => {
+                for o in a.iter() {
+                    let mut params = Vec.new()
+                    match field(o, "params") { Some(Cbor.Array(ps)) => { for p in ps.iter() { params.push((ftext(p, "name"), ftext(p, "type"))) } }, _ => {} }
+                    let undo = ftext(o, "undo")
+                    ops.push(OpDecl { name: ftext(o, "name"), desc: ftext(o, "desc"), risk: ftext(o, "risk"), undo: if undo.is_empty() { None } else { Some(undo) }, params: params, returns: ftext(o, "returns") })
+                }
+            }
+            _ => {}
+        }
+        let mut uses = Vec.new()
+        match field(&c, "uses") { Some(Cbor.Array(a)) => { for u in a.iter() { match u { Cbor.Text(t) => uses.push(t.clone()), _ => {} } } }, _ => {} }
+        let ub = match field(&c, "unsafe_blocks") { Some(Cbor.Uint(n)) => *n, _ => 0 }
+        let m = Manifest { name: ftext(&c, "name"), version: ftext(&c, "version"), license: ftext(&c, "license"), description: ftext(&c, "description"),
+            package: ftext(&c, "package"), permissions: perms, operations: ops, uses: uses, unsafe_blocks: ub }
+        if m.name.is_empty() || m.version.is_empty() { return Err(perm("manifest-incomplete")) }
+        Ok(m)
+    }
+
+    /// decode と同じ形（文字列キーのマップ）に書き出す。ビルドを他ノードに頼んだとき、結果を受け渡すのに使う
+    pub fn encode(&self) -> Vec[u8] {
+        let mut perms = Vec.new()
+        for p in self.permissions.iter() {
+            let mut m = Vec.from_slice(&[(Cbor.Text(String.from("kind")), Cbor.Text(p.kind.clone()))])
+            for kv in p.params.iter() { m.push((Cbor.Text(kv.0.clone()), Cbor.Text(kv.1.clone()))) }
+            perms.push(Cbor.Map(m))
+        }
+        let mut ops = Vec.new()
+        for o in self.operations.iter() {
+            let mut ps = Vec.new()
+            for p in o.params.iter() { ps.push(Cbor.Map(Vec.from_slice(&[(tk("name"), Cbor.Text(p.0.clone())), (tk("type"), Cbor.Text(p.1.clone()))]))) }
+            let mut m = Vec.from_slice(&[(tk("name"), Cbor.Text(o.name.clone())), (tk("desc"), Cbor.Text(o.desc.clone())), (tk("risk"), Cbor.Text(o.risk.clone())),
+                (tk("params"), Cbor.Array(ps)), (tk("returns"), Cbor.Text(o.returns.clone()))])
+            match &o.undo { Some(u) => m.push((tk("undo"), Cbor.Text(u.clone()))), None => {} }
+            ops.push(Cbor.Map(m))
+        }
+        let mut uses = Vec.new()
+        for u in self.uses.iter() { uses.push(Cbor.Text(u.clone())) }
+        Cbor.Map(Vec.from_slice(&[(tk("name"), Cbor.Text(self.name.clone())), (tk("version"), Cbor.Text(self.version.clone())), (tk("license"), Cbor.Text(self.license.clone())),
+            (tk("description"), Cbor.Text(self.description.clone())), (tk("package"), Cbor.Text(self.package.clone())), (tk("permissions"), Cbor.Array(perms)),
+            (tk("operations"), Cbor.Array(ops)), (tk("uses"), Cbor.Array(uses)), (tk("unsafe_blocks"), Cbor.Uint(self.unsafe_blocks))])).encode()
+    }
+
+    pub fn op(&self, name: &str) -> Option[&OpDecl] {
+        for o in self.operations.iter() { if o.name.as_str() == name { return Some(o) } }
+        None
+    }
+    pub fn has_perm(&self, kind: &str) -> bool {
+        if kind == "storage" { return true }
+        for p in self.permissions.iter() { if p.kind.as_str() == kind { return true } }
+        false
+    }
+}
+
+/// 権限の危険度（基本設計書 5.2）
+pub fn danger(kind: &str) -> &'static str {
+    if kind == "user_files" || kind == "net" || kind == "device" { "高" }
+    else if kind == "p2p" || kind == "apps" || kind == "ai" { "中" }
+    else { "低" }
+}
+pub fn is_high(kind: &str) -> bool { danger(kind) == "高" }
+
+/// SDK のモジュールと、それを使うのに必要な権限
+pub fn required_permission(module: &str) -> Option[&'static str] {
+    if module == "tsumugi_sdk.files" { Some("user_files") }
+    else if module == "tsumugi_sdk.net" || module == "tsumugi_sdk.http" || module == "tsumugi_sdk.websocket" { Some("net") }
+    else if module == "tsumugi_sdk.p2p" { Some("p2p") }
+    else if module == "tsumugi_sdk.device" { Some("device") }
+    else if module == "tsumugi_sdk.apps" { Some("apps") }
+    else if module == "tsumugi_sdk.ai" { Some("ai") }
+    else if module == "tsumugi_sdk.notify" { Some("notify") }
+    else if module.starts_with("tsumugi_sdk") { Some("storage") }
+    else { None }
+}
+
+/// ビルド成果物が使う権限が、宣言された範囲に収まることを静的に確かめる（詳細設計書 6.1）。
+/// 安全でないコード（FFI など）はサンドボックスの外に出られるため、一般アプリには認めない
+pub fn verify_build(m: &Manifest) -> Result[(), Error] {
+    if m.unsafe_blocks > 0 { return Err(perm("unsafe-code-in-app")) }
+    for u in m.uses.iter() {
+        match required_permission(u.as_str()) {
+            Some(k) => if !m.has_perm(k) { return Err(perm(format("undeclared-permission:{}", k).as_str())) },
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// 権限の増減（変更確認カードに表示する。EDIT-04）
+pub fn diff(old: &Vec[Perm], new: &Vec[Perm]) -> (Vec[Perm], Vec[Perm]) {
+    let mut added = Vec.new()
+    let mut removed = Vec.new()
+    for n in new.iter() { if !old.contains(n) { added.push(n.clone()) } }
+    for o in old.iter() { if !new.contains(o) { removed.push(o.clone()) } }
+    (added, removed)
+}
+
+// ---------------- 操作計画の検査（詳細設計書 6.4） ----------------
+
+@derive(Clone, Debug)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(String)
+    List(Vec[Value])
+}
+
+impl Value {
+    pub fn show(&self) -> String {
+        match self {
+            Value.Null => String.from("null"),
+            Value.Bool(b) => format("{}", b),
+            Value.Int(i) => format("{}", i),
+            Value.Float(f) => format("{}", f),
+            Value.Text(t) => {
+                let mut e = String.from("\"")
+                for c in t.chars() { if c == '\n' { e.push_str("\\n") } else if c == '"' { e.push_str("\\\"") } else if c == '\\' { e.push_str("\\\\") } else { e.push(c) } }
+                e.push('"')
+                e
+            }
+            Value.List(l) => { let mut v = Vec.new(); for x in l.iter() { v.push(x.show()) }; format("[{}]", join(&v, ", ")) }
+        }
+    }
+}
+
+/// 値が宣言された型に合うか（R1）
+pub fn type_ok(ty: &str, v: &Value) -> bool {
+    if ty.starts_with("Option[") {
+        match v { Value.Null => return true, _ => return type_ok(ty.slice(7, ty.len() - 1), v) }
+    }
+    match v {
+        Value.Bool(_) => ty == "bool",
+        Value.Int(i) => ty == "i64" || ty == "i32" && *i >= -2147483648 && *i <= 2147483647 || (ty == "u32" || ty == "u64" || ty == "usize") && *i >= 0 || ty == "f64",
+        Value.Float(_) => ty == "f64",
+        Value.Text(_) => ty == "String" || ty == "&str",
+        Value.List(l) => {
+            let elem = if ty == "Vec[u8]" { "u8" } else if ty == "Vec[String]" { "String" } else if ty == "Vec[i64]" { "i64" } else { return false }
+            for x in l.iter() {
+                let ok = if elem == "u8" { match x { Value.Int(i) => *i >= 0 && *i <= 255, _ => false } } else { type_ok(elem, x) }
+                if !ok { return false }
+            }
+            true
+        }
+        Value.Null => false,
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Step {
+    pub app: String
+    pub op: String
+    pub args: Vec[(String, Value)]
+}
+
+impl Step {
+    pub fn show(&self) -> String {
+        let mut a = Vec.new()
+        for x in self.args.iter() { a.push(format("{}={}", x.0, x.1.show())) }
+        format("{}.{}({})", self.app, self.op, join(&a, ", "))
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Plan {
+    pub steps: Vec[Step]
+}
+
+/// 中核の操作（AI の計画には含められない。利用者の直接操作でだけ行える）
+pub const CORE_OPS: [6]&str = ["grant_permission", "revoke_permission", "apply_update", "developer_mode", "peer_info", "set_network_config"]
+
+@derive(Clone, Debug, Eq)
+pub enum Verdict {
+    /// R1〜R3：拒否（理由を AI に渡して作り直させる）
+    Reject(String)
+    /// R4・R6：実行前に承認が必要（理由）
+    NeedsApproval(Vec[String])
+    /// R5：実行前に計画を提示する
+    ShowPlan
+    /// R7：そのまま実行
+    Execute
+}
+
+/// アプリの一覧（名前とマニフェスト）
+pub struct Registry {
+    pub apps: Vec[(String, Manifest)]
+}
+
+impl Registry {
+    pub fn new() -> Registry { Registry { apps: Vec.new() } }
+    pub fn get(&self, app: &str) -> Option[&Manifest] {
+        for a in self.apps.iter() { if a.0.as_str() == app { return Some(&a.1) } }
+        None
+    }
+    pub fn add(&mut self, name: &str, m: Manifest) {
+        let mut i = 0usize
+        while i < self.apps.len() { if self.apps[i].0.as_str() == name { let _ = self.apps.remove(i); break }; i += 1 }
+        self.apps.push((String.from(name), m))
+    }
+}
+
+pub const MAX_STEPS: usize = 20
+
+/// 計画の検査。previous は「信頼できないデータを読む前に承認された計画」（R6 用、なければ None）
+pub fn check(plan: &Plan, reg: &Registry, previous: Option[&Plan], untrusted_read: bool) -> Verdict {
+    // R1：操作が存在し、引数が宣言された型に合う
+    for s in plan.steps.iter() {
+        // R2：中核の操作を含まない
+        if s.app.as_str() == "core" || s.app.as_str() == "system" { return Verdict.Reject(format("R2: 中核の操作 {} は AI から実行できません", s.show())) }
+        for c in CORE_OPS.iter() { if s.op.as_str() == *c { return Verdict.Reject(format("R2: 中核の操作 {} は AI から実行できません", s.op)) } }
+        let m = match reg.get(s.app.as_str()) { Some(m) => m, None => return Verdict.Reject(format("R1: アプリ {} はありません", s.app)) }
+        let d = match m.op(s.op.as_str()) { Some(d) => d, None => return Verdict.Reject(format("R1: {} に操作 {} はありません", s.app, s.op)) }
+        for p in d.params.iter() {
+            let mut found = false
+            for a in s.args.iter() {
+                if a.0 == p.0 {
+                    found = true
+                    if !type_ok(p.1.as_str(), &a.1) { return Verdict.Reject(format("R1: {}.{} の引数 {} は {} 型です", s.app, s.op, p.0, p.1)) }
+                }
+            }
+            if !found && !p.1.starts_with("Option[") { return Verdict.Reject(format("R1: {}.{} の引数 {} がありません", s.app, s.op, p.0)) }
+        }
+        for a in s.args.iter() {
+            let mut known = false
+            for p in d.params.iter() { if p.0 == a.0 { known = true } }
+            if !known { return Verdict.Reject(format("R1: {}.{} に引数 {} はありません", s.app, s.op, a.0)) }
+        }
+    }
+    // R3：手順は 20 以下
+    if plan.steps.len() > MAX_STEPS { return Verdict.Reject(format("R3: 手順が {} 個あります（上限 {}）", plan.steps.len(), MAX_STEPS)) }
+    let risky = needs_approval_steps(plan, reg)
+    // R6：信頼できないデータを読んだ後に計画が変わり、要承認の操作が増えた
+    match previous {
+        Some(prev) => {
+            if untrusted_read {
+                let before = needs_approval_steps(prev, reg)
+                let mut added = Vec.new()
+                for r in risky.iter() { if !before.contains(r) { added.push(format("R6: データを読んだ後に追加された要承認の操作: {}", r)) } }
+                if !added.is_empty() { return Verdict.NeedsApproval(added) }
+            }
+        }
+        None => {}
+    }
+    // R4：要承認の操作を含む
+    if !risky.is_empty() {
+        let mut why = Vec.new()
+        for r in risky.iter() { why.push(format("R4: 取り消しにくい操作: {}", r)) }
+        return Verdict.NeedsApproval(why)
+    }
+    // R5：手順が 2 以上
+    if plan.steps.len() >= 2 { return Verdict.ShowPlan }
+    Verdict.Execute
+}
+
+fn needs_approval_steps(plan: &Plan, reg: &Registry) -> Vec[String] {
+    let mut v = Vec.new()
+    for s in plan.steps.iter() {
+        match reg.get(s.app.as_str()) {
+            Some(m) => match m.op(s.op.as_str()) { Some(d) => if d.risk.as_str() == "needs_approval" { v.push(s.show()) }, None => {} },
+            None => {}
+        }
+    }
+    v
+}
+
+// ---------------- 試験 ----------------
+
+fn kakeibo() -> Manifest {
+    let mut ops = Vec.new()
+    ops.push(OpDecl { name: String.from("add_expense"), desc: String.from("支出を1件追加する"), risk: String.from("normal"), undo: Some(String.from("remove_expense")),
+        params: Vec.from_slice(&[(String.from("date"), String.from("String")), (String.from("amount"), String.from("i64")), (String.from("category"), String.from("String"))]), returns: String.from("Result[u64,String]") })
+    ops.push(OpDecl { name: String.from("delete_month"), desc: String.from("月の支出を削除"), risk: String.from("needs_approval"), undo: None,
+        params: Vec.from_slice(&[(String.from("month"), String.from("String"))]), returns: String.from("Result[u32,String]") })
+    ops.push(OpDecl { name: String.from("summary"), desc: String.from("集計"), risk: String.from("normal"), undo: None, params: Vec.new(), returns: String.from("String") })
+    Manifest { name: String.from("家計簿"), version: String.from("1.0.0"), license: String.from("MIT"), description: String.new(), package: String.from("kakeibo"),
+        permissions: Vec.new(), operations: ops, uses: Vec.new(), unsafe_blocks: 0 }
+}
+
+fn step(app: &str, op: &str, args: Vec[(String, Value)]) -> Step { Step { app: String.from(app), op: String.from(op), args: args } }
+fn add_step() -> Step {
+    step("kakeibo", "add_expense", Vec.from_slice(&[(String.from("date"), Value.Text(String.from("2026-11-30"))), (String.from("amount"), Value.Int(1200)), (String.from("category"), Value.Text(String.from("食費")))]))
+}
+
+@test
+fn plan_rules_r1_to_r7() {
+    let mut reg = Registry.new()
+    reg.add("kakeibo", kakeibo())
+    // R7
+    assert(check(&Plan { steps: Vec.from_slice(&[add_step()]) }, &reg, None, false) == Verdict.Execute)
+    // R5
+    let two = Plan { steps: Vec.from_slice(&[add_step(), step("kakeibo", "summary", Vec.new())]) }
+    assert(check(&two, &reg, None, false) == Verdict.ShowPlan)
+    // R4
+    let del = step("kakeibo", "delete_month", Vec.from_slice(&[(String.from("month"), Value.Text(String.from("2026-10")))]))
+    match check(&Plan { steps: Vec.from_slice(&[del.clone()]) }, &reg, None, false) { Verdict.NeedsApproval(w) => assert(w[0].starts_with("R4")), _ => assert(false) }
+    // R1：型の不一致・存在しない操作・未知の引数
+    let bad = step("kakeibo", "add_expense", Vec.from_slice(&[(String.from("date"), Value.Int(1)), (String.from("amount"), Value.Int(1)), (String.from("category"), Value.Text(String.from("x")))]))
+    match check(&Plan { steps: Vec.from_slice(&[bad]) }, &reg, None, false) { Verdict.Reject(r) => assert(r.starts_with("R1")), _ => assert(false) }
+    match check(&Plan { steps: Vec.from_slice(&[step("kakeibo", "format_disk", Vec.new())]) }, &reg, None, false) { Verdict.Reject(r) => assert(r.starts_with("R1")), _ => assert(false) }
+    // R2：中核の操作
+    match check(&Plan { steps: Vec.from_slice(&[step("core", "grant_permission", Vec.new())]) }, &reg, None, false) { Verdict.Reject(r) => assert(r.starts_with("R2")), _ => assert(false) }
+    // R3：21 手順
+    let mut many = Vec.new()
+    let mut i = 0
+    while i < 21 { many.push(step("kakeibo", "summary", Vec.new())); i += 1 }
+    match check(&Plan { steps: many }, &reg, None, false) { Verdict.Reject(r) => assert(r.starts_with("R3")), _ => assert(false) }
+    // R6：データを読んだ後に要承認の操作が増えた
+    let before = Plan { steps: Vec.from_slice(&[step("kakeibo", "summary", Vec.new())]) }
+    let after = Plan { steps: Vec.from_slice(&[step("kakeibo", "summary", Vec.new()), del]) }
+    match check(&after, &reg, Some(&before), true) { Verdict.NeedsApproval(w) => assert(w[0].starts_with("R6")), _ => assert(false) }
+}
+
+@test
+fn build_must_stay_within_declared_permissions() {
+    let mut m = kakeibo()
+    assert(verify_build(&m).is_ok())
+    m.uses.push(String.from("tsumugi_sdk.net"))
+    assert(verify_build(&m).unwrap_err().code.as_str() == "undeclared-permission:net")
+    let mut m2 = kakeibo()
+    m2.uses.push(String.from("tsumugi_sdk.http"))
+    assert(verify_build(&m2).unwrap_err().code.as_str() == "undeclared-permission:net")
+    let mut m3 = kakeibo()
+    m3.uses.push(String.from("tsumugi_sdk.websocket"))
+    assert(verify_build(&m3).unwrap_err().code.as_str() == "undeclared-permission:net")
+    m.permissions.push(Perm { kind: String.from("net"), params: Vec.from_slice(&[(String.from("host"), String.from("api.example.com"))]) })
+    assert(verify_build(&m).is_ok())
+    m.unsafe_blocks = 1
+    assert(verify_build(&m).is_err())
+    let (added, removed) = diff(&Vec.new(), &m.permissions)
+    assert(added.len() == 1 && removed.is_empty() && added[0].describe().as_str() == "net(host=api.example.com)")
+    assert(type_ok("Option[String]", &Value.Null) && type_ok("Vec[u8]", &Value.List(Vec.from_slice(&[Value.Int(255)]))) && !type_ok("u32", &Value.Int(-1)))
+}

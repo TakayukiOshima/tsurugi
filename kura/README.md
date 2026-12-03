@@ -1,0 +1,252 @@
+# Kura（蔵）— Tsurugi で書いたケイパビリティ型マイクロカーネル
+
+「Kura（Tsurugi実装版）要件定義書」「基本設計書」「詳細設計書」に基づく試作版（v0.1）です。
+カーネル・ブートローダ・ユーザ空間のサーバ・結合テストのすべてを Tsurugi で書き、QEMU（UEFI / OVMF）上で起動して結合テストに合格します。
+
+```
+UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
+        └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
+             └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
+                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www）  ├ net（待受権の管理）
+                  ├ keys（鍵の代行処理・乱数）     ├ drv（再起動の試験用）    └ ktest（結合テスト）
+```
+
+## ビルドと実行
+
+必要なもの：Rust（Tsurugi コンパイラのビルド）、clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
+
+```bash
+cargo build --release
+```
+
+```bash
+python3 kura/tools/kura.py run
+```
+
+```bash
+python3 kura/tools/kura.py test
+```
+
+```bash
+python3 kura/tools/kura.py test-unsigned
+```
+
+`build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
+Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `kura/keys/` に作られ、
+公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
+
+単体テスト：各パッケージのディレクトリで `../target/release/tsr test`（例：`kura/kernel`、`kura/crypto`、`kura/abi`）。
+形式検証：`python3 kura/verify/z3/check.py`、TLA+ は `kura/verify/README.md` を参照。
+
+## 構成
+
+| ディレクトリ | 内容 | 行数（Tsurugi） |
+|---|---|---|
+| `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り（カーネルとユーザ空間で共有、LR-09） | 480 |
+| `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 3,428（うちテスト 250）＋ asm 769 |
+| `boot/` | UEFI ブートローダ | 586 |
+| `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
+| `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 455 |
+| `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動） | 659 |
+| `servers/` | audit・fs・net・keys・drv | 413 |
+| `tests/ktest` | 結合テスト | 340 |
+| `verify/` | Z3 の自動検証、TLA+ の仕様とモデル検査 | — |
+| `tools/kura.py` | ビルド・イメージ作成・署名・QEMU 実行・テスト判定 | — |
+
+カーネルの特権コードは約 3,200 行（目標 15,000 行以下）。unsafe は 82 箇所すべてに `// SAFETY:` の根拠があり（`tsr audit`）、
+`arch/`・`mm/phys` などハードウェアとアセンブリの境界に閉じ込めています（LR-02）。
+
+## 結合テストの結果（詳細設計書 10.3）
+
+QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して全件合格。
+
+| ID | 内容 | 結果 |
+|---|---|---|
+| T-01 | 渡されていない CPtr への invocation | 合格（FailedLookup） |
+| T-02 | Read 権のみの Endpoint へ Send | 合格（PermissionDenied、カーネルの監査リング → 監査サーバのハッシュ鎖に記録） |
+| T-03 | 同じ Frame を RW と RX でマップ | 合格（2 回目 IllegalOperation。W+X の値は存在せず InvalidArgument） |
+| T-04 | 子を持つ Untyped の revoke と再 retype | 合格（Delete は RevokeFirst、再 retype した Frame はすべて 0） |
+| T-05 | ドライバの強制終了 | 合格（root task が 約 3 ms で再起動、通信再開まで 約 8〜13 ms。NR-01 の 1 秒以内） |
+| T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
+| T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
+| T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
+| T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
+| T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
+| T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
+| T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
+| T-13 | 64 コア・2 NUMA ノード | 未実施（SMP が未実装） |
+
+カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
+
+## 要件の実装状況
+
+○ 実装済み、△ 一部、× 未実装。
+
+| 要件 | 状態 | 内容 |
+|---|---|---|
+| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。UEFI Secure Boot でのローダ自身の検証と TPM は未対応 |
+| FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
+| FR-03 | △ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。複数コアは未対応 |
+| FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
+| FR-05 | ○ | 4 KiB / 2 MiB ページ、ページテーブル操作、Frame の受け渡しによる共有メモリ、ページフォールトの fault_handler への転送 |
+| FR-06 | ○ | カーネルは起動後に動的確保をしない（オブジェクトはすべて Untyped から retype）。言語側で `std = "core"` によりヒープを禁止 |
+| FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
+| FR-08 | △ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。実デバイスのドライバはない |
+| FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
+| FR-10 | × | コアごとのデータ構造（最大 64）は用意済み。AP の起動と NUMA は未実装 |
+| FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
+| FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
+| FR-22 | × | virtio・NVMe ドライバ |
+| FR-23 | × | TCP/IP スタック（net サーバは待受権の管理のみ） |
+| FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
+| FR-25 | × | Linux 互換レイヤ |
+| FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
+| FR-27 | △ | 監査ログの収集のみ |
+| SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
+| SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
+| SR-03 | × | IOMMU（IOSpace の MapDMA は IllegalOperation を返す） |
+| SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
+| SR-05 | × | CET（言語側のコード生成オプションが必要） |
+| SR-06 | △ | ユーザへ戻る前の verw（CPU バッファの消去）。KPTI・IBRS は未実装 |
+| SR-07 | △ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM の計測ブートは未対応 |
+| SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。dm-verity 相当のハッシュ木はなく、initrd 全体のハッシュ |
+| SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
+| SR-10 | △ | retype 時のゼロクリア（T-04）。秘密鍵用の専用領域はない（鍵は鍵管理サーバのメモリ内のみ） |
+| SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
+| SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
+| LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
+| LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
+| LR-08、LR-10〜LR-12 | × | 非同期ランタイム、AArch64・RISC-V、再現可能ビルドの検証、検証用 IR の出力 |
+| NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
+| NR-03 | △ | 単体テスト・QEMU の結合テスト。ファジングと CI はない |
+
+性能要件（PR-01〜PR-10）は、この環境に KVM がなく実機・クラウドで測れないため未評価です。
+
+## Kura の上の Tsumugi（`--profile tsumugi`）
+
+Tsumugi（`apps/tsumugi`）の中核を、ソースを変えずに Kura のサーバとして動かします。QEMU の中の Tsumugi は、Linux の上の Tsumugi と
+P2P でつながり（Noise XX・DHT）、アプリの検索・取得・配布・実行ができます。Kura の上ではビルドできないため、アプリのビルドと AI 改修は
+接続中の Linux のノードに頼みます（下記の「委譲」）。アプリは Kura 用の ELF として受け取り、操作を呼ぶたびに子プロセスとして動かします（下記の「子プロセス」）。
+
+```bash
+python3 kura/tools/kura.py run --profile tsumugi
+```
+
+```bash
+python3 kura/tests/tsumugi/e2e.py
+```
+
+```bash
+python3 kura/tests/net6/run.py
+```
+
+`net6/run.py` は 2 台の Kura を仮想の Ethernet（QEMU の `-netdev socket`）でつなぎ、IPv6 の近隣探索・UDP（グローバルとリンクローカル）・TCP（200 KB の往復）を確かめます
+（この環境のホストは IPv6 を使えないため、ホストとの間ではなく Kura どうしで試します）。IPv6 のループバック（`::1`、子プロセスからも）は `smoke` が確かめます。
+
+`run` するとシリアルコンソールが Tsumugi の AI シェルになります（UDP 47100 はホストの 47100 に転送）。
+ホストで `tsumugi run --peer 127.0.0.1:47100` とすれば、Linux のノードとつながります。
+`e2e.py` は、起動 → 接続 → AI シェル → Linux で作ったアプリの発見・取得 → ビルドの委譲によるインストール → Kura の上での操作の実行 → AI 改修の委譲 → 反映と実行 →
+外部通信の権限を足す改修・付与と、Kura の上のアプリが宣言した名前を DNS で引き（試験用の DNS サーバ）、ホストの UDP サーバ・TCP サーバとやり取りする（50 KB 送って 100 KB 受け取る。宣言していない名前は引かず、宣言していない宛先は拒否）、
+TLS 1.3 のサーバ（試験用の CA から中間の CA を経た RSA の証明書）とやり取りする（信頼されない証明書は拒否）、
+HTTP と HTTPS で Web のページを取る（chunked、http から https への転送。宣言していない名前は拒否）、WebSocket（ws と wss）で 1 往復する、HTTP/2 のサーバ（ALPN で h2）から取る（転送を含む。HTTP/1.1 だけのサーバには HTTP/1.1。ホストに Python の h2 があるとき）、
+HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行までを確かめます。
+
+| 層 | 内容 |
+|---|---|
+| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
+| `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
+| `rt/src/tcp.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
+| `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`、既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
+| WebSocket | p2p-core の `websocket`（ws と wss）を、同じく kura_rt の TCP と p2p-core の TLS の上でそのまま使う |
+| HTTP | p2p-core の `http`（HTTP/1.1 と HTTP/2。https では ALPN で h2 を申し出る。`.http3()` なら QUIC の HTTP/3 を kura_rt の UDP の上で）を、kura_rt の TCP と p2p-core の TLS の上でそのまま使う。転送先の名前も `KURA_NET` で検査される |
+| TLS | p2p-core の `tls`（Tsurugi で書いた TLS 1.3 のクライアント）を、kura_rt の TCP の上でそのまま使う。アプリには Tsumugi が CA の束（`TSUMUGI_TLS_CA`、Kura の像では `/etc/ssl/certs/ca-certificates.crt`。ビルドしたホストの束を入れる）を読むだけのファイルとして渡す |
+| `rt/src/sock.tsr` | POSIX のソケット（AF_INET・AF_INET6、SOCK_DGRAM・SOCK_STREAM。AF_INET6 のソケットは IPv4 にも使える）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
+| `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
+| `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
+| `profiles/tsumugi/` | policy.toml（`heap_mib`・`stack_mib`・`devices`）、引数・環境変数、台本 |
+
+カーネルと root task に足したもの：
+
+| 追加 | 内容 |
+|---|---|
+| `SYS_DEBUG_GETC`（0xFF03）・`SYS_DEBUG_WALLCLOCK`（0xFF04） | シリアル（COM1）からの 1 文字の読取り、RTC の UNIX 時刻 |
+| `Untyped.RetypeAt`（0x02） | デバイス Untyped の指定位置から Frame を切り出す（PCI の設定空間・BAR を写すため） |
+| `Frame.GetAddress`（0x44） | Frame の物理アドレス（DMA の宛先をデバイスに教えるため） |
+| BootInfo の `pcie_ecam` | ACPI の MCFG から得た ECAM の物理アドレス |
+| デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
+| policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
+| policy の `spawn_mib` | 子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って `S_SPAWN_UNTYPED` に移す）と、自分の TCB・SchedControl・VSpace を渡す |
+| 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
+| サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
+| policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
+| root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
+
+ブートローダの ACPI 2.0 の GUID の誤り（末尾 2 バイト）も直しました。
+
+### 委譲（Kura の上ではビルドしない）
+
+Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使えなければビルドと AI 改修を接続中のノードに頼みます（配布チャネルの `D_BUILD`・`D_EDIT`）。
+
+1. 頼む側は、リポジトリを一時的な ID で相手だけに見せ（`Visibility.Peers`）、要求を送る
+2. 頼まれた側は、そのリポジトリのオブジェクトを取り寄せ（ハッシュを確かめる）、ビルド（または AI 改修とビルド）をして、結果（成否・テスト・警告・マニフェスト）を返す
+3. AI 改修では、頼んだ側が新しいコミットを取り寄せてハッシュと親子関係を確かめ、差分と権限の増減を自分で計算して変更確認カードを出す。反映（`/apply`）は手元でマージし、もう一度ビルドを頼む
+
+ビルド結果（マニフェスト・テスト結果）は頼まれたノードの申告で、手元では検証できません。カードには頼んだ先を表示します。
+
+### 子プロセス（`kura/rt/src/spawn.tsr`）
+
+`spawn_mib` を持つサーバでは、`std.process.Command.output()` が Kura の ELF を子プロセスとして動かします（RAM のファイルシステムにある ELF）。
+
+（環境変数の値が RAM のファイルシステムのファイルなら、そのファイルだけを読むだけの形で渡し、書き戻さない。CA の束など）
+
+1. 子の CNode・VSpace・TCB・SchedContext・ELF のページ・スタック・ヒープ（32 MiB）を子プロセス用の Untyped から作る（W^X を守る）
+2. 親と子の両方に写す共有領域（8 MiB）に、引数・環境変数・作業ディレクトリ・標準入力と、共有するディレクトリ（作業ディレクトリと、環境変数で渡したディレクトリ）の中身を書く
+3. 子の kura_rt はそれを読んで動き、終わると終了コード・標準出力・標準エラー出力・共有ディレクトリの中身を書いて、親への Endpoint で知らせる。パニックは終了コード 101、フォールトは 139、時間切れは timed_out
+4. 親は共有ディレクトリの中身を子の結果で置き換え、子プロセス用の Untyped を revoke してすべてを回収する
+
+子が見られるのは共有したディレクトリだけです（Tsumugi のアプリは作業ディレクトリが専用領域）。
+
+**外部通信**：呼出し側が環境変数 `KURA_NET`（許す宛先のカンマ区切り。`IPv4`・`IPv4:ポート`・`[IPv6]`・`[IPv6]:ポート`・`名前`・`名前:ポート`、`*` ならどこへでも）を付けたときだけ、
+子はソケット（UDP と TCP）を使えます。子の kura_rt はソケットの操作（socket・bind・listen・accept・connect・send・recv・sendto・recvfrom・shutdown・close・poll など）を IPC で親に頼み、
+データとアドレス（16 バイト）は共有領域の末尾（128 KiB）で受け渡します。親は自分のネットワーク（virtio-net のドライバ）で代わりに行い、そのときに
+宛先を検査します：許した宛先以外への送信と接続、親自身のソケット（Tsumugi の P2P のポートなど）への送信と接続は拒みます（ループバックは子自身のソケットだけ）。
+**名前の解決**：子は DNS に直接は問い合わせられず（DNS サーバも許された宛先ではない）、`getaddrinfo` を親に頼みます。親は `KURA_NET` に書かれた名前
+（`*` なら何でも）だけを引き、分かったアドレスを、その名前に書いたポートで送れる宛先に加えます。書かれていない名前は、問い合わせもしません。
+親の側の操作は待たないもの（送信列に入るだけ入れる・届いているものだけ受け取る）で、待つのは子の側です（親に poll を頼んで待つ）。
+子のソケットは 16 個まで、終われば親が閉じます。`KURA_NET` のない子は socket が失敗します。名前の解決（DNS）はありません。
+Tsumugi は `net` 権限（`@permission(net(host = "…"))`）を宣言し、付与されたアプリにだけ、`host` の値を `KURA_NET` で渡します。
+子の優先度と CPU 予算は親と同じです。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます（外部通信も含む）。
+
+Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼むときに Kura 用の ELF も作ってもらいます。頼まれた Linux のノードは、
+通常のビルドと試験のあとで、同じソースに `[target] kind = "freestanding"` と `kura_rt` への依存を足して Kura 用にビルドし（`TSUMUGI_KURA`、
+既定は SDK の隣の `kura/`）、ELF を一時的な ID で渡します。Kura のノードは少しずつ取り寄せ、SHA-256 を確かめてから保存します。
+
+### 制限
+
+- 子プロセスは一度に 1 つだけ動きます。名前の解決に /etc/hosts や検索ドメインはありません
+- IPv6 のアドレスは固定（接頭辞＋EUI-64）で、ルータ広告（SLAAC）や DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
+- TCP は順序の違うセグメントを捨てる（再送を待つ）ため、損失の多い回線では遅くなります。輻輳制御はなく、送る量は相手の窓（最大 64 KiB）で決まります
+- ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
+- コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
+- 割込みを使わずポーリングで待つため、待っている間も CPU を使います
+
+## 詳細設計書との違い
+
+| 項目 | 設計書 | この実装 | 理由 |
+|---|---|---|---|
+| CDT の下位ビット | prev の bit0 revocable、next の bit0 first_badged | prev・next の下位 5 ビットずつに CDT 上の深さ（10 ビット） | 深さがあれば子孫の範囲が「直後の、深さが大きい並び」で決まり、revoke と検証（cdt_insert_remove）が単純になる。追加メモリなしは同じ |
+| 子孫のある Delete | （記載なし） | RevokeFirst を返す | 「最後の参照」の判定を局所的にし、ゾンビ状態を作らない |
+| Frame Map の権限 | すべて Write | R は Read、RW は Write、RX は Execute | 読取専用で渡した Frame を受け手がマップできるようにする（基本設計書 5.4） |
+| ケイパビリティの転送 | 最大 3 | 1 通に 1 つ | 受信スロットの指定が1つのため |
+| NBRecv で相手がいない | 即復帰 | Timeout を返して即復帰 | 戻り値で区別するため |
+| 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
+| サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト） | 試作版の簡略化 |
+| 鍵管理の Sign | 署名 | 鍵ごとの HMAC-SHA256 | 公開鍵署名の実装は今後 |
+| fastpath | Call / ReplyRecv | Call のみ（ReplyRecv は通常経路） | 試作版の簡略化 |
+
+## 今後の作業
+
+SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
+子プロセスの同時実行、ルータ広告による IPv6 のアドレスの設定、TCP の輻輳制御と順序の違うセグメントの保持、
+Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

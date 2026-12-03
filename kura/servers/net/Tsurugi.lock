@@ -1,0 +1,23 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "kura_abi"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/servers/net/../../abi"
+sha256 = "7faf22ee383d5712b48cc3221e0d414e1ae34e485ffcb8ff1066e8d06d3dd57f"
+dependencies = []
+
+[[package]]
+name = "kura_crypto"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/servers/net/../../crypto"
+sha256 = "023b1b73347897f42d2d0b8aa93b4e58f8cb14ba666928b0bc36fd8479fc5a2c"
+dependencies = []
+
+[[package]]
+name = "kura_libos"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/servers/net/../../libos"
+sha256 = "0bb48ac673a0dfda3a0c5f5cbcf33ff30da5f7213c6bcee9997df87c6005dcd3"
+dependencies = ["kura_abi"]

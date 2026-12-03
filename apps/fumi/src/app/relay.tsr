@@ -1,0 +1,309 @@
+//! 穴あけの仲介と中継（要件 6.2、詳細設計書 7.2・7.3）。
+//! 中継ピアは Envelope（セッション層で暗号化済み）をそのまま転送し、中身を解釈しない。
+//! 上限（F-N-09：速度 2 Mbps、月間 5GB）は中継ピアの側で強制する。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.app.node.{Node, RelaySession, now}
+use fumi.app.contacts.Contact
+
+pub const REJECT_LIMIT: u64 = 1
+pub const REJECT_UNKNOWN: u64 = 2
+pub const REJECT_OFFLINE: u64 = 3
+pub const REJECT_DISABLED: u64 = 4
+pub const REJECT_CLOSED: u64 = 5
+
+fn month() -> String { fumi.session.derive.date_string(now()).slice(0, 7).to_string() }
+
+impl Node {
+    fn conn_peer(&self, conn: u64) -> Option[(Key, Key)] {
+        let c = self.net.conns.get(&conn)?
+        if !c.authed { return None }
+        let h = c.peer_hello.as_ref()?
+        Some((h.binding.device_list.id_key, h.binding.device_key))
+    }
+
+    fn conn_features(&self, conn: u64) -> Vec[u64] {
+        match self.net.conns.get(&conn) { Some(c) => match &c.peer_hello { Some(h) => h.features.clone(), None => Vec.new() }, None => Vec.new() }
+    }
+
+    /// 接続中で、指定の機能を持つ連絡先への接続
+    fn helpers(&self, feature: u64, except: &Key) -> Vec[u64] {
+        let mut v = Vec.new()
+        for e in self.direct.entries().iter() {
+            let conn = *e.1
+            match self.conn_peer(conn) {
+                Some((id, _)) => if id != *except && (feature == 0 || self.conn_features(conn).contains(&feature)) { v.push(conn) },
+                None => {}
+            }
+        }
+        v
+    }
+
+    /// ② 穴あけ：双方と接続中の共通の連絡先に、相手のアドレスを交換してもらう（7.2）
+    pub fn request_punch(&mut self, c: &Contact) {
+        let mut addrs = Vec.new()
+        for a in self.my_addrs().iter() { addrs.push(Cbor.Text(a.clone())) }
+        for conn in self.helpers(0, &c.id_key).iter() {
+            let mut m = MapB.new()
+            m.b(0, c.device_ref().as_slice())
+            m.put(1, Cbor.Array(addrs.clone()))
+            let _ = self.net.send_frame(*conn, msg.F_PUNCH, m.build())
+        }
+    }
+
+    /// ③ 中継の依頼（7.3 の 1）。共通の連絡先かどうかは中継候補の側が確かめる
+    pub fn request_relay(&mut self, c: &Contact) {
+        let mut cands = self.helpers(msg.FEAT_RELAY, &c.id_key)
+        if cands.is_empty() { cands = self.helpers(msg.FEAT_RELAY_ANYONE, &c.id_key) }
+        for conn in cands.iter() {
+            let mut m = MapB.new()
+            m.b(0, c.device_ref().as_slice())
+            let _ = self.net.send_frame(*conn, msg.F_RELAY_REQUEST, m.build())
+        }
+    }
+
+    fn relay_reject(&mut self, conn: u64, rid: u64, target: &[]u8, why: u64) {
+        let mut m = MapB.new()
+        m.u(0, rid)
+        m.u(1, why)
+        m.b(2, target)
+        let _ = self.net.send_frame(conn, msg.F_RELAY_REJECT, m.build())
+    }
+
+    pub fn on_relay_frame(&mut self, conn: u64, ty: u64, body: &Cbor) {
+        let (peer_id, peer_dev) = match self.conn_peer(conn) { Some(x) => x, None => return }
+        let peer_contact = Contact.get(&self.store, &peer_id)
+        if ty == msg.F_PUNCH {
+            match body.uint(2) {
+                // 仲介者からの通知：相手のアドレスへ同時に接続を試みる（7.2 の 3）
+                Some(_) => {
+                    let target = match body.bytes(0) { Some(t) => t, None => return }
+                    let c = match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => c, None => return }
+                    if c.blocked || self.direct_denied(&c) { return }
+                    match body.array(1) {
+                        Some(a) => for x in a.iter() {
+                            match x.as_text() { Some(addr) => { let _ = self.net.connect(addr.as_str(), false) }, None => {} }
+                        },
+                        None => {}
+                    }
+                }
+                // 仲介の依頼：双方が自分の連絡先で、相手と接続中であること（7.2 の 2）
+                None => {
+                    if peer_contact.is_none() { return }
+                    let target = match body.bytes(0) { Some(t) => t, None => return }
+                    let tc = match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => c, None => return }
+                    if tc.blocked { return }
+                    let tconn = match self.direct.get(&target) { Some(c) => *c, None => return }
+                    let a_addrs = match body.array(1) { Some(a) => a.clone(), None => return }
+                    let mut to_b = MapB.new()
+                    to_b.b(0, msg.device_ref(&peer_dev).as_slice())
+                    to_b.put(1, Cbor.Array(a_addrs))
+                    to_b.u(2, 1)
+                    let _ = self.net.send_frame(tconn, msg.F_PUNCH, to_b.build())
+                    let mut b_addrs = Vec.new()
+                    for a in tc.addrs.iter() { b_addrs.push(Cbor.Text(a.clone())) }
+                    let mut to_a = MapB.new()
+                    to_a.b(0, target.as_slice())
+                    to_a.put(1, Cbor.Array(b_addrs))
+                    to_a.u(2, 1)
+                    let _ = self.net.send_frame(conn, msg.F_PUNCH, to_a.build())
+                }
+            }
+        } else if ty == msg.F_RELAY_REQUEST {
+            let target = match body.bytes(0) { Some(t) => t, None => return }
+            match body.uint(1) {
+                // 中継ピアから転送されてきた依頼（7.3 の 2 → 3）：依頼者が自分の連絡先なら承諾する
+                Some(rid) => {
+                    let from = match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => c, None => { self.relay_reject(conn, rid, target.as_slice(), REJECT_UNKNOWN); return } }
+                    if from.blocked { self.relay_reject(conn, rid, target.as_slice(), REJECT_UNKNOWN); return }
+                    let _ = self.routes.insert(target.clone(), (conn, rid))
+                    let mut m = MapB.new()
+                    m.u(0, rid)
+                    let _ = self.net.send_frame(conn, msg.F_RELAY_ACCEPT, m.build())
+                    self.say(format("[conn] {} relayed via {}", from.label(), match &peer_contact { Some(p) => p.label(), None => String.from("?") }))
+                    self.emit_connection(&from)
+                    self.flush_outbox_for(&target)
+                }
+                // 依頼者から（7.3 の 1 → 2）
+                None => {
+                    let allowed = self.relay_allowed() && (peer_contact.is_some() || self.store.setting_on("relay.anyone"))
+                    if !allowed { self.relay_reject(conn, 0, target.as_slice(), REJECT_DISABLED); return }
+                    if self.relay_month_bytes() >= self.store.setting_u64("relay.monthly_mb") * 1048576 { self.relay_reject(conn, 0, target.as_slice(), REJECT_LIMIT); return }
+                    let tc = match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => c, None => { self.relay_reject(conn, 0, target.as_slice(), REJECT_UNKNOWN); return } }
+                    if tc.blocked { self.relay_reject(conn, 0, target.as_slice(), REJECT_UNKNOWN); return }
+                    let tconn = match self.direct.get(&target) { Some(c) => *c, None => { self.relay_reject(conn, 0, target.as_slice(), REJECT_OFFLINE); return } }
+                    let rid = crypto.random_u64() >> 1
+                    let _ = self.relays.insert(rid, RelaySession { a_conn: conn, b_conn: tconn, a_id: peer_id, b_id: tc.id_key, a_dref: msg.device_ref(&peer_dev),
+                        b_dref: target.clone(), accepted: false, window_ms: self.net.now(), window_bytes: 0 })
+                    let mut m = MapB.new()
+                    m.b(0, msg.device_ref(&peer_dev).as_slice())
+                    m.u(1, rid)
+                    let _ = self.net.send_frame(tconn, msg.F_RELAY_REQUEST, m.build())
+                }
+            }
+        } else if ty == msg.F_RELAY_ACCEPT {
+            let rid = match body.uint(0) { Some(r) => r, None => return }
+            match body.bytes(1) {
+                // 中継ピアからの完了通知（7.3 の 3）
+                Some(target) => {
+                    let _ = self.routes.insert(target.clone(), (conn, rid))
+                    match Contact.by_device_ref(&self.store, target.as_slice()) {
+                        Some(c) => { self.say(format("[conn] {} relayed via {}", c.label(), match &peer_contact { Some(p) => p.label(), None => String.from("?") })); self.emit_connection(&c) },
+                        None => {}
+                    }
+                    let _ = self.dials.remove(&target)
+                    self.flush_outbox_for(&target)
+                }
+                // 相手が承諾した：依頼者に知らせる
+                None => {
+                    let (a_conn, b_dref, ok) = match self.relays.get_mut(&rid) {
+                        Some(s) => if s.b_conn == conn { s.accepted = true; (s.a_conn, s.b_dref.clone(), true) } else { (0, Vec.new(), false) },
+                        None => (0, Vec.new(), false),
+                    }
+                    if !ok { return }
+                    let mut m = MapB.new()
+                    m.u(0, rid)
+                    m.b(1, b_dref.as_slice())
+                    let _ = self.net.send_frame(a_conn, msg.F_RELAY_ACCEPT, m.build())
+                }
+            }
+        } else if ty == msg.F_RELAY_REJECT {
+            let rid = body.uint(0).unwrap_or(0)
+            let target = body.bytes(2).unwrap_or(Vec.new())
+            let mut gone = false
+            match self.routes.get(&target) {
+                Some(r) => if r.1 == rid && r.0 == conn { gone = true },
+                None => {}
+            }
+            if gone {
+                let _ = self.routes.remove(&target)
+                match Contact.by_device_ref(&self.store, target.as_slice()) { Some(c) => { self.say(format("[conn] {} offline (relay closed)", c.label())); self.emit_connection(&c) }, None => {} }
+            }
+            // 中継ピアとして：片方が拒否したらもう片方へ伝える
+            match self.relays.remove(&rid) {
+                Some(s) => {
+                    let other = if s.a_conn == conn { s.b_conn } else { s.a_conn }
+                    let tgt = if s.a_conn == conn { s.a_dref.clone() } else { s.b_dref.clone() }
+                    self.relay_reject(other, rid, tgt.as_slice(), body.uint(1).unwrap_or(REJECT_CLOSED))
+                }
+                None => {}
+            }
+        } else if ty == msg.F_RELAY_DATA {
+            let rid = match body.uint(0) { Some(r) => r, None => return }
+            let env = match body.bytes(1) { Some(e) => e, None => return }
+            // 中継ピアとして転送する
+            let fwd = match self.relays.get(&rid) {
+                Some(s) => if !s.accepted { None } else if s.a_conn == conn { Some((s.b_conn, s.a_id, s.b_id)) } else if s.b_conn == conn { Some((s.a_conn, s.b_id, s.a_id)) } else { None },
+                None => None,
+            }
+            match fwd {
+                Some((to, from_id, to_id)) => {
+                    let n = env.len() as u64
+                    if !self.relay_rate_ok(rid, n) {
+                        self.relay_reject(conn, rid, Vec.new().as_slice(), REJECT_LIMIT)
+                        return
+                    }
+                    let mut m = MapB.new()
+                    m.u(0, rid)
+                    m.b(1, env.as_slice())
+                    let _ = self.net.send_frame(to, msg.F_RELAY_DATA, m.build())
+                    self.relay_count(&from_id, n)
+                    self.relay_count(&to_id, n)
+                    return
+                }
+                None => {}
+            }
+            // 端点として受け取る：中継 ID から送信者が分かる
+            let mut sender: Option[Vec[u8]] = None
+            for e in self.routes.entries().iter() { if (e.1).0 == conn && (e.1).1 == rid { sender = Some((*e.0).clone()) } }
+            match sender {
+                Some(dref) => match Contact.by_device_ref(&self.store, dref.as_slice()) {
+                    Some(c) => { let d = c.device_key(); self.on_envelope(&d, env.as_slice(), 0) }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+    }
+
+    /// 速度の上限（既定 2 Mbps）。1 秒ごとの窓で数える
+    fn relay_rate_ok(&mut self, rid: u64, n: u64) -> bool {
+        let t = self.net.now()
+        let limit = self.store.setting_u64("relay.rate_kbps") * 1000 / 8
+        let s = match self.relays.get_mut(&rid) { Some(s) => s, None => return false }
+        if t - s.window_ms >= 1000 { s.window_ms = t; s.window_bytes = 0 }
+        s.window_bytes += n
+        s.window_bytes <= limit + 65536
+    }
+
+    fn relay_count(&mut self, id: &Key, n: u64) {
+        let _ = self.store.db.run_sql("INSERT INTO relay_stats(month, id_key, bytes) VALUES (?, ?, ?) ON CONFLICT(month, id_key) DO UPDATE SET bytes = bytes + excluded.bytes",
+            &[db.text(month().as_str()), db.blob(id), db.int(n as i64)])
+    }
+
+    pub fn relay_month_bytes(&self) -> u64 {
+        match self.store.db.one("SELECT COALESCE(SUM(bytes), 0) FROM relay_stats WHERE month = ?", &[db.text(month().as_str())]) { Ok(Some(r)) => (r[0].int() / 2) as u64, _ => 0 }
+    }
+
+    /// 今月の中継量と中継した相手（F-N-10）
+    pub fn relay_report(&self) -> Vec[String] {
+        let mut out = Vec.new()
+        match self.store.db.query("SELECT id_key, bytes FROM relay_stats WHERE month = ? ORDER BY bytes DESC", &[db.text(month().as_str())]) {
+            Ok(rows) => for r in rows.iter() {
+                let name = match crypto.key_from(r[0].blob().as_slice()) { Some(k) => match Contact.get(&self.store, &k) { Some(c) => c.label(), None => String.from("?") }, None => String.from("?") }
+                out.push(format("{}: {} bytes", name, r[1].int()))
+            },
+            Err(_) => {}
+        }
+        out
+    }
+
+    pub fn relay_conn_closed(&mut self, conn: u64) {
+        let mut gone = Vec.new()
+        for e in self.relays.entries().iter() { if e.1.a_conn == conn || e.1.b_conn == conn { gone.push(*e.0) } }
+        for rid in gone.iter() {
+            match self.relays.remove(rid) {
+                Some(s) => {
+                    let other = if s.a_conn == conn { s.b_conn } else { s.a_conn }
+                    let tgt = if s.a_conn == conn { s.a_dref.clone() } else { s.b_dref.clone() }
+                    self.relay_reject(other, *rid, tgt.as_slice(), REJECT_CLOSED)
+                }
+                None => {}
+            }
+        }
+        let mut dead = Vec.new()
+        for e in self.routes.entries().iter() { if (e.1).0 == conn { dead.push((*e.0).clone()) } }
+        for d in dead.iter() {
+            let _ = self.routes.remove(d)
+            match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => { self.say(format("[conn] {} offline (relay closed)", c.label())); self.emit_connection(&c) }, None => {} }
+        }
+    }
+
+    /// 制御フレームの振り分け
+    pub fn on_frame(&mut self, conn: u64, ty: u64, body: Cbor) {
+        if ty == msg.F_PING { let _ = self.net.send_frame(conn, msg.F_PONG, Cbor.Null); return }
+        if ty == msg.F_PONG { return }
+        if ty == msg.F_PUNCH || ty == msg.F_RELAY_REQUEST || ty == msg.F_RELAY_ACCEPT || ty == msg.F_RELAY_REJECT || ty == msg.F_RELAY_DATA {
+            self.on_relay_frame(conn, ty, &body)
+            return
+        }
+        if ty == msg.F_DEPOSIT || ty == msg.F_DEPOSIT_ACK || ty == msg.F_FETCH || ty == msg.F_FETCH_RESULT || ty == msg.F_MAILBOX_ACK {
+            self.on_mailbox_frame(conn, ty, &body)
+            return
+        }
+        if ty == msg.F_GROUP_SYNC || ty == msg.F_GROUP_SYNC_DATA { self.on_group_sync_frame(conn, ty, &body); return }
+        if ty == msg.F_BACKUP_FETCH || ty == msg.F_BACKUP_DATA { self.on_backup_frame(conn, ty, &body); return }
+        if ty == msg.F_VERSION_INFO || ty == msg.F_UPDATE_REQUEST {
+            // 版の交換は認証済みの連絡先との直接接続だけで行う（N-U-02）
+            let mut dref: Option[Vec[u8]] = None
+            for e in self.direct.entries().iter() { if *e.1 == conn { dref = Some((*e.0).clone()) } }
+            let from = match dref { Some(d) => match Contact.by_device_ref(&self.store, d.as_slice()) { Some(c) => c, None => return }, None => return }
+            if from.blocked || !self.store.setting_on("update.p2p") { return }
+            if ty == msg.F_VERSION_INFO { self.on_version_info(conn, &body, &from) } else { self.on_update_request(conn, &body, &from) }
+        }
+    }
+}

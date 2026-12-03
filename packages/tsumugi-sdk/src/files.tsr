@@ -1,0 +1,11 @@
+//! 利用者ファイル：利用者が選んだフォルダ（TSUMUGI_USER_DIR）だけを読み書きする
+fn base() -> Option[String] { std.env.var("TSUMUGI_USER_DIR") }
+fn safe(name: &str) -> bool { !name.contains("..") && !name.starts_with("/") }
+pub fn read(name: &str) -> Option[String] {
+    if !safe(name) { return None }
+    std.fs.read_to_string(format("{}/{}", base()?, name).as_str()).ok()
+}
+pub fn write(name: &str, data: &str) -> bool {
+    if !safe(name) { return false }
+    match base() { Some(b) => std.fs.write(format("{}/{}", b, name).as_str(), data).is_ok(), None => false }
+}

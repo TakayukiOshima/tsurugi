@@ -1,0 +1,111 @@
+//! 共通の型・エラー・時刻（Tsumugi 詳細設計書 2章）。全モジュールはここの定義を使い、独自に再実装しない。
+
+use p2p_core.crypto
+
+/// エラーの分類（詳細設計書 2.5）
+@derive(Debug, Clone, Copy, Eq)
+pub enum Class {
+    Net
+    Sig
+    Ai
+    Perm
+    Vcs
+    Dist
+    Rank
+    Upd
+    Time
+    Io
+}
+
+/// 関数はすべて Result[T, Error] を返す。Error は「分類・コード・再試行してよいか」を持つ
+@derive(Debug, Clone, Eq)
+pub struct Error {
+    pub class: Class
+    pub code: String
+    pub retry: bool
+}
+
+impl Error {
+    pub fn new(class: Class, code: &str) -> Error { Error { class: class, code: String.from(code), retry: false } }
+    pub fn retryable(class: Class, code: &str) -> Error { Error { class: class, code: String.from(code), retry: true } }
+    pub fn to_string(&self) -> String {
+        let c = match self.class {
+            Class.Net => "NET", Class.Sig => "SIG", Class.Ai => "AI", Class.Perm => "PERM", Class.Vcs => "VCS",
+            Class.Dist => "DIST", Class.Rank => "RANK", Class.Upd => "UPD", Class.Time => "TIME", Class.Io => "IO",
+        }
+        format("{}:{}", c, self.code)
+    }
+}
+
+impl std.fmt.Display for Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.to_string().as_str()) }
+}
+
+pub fn io(code: &str) -> Error { Error.new(Class.Io, code) }
+pub fn vcs(code: &str) -> Error { Error.new(Class.Vcs, code) }
+pub fn perm(code: &str) -> Error { Error.new(Class.Perm, code) }
+pub fn sig(code: &str) -> Error { Error.new(Class.Sig, code) }
+pub fn ai(code: &str) -> Error { Error.new(Class.Ai, code) }
+pub fn dist(code: &str) -> Error { Error.new(Class.Dist, code) }
+pub fn rank(code: &str) -> Error { Error.new(Class.Rank, code) }
+pub fn upd(code: &str) -> Error { Error.new(Class.Upd, code) }
+
+pub type Hash = [32]u8
+
+/// UTC のミリ秒
+pub fn now_ms() -> u64 { std.time.unix_ms() }
+/// floor(UNIX 秒 ÷ 3600)。1 時間ごとの区切り
+pub fn epoch_of(ms: u64) -> u64 { ms / 3600000 }
+/// floor(UNIX 秒 ÷ 86400)。順位確定の単位
+pub fn day_of(ms: u64) -> u64 { ms / 86400000 }
+pub fn now_epoch() -> u64 { epoch_of(now_ms()) }
+pub fn now_day() -> u64 { day_of(now_ms()) }
+
+pub fn hex(b: &[]u8) -> String { crypto.hex(b) }
+pub fn short(b: &[]u8) -> String { crypto.hex(&b[0..(if b.len() < 6 { b.len() } else { 6 })]) }
+
+pub fn hash_from_hex(s: &str) -> Option[Hash] {
+    let b = crypto.unhex(s)?
+    crypto.key_from(b.as_slice())
+}
+
+/// 文字列の連結の補助
+pub fn join(v: &Vec[String], sep: &str) -> String {
+    let mut s = String.new()
+    let mut i = 0usize
+    while i < v.len() {
+        if i > 0 { s.push_str(sep) }
+        s.push_str(v[i].as_str())
+        i += 1
+    }
+    s
+}
+
+pub fn u64_be(v: u64) -> [8]u8 {
+    let mut b = [0u8; 8]
+    let mut i = 0usize
+    while i < 8 { b[i] = ((v >> ((7 - i) as u64 * 8)) & 255u64) as u8; i += 1 }
+    b
+}
+
+/// ファイルを書き込み、途中で落ちても壊れないよう一時ファイルから置き換える
+pub fn write_atomic(path: &str, data: &[]u8) -> Result[(), Error] {
+    let tmp = format("{}.tmp", path)
+    if std.fs.write_bytes(tmp.as_str(), data).is_err() { return Err(io("write")) }
+    if std.fs.rename(tmp.as_str(), path).is_err() { return Err(io("rename")) }
+    Ok(())
+}
+
+/// パスの親ディレクトリ
+pub fn parent_dir(path: &str) -> String {
+    let b = path.as_bytes()
+    let mut i = b.len()
+    while i > 0 { i -= 1; if b[i] == 47u8 { return String.from(path.slice(0, i)) } }
+    String.from(".")
+}
+
+pub fn ensure_parent(path: &str) -> Result[(), Error] {
+    let p = parent_dir(path)
+    if std.fs.create_dir_all(p.as_str()).is_err() { return Err(io("mkdir")) }
+    Ok(())
+}

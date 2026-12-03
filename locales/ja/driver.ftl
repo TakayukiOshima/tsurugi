@@ -21,3 +21,7 @@ lint-unused-mut = 変数 `{ $name }` は mut にする必要がありません
 lint-unsafe-fn-no-safety = unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません
 comptime-eval-failed = { $what } の評価に失敗しました: { $detail }
 comptime-panic = { $what } の評価中にパニックしました: { $detail }
+manifest-invalid = アプリのマニフェスト属性が正しくありません: { $detail }
+manifest-risky-normal = 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください
+driver-manifest-written = マニフェストを { $path } に出力しました
+driver-no-app = このパッケージには `@app` 属性がありません

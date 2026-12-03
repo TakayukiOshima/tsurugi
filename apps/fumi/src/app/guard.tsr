@@ -1,0 +1,271 @@
+//! 監視プロセス（基本設計書 2章・13章、`fumi guard`）。常駐する2つ目のプロセスで、コアを起動して見張る。
+//!
+//! - コアの起動と再起動：std.process.Supervisor。10分間に5回を超えて異常終了したら諦めて利用者に知らせる（L-E-06）
+//! - 通知（F-W-01）：コアのイベント（message.received など）を受けて通知する。Windows はトースト、Linux は notify-send
+//! - 更新（13.2）：1日1回 GitHub Releases を確かめてコアへ渡し（update.offer）、承認されたら適用する
+//! - 自動起動（F-W-03）：Windows は MSIX の StartupTask、Linux は XDG の autostart（~/.config/autostart/fumi.desktop）
+//!
+//! タスクトレイ（F-W-02）は Windows 版の Shell_NotifyIcon で実装する（Tsurugi の Windows 対象が必要。README 参照）。
+//! 監視プロセスが呼べるのは system.* と update.* だけ（13.1）。
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.ipc
+use fumi.app.rpc.RpcClient
+use fumi.app.update
+
+pub const MAX_RESTARTS: usize = 5
+pub const WINDOW_MS: u64 = 600000
+const CHECK_INTERVAL: u64 = 86400
+
+fn arg_value(args: &[]String, name: &str) -> Option[String] {
+    let mut i = 0usize
+    while i + 1 < args.len() { if args[i].as_str() == name { return Some(args[i + 1].clone()) }; i += 1 }
+    None
+}
+
+fn now() -> u64 { std.time.unix_secs() }
+
+fn dbg(s: String) { if std.env.var("FUMI_DEBUG_GUARD").is_some() { println("[guard:debug] {}", s) } }
+
+/// 通知を出す（F-W-01）。FUMI_NOTIFY_LOG があればそのファイルにも1行ずつ書く（試験用）
+pub fn notify(title: &str, body: &str) {
+    match std.env.var("FUMI_NOTIFY_LOG") {
+        Some(p) => {
+            let mut cur = match std.fs.read_to_string(p.as_str()) { Ok(s) => s, Err(_) => String.new() }
+            cur.push_str(format("{}\t{}\n", title, body).as_str())
+            let _ = std.fs.write(p.as_str(), cur.as_str())
+            return
+        }
+        None => {}
+    }
+    // Windows はトースト（ToastNotificationManager）。Linux はデスクトップの通知
+    let _ = std.process.Command.new("notify-send").arg("--app-name=Fumi").arg(title).arg(body).spawn()
+}
+
+/// Linux の自動起動（XDG autostart）。Windows は MSIX の StartupTask 拡張で、設定画面と Windows の「スタートアップアプリ」から切り替える
+pub fn set_autostart(on: bool, exe: &str, home: &str) {
+    let dir = match std.env.var("XDG_CONFIG_HOME") { Some(d) => format("{}/autostart", d), None => match std.env.var("HOME") { Some(h) => format("{}/.config/autostart", h), None => return } }
+    let path = format("{}/fumi.desktop", dir)
+    if on {
+        let _ = std.fs.create_dir_all(dir.as_str())
+        let body = format("[Desktop Entry]\nType=Application\nName=Fumi\nExec=\"{}\" --home \"{}\" guard\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n", exe, home)
+        let _ = std.fs.write(path.as_str(), body.as_str())
+    } else if std.fs.exists(path.as_str()) {
+        let _ = std.fs.remove_file(path.as_str())
+    }
+}
+
+struct Guard {
+    home: String
+    exe: String
+    sock: String
+    sup: std.process.Supervisor
+    rpc: Option[RpcClient]
+    locked: bool
+    started_at: u64
+    last_connect_try: u64
+    checking_disabled: bool
+}
+
+impl Guard {
+    fn connect(&mut self) {
+        if self.rpc.is_some() { return }
+        let t = std.time.unix_ms()
+        if t - self.last_connect_try < 500 { return }
+        self.last_connect_try = t
+        match RpcClient.connect(self.sock.as_str(), "guard") {
+            Ok(mut c) => {
+                // 鍵の掛かったコアは hello に locked を返す。解除されるとコアは待受けを作り直すので、つなぎ直す
+                let st = c.call("system.ping", json.obj(), 5000)
+                self.locked = match &st { Ok(v) => v.bool_of("locked").unwrap_or(false), Err(_) => false }
+                self.rpc = Some(c)
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn on_event(&mut self, e: &Json) {
+        let m = e.str_of("method").unwrap_or(String.new())
+        let p = match e.get("params") { Some(p) => p.clone(), None => json.obj() }
+        if m.as_str() == "message.received" {
+            let msg = match p.get("message") { Some(x) => x.clone(), None => json.obj() }
+            if msg.bool_of("mine").unwrap_or(false) { return }
+            let who = msg.str_of("sender_name").unwrap_or(String.from("Fumi"))
+            let body = match msg.str_of("text") { Some(t) => t, None => String.from("新しいメッセージ (new message)") }
+            notify(who.as_str(), body.as_str())
+        } else if m.as_str() == "update.available" {
+            let v = p.str_of("version").unwrap_or(String.new())
+            let crit = p.bool_of("critical").unwrap_or(false)
+            notify("Fumi", format("新しい版 {} があります{}", v, if crit { "（重要：セキュリティ修正）" } else { "" }).as_str())
+        } else if m.as_str() == "contact.keyChanged" {
+            notify("Fumi", format("{} の鍵が変わりました。安全番号を確認してください", p.str_of("name").unwrap_or(String.new())).as_str())
+        } else if m.as_str() == "update.approved" {
+            self.try_apply()
+        }
+    }
+
+    fn call(&mut self, m: &str, p: Json) -> Option[Json] {
+        let r = match &mut self.rpc { Some(c) => c.call(m, p, 30000), None => return None }
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => { if e.as_str().starts_with("no response") { self.drop_rpc() }; None }
+        }
+    }
+
+    fn drop_rpc(&mut self) {
+        match &mut self.rpc { Some(c) => c.conn.close(), None => {} }
+        self.rpc = None
+    }
+
+    /// 手順 1・2：GitHub Releases を確かめ、新しいリリース情報とパッケージをコアへ渡す
+    fn check_github(&mut self) {
+        if self.locked || self.checking_disabled { return }
+        let st = match self.call("update.status", json.obj()) { Some(s) => s, None => { dbg(String.from("update.status failed")); return } }
+        dbg(format("status {}", st.encode()))
+        if !st.bool_of("github").unwrap_or(false) { return }
+        let last = st.int_of("last_check").unwrap_or(0) as u64
+        if now() - last < CHECK_INTERVAL || now() - self.started_at < 60 && std.env.var("FUMI_UPDATE_CHECK_NOW").is_none() { return }
+        let url = st.str_of("source_url").unwrap_or(String.from(update.DEFAULT_SOURCE))
+        let _ = self.call("update.checked", json.obj())
+        let rel = match fumi.base.http.get(url.as_str(), "application/vnd.github+json", 1048576, 20000) { Ok(b) => b, Err(e) => { println("[guard] update check failed: {}", e); return } }
+        dbg(format("release json {} bytes", rel.len()))
+        let (murl, surl, _) = match update.asset_urls(rel.as_slice()) { Some(x) => x, None => { dbg(String.from("no assets")); return } }
+        let manifest = match fumi.base.http.get(murl.as_str(), "application/octet-stream", 65536, 20000) { Ok(b) => b, Err(_) => return }
+        let sig = match fumi.base.http.get(surl.as_str(), "application/octet-stream", 1024, 20000) { Ok(b) => b, Err(_) => return }
+        let r = self.call("update.offer", json.obj().with("manifest", json.b64(manifest.as_slice())).with("sig", json.b64(sig.as_slice())))
+        dbg(format("offer {}", match &r { Some(v) => v.encode(), None => String.from("failed") }))
+        if r.is_none() { return }
+        // コアが受け入れた新版のパッケージを取る（コアが BLAKE2b を検証して置く）
+        let st2 = match self.call("update.status", json.obj()) { Some(s) => s, None => return }
+        let avail = match st2.get("available") { Some(a) => a.clone(), None => return }
+        if avail.is_null() || avail.bool_of("downloaded").unwrap_or(false) { return }
+        let purl = match avail.str_of("package_url") { Some(u) => u, None => return }
+        let data = match fumi.base.http.get(purl.as_str(), "application/octet-stream", update.MAX_PACKAGE, 1800000) { Ok(b) => b, Err(e) => { println("[guard] package download failed: {}", e); return } }
+        let _ = std.fs.create_dir_all(format("{}/updates", self.home).as_str())
+        let tmp = format("{}/updates/.download", self.home)
+        if std.fs.write_bytes(tmp.as_str(), data.as_slice()).is_err() { return }
+        let _ = self.call("update.offer", json.obj().with("manifest", json.b64(manifest.as_slice())).with("sig", json.b64(sig.as_slice())).with("package_path", Json.Str(tmp.clone())))
+        if std.fs.exists(tmp.as_str()) { let _ = std.fs.remove_file(tmp.as_str()) }
+    }
+
+    /// 手順 5：承認された更新を適用する
+    fn try_apply(&mut self) {
+        let st = match self.call("update.status", json.obj()) { Some(s) => s, None => return }
+        let a = match st.get("available") { Some(a) => a.clone(), None => return }
+        if a.is_null() || !a.bool_of("approved").unwrap_or(false) || !a.bool_of("downloaded").unwrap_or(false) { return }
+        let pkg = match a.str_of("package_path") { Some(p) => p, None => return }
+        let version = a.str_of("version").unwrap_or(String.new())
+        // 監視プロセスでも検証し直す（コアと別に、手順 3 の ①②③）
+        let rel = match self.load_release() { Some(r) => r, None => { println("[guard] cannot re-verify the release"); return } }
+        if rel.version.as_str() != version.as_str() || !update.verify_package(&rel, pkg.as_str()) || !update.newer(rel.version.as_str(), fumi.app.platform.VERSION) {
+            println("[guard] update verification failed; discarded")
+            return
+        }
+        if update.platform() == "windows-x64" {
+            // Windows：PackageManager.AddPackageAsync（ForceApplicationShutdown）で MSIX を更新し、MSIX のコード署名もここで検証される
+            println("[guard] MSIX の適用は Windows 版の監視プロセスが行います")
+            return
+        }
+        // Linux：実行ファイルを置き換える。古い版は .old として残す
+        let new_path = format("{}.new", self.exe)
+        let data = match std.fs.read(pkg.as_str()) { Ok(d) => d, Err(_) => return }
+        if std.fs.write_bytes(new_path.as_str(), data.as_slice()).is_err() { println("[guard] cannot write {}", new_path); return }
+        let _ = ipc.chmod_path(new_path.as_str(), 493u32)
+        let _ = self.call("update.applied", json.obj())
+        notify("Fumi", format("版 {} に更新しています", version).as_str())
+        self.shutdown_core()
+        let old = format("{}.old", self.exe)
+        if std.fs.rename(self.exe.as_str(), old.as_str()).is_err() || std.fs.rename(new_path.as_str(), self.exe.as_str()).is_err() {
+            println("[guard] cannot replace the executable")
+            let _ = std.fs.rename(old.as_str(), self.exe.as_str())
+            let _ = self.sup.start()
+            return
+        }
+        // 新しい版の監視プロセスを起こし、自分は終わる（新しい監視プロセスが新しいコアを起動する）
+        let _ = std.process.Command.new(self.exe.as_str()).arg("--home").arg(self.home.as_str()).arg("guard").spawn()
+        println("[guard] updated to {}; restarting", version)
+        std.process.exit(0)
+    }
+
+    fn load_release(&mut self) -> Option[update.Release] {
+        // リリース情報は DB にあるが、監視プロセスは DB を開かない。コアから渡された内容を検証する
+        let st = self.call("update.manifest", json.obj())?
+        let m = st.bytes_of("manifest")?
+        let s = st.bytes_of("sig")?
+        update.verify_release(m.as_slice(), s.as_slice(), st.str_of("extra_keys").unwrap_or(String.new()).as_str()).ok()
+    }
+
+    /// コアを正常に止める（system.shutdown のあと終了を待ち、だめなら止める）
+    fn shutdown_core(&mut self) {
+        let _ = self.call("system.shutdown", json.obj())
+        self.drop_rpc()
+        let mut i = 0
+        while i < 100 {
+            match self.sup.poll() { std.process.SupervisorEvent.Running => {}, _ => return }
+            let _ = ipc.wait_any(&[], 100)
+            i += 1
+        }
+        self.sup.stop()
+    }
+}
+
+pub fn run(home: &str, args: &[]String) -> Result[(), String] {
+    std.fs.create_dir_all(home).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+    let exe = match ipc.exe_path(0) { Some(p) => p, None => return Err(String.from("cannot find the executable")) }
+    let mut cmd = std.process.Command.new(exe.as_str()).arg("--home").arg(home).arg("run").arg("--headless")
+    match arg_value(args, "--bind") { Some(b) => { cmd = cmd.arg("--bind").arg(b.as_str()) }, None => {} }
+    match arg_value(args, "--port") { Some(p) => { cmd = cmd.arg("--port").arg(p.as_str()) }, None => {} }
+    let mut g = Guard { home: String.from(home), exe: exe.clone(), sock: fumi.app.rpc.socket_path(home), sup: std.process.Supervisor.new(cmd, MAX_RESTARTS, WINDOW_MS),
+        rpc: None, locked: false, started_at: now(), last_connect_try: 0, checking_disabled: std.env.var("FUMI_NO_UPDATE_CHECK").is_some() }
+    g.sup.start().map_err(|e: std.error.Error| -> String { format("{}", e) })?
+    println("[guard] core started (pid {})", g.sup.pid().unwrap_or(0))
+    let mut last_check_try = 0u64
+    let mut autostart_done = false
+    loop {
+        match g.sup.poll() {
+            std.process.SupervisorEvent.Running => {}
+            std.process.SupervisorEvent.Exited => { println("[guard] core exited"); return Ok(()) }
+            std.process.SupervisorEvent.Restarted(st) => {
+                println("[guard] core stopped ({:?}); restarted", st)
+                g.drop_rpc()
+            }
+            std.process.SupervisorEvent.GaveUp(st) => {
+                notify("Fumi", "Fumi のコアが繰り返し停止したため、再起動をやめました。ログを確認してください")
+                return Err(format("core keeps failing ({:?}); gave up after {} restarts in 10 minutes", st, MAX_RESTARTS))
+            }
+        }
+        let was = g.rpc.is_some()
+        g.connect()
+        // つなぎ直したときは、その間に承認された更新がないか確かめる
+        if !was && g.rpc.is_some() && !g.locked { g.try_apply() }
+        // 鍵の掛かったコアが解除されたら、つなぎ直す
+        if g.locked {
+            let unlocked = match g.call("system.ping", json.obj()) { Some(v) => !v.bool_of("locked").unwrap_or(false), None => false }
+            if unlocked { g.locked = false }
+            if g.rpc.is_none() { g.locked = false }
+        }
+        if !g.locked && g.rpc.is_some() && !autostart_done {
+            match g.call("system.config", json.obj()) {
+                Some(c) => { if std.env.var("WINDIR").is_none() && std.env.var("FUMI_NO_AUTOSTART").is_none() { set_autostart(c.str_of("autostart").unwrap_or(String.from("on")).as_str() == "on", exe.as_str(), home) }; autostart_done = true }
+                None => {}
+            }
+        }
+        // イベントを待つ
+        let ev = match &mut g.rpc {
+            Some(c) => {
+                let e = c.next_event(1000)
+                if e.is_none() && c.conn.closed { None } else { e }
+            }
+            None => { let _ = ipc.wait_any(&[], 500); None }
+        }
+        let closed = match &g.rpc { Some(c) => c.conn.closed, None => false }
+        if closed { g.drop_rpc() }
+        match ev { Some(e) => g.on_event(&e), None => {} }
+        if g.rpc.is_some() && !g.locked && now() - last_check_try >= 60 {
+            last_check_try = now()
+            g.check_github()
+            g.try_apply()
+        }
+    }
+}

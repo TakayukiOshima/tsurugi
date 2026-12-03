@@ -1,0 +1,5 @@
+// expect: error E5003
+static mut COUNT: u64 = 0
+fn main() {
+    COUNT += 1
+}

@@ -1,0 +1,773 @@
+//! 1対1のメッセージ（要件 5.1）、送信状態（詳細設計書 11章）、招待（5.1・5.2）。
+//! 送るメッセージは先に outbox へ保存し、到達確認を受けてから状態を更新する（基本設計書 14.3）。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.{Envelope, Payload}
+use fumi.session.ratchet.{Header, Ratchet}
+use fumi.session.x3dh
+use fumi.app.node.{Node, Purpose, now}
+use fumi.app.contacts.Contact
+
+// 送信状態（11章）
+pub const ST_SENDING: i64 = 0
+pub const ST_DELIVERED: i64 = 1
+pub const ST_DEPOSITED: i64 = 2
+pub const ST_WAITING: i64 = 3
+pub const ST_FAILED: i64 = 4
+pub const ST_READ: i64 = 5
+pub const ST_RECEIVED: i64 = 10
+
+pub const RECEIPT_TIMEOUT: u64 = 30
+pub const FAIL_AFTER: u64 = 604800
+
+pub fn status_name(s: i64) -> &'static str {
+    if s == ST_SENDING { "送信中 sending" } else if s == ST_DELIVERED { "到達 delivered" } else if s == ST_DEPOSITED { "預かり中 deposited" }
+    else if s == ST_WAITING { "待機中 waiting" } else if s == ST_FAILED { "送信失敗 failed" } else if s == ST_READ { "既読 read" } else { "受信 received" }
+}
+
+/// 1対1の会話 ID は相手の ID 鍵のハッシュ（詳細設計書 12.1）
+pub fn conv_of(peer: &Key) -> Vec[u8] { crypto.blake2b(16, peer, b"fumi-conv-v1") }
+
+/// 関連データ：送信者と受信者の ID 鍵、Envelope の Kind と To（4.4）
+pub fn direct_ad(sender: &Key, recipient: &Key, to: &[]u8) -> Vec[u8] {
+    let mut v = Vec.from_slice(sender)
+    v.extend_from_slice(recipient)
+    v.extend_from_slice(Envelope.ad_part(msg.KIND_DIRECT, to).as_slice())
+    v
+}
+
+fn short_id(id: &[]u8) -> String { fumi.base.enc.hex(&id[0..4]) }
+
+impl Node {
+    // ------------------------------------------------------------ セッション
+
+    fn load_session(&self, dref: &[]u8) -> Option[(Ratchet, Option[Vec[u8]])] {
+        let r = self.store.db.one("SELECT ratchet_state, initial FROM sessions WHERE device_ref = ?", &[db.blob(dref)]).ok()??
+        Some((Ratchet.decode(r[0].blob().as_slice())?, r[1].opt_blob()))
+    }
+
+    fn load_prev_session(&self, dref: &[]u8) -> Option[Ratchet] {
+        let r = self.store.db.one("SELECT prev_state FROM sessions WHERE device_ref = ?", &[db.blob(dref)]).ok()??
+        Ratchet.decode(r[0].opt_blob()?.as_slice())
+    }
+
+    /// 現在のセッションを「1つ前」へ移す（新しいセッションに置き換える前、または前のセッションに戻す前）
+    fn rotate_prev(&self, dref: &[]u8) {
+        let _ = self.store.db.run_sql("UPDATE sessions SET prev_state = ratchet_state WHERE device_ref = ?", &[db.blob(dref)])
+    }
+
+    fn save_session(&self, dref: &[]u8, peer: &Key, device: &Key, r: &Ratchet, initial: &Option[Vec[u8]]) {
+        let _ = self.store.db.run_sql("INSERT INTO sessions(device_ref, id_key, device_key, ratchet_state, initial, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_ref) DO UPDATE SET ratchet_state = excluded.ratchet_state, initial = excluded.initial, updated_at = excluded.updated_at, id_key = excluded.id_key, device_key = excluded.device_key",
+            &[db.blob(dref), db.blob(peer), db.blob(device), db.blob(r.encode().as_slice()), db.opt_blob(initial), db.int(now() as i64)])
+    }
+
+    /// 相手の鍵一式で X3DH を行い、新しいセッションを作る（送り始める側）
+    fn new_session(&self, c: &Contact) -> Result[(Ratchet, Option[Vec[u8]], Key), String] {
+        let b = match &c.bundle { Some(b) => b.clone(), None => return Err(format("{} の鍵一式がありません (no prekey bundle)", c.label())) }
+        let (bundle, _, _) = match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) { Some(x) => x, None => return Err(String.from("bad prekey bundle")) }
+        let r = match x3dh.initiate(&self.me.device, &bundle) { Some(r) => r, None => return Err(String.from("X3DH failed")) }
+        let rat = match Ratchet.init_initiator(&r.shared, &bundle.spk.public) { Some(x) => x, None => return Err(String.from("ratchet init failed")) }
+        let mut m = MapB.new()
+        m.b(4, &r.ephemeral)
+        m.u(5, r.spk_id)
+        match r.opk_id { Some(o) => m.u(6, o), None => m.put(6, Cbor.Null) }
+        // 使い捨て事前鍵は1回限りなので、鍵一式から外す
+        match msg.PrekeyBundle.strip_opk(b.as_slice()) { Some(nb) => Contact.set_field(&self.store, &c.id_key, "bundle", db.blob(nb.as_slice())), None => {} }
+        // 共有秘密 S は常に最新の X3DH のものを使う（グループで知り合ったメンバーとは、ここで初めてできる）
+        Contact.set_field(&self.store, &c.id_key, "shared_secret", db.blob(&r.shared))
+        Ok((rat, Some(m.encode()), r.shared))
+    }
+
+    // ------------------------------------------------------------ 送信
+
+    /// Payload を暗号化して outbox に入れ、送れるなら送る。msg_id を返す
+    pub fn send_payload(&mut self, c: &Contact, ty: u64, data: Cbor, seq: u64, control: bool) -> Result[Vec[u8], String] {
+        let p = Payload.new(seq, ty, data)
+        self.send_built(c, &p, control)?
+        Ok(p.id)
+    }
+
+    pub fn send_built(&mut self, c: &Contact, p: &Payload, control: bool) -> Result[(), String] {
+        let dref = c.device_ref()
+        let (mut rat, initial) = match self.load_session(dref.as_slice()) {
+            Some(x) => x,
+            None => {
+                if c.bundle.is_none() {
+                    // 相手の鍵一式が届くまで保留し、接続して受け取る（Hello に載る）
+                    let _ = self.store.db.run_sql("INSERT OR REPLACE INTO deferred(msg_id, peer, payload, control, created_at) VALUES (?, ?, ?, ?, ?)",
+                        &[db.blob(p.id.as_slice()), db.blob(&c.id_key), db.blob(p.encode().as_slice()), db.int(if control { 1 } else { 0 }), db.int(now() as i64)])
+                    self.dial(c)
+                    return Ok(())
+                }
+                let (r, i, _) = self.new_session(c)?
+                (r, i)
+            }
+        }
+        let ad = direct_ad(&self.me.id.public, &c.id_key, dref.as_slice())
+        let (h, ct) = match rat.encrypt(p.encode().as_slice(), ad.as_slice()) { Some(x) => x, None => return Err(String.from("session cannot send")) }
+        let mut m = MapB.new()
+        m.b(0, &h.dh)
+        m.u(1, h.pn)
+        m.u(2, h.n)
+        m.b(3, ct.as_slice())
+        match &initial {
+            Some(i) => {
+                let ic = Cbor.decode(i.as_slice()).unwrap_or(Cbor.Null)
+                m.b(4, ic.bytes(4).unwrap_or(Vec.new()).as_slice())
+                m.u(5, ic.uint(5).unwrap_or(0))
+                match ic.uint(6) { Some(o) => m.u(6, o), None => m.put(6, Cbor.Null) }
+            }
+            None => {}
+        }
+        let env = Envelope { kind: msg.KIND_DIRECT, to: dref.clone(), body: m.encode() }.encode()
+        self.save_session(dref.as_slice(), &c.id_key, &c.device_key(), &rat, &initial)
+        let t = now() as i64
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO outbox(msg_id, recipient, peer, envelope, state, control, next_try_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(p.id.as_slice()), db.blob(dref.as_slice()), db.blob(&c.id_key), db.blob(env.as_slice()), db.int(ST_SENDING), db.int(if control { 1 } else { 0 }),
+              db.int(t + RECEIPT_TIMEOUT as i64), db.int(t)])
+        if self.reachable(&dref) {
+            let _ = self.deliver(&dref, env.as_slice(), p.id.as_slice(), control)
+        } else {
+            self.dial(c)
+            self.debug(format("{} unreachable; control={} holders={}", c.label(), control, c.holders.len()))
+            // 到達確認などの制御メッセージは、相手がオフラインならすぐに預ける（基本設計書 9.2 の 6）
+            if control && self.try_deposit(&c.id_key, &dref, p.id.as_slice(), env.as_slice()) {
+                let _ = self.store.db.run_sql("UPDATE outbox SET state = ?, next_try_at = ? WHERE msg_id = ? AND recipient = ?",
+                    &[db.int(ST_DEPOSITED), db.int(t + 600), db.blob(p.id.as_slice()), db.blob(dref.as_slice())])
+            }
+        }
+        Ok(())
+    }
+
+    /// 鍵一式が届くのを待っていた送信を処理する
+    pub fn send_deferred(&mut self, c: &Contact) {
+        let rows = match self.store.db.query("SELECT msg_id, payload, control FROM deferred WHERE peer = ? ORDER BY created_at", &[db.blob(&c.id_key)]) { Ok(r) => r, Err(_) => return }
+        if rows.is_empty() { return }
+        let fresh = match Contact.get(&self.store, &c.id_key) { Some(x) => x, None => return }
+        if fresh.bundle.is_none() && self.load_session(fresh.device_ref().as_slice()).is_none() { return }
+        for r in rows.iter() {
+            let _ = self.store.db.run_sql("DELETE FROM deferred WHERE msg_id = ?", &[db.blob(r[0].blob().as_slice())])
+            match Payload.decode(r[1].blob().as_slice()) { Some(p) => { let _ = self.send_built(&fresh, &p, r[2].int() != 0) }, None => {} }
+        }
+    }
+
+    /// 接続（直接・中継）があれば送る
+    pub fn deliver(&mut self, dref: &Vec[u8], env: &[]u8, msg_id: &[]u8, control: bool) -> bool {
+        let mut sent = false
+        match self.direct.get(dref) {
+            Some(c) => { let conn = *c; sent = self.net.send_envelope(conn, env) }
+            None => {}
+        }
+        if !sent {
+            match self.routes.get(dref) {
+                Some(r) => {
+                    let (rc, rid) = *r
+                    let mut m = MapB.new()
+                    m.u(0, rid)
+                    m.b(1, env)
+                    sent = self.net.send_frame(rc, msg.F_RELAY_DATA, m.build())
+                }
+                None => {}
+            }
+        }
+        if sent && control {
+            let _ = self.store.db.run_sql("DELETE FROM outbox WHERE msg_id = ? AND recipient = ?", &[db.blob(msg_id), db.blob(dref.as_slice())])
+        }
+        sent
+    }
+
+    pub fn flush_outbox_for(&mut self, dref: &Vec[u8]) {
+        let rows = match self.store.db.query("SELECT msg_id, envelope, control FROM outbox WHERE recipient = ? ORDER BY created_at", &[db.blob(dref.as_slice())]) { Ok(r) => r, Err(_) => return }
+        let t = now() as i64
+        for r in rows.iter() {
+            let id = r[0].blob()
+            if self.deliver(dref, r[1].blob().as_slice(), id.as_slice(), r[2].int() != 0) && r[2].int() == 0 {
+                let _ = self.store.db.run_sql("UPDATE outbox SET next_try_at = ? WHERE msg_id = ? AND recipient = ?", &[db.int(t + RECEIPT_TIMEOUT as i64), db.blob(id.as_slice()), db.blob(dref.as_slice())])
+            }
+        }
+    }
+
+    fn retry_secs(&self) -> i64 {
+        let v = self.store.setting_u64("test.retry_secs")
+        if v > 0 { v as i64 } else { 600 }
+    }
+
+    /// 到達確認の待ち時間を過ぎたものを、再送・預かり配送・待機へ進める（基本設計書 5.3、詳細設計書 11章）
+    pub fn process_outbox(&mut self) {
+        let t = now() as i64
+        let rows = match self.store.db.query("SELECT msg_id, recipient, peer, envelope, state, control, created_at FROM outbox WHERE next_try_at <= ? LIMIT 100", &[db.int(t)]) { Ok(r) => r, Err(_) => return }
+        for r in rows.iter() {
+            let id = r[0].blob()
+            let dref = r[1].blob()
+            let peer = crypto.to_key(r[2].blob().as_slice())
+            let env = r[3].blob()
+            let state = r[4].int()
+            let control = r[5].int() != 0
+            let created = r[6].int()
+            if t - created >= FAIL_AFTER as i64 {
+                let _ = self.store.db.run_sql("DELETE FROM outbox WHERE msg_id = ? AND recipient = ?", &[db.blob(id.as_slice()), db.blob(dref.as_slice())])
+                self.set_status(id.as_slice(), ST_FAILED)
+                continue
+            }
+            let mut next = t + self.retry_secs()
+            if self.reachable(&dref) {
+                let _ = self.deliver(&dref, env.as_slice(), id.as_slice(), control)
+                next = t + RECEIPT_TIMEOUT as i64
+                // 接続があるのに届かない：別の経路を試す（8章）
+                match Contact.get(&self.store, &peer) { Some(c) => if state == ST_SENDING { self.dial(&c) }, None => {} }
+            } else {
+                let deposited = if state != ST_DEPOSITED { self.try_deposit(&peer, &dref, id.as_slice(), env.as_slice()) } else { false }
+                if !deposited && state == ST_SENDING && !control { self.set_status(id.as_slice(), ST_WAITING) }
+                if state != ST_DEPOSITED && !deposited {
+                    let _ = self.store.db.run_sql("UPDATE outbox SET state = ? WHERE msg_id = ? AND recipient = ?", &[db.int(ST_WAITING), db.blob(id.as_slice()), db.blob(dref.as_slice())])
+                }
+                // 共通の連絡先がいない場合は相手のオンラインを待って再送を続ける（9.4）
+                match Contact.get(&self.store, &peer) { Some(c) => self.dial(&c), None => {} }
+            }
+            let _ = self.store.db.run_sql("UPDATE outbox SET next_try_at = ? WHERE msg_id = ? AND recipient = ?", &[db.int(next), db.blob(id.as_slice()), db.blob(dref.as_slice())])
+        }
+    }
+
+    /// 自分の送ったメッセージの状態を更新し、画面へ知らせる
+    pub fn set_status(&mut self, msg_id: &[]u8, st: i64) {
+        let cur = match self.store.db.one("SELECT status, recipients, delivered_count, conv_id FROM messages WHERE msg_id = ? AND sender = ?", &[db.blob(msg_id), db.blob(&self.me.id.public)]) {
+            Ok(Some(r)) => r,
+            _ => return,
+        }
+        let old = cur[0].int()
+        // 状態は前へだけ進める（既読 > 到達 > 預かり中 > 待機中 > 送信中）。失敗は到達前だけ
+        let rank = |s: i64| -> i64 { if s == ST_READ { 5 } else if s == ST_DELIVERED { 4 } else if s == ST_DEPOSITED { 3 } else if s == ST_WAITING { 2 } else if s == ST_FAILED { 1 } else { 0 } }
+        if st == ST_FAILED && rank(old) >= 3 { return }
+        if st != ST_FAILED && rank(st) <= rank(old) { return }
+        let _ = self.store.db.run_sql("UPDATE messages SET status = ? WHERE msg_id = ?", &[db.int(st), db.blob(msg_id)])
+        self.say(format("[status] {} {}", short_id(msg_id), status_name(st)))
+        self.emit_status(msg_id, st)
+    }
+
+    // ------------------------------------------------------------ 利用者の操作
+
+    /// テキストを送る（F-M-01）
+    pub fn send_text(&mut self, c: &Contact, text: &str, reply_to: Option[Vec[u8]]) -> Result[Vec[u8], String] {
+        if text.chars().count() > msg.MAX_TEXT_CHARS { return Err(String.from("1001 本文が長すぎます (text too long)")) }
+        if c.blocked { return Err(String.from("相手をブロックしています (blocked)")) }
+        let conv = self.ensure_conv(&c.id_key)
+        let seq = self.next_seq(conv.as_slice())
+        let mut m = MapB.new()
+        m.t(0, text)
+        match &reply_to { Some(r) => m.b(1, r.as_slice()), None => {} }
+        let p = Payload.new(seq, msg.T_TEXT, m.build())
+        let expires = self.disappear_expiry(conv.as_slice())
+        let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, reply_to, status, sent_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(p.id.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_TEXT as i64), db.text(text),
+              db.opt_blob(&reply_to), db.int(ST_SENDING), db.int(p.sent_at as i64), match expires { Some(e) => db.int(e), None => db.Val.Null }])
+        let _ = self.store.db.run_sql("UPDATE conversations SET last_msg_at = ? WHERE conv_id = ?", &[db.int(now() as i64), db.blob(conv.as_slice())])
+        match self.send_built(c, &p, false) {
+            Ok(()) => Ok(p.id),
+            Err(e) => {
+                self.set_status(p.id.as_slice(), ST_FAILED)
+                Err(e)
+            }
+        }
+    }
+
+    pub fn ensure_conv(&self, peer: &Key) -> Vec[u8] {
+        let conv = conv_of(peer)
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO conversations(conv_id, kind, peer, last_msg_at) VALUES (?, 0, ?, ?)", &[db.blob(conv.as_slice()), db.blob(peer), db.int(now() as i64)])
+        conv
+    }
+
+    pub fn next_seq(&self, conv: &[]u8) -> u64 {
+        let s = match self.store.db.one("SELECT next_seq FROM conversations WHERE conv_id = ?", &[db.blob(conv)]) { Ok(Some(r)) => r[0].int(), _ => 1 }
+        let _ = self.store.db.run_sql("UPDATE conversations SET next_seq = next_seq + 1 WHERE conv_id = ?", &[db.blob(conv)])
+        s as u64
+    }
+
+    fn disappear_expiry(&self, conv: &[]u8) -> Option[i64] {
+        match self.store.db.one("SELECT disappear_sec FROM conversations WHERE conv_id = ?", &[db.blob(conv)]) {
+            Ok(Some(r)) => match r[0].opt_int() { Some(s) => Some(now() as i64 + s), None => None },
+            _ => None,
+        }
+    }
+
+    /// 編集（F-M-05）
+    pub fn edit_message(&mut self, c: &Contact, target: &[]u8, text: &str) -> Result[(), String] {
+        let _ = self.store.db.run_sql("UPDATE messages SET body = ?, edited = 1 WHERE msg_id = ? AND sender = ?", &[db.text(text), db.blob(target), db.blob(&self.me.id.public)])
+        let mut m = MapB.new()
+        m.b(0, target)
+        m.t(1, text)
+        let _ = self.send_payload(c, msg.T_EDIT, m.build(), 0, false)?
+        Ok(())
+    }
+
+    /// 取り消し（F-M-05）。相手の端末への削除依頼であり、完全な削除は保証しない
+    pub fn delete_message(&mut self, c: &Contact, target: &[]u8) -> Result[(), String] {
+        let _ = self.store.db.run_sql("UPDATE messages SET body = NULL, deleted = 1 WHERE msg_id = ? AND sender = ?", &[db.blob(target), db.blob(&self.me.id.public)])
+        let mut m = MapB.new()
+        m.b(0, target)
+        let _ = self.send_payload(c, msg.T_DELETE, m.build(), 0, false)?
+        self.say(String.from("[info] 取り消しは相手の端末への削除依頼です。完全な削除は保証されません (deletion is a request to the peer)"))
+        Ok(())
+    }
+
+    /// 既読（F-M-03）。設定で無効なら送らない
+    pub fn mark_read(&mut self, c: &Contact) {
+        let conv = conv_of(&c.id_key)
+        let rows = match self.store.db.query("SELECT msg_id FROM messages WHERE conv_id = ? AND sender = ? AND status = ?", &[db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(ST_RECEIVED)]) { Ok(r) => r, Err(_) => return }
+        let _ = self.store.db.run_sql("UPDATE messages SET status = ? WHERE conv_id = ? AND sender = ? AND status = ?", &[db.int(ST_READ), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(ST_RECEIVED)])
+        let _ = self.store.db.run_sql("UPDATE conversations SET unread = 0 WHERE conv_id = ?", &[db.blob(conv.as_slice())])
+        if rows.is_empty() || !self.store.setting_on("receipts.read") { return }
+        let mut ids = Vec.new()
+        for r in rows.iter() { ids.push(Cbor.Bytes(r[0].blob())) }
+        self.send_receipt(c, ids, 1)
+    }
+
+    pub fn send_receipt(&mut self, c: &Contact, ids: Vec[Cbor], kind: u64) {
+        let mut m = MapB.new()
+        m.put(0, Cbor.Array(ids))
+        m.u(1, kind)
+        match self.send_payload(c, msg.T_RECEIPT, m.build(), 0, true) {
+            Ok(_) => {}
+            Err(e) => self.debug(format("receipt to {} failed: {}", c.label(), e)),
+        }
+    }
+
+    pub fn send_typing(&mut self, c: &Contact, on: bool) {
+        if !self.store.setting_on("typing") { return }
+        let dref = c.device_ref()
+        if !self.reachable(&dref) { return }
+        let mut m = MapB.new()
+        m.flag(0, on)
+        let _ = self.send_payload(c, msg.T_TYPING, m.build(), 0, true)
+    }
+
+    /// 消えるメッセージの設定（F-M-06、5分〜4週間）
+    pub fn set_disappear(&mut self, c: &Contact, secs: Option[u64]) -> Result[(), String] {
+        match secs { Some(s) => if s < 300 || s > 2419200 { return Err(String.from("5分〜4週間で指定してください (300..2419200 s)")) }, None => {} }
+        let conv = self.ensure_conv(&c.id_key)
+        let _ = self.store.db.run_sql("UPDATE conversations SET disappear_sec = ? WHERE conv_id = ?", &[match secs { Some(s) => db.int(s as i64), None => db.Val.Null }, db.blob(conv.as_slice())])
+        let mut m = MapB.new()
+        match secs { Some(s) => m.u(0, s), None => m.put(0, Cbor.Null) }
+        let _ = self.send_payload(c, msg.T_DISAPPEAR, m.build(), 0, false)?
+        Ok(())
+    }
+
+    pub fn expire_disappearing(&mut self) {
+        // 期限切れの削除を画面へ知らせる（13.3 message.updated）
+        if !self.rpc.clients.is_empty() {
+            match self.store.db.query("SELECT msg_id, conv_id FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?", &[db.int(now() as i64)]) {
+                Ok(rows) => for r in rows.iter() {
+                    self.emit("message.updated", fumi.base.json.obj().with("conv", fumi.base.json.b64(r[1].blob().as_slice())).with("msg_id", fumi.base.json.b64(r[0].blob().as_slice())).with("expired", fumi.base.json.Json.Bool(true)))
+                },
+                Err(_) => {}
+            }
+        }
+        let _ = self.store.db.run_sql("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?", &[db.int(now() as i64)])
+    }
+
+    // ------------------------------------------------------------ 受信
+
+    /// Envelope を受け取る。from_dev は送信者のデバイス鍵（接続・中継・郵便受けから分かる）
+    pub fn on_envelope(&mut self, from_dev: &Key, data: &[]u8, conn: u64) {
+        let hash = crypto.blake2b(32, data, b"")
+        // 同じメッセージを2回受け取った場合は1件として扱い、到達確認だけを返す（要件 9.3）
+        match self.store.db.one("SELECT msg_id, sender FROM seen WHERE hash = ?", &[db.blob(hash.as_slice())]) {
+            Ok(Some(r)) => {
+                match (r[0].opt_blob(), crypto.key_from(r[1].blob().as_slice())) {
+                    (Some(id), Some(sender)) => match Contact.get(&self.store, &sender) {
+                        Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(id)]), 0),
+                        None => {}
+                    },
+                    _ => {}
+                }
+                return
+            }
+            _ => {}
+        }
+        let env = match Envelope.decode(data) { Some(e) => e, None => return }
+        if env.kind == msg.KIND_DIRECT {
+            if env.to != self.me.device_ref() { return }
+            self.on_direct(from_dev, &env, hash.as_slice(), conn)
+        } else if env.kind == msg.KIND_GROUP {
+            self.on_group_envelope(&env, hash.as_slice())
+        }
+    }
+
+    fn on_direct(&mut self, from_dev: &Key, env: &Envelope, hash: &[]u8, conn: u64) {
+        let body = match Cbor.decode(env.body.as_slice()) { Ok(b) => b, Err(_) => return }
+        let h = match (body.key32(0), body.uint(1), body.uint(2)) { (Some(d), Some(pn), Some(n)) => Header { dh: d, pn: pn, n: n }, _ => return }
+        let ct = match body.bytes(3) { Some(c) => c, None => return }
+        // 送信者：連絡先か、招待の合言葉を提示した接続の相手
+        let contact = Contact.by_device(&self.store, from_dev)
+        let peer_id = match &contact {
+            Some(c) => c.id_key,
+            None => match self.purposes.get(&conn) {
+                Some(Purpose.InviteIn { passphrase }) => {
+                    let _ = passphrase
+                    match self.net.conns.get(&conn) { Some(cn) => match &cn.peer_hello { Some(hh) => hh.binding.device_list.id_key, None => return }, None => return }
+                }
+                _ => return,
+            },
+        }
+        match &contact { Some(c) => if c.blocked { return }, None => {} }
+        let dref = msg.device_ref(from_dev)
+        let ad = direct_ad(&peer_id, &self.me.id.public, env.to.as_slice())
+        let mut plain: Option[Vec[u8]] = None
+        let mut new_secret: Option[Key] = None
+        let mut used_opk: Option[u64] = None
+        let mut state: Option[(Ratchet, Option[Vec[u8]])] = None
+        let mut swap_prev = false
+        let mut replaced_current = false
+        match self.load_session(dref.as_slice()) {
+            Some((mut r, init)) => {
+                match r.decrypt(&h, ct.as_slice(), ad.as_slice()) {
+                    Some(p) => { plain = Some(p); state = Some((r, None)); let _ = init }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        // 双方が同時に X3DH を始めた場合に備え、1つ前のセッションでも試す。相手が使っている方を現在のセッションにする
+        if plain.is_none() {
+            match self.load_prev_session(dref.as_slice()) {
+                Some(mut r) => match r.decrypt(&h, ct.as_slice(), ad.as_slice()) {
+                    Some(p) => { plain = Some(p); state = Some((r, None)); swap_prev = true }
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        // X3DH の初回メッセージ（相手が送り始めた）
+        if plain.is_none() {
+            match (body.key32(4), body.uint(5)) {
+                (Some(ek), Some(spk_id)) => {
+                    let opk_id = body.uint(6)
+                    let spk = match self.me.spk_secret(&self.store, spk_id) { Some(s) => s, None => return }
+                    let opk = match opk_id {
+                        Some(o) => match self.store.db.one("SELECT secret FROM one_time_prekeys WHERE id = ?", &[db.int(o as i64)]) {
+                            Ok(Some(r)) => Some(crypto.DhKey.from_secret(crypto.to_key(r[0].blob().as_slice()))),
+                            _ => return,
+                        },
+                        None => None,
+                    }
+                    let shared = match x3dh.respond(&self.me.device, from_dev, &ek, &spk, opk.as_ref()) { Some(s) => s, None => return }
+                    let mut r = Ratchet.init_responder(&shared, spk)
+                    match r.decrypt(&h, ct.as_slice(), ad.as_slice()) {
+                        Some(p) => {
+                            plain = Some(p)
+                            state = Some((r, None))
+                            new_secret = Some(shared)
+                            used_opk = opk_id
+                            replaced_current = true
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let p = match plain { Some(p) => p, None => return }
+        let payload = match Payload.decode(p.as_slice()) { Some(x) => x, None => return }
+        let pid = payload.id.clone()
+        // 招待の受け入れ（相手がまだ連絡先でない）：先に連絡先を登録してからセッションを保存する（外部キー）
+        if contact.is_none() {
+            if payload.ty != msg.T_HANDSHAKE || !self.handshake_register(&peer_id, from_dev, &payload, conn, new_secret) { return }
+            let _ = self.store.db.begin()
+            match &state { Some((r, i)) => self.save_session(dref.as_slice(), &peer_id, from_dev, r, i), None => {} }
+            match used_opk { Some(o) => { let _ = self.me.take_opk(&self.store, o) }, None => {} }
+            let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(pid.as_slice()), db.blob(&peer_id), db.int(now() as i64)])
+            let _ = self.store.db.commit()
+            self.handshake_finish(&peer_id, pid.as_slice(), conn)
+            return
+        }
+        // セッション状態の更新と受信の記録をまとめて確定する（基本設計書 14.3）
+        let _ = self.store.db.begin()
+        if swap_prev || replaced_current { self.rotate_prev(dref.as_slice()) }
+        match &state { Some((r, i)) => self.save_session(dref.as_slice(), &peer_id, from_dev, r, i), None => {} }
+        match used_opk { Some(o) => { let _ = self.me.take_opk(&self.store, o) }, None => {} }
+        // 共有秘密 S は常に最新の X3DH のものを使う（待ち合わせキー・郵便受け ID の導出元）
+        match &new_secret { Some(s) => Contact.set_field(&self.store, &peer_id, "shared_secret", db.blob(s)), None => {} }
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(pid.as_slice()), db.blob(&peer_id), db.int(now() as i64)])
+        let _ = self.store.db.commit()
+        self.dispatch(&peer_id, from_dev, payload, conn, new_secret)
+    }
+
+    fn dispatch(&mut self, peer_id: &Key, from_dev: &Key, p: Payload, conn: u64, new_secret: Option[Key]) {
+        if p.ty == msg.T_HANDSHAKE {
+            // 既に連絡先なら到達確認だけ返す（再送）
+            match Contact.get(&self.store, peer_id) { Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0), None => {} }
+            let _ = new_secret
+            return
+        }
+        let c = match Contact.get(&self.store, peer_id) { Some(c) => c, None => return }
+        let t = p.ty
+        if t == msg.T_TEXT { self.on_text(&c, &p) }
+        else if t == msg.T_EDIT {
+            match (p.data.bytes(0), p.data.text(1)) {
+                (Some(target), Some(text)) => {
+                    let n = self.store.db.run_sql("UPDATE messages SET body = ?, edited = 1 WHERE msg_id = ? AND sender = ?", &[db.text(text.as_str()), db.blob(target.as_slice()), db.blob(&c.id_key)]).unwrap_or(0)
+                    if n > 0 { self.say(format("[edit] {} {}: {}", c.label(), short_id(target.as_slice()), text)); self.emit_message("message.updated", target.as_slice()) }
+                }
+                _ => {}
+            }
+            self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        } else if t == msg.T_DELETE {
+            match p.data.bytes(0) {
+                Some(target) => {
+                    let n = self.store.db.run_sql("UPDATE messages SET body = NULL, deleted = 1 WHERE msg_id = ? AND sender = ?", &[db.blob(target.as_slice()), db.blob(&c.id_key)]).unwrap_or(0)
+                    if n > 0 { self.say(format("[delete] {} {}", c.label(), short_id(target.as_slice()))); self.emit_message("message.updated", target.as_slice()) }
+                }
+                None => {}
+            }
+            self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        } else if t == msg.T_RECEIPT {
+            let kind = p.data.uint(1).unwrap_or(0)
+            match p.data.array(0) {
+                Some(ids) => for id in ids.iter() {
+                    match id.as_bytes() {
+                        Some(b) => self.on_receipt(&c, b.as_slice(), kind),
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+        } else if t == msg.T_TYPING {
+            if self.store.setting_on("typing") {
+                let on = p.data.boolean(0).unwrap_or(false)
+                self.say(format("[typing] {} {}", c.label(), if on { "入力中 typing" } else { "停止 stopped" }))
+                self.emit("typing", fumi.base.json.obj().with("conv", fumi.base.json.b64(conv_of(&c.id_key).as_slice())).with("id_key", fumi.base.json.b64(&c.id_key)).with("on", fumi.base.json.Json.Bool(on)))
+            }
+        } else if t == msg.T_DISAPPEAR {
+            let conv = self.ensure_conv(&c.id_key)
+            let secs = p.data.uint(0)
+            let _ = self.store.db.run_sql("UPDATE conversations SET disappear_sec = ? WHERE conv_id = ?", &[match secs { Some(s) => db.int(s as i64), None => db.Val.Null }, db.blob(conv.as_slice())])
+            self.say(format("[disappear] {} {}", c.label(), match secs { Some(s) => format("{} s", s), None => String.from("off") }))
+            self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        } else if t == msg.T_PREKEY_REFRESH {
+            match p.data.bytes(0) {
+                Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) {
+                    Some((bundle, _, _)) => if bundle.device_list.id_key == c.id_key { match msg.PrekeyBundle.strip_opk(b.as_slice()) { Some(nb) => Contact.set_field(&self.store, &c.id_key, "bundle", db.blob(nb.as_slice())), None => {} } },
+                    None => {}
+                },
+                None => {}
+            }
+        } else if t == msg.T_MAILBOX_HOLDERS { self.on_holders_msg(&c, &p) }
+        else if t == msg.T_RESEND_REQUEST { self.on_resend_request(&c, &p) }
+        else if t == msg.T_BACKUP_DEPOSIT { self.on_backup_deposit(&c, &p) }
+        else if t == msg.T_ID_CHANGE { self.on_id_change_msg(&c, &p) }
+        else if t == msg.T_FILE_OFFER { self.on_file_offer(&c, &p) }
+        else if t == msg.T_GROUP_OP { self.on_group_op_msg(&c, &p) }
+        else if t == msg.T_SENDER_KEY { self.on_sender_key_msg(&c, &p) }
+        else if t == msg.T_DEVICE_LIST {
+            match msg.DeviceList.from_cbor(&p.data) {
+                Some(dl) => if dl.id_key == c.id_key && dl.version > c.device_list.version { self.on_device_list_changed(&c, &dl) },
+                None => {}
+            }
+        } else {
+            // 未知の type は保存せずに到達確認だけを返す（3.3）
+            self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        }
+        let _ = from_dev
+        let _ = conn
+    }
+
+    fn on_text(&mut self, c: &Contact, p: &Payload) {
+        let text = match p.data.text(0) { Some(t) => t, None => return }
+        if text.chars().count() > msg.MAX_TEXT_CHARS { return }
+        let reply = p.data.bytes(1)
+        let conv = self.ensure_conv(&c.id_key)
+        let expires = self.disappear_expiry(conv.as_slice())
+        let n = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, reply_to, status, sent_at, received_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(p.id.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_TEXT as i64), db.text(text.as_str()),
+              db.opt_blob(&reply), db.int(ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64), match expires { Some(e) => db.int(e), None => db.Val.Null }]).unwrap_or(0)
+        // 受信を保存したら到達確認を返す（5.3）
+        self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        if n == 0 { return }
+        let _ = self.store.db.run_sql("UPDATE conversations SET last_msg_at = ?, unread = unread + 1 WHERE conv_id = ?", &[db.int(now() as i64), db.blob(conv.as_slice())])
+        self.check_gap(c, conv.as_slice(), p.seq)
+        let rpl = match &reply { Some(r) => format(" (re {})", short_id(r.as_slice())), None => String.new() }
+        self.say(format("[msg] {}: {}{} #{}", c.label(), text, rpl, short_id(p.id.as_slice())))
+        self.emit_message("message.received", p.id.as_slice())
+    }
+
+    /// 通番の欠落を検出したら再送を要求する（F-M-07）
+    fn check_gap(&mut self, c: &Contact, conv: &[]u8, seq: u64) {
+        if seq <= 1 { return }
+        let have = match self.store.db.one("SELECT count(*) FROM messages WHERE conv_id = ? AND sender = ? AND seq < ?", &[db.blob(conv), db.blob(&c.id_key), db.int(seq as i64)]) {
+            Ok(Some(r)) => r[0].int() as u64,
+            _ => return,
+        }
+        if have + 1 < seq {
+            let mut m = MapB.new()
+            m.u(0, have + 1)
+            m.u(1, seq - 1)
+            let _ = self.send_payload(c, msg.T_RESEND_REQUEST, m.build(), 0, true)
+        }
+    }
+
+    fn on_receipt(&mut self, c: &Contact, id: &[]u8, kind: u64) {
+        if kind == 2 { self.on_file_done_receipt(c, id); return }
+        let dref = c.device_ref()
+        let n = self.store.db.run_sql("DELETE FROM outbox WHERE msg_id = ? AND recipient = ?", &[db.blob(id), db.blob(dref.as_slice())]).unwrap_or(0)
+        if kind == 1 {
+            if self.store.setting_on("receipts.read") { self.set_status(id, ST_READ) }
+            return
+        }
+        // グループのメッセージはメンバーごとに数える（11章）
+        let r = self.store.db.one("SELECT recipients FROM messages WHERE msg_id = ? AND sender = ?", &[db.blob(id), db.blob(&self.me.id.public)])
+        match r {
+            Ok(Some(row)) => {
+                if row[0].int() > 1 {
+                    if n > 0 {
+                        let _ = self.store.db.run_sql("UPDATE messages SET delivered_count = delivered_count + 1 WHERE msg_id = ?", &[db.blob(id)])
+                        let cnt = match self.store.db.one("SELECT delivered_count, recipients FROM messages WHERE msg_id = ?", &[db.blob(id)]) { Ok(Some(x)) => (x[0].int(), x[1].int()), _ => (0, 0) }
+                        self.say(format("[status] {} 到達 delivered {}/{}", short_id(id), cnt.0, cnt.1))
+                        if cnt.0 >= cnt.1 { let _ = self.store.db.run_sql("UPDATE messages SET status = ? WHERE msg_id = ?", &[db.int(ST_DELIVERED), db.blob(id)]) }
+                    }
+                } else {
+                    self.set_status(id, ST_DELIVERED)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ 招待（5.1・5.2）
+
+    /// 招待コードを作る（F-C-01）。有効期限は既定 24 時間
+    pub fn create_invite(&mut self, expires_secs: u64) -> Result[String, String] {
+        let pass = crypto.random_bytes(16)
+        let bundle = self.me.bundle(&self.store)?
+        let exp = now() + expires_secs
+        let inv = msg.Invite { bundle: bundle, addrs: self.my_addrs(), expires_at: exp, passphrase: pass.clone(), display_name: self.me.name.clone() }
+        let _ = self.store.db.run_sql("INSERT INTO invites(passphrase, expires_at, created_at) VALUES (?, ?, ?)", &[db.blob(pass.as_slice()), db.int(exp as i64), db.int(now() as i64)])
+        Ok(inv.to_code())
+    }
+
+    pub fn invite_valid(&self, pass: &[]u8) -> bool {
+        match self.store.db.one("SELECT expires_at, used_at FROM invites WHERE passphrase = ?", &[db.blob(pass)]) {
+            Ok(Some(r)) => r[1].is_null() && r[0].int() > now() as i64,
+            _ => false,
+        }
+    }
+
+    /// 招待コードを受け入れる（F-C-01、5.2）
+    pub fn accept_invite(&mut self, code: &str) -> Result[Contact, String] {
+        let inv = match msg.Invite.from_code(code) { Some(i) => i, None => return Err(String.from("1002 招待コードの形式が正しくありません (bad invite code)")) }
+        if inv.expires_at <= now() { return Err(String.from("1003 招待コードの期限が切れています (invite expired)")) }
+        let peer = inv.bundle.device_list.id_key
+        if peer == self.me.id.public { return Err(String.from("自分の招待コードです (this is your own invite)")) }
+        match Contact.get(&self.store, &peer) {
+            Some(c) => if c.kind == fumi.app.contacts.KIND_CONTACT && self.load_session(c.device_ref().as_slice()).is_some() {
+                return Err(format("{} はすでに連絡先です (already a contact)", c.label()))
+            },
+            None => {}
+        }
+        let r = match x3dh.initiate(&self.me.device, &inv.bundle) { Some(r) => r, None => return Err(String.from("X3DH failed")) }
+        let rat = match Ratchet.init_initiator(&r.shared, &inv.bundle.spk.public) { Some(x) => x, None => return Err(String.from("ratchet init failed")) }
+        let mut ib = inv.bundle.clone()
+        ib.opk = None
+        let stored = ib.encode_with_addrs(inv.addrs.as_slice(), inv.display_name.as_str())
+        Contact.insert(&self.store, &peer, inv.display_name.as_str(), &inv.bundle.device_list, &r.shared, fumi.app.contacts.KIND_CONTACT, Some(stored), inv.addrs.as_slice()).map_err(db_err)?
+        let mut m = MapB.new()
+        m.b(4, &r.ephemeral)
+        m.u(5, r.spk_id)
+        match r.opk_id { Some(o) => m.u(6, o), None => m.put(6, Cbor.Null) }
+        let dref = msg.device_ref(&inv.bundle.device_key)
+        self.save_session(dref.as_slice(), &peer, &inv.bundle.device_key, &rat, &Some(m.encode()))
+        let c = match Contact.get(&self.store, &peer) { Some(c) => c, None => return Err(String.from("contact insert failed")) }
+        // 受け入れ側は初回メッセージで自分の ID 鍵・デバイス一覧・事前鍵を送る（5.2 の 3）
+        let mine = self.me.bundle(&self.store)?
+        let mut hs = MapB.new()
+        hs.put(0, self.me.device_list.to_cbor())
+        hs.b(1, mine.encode_with_addrs(self.my_addrs().as_slice(), self.me.name.as_str()).as_slice())
+        hs.t(2, self.me.name.as_str())
+        let _ = self.send_payload(&c, msg.T_HANDSHAKE, hs.build(), 0, false)?
+        let _ = self.store.db.run_sql("INSERT OR REPLACE INTO pending_invites(code, expires_at, next_try_at) VALUES (?, ?, ?)", &[db.text(code), db.int(inv.expires_at as i64), db.int(now() as i64 + 600)])
+        self.connect_invite(&inv, code)
+        self.mark_backup_dirty()
+        Ok(c)
+    }
+
+    fn connect_invite(&mut self, inv: &msg.Invite, code: &str) {
+        for a in inv.addrs.iter() {
+            match self.net.connect(a.as_str(), false) {
+                Some(conn) => { let _ = self.purposes.insert(conn, Purpose.InviteOut { inviter: inv.bundle.device_list.id_key, code: String.from(code) }) }
+                None => {}
+            }
+        }
+    }
+
+    /// 招待者に接続できない場合は 10 分ごとに再試行する（期限まで）
+    pub fn retry_pending_invites(&mut self) {
+        let t = now() as i64
+        let _ = self.store.db.run_sql("DELETE FROM pending_invites WHERE expires_at <= ?", &[db.int(t)])
+        let rows = match self.store.db.query("SELECT code FROM pending_invites WHERE next_try_at <= ?", &[db.int(t)]) { Ok(r) => r, Err(_) => return }
+        for r in rows.iter() {
+            let code = r[0].text()
+            match msg.Invite.from_code(code.as_str()) {
+                Some(inv) => {
+                    let dref = msg.device_ref(&inv.bundle.device_key)
+                    if self.reachable(&dref) {
+                        let _ = self.store.db.run_sql("DELETE FROM pending_invites WHERE code = ?", &[db.text(code.as_str())])
+                    } else {
+                        self.connect_invite(&inv, code.as_str())
+                        let _ = self.store.db.run_sql("UPDATE pending_invites SET next_try_at = ? WHERE code = ?", &[db.int(t + self.retry_secs()), db.text(code.as_str())])
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// 招待者の側：受け入れ側の初回メッセージで連絡先に登録する（5.2 の 4）。登録できたら true
+    fn handshake_register(&mut self, peer_id: &Key, from_dev: &Key, p: &Payload, conn: u64, secret: Option[Key]) -> bool {
+        let pass = match self.purposes.get(&conn) { Some(Purpose.InviteIn { passphrase }) => passphrase.clone(), _ => return false }
+        let secret = match secret { Some(s) => s, None => return false }
+        if !self.invite_valid(pass.as_slice()) { return false }
+        // 1日に受け付ける招待の上限（要件 7.3、既定 20 件）
+        let day = now() as i64 - 86400
+        let used = match self.store.db.one("SELECT count(*) FROM invites WHERE used_at > ?", &[db.int(day)]) { Ok(Some(r)) => r[0].int(), _ => 0 }
+        if used as u64 >= self.store.setting_u64("invites.daily_limit") { self.say(String.from("[warn] 本日の招待の受け付け上限に達しました (daily invite limit)")); return false }
+        let dl = match p.data.get(0) { Some(x) => match msg.DeviceList.from_cbor(x) { Some(d) => d, None => return false }, None => return false }
+        if dl.id_key != *peer_id || !dl.contains(from_dev) { return false }
+        let bundle = p.data.bytes(1)
+        let (addrs, name) = match &bundle {
+            Some(b) => match msg.PrekeyBundle.decode_with_addrs(b.as_slice()) { Some((bb, a, n)) => if bb.device_list.id_key == *peer_id { (a, n) } else { return false }, None => return false },
+            None => (Vec.new(), p.data.text(2).unwrap_or(String.new())),
+        }
+        let _ = self.store.db.run_sql("UPDATE invites SET used_at = ? WHERE passphrase = ?", &[db.int(now() as i64), db.blob(pass.as_slice())])
+        let stored = match &bundle { Some(b) => msg.PrekeyBundle.strip_opk(b.as_slice()), None => None }
+        if Contact.insert(&self.store, peer_id, name.as_str(), &dl, &secret, fumi.app.contacts.KIND_CONTACT, stored, addrs.as_slice()).is_err() { return false }
+        Contact.set_field(&self.store, peer_id, "kind", db.int(fumi.app.contacts.KIND_CONTACT))
+        let _ = self.purposes.insert(conn, Purpose.Normal)
+        self.mark_backup_dirty()
+        true
+    }
+
+    /// セッションを保存した後：到達確認と、連絡先と接続したときの処理
+    fn handshake_finish(&mut self, peer_id: &Key, msg_id: &[]u8, conn: u64) {
+        let c = match Contact.get(&self.store, peer_id) { Some(c) => c, None => return }
+        let _ = self.direct.insert(c.device_ref(), conn)
+        self.say(format("[contact] {} を連絡先に追加しました。安全番号を照合してください (added; verify the safety number)", c.label()))
+        self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(Vec.from_slice(msg_id))]), 0)
+        self.after_contact_up(&c, conn)
+    }
+
+    /// 署名付き事前鍵を更新したら連絡先に配る（4.3 の PrekeyRefresh）
+    pub fn broadcast_prekeys(&mut self) {
+        for c in Contact.all(&self.store).iter() {
+            if c.blocked { continue }
+            let b = match self.me.bundle(&self.store) { Ok(b) => b, Err(_) => return }
+            let mut m = MapB.new()
+            m.b(0, b.encode_with_addrs(self.my_addrs().as_slice(), self.me.name.as_str()).as_slice())
+            let _ = self.send_payload(c, msg.T_PREKEY_REFRESH, m.build(), 0, true)
+        }
+    }
+}
+
+fn db_err(e: db.DbError) -> String { format("{}", e) }

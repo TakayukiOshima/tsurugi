@@ -63,6 +63,8 @@ pub enum Option[T]
 
 - `fn default() -> Option[T]`
 
+- `impl[T: std.marker.Copy] std.marker.Copy for Option[T] {}`
+
 ## `std.result`
 
 回復可能なエラー（L-E-01）。戻り値の Result を捨てるとコンパイルエラーになる（L-E-02）。
@@ -85,6 +87,10 @@ pub enum Result[T, E]
 - `pub fn and_then[U, F: FnOnce(T) -> Result[U, E]](self, f: F) -> Result[U, E]`
 - `pub fn unwrap_or_else[F: FnOnce(E) -> T](self, f: F) -> T` — Err なら f(e) の結果を返す
 
+**`impl[T: std.fmt.Debug, E] Result[T, E]`**
+
+- `@track_caller pub fn unwrap_err(self) -> E` — Err の中身を取り出す。Ok ならパニックする（主に試験で使う）
+
 **`impl[T, E: std.fmt.Debug] Result[T, E]`**
 
 - `@track_caller pub fn unwrap(self) -> T`
@@ -93,6 +99,8 @@ pub enum Result[T, E]
 **`impl[T, E: std.fmt.Display] Result[T, E]`**
 
 - `pub fn context(self, msg: &str) -> Result[T, std.error.Error]` — 元のエラーを保持したまま説明を追加する（L-E-04）
+
+- `impl[T: std.marker.Copy, E: std.marker.Copy] std.marker.Copy for Result[T, E] {}`
 
 ## `std.cmp`
 
@@ -118,6 +126,9 @@ pub enum Ordering
 
 - `pub fn reverse(self) -> Ordering`
 - `pub fn is_lt(self) -> bool`
+- `pub fn is_le(self) -> bool`
+- `pub fn is_ge(self) -> bool`
+- `pub fn is_ne(self) -> bool`
 - `pub fn is_eq(self) -> bool`
 - `pub fn is_gt(self) -> bool`
 
@@ -155,6 +166,22 @@ pub fn min[T: Ord](a: T, b: T) -> T
 
 - `fn eq(&self, other: &(A, B)) -> bool`
 
+**`impl[T: Eq, comptime N: usize] Eq for [N]T`**
+
+- `fn eq(&self, other: &[N]T) -> bool`
+
+**`impl[T: Ord, comptime N: usize] Ord for [N]T`**
+
+- `fn cmp(&self, other: &[N]T) -> Ordering`
+
+**`impl[A: Eq, B: Eq, C: Eq] Eq for (A, B, C)`**
+
+- `fn eq(&self, other: &(A, B, C)) -> bool`
+
+**`impl[A: Ord, B: Ord] Ord for (A, B)`**
+
+- `fn cmp(&self, other: &(A, B)) -> Ordering`
+
 ## `std.clone`
 
 ```tsurugi
@@ -176,6 +203,21 @@ pub trait Clone
 - `fn clone(&self) -> Self`
 
 - `impl['a, T] std.marker.Copy for &'a T {}`
+**`impl[T: std.marker.Copy, comptime N: usize] Clone for [N]T`**
+
+- `fn clone(&self) -> [N]T`
+
+**`impl[A: Clone, B: Clone] Clone for (A, B)`**
+
+- `fn clone(&self) -> (A, B)`
+
+**`impl[A: Clone, B: Clone, C: Clone] Clone for (A, B, C)`**
+
+- `fn clone(&self) -> (A, B, C)`
+
+**`impl[A: Clone, B: Clone, C: Clone, D: Clone] Clone for (A, B, C, D)`**
+
+- `fn clone(&self) -> (A, B, C, D)`
 
 ## `std.marker`
 
@@ -744,6 +786,10 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 - `fn hash(&self, h: &mut Hasher)`
 
+**`impl[T: Hash, comptime N: usize] Hash for [N]T`**
+
+- `fn hash(&self, h: &mut Hasher)`
+
 ## `std.slice`
 
 スライス。添字アクセスは範囲検査され、範囲外はパニックする（L-M-04）
@@ -753,6 +799,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn as_ptr(&self) -> *const T`
+- `pub fn as_mut_ptr(&mut self) -> *mut T`
 - `pub fn get(&self, i: usize) -> Option[&T]`
 - `pub fn first(&self) -> Option[&T]`
 - `pub fn last(&self) -> Option[&T]`
@@ -765,16 +812,31 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 **`impl[T] []T`**
 
-- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数による並べ替え（安定）。v0.1 の簡易実装（挿入ソート）
 - `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（安定）
 
 **`impl[T: std.cmp.Eq] []T`**
 
 - `pub fn contains(&self, x: &T) -> bool`
 
+**`impl[T] []T`**
+
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `pub fn to_vec(&self) -> Vec[T]`
+
+**`impl[T: std.cmp.Eq] []T`**
+
+- `pub fn starts_with(&self, p: &[]T) -> bool`
+
+**`impl[T: std.cmp.Ord] std.cmp.Ord for []T`**
+
+- `fn cmp(&self, other: &[]T) -> std.cmp.Ordering` — 辞書式順序
+
 **`impl[T: std.cmp.Ord] []T`**
 
-- `pub fn sort(&mut self)` — 挿入ソート（安定）。v0.1 の簡易実装
+- `pub fn sort(&mut self)` — 安定な並べ替え
 - `pub fn binary_search(&self, x: &T) -> Result[usize, usize]`
 
 **`impl[T: std.cmp.Eq] std.cmp.Eq for []T`**
@@ -831,6 +893,12 @@ pub struct IterMut['a, T]
 - `type IntoIter = Iter['a, T]`
 - `fn into_iter(self) -> Iter['a, T]`
 
+**`impl[T, comptime N: usize] [N]T`**
+
+- `pub fn as_slice(&self) -> &[]T`
+- `pub fn as_mut_slice(&mut self) -> &mut []T`
+- `pub fn len(&self) -> usize`
+
 ## `std.str`
 
 文字列スライス（常に有効な UTF-8）
@@ -848,6 +916,7 @@ pub struct IterMut['a, T]
 - `pub fn ends_with(&self, p: &str) -> bool`
 - `pub fn find(&self, p: &str) -> Option[usize]`
 - `pub fn contains(&self, p: &str) -> bool`
+- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
@@ -907,6 +976,26 @@ pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError]
 ```
 10進の整数を解析する（符号付き）。範囲は [min, max]
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Utf8Error
+```
+不正な UTF-8 のバイト列を検出した位置
+
+**`impl std.fmt.Display for Utf8Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn utf8_error_pos(b: &[]u8) -> Option[usize]
+```
+バイト列が有効な UTF-8 なら最初の不正な位置を、有効なら None を返す
+
+```tsurugi
+pub fn from_utf8(b: &[]u8) -> Result[&str, Utf8Error]
+```
+バイト列を検査して &str にする
+
 ## `std.string`
 
 所有する文字列（UTF-8）
@@ -927,6 +1016,8 @@ pub struct String
 - `pub fn push(&mut self, c: char)`
 - `pub fn clear(&mut self)`
 - `pub fn into_bytes(self) -> Vec[u8]`
+- `pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error]` — バイト列を検査して String にする
+- `pub fn from_utf8_lossy(b: &[]u8) -> String` — 不正な部分を U+FFFD に置き換えて String にする
 
 **`impl std.ops.Deref for String`**
 
@@ -976,6 +1067,8 @@ pub struct Vec[T]
 - `pub fn len(&self) -> usize`
 - `pub fn capacity(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
+- `pub fn as_ptr(&self) -> *const T`
+- `pub fn as_mut_ptr(&mut self) -> *mut T`
 - `pub fn reserve(&mut self, additional: usize)`
 - `pub fn push(&mut self, value: T)`
 - `pub fn pop(&mut self) -> Option[T]`
@@ -991,11 +1084,17 @@ pub struct Vec[T]
 - `pub fn reverse(&mut self)`
 - `pub fn truncate(&mut self, n: usize)`
 - `pub fn iter(&self) -> std.slice.Iter[T]`
+- `pub fn iter_mut['a](&'a mut self) -> std.slice.IterMut['a, T]`
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]`
+- `pub fn last_mut(&mut self) -> Option[&mut T]`
+- `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
+- `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す
+- `pub fn drain_front(&mut self, n: usize)` — 先頭の n 個の要素を取り除く
 
 **`impl[T] Vec[T]`**
 
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）
-- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)`
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)` — 比較関数で並べ替える（安定）
 - `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
 **`impl[T: std.clone.Clone] Vec[T]`**
@@ -1042,6 +1141,10 @@ pub struct Vec[T]
 **`impl[T: std.fmt.Debug] std.fmt.Debug for Vec[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Ord] std.cmp.Ord for Vec[T]`**
+
+- `fn cmp(&self, other: &Vec[T]) -> std.cmp.Ordering`
 
 **`impl[T: std.cmp.Eq] std.cmp.Eq for Vec[T]`**
 
@@ -1170,7 +1273,7 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `fn index_of(&self, k: &K) -> usize`
-- `fn grow(&mut self)`
+- `fn grow(&mut self)` — 作り直す。要素が多ければ倍に広げ、そうでなければ同じ大きさで削除済みの印を取り除く
 - `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 値を挿入する。既にあれば古い値を返す
 - `pub fn get(&self, k: &K) -> Option[&V]`
 - `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
@@ -1264,6 +1367,80 @@ pub fn report_main_error[E: std.fmt.Debug](e: &E) -> i32
 ```
 main が Err を返したときの報告（終了コード 1）
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ExitStatus
+```
+子プロセスの終わり方
+
+**`impl ExitStatus`**
+
+- `pub fn success(&self) -> bool`
+
+```tsurugi
+pub struct Child
+```
+起動した子プロセス
+
+**`impl Child`**
+
+- `pub fn id(&self) -> i64`
+- `pub fn try_wait(&mut self) -> Option[ExitStatus]` — 終わっていれば終わり方を返す（待たない）
+- `pub fn wait(&mut self) -> Option[ExitStatus]` — 終わるまで待つ
+- `pub fn kill(&mut self) -> bool` — 終了を求める（SIGTERM）
+
+```tsurugi
+@derive(Debug, Clone)
+pub struct Output
+```
+子プロセスの実行結果（output の戻り値）
+
+**`impl Output`**
+
+- `pub fn success(&self) -> bool`
+
+```tsurugi
+pub struct Command
+```
+起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。 spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output だけが使う）
+
+**`impl Command`**
+
+- `pub fn new(program: &str) -> Command`
+- `pub fn arg(mut self, a: &str) -> Command`
+- `pub fn args(mut self, a: &[]&str) -> Command`
+- `pub fn current_dir(mut self, dir: &str) -> Command` — 作業ディレクトリ（空なら親と同じ）
+- `pub fn env(mut self, key: &str, value: &str) -> Command` — 環境変数を追加・上書きする
+- `pub fn stdin(mut self, data: &[]u8) -> Command` — 標準入力に渡すデータ
+- `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+- `pub fn spawn(&self) -> Result[Child, std.error.Error]`
+- `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
+
+```tsurugi
+pub fn id() -> i64
+```
+現在のプロセスの ID
+
+```tsurugi
+pub struct Supervisor
+```
+子プロセスを監視し、異常終了したら再起動する（L-E-06）。 window_ms の間に max_restarts 回を超えて異常終了したら、再起動をやめて諦める
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum SupervisorEvent
+```
+Supervisor.poll の結果
+
+**`impl Supervisor`**
+
+- `pub fn new(command: Command, max_restarts: usize, window_ms: u64) -> Supervisor`
+- `pub fn start(&mut self) -> Result[(), std.error.Error]`
+- `pub fn pid(&self) -> Option[i64]`
+- `pub fn gave_up(&self) -> bool`
+- `pub fn poll(&mut self) -> SupervisorEvent` — 子プロセスの状態を確かめ、必要なら再起動する
+- `pub fn stop(&mut self)` — 子プロセスを止める
+
 ## `std.env`
 
 コマンドライン引数・環境変数
@@ -1278,7 +1455,7 @@ pub fn var(name: &str) -> Option[String]
 
 ## `std.fs`
 
-ファイル入出力（v0.1 は全体の読み書きのみ）
+ファイル入出力（v0.1 は全体の読み書きと、ディレクトリ・ファイルの基本操作）
 
 ```tsurugi
 @derive(Debug, Clone, Eq)
@@ -1297,6 +1474,83 @@ pub fn read_to_string(path: &str) -> Result[String, IoError]
 pub fn write(path: &str, data: &str) -> Result[(), IoError]
 ```
 
+```tsurugi
+pub fn read(path: &str) -> Result[Vec[u8], IoError]
+```
+ファイル全体をバイト列として読む
+
+```tsurugi
+pub fn write_bytes(path: &str, data: &[]u8) -> Result[(), IoError]
+```
+バイト列をファイルに書く（既存の内容は置き換える）
+
+```tsurugi
+pub fn write_private(path: &str, data: &[]u8) -> Result[(), IoError]
+```
+所有者だけが読み書きできる権限（0600）でバイト列を書く
+
+```tsurugi
+pub fn exists(path: &str) -> bool
+```
+パスが存在するか
+
+```tsurugi
+pub fn is_dir(path: &str) -> bool
+```
+パスがディレクトリか
+
+```tsurugi
+pub fn create_dir_all(path: &str) -> Result[(), IoError]
+```
+ディレクトリを親から順に作る（既にあれば何もしない）
+
+```tsurugi
+pub fn remove_file(path: &str) -> Result[(), IoError]
+```
+
+```tsurugi
+pub fn rename(from: &str, to: &str) -> Result[(), IoError]
+```
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct DirEntry
+```
+ディレクトリの1項目（read_dir の結果）
+
+```tsurugi
+pub fn read_dir(path: &str) -> Result[Vec[DirEntry], IoError]
+```
+ディレクトリの項目を名前順に返す（"." と ".." は含まない）
+
+```tsurugi
+pub fn remove_dir_all(path: &str) -> Result[(), IoError]
+```
+ディレクトリを中身ごと削除する（存在しなければ何もしない）
+
+```tsurugi
+pub fn current_dir() -> Result[String, IoError]
+```
+現在の作業ディレクトリ
+
+```tsurugi
+pub struct File
+```
+開いたファイル。位置を指定して読み書きする（大きなファイルを全体を読まずに扱う）
+
+**`impl File`**
+
+- `pub fn open(path: &str) -> Result[File, IoError]` — 読込み用に開く
+- `pub fn open_rw(path: &str) -> Result[File, IoError]` — 読み書き用に開く（なければ所有者だけが読み書きできる権限で作る）
+- `pub fn len(&self) -> Result[u64, IoError]`
+- `pub fn read_at(&self, off: u64, len: usize) -> Result[Vec[u8], IoError]` — off から最大 len バイトを読む（ファイルの終わりでは短くなる）
+- `pub fn write_at(&self, off: u64, data: &[]u8) -> Result[(), IoError]`
+- `pub fn sync(&self) -> Result[(), IoError]`
+
+**`impl std.ops.Drop for File`**
+
+- `fn drop(&mut self)`
+
 ## `std.time`
 
 時刻
@@ -1311,6 +1565,29 @@ pub struct Instant
 - `pub fn now() -> Instant`
 - `pub fn elapsed_ns(&self) -> u64`
 - `pub fn elapsed_ms(&self) -> u64`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct SystemTime
+```
+実時間（UNIX 時刻）。単調ではなく、OS の時刻合わせで戻ることがある
+
+**`impl SystemTime`**
+
+- `pub fn now() -> SystemTime`
+- `pub fn unix_secs(&self) -> u64`
+- `pub fn unix_ms(&self) -> u64`
+- `pub fn unix_ns(&self) -> u64`
+
+```tsurugi
+pub fn unix_secs() -> u64
+```
+現在の UNIX 時刻（秒）
+
+```tsurugi
+pub fn unix_ms() -> u64
+```
+現在の UNIX 時刻（ミリ秒）
 
 ## `std.sys`
 
@@ -1392,6 +1669,15 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn max(self, other: f64) -> f64`
 - `pub fn sqrt(self) -> f64`
 - `pub fn floor(self) -> f64`
+- `pub fn exp(self) -> f64` — e の self 乗
+- `pub fn ln(self) -> f64` — 自然対数
+- `pub fn sin(self) -> f64`
+- `pub fn cos(self) -> f64`
+- `pub fn tanh(self) -> f64`
+- `pub fn powf(self, e: f64) -> f64` — self の e 乗
+- `pub fn is_nan(self) -> bool`
+- `pub fn to_bits(self) -> u64` — IEEE 754 のビット列
+- `pub fn from_bits(b: u64) -> f64`
 - `pub fn to_string(self) -> String`
 
 **`impl std.clone.Clone for bool`**
@@ -1432,5 +1718,127 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_alphabetic(self) -> bool`
 - `pub fn is_whitespace(self) -> bool`
 - `pub fn to_digit(self) -> Option[u32]`
+
+## `std.atomic`
+
+アトミック型（LR-04）。SMP のカーネルやユーザ空間ランタイムでの同期に使う。 アトミック型は「共有参照（&self）を通じた変更」が許される唯一の型である。参照実装は &T に readonly や noalias を付けないため、 内部の値は常にアトミック命令でのみ読み書きする（通常の読み書きと混ぜない）。
+
+```tsurugi
+@derive(Clone, Copy, Eq, Debug)
+pub enum Ordering
+```
+メモリオーダリング（C++ / LLVM と同じ意味）
+
+```tsurugi
+pub struct AtomicU64
+```
+64 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicU32
+```
+32 ビットのアトミック整数
+
+```tsurugi
+pub struct AtomicBool
+```
+アトミックな真偽値（内部は u8）
+
+**`impl AtomicU64`**
+
+- `pub fn new(v: u64) -> AtomicU64`
+- `fn ptr(&self) -> *mut u64`
+- `pub fn load(&self, o: Ordering) -> u64`
+- `pub fn store(&self, v: u64, o: Ordering)`
+- `pub fn swap(&self, v: u64, o: Ordering) -> u64`
+- `pub fn compare_exchange(&self, current: u64, new: u64, o: Ordering) -> Result[u64, u64]` — 現在値が current なら new にする。成功なら Ok(直前の値)、失敗なら Err(現在値)
+- `pub fn fetch_add(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_sub(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_or(&self, v: u64, o: Ordering) -> u64`
+- `pub fn fetch_and(&self, v: u64, o: Ordering) -> u64`
+
+**`impl AtomicU32`**
+
+- `pub fn new(v: u32) -> AtomicU32`
+- `fn ptr(&self) -> *mut u32`
+- `pub fn load(&self, o: Ordering) -> u32`
+- `pub fn store(&self, v: u32, o: Ordering)`
+- `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
+- `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
+
+**`impl AtomicBool`**
+
+- `pub fn new(v: bool) -> AtomicBool`
+- `fn ptr(&self) -> *mut u8`
+- `pub fn load(&self, o: Ordering) -> bool`
+- `pub fn store(&self, v: bool, o: Ordering)`
+- `pub fn swap(&self, v: bool, o: Ordering) -> bool` — v に置き換え、直前の値を返す（スピンロックの取得に使う）
+
+```tsurugi
+pub fn fence(o: Ordering)
+```
+メモリフェンス
+
+```tsurugi
+pub unsafe fn read_volatile[T](p: *const T) -> T
+```
+volatile 読み出し（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+```tsurugi
+pub unsafe fn write_volatile[T](p: *mut T, v: T)
+```
+volatile 書込み（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+## `std.math`
+
+浮動小数点の数学関数（C の libm を使う）とビット列との変換。 利用者は `x.exp()`・`x.sin()`・`f32.from_bits(b)` などのメソッドとして使う。
+
+```tsurugi
+pub const PI: f64 = 3.141592653589793
+```
+
+```tsurugi
+pub const E: f64 = 2.718281828459045
+```
+
+```tsurugi
+pub fn exp(x: f64) -> f64
+```
+
+```tsurugi
+pub fn ln(x: f64) -> f64
+```
+
+```tsurugi
+pub fn sin(x: f64) -> f64
+```
+
+```tsurugi
+pub fn cos(x: f64) -> f64
+```
+
+```tsurugi
+pub fn tanh(x: f64) -> f64
+```
+
+```tsurugi
+pub fn pow(x: f64, y: f64) -> f64
+```
+
+```tsurugi
+pub fn f64_to_bits(x: f64) -> u64
+```
+
+```tsurugi
+pub fn f64_from_bits(b: u64) -> f64
+```
+
+```tsurugi
+pub fn f32_to_bits(x: f32) -> u32
+```
+
+```tsurugi
+pub fn f32_from_bits(b: u32) -> f32
+```
 
 

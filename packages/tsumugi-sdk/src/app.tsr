@@ -1,0 +1,105 @@
+//! 操作 API の引数と戻り値（アプリ実行環境 M10 との取り決め）
+
+use p2p_core.cbor.{Cbor, MapB}
+
+/// 操作の呼出しとして起動されたか
+pub fn requested() -> Option[String] { std.env.var("TSUMUGI_OP") }
+
+/// 引数（文字列キーのマップ）
+pub fn args() -> Cbor {
+    match std.env.var("TSUMUGI_ARGS") {
+        Some(h) => match p2p_core.crypto.unhex(h.as_str()) { Some(b) => match Cbor.decode(b.as_slice()) { Ok(c) => c, Err(_) => Cbor.Null }, None => Cbor.Null },
+        None => Cbor.Null,
+    }
+}
+
+fn get['a](c: &'a Cbor, key: &str) -> Option[&'a Cbor] {
+    match c {
+        Cbor.Map(m) => { for kv in m.iter() { match &kv.0 { Cbor.Text(k) => if k.as_str() == key { return Some(&kv.1) }, _ => {} } }; None }
+        _ => None,
+    }
+}
+
+pub fn has(c: &Cbor, key: &str) -> bool { match get(c, key) { Some(Cbor.Null) => false, Some(_) => true, None => false } }
+
+pub fn text(c: &Cbor, key: &str) -> Result[String, String] {
+    match get(c, key) { Some(Cbor.Text(t)) => Ok(t.clone()), _ => Err(format("argument `{}` must be a string", key)) }
+}
+pub fn int(c: &Cbor, key: &str) -> Result[i64, String] {
+    match get(c, key) {
+        Some(Cbor.Uint(v)) => if *v <= 9223372036854775807u64 { Ok(*v as i64) } else { Err(format("argument `{}` is too large", key)) },
+        Some(Cbor.Nint(v)) => if *v <= 9223372036854775807u64 { Ok(-1 - (*v as i64)) } else { Err(format("argument `{}` is too small", key)) },
+        _ => Err(format("argument `{}` must be an integer", key)),
+    }
+}
+pub fn uint(c: &Cbor, key: &str) -> Result[u64, String] {
+    match get(c, key) { Some(Cbor.Uint(v)) => Ok(*v), _ => Err(format("argument `{}` must be a non-negative integer", key)) }
+}
+pub fn boolean(c: &Cbor, key: &str) -> Result[bool, String] {
+    match get(c, key) { Some(Cbor.Bool(b)) => Ok(*b), _ => Err(format("argument `{}` must be true or false", key)) }
+}
+/// 浮動小数点は文字列で受け渡す（CBOR の浮動小数点は使わない）
+pub fn float(c: &Cbor, key: &str) -> Result[f64, String] {
+    match get(c, key) {
+        Some(Cbor.Text(t)) => parse_f64(t.as_str()).ok_or(format("argument `{}` must be a number", key)),
+        Some(Cbor.Uint(v)) => Ok(*v as f64),
+        _ => Err(format("argument `{}` must be a number", key)),
+    }
+}
+pub fn bytes(c: &Cbor, key: &str) -> Result[Vec[u8], String] {
+    match get(c, key) { Some(Cbor.Bytes(b)) => Ok(b.clone()), _ => Err(format("argument `{}` must be bytes", key)) }
+}
+pub fn texts(c: &Cbor, key: &str) -> Result[Vec[String], String] {
+    match get(c, key) {
+        Some(Cbor.Array(a)) => { let mut v = Vec.new(); for x in a.iter() { match x { Cbor.Text(t) => v.push(t.clone()), _ => return Err(format("argument `{}` must be a list of strings", key)) } }; Ok(v) }
+        _ => Err(format("argument `{}` must be a list of strings", key)),
+    }
+}
+pub fn ints(c: &Cbor, key: &str) -> Result[Vec[i64], String] {
+    match get(c, key) {
+        Some(Cbor.Array(a)) => { let mut v = Vec.new(); for x in a.iter() { match x { Cbor.Uint(u) => v.push(*u as i64), Cbor.Nint(n) => v.push(-1 - (*n as i64)), _ => return Err(format("argument `{}` must be a list of integers", key)) } }; Ok(v) }
+        _ => Err(format("argument `{}` must be a list of integers", key)),
+    }
+}
+
+fn parse_f64(s: &str) -> Option[f64] {
+    let t = s.trim()
+    let (neg, body) = if t.starts_with("-") { (true, t.slice(1, t.len())) } else { (false, t) }
+    let (ip, fp) = match body.find(".") { Some(i) => (body.slice(0, i), body.slice(i + 1, body.len())), None => (body, "") }
+    let mut v = if ip.is_empty() { 0.0 } else { ip.parse[u64]().ok()? as f64 }
+    let mut scale = 0.1
+    for ch in fp.chars() {
+        let d = (ch as u32) as i64 - 48
+        if d < 0 || d > 9 { return None }
+        v += (d as f64) * scale
+        scale = scale / 10.0
+    }
+    Some(if neg { -v } else { v })
+}
+
+// 戻り値の変換
+pub fn ret_text(s: String) -> Cbor { Cbor.Text(s) }
+pub fn ret_str(s: &str) -> Cbor { Cbor.Text(String.from(s)) }
+pub fn ret_int(v: i64) -> Cbor { if v >= 0 { Cbor.Uint(v as u64) } else { Cbor.Nint((-1 - v) as u64) } }
+pub fn ret_uint(v: u64) -> Cbor { Cbor.Uint(v) }
+pub fn ret_bool(v: bool) -> Cbor { Cbor.Bool(v) }
+pub fn ret_float(v: f64) -> Cbor { Cbor.Text(format("{}", v)) }
+pub fn ret_unit(v: ()) -> Cbor { let _ = v; Cbor.Null }
+pub fn ret_bytes(v: Vec[u8]) -> Cbor { Cbor.Bytes(v) }
+pub fn ret_texts(v: Vec[String]) -> Cbor { let mut a = Vec.new(); for x in v.into_iter() { a.push(Cbor.Text(x)) }; Cbor.Array(a) }
+pub fn ret_ints(v: Vec[i64]) -> Cbor { let mut a = Vec.new(); for x in v.into_iter() { a.push(ret_int(x)) }; Cbor.Array(a) }
+
+/// 結果をアプリ実行環境に返す（標準出力の 1 行）
+pub fn reply(r: Result[Cbor, String]) {
+    match r {
+        Ok(c) => println("TSUMUGI-RESULT {}", p2p_core.crypto.hex(c.encode().as_slice())),
+        Err(e) => println("TSUMUGI-ERROR {}", e),
+    }
+}
+
+/// 引数のマップを作る（試験・アプリ間の呼出し用）
+pub fn map(pairs: Vec[(String, Cbor)]) -> Cbor {
+    let mut v = Vec.new()
+    for p in pairs.into_iter() { v.push((Cbor.Text(p.0), p.1)) }
+    Cbor.Map(v)
+}

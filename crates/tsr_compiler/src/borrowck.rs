@@ -70,8 +70,6 @@ impl BitSet {
 struct MovePath {
     local: Local,
     fields: Vec<u32>,
-    /// このパスが表す場所（フィールドの型付き）
-    place: Place,
     parent: Option<usize>,
     children: Vec<usize>,
 }
@@ -83,11 +81,11 @@ struct MoveData {
 }
 
 impl MoveData {
-    fn new(tcx: &Tcx, body: &Body) -> MoveData {
+    fn new(body: &Body) -> MoveData {
         let mut md = MoveData { paths: vec![], index: HashMap::new(), local_root: vec![] };
         for l in 0..body.locals.len() {
             let id = md.paths.len();
-            md.paths.push(MovePath { local: l as Local, fields: vec![], place: Place::local(l as Local), parent: None, children: vec![] });
+            md.paths.push(MovePath { local: l as Local, fields: vec![], parent: None, children: vec![] });
             md.index.insert((l as Local, vec![]), id);
             md.local_root.push(id);
         }
@@ -107,64 +105,36 @@ impl MoveData {
         for p in places {
             md.path_of(&p, true);
         }
-        // フィールドのパスがある場所には、兄弟のフィールドすべてのパスを作る。部分的にムーブされた値を
-        // 解放するとき、残ったフィールドを1つずつ解放するために必要
-        let mut i = 0;
-        while i < md.paths.len() {
-            if let Some(parent) = md.paths[i].parent {
-                if md.paths[parent].children.len() == 1 || md.paths[parent].children.first() == Some(&i) {
-                    let pp = md.paths[parent].place.clone();
-                    let pt = place_ty(body, tcx, &pp);
-                    let ftys: Vec<Ty> = match pt.kind() {
-                        TyKind::Tuple(v) => v.clone(),
-                        TyKind::Closure(..) => pt.closure_upvars().unwrap_or_default(),
-                        TyKind::Adt(d, sub) if !tcx.adt(*d).is_enum => {
-                            tcx.adt(*d).variants[0].fields.iter().map(|f| erase_regions(&subst(&f.ty, sub))).collect()
-                        }
-                        _ => vec![],
-                    };
-                    for (fi, ft) in ftys.into_iter().enumerate() {
-                        md.path_of(&pp.field(fi as u32, ft), true);
-                    }
-                }
-            }
-            i += 1;
-        }
         md
     }
 
     /// 場所に対応するムーブパス。参照外し・添字の先は追跡しない（None）。
-    /// 列挙型のバリアントのフィールドは列挙型全体として扱う
+    /// 列挙型のバリアント（Downcast）は、それ自体を1段のパス（番号 0x8000_0000 + バリアント）として扱う。
+    /// これにより同じバリアントの別々のフィールドを1つずつムーブできる
     fn path_of(&mut self, p: &Place, create: bool) -> Option<usize> {
         let mut cur = self.local_root[p.local as usize];
         let mut fields: Vec<u32> = vec![];
-        let mut downcast = false;
         for pr in p.proj.iter() {
-            match pr {
-                Proj::Field(i, _) => {
-                    if downcast {
+            let step = match pr {
+                Proj::Field(i, _) => *i,
+                Proj::Downcast(v) => 0x8000_0000u32 | *v,
+                Proj::Deref | Proj::Index(_) | Proj::ConstIndex(_) => return None,
+            };
+            fields.push(step);
+            let key = (p.local, fields.clone());
+            cur = match self.index.get(&key) {
+                Some(x) => *x,
+                None => {
+                    if !create {
                         return Some(cur);
                     }
-                    fields.push(*i);
-                    let key = (p.local, fields.clone());
-                    cur = match self.index.get(&key) {
-                        Some(x) => *x,
-                        None => {
-                            if !create {
-                                return Some(cur);
-                            }
-                            let id = self.paths.len();
-                            let place = Place { local: p.local, proj: p.proj[..fields.len()].to_vec().into() };
-                            self.paths.push(MovePath { local: p.local, fields: fields.clone(), place, parent: Some(cur), children: vec![] });
-                            self.paths[cur].children.push(id);
-                            self.index.insert(key, id);
-                            id
-                        }
-                    };
+                    let id = self.paths.len();
+                    self.paths.push(MovePath { local: p.local, fields: fields.clone(), parent: Some(cur), children: vec![] });
+                    self.paths[cur].children.push(id);
+                    self.index.insert(key, id);
+                    id
                 }
-                Proj::Downcast(_) => downcast = true,
-                Proj::Deref | Proj::Index(_) | Proj::ConstIndex(_) => return None,
-            }
+            };
         }
         Some(cur)
     }
@@ -198,7 +168,7 @@ fn visit_rvalue_places(rv: &Rvalue, f: &mut dyn FnMut(&Place)) {
             visit_operand_places(a, f);
             visit_operand_places(b, f)
         }
-        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| visit_operand_places(o, f)),
+        Rvalue::Aggregate(_, ops) | Rvalue::InlineAsm(_, _, ops) => ops.iter().for_each(|o| visit_operand_places(o, f)),
         Rvalue::Ref(_, p) | Rvalue::AddrOf(_, p) | Rvalue::Len(p) | Rvalue::Discriminant(p) => f(p),
     }
 }
@@ -230,6 +200,9 @@ struct InitState {
     maybe_uninit: BitSet,
     /// ムーブによって未初期化になった可能性（診断の区別用）
     maybe_moved: BitSet,
+    /// そのパス全体が（子孫の一部ではなく）未初期化になった可能性。
+    /// 子の再初期化で親を初期化済みに戻してよいかの判定に使う
+    whole_uninit: BitSet,
 }
 
 impl InitState {
@@ -237,7 +210,8 @@ impl InitState {
         let a = self.maybe_init.union(&o.maybe_init);
         let b = self.maybe_uninit.union(&o.maybe_uninit);
         let c = self.maybe_moved.union(&o.maybe_moved);
-        a || b || c
+        let d = self.whole_uninit.union(&o.whole_uninit);
+        a || b || c || d
     }
 }
 
@@ -259,6 +233,22 @@ impl InitAnalysis<'_> {
             s.maybe_init.insert(x);
             s.maybe_uninit.remove(x);
             s.maybe_moved.remove(x);
+            s.whole_uninit.remove(x);
+        }
+        // 祖先が子孫の一部のムーブ・drop だけで未初期化になっていたなら、
+        // 子孫がすべて初期化済みに戻った時点で祖先も初期化済みとする（`l.f = v` の後の `l`）
+        for a in self.md.ancestors(p).into_iter().skip(1) {
+            if s.whole_uninit.contains(a) {
+                break;
+            }
+            let mut da = vec![];
+            self.md.descendants(a, &mut da);
+            if da.iter().skip(1).any(|x| s.maybe_uninit.contains(*x)) {
+                break;
+            }
+            s.maybe_uninit.remove(a);
+            s.maybe_moved.remove(a);
+            s.maybe_init.insert(a);
         }
     }
     fn set_uninit(&mut self, s: &mut InitState, p: usize, moved: bool) {
@@ -267,6 +257,7 @@ impl InitAnalysis<'_> {
         for x in d {
             s.maybe_init.remove(x);
             s.maybe_uninit.insert(x);
+            s.whole_uninit.insert(x);
             if moved {
                 s.maybe_moved.insert(x);
             }
@@ -331,7 +322,7 @@ fn visit_rvalue_ops(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
             f(a);
             f(b)
         }
-        Rvalue::Aggregate(_, ops) => ops.iter().for_each(|o| f(o)),
+        Rvalue::Aggregate(_, ops) | Rvalue::InlineAsm(_, _, ops) => ops.iter().for_each(|o| f(o)),
         _ => {}
     }
 }
@@ -339,7 +330,7 @@ fn visit_rvalue_ops(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
 /// 各ブロック入口での初期化状態
 fn init_dataflow(body: &Body, md: &mut MoveData) -> Vec<InitState> {
     let n = md.paths.len();
-    let empty = InitState { maybe_init: BitSet::new(n), maybe_uninit: BitSet::new(n), maybe_moved: BitSet::new(n) };
+    let empty = InitState { maybe_init: BitSet::new(n), maybe_uninit: BitSet::new(n), maybe_moved: BitSet::new(n), whole_uninit: BitSet::new(n) };
     let mut entry = vec![empty.clone(); body.blocks.len()];
     let mut start = empty.clone();
     for p in 0..n {
@@ -348,6 +339,7 @@ fn init_dataflow(body: &Body, md: &mut MoveData) -> Vec<InitState> {
             start.maybe_init.insert(p);
         } else {
             start.maybe_uninit.insert(p);
+            start.whole_uninit.insert(p);
         }
     }
     entry[0] = start;
@@ -460,8 +452,8 @@ fn transfer_term_live(t: &Terminator, cur: &mut BitSet, body: &Body, tcx: &Tcx) 
     let mut v = vec![];
     match &t.kind {
         TermKind::Drop { place, .. } => {
-            // 解放処理が参照を使う可能性がある型のみ生存とみなす
-            if tcx.may_need_drop(&place_ty(body, tcx, place)) {
+            // 解放処理が参照の先を読む可能性がある型のみ生存とみなす
+            if tcx.drop_observes_refs(&place_ty(body, tcx, place)) {
                 place_uses(place, &mut v);
             }
         }
@@ -1118,7 +1110,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         ck.local_tys.push(t);
     }
     ck.rcx.liveness_pts = vec![vec![]; ck.rcx.nvars as usize];
-    let mut md = MoveData::new(tcx, body);
+    let mut md = MoveData::new(body);
     let init_entry = init_dataflow(body, &mut md);
     let (live_in, live_out) = liveness(body, tcx);
     ck.gen_constraints(&live_in, &live_out);
@@ -1392,11 +1384,17 @@ impl<'a> Checker<'a> {
             }
             return;
         };
-        // 場所自身とその子孫を調べる。祖先全体のムーブは子孫にも反映されるため、祖先は見ない
-        // （p.0 をムーブした後も p.1 は使える）
-        let mut check = vec![];
-        md.descendants(mp, &mut check);
-        for c in check {
+        // 祖先は「全体が」未初期化になった可能性があるときだけ誤り（別のフィールドのムーブは構わない）。
+        // 自身と子孫は一部でも未初期化なら誤り
+        for a in md.ancestors(mp).into_iter().skip(1) {
+            if s.whole_uninit.contains(a) {
+                self.report_uninit(p, a, s, ms, span);
+                return;
+            }
+        }
+        let mut desc = vec![];
+        md.descendants(mp, &mut desc);
+        for c in desc {
             if s.maybe_uninit.contains(c) {
                 self.report_uninit(p, c, s, ms, span);
                 return;
@@ -1649,25 +1647,75 @@ impl<'a> Checker<'a> {
     }
 
     /// 2段階借用が既に有効化されたか（一時変数が使われた後か）
+    /// 2段階借用が at の時点で有効化済み（一時変数が使われた）でありうるか。
+    /// 作成位置から at までの経路のうち、一時変数の使用を通るものが1つでもあれば有効化済みとみなす
     fn is_activated(&self, li: usize, at: Loc) -> bool {
         let l = &self.loans[li];
         let Some(t) = l.temp else { return true };
-        // 同じブロック内で、作成位置から at までにその一時変数が使われていれば有効化済み
-        if l.loc.bb != at.bb {
-            return true;
-        }
-        let blk = &self.body.blocks[at.bb as usize];
-        for j in (l.loc.idx + 1)..at.idx.min(blk.stmts.len()) {
+        let uses_temp_stmt = |st: &Statement| -> bool {
             let mut used = false;
-            if let StmtKind::Assign(_, rv) = &blk.stmts[j].kind {
+            if let StmtKind::Assign(_, rv) = &st.kind {
                 visit_rvalue_places(rv, &mut |p| {
                     if p.local == t {
                         used = true
                     }
                 });
             }
-            if used {
+            used
+        };
+        let uses_temp_term = |tm: &Terminator| -> bool {
+            let mut used = false;
+            visit_term_places(tm, &mut |p| {
+                if p.local == t {
+                    used = true
+                }
+            });
+            used
+        };
+        let nb = self.body.blocks.len();
+        let mut visited = vec![[false; 2]; nb];
+        let mut work: Vec<(BB, usize, bool)> = vec![(l.loc.bb, l.loc.idx + 1, false)];
+        let mut steps = 0usize;
+        while let Some((bb, start, used0)) = work.pop() {
+            steps += 1;
+            if steps > 4 * nb + 16 {
                 return true;
+            }
+            let blk = &self.body.blocks[bb as usize];
+            let mut used = used0;
+            let mut stopped = false;
+            for j in start..blk.stmts.len() {
+                if bb == at.bb && j == at.idx {
+                    if used {
+                        return true;
+                    }
+                    stopped = true;
+                    break;
+                }
+                if uses_temp_stmt(&blk.stmts[j]) {
+                    used = true;
+                }
+            }
+            if stopped {
+                continue;
+            }
+            if bb == at.bb && at.idx >= blk.stmts.len() && start <= blk.stmts.len() {
+                if used {
+                    return true;
+                }
+                continue;
+            }
+            if let Some(tm) = &blk.term {
+                if uses_temp_term(tm) {
+                    used = true;
+                }
+                for succ in tm.successors() {
+                    let k = if used { 1 } else { 0 };
+                    if !visited[succ as usize][k] {
+                        visited[succ as usize][k] = true;
+                        work.push((succ, 0, used));
+                    }
+                }
             }
         }
         false
@@ -1849,8 +1897,103 @@ enum Access {
 // ================= drop elaboration =================
 
 /// 初期化状態に応じて Drop を削除・条件付き化する（詳細設計書 6.3）
+/// 一部のフィールドだけがムーブされた値の Drop を、フィールドごとの Drop に開く。
+/// 構造体・タプルは各フィールドを順に、列挙型は判別値で分岐して該当バリアントのフィールドを解放する。
+/// 開いた Drop は次の周回で再び解析され、ムーブ済みのものは取り除かれる。変更があれば true
+fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
+    let mut md = MoveData::new(body);
+    let entry = init_dataflow(body, &mut md);
+    let env = tcx.param_env(body.owner);
+    let mut opened: Vec<(BB, Place, BB, Span)> = vec![];
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let Some(Terminator { kind: TermKind::Drop { place, target }, span }) = &blk.term else { continue };
+        let Some(mp) = md.path_of(place, false) else { continue };
+        if md.paths[mp].children.is_empty() {
+            continue;
+        }
+        let mut s = entry[bi].clone();
+        let mut ia = InitAnalysis { md: &mut md };
+        for st in &blk.stmts {
+            ia.stmt(&mut s, st);
+        }
+        let mut d = vec![];
+        md.descendants(mp, &mut d);
+        let any_init = d.iter().any(|x| s.maybe_init.contains(*x));
+        let all_init = d.iter().all(|x| !s.maybe_uninit.contains(*x));
+        // 全体がムーブされた可能性がある場合は従来どおりフラグで扱う
+        if !any_init || all_init || s.whole_uninit.contains(mp) {
+            continue;
+        }
+        let t = place_ty(body, tcx, place);
+        let ok = match t.kind() {
+            TyKind::Adt(def, _) => tcx.drop_impl_of(*def).is_none(),
+            TyKind::Tuple(_) | TyKind::Closure(..) => true,
+            _ => false,
+        };
+        if ok {
+            opened.push((bi as BB, place.clone(), *target, *span));
+        }
+    }
+    if opened.is_empty() {
+        return false;
+    }
+    for (bi, place, target, span) in opened {
+        let t = place_ty(body, tcx, &place);
+        // フィールドの Drop を後ろから連ねる
+        let chain = |body: &mut Body, base: &Place, fields: Vec<(u32, Ty)>, target: BB| -> BB {
+            let mut next = target;
+            for (i, ft) in fields.into_iter().rev() {
+                if !tcx.may_need_drop(&ft) {
+                    continue;
+                }
+                let b = body.blocks.len() as BB;
+                body.blocks.push(BlockData { stmts: vec![], term: Some(Terminator { kind: TermKind::Drop { place: base.field(i, ft), target: next }, span }), is_unsafe: false });
+                next = b;
+            }
+            next
+        };
+        // クロージャの環境は捕捉した値のタプルとして開く
+        let t = t.closure_env_tuple().unwrap_or(t);
+        match t.kind() {
+            TyKind::Tuple(v) => {
+                let fs: Vec<(u32, Ty)> = v.iter().enumerate().map(|(i, x)| (i as u32, x.clone())).collect();
+                let first = chain(body, &place, fs, target);
+                body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(first), span });
+            }
+            TyKind::Adt(def, substs) => {
+                let a = tcx.adt(*def);
+                let field_tys = |vi: usize| -> Vec<(u32, Ty)> {
+                    a.variants[vi].fields.iter().enumerate().map(|(i, f)| (i as u32, tcx.normalize_concrete_env(&subst(&f.ty, substs), &env))).collect()
+                };
+                if !a.is_enum {
+                    let first = chain(body, &place, field_tys(0), target);
+                    body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(first), span });
+                } else {
+                    let mut arms = vec![];
+                    for vi in 0..a.variants.len() {
+                        let base = place.project(Proj::Downcast(vi as u32));
+                        let first = chain(body, &base, field_tys(vi), target);
+                        arms.push((vi as u128, first));
+                    }
+                    body.locals.push(LocalDecl { ty: Ty::int(IntTy::U32), mutable: true, name: None, span: Span::DUMMY, is_user: false });
+                    let d = (body.locals.len() - 1) as Local;
+                    let blk = &mut body.blocks[bi as usize];
+                    blk.stmts.push(Statement { kind: StmtKind::Assign(Place::local(d), Rvalue::Discriminant(place.clone())), span });
+                    blk.term = Some(Terminator { kind: TermKind::SwitchInt { discr: Operand::Copy(Place::local(d)), targets: arms, otherwise: target }, span });
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
-    let mut md = MoveData::new(tcx, body);
+    let mut rounds = 0;
+    while rounds < 8 && open_partial_drops(tcx, body) {
+        rounds += 1;
+    }
+    let mut md = MoveData::new(body);
     let entry = init_dataflow(body, &mut md);
     // 各 Drop 位置の状態
     let mut plans: Vec<(BB, DropPlan)> = vec![];
@@ -1879,25 +2022,18 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
         } else if all_init {
             // 無条件に解放
         } else {
-            // 部分的にムーブされた値は、フィールドごとに（無条件・フラグ付き・なし）解放する
-            let mut parts = vec![];
-            split_drop(tcx, body, &md, &s, mp, &mut parts);
-            plans.push((bi as BB, DropPlan::Split(parts, *target)));
+            let partial = d.len() > 1 && !s.maybe_uninit.contains(mp) || md.paths[mp].children.iter().any(|c| s.maybe_uninit.contains(*c) && s.maybe_init.contains(mp));
+            let _ = partial;
+            plans.push((bi as BB, DropPlan::Flag(mp)));
         }
     }
     // 条件付きのものはフラグを用意する
     let mut flags: HashMap<usize, Local> = HashMap::new();
     for (_, p) in &plans {
-        let mut need = vec![];
-        match p {
-            DropPlan::Flag(mp) => need.push(*mp),
-            DropPlan::Split(parts, _) => need.extend(parts.iter().filter(|x| x.1).map(|x| x.0)),
-            DropPlan::Remove(_) => {}
-        }
-        for mp in need {
-            if !flags.contains_key(&mp) {
+        if let DropPlan::Flag(mp) = p {
+            if !flags.contains_key(mp) {
                 body.locals.push(LocalDecl { ty: Ty::bool(), mutable: true, name: None, span: Span::DUMMY, is_user: false });
-                flags.insert(mp, (body.locals.len() - 1) as Local);
+                flags.insert(*mp, (body.locals.len() - 1) as Local);
             }
         }
     }
@@ -1907,31 +2043,6 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
             DropPlan::Remove(t) => {
                 let span = blk.term().span;
                 blk.term = Some(Terminator { kind: TermKind::Goto(*t), span });
-            }
-            DropPlan::Split(parts, target) => {
-                // 後ろから連鎖を作る：各フィールドの解放（フラグ付きなら分岐）を順にたどって target へ
-                let span = blk.term().span;
-                let mut next = *target;
-                for (mp, flagged) in parts.iter().rev() {
-                    let place = md.paths[*mp].place.clone();
-                    let drop_bb = body.blocks.len() as BB;
-                    body.blocks.push(BlockData { stmts: vec![], term: Some(Terminator { kind: TermKind::Drop { place, target: next }, span }), is_unsafe: false });
-                    next = drop_bb;
-                    if *flagged {
-                        let sw = body.blocks.len() as BB;
-                        body.blocks.push(BlockData {
-                            stmts: vec![],
-                            term: Some(Terminator {
-                                kind: TermKind::SwitchInt { discr: Operand::Copy(Place::local(flags[mp])), targets: vec![(0, drop_bb_target(&body.blocks[drop_bb as usize]))], otherwise: drop_bb },
-                                span,
-                            }),
-                            is_unsafe: false,
-                        });
-                        next = sw;
-                    }
-                }
-                let blk = &mut body.blocks[*bi as usize];
-                blk.term = Some(Terminator { kind: TermKind::Goto(next), span });
             }
             DropPlan::Flag(mp) => {
                 let flag = flags[mp];
@@ -2053,49 +2164,6 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
 enum DropPlan {
     Remove(BB),
     Flag(usize),
-    /// 部分的に初期化された値：（パス, フラグが必要か）の列を順に解放して、最後に BB へ
-    Split(Vec<(usize, bool)>, BB),
-}
-
-fn drop_bb_target(b: &BlockData) -> BB {
-    match &b.term().kind {
-        TermKind::Drop { target, .. } => *target,
-        _ => unreachable!(),
-    }
-}
-
-/// 部分的に初期化された値の解放を、フィールドごとの解放に分ける
-fn split_drop(tcx: &Tcx, body: &Body, md: &MoveData, s: &InitState, mp: usize, out: &mut Vec<(usize, bool)>) {
-    let mut d = vec![];
-    md.descendants(mp, &mut d);
-    if !d.iter().any(|x| s.maybe_init.contains(*x)) {
-        return;
-    }
-    let ty = place_ty(body, tcx, &md.paths[mp].place);
-    if !tcx.may_need_drop(&ty) {
-        return;
-    }
-    if d.iter().all(|x| !s.maybe_uninit.contains(*x)) {
-        out.push((mp, false));
-        return;
-    }
-    // 子が部分的に初期化されていて、型自身に Drop の実装がなければフィールドに分ける
-    let has_drop_impl = matches!(ty.kind(), TyKind::Adt(a, _) if tcx.drop_impl_of(*a).is_some());
-    // フィールドの宣言順に解放する
-    let mut children = md.paths[mp].children.clone();
-    children.sort_by_key(|c| md.paths[*c].fields.last().copied().unwrap_or(0));
-    let partial_children = children.iter().any(|c| {
-        let mut cd = vec![];
-        md.descendants(*c, &mut cd);
-        cd.iter().any(|x| s.maybe_uninit.contains(*x))
-    });
-    if !children.is_empty() && !has_drop_impl && partial_children {
-        for c in children {
-            split_drop(tcx, body, md, s, c, out);
-        }
-    } else {
-        out.push((mp, true));
-    }
 }
 
 pub fn borrowck_all(tcx: &mut Tcx) {

@@ -1,0 +1,165 @@
+//! mDNS（RFC 6762）で使う DNS メッセージの最小限の符号化・復号（詳細設計書 6.5）。
+//! 外部入力なので、名前の圧縮ポインタの循環・長さの超過を拒否する。
+
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_TXT: u16 = 16
+pub const CLASS_IN: u16 = 1
+
+@derive(Debug, Clone, Eq)
+pub struct Record {
+    pub name: String
+    pub ty: u16
+    pub data: Vec[u8]
+}
+
+@derive(Debug, Clone, Eq)
+pub struct Message {
+    pub response: bool
+    pub questions: Vec[(String, u16)]
+    pub answers: Vec[Record]
+}
+
+fn put16(o: &mut Vec[u8], v: u16) { o.push((v >> 8) as u8); o.push(v as u8) }
+fn put32(o: &mut Vec[u8], v: u32) { o.push((v >> 24) as u8); o.push((v >> 16) as u8); o.push((v >> 8) as u8); o.push(v as u8) }
+
+pub fn encode_name(o: &mut Vec[u8], name: &str) {
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        let b = label.as_bytes()
+        let n = if b.len() > 63 { 63 } else { b.len() }
+        o.push(n as u8)
+        o.extend_from_slice(&b[0..n])
+    }
+    o.push(0u8)
+}
+
+/// TXT の文字列（各 255 バイトまで）
+pub fn txt_data(strings: &[]String) -> Vec[u8] {
+    let mut o = Vec.new()
+    for s in strings.iter() {
+        let b = s.as_bytes()
+        let n = if b.len() > 255 { 255 } else { b.len() }
+        o.push(n as u8)
+        o.extend_from_slice(&b[0..n])
+    }
+    o
+}
+
+pub fn parse_txt(data: &[]u8) -> Vec[String] {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < data.len() {
+        let n = data[i] as usize
+        if i + 1 + n > data.len() { break }
+        out.push(String.from_utf8_lossy(&data[i + 1..i + 1 + n]))
+        i += 1 + n
+    }
+    out
+}
+
+impl Message {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut o = Vec.new()
+        put16(&mut o, 0)
+        put16(&mut o, if self.response { 33792u16 } else { 0u16 })
+        put16(&mut o, self.questions.len() as u16)
+        put16(&mut o, self.answers.len() as u16)
+        put16(&mut o, 0)
+        put16(&mut o, 0)
+        for q in self.questions.iter() {
+            encode_name(&mut o, q.0.as_str())
+            put16(&mut o, q.1)
+            put16(&mut o, CLASS_IN)
+        }
+        for a in self.answers.iter() {
+            encode_name(&mut o, a.name.as_str())
+            put16(&mut o, a.ty)
+            put16(&mut o, CLASS_IN)
+            put32(&mut o, 120)
+            put16(&mut o, a.data.len() as u16)
+            o.extend_from_slice(a.data.as_slice())
+        }
+        o
+    }
+
+    pub fn decode(b: &[]u8) -> Option[Message] {
+        if b.len() < 12 || b.len() > 9000 { return None }
+        let flags = rd16(b, 2)?
+        let qd = rd16(b, 4)? as usize
+        let an = rd16(b, 6)? as usize
+        if qd > 64 || an > 256 { return None }
+        let mut pos = 12usize
+        let mut questions = Vec.new()
+        let mut i = 0usize
+        while i < qd {
+            let (name, next) = read_name(b, pos)?
+            let ty = rd16(b, next)?
+            pos = next + 4
+            questions.push((name, ty))
+            i += 1
+        }
+        let mut answers = Vec.new()
+        i = 0
+        while i < an {
+            let (name, next) = read_name(b, pos)?
+            let ty = rd16(b, next)?
+            let len = rd16(b, next + 8)? as usize
+            let start = next + 10
+            if start + len > b.len() { return None }
+            let data = if ty == TYPE_PTR { let (n, _) = read_name(b, start)?; let mut d = Vec.new(); encode_name(&mut d, n.as_str()); d } else { Vec.from_slice(&b[start..start + len]) }
+            answers.push(Record { name: name, ty: ty, data: data })
+            pos = start + len
+            i += 1
+        }
+        Some(Message { response: (flags & 32768u16) != 0, questions: questions, answers: answers })
+    }
+}
+
+fn rd16(b: &[]u8, off: usize) -> Option[u16] {
+    if off + 2 > b.len() { return None }
+    Some(((b[off] as u16) << 8) | (b[off + 1] as u16))
+}
+
+/// 名前を読む。圧縮ポインタは後ろ向きのみ・最大 16 回まで（循環を防ぐ）
+fn read_name(b: &[]u8, start: usize) -> Option[(String, usize)] {
+    let mut out = String.new()
+    let mut pos = start
+    let mut end: Option[usize] = None
+    let mut jumps = 0
+    loop {
+        if pos >= b.len() { return None }
+        let n = b[pos] as usize
+        if n == 0 { if end.is_none() { end = Some(pos + 1) }; break }
+        if n & 192 == 192 {
+            if pos + 1 >= b.len() { return None }
+            let target = ((n & 63) << 8) | (b[pos + 1] as usize)
+            if target >= pos || jumps >= 16 { return None }
+            if end.is_none() { end = Some(pos + 2) }
+            pos = target
+            jumps += 1
+            continue
+        }
+        if n > 63 || pos + 1 + n > b.len() { return None }
+        if !out.is_empty() { out.push('.') }
+        out.push_str(String.from_utf8_lossy(&b[pos + 1..pos + 1 + n]).as_str())
+        if out.len() > 255 { return None }
+        pos += 1 + n
+    }
+    Some((out, end?))
+}
+
+@test
+fn dns_roundtrip() {
+    let m = Message { response: true, questions: Vec.new(), answers: Vec.from_slice(&[
+        Record { name: String.from("x1._fumi._udp.local"), ty: TYPE_TXT, data: txt_data(&[String.from("v=1"), String.from("p=4433")]) },
+        Record { name: String.from("_fumi._udp.local"), ty: TYPE_PTR, data: { let mut d = Vec.new(); encode_name(&mut d, "x1._fumi._udp.local"); d } }]) }
+    let e = m.encode()
+    let d = Message.decode(e.as_slice()).unwrap()
+    assert(d == m)
+    assert(parse_txt(d.answers[0].data.as_slice())[1].as_str() == "p=4433")
+    // 圧縮ポインタの循環は拒否する
+    let bad = [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 12u8, 0u8, 1u8, 0u8, 1u8]
+    assert(Message.decode(&bad).is_none())
+    let mut i = 0
+    while i < 2000 { let _ = Message.decode(fumi.proto.fuzz.mutate(e.as_slice()).as_slice()); i += 1 }
+}

@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""Fumi のエンドツーエンド試験（フェーズB）。
+
+実際の fumi プロセスを複数起動し、ループバック上の QUIC で通信させる。
+IPv6 を無効にしたカーネル（ipv6.disable=1）では msquic がデュアルスタックの
+ソケットを作れないため、tests/tools/v4shim.c を LD_PRELOAD で読み込む。
+
+  python3 tests/e2e.py [--bin target/debug/fumi] [scenario ...]
+"""
+import os, re, subprocess, sys, tempfile, threading, time, queue, shutil, socket, json, base64
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "target", "debug", "fumi")
+SHIM = os.path.join(ROOT, "target", "libv4shim.so")
+
+def ipv6_available():
+    return os.path.exists("/proc/net/if_inet6")
+
+class Peer:
+    def __init__(self, name, base, env_extra=None):
+        self.name = name
+        self.home = os.path.join(base, name)
+        self.env = dict(os.environ)
+        self.env["FUMI_HOME"] = self.home
+        self.env["FUMI_STAY"] = "1"
+        self.env["FUMI_ARGON2_MEM"] = "8388608"
+        self.env["TSR_BACKTRACE"] = "1"
+        # mDNS はループバックだけで行い、ポート開放は対応する試験以外では行わない
+        self.env["FUMI_SETTINGS"] = "mdns.iface=127.0.0.1;portmap.enabled=off"
+        if not ipv6_available():
+            self.env["LD_PRELOAD"] = SHIM
+        if env_extra:
+            self.env.update(env_extra)
+        self.proc = None
+        self.lines = []
+        self.q = queue.Queue()
+        self.port = None
+        self.idx = 0
+
+    def init(self):
+        out = subprocess.run([BIN, "init", "--name", self.name], env=self.env, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr + out.stdout
+        m = re.search(r"\[phrase\] (.+)", out.stdout)
+        self.phrase = m.group(1) if m else None
+        return out.stdout
+
+    def start(self, port=0):
+        self.proc = subprocess.Popen([BIN, "run", "--bind", "127.0.0.1", "--port", str(port)], env=self.env,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        threading.Thread(target=self._reader, daemon=True).start()
+        line = self.wait(r"\[ready\] .* port=(\d+)", 30)
+        self.port = int(re.search(r"port=(\d+)", line).group(1))
+        return self
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            line = line.rstrip("\n")
+            if os.environ.get("E2E_VERBOSE"):
+                print(f"  {self.name}| {line}", flush=True)
+            self.q.put(line)
+
+    def send(self, cmd):
+        if os.environ.get("E2E_VERBOSE"):
+            print(f"  {self.name}> {cmd}", flush=True)
+        self.proc.stdin.write(cmd + "\n")
+        self.proc.stdin.flush()
+
+    def wait(self, pattern, timeout=20):
+        """pattern に一致する行を待つ（以前に読んだ行も含めて探す）"""
+        rx = re.compile(pattern)
+        deadline = time.time() + timeout
+        while True:
+            while self.idx < len(self.lines):
+                l = self.lines[self.idx]
+                self.idx += 1
+                if rx.search(l):
+                    return l
+            left = deadline - time.time()
+            if left <= 0:
+                raise AssertionError(f"{self.name}: timed out waiting for /{pattern}/\n--- last output:\n" + "\n".join(self.lines[-30:]))
+            try:
+                self.lines.append(self.q.get(timeout=min(left, 0.5)))
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    raise AssertionError(f"{self.name}: process exited ({self.proc.returncode})\n" + "\n".join(self.lines[-30:]))
+
+    def ask(self, cmd, pattern, timeout=20):
+        self.send(cmd)
+        return self.wait(pattern, timeout)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.send("/quit")
+                self.proc.wait(timeout=10)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+
+
+def befriend(a, b):
+    """a が招待コードを作り、b が受け入れる"""
+    code = a.ask("/invite", r"\[invite\] (fumi:\S+)").split()[-1]
+    b.send(f"/accept {code}")
+    a.wait(rf"\[contact\] {b.name} を連絡先に追加しました", 30)
+    b.wait(rf"\[conn\] {a.name} direct", 30)
+
+
+def scenario_direct(base):
+    """1対1：招待、直接接続、送受信、到達・既読、編集・取り消し、安全番号、再起動後の継続"""
+    a = Peer("alice", base); b = Peer("bob", base)
+    a.init(); b.init()
+    a.start(); b.start()
+    try:
+        befriend(a, b)
+        b.send("/msg alice こんにちは、Fumi です")
+        a.wait(r"\[msg\] bob: こんにちは、Fumi です")
+        b.wait(r"\[status\] \w+ 到達 delivered")
+        sa = a.ask("/safety bob", r"\[safety\] bob ([\d ]+)").split("bob ")[1]
+        sb = b.ask("/safety alice", r"\[safety\] alice ([\d ]+)").split("alice ")[1]
+        assert sa == sb and len(sa.replace(" ", "")) == 60, (sa, sb)
+        a.send("/read bob")
+        b.wait(r"\[status\] \w+ 既読 read")
+        mid = a.ask("/msg bob 返信します", r"\[sent\] #(\w+)").split("#")[1]
+        b.wait(r"\[msg\] alice: 返信します")
+        a.send(f"/edit bob {mid} 返信しました")
+        b.wait(r"\[edit\] alice \w+: 返信しました")
+        a.send(f"/delete bob {mid}")
+        b.wait(r"\[delete\] alice")
+        b.send("/history alice")
+        b.wait(r"\[history\] #\w+ me: こんにちは、Fumi です \[既読 read\]")
+        # 再起動しても鍵と履歴が残り、続けて送れる
+        b.stop(); b.start()
+        b.wait(r"\[conn\] alice direct", 30)
+        b.send("/msg alice 再起動しました")
+        a.wait(r"\[msg\] bob: 再起動しました")
+        a.send("/search 再起動")
+        a.wait(r"\[found\] #\w+ 再起動しました")
+    finally:
+        a.stop(); b.stop()
+
+
+def scenario_relay_and_mailbox(base):
+    """中継（直接つながらない2台）と預かり配送（相手がオフライン）"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base)
+    for p in (a, b, c): p.init()
+    for p in (a, b, c): p.start()
+    try:
+        befriend(c, a)
+        befriend(c, b)
+        befriend(a, b)
+        # alice と bob の直接接続を禁止して NAT の内側を模擬する
+        a.ask("/set debug.deny_direct bob", r"\[set\]")
+        b.ask("/set debug.deny_direct alice", r"\[set\]")
+        a.ask("/set test.retry_secs 5", r"\[set\]")
+        b.ask("/set test.retry_secs 5", r"\[set\]")
+        b.stop(); b.start()
+        b.wait(r"\[conn\] carol direct", 30)
+        a.wait(r"\[conn\] bob offline", 30)
+        a.send("/msg bob 中継で届きますか")
+        b.wait(r"\[msg\] alice: 中継で届きますか", 40)
+        a.wait(r"\[conn\] bob relayed via carol", 40)
+        a.wait(r"\[status\] \w+ 到達 delivered", 40)
+        c.ask("/status", r"\[status\] .*reachable=true probes=[1-9]")
+        c.wait(r"\[relay\] (alice|bob): \d+ bytes")
+        # bob がオフラインの間に送ると carol が預かる
+        b.stop()
+        a.wait(r"\[conn\] bob offline \(relay closed\)", 20)
+        time.sleep(1)
+        a.send("/msg bob 預かってください")
+        a.wait(r"\[status\] \w+ 預かり中 deposited", 60)
+        # 送信者もオフラインにしてから受信者が起動する：carol の預かりから受け取る
+        a.stop()
+        b.start()
+        b.wait(r"\[msg\] alice: 預かってください", 60)
+        # 到達確認も預かり配送で送信者へ届く
+        time.sleep(2)
+        b.stop()
+        a.start()
+        a.wait(r"\[status\] \w+ 到達 delivered", 60)
+        c.ask("/status", r"\[status\]")
+    finally:
+        for p in (a, b, c): p.stop()
+
+
+def scenario_group(base):
+    """グループ：作成、送受信、メンバーの追加・削除（削除後は読めない）"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base); d = Peer("dave", base)
+    for p in (a, b, c, d): p.init()
+    for p in (a, b, c, d): p.start()
+    try:
+        befriend(a, b)
+        befriend(a, c)
+        befriend(a, d)
+        a.send("/group create team bob,carol")
+        a.wait(r"\[group\] team を作成しました")
+        b.wait(r"\[group\] team に参加しました", 30)
+        c.wait(r"\[group\] team に参加しました", 30)
+        time.sleep(2)
+        a.send("/gmsg team みなさんこんにちは")
+        b.wait(r"\[gmsg\] team/alice: みなさんこんにちは", 30)
+        c.wait(r"\[gmsg\] team/alice: みなさんこんにちは", 30)
+        # 連絡先でないメンバー同士（bob と carol）もグループの中で通信できる
+        b.send("/gmsg team bob です")
+        c.wait(r"\[gmsg\] team/bob: bob です", 40)
+        a.wait(r"\[gmsg\] team/bob: bob です", 40)
+        a.send("/group add team dave")
+        d.wait(r"\[group\] team に参加しました", 30)
+        time.sleep(2)
+        a.send("/group remove team carol")
+        c.wait(r"\[group\] team から外れました", 30)
+        time.sleep(3)
+        a.send("/gmsg team carol 抜きで")
+        b.wait(r"\[gmsg\] team/alice: carol 抜きで", 30)
+        d.wait(r"\[gmsg\] team/alice: carol 抜きで", 30)
+        time.sleep(3)
+        assert not any("carol 抜きで" in l for l in c.lines + list(c.q.queue)), "removed member must not read new messages"
+    finally:
+        for p in (a, b, c, d): p.stop()
+
+
+def scenario_restore(base):
+    """復旧フレーズから同じ ID を復元できる"""
+    a = Peer("alice", base)
+    a.init()
+    phrase = a.phrase
+    a.start()
+    me1 = a.ask("/me", r"\[me\] alice id=(\w+)")
+    a.stop()
+    r = Peer("restored", base)
+    out = subprocess.run([BIN, "init", "--name", "alice2", "--restore"], env=r.env, input=phrase + "\n", capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    id1 = re.search(r"id=(\w+)", me1).group(1)
+    assert id1 in out.stdout, (id1, out.stdout)
+
+
+def scenario_files(base):
+    """ファイル：自動受信（50MB 未満）、承認が必要な大きなファイル、内容の一致、名前の無害化、実行形式の警告"""
+    import hashlib
+    dl_a = os.path.join(base, "dl-alice"); dl_b = os.path.join(base, "dl-bob")
+    a = Peer("alice", base, {"FUMI_DOWNLOADS": dl_a}); b = Peer("bob", base, {"FUMI_DOWNLOADS": dl_b})
+    a.init(); b.init(); a.start(); b.start()
+    try:
+        befriend(a, b)
+        small = os.path.join(base, "報告書.pdf")
+        with open(small, "wb") as f: f.write(os.urandom(3 * 1048576 + 12345))
+        a.send(f"/send bob {small}")
+        b.wait(r"\[file\] alice: 報告書.pdf \(3\.0MB\)")
+        b.wait(r"\[file\] 報告書.pdf を受信しました", 60)
+        a.wait(r"\[file\] 報告書.pdf が bob に届きました", 30)
+        got = open(os.path.join(dl_b, "報告書.pdf"), "rb").read()
+        assert hashlib.sha256(got).digest() == hashlib.sha256(open(small, "rb").read()).digest()
+        # 実行形式は警告する
+        exe = os.path.join(base, "setup.jpg.exe")
+        with open(exe, "wb") as f: f.write(b"MZ" + os.urandom(1000))
+        a.send(f"/send bob {exe}")
+        b.wait(r"\[warn\] setup.jpg.exe は実行形式です")
+        b.wait(r"\[file\] setup.jpg.exe を受信しました", 30)
+        # 50MB 以上は承認を待つ
+        big = os.path.join(base, "big.bin")
+        with open(big, "wb") as f:
+            for _ in range(55): f.write(os.urandom(1048576))
+        b.send(f"/send alice {big}")
+        line = a.wait(r"/getfile (\w+)", 30)
+        fid = re.search(r"/getfile (\w+)", line).group(1)
+        time.sleep(1)
+        assert not os.path.exists(os.path.join(dl_a, "big.bin"))
+        a.send(f"/getfile {fid}")
+        # 途中で受信側を止め、再起動後に受信済みの断片から再開する（F-F-02）
+        a.wait(r"\[file\] big.bin 10/55", 60)
+        a.proc.kill(); a.proc.wait(); a.proc = None
+        assert not os.path.exists(os.path.join(dl_a, "big.bin")), "killed too late"
+        mark = len(a.lines)
+        a.start()
+        a.wait(r"\[file\] big.bin を受信しました", 120)
+        after = [int(m.group(1)) for m in (re.search(r"big.bin (\d+)/55", l) for l in a.lines[mark:]) if m]
+        assert after and after[0] > 10, after
+        b.wait(r"\[file\] big.bin が alice に届きました", 30)
+        assert hashlib.sha256(open(os.path.join(dl_a, "big.bin"), "rb").read()).digest() == hashlib.sha256(open(big, "rb").read()).digest()
+    finally:
+        a.stop(); b.stop()
+
+
+def scenario_recovery(base):
+    """端末の紛失→復旧フレーズで復元（連絡先一覧は連絡先が預かる）、履歴の暗号化バックアップ、ID の作り直し"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base)
+    for p in (a, b, c): p.init()
+    for p in (a, b, c): p.start()
+    try:
+        befriend(a, b)
+        befriend(a, c)
+        b.send("/msg alice 紛失前のメッセージ")
+        a.wait(r"\[msg\] bob: 紛失前のメッセージ")
+        bk = os.path.join(base, "alice.fumibak")
+        a.ask(f"/backup export {bk} correct-horse-battery", r"\[backup\] export ok")
+        a.ask("/backup contacts", r"\[backup\]")
+        time.sleep(3)
+        phrase = a.phrase
+        a.stop()
+        shutil.rmtree(a.home)
+        # 新しい端末：復旧フレーズと、知っている端末（bob）のアドレスだけで復元する
+        n = Peer("alice", base)
+        out = subprocess.run([BIN, "init", "--name", "alice", "--restore", "--peer", f"127.0.0.1:{b.port}"], env=n.env, input=phrase + "\n", capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stdout + out.stderr
+        n.start()
+        n.wait(r"\[restore\] 連絡先 2 件を復元しました", 90)
+        b.wait(r"alice の鍵が変わりました", 60)
+        n.ask(f"/backup import {bk} correct-horse-battery", r"\[backup\] import ok")
+        n.send("/history bob")
+        n.wait(r"\[history\] #\w+ bob: 紛失前のメッセージ")
+        n.send("/msg bob 復元しました")
+        b.wait(r"\[msg\] alice: 復元しました", 60)
+        b.send("/msg alice おかえり")
+        n.wait(r"\[msg\] bob: おかえり", 60)
+        # ID の作り直し：旧 ID の署名付きで通知され、連絡先は新しい ID でやり取りを続けられる
+        c.send("/newid confirm")
+        c.wait(r"\[me\] 新しい ID")
+        n.wait(r"carol の ID が作り直されました", 60)
+        c.send("/msg alice 新しい ID です")
+        n.wait(r"\[msg\] carol: 新しい ID です", 60)
+    finally:
+        for p in (b, c): p.stop()
+        try: n.stop()
+        except Exception: pass
+
+
+def scenario_lan(base):
+    """同じ LAN での発見（mDNS、ID は載せない）と、近くの端末一覧からの追加（双方の承認）"""
+    a = Peer("alice", base); b = Peer("bob", base); c = Peer("carol", base)
+    for p in (a, b, c): p.init()
+    a.start(); b.start()
+    try:
+        befriend(a, b)
+        b.stop()
+        # bob は新しいポートで起動し、自分からは接続しない。alice は mDNS の告知で bob を見つける
+        b.env["FUMI_SETTINGS"] += ";debug.no_startup_dial=on"
+        b.start()
+        # どちらかが相手の告知を先に受け取り、LAN 内で直接接続する
+        deadline = time.time() + 30
+        found = False
+        while time.time() < deadline and not found:
+            for p, other in ((a, "bob"), (b, "alice")):
+                try:
+                    p.wait(rf"\[lan\] {other} を同じ LAN で見つけました", 0.5); found = True; break
+                except AssertionError:
+                    pass
+        assert found, "no LAN discovery"
+        time.sleep(1)
+        a.ask("/contacts", r"\[contact\] bob \w+.* direct", 10)
+        c.start()
+        c.ask("/nearby on", r"\[nearby\] on")
+        a.wait(r"\[nearby\] carol", 30)
+        a.ask("/nearby add carol", r"申し出を送りました")
+        c.wait(r"\[nearby\] alice .*が連絡先の追加を求めています", 20)
+        c.send("/nearby accept alice")
+        c.wait(r"\[contact\] alice を連絡先に追加しました", 30)
+        a.send("/msg carol 近くから追加しました")
+        c.wait(r"\[msg\] alice: 近くから追加しました", 30)
+    finally:
+        for p in (a, b, c): p.stop()
+
+
+def scenario_portmap(base):
+    """ルーターのポート開放：UPnP-IGD、PCP、NAT-PMP（模擬ゲートウェイ）"""
+    tool = os.path.join(ROOT, "tests", "tools", "fake_gateway.py")
+    a = Peer("alice", base)
+    a.env["FUMI_SETTINGS"] = "mdns.iface=127.0.0.1;nat.gateway=127.0.0.1;portmap.enabled=on"
+    a.init()
+    for mode, method, delta in (("upnp", "UPnP-IGD", 0), ("pcp", "PCP", 1000), ("natpmp", "NAT-PMP", 2000)):
+        gw = subprocess.Popen([sys.executable, tool, "--mode", mode], stdout=subprocess.PIPE, text=True)
+        assert gw.stdout.readline().strip() == "ready"
+        try:
+            if a.proc is None:
+                a.start()
+            else:
+                a.send("/portmap")
+            line = a.wait(rf"\[nat\] .*203\.0\.113\.7:(\d+) \({method}\)", 30)
+            port = int(re.search(r"203\.0\.113\.7:(\d+)", line).group(1))
+            assert port == a.port + delta, (port, a.port)
+            req = gw.stdout.readline()
+            assert str(a.port) in req, req
+            a.send("/me")
+            a.wait(rf"\[me\] .*addrs=203\.0\.113\.7:{port}")
+        finally:
+            gw.kill(); gw.wait()
+    a.stop()
+
+
+class Rpc:
+    """コアの JSON-RPC（Unix ドメインソケット、改行区切り）"""
+    def __init__(self, path, role="ui", hello=True):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+        self.s.settimeout(30)
+        self.buf = b""
+        self.next = 1
+        self.events = []
+        if hello:
+            self.call("session.hello", {"role": role})
+
+    def _line(self):
+        while b"\n" not in self.buf:
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError("rpc connection closed")
+            self.buf += d
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def raw(self, text):
+        self.s.sendall(text.encode() + b"\n")
+        return self._line()
+
+    def request(self, method, params=None):
+        i = self.next; self.next += 1
+        self.s.sendall(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}).encode() + b"\n")
+        while True:
+            v = self._line()
+            if "method" in v and "id" not in v:
+                self.events.append(v); continue
+            if v.get("id") == i:
+                return v
+
+    def call(self, method, params=None):
+        v = self.request(method, params)
+        if "error" in v:
+            raise AssertionError(f"{method}: {v['error']}")
+        return v["result"]
+
+    def error(self, method, params=None):
+        v = self.request(method, params)
+        assert "error" in v, f"{method} should fail: {v}"
+        return v["error"]["code"]
+
+    def event(self, method, pred=lambda p: True, timeout=30):
+        deadline = time.time() + timeout
+        while True:
+            for k, e in enumerate(self.events):
+                if e["method"] == method and pred(e["params"]):
+                    return self.events.pop(k)["params"]
+            left = deadline - time.time()
+            if left <= 0:
+                raise AssertionError(f"timed out waiting for event {method}; got {[e['method'] for e in self.events]}")
+            self.s.settimeout(left)
+            try:
+                v = self._line()
+            except socket.timeout:
+                continue
+            finally:
+                self.s.settimeout(30)
+            if "method" in v and "id" not in v:
+                self.events.append(v)
+
+    def close(self):
+        self.s.close()
+
+
+def b64d(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def qr_text(png_b64):
+    """QR の PNG を読む（OpenCV があれば）。なければ None"""
+    try:
+        import cv2, numpy
+    except ImportError:
+        return None
+    img = cv2.imdecode(numpy.frombuffer(b64d(png_b64), numpy.uint8), cv2.IMREAD_GRAYSCALE)
+    t, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+    return t
+
+
+def scenario_rpc(base):
+    """画面用 JSON-RPC（13章）：認証と役割、会話・メッセージ・イベント、招待と QR、安全番号、再認証、グループ、設定、誤り応答"""
+    env = {"FUMI_RPC_ANY_CLIENT": "1"}
+    a = Peer("alice", base, env); a.init(); a.start()
+    b = Peer("bob", base); b.init(); b.start()
+    sock = os.path.join(a.home, "fumi.sock")
+    ui = Rpc(sock)
+    me = ui.call("me.get")
+    assert me["name"] == "alice" and len(b64d(me["id_key"])) == 32
+    # 誤り応答（JSON-RPC と 14.2 のコード）
+    assert ui.raw("{nope")["error"]["code"] == -32700
+    assert ui.error("no.such") == -32601
+    assert ui.error("messages.page", {}) == -32602
+    r = ui.request("messages.send", {"conv": "AAAA", "text": "x"})
+    assert r["error"]["code"] == 1004 and r["error"]["data"]["message_id"] == "error-1004"
+    # hello の前は呼べない、監視プロセスは system.* と update.* だけ
+    raw = Rpc(sock, hello=False)
+    assert raw.error("contacts.list") == 3004
+    guard = Rpc(sock, role="guard")
+    assert guard.error("contacts.list") == 3004
+    assert guard.call("system.ping")["version"]
+    assert guard.call("update.status")["current"]
+    # 招待（QR 付き）を画面から作り、bob が受け入れる
+    inv = ui.call("contacts.invite.create", {"expires_sec": 3600})
+    assert inv["code"].startswith("fumi:") and inv["qr_png"]
+    q = qr_text(inv["qr_png"])
+    # OpenCV の検出器は大きな QR をまれに見つけられない（空を返す）。読めたときは内容が一致すること
+    if q:
+        assert q == inv["code"].upper(), "QR does not decode to the invite code"
+        inv["code"] = q
+    b.send(f"/accept {inv['code']}")
+    b.wait(r"\[conn\] alice direct", 30)
+    contacts = []
+    for _ in range(100):
+        contacts = ui.call("contacts.list")
+        if contacts and contacts[0]["connection"] == "direct":
+            break
+        time.sleep(0.1)
+    assert contacts and contacts[0]["name"] == "bob", contacts
+    bob = contacts[0]
+    ui.event("connection.status", lambda p: p["id_key"] == bob["id_key"])
+    # 受信のイベントと、画面からの送信・状態の変化
+    b.send("/msg alice こんにちは from bob")
+    ev = ui.event("message.received", lambda p: p["message"]["text"] == "こんにちは from bob")
+    assert ev["conv"] == bob["conv"] and not ev["message"]["mine"] and ev["message"]["sender_name"] == "bob"
+    # 監視プロセスにも通知用に届く
+    guard.event("message.received", lambda p: p["message"]["text"] == "こんにちは from bob")
+    sent = ui.call("messages.send", {"conv": bob["conv"], "text": "hi bob, via RPC"})
+    b.wait(r"\[msg\] alice: hi bob, via RPC", 20)
+    ui.event("message.status", lambda p: p["msg_id"] == sent["msg_id"] and p["status"] == "delivered")
+    convs = ui.call("conversations.list")
+    assert convs[0]["conv"] == bob["conv"] and convs[0]["last"]["text"] == "hi bob, via RPC" and convs[0]["unread"] == 1, convs
+    page = ui.call("messages.page", {"conv": bob["conv"], "limit": 10})
+    assert [m["text"] for m in page] == ["hi bob, via RPC", "こんにちは from bob"], page
+    older = ui.call("messages.page", {"conv": bob["conv"], "before": page[0]["msg_id"]})
+    assert len(older) == 1 and older[0]["text"] == "こんにちは from bob"
+    ui.call("messages.markRead", {"conv": bob["conv"]})
+    assert ui.call("conversations.list")[0]["unread"] == 0
+    b.wait(r"\[status\] .* 既読 read", 20)
+    found = ui.call("messages.search", {"query": "via RPC"})
+    assert len(found) == 1 and found[0]["msg_id"] == sent["msg_id"]
+    ui.call("messages.edit", {"msg_id": sent["msg_id"], "text": "edited via RPC"})
+    b.wait(r"\[edit\] alice .*: edited via RPC", 20)
+    # 入力中
+    b.send("/typing alice on")
+    ui.event("typing", lambda p: p["on"] and p["conv"] == bob["conv"])
+    # 安全番号（QR 付き）と確認済み
+    sn = ui.call("contacts.safetyNumber", {"id_key": bob["id_key"]})
+    assert re.fullmatch(r"(\d{5} ){11}\d{5}", sn["number"]), sn["number"]
+    q = qr_text(sn["qr_png"])
+    if q:
+        assert q == "FUMI-SAFETY:" + sn["number"].replace(" ", "")
+    ui.call("contacts.setVerified", {"id_key": bob["id_key"], "verified": True})
+    assert ui.call("contacts.list")[0]["verified"]
+    # 復旧フレーズは再認証の印がなければ拒否（13.2）。印は1回だけ使える
+    assert ui.error("security.showRecoveryPhrase", {}) == 3003
+    tok = ui.call("security.reauth", {"confirm": True})["reauth_token"]
+    words = ui.call("security.showRecoveryPhrase", {"reauth_token": tok})["words"]
+    assert len(words) == 24 and " ".join(words) == a.phrase
+    assert ui.error("security.showRecoveryPhrase", {"reauth_token": tok}) == 3003
+    # 設定
+    ui.call("settings.set", {"key": "typing", "value": "off"})
+    assert ui.call("settings.get", {"key": "typing"})["value"] == "off"
+    assert ui.error("settings.set", {"key": "internal.update.manifest", "value": "x"}) == -32602
+    # グループ
+    g = ui.call("groups.create", {"name": "rpcgroup", "members": [bob["id_key"]]})
+    b.wait(r"\[group\] rpcgroup に参加しました", 30)
+    ui.call("messages.send", {"conv": g["group_id"], "text": "hello group"})
+    b.wait(r"\[gmsg\] rpcgroup/alice: hello group", 30)
+    b.send("/gmsg rpcgroup group reply")
+    ev = ui.event("message.received", lambda p: p["message"]["text"] == "group reply")
+    assert ev["conv"] == g["group_id"]
+    gl = ui.call("groups.list")
+    assert gl[0]["name"] == "rpcgroup" and gl[0]["me_admin"] and len(gl[0]["members"]) == 2
+    kinds = sorted(c["kind"] for c in ui.call("conversations.list"))
+    assert kinds == ["direct", "group"], kinds
+    # ファイル（画面から送る）
+    path = os.path.join(base, "note.txt")
+    with open(path, "w") as f:
+        f.write("file via rpc\n")
+    fo = ui.call("files.offer", {"conv": bob["conv"], "path": path})
+    b.wait(r"\[file\] note.txt を受信しました", 30)
+    fl = ui.call("files.list")
+    assert any(x["msg_id"] == fo["file_id"] and x["file"]["name"] == "note.txt" for x in fl)
+    st = ui.call("status.get")
+    assert st["direct"] == 1 and st["online"]
+    # ネットワークの変化（F-W-06）の再接続の経路
+    b.send("/netchange")
+    b.wait(r"\[net\] ネットワークの変化を検出しました", 10)
+    # 接続元の検査：Fumi の実行ファイル以外は受け付けない（FUMI_RPC_ANY_CLIENT なしの bob）
+    try:
+        x = Rpc(os.path.join(b.home, "fumi.sock"))
+        rejected = False
+    except (EOFError, ConnectionResetError, BrokenPipeError):
+        rejected = True
+    assert rejected, "a client outside the package must be rejected"
+    # fumi rpc（同じ実行ファイルなので受け付けられる）
+    out = subprocess.run([BIN, "--home", b.home, "rpc", "me.get"], env=b.env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and json.loads(out.stdout)["name"] == "bob", out.stdout + out.stderr
+    # system.shutdown で正常終了する
+    guard.call("system.shutdown")
+    a.proc.wait(timeout=20)
+    assert a.proc.returncode == 0
+    for c in (ui, guard, raw):
+        c.close()
+    b.stop()
+
+
+def wait_for(fn, timeout=30, what="condition"):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as e:  # 接続の作り直しの途中など
+            last = e
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for {what}: {last}")
+
+
+def rpc_try(sock, method, params=None, role="ui"):
+    c = Rpc(sock, role=role)
+    try:
+        return c.call(method, params)
+    finally:
+        c.close()
+
+
+def scenario_update(base):
+    """監視プロセスとアップデート（13.2）：GitHub（模擬）からの検知と取得、署名・巻き戻しの検証、
+    連絡先からの P2P 取得、通知、承認と適用（実行ファイルの置き換え）、コアの再起動（Supervisor）"""
+    import http.server
+    rel = os.path.join(base, "release"); os.makedirs(rel)
+    keyfile = os.path.join(base, "release.key")
+    pub = subprocess.run([BIN, "release", "keygen", keyfile], capture_output=True, text=True, timeout=30).stdout.strip()
+    assert len(b64d(pub)) == 32
+    # 新しい版のパッケージ（試験では同じ実行ファイル）
+    pkg = os.path.join(rel, "fumi-linux-x86_64")
+    shutil.copy(BIN, pkg)
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k): super().__init__(*a, directory=rel, **k)
+        def log_message(self, *a): pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    out = subprocess.run([BIN, "release", "sign", keyfile, "0.2.0", pkg, "--notes", "test release", "--critical", "--url-base", url],
+                         cwd=rel, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    with open(os.path.join(rel, "latest"), "w") as f:
+        json.dump({"tag_name": "v0.2.0", "assets": [
+            {"name": "fumi-release.json", "browser_download_url": f"{url}/fumi-release.json"},
+            {"name": "fumi-release.json.sig", "browser_download_url": f"{url}/fumi-release.json.sig"}]}, f)
+    # alice は監視プロセスの下で動く（実行ファイルは置き換えのため別の場所へ写す）
+    inst = os.path.join(base, "install"); os.makedirs(inst)
+    exe = os.path.join(inst, "fumi"); shutil.copy(BIN, exe)
+    notes = os.path.join(base, "notify.log")
+    env = {"FUMI_DEBUG_GUARD": "1", "FUMI_UPDATE_TRUST": pub, "FUMI_RPC_ANY_CLIENT": "1", "FUMI_NOTIFY_LOG": notes, "FUMI_UPDATE_CHECK_NOW": "1", "FUMI_NO_AUTOSTART": "1"}
+    a = Peer("alice", base, env); a.init()
+    a.env["FUMI_SETTINGS"] += f";update.source={url}/latest"
+    b = Peer("bob", base, {"FUMI_UPDATE_TRUST": pub}); b.init()
+    b.env["FUMI_SETTINGS"] += ";update.github=off"
+    guard = subprocess.Popen([exe, "--home", a.home, "guard", "--bind", "127.0.0.1"], env=a.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    glines = []
+    threading.Thread(target=lambda: [glines.append(l.rstrip()) for l in guard.stdout], daemon=True).start()
+    sock = os.path.join(a.home, "fumi.sock")
+    try:
+        try:
+            st = wait_for(lambda: (lambda s: s if s["available"] and s["available"]["downloaded"] else None)(rpc_try(sock, "update.status", role="guard")), 60, "update from GitHub")
+        except AssertionError as e:
+            raise AssertionError(f"{e}\n--- guard:\n" + "\n".join(glines[-30:]))
+        av = st["available"]
+        assert av["version"] == "0.2.0" and av["critical"] and av["notes"] == "test release" and av["source"] == "github", av
+        # 巻き戻し（古い版）と改ざんは受け付けない
+        out = subprocess.run([BIN, "release", "sign", keyfile, "0.0.9", pkg], cwd=base, capture_output=True, text=True, timeout=60)
+        old = open(os.path.join(base, "fumi-release.json"), "rb").read(); oldsig = open(os.path.join(base, "fumi-release.json.sig"), "rb").read()
+        g = Rpc(sock, role="guard")
+        assert g.call("update.offer", {"manifest": base64.urlsafe_b64encode(old).decode().rstrip("="), "sig": base64.urlsafe_b64encode(oldsig).decode().rstrip("=")})["accepted"] is False
+        bad = old.replace(b"0.0.9", b"9.9.9")
+        assert g.error("update.offer", {"manifest": base64.urlsafe_b64encode(bad).decode().rstrip("="), "sig": base64.urlsafe_b64encode(oldsig).decode().rstrip("=")}) == 3005
+        g.close()
+        # bob と連絡先になると、版の交換（VersionInfo）で bob も新版を知り、alice から直接取り寄せる
+        b.start()
+        inv = rpc_try(sock, "contacts.invite.create")
+        b.send(f"/accept {inv['code']}")
+        b.wait(r"\[update\] 新しい版 0.2.0 があります", 30)
+        b.wait(r"\[update\] 0.2.0 のパッケージを受け取りました", 60)
+        # 通知（監視プロセス）
+        b.send("/msg alice notify me")
+        wait_for(lambda: os.path.exists(notes) and "bob\tnotify me" in open(notes).read(), 30, "notification")
+        # Supervisor：コアが異常終了すると再起動する
+        pid1 = rpc_try(sock, "system.ping", role="guard")["pid"]
+        os.kill(pid1, 9)
+        pid2 = wait_for(lambda: (lambda p: p if p != pid1 else None)(rpc_try(sock, "system.ping", role="guard")["pid"]), 30, "core restart")
+        assert any("restarted" in l for l in glines), glines
+        # 承認すると、監視プロセスが実行ファイルを置き換えて再起動する
+        rpc_try(sock, "update.approve", {"version": "0.2.0"})
+        try:
+            wait_for(lambda: os.path.exists(exe + ".old"), 30, "executable replaced")
+        except AssertionError as e:
+            raise AssertionError(f"{e}\n--- guard:\n" + "\n".join(glines[-30:]))
+        guard.wait(timeout=30)
+        pid3 = wait_for(lambda: (lambda p: p if p not in (pid1, pid2) else None)(rpc_try(sock, "system.ping", role="guard")["pid"]), 30, "new core")
+        st = rpc_try(sock, "update.status", role="guard")
+        assert st["available"] is None, st
+        with open(exe, "rb") as f1, open(pkg, "rb") as f2:
+            assert f1.read() == f2.read()
+        assert "版 0.2.0 に更新しています" in open(notes).read()
+        rpc_try(sock, "system.shutdown", role="guard")
+        wait_for(lambda: not os.path.exists(sock) or subprocess.run(["pgrep", "-f", f"{a.home} guard"], capture_output=True).returncode != 0, 30, "guard exit")
+    finally:
+        subprocess.run(["pkill", "-f", f"--home {a.home}"], capture_output=True)
+        guard.kill() if guard.poll() is None else None
+        srv.shutdown()
+        b.stop()
+
+
+def scenario_passphrase(base):
+    """パスフレーズ（N-S-02）：設定（DB の鍵の掛け替え）、鍵の掛かった起動と画面からの解除、変更に再認証"""
+    a = Peer("alice", base, {"FUMI_RPC_ANY_CLIENT": "1"}); a.init(); a.start()
+    sock = os.path.join(a.home, "fumi.sock")
+    ui = Rpc(sock)
+    assert ui.error("security.setPassphrase", {"passphrase": "short"}) == 1001
+    ui.call("security.setPassphrase", {"passphrase": "correct horse battery"})
+    assert ui.call("me.get")["passphrase"]
+    # 変更・解除には再認証（パスフレーズ）が要る
+    assert ui.error("security.setPassphrase", {"passphrase": ""}) == 3003
+    assert ui.error("security.reauth", {"passphrase": "wrong one!!"}) == 3003
+    ui.call("system.shutdown") if False else None
+    ui.close()
+    a.stop()
+    # 環境変数なしで起動すると、解除を待つ
+    a.proc = subprocess.Popen([BIN, "run", "--bind", "127.0.0.1"], env=a.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    a.lines = []; a.idx = 0; a.q = queue.Queue()
+    threading.Thread(target=a._reader, daemon=True).start()
+    a.wait(r"\[locked\]", 20)
+    lk = Rpc(sock, hello=False)
+    assert lk.call("session.hello", {"role": "ui"})["locked"]
+    assert lk.error("contacts.list") == 3007
+    assert lk.error("security.unlock", {"passphrase": "nope nope"}) == 3003
+    lk.call("security.unlock", {"passphrase": "correct horse battery"})
+    a.wait(r"\[ready\]", 30)
+    ui = wait_for(lambda: Rpc(sock), 10, "reconnect")
+    assert ui.call("me.get")["name"] == "alice"
+    tok = ui.call("security.reauth", {"passphrase": "correct horse battery"})["reauth_token"]
+    ui.call("security.setPassphrase", {"passphrase": "", "reauth_token": tok})
+    assert not ui.call("me.get")["passphrase"]
+    ui.close()
+    a.stop()
+    a.start()
+    assert rpc_try(sock, "me.get")["name"] == "alice"
+    a.stop()
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase}
+
+def main():
+    global BIN
+    args = sys.argv[1:]
+    if "--bin" in args:
+        i = args.index("--bin"); BIN = os.path.abspath(args[i + 1]); del args[i:i + 2]
+    names = args or list(SCENARIOS)
+    failed = 0
+    for n in names:
+        base = tempfile.mkdtemp(prefix=f"fumi-e2e-{n}-")
+        t = time.time()
+        try:
+            SCENARIOS[n](base)
+            print(f"ok   {n} ({time.time() - t:.1f}s)")
+        except Exception as e:
+            failed += 1
+            print(f"FAIL {n}: {e}")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+if __name__ == "__main__":
+    main()

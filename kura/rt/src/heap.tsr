@@ -1,0 +1,91 @@
+//! ヒープ：2 の冪の大きさの区分ごとの空きリスト。区分の番号を各ブロックの前の 16 バイトに書く。
+//! 使い終わったブロックは同じ区分の空きリストに戻し、未使用の領域は先頭から切り出す
+
+static mut BASE: u64 = 0
+static mut END: u64 = 0
+static mut TOP: u64 = 0
+static mut FREE: [48]u64 = [0; 48]
+static mut USED: u64 = 0
+
+pub fn init(base: u64, len: u64) {
+    // SAFETY: 起動時に 1 回だけ、スレッドが 1 つのときに呼ぶ
+    unsafe { BASE = base; END = base + len; TOP = base }
+}
+
+pub fn used_bytes() -> u64 {
+    // SAFETY: 読むだけ
+    unsafe { USED }
+}
+
+fn class_of(n: u64) -> u64 {
+    let mut c: u64 = 4
+    while (1u64 << c) < n { c += 1 }
+    c
+}
+
+@export
+extern "C" fn malloc(size: usize) -> *mut u8 {
+    let need = size as u64 + 16
+    let c = class_of(need)
+    if c >= 48 { return 0 as *mut u8 }
+    // SAFETY: ヒープは BASE..END の読み書き可能な領域。単一スレッドで使う
+    unsafe {
+        let head = FREE[c as usize]
+        let blk = if head != 0 {
+            FREE[c as usize] = *(head as *const u64)
+            head
+        } else {
+            let sz = 1u64 << c
+            let b = (TOP + 15) & !15
+            if b + sz > END { return 0 as *mut u8 }
+            TOP = b + sz
+            b
+        }
+        *(blk as *mut u64) = c
+        USED += 1u64 << c
+        (blk + 16) as *mut u8
+    }
+}
+
+@export
+extern "C" fn free(p: *mut u8) {
+    if p.is_null() { return }
+    // SAFETY: p は malloc が返した値（16 バイト前に区分の番号がある）
+    unsafe {
+        let blk = (p as u64) - 16
+        let c = *(blk as *const u64)
+        if c >= 48 { return }
+        *(blk as *mut u64) = FREE[c as usize]
+        FREE[c as usize] = blk
+        USED -= 1u64 << c
+    }
+}
+
+@export
+extern "C" fn realloc(p: *mut u8, size: usize) -> *mut u8 {
+    if p.is_null() { return malloc(size) }
+    // SAFETY: p は malloc が返した値
+    unsafe {
+        let blk = (p as u64) - 16
+        let c = *(blk as *const u64)
+        let cap = (1u64 << c) - 16
+        if (size as u64) <= cap { return p }
+        let q = malloc(size)
+        if q.is_null() { return q }
+        std.intrinsics.copy_nonoverlapping(p as *const u8, q, cap as usize)
+        free(p)
+        q
+    }
+}
+
+@export
+extern "C" fn calloc(n: usize, size: usize) -> *mut u8 {
+    let total = n * size
+    let p = malloc(total)
+    if !p.is_null() {
+        let mut i = 0usize
+        // SAFETY: p は total バイト以上の領域
+        while i < total { unsafe { *p.add(i) = 0 }; i += 1 }
+    }
+    p
+}

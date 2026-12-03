@@ -1,0 +1,43 @@
+//! 入口：ヒープ・時計・ファイルシステム・引数を用意してから、プログラムの main（tsr_main）を呼ぶ
+
+use kura_libos.{io, server, rt}
+
+extern "C" {
+    fn tsr_main() -> i32
+}
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! {
+    if kura_rt.sys.child() {
+        // 子プロセス：標準エラー出力に書いて、異常終了として親に返す
+        let c = kura_rt.sys.child_state()
+        c.err.extend_from_slice(format("panic: {} at {}\n", msg, loc).as_bytes())
+        kura_rt.spawn.finish(101, c.out.as_slice(), c.err.as_slice(), &c.share)
+    }
+    io.puts("\npanic: ")
+    io.puts(msg)
+    io.puts(" at ")
+    io.puts(loc)
+    io.puts("\n")
+    rt.die(msg)
+}
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let _ = info
+    let i = server.info()
+    if i.heap_len == 0 { rt.die("kura_rt needs heap_mib in policy.toml") }
+    kura_rt.heap.init(i.heap_va, i.heap_len)
+    kura_rt.sys.init_clock()
+    kura_rt.fs.init()
+    if kura_rt.spawn.is_child() {
+        // 子プロセス：親から引数・環境変数・ファイルを受け取る。ネットワークは使わない
+        kura_rt.sys.init_child()
+    } else {
+        kura_rt.sys.init_args()
+        kura_rt.netclient.init()
+    }
+    // SAFETY: tsr_main はコンパイラが main から作る入口
+    let code = unsafe { tsr_main() }
+    kura_rt.sys.exit_code(code)
+}

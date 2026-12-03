@@ -235,6 +235,27 @@ pub struct Manifest {
     pub comptime_max_depth: Option<u32>,
     pub native_link: Vec<String>,
     pub native_search: Vec<String>,
+    /// ソースの場所（package.src。既定は src/）。同じソースを別の対象（Kura など）向けにビルドするマニフェストで使う
+    pub src_dir: PathBuf,
+    /// [target]：ベアメタル向けの出力（LR-01、LR-03）
+    pub target: Option<TargetSpec>,
+}
+
+/// `[target]` 節。kind = "kernel"（特権モード）| "freestanding"（OS なしのユーザプログラム）| "uefi"（UEFI アプリ）
+#[derive(Clone, Debug, Default)]
+pub struct TargetSpec {
+    pub kind: String,
+    pub linker_script: Option<PathBuf>,
+    pub asm: Vec<PathBuf>,
+    pub entry: Option<String>,
+    pub cflags: Vec<String>,
+    pub ldflags: Vec<String>,
+}
+
+impl TargetSpec {
+    pub fn triple(&self) -> &'static str {
+        if self.kind == "uefi" { "x86_64-unknown-windows" } else { "x86_64-unknown-none-elf" }
+    }
 }
 
 pub fn find_manifest(start: &Path) -> Option<PathBuf> {
@@ -299,6 +320,28 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     let ct = t.get("comptime").and_then(|v| v.as_table());
     let cti = |k: &str| ct.and_then(|c| c.get(k)).and_then(|x| x.as_int());
     let native = t.get("native").and_then(|v| v.as_table());
+    let target = match t.get("target").and_then(|v| v.as_table()) {
+        Some(tb) => {
+            let kind = tb.get("kind").and_then(|x| x.as_str()).unwrap_or("freestanding").to_string();
+            if !["kernel", "freestanding", "uefi"].contains(&kind.as_str()) {
+                return Err(format!("{}: unknown target.kind `{}` (kernel, freestanding or uefi)", path.display(), kind));
+            }
+            for k in tb.keys() {
+                if !["kind", "linker-script", "asm", "entry", "cflags", "ldflags"].contains(&k.as_str()) {
+                    return Err(format!("{}: unknown key `target.{}`", path.display(), k));
+                }
+            }
+            Some(TargetSpec {
+                kind,
+                linker_script: tb.get("linker-script").and_then(|x| x.as_str()).map(|s| dir.join(s)),
+                asm: tb.get("asm").map(|x| x.as_str_array()).unwrap_or_default().iter().map(|s| dir.join(s)).collect(),
+                entry: tb.get("entry").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                cflags: tb.get("cflags").map(|x| x.as_str_array()).unwrap_or_default(),
+                ldflags: tb.get("ldflags").map(|x| x.as_str_array()).unwrap_or_default(),
+            })
+        }
+        None => None,
+    };
     Ok(Manifest {
         dir: dir.to_path_buf(),
         name,
@@ -314,6 +357,8 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
         comptime_max_depth: cti("max_depth").map(|x| x as u32),
         native_link: native.and_then(|n| n.get("link")).map(|x| x.as_str_array()).unwrap_or_default(),
         native_search: native.and_then(|n| n.get("search")).map(|x| x.as_str_array()).unwrap_or_default(),
+        src_dir: dir.join(get("src").unwrap_or_else(|| "src".into())),
+        target,
     })
 }
 

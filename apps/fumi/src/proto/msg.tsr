@@ -1,0 +1,613 @@
+//! 通信メッセージの定義（詳細設計書 3章・5章）。キーは小さな整数。
+//! 復号関数は外部入力を受けるため、型・長さ・上限をすべて検査し、満たさなければ None を返す。
+
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.base.crypto
+
+pub const PROTOCOL_VERSION: u64 = 1
+/// Envelope 全体の上限（3.1）
+pub const MAX_ENVELOPE: usize = 65536
+pub const MAX_TEXT_CHARS: usize = 10000
+
+// Envelope の Kind
+pub const KIND_DIRECT: u64 = 0
+pub const KIND_GROUP: u64 = 1
+pub const KIND_CONTROL: u64 = 2
+pub const KIND_MAILBOX: u64 = 3
+
+// Payload の type（3.3）
+pub const T_TEXT: u64 = 1
+pub const T_EDIT: u64 = 2
+pub const T_DELETE: u64 = 3
+pub const T_RECEIPT: u64 = 4
+pub const T_TYPING: u64 = 5
+pub const T_FILE_OFFER: u64 = 6
+pub const T_GROUP_OP: u64 = 7
+pub const T_SENDER_KEY: u64 = 8
+pub const T_DEVICE_LIST: u64 = 9
+pub const T_PREKEY_REFRESH: u64 = 10
+pub const T_MAILBOX_HOLDERS: u64 = 11
+pub const T_RESEND_REQUEST: u64 = 12
+pub const T_DISAPPEAR: u64 = 13
+pub const T_BACKUP_DEPOSIT: u64 = 14
+/// 招待の受け入れ（X3DH の初回メッセージの中身。受け入れ側の情報を伝える）
+pub const T_HANDSHAKE: u64 = 15
+/// ID の作り直し（F-K-04）：旧 ID 鍵で署名した新しい ID の通知
+pub const T_ID_CHANGE: u64 = 16
+
+// 制御ストリームのフレーム（3.4）
+pub const F_HELLO: u64 = 1
+pub const F_PING: u64 = 2
+pub const F_PONG: u64 = 3
+pub const F_PUNCH: u64 = 4
+pub const F_RELAY_REQUEST: u64 = 5
+pub const F_RELAY_ACCEPT: u64 = 6
+pub const F_RELAY_REJECT: u64 = 7
+pub const F_RELAY_DATA: u64 = 8
+pub const F_DEPOSIT: u64 = 10
+pub const F_DEPOSIT_ACK: u64 = 11
+pub const F_FETCH: u64 = 12
+pub const F_FETCH_RESULT: u64 = 13
+pub const F_MAILBOX_ACK: u64 = 14
+pub const F_GROUP_SYNC: u64 = 15
+pub const F_VERSION_INFO: u64 = 16
+/// メッセージ用の単方向ストリームに入る Envelope
+pub const F_ENVELOPE: u64 = 20
+pub const F_GROUP_SYNC_DATA: u64 = 21
+/// 連絡先一覧のバックアップの受け取り（基本設計書 4.2 の復元）
+pub const F_BACKUP_FETCH: u64 = 22
+pub const F_BACKUP_DATA: u64 = 23
+/// 到達性の確認（詳細設計書 6.1）は DHT のメッセージで行う
+pub const F_RESERVED_24: u64 = 24
+/// 更新パッケージの要求（基本設計書 13.2 の手順 2：直接接続の連絡先から）
+pub const F_UPDATE_REQUEST: u64 = 25
+
+// Hello の対応機能
+pub const FEAT_RELAY: u64 = 1
+pub const FEAT_RELAY_ANYONE: u64 = 2
+pub const FEAT_MAILBOX: u64 = 3
+
+/// デバイス鍵のハッシュ先頭 8 バイト（3.1）
+pub fn device_ref(device_key: &crypto.Key) -> Vec[u8] {
+    let h = crypto.blake2b_32(device_key, b"fumi-devref-v1")
+    Vec.from_slice(&h[0..8])
+}
+
+fn sig_input(label: &str, body: &[]u8) -> Vec[u8] {
+    let mut m = Vec.from_slice(label.as_bytes())
+    m.push(0u8)
+    m.extend_from_slice(body)
+    m
+}
+
+/// 用途ラベル付きで署名する（同じ鍵の署名を別の目的に流用されないようにする）
+pub fn sign_labeled(k: &crypto.SignKey, label: &str, body: &[]u8) -> crypto.Sig {
+    k.sign(sig_input(label, body).as_slice())
+}
+pub fn verify_labeled(public: &[]u8, label: &str, body: &[]u8, sig: &[]u8) -> bool {
+    crypto.verify(public, sig_input(label, body).as_slice(), sig)
+}
+
+// ---------------------------------------------------------------- DeviceList（基本設計書 4.3）
+
+@derive(Debug, Clone, Eq)
+pub struct Device {
+    pub device_key: crypto.Key
+    pub added_at: u64
+    pub name: String
+}
+
+@derive(Debug, Clone, Eq)
+pub struct DeviceList {
+    pub id_key: crypto.Key
+    pub version: u64
+    pub devices: Vec[Device]
+    pub sig: Vec[u8]
+}
+
+impl DeviceList {
+    fn body(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, &self.id_key)
+        m.u(1, self.version)
+        let mut a = Vec.new()
+        for d in self.devices.iter() {
+            let mut dm = MapB.new()
+            dm.b(0, &d.device_key)
+            dm.u(1, d.added_at)
+            dm.t(2, d.name.as_str())
+            a.push(dm.build())
+        }
+        m.put(2, Cbor.Array(a))
+        m.encode()
+    }
+    pub fn signed(id: &crypto.SignKey, version: u64, devices: Vec[Device]) -> DeviceList {
+        let mut l = DeviceList { id_key: id.public, version: version, devices: devices, sig: Vec.new() }
+        l.sig = Vec.from_slice(&sign_labeled(id, "fumi-devlist-v1", l.body().as_slice()))
+        l
+    }
+    pub fn verify(&self) -> bool { verify_labeled(&self.id_key, "fumi-devlist-v1", self.body().as_slice(), self.sig.as_slice()) }
+    pub fn contains(&self, device_key: &crypto.Key) -> bool {
+        for d in self.devices.iter() { if d.device_key == *device_key { return true } }
+        false
+    }
+    pub fn first_device(&self) -> Option[crypto.Key] {
+        match self.devices.first() { Some(d) => Some(d.device_key), None => None }
+    }
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, &self.id_key)
+        m.u(1, self.version)
+        let mut a = Vec.new()
+        for d in self.devices.iter() {
+            let mut dm = MapB.new()
+            dm.b(0, &d.device_key)
+            dm.u(1, d.added_at)
+            dm.t(2, d.name.as_str())
+            a.push(dm.build())
+        }
+        m.put(2, Cbor.Array(a))
+        m.b(3, self.sig.as_slice())
+        m.build()
+    }
+    pub fn encode(&self) -> Vec[u8] { self.to_cbor().encode() }
+    /// 署名も検証する。1.0 では端末は1〜8台
+    pub fn from_cbor(c: &Cbor) -> Option[DeviceList] {
+        let id_key = c.key32(0)?
+        let version = c.uint(1)?
+        let arr = c.array(2)?
+        if arr.is_empty() || arr.len() > 8 { return None }
+        let mut devices = Vec.new()
+        for d in arr.iter() {
+            let name = d.text(2)?
+            if name.len() > 64 { return None }
+            devices.push(Device { device_key: d.key32(0)?, added_at: d.uint(1)?, name: name })
+        }
+        let l = DeviceList { id_key: id_key, version: version, devices: devices, sig: c.fixed(3, 64)? }
+        if !l.verify() { return None }
+        Some(l)
+    }
+    pub fn decode(b: &[]u8) -> Option[DeviceList] { DeviceList.from_cbor(&Cbor.decode(b).ok()?) }
+}
+
+// ---------------------------------------------------------------- 事前鍵（詳細設計書 4.3）
+
+@derive(Debug, Clone, Eq)
+pub struct SignedPrekey {
+    pub id: u64
+    pub public: crypto.Key
+    /// デバイス鍵による署名
+    pub sig: Vec[u8]
+}
+
+impl SignedPrekey {
+    fn body(id: u64, public: &crypto.Key) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.u(0, id)
+        m.b(1, public)
+        m.encode()
+    }
+    pub fn sign(device: &crypto.SignKey, id: u64, public: crypto.Key) -> SignedPrekey {
+        let sig = sign_labeled(device, "fumi-spk-v1", SignedPrekey.body(id, &public).as_slice())
+        SignedPrekey { id: id, public: public, sig: Vec.from_slice(&sig) }
+    }
+    pub fn verify(&self, device_key: &crypto.Key) -> bool {
+        verify_labeled(device_key, "fumi-spk-v1", SignedPrekey.body(self.id, &self.public).as_slice(), self.sig.as_slice())
+    }
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.u(0, self.id)
+        m.b(1, &self.public)
+        m.b(2, self.sig.as_slice())
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[SignedPrekey] {
+        Some(SignedPrekey { id: c.uint(0)?, public: c.key32(1)?, sig: c.fixed(2, 64)? })
+    }
+}
+
+@derive(Debug, Clone, Eq)
+pub struct OneTimePrekey {
+    pub id: u64
+    pub public: crypto.Key
+}
+
+impl OneTimePrekey {
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.u(0, self.id)
+        m.b(1, &self.public)
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[OneTimePrekey] { Some(OneTimePrekey { id: c.uint(0)?, public: c.key32(1)? }) }
+}
+
+/// 相手と最初のメッセージを送るために必要な鍵一式（招待・PrekeyRefresh で渡す）
+@derive(Debug, Clone, Eq)
+pub struct PrekeyBundle {
+    pub device_list: DeviceList
+    pub device_key: crypto.Key
+    pub spk: SignedPrekey
+    pub opk: Option[OneTimePrekey]
+}
+
+impl PrekeyBundle {
+    /// デバイス一覧に device_key が含まれ、事前鍵の署名が正しいこと
+    pub fn verify(&self) -> bool {
+        self.device_list.verify() && self.device_list.contains(&self.device_key) && self.spk.verify(&self.device_key)
+    }
+    /// 鍵一式に接続先のアドレスと表示名を添えて符号化する（グループの Add 記録・PrekeyRefresh 用）
+    pub fn encode_with_addrs(&self, addrs: &[]String, name: &str) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.put(0, self.device_list.to_cbor())
+        m.b(1, &self.device_key)
+        m.put(2, self.spk.to_cbor())
+        match &self.opk { Some(o) => m.put(3, o.to_cbor()), None => m.put(3, Cbor.Null) }
+        let mut a = Vec.new()
+        for x in addrs.iter() { a.push(Cbor.Text(x.clone())) }
+        m.put(4, Cbor.Array(a))
+        m.t(5, name)
+        m.encode()
+    }
+    pub fn decode_with_addrs(b: &[]u8) -> Option[(PrekeyBundle, Vec[String], String)] {
+        let c = Cbor.decode(b).ok()?
+        let opk = match c.get(3)? { Cbor.Null => None, x => Some(OneTimePrekey.from_cbor(x)?) }
+        let bundle = PrekeyBundle { device_list: DeviceList.from_cbor(c.get(0)?)?, device_key: c.key32(1)?, spk: SignedPrekey.from_cbor(c.get(2)?)?, opk: opk }
+        if !bundle.verify() { return None }
+        let mut addrs = Vec.new()
+        let aa = c.array(4)?
+        if aa.len() > 8 { return None }
+        for a in aa.iter() {
+            let s = a.as_text()?
+            if s.len() > 64 { return None }
+            addrs.push(s.clone())
+        }
+        let name = c.text(5)?
+        if name.chars().count() > 64 { return None }
+        Some((bundle, addrs, name))
+    }
+    /// 使い捨て事前鍵を外した形で符号化し直す（使った後も署名付き事前鍵だけで X3DH を行えるようにする）
+    pub fn strip_opk(b: &[]u8) -> Option[Vec[u8]] {
+        let (mut bundle, addrs, name) = PrekeyBundle.decode_with_addrs(b)?
+        bundle.opk = None
+        Some(bundle.encode_with_addrs(addrs.as_slice(), name.as_str()))
+    }
+    /// 試験用：ID 鍵から鍵一式を作る
+    pub fn test_bundle(id: &crypto.SignKey) -> Vec[u8] {
+        let dev = crypto.SignKey.generate()
+        let dl = DeviceList.signed(id, 1, Vec.from_slice(&[Device { device_key: dev.public, added_at: 0, name: String.new() }]))
+        let b = PrekeyBundle { device_list: dl, device_key: dev.public, spk: SignedPrekey.sign(&dev, 1, crypto.DhKey.generate().public), opk: None }
+        b.encode_with_addrs(&[], "")
+    }
+}
+
+// ---------------------------------------------------------------- 招待コード（5.1）
+
+@derive(Debug, Clone, Eq)
+pub struct Invite {
+    pub bundle: PrekeyBundle
+    pub addrs: Vec[String]
+    pub expires_at: u64
+    pub passphrase: Vec[u8]
+    pub display_name: String
+}
+
+impl Invite {
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.u(0, 1)
+        m.put(1, self.bundle.device_list.to_cbor())
+        m.b(2, &self.bundle.device_key)
+        m.put(4, self.bundle.spk.to_cbor())
+        match &self.bundle.opk { Some(o) => m.put(5, o.to_cbor()), None => m.put(5, Cbor.Null) }
+        let mut a = Vec.new()
+        for s in self.addrs.iter() { a.push(Cbor.Text(s.clone())) }
+        m.put(6, Cbor.Array(a))
+        m.u(7, self.expires_at)
+        m.b(8, self.passphrase.as_slice())
+        m.t(9, self.display_name.as_str())
+        m.build()
+    }
+    /// 文字列表現："fumi:" ＋ Base32（5.1）
+    pub fn to_code(&self) -> String {
+        let mut s = String.from("fumi:")
+        s.push_str(fumi.base.enc.base32(self.to_cbor().encode().as_slice()).as_str())
+        s
+    }
+    /// 署名を検証する（期限は呼出し側で確認する）
+    pub fn from_code(code: &str) -> Option[Invite] {
+        let t = code.trim()
+        // QR では英数字モードに収めるため大文字（FUMI:…）で表す
+        if !(t.starts_with("fumi:") || t.starts_with("FUMI:")) || t.len() > 4096 { return None }
+        let raw = fumi.base.enc.unbase32(t.slice(5, t.len()))?
+        let c = Cbor.decode(raw.as_slice()).ok()?
+        if c.uint(0)? != 1 { return None }
+        let dl = DeviceList.from_cbor(c.get(1)?)?
+        let opk = match c.get(5)? { Cbor.Null => None, x => Some(OneTimePrekey.from_cbor(x)?) }
+        let mut addrs = Vec.new()
+        let aa = c.array(6)?
+        if aa.len() > 4 { return None }
+        for a in aa.iter() {
+            let s = a.as_text()?
+            if s.len() > 64 { return None }
+            addrs.push(s.clone())
+        }
+        let name = c.text(9)?
+        if name.chars().count() > 64 { return None }
+        let bundle = PrekeyBundle { device_list: dl, device_key: c.key32(2)?, spk: SignedPrekey.from_cbor(c.get(4)?)?, opk: opk }
+        if !bundle.verify() { return None }
+        Some(Invite { bundle: bundle, addrs: addrs, expires_at: c.uint(7)?, passphrase: c.fixed(8, 16)?, display_name: name })
+    }
+}
+
+// ---------------------------------------------------------------- Hello と証明書の紐付け（5.3）
+
+@derive(Debug, Clone)
+pub struct CertBinding {
+    pub spki_hash: crypto.Key
+    pub device_key: crypto.Key
+    pub device_list: DeviceList
+    pub sig: Vec[u8]
+}
+
+impl CertBinding {
+    fn body(spki: &crypto.Key, dk: &crypto.Key, dl: &DeviceList) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, spki)
+        m.b(1, dk)
+        m.put(2, dl.to_cbor())
+        m.encode()
+    }
+    pub fn make(device: &crypto.SignKey, spki: crypto.Key, dl: DeviceList) -> CertBinding {
+        let sig = sign_labeled(device, "fumi-certbind-v1", CertBinding.body(&spki, &device.public, &dl).as_slice())
+        CertBinding { spki_hash: spki, device_key: device.public, device_list: dl, sig: Vec.from_slice(&sig) }
+    }
+    /// ②デバイス鍵の署名、③デバイス一覧の署名と所属を確認する（①証明書との一致は接続側で確認）
+    pub fn verify(&self) -> bool {
+        self.device_list.verify() && self.device_list.contains(&self.device_key) &&
+            verify_labeled(&self.device_key, "fumi-certbind-v1", CertBinding.body(&self.spki_hash, &self.device_key, &self.device_list).as_slice(), self.sig.as_slice())
+    }
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, &self.spki_hash)
+        m.b(1, &self.device_key)
+        m.put(2, self.device_list.to_cbor())
+        m.b(3, self.sig.as_slice())
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[CertBinding] {
+        let b = CertBinding { spki_hash: c.key32(0)?, device_key: c.key32(1)?, device_list: DeviceList.from_cbor(c.get(2)?)?, sig: c.fixed(3, 64)? }
+        if !b.verify() { return None }
+        Some(b)
+    }
+}
+
+/// ID の作り直しの証明：旧 ID 鍵が新しい ID 鍵に署名したもの
+@derive(Debug, Clone, Eq)
+pub struct IdProof {
+    pub old_id: crypto.Key
+    pub new_id: crypto.Key
+    pub sig: Vec[u8]
+}
+
+impl IdProof {
+    fn body(old_id: &crypto.Key, new_id: &crypto.Key) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, old_id)
+        m.b(1, new_id)
+        m.encode()
+    }
+    pub fn make(old: &crypto.SignKey, new_id: &crypto.Key) -> IdProof {
+        let sig = sign_labeled(old, "fumi-idchange-v1", IdProof.body(&old.public, new_id).as_slice())
+        IdProof { old_id: old.public, new_id: *new_id, sig: Vec.from_slice(&sig) }
+    }
+    pub fn verify(&self) -> bool { verify_labeled(&self.old_id, "fumi-idchange-v1", IdProof.body(&self.old_id, &self.new_id).as_slice(), self.sig.as_slice()) }
+    pub fn to_cbor(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, &self.old_id)
+        m.b(1, &self.new_id)
+        m.b(2, self.sig.as_slice())
+        m.build()
+    }
+    pub fn from_cbor(c: &Cbor) -> Option[IdProof] {
+        let p = IdProof { old_id: c.key32(0)?, new_id: c.key32(1)?, sig: c.fixed(2, 64)? }
+        if !p.verify() { return None }
+        Some(p)
+    }
+}
+
+@derive(Debug, Clone)
+pub struct Hello {
+    pub binding: CertBinding
+    pub version: u64
+    pub features: Vec[u64]
+    /// 招待の合言葉（招待の受け入れ時のみ）
+    pub passphrase: Option[Vec[u8]]
+    /// 相手から見た自分のアドレス（7.1 の外向きアドレスの把握。応答側が入れる）
+    pub observed: Option[String]
+    /// 自分の待ち受けポート
+    pub listen_port: u64
+    /// 自分の公開アドレス一覧
+    pub addrs: Vec[String]
+    /// ID を作り直した場合、旧 ID からの証明（F-K-04）
+    pub id_proof: Option[IdProof]
+    /// 現在の鍵一式（署名付き事前鍵のみ。相手がこちらとの X3DH を始められるようにする）
+    pub bundle: Option[Vec[u8]]
+}
+
+impl Hello {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.put(0, self.binding.to_cbor())
+        m.u(1, self.version)
+        let mut f = Vec.new()
+        for x in self.features.iter() { f.push(Cbor.Uint(*x)) }
+        m.put(2, Cbor.Array(f))
+        m.put(3, p2p_core.cbor.opt_bytes(&self.passphrase))
+        match &self.observed { Some(o) => m.t(4, o.as_str()), None => m.put(4, Cbor.Null) }
+        m.u(5, self.listen_port)
+        let mut a = Vec.new()
+        for s in self.addrs.iter() { a.push(Cbor.Text(s.clone())) }
+        m.put(6, Cbor.Array(a))
+        match &self.id_proof { Some(p) => m.put(7, p.to_cbor()), None => {} }
+        match &self.bundle { Some(b) => m.b(8, b.as_slice()), None => {} }
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[Hello] {
+        let c = Cbor.decode(b).ok()?
+        let mut features = Vec.new()
+        let fa = c.array(2)?
+        if fa.len() > 16 { return None }
+        for x in fa.iter() { features.push(x.as_uint()?) }
+        let pass = match c.get(3)? { Cbor.Null => None, x => Some(x.as_bytes()?.clone()) }
+        let observed = match c.get(4)? { Cbor.Null => None, x => Some(x.as_text()?.clone()) }
+        let port = c.uint(5)?
+        if port > 65535 { return None }
+        let mut addrs = Vec.new()
+        let aa = c.array(6)?
+        if aa.len() > 8 { return None }
+        for a in aa.iter() {
+            let s = a.as_text()?
+            if s.len() > 64 { return None }
+            addrs.push(s.clone())
+        }
+        let proof = match c.get(7) { Some(x) => Some(IdProof.from_cbor(x)?), None => None }
+        let binding = CertBinding.from_cbor(c.get(0)?)?
+        match &proof { Some(p) => if p.new_id != binding.device_list.id_key { return None }, None => {} }
+        let bundle = match c.get(8) { Some(x) => { let b = x.as_bytes()?; if b.len() > 4096 { return None }; Some(b.clone()) }, None => None }
+        Some(Hello { binding: binding, version: c.uint(1)?, features: features, passphrase: pass, observed: observed, listen_port: port, addrs: addrs, id_proof: proof, bundle: bundle })
+    }
+    pub fn has(&self, f: u64) -> bool { self.features.contains(&f) }
+}
+
+// ---------------------------------------------------------------- Envelope と Payload（3.1、3.3）
+
+@derive(Debug, Clone, Eq)
+pub struct Envelope {
+    pub kind: u64
+    pub to: Vec[u8]
+    pub body: Vec[u8]
+}
+
+impl Envelope {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.u(0, PROTOCOL_VERSION)
+        m.u(1, self.kind)
+        m.b(2, self.to.as_slice())
+        m.b(3, self.body.as_slice())
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[Envelope] {
+        if b.len() > MAX_ENVELOPE { return None }
+        let c = Cbor.decode(b).ok()?
+        if c.uint(0)? != PROTOCOL_VERSION { return None }
+        let kind = c.uint(1)?
+        let to = c.bytes(2)?
+        let ok_len = (kind == KIND_DIRECT && to.len() == 8) || (kind == KIND_GROUP && to.len() == 16) || (kind == KIND_MAILBOX && to.len() == 32)
+        if !ok_len { return None }
+        Some(Envelope { kind: kind, to: to, body: c.bytes(3)? })
+    }
+    /// 二重ラチェット・送信鍵の関連データに含める部分（宛先の付け替えを検出する、4.4）
+    pub fn ad_part(kind: u64, to: &[]u8) -> Vec[u8] {
+        let mut v = Vec.new()
+        v.push(kind as u8)
+        v.extend_from_slice(to)
+        v
+    }
+}
+
+@derive(Debug, Clone, Eq)
+pub struct Payload {
+    pub id: Vec[u8]
+    pub seq: u64
+    pub sent_at: u64
+    pub ty: u64
+    pub data: Cbor
+}
+
+impl Payload {
+    pub fn new(seq: u64, ty: u64, data: Cbor) -> Payload {
+        Payload { id: crypto.random_bytes(16), seq: seq, sent_at: std.time.unix_secs(), ty: ty, data: data }
+    }
+    pub fn encode(&self) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.b(0, self.id.as_slice())
+        m.u(1, self.seq)
+        m.u(2, self.sent_at)
+        m.u(3, self.ty)
+        m.put(4, self.data.clone())
+        m.encode()
+    }
+    pub fn decode(b: &[]u8) -> Option[Payload] {
+        let c = Cbor.decode(b).ok()?
+        Some(Payload { id: c.fixed(0, 16)?, seq: c.uint(1)?, sent_at: c.uint(2)?, ty: c.uint(3)?, data: c.get(4)?.clone() })
+    }
+}
+
+/// 制御フレーム {0: 種類, 1: 本体}
+pub fn frame(ty: u64, body: Cbor) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, ty)
+    m.put(1, body)
+    m.encode()
+}
+
+pub fn parse_frame(b: &[]u8) -> Option[(u64, Cbor)] {
+    let c = Cbor.decode(b).ok()?
+    let t = c.uint(0)?
+    Some((t, c.get(1)?.clone()))
+}
+
+/// 制御ストリーム上の長さ付きフレーム（4 バイトの長さ＋本体）
+pub fn length_prefixed(b: &[]u8) -> Vec[u8] {
+    let n = b.len() as u32
+    let mut v = Vec.with_capacity(b.len() + 4)
+    v.push((n >> 24) as u8)
+    v.push((n >> 16) as u8)
+    v.push((n >> 8) as u8)
+    v.push(n as u8)
+    v.extend_from_slice(b)
+    v
+}
+
+/// 受信バッファから完成したフレームを取り出す。上限を超える長さなら Err
+pub fn take_frames(buf: &mut Vec[u8], max: usize) -> Result[Vec[Vec[u8]], ()] {
+    let mut out = Vec.new()
+    loop {
+        if buf.len() < 4 { break }
+        let n = ((buf[0] as usize) << 24) | ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize)
+        if n > max { return Err(()) }
+        if buf.len() < 4 + n { break }
+        out.push(Vec.from_slice(&buf.as_slice()[4..4 + n]))
+        buf.drain_front(4 + n)
+    }
+    Ok(out)
+}
+
+@test
+fn invite_roundtrip() {
+    let id = crypto.SignKey.generate()
+    let dev = crypto.SignKey.generate()
+    let dl = DeviceList.signed(&id, 1, Vec.from_slice(&[Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
+    let spk = SignedPrekey.sign(&dev, 1, crypto.DhKey.generate().public)
+    let inv = Invite { bundle: PrekeyBundle { device_list: dl, device_key: dev.public, spk: spk, opk: Some(OneTimePrekey { id: 3, public: crypto.random_key() }) },
+        addrs: Vec.from_slice(&[String.from("127.0.0.1:4000")]), expires_at: 99, passphrase: crypto.random_bytes(16), display_name: String.from("大島") }
+    let code = inv.to_code()
+    let back = Invite.from_code(code.as_str()).unwrap()
+    assert(back == inv)
+    // 1文字でも変えると拒否される
+    let mut bad = String.from(code.slice(0, 40))
+    bad.push(if code.as_bytes()[40] == 97u8 { 'b' } else { 'a' })
+    bad.push_str(code.slice(41, code.len()))
+    assert(Invite.from_code(bad.as_str()).is_none())
+}
+
+@test
+fn frames_split() {
+    let mut buf = length_prefixed(b"abc")
+    buf.extend_from_slice(length_prefixed(b"de").as_slice())
+    buf.push(0u8)
+    let fs = take_frames(&mut buf, 100).unwrap()
+    assert(fs.len() == 2 && fs[1] == Vec.from_slice(b"de") && buf.len() == 1)
+}

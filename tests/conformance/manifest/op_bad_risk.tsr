@@ -1,0 +1,5 @@
+// expect: error E6004
+@app(name = "x", version = "0.1.0", license = "MIT")
+fn main() {}
+@operation(desc = "d", risk = maybe)
+pub fn f() -> Result[(), String] { Ok(()) }

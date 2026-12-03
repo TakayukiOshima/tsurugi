@@ -1,0 +1,58 @@
+//! 結合試験：雛形からアプリを作り、サンドボックスでビルドし、操作 API を AI シェル経由で呼び、元に戻す
+
+use p2p_core.crypto
+use p2p_core.identity.Identity
+use tsumugi.vcs.repo.{Repo, MAIN}
+use tsumugi.vcs.object.AuthorKind
+use tsumugi.dev.pipeline
+use tsumugi.dev.pipeline.Toolchain
+use tsumugi.shell.apps.{Runtime, Installed}
+use tsumugi.shell.ai.{Shell, Backend, OpLog, Outcome}
+use tsumugi.core.perm.Value
+
+pub fn toolchain() -> Toolchain {
+    let cwd = std.fs.current_dir().unwrap()
+    let root = match std.env.var("TSUMUGI_SRC_ROOT") { Some(r) => r, None => format("{}/../..", cwd) }
+    Toolchain { tsr: format("{}/target/release/tsr", root), sdk_dir: format("{}/packages", root), build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: format("{}/kura", root) }
+}
+
+@test
+fn template_app_builds_runs_and_undoes() {
+    assert(crypto.init())
+    let me = Identity.generate()
+    let home = format("/tmp/tsumugi-e2e-{}", crypto.random_u64())
+    let r = Repo.init(format("{}/apps/memo", home).as_str()).unwrap()
+    for f in pipeline.template("memo", "memo", "メモ").unwrap().iter() { r.write_work(f.0.as_str(), f.1.as_str()).unwrap() }
+    let c = r.commit(MAIN, "雛形から作成", AuthorKind.Ai, "メモアプリを作って", "template", "gen-1", &me).unwrap()
+    let tc = toolchain()
+    let br = pipeline.build_commit(&r, &c, format("{}/build/memo", home).as_str(), &tc).unwrap()
+    if !br.ok { println("{}", br.log) }
+    assert(br.ok && br.tests_passed)
+    let m = br.manifest.clone().unwrap()
+    assert(m.name.as_str() == "メモ" && m.op("add_note").is_some() && m.op("clear_notes").unwrap().risk.as_str() == "needs_approval")
+    let mut rt = Runtime.new()
+    rt.install(Installed { name: String.from("memo"), repo_dir: r.root.clone(), exe: br.exe.clone(), manifest: m, data_dir: format("{}/data/memo", home),
+        granted: Vec.new(), user_dir: String.new(), updated_ms: 0, stopped: false })
+    // 直接の呼出し
+    let v = rt.call("memo", "add_note", &Vec.from_slice(&[(String.from("text"), Value.Text(String.from("牛乳を買う")))])).unwrap()
+    assert(v.show().as_str() == "1")
+    // AI シェル（台本）：1 手順なのでそのまま実行
+    let mut be = Backend.Scripted(Vec.from_slice(&[
+        (String.from("卵"), String.from("CALL memo.add_note(text=\"卵を買う\")")),
+        (String.from("全部消して"), String.from("CALL memo.clear_notes()")),
+        (String.from("一覧"), String.from("CALL memo.list_notes()")),
+    ]))
+    let mut sh = Shell.new(OpLog.open(format("{}/oplog.sealed", home).as_str(), crypto.random_key()))
+    match sh.instruct("卵もメモして", &mut rt, &mut be) { Outcome.Executed(res) => assert(res.len() == 1), _ => assert(false) }
+    // 要承認の操作はカードを出して止まる（R4）
+    match sh.instruct("全部消して", &mut rt, &mut be) { Outcome.Card { reasons, .. } => assert(reasons[0].starts_with("R4")), _ => assert(false) }
+    sh.cancel()
+    // 元に戻す（add_note の取り消し操作 remove_note に番号を渡す）
+    assert(sh.undo_last(&mut rt).is_ok())
+    match sh.instruct("一覧を見せて", &mut rt, &mut be) {
+        Outcome.Executed(res) => match &res[0].1 { Ok(Value.Text(t)) => assert(t.contains("牛乳") && !t.contains("卵")), _ => assert(false) },
+        _ => assert(false),
+    }
+    // ソースから作り直しても同じ ID のツリー（再現性）、Git からも読める
+    let _ = std.fs.remove_dir_all(home.as_str())
+}

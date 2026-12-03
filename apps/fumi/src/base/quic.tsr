@@ -1,0 +1,868 @@
+//! QUIC（msquic、詳細設計書 5.3・15.2）。
+//!
+//! フェーズBでは非同期ランタイムもスレッドもないため、msquic の「実行コンテキスト」API で
+//! msquic の処理をこのプロセスの1つのスレッド（epoll のループ）から駆動する。msquic のコールバックは
+//! イベントを待ち行列に積むだけにし、アプリは poll の後で take_events によりイベントを取り出す。
+//! これにより、コールバックの中からアプリの状態に触れる再入を起こさない。
+
+type Handler = extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32
+
+extern "C" {
+    /// OpenSSL のスレッドごとのエラー待ち行列を空にする（msquic の TLS とアプリの証明書処理が同じスレッドで動くため）
+    fn ERR_clear_error()
+    fn MsQuicOpenVersion(version: u32, table: *mut *const ApiTable) -> u32
+    fn MsQuicClose(table: *const ApiTable)
+}
+
+/// QUIC_API_TABLE（msquic 2.6、QUIC_API_ENABLE_PREVIEW_FEATURES 付き）。使わない項目は *const u8 とする
+@repr(C)
+struct ApiTable {
+    set_context: *const u8
+    get_context: *const u8
+    set_callback_handler: extern "C" fn(*mut u8, Handler, *mut u8)
+    set_param: extern "C" fn(*mut u8, u32, u32, *const u8) -> u32
+    get_param: extern "C" fn(*mut u8, u32, *mut u32, *mut u8) -> u32
+    registration_open: extern "C" fn(*const u8, *mut *mut u8) -> u32
+    registration_close: extern "C" fn(*mut u8)
+    registration_shutdown: *const u8
+    configuration_open: extern "C" fn(*mut u8, *const u8, u32, *const u8, u32, *mut u8, *mut *mut u8) -> u32
+    configuration_close: extern "C" fn(*mut u8)
+    configuration_load_credential: extern "C" fn(*mut u8, *const u8) -> u32
+    listener_open: extern "C" fn(*mut u8, Handler, *mut u8, *mut *mut u8) -> u32
+    listener_close: extern "C" fn(*mut u8)
+    listener_start: extern "C" fn(*mut u8, *const u8, u32, *const u8) -> u32
+    listener_stop: extern "C" fn(*mut u8)
+    connection_open: extern "C" fn(*mut u8, Handler, *mut u8, *mut *mut u8) -> u32
+    connection_close: extern "C" fn(*mut u8)
+    connection_shutdown: extern "C" fn(*mut u8, u32, u64)
+    connection_start: extern "C" fn(*mut u8, *mut u8, u16, *const u8, u16) -> u32
+    connection_set_configuration: extern "C" fn(*mut u8, *mut u8) -> u32
+    connection_send_resumption_ticket: *const u8
+    stream_open: extern "C" fn(*mut u8, u32, Handler, *mut u8, *mut *mut u8) -> u32
+    stream_close: extern "C" fn(*mut u8)
+    stream_start: extern "C" fn(*mut u8, u32) -> u32
+    stream_shutdown: extern "C" fn(*mut u8, u32, u64) -> u32
+    stream_send: extern "C" fn(*mut u8, *const u8, u32, u32, *mut u8) -> u32
+    stream_receive_complete: *const u8
+    stream_receive_set_enabled: *const u8
+    datagram_send: *const u8
+    resumption_complete: *const u8
+    cert_complete: *const u8
+    open_in_partition: *const u8
+    provide_receive_buffers: *const u8
+    conn_pool_create: *const u8
+    execution_create: extern "C" fn(u32, u32, u32, *mut u8, *mut *mut u8) -> u32
+    execution_delete: extern "C" fn(u32, *mut *mut u8)
+    execution_poll: extern "C" fn(*mut u8) -> u32
+}
+
+// msquic.h の定数
+const STATUS_SUCCESS: u32 = 0
+const PARAM_CONN_REMOTE_ADDRESS: u32 = 83886082
+const PARAM_LISTENER_LOCAL_ADDRESS: u32 = 67108864
+const CRED_TYPE_CERT_FILE: u32 = 4
+const CRED_CLIENT: u32 = 1
+const CRED_NO_VALIDATION: u32 = 4
+const CRED_INDICATE_RECEIVED: u32 = 16
+const CRED_REQUIRE_CLIENT_AUTH: u32 = 64
+const CRED_PORTABLE: u32 = 16384
+const CONN_CONNECTED: u32 = 0
+const CONN_SHUTDOWN_COMPLETE: u32 = 3
+const CONN_PEER_STREAM_STARTED: u32 = 6
+const CONN_PEER_CERT: u32 = 15
+const STREAM_RECEIVE: u32 = 1
+const STREAM_SEND_COMPLETE: u32 = 2
+const STREAM_PEER_SEND_SHUTDOWN: u32 = 3
+const STREAM_PEER_SEND_ABORTED: u32 = 4
+const STREAM_SHUTDOWN_COMPLETE: u32 = 7
+const LISTENER_NEW_CONNECTION: u32 = 0
+const STREAM_OPEN_UNIDI: u32 = 1
+const STREAM_START_IMMEDIATE: u32 = 1
+const SEND_FIN: u32 = 4
+const STREAM_SHUTDOWN_GRACEFUL: u32 = 1
+const STREAM_SHUTDOWN_ABORT: u32 = 6
+const RECEIVE_FIN: u32 = 2
+const SETTINGS_SIZE: usize = 144
+
+/// アプリが受け取る QUIC のイベント
+@derive(Debug)
+pub enum QEvent {
+    /// 待ち受けに新しい接続が来た（設定は済ませてある）
+    NewConnection { listener: u64, conn: u64, remote: String, alpn: String }
+    Connected { conn: u64 }
+    /// 相手の証明書（DER）。msquic の検証は無効にしてあり、アプリが紐付けで検証する
+    PeerCert { conn: u64, der: Vec[u8] }
+    /// 接続が完全に終わった（ハンドルは解放済み）
+    ConnClosed { conn: u64 }
+    /// 接続の終了理由（QUIC の状態コード・相手のエラーコード）
+    ConnShutdown { conn: u64, by_peer: bool, status: u64 }
+    PeerStream { conn: u64, stream: u64, bidi: bool }
+    StreamData { conn: u64, stream: u64, data: Vec[u8], fin: bool }
+    StreamAborted { conn: u64, stream: u64 }
+    StreamClosed { conn: u64, stream: u64 }
+    /// 送ったデータを msquic が送り終えた（大きな転送の送信量を調整するため）
+    SendComplete { conn: u64, stream: u64 }
+}
+
+/// コールバックと共有する状態（ヒープ上に置き、ポインタで渡す）
+struct Shared {
+    table: *const ApiTable
+    events: Vec[QEvent]
+    next_id: u64
+    /// コールバックの中で作られたハンドル（id、ハンドル、種類 1=接続 2=ストリーム）
+    created: Vec[(u64, *mut u8, u8)]
+    /// コールバックの中で閉じたハンドルの id
+    closed: Vec[u64]
+}
+
+/// ハンドルごとの文脈
+struct Ctx {
+    shared: *mut Shared
+    id: u64
+    /// ストリームなら属する接続の id
+    parent: u64
+    /// 待ち受けなら新しい接続に使うサーバー設定（1つ目の ALPN 用）
+    server_cfg: *mut u8
+    /// 2つ目の ALPN 用のサーバー設定（null なら1つ目と同じ）
+    server_cfg2: *mut u8
+    alpn2: Vec[u8]
+}
+
+/// 送信中のバッファ。QUIC_BUFFER（長さ・ポインタ）を先頭に置き、送信完了まで保持する
+@repr(C)
+struct SendBuf {
+    len: u32
+    pad: u32
+    ptr: *mut u8
+    data: Vec[u8]
+}
+
+struct Handle {
+    h: *mut u8
+    kind: u8
+}
+
+pub struct Quic {
+    table: *const ApiTable
+    exec: *mut u8
+    reg: *mut u8
+    pub epoll: fumi.base.sys.Epoll
+    shared: *mut Shared
+    handles: HashMap[u64, Handle]
+    configs: Vec[*mut u8]
+    epbuf: Vec[u8]
+}
+
+fn new_ctx(shared: *mut Shared, id: u64, parent: u64) -> *mut u8 {
+    Box.into_raw(Box.new(Ctx { shared: shared, id: id, parent: parent, server_cfg: std.ptr.null_mut[u8](), server_cfg2: std.ptr.null_mut[u8](), alpn2: Vec.new() })) as *mut u8
+}
+
+/// QUIC_ADDR（sockaddr_in / sockaddr_in6）を "a.b.c.d" とポートにする。v4 射影の IPv6 は IPv4 として扱う
+pub fn parse_addr(a: &[]u8) -> (String, u16) {
+    let fam = (a[0] as u16) | ((a[1] as u16) << 8)
+    let port = ((a[2] as u16) << 8) | (a[3] as u16)
+    if fam == 2u16 {
+        return (format("{}.{}.{}.{}", a[4], a[5], a[6], a[7]), port)
+    }
+    if fam == 10u16 && a.len() >= 24 {
+        let ip = &a[8..24]
+        let mut mapped = ip[10] == 255u8 && ip[11] == 255u8
+        let mut i = 0usize
+        while i < 10 { if ip[i] != 0u8 { mapped = false }; i += 1 }
+        if mapped { return (format("{}.{}.{}.{}", ip[12], ip[13], ip[14], ip[15]), port) }
+        return (format_ipv6(ip), port)
+    }
+    (String.from("?"), port)
+}
+
+/// IPv6 の文字列（"2001:db8::1" など、:: の省略を含む）を 16 バイトにする
+pub fn parse_ipv6(s: &str) -> Option[[16]u8] {
+    if s.is_empty() || s.len() > 45 { return None }
+    let mut head = Vec.new()
+    let mut tail = Vec.new()
+    let mut seen_gap = false
+    let parts_src = s
+    let gap = parts_src.find("::")
+    let (left, right) = match gap {
+        Some(g) => { seen_gap = true; (parts_src.slice(0, g), parts_src.slice(g + 2, parts_src.len())) }
+        None => (parts_src, ""),
+    }
+    if right.contains("::") { return None }
+    for (side, out) in [(left, 0u8), (right, 1u8)].iter() {
+        if side.is_empty() { continue }
+        for g in side.split(":") {
+            if g.is_empty() || g.len() > 4 { return None }
+            let mut v = 0u32
+            for ch in g.bytes() {
+                let d = if *ch >= 48u8 && *ch <= 57u8 { (*ch - 48u8) as u32 } else if *ch >= 97u8 && *ch <= 102u8 { (*ch - 87u8) as u32 } else if *ch >= 65u8 && *ch <= 70u8 { (*ch - 55u8) as u32 } else { return None }
+                v = v * 16 + d
+            }
+            if *out == 0u8 { head.push(v as u16) } else { tail.push(v as u16) }
+        }
+    }
+    let total = head.len() + tail.len()
+    if (!seen_gap && total != 8) || (seen_gap && total > 7) { return None }
+    let mut words = head.clone()
+    while words.len() + tail.len() < 8 { words.push(0u16) }
+    for t in tail.iter() { words.push(*t) }
+    let mut out = [0u8; 16]
+    let mut i = 0usize
+    while i < 8 { out[2 * i] = (words[i] >> 8) as u8; out[2 * i + 1] = (words[i] & 255u16) as u8; i += 1 }
+    Some(out)
+}
+
+/// 16 バイトの IPv6 を短い形式（最長の 0 の並びを :: にする）の文字列にする
+pub fn format_ipv6(b: &[]u8) -> String {
+    let mut w = Vec.new()
+    let mut i = 0usize
+    while i < 8 { w.push(((b[2 * i] as u16) << 8) | (b[2 * i + 1] as u16)); i += 1 }
+    let mut best_s = 8usize
+    let mut best_l = 0usize
+    let mut j = 0usize
+    while j < 8 {
+        if w[j] == 0u16 {
+            let mut k = j
+            while k < 8 && w[k] == 0u16 { k += 1 }
+            if k - j > best_l && k - j >= 2 { best_s = j; best_l = k - j }
+            j = k
+        } else { j += 1 }
+    }
+    let mut s = String.new()
+    let mut x = 0usize
+    while x < 8 {
+        if x == best_s { s.push_str("::"); x += best_l; continue }
+        if !s.is_empty() && !s.ends_with(":") { s.push(':') }
+        let h = fumi.base.enc.hex(&[(w[x] >> 8) as u8, (w[x] & 255u16) as u8])
+        let t = h.as_str().trim_start_zeros()
+        s.push_str(t.as_str())
+        x += 1
+    }
+    s
+}
+
+trait TrimZeros { fn trim_start_zeros(&self) -> String }
+impl TrimZeros for str {
+    fn trim_start_zeros(&self) -> String {
+        let b = self.as_bytes()
+        let mut i = 0usize
+        while i + 1 < b.len() && b[i] == 48u8 { i += 1 }
+        String.from(self.slice(i, b.len()))
+    }
+}
+
+/// "a.b.c.d" または IPv6 とポートから QUIC_ADDR を作る。"0.0.0.0" と "::" は両方のアドレス族を待ち受ける（family=UNSPEC）
+pub fn make_addr(ip: &str, port: u16) -> Option[[28]u8] {
+    let mut a = [0u8; 28]
+    a[2] = ((port >> 8) & 255u16) as u8
+    a[3] = (port & 255u16) as u8
+    if ip == "0.0.0.0" || ip == "::" { return Some(a) }
+    if ip.contains(":") {
+        let v6 = parse_ipv6(ip)?
+        a[0] = 10u8
+        let mut k = 0usize
+        while k < 16 { a[8 + k] = v6[k]; k += 1 }
+        return Some(a)
+    }
+    a[0] = 2u8
+    let mut i = 0usize
+    for part in ip.split(".") {
+        if i >= 4 { return None }
+        let v = part.parse[u32]().ok()?
+        if v > 255 { return None }
+        a[4 + i] = v as u8
+        i += 1
+    }
+    if i != 4 { return None }
+    Some(a)
+}
+
+fn rd_u32(p: *mut u8, off: usize) -> u32 {
+    // SAFETY: 呼出し元は msquic のイベント構造体の範囲内の位置を渡す
+    unsafe { std.intrinsics.ptr_read((p as *const u8).add(off) as *const u32) }
+}
+fn rd_u64(p: *mut u8, off: usize) -> u64 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.ptr_read((p as *const u8).add(off) as *const u64) }
+}
+fn rd_ptr(p: *mut u8, off: usize) -> *mut u8 {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.ptr_read((p as *const u8).add(off) as *const *mut u8) }
+}
+
+/// QUIC_BUFFER の配列（count 個）の内容を連結して複製する
+fn copy_buffers(bufs: *mut u8, count: u32) -> Vec[u8] {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < count as usize {
+        let b = (bufs as usize + i * 16) as *mut u8
+        let len = rd_u32(b, 0) as usize
+        let p = rd_ptr(b, 8)
+        if len > 0 && !p.is_null() {
+            // SAFETY: msquic が渡した QUIC_BUFFER は len バイトの有効な領域を指し、コールバックの間は有効
+            unsafe { out.extend_from_slice(std.intrinsics.slice_from_raw_parts(p as *const u8, len)) }
+        }
+        i += 1
+    }
+    out
+}
+
+extern "C" fn listener_cb(_l: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
+    // SAFETY: ctx は listen で作った Ctx、ev は msquic の QUIC_LISTENER_EVENT（コールバックの間だけ有効）
+    unsafe {
+        let c = ctx as *mut Ctx
+        if rd_u32(ev, 0) != LISTENER_NEW_CONNECTION { return STATUS_SUCCESS }
+        let info = rd_ptr(ev, 8)
+        let conn = rd_ptr(ev, 16)
+        let sh = (*c).shared
+        let id = (*sh).next_id
+        (*sh).next_id += 1
+        let remote_p = rd_ptr(info, 16)
+        let remote = if remote_p.is_null() { (String.from("?"), 0u16) } else {
+            parse_addr(std.intrinsics.slice_from_raw_parts(remote_p as *const u8, 28))
+        }
+        // QUIC_NEW_CONNECTION_INFO：NegotiatedAlpnLength(u8)@32、NegotiatedAlpn@56
+        let alen = std.intrinsics.ptr_read((info as *const u8).add(32)) as usize
+        let ap = rd_ptr(info, 56)
+        let alpn = if ap.is_null() { Vec.new() } else { Vec.from_slice(std.intrinsics.slice_from_raw_parts(ap as *const u8, alen)) }
+        let use2 = !(*c).server_cfg2.is_null() && alpn == (*c).alpn2
+        let t = (*sh).table
+        let set_cb = (*t).set_callback_handler
+        set_cb(conn, conn_cb, new_ctx(sh, id, 0))
+        (*sh).created.push((id, conn, 1u8))
+        (*sh).events.push(QEvent.NewConnection { listener: (*c).id, conn: id, remote: if remote.0.contains(":") { format("[{}]:{}", remote.0, remote.1) } else { format("{}:{}", remote.0, remote.1) }, alpn: String.from_utf8_lossy(alpn.as_slice()) })
+        let set_cfg = (*t).connection_set_configuration
+        set_cfg(conn, if use2 { (*c).server_cfg2 } else { (*c).server_cfg })
+    }
+}
+
+extern "C" fn conn_cb(conn: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
+    // SAFETY: ctx は接続ごとの Ctx、ev は QUIC_CONNECTION_EVENT（コールバックの間だけ有効）
+    unsafe {
+        let c = ctx as *mut Ctx
+        let sh = (*c).shared
+        let t = (*sh).table
+        let ty = rd_u32(ev, 0)
+        let id = (*c).id
+        if ty == CONN_CONNECTED {
+            (*sh).events.push(QEvent.Connected { conn: id })
+        } else if ty == CONN_PEER_CERT {
+            let b = rd_ptr(ev, 8)
+            let der = if b.is_null() { Vec.new() } else { copy_buffers(b, 1) }
+            (*sh).events.push(QEvent.PeerCert { conn: id, der: der })
+        } else if ty == CONN_PEER_STREAM_STARTED {
+            let s = rd_ptr(ev, 8)
+            let flags = rd_u32(ev, 16)
+            let sid = (*sh).next_id
+            (*sh).next_id += 1
+            let set_cb = (*t).set_callback_handler
+            set_cb(s, stream_cb, new_ctx(sh, sid, id))
+            (*sh).created.push((sid, s, 2u8))
+            (*sh).events.push(QEvent.PeerStream { conn: id, stream: sid, bidi: (flags & STREAM_OPEN_UNIDI) == 0 })
+        } else if ty == 1u32 || ty == 2u32 {
+            let st = if ty == 1u32 { rd_u32(ev, 8) as u64 } else { rd_u64(ev, 8) }
+            (*sh).events.push(QEvent.ConnShutdown { conn: id, by_peer: ty == 2u32, status: st })
+        } else if ty == CONN_SHUTDOWN_COMPLETE {
+            let close = (*t).connection_close
+            close(conn)
+            (*sh).closed.push(id)
+            (*sh).events.push(QEvent.ConnClosed { conn: id })
+            let _ = Box.from_raw(c)
+        }
+        STATUS_SUCCESS
+    }
+}
+
+extern "C" fn stream_cb(stream: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
+    // SAFETY: ctx はストリームごとの Ctx、ev は QUIC_STREAM_EVENT（コールバックの間だけ有効）
+    unsafe {
+        let c = ctx as *mut Ctx
+        let sh = (*c).shared
+        let t = (*sh).table
+        let ty = rd_u32(ev, 0)
+        let id = (*c).id
+        let conn = (*c).parent
+        if ty == STREAM_RECEIVE {
+            let bufs = rd_ptr(ev, 24)
+            let count = rd_u32(ev, 32)
+            let flags = rd_u32(ev, 36)
+            let data = copy_buffers(bufs, count)
+            (*sh).events.push(QEvent.StreamData { conn: conn, stream: id, data: data, fin: (flags & RECEIVE_FIN) != 0 })
+        } else if ty == STREAM_SEND_COMPLETE {
+            let sb = rd_ptr(ev, 16)
+            if !sb.is_null() { let _ = Box.from_raw(sb as *mut SendBuf) }
+            (*sh).events.push(QEvent.SendComplete { conn: conn, stream: id })
+        } else if ty == STREAM_PEER_SEND_SHUTDOWN {
+            (*sh).events.push(QEvent.StreamData { conn: conn, stream: id, data: Vec.new(), fin: true })
+        } else if ty == STREAM_PEER_SEND_ABORTED {
+            (*sh).events.push(QEvent.StreamAborted { conn: conn, stream: id })
+        } else if ty == STREAM_SHUTDOWN_COMPLETE {
+            let close = (*t).stream_close
+            close(stream)
+            (*sh).closed.push(id)
+            (*sh).events.push(QEvent.StreamClosed { conn: conn, stream: id })
+            let _ = Box.from_raw(c)
+        }
+        STATUS_SUCCESS
+    }
+}
+
+/// QUIC_SUCCEEDED：POSIX では (int)status <= 0（PENDING などを含む）
+fn succeeded(st: u32) -> bool { (st as i32) <= 0 }
+
+fn cstr(s: &str) -> Vec[u8] {
+    let mut v = Vec.from_slice(s.as_bytes())
+    v.push(0u8)
+    v
+}
+
+/// QUIC_BUFFER 1個分（16 バイト）を作る
+fn qbuffer(data: &[]u8) -> [16]u8 {
+    let mut b = [0u8; 16]
+    let n = data.len() as u32
+    b[0] = (n & 255u32) as u8
+    b[1] = ((n >> 8) & 255u32) as u8
+    b[2] = ((n >> 16) & 255u32) as u8
+    b[3] = ((n >> 24) & 255u32) as u8
+    let p = data.as_ptr() as usize as u64
+    let mut i = 0usize
+    while i < 8 { b[8 + i] = ((p >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+    b
+}
+
+fn put_u16(b: &mut []u8, off: usize, v: u16) { b[off] = (v & 255u16) as u8; b[off + 1] = (v >> 8) as u8 }
+fn put_u32(b: &mut []u8, off: usize, v: u32) {
+    let mut i = 0usize
+    while i < 4 { b[off + i] = ((v >> ((i as u32) * 8)) & 255u32) as u8; i += 1 }
+}
+fn put_u64(b: &mut []u8, off: usize, v: u64) {
+    let mut i = 0usize
+    while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+}
+
+impl Quic {
+    pub fn open(app_name: &str) -> Result[Quic, String] {
+        let mut table = std.ptr.null[ApiTable]()
+        // SAFETY: MsQuicOpenVersion は API 表へのポインタを書き込む。以後この表はプロセス終了まで有効
+        let st = unsafe { MsQuicOpenVersion(2, &mut table as *mut *const ApiTable) }
+        if !succeeded(st) || table.is_null() { return Err(format("MsQuicOpenVersion failed: {}", st)) }
+        let epoll = fumi.base.sys.Epoll.new()
+        // QUIC_EXECUTION_CONFIG { IdealProcessor: u32, EventQ: *int }。EventQ は epoll の fd を指す
+        let epfd_box = Box.new(epoll.fd)
+        let epfd_ptr = Box.into_raw(epfd_box)
+        let mut ecfg = [0u8; 16]
+        put_u64(&mut ecfg, 8, epfd_ptr as usize as u64)
+        let mut exec = std.ptr.null_mut[u8]()
+        let mut reg = std.ptr.null_mut[u8]()
+        let name = cstr(app_name)
+        // SAFETY: 表の関数を msquic.h の型どおりに呼ぶ。ecfg・reg_cfg はこの呼出しの間だけ参照される
+        unsafe {
+            let create = (*table).execution_create
+            let st = create(0, 0, 1, &mut ecfg as *mut u8, &mut exec as *mut *mut u8)
+            if !succeeded(st) { return Err(format("ExecutionCreate failed: {}", st)) }
+            let mut reg_cfg = [0u8; 16]
+            put_u64(&mut reg_cfg, 0, name.as_ptr() as usize as u64)
+            let open = (*table).registration_open
+            let st = open(&reg_cfg as *const u8, &mut reg as *mut *mut u8)
+            if !succeeded(st) { return Err(format("RegistrationOpen failed: {}", st)) }
+        }
+        let shared = Box.into_raw(Box.new(Shared { table: table, events: Vec.new(), next_id: 1, created: Vec.new(), closed: Vec.new() }))
+        Ok(Quic { table: table, exec: exec, reg: reg, epoll: epoll, shared: shared, handles: HashMap.new(), configs: Vec.new(), epbuf: Vec.new() })
+    }
+
+    /// コールバックで作られた・閉じたハンドルを表に反映する
+    fn sync(&mut self) {
+        // SAFETY: shared はこの Quic が所有し、コールバックは同じスレッドの poll の中でだけ動く
+        unsafe {
+            let sh = self.shared
+            while !(*sh).created.is_empty() {
+                let (id, h, kind) = (*sh).created.remove(0)
+                let _ = self.handles.insert(id, Handle { h: h, kind: kind })
+            }
+            while !(*sh).closed.is_empty() {
+                let id = (*sh).closed.remove(0)
+                let _ = self.handles.remove(&id)
+            }
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        // SAFETY: 同上
+        unsafe {
+            let id = (*self.shared).next_id
+            (*self.shared).next_id += 1
+            id
+        }
+    }
+
+    fn handle(&mut self, id: u64) -> Option[*mut u8] {
+        self.sync()
+        match self.handles.get(&id) { Some(h) => Some(h.h), None => None }
+    }
+
+    pub fn is_open(&mut self, id: u64) -> bool { self.handle(id).is_some() }
+
+    /// ALPN と証明書から設定を作る。client なら接続用、そうでなければ待ち受け用（相手の証明書を要求する）
+    pub fn configuration(&mut self, alpn: &str, key_path: &str, cert_path: &str, client: bool, idle_ms: u64) -> Result[*mut u8, String] {
+        let alpn_buf = qbuffer(alpn.as_bytes())
+        let mut settings = [0u8; 144]
+        // IsSetFlags：HandshakeIdleTimeoutMs(2) | IdleTimeoutMs(4) | KeepAliveIntervalMs(0x10000) | PeerBidi(0x40000) | PeerUnidi(0x80000)
+        put_u64(&mut settings, 0, 2u64 | 4u64 | 65536u64 | 262144u64 | 524288u64)
+        put_u64(&mut settings, 16, 5000)
+        put_u64(&mut settings, 24, idle_ms)
+        put_u32(&mut settings, 88, 25000)
+        put_u16(&mut settings, 94, 4)
+        put_u16(&mut settings, 96, 256)
+        let kp = cstr(key_path)
+        let cp = cstr(cert_path)
+        let mut certfile = [0u8; 16]
+        put_u64(&mut certfile, 0, kp.as_ptr() as usize as u64)
+        put_u64(&mut certfile, 8, cp.as_ptr() as usize as u64)
+        let mut cred = [0u8; 56]
+        put_u32(&mut cred, 0, CRED_TYPE_CERT_FILE)
+        let base = CRED_NO_VALIDATION | CRED_INDICATE_RECEIVED | CRED_PORTABLE
+        put_u32(&mut cred, 4, if client { base | CRED_CLIENT } else { base | CRED_REQUIRE_CLIENT_AUTH })
+        put_u64(&mut cred, 8, &certfile as *const u8 as usize as u64)
+        let mut cfg = std.ptr.null_mut[u8]()
+        // SAFETY: 引数の構造体は msquic.h と同じ配置で、この呼出しの間だけ参照される
+        unsafe {
+            let open = (*self.table).configuration_open
+            let st = open(self.reg, &alpn_buf as *const u8, 1, &settings as *const u8, SETTINGS_SIZE as u32, std.ptr.null_mut[u8](), &mut cfg as *mut *mut u8)
+            if !succeeded(st) { return Err(format("ConfigurationOpen failed: {}", st)) }
+            let load = (*self.table).configuration_load_credential
+            let st = load(cfg, &cred as *const u8)
+            if !succeeded(st) { return Err(format("ConfigurationLoadCredential failed: {}", st)) }
+        }
+        self.configs.push(cfg)
+        Ok(cfg)
+    }
+
+    /// 待ち受けを始める。port が 0 なら OS が選ぶ。戻り値は (待ち受けの id, 実際のポート)
+    pub fn listen(&mut self, alpn: &str, ip: &str, port: u16, server_cfg: *mut u8) -> Result[(u64, u16), String] {
+        self.listen2(alpn, server_cfg, "", std.ptr.null_mut[u8](), ip, port)
+    }
+
+    /// 2つの ALPN を1つのポートで待ち受ける。交渉された ALPN でサーバー設定を選ぶ
+    pub fn listen2(&mut self, alpn: &str, server_cfg: *mut u8, alpn2: &str, server_cfg2: *mut u8, ip: &str, port: u16) -> Result[(u64, u16), String] {
+        let addr = match make_addr(ip, port) { Some(a) => a, None => return Err(format("bad address {}", ip)) }
+        let id = self.alloc_id()
+        let ctx = Box.into_raw(Box.new(Ctx { shared: self.shared, id: id, parent: 0, server_cfg: server_cfg, server_cfg2: server_cfg2, alpn2: Vec.from_slice(alpn2.as_bytes()) }))
+        let a1 = qbuffer(alpn.as_bytes())
+        let a2 = qbuffer(alpn2.as_bytes())
+        let mut alpn_buf = [0u8; 32]
+        let mut i = 0usize
+        while i < 16 { alpn_buf[i] = a1[i]; alpn_buf[16 + i] = a2[i]; i += 1 }
+        let alpn_count = if alpn2.is_empty() { 1u32 } else { 2u32 }
+        let mut l = std.ptr.null_mut[u8]()
+        // SAFETY: ctx は待ち受けを閉じるまで解放しない（待ち受けはプロセス終了まで開いておく）
+        let actual = unsafe {
+            let open = (*self.table).listener_open
+            let st = open(self.reg, listener_cb, ctx as *mut u8, &mut l as *mut *mut u8)
+            if !succeeded(st) { return Err(format("ListenerOpen failed: {}", st)) }
+            let start = (*self.table).listener_start
+            let st = start(l, &alpn_buf as *const u8, alpn_count, &addr as *const u8)
+            if !succeeded(st) { return Err(format("ListenerStart failed on {}:{} ({})", ip, port, st)) }
+            let mut out = [0u8; 28]
+            let mut len = 28u32
+            let get = (*self.table).get_param
+            let _ = get(l, PARAM_LISTENER_LOCAL_ADDRESS, &mut len as *mut u32, &mut out as *mut u8)
+            parse_addr(&out).1
+        }
+        let _ = self.handles.insert(id, Handle { h: l, kind: 3u8 })
+        Ok((id, actual))
+    }
+
+    /// 接続を始める。結果は Connected / ConnClosed のイベントで届く
+    pub fn connect(&mut self, cfg: *mut u8, host: &str, port: u16) -> Result[u64, String] {
+        let id = self.alloc_id()
+        let ctx = new_ctx(self.shared, id, 0)
+        let name = cstr(host)
+        let mut c = std.ptr.null_mut[u8]()
+        // SAFETY: ctx は ConnClosed（SHUTDOWN_COMPLETE）のコールバックで解放される
+        unsafe {
+            let open = (*self.table).connection_open
+            let st = open(self.reg, conn_cb, ctx, &mut c as *mut *mut u8)
+            if !succeeded(st) {
+                let _ = Box.from_raw(ctx as *mut Ctx)
+                return Err(format("ConnectionOpen failed: {}", st))
+            }
+            let _ = self.handles.insert(id, Handle { h: c, kind: 1u8 })
+            let start = (*self.table).connection_start
+            // QUIC_ADDRESS_FAMILY_INET = 2、INET6 = 10
+            let fam = if host.contains(":") { 10u16 } else { 2u16 }
+            let st = start(c, cfg, fam, name.as_ptr(), port)
+            if !succeeded(st) {
+                // 失敗時も SHUTDOWN_COMPLETE が届き、そこでハンドルを閉じる
+                return Err(format("ConnectionStart failed: {}", st))
+            }
+        }
+        Ok(id)
+    }
+
+    /// 接続相手のアドレス "ip:port"
+    pub fn remote_addr(&mut self, conn: u64) -> Option[String] {
+        let h = self.handle(conn)?
+        let mut out = [0u8; 28]
+        let mut len = 28u32
+        // SAFETY: h は開いている接続、out は QUIC_ADDR の大きさ
+        let st = unsafe {
+            let get = (*self.table).get_param
+            get(h, PARAM_CONN_REMOTE_ADDRESS, &mut len as *mut u32, &mut out as *mut u8)
+        }
+        if !succeeded(st) { return None }
+        let (ip, port) = parse_addr(&out)
+        Some(if ip.contains(":") { format("[{}]:{}", ip, port) } else { format("{}:{}", ip, port) })
+    }
+
+    /// ストリームを開く（bidi=false なら単方向）
+    pub fn open_stream(&mut self, conn: u64, bidi: bool) -> Option[u64] {
+        let h = self.handle(conn)?
+        let id = self.alloc_id()
+        let ctx = new_ctx(self.shared, id, conn)
+        let mut s = std.ptr.null_mut[u8]()
+        // SAFETY: ctx は StreamClosed（SHUTDOWN_COMPLETE）のコールバックで解放される
+        unsafe {
+            let open = (*self.table).stream_open
+            let st = open(h, if bidi { 0u32 } else { STREAM_OPEN_UNIDI }, stream_cb, ctx, &mut s as *mut *mut u8)
+            if !succeeded(st) {
+                let _ = Box.from_raw(ctx as *mut Ctx)
+                return None
+            }
+            let start = (*self.table).stream_start
+            let st = start(s, STREAM_START_IMMEDIATE)
+            if !succeeded(st) {
+                let close = (*self.table).stream_close
+                close(s)
+                let _ = Box.from_raw(ctx as *mut Ctx)
+                return None
+            }
+        }
+        let _ = self.handles.insert(id, Handle { h: s, kind: 2u8 })
+        Some(id)
+    }
+
+    /// ストリームへ送る。データは送信完了まで msquic に預ける
+    pub fn send(&mut self, stream: u64, data: Vec[u8], fin: bool) -> bool {
+        let h = match self.handle(stream) { Some(h) => h, None => return false }
+        let mut b = Box.new(SendBuf { len: data.len() as u32, pad: 0, ptr: std.ptr.null_mut[u8](), data: data })
+        let p = b.get_mut().data.as_mut_ptr()
+        b.get_mut().ptr = p
+        let raw = Box.into_raw(b)
+        // SAFETY: raw の先頭は QUIC_BUFFER と同じ配置で、SEND_COMPLETE のコールバックで解放される
+        let st = unsafe {
+            let send = (*self.table).stream_send
+            send(h, raw as *const u8, 1, if fin { SEND_FIN } else { 0u32 }, raw as *mut u8)
+        }
+        if !succeeded(st) {
+            // SAFETY: 送信が受け付けられなかったため、ここで解放する
+            unsafe { let _ = Box.from_raw(raw) }
+            return false
+        }
+        true
+    }
+
+    /// 1つの単方向ストリームでデータを送り切る
+    pub fn send_oneshot(&mut self, conn: u64, data: Vec[u8]) -> bool {
+        match self.open_stream(conn, false) {
+            Some(s) => self.send(s, data, true),
+            None => false,
+        }
+    }
+
+    pub fn close_stream(&mut self, stream: u64, abort: bool) {
+        if let_some_shutdown(self, stream, abort) {}
+    }
+
+    pub fn shutdown_conn(&mut self, conn: u64, code: u64) {
+        let h = match self.handle(conn) { Some(h) => h, None => return }
+        // SAFETY: h は開いている接続。閉じた結果は ConnClosed で届く
+        unsafe {
+            let f = (*self.table).connection_shutdown
+            f(h, 0, code)
+        }
+    }
+
+    /// msquic を駆動し、最大 timeout_ms だけ待つ。msquic 以外の fd（標準入力など）が読込み可能になったらその data を返す
+    pub fn poll(&mut self, timeout_ms: u32) -> Vec[u64] {
+        // SAFETY: ERR_clear_error は引数を持たない
+        unsafe { ERR_clear_error() }
+        // SAFETY: ExecutionPoll は msquic の処理を進め、次のタイマーまでの時間を返す
+        let delay = unsafe {
+            let p = (*self.table).execution_poll
+            p(self.exec)
+        }
+
+        let wait = if delay < timeout_ms { delay } else { timeout_ms }
+        let mut buf = std.mem.take(&mut self.epbuf)
+        let ready = self.epoll.wait(&mut buf, 32, wait as i32)
+        let mut other = Vec.new()
+        for r in ready.iter() {
+            if r.data < 4096 {
+                other.push(r.data)
+            } else {
+                // data は msquic の QUIC_SQE へのポインタ。その Completion（8 バイト目）に epoll_event を渡す
+                // SAFETY: msquic が登録した fd の data.ptr は QUIC_SQE を指す
+                unsafe {
+                    ERR_clear_error()
+                    let sqe = r.data as usize as *mut u8
+                    let f = std.intrinsics.ptr_read((sqe as *const u8).add(8) as *const extern "C" fn(*mut u8))
+                    f(r.raw)
+                }
+            }
+        }
+        self.epbuf = buf
+        // SAFETY: 同上
+        unsafe {
+            let p = (*self.table).execution_poll
+            let _ = p(self.exec)
+        }
+        self.sync()
+        other
+    }
+
+    pub fn take_events(&mut self) -> Vec[QEvent] {
+        self.sync()
+        // SAFETY: shared はこの Quic が所有する
+        unsafe { std.mem.take(&mut (*self.shared).events) }
+    }
+}
+
+fn let_some_shutdown(q: &mut Quic, stream: u64, abort: bool) -> bool {
+    let h = match q.handle(stream) { Some(h) => h, None => return false }
+    // SAFETY: h は開いているストリーム
+    unsafe {
+        let f = (*q.table).stream_shutdown
+        let _ = f(h, if abort { STREAM_SHUTDOWN_ABORT } else { STREAM_SHUTDOWN_GRACEFUL }, 0)
+    }
+    true
+}
+
+
+fn wait_for(q: &mut Quic, want: u64, kind: u8, ms: u64) -> Vec[QEvent] {
+    let start = std.time.Instant.now()
+    let mut got = Vec.new()
+    while start.elapsed_ms() < ms {
+        let _ = q.poll(20)
+        let evs = q.take_events()
+        let mut hit = false
+        for e in evs {
+            match &e {
+                QEvent.Connected { conn } => if kind == 1u8 && *conn == want { hit = true },
+                QEvent.ConnClosed { conn } => if kind == 2u8 && *conn == want { hit = true },
+                _ => {}
+            }
+            got.push(e)
+        }
+        if hit { return got }
+    }
+    got
+}
+
+@test
+fn reconnect_after_server_close() {
+    let _ = fumi.base.cert.generate("/tmp/qt-a.key", "/tmp/qt-a.crt")
+    let _ = fumi.base.cert.generate("/tmp/qt-b.key", "/tmp/qt-b.crt")
+    let mut q = Quic.open("fumi-test").unwrap()
+    let s = q.configuration("t/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", false, 60000).unwrap()
+    let c = q.configuration("t/1", "/tmp/qt-b.key", "/tmp/qt-b.crt", true, 60000).unwrap()
+    let (_l, port) = q.listen("t/1", "127.0.0.1", 0, s).unwrap()
+    let c1 = q.connect(c, "127.0.0.1", port).unwrap()
+    let evs = wait_for(&mut q, c1, 1u8, 3000)
+    let mut server_conn = 0u64
+    for e in evs.iter() { match e { QEvent.NewConnection { conn, .. } => server_conn = *conn, _ => {} } }
+    assert(server_conn != 0)
+    // サーバー側から閉じる
+    q.shutdown_conn(server_conn, 0)
+    let _ = wait_for(&mut q, c1, 2u8, 3000)
+    let c2 = q.connect(c, "127.0.0.1", port).unwrap()
+    let evs2 = wait_for(&mut q, c2, 1u8, 6000)
+    let mut ok = false
+    for e in evs2.iter() { match e { QEvent.Connected { conn } => if *conn == c2 { ok = true }, _ => {} } }
+    assert(ok, "second connection did not connect")
+}
+
+@test
+fn concurrent_connects_with_server_close() {
+    let _ = fumi.base.cert.generate("/tmp/qt-a.key", "/tmp/qt-a.crt")
+    let _ = fumi.base.cert.generate("/tmp/qt-b.key", "/tmp/qt-b.crt")
+    let mut q = Quic.open("fumi-test").unwrap()
+    let s = q.configuration("t/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", false, 60000).unwrap()
+    let c = q.configuration("t/1", "/tmp/qt-b.key", "/tmp/qt-b.crt", true, 60000).unwrap()
+    let (_l, port) = q.listen("t/1", "127.0.0.1", 0, s).unwrap()
+    let c1 = q.connect(c, "127.0.0.1", port).unwrap()
+    let c2 = q.connect(c, "127.0.0.1", port).unwrap()
+    let c3 = q.connect(c, "127.0.0.1", port).unwrap()
+    let start = std.time.Instant.now()
+    let mut server_conns = Vec.new()
+    let mut connected = Vec.new()
+    let mut closed_first = false
+    while start.elapsed_ms() < 6000 && connected.len() < 6 {
+        let _ = q.poll(20)
+        for e in q.take_events() {
+            match e {
+                QEvent.NewConnection { conn, .. } => server_conns.push(conn),
+                QEvent.Connected { conn } => {
+                    connected.push(conn)
+                    if !closed_first && server_conns.contains(&conn) { closed_first = true; q.shutdown_conn(conn, 0) }
+                }
+                _ => {}
+            }
+        }
+    }
+    println("server={:?} connected={:?}", server_conns, connected)
+    assert(connected.contains(&c2) && connected.contains(&c3))
+    let _ = c1
+}
+
+@test
+fn connect_after_unreachable() {
+    let _ = fumi.base.cert.generate("/tmp/qt-a.key", "/tmp/qt-a.crt")
+    let _ = fumi.base.cert.generate("/tmp/qt-b.key", "/tmp/qt-b.crt")
+    let mut q = Quic.open("fumi-test").unwrap()
+    let s = q.configuration("t/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", false, 60000).unwrap()
+    let c = q.configuration("t/1", "/tmp/qt-b.key", "/tmp/qt-b.crt", true, 60000).unwrap()
+    let (_l, port) = q.listen("t/1", "127.0.0.1", 0, s).unwrap()
+    // 誰も待ち受けていないポートへ
+    let dead = q.connect(c, "127.0.0.1", 9).unwrap()
+    let _ = wait_for(&mut q, dead, 2u8, 6000)
+    let c2 = q.connect(c, "127.0.0.1", port).unwrap()
+    let evs = wait_for(&mut q, c2, 1u8, 6000)
+    let mut ok = false
+    for e in evs.iter() { match e { QEvent.Connected { conn } => if *conn == c2 { ok = true }, _ => {} } }
+    assert(ok, "connection after an unreachable peer did not connect")
+}
+
+@test
+fn inbound_after_failed_dial_two_alpns() {
+    let _ = fumi.base.cert.generate("/tmp/qt-a.key", "/tmp/qt-a.crt")
+    let _ = fumi.base.cert.generate("/tmp/qt-b.key", "/tmp/qt-b.crt")
+    let mut srv = Quic.open("fumi-test").unwrap()
+    let s1 = srv.configuration("t/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", false, 60000).unwrap()
+    let s2 = srv.configuration("t-dht/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", false, 60000).unwrap()
+    let sc = srv.configuration("t/1", "/tmp/qt-a.key", "/tmp/qt-a.crt", true, 60000).unwrap()
+    let (_l, port) = srv.listen2("t/1", s1, "t-dht/1", s2, "127.0.0.1", 0).unwrap()
+    let dead = srv.connect(sc, "127.0.0.1", 9).unwrap()
+    let _ = wait_for(&mut srv, dead, 2u8, 6000)
+    let c1 = srv.connect(sc, "127.0.0.1", port).unwrap()
+    let cfg2 = srv.configuration("t-dht/1", "/tmp/qt-b.key", "/tmp/qt-b.crt", true, 60000).unwrap()
+    let c2 = srv.connect(cfg2, "127.0.0.1", port).unwrap()
+    let c3 = srv.connect(sc, "127.0.0.1", port).unwrap()
+    let start = std.time.Instant.now()
+    let mut connected = Vec.new()
+    while start.elapsed_ms() < 6000 && !(connected.contains(&c1) && connected.contains(&c2) && connected.contains(&c3)) {
+        let _ = srv.poll(20)
+        for e in srv.take_events() { match e { QEvent.Connected { conn } => connected.push(conn), _ => {} } }
+    }
+    println("connected={:?} want {} {} {}", connected, c1, c2, c3)
+    assert(connected.contains(&c1) && connected.contains(&c2) && connected.contains(&c3))
+}
+
+@test
+fn ipv6_text() {
+    let a = parse_ipv6("2001:db8::1").unwrap()
+    assert(format_ipv6(&a).as_str() == "2001:db8::1")
+    assert(format_ipv6(&parse_ipv6("::").unwrap()).as_str() == "::")
+    assert(format_ipv6(&parse_ipv6("fe80:0:0:0:1:2:3:4").unwrap()).as_str() == "fe80::1:2:3:4")
+    assert(parse_ipv6("1:2:3:4:5:6:7:8:9").is_none() && parse_ipv6("1::2::3").is_none() && parse_ipv6("g::1").is_none())
+    let m = make_addr("2001:db8::1", 443).unwrap()
+    assert(m[0] == 10u8 && parse_addr(&m).0.as_str() == "2001:db8::1" && parse_addr(&m).1 == 443)
+}

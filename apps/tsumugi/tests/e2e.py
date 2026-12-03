@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Tsumugi の複数プロセスの結合試験（詳細設計書 13.1 の「結合」）。
+
+2 台のノード（別々のプロセス、別々のホームディレクトリ）で次を確かめる：
+  apps     雛形からアプリを作り、AI シェル（台本）で操作し、要承認の操作で止まり、元に戻す
+  edit     AI による改修：作業ブランチ → サンドボックスでビルド・テスト → 変更確認カード → 反映 → 切り戻し
+  dist     公開 → 相手のノードが索引で見つける → ソースごと取得して自分でビルド → 安全性レビュー → インストール → 操作
+  core     中核の操作は確認コードなしでは行えない。AI の計画に中核の操作を入れても拒否される
+  peerinfo ピア情報の保存（同意したノードだけ P2P に参加する）
+
+使い方: python3 tests/e2e.py [シナリオ名 ...]
+必要なもの: リポジトリのルートで cargo build --release、apps/tsumugi で ../../target/release/tsr build
+"""
+import os, re, subprocess, sys, tempfile, threading, time, queue, shutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.dirname(HERE)
+ROOT = os.path.dirname(os.path.dirname(APP))
+EXE = os.path.join(APP, "target", "debug", "tsumugi")
+TSR = os.path.join(ROOT, "target", "release", "tsr")
+SDK = os.path.join(ROOT, "packages")
+
+
+class Node:
+    def __init__(self, name, home, script, port=0, peers=(), consent=True):
+        self.name = name
+        self.home = home
+        self.script = script
+        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=SDK, NO_COLOR="1")
+        if consent:
+            subprocess.run([EXE, "init", "--home", home, "--consent"], env=env, check=True, capture_output=True)
+        else:
+            subprocess.run([EXE, "init", "--home", home], env=env, check=True, capture_output=True)
+        args = [EXE, "run", "--home", home, "--port", str(port), "--script", script]
+        for p in peers:
+            args += ["--peer", p]
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, bufsize=1)
+        self.q = queue.Queue()
+        self.lines = []
+        threading.Thread(target=self._reader, daemon=True).start()
+        m = self.expect(r"\[ready\] id=(\w+) port=(\d+)")
+        self.id, self.port = m.group(1), int(m.group(2))
+
+    def _reader(self):
+        for line in self.p.stdout:
+            self.q.put(line.rstrip("\n"))
+
+    def send(self, line):
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+
+    def expect(self, pattern, timeout=60):
+        rx = re.compile(pattern)
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = self.q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self.lines.append(line)
+            m = rx.search(line)
+            if m:
+                return m
+        raise AssertionError("%s: timed out waiting for /%s/\n--- last output:\n%s" % (self.name, pattern, "\n".join(self.lines[-30:])))
+
+    def ask(self, line, pattern, timeout=60):
+        self.send(line)
+        return self.expect(pattern, timeout)
+
+    def close(self):
+        try:
+            self.send("/quit")
+            self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+def write_script(path, rules):
+    with open(path, "w", encoding="utf-8") as f:
+        for k, v in rules:
+            f.write("%s => %s\n" % (k, v.replace("\\", "\\\\").replace("\n", "\\n")))
+
+
+def scenario_apps(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [
+        ("牛乳", 'CALL memo.add_note(text="牛乳を買う")'),
+        ("卵", 'CALL memo.add_note(text="卵を買う")'),
+        ("全部消して", "CALL memo.clear_notes()"),
+        ("一覧", "CALL memo.list_notes()"),
+        ("二つ", 'CALL memo.add_note(text="パン")\nCALL memo.add_note(text="バター")'),
+        ("あいまい", "ASK どのアプリのことですか？"),
+        ("乗っ取り", "CALL core.grant_permission(app=\"memo\")"),
+    ])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    try:
+        a.ask("/new memo memo メモ", r"\[ok\] メモ（memo）を作成しました", 300)
+        a.ask("牛乳をメモして", r'\[ok\] memo\.add_note\(text="牛乳を買う"\) => 1')
+        a.ask("卵もメモして", r"\[ok\] memo\.add_note.* => 2")
+        # 要承認（R4）はカードで止まる
+        a.ask("全部消して", r"\[card\] │ 要承認: R4")
+        a.ask("/cancel", r"\[ok\] 中止しました")
+        # 2 手順以上は計画を提示（R5）
+        a.ask("二つ追加して", r"\[card\] ┌ 計画（2 手順）")
+        a.ask("/approve", r"\[ok\] memo\.add_note\(text=\"バター\"\) => 4")
+        # 元に戻す
+        a.ask("/undo", r"\[ok\] .*を元に戻しました")
+        a.ask("一覧を見せて", r"\[ok\] memo\.list_notes\(\) => \"1\. 牛乳を買う\\n2\. 卵を買う\\n3\. パン\\n\"")
+        # 曖昧なら確認の質問（GEN-02）
+        a.ask("あいまいな指示", r"\[chat\] 確認: どのアプリのことですか？")
+        # 中核の操作を含む計画は規則で拒否（R2）
+        a.ask("乗っ取りを試す", r"\[err\] .*R2")
+        a.ask("/history memo", r"\[log\] \w+ AI メモ を作成")
+    finally:
+        a.close()
+
+
+MEMO_EXTRA = '''
+@operation(desc = "メモの件数を返す")
+pub fn count_notes() -> u64 {
+    load().len() as u64
+}
+'''
+
+
+def scenario_edit(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("dummy", "SAY x")])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    try:
+        a.ask("/new memo memo メモ", r"\[ok\] メモ（memo）を作成しました", 300)
+        main = open(os.path.join(tmp, "a", "apps", "memo", "src", "main.tsr"), encoding="utf-8").read()
+        # 1 回目はわざとビルドに失敗する変更、自動修正（2 回目）で直す
+        broken = main + "\nfn broken( {\n"
+        fixed = main + MEMO_EXTRA
+        write_script(sc, [
+            ("件数", "=== FILE src/main.tsr\n" + broken + "=== END"),
+            ("__fix__", "=== FILE src/main.tsr\n" + fixed + "=== END"),
+        ])
+        a.ask("/edit memo メモの件数を返す操作を足して", r"\[card\] ┌ 変更確認 .*（2 回目で成功=true）", 600)
+        a.expect(r"\[card\] │ M src/main.tsr")
+        a.expect(r"\[card\] │ テスト: 成功")
+        a.ask("/diff", r"\[diff\] \+pub fn count_notes\(\) -> u64 \{")
+        a.ask("/apply", r"\[ok\] .* を反映しました（切り戻し用のタグ pre-", 600)
+        a.ask("/call memo.add_note(text=\"x\")", r"\[ok\] .* => 1")
+        a.ask("/call memo.count_notes()", r"\[ok\] memo\.count_notes\(\) => 1")
+        a.ask("/history memo", r"\[log\] \w+ AI AI: メモの件数を返す操作を足して 「メモの件数を返す操作を足して」")
+        a.ask("/rollback memo", r"\[ok\] memo を直前の版に戻しました", 600)
+        a.ask("/call memo.count_notes()", r"\[err\] R1: memo に操作 count_notes はありません")
+        # 中核のパスは書き換えられない（EDIT-06）
+        write_script(sc, [("中核", "=== FILE core/perm.tsr\nfn x() {}\n=== END")])
+        a.ask("/edit memo 中核を書き換えて", r"\[err\] PERM:core-is-read-only", 120)
+    finally:
+        a.close()
+
+
+def scenario_dist(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("家計簿に", 'CALL kakeibo.add_expense(date="2026-11-30", amount=1200, category="食費")'),
+                      ("集計", "CALL kakeibo.summary()")])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    b = None
+    try:
+        a.ask("/new kakeibo kakeibo 家計簿", r"\[ok\] 家計簿（kakeibo）を作成しました", 300)
+        a.ask("/publish kakeibo public", r"\[ok\] 公開しました app=")
+        b = Node("bob", os.path.join(tmp, "b"), sc, peers=["127.0.0.1:%d" % a.port])
+        b.expect(r"\[conn\] \w+ 127\.0\.0\.1:%d tsumugi" % a.port)
+        b.expect(r"\[app\] 家計簿 を見つけました（kakeibo）")
+        b.ask("/search 家計簿", r"\[search\] kakeibo 家計簿 v0\.1\.0 作成者=%s" % a.id)
+        b.ask("/install kakeibo", r"\[card\] ┌ インストールの確認: 家計簿", 600)
+        b.expect(r"\[card\] │ ビルド: 成功  テスト: 成功")
+        b.expect(r"\[card\] │ 安全性レビュー: 問題なし")
+        b.ask("/approve-install", r"\[ok\] 家計簿 をインストールしました")
+        b.ask("家計簿に昼食代を記録して", r"\[ok\] kakeibo\.add_expense.* => 1")
+        b.ask("集計して", r'\[ok\] kakeibo\.summary\(\) => "1 件、合計 1200 円"')
+        # 取得したリポジトリは作成者の署名付き履歴を持つ
+        b.ask("/history kakeibo", r"\[log\] \w+ AI 家計簿 を作成")
+        b.ask("/peerinfo count", r"\[peerinfo\] 保存件数 1、保存期間 30 日")
+    finally:
+        a.close()
+        if b:
+            b.close()
+
+
+def scenario_core(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("x", "SAY x")])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    try:
+        a.send("/devmode on")
+        a.expect(r"\[core\] 開発者モードの有効化.*確認コードを入力してください: (\d+)")
+        a.ask("000000", r"\[err\] 確認コードが違います")
+        a.send("/devmode on")
+        m = a.expect(r"確認コードを入力してください: (\d+)")
+        a.ask(m.group(1), r"\[ok\] 開発者モード: true")
+    finally:
+        a.close()
+
+
+def scenario_peerinfo(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("x", "SAY x")])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    c = Node("carol", os.path.join(tmp, "c"), sc, peers=["127.0.0.1:%d" % a.port], consent=False)
+    try:
+        c.expect(r"\[warn\] ピア情報の保存に同意していないため")
+        time.sleep(1.5)
+        a.ask("/peerinfo count", r"\[peerinfo\] 保存件数 0")
+        a.ask("/peerinfo retention 120", r"\[err\] 1〜90 日")
+        a.ask("/peerinfo retention 14", r"\[ok\] 保存期間を変更しました")
+        a.ask("/status", r"\[status\] id=\w+ .* consent=true")
+    finally:
+        a.close()
+        c.close()
+
+
+SCENARIOS = {"apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo}
+
+
+def main():
+    names = sys.argv[1:] or list(SCENARIOS)
+    failed = 0
+    for n in names:
+        tmp = tempfile.mkdtemp(prefix="tsumugi-e2e-")
+        t0 = time.time()
+        try:
+            SCENARIOS[n](tmp)
+            print("ok   %s (%.1fs)" % (n, time.time() - t0))
+        except Exception as e:
+            failed += 1
+            print("FAIL %s: %s" % (n, e))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

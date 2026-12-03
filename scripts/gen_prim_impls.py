@@ -128,7 +128,7 @@ impl {t} {{
 """ + (f"""    pub fn abs(self) -> {t} {{ if self < 0 {{ -self }} else {{ self }} }}
 """ if signed else "") + "}\n")
 
-for t in ["f64", "f32"]:
+for t, u in [("f64", "u64"), ("f32", "u32")]:
     out.append(f"""impl std.clone.Clone for {t} {{
     fn clone(&self) -> {t} {{ *self }}
 }}
@@ -144,6 +144,19 @@ impl {t} {{
     pub fn max(self, other: {t}) -> {t} {{ if self > other {{ self }} else {{ other }} }}
     pub fn sqrt(self) -> {t} {{ std.intrinsics.sqrt_f64(self as f64) as {t} }}
     pub fn floor(self) -> {t} {{ std.intrinsics.floor_f64(self as f64) as {t} }}
+    /// e の self 乗
+    pub fn exp(self) -> {t} {{ std.math.exp(self as f64) as {t} }}
+    /// 自然対数
+    pub fn ln(self) -> {t} {{ std.math.ln(self as f64) as {t} }}
+    pub fn sin(self) -> {t} {{ std.math.sin(self as f64) as {t} }}
+    pub fn cos(self) -> {t} {{ std.math.cos(self as f64) as {t} }}
+    pub fn tanh(self) -> {t} {{ std.math.tanh(self as f64) as {t} }}
+    /// self の e 乗
+    pub fn powf(self, e: {t}) -> {t} {{ std.math.pow(self as f64, e as f64) as {t} }}
+    pub fn is_nan(self) -> bool {{ self != self }}
+    /// IEEE 754 のビット列
+    pub fn to_bits(self) -> {u} {{ std.math.{t}_to_bits(self) }}
+    pub fn from_bits(b: {u}) -> {t} {{ std.math.{t}_from_bits(b) }}
     pub fn to_string(self) -> String {{ format("{{}}", self) }}
 }}
 """)

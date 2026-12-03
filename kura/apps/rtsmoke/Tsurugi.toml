@@ -1,0 +1,14 @@
+[package]
+name = "kura_rtsmoke"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+
+[dependencies]
+kura_rt = { path = "../../rt" }
+p2p-core = { path = "../../../packages/p2p-core" }

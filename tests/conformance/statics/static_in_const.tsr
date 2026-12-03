@@ -1,0 +1,4 @@
+// expect: error E5004
+static A: u64 = 1
+const B: u64 = A + 1
+fn main() {}

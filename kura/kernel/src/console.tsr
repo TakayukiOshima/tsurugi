@@ -1,0 +1,108 @@
+//! シリアルコンソール（COM1）。デバッグ出力とパニック時の情報出力に使う（FR-11）
+
+use kura_kernel.arch.cpu
+
+pub fn init() {
+    cpu.outb(0x3F9, 0x00)
+    cpu.outb(0x3FB, 0x80)
+    cpu.outb(0x3F8, 0x01)
+    cpu.outb(0x3F9, 0x00)
+    cpu.outb(0x3FB, 0x03)
+    cpu.outb(0x3FA, 0xC7)
+    cpu.outb(0x3FC, 0x0B)
+}
+
+/// 受信した文字があれば返す（待たない）
+pub fn getc() -> Option[u8] {
+    if (cpu.inb(0x3FD) & 1) == 0 { return None }
+    Some(cpu.inb(0x3F8))
+}
+
+fn cmos(reg: u8) -> u64 {
+    cpu.outb(0x70, reg)
+    let v = cpu.inb(0x71) as u64
+    v
+}
+
+fn bcd(v: u64, binary: bool) -> u64 { if binary { v } else { (v & 15) + (v >> 4) * 10 } }
+
+/// CMOS の RTC（UTC として扱う）から UNIX 秒を求める
+pub fn rtc_unix_secs() -> u64 {
+    // 更新中でないときに読む
+    let mut n = 0
+    while (cmos(0x0A) & 0x80) != 0 && n < 1000000 { n += 1 }
+    let b = cmos(0x0B)
+    let binary = (b & 4) != 0
+    let sec = bcd(cmos(0x00), binary)
+    let min = bcd(cmos(0x02), binary)
+    let mut hour = cmos(0x04)
+    let pm = (hour & 0x80) != 0
+    hour = bcd(hour & 0x7F, binary)
+    if (b & 2) == 0 && pm { hour = (hour % 12) + 12 }
+    let day = bcd(cmos(0x07), binary)
+    let mon = bcd(cmos(0x08), binary)
+    let year = bcd(cmos(0x09), binary) + 2000
+    // 1970-01-01 からの日数（グレゴリオ暦）
+    let y = if mon <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let m = if mon > 2 { mon - 3 } else { mon + 9 }
+    let doy = (153 * m + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + min * 60 + sec
+}
+
+pub fn putc(c: u8) {
+    let mut n = 0
+    while (cpu.inb(0x3FD) & 0x20) == 0 && n < 100000 { n += 1 }
+    cpu.outb(0x3F8, c)
+}
+
+pub fn puts(s: &str) {
+    let b = s.as_bytes()
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 10 { putc(13) }
+        putc(b[i])
+        i += 1
+    }
+}
+
+pub fn hex(v: u64) {
+    puts("0x")
+    let mut i: i64 = 60
+    let mut started = false
+    while i >= 0 {
+        let d = ((v >> (i as u64)) & 15) as u8
+        if d != 0 || started || i == 0 {
+            started = true
+            putc(if d < 10 { 48 + d } else { 87 + d })
+        }
+        i -= 4
+    }
+}
+
+pub fn dec(v: u64) {
+    let mut buf: [20]u8 = [0; 20]
+    let mut n = 0
+    let mut x = v
+    if x == 0 { putc(48); return }
+    while x > 0 {
+        buf[n] = 48 + (x % 10) as u8
+        x /= 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        putc(buf[n])
+    }
+}
+
+/// "名前=値" の形で1つ出す
+pub fn kv(k: &str, v: u64) {
+    puts(k)
+    puts("=")
+    hex(v)
+    puts(" ")
+}

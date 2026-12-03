@@ -1,0 +1,265 @@
+//! 暗号化ローカルDB（SQLCipher 4、基本設計書 11章・詳細設計書 12章）。
+//! 準備済み文と値の受け渡しだけを安全な API として公開する。
+
+extern "C" {
+    fn sqlite3_open_v2(filename: *const u8, db: *mut *mut u8, flags: i32, vfs: *const u8) -> i32
+    fn sqlite3_close_v2(db: *mut u8) -> i32
+    fn sqlite3_key(db: *mut u8, key: *const u8, n: i32) -> i32
+    fn sqlite3_rekey(db: *mut u8, key: *const u8, n: i32) -> i32
+    fn sqlite3_exec(db: *mut u8, sql: *const u8, cb: *const u8, arg: *const u8, err: *mut *mut u8) -> i32
+    fn sqlite3_free(p: *mut u8)
+    fn sqlite3_errmsg(db: *mut u8) -> *const u8
+    fn sqlite3_prepare_v2(db: *mut u8, sql: *const u8, n: i32, stmt: *mut *mut u8, tail: *mut *const u8) -> i32
+    fn sqlite3_finalize(stmt: *mut u8) -> i32
+    fn sqlite3_bind_null(stmt: *mut u8, i: i32) -> i32
+    fn sqlite3_bind_int64(stmt: *mut u8, i: i32, v: i64) -> i32
+    fn sqlite3_bind_blob(stmt: *mut u8, i: i32, p: *const u8, n: i32, dtor: isize) -> i32
+    fn sqlite3_bind_text(stmt: *mut u8, i: i32, p: *const u8, n: i32, dtor: isize) -> i32
+    fn sqlite3_step(stmt: *mut u8) -> i32
+    fn sqlite3_column_count(stmt: *mut u8) -> i32
+    fn sqlite3_column_type(stmt: *mut u8, i: i32) -> i32
+    fn sqlite3_column_int64(stmt: *mut u8, i: i32) -> i64
+    fn sqlite3_column_blob(stmt: *mut u8, i: i32) -> *const u8
+    fn sqlite3_column_text(stmt: *mut u8, i: i32) -> *const u8
+    fn sqlite3_column_bytes(stmt: *mut u8, i: i32) -> i32
+    fn sqlite3_changes(db: *mut u8) -> i32
+    fn strlen(s: *const u8) -> usize
+}
+
+const SQLITE_OK: i32 = 0
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const OPEN_READWRITE: i32 = 2
+const OPEN_CREATE: i32 = 4
+const OPEN_FULLMUTEX: i32 = 65536
+/// SQLITE_TRANSIENT：SQLite が値を複製する
+const TRANSIENT: isize = -1
+
+@derive(Debug, Clone)
+pub struct DbError {
+    pub code: i32
+    pub message: String
+}
+
+impl std.fmt.Display for DbError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("db error ")?
+        std.fmt.Display.fmt(&self.code, f)?
+        f.write_str(": ")?
+        f.write_str(self.message.as_str())
+    }
+}
+
+/// SQL の値
+@derive(Debug, Clone, Eq)
+pub enum Val {
+    Null
+    Int(i64)
+    Blob(Vec[u8])
+    Text(String)
+}
+
+impl Val {
+    pub fn int(&self) -> i64 { match self { Val.Int(v) => *v, _ => 0 } }
+    pub fn opt_int(&self) -> Option[i64] { match self { Val.Int(v) => Some(*v), _ => None } }
+    pub fn blob(&self) -> Vec[u8] {
+        match self { Val.Blob(b) => b.clone(), Val.Text(t) => Vec.from_slice(t.as_bytes()), _ => Vec.new() }
+    }
+    pub fn opt_blob(&self) -> Option[Vec[u8]] { match self { Val.Null => None, _ => Some(self.blob()) } }
+    pub fn text(&self) -> String {
+        match self { Val.Text(t) => t.clone(), Val.Blob(b) => String.from_utf8_lossy(b.as_slice()), Val.Int(v) => format("{}", v), Val.Null => String.new() }
+    }
+    pub fn is_null(&self) -> bool { match self { Val.Null => true, _ => false } }
+}
+
+pub fn blob(b: &[]u8) -> Val { Val.Blob(Vec.from_slice(b)) }
+pub fn text(s: &str) -> Val { Val.Text(String.from(s)) }
+pub fn int(v: i64) -> Val { Val.Int(v) }
+pub fn opt_blob(b: &Option[Vec[u8]]) -> Val { match b { Some(x) => Val.Blob(x.clone()), None => Val.Null } }
+
+pub type Row = Vec[Val]
+
+fn cstr(s: &str) -> Vec[u8] {
+    let mut v = Vec.from_slice(s.as_bytes())
+    v.push(0u8)
+    v
+}
+
+pub struct Db {
+    h: *mut u8
+}
+
+impl Db {
+    /// DB を開き、鍵（32 バイト）を設定する。key が空なら暗号化しない（試験用）
+    pub fn open(path: &str, key: &[]u8) -> Result[Db, DbError] {
+        let p = cstr(path)
+        let mut h = std.ptr.null_mut[u8]()
+        // SAFETY: p は NUL 終端、h は結果を書き込む有効な場所
+        let rc = unsafe { sqlite3_open_v2(p.as_ptr(), &mut h as *mut *mut u8, OPEN_READWRITE | OPEN_CREATE | OPEN_FULLMUTEX, std.ptr.null[u8]()) }
+        let db = Db { h: h }
+        if rc != SQLITE_OK { return Err(db.error(rc)) }
+        if !key.is_empty() {
+            // SAFETY: key は len バイトの読込み可能な領域
+            let rc = unsafe { sqlite3_key(db.h, key.as_ptr(), key.len() as i32) }
+            if rc != SQLITE_OK { return Err(db.error(rc)) }
+        }
+        // 鍵が違えば最初の読込みで失敗する
+        db.exec("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON")?
+        let _ = db.query("SELECT count(*) FROM sqlite_master", &[])?
+        Ok(db)
+    }
+
+    /// 鍵を掛け替える（SQLCipher の sqlite3_rekey）。全ページを新しい鍵で暗号化し直す
+    pub fn rekey(&self, key: &[]u8) -> Result[(), DbError] {
+        // SAFETY: key は len バイトの読込み可能な領域
+        let rc = unsafe { sqlite3_rekey(self.h, key.as_ptr(), key.len() as i32) }
+        if rc != SQLITE_OK { return Err(self.error(rc)) }
+        Ok(())
+    }
+
+    fn error(&self, rc: i32) -> DbError {
+        if self.h.is_null() { return DbError { code: rc, message: String.from("cannot open database") } }
+        // SAFETY: sqlite3_errmsg は NUL 終端の文字列を返し、次の API 呼出しまで有効。直ちに複製する
+        let m = unsafe {
+            let p = sqlite3_errmsg(self.h)
+            let b = std.intrinsics.slice_from_raw_parts(p, strlen(p))
+            String.from_utf8_lossy(b)
+        }
+        DbError { code: rc, message: m }
+    }
+
+    /// 結果を返さない SQL（複数文可）を実行する
+    pub fn exec(&self, sql: &str) -> Result[(), DbError] {
+        let s = cstr(sql)
+        let mut err = std.ptr.null_mut[u8]()
+        // SAFETY: s は NUL 終端。エラー文字列は sqlite3_free で解放する
+        let rc = unsafe { sqlite3_exec(self.h, s.as_ptr(), std.ptr.null[u8](), std.ptr.null[u8](), &mut err as *mut *mut u8) }
+        if rc != SQLITE_OK {
+            // SAFETY: err は SQLite が確保した NUL 終端の文字列か null
+            let m = unsafe {
+                if err.is_null() { String.from("exec failed") } else {
+                    let b = std.intrinsics.slice_from_raw_parts(err as *const u8, strlen(err as *const u8))
+                    let m = String.from_utf8_lossy(b)
+                    sqlite3_free(err)
+                    m
+                }
+            }
+            return Err(DbError { code: rc, message: m })
+        }
+        Ok(())
+    }
+
+    /// 準備済み文で SQL を実行し、すべての行を返す
+    pub fn query(&self, sql: &str, params: &[]Val) -> Result[Vec[Row], DbError] {
+        let mut st = std.ptr.null_mut[u8]()
+        // SAFETY: sql は len バイト。st には文のハンドルが書き込まれ、この関数の最後で必ず finalize する
+        let rc = unsafe { sqlite3_prepare_v2(self.h, sql.as_ptr(), sql.len() as i32, &mut st as *mut *mut u8, std.ptr.null_mut[*const u8]()) }
+        if rc != SQLITE_OK { return Err(self.error(rc)) }
+        let r = self.run(st, params)
+        // SAFETY: st は prepare が返したハンドルで、ここ以外では解放しない
+        unsafe { let _ = sqlite3_finalize(st) }
+        r
+    }
+
+    fn run(&self, st: *mut u8, params: &[]Val) -> Result[Vec[Row], DbError] {
+        let mut i = 0usize
+        while i < params.len() {
+            let idx = (i + 1) as i32
+            // SAFETY: st は有効な文。TRANSIENT を指定するため SQLite が値を複製し、params の寿命に依存しない
+            let rc = unsafe {
+                match &params[i] {
+                    Val.Null => sqlite3_bind_null(st, idx),
+                    Val.Int(v) => sqlite3_bind_int64(st, idx, *v),
+                    Val.Blob(b) => sqlite3_bind_blob(st, idx, b.as_ptr(), b.len() as i32, TRANSIENT),
+                    Val.Text(t) => sqlite3_bind_text(st, idx, t.as_ptr(), t.len() as i32, TRANSIENT),
+                }
+            }
+            if rc != SQLITE_OK { return Err(self.error(rc)) }
+            i += 1
+        }
+        let mut rows = Vec.new()
+        loop {
+            // SAFETY: st は有効な文
+            let rc = unsafe { sqlite3_step(st) }
+            if rc == SQLITE_DONE { break }
+            if rc != SQLITE_ROW { return Err(self.error(rc)) }
+            // SAFETY: 行がある状態で列を読む。ポインタは次の step まで有効で、直ちに複製する
+            let row = unsafe {
+                let n = sqlite3_column_count(st)
+                let mut row = Vec.new()
+                let mut c = 0i32
+                while c < n {
+                    let t = sqlite3_column_type(st, c)
+                    let v = if t == 1 { Val.Int(sqlite3_column_int64(st, c)) }
+                        else if t == 5 { Val.Null }
+                        else if t == 3 {
+                            let p = sqlite3_column_text(st, c)
+                            let len = sqlite3_column_bytes(st, c) as usize
+                            Val.Text(String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(p, len)))
+                        } else {
+                            let p = sqlite3_column_blob(st, c)
+                            let len = sqlite3_column_bytes(st, c) as usize
+                            if p.is_null() { Val.Blob(Vec.new()) } else { Val.Blob(Vec.from_slice(std.intrinsics.slice_from_raw_parts(p, len))) }
+                        }
+                    row.push(v)
+                    c += 1
+                }
+                row
+            }
+            rows.push(row)
+        }
+        Ok(rows)
+    }
+
+    /// 行を返さない文を実行し、変更した行数を返す
+    pub fn run_sql(&self, sql: &str, params: &[]Val) -> Result[usize, DbError] {
+        let _ = self.query(sql, params)?
+        // SAFETY: h は開いている DB
+        Ok(unsafe { sqlite3_changes(self.h) } as usize)
+    }
+
+    /// 最初の行（なければ None）
+    pub fn one(&self, sql: &str, params: &[]Val) -> Result[Option[Row], DbError] {
+        let mut rows = self.query(sql, params)?
+        if rows.is_empty() { Ok(None) } else { Ok(Some(rows.remove(0))) }
+    }
+
+    pub fn begin(&self) -> Result[(), DbError] { self.exec("BEGIN IMMEDIATE") }
+    pub fn commit(&self) -> Result[(), DbError] { self.exec("COMMIT") }
+    pub fn rollback(&self) { let _ = self.exec("ROLLBACK") }
+
+    /// PRAGMA integrity_check（基本設計書 11.3）
+    pub fn integrity_ok(&self) -> bool {
+        match self.one("PRAGMA integrity_check", &[]) {
+            Ok(Some(r)) => r[0].text().as_str() == "ok",
+            _ => false,
+        }
+    }
+}
+
+impl std.ops.Drop for Db {
+    fn drop(&mut self) {
+        // SAFETY: h は open が返したハンドルで、ここでだけ閉じる
+        if !self.h.is_null() { unsafe { let _ = sqlite3_close_v2(self.h) } }
+    }
+}
+
+@test
+fn db_roundtrip() {
+    let path = "/tmp/fumi-db-test.db"
+    let _ = std.fs.remove_file(path)
+    let key = [7u8; 32]
+    let db = Db.open(path, &key).unwrap()
+    db.exec("CREATE TABLE t (a INTEGER, b BLOB, c TEXT)").unwrap()
+    let n = db.run_sql("INSERT INTO t VALUES (?, ?, ?)", &[int(5), blob(b"\x00\x01"), text("あ")]).unwrap()
+    assert(n == 1)
+    let rows = db.query("SELECT a, b, c FROM t WHERE a = ?", &[int(5)]).unwrap()
+    assert(rows.len() == 1)
+    assert(rows[0][0].int() == 5 && rows[0][1].blob() == Vec.from_slice(b"\x00\x01") && rows[0][2].text().as_str() == "あ")
+    assert(db.integrity_ok())
+    std.mem.drop(db)
+    // 鍵が違えば開けない
+    let bad = [8u8; 32]
+    assert(Db.open(path, &bad).is_err())
+    let _ = std.fs.remove_file(path)
+}

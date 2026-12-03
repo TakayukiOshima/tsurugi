@@ -1,0 +1,18 @@
+// expect: ok
+// 条項 3.1.2：アプリのマニフェスト属性（入口の main に @app・@permission、公開関数に @operation）
+@app(name = "メモ", version = "0.1.0", license = "MIT")
+@permission(user_files(read, scope = "user_selected"))
+@permission(net(host = "api.example.com"))
+@permission(notify)
+fn main() {
+    assert(add_note(String.from("a")).unwrap() == 1)
+}
+
+@operation(desc = "メモを1件追加する", undo = remove_note)
+pub fn add_note(text: String) -> Result[u64, String] { Ok(1) }
+
+@operation(desc = "メモを1件消す")
+pub fn remove_note(id: u64) -> Result[(), String] { Ok(()) }
+
+@operation(desc = "全メモを外部に送る", risk = needs_approval)
+pub fn send_all(to: Option[String]) -> Result[u32, String] { Ok(0) }

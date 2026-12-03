@@ -1,0 +1,328 @@
+//! スコア集計の合意（M03、中核。詳細設計書 4.2、基本設計書 8.3）。
+//!
+//! 対象 T・エポック e の集計委員は SHA-256("committee" ‖ T ‖ e) に XOR 距離で近い 7 台。
+//! 1. 収集：観測者は計測記録を委員全員に送る
+//! 2. 突き合わせ：エポック終了の 5 分後、委員同士が記録の ID 一覧を交換し、足りない記録を取り寄せる
+//! 3. 計算：各委員が同じ集合から指標ごとの中央値を求め、集計記録に署名する
+//! 4. 確定：同じ内容に 4 人以上の署名がそろったらスコア記録として DHT に登録する
+//! 5. 失敗時：30 分以内にそろわなければ、そのエポックのスコアは作らず直前の値を使い続ける
+//! 委員は順位に関係なく 1 台 1 票（上位ノードの発言力を制限する）。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord, node_id_of, verify_tagged}
+use tsumugi.common.err.Hash
+use tsumugi.core.rank
+use tsumugi.core.rank.{Metrics, NetParams}
+
+pub const SCORE_TAG: &str = "tsumugi/score-record/v1"
+pub const RANK_TAG: &str = "tsumugi/rank-record/v1"
+pub const THRESHOLD: usize = 4
+pub const EXCHANGE_DELAY_MS: u64 = 300000
+pub const GIVE_UP_MS: u64 = 1800000
+
+/// 集計の結果（委員が署名する本体）
+@derive(Clone, Debug)
+pub struct Aggregate {
+    pub target: NodeId
+    pub epoch: u64
+    /// 指標ごとの中央値（減衰後）×1e6
+    pub metrics: [4]u64
+    /// 信頼係数 ×1e6
+    pub trust: u64
+    /// スコア ×1e6
+    pub score: u64
+    pub provided_cu: u64
+    pub used_cu: u64
+}
+
+fn s6(x: f64) -> u64 { if x <= 0.0 { 0 } else { (x * 1000000.0 + 0.5) as u64 } }
+
+impl Aggregate {
+    pub fn body(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.b(0, &self.target)
+        m.u(1, self.epoch)
+        m.put(2, Cbor.Array(Vec.from_slice(&[Cbor.Uint(self.metrics[0]), Cbor.Uint(self.metrics[1]), Cbor.Uint(self.metrics[2]), Cbor.Uint(self.metrics[3])])))
+        m.u(3, self.trust)
+        m.u(4, self.score)
+        m.u(5, self.provided_cu)
+        m.u(6, self.used_cu)
+        m.build()
+    }
+    pub fn from_body(c: &Cbor) -> Option[Aggregate] {
+        let a = c.array(2)?
+        if a.len() != 4 { return None }
+        Some(Aggregate { target: c.key32(0)?, epoch: c.uint(1)?, metrics: [a[0].as_uint()?, a[1].as_uint()?, a[2].as_uint()?, a[3].as_uint()?],
+            trust: c.uint(3)?, score: c.uint(4)?, provided_cu: c.uint(5)?, used_cu: c.uint(6)? })
+    }
+    pub fn score_f64(&self) -> f64 { (self.score as f64) / 1000000.0 }
+}
+
+/// 委員の署名がそろったスコア記録
+@derive(Clone, Debug)
+pub struct ScoreRecord {
+    pub agg: Aggregate
+    /// (委員の公開鍵, 署名)
+    pub sigs: Vec[(Hash, [64]u8)]
+}
+
+impl ScoreRecord {
+    /// 委員の過半数（4 人以上）の、異なる委員による正しい署名があるか
+    pub fn verify(&self, committee: &Vec[NodeId]) -> bool {
+        let body = self.agg.body().encode()
+        let mut signers = Vec.new()
+        for s in self.sigs.iter() {
+            let id = node_id_of(&s.0)
+            if !committee.contains(&id) || signers.contains(&id) { continue }
+            if verify_tagged(&s.0, SCORE_TAG, body.as_slice(), &s.1) { signers.push(id) }
+        }
+        signers.len() >= THRESHOLD
+    }
+    pub fn encode(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.put(0, self.agg.body())
+        let mut a = Vec.new()
+        for s in self.sigs.iter() { let mut x = MapB.new(); x.b(0, &s.0); x.b(1, &s.1); a.push(x.build()) }
+        m.put(1, Cbor.Array(a))
+        m.build()
+    }
+    pub fn decode(c: &Cbor) -> Option[ScoreRecord] {
+        let agg = Aggregate.from_body(c.get(0)?)?
+        let mut sigs = Vec.new()
+        for x in c.array(1)?.iter() { sigs.push((x.key32(0)?, crypto.sig_from(x.bytes(1)?.as_slice())?)) }
+        Some(ScoreRecord { agg: agg, sigs: sigs })
+    }
+}
+
+/// 集計に使う、対象ノードの過去の状態（委員が前回のスコア記録から引き継ぐ）
+@derive(Clone, Copy, Debug)
+pub struct History {
+    pub metrics: Metrics
+    pub passed: u64
+    pub total: u64
+    pub last_fraud: Option[u64]
+    pub joined_ms: u64
+}
+
+/// 1 人の委員の、1 つの（対象, エポック）についての状態
+pub struct Member {
+    pub me: Identity
+    pub target: NodeId
+    pub epoch: u64
+    pub observers: Vec[NodeId]
+    pub committee: Vec[NodeId]
+    records: Vec[SignedRecord]
+    /// 受け取った委員の署名（本体のハッシュ、公開鍵、署名）
+    votes: Vec[(Hash, Hash, [64]u8)]
+    bodies: Vec[(Hash, Aggregate)]
+    pub done: Option[ScoreRecord]
+}
+
+impl Member {
+    pub fn new(me: Identity, target: NodeId, epoch: u64, observers: Vec[NodeId], committee: Vec[NodeId]) -> Member {
+        Member { me: me, target: target, epoch: epoch, observers: observers, committee: committee, records: Vec.new(), votes: Vec.new(), bodies: Vec.new(), done: None }
+    }
+
+    /// 観測者からの計測記録を受け付ける（選ばれた観測者・対象・エポックが一致するものだけ）
+    pub fn add_measure(&mut self, r: &SignedRecord) -> bool {
+        if r.verify(rank.MEASURE_TAG).is_err() { return false }
+        if !self.observers.contains(&r.signer) { return false }
+        if r.body.key32(0) != Some(self.target) || r.body.uint(1) != Some(self.epoch) { return false }
+        for x in self.records.iter() { if x.sig == r.sig { return false } }
+        self.records.push(r.clone())
+        true
+    }
+
+    /// 突き合わせ：手元の記録の ID 一覧
+    pub fn record_ids(&self) -> Vec[Hash] {
+        let mut v = Vec.new()
+        for r in self.records.iter() { v.push(r.id()) }
+        v
+    }
+    /// 相手の一覧のうち、自分が持っていないもの
+    pub fn missing(&self, theirs: &Vec[Hash]) -> Vec[Hash] {
+        let mine = self.record_ids()
+        let mut v = Vec.new()
+        for h in theirs.iter() { if !mine.contains(h) { v.push(*h) } }
+        v
+    }
+    pub fn get_record(&self, id: &Hash) -> Option[SignedRecord] {
+        for r in self.records.iter() { if r.id() == *id { return Some(r.clone()) } }
+        None
+    }
+
+    /// 計算：指標ごとに観測者の値の中央値をとり、減衰付きで過去と合わせ、標本でパーセンタイルにしてスコアを出す
+    pub fn compute(&self, hist: &History, sample: &Vec[Metrics], provided: u64, used: u64, now: u64, p: &NetParams) -> Aggregate {
+        let mut vals = [Vec[f64].new(), Vec[f64].new(), Vec[f64].new(), Vec[f64].new()]
+        let mut passed = hist.passed
+        let mut total = hist.total
+        for r in self.records.iter() {
+            let mt = r.body.uint(2).unwrap_or(9) as usize
+            if mt >= 4 { continue }
+            let ok = r.body.boolean(4).unwrap_or(false)
+            total += 1
+            if ok { passed += 1; vals[mt].push(rank.record_value(r)) } else { vals[mt].push(0.0) }
+        }
+        let now_m = Metrics {
+            uptime: if vals[0].is_empty() { hist.metrics.uptime } else { rank.median(&vals[0]) },
+            speed: if vals[1].is_empty() { hist.metrics.speed } else { rank.median(&vals[1]) },
+            net: if vals[2].is_empty() { hist.metrics.net } else { rank.median(&vals[2]) },
+            res: if vals[3].is_empty() { hist.metrics.res } else { rank.median(&vals[3]) },
+        }
+        let m = if hist.total == 0 { now_m } else { hist.metrics.blend(&now_m, rank.decay_alpha(p.half_life_epochs)) }
+        let mut su = Vec.new()
+        let mut ss = Vec.new()
+        let mut sn = Vec.new()
+        let mut sr = Vec.new()
+        for x in sample.iter() { su.push(x.uptime); ss.push(x.speed); sn.push(x.net); sr.push(x.res) }
+        let pct = Metrics { uptime: rank.percentile(m.uptime, &su), speed: rank.percentile(m.speed, &ss), net: rank.percentile(m.net, &sn), res: rank.percentile(m.res, &sr) }
+        let c = rank.trust(passed, total, hist.last_fraud, now, p)
+        let s = rank.score(&pct, c, hist.joined_ms, now, p)
+        Aggregate { target: self.target, epoch: self.epoch, metrics: [s6(m.uptime), s6(m.speed), s6(m.net), s6(m.res)], trust: s6(c), score: s6(s), provided_cu: provided, used_cu: used }
+    }
+
+    /// 自分の集計に署名する（他の委員に送る）
+    pub fn sign(&mut self, agg: &Aggregate) -> (Hash, [64]u8) {
+        let body = agg.body().encode()
+        let sig = self.me.sign_tagged(SCORE_TAG, body.as_slice())
+        let _ = self.add_vote(agg, &self.me.public(), &sig)
+        (self.me.public(), sig)
+    }
+
+    /// 委員の署名を受け取る。同じ内容に 4 人以上そろえば確定する
+    pub fn add_vote(&mut self, agg: &Aggregate, pubkey: &Hash, sig: &[64]u8) -> bool {
+        let id = node_id_of(pubkey)
+        if !self.committee.contains(&id) { return false }
+        let body = agg.body().encode()
+        if !verify_tagged(pubkey, SCORE_TAG, body.as_slice(), sig) { return false }
+        let h = crypto.sha256(body.as_slice())
+        for v in self.votes.iter() { if node_id_of(&v.1) == id { return false } }
+        self.votes.push((h, *pubkey, *sig))
+        let mut known = false
+        for b in self.bodies.iter() { if b.0 == h { known = true } }
+        if !known { self.bodies.push((h, agg.clone())) }
+        let mut sigs = Vec.new()
+        for v in self.votes.iter() { if v.0 == h { sigs.push((v.1, v.2)) } }
+        if sigs.len() >= THRESHOLD && self.done.is_none() {
+            self.done = Some(ScoreRecord { agg: agg.clone(), sigs: sigs })
+        }
+        true
+    }
+}
+
+// ---------------- 試験 ----------------
+
+fn hist0() -> History { History { metrics: Metrics.zero(), passed: 0, total: 0, last_fraud: None, joined_ms: 0 } }
+
+@test
+fn committee_agrees_despite_two_dishonest_members() {
+    assert(crypto.init())
+    let p = NetParams.defaults()
+    let target = Identity.generate()
+    let mut members = Vec.new()
+    let mut committee = Vec.new()
+    let mut i = 0
+    while i < 7 { let id = Identity.generate(); committee.push(id.node_id); members.push(id); i += 1 }
+    let mut obs = Vec.new()
+    let mut obs_ids = Vec.new()
+    i = 0
+    while i < 5 { let o = Identity.generate(); obs_ids.push(o.node_id); obs.push(o); i += 1 }
+    let epoch = 493000u64
+    // 観測者の計測（速度の観測が 1 件だけ外れ値でも中央値で抑える）
+    let mut recs = Vec.new()
+    i = 0
+    while i < 5 {
+        recs.push(rank.measure_record(&obs[i], &target.node_id, epoch, rank.M_UPTIME, 0.98, true, &[0u8; 32]))
+        recs.push(rank.measure_record(&obs[i], &target.node_id, epoch, rank.M_SPEED, if i == 4 { 1000.0 } else { 12.0 }, true, &[0u8; 32]))
+        i += 1
+    }
+    let mut ms = Vec.new()
+    for m in members.iter() { ms.push(Member.new(m.clone(), target.node_id, epoch, obs_ids.clone(), committee.clone())) }
+    // 委員 0 は一部の記録しか受け取っていない → 突き合わせで補う
+    let mut k = 1usize
+    while k < 7 { for r in recs.iter() { assert(ms[k].add_measure(r)) }; k += 1 }
+    for r in recs.iter().take(3) { let _ = ms[0].add_measure(r) }
+    let ids = ms[1].record_ids()
+    let miss = ms[0].missing(&ids)
+    assert(miss.len() == 7)
+    for h in miss.iter() { let r = ms[1].get_record(h).unwrap(); assert(ms[0].add_measure(&r)) }
+    // 選ばれていない観測者・別の対象の記録は拒否
+    let stranger = Identity.generate()
+    assert(!ms[0].add_measure(&rank.measure_record(&stranger, &target.node_id, epoch, rank.M_SPEED, 99.0, true, &[0u8; 32])))
+    // 計算と署名。委員 5・6 は不正にスコアを水増しする
+    let mut sample = Vec.new()
+    let mut j = 0
+    while j < 100 { let x = (j as f64) / 10.0; sample.push(Metrics { uptime: 0.5 + x / 40.0, speed: x, net: x, res: x }); j += 1 }
+    let now = 3000 * 86400000u64
+    let mut votes = Vec.new()
+    k = 0
+    while k < 7 {
+        let mut agg = ms[k].compute(&hist0(), &sample, 10, 2, now, &p)
+        if k >= 5 { agg.score = 999999 }
+        let (pk, sig) = ms[k].sign(&agg)
+        votes.push((agg, pk, sig))
+        k += 1
+    }
+    // 全員に配る
+    k = 0
+    while k < 7 { for v in votes.iter() { let _ = ms[k].add_vote(&v.0, &v.1, &v.2) }; k += 1 }
+    let rec = ms[0].done.clone().unwrap()
+    assert(rec.verify(&committee))
+    assert(rec.agg.score != 999999 && rec.sigs.len() >= THRESHOLD)
+    // 速度の外れ値（1000）は中央値で除かれる
+    assert(rec.agg.metrics[1] == 12000000)
+    // 委員でない者の署名や、4 人に満たない記録は無効
+    let mut weak = rec.clone()
+    weak.sigs.truncate(3)
+    assert(!weak.verify(&committee))
+    let dec = ScoreRecord.decode(&rec.encode()).unwrap()
+    assert(dec.verify(&committee))
+}
+
+@test
+fn simulation_cheaters_and_sybils_do_not_outrank_honest_nodes() {
+    // 1,000 台の仮想ノードのうち 20% が速度の課題をごまかす（検証に通らない）。新規の 100 台（シビル候補）は 7 日未満
+    assert(crypto.init())
+    let p = NetParams.defaults()
+    let n = 1000usize
+    let mut sample = Vec.new()
+    let mut i = 0usize
+    while i < 256 {
+        let x = (i as f64) / 256.0
+        sample.push(Metrics { uptime: x, speed: x * 50.0, net: x * 100.0, res: x * 64.0 })
+        i += 1
+    }
+    let now = 5000 * 86400000u64
+    let mut honest = 0.0f64
+    let mut cheat = 0.0f64
+    let mut sybil_max = 0.0f64
+    let mut nh = 0.0f64
+    let mut nc = 0.0f64
+    i = 0
+    while i < n {
+        let perf = ((i * 7919) % 1000) as f64 / 1000.0
+        let cheater = i % 5 == 0
+        let sybil = i >= 900
+        // 30 日分の検証：ごまかすノードは 4 割しか通らず、1 回は不正と判定されている
+        let total = 200u64
+        let passed = if cheater { 80u64 } else { 198u64 }
+        let fraud = if cheater { Some(now - 2 * 86400000) } else { None }
+        let claimed = if cheater { 1.0 } else { perf }
+        let m = Metrics { uptime: claimed, speed: claimed * 50.0, net: perf * 100.0, res: claimed * 64.0 }
+        let pct = Metrics { uptime: rank.percentile(m.uptime, &{ let mut v = Vec.new(); for x in sample.iter() { v.push(x.uptime) }; v }),
+            speed: rank.percentile(m.speed, &{ let mut v = Vec.new(); for x in sample.iter() { v.push(x.speed) }; v }),
+            net: rank.percentile(m.net, &{ let mut v = Vec.new(); for x in sample.iter() { v.push(x.net) }; v }),
+            res: rank.percentile(m.res, &{ let mut v = Vec.new(); for x in sample.iter() { v.push(x.res) }; v }) }
+        let c = rank.trust(passed, total, fraud, now, &p)
+        let joined = if sybil { now - 86400000 } else { 0 }
+        let s = rank.score(&pct, c, joined, now, &p)
+        if sybil { if s > sybil_max { sybil_max = s } }
+        else if cheater { cheat += s; nc += 1.0 } else { honest += s; nh += 1.0 }
+        i += 1
+    }
+    // 性能を偽っても信頼係数で抑えられ、正直なノードの平均を下回る。新規ノードは 0.5 を超えない
+    assert(cheat / nc < honest / nh)
+    assert(cheat / nc < 0.31)
+    assert(sybil_max <= 0.5)
+}

@@ -1,0 +1,367 @@
+//! 標準ライブラリの下の関数（runtime/tsr_rt.c の Kura 版）
+
+use kura_libos.{sys, server}
+use kura_abi.boot
+
+// ---------------- 出力・入力 ----------------
+
+@export
+extern "C" fn tsr_write(fd: i32, p: *const u8, len: usize) {
+    // SAFETY: p は len バイトの読込み可能な領域
+    let b = unsafe { std.intrinsics.slice_from_raw_parts(p, len) }
+    // 子プロセスの標準出力・標準エラー出力は親に返すためにためておく
+    if child() { let c = child_state(); if fd == 2 { c.err.extend_from_slice(b) } else { c.out.extend_from_slice(b) }; return }
+    let mut i = 0usize
+    while i < len { if b[i] == 10u8 { sys.putc(13u8) }; sys.putc(b[i]); i += 1 }
+}
+
+/// 標準入力の先読み（シリアルから受け取った文字）
+static mut INBUF: [4096]u8 = [0; 4096]
+static mut INLEN: usize = 0
+
+/// シリアルに届いている文字を取り込む。1 文字でもあれば true
+pub fn pump_stdin() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe {
+        loop {
+            if INLEN >= 4096 { break }
+            match sys.getc() {
+                Some(c) => {
+                    let ch = if c == 13u8 { 10u8 } else { c }
+                    // 端末に打ち込んだ文字を見えるようにする
+                    if ch == 10u8 { sys.putc(13u8) }
+                    sys.putc(ch)
+                    INBUF[INLEN] = ch
+                    INLEN += 1
+                }
+                None => break,
+            }
+        }
+        INLEN > 0
+    }
+}
+
+/// 子プロセス：標準入力に読めるものが残っているか
+pub fn read_stdin_ready() -> bool { if child() { let c = child_state(); c.stdin_pos < c.stdin.len() } else { pump_stdin() } }
+
+pub fn read_stdin(buf: *mut u8, n: usize) -> isize {
+    if child() {
+        // 子プロセス：親から渡された標準入力（読み終えたら EOF）
+        let c = child_state()
+        let k = if n < c.stdin.len() - c.stdin_pos { n } else { c.stdin.len() - c.stdin_pos }
+        // SAFETY: buf は n バイトの書込み可能な領域
+        unsafe { std.intrinsics.copy_nonoverlapping(c.stdin.as_ptr().add(c.stdin_pos), buf, k) }
+        c.stdin_pos += k
+        return k as isize
+    }
+    let _ = pump_stdin()
+    // SAFETY: 単一スレッド。buf は n バイトの書込み可能な領域
+    unsafe {
+        if INLEN == 0 { return -1 }
+        let k = if n < INLEN { n } else { INLEN }
+        let mut i = 0usize
+        while i < k { *buf.add(i) = INBUF[i]; i += 1 }
+        let mut j = 0usize
+        while j + k < INLEN { INBUF[j] = INBUF[j + k]; j += 1 }
+        INLEN -= k
+        k as isize
+    }
+}
+
+// ---------------- 時刻 ----------------
+
+static mut BOOT_UNIX: u64 = 0
+static mut BOOT_NS: u64 = 0
+
+pub fn init_clock() {
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { BOOT_UNIX = sys.wallclock_secs(); BOOT_NS = sys.time_ns() }
+}
+
+@export
+extern "C" fn tsr_clock_ns() -> u64 { sys.time_ns() }
+
+@export
+extern "C" fn tsr_clock_realtime_ns() -> u64 {
+    // SAFETY: 起動時に書いた値を読むだけ
+    unsafe { BOOT_UNIX * 1000000000 + (sys.time_ns() - BOOT_NS) }
+}
+
+// ---------------- 終了・パニック ----------------
+
+pub fn exit_code(code: i32) -> ! { tsr_exit(code) }
+
+@export
+extern "C" fn tsr_exit(code: i32) -> ! {
+    if child() { let c = child_state(); kura_rt.spawn.finish(code, c.out.as_slice(), c.err.as_slice(), &c.share) }
+    kura_libos.io.puts("\nkura_rt: program exited with code ")
+    kura_libos.io.dec(code as u64)
+    kura_libos.io.puts("\n")
+    // 試験用：環境変数 KURA_HALT_ON_EXIT=1 なら機械ごと止める（QEMU が終了する）
+    let mut n = 0usize
+    let key = "KURA_HALT_ON_EXIT"
+    let v = tsr_getenv(key.as_ptr(), key.len(), &mut n as *mut usize)
+    if !v.is_null() && n == 1 { sys.halt(code as u64) }
+    loop { sys.yield_now() }
+}
+
+static mut PANICKING: bool = false
+static mut HOOK: u64 = 0
+
+@export
+extern "C" fn tsr_begin_panic() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe { if PANICKING { false } else { PANICKING = true; true } }
+}
+@export
+extern "C" fn tsr_set_hook(f: *const u8) {
+    // SAFETY: 単一スレッド
+    unsafe { HOOK = f as u64 }
+}
+@export
+extern "C" fn tsr_get_hook() -> *const u8 {
+    // SAFETY: 単一スレッド
+    unsafe { HOOK as *const u8 }
+}
+@export
+extern "C" fn tsr_print_backtrace() {}
+
+@export
+extern "C" fn tsr_alloc_failed(size: usize) -> ! {
+    kura_libos.io.puts("kura_rt: out of memory (")
+    kura_libos.io.dec(size as u64)
+    kura_libos.io.puts(" bytes)\n")
+    kura_libos.rt.die("out of memory")
+}
+
+// ---------------- 引数・環境変数（initrd の <名前>.args・<名前>.env） ----------------
+
+static mut ARGS: u64 = 0
+static mut ENV: u64 = 0
+
+fn initrd() -> &'static []u8 {
+    let n = server.info().initrd_len
+    // SAFETY: policy で initrd = true のサーバには INITRD_VA に initrd が読取専用で写されている
+    unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+}
+
+pub fn initrd_file(name: &str) -> Option[&'static []u8] {
+    if server.info().initrd_len == 0 { return None }
+    let img = initrd()
+    match boot.initrd_find(img, name) { Some((o, l)) => Some(&img[o..o + l]), None => None }
+}
+
+fn lines_of(b: &[]u8) -> Vec[String] {
+    let mut v = Vec.new()
+    for l in String.from_utf8_lossy(b).lines() { let t = l.trim(); if !t.is_empty() && !t.starts_with("#") { v.push(String.from(t)) } }
+    v
+}
+
+// ---------------- 子プロセスとして動いているときの状態 ----------------
+
+pub struct Child { pub out: Vec[u8], pub err: Vec[u8], pub stdin: Vec[u8], pub stdin_pos: usize, pub share: Vec[String], pub net: bool }
+
+static mut CHILD: u64 = 0
+
+pub fn child() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { CHILD != 0 }
+}
+
+pub fn child_state() -> &'static mut Child {
+    // SAFETY: init_child で設定済み。単一スレッド
+    unsafe { &mut *(CHILD as *mut Child) }
+}
+
+/// 子プロセスの入力（引数・環境変数・作業ディレクトリ・ファイル）を読む
+pub fn init_child() {
+    let inp = match kura_rt.spawn.read_input() { Some(x) => x, None => kura_libos.rt.die("bad child input") }
+    // 外部通信を許された子（KURA_NET）は、ソケットの操作を親に頼む（親が宛先を検査する）
+    let mut net = false
+    for e in inp.env.iter() { if e.starts_with("KURA_NET=") { net = true } }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe {
+        ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(inp.args)) as u64
+        ENV = std.boxed.Box.into_raw(std.boxed.Box.new(inp.env)) as u64
+        CHILD = std.boxed.Box.into_raw(std.boxed.Box.new(Child { out: Vec.new(), err: Vec.new(), stdin: inp.stdin, stdin_pos: 0, share: inp.share, net: net })) as u64
+    }
+}
+
+pub fn init_args() {
+    let nm = String.from_utf8_lossy(kura_libos.rt.name())
+    let mut args = Vec.from_slice(&[nm.clone()])
+    match initrd_file(format("{}.args", nm).as_str()) { Some(b) => { for l in lines_of(b).into_iter() { args.push(l) } }, None => {} }
+    let mut env = match initrd_file(format("{}.env", nm).as_str()) { Some(b) => lines_of(b), None => Vec.new() }
+    // 子プロセスを作れるサーバでは、プログラムに知らせる（std.process.Command で Kura の ELF を動かせる）
+    if kura_rt.spawn.available() { env.push(String.from("KURA_SPAWN=1")) }
+    // SAFETY: 起動時に 1 回だけ。Box の中身はプログラムの終わりまで使う
+    unsafe {
+        ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(args)) as u64
+        ENV = std.boxed.Box.into_raw(std.boxed.Box.new(env)) as u64
+    }
+}
+
+fn args_ref() -> &'static Vec[String] {
+    // SAFETY: init_args で設定済み
+    unsafe { &*(ARGS as *const Vec[String]) }
+}
+
+@export
+extern "C" fn tsr_argc() -> usize { if unsafe_args_ready() { args_ref().len() } else { 0 } }
+
+fn unsafe_args_ready() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { ARGS != 0 }
+}
+
+@export
+extern "C" fn tsr_argv(i: usize, len: *mut usize) -> *const u8 {
+    let a = &args_ref()[i]
+    // SAFETY: len は書込み可能
+    unsafe { *len = a.len() }
+    a.as_ptr()
+}
+
+@export
+extern "C" fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) -> *const u8 {
+    // SAFETY: ENV は init_args で設定済み、name は name_len バイト
+    unsafe {
+        if ENV == 0 { return 0 as *const u8 }
+        let env = &*(ENV as *const Vec[String])
+        let key = std.intrinsics.slice_from_raw_parts(name, name_len)
+        for e in env.iter() {
+            let b = e.as_bytes()
+            if b.len() > name_len && b[name_len] == 61u8 && b[0..name_len].starts_with(key) {
+                *out_len = b.len() - name_len - 1
+                return b.as_ptr().add(name_len + 1)
+            }
+        }
+        0 as *const u8
+    }
+}
+
+// ---------------- 子プロセス（Kura の上では使えない） ----------------
+
+@export
+extern "C" fn tsr_spawn(args: *const u8, len: usize, n: usize) -> i64 { let _ = args; let _ = len; let _ = n; -1 }
+@export
+extern "C" fn tsr_wait(pid: i64, block: i32) -> i64 { let _ = pid; let _ = block; -1 }
+@export
+extern "C" fn tsr_kill(pid: i64, sig: i32) -> i32 { let _ = pid; let _ = sig; -1 }
+@export
+extern "C" fn tsr_getpid() -> i64 { server.info().id as i64 }
+@export
+extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
+    // Kura の ELF を子プロセスとして動かす（spawn_mib のあるサーバだけ）
+    let _ = argc
+    let _ = envc
+    // SAFETY: 各バッファは呼出し側が渡した長さの読込み可能な領域
+    let (args, envs, dir, input) = unsafe {
+        (split_nul(std.intrinsics.slice_from_raw_parts(argv, argv_len)), split_nul(std.intrinsics.slice_from_raw_parts(env, env_len)),
+         String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(cwd, cwd_len)), Vec.from_slice(std.intrinsics.slice_from_raw_parts(inp, in_len)))
+    }
+    if args.is_empty() { return -1 }
+    // 環境変数は親のものを引き継ぎ、指定されたもので上書きする
+    let mut all: Vec[String] = Vec.new()
+    // SAFETY: ENV は init_args で設定済み
+    unsafe { if ENV != 0 { for e in (&*(ENV as *const Vec[String])).iter() { all.push(e.clone()) } } }
+    for e in envs.iter() {
+        let key = match e.find("=") { Some(p) => String.from(e.slice(0, p + 1)), None => continue }
+        let mut i = 0usize
+        while i < all.len() { if all[i].starts_with(key.as_str()) { let _ = all.remove(i) } else { i += 1 } }
+        all.push(e.clone())
+    }
+    let d = if dir.is_empty() { kura_rt.fs.cwd() } else { dir }
+    // 外部通信：呼出し側が KURA_NET を付けたときだけ（値は許す宛先の IPv4 のカンマ区切り、* ならどこへでも）。親から引き継いだものは使わない
+    let mut net: Option[kura_rt.spawn.NetAllow] = None
+    let mut i = 0usize
+    while i < all.len() { if all[i].starts_with("KURA_NET=") { let _ = all.remove(i) } else { i += 1 } }
+    for e in envs.iter() {
+        if e.starts_with("KURA_NET=") {
+            all.push(e.clone())
+            // 宛先：* はどこへでも、IPv4（:ポート）はそのアドレス、それ以外は名前（:ポート）。名前は子が引いたときに分かったアドレスを許す
+            let mut a = kura_rt.spawn.NetAllow { any: false, ips: Vec.new(), names: Vec.new() }
+            for x in e.slice(9, e.len()).split(",") {
+                let t = x.trim()
+                if t.is_empty() { continue }
+                if t == "*" { a.any = true; continue }
+                match kura_rt.ip.parse_with_port(t) {
+                    Some(x) => a.ips.push(x),
+                    None => {
+                        let (h, p) = match t.find(":") { Some(i) => (t.slice(0, i), t.slice(i + 1, t.len()).parse[u16]().unwrap_or(0)), None => (t, 0u16) }
+                        a.names.push((kura_rt.dns.normalize(h), p))
+                    }
+                }
+            }
+            net = Some(a)
+        }
+    }
+    let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms, net) { Some(o) => o, None => return -1 }
+    // SAFETY: 出力先は書込み可能。出力領域は呼出し側が free する
+    unsafe {
+        *res = o.status
+        *res.add(1) = if o.timed_out { 1 } else { 0 }
+        *out = if o.out.is_empty() { 0 as *mut u8 } else { copy_out(o.out.as_slice()) }
+        *out_len = o.out.len()
+        *err = if o.err.is_empty() { 0 as *mut u8 } else { copy_out(o.err.as_slice()) }
+        *err_len = o.err.len()
+    }
+    0
+}
+
+fn split_nul(b: &[]u8) -> Vec[String] {
+    let mut v = Vec.new()
+    let mut st = 0usize
+    let mut i = 0usize
+    while i < b.len() { if b[i] == 0u8 { v.push(String.from_utf8_lossy(&b[st..i])); st = i + 1 }; i += 1 }
+    v
+}
+
+fn copy_out(b: &[]u8) -> *mut u8 {
+    // SAFETY: malloc はこのランタイムのもの。b.len() バイトを写す
+    unsafe { let p = std.sys.malloc(b.len()); std.intrinsics.copy_nonoverlapping(b.as_ptr(), p, b.len()); p }
+}
+
+// ---------------- 浮動小数点の表示 ----------------
+
+fn put_u(buf: *mut u8, n: &mut usize, v: u64) {
+    let mut d: [20]u8 = [0; 20]
+    let mut k = 0usize
+    let mut x = v
+    if x == 0 { d[0] = 48u8; k = 1 }
+    while x > 0 { d[k] = 48u8 + (x % 10) as u8; x = x / 10; k += 1 }
+    // SAFETY: 呼出し側の buf は 64 バイト以上
+    while k > 0 { k -= 1; unsafe { *buf.add(*n) = d[k] }; *n += 1 }
+}
+
+@export
+extern "C" fn tsr_fmt_f64(v: f64, buf: *mut u8) -> usize {
+    let mut n = 0usize
+    // SAFETY: buf は 64 バイト以上（std.fmt が用意する）
+    unsafe {
+        if v != v { *buf = 78u8; *buf.add(1) = 97u8; *buf.add(2) = 78u8; return 3 }
+        let mut x = v
+        if x < 0.0 { *buf = 45u8; n = 1; x = -x }
+        if x > 1.0e300 { *buf.add(n) = 105u8; *buf.add(n + 1) = 110u8; *buf.add(n + 2) = 102u8; return n + 3 }
+        if x < 1.0e16 && x == ((x as u64) as f64) { put_u(buf, &mut n, x as u64); return n }
+        // 小数点以下 9 桁で丸め、末尾の 0 を省く
+        let ip = x as u64
+        let mut frac = ((x - (ip as f64)) * 1000000000.0 + 0.5) as u64
+        let mut ipart = ip
+        if frac >= 1000000000 { frac -= 1000000000; ipart += 1 }
+        put_u(buf, &mut n, ipart)
+        if frac > 0 {
+            *buf.add(n) = 46u8
+            n += 1
+            let mut digits: [9]u8 = [0; 9]
+            let mut i = 9usize
+            let mut f = frac
+            while i > 0 { i -= 1; digits[i] = 48u8 + (f % 10) as u8; f = f / 10 }
+            let mut last = 9usize
+            while last > 1 && digits[last - 1] == 48u8 { last -= 1 }
+            i = 0
+            while i < last { *buf.add(n) = digits[i]; n += 1; i += 1 }
+        }
+    }
+    n
+}

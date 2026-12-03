@@ -21,6 +21,21 @@ pub enum AttrArg {
     Ident(Ident),
     Str(String, Span),
     Int(u128, Span),
+    /// `key = 値`（マニフェスト属性 `@app(name = "…")` など）
+    KeyValue(Ident, Box<AttrArg>),
+    /// `名前(引数, …)`（`@permission(user_files(read_write))` など）
+    Nested(Ident, Vec<AttrArg>),
+}
+
+impl AttrArg {
+    pub fn span(&self) -> Span {
+        match self {
+            AttrArg::Ident(i) => i.span,
+            AttrArg::Str(_, s) | AttrArg::Int(_, s) => *s,
+            AttrArg::KeyValue(k, v) => k.span.to(v.span()),
+            AttrArg::Nested(n, a) => a.last().map(|x| n.span.to(x.span())).unwrap_or(n.span),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +73,7 @@ pub enum ItemKind {
     Impl(Rc<ImplDef>),
     TypeAlias(Rc<TypeAlias>),
     Const(Rc<ConstDef>),
+    Static(Rc<ConstDef>),
     Use(Rc<UseDecl>),
     Extern(Rc<ExternBlock>),
 }
@@ -181,6 +197,8 @@ pub struct ConstDef {
     pub name: Ident,
     pub ty: Option<Type>,
     pub value: Expr,
+    /// `static`（`static mut` なら Some(true)）。`const` なら None
+    pub static_mut: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -240,7 +258,7 @@ pub enum TypeKind {
     Array { len: Box<Expr>, elem: Box<Type> },
     Slice(Box<Type>),
     Tuple(Vec<Type>),
-    Fn { params: Vec<Type>, ret: Option<Box<Type>> },
+    Fn { params: Vec<Type>, ret: Option<Box<Type>>, abi_c: bool },
     Never,
     Dyn(Vec<Path>),
     Infer,

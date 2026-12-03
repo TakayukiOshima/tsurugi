@@ -1,0 +1,705 @@
+//! UDP 上の信頼性付き転送と多重化（詳細設計書 3.2・3.4、基本設計書 3.3）。
+//!
+//! パケット（最大 1,200 B）：版 1B ‖ 種別 1B ‖ 接続ID 8B ‖ パケット番号 8B ‖ 本体。
+//! データの本体はフレームの並びを Noise の送信鍵で暗号化したもの（見出し 18 B を追加データとして認証する）。
+//!
+//! | フレーム | 内容 |
+//! |---|---|
+//! | STREAM | チャネル番号 1B・ストリームID 4B・オフセット 8B・長さ 2B・データ |
+//! | ACK | 受け取ったパケット番号の一覧 |
+//! | PING / PONG | 生存確認と往復時間・時刻差の測定（liveness） |
+//! | CLOSE | 終了 |
+//!
+//! ストリームの上では「4 バイトの長さ ‖ 本体」のメッセージを送る。チャネルは優先度の高い順に送るが、
+//! 優先度の低いチャネルも最低保証分の帯域は必ず使える（3.4）。輻輳制御は CUBIC 相当（RFC 9438 の窓関数）。
+
+use p2p_core.noise.Transport
+
+pub const WIRE_VERSION: u8 = 1
+pub const MAX_PACKET: usize = 1200
+pub const HEADER_LEN: usize = 18
+pub const AEAD_TAG: usize = 16
+/// 1 パケットに入る平文の最大長
+pub const MAX_PAYLOAD: usize = 1166
+const STREAM_HDR: usize = 16
+
+pub const PT_HANDSHAKE: u8 = 1
+pub const PT_DATA: u8 = 2
+/// NAT 越えの探査（暗号化しない、本体は送信元の NodeId）
+pub const PT_PROBE: u8 = 6
+/// 中継で包んだパケット（本体は CBOR。制御チャネルでも送れるが、小さな中継は直接このパケットで送る）
+pub const PT_CLOSE: u8 = 5
+
+const F_STREAM: u8 = 1
+const F_ACK: u8 = 2
+const F_PING: u8 = 3
+const F_PONG: u8 = 4
+const F_CLOSE: u8 = 5
+
+/// チャネル（詳細設計書 3.4）
+pub const CH_CONTROL: u8 = 0
+pub const CH_INFER: u8 = 1
+pub const CH_DHT: u8 = 2
+pub const CH_CONSENSUS: u8 = 3
+pub const CH_DIST: u8 = 4
+pub const CH_APP: u8 = 5
+pub const CHANNELS: usize = 6
+/// 優先度（小さいほど先に送る）
+pub const CH_PRIORITY: [6]u8 = [1, 0, 2, 2, 3, 3]
+/// 帯域の最低保証（%）
+pub const CH_MIN_SHARE: [6]u64 = [0, 0, 5, 5, 10, 10]
+
+pub const MSS: u64 = 1200
+const INITIAL_CWND: u64 = 12000
+const MIN_CWND: u64 = 2400
+const CUBIC_C: f64 = 0.4
+const CUBIC_BETA: f64 = 0.7
+/// 1 本のストリームで受信側が並べ替えのために持つ最大量
+const MAX_REORDER: u64 = 16777216
+/// メッセージの最大長
+pub const MAX_MESSAGE: usize = 67108864
+
+// ---------------- バイト列の補助 ----------------
+
+pub fn put_u16(b: &mut Vec[u8], v: u16) { b.push((v >> 8) as u8); b.push((v & 255u16) as u8) }
+pub fn put_u32(b: &mut Vec[u8], v: u32) { let mut i = 3i32; while i >= 0 { b.push(((v >> ((i as u32) * 8u32)) & 255u32) as u8); i -= 1 } }
+pub fn put_u64(b: &mut Vec[u8], v: u64) { let mut i = 7i32; while i >= 0 { b.push(((v >> ((i as u64) * 8u64)) & 255u64) as u8); i -= 1 } }
+pub fn get_u16(b: &[]u8, o: usize) -> u16 { ((b[o] as u16) << 8) | (b[o + 1] as u16) }
+pub fn get_u32(b: &[]u8, o: usize) -> u32 {
+    let mut v = 0u32
+    let mut i = 0usize
+    while i < 4 { v = (v << 8) | (b[o + i] as u32); i += 1 }
+    v
+}
+pub fn get_u64(b: &[]u8, o: usize) -> u64 {
+    let mut v = 0u64
+    let mut i = 0usize
+    while i < 8 { v = (v << 8) | (b[o + i] as u64); i += 1 }
+    v
+}
+
+/// パケットの見出し
+@derive(Clone, Copy, Debug, Eq)
+pub struct Header {
+    pub version: u8
+    pub ptype: u8
+    pub conn_id: u64
+    pub pn: u64
+}
+
+impl Header {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut b = Vec.with_capacity(HEADER_LEN)
+        b.push(self.version)
+        b.push(self.ptype)
+        put_u64(&mut b, self.conn_id)
+        put_u64(&mut b, self.pn)
+        b
+    }
+    pub fn decode(b: &[]u8) -> Option[Header] {
+        if b.len() < HEADER_LEN { return None }
+        Some(Header { version: b[0], ptype: b[1], conn_id: get_u64(b, 2), pn: get_u64(b, 10) })
+    }
+}
+
+/// 送ったが確認の届いていないストリームの断片
+@derive(Clone)
+struct Chunk {
+    ch: u8
+    stream: u32
+    off: u64
+    data: Vec[u8]
+}
+
+struct Sent {
+    chunks: Vec[Chunk]
+    time: u64
+    bytes: u64
+    /// PING を含む
+    ping: bool
+}
+
+struct SendStream {
+    ch: u8
+    id: u32
+    /// まだ送っていないデータ
+    buf: Vec[u8]
+    /// buf の先頭のオフセット
+    next_off: u64
+}
+
+struct RecvStream {
+    next_off: u64
+    pending: HashMap[u64, Vec[u8]]
+    /// 並べ終えた、メッセージに切り出す前のデータ
+    buf: Vec[u8]
+}
+
+/// 受信側に渡す出来事
+@derive(Clone, Debug)
+pub enum RecvEvent {
+    Message { ch: u8, stream: u32, data: Vec[u8] }
+    /// 相手からの PING（時刻は相手の UNIX ミリ秒）
+    Ping { their_ms: u64 }
+    /// 自分の PING への応答：往復時間と、相手の時計から推定した時刻差（相手 − 自分、ミリ秒）
+    Pong { rtt_ms: u64, offset_ms: i64 }
+    Closed
+}
+
+fn key_of(ch: u8, stream: u32) -> u64 { ((ch as u64) << 32) | (stream as u64) }
+
+/// 1 本の接続の転送状態（ソケットを持たない純粋な状態機械。endpoint が時刻とパケットを与える）
+pub struct Conn {
+    pub conn_id: u64
+    tx: Transport
+    next_pn: u64
+    // 受信の重複・再生の検出（直近 1024 番）
+    max_pn: u64
+    seen: Vec[u64]
+    any_recv: bool
+    ack_queue: Vec[u64]
+    sends: HashMap[u64, SendStream]
+    send_order: Vec[u64]
+    recvs: HashMap[u64, RecvStream]
+    inflight: HashMap[u64, Sent]
+    retransmit: Vec[Chunk]
+    pong_queue: Vec[(u64, u64)]
+    ping_due: bool
+    close_due: bool
+    // 往復時間（ミリ秒）
+    pub srtt: f64
+    pub rttvar: f64
+    pub min_rtt: f64
+    has_rtt: bool
+    // 輻輳制御（CUBIC）
+    pub cwnd: u64
+    ssthresh: u64
+    w_max: f64
+    epoch_start: u64
+    recovery_until: u64
+    pub bytes_in_flight: u64
+    // 帯域の最低保証のための、直近の窓での送信量
+    ch_bytes: [6]u64
+    window_start: u64
+    // 統計
+    pub bytes_sent: u64
+    pub bytes_recv: u64
+    pub packets_lost: u64
+    pub closed: bool
+}
+
+impl Conn {
+    pub fn new(conn_id: u64, tx: Transport) -> Conn {
+        Conn {
+            conn_id: conn_id, tx: tx, next_pn: 1, max_pn: 0, seen: Vec.repeat_value(0u64, 16), any_recv: false,
+            ack_queue: Vec.new(), sends: HashMap.new(), send_order: Vec.new(), recvs: HashMap.new(), inflight: HashMap.new(),
+            retransmit: Vec.new(), pong_queue: Vec.new(), ping_due: false, close_due: false,
+            srtt: 100.0, rttvar: 50.0, min_rtt: 0.0, has_rtt: false,
+            cwnd: INITIAL_CWND, ssthresh: 18446744073709551615u64, w_max: 0.0, epoch_start: 0, recovery_until: 0, bytes_in_flight: 0,
+            ch_bytes: [0u64; 6], window_start: 0, bytes_sent: 0, bytes_recv: 0, packets_lost: 0, closed: false,
+        }
+    }
+
+    /// 再送までの時間（ミリ秒）
+    pub fn rto(&self) -> u64 {
+        let r = self.srtt + 4.0 * self.rttvar
+        let v = r as u64
+        if v < 200 { 200 } else if v > 10000 { 10000 } else { v }
+    }
+
+    /// メッセージを送る（4 バイトの長さを付けてストリームに積む）
+    pub fn send_message(&mut self, ch: u8, stream: u32, data: &[]u8) {
+        assert(data.len() <= MAX_MESSAGE, "message too large")
+        let k = key_of(ch, stream)
+        if !self.sends.contains_key(&k) {
+            self.sends.insert(k, SendStream { ch: ch, id: stream, buf: Vec.new(), next_off: 0 })
+            self.send_order.push(k)
+        }
+        let s = self.sends.get_mut(&k).unwrap()
+        put_u32(&mut s.buf, data.len() as u32)
+        s.buf.extend_from_slice(data)
+    }
+
+    /// 送っていない・確認待ちのデータの量
+    pub fn backlog(&self) -> u64 {
+        let mut n = 0u64
+        for e in self.sends.entries() { n += e.1.buf.len() as u64 }
+        for c in self.retransmit.iter() { n += c.data.len() as u64 }
+        n + self.bytes_in_flight
+    }
+    pub fn idle(&self) -> bool { self.backlog() == 0 && self.ack_queue.is_empty() }
+
+    pub fn queue_ping(&mut self) { self.ping_due = true }
+    pub fn queue_close(&mut self) { self.close_due = true }
+
+    fn seen_bit(&self, pn: u64) -> bool {
+        let i = (pn % 1024) as usize
+        (self.seen[i / 64] >> ((i % 64) as u64)) & 1u64 == 1u64
+    }
+    fn set_seen(&mut self, pn: u64, v: bool) {
+        let i = (pn % 1024) as usize
+        let mask = 1u64 << ((i % 64) as u64)
+        if v { self.seen[i / 64] = self.seen[i / 64] | mask } else { self.seen[i / 64] = self.seen[i / 64] & !mask }
+    }
+
+    /// 受信したデータパケット（見出しを含む全体）を処理する。認証に失敗・重複したものは None
+    pub fn on_packet(&mut self, pkt: &[]u8, now: u64) -> Option[Vec[RecvEvent]] {
+        let h = Header.decode(pkt)?
+        if h.ptype != PT_DATA || h.conn_id != self.conn_id { return None }
+        // 再生の検出
+        if self.any_recv && h.pn + 1024 <= self.max_pn { return None }
+        if self.any_recv && h.pn <= self.max_pn && self.seen_bit(h.pn) { return None }
+        let body = self.tx.open(h.pn, &pkt[0..HEADER_LEN], &pkt[HEADER_LEN..pkt.len()])?
+        if !self.any_recv || h.pn > self.max_pn {
+            let mut p = if self.any_recv { self.max_pn + 1 } else { h.pn }
+            while p < h.pn { self.set_seen(p, false); p += 1 }
+            self.max_pn = h.pn
+            self.any_recv = true
+        }
+        self.set_seen(h.pn, true)
+        self.bytes_recv += pkt.len() as u64
+        let mut out = Vec.new()
+        let mut eliciting = false
+        let mut i = 0usize
+        let b = body.as_slice()
+        while i < b.len() {
+            let ft = b[i]
+            i += 1
+            if ft == F_STREAM {
+                if i + STREAM_HDR - 1 > b.len() { return None }
+                let ch = b[i]
+                let stream = get_u32(b, i + 1)
+                let off = get_u64(b, i + 5)
+                let len = get_u16(b, i + 13) as usize
+                i += 15
+                if i + len > b.len() || (ch as usize) >= CHANNELS { return None }
+                self.on_stream(ch, stream, off, &b[i..i + len], &mut out)
+                i += len
+                eliciting = true
+            } else if ft == F_ACK {
+                if i + 2 > b.len() { return None }
+                let n = get_u16(b, i) as usize
+                i += 2
+                if i + n * 8 > b.len() { return None }
+                let mut k = 0usize
+                let mut acked = Vec.new()
+                while k < n { acked.push(get_u64(b, i + k * 8)); k += 1 }
+                i += n * 8
+                self.on_ack(acked.as_slice(), now, &mut out)
+            } else if ft == F_PING {
+                if i + 8 > b.len() { return None }
+                let ts = get_u64(b, i)
+                i += 8
+                self.pong_queue.push((ts, 0))
+                out.push(RecvEvent.Ping { their_ms: ts })
+                eliciting = true
+            } else if ft == F_PONG {
+                if i + 16 > b.len() { return None }
+                let echo = get_u64(b, i)
+                let theirs = get_u64(b, i + 8)
+                i += 16
+                let now_ms = std.time.unix_ms()
+                if now_ms >= echo {
+                    let rtt = now_ms - echo
+                    let mid = (echo + now_ms) / 2
+                    let off = (theirs as i64) - (mid as i64)
+                    out.push(RecvEvent.Pong { rtt_ms: rtt, offset_ms: off })
+                }
+                eliciting = true
+            } else if ft == F_CLOSE {
+                self.closed = true
+                out.push(RecvEvent.Closed)
+            } else {
+                return None
+            }
+        }
+        if eliciting { self.ack_queue.push(h.pn) }
+        Some(out)
+    }
+
+    fn on_stream(&mut self, ch: u8, stream: u32, off: u64, data: &[]u8, out: &mut Vec[RecvEvent]) {
+        let k = key_of(ch, stream)
+        if !self.recvs.contains_key(&k) {
+            self.recvs.insert(k, RecvStream { next_off: 0, pending: HashMap.new(), buf: Vec.new() })
+        }
+        let r = self.recvs.get_mut(&k).unwrap()
+        let end = off + data.len() as u64
+        if end <= r.next_off { return }
+        if off > r.next_off + MAX_REORDER { return }
+        if off > r.next_off {
+            if !r.pending.contains_key(&off) { r.pending.insert(off, Vec.from_slice(data)) }
+            return
+        }
+        // 重なりを除いて連結する
+        let skip = (r.next_off - off) as usize
+        r.buf.extend_from_slice(&data[skip..data.len()])
+        r.next_off = end
+        loop {
+            let nx = r.next_off
+            match r.pending.remove(&nx) {
+                Some(d) => { r.next_off = nx + d.len() as u64; r.buf.extend_from_slice(d.as_slice()) }
+                None => {
+                    // 先頭が既に受け取った範囲と重なる断片を探す
+                    let mut found = false
+                    let keys: Vec[u64] = { let mut v = Vec.new(); for kk in r.pending.keys() { v.push(*kk) }; v }
+                    for o in keys.iter() {
+                        if *o < r.next_off {
+                            let d = r.pending.remove(o).unwrap()
+                            let e = *o + d.len() as u64
+                            if e > r.next_off {
+                                let sk = (r.next_off - *o) as usize
+                                r.buf.extend_from_slice(&d[sk..d.len()])
+                                r.next_off = e
+                                found = true
+                            }
+                        }
+                    }
+                    if !found { break }
+                }
+            }
+        }
+        // メッセージに切り出す
+        loop {
+            if r.buf.len() < 4 { break }
+            let n = get_u32(r.buf.as_slice(), 0) as usize
+            if n > MAX_MESSAGE { r.buf.clear(); break }
+            if r.buf.len() < 4 + n { break }
+            let msg = Vec.from_slice(&r.buf[4..4 + n])
+            r.buf.drain_front(4 + n)
+            out.push(RecvEvent.Message { ch: ch, stream: stream, data: msg })
+        }
+    }
+
+    fn on_ack(&mut self, pns: &[]u64, now: u64, out: &mut Vec[RecvEvent]) {
+        let mut largest = 0u64
+        let mut largest_time = 0u64
+        let mut acked_bytes = 0u64
+        for pn in pns.iter() {
+            match self.inflight.remove(pn) {
+                Some(s) => {
+                    acked_bytes += s.bytes
+                    if self.bytes_in_flight >= s.bytes { self.bytes_in_flight -= s.bytes } else { self.bytes_in_flight = 0 }
+                    if *pn >= largest { largest = *pn; largest_time = s.time }
+                }
+                None => {}
+            }
+        }
+        if largest > 0 && now >= largest_time {
+            let sample = (now - largest_time) as f64
+            if !self.has_rtt {
+                self.srtt = sample
+                self.rttvar = sample / 2.0
+                self.min_rtt = sample
+                self.has_rtt = true
+            } else {
+                let d = if self.srtt > sample { self.srtt - sample } else { sample - self.srtt }
+                self.rttvar = 0.75 * self.rttvar + 0.25 * d
+                self.srtt = 0.875 * self.srtt + 0.125 * sample
+                if sample < self.min_rtt { self.min_rtt = sample }
+            }
+        }
+        if acked_bytes > 0 { self.cc_on_ack(acked_bytes, now) }
+        // パケット番号による喪失の判定：確認された最大番号より 3 以上古いもの
+        if largest > 3 {
+            let mut lost = Vec.new()
+            for k in self.inflight.keys() { if *k + 3 <= largest { lost.push(*k) } }
+            for pn in lost.iter() { self.declare_lost(*pn, now) }
+        }
+        let _ = out
+    }
+
+    fn declare_lost(&mut self, pn: u64, now: u64) {
+        match self.inflight.remove(&pn) {
+            Some(s) => {
+                if self.bytes_in_flight >= s.bytes { self.bytes_in_flight -= s.bytes } else { self.bytes_in_flight = 0 }
+                self.packets_lost += 1
+                for c in s.chunks.iter() { self.retransmit.push(c.clone()) }
+                if s.ping { self.ping_due = true }
+                if s.time >= self.recovery_until { self.cc_on_loss(now) }
+            }
+            None => {}
+        }
+    }
+
+    // ---------------- CUBIC ----------------
+
+    fn cc_on_ack(&mut self, bytes: u64, now: u64) {
+        if self.cwnd < self.ssthresh {
+            self.cwnd += bytes
+            return
+        }
+        let mss = MSS as f64
+        let t = ((now - self.epoch_start) as f64) / 1000.0
+        let k = cbrt(self.w_max * (1.0 - CUBIC_BETA) / CUBIC_C)
+        let d = t - k
+        let target = CUBIC_C * d * d * d + self.w_max
+        let cur = (self.cwnd as f64) / mss
+        if target > cur {
+            let inc = (target - cur) / cur * ((bytes as f64) / mss) * mss
+            self.cwnd += if inc < 1.0 { 1u64 } else { inc as u64 }
+        } else {
+            // 窓の上限付近では Reno 相当でゆっくり増やす
+            self.cwnd += (MSS * bytes) / self.cwnd + 1
+        }
+    }
+
+    fn cc_on_loss(&mut self, now: u64) {
+        self.w_max = (self.cwnd as f64) / (MSS as f64)
+        let nc = ((self.cwnd as f64) * CUBIC_BETA) as u64
+        self.cwnd = if nc < MIN_CWND { MIN_CWND } else { nc }
+        self.ssthresh = self.cwnd
+        self.epoch_start = now
+        self.recovery_until = now + 1
+    }
+
+    /// 時間切れの確認待ちパケットを喪失とする（endpoint が定期的に呼ぶ）
+    pub fn on_timer(&mut self, now: u64) {
+        let rto = self.rto()
+        let mut lost = Vec.new()
+        for e in self.inflight.entries() { if e.1.time + rto <= now { lost.push(*e.0) } }
+        for pn in lost.iter() { self.declare_lost(*pn, now) }
+    }
+
+    // ---------------- 送信 ----------------
+
+    fn pick_channel(&self, total: u64) -> Option[u64] {
+        // 最低保証を下回っているチャネルを先に
+        let mut best: Option[(u8, u64)] = None
+        for k in self.send_order.iter() {
+            let s = self.sends.get(k).unwrap()
+            if s.buf.is_empty() { continue }
+            let ch = s.ch as usize
+            let share = CH_MIN_SHARE[ch]
+            if share > 0 && total > 0 && self.ch_bytes[ch] * 100 < share * total {
+                let p = CH_PRIORITY[ch]
+                match best { Some(b) => if p < b.0 { best = Some((p, *k)) }, None => best = Some((p, *k)) }
+            }
+        }
+        if best.is_some() { return Some(best.unwrap().1) }
+        for k in self.send_order.iter() {
+            let s = self.sends.get(k).unwrap()
+            if s.buf.is_empty() { continue }
+            let p = CH_PRIORITY[s.ch as usize]
+            match best { Some(b) => if p < b.0 { best = Some((p, *k)) }, None => best = Some((p, *k)) }
+        }
+        match best { Some(b) => Some(b.1), None => None }
+    }
+
+    /// 送るべきパケットを作る（輻輳窓の範囲で）
+    pub fn poll_transmit(&mut self, now: u64) -> Vec[Vec[u8]] {
+        let mut out = Vec.new()
+        if now >= self.window_start + 1000 {
+            self.window_start = now
+            self.ch_bytes = [0u64; 6]
+        }
+        loop {
+            let mut body = Vec[u8].new()
+            let mut chunks = Vec[Chunk].new()
+            let mut has_ping = false
+            // 確認応答（最大 64 件）
+            if !self.ack_queue.is_empty() {
+                let n = if self.ack_queue.len() > 64 { 64 } else { self.ack_queue.len() }
+                body.push(F_ACK)
+                put_u16(&mut body, n as u16)
+                let mut i = 0usize
+                while i < n { put_u64(&mut body, self.ack_queue[i]); i += 1 }
+                self.ack_queue.drain_front(n)
+            }
+            while !self.pong_queue.is_empty() && body.len() + 17 <= MAX_PAYLOAD {
+                let p = self.pong_queue.remove(0)
+                body.push(F_PONG)
+                put_u64(&mut body, p.0)
+                put_u64(&mut body, std.time.unix_ms())
+            }
+            let ack_only_len = body.len()
+            let window_open = self.bytes_in_flight + (MAX_PACKET as u64) <= self.cwnd
+            if window_open {
+                if self.ping_due && body.len() + 9 <= MAX_PAYLOAD {
+                    body.push(F_PING)
+                    put_u64(&mut body, std.time.unix_ms())
+                    self.ping_due = false
+                    has_ping = true
+                }
+                // 再送
+                while !self.retransmit.is_empty() && body.len() + STREAM_HDR + 1 < MAX_PAYLOAD {
+                    let room = MAX_PAYLOAD - body.len() - STREAM_HDR
+                    let mut c = self.retransmit.remove(0)
+                    if c.data.len() > room {
+                        let rest = c.data.split_off(room)
+                        self.retransmit.insert(0, Chunk { ch: c.ch, stream: c.stream, off: c.off + room as u64, data: rest })
+                    }
+                    write_stream(&mut body, &c)
+                    chunks.push(c)
+                }
+                // 新しいデータ
+                let mut total = 0u64
+                for x in self.ch_bytes.iter() { total += *x }
+                while body.len() + STREAM_HDR + 1 < MAX_PAYLOAD {
+                    let k = match self.pick_channel(total) { Some(x) => x, None => break }
+                    let room = MAX_PAYLOAD - body.len() - STREAM_HDR
+                    let s = self.sends.get_mut(&k).unwrap()
+                    let n = if s.buf.len() > room { room } else { s.buf.len() }
+                    let c = Chunk { ch: s.ch, stream: s.id, off: s.next_off, data: Vec.from_slice(&s.buf[0..n]) }
+                    s.buf.drain_front(n)
+                    s.next_off += n as u64
+                    self.ch_bytes[c.ch as usize] += n as u64
+                    total += n as u64
+                    write_stream(&mut body, &c)
+                    chunks.push(c)
+                }
+            }
+            if self.close_due && body.len() + 1 <= MAX_PAYLOAD {
+                body.push(F_CLOSE)
+                self.close_due = false
+                self.closed = true
+            }
+            if body.is_empty() { break }
+            let pn = self.next_pn
+            self.next_pn += 1
+            let h = Header { version: WIRE_VERSION, ptype: PT_DATA, conn_id: self.conn_id, pn: pn }
+            let mut pkt = h.encode()
+            let ct = self.tx.seal(pn, pkt.as_slice(), body.as_slice())
+            pkt.extend_from_slice(ct.as_slice())
+            let bytes = pkt.len() as u64
+            self.bytes_sent += bytes
+            if body.len() > ack_only_len || has_ping {
+                self.inflight.insert(pn, Sent { chunks: chunks, time: now, bytes: bytes, ping: has_ping })
+                self.bytes_in_flight += bytes
+            }
+            out.push(pkt)
+            if out.len() >= 64 { break }
+            if !window_open { break }
+        }
+        out
+    }
+}
+
+fn write_stream(body: &mut Vec[u8], c: &Chunk) {
+    body.push(F_STREAM)
+    body.push(c.ch)
+    put_u32(body, c.stream)
+    put_u64(body, c.off)
+    put_u16(body, c.data.len() as u16)
+    body.extend_from_slice(c.data.as_slice())
+}
+
+/// 立方根（ニュートン法）
+pub fn cbrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let mut y = if x > 1.0 { x / 3.0 } else { 1.0 }
+    let mut i = 0
+    while i < 60 {
+        let ny = y - (y * y * y - x) / (3.0 * y * y)
+        if (ny - y).abs() < 0.000000001 { return ny }
+        y = ny
+        i += 1
+    }
+    y
+}
+
+// ---------------- 試験 ----------------
+
+fn pair() -> (Conn, Conn) {
+    let k1 = p2p_core.crypto.random_key()
+    let k2 = p2p_core.crypto.random_key()
+    let hh = [0u8; 32]
+    let a = Conn.new(77u64, Transport { send_key: k1, recv_key: k2, handshake_hash: hh })
+    let b = Conn.new(77u64, Transport { send_key: k2, recv_key: k1, handshake_hash: hh })
+    (a, b)
+}
+
+/// a から b へ、loss_every 個目ごとにパケットを落としながら届ける
+fn pump(a: &mut Conn, b: &mut Conn, now: u64, loss_every: u64, counter: &mut u64, got: &mut Vec[RecvEvent]) {
+    let pa = a.poll_transmit(now)
+    for p in pa.iter() {
+        *counter += 1
+        if loss_every > 0 && *counter % loss_every == 0 { continue }
+        match b.on_packet(p.as_slice(), now) { Some(evs) => { for e in evs.iter() { got.push(e.clone()) } }, None => {} }
+    }
+    let pb = b.poll_transmit(now)
+    for p in pb.iter() { let _ = a.on_packet(p.as_slice(), now) }
+    a.on_timer(now)
+    b.on_timer(now)
+}
+
+@test
+fn reliable_delivery_with_loss_and_reorder_protection() {
+    assert(p2p_core.crypto.init())
+    let (mut a, mut b) = pair()
+    let mut big = Vec[u8].new()
+    let mut i = 0usize
+    while i < 200000 { big.push((i % 251) as u8); i += 1 }
+    a.send_message(CH_DIST, 0, big.as_slice())
+    a.send_message(CH_INFER, 9, b"activations")
+    a.send_message(CH_DIST, 0, b"second")
+    let mut got = Vec.new()
+    let mut now = 1000u64
+    let mut counter = 0u64
+    let mut rounds = 0
+    while rounds < 3000 {
+        pump(&mut a, &mut b, now, 7, &mut counter, &mut got)
+        now += 50
+        rounds += 1
+        if got.len() >= 3 && a.backlog() == 0 { break }
+    }
+    assert(got.len() == 3)
+    // 推論チャネルは最優先で、大きな配布データより先に届く
+    match &got[0] { RecvEvent.Message { ch, stream, data } => assert(*ch == CH_INFER && *stream == 9u32 && *data == Vec.from_slice(b"activations")), _ => assert(false) }
+    match &got[1] { RecvEvent.Message { data, .. } => assert(*data == big), _ => assert(false) }
+    match &got[2] { RecvEvent.Message { data, .. } => assert(*data == Vec.from_slice(b"second")), _ => assert(false) }
+    assert(a.packets_lost > 0)
+    assert(a.backlog() == 0)
+}
+
+@test
+fn replay_and_tamper_are_rejected() {
+    assert(p2p_core.crypto.init())
+    let (mut a, mut b) = pair()
+    a.send_message(CH_CONTROL, 0, b"hi")
+    let pk = a.poll_transmit(1)
+    assert(pk.len() == 1)
+    assert(b.on_packet(pk[0].as_slice(), 1).is_some())
+    // 同じパケットの再送（再生攻撃）は捨てる
+    assert(b.on_packet(pk[0].as_slice(), 2).is_none())
+    // 改ざん
+    let mut t = pk[0].clone()
+    let last = t.len() - 1
+    t[last] = t[last] ^ 1u8
+    assert(b.on_packet(t.as_slice(), 3).is_none())
+    // 見出し（追加データ）の改ざん
+    a.send_message(CH_CONTROL, 0, b"again")
+    let pk2 = a.poll_transmit(4)
+    let mut h = pk2[0].clone()
+    h[2] = h[2] ^ 1u8
+    assert(b.on_packet(h.as_slice(), 4).is_none())
+}
+
+@test
+fn min_share_lets_low_priority_progress() {
+    assert(p2p_core.crypto.init())
+    let (mut a, _b) = pair()
+    let big = Vec.repeat_value(1u8, 2000000)
+    a.send_message(CH_INFER, 0, big.as_slice())
+    a.send_message(CH_DIST, 0, Vec.repeat_value(2u8, 200000).as_slice())
+    a.cwnd = 100000000
+    let pk = a.poll_transmit(10)
+    assert(pk.len() == 64)
+    // 推論チャネルが送り続けていても、配布チャネル（最低 10%）も送られている
+    assert(a.ch_bytes[CH_DIST as usize] > 0)
+    assert(a.ch_bytes[CH_INFER as usize] > a.ch_bytes[CH_DIST as usize])
+}
+
+@test
+fn cubic_window_shrinks_on_loss_and_regrows() {
+    let x = cbrt(27.0)
+    assert(x > 2.9999 && x < 3.0001)
+    let (mut a, _b) = pair()
+    a.ssthresh = 0
+    a.cwnd = 120000
+    a.cc_on_loss(1000)
+    assert(a.cwnd == 84000)
+    let mut t = 1000u64
+    let mut i = 0
+    while i < 200 { a.cc_on_ack(12000, t); t += 50; i += 1 }
+    assert(a.cwnd > 120000)
+}

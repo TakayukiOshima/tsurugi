@@ -1,0 +1,671 @@
+//! ノード：各モジュールをまとめ、P2P の出来事を処理する（基本設計書 2 章のモジュール構成）。
+//!
+//! 単一スレッドのイベントループで動く。他ノードへの要求（配布・推論）は endpoint の上の小さな RPC で行い、
+//! 応答を待つ間も他ノードからの要求には答える（互いに呼び合っても止まらない）。
+//!
+//! ディレクトリ：core/（中核の暗号化領域：鍵・ピア情報）、user/（利用者領域：操作ログ）、apps/<名前>（リポジトリ）、
+//! build/（ビルド用のサンドボックス）、data/<名前>（アプリ専用領域）、models/（モデル領域）
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord, short}
+use p2p_core.platform.{SocketAddr, KeyStore}
+use p2p_core.endpoint.{Endpoint, Config, Event}
+use p2p_core.transport
+use p2p_core.dht
+use tsumugi.common.err.{Error, Hash, hex, io}
+use tsumugi.core.peers.{PeerStore, MacSource}
+use tsumugi.core.perm
+use tsumugi.core.perm.Manifest
+use tsumugi.core.kura.ResourceLimits
+use tsumugi.core.rank
+use tsumugi.shell.apps.{Runtime, Installed}
+use tsumugi.shell.ai.{Shell, Backend, OpLog}
+use tsumugi.dev.pipeline
+use tsumugi.dev.pipeline.{Toolchain, ChangeCard, BuildResult}
+use tsumugi.dist.dist
+use tsumugi.dist.dist.{AppInfo, Published, Visibility, Index}
+use tsumugi.vcs.repo.{Repo, MAIN}
+use tsumugi.vcs.object.AuthorKind
+use tsumugi.ai.router
+use tsumugi.ai.router.{Link, StageServer}
+
+const RPC_STREAM: u32 = 7
+const ANNOUNCE_STREAM: u32 = 8
+
+/// 承認待ちのインストール
+pub struct PendingInstall {
+    pub info: AppInfo
+    pub repo_dir: String
+    pub build: BuildResult
+    pub verdict: dist.Verdict
+    pub reasons: Vec[String]
+    pub summary: dist.ReviewSummary
+    /// 作成者が署名したリポジトリ状態（自分が保持者として配るときもこれを渡す）
+    pub state: SignedRecord
+    /// 危険と判定されたものは承認を 2 度求める（1 度目の承認でここを true にする）
+    pub warned: bool
+}
+
+pub struct Node {
+    pub home: String
+    pub id: Identity
+    pub ep: Endpoint
+    pub ks: KeyStore
+    pub peers: PeerStore
+    pub rt: Runtime
+    pub shell: Shell
+    pub backend: Backend
+    pub index: Index
+    pub pubs: Vec[Published]
+    pub tc: Toolchain
+    pub limits: ResourceLimits
+    pub consent: bool
+    pub dev_mode: bool
+    pub local_only: bool
+    pub card: Option[(String, ChangeCard)]
+    pub install: Option[PendingInstall]
+    pub stage_server: Option[StageServer]
+    pub ledger: rank.Ledger
+    pub joined_ms: u64
+    next_rpc: u64
+    responses: Vec[(u64, Vec[u8])]
+    pub log: Vec[String]
+    reviews: Vec[SignedRecord]
+    /// このノードでビルドできるか（できなければ、ビルドと AI 改修を他のノードに頼む）
+    pub tc_ok: bool
+    /// このノードで Kura の ELF を子プロセスとして動かせるか（Kura の上で spawn_mib がある）
+    pub spawn_ok: bool
+    /// 委譲を受けて作った作業用リポジトリ（貸出 ID, 場所, 作った時刻）。頼んだノードが結果を取り寄せ終わるまで残す
+    delegated: Vec[(Hash, String, u64)]
+}
+
+fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, kind)
+    m.u(1, id)
+    m.b(2, payload)
+    m.encode()
+}
+
+impl Node {
+    /// ノードを開く（鍵がなければ作る）。consent がなければ P2P には参加しない（PEER-05）
+    pub fn open(home: &str, port: u16, tc: Toolchain, backend: Backend) -> Result[Node, Error] {
+        let _ = std.fs.create_dir_all(format("{}/user", home).as_str())
+        let ks = match KeyStore.open(format("{}/core", home).as_str()) { Some(k) => k, None => return Err(io("keystore")) }
+        let id = match ks.get("node-seed") {
+            Some(seed) => Identity.from_seed(&crypto.to_key(seed.as_slice())),
+            None => {
+                let i = Identity.generate()
+                let _ = ks.put("node-seed", &i.key.seed())
+                let _ = std.fs.write(format("{}/core/joined", home).as_str(), format("{}", std.time.unix_ms()).as_str())
+                i
+            }
+        }
+        let joined = match std.fs.read_to_string(format("{}/core/joined", home).as_str()) { Ok(s) => s.trim().parse[u64]().unwrap_or(0), Err(_) => 0 }
+        let mut cfg = Config.new("tsumugi", SocketAddr.any(port))
+        cfg.validator = dist.validate
+        let ep = match Endpoint.new(id.clone(), cfg) { Some(e) => e, None => return Err(io("bind")) }
+        let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
+        let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
+        let consent = std.fs.exists(format("{}/core/consent", home).as_str())
+        let mut n = Node { home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
+            pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), consent: consent, dev_mode: false, local_only: false, card: None, install: None,
+            stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
+        n.tc_ok = pipeline.toolchain_available(&n.tc)
+        n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
+        n.load_apps()
+        Ok(n)
+    }
+
+    pub fn say(&mut self, s: String) { self.log.push(s) }
+
+    pub fn give_consent(&mut self) {
+        let _ = std.fs.write(format("{}/core/consent", self.home).as_str(), "yes")
+        self.consent = true
+    }
+
+    // ---------------- アプリの保存と読み込み ----------------
+
+    fn apps_file(&self) -> String { format("{}/apps.cbor", self.home) }
+
+    pub fn save_apps(&self) {
+        let mut a = Vec.new()
+        for x in self.rt.apps.iter() {
+            let mut m = MapB.new()
+            m.t(0, x.name.as_str()); m.t(1, x.repo_dir.as_str()); m.t(2, x.exe.as_str()); m.t(3, x.data_dir.as_str()); m.u(4, x.updated_ms)
+            let mut g = Vec.new()
+            for k in x.granted.iter() { g.push(Cbor.Text(k.clone())) }
+            m.put(5, Cbor.Array(g))
+            m.t(6, x.user_dir.as_str())
+            a.push(m.build())
+        }
+        let mut pubs = Vec.new()
+        for p in self.pubs.iter() {
+            let mut m = MapB.new()
+            m.b(0, &p.app); m.t(1, p.repo_dir.as_str())
+            m.u(2, match &p.visibility { Visibility.Private => 0, Visibility.Peers(_) => 1, Visibility.Public => 2 })
+            match &p.visibility { Visibility.Peers(l) => { let mut v = Vec.new(); for x in l.iter() { v.push(p2p_core.cbor.bytes(x)) }; m.put(3, Cbor.Array(v)) }, _ => {} }
+            m.put(4, p.state.to_cbor())
+            pubs.push(m.build())
+        }
+        let mut top = MapB.new()
+        top.put(0, Cbor.Array(a))
+        top.put(1, Cbor.Array(pubs))
+        let _ = std.fs.write_bytes(self.apps_file().as_str(), top.encode().as_slice())
+    }
+
+    fn load_apps(&mut self) {
+        let b = match std.fs.read(self.apps_file().as_str()) { Ok(b) => b, Err(_) => return }
+        let c = match Cbor.decode(b.as_slice()) { Ok(c) => c, Err(_) => return }
+        match c.array(0) {
+            Some(a) => for x in a.iter() {
+                let name = x.text(0).unwrap_or(String.new())
+                let mpath = format("{}/build/{}/main/target/manifest.cbor", self.home, name)
+                let m = match std.fs.read(mpath.as_str()) { Ok(mb) => match Manifest.decode(mb.as_slice()) { Ok(m) => m, Err(_) => continue }, Err(_) => continue }
+                let mut g = Vec.new()
+                match x.array(5) { Some(l) => for k in l.iter() { match k.as_text() { Some(t) => g.push(t.clone()), None => {} } }, None => {} }
+                self.rt.install(Installed { name: name, repo_dir: x.text(1).unwrap_or(String.new()), exe: x.text(2).unwrap_or(String.new()), manifest: m,
+                    data_dir: x.text(3).unwrap_or(String.new()), granted: g, user_dir: x.text(6).unwrap_or(String.new()), updated_ms: x.uint(4).unwrap_or(0), stopped: false })
+            },
+            None => {}
+        }
+        match c.array(1) {
+            Some(a) => for x in a.iter() {
+                let vis = match x.uint(2).unwrap_or(0) {
+                    2 => Visibility.Public,
+                    1 => { let mut l = Vec.new(); match x.array(3) { Some(v) => for y in v.iter() { match y.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(k) => l.push(k), None => {} }, None => {} } }, None => {} }; Visibility.Peers(l) }
+                    _ => Visibility.Private,
+                }
+                let st = match x.get(4) { Some(s) => match SignedRecord.from_cbor(s) { Ok(r) => r, Err(_) => continue }, None => continue }
+                self.pubs.push(Published { app: x.key32(0).unwrap_or([0u8; 32]), repo_dir: x.text(1).unwrap_or(String.new()), visibility: vis, state: st })
+            },
+            None => {}
+        }
+    }
+
+    // ---------------- アプリの作成・ビルド・インストール ----------------
+
+    pub fn repo_dir(&self, name: &str) -> String { format("{}/apps/{}", self.home, name) }
+
+    /// 雛形から新しいアプリを作る（GEN-01・04・06）：リポジトリを作って初回コミットし、ビルドしてインストールする
+    pub fn create_app(&mut self, kind: &str, name: &str, display: &str, instruction: &str) -> Result[String, Error] {
+        let files = match pipeline.template(kind, name, display) { Some(f) => f, None => return Err(tsumugi.common.err.vcs("no-such-template")) }
+        let r = Repo.init(self.repo_dir(name).as_str())?
+        for f in files.iter() { r.write_work(f.0.as_str(), f.1.as_str())? }
+        let c = r.commit(MAIN, format("{} を作成", display).as_str(), AuthorKind.Ai, instruction, format("template:{}", kind).as_str(), "gen", &self.id)?
+        self.build_and_install(name, &r, &c)?
+        Ok(format("{}（{}）を作成しました。コミット {}", display, name, tsumugi.common.err.short(&c)))
+    }
+
+    pub fn build_and_install(&mut self, name: &str, r: &Repo, c: &Hash) -> Result[BuildResult, Error] {
+        let br = self.build(name, r, c)?
+        if !br.ok { return Err(Error.new(tsumugi.common.err.Class.Vcs, format("build-failed at {}: {}", br.stage, last_lines(br.log.as_str(), 8)).as_str())) }
+        let m = br.manifest.clone().unwrap()
+        let mut granted = Vec.new()
+        match self.rt.get(name) { Some(old) => granted = old.granted.clone(), None => {} }
+        self.rt.install(Installed { name: String.from(name), repo_dir: r.root.clone(), exe: br.exe.clone(), manifest: m, data_dir: format("{}/data/{}", self.home, name),
+            granted: granted, user_dir: String.new(), updated_ms: std.time.unix_ms(), stopped: false })
+        self.save_apps()
+        Ok(br)
+    }
+
+    /// AI による改修（EDIT-02〜04）。変更確認カードを返す
+    pub fn edit_app(&mut self, name: &str, instruction: &str) -> Result[String, Error] {
+        let r = Repo.open(self.repo_dir(name).as_str())?
+        let card = if self.tc_ok { pipeline.ai_change(&r, instruction, &mut self.backend, &self.tc, format("{}/build/{}", self.home, name).as_str(), &self.id, self.dev_mode)? }
+            else { self.remote_edit(name, &r, instruction)? }
+        let text = card.render()
+        self.card = Some((String.from(name), card))
+        Ok(text)
+    }
+
+    /// 変更を反映する（利用者の承認後）。権限が増える場合は、呼出し側が先に承認を得ていること
+    pub fn apply_card(&mut self) -> Result[String, Error] {
+        let (name, card) = match self.card.take() { Some(c) => c, None => return Err(tsumugi.common.err.vcs("no-pending-change")) }
+        let r = Repo.open(self.repo_dir(name.as_str()).as_str())?
+        let tag = pipeline.apply(&r, &card, &self.id)?
+        let head = r.head().unwrap()
+        let _ = self.build_and_install(name.as_str(), &r, &head)?
+        for p in card.perm_added.iter() { match self.rt.get_mut(name.as_str()) { Some(a) => if !perm.is_high(p.kind.as_str()) { a.granted.push(p.kind.clone()) }, None => {} } }
+        self.save_apps()
+        Ok(format("{} を反映しました（切り戻し用のタグ {}）", card.work_id, tag))
+    }
+
+    pub fn rollback_app(&mut self, name: &str) -> Result[String, Error] {
+        let r = Repo.open(self.repo_dir(name).as_str())?
+        let h = pipeline.rollback(&r, &self.id)?
+        let _ = self.build_and_install(name, &r, &h)?
+        Ok(format("{} を直前の版に戻しました", name))
+    }
+
+    // ---------------- ビルドと改修の委譲 ----------------
+
+    /// コミットをビルドする。このノードでビルドできなければ、接続中のノードに頼む
+    pub fn build(&mut self, name: &str, r: &Repo, c: &Hash) -> Result[BuildResult, Error] {
+        if self.tc_ok { return pipeline.build_commit(r, c, format("{}/build/{}/main", self.home, name).as_str(), &self.tc) }
+        let mut m = MapB.new()
+        m.u(0, dist.D_BUILD)
+        m.b(2, c)
+        // Kura の上なら、ここで動かせる ELF（Kura 用）も作ってもらう
+        if self.spawn_ok { m.flag(16, true) }
+        let (resp, builder) = self.delegate(r, m)?
+        let mut br = parse_built(&resp)?
+        if br.ok && self.spawn_ok {
+            match (resp.uint(17), resp.key32(18), resp.key32(19)) {
+                (Some(size), Some(sum), Some(file)) => {
+                    let data = self.download(&builder, &file, size)?
+                    if crypto.sha256(data.as_slice()) != sum { return Err(tsumugi.common.err.dist("delegate:exe-hash-mismatch")) }
+                    let path = format("{}/build/{}/kura/{}", self.home, name, name)
+                    tsumugi.common.err.ensure_parent(path.as_str())?
+                    tsumugi.common.err.write_atomic(path.as_str(), data.as_slice())?
+                    br.exe = path
+                }
+                _ => {}
+            }
+        }
+        self.say(format("[info] {} のビルドを {} に頼みました（{}{}）", name, short(&builder), if br.ok { "成功" } else { "失敗" }, if br.exe.is_empty() { "" } else { "、Kura 用の実行ファイルあり" }))
+        Ok(br)
+    }
+
+    /// 委譲先にあるファイルを少しずつ取り寄せる
+    fn download(&mut self, from: &NodeId, file: &Hash, size: u64) -> Result[Vec[u8], Error] {
+        let mut data = Vec[u8].new()
+        while (data.len() as u64) < size {
+            let mut m = MapB.new()
+            m.u(0, dist.D_GET_FILE)
+            m.b(1, file)
+            m.u(2, data.len() as u64)
+            let resp = match self.call(from, &m.encode(), 60000) { Some(b) => b, None => return Err(tsumugi.common.err.dist("delegate:download-timeout")) }
+            let c = match Cbor.decode(resp.as_slice()) { Ok(c) => c, Err(_) => return Err(tsumugi.common.err.dist("delegate:download")) }
+            let part = match (c.uint(0), c.bytes(2)) { (Some(t), Some(b)) => if t == dist.D_FILE && !b.is_empty() { b } else { return Err(tsumugi.common.err.dist("delegate:download")) }, _ => return Err(tsumugi.common.err.dist("delegate:download")) }
+            data.extend_from_slice(part.as_slice())
+        }
+        if data.len() as u64 != size { return Err(tsumugi.common.err.dist("delegate:download-size")) }
+        Ok(data)
+    }
+
+    /// AI 改修を頼む。頼まれたノードが作ったコミットを取り寄せ、ハッシュを確かめてから変更確認カードを組み立てる
+    pub fn remote_edit(&mut self, name: &str, r: &Repo, instruction: &str) -> Result[ChangeCard, Error] {
+        let base = match r.head() { Some(h) => h, None => return Err(tsumugi.common.err.vcs("no-main")) }
+        let mut m = MapB.new()
+        m.u(0, dist.D_EDIT)
+        m.b(2, &base)
+        m.t(3, instruction)
+        m.flag(4, self.dev_mode)
+        let (resp, builder) = self.delegate(r, m)?
+        let build = parse_built(&resp)?
+        let commit = match resp.key32(5) { Some(h) => h, None => return Err(tsumugi.common.err.dist("delegate:no-commit")) }
+        let lend = match resp.key32(6) { Some(h) => h, None => return Err(tsumugi.common.err.dist("delegate:no-lend")) }
+        dist.fetch_objects(self, &Vec.from_slice(&[builder]), &lend, &Vec.from_slice(&[commit]), r)?
+        // 取り寄せたコミットが base から続いていること
+        if !r.ancestors(&commit).contains(&base) { return Err(tsumugi.common.err.dist("delegate:unrelated-commit")) }
+        let wid = pipeline.work_id()
+        let branch = format("refs/heads/ai/{}", wid)
+        r.create_branch(branch.as_str(), &commit)?
+        let changes = r.changes(Some(base), &commit)?
+        let mut diff = String.new()
+        for ch in changes.iter() { diff.push_str(r.unified(ch).as_str()) }
+        let old = match self.rt.get(name) { Some(a) => Some(a.manifest.clone()), None => None }
+        let new_perms = match &build.manifest { Some(x) => x.permissions.clone(), None => Vec.new() }
+        let old_perms = match &old { Some(x) => x.permissions.clone(), None => Vec.new() }
+        let (added, removed) = perm.diff(&old_perms, &new_perms)
+        let ud = (match &build.manifest { Some(x) => x.unsafe_blocks as i64, None => 0 }) - (match &old { Some(x) => x.unsafe_blocks as i64, None => 0 })
+        self.say(format("[info] {} の改修を {} に頼みました", name, short(&builder)))
+        Ok(ChangeCard { work_id: wid, branch: branch, commit: commit, instruction: String.from(instruction), changes: changes, diff: diff, build: build,
+            perm_added: added, perm_removed: removed, unsafe_delta: ud, attempts: resp.uint(7).unwrap_or(1) as u32 })
+    }
+
+    /// リポジトリを一時的に相手だけに見せ（貸出）、要求を送る。答えたノードとその応答を返す
+    fn delegate(&mut self, r: &Repo, req: MapB) -> Result[(Cbor, NodeId), Error] {
+        let lend = crypto.to_key(crypto.random_bytes(32).as_slice())
+        let mut q = req
+        q.b(1, &lend)
+        let body = q.encode()
+        let mut last = String.from("no-builder")
+        for peer in self.ep.connected_peers().iter() {
+            let st = dist.state_record(&self.id, &lend, r)?
+            self.pubs.push(Published { app: lend, repo_dir: r.root.clone(), visibility: Visibility.Peers(Vec.from_slice(&[*peer])), state: st })
+            let resp = self.call(peer, &body, 900000)
+            let mut i = 0usize
+            while i < self.pubs.len() { if self.pubs[i].app == lend { let _ = self.pubs.remove(i); break }; i += 1 }
+            match resp {
+                Some(b) => match Cbor.decode(b.as_slice()) {
+                    Ok(c) => { if c.uint(0) == Some(dist.D_BUILT) { return Ok((c, *peer)) }; last = c.text(1).unwrap_or(String.from("refused")) }
+                    Err(_) => {}
+                },
+                None => last = String.from("timeout"),
+            }
+        }
+        Err(tsumugi.common.err.dist(format("delegate:{}", last).as_str()))
+    }
+
+    /// 委譲の要求に答える：頼んだノードからリポジトリを取り寄せ、ビルド（と AI 改修）をして結果を返す
+    fn serve_delegation(&mut self, peer: &NodeId, payload: &[]u8) -> Vec[u8] {
+        let c = match Cbor.decode(payload) { Ok(c) => c, Err(_) => return delegation_err("malformed") }
+        if c.uint(0) == Some(dist.D_GET_FILE) {
+            // 委譲でできたファイル：頼んだノードだけに、少しずつ渡す
+            let id = match c.key32(1) { Some(h) => h, None => return delegation_err("no-file") }
+            let off = c.uint(2).unwrap_or(0) as usize
+            for d in self.delegated.iter() {
+                if d.0 == id {
+                    let data = match std.fs.read(format("{}/kura.elf", d.1).as_str()) { Ok(b) => b, Err(_) => return delegation_err("no-file") }
+                    if off >= data.len() { return delegation_err("offset") }
+                    let end = if off + 524288 < data.len() { off + 524288 } else { data.len() }
+                    let mut m = MapB.new()
+                    m.u(0, dist.D_FILE)
+                    m.b(2, &data.as_slice()[off..end])
+                    return m.encode()
+                }
+            }
+            return delegation_err("no-file")
+        }
+        if !self.tc_ok { return delegation_err("no-toolchain") }
+        if !self.consent || self.local_only { return delegation_err("not-serving") }
+        let lend = match c.key32(1) { Some(h) => h, None => return delegation_err("no-lend") }
+        let commit = match c.key32(2) { Some(h) => h, None => return delegation_err("no-commit") }
+        let t = c.uint(0).unwrap_or(0)
+        // 古い作業用リポジトリを片付ける（10 分）
+        let now = std.time.unix_ms()
+        let mut i = 0usize
+        while i < self.delegated.len() {
+            if self.delegated[i].2 + 600000 < now {
+                let d = self.delegated.remove(i)
+                let _ = std.fs.remove_dir_all(d.1.as_str())
+                let mut k = 0usize
+                while k < self.pubs.len() { if self.pubs[k].app == d.0 { let _ = self.pubs.remove(k); break }; k += 1 }
+            } else { i += 1 }
+        }
+        let dir = format("{}/delegated/{}", self.home, hex(&lend))
+        let _ = std.fs.remove_dir_all(dir.as_str())
+        let r = match Repo.init(dir.as_str()) { Ok(r) => r, Err(_) => return delegation_err("repo") }
+        match dist.fetch_objects(self, &Vec.from_slice(&[*peer]), &lend, &Vec.from_slice(&[commit]), &r) { Ok(_) => {}, Err(_) => { let _ = std.fs.remove_dir_all(dir.as_str()); return delegation_err("fetch") } }
+        if r.write_ref(MAIN, &commit).is_err() { return delegation_err("repo") }
+        let build_root = format("{}/build/delegated-{}", self.home, hex(&lend).slice(0, 12))
+        if t == dist.D_BUILD {
+            let want_kura = c.boolean(16).unwrap_or(false)
+            if want_kura && !pipeline.kura_available(&self.tc) { let _ = std.fs.remove_dir_all(dir.as_str()); return delegation_err("no-kura-sdk") }
+            self.say(format("[info] {} からビルドを頼まれました{}", short(peer), if want_kura { "（Kura 用）" } else { "" }))
+            let bdir = format("{}/main", build_root)
+            let mut br = match pipeline.build_commit(&r, &commit, bdir.as_str(), &self.tc) { Ok(b) => b, Err(_) => { let _ = std.fs.remove_dir_all(build_root.as_str()); let _ = std.fs.remove_dir_all(dir.as_str()); return delegation_err("build") } }
+            let mut extra = MapB.new()
+            if br.ok && want_kura {
+                match pipeline.build_for_kura(bdir.as_str(), &self.tc) {
+                    Ok(exe) => match std.fs.read(exe.as_str()) {
+                        Ok(data) => {
+                            // ELF は頼んだノードが取り寄せ終わるまで残す（貸出 ID で引く）
+                            let _ = std.fs.write_bytes(format("{}/kura.elf", dir).as_str(), data.as_slice())
+                            extra.u(17, data.len() as u64)
+                            extra.b(18, &crypto.sha256(data.as_slice()))
+                            extra.b(19, &lend)
+                            self.delegated.push((lend, dir.clone(), now))
+                        }
+                        Err(_) => { br.ok = false; br.stage = String.from("kura"); br.log.push_str("Kura 用の ELF を読めません") }
+                    },
+                    Err(log) => { br.ok = false; br.stage = String.from("kura"); br.log.push_str(format("\nKura 用のビルド:\n{}", log).as_str()) }
+                }
+            } else {
+                let _ = std.fs.remove_dir_all(dir.as_str())
+            }
+            let _ = std.fs.remove_dir_all(build_root.as_str())
+            let _ = std.fs.remove_dir_all(format("{}/main-kura", build_root).as_str())
+            return build_reply(&br, extra)
+        }
+        // AI 改修：結果のコミットは、頼んだノードだけが取り寄せられるように貸し出しておく
+        self.say(format("[info] {} から改修を頼まれました", short(peer)))
+        let instruction = c.text(3).unwrap_or(String.new())
+        let dev = c.boolean(4).unwrap_or(false)
+        let card = match pipeline.ai_change(&r, instruction.as_str(), &mut self.backend, &self.tc, build_root.as_str(), &self.id, dev) { Ok(x) => x, Err(e) => return delegation_err(format("edit:{}", e).as_str()) }
+        let _ = std.fs.remove_dir_all(build_root.as_str())
+        match dist.state_record(&self.id, &lend, &r) {
+            Ok(st) => self.pubs.push(Published { app: lend, repo_dir: dir.clone(), visibility: Visibility.Peers(Vec.from_slice(&[*peer])), state: st }),
+            Err(_) => return delegation_err("state"),
+        }
+        self.delegated.push((lend, dir, now))
+        let mut m = MapB.new()
+        m.b(5, &card.commit)
+        m.b(6, &lend)
+        m.u(7, card.attempts as u64)
+        build_reply(&card.build, m)
+    }
+
+    // ---------------- 配布 ----------------
+
+    /// アプリを公開する（DIST-01・02）。全体公開なら公開情報を DHT に登録し、接続中のピアに知らせる
+    pub fn publish(&mut self, name: &str, vis: Visibility) -> Result[Hash, Error] {
+        let a = match self.rt.get(name) { Some(a) => a.clone(), None => return Err(tsumugi.common.err.dist("no-such-app")) }
+        let r = Repo.open(a.repo_dir.as_str())?
+        let app = dist.app_id(&self.id.node_id, name)
+        let st = dist.state_record(&self.id, &app, &r)?
+        let mut perms = Vec.new()
+        for p in a.manifest.permissions.iter() { perms.push(p.describe()) }
+        let info = AppInfo { app: app, package: String.from(name), name: a.manifest.name.clone(), description: a.manifest.description.clone(), version: a.manifest.version.clone(),
+            permissions: perms, license: a.manifest.license.clone(), state_hash: st.id(), creator: self.id.node_id, upstream: None }
+        let mut i = 0usize
+        while i < self.pubs.len() { if self.pubs[i].app == app { let _ = self.pubs.remove(i); break }; i += 1 }
+        self.pubs.push(Published { app: app, repo_dir: a.repo_dir.clone(), visibility: vis.clone(), state: st })
+        self.index.add(info.clone())
+        let rec = dist.info_record(&self.id, &info)
+        match &vis {
+            Visibility.Public => {
+                let _ = self.ep.dht_put(&dist.info_key(&app), rec.clone())
+                let _ = self.ep.dht_put(&dist.holder_key(&app), dist.holder_record(&self.id, &app, "main"))
+                for p in self.ep.connected_peers().iter() { let _ = self.ep.send(p, transport.CH_DIST, ANNOUNCE_STREAM, rec.encode().as_slice()) }
+            }
+            Visibility.Peers(list) => { for p in list.iter() { let _ = self.ep.send(p, transport.CH_DIST, ANNOUNCE_STREAM, rec.encode().as_slice()) } }
+            Visibility.Private => {}
+        }
+        self.save_apps()
+        Ok(app)
+    }
+
+    /// アプリを取得して自分でビルドし、安全性レビューの結果と一緒に承認を求める（DIST-03〜05）
+    pub fn fetch_app(&mut self, info: &AppInfo) -> Result[String, Error] {
+        let dir = self.repo_dir(info.package.as_str())
+        if std.fs.exists(dir.as_str()) { return Err(tsumugi.common.err.dist("already-installed")) }
+        // 保持ノード：DHT の保持者記録と作成者
+        let mut holders = Vec.from_slice(&[info.creator])
+        let tag = self.ep.dht_find_value(&dist.holder_key(&info.app))
+        let recs = self.wait_dht(tag)
+        for r in recs.iter() { if r.tag.as_str() == dist.HOLDER_TAG && !holders.contains(&r.signer) && r.signer != self.id.node_id { holders.push(r.signer) } }
+        let rtag = self.ep.dht_find_value(&dist.review_key(&info.app))
+        self.reviews = self.wait_dht(rtag)
+        let (r, state) = dist.fetch(self, &holders, &info.app, info.package.as_str(), &info.creator, dir.as_str())?
+        let head = r.head().unwrap()
+        let br = self.build(info.package.as_str(), &r, &head)?
+        let mut sources = Vec.new()
+        for f in r.work_files().iter() { if f.ends_with(".tsr") { sources.push((f.clone(), r.read_work(f.as_str()).unwrap_or(String.new()))) } }
+        let (verdict, reasons) = match &br.manifest { Some(m) => dist.safety_review(m, &sources, &br.warnings), None => (dist.Verdict.Danger, Vec.from_slice(&[String.from("ビルドできません")])) }
+        let eligible = self.ep.connected_peers()
+        let summary = dist.summarize(&self.reviews, &eligible)
+        let mut card = format("┌ インストールの確認: {}（{} {}）\n│ 作成者: {}\n│ ライセンス: {}\n", info.name, info.package, info.version, short(&info.creator), info.license)
+        match &br.manifest { Some(m) => for p in m.permissions.iter() { card.push_str(format("│ 要求権限: {}（危険度 {}）\n", p.describe(), perm.danger(p.kind.as_str())).as_str()) }, None => {} }
+        card.push_str(format("│ ビルド: {}  テスト: {}\n│ 安全性レビュー: {}\n", if br.ok { "成功" } else { "失敗" }, if br.tests_passed { "成功" } else { "失敗" }, dist.verdict_name(verdict)).as_str())
+        for w in reasons.iter() { card.push_str(format("│  - {}\n", w).as_str()) }
+        card.push_str(format("│ 評価: {} 件（平均 {}）、通報 {} 件{}\n", summary.votes, ((summary.average * 10.0) as u64) as f64 / 10.0, summary.reports, if summary.flagged { " ⚠ 通報多数" } else { "" }).as_str())
+        card.push_str(if verdict == dist.Verdict.Danger { "└ 危険と判定されています。それでも入れる場合は /approve-install を 2 回実行してください\n" } else { "└ /approve-install でインストール、/cancel で中止\n" })
+        self.install = Some(PendingInstall { info: info.clone(), repo_dir: dir, build: br, verdict: verdict, reasons: reasons, summary: summary, state: state, warned: false })
+        Ok(card)
+    }
+
+    pub fn approve_install(&mut self, second: bool) -> Result[String, Error] {
+        let p = match self.install.take() { Some(p) => p, None => return Err(tsumugi.common.err.dist("nothing-to-install")) }
+        let _ = second
+        if p.verdict == dist.Verdict.Danger && !p.warned {
+            let n = p.info.name.clone()
+            let mut q = p
+            q.warned = true
+            self.install = Some(q)
+            return Ok(format("{} は危険と判定されています。もう一度 /approve-install で確定します", n))
+        }
+        if !p.build.ok { return Err(tsumugi.common.err.dist("build-failed")) }
+        let m = p.build.manifest.clone().unwrap()
+        let name = p.info.package.clone()
+        self.rt.install(Installed { name: name.clone(), repo_dir: p.repo_dir.clone(), exe: p.build.exe.clone(), manifest: m, data_dir: format("{}/data/{}", self.home, name),
+            granted: Vec.new(), user_dir: String.new(), updated_ms: std.time.unix_ms(), stopped: false })
+        // 自ノードも保持者として登録し、配布に加わる（作成者の署名付きの状態をそのまま渡す）
+        self.pubs.push(Published { app: p.info.app, repo_dir: p.repo_dir.clone(), visibility: Visibility.Public, state: p.state.clone() })
+        self.index.add(p.info.clone())
+        let _ = self.ep.dht_put(&dist.holder_key(&p.info.app), dist.holder_record(&self.id, &p.info.app, "main"))
+        self.save_apps()
+        Ok(format("{} をインストールしました", p.info.name))
+    }
+
+    pub fn review(&mut self, name: &str, rating: u64, report: Option[&str], comment: &str) -> Result[String, Error] {
+        let mut target: Option[Hash] = None
+        for a in self.index.apps.iter() { if a.package.as_str() == name { target = Some(a.app) } }
+        let app = match target { Some(t) => t, None => return Err(tsumugi.common.err.dist("unknown-app")) }
+        let rec = dist.review_record(&self.id, &app, rating, report, comment)
+        let _ = self.ep.dht_put(&dist.review_key(&app), rec)
+        Ok(String.from("評価を登録しました"))
+    }
+
+    // ---------------- P2P の出来事 ----------------
+
+    /// DHT の検索が終わるまで待つ（他の出来事も処理する）
+    pub fn wait_dht(&mut self, tag: u64) -> Vec[SignedRecord] {
+        let start = std.time.unix_ms()
+        while std.time.unix_ms() < start + 5000 {
+            for e in self.ep.poll(20).into_iter() {
+                match &e { Event.DhtDone { tag: t, records, .. } => if *t == tag { return records.clone() }, _ => {} }
+                self.handle(e)
+            }
+        }
+        Vec.new()
+    }
+
+    pub fn handle(&mut self, e: Event) {
+        match e {
+            Event.Connected { peer, addr, kind, .. } => {
+                if kind.as_str() == "tsumugi" {
+                    self.peers.record_contact(&peer, format("{}.{}.{}.{}", addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3]).as_str(), None, MacSource.Measured, std.time.unix_ms())
+                    let _ = self.peers.save()
+                    // 公開中のアプリを知らせる
+                    for p in self.pubs.clone().iter() {
+                        if p.visibility == Visibility.Public {
+                            for a in self.index.apps.clone().iter() { if a.app == p.app && a.creator == self.id.node_id { let _ = self.ep.send(&peer, transport.CH_DIST, ANNOUNCE_STREAM, dist.info_record(&self.id, a).encode().as_slice()) } }
+                        }
+                    }
+                }
+                self.say(format("[conn] {} {} {}", short(&peer), addr.to_string(), kind))
+            }
+            Event.Disconnected { peer, reason } => self.say(format("[conn] {} 切断 ({})", short(&peer), reason)),
+            Event.Message { peer, ch, stream, data } => self.on_message(&peer, ch, stream, data.as_slice()),
+            Event.ClockSkew { offset_ms, exceeded } => if exceeded { self.say(format("[warn] 時計が {} 秒ずれています。時計を合わせてください", offset_ms / 1000)) },
+            Event.Relayed { bytes, .. } => { let _ = bytes }
+            _ => {}
+        }
+    }
+
+    fn on_message(&mut self, peer: &NodeId, ch: u8, stream: u32, data: &[]u8) {
+        if ch == transport.CH_DIST && stream == ANNOUNCE_STREAM {
+            match SignedRecord.decode(data) { Ok(r) => match dist.parse_info(&r) { Some(i) => { if !index_has(&self.index, &i.app) { self.say(format("[app] {} を見つけました（{}）", i.name, i.package)) }; self.index.add(i) }, None => {} }, Err(_) => {} }
+            return
+        }
+        if stream != RPC_STREAM { return }
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
+        let kind = c.uint(0).unwrap_or(9)
+        let id = c.uint(1).unwrap_or(0)
+        let payload = c.bytes(2).unwrap_or(Vec.new())
+        if kind == 1 { self.responses.push((id, payload)); return }
+        // 要求に答える
+        let reply = if ch == transport.CH_DIST && is_delegation(payload.as_slice()) {
+            self.serve_delegation(peer, payload.as_slice())
+        } else if ch == transport.CH_DIST {
+            dist.serve(&self.pubs, peer, payload.as_slice())
+        } else if ch == transport.CH_INFER {
+            if !self.limits.providing_now(std.time.unix_ms()) { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
+            else { match &mut self.stage_server { Some(s) => s.handle(peer, payload.as_slice()), None => router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) } }
+        } else { return }
+        let _ = self.ep.send(peer, ch, RPC_STREAM, rpc_env(1, id, reply.as_slice()).as_slice())
+    }
+
+    /// 1 回分の処理（受信・タイマー）
+    pub fn tick(&mut self, wait_ms: i32) {
+        for e in self.ep.poll(wait_ms).into_iter() { self.handle(e) }
+        let now = std.time.unix_ms()
+        let _ = self.peers.purge_expired(now)
+        for n in std.mem.replace(&mut self.rt.notices, Vec.new()).into_iter() { self.say(format("[notify] {}: {}", n.0, n.1)) }
+    }
+
+    /// ノードの状態（RANK-08 の表示に使う）
+    pub fn status(&self) -> String {
+        let (conns, rt, recs) = self.ep.stats()
+        let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
+        let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} model={}",
+            short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
+            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), self.backend.name())
+    }
+}
+
+fn delegation_err(why: &str) -> Vec[u8] { let mut m = MapB.new(); m.u(0, dist.D_ERR); m.t(1, why); m.encode() }
+
+fn is_delegation(payload: &[]u8) -> bool {
+    match Cbor.decode(payload) { Ok(c) => { let t = c.uint(0).unwrap_or(0); t == dist.D_BUILD || t == dist.D_EDIT || t == dist.D_GET_FILE }, Err(_) => false }
+}
+
+/// ビルド結果を委譲の応答に書く
+fn build_reply(br: &BuildResult, extra: MapB) -> Vec[u8] {
+    let mut m = extra
+    m.u(0, dist.D_BUILT)
+    m.flag(10, br.ok)
+    m.flag(11, br.tests_passed)
+    m.t(12, br.stage.as_str())
+    m.t(13, last_lines(br.log.as_str(), 40).as_str())
+    match &br.manifest { Some(x) => m.b(14, x.encode().as_slice()), None => {} }
+    let mut ws = Vec.new()
+    for w in br.warnings.iter() { ws.push(p2p_core.cbor.text(w.as_str())) }
+    m.put(15, Cbor.Array(ws))
+    m.encode()
+}
+
+/// 委譲の応答からビルド結果を読む（実行ファイルは手元にないので exe は空）
+fn parse_built(c: &Cbor) -> Result[BuildResult, Error] {
+    if c.uint(0) != Some(dist.D_BUILT) { return Err(tsumugi.common.err.dist(format("delegate:{}", c.text(1).unwrap_or(String.from("no-answer"))).as_str())) }
+    let manifest = match c.bytes(14) { Some(b) => Some(Manifest.decode(b.as_slice())?), None => None }
+    let mut ws = Vec.new()
+    match c.array(15) { Some(a) => for w in a.iter() { match w.as_text() { Some(t) => ws.push(t.clone()), None => {} } }, None => {} }
+    Ok(BuildResult { ok: c.boolean(10).unwrap_or(false), stage: c.text(12).unwrap_or(String.new()), log: c.text(13).unwrap_or(String.new()), manifest: manifest,
+        exe: String.new(), tests_passed: c.boolean(11).unwrap_or(false), warnings: ws })
+}
+
+fn index_has(idx: &Index, id: &Hash) -> bool {
+    for a in idx.apps.iter() { if a.app == *id { return true } }
+    false
+}
+
+/// 他ノードへの同期的な要求（配布と推論で使う）。待つ間も他の出来事を処理する
+impl Link for Node {
+    fn call(&mut self, to: &NodeId, req: &Vec[u8], timeout_ms: u64) -> Option[Vec[u8]] {
+        let start = std.time.unix_ms()
+        if !self.ep.is_connected(to) {
+            self.ep.connect_peer(to)
+            while !self.ep.is_connected(to) && std.time.unix_ms() < start + timeout_ms { self.tick(20) }
+            if !self.ep.is_connected(to) { return None }
+        }
+        let id = self.next_rpc
+        self.next_rpc += 1
+        // 推論の要求は推論チャネル、それ以外は配布チャネル
+        let ch = match Cbor.decode(req.as_slice()) { Ok(c) => if c.get(6).is_some() { transport.CH_INFER } else { transport.CH_DIST }, Err(_) => transport.CH_DIST }
+        if !self.ep.send(to, ch, RPC_STREAM, rpc_env(0, id, req.as_slice()).as_slice()) { return None }
+        while std.time.unix_ms() < start + timeout_ms {
+            self.tick(10)
+            let mut i = 0usize
+            while i < self.responses.len() {
+                if self.responses[i].0 == id { let r = self.responses.remove(i); return Some(r.1) }
+                i += 1
+            }
+        }
+        None
+    }
+}
+
+pub fn last_lines(s: &str, n: usize) -> String {
+    let v: Vec[&str] = s.lines().to_vec()
+    let start = if v.len() > n { v.len() - n } else { 0 }
+    let mut out = String.new()
+    let mut i = start
+    while i < v.len() { out.push_str(v[i]); out.push('\n'); i += 1 }
+    out
+}

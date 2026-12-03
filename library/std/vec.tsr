@@ -19,6 +19,8 @@ impl[T] Vec[T] {
     pub fn len(&self) -> usize { self.len }
     pub fn capacity(&self) -> usize { self.cap }
     pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn as_ptr(&self) -> *const T { self.ptr as *const T }
+    pub fn as_mut_ptr(&mut self) -> *mut T { self.ptr }
 
     pub fn reserve(&mut self, additional: usize) {
         let need = self.len + additional
@@ -121,6 +123,53 @@ impl[T] Vec[T] {
     pub fn iter(&self) -> std.slice.Iter[T] {
         self.as_slice().iter()
     }
+    pub fn iter_mut['a](&'a mut self) -> std.slice.IterMut['a, T] {
+        self.as_mut_slice().iter_mut()
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
+        if i < self.len { Some(&mut self.as_mut_slice()[i]) } else { None }
+    }
+    pub fn last_mut(&mut self) -> Option[&mut T] {
+        if self.len == 0 { None } else { let n = self.len - 1; self.get_mut(n) }
+    }
+    /// other の要素をすべて末尾へ移す（other は空になる）
+    pub fn append(&mut self, other: &mut Vec[T]) {
+        self.reserve(other.len)
+        unsafe {
+            // SAFETY: reserve により領域があり、other の要素はムーブ後に other.len = 0 として二重に drop されない
+            std.intrinsics.copy_nonoverlapping(other.ptr as *const T, self.ptr.add(self.len), other.len)
+        }
+        self.len += other.len
+        other.len = 0
+    }
+    /// 添字 at 以降の要素を新しい Vec として切り離す
+    @track_caller
+    pub fn split_off(&mut self, at: usize) -> Vec[T] {
+        assert(at <= self.len, "split_off index (is {}) should be <= len (is {})", at, self.len)
+        let n = self.len - at
+        let mut r = Vec[T].with_capacity(n)
+        unsafe {
+            // SAFETY: at..len は初期化済みで、self.len を at に縮めるため二重に drop されない
+            std.intrinsics.copy_nonoverlapping(self.ptr.add(at) as *const T, r.ptr, n)
+        }
+        r.len = n
+        self.len = at
+        r
+    }
+    /// 先頭の n 個の要素を取り除く
+    pub fn drain_front(&mut self, n: usize) {
+        let m = if n < self.len { n } else { self.len }
+        unsafe {
+            // SAFETY: 先頭 m 個を drop した後、残りを前へ詰める
+            let mut i = 0usize
+            while i < m {
+                std.intrinsics.drop_in_place(self.ptr.add(i))
+                i += 1
+            }
+            std.intrinsics.copy(self.ptr.add(m) as *const T, self.ptr, self.len - m)
+        }
+        self.len -= m
+    }
 }
 
 impl[T] Vec[T] {
@@ -137,6 +186,7 @@ impl[T] Vec[T] {
         }
         self.truncate(keep)
     }
+    /// 比較関数で並べ替える（安定）
     pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F) { self.as_mut_slice().sort_by(cmp) }
     pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_key(key) }
 }
@@ -213,6 +263,9 @@ impl[T: std.clone.Clone] std.clone.Clone for Vec[T] {
 impl[T: std.fmt.Debug] std.fmt.Debug for Vec[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.as_slice(), f) }
 }
+impl[T: std.cmp.Ord] std.cmp.Ord for Vec[T] {
+    fn cmp(&self, other: &Vec[T]) -> std.cmp.Ordering { self.as_slice().cmp(other.as_slice()) }
+}
 impl[T: std.cmp.Eq] std.cmp.Eq for Vec[T] {
     fn eq(&self, other: &Vec[T]) -> bool { self.as_slice() == other.as_slice() }
 }
@@ -220,6 +273,7 @@ impl[T] std.default.Default for Vec[T] {
     fn default() -> Vec[T] { Vec.new() }
 }
 
+@lang("VecIntoIter")
 pub struct IntoIter[T] {
     ptr: *mut T
     cap: usize

@@ -1,4 +1,5 @@
 //! Tsurugi コンパイラ本体：名前解決 → 型検査 → MIR → 借用検査 → 単相化 → コード生成
+pub mod appmanifest;
 pub mod collect;
 pub mod ctx;
 pub mod derive;
@@ -40,6 +41,59 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
 pub enum BuildKind {
     Bin,
     Test,
+    /// フリースタンディング：`@export` の関数を入口とし、ランタイムも main も持たない（LR-01）
+    Freestanding,
+}
+
+/// alloc・std 層のモジュール（std = "core" では使えない。LR-07）
+const HEAP_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "fs", "process", "env", "sys", "time", "io", "panic"];
+
+fn heap_module_of(tcx: &Tcx, d: ty::DefId) -> Option<String> {
+    let def = tcx.def(d);
+    let path = &tcx.mods.get(&def.module)?.path;
+    if path.first().map(|s| s.as_str()) != Some("std") {
+        return None;
+    }
+    if let Some(m) = path.get(1) {
+        if HEAP_MODULES.contains(&m.as_str()) {
+            return Some(format!("std.{}", m));
+        }
+    }
+    // 書式化は String に書き込むためヒープを使う
+    for l in ["fmt_new", "fmt_finish", "fmt_print", "panic_fmt"] {
+        if tcx.is_lang(d, l) {
+            return Some("std.fmt".into());
+        }
+    }
+    None
+}
+
+/// core 層の検査：ヒープ（alloc 層）や OS（std 層）を使う関数の呼出しをコンパイル時に拒否する（LR-07、FR-06）
+pub fn check_core_layer(tcx: &Tcx, items: &mono::MonoItems) {
+    use mir::{ConstKind, Operand, TermKind};
+    let mut reported = std::collections::HashSet::new();
+    for inst in &items.fns {
+        let mono::InstKind::Item(caller) = inst.kind else { continue };
+        if heap_module_of(tcx, caller).is_some() {
+            continue;
+        }
+        let Some(body) = tcx.instance_mir(inst) else { continue };
+        for b in &body.blocks {
+            let Some(t) = &b.term else { continue };
+            let TermKind::Call { func: Operand::Const(c), .. } = &t.kind else { continue };
+            let ConstKind::FnDef(d, _) = &c.kind else { continue };
+            if let Some(m) = heap_module_of(tcx, *d) {
+                if reported.insert((caller, *d)) {
+                    tcx.diags.emit(
+                        tsr_diag::Diagnostic::error("E5010", "typeck-core-heap-use")
+                            .arg("name", tcx.def_path(*d))
+                            .arg("module", m)
+                            .span(t.span),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// 実行ファイルの入口（利用者パッケージのルートの main）
@@ -87,6 +141,52 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             }
             Ok(gen.finish(&entry))
         }
+        BuildKind::Freestanding => {
+            // 入口：利用者パッケージの @export 関数（アセンブリやブートローダから呼ばれる）
+            let mut ds: Vec<ty::DefId> = (0..tcx.defs.len() as u32).map(ty::DefId).filter(|d| {
+                let def = tcx.def(*d);
+                matches!(def.kind, ctx::DefKind::Fn) && def.has_attr("export") && tcx.is_user_def(*d)
+            }).collect();
+            ds.sort();
+            for d in ds {
+                roots.push(Instance::item(d, ty::empty_substs()));
+            }
+            // std 層を使うフリースタンディングのプログラム（OS の上のランタイムを利用者が用意する）は main を持てる。
+            // 入口（@export の _start など）から C の名前 tsr_main で呼ぶ
+            let mut main_inst = None;
+            if !tcx.opts.core_only {
+                if let Some(m) = find_main(tcx) {
+                    let mi = Instance::item(m, ty::empty_substs());
+                    roots.push(mi.clone());
+                    main_inst = Some(mi);
+                }
+            }
+            if tcx.lang("panic_impl").map(|p| !tcx.is_user_def(p)).unwrap_or(true) {
+                tcx.diags.emit(tsr_diag::Diagnostic::error("E5011", "typeck-core-no-panic-handler"));
+                return Err(vec![]);
+            }
+            let items = mono::collect(tcx, roots);
+            if tcx.opts.core_only {
+                check_core_layer(tcx, &items);
+            }
+            if tcx.diags.has_errors() {
+                return Err(vec![]);
+            }
+            for f in &items.fns {
+                gen.gen_instance(f);
+            }
+            for g in &items.drop_glues {
+                gen.gen_drop_glue(g);
+            }
+            let mut entry = codegen_llvm::freestanding_support(&mut gen);
+            if let Some(mi) = &main_inst {
+                entry.push_str(&codegen_llvm::freestanding_main(&mut gen, mi));
+            }
+            if !gen.errors.is_empty() || tcx.diags.has_errors() {
+                return Err(gen.errors.clone());
+            }
+            Ok(gen.finish(&entry))
+        }
         BuildKind::Test => {
             for t in &tcx.test_fns {
                 if tcx.is_root_def(*t) {
@@ -119,7 +219,7 @@ fn eval_consts(tcx: &Tcx) {
         if tcx.all_generic_params(d).iter().any(|p| p.kind != ctx::GenericParamKind::Lifetime) {
             continue;
         }
-        if tcx.def(d).kind == ctx::DefKind::Const {
+        if matches!(tcx.def(d).kind, ctx::DefKind::Const | ctx::DefKind::Static) {
             let _ = interp::eval_const_item(tcx, d, &ty::empty_substs());
         }
     }

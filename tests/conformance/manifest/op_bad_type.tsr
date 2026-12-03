@@ -1,0 +1,6 @@
+// expect: error E6005
+struct Secret { x: i32 }
+@app(name = "x", version = "0.1.0", license = "MIT")
+fn main() {}
+@operation(desc = "d")
+pub fn f(s: Secret) -> Result[(), String] { Ok(()) }

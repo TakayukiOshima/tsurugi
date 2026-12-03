@@ -1,0 +1,570 @@
+//! Kademlia DHT（詳細設計書 3.5、基本設計書 3.4）。ソケットを持たない状態機械で、endpoint が通信を担う。
+//!
+//! | パラメータ | 値 |
+//! |---|---|
+//! | 各区間のノード数 k | 20 |
+//! | 並行問い合わせ数 α | 3 |
+//! | 記録の有効期限 | 24 時間（登録者が 1 時間ごとに再登録） |
+//! | 記録の最大サイズ | 4 KB |
+//! | 同一ネットワークからのノード数 | 1 区間あたり 2 台まで（IPv4 は /24） |
+//!
+//! STORE で受け入れるのは署名付きの記録（SignedRecord）だけで、本体のキー 99 に DHT のキーを入れて、
+//! 別のキーへの流用を防ぐ。種類ごとの検証規則は利用側が関数として渡す（validator）。1 つのキーに 1 ノードが登録できる記録は 1 件。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{NodeId, SignedRecord}
+use p2p_core.platform.SocketAddr
+
+pub const K: usize = 20
+pub const ALPHA: usize = 3
+pub const RECORD_TTL_MS: u64 = 86400000
+pub const REPUBLISH_MS: u64 = 3600000
+pub const MAX_RECORD: usize = 4096
+pub const SAME_NET_PER_BUCKET: usize = 2
+pub const STALE_MS: u64 = 900000
+pub const REQUEST_TIMEOUT_MS: u64 = 3000
+/// 記録の本体で DHT のキーを入れる場所
+pub const BODY_KEY: u64 = 99
+/// 1 ノードが保管する記録の上限
+pub const MAX_STORED: usize = 100000
+
+pub const M_FIND_NODE: u64 = 1
+pub const M_NODES: u64 = 2
+pub const M_FIND_VALUE: u64 = 3
+pub const M_VALUES: u64 = 4
+pub const M_STORE: u64 = 5
+pub const M_STORED: u64 = 6
+
+@derive(Clone, Copy, Debug, Eq)
+pub struct NodeEntry {
+    pub id: NodeId
+    pub addr: SocketAddr
+    pub last_seen: u64
+}
+
+pub fn xor(a: &[32]u8, b: &[32]u8) -> [32]u8 {
+    let mut o = [0u8; 32]
+    let mut i = 0usize
+    while i < 32 { o[i] = a[i] ^ b[i]; i += 1 }
+    o
+}
+
+/// 共通する先頭ビットの数（0〜256）。区間の番号に使う
+pub fn common_prefix(a: &[32]u8, b: &[32]u8) -> usize {
+    let d = xor(a, b)
+    let mut i = 0usize
+    while i < 32 {
+        if d[i] != 0u8 {
+            let mut bit = 0usize
+            while bit < 8 { if (d[i] & (128u8 >> (bit as u8))) != 0u8 { return i * 8 + bit }; bit += 1 }
+        }
+        i += 1
+    }
+    256
+}
+
+/// a の方が b より target に近いか（XOR 距離）
+pub fn closer(target: &[32]u8, a: &[32]u8, b: &[32]u8) -> bool {
+    let mut i = 0usize
+    while i < 32 {
+        let x = a[i] ^ target[i]
+        let y = b[i] ^ target[i]
+        if x != y { return x < y }
+        i += 1
+    }
+    false
+}
+
+fn cmp_dist(a: &([32]u8, NodeEntry), b: &([32]u8, NodeEntry)) -> std.cmp.Ordering { a.0.as_slice().cmp(b.0.as_slice()) }
+
+/// target に近い順に並べる
+pub fn sort_by_distance(target: &[32]u8, nodes: &[]NodeEntry) -> Vec[NodeEntry] {
+    let mut v = Vec.new()
+    for n in nodes.iter() { v.push((xor(target, &n.id), *n)) }
+    v.sort_by(cmp_dist)
+    let mut out = Vec.new()
+    for x in v.iter() { out.push(x.1) }
+    out
+}
+
+/// 経路表（256 区間 × 最大 k 台）
+pub struct RoutingTable {
+    pub self_id: NodeId
+    buckets: Vec[Vec[NodeEntry]]
+    /// 同一ネットワークの制限を有効にするか（ループバックは常に対象外）
+    pub limit_same_net: bool
+}
+
+impl RoutingTable {
+    pub fn new(self_id: NodeId) -> RoutingTable {
+        let mut b = Vec.new()
+        let mut i = 0
+        while i < 257 { b.push(Vec.new()); i += 1 }
+        RoutingTable { self_id: self_id, buckets: b, limit_same_net: true }
+    }
+    pub fn len(&self) -> usize {
+        let mut n = 0usize
+        for b in self.buckets.iter() { n += b.len() }
+        n
+    }
+    pub fn all(&self) -> Vec[NodeEntry] {
+        let mut v = Vec.new()
+        for b in self.buckets.iter() { for e in b.iter() { v.push(*e) } }
+        v
+    }
+    pub fn get(&self, id: &NodeId) -> Option[NodeEntry] {
+        let bi = common_prefix(&self.self_id, id)
+        for e in self.buckets[bi].iter() { if e.id == *id { return Some(*e) } }
+        None
+    }
+
+    /// 経路表に加える（または最終確認時刻を更新する）。入れたら true
+    pub fn add(&mut self, id: &NodeId, addr: SocketAddr, now: u64) -> bool {
+        if *id == self.self_id { return false }
+        let bi = common_prefix(&self.self_id, id)
+        let limit = self.limit_same_net
+        let b = &mut self.buckets[bi]
+        let mut i = 0usize
+        while i < b.len() {
+            if b[i].id == *id {
+                b[i].addr = addr
+                b[i].last_seen = now
+                return true
+            }
+            i += 1
+        }
+        if limit && !addr.is_loopback() {
+            let mut same = 0usize
+            for e in b.iter() { if e.addr.prefix24() == addr.prefix24() { same += 1 } }
+            if same >= SAME_NET_PER_BUCKET { return false }
+        }
+        if b.len() < K {
+            b.push(NodeEntry { id: *id, addr: addr, last_seen: now })
+            return true
+        }
+        // 一杯なら、長く応答のない最も古いノードとだけ入れ替える（古くから安定したノードを優先する Kademlia の方針）
+        let mut oldest = 0usize
+        i = 1
+        while i < b.len() { if b[i].last_seen < b[oldest].last_seen { oldest = i }; i += 1 }
+        if b[oldest].last_seen + STALE_MS < now {
+            b[oldest] = NodeEntry { id: *id, addr: addr, last_seen: now }
+            return true
+        }
+        false
+    }
+
+    pub fn remove(&mut self, id: &NodeId) {
+        let bi = common_prefix(&self.self_id, id)
+        let b = &mut self.buckets[bi]
+        let mut i = 0usize
+        while i < b.len() { if b[i].id == *id { let _ = b.remove(i); return }; i += 1 }
+    }
+
+    /// target に近い順に最大 n 台
+    pub fn closest(&self, target: &[32]u8, n: usize) -> Vec[NodeEntry] {
+        let mut v = sort_by_distance(target, self.all().as_slice())
+        v.truncate(n)
+        v
+    }
+}
+
+/// 保管している記録
+@derive(Clone)
+pub struct Stored {
+    pub key: [32]u8
+    pub record: SignedRecord
+    pub expires: u64
+}
+
+/// 記録の検証規則（種類ごとの規則は利用側が書く）。署名・キーの結び付き・大きさは DHT が先に確かめる
+pub type Validator = fn(&[32]u8, &SignedRecord) -> bool
+
+pub fn accept_all(key: &[32]u8, r: &SignedRecord) -> bool { let _ = key; let _ = r; true }
+
+/// 記録の本体に入っている DHT のキー
+pub fn body_key(r: &SignedRecord) -> Option[[32]u8] { r.body.key32(BODY_KEY) }
+
+/// DHT に登録する記録の本体を作る補助：キーを結び付ける
+pub fn bind_key(m: &mut MapB, key: &[32]u8) { m.b(BODY_KEY, key) }
+
+pub struct RecordStore {
+    map: HashMap[[32]u8, Vec[Stored]]
+    count: usize
+}
+
+impl RecordStore {
+    pub fn new() -> RecordStore { RecordStore { map: HashMap.new(), count: 0 } }
+    pub fn len(&self) -> usize { self.count }
+
+    /// 検証して保管する。同じ署名者の記録は置き換える
+    pub fn put(&mut self, key: &[32]u8, r: SignedRecord, now: u64, validator: Validator) -> bool {
+        if r.encode().len() > MAX_RECORD { return false }
+        if r.verify_any().is_err() { return false }
+        match body_key(&r) { Some(k) => if k != *key { return false }, None => return false }
+        if !validator(key, &r) { return false }
+        if !self.map.contains_key(key) {
+            if self.count >= MAX_STORED { return false }
+            self.map.insert(*key, Vec.new())
+        }
+        let v = self.map.get_mut(key).unwrap()
+        let mut i = 0usize
+        while i < v.len() {
+            if v[i].record.signer == r.signer {
+                v[i] = Stored { key: *key, record: r, expires: now + RECORD_TTL_MS }
+                return true
+            }
+            i += 1
+        }
+        v.push(Stored { key: *key, record: r, expires: now + RECORD_TTL_MS })
+        self.count += 1
+        true
+    }
+
+    pub fn get(&self, key: &[32]u8, now: u64) -> Vec[SignedRecord] {
+        let mut out = Vec.new()
+        match self.map.get(key) {
+            Some(v) => { for s in v.iter() { if s.expires > now { out.push(s.record.clone()) } } }
+            None => {}
+        }
+        out
+    }
+
+    /// 期限切れを捨てる
+    pub fn expire(&mut self, now: u64) {
+        let keys: Vec[[32]u8] = { let mut v = Vec.new(); for k in self.map.keys() { v.push(*k) }; v }
+        for k in keys.iter() {
+            let v = self.map.get_mut(k).unwrap()
+            let before = v.len()
+            let mut kept = Vec.new()
+            for s in v.iter() { if s.expires > now { kept.push(s.clone()) } }
+            self.count = self.count - (before - kept.len())
+            if kept.is_empty() { let _ = self.map.remove(k) } else { *v = kept }
+        }
+    }
+}
+
+// ---------------- 問い合わせ（反復検索） ----------------
+
+@derive(Clone, Copy, Debug, Eq)
+pub enum CandState {
+    Fresh
+    Waiting
+    Answered
+    Failed
+}
+
+@derive(Clone, Copy)
+pub struct Cand {
+    pub node: NodeEntry
+    pub state: CandState
+    pub sent_at: u64
+}
+
+/// 反復検索（FIND_NODE・FIND_VALUE、STORE の前段）
+pub struct Lookup {
+    pub id: u64
+    pub target: [32]u8
+    /// 0=FIND_NODE、1=FIND_VALUE、2=STORE（近いノードを見つけてから登録する）
+    pub kind: u8
+    pub cands: Vec[Cand]
+    pub records: Vec[SignedRecord]
+    pub to_store: Option[SignedRecord]
+    pub stored_at: usize
+    pub done: bool
+    pub started: u64
+}
+
+impl Lookup {
+    pub fn new(id: u64, target: [32]u8, kind: u8, seeds: &[]NodeEntry, now: u64) -> Lookup {
+        let mut l = Lookup { id: id, target: target, kind: kind, cands: Vec.new(), records: Vec.new(), to_store: None, stored_at: 0, done: false, started: now }
+        l.add_nodes(seeds)
+        l
+    }
+
+    pub fn add_nodes(&mut self, nodes: &[]NodeEntry) {
+        for n in nodes.iter() {
+            let mut known = false
+            for c in self.cands.iter() { if c.node.id == n.id { known = true } }
+            if !known { self.cands.push(Cand { node: *n, state: CandState.Fresh, sent_at: 0 }) }
+        }
+        // 近い順に並べ、遠いものは捨てる（k の 3 倍まで残す）
+        let mut ns = Vec.new()
+        for c in self.cands.iter() { ns.push(c.node) }
+        let sorted = sort_by_distance(&self.target, ns.as_slice())
+        let mut out = Vec.new()
+        for n in sorted.iter() {
+            for c in self.cands.iter() { if c.node.id == n.id { out.push(*c) } }
+            if out.len() >= K * 3 { break }
+        }
+        self.cands = out
+    }
+
+    /// 次に問い合わせるノード（同時に α 台まで）
+    pub fn next_queries(&mut self, now: u64) -> Vec[NodeEntry] {
+        let mut out = Vec.new()
+        if self.done { return out }
+        // 時間切れ
+        let mut i = 0usize
+        while i < self.cands.len() {
+            if self.cands[i].state == CandState.Waiting && self.cands[i].sent_at + REQUEST_TIMEOUT_MS <= now { self.cands[i].state = CandState.Failed }
+            i += 1
+        }
+        let mut waiting = 0usize
+        for c in self.cands.iter() { if c.state == CandState.Waiting { waiting += 1 } }
+        // 上位 k 台がすべて応答済みなら終わり
+        let mut answered_top = 0usize
+        let mut considered = 0usize
+        for c in self.cands.iter() {
+            if c.state == CandState.Failed { continue }
+            considered += 1
+            if c.state == CandState.Answered { answered_top += 1 }
+            if considered >= K { break }
+        }
+        if waiting == 0 && (answered_top == considered) {
+            self.done = true
+            return out
+        }
+        i = 0
+        let mut active = 0usize
+        while i < self.cands.len() && waiting < ALPHA {
+            if self.cands[i].state == CandState.Fresh {
+                self.cands[i].state = CandState.Waiting
+                self.cands[i].sent_at = now
+                out.push(self.cands[i].node)
+                waiting += 1
+            }
+            if self.cands[i].state != CandState.Failed { active += 1 }
+            if active >= K { break }
+            i += 1
+        }
+        out
+    }
+
+    pub fn on_response(&mut self, from: &NodeId, nodes: &[]NodeEntry, records: &[]SignedRecord) {
+        let mut i = 0usize
+        while i < self.cands.len() { if self.cands[i].node.id == *from { self.cands[i].state = CandState.Answered }; i += 1 }
+        for r in records.iter() {
+            let mut dup = false
+            for x in self.records.iter() { if x.signer == r.signer && x.sig == r.sig { dup = true } }
+            if !dup { self.records.push(r.clone()) }
+        }
+        self.add_nodes(nodes)
+    }
+
+    pub fn on_failure(&mut self, from: &NodeId) {
+        let mut i = 0usize
+        while i < self.cands.len() { if self.cands[i].node.id == *from && self.cands[i].state == CandState.Waiting { self.cands[i].state = CandState.Failed }; i += 1 }
+    }
+
+    /// 応答のあった近いノード（STORE の登録先）
+    pub fn closest_answered(&self, n: usize) -> Vec[NodeEntry] {
+        let mut out = Vec.new()
+        for c in self.cands.iter() { if c.state == CandState.Answered { out.push(c.node); if out.len() >= n { break } } }
+        out
+    }
+}
+
+// ---------------- メッセージ ----------------
+
+pub fn encode_nodes(nodes: &[]NodeEntry) -> Cbor {
+    let mut a = Vec.new()
+    for n in nodes.iter() {
+        let mut m = MapB.new()
+        m.b(0, &n.id)
+        m.t(1, n.addr.to_string().as_str())
+        a.push(m.build())
+    }
+    Cbor.Array(a)
+}
+
+pub fn decode_nodes(c: Option[&Cbor]) -> Vec[NodeEntry] {
+    let mut out = Vec.new()
+    match c {
+        Some(Cbor.Array(a)) => {
+            for x in a.iter() {
+                if out.len() >= K { break }
+                let id = match x.key32(0) { Some(v) => v, None => continue }
+                let addr = match x.text(1) { Some(t) => match SocketAddr.parse(t.as_str()) { Some(a) => a, None => continue }, None => continue }
+                out.push(NodeEntry { id: id, addr: addr, last_seen: 0 })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn request(mtype: u64, req: u64, target: &[32]u8) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, mtype)
+    m.u(1, req)
+    m.b(2, target)
+    m.encode()
+}
+
+pub fn store_request(req: u64, key: &[32]u8, r: &SignedRecord) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, M_STORE)
+    m.u(1, req)
+    m.b(2, key)
+    m.put(5, r.to_cbor())
+    m.encode()
+}
+
+pub fn nodes_reply(req: u64, nodes: &[]NodeEntry) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, M_NODES)
+    m.u(1, req)
+    m.put(3, encode_nodes(nodes))
+    m.encode()
+}
+
+pub fn values_reply(req: u64, nodes: &[]NodeEntry, records: &[]SignedRecord) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, M_VALUES)
+    m.u(1, req)
+    m.put(3, encode_nodes(nodes))
+    let mut a = Vec.new()
+    for r in records.iter() { a.push(r.to_cbor()) }
+    m.put(4, Cbor.Array(a))
+    m.encode()
+}
+
+pub fn stored_reply(req: u64, ok: bool) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, M_STORED)
+    m.u(1, req)
+    m.flag(6, ok)
+    m.encode()
+}
+
+pub fn decode_records(c: Option[&Cbor]) -> Vec[SignedRecord] {
+    let mut out = Vec.new()
+    match c {
+        Some(Cbor.Array(a)) => { for x in a.iter() { match SignedRecord.from_cbor(x) { Ok(r) => out.push(r), Err(_) => {} } } }
+        _ => {}
+    }
+    out
+}
+
+// ---------------- 試験 ----------------
+
+fn nid(b: u8) -> NodeId { let mut x = [0u8; 32]; x[0] = b; x }
+
+@test
+fn routing_table_buckets_and_same_network_limit() {
+    let mut t = RoutingTable.new(nid(0))
+    assert(common_prefix(&nid(0), &nid(128)) == 0)
+    assert(common_prefix(&nid(0), &nid(1)) == 7)
+    let a1 = SocketAddr.parse("203.0.113.1:1").unwrap()
+    let a2 = SocketAddr.parse("203.0.113.2:1").unwrap()
+    let a3 = SocketAddr.parse("203.0.113.3:1").unwrap()
+    let b1 = SocketAddr.parse("198.51.100.1:1").unwrap()
+    assert(t.add(&nid(200), a1, 0))
+    assert(t.add(&nid(201), a2, 0))
+    // 同じ /24 から 3 台目は同じ区間に入れない
+    assert(!t.add(&nid(202), a3, 0))
+    assert(t.add(&nid(203), b1, 0))
+    assert(t.len() == 3)
+    // 近い順
+    let c = t.closest(&nid(203), 2)
+    assert(c[0].id == nid(203))
+    // 区間が一杯なら新顔は入れない。古いノードが応答しなくなっていれば入れ替える
+    let mut u = RoutingTable.new(nid(0))
+    u.limit_same_net = false
+    let mut i = 0usize
+    while i < K { let mut id = nid(128); id[1] = i as u8; assert(u.add(&id, a1, 1000)); i += 1 }
+    let mut extra = nid(128)
+    extra[1] = 99u8
+    assert(!u.add(&extra, a1, 2000))
+    assert(u.add(&extra, a1, 1000 + STALE_MS + 1))
+}
+
+fn only_small(key: &[32]u8, r: &SignedRecord) -> bool { let _ = key; r.body.uint(1).unwrap_or(0) < 100 }
+
+@test
+fn record_store_validates_and_replaces() {
+    assert(crypto.init())
+    let me = p2p_core.identity.Identity.generate()
+    let key = crypto.sha256(b"app-info")
+    let mut s = RecordStore.new()
+    let mut m = MapB.new()
+    bind_key(&mut m, &key)
+    m.u(1, 5)
+    let r1 = me.sign_record("tsumugi/t/v1", m.build())
+    assert(s.put(&key, r1.clone(), 0, only_small))
+    // 別のキーには登録できない（キーの結び付け）
+    assert(!s.put(&crypto.sha256(b"other"), r1.clone(), 0, only_small))
+    // 検証規則に合わないもの
+    let mut m2 = MapB.new()
+    bind_key(&mut m2, &key)
+    m2.u(1, 500)
+    assert(!s.put(&key, me.sign_record("tsumugi/t/v1", m2.build()), 0, only_small))
+    // 同じ署名者は置き換え
+    let mut m3 = MapB.new()
+    bind_key(&mut m3, &key)
+    m3.u(1, 6)
+    assert(s.put(&key, me.sign_record("tsumugi/t/v1", m3.build()), 0, only_small))
+    assert(s.get(&key, 1).len() == 1 && s.get(&key, 1)[0].body.uint(1).unwrap() == 6)
+    // 改ざんされた記録
+    let mut bad = r1.clone()
+    bad.sig[0] = bad.sig[0] ^ 1u8
+    assert(!s.put(&key, bad, 0, accept_all))
+    s.expire(RECORD_TTL_MS + 1)
+    assert(s.len() == 0 && s.get(&key, RECORD_TTL_MS + 1).is_empty())
+}
+
+@test
+fn iterative_lookup_converges_in_simulated_network() {
+    // 300 台の仮想ネットワークで、どのノードからでも目的の ID に最も近い k 台が見つかることを確かめる
+    assert(crypto.init())
+    let n = 300usize
+    let mut ids = Vec.new()
+    let mut tables = Vec.new()
+    let mut i = 0usize
+    while i < n { ids.push(crypto.sha256(format("node{}", i).as_bytes())); i += 1 }
+    i = 0
+    while i < n {
+        let mut t = RoutingTable.new(ids[i])
+        t.limit_same_net = false
+        // 収束したネットワーク：各ノードは全ノードを見聞きしたが、区間ごとに k 台までしか持てない
+        // （自分に近い区間は全員、遠い区間は一部だけを知っている）。見聞きする順序はノードごとに変える
+        let mut j = 0usize
+        while j < n {
+            let o = (i * 7 + j * 13) % n
+            let _ = t.add(&ids[o], SocketAddr.localhost(o as u16 + 1u16), 0)
+            j += 1
+        }
+        tables.push(t)
+        i += 1
+    }
+    let target = crypto.sha256(b"target")
+    let mut all = Vec.new()
+    i = 0
+    while i < n { all.push(NodeEntry { id: ids[i], addr: SocketAddr.localhost(i as u16 + 1u16), last_seen: 0 }); i += 1 }
+    let truth = sort_by_distance(&target, all.as_slice())
+    let start = 17usize
+    let mut l = Lookup.new(1, target, 0, tables[start].closest(&target, K).as_slice(), 0)
+    let mut now = 0u64
+    let mut rounds = 0
+    while !l.done && rounds < 200 {
+        let qs = l.next_queries(now)
+        for q in qs.iter() {
+            let idx = (q.addr.port - 1u16) as usize
+            let reply = tables[idx].closest(&target, K)
+            l.on_response(&q.id, reply.as_slice(), &[])
+        }
+        now += 10
+        rounds += 1
+    }
+    assert(l.done)
+    let found = l.closest_answered(K)
+    // 真の最近傍 5 台はすべて見つかる
+    let mut k = 0usize
+    while k < 5 {
+        let mut hit = false
+        for f in found.iter() { if f.id == truth[k].id { hit = true } }
+        assert(hit)
+        k += 1
+    }
+}

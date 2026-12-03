@@ -34,6 +34,9 @@ impl Ordering {
         }
     }
     pub fn is_lt(self) -> bool { match self { Ordering.Less => true, _ => false } }
+    pub fn is_le(self) -> bool { match self { Ordering.Greater => false, _ => true } }
+    pub fn is_ge(self) -> bool { match self { Ordering.Less => false, _ => true } }
+    pub fn is_ne(self) -> bool { match self { Ordering.Equal => false, _ => true } }
     pub fn is_eq(self) -> bool { match self { Ordering.Equal => true, _ => false } }
     pub fn is_gt(self) -> bool { match self { Ordering.Greater => true, _ => false } }
 }
@@ -65,4 +68,28 @@ impl Eq for () {
 }
 impl[A: Eq, B: Eq] Eq for (A, B) {
     fn eq(&self, other: &(A, B)) -> bool { self.0 == other.0 && self.1 == other.1 }
+}
+impl[T: Eq, comptime N: usize] Eq for [N]T {
+    fn eq(&self, other: &[N]T) -> bool {
+        let a: &[]T = self
+        let b: &[]T = other
+        a == b
+    }
+}
+impl[T: Ord, comptime N: usize] Ord for [N]T {
+    fn cmp(&self, other: &[N]T) -> Ordering {
+        let a: &[]T = self
+        let b: &[]T = other
+        a.cmp(b)
+    }
+}
+impl[A: Eq, B: Eq, C: Eq] Eq for (A, B, C) {
+    fn eq(&self, other: &(A, B, C)) -> bool { self.0 == other.0 && self.1 == other.1 && self.2 == other.2 }
+}
+impl[A: Ord, B: Ord] Ord for (A, B) {
+    fn cmp(&self, other: &(A, B)) -> Ordering {
+        let c = self.0.cmp(&other.0)
+        if !c.is_eq() { return c }
+        self.1.cmp(&other.1)
+    }
 }

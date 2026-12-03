@@ -18,5 +18,32 @@ extern "C" {
     pub fn tsr_read_file(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8
     pub fn tsr_write_file(path: *const u8, path_len: usize, data: *const u8, len: usize) -> i32
     pub fn tsr_clock_ns() -> u64
+    pub fn tsr_clock_realtime_ns() -> u64
+    pub fn tsr_path_kind(path: *const u8, path_len: usize) -> i32
+    pub fn tsr_create_dir_all(path: *const u8, path_len: usize) -> i32
+    pub fn tsr_remove_file(path: *const u8, path_len: usize) -> i32
+    pub fn tsr_rename_file(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> i32
+    pub fn tsr_spawn(args: *const u8, len: usize, n: usize) -> i64
+    pub fn tsr_wait(pid: i64, block: i32) -> i64
+    pub fn tsr_kill(pid: i64, sig: i32) -> i32
+    pub fn tsr_getpid() -> i64
+    pub fn tsr_file_open(path: *const u8, path_len: usize, mode: i32) -> i32
+    pub fn tsr_file_read_at(fd: i32, buf: *mut u8, len: usize, off: u64) -> i64
+    pub fn tsr_file_write_at(fd: i32, buf: *const u8, len: usize, off: u64) -> i64
+    pub fn tsr_file_len(fd: i32) -> i64
+    pub fn tsr_file_sync(fd: i32) -> i32
+    pub fn tsr_file_close(fd: i32) -> i32
+    pub fn tsr_write_file_private(path: *const u8, path_len: usize, data: *const u8, len: usize) -> i32
     pub fn tsr_alloc_failed(size: usize) -> !
+    // libm（std.math から使う）
+    pub fn exp(x: f64) -> f64
+    pub fn log(x: f64) -> f64
+    pub fn sin(x: f64) -> f64
+    pub fn cos(x: f64) -> f64
+    pub fn tanh(x: f64) -> f64
+    pub fn pow(x: f64, y: f64) -> f64
+    pub fn tsr_read_dir(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8
+    pub fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32
+    pub fn tsr_getcwd(out_len: *mut usize) -> *mut u8
+    pub fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32
 }

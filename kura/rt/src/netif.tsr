@@ -1,0 +1,57 @@
+//! ネットワークの有無の切り替え。virtio-net が見つからなければ（policy で devices = true でないなど）、
+//! 外部との通信はできない（同じサーバの中のループバックだけ）。アドレスは 16 バイト（IPv4 は ::ffff:a.b.c.d）
+
+use kura_libos.sys
+use kura_rt.ip
+
+static mut HAVE_NET: bool = false
+static mut LOCAL_IP: [4]u8 = [127u8, 0u8, 0u8, 1u8]
+static mut LOCAL_IP6: [16]u8 = [0u8; 16]
+static mut LINK_IP6: [16]u8 = [0u8; 16]
+
+pub fn configure(ip4: [4]u8, ip6: [16]u8, ll6: [16]u8) {
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { HAVE_NET = true; LOCAL_IP = ip4; LOCAL_IP6 = ip6; LINK_IP6 = ll6 }
+}
+pub fn present() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { HAVE_NET }
+}
+pub fn local_ip() -> [4]u8 {
+    // SAFETY: 読むだけ
+    unsafe { LOCAL_IP }
+}
+/// 自分の IPv6 のアドレス（ネットワークがなければ ::1）
+pub fn local_ip6() -> [16]u8 {
+    // SAFETY: 読むだけ
+    unsafe { if HAVE_NET { LOCAL_IP6 } else { ip.LOOPBACK6 } }
+}
+/// 自分のアドレスか（ループバック・IPv4・IPv6・リンクローカル）
+pub fn is_local(a: &[16]u8) -> bool {
+    // SAFETY: 読むだけ
+    unsafe { ip.is_loopback(a) || *a == ip.v4(LOCAL_IP) || (HAVE_NET && (*a == LOCAL_IP6 || *a == LINK_IP6)) }
+}
+/// 宛先に合わせた送信元のアドレス
+pub fn source_for(dst: &[16]u8) -> [16]u8 {
+    if ip.is_v4(dst) { return if dst[12] == 127u8 { ip.v4([127u8, 0u8, 0u8, 1u8]) } else { ip.v4(local_ip()) } }
+    if *dst == ip.LOOPBACK6 || !present() { return ip.LOOPBACK6 }
+    kura_rt.netclient.source6(dst)
+}
+
+pub fn listen(port: u16) { if present() { kura_rt.netclient.listen(port) } }
+pub fn unlisten(port: u16) { if present() { kura_rt.netclient.unlisten(port) } }
+pub fn send(src_port: u16, dst: [16]u8, port: u16, data: &[]u8) -> bool {
+    if !present() { return false }
+    kura_rt.netclient.send(src_port, dst, port, data)
+}
+/// 届いた UDP（宛先ポート, 送信元, 送信元ポート, データ）
+pub fn poll() -> Vec[(u16, [16]u8, u16, Vec[u8])] {
+    if !present() { return Vec.new() }
+    kura_rt.netclient.poll()
+}
+pub fn send_tcp(dst: [16]u8, seg: &[]u8) -> bool { if !present() { return false }; kura_rt.netclient.send_ip(dst, 6u8, seg) }
+pub fn poll_tcp() -> Vec[([16]u8, [16]u8, Vec[u8])] { if !present() { return Vec.new() }; kura_rt.netclient.poll_tcp() }
+/// 何か届くか timeout_ns が過ぎるまで待つ
+pub fn wait(timeout_ns: u64) {
+    if present() { kura_rt.netclient.wait(timeout_ns) } else { sys.yield_now() }
+}

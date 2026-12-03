@@ -1,0 +1,239 @@
+//! ID・鍵の管理（基本設計書 4章、要件 F-K-01〜07）。
+//! ID 鍵は復旧フレーズの乱数から決定的に導出し、デバイス鍵は端末ごとの乱数で生成して ID 鍵で署名する。
+//! 秘密鍵はこのモジュールの外へ出さず、署名・鍵交換の結果だけを返す。
+
+use fumi.base.crypto
+use fumi.base.crypto.{DhKey, Key, SignKey}
+use fumi.base.db
+use fumi.proto.msg.{Device, DeviceList, OneTimePrekey, PrekeyBundle, SignedPrekey}
+use fumi.app.store.Store
+
+pub const OPK_TARGET: i64 = 100
+pub const OPK_LOW: i64 = 20
+pub const SPK_ROTATE_SECS: u64 = 604800
+pub const SPK_KEEP_SECS: u64 = 1209600
+
+pub struct Identity {
+    pub entropy: Key
+    pub id: SignKey
+    pub device: SignKey
+    pub device_list: DeviceList
+    pub name: String
+}
+
+pub fn id_key_from_entropy(entropy: &Key) -> SignKey {
+    let zero = [0u8; 32]
+    let seed = crypto.hkdf_key(&zero, entropy, "fumi-id-v1")
+    SignKey.from_seed(&seed)
+}
+
+/// DB の鍵（基本設計書 11.1）。Windows では DPAPI で保護した dbkey.bin、フェーズB（Linux）では
+/// 所有者だけが読める dbkey.bin。パスフレーズを設定した場合は Argon2id の結果と組み合わせ、両方が揃わないと開けない
+pub fn db_key(home: &str, passphrase: Option[String]) -> Result[Key, String] {
+    let path = format("{}/dbkey.bin", home)
+    let base = if std.fs.exists(path.as_str()) {
+        let b = std.fs.read(path.as_str()).map_err(err_str)?
+        match crypto.key_from(b.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
+    } else {
+        let k = crypto.random_key()
+        std.fs.write_private(path.as_str(), &k).map_err(err_str)?
+        k
+    }
+    let salt_path = format("{}/dbkey.salt", home)
+    match passphrase {
+        None => {
+            if std.fs.exists(salt_path.as_str()) { return Err(String.from("this profile is protected by a passphrase (set FUMI_PASSPHRASE)")) }
+            Ok(base)
+        }
+        Some(p) => {
+            let salt_v = if std.fs.exists(salt_path.as_str()) { std.fs.read(salt_path.as_str()).map_err(err_str)? } else {
+                let s = crypto.random_bytes(16)
+                std.fs.write_private(salt_path.as_str(), s.as_slice()).map_err(err_str)?
+                s
+            }
+            passphrase_key(&base, p.as_str(), salt_v.as_slice())
+        }
+    }
+}
+
+/// パスフレーズを設定・変更・解除する（security.setPassphrase、N-S-02）。
+/// 新しい塩を dbkey.salt.new に書いてから DB の鍵を掛け替え、最後に dbkey.salt へ置き換える。
+/// 掛け替えの途中で止まった場合は、起動時に dbkey.salt.new でも開けるか試す（main.open_store）
+pub fn change_passphrase(home: &str, store: &Store, passphrase: Option[String]) -> Result[(), String] {
+    let salt_path = format("{}/dbkey.salt", home)
+    let new_path = format("{}/dbkey.salt.new", home)
+    match passphrase {
+        None => {
+            let key = db_key_with(home, None, None)?
+            store.db.rekey(&key).map_err(db_err)?
+            if std.fs.exists(salt_path.as_str()) { std.fs.remove_file(salt_path.as_str()).map_err(err_str)? }
+        }
+        Some(p) => {
+            if p.chars().count() < 8 { return Err(String.from("1001 パスフレーズは8文字以上にしてください (passphrase must be at least 8 characters)")) }
+            let salt = crypto.random_bytes(16)
+            std.fs.write_private(new_path.as_str(), salt.as_slice()).map_err(err_str)?
+            let key = db_key_with(home, Some(p), Some(salt))?
+            store.db.rekey(&key).map_err(db_err)?
+            std.fs.rename(new_path.as_str(), salt_path.as_str()).map_err(err_str)?
+        }
+    }
+    Ok(())
+}
+
+/// 塩を指定して DB の鍵を導く（None なら dbkey.salt を読む）
+pub fn db_key_with(home: &str, passphrase: Option[String], salt: Option[Vec[u8]]) -> Result[Key, String] {
+    let path = format("{}/dbkey.bin", home)
+    let b = std.fs.read(path.as_str()).map_err(err_str)?
+    let base = match crypto.key_from(b.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
+    let p = match passphrase { Some(p) => p, None => return Ok(base) }
+    let salt_v = match salt { Some(s) => s, None => std.fs.read(format("{}/dbkey.salt", home).as_str()).map_err(err_str)? }
+    passphrase_key(&base, p.as_str(), salt_v.as_slice())
+}
+
+fn passphrase_key(base: &Key, p: &str, salt_v: &[]u8) -> Result[Key, String] {
+    if salt_v.len() != 16 { return Err(String.from("dbkey.salt is corrupt")) }
+    let mut salt = [0u8; 16]
+    let mut i = 0usize
+    while i < 16 { salt[i] = salt_v[i]; i += 1 }
+    let mem = match std.env.var("FUMI_ARGON2_MEM") { Some(v) => v.as_str().parse[usize]().unwrap_or(crypto.ARGON2_MEM), None => crypto.ARGON2_MEM }
+    let pk = match crypto.argon2id(p.as_bytes(), &salt, mem, crypto.ARGON2_OPS) { Some(k) => k, None => return Err(String.from("argon2id failed")) }
+    let mut ikm = Vec.from_slice(base)
+    ikm.extend_from_slice(&pk)
+    Ok(crypto.hkdf_key(b"fumi-dbkey-v1", ikm.as_slice(), "fumi-dbkey-v1"))
+}
+
+fn err_str(e: std.fs.IoError) -> String { format("{}", e) }
+fn db_err(e: db.DbError) -> String { format("{}", e) }
+
+impl Identity {
+    /// 初回起動（F-K-01）。entropy を与えれば復旧フレーズからの復元になる
+    pub fn create(store: &Store, name: &str, entropy: Option[Key]) -> Result[Identity, String] {
+        let ent = match entropy { Some(e) => e, None => crypto.random_key() }
+        let id = id_key_from_entropy(&ent)
+        let device = SignKey.generate()
+        let now = std.time.unix_secs()
+        let dl = DeviceList.signed(&id, now, Vec.from_slice(&[Device { device_key: device.public, added_at: now, name: String.from("Windows PC") }]))
+        let _ = store.db.run_sql("INSERT INTO identity(k, entropy, device_seed, device_list, display_name, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+            &[db.blob(&ent), db.blob(&device.seed()), db.blob(dl.encode().as_slice()), db.text(name), db.int(now as i64)]).map_err(db_err)?
+        let me = Identity { entropy: ent, id: id, device: device, device_list: dl, name: String.from(name) }
+        me.new_spk(store)?
+        me.replenish_opks(store)?
+        Ok(me)
+    }
+
+    pub fn load(store: &Store) -> Result[Option[Identity], String] {
+        let r = match store.db.one("SELECT entropy, device_seed, device_list, display_name FROM identity WHERE k = 1", &[]).map_err(db_err)? {
+            Some(r) => r,
+            None => return Ok(None),
+        }
+        let ent = match crypto.key_from(r[0].blob().as_slice()) { Some(k) => k, None => return Err(String.from("identity is corrupt")) }
+        let dseed = match crypto.key_from(r[1].blob().as_slice()) { Some(k) => k, None => return Err(String.from("identity is corrupt")) }
+        let dl = match DeviceList.decode(r[2].blob().as_slice()) { Some(d) => d, None => return Err(String.from("device list is corrupt")) }
+        Ok(Some(Identity { entropy: ent, id: id_key_from_entropy(&ent), device: SignKey.from_seed(&dseed), device_list: dl, name: r[3].text() }))
+    }
+
+    pub fn device_ref(&self) -> Vec[u8] { fumi.proto.msg.device_ref(&self.device.public) }
+
+    /// 新しい ID を作り、DB の identity を置き換える（F-K-04）。事前鍵も作り直す
+    pub fn replace(store: &Store, name: &str) -> Result[Identity, String] {
+        let _ = store.db.run_sql("DELETE FROM identity", &[]).map_err(db_err)?
+        let _ = store.db.run_sql("DELETE FROM one_time_prekeys", &[]).map_err(db_err)?
+        let _ = store.db.run_sql("UPDATE signed_prekeys SET retired_at = ? WHERE retired_at IS NULL", &[db.int(std.time.unix_secs() as i64)]).map_err(db_err)?
+        Identity.create(store, name, None)
+    }
+
+    fn new_spk(&self, store: &Store) -> Result[(), String] {
+        let next = match store.db.one("SELECT COALESCE(MAX(id), 0) + 1 FROM signed_prekeys", &[]).map_err(db_err)? { Some(r) => r[0].int(), None => 1 }
+        let k = DhKey.generate()
+        let spk = SignedPrekey.sign(&self.device, next as u64, k.public)
+        let now = std.time.unix_secs() as i64
+        let _ = store.db.run_sql("UPDATE signed_prekeys SET retired_at = ? WHERE retired_at IS NULL", &[db.int(now)]).map_err(db_err)?
+        let _ = store.db.run_sql("INSERT INTO signed_prekeys(id, secret, public, sig, created_at) VALUES (?, ?, ?, ?, ?)",
+            &[db.int(next), db.blob(&k.secret_bytes()), db.blob(&k.public), db.blob(spk.sig.as_slice()), db.int(now)]).map_err(db_err)?
+        Ok(())
+    }
+
+    /// 使い捨て事前鍵を補充する（残り 20 個を下回ったら 100 個まで、詳細設計書 4.3）
+    pub fn replenish_opks(&self, store: &Store) -> Result[bool, String] {
+        let n = match store.db.one("SELECT count(*) FROM one_time_prekeys WHERE used = 0", &[]).map_err(db_err)? { Some(r) => r[0].int(), None => 0 }
+        if n >= OPK_LOW && n > 0 { return Ok(false) }
+        let mut next = match store.db.one("SELECT COALESCE(MAX(id), 0) + 1 FROM one_time_prekeys", &[]).map_err(db_err)? { Some(r) => r[0].int(), None => 1 }
+        let mut i = n
+        while i < OPK_TARGET {
+            let k = DhKey.generate()
+            let _ = store.db.run_sql("INSERT INTO one_time_prekeys(id, secret, public) VALUES (?, ?, ?)", &[db.int(next), db.blob(&k.secret_bytes()), db.blob(&k.public)]).map_err(db_err)?
+            next += 1
+            i += 1
+        }
+        Ok(true)
+    }
+
+    /// 7 日ごとに署名付き事前鍵を更新し、14 日を過ぎた古い鍵を消す。更新したら true
+    pub fn maintain_prekeys(&self, store: &Store) -> Result[bool, String] {
+        let now = std.time.unix_secs()
+        let cur = store.db.one("SELECT created_at FROM signed_prekeys WHERE retired_at IS NULL ORDER BY id DESC LIMIT 1", &[]).map_err(db_err)?
+        let mut changed = false
+        let need = match cur { Some(r) => (r[0].int() as u64) + SPK_ROTATE_SECS <= now, None => true }
+        if need { self.new_spk(store)?; changed = true }
+        let limit = if now > SPK_KEEP_SECS { now - SPK_KEEP_SECS } else { 0 }
+        let _ = store.db.run_sql("DELETE FROM signed_prekeys WHERE retired_at IS NOT NULL AND retired_at < ?", &[db.int(limit as i64)]).map_err(db_err)?
+        if self.replenish_opks(store)? { changed = true }
+        Ok(changed)
+    }
+
+    pub fn current_spk(&self, store: &Store) -> Result[SignedPrekey, String] {
+        let r = match store.db.one("SELECT id, public, sig FROM signed_prekeys WHERE retired_at IS NULL ORDER BY id DESC LIMIT 1", &[]).map_err(db_err)? {
+            Some(r) => r,
+            None => return Err(String.from("no signed prekey")),
+        }
+        Ok(SignedPrekey { id: r[0].int() as u64, public: crypto.to_key(r[1].blob().as_slice()), sig: r[2].blob() })
+    }
+
+    /// 番号から署名付き事前鍵の秘密を取り出す（更新後 14 日間は古い鍵も使える）
+    pub fn spk_secret(&self, store: &Store, id: u64) -> Option[DhKey] {
+        let r = store.db.one("SELECT secret FROM signed_prekeys WHERE id = ?", &[db.int(id as i64)]).ok()??
+        Some(DhKey.from_secret(crypto.key_from(r[0].blob().as_slice())?))
+    }
+
+    /// 使い捨て事前鍵の秘密を取り出して消す（1回限り）
+    pub fn take_opk(&self, store: &Store, id: u64) -> Option[DhKey] {
+        let r = store.db.one("SELECT secret FROM one_time_prekeys WHERE id = ?", &[db.int(id as i64)]).ok()??
+        let _ = store.db.run_sql("DELETE FROM one_time_prekeys WHERE id = ?", &[db.int(id as i64)])
+        Some(DhKey.from_secret(crypto.key_from(r[0].blob().as_slice())?))
+    }
+
+    /// 相手に渡す鍵一式。使い捨て事前鍵を1つ予約する
+    pub fn bundle(&self, store: &Store) -> Result[PrekeyBundle, String] {
+        let spk = self.current_spk(store)?
+        let opk = match store.db.one("SELECT id, public FROM one_time_prekeys WHERE used = 0 ORDER BY id LIMIT 1", &[]).map_err(db_err)? {
+            Some(r) => {
+                let _ = store.db.run_sql("UPDATE one_time_prekeys SET used = 1 WHERE id = ?", &[db.int(r[0].int())]).map_err(db_err)?
+                Some(OneTimePrekey { id: r[0].int() as u64, public: crypto.to_key(r[1].blob().as_slice()) })
+            }
+            None => None,
+        }
+        Ok(PrekeyBundle { device_list: self.device_list.clone(), device_key: self.device.public, spk: spk, opk: opk })
+    }
+
+    /// 復旧フレーズ（F-K-03）
+    pub fn recovery_phrase(&self, lang: fumi.session.bip39.Lang) -> Vec[String] { fumi.session.bip39.encode(&self.entropy, lang) }
+}
+
+@test
+fn identity_create_load() {
+    let p = "/tmp/fumi-ident-test.db"
+    let _ = std.fs.remove_file(p)
+    let s = Store.open(p, &[2u8; 32]).unwrap()
+    let me = Identity.create(&s, "alice", None).unwrap()
+    let b = me.bundle(&s).unwrap()
+    assert(b.verify() && b.opk.is_some())
+    let back = Identity.load(&s).unwrap().unwrap()
+    assert(back.id.public == me.id.public && back.device.public == me.device.public)
+    // 復旧フレーズから同じ ID 鍵が得られる
+    let words = me.recovery_phrase(fumi.session.bip39.Lang.En)
+    let ent = fumi.session.bip39.decode(words.as_slice()).unwrap()
+    assert(id_key_from_entropy(&ent).public == me.id.public)
+    let opk_id = b.opk.unwrap().id
+    assert(me.take_opk(&s, opk_id).is_some() && me.take_opk(&s, opk_id).is_none())
+    let _ = std.fs.remove_file(p)
+}

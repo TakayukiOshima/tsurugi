@@ -1,0 +1,15 @@
+# IPv6 の試験：2 台の Kura（QEMU）を仮想の Ethernet でつなぎ、近隣探索・UDP・TCP を確かめる（tests/net6/run.py）
+[package]
+name = "rtnet6"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+
+[dependencies]
+kura_rt = { path = "../../rt" }
+p2p-core = { path = "../../../packages/p2p-core" }

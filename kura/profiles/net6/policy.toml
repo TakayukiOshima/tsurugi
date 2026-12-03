@@ -1,0 +1,24 @@
+# IPv6 の試験（tests/net6/run.py）：2 台の Kura を仮想の Ethernet でつなぐ
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []
+
+[[server]]
+name = "rtnet6"
+image = "rtnet6.elf"
+priority = 100
+budget_us = 9000
+period_us = 10000
+memory_mib = 128
+heap_mib = 96
+stack_mib = 8
+initrd = true
+devices = true
+caps = []

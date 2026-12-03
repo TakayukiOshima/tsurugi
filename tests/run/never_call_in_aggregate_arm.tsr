@@ -1,0 +1,7 @@
+// 戻らない関数（std.process.exit）の呼出しが、構造体を値とする match の腕にあっても正しくコンパイルされる
+struct N { x: i32, y: i64, z: i64 }
+fn open(ok: bool) -> Result[N, String] { if ok { Ok(N { x: 1, y: 2, z: 3 }) } else { Err(String.from("e")) } }
+fn main() {
+    let n = match open(true) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+    println("{}", n.x)
+}

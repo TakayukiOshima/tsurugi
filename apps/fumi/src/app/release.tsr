@@ -1,0 +1,88 @@
+//! リリースの署名（開発者の手元で使う。基本設計書 13.2）。
+//!
+//!   fumi release keygen KEYFILE
+//!       Ed25519 の鍵を作る。KEYFILE には秘密鍵（32 バイトの種）を書き、公開鍵（Base64url）を表示する。
+//!       公開鍵は update.RELEASE_KEYS に埋め込む。秘密鍵はオフラインで保管する
+//!   fumi release sign KEYFILE VERSION PACKAGE... [--critical] [--notes TEXT] [--url-base URL] [--next-key NEWKEYFILE]
+//!       fumi-release.json と fumi-release.json.sig を作る。--next-key を付けると鍵の交換を含める
+
+use fumi.base.json
+use fumi.base.json.Json
+use fumi.base.crypto
+use fumi.base.enc
+use fumi.app.update
+
+fn load_key(path: &str) -> Result[crypto.SignKey, String] {
+    let b = std.fs.read(path).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+    match crypto.key_from(b.as_slice()) { Some(seed) => Ok(crypto.SignKey.from_seed(&seed)), None => Err(String.from("bad key file")) }
+}
+
+fn basename(p: &str) -> String {
+    let b = p.as_bytes()
+    let mut i = b.len()
+    while i > 0 { if b[i - 1] == 47u8 { break }; i -= 1 }
+    String.from(p.slice(i, p.len()))
+}
+
+pub fn run(args: &[]String) -> Result[(), String] {
+    let mut pos = Vec.new()
+    let mut critical = false
+    let mut notes = String.new()
+    let mut url_base = String.new()
+    let mut next_key = String.new()
+    let mut i = 1usize
+    let mut seen = false
+    while i < args.len() {
+        let x = args[i].as_str()
+        if x == "--critical" { critical = true; i += 1; continue }
+        if x == "--notes" && i + 1 < args.len() { notes = args[i + 1].clone(); i += 2; continue }
+        if x == "--url-base" && i + 1 < args.len() { url_base = args[i + 1].clone(); i += 2; continue }
+        if x == "--next-key" && i + 1 < args.len() { next_key = args[i + 1].clone(); i += 2; continue }
+        if x == "--home" { i += 2; continue }
+        if seen { pos.push(args[i].clone()) } else if x == "release" { seen = true }
+        i += 1
+    }
+    if pos.is_empty() { return Err(String.from("usage: fumi release keygen KEYFILE | sign KEYFILE VERSION PACKAGE...")) }
+    if pos[0].as_str() == "keygen" {
+        if pos.len() < 2 { return Err(String.from("usage: fumi release keygen KEYFILE")) }
+        if std.fs.exists(pos[1].as_str()) { return Err(String.from("key file already exists")) }
+        let k = crypto.SignKey.generate()
+        std.fs.write_private(pos[1].as_str(), &k.seed()).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+        println("{}", enc.base64url(&k.public))
+        return Ok(())
+    }
+    if pos[0].as_str() == "pubkey" {
+        let k = load_key(pos[1].as_str())?
+        println("{}", enc.base64url(&k.public))
+        return Ok(())
+    }
+    if pos[0].as_str() != "sign" || pos.len() < 4 { return Err(String.from("usage: fumi release sign KEYFILE VERSION PACKAGE...")) }
+    let k = load_key(pos[1].as_str())?
+    let version = pos[2].clone()
+    let mut packages = json.arr()
+    let mut j = 3usize
+    while j < pos.len() {
+        let path = pos[j].as_str()
+        let data = std.fs.read(path).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+        let name = basename(path)
+        let platform = if name.ends_with(".msix") || name.contains("windows") { "windows-x64" } else { "linux-x86_64" }
+        let mut p = json.obj().with("platform", json.s(platform)).with("name", Json.Str(name.clone())).with("size", json.int(data.len() as i64))
+            .with("blake2b", json.b64(crypto.blake2b(32, data.as_slice(), b"").as_slice()))
+        if !url_base.is_empty() { p.set("url", Json.Str(format("{}/{}", url_base, name))) }
+        packages.push(p)
+        j += 1
+    }
+    let mut m = json.obj().with("app", json.s("fumi")).with("version", Json.Str(version)).with("critical", Json.Bool(critical))
+        .with("notes", Json.Str(notes)).with("published_at", json.int(std.time.unix_secs() as i64)).with("packages", packages)
+    if !next_key.is_empty() {
+        let nk = load_key(next_key.as_str())?
+        m.set("next_key", json.b64(&nk.public))
+        m.set("next_key_sig", json.b64(&k.sign(update.key_rotation_message(&nk.public).as_slice())))
+    }
+    let text = m.encode()
+    let sig = k.sign(text.as_bytes())
+    std.fs.write(update.MANIFEST_NAME, text.as_str()).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+    std.fs.write(update.SIG_NAME, enc.base64url(&sig).as_str()).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
+    println("wrote {} and {}", update.MANIFEST_NAME, update.SIG_NAME)
+    Ok(())
+}

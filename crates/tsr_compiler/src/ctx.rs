@@ -20,6 +20,8 @@ pub enum DefKind {
     AssocTy,
     TypeAlias,
     Const,
+    /// `static` / `static mut`（DefAst::Const を共有する）
+    Static,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +58,14 @@ impl Def {
     }
     pub fn attr(&self, n: &str) -> Option<&ast::Attr> {
         self.attrs.iter().find(|a| a.name.name == n)
+    }
+    /// `@name(整数)` の値
+    pub fn attr_int(&self, n: &str) -> Option<u128> {
+        self.attr(n)?.args.iter().find_map(|a| if let ast::AttrArg::Int(v, _) = a { Some(*v) } else { None })
+    }
+    /// `@name("文字列")` の値
+    pub fn attr_str(&self, n: &str) -> Option<String> {
+        self.attr(n)?.args.iter().find_map(|a| if let ast::AttrArg::Str(v, _) = a { Some(v.clone()) } else { None })
     }
 }
 
@@ -310,6 +320,13 @@ pub struct Options {
     pub comptime_max_memory: u64,
     pub comptime_max_depth: u32,
     pub test_mode: bool,
+    /// フリースタンディング（std = "core"）：OS・ヒープなし。@panic_handler を使い、alloc/std 層を禁止する（LR-01、LR-07）
+    pub freestanding: bool,
+    /// std = "core" のパッケージ（alloc・std 層の使用を E5010 で拒否する）。
+    /// フリースタンディングでも std = "alloc" / "full" なら、ランタイムの関数（malloc・tsr_write など）は利用者が別のパッケージで用意する
+    pub core_only: bool,
+    /// 出力の対象（"x86_64-unknown-none-elf" など）。空なら Linux x86_64
+    pub target_triple: String,
 }
 
 pub struct Tcx {
@@ -435,6 +452,15 @@ impl Tcx {
                 self.ty_str(&i.self_ty)
             }
             _ => self.def(p).name.clone(),
+        }
+    }
+    /// static 項目の記号名（`@export` なら名前そのもの）
+    pub fn static_sym(&self, d: DefId) -> String {
+        let def = self.def(d);
+        if def.has_attr("export") {
+            def.name.clone()
+        } else {
+            format!("_T{}$s{}", self.def_path(d), d.0)
         }
     }
     pub fn def_path(&self, d: DefId) -> String {

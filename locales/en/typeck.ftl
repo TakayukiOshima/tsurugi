@@ -87,3 +87,10 @@ typeck-call-fnonce-through-ref = cannot call a `FnOnce` closure through a refere
 typeck-fn-trait-impl = the traits `Fn`, `FnMut` and `FnOnce` cannot be implemented manually
 typeck-closure-kind-fnmut = this closure is only `FnMut` because it modifies the captured variable `{ $name }`
 typeck-closure-kind-fnonce = this closure is only `FnOnce` because it moves the captured variable `{ $name }` out of the closure
+unsafe-static-mut = access to `static mut` `{ $name }` requires an `unsafe` block (it may be modified through other paths)
+    .fix = check why the access is exclusive, then wrap it in `unsafe { ... }`
+typeck-static-in-const = static `{ $name }` cannot be used during compile-time evaluation (const, comptime or a static initializer)
+unsafe-asm = inline assembly `asm(...)` requires an `unsafe` block
+typeck-asm-operand-type = `asm` operands must be integers, bool or raw pointers (found `{ $ty }`)
+typeck-core-heap-use = `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07)
+typeck-core-no-panic-handler = a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`)

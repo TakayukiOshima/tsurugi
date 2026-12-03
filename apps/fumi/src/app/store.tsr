@@ -1,0 +1,230 @@
+//! DB スキーマ（詳細設計書 12章）と設定値。版は PRAGMA user_version で管理する。
+
+use fumi.base.db.{Db, DbError, Val}
+use fumi.base.db
+
+pub const SCHEMA_VERSION: i64 = 1
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS identity (
+  k INTEGER PRIMARY KEY CHECK (k = 1),
+  entropy BLOB NOT NULL,
+  device_seed BLOB NOT NULL,
+  device_list BLOB NOT NULL,
+  display_name TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS signed_prekeys (
+  id INTEGER PRIMARY KEY, secret BLOB NOT NULL, public BLOB NOT NULL, sig BLOB NOT NULL,
+  created_at INTEGER NOT NULL, retired_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS one_time_prekeys (
+  id INTEGER PRIMARY KEY, secret BLOB NOT NULL, public BLOB NOT NULL, used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS invites (
+  passphrase BLOB PRIMARY KEY, expires_at INTEGER NOT NULL, used_at INTEGER, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_invites (
+  code TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, next_try_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contacts (
+  id_key BLOB PRIMARY KEY,
+  display_name TEXT,
+  verified INTEGER NOT NULL DEFAULT 0,
+  blocked INTEGER NOT NULL DEFAULT 0,
+  device_list BLOB NOT NULL,
+  shared_secret BLOB NOT NULL,
+  holders BLOB,
+  added_at INTEGER NOT NULL,
+  last_seen INTEGER,
+  addrs TEXT NOT NULL DEFAULT '',
+  features TEXT NOT NULL DEFAULT '',
+  kind INTEGER NOT NULL DEFAULT 0,
+  bundle BLOB,
+  holder_ok INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  device_ref BLOB PRIMARY KEY,
+  id_key BLOB NOT NULL REFERENCES contacts(id_key) ON DELETE CASCADE,
+  device_key BLOB NOT NULL,
+  ratchet_state BLOB NOT NULL,
+  initial BLOB,
+  updated_at INTEGER NOT NULL,
+  prev_state BLOB
+);
+CREATE TABLE IF NOT EXISTS conversations (
+  conv_id BLOB PRIMARY KEY,
+  kind INTEGER NOT NULL,
+  peer BLOB,
+  disappear_sec INTEGER,
+  muted INTEGER NOT NULL DEFAULT 0,
+  last_msg_at INTEGER,
+  next_seq INTEGER NOT NULL DEFAULT 1,
+  unread INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS messages (
+  msg_id BLOB PRIMARY KEY,
+  conv_id BLOB NOT NULL REFERENCES conversations(conv_id) ON DELETE CASCADE,
+  sender BLOB NOT NULL,
+  seq INTEGER NOT NULL,
+  type INTEGER NOT NULL,
+  body TEXT,
+  reply_to BLOB,
+  status INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL,
+  received_at INTEGER,
+  expires_at INTEGER,
+  edited INTEGER NOT NULL DEFAULT 0,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  delivered_count INTEGER NOT NULL DEFAULT 0,
+  recipients INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv_id, sent_at);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_seq ON messages(conv_id, sender, seq);
+CREATE TABLE IF NOT EXISTS outbox (
+  msg_id BLOB NOT NULL,
+  recipient BLOB NOT NULL,
+  peer BLOB NOT NULL,
+  envelope BLOB NOT NULL,
+  state INTEGER NOT NULL,
+  control INTEGER NOT NULL DEFAULT 0,
+  next_try_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (msg_id, recipient)
+);
+CREATE TABLE IF NOT EXISTS seen (
+  hash BLOB PRIMARY KEY, msg_id BLOB, sender BLOB, at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mailbox (
+  mailbox_id BLOB NOT NULL,
+  data_hash BLOB NOT NULL,
+  data BLOB NOT NULL,
+  depositor BLOB NOT NULL,
+  deposited_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (mailbox_id, data_hash)
+);
+CREATE TABLE IF NOT EXISTS groups (
+  group_id BLOB PRIMARY KEY, name TEXT NOT NULL, state BLOB NOT NULL, last_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_ops (
+  group_id BLOB NOT NULL, seq INTEGER NOT NULL, op BLOB NOT NULL, hash BLOB NOT NULL,
+  PRIMARY KEY (group_id, seq)
+);
+CREATE TABLE IF NOT EXISTS sender_keys (
+  group_id BLOB NOT NULL, device_ref BLOB NOT NULL, key_no INTEGER NOT NULL, state BLOB NOT NULL,
+  created_at INTEGER NOT NULL, own INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (group_id, device_ref, key_no)
+);
+CREATE TABLE IF NOT EXISTS group_msgs (
+  group_id BLOB NOT NULL, hash BLOB NOT NULL, envelope BLOB NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, hash)
+);
+CREATE TABLE IF NOT EXISTS group_pending (
+  hash BLOB PRIMARY KEY, envelope BLOB NOT NULL, at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+  file_id BLOB PRIMARY KEY,
+  conv_id BLOB NOT NULL,
+  peer BLOB NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mime TEXT NOT NULL,
+  merkle_root BLOB NOT NULL,
+  file_key BLOB NOT NULL,
+  leaves BLOB,
+  bitmap BLOB NOT NULL,
+  local_path TEXT,
+  direction INTEGER NOT NULL,
+  state INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  thumb BLOB
+);
+CREATE TABLE IF NOT EXISTS backups_held (
+  owner BLOB PRIMARY KEY, lookup_key BLOB NOT NULL, addr_key BLOB NOT NULL, data BLOB NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deferred (
+  msg_id BLOB PRIMARY KEY, peer BLOB NOT NULL, payload BLOB NOT NULL, control INTEGER NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peers (
+  addr TEXT PRIMARY KEY, last_ok_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS relay_stats (
+  month TEXT NOT NULL, id_key BLOB NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (month, id_key)
+);
+CREATE TABLE IF NOT EXISTS update_files (
+  file_id BLOB PRIMARY KEY, version TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
+"
+
+/// 既定の設定値（要件定義書 F-N-06・09、F-O-02、F-M-03・04、F-W-03）
+pub fn default_setting(key: &str) -> &'static str {
+    if key == "relay.contacts" { return "on" }
+    if key == "relay.anyone" { return "off" }
+    if key == "relay.rate_kbps" { return "2000" }
+    if key == "relay.file_mb" { return "50" }
+    if key == "relay.monthly_mb" { return "5120" }
+    if key == "mailbox.hold" { return "on" }
+    if key == "mailbox.capacity_mb" { return "100" }
+    if key == "mailbox.announce" { return "on" }
+    if key == "receipts.read" { return "on" }
+    if key == "typing" { return "on" }
+    if key == "notify.preview" { return "on" }
+    if key == "autostart" { return "on" }
+    if key == "update.github" { return "on" }
+    if key == "update.p2p" { return "on" }
+    if key == "invites.daily_limit" { return "20" }
+    if key == "lang" { return "ja" }
+    if key == "mdns.enabled" { return "on" }
+    if key == "portmap.enabled" { return "on" }
+    ""
+}
+
+pub struct Store {
+    pub db: Db
+    pub fts: bool
+}
+
+impl Store {
+    pub fn open(path: &str, key: &[]u8) -> Result[Store, DbError] {
+        let db = Db.open(path, key)?
+        if !db.integrity_ok() {
+            return Err(DbError { code: 4003, message: String.from("database integrity check failed; restore from backup") })
+        }
+        db.exec(SCHEMA)?
+        // 全文検索（F-H-02）。FTS5 のない SQLCipher では部分一致検索で代替する
+        let fts = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', tokenize='trigram');
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body); END;
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body); END;
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.rowid, old.body); INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body); END;").is_ok()
+        db.exec(format("PRAGMA user_version = {}", SCHEMA_VERSION).as_str())?
+        Ok(Store { db: db, fts: fts })
+    }
+
+    pub fn setting(&self, key: &str) -> String {
+        match self.db.one("SELECT value FROM settings WHERE key = ?", &[db.text(key)]) {
+            Ok(Some(r)) => r[0].text(),
+            _ => String.from(default_setting(key)),
+        }
+    }
+    pub fn setting_on(&self, key: &str) -> bool { self.setting(key).as_str() == "on" }
+    pub fn setting_u64(&self, key: &str) -> u64 { self.setting(key).as_str().parse[u64]().unwrap_or(0) }
+    pub fn set_setting(&self, key: &str, value: &str) -> Result[(), DbError] {
+        let _ = self.db.run_sql("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", &[db.text(key), db.text(value)])?
+        Ok(())
+    }
+}
+
+@test
+fn store_opens() {
+    let p = "/tmp/fumi-store-test.db"
+    let _ = std.fs.remove_file(p)
+    let s = Store.open(p, &[1u8; 32]).unwrap()
+    assert(s.setting("relay.contacts").as_str() == "on")
+    s.set_setting("relay.contacts", "off").unwrap()
+    assert(!s.setting_on("relay.contacts"))
+    let _ = std.fs.remove_file(p)
+}

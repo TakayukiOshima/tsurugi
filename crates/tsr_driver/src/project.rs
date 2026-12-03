@@ -165,6 +165,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
         out: &mut Vec<SourcePackage>,
         accept_signer: bool,
         depth: u32,
+        natives: &mut (Vec<String>, Vec<String>),
     ) -> Result<(), String> {
         if depth > 32 {
             return Err("dependency graph is too deep (cycle?)".into());
@@ -208,19 +209,43 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
                 }
             };
             let dm = manifest::load_manifest(&dir)?;
-            load_deps(&dm, sm, pre, lock, new_lock, loaded, out, accept_signer, depth + 1)?;
-            out.push(read_package_dir(sm, &d.name, &dir.join("src"), pre, true));
+            // 依存パッケージが宣言したネイティブライブラリも最終リンクに加える（検索パスは依存側のディレクトリ基準）
+            for l in &dm.native_link {
+                if !natives.0.contains(l) {
+                    natives.0.push(l.clone());
+                }
+            }
+            for sp in &dm.native_search {
+                let abs = dir.join(sp).to_string_lossy().into_owned();
+                if !natives.1.contains(&abs) {
+                    natives.1.push(abs);
+                }
+            }
+            load_deps(&dm, sm, pre, lock, new_lock, loaded, out, accept_signer, depth + 1, natives)?;
+            out.push(read_package_dir(sm, &d.name, &dm.src_dir, pre, true));
             new_lock.push(entry);
         }
         Ok(())
     }
-    load_deps(&m, &mut sm, &pre, &lock, &mut new_lock, &mut loaded, &mut dep_pkgs, accept_signer, 0)?;
+    let mut natives = (vec![], vec![]);
+    load_deps(&m, &mut sm, &pre, &lock, &mut new_lock, &mut loaded, &mut dep_pkgs, accept_signer, 0, &mut natives)?;
+    let mut m = m;
+    for l in natives.0 {
+        if !m.native_link.contains(&l) {
+            m.native_link.push(l);
+        }
+    }
+    for sp in natives.1 {
+        if !m.native_search.contains(&sp) {
+            m.native_search.push(sp);
+        }
+    }
     pkgs.extend(dep_pkgs);
     if !m.deps.is_empty() || dir.join("Tsurugi.lock").exists() {
         new_lock.sort_by(|a, b| a.name.cmp(&b.name));
         let _ = manifest::write_lock(&dir, &new_lock);
     }
-    let mut root = read_package_dir(&mut sm, &m.name, &dir.join("src"), &pre, true);
+    let mut root = read_package_dir(&mut sm, &m.name, &m.src_dir, &pre, true);
     if extra_test_files {
         // 結合テスト（tests/ 以下）はパッケージ内のモジュール tests.<名前> として加える
         let mut v = vec![];
@@ -315,6 +340,12 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
         o.comptime_max_steps = m.comptime_max_steps.unwrap_or(0);
         o.comptime_max_memory = m.comptime_max_memory.unwrap_or(0);
         o.comptime_max_depth = m.comptime_max_depth.unwrap_or(0);
+        // std = "core" の層は OS もヒープも持たない（LR-01、LR-07）
+        o.freestanding = m.std_layer == "core" || m.target.is_some();
+        o.core_only = m.std_layer == "core";
+        if let Some(t) = &m.target {
+            o.target_triple = t.triple().to_string();
+        }
     }
     if std::env::var("TSR_OVERFLOW").as_deref() == Ok("wrap") {
         o.overflow_checks = false;
@@ -359,6 +390,20 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
     let work = target_dir(m, f.release);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let exe = work.join(name);
+    if let (Some(m), tsr_compiler::BuildKind::Bin) = (m, &kind) {
+        if let Some(t) = &m.target {
+            let ll = tsr_compiler::emit_llvm(tcx, tsr_compiler::BuildKind::Freestanding).map_err(|errs| {
+                render_diags(&tcx.sm, tcx.diags.take(), false);
+                errs.join("\n")
+            })?;
+            let out = if t.kind == "uefi" { work.join(format!("{}.efi", name)) } else { exe.clone() };
+            crate::build::compile_bare(&ll, &out, &work.join("llvm"), t, f.release, f.emit_ll.as_deref())?;
+            if f.timings {
+                info(&format!("codegen+link (llvm, {}): {:?}", t.kind, start.elapsed()));
+            }
+            return Ok(out);
+        }
+    }
     let backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
     let (link_libs, link_search) = m.map(|m| (m.native_link.clone(), m.native_search.clone())).unwrap_or_default();
     if backend == "fast" {
@@ -419,6 +464,11 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             for w in tsr_compiler::lint::lints(&tcx) {
                 tcx.diags.emit(w);
             }
+            if tcx.diags.error_count() == 0 {
+                for d in tsr_compiler::appmanifest::extract(&tcx).1 {
+                    tcx.diags.emit(d);
+                }
+            }
             if report_and_abort(&tcx, f.json) {
                 return ExitCode::from(1);
             }
@@ -433,8 +483,26 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             if f.timings {
                 info(&format!("frontend+borrowck: {:?}", started.elapsed()));
             }
+            // アプリのマニフェスト属性（@app・@permission・@operation）の検査
+            let (app, mds) = if tcx.diags.error_count() == 0 { tsr_compiler::appmanifest::extract(&tcx) } else { (None, vec![]) };
+            for d in mds {
+                tcx.diags.emit(d);
+            }
             if report_and_abort(&tcx, false) {
                 return ExitCode::from(1);
+            }
+            if let (Some(app), Some(m)) = (&app, m.as_ref()) {
+                let dir = target_dir(Some(m), f.release);
+                let _ = std::fs::create_dir_all(&dir);
+                let v = app.to_value();
+                let mut cb = vec![];
+                tsr_compiler::appmanifest::encode_cbor(&v, &mut cb);
+                let mut js = String::new();
+                tsr_compiler::appmanifest::to_json(&v, 0, &mut js);
+                js.push('\n');
+                if std::fs::write(dir.join("manifest.cbor"), &cb).is_err() || std::fs::write(dir.join("manifest.json"), js).is_err() {
+                    return fail("cannot write manifest.cbor");
+                }
             }
             if f.interp {
                 let Some(main) = tsr_compiler::find_main(&tcx) else { return fail(&t("driver-no-main", &[])) };
@@ -495,6 +563,37 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             }
         }
         "audit" => crate::tools::audit(&f),
+        "manifest" => {
+            let (tcx, _) = match analyze(&f.files, false, false, f.accept_signer) {
+                Ok(x) => x,
+                Err(e) => return fail(&e),
+            };
+            let (app, mds) = if tcx.diags.error_count() == 0 { tsr_compiler::appmanifest::extract(&tcx) } else { (None, vec![]) };
+            for d in mds {
+                tcx.diags.emit(d);
+            }
+            if report_and_abort(&tcx, f.json) {
+                return ExitCode::from(1);
+            }
+            let Some(app) = app else { return fail(&t("driver-no-app", &[])) };
+            let v = app.to_value();
+            if let Some(out) = f.positional.first() {
+                let mut cb = vec![];
+                tsr_compiler::appmanifest::encode_cbor(&v, &mut cb);
+                if let Some(parent) = std::path::Path::new(out).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(out, &cb).is_err() {
+                    return fail(&format!("cannot write {}", out));
+                }
+                info(&t("driver-manifest-written", &[("path", out.clone())]));
+            } else {
+                let mut js = String::new();
+                tsr_compiler::appmanifest::to_json(&v, 0, &mut js);
+                println!("{}", js);
+            }
+            ExitCode::SUCCESS
+        }
         "doc" => crate::tools::doc(&f),
         "bindgen" => crate::tools::bindgen(&f),
         "explain" => {
@@ -578,6 +677,7 @@ commands:
   lint                 static analysis warnings
   doc                  generate documentation into target/doc
   audit                list unsafe code and verify dependency signatures
+  manifest [out.cbor]  check @app/@permission/@operation and print the app manifest (JSON), or write it as CBOR
   bindgen <header.h>   generate extern declarations from a C header
   add <pkg>[@ver] [--path=dir]   add a dependency
   update [--accept-signer]       re-resolve dependencies and refresh Tsurugi.lock

@@ -1,0 +1,14 @@
+// &mut self のメソッド呼出しの引数で self を読む（format は複数のブロックに下ろされる）
+struct N { out: Vec[String], name: String, port: u16 }
+impl N {
+    fn say(&mut self, s: String) { self.out.push(s) }
+    fn hello(&mut self) { self.say(format("{} {}", self.name, self.port)) }
+}
+fn main() {
+    let mut n = N { out: Vec.new(), name: String.from("fumi"), port: 4433 }
+    n.hello()
+    n.say(format("{} lines", n.out.len()))
+    let k = if n.out.len() > 1 { 10 } else { 20 }
+    n.out.push(format("{}", n.out.len() + k))
+    for l in n.out.iter() { println("{}", l) }
+}

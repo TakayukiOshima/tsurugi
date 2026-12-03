@@ -1,0 +1,147 @@
+//! 連絡先（要件 7.2、詳細設計書 12.1 contacts）
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use fumi.base.db.Val
+use fumi.proto.msg
+use fumi.proto.msg.DeviceList
+use fumi.app.store.Store
+
+/// 種類：0=連絡先、1=グループで知り合ったメンバー（共通のグループの中でだけ通信する）
+pub const KIND_CONTACT: i64 = 0
+pub const KIND_GROUP_ONLY: i64 = 1
+
+@derive(Clone)
+pub struct Contact {
+    pub id_key: Key
+    pub name: String
+    pub verified: bool
+    pub blocked: bool
+    pub device_list: DeviceList
+    pub secret: Key
+    pub holders: Vec[Key]
+    pub addrs: Vec[String]
+    pub features: Vec[u64]
+    pub kind: i64
+    pub bundle: Option[Vec[u8]]
+    pub holder_ok: bool
+    pub last_seen: i64
+}
+
+const COLS: &str = "id_key, display_name, verified, blocked, device_list, shared_secret, holders, addrs, features, kind, bundle, holder_ok, COALESCE(last_seen, 0)"
+
+fn split_list(s: &str) -> Vec[String] {
+    let mut v = Vec.new()
+    for p in s.split(",") { if !p.is_empty() { v.push(String.from(p)) } }
+    v
+}
+
+pub fn join_list(v: &[]String) -> String {
+    let mut s = String.new()
+    for x in v.iter() {
+        if !s.is_empty() { s.push(',') }
+        s.push_str(x.as_str())
+    }
+    s
+}
+
+fn keys_from(b: &Option[Vec[u8]]) -> Vec[Key] {
+    let mut out = Vec.new()
+    match b {
+        Some(v) => {
+            let mut i = 0usize
+            while i + 32 <= v.len() { out.push(crypto.to_key(&v.as_slice()[i..i + 32])); i += 32 }
+        }
+        None => {}
+    }
+    out
+}
+
+pub fn keys_blob(v: &[]Key) -> Vec[u8] {
+    let mut b = Vec.new()
+    for k in v.iter() { b.extend_from_slice(k) }
+    b
+}
+
+fn from_row(r: &db.Row) -> Option[Contact] {
+    let mut features = Vec.new()
+    for f in split_list(r[8].text().as_str()).iter() { features.push(f.as_str().parse[u64]().ok()?) }
+    Some(Contact {
+        id_key: crypto.key_from(r[0].blob().as_slice())?,
+        name: r[1].text(),
+        verified: r[2].int() != 0,
+        blocked: r[3].int() != 0,
+        device_list: DeviceList.decode(r[4].blob().as_slice())?,
+        secret: crypto.key_from(r[5].blob().as_slice())?,
+        holders: keys_from(&r[6].opt_blob()),
+        addrs: split_list(r[7].text().as_str()),
+        features: features,
+        kind: r[9].int(),
+        bundle: r[10].opt_blob(),
+        holder_ok: r[11].int() != 0,
+        last_seen: r[12].int(),
+    })
+}
+
+impl Contact {
+    pub fn device_key(&self) -> Key {
+        match self.device_list.first_device() { Some(d) => d, None => [0u8; 32] }
+    }
+    pub fn device_ref(&self) -> Vec[u8] { msg.device_ref(&self.device_key()) }
+    pub fn has(&self, f: u64) -> bool { self.features.contains(&f) }
+    pub fn short(&self) -> String { fumi.base.enc.hex(&self.id_key[0..4]) }
+    pub fn label(&self) -> String { if self.name.is_empty() { self.short() } else { self.name.clone() } }
+
+    pub fn get(store: &Store, id: &Key) -> Option[Contact] {
+        let r = store.db.one(format("SELECT {} FROM contacts WHERE id_key = ?", COLS).as_str(), &[db.blob(id)]).ok()??
+        from_row(&r)
+    }
+
+    pub fn all(store: &Store) -> Vec[Contact] {
+        let mut out = Vec.new()
+        match store.db.query(format("SELECT {} FROM contacts ORDER BY display_name", COLS).as_str(), &[]) {
+            Ok(rows) => for r in rows.iter() { match from_row(r) { Some(c) => out.push(c), None => {} } },
+            Err(_) => {}
+        }
+        out
+    }
+
+    /// デバイス鍵から（1.0 では端末は1台）
+    pub fn by_device(store: &Store, device: &Key) -> Option[Contact] {
+        for c in Contact.all(store).iter() {
+            if c.device_list.contains(device) { return Some(c.clone()) }
+        }
+        None
+    }
+
+    pub fn by_device_ref(store: &Store, dref: &[]u8) -> Option[Contact] {
+        for c in Contact.all(store).iter() {
+            for d in c.device_list.devices.iter() {
+                if msg.device_ref(&d.device_key).as_slice() == dref { return Some(c.clone()) }
+            }
+        }
+        None
+    }
+
+    /// 名前（前方一致）か ID の先頭の16進で探す
+    pub fn find(store: &Store, q: &str) -> Option[Contact] {
+        let all = Contact.all(store)
+        for c in all.iter() { if c.name.as_str() == q || c.short().as_str() == q { return Some(c.clone()) } }
+        for c in all.iter() { if c.name.starts_with(q) || fumi.base.enc.hex(&c.id_key).starts_with(q) { return Some(c.clone()) } }
+        None
+    }
+
+    pub fn insert(store: &Store, id: &Key, name: &str, dl: &DeviceList, secret: &Key, kind: i64, bundle: Option[Vec[u8]], addrs: &[]String) -> Result[(), db.DbError] {
+        let now = std.time.unix_secs() as i64
+        let _ = store.db.run_sql("INSERT INTO contacts(id_key, display_name, device_list, shared_secret, added_at, kind, bundle, addrs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id_key) DO UPDATE SET device_list = excluded.device_list, shared_secret = excluded.shared_secret, kind = MIN(kind, excluded.kind),
+            bundle = COALESCE(excluded.bundle, bundle), display_name = COALESCE(NULLIF(display_name, ''), excluded.display_name)",
+            &[db.blob(id), db.text(name), db.blob(dl.encode().as_slice()), db.blob(secret), db.int(now), db.int(kind), db.opt_blob(&bundle), db.text(join_list(addrs).as_str())])?
+        Ok(())
+    }
+
+    pub fn set_field(store: &Store, id: &Key, col: &str, v: Val) {
+        let _ = store.db.run_sql(format("UPDATE contacts SET {} = ? WHERE id_key = ?", col).as_str(), &[v, db.blob(id)])
+    }
+}

@@ -1,0 +1,77 @@
+//! IPv6 の試験。MAC の末尾が 0x57 の台がサーバ（UDP 7000 のエコーと TCP 7001 のエコー）、ほかの台がクライアント。
+//! アドレスは既定の fec0::/64 ＋ EUI-64（MAC から）なので、相手のアドレスは MAC から分かる
+
+use p2p_core.platform.{Addr, SocketAddr6, UdpSocket, TcpListener, TcpStream}
+
+fn eui(prefix: [8]u8, mac: [6]u8) -> [16]u8 {
+    [prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7], mac[0] ^ 2u8, mac[1], mac[2], 255u8, 254u8, mac[3], mac[4], mac[5]]
+}
+
+fn server() {
+    let u = UdpSocket.bind_addr(Addr.V6(SocketAddr6.any(7000))).unwrap()
+    let l = TcpListener.bind(Addr.V6(SocketAddr6.any(7001))).unwrap()
+    println("NET6: server ready")
+    loop {
+        let mut buf = Vec.new()
+        match u.try_recv_addr(&mut buf) {
+            Some(from) => { let mut r = Vec.from_slice(b"echo:"); r.extend_from_slice(buf.as_slice()); let _ = u.send_to_addr(r.as_slice(), &from); println("NET6: udp from {}", from.to_string()) }
+            None => {}
+        }
+        match l.accept(20) {
+            Some(c) => {
+                let data = c.read_to_end(30000).unwrap_or(Vec.new())
+                println("NET6: tcp from {} ({} bytes)", c.peer.to_string(), data.len())
+                let _ = c.write_all(data.as_slice())
+                c.shutdown_write()
+            }
+            None => {}
+        }
+    }
+}
+
+fn udp_request(to: &Addr, msg: &[]u8) -> Option[Vec[u8]] {
+    let s = UdpSocket.bind_for(to)?
+    let end = std.time.unix_ms() + 60000
+    while std.time.unix_ms() < end {
+        let _ = s.send_to_addr(msg, to)
+        let t = std.time.unix_ms() + 500
+        while std.time.unix_ms() < t {
+            let mut buf = Vec.new()
+            match s.try_recv_addr(&mut buf) { Some(from) => if from == *to { return Some(buf) }, None => {} }
+            let _ = s.wait(50)
+        }
+    }
+    None
+}
+
+fn client(peer_mac: [6]u8) {
+    let global = eui([254u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
+    let link = eui([254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
+    let ga = Addr.V6(SocketAddr6.new(global, 7000))
+    println("NET6: client, server at {}", ga.to_string())
+    let r1 = udp_request(&ga, b"ping6")
+    let ok_udp = r1 == Some(Vec.from_slice(b"echo:ping6"))
+    let r2 = udp_request(&Addr.V6(SocketAddr6.new(link, 7000)), b"link")
+    let ok_ll = r2 == Some(Vec.from_slice(b"echo:link"))
+    let mut big = Vec.new()
+    let mut i = 0u32
+    while i < 200000 { big.push((i % 251) as u8); i += 1 }
+    let mut ok_tcp = false
+    let end = std.time.unix_ms() + 60000
+    while std.time.unix_ms() < end && !ok_tcp {
+        match TcpStream.connect(&Addr.V6(SocketAddr6.new(global, 7001)), 5000) {
+            Some(c) => {
+                if c.write_all(big.as_slice()) { c.shutdown_write(); ok_tcp = c.read_to_end(60000).unwrap_or(Vec.new()) == big }
+                break
+            }
+            None => {}
+        }
+    }
+    println("NET6: udp={} link-local={} tcp(200000)={}", ok_udp, ok_ll, ok_tcp)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp { "PASS" } else { "FAIL" })
+}
+
+fn main() {
+    let mac = kura_rt.netclient.mac()
+    if mac[5] == 87u8 { server() } else { client([mac[0], mac[1], mac[2], mac[3], mac[4], 87u8]) }
+}

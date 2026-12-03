@@ -1,0 +1,563 @@
+//! Kademlia DHT（要件 F-D-01、詳細設計書 6章）。k=20、並列問合せ α=3。
+//! 値は暗号文（1KB 以内、24 時間）で、ノード ID は起動ごとの乱数。Fumi の ID・デバイス鍵とは無関係にする。
+//! 通信は ALPN fumi-dht/1 の QUIC 接続上で、要求ごとに双方向ストリームを使う。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.net.peer.Net
+
+pub const K: usize = 20
+pub const ALPHA: usize = 3
+pub const MAX_VALUE: usize = 1024
+pub const MAX_PER_KEY: usize = 10
+pub const MAX_RECORDS: usize = 10000
+pub const MAX_TTL: u64 = 86400
+pub const RATE_PER_HOUR: u32 = 200
+pub const REQUEST_TIMEOUT_MS: u64 = 3000
+pub const LOOKUP_TIMEOUT_MS: u64 = 10000
+
+const T_PING: u64 = 1
+const T_FIND_NODE: u64 = 2
+const T_STORE: u64 = 3
+const T_FIND_VALUE: u64 = 4
+/// 到達性の確認：「自分のアドレスへ折り返し接続して」（詳細設計書 6.1）
+const T_PROBE: u64 = 5
+const PROBE_TIMEOUT_MS: u64 = 8000
+
+pub const KIND_NODE: u8 = 0
+pub const KIND_VALUE: u8 = 1
+pub const KIND_STORE: u8 = 2
+
+@derive(Clone, Debug)
+pub struct NodeEntry {
+    pub id: Key
+    pub addr: String
+    pub last_seen: u64
+}
+
+@derive(Clone)
+struct Cand {
+    id: Key
+    addr: String
+    /// 0=未問合せ 1=問合せ中 2=応答あり 3=失敗
+    state: u8
+    token: Vec[u8]
+    known_id: bool
+}
+
+struct Lookup {
+    target: Key
+    kind: u8
+    cands: Vec[Cand]
+    values: Vec[Vec[u8]]
+    started_ms: u64
+    store_value: Vec[u8]
+    store_ttl: u64
+    tag: u64
+    done: bool
+}
+
+/// 終わった検索の結果（アプリが受け取る）
+pub struct LookupResult {
+    pub tag: u64
+    pub target: Key
+    pub kind: u8
+    pub values: Vec[Vec[u8]]
+    pub responded: usize
+}
+
+struct Inflight {
+    lookup: u64
+    addr: String
+    sent_ms: u64
+}
+
+pub struct Dht {
+    pub node_id: Key
+    pub self_addr: String
+    buckets: Vec[Vec[NodeEntry]]
+    records: HashMap[Vec[u8], Vec[(Vec[u8], u64)]]
+    record_count: usize
+    rate: HashMap[String, (u64, u32)]
+    secret: Key
+    conns: HashMap[String, u64]
+    inflight: HashMap[u64, Inflight]
+    lookups: HashMap[u64, Lookup]
+    next_lookup: u64
+    /// 外部から到達できない端末は記録を保管せず検索だけを行う（6.1）
+    pub reachable: bool
+    pub results: Vec[LookupResult]
+    /// 自分が送った確認（ストリーム → 送った時刻）
+    probes: HashMap[u64, u64]
+    /// 相手の依頼で送った折り返しの PING（PING のストリーム → (依頼のストリーム, 時刻)）
+    probe_pings: HashMap[u64, (u64, u64)]
+    pub probe_ok: u32
+    pub probe_fail: u32
+}
+
+// XOR 距離と区間の番号は p2p-core（Tsumugi と共通の Kademlia 実装）のものを使う
+fn xor(a: &Key, b: &Key) -> Key { p2p_core.dht.xor(a, b) }
+
+fn bucket_index(a: &Key, b: &Key) -> usize {
+    let c = p2p_core.dht.common_prefix(a, b)
+    if c >= 256 { 255 } else { c }
+}
+
+fn now_s() -> u64 { std.time.unix_secs() }
+
+fn ip_of(addr: &str) -> String {
+    match fumi.net.peer.split_addr(addr) { Some((ip, _)) => ip, None => String.from(addr) }
+}
+
+impl Dht {
+    pub fn new() -> Dht {
+        let mut b = Vec.new()
+        let mut i = 0
+        while i < 256 { b.push(Vec.new()); i += 1 }
+        Dht { node_id: crypto.random_key(), self_addr: String.new(), buckets: b, records: HashMap.new(), record_count: 0, rate: HashMap.new(),
+            secret: crypto.random_key(), conns: HashMap.new(), inflight: HashMap.new(), lookups: HashMap.new(), next_lookup: 1, reachable: true, results: Vec.new(), probes: HashMap.new(), probe_pings: HashMap.new(), probe_ok: 0, probe_fail: 0 }
+    }
+
+    pub fn node_count(&self) -> usize {
+        let mut n = 0usize
+        for b in self.buckets.iter() { n += b.len() }
+        n
+    }
+
+    pub fn all_nodes(&self) -> Vec[NodeEntry] {
+        let mut v = Vec.new()
+        for b in self.buckets.iter() { for e in b.iter() { v.push(e.clone()) } }
+        v
+    }
+
+    /// 経路表に加える。バケットが一杯なら、15 分以上応答のない最も古いノードと入れ替える
+    pub fn add_node(&mut self, id: &Key, addr: &str) {
+        if *id == self.node_id || addr == self.self_addr.as_str() { return }
+        let bi = bucket_index(&self.node_id, id)
+        let t = now_s()
+        let b = &mut self.buckets[bi]
+        let mut i = 0usize
+        while i < b.len() {
+            if b[i].id == *id { b[i].addr = String.from(addr); b[i].last_seen = t; return }
+            i += 1
+        }
+        if b.len() < K { b.push(NodeEntry { id: *id, addr: String.from(addr), last_seen: t }); return }
+        let mut oldest = 0usize
+        let mut j = 1usize
+        while j < b.len() { if b[j].last_seen < b[oldest].last_seen { oldest = j }; j += 1 }
+        if t - b[oldest].last_seen > 900 { b[oldest] = NodeEntry { id: *id, addr: String.from(addr), last_seen: t } }
+    }
+
+    pub fn remove_addr(&mut self, addr: &str) {
+        for b in self.buckets.iter_mut() { b.retain_addr(addr) }
+    }
+
+    /// target に近いノード
+    pub fn closest(&self, target: &Key, n: usize) -> Vec[NodeEntry] {
+        let mut all = self.all_nodes()
+        let mut keyed = Vec.new()
+        for e in all.iter() { keyed.push((xor(&e.id, target), e.clone())) }
+        keyed.sort_by(cmp_first)
+        let mut out = Vec.new()
+        for k in keyed.iter() { if out.len() < n { out.push(k.1.clone()) } }
+        all.clear()
+        out
+    }
+
+    fn token_for(&self, addr: &str) -> Vec[u8] {
+        let h = crypto.hmac_sha256(&self.secret, ip_of(addr).as_bytes())
+        Vec.from_slice(&h[0..16])
+    }
+
+    fn conn_for(&mut self, net: &mut Net, addr: &str) -> Option[u64] {
+        match self.conns.get(&String.from(addr)) { Some(c) => if net.quic.is_open(*c) { return Some(*c) }, None => {} }
+        let c = net.connect(addr, true)?
+        let _ = self.conns.insert(String.from(addr), c)
+        Some(c)
+    }
+
+    pub fn on_conn_closed(&mut self, conn: u64) {
+        let mut dead = Vec.new()
+        for e in self.conns.entries().iter() { if *e.1 == conn { dead.push((*e.0).clone()) } }
+        for d in dead.iter() { let _ = self.conns.remove(d) }
+    }
+
+    fn request(&self, ty: u64, port: u64, target: &Key, value: &[]u8, ttl: u64, token: &[]u8) -> Vec[u8] {
+        let mut m = MapB.new()
+        m.u(0, ty)
+        m.b(1, &self.node_id)
+        m.u(2, port)
+        m.b(3, target)
+        m.b(4, value)
+        m.u(5, ttl)
+        m.b(6, token)
+        m.encode()
+    }
+
+    fn my_port(&self) -> u64 {
+        match fumi.net.peer.split_addr(self.self_addr.as_str()) { Some((_, p)) => p as u64, None => 0 }
+    }
+
+    // ------------------------------------------------------------ 要求への応答
+
+    pub fn handle_request(&mut self, net: &mut Net, stream: u64, data: &[]u8, remote: &str) {
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
+        let (ty, sender) = match (c.uint(0), c.key32(1)) { (Some(t), Some(s)) => (t, s), _ => return }
+        let port = c.uint(2).unwrap_or(0)
+        let target = c.key32(3).unwrap_or([0u8; 32])
+        // 送信元アドレスは接続の相手（IP）と、相手の待ち受けポート
+        let sender_addr = if port > 0 && port < 65536 { fumi.net.peer.join_addr(ip_of(remote).as_str(), port as u16) } else { String.new() }
+        if !sender_addr.is_empty() { self.add_node(&sender, sender_addr.as_str()) }
+        if ty == T_PROBE {
+            // 折り返しの接続先は依頼元の IP に限る（第三者への反射に使われないようにする）
+            if sender_addr.is_empty() { return }
+            let ping = self.request(T_PING, self.my_port(), &[0u8; 32], b"", 0, b"")
+            let started = net.now()
+            match self.fresh_conn(net, sender_addr.as_str()) {
+                Some(conn) => match net.dht_request(conn, ping) {
+                    Some(ps) => { let _ = self.probe_pings.insert(ps, (stream, started)) }
+                    None => self.reply_probe(net, stream, false),
+                },
+                None => self.reply_probe(net, stream, false),
+            }
+            return
+        }
+        let mut r = MapB.new()
+        r.u(0, ty)
+        r.b(1, &self.node_id)
+        if ty == T_STORE {
+            let ok = self.store_record(&target, c.bytes(4).unwrap_or(Vec.new()), c.uint(5).unwrap_or(0), c.bytes(6).unwrap_or(Vec.new()).as_slice(), remote)
+            r.flag(5, ok)
+        } else if ty == T_FIND_NODE || ty == T_FIND_VALUE {
+            if ty == T_FIND_VALUE {
+                let mut vals = Vec.new()
+                let t = now_s()
+                match self.records.get(&Vec.from_slice(&target)) {
+                    Some(v) => for x in v.iter() { if x.1 > t { vals.push(Cbor.Bytes(x.0.clone())) } },
+                    None => {}
+                }
+                r.put(3, Cbor.Array(vals))
+            }
+            let mut ns = Vec.new()
+            for e in self.closest(&target, K).iter() {
+                let mut nm = MapB.new()
+                nm.b(0, &e.id)
+                nm.t(1, e.addr.as_str())
+                ns.push(nm.build())
+            }
+            r.put(2, Cbor.Array(ns))
+            // 直前の FindNode の応答で渡す token（送信元アドレスの詐称を防ぐ）
+            r.b(4, self.token_for(remote).as_slice())
+        }
+        net.dht_reply(stream, r.encode())
+    }
+
+    fn store_record(&mut self, key: &Key, value: Vec[u8], ttl: u64, token: &[]u8, remote: &str) -> bool {
+        if !self.reachable || value.len() > MAX_VALUE || value.is_empty() { return false }
+        if !crypto.ct_eq(token, self.token_for(remote).as_slice()) { return false }
+        // 同じ送信元アドレスからの登録は 1 時間に 200 件まで
+        let ip = ip_of(remote)
+        let t = now_s()
+        let (start, count) = match self.rate.get(&ip) { Some(x) => *x, None => (t, 0u32) }
+        let (start, count) = if t - start >= 3600 { (t, 0u32) } else { (start, count) }
+        if count >= RATE_PER_HOUR { return false }
+        let _ = self.rate.insert(ip, (start, count + 1))
+        let ttl = if ttl > MAX_TTL || ttl == 0 { MAX_TTL } else { ttl }
+        let k = Vec.from_slice(key)
+        let mut list = match self.records.remove(&k) { Some(l) => l, None => Vec.new() }
+        let before = list.len()
+        list.retain_value(&value)
+        let removed = before - list.len()
+        if self.record_count - removed >= MAX_RECORDS { let _ = self.records.insert(k, list); self.record_count -= removed; return false }
+        self.record_count -= removed
+        list.push((value, t + ttl))
+        self.record_count += 1
+        while list.len() > MAX_PER_KEY { let _ = list.remove(0); self.record_count -= 1 }
+        let _ = self.records.insert(k, list)
+        true
+    }
+
+    // ------------------------------------------------------------ 検索
+
+    /// 検索を始める。seeds は ID の分からない初期接続先（ブートストラップ）
+    pub fn start(&mut self, net: &mut Net, target: Key, kind: u8, tag: u64, value: Vec[u8], ttl: u64, seeds: &[]String) -> u64 {
+        let id = self.next_lookup
+        self.next_lookup += 1
+        let mut cands = Vec.new()
+        for e in self.closest(&target, K).iter() { cands.push(Cand { id: e.id, addr: e.addr.clone(), state: 0, token: Vec.new(), known_id: true }) }
+        for s in seeds.iter() {
+            if s.as_str() == self.self_addr.as_str() { continue }
+            let mut dup = false
+            for c in cands.iter() { if c.addr == *s { dup = true } }
+            if !dup { cands.push(Cand { id: [255u8; 32], addr: s.clone(), state: 0, token: Vec.new(), known_id: false }) }
+        }
+        let _ = self.lookups.insert(id, Lookup { target: target, kind: kind, cands: cands, values: Vec.new(), started_ms: net.now(), store_value: value, store_ttl: ttl, tag: tag, done: false })
+        self.advance(net, id)
+        id
+    }
+
+    fn advance(&mut self, net: &mut Net, lid: u64) {
+        let (target, kind, mut to_query, finished) = {
+            let l = match self.lookups.get_mut(&lid) { Some(l) => l, None => return }
+            sort_cands(&mut l.cands, &l.target)
+            let mut inflight = 0usize
+            for c in l.cands.iter() { if c.state == 1 { inflight += 1 } }
+            let mut picks = Vec.new()
+            let mut considered = 0usize
+            for c in l.cands.iter_mut() {
+                if considered >= K { break }
+                if c.state == 3 { continue }
+                considered += 1
+                if c.state == 0 && inflight + picks.len() < ALPHA { c.state = 1; picks.push(c.addr.clone()) }
+            }
+            let mut pending = false
+            let mut seen = 0usize
+            for c in l.cands.iter() {
+                if c.state == 3 { continue }
+                if seen >= K { break }
+                seen += 1
+                if c.state == 0 || c.state == 1 { pending = true }
+            }
+            let fin = !pending && picks.is_empty()
+            (l.target, l.kind, picks, fin)
+        }
+        let ty = if kind == KIND_VALUE { T_FIND_VALUE } else { T_FIND_NODE }
+        let port = self.my_port()
+        let req = self.request(ty, port, &target, b"", 0, b"")
+        while !to_query.is_empty() {
+            let addr = to_query.remove(0)
+            let ok = match self.conn_for(net, addr.as_str()) {
+                Some(conn) => match net.dht_request(conn, req.clone()) {
+                    Some(s) => { let _ = self.inflight.insert(s, Inflight { lookup: lid, addr: addr.clone(), sent_ms: net.now() }); true }
+                    None => false,
+                },
+                None => false,
+            }
+            if !ok { self.mark(lid, addr.as_str(), 3) }
+        }
+        if finished { self.finish(net, lid) }
+    }
+
+    fn mark(&mut self, lid: u64, addr: &str, st: u8) {
+        match self.lookups.get_mut(&lid) {
+            Some(l) => for c in l.cands.iter_mut() { if c.addr.as_str() == addr && c.state == 1 { c.state = st } },
+            None => {}
+        }
+    }
+
+    fn finish(&mut self, net: &mut Net, lid: u64) {
+        let l = match self.lookups.remove(&lid) { Some(l) => l, None => return }
+        let mut responded = 0usize
+        for c in l.cands.iter() { if c.state == 2 { responded += 1 } }
+        if l.kind == KIND_STORE {
+            // キーに最も近い 20 ノードへ登録する（6.4）
+            let mut n = 0usize
+            let port = self.my_port()
+            for c in l.cands.iter() {
+                if n >= K { break }
+                if c.state != 2 { continue }
+                let req = self.request(T_STORE, port, &l.target, l.store_value.as_slice(), l.store_ttl, c.token.as_slice())
+                match self.conn_for(net, c.addr.as_str()) { Some(conn) => { let _ = net.dht_request(conn, req) }, None => {} }
+                n += 1
+            }
+            // 到達できる端末は自分でも保管する
+            if self.reachable {
+                let tok = self.token_for(self.self_addr.clone().as_str())
+                let sa = self.self_addr.clone()
+                let _ = self.store_record(&l.target, l.store_value.clone(), l.store_ttl, tok.as_slice(), sa.as_str())
+            }
+        }
+        let mut values = l.values
+        if l.kind == KIND_VALUE {
+            match self.records.get(&Vec.from_slice(&l.target)) {
+                Some(v) => for x in v.iter() { if !values.contains(&x.0) { values.push(x.0.clone()) } },
+                None => {}
+            }
+        }
+        self.results.push(LookupResult { tag: l.tag, target: l.target, kind: l.kind, values: values, responded: responded })
+    }
+
+    fn reply_probe(&mut self, net: &mut Net, stream: u64, ok: bool) {
+        let mut r = MapB.new()
+        r.u(0, T_PROBE)
+        r.b(1, &self.node_id)
+        r.flag(5, ok)
+        net.dht_reply(stream, r.encode())
+    }
+
+    /// 既存の接続を使わず新しく接続する（折り返しの確認は新しい接続でないと意味がない）
+    fn fresh_conn(&mut self, net: &mut Net, addr: &str) -> Option[u64] { net.connect(addr, true) }
+
+    /// 既知ノード（最大 3 台）に到達性の確認を依頼する
+    pub fn probe_reachability(&mut self, net: &mut Net, addrs: &[]String) {
+        let mut n = 0usize
+        let port = self.my_port()
+        for a in addrs.iter() {
+            if n >= 3 || a.as_str() == self.self_addr.as_str() { continue }
+            let req = self.request(T_PROBE, port, &[0u8; 32], b"", 0, b"")
+            match self.conn_for(net, a.as_str()) {
+                Some(conn) => match net.dht_request(conn, req) { Some(st) => { let _ = self.probes.insert(st, net.now()); n += 1 }, None => {} },
+                None => {}
+            }
+        }
+    }
+
+    fn probe_result(&mut self, ok: bool) {
+        if ok { self.probe_ok += 1 } else { self.probe_fail += 1 }
+        // 1台でも折り返しに成功すれば到達できる。すべて失敗したら記録を保管しない
+        if self.probe_ok > 0 { self.reachable = true } else if self.probes.is_empty() && self.probe_fail > 0 { self.reachable = false }
+    }
+
+    pub fn handle_response(&mut self, net: &mut Net, stream: u64, data: &[]u8) {
+        match self.probe_pings.remove(&stream) {
+            Some((req, _)) => { self.reply_probe(net, req, true); return }
+            None => {}
+        }
+        if self.probes.remove(&stream).is_some() {
+            let ok = match Cbor.decode(data) { Ok(c) => c.boolean(5).unwrap_or(false), Err(_) => false }
+            self.probe_result(ok)
+            return
+        }
+        let inf = match self.inflight.remove(&stream) { Some(i) => i, None => return }
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => { self.mark(inf.lookup, inf.addr.as_str(), 3); self.advance(net, inf.lookup); return } }
+        let sender = match c.key32(1) { Some(s) => s, None => return }
+        self.add_node(&sender, inf.addr.as_str())
+        let token = c.bytes(4).unwrap_or(Vec.new())
+        let mut newc = Vec.new()
+        match c.array(2) {
+            Some(ns) => for n in ns.iter() {
+                match (n.key32(0), n.text(1)) {
+                    (Some(id), Some(a)) => if a.len() <= 64 && id != self.node_id && a != self.self_addr { newc.push(Cand { id: id, addr: a, state: 0, token: Vec.new(), known_id: true }) },
+                    _ => {}
+                }
+                if newc.len() >= K { break }
+            },
+            None => {}
+        }
+        let mut vals = Vec.new()
+        match c.array(3) { Some(vs) => for v in vs.iter() { match v.as_bytes() { Some(b) => if b.len() <= MAX_VALUE { vals.push(b.clone()) }, None => {} } }, None => {} }
+        match self.lookups.get_mut(&inf.lookup) {
+            Some(l) => {
+                for cd in l.cands.iter_mut() {
+                    if cd.addr == inf.addr { cd.state = 2; cd.id = sender; cd.known_id = true; cd.token = token.clone() }
+                }
+                for n in newc.iter() {
+                    let mut dup = false
+                    for cd in l.cands.iter() { if cd.addr == n.addr || (cd.known_id && cd.id == n.id) { dup = true } }
+                    if !dup { l.cands.push(n.clone()) }
+                }
+                for v in vals.iter() { if !l.values.contains(v) && l.values.len() < 100 { l.values.push(v.clone()) } }
+            }
+            None => return,
+        }
+        self.advance(net, inf.lookup)
+    }
+
+    /// 定期処理：応答のない要求・時間切れの検索
+    pub fn tick(&mut self, net: &mut Net) {
+        let t = net.now()
+        let mut late_pings = Vec.new()
+        for e in self.probe_pings.entries().iter() { if t - (e.1).1 > REQUEST_TIMEOUT_MS { late_pings.push(*e.0) } }
+        for p in late_pings.iter() { match self.probe_pings.remove(p) { Some((req, _)) => self.reply_probe(net, req, false), None => {} } }
+        let mut late_probes = Vec.new()
+        for e in self.probes.entries().iter() { if t - *e.1 > PROBE_TIMEOUT_MS { late_probes.push(*e.0) } }
+        for p in late_probes.iter() { let _ = self.probes.remove(p); self.probe_result(false) }
+        let mut timed = Vec.new()
+        for e in self.inflight.entries().iter() { if t - e.1.sent_ms > REQUEST_TIMEOUT_MS { timed.push(*e.0) } }
+        for s in timed.iter() {
+            match self.inflight.remove(s) {
+                Some(i) => { self.mark(i.lookup, i.addr.as_str(), 3); self.advance(net, i.lookup) }
+                None => {}
+            }
+        }
+        let mut late = Vec.new()
+        for e in self.lookups.entries().iter() { if t - e.1.started_ms > LOOKUP_TIMEOUT_MS { late.push(*e.0) } }
+        for l in late.iter() { self.finish(net, *l) }
+        // 期限切れの記録
+        let now = now_s()
+        let keys = self.records.keys()
+        let mut ks = Vec.new()
+        for k in keys.iter() { ks.push((*k).clone()) }
+        for k in ks.iter() {
+            match self.records.get_mut(k) {
+                Some(v) => {
+                    let before = v.len()
+                    let mut i = 0usize
+                    while i < v.len() { if v[i].1 <= now { let _ = v.remove(i) } else { i += 1 } }
+                    self.record_count -= before - v.len()
+                    if v.is_empty() { let _ = self.records.remove(k) }
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub fn active_lookups(&self) -> usize { self.lookups.len() }
+
+    /// 自分が保管する記録を、キーに近いノードへ複製する（ノードの入れ替わりに備える、6.3。1時間ごと）
+    pub fn replicate(&mut self, net: &mut Net) -> usize {
+        let t = now_s()
+        let mut items = Vec.new()
+        for e in self.records.entries().iter() {
+            for v in e.1.iter() { if v.1 > t { items.push(((*e.0).clone(), v.0.clone(), v.1 - t)) } }
+        }
+        let mut n = 0usize
+        for it in items.iter() {
+            if n >= 500 { break }
+            match fumi.base.crypto.key_from(it.0.as_slice()) {
+                Some(k) => { let _ = self.start(net, k, KIND_STORE, 0, it.1.clone(), it.2, &[]); n += 1 }
+                None => {}
+            }
+        }
+        n
+    }
+}
+
+fn cmp_first(a: &(Key, NodeEntry), b: &(Key, NodeEntry)) -> std.cmp.Ordering { a.0.cmp(&b.0) }
+
+fn sort_cands(c: &mut Vec[Cand], target: &Key) {
+    // 距離で並べる。ID の分からない初期接続先は最後
+    let mut keyed = Vec.new()
+    while !c.is_empty() {
+        let x = c.remove(0)
+        let d = if x.known_id { xor(&x.id, target) } else { [255u8; 32] }
+        keyed.push((d, x))
+    }
+    keyed.sort_by(cmp_cand)
+    for k in keyed { c.push(k.1) }
+}
+
+fn cmp_cand(a: &(Key, Cand), b: &(Key, Cand)) -> std.cmp.Ordering { a.0.cmp(&b.0) }
+
+trait RetainAddr { fn retain_addr(&mut self, addr: &str) }
+impl RetainAddr for Vec[NodeEntry] {
+    fn retain_addr(&mut self, addr: &str) {
+        let mut i = 0usize
+        while i < self.len() { if self[i].addr.as_str() == addr { let _ = self.remove(i) } else { i += 1 } }
+    }
+}
+
+trait RetainValue { fn retain_value(&mut self, v: &Vec[u8]) }
+impl RetainValue for Vec[(Vec[u8], u64)] {
+    fn retain_value(&mut self, v: &Vec[u8]) {
+        let mut i = 0usize
+        while i < self.len() { if self[i].0 == *v { let _ = self.remove(i) } else { i += 1 } }
+    }
+}
+
+@test
+fn buckets_and_distance() {
+    let mut d = Dht.new()
+    d.self_addr = String.from("1.1.1.1:1")
+    let mut i = 0
+    while i < 100 { d.add_node(&crypto.random_key(), format("10.0.0.{}:4000", i).as_str()); i += 1 }
+    let t = crypto.random_key()
+    let c = d.closest(&t, 20)
+    assert(c.len() == 20)
+    let mut j = 1usize
+    while j < c.len() { assert(xor(&c[j - 1].id, &t).cmp(&xor(&c[j].id, &t)).is_le()); j += 1 }
+    let tok = d.token_for("2.2.2.2:5")
+    assert(d.store_record(&t, Vec.from_slice(b"v"), 60, tok.as_slice(), "2.2.2.2:9"))
+    assert(!d.store_record(&t, Vec.from_slice(b"v"), 60, b"bad", "2.2.2.2:9"))
+}

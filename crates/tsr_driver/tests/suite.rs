@@ -106,7 +106,10 @@ fn differential() {
     let mut failures = vec![];
     for f in files("run") {
         let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
-        for mode in ["--backend=fast", "--backend=llvm", "--interp"] {
+        // `// backends: native` の試験は、インタプリタが扱わない C の関数を呼ぶので機械語の2つだけで照合する
+        let native_only = std::fs::read_to_string(&f).map(|s| s.lines().take(3).any(|l| l.trim() == "// backends: native")).unwrap_or(false);
+        let modes: &[&str] = if native_only { &["--backend=fast", "--backend=llvm"] } else { &["--backend=fast", "--backend=llvm", "--interp"] };
+        for mode in modes.iter().copied() {
             let out = tsr().current_dir(f.parent().unwrap()).arg("run").arg(mode).arg(f.file_name().unwrap()).output().unwrap();
             let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
             if got != want {
@@ -115,4 +118,34 @@ fn differential() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// std = "core"（フリースタンディング）：ヒープを使うとコンパイル時に拒否され（LR-07）、
+/// 使わなければ @panic_handler を入口とともにベアメタル向けにリンクできる（LR-01、LR-03）
+#[test]
+fn core_layer() {
+    let dir = std::env::temp_dir().join(format!("tsr-core-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Tsurugi.toml"),
+        "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2031\"\nstd = \"core\"\n\n[target]\nkind = \"freestanding\"\nentry = \"_start\"\n",
+    )
+    .unwrap();
+    let ok_src = "static mut N: u64 = 0\n@panic_handler\nfn ph(m: &str, l: &str) -> ! { loop {} }\n@export\nextern \"C\" fn _start() -> ! {\n    let a = [1u64, 2, 3]\n    // SAFETY: 単一スレッド\n    unsafe { N = a[1] }\n    loop { unsafe { asm(\"hlt\", \"\") } }\n}\n";
+    std::fs::write(dir.join("src/main.tsr"), ok_src).unwrap();
+    let o = tsr().arg("build").current_dir(&dir).output().unwrap();
+    assert!(o.status.success(), "core build failed:\n{}", output_text(&o));
+    let elf = std::fs::read(dir.join("target/debug/bare")).unwrap();
+    assert_eq!(&elf[0..4], b"\x7fELF");
+    // ヒープ（Vec）を使うと E5010
+    let bad = ok_src.replace("let a = [1u64, 2, 3]", "let mut a = Vec[u64].new()\n    a.push(1)\n    a.push(2)");
+    std::fs::write(dir.join("src/main.tsr"), bad).unwrap();
+    let o = tsr().arg("build").current_dir(&dir).output().unwrap();
+    assert!(!o.status.success() && output_text(&o).contains("E5010"), "expected E5010:\n{}", output_text(&o));
+    // @panic_handler がなければ E5011
+    std::fs::write(dir.join("src/main.tsr"), "@export\nextern \"C\" fn _start() -> ! { loop {} }\n").unwrap();
+    let o = tsr().arg("build").current_dir(&dir).output().unwrap();
+    assert!(!o.status.success() && output_text(&o).contains("E5011"), "expected E5011:\n{}", output_text(&o));
+    let _ = std::fs::remove_dir_all(&dir);
 }

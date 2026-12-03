@@ -1,0 +1,9 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "p2p-core"
+version = "1.0.0"
+source = "path+/home/user/tsurugi/packages/tsumugi-sdk/../p2p-core"
+sha256 = "ec24f01092b3d135653df8e650b35d6f07c978686c8c0638b1cc7b1588af07ea"
+dependencies = []

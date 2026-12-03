@@ -3,7 +3,7 @@
 
   ```tsurugi で始まり `fn main` を含むブロック        … 完全なプログラム。`tsr run` で実行し、成功することを確かめる
   ```tsurugi の1行目が `// error: E3002` のブロック   … `tsr check` がそのコードのエラーを報告することを確かめる
-  それ以外のブロック                                  … 断片として扱い、検査しない
+  それ以外のブロック（省略記号 `…` を含むものを含む）… 断片として扱い、検査しない
 
 使い方: python3 scripts/check_spec_examples.py [tsr のパス]
 """
@@ -33,7 +33,7 @@ def main():
             where = f"{os.path.relpath(path, ROOT)}:{line}"
             first = code.split("\n", 1)[0]
             m = re.match(r"//\s*error:\s*([EW]\d{4})", first)
-            if not m and "fn main" not in code:
+            if not m and ("fn main" not in code or "…" in code):
                 skipped += 1
                 continue
             src = os.path.join(tmp, "example.tsr")

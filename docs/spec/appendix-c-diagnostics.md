@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：123 コード、134 種類のメッセージ。
+収録数：130 コード、141 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -165,6 +165,12 @@
 |---|---|---|---|
 | E5001 | unsafe 関数 `{ $name }` の呼出しには `unsafe` ブロックが必要です | call to unsafe function `{ $name }` requires an `unsafe` block | ✓ |
 | E5002 | 生ポインタの参照外しには `unsafe` ブロックが必要です | dereference of a raw pointer requires an `unsafe` block |  |
+| E5003 | `static mut` の `{ $name }` へのアクセスには `unsafe` ブロックが必要です（他の経路と同時に書き換えられうるため） | access to `static mut` `{ $name }` requires an `unsafe` block (it may be modified through other paths) | ✓ |
+| E5004 | static `{ $name }` はコンパイル時評価（const・comptime・static の初期値）の中では使えません | static `{ $name }` cannot be used during compile-time evaluation (const, comptime or a static initializer) | ✓ |
+| E5005 | インラインアセンブリ `asm(...)` には `unsafe` ブロックが必要です | inline assembly `asm(...)` requires an `unsafe` block | ✓ |
+| E5006 | `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません） | `asm` operands must be integers, bool or raw pointers (found `{ $ty }`) | ✓ |
+| E5010 | `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07） | `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07) | ✓ |
+| E5011 | `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です | a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`) | ✓ |
 
 ## コンパイラ内部エラー（E9xxx）
 
@@ -180,4 +186,5 @@
 | W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
 | W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
 | W0010 | unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません | unsafe function `{ $name }` has no `# Safety` section in its documentation comment |  |
+| W0020 | 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください | operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval` |  |
 

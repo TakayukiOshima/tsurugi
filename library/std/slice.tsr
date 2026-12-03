@@ -4,6 +4,7 @@ impl[T] []T {
     pub fn len(&self) -> usize { std.intrinsics.slice_len(self) }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
     pub fn as_ptr(&self) -> *const T { std.intrinsics.slice_ptr(self) }
+    pub fn as_mut_ptr(&mut self) -> *mut T { std.intrinsics.slice_ptr_mut(self) }
     pub fn get(&self, i: usize) -> Option[&T] {
         if i < self.len() { Some(&self[i]) } else { None }
     }
@@ -55,31 +56,9 @@ impl[T] []T {
 }
 
 impl[T] []T {
-    /// 比較関数による並べ替え（安定）。v0.1 の簡易実装（挿入ソート）
-    pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F) {
-        let n = self.len()
-        let mut i = 1usize
-        while i < n {
-            let mut j = i
-            while j > 0 && cmp(&self[j - 1], &self[j]) == std.cmp.Ordering.Greater {
-                self.swap(j - 1, j)
-                j -= 1
-            }
-            i += 1
-        }
-    }
     /// キーによる並べ替え（安定）
     pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
-        let n = self.len()
-        let mut i = 1usize
-        while i < n {
-            let mut j = i
-            while j > 0 && key(&self[j - 1]) > key(&self[j]) {
-                self.swap(j - 1, j)
-                j -= 1
-            }
-            i += 1
-        }
+        self.sort_by(|a, b| key(a).cmp(&key(b)))
     }
 }
 
@@ -94,19 +73,107 @@ impl[T: std.cmp.Eq] []T {
     }
 }
 
-impl[T: std.cmp.Ord] []T {
-    /// 挿入ソート（安定）。v0.1 の簡易実装
-    pub fn sort(&mut self) {
+impl[T] []T {
+    /// 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
+    pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F) {
         let n = self.len()
-        let mut i = 1usize
-        while i < n {
-            let mut j = i
-            while j > 0 && self[j - 1] > self[j] {
-                self.swap(j - 1, j)
-                j -= 1
+        if n < 2 { return }
+        // 長さ 16 の区間ごとに挿入ソート
+        let run = 16usize
+        let mut s = 0usize
+        while s < n {
+            let e = if s + run < n { s + run } else { n }
+            let mut i = s + 1
+            while i < e {
+                let mut j = i
+                while j > s && cmp(&self[j - 1], &self[j]).is_gt() {
+                    self.swap(j - 1, j)
+                    j -= 1
+                }
+                i += 1
             }
+            s = e
+        }
+        if n <= run { return }
+        // 作業領域を使って区間を併合する
+        let size = std.intrinsics.size_of[T]()
+        if size == 0 { return }
+        unsafe {
+            // SAFETY: tmp は n 要素分の未初期化領域。要素はビット単位で移動するだけで複製・drop しない。
+            // 各段の終わりに src と dst を入れ替え、最後に結果が self にない場合は self へ戻す
+            let tmp = std.sys.malloc(n * size) as *mut T
+            if tmp.is_null() { std.sys.tsr_alloc_failed(n * size) }
+            let base = std.intrinsics.slice_ptr_mut(self)
+            let mut src = base
+            let mut dst = tmp
+            let mut width = run
+            while width < n {
+                let mut lo = 0usize
+                while lo < n {
+                    let mid = if lo + width < n { lo + width } else { n }
+                    let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+                    let mut a = lo
+                    let mut b = mid
+                    let mut k = lo
+                    while a < mid && b < hi {
+                        let pa = src.add(a) as *const T
+                        let pb = src.add(b) as *const T
+                        if cmp(&*pb, &*pa).is_lt() {
+                            std.intrinsics.copy_nonoverlapping(pb, dst.add(k), 1)
+                            b += 1
+                        } else {
+                            std.intrinsics.copy_nonoverlapping(pa, dst.add(k), 1)
+                            a += 1
+                        }
+                        k += 1
+                    }
+                    if a < mid { std.intrinsics.copy_nonoverlapping(src.add(a) as *const T, dst.add(k), mid - a); k += mid - a }
+                    if b < hi { std.intrinsics.copy_nonoverlapping(src.add(b) as *const T, dst.add(k), hi - b) }
+                    lo = hi
+                }
+                let t = src
+                src = dst
+                dst = t
+                width = width * 2
+            }
+            if src != base {
+                std.intrinsics.copy_nonoverlapping(src as *const T, base, n)
+            }
+            std.sys.free(tmp as *mut u8)
+        }
+    }
+}
+
+impl[T: std.clone.Clone] []T {
+    pub fn to_vec(&self) -> Vec[T] { Vec.from_slice(self) }
+}
+
+impl[T: std.cmp.Eq] []T {
+    pub fn starts_with(&self, p: &[]T) -> bool {
+        p.len() <= self.len() && &self[0..p.len()] == p
+    }
+}
+
+fn ord_cmp[T: std.cmp.Ord](a: &T, b: &T) -> std.cmp.Ordering { a.cmp(b) }
+
+impl[T: std.cmp.Ord] std.cmp.Ord for []T {
+    /// 辞書式順序
+    fn cmp(&self, other: &[]T) -> std.cmp.Ordering {
+        let n = if self.len() < other.len() { self.len() } else { other.len() }
+        let mut i = 0usize
+        while i < n {
+            let c = self[i].cmp(&other[i])
+            if !c.is_eq() { return c }
             i += 1
         }
+        self.len().cmp(&other.len())
+    }
+}
+
+impl[T: std.cmp.Ord] []T {
+    /// 安定な並べ替え
+    pub fn sort(&mut self) {
+        self.sort_by(ord_cmp[T])
     }
     pub fn binary_search(&self, x: &T) -> Result[usize, usize] {
         let mut lo = 0usize
@@ -213,4 +280,10 @@ impl['a, T] std.iter.IntoIterator for &'a []T {
     type Item = &'a T
     type IntoIter = Iter['a, T]
     fn into_iter(self) -> Iter['a, T] { self.iter() }
+}
+
+impl[T, comptime N: usize] [N]T {
+    pub fn as_slice(&self) -> &[]T { self }
+    pub fn as_mut_slice(&mut self) -> &mut []T { self }
+    pub fn len(&self) -> usize { N }
 }

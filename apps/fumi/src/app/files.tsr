@@ -1,0 +1,582 @@
+//! ファイル転送（要件 5.3、基本設計書 10章、詳細設計書 10章）。
+//! ファイルは 1MiB の断片に分け、断片ハッシュの木（マークル木）の根を FileOffer に入れる。
+//! 断片ごとにファイル鍵と断片番号から導出した鍵で暗号化し、受信側は木で検証してから書き込む。
+//! メッセージとは別の QUIC ストリームで送り、受信済みの断片はビットマップで記録して再開できる。
+
+use fumi.base.crypto
+use fumi.base.crypto.Key
+use fumi.base.db
+use p2p_core.cbor.{Cbor, MapB}
+use fumi.proto.msg
+use fumi.proto.msg.Payload
+use fumi.app.node.{Node, now}
+use fumi.app.contacts.Contact
+use fumi.app.messaging
+
+pub const CHUNK: usize = 1048576
+pub const MAX_SIZE: u64 = 2147483648
+/// これ以上の大きさは受信者の承認を待つ（F-F-03）
+pub const ASK_SIZE: u64 = 52428800
+/// 1つの転送で同時に送る断片の数（msquic に預ける量を抑える）
+const INFLIGHT: usize = 4
+
+pub const F_OFFERED: i64 = 0
+pub const F_REQUESTED: i64 = 1
+pub const F_DONE: i64 = 2
+pub const F_FAILED: i64 = 3
+
+/// 開く前に警告する実行形式（F-F-04、詳細設計書 10.4）
+const EXEC_EXT: &str = "exe,msi,bat,cmd,com,scr,ps1,psm1,vbs,vbe,js,jse,wsf,wsh,hta,cpl,lnk,reg,dll,jar,sh,app,msix,appx"
+
+fn leaf(chunk: &[]u8) -> Key { crypto.blake2b_32(chunk, b"fumi-file-leaf-v1") }
+fn node(l: &Key, r: &Key) -> Key {
+    let mut b = Vec.from_slice(l)
+    b.extend_from_slice(r)
+    crypto.blake2b_32(b.as_slice(), b"fumi-file-node-v1")
+}
+
+/// 葉から各段を作る。奇数個の段では最後の節をそのまま上の段へ上げる
+pub fn merkle_levels(leaves: &[]Key) -> Vec[Vec[Key]] {
+    let mut levels = Vec.new()
+    let mut cur = Vec.from_slice(leaves)
+    if cur.is_empty() { cur.push(leaf(b"")) }
+    levels.push(cur.clone())
+    while cur.len() > 1 {
+        let mut next = Vec.new()
+        let mut i = 0usize
+        while i < cur.len() {
+            if i + 1 < cur.len() { next.push(node(&cur[i], &cur[i + 1])) } else { next.push(cur[i]) }
+            i += 2
+        }
+        levels.push(next.clone())
+        cur = next
+    }
+    levels
+}
+
+pub fn merkle_root(levels: &[]Vec[Key]) -> Key { levels[levels.len() - 1][0] }
+
+/// 断片 i の検証用の兄弟ハッシュ列（上の段へ上げただけの段は飛ばす）
+pub fn proof(levels: &[]Vec[Key], index: usize) -> Vec[Key] {
+    let mut out = Vec.new()
+    let mut i = index
+    let mut l = 0usize
+    while l + 1 < levels.len() {
+        let lv = &levels[l]
+        let sib = i ^ 1
+        if sib < lv.len() { out.push(lv[sib]) }
+        i = i / 2
+        l += 1
+    }
+    out
+}
+
+/// 断片のハッシュから兄弟ハッシュ列で根まで計算して照合する
+pub fn verify(leaf_hash: &Key, index: usize, count: usize, proof: &[]Key, root: &Key) -> bool {
+    let mut h = *leaf_hash
+    let mut i = index
+    let mut n = count
+    let mut k = 0usize
+    while n > 1 {
+        let sib = i ^ 1
+        if sib < n {
+            if k >= proof.len() { return false }
+            h = if i % 2 == 0 { node(&h, &proof[k]) } else { node(&proof[k], &h) }
+            k += 1
+        }
+        i = i / 2
+        n = (n + 1) / 2
+    }
+    k == proof.len() && h == *root
+}
+
+fn chunk_key(file_key: &Key, index: u64) -> Key {
+    let mut info = Vec.from_slice(b"fumi-file-v1")
+    let mut b = 7i32
+    while b >= 0 { info.push((index >> ((b as u64) * 8)) as u8); b -= 1 }
+    crypto.to_key(crypto.hkdf(b"", file_key, info.as_slice(), 32).as_slice())
+}
+
+/// ファイル名の無害化（詳細設計書 10.4）
+pub fn sanitize_name(name: &str) -> String {
+    let mut s = String.new()
+    for c in name.chars() {
+        let v = c as u32
+        // 右から左への書字方向など、表示を偽装できる制御文字（U+200E/F、U+202A〜E、U+2066〜9）は除去
+        if v == 8206u32 || v == 8207u32 || (v >= 8234u32 && v <= 8238u32) || (v >= 8294u32 && v <= 8297u32) { continue }
+        if v < 32u32 || v == 127u32 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { s.push('_') } else { s.push(c) }
+    }
+    // フォルダの外を指す .. と、先頭・末尾の空白とピリオドを除く（文字単位で扱う）
+    let mut cs = Vec.new()
+    for ch in s.chars() { cs.push(ch) }
+    let mut t = Vec.new()
+    let mut i = 0usize
+    while i < cs.len() {
+        if i + 1 < cs.len() && cs[i] == '.' && cs[i + 1] == '.' { i += 2; continue }
+        t.push(cs[i])
+        i += 1
+    }
+    let mut lo = 0usize
+    let mut hi = t.len()
+    while lo < hi && (t[lo] == ' ' || t[lo] == '.') { lo += 1 }
+    while hi > lo && (t[hi - 1] == ' ' || t[hi - 1] == '.') { hi -= 1 }
+    let mut r = String.new()
+    let mut j = lo
+    while j < hi { r.push(t[j]); j += 1 }
+    if r.is_empty() { r = String.from("file") }
+    // Windows の予約名
+    let stem = match r.as_str().find(".") { Some(p) => r.as_str().slice(0, p).to_uppercase(), None => r.as_str().to_uppercase() }
+    let st = stem.as_str()
+    let reserved = st == "CON" || st == "PRN" || st == "AUX" || st == "NUL" ||
+        (st.len() == 4 && (st.starts_with("COM") || st.starts_with("LPT")) && st.as_bytes()[3] >= 49u8 && st.as_bytes()[3] <= 57u8)
+    if reserved { r = format("_{}", r) }
+    if r.len() > 255 { r = String.from(r.as_str().slice(0, floor_boundary(r.as_str(), 255))) }
+    r
+}
+
+fn floor_boundary(s: &str, max: usize) -> usize {
+    let b = s.as_bytes()
+    let mut i = max
+    while i > 0 && (b[i] & 192u8) == 128u8 { i -= 1 }
+    i
+}
+
+/// 最後の拡張子で実行形式かを判定する（二重拡張子 photo.jpg.exe も最後の拡張子で判定）
+pub fn is_executable(name: &str) -> bool {
+    let n = name.to_lowercase()
+    let ext = match last_dot(n.as_str()) { Some(p) => String.from(n.as_str().slice(p + 1, n.len())), None => return false }
+    for e in EXEC_EXT.split(",") { if ext.as_str() == e { return true } }
+    false
+}
+
+fn last_dot(s: &str) -> Option[usize] {
+    let b = s.as_bytes()
+    let mut i = b.len()
+    while i > 0 { i -= 1; if b[i] == 46u8 { return Some(i) } }
+    None
+}
+
+fn mime_of(name: &str) -> &'static str {
+    let n = name.to_lowercase()
+    let x = n.as_str()
+    if x.ends_with(".png") { "image/png" } else if x.ends_with(".jpg") || x.ends_with(".jpeg") { "image/jpeg" } else if x.ends_with(".gif") { "image/gif" }
+    else if x.ends_with(".txt") { "text/plain" } else if x.ends_with(".pdf") { "application/pdf" } else if x.ends_with(".zip") { "application/zip" }
+    else { "application/octet-stream" }
+}
+
+fn basename(p: &str) -> String {
+    let b = p.as_bytes()
+    let mut i = b.len()
+    while i > 0 { if b[i - 1] == 47u8 || b[i - 1] == 92u8 { break }; i -= 1 }
+    String.from(p.slice(i, p.len()))
+}
+
+fn bit(bm: &[]u8, i: usize) -> bool { i / 8 < bm.len() && (bm[i / 8] & (1u8 << (i % 8) as u8)) != 0u8 }
+fn chunk_count(size: u64) -> usize { if size == 0 { 1 } else { ((size + CHUNK as u64 - 1) / CHUNK as u64) as usize } }
+
+fn fmt_size(n: u64) -> String {
+    if n >= 1048576 { format("{}.{}MB", n / 1048576, (n % 1048576) * 10 / 1048576) } else if n >= 1024 { format("{}KB", n / 1024) } else { format("{}B", n) }
+}
+
+/// 送信中の転送
+pub struct Upload {
+    pub file_id: Vec[u8]
+    pub conn: u64
+    pub missing: Vec[usize]
+    pub inflight: usize
+    pub done: bool
+}
+
+/// 受信中の転送
+pub struct Download {
+    pub file_id: Vec[u8]
+    pub buf: Vec[u8]
+    /// 受信済みの断片（DB へは 10 断片ごとに保存する）
+    pub bitmap: Vec[u8]
+}
+
+struct FileRow {
+    id: Vec[u8]
+    peer: Key
+    name: String
+    size: u64
+    root: Key
+    key: Key
+    leaves: Vec[Key]
+    bitmap: Vec[u8]
+    path: String
+    direction: i64
+    state: i64
+}
+
+impl Node {
+    fn file_row(&self, id: &[]u8) -> Option[FileRow] {
+        let r = self.store.db.one("SELECT file_id, peer, name, size, merkle_root, file_key, leaves, bitmap, COALESCE(local_path, ''), direction, state FROM files WHERE file_id = ?", &[db.blob(id)]).ok()??
+        let mut leaves = Vec.new()
+        match r[6].opt_blob() {
+            Some(b) => { let mut i = 0usize; while i + 32 <= b.len() { leaves.push(crypto.to_key(&b.as_slice()[i..i + 32])); i += 32 } }
+            None => {}
+        }
+        Some(FileRow { id: r[0].blob(), peer: crypto.key_from(r[1].blob().as_slice())?, name: r[2].text(), size: r[3].int() as u64, root: crypto.key_from(r[4].blob().as_slice())?,
+            key: crypto.key_from(r[5].blob().as_slice())?, leaves: leaves, bitmap: r[7].blob(), path: r[8].text(), direction: r[9].int(), state: r[10].int() })
+    }
+
+    pub fn downloads_dir(&self) -> String {
+        match std.env.var("FUMI_DOWNLOADS") {
+            Some(d) => d,
+            None => match std.env.var("USERPROFILE") {
+                Some(u) => format("{}/Downloads/Fumi", u),
+                None => match std.env.var("HOME") { Some(h) => format("{}/Downloads/Fumi", h), None => format("{}/downloads", self.home) },
+            },
+        }
+    }
+
+    /// ファイルを送る（F-F-01）。全体を一度読んで断片ハッシュの木を作り、申し出を送る
+    pub fn offer_file(&mut self, c: &Contact, path: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, None) }
+
+    /// 更新パッケージを連絡先へ送る（基本設計書 13.2 の手順 2。直接接続のときだけ）。メッセージとしては残さない
+    pub fn offer_update_file(&mut self, c: &Contact, path: &str, version: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, Some(String.from(version))) }
+
+    fn offer_file_as(&mut self, c: &Contact, path: &str, update: Option[String]) -> Result[Vec[u8], String] {
+        let f = std.fs.File.open(path).map_err(io_err)?
+        let size = f.len().map_err(io_err)?
+        if size > MAX_SIZE { return Err(String.from("1件 2GB までです (max 2GB)")) }
+        let n = chunk_count(size)
+        let mut leaves = Vec.new()
+        let mut i = 0usize
+        while i < n {
+            let chunk = f.read_at((i * CHUNK) as u64, CHUNK).map_err(io_err)?
+            leaves.push(leaf(chunk.as_slice()))
+            i += 1
+        }
+        let levels = merkle_levels(leaves.as_slice())
+        let root = merkle_root(levels.as_slice())
+        let key = crypto.random_key()
+        let name = basename(path)
+        let mime = mime_of(name.as_str())
+        let mut m = MapB.new()
+        m.u(1, 0)
+        let conv = self.ensure_conv(&c.id_key)
+        // 更新パッケージは会話の通番を使わない（受信側で欠落と見なされないように）
+        let seq = if update.is_some() { 0 } else { self.next_seq(conv.as_slice()) }
+        let mut fo = MapB.new()
+        let p0 = Payload.new(seq, msg.T_FILE_OFFER, Cbor.Null)
+        let fid = p0.id.clone()
+        fo.b(0, fid.as_slice())
+        fo.t(1, name.as_str())
+        fo.u(2, size)
+        fo.t(3, mime)
+        fo.b(4, &root)
+        fo.b(5, &key)
+        // 縮小画像は送信側が作る（基本設計書 10.4：64KB 以内の JPEG）
+        let thumb = if update.is_none() && mime.starts_with("image/") && size <= 52428800 {
+            match f.read_at(0, size as usize) { Ok(all) => fumi.base.image.thumbnail(all.as_slice()), Err(_) => None }
+        } else { None }
+        match &thumb { Some(t) => fo.b(6, t.as_slice()), None => fo.put(6, Cbor.Null) }
+        match &update { Some(v) => fo.t(7, v.as_str()), None => {} }
+        let p = Payload { id: fid.clone(), seq: seq, sent_at: p0.sent_at, ty: msg.T_FILE_OFFER, data: fo.build() }
+        let mut lb = Vec.new()
+        for l in leaves.iter() { lb.extend_from_slice(l) }
+        let bm = Vec.repeat_value(0u8, (n + 7) / 8)
+        let _ = self.store.db.run_sql("INSERT INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, leaves, bitmap, local_path, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.text(name.as_str()), db.int(size as i64), db.text(mime), db.blob(&root), db.blob(&key),
+              db.blob(lb.as_slice()), db.blob(bm.as_slice()), db.text(path), db.int(F_OFFERED), db.int(now() as i64)])
+        if update.is_none() {
+            let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_FILE_OFFER as i64),
+                  db.text(format("[file] {} ({})", name, fmt_size(size)).as_str()), db.int(messaging.ST_SENDING), db.int(p.sent_at as i64)])
+        }
+        let _ = m
+        self.send_built(c, &p, false)?
+        Ok(fid)
+    }
+
+    /// 申し出を受け取った（受信側）
+    pub fn on_file_offer(&mut self, c: &Contact, p: &Payload) {
+        self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
+        let d = &p.data
+        let (fid, name, size, mime, root, key) = match (d.fixed(0, 16), d.text(1), d.uint(2), d.text(3), d.key32(4), d.key32(5)) {
+            (Some(a), Some(b), Some(cc), Some(dd), Some(e), Some(f)) => (a, b, cc, dd, e, f),
+            _ => return,
+        }
+        if size > MAX_SIZE || name.chars().count() > 255 || fid != p.id || mime.len() > 100 { return }
+        // 縮小画像は受信側で解析せず、大きさだけ確かめて保存する（画面がそのまま表示する）
+        let thumb = match d.get(6) { Some(Cbor.Bytes(b)) => if b.len() <= fumi.base.image.MAX_THUMB { Some(b.clone()) } else { None }, _ => None }
+        let safe = sanitize_name(name.as_str())
+        let update = d.text(7)
+        match &update {
+            Some(v) => if !self.on_update_file_offer(c, fid.as_slice(), v.as_str(), safe.as_str(), size) { return },
+            None => {}
+        }
+        let conv = self.ensure_conv(&c.id_key)
+        let n = chunk_count(size)
+        let bm = Vec.repeat_value(0u8, (n + 7) / 8)
+        let ins = self.store.db.run_sql("INSERT OR IGNORE INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, bitmap, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.text(safe.as_str()), db.int(size as i64), db.text(mime.as_str()), db.blob(&root), db.blob(&key),
+              db.blob(bm.as_slice()), db.int(F_OFFERED), db.int(now() as i64)])
+        let ins = match ins { Ok(n) => n, Err(e) => { self.debug(format("file offer insert failed: {}", e)); 0 } }
+        if ins == 0 { return }
+        match &thumb { Some(t) => { let _ = self.store.db.run_sql("UPDATE files SET thumb = ? WHERE file_id = ?", &[db.blob(t.as_slice()), db.blob(fid.as_slice())]) }, None => {} }
+        // 更新パッケージは会話に出さず、すぐに受け取る（検証は受信後にリリース情報の BLAKE2b で行う）
+        if update.is_some() { self.accept_file(fid.as_slice()); return }
+        let _ = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_FILE_OFFER as i64),
+              db.text(format("[file] {} ({})", safe, fmt_size(size)).as_str()), db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)])
+        let th = match &thumb { Some(t) => format(" thumbnail={}B", t.len()), None => String.new() }
+        self.say(format("[file] {}: {} ({}) #{}{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4]), th))
+        self.emit_message("message.received", fid.as_slice())
+        if is_executable(safe.as_str()) { self.say(format("[warn] {} は実行形式です。開く前に送り主を確認してください (executable file)", safe)) }
+        // 50MB 以上は承認を待つ（F-F-03）
+        if size >= ASK_SIZE {
+            self.say(format("[file] 大きなファイルです。受け取るには /getfile {} (large file; accept with /getfile)", fumi.base.enc.hex(&fid.as_slice()[0..4])))
+            return
+        }
+        self.accept_file(fid.as_slice())
+    }
+
+    /// 受け取りを始める（承認）。直接接続があれば断片を要求する
+    pub fn accept_file(&mut self, fid: &[]u8) {
+        let f = match self.file_row(fid) { Some(f) => f, None => return }
+        if f.direction != 1 || f.state == F_DONE { return }
+        let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_REQUESTED), db.blob(fid)])
+        self.request_chunks(fid)
+    }
+
+    fn request_chunks(&mut self, fid: &[]u8) {
+        let f = match self.file_row(fid) { Some(f) => f, None => return }
+        if f.state != F_REQUESTED { return }
+        for d in self.downloads.entries().iter() { if d.1.file_id.as_slice() == fid { return } }
+        let c = match Contact.get(&self.store, &f.peer) { Some(c) => c, None => return }
+        let dref = c.device_ref()
+        // ファイル本体は直接接続で送る（中継は 1 件 50MB まで、預かり配送では送らない、10.3）
+        let conn = match self.direct.get(&dref) { Some(x) => *x, None => {
+            self.say(format("[file] {}: 直接接続を待っています (waiting for a direct connection)", f.name))
+            self.dial(&c)
+            return
+        } }
+        let mut m = MapB.new()
+        m.b(0, fid)
+        m.b(1, f.bitmap.as_slice())
+        match self.net.file_request(conn, msg.length_prefixed(m.encode().as_slice())) {
+            Some(s) => { let _ = self.downloads.insert(s, Download { file_id: Vec.from_slice(fid), buf: Vec.new(), bitmap: f.bitmap.clone() }) }
+            None => {}
+        }
+    }
+
+    /// 送信側：断片の要求（FileRequest{ファイル ID, 受信済みビットマップ}）
+    pub fn on_file_request(&mut self, conn: u64, stream: u64, data: Vec[u8]) {
+        let req = match Cbor.decode(data.as_slice()) { Ok(c) => c, Err(_) => { self.net.file_close(stream); return } }
+        let (fid, bm) = match (req.fixed(0, 16), req.bytes(1)) { (Some(a), Some(b)) => (a, b), _ => { self.net.file_close(stream); return } }
+        let f = match self.file_row(fid.as_slice()) { Some(f) => f, None => { self.net.file_close(stream); return } }
+        // 要求者がその申し出の宛先であること
+        let peer = match self.net.conns.get(&conn) { Some(cn) => match &cn.peer_hello { Some(h) => h.binding.device_list.id_key, None => return }, None => return }
+        if f.direction != 0 || f.peer != peer || f.state == F_FAILED { self.net.file_close(stream); return }
+        // 元ファイルが変更・削除されていたら転送を失敗とする（10.2）
+        let ok = match std.fs.File.open(f.path.as_str()) { Ok(h) => h.len().unwrap_or(0) == f.size, Err(_) => false }
+        if !ok {
+            let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_FAILED), db.blob(fid.as_slice())])
+            self.say(format("[file] {} は変更または削除されたため送れません (source changed)", f.name))
+            self.net.file_close(stream)
+            return
+        }
+        let n = chunk_count(f.size)
+        let mut missing = Vec.new()
+        let mut i = 0usize
+        while i < n { if !bit(bm.as_slice(), i) { missing.push(i) }; i += 1 }
+        let _ = self.uploads.insert(stream, Upload { file_id: fid, conn: conn, missing: missing, inflight: 0, done: false })
+        self.pump_upload(stream)
+    }
+
+    pub fn pump_upload(&mut self, stream: u64) {
+        let (fid, next) = match self.uploads.get_mut(&stream) {
+            Some(u) => {
+                if u.done || u.inflight >= INFLIGHT { return }
+                (u.file_id.clone(), if u.missing.is_empty() { None } else { Some(u.missing.remove(0)) })
+            }
+            None => return,
+        }
+        let f = match self.file_row(fid.as_slice()) { Some(f) => f, None => return }
+        let idx = match next {
+            Some(i) => i,
+            None => {
+                // すべて送った：送信側を閉じる
+                match self.uploads.get_mut(&stream) { Some(u) => u.done = true, None => {} }
+                let _ = self.net.file_send(stream, Vec.new(), true)
+                return
+            }
+        }
+        let h = match std.fs.File.open(f.path.as_str()) { Ok(h) => h, Err(_) => return }
+        let chunk = match h.read_at((idx * CHUNK) as u64, CHUNK) { Ok(c) => c, Err(_) => return }
+        let levels = merkle_levels(f.leaves.as_slice())
+        let mut pr = Vec.new()
+        for x in proof(levels.as_slice(), idx).iter() { pr.push(Cbor.Bytes(Vec.from_slice(x))) }
+        let ct = crypto.seal(&chunk_key(&f.key, idx as u64), chunk.as_slice(), fid.as_slice())
+        let mut m = MapB.new()
+        m.u(0, idx as u64)
+        m.b(1, ct.as_slice())
+        m.put(2, Cbor.Array(pr))
+        let last = match self.uploads.get(&stream) { Some(u) => u.missing.is_empty(), None => true }
+        if self.net.file_send(stream, msg.length_prefixed(m.encode().as_slice()), last) {
+            match self.uploads.get_mut(&stream) { Some(u) => { u.inflight += 1; if last { u.done = true } }, None => {} }
+        }
+        if !last { self.pump_upload(stream) }
+    }
+
+    pub fn on_stream_sent(&mut self, stream: u64) {
+        let more = match self.uploads.get_mut(&stream) { Some(u) => { if u.inflight > 0 { u.inflight -= 1 }; !u.done }, None => false }
+        if more { self.pump_upload(stream) }
+    }
+
+    /// 受信側：断片を復号し、木で検証してから一時ファイルの該当位置に書き込む（10.3）
+    pub fn on_file_data(&mut self, stream: u64, data: Vec[u8], fin: bool) {
+        let (fid, frames) = match self.downloads.get_mut(&stream) {
+            Some(d) => {
+                d.buf.extend_from_slice(data.as_slice())
+                (d.file_id.clone(), msg.take_frames(&mut d.buf, CHUNK + 65536))
+            }
+            None => return,
+        }
+        let frames = match frames { Ok(f) => f, Err(_) => { self.debug(String.from("file frame too large")); self.net.file_close(stream); let _ = self.downloads.remove(&stream); return } }
+        let mut f = match self.file_row(fid.as_slice()) { Some(f) => f, None => return }
+        match self.downloads.get(&stream) { Some(d) => f.bitmap = d.bitmap.clone(), None => return }
+        let n = chunk_count(f.size)
+        let _ = std.fs.create_dir_all(format("{}/files/tmp", self.home).as_str())
+        let tmp = format("{}/files/tmp/{}.part", self.home, fumi.base.enc.hex(fid.as_slice()))
+        let h = match std.fs.File.open_rw(tmp.as_str()) { Ok(h) => h, Err(e) => { self.debug(format("cannot open {}: {}", tmp, e)); return } }
+        let mut changed = 0usize
+        for fr in frames.iter() {
+            let c = match Cbor.decode(fr.as_slice()) { Ok(c) => c, Err(e) => { self.debug(format("chunk frame decode failed: {:?} len={}", e, fr.len())); continue } }
+            let (idx, ct) = match (c.uint(0), c.bytes(1)) { (Some(a), Some(b)) => (a as usize, b), _ => { self.debug(String.from("chunk frame fields")); continue } }
+            if idx >= n || bit(f.bitmap.as_slice(), idx) { self.debug(format("chunk {} skipped (n={})", idx, n)); continue }
+            let plain = match crypto.open(&chunk_key(&f.key, idx as u64), ct.as_slice(), fid.as_slice()) { Some(p) => p, None => { self.debug(format("chunk {} decrypt failed", idx)); continue } }
+            let expect = if idx + 1 == n { (f.size - (idx * CHUNK) as u64) as usize } else { CHUNK }
+            if plain.len() != expect && !(f.size == 0 && plain.is_empty()) { self.debug(format("chunk {} bad length {} != {}", idx, plain.len(), expect)); continue }
+            let mut pr = Vec.new()
+            match c.array(2) { Some(a) => for x in a.iter() { match x.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(k) => pr.push(k), None => {} }, None => {} } }, None => {} }
+            // 不一致の断片は破棄する（再要求で取り直す）
+            if !verify(&leaf(plain.as_slice()), idx, n, pr.as_slice(), &f.root) { self.debug(format("chunk {} proof failed ({} siblings)", idx, pr.len())); continue }
+            if h.write_at((idx * CHUNK) as u64, plain.as_slice()).is_err() { self.debug(format("chunk {} write failed", idx)); continue }
+            f.bitmap[idx / 8] = f.bitmap[idx / 8] | (1u8 << (idx % 8) as u8)
+            changed += 1
+        }
+        let mut got = 0usize
+        let mut i = 0usize
+        while i < n { if bit(f.bitmap.as_slice(), i) { got += 1 }; i += 1 }
+        match self.downloads.get_mut(&stream) { Some(d) => d.bitmap = f.bitmap.clone(), None => {} }
+        // ビットマップは 10 断片ごと（と最後）に DB へ保存する
+        if changed > 0 && (got % 10 == 0 || got == n || fin) {
+            let _ = self.store.db.run_sql("UPDATE files SET bitmap = ? WHERE file_id = ?", &[db.blob(f.bitmap.as_slice()), db.blob(fid.as_slice())])
+        }
+        if changed > 0 && n >= 10 && got % (n / 10) == 0 { self.say(format("[file] {} {}/{}", f.name, got, n)) }
+        if changed > 0 { self.emit_progress(fid.as_slice(), got, n) }
+        if got == n {
+            let _ = self.downloads.remove(&stream)
+            let _ = h.sync()
+            std.mem.drop(h)
+            self.finish_download(&f, tmp.as_str())
+        } else if fin {
+            let _ = self.store.db.run_sql("UPDATE files SET bitmap = ? WHERE file_id = ?", &[db.blob(f.bitmap.as_slice()), db.blob(fid.as_slice())])
+            let _ = self.downloads.remove(&stream)
+        }
+    }
+
+    fn finish_download(&mut self, f: &FileRow, tmp: &str) {
+        if self.is_update_file(f.id.as_slice()).is_some() { self.finish_update_download(f.id.as_slice(), tmp); return }
+        let dir = self.downloads_dir()
+        let _ = std.fs.create_dir_all(dir.as_str())
+        // 同名があれば (1) を付ける
+        let (stem, ext) = match last_dot(f.name.as_str()) { Some(p) if p > 0 => (String.from(f.name.as_str().slice(0, p)), String.from(f.name.as_str().slice(p, f.name.len()))), _ => (f.name.clone(), String.new()) }
+        let mut target = format("{}/{}", dir, f.name)
+        let mut k = 1
+        while std.fs.exists(target.as_str()) { target = format("{}/{} ({}){}", dir, stem, k, ext); k += 1 }
+        if std.fs.rename(tmp, target.as_str()).is_err() { self.say(format("[error] {} を保存できません (cannot save)", f.name)); return }
+        fumi.app.platform.mark_of_the_web(target.as_str())
+        let _ = self.store.db.run_sql("UPDATE files SET state = ?, local_path = ? WHERE file_id = ?", &[db.int(F_DONE), db.text(target.as_str()), db.blob(f.id.as_slice())])
+        self.say(format("[file] {} を受信しました: {} (saved)", f.name, target))
+        self.emit_message("message.updated", f.id.as_slice())
+        if is_executable(f.name.as_str()) { self.say(String.from("[warn] 実行形式のファイルです。開く前に送り主を確認してください (executable)")) }
+        // 受信完了を送信者へ知らせる（送信者は元ファイルへの参照を解放する）
+        match Contact.get(&self.store, &f.peer) { Some(c) => self.send_receipt(&c, Vec.from_slice(&[Cbor.Bytes(f.id.clone())]), 2), None => {} }
+    }
+
+    /// 再接続時：途中の受信を再開する（F-F-02）
+    pub fn resume_downloads(&mut self, c: &Contact) {
+        let rows = match self.store.db.query("SELECT file_id FROM files WHERE peer = ? AND direction = 1 AND state = ?", &[db.blob(&c.id_key), db.int(F_REQUESTED)]) { Ok(r) => r, Err(_) => return }
+        for r in rows.iter() { self.request_chunks(r[0].blob().as_slice()) }
+    }
+
+    pub fn on_file_done_receipt(&mut self, c: &Contact, fid: &[]u8) {
+        match self.file_row(fid) {
+            Some(f) => if f.direction == 0 && f.peer == c.id_key && f.state != F_DONE {
+                let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_DONE), db.blob(fid)])
+                self.say(format("[file] {} が {} に届きました (received by peer)", f.name, c.label()))
+            },
+            None => {}
+        }
+    }
+
+    /// 転送をやめる（files.cancel）。受信途中のものは一時ファイルを消す
+    pub fn cancel_file(&mut self, fid: &[]u8) {
+        let f = match self.file_row(fid) { Some(f) => f, None => return }
+        if f.state == F_DONE { return }
+        let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_FAILED), db.blob(fid)])
+        let mut ds = Vec.new()
+        for d in self.downloads.entries().iter() { if d.1.file_id.as_slice() == fid { ds.push(*d.0) } }
+        for s in ds.iter() { let _ = self.downloads.remove(s); self.net.file_close(*s) }
+        let mut us = Vec.new()
+        for u in self.uploads.entries().iter() { if u.1.file_id.as_slice() == fid { us.push(*u.0) } }
+        for s in us.iter() { let _ = self.uploads.remove(s); self.net.file_close(*s) }
+        if f.direction == 1 { let _ = std.fs.remove_file(format("{}/files/tmp/{}.part", self.home, fumi.base.enc.hex(fid)).as_str()) }
+    }
+
+    pub fn file_list(&self) -> Vec[String] {
+        let mut out = Vec.new()
+        match self.store.db.query("SELECT file_id, name, size, direction, state FROM files ORDER BY created_at DESC LIMIT 50", &[]) {
+            Ok(rows) => for r in rows.iter() {
+                let st = r[4].int()
+                let s = if st == F_DONE { "done" } else if st == F_REQUESTED { "transferring" } else if st == F_FAILED { "failed" } else { "offered" }
+                out.push(format("[files] #{} {} {} {} {}", fumi.base.enc.hex(&r[0].blob().as_slice()[0..4]), if r[3].int() == 0 { "out" } else { "in" }, r[1].text(), fmt_size(r[2].int() as u64), s))
+            },
+            Err(_) => {}
+        }
+        out
+    }
+}
+
+fn io_err(e: std.fs.IoError) -> String { format("4002 {}", e) }
+
+@test
+fn merkle_proofs() {
+    let mut i = 1usize
+    while i < 40 {
+        let mut leaves = Vec.new()
+        let mut k = 0usize
+        while k < i { leaves.push(leaf(format("chunk{}", k).as_bytes())); k += 1 }
+        let lv = merkle_levels(leaves.as_slice())
+        let root = merkle_root(lv.as_slice())
+        let mut j = 0usize
+        while j < i {
+            assert(verify(&leaves[j], j, i, proof(lv.as_slice(), j).as_slice(), &root))
+            if i > 1 { assert(!verify(&leaves[j], (j + 1) % i, i, proof(lv.as_slice(), j).as_slice(), &root) || leaves[j] == leaves[(j + 1) % i]) }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+@test
+fn sanitize() {
+    assert(sanitize_name("../../etc/passwd").as_str() == "__etc_passwd")
+    assert(sanitize_name("C:\\Windows\\a.txt").as_str() == "C__Windows_a.txt")
+    assert(sanitize_name("CON.txt").as_str() == "_CON.txt")
+    assert(sanitize_name("  .hidden. ").as_str() == "hidden")
+    assert(sanitize_name("photo\u{202E}gpj.exe").as_str() == "photogpj.exe")
+    assert(is_executable("photo.jpg.exe") && !is_executable("photo.exe.jpg") && is_executable("RUN.PS1"))
+}
+
+@test
+fn sanitize_japanese() {
+    assert(sanitize_name("報告書.pdf").as_str() == "報告書.pdf")
+    assert(!is_executable("報告書.pdf"))
+    assert(mime_of("報告書.pdf") == "application/pdf")
+}

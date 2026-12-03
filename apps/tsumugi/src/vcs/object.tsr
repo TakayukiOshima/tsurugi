@@ -1,0 +1,319 @@
+//! バージョン管理のオブジェクト（M11、詳細設計書 7.1）。形式とハッシュの計算は Git の SHA-256 オブジェクト形式に従う。
+//! 独自形式を作らないことで、Git との変換をほぼ不要にし、`git log` や `git fsck` で中身を確かめられるようにする。
+//!
+//! - 識別子は SHA-256("<種類> <長さ>\0" ‖ 本体)
+//! - 保存は .git/objects/xx/yyyy… に zlib で圧縮して置く（Git が読める）
+//! - 読み込み時は必ずハッシュを照合し、改ざんを検出する（VCS-02）
+
+use p2p_core.crypto
+use tsumugi.common.err.{Error, Hash, vcs, hex, write_atomic, ensure_parent}
+use tsumugi.vcs.zlib
+
+pub const MAX_OBJECT: usize = 268435456
+
+@derive(Clone, Copy, Debug, Eq)
+pub enum Kind {
+    Blob
+    Tree
+    Commit
+    Tag
+}
+
+pub fn kind_name(k: Kind) -> &'static str {
+    match k { Kind.Blob => "blob", Kind.Tree => "tree", Kind.Commit => "commit", Kind.Tag => "tag" }
+}
+
+pub fn kind_from(s: &str) -> Option[Kind] {
+    if s == "blob" { Some(Kind.Blob) } else if s == "tree" { Some(Kind.Tree) } else if s == "commit" { Some(Kind.Commit) } else if s == "tag" { Some(Kind.Tag) } else { None }
+}
+
+/// 見出しを付けたバイト列（ハッシュと保存の対象）
+pub fn framed(k: Kind, body: &[]u8) -> Vec[u8] {
+    let mut v = Vec.from_slice(format("{} {}", kind_name(k), body.len()).as_bytes())
+    v.push(0u8)
+    v.extend_from_slice(body)
+    v
+}
+
+pub fn hash_of(k: Kind, body: &[]u8) -> Hash { crypto.sha256(framed(k, body).as_slice()) }
+
+/// 見出し付きのバイト列を分解する
+pub fn unframe(raw: &[]u8) -> Option[(Kind, Vec[u8])] {
+    let mut i = 0usize
+    while i < raw.len() && raw[i] != 0u8 { i += 1 }
+    if i >= raw.len() { return None }
+    let head = std.str.from_utf8(&raw[0..i]).ok()?
+    let sp = head.find(" ")?
+    let k = kind_from(head.slice(0, sp))?
+    let n = head.slice(sp + 1, head.len()).parse[usize]().ok()?
+    if n != raw.len() - i - 1 { return None }
+    Some((k, Vec.from_slice(&raw[i + 1..raw.len()])))
+}
+
+/// .git/objects のオブジェクト置き場
+pub struct Store {
+    pub dir: String
+}
+
+impl Store {
+    pub fn new(gitdir: &str) -> Store { Store { dir: format("{}/objects", gitdir) } }
+
+    pub fn path_of(&self, h: &Hash) -> String {
+        let x = hex(h)
+        format("{}/{}/{}", self.dir, x.slice(0, 2), x.slice(2, 64))
+    }
+    pub fn has(&self, h: &Hash) -> bool { std.fs.exists(self.path_of(h).as_str()) }
+
+    pub fn write(&self, k: Kind, body: &[]u8) -> Result[Hash, Error] {
+        let raw = framed(k, body)
+        let h = crypto.sha256(raw.as_slice())
+        if self.has(&h) { return Ok(h) }
+        let p = self.path_of(&h)
+        ensure_parent(p.as_str())?
+        write_atomic(p.as_str(), zlib.compress_stored(raw.as_slice()).as_slice())?
+        Ok(h)
+    }
+
+    /// 他ノードから受け取った見出し付きのバイト列を、ハッシュを照合して保存する
+    pub fn write_raw(&self, expect: &Hash, raw: &[]u8) -> Result[(), Error] {
+        if crypto.sha256(raw) != *expect { return Err(vcs("object-hash-mismatch")) }
+        if unframe(raw).is_none() { return Err(vcs("object-malformed")) }
+        if self.has(expect) { return Ok(()) }
+        let p = self.path_of(expect)
+        ensure_parent(p.as_str())?
+        write_atomic(p.as_str(), zlib.compress_stored(raw).as_slice())
+    }
+
+    pub fn read_raw(&self, h: &Hash) -> Result[Vec[u8], Error] {
+        let z = match std.fs.read(self.path_of(h).as_str()) { Ok(b) => b, Err(_) => return Err(vcs("object-missing")) }
+        let raw = match zlib.decompress(z.as_slice(), MAX_OBJECT) { Ok(r) => r, Err(_) => return Err(vcs("object-corrupt")) }
+        if crypto.sha256(raw.as_slice()) != *h { return Err(vcs("object-tampered")) }
+        Ok(raw)
+    }
+
+    pub fn read(&self, h: &Hash) -> Result[(Kind, Vec[u8]), Error] {
+        let raw = self.read_raw(h)?
+        match unframe(raw.as_slice()) { Some(x) => Ok(x), None => Err(vcs("object-malformed")) }
+    }
+}
+
+// ---------------- ツリー ----------------
+
+pub const MODE_FILE: &str = "100644"
+pub const MODE_EXEC: &str = "100755"
+pub const MODE_TREE: &str = "40000"
+
+@derive(Clone, Debug, Eq)
+pub struct TreeEntry {
+    pub mode: String
+    pub name: String
+    pub hash: Hash
+}
+
+impl TreeEntry {
+    pub fn is_tree(&self) -> bool { self.mode.as_str() == MODE_TREE }
+    /// Git の並び順の鍵（ツリーは名前の後ろに "/" を付けて比べる）
+    fn sort_key(&self) -> String { if self.is_tree() { format("{}/", self.name) } else { self.name.clone() } }
+}
+
+fn cmp_entry(a: &TreeEntry, b: &TreeEntry) -> std.cmp.Ordering { a.sort_key().as_bytes().cmp(b.sort_key().as_bytes()) }
+
+pub fn encode_tree(entries: &Vec[TreeEntry]) -> Vec[u8] {
+    let mut es = entries.clone()
+    es.sort_by(cmp_entry)
+    let mut out = Vec.new()
+    for e in es.iter() {
+        out.extend_from_slice(e.mode.as_bytes())
+        out.push(32u8)
+        out.extend_from_slice(e.name.as_bytes())
+        out.push(0u8)
+        out.extend_from_slice(&e.hash)
+    }
+    out
+}
+
+pub fn decode_tree(b: &[]u8) -> Result[Vec[TreeEntry], Error] {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < b.len() {
+        let mut sp = i
+        while sp < b.len() && b[sp] != 32u8 { sp += 1 }
+        let mut nul = sp
+        while nul < b.len() && b[nul] != 0u8 { nul += 1 }
+        if nul + 33 > b.len() || sp >= nul { return Err(vcs("tree-malformed")) }
+        let mode = String.from_utf8_lossy(&b[i..sp])
+        let name = String.from_utf8_lossy(&b[sp + 1..nul])
+        if name.is_empty() || name.as_str() == "." || name.as_str() == ".." || name.contains("/") { return Err(vcs("tree-bad-name")) }
+        out.push(TreeEntry { mode: mode, name: name, hash: crypto.to_key(&b[nul + 1..nul + 33]) })
+        i = nul + 33
+    }
+    Ok(out)
+}
+
+// ---------------- コミット ----------------
+
+/// コミットの作成者の種別（VCS-03）
+@derive(Clone, Copy, Debug, Eq)
+pub enum AuthorKind {
+    Human
+    Ai
+}
+
+@derive(Clone, Debug)
+pub struct Commit {
+    pub tree: Hash
+    pub parents: Vec[Hash]
+    /// 作成者のノード ID（16 進）
+    pub author_node: String
+    pub author_kind: AuthorKind
+    pub time: u64
+    pub message: String
+    /// 元の指示文・使用モデル・作業 ID（AI の変更の場合）
+    pub instruction: String
+    pub model: String
+    pub work_id: String
+    /// Ed25519 公開鍵と署名（tsumugi-sig ヘッダー。外部由来のコミットにはない）
+    pub signer_pub: Option[Hash]
+    pub sig: Option[[64]u8]
+}
+
+fn one_line(s: &str) -> String {
+    let mut o = String.new()
+    for c in s.chars() { if c == '\n' || c == '\r' { o.push(' ') } else { o.push(c) } }
+    o
+}
+
+impl Commit {
+    /// 署名の対象（tsumugi-sig を除いた本体）
+    pub fn unsigned_text(&self) -> String {
+        let mut s = format("tree {}\n", hex(&self.tree))
+        for p in self.parents.iter() { s.push_str(format("parent {}\n", hex(p)).as_str()) }
+        let who = format("tsumugi-{} <{}@tsumugi.invalid> {} +0000", self.author_node.slice(0, 8), self.author_node, self.time / 1000)
+        s.push_str(format("author {}\ncommitter {}\n", who, who).as_str())
+        s
+    }
+
+    fn trailer(&self) -> String {
+        let mut t = String.new()
+        t.push_str(format("Tsumugi-Author-Kind: {}\n", match self.author_kind { AuthorKind.Ai => "ai", AuthorKind.Human => "human" }).as_str())
+        if !self.instruction.is_empty() { t.push_str(format("Tsumugi-Instruction: {}\n", one_line(self.instruction.as_str())).as_str()) }
+        if !self.model.is_empty() { t.push_str(format("Tsumugi-Model: {}\n", self.model).as_str()) }
+        if !self.work_id.is_empty() { t.push_str(format("Tsumugi-Work-Id: {}\n", self.work_id).as_str()) }
+        t
+    }
+
+    fn body_text(&self) -> String {
+        let mut m = String.from(self.message.trim_end())
+        m.push_str("\n\n")
+        m.push_str(self.trailer().as_str())
+        m
+    }
+
+    /// 署名の対象のバイト列
+    pub fn signing_bytes(&self) -> Vec[u8] {
+        let mut s = self.unsigned_text()
+        s.push('\n')
+        s.push_str(self.body_text().as_str())
+        s.into_bytes()
+    }
+
+    pub fn encode(&self) -> Vec[u8] {
+        let mut s = self.unsigned_text()
+        match (&self.signer_pub, &self.sig) {
+            (Some(pk), Some(sig)) => s.push_str(format("tsumugi-sig {} {}\n", hex(pk), hex(sig)).as_str()),
+            _ => {}
+        }
+        s.push('\n')
+        s.push_str(self.body_text().as_str())
+        s.into_bytes()
+    }
+
+    pub fn sign(&mut self, id: &p2p_core.identity.Identity) {
+        let sig = id.sign_tagged("tsumugi/commit/v1", self.signing_bytes().as_slice())
+        self.signer_pub = Some(id.public())
+        self.sig = Some(sig)
+    }
+
+    /// 署名を確かめる（署名がなければ false：外部由来）
+    pub fn verify(&self) -> bool {
+        match (&self.signer_pub, &self.sig) {
+            (Some(pk), Some(sig)) => {
+                if hex(&p2p_core.identity.node_id_of(pk)) != self.author_node { return false }
+                p2p_core.identity.verify_tagged(pk, "tsumugi/commit/v1", self.signing_bytes().as_slice(), sig)
+            }
+            _ => false,
+        }
+    }
+    pub fn is_signed(&self) -> bool { self.sig.is_some() }
+
+    pub fn decode(b: &[]u8) -> Result[Commit, Error] {
+        let text = match std.str.from_utf8(b) { Ok(t) => t, Err(_) => return Err(vcs("commit-not-utf8")) }
+        let split = match text.find("\n\n") { Some(i) => i, None => return Err(vcs("commit-malformed")) }
+        let head = text.slice(0, split)
+        let body = text.slice(split + 2, text.len())
+        let mut c = Commit { tree: [0u8; 32], parents: Vec.new(), author_node: String.new(), author_kind: AuthorKind.Human, time: 0, message: String.new(),
+            instruction: String.new(), model: String.new(), work_id: String.new(), signer_pub: None, sig: None }
+        let mut has_tree = false
+        for line in head.split("\n") {
+            if line.starts_with("tree ") { c.tree = match tsumugi.common.err.hash_from_hex(line.slice(5, line.len())) { Some(h) => h, None => return Err(vcs("commit-bad-tree")) }; has_tree = true }
+            else if line.starts_with("parent ") { match tsumugi.common.err.hash_from_hex(line.slice(7, line.len())) { Some(h) => c.parents.push(h), None => return Err(vcs("commit-bad-parent")) } }
+            else if line.starts_with("author ") {
+                // author 名前 <ノードID@…> 時刻 +0000
+                match (line.find("<"), line.find("@")) {
+                    (Some(a), Some(at)) => if at > a { c.author_node = String.from(line.slice(a + 1, at)) },
+                    _ => {}
+                }
+                match line.find("> ") {
+                    Some(g) => {
+                        let rest = line.slice(g + 2, line.len())
+                        let t = match rest.find(" ") { Some(sp) => rest.slice(0, sp), None => rest }
+                        c.time = t.parse[u64]().unwrap_or(0) * 1000
+                    }
+                    None => {}
+                }
+            }
+            else if line.starts_with("tsumugi-sig ") {
+                let parts = line.slice(12, line.len())
+                match parts.find(" ") {
+                    Some(sp) => {
+                        c.signer_pub = tsumugi.common.err.hash_from_hex(parts.slice(0, sp))
+                        c.sig = match crypto.unhex(parts.slice(sp + 1, parts.len())) { Some(v) => crypto.sig_from(v.as_slice()), None => None }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if !has_tree { return Err(vcs("commit-no-tree")) }
+        // 末尾の Tsumugi- 追記行を取り出し、それ以外をメッセージとする
+        let mut msg = String.new()
+        let mut found_kind = false
+        for line in body.split("\n") {
+            if line.starts_with("Tsumugi-Author-Kind: ") { found_kind = true; if line.ends_with("ai") { c.author_kind = AuthorKind.Ai } }
+            else if line.starts_with("Tsumugi-Instruction: ") { c.instruction = String.from(line.slice(21, line.len())) }
+            else if line.starts_with("Tsumugi-Model: ") { c.model = String.from(line.slice(15, line.len())) }
+            else if line.starts_with("Tsumugi-Work-Id: ") { c.work_id = String.from(line.slice(17, line.len())) }
+            else { msg.push_str(line); msg.push('\n') }
+        }
+        let _ = found_kind
+        c.message = String.from(msg.trim())
+        Ok(c)
+    }
+
+    /// 1 行目
+    pub fn summary(&self) -> String {
+        match self.message.find("\n") { Some(i) => String.from(self.message.slice(0, i)), None => self.message.clone() }
+    }
+}
+
+@test
+fn git_compatible_hashes() {
+    assert(crypto.init())
+    // `printf 'hello\n' | git hash-object --object-format=sha256 --stdin` の値
+    assert(hex(&hash_of(Kind.Blob, b"hello\n")).as_str() == "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4")
+    // 空のツリー（Git の SHA-256 での既知の値）
+    assert(hex(&hash_of(Kind.Tree, b"")).as_str() == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
+    let raw = framed(Kind.Blob, b"abc")
+    let (k, body) = unframe(raw.as_slice()).unwrap()
+    assert(k == Kind.Blob && body == Vec.from_slice(b"abc"))
+    assert(unframe(b"blob 5\x00abc").is_none())
+}

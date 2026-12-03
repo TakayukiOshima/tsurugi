@@ -1,0 +1,594 @@
+//! 推論エンジン（M06、詳細設計書 5.1・5.2）。Tsurugi で書いた CPU 版。
+//!
+//! 対応する構造（初期版は Qwen 系の MoE 構造「qwen-moe」だけ）：デコーダ型 Transformer、グループ化クエリ注意（GQA）、
+//! 回転位置埋め込み（RoPE）、RMSNorm、MoE 層（ルーターによる上位 k 個の専門家の選択、SwiGLU）。
+//! 重みは 4 ビットのグループ量子化（32 要素ごとに 1 つの倍率）で配り、計算は bf16 で行う（各演算の結果を bf16 に丸める）。
+//! 全ノードが同じ量子化済みの重みと同じ丸めを使うため、検証での比較がしやすい。
+//!
+//! 層の区間（ステージ）ごとに読み込み、要求元ノードは最初の層（埋め込み）と最後の層（出力への変換）を自分で持つ。
+//! 注意機構の途中状態（KV キャッシュ）はセッションごとに各ステージが持ち、セッション終了時に消去する。
+
+use tsumugi.common.err.{Error, ai}
+use tsumugi.core.rank.Prng
+
+pub const GROUP: usize = 32
+
+/// 構造パラメータ（モデルマニフェストに入る）
+@derive(Clone, Copy, Debug, Eq)
+pub struct Config {
+    pub vocab: usize
+    pub hidden: usize
+    pub layers: usize
+    pub heads: usize
+    pub kv_heads: usize
+    pub head_dim: usize
+    pub experts: usize
+    pub top_k: usize
+    pub expert_ffn: usize
+    /// RoPE の基数（×1000 の整数で持つ）
+    pub rope_theta_milli: u64
+}
+
+impl Config {
+    /// 試験用の小さなモデル
+    pub fn tiny() -> Config {
+        Config { vocab: 260, hidden: 64, layers: 4, heads: 4, kv_heads: 2, head_dim: 16, experts: 4, top_k: 2, expert_ffn: 64, rope_theta_milli: 10000000 }
+    }
+    /// 1 層あたりの活性パラメータ数（貢献の計算単位に使う）
+    pub fn active_params_per_layer(&self) -> u64 {
+        let h = self.hidden as u64
+        let attn = h * (self.heads * self.head_dim) as u64 * 2 + h * (self.kv_heads * self.head_dim) as u64 * 2
+        let moe = (self.top_k as u64) * 3 * h * (self.expert_ffn as u64) + h * (self.experts as u64)
+        attn + moe
+    }
+}
+
+// ---------------- bf16 ----------------
+
+/// f32 を bf16 の精度に丸める（最近接偶数丸め）
+pub fn bf16(x: f32) -> f32 {
+    let b = x.to_bits()
+    if (b & 2139095040u32) == 2139095040u32 { return x }
+    let lsb = (b >> 16) & 1u32
+    let r = b.wrapping_add(32767u32 + lsb) & 4294901760u32
+    f32.from_bits(r)
+}
+pub fn to_bf16_bits(x: f32) -> u16 { (bf16(x).to_bits() >> 16) as u16 }
+pub fn from_bf16_bits(b: u16) -> f32 { f32.from_bits((b as u32) << 16) }
+
+// ---------------- 4 ビットのグループ量子化 ----------------
+
+/// 行列（rows × cols、行優先）。32 要素のグループごとに倍率を持つ対称 4 ビット量子化
+@derive(Clone, Debug)
+pub struct QMatrix {
+    pub rows: usize
+    pub cols: usize
+    pub scales: Vec[f32]
+    pub q: Vec[u8]
+}
+
+impl QMatrix {
+    pub fn quantize(rows: usize, cols: usize, w: &Vec[f32]) -> QMatrix {
+        assert(cols % GROUP == 0, "cols must be a multiple of 32")
+        let groups = rows * cols / GROUP
+        let mut scales = Vec.with_capacity(groups)
+        let mut q = Vec.repeat_value(0u8, rows * cols / 2)
+        let mut g = 0usize
+        while g < groups {
+            let base = g * GROUP
+            let mut amax = 0.0f32
+            let mut i = 0usize
+            while i < GROUP { let a = w[base + i].abs(); if a > amax { amax = a }; i += 1 }
+            let s = bf16(amax / 7.0)
+            scales.push(s)
+            i = 0
+            while i < GROUP {
+                let v = if s == 0.0f32 { 0.0f32 } else { w[base + i] / s }
+                let mut qi = (v + if v >= 0.0f32 { 0.5f32 } else { -0.5f32 }) as i32
+                if qi > 7 { qi = 7 }
+                if qi < -8 { qi = -8 }
+                let nib = ((qi + 8) as u8) & 15u8
+                let idx = (base + i) / 2
+                if (base + i) % 2 == 0 { q[idx] = (q[idx] & 240u8) | nib } else { q[idx] = (q[idx] & 15u8) | (nib << 4) }
+                i += 1
+            }
+            g += 1
+        }
+        QMatrix { rows: rows, cols: cols, scales: scales, q: q }
+    }
+
+    pub fn get(&self, r: usize, c: usize) -> f32 {
+        let i = r * self.cols + c
+        let b = self.q[i / 2]
+        let nib = if i % 2 == 0 { b & 15u8 } else { b >> 4 }
+        ((nib as i32) - 8) as f32 * self.scales[i / GROUP]
+    }
+
+    /// y = W·x（x の長さは cols、y の長さは rows）
+    pub fn matvec(&self, x: &[]f32) -> Vec[f32] {
+        let mut y = Vec.repeat_value(0.0f32, self.rows)
+        let mut r = 0usize
+        let gpr = self.cols / GROUP
+        while r < self.rows {
+            let mut acc = 0.0f32
+            let mut g = 0usize
+            while g < gpr {
+                let s = self.scales[r * gpr + g]
+                let mut part = 0.0f32
+                let base = r * self.cols + g * GROUP
+                let mut i = 0usize
+                while i < GROUP {
+                    let b = self.q[(base + i) / 2]
+                    let lo = ((b & 15u8) as i32 - 8) as f32
+                    let hi = ((b >> 4) as i32 - 8) as f32
+                    part = part + lo * x[g * GROUP + i] + hi * x[g * GROUP + i + 1]
+                    i += 2
+                }
+                acc = acc + part * s
+                g += 1
+            }
+            y[r] = bf16(acc)
+            r += 1
+        }
+        y
+    }
+
+    pub fn encode(&self, out: &mut Vec[u8]) {
+        put32(out, self.rows as u32)
+        put32(out, self.cols as u32)
+        for s in self.scales.iter() { let b = to_bf16_bits(*s); out.push((b >> 8) as u8); out.push((b & 255u16) as u8) }
+        out.extend_from_slice(self.q.as_slice())
+    }
+    pub fn decode(b: &[]u8, pos: &mut usize) -> Result[QMatrix, Error] {
+        let rows = get32(b, pos)? as usize
+        let cols = get32(b, pos)? as usize
+        if cols % GROUP != 0 || rows * cols > 1073741824 { return Err(ai("bad-matrix")) }
+        let groups = rows * cols / GROUP
+        if *pos + groups * 2 + rows * cols / 2 > b.len() { return Err(ai("truncated-matrix")) }
+        let mut scales = Vec.with_capacity(groups)
+        let mut i = 0usize
+        while i < groups { scales.push(from_bf16_bits(((b[*pos] as u16) << 8) | (b[*pos + 1] as u16))); *pos += 2; i += 1 }
+        let q = Vec.from_slice(&b[*pos..*pos + rows * cols / 2])
+        *pos += rows * cols / 2
+        Ok(QMatrix { rows: rows, cols: cols, scales: scales, q: q })
+    }
+}
+
+fn put32(o: &mut Vec[u8], v: u32) { o.push((v >> 24) as u8); o.push(((v >> 16) & 255u32) as u8); o.push(((v >> 8) & 255u32) as u8); o.push((v & 255u32) as u8) }
+fn get32(b: &[]u8, pos: &mut usize) -> Result[u32, Error] {
+    if *pos + 4 > b.len() { return Err(ai("truncated")) }
+    let v = ((b[*pos] as u32) << 24) | ((b[*pos + 1] as u32) << 16) | ((b[*pos + 2] as u32) << 8) | (b[*pos + 3] as u32)
+    *pos += 4
+    Ok(v)
+}
+fn put_vec(o: &mut Vec[u8], v: &Vec[f32]) {
+    put32(o, v.len() as u32)
+    for x in v.iter() { let b = to_bf16_bits(*x); o.push((b >> 8) as u8); o.push((b & 255u16) as u8) }
+}
+fn get_vec(b: &[]u8, pos: &mut usize) -> Result[Vec[f32], Error] {
+    let n = get32(b, pos)? as usize
+    if *pos + n * 2 > b.len() { return Err(ai("truncated")) }
+    let mut v = Vec.with_capacity(n)
+    let mut i = 0usize
+    while i < n { v.push(from_bf16_bits(((b[*pos] as u16) << 8) | (b[*pos + 1] as u16))); *pos += 2; i += 1 }
+    Ok(v)
+}
+
+// ---------------- 重み ----------------
+
+@derive(Clone, Debug)
+pub struct Expert {
+    pub gate: QMatrix
+    pub up: QMatrix
+    pub down: QMatrix
+}
+
+@derive(Clone, Debug)
+pub struct Layer {
+    pub attn_norm: Vec[f32]
+    pub wq: QMatrix
+    pub wk: QMatrix
+    pub wv: QMatrix
+    pub wo: QMatrix
+    pub ffn_norm: Vec[f32]
+    pub router: QMatrix
+    pub experts: Vec[Expert]
+}
+
+impl Layer {
+    /// 層のチャンク（モデルの配布単位）に符号化する
+    pub fn encode(&self) -> Vec[u8] {
+        let mut o = Vec.new()
+        o.extend_from_slice(b"TSML")
+        put_vec(&mut o, &self.attn_norm)
+        self.wq.encode(&mut o)
+        self.wk.encode(&mut o)
+        self.wv.encode(&mut o)
+        self.wo.encode(&mut o)
+        put_vec(&mut o, &self.ffn_norm)
+        self.router.encode(&mut o)
+        put32(&mut o, self.experts.len() as u32)
+        for e in self.experts.iter() { e.gate.encode(&mut o); e.up.encode(&mut o); e.down.encode(&mut o) }
+        o
+    }
+    pub fn decode(b: &[]u8) -> Result[Layer, Error] {
+        if b.len() < 4 || !b.starts_with(b"TSML") { return Err(ai("bad-layer-chunk")) }
+        let mut p = 4usize
+        let attn_norm = get_vec(b, &mut p)?
+        let wq = QMatrix.decode(b, &mut p)?
+        let wk = QMatrix.decode(b, &mut p)?
+        let wv = QMatrix.decode(b, &mut p)?
+        let wo = QMatrix.decode(b, &mut p)?
+        let ffn_norm = get_vec(b, &mut p)?
+        let router = QMatrix.decode(b, &mut p)?
+        let ne = get32(b, &mut p)? as usize
+        if ne > 1024 { return Err(ai("too-many-experts")) }
+        let mut experts = Vec.new()
+        let mut i = 0usize
+        while i < ne { experts.push(Expert { gate: QMatrix.decode(b, &mut p)?, up: QMatrix.decode(b, &mut p)?, down: QMatrix.decode(b, &mut p)? }); i += 1 }
+        Ok(Layer { attn_norm: attn_norm, wq: wq, wk: wk, wv: wv, wo: wo, ffn_norm: ffn_norm, router: router, experts: experts })
+    }
+}
+
+/// 要求元ノードが持つ部分（埋め込みと出力への変換）
+@derive(Clone, Debug)
+pub struct Ends {
+    pub embed: QMatrix
+    pub final_norm: Vec[f32]
+    pub lm_head: QMatrix
+}
+
+impl Ends {
+    pub fn encode(&self) -> Vec[u8] {
+        let mut o = Vec.new()
+        o.extend_from_slice(b"TSME")
+        self.embed.encode(&mut o)
+        put_vec(&mut o, &self.final_norm)
+        self.lm_head.encode(&mut o)
+        o
+    }
+    pub fn decode(b: &[]u8) -> Result[Ends, Error] {
+        if b.len() < 4 || !b.starts_with(b"TSME") { return Err(ai("bad-ends-chunk")) }
+        let mut p = 4usize
+        Ok(Ends { embed: QMatrix.decode(b, &mut p)?, final_norm: get_vec(b, &mut p)?, lm_head: QMatrix.decode(b, &mut p)? })
+    }
+
+    /// 文字列の数値化（トークン ID → 活性値）
+    pub fn embed_token(&self, tok: usize) -> Vec[f32] {
+        let mut v = Vec.with_capacity(self.embed.cols)
+        let mut c = 0usize
+        while c < self.embed.cols { v.push(bf16(self.embed.get(tok % self.embed.rows, c))); c += 1 }
+        v
+    }
+    /// 出力への変換（活性値 → 語彙ごとの値）
+    pub fn logits(&self, x: &[]f32) -> Vec[f32] {
+        let n = rmsnorm(x, &self.final_norm)
+        self.lm_head.matvec(n.as_slice())
+    }
+}
+
+fn rand_matrix(rng: &mut Prng, rows: usize, cols: usize, scale: f32) -> QMatrix {
+    let mut w = Vec.with_capacity(rows * cols)
+    let mut i = 0usize
+    while i < rows * cols { w.push(rng.unit_f32() * scale); i += 1 }
+    QMatrix.quantize(rows, cols, &w)
+}
+
+/// 種値から作る試験用のモデル（全ノードで同じものができる）
+pub fn random_model(cfg: &Config, seed: &[]u8) -> (Ends, Vec[Layer]) {
+    let mut rng = Prng.new(seed)
+    let h = cfg.hidden
+    let qd = cfg.heads * cfg.head_dim
+    let kd = cfg.kv_heads * cfg.head_dim
+    let sc = 1.0f32 / ((h as f64).sqrt() as f32)
+    let ends = Ends { embed: rand_matrix(&mut rng, cfg.vocab, h, 1.0f32), final_norm: Vec.repeat_value(1.0f32, h), lm_head: rand_matrix(&mut rng, cfg.vocab, h, sc) }
+    let mut layers = Vec.new()
+    let mut l = 0usize
+    while l < cfg.layers {
+        let mut experts = Vec.new()
+        let mut e = 0usize
+        while e < cfg.experts {
+            experts.push(Expert { gate: rand_matrix(&mut rng, cfg.expert_ffn, h, sc), up: rand_matrix(&mut rng, cfg.expert_ffn, h, sc),
+                down: rand_matrix(&mut rng, h, cfg.expert_ffn, 1.0f32 / ((cfg.expert_ffn as f64).sqrt() as f32)) })
+            e += 1
+        }
+        layers.push(Layer { attn_norm: Vec.repeat_value(1.0f32, h), wq: rand_matrix(&mut rng, qd, h, sc), wk: rand_matrix(&mut rng, kd, h, sc),
+            wv: rand_matrix(&mut rng, kd, h, sc), wo: rand_matrix(&mut rng, h, qd, sc), ffn_norm: Vec.repeat_value(1.0f32, h),
+            router: rand_matrix(&mut rng, cfg.experts, h, sc), experts: experts })
+        l += 1
+    }
+    (ends, layers)
+}
+
+// ---------------- 計算 ----------------
+
+pub fn rmsnorm(x: &[]f32, w: &Vec[f32]) -> Vec[f32] {
+    let mut ss = 0.0f32
+    for v in x.iter() { ss = ss + *v * *v }
+    let inv = 1.0f32 / (((ss / (x.len() as f32)) + 0.000001f32).sqrt())
+    let mut out = Vec.with_capacity(x.len())
+    let mut i = 0usize
+    while i < x.len() { out.push(bf16(x[i] * inv * w[i])); i += 1 }
+    out
+}
+
+fn silu(x: f32) -> f32 { x / (1.0f32 + (-x).exp()) }
+
+fn rope(v: &mut Vec[f32], heads: usize, hd: usize, pos: usize, theta: f64) {
+    let mut h = 0usize
+    while h < heads {
+        let mut i = 0usize
+        while i < hd / 2 {
+            let freq = 1.0 / theta.powf((2.0 * (i as f64)) / (hd as f64))
+            let ang = (pos as f64) * freq
+            let (c, s) = (ang.cos() as f32, ang.sin() as f32)
+            let a = v[h * hd + i]
+            let b = v[h * hd + i + hd / 2]
+            v[h * hd + i] = bf16(a * c - b * s)
+            v[h * hd + i + hd / 2] = bf16(a * s + b * c)
+            i += 1
+        }
+        h += 1
+    }
+}
+
+/// 層の区間（ステージ）。区間 [start, end) の層の重みを持つ
+pub struct Stage {
+    pub cfg: Config
+    pub start: usize
+    pub end: usize
+    pub layers: Vec[Layer]
+}
+
+/// セッション（KV キャッシュ）
+pub struct Session {
+    /// 層ごとの K・V（位置ごとに kv_heads × head_dim）
+    keys: Vec[Vec[Vec[f32]]]
+    vals: Vec[Vec[Vec[f32]]]
+    pub pos: usize
+    pub max_ctx: usize
+}
+
+impl Stage {
+    pub fn new(cfg: Config, start: usize, layers: Vec[Layer]) -> Stage {
+        let n = layers.len()
+        Stage { cfg: cfg, start: start, end: start + n, layers: layers }
+    }
+    pub fn open_session(&self, max_ctx: usize) -> Session {
+        let mut k = Vec.new()
+        let mut v = Vec.new()
+        let mut i = 0usize
+        while i < self.layers.len() { k.push(Vec.new()); v.push(Vec.new()); i += 1 }
+        Session { keys: k, vals: v, pos: 0, max_ctx: max_ctx }
+    }
+
+    /// 1 トークン分の活性値を自分の層に通す
+    pub fn forward(&self, s: &mut Session, x: &Vec[f32]) -> Result[Vec[f32], Error] {
+        if x.len() != self.cfg.hidden { return Err(ai("bad-activation-shape")) }
+        if s.pos >= s.max_ctx { return Err(ai("context-full")) }
+        let mut h = x.clone()
+        let mut li = 0usize
+        while li < self.layers.len() {
+            h = self.layer_forward(li, s, &h)
+            li += 1
+        }
+        s.pos += 1
+        Ok(h)
+    }
+
+    /// 切り替え時：それまでの入力を再計算して途中状態を作り直す（詳細設計書 5.2 の recompute）
+    pub fn recompute(&self, s: &mut Session, history: &Vec[Vec[f32]]) -> Result[(), Error] {
+        for x in history.iter() { let _ = self.forward(s, x)? }
+        Ok(())
+    }
+
+    fn layer_forward(&self, li: usize, s: &mut Session, x: &Vec[f32]) -> Vec[f32] {
+        let c = self.cfg
+        let l = &self.layers[li]
+        let hd = c.head_dim
+        let theta = (c.rope_theta_milli as f64) / 1000.0
+        // 注意（GQA）
+        let n = rmsnorm(x.as_slice(), &l.attn_norm)
+        let mut q = l.wq.matvec(n.as_slice())
+        let mut k = l.wk.matvec(n.as_slice())
+        let v = l.wv.matvec(n.as_slice())
+        rope(&mut q, c.heads, hd, s.pos, theta)
+        rope(&mut k, c.kv_heads, hd, s.pos, theta)
+        s.keys[li].push(k)
+        s.vals[li].push(v)
+        let t = s.keys[li].len()
+        let group = c.heads / c.kv_heads
+        let mut att = Vec.repeat_value(0.0f32, c.heads * hd)
+        let scale = 1.0f32 / ((hd as f64).sqrt() as f32)
+        let mut hh = 0usize
+        while hh < c.heads {
+            let kvh = hh / group
+            let mut scores = Vec.with_capacity(t)
+            let mut mx = -1.0e30f32
+            let mut p = 0usize
+            while p < t {
+                let mut d = 0.0f32
+                let mut i = 0usize
+                while i < hd { d = d + q[hh * hd + i] * s.keys[li][p][kvh * hd + i]; i += 1 }
+                let sc = d * scale
+                if sc > mx { mx = sc }
+                scores.push(sc)
+                p += 1
+            }
+            let mut sum = 0.0f32
+            p = 0
+            while p < t { scores[p] = (scores[p] - mx).exp(); sum = sum + scores[p]; p += 1 }
+            p = 0
+            while p < t {
+                let w = scores[p] / sum
+                let mut i = 0usize
+                while i < hd { att[hh * hd + i] = att[hh * hd + i] + w * s.vals[li][p][kvh * hd + i]; i += 1 }
+                p += 1
+            }
+            hh += 1
+        }
+        let mut i = 0usize
+        while i < att.len() { att[i] = bf16(att[i]); i += 1 }
+        let o = l.wo.matvec(att.as_slice())
+        let mut h = Vec.with_capacity(c.hidden)
+        i = 0
+        while i < c.hidden { h.push(bf16(x[i] + o[i])); i += 1 }
+        // MoE（上位 k 個の専門家）
+        let n2 = rmsnorm(h.as_slice(), &l.ffn_norm)
+        let logits = l.router.matvec(n2.as_slice())
+        let chosen = top_k(&logits, c.top_k)
+        let mut mx = -1.0e30f32
+        for e in chosen.iter() { if logits[*e] > mx { mx = logits[*e] } }
+        let mut wsum = 0.0f32
+        let mut ws = Vec.new()
+        for e in chosen.iter() { let w = (logits[*e] - mx).exp(); ws.push(w); wsum = wsum + w }
+        let mut ffn = Vec.repeat_value(0.0f32, c.hidden)
+        let mut ci = 0usize
+        while ci < chosen.len() {
+            let ex = &l.experts[chosen[ci]]
+            let g = ex.gate.matvec(n2.as_slice())
+            let u = ex.up.matvec(n2.as_slice())
+            let mut a = Vec.with_capacity(g.len())
+            let mut j = 0usize
+            while j < g.len() { a.push(bf16(silu(g[j]) * u[j])); j += 1 }
+            let d = ex.down.matvec(a.as_slice())
+            let w = ws[ci] / wsum
+            j = 0
+            while j < c.hidden { ffn[j] = ffn[j] + w * d[j]; j += 1 }
+            ci += 1
+        }
+        i = 0
+        while i < c.hidden { h[i] = bf16(h[i] + ffn[i]); i += 1 }
+        h
+    }
+}
+
+/// 値の大きい順に k 個の番号（同点は番号の小さい方）
+pub fn top_k(v: &Vec[f32], k: usize) -> Vec[usize] {
+    let mut out = Vec.new()
+    while out.len() < k && out.len() < v.len() {
+        let mut best = 0usize
+        let mut found = false
+        let mut i = 0usize
+        while i < v.len() {
+            if !out.contains(&i) && (!found || v[i] > v[best]) { best = i; found = true }
+            i += 1
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// 最大値の番号（貪欲な生成）
+pub fn argmax(v: &Vec[f32]) -> usize { top_k(v, 1)[0] }
+
+/// 計算結果の一致判定（詳細設計書 5.6）：コサイン類似度 0.999 以上かつ要素ごとの相対誤差の最大値 1% 以下
+pub fn outputs_match(a: &Vec[f32], b: &Vec[f32], min_cos: f64, max_rel: f64) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let mut dot = 0.0f64
+    let mut na = 0.0f64
+    let mut nb = 0.0f64
+    let mut scale = 0.0f64
+    let mut i = 0usize
+    while i < a.len() {
+        let x = a[i] as f64
+        let y = b[i] as f64
+        dot += x * y
+        na += x * x
+        nb += y * y
+        if x.abs() > scale { scale = x.abs() }
+        i += 1
+    }
+    if na == 0.0 || nb == 0.0 { return na == nb }
+    let cos = dot / (na.sqrt() * nb.sqrt())
+    if cos < min_cos { return false }
+    // 0 に近い要素で相対誤差が暴れないよう、分母は max(|x|, 全体の最大値の 1%)
+    i = 0
+    while i < a.len() {
+        let x = a[i] as f64
+        let y = b[i] as f64
+        let den = if x.abs() > scale * 0.01 { x.abs() } else { scale * 0.01 }
+        if (x - y).abs() / den > max_rel { return false }
+        i += 1
+    }
+    true
+}
+
+/// 活性値の転送形式（bf16 の配列）
+pub fn encode_activations(x: &Vec[f32]) -> Vec[u8] {
+    let mut o = Vec.new()
+    put_vec(&mut o, x)
+    o
+}
+pub fn decode_activations(b: &[]u8) -> Result[Vec[f32], Error] {
+    let mut p = 0usize
+    get_vec(b, &mut p)
+}
+
+// ---------------- 試験 ----------------
+
+@test
+fn bf16_and_quantization() {
+    assert(bf16(1.0f32) == 1.0f32)
+    assert(bf16(1.00390625f32) == 1.0f32)
+    assert(from_bf16_bits(to_bf16_bits(3.140625f32)) == 3.140625f32)
+    let mut rng = Prng.new(b"q")
+    let mut w = Vec.new()
+    let mut i = 0
+    while i < 64 * 32 { w.push(rng.unit_f32()); i += 1 }
+    let m = QMatrix.quantize(64, 32, &w)
+    // 4 ビット量子化の誤差はグループの最大値の 1/14 程度まで
+    let mut maxerr = 0.0f32
+    i = 0
+    while i < 64 * 32 { let e = (m.get(i / 32, i % 32) - w[i as usize]).abs(); if e > maxerr { maxerr = e }; i += 1 }
+    assert(maxerr < 0.08f32)
+    let mut enc = Vec.new()
+    m.encode(&mut enc)
+    let mut p = 0usize
+    let d = QMatrix.decode(enc.as_slice(), &mut p).unwrap()
+    assert(d.q == m.q && d.scales == m.scales)
+}
+
+@test
+fn pipeline_split_equals_single_stage_and_recompute_restores_state() {
+    let cfg = Config.tiny()
+    let (ends, layers) = random_model(&cfg, b"tiny-qwen-moe")
+    // 層の符号化・復号（チャンク）
+    let l0 = Layer.decode(layers[0].encode().as_slice()).unwrap()
+    assert(l0.wq.q == layers[0].wq.q)
+    let full = Stage.new(cfg, 0, layers.clone())
+    let s1 = Stage.new(cfg, 0, Vec.from_slice(&layers[0..2]))
+    let s2 = Stage.new(cfg, 2, Vec.from_slice(&layers[2..4]))
+    let mut sf = full.open_session(32)
+    let mut a = s1.open_session(32)
+    let mut b = s2.open_session(32)
+    let toks = [72usize, 105usize, 33usize, 10usize, 84usize]
+    let mut hist2 = Vec.new()
+    let mut last = Vec.new()
+    for t in toks.iter() {
+        let x = ends.embed_token(*t)
+        let y_full = full.forward(&mut sf, &x).unwrap()
+        let mid = s1.forward(&mut a, &x).unwrap()
+        hist2.push(mid.clone())
+        // 転送形式を通しても同じ
+        let wire = decode_activations(encode_activations(&mid).as_slice()).unwrap()
+        let y_split = s2.forward(&mut b, &wire).unwrap()
+        assert(y_full == y_split)
+        last = y_split
+    }
+    let logits = ends.logits(last.as_slice())
+    assert(logits.len() == cfg.vocab)
+    // 予備ノード：それまでの入力を再計算すれば、同じ続きを出せる
+    let backup = Stage.new(cfg, 2, Vec.from_slice(&layers[2..4]))
+    let mut bs = backup.open_session(32)
+    backup.recompute(&mut bs, &hist2).unwrap()
+    assert(bs.pos == 5)
+    let x5 = s1.forward(&mut a, &ends.embed_token(65)).unwrap()
+    assert(backup.forward(&mut bs, &x5).unwrap() == s2.forward(&mut b, &x5).unwrap())
+    // 一致判定
+    assert(outputs_match(&last, &last, 0.999, 0.01))
+    let mut off = last.clone()
+    off[0] = off[0] + 10.0f32
+    assert(!outputs_match(&last, &off, 0.999, 0.01))
+    assert(top_k(&Vec.from_slice(&[0.1f32, 0.9f32, 0.5f32, 0.9f32]), 2) == Vec.from_slice(&[1usize, 3usize]))
+}

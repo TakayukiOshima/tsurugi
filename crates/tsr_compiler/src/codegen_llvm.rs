@@ -38,6 +38,7 @@ pub struct LlvmGen<'a> {
     str_cache: HashMap<Vec<u8>, String>,
     nglobal: u32,
     const_cache: HashMap<*const ConstAlloc, String>,
+    static_cache: HashMap<DefId, String>,
     pub errors: Vec<String>,
     glue_needed: HashSet<Ty>,
     defined: HashSet<String>,
@@ -90,6 +91,7 @@ impl<'a> LlvmGen<'a> {
             str_cache: HashMap::new(),
             nglobal: 0,
             const_cache: HashMap::new(),
+            static_cache: HashMap::new(),
             errors: vec![],
             glue_needed: HashSet::new(),
             defined: HashSet::new(),
@@ -118,6 +120,33 @@ impl<'a> LlvmGen<'a> {
         name
     }
 
+    /// static 項目のグローバル変数（書込み可能）。初期値はコンパイル時に評価する
+    pub fn static_global(&mut self, d: DefId) -> String {
+        if let Some(g) = self.static_cache.get(&d) {
+            return g.clone();
+        }
+        let def = self.tcx.def(d);
+        let name = format!("@\"{}\"", self.tcx.static_sym(d));
+        self.static_cache.insert(d, name.clone());
+        let a = match crate::interp::eval_const_item(self.tcx, d, &empty_substs()) {
+            Ok(cv) => cv.alloc.clone(),
+            Err(()) => {
+                self.errors.push(format!("failed to evaluate the initializer of static `{}`", def.name));
+                Rc::new(ConstAlloc { bytes: vec![0], relocs: vec![], align: 1 })
+            }
+        };
+        let align = a.align.max(def.attr_int("align").unwrap_or(1) as u64).max(1);
+        let linkage = if def.has_attr("export") { "dso_local global" } else { "internal global" };
+        let section = def.attr_str("section").map(|s| format!(", section \"{}\"", s)).unwrap_or_default();
+        if a.relocs.is_empty() && a.bytes.iter().all(|b| *b == 0) {
+            let _ = writeln!(self.globals, "{} = {} [{} x i8] zeroinitializer{}, align {}", name, linkage, a.bytes.len().max(1), section, align);
+        } else {
+            let (tys, parts) = self.const_parts(&a);
+            let _ = writeln!(self.globals, "{} = {} <{{ {} }}> <{{ {} }}>{}, align {}", name, linkage, tys.join(", "), parts.join(", "), section, align);
+        }
+        name
+    }
+
     /// 評価済み定数の領域をグローバル変数として出力する
     fn const_global(&mut self, a: &Rc<ConstAlloc>) -> String {
         let key = Rc::as_ptr(a);
@@ -127,6 +156,19 @@ impl<'a> LlvmGen<'a> {
         let name = format!("@.const.{}", self.nglobal);
         self.nglobal += 1;
         self.const_cache.insert(key, name.clone());
+        let (tys, parts) = self.const_parts(a);
+        let _ = writeln!(
+            self.globals,
+            "{} = private unnamed_addr constant <{{ {} }}> <{{ {} }}>, align {}",
+            name,
+            tys.join(", "),
+            parts.join(", "),
+            a.align.max(1)
+        );
+        name
+    }
+
+    fn const_parts(&mut self, a: &Rc<ConstAlloc>) -> (Vec<String>, Vec<String>) {
         // 再配置（ポインタ）の位置で区切って構造体として出力する
         let mut parts: Vec<String> = vec![];
         let mut tys: Vec<String> = vec![];
@@ -152,15 +194,12 @@ impl<'a> LlvmGen<'a> {
             tys.push(format!("[{} x i8]", a.bytes.len() - pos));
             parts.push(format!("[{} x i8] {}", a.bytes.len() - pos, llvm_bytes(&a.bytes[pos..])));
         }
-        let _ = writeln!(
-            self.globals,
-            "{} = private unnamed_addr constant <{{ {} }}> <{{ {} }}>, align {}",
-            name,
-            tys.join(", "),
-            parts.join(", "),
-            a.align.max(1)
-        );
-        name
+        (tys, parts)
+    }
+
+    /// フリースタンディングの出力か（C ランタイムなし）
+    pub fn bare(&self) -> bool {
+        self.tcx.opts.freestanding && !self.tcx.opts.test_mode
     }
 
     pub fn fn_sym(&self, inst: &Instance) -> String {
@@ -340,19 +379,42 @@ impl<'a> LlvmGen<'a> {
         }
         let mut out = String::new();
         out.push_str("; Tsurugi が生成した LLVM IR\n");
-        out.push_str("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+        let triple = if self.tcx.opts.target_triple.is_empty() || self.tcx.opts.test_mode { "x86_64-pc-linux-gnu" } else { self.tcx.opts.target_triple.as_str() };
+        let _ = writeln!(out, "target triple = \"{}\"\n", triple);
         out.push_str(&self.globals);
         out.push('\n');
-        out.push_str(&self.decl_text);
+        // 同じ記号をこのモジュールで定義している外部関数（@export で C の関数を自分で用意した場合など）は宣言しない
+        let mut defs_here: HashSet<String> = HashSet::new();
+        for l in self.fns.lines().chain(entry.lines()) {
+            if l.starts_with("define") {
+                if let Some(sym) = l.split('@').nth(1).and_then(|r| r.split('(').next()) {
+                    defs_here.insert(sym.trim_matches('"').to_string());
+                }
+            }
+        }
+        for line in self.decl_text.lines() {
+            let sym = line.split('@').nth(1).and_then(|r| r.split('(').next()).unwrap_or("").trim_matches('"');
+            if !(line.starts_with("declare") && defs_here.contains(sym)) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
-        out.push_str("declare void @tsr_panic_bounds(i64, i64, ptr, i64) noreturn nounwind cold\n");
-        out.push_str("declare void @tsr_panic_msg(ptr, i64, ptr, i64) noreturn nounwind cold\n");
+        if !self.bare() {
+            out.push_str("declare void @tsr_panic_bounds(i64, i64, ptr, i64) noreturn nounwind cold\n");
+            out.push_str("declare void @tsr_panic_msg(ptr, i64, ptr, i64) noreturn nounwind cold\n");
+        }
         out.push('\n');
         out.push_str(&self.fns);
         out.push_str(entry);
-        out.push_str("\nattributes #0 = { nounwind }\n");
+        // UEFI（Windows 形式）では __chkstk を持たないため、スタックの探査呼出しを出さない
+        if triple.contains("windows") {
+            out.push_str("\nattributes #0 = { nounwind \"no-stack-arg-probe\" }\n");
+        } else {
+            out.push_str("\nattributes #0 = { nounwind }\n");
+        }
         out
     }
 }
@@ -710,6 +772,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 }
             }
             ConstKind::Value(cv) => self.const_value(cv, &ty),
+            ConstKind::StaticAddr(d) => V::Scalar(Prim::Ptr, self.g.static_global(*d)),
         }
     }
 
@@ -862,6 +925,25 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let r = self.place(p);
                 let d = self.discr_of(&r);
                 self.store(Prim::I32, &d, &dst.ptr);
+            }
+            Rvalue::InlineAsm(tpl, cons, ops) => {
+                let mut argv = vec![];
+                for o in ops {
+                    let t = self.operand_ty(o);
+                    let p = self.layout(&t).scalar.unwrap_or(Prim::I64);
+                    let v = self.operand(o);
+                    let x = self.to_scalar(&v, p);
+                    argv.push(format!("{} {}", p.llvm(), x));
+                }
+                let esc = |s: &str| s.replace('\\', "\\5C").replace('"', "\\22").replace('\n', "\\0A");
+                if cons.starts_with('=') {
+                    let r = self.tmp();
+                    self.emit(&format!("{} = call i64 asm sideeffect \"{}\", \"{}\"({})", r, esc(tpl), esc(cons), argv.join(", ")));
+                    self.store(Prim::I64, &r, &dst.ptr);
+                } else {
+                    self.emit(&format!("call void asm sideeffect \"{}\", \"{}\"({})", esc(tpl), esc(cons), argv.join(", ")));
+                    self.store(Prim::I64, "0", &dst.ptr);
+                }
             }
             Rvalue::Repeat(o, n) => {
                 let et = match dst.ty.kind() {
@@ -1508,7 +1590,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
             }
             "forget" => {}
             "abort" => {
-                self.g.declare("declare void @tsr_abort() nounwind noreturn");
+                if !self.g.bare() {
+                    self.g.declare("declare void @tsr_abort() nounwind noreturn");
+                }
                 self.emit("call void @tsr_abort()");
             }
             "is_comptime" => self.store(Prim::I8, "0", &dst.ptr),
@@ -1552,8 +1636,89 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     None => {}
                 }
             }
+            "volatile_load" | "atomic_load" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let l = self.layout(&ty0);
+                let sp = l.scalar.unwrap_or(Prim::I64);
+                let t = self.tmp();
+                if name == "volatile_load" {
+                    self.emit(&format!("{} = load volatile {}, ptr {}, align {}", t, sp.llvm(), p, l.align));
+                } else {
+                    let o = match ord_of(substs) { 1 => 0, 3 => 2, x => x };
+                    self.emit(&format!("{} = load atomic {}, ptr {} {}, align {}", t, sp.llvm(), p, llvm_ord(o), l.size));
+                }
+                self.store(sp, &t, &dst.ptr);
+            }
+            "volatile_store" | "atomic_store" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let l = self.layout(&ty0);
+                let sp = l.scalar.unwrap_or(Prim::I64);
+                let vv = self.operand(&args[1]);
+                let v = self.to_scalar(&vv, sp);
+                if name == "volatile_store" {
+                    self.emit(&format!("store volatile {} {}, ptr {}, align {}", sp.llvm(), v, p, l.align));
+                } else {
+                    let o = match ord_of(substs) { 2 => 0, 3 => 1, x => x };
+                    self.emit(&format!("store atomic {} {}, ptr {} {}, align {}", sp.llvm(), v, p, llvm_ord(o), l.size));
+                }
+            }
+            "atomic_swap" | "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and" | "atomic_fetch_or" | "atomic_fetch_xor" => {
+                let op = match name {
+                    "atomic_swap" => "xchg",
+                    "atomic_fetch_add" => "add",
+                    "atomic_fetch_sub" => "sub",
+                    "atomic_fetch_and" => "and",
+                    "atomic_fetch_or" => "or",
+                    _ => "xor",
+                };
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let vv = self.operand(&args[1]);
+                let v = self.to_scalar(&vv, sp);
+                let t = self.tmp();
+                self.emit(&format!("{} = atomicrmw {} ptr {}, {} {} {}", t, op, p, sp.llvm(), v, llvm_ord(ord_of(substs))));
+                self.store(sp, &t, &dst.ptr);
+            }
+            "atomic_cas" => {
+                let pv = self.operand(&args[0]);
+                let p = self.to_scalar(&pv, Prim::Ptr);
+                let sp = self.layout(&ty0).scalar.unwrap_or(Prim::I64);
+                let ov = self.operand(&args[1]);
+                let o = self.to_scalar(&ov, sp);
+                let nv = self.operand(&args[2]);
+                let n = self.to_scalar(&nv, sp);
+                let so = ord_of(substs);
+                let fo = match so { 1 => 0, 3 => 2, x => x };
+                let pair = self.tmp();
+                self.emit(&format!("{} = cmpxchg ptr {}, {} {}, {} {} {} {}", pair, p, sp.llvm(), o, sp.llvm(), n, llvm_ord(so), llvm_ord(fo)));
+                let t = self.tmp();
+                self.emit(&format!("{} = extractvalue {{ {}, i1 }} {}, 0", t, sp.llvm(), pair));
+                self.store(sp, &t, &dst.ptr);
+            }
+            "fence" => {
+                let o = match ord_of(substs) { 0 => 4, x => x };
+                self.emit(&format!("fence {}", llvm_ord(o)));
+            }
             other => self.g.errors.push(format!("unknown intrinsic `{}`", other)),
         }
+    }
+}
+
+/// 組込み関数の値引数（メモリオーダリング）
+fn ord_of(substs: &Substs) -> u8 {
+    substs.iter().find_map(|a| if let GenericArg::Const(Const::Val(v)) = a { Some(*v as u8) } else { None }).unwrap_or(4)
+}
+
+fn llvm_ord(o: u8) -> &'static str {
+    match o {
+        0 => "monotonic",
+        1 => "release",
+        2 => "acquire",
+        3 => "acq_rel",
+        _ => "seq_cst",
     }
 }
 
@@ -1606,6 +1771,123 @@ pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Insta
             gen.fn_sym(&pi)
         );
     }
+    s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
+    s
+}
+
+/// フリースタンディング用の補助：パニックの入口と、LLVM が暗黙に呼ぶ mem* 関数（C ランタイムの代わり）
+/// フリースタンディングで main を持つプログラムの `i32 tsr_main()`（戻り値が () の main のみ）
+pub fn freestanding_main(gen: &mut LlvmGen, main: &Instance) -> String {
+    let sym = gen.fn_sym(main);
+    let body = gen.tcx.instance_mir(main).unwrap();
+    let rt = mono_ty(gen.tcx, body.return_ty(), &main.substs);
+    if !gen.layout(&rt).is_zst() {
+        gen.errors.push("a freestanding `main` must return `()`".into());
+        return String::new();
+    }
+    format!("\ndefine i32 @tsr_main() #0 {{\nentry:\n  call void {}()\n  ret i32 0\n}}\n", sym)
+}
+
+pub fn freestanding_support(gen: &mut LlvmGen) -> String {
+    let mut s = String::new();
+    let Some(p) = gen.tcx.lang("panic_impl") else { return s };
+    let ph = gen.fn_sym(&Instance::item(p, empty_substs()));
+    // パニックは利用者の @panic_handler(msg: &str, loc: &str) -> ! に渡す
+    let _ = writeln!(
+        s,
+        "define internal void @tsr_rt_panic(ptr %m, i64 %ml, ptr %l, i64 %ll) #0 {{\nentry:\n  %a = alloca [16 x i8], align 8\n  %b = alloca [16 x i8], align 8\n  store ptr %m, ptr %a\n  %a1 = getelementptr inbounds i8, ptr %a, i64 8\n  store i64 %ml, ptr %a1\n  store ptr %l, ptr %b\n  %b1 = getelementptr inbounds i8, ptr %b, i64 8\n  store i64 %ll, ptr %b1\n  call void {}(ptr %a, ptr %b)\n  unreachable\n}}",
+        ph
+    );
+    let bounds = gen.str_global(b"index out of bounds");
+    let abort = gen.str_global(b"abort");
+    let _ = writeln!(s, "define internal void @tsr_panic_bounds(i64 %i, i64 %n, ptr %l, i64 %ll) #0 {{\nentry:\n  call void @tsr_rt_panic(ptr {}, i64 19, ptr %l, i64 %ll)\n  unreachable\n}}", bounds);
+    let _ = writeln!(s, "define internal void @tsr_panic_msg(ptr %m, i64 %ml, ptr %l, i64 %ll) #0 {{\nentry:\n  call void @tsr_rt_panic(ptr %m, i64 %ml, ptr %l, i64 %ll)\n  unreachable\n}}");
+    let _ = writeln!(s, "define internal void @tsr_abort() #0 {{\nentry:\n  call void @tsr_rt_panic(ptr {}, i64 5, ptr {}, i64 0)\n  unreachable\n}}", abort, abort);
+    // バイト単位の素朴な実装。no-builtins で自分自身の呼出しに置き換えられるのを防ぐ
+    s.push_str(r#"
+define weak ptr @memcpy(ptr %d, ptr %s, i64 %n) #1 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %done
+body:
+  %sp = getelementptr i8, ptr %s, i64 %i
+  %dp = getelementptr i8, ptr %d, i64 %i
+  %v = load i8, ptr %sp
+  store i8 %v, ptr %dp
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret ptr %d
+}
+define weak ptr @memset(ptr %d, i32 %c, i64 %n) #1 {
+entry:
+  %b = trunc i32 %c to i8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %k = icmp ult i64 %i, %n
+  br i1 %k, label %body, label %done
+body:
+  %dp = getelementptr i8, ptr %d, i64 %i
+  store i8 %b, ptr %dp
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret ptr %d
+}
+define weak ptr @memmove(ptr %d, ptr %s, i64 %n) #1 {
+entry:
+  %lt = icmp ult ptr %d, %s
+  br i1 %lt, label %fwd, label %bwd
+fwd:
+  %r = call ptr @memcpy(ptr %d, ptr %s, i64 %n)
+  ret ptr %d
+bwd:
+  br label %bloop
+bloop:
+  %j = phi i64 [ %n, %bwd ], [ %j1, %bbody ]
+  %z = icmp eq i64 %j, 0
+  br i1 %z, label %done, label %bbody
+bbody:
+  %j1 = sub i64 %j, 1
+  %sp = getelementptr i8, ptr %s, i64 %j1
+  %dp = getelementptr i8, ptr %d, i64 %j1
+  %v = load i8, ptr %sp
+  store i8 %v, ptr %dp
+  br label %bloop
+done:
+  ret ptr %d
+}
+define weak i32 @memcmp(ptr %a, ptr %b, i64 %n) #1 {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %eq
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %x = load i8, ptr %ap
+  %y = load i8, ptr %bp
+  %ne = icmp ne i8 %x, %y
+  %i1 = add i64 %i, 1
+  br i1 %ne, label %diff, label %next
+next:
+  br label %loop
+diff:
+  %xz = zext i8 %x to i32
+  %yz = zext i8 %y to i32
+  %r = sub i32 %xz, %yz
+  ret i32 %r
+eq:
+  ret i32 0
+}
+attributes #1 = { nounwind "no-builtins" }
+"#);
     s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
     s
 }
