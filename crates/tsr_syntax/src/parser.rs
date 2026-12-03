@@ -797,7 +797,30 @@ impl<'a> Parser<'a> {
             } else {
                 self.ident()?
             };
-            let args = if self.at(K::LBracket) { Some(self.generic_args()?) } else { None };
+            let args = if self.at(K::LBracket) {
+                Some(self.generic_args()?)
+            } else if self.at(K::LParen) && matches!(ident.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                // 糖衣構文 `Fn(A, B) -> R` は `Fn[(A, B), R]` を表す
+                let plo = self.span();
+                self.bump();
+                let mut params = vec![];
+                while !self.at(K::RParen) {
+                    params.push(self.ty()?);
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                self.expect(K::RParen)?;
+                let args_ty = Type { kind: TypeKind::Tuple(params), span: plo.to(self.prev_span()) };
+                let ret = if self.eat(K::Arrow) {
+                    self.ty()?
+                } else {
+                    Type { kind: TypeKind::Tuple(vec![]), span: self.prev_span() }
+                };
+                Some(vec![GenericArg::Type(args_ty), GenericArg::Type(ret)])
+            } else {
+                None
+            };
             segments.push(PathSegment { ident, args });
             if self.at(K::Dot) && matches!(self.peek_n(1), K::Ident | K::RawIdent) {
                 self.bump();
@@ -1439,6 +1462,15 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> PResult<Expr> {
         let t = self.tok();
         let lo = t.span;
+        // `move |x| …`：move は文脈依存の語（クロージャの前でだけ意味を持つ）
+        if t.kind == K::Ident && self.text_of(t) == "move" && matches!(self.peek_n(1), K::Pipe | K::OrOr) {
+            self.bump();
+            let mut c = self.primary()?;
+            if let ExprKind::Closure { is_move, .. } = &mut c.kind {
+                *is_move = true;
+            }
+            return Ok(Expr { kind: c.kind, span: lo.to(self.prev_span()) });
+        }
         let kind = match t.kind {
             K::Int => {
                 self.bump();
@@ -1673,9 +1705,21 @@ impl<'a> Parser<'a> {
                     let sp = b.span;
                     Expr { kind: ExprKind::Block(b), span: sp }
                 } else {
-                    self.expr()?
+                    let blo = self.span();
+                    let e = self.expr()?;
+                    // 本体には代入を直接書ける（`|x| total += x`、値は ()）
+                    match Self::assign_op(self.peek()) {
+                        Some(op) => {
+                            self.bump();
+                            let rhs = self.expr()?;
+                            let sp = blo.to(self.prev_span());
+                            let st = Stmt::Assign { lhs: e, op, rhs, span: sp };
+                            Expr { kind: ExprKind::Block(Block { stmts: vec![st], tail: None, span: sp }), span: sp }
+                        }
+                        None => e,
+                    }
                 };
-                ExprKind::Closure { params, ret, body: Box::new(body) }
+                ExprKind::Closure { params, ret, body: Box::new(body), is_move: false }
             }
             _ => {
                 self.expected("expression");

@@ -1,0 +1,7 @@
+// expect: error E3011
+// §5.11 不変変数を変更するクロージャ
+fn main() {
+    let c = 0
+    let mut f = || c += 1
+    f()
+}

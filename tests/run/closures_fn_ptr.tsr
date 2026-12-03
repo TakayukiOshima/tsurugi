@@ -1,0 +1,9 @@
+// §5.11 捕捉しないクロージャから関数ポインタへの型強制
+fn run(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+fn main() {
+    let f = |x: i32| x + 1
+    let g: fn(i32) -> i32 = f
+    println("{} {} {}", f(1), g(2), run(f, 3))
+    let table: [2]fn(i32) -> i32 = [|x| x * 2, |x| x * 3]
+    println("{}", table[1](5))
+}

@@ -1,0 +1,7 @@
+// expect: error E2054
+// §5.11 変数を捕捉するクロージャは関数ポインタに変換できない
+fn run(f: fn(i32) -> i32, x: i32) -> i32 { f(x) }
+fn main() {
+    let k = 2
+    println("{}", run(|x| x * k, 3))
+}

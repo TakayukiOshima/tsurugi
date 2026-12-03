@@ -5,6 +5,19 @@ pub trait Drop {
     fn drop(&mut self)
 }
 
+/// 値で1回だけ呼び出せる（捕捉した値を消費してよい）。`FnOnce(A, B) -> R` は `FnOnce[(A, B), R]` の糖衣構文
+/// 実装はコンパイラが与える：クロージャ・関数・関数ポインタと、それらへの参照
+@lang("FnOnce")
+pub trait FnOnce[Args, R] {}
+
+/// 可変参照を通して何度でも呼び出せる（捕捉した値を書き換えてよい）
+@lang("FnMut")
+pub trait FnMut[Args, R]: FnOnce[Args, R] {}
+
+/// 共有参照を通して何度でも呼び出せる
+@lang("Fn")
+pub trait Fn[Args, R]: FnMut[Args, R] {}
+
 @lang("Deref")
 pub trait Deref {
     type Target

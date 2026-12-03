@@ -87,12 +87,105 @@ impl Tcx {
         Instance::item(d, substs)
     }
 
+    /// 単相化した本体。クロージャ・Fn 境界を持つ値の呼出しは、具体的な型に応じた呼出しに置き換える
     pub fn instance_mir(&self, inst: &Instance) -> Option<Rc<Body>> {
-        match &inst.kind {
+        let raw = match &inst.kind {
             InstKind::Item(d) => self.mir.get(d).cloned(),
             InstKind::Closure(d, e) => self.mir_sub.get(&(*d, *e)).cloned(),
             _ => None,
+        }?;
+        if !has_closure_calls(self, &raw) {
+            return Some(raw);
         }
+        if let Some(b) = self.mono_bodies.borrow().get(inst) {
+            return Some(b.clone());
+        }
+        let b = Rc::new(self.expand_closure_calls(&raw, &inst.substs));
+        self.mono_bodies.borrow_mut().insert(inst.clone(), b.clone());
+        Some(b)
+    }
+
+    /// 定数・comptime ブロックなど、インスタンスを持たない本体の単相化
+    pub fn mono_body(&self, raw: &Rc<Body>, substs: &Substs) -> Rc<Body> {
+        if !has_closure_calls(self, raw) {
+            return raw.clone();
+        }
+        Rc::new(self.expand_closure_calls(raw, substs))
+    }
+
+    /// クロージャ呼出しの展開（単相化後に型が具体的になってから行う）：
+    /// - 呼び出す値の参照を外して、関数・関数ポインタ・クロージャのどれかを求める
+    /// - クロージャは本体を直接呼ぶ。環境を持つなら第1引数に渡す（Fn・FnMut は環境への参照、FnOnce は環境の値）
+    /// - Fn・FnMut のクロージャを値で呼ぶ（FnOnce として使う）場合は、呼出し後に環境を解放する
+    fn expand_closure_calls(&self, raw: &Body, substs: &Substs) -> Body {
+        let mut b = raw.clone();
+        let nblocks = b.blocks.len();
+        for bi in 0..nblocks {
+            let Some(term) = b.blocks[bi].term.clone() else { continue };
+            let TermKind::Call { func, args, dest, target } = &term.kind else { continue };
+            let Some(fp) = func.place() else { continue };
+            let raw_ty = place_ty(&b, self, fp);
+            if !is_closure_callee(&raw_ty) {
+                continue;
+            }
+            let span = term.span;
+            // 参照を外す
+            let mut place = fp.clone();
+            let mut t = mono_ty(self, &raw_ty, substs);
+            let mut last_ref: Option<Place> = None;
+            while let TyKind::Ref(_, _, inner) = t.kind() {
+                last_ref = Some(place.clone());
+                place = place.deref();
+                t = inner.clone();
+            }
+            let mut new_args: Vec<Operand> = vec![];
+            let mut drop_after: Option<Place> = None;
+            let new_func = match t.kind() {
+                TyKind::FnDef(d, s) => Operand::Const(Constant { kind: ConstKind::FnDef(*d, s.clone()), ty: t.clone() }),
+                TyKind::FnPtr(_) => Operand::Copy(place.clone()),
+                TyKind::Closure(cd, ce, cs) => {
+                    let sig = self.closure_sigs.borrow().get(&(*cd, *ce)).cloned().expect("closure signature");
+                    let mut inputs: Vec<Ty> = vec![];
+                    if sig.has_env {
+                        let env_ty = match sig.kind {
+                            ClosureKind::Fn => Ty::mk_ref(Region::Erased, Mutbl::Not, t.clone()),
+                            ClosureKind::FnMut => Ty::mk_ref(Region::Erased, Mutbl::Mut, t.clone()),
+                            ClosureKind::FnOnce => t.clone(),
+                        };
+                        inputs.push(env_ty.clone());
+                        match (sig.kind, &last_ref) {
+                            (ClosureKind::FnOnce, _) => new_args.push(Operand::Move(place.clone())),
+                            (_, Some(r)) => new_args.push(Operand::Copy(r.clone())),
+                            (_, None) => {
+                                // 値で渡された Fn・FnMut のクロージャ：環境への参照を作り、呼出し後に解放する
+                                let r = b.locals.len() as Local;
+                                b.locals.push(LocalDecl { ty: env_ty, mutable: true, name: None, span, is_user: false });
+                                b.blocks[bi].stmts.push(Statement { kind: StmtKind::Assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, place.clone())), span });
+                                new_args.push(Operand::Move(Place::local(r)));
+                                if self.may_need_drop(&t) {
+                                    drop_after = Some(place.clone());
+                                }
+                            }
+                        }
+                    }
+                    inputs.extend(sig.inputs.iter().map(|x| erase_regions(&subst(x, cs))));
+                    let output = erase_regions(&subst(&sig.output, cs));
+                    let fty = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })));
+                    Operand::Const(Constant { kind: ConstKind::Closure(*cd, *ce, cs.clone()), ty: fty })
+                }
+                _ => continue,
+            };
+            new_args.extend(args.iter().cloned());
+            let mut new_target = *target;
+            if let (Some(p), Some(tgt)) = (drop_after, target) {
+                let nb = b.blocks.len() as BB;
+                let is_unsafe = b.blocks[bi].is_unsafe;
+                b.blocks.push(BlockData { stmts: vec![], term: Some(Terminator { kind: TermKind::Drop { place: p, target: *tgt }, span }), is_unsafe });
+                new_target = Some(nb);
+            }
+            b.blocks[bi].term = Some(Terminator { kind: TermKind::Call { func: new_func, args: new_args, dest: dest.clone(), target: new_target }, span });
+        }
+        b
     }
 
     pub fn instance_name(&self, inst: &Instance) -> String {
@@ -175,6 +268,7 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                     }
                 }
                 TyKind::Tuple(v) => stack.extend(v.iter().cloned()),
+                TyKind::Closure(..) => stack.extend(t.closure_upvars().unwrap_or_default()),
                 TyKind::Array(e, _) => stack.push(e.clone()),
                 _ => {}
             }
@@ -255,6 +349,22 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
     }
     let _ = HashMap::<u8, u8>::new();
     MonoItems { fns, drop_glues: glues }
+}
+
+/// 呼び出す値の型が、単相化で解決する必要のあるもの（クロージャ・型引数・それらへの参照）か
+fn is_closure_callee(t: &Ty) -> bool {
+    match t.kind() {
+        TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) => true,
+        TyKind::Ref(_, _, inner) => matches!(inner.kind(), TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::FnDef(..)),
+        _ => false,
+    }
+}
+
+fn has_closure_calls(tcx: &Tcx, b: &Body) -> bool {
+    b.blocks.iter().any(|blk| match blk.term.as_ref().map(|t| &t.kind) {
+        Some(TermKind::Call { func, .. }) => func.place().map(|p| is_closure_callee(&place_ty(b, tcx, p))).unwrap_or(false),
+        _ => false,
+    })
 }
 
 pub fn norm_substs(tcx: &Tcx, s: &Substs) -> Substs {

@@ -46,3 +46,5 @@ borrowck-escaping-local = cannot return a reference to local data `{ $name }`
     .note = return an owned value (e.g. `String`, `Vec`) instead of a reference
 borrowck-lifetime-mismatch = lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required
     .note = add a lifetime annotation that ties the result to the right argument, e.g. `fn f['a](x: &'a T) -> &'a T`
+borrowck-closure-returns-env = a closure cannot return a reference to a variable it captured by value
+    .note = the captured value belongs to the closure and may be dropped when the call ends; capture a reference instead (remove `move`), or return an owned value (for example with `.clone()`)

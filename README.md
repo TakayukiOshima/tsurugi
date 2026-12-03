@@ -101,7 +101,7 @@ cargo test --release
 | スイート | 内容 |
 |---|---|
 | `tests/conformance` | 言語仕様の条項ごとの適合テスト（`// expect: ok` / `// expect: error E3002`） |
-| `tests/borrowck-reject` | 拒否されるべきプログラム 22 件。1件でも通れば失敗 |
+| `tests/borrowck-reject` | 拒否されるべきプログラム 34 件。1件でも通れば失敗 |
 | `tests/ui` | 診断メッセージの日英スナップショット（更新は `TSR_BLESS=1`） |
 | `tests/run` | 同じプログラムを **Cranelift・LLVM・MIR インタプリタ** で実行し出力を照合する差分テスト |
 | tsr_diag | 日本語訳の欠落・未定義のメッセージ ID の検出 |
@@ -135,7 +135,7 @@ cargo test --release
 - クエリベースの増分コンパイル（salsa）は未導入。モジュール単位の並列コンパイルも未実装（現状でも N-P-05 の目標内）。
 - `@derive` はコンパイラが Tsurugi ソースを生成して通常の検査に通す方式。
 - `as` は Rust と同じ意味（設計書のサンプル `n as u16` と両立させるため）。
-- クロージャは捕捉なしのみ（関数ポインタとして扱う）。`dyn Trait` は vtable 未実装のため E2019 で拒否する。
+- クロージャは外側の変数を捕捉できる（共有参照・可変参照・`move` による値、`Fn`/`FnMut`/`FnOnce`）。受け取る関数は単相化される。`dyn Trait`（したがって `dyn Fn`）は vtable 未実装のため E2019 で拒否する。
 - HashMap は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。
 - レジストリはローカルのディレクトリ（`TSR_REGISTRY`）。秘密鍵は OS の鍵ストアではなく `~/.tsurugi/credentials`。
 - comptime では標準ライブラリ内の監査済み unsafe を実行可能とした（利用者コードの unsafe は不可）。

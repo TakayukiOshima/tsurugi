@@ -21,7 +21,7 @@ pub use std.clone.Clone
 pub use std.marker.Copy
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
-pub use std.ops.Drop
+pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
@@ -50,8 +50,10 @@ pub enum Option[T]
 - `pub fn as_ref(&self) -> Option[&T]`
 - `pub fn as_mut(&mut self) -> Option[&mut T]`
 - `pub fn take(&mut self) -> Option[T]`
-- `pub fn map[U](self, f: fn(T) -> U) -> Option[U]`
-- `pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U]`
+- `pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Option[U]`
+- `pub fn and_then[U, F: FnOnce(T) -> Option[U]](self, f: F) -> Option[U]`
+- `pub fn unwrap_or_else[F: FnOnce() -> T](self, f: F) -> T` — None なら f の結果を返す（f は必要なときだけ呼ばれる）
+- `pub fn filter[P: FnOnce(&T) -> bool](self, p: P) -> Option[T]` — p が true を返す Some だけを残す
 
 **`impl[T: std.default.Default] Option[T]`**
 
@@ -78,8 +80,10 @@ pub enum Result[T, E]
 - `pub fn err(self) -> Option[E]`
 - `pub fn unwrap_or(self, default: T) -> T`
 - `pub fn as_ref(&self) -> Result[&T, &E]`
-- `pub fn map[U](self, f: fn(T) -> U) -> Result[U, E]`
-- `pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F]`
+- `pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Result[U, E]`
+- `pub fn map_err[G, F: FnOnce(E) -> G](self, f: F) -> Result[T, G]`
+- `pub fn and_then[U, F: FnOnce(T) -> Result[U, E]](self, f: F) -> Result[U, E]`
+- `pub fn unwrap_or_else[F: FnOnce(E) -> T](self, f: F) -> T` — Err なら f(e) の結果を返す
 
 **`impl[T, E: std.fmt.Debug] Result[T, E]`**
 
@@ -220,6 +224,21 @@ pub trait Drop
 - `fn drop(&mut self)`
 
 ```tsurugi
+pub trait FnOnce[Args, R]
+```
+値で1回だけ呼び出せる（捕捉した値を消費してよい）。`FnOnce(A, B) -> R` は `FnOnce[(A, B), R]` の糖衣構文 実装はコンパイラが与える：クロージャ・関数・関数ポインタと、それらへの参照
+
+```tsurugi
+pub trait FnMut[Args, R]: FnOnce[Args, R]
+```
+可変参照を通して何度でも呼び出せる（捕捉した値を書き換えてよい）
+
+```tsurugi
+pub trait Fn[Args, R]: FnMut[Args, R]
+```
+共有参照を通して何度でも呼び出せる
+
+```tsurugi
 pub trait Deref
 ```
 
@@ -338,11 +357,14 @@ pub trait Iterator
 - `fn step_by(self, step: usize) -> StepBy[Self]`
 - `fn zip[U: Iterator](self, other: U) -> Zip[Self, U]`
 - `fn to_vec(mut self) -> Vec[Self.Item]`
-- `fn map[B](self, f: fn(Self.Item) -> B) -> Map[Self, B]`
-- `fn filter(self, f: fn(&Self.Item) -> bool) -> Filter[Self]`
-- `fn fold[B](mut self, init: B, f: fn(B, Self.Item) -> B) -> B`
-- `fn any(&mut self, f: fn(Self.Item) -> bool) -> bool`
-- `fn all(&mut self, f: fn(Self.Item) -> bool) -> bool`
+- `fn map[B, F: FnMut(Self.Item) -> B](self, f: F) -> Map[Self, F]` — 各要素に f を適用する反復子
+- `fn filter[P: FnMut(&Self.Item) -> bool](self, p: P) -> Filter[Self, P]` — p が true を返す要素だけを返す反復子
+- `fn fold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B`
+- `fn for_each[F: FnMut(Self.Item)](mut self, mut f: F)`
+- `fn any[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
+- `fn all[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
+- `fn find[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — p が true を返す最初の要素
+- `fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize]` — p が true を返す最初の要素の位置
 
 ```tsurugi
 pub trait IntoIterator
@@ -398,19 +420,19 @@ pub struct Zip[A, B]
 - `fn next(&mut self) -> Option[(A.Item, B.Item)]`
 
 ```tsurugi
-pub struct Map[I: Iterator, B]
+pub struct Map[I, F]
 ```
 
-**`impl[I: Iterator, B] Iterator for Map[I, B]`**
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F]`**
 
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
 ```tsurugi
-pub struct Filter[I: Iterator]
+pub struct Filter[I, P]
 ```
 
-**`impl[I: Iterator] Iterator for Filter[I]`**
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P]`**
 
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
@@ -741,6 +763,11 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn split_at(&self, mid: usize) -> (&[]T, &[]T)`
 - `pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T)`
 
+**`impl[T] []T`**
+
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数による並べ替え（安定）。v0.1 の簡易実装（挿入ソート）
+- `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（安定）
+
 **`impl[T: std.cmp.Eq] []T`**
 
 - `pub fn contains(&self, x: &T) -> bool`
@@ -964,6 +991,12 @@ pub struct Vec[T]
 - `pub fn reverse(&mut self)`
 - `pub fn truncate(&mut self, n: usize)`
 - `pub fn iter(&self) -> std.slice.Iter[T]`
+
+**`impl[T] Vec[T]`**
+
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)`
+- `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
 **`impl[T: std.clone.Clone] Vec[T]`**
 

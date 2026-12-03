@@ -506,6 +506,7 @@ impl<'a> Interp<'a> {
                 }
             }
             TyKind::Tuple(v) => v.get(i as usize).cloned().unwrap_or_else(Ty::error),
+            TyKind::Closure(..) => t.closure_upvars().and_then(|v| v.get(i as usize).cloned()).unwrap_or_else(Ty::error),
             _ => mono_ty(self.tcx, fallback, substs),
         }
     }
@@ -651,6 +652,7 @@ impl<'a> Interp<'a> {
                 let s = erase_regions_substs(&subst_substs(s, &f.substs));
                 let body = self.tcx.mir.get(d).cloned();
                 let Some(body) = body else { return self.err("constant has no body", span) };
+                let body = self.tcx.mono_body(&body, &s);
                 self.depth += 1;
                 let r = self.run_body(&body, &s, vec![]);
                 self.depth -= 1;
@@ -659,6 +661,7 @@ impl<'a> Interp<'a> {
             ConstKind::Comptime(d, e, s) => {
                 let s = erase_regions_substs(&subst_substs(s, &f.substs));
                 let Some(body) = self.tcx.mir_sub.get(&(*d, *e)).cloned() else { return self.err("comptime block has no body", span) };
+                let body = self.tcx.mono_body(&body, &s);
                 self.run_body(&body, &s, vec![])?
             }
             ConstKind::Value(cv) => self.import_const(&cv.alloc)?,
@@ -1114,7 +1117,7 @@ impl<'a> Interp<'a> {
         if !self.tcx.may_need_drop(t) {
             return Ok(());
         }
-        match t.kind() {
+        match t.closure_env_tuple().unwrap_or_else(|| t.clone()).kind() {
             TyKind::Adt(d, s) => {
                 if self.tcx.drop_impl_of(*d).is_some() {
                     let dr = self.tcx.lang_item("Drop");
@@ -1478,6 +1481,7 @@ pub fn eval_const_item(tcx: &Tcx, d: DefId, substs: &Substs) -> Result<ConstValu
         return v.clone();
     }
     let Some(body) = tcx.mir.get(&d).cloned() else { return Err(()) };
+    let body = tcx.mono_body(&body, substs);
     let r = eval_body(tcx, &body, substs, &format!("const {}", tcx.def_name(d)), d, tcx.def(d).span);
     tcx.const_values.borrow_mut().insert(key, r.clone());
     r
@@ -1489,6 +1493,7 @@ pub fn eval_comptime_block(tcx: &Tcx, owner: DefId, e: u32, substs: &Substs) -> 
         return v.clone();
     }
     let Some(body) = tcx.mir_sub.get(&(owner, e)).cloned() else { return Err(()) };
+    let body = tcx.mono_body(&body, substs);
     let span = tcx.hir.get(&owner).map(|h| h.expr(e).span).unwrap_or(Span::DUMMY);
     let r = eval_body(tcx, &body, substs, "comptime block", owner, span);
     tcx.comptime_blocks.borrow_mut().insert(key, r.clone());

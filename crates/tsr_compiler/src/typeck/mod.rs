@@ -81,6 +81,50 @@ pub struct IndexOverload {
 pub struct ClosureInfo {
     pub inputs: Vec<Ty>,
     pub output: Ty,
+    /// 捕捉した外側の変数（環境のフィールドの順）
+    pub captures: Vec<Capture>,
+    pub kind: ClosureKind,
+    /// 関数ポインタが期待される位置の、捕捉のないクロージャ（関数ポインタとして作る）
+    pub as_fn_ptr: bool,
+}
+
+/// 外側の変数の捕捉の仕方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// 共有参照 `&x` を環境に入れる
+    ByRef,
+    /// 可変参照 `&mut x` を環境に入れる
+    ByMut,
+    /// 値をムーブ（またはコピー）して環境に入れる
+    ByValue,
+    /// `x: &mut T` の先を再借用した `&mut *x` を環境に入れる（x 自体は可変でなくてよい）
+    Reborrow,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub local: LocalId,
+    pub mode: CaptureMode,
+    /// 環境のフィールドの型
+    pub ty: Ty,
+}
+
+/// クロージャ・Fn 境界を持つ値の呼出しで、呼び出す値をどう渡すか
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallMode {
+    /// `&f` を渡す（Fn）
+    Ref,
+    /// `&mut f` を渡す（FnMut）
+    Mut,
+    /// `f` をムーブして渡す（FnOnce）
+    Value,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureCall {
+    /// 呼び出す値に至るまでに外す参照の数（`f: &F` なら 1）
+    pub derefs: u32,
+    pub mode: CallMode,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,6 +153,8 @@ pub struct TypeckResults {
     /// 末尾の値を捨てるブロック（unit が期待される位置）
     pub discarded_tails: HashSet<ExprId>,
     pub closures: HashMap<ExprId, ClosureInfo>,
+    /// クロージャ・Fn 境界を持つ値の呼出し
+    pub closure_calls: HashMap<ExprId, ClosureCall>,
     pub tainted: bool,
 }
 
@@ -446,6 +492,19 @@ impl<'a> FnCtxt<'a> {
         }
         let tname = self.tcx.def_name(tr.def);
         let mut d = Diagnostic::error("E2020", "typeck-trait-not-impl").arg("ty", self.tcx.ty_str(&st)).arg("trait", &tname).span(span);
+        // クロージャの呼出し方が足りない：どの捕捉が原因かを示す
+        if let (TyKind::Closure(_, idx, _), Some(_)) = (st.kind(), self.tcx.fn_trait_kind(tr.def)) {
+            if let Some(ci) = self.res.closures.get(idx) {
+                let cause = match ci.kind {
+                    ClosureKind::FnOnce => ci.captures.iter().find(|c| c.mode == CaptureMode::ByValue && !self.cap_is_copy(&c.ty)).map(|c| (c.local, "typeck-closure-kind-fnonce")),
+                    ClosureKind::FnMut => ci.captures.iter().find(|c| c.mode != CaptureMode::ByRef).map(|c| (c.local, "typeck-closure-kind-fnmut")),
+                    ClosureKind::Fn => None,
+                };
+                if let Some((l, msg)) = cause {
+                    d = d.arg("name", &self.body.locals[l as usize].name).note(msg);
+                }
+            }
+        }
         if matches!(tname.as_str(), "Debug" | "Clone" | "Eq" | "Ord" | "Copy" | "Default") {
             if let TyKind::Adt(a, _) = st.kind() {
                 if self.tcx.is_user_def(*a) {
@@ -519,6 +578,23 @@ impl<'a> FnCtxt<'a> {
                     }
                 }
                 self.demand_eq(self.span(e), &t, &s);
+            }
+            (TyKind::Closure(_, idx, _), TyKind::FnPtr(sig)) => {
+                let Some(ci) = self.res.closures.get(idx).cloned() else { return };
+                if let Some(c) = ci.captures.first() {
+                    let name = self.body.locals[c.local as usize].name.clone();
+                    self.err(
+                        Diagnostic::error("E2054", "typeck-closure-to-fn-ptr")
+                            .arg("name", &name)
+                            .span(self.span(e))
+                            .note("typeck-closure-to-fn-ptr.note"),
+                    );
+                    return;
+                }
+                let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs: ci.inputs.clone(), output: ci.output.clone(), abi_c: sig.abi_c })));
+                if self.demand_eq(self.span(e), &t, &fp) {
+                    self.add_adjust(e, Adjust::ReifyFnPtr(fp.clone()));
+                }
             }
             (TyKind::FnDef(d, substs), TyKind::FnPtr(sig)) => {
                 if let Some((inputs, output)) = self.fn_def_sig(*d, substs) {
@@ -632,16 +708,6 @@ impl<'a> FnCtxt<'a> {
                             Diagnostic::error("E4001", "comptime-runtime-local")
                                 .arg("name", &body.locals[*l as usize].name)
                                 .span(span),
-                        );
-                    }
-                }
-                if let Some(floor) = self.closure_floor {
-                    if *l < floor {
-                        self.err(
-                            Diagnostic::error("E2019", "typeck-closure-capture")
-                                .arg("name", &body.locals[*l as usize].name)
-                                .span(span)
-                                .note("typeck-closure-capture.note"),
                         );
                     }
                 }
@@ -894,7 +960,7 @@ impl<'a> FnCtxt<'a> {
                 Ty::new(TyKind::Array(t, n.clone()))
             }
             ExprKind::Try(x) => self.check_try(e, *x, span),
-            ExprKind::Closure { params, ret, body: cb, first_local } => self.check_closure(e, params, ret.as_ref(), *cb, *first_local, &expect),
+            ExprKind::Closure { params, ret, body: cb, first_local, is_move } => self.check_closure(e, params, ret.as_ref(), *cb, *first_local, *is_move, &expect),
             ExprKind::Comptime(x, first) => {
                 let saved = self.comptime_floor;
                 self.comptime_floor = Some(*first);
@@ -1208,15 +1274,8 @@ impl<'a> FnCtxt<'a> {
                 self.check_args(span, &sig.inputs, args, false, self.owner);
                 sig.output.clone()
             }
-            TyKind::Closure(_, idx, _) => {
-                let info = self.res.closures.get(idx).cloned();
-                match info {
-                    Some(ci) => {
-                        self.check_args(span, &ci.inputs, args, false, self.owner);
-                        ci.output
-                    }
-                    None => Ty::error(),
-                }
+            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) if self.callable_info(&ct).is_some() => {
+                self.check_fn_like_call(e, callee, &ct, args, span)
             }
             TyKind::Error => {
                 for a in args {
@@ -2206,11 +2265,17 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
-    fn check_closure(&mut self, e: ExprId, params: &[(PatId, Option<Ty>)], ret: Option<&Ty>, body: ExprId, first_local: LocalId, expect: &Expect) -> Ty {
-        // 期待型が関数ポインタなら引数型を伝播する
-        let exp_sig = match expect.only_has_type().map(|t| self.shallow(&t)) {
+    #[allow(clippy::too_many_arguments)]
+    fn check_closure(&mut self, e: ExprId, params: &[(PatId, Option<Ty>)], ret: Option<&Ty>, body: ExprId, first_local: LocalId, is_move: bool, expect: &Expect) -> Ty {
+        // 期待型（関数ポインタ、または Fn 境界を持つ推論変数）から引数・戻り値の型を伝播する
+        let mut expect_fn_ptr = false;
+        let exp_sig: Option<(Vec<Ty>, Ty)> = match expect.only_has_type().map(|t| self.shallow(&t)) {
             Some(t) => match t.kind() {
-                TyKind::FnPtr(s) if s.inputs.len() == params.len() => Some(s.clone()),
+                TyKind::FnPtr(s) if s.inputs.len() == params.len() => {
+                    expect_fn_ptr = true;
+                    Some((s.inputs.clone(), s.output.clone()))
+                }
+                TyKind::Infer(InferTy::Var(_)) => self.deduce_closure_sig(&t, params.len()),
                 _ => None,
             },
             None => None,
@@ -2218,9 +2283,15 @@ impl<'a> FnCtxt<'a> {
         let mut inputs = vec![];
         for (i, (p, t)) in params.iter().enumerate() {
             let t = match t {
-                Some(t) => self.instantiate_holes(t),
+                Some(t) => {
+                    let t = self.instantiate_holes(t);
+                    if let Some((ins, _)) = &exp_sig {
+                        let _ = self.inf.unify(&ins[i], &t);
+                    }
+                    t
+                }
                 None => match &exp_sig {
-                    Some(s) => s.inputs[i].clone(),
+                    Some((ins, _)) => ins[i].clone(),
                     None => self.inf.new_var(),
                 },
             };
@@ -2230,11 +2301,14 @@ impl<'a> FnCtxt<'a> {
         let output = match ret {
             Some(t) => self.instantiate_holes(t),
             None => match &exp_sig {
-                Some(s) => s.output.clone(),
+                Some((_, o)) => o.clone(),
                 None => self.inf.new_var(),
             },
         };
-        self.res.closures.insert(e, ClosureInfo { inputs: inputs.clone(), output: output.clone() });
+        self.res.closures.insert(
+            e,
+            ClosureInfo { inputs: inputs.clone(), output: output.clone(), captures: vec![], kind: ClosureKind::Fn, as_fn_ptr: false },
+        );
         self.closure_rets.push(output.clone());
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_div = self.diverges;
@@ -2244,8 +2318,371 @@ impl<'a> FnCtxt<'a> {
         self.diverges = saved_div;
         self.loops = saved_loops;
         self.closure_rets.pop();
-        // v0.1 のクロージャは外側の変数を捕捉しない：関数ポインタとして扱う
-        Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })))
+        // 捕捉の解析：本体での外側の変数の使い方から、捕捉の仕方と呼出し方を決める
+        let (captures, kind) = self.analyze_captures(body, first_local, is_move);
+        let as_fn_ptr = expect_fn_ptr && captures.is_empty();
+        if expect_fn_ptr && !captures.is_empty() {
+            let name = self.body.locals[captures[0].local as usize].name.clone();
+            self.err(
+                Diagnostic::error("E2054", "typeck-closure-to-fn-ptr")
+                    .arg("name", &name)
+                    .span(self.span(e))
+                    .note("typeck-closure-to-fn-ptr.note"),
+            );
+        }
+        let has_env = !captures.is_empty();
+        let upvars: Vec<Ty> = captures.iter().map(|c| c.ty.clone()).collect();
+        self.res.closures.insert(e, ClosureInfo { inputs: inputs.clone(), output: output.clone(), captures, kind, as_fn_ptr });
+        self.tcx.closure_sigs.borrow_mut().insert((self.owner, e), ClosureSig { inputs: inputs.clone(), output: output.clone(), kind, has_env });
+        if expect_fn_ptr {
+            return Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })));
+        }
+        Ty::new(TyKind::Closure(self.owner, e, self.closure_substs(upvars)))
+    }
+
+    /// クロージャ型の代入：定義元のジェネリクス（領域は消去）の後に環境のタプルを加える
+    fn closure_substs(&self, upvars: Vec<Ty>) -> Substs {
+        let mut v: Vec<GenericArg> = erase_regions_substs(&self.tcx.identity_substs(self.owner)).iter().cloned().collect();
+        v.push(GenericArg::Ty(Ty::new(TyKind::Tuple(upvars))));
+        v.into()
+    }
+
+    /// 推論変数 `t` に課された Fn 系の境界から、クロージャの引数・戻り値の型を求める
+    fn deduce_closure_sig(&mut self, t: &Ty, n: usize) -> Option<(Vec<Ty>, Ty)> {
+        let t = self.inf.shallow(t);
+        let cands: Vec<TraitRef> = self.pending.iter().map(|o| o.tr.clone()).collect();
+        for tr in cands {
+            if self.tcx.fn_trait_kind(tr.def).is_none() {
+                continue;
+            }
+            if self.inf.shallow(&tr.self_ty()) != t {
+                continue;
+            }
+            let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (tr.substs.get(1), tr.substs.get(2)) else { continue };
+            let a = self.normalize(a);
+            let a = self.shallow(&a);
+            if let TyKind::Tuple(ins) = a.kind() {
+                if ins.len() == n {
+                    let r = self.normalize(r);
+                    return Some((ins.clone(), r));
+                }
+            }
+        }
+        None
+    }
+
+    /// 呼び出せる値の（引数, 戻り値, 呼出し方, 外す参照の数, 最も内側の参照の可変性）
+    fn callable_info(&mut self, t: &Ty) -> Option<(Vec<Ty>, Ty, ClosureKind, u32, Option<Mutbl>)> {
+        let mut cur = self.shallow(t);
+        let mut derefs = 0;
+        let mut last_ref = None;
+        loop {
+            match cur.kind() {
+                TyKind::Ref(_, m, inner) => {
+                    last_ref = Some(*m);
+                    derefs += 1;
+                    cur = self.shallow(inner);
+                }
+                TyKind::Closure(_, idx, s) => {
+                    let ci = self.res.closures.get(idx)?.clone();
+                    let _ = s;
+                    return Some((ci.inputs, ci.output, ci.kind, derefs, last_ref));
+                }
+                TyKind::FnPtr(_) | TyKind::FnDef(..) if derefs > 0 => {
+                    let (i, o, _) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, ClosureKind::Fn, derefs, last_ref));
+                }
+                TyKind::Param(..) | TyKind::Projection(..) => {
+                    let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, k, derefs, last_ref));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// クロージャ・Fn 境界を持つ値の呼出し
+    fn check_fn_like_call(&mut self, e: ExprId, callee: ExprId, ct: &Ty, args: &[ExprId], span: Span) -> Ty {
+        let Some((inputs, output, kind, derefs, last_ref)) = self.callable_info(ct) else { return Ty::error() };
+        let mode = match (kind, last_ref) {
+            (ClosureKind::Fn, _) => CallMode::Ref,
+            (ClosureKind::FnMut, None | Some(Mutbl::Mut)) => CallMode::Mut,
+            (ClosureKind::FnMut, Some(Mutbl::Not)) => {
+                self.err(Diagnostic::error("E2055", "typeck-call-fnmut-through-shared").span(self.span(callee)).note("typeck-call-fnmut-through-shared.note"));
+                CallMode::Mut
+            }
+            (ClosureKind::FnOnce, None) => CallMode::Value,
+            (ClosureKind::FnOnce, Some(_)) => {
+                self.err(Diagnostic::error("E2056", "typeck-call-fnonce-through-ref").span(self.span(callee)).note("typeck-call-fnonce-through-ref.note"));
+                CallMode::Value
+            }
+        };
+        self.res.closure_calls.insert(e, ClosureCall { derefs, mode });
+        self.check_args(span, &inputs, args, false, self.owner);
+        output
+    }
+
+    /// 捕捉の解析。本体の中で外側の変数（番号が floor 未満の局所変数）がどう使われるかを調べる
+    fn analyze_captures(&mut self, body: ExprId, floor: LocalId, is_move: bool) -> (Vec<Capture>, ClosureKind) {
+        let mut acc = CapAcc::default();
+        self.cap_expr(body, CapUse::Move, floor, &mut acc);
+        let mut caps = vec![];
+        let mut kind = ClosureKind::Fn;
+        for l in acc.order.clone() {
+            let f = acc.flags[&l];
+            let lt = self.resolve(&self.res.local_tys[l as usize]);
+            let is_mut_ref = matches!(lt.kind(), TyKind::Ref(_, Mutbl::Mut, _));
+            let mode = if is_move || f.moved {
+                CaptureMode::ByValue
+            } else if f.mutated {
+                CaptureMode::ByMut
+            } else if f.mut_deref && is_mut_ref {
+                CaptureMode::Reborrow
+            } else {
+                CaptureMode::ByRef
+            };
+            if f.moved {
+                kind = ClosureKind::FnOnce;
+            } else if (f.mutated || (f.mut_deref && is_mut_ref)) && kind == ClosureKind::Fn {
+                kind = ClosureKind::FnMut;
+            }
+            let ty = match mode {
+                CaptureMode::ByRef => Ty::mk_ref(Region::Erased, Mutbl::Not, lt.clone()),
+                CaptureMode::ByMut => Ty::mk_ref(Region::Erased, Mutbl::Mut, lt.clone()),
+                CaptureMode::ByValue | CaptureMode::Reborrow => lt.clone(),
+            };
+            caps.push(Capture { local: l, mode, ty });
+        }
+        (caps, kind)
+    }
+
+    fn cap_is_copy(&self, t: &Ty) -> bool {
+        let t = self.resolve(t);
+        self.tcx.builtin_copy(&self.inf, &self.env, &t, 0).unwrap_or(true)
+    }
+
+    /// パターンが照合する値をどう使うか（値で束縛するならムーブ、ref mut なら書換え）
+    fn cap_pat_use(&self, p: PatId) -> CapUse {
+        let mut u = CapUse::Read;
+        let mut stack = vec![p];
+        while let Some(p) = stack.pop() {
+            match &self.body.pat(p).kind {
+                PatKind::Binding { sub, .. } => {
+                    match self.res.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue) {
+                        BindingMode::ByValue => {
+                            if !self.cap_is_copy(&self.res.pat_tys[p as usize]) {
+                                u = CapUse::Move;
+                            }
+                        }
+                        BindingMode::ByRef(Mutbl::Mut) => {
+                            if u != CapUse::Move {
+                                u = CapUse::Mut;
+                            }
+                        }
+                        BindingMode::ByRef(Mutbl::Not) => {}
+                    }
+                    if let Some(s) = sub {
+                        stack.push(*s);
+                    }
+                }
+                PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => stack.extend(ps.iter().copied()),
+                PatKind::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
+                PatKind::Ref(_, x) => stack.push(*x),
+                _ => {}
+            }
+        }
+        u
+    }
+
+    fn cap_expr(&self, e: ExprId, u: CapUse, floor: LocalId, acc: &mut CapAcc) {
+        // 調整（自動借用・参照外し）を外側から内側へたどり、調整前の式の使い方を求める
+        let mut u = u;
+        if let Some(adjs) = self.res.adjustments.get(&e) {
+            for a in adjs.iter().rev() {
+                u = match a {
+                    Adjust::Borrow(Mutbl::Not) | Adjust::Deref(Some(_)) => CapUse::Read,
+                    Adjust::Borrow(Mutbl::Mut) => CapUse::Mut,
+                    Adjust::Deref(None) => match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
+                        _ => CapUse::Read,
+                    },
+                    Adjust::NeverToAny | Adjust::Unsize | Adjust::ReifyFnPtr(_) => u,
+                };
+            }
+        }
+        if u == CapUse::Move && self.cap_is_copy(&self.res.expr_tys[e as usize]) {
+            u = CapUse::Read;
+        }
+        let mv = CapUse::Move;
+        match &self.body.expr(e).kind {
+            ExprKind::Local(l) => {
+                if *l < floor {
+                    acc.record(*l, u);
+                }
+            }
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => self.cap_expr(*b, u, floor, acc),
+            ExprKind::Index(b, i) => {
+                let bu = if self.res.index_overloads.contains_key(&e) {
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    }
+                } else {
+                    match u {
+                        CapUse::Move => CapUse::Read,
+                        x => x,
+                    }
+                };
+                self.cap_expr(*b, bu, floor, acc);
+                self.cap_expr(*i, mv, floor, acc);
+            }
+            ExprKind::Unary(UnOp::Deref, x) => {
+                let xu = if self.res.deref_overloads.contains_key(&e) {
+                    CapUse::Read
+                } else {
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
+                        _ => CapUse::Read,
+                    }
+                };
+                self.cap_expr(*x, xu, floor, acc);
+            }
+            ExprKind::Unary(_, x) => self.cap_expr(*x, mv, floor, acc),
+            ExprKind::AddrOf(m, x) => self.cap_expr(*x, if *m { CapUse::Mut } else { CapUse::Read }, floor, acc),
+            ExprKind::Assign(l, r) | ExprKind::AssignOp(_, l, r) => {
+                self.cap_expr(*l, CapUse::Mut, floor, acc);
+                self.cap_expr(*r, mv, floor, acc);
+            }
+            ExprKind::Binary(op, a, b) => {
+                let by_ref = match self.res.op_kinds.get(&e) {
+                    Some(OpKind::Overloaded { by_ref, .. }) => *by_ref,
+                    _ => matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                };
+                let cu = if by_ref { CapUse::Read } else { mv };
+                self.cap_expr(*a, cu, floor, acc);
+                self.cap_expr(*b, cu, floor, acc);
+            }
+            ExprKind::Cast(x, _) | ExprKind::Try(x) | ExprKind::Repeat(x, _) => self.cap_expr(*x, mv, floor, acc),
+            ExprKind::Call(callee, args) => {
+                let cu = match self.res.closure_calls.get(&e) {
+                    Some(c) => match (c.mode, c.derefs) {
+                        (CallMode::Ref, _) => CapUse::Read,
+                        (CallMode::Mut, 0) => CapUse::Mut,
+                        (CallMode::Mut, _) => CapUse::MutDeref,
+                        (CallMode::Value, _) => mv,
+                    },
+                    None => mv,
+                };
+                self.cap_expr(*callee, cu, floor, acc);
+                for a in args {
+                    self.cap_expr(*a, mv, floor, acc);
+                }
+            }
+            ExprKind::MethodCall { recv, args, .. } => {
+                self.cap_expr(*recv, mv, floor, acc);
+                for a in args {
+                    self.cap_expr(*a, mv, floor, acc);
+                }
+            }
+            ExprKind::If(c, t, f) => {
+                self.cap_expr(*c, mv, floor, acc);
+                self.cap_expr(*t, u, floor, acc);
+                if let Some(f) = f {
+                    self.cap_expr(*f, u, floor, acc);
+                }
+            }
+            ExprKind::Match(scrut, arms) => {
+                let mut su = CapUse::Read;
+                for a in arms {
+                    match self.cap_pat_use(a.pat) {
+                        CapUse::Move => su = CapUse::Move,
+                        CapUse::Mut if su != CapUse::Move => su = CapUse::Mut,
+                        _ => {}
+                    }
+                }
+                self.cap_expr(*scrut, su, floor, acc);
+                for a in arms {
+                    if let Some(g) = a.guard {
+                        self.cap_expr(g, mv, floor, acc);
+                    }
+                    self.cap_expr(a.body, u, floor, acc);
+                }
+            }
+            ExprKind::Loop(b, _) => self.cap_expr(*b, mv, floor, acc),
+            ExprKind::For { iter, body, .. } => {
+                self.cap_expr(*iter, mv, floor, acc);
+                self.cap_expr(*body, mv, floor, acc);
+            }
+            ExprKind::Break(v) | ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    self.cap_expr(*v, mv, floor, acc);
+                }
+            }
+            ExprKind::Block { stmts, tail, .. } => {
+                for st in stmts {
+                    match st {
+                        hir::Stmt::Let { pat, init, .. } => {
+                            if let Some(i) = init {
+                                let pu = self.cap_pat_use(*pat);
+                                self.cap_expr(*i, pu, floor, acc);
+                            }
+                        }
+                        hir::Stmt::Expr { expr, .. } => self.cap_expr(*expr, mv, floor, acc),
+                    }
+                }
+                if let Some(t) = tail {
+                    self.cap_expr(*t, u, floor, acc);
+                }
+            }
+            ExprKind::StructLit { fields, base, .. } => {
+                for (_, f) in fields {
+                    self.cap_expr(*f, mv, floor, acc);
+                }
+                if let Some(b) = base {
+                    self.cap_expr(*b, mv, floor, acc);
+                }
+            }
+            ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+                for x in xs {
+                    self.cap_expr(*x, mv, floor, acc);
+                }
+            }
+            ExprKind::Builtin { args, .. } => {
+                // 書式化の引数は参照で渡す
+                for a in args {
+                    self.cap_expr(*a, CapUse::Read, floor, acc);
+                }
+            }
+            ExprKind::Closure { .. } => {
+                // 内側のクロージャが捕捉する変数は、外側のクロージャも捕捉する
+                if let Some(ci) = self.res.closures.get(&e) {
+                    for c in &ci.captures {
+                        if c.local < floor {
+                            let cu = match c.mode {
+                                CaptureMode::ByRef => CapUse::Read,
+                                CaptureMode::ByMut => CapUse::Mut,
+                                CaptureMode::Reborrow => CapUse::MutDeref,
+                                CaptureMode::ByValue => {
+                                    if self.cap_is_copy(&self.res.local_tys[c.local as usize]) {
+                                        CapUse::Read
+                                    } else {
+                                        CapUse::Move
+                                    }
+                                }
+                            };
+                            acc.record(c.local, cu);
+                        }
+                    }
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstParam(..)
+            | ExprKind::Path { .. }
+            | ExprKind::TypeRelative { .. }
+            | ExprKind::Continue
+            | ExprKind::Comptime(..)
+            | ExprKind::Error => {}
+        }
     }
 
     // ---------------- builtins (書式化) ----------------
@@ -2764,7 +3201,14 @@ impl<'a> FnCtxt<'a> {
             let ci = ClosureInfo {
                 inputs: c.inputs.iter().map(|t| self.final_ty(t, Span::DUMMY)).collect(),
                 output: self.final_ty(&c.output, Span::DUMMY),
+                captures: c.captures.iter().map(|x| Capture { local: x.local, mode: x.mode, ty: self.final_ty(&x.ty, Span::DUMMY) }).collect(),
+                kind: c.kind,
+                as_fn_ptr: c.as_fn_ptr,
             };
+            self.tcx.closure_sigs.borrow_mut().insert(
+                (self.owner, k),
+                ClosureSig { inputs: ci.inputs.clone(), output: ci.output.clone(), kind: ci.kind, has_env: !ci.captures.is_empty() },
+            );
             self.res.closures.insert(k, ci);
         }
         self.check_casts();
@@ -2926,4 +3370,45 @@ pub fn parse_fmt(s: &str) -> Result<Vec<FmtPiece>, String> {
         out.push(FmtPiece::Lit(lit));
     }
     Ok(out)
+}
+
+/// 捕捉の解析での、外側の変数の使われ方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapUse {
+    /// 読む（コピー・共有借用）
+    Read,
+    /// 値をムーブする
+    Move,
+    /// 書き換える・可変借用する
+    Mut,
+    /// 参照の先を書き換える（`*r = v`）
+    MutDeref,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct CapFlags {
+    moved: bool,
+    mutated: bool,
+    mut_deref: bool,
+}
+
+#[derive(Default)]
+struct CapAcc {
+    order: Vec<LocalId>,
+    flags: HashMap<LocalId, CapFlags>,
+}
+
+impl CapAcc {
+    fn record(&mut self, l: LocalId, u: CapUse) {
+        if !self.flags.contains_key(&l) {
+            self.order.push(l);
+        }
+        let f = self.flags.entry(l).or_default();
+        match u {
+            CapUse::Read => {}
+            CapUse::Move => f.moved = true,
+            CapUse::Mut => f.mutated = true,
+            CapUse::MutDeref => f.mut_deref = true,
+        }
+    }
 }

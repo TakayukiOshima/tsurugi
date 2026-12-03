@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：118 コード、130 種類のメッセージ。
+収録数：123 コード、134 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -74,7 +74,6 @@
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
 | E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
-| E2019 | v0.1 のクロージャは局所変数 `{ $name }` を捕捉できません | closures cannot capture the local variable `{ $name }` in v0.1 |  |
 | E2019 | `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください | `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
@@ -112,6 +111,10 @@
 | E2050 | `@derive` は構造体と列挙型にのみ付けられます | `@derive` can only be applied to structs and enums |  |
 | E2051 | `{ $name }` は derive できません（対応: { $list }） | cannot derive `{ $name }` (supported: { $list }) |  |
 | E2052 | トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています | conflicting implementations of trait `{ $trait }` for type `{ $ty }` |  |
+| E2054 | `{ $name }` を捕捉するクロージャは関数ポインタに変換できません | a closure that captures `{ $name }` cannot be converted to a function pointer |  |
+| E2055 | `FnMut` のクロージャを共有参照を通して呼び出すことはできません | cannot call a `FnMut` closure through a shared reference |  |
+| E2056 | `FnOnce` のクロージャを参照を通して呼び出すことはできません | cannot call a `FnOnce` closure through a reference |  |
+| E2057 | トレイト `Fn`・`FnMut`・`FnOnce` を手で実装することはできません | the traits `Fn`, `FnMut` and `FnOnce` cannot be implemented manually |  |
 | E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
 | E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
 | E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |
@@ -142,6 +145,7 @@
 | E3017 | `{ $name }` を同時に2回可変借用することはできません | cannot borrow `{ $name }` as mutable more than once at a time | ✓ |
 | E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
 | E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
+| E3021 | クロージャは値で捕捉した変数への参照を返せません | a closure cannot return a reference to a variable it captured by value |  |
 
 ## コンパイル時評価（E4xxx）
 

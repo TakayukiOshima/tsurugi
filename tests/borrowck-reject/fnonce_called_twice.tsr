@@ -1,0 +1,8 @@
+// expect: error E3001
+// §5.11 FnOnce クロージャは2回呼べない
+fn main() {
+    let s = String.from("a")
+    let f = move || s
+    let a = f()
+    let b = f()
+}

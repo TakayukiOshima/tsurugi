@@ -1,0 +1,45 @@
+// §5.11 FnOnce の環境と、部分ムーブ後に残ったフィールドの drop
+struct Noisy { name: String }
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+fn main() {
+    let p = (Noisy { name: String.from("p0") }, Noisy { name: String.from("p1") })
+    let a = p.0
+    println("moved {}", a.name)
+    let x = Noisy { name: String.from("x") }
+    let y = Noisy { name: String.from("y") }
+    let f = move || {
+        let taken = x
+        println("in closure {} {}", taken.name, y.name)
+    }
+    f()
+    println("end")
+    test2()
+    println("{} {}", pf((String.from("x"), String.from("yy"))), pg())
+}
+struct Pair { a: Noisy, b: Noisy, c: Noisy }
+fn cond(flag: bool) {
+    let p = Pair { a: Noisy { name: String.from("ca") }, b: Noisy { name: String.from("cb") }, c: Noisy { name: String.from("cc") } }
+    if flag {
+        let x = p.b
+        println("took {}", x.name)
+    }
+    println("cond end {}", flag)
+}
+fn test2() {
+    cond(true)
+    cond(false)
+}
+
+fn pf(p: (String, String)) -> usize {
+    let a = p.0
+    let b = &p.1
+    a.len() + b.len()
+}
+fn pg() -> usize {
+    let p = (String.from("x"), String.from("yy"))
+    let a = p.0
+    let b = &p.1
+    a.len() + b.len()
+}

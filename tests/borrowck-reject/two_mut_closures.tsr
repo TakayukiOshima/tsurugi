@@ -1,0 +1,9 @@
+// expect: error E3017
+// §5.11 同じ変数を可変に捕捉する2つのクロージャ
+fn main() {
+    let mut c = 0
+    let mut a = || c += 1
+    let mut b = || c += 1
+    a()
+    b()
+}

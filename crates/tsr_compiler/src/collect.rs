@@ -952,7 +952,9 @@ impl Tcx {
         self.fn_sigs.insert(d, sig);
     }
 
-    fn compute_predicates(&self, d: DefId) -> Vec<Predicate> {
+    /// 境界を順に下ろす。後の境界の中で前の境界の関連型を使えるよう（`I: Iterator, F: FnMut(I.Item)`）、
+    /// 1つ下ろすごとに述語の表を更新する
+    fn compute_predicates(&mut self, d: DefId) -> Vec<Predicate> {
         let def = self.def(d);
         let mut out = vec![];
         if def.kind == DefKind::Trait {
@@ -968,6 +970,7 @@ impl Tcx {
                         self.lower_trait_path(&scope, b, pt.clone(), &mut Elided::Erased, &mut Holes::Forbid)
                     {
                         out.push(Predicate::Trait(tr));
+                        self.predicates.insert(d, out.clone());
                     }
                 }
             }
@@ -1018,6 +1021,12 @@ impl Tcx {
                 }
             }
             let td = &self.traits[tr];
+            if self.fn_trait_kind(*tr).is_some() {
+                for imp in imps {
+                    self.emit(Diagnostic::error("E2057", "typeck-fn-trait-impl").span(self.impls[imp].span));
+                }
+                continue;
+            }
             for imp in imps {
                 let id = &self.impls[imp];
                 let trait_ref = id.trait_ref.as_ref().unwrap();

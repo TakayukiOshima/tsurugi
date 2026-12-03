@@ -778,7 +778,7 @@ impl<'t> Lowerer<'t> {
                 }
                 ExprKind::StructLit { res: Res::Def(d), ty: None, fields: fs, base: None }
             }
-            A::Closure { params, ret, body } => {
+            A::Closure { params, ret, body, is_move } => {
                 let first_local = self.body.locals.len() as LocalId;
                 self.scopes.push(vec![]);
                 let ps = params.iter().map(|p| (self.lower_pat(&p.pat), p.ty.as_ref().map(|t| self.lower_ty(t)))).collect();
@@ -790,7 +790,7 @@ impl<'t> Lowerer<'t> {
                 self.in_closure -= 1;
                 self.loop_depth = saved;
                 self.scopes.pop();
-                let id = self.add(ExprKind::Closure { params: ps, ret: r, body: b, first_local }, span);
+                let id = self.add(ExprKind::Closure { params: ps, ret: r, body: b, first_local, is_move: *is_move }, span);
                 self.body.closures.push(id);
                 return id;
             }

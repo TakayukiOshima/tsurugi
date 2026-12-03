@@ -123,6 +123,24 @@ impl[T] Vec[T] {
     }
 }
 
+impl[T] Vec[T] {
+    /// f が true を返す要素だけを残す（順序は保つ）
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
+        let mut keep = 0usize
+        let mut i = 0usize
+        while i < self.len {
+            if f(&self[i]) {
+                if i != keep { self.swap(i, keep) }
+                keep += 1
+            }
+            i += 1
+        }
+        self.truncate(keep)
+    }
+    pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F) { self.as_mut_slice().sort_by(cmp) }
+    pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_key(key) }
+}
+
 impl[T: std.clone.Clone] Vec[T] {
     pub fn extend_from_slice(&mut self, s: &[]T) {
         self.reserve(s.len())

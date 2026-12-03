@@ -59,13 +59,15 @@ pub trait Iterator {
             }
         }
     }
-    fn map[B](self, f: fn(Self.Item) -> B) -> Map[Self, B] {
+    /// 各要素に f を適用する反復子
+    fn map[B, F: FnMut(Self.Item) -> B](self, f: F) -> Map[Self, F] {
         Map { it: self, f: f }
     }
-    fn filter(self, f: fn(&Self.Item) -> bool) -> Filter[Self] {
-        Filter { it: self, f: f }
+    /// p が true を返す要素だけを返す反復子
+    fn filter[P: FnMut(&Self.Item) -> bool](self, p: P) -> Filter[Self, P] {
+        Filter { it: self, p: p }
     }
-    fn fold[B](mut self, init: B, f: fn(B, Self.Item) -> B) -> B {
+    fn fold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B {
         let mut acc = init
         loop {
             match self.next() {
@@ -74,7 +76,15 @@ pub trait Iterator {
             }
         }
     }
-    fn any(&mut self, f: fn(Self.Item) -> bool) -> bool {
+    fn for_each[F: FnMut(Self.Item)](mut self, mut f: F) {
+        loop {
+            match self.next() {
+                Some(x) => f(x)
+                None => return
+            }
+        }
+    }
+    fn any[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool {
         loop {
             match self.next() {
                 Some(x) => if f(x) { return true }
@@ -82,11 +92,33 @@ pub trait Iterator {
             }
         }
     }
-    fn all(&mut self, f: fn(Self.Item) -> bool) -> bool {
+    fn all[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool {
         loop {
             match self.next() {
                 Some(x) => if !f(x) { return false }
                 None => return true
+            }
+        }
+    }
+    /// p が true を返す最初の要素
+    fn find[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item] {
+        loop {
+            match self.next() {
+                Some(x) => if p(&x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+    /// p が true を返す最初の要素の位置
+    fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize] {
+        let mut i = 0usize
+        loop {
+            match self.next() {
+                Some(x) => {
+                    if p(x) { return Some(i) }
+                    i += 1
+                }
+                None => return None
             }
         }
     }
@@ -181,36 +213,30 @@ impl[A: Iterator, B: Iterator] Iterator for Zip[A, B] {
     }
 }
 
-pub struct Map[I: Iterator, B] {
+pub struct Map[I, F] {
     it: I
-    f: fn(I.Item) -> B
+    f: F
 }
-impl[I: Iterator, B] Iterator for Map[I, B] {
+impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F] {
     type Item = B
     fn next(&mut self) -> Option[B] {
         match self.it.next() {
-            Some(x) => {
-                let f = self.f
-                Some(f(x))
-            }
+            Some(x) => Some((self.f)(x))
             None => None
         }
     }
 }
 
-pub struct Filter[I: Iterator] {
+pub struct Filter[I, P] {
     it: I
-    f: fn(&I.Item) -> bool
+    p: P
 }
-impl[I: Iterator] Iterator for Filter[I] {
+impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P] {
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         loop {
             match self.it.next() {
-                Some(x) => {
-                    let f = self.f
-                    if f(&x) { return Some(x) }
-                }
+                Some(x) => if (self.p)(&x) { return Some(x) }
                 None => return None
             }
         }

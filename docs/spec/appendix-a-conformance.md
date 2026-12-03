@@ -27,17 +27,21 @@
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
+| §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
+| §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
+| §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
 | §6.1 | `let` の反駁不能性 | conformance/patterns/refutable_let |
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
-| §7.3 | drop の順序・drop フラグ | run/ownership_drop |
+| §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop | run/ownership_drop、closures_drop、conformance/ownership/partial_move_then_borrow |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
 | §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch |
 | §7.9 | 初期化 | borrowck-reject/immutable_and_uninit |
 | §7.10 | 実行時検査（オーバーフロー） | run/overflow |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
+| §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.6 | 一貫性（孤児規則・重なり） | conformance/generics/orphan_rule、overlapping_impls、disjoint_by_bound |
 | §8.10 | dyn Trait（v0.1 は未対応） | conformance/generics/dyn_unsupported |
 | §8.11 | トレイトの境界の充足 | conformance/generics/trait_bound_missing |
@@ -54,7 +58,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 22 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 34 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -80,3 +84,15 @@
 | struct_holding_ref_outlives | 参照を持つ構造体の生存期間 | E3003 |
 | return_ref_to_local | 局所変数への参照を返す | E3004 |
 | lifetime_mismatch | ライフタイムの関係の不足 | E3020 |
+| closure_capture_then_mutate | 共有参照で捕捉中の変数の変更 | E3002 |
+| closure_mut_capture_then_read | 可変参照で捕捉中の変数の読み出し | E3016 |
+| closure_capture_then_move | 捕捉中の変数のムーブ | E3006 |
+| move_closure_use_after | `move` で捕捉した変数の使用 | E3001 |
+| fnonce_called_twice | `FnOnce` クロージャの2回目の呼出し | E3001 |
+| closure_mut_capture_immutable | 不変の変数を変更するクロージャ | E3011 |
+| closure_not_mut | `mut` でない変数に入れた `FnMut` クロージャの呼出し | E3011 |
+| two_mut_closures | 同じ変数を可変参照で捕捉する2つのクロージャ | E3017 |
+| closure_escapes_scope | 捕捉した変数より長く生きるクロージャ | E3003 |
+| closure_in_loop_dangling | ループの各回の変数を借用するクロージャの保持 | E3018 |
+| closure_result_borrows_capture | クロージャが返した参照による捕捉先の借用中の変更 | E3002 |
+| closure_returns_env | 環境への参照を返すクロージャ | E3021 |

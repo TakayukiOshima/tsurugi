@@ -105,7 +105,7 @@ pub enum ExprKind {
     Array(Vec<ExprId>),
     Repeat(ExprId, crate::ty::Const),
     Try(ExprId),
-    Closure { params: Vec<(PatId, Option<Ty>)>, ret: Option<Ty>, body: ExprId, first_local: LocalId },
+    Closure { params: Vec<(PatId, Option<Ty>)>, ret: Option<Ty>, body: ExprId, first_local: LocalId, is_move: bool },
     /// comptime ブロック。第2要素はブロック内で最初に宣言される局所変数の番号
     Comptime(ExprId, LocalId),
     /// 書式化の組込み（print/println/format/eprintln/panic/assert）
