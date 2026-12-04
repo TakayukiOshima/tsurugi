@@ -1,0 +1,3 @@
+// expect: error E1013
+// §13.3 名前で参照した変数が見つからない
+fn main() { println("{nope}") }

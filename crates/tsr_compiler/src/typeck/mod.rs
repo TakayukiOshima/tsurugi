@@ -54,13 +54,48 @@ pub struct TryInfo {
 #[derive(Clone, Debug)]
 pub enum FmtPiece {
     Lit(String),
-    Arg { index: usize, debug: bool },
+    Arg(FmtHole),
 }
+
+/// 幅・精度：なし、定数、usize の引数（位置）
+#[derive(Clone, Debug, PartialEq)]
+pub enum FmtCount {
+    None,
+    Lit(usize),
+    Arg(usize),
+}
+
+/// 書式文字列の穴（§13.3）
+#[derive(Clone, Debug)]
+pub struct FmtHole {
+    /// 書式化する引数の位置
+    pub index: usize,
+    /// arg_fns の中の書式化関数の位置
+    pub func: usize,
+    /// 幅・精度・フラグを持たない（`{}`・`{:?}`）
+    pub plain: bool,
+    pub fill: char,
+    /// std.fmt の FLAG_*（揃え・符号・# ・0・pretty）。幅・精度の有無と数値かどうかは MIR 構築で加える
+    pub flags: u32,
+    pub width: FmtCount,
+    pub precision: FmtCount,
+}
+
+/// Formatter のフラグ（library/std/fmt.tsr と一致させる）
+pub const FMT_PLUS: u32 = 1;
+pub const FMT_ALT: u32 = 2;
+pub const FMT_ZERO: u32 = 4;
+pub const FMT_HAS_WIDTH: u32 = 8;
+pub const FMT_HAS_PREC: u32 = 16;
+/// 揃え（2 ビット、fmtspec::ALIGN_*）
+pub const FMT_ALIGN_SHIFT: u32 = 5;
+pub const FMT_NUMERIC: u32 = 128;
+pub const FMT_PRETTY: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub struct FmtInfo {
     pub pieces: Vec<FmtPiece>,
-    /// 各引数の書式化関数（Display.fmt / Debug.fmt）
+    /// 書式化関数（assert_eq の Eq.eq・Debug.fmt と、各穴の Display.fmt・Debug.fmt など）
     pub arg_fns: Vec<(DefId, Substs)>,
     /// 第1引数（書式文字列）の位置
     pub first_arg: usize,
@@ -2922,34 +2957,138 @@ impl<'a> FnCtxt<'a> {
                 }
                 return ret;
             };
-            match parse_fmt(&lit) {
-                Ok(p) => pieces = p,
+            let rest = &args[fmt_start + 1..];
+            let parsed = match crate::fmtspec::parse(&lit) {
+                Ok(p) => p,
                 Err(msg) => {
                     self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", msg).span(self.span(fs)));
+                    for a in rest {
+                        self.check_expr(*a);
+                    }
+                    self.res.fmt_info.insert(e, FmtInfo { pieces: vec![], arg_fns, first_arg: fmt_start });
+                    return ret;
+                }
+            };
+            // 引数の位置を決める：`{}` は次の位置引数、`.*` は精度・値の順に2つ取る
+            use crate::fmtspec::{ArgRef, Count, Piece};
+            let mut next = 0usize;
+            let mut holes: Vec<(usize, crate::fmtspec::Spec, FmtCount, FmtCount)> = vec![];
+            let mut bad = false;
+            let mut resolve = |a: &ArgRef, next: &mut usize, bad: &mut bool| -> usize {
+                match a {
+                    ArgRef::Next => {
+                        *next += 1;
+                        *next - 1
+                    }
+                    ArgRef::Index(i) => *i,
+                    ArgRef::Name(_) => {
+                        *bad = true;
+                        0
+                    }
+                }
+            };
+            for p in &parsed {
+                match p {
+                    Piece::Lit(l) => pieces.push(FmtPiece::Lit(l.clone())),
+                    Piece::Hole { arg, spec } => {
+                        let width = match &spec.width {
+                            Count::None => FmtCount::None,
+                            Count::Lit(n) => FmtCount::Lit(*n),
+                            Count::Arg(a) => FmtCount::Arg(resolve(a, &mut next, &mut bad)),
+                        };
+                        let precision = if spec.precision_star {
+                            FmtCount::Arg(resolve(&ArgRef::Next, &mut next, &mut bad))
+                        } else {
+                            match &spec.precision {
+                                Count::None => FmtCount::None,
+                                Count::Lit(n) => FmtCount::Lit(*n),
+                                Count::Arg(a) => FmtCount::Arg(resolve(a, &mut next, &mut bad)),
+                            }
+                        };
+                        let index = resolve(arg, &mut next, &mut bad);
+                        holes.push((index, spec.clone(), width, precision));
+                        pieces.push(FmtPiece::Lit(String::new()));
+                    }
                 }
             }
-            let n_holes = pieces.iter().filter(|p| matches!(p, FmtPiece::Arg { .. })).count();
-            let rest = &args[fmt_start + 1..];
-            if n_holes != rest.len() {
+            if bad {
+                self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", "named arguments are only allowed in a format string literal").span(self.span(fs)));
+            }
+            // 引数の数・位置の検査：範囲外の参照、使われない引数
+            let mut used = vec![false; rest.len()];
+            let mut as_count = vec![false; rest.len()];
+            let mut out_of_range = None;
+            for (index, _, w, p) in &holes {
+                for (i, c) in [(*index, false), (if let FmtCount::Arg(x) = w { *x } else { usize::MAX }, true), (if let FmtCount::Arg(x) = p { *x } else { usize::MAX }, true)] {
+                    if i == usize::MAX {
+                        continue;
+                    }
+                    if i >= rest.len() {
+                        out_of_range.get_or_insert(i);
+                    } else {
+                        used[i] = true;
+                        as_count[i] |= c;
+                    }
+                }
+            }
+            let implicit_only = parsed.iter().all(|p| match p {
+                Piece::Hole { arg, spec } => *arg == ArgRef::Next && !matches!(spec.width, Count::Arg(_)) && !matches!(spec.precision, Count::Arg(_)) && !spec.precision_star,
+                _ => true,
+            });
+            if implicit_only && holes.len() != rest.len() {
                 self.err(
                     Diagnostic::error("E2062", "typeck-fmt-arg-count")
-                        .arg("holes", n_holes)
+                        .arg("holes", holes.len())
                         .arg("args", rest.len())
                         .span(self.span(fs)),
                 );
+            } else if let Some(i) = out_of_range {
+                self.err(Diagnostic::error("E2062", "typeck-fmt-arg-index").arg("index", i).arg("args", rest.len()).span(self.span(fs)));
+            } else if let Some(u) = used.iter().position(|x| !x) {
+                self.err(Diagnostic::error("E2062", "typeck-fmt-arg-unused").arg("index", u).span(self.span(rest[u])));
             }
-            let mut hole_kinds = pieces.iter().filter_map(|p| if let FmtPiece::Arg { debug, .. } = p { Some(*debug) } else { None });
-            for a in rest {
-                let t = self.check_expr(*a);
-                let debug = hole_kinds.next().unwrap_or(false);
-                let tn = if debug { "Debug" } else { "Display" };
-                if let Some(tr) = self.tcx.lang(tn) {
+            // 引数の型：幅・精度に使う引数は usize
+            let mut arg_tys = vec![];
+            for (i, a) in rest.iter().enumerate() {
+                let t = if as_count[i] { self.check_has_type(*a, &Ty::usize()) } else { self.check_expr(*a) };
+                arg_tys.push(t);
+            }
+            // 穴ごとの書式化関数
+            let mut hi = 0;
+            for p in pieces.iter_mut() {
+                if !matches!(p, FmtPiece::Lit(l) if l.is_empty()) {
+                    continue;
+                }
+                let (index, spec, width, precision) = holes[hi].clone();
+                hi += 1;
+                let mut func = usize::MAX;
+                if let (Some(t), Some(tr)) = (arg_tys.get(index), self.tcx.lang(spec.tr.lang())) {
                     let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t.clone())].into() };
-                    self.register(trf.clone(), self.span(*a));
+                    self.register(trf.clone(), self.span(rest[index]));
                     let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == "fmt").unwrap().1;
+                    func = arg_fns.len();
                     arg_fns.push((m, trf.substs));
                 }
+                if func == usize::MAX {
+                    *p = FmtPiece::Lit(String::new());
+                    continue;
+                }
+                let mut flags = (spec.align as u32) << FMT_ALIGN_SHIFT;
+                if spec.plus {
+                    flags |= FMT_PLUS;
+                }
+                if spec.alternate {
+                    flags |= FMT_ALT;
+                    if spec.tr == crate::fmtspec::FmtTrait::Debug {
+                        flags |= FMT_PRETTY;
+                    }
+                }
+                if spec.zero {
+                    flags |= FMT_ZERO;
+                }
+                *p = FmtPiece::Arg(FmtHole { index, func, plain: spec.is_plain(), fill: spec.fill, flags, width, precision });
             }
+            pieces.retain(|p| !matches!(p, FmtPiece::Lit(l) if l.is_empty()));
         } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln {
             self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(span));
         }
@@ -3614,52 +3753,6 @@ fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Option<Ve
             Some(v)
         }
     }
-}
-
-/// 書式文字列を解析する：{} は Display、{:?} は Debug、{{ }} はエスケープ
-pub fn parse_fmt(s: &str) -> Result<Vec<FmtPiece>, String> {
-    let mut out = vec![];
-    let mut lit = String::new();
-    let mut chars = s.chars().peekable();
-    let mut idx = 0;
-    while let Some(c) = chars.next() {
-        match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
-                lit.push('{');
-            }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
-                lit.push('}');
-            }
-            '{' => {
-                let mut spec = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') => break,
-                        Some(c) => spec.push(c),
-                        None => return Err("unterminated `{`".into()),
-                    }
-                }
-                let debug = match spec.as_str() {
-                    "" => false,
-                    ":?" => true,
-                    other => return Err(format!("unsupported format spec `{{{}}}`", other)),
-                };
-                if !lit.is_empty() {
-                    out.push(FmtPiece::Lit(std::mem::take(&mut lit)));
-                }
-                out.push(FmtPiece::Arg { index: idx, debug });
-                idx += 1;
-            }
-            '}' => return Err("unmatched `}`".into()),
-            c => lit.push(c),
-        }
-    }
-    if !lit.is_empty() {
-        out.push(FmtPiece::Lit(lit));
-    }
-    Ok(out)
 }
 
 /// 捕捉の解析での、外側の変数の使われ方

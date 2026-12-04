@@ -1,0 +1,3 @@
+// expect: error E2020
+// §13.3 {:x} は LowerHex を実装する型（整数）だけ
+fn main() { println("{:x}", "s".to_string()) }

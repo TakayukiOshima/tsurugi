@@ -12,6 +12,7 @@ extern "C" {
     pub fn tsr_get_hook() -> *const u8
     pub fn tsr_print_backtrace()
     pub fn tsr_fmt_f64(v: f64, buf: *mut u8) -> usize
+    pub fn tsr_fmt_f64_spec(v: f64, mode: u64, prec: u64, buf: *mut u8, cap: usize) -> usize
     pub fn tsr_argc() -> usize
     pub fn tsr_argv(i: usize, len: *mut usize) -> *const u8
     pub fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) -> *const u8

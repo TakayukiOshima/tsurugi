@@ -4,6 +4,7 @@ pub mod collect;
 pub mod ctx;
 pub mod derive;
 pub mod dynobj;
+pub mod fmtspec;
 pub mod hir;
 pub mod interp;
 pub mod layout;

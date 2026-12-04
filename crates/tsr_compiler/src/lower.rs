@@ -628,6 +628,28 @@ impl<'t> Lowerer<'t> {
 
     // ---------------- expressions ----------------
 
+    /// 書式文字列の中で名前で参照した変数（`{x}`・`{:w$}`）を、位置引数として後ろに追加する（§13.3）
+    fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>) {
+        let pos = match b {
+            Builtin::Assert => 1,
+            Builtin::AssertEq => 2,
+            Builtin::SizeOf | Builtin::TypeName | Builtin::Asm => return,
+            _ => 0,
+        };
+        let Some(&fe) = args.get(pos) else { return };
+        let (lit, lspan) = match &self.body.exprs[fe as usize].kind {
+            ExprKind::Lit(ast::Lit::Str(s)) => (s.clone(), self.body.exprs[fe as usize].span),
+            _ => return,
+        };
+        let Some((new_fmt, names)) = crate::fmtspec::rewrite_named(&lit, args.len() - pos - 1) else { return };
+        self.body.exprs[fe as usize].kind = ExprKind::Lit(ast::Lit::Str(new_fmt));
+        for n in names {
+            let ne = ast::Expr { kind: ast::ExprKind::Name(ast::Ident { name: n, span: lspan }), span: lspan };
+            let id = self.lower_expr(&ne);
+            args.push(id);
+        }
+    }
+
     pub fn lower_expr(&mut self, e: &ast::Expr) -> ExprId {
         use ast::ExprKind as A;
         let span = e.span;
@@ -719,7 +741,8 @@ impl<'t> Lowerer<'t> {
                         && self.tcx.lookup_scope(self.scope.module, &id.name, Ns::Value).is_none()
                     {
                         if let Some(b) = Builtin::from_name(&id.name) {
-                            let args = args.iter().map(|a| self.lower_expr(a)).collect();
+                            let mut args: Vec<ExprId> = args.iter().map(|a| self.lower_expr(a)).collect();
+                            self.capture_fmt_names(b, &mut args);
                             return self.add(ExprKind::Builtin { kind: b, args }, span);
                         }
                     }

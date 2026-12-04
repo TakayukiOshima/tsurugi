@@ -1,5 +1,17 @@
 // 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。
 
+impl std.fmt.LowerHex for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -106,6 +118,18 @@ impl i8 {
     pub fn abs(self) -> i8 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -212,6 +236,18 @@ impl i16 {
     pub fn abs(self) -> i16 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -318,6 +354,18 @@ impl i32 {
     pub fn abs(self) -> i32 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -424,6 +472,18 @@ impl i64 {
     pub fn abs(self) -> i64 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
 }
@@ -530,6 +590,18 @@ impl i128 {
     pub fn abs(self) -> i128 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) }
+}
+impl std.fmt.Binary for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 2, false, f) }
+}
+impl std.fmt.Octal for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 8, false, f) }
+}
 impl std.fmt.Display for isize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -636,6 +708,18 @@ impl isize {
     pub fn abs(self) -> isize { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -741,6 +825,18 @@ impl u8 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -846,6 +942,18 @@ impl u16 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -951,6 +1059,18 @@ impl u32 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -1056,6 +1176,18 @@ impl u64 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
 }
@@ -1161,6 +1293,18 @@ impl u128 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) }
+}
+impl std.fmt.Binary for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 2, false, f) }
+}
+impl std.fmt.Octal for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 8, false, f) }
+}
 impl std.fmt.Display for usize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }

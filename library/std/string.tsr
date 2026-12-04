@@ -37,6 +37,19 @@ impl String {
         }
     }
     pub fn clear(&mut self) { self.vec.clear() }
+    /// 長さを n バイトに縮める。n が文字の境界でなければパニック
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.len() {
+            // 境界の検査（境界でなければ slice がパニックする）
+            let _ = self.as_str().slice(0, n)
+            self.vec.truncate(n)
+        }
+    }
+    /// at バイト目以降を切り離して返す。at が文字の境界でなければパニック
+    pub fn split_off(&mut self, at: usize) -> String {
+        let _ = self.as_str().slice(at, self.len())
+        String { vec: self.vec.split_off(at) }
+    }
     pub fn into_bytes(self) -> Vec[u8] { self.vec }
     /// バイト列を検査して String にする
     pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error] {
@@ -88,7 +101,7 @@ impl std.cmp.Ord for String {
     fn cmp(&self, other: &String) -> std.cmp.Ordering { std.cmp.Ord.cmp(self.as_str(), other.as_str()) }
 }
 impl std.fmt.Display for String {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.as_str()) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.pad(self.as_str()) }
 }
 impl std.fmt.Debug for String {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.as_str(), f) }

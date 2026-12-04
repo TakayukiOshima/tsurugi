@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：138 コード、151 種類のメッセージ。
+収録数：138 コード、153 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -122,6 +122,8 @@
 | E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
 | E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
 | E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |
+| E2062 | 引数 { $index } を参照していますが、引数は { $args } 個です（位置は 0 から数えます） | invalid reference to argument { $index } (there are { $args } argument(s); positions start at 0) |  |
+| E2062 | 引数 { $index } が書式文字列で使われていません | argument { $index } is never used in the format string |  |
 | E2063 | 関連型の束縛 `{ $name } = …` は境界の中でのみ書けます | associated type binding `{ $name } = …` is only allowed in a trait bound |  |
 | E2064 | 関連型 `{ $name }` を2回以上束縛しています | associated type `{ $name }` is bound more than once |  |
 | E2065 | `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています | `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }` |  |

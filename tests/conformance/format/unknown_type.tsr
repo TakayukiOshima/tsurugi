@@ -1,0 +1,3 @@
+// expect: error E2061
+// §13.3 未知の種類（q）
+fn main() { println("{:q}", 1) }
