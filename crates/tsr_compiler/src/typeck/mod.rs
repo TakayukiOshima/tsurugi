@@ -723,10 +723,19 @@ impl<'a> FnCtxt<'a> {
                     return;
                 }
                 // &T → &dyn Tr（T: Tr）
-                if let TyKind::Dyn(tr, ds) = b_s.kind() {
+                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                    if self.dyn_drop_autos(&a_s, &b_s) {
+                        if ms != mt {
+                            self.add_adjust(e, Adjust::Deref(None));
+                            self.add_adjust(e, Adjust::Borrow(*mt));
+                        }
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
                     if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
                         let span = self.span(e);
                         self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_autos(&a_s, *autos, span);
                         if ms != mt {
                             self.add_adjust(e, Adjust::Deref(None));
                             self.add_adjust(e, Adjust::Borrow(*mt));
@@ -762,10 +771,15 @@ impl<'a> FnCtxt<'a> {
             (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && Some(*da) == self.tcx.lang("Box") => {
                 let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
                 let (a_s, b_s) = (self.shallow(a), self.shallow(b));
-                if let TyKind::Dyn(tr, ds) = b_s.kind() {
+                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                    if self.dyn_drop_autos(&a_s, &b_s) {
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
                     if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
                         let span = self.span(e);
                         self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_autos(&a_s, *autos, span);
                         self.add_adjust(e, Adjust::DynUnsize(t.clone()));
                         return;
                     }
@@ -1469,12 +1483,19 @@ impl<'a> FnCtxt<'a> {
                     t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
                     d
                 };
-                if let Some(t) = expect.only_has_type().filter(|t| !has_dyn(&self.resolve(t))) {
+                let mut exp_inputs = None;
+                if let Some(t) = expect.only_has_type() {
                     let mut probe = self.inf.clone();
                     if probe.unify(&t, &output).is_ok() && !output.has_params() {
                         let o = self.shallow(&output);
-                        if matches!(o.kind(), TyKind::Adt(..)) {
-                            self.inf = probe;
+                        if !has_dyn(&self.resolve(&t)) {
+                            if matches!(o.kind(), TyKind::Adt(..)) {
+                                self.inf = probe;
+                            }
+                        } else {
+                            // トレイトオブジェクトを含む期待型は、引数の期待型としてだけ使う（単一化はしない）。
+                            // `Some(Box.new(|x| …))` を Option[Box[dyn Fn(i64)]] として検査する
+                            exp_inputs = Some(inputs.iter().map(|x| probe.resolve(x)).collect::<Vec<_>>());
                         }
                     }
                 }
@@ -1496,7 +1517,7 @@ impl<'a> FnCtxt<'a> {
                 if self.comptime_floor.is_some() && self.tcx.fn_sigs.get(&d).map(|s| s.abi_c).unwrap_or(false) {
                     self.err(Diagnostic::error("E4002", "comptime-io").arg("name", self.tcx.def_name(d)).span(span));
                 }
-                self.check_args(span, &inputs, args, variadic, d);
+                self.check_args_exp(span, &inputs, args, variadic, d, exp_inputs);
                 output
             }
             TyKind::FnPtr(sig) => {
@@ -1504,7 +1525,7 @@ impl<'a> FnCtxt<'a> {
                 self.check_args(span, &sig.inputs, args, false, self.owner);
                 sig.output.clone()
             }
-            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) if self.callable_info(&ct).is_some() => {
+            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Adt(..) if self.callable_info(&ct).is_some() => {
                 self.check_fn_like_call(e, callee, &ct, args, span)
             }
             TyKind::Error => {
@@ -1524,6 +1545,12 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn check_args(&mut self, span: Span, inputs: &[Ty], args: &[ExprId], variadic: bool, d: DefId) {
+        self.check_args_exp(span, inputs, args, variadic, d, None)
+    }
+
+    /// exp_inputs：戻り値の期待型から求めた引数の期待型。トレイトオブジェクトを含むものは、
+    /// その型への型強制を行ってから仮引数の型と一致させる（Rust の expected inputs と同じ）
+    fn check_args_exp(&mut self, span: Span, inputs: &[Ty], args: &[ExprId], variadic: bool, d: DefId, exp_inputs: Option<Vec<Ty>>) {
         if args.len() != inputs.len() && !(variadic && args.len() >= inputs.len()) {
             self.err(
                 Diagnostic::error("E2030", "typeck-arg-count")
@@ -1537,7 +1564,23 @@ impl<'a> FnCtxt<'a> {
             self.res.scope_closures.extend(args.iter().copied());
         }
         for (i, a) in args.iter().enumerate() {
+            let exp = exp_inputs.as_ref().and_then(|v| v.get(i)).filter(|t| {
+                let mut d = false;
+                t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
+                d && !t.has_infer()
+            });
             match inputs.get(i) {
+                Some(t) if exp.is_some() => {
+                    let et = exp.unwrap().clone();
+                    if matches!(et.kind(), TyKind::Dyn(..)) {
+                        // 大きさの決まらない期待型（Box.new の引数が dyn Fn）は推論の手掛かりとしてだけ使う
+                        let at = self.check_expr_with(*a, Expect::Has(et));
+                        self.coerce(*a, &at, t);
+                    } else {
+                        self.check_coerce(*a, &et);
+                        self.demand_eq(self.span(*a), t, &et);
+                    }
+                }
                 Some(t) => self.check_coerce(*a, t),
                 None => {
                     // 可変長引数の関数項目は関数ポインタにする（C の関数から関数ポインタへの変換と同じ）
@@ -1679,7 +1722,7 @@ impl<'a> FnCtxt<'a> {
             }
         }
         // 2. トレイトオブジェクト：トレイトと上位トレイトのメソッド
-        if let TyKind::Dyn(tr, ds) = s.kind() {
+        if let TyKind::Dyn(tr, ds, _) = s.kind() {
             for (m, ts) in self.tcx.dyn_methods(s, *tr, ds) {
                 if self.tcx.def(m).name == name && ok_kind(self.tcx, m) {
                     return Some((m, ts));
@@ -2538,6 +2581,11 @@ impl<'a> FnCtxt<'a> {
                     Some((s.inputs.clone(), s.output.clone()))
                 }
                 TyKind::Infer(InferTy::Var(_)) => self.deduce_closure_sig(&t, params.len()),
+                // dyn Fn(A) -> R（&dyn Fn・Box[dyn Fn] の中身として期待される）
+                TyKind::Dyn(d, ds, _) if self.tcx.fn_trait_kind(*d).is_some() => {
+                    let (ins, o) = self.tcx.dyn_fn_sig(ds);
+                    (ins.len() == params.len()).then_some((ins, o))
+                }
                 _ => None,
             },
             None => None,
@@ -2602,6 +2650,30 @@ impl<'a> FnCtxt<'a> {
         Ty::new(TyKind::Closure(self.owner, e, self.closure_substs(upvars)))
     }
 
+    /// `dyn Tr + Send` への変換：具体型が自動トレイトも満たすことを求める（§8.10.1）
+    fn register_dyn_autos(&mut self, concrete: &Ty, autos: u8, span: Span) {
+        for (bit, name) in [(AUTO_SEND, "Send"), (AUTO_SHARE, "Share")] {
+            if autos & bit != 0 {
+                let def = self.tcx.lang_item(name);
+                self.register(TraitRef { def, substs: vec![GenericArg::Ty(concrete.clone())].into() }, span);
+            }
+        }
+    }
+
+    /// `dyn Tr + Send` → `dyn Tr`：自動トレイトを減らす変換（表現は変わらない）。成り立てば型を単一化して true
+    fn dyn_drop_autos(&mut self, a: &Ty, b: &Ty) -> bool {
+        let (TyKind::Dyn(da, sa, aa), TyKind::Dyn(db, sb, ab)) = (a.kind(), b.kind()) else { return false };
+        if da != db || aa == ab || aa & ab != *ab {
+            return false;
+        }
+        let mut probe = self.inf.clone();
+        if probe.unify_substs(sa, sb).is_err() {
+            return false;
+        }
+        self.inf = probe;
+        true
+    }
+
     /// クロージャ型の代入：定義元のジェネリクス（領域は消去）の後に環境のタプルを加える
     fn closure_substs(&self, upvars: Vec<Ty>) -> Substs {
         let mut v: Vec<GenericArg> = erase_regions_substs(&self.tcx.identity_substs(self.owner)).iter().cloned().collect();
@@ -2654,7 +2726,12 @@ impl<'a> FnCtxt<'a> {
                     let (i, o, _) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
                     return Some((i, o, ClosureKind::Fn, derefs, last_ref));
                 }
-                TyKind::Param(..) | TyKind::Projection(..) => {
+                TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) => {
+                    let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, k, derefs, last_ref));
+                }
+                // Box[dyn Fn…]：Fn・FnMut なら Box への参照を、FnOnce なら Box を渡す（単相化で展開する）
+                TyKind::Adt(..) => {
                     let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
                     return Some((i, o, k, derefs, last_ref));
                 }

@@ -413,6 +413,7 @@ impl<'a> Interp<'a> {
             InstKind::Item(d) | InstKind::Intrinsic(d) => self.tcx.def_path(*d),
             InstKind::Closure(d, _) => format!("{}::{{closure}}", self.tcx.def_path(*d)),
             InstKind::DropGlue(t) => format!("drop<{}>", self.tcx.ty_str(t)),
+            InstKind::FnShim(c, d) => format!("<{} as {}>::call", self.tcx.ty_str(c), self.tcx.ty_str(d)),
         }
     }
 

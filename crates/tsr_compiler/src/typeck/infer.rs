@@ -159,7 +159,13 @@ impl InferTables {
                 }
                 self.unify(x, y)
             }
-            (Adt(d1, s1), Adt(d2, s2)) | (FnDef(d1, s1), FnDef(d2, s2)) | (Dyn(d1, s1), Dyn(d2, s2)) => {
+            (Dyn(d1, s1, a1), Dyn(d2, s2, a2)) => {
+                if d1 != d2 || a1 != a2 {
+                    return Err(UnifyError::Mismatch);
+                }
+                self.unify_substs(s1, s2)
+            }
+            (Adt(d1, s1), Adt(d2, s2)) | (FnDef(d1, s1), FnDef(d2, s2)) => {
                 if d1 != d2 {
                     return Err(UnifyError::Mismatch);
                 }

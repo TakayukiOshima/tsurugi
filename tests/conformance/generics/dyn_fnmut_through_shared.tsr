@@ -1,0 +1,4 @@
+// expect: error E2055
+// §8.10.6 dyn FnMut は &mut を通して呼ぶ
+fn f(g: &dyn FnMut()) { g() }
+fn main() {}

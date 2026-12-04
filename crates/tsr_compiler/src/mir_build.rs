@@ -564,7 +564,12 @@ impl<'a> Builder<'a> {
                 }
                 Adjust::DynUnsize(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
-                    v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
+                    // dyn → dyn（自動トレイトを減らすだけ）は表現が同じ
+                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() {
+                        Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()))
+                    } else {
+                        Val::Rv(Rvalue::Use(op))
+                    };
                     ty = nt.clone();
                 }
                 Adjust::ReifyFnPtr(nt) if matches!(ty.kind(), TyKind::Closure(..)) => {

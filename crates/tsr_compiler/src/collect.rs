@@ -146,27 +146,60 @@ impl Tcx {
                 }
             },
             T::Dyn(bounds) => {
-                // トレイトオブジェクト：トレイトは1つだけ（§8.10）
-                if bounds.len() > 1 {
-                    self.emit(Diagnostic::error("E2019", "typeck-dyn-multiple").span(t.span));
-                }
-                let Some(b) = bounds.first() else { return Ty::error() };
-                match self.lower_trait_path(scope, b, Ty::error(), elided, holes) {
-                    Some(tr) => {
-                        if self.fn_trait_kind(tr.def).is_some() {
-                            self.emit(Diagnostic::error("E2019", "typeck-dyn-fn-unsupported").span(t.span));
-                            return Ty::error();
+                // トレイトオブジェクト：主トレイトは1つだけ。ほかに自動トレイト Send・Share と
+                // ライフタイム 'static を書ける（§8.10）
+                let mut principal: Option<TraitRef> = None;
+                let mut autos = 0u8;
+                let mut auto_principal = None;
+                for b in bounds {
+                    if b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\'') {
+                        if b.segments[0].ident.name != "'static" {
+                            self.emit(Diagnostic::error("E2019", "typeck-dyn-lifetime").span(b.span));
                         }
-                        if self.sigs_done.get() {
-                            self.check_object_safety(tr.def, t.span);
-                        } else {
-                            self.dyn_checks.borrow_mut().push((tr.def, t.span));
-                        }
-                        // Self を除いたトレイトの引数
-                        Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into()))
+                        continue;
                     }
-                    None => Ty::error(),
+                    // `dyn Fn(&str) -> usize` の中の省略した参照は、関数ポインタ型と同じく消去する
+                    let is_fn_sugar = b.segments.last().map(|s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")).unwrap_or(false);
+                    let tr = if is_fn_sugar {
+                        self.lower_trait_path(scope, b, Ty::error(), &mut Elided::Erased, holes)
+                    } else {
+                        self.lower_trait_path(scope, b, Ty::error(), elided, holes)
+                    };
+                    let Some(tr) = tr else { return Ty::error() };
+                    if self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share") {
+                        if auto_principal.is_none() {
+                            auto_principal = Some(tr.clone());
+                        }
+                        autos |= if self.is_lang(tr.def, "Send") { AUTO_SEND } else { AUTO_SHARE };
+                        continue;
+                    }
+                    if principal.is_some() {
+                        self.emit(Diagnostic::error("E2019", "typeck-dyn-multiple").span(t.span));
+                        continue;
+                    }
+                    principal = Some(tr);
                 }
+                // `dyn Send`・`dyn Send + Share`：自動トレイト自身を主トレイトにする（Send を優先）
+                let tr = match principal {
+                    Some(tr) => tr,
+                    None => {
+                        let Some(mut tr) = auto_principal else { return Ty::error() };
+                        if autos & AUTO_SEND != 0 {
+                            tr.def = self.lang_item("Send");
+                        }
+                        autos &= !if self.is_lang(tr.def, "Send") { AUTO_SEND } else { AUTO_SHARE };
+                        tr
+                    }
+                };
+                if self.fn_trait_kind(tr.def).is_none() {
+                    if self.sigs_done.get() {
+                        self.check_object_safety(tr.def, t.span);
+                    } else {
+                        self.dyn_checks.borrow_mut().push((tr.def, t.span));
+                    }
+                }
+                // Self を除いたトレイトの引数
+                Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into(), autos))
             }
             T::Path(p) => self.lower_path_ty(scope, p, elided, holes, t.span),
         }
@@ -1308,7 +1341,7 @@ pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
             out.push(*r);
             collect_regions(i, out);
         }
-        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s) => {
+        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
             for a in s.iter() {
                 match a {
                     GenericArg::Ty(t) => collect_regions(t, out),

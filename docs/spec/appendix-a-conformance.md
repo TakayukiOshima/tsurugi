@@ -52,7 +52,9 @@
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.6 | 一貫性（孤児規則・重なり） | conformance/generics/orphan_rule、overlapping_impls、disjoint_by_bound |
-| §8.10 | dyn Trait（型強制・vtable・上位トレイト・drop・ライフタイム） | run/dyn_trait、dyn_trait_std、conformance/generics/dyn_not_object_safe_static、dyn_not_object_safe_by_value、dyn_not_object_safe_generic、dyn_not_object_safe_uses_self、dyn_not_object_safe_assoc_type、dyn_not_object_safe_supertrait、dyn_not_implemented、dyn_shared_to_mut、dyn_multiple_traits、dyn_fn_unsupported、ui/dyn_not_object_safe、borrowck-reject/dyn_box_borrowed_local、dyn_ref_outlives、dyn_borrow_then_assign |
+| §8.10 | dyn Trait（型強制・vtable・上位トレイト・drop・ライフタイム） | run/dyn_trait、dyn_trait_std、conformance/generics/dyn_not_object_safe_static、dyn_not_object_safe_by_value、dyn_not_object_safe_generic、dyn_not_object_safe_uses_self、dyn_not_object_safe_assoc_type、dyn_not_object_safe_supertrait、dyn_not_implemented、dyn_shared_to_mut、dyn_multiple_traits、dyn_lifetime_bound、ui/dyn_not_object_safe、borrowck-reject/dyn_box_borrowed_local、dyn_ref_outlives、dyn_borrow_then_assign |
+| §8.10.1・§8.10.2 | `dyn Tr + Send`・`+ Share`（自動トレイトの要求、減らす変換） | conformance/generics/dyn_send_ok、dyn_send_not_send、dyn_add_auto_trait、dyn_without_send_to_thread、ui/dyn_fn_errors |
+| §8.10.6 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce`（呼出し・Box[dyn FnOnce] の消費・推論・ライフタイム） | run/dyn_fn、dyn_fn_threads、conformance/generics/dyn_fn_ok、dyn_fnonce_through_ref、dyn_fnmut_through_shared、dyn_fn_wrong_signature、dyn_fn_kind_too_weak、ui/dyn_fn_not_static、borrowck-reject/dyn_fn_captures_local、dyn_fn_ref_outlives |
 | §8.11 | トレイトの境界の充足 | conformance/generics/trait_bound_missing |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
@@ -68,7 +70,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 56 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 58 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -117,6 +119,8 @@
 | dyn_box_borrowed_local | 局所変数を借用する値の `Box[dyn Trait]` への変換 | E3003 |
 | dyn_ref_outlives | `&dyn Trait` より短く生きる借用を持つ具体型 | E3003 |
 | dyn_borrow_then_assign | `&dyn Trait` で借用している間の代入 | E3018 |
+| dyn_fn_captures_local | 局所変数を参照で捕捉したクロージャの `Box[dyn Fn]` への変換 | E3003 |
+| dyn_fn_ref_outlives | `&dyn Fn` より短く生きる変数を捕捉したクロージャ | E3003 |
 | temporary_dropped | 文の終わりで解放される一時値への参照の保持 | E3003 |
 | implied_outlives_caller | `&'s &'a T` を通して `'a` より長く参照を使う | E3003 |
 | refcell_ref_outlives | `RefCell` より長く生きる `Ref` | E3003 |

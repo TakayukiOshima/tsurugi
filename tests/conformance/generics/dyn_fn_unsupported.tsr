@@ -1,4 +1,0 @@
-// expect: error E2019
-// §8.10 dyn Fn / dyn FnMut / dyn FnOnce は未対応
-fn f(_x: &dyn Fn(i32) -> i32) {}
-fn main() {}

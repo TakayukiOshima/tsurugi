@@ -41,6 +41,7 @@ borrowck-move-while-borrowed = cannot move out of `{ $name }` because it is borr
 borrowck-does-not-live-long-enough = `{ $name }` does not live long enough
     .label = borrowed value does not live long enough
     .dropped = `{ $name }` is dropped here while still borrowed
+borrowck-dyn-static = `Box[dyn …]` can only hold values that do not borrow local data (it is `'static`); for a closure, capture by value with `move`
 borrowck-escaping-local = cannot return a reference to local data `{ $name }`
     .label = this borrow must outlive the function
     .note = return an owned value (e.g. `String`, `Vec`) instead of a reference
