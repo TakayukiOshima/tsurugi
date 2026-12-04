@@ -514,6 +514,8 @@ pub struct Checker<'a> {
     in_progress: HashSet<DefId>,
     /// 呼出し先の `T: 'static` 制約で 'static より長く生きることを求めた領域変数
     static_bound: HashSet<u32>,
+    /// std.thread.scope に直接渡したクロージャの本体か
+    scope_closure: bool,
 }
 
 thread_local! {
@@ -875,8 +877,15 @@ impl<'a> Checker<'a> {
             tys.push(self.place_ty_r(&sub));
         }
         // 後ろから見て、参照外しごとに外側の参照の領域 ⊇ r。共有参照で止める
+        let mut through_ref = false;
         for i in (0..place.proj.len()).rev() {
             if place.proj[i] == Proj::Deref {
+                // scope のクロージャで、参照で捕捉した変数の先を借用する（`*(*env).x`）：一度だけ呼ばれるので、
+                // 環境への参照の領域は制約しない（捕捉した参照の領域だけで足りる）
+                if i == 0 && through_ref && self.scope_closure && place.local == 1 {
+                    break;
+                }
+                through_ref = true;
                 if let TyKind::Ref(rr, m, _) = tys[i].kind() {
                     let rv = self.rvar(*rr);
                     if rv != r {
@@ -1121,7 +1130,8 @@ impl Tcx {
         // 再帰中は共変とみなす
         CACHE.with(|c| c.borrow_mut().insert(d, Rc::new(vec![false; n])));
         let mut inv = vec![false; n];
-        if self.is_lang(d, "UnsafeCell") {
+        // std.thread.Scope['env] も 'env について不変（短いライフタイムの Scope に変えて、局所変数を借用するスレッドを作れないように）
+        if self.is_lang(d, "UnsafeCell") || self.is_lang(d, "ThreadScope") {
             inv = vec![true; n];
         } else {
             let adt = self.adt(d);
@@ -1254,6 +1264,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         reported: HashSet::new(),
         in_progress: HashSet::new(),
         static_bound: HashSet::new(),
+        scope_closure: false,
     };
     ck.rcx.nvars = 1;
     // 普遍領域：関数の（親を含む）ライフタイム引数
@@ -1309,6 +1320,39 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
             ins.push(t);
             in_rs.extend(rs);
+        }
+        // スコープ付きスレッド（§7.12.9）：std.thread.scope に直接渡したクロージャの引数 `&'a Scope['env]` について、
+        // 捕捉した参照（環境の中の領域）と 'a は 'env より長く生きるとしてよい。scope はこのクロージャを捕捉した参照が
+        // 有効な間に一度だけ呼び、戻る前にすべてのスレッドを待つため。
+        // 値で捕捉した変数（環境そのもの、env_region）は呼出しの後に解放されうるので含めない
+        let is_scope_closure = match body.kind {
+            BodyKind::Closure(e) => tcx.typeck.get(&owner).map(|r| r.scope_closures.contains(&e)).unwrap_or(false),
+            _ => false,
+        };
+        if let (Some(scope_d), true) = (tcx.lang("ThreadScope"), is_scope_closure) {
+            ck.scope_closure = true;
+            let mut up_rs = vec![];
+            if has_env {
+                if let Some(TyKind::Ref(_, _, inner)) = ins.first().map(|t| t.kind().clone()) {
+                    Checker::regions_of(&inner, &mut up_rs);
+                }
+            }
+            for t in &ins {
+                t.walk(&mut |x| {
+                    if let TyKind::Ref(Region::Var(a), _, inner) = x.kind() {
+                        if let TyKind::Adt(d, ss) = inner.kind() {
+                            if *d == scope_d {
+                                if let Some(GenericArg::Region(Region::Var(b))) = ss.first() {
+                                    closure_rels.push((*a, *b));
+                                    for u in &up_rs {
+                                        closure_rels.push((*u, *b));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
         for o in &out_rs {
@@ -1444,11 +1488,44 @@ impl<'a> Checker<'a> {
         self.body.locals[l as usize].name.clone()
     }
 
+    /// クロージャ本体で、環境のフィールド（捕捉した変数）を指す場所の先頭：(捕捉した変数の名前, 読み飛ばす射影の数)。
+    /// `*env.i` は値で捕捉した変数、`**env.i` は参照で捕捉した変数そのもの
+    fn capture_prefix(&self, p: &Place) -> Option<(String, usize)> {
+        let BodyKind::Closure(e) = self.body.kind else { return None };
+        if p.local != 1 || p.proj.first() != Some(&Proj::Deref) {
+            return None;
+        }
+        let Some(Proj::Field(i, _)) = p.proj.get(1) else { return None };
+        let ci = self.tcx.typeck.get(&self.owner)?.closures.get(&e)?;
+        let c = ci.captures.get(*i as usize)?;
+        let name = self.tcx.hir.get(&self.owner)?.locals.get(c.local as usize)?.name.to_string();
+        let by_ref = c.mode != crate::typeck::CaptureMode::ByValue;
+        let skip = if by_ref && p.proj.get(2) == Some(&Proj::Deref) {
+            3
+        } else if by_ref {
+            return None;
+        } else {
+            2
+        };
+        Some((name, skip))
+    }
+
     fn place_name(&self, p: &Place) -> String {
         let base = self.local_name(p.local).unwrap_or_else(|| "<temporary>".into());
         let mut s = base;
         let mut t = self.body.locals[p.local as usize].ty.clone();
-        for pr in p.proj.iter() {
+        let cap = self.capture_prefix(p);
+        for (k, pr) in p.proj.iter().enumerate() {
+            if let Some((name, skip)) = &cap {
+                if k + 1 == *skip {
+                    s = name.clone();
+                    t = self.place_ty_r(&Place { local: p.local, proj: p.proj[..=k].to_vec().into() });
+                    continue;
+                }
+                if k + 1 < *skip {
+                    continue;
+                }
+            }
             match pr {
                 Proj::Deref => {
                     s = format!("*{}", s);
@@ -1839,7 +1916,7 @@ impl<'a> Checker<'a> {
             // `T: 'static` の制約で生存期間不足（E3003）を報告済みなら重ねない
             if self.borrows_local_storage(&l.place)
                 && !(self.reported.contains(&(l.span, "E3003"))
-                    && self.flows_to_static_bound(l.region))
+                    && (self.scope_closure || self.flows_to_static_bound(l.region)))
             {
                 let name = self.place_name(&l.place);
                 let d = Diagnostic::error("E3004", "borrowck-escaping-local")

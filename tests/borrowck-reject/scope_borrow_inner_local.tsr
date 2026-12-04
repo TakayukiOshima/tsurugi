@@ -1,0 +1,8 @@
+// expect: error E3003
+// §7.12.9 scope のクロージャの中の局所変数は、スレッドより先に解放されるので借用できない
+fn main() {
+    std.thread.scope(|s| {
+        let x = 5
+        s.spawn(|| println("{}", x))
+    })
+}

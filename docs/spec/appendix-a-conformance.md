@@ -46,6 +46,7 @@
 | §7.10 | 実行時検査（オーバーフロー・RefCell） | run/overflow、refcell_panic |
 | §7.11 | 内部可変性（Cell・RefCell）と共有所有（Rc・Weak） | run/cell_refcell、rc_weak、refcell_panic、conformance/ownership/cell_invariant、borrowck-reject/refcell_ref_outlives、refcell_guard_outlives、cell_store_short_ref |
 | §7.12 | スレッドと共有（Send・Share・unsafe impl・'static の境界・Arc・Mutex・Condvar・チャネル・static） | run/threads、sync、threads_contended、conformance/concurrency/rc_not_send、arc_cell_not_send、share_cell_ref、raw_ptr_not_send、structural_send_ok、unsafe_impl_send_ok、safe_impl_unsafe_trait、unsafe_impl_safe_trait、spawn_borrow_local、param_not_static、param_static_ok、static_str_ok、conformance/statics/static_not_share、static_atomic_ok、ui/thread_rc_not_send、borrowck-reject/spawn_borrow_local |
+| §7.12.9 | スコープ付きスレッド | run/scoped_threads、conformance/concurrency/scope_ok、scope_race、scope_borrow_inner_local、scope_move_capture、scope_closure_called_twice、scope_rc_not_send、ui/scope_race、borrowck-reject/scope_race、scope_borrow_inner_local |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
@@ -67,7 +68,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 52 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 54 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|

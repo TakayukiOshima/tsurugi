@@ -1,0 +1,19 @@
+error[E3016]: cannot use `v` because it is mutably borrowed
+ --> scope_race.tsr:7:9
+  |
+6 |         s.spawn(|| v.push(1))
+  |                 ------------ mutable borrow occurs here, and is still used later
+7 |         v.push(2)
+  |         ^ use occurs here
+  |
+
+error[E3017]: cannot borrow `v` as mutable more than once at a time
+ --> scope_race.tsr:7:9
+  |
+6 |         s.spawn(|| v.push(1))
+  |                 ------------ first mutable borrow occurs here, and is still used later
+7 |         v.push(2)
+  |         ^^^^^^^^^ second mutable borrow occurs here
+  |
+
+aborting due to 2 previous error(s)

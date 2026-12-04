@@ -1,0 +1,8 @@
+// expect: error E2020
+// §7.12.9 スコープ付きスレッドでも、渡すものは Send でなければならない（&Rc は Send でない）
+fn main() {
+    let r = Rc.new(1)
+    std.thread.scope(|s| {
+        s.spawn(|| *r + 1)
+    })
+}
