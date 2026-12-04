@@ -179,6 +179,9 @@ pub enum Rvalue {
     Repeat(Operand, u64),
     /// インラインアセンブリ（命令テンプレート、LLVM の制約文字列、入力）。結果は u64
     InlineAsm(Rc<str>, Rc<str>, Vec<Operand>),
+    /// トレイトオブジェクトへのポインタ（データ, vtable）の vtable の項目を読む（dynobj.rs）。
+    /// 単相化の後でだけ現れる
+    VtableLoad(Operand, u32),
 }
 
 #[derive(Clone, Debug)]

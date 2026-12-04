@@ -1,0 +1,10 @@
+error[E3003]: temporary value dropped while borrowed
+ --> temporary_dropped.tsr:4:16
+  |
+4 |     let r = id(&S { x: 1 })
+  |                ^^^^^^^^^^^ this creates a temporary value that is freed while still in use
+  |     ----------------------- the temporary value is freed here
+  |
+  = note: bind the value to a variable with `let` first, so that it lives long enough
+
+aborting due to 1 previous error(s)

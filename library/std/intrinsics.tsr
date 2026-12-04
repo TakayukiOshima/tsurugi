@@ -2,6 +2,9 @@
 
 @intrinsic pub fn size_of[T]() -> usize
 @intrinsic pub fn align_of[T]() -> usize
+/// 値の大きさ・整列。スライス・str は要素数から、トレイトオブジェクトは vtable から求める
+@intrinsic pub fn size_of_val[T](p: *const T) -> usize
+@intrinsic pub fn align_of_val[T](p: *const T) -> usize
 @intrinsic pub fn needs_drop[T]() -> bool
 @intrinsic pub fn type_name[T]() -> &'static str
 @intrinsic pub unsafe fn drop_in_place[T](p: *mut T)

@@ -146,11 +146,25 @@ impl Tcx {
                 }
             },
             T::Dyn(bounds) => {
-                // v0.1 では vtable を生成しないため、型の段階で拒否する
-                self.emit(Diagnostic::error("E2019", "typeck-dyn-unsupported").span(t.span));
+                // トレイトオブジェクト：トレイトは1つだけ（§8.10）
+                if bounds.len() > 1 {
+                    self.emit(Diagnostic::error("E2019", "typeck-dyn-multiple").span(t.span));
+                }
                 let Some(b) = bounds.first() else { return Ty::error() };
                 match self.lower_trait_path(scope, b, Ty::error(), elided, holes) {
-                    Some(tr) => Ty::new(TyKind::Dyn(tr.def, tr.substs)),
+                    Some(tr) => {
+                        if self.fn_trait_kind(tr.def).is_some() {
+                            self.emit(Diagnostic::error("E2019", "typeck-dyn-fn-unsupported").span(t.span));
+                            return Ty::error();
+                        }
+                        if self.sigs_done.get() {
+                            self.check_object_safety(tr.def, t.span);
+                        } else {
+                            self.dyn_checks.borrow_mut().push((tr.def, t.span));
+                        }
+                        // Self を除いたトレイトの引数
+                        Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into()))
+                    }
                     None => Ty::error(),
                 }
             }
@@ -565,6 +579,19 @@ impl Tcx {
         out
     }
 
+    /// dyn に使うトレイトのオブジェクト安全性（§8.10）
+    pub fn check_object_safety(&self, tr: DefId, span: Span) {
+        if let Some((why, name)) = self.object_safety_violation(tr) {
+            self.emit(
+                Diagnostic::error("E2066", "typeck-not-object-safe")
+                    .arg("trait", self.def_name(tr))
+                    .arg("name", &name)
+                    .span(span)
+                    .note(why),
+            );
+        }
+    }
+
     pub fn lower_trait_path(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided, holes: &mut Holes) -> Option<TraitRef> {
         let mut res = self.lookup_scope(scope.module, &p.segments[0].ident.name, Ns::Type);
         for s in &p.segments[1..] {
@@ -740,6 +767,10 @@ impl Tcx {
             }
         }
         // 7. 検査
+        self.sigs_done.set(true);
+        for (tr, sp) in std::mem::take(&mut *self.dyn_checks.borrow_mut()) {
+            self.check_object_safety(tr, sp);
+        }
         self.check_impls();
         for (k, v) in self.lang.clone() {
             if k == "main" {

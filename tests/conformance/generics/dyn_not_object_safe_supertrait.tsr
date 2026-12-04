@@ -1,0 +1,6 @@
+// expect: error E2066
+// §8.10 上位トレイトもオブジェクト安全でなければならない
+trait Base { fn make() -> Self }
+trait Sub: Base { fn f(&self) }
+fn g(_x: &dyn Sub) {}
+fn main() {}

@@ -94,23 +94,112 @@ impl Tcx {
             InstKind::Closure(d, e) => self.mir_sub.get(&(*d, *e)).cloned(),
             _ => None,
         }?;
-        if !has_closure_calls(self, &raw) {
-            return Some(raw);
-        }
         if let Some(b) = self.mono_bodies.borrow().get(inst) {
             return Some(b.clone());
         }
-        let b = Rc::new(self.expand_closure_calls(&raw, &inst.substs));
+        let b = self.mono_body(&raw, &inst.substs);
         self.mono_bodies.borrow_mut().insert(inst.clone(), b.clone());
         Some(b)
     }
 
     /// 定数・comptime ブロックなど、インスタンスを持たない本体の単相化
     pub fn mono_body(&self, raw: &Rc<Body>, substs: &Substs) -> Rc<Body> {
-        if !has_closure_calls(self, raw) {
+        let closures = has_closure_calls(self, raw);
+        let dyns = self.has_dyn_ops(raw, substs);
+        if !closures && !dyns {
             return raw.clone();
         }
-        Rc::new(self.expand_closure_calls(raw, substs))
+        let mut b = if closures { self.expand_closure_calls(raw, substs) } else { (**raw).clone() };
+        if dyns || closures {
+            self.expand_dyn_ops(&mut b, substs);
+        }
+        Rc::new(b)
+    }
+
+    /// 呼出しがトレイトオブジェクトの操作なら、その種類
+    fn dyn_op(&self, func: &Operand, substs: &Substs) -> Option<DynOp> {
+        let Operand::Const(Constant { kind: ConstKind::FnDef(d, cs), .. }) = func else { return None };
+        let first_ty = || -> Option<Ty> {
+            let cs = subst_substs(cs, substs);
+            cs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(self.normalize_concrete(&erase_regions(t))) } else { None })
+        };
+        let sig = self.fn_sigs.get(d)?;
+        if sig.is_intrinsic {
+            let op = match self.def(*d).name.as_str() {
+                "drop_in_place" => DynOp::Drop,
+                "size_of_val" => DynOp::Load(crate::dynobj::VT_SIZE),
+                "align_of_val" => DynOp::Load(crate::dynobj::VT_ALIGN),
+                _ => return None,
+            };
+            return matches!(first_ty()?.kind(), TyKind::Dyn(..)).then_some(op);
+        }
+        self.trait_of_method(*d)?;
+        let st = first_ty()?;
+        if !matches!(st.kind(), TyKind::Dyn(..)) {
+            return None;
+        }
+        Some(DynOp::Method(self.vtable_index(&st, *d)?))
+    }
+
+    fn has_dyn_ops(&self, b: &Body, substs: &Substs) -> bool {
+        b.blocks.iter().any(|blk| match blk.term.as_ref().map(|t| &t.kind) {
+            Some(TermKind::Call { func, .. }) => self.dyn_op(func, substs).is_some(),
+            _ => false,
+        })
+    }
+
+    /// トレイトオブジェクトの操作を vtable を使う操作に置き換える（dynobj.rs）：
+    /// - メソッド呼出し：vtable から関数ポインタを読み、データへのポインタを第1引数にして間接呼出しする
+    /// - drop_in_place：vtable の解放処理を呼ぶ
+    /// - size_of_val・align_of_val：vtable の大きさ・整列を読む
+    fn expand_dyn_ops(&self, b: &mut Body, substs: &Substs) {
+        let nblocks = b.blocks.len();
+        for bi in 0..nblocks {
+            let Some(term) = b.blocks[bi].term.clone() else { continue };
+            let TermKind::Call { func, args, dest, target } = &term.kind else { continue };
+            let Some(op) = self.dyn_op(func, substs) else { continue };
+            let span = term.span;
+            let Some(recv) = args.first() else { continue };
+            let recv = match recv {
+                Operand::Move(p) => Operand::Copy(p.clone()),
+                x => x.clone(),
+            };
+            let op_ty = |b: &Body, o: &Operand| match o {
+                Operand::Copy(p) | Operand::Move(p) => mono_ty(self, &place_ty(b, self, p), substs),
+                Operand::Const(c) => mono_ty(self, &c.ty, substs),
+            };
+            let mut push_local = |b: &mut Body, ty: Ty| {
+                b.locals.push(LocalDecl { ty, mutable: true, name: None, span, is_user: false });
+                (b.locals.len() - 1) as Local
+            };
+            match op {
+                DynOp::Load(idx) => {
+                    b.blocks[bi].stmts.push(Statement { kind: StmtKind::Assign(dest.clone(), Rvalue::VtableLoad(recv, idx)), span });
+                    b.blocks[bi].term = Some(Terminator { kind: target.map(TermKind::Goto).unwrap_or(TermKind::Unreachable), span });
+                }
+                DynOp::Method(_) | DynOp::Drop => {
+                    let idx = if let DynOp::Method(i) = op { i } else { crate::dynobj::VT_DROP };
+                    let data_ty = Ty::new(TyKind::Ptr(Mutbl::Mut, Ty::int(IntTy::U8)));
+                    let mut inputs = vec![data_ty.clone()];
+                    for a in &args[1..] {
+                        inputs.push(op_ty(b, a));
+                    }
+                    let output = mono_ty(self, &place_ty(b, self, dest), substs);
+                    let fp_ty = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })));
+                    let data = push_local(b, data_ty.clone());
+                    let fp = push_local(b, fp_ty);
+                    let stmts = &mut b.blocks[bi].stmts;
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty)), span });
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(fp), Rvalue::VtableLoad(recv, idx)), span });
+                    let mut new_args = vec![Operand::Move(Place::local(data))];
+                    new_args.extend(args[1..].iter().cloned());
+                    b.blocks[bi].term = Some(Terminator {
+                        kind: TermKind::Call { func: Operand::Move(Place::local(fp)), args: new_args, dest: dest.clone(), target: *target },
+                        span,
+                    });
+                }
+            }
+        }
     }
 
     /// クロージャ呼出しの展開（単相化後に型が具体的になってから行う）：
@@ -214,6 +303,15 @@ impl Tcx {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DynOp {
+    /// vtable の位置のメソッドを呼ぶ
+    Method(u32),
+    Drop,
+    /// vtable の位置の値を読む（大きさ・整列）
+    Load(u32),
+}
+
 pub struct MonoItems {
     pub fns: Vec<Instance>,
     pub drop_glues: Vec<Ty>,
@@ -314,6 +412,22 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
                     for o in ops {
                         if let Operand::Const(c) = o {
                             visit_const(c, &mut queue, &mut seen);
+                        }
+                    }
+                    // トレイトオブジェクトへの変換：vtable のメソッドが必要になる
+                    if let Rvalue::Cast(CastKind::Unsize, o, to) = rv {
+                        let from = match o {
+                            Operand::Copy(p) | Operand::Move(p) => mono_ty(tcx, &place_ty(&body, tcx, p), &s),
+                            Operand::Const(c) => mono_ty(tcx, &c.ty, &s),
+                        };
+                        let to = mono_ty(tcx, to, &s);
+                        if let Some((concrete, dyn_ty)) = tcx.dyn_unsize_pointees(&from, &to) {
+                            for i in tcx.vtable_methods(&concrete, &dyn_ty) {
+                                if seen.insert(i.clone()) {
+                                    queue.push_back(i);
+                                }
+                            }
+                            add_glue(concrete, &mut glues, &mut queue, &mut seen);
                         }
                     }
                 }

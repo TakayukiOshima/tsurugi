@@ -1,0 +1,8 @@
+// expect: error E3003
+// §7 関数の引数の一時値は文の終わりで解放されるので、その借用を持ち出せない
+struct S { x: i32 }
+fn id(s: &S) -> &S { s }
+fn main() {
+    let r = id(&S { x: 1 })
+    println("{}", r.x)
+}

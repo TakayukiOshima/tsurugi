@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10 型引数を持つメソッド
+trait Bad { fn g[T](&self, x: T) }
+fn f(_x: &dyn Bad) {}
+fn main() {}

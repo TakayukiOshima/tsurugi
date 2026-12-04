@@ -1,0 +1,9 @@
+circle with area 3
+rect
+circle with area 48
+rect 2x2
+total 52
+10
+noisy7
+drop noisy 7
+[exit 0]

@@ -1,0 +1,5 @@
+// expect: error E2019
+// §8.10 dyn に書けるトレイトは一つだけ
+trait A { fn a(&self) -> i32 }
+fn f(_x: &dyn A + Clone) {}
+fn main() {}

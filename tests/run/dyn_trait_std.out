@@ -1,0 +1,13 @@
+16
+9
+cat makes a sound
+woof
+keeper dog
+woof
+Dog { age: 2 }
+[42]
+[hi]
+[1.5]
+["42", "hi", "1.5"]
+local local
+[exit 0]

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：137 コード、148 種類のメッセージ。
+収録数：138 コード、151 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -75,7 +75,8 @@
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
 | E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
-| E2019 | `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください | `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum |  |
+| E2019 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce` は未対応です。関数ポインタ `fn(…) -> …` か、独自のトレイトを使ってください | `dyn Fn`, `dyn FnMut` and `dyn FnOnce` are not supported yet; use a function pointer `fn(…) -> …` or a trait of your own |  |
+| E2019 | 2つ以上のトレイトを持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
 | E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |
@@ -124,6 +125,7 @@
 | E2063 | 関連型の束縛 `{ $name } = …` は境界の中でのみ書けます | associated type binding `{ $name } = …` is only allowed in a trait bound |  |
 | E2064 | 関連型 `{ $name }` を2回以上束縛しています | associated type `{ $name }` is bound more than once |  |
 | E2065 | `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています | `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }` |  |
+| E2066 | トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません | the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`) |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 
@@ -132,6 +134,7 @@
 | E3001 | ムーブ済みの値 `{ $name }` が使われています | use of moved value: `{ $name }` | ✓ |
 | E3002 | `{ $name }` は共有借用されているため、可変借用できません | cannot borrow `{ $name }` as mutable because it is also borrowed as immutable | ✓ |
 | E3003 | `{ $name }` の生存期間が足りません | `{ $name }` does not live long enough | ✓ |
+| E3003 | 借用されている一時値が解放されます | temporary value dropped while borrowed | ✓ |
 | E3004 | 局所変数 `{ $name }` への参照は返せません | cannot return a reference to local data `{ $name }` | ✓ |
 | E3005 | 初期化前の変数 `{ $name }` が使われています | used binding `{ $name }` before it is initialized | ✓ |
 | E3006 | `{ $name }` は借用されているためムーブできません | cannot move out of `{ $name }` because it is borrowed |  |

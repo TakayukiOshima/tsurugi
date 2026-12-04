@@ -48,3 +48,7 @@ borrowck-lifetime-mismatch = ライフタイムが足りない可能性があり
     .note = 戻り値をどの引数に紐づけるかライフタイム注釈で示してください。例: `fn f['a](x: &'a T) -> &'a T`
 borrowck-closure-returns-env = クロージャは値で捕捉した変数への参照を返せません
     .note = 値で捕捉した変数はクロージャが所有し、呼出しの終わりに解放されることがあります。参照で捕捉する（`move` を外す）か、所有する値を返してください（例 `.clone()`）
+borrowck-temporary-dropped = 借用されている一時値が解放されます
+borrowck-temporary-dropped.label = ここで作った一時値は、使われている間に解放されます
+borrowck-temporary-dropped.note = 先に `let` で変数に束縛して、十分に長く生かしてください
+borrowck-temporary-dropped.dropped = 一時値はここで解放されます

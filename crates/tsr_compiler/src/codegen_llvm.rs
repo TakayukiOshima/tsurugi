@@ -42,6 +42,7 @@ pub struct LlvmGen<'a> {
     pub errors: Vec<String>,
     glue_needed: HashSet<Ty>,
     defined: HashSet<String>,
+    vtables: HashMap<(Ty, Ty), String>,
 }
 
 fn llvm_bytes(b: &[u8]) -> String {
@@ -94,6 +95,7 @@ impl<'a> LlvmGen<'a> {
             static_cache: HashMap::new(),
             errors: vec![],
             glue_needed: HashSet::new(),
+            vtables: HashMap::new(),
             defined: HashSet::new(),
         }
     }
@@ -148,6 +150,28 @@ impl<'a> LlvmGen<'a> {
     }
 
     /// 評価済み定数の領域をグローバル変数として出力する
+    /// 具体型 concrete を dyn_ty として使うときの vtable（配置は dynobj.rs）
+    fn vtable_global(&mut self, concrete: &Ty, dyn_ty: &Ty) -> String {
+        let key = (concrete.clone(), dyn_ty.clone());
+        if let Some(g) = self.vtables.get(&key) {
+            return g.clone();
+        }
+        let name = format!("@.vtable.{}", self.nglobal);
+        self.nglobal += 1;
+        self.vtables.insert(key, name.clone());
+        let l = self.layout(concrete);
+        self.glue_needed.insert(concrete.clone());
+        let glue = self.fn_sym(&Instance { kind: InstKind::DropGlue(concrete.clone()), substs: empty_substs() });
+        let mut tys = vec!["ptr".to_string(), "i64".into(), "i64".into()];
+        let mut vals = vec![format!("ptr {}", glue), format!("i64 {}", l.size), format!("i64 {}", l.align.max(1))];
+        for m in self.tcx.vtable_methods(concrete, dyn_ty) {
+            tys.push("ptr".into());
+            vals.push(format!("ptr {}", self.fn_sym(&m)));
+        }
+        let _ = writeln!(self.globals, "{} = private unnamed_addr constant <{{ {} }}> <{{ {} }}>, align 8", name, tys.join(", "), vals.join(", "));
+        name
+    }
+
     fn const_global(&mut self, a: &Rc<ConstAlloc>) -> String {
         let key = Rc::as_ptr(a);
         if let Some(g) = self.const_cache.get(&key) {
@@ -912,6 +936,20 @@ impl<'g, 'a> FnCx<'g, 'a> {
             }
             Rvalue::Cast(kind, o, t) => self.cast(*kind, o, &self.mono(t), dst),
             Rvalue::Aggregate(kind, ops) => self.aggregate(kind, ops, dst),
+            Rvalue::VtableLoad(o, idx) => {
+                let v = self.operand(o);
+                let vt = match &v {
+                    V::Mem(p) => {
+                        let q = self.gep(p, 8);
+                        self.load(Prim::Ptr, &q)
+                    }
+                    _ => "null".to_string(),
+                };
+                let e = self.gep(&vt, *idx as u64 * 8);
+                let p = self.layout(&dst.ty).scalar.unwrap_or(Prim::I64);
+                let x = self.load(p, &e);
+                self.store(p, &x, &dst.ptr);
+            }
             Rvalue::Len(p) => {
                 let r = self.place(p);
                 let v = match (&r.meta, r.ty.kind()) {
@@ -1071,8 +1109,16 @@ impl<'g, 'a> FnCx<'g, 'a> {
         let v = self.operand(o);
         match kind {
             CastKind::Unsize => {
-                // &[N]T → &[]T
                 let ptr = self.to_scalar(&v, Prim::Ptr);
+                // トレイトオブジェクトへ：vtable のアドレスを付ける
+                if let Some((concrete, dyn_ty)) = self.tcx().dyn_unsize_pointees(&from, to) {
+                    let vt = self.g.vtable_global(&concrete, &dyn_ty);
+                    self.store(Prim::Ptr, &ptr, &dst.ptr);
+                    let mp = self.gep(&dst.ptr, 8);
+                    self.store(Prim::Ptr, &vt, &mp);
+                    return;
+                }
+                // &[N]T → &[]T
                 let n = match from.builtin_deref().map(|x| x.1) {
                     Some(t) => match t.kind() {
                         TyKind::Array(_, Const::Val(n)) => *n,
@@ -1122,6 +1168,12 @@ impl<'g, 'a> FnCx<'g, 'a> {
         }
         let fl = self.layout(&from);
         let tl = self.layout(to);
+        // 太いポインタ → 細いポインタ：データへのポインタだけを取る
+        if fl.scalar.is_none() && tl.scalar == Some(Prim::Ptr) {
+            let p = self.to_scalar(&v, Prim::Ptr);
+            self.store(Prim::Ptr, &p, &dst.ptr);
+            return;
+        }
         let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else {
             // 太いポインタ同士など
             self.store_to(&v, &dst.ptr.clone(), &from);
@@ -1481,6 +1533,34 @@ impl<'g, 'a> FnCx<'g, 'a> {
         let ty0 = substs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(t.clone()) } else { None }).unwrap_or_else(Ty::error);
         let dl = self.layout(&dst.ty);
         match name {
+            // トレイトオブジェクトの場合は単相化で vtable の読み出しに置き換えている
+            "size_of_val" | "align_of_val" => {
+                let (elem, is_slice) = match ty0.kind() {
+                    TyKind::Slice(e) => (e.clone(), true),
+                    TyKind::Str => (Ty::int(IntTy::U8), true),
+                    _ => (ty0.clone(), false),
+                };
+                let l = self.layout(&elem);
+                let v = if name == "align_of_val" {
+                    l.align.max(1).to_string()
+                } else if is_slice {
+                    let a = self.operand(&args[0]);
+                    let m = match &a {
+                        V::Mem(p) => {
+                            let q = self.gep(p, 8);
+                            self.load(Prim::I64, &q)
+                        }
+                        _ => "0".to_string(),
+                    };
+                    let stride = l.size.div_ceil(l.align.max(1)) * l.align.max(1);
+                    let t = self.tmp();
+                    self.emit(&format!("{} = mul i64 {}, {}", t, m, stride));
+                    t
+                } else {
+                    l.size.to_string()
+                };
+                self.store(Prim::I64, &v, &dst.ptr);
+            }
             "size_of" | "align_of" => {
                 let l = self.layout(&ty0);
                 let v = if name == "size_of" { l.size } else { l.align };

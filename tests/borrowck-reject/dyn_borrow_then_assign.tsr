@@ -1,0 +1,11 @@
+// expect: error E3018
+// §8.10 dyn 経由の借用が生きている間の代入
+trait A { fn a(&self) -> i32 }
+struct S { x: i32 }
+impl A for S { fn a(&self) -> i32 { self.x } }
+fn main() {
+    let mut s = S { x: 1 }
+    let d: &dyn A = &s
+    s.x = 2
+    println("{}", d.a())
+}

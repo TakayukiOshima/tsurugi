@@ -62,7 +62,8 @@ impl[T] std.ops.Drop for Box[T] {
         unsafe {
             // SAFETY: ptr は new で確保した、初期化済みの値を指す
             std.intrinsics.drop_in_place(self.ptr)
-            if std.intrinsics.size_of[T]() > 0 { std.sys.free(self.ptr as *mut u8) }
+            // T は dyn Trait でもよい：大きさは値から求める
+            if std.intrinsics.size_of_val(self.ptr as *const T) > 0 { std.sys.free(self.ptr as *mut u8) }
         }
     }
 }

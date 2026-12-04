@@ -1,0 +1,16 @@
+// expect: error E3003
+// §8.10 Box[dyn Tr] に入れる具体型の借用は 'static でなければならない
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn make() -> Box[dyn Named] {
+    let local = "abc".to_string()
+    let h = Holder { s: local.as_str() }
+    Box.new(h)
+}
+fn main() {
+    let st = Holder { s: "static" }
+    let b: Box[dyn Named] = Box.new(st)
+    println("{}", b.name())
+    let x = make()
+}

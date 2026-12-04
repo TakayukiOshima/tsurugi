@@ -609,7 +609,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
         }
         TyKind::Dyn(d, s) => {
             write!(f, "dyn {}", names(*d))?;
-            write_substs(f, &s[1..], names)
+            write_substs(f, s, names)
         }
         TyKind::Infer(InferTy::Int(_)) => write!(f, "{{integer}}"),
         TyKind::Infer(InferTy::Float(_)) => write!(f, "{{float}}"),
