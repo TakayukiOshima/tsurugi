@@ -1,0 +1,13 @@
+// expect: error E3020
+// §7.11 Cell[T] は T について不変（&Cell[&'static i32] を &Cell[&'a i32] にできない）
+use std.cell.Cell
+static ONE: i32 = 1
+fn shorten['a](c: &'a Cell[&'static i32]) -> &'a Cell[&'a i32] { c }
+fn main() {
+    let c = Cell.new(&ONE)
+    {
+        let x = 2
+        shorten(&c).set(&x)
+    }
+    println("{}", *c.get())
+}

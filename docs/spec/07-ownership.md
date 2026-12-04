@@ -168,9 +168,24 @@ fn main() {}
 
 ## 7.8 ライフタイムの関係の検査
 
-1. 参照の型 `&'a T` は、`T` に含まれる参照が `'a` より長く生存することを要求する。
-2. 関数の本体は、シグネチャに書いたライフタイムの関係だけを仮定して検査する。たとえば `'a` のデータを `'b` の参照として返すには、`'a` が `'b` より長く生存することが必要で、それが示せなければエラー（E3020）。
-3. `&'a mut T` は `T` について不変（invariant）、`&'a T` と多くの型の引数は共変として扱う。
+1. 参照の型 `&'a T` は、`T` に含まれる参照が `'a` より長く生存することを要求する。借用 `&x`（`x: T`）を作るとき、この関係を検査する。
+2. 関数の本体は、シグネチャから分かるライフタイムの関係だけを仮定して検査する。たとえば `'a` のデータを `'b` の参照として返すには、`'a` が `'b` より長く生存することが必要で、それが示せなければエラー（E3020）。
+3. シグネチャから分かる関係には、引数の型から導かれるもの（implied bounds）を含む：引数の型に `&'s X` があれば、`X` に含まれるライフタイムはすべて `'s` より長く生存する（1 により、呼出し側がそのような値を作れた時点で成り立っている）。たとえば `fn f['a, 's](x: &'s &'a i32) -> &'s i32 { *x }`、`impl['a] Ref['a, T] { fn deref(&self) -> &T { self.value } }` は受け入れられる。
+4. **変性**：値を別の型の位置に置くとき（代入・引数・戻り値）、参照のライフタイムを短くできる（共変）。ただし次の位置では、ライフタイムが完全に一致しなければならない（不変、invariant）：
+   - `&'a mut T` の `T`
+   - 内部可変性の型（`UnsafeCell[T]`、それを含む `Cell[T]`・`RefCell[T]` など、§7.11）の引数
+   - 構造体・列挙型のフィールドで、上の位置に現れる型引数・ライフタイム引数（たとえば `struct S['a] { c: Cell[&'a i32] }` の `'a`）
+
+   生ポインタ `*const T`・`*mut T` の先は、変性の計算では共変とみなす（`Vec[T]`・`Box[T]`・`Rc[T]` は `T` について共変）。
+
+```tsurugi
+// error: E3020
+use std.cell.Cell
+fn shorten['a](c: &'a Cell[&'static i32]) -> &'a Cell[&'a i32] { c }
+fn main() {}
+```
+
+> **[v0.1 実装]** ライフタイムどうしの境界 `'a: 'b` を書く構文はまだない。関係は implied bounds で表す。
 
 ## 7.9 初期化
 
@@ -191,7 +206,7 @@ fn main() {}
 | シフト量 | シフト量がビット幅以上 | `attempt to shift left with overflow` など |
 | ゼロ除算 | 整数の `/` `%` の除数が 0 | `attempt to divide by zero` |
 | `unwrap`・`expect` | `None`・`Err` に対して呼んだ | ``called `Option.unwrap()` on a `None` value`` など |
-| `RefCell` 相当・`Rc` | （v0.1 では該当なし） | |
+| `RefCell` の借用 | `borrow()` を可変の借用中に、`borrow_mut()` を他の借用中に呼んだ（§7.11） | ``already mutably borrowed: …``・``already borrowed: …`` |
 
 1. 整数オーバーフローの検査はデバッグ・リリースのどちらでも既定で有効である。マニフェストの `[profile.debug]`・`[profile.release]` の `overflow = "wrap"`（または環境変数 `TSR_OVERFLOW=wrap`）で無効にでき、その場合は2の補数で折り返す。範囲検査とゼロ除算の検査は無効にできない。
 2. 最適化により、検査が失敗しえないと証明できる箇所の検査は取り除かれる（例：`for i in 0..v.len() { v[i] }`）。
@@ -208,7 +223,78 @@ fn main() {
 
 ## 7.11 内部可変性と共有所有
 
-- `Rc[T]` は参照カウントによる共有所有のポインタである。`clone()` でカウントを増やし、最後の `Rc` が drop されたときに中身を drop する。中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。
-- 循環参照はメモリリークを起こしうる（安全性は損なわない）。
+借用規則（§7.4）は、共有参照 `&T` を通した変更を禁じる。**内部可変性**の型は、この規則を型の中に閉じ込めた形で緩め、`&` を通した変更を安全に行えるようにする。どれも標準ライブラリの通常の型で、`use std.cell.{Cell, RefCell}` で使う。
 
-> **[v0.1 実装]** `Cell`・`RefCell`（実行時の借用検査による内部可変性）、`Weak`、スレッド間で共有する `Arc` は未実装である。
+**条項 7.11.1（UnsafeCell）**：`std.cell.UnsafeCell[T]` は内部可変性の土台である。`get(&self) -> *mut T` は中身への生ポインタを返し、その参照外しは `unsafe`（§11.1）である。処理系は `&UnsafeCell[T]` の先が変わらないとは仮定しない。`UnsafeCell[T]` は `T` について不変である（§7.8）。
+
+**条項 7.11.2（Cell）**：`Cell[T]` は値を丸ごと出し入れする入れ物で、中身への参照を外に出さない。そのため実行時の検査なしに、常に安全に変更できる。
+
+| メソッド | 条件 | 意味 |
+|---|---|---|
+| `Cell.new(v)` | | 作る |
+| `c.get()` | `T: Copy` | 中身の複製 |
+| `c.set(v)` | | 置き換える（元の値は drop） |
+| `c.replace(v)` | | 置き換えて元の値を返す |
+| `c.take()` | `T: Default` | 既定値と置き換えて元の値を返す |
+| `c.update(f)` | `T: Copy` | `f(中身)` を書き込み、新しい値を返す |
+| `c.swap(&d)` | | 2つの中身を入れ替える |
+| `c.get_mut()`・`c.into_inner()` | `&mut self`・`self` | 検査なしに中身を得る |
+
+**条項 7.11.3（RefCell）**：`RefCell[T]` は借用規則を**実行時に**検査する入れ物である。
+
+1. `r.borrow()` は共有の借用 `Ref['a, T]`、`r.borrow_mut()` は可変の借用 `RefMut['a, T]` を返す。`Ref` は `Deref`、`RefMut` は `Deref`・`DerefMut` を実装し、drop されると借用が終わる。
+2. 共有の借用はいくつでも同時に持てるが、可変の借用は他の借用と同時に持てない。違反すると呼出し元の位置でパニックする（§7.10）。パニックの代わりに `Result` で受け取るには `try_borrow()`・`try_borrow_mut()`（失敗は `BorrowError`）を使う。
+3. `Ref`・`RefMut` は借用元の `RefCell` より長く生存できず、それらを通した参照も `Ref`・`RefMut` より長く生存できない（静的に検査する、E3003）。
+4. このほか `replace`・`take`・`swap`・`get_mut`・`into_inner`・`is_borrowed`、`Ref.clone(&r)` を持つ。
+
+```tsurugi
+use std.cell.{Cell, RefCell}
+struct Counter { hits: Cell[i32], log: RefCell[Vec[String]] }
+impl Counter {
+    // &self のまま記録できる
+    fn hit(&self, s: &str) {
+        self.hits.set(self.hits.get() + 1)
+        self.log.borrow_mut().push(s.to_string())
+    }
+}
+fn main() {
+    let c = Counter { hits: Cell.new(0), log: RefCell.new(Vec.new()) }
+    c.hit("a")
+    c.hit("b")
+    assert(c.hits.get() == 2 && c.log.borrow().len() == 2)
+    let r = c.log.borrow()
+    assert(c.log.try_borrow_mut().is_err())
+    assert(r[0].as_str() == "a")
+}
+```
+
+**条項 7.11.4（Rc）**：`Rc[T]` は参照カウントによる共有所有のポインタである。
+
+1. `clone()` で強参照の数を増やし、最後の強参照が drop されたときに中身を drop する。
+2. 中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。共有したまま変更するには `Rc[RefCell[T]]`・`Rc[Cell[T]]` とする。
+3. `Rc.strong_count(&r)`・`Rc.weak_count(&r)`・`Rc.ptr_eq(&a, &b)`、他に参照がなければ中身を可変で得る `Rc.get_mut(&mut r)`（`Option`）、強参照が1つなら中身を取り出す `Rc.try_unwrap(r)`（`Result`）を持つ。
+
+**条項 7.11.5（Weak）**：`std.rc.Weak[T]` は中身を生かさない弱参照である。
+
+1. `Rc.downgrade(&r)` で作り、`w.upgrade()` で、中身がまだ生きていれば `Some(Rc)` を、drop 済みなら `None` を得る。`Weak.new()` はどの値も指さない弱参照を作る。
+2. 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。中身の drop の中で最後の弱参照が drop されても、領域は二重に解放されない。
+3. 循環参照（親子の相互参照など）は、片方向を `Weak` にすることでリークを防げる。`Rc` だけで循環を作るとメモリリークを起こしうる（安全性は損なわない）。
+
+```tsurugi
+use std.cell.RefCell
+use std.rc.Weak
+struct Node { parent: RefCell[Weak[Node]], children: RefCell[Vec[Rc[Node]]] }
+fn main() {
+    let leaf = Rc.new(Node { parent: RefCell.new(Weak.new()), children: RefCell.new(Vec.new()) })
+    {
+        let root = Rc.new(Node { parent: RefCell.new(Weak.new()), children: RefCell.new(Vec.new()) })
+        *leaf.parent.borrow_mut() = Rc.downgrade(&root)
+        root.children.borrow_mut().push(leaf.clone())
+        assert(leaf.parent.borrow().upgrade().is_some())
+    }
+    // root は drop された（leaf からは弱参照だけ）
+    assert(leaf.parent.borrow().upgrade().is_none())
+}
+```
+
+> **[v0.1 実装]** スレッドがないため、`Cell`・`RefCell` を含む値を `static` に置くこともできる（スレッドを導入するときに `Share` の制限を加える）。スレッド間で共有する `Arc` は未実装である。

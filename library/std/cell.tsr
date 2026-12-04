@@ -1,0 +1,229 @@
+//! 内部可変性（§7.11）：共有参照 `&` を通して中身を変更できる入れ物
+//!
+//! - `UnsafeCell[T]`：内部可変性の土台。中身への生ポインタを返すだけで、検査はしない
+//! - `Cell[T]`：値を丸ごと出し入れする（中身への参照は作らない）。検査の費用がない
+//! - `RefCell[T]`：借用規則（共有はいくつでも、可変は1つだけ）を実行時に検査する。違反はパニック
+
+/// 内部可変性の土台。`&UnsafeCell[T]` から中身への `*mut T` を得られる。
+/// 中身を変更するときに、同じ中身への別の参照が生きていないことは使う側が保証する。
+/// 型引数は不変（invariant）として借用検査される（`Cell[&'a T]` に短い参照を書き込めないように）
+@lang("UnsafeCell")
+pub struct UnsafeCell[T] {
+    value: T
+}
+
+impl[T] UnsafeCell[T] {
+    pub fn new(v: T) -> UnsafeCell[T] { UnsafeCell { value: v } }
+    /// 中身への生ポインタ。参照外しは unsafe
+    pub fn get(&self) -> *mut T { &self.value as *const T as *mut T }
+    /// `&mut self` は一意なので、検査なしに可変参照を返せる
+    pub fn get_mut(&mut self) -> &mut T { &mut self.value }
+    pub fn into_inner(self) -> T { self.value }
+}
+
+/// 値を丸ごと出し入れする内部可変の入れ物。中身への参照を外に出さないので、常に安全に変更できる
+pub struct Cell[T] {
+    value: UnsafeCell[T]
+}
+
+impl[T] Cell[T] {
+    pub fn new(v: T) -> Cell[T] { Cell { value: UnsafeCell.new(v) } }
+    /// 中身を v に置き換える（元の値は drop する）
+    pub fn set(&self, v: T) {
+        let old = self.replace(v)
+        std.mem.drop(old)
+    }
+    /// 中身を v に置き換え、元の値を返す
+    pub fn replace(&self, v: T) -> T {
+        // SAFETY: Cell は中身への参照を外に出さないため、この書換えと重なる参照はない
+        unsafe { std.mem.replace(&mut *self.value.get(), v) }
+    }
+    /// 2つの Cell の中身を入れ替える
+    pub fn swap(&self, other: &Cell[T]) {
+        let a = self.value.get()
+        let b = other.value.get()
+        if a as usize != b as usize {
+            // SAFETY: a と b は別の Cell の中身で、どちらにも外から参照はない
+            unsafe { std.mem.swap(&mut *a, &mut *b) }
+        }
+    }
+    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }
+    pub fn into_inner(self) -> T { self.value.into_inner() }
+}
+
+impl[T: Copy] Cell[T] {
+    /// 中身の複製を返す
+    pub fn get(&self) -> T {
+        // SAFETY: T は Copy で、読み出しの間に中身は変わらない（単一スレッド）
+        unsafe { *self.value.get() }
+    }
+    /// 中身に f を適用した値を書き込み、新しい値を返す
+    pub fn update[F: FnOnce(T) -> T](&self, f: F) -> T {
+        let v = f(self.get())
+        self.set(v)
+        v
+    }
+}
+
+impl[T: Default] Cell[T] {
+    /// 中身を既定値に置き換え、元の値を返す
+    pub fn take(&self) -> T { self.replace(Default.default()) }
+}
+
+impl[T: Copy] Clone for Cell[T] {
+    fn clone(&self) -> Cell[T] { Cell.new(self.get()) }
+}
+impl[T: Default] Default for Cell[T] {
+    fn default() -> Cell[T] { Cell.new(Default.default()) }
+}
+impl[T: Copy + Eq] Eq for Cell[T] {
+    fn eq(&self, other: &Cell[T]) -> bool { self.get() == other.get() }
+}
+impl[T: Copy + std.fmt.Debug] std.fmt.Debug for Cell[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("Cell { value: ")?
+        std.fmt.Debug.fmt(&self.get(), f)?
+        f.write_str(" }")
+    }
+}
+
+/// 借用規則を実行時に検査する内部可変の入れ物。
+/// `borrow()` は共有の借用 `Ref`、`borrow_mut()` は可変の借用 `RefMut` を返し、それらが drop されると借用が終わる
+pub struct RefCell[T] {
+    /// 0：借用なし、正：共有の借用の数、-1：可変の借用中
+    flag: Cell[isize]
+    value: UnsafeCell[T]
+}
+
+/// `RefCell.try_borrow`・`try_borrow_mut` が失敗したときのエラー
+@derive(Debug, Clone, Copy, Eq)
+pub struct BorrowError {}
+
+impl std.fmt.Display for BorrowError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("already borrowed") }
+}
+
+impl[T] RefCell[T] {
+    pub fn new(v: T) -> RefCell[T] { RefCell { flag: Cell.new(0), value: UnsafeCell.new(v) } }
+
+    /// 共有の借用。可変の借用中ならパニックする
+    @track_caller
+    pub fn borrow['a](&'a self) -> Ref['a, T] {
+        match self.try_borrow() {
+            Ok(r) => r
+            Err(_) => panic("already mutably borrowed: cannot borrow a `RefCell` while it is mutably borrowed")
+        }
+    }
+    /// 可変の借用。他に借用があればパニックする
+    @track_caller
+    pub fn borrow_mut['a](&'a self) -> RefMut['a, T] {
+        match self.try_borrow_mut() {
+            Ok(r) => r
+            Err(_) => panic("already borrowed: cannot borrow a `RefCell` mutably while it is borrowed")
+        }
+    }
+    pub fn try_borrow['a](&'a self) -> Result[Ref['a, T], BorrowError] {
+        let n = self.flag.get()
+        if n < 0 { return Err(BorrowError {}) }
+        self.flag.set(n + 1)
+        // SAFETY: 可変の借用がないことを確かめた。Ref が生きている間は可変の借用を拒否する
+        Ok(Ref { value: unsafe { &*self.value.get() }, flag: &self.flag })
+    }
+    pub fn try_borrow_mut['a](&'a self) -> Result[RefMut['a, T], BorrowError] {
+        if self.flag.get() != 0 { return Err(BorrowError {}) }
+        self.flag.set(-1)
+        // SAFETY: 他の借用がないことを確かめた。RefMut が生きている間は他の借用をすべて拒否する
+        Ok(RefMut { value: unsafe { &mut *self.value.get() }, flag: &self.flag })
+    }
+    /// 中身を v に置き換え、元の値を返す。借用中ならパニックする
+    @track_caller
+    pub fn replace(&self, v: T) -> T { std.mem.replace(&mut *self.borrow_mut(), v) }
+    /// 2つの RefCell の中身を入れ替える。どちらかが借用中ならパニックする
+    @track_caller
+    pub fn swap(&self, other: &RefCell[T]) { std.mem.swap(&mut *self.borrow_mut(), &mut *other.borrow_mut()) }
+    /// `&mut self` は一意なので、検査なしに可変参照を返せる
+    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }
+    pub fn into_inner(self) -> T { self.value.into_inner() }
+    /// 借用中かどうか（共有・可変のどちらか）
+    pub fn is_borrowed(&self) -> bool { self.flag.get() != 0 }
+}
+
+impl[T: Default] RefCell[T] {
+    @track_caller
+    pub fn take(&self) -> T { self.replace(Default.default()) }
+}
+
+impl[T: Clone] Clone for RefCell[T] {
+    @track_caller
+    fn clone(&self) -> RefCell[T] { RefCell.new(self.borrow().clone()) }
+}
+impl[T: Default] Default for RefCell[T] {
+    fn default() -> RefCell[T] { RefCell.new(Default.default()) }
+}
+impl[T: Eq] Eq for RefCell[T] {
+    @track_caller
+    fn eq(&self, other: &RefCell[T]) -> bool { *self.borrow() == *other.borrow() }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for RefCell[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.try_borrow() {
+            Ok(r) => {
+                f.write_str("RefCell { value: ")?
+                std.fmt.Debug.fmt(&*r, f)?
+                f.write_str(" }")
+            }
+            Err(_) => f.write_str("RefCell { value: <borrowed> }")
+        }
+    }
+}
+
+/// `RefCell.borrow` が返す共有の借用。drop すると借用が終わる
+pub struct Ref['a, T] {
+    value: &'a T
+    flag: &'a Cell[isize]
+}
+
+impl['a, T] Ref['a, T] {
+    /// 同じ中身を指す共有の借用をもう1つ作る
+    pub fn clone(r: &Ref['a, T]) -> Ref['a, T] {
+        r.flag.set(r.flag.get() + 1)
+        Ref { value: r.value, flag: r.flag }
+    }
+}
+
+impl['a, T] std.ops.Deref for Ref['a, T] {
+    type Target = T
+    fn deref(&self) -> &T { self.value }
+}
+impl['a, T] Drop for Ref['a, T] {
+    fn drop(&mut self) { self.flag.set(self.flag.get() - 1) }
+}
+impl['a, T: std.fmt.Debug] std.fmt.Debug for Ref['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.value, f) }
+}
+impl['a, T: std.fmt.Display] std.fmt.Display for Ref['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(self.value, f) }
+}
+
+/// `RefCell.borrow_mut` が返す可変の借用。drop すると借用が終わる
+pub struct RefMut['a, T] {
+    value: &'a mut T
+    flag: &'a Cell[isize]
+}
+
+impl['a, T] std.ops.Deref for RefMut['a, T] {
+    type Target = T
+    fn deref(&self) -> &T { &*self.value }
+}
+impl['a, T] std.ops.DerefMut for RefMut['a, T] {
+    fn deref_mut(&mut self) -> &mut T { &mut *self.value }
+}
+impl['a, T] Drop for RefMut['a, T] {
+    fn drop(&mut self) { self.flag.set(0) }
+}
+impl['a, T: std.fmt.Debug] std.fmt.Debug for RefMut['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&*self.value, f) }
+}
+impl['a, T: std.fmt.Display] std.fmt.Display for RefMut['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&*self.value, f) }
+}

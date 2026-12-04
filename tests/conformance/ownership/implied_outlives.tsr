@@ -1,0 +1,15 @@
+// expect: ok
+// §7.8 引数の型から導かれるライフタイムの関係：`&'s &'a T` を受け取る関数では 'a: 's とみなす
+fn inner['a, 's](x: &'s &'a i32) -> &'s i32 { *x }
+struct Wrap['a] { r: &'a str }
+impl['a] Wrap['a] {
+    fn get(&self) -> &str { self.r }
+}
+fn main() {
+    let v = 1
+    let a = &v
+    println("{}", *inner(&a))
+    let s = "hi".to_string()
+    let w = Wrap { r: s.as_str() }
+    println("{}", w.get())
+}

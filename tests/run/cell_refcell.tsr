@@ -1,0 +1,29 @@
+// §7.11 Cell・RefCell：共有参照を通した変更、実行時の借用検査、Rc[RefCell[T]]
+use std.cell.{Cell, RefCell}
+struct Counter { hits: Cell[i32], log: RefCell[Vec[String]] }
+impl Counter {
+    fn hit(&self, s: &str) {
+        self.hits.set(self.hits.get() + 1)
+        self.log.borrow_mut().push(s.to_string())
+    }
+}
+fn main() {
+    let c = Counter { hits: Cell.new(0), log: RefCell.new(Vec.new()) }
+    c.hit("a")
+    c.hit("b")
+    println("{} {:?}", c.hits.get(), c.log)
+    {
+        let r1 = c.log.borrow()
+        let r2 = c.log.borrow()
+        println("{} {}", r1.len(), r2[0])
+        println("{}", c.log.try_borrow_mut().is_err())
+    }
+    println("{}", c.log.try_borrow_mut().is_ok())
+    let x = Cell.new(5)
+    println("{}", x.update(|v| v * 2))
+    println("{:?} {}", x, x.replace(1))
+    let shared = std.rc.Rc.new(RefCell.new(10))
+    let s2 = shared.clone()
+    *s2.borrow_mut() += 5
+    println("{}", *shared.borrow())
+}

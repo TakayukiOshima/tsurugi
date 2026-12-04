@@ -142,7 +142,7 @@ fn main() {}
 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce`、upcasting | §8.10 | E2019（`dyn Fn`） |
 | `async`・`await`、スレッド、`Send`/`Share`、構造化並行性 | 要件 L-C | E2019（`async`） |
 | 関数本体の中の項目 | §3.1 | E1010 |
-| `Cell`・`RefCell`・`Weak`・`Arc` | §7.11 | なし |
+| `Arc`（スレッド間の共有所有） | §7.11 | なし |
 | 書式指定（幅・精度など） | §13.3 | E2061 |
 | `bool`・`char` の値引数 | §8.1 | 構文がない |
 | FFI での構造体の値渡し | §11.5.3 | ポインタを使う |

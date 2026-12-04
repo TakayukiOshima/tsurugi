@@ -568,7 +568,23 @@ impl<'a> Checker<'a> {
                 }
                 self.relate(ta, tb, invariant || *m == Mutbl::Mut, depth + 1);
             }
-            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+                // 引数ごとの変性（UnsafeCell・&mut の中に現れる引数は不変）
+                let inv = self.tcx.adt_invariant_params(*da);
+                for (i, (x, y)) in sa.iter().zip(sb.iter()).enumerate() {
+                    let iv = invariant || inv.get(i).copied().unwrap_or(false);
+                    match (x, y) {
+                        (GenericArg::Region(ra), GenericArg::Region(rb)) => {
+                            self.outlives(*ra, *rb);
+                            if iv {
+                                self.outlives(*rb, *ra);
+                            }
+                        }
+                        (GenericArg::Ty(ta), GenericArg::Ty(tb)) => self.relate(ta, tb, iv, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
             (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Closure(_, _, sa), TyKind::Closure(_, _, sb)) => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::Dyn(_, sa), TyKind::Dyn(_, sb)) => self.relate_substs(sa, sb, invariant, depth),
@@ -748,6 +764,12 @@ impl<'a> Checker<'a> {
                 self.rcx.liveness_pts.push(vec![]);
                 let pty = self.place_ty_r(place);
                 let m = if *bk == BorrowKind::Shared { Mutbl::Not } else { Mutbl::Mut };
+                // `&'r T` が有効であるために、T の中のライフタイムはすべて 'r より長く生きる（関数側の implied bounds の根拠）
+                let mut inner = vec![];
+                crate::collect::collect_regions(&pty, &mut inner);
+                for x in inner {
+                    self.outlives(x, Region::Var(r));
+                }
                 let rt = Ty::mk_ref(Region::Var(r), m, pty);
                 self.relate(&rt, dest_ty, false, 0);
                 // 参照外しを経由した再借用：外側の参照より長く生存できない
@@ -1006,6 +1028,116 @@ impl Tcx {
     }
 }
 
+impl Tcx {
+    /// 構造体・列挙型の各ジェネリクス引数が不変（invariant）かどうか。
+    /// `UnsafeCell`（内部可変性の土台）の引数と、`&mut` の先に現れる引数は不変で、それ以外は共変として扱う。
+    /// 生ポインタの先は共変とみなす（`Vec`・`Box`・`Rc` を共変に保つため。不変にしたい型は UnsafeCell を使う）
+    pub fn adt_invariant_params(&self, d: DefId) -> Rc<Vec<bool>> {
+        thread_local! {
+            static CACHE: std::cell::RefCell<HashMap<DefId, Rc<Vec<bool>>>> = std::cell::RefCell::new(HashMap::new());
+        }
+        if let Some(v) = CACHE.with(|c| c.borrow().get(&d).cloned()) {
+            return v;
+        }
+        let n = self.generics_of(d).params.len();
+        // 再帰中は共変とみなす
+        CACHE.with(|c| c.borrow_mut().insert(d, Rc::new(vec![false; n])));
+        let mut inv = vec![false; n];
+        if self.is_lang(d, "UnsafeCell") {
+            inv = vec![true; n];
+        } else {
+            let adt = self.adt(d);
+            for v in &adt.variants {
+                for f in &v.fields {
+                    self.mark_invariant(&f.ty, false, &mut inv);
+                }
+            }
+        }
+        let r = Rc::new(inv);
+        CACHE.with(|c| c.borrow_mut().insert(d, r.clone()));
+        r
+    }
+
+    fn mark_invariant(&self, t: &Ty, inv: bool, out: &mut Vec<bool>) {
+        let mark_r = |r: &Region, out: &mut Vec<bool>| {
+            if let Region::Early(i) = r {
+                if let Some(x) = out.get_mut(*i as usize) {
+                    *x = true;
+                }
+            }
+        };
+        match t.kind() {
+            TyKind::Param(i, _) => {
+                if inv {
+                    if let Some(x) = out.get_mut(*i as usize) {
+                        *x = true;
+                    }
+                }
+            }
+            TyKind::Ref(r, m, inner) => {
+                if inv {
+                    mark_r(r, out);
+                }
+                self.mark_invariant(inner, inv || *m == Mutbl::Mut, out);
+            }
+            TyKind::Adt(d2, s) => {
+                let v2 = self.adt_invariant_params(*d2);
+                for (k, a) in s.iter().enumerate() {
+                    let iv = inv || v2.get(k).copied().unwrap_or(false);
+                    match a {
+                        GenericArg::Ty(t) => self.mark_invariant(t, iv, out),
+                        GenericArg::Region(r) if iv => mark_r(r, out),
+                        _ => {}
+                    }
+                }
+            }
+            TyKind::Ptr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.mark_invariant(x, inv, out),
+            TyKind::Tuple(v) => v.iter().for_each(|x| self.mark_invariant(x, inv, out)),
+            TyKind::Dyn(_, s) => {
+                for a in s.iter() {
+                    match a {
+                        GenericArg::Ty(t) => self.mark_invariant(t, inv, out),
+                        GenericArg::Region(r) if inv => mark_r(r, out),
+                        _ => {}
+                    }
+                }
+            }
+            TyKind::Projection(..) => {
+                let mut rs = vec![];
+                crate::collect::collect_regions(t, &mut rs);
+                rs.iter().for_each(|r| mark_r(r, out));
+                t.walk(&mut |x| {
+                    if let TyKind::Param(i, _) = x.kind() {
+                        if let Some(y) = out.get_mut(*i as usize) {
+                            *y = true;
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 型 t が有効であるために必要な、普遍領域どうしの関係（a: b）を集める
+fn implied_outlives(t: &Ty, nu: u32, out: &mut HashSet<(u32, u32)>) {
+    t.walk(&mut |x| {
+        if let TyKind::Ref(Region::Var(r), _, inner) = x.kind() {
+            if *r < nu {
+                let mut rs = vec![];
+                crate::collect::collect_regions(inner, &mut rs);
+                for i in rs {
+                    if let Region::Var(i) = i {
+                        if i < nu && i != *r {
+                            out.insert((i, *r));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ================= main entry =================
 
 /// 借用検査を行い、エラーを報告する。返り値は推論されたシグネチャ（7.5）
@@ -1147,8 +1279,36 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         ck.check_loans(&pts, &ends);
     }
     // 普遍領域の検査
-    let declared: HashSet<(u32, u32)> = closure_rels.iter().copied().collect();
     let nu = ck.rcx.n_universal as usize;
+    let mut declared: HashSet<(u32, u32)> = closure_rels.iter().copied().collect();
+    if is_fn {
+        // 宣言された境界 'a: 'b
+        for p in tcx.all_predicates(owner) {
+            if let Predicate::Outlives(a, b) = p {
+                declared.insert((ck.rvar(a), ck.rvar(b)));
+            }
+        }
+        // 引数の型から導かれる関係（implied bounds）：`&'r X` が有効なら、X の中のライフタイムはすべて 'r より長い。
+        // 例：`&'s Ref['a, T]` を受け取る関数では 'a: 's
+        for a in body.args() {
+            implied_outlives(&ck.local_tys[a as usize], nu as u32, &mut declared);
+        }
+        // 推移閉包
+        loop {
+            let cur: Vec<(u32, u32)> = declared.iter().copied().collect();
+            let mut changed = false;
+            for (a, b) in &cur {
+                for (c, d) in &cur {
+                    if b == c && a != d && declared.insert((*a, *d)) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     let mut inferred = vec![];
     for u in 1..nu {
         for v in ends[u].iter() {
