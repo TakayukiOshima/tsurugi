@@ -54,3 +54,5 @@ borrowck-temporary-dropped.note = bind the value to a variable with `let` first,
 borrowck-temporary-dropped.dropped = the temporary value is freed here
 borrowck-param-not-static = the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here
     .note = `{ $name }` may contain short-lived references; add the bound `{ $name }: 'static`
+borrowck-scope-env = this closure passes captured references to a scoped thread, but they are not known to live as long as the scope
+    .note = only the closure passed directly to `std.thread.scope`, or directly to `s.spawn` of the same `Scope`, can pass the references it captured to `s.spawn`; call `s.spawn` there instead of through another closure or another scope

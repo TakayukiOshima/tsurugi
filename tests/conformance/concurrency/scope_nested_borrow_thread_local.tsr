@@ -1,0 +1,10 @@
+// expect: error E3003
+// §7.12.9 スレッドの局所変数は、孫のスレッドより先に解放されるので借用できない
+fn main() {
+    std.thread.scope(|s| {
+        s.spawn(|| {
+            let x = 5
+            s.spawn(|| println("{}", x))
+        })
+    })
+}

@@ -194,6 +194,8 @@ pub struct TypeckResults {
     pub closure_calls: HashMap<ExprId, ClosureCall>,
     /// std.thread.scope に直接渡したクロージャ（一度だけ呼ばれる。借用検査で特別に扱う、§7.12.9）
     pub scope_closures: HashSet<ExprId>,
+    /// Scope.spawn に直接渡したクロージャ → 受け手（`s.spawn(…)` の s）の局所変数（§7.12.9）
+    pub spawn_closures: HashMap<ExprId, LocalId>,
     pub tainted: bool,
 }
 
@@ -1790,6 +1792,14 @@ impl<'a> FnCtxt<'a> {
             self.demand_eq(self.span(recv), first, &adjusted);
         }
         self.res.callees.insert(e, (m, substs));
+        // Scope.spawn に直接渡したクロージャ：受け手の局所変数（`s.spawn(…)` の s）を記録する（§7.12.9）
+        if self.tcx.is_lang(m, "thread_scope_spawn") {
+            if let hir::ExprKind::Local(l) = self.body.expr(recv).kind {
+                for a in args {
+                    self.res.spawn_closures.insert(*a, l);
+                }
+            }
+        }
         self.check_args(span, &inputs[1.min(inputs.len())..], args, false, m);
         output
     }
@@ -2690,6 +2700,10 @@ impl<'a> FnCtxt<'a> {
                 CaptureMode::ByMut
             } else if f.mut_deref && is_mut_ref {
                 CaptureMode::Reborrow
+            } else if matches!(lt.kind(), TyKind::Ref(_, Mutbl::Not, _)) {
+                // 読むだけの共有参照は、参照そのものを複製して捕捉する（`&&T` にしない）。
+                // 共有参照は Copy で書き換えられないので、参照で捕捉するのと同じ値を見る（Rust の `*r` の捕捉に当たる）
+                CaptureMode::ByValue
             } else {
                 CaptureMode::ByRef
             };

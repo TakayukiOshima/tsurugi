@@ -200,6 +200,7 @@ pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T {
 impl['env] Scope['env] {
     /// f を新しいスレッドで実行する。f と戻り値は 'env の間有効なデータ（scope の外の局所変数への参照など）を借用できる
     @track_caller
+    @lang("thread_scope_spawn")
     pub fn spawn[F: FnOnce() -> T + Send + 'env, T: Send + 'env](&self, f: F) -> ScopedJoinHandle[T] {
         // f が借用するデータは 'env の間有効で、scope は戻る前にこのスレッドの終了を待つ
         let (h, slot) = spawn_raw(f)

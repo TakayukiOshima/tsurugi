@@ -1,0 +1,11 @@
+// expect: error E3017
+// §7.12.9 スレッドが孫のスレッドへ可変借用で渡した変数は、そのスレッドの中でも使えない
+fn main() {
+    let mut v: Vec[i32] = Vec.new()
+    std.thread.scope(|s| {
+        s.spawn(|| {
+            s.spawn(|| v.push(1))
+            v.push(2)
+        })
+    })
+}

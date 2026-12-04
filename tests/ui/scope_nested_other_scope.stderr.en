@@ -1,0 +1,9 @@
+error[E3020]: this closure passes captured references to a scoped thread, but they are not known to live as long as the scope
+ --> scope_nested_other_scope.tsr:7:22
+  |
+7 |             s2.spawn(|| { s1.spawn(|| w.push(1)) })
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ 
+  |
+  = note: only the closure passed directly to `std.thread.scope`, or directly to `s.spawn` of the same `Scope`, can pass the references it captured to `s.spawn`; call `s.spawn` there instead of through another closure or another scope
+
+aborting due to 1 previous error(s)
