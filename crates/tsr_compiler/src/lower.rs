@@ -19,7 +19,10 @@ pub struct Lowerer<'t> {
     scope: TyScope,
     body: Body,
     scopes: Vec<Vec<(String, LocalId)>>,
-    loop_depth: u32,
+    /// 囲んでいるループのラベル（内側が後ろ）
+    loops: Vec<Option<String>>,
+    /// 次に作るループに付けるラベル
+    pending_label: Option<String>,
     in_closure: u32,
 }
 
@@ -64,9 +67,10 @@ impl<'t> Lowerer<'t> {
         Lowerer {
             tcx,
             scope: tcx.scope_for(d),
-            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![] },
+            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], let_else: vec![], if_let_no_else: vec![] },
             scopes: vec![vec![]],
-            loop_depth: 0,
+            loops: vec![],
+            pending_label: None,
             in_closure: 0,
         }
     }
@@ -97,6 +101,59 @@ impl<'t> Lowerer<'t> {
     }
     fn err(&self, d: Diagnostic) {
         self.tcx.emit(d);
+    }
+    fn push_loop(&mut self) {
+        let l = self.pending_label.take();
+        self.loops.push(l);
+    }
+    /// break・continue の対象のループ（内側から何個外側か）
+    fn loop_target(&self, label: &Option<ast::Ident>, span: Span) -> u32 {
+        match label {
+            None => {
+                if self.loops.is_empty() {
+                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
+                }
+                0
+            }
+            Some(l) => match self.loops.iter().rev().position(|x| x.as_deref() == Some(l.name.as_str())) {
+                Some(i) => i as u32,
+                None => {
+                    self.err(Diagnostic::error("E1021", "resolve-undeclared-label").arg("name", &l.name).span(l.span).note("resolve-undeclared-label.note"));
+                    0
+                }
+            },
+        }
+    }
+    /// パターンが束縛する局所変数（出現順）
+    fn pat_bindings(&self, p: PatId, out: &mut Vec<LocalId>) {
+        match &self.body.pat(p).kind {
+            PatKind::Binding { local, sub } => {
+                if !out.contains(local) {
+                    out.push(*local);
+                }
+                if let Some(s) = sub {
+                    self.pat_bindings(*s, out);
+                }
+            }
+            PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => {
+                for x in ps.clone() {
+                    self.pat_bindings(x, out);
+                }
+            }
+            PatKind::Struct { fields, .. } => {
+                for (_, x) in fields.clone() {
+                    self.pat_bindings(x, out);
+                }
+            }
+            PatKind::Ref(_, x) => self.pat_bindings(*x, out),
+            _ => {}
+        }
+    }
+    /// 脱糖で補う `_` の腕
+    fn wild_arm(&mut self, user_pat: Span, body: ExprId, span: Span) -> Arm {
+        let w = self.add_pat(PatKind::Wild, user_pat);
+        self.body.desugared_wild.push((w, user_pat));
+        Arm { pat: w, guard: None, body, span }
     }
 
     pub fn lower_ty(&self, t: &ast::Type) -> Ty {
@@ -491,7 +548,47 @@ impl<'t> Lowerer<'t> {
         let mut stmts = vec![];
         for s in &b.stmts {
             match s {
-                ast::Stmt::Let { pat, ty, init, span } => {
+                ast::Stmt::Let { pat, ty, init: Some(init), els: Some(els), span } => {
+                    // let p = e else { b } は
+                    //   let (x, y) = match e { p => (x, y), _ => b }
+                    // とする。p の中の束縛は腕の中だけの変数で、外側に同名の変数を作り直す
+                    let mut init = self.lower_expr(init);
+                    if let Some(t) = ty {
+                        let t = self.lower_ty(t);
+                        let tmp = self.new_local("{let-else}", false, Span::DUMMY);
+                        let tp = self.add_pat(PatKind::Binding { local: tmp, sub: None }, init_span(&self.body, init));
+                        stmts.push(Stmt::Let { pat: tp, ty: Some(t), init: Some(init), span: *span });
+                        init = self.add(ExprKind::Local(tmp), Span::DUMMY);
+                    }
+                    self.scopes.push(vec![]);
+                    let p = self.lower_pat(pat);
+                    self.scopes.pop();
+                    let mut inner = vec![];
+                    self.pat_bindings(p, &mut inner);
+                    let e = self.lower_block(els, false);
+                    self.body.let_else.push(e);
+                    let mut outer_pats = vec![];
+                    let mut vals = vec![];
+                    for li in &inner {
+                        let ld = self.body.locals[*li as usize].clone();
+                        // 腕の中の変数は利用者に見せない（未使用・不要な mut の警告の対象外）
+                        self.body.locals[*li as usize].span = Span::DUMMY;
+                        vals.push(self.add(ExprKind::Local(*li), ld.span));
+                        let lo = self.new_local(&ld.name, ld.mutable, ld.span);
+                        outer_pats.push(self.add_pat(PatKind::Binding { local: lo, sub: None }, ld.span));
+                    }
+                    let pspan = pat.span;
+                    let (val, opat) = if vals.len() == 1 {
+                        (vals[0], outer_pats[0])
+                    } else {
+                        (self.add(ExprKind::Tuple(vals), pspan), self.add_pat(PatKind::Tuple(outer_pats, None), pspan))
+                    };
+                    let arm = Arm { pat: p, guard: None, body: val, span: pspan };
+                    let w = self.wild_arm(pspan, e, *span);
+                    let m = self.add(ExprKind::Match(init, vec![arm, w]), *span);
+                    stmts.push(Stmt::Let { pat: opat, ty: None, init: Some(m), span: *span });
+                }
+                ast::Stmt::Let { pat, ty, init, span, .. } => {
                     // 初期化式は束縛より前のスコープで解決する
                     let init = init.as_ref().map(|e| self.lower_expr(e));
                     let ty = ty.as_ref().map(|t| self.lower_ty(t));
@@ -671,6 +768,50 @@ impl<'t> Lowerer<'t> {
                 let e = els.as_ref().map(|x| self.lower_expr(x));
                 ExprKind::If(c, t, e)
             }
+            A::IfLet { pat, scrut, then, els } => {
+                // if let p = e { a } else { b }  →  match e { p => a, _ => b }
+                let s = self.lower_expr(scrut);
+                self.scopes.push(vec![]);
+                let p = self.lower_pat(pat);
+                let t = self.lower_block(then, false);
+                self.scopes.pop();
+                let e = match els {
+                    Some(x) => self.lower_expr(x),
+                    None => self.add(ExprKind::Block { stmts: vec![], tail: None, unsafe_: false }, then.span.shrink_to_hi()),
+                };
+                let arm = Arm { pat: p, guard: None, body: t, span: pat.span.to(then.span) };
+                let w = self.wild_arm(pat.span, e, span);
+                let m = self.add(ExprKind::Match(s, vec![arm, w]), span);
+                if els.is_none() {
+                    self.body.if_let_no_else.push(m);
+                }
+                return m;
+            }
+            A::WhileLet { pat, scrut, body } => {
+                // loop { match e { p => body, _ => break } }
+                self.push_loop();
+                let s = self.lower_expr(scrut);
+                self.scopes.push(vec![]);
+                let p = self.lower_pat(pat);
+                let b = self.lower_block(body, false);
+                self.scopes.pop();
+                self.loops.pop();
+                let brk = self.add(ExprKind::Break(None, 0), scrut.span);
+                let arm = Arm { pat: p, guard: None, body: b, span: pat.span.to(body.span) };
+                let w = self.wild_arm(pat.span, brk, span);
+                let m = self.add(ExprKind::Match(s, vec![arm, w]), span);
+                let blk = self.add(ExprKind::Block { stmts: vec![Stmt::Expr { expr: m, semi: true }], tail: None, unsafe_: false }, span);
+                ExprKind::Loop(blk, LoopSource::While)
+            }
+            A::Labeled(label, inner) => {
+                if self.loops.iter().any(|l| l.as_deref() == Some(label.name.as_str())) {
+                    // 同じ名前のラベルの入れ子は内側が優先される（警告はしない）
+                }
+                self.pending_label = Some(label.name.clone());
+                let x = self.lower_expr(inner);
+                self.pending_label = None;
+                return x;
+            }
             A::Match { scrut, arms } => {
                 let s = self.lower_expr(scrut);
                 let mut hir_arms = vec![];
@@ -685,30 +826,32 @@ impl<'t> Lowerer<'t> {
                 ExprKind::Match(s, hir_arms)
             }
             A::Loop(b) => {
-                self.loop_depth += 1;
+                self.push_loop();
                 let body = self.lower_block(b, false);
-                self.loop_depth -= 1;
+                self.loops.pop();
                 ExprKind::Loop(body, LoopSource::Loop)
             }
             A::While { cond, body } => {
                 // loop { if cond { body } else { break } }
-                self.loop_depth += 1;
+                self.push_loop();
                 let c = self.lower_expr(cond);
                 let b = self.lower_block(body, false);
-                self.loop_depth -= 1;
-                let brk = self.add(ExprKind::Break(None), cond.span);
+                self.loops.pop();
+                let brk = self.add(ExprKind::Break(None, 0), cond.span);
                 let els = self.add(ExprKind::Block { stmts: vec![], tail: Some(brk), unsafe_: false }, cond.span);
                 let iff = self.add(ExprKind::If(c, b, Some(els)), span);
                 let blk = self.add(ExprKind::Block { stmts: vec![Stmt::Expr { expr: iff, semi: true }], tail: None, unsafe_: false }, span);
                 ExprKind::Loop(blk, LoopSource::While)
             }
             A::For { pat, iter, body } => {
+                let label = self.pending_label.take();
                 let it = self.lower_expr(iter);
                 self.scopes.push(vec![]);
                 let p = self.lower_pat(pat);
-                self.loop_depth += 1;
+                self.pending_label = label;
+                self.push_loop();
                 let b = self.lower_block(body, false);
-                self.loop_depth -= 1;
+                self.loops.pop();
                 self.scopes.pop();
                 ExprKind::For { pat: p, iter: it, body: b }
             }
@@ -719,18 +862,11 @@ impl<'t> Lowerer<'t> {
                 let x = self.lower_block(b, false);
                 ExprKind::Comptime(x, first)
             }
-            A::Break(v) => {
-                if self.loop_depth == 0 {
-                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
-                }
-                ExprKind::Break(v.as_ref().map(|x| self.lower_expr(x)))
+            A::Break(label, v) => {
+                let t = self.loop_target(label, span);
+                ExprKind::Break(v.as_ref().map(|x| self.lower_expr(x)), t)
             }
-            A::Continue => {
-                if self.loop_depth == 0 {
-                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
-                }
-                ExprKind::Continue
-            }
+            A::Continue(label) => ExprKind::Continue(self.loop_target(label, span)),
             A::Return(v) => ExprKind::Return(v.as_ref().map(|x| self.lower_expr(x))),
             A::StructLit { path, fields, base } => {
                 let (res, ty) = match self.classify(path) {
@@ -788,12 +924,12 @@ impl<'t> Lowerer<'t> {
                 self.scopes.push(vec![]);
                 let ps = params.iter().map(|p| (self.lower_pat(&p.pat), p.ty.as_ref().map(|t| self.lower_ty(t)))).collect();
                 let r = ret.as_ref().map(|t| self.lower_ty(t));
-                let saved = self.loop_depth;
-                self.loop_depth = 0;
+                // クロージャの中から外側のループは指せない
+                let saved = std::mem::take(&mut self.loops);
                 self.in_closure += 1;
                 let b = self.lower_expr(body);
                 self.in_closure -= 1;
-                self.loop_depth = saved;
+                self.loops = saved;
                 self.scopes.pop();
                 let id = self.add(ExprKind::Closure { params: ps, ret: r, body: b, first_local, is_move: *is_move }, span);
                 self.body.closures.push(id);
@@ -881,4 +1017,8 @@ pub fn lower_all(tcx: &mut Tcx) {
     for (d, b) in bodies {
         tcx.hir.insert(d, Rc::new(b));
     }
+}
+
+fn init_span(body: &Body, e: ExprId) -> Span {
+    body.expr(e).span
 }

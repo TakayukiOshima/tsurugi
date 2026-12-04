@@ -135,7 +135,7 @@ cargo test --release
 | スイート | 内容 |
 |---|---|
 | `tests/conformance` | 言語仕様の条項ごとの適合テスト（`// expect: ok` / `// expect: error E3002`） |
-| `tests/borrowck-reject` | 拒否されるべきプログラム 35 件。1件でも通れば失敗 |
+| `tests/borrowck-reject` | 拒否されるべきプログラム 40 件。1件でも通れば失敗 |
 | `tests/ui` | 診断メッセージの日英スナップショット（更新は `TSR_BLESS=1`） |
 | `tests/run` | 同じプログラムを **Cranelift・LLVM・MIR インタプリタ** で実行し出力を照合する差分テスト |
 | tsr_diag | 日本語訳の欠落・未定義のメッセージ ID の検出 |

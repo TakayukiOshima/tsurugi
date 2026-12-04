@@ -1,0 +1,6 @@
+// expect: ok
+// §6.1 反駁不能なパターンの if let は警告（W0004）だが、実行はできる
+fn main() {
+    let p = (1, 2)
+    if let (a, b) = p { assert(a + b == 3) }
+}

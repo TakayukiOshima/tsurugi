@@ -5,10 +5,51 @@
 ## 6.1 反駁可能性
 
 - どの値にも必ず一致するパターンを**反駁不能**（irrefutable）、一致しない値がありうるものを**反駁可能**（refutable）という。
-- `let`・関数とクロージャの引数・`for` のパターンは反駁不能でなければならない（E2042。漏れている値の例を示す）。
+- `let`・関数とクロージャの引数・`for` のパターンは反駁不能でなければならない（E2042。漏れている値の例を示す）。反駁可能なパターンには `let … else`（§6.1.1）・`if let`（§5.5.3）・`while let`（§5.6）を使う。
 - `match` の腕のパターンは反駁可能でよいが、腕全体で値を網羅しなければならない（§6.4）。
 
-> **[v0.1 実装]** `if let`・`while let`・`let … else` はない。`match` を使う。
+- `if let`・`while let`・`let … else` のパターンは反駁可能でよい。反駁不能なら警告（W0004）。
+
+### 6.1.1 let … else
+
+```
+let パターン = 式 else { 発散するブロック }
+```
+**条項 6.1.1**：`let p = e else { b }` は、`e` の値が `p` に一致すれば `p` の変数を束縛して続きを実行し、一致しなければ `b` を実行する。
+
+1. `b` は発散しなければならない：`return`・`break`・`continue`、または `panic(…)` のように戻らない式で終わる（E2058）。
+2. `p` の変数は、`let` の後の文から使える。`b` の中では使えない。束縛の方式（ムーブ・コピー・参照）は `match` と同じである（§6.5）。`mut` を付けた変数だけが変更できる。
+3. 型注釈 `let p: T = e else { … }` の `T` は `e` の型である。
+4. 初期化式が `if` 式の場合は括弧で囲む。`else` が `if` の一部として解釈されうるためである。
+
+意味は次の書き換えと同じである（`x`・`y` は `p` が束縛する変数）。
+```
+let (x, y) = match e {
+    p => (x, y)
+    _ => b
+}
+```
+
+```tsurugi
+fn parse_pair(s: &str) -> Option[(i32, i32)] {
+    let Some(i) = s.find(",") else { return None }
+    let Ok(a) = s.slice(0, i).parse[i32]() else { return None }
+    let Ok(b) = s.slice(i + 1, s.len()).parse[i32]() else { return None }
+    Some((a, b))
+}
+fn main() {
+    assert(parse_pair("3,4") == Some((3, 4)) && parse_pair("3") == None)
+}
+```
+
+```tsurugi
+// error: E2058
+fn main() {
+    let o: Option[i32] = None
+    let Some(x) = o else { println("none") }
+    println("{}", x)
+}
+```
 
 ## 6.2 パターンの種類
 

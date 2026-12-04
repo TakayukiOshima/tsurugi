@@ -94,3 +94,7 @@ unsafe-asm = inline assembly `asm(...)` requires an `unsafe` block
 typeck-asm-operand-type = `asm` operands must be integers, bool or raw pointers (found `{ $ty }`)
 typeck-core-heap-use = `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07)
 typeck-core-no-panic-handler = a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`)
+typeck-let-else-not-diverging = the `else` block of `let ... else` must not finish normally
+    .note = end the block with `return`, `break`, `continue` or a call that never returns such as `panic(...)`
+typeck-irrefutable-let = irrefutable pattern in `if let`, `while let` or `let ... else`
+    .note = this pattern always matches, so the `else` branch is never taken; use a plain `let` (or `loop`) instead

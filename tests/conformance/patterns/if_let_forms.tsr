@@ -1,0 +1,33 @@
+// expect: ok
+// §5.5.3・§5.6・§6.1 if let・while let・let … else・ラベル
+enum Token { Num(i64), Plus, End }
+fn eval(ts: &[]Token) -> Option[i64] {
+    let mut total = 0i64
+    let mut i = 0usize
+    'scan: while let Some(t) = ts.get(i) {
+        i += 1
+        if let Token.Num(n) = t {
+            total += *n
+        } else if let Token.End = t {
+            break 'scan
+        }
+    }
+    let Some(Token.End) = ts.last() else { return None }
+    Some(total)
+}
+fn main() {
+    let ts = [Token.Num(2), Token.Plus, Token.Num(5), Token.End]
+    assert(eval(&ts) == Some(7))
+    assert(eval(&[Token.Num(1)]) == None)
+    let grid = [[1, 2], [3, 4]]
+    let mut hit = (9, 9)
+    'rows: for r in 0..2 {
+        for c in 0..2 {
+            if grid[r][c] == 3 {
+                hit = (r, c)
+                break 'rows
+            }
+        }
+    }
+    assert(hit == (1, 0))
+}

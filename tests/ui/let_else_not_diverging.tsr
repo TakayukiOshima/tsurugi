@@ -1,0 +1,5 @@
+fn main() {
+    let o: Option[i32] = None
+    let Some(x) = o else { println("none") }
+    println("{}", x)
+}

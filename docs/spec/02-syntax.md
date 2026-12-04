@@ -109,6 +109,7 @@ FieldPat    = Ident ":" Pattern | [ "mut" ] Ident ;
 ```ebnf
 Block       = "{" { Sep } { Stmt } [ Expr ] { Sep } "}" ;
 Stmt        = "let" Pattern [ ":" Type ] [ "=" Expr ] StmtEnd
+            | "let" Pattern [ ":" Type ] "=" Expr "else" Block StmtEnd   (* let … else、§6.1 *)
             | Item                                     (* v0.1 では E1010 *)
             | Expr AssignOp Expr StmtEnd
             | Expr StmtEnd ;
@@ -145,12 +146,15 @@ Primary     = Literal | Ident | "self" | "Self"
             | Block | "unsafe" Block | "comptime" Block
             | IfExpr
             | "match" ExprNoStruct "{" { FieldSep } { MatchArm } "}"
-            | "loop" Block
+            | [ Label ":" ] LoopExpr
+            | "return" [ Expr ] | "break" [ Label ] [ Expr ] | "continue" [ Label ]
+            | [ "move" ] Closure ;
+LoopExpr    = "loop" Block
             | "while" ExprNoStruct Block
-            | "for" Pattern "in" ExprNoStruct Block
-            | "return" [ Expr ] | "break" [ Expr ] | "continue"
-            | Closure ;
-IfExpr      = "if" ExprNoStruct Block [ "else" ( IfExpr | Block ) ] ;
+            | "while" "let" Pattern "=" ExprNoStruct Block
+            | "for" Pattern "in" ExprNoStruct Block ;
+Label       = Lifetime ;                                 (* 'outer の形。ループにだけ付けられる（E0010） *)
+IfExpr      = "if" ( ExprNoStruct | "let" Pattern "=" ExprNoStruct ) Block [ "else" ( IfExpr | Block ) ] ;
 MatchArm    = Pattern [ "if" Expr ] "=>" ArmBody ( "," | NL | (* 直後が "}" *) ) { FieldSep } ;
 ArmBody     = Expr [ AssignOp Expr ] ;                   (* 腕の本体には代入も書ける *)
 Closure     = ( "|" [ ClosureParam { "," ClosureParam } ] "|" | "||" )

@@ -26,13 +26,16 @@
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut |
+| §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
+| §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
 | §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
 | §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
-| §6.1 | `let` の反駁不能性 | conformance/patterns/refutable_let |
+| §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |
+| §6.1.1 | let … else | run/if_let_labels、let_else_comptime、conformance/types/let_else_must_diverge、ownership/let_else_immutable、ui/let_else_not_diverging、borrowck-reject/let_else_borrow_then_push |
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
 | §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop | run/ownership_drop、closures_drop、conformance/ownership/partial_move_then_borrow |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
@@ -58,7 +61,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 35 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 40 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -96,3 +99,8 @@
 | closure_in_loop_dangling | ループの各回の変数を借用するクロージャの保持 | E3018 |
 | closure_result_borrows_capture | クロージャが返した参照による捕捉先の借用中の変更 | E3002 |
 | closure_returns_env | 環境への参照を返すクロージャ | E3021 |
+| let_else_borrow_then_push | let … else で束縛した参照が生きている間の変更 | E3002 |
+| while_let_borrow_then_push | while let で束縛した参照が生きている間の変更 | E3002 |
+| if_let_mut_borrow_then_read | if let で可変に借用している間の読み出し | E3016 |
+| if_let_moves_scrutinee | if let でムーブした値の使用 | E3001 |
+| labeled_break_dangling | ラベル付き break で抜けたループの局所変数への参照 | E3003 |

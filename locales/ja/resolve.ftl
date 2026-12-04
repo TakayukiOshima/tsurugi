@@ -28,3 +28,5 @@ resolve-private = `{ $name }` は非公開です
 resolve-private-field = `{ $ty }` のフィールド `{ $name }` は非公開です
 internal-missing-lang = 内部エラー: 標準ライブラリに `{ $name }` が定義されていません
 driver-cannot-read = `{ $path }` を読み込めません
+resolve-undeclared-label = 宣言されていないラベル `{ $name }` です
+    .note = ラベルは囲んでいる `loop`・`while`・`for` に付けた名前です（例：`'outer: loop { ... break 'outer }`）。クロージャの中から外側のラベルは指せません

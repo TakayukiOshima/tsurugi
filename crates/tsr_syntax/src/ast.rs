@@ -300,7 +300,8 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Let { pat: Pat, ty: Option<Type>, init: Option<Expr>, span: Span },
+    /// `let p = e else { … }` の else ブロックは els（発散しなければならない）
+    Let { pat: Pat, ty: Option<Type>, init: Option<Expr>, els: Option<Block>, span: Span },
     Expr { expr: Expr, semi: bool },
     Assign { lhs: Expr, op: Option<BinOp>, rhs: Expr, span: Span },
     Item(Item),
@@ -419,6 +420,12 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Type),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    /// `if let p = e { … } else …`
+    IfLet { pat: Pat, scrut: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    /// `while let p = e { … }`
+    WhileLet { pat: Pat, scrut: Box<Expr>, body: Block },
+    /// ラベル付きのループ `'a: loop { … }`（中身は Loop・While・WhileLet・For）
+    Labeled(Ident, Box<Expr>),
     Match { scrut: Box<Expr>, arms: Vec<MatchArm> },
     Loop(Block),
     While { cond: Box<Expr>, body: Block },
@@ -426,8 +433,8 @@ pub enum ExprKind {
     Block(Block),
     Unsafe(Block),
     Comptime(Block),
-    Break(Option<Box<Expr>>),
-    Continue,
+    Break(Option<Ident>, Option<Box<Expr>>),
+    Continue(Option<Ident>),
     Return(Option<Box<Expr>>),
     StructLit { path: Box<Expr>, fields: Vec<(Ident, Expr)>, base: Option<Box<Expr>> },
     Tuple(Vec<Expr>),
