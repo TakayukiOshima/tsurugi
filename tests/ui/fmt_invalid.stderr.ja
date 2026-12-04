@@ -1,0 +1,15 @@
+error[E2062]: 引数 1 が書式文字列で使われていません
+ --> fmt_invalid.tsr:3:36
+  |
+3 |     println("{0:>8} items", total, 7)
+  |                                    ^ 
+  |
+
+error[E2061]: 書式文字列が正しくありません: expected a precision after `.`
+ --> fmt_invalid.tsr:4:13
+  |
+4 |     println("{:5.q}", total)
+  |             ^^^^^^^^ 
+  |
+
+2 件のエラーのためコンパイルを中止しました

@@ -1396,7 +1396,7 @@ impl<'a> Interp<'a> {
 
     fn extern_call(&mut self, d: DefId, args: &[Bytes], span: Span) -> R<Bytes> {
         let name = self.tcx.def(d).name.clone();
-        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_alloc_failed");
+        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_fmt_f64_spec" | "tsr_alloc_failed");
         if self.mode == Mode::Comptime && !allowed_comptime {
             return self.err(format!("`{}` performs I/O and cannot run at compile time", name), span);
         }
@@ -1465,6 +1465,17 @@ impl<'a> Interp<'a> {
                 let s = fmt_f64(v);
                 let p = args[1].ptr(0);
                 self.write(p, &Bytes { data: s.as_bytes().to_vec(), init: vec![true; s.len()], prov: vec![] }, span)?;
+                Bytes::from_u128(s.len() as u128, 8)
+            }
+            "tsr_fmt_f64_spec" => {
+                let v = f64::from_bits(args[0].to_u128() as u64);
+                let mode = args[1].to_u128() as u64;
+                let prec = args[2].to_u128() as u64;
+                let s = fmt_f64_spec(v, mode, prec);
+                let p = args[3].ptr(0);
+                let cap = args[4].to_u128() as usize;
+                let k = s.len().min(cap);
+                self.write(p, &Bytes { data: s.as_bytes()[..k].to_vec(), init: vec![true; k], prov: vec![] }, span)?;
                 Bytes::from_u128(s.len() as u128, 8)
             }
             "tsr_begin_panic" => {
@@ -1817,4 +1828,26 @@ pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> 
     rel.push((o as u64, variants_alloc, 0));
     bytes[o + 8..o + 16].copy_from_slice(&(variants.len() as u64).to_le_bytes());
     Some(ConstValue { alloc: Rc::new(ConstAlloc { bytes, relocs: rel, align: ti_l.align }) })
+}
+
+/// runtime/tsr_rt.c の tsr_fmt_f64_spec と同じ書式化
+fn fmt_f64_spec(v: f64, mode: u64, prec: u64) -> String {
+    let is_f32 = mode & 4 != 0;
+    let mode = mode & 3;
+    let prec = if prec != u64::MAX { prec.min(65535) as usize } else { usize::MAX };
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if mode == 0 {
+        return format!("{:.*}", prec, v);
+    }
+    let s = match (prec == usize::MAX, is_f32) {
+        (true, true) => format!("{:e}", v as f32),
+        (true, false) => format!("{:e}", v),
+        (false, _) => format!("{:.*e}", prec, v),
+    };
+    if mode == 2 { s.replace('e', "E") } else { s }
 }

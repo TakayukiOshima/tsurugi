@@ -100,6 +100,56 @@ size_t tsr_fmt_f64(double v, uint8_t *buf) {
     return n;
 }
 
+__attribute__((noreturn)) void tsr_alloc_failed(size_t size);
+
+/* 精度・指数表記つきの浮動小数点の書式化（§13.3）。
+ * mode: 0 固定小数点（prec 桁）、1 指数（e）、2 指数（E）。+4 で f32（最短表現の判定を f32 で行う）。
+ * 指数表記で prec == UINT64_MAX なら最短表現。出力は "1.5e3" の形（指数に + や先頭の 0 を付けない）。
+ * 必要な長さを返し、cap バイトまで buf に書く。 */
+size_t tsr_fmt_f64_spec(double v, uint64_t mode, uint64_t prec, uint8_t *buf, size_t cap) {
+    char small[96];
+    char *out = small;
+    size_t n;
+    int is_f32 = (mode & 4) != 0;
+    mode &= 3;
+    if (prec != UINT64_MAX && prec > 65535) prec = 65535;
+    if (v != v) {
+        strcpy(small, "NaN");
+        n = 3;
+    } else if (v == 1.0 / 0.0 || v == -1.0 / 0.0) {
+        strcpy(small, v > 0 ? "inf" : "-inf");
+        n = strlen(small);
+    } else if (mode == 0) {
+        int m = snprintf(NULL, 0, "%.*f", (int)prec, v);
+        out = malloc((size_t)m + 1);
+        if (!out) tsr_alloc_failed((size_t)m + 1);
+        snprintf(out, (size_t)m + 1, "%.*f", (int)prec, v);
+        n = (size_t)m;
+    } else {
+        size_t sz = (prec == UINT64_MAX ? 64 : (size_t)prec + 64);
+        char *m = malloc(sz);
+        if (!m) tsr_alloc_failed(sz);
+        if (prec == UINT64_MAX) {
+            for (int p = 0; p <= 17; p++) {
+                snprintf(m, sz, "%.*e", p, v);
+                if (is_f32 ? (strtof(m, NULL) == (float)v) : (strtod(m, NULL) == v)) break;
+            }
+        } else {
+            snprintf(m, sz, "%.*e", (int)prec, v);
+        }
+        char *e = strchr(m, 'e');
+        int ex = atoi(e + 1);
+        *e = 0;
+        out = malloc(sz + 16);
+        if (!out) tsr_alloc_failed(sz + 16);
+        n = (size_t)snprintf(out, sz + 16, "%s%c%d", m, mode == 2 ? 'E' : 'e', ex);
+        free(m);
+    }
+    memcpy(buf, out, n < cap ? n : cap);
+    if (out != small) free(out);
+    return n;
+}
+
 size_t tsr_argc(void) { return (size_t)g_argc; }
 
 const uint8_t *tsr_argv(size_t i, size_t *len) {

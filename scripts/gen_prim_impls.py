@@ -22,6 +22,11 @@ for t, (lo, hi) in INTS.items():
         fmt = "std.fmt.fmt_u64(*self as u64, f)"
     plo = max(lo, -(2**127))
     phi = min(hi, 2**127 - 1)
+    ut = "u" + t[1:] if signed else t
+    for tr, radix, upper in (("LowerHex", 16, "false"), ("UpperHex", 16, "true"), ("Binary", 2, "false"), ("Octal", 8, "false")):
+        out.append(f"""impl std.fmt.{tr} for {t} {{
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ std.fmt.fmt_radix(*self as {ut} as u128, {radix}, {upper}, f) }}
+}}""")
     out.append(f"""impl std.fmt.Display for {t} {{
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ {fmt} }}
 }}

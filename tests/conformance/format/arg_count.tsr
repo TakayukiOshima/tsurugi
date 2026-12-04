@@ -1,0 +1,3 @@
+// expect: error E2062
+// §13.3 穴と引数の数の不一致
+fn main() { println("{} {}", 1) }

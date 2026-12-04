@@ -4,7 +4,7 @@ use crate::ctx::*;
 use crate::hir::{self, Builtin, ExprId, ExprKind, LocalId, PatId, PatKind, Stmt};
 use crate::mir::*;
 use crate::typeck::traits::ParamEnv;
-use crate::typeck::{Adjust, BindingMode, CallMode, CaptureMode, FmtPiece, OpKind, TypeckResults};
+use crate::typeck::{Adjust, BindingMode, CallMode, CaptureMode, FmtCount, FmtPiece, OpKind, TypeckResults};
 use crate::ty::*;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1823,7 +1823,6 @@ impl<'a> Builder<'a> {
         let rest = &args[(fi.first_arg + 1).min(args.len())..];
         // 引数は先に評価する（左から右）
         let mut arg_places = vec![];
-        let fmt_offset = fi.arg_fns.len() - rest.len();
         for a in rest {
             let p = self.expr_place(*a, false);
             arg_places.push(p);
@@ -1838,14 +1837,65 @@ impl<'a> Builder<'a> {
                     let lit = self.str_const(s);
                     self.call(func, vec![Operand::Move(Place::local(r)), lit], Place::local(out), false, span);
                 }
-                FmtPiece::Arg { index, .. } => {
-                    let Some(p) = arg_places.get(*index).cloned() else { continue };
-                    let (m, substs) = fi.arg_fns[fmt_offset + *index].clone();
-                    let at = self.tr.expr_ty_adjusted(rest[*index]);
+                FmtPiece::Arg(h) => {
+                    let index = h.index;
+                    let Some(p) = arg_places.get(index).cloned() else { continue };
+                    let (m, substs) = fi.arg_fns[h.func].clone();
+                    let at = self.tr.expr_ty_adjusted(rest[index]);
+                    // 幅・精度・フラグ：Formatter に設定し、書式化の後で幅に合わせて埋める（§13.3）
+                    let start = if h.plain {
+                        None
+                    } else {
+                        let mut flags = h.flags;
+                        let count = |c: &FmtCount, places: &Vec<Place>| -> Option<Operand> {
+                            match c {
+                                FmtCount::None => None,
+                                FmtCount::Lit(n) => Some(Operand::Const(Constant { kind: ConstKind::Int(*n as u128), ty: Ty::usize() })),
+                                FmtCount::Arg(i) => places.get(*i).map(|p| Operand::Copy(p.clone())),
+                            }
+                        };
+                        let zero = || Operand::Const(Constant { kind: ConstKind::Int(0), ty: Ty::usize() });
+                        let w = count(&h.width, &arg_places);
+                        let pr = count(&h.precision, &arg_places);
+                        if w.is_some() {
+                            flags |= crate::typeck::FMT_HAS_WIDTH;
+                        }
+                        if pr.is_some() {
+                            flags |= crate::typeck::FMT_HAS_PREC;
+                        }
+                        let mut base = at.clone();
+                        while let TyKind::Ref(_, _, x) = base.kind() {
+                            base = x.clone();
+                        }
+                        if matches!(base.kind(), TyKind::Int(_) | TyKind::Float(_)) {
+                            flags |= crate::typeck::FMT_NUMERIC;
+                        }
+                        let rb = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                        self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        let st = self.temp(Ty::usize(), span);
+                        let func = self.fn_const(self.lang_fn("fmt_begin"), empty_substs());
+                        let fill = Operand::Const(Constant { kind: ConstKind::Char(h.fill), ty: Ty::new(TyKind::Char) });
+                        let fl = Operand::Const(Constant { kind: ConstKind::Int(flags as u128), ty: Ty::int(IntTy::U32) });
+                        self.call(
+                            func,
+                            vec![Operand::Move(Place::local(rb)), fill, fl, w.unwrap_or_else(zero), pr.unwrap_or_else(zero)],
+                            Place::local(st),
+                            false,
+                            span,
+                        );
+                        Some(st)
+                    };
                     let ar = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, at), span);
                     self.assign(Place::local(ar), Rvalue::Ref(BorrowKind::Shared, p), span);
                     let func = self.fn_const(m, substs);
                     self.call(func, vec![Operand::Move(Place::local(ar)), Operand::Move(Place::local(r))], Place::local(out), false, span);
+                    if let Some(st) = start {
+                        let re = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                        self.assign(Place::local(re), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        let u = self.temp(Ty::unit(), span);
+                        let func = self.fn_const(self.lang_fn("fmt_end"), empty_substs());
+                        self.call(func, vec![Operand::Move(Place::local(re)), Operand::Move(Place::local(st))], Place::local(u), false, span);
+                    }
                 }
             }
         }

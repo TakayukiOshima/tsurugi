@@ -597,12 +597,28 @@ pub type Result = std.result.Result[(), Error]
 pub struct Formatter
 ```
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Alignment
+```
+揃え（`{:<}`・`{:^}`・`{:>}`）
+
 **`impl Formatter`**
 
 - `pub fn new() -> Formatter`
 - `pub fn write_str(&mut self, s: &str) -> Result`
 - `pub fn write_char(&mut self, c: char) -> Result`
 - `pub fn as_str(&self) -> &str`
+- `pub fn width(&self) -> Option[usize]` — 幅（`{:8}`）
+- `pub fn precision(&self) -> Option[usize]` — 精度（`{:.2}`）
+- `pub fn fill(&self) -> char` — 埋め文字（既定は空白）
+- `pub fn align(&self) -> Option[Alignment]` — 揃え。指定がなければ None
+- `pub fn sign_plus(&self) -> bool` — `+` フラグ：0 以上の数にも符号を付ける
+- `pub fn alternate(&self) -> bool` — `#` フラグ：別の形式（`0x` などの接頭辞、整形した Debug）
+- `pub fn sign_aware_zero_pad(&self) -> bool` — `0` フラグ：符号・接頭辞の後ろを 0 で埋める
+- `pub fn pad(&mut self, s: &str) -> Result` — 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
+- `pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize` — 穴の書式化の開始：指定を設定し、出力の開始位置を返す
+- `pub fn end_arg(&mut self, start: usize)` — 穴の書式化の終了：`{:#?}` の整形と、幅に合わせた埋め・揃えを行い、指定を消す
 
 ```tsurugi
 pub trait Display
@@ -713,8 +729,101 @@ pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result
 ```
 
 ```tsurugi
+pub fn fmt_radix(v: u128, radix: u32, upper: bool, f: &mut Formatter) -> Result
+```
+整数の16進・2進・8進表記（`{:x}`・`{:X}`・`{:b}`・`{:o}`）。負の数は2の補数のビット列で表す。 `#` フラグで接頭辞（0x・0b・0o）を付ける
+
+```tsurugi
 pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result
 ```
+浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
+
+```tsurugi
+pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result
+```
+指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
+
+```tsurugi
+pub trait LowerHex
+```
+`{:x}`：小文字の16進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait UpperHex
+```
+`{:X}`：大文字の16進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait Binary
+```
+`{:b}`：2進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait Octal
+```
+`{:o}`：8進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait LowerExp
+```
+`{:e}`：指数表記（小文字の e）
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait UpperExp
+```
+`{:E}`：指数表記（大文字の E）
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: LowerHex] LowerHex for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: UpperHex] UpperHex for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Binary] Binary for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Octal] Octal for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: LowerExp] LowerExp for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: UpperExp] UpperExp for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl LowerExp for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl UpperExp for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl LowerExp for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl UpperExp for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
 
 **`impl Display for f64`**
 
@@ -1023,6 +1132,8 @@ pub struct String
 - `pub fn push_str(&mut self, s: &str)`
 - `pub fn push(&mut self, c: char)`
 - `pub fn clear(&mut self)`
+- `pub fn truncate(&mut self, n: usize)` — 長さを n バイトに縮める。n が文字の境界でなければパニック
+- `pub fn split_off(&mut self, at: usize) -> String` — at バイト目以降を切り離して返す。at が文字の境界でなければパニック
 - `pub fn into_bytes(self) -> Vec[u8]`
 - `pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error]` — バイト列を検査して String にする
 - `pub fn from_utf8_lossy(b: &[]u8) -> String` — 不正な部分を U+FFFD に置き換えて String にする
@@ -1807,6 +1918,22 @@ pub fn unix_ms() -> u64
 OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。実装は runtime/tsr_rt.c。
 
 ## `std.prim`
+
+**`impl std.fmt.LowerHex for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.UpperHex for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Binary for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Octal for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 **`impl std.fmt.Display for i32`**
 

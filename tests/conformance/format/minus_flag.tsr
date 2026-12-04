@@ -1,0 +1,3 @@
+// expect: error E2061
+// §13.3 - フラグは使えない
+fn main() { println("{:-5}", 1) }

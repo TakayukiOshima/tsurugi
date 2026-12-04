@@ -52,6 +52,8 @@ typeck-async-unsupported = `async` / `await` は v0.1 では未対応です
 typeck-fmt-not-literal = 最初の引数は書式文字列のリテラルである必要があります
 typeck-fmt-invalid = 書式文字列が正しくありません: { $detail }
 typeck-fmt-arg-count = 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です
+typeck-fmt-arg-index = 引数 { $index } を参照していますが、引数は { $args } 個です（位置は 0 から数えます）
+typeck-fmt-arg-unused = 引数 { $index } が書式文字列で使われていません
 typeck-derive-bad-item = `@derive` は構造体と列挙型にのみ付けられます
 typeck-derive-unknown = `{ $name }` は derive できません（対応: { $list }）
 typeck-int-lit-range = リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています
