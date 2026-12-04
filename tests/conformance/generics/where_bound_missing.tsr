@@ -1,0 +1,5 @@
+// expect: error E2020
+// §8.1 where 節の境界も呼出し側で検査する
+fn f[T](_x: T) where T: Clone {}
+struct S {}
+fn main() { f(S {}) }

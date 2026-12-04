@@ -100,3 +100,6 @@ typeck-irrefutable-let = `if let`・`while let`・`let ... else` のパターン
     .note = このパターンは常に一致するため、`else` 側は実行されません。通常の `let`（または `loop`）を使ってください
 typeck-deref-mut-missing = `{ $ty }` の参照先は変更できません：`Deref` は実装していますが `DerefMut` は実装していません
     .note = `Deref` だけでは中身を読むことしかできません（たとえば `Rc` は所有権を共有します）。`Box` など `DerefMut` を実装する型か、`&mut` を返すメソッドを使ってください
+typeck-binding-not-allowed = 関連型の束縛 `{ $name } = …` は境界の中でのみ書けます
+typeck-duplicate-binding = 関連型 `{ $name }` を2回以上束縛しています
+typeck-assoc-binding-mismatch = `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています

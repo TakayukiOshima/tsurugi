@@ -1,0 +1,4 @@
+// expect: error E2064
+// §8.1 同じ関連型を2回束縛できない
+fn f[I: Iterator[Item = i32, Item = i64]](_it: I) {}
+fn main() {}

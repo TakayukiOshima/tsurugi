@@ -81,6 +81,16 @@ pub enum ItemKind {
 #[derive(Clone, Debug)]
 pub struct Generics {
     pub params: Vec<GenericParam>,
+    /// where 節の述語
+    pub where_preds: Vec<WherePred>,
+    pub span: Span,
+}
+
+/// where 節の述語 `型: 境界 + 境界`（型は型引数に限らない：`I.Item: Debug`、`Vec[T]: Clone`）
+#[derive(Clone, Debug)]
+pub struct WherePred {
+    pub ty: Type,
+    pub bounds: Vec<Path>,
     pub span: Span,
 }
 
@@ -230,6 +240,8 @@ pub enum GenericArg {
     Type(Type),
     Lifetime(Ident),
     Const(Expr),
+    /// 関連型の束縛 `Item = T`（境界の中でのみ使える：`I: Iterator[Item = T]`）
+    Binding(Ident, Type),
 }
 
 #[derive(Clone, Debug)]

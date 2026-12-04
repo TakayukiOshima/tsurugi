@@ -191,6 +191,8 @@ impl TraitRef {
 #[derive(Clone, Debug)]
 pub enum Predicate {
     Trait(TraitRef),
+    /// 関連型の束縛：`<T as Trait>.Item == ty`（`T: Iterator[Item = ty]`）
+    Projection(TraitRef, DefId, Ty),
     /// 'a: 'b
     Outlives(Region, Region),
 }

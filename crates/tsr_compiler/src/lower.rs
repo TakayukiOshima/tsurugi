@@ -186,6 +186,10 @@ impl<'t> Lowerer<'t> {
                 _ => None,
             },
             ast::GenericArg::Lifetime(_) => None,
+            ast::GenericArg::Binding(n, _) => {
+                self.tcx.emit(Diagnostic::error("E2063", "typeck-binding-not-allowed").arg("name", &n.name).span(n.span));
+                None
+            }
         }
     }
 

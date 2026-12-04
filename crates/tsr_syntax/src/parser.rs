@@ -431,7 +431,7 @@ impl<'a> Parser<'a> {
         let lo = self.span();
         let mut params = vec![];
         if !self.at(K::LBracket) {
-            return Ok(Generics { params, span: lo.shrink_to_lo() });
+            return Ok(Generics { params, where_preds: vec![], span: lo.shrink_to_lo() });
         }
         self.bump();
         while !self.at(K::RBracket) {
@@ -459,7 +459,53 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(K::RBracket)?;
-        Ok(Generics { params, span: lo.to(self.prev_span()) })
+        Ok(Generics { params, where_preds: vec![], span: lo.to(self.prev_span()) })
+    }
+
+    /// where 節（`where` は文脈依存の語）。直前の改行を越えて書いてもよい。
+    /// 述語は `,` で区切り、`,` の後と節の後（`{` の前）の改行は無視する
+    fn where_clause(&mut self, g: &mut Generics) -> PResult<()> {
+        let mut i = 0;
+        while self.peek_n(i) == K::Newline {
+            i += 1;
+        }
+        let t = self.toks[self.pos + i];
+        if !(t.kind == K::Ident && self.text_of(t) == "where") {
+            return Ok(());
+        }
+        for _ in 0..=i {
+            self.bump();
+        }
+        loop {
+            while self.eat(K::Newline) {}
+            let lo = self.span();
+            let ty = self.ty()?;
+            self.expect(K::Colon)?;
+            let bounds = self.bounds()?;
+            g.where_preds.push(WherePred { ty, bounds, span: lo.to(self.prev_span()) });
+            if !self.eat(K::Comma) {
+                break;
+            }
+            // 末尾の , の後に { が来てもよい
+            let mut j = 0;
+            while self.peek_n(j) == K::Newline {
+                j += 1;
+            }
+            if self.peek_n(j) == K::LBrace {
+                break;
+            }
+        }
+        // 節の後の改行を越えて { に続けてよい
+        let mut j = 0;
+        while self.peek_n(j) == K::Newline {
+            j += 1;
+        }
+        if j > 0 && self.peek_n(j) == K::LBrace {
+            for _ in 0..j {
+                self.bump();
+            }
+        }
+        Ok(())
     }
 
     fn bounds(&mut self) -> PResult<Vec<Path>> {
@@ -474,7 +520,7 @@ impl<'a> Parser<'a> {
         let lo = self.span();
         self.expect(K::KwFn)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         self.expect(K::LParen)?;
         let mut self_param = None;
         let mut params = vec![];
@@ -529,6 +575,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(K::RParen)?;
         let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
+        self.where_clause(&mut generics)?;
         let body = if self.at(K::LBrace) { Some(self.block()?) } else { None };
         Ok(FnDecl {
             name,
@@ -587,7 +634,8 @@ impl<'a> Parser<'a> {
     fn struct_def(&mut self) -> PResult<StructDef> {
         self.expect(K::KwStruct)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
+        self.where_clause(&mut generics)?;
         let data = if self.at(K::LBrace) {
             VariantData::Named(self.fields_named()?)
         } else if self.at(K::LParen) {
@@ -601,7 +649,8 @@ impl<'a> Parser<'a> {
     fn enum_def(&mut self) -> PResult<EnumDef> {
         self.expect(K::KwEnum)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
+        self.where_clause(&mut generics)?;
         self.expect(K::LBrace)?;
         let mut variants = vec![];
         loop {
@@ -650,15 +699,16 @@ impl<'a> Parser<'a> {
     fn trait_def(&mut self) -> PResult<TraitDef> {
         self.expect(K::KwTrait)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         let supertraits = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
+        self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
         Ok(TraitDef { name, generics, supertraits, items })
     }
 
     fn impl_def(&mut self) -> PResult<ImplDef> {
         self.expect(K::KwImpl)?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         let first = self.ty()?;
         let (trait_, self_ty) = if self.eat(K::KwFor) {
             let p = match first.kind {
@@ -672,6 +722,7 @@ impl<'a> Parser<'a> {
         } else {
             (None, first)
         };
+        self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
         Ok(ImplDef { generics, trait_, self_ty, items })
     }
@@ -905,6 +956,12 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), K::Int | K::LBrace | K::Minus) {
             let e = self.unary()?;
             return Ok(GenericArg::Const(e));
+        }
+        // 関連型の束縛 `Item = T`
+        if self.at(K::Ident) && self.peek_n(1) == K::Eq {
+            let name = self.ident()?;
+            self.bump();
+            return Ok(GenericArg::Binding(name, self.ty()?));
         }
         Ok(GenericArg::Type(self.ty()?))
     }

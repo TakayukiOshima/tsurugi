@@ -1,0 +1,4 @@
+// expect: error E2063
+// §8.1 関連型の束縛は境界の中でのみ書ける
+fn f(_v: Vec[Item = i32]) {}
+fn main() {}

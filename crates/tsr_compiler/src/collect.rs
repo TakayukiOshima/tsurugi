@@ -225,14 +225,30 @@ impl Tcx {
             g.params.retain(|p| p.index != 0);
         }
         let empty = vec![];
-        let args = args.unwrap_or(&empty);
+        // 関連型の束縛は境界（lower_bound）でだけ書ける。ここに来たものは誤り
+        let mut had_binding = false;
+        let filtered: Vec<ast::GenericArg> = args
+            .unwrap_or(&empty)
+            .iter()
+            .filter(|a| {
+                if let ast::GenericArg::Binding(n, _) = a {
+                    self.emit(Diagnostic::error("E2063", "typeck-binding-not-allowed").arg("name", &n.name).span(n.span));
+                    had_binding = true;
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        let args = &filtered;
         let n_lt = g.params.iter().filter(|p| p.kind == GenericParamKind::Lifetime && !p.synthetic).count();
         let given_lt = args.iter().filter(|a| matches!(a, ast::GenericArg::Lifetime(_))).count();
         let mut lts = args.iter().filter_map(|a| if let ast::GenericArg::Lifetime(l) = a { Some(l) } else { None });
         let mut others = args.iter().filter(|a| !matches!(a, ast::GenericArg::Lifetime(_)));
         let n_other = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime).count();
         let given_other = args.len() - given_lt;
-        if (given_other != n_other && given_other != 0) || (given_lt != 0 && given_lt != n_lt) {
+        if !had_binding && ((given_other != n_other && given_other != 0) || (given_lt != 0 && given_lt != n_lt)) {
             self.emit(
                 Diagnostic::error("E2010", "typeck-wrong-generic-count")
                     .arg("name", self.def_name(def))
@@ -257,7 +273,7 @@ impl Tcx {
                         _ => match holes {
                             Holes::Infer(f) => f(),
                             Holes::Forbid => {
-                                if given_other == 0 && n_other > 0 {
+                                if given_other == 0 && n_other > 0 && !had_binding {
                                     self.emit(
                                         Diagnostic::error("E2010", "typeck-wrong-generic-count")
                                             .arg("name", self.def_name(def))
@@ -494,6 +510,61 @@ impl Tcx {
         Ty::error()
     }
 
+    /// 境界 `self_ty: Trait[Args, Name = Ty, …]` を述語にする。関連型の束縛は Projection 述語になる
+    pub fn lower_bound(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty) -> Vec<Predicate> {
+        let mut path = p.clone();
+        let mut bindings: Vec<(ast::Ident, ast::Type)> = vec![];
+        if let Some(args) = &mut path.segments.last_mut().unwrap().args {
+            args.retain(|a| {
+                if let ast::GenericArg::Binding(n, t) = a {
+                    bindings.push((n.clone(), t.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let Some(tr) = self.lower_trait_path(scope, &path, self_ty, &mut Elided::Erased, &mut Holes::Forbid) else { return vec![] };
+        let mut out = vec![Predicate::Trait(tr.clone())];
+        let mut seen: Vec<String> = vec![];
+        for (n, t) in bindings {
+            // トレイト自身と上位トレイトから関連型を探す
+            let mut traits = vec![tr.clone()];
+            let mut found = None;
+            let mut i = 0;
+            while i < traits.len() && i < 64 {
+                let cur = traits[i].clone();
+                if let Some(td) = self.traits.get(&cur.def) {
+                    if let Some((_, ad)) = td.assoc_tys.iter().find(|(an, _)| *an == n.name) {
+                        found = Some((cur, *ad));
+                        break;
+                    }
+                    for sup in &td.supertraits {
+                        traits.push(TraitRef { def: sup.def, substs: subst_substs(&sup.substs, &cur.substs) });
+                    }
+                }
+                i += 1;
+            }
+            let Some((owner, ad)) = found else {
+                self.emit(
+                    Diagnostic::error("E2013", "typeck-unknown-assoc-type")
+                        .arg("name", &n.name)
+                        .arg("ty", self.def_name(tr.def))
+                        .span(n.span),
+                );
+                continue;
+            };
+            if seen.contains(&n.name) {
+                self.emit(Diagnostic::error("E2064", "typeck-duplicate-binding").arg("name", &n.name).span(n.span));
+                continue;
+            }
+            seen.push(n.name.clone());
+            let ty = self.lower_ty(scope, &t, &mut Elided::Erased, &mut Holes::Forbid);
+            out.push(Predicate::Projection(owner, ad, ty));
+        }
+        out
+    }
+
     pub fn lower_trait_path(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided, holes: &mut Holes) -> Option<TraitRef> {
         let mut res = self.lookup_scope(scope.module, &p.segments[0].ident.name, Ns::Type);
         for s in &p.segments[1..] {
@@ -652,8 +723,14 @@ impl Tcx {
                     let DefAst::Trait(t) = self.def(d).ast.clone() else { continue };
                     let scope = self.scope_for(d);
                     let self_ty = Ty::new(TyKind::Param(0, "Self".into()));
-                    let sups: Vec<TraitRef> = t
-                        .supertraits
+                    // where 節の `Self: Trait` も上位トレイトとして扱う
+                    let mut sup_paths = t.supertraits.clone();
+                    for wp in &t.generics.where_preds {
+                        if is_self_ty(&wp.ty) {
+                            sup_paths.extend(wp.bounds.iter().cloned());
+                        }
+                    }
+                    let sups: Vec<TraitRef> = sup_paths
                         .iter()
                         .filter_map(|p| self.lower_trait_path(&scope, p, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid))
                         .collect();
@@ -966,13 +1043,27 @@ impl Tcx {
             if let ast::GenericParamKind::Type { bounds } = &p.kind {
                 let Some(GenericArg::Ty(pt)) = self.scope_param(&scope, &p.name.name) else { continue };
                 for b in bounds {
-                    if let Some(tr) =
-                        self.lower_trait_path(&scope, b, pt.clone(), &mut Elided::Erased, &mut Holes::Forbid)
-                    {
-                        out.push(Predicate::Trait(tr));
-                        self.predicates.insert(d, out.clone());
-                    }
+                    out.extend(self.lower_bound(&scope, b, pt.clone()));
+                    self.predicates.insert(d, out.clone());
                 }
+            }
+        }
+        // where 節：型引数そのものを主語とする述語を先に、`T.Item: …` などを後に処理する
+        // （関連型のパスは先に登録した境界から探すため）
+        let is_trait = self.def(d).kind == DefKind::Trait;
+        let (simple, rest): (Vec<_>, Vec<_>) = ga
+            .where_preds
+            .iter()
+            .filter(|wp| !(is_trait && is_self_ty(&wp.ty)))
+            .partition(|wp| matches!(&wp.ty.kind, ast::TypeKind::Path(p) if p.segments.len() == 1));
+        for wp in simple.into_iter().chain(rest) {
+            let t = self.lower_ty(&scope, &wp.ty, &mut Elided::Erased, &mut Holes::Forbid);
+            if t.is_error() {
+                continue;
+            }
+            for b in &wp.bounds {
+                out.extend(self.lower_bound(&scope, b, t.clone()));
+                self.predicates.insert(d, out.clone());
             }
         }
         out
@@ -1155,4 +1246,9 @@ pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
         TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ptr(_, t) => collect_regions(t, out),
         _ => {}
     }
+}
+
+/// 型の構文が `Self` そのものか
+fn is_self_ty(t: &ast::Type) -> bool {
+    matches!(&t.kind, ast::TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" && p.segments[0].args.is_none())
 }
