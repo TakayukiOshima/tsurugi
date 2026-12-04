@@ -1,0 +1,9 @@
+error[E2059]: cannot modify the value behind `Rc[i32]`: it implements `Deref` but not `DerefMut`
+ --> rc_deref_mut.tsr:4:6
+  |
+4 |     *r = 6
+  |      ^ 
+  |
+  = note: through `Deref` alone the contents can only be read (for example `Rc` gives shared ownership); use a type that implements `DerefMut` such as `Box`, or a method that returns `&mut`
+
+aborting due to 1 previous error(s)

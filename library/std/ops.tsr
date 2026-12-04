@@ -18,10 +18,18 @@ pub trait FnMut[Args, R]: FnOnce[Args, R] {}
 @lang("Fn")
 pub trait Fn[Args, R]: FnMut[Args, R] {}
 
+/// 参照外し `*x` と、メソッド呼出し・フィールドアクセス・型強制での自動的な参照外し
 @lang("Deref")
 pub trait Deref {
     type Target
     fn deref(&self) -> &Self.Target
+}
+
+/// 可変な場所としての参照外し（`*x = v`、`x.push(…)` など）。
+/// 実装しない型（`Rc` など）の中身は、参照外しを通して変更できない（E2059）
+@lang("DerefMut")
+pub trait DerefMut: Deref {
+    fn deref_mut(&mut self) -> &mut Self.Target
 }
 
 @lang("Index")

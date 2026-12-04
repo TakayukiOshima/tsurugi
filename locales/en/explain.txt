@@ -143,3 +143,15 @@ Wrong:
     let Some(x) = find(id) else { println("missing") }
 Right:
     let Some(x) = find(id) else { return }
+
+## E2059
+A value was modified through a type that implements `Deref` but not `DerefMut`. `*x = v`,
+`x.field = v`, `x.push(...)` and `&mut *x` need `DerefMut` when `x` is a smart pointer.
+`Rc` deliberately has no `DerefMut` because the value may be shared.
+
+Wrong:
+    let r = Rc.new(Vec.new())
+    r.push(1)
+Right:
+    let mut b = Box.new(Vec.new())
+    b.push(1)

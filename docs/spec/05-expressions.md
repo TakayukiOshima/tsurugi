@@ -68,7 +68,39 @@
 | `&mut e` | `e` の可変借用。`e` は可変な場所でなければならない（E3011・E3012） |
 | `*e` | 参照外し。`e` が `&T`・`&mut T` なら組込み、`*const T`/`*mut T` なら `unsafe` が必要（E5002）。それ以外は `Deref.deref` を呼び、`*Deref.deref(&e)` になる |
 
-> **[v0.1 実装]** `DerefMut` トレイトはない。`Box`・`Rc` などの中身を `*b = v` のように書き換えることはできず、`b.get_mut()` や `b.set(v)` などのメソッドを使う。
+**条項 5.4.5（DerefMut）**：`Deref` による参照外し（`*e` と、メソッド呼出し・フィールドアクセス・添字・型強制での自動的な参照外し）の結果が**可変な場所**として使われるときは、`Deref.deref` の代わりに `DerefMut.deref_mut` を呼び、`*DerefMut.deref_mut(&mut e)` になる。
+
+1. 可変な場所として使われるのは、代入・複合代入の左辺、`&mut` の対象、`&mut self` のメソッドの受け手、`&mut` 型への型強制の元、`FnMut` クロージャの呼出しの対象と、それらのフィールド・添字の元である。
+2. `DerefMut` を実装しない型（`Rc[T]` など）の参照外しを可変な場所として使うとエラー（E2059）。型引数 `P` の場合は境界 `P: DerefMut` が必要である（`P: Deref` だけでは読むことしかできない）。
+3. `deref_mut(&mut e)` は `e` を可変借用する。したがって `e` は可変な場所でなければならず（`let mut b`、E3011）、返された参照が生きている間は `e` の他の使用と衝突する（§7.4）。
+4. 読むだけの使い方では `deref` を呼ぶ。同じ式でも、使い方によって呼ぶメソッドが変わる。
+5. 標準ライブラリでは `Box[T]`（`Target = T`）と `Vec[T]`（`Target = []T`）が `DerefMut` を実装する。`Rc[T]` は値を共有しうるため実装しない。`String`（`Target = str`）は、`str` に変更のためのメソッドがないため実装しない。
+
+```tsurugi
+struct Point { x: i32, y: i32 }
+impl Point {
+    fn shift(&mut self, d: i32) { self.x += d }
+}
+fn main() {
+    let mut b = Box.new(5)
+    *b += 1                       // *DerefMut.deref_mut(&mut b) += 1
+    let mut p = Box.new(Point { x: 1, y: 2 })
+    p.y = 10                      // フィールドへの代入
+    p.shift(3)                    // &mut self のメソッド
+    let mut v = Vec.from_slice(&[3, 1, 2])
+    v.swap(0, 2)                  // []T の &mut self のメソッド
+    assert(*b == 6 && p.x == 4 && p.y == 10 && v[0] == 2)
+}
+```
+
+```tsurugi
+// error: E2059
+use std.rc.Rc
+fn main() {
+    let r = Rc.new(Vec[i32].new())
+    r.push(1)
+}
+```
 
 ### 5.4.6 添字
 `a[i]` は、`a` が配列・スライスなら組込みの添字アクセス（範囲検査付き、§7.10）である。それ以外の型では `*Index.index(&a, i)`、可変な場所として使われるときは `*IndexMut.index_mut(&mut a, i)` になる。範囲（`a[1..3]`、`a[2..]`、`a[..n]`）による添字はスライスを返す。
@@ -216,7 +248,7 @@ fn main() {
    1. `U` の固有メソッド（`impl U { … }`）
    2. 型引数 `U` に付いた境界のトレイトのメソッド
    3. `U` が実装するトレイトのメソッド
-3. 見つかったメソッドの受け手の形（`self`・`&self`・`&mut self`）に合わせて、受け手を自動的に借用（`&r`・`&mut r`）または参照外しする。
+3. 見つかったメソッドの受け手の形（`self`・`&self`・`&mut self`）に合わせて、受け手を自動的に借用（`&r`・`&mut r`）または参照外しする。`&mut self` のメソッドに至る `Deref` による参照外しは `DerefMut` で行う（§5.4.5）。
 4. どの候補にも見つからなければエラー（E2036）。
 
 ```tsurugi
@@ -244,6 +276,7 @@ fn main() {
 | `&mut T` | `&mut T` | 暗黙の再借用 `&mut *e`（元の参照はその間使えない、§7.5） |
 | `&[N]T` / `&mut [N]T` | `&[]T` / `&mut []T` | 配列をスライスとして扱う |
 | `&U`（`U: Deref`） | `&U.Target`（と、それをたどった先） | 参照外しによる変換：`&String` → `&str`、`&Vec[T]` → `&[]T`、`&Box[T]` → `&T`。最大4段 |
+| `&mut U`（`U: DerefMut`） | `&mut U.Target`（と、それをたどった先） | 同上の可変版：`&mut Vec[T]` → `&mut []T`、`&mut Box[T]` → `&mut T`。途中の型がすべて `DerefMut` を実装しなければ E2059 |
 | 関数項目 | `fn(…) -> R` | 関数ポインタに変換する |
 | 捕捉のないクロージャ | `fn(…) -> R` | 同上（捕捉するクロージャは E2054、§5.11.3） |
 

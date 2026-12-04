@@ -1,0 +1,19 @@
+// expect: ok
+// §5.4.5 DerefMut を実装した型を通して変更でき、境界 P: DerefMut の型引数も参照外しできる
+struct Cell[T] { v: T }
+impl[T] std.ops.Deref for Cell[T] {
+    type Target = T
+    fn deref(&self) -> &T { &self.v }
+}
+impl[T] std.ops.DerefMut for Cell[T] {
+    fn deref_mut(&mut self) -> &mut T { &mut self.v }
+}
+fn reset[P: std.ops.DerefMut](p: &mut P, v: P.Target) { **p = v }
+fn main() {
+    let mut c = Cell { v: 1 }
+    *c += 1
+    reset(&mut c, 9)
+    let mut b = Box.new(Vec[i32].new())
+    b.push(*c)
+    assert(b[0] == 9 && b.len() == 1)
+}

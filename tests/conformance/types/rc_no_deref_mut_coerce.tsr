@@ -1,0 +1,8 @@
+// expect: error E2059
+// §5.8 &mut Rc[Vec[T]] は &mut []T に型強制できない（DerefMut がない）
+use std.rc.Rc
+fn fill(s: &mut []i32) { s[0] = 1 }
+fn main() {
+    let mut rv = Rc.new(Vec.from_slice(&[1]))
+    fill(&mut rv)
+}

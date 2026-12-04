@@ -1,0 +1,4 @@
+// expect: error E2059
+// §5.4.5 境界が Deref だけの型引数を通しては変更できない
+fn set[P: std.ops.Deref](p: &mut P, v: P.Target) { **p = v }
+fn main() {}

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：133 コード、144 種類のメッセージ。
+収録数：134 コード、145 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -117,6 +117,7 @@
 | E2056 | `FnOnce` のクロージャを参照を通して呼び出すことはできません | cannot call a `FnOnce` closure through a reference |  |
 | E2057 | トレイト `Fn`・`FnMut`・`FnOnce` を手で実装することはできません | the traits `Fn`, `FnMut` and `FnOnce` cannot be implemented manually |  |
 | E2058 | `let ... else` の `else` ブロックは、最後まで実行されて終わってはいけません | the `else` block of `let ... else` must not finish normally | ✓ |
+| E2059 | `{ $ty }` の参照先は変更できません：`Deref` は実装していますが `DerefMut` は実装していません | cannot modify the value behind `{ $ty }`: it implements `Deref` but not `DerefMut` | ✓ |
 | E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
 | E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
 | E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |

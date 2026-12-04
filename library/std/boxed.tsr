@@ -53,6 +53,10 @@ impl[T] std.ops.Deref for Box[T] {
     fn deref(&self) -> &T { self.get() }
 }
 
+impl[T] std.ops.DerefMut for Box[T] {
+    fn deref_mut(&mut self) -> &mut T { self.get_mut() }
+}
+
 impl[T] std.ops.Drop for Box[T] {
     fn drop(&mut self) {
         unsafe {
