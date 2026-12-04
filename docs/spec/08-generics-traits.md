@@ -11,12 +11,80 @@
 | 値引数（コンパイル時定数） | `comptime N: usize` | `[N]T`、`Matrix[3, 3]` |
 
 1. 宣言の順序は自由だが、慣例としてライフタイム、型、値の順に書く。
-2. 型引数の境界（`T: Ord + Debug`）は、宣言の位置に書く。
+2. 型引数の境界（`T: Ord + Debug`）は、宣言の位置か where 節（§8.1.1）に書く。
 3. 値引数の型は整数型である。実引数はコンパイル時に評価できる式でなければならない（§10.5）。値引数は関数本体の中で、その型の値として使える。
 
 > **[v0.1 実装]** `bool`・`char` の値引数は未対応である。
 
-> **[v0.1 実装]** `where` 節と、関連型を束縛する境界（`I: Iterator[Item = T]`）は未実装である。関連型には `I.Item` と書いて参照する。
+### 8.1.1 where 節
+
+**条項 8.1.1**：関数・構造体・列挙型・トレイト・impl は、`where` 節に境界を書ける。`where` 節は関数では戻り値の型の後（本体の前）、構造体・列挙型ではジェネリクスの引数の後、トレイトでは上位トレイトの後、impl では実装する型の後に置く。
+
+1. 述語は `型: 境界 + 境界` の形で、`,` で区切る。末尾の `,` は書いてよい。
+2. 述語の主語は型引数に限らない。`I.Item: Debug` のような関連型のパスや、`Vec[T]: Clone` のような任意の型を書ける。
+3. `where` の前、述語の前、`,` の後、`{` の前の改行は無視する。したがって次の形で書ける。
+4. where 節の述語は、宣言の位置に書いた境界と同じ意味を持つ。呼出し側（関数の呼出し・構造体の構築・impl の選択）で充足を検査し（E2020）、本体の中では成り立つものとして使える。
+5. トレイトの where 節の `Self: Trait` は上位トレイト（`trait T: Trait`）と同じ意味である。それ以外の述語はトレイトの中の項目でだけ成り立つ。
+6. `where` は文脈依存の語であり、予約語ではない。
+
+```tsurugi
+use std.fmt.Debug
+fn collect_all[I, T](it: I) -> Vec[T]
+where
+    I: Iterator[Item = T],
+    T: Clone + Debug,
+{
+    let mut it = it
+    let mut v = Vec.new()
+    while let Some(x) = it.next() {
+        v.push(x.clone())
+    }
+    v
+}
+fn show_first[I: Iterator](it: I) -> String where I.Item: Debug {
+    let mut it = it
+    format("{:?}", it.next())
+}
+fn main() {
+    let v: Vec[i32] = collect_all(Vec.from_slice(&[1, 2]).into_iter())
+    assert(v.len() == 2)
+    assert(show_first(v.into_iter()).as_str() == "Some(1)")
+}
+```
+
+### 8.1.2 関連型を束縛する境界
+
+**条項 8.1.2**：境界のトレイトの引数に `名前 = 型` と書くと、そのトレイトの関連型を束縛する。`I: Iterator[Item = T]` は「`I` は `Iterator` を実装し、かつ `I.Item` が `T` である」ことを表す。
+
+1. 束縛は、宣言の位置の境界・where 節の境界のどちらにも書ける。トレイト自身の引数と併せて書くときは、位置による引数を先に書く。
+2. 名前は、そのトレイトか上位トレイトの関連型でなければならない（E2013）。同じ関連型を2回束縛できない（E2064）。
+3. 境界の外（型 `Vec[Item = i32]`、式の型引数、impl のトレイト、`dyn` の境界、上位トレイト）には書けない（E2063）。
+4. 本体の中では、束縛した関連型は束縛した型そのものとして扱う。`I: Iterator[Item = i32]` のとき、`I.Item` と `i32` は同じ型である。
+5. 呼出し側では、関連型を正規化（§8.4）した結果が束縛した型と一致しなければならない（E2065）。impl の where 節の束縛を満たさない型には、その impl は当てはまらない。
+
+```tsurugi
+fn sum_all[I: Iterator[Item = i32]](it: I) -> i32 {
+    let mut it = it
+    let mut t = 0
+    while let Some(x) = it.next() {
+        t += x
+    }
+    t
+}
+fn main() {
+    let v = Vec.from_slice(&[1, 2, 3])
+    assert(sum_all(v.into_iter()) == 6)
+}
+```
+
+```tsurugi
+// error: E2065
+fn sum_all[I: Iterator[Item = i32]](it: I) -> i32 { 0 }
+fn main() {
+    let v: Vec[i64] = Vec.from_slice(&[1, 2])
+    let _ = sum_all(v.into_iter())
+}
+```
 
 ## 8.2 単相化
 

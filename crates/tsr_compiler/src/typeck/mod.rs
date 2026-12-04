@@ -228,6 +228,8 @@ pub struct FnCtxt<'a> {
     loops: Vec<LoopCtx>,
     pending: Vec<Obligation>,
     pending_proj: Vec<(Ty, Ty, Span)>,
+    /// 関連型の束縛の義務：(トレイト, トレイト参照の引数, 関連型, 束縛した型, 位置)
+    pending_eq: Vec<(DefId, Substs, DefId, Ty, Span)>,
     casts: Vec<(ExprId, Ty, Ty)>,
     int_lits: Vec<(ExprId, u128, bool)>,
     matches: Vec<(ExprId, bool)>,
@@ -292,6 +294,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         loops: vec![],
         pending: vec![],
         pending_proj: vec![],
+        pending_eq: vec![],
         casts: vec![],
         int_lits: vec![],
         matches: vec![],
@@ -446,9 +449,17 @@ impl<'a> FnCtxt<'a> {
 
     fn register_predicates(&mut self, d: DefId, substs: &Substs, span: Span) {
         for p in self.tcx.all_predicates(d) {
-            if let Predicate::Trait(tr) = p {
-                let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
-                self.register(tr, span);
+            match p {
+                Predicate::Trait(tr) => {
+                    let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
+                    self.register(tr, span);
+                }
+                Predicate::Projection(tr, a, t) => {
+                    let s = erase_regions_substs(&subst_substs(&tr.substs, substs));
+                    let want = erase_regions(&subst(&t, substs));
+                    self.pending_eq.push((tr.def, s, a, want, span));
+                }
+                Predicate::Outlives(..) => {}
             }
         }
     }
@@ -457,7 +468,47 @@ impl<'a> FnCtxt<'a> {
         loop {
             let mut progress = false;
             let pend = std::mem::take(&mut self.pending);
-            for o in pend {
+            for mut o in pend {
+                // 述語の中の関連型（`I.Item: Debug`）を具体化する。推論変数のために決まらなければ後で
+                let mut has_proj = false;
+                for g in o.tr.substs.iter() {
+                    if let GenericArg::Ty(t) = g {
+                        t.walk(&mut |x| has_proj |= matches!(x.kind(), TyKind::Projection(..)));
+                    }
+                }
+                if has_proj {
+                    let substs: Vec<GenericArg> = o
+                        .tr
+                        .substs
+                        .iter()
+                        .map(|g| match g {
+                            GenericArg::Ty(t) => {
+                                let t = self.inf.resolve(t);
+                                GenericArg::Ty(self.tcx.normalize(&mut self.inf, &self.env, &t))
+                            }
+                            x => x.clone(),
+                        })
+                        .collect();
+                    o.tr = TraitRef { def: o.tr.def, substs: substs.into() };
+                    let mut stuck = false;
+                    for g in o.tr.substs.iter() {
+                        if let GenericArg::Ty(t) = g {
+                            t.walk(&mut |x| {
+                                if let TyKind::Projection(_, ps, _) = x.kind() {
+                                    for pa in ps.iter() {
+                                        if let GenericArg::Ty(pt) = pa {
+                                            pt.walk(&mut |y| stuck |= matches!(y.kind(), TyKind::Infer(InferTy::Var(_))));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if stuck {
+                        self.pending.push(o);
+                        continue;
+                    }
+                }
                 match self.tcx.select(&mut self.inf, &self.env, &o.tr) {
                     SelectResult::Ok(_) => progress = true,
                     SelectResult::Ambiguous => self.pending.push(o),
@@ -476,6 +527,35 @@ impl<'a> FnCtxt<'a> {
                         progress = true;
                     }
                     Ok(None) => self.pending_proj.push((proj.clone(), var, span)),
+                    Err(()) => progress = true,
+                }
+            }
+            let pe = std::mem::take(&mut self.pending_eq);
+            for (tr, s, a, want, span) in pe {
+                match self.tcx.normalize_projection(&mut self.inf, &self.env, tr, &s, a) {
+                    Ok(Some(t)) => {
+                        progress = true;
+                        let want = self.tcx.normalize(&mut self.inf, &self.env, &want);
+                        if self.inf.unify(&erase_regions(&t), &want).is_err() {
+                            let st = match s.first() {
+                                Some(GenericArg::Ty(x)) => self.resolve(x),
+                                _ => Ty::error(),
+                            };
+                            let (t, want) = (self.resolve(&t), self.resolve(&want));
+                            if !st.has_error() && !t.has_error() && !want.has_error() {
+                                self.err(
+                                    Diagnostic::error("E2065", "typeck-assoc-binding-mismatch")
+                                        .arg("ty", self.tcx.ty_str(&st))
+                                        .arg("assoc", format!("{}.{}", self.tcx.def_name(tr), self.tcx.def(a).name))
+                                        .arg("expected", self.tcx.ty_str(&want))
+                                        .arg("found", self.tcx.ty_str(&t))
+                                        .span(span),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => self.pending_eq.push((tr, s, a, want, span)),
+                    // トレイトを実装しない：トレイトの義務の側で報告する
                     Err(()) => progress = true,
                 }
             }

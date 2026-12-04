@@ -1,0 +1,11 @@
+// expect: error E2036
+// §8.1 impl の where 節の束縛を満たさない型にはメソッドがない
+trait Total { fn total(self) -> i64 }
+struct Wrap[I] { it: I }
+impl[I] Total for Wrap[I] where I: Iterator[Item = i32] {
+    fn total(self) -> i64 { 0 }
+}
+fn main() {
+    let v = Vec.from_slice(&[1u8])
+    let _ = Wrap { it: v.into_iter() }.total()
+}

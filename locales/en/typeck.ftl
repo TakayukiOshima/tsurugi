@@ -100,3 +100,6 @@ typeck-irrefutable-let = irrefutable pattern in `if let`, `while let` or `let ..
     .note = this pattern always matches, so the `else` branch is never taken; use a plain `let` (or `loop`) instead
 typeck-deref-mut-missing = cannot modify the value behind `{ $ty }`: it implements `Deref` but not `DerefMut`
     .note = through `Deref` alone the contents can only be read (for example `Rc` gives shared ownership); use a type that implements `DerefMut` such as `Box`, or a method that returns `&mut`
+typeck-binding-not-allowed = associated type binding `{ $name } = …` is only allowed in a trait bound
+typeck-duplicate-binding = associated type `{ $name }` is bound more than once
+typeck-assoc-binding-mismatch = `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }`

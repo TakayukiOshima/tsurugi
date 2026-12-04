@@ -45,6 +45,8 @@
 | §7.9 | 初期化 | borrowck-reject/immutable_and_uninit |
 | §7.10 | 実行時検査（オーバーフロー） | run/overflow |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
+| §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
+| §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.6 | 一貫性（孤児規則・重なり） | conformance/generics/orphan_rule、overlapping_impls、disjoint_by_bound |
 | §8.10 | dyn Trait（v0.1 は未対応） | conformance/generics/dyn_unsupported |

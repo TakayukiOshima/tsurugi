@@ -27,7 +27,7 @@ ItemBody    = FnDef
 Attr        = "@" Ident [ "(" [ AttrArg { "," AttrArg } ] ")" ] ;
 AttrArg     = Ident | "extern" | "unsafe" | StrLit | IntLit ;
 
-FnDef       = "fn" Ident [ Generics ] "(" [ FnParams ] ")" [ "->" Type ] ( Block | (* 本体なし：トレイト・extern *) ) ;
+FnDef       = "fn" Ident [ Generics ] "(" [ FnParams ] ")" [ "->" Type ] [ WhereClause ] ( Block | (* 本体なし：トレイト・extern *) ) ;
 FnParams    = SelfParam [ "," [ ParamList ] ] | ParamList ;
 SelfParam   = "self" | "mut" "self" | "&" [ Lifetime ] [ "mut" ] "self" ;
 ParamList   = Param { "," Param } [ "," ] [ "..." ] | "..." ;   (* "..." は extern の可変長引数 *)
@@ -39,18 +39,21 @@ GenericParam = Lifetime
             | "comptime" Ident ":" Type
             | Ident [ ":" Bounds ] ;
 Bounds      = TypePath { "+" TypePath } ;
+WhereClause = [ NL ] "where" WherePred { "," { NL } WherePred } [ "," ] [ NL ] ;
+                (* "where" は文脈依存の語（識別子として字句解析する）。述語の前と "," の後の改行は無視する *)
+WherePred   = { NL } Type ":" Bounds ;
 
-StructDef   = "struct" Ident [ Generics ] ( NamedFields | TupleFields | (* 単位構造体 *) ) ;
+StructDef   = "struct" Ident [ Generics ] [ WhereClause ] ( NamedFields | TupleFields | (* 単位構造体 *) ) ;
 NamedFields = "{" { FieldSep } [ NamedField { FieldSep NamedField } ] { FieldSep } "}" ;
 NamedField  = [ "pub" ] Ident ":" Type ;
 TupleFields = "(" [ [ "pub" ] Type { "," [ "pub" ] Type } [ "," ] ] ")" ;
 FieldSep    = "," | NL ;
 
-EnumDef     = "enum" Ident [ Generics ] "{" { FieldSep } [ Variant { FieldSep Variant } ] { FieldSep } "}" ;
+EnumDef     = "enum" Ident [ Generics ] [ WhereClause ] "{" { FieldSep } [ Variant { FieldSep Variant } ] { FieldSep } "}" ;
 Variant     = Ident [ TupleFields | NamedFields ] ;
 
-TraitDef    = "trait" Ident [ Generics ] [ ":" Bounds ] AssocItems ;
-ImplDef     = "impl" [ Generics ] [ TypePath "for" ] Type AssocItems ;
+TraitDef    = "trait" Ident [ Generics ] [ ":" Bounds ] [ WhereClause ] AssocItems ;
+ImplDef     = "impl" [ Generics ] [ TypePath "for" ] Type [ WhereClause ] AssocItems ;
 AssocItems  = "{" { Sep } { Item { Sep } } "}" ;
 
 TypeAlias   = "type" Ident [ Generics ] [ ":" Bounds ] [ "=" Type ] ;
@@ -83,7 +86,8 @@ Type        = "&" [ Lifetime ] [ "mut" ] Type          (* 参照 *)
 TypePath    = PathSeg { "." PathSeg } ;
 PathSeg     = ( Ident | "Self" ) [ GenericArgs ] ;
 GenericArgs = "[" [ GenericArg { "," GenericArg } [ "," ] ] "]" ;
-GenericArg  = Lifetime | Type | ConstArg ;
+GenericArg  = Lifetime | Type | ConstArg | AssocBinding ;
+AssocBinding = Ident "=" Type ;   (* 関連型の束縛。境界（Bounds）の中でのみ意味を持つ（§8.1） *)
 ConstArg    = IntLit | "-" Unary | Block ;             (* 値引数：`[4]`、`[{ N + 1 }]` *)
 ```
 

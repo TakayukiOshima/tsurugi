@@ -23,17 +23,44 @@ pub enum SelectResult {
 #[derive(Clone, Default, Debug)]
 pub struct ParamEnv {
     pub preds: Vec<TraitRef>,
+    /// 関連型の束縛：(トレイト参照, 関連型, 型)
+    pub projs: Vec<(TraitRef, DefId, Ty)>,
 }
 
 impl Tcx {
     pub fn param_env(&self, d: DefId) -> ParamEnv {
         let mut preds: Vec<TraitRef> = vec![];
+        let mut projs = vec![];
         for p in self.all_predicates(d) {
-            if let Predicate::Trait(tr) = p {
-                self.elaborate(&tr, &mut preds, 0);
+            match p {
+                Predicate::Trait(tr) => self.elaborate(&tr, &mut preds, 0),
+                Predicate::Projection(tr, a, t) => projs.push((tr, a, t)),
+                Predicate::Outlives(..) => {}
             }
         }
-        ParamEnv { preds }
+        let mut env = ParamEnv { preds, projs };
+        if !env.projs.is_empty() {
+            // 束縛した関連型を述語の中でも具体化する（`I: Iterator[Item = T], I.Item: Debug` → `T: Debug`）
+            let mut inf = InferTables::default();
+            let norm = |tcx: &Tcx, inf: &mut InferTables, env: &ParamEnv, s: &Substs| -> Substs {
+                s.iter()
+                    .map(|a| match a {
+                        GenericArg::Ty(t) => GenericArg::Ty(tcx.normalize(inf, env, t)),
+                        x => x.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            };
+            let preds: Vec<TraitRef> =
+                env.preds.iter().map(|p| TraitRef { def: p.def, substs: norm(self, &mut inf, &env, &p.substs) }).collect();
+            let projs: Vec<(TraitRef, DefId, Ty)> = env
+                .projs
+                .iter()
+                .map(|(tr, a, t)| (tr.clone(), *a, self.normalize(&mut inf, &env, t)))
+                .collect();
+            env = ParamEnv { preds, projs };
+        }
+        env
     }
 
     /// 上位トレイトを展開する（T: Ord なら T: Eq も成り立つ）
@@ -213,16 +240,38 @@ impl Tcx {
             let mut ambiguous = false;
             let mut ok = true;
             for p in self.all_predicates(*imp) {
-                if let Predicate::Trait(ptr) = p {
-                    let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
-                    match self.select_inner(&mut probe, env, &nested, depth + 1, true) {
-                        SelectResult::Ok(_) => {}
-                        SelectResult::NoImpl => {
-                            ok = false;
-                            break;
+                match p {
+                    Predicate::Trait(ptr) => {
+                        let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
+                        match self.select_inner(&mut probe, env, &nested, depth + 1, true) {
+                            SelectResult::Ok(_) => {}
+                            SelectResult::NoImpl => {
+                                ok = false;
+                                break;
+                            }
+                            SelectResult::Ambiguous => ambiguous = true,
                         }
-                        SelectResult::Ambiguous => ambiguous = true,
                     }
+                    // 関連型の束縛：正規化した結果が束縛した型と一致すること
+                    Predicate::Projection(ptr, a, t) => {
+                        let s = subst_substs(&ptr.substs, &fresh);
+                        match self.normalize_projection(&mut probe, env, ptr.def, &s, a) {
+                            Ok(Some(n)) => {
+                                let want = erase_regions(&subst(&t, &fresh));
+                                let want = self.normalize(&mut probe, env, &want);
+                                if probe.unify(&erase_regions(&n), &want).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Ok(None) => ambiguous = true,
+                            Err(()) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    Predicate::Outlives(..) => {}
                 }
             }
             if ok {
@@ -346,7 +395,20 @@ impl Tcx {
                 let n = self.normalize(inf, env, &t);
                 Ok(Some(inf.resolve(&n)))
             }
-            SelectResult::Ok(_) => Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc)))),
+            SelectResult::Ok(_) => {
+                // 境界で束縛した関連型（`I: Iterator[Item = T]`）なら、その型にする
+                for (ptr, a, t) in env.projs.clone() {
+                    if a != assoc || ptr.def != tr {
+                        continue;
+                    }
+                    let mut probe = inf.clone();
+                    if probe.unify_substs(&ptr.substs, &substs).is_ok() {
+                        *inf = probe;
+                        return Ok(Some(self.normalize(inf, env, &t)));
+                    }
+                }
+                Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc))))
+            }
             SelectResult::Ambiguous => Ok(None),
             SelectResult::NoImpl => Err(()),
         }

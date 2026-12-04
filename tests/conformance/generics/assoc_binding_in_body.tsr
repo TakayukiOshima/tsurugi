@@ -1,0 +1,8 @@
+// expect: error E2001
+// §8.1 束縛した関連型は本体の中でもその型として扱う
+fn f[I](it: I) -> i32 where I: Iterator[Item = i32] {
+    let mut it = it
+    let x: i64 = it.next().unwrap()
+    0
+}
+fn main() {}
