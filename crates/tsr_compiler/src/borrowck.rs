@@ -163,7 +163,7 @@ fn visit_operand_places(o: &Operand, f: &mut dyn FnMut(&Place)) {
 }
 fn visit_rvalue_places(rv: &Rvalue, f: &mut dyn FnMut(&Place)) {
     match rv {
-        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => visit_operand_places(o, f),
+        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) | Rvalue::VtableLoad(o, _) => visit_operand_places(o, f),
         Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => {
             visit_operand_places(a, f);
             visit_operand_places(b, f)
@@ -722,6 +722,19 @@ impl<'a> Checker<'a> {
             Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
                 let t = self.operand_ty_r(o);
                 self.relate(&t, dest_ty, false, 0);
+                // トレイトオブジェクトは具体型を忘れるため、具体型の中の参照の生存期間を固定する（§8.10）：
+                // &'a dyn Tr・&'a mut dyn Tr では 'a より長く、Box[dyn Tr]・生ポインタでは 'static
+                if let Some((src, _)) = self.tcx.dyn_unsize_pointees(&t, dest_ty) {
+                    let bound = match dest_ty.kind() {
+                        TyKind::Ref(r, _, _) => *r,
+                        _ => Region::Static,
+                    };
+                    let mut rs = vec![];
+                    crate::collect::collect_regions(&src, &mut rs);
+                    for r in rs {
+                        self.outlives(r, bound);
+                    }
+                }
             }
             Rvalue::Repeat(o, _) => {
                 let t = self.operand_ty_r(o);
@@ -1794,6 +1807,12 @@ impl<'a> Checker<'a> {
                     .span(span)
                     .primary_label("borrowck-move-while-borrowed.label")
                     .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
+                // 一時値（名前のない値）が借用されたまま解放される
+                Access::Dead if self.local_name(l.place.local).is_none() => Diagnostic::error("E3003", "borrowck-temporary-dropped")
+                    .span(l.span)
+                    .primary_label("borrowck-temporary-dropped.label")
+                    .label(span, "borrowck-temporary-dropped.dropped")
+                    .note("borrowck-temporary-dropped.note"),
                 Access::Dead => Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
                     .arg("name", &lname)
                     .span(l.span)
@@ -1809,7 +1828,8 @@ impl<'a> Checker<'a> {
                 _ => "E3016",
             };
             // 一時変数どうしの衝突は内部的なもののため、利用者の変数が関わる場合のみ報告
-            if self.local_name(place.local).is_none() && self.local_name(l.place.local).is_none() {
+            // ただし一時値が借用されたまま解放されるのは、利用者の書いた借用の誤り
+            if self.local_name(place.local).is_none() && self.local_name(l.place.local).is_none() && kind != Access::Dead {
                 continue;
             }
             self.err(d, key);

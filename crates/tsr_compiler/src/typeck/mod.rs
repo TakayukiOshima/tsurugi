@@ -22,6 +22,8 @@ pub enum Adjust {
     Borrow(Mutbl),
     /// &[N]T → &[]T
     Unsize,
+    /// トレイトオブジェクトへの変換（&T → &dyn Tr、Box[T] → Box[dyn Tr]）。変換先の型
+    DynUnsize(Ty),
     /// 関数定義から関数ポインタへ（変換先の型）
     ReifyFnPtr(Ty),
 }
@@ -187,7 +189,7 @@ pub fn apply_adjust_ty(t: &Ty, a: &Adjust) -> Ty {
             },
             _ => t.clone(),
         },
-        Adjust::ReifyFnPtr(t2) => t2.clone(),
+        Adjust::ReifyFnPtr(t2) | Adjust::DynUnsize(t2) => t2.clone(),
     }
 }
 
@@ -636,6 +638,19 @@ impl<'a> FnCtxt<'a> {
                     }
                     return;
                 }
+                // &T → &dyn Tr（T: Tr）
+                if let TyKind::Dyn(tr, ds) = b_s.kind() {
+                    if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
+                        let span = self.span(e);
+                        self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        if ms != mt {
+                            self.add_adjust(e, Adjust::Deref(None));
+                            self.add_adjust(e, Adjust::Borrow(*mt));
+                        }
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
+                }
                 // 参照外しによる変換：&String → &str、&Vec[T] → &[]T
                 let mut cur = a_s.clone();
                 let mut adjs = vec![Adjust::Deref(None)];
@@ -655,6 +670,20 @@ impl<'a> FnCtxt<'a> {
                             cur = target_ty;
                         }
                         None => break,
+                    }
+                }
+                self.demand_eq(self.span(e), &t, &s);
+            }
+            // Box[T] → Box[dyn Tr]（T: Tr）
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && Some(*da) == self.tcx.lang("Box") => {
+                let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
+                let (a_s, b_s) = (self.shallow(a), self.shallow(b));
+                if let TyKind::Dyn(tr, ds) = b_s.kind() {
+                    if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
+                        let span = self.span(e);
+                        self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
                     }
                 }
                 self.demand_eq(self.span(e), &t, &s);
@@ -1350,7 +1379,13 @@ impl<'a> FnCtxt<'a> {
                 let substs = substs.clone();
                 let Some((inputs, output)) = self.fn_def_sig(d, &substs) else { return Ty::error() };
                 // 戻り値の期待型を先に単一化すると、引数のクロージャ・リテラルの推論が進む
-                if let Some(t) = expect.only_has_type() {
+                // ただし期待型がトレイトオブジェクトを含むなら行わない（Box.new(x) から Box[dyn Tr] への型強制のため）
+                let has_dyn = |t: &Ty| {
+                    let mut d = false;
+                    t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
+                    d
+                };
+                if let Some(t) = expect.only_has_type().filter(|t| !has_dyn(&self.resolve(t))) {
                     let mut probe = self.inf.clone();
                     if probe.unify(&t, &output).is_ok() && !output.has_params() {
                         let o = self.shallow(&output);
@@ -1553,6 +1588,14 @@ impl<'a> FnCtxt<'a> {
                 if probe.unify(&ist, s).is_ok() {
                     self.inf = probe;
                     return Some((m, fresh));
+                }
+            }
+        }
+        // 2. トレイトオブジェクト：トレイトと上位トレイトのメソッド
+        if let TyKind::Dyn(tr, ds) = s.kind() {
+            for (m, ts) in self.tcx.dyn_methods(s, *tr, ds) {
+                if self.tcx.def(m).name == name && ok_kind(self.tcx, m) {
+                    return Some((m, ts));
                 }
             }
         }
@@ -2635,7 +2678,7 @@ impl<'a> FnCtxt<'a> {
                         CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
                         _ => CapUse::Read,
                     },
-                    Adjust::NeverToAny | Adjust::Unsize | Adjust::ReifyFnPtr(_) => u,
+                    Adjust::NeverToAny | Adjust::Unsize | Adjust::ReifyFnPtr(_) | Adjust::DynUnsize(_) => u,
                 };
             }
         }
@@ -3316,6 +3359,7 @@ impl<'a> FnCtxt<'a> {
                 .map(|a| match a {
                     Adjust::Deref(Some((d, s, t))) => Adjust::Deref(Some((d, fix_substs(self, &s), self.final_ty(&t, Span::DUMMY)))),
                     Adjust::ReifyFnPtr(t) => Adjust::ReifyFnPtr(self.final_ty(&t, Span::DUMMY)),
+                    Adjust::DynUnsize(t) => Adjust::DynUnsize(self.final_ty(&t, Span::DUMMY)),
                     x => x,
                 })
                 .collect();

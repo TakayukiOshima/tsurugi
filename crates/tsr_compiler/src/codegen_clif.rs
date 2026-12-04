@@ -56,6 +56,7 @@ pub struct ClifGen<'a> {
     datas: HashMap<Vec<u8>, DataId>,
     const_datas: HashMap<*const ConstAlloc, DataId>,
     static_datas: HashMap<DefId, DataId>,
+    vtables: HashMap<(Ty, Ty), DataId>,
     ndata: u32,
     defined: HashSet<String>,
     glue_needed: Vec<Ty>,
@@ -83,6 +84,7 @@ impl<'a> ClifGen<'a> {
             datas: HashMap::new(),
             const_datas: HashMap::new(),
             static_datas: HashMap::new(),
+            vtables: HashMap::new(),
             ndata: 0,
             defined: HashSet::new(),
             glue_needed: vec![],
@@ -246,6 +248,37 @@ impl<'a> ClifGen<'a> {
             let tid = self.const_data(target);
             let gv = self.module.declare_data_in_data(tid, &mut desc);
             desc.write_data_addr(*off as u32, gv, *toff as i64);
+        }
+        self.module.define_data(id, &desc).unwrap();
+        id
+    }
+
+    /// 具体型 concrete を dyn_ty として使うときの vtable（配置は dynobj.rs）
+    fn vtable_data(&mut self, concrete: &Ty, dyn_ty: &Ty) -> DataId {
+        let key = (concrete.clone(), dyn_ty.clone());
+        if let Some(d) = self.vtables.get(&key) {
+            return *d;
+        }
+        let name = format!(".tsr.vtable.{}", self.ndata);
+        self.ndata += 1;
+        let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
+        self.vtables.insert(key, id);
+        let methods = self.tcx.vtable_methods(concrete, dyn_ty);
+        let l = self.layout(concrete);
+        let n = crate::dynobj::VT_METHODS as usize + methods.len();
+        let mut bytes = vec![0u8; n * 8];
+        bytes[8..16].copy_from_slice(&l.size.to_le_bytes());
+        bytes[16..24].copy_from_slice(&l.align.max(1).to_le_bytes());
+        let mut desc = DataDescription::new();
+        desc.define(bytes.into_boxed_slice());
+        desc.set_align(8);
+        let g = self.glue_func(concrete);
+        let fr = self.module.declare_func_in_data(g, &mut desc);
+        desc.write_function_addr(0, fr);
+        for (i, m) in methods.iter().enumerate() {
+            let f = self.inst_func(m);
+            let fr = self.module.declare_func_in_data(f, &mut desc);
+            desc.write_function_addr(((crate::dynobj::VT_METHODS as usize + i) * 8) as u32, fr);
         }
         self.module.define_data(id, &desc).unwrap();
         id
@@ -1099,6 +1132,15 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     }
                 }
             }
+            Rvalue::VtableLoad(o, idx) => {
+                let v = self.operand(o);
+                let vt = match v {
+                    V::Mem(p) => self.load(Prim::Ptr, p, 8),
+                    _ => self.b.ins().iconst(types::I64, 0),
+                };
+                let x = self.load(Prim::I64, vt, (*idx * 8) as i32);
+                self.store(x, dst.ptr, 0);
+            }
             Rvalue::Len(p) => {
                 let r = self.place(p);
                 let v = match (r.meta, r.ty.kind()) {
@@ -1144,6 +1186,14 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         match kind {
             CastKind::Unsize => {
                 let ptr = self.scalar(v, Prim::Ptr);
+                // トレイトオブジェクトへ：vtable のアドレスを付ける
+                if let Some((concrete, dyn_ty)) = self.tcx().dyn_unsize_pointees(&from, to) {
+                    let vt = self.g.vtable_data(&concrete, &dyn_ty);
+                    let a = self.data_addr(vt);
+                    self.store(ptr, dst.ptr, 0);
+                    self.store(a, dst.ptr, 8);
+                    return;
+                }
                 let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
                     Some(TyKind::Array(_, Const::Val(n))) => n,
                     _ => 0,
@@ -1192,6 +1242,12 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         }
         let fl = self.layout(&from);
         let tl = self.layout(to);
+        // 太いポインタ → 細いポインタ：データへのポインタだけを取る
+        if fl.scalar.is_none() && tl.scalar == Some(Prim::Ptr) {
+            let p = self.scalar(v, Prim::Ptr);
+            self.store(p, dst.ptr, 0);
+            return;
+        }
         let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else {
             self.store_to(v, dst.ptr, &from);
             return;
@@ -1556,6 +1612,29 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let ty0 = substs.iter().find_map(|a| if let GenericArg::Ty(t) = a { Some(t.clone()) } else { None }).unwrap_or_else(Ty::error);
         let dl = self.layout(&dst.ty);
         match name {
+            // トレイトオブジェクトの場合は単相化で vtable の読み出しに置き換えている
+            "size_of_val" | "align_of_val" => {
+                let (elem, is_slice) = match ty0.kind() {
+                    TyKind::Slice(e) => (e.clone(), true),
+                    TyKind::Str => (Ty::int(IntTy::U8), true),
+                    _ => (ty0.clone(), false),
+                };
+                let l = self.layout(&elem);
+                let v = if name == "align_of_val" {
+                    self.b.ins().iconst(types::I64, l.align.max(1) as i64)
+                } else if is_slice {
+                    let a = self.operand(&args[0]);
+                    let m = match a {
+                        V::Mem(p) => self.load(Prim::I64, p, 8),
+                        _ => self.b.ins().iconst(types::I64, 0),
+                    };
+                    let stride = l.size.div_ceil(l.align.max(1)) * l.align.max(1);
+                    self.b.ins().imul_imm(m, stride as i64)
+                } else {
+                    self.b.ins().iconst(types::I64, l.size as i64)
+                };
+                self.store(v, dst.ptr, 0);
+            }
             "size_of" | "align_of" => {
                 let l = self.layout(&ty0);
                 let v = self.b.ins().iconst(types::I64, if name == "size_of" { l.size } else { l.align } as i64);

@@ -226,9 +226,76 @@ fn main() {}
 
 ## 8.10 動的ディスパッチ（dyn Trait）
 
-`dyn Trait` は、`Trait` を実装する任意の型の値を表す unsized の型（トレイトオブジェクト）である。`&dyn Trait`・`Box[dyn Trait]` は、データへのポインタと vtable（メソッドの表）へのポインタの組で表し、メソッド呼出しは vtable を通した間接呼出しになる。
+`dyn Trait` は、`Trait` を実装する任意の型の値を表す unsized の型（トレイトオブジェクト）である。ジェネリクス（§8.2）が型ごとに関数を複製する静的ディスパッチであるのに対し、トレイトオブジェクトは実行時に vtable（メソッドの表）を引く動的ディスパッチで、型の異なる値を1つのコレクションに入れられる。
 
-> **[v0.1 実装]** トレイトオブジェクトは未実装で、`dyn` を含む型はエラー（E2019）となる。ジェネリクス（静的ディスパッチ）か、型の集合が決まっている場合は列挙型を使う。
+```tsurugi
+trait Shape {
+    fn area(&self) -> f64
+    fn name(&self) -> String { "shape".to_string() }
+}
+struct Circle { r: f64 }
+struct Rect { w: f64, h: f64 }
+impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.r * self.r } }
+impl Shape for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+    fn name(&self) -> String { "rect".to_string() }
+}
+fn main() {
+    let mut v: Vec[Box[dyn Shape]] = Vec.new()
+    v.push(Box.new(Circle { r: 1.0 }))
+    v.push(Box.new(Rect { w: 2.0, h: 3.0 }))
+    for s in &v {
+        println("{} {}", s.name(), s.area())
+    }
+}
+```
+
+**条項 8.10.1（型と表現）**
+
+1. `dyn Trait` は unsized（§4.14）であり、ポインタの後ろにのみ置ける：`&dyn Trait`・`&mut dyn Trait`・`Box[dyn Trait]`・`*const dyn Trait`・`*mut dyn Trait`。総称型の引数にもなる（`Vec[Box[dyn Trait]]`、`Option[&dyn Trait]`）。
+2. `Trait` は型引数を持ってよい（`dyn Visitor[i64]`）。`dyn` の後に書けるトレイトは1つだけである（`dyn A + B` は E2019）。上位トレイトのメソッドも呼べるので、複数のトレイトが必要なら、それらを上位トレイトに持つトレイトを定義する。
+3. `dyn Trait` へのポインタは（データへのポインタ, vtable へのポインタ）の組（16 バイト）で表す。vtable は具体型とトレイトの組ごとに1つ、静的に作られ、次の 8 バイトの項目を持つ：具体型の解放処理、大きさ、整列、メソッド（トレイトと上位トレイトのメソッドを宣言順に並べたもの）。
+
+**条項 8.10.2（型強制）**：具体型 `T`（`T: Trait`、`T` は `dyn` でない）について、期待される型が明らかな位置（§5.8）で次の型強制を行う。`T: Trait` を満たさなければ E2020。
+
+| 元の型 | 期待される型 |
+|---|---|
+| `&T`・`&mut T` | `&dyn Trait` |
+| `&mut T` | `&mut dyn Trait` |
+| `Box[T]` | `Box[dyn Trait]` |
+
+`&T` から `&mut dyn Trait` には変換できない（E2001）。`dyn A` から `dyn B`（上位トレイト）への変換（upcasting）はない。
+
+**条項 8.10.3（オブジェクト安全性）**：次をすべて満たすトレイトだけが `dyn` にできる。満たさなければ、`dyn` を書いた位置で E2066 とし、理由を注記に示す。上位トレイトも同じ条件を満たさなければならない。
+
+1. 関連型を持たない（したがって `dyn Iterator` は書けない）。
+2. すべてのメソッドが `&self` か `&mut self` を受け取る（`self` を取らない関連関数、`self` を値で受け取るメソッドは不可）。
+3. メソッドが型引数を持たない（ライフタイム引数はよい）。
+4. メソッドの引数（`self` 以外）と戻り値の型に `Self` を使わない。
+
+**条項 8.10.4（メソッドの呼出しと drop）**
+
+1. `x: &dyn Trait`（`&mut dyn Trait`・`Box[dyn Trait]` も同様）に対する `x.m(…)` は、`Trait` とその上位トレイトのメソッド `m` を vtable から引いて呼ぶ。既定メソッドを上書きしていない型では既定メソッドが呼ばれる。探索順（§5.7）では、`dyn` のメソッドは固有メソッドの次に探す。
+2. `dyn Trait` は `Trait` と上位トレイトを実装する型として扱われるので、`T: Trait` を要求する総称関数の `&T` の引数に `&dyn Trait` を渡せる（`T = dyn Trait`）。
+3. `Box[dyn Trait]` を drop すると、vtable の解放処理で具体型を drop（§7.3）してから領域を解放する。
+
+**条項 8.10.5（ライフタイム）**：トレイトオブジェクトは具体型を忘れるため、具体型に含まれる参照の生存期間を次のように固定する。満たさなければ E3003・E3004 などの借用検査のエラーになる。
+
+1. `&'a T` → `&'a dyn Trait`（`&'a mut` も同じ）では、`T` に含まれるライフタイムはすべて `'a` より長く生きなければならない。
+2. `Box[T]` → `Box[dyn Trait]` と生ポインタでは、`T` に含まれるライフタイムはすべて `'static` でなければならない（`Box[dyn Trait]` は `'static` のトレイトオブジェクトである）。
+
+```tsurugi
+// error: E3003
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn make() -> Box[dyn Named] {
+    let local = "abc".to_string()
+    Box.new(Holder { s: local.as_str() })
+}
+```
+
+> **[v0.1 実装]** `dyn Fn`・`dyn FnMut`・`dyn FnOnce`（§8.12）は未対応で E2019 となる。型の異なる関数を1つのコレクションに入れるには、関数ポインタ `fn(…) -> R`（捕捉のないクロージャも変換できる、§5.8）か、`call` メソッドを持つ自前のトレイトを使う。`dyn Trait + 'a` のライフタイム境界の構文、upcasting も未対応である。
 
 ## 8.11 型推論とトレイトの解決
 

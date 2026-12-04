@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10 self を取らないメソッドを持つトレイトはオブジェクト安全でない
+trait Bad { fn make() -> Self }
+fn f(_x: &dyn Bad) {}
+fn main() {}

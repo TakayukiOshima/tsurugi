@@ -3,6 +3,7 @@ pub mod appmanifest;
 pub mod collect;
 pub mod ctx;
 pub mod derive;
+pub mod dynobj;
 pub mod hir;
 pub mod interp;
 pub mod layout;

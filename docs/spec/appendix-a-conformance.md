@@ -38,7 +38,7 @@
 | §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |
 | §6.1.1 | let … else | run/if_let_labels、let_else_comptime、conformance/types/let_else_must_diverge、ownership/let_else_immutable、ui/let_else_not_diverging、borrowck-reject/let_else_borrow_then_push |
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
-| §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop | run/ownership_drop、closures_drop、conformance/ownership/partial_move_then_borrow |
+| §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop・一時値の延長 | run/ownership_drop、closures_drop、temp_lifetime、conformance/ownership/partial_move_then_borrow、ui/temporary_dropped、borrowck-reject/temporary_dropped |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
 | §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch |
@@ -49,7 +49,7 @@
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.6 | 一貫性（孤児規則・重なり） | conformance/generics/orphan_rule、overlapping_impls、disjoint_by_bound |
-| §8.10 | dyn Trait（v0.1 は未対応） | conformance/generics/dyn_unsupported |
+| §8.10 | dyn Trait（型強制・vtable・上位トレイト・drop・ライフタイム） | run/dyn_trait、dyn_trait_std、conformance/generics/dyn_not_object_safe_static、dyn_not_object_safe_by_value、dyn_not_object_safe_generic、dyn_not_object_safe_uses_self、dyn_not_object_safe_assoc_type、dyn_not_object_safe_supertrait、dyn_not_implemented、dyn_shared_to_mut、dyn_multiple_traits、dyn_fn_unsupported、ui/dyn_not_object_safe、borrowck-reject/dyn_box_borrowed_local、dyn_ref_outlives、dyn_borrow_then_assign |
 | §8.11 | トレイトの境界の充足 | conformance/generics/trait_bound_missing |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
@@ -64,7 +64,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 43 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 47 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -110,3 +110,7 @@
 | deref_mut_immutable_box | mut でない Box の中身の DerefMut による変更 | E3011 |
 | deref_mut_while_shared | deref で借用している間の deref_mut による変更 | E3002 |
 | deref_mut_twice | deref_mut による可変借用の重複 | E3017 |
+| dyn_box_borrowed_local | 局所変数を借用する値の `Box[dyn Trait]` への変換 | E3003 |
+| dyn_ref_outlives | `&dyn Trait` より短く生きる借用を持つ具体型 | E3003 |
+| dyn_borrow_then_assign | `&dyn Trait` で借用している間の代入 | E3018 |
+| temporary_dropped | 文の終わりで解放される一時値への参照の保持 | E3003 |

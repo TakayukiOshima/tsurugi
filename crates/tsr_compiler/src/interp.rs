@@ -144,6 +144,9 @@ pub struct Interp<'a> {
     children: HashMap<i64, std::process::Child>,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
+    /// vtable（項目の列）。トレイトオブジェクトの vtable へのポインタは VTABLE_BASE + 番号で表す
+    vtables: Vec<Vec<Bytes>>,
+    vtable_ids: HashMap<(Ty, Ty), usize>,
     call_stack: Vec<(DefId, Span)>,
     pub exit_code: Option<i32>,
 }
@@ -171,6 +174,7 @@ struct PlaceRef {
 }
 
 const FN_PTR_BASE: u64 = 0x7000_0000_0000;
+const VTABLE_BASE: u64 = 0x7800_0000_0000;
 
 impl<'a> Interp<'a> {
     pub fn new(tcx: &'a Tcx, lcx: &'a LayoutCx, mode: Mode) -> Self {
@@ -193,6 +197,8 @@ impl<'a> Interp<'a> {
             children: HashMap::new(),
             panicking: false,
             fn_ptrs: vec![],
+            vtables: vec![],
+            vtable_ids: HashMap::new(),
             call_stack: vec![],
             exit_code: None,
         }
@@ -303,6 +309,30 @@ impl<'a> Interp<'a> {
         b
     }
 
+    /// 具体型 concrete を dyn_ty として使うときの vtable の番号（配置は dynobj.rs）
+    fn vtable(&mut self, concrete: &Ty, dyn_ty: &Ty) -> u64 {
+        let key = (concrete.clone(), dyn_ty.clone());
+        if let Some(i) = self.vtable_ids.get(&key) {
+            return VTABLE_BASE + *i as u64;
+        }
+        let l = self.layout(concrete);
+        let ptr_bytes = |p: Ptr| {
+            let mut b = Bytes::zeroed(8);
+            b.set_ptr(0, p);
+            b
+        };
+        let mut v = vec![ptr_bytes(self.fn_ptr(Instance { kind: InstKind::DropGlue(concrete.clone()), substs: empty_substs() }))];
+        v.push(Bytes::from_u128(l.size as u128, 8));
+        v.push(Bytes::from_u128(l.align.max(1) as u128, 8));
+        for m in self.tcx.vtable_methods(concrete, dyn_ty) {
+            let p = self.fn_ptr(m);
+            v.push(ptr_bytes(p));
+        }
+        self.vtables.push(v);
+        self.vtable_ids.insert(key, self.vtables.len() - 1);
+        VTABLE_BASE + (self.vtables.len() - 1) as u64
+    }
+
     fn fn_ptr(&mut self, inst: Instance) -> Ptr {
         let idx = match self.fn_ptrs.iter().position(|i| *i == inst) {
             Some(i) => i,
@@ -329,6 +359,14 @@ impl<'a> Interp<'a> {
     }
 
     fn call_inner(&mut self, inst: &Instance, args: Vec<Bytes>, span: Span) -> R<Bytes> {
+        // vtable の解放処理
+        if let InstKind::DropGlue(t) = &inst.kind {
+            if let Some(a) = args.first() {
+                let p = a.ptr(0);
+                self.drop_in_place(p, t, span)?;
+            }
+            return Ok(Bytes::zeroed(0));
+        }
         if let InstKind::Item(d) = &inst.kind {
             let sig = self.tcx.fn_sigs.get(d);
             if let Some(sig) = sig {
@@ -969,6 +1007,19 @@ impl<'a> Interp<'a> {
                 }
                 out
             }
+            Rvalue::VtableLoad(o, idx) => {
+                let v = self.operand(f, o, span)?;
+                let meta = u64::from_le_bytes(v.data[8..16].try_into().unwrap());
+                let entry = meta
+                    .checked_sub(VTABLE_BASE)
+                    .and_then(|i| self.vtables.get(i as usize))
+                    .and_then(|t| t.get(*idx as usize))
+                    .cloned();
+                match entry {
+                    Some(b) => b,
+                    None => return self.err("use of an invalid trait object (bad vtable pointer)", span),
+                }
+            }
             Rvalue::Len(p) => {
                 let r = self.place(f, p, span)?;
                 let n = match (r.meta, r.ty.kind()) {
@@ -1021,6 +1072,10 @@ impl<'a> Interp<'a> {
         let tl = self.layout(to);
         match kind {
             CastKind::Unsize => {
+                if let Some((concrete, dyn_ty)) = self.tcx.dyn_unsize_pointees(&from, to) {
+                    let vt = self.vtable(&concrete, &dyn_ty);
+                    return Ok(self.fat(v.ptr(0), vt));
+                }
                 let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
                     Some(TyKind::Array(_, Const::Val(n))) => n,
                     _ => 0,
@@ -1049,6 +1104,10 @@ impl<'a> Interp<'a> {
             return Ok(Bytes::from_u128(d as u128, tl.size as usize));
         }
         let fl = self.layout(&from);
+        // 太いポインタ → 細いポインタ：データへのポインタだけを取る
+        if fl.scalar.is_none() && tl.scalar == Some(Prim::Ptr) && v.data.len() >= 8 {
+            return Ok(v.slice(0, 8));
+        }
         let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else { return Ok(v) };
         if v.init.iter().any(|x| !x) {
             return self.err("cast of uninitialized value", span);
@@ -1200,6 +1259,24 @@ impl<'a> Interp<'a> {
         let n = dl.size as usize;
         Ok(match name {
             "size_of" => Bytes::from_u128(self.layout(&ty0).size as u128, 8),
+            // トレイトオブジェクトの場合は単相化で vtable の読み出しに置き換えている
+            "size_of_val" | "align_of_val" => {
+                let (elem, is_slice) = match ty0.kind() {
+                    TyKind::Slice(e) => (e.clone(), true),
+                    TyKind::Str => (Ty::int(IntTy::U8), true),
+                    _ => (ty0.clone(), false),
+                };
+                let l = self.layout(&elem);
+                let v = if name == "align_of_val" {
+                    l.align.max(1)
+                } else if is_slice {
+                    let m = args.first().map(|a| u64::from_le_bytes(a.data[8..16].try_into().unwrap())).unwrap_or(0);
+                    m * (l.size.div_ceil(l.align.max(1)) * l.align.max(1))
+                } else {
+                    l.size
+                };
+                Bytes::from_u128(v as u128, 8)
+            }
             "align_of" => Bytes::from_u128(self.layout(&ty0).align as u128, 8),
             "needs_drop" => Bytes::from_u128(self.tcx.may_need_drop(&ty0) as u128, 1),
             "type_name" => {

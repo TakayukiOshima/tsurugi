@@ -1,0 +1,4 @@
+// expect: error E2066
+// §8.10 関連型を持つトレイト
+fn f(_x: &dyn Iterator) {}
+fn main() {}

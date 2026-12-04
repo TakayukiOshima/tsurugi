@@ -1,0 +1,15 @@
+// §7 let の初期化式の一時値の生存期間の延長：`let x = &式` の一時値はブロックの終わりまで生きる
+struct Noisy { id: i32 }
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.id) }
+}
+fn main() {
+    let a = &Noisy { id: 1 }
+    let xs: &[]i32 = &[1, 2, 3]
+    println("a {}", a.id)
+    {
+        let b = &Noisy { id: 2 }
+        println("b {}", b.id)
+    }
+    println("sum {}", xs[0] + xs[1] + xs[2])
+}

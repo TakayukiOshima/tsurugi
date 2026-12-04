@@ -1,0 +1,84 @@
+// §8.10 トレイトオブジェクト：総称トレイト、構造体のフィールド、std のトレイト、総称関数への dyn、借用を持つ具体型
+use std.fmt.Debug
+use std.fmt.Display
+
+trait Visitor[T] {
+    fn visit(&mut self, x: T)
+    fn result(&self) -> T
+}
+struct Summer { total: i64 }
+impl Visitor[i64] for Summer {
+    fn visit(&mut self, x: i64) { self.total += x }
+    fn result(&self) -> i64 { self.total }
+}
+struct Maxer { m: i64 }
+impl Visitor[i64] for Maxer {
+    fn visit(&mut self, x: i64) { if x > self.m { self.m = x } }
+    fn result(&self) -> i64 { self.m }
+}
+
+trait Animal {
+    fn name(&self) -> String
+    fn speak(&self) -> String { format("{} makes a sound", self.name()) }
+}
+@derive(Debug)
+struct Dog { age: i32 }
+impl Animal for Dog {
+    fn name(&self) -> String { "dog".to_string() }
+    fn speak(&self) -> String { "woof".to_string() }
+}
+struct Cat {}
+impl Animal for Cat { fn name(&self) -> String { "cat".to_string() } }
+
+struct Zoo { animals: Vec[Box[dyn Animal]], keeper: Option[Box[dyn Animal]] }
+
+fn run(vs: &mut Vec[Box[dyn Visitor[i64]]], data: &[]i64) {
+    for v in vs.iter_mut() {
+        for x in data { v.visit(*x) }
+    }
+}
+
+fn generic_speak[A: Animal](a: &A) -> String { a.speak() }
+
+fn pick(n: i32) -> Box[dyn Animal] {
+    if n == 0 { Box.new(Dog { age: 3 }) } else { Box.new(Cat {}) }
+}
+
+fn main() {
+    let mut vs: Vec[Box[dyn Visitor[i64]]] = Vec.new()
+    vs.push(Box.new(Summer { total: 0 }))
+    vs.push(Box.new(Maxer { m: 0 }))
+    run(&mut vs, &[3, 9, 4])
+    for v in &vs { println("{}", v.result()) }
+
+    let z = Zoo { animals: Vec.new(), keeper: Some(pick(0)) }
+    let mut z = z
+    z.animals.push(pick(1))
+    z.animals.push(Box.new(Dog { age: 5 }))
+    for a in &z.animals { println("{}", a.speak()) }
+    if let Some(k) = &z.keeper { println("keeper {}", k.name()) }
+    let d: &dyn Animal = &Dog { age: 1 }
+    println("{}", generic_speak(d))
+    let dbg: &dyn Debug = &Dog { age: 2 }
+    println("{:?}", dbg)
+    let items: Vec[Box[dyn Display]] = Vec.new()
+    let mut items = items
+    items.push(Box.new(42))
+    items.push(Box.new("hi".to_string()))
+    items.push(Box.new(1.5))
+    for it in &items { println("[{}]", it) }
+    let s: Vec[String] = items.iter().map(|x| format("{}", x)).to_vec()
+    println("{:?}", s)
+    borrowed()
+}
+
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn show(n: &dyn Named) -> String { n.name() }
+fn borrowed() {
+    let owned = "local".to_string()
+    let h = Holder { s: owned.as_str() }
+    let d: &dyn Named = &h
+    println("{} {}", show(&h), d.name())
+}

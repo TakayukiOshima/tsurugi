@@ -200,11 +200,18 @@ impl Tcx {
             }
         }
         // dyn Trait
-        if let TyKind::Dyn(d, _) = self_ty.kind() {
+        if let TyKind::Dyn(d, ds) = self_ty.kind() {
             let mut all = vec![];
-            self.elaborate(&TraitRef { def: *d, substs: vec![GenericArg::Ty(self_ty.clone())].into() }, &mut all, 0);
-            if all.iter().any(|t| t.def == tr.def) {
-                return SelectResult::Ok(Selection::Dyn);
+            self.elaborate(&self.dyn_trait_ref(&self_ty, *d, ds), &mut all, 0);
+            for t in &all {
+                if t.def != tr.def {
+                    continue;
+                }
+                let mut probe = inf.clone();
+                if probe.unify_substs(&t.substs, &tr.substs).is_ok() {
+                    *inf = probe;
+                    return SelectResult::Ok(Selection::Dyn);
+                }
             }
         }
         // 境界（where 句）は impl より優先する

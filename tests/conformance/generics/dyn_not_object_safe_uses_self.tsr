@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10 引数に Self を使うメソッド
+trait Bad { fn same(&self, o: &Self) -> bool }
+fn f(_x: &dyn Bad) {}
+fn main() {}

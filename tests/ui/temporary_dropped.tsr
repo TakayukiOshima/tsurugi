@@ -1,0 +1,6 @@
+struct S { x: i32 }
+fn id(s: &S) -> &S { s }
+fn main() {
+    let r = id(&S { x: 1 })
+    println("{}", r.x)
+}

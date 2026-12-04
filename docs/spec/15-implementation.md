@@ -139,7 +139,7 @@ fn main() {}
 
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
-| `dyn Trait`（トレイトオブジェクト） | §8.10 | E2019 |
+| `dyn Fn`・`dyn FnMut`・`dyn FnOnce`、upcasting | §8.10 | E2019（`dyn Fn`） |
 | `async`・`await`、スレッド、`Send`/`Share`、構造化並行性 | 要件 L-C | E2019（`async`） |
 | 関数本体の中の項目 | §3.1 | E1010 |
 | `Cell`・`RefCell`・`Weak`・`Arc` | §7.11 | なし |

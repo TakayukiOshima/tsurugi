@@ -1,0 +1,15 @@
+// expect: error E3003
+// §8.10 &'a dyn Tr に入れる具体型の借用は 'a より長く生きなければならない
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn main() {
+    let d: &dyn Named
+    {
+        let owned = "local".to_string()
+        let h = Holder { s: owned.as_str() }
+        let hh = &h
+        d = hh
+    }
+    println("{}", d.name())
+}

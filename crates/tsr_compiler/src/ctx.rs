@@ -367,6 +367,9 @@ pub struct Tcx {
     pub comptime_blocks: RefCell<HashMap<(DefId, u32, Substs), Result<crate::interp::ConstValue, ()>>>,
     /// 関数ごとの unsafe ブロックの位置（tsr audit）
     pub unsafe_sites: RefCell<Vec<(DefId, Span)>>,
+    /// dyn 型に使ったトレイト（シグネチャの収集が終わってからオブジェクト安全性を検査する）
+    pub dyn_checks: RefCell<Vec<(DefId, Span)>>,
+    pub sigs_done: std::cell::Cell<bool>,
     pub test_fns: Vec<DefId>,
     pub empty_generics: Generics,
 }
@@ -404,6 +407,8 @@ impl Tcx {
             const_values: RefCell::new(HashMap::new()),
             comptime_blocks: RefCell::new(HashMap::new()),
             unsafe_sites: RefCell::new(vec![]),
+            dyn_checks: RefCell::new(vec![]),
+            sigs_done: std::cell::Cell::new(false),
             test_fns: vec![],
             empty_generics: Generics::default(),
         }

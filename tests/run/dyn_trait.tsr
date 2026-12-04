@@ -1,0 +1,64 @@
+// §8.10 トレイトオブジェクト：上位トレイト、既定メソッド、Vec[Box[dyn]]、&mut dyn、Box[dyn] の解放
+trait Named {
+    fn name(&self) -> String
+}
+trait Shape: Named {
+    fn area(&self) -> f64
+    fn scale(&mut self, k: f64)
+    fn describe(&self) -> String { format("{} with area {}", self.name(), self.area()) }
+}
+struct Circle { r: f64 }
+struct Rect { w: f64, h: f64 }
+impl Named for Circle { fn name(&self) -> String { "circle".to_string() } }
+impl Named for Rect { fn name(&self) -> String { "rect".to_string() } }
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+    fn scale(&mut self, k: f64) { self.r *= k }
+}
+impl Shape for Rect {
+    fn area(&self) -> f64 { self.w * self.h }
+    fn scale(&mut self, k: f64) { self.w *= k; self.h *= k }
+    fn describe(&self) -> String { format("rect {}x{}", self.w, self.h) }
+}
+
+struct Noisy { id: i32 }
+impl Named for Noisy { fn name(&self) -> String { format("noisy{}", self.id) } }
+impl std.ops.Drop for Noisy {
+    fn drop(&mut self) { println("drop noisy {}", self.id) }
+}
+
+fn total(v: &Vec[Box[dyn Shape]]) -> f64 {
+    let mut t = 0.0
+    for s in v {
+        t += s.area()
+    }
+    t
+}
+
+fn show(n: &dyn Named) -> String { n.name() }
+
+fn main() {
+    let c = Circle { r: 1.0 }
+    let r = Rect { w: 2.0, h: 3.0 }
+    let sh: &dyn Shape = &c
+    println("{}", sh.describe())
+    println("{}", show(&r))
+    let mut v: Vec[Box[dyn Shape]] = Vec.new()
+    v.push(Box.new(Circle { r: 2.0 }))
+    v.push(Box.new(Rect { w: 1.0, h: 1.0 }))
+    for s in &mut v {
+        s.scale(2.0)
+    }
+    for s in &v {
+        println("{}", s.describe())
+    }
+    println("total {}", total(&v))
+    let mut rr = Rect { w: 1.0, h: 2.0 }
+    {
+        let m: &mut dyn Shape = &mut rr
+        m.scale(10.0)
+    }
+    println("{}", rr.w)
+    let b: Box[dyn Named] = Box.new(Noisy { id: 7 })
+    println("{}", b.name())
+}

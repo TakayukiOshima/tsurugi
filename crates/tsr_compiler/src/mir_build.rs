@@ -36,6 +36,8 @@ pub struct Builder<'a> {
     /// クロージャ本体の中で、捕捉した外側の変数を指す場所（環境のフィールド）
     upvar_map: HashMap<LocalId, Place>,
     scopes: Vec<Vec<Local>>,
+    /// 生存期間を延長した一時値（`let x = &一時値` の一時値は x と同じ所まで生きる）
+    extended: HashMap<ExprId, Place>,
     /// スコープ終了時に StorageDead を出す変数
     storage: Vec<Vec<Local>>,
     loops: Vec<LoopCtx>,
@@ -184,6 +186,7 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         var_map: HashMap::new(),
         upvar_map: HashMap::new(),
         scopes: vec![vec![]],
+        extended: HashMap::new(),
         storage: vec![vec![]],
         loops: vec![],
         unsafe_depth: if tcx.fn_sigs.get(&d).map(|s| s.is_unsafe).unwrap_or(false) && kind == BodyKind::Fn { 1 } else { 0 },
@@ -462,6 +465,9 @@ impl<'a> Builder<'a> {
     }
 
     fn expr_place(&mut self, e: ExprId, mutable: bool) -> Place {
+        if let Some(p) = self.extended.remove(&e) {
+            return p;
+        }
         let v = self.lower_adjusted(e, mutable);
         let t = self.tr.expr_ty_adjusted(e);
         self.val_to_place(v, &t, self.span(e))
@@ -555,6 +561,11 @@ impl<'a> Builder<'a> {
                     let nt = crate::typeck::apply_adjust_ty(&ty, &Adjust::Unsize);
                     v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
                     ty = nt;
+                }
+                Adjust::DynUnsize(nt) => {
+                    let op = self.val_to_operand(v, &ty, span);
+                    v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
+                    ty = nt.clone();
                 }
                 Adjust::ReifyFnPtr(nt) if matches!(ty.kind(), TyKind::Closure(..)) => {
                     // 捕捉のないクロージャ：本体への関数ポインタ（環境は空なので値は捨てる）
@@ -1277,6 +1288,9 @@ impl<'a> Builder<'a> {
                     PatKind::Binding { local, sub: None } if self.tr.binding_modes.get(pat).copied().unwrap_or(BindingMode::ByValue) == BindingMode::ByValue => Some(*local),
                     _ => None,
                 };
+                if let Some(i) = init {
+                    self.extend_temps(*i);
+                }
                 match (simple, init) {
                     (Some(l), Some(i)) => {
                         let m = self.local_of(l);
@@ -1317,6 +1331,38 @@ impl<'a> Builder<'a> {
                 }
                 self.pop_scope(span);
             }
+        }
+    }
+
+    /// 一時値の生存期間の延長：`let x = &e`（e が場所でない式）の e を、let を含むブロックの終わりまで生かす。
+    /// 初期化式が構造体・タプル・配列のリテラルなら、そのフィールド・要素の `&e` も延長する
+    fn extend_temps(&mut self, e: ExprId) {
+        // 型強制などの調整（&T → &dyn Tr など）は延長を妨げない
+        let kind = self.hir.expr(e).kind.clone();
+        match kind {
+            ExprKind::AddrOf(_, x) => {
+                let x_kind = self.hir.expr(x).kind.clone();
+                let is_place = match &x_kind {
+                    ExprKind::Local(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(AUnOp::Deref, _) => true,
+                    ExprKind::Path { res: Res::Def(d), .. } => self.tcx.def(*d).kind == DefKind::Static,
+                    _ => false,
+                };
+                let adjusted = self.tr.adjustments.get(&x).map(|a| !a.is_empty()).unwrap_or(false);
+                if is_place || adjusted {
+                    return;
+                }
+                // 内側の &e も延長する（&&S { .. }、&[&S { .. }]）
+                self.extend_temps(x);
+                let span = self.span(x);
+                let t = self.tr.expr_ty_adjusted(x);
+                let l = self.temp(t, span);
+                self.expr_into(Place::local(l), x);
+                if self.tcx.may_need_drop(&self.locals[l as usize].ty.clone()) {
+                    self.scopes.last_mut().unwrap().push(l);
+                }
+                self.extended.insert(x, Place::local(l));
+            }
+            _ => {}
         }
     }
 
