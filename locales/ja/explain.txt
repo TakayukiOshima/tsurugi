@@ -156,3 +156,12 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 ## E5011
 `std = "core"` の実行ファイルでは、パニックしたときの処理を利用者が決めます。`@panic_handler` を付けた
 `fn(msg: &str, loc: &str) -> !` を1つ定義してください（停止のみで、巻き戻しはしません。LR-06）。
+
+## E2058
+`let ... else` の `else` ブロックが最後まで実行されて終わりました。パターンが一致しないときは束縛する値がないため、
+ブロックは `return`・`break`・`continue`・`panic(...)` などで外へ抜けなければなりません。
+
+誤り:
+    let Some(x) = find(id) else { println("missing") }
+正しい:
+    let Some(x) = find(id) else { return }

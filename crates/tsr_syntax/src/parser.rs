@@ -1111,9 +1111,16 @@ impl<'a> Parser<'a> {
                 let pat = self.pat()?;
                 let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
                 let init = if self.eat(K::Eq) { Some(self.expr()?) } else { None };
+                // let p = e else { … }
+                let els = if init.is_some() && self.at(K::KwElse) {
+                    self.bump();
+                    Some(self.block()?)
+                } else {
+                    None
+                };
                 let span = lo.to(self.prev_span());
                 self.end_stmt()?;
-                Ok(Stmt::Let { pat, ty, init, span })
+                Ok(Stmt::Let { pat, ty, init, els, span })
             }
             K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst | K::KwStatic => {
                 Ok(Stmt::Item(self.item()?))
@@ -1711,6 +1718,27 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::Loop(self.block()?)
             }
+            K::Lifetime if self.peek_n(1) == K::Colon => {
+                // ラベル付きのループ
+                let label = Ident { name: self.text_of(t).to_string(), span: t.span };
+                self.bump();
+                self.bump();
+                if !matches!(self.peek(), K::KwLoop | K::KwWhile | K::KwFor) {
+                    self.expected("`loop`, `while` or `for` after a label");
+                    return Err(());
+                }
+                let inner = self.primary()?;
+                ExprKind::Labeled(label, Box::new(inner))
+            }
+            K::KwWhile if self.peek_n(1) == K::KwLet => {
+                self.bump();
+                self.bump();
+                let pat = self.pat()?;
+                self.expect(K::Eq)?;
+                let scrut = self.expr_no_struct()?;
+                let body = self.block()?;
+                ExprKind::WhileLet { pat, scrut: Box::new(scrut), body }
+            }
             K::KwWhile => {
                 self.bump();
                 let cond = self.expr_no_struct()?;
@@ -1732,12 +1760,13 @@ impl<'a> Parser<'a> {
             }
             K::KwBreak => {
                 self.bump();
+                let label = self.opt_label();
                 let v = if self.can_start_expr() { Some(Box::new(self.expr()?)) } else { None };
-                ExprKind::Break(v)
+                ExprKind::Break(label, v)
             }
             K::KwContinue => {
                 self.bump();
-                ExprKind::Continue
+                ExprKind::Continue(self.opt_label())
             }
             K::Pipe | K::OrOr => {
                 let mut params = vec![];
@@ -1782,8 +1811,23 @@ impl<'a> Parser<'a> {
         Ok(Expr { kind, span: lo.to(self.prev_span()) })
     }
 
+    /// break・continue の後のラベル
+    fn opt_label(&mut self) -> Option<Ident> {
+        if self.at(K::Lifetime) {
+            let t = self.bump();
+            Some(Ident { name: self.text_of(t).to_string(), span: t.span })
+        } else {
+            None
+        }
+    }
+
     fn if_expr(&mut self) -> PResult<Expr> {
         let lo = self.expect(K::KwIf)?.span;
+        let mut let_pat = None;
+        if self.eat(K::KwLet) {
+            let_pat = Some(self.pat()?);
+            self.expect(K::Eq)?;
+        }
         let cond = self.expr_no_struct()?;
         let then = self.block()?;
         let els = if self.eat(K::KwElse) {
@@ -1797,7 +1841,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Expr { kind: ExprKind::If { cond: Box::new(cond), then, els }, span: lo.to(self.prev_span()) })
+        let kind = match let_pat {
+            Some(pat) => ExprKind::IfLet { pat, scrut: Box::new(cond), then, els },
+            None => ExprKind::If { cond: Box::new(cond), then, els },
+        };
+        Ok(Expr { kind, span: lo.to(self.prev_span()) })
     }
 }
 

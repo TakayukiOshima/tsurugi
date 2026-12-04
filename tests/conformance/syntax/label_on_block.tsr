@@ -1,0 +1,7 @@
+// expect: error E0010
+// §5.6 ラベルはループにだけ付けられる
+fn main() {
+    'a: {
+        println("x")
+    }
+}

@@ -1,0 +1,9 @@
+// expect: error E3002
+// §5.6 while let で束縛した参照が生きている間の変更
+fn main() {
+    let mut v = Vec.from_slice(&[1, 2])
+    while let Some(last) = v.last() {
+        v.push(1)
+        println("{}", last)
+    }
+}

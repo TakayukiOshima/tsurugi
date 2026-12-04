@@ -1,0 +1,32 @@
+// §5.6・§6.1 comptime・ジェネリクス・クロージャの中の let … else とラベル
+const FIRST_SQUARE_OVER_50: i32 = comptime {
+    let mut n = 0
+    let r = 'find: loop {
+        n += 1
+        let Some(sq) = checked(n) else { continue }
+        if sq > 50 { break 'find sq }
+    }
+    r
+}
+fn checked(n: i32) -> Option[i32] {
+    if n % 2 == 0 { None } else { Some(n * n) }
+}
+fn count_some[T](v: &Vec[Option[T]]) -> usize {
+    let mut c = 0usize
+    let mut it = v.iter()
+    'l: while let Some(o) = it.next() {
+        if let None = o { continue 'l }
+        c += 1
+    }
+    c
+}
+fn main() {
+    println("{}", FIRST_SQUARE_OVER_50)
+    let v = Vec.from_slice(&[Some(1), None, Some(3)])
+    println("{}", count_some(&v))
+    let f = |o: Option[i32]| -> i32 {
+        let Some(x) = o else { return -1 }
+        x + 1
+    }
+    println("{} {}", f(Some(1)), f(None))
+}

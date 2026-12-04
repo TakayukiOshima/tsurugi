@@ -1,0 +1,19 @@
+6 6 -1
+Some((3, 5)) None None
+3 2 1 
+sum 12
+found (2, 3)
+v 70
+count 5
+d 8
+even 8 -1
+got m
+pop q2
+drop q2
+pop q1
+drop q1
+ref l l
+opt Some(11)
+end
+drop m
+[exit 0]

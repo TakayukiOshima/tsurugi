@@ -1120,8 +1120,9 @@ impl<'a> Builder<'a> {
                 self.lower_for(dest, e, *pat, *iter, *body, span);
                 true
             }
-            ExprKind::Break(v) => {
-                let Some(lp) = self.loops.last() else { return true };
+            ExprKind::Break(v, target) => {
+                let Some(i) = self.loops.len().checked_sub(1 + *target as usize) else { return true };
+                let lp = &self.loops[i];
                 let (brk, ldest, depth) = (lp.brk, lp.dest.clone(), lp.depth);
                 match (v, ldest) {
                     (Some(x), Some(d)) => self.expr_into(d, *x),
@@ -1133,8 +1134,9 @@ impl<'a> Builder<'a> {
                 self.dead_block();
                 true
             }
-            ExprKind::Continue => {
-                let Some(lp) = self.loops.last() else { return true };
+            ExprKind::Continue(target) => {
+                let Some(i) = self.loops.len().checked_sub(1 + *target as usize) else { return true };
+                let lp = &self.loops[i];
                 let (cont, depth) = (lp.cont, lp.depth);
                 self.exit_scopes(depth, span);
                 self.goto(cont, span);

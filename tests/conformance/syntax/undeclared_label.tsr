@@ -1,0 +1,7 @@
+// expect: error E1021
+// §5.6 宣言されていないラベル
+fn main() {
+    loop {
+        break 'nope
+    }
+}

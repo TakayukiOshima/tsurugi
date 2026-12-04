@@ -94,3 +94,7 @@ unsafe-asm = インラインアセンブリ `asm(...)` には `unsafe` ブロッ
 typeck-asm-operand-type = `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません）
 typeck-core-heap-use = `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07）
 typeck-core-no-panic-handler = `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です
+typeck-let-else-not-diverging = `let ... else` の `else` ブロックは、最後まで実行されて終わってはいけません
+    .note = ブロックを `return`・`break`・`continue` か、`panic(...)` など戻らない呼出しで終えてください
+typeck-irrefutable-let = `if let`・`while let`・`let ... else` のパターンが反駁不能です
+    .note = このパターンは常に一致するため、`else` 側は実行されません。通常の `let`（または `loop`）を使ってください

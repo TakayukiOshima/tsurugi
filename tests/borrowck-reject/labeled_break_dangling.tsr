@@ -1,0 +1,11 @@
+// expect: error E3003
+// §5.6 ラベル付き break で抜けたループの局所変数への参照
+fn main() {
+    let r: &i32
+    'a: loop {
+        let x = 5
+        r = &x
+        break 'a
+    }
+    println("{}", r)
+}

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：130 コード、141 種類のメッセージ。
+収録数：133 コード、144 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -50,6 +50,7 @@
 | E1018 | 値が必要ですが、トレイト `{ $name }` が書かれています | expected a value, found trait `{ $name }` |  |
 | E1019 | `{ $name }` は非公開です | `{ $name }` is private |  |
 | E1020 | `{ $ty }` のフィールド `{ $name }` は非公開です | field `{ $name }` of `{ $ty }` is private |  |
+| E1021 | 宣言されていないラベル `{ $name }` です | use of undeclared label `{ $name }` |  |
 
 ## 型検査・トレイト（E2xxx）
 
@@ -115,6 +116,7 @@
 | E2055 | `FnMut` のクロージャを共有参照を通して呼び出すことはできません | cannot call a `FnMut` closure through a shared reference |  |
 | E2056 | `FnOnce` のクロージャを参照を通して呼び出すことはできません | cannot call a `FnOnce` closure through a reference |  |
 | E2057 | トレイト `Fn`・`FnMut`・`FnOnce` を手で実装することはできません | the traits `Fn`, `FnMut` and `FnOnce` cannot be implemented manually |  |
+| E2058 | `let ... else` の `else` ブロックは、最後まで実行されて終わってはいけません | the `else` block of `let ... else` must not finish normally | ✓ |
 | E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
 | E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
 | E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |
@@ -185,6 +187,7 @@
 | W0001 | 変数 `{ $name }` は使われていません | unused variable: `{ $name }` |  |
 | W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
 | W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
+| W0004 | `if let`・`while let`・`let ... else` のパターンが反駁不能です | irrefutable pattern in `if let`, `while let` or `let ... else` |  |
 | W0010 | unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません | unsafe function `{ $name }` has no `# Safety` section in its documentation comment |  |
 | W0020 | 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください | operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval` |  |
 

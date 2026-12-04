@@ -672,7 +672,7 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn is_diverging_expr(&self, e: ExprId) -> bool {
-        matches!(self.body.expr(e).kind, ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue)
+        matches!(self.body.expr(e).kind, ExprKind::Return(_) | ExprKind::Break(..) | ExprKind::Continue(_))
     }
 
     fn check_expr(&mut self, e: ExprId) -> Ty {
@@ -814,6 +814,9 @@ impl<'a> FnCtxt<'a> {
             ExprKind::Match(s, arms) => {
                 let st = self.check_expr(*s);
                 let sdiv = self.diverges;
+                // else のない if let は else のない if と同じく ()
+                let no_else = self.body.if_let_no_else.contains(&e);
+                let expect = if no_else { Expect::Has(Ty::unit()) } else { expect };
                 let mut results = vec![];
                 let mut all_div = !arms.is_empty();
                 for arm in arms {
@@ -822,7 +825,17 @@ impl<'a> FnCtxt<'a> {
                         self.check_has_type(g, &Ty::bool());
                     }
                     self.diverges = false;
-                    let t = self.check_expr_with(arm.body, expect.clone());
+                    let mut t = self.check_expr_with(arm.body, expect.clone());
+                    if self.body.let_else.contains(&arm.body) && !self.diverges && !t.has_error() {
+                        // let … else の else ブロックは発散しなければならない
+                        let sp = self.span(arm.body);
+                        self.err(Diagnostic::error("E2058", "typeck-let-else-not-diverging").span(sp).note("typeck-let-else-not-diverging.note"));
+                        t = Ty::error();
+                    }
+                    if no_else {
+                        self.unit_block_result(arm.body, &t);
+                        t = Ty::unit();
+                    }
                     all_div &= self.diverges;
                     results.push((arm.body, t));
                 }
@@ -858,45 +871,46 @@ impl<'a> FnCtxt<'a> {
                 self.check_for(e, *pat, *iter, *b);
                 Ty::unit()
             }
-            ExprKind::Break(v) => {
-                let has_loop = !self.loops.is_empty();
+            ExprKind::Break(v, target) => {
+                // 対象のループ（ラベルで外側のループを指せる）
+                let li = self.loops.len().checked_sub(1 + *target as usize);
                 match v {
                     Some(x) => {
-                        let bt = self.loops.last().and_then(|l| l.break_ty.clone());
-                        let is_loop = self.loops.last().map(|l| l.is_loop).unwrap_or(false);
-                        if !is_loop && has_loop {
+                        let bt = li.and_then(|i| self.loops[i].break_ty.clone());
+                        let is_loop = li.map(|i| self.loops[i].is_loop).unwrap_or(false);
+                        if !is_loop && li.is_some() {
                             self.err(Diagnostic::error("E2026", "typeck-break-value-in-while").span(span));
                         }
                         match bt {
                             Some(t) => self.check_coerce(*x, &t),
                             None => {
                                 let t = self.check_expr(*x);
-                                if let Some(l) = self.loops.last_mut() {
-                                    l.break_ty = Some(t);
+                                if let Some(i) = li {
+                                    self.loops[i].break_ty = Some(t);
                                 }
                             }
                         }
                     }
                     None => {
-                        if let Some(l) = self.loops.last_mut() {
-                            if l.is_loop {
-                                match &l.break_ty {
+                        if let Some(i) = li {
+                            if self.loops[i].is_loop {
+                                match &self.loops[i].break_ty {
                                     Some(t) => {
                                         let t = t.clone();
                                         self.demand_eq(span, &t, &Ty::unit());
                                     }
-                                    None => l.break_ty = Some(Ty::unit()),
+                                    None => self.loops[i].break_ty = Some(Ty::unit()),
                                 }
                             }
                         }
                     }
                 }
-                if let Some(l) = self.loops.last_mut() {
-                    l.has_break = true;
+                if let Some(i) = li {
+                    self.loops[i].has_break = true;
                 }
                 Ty::never()
             }
-            ExprKind::Continue => Ty::never(),
+            ExprKind::Continue(_) => Ty::never(),
             ExprKind::Return(v) => {
                 let ret = self.closure_rets.last().cloned().unwrap_or_else(|| self.ret_ty.clone());
                 if self.comptime_floor.is_some() {
@@ -2642,7 +2656,7 @@ impl<'a> FnCtxt<'a> {
                 self.cap_expr(*iter, mv, floor, acc);
                 self.cap_expr(*body, mv, floor, acc);
             }
-            ExprKind::Break(v) | ExprKind::Return(v) => {
+            ExprKind::Break(v, _) | ExprKind::Return(v) => {
                 if let Some(v) = v {
                     self.cap_expr(*v, mv, floor, acc);
                 }
@@ -2708,7 +2722,7 @@ impl<'a> FnCtxt<'a> {
             | ExprKind::ConstParam(..)
             | ExprKind::Path { .. }
             | ExprKind::TypeRelative { .. }
-            | ExprKind::Continue
+            | ExprKind::Continue(_)
             | ExprKind::Comptime(..)
             | ExprKind::Error => {}
         }
