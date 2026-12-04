@@ -1,0 +1,11 @@
+// expect: error E3003
+// §7.11 RefCell の借用（Ref）は RefCell より長く生きられない
+use std.cell.RefCell
+fn main() {
+    let r
+    {
+        let c = RefCell.new(5)
+        r = c.borrow()
+    }
+    println("{}", *r)
+}

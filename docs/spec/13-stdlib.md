@@ -81,7 +81,11 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `Vec[T]` | 連続したメモリに要素を置く可変長配列。`push` は償却 O(1)、添字アクセスは O(1) で範囲検査付き。容量が足りなければ再確保し、要素はムーブされる（要素への参照は再確保をまたいで生存できない。借用検査で保証される） |
 | `HashMap[K, V]` | `K: Hash + Eq`。挿入・検索・削除は平均 O(1)。既定のハッシュ関数は HashDoS 耐性のある鍵付きハッシュ（SipHash-1-3）で、反復の順序は定めない |
 | `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する。`Deref`・`DerefMut`（`Target = T`）を実装し、`*b = v`・`b.field = v`・`b.method()` で中身を扱える |
-| `Rc[T]` | 参照カウントによる共有所有（§7.11）。`Deref` だけを実装する（中身は変更できない） |
+| `Rc[T]` | 参照カウントによる共有所有（§7.11）。`Deref` だけを実装する（中身を変更するには `Rc[RefCell[T]]`） |
+| `std.rc.Weak[T]` | 中身を生かさない弱参照（§7.11.5）。`Rc.downgrade` で作り `upgrade()` で `Option[Rc[T]]` を得る |
+| `std.cell.Cell[T]` | 値を丸ごと出し入れする内部可変の入れ物（§7.11.2） |
+| `std.cell.RefCell[T]` | 借用規則を実行時に検査する内部可変の入れ物（§7.11.3）。`borrow()`・`borrow_mut()` |
+| `std.cell.UnsafeCell[T]` | 内部可変性の土台（§7.11.1）。中身への `*mut T` を返す |
 
 > **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
 

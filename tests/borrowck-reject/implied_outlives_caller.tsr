@@ -1,0 +1,13 @@
+// expect: error E3003
+// §7.8 `&'s &'a T` を作るには 'a: 's が必要（関数側の implied bounds の根拠）
+fn f['a, 's](x: &'s &'a i32) -> &'s i32 { *x }
+fn main() {
+    let a: &i32
+    let r: &i32
+    {
+        let v = 1
+        a = &v
+        r = f(&a)
+    }
+    println("{}", *r)
+}

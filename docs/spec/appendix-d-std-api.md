@@ -1246,16 +1246,26 @@ pub struct Box[T]
 
 ## `std.rc`
 
-単一スレッド用の参照カウント（L-M-08）
+単一スレッド用の参照カウント（L-M-08、§7.11）  `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
 
 ```tsurugi
 pub struct Rc[T]
 ```
 
+```tsurugi
+pub struct Weak[T]
+```
+中身を生かさない参照。`upgrade()` で、中身がまだ生きていれば `Rc` を得られる。 循環する構造（親子の相互参照など）で、片方向を Weak にするとリークを防げる
+
 **`impl[T] Rc[T]`**
 
 - `pub fn new(v: T) -> Rc[T]`
 - `pub fn strong_count(this: &Rc[T]) -> usize`
+- `pub fn weak_count(this: &Rc[T]) -> usize`
+- `pub fn downgrade(this: &Rc[T]) -> Weak[T]` — 弱参照を作る
+- `pub fn ptr_eq(a: &Rc[T], b: &Rc[T]) -> bool` — 2つの Rc が同じ領域を指すか
+- `pub fn get_mut(this: &mut Rc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
+- `pub fn try_unwrap(this: Rc[T]) -> Result[T, Rc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
 - `pub fn get(&self) -> &T`
 
 **`impl[T] std.clone.Clone for Rc[T]`**
@@ -1272,6 +1282,193 @@ pub struct Rc[T]
 - `fn drop(&mut self)`
 
 **`impl[T: std.fmt.Debug] std.fmt.Debug for Rc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.fmt.Display] std.fmt.Display for Rc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for Rc[T]`**
+
+- `fn eq(&self, other: &Rc[T]) -> bool`
+
+**`impl[T] Weak[T]`**
+
+- `pub fn new() -> Weak[T]` — どの値も指さない弱参照（upgrade は常に None）
+- `pub fn upgrade(&self) -> Option[Rc[T]]` — 中身がまだ生きていれば、強参照を作って返す
+- `pub fn strong_count(&self) -> usize` — 中身を指す強参照の数
+- `pub fn weak_count(&self) -> usize` — 弱参照の数（強参照がなければ 0）
+- `pub fn ptr_eq(&self, other: &Weak[T]) -> bool` — 2つの Weak が同じ領域を指すか
+
+**`impl[T] std.clone.Clone for Weak[T]`**
+
+- `fn clone(&self) -> Weak[T]`
+
+**`impl[T] std.default.Default for Weak[T]`**
+
+- `fn default() -> Weak[T]`
+
+**`impl[T] std.ops.Drop for Weak[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.fmt.Debug for Weak[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+## `std.cell`
+
+内部可変性（§7.11）：共有参照 `&` を通して中身を変更できる入れ物  - `UnsafeCell[T]`：内部可変性の土台。中身への生ポインタを返すだけで、検査はしない - `Cell[T]`：値を丸ごと出し入れする（中身への参照は作らない）。検査の費用がない - `RefCell[T]`：借用規則（共有はいくつでも、可変は1つだけ）を実行時に検査する。違反はパニック
+
+```tsurugi
+pub struct UnsafeCell[T]
+```
+内部可変性の土台。`&UnsafeCell[T]` から中身への `*mut T` を得られる。 中身を変更するときに、同じ中身への別の参照が生きていないことは使う側が保証する。 型引数は不変（invariant）として借用検査される（`Cell[&'a T]` に短い参照を書き込めないように）
+
+**`impl[T] UnsafeCell[T]`**
+
+- `pub fn new(v: T) -> UnsafeCell[T]`
+- `pub fn get(&self) -> *mut T` — 中身への生ポインタ。参照外しは unsafe
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、検査なしに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+
+```tsurugi
+pub struct Cell[T]
+```
+値を丸ごと出し入れする内部可変の入れ物。中身への参照を外に出さないので、常に安全に変更できる
+
+**`impl[T] Cell[T]`**
+
+- `pub fn new(v: T) -> Cell[T]`
+- `pub fn set(&self, v: T)` — 中身を v に置き換える（元の値は drop する）
+- `pub fn replace(&self, v: T) -> T` — 中身を v に置き換え、元の値を返す
+- `pub fn swap(&self, other: &Cell[T])` — 2つの Cell の中身を入れ替える
+- `pub fn get_mut(&mut self) -> &mut T`
+- `pub fn into_inner(self) -> T`
+
+**`impl[T: Copy] Cell[T]`**
+
+- `pub fn get(&self) -> T` — 中身の複製を返す
+- `pub fn update[F: FnOnce(T) -> T](&self, f: F) -> T` — 中身に f を適用した値を書き込み、新しい値を返す
+
+**`impl[T: Default] Cell[T]`**
+
+- `pub fn take(&self) -> T` — 中身を既定値に置き換え、元の値を返す
+
+**`impl[T: Copy] Clone for Cell[T]`**
+
+- `fn clone(&self) -> Cell[T]`
+
+**`impl[T: Default] Default for Cell[T]`**
+
+- `fn default() -> Cell[T]`
+
+**`impl[T: Copy + Eq] Eq for Cell[T]`**
+
+- `fn eq(&self, other: &Cell[T]) -> bool`
+
+**`impl[T: Copy + std.fmt.Debug] std.fmt.Debug for Cell[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct RefCell[T]
+```
+借用規則を実行時に検査する内部可変の入れ物。 `borrow()` は共有の借用 `Ref`、`borrow_mut()` は可変の借用 `RefMut` を返し、それらが drop されると借用が終わる
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct BorrowError
+```
+`RefCell.try_borrow`・`try_borrow_mut` が失敗したときのエラー
+
+**`impl std.fmt.Display for BorrowError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] RefCell[T]`**
+
+- `pub fn new(v: T) -> RefCell[T]`
+- `@track_caller pub fn borrow['a](&'a self) -> Ref['a, T]` — 共有の借用。可変の借用中ならパニックする
+- `@track_caller pub fn borrow_mut['a](&'a self) -> RefMut['a, T]` — 可変の借用。他に借用があればパニックする
+- `pub fn try_borrow['a](&'a self) -> Result[Ref['a, T], BorrowError]`
+- `pub fn try_borrow_mut['a](&'a self) -> Result[RefMut['a, T], BorrowError]`
+- `@track_caller pub fn replace(&self, v: T) -> T` — 中身を v に置き換え、元の値を返す。借用中ならパニックする
+- `@track_caller pub fn swap(&self, other: &RefCell[T])` — 2つの RefCell の中身を入れ替える。どちらかが借用中ならパニックする
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、検査なしに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+- `pub fn is_borrowed(&self) -> bool` — 借用中かどうか（共有・可変のどちらか）
+
+**`impl[T: Default] RefCell[T]`**
+
+- `@track_caller pub fn take(&self) -> T`
+
+**`impl[T: Clone] Clone for RefCell[T]`**
+
+- `@track_caller fn clone(&self) -> RefCell[T]`
+
+**`impl[T: Default] Default for RefCell[T]`**
+
+- `fn default() -> RefCell[T]`
+
+**`impl[T: Eq] Eq for RefCell[T]`**
+
+- `@track_caller fn eq(&self, other: &RefCell[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for RefCell[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Ref['a, T]
+```
+`RefCell.borrow` が返す共有の借用。drop すると借用が終わる
+
+**`impl['a, T] Ref['a, T]`**
+
+- `pub fn clone(r: &Ref['a, T]) -> Ref['a, T]` — 同じ中身を指す共有の借用をもう1つ作る
+
+**`impl['a, T] std.ops.Deref for Ref['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] Drop for Ref['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for Ref['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for Ref['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct RefMut['a, T]
+```
+`RefCell.borrow_mut` が返す可変の借用。drop すると借用が終わる
+
+**`impl['a, T] std.ops.Deref for RefMut['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] std.ops.DerefMut for RefMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T] Drop for RefMut['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for RefMut['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for RefMut['a, T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 

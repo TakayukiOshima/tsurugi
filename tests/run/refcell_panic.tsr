@@ -1,0 +1,9 @@
+// §7.10 RefCell の借用規則の違反は実行時にパニックする
+use std.cell.RefCell
+fn main() {
+    let c = RefCell.new(1)
+    let r = c.borrow()
+    println("borrowed {}", *r)
+    let m = c.borrow_mut()
+    println("unreachable {}", *m)
+}

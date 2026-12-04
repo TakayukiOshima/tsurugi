@@ -41,9 +41,10 @@
 | §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop・一時値の延長 | run/ownership_drop、closures_drop、temp_lifetime、conformance/ownership/partial_move_then_borrow、ui/temporary_dropped、borrowck-reject/temporary_dropped |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
-| §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch |
+| §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch、implied_outlives_caller、conformance/ownership/implied_outlives、cell_invariant |
 | §7.9 | 初期化 | borrowck-reject/immutable_and_uninit |
-| §7.10 | 実行時検査（オーバーフロー） | run/overflow |
+| §7.10 | 実行時検査（オーバーフロー・RefCell） | run/overflow、refcell_panic |
+| §7.11 | 内部可変性（Cell・RefCell）と共有所有（Rc・Weak） | run/cell_refcell、rc_weak、refcell_panic、conformance/ownership/cell_invariant、borrowck-reject/refcell_ref_outlives、refcell_guard_outlives、cell_store_short_ref |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
@@ -64,7 +65,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 47 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 51 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -114,3 +115,7 @@
 | dyn_ref_outlives | `&dyn Trait` より短く生きる借用を持つ具体型 | E3003 |
 | dyn_borrow_then_assign | `&dyn Trait` で借用している間の代入 | E3018 |
 | temporary_dropped | 文の終わりで解放される一時値への参照の保持 | E3003 |
+| implied_outlives_caller | `&'s &'a T` を通して `'a` より長く参照を使う | E3003 |
+| refcell_ref_outlives | `RefCell` より長く生きる `Ref` | E3003 |
+| refcell_guard_outlives | `Ref` より長く生きる中身への参照 | E3003 |
+| cell_store_short_ref | `Cell[&'a T]` への短い参照の書込み（不変性） | E3003 |

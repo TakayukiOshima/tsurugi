@@ -1,0 +1,15 @@
+parent of leaf: root
+root strong 1 weak 2
+leaf strong 2
+drop root
+drop other
+after scope: parent alive? false
+leaf strong 1
+Some(5) 2
+None 0 0
+true
+true
+[1, 2, 3]
+end
+drop leaf
+[exit 0]

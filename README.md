@@ -135,7 +135,7 @@ cargo test --release
 | スイート | 内容 |
 |---|---|
 | `tests/conformance` | 言語仕様の条項ごとの適合テスト（`// expect: ok` / `// expect: error E3002`） |
-| `tests/borrowck-reject` | 拒否されるべきプログラム 47 件。1件でも通れば失敗 |
+| `tests/borrowck-reject` | 拒否されるべきプログラム 51 件。1件でも通れば失敗 |
 | `tests/ui` | 診断メッセージの日英スナップショット（更新は `TSR_BLESS=1`） |
 | `tests/run` | 同じプログラムを **Cranelift・LLVM・MIR インタプリタ** で実行し出力を照合する差分テスト |
 | tsr_diag | 日本語訳の欠落・未定義のメッセージ ID の検出 |
@@ -156,7 +156,7 @@ cargo test --release
 | 区分 | 状態 |
 |---|---|
 | 型システム L-T-01〜07 | 実装済み（静的型・推論、null なし、ADT と網羅性検査、単相化ジェネリクスとトレイト・関連型、不変既定、暗黙変換なし、comptime と `type_info`）。L-T-08 は 1.0 以降 |
-| メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`）。`Arc` と L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
+| メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`・`Weak`、`Cell`・`RefCell` による内部可変性）。`Arc` と L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
 | 並行性 L-C-01〜05 | **未実装**（スレッド・Send/Share・構造化並行性・async。ロードマップではフェーズ3） |
 | エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor は未実装 |
 | 構文・モジュール L-S-01〜06 | 実装済み（文脈自由・改行規則、ファイル＝モジュール、循環インポート禁止、C FFI 双方向・bindgen、マクロなし、edition 欄）。FFI の構造体の値渡しは未対応 |
