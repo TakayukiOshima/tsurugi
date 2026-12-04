@@ -1,0 +1,12 @@
+// expect: error E3020
+// §7.12.9 スレッドの中で作った別のクロージャ（2回呼べる）を通して、捕捉した参照を孫のスレッドへ渡せない
+fn main() {
+    let mut v: Vec[i32] = Vec.new()
+    std.thread.scope(|s| {
+        s.spawn(|| {
+            let mut g = || { s.spawn(|| v.push(1)) }
+            g()
+            g()
+        })
+    })
+}

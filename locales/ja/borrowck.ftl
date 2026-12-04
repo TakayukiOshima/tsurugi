@@ -54,3 +54,5 @@ borrowck-temporary-dropped.note = 先に `let` で変数に束縛して、十分
 borrowck-temporary-dropped.dropped = 一時値はここで解放されます
 borrowck-param-not-static = 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります
     .note = `{ $name }` は短い生存期間の参照を含みうるため、`{ $name }: 'static` の制約を付けてください
+borrowck-scope-env = このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません
+    .note = 捕捉した参照を `s.spawn` へ渡せるのは、`std.thread.scope` に直接渡したクロージャと、同じ `Scope` の `s.spawn` に直接渡したクロージャだけです。別のクロージャや別の scope を通さずに、そこで `s.spawn` を呼んでください

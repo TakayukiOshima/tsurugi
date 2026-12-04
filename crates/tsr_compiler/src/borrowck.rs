@@ -1284,6 +1284,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
     let mut closure_rels: Vec<(u32, u32)> = vec![];
     let mut env_region: Option<u32> = None;
+    let mut scope_envs: HashSet<u32> = HashSet::new();
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
@@ -1321,37 +1322,90 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             ins.push(t);
             in_rs.extend(rs);
         }
-        // スコープ付きスレッド（§7.12.9）：std.thread.scope に直接渡したクロージャの引数 `&'a Scope['env]` について、
-        // 捕捉した参照（環境の中の領域）と 'a は 'env より長く生きるとしてよい。scope はこのクロージャを捕捉した参照が
-        // 有効な間に一度だけ呼び、戻る前にすべてのスレッドを待つため。
-        // 値で捕捉した変数（環境そのもの、env_region）は呼出しの後に解放されうるので含めない
-        let is_scope_closure = match body.kind {
-            BodyKind::Closure(e) => tcx.typeck.get(&owner).map(|r| r.scope_closures.contains(&e)).unwrap_or(false),
-            _ => false,
-        };
-        if let (Some(scope_d), true) = (tcx.lang("ThreadScope"), is_scope_closure) {
-            ck.scope_closure = true;
-            let mut up_rs = vec![];
-            if has_env {
-                if let Some(TyKind::Ref(_, _, inner)) = ins.first().map(|t| t.kind().clone()) {
-                    Checker::regions_of(&inner, &mut up_rs);
-                }
-            }
+        // スコープ付きスレッド（§7.12.9）。値で捕捉した変数（環境そのもの、env_region）は呼出しの後に
+        // 解放されうるので、どの場合も 'env より長いとはしない。
+        // 引数・捕捉した値の型に現れる Scope['env] の 'env（診断で使う）
+        if let Some(scope_d) = tcx.lang("ThreadScope") {
             for t in &ins {
+                t.walk(&mut |x| {
+                    if let TyKind::Adt(d, ss) = x.kind() {
+                        if *d == scope_d {
+                            if let Some(GenericArg::Region(Region::Var(b))) = ss.first() {
+                                scope_envs.insert(*b);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        // std.thread.scope に直接渡したクロージャと、Scope.spawn に直接渡したクロージャは一度だけ呼ばれる
+        let (is_scope_closure, spawn_recv) = match body.kind {
+            BodyKind::Closure(e) => match tcx.typeck.get(&owner) {
+                Some(r) => (r.scope_closures.contains(&e), r.spawn_closures.get(&e).copied()),
+                None => (false, None),
+            },
+            _ => (false, None),
+        };
+        if let (Some(scope_d), true) = (tcx.lang("ThreadScope"), is_scope_closure || spawn_recv.is_some()) {
+            ck.scope_closure = true;
+            // 環境の型（クロージャ型）と、捕捉した値の型
+            let env_ty = if has_env {
+                ins.first().map(|t| match t.kind() {
+                    TyKind::Ref(_, _, inner) => inner.clone(),
+                    _ => t.clone(),
+                })
+            } else {
+                None
+            };
+            let ups: Vec<Ty> = env_ty.as_ref().and_then(|t| t.closure_upvars()).unwrap_or_default();
+            let mut up_rs = vec![];
+            for u in &ups {
+                Checker::regions_of(u, &mut up_rs);
+            }
+            // `&'a Scope['env]` を含む型について、'a と捕捉した参照は 'env より長く生きるとする
+            let mut declare = |t: &Ty, rels: &mut Vec<(u32, u32)>| {
                 t.walk(&mut |x| {
                     if let TyKind::Ref(Region::Var(a), _, inner) = x.kind() {
                         if let TyKind::Adt(d, ss) = inner.kind() {
                             if *d == scope_d {
                                 if let Some(GenericArg::Region(Region::Var(b))) = ss.first() {
-                                    closure_rels.push((*a, *b));
+                                    rels.push((*a, *b));
                                     for u in &up_rs {
-                                        closure_rels.push((*u, *b));
+                                        if u != b {
+                                            rels.push((*u, *b));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 });
+            };
+            if is_scope_closure {
+                // scope のクロージャ（§7.12.9）：引数 `&'a Scope['env]`。scope はこのクロージャを、捕捉した参照が有効な間に
+                // 一度だけ呼び、戻る前にすべてのスレッドを待つ
+                for t in &ins {
+                    declare(t, &mut closure_rels);
+                }
+            }
+            if let Some(recv) = spawn_recv {
+                // 入れ子のスコープ付きスレッド（§7.12.9）：`s.spawn(f)` の f が捕捉した s（`&'a Scope['env]`）。
+                // spawn は f: 'env を要求するので、f が捕捉したすべての参照と 'a は 'env より長く生きる。
+                // 別の Scope（外側の scope の s1 など）の 'env には何も仮定しない
+                let caps: Vec<crate::hir::LocalId> = match body.kind {
+                    BodyKind::Closure(e) => tcx
+                        .typeck
+                        .get(&owner)
+                        .and_then(|r| r.closures.get(&e))
+                        .map(|c| c.captures.iter().map(|c| c.local).collect())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                if let Some(i) = caps.iter().position(|l| *l == recv) {
+                    if let Some(t) = ups.get(i) {
+                        declare(t, &mut closure_rels);
+                    }
+                }
             }
         }
         let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
@@ -1447,6 +1501,16 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
             if declared.contains(&(u as u32, v as u32)) {
                 continue;
+            }
+            // 一度だけ呼ばれるクロージャで環境そのものの領域が問題になるのは、値で捕捉した変数を借用したとき（E3021 で報告する）
+            if !quiet && scope_envs.contains(&(v as u32)) && !(ck.scope_closure && env_region == Some(u as u32)) {
+                // スコープ付きスレッドへ、'env の間有効と分からない参照を渡した（§7.12.9）
+                if let BodyKind::Closure(e) = body.kind {
+                    let span = tcx.hir[&owner].expr(e).span;
+                    let d = Diagnostic::error("E3020", "borrowck-scope-env").span(span).note("borrowck-scope-env.note");
+                    ck.err(d, "E3020");
+                    continue;
+                }
             }
             if !quiet && env_region == Some(u as u32) {
                 if let BodyKind::Closure(e) = body.kind {

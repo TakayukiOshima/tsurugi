@@ -1,0 +1,51 @@
+use std.sync.Mutex
+use std.atomic.{AtomicU64, Ordering}
+fn main() {
+    // 入れ子：スレッドの中から同じ scope に spawn
+    let count = AtomicU64.new(0)
+    let log = Mutex.new(Vec.new())
+    let (c, lg) = (&count, &log)
+    std.thread.scope(|s| {
+        for i in 0..3 {
+            s.spawn(move || {
+                s.spawn(move || {
+                    c.fetch_add(1, Ordering.SeqCst)
+                    lg.lock().push(i * 10 + 1)
+                })
+                c.fetch_add(10, Ordering.SeqCst)
+            })
+        }
+    })
+    let mut l = log.into_inner()
+    l.sort()
+    println("{} {:?}", count.load(Ordering.SeqCst), l)
+    // 2段の入れ子と、スレッドが可変借用した変数を孫スレッドへ
+    let mut out: Vec[i32] = Vec.new()
+    let data = [5, 6, 7]
+    std.thread.scope(|s| {
+        s.spawn(|| {
+            let h = s.spawn(|| {
+                s.spawn(|| data.len())
+                data[0] + data[1] + data[2]
+            })
+            s.spawn(|| out.push(h.join()))
+        })
+    })
+    println("{:?}", out)
+    // 再帰的な分割統治
+    let mut xs: Vec[u64] = Vec.new()
+    for i in 0..1000 { xs.push(i) }
+    let total = AtomicU64.new(0)
+    std.thread.scope(|s| sum_into(s, xs.as_slice(), &total))
+    println("{}", total.load(Ordering.SeqCst))
+}
+
+fn sum_into['env](s: &'env std.thread.Scope['env], xs: &'env []u64, total: &'env AtomicU64) {
+    if xs.len() <= 100 {
+        total.fetch_add(xs.iter().fold(0, |a, b| a + *b), Ordering.SeqCst)
+        return
+    }
+    let (a, b) = xs.split_at(xs.len() / 2)
+    s.spawn(move || sum_into(s, a, total))
+    sum_into(s, b, total)
+}

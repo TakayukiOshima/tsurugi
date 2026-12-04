@@ -1,0 +1,10 @@
+// expect: error E3021
+// §7.12.9 スレッドが値で捕捉した変数は、スレッドの本体が終わると解放されるので、孫のスレッドが借用できない
+fn main() {
+    std.thread.scope(|s| {
+        let v: Vec[i32] = Vec.new()
+        s.spawn(move || {
+            s.spawn(|| v.len())
+        })
+    })
+}

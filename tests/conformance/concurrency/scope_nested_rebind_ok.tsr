@@ -1,0 +1,11 @@
+// expect: ok
+// §7.12.9 Scope は不変なので、s をコピーした変数で spawn しても同じ 'env になる
+fn main() {
+    let mut v: Vec[i32] = Vec.new()
+    std.thread.scope(|s| {
+        s.spawn(|| {
+            let s2 = s
+            s2.spawn(|| v.push(1))
+        })
+    })
+}

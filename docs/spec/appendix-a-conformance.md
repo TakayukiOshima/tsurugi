@@ -30,7 +30,7 @@
 | §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
 | §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
-| §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
+| §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
 | §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
@@ -46,7 +46,7 @@
 | §7.10 | 実行時検査（オーバーフロー・RefCell） | run/overflow、refcell_panic |
 | §7.11 | 内部可変性（Cell・RefCell）と共有所有（Rc・Weak） | run/cell_refcell、rc_weak、refcell_panic、conformance/ownership/cell_invariant、borrowck-reject/refcell_ref_outlives、refcell_guard_outlives、cell_store_short_ref |
 | §7.12 | スレッドと共有（Send・Share・unsafe impl・'static の境界・Arc・Mutex・Condvar・チャネル・static） | run/threads、sync、threads_contended、conformance/concurrency/rc_not_send、arc_cell_not_send、share_cell_ref、raw_ptr_not_send、structural_send_ok、unsafe_impl_send_ok、safe_impl_unsafe_trait、unsafe_impl_safe_trait、spawn_borrow_local、param_not_static、param_static_ok、static_str_ok、conformance/statics/static_not_share、static_atomic_ok、ui/thread_rc_not_send、borrowck-reject/spawn_borrow_local |
-| §7.12.9 | スコープ付きスレッド | run/scoped_threads、conformance/concurrency/scope_ok、scope_race、scope_borrow_inner_local、scope_move_capture、scope_closure_called_twice、scope_rc_not_send、ui/scope_race、borrowck-reject/scope_race、scope_borrow_inner_local |
+| §7.12.9 | スコープ付きスレッド（入れ子を含む） | run/scoped_threads、conformance/concurrency/scope_ok、scope_race、scope_borrow_inner_local、scope_move_capture、scope_closure_called_twice、scope_rc_not_send、ui/scope_race、borrowck-reject/scope_race、scope_borrow_inner_local、run/scoped_threads_nested、conformance/concurrency/scope_nested_race、scope_nested_borrow_thread_local、scope_nested_move_capture、scope_nested_other_scope、scope_nested_via_closure、scope_nested_rebind_ok、ui/scope_nested_other_scope、borrowck-reject/scope_nested_race、scope_nested_other_scope |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
@@ -68,7 +68,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 54 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 56 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
