@@ -1,0 +1,7 @@
+// expect: error E2020
+// §7.12 Rc[T] は参照数をアトミックでなく数えるので Send でない。spawn に渡すクロージャが捕捉できない
+fn main() {
+    let r = Rc.new(5)
+    let h = std.thread.spawn(move || *r + 1)
+    println("{}", h.join())
+}

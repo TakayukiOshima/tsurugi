@@ -295,6 +295,21 @@ pub fn typeck_all(tcx: &mut Tcx) {
             tcx.const_tys.insert(d, t);
         }
         tcx.typeck.insert(d, Rc::new(r));
+        // 可変でない static は複数のスレッドから同時に参照されうるので Share が必要（§7.12）
+        if let DefAst::Const(c) = &tcx.def(d).ast {
+            if c.static_mut == Some(false) {
+                let t = tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error);
+                if tcx.lang("Share").is_some() && !t.is_error() && !tcx.implements(&t, "Share") {
+                    let span = c.ty.as_ref().map(|t| t.span).unwrap_or(c.name.span);
+                    tcx.emit(
+                        Diagnostic::error("E2068", "typeck-static-not-share")
+                            .arg("ty", tcx.ty_str(&t))
+                            .span(span)
+                            .note("typeck-static-not-share.help"),
+                    );
+                }
+            }
+        }
     }
     let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| !matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     ds.sort();
@@ -496,7 +511,7 @@ impl<'a> FnCtxt<'a> {
                     let want = erase_regions(&subst(&t, substs));
                     self.pending_eq.push((tr.def, s, a, want, span));
                 }
-                Predicate::Outlives(..) => {}
+                Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
             }
         }
     }
@@ -619,6 +634,36 @@ impl<'a> FnCtxt<'a> {
                 };
                 if let Some((l, msg)) = cause {
                     d = d.arg("name", &self.body.locals[l as usize].name).note(msg);
+                }
+            }
+        }
+        // Send・Share を満たさないクロージャ：どの捕捉が原因かを示す
+        if let TyKind::Closure(_, idx, _) = st.kind() {
+            if self.tcx.is_lang(tr.def, "Send") || self.tcx.is_lang(tr.def, "Share") {
+                let ups = self.resolve(&st).closure_upvars().unwrap_or_default();
+                let caps: Vec<LocalId> = self
+                    .res
+                    .closures
+                    .get(idx)
+                    .map(|ci| ci.captures.iter().map(|c| c.local).collect())
+                    .unwrap_or_default();
+                for (u, l) in ups.iter().zip(caps) {
+                    let mut probe = self.inf.clone();
+                    let trf = TraitRef {
+                        def: tr.def,
+                        substs: vec![GenericArg::Ty(u.clone())].into(),
+                    };
+                    if matches!(
+                        self.tcx.select(&mut probe, &self.env, &trf),
+                        SelectResult::NoImpl
+                    ) {
+                        let ut = self.resolve(u);
+                        d = d
+                            .arg("name", &self.body.locals[l as usize].name)
+                            .arg("capty", self.tcx.ty_str(&ut))
+                            .note("typeck-closure-capture-not-auto");
+                        break;
+                    }
                 }
             }
         }

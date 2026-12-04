@@ -287,3 +287,7 @@ impl[T, comptime N: usize] [N]T {
     pub fn as_mut_slice(&mut self) -> &mut []T { self }
     pub fn len(&self) -> usize { N }
 }
+
+// SAFETY: IterMut['a, T] は &'a mut []T と同じ
+unsafe impl['a, T: Send] std.marker.Send for IterMut['a, T] {}
+unsafe impl['a, T: Share] std.marker.Share for IterMut['a, T] {}

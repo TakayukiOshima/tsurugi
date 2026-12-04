@@ -1,0 +1,128 @@
+//! スレッド（§7.12）
+//!
+//! `spawn(f)` は f を新しいスレッドで実行し、`JoinHandle` を返す。`join()` はスレッドの終了を待って f の戻り値を返す。
+//! f と戻り値はスレッドをまたいで移るので `Send` を満たし、借用を含まない（`'static`）必要がある。
+//! スレッドを共有したいデータは `std.sync.Arc` で包み、変更するなら `std.sync.Mutex` などで保護する。
+//! スレッドの中でパニックすると、プロセス全体がパニックの終了コードで終わる。
+
+use std.atomic.{AtomicU64, Ordering}
+
+/// スレッドの戻り値を受け渡す領域。スレッドと JoinHandle の両方が参照し、参照数が0になったら解放する
+struct Slot[T] {
+    refs: AtomicU64
+    value: Option[T]
+}
+
+/// 新しいスレッドに渡すもの
+struct Start[F, T] {
+    f: F
+    slot: *mut Slot[T]
+}
+
+/// 領域への参照を1つ手放し、最後の参照なら解放する
+unsafe fn release_slot[T](s: *mut Slot[T]) {
+    // SAFETY: s は参照数が1以上の間は有効。最後の参照を手放したスレッドだけが解放する
+    unsafe {
+        if (*s).refs.fetch_sub(1, Ordering.AcqRel) == 1 {
+            std.mem.drop(Box.from_raw(s))
+        }
+    }
+}
+
+/// 新しいスレッドの入口。arg は Box[Start[F, T]] を into_raw したもの
+fn thread_main[F: FnOnce() -> T, T](arg: *mut u8) {
+    // SAFETY: arg は spawn が作った Start[F, T] で、このスレッドだけが受け取る
+    let start = unsafe { Box.from_raw(arg as *mut Start[F, T]) }.into_inner()
+    let slot = start.slot
+    let f = start.f
+    let v = f()
+    unsafe {
+        // SAFETY: slot は参照数を持っているので有効。value を書くのはこのスレッドだけで、
+        // join はこのスレッドの終了後に読む
+        (*slot).value = Some(v)
+        release_slot(slot)
+    }
+}
+
+/// 実行中のスレッド。`join()` で終了を待ち、戻り値を受け取る。join せずに drop すると、スレッドは切り離されて動き続ける
+pub struct JoinHandle[T] {
+    handle: u64
+    slot: *mut Slot[T]
+}
+
+// SAFETY: JoinHandle は戻り値 T を受け取る権利だけを持つ。T が Send なら別のスレッドで join してよい
+unsafe impl[T: Send] Send for JoinHandle[T] {}
+unsafe impl[T: Send] Share for JoinHandle[T] {}
+
+/// f を新しいスレッドで実行する。スレッドを作れなければパニックする
+@track_caller
+pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T] {
+    let slot = Box.into_raw(Box.new(Slot { refs: AtomicU64.new(2), value: None }))
+    let start = Box.into_raw(Box.new(Start { f: f, slot: slot })) as *mut u8
+    let entry: fn(*mut u8) = thread_main[F, T]
+    // SAFETY: entry は *mut u8 を1つ受け取る関数で、start の所有権は新しいスレッドに移る
+    let h = unsafe { std.sys.tsr_thread_spawn(std.intrinsics.transmute[fn(*mut u8), *const u8](entry), start) }
+    if h == 0 {
+        unsafe {
+            // SAFETY: スレッドは作られなかったので、start と slot はまだこのスレッドだけのもの
+            std.mem.drop(Box.from_raw(start as *mut Start[F, T]))
+            std.mem.drop(Box.from_raw(slot))
+        }
+        panic("failed to spawn a thread")
+    }
+    JoinHandle { handle: h, slot: slot }
+}
+
+impl[T] JoinHandle[T] {
+    /// スレッドの終了を待ち、戻り値を返す
+    pub fn join(self) -> T {
+        let h = self.handle
+        let slot = self.slot
+        std.mem.forget(self)
+        // SAFETY: h は spawn が作ったスレッドで、join は一度だけ（self を消費する）
+        if unsafe { std.sys.tsr_thread_join(h) } != 0 {
+            panic("failed to join a thread")
+        }
+        unsafe {
+            // SAFETY: スレッドは終了したので value は書き込み済みで、他から触れられない
+            let v = std.mem.replace(&mut (*slot).value, None)
+            release_slot(slot)
+            match v {
+                Some(v) => v
+                None => panic("the thread finished without a result")
+            }
+        }
+    }
+}
+
+impl[T] Drop for JoinHandle[T] {
+    fn drop(&mut self) {
+        // join しなかった：スレッドを切り離し、戻り値の領域への参照だけを手放す
+        // SAFETY: slot は参照数を持っているので有効
+        unsafe { release_slot(self.slot) }
+    }
+}
+
+/// 現在のスレッドを ms ミリ秒止める
+pub fn sleep_ms(ms: u64) {
+    // SAFETY: 引数に制約はない
+    unsafe { std.sys.tsr_sleep_ns(ms * 1000000) }
+}
+
+/// 現在のスレッドを ns ナノ秒止める
+pub fn sleep_ns(ns: u64) {
+    // SAFETY: 引数に制約はない
+    unsafe { std.sys.tsr_sleep_ns(ns) }
+}
+
+/// 他のスレッドに実行を譲る
+pub fn yield_now() {
+    // SAFETY: 引数に制約はない
+    unsafe { std.sys.tsr_thread_yield() }
+}
+
+/// 同時に実行できるスレッドの数の目安（CPU の数）
+pub fn available_parallelism() -> usize {
+    // SAFETY: 引数に制約はない
+    unsafe { std.sys.tsr_cpu_count() as usize }
+}

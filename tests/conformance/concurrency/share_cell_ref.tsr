@@ -1,0 +1,7 @@
+// expect: error E2020
+// §7.12 &T が Send であるには T: Share が要る。&Cell は他のスレッドへ送れない
+fn need_send[T: Send](_t: T) {}
+fn main() {
+    let c = std.cell.Cell.new(1)
+    need_send(&c)
+}

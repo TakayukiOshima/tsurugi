@@ -17,6 +17,12 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#include <pthread.h>
+#include <sched.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 extern char **environ;
 #if defined(__GLIBC__)
 #include <execinfo.h>
@@ -27,7 +33,8 @@ extern void tsr_rt_panic(const uint8_t *msg, int64_t len, const uint8_t *loc, in
 
 static int g_argc;
 static char **g_argv;
-static int g_panicking;
+/* パニック中かはスレッドごと（別スレッドのパニックを二重パニックと取り違えない） */
+static _Thread_local int g_panicking;
 static const void *g_hook;
 
 int main(int argc, char **argv) {
@@ -532,6 +539,70 @@ __attribute__((noreturn)) void tsr_alloc_failed(size_t size) {
     int n = snprintf(buf, sizeof buf, "memory allocation of %zu bytes failed\n", size);
     tsr_write(2, (const uint8_t *)buf, (size_t)n);
     abort();
+}
+
+/* ---- スレッド（std.thread・std.sync、§7.12） ---- */
+
+struct tsr_thread_start {
+    void (*f)(uint8_t *);
+    uint8_t *arg;
+};
+
+static void *tsr_thread_entry(void *p) {
+    struct tsr_thread_start s = *(struct tsr_thread_start *)p;
+    free(p);
+    s.f(s.arg);
+    return NULL;
+}
+
+/* f(arg) を新しいスレッドで実行する。失敗したら 0 を返す */
+uint64_t tsr_thread_spawn(const uint8_t *f, uint8_t *arg) {
+    struct tsr_thread_start *s = malloc(sizeof *s);
+    if (!s) tsr_alloc_failed(sizeof *s);
+    s->f = (void (*)(uint8_t *))f;
+    s->arg = arg;
+    pthread_t t;
+    if (pthread_create(&t, NULL, tsr_thread_entry, s) != 0) {
+        free(s);
+        return 0;
+    }
+    return (uint64_t)t;
+}
+
+int32_t tsr_thread_join(uint64_t h) {
+    return pthread_join((pthread_t)h, NULL) == 0 ? 0 : -1;
+}
+
+/* *addr == expected の間、起こされるまで眠る（起こされずに戻ることもある） */
+void tsr_futex_wait(uint32_t *addr, uint32_t expected) {
+#if defined(__linux__)
+    syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#else
+    if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected) sched_yield();
+#endif
+}
+
+/* addr で眠っているスレッドを最大 n 個起こす */
+void tsr_futex_wake(uint32_t *addr, uint32_t n) {
+#if defined(__linux__)
+    syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n > 0x7fffffffu ? 0x7fffffff : (int)n, NULL, NULL, 0);
+#else
+    (void)addr;
+    (void)n;
+#endif
+}
+
+void tsr_sleep_ns(uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+void tsr_thread_yield(void) { sched_yield(); }
+
+uint64_t tsr_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint64_t)n : 1;
 }
 
 /* 範囲検査の失敗：メッセージを作って Tsurugi のパニック処理（フックを含む）へ渡す */

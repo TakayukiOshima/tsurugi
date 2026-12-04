@@ -1,0 +1,7 @@
+// expect: error E2067
+// §11.1 unsafe でないトレイトを `unsafe impl` で実装できない
+struct P {}
+unsafe impl Clone for P {
+    fn clone(&self) -> P { P {} }
+}
+fn main() {}

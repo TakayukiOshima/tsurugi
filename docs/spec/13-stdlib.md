@@ -10,7 +10,7 @@
 |---|---|---|
 | core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `str` `prim` `atomic` |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
-| std | OS あり | `panic` `process` `env` `fs` `time` `sys`、および出力の組込み関数 |
+| std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `sys`、および出力の組込み関数 |
 
 1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
 2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
@@ -135,6 +135,9 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `std.cell.Cell[T]` | 値を丸ごと出し入れする内部可変の入れ物（§7.11.2） |
 | `std.cell.RefCell[T]` | 借用規則を実行時に検査する内部可変の入れ物（§7.11.3）。`borrow()`・`borrow_mut()` |
 | `std.cell.UnsafeCell[T]` | 内部可変性の土台（§7.11.1）。中身への `*mut T` を返す |
+| `std.sync.Arc[T]`・`std.sync.Weak[T]` | スレッド間で共有できる参照カウント（参照数をアトミックに数える、§7.12.5） |
+| `std.sync.Mutex[T]`・`Condvar` | 排他ロックと条件変数（§7.12.6）。`lock()` が `MutexGuard` を返す |
+| `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
 
 > **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
 

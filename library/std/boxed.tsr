@@ -80,3 +80,7 @@ impl[T: std.fmt.Display] std.fmt.Display for Box[T] {
 impl[T: std.cmp.Eq] std.cmp.Eq for Box[T] {
     fn eq(&self, other: &Box[T]) -> bool { self.get() == other.get() }
 }
+
+// SAFETY: Box は中身を一意に所有するので、中身と同じ条件でスレッドをまたげる
+unsafe impl[T: Send] std.marker.Send for Box[T] {}
+unsafe impl[T: Share] std.marker.Share for Box[T] {}

@@ -52,3 +52,5 @@ borrowck-temporary-dropped = 借用されている一時値が解放されます
 borrowck-temporary-dropped.label = ここで作った一時値は、使われている間に解放されます
 borrowck-temporary-dropped.note = 先に `let` で変数に束縛して、十分に長く生かしてください
 borrowck-temporary-dropped.dropped = 一時値はここで解放されます
+borrowck-param-not-static = 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります
+    .note = `{ $name }` は短い生存期間の参照を含みうるため、`{ $name }: 'static` の制約を付けてください

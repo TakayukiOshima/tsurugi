@@ -526,6 +526,19 @@ impl Tcx {
 
     /// 境界 `self_ty: Trait[Args, Name = Ty, …]` を述語にする。関連型の束縛は Projection 述語になる
     pub fn lower_bound(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty) -> Vec<Predicate> {
+        // ライフタイムの境界 `T: 'a`（構文解析で `'a` という名前の1区間のパスにしてある）
+        if let Some(name) = p
+            .segments
+            .first()
+            .and_then(|s| s.ident.name.strip_prefix('\''))
+        {
+            let id = ast::Ident {
+                name: name.to_string(),
+                span: p.span,
+            };
+            let r = self.lower_region(scope, &Some(id), p.span, &mut Elided::Erased);
+            return vec![Predicate::TypeOutlives(self_ty, r)];
+        }
         let mut path = p.clone();
         let mut bindings: Vec<(ast::Ident, ast::Type)> = vec![];
         if let Some(args) = &mut path.segments.last_mut().unwrap().args {
@@ -1127,6 +1140,37 @@ impl Tcx {
     }
 
     fn check_impls(&self) {
+        // unsafe impl は unsafe trait（Send・Share など）の実装にだけ書き、unsafe trait の実装には必須（§11.1）
+        let mut ids: Vec<&DefId> = self.impls.keys().collect();
+        ids.sort();
+        for d in ids {
+            let id = &self.impls[d];
+            let tr_unsafe = id.trait_ref.as_ref().map(|t| {
+                self.traits
+                    .get(&t.def)
+                    .map(|x| x.is_unsafe)
+                    .unwrap_or(false)
+            });
+            let bad = match tr_unsafe {
+                None => id.is_unsafe,
+                Some(u) => u != id.is_unsafe,
+            };
+            if bad {
+                let name = id
+                    .trait_ref
+                    .as_ref()
+                    .map(|t| self.def_name(t.def))
+                    .unwrap_or_default();
+                let d = if id.trait_ref.is_none() {
+                    Diagnostic::error("E2067", "typeck-unsafe-inherent-impl")
+                } else if id.is_unsafe {
+                    Diagnostic::error("E2067", "typeck-unsafe-impl-safe-trait")
+                } else {
+                    Diagnostic::error("E2067", "typeck-safe-impl-unsafe-trait")
+                };
+                self.emit(d.arg("trait", name).span(id.span));
+            }
+        }
         for (tr, imps) in &self.trait_impls {
             for (i, a) in imps.iter().enumerate() {
                 for b in &imps[i + 1..] {

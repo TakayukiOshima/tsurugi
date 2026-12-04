@@ -195,6 +195,8 @@ pub enum Predicate {
     Projection(TraitRef, DefId, Ty),
     /// 'a: 'b
     Outlives(Region, Region),
+    /// T: 'a（T の中の参照はすべて 'a より長く生きる。`F: 'static` など）
+    TypeOutlives(Ty, Region),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +267,8 @@ pub struct TraitData {
     pub assoc_tys: Vec<(String, DefId)>,
     pub supertraits: Vec<TraitRef>,
     pub is_marker_builtin: bool,
+    /// `unsafe trait`：実装には `unsafe impl` が必要
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +278,8 @@ pub struct ImplData {
     pub items: HashMap<String, DefId>,
     pub assoc_tys: HashMap<String, Ty>,
     pub span: Span,
+    /// `unsafe impl`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

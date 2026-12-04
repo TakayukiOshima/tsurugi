@@ -1,0 +1,25 @@
+use std.sync.{Arc, Mutex, channel}
+use std.atomic.{AtomicU64, Ordering}
+fn main() {
+    let m = Arc.new(Mutex.new(Vec.new()))
+    let a = Arc.new(AtomicU64.new(0))
+    let (tx, rx) = channel()
+    let mut hs = Vec.new()
+    for t in 0..4 {
+        let m = m.clone()
+        let a = a.clone()
+        let tx = tx.clone()
+        hs.push(std.thread.spawn(move || {
+            for i in 0..300 {
+                m.lock().push(i)
+                a.fetch_add(1, Ordering.Relaxed)
+                if i % 100 == 0 { tx.send(t).unwrap() }
+            }
+        }))
+    }
+    std.mem.drop(tx)
+    let mut n = 0
+    for _ in rx { n += 1 }
+    for h in hs { h.join() }
+    println("{} {} {}", m.lock().len(), a.load(Ordering.SeqCst), n)
+}

@@ -1,0 +1,5 @@
+// expect: error E2020
+// §7.12 生ポインタを含む型は、明示的な実装がなければ Send でない
+struct Handle { p: *mut u8 }
+fn need_send[T: Send](_t: T) {}
+fn main() { need_send(Handle { p: std.ptr.null_mut[u8]() }) }
