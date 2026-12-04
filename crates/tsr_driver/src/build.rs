@@ -39,7 +39,7 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if !opts.release {
         cmd.arg("-g");
     }
-    cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm");
+    cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if opts.static_link {
         cmd.arg("-static");
     }
@@ -62,7 +62,7 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
     let clang = find_clang();
     let mut cmd = Command::new(&clang);
-    cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm");
+    cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if static_link {
         cmd.arg("-static");
     }

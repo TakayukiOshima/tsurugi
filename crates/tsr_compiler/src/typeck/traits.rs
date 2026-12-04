@@ -35,7 +35,7 @@ impl Tcx {
             match p {
                 Predicate::Trait(tr) => self.elaborate(&tr, &mut preds, 0),
                 Predicate::Projection(tr, a, t) => projs.push((tr, a, t)),
-                Predicate::Outlives(..) => {}
+                Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
             }
         }
         let mut env = ParamEnv { preds, projs };
@@ -131,6 +131,146 @@ impl Tcx {
         })
     }
 
+    /// 型 t（構造体・列挙型）に自動トレイト tr の明示的な実装があるか
+    fn has_explicit_auto_impl(&self, tr: DefId, t: &Ty) -> bool {
+        let TyKind::Adt(d, _) = t.kind() else {
+            return false;
+        };
+        self.trait_impls
+            .get(&tr)
+            .map(|v| {
+                v.iter()
+                    .any(|i| matches!(self.impls[i].self_ty.kind(), TyKind::Adt(x, _) if x == d))
+            })
+            .unwrap_or(false)
+    }
+
+    /// 自動トレイト Send・Share の構造的な判定。None は推論変数が残っていて決められない。
+    /// - 基本型・関数は両方を満たし、生ポインタはどちらも満たさない
+    /// - `&T` は T: Share なら両方、`&mut T` は T: Send なら Send、T: Share なら Share
+    /// - 構造体・列挙型は、そのトレイトの明示的な実装（`unsafe impl`）があればそれに従い、なければすべてのフィールドが満たすとき。
+    ///   `UnsafeCell` は Share を満たさない
+    /// - クロージャは捕捉した値の型、`dyn Tr` は Tr の上位トレイトにそのトレイトがあるとき
+    pub fn builtin_auto(
+        &self,
+        inf: &InferTables,
+        env: &ParamEnv,
+        tr: DefId,
+        t: &Ty,
+        depth: u32,
+    ) -> Option<bool> {
+        thread_local! {
+            static IN_PROGRESS: std::cell::RefCell<Vec<(DefId, Ty)>> = std::cell::RefCell::new(vec![]);
+        }
+        let t = inf.shallow(t);
+        if depth > 48 {
+            return Some(false);
+        }
+        let share = self.is_lang(tr, "Share");
+        let other = if share {
+            self.lang("Send")
+        } else {
+            self.lang("Share")
+        };
+        let all = |v: &[Ty], tr: DefId| -> Option<bool> {
+            let mut amb = false;
+            for x in v {
+                match self.builtin_auto(inf, env, tr, x, depth + 1) {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => amb = true,
+                }
+            }
+            if amb {
+                None
+            } else {
+                Some(true)
+            }
+        };
+        Some(match t.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Str => true,
+            TyKind::FnPtr(_) | TyKind::FnDef(..) => true,
+            TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error => true,
+            TyKind::Infer(_) => return None,
+            TyKind::Ptr(..) => false,
+            TyKind::Ref(_, m, x) => {
+                // &T：Send・Share とも T: Share。&mut T：Send は T: Send、Share は T: Share
+                let need = if *m == Mutbl::Not {
+                    if share {
+                        tr
+                    } else {
+                        other?
+                    }
+                } else {
+                    tr
+                };
+                return self.builtin_auto(inf, env, need, x, depth + 1);
+            }
+            TyKind::Slice(x) | TyKind::Array(x, _) => return all(std::slice::from_ref(x), tr),
+            TyKind::Tuple(v) => return all(v, tr),
+            TyKind::Closure(_, _, cs) => {
+                if let Some(GenericArg::Ty(u)) = cs.last() {
+                    let u = inf.shallow(u);
+                    return match u.kind() {
+                        TyKind::Tuple(v) => all(v, tr),
+                        TyKind::Infer(_) => None,
+                        _ => Some(true),
+                    };
+                }
+                true
+            }
+            TyKind::Dyn(d, ds) => {
+                let mut sup = vec![];
+                self.elaborate(&self.dyn_trait_ref(&t, *d, ds), &mut sup, 0);
+                sup.iter().any(|x| x.def == tr)
+            }
+            TyKind::Param(..) | TyKind::Projection(..) => {
+                env.preds.iter().any(|p| p.def == tr && p.self_ty() == t)
+            }
+            TyKind::Adt(d, s) => {
+                // 明示的な実装があればそれに従う
+                if self.has_explicit_auto_impl(tr, &t) {
+                    let mut inf2 = inf.clone();
+                    let trf = TraitRef {
+                        def: tr,
+                        substs: vec![GenericArg::Ty(t.clone())].into(),
+                    };
+                    return match self.select_impl_only(&mut inf2, env, &trf, depth + 1) {
+                        SelectResult::Ok(_) => Some(true),
+                        SelectResult::NoImpl => Some(false),
+                        SelectResult::Ambiguous => None,
+                    };
+                }
+                if share && self.is_lang(*d, "UnsafeCell") {
+                    return Some(false);
+                }
+                // 再帰する型（連結リストなど）：判定中の型に戻ったら満たすとみなす（余帰納的）
+                let key = (tr, t.clone());
+                if IN_PROGRESS.with(|p| p.borrow().contains(&key)) {
+                    return Some(true);
+                }
+                IN_PROGRESS.with(|p| p.borrow_mut().push(key));
+                let adt = self.adt(*d);
+                let mut fields = vec![];
+                for v in &adt.variants {
+                    for f in &v.fields {
+                        fields.push(erase_regions(&subst(&f.ty, s)));
+                    }
+                }
+                let r = all(&fields, tr);
+                IN_PROGRESS.with(|p| {
+                    p.borrow_mut().pop();
+                });
+                return r;
+            }
+        })
+    }
+
     pub fn is_copy(&self, env: &ParamEnv, t: &Ty) -> bool {
         let inf = InferTables::default();
         self.builtin_copy(&inf, env, t, 0).unwrap_or(false)
@@ -158,6 +298,17 @@ impl Tcx {
         // Copy は構造的に判定する
         if self.is_lang(tr.def, "Copy") && !matches!(self_ty.kind(), TyKind::Adt(..)) {
             return match self.builtin_copy(inf, env, &self_ty, depth) {
+                Some(true) => SelectResult::Ok(Selection::Builtin),
+                Some(false) => SelectResult::NoImpl,
+                None => SelectResult::Ambiguous,
+            };
+        }
+        // Send・Share：明示的な（unsafe）実装がなければ構造的に判定する（§7.12）
+        if (self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share"))
+            && !matches!(self_ty.kind(), TyKind::Param(..) | TyKind::Projection(..))
+            && !self.has_explicit_auto_impl(tr.def, &self_ty)
+        {
+            return match self.builtin_auto(inf, env, tr.def, &self_ty, depth) {
                 Some(true) => SelectResult::Ok(Selection::Builtin),
                 Some(false) => SelectResult::NoImpl,
                 None => SelectResult::Ambiguous,
@@ -278,7 +429,7 @@ impl Tcx {
                             }
                         }
                     }
-                    Predicate::Outlives(..) => {}
+                    Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
                 }
             }
             if ok {

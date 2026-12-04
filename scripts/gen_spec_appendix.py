@@ -127,7 +127,7 @@ def gen_std_api():
     ]
     order = ["prelude", "option", "result", "cmp", "clone", "marker", "default", "convert", "ops", "iter", "mem", "ptr",
              "intrinsics", "meta", "fmt", "hash", "slice", "str", "string", "vec", "boxed", "rc", "cell", "collections",
-             "error", "panic", "process", "env", "fs", "time", "sys", "prim"]
+             "error", "panic", "process", "env", "fs", "time", "thread", "sync", "sys", "prim"]
     files = [f[:-4] for f in sorted(os.listdir(std)) if f.endswith(".tsr") and f != "lib.tsr"]
     files = [f for f in order if f in files] + [f for f in files if f not in order]
     for mod in files:

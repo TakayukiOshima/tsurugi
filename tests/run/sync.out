@@ -1,0 +1,8 @@
+count = 8000
+strong = 1
+[0, 1, 2, 10, 11, 12, 20, 21, 22]
+ready = true
+Some(6)
+true
+sum = 10 5
+[exit 0]

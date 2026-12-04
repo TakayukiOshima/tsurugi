@@ -1,3 +1,15 @@
 //! マーカートレイト
 @lang("Copy")
 pub trait Copy: std.clone.Clone {}
+
+/// 値の所有権を別のスレッドへ移してよい型（§7.12）。
+/// 明示的な実装がなければ構造的に判定される：すべてのフィールドが Send なら Send。
+/// 生ポインタは Send でない。`&T` は T: Share のとき Send
+@lang("Send")
+pub unsafe trait Send {}
+
+/// 共有参照 `&T` を複数のスレッドから同時に使ってよい型（§7.12）。
+/// 明示的な実装がなければ構造的に判定される：すべてのフィールドが Share なら Share。
+/// 生ポインタと `UnsafeCell` は Share でない
+@lang("Share")
+pub unsafe trait Share {}

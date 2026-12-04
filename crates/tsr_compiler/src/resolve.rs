@@ -184,6 +184,7 @@ impl Tcx {
                     let d = self.mk_def(DefKind::Trait, &t.name, None, m, item, DefAst::Trait(t.clone()), pkg);
                     self.define(m, Ns::Type, &t.name.name, Res::Def(d), item.is_pub, t.name.span);
                     let mut data = TraitData::default();
+                    data.is_unsafe = t.is_unsafe;
                     for ti in &t.items {
                         match &ti.kind {
                             ItemKind::Fn(f) => {
@@ -238,6 +239,7 @@ impl Tcx {
                             items,
                             assoc_tys: HashMap::new(),
                             span: item.span,
+                            is_unsafe: i.is_unsafe,
                         },
                     );
                 }

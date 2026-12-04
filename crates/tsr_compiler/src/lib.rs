@@ -48,7 +48,7 @@ pub enum BuildKind {
 }
 
 /// alloc・std 層のモジュール（std = "core" では使えない。LR-07）
-const HEAP_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "fs", "process", "env", "sys", "time", "io", "panic"];
+const HEAP_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "fs", "process", "env", "sys", "time", "io", "panic", "thread", "sync"];
 
 fn heap_module_of(tcx: &Tcx, d: ty::DefId) -> Option<String> {
     let def = tcx.def(d);

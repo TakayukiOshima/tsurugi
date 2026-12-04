@@ -1,0 +1,7 @@
+// expect: ok
+// §7.12 &'static str は 'static なので spawn のクロージャが捕捉できる
+fn main() {
+    let s: &'static str = "hello"
+    let h = std.thread.spawn(move || s.len())
+    println("{}", h.join())
+}

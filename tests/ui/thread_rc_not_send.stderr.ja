@@ -1,0 +1,9 @@
+error[E2020]: `{closure}` はトレイト `Send` を実装していません
+ --> thread_rc_not_send.tsr:5:13
+  |
+5 |     let h = std.thread.spawn(move || *r + 1)
+  |             ^^^^^^^^^^^^^^^^ 
+  |
+  = 注記: クロージャが捕捉した `r` の型 `Rc[{integer}]` が `Send` を実装していません
+
+1 件のエラーのためコンパイルを中止しました

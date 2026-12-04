@@ -184,6 +184,8 @@ pub struct TraitDef {
     pub generics: Generics,
     pub supertraits: Vec<Path>,
     pub items: Vec<Item>,
+    /// `unsafe trait`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +194,8 @@ pub struct ImplDef {
     pub trait_: Option<Path>,
     pub self_ty: Type,
     pub items: Vec<Item>,
+    /// `unsafe impl`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]

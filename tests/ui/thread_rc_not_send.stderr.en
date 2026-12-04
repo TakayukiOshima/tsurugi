@@ -1,0 +1,9 @@
+error[E2020]: the trait `Send` is not implemented for `{closure}`
+ --> thread_rc_not_send.tsr:5:13
+  |
+5 |     let h = std.thread.spawn(move || *r + 1)
+  |             ^^^^^^^^^^^^^^^^ 
+  |
+  = note: the closure captures `r` of type `Rc[{integer}]`, which does not implement `Send`
+
+aborting due to 1 previous error(s)

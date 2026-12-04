@@ -1,0 +1,14 @@
+fn main() {
+    let s = String.from("hello")
+    let h = std.thread.spawn(move || s.len() * 2)
+    let h2 = std.thread.spawn(|| String.from("from thread"))
+    println("{}", h.join())
+    println("{}", h2.join())
+    let mut hs = Vec.new()
+    for i in 0..4 {
+        hs.push(std.thread.spawn(move || i * i))
+    }
+    let mut total = 0
+    for h in hs { total += h.join() }
+    println("{}", total)
+}

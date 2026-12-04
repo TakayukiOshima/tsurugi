@@ -174,6 +174,34 @@ impl AtomicU32 {
             }
         }
     }
+    pub fn fetch_sub(&self, v: u32, o: Ordering) -> u32 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_fetch_sub[u32, 0](p, v)
+                Ordering.Release => intrinsics.atomic_fetch_sub[u32, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_fetch_sub[u32, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_fetch_sub[u32, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_fetch_sub[u32, 4](p, v)
+            }
+        }
+    }
+    pub fn swap(&self, v: u32, o: Ordering) -> u32 {
+        let p = self.ptr()
+        // SAFETY: 同上
+        unsafe {
+            match o {
+                Ordering.Relaxed => intrinsics.atomic_swap[u32, 0](p, v)
+                Ordering.Release => intrinsics.atomic_swap[u32, 1](p, v)
+                Ordering.Acquire => intrinsics.atomic_swap[u32, 2](p, v)
+                Ordering.AcqRel => intrinsics.atomic_swap[u32, 3](p, v)
+                Ordering.SeqCst => intrinsics.atomic_swap[u32, 4](p, v)
+            }
+        }
+    }
+    /// 中身への生ポインタ（futex による待機に使う）
+    pub fn as_ptr(&self) -> *mut u32 { self.ptr() }
     pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32] {
         let p = self.ptr()
         // SAFETY: 同上

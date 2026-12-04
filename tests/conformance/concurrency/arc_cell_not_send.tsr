@@ -1,0 +1,9 @@
+// expect: error E2020
+// §7.12 Arc[T] が Send であるには T: Share が要る。Cell は UnsafeCell を含むので Share でない
+use std.sync.Arc
+use std.cell.Cell
+fn main() {
+    let c = Arc.new(Cell.new(1))
+    let c2 = c.clone()
+    std.thread.spawn(move || c2.set(2)).join()
+}

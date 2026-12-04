@@ -144,6 +144,9 @@ pub struct Interp<'a> {
     children: HashMap<i64, std::process::Child>,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
+    /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
+    /// インタプリタはスレッドを協調的に動かす：join・待機（futex）・sleep・yield のときに、まだ動いていないスレッドを最後まで実行する
+    threads: Vec<Option<(Ptr, Ptr)>>,
     /// vtable（項目の列）。トレイトオブジェクトの vtable へのポインタは VTABLE_BASE + 番号で表す
     vtables: Vec<Vec<Bytes>>,
     vtable_ids: HashMap<(Ty, Ty), usize>,
@@ -197,6 +200,7 @@ impl<'a> Interp<'a> {
             children: HashMap::new(),
             panicking: false,
             fn_ptrs: vec![],
+            threads: vec![],
             vtables: vec![],
             vtable_ids: HashMap::new(),
             call_stack: vec![],
@@ -342,6 +346,24 @@ impl<'a> Interp<'a> {
             }
         };
         Ptr { alloc: None, off: FN_PTR_BASE + idx as u64 * 16 }
+    }
+
+    /// まだ動いていないスレッド i を最後まで実行する（協調的なスレッド）
+    fn run_thread(&mut self, i: usize, span: Span) -> R<()> {
+        let Some((f, arg)) = self.threads[i].take() else {
+            return Ok(());
+        };
+        if f.alloc.is_some()
+            || f.off < FN_PTR_BASE
+            || ((f.off - FN_PTR_BASE) / 16) as usize >= self.fn_ptrs.len()
+        {
+            return self.err("thread started with an invalid function pointer", span);
+        }
+        let inst = self.fn_ptrs[((f.off - FN_PTR_BASE) / 16) as usize].clone();
+        let mut a = Bytes::zeroed(8);
+        a.set_ptr(0, arg);
+        self.call_instance(&inst, vec![a], span)?;
+        Ok(())
     }
 
     // ---------------- entry points ----------------
@@ -1406,6 +1428,44 @@ impl<'a> Interp<'a> {
             b
         };
         Ok(match name.as_str() {
+            "tsr_thread_spawn" => {
+                self.threads.push(Some((args[0].ptr(0), args[1].ptr(0))));
+                Bytes::from_u128(self.threads.len() as u128, 8)
+            }
+            "tsr_thread_join" => {
+                let h = args[0].to_u128() as usize;
+                if h == 0 || h > self.threads.len() {
+                    return self.err("join of an invalid thread handle", span);
+                }
+                self.run_thread(h - 1, span)?;
+                Bytes::from_u128(0, 4)
+            }
+            "tsr_futex_wait" => {
+                let p = args[0].ptr(0);
+                let expected = args[1].to_u128() as u32;
+                let cur = self.read_scalar(p, 4, span)?.to_u128() as u32;
+                if cur == expected {
+                    // 待っている値を変えられるのは他のスレッドだけ：まだ動いていないスレッドを1つ実行する
+                    match self.threads.iter().position(|t| t.is_some()) {
+                        Some(i) => self.run_thread(i, span)?,
+                        None => return self.err("deadlock: the thread waits for a change that no other thread can make (the interpreter runs threads cooperatively, one at a time)", span),
+                    }
+                }
+                Bytes::default()
+            }
+            "tsr_futex_wake" => Bytes::default(),
+            "tsr_sleep_ns" | "tsr_thread_yield" => {
+                if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
+                    self.run_thread(i, span)?;
+                }
+                Bytes::default()
+            }
+            "tsr_cpu_count" => Bytes::from_u128(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1) as u128,
+                8,
+            ),
             "malloc" => {
                 let n = args[0].to_u128() as u64;
                 let a = self.alloc(n, 16, AllocKind::Heap, span)?;

@@ -351,6 +351,19 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ItemKind::Fn(Rc::new(self.fn_decl(true, false, None)?))
             }
+            // unsafe trait・unsafe impl（§11.1：実装する側が安全性の条件を保証するトレイト）
+            K::KwUnsafe if self.peek_n(1) == K::KwTrait => {
+                self.bump();
+                let mut t = self.trait_def()?;
+                t.is_unsafe = true;
+                ItemKind::Trait(Rc::new(t))
+            }
+            K::KwUnsafe if self.peek_n(1) == K::KwImpl => {
+                self.bump();
+                let mut i = self.impl_def()?;
+                i.is_unsafe = true;
+                ItemKind::Impl(Rc::new(i))
+            }
             K::KwAsync => {
                 self.bump();
                 ItemKind::Fn(Rc::new(self.fn_decl(false, true, None)?))
@@ -508,12 +521,28 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// 境界の列。ライフタイムの境界（`T: 'static`）は、`'` で始まる名前の1区間のパスで表す
     fn bounds(&mut self) -> PResult<Vec<Path>> {
-        let mut v = vec![self.path_ty()?];
+        let mut v = vec![self.bound()?];
         while self.eat(K::Plus) {
-            v.push(self.path_ty()?);
+            v.push(self.bound()?);
         }
         Ok(v)
+    }
+
+    fn bound(&mut self) -> PResult<Path> {
+        if self.at(K::Lifetime) {
+            let t = self.bump();
+            let ident = Ident {
+                name: self.text_of(t).to_string(),
+                span: t.span,
+            };
+            return Ok(Path {
+                segments: vec![PathSegment { ident, args: None }],
+                span: t.span,
+            });
+        }
+        self.path_ty()
     }
 
     fn fn_decl(&mut self, is_unsafe: bool, is_async: bool, abi: Option<String>) -> PResult<FnDecl> {
@@ -703,7 +732,7 @@ impl<'a> Parser<'a> {
         let supertraits = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
         self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
-        Ok(TraitDef { name, generics, supertraits, items })
+        Ok(TraitDef { name, generics, supertraits, items, is_unsafe: false })
     }
 
     fn impl_def(&mut self) -> PResult<ImplDef> {
@@ -724,7 +753,7 @@ impl<'a> Parser<'a> {
         };
         self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
-        Ok(ImplDef { generics, trait_, self_ty, items })
+        Ok(ImplDef { generics, trait_, self_ty, items, is_unsafe: false })
     }
 
     fn type_alias(&mut self) -> PResult<TypeAlias> {

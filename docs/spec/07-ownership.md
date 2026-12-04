@@ -297,4 +297,78 @@ fn main() {
 }
 ```
 
-> **[v0.1 実装]** スレッドがないため、`Cell`・`RefCell` を含む値を `static` に置くこともできる（スレッドを導入するときに `Share` の制限を加える）。スレッド間で共有する `Arc` は未実装である。
+`Cell`・`RefCell`・`Rc` はスレッドをまたいで使えない（`Share`・`Send` でない、§7.12）。スレッド間で共有するには `std.sync` の `Arc`・`Mutex` などを使う。
+
+## 7.12 スレッドと共有
+
+所有権と借用の規則は、スレッドをまたぐ場合にもそのまま働く。2つの**自動トレイト** `Send`・`Share` が、ある型の値をスレッド間で受け渡してよいか、共有してよいかを表し、データ競合をコンパイル時に排除する。
+
+**条項 7.12.1（Send・Share）**：`std.marker.Send` は「値の所有権を別のスレッドへ移してよい」、`std.marker.Share` は「共有参照 `&T` を複数のスレッドから同時に使ってよい」ことを表す。どちらもプレリュードにある `unsafe trait`（§11.1）である。明示的な実装がない型については、処理系が次の規則で構造的に判定する。
+
+| 型 | `Send` | `Share` |
+|---|---|---|
+| 基本型・`str`・関数・関数ポインタ | 満たす | 満たす |
+| 生ポインタ `*const T`・`*mut T` | 満たさない | 満たさない |
+| `&T` | `T: Share` のとき | `T: Share` のとき |
+| `&mut T` | `T: Send` のとき | `T: Share` のとき |
+| 配列・スライス・タプル | すべての要素が満たすとき | 同左 |
+| 構造体・列挙型 | そのトレイトの明示的な実装があればそれに従い、なければすべてのフィールドが満たすとき（再帰する型は、判定中の型に戻ったら満たすとみなす） | 同左。ただし `UnsafeCell[T]` は満たさない |
+| クロージャ | 捕捉したすべての値（参照で捕捉したものはその参照）が満たすとき | 同左 |
+| `dyn Tr` | `Tr` の上位トレイトに `Send` があるとき | `Tr` の上位トレイトに `Share` があるとき |
+| 型引数・関連型 | 境界（§8.1）にあるとき | 同左 |
+
+この規則により、`Rc[T]`（生ポインタを持つ）は `Send` でも `Share` でもなく、`Cell[T]`・`RefCell[T]`（`UnsafeCell` を持つ）は `Share` でない。`Vec[T]`・`Box[T]`・`String`・`HashMap[K, V]` は要素が満たせば満たす（標準ライブラリが `unsafe impl` で宣言する）。境界を満たさなければ E2020 とし、クロージャならどの捕捉が原因かを注記に示す。
+
+**条項 7.12.2（unsafe impl）**：`unsafe trait` を実装するには `unsafe impl` と書く。`unsafe trait` でないトレイトを `unsafe impl` で実装すること、`unsafe trait` を `impl` で実装すること、固有の impl を `unsafe` にすることは E2067 である。生ポインタで領域を所有する型は、それが健全であるときに限り、`// SAFETY:` コメントとともに `unsafe impl[T: Send] Send for MyBox[T] {}` のように宣言する。
+
+**条項 7.12.3（型のライフタイムの境界）**：境界にはライフタイムを書ける（`T: 'static`、`F: FnOnce() + Send + 'static`）。`T: 'a` は「`T` に含まれるすべての参照が `'a` より長く生存する」ことを要求する。呼出し元で、型引数に含まれる参照が足りなければ E3003、呼出し元の型引数 `U` に `U: 'static` の境界がなければ E3022 とする。
+
+**条項 7.12.4（スレッド）**：`std.thread.spawn(f)` は `f` を新しいスレッドで実行し、`JoinHandle[T]` を返す。`f: FnOnce() -> T + Send + 'static`、`T: Send + 'static` である。すなわちスレッドへは値を**ムーブ**して渡し、局所変数への参照は渡せない。
+
+1. `h.join()` はスレッドの終了を待ち、`f` の戻り値を返す。`join` せずに `JoinHandle` を drop すると、スレッドは切り離されて動き続ける。`main` が戻るとプロセスが終わり、残ったスレッドも終わる。
+2. スレッドの中でパニックすると、プロセス全体がパニックの終了コード（101）で終わる。
+3. このほか `sleep_ms(ms)`・`sleep_ns(ns)`・`yield_now()`・`available_parallelism()` を持つ。
+
+**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。
+
+**条項 7.12.6（Mutex・Condvar）**：`std.sync.Mutex[T]` は中身への排他的なアクセスを与えるロックで、`T: Send` なら `Send`・`Share` である。
+
+1. `m.lock()` はロックを取り（他のスレッドが持っていれば待ち）、`MutexGuard['a, T]` を返す。ガードは `Deref`・`DerefMut` を実装し、drop されるとロックが外れる。ガードは `Mutex` より長く生存できない（E3003）。`try_lock()` は待たずに `Option` を返す。
+2. 同じスレッドで2回ロックするとデッドロックする。ロック中のパニックはプロセスを終えるため、ロックの「毒」状態はない。
+3. `std.sync.Condvar` は、条件が成り立つまでロックを手放して待つ。`cv.wait(guard)` はロックを外して通知を待ち、取り直したガードを返す（通知がなくても戻りうる）。`cv.wait_while(guard, f)` は `f(&mut 中身)` が true の間待つ。`notify_one()`・`notify_all()` で起こす。
+
+**条項 7.12.7（チャネル）**：`std.sync.channel[T]()` は送り手 `Sender[T]` と受け手 `Receiver[T]` の組を返す。`Sender` は複製でき、複数のスレッドから送れる。
+
+1. `tx.send(v)` は値を送る（待たない）。受け手が drop されていれば `Err(SendError { value })` で値を返す。
+2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。
+3. 1つの送り手が送った値は送った順に受け取られる。`for v in rx`・`rx.iter()` は、すべての送り手が drop されるまで値を順に返す。
+
+**条項 7.12.8（static）**：可変でない `static`（§3.5）は複数のスレッドから同時に参照されうるので、その型は `Share` でなければならない（E2068）。`static mut` は `unsafe` でしか使えないので、この制限を受けない。
+
+```tsurugi
+use std.sync.{Arc, Mutex, channel}
+use std.thread
+fn main() {
+    let total = Arc.new(Mutex.new(0))
+    let (tx, rx) = channel()
+    let mut hs = Vec.new()
+    for id in 0..4 {
+        let total = total.clone()
+        let tx = tx.clone()
+        hs.push(thread.spawn(move || {
+            *total.lock() += id
+            tx.send(id * 10).unwrap()
+            id
+        }))
+    }
+    std.mem.drop(tx)
+    let mut sum = 0
+    for h in hs { sum += h.join() }
+    let mut got = rx.iter().to_vec()
+    got.sort()
+    assert(sum == 6 && *total.lock() == 6)
+    assert(got.len() == 4 && got[3] == 30)
+}
+```
+
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。スコープ付きスレッド（局所変数を借用するスレッド）、`dyn Tr + Send` のような複数のトレイトを持つ `dyn`（代わりに `Send` を上位トレイトに持つトレイトを使う）、`RwLock`・容量に上限のあるチャネルは未実装である。

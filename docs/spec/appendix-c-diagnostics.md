@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：138 コード、153 種類のメッセージ。
+収録数：141 コード、158 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -128,6 +128,10 @@
 | E2064 | 関連型 `{ $name }` を2回以上束縛しています | associated type `{ $name }` is bound more than once |  |
 | E2065 | `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています | `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }` |  |
 | E2066 | トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません | the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`) |  |
+| E2067 | トレイト `{ $trait }` の実装は unsafe です。`unsafe impl` と書き、それが健全である理由を `// SAFETY:` コメントに書いてください | the trait `{ $trait }` is unsafe to implement; write `unsafe impl` and state why it is sound in a `// SAFETY:` comment |  |
+| E2067 | トレイト `{ $trait }` は unsafe ではありません。この impl から `unsafe` を外してください | the trait `{ $trait }` is not unsafe; remove `unsafe` from this impl |  |
+| E2067 | 固有の impl は `unsafe` にできません | an inherent impl cannot be `unsafe` |  |
+| E2068 | `static` は複数のスレッドから同時に使われうるため、その型 `{ $ty }` は `Share` を実装する必要があります | the type `{ $ty }` of a `static` must implement `Share`, because a `static` can be used from several threads at once |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 
@@ -157,6 +161,7 @@
 | E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
 | E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
 | E3021 | クロージャは値で捕捉した変数への参照を返せません | a closure cannot return a reference to a variable it captured by value |  |
+| E3022 | 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります | the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here |  |
 
 ## コンパイル時評価（E4xxx）
 

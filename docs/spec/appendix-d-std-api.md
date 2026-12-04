@@ -18,7 +18,7 @@ pub use std.string.String
 pub use std.boxed.Box
 pub use std.rc.Rc
 pub use std.clone.Clone
-pub use std.marker.Copy
+pub use std.marker.{Copy, Send, Share}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
@@ -226,6 +226,16 @@ pub trait Clone
 ```tsurugi
 pub trait Copy: std.clone.Clone
 ```
+
+```tsurugi
+pub unsafe trait Send
+```
+値の所有権を別のスレッドへ移してよい型（§7.12）。 明示的な実装がなければ構造的に判定される：すべてのフィールドが Send なら Send。 生ポインタは Send でない。`&T` は T: Share のとき Send
+
+```tsurugi
+pub unsafe trait Share
+```
+共有参照 `&T` を複数のスレッドから同時に使ってよい型（§7.12）。 明示的な実装がなければ構造的に判定される：すべてのフィールドが Share なら Share。 生ポインタと `UnsafeCell` は Share でない
 
 ## `std.default`
 
@@ -1913,6 +1923,286 @@ pub fn unix_ms() -> u64
 ```
 現在の UNIX 時刻（ミリ秒）
 
+## `std.thread`
+
+スレッド（§7.12）  `spawn(f)` は f を新しいスレッドで実行し、`JoinHandle` を返す。`join()` はスレッドの終了を待って f の戻り値を返す。 f と戻り値はスレッドをまたいで移るので `Send` を満たし、借用を含まない（`'static`）必要がある。 スレッドを共有したいデータは `std.sync.Arc` で包み、変更するなら `std.sync.Mutex` などで保護する。 スレッドの中でパニックすると、プロセス全体がパニックの終了コードで終わる。
+
+```tsurugi
+pub struct JoinHandle[T]
+```
+実行中のスレッド。`join()` で終了を待ち、戻り値を受け取る。join せずに drop すると、スレッドは切り離されて動き続ける
+
+```tsurugi
+@track_caller
+pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T]
+```
+f を新しいスレッドで実行する。スレッドを作れなければパニックする
+
+**`impl[T] JoinHandle[T]`**
+
+- `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
+
+**`impl[T] Drop for JoinHandle[T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub fn sleep_ms(ms: u64)
+```
+現在のスレッドを ms ミリ秒止める
+
+```tsurugi
+pub fn sleep_ns(ns: u64)
+```
+現在のスレッドを ns ナノ秒止める
+
+```tsurugi
+pub fn yield_now()
+```
+他のスレッドに実行を譲る
+
+```tsurugi
+pub fn available_parallelism() -> usize
+```
+同時に実行できるスレッドの数の目安（CPU の数）
+
+## `std.sync`
+
+スレッド間の共有と同期（§7.12）  - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照 - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる - `Condvar`：条件が成り立つまで Mutex を手放して待つ - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）
+
+```tsurugi
+pub struct Arc[T]
+```
+スレッド間で共有できる参照カウント。中身は共有参照 `&T` でしか触れられないので、 変更するには `Mutex`・アトミック型などと組み合わせる
+
+```tsurugi
+pub struct Weak[T]
+```
+中身を生かさない Arc の参照。`upgrade()` で、中身がまだ生きていれば `Arc` を得られる
+
+**`impl[T] Arc[T]`**
+
+- `pub fn new(v: T) -> Arc[T]`
+- `fn inner(&self) -> &ArcInner[T]`
+- `pub fn strong_count(this: &Arc[T]) -> usize`
+- `pub fn weak_count(this: &Arc[T]) -> usize`
+- `pub fn downgrade(this: &Arc[T]) -> Weak[T]` — 弱参照を作る
+- `pub fn ptr_eq(a: &Arc[T], b: &Arc[T]) -> bool` — 2つの Arc が同じ領域を指すか
+- `pub fn get_mut(this: &mut Arc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
+- `pub fn try_unwrap(this: Arc[T]) -> Result[T, Arc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+- `pub fn get(&self) -> &T`
+
+**`impl[T] Clone for Arc[T]`**
+
+- `fn clone(&self) -> Arc[T]`
+
+**`impl[T] std.ops.Deref for Arc[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] Drop for Arc[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Arc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.fmt.Display] std.fmt.Display for Arc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Eq] Eq for Arc[T]`**
+
+- `fn eq(&self, other: &Arc[T]) -> bool`
+
+**`impl[T] Weak[T]`**
+
+- `pub fn new() -> Weak[T]` — どの値も指さない弱参照（upgrade は常に None）
+- `pub fn upgrade(&self) -> Option[Arc[T]]` — 中身がまだ生きていれば、強参照を作って返す
+- `pub fn strong_count(&self) -> usize` — 中身を指す強参照の数
+- `pub fn weak_count(&self) -> usize` — 弱参照の数（強参照がなければ 0）
+- `pub fn ptr_eq(&self, other: &Weak[T]) -> bool` — 2つの Weak が同じ領域を指すか
+
+**`impl[T] Clone for Weak[T]`**
+
+- `fn clone(&self) -> Weak[T]`
+
+**`impl[T] Default for Weak[T]`**
+
+- `fn default() -> Weak[T]`
+
+**`impl[T] Drop for Weak[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.fmt.Debug for Weak[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Mutex[T]
+```
+中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` を通して中身を読み書きし、 ガードを drop するとロックが外れる。ロック中にパニックするとプロセスが終わるため、ロックの「毒」状態はない
+
+```tsurugi
+pub struct MutexGuard['a, T]
+```
+`Mutex.lock` が返すロックの保持。drop するとロックが外れる
+
+**`impl[T] Mutex[T]`**
+
+- `pub fn new(v: T) -> Mutex[T]`
+- `pub fn lock['a](&'a self) -> MutexGuard['a, T]` — ロックを取る。他のスレッドが持っていれば、外れるまで待つ。 同じスレッドで2回ロックすると、永久に待つ（デッドロック）
+- `fn lock_contended(&self)`
+- `pub fn try_lock['a](&'a self) -> Option[MutexGuard['a, T]]` — ロックが空いていれば取る。空いていなければ None
+- `fn unlock(&self)`
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、ロックせずに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+
+**`impl[T: Default] Default for Mutex[T]`**
+
+- `fn default() -> Mutex[T]`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Mutex[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T] std.ops.Deref for MutexGuard['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] std.ops.DerefMut for MutexGuard['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T] Drop for MutexGuard['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for MutexGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for MutexGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Condvar
+```
+条件変数。Mutex で守った条件が成り立つまで、ロックを手放して待つ。 `wait` は通知がなくても戻ることがあるので、条件はループで確かめる（または `wait_while` を使う）
+
+**`impl Condvar`**
+
+- `pub fn new() -> Condvar`
+- `pub fn wait['a, T](&self, guard: MutexGuard['a, T]) -> MutexGuard['a, T]` — ガードのロックを外して通知を待ち、ロックを取り直して返す
+- `pub fn wait_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], mut cond: F) -> MutexGuard['a, T]` — cond が true の間、待ち続ける。戻ったときは cond が false でロックを持っている
+- `pub fn notify_one(&self)` — 待っているスレッドを1つ起こす
+- `pub fn notify_all(&self)` — 待っているスレッドをすべて起こす
+
+**`impl Default for Condvar`**
+
+- `fn default() -> Condvar`
+
+```tsurugi
+pub struct Sender[T]
+```
+値を送る側。複製して複数のスレッドから送れる。すべての Sender が drop されると、受け手の `recv` は Err を返す
+
+```tsurugi
+pub struct Receiver[T]
+```
+値を受け取る側
+
+```tsurugi
+pub struct SendError[T]
+```
+受け手が drop されていて送れなかった。送ろうとした値を返す
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct RecvError
+```
+すべての送り手が drop されていて、もう値が来ない
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum TryRecvError
+```
+`try_recv` が値を返せなかった理由
+
+**`impl[T] std.fmt.Debug for SendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.fmt.Display for SendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Display for RecvError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn channel[T]() -> (Sender[T], Receiver[T])
+```
+送り手と受け手の組を作る。送った値は送った順に受け取られる（送り手ごと）。容量の上限はない
+
+**`impl[T] Sender[T]`**
+
+- `pub fn send(&self, v: T) -> Result[(), SendError[T]]` — 値を送る。受け手が drop されていれば Err で値を返す
+
+**`impl[T] Clone for Sender[T]`**
+
+- `fn clone(&self) -> Sender[T]`
+
+**`impl[T] Drop for Sender[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] Queue[T]`**
+
+- `fn pop(&mut self) -> Option[T]`
+
+**`impl[T] Receiver[T]`**
+
+- `pub fn recv(&self) -> Result[T, RecvError]` — 値が来るまで待って受け取る。すべての送り手が drop されていて、残っている値もなければ Err
+- `pub fn try_recv(&self) -> Result[T, TryRecvError]` — 待たずに受け取る
+- `pub fn iter['a](&'a self) -> Iter['a, T]` — すべての送り手が drop されるまで、来た値を順に返す反復子
+
+**`impl[T] Drop for Receiver[T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Iter['a, T]
+```
+`Receiver.iter` が返す反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for Receiver[T]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Receiver を消費して、来た値を順に返す反復子
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
 ## `std.sys`
 
 OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。実装は runtime/tsr_rt.c。
@@ -2104,6 +2394,9 @@ pub struct AtomicBool
 - `pub fn load(&self, o: Ordering) -> u32`
 - `pub fn store(&self, v: u32, o: Ordering)`
 - `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
+- `pub fn fetch_sub(&self, v: u32, o: Ordering) -> u32`
+- `pub fn swap(&self, v: u32, o: Ordering) -> u32`
+- `pub fn as_ptr(&self) -> *mut u32` — 中身への生ポインタ（futex による待機に使う）
 - `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
 
 **`impl AtomicBool`**

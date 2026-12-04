@@ -332,3 +332,9 @@ impl['a, T] std.iter.IntoIterator for &'a Vec[T] {
     type IntoIter = std.slice.Iter['a, T]
     fn into_iter(self) -> std.slice.Iter['a, T] { self.as_slice().iter() }
 }
+
+// SAFETY: Vec・IntoIter は要素を一意に所有するので、要素と同じ条件でスレッドをまたげる
+unsafe impl[T: Send] std.marker.Send for Vec[T] {}
+unsafe impl[T: Share] std.marker.Share for Vec[T] {}
+unsafe impl[T: Send] std.marker.Send for IntoIter[T] {}
+unsafe impl[T: Share] std.marker.Share for IntoIter[T] {}

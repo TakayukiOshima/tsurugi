@@ -512,6 +512,8 @@ pub struct Checker<'a> {
     infer_ret: Option<u32>,
     reported: HashSet<(Span, &'static str)>,
     in_progress: HashSet<DefId>,
+    /// 呼出し先の `T: 'static` 制約で 'static より長く生きることを求めた領域変数
+    static_bound: HashSet<u32>,
 }
 
 thread_local! {
@@ -614,6 +616,50 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// 型に含まれる呼出し元の型引数 T が `T: 'static` で制約されているか検査する
+    fn check_param_static(&mut self, t: &Ty, span: Span) {
+        let preds = self.tcx.all_predicates(self.owner);
+        let mut bad: Vec<String> = vec![];
+        t.walk(&mut |x| {
+            if let TyKind::Param(i, name) = x.kind() {
+                let ok = preds.iter().any(|p| matches!(p, Predicate::TypeOutlives(pt, Region::Static) if matches!(pt.kind(), TyKind::Param(j, _) if j == i)));
+                if !ok && &**name != "Self" && !bad.iter().any(|b| b == &**name) {
+                    bad.push(name.to_string());
+                }
+            }
+        });
+        for name in bad {
+            let d = Diagnostic::error("E3022", "borrowck-param-not-static")
+                .arg("name", &name)
+                .span(span)
+                .note("borrowck-param-not-static.note");
+            self.err(d, "E3022");
+        }
+    }
+
+    /// 領域 r が（outlives 制約をたどって）`T: 'static` で制約された領域に流れ込むか
+    fn flows_to_static_bound(&self, r: u32) -> bool {
+        if self.static_bound.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![r];
+        while let Some(x) = stack.pop() {
+            if self.static_bound.contains(&x) {
+                return true;
+            }
+            if !seen.insert(x) {
+                continue;
+            }
+            for &(a, b) in &self.rcx.constraints {
+                if a == x && b != 0 {
+                    stack.push(b);
+                }
+            }
+        }
+        false
     }
 
     fn regions_of(t: &Ty, out: &mut Vec<u32>) {
@@ -728,7 +774,7 @@ impl<'a> Checker<'a> {
             }
             if let TermKind::Call { func, args, dest, .. } = &blk.term().kind {
                 let loc = Loc { bb, idx: n };
-                self.call_constraints(func, args, dest, loc);
+                self.call_constraints(func, args, dest, loc, blk.term().span);
             }
         }
     }
@@ -847,7 +893,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn call_constraints(&mut self, func: &Operand, args: &[Operand], dest: &Place, _loc: Loc) {
+    fn call_constraints(
+        &mut self,
+        func: &Operand,
+        args: &[Operand],
+        dest: &Place,
+        _loc: Loc,
+        span: Span,
+    ) {
         let dest_ty = self.place_ty_r(dest);
         let ft = match func {
             Operand::Const(c) => c.ty.clone(),
@@ -893,6 +946,31 @@ impl<'a> Checker<'a> {
                 }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
+                // 呼出し先の `T: 'a` 制約：型引数に含まれるすべての領域が 'a より長く生きる（§7.12）
+                for p in self.tcx.all_predicates(d) {
+                    let Predicate::TypeOutlives(t, r) = p else {
+                        continue;
+                    };
+                    let t = subst(&t, &s);
+                    let r = match r {
+                        Region::Early(i) => match s.get(i as usize) {
+                            Some(GenericArg::Region(x)) => *x,
+                            _ => Region::Static,
+                        },
+                        x => x,
+                    };
+                    let mut rs = vec![];
+                    Self::regions_of(&t, &mut rs);
+                    for x in rs {
+                        self.outlives(Region::Var(x), r);
+                        if r == Region::Static {
+                            self.static_bound.insert(x);
+                        }
+                    }
+                    if r == Region::Static {
+                        self.check_param_static(&t, span);
+                    }
+                }
                 // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
                 // （`apply(|| &v[0])` の結果は v を借用している）
                 let mut cap_rs = vec![];
@@ -1175,6 +1253,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         infer_ret: None,
         reported: HashSet::new(),
         in_progress: HashSet::new(),
+        static_bound: HashSet::new(),
     };
     ck.rcx.nvars = 1;
     // 普遍領域：関数の（親を含む）ライフタイム引数
@@ -1757,7 +1836,11 @@ impl<'a> Checker<'a> {
             if r >= ends.len() || ends[r].is_empty() {
                 continue;
             }
-            if self.borrows_local_storage(&l.place) {
+            // `T: 'static` の制約で生存期間不足（E3003）を報告済みなら重ねない
+            if self.borrows_local_storage(&l.place)
+                && !(self.reported.contains(&(l.span, "E3003"))
+                    && self.flows_to_static_bound(l.region))
+            {
                 let name = self.place_name(&l.place);
                 let d = Diagnostic::error("E3004", "borrowck-escaping-local")
                     .arg("name", &name)

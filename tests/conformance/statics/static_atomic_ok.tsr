@@ -1,0 +1,7 @@
+// expect: ok
+// §7.12 アトミック型は Share なので、可変でない static に置ける
+use std.atomic.{AtomicU64, Ordering}
+static HITS: AtomicU64 = AtomicU64.new(0)
+fn main() {
+    let _ = HITS.fetch_add(1, Ordering.SeqCst)
+}

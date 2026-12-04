@@ -52,3 +52,5 @@ borrowck-temporary-dropped = temporary value dropped while borrowed
 borrowck-temporary-dropped.label = this creates a temporary value that is freed while still in use
 borrowck-temporary-dropped.note = bind the value to a variable with `let` first, so that it lives long enough
 borrowck-temporary-dropped.dropped = the temporary value is freed here
+borrowck-param-not-static = the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here
+    .note = `{ $name }` may contain short-lived references; add the bound `{ $name }: 'static`
