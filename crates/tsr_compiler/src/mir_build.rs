@@ -499,8 +499,30 @@ impl<'a> Builder<'a> {
         let mut v = self.lower_unadjusted(e, base_mut);
         let mut ty = self.ety(e);
         let n = adj.len();
+        // 各調整の後の値が可変な場所として使われるか（後ろに &mut の自動借用がある、または場所自体が可変）
+        let need_mut: Vec<bool> = (0..n)
+            .map(|i| {
+                let later_borrow = adj[i + 1..].iter().position(|a| matches!(a, Adjust::Borrow(_)));
+                match later_borrow {
+                    Some(k) => matches!(adj[i + 1 + k], Adjust::Borrow(Mutbl::Mut)),
+                    None => mutable,
+                }
+            })
+            .collect();
         for (i, a) in adj.into_iter().enumerate() {
             match a {
+                Adjust::Deref(Some((_, substs, target))) if need_mut[i] && self.deref_mut_method(&substs).is_some() => {
+                    // 可変な場所としての参照外し：DerefMut.deref_mut(&mut v)
+                    let (m, s) = self.deref_mut_method(&substs).unwrap();
+                    let p = self.val_to_place(v, &ty, span);
+                    let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, ty.clone()), span);
+                    self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, p), span);
+                    let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, target.clone()), span);
+                    let f = self.fn_const(m, s);
+                    self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                    ty = target;
+                    v = Val::Place(Place::local(res).deref());
+                }
                 Adjust::NeverToAny => {}
                 Adjust::Deref(None) => {
                     let p = self.val_to_place(v, &ty, span);
@@ -552,6 +574,20 @@ impl<'a> Builder<'a> {
         v
     }
 
+    /// 型が DerefMut を実装していれば、その deref_mut メソッド（Deref と同じトレイト引数）
+    fn deref_mut_method(&self, substs: &Substs) -> Option<(DefId, Substs)> {
+        let dm = self.tcx.lang("DerefMut")?;
+        let tr = crate::ctx::TraitRef { def: dm, substs: substs.clone() };
+        let mut inf = crate::typeck::infer::InferTables::default();
+        match self.tcx.select(&mut inf, &self.env, &tr) {
+            crate::typeck::traits::SelectResult::Ok(_) => {
+                let m = self.tcx.traits[&dm].methods.iter().find(|(n, _)| n == "deref_mut")?.1;
+                Some((m, substs.clone()))
+            }
+            _ => None,
+        }
+    }
+
     fn is_method_recv(&self, e: ExprId) -> bool {
         self.hir.exprs.iter().any(|x| matches!(&x.kind, ExprKind::MethodCall { recv, .. } if *recv == e))
     }
@@ -597,6 +633,19 @@ impl<'a> Builder<'a> {
             ExprKind::Index(base, idx) => self.lower_index(e, *base, *idx, mutable),
             ExprKind::Unary(AUnOp::Deref, x) => {
                 if let Some((m, substs)) = self.tr.deref_overloads.get(&e).cloned() {
+                    if mutable {
+                        if let Some((dm, ds)) = self.deref_mut_method(&substs) {
+                            // *x を可変な場所として使う：DerefMut.deref_mut(&mut x)
+                            let p = self.expr_place(*x, true);
+                            let xt = self.tr.expr_ty_adjusted(*x);
+                            let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, xt), span);
+                            self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, p), span);
+                            let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, ty), span);
+                            let f = self.fn_const(dm, ds);
+                            self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                            return Val::Place(Place::local(res).deref());
+                        }
+                    }
                     let p = self.expr_place(*x, false);
                     let xt = self.tr.expr_ty_adjusted(*x);
                     let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, xt), span);

@@ -245,6 +245,10 @@ impl[T] std.ops.Deref for Vec[T] {
     fn deref(&self) -> &[]T { self.as_slice() }
 }
 
+impl[T] std.ops.DerefMut for Vec[T] {
+    fn deref_mut(&mut self) -> &mut []T { self.as_mut_slice() }
+}
+
 impl[T] std.ops.Index[usize] for Vec[T] {
     type Output = T
     fn index(&self, i: usize) -> &T { &self.as_slice()[i] }

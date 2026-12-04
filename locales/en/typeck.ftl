@@ -98,3 +98,5 @@ typeck-let-else-not-diverging = the `else` block of `let ... else` must not fini
     .note = end the block with `return`, `break`, `continue` or a call that never returns such as `panic(...)`
 typeck-irrefutable-let = irrefutable pattern in `if let`, `while let` or `let ... else`
     .note = this pattern always matches, so the `else` branch is never taken; use a plain `let` (or `loop`) instead
+typeck-deref-mut-missing = cannot modify the value behind `{ $ty }`: it implements `Deref` but not `DerefMut`
+    .note = through `Deref` alone the contents can only be read (for example `Rc` gives shared ownership); use a type that implements `DerefMut` such as `Box`, or a method that returns `&mut`

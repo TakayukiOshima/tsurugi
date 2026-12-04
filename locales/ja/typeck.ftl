@@ -98,3 +98,5 @@ typeck-let-else-not-diverging = `let ... else` の `else` ブロックは、最�
     .note = ブロックを `return`・`break`・`continue` か、`panic(...)` など戻らない呼出しで終えてください
 typeck-irrefutable-let = `if let`・`while let`・`let ... else` のパターンが反駁不能です
     .note = このパターンは常に一致するため、`else` 側は実行されません。通常の `let`（または `loop`）を使ってください
+typeck-deref-mut-missing = `{ $ty }` の参照先は変更できません：`Deref` は実装していますが `DerefMut` は実装していません
+    .note = `Deref` だけでは中身を読むことしかできません（たとえば `Rc` は所有権を共有します）。`Box` など `DerefMut` を実装する型か、`&mut` を返すメソッドを使ってください

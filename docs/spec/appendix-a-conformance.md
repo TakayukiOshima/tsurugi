@@ -26,6 +26,7 @@
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut |
+| §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |
 | §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
 | §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
@@ -61,7 +62,7 @@
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 40 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 43 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -104,3 +105,6 @@
 | if_let_mut_borrow_then_read | if let で可変に借用している間の読み出し | E3016 |
 | if_let_moves_scrutinee | if let でムーブした値の使用 | E3001 |
 | labeled_break_dangling | ラベル付き break で抜けたループの局所変数への参照 | E3003 |
+| deref_mut_immutable_box | mut でない Box の中身の DerefMut による変更 | E3011 |
+| deref_mut_while_shared | deref で借用している間の deref_mut による変更 | E3002 |
+| deref_mut_twice | deref_mut による可変借用の重複 | E3017 |

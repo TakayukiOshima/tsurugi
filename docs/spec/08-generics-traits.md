@@ -117,7 +117,7 @@ fn main() {}
 | `a == b` `a != b` | `std.cmp.Eq` | `eq(&self, other: &Self) -> bool` |
 | `a < b` `a <= b` `a > b` `a >= b` | `std.cmp.Ord` | `cmp`（`lt`・`le`・`gt`・`ge` は既定メソッド） |
 | `a[i]` | `std.ops.Index[Idx]`、`IndexMut[Idx]` | `index(&self, i: Idx) -> &Self.Output` |
-| `*a`（参照・ポインタ以外） | `std.ops.Deref` | `deref(&self) -> &Self.Target` |
+| `*a`（参照・ポインタ以外） | `std.ops.Deref`、`DerefMut` | `deref(&self) -> &Self.Target`、可変な場所では `deref_mut(&mut self) -> &mut Self.Target`（§5.4.5） |
 | `for x in e` | `std.iter.Iterator`、`IntoIterator` | `next`、`into_iter` |
 | スコープの終わり | `std.ops.Drop` | `drop(&mut self)` |
 | `{}` / `{:?}` の書式 | `std.fmt.Display` / `Debug` | `fmt(&self, f: &mut Formatter) -> fmt.Result` |
@@ -128,7 +128,7 @@ fn main() {}
 2. 基本型の演算は組込みで、これらのトレイトを経由しない。
 3. ビット演算子・シフト演算子・複合代入の利用者定義はない（複合代入 `a += b` は `a = a + b` として `Add` を使う）。
 
-> **[v0.1 実装]** `DerefMut` はない（§5.4.5）。`Eq` と `Ord` は Rust の `PartialEq`/`Eq`・`PartialOrd`/`Ord` を区別せず、それぞれ1つのトレイトである。`String == &str` のような異なる型どうしの比較はできず、`s.as_str() == "…"` と書く。
+> **[v0.1 実装]** `Eq` と `Ord` は Rust の `PartialEq`/`Eq`・`PartialOrd`/`Ord` を区別せず、それぞれ1つのトレイトである。`String == &str` のような異なる型どうしの比較はできず、`s.as_str() == "…"` と書く。
 
 ## 8.8 @derive
 

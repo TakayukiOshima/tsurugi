@@ -1,0 +1,8 @@
+// expect: error E3002
+// §5.4.5 deref で借用している間の deref_mut による変更
+fn main() {
+    let mut b = Box.new(1)
+    let r = &*b
+    *b = 3
+    println("{}", r)
+}

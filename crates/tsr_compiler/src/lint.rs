@@ -25,6 +25,8 @@ pub fn lints(tcx: &Tcx) -> Vec<Diagnostic> {
                 match &body.expr(e).kind {
                     ExprKind::Local(l) => return Some(*l),
                     ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => e = *b,
+                    // DerefMut による参照外し（Box など）は元の変数を可変借用する
+                    ExprKind::Unary(tsr_syntax::ast::UnOp::Deref, b) if tr.deref_overloads.contains_key(&e) => e = *b,
                     _ => return None,
                 }
             }

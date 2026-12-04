@@ -283,9 +283,17 @@ pub trait Fn[Args, R]: FnMut[Args, R]
 ```tsurugi
 pub trait Deref
 ```
+参照外し `*x` と、メソッド呼出し・フィールドアクセス・型強制での自動的な参照外し
 
 - `type Target`
 - `fn deref(&self) -> &Self.Target`
+
+```tsurugi
+pub trait DerefMut: Deref
+```
+可変な場所としての参照外し（`*x = v`、`x.push(…)` など）。 実装しない型（`Rc` など）の中身は、参照外しを通して変更できない（E2059）
+
+- `fn deref_mut(&mut self) -> &mut Self.Target`
 
 ```tsurugi
 pub trait Index[Idx]
@@ -1120,6 +1128,10 @@ pub struct Vec[T]
 - `type Target = []T`
 - `fn deref(&self) -> &[]T`
 
+**`impl[T] std.ops.DerefMut for Vec[T]`**
+
+- `fn deref_mut(&mut self) -> &mut []T`
+
 **`impl[T] std.ops.Index[usize] for Vec[T]`**
 
 - `type Output = T`
@@ -1207,6 +1219,10 @@ pub struct Box[T]
 
 - `type Target = T`
 - `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.DerefMut for Box[T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
 
 **`impl[T] std.ops.Drop for Box[T]`**
 

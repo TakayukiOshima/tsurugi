@@ -1,0 +1,7 @@
+// expect: error E2059
+// §5.4.5・§7.11 Rc は DerefMut を実装しないため、中身を変更できない
+use std.rc.Rc
+fn main() {
+    let v = Rc.new(Vec[i32].new())
+    v.push(1)
+}

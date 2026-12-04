@@ -614,7 +614,8 @@ impl<'a> FnCtxt<'a> {
     fn overloaded_deref_target(&mut self, t: &Ty) -> Option<(Ty, (DefId, Substs))> {
         let deref = self.tcx.lang("Deref")?;
         let t = self.shallow(t);
-        if !matches!(t.kind(), TyKind::Adt(..)) {
+        // 型引数・関連型は境界（P: Deref、P: DerefMut など）から
+        if !matches!(t.kind(), TyKind::Adt(..) | TyKind::Param(..) | TyKind::Projection(..)) {
             return None;
         }
         let tr = TraitRef { def: deref, substs: vec![GenericArg::Ty(t.clone())].into() };
@@ -2543,7 +2544,12 @@ impl<'a> FnCtxt<'a> {
         if let Some(adjs) = self.res.adjustments.get(&e) {
             for a in adjs.iter().rev() {
                 u = match a {
-                    Adjust::Borrow(Mutbl::Not) | Adjust::Deref(Some(_)) => CapUse::Read,
+                    Adjust::Borrow(Mutbl::Not) => CapUse::Read,
+                    // DerefMut による参照外しは元の値を可変借用する
+                    Adjust::Deref(Some(_)) => match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    },
                     Adjust::Borrow(Mutbl::Mut) => CapUse::Mut,
                     Adjust::Deref(None) => match u {
                         CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
@@ -2581,7 +2587,10 @@ impl<'a> FnCtxt<'a> {
             }
             ExprKind::Unary(UnOp::Deref, x) => {
                 let xu = if self.res.deref_overloads.contains_key(&e) {
-                    CapUse::Read
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    }
                 } else {
                     match u {
                         CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
@@ -3297,7 +3306,90 @@ impl<'a> FnCtxt<'a> {
             for (id, is_let) in std::mem::take(&mut self.matches) {
                 exhaust::check(self.tcx, self.body, &self.res, id, is_let);
             }
+            self.check_deref_mut_uses();
         }
+    }
+
+    // ---------------- DerefMut ----------------
+
+    /// 可変な場所として使われる式をたどり、途中の Deref トレイトによる参照外しが DerefMut も
+    /// 実装していることを確かめる（§5.4.5）。実装していなければ E2059
+    fn check_deref_mut_uses(&mut self) {
+        if self.tcx.lang("DerefMut").is_none() {
+            return;
+        }
+        let mut reported = HashSet::new();
+        for i in 0..self.body.exprs.len() as ExprId {
+            match &self.body.expr(i).kind {
+                ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.mut_place(*l, &mut reported),
+                ExprKind::AddrOf(true, x) => self.mut_place(*x, &mut reported),
+                ExprKind::Call(callee, _) => {
+                    // FnMut の呼出しは呼び出す値を可変借用する
+                    if self.res.closure_calls.get(&i).map(|c| c.mode == CallMode::Mut && c.derefs == 0).unwrap_or(false) {
+                        self.mut_place(*callee, &mut reported);
+                    }
+                }
+                _ => {}
+            }
+            // 自動的な可変借用（&mut self のメソッドの受け手、&mut への型強制）
+            let adj = self.res.adjustments.get(&i).cloned().unwrap_or_default();
+            if let Some(k) = adj.iter().rposition(|a| matches!(a, Adjust::Borrow(Mutbl::Mut))) {
+                let before_borrow = adj[..k].iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+                let start = before_borrow.map(|b| b + 1).unwrap_or(0);
+                for a in &adj[start..k] {
+                    if let Adjust::Deref(Some((_, s, _))) = a {
+                        self.require_deref_mut(s, i, &mut reported);
+                    }
+                }
+                if before_borrow.is_none() {
+                    self.mut_place_unadjusted(i, &mut reported);
+                }
+            }
+        }
+    }
+
+    /// e（調整後の値）が可変な場所として使われる
+    fn mut_place(&mut self, e: ExprId, reported: &mut HashSet<ExprId>) {
+        let adj = self.res.adjustments.get(&e).cloned().unwrap_or_default();
+        let last_borrow = adj.iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+        for a in &adj[last_borrow.map(|k| k + 1).unwrap_or(0)..] {
+            if let Adjust::Deref(Some((_, s, _))) = a {
+                self.require_deref_mut(s, e, reported);
+            }
+        }
+        if last_borrow.is_none() {
+            self.mut_place_unadjusted(e, reported);
+        }
+    }
+
+    fn mut_place_unadjusted(&mut self, e: ExprId, reported: &mut HashSet<ExprId>) {
+        match self.body.expr(e).kind.clone() {
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => self.mut_place(b, reported),
+            ExprKind::Unary(UnOp::Deref, x) => {
+                if let Some((_, s)) = self.res.deref_overloads.get(&e).cloned() {
+                    self.require_deref_mut(&s, x, reported);
+                    self.mut_place(x, reported);
+                }
+                // 参照・生ポインタの参照外しの先の可変性は借用検査で調べる
+            }
+            _ => {}
+        }
+    }
+
+    fn require_deref_mut(&mut self, s: &Substs, e: ExprId, reported: &mut HashSet<ExprId>) {
+        let Some(dm) = self.tcx.lang("DerefMut") else { return };
+        let Some(GenericArg::Ty(t)) = s.first() else { return };
+        if t.has_error() || reported.contains(&e) {
+            return;
+        }
+        let tr = TraitRef { def: dm, substs: s.clone() };
+        let mut probe = self.inf.clone();
+        if matches!(self.tcx.select(&mut probe, &self.env, &tr), SelectResult::Ok(_)) {
+            return;
+        }
+        reported.insert(e);
+        let ts = self.tcx.ty_str(t);
+        self.err(Diagnostic::error("E2059", "typeck-deref-mut-missing").arg("ty", &ts).span(self.span(e)).note("typeck-deref-mut-missing.note"));
     }
 
     fn final_ty(&mut self, t: &Ty, span: Span) -> Ty {

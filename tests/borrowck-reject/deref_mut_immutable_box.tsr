@@ -1,0 +1,6 @@
+// expect: error E3011
+// §5.4.5 mut でない Box の中身は DerefMut を通しても変更できない
+fn main() {
+    let b = Box.new(1)
+    *b = 2
+}
