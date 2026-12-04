@@ -1336,6 +1336,11 @@ pub struct Box[T]
 - `pub fn set(&mut self, v: T)`
 - `pub fn into_inner(self) -> T`
 
+```tsurugi
+pub unsafe fn box_free_moved[T](p: *mut T)
+```
+`Box[dyn FnOnce…]` の呼出し（§8.10.6）：値を取り出した後の領域だけを解放する。  # Safety p は Box.new が確保した領域で、値はすでに取り出してあること。
+
 **`impl[T] std.ops.Deref for Box[T]`**
 
 - `type Target = T`

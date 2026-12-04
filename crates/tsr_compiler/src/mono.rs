@@ -12,6 +12,8 @@ pub enum InstKind {
     Closure(DefId, u32),
     DropGlue(Ty),
     Intrinsic(DefId),
+    /// `dyn Fn…` の vtable の呼出し口：(具体型, dyn 型)。dynobj.rs の fn_shim_body が本体を作る
+    FnShim(Ty, Ty),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +94,15 @@ impl Tcx {
         let raw = match &inst.kind {
             InstKind::Item(d) => self.mir.get(d).cloned(),
             InstKind::Closure(d, e) => self.mir_sub.get(&(*d, *e)).cloned(),
+            InstKind::FnShim(c, dt) => {
+                if let Some(b) = self.mono_bodies.borrow().get(inst) {
+                    return Some(b.clone());
+                }
+                let raw = Rc::new(self.fn_shim_body(c, dt));
+                let b = self.mono_body(&raw, &empty_substs());
+                self.mono_bodies.borrow_mut().insert(inst.clone(), b.clone());
+                return Some(b);
+            }
             _ => None,
         }?;
         if let Some(b) = self.mono_bodies.borrow().get(inst) {
@@ -218,18 +229,68 @@ impl Tcx {
                 continue;
             }
             let span = term.span;
-            // 参照を外す
+            // 参照と Box[dyn Fn…] を外す
             let mut place = fp.clone();
             let mut t = mono_ty(self, &raw_ty, substs);
             let mut last_ref: Option<Place> = None;
-            while let TyKind::Ref(_, _, inner) = t.kind() {
-                last_ref = Some(place.clone());
-                place = place.deref();
-                t = inner.clone();
+            let mut drop_after: Option<Place> = None;
+            // Box[dyn FnOnce…] を値で呼ぶ：呼出し口が値を取り出して領域を解放する
+            let mut box_once: Option<Place> = None;
+            loop {
+                match t.kind() {
+                    TyKind::Ref(_, _, inner) => {
+                        last_ref = Some(place.clone());
+                        place = place.deref();
+                        t = inner.clone();
+                    }
+                    TyKind::Adt(d, s) if Some(*d) == self.lang("Box") => {
+                        let Some(GenericArg::Ty(inner)) = s.first() else { break };
+                        let inner = inner.clone();
+                        let ptr = place.field(0, Ty::new(TyKind::Ptr(Mutbl::Mut, inner.clone())));
+                        let once = matches!(inner.kind(), TyKind::Dyn(tr, ..) if self.fn_trait_kind(*tr) == Some(ClosureKind::FnOnce));
+                        if last_ref.is_none() && once {
+                            box_once = Some(ptr);
+                            t = inner;
+                            break;
+                        }
+                        if last_ref.is_none() && self.may_need_drop(&t) {
+                            // Fn・FnMut の Box を値で呼ぶ：参照を通して呼び、呼出し後に解放する
+                            drop_after = Some(place.clone());
+                        }
+                        let r = b.locals.len() as Local;
+                        b.locals.push(LocalDecl { ty: Ty::mk_ref(Region::Erased, Mutbl::Mut, inner.clone()), mutable: true, name: None, span, is_user: false });
+                        b.blocks[bi].stmts.push(Statement { kind: StmtKind::Assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, ptr.deref())), span });
+                        last_ref = Some(Place::local(r));
+                        place = Place::local(r).deref();
+                        t = inner;
+                    }
+                    _ => break,
+                }
             }
             let mut new_args: Vec<Operand> = vec![];
-            let mut drop_after: Option<Place> = None;
             let new_func = match t.kind() {
+                // dyn Fn…：vtable の呼出し口を、データへのポインタを第1引数にして呼ぶ
+                TyKind::Dyn(tr, ds, _) if self.fn_trait_kind(*tr).is_some() => {
+                    let recv = match (&box_once, &last_ref) {
+                        (Some(p), _) => Operand::Copy(p.clone()),
+                        (None, Some(r)) => Operand::Copy(r.clone()),
+                        (None, None) => continue,
+                    };
+                    let (inputs, output) = self.dyn_fn_sig(ds);
+                    let data_ty = Ty::new(TyKind::Ptr(Mutbl::Mut, Ty::int(IntTy::U8)));
+                    let mut fin = vec![data_ty.clone()];
+                    fin.extend(inputs);
+                    let fp_ty = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs: fin, output, abi_c: false })));
+                    let data = b.locals.len() as Local;
+                    b.locals.push(LocalDecl { ty: data_ty.clone(), mutable: true, name: None, span, is_user: false });
+                    let fpl = b.locals.len() as Local;
+                    b.locals.push(LocalDecl { ty: fp_ty, mutable: true, name: None, span, is_user: false });
+                    let stmts = &mut b.blocks[bi].stmts;
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(data), Rvalue::Cast(CastKind::Misc, recv.clone(), data_ty)), span });
+                    stmts.push(Statement { kind: StmtKind::Assign(Place::local(fpl), Rvalue::VtableLoad(recv, crate::dynobj::VT_METHODS)), span });
+                    new_args.push(Operand::Move(Place::local(data)));
+                    Operand::Move(Place::local(fpl))
+                }
                 TyKind::FnDef(d, s) => Operand::Const(Constant { kind: ConstKind::FnDef(*d, s.clone()), ty: t.clone() }),
                 TyKind::FnPtr(_) => Operand::Copy(place.clone()),
                 TyKind::Closure(cd, ce, cs) => {
@@ -299,6 +360,14 @@ impl Tcx {
                 format!("_Tdrop$h{:x}", h2)
             }
             InstKind::Intrinsic(d) => format!("_Tintrinsic.{}", self.def(*d).name),
+            InstKind::FnShim(c, dt) => {
+                let mut h2 = h;
+                for b in format!("{:?}/{:?}", c, dt).bytes() {
+                    h2 ^= b as u64;
+                    h2 = h2.wrapping_mul(0x100000001b3);
+                }
+                format!("_Tfnshim$h{:x}", h2)
+            }
         }
     }
 }
@@ -468,8 +537,11 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
 /// 呼び出す値の型が、単相化で解決する必要のあるもの（クロージャ・型引数・それらへの参照）か
 fn is_closure_callee(t: &Ty) -> bool {
     match t.kind() {
-        TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) => true,
-        TyKind::Ref(_, _, inner) => matches!(inner.kind(), TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::FnDef(..)),
+        TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Adt(..) => true,
+        TyKind::Ref(_, _, inner) => matches!(
+            inner.kind(),
+            TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::FnDef(..) | TyKind::Dyn(..) | TyKind::Adt(..)
+        ),
         _ => false,
     }
 }

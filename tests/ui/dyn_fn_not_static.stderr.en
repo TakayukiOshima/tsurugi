@@ -1,0 +1,12 @@
+error[E3003]: `x` does not live long enough
+ --> dyn_fn_not_static.tsr:5:13
+  |
+3 | fn make() -> Box[dyn Fn() -> i64] {
+  |                                   - `x` is dropped here while still borrowed
+...
+5 |     Box.new(|| x)
+  |             ^^^^ borrowed value does not live long enough
+  |
+  = note: `Box[dyn …]` can only hold values that do not borrow local data (it is `'static`); for a closure, capture by value with `move`
+
+aborting due to 1 previous error(s)

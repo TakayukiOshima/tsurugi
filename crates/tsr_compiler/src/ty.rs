@@ -3,6 +3,10 @@
 use std::fmt;
 use std::rc::Rc;
 
+/// `dyn Tr + Send` の自動トレイト（TyKind::Dyn の第3要素のビット）
+pub const AUTO_SEND: u8 = 1;
+pub const AUTO_SHARE: u8 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);
 
@@ -182,7 +186,8 @@ pub enum TyKind {
     Param(u32, Rc<str>),
     /// <Self as Trait>.Name ：トレイト DefId、トレイト引数（[0]は Self）、関連型 DefId
     Projection(DefId, Substs, DefId),
-    Dyn(DefId, Substs),
+    /// トレイトオブジェクト：主トレイト、その引数（Self を除く）、追加の自動トレイト（AUTO_SEND・AUTO_SHARE のビット集合）
+    Dyn(DefId, Substs, u8),
     Infer(InferTy),
     Error,
 }
@@ -343,7 +348,7 @@ impl Ty {
         match self.kind() {
             TyKind::Tuple(v) => v.iter().for_each(|t| t.walk(f)),
             TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
-            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s) => {
+            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
                         t.walk(f)
@@ -391,7 +396,7 @@ pub trait TyFolder {
             TyKind::FnDef(d, s) => TyKind::FnDef(*d, self.fold_substs(s)),
             TyKind::Closure(d, i, s) => TyKind::Closure(*d, *i, self.fold_substs(s)),
             TyKind::Projection(tr, s, a) => TyKind::Projection(*tr, self.fold_substs(s), *a),
-            TyKind::Dyn(d, s) => TyKind::Dyn(*d, self.fold_substs(s)),
+            TyKind::Dyn(d, s, a) => TyKind::Dyn(*d, self.fold_substs(s), *a),
             TyKind::FnPtr(sig) => TyKind::FnPtr(Rc::new(FnPtrSig {
                 inputs: sig.inputs.iter().map(|x| self.fold_ty(x)).collect(),
                 output: self.fold_ty(&sig.output),
@@ -607,9 +612,35 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             }
             write!(f, ".{}", names(*a))
         }
-        TyKind::Dyn(d, s) => {
-            write!(f, "dyn {}", names(*d))?;
-            write_substs(f, s, names)
+        TyKind::Dyn(d, s, a) => {
+            let name = names(*d);
+            write!(f, "dyn {}", name)?;
+            // Fn・FnMut・FnOnce は糖衣構文 `Fn(A, B) -> R` で書く
+            match (name.as_str(), s.first(), s.get(1)) {
+                ("Fn" | "FnMut" | "FnOnce", Some(GenericArg::Ty(args)), Some(GenericArg::Ty(ret))) if matches!(args.kind(), TyKind::Tuple(_)) => {
+                    let TyKind::Tuple(v) = args.kind() else { unreachable!() };
+                    write!(f, "(")?;
+                    for (i, x) in v.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write_ty(f, x, names)?;
+                    }
+                    write!(f, ")")?;
+                    if !matches!(ret.kind(), TyKind::Tuple(r) if r.is_empty()) {
+                        write!(f, " -> ")?;
+                        write_ty(f, ret, names)?;
+                    }
+                }
+                _ => write_substs(f, s, names)?,
+            }
+            if a & AUTO_SEND != 0 {
+                write!(f, " + Send")?;
+            }
+            if a & AUTO_SHARE != 0 {
+                write!(f, " + Share")?;
+            }
+            Ok(())
         }
         TyKind::Infer(InferTy::Int(_)) => write!(f, "{{integer}}"),
         TyKind::Infer(InferTy::Float(_)) => write!(f, "{{float}}"),

@@ -514,6 +514,8 @@ pub struct Checker<'a> {
     in_progress: HashSet<DefId>,
     /// 呼出し先の `T: 'static` 制約で 'static より長く生きることを求めた領域変数
     static_bound: HashSet<u32>,
+    /// そのうち、Box[dyn …]・生ポインタの dyn への変換による 'static の要求（§8.10.5）
+    dyn_static: HashSet<u32>,
     /// std.thread.scope に直接渡したクロージャの本体か
     scope_closure: bool,
 }
@@ -591,7 +593,7 @@ impl<'a> Checker<'a> {
             }
             (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Closure(_, _, sa), TyKind::Closure(_, _, sb)) => self.relate_substs(sa, sb, invariant, depth),
-            (TyKind::Dyn(_, sa), TyKind::Dyn(_, sb)) => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Dyn(_, sa, _), TyKind::Dyn(_, sb, _)) => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Tuple(x), TyKind::Tuple(y)) => {
                 for (p, q) in x.iter().zip(y.iter()) {
@@ -643,13 +645,22 @@ impl<'a> Checker<'a> {
 
     /// 領域 r が（outlives 制約をたどって）`T: 'static` で制約された領域に流れ込むか
     fn flows_to_static_bound(&self, r: u32) -> bool {
-        if self.static_bound.is_empty() {
+        self.flows_to(r, &self.static_bound)
+    }
+
+    /// 領域 r が `Box[dyn …]` の 'static の要求に流れ込むか
+    fn flows_to_dyn_static(&self, r: u32) -> bool {
+        self.flows_to(r, &self.dyn_static)
+    }
+
+    fn flows_to(&self, r: u32, set: &HashSet<u32>) -> bool {
+        if set.is_empty() {
             return false;
         }
         let mut seen = HashSet::new();
         let mut stack = vec![r];
         while let Some(x) = stack.pop() {
-            if self.static_bound.contains(&x) {
+            if set.contains(&x) {
                 return true;
             }
             if !seen.insert(x) {
@@ -797,6 +808,11 @@ impl<'a> Checker<'a> {
                     crate::collect::collect_regions(&src, &mut rs);
                     for r in rs {
                         self.outlives(r, bound);
+                        // 'static の要求で生存期間不足（E3003）になれば、E3004 は重ねない
+                        if let (Region::Var(x), Region::Static) = (r, bound) {
+                            self.static_bound.insert(x);
+                            self.dyn_static.insert(x);
+                        }
                     }
                 }
             }
@@ -1181,7 +1197,7 @@ impl Tcx {
             }
             TyKind::Ptr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.mark_invariant(x, inv, out),
             TyKind::Tuple(v) => v.iter().for_each(|x| self.mark_invariant(x, inv, out)),
-            TyKind::Dyn(_, s) => {
+            TyKind::Dyn(_, s, _) => {
                 for a in s.iter() {
                     match a {
                         GenericArg::Ty(t) => self.mark_invariant(t, inv, out),
@@ -1264,6 +1280,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         reported: HashSet::new(),
         in_progress: HashSet::new(),
         static_bound: HashSet::new(),
+        dyn_static: HashSet::new(),
         scope_closure: false,
     };
     ck.rcx.nvars = 1;
@@ -2197,11 +2214,18 @@ impl<'a> Checker<'a> {
                     .primary_label("borrowck-temporary-dropped.label")
                     .label(span, "borrowck-temporary-dropped.dropped")
                     .note("borrowck-temporary-dropped.note"),
-                Access::Dead => Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
-                    .arg("name", &lname)
-                    .span(l.span)
-                    .primary_label("borrowck-does-not-live-long-enough.label")
-                    .label(span, "borrowck-does-not-live-long-enough.dropped"),
+                Access::Dead => {
+                    let d = Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
+                        .arg("name", &lname)
+                        .span(l.span)
+                        .primary_label("borrowck-does-not-live-long-enough.label")
+                        .label(span, "borrowck-does-not-live-long-enough.dropped");
+                    if self.flows_to_dyn_static(l.region) {
+                        d.note("borrowck-dyn-static")
+                    } else {
+                        d
+                    }
+                }
             };
             let key = match kind {
                 Access::Dead => "E3003",

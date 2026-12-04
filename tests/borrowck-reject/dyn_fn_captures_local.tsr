@@ -1,0 +1,7 @@
+// expect: error E3003
+// §8.10.5 Box[dyn Fn] は 'static：局所変数を参照で捕捉したクロージャは入れられない（move を使う）
+fn make() -> Box[dyn Fn() -> i64] {
+    let x = 5
+    Box.new(|| x)
+}
+fn main() { let _f = make() }

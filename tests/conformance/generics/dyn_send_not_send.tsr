@@ -1,0 +1,6 @@
+// expect: error E2020
+// §8.10.1 dyn Tr + Send に変換する具体型は Send でなければならない
+fn main() {
+    let r = std.rc.Rc.new(1)
+    let _b: Box[dyn Fn() -> i64 + Send] = Box.new(move || *r)
+}

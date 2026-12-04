@@ -315,7 +315,7 @@ pub fn simplify_ty(t: &Ty) -> Option<SimpleTy> {
         TyKind::Tuple(_) => SimpleTy::Tuple,
         TyKind::Never => SimpleTy::Never,
         TyKind::FnPtr(_) => SimpleTy::FnPtr,
-        TyKind::Dyn(d, _) => SimpleTy::Dyn(*d),
+        TyKind::Dyn(d, ..) => SimpleTy::Dyn(*d),
         _ => return None,
     })
 }

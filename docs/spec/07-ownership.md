@@ -314,7 +314,7 @@ fn main() {
 | 配列・スライス・タプル | すべての要素が満たすとき | 同左 |
 | 構造体・列挙型 | そのトレイトの明示的な実装があればそれに従い、なければすべてのフィールドが満たすとき（再帰する型は、判定中の型に戻ったら満たすとみなす） | 同左。ただし `UnsafeCell[T]` は満たさない |
 | クロージャ | 捕捉したすべての値（参照で捕捉したものはその参照）が満たすとき | 同左 |
-| `dyn Tr` | `Tr` の上位トレイトに `Send` があるとき | `Tr` の上位トレイトに `Share` があるとき |
+| `dyn Tr` | `dyn Tr + Send` と書いたとき、または `Tr` の上位トレイトに `Send` があるとき | `dyn Tr + Share` と書いたとき、または `Tr` の上位トレイトに `Share` があるとき |
 | 型引数・関連型 | 境界（§8.1）にあるとき | 同左 |
 
 この規則により、`Rc[T]`（生ポインタを持つ）は `Send` でも `Share` でもなく、`Cell[T]`・`RefCell[T]`（`UnsafeCell` を持つ）は `Share` でない。`Vec[T]`・`Box[T]`・`String`・`HashMap[K, V]` は要素が満たせば満たす（標準ライブラリが `unsafe impl` で宣言する）。境界を満たさなければ E2020 とし、クロージャならどの捕捉が原因かを注記に示す。
@@ -342,6 +342,27 @@ fn main() {
 1. `tx.send(v)` は値を送る（待たない）。受け手が drop されていれば `Err(SendError { value })` で値を返す。
 2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。
 3. 1つの送り手が送った値は送った順に受け取られる。`for v in rx`・`rx.iter()` は、すべての送り手が drop されるまで値を順に返す。
+4. 仕事（クロージャ）を別のスレッドへ送るには `Box[dyn FnOnce() + Send]`（§8.10.6）を値として送る。`+ Send` がなければ Box は `Send` でなく、チャネルを別のスレッドへ渡せない（E2020）。
+
+```tsurugi
+use std.sync.{Arc, Mutex, channel}
+fn main() {
+    let (tx, rx) = channel[Box[dyn FnOnce() + Send]]()
+    let total = Arc.new(Mutex.new(0))
+    let worker = std.thread.spawn(move || {
+        for job in rx {
+            job()
+        }
+    })
+    for i in 1..=4 {
+        let total = total.clone()
+        tx.send(Box.new(move || { *total.lock() += i })).unwrap()
+    }
+    std.mem.drop(tx)
+    worker.join()
+    println("{}", *total.lock())
+}
+```
 
 **条項 7.12.8（static）**：可変でない `static`（§3.5）は複数のスレッドから同時に参照されうるので、その型は `Share` でなければならない（E2068）。`static mut` は `unsafe` でしか使えないので、この制限を受けない。
 
@@ -422,4 +443,4 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。`dyn Tr + Send` のような複数のトレイトを持つ `dyn`（代わりに `Send` を上位トレイトに持つトレイトを使う）、`RwLock`・容量に上限のあるチャネルは未実装である。
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。`RwLock`・容量に上限のあるチャネルは未実装である。

@@ -75,8 +75,8 @@
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
 | E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
-| E2019 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce` は未対応です。関数ポインタ `fn(…) -> …` か、独自のトレイトを使ってください | `dyn Fn`, `dyn FnMut` and `dyn FnOnce` are not supported yet; use a function pointer `fn(…) -> …` or a trait of your own |  |
-| E2019 | 2つ以上のトレイトを持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait is not supported; use a single trait (it may have supertraits) |  |
+| E2019 | `dyn` のライフタイム境界は `'static` 以外は未対応です | a lifetime bound other than `'static` is not supported on `dyn` yet |  |
+| E2019 | `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
 | E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |

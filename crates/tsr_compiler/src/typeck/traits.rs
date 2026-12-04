@@ -224,10 +224,11 @@ impl Tcx {
                 }
                 true
             }
-            TyKind::Dyn(d, ds) => {
+            TyKind::Dyn(d, ds, autos) => {
                 let mut sup = vec![];
                 self.elaborate(&self.dyn_trait_ref(&t, *d, ds), &mut sup, 0);
-                sup.iter().any(|x| x.def == tr)
+                let bit = if self.is_lang(tr, "Send") { AUTO_SEND } else { AUTO_SHARE };
+                autos & bit != 0 || sup.iter().any(|x| x.def == tr)
             }
             TyKind::Param(..) | TyKind::Projection(..) => {
                 env.preds.iter().any(|p| p.def == tr && p.self_ty() == t)
@@ -351,7 +352,7 @@ impl Tcx {
             }
         }
         // dyn Trait
-        if let TyKind::Dyn(d, ds) = self_ty.kind() {
+        if let TyKind::Dyn(d, ds, _) = self_ty.kind() {
             let mut all = vec![];
             self.elaborate(&self.dyn_trait_ref(&self_ty, *d, ds), &mut all, 0);
             for t in &all {
@@ -489,6 +490,21 @@ impl Tcx {
                     Mutbl::Mut if k != ClosureKind::FnOnce => Some((i, o, ClosureKind::FnMut)),
                     _ => None,
                 }
+            }
+            // dyn Fn…（§8.10.6）
+            TyKind::Dyn(d, ds, _) => {
+                let k = self.fn_trait_kind(*d)?;
+                let (i, o) = self.dyn_fn_sig(ds);
+                Some((i, o, k))
+            }
+            // Box[dyn Fn…] は中身と同じ呼出し方で呼べる
+            TyKind::Adt(d, s) if Some(*d) == self.lang("Box") => {
+                let Some(GenericArg::Ty(inner)) = s.first() else { return None };
+                let inner = inf.shallow(inner);
+                if !matches!(inner.kind(), TyKind::Dyn(..)) {
+                    return None;
+                }
+                self.callable_sig(inf, env, &inner, depth + 1)
             }
             TyKind::Param(..) | TyKind::Projection(..) => {
                 // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）

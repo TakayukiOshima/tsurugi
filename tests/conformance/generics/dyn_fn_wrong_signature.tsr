@@ -1,0 +1,5 @@
+// expect: error E2020
+// §8.10.6 クロージャの引数の型が dyn Fn の引数と合わない
+fn main() {
+    let _b: Box[dyn Fn(i64) -> i64] = Box.new(|_x: bool| 1)
+}

@@ -1,0 +1,16 @@
+error[E2001]: mismatched types: expected `Box[dyn Fn(i64) -> i64 + Send]`, found `Box[dyn Fn(i64) -> i64]`
+ --> dyn_fn_errors.tsr:3:72
+  |
+3 | fn widen(f: Box[dyn Fn(i64) -> i64]) -> Box[dyn Fn(i64) -> i64 + Send] { f }
+  |                                                                        ^^^^^ expected `Box[dyn Fn(i64) -> i64 + Send]`
+  |
+
+error[E2020]: the trait `Send` is not implemented for `{closure}`
+ --> dyn_fn_errors.tsr:6:47
+  |
+6 |     let _b: Box[dyn FnOnce() -> i64 + Send] = Box.new(move || *r)
+  |                                               ^^^^^^^^^^^^^^^^^^^ 
+  |
+  = note: the closure captures `r` of type `Rc[i64]`, which does not implement `Send`
+
+aborting due to 2 previous error(s)

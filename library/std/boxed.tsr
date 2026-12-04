@@ -48,6 +48,16 @@ impl[T] Box[T] {
     }
 }
 
+/// `Box[dyn FnOnce…]` の呼出し（§8.10.6）：値を取り出した後の領域だけを解放する。
+///
+/// # Safety
+/// p は Box.new が確保した領域で、値はすでに取り出してあること。
+@lang("box_free_moved")
+pub unsafe fn box_free_moved[T](p: *mut T) {
+    // SAFETY: 呼出し側（コンパイラが生成する呼出し口）が上の条件を保証する
+    if std.intrinsics.size_of[T]() > 0 { std.sys.free(p as *mut u8) }
+}
+
 impl[T] std.ops.Deref for Box[T] {
     type Target = T
     fn deref(&self) -> &T { self.get() }

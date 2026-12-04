@@ -1,0 +1,13 @@
+// expect: ok
+// §8.10.1 dyn Tr + Send：自動トレイトを加えた dyn。自動トレイトを減らす変換はできる
+trait Job { fn run(&self) -> i64 }
+struct A { x: i64 }
+impl Job for A { fn run(&self) -> i64 { self.x } }
+fn take(j: &dyn Job) -> i64 { j.run() }
+fn main() {
+    let b: Box[dyn Job + Send + Share] = Box.new(A { x: 1 })
+    let _x = take(b.get())
+    let _h = std.thread.spawn(move || b.run())
+    let _f: Box[dyn FnOnce() + Send] = Box.new(|| ())
+    let _s: Box[dyn Send] = Box.new(1)
+}
