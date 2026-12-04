@@ -1936,7 +1936,6 @@ pub struct JoinHandle[T]
 @track_caller
 pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T]
 ```
-f を新しいスレッドで実行する。スレッドを作れなければパニックする
 
 **`impl[T] JoinHandle[T]`**
 
@@ -1965,6 +1964,34 @@ pub fn yield_now()
 pub fn available_parallelism() -> usize
 ```
 同時に実行できるスレッドの数の目安（CPU の数）
+
+```tsurugi
+pub struct Scope['env]
+```
+`scope` の中でスレッドを起動するためのもの。`s.spawn(f)` の f は、scope の外の局所変数を借用できる。 'env は借用できるデータの生存期間で、Scope['env] は 'env について不変である
+
+```tsurugi
+pub struct ScopedJoinHandle[T]
+```
+スコープ付きスレッドの終了を待ち、戻り値を受け取るもの。join しなくても、scope が戻る前にスレッドは終わる
+
+```tsurugi
+pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T
+```
+スコープ付きスレッドを使う区間を作る。f には `&Scope` が渡され、`s.spawn(…)` で起動したスレッドは scope の外の局所変数を借用できる。scope は、f が戻った後、起動されたすべてのスレッドの終了を待ってから f の戻り値を返す  ``` let mut v = Vec.new() let n = 3 std.thread.scope(|s| { s.spawn(|| v.push(n)) }) ```
+
+**`impl['env] Scope['env]`**
+
+- `@track_caller pub fn spawn[F: FnOnce() -> T + Send + 'env, T: Send + 'env](&self, f: F) -> ScopedJoinHandle[T]` — f を新しいスレッドで実行する。f と戻り値は 'env の間有効なデータ（scope の外の局所変数への参照など）を借用できる
+
+**`impl[T] ScopedJoinHandle[T]`**
+
+- `pub fn is_finished(&self) -> bool` — スレッドが終わったか
+- `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
+
+**`impl[T] Drop for ScopedJoinHandle[T]`**
+
+- `fn drop(&mut self)`
 
 ## `std.sync`
 

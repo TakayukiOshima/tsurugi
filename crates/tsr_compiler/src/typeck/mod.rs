@@ -192,6 +192,8 @@ pub struct TypeckResults {
     pub closures: HashMap<ExprId, ClosureInfo>,
     /// クロージャ・Fn 境界を持つ値の呼出し
     pub closure_calls: HashMap<ExprId, ClosureCall>,
+    /// std.thread.scope に直接渡したクロージャ（一度だけ呼ばれる。借用検査で特別に扱う、§7.12.9）
+    pub scope_closures: HashSet<ExprId>,
     pub tainted: bool,
 }
 
@@ -1528,6 +1530,9 @@ impl<'a> FnCtxt<'a> {
                     .arg("found", args.len())
                     .span(span),
             );
+        }
+        if self.tcx.is_lang(d, "thread_scope") {
+            self.res.scope_closures.extend(args.iter().copied());
         }
         for (i, a) in args.iter().enumerate() {
             match inputs.get(i) {

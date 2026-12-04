@@ -1,0 +1,8 @@
+// expect: error E3021
+// §7.12.9 scope のクロージャが値で捕捉した変数は、クロージャが戻ると解放されるので、スレッドが借用できない
+fn main() {
+    let v: Vec[i32] = Vec.new()
+    std.thread.scope(move |s| {
+        s.spawn(|| v.len())
+    })
+}
