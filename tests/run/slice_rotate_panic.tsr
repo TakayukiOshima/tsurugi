@@ -1,0 +1,8 @@
+// スライスの rotate_left・rotate_right は長さを超える量でパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+fn main() {
+    let mut v: Vec[i32] = [1, 2, 3].to_vec()
+    v.rotate_right(3)
+    println("{:?}", v)
+    v.rotate_left(4)
+    println("unreachable")
+}

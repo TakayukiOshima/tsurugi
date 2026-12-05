@@ -245,6 +245,166 @@ impl[T: std.cmp.Eq] []T {
 
 fn ord_cmp[T: std.cmp.Ord](a: &T, b: &T) -> std.cmp.Ordering { a.cmp(b) }
 
+impl[T] []T {
+    /// 比較関数で並べ替える（不安定）。作業領域を確保しない内省ソート（クイックソートの再帰が深くなればヒープソート、
+    /// 短い区間は挿入ソート）で、最悪でも O(n log n)。要素は交換だけで動かすので、cmp がパニックしても要素は失われない
+    pub fn sort_unstable_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F) {
+        let n = self.len()
+        if n < 2 { return }
+        let mut limit = 0usize
+        let mut m = n
+        while m > 0 {
+            limit += 2
+            m = m / 2
+        }
+        intro_sort(self, 0, n, limit, &mut cmp)
+    }
+    /// キーによる並べ替え（不安定）
+    pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
+        self.sort_unstable_by(|a, b| key(a).cmp(&key(b)))
+    }
+    /// 先頭の mid 個を末尾へ回す（`[a, b, c, d].rotate_left(1)` は `[b, c, d, a]`）。mid が長さを超えるとパニック
+    @track_caller
+    pub fn rotate_left(&mut self, mid: usize) {
+        let n = self.len()
+        if mid > n { panic("rotate_left: mid {} out of range for length {}", mid, n) }
+        reverse_range(self, 0, mid)
+        reverse_range(self, mid, n)
+        reverse_range(self, 0, n)
+    }
+    /// 末尾の k 個を先頭へ回す（`[a, b, c, d].rotate_right(1)` は `[d, a, b, c]`）。k が長さを超えるとパニック
+    @track_caller
+    pub fn rotate_right(&mut self, k: usize) {
+        let n = self.len()
+        if k > n { panic("rotate_right: k {} out of range for length {}", k, n) }
+        reverse_range(self, 0, n - k)
+        reverse_range(self, n - k, n)
+        reverse_range(self, 0, n)
+    }
+    /// すべての要素を f() の値で置き換える（古い要素は drop する）
+    pub fn fill_with[F: FnMut() -> T](&mut self, mut f: F) {
+        let mut i = 0usize
+        while i < self.len() {
+            self[i] = f()
+            i += 1
+        }
+    }
+}
+
+impl[T: std.clone.Clone] []T {
+    /// すべての要素を value の複製で置き換える（古い要素は drop する。最後の要素には value そのものを移す）
+    pub fn fill(&mut self, value: T) {
+        let n = self.len()
+        if n == 0 { return }
+        let mut i = 0usize
+        while i + 1 < n {
+            self[i] = value.clone()
+            i += 1
+        }
+        self[n - 1] = value
+    }
+}
+
+impl[T: std.cmp.Ord] []T {
+    /// 並べ替え（不安定、作業領域を確保しない）
+    pub fn sort_unstable(&mut self) {
+        self.sort_unstable_by(ord_cmp[T])
+    }
+}
+
+/// v[a..b] を逆順にする
+fn reverse_range[T](v: &mut []T, a: usize, b: usize) {
+    let mut i = a
+    let mut j = b
+    while i + 1 < j {
+        j -= 1
+        v.swap(i, j)
+        i += 1
+    }
+}
+
+/// v[lo..hi] の内省ソート。大きい方の区間はループで、小さい方は再帰で扱うので再帰の深さは O(log n)
+fn intro_sort[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo0: usize, hi: usize, depth0: usize, cmp: &mut F) {
+    let mut lo = lo0
+    let mut hi = hi
+    let mut depth = depth0
+    while hi - lo > 16 {
+        if depth == 0 {
+            heap_sort(v, lo, hi, cmp)
+            return
+        }
+        depth -= 1
+        // 3つの中央値を基準値として v[lo] に置く
+        let mid = lo + (hi - lo) / 2
+        let last = hi - 1
+        if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        if cmp(&v[last], &v[mid]).is_lt() {
+            v.swap(last, mid)
+            if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        }
+        v.swap(lo, mid)
+        // Hoare の分割：基準値と等しい要素は両側で止まって交換されるので、等しい要素が多くても偏らない
+        let mut i = lo + 1
+        let mut j = last
+        loop {
+            while i <= j && cmp(&v[i], &v[lo]).is_lt() { i += 1 }
+            while i <= j && cmp(&v[j], &v[lo]).is_gt() { j -= 1 }
+            if i >= j { break }
+            v.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        v.swap(lo, j)
+        // v[lo..j] ≤ v[j] ≤ v[j+1..hi]
+        if j - lo < hi - (j + 1) {
+            intro_sort(v, lo, j, depth, cmp)
+            lo = j + 1
+        } else {
+            intro_sort(v, j + 1, hi, depth, cmp)
+            hi = j
+        }
+    }
+    // 短い区間は挿入ソート
+    let mut i = lo + 1
+    while i < hi {
+        let mut k = i
+        while k > lo && cmp(&v[k], &v[k - 1]).is_lt() {
+            v.swap(k - 1, k)
+            k -= 1
+        }
+        i += 1
+    }
+}
+
+/// v[lo..hi] のヒープソート
+fn heap_sort[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo: usize, hi: usize, cmp: &mut F) {
+    let n = hi - lo
+    let mut i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_down(v, lo, i, n, cmp)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        v.swap(lo, lo + end)
+        sift_down(v, lo, 0, end, cmp)
+    }
+}
+
+/// v[lo..lo+end] を最大ヒープとみて、root の要素を下へ沈める
+fn sift_down[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo: usize, root0: usize, end: usize, cmp: &mut F) {
+    let mut root = root0
+    loop {
+        let mut child = 2 * root + 1
+        if child >= end { break }
+        if child + 1 < end && cmp(&v[lo + child], &v[lo + child + 1]).is_lt() { child += 1 }
+        if !cmp(&v[lo + root], &v[lo + child]).is_lt() { break }
+        v.swap(lo + root, lo + child)
+        root = child
+    }
+}
+
 impl[T: std.cmp.Ord] std.cmp.Ord for []T {
     /// 辞書式順序
     fn cmp(&self, other: &[]T) -> std.cmp.Ordering {

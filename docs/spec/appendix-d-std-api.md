@@ -1226,6 +1226,22 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 - `pub fn starts_with(&self, p: &[]T) -> bool`
 
+**`impl[T] []T`**
+
+- `pub fn sort_unstable_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数で並べ替える（不安定）。作業領域を確保しない内省ソート（クイックソートの再帰が深くなればヒープソート、 短い区間は挿入ソート）で、最悪でも O(n log n)。要素は交換だけで動かすので、cmp がパニックしても要素は失われない
+- `pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（不安定）
+- `@track_caller pub fn rotate_left(&mut self, mid: usize)` — 先頭の mid 個を末尾へ回す（`[a, b, c, d].rotate_left(1)` は `[b, c, d, a]`）。mid が長さを超えるとパニック
+- `@track_caller pub fn rotate_right(&mut self, k: usize)` — 末尾の k 個を先頭へ回す（`[a, b, c, d].rotate_right(1)` は `[d, a, b, c]`）。k が長さを超えるとパニック
+- `pub fn fill_with[F: FnMut() -> T](&mut self, mut f: F)` — すべての要素を f() の値で置き換える（古い要素は drop する）
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `pub fn fill(&mut self, value: T)` — すべての要素を value の複製で置き換える（古い要素は drop する。最後の要素には value そのものを移す）
+
+**`impl[T: std.cmp.Ord] []T`**
+
+- `pub fn sort_unstable(&mut self)` — 並べ替え（不安定、作業領域を確保しない）
+
 **`impl[T: std.cmp.Ord] std.cmp.Ord for []T`**
 
 - `fn cmp(&self, other: &[]T) -> std.cmp.Ordering` — 辞書式順序

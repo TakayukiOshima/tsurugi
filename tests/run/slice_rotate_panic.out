@@ -1,0 +1,4 @@
+[1, 2, 3]
+panic at slice_rotate_panic.tsr:6:5: rotate_left: mid 4 out of range for length 3
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

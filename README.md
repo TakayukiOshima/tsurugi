@@ -170,7 +170,7 @@ cargo test --release
 - `@derive` はコンパイラが Tsurugi ソースを生成して通常の検査に通す方式。
 - `as` は Rust と同じ意味（設計書のサンプル `n as u16` と両立させるため）。
 - クロージャは外側の変数を捕捉できる（共有参照・可変参照・`move` による値、`Fn`/`FnMut`/`FnOnce`）。受け取る関数は単相化される。`dyn Trait` は vtable による動的ディスパッチで実装した。`dyn Fn`/`dyn FnMut`/`dyn FnOnce` も使え（vtable に呼出し口を置く）、`Box[dyn FnOnce() + Send]` のように自動トレイトを加えた `dyn` でスレッドへ仕事を送れる。
-- HashMap・HashSet は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。VecDeque は環状バッファ、BTreeMap・BTreeSet は最小次数 6 の B 木（`range` は `RangeBounds` で範囲を受け取る）、BinaryHeap は2分ヒープ。HashMap・BTreeMap は `entry` API を持ち、Vec・VecDeque・HashMap・HashSet・BTreeMap・BTreeSet は `extract_if` を持つ。反復子は `collect`（`FromIterator`）・`sum`・`product`・`chain`・`rev`（`DoubleEndedIterator`）・`filter_map`・`flat_map`・`flatten`・`take_while`・`skip_while`・`peekable`・`min`・`max` などを持ち、スライスは `windows`・`chunks`（両端から反復できる）と `concat`・`join` を持つ。
+- HashMap・HashSet は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。VecDeque は環状バッファ、BTreeMap・BTreeSet は最小次数 6 の B 木（`range` は `RangeBounds` で範囲を受け取る）、BinaryHeap は2分ヒープ。HashMap・BTreeMap は `entry` API を持ち、Vec・VecDeque・HashMap・HashSet・BTreeMap・BTreeSet は `extract_if` を持つ。反復子は `collect`（`FromIterator`）・`sum`・`product`・`chain`・`rev`（`DoubleEndedIterator`）・`filter_map`・`flat_map`・`flatten`・`take_while`・`skip_while`・`peekable`・`min`・`max` などを持ち、スライスは `windows`・`chunks`（両端から反復できる）・`concat`・`join`・`sort_unstable`（作業領域を使わない内省ソート）・`fill`・`rotate_left`・`rotate_right` を持つ。
 - レジストリはローカルのディレクトリ（`TSR_REGISTRY`）。秘密鍵は OS の鍵ストアではなく `~/.tsurugi/credentials`。
 - comptime では標準ライブラリ内の監査済み unsafe を実行可能とした（利用者コードの unsafe は不可）。
 
