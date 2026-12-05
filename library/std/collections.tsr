@@ -960,6 +960,51 @@ impl[T] VecDeque[T] {
             i += 1
         }
     }
+    /// 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
+    @track_caller
+    pub fn split_off(&mut self, at: usize) -> VecDeque[T] {
+        assert(at <= self.len, "VecDeque.split_off: index out of range")
+        let n = self.len - at
+        let mut other = VecDeque.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            match self.pop_back() {
+                Some(x) => other.push_front(x)
+                None => {}
+            }
+            i += 1
+        }
+        other
+    }
+    /// other の要素をすべて末尾へ移す。other は空になる
+    pub fn append(&mut self, other: &mut VecDeque[T]) {
+        loop {
+            match other.pop_front() {
+                Some(x) => self.push_back(x)
+                None => return
+            }
+        }
+    }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。
+    /// 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
+    @track_caller
+    pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T] {
+        let a = match r.start_bound() {
+            Bound.Included(x) => *x
+            Bound.Excluded(x) => *x + 1
+            Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            Bound.Included(x) => *x + 1
+            Bound.Excluded(x) => *x
+            Bound.Unbounded => self.len
+        }
+        assert(a <= b && b <= self.len, "VecDeque.drain: range out of bounds")
+        let mut tail = self.split_off(b)
+        let mid = self.split_off(a)
+        self.append(&mut tail)
+        DequeDrain { d: mid }
+    }
     /// 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
     pub fn as_slices(&self) -> (&[]T, &[]T) {
         if self.head + self.len <= self.cap {
@@ -1188,6 +1233,23 @@ impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
             None => self.second.next()
         }
     }
+}
+
+/// VecDeque.drain が取り除いた要素を先頭から値で返す反復子。使い残した要素は drop で解放される
+pub struct DequeDrain[T] {
+    d: VecDeque[T]
+}
+
+impl[T] DequeDrain[T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.d.len() }
+    /// 末尾から1つ返す
+    pub fn next_back(&mut self) -> Option[T] { self.d.pop_back() }
+}
+
+impl[T] std.iter.Iterator for DequeDrain[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.d.pop_front() }
 }
 
 /// VecDeque の要素を先頭から値で返す反復子
