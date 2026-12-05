@@ -204,6 +204,11 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         self.len = 0
         self.deleted = 0
     }
+    /// f が true を返す要素を取り除いて (キー, 値) で返す反復子。反復子が進んだ分だけ調べて取り除き、
+    /// 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
+    pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> ExtractIf['a, K, V, F] {
+        ExtractIf { map: self, i: 0, pred: f }
+    }
     /// f が false を返す要素を取り除く
     pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F) {
         let n = self.slots.len()
@@ -421,6 +426,77 @@ impl['a, K: Hash + Eq, V] VacantEntry['a, K, V] {
     }
 }
 
+impl[K: Hash + Eq, V] HashMap[K, V] {
+    /// 枠 i から先で、f が true を返す最初の要素を取り除いて返す。調べ終えた位置を i に残す
+    fn extract_next[F: FnMut(&K, &mut V) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[(K, V)] {
+        while *i < self.slots.len() {
+            let at = *i
+            *i += 1
+            let hit = match &mut self.slots[at] {
+                Slot.Full(k, v) => f(k, v)
+                _ => false
+            }
+            if hit {
+                let old = std.mem.replace(&mut self.slots[at], Slot.Deleted)
+                self.len -= 1
+                self.deleted += 1
+                match old {
+                    Slot.Full(k, v) => return Some((k, v))
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+    /// 枠 i から先で、f(キー) が true を返す最初の要素を取り除いてキーを返す
+    fn extract_next_key[F: FnMut(&K) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[K] {
+        while *i < self.slots.len() {
+            let at = *i
+            *i += 1
+            let hit = match &self.slots[at] {
+                Slot.Full(k, _) => f(k)
+                _ => false
+            }
+            if hit {
+                let old = std.mem.replace(&mut self.slots[at], Slot.Deleted)
+                self.len -= 1
+                self.deleted += 1
+                match old {
+                    Slot.Full(k, _) => return Some(k)
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+}
+
+/// HashMap.extract_if の反復子
+pub struct ExtractIf['a, K: Hash + Eq, V, F] {
+    map: &'a mut HashMap[K, V]
+    /// 次に調べる枠の位置
+    i: usize
+    pred: F
+}
+
+impl['a, K: Hash + Eq, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for ExtractIf['a, K, V, F] {
+    type Item = (K, V)
+    fn next(&mut self) -> Option[(K, V)] { self.map.extract_next(&mut self.i, &mut self.pred) }
+}
+
+/// HashSet.extract_if の反復子
+pub struct SetExtractIf['a, T: Hash + Eq, F] {
+    map: &'a mut HashMap[T, ()]
+    /// 次に調べる枠の位置
+    i: usize
+    pred: F
+}
+
+impl['a, T: Hash + Eq, F: FnMut(&T) -> bool] std.iter.Iterator for SetExtractIf['a, T, F] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.map.extract_next_key(&mut self.i, &mut self.pred) }
+}
+
 /// HashMap の (キー, 値) の参照を返す反復子
 pub struct Iter['a, K, V] {
     slots: &'a []Slot[K, V]
@@ -564,6 +640,11 @@ impl[T: Hash + Eq] HashSet[T] {
     pub fn iter(&self) -> SetIter[T] { SetIter { it: self.map.iter() } }
     /// f が false を返す値を取り除く
     pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) { self.map.retain(|k, _| f(k)) }
+    /// f が true を返す要素を取り除いて返す反復子。反復子が進んだ分だけ調べて取り除き、
+    /// 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
+    pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> SetExtractIf['a, T, F] {
+        SetExtractIf { map: &mut self.map, i: 0, pred: f }
+    }
     pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
         for x in items {
             let _ = self.insert(x)

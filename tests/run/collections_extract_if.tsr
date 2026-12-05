@@ -1,0 +1,52 @@
+// HashSet.extract_if・HashMap.extract_if：条件に合う要素を取り除いて返し、途中で手放すと残りは残る（§13.6）
+use std.collections.{HashMap, HashSet}
+
+fn sorted_i(v: Vec[i64]) -> Vec[i64] { let mut v = v; v.sort(); v }
+
+fn main() {
+    let mut s: HashSet[i64] = HashSet.from_iter(0..20)
+    let evens = sorted_i(s.extract_if(|x| *x % 2 == 0).to_vec())
+    println("{:?}", evens)
+    println("{:?} {}", sorted_i(s.iter().map(|x| *x).to_vec()), s.len())
+    // 途中で手放すと、まだ調べていない要素は残る
+    let taken = {
+        let mut it = s.extract_if(|x| *x > 4)
+        let a = it.next()
+        let b = it.next()
+        let mut n = 0
+        if a.is_some() { n += 1 }
+        if b.is_some() { n += 1 }
+        n
+    }
+    println("taken {} left {} contains-all-small {}", taken, s.len(), s.contains(&1) && s.contains(&3))
+    s.insert(100)
+    println("{}", s.contains(&100))
+
+    let mut words: HashSet[String] = HashSet.new()
+    for w in "a bb ccc dd e".split(" ") { words.insert(w.to_string()); }
+    let mut long: Vec[String] = words.extract_if(|w| w.len() >= 2).to_vec()
+    long.sort()
+    let mut rest: Vec[&String] = words.iter().to_vec()
+    rest.sort()
+    println("{:?} {:?}", long, rest)
+
+    let mut m: HashMap[String, i64] = HashMap.new()
+    for (i, w) in ["x", "y", "z", "w"].iter().enumerate() { m.insert(w.to_string(), i as i64); }
+    let mut out: Vec[(String, i64)] = m.extract_if(|k, v| { *v *= 10; k.as_str() != "y" && *v >= 10 }).to_vec()
+    out.sort_by(|a, b| a.0.cmp(&b.0))
+    println("{:?}", out)
+    let mut left: Vec[(&String, &i64)] = m.iter().to_vec()
+    left.sort_by(|a, b| a.0.cmp(b.0))
+    println("{:?} {}", left, m.len())
+    // 取り除いた後も挿入・検索が正しい（削除済みの印が残る）
+    let mut big: HashMap[i64, i64] = HashMap.new()
+    for i in 0..600i64 { big.insert(i, i * i); }
+    let gone = big.extract_if(|k, _| *k % 3 != 0).count()
+    for i in 600..800i64 { big.insert(i, 0); }
+    let mut ok = true
+    for i in 0..800i64 {
+        let want = i >= 600 || i % 3 == 0
+        if big.contains_key(&i) != want { ok = false }
+    }
+    println("{} {} {}", gone, big.len(), ok)
+}
