@@ -1878,6 +1878,12 @@ impl[K: Ord, V] BTreeMap[K, V] {
             }
         }
     }
+    /// f が true を返す要素を取り除いて (キー, 値) をキーの昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、
+    /// 途中で手放すと、まだ調べていない要素は残る
+    pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> BTreeExtractIf['a, K, V, F] {
+        let rest = std.mem.replace(self, BTreeMap.new())
+        BTreeExtractIf { map: self, rest: rest, pred: f }
+    }
     /// キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
     pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V] {
         let moved = self.extract_bounds(Bound.Included(k), Bound.Unbounded)
@@ -2226,6 +2232,59 @@ impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRangeM
     }
 }
 
+/// BTreeMap.extract_if の反復子。調べる前の要素を rest に移しておき、残す要素は昇順に表へ戻す。
+/// 手放すときに、まだ調べていない要素を表へ戻す
+pub struct BTreeExtractIf['a, K: Ord, V, F] {
+    map: &'a mut BTreeMap[K, V]
+    rest: BTreeMap[K, V]
+    pred: F
+}
+
+impl['a, K: Ord, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for BTreeExtractIf['a, K, V, F] {
+    type Item = (K, V)
+    fn next(&mut self) -> Option[(K, V)] {
+        loop {
+            match self.rest.pop_first() {
+                Some((k, mut v)) => {
+                    if (self.pred)(&k, &mut v) { return Some((k, v)) }
+                    let _ = self.map.insert(k, v)
+                }
+                None => return None
+            }
+        }
+    }
+}
+
+impl['a, K: Ord, V, F] std.ops.Drop for BTreeExtractIf['a, K, V, F] {
+    fn drop(&mut self) { self.map.append(&mut self.rest) }
+}
+
+/// BTreeSet.extract_if の反復子
+pub struct BTreeSetExtractIf['a, T: Ord, F] {
+    map: &'a mut BTreeMap[T, ()]
+    rest: BTreeMap[T, ()]
+    pred: F
+}
+
+impl['a, T: Ord, F: FnMut(&T) -> bool] std.iter.Iterator for BTreeSetExtractIf['a, T, F] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        loop {
+            match self.rest.pop_first() {
+                Some((k, _)) => {
+                    if (self.pred)(&k) { return Some(k) }
+                    let _ = self.map.insert(k, ())
+                }
+                None => return None
+            }
+        }
+    }
+}
+
+impl['a, T: Ord, F] std.ops.Drop for BTreeSetExtractIf['a, T, F] {
+    fn drop(&mut self) { self.map.append(&mut self.rest) }
+}
+
 /// BTreeMap の値の可変参照をキーの昇順に返す反復子
 pub struct BTreeValuesMut['a, K, V] {
     it: BTreeIterMut['a, K, V]
@@ -2410,6 +2469,12 @@ impl[T: Ord] BTreeSet[T] {
     }
     /// other の要素をすべて移す。other は空になる
     pub fn append(&mut self, other: &mut BTreeSet[T]) { self.map.append(&mut other.map) }
+    /// f が true を返す要素を取り除いて昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、
+    /// 途中で手放すと、まだ調べていない要素は残る
+    pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> BTreeSetExtractIf['a, T, F] {
+        let rest = std.mem.replace(&mut self.map, BTreeMap.new())
+        BTreeSetExtractIf { map: &mut self.map, rest: rest, pred: f }
+    }
     /// x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
     pub fn split_off(&mut self, x: &T) -> BTreeSet[T] { BTreeSet { map: self.map.split_off(x) } }
     /// 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
