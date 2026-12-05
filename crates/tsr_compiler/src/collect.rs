@@ -488,18 +488,12 @@ impl Tcx {
 
     /// base.Name の関連型を解決する
     pub fn lower_assoc_projection(&self, scope: &TyScope, base: Ty, name: &ast::Ident) -> Ty {
-        // impl の中の Self.Name
-        if let Some(imp) = scope.in_impl {
-            if Some(&base) == scope.self_ty.as_ref() {
-                if let Some(d) = self.impls[&imp].items.get(&name.name) {
-                    if self.def(*d).kind == DefKind::AssocTy {
-                        if let DefAst::TypeAlias(a) = &self.def(*d).ast {
-                            if let Some(t) = &a.ty {
-                                return self.lower_ty(scope, t, &mut Elided::Erased, &mut Holes::Forbid);
-                            }
-                        }
-                    }
-                }
+        // impl の中の Self.Name。`impl[I: Iterator] IntoIterator for I { type Item = I.Item }` のように
+        // Self が型引数のときは、境界からの解決を先にする（そうしないと I.Item が自分自身を指して循環する）
+        let self_is_param = matches!(base.kind(), TyKind::Param(..));
+        if !self_is_param {
+            if let Some(t) = self.impl_assoc_alias(scope, &base, name) {
+                return t;
             }
         }
         // 境界から探す：トレイト内の Self、または T: Trait
@@ -535,6 +529,11 @@ impl Tcx {
                 break;
             }
         }
+        if self_is_param {
+            if let Some(t) = self.impl_assoc_alias(scope, &base, name) {
+                return t;
+            }
+        }
         // 具体型の関連型：既知の impl から探す
         if !base.has_params() {
             for imps in self.trait_impls.values() {
@@ -555,6 +554,24 @@ impl Tcx {
                 .span(name.span),
         );
         Ty::error()
+    }
+
+    /// impl の中で `Self.Name`（base が impl の Self 型）を、その impl の `type Name = …` で解決する
+    fn impl_assoc_alias(&self, scope: &TyScope, base: &Ty, name: &ast::Ident) -> Option<Ty> {
+        let imp = scope.in_impl?;
+        if Some(base) != scope.self_ty.as_ref() {
+            return None;
+        }
+        let d = self.impls[&imp].items.get(&name.name)?;
+        if self.def(*d).kind != DefKind::AssocTy {
+            return None;
+        }
+        if let DefAst::TypeAlias(a) = &self.def(*d).ast {
+            if let Some(t) = &a.ty {
+                return Some(self.lower_ty(scope, t, &mut Elided::Erased, &mut Holes::Forbid));
+            }
+        }
+        None
     }
 
     /// 境界 `self_ty: Trait[Args, Name = Ty, …]` を述語にする。関連型の束縛は Projection 述語になる

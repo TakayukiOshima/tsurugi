@@ -1,0 +1,9 @@
+// expect: error E2020
+// §13.6 BTreeMap のキーは Ord を実装しなければならない
+use std.collections.BTreeMap
+@derive(Eq)
+struct P { x: i32 }
+fn main() {
+    let mut m = BTreeMap.new()
+    let _ = m.insert(P { x: 1 }, 1)
+}

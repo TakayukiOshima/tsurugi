@@ -1,0 +1,108 @@
+// BTreeMap と BTreeSet：順序付きの反復、範囲、分割と併合を伴う挿入・削除（§13.6）
+use std.collections.{BTreeMap, BTreeSet}
+use std.ops.Bound
+
+/// 昇順に並んでいて、len と数が合うことを確かめる
+fn check[K: Ord, V](m: &BTreeMap[K, V]) -> usize {
+    let mut n = 0usize
+    let mut prev: Option[&K] = None
+    for (k, _) in m {
+        if let Some(p) = prev { assert(p.cmp(k) == std.cmp.Ordering.Less, "order") }
+        prev = Some(k)
+        n += 1
+    }
+    assert(n == m.len(), "len")
+    n
+}
+
+fn in_range(k: i64, lo: &Bound[i64], hi: &Bound[i64]) -> bool {
+    let a = match lo { Bound.Included(x) => k >= *x, Bound.Excluded(x) => k > *x, Bound.Unbounded => true }
+    let b = match hi { Bound.Included(x) => k <= *x, Bound.Excluded(x) => k < *x, Bound.Unbounded => true }
+    a && b
+}
+
+fn mk(t: i64, v: i64) -> Bound[i64] {
+    if t == 0 { Bound.Included(v) } else if t == 1 { Bound.Excluded(v) } else { Bound.Unbounded }
+}
+
+fn main() {
+    let mut m: BTreeMap[i64, i64] = BTreeMap.new()
+    let mut x = 7i64
+    for i in 0..1500 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        m.insert(x % 500, i)
+    }
+    println("len {}", check(&m))
+    // 範囲を全探索と照合する
+    let all: Vec[i64] = m.keys().map(|k| *k).to_vec()
+    let mut cases = 0
+    for lt in 0..3i64 {
+        for ht in 0..3i64 {
+            let mut lv = -3i64
+            while lv < 505 {
+                let mut hv = lv - 2
+                while hv < 505 {
+                    let (lo, hi) = (mk(lt, lv), mk(ht, hv))
+                    let want: Vec[i64] = all.iter().filter(|k| in_range(**k, &lo, &hi)).map(|k| *k).to_vec()
+                    let got: Vec[i64] = m.range((lo, hi)).map(|(k, _)| *k).to_vec()
+                    assert(want == got, "range mismatch")
+                    cases += 1
+                    hv += 97
+                }
+                lv += 61
+            }
+        }
+    }
+    println("range cases {}", cases)
+    let mut removed = 0
+    for j in 0..500i64 {
+        if j % 3 != 0 { if m.remove(&j).is_some() { removed += 1 } }
+    }
+    println("removed {} left {}", removed, check(&m))
+    println("first {:?} last {:?}", m.first_key_value(), m.last_key_value())
+    let r: Vec[(&i64, &i64)] = m.range(100..120).to_vec()
+    println("{:?}", r)
+    let ks: Vec[&i64] = m.keys().take(5).to_vec()
+    println("{:?}", ks)
+    let r2: Vec[&i64] = m.range(490..).map(|(k, _)| k).to_vec()
+    let r3: Vec[&i64] = m.range(..=6).map(|(k, _)| k).to_vec()
+    println("{:?} {:?}", r2, r3)
+    println("{:?} {:?}", m.pop_first(), m.pop_last())
+    m.retain(|k, v| { *v = 0; *k < 40 })
+    println("{:?}", m)
+    let c = m.clone()
+    println("eq {} contains 3 {} get 4 {:?}", c == m, m.contains_key(&3), m.get(&4))
+    if let Some(v) = m.get_mut(&3) { *v = 33 }
+    println("{:?} {}", m.remove_entry(&3), c == m)
+    for k in 0..500i64 { m.remove(&k) }
+    println("empty {} {} {:?}", m.len(), m.is_empty(), m.first_key_value())
+
+    let mut s: BTreeMap[String, i64] = BTreeMap.new()
+    for w in ["pear", "apple", "fig", "apple"].iter() {
+        match s.get_mut(&w.to_string()) {
+            Some(v) => *v += 1
+            None => { let _ = s.insert(w.to_string(), 1) }
+        }
+    }
+    println("{:?}", s)
+    for (k, v) in s { print("{}={} ", k, v) }
+    println("")
+
+    let mut a: BTreeSet[i32] = BTreeSet.from([5, 1, 9, 3, 7].to_vec())
+    let b: BTreeSet[i32] = BTreeSet.from_iter(3..8)
+    println("{:?} {:?}", a, b)
+    println("u {:?}", a.union(&b))
+    println("i {:?}", a.intersection(&b))
+    println("d {:?}", a.difference(&b))
+    println("s {:?}", a.symmetric_difference(&b))
+    println("{} {} {:?} {:?}", a.insert(4), a.insert(4), a.first(), a.last())
+    let rr: Vec[&i32] = a.range(3..=7).to_vec()
+    println("{:?} sub {}", rr, BTreeSet.from([3, 4].to_vec()).is_subset(&a))
+    for v in a { print("{} ", v) }
+    println("")
+    let mut big: BTreeSet[i32] = BTreeSet.new()
+    for i in 0..500 { big.insert((i * 37) % 500); }
+    let mut n = 0
+    while let Some(v) = big.pop_last() { assert(v == 499 - n, "pop order"); n += 1 }
+    println("popped {}", n)
+}

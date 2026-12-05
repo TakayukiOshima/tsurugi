@@ -10,7 +10,7 @@ use crate::ty::*;
 use infer::{InferTables, VarKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use traits::{ParamEnv, SelectResult, Selection};
+use traits::{ParamEnv, SelectResult};
 use tsr_diag::{Diagnostic, Span};
 use tsr_syntax::ast::{BinOp, Lit, UnOp};
 
@@ -610,7 +610,22 @@ impl<'a> FnCtxt<'a> {
                             }
                         }
                     }
-                    Ok(None) => self.pending_eq.push((tr, s, a, want, span)),
+                    Ok(None) => {
+                        // impl が1つに決まらない：束縛した型と合う impl がただ1つなら、それに決める
+                        let w = self.tcx.normalize(&mut self.inf, &self.env, &want);
+                        let w = self.inf.resolve(&w);
+                        if !matches!(w.kind(), TyKind::Infer(_)) {
+                            // 推論変数が実際に埋まったときだけ進んだとみなす（埋まらなければ繰り返さない）
+                            let before: Vec<Ty> = s.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+                            if self.tcx.guide_projection(&mut self.inf, &self.env, tr, &s, a, &w, 0) {
+                                let after: Vec<Ty> = s.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+                                if before != after {
+                                    progress = true;
+                                }
+                            }
+                        }
+                        self.pending_eq.push((tr, s, a, want, span))
+                    }
                     // トレイトを実装しない：トレイトの義務の側で報告する
                     Err(()) => progress = true,
                 }
@@ -1427,6 +1442,7 @@ impl<'a> FnCtxt<'a> {
             }
         }
         traits_with.sort();
+        let mut ambiguous = vec![];
         for (tr, m) in traits_with {
             let mut probe = self.inf.clone();
             let tsub = self.tcx.fresh_substs_for(&mut probe, tr);
@@ -1441,8 +1457,19 @@ impl<'a> FnCtxt<'a> {
                     self.res.callees.insert(e, (m, substs.clone()));
                     return Ty::new(TyKind::FnDef(m, substs));
                 }
+                SelectResult::Ambiguous => ambiguous.push((m, probe, tsub_v)),
                 _ => continue,
             }
+        }
+        // 型引数が未確定で実装を決められない（`HashSet.from(v)` の HashSet[_]）が、候補のトレイトが1つなら
+        // それを使い、実装の選択は引数の型が決まった後に行う
+        if ambiguous.len() == 1 {
+            let (m, probe, tsub_v) = ambiguous.pop().unwrap();
+            self.inf = probe;
+            let substs = self.own_substs_with(m, &tsub_v, ga, span);
+            self.register_predicates(m, &substs, span);
+            self.res.callees.insert(e, (m, substs.clone()));
+            return Ty::new(TyKind::FnDef(m, substs));
         }
         if !ty.has_error() {
             self.err(
@@ -2486,6 +2513,11 @@ impl<'a> FnCtxt<'a> {
             Ty::error()
         } else if let Some(t) = int_range_elem {
             t
+        } else if let Some((_, s)) = &into_iter {
+            // IntoIterator の Item（`I: IntoIterator[Item = T]` の境界からも求まる。具体的な型では IntoIter.Item と同じ）
+            let td = &self.tcx.traits[&into_tr];
+            let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;
+            self.normalize(&Ty::new(TyKind::Projection(into_tr, s.clone(), ad)))
         } else {
             let td = &self.tcx.traits[&iter_tr];
             let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;

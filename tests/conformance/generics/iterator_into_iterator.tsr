@@ -1,0 +1,18 @@
+// expect: ok
+// §8.11 反復子はそれ自身が IntoIterator。IntoIterator[Item = T] を取る関数に範囲や反復子を渡せる。
+// 整数リテラルの型は、関連型の束縛と合う impl がただ1つならそこから決まる
+use std.collections.{BTreeSet, HashSet, VecDeque}
+fn total[I: IntoIterator[Item = i64]](items: I) -> i64 {
+    let mut t = 0
+    for x in items { t += x }
+    t
+}
+fn main() {
+    let a = total(0..10)
+    let b = total([1i64, 2, 3].to_vec().into_iter().map(|x| x * 2))
+    let s: HashSet[u8] = HashSet.from_iter(0..3)
+    let mut q: VecDeque[i64] = VecDeque.new()
+    q.extend(5..8)
+    let t: BTreeSet[u16] = BTreeSet.from_iter(1..=4)
+    let _ = (a, b, s.len(), q.len(), t.len())
+}
