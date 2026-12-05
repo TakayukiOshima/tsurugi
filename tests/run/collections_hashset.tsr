@@ -1,0 +1,47 @@
+// HashSet と HashMap の反復・集合演算（§13.6）
+use std.collections.{HashMap, HashSet}
+
+/// 反復の順序は定めないので、並べ替えて比べる
+fn sorted(it: Vec[&i64]) -> Vec[i64] {
+    let mut v: Vec[i64] = it.iter().map(|x| **x).to_vec()
+    v.sort()
+    v
+}
+
+fn main() {
+    let mut a: HashSet[i64] = HashSet.new()
+    for i in 0..10 { a.insert(i) }
+    println("{} {} {}", a.insert(3), a.len(), a.contains(&4))
+    let b = HashSet.from_iter(5..15)
+    println("{:?}", sorted(a.intersection(&b).to_vec()))
+    println("{:?}", sorted(a.union(&b).to_vec()))
+    println("{:?}", sorted(a.difference(&b).to_vec()))
+    println("{:?}", sorted(a.symmetric_difference(&b).to_vec()))
+    println("{} {} {}", a.is_subset(&b), HashSet.from([6i64, 7].to_vec()).is_subset(&b), a.is_disjoint(&HashSet.from_iter(20..30)))
+    a.retain(|x| *x % 2 == 0)
+    println("{:?} {} {}", sorted(a.iter().to_vec()), a.remove(&2), a.remove(&2))
+    let c: HashSet[i64] = HashSet.from([1i64].to_vec())
+    println("{:?} {}", c, c == c.clone())
+    let mut words: HashSet[String] = HashSet.new()
+    for w in "a b a c b".split(" ") { words.insert(w.to_string()) }
+    println("{}", words.len())
+    let mut n = 0
+    for w in &words { n += w.len() }
+    for w in words { n += w.len() }
+    println("{}", n)
+
+    let mut m: HashMap[String, i64] = HashMap.new()
+    m.insert("x".to_string(), 1)
+    println("{:?}", m)
+    m.extend([("y".to_string(), 2), ("z".to_string(), 3)].to_vec())
+    m.retain(|k, v| { *v *= 10; k.as_str() != "y" })
+    let mut vs: Vec[i64] = m.values().map(|v| *v).to_vec()
+    vs.sort()
+    println("{:?} {}", vs, m == m.clone())
+    let mut tot = 0
+    for (_, v) in &m { tot += *v }
+    let mut ks: Vec[String] = Vec.new()
+    for (k, v) in m { ks.push(format("{}{}", k, v + tot)) }
+    ks.sort()
+    println("{:?}", ks)
+}

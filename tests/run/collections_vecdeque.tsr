@@ -1,0 +1,42 @@
+// VecDeque：両端への追加と取り出し、添字、回転、反復（§13.6）
+use std.collections.VecDeque
+
+fn main() {
+    let mut d: VecDeque[i32] = VecDeque.new()
+    for i in 0..10 {
+        if i % 2 == 0 { d.push_back(i) } else { d.push_front(i) }
+    }
+    println("{:?} len={} cap={}", d, d.len(), d.capacity())
+    println("front={:?} back={:?}", d.front(), d.back())
+    d.insert(3, 100)
+    println("{:?}", d)
+    println("{:?}", d.remove(5))
+    println("{:?}", d)
+    d[0] = -1
+    for x in d.iter_mut() { *x *= 2 }
+    println("{:?} d[2]={}", d, d[2])
+    d.rotate_left(3)
+    println("{:?}", d)
+    d.retain(|x| *x % 4 == 0)
+    println("{:?} contains 8? {}", d, d.contains(&8))
+    let rv: Vec[&i32] = d.iter().rev().to_vec()
+    println("{:?}", rv)
+    let mut s: VecDeque[String] = VecDeque.from(["a".to_string(), "b".to_string()].to_vec())
+    s.push_front("z".to_string())
+    let t = s.clone()
+    println("{:?} eq={}", t, t == s)
+    while let Some(x) = s.pop_back() { print("{} ", x) }
+    println("")
+    let mut sum = 0
+    for x in &d { sum += *x }
+    for x in &mut d { *x += 1 }
+    println("sum={} {:?}", sum, d)
+    let v = d.into_vec()
+    println("{:?}", v)
+    let e: VecDeque[i32] = VecDeque.from_iter(0..5)
+    for x in e { print("{} ", x) }
+    println("")
+    let mut q = VecDeque.new()
+    for i in 0..1000 { q.push_back(i); if i % 3 == 0 { let _ = q.pop_front() } }
+    println("{} {:?} {:?}", q.len(), q.front(), q.back())
+}

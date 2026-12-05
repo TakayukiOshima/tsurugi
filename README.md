@@ -82,7 +82,7 @@ crates/
                 → drop 展開 → 単相化 → LLVM IR / Cranelift、MIR インタプリタ（comptime・UB 検出）
   tsr_fmt       フォーマッタ
   tsr_driver    tsr コマンド、マニフェスト・ロックファイル、レジストリ、LSP
-library/std     標準ライブラリ（Tsurugi で記述、約3,700行）
+library/std     標準ライブラリ（Tsurugi で記述、約8,000行）
 runtime/        C ランタイム（OS とのやり取りのみ）
 locales/        日英メッセージカタログ・エラー説明
 tests/          適合テスト・借用検査の反例集・UI スナップショット・差分テスト
@@ -170,7 +170,7 @@ cargo test --release
 - `@derive` はコンパイラが Tsurugi ソースを生成して通常の検査に通す方式。
 - `as` は Rust と同じ意味（設計書のサンプル `n as u16` と両立させるため）。
 - クロージャは外側の変数を捕捉できる（共有参照・可変参照・`move` による値、`Fn`/`FnMut`/`FnOnce`）。受け取る関数は単相化される。`dyn Trait` は vtable による動的ディスパッチで実装した。`dyn Fn`/`dyn FnMut`/`dyn FnOnce` も使え（vtable に呼出し口を置く）、`Box[dyn FnOnce() + Send]` のように自動トレイトを加えた `dyn` でスレッドへ仕事を送れる。
-- HashMap は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。
+- HashMap・HashSet は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。VecDeque は環状バッファ、BTreeMap・BTreeSet は最小次数 6 の B 木（`range` は `RangeBounds` で範囲を受け取る）。
 - レジストリはローカルのディレクトリ（`TSR_REGISTRY`）。秘密鍵は OS の鍵ストアではなく `~/.tsurugi/credentials`。
 - comptime では標準ライブラリ内の監査済み unsafe を実行可能とした（利用者コードの unsafe は不可）。
 

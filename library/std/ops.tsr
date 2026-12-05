@@ -113,3 +113,61 @@ impl[T: std.cmp.Ord] Range[T] {
 impl[T: std.cmp.Ord] RangeInclusive[T] {
     pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.le(&self.end) }
 }
+
+/// 範囲の端（BTreeMap.range などで使う）
+@derive(Debug, Clone, Copy, Eq)
+pub enum Bound[T] {
+    /// 端の値を含む
+    Included(T)
+    /// 端の値を含まない
+    Excluded(T)
+    /// 端がない
+    Unbounded
+}
+
+/// 範囲の両端を返す。`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..` が実装する
+pub trait RangeBounds[T] {
+    fn start_bound(&self) -> Bound[&T]
+    fn end_bound(&self) -> Bound[&T]
+}
+impl[T] RangeBounds[T] for Range[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Excluded(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeInclusive[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Included(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeFrom[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Unbounded }
+}
+impl[T] RangeBounds[T] for RangeTo[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Excluded(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeToInclusive[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Included(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeFull {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Unbounded }
+}
+/// `(下限, 上限)` の組も範囲として使える（`(Bound.Excluded(a), Bound.Included(b))` など）
+impl[T] RangeBounds[T] for (Bound[T], Bound[T]) {
+    fn start_bound(&self) -> Bound[&T] {
+        match &self.0 {
+            Bound.Included(x) => Bound.Included(x)
+            Bound.Excluded(x) => Bound.Excluded(x)
+            Bound.Unbounded => Bound.Unbounded
+        }
+    }
+    fn end_bound(&self) -> Bound[&T] {
+        match &self.1 {
+            Bound.Included(x) => Bound.Included(x)
+            Bound.Excluded(x) => Bound.Excluded(x)
+            Bound.Unbounded => Bound.Unbounded
+        }
+    }
+}

@@ -1,6 +1,12 @@
-//! コレクション：HashMap（開番地法・線形探索。v0.1 の簡易実装）
+//! コレクション（§13.6）
+//!
+//! - HashMap・HashSet：開番地法（線形探索）のハッシュ表
+//! - VecDeque：環状バッファによる両端キュー
+//! - BTreeMap・BTreeSet：B 木による順序付きの表と集合
 
 use std.hash.{Hash, Hasher}
+use std.cmp.Ordering
+use std.ops.Bound
 
 enum Slot[K, V] {
     Empty
@@ -183,6 +189,1412 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
     }
 }
 
+impl[K: Hash + Eq, V] HashMap[K, V] {
+    /// (キー, 値) の参照を返す反復子（順序は定めない）
+    pub fn iter(&self) -> Iter[K, V] {
+        Iter { slots: self.slots.as_slice(), i: 0 }
+    }
+    /// 値の参照を返す反復子
+    pub fn values(&self) -> Values[K, V] {
+        Values { it: self.iter() }
+    }
+    /// すべての要素を取り除く
+    pub fn clear(&mut self) {
+        self.slots = Vec.new()
+        self.len = 0
+        self.deleted = 0
+    }
+    /// f が false を返す要素を取り除く
+    pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F) {
+        let n = self.slots.len()
+        let mut i = 0usize
+        while i < n {
+            let keep = match &mut self.slots[i] {
+                Slot.Full(k, v) => f(k, v)
+                _ => true
+            }
+            if !keep {
+                self.slots[i] = Slot.Deleted
+                self.len -= 1
+                self.deleted += 1
+            }
+            i += 1
+        }
+    }
+    /// 反復子の要素をすべて挿入する
+    pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I) {
+        for (k, v) in items {
+            let _ = self.insert(k, v)
+        }
+    }
+}
+
 impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V] {
     fn default() -> HashMap[K, V] { HashMap.new() }
+}
+
+/// HashMap の (キー, 値) の参照を返す反復子
+pub struct Iter['a, K, V] {
+    slots: &'a []Slot[K, V]
+    i: usize
+}
+
+impl['a, K, V] std.iter.Iterator for Iter['a, K, V] {
+    type Item = (&'a K, &'a V)
+    fn next(&mut self) -> Option[(&'a K, &'a V)] {
+        while self.i < self.slots.len() {
+            let i = self.i
+            self.i += 1
+            match &self.slots[i] {
+                Slot.Full(k, v) => return Some((k, v))
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// HashMap の値の参照を返す反復子
+pub struct Values['a, K, V] {
+    it: Iter['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for Values['a, K, V] {
+    type Item = &'a V
+    fn next(&mut self) -> Option[&'a V] {
+        match self.it.next() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
+/// HashMap の要素を値で返す反復子
+pub struct IntoIter[K, V] {
+    it: std.vec.IntoIter[Slot[K, V]]
+}
+
+impl[K, V] std.iter.Iterator for IntoIter[K, V] {
+    type Item = (K, V)
+    fn next(&mut self) -> Option[(K, V)] {
+        loop {
+            match self.it.next() {
+                Some(Slot.Full(k, v)) => return Some((k, v))
+                Some(_) => {}
+                None => return None
+            }
+        }
+    }
+}
+
+impl[K: Hash + Eq, V] std.iter.IntoIterator for HashMap[K, V] {
+    type Item = (K, V)
+    type IntoIter = IntoIter[K, V]
+    fn into_iter(self) -> IntoIter[K, V] { IntoIter { it: self.slots.into_iter() } }
+}
+
+impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a HashMap[K, V] {
+    type Item = (&'a K, &'a V)
+    type IntoIter = Iter['a, K, V]
+    fn into_iter(self) -> Iter['a, K, V] { self.iter() }
+}
+
+impl[K: Hash + Eq + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for HashMap[K, V] {
+    fn clone(&self) -> HashMap[K, V] {
+        let mut m = HashMap.new()
+        for (k, v) in self.iter() {
+            let _ = m.insert(k.clone(), v.clone())
+        }
+        m
+    }
+}
+
+impl[K: Hash + Eq, V: Eq] Eq for HashMap[K, V] {
+    fn eq(&self, other: &HashMap[K, V]) -> bool {
+        if self.len != other.len { return false }
+        for (k, v) in self.iter() {
+            match other.get(k) {
+                Some(w) => if !(*v == *w) { return false }
+                None => return false
+            }
+        }
+        true
+    }
+}
+
+impl[K: Hash + Eq + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for HashMap[K, V] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_map(self.iter(), f) }
+}
+
+/// `{k: v, …}` の形で書く
+fn fmt_map['a, K: std.fmt.Debug + 'a, V: std.fmt.Debug + 'a, I: std.iter.Iterator[Item = (&'a K, &'a V)]](it: I, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+    f.write_str("{")?
+    let mut first = true
+    for (k, v) in it {
+        if !first { f.write_str(", ")? }
+        first = false
+        std.fmt.Debug.fmt(k, f)?
+        f.write_str(": ")?
+        std.fmt.Debug.fmt(v, f)?
+    }
+    f.write_str("}")
+}
+
+/// `{a, b, …}` の形で書く
+fn fmt_set['a, T: std.fmt.Debug + 'a, I: std.iter.Iterator[Item = &'a T]](it: I, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+    f.write_str("{")?
+    let mut first = true
+    for x in it {
+        if !first { f.write_str(", ")? }
+        first = false
+        std.fmt.Debug.fmt(x, f)?
+    }
+    f.write_str("}")
+}
+
+// ---------------------------------------------------------------- HashSet
+
+/// 重複のない値の集合。`T: Hash + Eq`。挿入・検索・削除は平均 O(1)、反復の順序は定めない
+pub struct HashSet[T: Hash + Eq] {
+    map: HashMap[T, ()]
+}
+
+impl[T: Hash + Eq] HashSet[T] {
+    pub fn new() -> HashSet[T] { HashSet { map: HashMap.new() } }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    /// 値を加える。新しく加えたら true（既にあれば何もせず false）
+    pub fn insert(&mut self, v: T) -> bool {
+        if self.map.contains_key(&v) { return false }
+        let _ = self.map.insert(v, ())
+        true
+    }
+    pub fn contains(&self, v: &T) -> bool { self.map.contains_key(v) }
+    /// 値を取り除く。あれば true
+    pub fn remove(&mut self, v: &T) -> bool { self.map.remove(v).is_some() }
+    pub fn clear(&mut self) { self.map.clear() }
+    pub fn iter(&self) -> SetIter[T] { SetIter { it: self.map.iter() } }
+    /// f が false を返す値を取り除く
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) { self.map.retain(|k, _| f(k)) }
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items {
+            let _ = self.insert(x)
+        }
+    }
+    /// Vec などの反復できる値から作る
+    pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T] {
+        let mut s = HashSet.new()
+        s.extend(items)
+        s
+    }
+    /// self か other の少なくとも一方にある値（和集合）
+    pub fn union['a](&'a self, other: &'a HashSet[T]) -> Union['a, T] {
+        Union { a: self.iter(), b: other.iter(), a_set: self }
+    }
+    /// self と other の両方にある値（積集合）
+    pub fn intersection['a](&'a self, other: &'a HashSet[T]) -> Intersection['a, T] {
+        Intersection { it: self.iter(), other: other }
+    }
+    /// self にあって other にない値（差集合）
+    pub fn difference['a](&'a self, other: &'a HashSet[T]) -> Difference['a, T] {
+        Difference { it: self.iter(), other: other }
+    }
+    /// 一方だけにある値（対称差）
+    pub fn symmetric_difference['a](&'a self, other: &'a HashSet[T]) -> SymmetricDifference['a, T] {
+        SymmetricDifference { a: self.difference(other), b: other.difference(self) }
+    }
+    pub fn is_subset(&self, other: &HashSet[T]) -> bool {
+        if self.len() > other.len() { return false }
+        for x in self.iter() {
+            if !other.contains(x) { return false }
+        }
+        true
+    }
+    pub fn is_superset(&self, other: &HashSet[T]) -> bool { other.is_subset(self) }
+    pub fn is_disjoint(&self, other: &HashSet[T]) -> bool {
+        for x in self.iter() {
+            if other.contains(x) { return false }
+        }
+        true
+    }
+}
+
+impl[T: Hash + Eq] std.default.Default for HashSet[T] {
+    fn default() -> HashSet[T] { HashSet.new() }
+}
+
+impl[T: Hash + Eq] Eq for HashSet[T] {
+    fn eq(&self, other: &HashSet[T]) -> bool { self.len() == other.len() && self.is_subset(other) }
+}
+
+impl[T: Hash + Eq + std.clone.Clone] std.clone.Clone for HashSet[T] {
+    fn clone(&self) -> HashSet[T] { HashSet { map: self.map.clone() } }
+}
+
+impl[T: Hash + Eq + std.fmt.Debug] std.fmt.Debug for HashSet[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_set(self.iter(), f) }
+}
+
+impl[T: Hash + Eq] std.convert.From[Vec[T]] for HashSet[T] {
+    fn from(v: Vec[T]) -> HashSet[T] { HashSet.from_iter(v) }
+}
+
+/// HashSet の値の参照を返す反復子
+pub struct SetIter['a, T] {
+    it: Iter['a, T, ()]
+}
+
+impl['a, T] std.iter.Iterator for SetIter['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+/// HashSet の値を値で返す反復子
+pub struct SetIntoIter[T] {
+    it: IntoIter[T, ()]
+}
+
+impl[T] std.iter.Iterator for SetIntoIter[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+impl[T: Hash + Eq] std.iter.IntoIterator for HashSet[T] {
+    type Item = T
+    type IntoIter = SetIntoIter[T]
+    fn into_iter(self) -> SetIntoIter[T] { SetIntoIter { it: self.map.into_iter() } }
+}
+
+impl['a, T: Hash + Eq] std.iter.IntoIterator for &'a HashSet[T] {
+    type Item = &'a T
+    type IntoIter = SetIter['a, T]
+    fn into_iter(self) -> SetIter['a, T] { self.iter() }
+}
+
+pub struct Union['a, T: Hash + Eq] {
+    a: SetIter['a, T]
+    b: SetIter['a, T]
+    a_set: &'a HashSet[T]
+}
+
+impl['a, T: Hash + Eq] std.iter.Iterator for Union['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        match self.a.next() {
+            Some(x) => return Some(x)
+            None => {}
+        }
+        loop {
+            match self.b.next() {
+                Some(x) => if !self.a_set.contains(x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+}
+
+pub struct Intersection['a, T: Hash + Eq] {
+    it: SetIter['a, T]
+    other: &'a HashSet[T]
+}
+
+impl['a, T: Hash + Eq] std.iter.Iterator for Intersection['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        loop {
+            match self.it.next() {
+                Some(x) => if self.other.contains(x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+}
+
+pub struct Difference['a, T: Hash + Eq] {
+    it: SetIter['a, T]
+    other: &'a HashSet[T]
+}
+
+impl['a, T: Hash + Eq] std.iter.Iterator for Difference['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        loop {
+            match self.it.next() {
+                Some(x) => if !self.other.contains(x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+}
+
+pub struct SymmetricDifference['a, T: Hash + Eq] {
+    a: Difference['a, T]
+    b: Difference['a, T]
+}
+
+impl['a, T: Hash + Eq] std.iter.Iterator for SymmetricDifference['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        match self.a.next() {
+            Some(x) => Some(x)
+            None => self.b.next()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- VecDeque
+
+/// 両端キュー（環状バッファ）。両端への追加・取り出しは償却 O(1)、添字アクセスは O(1)
+pub struct VecDeque[T] {
+    /// 容量分の枠。使っているのは head から len 個（末尾で先頭へ折り返す）で、それ以外は None
+    buf: Vec[Option[T]]
+    head: usize
+    len: usize
+}
+
+impl[T] VecDeque[T] {
+    pub fn new() -> VecDeque[T] { VecDeque { buf: Vec.new(), head: 0, len: 0 } }
+    pub fn with_capacity(n: usize) -> VecDeque[T] {
+        let mut d = VecDeque.new()
+        d.resize_buf(n)
+        d
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn capacity(&self) -> usize { self.buf.len() }
+
+    /// 論理的な位置 i（0 が先頭）の枠の位置
+    fn phys(&self, i: usize) -> usize {
+        let p = self.head + i
+        if p >= self.buf.len() { p - self.buf.len() } else { p }
+    }
+
+    /// 容量を n にして、要素を先頭から詰め直す
+    fn resize_buf(&mut self, n: usize) {
+        let mut nb: Vec[Option[T]] = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < self.len {
+            let p = self.phys(i)
+            nb.push(self.buf[p].take())
+            i += 1
+        }
+        while nb.len() < n {
+            nb.push(None)
+        }
+        self.buf = nb
+        self.head = 0
+    }
+
+    fn grow_if_full(&mut self) {
+        if self.len == self.buf.len() {
+            let n = if self.buf.len() == 0 { 4 } else { self.buf.len() * 2 }
+            self.resize_buf(n)
+        }
+    }
+
+    pub fn push_back(&mut self, v: T) {
+        self.grow_if_full()
+        let p = self.phys(self.len)
+        self.buf[p] = Some(v)
+        self.len += 1
+    }
+    pub fn push_front(&mut self, v: T) {
+        self.grow_if_full()
+        self.head = if self.head == 0 { self.buf.len() - 1 } else { self.head - 1 }
+        let h = self.head
+        self.buf[h] = Some(v)
+        self.len += 1
+    }
+    pub fn pop_front(&mut self) -> Option[T] {
+        if self.len == 0 { return None }
+        let h = self.head
+        let v = self.buf[h].take()
+        self.head = self.phys(1)
+        self.len -= 1
+        v
+    }
+    pub fn pop_back(&mut self) -> Option[T] {
+        if self.len == 0 { return None }
+        self.len -= 1
+        let p = self.phys(self.len)
+        self.buf[p].take()
+    }
+    pub fn get(&self, i: usize) -> Option[&T] {
+        if i >= self.len { return None }
+        self.buf[self.phys(i)].as_ref()
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
+        if i >= self.len { return None }
+        let p = self.phys(i)
+        self.buf[p].as_mut()
+    }
+    pub fn front(&self) -> Option[&T] { self.get(0) }
+    pub fn back(&self) -> Option[&T] {
+        if self.len == 0 { None } else { self.get(self.len - 1) }
+    }
+    pub fn front_mut(&mut self) -> Option[&mut T] { self.get_mut(0) }
+    pub fn back_mut(&mut self) -> Option[&mut T] {
+        if self.len == 0 { None } else { let i = self.len - 1; self.get_mut(i) }
+    }
+    /// 位置 a と b の要素を入れ替える（範囲外ならパニック）
+    pub fn swap(&mut self, a: usize, b: usize) {
+        assert(a < self.len && b < self.len, "VecDeque.swap: index out of range")
+        let (pa, pb) = (self.phys(a), self.phys(b))
+        self.buf.swap(pa, pb)
+    }
+    /// 位置 i に挿入する（i == len なら末尾。i > len ならパニック）。O(min(i, len - i))
+    pub fn insert(&mut self, i: usize, v: T) {
+        assert(i <= self.len, "VecDeque.insert: index out of range")
+        if i < self.len - i {
+            self.push_front(v)
+            let mut j = 0usize
+            while j < i {
+                self.swap(j, j + 1)
+                j += 1
+            }
+        } else {
+            self.push_back(v)
+            let mut j = self.len - 1
+            while j > i {
+                self.swap(j - 1, j)
+                j -= 1
+            }
+        }
+    }
+    /// 位置 i の要素を取り除いて返す。O(min(i, len - i))
+    pub fn remove(&mut self, i: usize) -> Option[T] {
+        if i >= self.len { return None }
+        if i < self.len - i {
+            let mut j = i
+            while j > 0 {
+                self.swap(j - 1, j)
+                j -= 1
+            }
+            self.pop_front()
+        } else {
+            let mut j = i
+            while j + 1 < self.len {
+                self.swap(j, j + 1)
+                j += 1
+            }
+            self.pop_back()
+        }
+    }
+    /// 先頭の n 個を残して後ろを捨てる
+    pub fn truncate(&mut self, n: usize) {
+        while self.len > n {
+            let _ = self.pop_back()
+        }
+    }
+    pub fn clear(&mut self) {
+        self.truncate(0)
+        self.head = 0
+    }
+    /// 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
+    pub fn rotate_left(&mut self, n: usize) {
+        assert(n <= self.len, "VecDeque.rotate_left: n out of range")
+        let mut i = 0usize
+        while i < n {
+            match self.pop_front() {
+                Some(x) => self.push_back(x)
+                None => {}
+            }
+            i += 1
+        }
+    }
+    /// 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
+    pub fn rotate_right(&mut self, n: usize) {
+        assert(n <= self.len, "VecDeque.rotate_right: n out of range")
+        let mut i = 0usize
+        while i < n {
+            match self.pop_back() {
+                Some(x) => self.push_front(x)
+                None => {}
+            }
+            i += 1
+        }
+    }
+    /// f が false を返す要素を取り除く（順序は保つ）
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
+        let n = self.len
+        let mut i = 0usize
+        while i < n {
+            match self.pop_front() {
+                Some(x) => if f(&x) { self.push_back(x) }
+                None => {}
+            }
+            i += 1
+        }
+    }
+    pub fn iter(&self) -> DequeIter[T] { DequeIter { d: self, i: 0, end: self.len } }
+    pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T] {
+        let h = self.head
+        let (front, back) = self.buf.as_mut_slice().split_at_mut(h)
+        DequeIterMut { first: back.iter_mut(), second: front.iter_mut() }
+    }
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items {
+            self.push_back(x)
+        }
+    }
+    pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T] {
+        let mut d = VecDeque.new()
+        d.extend(items)
+        d
+    }
+    /// 先頭から順に並べた Vec にする
+    pub fn into_vec(mut self) -> Vec[T] {
+        let mut v = Vec.with_capacity(self.len)
+        loop {
+            match self.pop_front() {
+                Some(x) => v.push(x)
+                None => return v
+            }
+        }
+    }
+}
+
+impl[T: Eq] VecDeque[T] {
+    pub fn contains(&self, x: &T) -> bool {
+        for y in self.iter() {
+            if *y == *x { return true }
+        }
+        false
+    }
+}
+
+impl[T] std.ops.Index[usize] for VecDeque[T] {
+    type Output = T
+    fn index(&self, i: usize) -> &T {
+        match self.get(i) {
+            Some(x) => x
+            None => panic("VecDeque index out of range")
+        }
+    }
+}
+
+impl[T] std.ops.IndexMut[usize] for VecDeque[T] {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        match self.get_mut(i) {
+            Some(x) => x
+            None => panic("VecDeque index out of range")
+        }
+    }
+}
+
+impl[T] std.default.Default for VecDeque[T] {
+    fn default() -> VecDeque[T] { VecDeque.new() }
+}
+
+impl[T: std.clone.Clone] std.clone.Clone for VecDeque[T] {
+    fn clone(&self) -> VecDeque[T] {
+        let mut d = VecDeque.with_capacity(self.len)
+        for x in self.iter() {
+            d.push_back(x.clone())
+        }
+        d
+    }
+}
+
+impl[T: Eq] Eq for VecDeque[T] {
+    fn eq(&self, other: &VecDeque[T]) -> bool {
+        if self.len != other.len { return false }
+        let mut i = 0usize
+        while i < self.len {
+            if !(self[i] == other[i]) { return false }
+            i += 1
+        }
+        true
+    }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("[")?
+        let mut first = true
+        for x in self.iter() {
+            if !first { f.write_str(", ")? }
+            first = false
+            std.fmt.Debug.fmt(x, f)?
+        }
+        f.write_str("]")
+    }
+}
+
+impl[T] std.convert.From[Vec[T]] for VecDeque[T] {
+    fn from(v: Vec[T]) -> VecDeque[T] {
+        let n = v.len()
+        let mut buf: Vec[Option[T]] = Vec.with_capacity(n)
+        for x in v {
+            buf.push(Some(x))
+        }
+        VecDeque { buf: buf, head: 0, len: n }
+    }
+}
+
+/// VecDeque の要素の参照を先頭から返す反復子
+pub struct DequeIter['a, T] {
+    d: &'a VecDeque[T]
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for DequeIter['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        if self.i >= self.end { return None }
+        let i = self.i
+        self.i += 1
+        self.d.get(i)
+    }
+}
+
+impl['a, T] DequeIter['a, T] {
+    /// 末尾から順に返す反復子にする
+    pub fn rev(self) -> DequeRev['a, T] { DequeRev { d: self.d, i: self.i, end: self.end } }
+}
+
+/// VecDeque の要素の参照を末尾から返す反復子
+pub struct DequeRev['a, T] {
+    d: &'a VecDeque[T]
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for DequeRev['a, T] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        if self.end <= self.i { return None }
+        self.end -= 1
+        self.d.get(self.end)
+    }
+}
+
+/// VecDeque の要素の可変参照を先頭から返す反復子
+pub struct DequeIterMut['a, T] {
+    /// 枠の head 以降と、head より前（折り返した部分）。使っていない枠（None）は飛ばす
+    first: std.slice.IterMut['a, Option[T]]
+    second: std.slice.IterMut['a, Option[T]]
+}
+
+impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
+    type Item = &'a mut T
+    fn next(&mut self) -> Option[&'a mut T] {
+        loop {
+            match self.first.next() {
+                Some(Some(x)) => return Some(x)
+                Some(None) => {}
+                None => break
+            }
+        }
+        loop {
+            match self.second.next() {
+                Some(Some(x)) => return Some(x)
+                Some(None) => {}
+                None => return None
+            }
+        }
+    }
+}
+
+/// VecDeque の要素を先頭から値で返す反復子
+pub struct DequeIntoIter[T] {
+    d: VecDeque[T]
+}
+
+impl[T] std.iter.Iterator for DequeIntoIter[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.d.pop_front() }
+}
+
+impl[T] std.iter.IntoIterator for VecDeque[T] {
+    type Item = T
+    type IntoIter = DequeIntoIter[T]
+    fn into_iter(self) -> DequeIntoIter[T] { DequeIntoIter { d: self } }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a VecDeque[T] {
+    type Item = &'a T
+    type IntoIter = DequeIter['a, T]
+    fn into_iter(self) -> DequeIter['a, T] { self.iter() }
+}
+
+impl['a, T] std.iter.IntoIterator for &'a mut VecDeque[T] {
+    type Item = &'a mut T
+    type IntoIter = DequeIterMut['a, T]
+    fn into_iter(self) -> DequeIterMut['a, T] { self.iter_mut() }
+}
+
+// ---------------------------------------------------------------- BTreeMap
+
+/// B 木の最小次数。根以外の節は B-1 〜 2B-1 個のキーを持つ
+const B: usize = 6
+
+/// B 木の節
+struct BNode[K, V] {
+    keys: Vec[K]
+    vals: Vec[V]
+    /// 子（葉なら空。そうでなければ keys.len() + 1 個）
+    kids: Vec[Box[BNode[K, V]]]
+}
+
+impl[K, V] BNode[K, V] {
+    fn leaf() -> BNode[K, V] { BNode { keys: Vec.new(), vals: Vec.new(), kids: Vec.new() } }
+    fn is_leaf(&self) -> bool { self.kids.is_empty() }
+    fn first(&self) -> (&K, &V) {
+        if self.is_leaf() { (&self.keys[0], &self.vals[0]) } else { self.kids[0].first() }
+    }
+    fn last(&self) -> (&K, &V) {
+        if self.is_leaf() {
+            let i = self.keys.len() - 1
+            (&self.keys[i], &self.vals[i])
+        } else {
+            self.kids[self.kids.len() - 1].last()
+        }
+    }
+}
+
+impl[K: Ord, V] BNode[K, V] {
+    /// k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
+    fn search(&self, k: &K) -> (usize, bool) {
+        let mut lo = 0usize
+        let mut hi = self.keys.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            match self.keys[mid].cmp(k) {
+                Ordering.Less => lo = mid + 1
+                Ordering.Equal => return (mid, true)
+                Ordering.Greater => hi = mid
+            }
+        }
+        (lo, false)
+    }
+    /// 満杯（2B-1 個）の子 i を2つに分け、中央のキーをこの節へ上げる
+    fn split_child(&mut self, i: usize) {
+        let (mk, mv, right) = {
+            let y = &mut self.kids[i]
+            let rk = y.keys.split_off(B)
+            let rv = y.vals.split_off(B)
+            let rc = if y.is_leaf() { Vec.new() } else { y.kids.split_off(B) }
+            let mk = y.keys.pop().unwrap()
+            let mv = y.vals.pop().unwrap()
+            (mk, mv, BNode { keys: rk, vals: rv, kids: rc })
+        }
+        self.keys.insert(i, mk)
+        self.vals.insert(i, mv)
+        self.kids.insert(i + 1, Box.new(right))
+    }
+    /// 満杯でない節への挿入。既にあれば値を置き換えて古い値を返す
+    fn insert_nonfull(&mut self, k: K, v: V) -> Option[V] {
+        let (mut i, found) = self.search(&k)
+        if found {
+            return Some(std.mem.replace(&mut self.vals[i], v))
+        }
+        if self.is_leaf() {
+            self.keys.insert(i, k)
+            self.vals.insert(i, v)
+            return None
+        }
+        if self.kids[i].keys.len() == 2 * B - 1 {
+            self.split_child(i)
+            match k.cmp(&self.keys[i]) {
+                Ordering.Equal => return Some(std.mem.replace(&mut self.vals[i], v))
+                Ordering.Greater => i += 1
+                Ordering.Less => {}
+            }
+        }
+        self.kids[i].insert_nonfull(k, v)
+    }
+    fn find(&self, k: &K) -> Option[&V] {
+        let (i, found) = self.search(k)
+        if found { return Some(&self.vals[i]) }
+        if self.is_leaf() { return None }
+        self.kids[i].find(k)
+    }
+    fn find_mut(&mut self, k: &K) -> Option[&mut V] {
+        let (i, found) = self.search(k)
+        if found { return Some(&mut self.vals[i]) }
+        if self.is_leaf() { return None }
+        self.kids[i].find_mut(k)
+    }
+    /// 子 i・キー i・子 i+1 を子 i にまとめる
+    fn merge(&mut self, i: usize) {
+        let mut right = self.kids.remove(i + 1).into_inner()
+        let k = self.keys.remove(i)
+        let v = self.vals.remove(i)
+        let left = &mut self.kids[i]
+        left.keys.push(k)
+        left.vals.push(v)
+        left.keys.append(&mut right.keys)
+        left.vals.append(&mut right.vals)
+        left.kids.append(&mut right.kids)
+    }
+    /// 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
+    fn fill(&mut self, i: usize) -> usize {
+        if self.kids[i].keys.len() >= B { return i }
+        if i > 0 && self.kids[i - 1].keys.len() >= B {
+            // 左の兄弟から借りる
+            let (lk, lv, lc) = {
+                let l = &mut self.kids[i - 1]
+                (l.keys.pop().unwrap(), l.vals.pop().unwrap(), l.kids.pop())
+            }
+            let pk = std.mem.replace(&mut self.keys[i - 1], lk)
+            let pv = std.mem.replace(&mut self.vals[i - 1], lv)
+            let c = &mut self.kids[i]
+            c.keys.insert(0, pk)
+            c.vals.insert(0, pv)
+            if let Some(x) = lc { c.kids.insert(0, x) }
+            return i
+        }
+        if i + 1 < self.kids.len() && self.kids[i + 1].keys.len() >= B {
+            // 右の兄弟から借りる
+            let (rk, rv, rc) = {
+                let r = &mut self.kids[i + 1]
+                let rc = if r.is_leaf() { None } else { Some(r.kids.remove(0)) }
+                (r.keys.remove(0), r.vals.remove(0), rc)
+            }
+            let pk = std.mem.replace(&mut self.keys[i], rk)
+            let pv = std.mem.replace(&mut self.vals[i], rv)
+            let c = &mut self.kids[i]
+            c.keys.push(pk)
+            c.vals.push(pv)
+            if let Some(x) = rc { c.kids.push(x) }
+            return i
+        }
+        if i + 1 < self.kids.len() {
+            self.merge(i)
+            i
+        } else {
+            self.merge(i - 1)
+            i - 1
+        }
+    }
+    /// 最小のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+    fn pop_min(&mut self) -> (K, V) {
+        if self.is_leaf() {
+            return (self.keys.remove(0), self.vals.remove(0))
+        }
+        let i = self.fill(0)
+        self.kids[i].pop_min()
+    }
+    /// 最大のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+    fn pop_max(&mut self) -> (K, V) {
+        if self.is_leaf() {
+            return (self.keys.pop().unwrap(), self.vals.pop().unwrap())
+        }
+        let i = self.fill(self.kids.len() - 1)
+        self.kids[i].pop_max()
+    }
+    /// k を取り除く（この節は根か、B 個以上のキーを持つ）
+    fn remove(&mut self, k: &K) -> Option[(K, V)] {
+        let (i, found) = self.search(k)
+        if found {
+            if self.is_leaf() {
+                return Some((self.keys.remove(i), self.vals.remove(i)))
+            }
+            if self.kids[i].keys.len() >= B {
+                let (pk, pv) = self.kids[i].pop_max()
+                let ok = std.mem.replace(&mut self.keys[i], pk)
+                let ov = std.mem.replace(&mut self.vals[i], pv)
+                return Some((ok, ov))
+            }
+            if self.kids[i + 1].keys.len() >= B {
+                let (sk, sv) = self.kids[i + 1].pop_min()
+                let ok = std.mem.replace(&mut self.keys[i], sk)
+                let ov = std.mem.replace(&mut self.vals[i], sv)
+                return Some((ok, ov))
+            }
+            self.merge(i)
+            return self.kids[i].remove(k)
+        }
+        if self.is_leaf() { return None }
+        let j = self.fill(i)
+        self.kids[j].remove(k)
+    }
+}
+
+impl[K: std.clone.Clone, V: std.clone.Clone] BNode[K, V] {
+    fn clone_node(&self) -> BNode[K, V] {
+        let mut kids = Vec.with_capacity(self.kids.len())
+        for c in self.kids.iter() {
+            kids.push(Box.new(c.clone_node()))
+        }
+        BNode { keys: self.keys.clone(), vals: self.vals.clone(), kids: kids }
+    }
+}
+
+/// キーの順に並ぶ表。`K: Ord`。B 木で、挿入・検索・削除は O(log n)、反復はキーの昇順
+pub struct BTreeMap[K: Ord, V] {
+    root: Option[Box[BNode[K, V]]]
+    len: usize
+}
+
+impl[K: Ord, V] BTreeMap[K, V] {
+    pub fn new() -> BTreeMap[K, V] { BTreeMap { root: None, len: 0 } }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn clear(&mut self) {
+        self.root = None
+        self.len = 0
+    }
+    /// 挿入する。既にあったキーなら値を置き換えて古い値を返す
+    pub fn insert(&mut self, k: K, v: V) -> Option[V] {
+        if self.root.is_none() { self.root = Some(Box.new(BNode.leaf())) }
+        let full = match &self.root { Some(r) => r.keys.len() == 2 * B - 1, None => false }
+        if full {
+            // 根が満杯なら、新しい根の下で2つに分ける（木の高さが1つ増える）
+            let old = self.root.take().unwrap()
+            let mut nr: BNode[K, V] = BNode.leaf()
+            nr.kids.push(old)
+            nr.split_child(0)
+            self.root = Some(Box.new(nr))
+        }
+        let r = match &mut self.root { Some(r) => r.insert_nonfull(k, v), None => None }
+        if r.is_none() { self.len += 1 }
+        r
+    }
+    pub fn get(&self, k: &K) -> Option[&V] {
+        match &self.root { Some(r) => r.find(k), None => None }
+    }
+    pub fn get_mut(&mut self, k: &K) -> Option[&mut V] {
+        match &mut self.root { Some(r) => r.find_mut(k), None => None }
+    }
+    pub fn contains_key(&self, k: &K) -> bool { self.get(k).is_some() }
+    /// k を取り除いて値を返す
+    pub fn remove(&mut self, k: &K) -> Option[V] {
+        match self.remove_entry(k) {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+    /// k を取り除いてキーと値を返す
+    pub fn remove_entry(&mut self, k: &K) -> Option[(K, V)] {
+        let r = match &mut self.root { Some(r) => r.remove(k), None => None }
+        if r.is_some() { self.len -= 1 }
+        self.shrink_root()
+        r
+    }
+    /// 根が空になったら、葉なら木を空に、そうでなければ唯一の子を根にする（木の高さが1つ減る）
+    fn shrink_root(&mut self) {
+        let (empty, leaf) = match &self.root { Some(r) => (r.keys.is_empty(), r.is_leaf()), None => return }
+        if empty {
+            if leaf {
+                self.root = None
+            } else {
+                let mut old = self.root.take().unwrap()
+                self.root = Some(old.kids.pop().unwrap())
+            }
+        }
+    }
+    /// 最小のキーとその値
+    pub fn first_key_value(&self) -> Option[(&K, &V)] {
+        match &self.root { Some(r) => Some(r.first()), None => None }
+    }
+    /// 最大のキーとその値
+    pub fn last_key_value(&self) -> Option[(&K, &V)] {
+        match &self.root { Some(r) => Some(r.last()), None => None }
+    }
+    /// 最小のキーを取り除いて返す
+    pub fn pop_first(&mut self) -> Option[(K, V)] {
+        let r = match &mut self.root { Some(r) => Some(r.pop_min()), None => None }
+        if r.is_some() { self.len -= 1 }
+        self.shrink_root()
+        r
+    }
+    /// 最大のキーを取り除いて返す
+    pub fn pop_last(&mut self) -> Option[(K, V)] {
+        let r = match &mut self.root { Some(r) => Some(r.pop_max()), None => None }
+        if r.is_some() { self.len -= 1 }
+        self.shrink_root()
+        r
+    }
+    /// キーの昇順に (&K, &V) を返す反復子
+    pub fn iter(&self) -> BTreeIter[K, V] {
+        let mut it = BTreeIter { stack: Vec.new(), left: self.len }
+        if let Some(r) = &self.root { it.descend(r.deref()) }
+        it
+    }
+    pub fn keys(&self) -> BTreeKeys[K, V] { BTreeKeys { it: self.iter() } }
+    pub fn values(&self) -> BTreeValues[K, V] { BTreeValues { it: self.iter() } }
+    /// キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
+    pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R] {
+        let mut it = BTreeIter { stack: Vec.new(), left: self.len }
+        if let Some(n) = &self.root { it.seek(n.deref(), r.start_bound()) }
+        BTreeRange { it: it, r: r, done: false }
+    }
+    /// f が false を返す要素を取り除く
+    pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F) {
+        let mut old = std.mem.replace(self, BTreeMap.new())
+        loop {
+            match old.pop_first() {
+                Some((k, mut v)) => if f(&k, &mut v) { let _ = self.insert(k, v) }
+                None => return
+            }
+        }
+    }
+    /// other の要素をすべて移す（同じキーは other の値になる）。other は空になる
+    pub fn append(&mut self, other: &mut BTreeMap[K, V]) {
+        loop {
+            match other.pop_first() {
+                Some((k, v)) => { let _ = self.insert(k, v) }
+                None => return
+            }
+        }
+    }
+    pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I) {
+        for (k, v) in items {
+            let _ = self.insert(k, v)
+        }
+    }
+    pub fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V] {
+        let mut m = BTreeMap.new()
+        m.extend(items)
+        m
+    }
+}
+
+impl[K: Ord, V] std.default.Default for BTreeMap[K, V] {
+    fn default() -> BTreeMap[K, V] { BTreeMap.new() }
+}
+
+impl[K: Ord + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for BTreeMap[K, V] {
+    fn clone(&self) -> BTreeMap[K, V] {
+        let root = match &self.root { Some(r) => Some(Box.new(r.clone_node())), None => None }
+        BTreeMap { root: root, len: self.len }
+    }
+}
+
+impl[K: Ord, V: Eq] Eq for BTreeMap[K, V] {
+    fn eq(&self, other: &BTreeMap[K, V]) -> bool {
+        if self.len != other.len { return false }
+        let mut b = other.iter()
+        for (k, v) in self.iter() {
+            match b.next() {
+                Some((k2, v2)) => if !(*k == *k2 && *v == *v2) { return false }
+                None => return false
+            }
+        }
+        true
+    }
+}
+
+impl[K: Ord + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for BTreeMap[K, V] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_map(self.iter(), f) }
+}
+
+impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V] {
+    fn from(v: Vec[(K, V)]) -> BTreeMap[K, V] { BTreeMap.from_iter(v) }
+}
+
+/// BTreeMap の要素をキーの昇順に返す反復子
+pub struct BTreeIter['a, K, V] {
+    /// (節, 次に返すキーの位置)。根から今いる節までの道で、上の節の子 i は処理済み
+    stack: Vec[(&'a BNode[K, V], usize)]
+    left: usize
+}
+
+impl['a, K, V] BTreeIter['a, K, V] {
+    /// n から左端の葉まで降りる
+    fn descend(&mut self, n: &'a BNode[K, V]) {
+        let mut cur = n
+        loop {
+            self.stack.push((cur, 0))
+            if cur.kids.is_empty() { return }
+            cur = cur.kids[0].deref()
+        }
+    }
+}
+
+impl['a, K: Ord, V] BTreeIter['a, K, V] {
+    /// 下限 b を満たす最初のキーの手前まで降りる
+    fn seek(&mut self, n: &'a BNode[K, V], b: Bound[&K]) {
+        let mut cur = n
+        loop {
+            let (i, stop) = match b {
+                Bound.Unbounded => (0usize, false)
+                Bound.Included(k) => {
+                    let (i, found) = cur.search(k)
+                    (i, found)
+                }
+                Bound.Excluded(k) => {
+                    let (i, found) = cur.search(k)
+                    if found {
+                        // k より大きいものは keys[i] の右の部分木から
+                        self.stack.push((cur, i + 1))
+                        if !cur.kids.is_empty() { self.descend(cur.kids[i + 1].deref()) }
+                        return
+                    }
+                    (i, false)
+                }
+            }
+            self.stack.push((cur, i))
+            if stop || cur.kids.is_empty() { return }
+            cur = cur.kids[i].deref()
+        }
+    }
+}
+
+impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V] {
+    type Item = (&'a K, &'a V)
+    fn next(&mut self) -> Option[(&'a K, &'a V)] {
+        loop {
+            let (n, i) = match self.stack.last() {
+                Some(t) => *t
+                None => return None
+            }
+            if i < n.keys.len() {
+                let top = self.stack.len() - 1
+                self.stack[top].1 = i + 1
+                if !n.kids.is_empty() { self.descend(n.kids[i + 1].deref()) }
+                if self.left > 0 { self.left -= 1 }
+                return Some((&n.keys[i], &n.vals[i]))
+            }
+            let _ = self.stack.pop()
+        }
+    }
+}
+
+/// BTreeMap.range の反復子
+pub struct BTreeRange['a, K, V, R] {
+    it: BTreeIter['a, K, V]
+    r: R
+    done: bool
+}
+
+impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRange['a, K, V, R] {
+    type Item = (&'a K, &'a V)
+    fn next(&mut self) -> Option[(&'a K, &'a V)] {
+        if self.done { return None }
+        match self.it.next() {
+            Some((k, v)) => {
+                let ok = match self.r.end_bound() {
+                    Bound.Unbounded => true
+                    Bound.Included(e) => k.cmp(e) != Ordering.Greater
+                    Bound.Excluded(e) => k.cmp(e) == Ordering.Less
+                }
+                if ok { return Some((k, v)) }
+                self.done = true
+                None
+            }
+            None => None
+        }
+    }
+}
+
+/// BTreeMap のキーを昇順に返す反復子
+pub struct BTreeKeys['a, K, V] {
+    it: BTreeIter['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V] {
+    type Item = &'a K
+    fn next(&mut self) -> Option[&'a K] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+/// BTreeMap の値をキーの昇順に返す反復子
+pub struct BTreeValues['a, K, V] {
+    it: BTreeIter['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V] {
+    type Item = &'a V
+    fn next(&mut self) -> Option[&'a V] {
+        match self.it.next() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
+/// BTreeMap の要素をキーの昇順に値で返す反復子
+pub struct BTreeIntoIter[K: Ord, V] {
+    m: BTreeMap[K, V]
+}
+
+impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V] {
+    type Item = (K, V)
+    fn next(&mut self) -> Option[(K, V)] { self.m.pop_first() }
+}
+
+impl[K: Ord, V] std.iter.IntoIterator for BTreeMap[K, V] {
+    type Item = (K, V)
+    type IntoIter = BTreeIntoIter[K, V]
+    fn into_iter(self) -> BTreeIntoIter[K, V] { BTreeIntoIter { m: self } }
+}
+
+impl['a, K: Ord, V] std.iter.IntoIterator for &'a BTreeMap[K, V] {
+    type Item = (&'a K, &'a V)
+    type IntoIter = BTreeIter['a, K, V]
+    fn into_iter(self) -> BTreeIter['a, K, V] { self.iter() }
+}
+
+// ---------------------------------------------------------------- BTreeSet
+
+/// 順序付きの集合。`T: Ord`。BTreeMap[T, ()] の上に作り、反復は昇順
+pub struct BTreeSet[T: Ord] {
+    map: BTreeMap[T, ()]
+}
+
+impl[T: Ord] BTreeSet[T] {
+    pub fn new() -> BTreeSet[T] { BTreeSet { map: BTreeMap.new() } }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn clear(&mut self) { self.map.clear() }
+    /// 追加する。新しく入ったなら true
+    pub fn insert(&mut self, x: T) -> bool { self.map.insert(x, ()).is_none() }
+    pub fn contains(&self, x: &T) -> bool { self.map.contains_key(x) }
+    /// 取り除く。入っていたなら true
+    pub fn remove(&mut self, x: &T) -> bool { self.map.remove(x).is_some() }
+    pub fn first(&self) -> Option[&T] {
+        match self.map.first_key_value() { Some((k, _)) => Some(k), None => None }
+    }
+    pub fn last(&self) -> Option[&T] {
+        match self.map.last_key_value() { Some((k, _)) => Some(k), None => None }
+    }
+    pub fn pop_first(&mut self) -> Option[T] {
+        match self.map.pop_first() { Some((k, _)) => Some(k), None => None }
+    }
+    pub fn pop_last(&mut self) -> Option[T] {
+        match self.map.pop_last() { Some((k, _)) => Some(k), None => None }
+    }
+    pub fn iter(&self) -> BTreeKeys[T, ()] { self.map.keys() }
+    /// 範囲 r に入る要素を昇順に返す反復子
+    pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R] {
+        BTreeSetRange { it: self.map.range(r) }
+    }
+    /// f が false を返す要素を取り除く
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
+        self.map.retain(|k, _| f(k))
+    }
+    pub fn is_subset(&self, other: &BTreeSet[T]) -> bool {
+        if self.len() > other.len() { return false }
+        for x in self.iter() {
+            if !other.contains(x) { return false }
+        }
+        true
+    }
+    pub fn is_superset(&self, other: &BTreeSet[T]) -> bool { other.is_subset(self) }
+    pub fn is_disjoint(&self, other: &BTreeSet[T]) -> bool {
+        for x in self.iter() {
+            if other.contains(x) { return false }
+        }
+        true
+    }
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items {
+            let _ = self.insert(x)
+        }
+    }
+    pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T] {
+        let mut s = BTreeSet.new()
+        s.extend(items)
+        s
+    }
+}
+
+impl[T: Ord + std.clone.Clone] BTreeSet[T] {
+    /// どちらかにある要素（昇順）
+    pub fn union(&self, other: &BTreeSet[T]) -> BTreeSet[T] {
+        let mut s = self.clone()
+        for x in other.iter() {
+            let _ = s.insert(x.clone())
+        }
+        s
+    }
+    /// 両方にある要素（昇順）
+    pub fn intersection(&self, other: &BTreeSet[T]) -> BTreeSet[T] {
+        let mut s = BTreeSet.new()
+        for x in self.iter() {
+            if other.contains(x) { let _ = s.insert(x.clone()) }
+        }
+        s
+    }
+    /// self にあって other にない要素（昇順）
+    pub fn difference(&self, other: &BTreeSet[T]) -> BTreeSet[T] {
+        let mut s = BTreeSet.new()
+        for x in self.iter() {
+            if !other.contains(x) { let _ = s.insert(x.clone()) }
+        }
+        s
+    }
+    /// どちらか一方にだけある要素（昇順）
+    pub fn symmetric_difference(&self, other: &BTreeSet[T]) -> BTreeSet[T] {
+        let mut s = self.difference(other)
+        for x in other.iter() {
+            if !self.contains(x) { let _ = s.insert(x.clone()) }
+        }
+        s
+    }
+}
+
+impl[T: Ord] std.default.Default for BTreeSet[T] {
+    fn default() -> BTreeSet[T] { BTreeSet.new() }
+}
+
+impl[T: Ord + std.clone.Clone] std.clone.Clone for BTreeSet[T] {
+    fn clone(&self) -> BTreeSet[T] { BTreeSet { map: self.map.clone() } }
+}
+
+impl[T: Ord] Eq for BTreeSet[T] {
+    fn eq(&self, other: &BTreeSet[T]) -> bool { self.map == other.map }
+}
+
+impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BTreeSet[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { fmt_set(self.iter(), f) }
+}
+
+impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T] {
+    fn from(v: Vec[T]) -> BTreeSet[T] { BTreeSet.from_iter(v) }
+}
+
+/// BTreeSet.range の反復子
+pub struct BTreeSetRange['a, T, R] {
+    it: BTreeRange['a, T, (), R]
+}
+
+impl['a, T: Ord, R: std.ops.RangeBounds[T]] std.iter.Iterator for BTreeSetRange['a, T, R] {
+    type Item = &'a T
+    fn next(&mut self) -> Option[&'a T] {
+        match self.it.next() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
+/// BTreeSet の要素を昇順に値で返す反復子
+pub struct BTreeSetIntoIter[T: Ord] {
+    s: BTreeSet[T]
+}
+
+impl[T: Ord] std.iter.Iterator for BTreeSetIntoIter[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.s.pop_first() }
+}
+
+impl[T: Ord] std.iter.IntoIterator for BTreeSet[T] {
+    type Item = T
+    type IntoIter = BTreeSetIntoIter[T]
+    fn into_iter(self) -> BTreeSetIntoIter[T] { BTreeSetIntoIter { s: self } }
+}
+
+impl['a, T: Ord] std.iter.IntoIterator for &'a BTreeSet[T] {
+    type Item = &'a T
+    type IntoIter = BTreeKeys['a, T, ()]
+    fn into_iter(self) -> BTreeKeys['a, T, ()] { self.iter() }
 }

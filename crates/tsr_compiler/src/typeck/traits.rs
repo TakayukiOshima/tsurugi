@@ -588,6 +588,64 @@ impl Tcx {
         }
     }
 
+    /// 関連型の束縛からの推論：`<S as Tr>.A == want` で、S に推論変数が残って impl が1つに決まらないとき、
+    /// 関連型が want と一致しうる impl がただ1つなら、その impl に決めて推論変数を埋める。
+    /// 例：`HashSet[i64].from_iter(5..15)` の `Range[{integer}]` は、`Item == i64` を満たす
+    /// `Iterator for Range[i64]` に決まる（関連型がさらに関連型なら、入れ子にたどる）
+    pub fn guide_projection(&self, inf: &mut InferTables, env: &ParamEnv, tr: DefId, substs: &Substs, assoc: DefId, want: &Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Some(impls) = self.trait_impls.get(&tr) else { return false };
+        let name = self.def(assoc).name.clone();
+        let mut found: Option<InferTables> = None;
+        for imp in impls {
+            let id = &self.impls[imp];
+            let Some(itr) = &id.trait_ref else { continue };
+            let Some(at) = id.assoc_tys.get(&name) else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), substs).is_err() {
+                continue;
+            }
+            // impl の境界を満たせないことが分かっている候補は除く
+            let mut ok = true;
+            for p in self.all_predicates(*imp) {
+                if let Predicate::Trait(ptr) = p {
+                    let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
+                    if matches!(self.select_inner(&mut probe, env, &nested, depth + 1, true), SelectResult::NoImpl) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let t = erase_regions(&subst(at, &fresh));
+            let t = self.normalize(&mut probe, env, &t);
+            let t = probe.resolve(&t);
+            let fits = match t.kind() {
+                TyKind::Projection(tr2, s2, a2) => self.guide_projection(&mut probe, env, *tr2, s2, *a2, want, depth + 1),
+                _ => probe.unify(&t, want).is_ok(),
+            };
+            if !fits {
+                continue;
+            }
+            if found.is_some() {
+                return false;
+            }
+            found = Some(probe);
+        }
+        match found {
+            Some(p) => {
+                *inf = p;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 型の中の関連型をできる限り具体化する
     pub fn normalize(&self, inf: &mut InferTables, env: &ParamEnv, t: &Ty) -> Ty {
         struct N<'a> {

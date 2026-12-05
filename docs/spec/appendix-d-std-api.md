@@ -398,6 +398,55 @@ pub struct RangeFull
 
 - `pub fn contains(&self, v: &T) -> bool`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Bound[T]
+```
+範囲の端（BTreeMap.range などで使う）
+
+```tsurugi
+pub trait RangeBounds[T]
+```
+範囲の両端を返す。`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..` が実装する
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for Range[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeInclusive[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeFrom[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeTo[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeToInclusive[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeFull`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for (Bound[T], Bound[T])`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
 ## `std.iter`
 
 反復子
@@ -433,6 +482,12 @@ pub trait IntoIterator
 - `type Item`
 - `type IntoIter`
 - `fn into_iter(self) -> Self.IntoIter`
+
+**`impl[I: Iterator] IntoIterator for I`**
+
+- `type Item = I.Item`
+- `type IntoIter = I`
+- `fn into_iter(self) -> I`
 
 ```tsurugi
 pub struct Enumerate[I]
@@ -1600,7 +1655,7 @@ pub struct RefMut['a, T]
 
 ## `std.collections`
 
-コレクション：HashMap（開番地法・線形探索。v0.1 の簡易実装）
+コレクション（§13.6）  - HashMap・HashSet：開番地法（線形探索）のハッシュ表 - VecDeque：環状バッファによる両端キュー - BTreeMap・BTreeSet：B 木による順序付きの表と集合
 
 ```tsurugi
 pub struct HashMap[K: Hash + Eq, V]
@@ -1621,9 +1676,550 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
 - `pub fn entries(&self) -> Vec[(&K, &V)]`
 
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `pub fn iter(&self) -> Iter[K, V]` — (キー, 値) の参照を返す反復子（順序は定めない）
+- `pub fn values(&self) -> Values[K, V]` — 値の参照を返す反復子
+- `pub fn clear(&mut self)` — すべての要素を取り除く
+- `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)` — 反復子の要素をすべて挿入する
+
 **`impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V]`**
 
 - `fn default() -> HashMap[K, V]`
+
+```tsurugi
+pub struct Iter['a, K, V]
+```
+HashMap の (キー, 値) の参照を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for Iter['a, K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct Values['a, K, V]
+```
+HashMap の値の参照を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for Values['a, K, V]`**
+
+- `type Item = &'a V`
+- `fn next(&mut self) -> Option[&'a V]`
+
+```tsurugi
+pub struct IntoIter[K, V]
+```
+HashMap の要素を値で返す反復子
+
+**`impl[K, V] std.iter.Iterator for IntoIter[K, V]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Hash + Eq, V] std.iter.IntoIterator for HashMap[K, V]`**
+
+- `type Item = (K, V)`
+- `type IntoIter = IntoIter[K, V]`
+- `fn into_iter(self) -> IntoIter[K, V]`
+
+**`impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a HashMap[K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `type IntoIter = Iter['a, K, V]`
+- `fn into_iter(self) -> Iter['a, K, V]`
+
+**`impl[K: Hash + Eq + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for HashMap[K, V]`**
+
+- `fn clone(&self) -> HashMap[K, V]`
+
+**`impl[K: Hash + Eq, V: Eq] Eq for HashMap[K, V]`**
+
+- `fn eq(&self, other: &HashMap[K, V]) -> bool`
+
+**`impl[K: Hash + Eq + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for HashMap[K, V]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct HashSet[T: Hash + Eq]
+```
+重複のない値の集合。`T: Hash + Eq`。挿入・検索・削除は平均 O(1)、反復の順序は定めない
+
+**`impl[T: Hash + Eq] HashSet[T]`**
+
+- `pub fn new() -> HashSet[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn insert(&mut self, v: T) -> bool` — 値を加える。新しく加えたら true（既にあれば何もせず false）
+- `pub fn contains(&self, v: &T) -> bool`
+- `pub fn remove(&mut self, v: &T) -> bool` — 値を取り除く。あれば true
+- `pub fn clear(&mut self)`
+- `pub fn iter(&self) -> SetIter[T]`
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す値を取り除く
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]` — Vec などの反復できる値から作る
+- `pub fn union['a](&'a self, other: &'a HashSet[T]) -> Union['a, T]` — self か other の少なくとも一方にある値（和集合）
+- `pub fn intersection['a](&'a self, other: &'a HashSet[T]) -> Intersection['a, T]` — self と other の両方にある値（積集合）
+- `pub fn difference['a](&'a self, other: &'a HashSet[T]) -> Difference['a, T]` — self にあって other にない値（差集合）
+- `pub fn symmetric_difference['a](&'a self, other: &'a HashSet[T]) -> SymmetricDifference['a, T]` — 一方だけにある値（対称差）
+- `pub fn is_subset(&self, other: &HashSet[T]) -> bool`
+- `pub fn is_superset(&self, other: &HashSet[T]) -> bool`
+- `pub fn is_disjoint(&self, other: &HashSet[T]) -> bool`
+
+**`impl[T: Hash + Eq] std.default.Default for HashSet[T]`**
+
+- `fn default() -> HashSet[T]`
+
+**`impl[T: Hash + Eq] Eq for HashSet[T]`**
+
+- `fn eq(&self, other: &HashSet[T]) -> bool`
+
+**`impl[T: Hash + Eq + std.clone.Clone] std.clone.Clone for HashSet[T]`**
+
+- `fn clone(&self) -> HashSet[T]`
+
+**`impl[T: Hash + Eq + std.fmt.Debug] std.fmt.Debug for HashSet[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Hash + Eq] std.convert.From[Vec[T]] for HashSet[T]`**
+
+- `fn from(v: Vec[T]) -> HashSet[T]`
+
+```tsurugi
+pub struct SetIter['a, T]
+```
+HashSet の値の参照を返す反復子
+
+**`impl['a, T] std.iter.Iterator for SetIter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct SetIntoIter[T]
+```
+HashSet の値を値で返す反復子
+
+**`impl[T] std.iter.Iterator for SetIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Hash + Eq] std.iter.IntoIterator for HashSet[T]`**
+
+- `type Item = T`
+- `type IntoIter = SetIntoIter[T]`
+- `fn into_iter(self) -> SetIntoIter[T]`
+
+**`impl['a, T: Hash + Eq] std.iter.IntoIterator for &'a HashSet[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = SetIter['a, T]`
+- `fn into_iter(self) -> SetIter['a, T]`
+
+```tsurugi
+pub struct Union['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Union['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct Intersection['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Intersection['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct Difference['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Difference['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct SymmetricDifference['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for SymmetricDifference['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct VecDeque[T]
+```
+両端キュー（環状バッファ）。両端への追加・取り出しは償却 O(1)、添字アクセスは O(1)
+
+**`impl[T] VecDeque[T]`**
+
+- `pub fn new() -> VecDeque[T]`
+- `pub fn with_capacity(n: usize) -> VecDeque[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn capacity(&self) -> usize`
+- `fn phys(&self, i: usize) -> usize` — 論理的な位置 i（0 が先頭）の枠の位置
+- `fn resize_buf(&mut self, n: usize)` — 容量を n にして、要素を先頭から詰め直す
+- `fn grow_if_full(&mut self)`
+- `pub fn push_back(&mut self, v: T)`
+- `pub fn push_front(&mut self, v: T)`
+- `pub fn pop_front(&mut self) -> Option[T]`
+- `pub fn pop_back(&mut self) -> Option[T]`
+- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]`
+- `pub fn front(&self) -> Option[&T]`
+- `pub fn back(&self) -> Option[&T]`
+- `pub fn front_mut(&mut self) -> Option[&mut T]`
+- `pub fn back_mut(&mut self) -> Option[&mut T]`
+- `pub fn swap(&mut self, a: usize, b: usize)` — 位置 a と b の要素を入れ替える（範囲外ならパニック）
+- `pub fn insert(&mut self, i: usize, v: T)` — 位置 i に挿入する（i == len なら末尾。i > len ならパニック）。O(min(i, len - i))
+- `pub fn remove(&mut self, i: usize) -> Option[T]` — 位置 i の要素を取り除いて返す。O(min(i, len - i))
+- `pub fn truncate(&mut self, n: usize)` — 先頭の n 個を残して後ろを捨てる
+- `pub fn clear(&mut self)`
+- `pub fn rotate_left(&mut self, n: usize)` — 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
+- `pub fn rotate_right(&mut self, n: usize)` — 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く（順序は保つ）
+- `pub fn iter(&self) -> DequeIter[T]`
+- `pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T]`
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
+- `pub fn into_vec(mut self) -> Vec[T]` — 先頭から順に並べた Vec にする
+
+**`impl[T: Eq] VecDeque[T]`**
+
+- `pub fn contains(&self, x: &T) -> bool`
+
+**`impl[T] std.ops.Index[usize] for VecDeque[T]`**
+
+- `type Output = T`
+- `fn index(&self, i: usize) -> &T`
+
+**`impl[T] std.ops.IndexMut[usize] for VecDeque[T]`**
+
+- `fn index_mut(&mut self, i: usize) -> &mut T`
+
+**`impl[T] std.default.Default for VecDeque[T]`**
+
+- `fn default() -> VecDeque[T]`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for VecDeque[T]`**
+
+- `fn clone(&self) -> VecDeque[T]`
+
+**`impl[T: Eq] Eq for VecDeque[T]`**
+
+- `fn eq(&self, other: &VecDeque[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.convert.From[Vec[T]] for VecDeque[T]`**
+
+- `fn from(v: Vec[T]) -> VecDeque[T]`
+
+```tsurugi
+pub struct DequeIter['a, T]
+```
+VecDeque の要素の参照を先頭から返す反復子
+
+**`impl['a, T] std.iter.Iterator for DequeIter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] DequeIter['a, T]`**
+
+- `pub fn rev(self) -> DequeRev['a, T]` — 末尾から順に返す反復子にする
+
+```tsurugi
+pub struct DequeRev['a, T]
+```
+VecDeque の要素の参照を末尾から返す反復子
+
+**`impl['a, T] std.iter.Iterator for DequeRev['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct DequeIterMut['a, T]
+```
+VecDeque の要素の可変参照を先頭から返す反復子
+
+**`impl['a, T] std.iter.Iterator for DequeIterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct DequeIntoIter[T]
+```
+VecDeque の要素を先頭から値で返す反復子
+
+**`impl[T] std.iter.Iterator for DequeIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for VecDeque[T]`**
+
+- `type Item = T`
+- `type IntoIter = DequeIntoIter[T]`
+- `fn into_iter(self) -> DequeIntoIter[T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a VecDeque[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = DequeIter['a, T]`
+- `fn into_iter(self) -> DequeIter['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut VecDeque[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = DequeIterMut['a, T]`
+- `fn into_iter(self) -> DequeIterMut['a, T]`
+
+**`impl[K, V] BNode[K, V]`**
+
+- `fn leaf() -> BNode[K, V]`
+- `fn is_leaf(&self) -> bool`
+- `fn first(&self) -> (&K, &V)`
+- `fn last(&self) -> (&K, &V)`
+
+**`impl[K: Ord, V] BNode[K, V]`**
+
+- `fn search(&self, k: &K) -> (usize, bool)` — k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
+- `fn split_child(&mut self, i: usize)` — 満杯（2B-1 個）の子 i を2つに分け、中央のキーをこの節へ上げる
+- `fn insert_nonfull(&mut self, k: K, v: V) -> Option[V]` — 満杯でない節への挿入。既にあれば値を置き換えて古い値を返す
+- `fn find(&self, k: &K) -> Option[&V]`
+- `fn find_mut(&mut self, k: &K) -> Option[&mut V]`
+- `fn merge(&mut self, i: usize)` — 子 i・キー i・子 i+1 を子 i にまとめる
+- `fn fill(&mut self, i: usize) -> usize` — 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
+- `fn pop_min(&mut self) -> (K, V)` — 最小のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn pop_max(&mut self) -> (K, V)` — 最大のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn remove(&mut self, k: &K) -> Option[(K, V)]` — k を取り除く（この節は根か、B 個以上のキーを持つ）
+
+**`impl[K: std.clone.Clone, V: std.clone.Clone] BNode[K, V]`**
+
+- `fn clone_node(&self) -> BNode[K, V]`
+
+```tsurugi
+pub struct BTreeMap[K: Ord, V]
+```
+キーの順に並ぶ表。`K: Ord`。B 木で、挿入・検索・削除は O(log n)、反復はキーの昇順
+
+**`impl[K: Ord, V] BTreeMap[K, V]`**
+
+- `pub fn new() -> BTreeMap[K, V]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 挿入する。既にあったキーなら値を置き換えて古い値を返す
+- `pub fn get(&self, k: &K) -> Option[&V]`
+- `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
+- `pub fn contains_key(&self, k: &K) -> bool`
+- `pub fn remove(&mut self, k: &K) -> Option[V]` — k を取り除いて値を返す
+- `pub fn remove_entry(&mut self, k: &K) -> Option[(K, V)]` — k を取り除いてキーと値を返す
+- `fn shrink_root(&mut self)` — 根が空になったら、葉なら木を空に、そうでなければ唯一の子を根にする（木の高さが1つ減る）
+- `pub fn first_key_value(&self) -> Option[(&K, &V)]` — 最小のキーとその値
+- `pub fn last_key_value(&self) -> Option[(&K, &V)]` — 最大のキーとその値
+- `pub fn pop_first(&mut self) -> Option[(K, V)]` — 最小のキーを取り除いて返す
+- `pub fn pop_last(&mut self) -> Option[(K, V)]` — 最大のキーを取り除いて返す
+- `pub fn iter(&self) -> BTreeIter[K, V]` — キーの昇順に (&K, &V) を返す反復子
+- `pub fn keys(&self) -> BTreeKeys[K, V]`
+- `pub fn values(&self) -> BTreeValues[K, V]`
+- `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
+- `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
+- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V]`
+
+**`impl[K: Ord, V] std.default.Default for BTreeMap[K, V]`**
+
+- `fn default() -> BTreeMap[K, V]`
+
+**`impl[K: Ord + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for BTreeMap[K, V]`**
+
+- `fn clone(&self) -> BTreeMap[K, V]`
+
+**`impl[K: Ord, V: Eq] Eq for BTreeMap[K, V]`**
+
+- `fn eq(&self, other: &BTreeMap[K, V]) -> bool`
+
+**`impl[K: Ord + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for BTreeMap[K, V]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V]`**
+
+- `fn from(v: Vec[(K, V)]) -> BTreeMap[K, V]`
+
+```tsurugi
+pub struct BTreeIter['a, K, V]
+```
+BTreeMap の要素をキーの昇順に返す反復子
+
+**`impl['a, K, V] BTreeIter['a, K, V]`**
+
+- `fn descend(&mut self, n: &'a BNode[K, V])` — n から左端の葉まで降りる
+
+**`impl['a, K: Ord, V] BTreeIter['a, K, V]`**
+
+- `fn seek(&mut self, n: &'a BNode[K, V], b: Bound[&K])` — 下限 b を満たす最初のキーの手前まで降りる
+
+**`impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct BTreeRange['a, K, V, R]
+```
+BTreeMap.range の反復子
+
+**`impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRange['a, K, V, R]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct BTreeKeys['a, K, V]
+```
+BTreeMap のキーを昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V]`**
+
+- `type Item = &'a K`
+- `fn next(&mut self) -> Option[&'a K]`
+
+```tsurugi
+pub struct BTreeValues['a, K, V]
+```
+BTreeMap の値をキーの昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V]`**
+
+- `type Item = &'a V`
+- `fn next(&mut self) -> Option[&'a V]`
+
+```tsurugi
+pub struct BTreeIntoIter[K: Ord, V]
+```
+BTreeMap の要素をキーの昇順に値で返す反復子
+
+**`impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Ord, V] std.iter.IntoIterator for BTreeMap[K, V]`**
+
+- `type Item = (K, V)`
+- `type IntoIter = BTreeIntoIter[K, V]`
+- `fn into_iter(self) -> BTreeIntoIter[K, V]`
+
+**`impl['a, K: Ord, V] std.iter.IntoIterator for &'a BTreeMap[K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `type IntoIter = BTreeIter['a, K, V]`
+- `fn into_iter(self) -> BTreeIter['a, K, V]`
+
+```tsurugi
+pub struct BTreeSet[T: Ord]
+```
+順序付きの集合。`T: Ord`。BTreeMap[T, ()] の上に作り、反復は昇順
+
+**`impl[T: Ord] BTreeSet[T]`**
+
+- `pub fn new() -> BTreeSet[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `pub fn insert(&mut self, x: T) -> bool` — 追加する。新しく入ったなら true
+- `pub fn contains(&self, x: &T) -> bool`
+- `pub fn remove(&mut self, x: &T) -> bool` — 取り除く。入っていたなら true
+- `pub fn first(&self) -> Option[&T]`
+- `pub fn last(&self) -> Option[&T]`
+- `pub fn pop_first(&mut self) -> Option[T]`
+- `pub fn pop_last(&mut self) -> Option[T]`
+- `pub fn iter(&self) -> BTreeKeys[T, ()]`
+- `pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R]` — 範囲 r に入る要素を昇順に返す反復子
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn is_subset(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn is_superset(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn is_disjoint(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T]`
+
+**`impl[T: Ord + std.clone.Clone] BTreeSet[T]`**
+
+- `pub fn union(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — どちらかにある要素（昇順）
+- `pub fn intersection(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — 両方にある要素（昇順）
+- `pub fn difference(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — self にあって other にない要素（昇順）
+- `pub fn symmetric_difference(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — どちらか一方にだけある要素（昇順）
+
+**`impl[T: Ord] std.default.Default for BTreeSet[T]`**
+
+- `fn default() -> BTreeSet[T]`
+
+**`impl[T: Ord + std.clone.Clone] std.clone.Clone for BTreeSet[T]`**
+
+- `fn clone(&self) -> BTreeSet[T]`
+
+**`impl[T: Ord] Eq for BTreeSet[T]`**
+
+- `fn eq(&self, other: &BTreeSet[T]) -> bool`
+
+**`impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BTreeSet[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T]`**
+
+- `fn from(v: Vec[T]) -> BTreeSet[T]`
+
+```tsurugi
+pub struct BTreeSetRange['a, T, R]
+```
+BTreeSet.range の反復子
+
+**`impl['a, T: Ord, R: std.ops.RangeBounds[T]] std.iter.Iterator for BTreeSetRange['a, T, R]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct BTreeSetIntoIter[T: Ord]
+```
+BTreeSet の要素を昇順に値で返す反復子
+
+**`impl[T: Ord] std.iter.Iterator for BTreeSetIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Ord] std.iter.IntoIterator for BTreeSet[T]`**
+
+- `type Item = T`
+- `type IntoIter = BTreeSetIntoIter[T]`
+- `fn into_iter(self) -> BTreeSetIntoIter[T]`
+
+**`impl['a, T: Ord] std.iter.IntoIterator for &'a BTreeSet[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = BTreeKeys['a, T, ()]`
+- `fn into_iter(self) -> BTreeKeys['a, T, ()]`
 
 ## `std.error`
 

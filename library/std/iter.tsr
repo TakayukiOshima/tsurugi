@@ -131,6 +131,13 @@ pub trait IntoIterator {
     fn into_iter(self) -> Self.IntoIter
 }
 
+/// 反復子はそれ自身が IntoIterator（into_iter はそのまま返す）
+impl[I: Iterator] IntoIterator for I {
+    type Item = I.Item
+    type IntoIter = I
+    fn into_iter(self) -> I { self }
+}
+
 pub struct Enumerate[I] {
     it: I
     i: usize
