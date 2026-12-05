@@ -1,0 +1,8 @@
+// expect: error E3016
+// 配列の可変な部分スライスを使っている間は、配列そのものを読めない
+fn main() {
+    let mut arr = [1, 2, 3, 4]
+    let s = &mut arr[1..3]
+    let x = arr[0]
+    s[0] = x
+}

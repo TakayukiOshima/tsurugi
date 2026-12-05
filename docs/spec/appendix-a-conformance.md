@@ -27,6 +27,7 @@
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |
 | §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |
+| §5.4.6 | 配列への可変な範囲添字 | run/array_range_index_mut、ownership/array_range_mut_ok、array_range_mut_requires_mut、array_range_mut_conflict、array_range_mut_closure_fnmut |
 | §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
 | §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
 | §5.7 | メソッドの探索（値渡しの self を先に選ぶ） | generics/method_by_value_first |

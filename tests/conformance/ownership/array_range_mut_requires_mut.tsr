@@ -1,0 +1,6 @@
+// expect: error E3011
+// 配列の範囲添字を可変に使うには、配列の束縛が mut でなければならない
+fn main() {
+    let arr = [3, 2, 1]
+    arr[0..2].reverse()
+}

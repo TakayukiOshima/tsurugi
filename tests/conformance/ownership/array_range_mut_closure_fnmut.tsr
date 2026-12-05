@@ -1,0 +1,7 @@
+// expect: error E3011
+// 捕捉した配列を範囲添字で書き換えるクロージャは FnMut なので、呼ぶには mut の束縛が要る
+fn main() {
+    let mut buf = [0, 0, 0]
+    let put = |v: i32| buf[1..].fill(v)
+    put(1)
+}

@@ -3022,8 +3022,14 @@ impl<'a> FnCtxt<'a> {
         // 調整（自動借用・参照外し）を外側から内側へたどり、調整前の式の使い方を求める
         let mut u = u;
         if let Some(adjs) = self.res.adjustments.get(&e) {
-            for a in adjs.iter().rev() {
+            for (k, a) in adjs.iter().enumerate().rev() {
                 u = match a {
+                    // 配列をスライスとして可変に使う（`arr[1..3].reverse()`）：この借用は可変借用になる（mut_place）
+                    Adjust::Borrow(Mutbl::Not)
+                        if matches!(adjs.get(k + 1), Some(Adjust::Unsize)) && matches!(u, CapUse::Mut | CapUse::MutDeref) =>
+                    {
+                        CapUse::Mut
+                    }
                     Adjust::Borrow(Mutbl::Not) => CapUse::Read,
                     // DerefMut による参照外しは元の値を可変借用する
                     Adjust::Deref(Some(_)) => match u {
@@ -3937,6 +3943,25 @@ impl<'a> FnCtxt<'a> {
     fn mut_place(&mut self, e: ExprId, reported: &mut HashSet<ExprId>) {
         let adj = self.res.adjustments.get(&e).cloned().unwrap_or_default();
         let last_borrow = adj.iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+        // 配列をスライスとして添字を付ける自動借用（`arr[1..3]` の `&arr → &[]T`）は、
+        // 可変な場所として使われるなら可変借用にする（`arr[1..3].reverse()`、`arr[..2] = …` など）
+        if let Some(k) = last_borrow {
+            if matches!(adj[k], Adjust::Borrow(Mutbl::Not)) && matches!(adj.get(k + 1), Some(Adjust::Unsize)) {
+                let mut adj2 = adj.clone();
+                adj2[k] = Adjust::Borrow(Mutbl::Mut);
+                self.res.adjustments.insert(e, adj2);
+                let before_borrow = adj[..k].iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+                for a in &adj[before_borrow.map(|b| b + 1).unwrap_or(0)..k] {
+                    if let Adjust::Deref(Some((_, s, _))) = a {
+                        self.require_deref_mut(s, e, reported);
+                    }
+                }
+                if before_borrow.is_none() {
+                    self.mut_place_unadjusted(e, reported);
+                }
+                return;
+            }
+        }
         for a in &adj[last_borrow.map(|k| k + 1).unwrap_or(0)..] {
             if let Adjust::Deref(Some((_, s, _))) = a {
                 self.require_deref_mut(s, e, reported);
