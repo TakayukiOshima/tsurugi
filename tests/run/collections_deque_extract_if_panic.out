@@ -1,0 +1,4 @@
+2
+panic at collections_deque_extract_if_panic.tsr:8:13: VecDeque.extract_if: range out of bounds
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

@@ -1997,6 +1997,7 @@ pub struct VecDeque[T]
 - `pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F)` — 長さを n にする。短くするときは末尾を捨て、長くするときは f() の値を末尾に足す
 - `@track_caller pub fn split_off(&mut self, at: usize) -> VecDeque[T]` — 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
 - `pub fn append(&mut self, other: &mut VecDeque[T])` — other の要素をすべて末尾へ移す。other は空になる
+- `@track_caller pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> DequeExtractIf['a, T, F]` — 範囲 r の要素のうち f が true を返すものを取り除いて先頭から返す反復子。残す要素は順序を保って前へ詰める。 f は要素を `&mut` で受け取るので、残す要素を書き換えられる。反復子が進んだ分だけ調べ、 途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
 - `@track_caller pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
 - `pub fn as_slices(&self) -> (&[]T, &[]T)` — 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
 - `pub fn as_mut_slices(&mut self) -> (&mut []T, &mut []T)` — as_slices の可変版
@@ -2081,6 +2082,20 @@ VecDeque の要素の可変参照を先頭から返す反復子
 
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct DequeExtractIf['a, T, F]
+```
+VecDeque.extract_if の反復子。idx が次に調べる論理位置、del がここまでに取り除いた個数で、 残す要素は論理位置で del だけ前へ詰める。deque.len は手放すときに戻す
+
+**`impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for DequeExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T, F] std.ops.Drop for DequeExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
 
 ```tsurugi
 pub struct DequeDrain[T]
