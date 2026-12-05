@@ -2417,6 +2417,8 @@ impl[T: Ord] BinaryHeap[T] {
     pub fn into_vec(self) -> Vec[T] { self.data }
     /// 大きい順に要素を値で返す反復子。1つ取り出すごとに O(log n) で、使った分だけ並べる
     pub fn into_iter_sorted(self) -> HeapIntoIterSorted[T] { HeapIntoIterSorted { heap: self } }
+    /// 大きい順に要素を値で取り出す反復子。ヒープを可変で借り、反復子を手放すと残りの要素も取り除く（ヒープは空になる）
+    pub fn drain_sorted['a](&'a mut self) -> HeapDrainSorted['a, T] { HeapDrainSorted { heap: self } }
     /// 昇順に並べた Vec。O(n log n)
     pub fn into_sorted_vec(mut self) -> Vec[T] {
         let mut n = self.data.len()
@@ -2499,6 +2501,25 @@ impl[T: Ord] HeapIntoIterSorted[T] {
 impl[T: Ord] std.iter.Iterator for HeapIntoIterSorted[T] {
     type Item = T
     fn next(&mut self) -> Option[T] { self.heap.pop() }
+}
+
+/// BinaryHeap.drain_sorted の反復子。next ごとに最大の要素を取り出し、drop で残りを捨てる
+pub struct HeapDrainSorted['a, T: Ord] {
+    heap: &'a mut BinaryHeap[T]
+}
+
+impl['a, T: Ord] HeapDrainSorted['a, T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.heap.len() }
+}
+
+impl['a, T: Ord] std.iter.Iterator for HeapDrainSorted['a, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.heap.pop() }
+}
+
+impl['a, T: Ord] std.ops.Drop for HeapDrainSorted['a, T] {
+    fn drop(&mut self) { self.heap.clear() }
 }
 
 /// BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放すときに位置を直す

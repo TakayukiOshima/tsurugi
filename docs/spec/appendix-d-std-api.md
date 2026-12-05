@@ -2431,6 +2431,7 @@ pub struct BinaryHeap[T: Ord]
 - `pub fn iter(&self) -> std.slice.Iter[T]` — 順序を定めない要素の参照の反復子
 - `pub fn into_vec(self) -> Vec[T]` — 中身の Vec（順序はヒープの内部の並び）
 - `pub fn into_iter_sorted(self) -> HeapIntoIterSorted[T]` — 大きい順に要素を値で返す反復子。1つ取り出すごとに O(log n) で、使った分だけ並べる
+- `pub fn drain_sorted['a](&'a mut self) -> HeapDrainSorted['a, T]` — 大きい順に要素を値で取り出す反復子。ヒープを可変で借り、反復子を手放すと残りの要素も取り除く（ヒープは空になる）
 - `pub fn into_sorted_vec(mut self) -> Vec[T]` — 昇順に並べた Vec。O(n log n)
 - `pub fn append(&mut self, other: &mut BinaryHeap[T])` — other の要素をすべて移す。other は空になる
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F)` — f が false を返す要素を取り除く
@@ -2479,6 +2480,24 @@ BinaryHeap.into_iter_sorted の反復子。残りはヒープのまま持ち、n
 
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub struct HeapDrainSorted['a, T: Ord]
+```
+BinaryHeap.drain_sorted の反復子。next ごとに最大の要素を取り出し、drop で残りを捨てる
+
+**`impl['a, T: Ord] HeapDrainSorted['a, T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl['a, T: Ord] std.iter.Iterator for HeapDrainSorted['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: Ord] std.ops.Drop for HeapDrainSorted['a, T]`**
+
+- `fn drop(&mut self)`
 
 ```tsurugi
 pub struct PeekMut['a, T: Ord]

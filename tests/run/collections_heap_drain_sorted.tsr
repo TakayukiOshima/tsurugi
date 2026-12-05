@@ -1,0 +1,30 @@
+// BinaryHeap.drain_sorted：大きい順に取り出し、反復子を手放すと残りも取り除く（§13.6）
+use std.collections.BinaryHeap
+
+fn main() {
+    let mut h: BinaryHeap[i32] = BinaryHeap.from([4, 10, 7, 1, 15, 3, 7].to_vec())
+    let v: Vec[i32] = h.drain_sorted().to_vec()
+    println("{:?} empty {}", v, h.is_empty())
+    // ヒープは使い続けられる
+    h.extend([2, 8, 5].to_vec())
+    println("{:?}", h.peek())
+    // 途中で手放すと、残りも取り除かれる
+    let mut names: BinaryHeap[String] = BinaryHeap.new()
+    for w in ["pear", "fig", "apple", "kiwi"].iter() { names.push(w.to_string()) }
+    {
+        let mut it = names.drain_sorted()
+        println("{:?} {:?} left {}", it.next(), it.next(), it.len())
+    }
+    println("after drop: {} {:?}", names.len(), names.peek())
+    names.push("zz".to_string())
+    let mut total = 0usize
+    for s in names.drain_sorted() { total += s.len() }
+    println("{} {}", total, names.len())
+    let mut big: BinaryHeap[i64] = BinaryHeap.new()
+    let mut x = 3i64
+    for _ in 0..400 { x = (x * 1103515245 + 12345) % 2147483648; big.push(x % 991) }
+    let mut want = big.clone().into_sorted_vec()
+    want.reverse()
+    let got: Vec[i64] = big.drain_sorted().to_vec()
+    println("{} {}", got == want, big.is_empty())
+}
