@@ -2145,7 +2145,9 @@ pub struct BTreeMap[K: Ord, V]
 - `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
 - `pub fn entry['a](&'a mut self, k: K) -> BTreeEntry['a, K, V]` — k の入口。あれば BTreeEntry.Occupied、なければ BTreeEntry.Vacant を返す
 - `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
-- `pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)]` — キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log n)（k は取り除く数）
+- `pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)]` — キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log² n)（k は取り除く数）
+- `fn extract_bounds(&mut self, lo: Bound[&K], hi: Bound[&K]) -> Vec[(K, V)]` — 下限 lo・上限 hi の間の要素をすべて取り除き、キーの昇順の Vec で返す
+- `pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V]` — キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
 - `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)`
@@ -2348,6 +2350,7 @@ pub struct BTreeSet[T: Ord]
 - `pub fn pop_last(&mut self) -> Option[T]`
 - `pub fn iter(&self) -> BTreeKeys[T, ()]`
 - `pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R]` — 範囲 r に入る要素を昇順に返す反復子
+- `pub fn split_off(&mut self, x: &T) -> BTreeSet[T]` — x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
 - `pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T]` — 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
 - `pub fn range_mut['a, R: std.ops.RangeBounds[T]](&'a mut self, r: R) -> BTreeSetRangeMut['a, T]` — 範囲 r に入る要素を書き換えるための入れ物を返す。要素はいったん集合から取り除かれ、 入れ物（`iter_mut`・`&mut []T` として）で書き換えたあと、入れ物を手放すときに挿入し直されて順序が保たれる （書き換えで等しくなった要素は1つにまとまる）。O(k log n)
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く

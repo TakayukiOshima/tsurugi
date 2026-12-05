@@ -1770,11 +1770,13 @@ impl[K: Ord, V] BTreeMap[K, V] {
         if let Some(n) = &self.root { it.seek(n.deref(), r.start_bound()) }
         BTreeRange { it: it, r: r, done: false }
     }
-    /// キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log n)（k は取り除く数）
+    /// キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log² n)（k は取り除く数）
     pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)] {
+        self.extract_bounds(r.start_bound(), r.end_bound())
+    }
+    /// 下限 lo・上限 hi の間の要素をすべて取り除き、キーの昇順の Vec で返す
+    fn extract_bounds(&mut self, lo: Bound[&K], hi: Bound[&K]) -> Vec[(K, V)] {
         let mut out = Vec.new()
-        let lo = r.start_bound()
-        let hi = r.end_bound()
         loop {
             let more = match &self.root {
                 Some(n) => match n.first_ge(&lo) {
@@ -1794,6 +1796,11 @@ impl[K: Ord, V] BTreeMap[K, V] {
                 None => return out
             }
         }
+    }
+    /// キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
+    pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V] {
+        let moved = self.extract_bounds(Bound.Included(k), Bound.Unbounded)
+        BTreeMap.from_iter(moved)
     }
     /// f が false を返す要素を取り除く
     pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F) {
@@ -2320,6 +2327,8 @@ impl[T: Ord] BTreeSet[T] {
     pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R] {
         BTreeSetRange { it: self.map.range(r) }
     }
+    /// x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
+    pub fn split_off(&mut self, x: &T) -> BTreeSet[T] { BTreeSet { map: self.map.split_off(x) } }
     /// 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
     pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T] {
         let mut out = Vec.new()
