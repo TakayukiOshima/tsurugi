@@ -661,6 +661,27 @@ pub trait RangeBounds[T]
 - `fn start_bound(&self) -> Bound[&T]`
 - `fn end_bound(&self) -> Bound[&T]`
 
+```tsurugi
+pub trait Try
+```
+成功の値を取り出せるか、途中で止めるべき失敗かを表す型（`Option`・`Result`）。`Iterator.try_fold`・`try_for_each` が使う
+
+- `type Output`
+- `fn from_output(v: Self.Output) -> Self` — 成功の値から作る（Some(v)・Ok(v)）
+- `fn branch(self) -> Result[Self.Output, Self]` — 成功なら Ok(値)、失敗なら Err(そのまま返す値)
+
+**`impl[T] Try for Option[T]`**
+
+- `type Output = T`
+- `fn from_output(v: T) -> Option[T]`
+- `fn branch(self) -> Result[T, Option[T]]`
+
+**`impl[T, E] Try for Result[T, E]`**
+
+- `type Output = T`
+- `fn from_output(v: T) -> Result[T, E]`
+- `fn branch(self) -> Result[T, Result[T, E]]`
+
 ## `std.iter`
 
 反復子
@@ -704,6 +725,46 @@ pub trait Iterator
 - `fn max_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最大の要素（等しければ最後のもの）
 - `fn min_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最小の要素（等しければ最初のもの）
 - `fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize]` — p が true を返す最初の要素の位置
+- `fn reduce[F: FnMut(Self.Item, Self.Item) -> Self.Item](mut self, mut f: F) -> Option[Self.Item]` — 最初の要素を初期値として f で畳み込む。空なら None
+- `fn find_map[B, F: FnMut(Self.Item) -> Option[B]](&mut self, mut f: F) -> Option[B]` — f が Some を返す最初の値
+- `fn partition[B: std.default.Default + Extend[Self.Item], F: FnMut(&Self.Item) -> bool](mut self, mut f: F) -> (B, B)` — f が true を返す要素と false を返す要素に分ける（順序は保つ）
+- `fn unzip[A, Z, FA: std.default.Default + Extend[A], FZ: std.default.Default + Extend[Z]](mut self) -> (FA, FZ) where Self: Iterator[Item = (A, Z)]` — 組の反復子を、1つ目の並びと2つ目の並びに分ける
+- `fn scan[St, B, F: FnMut(&mut St, Self.Item) -> Option[B]](self, init: St, f: F) -> Scan[Self, St, F]` — 状態 st を持ち回りながら要素を写す。f が None を返すと終わる
+- `fn inspect[F: FnMut(&Self.Item)](self, f: F) -> Inspect[Self, F]` — 各要素を f に参照で渡してから、そのまま返す
+- `fn map_while[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> MapWhile[Self, F]` — f が Some を返す間だけ、その値を返す（最初の None で終わる）
+- `fn fuse(self) -> Fuse[Self]` — 一度 None を返したら、その後も None だけを返す
+- `fn cycle(self) -> Cycle[Self] where Self: std.clone.Clone` — 終わったら最初からくり返す（反復子を複製して使う）。空なら何も返さない
+- `fn try_fold[B, R: std.ops.Try[Output = B], F: FnMut(B, Self.Item) -> R](&mut self, init: B, mut f: F) -> R` — f が失敗（None・Err）を返したらそこで止めてそれを返す fold
+- `fn try_for_each[R: std.ops.Try[Output = ()], F: FnMut(Self.Item) -> R](&mut self, mut f: F) -> R` — f が失敗（None・Err）を返したらそこで止めてそれを返す for_each
+- `fn by_ref(&mut self) -> &mut Self` — 反復子を可変で借りる。借りた側で進めた分は元の反復子でも進んでいる
+- `fn copied['a, T: 'a + std.marker.Copy](self) -> Copied['a, Self, T] where Self: Iterator[Item = &'a T]` — 参照の要素をコピーした値にする
+- `fn cloned['a, T: 'a + std.clone.Clone](self) -> Cloned['a, Self, T] where Self: Iterator[Item = &'a T]` — 参照の要素を複製した値にする
+- `fn eq[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item]` — 2つの並びが同じ長さで、要素がすべて等しいか
+- `fn ne[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item]` — eq の否定
+- `fn cmp[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> std.cmp.Ordering where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]` — 2つの並びを辞書式に比べる（短い方が先に尽きたら小さい）
+- `fn lt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn le[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn gt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn ge[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn is_sorted(mut self) -> bool where Self.Item: std.cmp.Ord` — 要素が昇順（隣どうしが a <= b）に並んでいるか
+- `fn is_sorted_by[F: FnMut(&Self.Item, &Self.Item) -> bool](mut self, mut f: F) -> bool` — 隣どうしの組すべてについて f(前, 後) が true か
+- `fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(Self.Item) -> K](self, f: F) -> bool` — key の値が昇順に並んでいるか
+
+**`impl['a, I: Iterator] Iterator for &'a mut I`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl['a, I: DoubleEndedIterator] DoubleEndedIterator for &'a mut I`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub trait Extend[A]
+```
+反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
+
+- `fn extend_one(&mut self, item: A)`
 
 ```tsurugi
 pub trait DoubleEndedIterator: Iterator
@@ -712,6 +773,9 @@ pub trait DoubleEndedIterator: Iterator
 
 - `fn next_back(&mut self) -> Option[Self.Item]` — 末尾の要素を取り出す
 - `fn rev(self) -> Rev[Self]` — 逆順に返す反復子
+- `fn nth_back(&mut self, n: usize) -> Option[Self.Item]` — 末尾から n 個飛ばした要素
+- `fn rfind[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — 末尾から探して、p が true を返す最初の要素
+- `fn rfold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B` — 末尾から畳み込む
 
 ```tsurugi
 pub trait FromIterator[A]
@@ -749,6 +813,7 @@ pub trait IntoIterator
 - `fn into_iter(self) -> I`
 
 ```tsurugi
+@derive(Clone)
 pub struct Enumerate[I]
 ```
 
@@ -758,6 +823,7 @@ pub struct Enumerate[I]
 - `fn next(&mut self) -> Option[(usize, I.Item)]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Take[I]
 ```
 
@@ -767,6 +833,7 @@ pub struct Take[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Skip[I]
 ```
 
@@ -776,6 +843,7 @@ pub struct Skip[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct StepBy[I]
 ```
 
@@ -785,6 +853,7 @@ pub struct StepBy[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Zip[A, B]
 ```
 
@@ -820,6 +889,7 @@ pub struct Filter[I, P]
 - `fn next_back(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Rev[I]
 ```
 `Iterator.rev` の反復子
@@ -834,6 +904,7 @@ pub struct Rev[I]
 - `fn next_back(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Chain[A, B]
 ```
 `Iterator.chain` の反復子。返し終えた側は None にして、二度と next を呼ばない
@@ -944,6 +1015,112 @@ pub struct Peekable[I: Iterator]
 **`impl[I: DoubleEndedIterator] DoubleEndedIterator for Peekable[I]`**
 
 - `fn next_back(&mut self) -> Option[I.Item]`
+
+**`impl[T] Extend[T] for Vec[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl Extend[char] for String`**
+
+- `fn extend_one(&mut self, item: char)`
+
+**`impl['a] Extend[&'a str] for String`**
+
+- `fn extend_one(&mut self, item: &'a str)`
+
+**`impl Extend[String] for String`**
+
+- `fn extend_one(&mut self, item: String)`
+
+```tsurugi
+pub struct Scan[I, St, F]
+```
+`scan` の反復子
+
+**`impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Scan[I, St, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+```tsurugi
+pub struct Inspect[I, F]
+```
+`inspect` の反復子
+
+**`impl[I: Iterator, F: FnMut(&I.Item)] Iterator for Inspect[I, F]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator, F: FnMut(&I.Item)] DoubleEndedIterator for Inspect[I, F]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct MapWhile[I, F]
+```
+`map_while` の反復子
+
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for MapWhile[I, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+```tsurugi
+@derive(Clone)
+pub struct Fuse[I]
+```
+`fuse` の反復子。元の反復子が None を返したら手放す
+
+**`impl[I: Iterator] Iterator for Fuse[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Fuse[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Cycle[I]
+```
+`cycle` の反復子。orig は最初の状態の複製
+
+**`impl[I: Iterator + std.clone.Clone] Iterator for Cycle[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Copied['a, I, T]
+```
+`copied` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+
+**`impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: 'a + std.marker.Copy, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Copied['a, I, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+```tsurugi
+@derive(Clone)
+pub struct Cloned['a, I, T]
+```
+`cloned` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+
+**`impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: 'a + std.clone.Clone, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Cloned['a, I, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 ## `std.mem`
 
@@ -1479,6 +1656,7 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
 
 ```tsurugi
+@derive(Clone)
 pub struct Iter['a, T]
 ```
 
@@ -1506,6 +1684,7 @@ pub struct IterMut['a, T]
 - `fn next_back(&mut self) -> Option[&'a mut T]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Windows['a, T]
 ```
 `windows` の反復子。まだ返していない窓の開始位置は i..end
@@ -1520,6 +1699,7 @@ pub struct Windows['a, T]
 - `fn next_back(&mut self) -> Option[&'a []T]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Chunks['a, T]
 ```
 `chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
@@ -1589,6 +1769,7 @@ pub struct Chunks['a, T]
 - `fn cmp(&self, other: &str) -> std.cmp.Ordering`
 
 ```tsurugi
+@derive(Clone)
 pub struct Chars['a]
 ```
 

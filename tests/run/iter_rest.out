@@ -1,0 +1,35 @@
+Some(9) None
+Some(12)
+[4, 2, 6] [3, 1, 1, 5, 9]
+abc 12
+[2, 4, 5, 7] [4, 5, 9, 6]
+["ab", "cde"] [2, 3]
+[3, 4, 8, 9, 14, 23, 25, 31]
+[3, 4, 8, 9]
+[10, 18, 12] [3, 1, 4, 1, 5, 9, 2, 6]
+[1, 2]
+Some(1) Some(2) None Some(4)
+Some(1) Some(2) None None
+[1, 2, 3, 1, 2, 3, 1, 2]
+ababa
+0
+[2, 6, 3, 1]
+Some(250) None
+Ok(6) Err("bad z")
+Err(4) next=Some(5)
+Some(())
+hello | world
+[1, 2, 3] 49
+[9, 6, 5, 4, 3, 2, 1]
+["p", "q"] ["p", "q", "r"]
+6
+true false false
+Less Equal Greater
+true true true true
+false true true
+true true
+true
+Some(7) Some(6) None
+Some(2)
+cba
+[exit 0]

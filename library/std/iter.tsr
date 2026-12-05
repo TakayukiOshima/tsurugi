@@ -256,6 +256,196 @@ pub trait Iterator {
             }
         }
     }
+    /// 最初の要素を初期値として f で畳み込む。空なら None
+    fn reduce[F: FnMut(Self.Item, Self.Item) -> Self.Item](mut self, mut f: F) -> Option[Self.Item] {
+        let mut acc = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        loop {
+            match self.next() {
+                Some(x) => acc = f(acc, x)
+                None => return Some(acc)
+            }
+        }
+    }
+    /// f が Some を返す最初の値
+    fn find_map[B, F: FnMut(Self.Item) -> Option[B]](&mut self, mut f: F) -> Option[B] {
+        loop {
+            match self.next() {
+                Some(x) => match f(x) {
+                    Some(b) => return Some(b)
+                    None => {}
+                }
+                None => return None
+            }
+        }
+    }
+    /// f が true を返す要素と false を返す要素に分ける（順序は保つ）
+    fn partition[B: std.default.Default + Extend[Self.Item], F: FnMut(&Self.Item) -> bool](mut self, mut f: F) -> (B, B) {
+        let mut yes: B = std.default.Default.default()
+        let mut no: B = std.default.Default.default()
+        loop {
+            match self.next() {
+                Some(x) => if f(&x) { yes.extend_one(x) } else { no.extend_one(x) }
+                None => return (yes, no)
+            }
+        }
+    }
+    /// 組の反復子を、1つ目の並びと2つ目の並びに分ける
+    fn unzip[A, Z, FA: std.default.Default + Extend[A], FZ: std.default.Default + Extend[Z]](mut self) -> (FA, FZ) where Self: Iterator[Item = (A, Z)] {
+        let mut xs: FA = std.default.Default.default()
+        let mut ys: FZ = std.default.Default.default()
+        loop {
+            match self.next() {
+                Some((a, z)) => {
+                    xs.extend_one(a)
+                    ys.extend_one(z)
+                }
+                None => return (xs, ys)
+            }
+        }
+    }
+    /// 状態 st を持ち回りながら要素を写す。f が None を返すと終わる
+    fn scan[St, B, F: FnMut(&mut St, Self.Item) -> Option[B]](self, init: St, f: F) -> Scan[Self, St, F] {
+        Scan { it: self, st: init, f: f }
+    }
+    /// 各要素を f に参照で渡してから、そのまま返す
+    fn inspect[F: FnMut(&Self.Item)](self, f: F) -> Inspect[Self, F] {
+        Inspect { it: self, f: f }
+    }
+    /// f が Some を返す間だけ、その値を返す（最初の None で終わる）
+    fn map_while[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> MapWhile[Self, F] {
+        MapWhile { it: self, f: f, done: false }
+    }
+    /// 一度 None を返したら、その後も None だけを返す
+    fn fuse(self) -> Fuse[Self] {
+        Fuse { it: Some(self) }
+    }
+    /// 終わったら最初からくり返す（反復子を複製して使う）。空なら何も返さない
+    fn cycle(self) -> Cycle[Self] where Self: std.clone.Clone {
+        Cycle { orig: self.clone(), it: self }
+    }
+    /// f が失敗（None・Err）を返したらそこで止めてそれを返す fold
+    fn try_fold[B, R: std.ops.Try[Output = B], F: FnMut(B, Self.Item) -> R](&mut self, init: B, mut f: F) -> R {
+        let mut acc = init
+        loop {
+            match self.next() {
+                Some(x) => match f(acc, x).branch() {
+                    Ok(v) => acc = v
+                    Err(r) => return r
+                }
+                None => return std.ops.Try.from_output(acc)
+            }
+        }
+    }
+    /// f が失敗（None・Err）を返したらそこで止めてそれを返す for_each
+    fn try_for_each[R: std.ops.Try[Output = ()], F: FnMut(Self.Item) -> R](&mut self, mut f: F) -> R {
+        loop {
+            match self.next() {
+                Some(x) => match f(x).branch() {
+                    Ok(_) => {}
+                    Err(r) => return r
+                }
+                None => return std.ops.Try.from_output(())
+            }
+        }
+    }
+    /// 反復子を可変で借りる。借りた側で進めた分は元の反復子でも進んでいる
+    fn by_ref(&mut self) -> &mut Self { self }
+    /// 参照の要素をコピーした値にする
+    fn copied['a, T: 'a + std.marker.Copy](self) -> Copied['a, Self, T] where Self: Iterator[Item = &'a T] {
+        Copied { it: self, _t: [] }
+    }
+    /// 参照の要素を複製した値にする
+    fn cloned['a, T: 'a + std.clone.Clone](self) -> Cloned['a, Self, T] where Self: Iterator[Item = &'a T] {
+        Cloned { it: self, _t: [] }
+    }
+    /// 2つの並びが同じ長さで、要素がすべて等しいか
+    fn eq[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item] {
+        let mut o = other.into_iter()
+        loop {
+            match (self.next(), o.next()) {
+                (Some(a), Some(b)) => if a != b { return false }
+                (None, None) => return true
+                _ => return false
+            }
+        }
+    }
+    /// eq の否定
+    fn ne[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item] {
+        !self.eq(other)
+    }
+    /// 2つの並びを辞書式に比べる（短い方が先に尽きたら小さい）
+    fn cmp[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> std.cmp.Ordering where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item] {
+        let mut o = other.into_iter()
+        loop {
+            match (self.next(), o.next()) {
+                (Some(a), Some(b)) => {
+                    let c = a.cmp(&b)
+                    if !c.is_eq() { return c }
+                }
+                (None, None) => return std.cmp.Ordering.Equal
+                (None, Some(_)) => return std.cmp.Ordering.Less
+                (Some(_), None) => return std.cmp.Ordering.Greater
+            }
+        }
+    }
+    fn lt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item] { self.cmp(other).is_lt() }
+    fn le[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item] { !self.cmp(other).is_gt() }
+    fn gt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item] { self.cmp(other).is_gt() }
+    fn ge[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item] { !self.cmp(other).is_lt() }
+    /// 要素が昇順（隣どうしが a <= b）に並んでいるか
+    fn is_sorted(mut self) -> bool where Self.Item: std.cmp.Ord {
+        let mut prev = match self.next() {
+            Some(x) => x
+            None => return true
+        }
+        loop {
+            match self.next() {
+                Some(x) => {
+                    if prev > x { return false }
+                    prev = x
+                }
+                None => return true
+            }
+        }
+    }
+    /// 隣どうしの組すべてについて f(前, 後) が true か
+    fn is_sorted_by[F: FnMut(&Self.Item, &Self.Item) -> bool](mut self, mut f: F) -> bool {
+        let mut prev = match self.next() {
+            Some(x) => x
+            None => return true
+        }
+        loop {
+            match self.next() {
+                Some(x) => {
+                    if !f(&prev, &x) { return false }
+                    prev = x
+                }
+                None => return true
+            }
+        }
+    }
+    /// key の値が昇順に並んでいるか
+    fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(Self.Item) -> K](self, f: F) -> bool {
+        self.map(f).is_sorted()
+    }
+}
+
+/// 反復子の可変参照も反復子（`by_ref`、`for x in &mut it`）
+impl['a, I: Iterator] Iterator for &'a mut I {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] { (**self).next() }
+}
+
+impl['a, I: DoubleEndedIterator] DoubleEndedIterator for &'a mut I {
+    fn next_back(&mut self) -> Option[I.Item] { (**self).next_back() }
+}
+
+/// 反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
+pub trait Extend[A] {
+    fn extend_one(&mut self, item: A)
 }
 
 /// 末尾からも要素を取り出せる反復子。`next` と `next_back` は同じ並びの両端から取り、出会ったら終わる
@@ -264,6 +454,37 @@ pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option[Self.Item]
     /// 逆順に返す反復子
     fn rev(self) -> Rev[Self] { Rev { it: self } }
+    /// 末尾から n 個飛ばした要素
+    fn nth_back(&mut self, n: usize) -> Option[Self.Item] {
+        let mut i = 0usize
+        while i < n {
+            match self.next_back() {
+                Some(_) => {}
+                None => return None
+            }
+            i += 1
+        }
+        self.next_back()
+    }
+    /// 末尾から探して、p が true を返す最初の要素
+    fn rfind[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item] {
+        loop {
+            match self.next_back() {
+                Some(x) => if p(&x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+    /// 末尾から畳み込む
+    fn rfold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B {
+        let mut acc = init
+        loop {
+            match self.next_back() {
+                Some(x) => acc = f(acc, x)
+                None => return acc
+            }
+        }
+    }
 }
 
 /// 反復子の要素から値を作る（`Iterator.collect` が使う）
@@ -295,6 +516,7 @@ impl[I: Iterator] IntoIterator for I {
     fn into_iter(self) -> I { self }
 }
 
+@derive(Clone)
 pub struct Enumerate[I] {
     it: I
     i: usize
@@ -313,6 +535,7 @@ impl[I: Iterator] Iterator for Enumerate[I] {
     }
 }
 
+@derive(Clone)
 pub struct Take[I] {
     it: I
     n: usize
@@ -326,6 +549,7 @@ impl[I: Iterator] Iterator for Take[I] {
     }
 }
 
+@derive(Clone)
 pub struct Skip[I] {
     it: I
     n: usize
@@ -344,6 +568,7 @@ impl[I: Iterator] Iterator for Skip[I] {
     }
 }
 
+@derive(Clone)
 pub struct StepBy[I] {
     it: I
     step: usize
@@ -360,6 +585,7 @@ impl[I: Iterator] Iterator for StepBy[I] {
     }
 }
 
+@derive(Clone)
 pub struct Zip[A, B] {
     a: A
     b: B
@@ -428,6 +654,7 @@ impl[I: DoubleEndedIterator, P: FnMut(&I.Item) -> bool] DoubleEndedIterator for 
 }
 
 /// `Iterator.rev` の反復子
+@derive(Clone)
 pub struct Rev[I] {
     it: I
 }
@@ -440,6 +667,7 @@ impl[I: DoubleEndedIterator] DoubleEndedIterator for Rev[I] {
 }
 
 /// `Iterator.chain` の反復子。返し終えた側は None にして、二度と next を呼ばない
+@derive(Clone)
 pub struct Chain[A, B] {
     a: Option[A]
     b: Option[B]
@@ -804,6 +1032,184 @@ impl[I: DoubleEndedIterator] DoubleEndedIterator for Peekable[I] {
                 Some(p) => p
                 None => None
             }
+        }
+    }
+}
+
+impl[T] Extend[T] for Vec[T] {
+    fn extend_one(&mut self, item: T) { self.push(item) }
+}
+
+impl Extend[char] for String {
+    fn extend_one(&mut self, item: char) { self.push(item) }
+}
+
+impl['a] Extend[&'a str] for String {
+    fn extend_one(&mut self, item: &'a str) { self.push_str(item) }
+}
+
+impl Extend[String] for String {
+    fn extend_one(&mut self, item: String) { self.push_str(item.as_str()) }
+}
+
+/// `scan` の反復子
+pub struct Scan[I, St, F] {
+    it: I
+    st: St
+    f: F
+}
+impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Scan[I, St, F] {
+    type Item = B
+    fn next(&mut self) -> Option[B] {
+        match self.it.next() {
+            Some(x) => (self.f)(&mut self.st, x)
+            None => None
+        }
+    }
+}
+
+/// `inspect` の反復子
+pub struct Inspect[I, F] {
+    it: I
+    f: F
+}
+impl[I: Iterator, F: FnMut(&I.Item)] Iterator for Inspect[I, F] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        match self.it.next() {
+            Some(x) => {
+                (self.f)(&x)
+                Some(x)
+            }
+            None => None
+        }
+    }
+}
+impl[I: DoubleEndedIterator, F: FnMut(&I.Item)] DoubleEndedIterator for Inspect[I, F] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        match self.it.next_back() {
+            Some(x) => {
+                (self.f)(&x)
+                Some(x)
+            }
+            None => None
+        }
+    }
+}
+
+/// `map_while` の反復子
+pub struct MapWhile[I, F] {
+    it: I
+    f: F
+    done: bool
+}
+impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for MapWhile[I, F] {
+    type Item = B
+    fn next(&mut self) -> Option[B] {
+        if self.done { return None }
+        match self.it.next() {
+            Some(x) => match (self.f)(x) {
+                Some(b) => Some(b)
+                None => {
+                    self.done = true
+                    None
+                }
+            }
+            None => None
+        }
+    }
+}
+
+/// `fuse` の反復子。元の反復子が None を返したら手放す
+@derive(Clone)
+pub struct Fuse[I] {
+    it: Option[I]
+}
+impl[I: Iterator] Iterator for Fuse[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        let r = match &mut self.it {
+            Some(it) => it.next()
+            None => return None
+        }
+        if r.is_none() { self.it = None }
+        r
+    }
+}
+impl[I: DoubleEndedIterator] DoubleEndedIterator for Fuse[I] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        let r = match &mut self.it {
+            Some(it) => it.next_back()
+            None => return None
+        }
+        if r.is_none() { self.it = None }
+        r
+    }
+}
+
+/// `cycle` の反復子。orig は最初の状態の複製
+@derive(Clone)
+pub struct Cycle[I] {
+    orig: I
+    it: I
+}
+impl[I: Iterator + std.clone.Clone] Iterator for Cycle[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        match self.it.next() {
+            Some(x) => Some(x)
+            None => {
+                self.it = self.orig.clone()
+                self.it.next()
+            }
+        }
+    }
+}
+
+/// `copied` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+@derive(Clone)
+pub struct Copied['a, I, T] {
+    it: I
+    _t: [0]&'a T
+}
+impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        match self.it.next() {
+            Some(x) => Some(*x)
+            None => None
+        }
+    }
+}
+impl['a, T: 'a + std.marker.Copy, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Copied['a, I, T] {
+    fn next_back(&mut self) -> Option[T] {
+        match self.it.next_back() {
+            Some(x) => Some(*x)
+            None => None
+        }
+    }
+}
+
+/// `cloned` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+@derive(Clone)
+pub struct Cloned['a, I, T] {
+    it: I
+    _t: [0]&'a T
+}
+impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        match self.it.next() {
+            Some(x) => Some(x.clone())
+            None => None
+        }
+    }
+}
+impl['a, T: 'a + std.clone.Clone, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Cloned['a, I, T] {
+    fn next_back(&mut self) -> Option[T] {
+        match self.it.next_back() {
+            Some(x) => Some(x.clone())
+            None => None
         }
     }
 }

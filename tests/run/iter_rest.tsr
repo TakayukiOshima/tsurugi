@@ -1,0 +1,114 @@
+// Iterator の reduce・find_map・partition・unzip・scan・inspect・map_while・fuse・cycle・try_fold・
+// try_for_each・by_ref・copied・cloned・eq・cmp・lt・is_sorted と、DoubleEndedIterator の nth_back・rfind・rfold（§13.7）
+use std.collections.{BTreeSet, VecDeque}
+
+struct Flaky { n: i32 }
+impl Iterator for Flaky {
+    type Item = i32
+    // None の後にも値を返す（fuse の確認用）
+    fn next(&mut self) -> Option[i32] {
+        self.n += 1
+        if self.n % 3 == 0 { None } else { Some(self.n) }
+    }
+}
+
+fn main() {
+    let v = [3, 1, 4, 1, 5, 9, 2, 6].to_vec()
+
+    // reduce・find_map
+    println("{:?} {:?}", v.iter().copied().reduce(|a, b| if a > b { a } else { b }), Vec[i32].new().into_iter().reduce(|a, b| a + b))
+    let words = ["x", "12", "y", "34"].to_vec()
+    println("{:?}", words.iter().find_map(|w| w.parse[i32]().ok()))
+
+    // partition・unzip（Vec・String・VecDeque へ）
+    let (even, odd): (Vec[i32], Vec[i32]) = v.iter().copied().partition(|x| *x % 2 == 0)
+    println("{:?} {:?}", even, odd)
+    let (up, rest): (String, String) = "a1b2c".chars().partition(|c| c.is_alphabetic())
+    println("{} {}", up, rest)
+    let (idx, val): (Vec[usize], Vec[i32]) = v.iter().copied().enumerate().filter(|p: &(usize, i32)| p.1 > 3).unzip()
+    println("{:?} {:?}", idx, val)
+    let (names, lens): (Vec[String], Vec[usize]) = ["ab", "cde"].iter().map(|s| (s.to_string(), s.len())).unzip()
+    println("{:?} {:?}", names, lens)
+
+    // scan・inspect・map_while
+    let running: Vec[i32] = v.iter().scan(0, |acc, x| { *acc += *x; Some(*acc) }).collect()
+    println("{:?}", running)
+    let capped: Vec[i32] = v.iter().scan(0, |acc, x| { *acc += *x; if *acc > 10 { None } else { Some(*acc) } }).collect()
+    println("{:?}", capped)
+    let mut seen = Vec[i32].new()
+    let doubled: Vec[i32] = v.iter().copied().inspect(|x| seen.push(*x)).filter(|x| *x > 4).map(|x| x * 2).collect()
+    println("{:?} {:?}", doubled, seen)
+    let nums: Vec[i32] = ["1", "2", "x", "4"].iter().map_while(|s| s.parse[i32]().ok()).collect()
+    println("{:?}", nums)
+
+    // fuse・cycle
+    let mut raw = Flaky { n: 0 }
+    println("{:?} {:?} {:?} {:?}", raw.next(), raw.next(), raw.next(), raw.next())
+    let mut f = Flaky { n: 0 }.fuse()
+    println("{:?} {:?} {:?} {:?}", f.next(), f.next(), f.next(), f.next())
+    let cyc: Vec[i32] = (1..4).cycle().take(8).collect()
+    println("{:?}", cyc)
+    let cs: String = "ab".chars().cycle().take(5).collect()
+    println("{}", cs)
+    println("{}", (0..0).cycle().take(3).count())
+    let sl: Vec[&i32] = v.iter().cycle().skip(6).take(4).collect()
+    println("{:?}", sl)
+
+    // try_fold・try_for_each（Option・Result）
+    let small: Vec[u8] = [100, 100, 50].to_vec()
+    let big: Vec[u8] = [100, 100, 60].to_vec()
+    println("{:?} {:?}", small.iter().try_fold(0u8, |acc, x| acc.checked_add(*x)), big.iter().try_fold(0u8, |acc, x| acc.checked_add(*x)))
+    let parsed: Result[i32, String] = ["1", "2", "3"].iter().try_fold(0, |acc, s| match s.parse[i32]() {
+        Ok(n) => Ok(acc + n)
+        Err(_) => Err(format("bad {}", s))
+    })
+    let failed: Result[i32, String] = ["1", "z", "3"].iter().try_fold(0, |acc, s| match s.parse[i32]() {
+        Ok(n) => Ok(acc + n)
+        Err(_) => Err(format("bad {}", s))
+    })
+    println("{:?} {:?}", parsed, failed)
+    let mut it = (1..10).into_iter()
+    let r: Result[(), i32] = it.try_for_each(|x| if x < 4 { Ok(()) } else { Err(x) })
+    println("{:?} next={:?}", r, it.next())
+    let all: Option[()] = (1..4).try_for_each(|x| if x > 0 { Some(()) } else { None })
+    println("{:?}", all)
+
+    // by_ref・&mut it：一部を使って、残りを続けて使う
+    let mut chars = "hello world".chars()
+    let first: String = chars.by_ref().take_while(|c| *c != ' ').collect()
+    let rest: String = chars.collect()
+    println("{} | {}", first, rest)
+    let mut nums2 = (1..=10).into_iter()
+    let head: Vec[i32] = nums2.by_ref().take(3).collect()
+    let mut tail_sum = 0
+    for x in &mut nums2 { tail_sum += x }
+    println("{:?} {}", head, tail_sum)
+
+    // copied・cloned（他のコレクション・両端から）
+    let set: BTreeSet[i32] = v.iter().copied().collect()
+    let back: Vec[i32] = set.iter().copied().rev().collect()
+    println("{:?}", back)
+    let strs: Vec[String] = ["p", "q"].iter().map(|s| s.to_string()).collect()
+    let mut owned: Vec[String] = strs.iter().cloned().collect()
+    owned.push(String.from("r"))
+    println("{:?} {:?}", strs, owned)
+    let d: VecDeque[i32] = (1..4).collect()
+    println("{}", d.iter().copied().sum[i32]())
+
+    // eq・ne・cmp・lt・le・gt・ge
+    println("{} {} {}", (1..4).eq([1, 2, 3].to_vec()), (1..4).eq(1..5), v.iter().ne(v.iter()))
+    println("{:?} {:?} {:?}", [1, 2].iter().cmp([1, 3].iter()), (1..3).cmp(1..3), (1..4).cmp(1..3))
+    println("{} {} {} {}", (1..3).lt(1..4), "abc".chars().le("abd".chars()), (5..6).gt(1..9), (1..1).ge(1..1))
+
+    // is_sorted・is_sorted_by・is_sorted_by_key
+    println("{} {} {}", v.iter().is_sorted(), set.iter().is_sorted(), Vec[i32].new().iter().is_sorted())
+    println("{} {}", v.iter().is_sorted_by(|a, b| *a != *b || true), [5, 3, 1].iter().is_sorted_by(|a, b| a >= b))
+    println("{}", ["a", "bb", "ccc"].iter().is_sorted_by_key(|s| s.len()))
+
+    // nth_back・rfind・rfold
+    let mut r2 = (0..10).into_iter()
+    println("{:?} {:?} {:?}", r2.nth_back(2), r2.next_back(), r2.nth_back(20))
+    println("{:?}", v.iter().rfind(|x| **x < 3))
+    let s: String = ["a", "b", "c"].iter().rfold(String.new(), |mut acc, x| { acc.push_str(*x); acc })
+    println("{}", s)
+}

@@ -1,0 +1,9 @@
+// expect: ok
+// §8.11 整数リテラルの範囲の into_iter・by_ref・for x in &mut r は、整数の型が決まる前でも型が付く
+fn main() {
+    let mut it = (1..10).into_iter()
+    let head: Vec[i64] = it.by_ref().take(2).collect()
+    let mut rest = 0i64
+    for x in &mut it { rest += x }
+    println("{:?} {}", head, rest)
+}

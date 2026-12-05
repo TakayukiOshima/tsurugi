@@ -479,6 +479,7 @@ impl[T] std.ops.Index[std.ops.RangeTo[usize]] for []T {
     fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T { &self[0..r.end] }
 }
 
+@derive(Clone)
 pub struct Iter['a, T] {
     s: &'a []T
     /// まだ返していない要素は i..end
@@ -546,6 +547,7 @@ impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T] {
 }
 
 /// `windows` の反復子。まだ返していない窓の開始位置は i..end
+@derive(Clone)
 pub struct Windows['a, T] {
     s: &'a []T
     n: usize
@@ -573,6 +575,7 @@ impl['a, T] std.iter.DoubleEndedIterator for Windows['a, T] {
 }
 
 /// `chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
+@derive(Clone)
 pub struct Chunks['a, T] {
     s: &'a []T
     n: usize
