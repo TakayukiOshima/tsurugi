@@ -51,6 +51,64 @@ impl String {
         String { vec: self.vec.split_off(at) }
     }
     pub fn into_bytes(self) -> Vec[u8] { self.vec }
+    pub fn capacity(&self) -> usize { self.vec.capacity() }
+    pub fn reserve(&mut self, additional: usize) { self.vec.reserve(additional) }
+    /// 末尾の文字を取り除いて返す
+    pub fn pop(&mut self) -> Option[char] {
+        let c = match self.as_str().chars().next_back() {
+            Some(c) => c
+            None => return None
+        }
+        let n = self.len() - c.len_utf8()
+        self.vec.truncate(n)
+        Some(c)
+    }
+    /// バイト位置 idx の文字を取り除いて返す。idx が文字の境界でないか範囲外ならパニック
+    @track_caller
+    pub fn remove(&mut self, idx: usize) -> char {
+        if idx >= self.len() { panic("String.remove: index {} out of range for length {}", idx, self.len()) }
+        if !self.as_str().is_char_boundary(idx) { panic("String.remove: index {} is not a char boundary", idx) }
+        let c = match self.as_str().slice(idx, self.len()).chars().next() {
+            Some(c) => c
+            None => panic("unreachable")
+        }
+        self.vec.drain(idx..idx + c.len_utf8())
+        c
+    }
+    /// バイト位置 idx に文字 c を挿入する。idx が文字の境界でないか長さを超えるとパニック
+    @track_caller
+    pub fn insert(&mut self, idx: usize, c: char) {
+        let mut t = String.new()
+        t.push(c)
+        self.insert_str(idx, t.as_str())
+    }
+    /// バイト位置 idx に文字列 s を挿入する。idx が文字の境界でないか長さを超えるとパニック
+    @track_caller
+    pub fn insert_str(&mut self, idx: usize, s: &str) {
+        if idx > self.len() { panic("String.insert: index {} out of range for length {}", idx, self.len()) }
+        if !self.as_str().is_char_boundary(idx) { panic("String.insert: index {} is not a char boundary", idx) }
+        self.vec.splice(idx..idx, s.as_bytes().iter().copied())
+    }
+    /// f が true を返す文字だけを残す
+    pub fn retain[F: FnMut(char) -> bool](&mut self, mut f: F) {
+        let mut out = String.with_capacity(self.len())
+        for c in self.as_str().chars() {
+            if f(c) { out.push(c) }
+        }
+        *self = out
+    }
+    /// ASCII の小文字をその場で大文字にする
+    pub fn make_ascii_uppercase(&mut self) {
+        for b in self.vec.iter_mut() {
+            if *b >= 97u8 && *b <= 122u8 { *b -= 32u8 }
+        }
+    }
+    /// ASCII の大文字をその場で小文字にする
+    pub fn make_ascii_lowercase(&mut self) {
+        for b in self.vec.iter_mut() {
+            if *b >= 65u8 && *b <= 90u8 { *b += 32u8 }
+        }
+    }
     /// バイト列を検査して String にする
     pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error] {
         match std.str.utf8_error_pos(v.as_slice()) {

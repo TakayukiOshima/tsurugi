@@ -1,0 +1,97 @@
+// 文字列のパターン（&str・char・クロージャ）と split 系・split_whitespace・char_indices・split_once・strip_prefix・
+// trim_matches・matches・replacen・lines、String の insert・remove・pop・retain、char の ASCII 判定と変換（§13.5）
+fn main() {
+    // パターン：&str・char・クロージャ・&String
+    let s = "key=value; other=1"
+    println("{:?} {:?} {:?}", s.find('='), s.find("other"), s.find(|c: char| c.is_digit()))
+    println("{:?} {:?}", s.rfind('='), s.rfind("zz"))
+    let needle = String.from("value")
+    println("{} {} {}", s.contains(&needle), s.contains(';'), s.starts_with(|c: char| c.is_alphabetic()))
+    println("{} {}", s.ends_with('1'), s.ends_with("=1"))
+
+    // split 系
+    let parts: Vec[&str] = "a,b,,c".split(',').collect()
+    println("{:?}", parts)
+    let ws: Vec[&str] = "a1b22c".split(|c: char| c.is_digit()).collect()
+    println("{:?}", ws)
+    let empty: Vec[&str] = "ab".split("").collect()
+    println("{:?}", empty)
+    let r: Vec[&str] = "a.b.c".rsplit('.').collect()
+    println("{:?}", r)
+    let re: Vec[&str] = "ab".rsplit("").collect()
+    println("{:?}", re)
+    let n2: Vec[&str] = "k:v:w".splitn(2, ':').collect()
+    let rn2: Vec[&str] = "k:v:w".rsplitn(2, ':').collect()
+    println("{:?} {:?}", n2, rn2)
+    let t: Vec[&str] = "a;b;".split_terminator(';').collect()
+    let t2: Vec[&str] = "a;b;".split(';').collect()
+    println("{:?} {:?}", t, t2)
+    let none: Vec[&str] = "".split(',').collect()
+    println("{:?}", none)
+
+    // split_whitespace・lines
+    let words: Vec[&str] = "  hello \t wide\nworld  ".split_whitespace().collect()
+    println("{:?}", words)
+    let back: Vec[&str] = " x y  z ".split_whitespace().rev().collect()
+    println("{:?} {}", back, "   ".split_whitespace().count())
+    let ls: Vec[&str] = "one\r\ntwo\n\nthree\n".lines().collect()
+    println("{:?}", ls)
+
+    // split_once・rsplit_once・strip_prefix・strip_suffix
+    println("{:?} {:?}", "k=v=w".split_once('='), "k=v=w".rsplit_once('='))
+    println("{:?}", "novalue".split_once("="))
+    println("{:?} {:?}", "prefix_rest".strip_prefix("prefix_"), "file.tsr".strip_suffix(".rs"))
+    println("{:?}", "file.tsr".strip_suffix(".tsr"))
+
+    // trim_matches 系
+    println("[{}] [{}] [{}]", "xxhixx".trim_matches('x'), "123abc456".trim_start_matches(|c: char| c.is_digit()), "ab--".trim_end_matches("-"))
+
+    // matches・match_indices・replace・replacen
+    let m: Vec[&str] = "a1b23c456".matches(|c: char| c.is_digit()).collect()
+    println("{:?} {}", m, "banana".matches("an").count())
+    let mi: Vec[(usize, &str)] = "abcabc".match_indices("bc").collect()
+    println("{:?}", mi)
+    println("{} {} {}", "a-b-c".replace('-', "+"), "aaaa".replacen("a", "b", 2), "x y".replace(char.is_whitespace, ""))
+
+    // char_indices
+    let ci: Vec[(usize, char)] = "aé😀b".char_indices().collect()
+    println("{:?}", ci)
+    let cb: Vec[(usize, char)] = "aé😀".char_indices().rev().collect()
+    println("{:?} {}", cb, "aé😀".char_count())
+
+    // その他の str
+    println("{} {} {}", "abc".is_ascii(), "日本".is_ascii(), "HeLLo".eq_ignore_ascii_case("hello"))
+    println("{} {}", "MiXeD".to_ascii_uppercase(), "MiXeD".to_ascii_lowercase())
+    println("{} {} {}", "aé".is_char_boundary(1), "aé".is_char_boundary(2), "aé".is_char_boundary(9))
+
+    // String
+    let mut st = String.from("héllo")
+    println("{:?} {}", st.pop(), st)
+    st.insert(0, '¡')
+    st.insert_str(st.len(), "!!")
+    println("{} {}", st, st.len())
+    let removed = st.remove(2)
+    println("{} {}", removed, st)
+    st.retain(|c| c != 'l')
+    println("{}", st)
+    st.make_ascii_uppercase()
+    println("{}", st)
+    st.make_ascii_lowercase()
+    println("{} {}", st, st.capacity() >= st.len())
+    let mut e = String.new()
+    println("{:?}", e.pop())
+
+    // char
+    let cs = ['a', 'Z', '7', ' ', '!', '\n', 'é']
+    for c in cs.iter() {
+        println("{:?}: {} {} {} {} {} {} {} {} {}", c, c.is_ascii_digit(), c.is_ascii_alphabetic(), c.is_alphanumeric(),
+            c.is_uppercase(), c.is_lowercase(), c.is_ascii_punctuation(), c.is_ascii_whitespace(), c.is_control(), c.is_ascii())
+    }
+    println("{} {} {} {}", 'q'.to_ascii_uppercase(), 'Q'.to_ascii_lowercase(), '1'.to_ascii_uppercase(), 'a'.eq_ignore_ascii_case('A'))
+    println("{:?} {:?} {:?} {:?}", 'f'.to_digit_radix(16), 'F'.to_digit_radix(16), 'g'.to_digit_radix(16), '7'.to_digit_radix(8))
+    println("{:?} {:?} {:?}", char.from_digit(11, 16), char.from_digit(3, 10), char.from_digit(10, 10))
+    println("{:?} {:?} {:?}", char.from_u32(65), char.from_u32(55296), char.from_u32(1114112))
+    println("{} {} {} {}", 'a'.len_utf8(), 'é'.len_utf8(), '日'.len_utf8(), '😀'.len_utf8())
+    let one: String = 'x'.to_string()
+    println("{} {}", one, '7'.is_ascii_hexdigit())
+}

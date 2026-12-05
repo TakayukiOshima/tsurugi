@@ -1744,17 +1744,40 @@ pub struct Chunks['a, T]
 - `pub fn to_string(&self) -> String`
 - `pub fn chars(&self) -> Chars`
 - `pub fn bytes(&self) -> std.slice.Iter[u8]`
-- `pub fn starts_with(&self, p: &str) -> bool`
-- `pub fn ends_with(&self, p: &str) -> bool`
-- `pub fn find(&self, p: &str) -> Option[usize]`
-- `pub fn contains(&self, p: &str) -> bool`
-- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
+- `pub fn starts_with[P: Pattern](&self, mut p: P) -> bool` — パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
+- `pub fn ends_with[P: Pattern](&self, mut p: P) -> bool` — パターン p で終わるか
+- `pub fn find[P: Pattern](&self, mut p: P) -> Option[usize]` — パターン p に最初に一致する位置（バイト）
+- `pub fn rfind[P: Pattern](&self, mut p: P) -> Option[usize]` — パターン p に最後に一致する位置（バイト）
+- `pub fn contains[P: Pattern](&self, p: P) -> bool`
+- `pub fn replace[P: Pattern](&self, p: P, to: &str) -> String` — p に一致する部分をすべて to に置き換えた新しい文字列
+- `pub fn replacen[P: Pattern](&self, p: P, to: &str, n: usize) -> String` — p に一致する部分を先頭から n 個まで to に置き換えた新しい文字列
+- `pub fn strip_prefix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str]` — 先頭が p に一致すれば、それを取り除いた残り
+- `pub fn strip_suffix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str]` — 末尾が p に一致すれば、それを取り除いた残り
+- `pub fn trim_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 先頭と末尾から p に一致する部分をくり返し取り除く
+- `pub fn trim_start_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 先頭から p に一致する部分をくり返し取り除く
+- `pub fn trim_end_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 末尾から p に一致する部分をくり返し取り除く
+- `pub fn split_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最初に p に一致した位置で2つに分ける（一致した部分は含めない）
+- `pub fn rsplit_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最後に p に一致した位置で2つに分ける（一致した部分は含めない）
+- `pub fn is_char_boundary(&self, i: usize) -> bool` — 位置 i（バイト）が文字の境界か（0 と長さも境界）
+- `pub fn is_ascii(&self) -> bool` — すべての文字が ASCII か
+- `pub fn eq_ignore_ascii_case(&self, other: &str) -> bool` — ASCII の大文字・小文字を区別せずに等しいか
+- `pub fn to_ascii_uppercase(&self) -> String` — ASCII の小文字を大文字にした新しい文字列（ASCII 以外はそのまま）
+- `pub fn to_ascii_lowercase(&self) -> String` — ASCII の大文字を小文字にした新しい文字列（ASCII 以外はそのまま）
+- `pub fn char_indices['a](&'a self) -> CharIndices['a]` — 文字とその位置（バイト）の組を先頭から返す反復子（末尾からも）
+- `pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a]` — 空白（ASCII の空白・タブ・改行・復帰・垂直タブ・改ページ）で区切った空でない部分を返す反復子（末尾からも）
+- `pub fn matches['a, P: Pattern](&'a self, p: P) -> Matches['a, P]` — p に一致する部分を先頭から返す反復子
+- `pub fn match_indices['a, P: Pattern](&'a self, p: P) -> MatchIndices['a, P]` — p に一致する部分とその位置（バイト）を先頭から返す反復子
+- `pub fn char_count(&self) -> usize` — 文字数
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
 - `pub fn trim_end(&self) -> &str`
-- `pub fn split['a](&'a self, sep: &'a str) -> Split['a]`
-- `pub fn lines(&self) -> Split`
+- `pub fn split['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
+- `pub fn split_terminator['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — split と同じだが、末尾が空の部分なら返さない（区切りを終端記号として扱う）
+- `pub fn rsplit['a, P: Pattern](&'a self, p: P) -> RSplit['a, P]` — p に一致する部分で区切った部分を末尾から返す反復子
+- `pub fn splitn['a, P: Pattern](&'a self, n: usize, p: P) -> SplitN['a, P]` — 先頭から最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn rsplitn['a, P: Pattern](&'a self, n: usize, p: P) -> RSplitN['a, P]` — 末尾から最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn lines['a](&'a self) -> Lines['a]` — 行（`\n` で区切り、末尾の `\r` を取り除く）を返す反復子。最後が改行で終われば空の行は返さない
 - `pub fn parse[F: FromStr](&self) -> Result[F, F.Err]`
 - `pub fn repeat(&self, n: usize) -> String`
 - `pub fn to_uppercase(&self) -> String`
@@ -1783,10 +1806,154 @@ pub struct Chars['a]
 - `fn next_back(&mut self) -> Option[char]`
 
 ```tsurugi
-pub struct Split['a]
+pub trait Pattern
 ```
+文字列の中を探すパターン。`&str`（部分文字列）・`char`（1文字）・`FnMut(char) -> bool`（条件を満たす1文字）・ `&String`・`&&str` が実装する。空の文字列は、すべての文字の境界に長さ 0 で一致する
 
-**`impl['a] std.iter.Iterator for Split['a]`**
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]` — s のバイト位置 from（文字の境界）以降で最初に一致する範囲 (始まり, 終わり)
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]` — s の中で、終わりがバイト位置 to（文字の境界）以下の、最後に一致する範囲
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]` — s の先頭が一致すれば、一致した長さ（バイト）
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]` — s の末尾が一致すれば、一致した長さ（バイト）
+
+**`impl['b] Pattern for &'b str`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b] Pattern for &'b String`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b, 'c] Pattern for &'b &'c str`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl Pattern for char`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl[F: FnMut(char) -> bool] Pattern for F`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+```tsurugi
+pub struct Split['a, P]
+```
+`split`・`split_terminator` の反復子。pos は今の部分の始まり、search は次に探し始める位置
+
+**`impl['a, P: Pattern] Split['a, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a str]` — まだ返していない残り全体を返して終わる
+
+**`impl['a, P: Pattern] std.iter.Iterator for Split['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct RSplit['a, P]
+```
+`rsplit` の反復子。end は今の部分の終わり、search は次に探す範囲の終わり（None なら探し終えた）
+
+**`impl['a, P: Pattern] RSplit['a, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a str]`
+
+**`impl['a, P: Pattern] std.iter.Iterator for RSplit['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct SplitN['a, P]
+```
+`splitn` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for SplitN['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct RSplitN['a, P]
+```
+`rsplitn` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for RSplitN['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct Lines['a]
+```
+`lines` の反復子
+
+**`impl['a] std.iter.Iterator for Lines['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+@derive(Clone)
+pub struct CharIndices['a]
+```
+`char_indices` の反復子
+
+**`impl['a] std.iter.Iterator for CharIndices['a]`**
+
+- `type Item = (usize, char)`
+- `fn next(&mut self) -> Option[(usize, char)]`
+
+**`impl['a] std.iter.DoubleEndedIterator for CharIndices['a]`**
+
+- `fn next_back(&mut self) -> Option[(usize, char)]`
+
+```tsurugi
+@derive(Clone)
+pub struct SplitWhitespace['a]
+```
+`split_whitespace` の反復子。まだ調べていないバイトは i..end
+
+**`impl['a] std.iter.Iterator for SplitWhitespace['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+**`impl['a] std.iter.DoubleEndedIterator for SplitWhitespace['a]`**
+
+- `fn next_back(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct MatchIndices['a, P]
+```
+`match_indices` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for MatchIndices['a, P]`**
+
+- `type Item = (usize, &'a str)`
+- `fn next(&mut self) -> Option[(usize, &'a str)]`
+
+```tsurugi
+pub struct Matches['a, P]
+```
+`matches` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for Matches['a, P]`**
 
 - `type Item = &'a str`
 - `fn next(&mut self) -> Option[&'a str]`
@@ -1855,6 +2022,15 @@ pub struct String
 - `pub fn truncate(&mut self, n: usize)` — 長さを n バイトに縮める。n が文字の境界でなければパニック
 - `pub fn split_off(&mut self, at: usize) -> String` — at バイト目以降を切り離して返す。at が文字の境界でなければパニック
 - `pub fn into_bytes(self) -> Vec[u8]`
+- `pub fn capacity(&self) -> usize`
+- `pub fn reserve(&mut self, additional: usize)`
+- `pub fn pop(&mut self) -> Option[char]` — 末尾の文字を取り除いて返す
+- `@track_caller pub fn remove(&mut self, idx: usize) -> char` — バイト位置 idx の文字を取り除いて返す。idx が文字の境界でないか範囲外ならパニック
+- `@track_caller pub fn insert(&mut self, idx: usize, c: char)` — バイト位置 idx に文字 c を挿入する。idx が文字の境界でないか長さを超えるとパニック
+- `@track_caller pub fn insert_str(&mut self, idx: usize, s: &str)` — バイト位置 idx に文字列 s を挿入する。idx が文字の境界でないか長さを超えるとパニック
+- `pub fn retain[F: FnMut(char) -> bool](&mut self, mut f: F)` — f が true を返す文字だけを残す
+- `pub fn make_ascii_uppercase(&mut self)` — ASCII の小文字をその場で大文字にする
+- `pub fn make_ascii_lowercase(&mut self)` — ASCII の大文字をその場で小文字にする
 - `pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error]` — バイト列を検査して String にする
 - `pub fn from_utf8_lossy(b: &[]u8) -> String` — 不正な部分を U+FFFD に置き換えて String にする
 
@@ -4194,6 +4370,19 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_alphabetic(self) -> bool`
 - `pub fn is_whitespace(self) -> bool`
 - `pub fn to_digit(self) -> Option[u32]`
+- `pub fn is_alphanumeric(self) -> bool` — 数字（`0`〜`9`）か英字か
+- `pub fn is_numeric(self) -> bool` — 数字（`0`〜`9`）か
+- `pub fn is_uppercase(self) -> bool` — 英大文字（`A`〜`Z`）か
+- `pub fn is_lowercase(self) -> bool` — 英小文字（`a`〜`z`）か
+- `pub fn is_control(self) -> bool` — 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
+- `pub fn is_ascii(self) -> bool` — ASCII（U+0000〜U+007F）か
+- `pub fn is_ascii_digit(self) -> bool`
+- `pub fn is_ascii_alphabetic(self) -> bool`
+- `pub fn is_ascii_alphanumeric(self) -> bool`
+- `pub fn is_ascii_uppercase(self) -> bool`
+- `pub fn is_ascii_lowercase(self) -> bool`
+- `pub fn is_ascii_hexdigit(self) -> bool`
+- `pub fn is_ascii_whitespace(self) -> bool` — ASCII の空白（空白・タブ・改行・改ページ・復帰）か
 
 ## `std.atomic`
 
