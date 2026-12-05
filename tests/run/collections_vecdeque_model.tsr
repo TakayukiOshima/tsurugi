@@ -1,0 +1,24 @@
+// VecDeque の環状バッファ：折り返した状態での拡張・挿入・削除を Vec のモデルと照合する（§13.6）
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[String] = VecDeque.new()
+    let mut model: Vec[String] = Vec.new()
+    let mut x = 1i64
+    for step in 0..4000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let op = (x / 16) % 9
+        let s = format("{}", step)
+        if op < 3 { d.push_back(s.clone()); model.push(s) }
+        else if op < 5 { d.push_front(s.clone()); model.insert(0, s) }
+        else if op == 5 { let a = d.pop_front(); let b = if model.is_empty() { None } else { Some(model.remove(0)) }; assert(a == b, "pf") }
+        else if op == 6 { assert(d.pop_back() == model.pop(), "pb") }
+        else if op == 7 && !model.is_empty() { let i = (x as usize / 7) % model.len(); assert(d.remove(i) == Some(model.remove(i)), "rm") }
+        else if step % 97 == 0 { let c = d.make_contiguous(); assert(c.len() == model.len(), "mc") }
+        assert(d.len() == model.len(), "len")
+    }
+    let mut i = 0
+    for s in d.iter() { assert(*s == model[i], "eq"); i += 1 }
+    let c = d.make_contiguous().to_vec()
+    assert(c == model, "final")
+    println("ok {} cap {}", d.len(), d.capacity())
+}

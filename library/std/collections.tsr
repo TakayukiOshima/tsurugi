@@ -744,87 +744,116 @@ impl['a, T: Hash + Eq] std.iter.Iterator for SymmetricDifference['a, T] {
 
 /// 両端キュー（環状バッファ）。両端への追加・取り出しは償却 O(1)、添字アクセスは O(1)
 pub struct VecDeque[T] {
-    /// 容量分の枠。使っているのは head から len 個（末尾で先頭へ折り返す）で、それ以外は None
-    buf: Vec[Option[T]]
+    /// cap 個分の領域。使っているのは物理位置 head から len 個（末尾で先頭へ折り返す）で、それ以外は未初期化
+    ptr: *mut T
+    cap: usize
     head: usize
     len: usize
 }
 
 impl[T] VecDeque[T] {
-    pub fn new() -> VecDeque[T] { VecDeque { buf: Vec.new(), head: 0, len: 0 } }
+    pub fn new() -> VecDeque[T] { VecDeque { ptr: std.ptr.dangling[T](), cap: 0, head: 0, len: 0 } }
     pub fn with_capacity(n: usize) -> VecDeque[T] {
         let mut d = VecDeque.new()
-        d.resize_buf(n)
+        d.grow_to(n)
         d
     }
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
-    pub fn capacity(&self) -> usize { self.buf.len() }
+    pub fn capacity(&self) -> usize { self.cap }
 
-    /// 論理的な位置 i（0 が先頭）の枠の位置
+    /// 論理的な位置 i（0 が先頭、i < cap）の物理位置
     fn phys(&self, i: usize) -> usize {
         let p = self.head + i
-        if p >= self.buf.len() { p - self.buf.len() } else { p }
+        if p >= self.cap { p - self.cap } else { p }
     }
 
-    /// 容量を n にして、要素を先頭から詰め直す
-    fn resize_buf(&mut self, n: usize) {
-        let mut nb: Vec[Option[T]] = Vec.with_capacity(n)
-        let mut i = 0usize
-        while i < self.len {
-            let p = self.phys(i)
-            nb.push(self.buf[p].take())
-            i += 1
+    /// 物理位置 a から n 個（折り返さない範囲）の共有スライス
+    fn raw_slice(&self, a: usize, n: usize) -> &[]T {
+        // SAFETY: 呼び出し側は a..a+n が cap 以内で、すべて使用中（初期化済み）の位置であることを保証する
+        unsafe { std.intrinsics.slice_from_raw_parts(self.ptr.add(a) as *const T, n) }
+    }
+
+    /// 容量を n 以上にする。折り返していた部分は、広げた領域の続きへ移して並びを保つ
+    fn grow_to(&mut self, n: usize) {
+        if n <= self.cap { return }
+        let old_cap = self.cap
+        let size = std.intrinsics.size_of[T]()
+        if size > 0 {
+            unsafe {
+                // SAFETY: cap が 0 のときは未確保のダミーポインタなので null を渡して新規確保する
+                let old = if old_cap == 0 { std.ptr.null_mut[u8]() } else { self.ptr as *mut u8 }
+                let p = std.sys.realloc(old, n * size)
+                if p.is_null() { std.sys.tsr_alloc_failed(n * size) }
+                self.ptr = p as *mut T
+            }
         }
-        while nb.len() < n {
-            nb.push(None)
+        self.cap = n
+        if self.head + self.len > old_cap {
+            // 物理位置 0.. に折り返していた tail 個を、旧容量の直後へ移す（n >= 2 * old_cap なので重ならない）
+            let tail = self.head + self.len - old_cap
+            if size > 0 {
+                unsafe {
+                    // SAFETY: 0..tail は使用中、old_cap..old_cap+tail は新しく確保した未使用の領域で、両者は重ならない
+                    std.intrinsics.copy_nonoverlapping(self.ptr as *const T, self.ptr.add(old_cap), tail)
+                }
+            }
         }
-        self.buf = nb
-        self.head = 0
     }
 
     fn grow_if_full(&mut self) {
-        if self.len == self.buf.len() {
-            let n = if self.buf.len() == 0 { 4 } else { self.buf.len() * 2 }
-            self.resize_buf(n)
+        if self.len == self.cap {
+            let n = if self.cap == 0 { 4 } else { self.cap * 2 }
+            self.grow_to(n)
         }
     }
 
     pub fn push_back(&mut self, v: T) {
         self.grow_if_full()
         let p = self.phys(self.len)
-        self.buf[p] = Some(v)
+        unsafe {
+            // SAFETY: len < cap なので物理位置 p は未使用の位置
+            std.intrinsics.ptr_write(self.ptr.add(p), v)
+        }
         self.len += 1
     }
     pub fn push_front(&mut self, v: T) {
         self.grow_if_full()
-        self.head = if self.head == 0 { self.buf.len() - 1 } else { self.head - 1 }
-        let h = self.head
-        self.buf[h] = Some(v)
+        self.head = if self.head == 0 { self.cap - 1 } else { self.head - 1 }
+        unsafe {
+            // SAFETY: len < cap なので、先頭の1つ手前の物理位置は未使用の位置
+            std.intrinsics.ptr_write(self.ptr.add(self.head), v)
+        }
         self.len += 1
     }
     pub fn pop_front(&mut self) -> Option[T] {
         if self.len == 0 { return None }
         let h = self.head
-        let v = self.buf[h].take()
         self.head = self.phys(1)
         self.len -= 1
-        v
+        unsafe {
+            // SAFETY: h は使用中だった位置で、head と len を進めたので二度読まれない
+            Some(std.intrinsics.ptr_read(self.ptr.add(h) as *const T))
+        }
     }
     pub fn pop_back(&mut self) -> Option[T] {
         if self.len == 0 { return None }
         self.len -= 1
         let p = self.phys(self.len)
-        self.buf[p].take()
+        unsafe {
+            // SAFETY: p は使用中だった末尾の位置で、len を減らしたので二度読まれない
+            Some(std.intrinsics.ptr_read(self.ptr.add(p) as *const T))
+        }
     }
     pub fn get(&self, i: usize) -> Option[&T] {
         if i >= self.len { return None }
-        self.buf[self.phys(i)].as_ref()
+        Some(&self.raw_slice(self.phys(i), 1)[0])
     }
     pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
         if i >= self.len { return None }
         let p = self.phys(i)
-        self.buf[p].as_mut()
+        // SAFETY: i < len なので p は使用中の位置。&mut self により一意にアクセスできる
+        unsafe { Some(&mut std.intrinsics.slice_from_raw_parts_mut(self.ptr.add(p), 1)[0]) }
     }
     pub fn front(&self) -> Option[&T] { self.get(0) }
     pub fn back(&self) -> Option[&T] {
@@ -837,8 +866,15 @@ impl[T] VecDeque[T] {
     /// 位置 a と b の要素を入れ替える（範囲外ならパニック）
     pub fn swap(&mut self, a: usize, b: usize) {
         assert(a < self.len && b < self.len, "VecDeque.swap: index out of range")
+        if a == b { return }
         let (pa, pb) = (self.phys(a), self.phys(b))
-        self.buf.swap(pa, pb)
+        unsafe {
+            // SAFETY: pa と pb は使用中の異なる位置
+            let x = std.intrinsics.ptr_read(self.ptr.add(pa) as *const T)
+            let y = std.intrinsics.ptr_read(self.ptr.add(pb) as *const T)
+            std.intrinsics.ptr_write(self.ptr.add(pa), y)
+            std.intrinsics.ptr_write(self.ptr.add(pb), x)
+        }
     }
     /// 位置 i に挿入する（i == len なら末尾。i > len ならパニック）。O(min(i, len - i))
     pub fn insert(&mut self, i: usize, v: T) {
@@ -924,11 +960,56 @@ impl[T] VecDeque[T] {
             i += 1
         }
     }
+    /// 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
+    pub fn as_slices(&self) -> (&[]T, &[]T) {
+        if self.head + self.len <= self.cap {
+            (self.raw_slice(self.head, self.len), self.raw_slice(0, 0))
+        } else {
+            let first = self.cap - self.head
+            (self.raw_slice(self.head, first), self.raw_slice(0, self.len - first))
+        }
+    }
+    /// as_slices の可変版
+    pub fn as_mut_slices(&mut self) -> (&mut []T, &mut []T) {
+        let (a, n1, n2) = if self.head + self.len <= self.cap {
+            (self.head, self.len, 0usize)
+        } else {
+            (self.head, self.cap - self.head, self.len - (self.cap - self.head))
+        }
+        // SAFETY: head..head+n1 と 0..n2 はどちらも使用中の位置で、n2 > 0 のとき n2 <= head なので重ならない。
+        // &mut self により一意にアクセスできる
+        unsafe {
+            (std.intrinsics.slice_from_raw_parts_mut(self.ptr.add(a), n1), std.intrinsics.slice_from_raw_parts_mut(self.ptr, n2))
+        }
+    }
+    /// 要素を領域の先頭から連続して並べ直し、その全体を1つの可変スライスとして返す。
+    /// 折り返していれば O(n)（容量と同じ大きさの領域を新しく確保して移す）、折り返していなければ O(1)
+    pub fn make_contiguous(&mut self) -> &mut []T {
+        if self.head + self.len > self.cap {
+            let first = self.cap - self.head
+            let second = self.len - first
+            let size = std.intrinsics.size_of[T]()
+            if size > 0 {
+                unsafe {
+                    // SAFETY: 新しい領域に head..cap（first 個）と 0..second を順に移し、古い領域を解放する。
+                    // 要素はビット単位で移動するだけで、二重に解放されない
+                    let p = std.sys.realloc(std.ptr.null_mut[u8](), self.cap * size) as *mut T
+                    if p.is_null() { std.sys.tsr_alloc_failed(self.cap * size) }
+                    std.intrinsics.copy_nonoverlapping(self.ptr.add(self.head) as *const T, p, first)
+                    std.intrinsics.copy_nonoverlapping(self.ptr as *const T, p.add(first), second)
+                    std.sys.free(self.ptr as *mut u8)
+                    self.ptr = p
+                }
+            }
+            self.head = 0
+        }
+        // SAFETY: 並べ直した後は head..head+len が折り返さない使用中の範囲。&mut self により一意にアクセスできる
+        unsafe { std.intrinsics.slice_from_raw_parts_mut(self.ptr.add(self.head), self.len) }
+    }
     pub fn iter(&self) -> DequeIter[T] { DequeIter { d: self, i: 0, end: self.len } }
     pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T] {
-        let h = self.head
-        let (front, back) = self.buf.as_mut_slice().split_at_mut(h)
-        DequeIterMut { first: back.iter_mut(), second: front.iter_mut() }
+        let (a, b) = self.as_mut_slices()
+        DequeIterMut { first: a.iter_mut(), second: b.iter_mut() }
     }
     pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
         for x in items {
@@ -951,6 +1032,31 @@ impl[T] VecDeque[T] {
         }
     }
 }
+
+impl[T] std.ops.Drop for VecDeque[T] {
+    fn drop(&mut self) {
+        if std.intrinsics.needs_drop[T]() {
+            let mut i = 0usize
+            while i < self.len {
+                let p = self.phys(i)
+                unsafe {
+                    // SAFETY: i < len なので p は使用中の位置。各要素を1回だけ解放する
+                    std.intrinsics.drop_in_place(self.ptr.add(p))
+                }
+                i += 1
+            }
+        }
+        if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
+            unsafe {
+                // SAFETY: cap > 0 で要素の大きさが 0 でなければ、ptr は realloc で確保した領域
+                std.sys.free(self.ptr as *mut u8)
+            }
+        }
+    }
+}
+
+unsafe impl[T: Send] std.marker.Send for VecDeque[T] {}
+unsafe impl[T: Share] std.marker.Share for VecDeque[T] {}
 
 impl[T: Eq] VecDeque[T] {
     pub fn contains(&self, x: &T) -> bool {
@@ -1021,12 +1127,11 @@ impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T] {
 
 impl[T] std.convert.From[Vec[T]] for VecDeque[T] {
     fn from(v: Vec[T]) -> VecDeque[T] {
-        let n = v.len()
-        let mut buf: Vec[Option[T]] = Vec.with_capacity(n)
+        let mut d = VecDeque.with_capacity(v.len())
         for x in v {
-            buf.push(Some(x))
+            d.push_back(x)
         }
-        VecDeque { buf: buf, head: 0, len: n }
+        d
     }
 }
 
@@ -1070,27 +1175,17 @@ impl['a, T] std.iter.Iterator for DequeRev['a, T] {
 
 /// VecDeque の要素の可変参照を先頭から返す反復子
 pub struct DequeIterMut['a, T] {
-    /// 枠の head 以降と、head より前（折り返した部分）。使っていない枠（None）は飛ばす
-    first: std.slice.IterMut['a, Option[T]]
-    second: std.slice.IterMut['a, Option[T]]
+    /// as_mut_slices の2つのスライスの反復子
+    first: std.slice.IterMut['a, T]
+    second: std.slice.IterMut['a, T]
 }
 
 impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
     type Item = &'a mut T
     fn next(&mut self) -> Option[&'a mut T] {
-        loop {
-            match self.first.next() {
-                Some(Some(x)) => return Some(x)
-                Some(None) => {}
-                None => break
-            }
-        }
-        loop {
-            match self.second.next() {
-                Some(Some(x)) => return Some(x)
-                Some(None) => {}
-                None => return None
-            }
+        match self.first.next() {
+            Some(x) => Some(x)
+            None => self.second.next()
         }
     }
 }
@@ -1435,6 +1530,15 @@ impl[K: Ord, V] BTreeMap[K, V] {
         }
         it
     }
+    /// キーが範囲 r に入る要素を昇順に (&K, &mut V) で返す反復子
+    pub fn range_mut['a, R: std.ops.RangeBounds[K]](&'a mut self, r: R) -> BTreeRangeMut['a, K, V, R] {
+        let mut it = BTreeIterMut { stack: Vec.new() }
+        match &mut self.root {
+            Some(n) => it.seek(n.deref_mut(), r.start_bound())
+            None => {}
+        }
+        BTreeRangeMut { it: it, r: r, done: false }
+    }
     /// 値の可変参照をキーの昇順に返す反復子
     pub fn values_mut['a](&'a mut self) -> BTreeValuesMut['a, K, V] { BTreeValuesMut { it: self.iter_mut() } }
     /// 根が満杯なら、新しい根の下で2つに分けておく（木の高さが1つ増える）。挿入の前に呼ぶ
@@ -1704,6 +1808,62 @@ impl['a, K, V] BTreeIterMut['a, K, V] {
     }
 }
 
+impl['a, K: Ord, V] BTreeIterMut['a, K, V] {
+    /// 下限 b を満たす最初のキーの手前まで降りる。各節の反復子を、飛ばすキーと子の分だけ進めて積む
+    fn seek(&mut self, n: &'a mut BNode[K, V], b: Bound[&K]) {
+        let mut cur = n
+        loop {
+            // mode 0：i 番目の子から左端へ降りる、1：キー i で止まる、2：子 i の中でさらに探す
+            let (i, mode) = match b {
+                Bound.Unbounded => (0usize, 0)
+                Bound.Included(k) => {
+                    let (i, found) = cur.search(k)
+                    (i, if found { 1 } else { 2 })
+                }
+                Bound.Excluded(k) => {
+                    let (i, found) = cur.search(k)
+                    if found { (i + 1, 0) } else { (i, 2) }
+                }
+            }
+            let leaf = cur.kids.is_empty()
+            let mut f = IterMutFrame { keys: cur.keys.iter(), vals: cur.vals.iter_mut(), kids: cur.kids.iter_mut(), child_next: true }
+            let mut j = 0usize
+            while j < i {
+                let _ = f.keys.next()
+                let _ = f.vals.next()
+                let _ = f.kids.next()
+                j += 1
+            }
+            if mode == 0 {
+                self.stack.push(f)
+                return
+            }
+            if mode == 1 {
+                // 子 i（キー i より小さい）は飛ばし、次はキー i を返す
+                let _ = f.kids.next()
+                f.child_next = false
+                self.stack.push(f)
+                return
+            }
+            f.child_next = false
+            if leaf {
+                self.stack.push(f)
+                return
+            }
+            match f.kids.next() {
+                Some(c) => {
+                    self.stack.push(f)
+                    cur = c.deref_mut()
+                }
+                None => {
+                    self.stack.push(f)
+                    return
+                }
+            }
+        }
+    }
+}
+
 impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V] {
     type Item = (&'a K, &'a mut V)
     fn next(&mut self) -> Option[(&'a K, &'a mut V)] {
@@ -1728,6 +1888,33 @@ impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V] {
                 }
                 _ => { let _ = self.stack.pop() }
             }
+        }
+    }
+}
+
+/// BTreeMap.range_mut の反復子
+pub struct BTreeRangeMut['a, K, V, R] {
+    it: BTreeIterMut['a, K, V]
+    r: R
+    done: bool
+}
+
+impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRangeMut['a, K, V, R] {
+    type Item = (&'a K, &'a mut V)
+    fn next(&mut self) -> Option[(&'a K, &'a mut V)] {
+        if self.done { return None }
+        match self.it.next() {
+            Some((k, v)) => {
+                let ok = match self.r.end_bound() {
+                    Bound.Unbounded => true
+                    Bound.Included(e) => k.cmp(e) != Ordering.Greater
+                    Bound.Excluded(e) => k.cmp(e) == Ordering.Less
+                }
+                if ok { return Some((k, v)) }
+                self.done = true
+                None
+            }
+            None => None
         }
     }
 }

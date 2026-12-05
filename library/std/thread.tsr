@@ -24,6 +24,9 @@ struct Start[F, T] {
 }
 
 /// 領域への参照を1つ手放し、最後の参照なら解放する
+///
+/// # Safety
+/// s は有効な Slot を指し、呼び出し側がその参照を1つ持っていて、呼び出した後はもう使わないこと
 unsafe fn release_slot[T](s: *mut Slot[T]) {
     // SAFETY: s は参照数が1以上の間は有効。最後の参照を手放したスレッドだけが解放する
     unsafe {
