@@ -1,0 +1,12 @@
+// expect: error E3017
+// 別々の照合で得た先頭・末尾の可変参照は、長さ 1 なら同じ要素なので同時には使えない
+fn main() {
+    let mut v = [1].to_vec()
+    let s = v.as_mut_slice()
+    if let [a, ..] = s {
+        if let [.., b] = s {
+            *b = 2
+        }
+        *a = 3
+    }
+}

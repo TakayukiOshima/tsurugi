@@ -1,0 +1,9 @@
+// expect: error E2007
+// 長さが決まった配列は要素ごとに網羅性を調べる。[true, false] が漏れている
+fn h(a: [2]bool) -> u8 {
+    match a {
+        [false, _] => 1
+        [true, true] => 0
+    }
+}
+fn main() { println("{}", h([true, true])) }

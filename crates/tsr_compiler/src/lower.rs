@@ -146,6 +146,18 @@ impl<'t> Lowerer<'t> {
                 }
             }
             PatKind::Ref(_, x) => self.pat_bindings(*x, out),
+            PatKind::Slice { prefix, rest, suffix } => {
+                let (prefix, rest, suffix) = (prefix.clone(), *rest, suffix.clone());
+                for x in prefix {
+                    self.pat_bindings(x, out);
+                }
+                if let Some(Some(r)) = rest {
+                    self.pat_bindings(r, out);
+                }
+                for x in suffix {
+                    self.pat_bindings(x, out);
+                }
+            }
             _ => {}
         }
     }
@@ -490,6 +502,49 @@ impl<'t> Lowerer<'t> {
                 let i = self.lower_pat(inner);
                 PatKind::Ref(*mutable, i)
             }
+            ast::PatKind::Bind { name, mutable, sub } => {
+                if let ast::PatKind::Rest = sub.kind {
+                    // `name @ ..` は配列・スライスのパターンの要素としてだけ書ける
+                    self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(p.span));
+                    return self.add_pat(PatKind::Error, p.span);
+                }
+                let local = self.new_local(&name.name, *mutable, name.span);
+                let s = self.lower_pat(sub);
+                PatKind::Binding { local, sub: Some(s) }
+            }
+            ast::PatKind::Slice(elems) => {
+                let mut prefix = vec![];
+                let mut suffix = vec![];
+                let mut rest: Option<Option<PatId>> = None;
+                for e in elems {
+                    let rest_here = match &e.kind {
+                        ast::PatKind::Rest => Some(None),
+                        ast::PatKind::Bind { name, mutable, sub } if matches!(sub.kind, ast::PatKind::Rest) => {
+                            let local = self.new_local(&name.name, *mutable, name.span);
+                            Some(Some(self.add_pat(PatKind::Binding { local, sub: None }, e.span)))
+                        }
+                        _ => None,
+                    };
+                    match rest_here {
+                        Some(r) => {
+                            if rest.is_some() {
+                                self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(e.span));
+                            } else {
+                                rest = Some(r);
+                            }
+                        }
+                        None => {
+                            let id = self.lower_pat(e);
+                            if rest.is_some() {
+                                suffix.push(id);
+                            } else {
+                                prefix.push(id);
+                            }
+                        }
+                    }
+                }
+                PatKind::Slice { prefix, rest, suffix }
+            }
             ast::PatKind::Or(alts) => {
                 // 各選択肢は同じ名前を束縛する：最初の選択肢の束縛を後続でも共有する
                 let mark = self.scopes.last().unwrap().len();
@@ -541,6 +596,12 @@ impl<'t> Lowerer<'t> {
             PatKind::TupleStruct { elems, .. } => elems.iter().for_each(|x| self.rebind(*x, from, to)),
             PatKind::Struct { fields, .. } => fields.iter().for_each(|(_, x)| self.rebind(*x, from, to)),
             PatKind::Ref(_, x) => self.rebind(x, from, to),
+            PatKind::Slice { prefix, rest, suffix } => {
+                prefix.iter().chain(suffix.iter()).for_each(|x| self.rebind(*x, from, to));
+                if let Some(Some(r)) = rest {
+                    self.rebind(r, from, to);
+                }
+            }
             _ => {}
         }
     }

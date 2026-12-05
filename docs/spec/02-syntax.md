@@ -95,8 +95,10 @@ ConstArg    = IntLit | "-" Unary | Block ;             (* 値引数：`[4]`、`[
 ```ebnf
 Pattern     = PatternNoOr { "|" PatternNoOr } ;
 PatternNoOr = "_"
-            | ".."                                     (* タプル・タプル構造体の中でのみ有効（E0015） *)
+            | ".."                                     (* タプル・タプル構造体・配列のパターンの中でのみ有効（E0015） *)
+            | [ "mut" ] Ident "@" PatternNoOr         (* 束縛して照合する。配列のパターンの要素では `name @ ..` も書ける *)
             | "mut" Ident
+            | "[" { NL } [ Pattern { "," { NL } Pattern } [ "," ] ] { NL } "]"   (* 配列・スライス *)
             | "&" [ "mut" ] PatternNoOr
             | "&&" [ "mut" ] PatternNoOr
             | "(" [ Pattern { "," Pattern } [ "," ] ] ")"

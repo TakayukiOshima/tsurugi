@@ -178,6 +178,9 @@ pub enum PatKind {
     Path(Res),
     Ref(bool, PatId),
     Or(Vec<PatId>),
+    /// 配列・スライスのパターン。rest は `..` がなければ None、`..` なら Some(None)、
+    /// `name @ ..` なら Some(Some(残りを束縛する Binding パターン))
+    Slice { prefix: Vec<PatId>, rest: Option<Option<PatId>>, suffix: Vec<PatId> },
     Error,
 }
 

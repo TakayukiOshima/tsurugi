@@ -118,7 +118,10 @@ impl MoveData {
             let step = match pr {
                 Proj::Field(i, _) => *i,
                 Proj::Downcast(v) => 0x8000_0000u32 | *v,
-                Proj::Deref | Proj::Index(_) | Proj::ConstIndex(_) => return None,
+                // 配列の要素（配列・スライスのパターンが作る、長さが決まった配列の定数の添字）は1段のパス。
+                // 参照外しの先（スライス）にはここまで来ない
+                Proj::ConstIndex(i) => 0x4000_0000u32 | (*i as u32 & 0x3fff_ffff),
+                Proj::Deref | Proj::Index(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) => return None,
             };
             fields.push(step);
             let key = (p.local, fields.clone());
@@ -709,10 +712,11 @@ impl<'a> Checker<'a> {
                     r
                 }
                 Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-                Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                     TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                     _ => Ty::error(),
                 },
+                Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                 Proj::Downcast(v) => {
                     variant = Some(*v);
                     t
@@ -1623,12 +1627,23 @@ impl<'a> Checker<'a> {
                     s = format!("{}.{}", s, name);
                     t = ft.clone();
                 }
-                Proj::Index(_) | Proj::ConstIndex(_) => {
+                Proj::Index(_) | Proj::ConstIndexEnd(..) => {
                     s = format!("{}[..]", s);
                     t = match t.kind() {
                         TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                         _ => Ty::error(),
                     };
+                }
+                Proj::ConstIndex(i) => {
+                    s = format!("{}[{}]", s, i);
+                    t = match t.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                }
+                Proj::Subslice(a, b, e) => {
+                    s = format!("{}[{}..]", s, a);
+                    t = crate::mir::subslice_ty(&t, *a, *b, *e);
                 }
                 Proj::Downcast(_) => {}
             }
@@ -1755,7 +1770,14 @@ impl<'a> Checker<'a> {
                     }
                     t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
                 }
-                Proj::Index(_) | Proj::ConstIndex(_) => {
+                // 長さが決まった配列の定数の添字（配列のパターン）からはムーブできる。残りの要素は個別に解放する
+                Proj::ConstIndex(_) if matches!(t.kind(), TyKind::Array(_, Const::Val(_))) => {
+                    t = match t.kind() {
+                        TyKind::Array(e, _) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                }
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) => {
                     let name = self.place_name(p);
                     let d = Diagnostic::error("E3014", "borrowck-move-out-of-index")
                         .arg("name", &name)
@@ -1783,14 +1805,12 @@ impl<'a> Checker<'a> {
 
     fn check_place_init(&mut self, p: &Place, s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span, _is_move: bool) {
         let Some(mp) = md.path_of(p, false) else {
-            // 参照外しの場合、基底の変数（参照）が初期化済みか
-            let base = Place::local(p.local);
-            if p.has_deref() {
-                if let Some(bp) = md.path_of(&base, false) {
-                    if s.maybe_uninit.contains(bp) {
-                        self.report_uninit(&base, bp, s, ms, span);
-                    }
-                }
+            // 参照外し・添字の先：その手前の場所（参照・配列）全体が初期化済みでなければならない
+            // （`v[i]` は v 全体を、`(*r).x` は r を使う）
+            let k = p.proj.iter().position(|x| matches!(x, Proj::Deref | Proj::Index(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..))).unwrap_or(0);
+            let base = Place { local: p.local, proj: p.proj[..k].to_vec().into() };
+            if md.path_of(&base, false).is_some() {
+                self.check_place_init(&base, s, md, ms, span, false);
             }
             return;
         };
@@ -2060,6 +2080,15 @@ impl<'a> Checker<'a> {
             match (x, y) {
                 (Proj::Field(i, _), Proj::Field(j, _)) if i != j => return false,
                 (Proj::ConstIndex(i), Proj::ConstIndex(j)) if i != j => return false,
+                // 配列・スライスのパターンの要素どうし・残りとの重なり（照合で長さの下限を確かめてある）
+                (Proj::ConstIndexEnd(i, _), Proj::ConstIndexEnd(j, _)) if i != j => return false,
+                (Proj::ConstIndex(i), Proj::ConstIndexEnd(k, m)) | (Proj::ConstIndexEnd(k, m), Proj::ConstIndex(i)) if i + k < *m => return false,
+                (Proj::ConstIndex(i), Proj::Subslice(f, e, from_end)) | (Proj::Subslice(f, e, from_end), Proj::ConstIndex(i))
+                    if i < f || (!*from_end && i >= e) =>
+                {
+                    return false
+                }
+                (Proj::ConstIndexEnd(k, _), Proj::Subslice(_, e, true)) | (Proj::Subslice(_, e, true), Proj::ConstIndexEnd(k, _)) if k <= e => return false,
                 (Proj::Downcast(i), Proj::Downcast(j)) if i != j => return false,
                 _ => {}
             }
@@ -2362,7 +2391,7 @@ fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
         let t = place_ty(body, tcx, place);
         let ok = match t.kind() {
             TyKind::Adt(def, _) => tcx.drop_impl_of(*def).is_none(),
-            TyKind::Tuple(_) | TyKind::Closure(..) => true,
+            TyKind::Tuple(_) | TyKind::Closure(..) | TyKind::Array(_, Const::Val(_)) => true,
             _ => false,
         };
         if ok {
@@ -2394,6 +2423,22 @@ fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
                 let fs: Vec<(u32, Ty)> = v.iter().enumerate().map(|(i, x)| (i as u32, x.clone())).collect();
                 let first = chain(body, &place, fs, target);
                 body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(first), span });
+            }
+            // 一部の要素がムーブされた配列は、要素ごとの Drop に開く
+            TyKind::Array(et, Const::Val(n)) => {
+                let mut next = target;
+                if tcx.may_need_drop(et) {
+                    for i in (0..*n).rev() {
+                        let b = body.blocks.len() as BB;
+                        body.blocks.push(BlockData {
+                            stmts: vec![],
+                            term: Some(Terminator { kind: TermKind::Drop { place: place.project(Proj::ConstIndex(i)), target: next }, span }),
+                            is_unsafe: false,
+                        });
+                        next = b;
+                    }
+                }
+                body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(next), span });
             }
             TyKind::Adt(def, substs) => {
                 let a = tcx.adt(*def);

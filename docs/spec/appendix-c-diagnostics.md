@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：141 コード、159 種類のメッセージ。
+収録数：145 コード、163 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -22,7 +22,7 @@
 | E0012 | `for` の前にはトレイト名が必要です | expected a trait name before `for` |  |
 | E0013 | 範囲演算子は連続して使えません | range operators cannot be chained |  |
 | E0014 | 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`） | comparison operators cannot be chained (`{ $a }` followed by `{ $b }`) | ✓ |
-| E0015 | `..` はタプル・構造体のパターンの中でのみ使えます | `..` is only allowed inside tuple and struct patterns |  |
+| E0015 | `..` はタプル・構造体・配列のパターンの中でのみ使えます（配列のパターンでは1つまで） | `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern) |  |
 | E0016 | このパターンにはリテラルしか書けません | only literals can be used in this pattern |  |
 
 ## 名前解決・モジュール（E1xxx）
@@ -132,6 +132,10 @@
 | E2067 | トレイト `{ $trait }` は unsafe ではありません。この impl から `unsafe` を外してください | the trait `{ $trait }` is not unsafe; remove `unsafe` from this impl |  |
 | E2067 | 固有の impl は `unsafe` にできません | an inherent impl cannot be `unsafe` |  |
 | E2068 | `static` は複数のスレッドから同時に使われうるため、その型 `{ $ty }` は `Share` を実装する必要があります | the type `{ $ty }` of a `static` must implement `Share`, because a `static` can be used from several threads at once |  |
+| E2069 | 配列・スライスのパターンは配列とスライスにのみ使えます（`{ $ty }` には使えません） | slice patterns can only match arrays and slices, not `{ $ty }` |  |
+| E2070 | このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です | this pattern needs at least { $found } element(s), but the array has { $expected } |  |
+| E2071 | スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます | the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T` |  |
+| E2072 | 長さが型引数の配列（`{ $ty }`）は、`..` を含み残りを束縛しないパターンでのみ照合できます | an array of generic length (`{ $ty }`) can only be matched with `..`, without binding the rest |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

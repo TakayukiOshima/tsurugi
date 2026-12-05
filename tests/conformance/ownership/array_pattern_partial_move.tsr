@@ -1,0 +1,7 @@
+// expect: error E3001
+// 配列のパターンで要素をムーブした後は、配列全体（添字を含む）を使えない
+fn main() {
+    let ns = ["a".to_string(), "b".to_string()]
+    let [x, ..] = ns
+    println("{} {}", x, ns[1])
+}

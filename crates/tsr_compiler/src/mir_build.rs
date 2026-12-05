@@ -1436,10 +1436,11 @@ impl<'a> Builder<'a> {
             t = match pr {
                 Proj::Field(_, ft) => ft.clone(),
                 Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-                Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                     TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                     _ => Ty::error(),
                 },
+                Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                 Proj::Downcast(_) => t,
             };
         }
@@ -1532,7 +1533,58 @@ impl<'a> Builder<'a> {
                     self.bind_pat_phase(*a, place, moving);
                 }
             }
+            PatKind::Slice { prefix, rest, suffix } => {
+                let (pre, suf, rest_place) = self.slice_pat_places(&place, &ty, prefix.len(), suffix.len());
+                for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+                    self.bind_pat_phase(*pi, pl, moving);
+                }
+                if let Some(Some(r)) = rest {
+                    let mode = self.tr.binding_modes.get(r).copied().unwrap_or(BindingMode::ByValue);
+                    match (mode, ty.kind()) {
+                        // 配列の残りを値で束縛する：要素ごとに移して（複製して）新しい配列を作る
+                        (BindingMode::ByValue, TyKind::Array(et, Const::Val(n))) => {
+                            let rty = self.tr.pat_tys[*r as usize].clone();
+                            let moves = !self.is_copy(&rty);
+                            if moves != moving {
+                                return;
+                            }
+                            let PatKind::Binding { local, .. } = self.hir.pat(*r).kind.clone() else { return };
+                            let rspan = self.hir.pat(*r).span;
+                            let m = self.local_of(local);
+                            self.push(StmtKind::StorageLive(m), rspan);
+                            let start = prefix.len() as u64;
+                            let end = n - suffix.len() as u64;
+                            let ops = (start..end)
+                                .map(|j| {
+                                    let pl = place.project(Proj::ConstIndex(j));
+                                    if self.is_copy(et) { Operand::Copy(pl) } else { Operand::Move(pl) }
+                                })
+                                .collect();
+                            self.assign(Place::local(m), Rvalue::Aggregate(AggKind::Array(et.clone()), ops), rspan);
+                            self.schedule_drop(m);
+                        }
+                        _ => self.bind_pat_phase(*r, rest_place, moving),
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// 配列・スライスのパターンの、前の要素・後ろの要素・残りの場所。
+    /// 長さが決まった配列は先頭からの定数の添字、スライス（と長さが型引数の配列）の後ろの要素は末尾からの添字
+    fn slice_pat_places(&self, place: &Place, ty: &Ty, np: usize, ns: usize) -> (Vec<Place>, Vec<Place>, Place) {
+        let min = (np + ns) as u64;
+        let pre: Vec<Place> = (0..np as u64).map(|i| place.project(Proj::ConstIndex(i))).collect();
+        match ty.kind() {
+            TyKind::Array(_, Const::Val(n)) => {
+                let suf = (0..ns as u64).map(|j| place.project(Proj::ConstIndex(n - ns as u64 + j))).collect();
+                (pre, suf, place.project(Proj::Subslice(np as u64, n - ns as u64, false)))
+            }
+            _ => {
+                let suf = (0..ns as u64).map(|j| place.project(Proj::ConstIndexEnd(ns as u64 - j, min))).collect();
+                (pre, suf, place.project(Proj::Subslice(np as u64, ns as u64, true)))
+            }
         }
     }
 
@@ -1631,6 +1683,23 @@ impl<'a> Builder<'a> {
                 }
             }
             PatKind::Ref(_, inner) => self.test_pat(*inner, place.deref(), fail),
+            PatKind::Slice { prefix, rest, suffix } => {
+                // スライスは長さを調べる（`..` があれば下限、なければ一致）。長さが決まった配列は調べない
+                // （長さが型引数の配列は単相化の後に長さが決まるので調べる）
+                if matches!(ty.kind(), TyKind::Slice(_)) || matches!(ty.kind(), TyKind::Array(_, c) if !matches!(c, Const::Val(_))) {
+                    let n = (prefix.len() + suffix.len()) as u128;
+                    let len = self.temp(Ty::usize(), span);
+                    self.assign(Place::local(len), Rvalue::Len(place.clone()), span);
+                    let r = self.temp(Ty::bool(), span);
+                    let op = if rest.is_some() { BinOp::Ge } else { BinOp::Eq };
+                    self.assign(Place::local(r), Rvalue::BinOp(op, Operand::Copy(Place::local(len)), Operand::int(n, Ty::usize())), span);
+                    self.branch_if(Operand::Copy(Place::local(r)), fail, span);
+                }
+                let (pre, suf, _) = self.slice_pat_places(&place, &ty, prefix.len(), suffix.len());
+                for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+                    self.test_pat(*pi, pl, fail);
+                }
+            }
             PatKind::Or(alts) => {
                 let ok = self.new_block();
                 for a in alts {
@@ -1669,6 +1738,7 @@ impl<'a> Builder<'a> {
             PatKind::TupleStruct { elems, .. } => elems.iter().any(|x| self.pat_has_bindings(*x)),
             PatKind::Struct { fields, .. } => fields.iter().any(|(_, x)| self.pat_has_bindings(*x)),
             PatKind::Ref(_, x) => self.pat_has_bindings(*x),
+            PatKind::Slice { prefix, rest, suffix } => matches!(rest, Some(Some(_))) || prefix.iter().chain(suffix.iter()).any(|x| self.pat_has_bindings(*x)),
             _ => false,
         }
     }
@@ -2096,10 +2166,11 @@ fn place_ty_of(locals: &[LocalDecl], p: &Place) -> Ty {
         t = match pr {
             Proj::Field(_, ft) => ft.clone(),
             Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-            Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+            Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                 TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                 _ => Ty::error(),
             },
+            Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
             Proj::Downcast(_) => t,
         };
     }

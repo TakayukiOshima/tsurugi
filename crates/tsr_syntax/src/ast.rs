@@ -302,6 +302,10 @@ pub enum PatKind {
     Ref { mutable: bool, inner: Box<Pat> },
     Or(Vec<Pat>),
     Rest,
+    /// 配列・スライスのパターン `[a, b, rest @ ..]`（要素に `..` を1つまで含む）
+    Slice(Vec<Pat>),
+    /// 束縛して、さらにパターンで照合する `name @ pat`
+    Bind { name: Ident, mutable: bool, sub: Box<Pat> },
 }
 
 // ---------------- expressions ----------------

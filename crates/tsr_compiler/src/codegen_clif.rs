@@ -748,6 +748,38 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     let ptr = self.gep(r.ptr, st * i);
                     PRef { ptr, meta: None, ty: et, variant: None }
                 }
+                Proj::ConstIndexEnd(k, _) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    // 長さ − k 番目：配列は型の長さ、スライスは長さの情報（meta）から
+                    let ptr = match (r.ty.kind(), r.meta) {
+                        (TyKind::Array(_, Const::Val(n)), _) => self.gep(r.ptr, st * n.saturating_sub(*k)),
+                        (_, Some(m)) => {
+                            let idx = self.b.ins().iadd_imm(m, -(*k as i64));
+                            let off = self.b.ins().imul_imm(idx, st as i64);
+                            self.b.ins().iadd(r.ptr, off)
+                        }
+                        _ => r.ptr,
+                    };
+                    PRef { ptr, meta: None, ty: et, variant: None }
+                }
+                Proj::Subslice(from, end, from_end) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let ptr = self.gep(r.ptr, st * from);
+                    let nt = crate::mir::subslice_ty(&r.ty, *from, *end, *from_end);
+                    let meta = match (r.meta, from_end) {
+                        (Some(m), true) => Some(self.b.ins().iadd_imm(m, -((from + end) as i64))),
+                        _ => None,
+                    };
+                    PRef { ptr, meta, ty: nt, variant: None }
+                }
                 Proj::Downcast(v) => PRef { variant: Some(*v), ..r },
             };
         }
@@ -767,10 +799,11 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                             variant = None;
                             r
                         }
-                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                        Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                             TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                             _ => Ty::error(),
                         },
+                        Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                         Proj::Downcast(v) => {
                             variant = Some(*v);
                             t
