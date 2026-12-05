@@ -1203,11 +1203,32 @@ impl[K: Ord, V] BNode[K, V] {
         }
         self.kids[i].insert_nonfull(k, v)
     }
+    /// 入っていないと分かっているキーを満杯でない節へ挿入し、入れた値への可変参照を返す
+    fn insert_absent(&mut self, k: K, v: V) -> &mut V {
+        let (mut i, _) = self.search(&k)
+        if self.is_leaf() {
+            self.keys.insert(i, k)
+            self.vals.insert(i, v)
+            return &mut self.vals[i]
+        }
+        if self.kids[i].keys.len() == 2 * B - 1 {
+            self.split_child(i)
+            if k.cmp(&self.keys[i]) == Ordering.Greater { i += 1 }
+        }
+        self.kids[i].insert_absent(k, v)
+    }
     fn find(&self, k: &K) -> Option[&V] {
         let (i, found) = self.search(k)
         if found { return Some(&self.vals[i]) }
         if self.is_leaf() { return None }
         self.kids[i].find(k)
+    }
+    /// 表の中の k と等しいキー（あると分かっているとき）
+    fn find_key(&self, k: &K) -> &K {
+        let (i, found) = self.search(k)
+        if found { return &self.keys[i] }
+        if self.is_leaf() { panic("BTreeMap: key is missing") }
+        self.kids[i].find_key(k)
     }
     fn find_mut(&mut self, k: &K) -> Option[&mut V] {
         let (i, found) = self.search(k)
@@ -1337,16 +1358,7 @@ impl[K: Ord, V] BTreeMap[K, V] {
     }
     /// 挿入する。既にあったキーなら値を置き換えて古い値を返す
     pub fn insert(&mut self, k: K, v: V) -> Option[V] {
-        if self.root.is_none() { self.root = Some(Box.new(BNode.leaf())) }
-        let full = match &self.root { Some(r) => r.keys.len() == 2 * B - 1, None => false }
-        if full {
-            // 根が満杯なら、新しい根の下で2つに分ける（木の高さが1つ増える）
-            let old = self.root.take().unwrap()
-            let mut nr: BNode[K, V] = BNode.leaf()
-            nr.kids.push(old)
-            nr.split_child(0)
-            self.root = Some(Box.new(nr))
-        }
+        self.split_full_root()
         let r = match &mut self.root { Some(r) => r.insert_nonfull(k, v), None => None }
         if r.is_none() { self.len += 1 }
         r
@@ -1414,6 +1426,46 @@ impl[K: Ord, V] BTreeMap[K, V] {
     }
     pub fn keys(&self) -> BTreeKeys[K, V] { BTreeKeys { it: self.iter() } }
     pub fn values(&self) -> BTreeValues[K, V] { BTreeValues { it: self.iter() } }
+    /// キーの昇順に (&K, &mut V) を返す反復子。値だけを書き換えられる
+    pub fn iter_mut['a](&'a mut self) -> BTreeIterMut['a, K, V] {
+        let mut it = BTreeIterMut { stack: Vec.new() }
+        match &mut self.root {
+            Some(r) => it.push_node(r.deref_mut())
+            None => {}
+        }
+        it
+    }
+    /// 値の可変参照をキーの昇順に返す反復子
+    pub fn values_mut['a](&'a mut self) -> BTreeValuesMut['a, K, V] { BTreeValuesMut { it: self.iter_mut() } }
+    /// 根が満杯なら、新しい根の下で2つに分けておく（木の高さが1つ増える）。挿入の前に呼ぶ
+    fn split_full_root(&mut self) {
+        if self.root.is_none() { self.root = Some(Box.new(BNode.leaf())) }
+        let full = match &self.root { Some(r) => r.keys.len() == 2 * B - 1, None => false }
+        if full {
+            let old = self.root.take().unwrap()
+            let mut nr: BNode[K, V] = BNode.leaf()
+            nr.kids.push(old)
+            nr.split_child(0)
+            self.root = Some(Box.new(nr))
+        }
+    }
+    /// 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
+    fn insert_absent(&mut self, k: K, v: V) -> &mut V {
+        self.split_full_root()
+        self.len += 1
+        match &mut self.root {
+            Some(r) => r.insert_absent(k, v)
+            None => panic("BTreeMap: root missing after split")
+        }
+    }
+    /// k の入口。あれば BTreeEntry.Occupied、なければ BTreeEntry.Vacant を返す
+    pub fn entry['a](&'a mut self, k: K) -> BTreeEntry['a, K, V] {
+        if self.contains_key(&k) {
+            BTreeEntry.Occupied(BTreeOccupiedEntry { map: self, key: k })
+        } else {
+            BTreeEntry.Vacant(BTreeVacantEntry { map: self, key: k })
+        }
+    }
     /// キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
     pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R] {
         let mut it = BTreeIter { stack: Vec.new(), left: self.len }
@@ -1629,6 +1681,203 @@ impl['a, K: Ord, V] std.iter.IntoIterator for &'a BTreeMap[K, V] {
     type Item = (&'a K, &'a V)
     type IntoIter = BTreeIter['a, K, V]
     fn into_iter(self) -> BTreeIter['a, K, V] { self.iter() }
+}
+
+/// BTreeMap の要素をキーの昇順に (&K, &mut V) で返す反復子
+pub struct BTreeIterMut['a, K, V] {
+    /// 根から今いる節までの各節の、キー・値・子の反復子。
+    /// child_next が true なら、次は子へ降りる（false なら次のキーを返す）
+    stack: Vec[IterMutFrame['a, K, V]]
+}
+
+struct IterMutFrame['a, K, V] {
+    keys: std.slice.Iter['a, K]
+    vals: std.slice.IterMut['a, V]
+    kids: std.slice.IterMut['a, Box[BNode[K, V]]]
+    child_next: bool
+}
+
+impl['a, K, V] BTreeIterMut['a, K, V] {
+    /// 節を3つの反復子に分けて積む（それぞれ別のフィールドを借りるので同時に持てる）
+    fn push_node(&mut self, n: &'a mut BNode[K, V]) {
+        self.stack.push(IterMutFrame { keys: n.keys.iter(), vals: n.vals.iter_mut(), kids: n.kids.iter_mut(), child_next: true })
+    }
+}
+
+impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V] {
+    type Item = (&'a K, &'a mut V)
+    fn next(&mut self) -> Option[(&'a K, &'a mut V)] {
+        loop {
+            let top = self.stack.len()
+            if top == 0 { return None }
+            let f = &mut self.stack[top - 1]
+            if f.child_next {
+                f.child_next = false
+                match f.kids.next() {
+                    Some(c) => {
+                        self.push_node(c.deref_mut())
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            match (f.keys.next(), f.vals.next()) {
+                (Some(k), Some(v)) => {
+                    f.child_next = true
+                    return Some((k, v))
+                }
+                _ => { let _ = self.stack.pop() }
+            }
+        }
+    }
+}
+
+/// BTreeMap の値の可変参照をキーの昇順に返す反復子
+pub struct BTreeValuesMut['a, K, V] {
+    it: BTreeIterMut['a, K, V]
+}
+
+impl['a, K, V] std.iter.Iterator for BTreeValuesMut['a, K, V] {
+    type Item = &'a mut V
+    fn next(&mut self) -> Option[&'a mut V] {
+        match self.it.next() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
+impl['a, K: Ord, V] std.iter.IntoIterator for &'a mut BTreeMap[K, V] {
+    type Item = (&'a K, &'a mut V)
+    type IntoIter = BTreeIterMut['a, K, V]
+    fn into_iter(self) -> BTreeIterMut['a, K, V] { self.iter_mut() }
+}
+
+/// BTreeMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+pub enum BTreeEntry['a, K: Ord, V] {
+    Occupied(BTreeOccupiedEntry['a, K, V])
+    Vacant(BTreeVacantEntry['a, K, V])
+}
+
+impl['a, K: Ord, V] BTreeEntry['a, K, V] {
+    /// あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+    pub fn or_insert(self, v: V) -> &'a mut V {
+        match self {
+            BTreeEntry.Occupied(o) => o.into_mut()
+            BTreeEntry.Vacant(e) => e.insert(v)
+        }
+    }
+    /// なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+    pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V {
+        match self {
+            BTreeEntry.Occupied(o) => o.into_mut()
+            BTreeEntry.Vacant(e) => e.insert(f())
+        }
+    }
+    /// なければ f(&key) の値を挿入する
+    pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V {
+        match self {
+            BTreeEntry.Occupied(o) => o.into_mut()
+            BTreeEntry.Vacant(e) => {
+                let v = f(&e.key)
+                e.insert(v)
+            }
+        }
+    }
+    /// あれば f で値を書き換える。入口をそのまま返すので or_insert などを続けられる
+    pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> BTreeEntry['a, K, V] {
+        match self {
+            BTreeEntry.Occupied(mut o) => {
+                f(o.get_mut())
+                BTreeEntry.Occupied(o)
+            }
+            BTreeEntry.Vacant(e) => BTreeEntry.Vacant(e)
+        }
+    }
+    pub fn key(&self) -> &K {
+        match self {
+            BTreeEntry.Occupied(o) => o.key()
+            BTreeEntry.Vacant(e) => &e.key
+        }
+    }
+}
+
+impl['a, K: Ord, V: std.default.Default] BTreeEntry['a, K, V] {
+    /// なければ V.default() を挿入する
+    pub fn or_default(self) -> &'a mut V {
+        match self {
+            BTreeEntry.Occupied(o) => o.into_mut()
+            BTreeEntry.Vacant(e) => e.insert(V.default())
+        }
+    }
+}
+
+/// キーがある入口。探したキーを持っていて、値はそのキーで引く（O(log n)）
+pub struct BTreeOccupiedEntry['a, K: Ord, V] {
+    map: &'a mut BTreeMap[K, V]
+    key: K
+}
+
+impl['a, K: Ord, V] BTreeOccupiedEntry['a, K, V] {
+    /// 表の中のキー
+    pub fn key(&self) -> &K {
+        match &self.map.root {
+            Some(r) => r.find_key(&self.key)
+            None => panic("BTreeOccupiedEntry: key is missing")
+        }
+    }
+    pub fn get(&self) -> &V {
+        match self.map.get(&self.key) {
+            Some(v) => v
+            None => panic("BTreeOccupiedEntry: key is missing")
+        }
+    }
+    pub fn get_mut(&mut self) -> &mut V {
+        match self.map.get_mut(&self.key) {
+            Some(v) => v
+            None => panic("BTreeOccupiedEntry: key is missing")
+        }
+    }
+    /// 表を借りている間ずっと使える、値への可変参照にする
+    pub fn into_mut(self) -> &'a mut V {
+        let m = self.map
+        match m.get_mut(&self.key) {
+            Some(v) => v
+            None => panic("BTreeOccupiedEntry: key is missing")
+        }
+    }
+    /// 値を置き換えて古い値を返す
+    pub fn insert(&mut self, v: V) -> V { std.mem.replace(self.get_mut(), v) }
+    /// 取り除いて値を返す
+    pub fn remove(self) -> V {
+        let (_, v) = self.remove_entry()
+        v
+    }
+    /// 取り除いて（表の中の）キーと値を返す
+    pub fn remove_entry(self) -> (K, V) {
+        let m = self.map
+        match m.remove_entry(&self.key) {
+            Some(kv) => kv
+            None => panic("BTreeOccupiedEntry: key is missing")
+        }
+    }
+}
+
+/// キーがない入口。挿入するキーを持っている
+pub struct BTreeVacantEntry['a, K: Ord, V] {
+    map: &'a mut BTreeMap[K, V]
+    key: K
+}
+
+impl['a, K: Ord, V] BTreeVacantEntry['a, K, V] {
+    pub fn key(&self) -> &K { &self.key }
+    /// 挿入せずにキーを取り戻す
+    pub fn into_key(self) -> K { self.key }
+    /// v を挿入して、その可変参照を返す
+    pub fn insert(self, v: V) -> &'a mut V {
+        let m = self.map
+        m.insert_absent(self.key, v)
+    }
 }
 
 // ---------------------------------------------------------------- BTreeSet

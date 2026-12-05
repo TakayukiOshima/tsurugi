@@ -2061,7 +2061,9 @@ VecDeque の要素を先頭から値で返す反復子
 - `fn search(&self, k: &K) -> (usize, bool)` — k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
 - `fn split_child(&mut self, i: usize)` — 満杯（2B-1 個）の子 i を2つに分け、中央のキーをこの節へ上げる
 - `fn insert_nonfull(&mut self, k: K, v: V) -> Option[V]` — 満杯でない節への挿入。既にあれば値を置き換えて古い値を返す
+- `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを満杯でない節へ挿入し、入れた値への可変参照を返す
 - `fn find(&self, k: &K) -> Option[&V]`
+- `fn find_key(&self, k: &K) -> &K` — 表の中の k と等しいキー（あると分かっているとき）
 - `fn find_mut(&mut self, k: &K) -> Option[&mut V]`
 - `fn merge(&mut self, i: usize)` — 子 i・キー i・子 i+1 を子 i にまとめる
 - `fn fill(&mut self, i: usize) -> usize` — 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
@@ -2098,6 +2100,11 @@ pub struct BTreeMap[K: Ord, V]
 - `pub fn iter(&self) -> BTreeIter[K, V]` — キーの昇順に (&K, &V) を返す反復子
 - `pub fn keys(&self) -> BTreeKeys[K, V]`
 - `pub fn values(&self) -> BTreeValues[K, V]`
+- `pub fn iter_mut['a](&'a mut self) -> BTreeIterMut['a, K, V]` — キーの昇順に (&K, &mut V) を返す反復子。値だけを書き換えられる
+- `pub fn values_mut['a](&'a mut self) -> BTreeValuesMut['a, K, V]` — 値の可変参照をキーの昇順に返す反復子
+- `fn split_full_root(&mut self)` — 根が満杯なら、新しい根の下で2つに分けておく（木の高さが1つ増える）。挿入の前に呼ぶ
+- `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
+- `pub fn entry['a](&'a mut self, k: K) -> BTreeEntry['a, K, V]` — k の入口。あれば BTreeEntry.Occupied、なければ BTreeEntry.Vacant を返す
 - `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
@@ -2193,6 +2200,79 @@ BTreeMap の要素をキーの昇順に値で返す反復子
 - `type Item = (&'a K, &'a V)`
 - `type IntoIter = BTreeIter['a, K, V]`
 - `fn into_iter(self) -> BTreeIter['a, K, V]`
+
+```tsurugi
+pub struct BTreeIterMut['a, K, V]
+```
+BTreeMap の要素をキーの昇順に (&K, &mut V) で返す反復子
+
+**`impl['a, K, V] BTreeIterMut['a, K, V]`**
+
+- `fn push_node(&mut self, n: &'a mut BNode[K, V])` — 節を3つの反復子に分けて積む（それぞれ別のフィールドを借りるので同時に持てる）
+
+**`impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
+
+```tsurugi
+pub struct BTreeValuesMut['a, K, V]
+```
+BTreeMap の値の可変参照をキーの昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeValuesMut['a, K, V]`**
+
+- `type Item = &'a mut V`
+- `fn next(&mut self) -> Option[&'a mut V]`
+
+**`impl['a, K: Ord, V] std.iter.IntoIterator for &'a mut BTreeMap[K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `type IntoIter = BTreeIterMut['a, K, V]`
+- `fn into_iter(self) -> BTreeIterMut['a, K, V]`
+
+```tsurugi
+pub enum BTreeEntry['a, K: Ord, V]
+```
+BTreeMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+
+**`impl['a, K: Ord, V] BTreeEntry['a, K, V]`**
+
+- `pub fn or_insert(self, v: V) -> &'a mut V` — あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+- `pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V` — なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+- `pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V` — なければ f(&key) の値を挿入する
+- `pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> BTreeEntry['a, K, V]` — あれば f で値を書き換える。入口をそのまま返すので or_insert などを続けられる
+- `pub fn key(&self) -> &K`
+
+**`impl['a, K: Ord, V: std.default.Default] BTreeEntry['a, K, V]`**
+
+- `pub fn or_default(self) -> &'a mut V` — なければ V.default() を挿入する
+
+```tsurugi
+pub struct BTreeOccupiedEntry['a, K: Ord, V]
+```
+キーがある入口。探したキーを持っていて、値はそのキーで引く（O(log n)）
+
+**`impl['a, K: Ord, V] BTreeOccupiedEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K` — 表の中のキー
+- `pub fn get(&self) -> &V`
+- `pub fn get_mut(&mut self) -> &mut V`
+- `pub fn into_mut(self) -> &'a mut V` — 表を借りている間ずっと使える、値への可変参照にする
+- `pub fn insert(&mut self, v: V) -> V` — 値を置き換えて古い値を返す
+- `pub fn remove(self) -> V` — 取り除いて値を返す
+- `pub fn remove_entry(self) -> (K, V)` — 取り除いて（表の中の）キーと値を返す
+
+```tsurugi
+pub struct BTreeVacantEntry['a, K: Ord, V]
+```
+キーがない入口。挿入するキーを持っている
+
+**`impl['a, K: Ord, V] BTreeVacantEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn into_key(self) -> K` — 挿入せずにキーを取り戻す
+- `pub fn insert(self, v: V) -> &'a mut V` — v を挿入して、その可変参照を返す
 
 ```tsurugi
 pub struct BTreeSet[T: Ord]
