@@ -1,0 +1,9 @@
+// expect: error E3010
+// 参照の先ではなく、フィールドの参照そのものを入れ替えるには mut が要る
+struct S['a] { p: &'a mut i32 }
+fn main() {
+    let mut a = 1
+    let mut b = 2
+    let s = S { p: &mut a }
+    s.p = &mut b
+}

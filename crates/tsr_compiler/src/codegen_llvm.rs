@@ -1669,6 +1669,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 }
             }
             "forget" => {}
+            // 書き込み先（dst）を何もしないまま残す
+            "uninit" => {}
             "abort" => {
                 if !self.g.bare() {
                     self.g.declare("declare void @tsr_abort() nounwind noreturn");

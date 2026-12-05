@@ -1,0 +1,103 @@
+// 配列 [N]T のメソッド：std.array.from_fn・map・each_ref・each_mut・zip・into_vec・値での反復・
+// Clone（T: Clone）・Default・Vec.from・スライスの as_array・as_mut_array・first_chunk・last_chunk・to_array
+
+struct Noisy {
+    name: String
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+
+fn sum3(a: &[3]i32) -> i32 { a[0] + a[1] + a[2] }
+
+fn main() {
+    // from_fn：N は結果の型から決まる
+    let sq: [5]usize = std.array.from_fn(|i| i * i)
+    let names: [3]String = std.array.from_fn(|i| format("n{}", i))
+    let empty: [0]String = std.array.from_fn(|i| format("{}", i))
+    let mut calls = 0
+    let counted: [4]i32 = std.array.from_fn(|_| { calls += 1; calls * 10 })
+    println("{:?} {:?} {:?} {:?} {}", sq, names, empty, counted, calls)
+
+    // map：要素を移す
+    let lens = names.clone().map(|s| s.len() + 1)
+    let upper = names.map(|s| s.to_uppercase())
+    println("{:?} {:?}", lens, upper)
+    let grid = [[1, 2], [3, 4]].map(|r| r.map(|x| x * 10))
+    let units = [(), (), ()].map(|_| 7u8)
+    println("{:?} {:?} {:?}", grid, units, empty.clone().map(|s| s.len()))
+
+    // each_ref・each_mut
+    let mut m = [3, 1, 2]
+    for r in m.each_mut() { *r *= 2 }
+    let mut parts = m.each_mut().into_iter()
+    let a = parts.next().unwrap()
+    let b = parts.next().unwrap()
+    let c = parts.next().unwrap()
+    std.mem.swap(a, c)
+    *b += 100
+    let refs = m.each_ref()
+    println("{:?} {:?} {}", m, refs, *refs[1])
+    let words = ["bb".to_string(), "a".to_string()]
+    let wl = words.each_ref().map(|s| s.len())
+    println("{:?} {:?}", wl, words)
+
+    // zip・into_vec・Vec.from
+    let pairs = [1, 2, 3].zip(["x".to_string(), "y".to_string(), "z".to_string()])
+    println("{:?}", pairs)
+    let mut v = ["p".to_string(), "q".to_string()].into_vec()
+    v.push("r".to_string())
+    let v2 = Vec.from([7, 8])
+    println("{:?} {:?}", v, v2)
+
+    // 値での反復（要素を移す）
+    for s in ["one".to_string(), "two".to_string()] { println("{}!", s) }
+    let total: i32 = [1, 2, 3, 4].into_iter().map(|x| x * x).sum()
+    let arr = [5, 6]
+    for x in arr { print("{} ", x) }
+    println("{:?} {}", arr, total)
+    let collected: Vec[String] = ["a", "b"].into_iter().map(|s| s.to_string()).collect()
+    println("{:?}", collected)
+
+    // 途中で手放した反復子は、残りの要素を drop する
+    let mut it = [Noisy { name: "A".to_string() }, Noisy { name: "B".to_string() }, Noisy { name: "C".to_string() }].into_iter()
+    let first = it.next().unwrap()
+    println("got {}", first.name)
+    std.mem.drop(it)
+    println("after drop it")
+    let mapped = [Noisy { name: "D".to_string() }, Noisy { name: "E".to_string() }].map(|n| n.name.len())
+    println("mapped {:?}", mapped)
+
+    // Clone（T: Clone）・Default
+    let orig = [vec_of(2), vec_of(3)]
+    let mut cl = orig.clone()
+    cl[0].push(99)
+    let d: [3]String = Default.default()
+    let z: [2][2]i32 = Default.default()
+    println("{:?} {:?} {:?} {:?}", orig, cl, d, z)
+
+    // スライスから配列へ
+    let s = [1, 2, 3, 4, 5].to_vec()
+    let whole: Option[&[5]i32] = s.as_array()
+    let wrong: Option[&[4]i32] = s.as_array()
+    println("{:?} {:?}", whole, wrong)
+    println("{:?} {:?} {:?}", s.first_chunk[2](), s.last_chunk[3](), s.first_chunk[6]())
+    if let Some(h) = s.first_chunk[3]() { println("{}", sum3(h)) }
+    let mut buf = [0u8; 6].to_vec()
+    if let Some(a) = buf[2..4].as_mut_array[2]() { *a = [7, 8] }
+    let t: Option[[3]u8] = buf[1..4].to_array()
+    println("{:?} {:?} {:?}", buf, t, buf.to_array[2]())
+    println("{} {}", empty.is_empty(), sq.is_empty())
+    println("end")
+}
+
+fn vec_of(n: i32) -> Vec[i32] {
+    let mut v = Vec.new()
+    let mut i = 0
+    while i < n {
+        v.push(i)
+        i += 1
+    }
+    v
+}

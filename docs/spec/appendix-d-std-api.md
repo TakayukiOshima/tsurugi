@@ -417,7 +417,7 @@ pub trait Clone
 - `fn clone(&self) -> Self`
 
 - `impl['a, T] std.marker.Copy for &'a T {}`
-**`impl[T: std.marker.Copy, comptime N: usize] Clone for [N]T`**
+**`impl[T: Clone, comptime N: usize] Clone for [N]T`**
 
 - `fn clone(&self) -> [N]T`
 
@@ -4754,6 +4754,49 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_ascii_lowercase(self) -> bool`
 - `pub fn is_ascii_hexdigit(self) -> bool`
 - `pub fn is_ascii_whitespace(self) -> bool` — ASCII の空白（空白・タブ・改行・改ページ・復帰）か
+
+## `std.array`
+
+固定長配列 `[N]T` を作る関数と、配列のメソッド
+
+```tsurugi
+pub fn from_fn[T, comptime N: usize, F: FnMut(usize) -> T](mut f: F) -> [N]T
+```
+f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決まる（`let a: [4]usize = std.array.from_fn(|i| i * i)`）
+
+**`impl[T, comptime N: usize] [N]T`**
+
+- `pub fn is_empty(&self) -> bool`
+- `pub fn map[U, F: FnMut(T) -> U](self, mut f: F) -> [N]U` — 各要素を f で変換した配列（要素を先頭から順に f へ移す）
+- `pub fn each_ref['a](&'a self) -> [N]&'a T` — 各要素への参照の配列
+- `pub fn each_mut['a](&'a mut self) -> [N]&'a mut T` — 各要素への可変参照の配列
+- `pub fn zip[U](self, other: [N]U) -> [N](T, U)` — 2つの配列の同じ位置の要素の組の配列
+- `pub fn into_vec(self) -> Vec[T]` — 要素を移した Vec
+
+**`impl[T, comptime N: usize] std.iter.IntoIterator for [N]T`**
+
+- `type Item = T`
+- `type IntoIter = std.vec.IntoIter[T]`
+- `fn into_iter(self) -> std.vec.IntoIter[T]`
+
+**`impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T`**
+
+- `fn default() -> [N]T`
+
+**`impl[T, comptime N: usize] std.convert.From[[N]T] for Vec[T]`**
+
+- `fn from(a: [N]T) -> Vec[T]`
+
+**`impl[T] []T`**
+
+- `pub fn as_array['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 長さがちょうど N なら、同じ要素を配列 `[N]T` として見た参照（`let a: Option[&[3]i32] = s.as_array()`）
+- `pub fn as_mut_array['a, comptime N: usize](&'a mut self) -> Option[&'a mut [N]T]` — 長さがちょうど N なら、配列 `[N]T` として見た可変参照
+- `pub fn first_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 先頭の N 個を配列として見た参照（長さが N 未満なら None）
+- `pub fn last_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 末尾の N 個を配列として見た参照（長さが N 未満なら None）
+
+**`impl[T: Copy] []T`**
+
+- `pub fn to_array[comptime N: usize](&self) -> Option[[N]T]` — 長さがちょうど N なら、要素をコピーした配列
 
 ## `std.atomic`
 

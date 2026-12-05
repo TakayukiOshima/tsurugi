@@ -1868,9 +1868,15 @@ impl<'a> Checker<'a> {
     /// 可変借用・参照外し経由の書込みが許されるか。最も内側の参照外しで判定する
     fn check_mutable_place(&mut self, p: &Place, span: Span, borrow: bool) {
         let mut cur = p.clone();
+        // `&mut` の参照外しを経由したか。経由したなら、その参照を持つ変数は mut でなくてよい
+        // （`*s.p = 5`・`*r[0] = 7`：書き換えるのは参照の先で、参照そのものではない）
+        let mut through_mut_ref = false;
         loop {
             let last_deref = cur.proj.iter().rposition(|x| *x == Proj::Deref);
             let Some(i) = last_deref else {
+                if through_mut_ref {
+                    return;
+                }
                 if borrow || cur.local != p.local || cur.proj.len() != p.proj.len() || true {
                     let decl = &self.body.locals[cur.local as usize];
                     // 参照外しを経由しない可変借用：変数自体が mut である必要がある
@@ -1910,6 +1916,7 @@ impl<'a> Checker<'a> {
                     if prefix.proj.is_empty() {
                         return;
                     }
+                    through_mut_ref = true;
                     cur = prefix;
                 }
             }

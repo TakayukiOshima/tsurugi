@@ -1,0 +1,119 @@
+//! 固定長配列 `[N]T` を作る関数と、配列のメソッド
+
+/// f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決まる（`let a: [4]usize = std.array.from_fn(|i| i * i)`）
+pub fn from_fn[T, comptime N: usize, F: FnMut(usize) -> T](mut f: F) -> [N]T {
+    // SAFETY: 未初期化の配列の要素を先頭から1回ずつ書き、すべて書いてから返す。
+    // f がパニックしても巻き戻さずに中断するので、書いていない要素を drop することはない
+    unsafe {
+        let mut out: [N]T = std.intrinsics.uninit[[N]T]()
+        let p = out.as_mut_slice().as_mut_ptr()
+        let mut i = 0usize
+        while i < N {
+            std.intrinsics.ptr_write(std.intrinsics.ptr_offset_mut(p, i), f(i))
+            i += 1
+        }
+        out
+    }
+}
+
+impl[T, comptime N: usize] [N]T {
+    pub fn is_empty(&self) -> bool { N == 0 }
+    /// 各要素を f で変換した配列（要素を先頭から順に f へ移す）
+    pub fn map[U, F: FnMut(T) -> U](self, mut f: F) -> [N]U {
+        let src = self
+        let p = src.as_slice().as_ptr()
+        // SAFETY: src の各要素を先頭から1回だけ読み出して（移して）f に渡し、src は forget するので二重に drop しない
+        let out = from_fn(|i| f(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) }))
+        std.mem.forget(src)
+        out
+    }
+    /// 各要素への参照の配列
+    pub fn each_ref['a](&'a self) -> [N]&'a T {
+        let s = self.as_slice()
+        from_fn(move |i| &s[i])
+    }
+    /// 各要素への可変参照の配列
+    pub fn each_mut['a](&'a mut self) -> [N]&'a mut T {
+        let p = self.as_mut_slice().as_mut_ptr()
+        // SAFETY: 添字 i ごとに異なる要素を指す可変参照を1つずつ作るので、可変参照は重ならない。
+        // どれも self の可変借用（'a）の間だけ有効
+        from_fn(move |i| unsafe { &mut *std.intrinsics.ptr_offset_mut(p, i) })
+    }
+    /// 2つの配列の同じ位置の要素の組の配列
+    pub fn zip[U](self, other: [N]U) -> [N](T, U) {
+        let a = self
+        let b = other
+        let pa = a.as_slice().as_ptr()
+        let pb = b.as_slice().as_ptr()
+        // SAFETY: a・b の各要素を1回だけ読み出して（移して）組にし、a・b は forget するので二重に drop しない
+        let out = from_fn(|i| unsafe { (std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pa, i)), std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pb, i))) })
+        std.mem.forget(a)
+        std.mem.forget(b)
+        out
+    }
+    /// 要素を移した Vec
+    pub fn into_vec(self) -> Vec[T] {
+        let src = self
+        let p = src.as_slice().as_ptr()
+        let mut v = Vec.with_capacity(N)
+        let mut i = 0usize
+        while i < N {
+            // SAFETY: src の各要素を1回だけ読み出して（移して）v に入れ、src は forget するので二重に drop しない
+            v.push(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+            i += 1
+        }
+        std.mem.forget(src)
+        v
+    }
+}
+
+/// 配列を値で反復する（要素を移す。`for s in [a, b]`）
+impl[T, comptime N: usize] std.iter.IntoIterator for [N]T {
+    type Item = T
+    type IntoIter = std.vec.IntoIter[T]
+    fn into_iter(self) -> std.vec.IntoIter[T] { self.into_vec().into_iter() }
+}
+
+impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T {
+    fn default() -> [N]T { from_fn(|_| std.default.Default.default()) }
+}
+
+impl[T, comptime N: usize] std.convert.From[[N]T] for Vec[T] {
+    fn from(a: [N]T) -> Vec[T] { a.into_vec() }
+}
+
+impl[T] []T {
+    /// 長さがちょうど N なら、同じ要素を配列 `[N]T` として見た参照（`let a: Option[&[3]i32] = s.as_array()`）
+    pub fn as_array['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        if self.len() != N { return None }
+        // SAFETY: スライスの要素は連続に並び、長さが N なので [N]T と同じ配置。借用の期間は self と同じ
+        Some(unsafe { &*(self.as_ptr() as *const [N]T) })
+    }
+    /// 長さがちょうど N なら、配列 `[N]T` として見た可変参照
+    pub fn as_mut_array['a, comptime N: usize](&'a mut self) -> Option[&'a mut [N]T] {
+        if self.len() != N { return None }
+        // SAFETY: as_array と同じ。可変借用の期間は self と同じ
+        Some(unsafe { &mut *(self.as_mut_ptr() as *mut [N]T) })
+    }
+    /// 先頭の N 個を配列として見た参照（長さが N 未満なら None）
+    pub fn first_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        if self.len() < N { return None }
+        self[0..N].as_array()
+    }
+    /// 末尾の N 個を配列として見た参照（長さが N 未満なら None）
+    pub fn last_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        let n = self.len()
+        if n < N { return None }
+        self[n - N..n].as_array()
+    }
+}
+
+impl[T: Copy] []T {
+    /// 長さがちょうど N なら、要素をコピーした配列
+    pub fn to_array[comptime N: usize](&self) -> Option[[N]T] {
+        match self.as_array() {
+            Some(a) => Some(*a)
+            None => None
+        }
+    }
+}
