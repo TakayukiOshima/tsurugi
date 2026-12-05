@@ -1,0 +1,8 @@
+// Vec.splice は範囲が長さを超えるとパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+fn main() {
+    let mut v: Vec[i32] = [1, 2, 3].to_vec()
+    v.splice(1..3, [9].to_vec())
+    println("{:?}", v)
+    v.splice(1..3, [9].to_vec())
+    println("unreachable")
+}

@@ -1,0 +1,6 @@
+// Vec.swap_remove は範囲外の添字でパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+fn main() {
+    let mut v: Vec[String] = ["a", "b"].iter().map(|x| x.to_string()).collect()
+    println("{}", v.swap_remove(0))
+    println("{}", v.swap_remove(1))
+}

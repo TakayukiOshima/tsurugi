@@ -1,0 +1,4 @@
+a
+panic at vec_swap_remove_panic.tsr:5:19: swap_remove index (is 1) should be < len (is 1)
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

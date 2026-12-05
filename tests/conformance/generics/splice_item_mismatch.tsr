@@ -1,0 +1,6 @@
+// expect: error E2065
+// §13.6 Vec.splice の置き換えは要素と同じ型の IntoIterator でなければならない
+fn main() {
+    let mut v: Vec[i32] = [1, 2, 3].to_vec()
+    v.splice(0..1, ["a"].to_vec())
+}

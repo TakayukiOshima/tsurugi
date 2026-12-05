@@ -1,0 +1,11 @@
+// expect: ok
+// §13.6 swap_remove・dedup_by_key・resize_with・retain_mut は複製できない要素でも使える
+struct Token { id: i32 }
+fn main() {
+    let mut v: Vec[Token] = Vec.new()
+    v.resize_with(4, || Token { id: 1 })
+    v.dedup_by_key(|t| t.id)
+    v.retain_mut(|t| { t.id += 1; true })
+    let t = v.swap_remove(0)
+    println("{} {}", t.id, v.len())
+}
