@@ -1,0 +1,8 @@
+// Result.expect_err は Ok のときに説明と中身を示してパニックし、呼出し側の位置を報告する（§13.2.1、@track_caller）
+fn main() {
+    let e: Result[i32, String] = Err(String.from("x"))
+    println("{}", e.expect_err("first"))
+    let o: Result[i32, String] = Ok(42)
+    let msg = o.expect_err("expected a failure")
+    println("unreachable {}", msg)
+}

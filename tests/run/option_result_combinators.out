@@ -1,0 +1,47 @@
+8 0
+5 -1
+Ok(4) Err("missing")
+Some("x") None
+Some(4) Some(9) None
+Some(4) Some(0) calls=1
+Some(4) Some(1) None None
+true false false
+true false true
+Some((4, "four")) None
+Some(4) Some("four")
+inspect hi
+Some(2)
+Some("abc")
+Some("abc") Some("new")
+Some("ins!")
+None Some(4)
+Some(4) None
+Some(10) None
+Some("w")
+Some("m")
+Some(1) None
+Ok(Some(1)) Err("e") Ok(None)
+iter 4
+Some(51)
+4
+[4, 7]
+ref
+6 0
+2 4
+Ok("next") Err("boom")
+Ok(2) Err(7)
+Ok(12) Err(6)
+true false true
+ok 5
+err bad: ?
+Ok(6) Err("bad: ?")
+2 0
+boom
+Ok(103) Some(103)
+Ok(20)
+Ok("w")
+Err("inner")
+Some(Ok(1)) None
+[1, 3]
+0
+[exit 0]

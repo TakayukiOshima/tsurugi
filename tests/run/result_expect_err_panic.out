@@ -1,0 +1,4 @@
+x
+panic at result_expect_err_panic.tsr:6:15: expected a failure: 42
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

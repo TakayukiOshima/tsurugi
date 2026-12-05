@@ -27,6 +27,23 @@
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
 
+### 13.2.1 Option と Result
+
+`Option[T]`（`Some(T)`・`None`）と `Result[T, E]`（`Ok(T)`・`Err(E)`）は次のメソッドを持つ。f・d などの関数は必要なときだけ呼ばれ、値を取る（`self`）メソッドは中身をムーブする。
+
+| 分類 | Option | Result |
+|---|---|---|
+| 調べる | `is_some`・`is_none`・`is_some_and(f)`・`is_none_or(f)` | `is_ok`・`is_err`・`is_ok_and(f)`・`is_err_and(f)` |
+| 取り出す | `unwrap`・`expect(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` | `unwrap`・`expect(msg)`・`unwrap_err`・`expect_err(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` |
+| 変換する | `map(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`filter(p)`・`inspect(f)`・`ok_or(e)`・`ok_or_else(f)`・`zip(o)` | `map(f)`・`map_err(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`inspect(f)`・`inspect_err(f)`・`ok()`・`err()`・`context(msg)` |
+| 組み合わせる | `and(o)`・`and_then(f)`・`or(o)`・`or_else(f)`・`xor(o)` | `and(r)`・`and_then(f)`・`or(r)`・`or_else(f)` |
+| 参照 | `as_ref()`・`as_mut()` | `as_ref()`・`as_mut()` |
+| 書き換える | `take()`・`take_if(f)`・`replace(v)`・`insert(v)`・`get_or_insert(v)`・`get_or_insert_with(f)`（後ろの3つは中身への `&mut T` を返し、Option を可変で借りる） | — |
+| 中身の型による | `Option[&T]` の `copied()`（`T: Copy`）・`cloned()`（`T: Clone`、`Option[&mut T]` も）、`Option[Option[T]]` の `flatten()`、`Option[Result[T, E]]` の `transpose()`、`Option[(T, U)]` の `unzip()` | `Result[&T, E]` の `copied()`・`cloned()`、`Result[Result[T, E], E]` の `flatten()`、`Result[Option[T], E]` の `transpose()` |
+| 反復 | `iter()`・`iter_mut()`・`IntoIterator`（`Option[T]`・`&Option[T]`・`&mut Option[T]`）。中身を0個か1個返し（`DoubleEndedIterator`）、`Iterator.flatten` で None を飛ばせる | `iter()`・`iter_mut()`・`IntoIterator`（`Ok` の中身を0個か1個返す。`Err` は飛ばす） |
+
+`expect_err` は Ok のとき `msg: 中身` を示してパニックする（`@track_caller`）。`xor` はちょうど一方だけが Some のときそれを返す。`take_if(f)` は f が `true` を返したときだけ中身を取り出して None にし、f は中身を `&mut` で受け取る。
+
 ## 13.3 組込み関数と書式文字列
 
 | 関数 | 型 | 内容 |
