@@ -161,7 +161,7 @@ cargo test --release
 | エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor は未実装 |
 | 構文・モジュール L-S-01〜06 | 実装済み（文脈自由・改行規則、ファイル＝モジュール、循環インポート禁止、C FFI 双方向・bindgen、マクロなし、edition 欄）。FFI の構造体の値渡しは未対応 |
 | ツール T-01〜10 | T-01〜06・08・09 は実装済み（LLVM＋Cranelift、統合コマンド、署名・ロックファイル付きパッケージ管理、LSP、フォーマッタ、テスト）。T-07 は LLVM デバッグビルドで `-g` のみ（Tsurugi の変数の DWARF は未出力）。T-10 は MIR インタプリタの UB 検出のみ。プロパティベーステスト・ドキュメント内テストは未実装 |
-| 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 184 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |
+| 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 187 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |
 | 品質 N-Q-01〜05 | Linux x86_64 のみ対応。日英の診断と欠落検出、仕様書（[docs/spec/](docs/spec/README.md)、例は `scripts/check_spec_examples.py` で検査）を用意 |
 
 ### 設計書からの主な差異（v0.1 での判断）
