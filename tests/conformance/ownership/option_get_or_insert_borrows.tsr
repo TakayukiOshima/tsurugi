@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.2.1 get_or_insert_with が返す可変参照は Option を可変で借り続ける
+fn main() {
+    let mut slot: Option[i32] = None
+    let r = slot.get_or_insert_with(|| 1)
+    let peek = slot.is_some()
+    *r += 1
+    println("{} {:?}", peek, slot)
+}

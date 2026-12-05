@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.2.1 Option[&T].copied は T が Copy のときだけ使える（複製するなら cloned）
+fn main() {
+    let v: Vec[String] = Vec.new()
+    let first: Option[String] = v.first().copied()
+}

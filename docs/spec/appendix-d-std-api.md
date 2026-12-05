@@ -55,6 +55,111 @@ pub enum Option[T]
 - `pub fn unwrap_or_else[F: FnOnce() -> T](self, f: F) -> T` — None なら f の結果を返す（f は必要なときだけ呼ばれる）
 - `pub fn filter[P: FnOnce(&T) -> bool](self, p: P) -> Option[T]` — p が true を返す Some だけを残す
 
+**`impl[T] Option[T]`**
+
+- `pub fn map_or[U, F: FnOnce(T) -> U](self, default: U, f: F) -> U` — Some(v) なら f(v)、None なら default
+- `pub fn map_or_else[U, D: FnOnce() -> U, F: FnOnce(T) -> U](self, d: D, f: F) -> U` — Some(v) なら f(v)、None なら d()（d は必要なときだけ呼ばれる）
+- `pub fn ok_or_else[E, F: FnOnce() -> E](self, f: F) -> Result[T, E]` — None なら f() の値で Err にする
+- `pub fn and[U](self, other: Option[U]) -> Option[U]` — 両方 Some なら other、どちらかが None なら None
+- `pub fn or(self, other: Option[T]) -> Option[T]` — Some ならそのまま、None なら other
+- `pub fn or_else[F: FnOnce() -> Option[T]](self, f: F) -> Option[T]` — Some ならそのまま、None なら f() の値（f は必要なときだけ呼ばれる）
+- `pub fn xor(self, other: Option[T]) -> Option[T]` — ちょうど一方だけが Some ならそれを、そうでなければ None
+- `pub fn is_some_and[F: FnOnce(T) -> bool](self, f: F) -> bool` — Some で、中身について f が true を返すか
+- `pub fn is_none_or[F: FnOnce(T) -> bool](self, f: F) -> bool` — None か、中身について f が true を返すか
+- `pub fn zip[U](self, other: Option[U]) -> Option[(T, U)]` — 両方 Some なら組にする
+- `pub fn inspect[F: FnOnce(&T)](self, f: F) -> Option[T]` — Some なら中身を f に参照で渡し、そのまま返す
+- `pub fn insert(&mut self, value: T) -> &mut T` — value を入れ、それへの可変参照を返す（前の値は drop する）
+- `pub fn get_or_insert(&mut self, value: T) -> &mut T` — None なら value を入れ、中身への可変参照を返す
+- `pub fn get_or_insert_with[F: FnOnce() -> T](&mut self, f: F) -> &mut T` — None なら f() の値を入れ、中身への可変参照を返す（f は必要なときだけ呼ばれる）
+- `pub fn replace(&mut self, value: T) -> Option[T]` — value を入れ、前の値を返す
+- `pub fn take_if[F: FnOnce(&mut T) -> bool](&mut self, f: F) -> Option[T]` — Some で中身について f が true を返すときだけ取り出し、self を None にする
+- `pub fn iter(&self) -> Iter[T]` — 中身への参照を0個か1個返す反復子
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, T]` — 中身への可変参照を0個か1個返す反復子
+
+**`impl['a, T: std.marker.Copy] Option[&'a T]`**
+
+- `pub fn copied(self) -> Option[T]` — Option[&T] を、中身をコピーした Option[T] にする
+
+**`impl['a, T: std.clone.Clone] Option[&'a T]`**
+
+- `pub fn cloned(self) -> Option[T]` — Option[&T] を、中身を複製した Option[T] にする
+
+**`impl['a, T: std.clone.Clone] Option[&'a mut T]`**
+
+- `pub fn cloned(self) -> Option[T]` — Option[&mut T] を、中身を複製した Option[T] にする
+
+**`impl[T] Option[Option[T]]`**
+
+- `pub fn flatten(self) -> Option[T]` — 入れ子の Option を1段にする
+
+**`impl[T, E] Option[Result[T, E]]`**
+
+- `pub fn transpose(self) -> Result[Option[T], E]` — Option[Result[T, E]] を Result[Option[T], E] にする（None は Ok(None)）
+
+**`impl[T, U] Option[(T, U)]`**
+
+- `pub fn unzip(self) -> (Option[T], Option[U])` — Option[(T, U)] を (Option[T], Option[U]) に分ける
+
+```tsurugi
+pub struct Iter['a, T]
+```
+Option.iter の反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct IterMut['a, T]
+```
+Option.iter_mut の反復子
+
+**`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Option の中身を0個か1個、値で返す反復子
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for Option[T]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a Option[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = Iter['a, T]`
+- `fn into_iter(self) -> Iter['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut Option[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = IterMut['a, T]`
+- `fn into_iter(self) -> IterMut['a, T]`
+
 **`impl[T: std.default.Default] Option[T]`**
 
 - `pub fn unwrap_or_default(self) -> T`
@@ -86,6 +191,105 @@ pub enum Result[T, E]
 - `pub fn map_err[G, F: FnOnce(E) -> G](self, f: F) -> Result[T, G]`
 - `pub fn and_then[U, F: FnOnce(T) -> Result[U, E]](self, f: F) -> Result[U, E]`
 - `pub fn unwrap_or_else[F: FnOnce(E) -> T](self, f: F) -> T` — Err なら f(e) の結果を返す
+
+**`impl[T, E] Result[T, E]`**
+
+- `pub fn as_mut(&mut self) -> Result[&mut T, &mut E]`
+- `pub fn map_or[U, F: FnOnce(T) -> U](self, default: U, f: F) -> U` — Ok(v) なら f(v)、Err なら default
+- `pub fn map_or_else[U, D: FnOnce(E) -> U, F: FnOnce(T) -> U](self, d: D, f: F) -> U` — Ok(v) なら f(v)、Err(e) なら d(e)
+- `pub fn and[U](self, other: Result[U, E]) -> Result[U, E]` — Ok なら other、Err ならその Err
+- `pub fn or[G](self, other: Result[T, G]) -> Result[T, G]` — Ok ならそのまま、Err なら other
+- `pub fn or_else[G, F: FnOnce(E) -> Result[T, G]](self, f: F) -> Result[T, G]` — Ok ならそのまま、Err(e) なら f(e) の値（f は必要なときだけ呼ばれる）
+- `pub fn is_ok_and[F: FnOnce(T) -> bool](self, f: F) -> bool` — Ok で、中身について f が true を返すか
+- `pub fn is_err_and[F: FnOnce(E) -> bool](self, f: F) -> bool` — Err で、中身について f が true を返すか
+- `pub fn inspect[F: FnOnce(&T)](self, f: F) -> Result[T, E]` — Ok なら中身を f に参照で渡し、そのまま返す
+- `pub fn inspect_err[F: FnOnce(&E)](self, f: F) -> Result[T, E]` — Err なら中身を f に参照で渡し、そのまま返す
+- `pub fn iter(&self) -> Iter[T]` — Ok の中身への参照を0個か1個返す反復子
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, T]` — Ok の中身への可変参照を0個か1個返す反復子
+
+**`impl[T: std.default.Default, E] Result[T, E]`**
+
+- `pub fn unwrap_or_default(self) -> T` — Ok なら中身、Err なら T の既定値
+
+**`impl[T: std.fmt.Debug, E] Result[T, E]`**
+
+- `@track_caller pub fn expect_err(self, msg: &str) -> E` — Err の中身を取り出す。Ok なら msg と中身を示してパニックする
+
+**`impl['a, T: std.marker.Copy, E] Result[&'a T, E]`**
+
+- `pub fn copied(self) -> Result[T, E]` — Result[&T, E] を、中身をコピーした Result[T, E] にする
+
+**`impl['a, T: std.clone.Clone, E] Result[&'a T, E]`**
+
+- `pub fn cloned(self) -> Result[T, E]` — Result[&T, E] を、中身を複製した Result[T, E] にする
+
+**`impl[T, E] Result[Result[T, E], E]`**
+
+- `pub fn flatten(self) -> Result[T, E]` — 入れ子の Result を1段にする
+
+**`impl[T, E] Result[Option[T], E]`**
+
+- `pub fn transpose(self) -> Option[Result[T, E]]` — Result[Option[T], E] を Option[Result[T, E]] にする（Ok(None) は None）
+
+```tsurugi
+pub struct Iter['a, T]
+```
+Result.iter の反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct IterMut['a, T]
+```
+Result.iter_mut の反復子
+
+**`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Result の Ok の中身を0個か1個、値で返す反復子（Err の中身は drop する）
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T, E] std.iter.IntoIterator for Result[T, E]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+**`impl['a, T, E] std.iter.IntoIterator for &'a Result[T, E]`**
+
+- `type Item = &'a T`
+- `type IntoIter = Iter['a, T]`
+- `fn into_iter(self) -> Iter['a, T]`
+
+**`impl['a, T, E] std.iter.IntoIterator for &'a mut Result[T, E]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = IterMut['a, T]`
+- `fn into_iter(self) -> IterMut['a, T]`
 
 **`impl[T: std.fmt.Debug, E] Result[T, E]`**
 
