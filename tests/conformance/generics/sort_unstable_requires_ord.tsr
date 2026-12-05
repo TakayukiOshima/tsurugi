@@ -1,0 +1,9 @@
+// expect: error E2020
+// §13.6 sort_unstable は要素が Ord のときだけ使える（比較関数を渡すなら sort_unstable_by）
+@derive(Eq)
+struct Job { id: i32 }
+fn main() {
+    let mut v: Vec[Job] = Vec.new()
+    v.push(Job { id: 1 })
+    v.sort_unstable()
+}

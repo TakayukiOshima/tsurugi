@@ -1,0 +1,13 @@
+// expect: ok
+// §13.6 複製できない要素でも fill_with・rotate・sort_unstable_by は使える
+struct Token { id: i32 }
+fn main() {
+    let mut v: Vec[Token] = Vec.new()
+    v.push(Token { id: 1 })
+    v.push(Token { id: 2 })
+    let mut n = 10
+    v.fill_with(|| { n += 1; Token { id: n } })
+    v.rotate_left(1)
+    v.sort_unstable_by(|a, b| a.id.cmp(&b.id))
+    println("{} {}", v[0].id, v[1].id)
+}
