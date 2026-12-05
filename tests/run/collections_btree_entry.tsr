@@ -1,0 +1,61 @@
+// BTreeMap.entry と iter_mut・values_mut：分割を伴う入口からの挿入、昇順の可変反復（§13.6）
+use std.collections.{BTreeMap, BTreeEntry}
+
+fn main() {
+    let mut m: BTreeMap[String, i64] = BTreeMap.new()
+    for w in "the cat and the dog and the bird".split(" ") {
+        *m.entry(w.to_string()).or_insert(0) += 1
+    }
+    println("{:?}", m)
+    for (k, v) in m.iter_mut() { *v *= k.len() as i64 }
+    println("{:?}", m)
+    for v in m.values_mut() { *v += 1 }
+    for (_, v) in &mut m { *v *= 10 }
+    println("{:?}", m)
+    m.entry("cat".to_string()).and_modify(|x| *x += 100).or_insert(7)
+    m.entry("cow".to_string()).and_modify(|x| *x += 100).or_insert(7)
+    let z = m.entry("zebra".to_string()).or_insert_with(|| 42)
+    *z += 1
+    let l = *m.entry("lion".to_string()).or_insert_with_key(|k| k.len() as i64)
+    println("{:?} lion={}", m, l)
+    match m.entry("the".to_string()) {
+        BTreeEntry.Occupied(mut o) => {
+            println("occ {} {}", o.key(), o.get())
+            let old = o.insert(-1)
+            println("old {} now {}", old, o.get())
+            println("removed {:?}", o.remove_entry())
+        }
+        BTreeEntry.Vacant(_) => println("vacant")
+    }
+    match m.entry("nope".to_string()) {
+        BTreeEntry.Occupied(_) => println("occ")
+        BTreeEntry.Vacant(e) => { println("vacant {}", e.key()); println("key {}", e.into_key()) }
+    }
+    println("{} {}", m.contains_key(&"the".to_string()), m.len())
+
+    // 大きな木：分割を伴う entry の挿入と、iter_mut の順序
+    let mut g: BTreeMap[i64, Vec[i64]] = BTreeMap.new()
+    let mut x = 5i64
+    for i in 0..3000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        g.entry(x % 700).or_default().push(i)
+    }
+    let mut prev = -1i64
+    let mut cnt = 0
+    let mut items = 0
+    for (k, v) in g.iter_mut() {
+        assert(*k > prev, "order")
+        prev = *k
+        v.push(-1)
+        cnt += 1
+        items += v.len()
+    }
+    println("{} keys {} items len={}", cnt, items, g.len())
+    let mut sum = 0i64
+    for v in g.values() { sum += v[v.len() - 1] }
+    println("{}", sum)
+    let mut e: BTreeMap[i32, i32] = BTreeMap.new()
+    for _ in e.iter_mut() { println("never") }
+    *e.entry(1).or_default() += 5
+    println("{:?}", e)
+}

@@ -1,0 +1,14 @@
+{"and": 2, "bird": 1, "cat": 1, "dog": 1, "the": 3}
+{"and": 6, "bird": 4, "cat": 3, "dog": 3, "the": 9}
+{"and": 70, "bird": 50, "cat": 40, "dog": 40, "the": 100}
+{"and": 70, "bird": 50, "cat": 140, "cow": 7, "dog": 40, "lion": 4, "the": 100, "zebra": 43} lion=4
+occ the 100
+old 100 now -1
+removed ("the", -1)
+vacant nope
+key nope
+false 7
+691 keys 3691 items len=691
+-691
+{1: 5}
+[exit 0]
