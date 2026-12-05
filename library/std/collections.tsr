@@ -960,6 +960,57 @@ impl[T] VecDeque[T] {
             i += 1
         }
     }
+    /// 範囲 r を添字の区間 [a, b) にする。長さを超えるか a > b ならパニック（what はメソッド名）
+    @track_caller
+    fn range_bounds[R: std.ops.RangeBounds[usize]](&self, r: &R, what: &str) -> (usize, usize) {
+        let a = match r.start_bound() {
+            Bound.Included(x) => *x
+            Bound.Excluded(x) => *x + 1
+            Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            Bound.Included(x) => *x + 1
+            Bound.Excluded(x) => *x
+            Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("VecDeque.{}: range out of bounds", what) }
+        (a, b)
+    }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素の参照を先頭から返す反復子（`rev()` で末尾から）。
+    /// 範囲が長さを超えるとパニック
+    @track_caller
+    pub fn range[R: std.ops.RangeBounds[usize]](&self, r: R) -> DequeIter[T] {
+        let (a, b) = self.range_bounds(&r, "range")
+        DequeIter { d: self, i: a, end: b }
+    }
+    /// 範囲 r の要素の可変参照を先頭から返す反復子。範囲が長さを超えるとパニック
+    @track_caller
+    pub fn range_mut['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> DequeIterMut['a, T] {
+        let (a, b) = self.range_bounds(&r, "range_mut")
+        let (s1, s2) = self.as_mut_slices()
+        let n1 = s1.len()
+        // 1つ目のスライスの [min(a, n1), min(b, n1)) と、2つ目のスライスの残り
+        let lo1 = if a < n1 { a } else { n1 }
+        let hi1 = if b < n1 { b } else { n1 }
+        let lo2 = if a > n1 { a - n1 } else { 0 }
+        let hi2 = if b > n1 { b - n1 } else { 0 }
+        let (_, rest1) = s1.split_at_mut(lo1)
+        let (mid1, _) = rest1.split_at_mut(hi1 - lo1)
+        let (_, rest2) = s2.split_at_mut(lo2)
+        let (mid2, _) = rest2.split_at_mut(hi2 - lo2)
+        DequeIterMut { first: mid1.iter_mut(), second: mid2.iter_mut() }
+    }
+    /// 長さを n にする。短くするときは末尾を捨て、長くするときは f() の値を末尾に足す
+    pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F) {
+        if n <= self.len {
+            self.truncate(n)
+            return
+        }
+        self.grow_to(n)
+        while self.len < n {
+            self.push_back(f())
+        }
+    }
     /// 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
     @track_caller
     pub fn split_off(&mut self, at: usize) -> VecDeque[T] {
@@ -989,17 +1040,7 @@ impl[T] VecDeque[T] {
     /// 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
     @track_caller
     pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T] {
-        let a = match r.start_bound() {
-            Bound.Included(x) => *x
-            Bound.Excluded(x) => *x + 1
-            Bound.Unbounded => 0
-        }
-        let b = match r.end_bound() {
-            Bound.Included(x) => *x + 1
-            Bound.Excluded(x) => *x
-            Bound.Unbounded => self.len
-        }
-        assert(a <= b && b <= self.len, "VecDeque.drain: range out of bounds")
+        let (a, b) = self.range_bounds(&r, "drain")
         let mut tail = self.split_off(b)
         let mid = self.split_off(a)
         self.append(&mut tail)
@@ -1102,6 +1143,21 @@ impl[T] std.ops.Drop for VecDeque[T] {
 
 unsafe impl[T: Send] std.marker.Send for VecDeque[T] {}
 unsafe impl[T: Share] std.marker.Share for VecDeque[T] {}
+
+impl[T: std.clone.Clone] VecDeque[T] {
+    /// 長さを n にする。短くするときは末尾を捨て、長くするときは value の複製を末尾に足す
+    pub fn resize(&mut self, n: usize, value: T) {
+        if n <= self.len {
+            self.truncate(n)
+            return
+        }
+        self.grow_to(n)
+        while self.len + 1 < n {
+            self.push_back(value.clone())
+        }
+        self.push_back(value)
+    }
+}
 
 impl[T: Eq] VecDeque[T] {
     pub fn contains(&self, x: &T) -> bool {

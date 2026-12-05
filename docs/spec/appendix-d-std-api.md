@@ -1949,6 +1949,10 @@ pub struct VecDeque[T]
 - `pub fn rotate_left(&mut self, n: usize)` — 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
 - `pub fn rotate_right(&mut self, n: usize)` — 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く（順序は保つ）
+- `@track_caller fn range_bounds[R: std.ops.RangeBounds[usize]](&self, r: &R, what: &str) -> (usize, usize)` — 範囲 r を添字の区間 [a, b) にする。長さを超えるか a > b ならパニック（what はメソッド名）
+- `@track_caller pub fn range[R: std.ops.RangeBounds[usize]](&self, r: R) -> DequeIter[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素の参照を先頭から返す反復子（`rev()` で末尾から）。 範囲が長さを超えるとパニック
+- `@track_caller pub fn range_mut['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> DequeIterMut['a, T]` — 範囲 r の要素の可変参照を先頭から返す反復子。範囲が長さを超えるとパニック
+- `pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F)` — 長さを n にする。短くするときは末尾を捨て、長くするときは f() の値を末尾に足す
 - `@track_caller pub fn split_off(&mut self, at: usize) -> VecDeque[T]` — 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
 - `pub fn append(&mut self, other: &mut VecDeque[T])` — other の要素をすべて末尾へ移す。other は空になる
 - `@track_caller pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
@@ -1964,6 +1968,10 @@ pub struct VecDeque[T]
 **`impl[T] std.ops.Drop for VecDeque[T]`**
 
 - `fn drop(&mut self)`
+
+**`impl[T: std.clone.Clone] VecDeque[T]`**
+
+- `pub fn resize(&mut self, n: usize, value: T)` — 長さを n にする。短くするときは末尾を捨て、長くするときは value の複製を末尾に足す
 
 **`impl[T: Eq] VecDeque[T]`**
 

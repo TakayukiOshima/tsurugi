@@ -1,0 +1,54 @@
+// VecDeque.range・range_mut・resize・resize_with：折り返した状態でのすべての区間（§13.6）
+use std.collections.VecDeque
+
+/// 折り返した VecDeque（0..n を、前半は push_front で入れる）
+fn wrapped(n: i64) -> VecDeque[i64] {
+    let mut d: VecDeque[i64] = VecDeque.with_capacity(8)
+    let mut i = n / 2
+    while i > 0 { i -= 1; d.push_front(i) }
+    let mut j = n / 2
+    while j < n { d.push_back(j); j += 1 }
+    d
+}
+
+fn main() {
+    let d = wrapped(8)
+    let (s1, s2) = d.as_slices()
+    println("{:?} {:?}", s1, s2)
+    let a: Vec[&i64] = d.range(2..6).to_vec()
+    let b: Vec[&i64] = d.range(..=3).rev().to_vec()
+    let c: Vec[&i64] = d.range(5..).to_vec()
+    println("{:?} {:?} {:?} {}", a, b, c, d.range(4..4).count())
+    // range_mut：すべての区間を試し、範囲の要素だけが変わることを確かめる
+    let n = 9i64
+    let mut cases = 0
+    for lo in 0..(n + 1) {
+        for hi in lo..(n + 1) {
+            let mut e = wrapped(n)
+            for x in e.range_mut((lo as usize)..(hi as usize)) { *x += 100 }
+            let mut k = 0i64
+            for x in e.iter() {
+                let want = if k >= lo && k < hi { k + 100 } else { k }
+                assert(*x == want, "range_mut")
+                k += 1
+            }
+            cases += 1
+        }
+    }
+    println("range_mut cases {}", cases)
+    let mut f = wrapped(8)
+    for x in f.range_mut(3..=4) { *x = -1 }
+    println("{:?}", f)
+
+    let mut g: VecDeque[String] = VecDeque.new()
+    g.push_front("b".to_string())
+    g.resize(4, "x".to_string())
+    println("{:?}", g)
+    g.resize(2, "y".to_string())
+    println("{:?}", g)
+    let mut k = 0
+    g.resize_with(5, || { k += 1; format("n{}", k) })
+    println("{:?} {}", g, k)
+    g.resize_with(0, || "never".to_string())
+    println("{:?} {}", g, g.is_empty())
+}

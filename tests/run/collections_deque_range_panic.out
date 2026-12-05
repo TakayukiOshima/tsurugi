@@ -1,0 +1,4 @@
+[0, 2, 3]
+panic at collections_deque_range_panic.tsr:7:14: VecDeque.range_mut: range out of bounds
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
