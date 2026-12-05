@@ -1,0 +1,71 @@
+// VecDeque.extract_if：範囲の要素のうち条件に合うものを取り除いて先頭から返す遅延反復子（折り返した状態を含む、§13.6）
+use std.collections.VecDeque
+
+// 先頭側に push_front して折り返した状態の VecDeque を作る
+fn wrapped(n: i32) -> VecDeque[String] {
+    let mut d: VecDeque[String] = VecDeque.with_capacity(8)
+    let mut i = n / 2
+    while i < n { d.push_back(format("s{}", i)); i += 1 }
+    let mut j = n / 2
+    while j > 0 { j -= 1; d.push_front(format("s{}", j)) }
+    d
+}
+
+fn main() {
+    // 偶数を取り出し、残す要素は 10 倍に書き換える
+    let mut d: VecDeque[i32] = VecDeque.new()
+    for i in 0..10 { d.push_back(i) }
+    let even: Vec[i32] = d.extract_if(.., |x| { if *x % 2 == 0 { true } else { *x *= 10; false } }).to_vec()
+    println("{:?} {:?}", even, d)
+
+    // 折り返した状態でも順序を保つ
+    let mut w = wrapped(8)
+    let (a, b) = w.as_slices()
+    println("{} {}", a.len(), b.len())
+    let got: Vec[String] = w.extract_if(1..7, |s| s.ends_with("3") || s.ends_with("4") || s.ends_with("6")).to_vec()
+    println("{:?} {:?}", got, w)
+    w.push_front("x".to_string())
+    w.push_back("y".to_string())
+    println("{:?}", w)
+
+    // 途中で手放すと、まだ調べていない要素は残る
+    let mut p = wrapped(8)
+    {
+        let mut it = p.extract_if(.., |s| s.as_str() != "s0")
+        println("{:?} {:?}", it.next(), it.next())
+    }
+    println("{:?} {}", p, p.len())
+    let n = p.extract_if(2.., |_| true).count()
+    println("{} {:?}", n, p)
+
+    // 何も取り出さない・空の範囲・空の VecDeque
+    let mut e: VecDeque[i32] = VecDeque.new()
+    let c0 = e.extract_if(.., |_| true).count()
+    e.push_back(1)
+    e.push_front(0)
+    let c1 = e.extract_if(.., |_| false).count()
+    let c2 = e.extract_if(1..1, |_| true).count()
+    println("{} {} {} {:?}", c0, c1, c2, e)
+
+    // Vec.extract_if と一致する（いろいろな折り返し位置と範囲）
+    let mut ok = true
+    let mut x = 11u64
+    for round in 0..40 {
+        let mut d: VecDeque[u64] = VecDeque.with_capacity(16)
+        let mut v: Vec[u64] = Vec.new()
+        let front = round % 9
+        for k in 0..12u64 {
+            x = (x * 1103515245 + 12345) % 2147483648
+            if k < front { d.push_front(x % 50); v.insert(0, x % 50) } else { d.push_back(x % 50); v.push(x % 50) }
+        }
+        let lo = (round % 5) as usize
+        let hi = 12 - (round % 4) as usize
+        let m = (round % 3 + 2) as u64
+        let take = (round % 7) as usize
+        let dg: Vec[u64] = d.extract_if(lo..hi, |y| *y % m == 0).take(take).to_vec()
+        let vg: Vec[u64] = v.extract_if(lo..hi, |y| *y % m == 0).take(take).to_vec()
+        let dv: Vec[u64] = d.iter().map(|y| *y).to_vec()
+        if dg != vg || dv != v { ok = false }
+    }
+    println("{}", ok)
+}

@@ -1,0 +1,10 @@
+// VecDeque.extract_if の範囲が長さを超えるとパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[String] = VecDeque.new()
+    d.push_back("a".to_string())
+    d.push_front("b".to_string())
+    println("{}", d.len())
+    let _ = d.extract_if(..=2, |_| true).count()
+    println("unreachable")
+}

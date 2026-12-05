@@ -1117,6 +1117,17 @@ impl[T] VecDeque[T] {
             }
         }
     }
+    /// 範囲 r の要素のうち f が true を返すものを取り除いて先頭から返す反復子。残す要素は順序を保って前へ詰める。
+    /// f は要素を `&mut` で受け取るので、残す要素を書き換えられる。反復子が進んだ分だけ調べ、
+    /// 途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+    @track_caller
+    pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> DequeExtractIf['a, T, F] {
+        let (a, b) = self.range_bounds(&r, "extract_if")
+        let old_len = self.len
+        // 反復子が生きている間、len を 0 にしておく（反復子が手放されずに忘れられても二重に drop されない）
+        self.len = 0
+        DequeExtractIf { deque: self, idx: a, end: b, del: 0, old_len: old_len, pred: f }
+    }
     /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。
     /// 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
     @track_caller
@@ -1369,6 +1380,61 @@ impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
             Some(x) => Some(x)
             None => self.second.next()
         }
+    }
+}
+
+/// VecDeque.extract_if の反復子。idx が次に調べる論理位置、del がここまでに取り除いた個数で、
+/// 残す要素は論理位置で del だけ前へ詰める。deque.len は手放すときに戻す
+pub struct DequeExtractIf['a, T, F] {
+    deque: &'a mut VecDeque[T]
+    idx: usize
+    end: usize
+    del: usize
+    old_len: usize
+    pred: F
+}
+
+impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for DequeExtractIf['a, T, F] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        while self.idx < self.end {
+            let i = self.idx
+            unsafe {
+                // SAFETY: i < end <= old_len <= cap で、論理位置 i の要素はまだ調べておらず初期化済み。
+                // 取り出すときは idx を進めるので二度読まない。残すときは空いた論理位置 i - del へ移す
+                let p = self.deque.ptr.add(self.deque.phys(i))
+                let take = (self.pred)(&mut *p)
+                self.idx = i + 1
+                if take {
+                    self.del += 1
+                    return Some(std.intrinsics.ptr_read(p as *const T))
+                }
+                if self.del > 0 {
+                    let q = self.deque.ptr.add(self.deque.phys(i - self.del))
+                    std.intrinsics.copy_nonoverlapping(p as *const T, q, 1)
+                }
+            }
+        }
+        None
+    }
+}
+
+impl['a, T, F] std.ops.Drop for DequeExtractIf['a, T, F] {
+    fn drop(&mut self) {
+        if self.del > 0 {
+            let mut i = self.idx
+            while i < self.old_len {
+                unsafe {
+                    // SAFETY: 論理位置 i はまだ調べていない初期化済みの要素で、i - del は空いている。
+                    // 前から順に移すので、まだ移していない要素を上書きしない
+                    let p = self.deque.ptr.add(self.deque.phys(i))
+                    let q = self.deque.ptr.add(self.deque.phys(i - self.del))
+                    std.intrinsics.copy_nonoverlapping(p as *const T, q, 1)
+                }
+                i += 1
+            }
+        }
+        self.deque.len = self.old_len - self.del
     }
 }
 

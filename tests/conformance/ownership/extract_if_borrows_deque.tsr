@@ -1,0 +1,10 @@
+// expect: error E3016
+// §13.6 VecDeque.extract_if の反復子は両端キューを可変で借りるので、使い終わるまで使えない
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[i32] = VecDeque.new()
+    d.push_back(1)
+    let mut it = d.extract_if(.., |x| *x > 0)
+    d.push_front(0)
+    let _ = it.next()
+}
