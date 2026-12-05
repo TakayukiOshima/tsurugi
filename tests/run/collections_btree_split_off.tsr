@@ -1,0 +1,44 @@
+// BTreeMap.split_off・BTreeSet.split_off：あらゆる位置での分割（§13.6）
+use std.collections.{BTreeMap, BTreeSet}
+
+fn main() {
+    let mut a: BTreeMap[i32, String] = BTreeMap.new()
+    for i in [5, 1, 9, 3, 7].iter() { a.insert(*i, format("v{}", i)); }
+    let b = a.split_off(&5)
+    println("{:?} | {:?}", a, b)
+    let c = a.split_off(&4)
+    println("{:?} | {:?}", a, c)
+    let d = a.split_off(&100)
+    println("{:?} | {:?} {}", a, d, d.is_empty())
+    let e = a.split_off(&0)
+    println("{:?} | {:?} {}", a, e, a.is_empty())
+
+    let mut s: BTreeSet[String] = BTreeSet.new()
+    for w in ["pear", "fig", "apple", "kiwi", "banana"].iter() { s.insert(w.to_string()); }
+    let t = s.split_off(&"fig".to_string())
+    println("{:?} | {:?}", s, t)
+
+    // 大きな木を全ての位置で分け、両側が正しく並んでいることを確かめる
+    let mut base: BTreeMap[i64, i64] = BTreeMap.new()
+    let mut x = 21i64
+    for i in 0..300 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        base.insert(x % 150 * 2, i)
+    }
+    let keys: Vec[i64] = base.keys().map(|k| *k).to_vec()
+    let mut cases = 0
+    let mut k = -1i64
+    while k < 302 {
+        let mut lo = base.clone()
+        let hi = lo.split_off(&k)
+        let lk: Vec[i64] = lo.keys().map(|v| *v).to_vec()
+        let hk: Vec[i64] = hi.keys().map(|v| *v).to_vec()
+        let wl: Vec[i64] = keys.iter().filter(|v| **v < k).map(|v| *v).to_vec()
+        let wh: Vec[i64] = keys.iter().filter(|v| **v >= k).map(|v| *v).to_vec()
+        assert(lk == wl && hk == wh && lo.len() == wl.len() && hi.len() == wh.len(), "split_off")
+        for (kk, vv) in hi.iter() { assert(base.get(kk) == Some(vv), "value") }
+        cases += 1
+        k += 7
+    }
+    println("{} keys, {} split points", keys.len(), cases)
+}
