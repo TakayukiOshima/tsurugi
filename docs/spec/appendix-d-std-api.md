@@ -2103,6 +2103,10 @@ VecDeque の要素を先頭から値で返す反復子
 - `fn fill(&mut self, i: usize) -> usize` — 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
 - `fn pop_min(&mut self) -> (K, V)` — 最小のキーを取り除く（この節は根か、B 個以上のキーを持つ）
 - `fn pop_max(&mut self) -> (K, V)` — 最大のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn first_ge_index(&self, b: &Bound[&K]) -> usize` — 下限 b を満たす最初のキーの位置（なければ keys.len()）
+- `fn max_satisfies(&self, b: &Bound[&K]) -> bool` — 部分木の最大のキーが下限 b を満たすか
+- `fn first_ge(&self, b: &Bound[&K]) -> Option[(&K, &V)]` — 下限 b を満たす最初のキー（取り除かずに見る）
+- `fn remove_first_ge(&mut self, b: &Bound[&K]) -> Option[(K, V)]` — 下限 b を満たす最初のキーを取り除く（この節は根か、B 個以上のキーを持つ）。 キーを持たずに境界だけで降りるので、木の外にキーの値がなくてもよい
 - `fn remove(&mut self, k: &K) -> Option[(K, V)]` — k を取り除く（この節は根か、B 個以上のキーを持つ）
 
 **`impl[K: std.clone.Clone, V: std.clone.Clone] BNode[K, V]`**
@@ -2141,6 +2145,7 @@ pub struct BTreeMap[K: Ord, V]
 - `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
 - `pub fn entry['a](&'a mut self, k: K) -> BTreeEntry['a, K, V]` — k の入口。あれば BTreeEntry.Occupied、なければ BTreeEntry.Vacant を返す
 - `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
+- `pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)]` — キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log n)（k は取り除く数）
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
 - `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)`
@@ -2343,6 +2348,8 @@ pub struct BTreeSet[T: Ord]
 - `pub fn pop_last(&mut self) -> Option[T]`
 - `pub fn iter(&self) -> BTreeKeys[T, ()]`
 - `pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R]` — 範囲 r に入る要素を昇順に返す反復子
+- `pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T]` — 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
+- `pub fn range_mut['a, R: std.ops.RangeBounds[T]](&'a mut self, r: R) -> BTreeSetRangeMut['a, T]` — 範囲 r に入る要素を書き換えるための入れ物を返す。要素はいったん集合から取り除かれ、 入れ物（`iter_mut`・`&mut []T` として）で書き換えたあと、入れ物を手放すときに挿入し直されて順序が保たれる （書き換えで等しくなった要素は1つにまとまる）。O(k log n)
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn is_subset(&self, other: &BTreeSet[T]) -> bool`
 - `pub fn is_superset(&self, other: &BTreeSet[T]) -> bool`
@@ -2376,6 +2383,37 @@ pub struct BTreeSet[T: Ord]
 **`impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T]`**
 
 - `fn from(v: Vec[T]) -> BTreeSet[T]`
+
+```tsurugi
+pub struct BTreeSetRangeMut['a, T: Ord]
+```
+BTreeSet.range_mut の入れ物。範囲の要素を昇順に持ち、手放すときに集合へ挿入し直す
+
+**`impl['a, T: Ord] BTreeSetRangeMut['a, T]`**
+
+- `pub fn len(&self) -> usize` — 取り出した要素の数
+- `pub fn is_empty(&self) -> bool`
+- `pub fn iter(&self) -> std.slice.Iter[T]` — 要素の参照（取り出したときの昇順）
+- `pub fn iter_mut['b](&'b mut self) -> std.slice.IterMut['b, T]` — 要素の可変参照（取り出したときの昇順）
+
+**`impl['a, T: Ord] std.ops.Deref for BTreeSetRangeMut['a, T]`**
+
+- `type Target = []T`
+- `fn deref(&self) -> &[]T`
+
+**`impl['a, T: Ord] std.ops.DerefMut for BTreeSetRangeMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut []T`
+
+**`impl['a, 'b, T: Ord] std.iter.IntoIterator for &'b mut BTreeSetRangeMut['a, T]`**
+
+- `type Item = &'b mut T`
+- `type IntoIter = std.slice.IterMut['b, T]`
+- `fn into_iter(self) -> std.slice.IterMut['b, T]`
+
+**`impl['a, T: Ord] std.ops.Drop for BTreeSetRangeMut['a, T]`**
+
+- `fn drop(&mut self)`
 
 ```tsurugi
 pub struct BTreeSetRange['a, T, R]
