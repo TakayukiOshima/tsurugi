@@ -1,0 +1,7 @@
+// expect: error E3003
+// §13.5 split が返す部分文字列は元の文字列を借用し、元の String より長く生きられない
+fn first_word() -> &'static str {
+    let s = String.from("hello world")
+    s.split(' ').next().unwrap()
+}
+fn main() { println("{}", first_word()) }

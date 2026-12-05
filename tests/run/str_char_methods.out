@@ -1,0 +1,49 @@
+Some(3) Some(11) Some(17)
+Some(16) None
+true true true
+true true
+["a", "b", "", "c"]
+["a", "b", "", "c"]
+["", "a", "b", ""]
+["c", "b", "a"]
+["", "b", "a", ""]
+["k", "v:w"] ["w", "k:v"]
+["a", "b"] ["a", "b", ""]
+[""]
+["hello", "wide", "world"]
+["z", "y", "x"] 0
+["one", "two", "", "three"]
+Some(("k", "v=w")) Some(("k=v", "w"))
+None
+Some("rest") None
+Some("file")
+[hi] [abc456] [ab]
+["1", "2", "3", "4", "5", "6"] 2
+[(1, "bc"), (4, "bc")]
+a+b+c bbaa xy
+[(0, 'a'), (1, 'é'), (3, '😀'), (7, 'b')]
+[(3, '😀'), (1, 'é'), (0, 'a')] 3
+true false true
+MIXED mixed
+true false false
+Some('o') héll
+¡héll!! 9
+h ¡éll!!
+¡é!!
+¡é!!
+¡é!! true
+None
+'a': false true true false true false false false true
+'Z': false true true true false false false false true
+'7': true false true false false false false false true
+' ': false false false false false false true false true
+'!': false false false false false true false false true
+'\n': false false false false false false true true true
+'é': false false false false false false false false false
+Q q 1 true
+Some(15) Some(15) None Some(7)
+Some('b') Some('3') None
+Some('A') None None
+1 2 3 4
+x true
+[exit 0]

@@ -1,0 +1,5 @@
+// expect: error E2020
+// §13.5 str の検索・分割の引数は Pattern（&str・char・FnMut(char) -> bool など）でなければならない
+fn main() {
+    let found = "abc".contains(1)
+}

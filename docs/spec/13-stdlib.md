@@ -139,6 +139,15 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - 部分文字列の境界が文字の途中にあればパニックする。
 - `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す（整数は `ParseIntError`）。
 - `std.str.from_utf8(b)`・`String.from_utf8(v)` はバイト列を検査して文字列にする（不正なら `Utf8Error`）。`String.from_utf8_lossy(b)` は不正な部分を U+FFFD に置き換える。
+- **パターン**：検索・分割のメソッドの引数は、トレイト `std.str.Pattern` を実装する型（`&str`：部分文字列、`char`：その1文字、`FnMut(char) -> bool`：条件を満たす1文字（`char.is_whitespace` のような関数も）、`&String`、`&&str`）である。空の文字列は、すべての文字の境界に長さ 0 で一致する（`"ab".split("")` は `["", "a", "b", ""]`）。それ以外の型を渡すと E2020。
+- 検索：`find(p)`・`rfind(p)`（一致の始まりのバイト位置）、`contains(p)`・`starts_with(p)`・`ends_with(p)`、`matches(p)`（一致した部分の反復子）・`match_indices(p)`（位置との組）。
+- 分割：`split(p)`（区切りが続けば空の部分も返す。空の文字列は `[""]`）、`split_terminator(p)`（末尾の空の部分を返さない）、`rsplit(p)`（末尾から）、`splitn(n, p)`・`rsplitn(n, p)`（最大 n 個で、最後の部分は残り全体）、`split_once(p)`・`rsplit_once(p)`（最初・最後の一致で2つに分けた `Option[(&str, &str)]`）、`split_whitespace()`（空白で区切った空でない部分。末尾からも）、`lines()`（`\n` で区切り、行末の `\r` を取り除く。最後が改行なら空の行を返さない）。返す部分文字列は元の文字列を借用する。
+- 取り除く：`strip_prefix(p)`・`strip_suffix(p)`（一致すれば残りを `Some`）、`trim_matches(p)`・`trim_start_matches(p)`・`trim_end_matches(p)`（くり返し取り除く）、`trim`・`trim_start`・`trim_end`（ASCII の空白）。置き換え：`replace(p, to)`・`replacen(p, to, n)`（先頭から n 個まで。空の文字列のパターンはすべての境界に一致するので `"x".replace("", "y")` は `"yxy"`）。
+- 文字：`chars()`、`char_indices()`（バイト位置との組。末尾からも）、`char_count()`、`is_char_boundary(i)`。ASCII：`is_ascii`・`eq_ignore_ascii_case`・`to_ascii_uppercase`・`to_ascii_lowercase`（`to_uppercase`・`to_lowercase` も ASCII の英字だけを変える）。
+- `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
+- `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。
+
+> **[v0.1 実装]** `is_alphabetic`・`is_alphanumeric`・`is_uppercase`・`is_lowercase`・`is_numeric`・`is_whitespace` と `split_whitespace` は ASCII の範囲だけを判定する（Unicode の文字種の表を持たない）。`is_digit()`・`to_digit()` は引数を取らない10進の版で、基数を指定するときは `to_digit_radix(r)` を使う（Rust の `is_digit(radix)`・`to_digit(radix)` と異なる）。`&str` のパターンは素朴な探索（最悪 O(nm)）で、`String.retain` は新しい文字列を作って置き換える。
 
 ## 13.6 コレクション
 

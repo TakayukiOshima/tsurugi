@@ -1,0 +1,6 @@
+// String.remove は文字の境界でない位置でパニックし、呼出し側の位置を報告する（§13.5、@track_caller）
+fn main() {
+    let mut s = String.from("aéb")
+    println("{}", s.remove(0))
+    println("{}", s.remove(1))
+}
