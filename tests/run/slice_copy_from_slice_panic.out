@@ -1,0 +1,4 @@
+[9, 9, 3]
+panic at slice_copy_from_slice_panic.tsr:6:5: copy_from_slice: source length 2 does not match destination length 3
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

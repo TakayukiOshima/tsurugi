@@ -1,0 +1,9 @@
+// expect: error E3016
+// chunks_mut が返す部分スライスを使っている間は、元の Vec を使えない
+fn main() {
+    let mut v = [1, 2, 3, 4].to_vec()
+    let mut it = v.chunks_mut(2)
+    let a = it.next().unwrap()
+    v.push(5)
+    a[0] = 0
+}

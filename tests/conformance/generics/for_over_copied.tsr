@@ -1,0 +1,8 @@
+// expect: ok
+// for の反復対象の要素型は、たまっている制約から決まる（copied の T）
+fn main() {
+    let v = [1usize, 2, 3]
+    let mut s = 0usize
+    for k in v.iter().copied() { s += k }
+    assert(s == 6)
+}

@@ -1,0 +1,7 @@
+// copy_from_slice は長さが違えばパニックする（呼び出し元の位置を報告する）
+fn main() {
+    let mut a = [1, 2, 3].to_vec()
+    a[0..2].copy_from_slice(&[9, 9])
+    println("{:?}", a)
+    a.copy_from_slice(&[1, 2])
+}

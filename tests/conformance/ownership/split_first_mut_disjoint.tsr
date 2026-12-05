@@ -1,0 +1,10 @@
+// expect: ok
+// split_first_mut の2つの可変参照は重ならないので同時に使える
+fn main() {
+    let mut v = [1, 2, 3].to_vec()
+    if let Some((h, t)) = v.split_first_mut() {
+        t[0] += *h
+        *h = t[1]
+    }
+    assert(v[0] == 3 && v[1] == 3)
+}
