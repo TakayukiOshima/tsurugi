@@ -13,7 +13,7 @@ impl[T] []T {
         if self.is_empty() { None } else { self.get(self.len() - 1) }
     }
     pub fn iter(&self) -> Iter[T] {
-        Iter { s: self, i: 0 }
+        Iter { s: self, i: 0, end: self.len() }
     }
     /// 要素を可変参照で順に返す反復子
     pub fn iter_mut['a](&'a mut self) -> IterMut['a, T] {
@@ -232,13 +232,15 @@ impl[T] std.ops.Index[std.ops.RangeTo[usize]] for []T {
 
 pub struct Iter['a, T] {
     s: &'a []T
+    /// まだ返していない要素は i..end
     i: usize
+    end: usize
 }
 
 impl['a, T] std.iter.Iterator for Iter['a, T] {
     type Item = &'a T
     fn next(&mut self) -> Option[&'a T] {
-        if self.i < self.s.len() {
+        if self.i < self.end {
             let i = self.i
             self.i += 1
             Some(&self.s[i])
@@ -264,6 +266,30 @@ impl['a, T] std.iter.Iterator for IterMut['a, T] {
             // SAFETY: p は 'a の間可変借用されたスライスの先頭で、i < len。
             // 各要素は高々1回しか返さないため、返す可変参照どうしは重ならない
             Some(unsafe { &mut *self.p.add(i) })
+        } else {
+            None
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T] {
+    fn next_back(&mut self) -> Option[&'a T] {
+        if self.i < self.end {
+            self.end -= 1
+            Some(&self.s[self.end])
+        } else {
+            None
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut T] {
+        if self.i < self.len {
+            self.len -= 1
+            // SAFETY: p は 'a の間可変借用されたスライスの先頭で、len を減らした後の添字は i 以上・元の len 未満。
+            // 前後どちらから返した要素も i..len から外れるため、返す可変参照どうしは重ならない
+            Some(unsafe { &mut *self.p.add(self.len) })
         } else {
             None
         }

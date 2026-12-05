@@ -1,0 +1,7 @@
+// expect: error E2065
+// §13.7 chain でつなぐ反復子は要素の型が同じでなければならない
+fn main() {
+    let a = [1, 2].to_vec()
+    let b = ["x"].to_vec()
+    let _ = a.into_iter().chain(b).count()
+}

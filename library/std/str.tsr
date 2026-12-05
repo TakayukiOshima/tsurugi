@@ -6,7 +6,7 @@ impl str {
     pub fn as_bytes(&self) -> &[]u8 { std.intrinsics.str_as_bytes(self) }
     pub fn as_ptr(&self) -> *const u8 { std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(self)) }
     pub fn to_string(&self) -> String { String.from(self) }
-    pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0 } }
+    pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0, end: self.len() } }
     pub fn bytes(&self) -> std.slice.Iter[u8] { self.as_bytes().iter() }
 
     pub fn starts_with(&self, p: &str) -> bool {
@@ -137,13 +137,15 @@ impl std.cmp.Ord for str {
 
 pub struct Chars['a] {
     b: &'a []u8
+    /// まだ返していないバイトは i..end
     i: usize
+    end: usize
 }
 
 impl['a] std.iter.Iterator for Chars['a] {
     type Item = char
     fn next(&mut self) -> Option[char] {
-        if self.i >= self.b.len() { return None }
+        if self.i >= self.end { return None }
         let b0 = self.b[self.i] as u32
         let (n, init) = if b0 < 128u32 {
             (1usize, b0)
@@ -162,6 +164,34 @@ impl['a] std.iter.Iterator for Chars['a] {
         }
         self.i += n
         // SAFETY: Chars は UTF-8 として正しく復号した値だけを作るため、有効な Unicode スカラー値である
+        Some(unsafe { std.intrinsics.transmute[u32, char](c) })
+    }
+}
+
+impl['a] std.iter.DoubleEndedIterator for Chars['a] {
+    fn next_back(&mut self) -> Option[char] {
+        if self.i >= self.end { return None }
+        // 継続バイト（0b10xxxxxx）でない位置まで戻ると、そこが末尾の文字の先頭
+        let mut s = self.end - 1
+        while s > self.i && (self.b[s] & 192u8) == 128u8 { s -= 1 }
+        let b0 = self.b[s] as u32
+        let (n, init) = if b0 < 128u32 {
+            (1usize, b0)
+        } else if b0 < 224u32 {
+            (2usize, b0 & 31u32)
+        } else if b0 < 240u32 {
+            (3usize, b0 & 15u32)
+        } else {
+            (4usize, b0 & 7u32)
+        }
+        let mut c = init
+        let mut k = 1usize
+        while k < n {
+            c = (c << 6u32) | ((self.b[s + k] as u32) & 63u32)
+            k += 1
+        }
+        self.end = s
+        // SAFETY: 文字列は正しい UTF-8 なので、末尾の文字を復号した値は有効な Unicode スカラー値である
         Some(unsafe { std.intrinsics.transmute[u32, char](c) })
     }
 }

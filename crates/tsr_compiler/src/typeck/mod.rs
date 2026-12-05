@@ -553,7 +553,8 @@ impl<'a> FnCtxt<'a> {
                                 if let TyKind::Projection(_, ps, _) = x.kind() {
                                     for pa in ps.iter() {
                                         if let GenericArg::Ty(pt) = pa {
-                                            pt.walk(&mut |y| stuck |= matches!(y.kind(), TyKind::Infer(InferTy::Var(_))));
+                                            // 整数・浮動小数点の推論変数も、既定型が決まるまで関連型を決められない
+                                            pt.walk(&mut |y| stuck |= matches!(y.kind(), TyKind::Infer(_)));
                                         }
                                     }
                                 }
@@ -561,13 +562,24 @@ impl<'a> FnCtxt<'a> {
                         }
                     }
                     if stuck {
+                        // 型の形だけで impl がただ1つに決まるなら、その impl のトレイト引数から関連型の値を求め、
+                        // 関連型の側の推論変数を導く。例：`let v: Vec[i64] = (0..5).collect()` の
+                        // `Vec[i64]: FromIterator[Range[{integer}].Item]` は `Item == i64` から `Range[i64]` に決まる
+                        if self.guide_stuck_projections(&o.tr) {
+                            progress = true;
+                        }
                         self.pending.push(o);
                         continue;
                     }
                 }
                 match self.tcx.select(&mut self.inf, &self.env, &o.tr) {
                     SelectResult::Ok(_) => progress = true,
-                    SelectResult::Ambiguous => self.pending.push(o),
+                    SelectResult::Ambiguous => {
+                        if self.guide_numeric(&o.tr) {
+                            progress = true;
+                        }
+                        self.pending.push(o)
+                    }
                     SelectResult::NoImpl => {
                         progress = true;
                         self.report_unsatisfied(&o.tr, o.span);
@@ -634,6 +646,109 @@ impl<'a> FnCtxt<'a> {
                 break;
             }
         }
+    }
+
+    /// 整数・浮動小数点の推論変数を引数に含む義務（`i128: Sum[{integer}]`）で、型の形だけで当てはまる impl がただ1つ
+    /// （`Sum[i128]` と `Sum[&i128]` のうち、整数になりうるのは前者だけ）なら、その impl に合わせて推論変数を埋める。
+    /// 推論変数が実際に埋まったら true
+    fn guide_numeric(&mut self, tr: &TraitRef) -> bool {
+        let tr = TraitRef { def: tr.def, substs: tr.substs.iter().map(|g| match g { GenericArg::Ty(t) => GenericArg::Ty(self.inf.resolve(t)), x => x.clone() }).collect::<Vec<_>>().into() };
+        let mut numeric = false;
+        for g in tr.substs.iter() {
+            if let GenericArg::Ty(t) = g {
+                t.walk(&mut |x| numeric |= matches!(x.kind(), TyKind::Infer(InferTy::Int(_) | InferTy::Float(_))));
+            }
+        }
+        if !numeric {
+            return false;
+        }
+        let mut probe = self.inf.clone();
+        if self.tcx.unique_impl_by_header(&mut probe, &tr).is_none() {
+            return false;
+        }
+        let before: Vec<Ty> = tr.substs.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+        let after: Vec<Ty> = tr.substs.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(probe.resolve(t)) } else { None }).collect();
+        if before == after {
+            return false;
+        }
+        self.inf = probe;
+        true
+    }
+
+    /// 推論変数のために決まらない関連型を含む義務 `S: Tr[…, P.A, …]` について、関連型を新しい推論変数に置き換えて
+    /// 型の形だけで impl がただ1つに決まれば、その変数の値 w を使って `P.A == w` から P の推論変数を導く。
+    /// 推論変数が実際に埋まったら true
+    fn guide_stuck_projections(&mut self, tr: &TraitRef) -> bool {
+        let base = self.inf.clone();
+        let mut projs: Vec<(Ty, Ty)> = vec![];
+        let mut probe0 = base.clone();
+        let substs: Vec<GenericArg> = tr
+            .substs
+            .iter()
+            .map(|g| match g {
+                GenericArg::Ty(t) if matches!(t.kind(), TyKind::Projection(..)) => {
+                    let v = probe0.new_var();
+                    projs.push((t.clone(), v.clone()));
+                    GenericArg::Ty(v)
+                }
+                x => x.clone(),
+            })
+            .collect();
+        if projs.is_empty() {
+            return false;
+        }
+        let Some(impls) = self.tcx.trait_impls.get(&tr.def).cloned() else { return false };
+        // 型の形で当てはまる impl ごとに、関連型の値 w を求めて `P.A == w` が成り立ちうるか調べ、ただ1つならそれに決める
+        let mut found: Option<InferTables> = None;
+        for imp in impls {
+            let Some(itr) = self.tcx.impls[&imp].trait_ref.clone() else { continue };
+            let mut probe = probe0.clone();
+            let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &substs.clone().into()).is_err() {
+                continue;
+            }
+            let mut ok = true;
+            for (proj, v) in &projs {
+                let w = probe.resolve(v);
+                let TyKind::Projection(ptr, ps, pa) = proj.kind() else { ok = false; break };
+                if w.has_infer() && matches!(w.kind(), TyKind::Infer(InferTy::Var(_))) {
+                    ok = false;
+                    break;
+                }
+                if !self.tcx.guide_projection(&mut probe, &self.env, *ptr, ps, *pa, &w, 0) {
+                    // 関連型がすでに決まっていて w と一致する場合も候補に残す
+                    let n = self.tcx.normalize(&mut probe, &self.env, proj);
+                    if matches!(n.kind(), TyKind::Projection(..)) || probe.unify(&n, &w).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if found.is_some() {
+                return false;
+            }
+            found = Some(probe);
+        }
+        let Some(probe) = found else { return false };
+        let mut changed = false;
+        for (proj, _) in &projs {
+            if let TyKind::Projection(_, ps, _) = proj.kind() {
+                for g in ps.iter() {
+                    if let GenericArg::Ty(t) = g {
+                        if base.resolve(t) != probe.resolve(t) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.inf = probe;
+        }
+        changed
     }
 
     fn report_unsatisfied(&mut self, tr: &TraitRef, span: Span) {

@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.7 sum の結果の型は Sum[Item] を実装していなければならない
+fn main() {
+    let v = [1, 2].to_vec()
+    let s: String = v.iter().sum()
+    let _ = s
+}

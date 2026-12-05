@@ -583,9 +583,50 @@ impl Tcx {
                 }
                 Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc))))
             }
-            SelectResult::Ambiguous => Ok(None),
+            SelectResult::Ambiguous => Ok(self.uniform_assoc_var(inf, &trf, &name)),
             SelectResult::NoImpl => Err(()),
         }
+    }
+
+    /// impl が1つに決まらない関連型でも、当てはまりうるどの impl でも関連型が引数の中の同じ推論変数の値になるなら、
+    /// その推論変数を関連型とする。例：整数ごとに `Iterator for Range[i32]` などの impl がある `Range[{integer}].Item` は、
+    /// どの impl でも `{integer}` の値そのものなので `{integer}` になる（`(0..3).map(|x| x * x)` の x が整数と分かる）
+    fn uniform_assoc_var(&self, inf: &mut InferTables, trf: &TraitRef, name: &str) -> Option<Ty> {
+        let mut vars: Vec<Ty> = vec![];
+        for g in trf.substs.iter() {
+            if let GenericArg::Ty(t) = g {
+                t.walk(&mut |x| {
+                    if matches!(x.kind(), TyKind::Infer(_)) && !vars.contains(x) {
+                        vars.push(x.clone());
+                    }
+                });
+            }
+        }
+        if vars.is_empty() {
+            return None;
+        }
+        let impls = self.trait_impls.get(&trf.def)?;
+        let mut seen = 0;
+        for imp in impls {
+            let id = &self.impls[imp];
+            let Some(itr) = &id.trait_ref else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &trf.substs).is_err() {
+                continue;
+            }
+            let Some(at) = id.assoc_tys.get(name) else { return None };
+            let at = probe.resolve(&erase_regions(&subst(at, &fresh)));
+            vars.retain(|v| probe.resolve(v) == at);
+            if vars.is_empty() {
+                return None;
+            }
+            seen += 1;
+        }
+        if seen == 0 || vars.len() != 1 {
+            return None;
+        }
+        Some(vars[0].clone())
     }
 
     /// impl の頭部（`impl[…] Tr for Type` の型の形）だけで当てはまる impl がただ1つなら、その impl と型引数。
@@ -630,6 +671,13 @@ impl Tcx {
             if probe.unify_substs(&subst_substs(&itr.substs, &fresh), substs).is_err() {
                 continue;
             }
+            // 関連型が impl の型引数そのもの（`type Item = B`）なら、先に want と合わせてから境界を調べる。
+            // そうすると `F: FnMut(I.Item) -> B` のような境界で、want と合わない候補を除ける
+            let t0 = erase_regions(&subst(at, &fresh));
+            let direct = !matches!(probe.resolve(&t0).kind(), TyKind::Projection(..));
+            if direct && probe.unify(&t0, want).is_err() {
+                continue;
+            }
             // impl の境界を満たせないことが分かっている候補は除く
             let mut ok = true;
             for p in self.all_predicates(*imp) {
@@ -644,15 +692,16 @@ impl Tcx {
             if !ok {
                 continue;
             }
-            let t = erase_regions(&subst(at, &fresh));
-            let t = self.normalize(&mut probe, env, &t);
-            let t = probe.resolve(&t);
-            let fits = match t.kind() {
-                TyKind::Projection(tr2, s2, a2) => self.guide_projection(&mut probe, env, *tr2, s2, *a2, want, depth + 1),
-                _ => probe.unify(&t, want).is_ok(),
-            };
-            if !fits {
-                continue;
+            if !direct {
+                let t = self.normalize(&mut probe, env, &t0);
+                let t = probe.resolve(&t);
+                let fits = match t.kind() {
+                    TyKind::Projection(tr2, s2, a2) => self.guide_projection(&mut probe, env, *tr2, s2, *a2, want, depth + 1),
+                    _ => probe.unify(&t, want).is_ok(),
+                };
+                if !fits {
+                    continue;
+                }
             }
             if found.is_some() {
                 return false;

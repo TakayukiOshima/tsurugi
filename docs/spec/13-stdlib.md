@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `FromIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
@@ -131,7 +131,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `HashMap[K, V]` | `K: Hash + Eq`。挿入・検索・削除は平均 O(1)。既定のハッシュ関数は HashDoS 耐性のある鍵付きハッシュ（SipHash-1-3）で、反復の順序は定めない |
 | `HashMap.entry(k)` | キーの入口 `Entry`（`Occupied(OccupiedEntry)`・`Vacant(VacantEntry)`）を返し、探索1回で調べて書き換えられる。`or_insert(v)`・`or_insert_with(f)`・`or_insert_with_key(f)`・`or_default()` は値への `&mut V` を返し、`and_modify(f)` は値があれば書き換えて `Entry` を返す。`OccupiedEntry` は `get`・`get_mut`・`into_mut`・`insert`・`remove`・`remove_entry`、`VacantEntry` は `insert`・`into_key`。入口は表を可変で借りる |
 | `std.collections.HashSet[T]` | `T: Hash + Eq` の重複のない集合（`HashMap[T, ()]` と同じ性質）。`insert` は新しく入ったとき `true` を返す。集合演算 `union`・`intersection`・`difference`・`symmetric_difference` は要素の参照を返す反復子、`is_subset`・`is_superset`・`is_disjoint`。`extract_if(f)` は f が true を返す要素を取り除いて値で返す反復子で、集合を可変で借り、進んだ分だけ調べて取り除く（途中で手放すと、まだ調べていない要素は残る）。`HashMap.extract_if(f)`（`f: FnMut(&K, &mut V) -> bool`）も同じ |
-| `std.collections.VecDeque[T]` | 両端キュー。`push_front`・`push_back`・`pop_front`・`pop_back` は償却 O(1)、添字アクセス（`d[i]`・`get`）は O(1) で範囲検査付き。`insert`・`remove` は近い方の端から詰めて O(min(i, n−i))。`rotate_left`・`rotate_right`・`iter().rev()`。`as_slices()`・`as_mut_slices()` は要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）、`make_contiguous()` は要素を連続に並べ直してその全体を `&mut []T` で返す。`split_off(at)` は位置 `at` 以降を新しい `VecDeque` に移して返し、`append(&mut other)` は other の要素をすべて末尾へ移す。`drain(r)`（`r: RangeBounds[usize]`）は範囲の要素を呼んだ時点で取り除き、それを先頭から値で返す反復子 `DequeDrain`（`next_back` も持つ）にする。範囲が長さを超えるとパニックする。`range(r)`・`range_mut(r)` は範囲の要素の参照・可変参照を先頭から返す反復子（範囲が長さを超えるとパニック）、`resize(n, value)`（`T: Clone`）・`resize_with(n, f)` は長さを n にする（短くするときは末尾を捨て、長くするときは value の複製か f() の値を末尾に足す）。`extract_if(r, f)` は `Vec.extract_if` と同じく、範囲 r の要素のうち f（`FnMut(&mut T) -> bool`）が `true` を返すものを取り除いて先頭から返す遅延の反復子で、残す要素は順序を保って前へ詰める（途中で手放すとまだ調べていない要素は残り、範囲が長さを超えるとパニックする） |
+| `std.collections.VecDeque[T]` | 両端キュー。`push_front`・`push_back`・`pop_front`・`pop_back` は償却 O(1)、添字アクセス（`d[i]`・`get`）は O(1) で範囲検査付き。`insert`・`remove` は近い方の端から詰めて O(min(i, n−i))。`rotate_left`・`rotate_right`・`iter().rev()`（§13.7 の `DoubleEndedIterator`）。`as_slices()`・`as_mut_slices()` は要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）、`make_contiguous()` は要素を連続に並べ直してその全体を `&mut []T` で返す。`split_off(at)` は位置 `at` 以降を新しい `VecDeque` に移して返し、`append(&mut other)` は other の要素をすべて末尾へ移す。`drain(r)`（`r: RangeBounds[usize]`）は範囲の要素を呼んだ時点で取り除き、それを先頭から値で返す反復子 `DequeDrain`（`next_back` も持つ）にする。範囲が長さを超えるとパニックする。`range(r)`・`range_mut(r)` は範囲の要素の参照・可変参照を先頭から返す反復子（範囲が長さを超えるとパニック）、`resize(n, value)`（`T: Clone`）・`resize_with(n, f)` は長さを n にする（短くするときは末尾を捨て、長くするときは value の複製か f() の値を末尾に足す）。`extract_if(r, f)` は `Vec.extract_if` と同じく、範囲 r の要素のうち f（`FnMut(&mut T) -> bool`）が `true` を返すものを取り除いて先頭から返す遅延の反復子で、残す要素は順序を保って前へ詰める（途中で手放すとまだ調べていない要素は残り、範囲が長さを超えるとパニックする） |
 | `std.collections.BTreeMap[K, V]` | `K: Ord`。キーの昇順に並ぶ表で、挿入・検索・削除は O(log n)、反復（`iter`・`keys`・`values`・`into_iter`）はキーの昇順。`first_key_value`・`last_key_value`・`pop_first`・`pop_last`、`range(r)` は `r: RangeBounds[K]`（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`・`(Bound, Bound)`）に入る要素を昇順に返す。`iter_mut`・`values_mut`・`for (k, v) in &mut m`・`range_mut(r)` はキーの昇順に `(&K, &mut V)` を返す（キーは書き換えられない）。`entry(k)` は `BTreeEntry`（`Occupied(BTreeOccupiedEntry)`・`Vacant(BTreeVacantEntry)`）を返し、`HashMap.entry` と同じメソッドを持つ。`split_off(&k)` はキーが k 以上の要素を新しい `BTreeMap` に移して返し、`append(&mut other)` は other の要素をすべて移す（同じキーは other の値になり、other は空になる）。`extract_if(f)` は f（`FnMut(&K, &mut V) -> bool`）が `true` を返す要素を取り除いて `(K, V)` をキーの昇順に返す遅延の反復子で、進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る（反復子は表を可変で借りる）。`BTreeSet` も `split_off`・`append`・`extract_if`（f は `FnMut(&T) -> bool`）を持つ |
 | `std.collections.BTreeSet[T]` | `T: Ord` の順序付き集合（`BTreeMap[T, ()]` と同じ性質）。`first`・`last`・`pop_first`・`pop_last`・`range`、集合演算は新しい `BTreeSet` を返す。`extract_range(r)` は範囲の要素を取り除いて昇順の `Vec[T]` で返す（`BTreeMap.extract_range` も同じ）。`range_mut(r)` は範囲の要素をいったん取り除いて入れ物 `BTreeSetRangeMut` に移し、入れ物（`iter_mut`・`for x in &mut g`・`&mut []T`）で書き換えたあと、入れ物を手放すときに挿入し直す。要素を直接 `&mut` で渡さないので順序は壊れず、書き換えで等しくなった要素は1つにまとまる。入れ物は集合を可変で借りる |
 | `std.collections.BinaryHeap[T]` | `T: Ord` の優先度付きキュー（2分ヒープ）。`pop` は最大の要素を返す。`push`・`pop` は O(log n)、`peek` は O(1)、`From[Vec[T]]` は O(n)。`peek_mut()` が返す `PeekMut` で最大の要素を書き換えると、手放すときに位置を直す。`into_sorted_vec()` は昇順、`into_iter_sorted()` は大きい順に値で返す反復子 `HeapIntoIterSorted`（1つ取り出すごとに O(log n) で、使った分だけ並べる）、`drain_sorted()` は同じ順で取り出す反復子 `HeapDrainSorted` でヒープを可変で借り、手放すと残りの要素も取り除く（ヒープは空になる）、`iter`・`into_iter`・`drain` の順序は定めない。最小値から取り出すには `std.cmp.Reverse[T]`（順序を逆にする包み）で包む |
@@ -160,9 +160,16 @@ trait Iterator {
     type Item
     fn next(&mut self) -> Option[Self.Item]
     // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all
-    //               for_each find position to_vec
+    //               for_each find position to_vec collect sum product chain
 }
 trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
+trait DoubleEndedIterator: Iterator {
+    fn next_back(&mut self) -> Option[Self.Item]
+    fn rev(self) -> Rev[Self]                       // 既定メソッド
+}
+trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
+trait Sum[A] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
+trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 ```
 1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。すべての `Iterator` は自分自身を返す `IntoIterator` でもある（`impl[I: Iterator] IntoIterator for I`）ので、`IntoIterator[Item = T]` を取る関数に範囲や反復子をそのまま渡せる。
 2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
@@ -170,6 +177,12 @@ trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIt
 
 4. クロージャを受け取るメソッドの境界：`map[B, F: FnMut(Self.Item) -> B]`、`filter[P: FnMut(&Self.Item) -> bool]`、`fold[B, F: FnMut(B, Self.Item) -> B]`、`any`・`all`・`find`・`position`（`FnMut`）、`for_each[F: FnMut(Self.Item)]`。`map`・`filter` は適合子 `Map[I, F]`・`Filter[I, P]` を返す。
 5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`（`FnMut`。`Vec[T]` でも使える）。
+6. `collect[B: FromIterator[Self.Item]](self) -> B` は要素を集めて B を作る。B は受け取る側の型（`let v: Vec[i32] = it.collect()`）か `collect[B]()` で決め、決まらなければ E2005。標準の実装は `Vec[T]`、`String`（`char`・`&str`・`String` の反復子から）、`HashMap`・`HashSet`・`BTreeMap`・`BTreeSet`・`VecDeque`・`BinaryHeap`、`Option[V]`（すべて `Some` なら `Some(集めた値)`、`None` があれば `None`）、`Result[V, E]`（すべて `Ok` なら `Ok(集めた値)`、そうでなければ最初の `Err`）。`Option`・`Result` は `None`・`Err` に出会うと、それ以降の要素を取り出さない。集める先の型から要素の型が決まる（`let v: Vec[i64] = (0..5).collect()` の範囲は `Range[i64]`）。
+7. `DoubleEndedIterator` は末尾からも取り出せる反復子で、`next` と `next_back` は同じ並びの両端から取り、出会ったら両方とも `None` を返す。`rev()` は逆順に返す適合子 `Rev[I]` を返す。実装するのは、整数の範囲 `a..b`・`a..=b`、スライスの `iter`・`iter_mut`、`Vec.into_iter`、`str.chars()`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`BTreeSet` の `iter`・`into_iter`、適合子 `map`・`filter`・`rev`・`chain`（元の反復子が実装するとき）。順序のない `HashMap`・`HashSet` の反復子は実装しない。
+8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
+9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
+
+> **[v0.1 実装]** `enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。
 
 ## 13.8 メモリとポインタ
 
