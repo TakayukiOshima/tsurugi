@@ -1563,6 +1563,12 @@ pub struct Vec[T]
 
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）
 - `@track_caller pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> ExtractIf['a, T, F]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素のうち f が true を返すものを取り除いて 先頭から返す反復子。残す要素は順序を保って前へ詰める。f は要素を `&mut` で受け取るので、残す要素を 書き換えられる。反復子が進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+- `pub fn retain_mut[F: FnMut(&mut T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）。f は要素を `&mut` で受け取るので、残す要素を書き換えられる
+- `@track_caller pub fn swap_remove(&mut self, index: usize) -> T` — 添字 index の要素を取り除いて返し、空いた位置へ末尾の要素を移す（O(1)、順序は保たない）。範囲外ならパニック
+- `pub fn dedup_by[F: FnMut(&mut T, &mut T) -> bool](&mut self, mut same: F)` — 連続する要素のうち、same(今の要素, 直前に残した要素) が true を返すものを取り除く（最初の1つを残す）。 same は両方を `&mut` で受け取る
+- `pub fn dedup_by_key[K: std.cmp.Eq, F: FnMut(&mut T) -> K](&mut self, mut key: F)` — 連続する要素のうち、key の値が等しいものを取り除く（最初の1つを残す）
+- `pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F)` — 長さを n にする。短くするときは末尾を drop し、長くするときは f() の値を末尾に足す
+- `@track_caller pub fn splice[R: std.ops.RangeBounds[usize], I: std.iter.IntoIterator[Item = T]](&mut self, r: R, replace_with: I) -> Splice[T]` — 範囲 r の要素を取り除いて replace_with の要素に置き換え、取り除いた要素を先頭から値で返す反復子 `Splice` にする。 置き換えは呼んだ時点で終わり、反復子は元の Vec を借りない。範囲が長さを超えるとパニック
 - `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)` — 比較関数で並べ替える（安定）
 - `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
@@ -1570,11 +1576,13 @@ pub struct Vec[T]
 
 - `pub fn extend_from_slice(&mut self, s: &[]T)`
 - `pub fn from_slice(s: &[]T) -> Vec[T]`
+- `pub fn resize(&mut self, n: usize, value: T)` — 長さを n にする。短くするときは末尾を drop し、長くするときは value の複製を末尾に足す（最後の1つには value そのものを移す）
 - `pub fn repeat_value(value: T, n: usize) -> Vec[T]`
 
 **`impl[T: std.cmp.Eq] Vec[T]`**
 
 - `pub fn contains(&self, x: &T) -> bool`
+- `pub fn dedup(&mut self)` — 連続する等しい要素を1つにまとめる（最初の1つを残す）
 
 **`impl[T: std.cmp.Ord] Vec[T]`**
 
@@ -1697,6 +1705,24 @@ Vec.drain の反復子。まだ返していない要素は idx..end、後ろに�
 **`impl['a, T] std.ops.Drop for Drain['a, T]`**
 
 - `fn drop(&mut self)`
+
+```tsurugi
+pub struct Splice[T]
+```
+Vec.splice が返す、取り除いた要素の反復子（先頭から値で返す。使い残しは手放すときに drop する）
+
+**`impl[T] Splice[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl[T] std.iter.Iterator for Splice[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for Splice[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 ## `std.boxed`
 

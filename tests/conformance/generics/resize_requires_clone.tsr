@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.6 Vec.resize は要素が Clone のときだけ使える（複製できない要素は resize_with）
+struct Token { id: i32 }
+fn main() {
+    let mut v: Vec[Token] = Vec.new()
+    v.resize(3, Token { id: 0 })
+}

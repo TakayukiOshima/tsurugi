@@ -1,0 +1,4 @@
+[1, 9]
+panic at vec_splice_panic.tsr:6:5: Vec.splice: range 1..3 out of bounds for length 2
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
