@@ -93,3 +93,11 @@ impl[A: Ord, B: Ord] Ord for (A, B) {
         self.1.cmp(&other.1)
     }
 }
+
+/// 順序を逆にする包み。`BinaryHeap[Reverse[T]]` は最小値から取り出すヒープになる
+@derive(Debug, Clone, Copy, Eq)
+pub struct Reverse[T](pub T)
+
+impl[T: Ord] Ord for Reverse[T] {
+    fn cmp(&self, other: &Reverse[T]) -> Ordering { other.0.cmp(&self.0) }
+}

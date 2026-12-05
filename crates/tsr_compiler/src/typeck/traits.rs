@@ -588,6 +588,28 @@ impl Tcx {
         }
     }
 
+    /// impl の頭部（`impl[…] Tr for Type` の型の形）だけで当てはまる impl がただ1つなら、その impl と型引数。
+    /// 境界の検査はしない（呼び出し側が義務として保留する）
+    pub fn unique_impl_by_header(&self, inf: &mut InferTables, tr: &TraitRef) -> Option<(DefId, Substs)> {
+        let impls = self.trait_impls.get(&tr.def)?;
+        let mut found: Option<(DefId, Substs, InferTables)> = None;
+        for imp in impls {
+            let Some(itr) = &self.impls[imp].trait_ref else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &tr.substs).is_err() {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((*imp, fresh, probe));
+        }
+        let (imp, fresh, probe) = found?;
+        *inf = probe;
+        Some((imp, fresh))
+    }
+
     /// 関連型の束縛からの推論：`<S as Tr>.A == want` で、S に推論変数が残って impl が1つに決まらないとき、
     /// 関連型が want と一致しうる impl がただ1つなら、その impl に決めて推論変数を埋める。
     /// 例：`HashSet[i64].from_iter(5..15)` の `Range[{integer}]` は、`Item == i64` を満たす

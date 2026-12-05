@@ -233,6 +233,194 @@ impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V] {
     fn default() -> HashMap[K, V] { HashMap.new() }
 }
 
+impl[K: Hash + Eq, V] HashMap[K, V] {
+    /// k のある枠の位置
+    fn find_slot(&self, k: &K) -> Option[usize] {
+        if self.len == 0 { return None }
+        let n = self.slots.len()
+        let mut i = self.index_of(k)
+        let mut steps = 0usize
+        while steps < n {
+            match &self.slots[i] {
+                Slot.Empty => return None
+                Slot.Full(k2, _) => if *k2 == *k { return Some(i) }
+                Slot.Deleted => {}
+            }
+            i = (i + 1) % n
+            steps += 1
+        }
+        None
+    }
+
+    /// 入っていないと分かっているキーを挿入し、その枠の位置を返す
+    fn insert_absent(&mut self, k: K, v: V) -> usize {
+        if (self.len + self.deleted + 1) * 4 > self.slots.len() * 3 {
+            self.grow()
+        }
+        let n = self.slots.len()
+        let mut i = self.index_of(&k)
+        loop {
+            let free = match &self.slots[i] {
+                Slot.Empty => true
+                Slot.Deleted => {
+                    self.deleted -= 1
+                    true
+                }
+                Slot.Full(_, _) => false
+            }
+            if free {
+                self.slots[i] = Slot.Full(k, v)
+                self.len += 1
+                return i
+            }
+            i = (i + 1) % n
+        }
+    }
+
+    /// k の入口。あれば Entry.Occupied、なければ Entry.Vacant を返し、探索1回で調べて書き換えられる
+    pub fn entry['a](&'a mut self, k: K) -> Entry['a, K, V] {
+        match self.find_slot(&k) {
+            Some(i) => Entry.Occupied(OccupiedEntry { map: self, i: i })
+            None => Entry.Vacant(VacantEntry { map: self, key: k })
+        }
+    }
+}
+
+/// HashMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+pub enum Entry['a, K: Hash + Eq, V] {
+    Occupied(OccupiedEntry['a, K, V])
+    Vacant(VacantEntry['a, K, V])
+}
+
+impl['a, K: Hash + Eq, V] Entry['a, K, V] {
+    /// あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+    pub fn or_insert(self, v: V) -> &'a mut V {
+        match self {
+            Entry.Occupied(o) => o.into_mut()
+            Entry.Vacant(e) => e.insert(v)
+        }
+    }
+    /// なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+    pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V {
+        match self {
+            Entry.Occupied(o) => o.into_mut()
+            Entry.Vacant(e) => e.insert(f())
+        }
+    }
+    /// なければ f(&key) の値を挿入する
+    pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V {
+        match self {
+            Entry.Occupied(o) => o.into_mut()
+            Entry.Vacant(e) => {
+                let v = f(&e.key)
+                e.insert(v)
+            }
+        }
+    }
+    /// あれば f で値を書き換える。Entry をそのまま返すので or_insert などを続けられる
+    pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> Entry['a, K, V] {
+        match self {
+            Entry.Occupied(mut o) => {
+                f(o.get_mut())
+                Entry.Occupied(o)
+            }
+            Entry.Vacant(e) => Entry.Vacant(e)
+        }
+    }
+    pub fn key(&self) -> &K {
+        match self {
+            Entry.Occupied(o) => o.key()
+            Entry.Vacant(e) => &e.key
+        }
+    }
+}
+
+impl['a, K: Hash + Eq, V: std.default.Default] Entry['a, K, V] {
+    /// なければ V.default() を挿入する
+    pub fn or_default(self) -> &'a mut V {
+        match self {
+            Entry.Occupied(o) => o.into_mut()
+            Entry.Vacant(e) => e.insert(V.default())
+        }
+    }
+}
+
+/// キーがある入口。枠の位置を覚えている
+pub struct OccupiedEntry['a, K: Hash + Eq, V] {
+    map: &'a mut HashMap[K, V]
+    i: usize
+}
+
+impl['a, K: Hash + Eq, V] OccupiedEntry['a, K, V] {
+    pub fn key(&self) -> &K {
+        match &self.map.slots[self.i] {
+            Slot.Full(k, _) => k
+            _ => panic("OccupiedEntry: slot is not full")
+        }
+    }
+    pub fn get(&self) -> &V {
+        match &self.map.slots[self.i] {
+            Slot.Full(_, v) => v
+            _ => panic("OccupiedEntry: slot is not full")
+        }
+    }
+    pub fn get_mut(&mut self) -> &mut V {
+        match &mut self.map.slots[self.i] {
+            Slot.Full(_, v) => v
+            _ => panic("OccupiedEntry: slot is not full")
+        }
+    }
+    /// 表を借りている間ずっと使える、値への可変参照にする
+    pub fn into_mut(self) -> &'a mut V {
+        let i = self.i
+        let m = self.map
+        match &mut m.slots[i] {
+            Slot.Full(_, v) => v
+            _ => panic("OccupiedEntry: slot is not full")
+        }
+    }
+    /// 値を置き換えて古い値を返す
+    pub fn insert(&mut self, v: V) -> V { std.mem.replace(self.get_mut(), v) }
+    /// 取り除いて値を返す
+    pub fn remove(self) -> V {
+        let (_, v) = self.remove_entry()
+        v
+    }
+    /// 取り除いてキーと値を返す
+    pub fn remove_entry(self) -> (K, V) {
+        let i = self.i
+        let m = self.map
+        let old = std.mem.replace(&mut m.slots[i], Slot.Deleted)
+        m.len -= 1
+        m.deleted += 1
+        match old {
+            Slot.Full(k, v) => (k, v)
+            _ => panic("OccupiedEntry: slot is not full")
+        }
+    }
+}
+
+/// キーがない入口。挿入するキーを持っている
+pub struct VacantEntry['a, K: Hash + Eq, V] {
+    map: &'a mut HashMap[K, V]
+    key: K
+}
+
+impl['a, K: Hash + Eq, V] VacantEntry['a, K, V] {
+    pub fn key(&self) -> &K { &self.key }
+    /// 挿入せずにキーを取り戻す
+    pub fn into_key(self) -> K { self.key }
+    /// v を挿入して、その可変参照を返す
+    pub fn insert(self, v: V) -> &'a mut V {
+        let m = self.map
+        let i = m.insert_absent(self.key, v)
+        match &mut m.slots[i] {
+            Slot.Full(_, v) => v
+            _ => panic("VacantEntry: slot is not full")
+        }
+    }
+}
+
 /// HashMap の (キー, 値) の参照を返す反復子
 pub struct Iter['a, K, V] {
     slots: &'a []Slot[K, V]
@@ -1597,4 +1785,179 @@ impl['a, T: Ord] std.iter.IntoIterator for &'a BTreeSet[T] {
     type Item = &'a T
     type IntoIter = BTreeKeys['a, T, ()]
     fn into_iter(self) -> BTreeKeys['a, T, ()] { self.iter() }
+}
+
+// ---------------------------------------------------------------- BinaryHeap
+
+/// 最大値を先に取り出す優先度付きキュー（2分ヒープ）。`T: Ord`。
+/// push・pop は O(log n)、peek は O(1)。最小値から取り出すには `std.cmp.Reverse` で包む
+pub struct BinaryHeap[T: Ord] {
+    /// 添字 i の親は (i-1)/2、子は 2i+1 と 2i+2。親は子より小さくない
+    data: Vec[T]
+}
+
+impl[T: Ord] BinaryHeap[T] {
+    pub fn new() -> BinaryHeap[T] { BinaryHeap { data: Vec.new() } }
+    pub fn with_capacity(n: usize) -> BinaryHeap[T] { BinaryHeap { data: Vec.with_capacity(n) } }
+    pub fn len(&self) -> usize { self.data.len() }
+    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+    pub fn clear(&mut self) { self.data.clear() }
+
+    /// 位置 i の要素を、親より大きい間だけ上へ動かす
+    fn sift_up(&mut self, i: usize) {
+        let mut i = i
+        while i > 0 {
+            let p = (i - 1) / 2
+            if self.data[i].cmp(&self.data[p]) != Ordering.Greater { return }
+            self.data.swap(i, p)
+            i = p
+        }
+    }
+    /// 位置 i の要素を、大きい方の子より小さい間だけ下へ動かす（先頭 n 個の範囲で）
+    fn sift_down(&mut self, i: usize, n: usize) {
+        let mut i = i
+        loop {
+            let l = 2 * i + 1
+            if l >= n { return }
+            let r = l + 1
+            let c = if r < n && self.data[r].cmp(&self.data[l]) == Ordering.Greater { r } else { l }
+            if self.data[c].cmp(&self.data[i]) != Ordering.Greater { return }
+            self.data.swap(i, c)
+            i = c
+        }
+    }
+    /// 全体をヒープの順に並べ直す。O(n)
+    fn rebuild(&mut self) {
+        let n = self.data.len()
+        let mut i = n / 2
+        while i > 0 {
+            i -= 1
+            self.sift_down(i, n)
+        }
+    }
+
+    pub fn push(&mut self, x: T) {
+        self.data.push(x)
+        let i = self.data.len() - 1
+        self.sift_up(i)
+    }
+    /// 最大の要素を取り除いて返す
+    pub fn pop(&mut self) -> Option[T] {
+        let n = self.data.len()
+        if n == 0 { return None }
+        self.data.swap(0, n - 1)
+        let top = self.data.pop()
+        let m = self.data.len()
+        self.sift_down(0, m)
+        top
+    }
+    /// 最大の要素
+    pub fn peek(&self) -> Option[&T] { self.data.first() }
+    /// 最大の要素への可変参照の代わり。PeekMut を手放すときにヒープの順を直す
+    pub fn peek_mut['a](&'a mut self) -> Option[PeekMut['a, T]] {
+        if self.data.is_empty() { None } else { Some(PeekMut { heap: self }) }
+    }
+    /// 順序を定めない要素の参照の反復子
+    pub fn iter(&self) -> std.slice.Iter[T] { self.data.iter() }
+    /// 中身の Vec（順序はヒープの内部の並び）
+    pub fn into_vec(self) -> Vec[T] { self.data }
+    /// 昇順に並べた Vec。O(n log n)
+    pub fn into_sorted_vec(mut self) -> Vec[T] {
+        let mut n = self.data.len()
+        while n > 1 {
+            n -= 1
+            self.data.swap(0, n)
+            self.sift_down(0, n)
+        }
+        self.data
+    }
+    /// other の要素をすべて移す。other は空になる
+    pub fn append(&mut self, other: &mut BinaryHeap[T]) {
+        self.data.append(&mut other.data)
+        self.rebuild()
+    }
+    /// f が false を返す要素を取り除く
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F) {
+        self.data.retain(f)
+        self.rebuild()
+    }
+    /// すべての要素を取り出す（順序は定めない）。ヒープは空になる
+    pub fn drain(&mut self) -> std.vec.IntoIter[T] {
+        std.mem.replace(&mut self.data, Vec.new()).into_iter()
+    }
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items {
+            self.push(x)
+        }
+    }
+    pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T] {
+        let mut h = BinaryHeap.new()
+        h.extend(items)
+        h
+    }
+}
+
+impl[T: Ord] std.default.Default for BinaryHeap[T] {
+    fn default() -> BinaryHeap[T] { BinaryHeap.new() }
+}
+
+impl[T: Ord + std.clone.Clone] std.clone.Clone for BinaryHeap[T] {
+    fn clone(&self) -> BinaryHeap[T] { BinaryHeap { data: self.data.clone() } }
+}
+
+impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BinaryHeap[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&self.data, f) }
+}
+
+impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T] {
+    /// Vec をそのままヒープの順に並べ直す。O(n)
+    fn from(v: Vec[T]) -> BinaryHeap[T] {
+        let mut h = BinaryHeap { data: v }
+        h.rebuild()
+        h
+    }
+}
+
+impl[T: Ord] std.iter.IntoIterator for BinaryHeap[T] {
+    type Item = T
+    type IntoIter = std.vec.IntoIter[T]
+    fn into_iter(self) -> std.vec.IntoIter[T] { self.data.into_iter() }
+}
+
+impl['a, T: Ord] std.iter.IntoIterator for &'a BinaryHeap[T] {
+    type Item = &'a T
+    type IntoIter = std.slice.Iter['a, T]
+    fn into_iter(self) -> std.slice.Iter['a, T] { self.data.iter() }
+}
+
+/// BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放すときに位置を直す
+pub struct PeekMut['a, T: Ord] {
+    heap: &'a mut BinaryHeap[T]
+}
+
+impl['a, T: Ord] PeekMut['a, T] {
+    /// 最大の要素を取り除いて返す
+    pub fn pop(mut self) -> T {
+        // 取り除いた後は順が保たれているので、drop で直す必要はない（直しても変わらない）
+        match self.heap.pop() {
+            Some(x) => x
+            None => panic("PeekMut.pop: heap is empty")
+        }
+    }
+}
+
+impl['a, T: Ord] std.ops.Deref for PeekMut['a, T] {
+    type Target = T
+    fn deref(&self) -> &T { &self.heap.data[0] }
+}
+
+impl['a, T: Ord] std.ops.DerefMut for PeekMut['a, T] {
+    fn deref_mut(&mut self) -> &mut T { &mut self.heap.data[0] }
+}
+
+impl['a, T: Ord] std.ops.Drop for PeekMut['a, T] {
+    fn drop(&mut self) {
+        let n = self.heap.data.len()
+        self.heap.sift_down(0, n)
+    }
 }

@@ -851,6 +851,18 @@ impl<'a> FnCtxt<'a> {
                 let m = self.tcx.traits[&deref].methods.iter().find(|(n, _)| n == "deref")?.1;
                 Some((n, (m, tr.substs)))
             }
+            // 実装の境界が整数リテラルなどの未確定な型で決まらない（`PeekMut[{integer}]` の `T: Ord`）：
+            // Target が求まるなら、義務を保留して進める
+            SelectResult::Ambiguous if matches!(t.kind(), TyKind::Adt(..)) => {
+                let mut probe = self.inf.clone();
+                let (imp, fresh) = self.tcx.unique_impl_by_header(&mut probe, &tr)?;
+                let at = self.tcx.impls[&imp].assoc_tys.get("Target")?.clone();
+                self.inf = probe;
+                let n = self.normalize(&erase_regions(&subst(&at, &fresh)));
+                self.register(tr.clone(), Span::DUMMY);
+                let m = self.tcx.traits[&deref].methods.iter().find(|(n, _)| n == "deref")?.1;
+                Some((n, (m, tr.substs)))
+            }
             _ => None,
         }
     }

@@ -129,10 +129,12 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 |---|---|
 | `Vec[T]` | 連続したメモリに要素を置く可変長配列。`push` は償却 O(1)、添字アクセスは O(1) で範囲検査付き。容量が足りなければ再確保し、要素はムーブされる（要素への参照は再確保をまたいで生存できない。借用検査で保証される） |
 | `HashMap[K, V]` | `K: Hash + Eq`。挿入・検索・削除は平均 O(1)。既定のハッシュ関数は HashDoS 耐性のある鍵付きハッシュ（SipHash-1-3）で、反復の順序は定めない |
+| `HashMap.entry(k)` | キーの入口 `Entry`（`Occupied(OccupiedEntry)`・`Vacant(VacantEntry)`）を返し、探索1回で調べて書き換えられる。`or_insert(v)`・`or_insert_with(f)`・`or_insert_with_key(f)`・`or_default()` は値への `&mut V` を返し、`and_modify(f)` は値があれば書き換えて `Entry` を返す。`OccupiedEntry` は `get`・`get_mut`・`into_mut`・`insert`・`remove`・`remove_entry`、`VacantEntry` は `insert`・`into_key`。入口は表を可変で借りる |
 | `std.collections.HashSet[T]` | `T: Hash + Eq` の重複のない集合（`HashMap[T, ()]` と同じ性質）。`insert` は新しく入ったとき `true` を返す。集合演算 `union`・`intersection`・`difference`・`symmetric_difference` は要素の参照を返す反復子、`is_subset`・`is_superset`・`is_disjoint` |
 | `std.collections.VecDeque[T]` | 両端キュー。`push_front`・`push_back`・`pop_front`・`pop_back` は償却 O(1)、添字アクセス（`d[i]`・`get`）は O(1) で範囲検査付き。`insert`・`remove` は近い方の端から詰めて O(min(i, n−i))。`rotate_left`・`rotate_right`・`iter().rev()` |
 | `std.collections.BTreeMap[K, V]` | `K: Ord`。キーの昇順に並ぶ表で、挿入・検索・削除は O(log n)、反復（`iter`・`keys`・`values`・`into_iter`）はキーの昇順。`first_key_value`・`last_key_value`・`pop_first`・`pop_last`、`range(r)` は `r: RangeBounds[K]`（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`・`(Bound, Bound)`）に入る要素を昇順に返す |
 | `std.collections.BTreeSet[T]` | `T: Ord` の順序付き集合（`BTreeMap[T, ()]` と同じ性質）。`first`・`last`・`pop_first`・`pop_last`・`range`、集合演算は新しい `BTreeSet` を返す |
+| `std.collections.BinaryHeap[T]` | `T: Ord` の優先度付きキュー（2分ヒープ）。`pop` は最大の要素を返す。`push`・`pop` は O(log n)、`peek` は O(1)、`From[Vec[T]]` は O(n)。`peek_mut()` が返す `PeekMut` で最大の要素を書き換えると、手放すときに位置を直す。`into_sorted_vec()` は昇順、`iter`・`into_iter`・`drain` の順序は定めない。最小値から取り出すには `std.cmp.Reverse[T]`（順序を逆にする包み）で包む |
 | `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する。`Deref`・`DerefMut`（`Target = T`）を実装し、`*b = v`・`b.field = v`・`b.method()` で中身を扱える |
 | `Rc[T]` | 参照カウントによる共有所有（§7.11）。`Deref` だけを実装する（中身を変更するには `Rc[RefCell[T]]`） |
 | `std.rc.Weak[T]` | 中身を生かさない弱参照（§7.11.5）。`Rc.downgrade` で作り `upgrade()` で `Option[Rc[T]]` を得る |
@@ -144,12 +146,12 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
 
 共通の操作：
-1. どのコレクションも `new()`・`len()`・`is_empty()`・`clear()`・`retain(f)`・`extend(items)`・`from_iter(items)`（`items: IntoIterator`）を持ち、`Default`・`Clone`（要素が `Clone` のとき）・`Eq`・`Debug` を実装する。`Debug` は表を `{k: v, …}`、集合を `{a, …}`、`VecDeque` を `[a, …]` と書く。
+1. どのコレクションも（`BinaryHeap` の `Eq` を除き）`new()`・`len()`・`is_empty()`・`clear()`・`retain(f)`・`extend(items)`・`from_iter(items)`（`items: IntoIterator`）を持ち、`Default`・`Clone`（要素が `Clone` のとき）・`Eq`・`Debug` を実装する。`Debug` は表を `{k: v, …}`、集合を `{a, …}`、`VecDeque` を `[a, …]` と書く。
 2. `From[Vec[T]]`（表は `From[Vec[(K, V)]]`）で `Vec` から作れる。
 3. 所有する値・共有参照について `IntoIterator` を実装し、`for x in c`・`for x in &c` で反復できる（`VecDeque` は `&mut` も）。
 4. 範囲の型 `std.ops.Bound[T]`（`Included(T)`・`Excluded(T)`・`Unbounded`）と、範囲を表すトレイト `std.ops.RangeBounds[T]`（`start_bound`・`end_bound`）は `core` 層に置く。
 
-> **[v0.1 実装]** `HashMap`・`HashSet` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`VecDeque` は `Vec[Option[T]]` の環状バッファで、満杯になると容量を2倍にする。`BTreeMap`・`BTreeSet` は最小次数 6（節のキーは 5〜11 個）の B 木で、削除は兄弟から借りるか併合して節の下限を保つ（CLRS の方式）。`HashMap.entry`・`BTreeMap.iter_mut`・`BTreeMap.entry`・`VecDeque.make_contiguous`・`BinaryHeap` は未実装である。
+> **[v0.1 実装]** `HashMap`・`HashSet` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`VecDeque` は `Vec[Option[T]]` の環状バッファで、満杯になると容量を2倍にする。`BTreeMap`・`BTreeSet` は最小次数 6（節のキーは 5〜11 個）の B 木で、削除は兄弟から借りるか併合して節の下限を保つ（CLRS の方式）。`BinaryHeap` は `Vec[T]` 上の2分ヒープである。`BTreeMap.iter_mut`・`BTreeMap.entry`・`VecDeque.make_contiguous` は未実装である。
 
 ## 13.7 反復子
 

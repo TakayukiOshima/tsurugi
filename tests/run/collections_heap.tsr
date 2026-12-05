@@ -1,0 +1,51 @@
+// BinaryHeap：最大値からの取り出し、Reverse による最小ヒープ、peek_mut（§13.6）
+use std.collections.BinaryHeap
+use std.cmp.Reverse
+
+fn main() {
+    let mut h: BinaryHeap[i64] = BinaryHeap.new()
+    let mut x = 3i64
+    for _ in 0..200 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        h.push(x % 1000)
+    }
+    println("len {} peek {:?}", h.len(), h.peek())
+    let mut prev = 1000i64
+    let mut n = 0
+    while let Some(v) = h.pop() {
+        assert(v <= prev, "heap order")
+        prev = v
+        n += 1
+    }
+    println("popped {} empty {}", n, h.is_empty())
+
+    let mut m: BinaryHeap[Reverse[i32]] = BinaryHeap.new()
+    for v in [5, 1, 8, 3, 9, 2].iter() { m.push(Reverse(*v)) }
+    let mut out: Vec[i32] = Vec.new()
+    while let Some(Reverse(v)) = m.pop() { out.push(v) }
+    println("{:?}", out)
+
+    let mut h2 = BinaryHeap.from([4, 10, 7, 1, 15, 3].to_vec())
+    println("{:?} {}", h2.peek(), h2.len())
+    if let Some(mut top) = h2.peek_mut() { *top = 0 }
+    println("after peek_mut {:?}", h2.peek())
+    if let Some(top) = h2.peek_mut() { println("pop via PeekMut {}", top.pop()) }
+    h2.retain(|v| *v % 2 == 1)
+    println("{:?}", h2.clone().into_sorted_vec())
+    let mut h3: BinaryHeap[i32] = BinaryHeap.from_iter(20..25)
+    h2.append(&mut h3)
+    println("{} {} {:?}", h2.len(), h3.len(), h2.peek())
+    let mut s = 0
+    for v in &h2 { s += *v }
+    println("sum {}", s)
+    let mut d: Vec[i32] = h2.drain().to_vec()
+    d.sort()
+    println("{:?} {}", d, h2.len())
+
+    // タスクの優先度：(優先度, 名前) の組
+    let mut tasks: BinaryHeap[(u8, String)] = BinaryHeap.new()
+    tasks.push((2, "write".to_string()))
+    tasks.push((9, "fix".to_string()))
+    tasks.push((5, "test".to_string()))
+    println("{:?}", tasks.into_sorted_vec())
+}

@@ -55,7 +55,7 @@
 | §8.10 | dyn Trait（型強制・vtable・上位トレイト・drop・ライフタイム） | run/dyn_trait、dyn_trait_std、conformance/generics/dyn_not_object_safe_static、dyn_not_object_safe_by_value、dyn_not_object_safe_generic、dyn_not_object_safe_uses_self、dyn_not_object_safe_assoc_type、dyn_not_object_safe_supertrait、dyn_not_implemented、dyn_shared_to_mut、dyn_multiple_traits、dyn_lifetime_bound、ui/dyn_not_object_safe、borrowck-reject/dyn_box_borrowed_local、dyn_ref_outlives、dyn_borrow_then_assign |
 | §8.10.1・§8.10.2 | `dyn Tr + Send`・`+ Share`（自動トレイトの要求、減らす変換） | conformance/generics/dyn_send_ok、dyn_send_not_send、dyn_add_auto_trait、dyn_without_send_to_thread、ui/dyn_fn_errors |
 | §8.10.6 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce`（呼出し・Box[dyn FnOnce] の消費・推論・ライフタイム） | run/dyn_fn、dyn_fn_threads、conformance/generics/dyn_fn_ok、dyn_fnonce_through_ref、dyn_fnmut_through_shared、dyn_fn_wrong_signature、dyn_fn_kind_too_weak、ui/dyn_fn_not_static、borrowck-reject/dyn_fn_captures_local、dyn_fn_ref_outlives |
-| §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator |
+| §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
 | §9.5 | パニックとフック | run/panic_hook |
@@ -65,7 +65,7 @@
 | §11.1 | unsafe 操作 | conformance/unsafe/raw_deref_requires_unsafe、extern_call_requires_unsafe |
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
 | §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_float、width_arg_usize、named_unknown、ui/fmt_invalid |
-| §13.6 | コレクション | run/hashmap、run/strings_iter、run/collections_hashset、run/collections_vecdeque、run/collections_btree、generics/hashset_requires_hash、generics/btreemap_requires_ord、generics/range_bounds_type |
+| §13.6 | コレクション | run/hashmap、run/strings_iter、run/collections_hashset、run/collections_vecdeque、run/collections_btree、run/collections_entry、run/collections_heap、ownership/entry_borrows_map、generics/binary_heap_requires_ord、generics/hashset_requires_hash、generics/btreemap_requires_ord、generics/range_bounds_type |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集

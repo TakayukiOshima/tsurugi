@@ -1,0 +1,13 @@
+[("and", 2), ("bird", 1), ("cat", 1), ("dog", 1), ("the", 3)]
+Some([0, 3, 6, 9, 12, 15, 18]) Some([2, 5, 8, 11, 14, 17])
+Some(101) Some(7)
+Some(43)
+4
+occ the 3
+old 3 now -1
+removed -1
+vacant nope
+key nope
+false 7
+777 12497500
+[exit 0]
