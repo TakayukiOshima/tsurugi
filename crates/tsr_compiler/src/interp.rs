@@ -623,6 +623,40 @@ impl<'a> Interp<'a> {
                     let st = self.layout(&et).size;
                     PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + i * st }, meta: None, ty: et, variant: None }
                 }
+                Proj::ConstIndexEnd(k, _) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let len = match (r.ty.kind(), r.meta) {
+                        (TyKind::Array(_, Const::Val(n)), _) => *n,
+                        (_, Some(m)) => m,
+                        _ => 0,
+                    };
+                    if *k > len {
+                        return self.err("index from the end out of range", span);
+                    }
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + (len - k) * st }, meta: None, ty: et, variant: None }
+                }
+                Proj::Subslice(from, end, from_end) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let nt = crate::mir::subslice_ty(&r.ty, *from, *end, *from_end);
+                    let meta = match (r.meta, from_end) {
+                        (Some(m), true) => {
+                            if from + end > m {
+                                return self.err("subslice out of range", span);
+                            }
+                            Some(m - from - end)
+                        }
+                        _ => None,
+                    };
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + from * st }, meta, ty: nt, variant: None }
+                }
                 Proj::Downcast(v) => PlaceRef { variant: Some(*v), ..r },
             };
         }
@@ -642,10 +676,11 @@ impl<'a> Interp<'a> {
                             variant = None;
                             r
                         }
-                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                        Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                             TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                             _ => Ty::error(),
                         },
+                        Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                         Proj::Downcast(v) => {
                             variant = Some(*v);
                             t

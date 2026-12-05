@@ -1,0 +1,143 @@
+// 配列・スライスのパターン [a, b, rest @ ..] と束縛パターン name @ pat
+
+struct Noisy {
+    name: String
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+
+fn noisy(s: &str) -> Noisy { Noisy { name: s.to_string() } }
+
+fn describe(s: &[]i32) -> String {
+    match s {
+        [] => "empty".to_string()
+        [x] => format("one({})", x)
+        [a, b] => format("two({}, {})", a, b)
+        [first, .., last] => format("{}..{} of {}", first, last, s.len())
+    }
+}
+
+fn sum(s: &[]i32) -> i32 {
+    match s {
+        [] => 0
+        [h, rest @ ..] => *h + sum(rest)
+    }
+}
+
+fn is_palindrome(s: &[]char) -> bool {
+    match s {
+        [] | [_] => true
+        [a, mid @ .., b] => a == b && is_palindrome(mid)
+    }
+}
+
+// 長さが型引数の配列：`..` で照合できる
+fn first_or_zero[comptime N: usize](a: [N]i32) -> usize {
+    match a {
+        [..] => N
+    }
+}
+
+fn head[comptime N: usize](a: [N]i32) -> Option[i32] {
+    match a {
+        [x, ..] => Some(x)
+        [..] => None
+    }
+}
+
+fn last2[comptime N: usize](a: &[N]String) -> String {
+    match a {
+        [.., p, q] => format("{}{}", p, q)
+        _ => "short".to_string()
+    }
+}
+
+fn classify(v: &[]&str) -> &'static str {
+    match v {
+        ["cd", dir] => if dir.is_empty() { "cd-empty" } else { "cd" }
+        ["ls", ..] => "ls"
+        [cmd, .., "--help"] => if cmd.len() > 0 { "help" } else { "?" }
+        [_, _, _, ..] => "long"
+        _ => "short"
+    }
+}
+
+fn main() {
+    // スライス：長さで分岐する
+    println("{} | {} | {} | {}", describe(&[]), describe(&[5]), describe(&[1, 2]), describe(&[1, 2, 3, 4]))
+    println("{} {}", sum(&[1, 2, 3, 4]), sum(&[]))
+    let w: Vec[char] = "racecar".chars().collect()
+    let w2: Vec[char] = "ab".chars().collect()
+    println("{} {}", is_palindrome(&w), is_palindrome(&w2))
+    println("{} {} {} {} {}", classify(&["cd", "x"]), classify(&["ls", "-l"]), classify(&["git", "push", "--help"]), classify(&["a", "b", "c"]), classify(&["a"]))
+
+    // 配列：値で分解する（Copy の要素）
+    let arr = [1, 2, 3, 4, 5]
+    let [a, b, rest @ ..] = arr
+    let [.., y, z] = arr
+    let [_, mid @ .., _] = arr
+    println("{} {} {:?} {} {} {:?} {:?}", a, b, rest, y, z, mid, arr)
+    println("{}", first_or_zero([7, 8, 9]))
+    let e0: [0]i32 = []
+    println("{:?} {:?}", head([4, 5]), head(e0))
+    println("{} {}", last2(&["a".to_string(), "b".to_string(), "c".to_string()]), last2(&["z".to_string()]))
+
+    // 配列：値で分解して要素をムーブする（残りは個別に解放される）
+    let ns = [noisy("A"), noisy("B"), noisy("C"), noisy("D")]
+    let [n0, .., n3] = ns
+    println("took {} {}", n0.name, n3.name)
+    let ms = [noisy("E"), noisy("F"), noisy("G")]
+    let [m0, mrest @ ..] = ms
+    println("took {} rest {}", m0.name, mrest.len())
+    let strs = ["x".to_string(), "y".to_string(), "z".to_string()]
+    let [s1, smid @ .., s3] = strs
+    println("{} {:?} {}", s1, smid, s3)
+
+    // 参照を通した照合：要素と残りは参照になる
+    let mut v = [1, 2, 3, 4].to_vec()
+    if let [first, .., last] = v.as_mut_slice() {
+        std.mem.swap(first, last)
+    }
+    if let [_, rest @ ..] = v.as_mut_slice() {
+        rest.reverse()
+    }
+    println("{:?}", v)
+    let grid = [[1, 2], [3, 4]]
+    let [[a1, _], [_, d1]] = grid
+    let [row0, ..] = &grid
+    println("{} {} {:?}", a1, d1, row0)
+    match &arr {
+        [1, two, ..] => println("starts with 1 then {}", two)
+        _ => println("other")
+    }
+
+    // 入れ子・or・ガード
+    let pairs = [(1, "one"), (2, "two")]
+    match pairs.as_slice() {
+        [(1, name), ..] if name.len() == 3 => println("first is one: {}", name)
+        _ => println("no")
+    }
+    let opts = [Some(1), None, Some(3)]
+    match opts {
+        [Some(x), None, Some(y)] | [None, Some(x), Some(y)] => println("x={} y={}", x, y)
+        _ => println("other")
+    }
+
+    // 束縛パターン name @ pat
+    for k in [0, 5, 42] {
+        match k {
+            n @ 1..=9 => println("digit {}", n)
+            0 => println("zero")
+            n => println("big {}", n)
+        }
+    }
+    if let whole @ Some(inner) = Some(7) { println("{:?} {}", whole, inner) }
+    let msg = match v.as_slice() {
+        all @ [_, _, ..] => format("{} items", all.len())
+        _ => "few".to_string()
+    }
+    println("{}", msg)
+    println("end")
+}

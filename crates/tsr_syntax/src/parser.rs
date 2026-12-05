@@ -1032,7 +1032,30 @@ impl<'a> Parser<'a> {
             K::KwMut => {
                 self.bump();
                 let name = self.ident()?;
-                PatKind::Ident { name, mutable: true }
+                if self.eat(K::At) {
+                    let sub = self.pat_no_or()?;
+                    PatKind::Bind { name, mutable: true, sub: Box::new(sub) }
+                } else {
+                    PatKind::Ident { name, mutable: true }
+                }
+            }
+            K::LBracket => {
+                self.bump();
+                let mut elems = vec![];
+                loop {
+                    while self.eat(K::Newline) {}
+                    if self.at(K::RBracket) {
+                        break;
+                    }
+                    elems.push(self.pat()?);
+                    while self.eat(K::Newline) {}
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                while self.eat(K::Newline) {}
+                self.expect(K::RBracket)?;
+                PatKind::Slice(elems)
             }
             K::Amp | K::AndAnd => {
                 let dbl = self.at(K::AndAnd);
@@ -1125,7 +1148,12 @@ impl<'a> Parser<'a> {
                     self.expect(K::RBrace)?;
                     PatKind::Struct { path, fields, rest }
                 } else if path.segments.len() == 1 && path.segments[0].args.is_none() && path.segments[0].ident.name != "Self" {
-                    PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                    if self.eat(K::At) {
+                        let sub = self.pat_no_or()?;
+                        PatKind::Bind { name: path.segments[0].ident.clone(), mutable: false, sub: Box::new(sub) }
+                    } else {
+                        PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                    }
                 } else {
                     PatKind::Path(path)
                 }

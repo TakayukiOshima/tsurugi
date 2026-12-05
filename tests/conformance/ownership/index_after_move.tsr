@@ -1,0 +1,7 @@
+// expect: error E3001
+// 配列をムーブした後は添字でも読めない
+fn main() {
+    let ns = ["a".to_string(), "b".to_string()]
+    let m = ns
+    println("{} {}", m[0], ns[1])
+}

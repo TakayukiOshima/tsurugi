@@ -1,0 +1,7 @@
+// expect: error E2042
+// スライスの長さは決まっていないので、let で [a, ..] とは分解できない（let … else を使う）
+fn main() {
+    let v = [1, 2].to_vec()
+    let [a, ..] = v.as_slice()
+    println("{}", a)
+}

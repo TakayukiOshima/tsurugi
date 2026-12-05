@@ -224,6 +224,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         return false;
     }
     match (p, k) {
+        // 束縛して照合するパターン `name @ pat`・`rest @ ..`（属性 `@derive` は名前の後には来ない）
+        (At, _) if matches!(pp, Some(Ident | RawIdent)) => true,
         (KwFn, LParen) => false,
         (a, Amp | Star | Minus | Bang | AndAnd) if is_keyword(a) => true,
         (_, Comma) | (_, Semi) => false,

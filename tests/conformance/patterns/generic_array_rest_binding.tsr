@@ -1,0 +1,9 @@
+// expect: error E2072
+// 長さが型引数の配列は、残りを束縛するパターンでは照合できない
+fn f[comptime N: usize](a: [N]i32) -> i32 {
+    match a {
+        [x, rest @ ..] => x
+        _ => 0
+    }
+}
+fn main() { println("{}", f([1, 2])) }

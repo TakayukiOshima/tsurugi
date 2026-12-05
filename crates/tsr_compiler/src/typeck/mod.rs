@@ -3012,6 +3012,12 @@ impl<'a> FnCtxt<'a> {
                 PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => stack.extend(ps.iter().copied()),
                 PatKind::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
                 PatKind::Ref(_, x) => stack.push(*x),
+                PatKind::Slice { prefix, rest, suffix } => {
+                    stack.extend(prefix.iter().chain(suffix.iter()).copied());
+                    if let Some(Some(r)) = rest {
+                        stack.push(*r);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3460,7 +3466,7 @@ impl<'a> FnCtxt<'a> {
         // マッチの省略記法：参照でない型のパターンが参照に当たったら暗黙に参照を外す
         let peels = matches!(
             pat.kind,
-            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Tuple(..) | PatKind::Path(_) | PatKind::Range { .. }
+            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Tuple(..) | PatKind::Path(_) | PatKind::Range { .. } | PatKind::Slice { .. }
         ) || matches!(&pat.kind, PatKind::Lit(l, _) if !matches!(l, Lit::Str(_)));
         if peels {
             let mut derefs = vec![];
@@ -3683,6 +3689,59 @@ impl<'a> FnCtxt<'a> {
             PatKind::Or(alts) => {
                 for a in alts {
                     self.check_pat(*a, &expected, bm);
+                }
+                expected.clone()
+            }
+            PatKind::Slice { prefix, rest, suffix } => {
+                let s = self.structurally_resolve(&expected, pat.span);
+                let n = prefix.len() + suffix.len();
+                let (elem, rest_ty) = match s.kind() {
+                    TyKind::Array(e, c) => {
+                        let rest_ty = match c {
+                            Const::Val(len) => {
+                                let ok = if rest.is_some() { n as u64 <= *len } else { n as u64 == *len };
+                                if !ok {
+                                    self.err(
+                                        Diagnostic::error("E2070", if rest.is_some() { "typeck-slice-pattern-len-min" } else { "typeck-slice-pattern-len" })
+                                            .arg("found", n)
+                                            .arg("expected", *len)
+                                            .span(pat.span),
+                                    );
+                                    Ty::error()
+                                } else {
+                                    Ty::new(TyKind::Array(e.clone(), Const::Val(len.saturating_sub(n as u64))))
+                                }
+                            }
+                            Const::Error => Ty::error(),
+                            _ => {
+                                // 長さが型引数の配列：`..` があり、残りを束縛しないときだけ照合できる
+                                if !matches!(rest, Some(None)) {
+                                    self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
+                                }
+                                Ty::error()
+                            }
+                        };
+                        (e.clone(), rest_ty)
+                    }
+                    TyKind::Slice(e) => (e.clone(), s.clone()),
+                    TyKind::Error => (Ty::error(), Ty::error()),
+                    _ => {
+                        self.err(Diagnostic::error("E2069", "typeck-slice-pattern-type").arg("ty", self.ty_str(&s)).span(pat.span));
+                        (Ty::error(), Ty::error())
+                    }
+                };
+                for x in prefix.iter().chain(suffix.iter()) {
+                    self.check_pat(*x, &elem, bm);
+                }
+                if let Some(Some(r)) = rest {
+                    // スライスの残り `[]T` は大きさが決まらないので、値では束縛できない（参照で照合する）
+                    let r_mut = matches!(&self.body.pat(*r).kind, PatKind::Binding { local, .. } if self.body.locals[*local as usize].mutable);
+                    if matches!(s.kind(), TyKind::Slice(_)) && (bm == BindingMode::ByValue || r_mut) {
+                        self.err(Diagnostic::error("E2071", "typeck-slice-rest-unsized").span(self.body.pat(*r).span));
+                        self.check_pat(*r, &Ty::error(), bm);
+                    } else {
+                        self.check_pat(*r, &rest_ty, bm);
+                    }
                 }
                 expected.clone()
             }
