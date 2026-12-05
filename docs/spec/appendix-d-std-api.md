@@ -1691,6 +1691,7 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn iter(&self) -> Iter[K, V]` — (キー, 値) の参照を返す反復子（順序は定めない）
 - `pub fn values(&self) -> Values[K, V]` — 値の参照を返す反復子
 - `pub fn clear(&mut self)` — すべての要素を取り除く
+- `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> ExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) で返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)` — 反復子の要素をすべて挿入する
 
@@ -1746,6 +1747,31 @@ pub struct VacantEntry['a, K: Hash + Eq, V]
 - `pub fn key(&self) -> &K`
 - `pub fn into_key(self) -> K` — 挿入せずにキーを取り戻す
 - `pub fn insert(self, v: V) -> &'a mut V` — v を挿入して、その可変参照を返す
+
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `fn extract_next[F: FnMut(&K, &mut V) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[(K, V)]` — 枠 i から先で、f が true を返す最初の要素を取り除いて返す。調べ終えた位置を i に残す
+- `fn extract_next_key[F: FnMut(&K) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[K]` — 枠 i から先で、f(キー) が true を返す最初の要素を取り除いてキーを返す
+
+```tsurugi
+pub struct ExtractIf['a, K: Hash + Eq, V, F]
+```
+HashMap.extract_if の反復子
+
+**`impl['a, K: Hash + Eq, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for ExtractIf['a, K, V, F]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+```tsurugi
+pub struct SetExtractIf['a, T: Hash + Eq, F]
+```
+HashSet.extract_if の反復子
+
+**`impl['a, T: Hash + Eq, F: FnMut(&T) -> bool] std.iter.Iterator for SetExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
 
 ```tsurugi
 pub struct Iter['a, K, V]
@@ -1817,6 +1843,7 @@ pub struct HashSet[T: Hash + Eq]
 - `pub fn clear(&mut self)`
 - `pub fn iter(&self) -> SetIter[T]`
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す値を取り除く
+- `pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> SetExtractIf['a, T, F]` — f が true を返す要素を取り除いて返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
 - `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]` — Vec などの反復できる値から作る
 - `pub fn union['a](&'a self, other: &'a HashSet[T]) -> Union['a, T]` — self か other の少なくとも一方にある値（和集合）
