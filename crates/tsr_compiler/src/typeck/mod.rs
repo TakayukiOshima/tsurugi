@@ -1884,16 +1884,30 @@ impl<'a> FnCtxt<'a> {
             }
         }
         // 2. 境界のトレイト（型引数）
+        // 同じ段では、値渡しの self を取るメソッドを &self・&mut self より先に選ぶ（Rust と同じ。
+        // 例：Range は Eq と Iterator を実装し、`r.eq(x)` は Iterator.eq になる）
+        let kind_rank = |tcx: &Tcx, m: DefId| match tcx.fn_sigs.get(&m).and_then(|x| x.self_kind) {
+            Some(SelfKind::Value) => 0u8,
+            Some(SelfKind::Ref) => 1,
+            _ => 2,
+        };
         let env_preds = self.env.preds.clone();
+        let mut env_hit: Option<(u8, DefId, Substs)> = None;
         for p in &env_preds {
             if p.self_ty() != *s {
                 continue;
             }
             if let Some((_, m)) = self.tcx.traits[&p.def].methods.iter().find(|(n, _)| n == name) {
                 if ok_kind(self.tcx, *m) {
-                    return Some((*m, p.substs.clone()));
+                    let r = kind_rank(self.tcx, *m);
+                    if env_hit.as_ref().map_or(true, |h| r < h.0) {
+                        env_hit = Some((r, *m, p.substs.clone()));
+                    }
                 }
             }
+        }
+        if let Some((_, m, ps)) = env_hit {
+            return Some((m, ps));
         }
         // 3. impl のあるトレイト
         let mut cands: Vec<(DefId, DefId)> = vec![];
@@ -1904,7 +1918,7 @@ impl<'a> FnCtxt<'a> {
                 }
             }
         }
-        cands.sort();
+        cands.sort_by_key(|(tr, m)| (kind_rank(self.tcx, *m), *tr, *m));
         let mut ambiguous_hit: Option<(DefId, Substs, InferTables)> = None;
         for (tr, m) in cands {
             let mut probe = self.inf.clone();
@@ -2600,7 +2614,12 @@ impl<'a> FnCtxt<'a> {
         // 整数リテラルの範囲（`0..4`）は型が未確定でも反復できる。
         // 整数型の Range / RangeInclusive の実装はすべて Item = T なので、要素型は T とし、
         // 実装の選択は整数の既定型が決まった後（単相化時）に行う。
-        let int_range_elem = match its.kind() {
+        // `for x in &mut r`（反復子の可変参照、`&mut I: Iterator`）も同じ
+        let range_ty = match its.kind() {
+            TyKind::Ref(_, Mutbl::Mut, inner) => self.shallow(inner),
+            _ => its.clone(),
+        };
+        let int_range_elem = match range_ty.kind() {
             TyKind::Adt(d, s) if Some(*d) == self.tcx.lang("Range") || Some(*d) == self.tcx.lang("RangeInclusive") => {
                 let a = self.shallow(&s[0].ty());
                 if matches!(a.kind(), TyKind::Infer(InferTy::Int(_))) {

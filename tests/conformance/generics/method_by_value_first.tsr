@@ -1,0 +1,8 @@
+// expect: ok
+// §5.7 同じ自動参照外しの段では、値渡しの self を取るメソッドを &self のものより先に選ぶ。
+// Range は Eq と Iterator を実装し、`(1..4).eq(v)` は Iterator.eq（要素ごとの比較）になる
+fn main() {
+    let v: Vec[i32] = [1, 2, 3].to_vec()
+    assert((1..4).eq(v), "Iterator.eq")
+    assert((1..4) == (1..4), "Eq の演算子は変わらない")
+}

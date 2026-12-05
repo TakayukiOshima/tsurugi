@@ -635,6 +635,9 @@ impl Tcx {
         }
         let impls = self.trait_impls.get(&trf.def)?;
         let mut seen = 0;
+        let mut uniform = vars.clone();
+        // 頭部で当てはまる impl がただ1つのときの、その関連型（推論変数を含む型でもよい）
+        let mut single: Option<(Ty, InferTables)> = None;
         for imp in impls {
             let id = &self.impls[imp];
             let Some(itr) = &id.trait_ref else { continue };
@@ -645,16 +648,29 @@ impl Tcx {
             }
             let Some(at) = id.assoc_tys.get(name) else { return None };
             let at = probe.resolve(&erase_regions(&subst(at, &fresh)));
-            vars.retain(|v| probe.resolve(v) == at);
-            if vars.is_empty() {
-                return None;
-            }
+            uniform.retain(|v| probe.resolve(v) == at);
             seen += 1;
+            single = if seen == 1 { Some((at, probe)) } else { None };
         }
-        if seen == 0 || vars.len() != 1 {
+        if seen >= 1 && uniform.len() == 1 {
+            return Some(uniform[0].clone());
+        }
+        // 例：`(1..10).into_iter()` の `Range[{integer}].IntoIter` は、頭部で当てはまる impl が
+        // `impl[I: Iterator] IntoIterator for I` だけで、その関連型 `I` は `Range[{integer}]` に決まる。
+        // 関連型が元の推論変数だけで書けるとき（impl の型引数が残らないとき）に限って使う
+        let (at, probe) = single?;
+        let roots: Vec<Ty> = vars.iter().map(|v| probe.resolve(v)).collect();
+        let mut ok = true;
+        at.walk(&mut |x| {
+            if matches!(x.kind(), TyKind::Infer(_)) && !roots.contains(x) || matches!(x.kind(), TyKind::Projection(..)) {
+                ok = false;
+            }
+        });
+        if !ok {
             return None;
         }
-        Some(vars[0].clone())
+        *inf = probe;
+        Some(at)
     }
 
     /// impl の頭部（`impl[…] Tr for Type` の型の形）だけで当てはまる impl がただ1つなら、その impl と型引数。

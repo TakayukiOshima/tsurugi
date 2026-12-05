@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.7 by_ref が返す可変参照を使っている間は、元の反復子を使えない
+fn main() {
+    let v: Vec[i32] = [1, 2, 3].to_vec()
+    let mut it = v.iter()
+    let r = it.by_ref()
+    let first = it.next()
+    println("{:?} {:?}", r.next(), first)
+}

@@ -181,12 +181,18 @@ trait Iterator {
     //               for_each find position to_vec collect sum product chain
     //               filter_map flat_map flatten take_while skip_while peekable
     //               min max min_by max_by min_by_key max_by_key
+    //               reduce find_map partition unzip scan inspect map_while fuse cycle
+    //               try_fold try_for_each by_ref copied cloned eq ne cmp lt le gt ge
+    //               is_sorted is_sorted_by is_sorted_by_key
 }
+impl[I: Iterator] Iterator for &mut I                // by_ref・for x in &mut it
 trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
 trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option[Self.Item]
-    fn rev(self) -> Rev[Self]                       // 既定メソッド
+    fn rev(self) -> Rev[Self]                       // 既定メソッド：rev nth_back rfind rfold
 }
+trait Extend[A] { fn extend_one(&mut self, item: A) }     // partition・unzip の集め先
+trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
 trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
 trait Sum[A] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
 trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
@@ -207,7 +213,14 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 12. `peekable()` は `Peekable[I]` を返す。`peek()` は次の要素の共有参照、`peek_mut()` は可変参照を取り出さずに返し（書き換えると次の `next` はその値を返す）、`next_if(f)` は次の要素が f を満たせば取り出し、`next_if_eq(&x)`（`Item: Eq`）は x と等しければ取り出す。`peek` の参照は反復子を可変で借りたままにする。
 13. `max()`・`min()`（`Self.Item: Ord`）は最大・最小の要素を `Option` で返す（空なら `None`）。等しいものが複数あれば、`max` 系は最後のもの、`min` 系は最初のものを返す。`max_by(cmp)`・`min_by(cmp)` は比較関数で、`max_by_key(f)`・`min_by_key(f)` は f の値（`K: Ord`）で比べる。`f64` などの `Ord` を実装しない型には `max_by`・`min_by` を使う。
 
-> **[v0.1 実装]** `enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
+14. `reduce(f)` は最初の要素を初期値として畳み込む（空なら `None`）。`find_map(f)` は f が `Some` を返す最初の値。`partition(f)` は f（`FnMut(&Self.Item) -> bool`）が `true` の要素と `false` の要素を、順序を保って2つの集まり（`B: Default + Extend[Self.Item]`。`Vec[T]`、`String` は `char`・`&str`・`String` から）に分ける。`unzip()` は組 `(A, Z)` の反復子を2つの集まりに分ける。集まりの型は受け取る側の型で決める（`let (a, b): (Vec[i32], Vec[i32]) = it.partition(f)`）。
+15. `scan(init, f)` は状態（f が `&mut St` で受け取る）を持ち回りながら f の `Some` の値を返し、f が `None` を返すと終わる。`inspect(f)` は各要素を f に参照で渡してからそのまま返す。`map_while(f)` は f が `Some` を返す間だけその値を返し、最初の `None` で終わる（以後は元の反復子を進めない）。`fuse()` は一度 `None` を返したら以後も `None` だけを返す（元の反復子を手放す）。`cycle()`（`Self: Clone`）は終わると最初の状態の複製からくり返す（空なら何も返さない）。`Clone` を実装するのは、整数の範囲、スライスの `iter`・`windows`・`chunks`、`str.chars()`、適合子 `enumerate`・`take`・`skip`・`step_by`・`zip`・`rev`・`chain`・`copied`・`cloned`・`fuse`・`cycle`（元の反復子が `Clone` のとき）。クロージャを持つ適合子（`map` など）は複製できない（E2020）。
+16. `try_fold(init, f)`・`try_for_each(f)` は f が失敗（`None`・`Err`）を返したらそこで止まってそれを返し、最後まで成功すれば `Some(値)`・`Ok(値)` を返す。成功と失敗の区別はトレイト `std.ops.Try`（`Option[T]`・`Result[T, E]` が実装する。`branch` は成功なら `Ok(値)`、失敗なら `Err(そのまま返す値)`）で決める。反復子を `&mut self` で使うので、止まった後も残りの要素を取り出せる。
+17. `by_ref()` は反復子の可変参照を返す。反復子の可変参照 `&mut I` も反復子（`DoubleEndedIterator` も）なので、`it.by_ref().take(3)`・`for x in &mut it` で一部を使い、残りを it から続けて使える。参照を使っている間は it を使えない（E3016）。
+18. `copied()`・`cloned()` は参照の要素（`&T`）をコピー（`T: Copy`）・複製（`T: Clone`）した値にする（元が `DoubleEndedIterator` なら末尾からも）。`eq(other)`・`ne`（`Item: Eq`）は2つの並びが同じ長さで要素がすべて等しいか、`cmp(other)`・`lt`・`le`・`gt`・`ge`（`Item: Ord`）は辞書式の比較（先に尽きた方が小さい）。other は要素の型が同じ `IntoIterator`。`is_sorted()`（`Item: Ord`）・`is_sorted_by(f)`（隣どうしの組すべてで f(前, 後) が `true`）・`is_sorted_by_key(f)` は並びが昇順か。
+19. `DoubleEndedIterator` の `nth_back(n)` は末尾から n 個飛ばした要素、`rfind(p)` は末尾から探した最初の要素、`rfold(init, f)` は末尾から畳み込んだ値。
+
+> **[v0.1 実装]** `copied`・`cloned` の適合子 `Copied['a, I, T]`・`Cloned['a, I, T]` は、要素の型 T を大きさ 0 の欄（`[0]&'a T`）で持つ（impl の型引数が self の型に現れる必要があるため）。`partition`・`unzip` は1要素ずつ `Extend.extend_one` で足す。`enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
 
 ## 13.8 メモリとポインタ
 

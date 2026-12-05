@@ -135,6 +135,7 @@ impl std.cmp.Ord for str {
     }
 }
 
+@derive(Clone)
 pub struct Chars['a] {
     b: &'a []u8
     /// まだ返していないバイトは i..end

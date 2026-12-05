@@ -171,3 +171,34 @@ impl[T] RangeBounds[T] for (Bound[T], Bound[T]) {
         }
     }
 }
+
+/// 成功の値を取り出せるか、途中で止めるべき失敗かを表す型（`Option`・`Result`）。`Iterator.try_fold`・`try_for_each` が使う
+pub trait Try {
+    type Output
+    /// 成功の値から作る（Some(v)・Ok(v)）
+    fn from_output(v: Self.Output) -> Self
+    /// 成功なら Ok(値)、失敗なら Err(そのまま返す値)
+    fn branch(self) -> Result[Self.Output, Self]
+}
+
+impl[T] Try for Option[T] {
+    type Output = T
+    fn from_output(v: T) -> Option[T] { Some(v) }
+    fn branch(self) -> Result[T, Option[T]] {
+        match self {
+            Some(v) => Ok(v)
+            None => Err(None)
+        }
+    }
+}
+
+impl[T, E] Try for Result[T, E] {
+    type Output = T
+    fn from_output(v: T) -> Result[T, E] { Ok(v) }
+    fn branch(self) -> Result[T, Result[T, E]] {
+        match self {
+            Ok(v) => Ok(v)
+            Err(e) => Err(Err(e))
+        }
+    }
+}
