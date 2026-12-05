@@ -156,6 +156,31 @@ impl[T] Vec[T] {
         self.len = at
         r
     }
+    /// 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items { self.push(x) }
+    }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。
+    /// 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。
+    /// 範囲が長さを超えるとパニック
+    @track_caller
+    pub fn drain['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> Drain['a, T] {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("Vec.drain: range {}..{} out of bounds for length {}", a, b, self.len) }
+        let tail_len = self.len - b
+        // 反復子が生きている間、len を a にしておく（反復子が手放されずに忘れられても、範囲と後ろの要素は二重に drop されない）
+        self.len = a
+        Drain { vec: self, idx: a, end: b, tail: b, tail_len: tail_len }
+    }
     /// 先頭の n 個の要素を取り除く
     pub fn drain_front(&mut self, n: usize) {
         let m = if n < self.len { n } else { self.len }
@@ -414,5 +439,58 @@ impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F] {
             }
         }
         self.vec.len = self.old_len - self.del
+    }
+}
+
+/// Vec.drain の反復子。まだ返していない要素は idx..end、後ろに残す要素は tail..tail + tail_len。
+/// 手放すときに残りを drop し、後ろの要素を vec.len の位置へ詰める
+pub struct Drain['a, T] {
+    vec: &'a mut Vec[T]
+    idx: usize
+    end: usize
+    tail: usize
+    tail_len: usize
+}
+
+impl['a, T] Drain['a, T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.end - self.idx }
+}
+
+impl['a, T] std.iter.Iterator for Drain['a, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        if self.idx >= self.end { return None }
+        let i = self.idx
+        self.idx += 1
+        // SAFETY: i は idx..end にあり、まだ読んでいない初期化済みの要素。idx を進めたので二度読まない
+        unsafe { Some(std.intrinsics.ptr_read(self.vec.ptr.add(i) as *const T)) }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Drain['a, T] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.idx >= self.end { return None }
+        self.end -= 1
+        // SAFETY: end を減らした後の添字は idx..元の end にあり、まだ読んでいない初期化済みの要素
+        unsafe { Some(std.intrinsics.ptr_read(self.vec.ptr.add(self.end) as *const T)) }
+    }
+}
+
+impl['a, T] std.ops.Drop for Drain['a, T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: idx..end はまだ読んでいない初期化済みの要素なので、ここで drop する
+            while self.idx < self.end {
+                std.intrinsics.drop_in_place(self.vec.ptr.add(self.idx))
+                self.idx += 1
+            }
+            // SAFETY: tail..tail + tail_len は残す初期化済みの要素で、vec.len 以降は空いている（重なりうるので copy）
+            let start = self.vec.len
+            if self.tail_len > 0 && self.tail != start {
+                std.intrinsics.copy(self.vec.ptr.add(self.tail) as *const T, self.vec.ptr.add(start), self.tail_len)
+            }
+            self.vec.len = start + self.tail_len
+        }
     }
 }

@@ -1388,6 +1388,8 @@ pub struct Vec[T]
 - `pub fn last_mut(&mut self) -> Option[&mut T]`
 - `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
 - `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)` — 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
+- `@track_caller pub fn drain['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> Drain['a, T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。 範囲が長さを超えるとパニック
 - `pub fn drain_front(&mut self, n: usize)` — 先頭の n 個の要素を取り除く
 
 **`impl[T] Vec[T]`**
@@ -1504,6 +1506,28 @@ Vec.extract_if の反復子。idx が次に調べる添字、del がここまで
 - `fn next(&mut self) -> Option[T]`
 
 **`impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Drain['a, T]
+```
+Vec.drain の反復子。まだ返していない要素は idx..end、後ろに残す要素は tail..tail + tail_len。 手放すときに残りを drop し、後ろの要素を vec.len の位置へ詰める
+
+**`impl['a, T] Drain['a, T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl['a, T] std.iter.Iterator for Drain['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Drain['a, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl['a, T] std.ops.Drop for Drain['a, T]`**
 
 - `fn drop(&mut self)`
 

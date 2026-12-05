@@ -1,0 +1,4 @@
+3
+panic at vec_drain_panic.tsr:5:5: Vec.drain: range 2..4 out of bounds for length 3
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
