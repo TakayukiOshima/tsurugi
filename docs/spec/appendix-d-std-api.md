@@ -1197,6 +1197,31 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 
 - `pub fn to_vec(&self) -> Vec[T]`
 
+**`impl[T] []T`**
+
+- `@track_caller pub fn windows['a](&'a self, n: usize) -> Windows['a, T]` — 長さ n の連続した部分スライスを、1つずつずらしながら先頭から返す反復子（重なりあり）。 長さが n 未満なら何も返さない。n が 0 ならパニック
+- `@track_caller pub fn chunks['a](&'a self, n: usize) -> Chunks['a, T]` — 長さ n ずつに区切った部分スライスを先頭から返す反復子（重なりなし）。最後の1つは n より短いことがある。 n が 0 ならパニック
+
+**`impl[T: std.clone.Clone] []Vec[T]`**
+
+- `pub fn concat(&self) -> Vec[T]`
+- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+
+**`impl['b, T: std.clone.Clone] []&'b []T`**
+
+- `pub fn concat(&self) -> Vec[T]`
+- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+
+**`impl['b] []&'b str`**
+
+- `pub fn concat(&self) -> String`
+- `pub fn join(&self, sep: &str) -> String`
+
+**`impl[] []String`**
+
+- `pub fn concat(&self) -> String`
+- `pub fn join(&self, sep: &str) -> String`
+
 **`impl[T: std.cmp.Eq] []T`**
 
 - `pub fn starts_with(&self, p: &[]T) -> bool`
@@ -1259,6 +1284,34 @@ pub struct IterMut['a, T]
 **`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
 
 - `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct Windows['a, T]
+```
+`windows` の反復子。まだ返していない窓の開始位置は i..end
+
+**`impl['a, T] std.iter.Iterator for Windows['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Windows['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct Chunks['a, T]
+```
+`chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
+
+**`impl['a, T] std.iter.Iterator for Chunks['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Chunks['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
 
 **`impl['a, T] std.iter.IntoIterator for &'a mut []T`**
 

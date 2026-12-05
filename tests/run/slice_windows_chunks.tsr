@@ -1,0 +1,59 @@
+// スライスの windows・chunks（部分スライスの反復子、両端から）と concat・join（§13.6）
+fn main() {
+    let v: Vec[i32] = [1, 2, 3, 4, 5].to_vec()
+    let s = v.as_slice()
+
+    // windows：重なりのある長さ n の窓
+    for w in s.windows(2) { println("{:?}", w) }
+    println("{}", s.windows(5).count())
+    println("{}", s.windows(6).count())
+    for w in s.windows(3).rev() { println("rev {:?}", w) }
+
+    // chunks：重なりなしで n ずつ。最後は短いことがある
+    for c in s.chunks(2) { println("{:?}", c) }
+    for c in s.chunks(2).rev() { println("rev {:?}", c) }
+    for c in s.chunks(7) { println("{:?}", c) }
+    let full: Vec[&[]i32] = s.chunks(5).collect()
+    println("{:?}", full)
+
+    // 両端から交互に
+    let mut it = s.chunks(2)
+    println("{:?} {:?} {:?} {:?}", it.next_back(), it.next(), it.next_back(), it.next())
+    let mut w = s.windows(2)
+    println("{:?} {:?} {}", w.next(), w.next_back(), w.count())
+    let six: Vec[i32] = (0..6).collect()
+    let back: Vec[&[]i32] = six.as_slice().chunks(3).rev().collect()
+    println("{:?}", back)
+
+    // 空スライス
+    let e: Vec[i32] = Vec.new()
+    println("{} {}", e.as_slice().windows(1).count(), e.as_slice().chunks(3).count())
+
+    // 他のアダプタと組み合わせる
+    let sums: Vec[i32] = s.windows(3).map(|w| w[0] + w[1] + w[2]).collect()
+    println("{:?}", sums)
+    let lens: Vec[usize] = s.chunks(2).map(|c| c.len()).collect()
+    println("{:?}", lens)
+
+    // concat・join（Vec・部分スライスの並び）
+    let vs: Vec[Vec[i32]] = [[1, 2].to_vec(), Vec.new(), [3].to_vec()].to_vec()
+    println("{:?}", vs.as_slice().concat())
+    println("{:?}", vs.as_slice().join(&[0, 0]))
+    let parts: Vec[&[]i32] = s.chunks(2).collect()
+    println("{:?}", parts.as_slice().concat())
+    println("{:?}", parts.as_slice().join(&[9]))
+    let names: Vec[Vec[String]] = [[String.from("a")].to_vec(), [String.from("b"), String.from("c")].to_vec()].to_vec()
+    println("{:?}", names.as_slice().join(&[String.from("|")]))
+
+    // concat・join（文字列の並び）
+    let words: Vec[&str] = ["a", "bc", "def"].to_vec()
+    println("{}", words.as_slice().concat())
+    println("{}", words.as_slice().join(", "))
+    let owned: Vec[String] = [String.from("x"), String.from("yy")].to_vec()
+    println("{}", owned.as_slice().join("-"))
+    println("{}", owned.as_slice().concat())
+    let none: Vec[String] = Vec.new()
+    println("[{}]", none.as_slice().join(","))
+    let one: Vec[&str] = ["solo"].to_vec()
+    println("{}", one.as_slice().join(" + "))
+}

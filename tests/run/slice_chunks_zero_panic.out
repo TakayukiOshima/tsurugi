@@ -1,0 +1,4 @@
+1
+panic at slice_chunks_zero_panic.tsr:5:13: chunks: size must be non-zero
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
