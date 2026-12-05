@@ -1,0 +1,7 @@
+// expect: error E3003
+// chunks の部分スライスは元のベクタより長く生きられない（§13.6）
+fn first_chunk() -> &'static []i32 {
+    let v: Vec[i32] = [1, 2, 3].to_vec()
+    v.chunks(2).next().unwrap()
+}
+fn main() { println("{:?}", first_chunk()) }

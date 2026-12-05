@@ -148,6 +148,95 @@ impl[T: std.clone.Clone] []T {
     pub fn to_vec(&self) -> Vec[T] { Vec.from_slice(self) }
 }
 
+impl[T] []T {
+    /// 長さ n の連続した部分スライスを、1つずつずらしながら先頭から返す反復子（重なりあり）。
+    /// 長さが n 未満なら何も返さない。n が 0 ならパニック
+    @track_caller
+    pub fn windows['a](&'a self, n: usize) -> Windows['a, T] {
+        if n == 0 { panic("windows: size must be non-zero") }
+        let cnt = if self.len() >= n { self.len() - n + 1 } else { 0 }
+        Windows { s: self, n: n, i: 0, end: cnt }
+    }
+    /// 長さ n ずつに区切った部分スライスを先頭から返す反復子（重なりなし）。最後の1つは n より短いことがある。
+    /// n が 0 ならパニック
+    @track_caller
+    pub fn chunks['a](&'a self, n: usize) -> Chunks['a, T] {
+        if n == 0 { panic("chunks: size must be non-zero") }
+        Chunks { s: self, n: n, i: 0, end: self.len() }
+    }
+}
+
+/// 部分スライスをつなげる（`[]Vec[T]`・`[]&[]T`）。join は区切り sep を間に挟む
+impl[T: std.clone.Clone] []Vec[T] {
+    pub fn concat(&self) -> Vec[T] {
+        let mut out = Vec.new()
+        for v in self.iter() { out.extend_from_slice(v.as_slice()) }
+        out
+    }
+    pub fn join(&self, sep: &[]T) -> Vec[T] {
+        let mut out = Vec.new()
+        let mut first = true
+        for v in self.iter() {
+            if !first { out.extend_from_slice(sep) }
+            first = false
+            out.extend_from_slice(v.as_slice())
+        }
+        out
+    }
+}
+impl['b, T: std.clone.Clone] []&'b []T {
+    pub fn concat(&self) -> Vec[T] {
+        let mut out = Vec.new()
+        for v in self.iter() { out.extend_from_slice(*v) }
+        out
+    }
+    pub fn join(&self, sep: &[]T) -> Vec[T] {
+        let mut out = Vec.new()
+        let mut first = true
+        for v in self.iter() {
+            if !first { out.extend_from_slice(sep) }
+            first = false
+            out.extend_from_slice(*v)
+        }
+        out
+    }
+}
+/// 文字列をつなげる（`[]&str`・`[]String`）。join は区切り sep を間に挟む
+impl['b] []&'b str {
+    pub fn concat(&self) -> String {
+        let mut out = String.new()
+        for x in self.iter() { out.push_str(*x) }
+        out
+    }
+    pub fn join(&self, sep: &str) -> String {
+        let mut out = String.new()
+        let mut first = true
+        for x in self.iter() {
+            if !first { out.push_str(sep) }
+            first = false
+            out.push_str(*x)
+        }
+        out
+    }
+}
+impl[] []String {
+    pub fn concat(&self) -> String {
+        let mut out = String.new()
+        for x in self.iter() { out.push_str(x.as_str()) }
+        out
+    }
+    pub fn join(&self, sep: &str) -> String {
+        let mut out = String.new()
+        let mut first = true
+        for x in self.iter() {
+            if !first { out.push_str(sep) }
+            first = false
+            out.push_str(x.as_str())
+        }
+        out
+    }
+}
+
 impl[T: std.cmp.Eq] []T {
     pub fn starts_with(&self, p: &[]T) -> bool {
         p.len() <= self.len() && &self[0..p.len()] == p
@@ -293,6 +382,64 @@ impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T] {
         } else {
             None
         }
+    }
+}
+
+/// `windows` の反復子。まだ返していない窓の開始位置は i..end
+pub struct Windows['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for Windows['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        self.i += 1
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Windows['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        self.end -= 1
+        let a = self.end
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+/// `chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
+pub struct Chunks['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for Chunks['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        let b = if self.end - a > self.n { a + self.n } else { self.end }
+        self.i = b
+        Some(&self.s[a..b])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Chunks['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        // 末尾の区切りは、先頭から n ごとに区切った最後のもの（短いことがある）
+        let rem = (self.end - self.i) % self.n
+        let a = if rem == 0 { self.end - self.n } else { self.end - rem }
+        let b = self.end
+        self.end = a
+        Some(&self.s[a..b])
     }
 }
 
