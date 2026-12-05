@@ -1927,8 +1927,9 @@ pub struct VecDeque[T]
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn capacity(&self) -> usize`
-- `fn phys(&self, i: usize) -> usize` — 論理的な位置 i（0 が先頭）の枠の位置
-- `fn resize_buf(&mut self, n: usize)` — 容量を n にして、要素を先頭から詰め直す
+- `fn phys(&self, i: usize) -> usize` — 論理的な位置 i（0 が先頭、i < cap）の物理位置
+- `fn raw_slice(&self, a: usize, n: usize) -> &[]T` — 物理位置 a から n 個（折り返さない範囲）の共有スライス
+- `fn grow_to(&mut self, n: usize)` — 容量を n 以上にする。折り返していた部分は、広げた領域の続きへ移して並びを保つ
 - `fn grow_if_full(&mut self)`
 - `pub fn push_back(&mut self, v: T)`
 - `pub fn push_front(&mut self, v: T)`
@@ -1948,11 +1949,18 @@ pub struct VecDeque[T]
 - `pub fn rotate_left(&mut self, n: usize)` — 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
 - `pub fn rotate_right(&mut self, n: usize)` — 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く（順序は保つ）
+- `pub fn as_slices(&self) -> (&[]T, &[]T)` — 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
+- `pub fn as_mut_slices(&mut self) -> (&mut []T, &mut []T)` — as_slices の可変版
+- `pub fn make_contiguous(&mut self) -> &mut []T` — 要素を領域の先頭から連続して並べ直し、その全体を1つの可変スライスとして返す。 折り返していれば O(n)（容量と同じ大きさの領域を新しく確保して移す）、折り返していなければ O(1)
 - `pub fn iter(&self) -> DequeIter[T]`
 - `pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T]`
 - `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
 - `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
 - `pub fn into_vec(mut self) -> Vec[T]` — 先頭から順に並べた Vec にする
+
+**`impl[T] std.ops.Drop for VecDeque[T]`**
+
+- `fn drop(&mut self)`
 
 **`impl[T: Eq] VecDeque[T]`**
 
@@ -2101,6 +2109,7 @@ pub struct BTreeMap[K: Ord, V]
 - `pub fn keys(&self) -> BTreeKeys[K, V]`
 - `pub fn values(&self) -> BTreeValues[K, V]`
 - `pub fn iter_mut['a](&'a mut self) -> BTreeIterMut['a, K, V]` — キーの昇順に (&K, &mut V) を返す反復子。値だけを書き換えられる
+- `pub fn range_mut['a, R: std.ops.RangeBounds[K]](&'a mut self, r: R) -> BTreeRangeMut['a, K, V, R]` — キーが範囲 r に入る要素を昇順に (&K, &mut V) で返す反復子
 - `pub fn values_mut['a](&'a mut self) -> BTreeValuesMut['a, K, V]` — 値の可変参照をキーの昇順に返す反復子
 - `fn split_full_root(&mut self)` — 根が満杯なら、新しい根の下で2つに分けておく（木の高さが1つ増える）。挿入の前に呼ぶ
 - `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
@@ -2210,7 +2219,21 @@ BTreeMap の要素をキーの昇順に (&K, &mut V) で返す反復子
 
 - `fn push_node(&mut self, n: &'a mut BNode[K, V])` — 節を3つの反復子に分けて積む（それぞれ別のフィールドを借りるので同時に持てる）
 
+**`impl['a, K: Ord, V] BTreeIterMut['a, K, V]`**
+
+- `fn seek(&mut self, n: &'a mut BNode[K, V], b: Bound[&K])` — 下限 b を満たす最初のキーの手前まで降りる。各節の反復子を、飛ばすキーと子の分だけ進めて積む
+
 **`impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
+
+```tsurugi
+pub struct BTreeRangeMut['a, K, V, R]
+```
+BTreeMap.range_mut の反復子
+
+**`impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRangeMut['a, K, V, R]`**
 
 - `type Item = (&'a K, &'a mut V)`
 - `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
