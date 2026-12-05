@@ -1,0 +1,7 @@
+// Vec.extract_if の範囲が長さを超えるとパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+fn main() {
+    let mut v: Vec[String] = ["a", "b", "c"].iter().map(|x| x.to_string()).to_vec()
+    println("{}", v.len())
+    let _ = v.extract_if(1..5, |_| true).count()
+    println("unreachable")
+}

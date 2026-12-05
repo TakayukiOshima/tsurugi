@@ -1288,6 +1288,7 @@ pub struct Vec[T]
 **`impl[T] Vec[T]`**
 
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）
+- `@track_caller pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> ExtractIf['a, T, F]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素のうち f が true を返すものを取り除いて 先頭から返す反復子。残す要素は順序を保って前へ詰める。f は要素を `&mut` で受け取るので、残す要素を 書き換えられる。反復子が進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
 - `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)` — 比較関数で並べ替える（安定）
 - `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
@@ -1382,6 +1383,20 @@ pub struct IntoIter[T]
 - `type Item = &'a T`
 - `type IntoIter = std.slice.Iter['a, T]`
 - `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+```tsurugi
+pub struct ExtractIf['a, T, F]
+```
+Vec.extract_if の反復子。idx が次に調べる添字、del がここまでに取り除いた個数で、 残す要素は del だけ前へ詰める。vec.len は手放すときに戻す
+
+**`impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for ExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
 
 ## `std.boxed`
 

@@ -1,0 +1,47 @@
+// Vec.extract_if：範囲の要素のうち条件に合うものを取り除いて先頭から返す遅延反復子（§13.6）
+fn main() {
+    // 偶数を取り出し、残す要素は 10 倍に書き換える
+    let mut v: Vec[i32] = (0..10).to_vec()
+    let even: Vec[i32] = v.extract_if(.., |x| { if *x % 2 == 0 { true } else { *x *= 10; false } }).to_vec()
+    println("{:?} {:?}", even, v)
+
+    // 範囲を限る：範囲の外は調べない
+    let mut w: Vec[i32] = (0..10).to_vec()
+    let mid: Vec[i32] = w.extract_if(2..8, |x| *x % 3 == 0).to_vec()
+    println("{:?} {:?}", mid, w)
+    let tail: Vec[i32] = w.extract_if(5.., |_| true).to_vec()
+    println("{:?} {:?}", tail, w)
+    let head: Vec[i32] = w.extract_if(..=1, |_| true).to_vec()
+    println("{:?} {:?}", head, w)
+
+    // 途中で手放すと、まだ調べていない要素は残る（順序も保つ）
+    let mut s: Vec[String] = ["a", "bb", "c", "dd", "e", "ff"].iter().map(|x| x.to_string()).to_vec()
+    {
+        let mut it = s.extract_if(.., |x| x.len() == 2)
+        println("{:?}", it.next())
+    }
+    println("{:?} {}", s, s.len())
+    // 取り出した要素を受け取らずに捨てても、要素は正しく解放される
+    let n = s.extract_if(.., |x| x.len() == 1).count()
+    println("{} {:?}", n, s)
+    s.push("g".to_string())
+    println("{:?}", s)
+
+    // 何も取り出さない・空の範囲
+    let mut e: Vec[i32] = [1, 2, 3].to_vec()
+    let c1 = e.extract_if(.., |_| false).count()
+    let c2 = e.extract_if(1..1, |_| true).count()
+    println("{} {}", c1, c2)
+    println("{:?}", e)
+
+    // 大きめの配列で retain と一致する
+    let mut big: Vec[u64] = Vec.new()
+    let mut x = 7u64
+    for _ in 0..300 { x = (x * 1103515245 + 12345) % 2147483648; big.push(x % 97) }
+    let mut kept = big.clone()
+    kept.retain(|y| *y % 5 != 0)
+    let mut taken: Vec[u64] = big.iter().filter(|y| **y % 5 == 0).map(|y| *y).to_vec()
+    let got: Vec[u64] = big.extract_if(.., |y| *y % 5 == 0).to_vec()
+    println("{} {}", got == taken, big == kept)
+    taken.clear()
+}

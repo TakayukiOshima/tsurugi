@@ -186,6 +186,27 @@ impl[T] Vec[T] {
         }
         self.truncate(keep)
     }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素のうち f が true を返すものを取り除いて
+    /// 先頭から返す反復子。残す要素は順序を保って前へ詰める。f は要素を `&mut` で受け取るので、残す要素を
+    /// 書き換えられる。反復子が進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+    @track_caller
+    pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> ExtractIf['a, T, F] {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("Vec.extract_if: range {}..{} out of bounds for length {}", a, b, self.len) }
+        let old_len = self.len
+        // 反復子が生きている間、len を 0 にしておく（反復子が手放されずに忘れられても二重に drop されない）
+        self.len = 0
+        ExtractIf { vec: self, idx: a, end: b, del: 0, old_len: old_len, pred: f }
+    }
     /// 比較関数で並べ替える（安定）
     pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F) { self.as_mut_slice().sort_by(cmp) }
     pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_key(key) }
@@ -338,3 +359,51 @@ unsafe impl[T: Send] std.marker.Send for Vec[T] {}
 unsafe impl[T: Share] std.marker.Share for Vec[T] {}
 unsafe impl[T: Send] std.marker.Send for IntoIter[T] {}
 unsafe impl[T: Share] std.marker.Share for IntoIter[T] {}
+
+/// Vec.extract_if の反復子。idx が次に調べる添字、del がここまでに取り除いた個数で、
+/// 残す要素は del だけ前へ詰める。vec.len は手放すときに戻す
+pub struct ExtractIf['a, T, F] {
+    vec: &'a mut Vec[T]
+    idx: usize
+    end: usize
+    del: usize
+    old_len: usize
+    pred: F
+}
+
+impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for ExtractIf['a, T, F] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        while self.idx < self.end {
+            let i = self.idx
+            unsafe {
+                // SAFETY: i < end <= old_len で、添字 i の要素はまだ調べておらず初期化済み。
+                // 取り出すときは idx を進めるので二度読まない。残すときは空いた添字 i - del へ移す
+                let p = self.vec.ptr.add(i)
+                let take = (self.pred)(&mut *p)
+                self.idx = i + 1
+                if take {
+                    self.del += 1
+                    return Some(std.intrinsics.ptr_read(p as *const T))
+                }
+                if self.del > 0 {
+                    std.intrinsics.copy_nonoverlapping(p as *const T, self.vec.ptr.add(i - self.del), 1)
+                }
+            }
+        }
+        None
+    }
+}
+
+impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F] {
+    fn drop(&mut self) {
+        let n = self.old_len - self.idx
+        if self.del > 0 && n > 0 {
+            unsafe {
+                // SAFETY: idx..old_len はまだ調べていない初期化済みの要素で、空いた idx - del 以降へ詰める（重なりうるので copy）
+                std.intrinsics.copy(self.vec.ptr.add(self.idx) as *const T, self.vec.ptr.add(self.idx - self.del), n)
+            }
+        }
+        self.vec.len = self.old_len - self.del
+    }
+}
