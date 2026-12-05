@@ -2174,6 +2174,7 @@ pub struct BTreeMap[K: Ord, V]
 - `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
 - `pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)]` — キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log² n)（k は取り除く数）
 - `fn extract_bounds(&mut self, lo: Bound[&K], hi: Bound[&K]) -> Vec[(K, V)]` — 下限 lo・上限 hi の間の要素をすべて取り除き、キーの昇順の Vec で返す
+- `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> BTreeExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) をキーの昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る
 - `pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V]` — キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
 - `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
 - `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
@@ -2299,6 +2300,34 @@ BTreeMap.range_mut の反復子
 - `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
 
 ```tsurugi
+pub struct BTreeExtractIf['a, K: Ord, V, F]
+```
+BTreeMap.extract_if の反復子。調べる前の要素を rest に移しておき、残す要素は昇順に表へ戻す。 手放すときに、まだ調べていない要素を表へ戻す
+
+**`impl['a, K: Ord, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for BTreeExtractIf['a, K, V, F]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl['a, K: Ord, V, F] std.ops.Drop for BTreeExtractIf['a, K, V, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct BTreeSetExtractIf['a, T: Ord, F]
+```
+BTreeSet.extract_if の反復子
+
+**`impl['a, T: Ord, F: FnMut(&T) -> bool] std.iter.Iterator for BTreeSetExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: Ord, F] std.ops.Drop for BTreeSetExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
 pub struct BTreeValuesMut['a, K, V]
 ```
 BTreeMap の値の可変参照をキーの昇順に返す反復子
@@ -2378,6 +2407,7 @@ pub struct BTreeSet[T: Ord]
 - `pub fn iter(&self) -> BTreeKeys[T, ()]`
 - `pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R]` — 範囲 r に入る要素を昇順に返す反復子
 - `pub fn append(&mut self, other: &mut BTreeSet[T])` — other の要素をすべて移す。other は空になる
+- `pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> BTreeSetExtractIf['a, T, F]` — f が true を返す要素を取り除いて昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る
 - `pub fn split_off(&mut self, x: &T) -> BTreeSet[T]` — x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
 - `pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T]` — 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
 - `pub fn range_mut['a, R: std.ops.RangeBounds[T]](&'a mut self, r: R) -> BTreeSetRangeMut['a, T]` — 範囲 r に入る要素を書き換えるための入れ物を返す。要素はいったん集合から取り除かれ、 入れ物（`iter_mut`・`&mut []T` として）で書き換えたあと、入れ物を手放すときに挿入し直されて順序が保たれる （書き換えで等しくなった要素は1つにまとまる）。O(k log n)
