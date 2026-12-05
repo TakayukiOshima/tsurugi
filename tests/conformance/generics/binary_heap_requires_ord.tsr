@@ -1,0 +1,9 @@
+// expect: error E2020
+// §13.6 BinaryHeap の要素は Ord を実装しなければならない
+use std.collections.BinaryHeap
+@derive(Eq)
+struct Job { id: i32 }
+fn main() {
+    let mut h = BinaryHeap.new()
+    h.push(Job { id: 1 })
+}

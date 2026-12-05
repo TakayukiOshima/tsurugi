@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6 HashMap.entry の結果は表を可変で借りるので、使い終わるまで表を読めない
+use std.collections.HashMap
+fn main() {
+    let mut m: HashMap[i32, i32] = HashMap.new()
+    let v = m.entry(1).or_insert(0)
+    let n = m.len()
+    *v += n as i32
+}

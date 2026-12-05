@@ -1,0 +1,43 @@
+// HashMap.entry：Occupied と Vacant、or_insert・or_default・and_modify（§13.6）
+use std.collections.HashMap
+use std.collections.Entry
+
+fn main() {
+    let mut m: HashMap[String, i64] = HashMap.new()
+    for w in "the cat and the dog and the bird".split(" ") {
+        *m.entry(w.to_string()).or_insert(0) += 1
+    }
+    let mut v: Vec[(&String, &i64)] = m.iter().to_vec()
+    v.sort_by(|a, b| a.0.cmp(b.0))
+    println("{:?}", v)
+    let mut g: HashMap[i32, Vec[i32]] = HashMap.new()
+    for i in 0..20 { g.entry(i % 3).or_default().push(i) }
+    println("{:?} {:?}", g.get(&0), g.get(&2))
+    m.entry("cat".to_string()).and_modify(|x| *x += 100).or_insert(7)
+    m.entry("cow".to_string()).and_modify(|x| *x += 100).or_insert(7)
+    println("{:?} {:?}", m.get(&"cat".to_string()), m.get(&"cow".to_string()))
+    let n = m.entry("zebra".to_string()).or_insert_with(|| 42)
+    *n += 1
+    println("{:?}", m.get(&"zebra".to_string()))
+    let l = *m.entry("lion".to_string()).or_insert_with_key(|k| k.len() as i64)
+    println("{}", l)
+    match m.entry("the".to_string()) {
+        Entry.Occupied(mut o) => {
+            println("occ {} {}", o.key(), o.get())
+            let old = o.insert(-1)
+            println("old {} now {}", old, o.get())
+            println("removed {}", o.remove())
+        }
+        Entry.Vacant(_) => println("vacant")
+    }
+    match m.entry("nope".to_string()) {
+        Entry.Occupied(_) => println("occ")
+        Entry.Vacant(e) => { println("vacant {}", e.key()); println("key {}", e.into_key()) }
+    }
+    println("{} {}", m.contains_key(&"the".to_string()), m.len())
+    let mut big: HashMap[i64, i64] = HashMap.new()
+    for i in 0..5000i64 { *big.entry(i % 777).or_insert(0) += i }
+    let mut tot = 0i64
+    for (_, v) in &big { tot += *v }
+    println("{} {}", big.len(), tot)
+}

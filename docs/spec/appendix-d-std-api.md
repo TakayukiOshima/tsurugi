@@ -182,6 +182,16 @@ pub fn min[T: Ord](a: T, b: T) -> T
 
 - `fn cmp(&self, other: &(A, B)) -> Ordering`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Reverse[T](pub T)
+```
+順序を逆にする包み。`BinaryHeap[Reverse[T]]` は最小値から取り出すヒープになる
+
+**`impl[T: Ord] Ord for Reverse[T]`**
+
+- `fn cmp(&self, other: &Reverse[T]) -> Ordering`
+
 ## `std.clone`
 
 ```tsurugi
@@ -1688,6 +1698,55 @@ pub struct HashMap[K: Hash + Eq, V]
 
 - `fn default() -> HashMap[K, V]`
 
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `fn find_slot(&self, k: &K) -> Option[usize]` — k のある枠の位置
+- `fn insert_absent(&mut self, k: K, v: V) -> usize` — 入っていないと分かっているキーを挿入し、その枠の位置を返す
+- `pub fn entry['a](&'a mut self, k: K) -> Entry['a, K, V]` — k の入口。あれば Entry.Occupied、なければ Entry.Vacant を返し、探索1回で調べて書き換えられる
+
+```tsurugi
+pub enum Entry['a, K: Hash + Eq, V]
+```
+HashMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+
+**`impl['a, K: Hash + Eq, V] Entry['a, K, V]`**
+
+- `pub fn or_insert(self, v: V) -> &'a mut V` — あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+- `pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V` — なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+- `pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V` — なければ f(&key) の値を挿入する
+- `pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> Entry['a, K, V]` — あれば f で値を書き換える。Entry をそのまま返すので or_insert などを続けられる
+- `pub fn key(&self) -> &K`
+
+**`impl['a, K: Hash + Eq, V: std.default.Default] Entry['a, K, V]`**
+
+- `pub fn or_default(self) -> &'a mut V` — なければ V.default() を挿入する
+
+```tsurugi
+pub struct OccupiedEntry['a, K: Hash + Eq, V]
+```
+キーがある入口。枠の位置を覚えている
+
+**`impl['a, K: Hash + Eq, V] OccupiedEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn get(&self) -> &V`
+- `pub fn get_mut(&mut self) -> &mut V`
+- `pub fn into_mut(self) -> &'a mut V` — 表を借りている間ずっと使える、値への可変参照にする
+- `pub fn insert(&mut self, v: V) -> V` — 値を置き換えて古い値を返す
+- `pub fn remove(self) -> V` — 取り除いて値を返す
+- `pub fn remove_entry(self) -> (K, V)` — 取り除いてキーと値を返す
+
+```tsurugi
+pub struct VacantEntry['a, K: Hash + Eq, V]
+```
+キーがない入口。挿入するキーを持っている
+
+**`impl['a, K: Hash + Eq, V] VacantEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn into_key(self) -> K` — 挿入せずにキーを取り戻す
+- `pub fn insert(self, v: V) -> &'a mut V` — v を挿入して、その可変参照を返す
+
 ```tsurugi
 pub struct Iter['a, K, V]
 ```
@@ -2220,6 +2279,84 @@ BTreeSet の要素を昇順に値で返す反復子
 - `type Item = &'a T`
 - `type IntoIter = BTreeKeys['a, T, ()]`
 - `fn into_iter(self) -> BTreeKeys['a, T, ()]`
+
+```tsurugi
+pub struct BinaryHeap[T: Ord]
+```
+最大値を先に取り出す優先度付きキュー（2分ヒープ）。`T: Ord`。 push・pop は O(log n)、peek は O(1)。最小値から取り出すには `std.cmp.Reverse` で包む
+
+**`impl[T: Ord] BinaryHeap[T]`**
+
+- `pub fn new() -> BinaryHeap[T]`
+- `pub fn with_capacity(n: usize) -> BinaryHeap[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `fn sift_up(&mut self, i: usize)` — 位置 i の要素を、親より大きい間だけ上へ動かす
+- `fn sift_down(&mut self, i: usize, n: usize)` — 位置 i の要素を、大きい方の子より小さい間だけ下へ動かす（先頭 n 個の範囲で）
+- `fn rebuild(&mut self)` — 全体をヒープの順に並べ直す。O(n)
+- `pub fn push(&mut self, x: T)`
+- `pub fn pop(&mut self) -> Option[T]` — 最大の要素を取り除いて返す
+- `pub fn peek(&self) -> Option[&T]` — 最大の要素
+- `pub fn peek_mut['a](&'a mut self) -> Option[PeekMut['a, T]]` — 最大の要素への可変参照の代わり。PeekMut を手放すときにヒープの順を直す
+- `pub fn iter(&self) -> std.slice.Iter[T]` — 順序を定めない要素の参照の反復子
+- `pub fn into_vec(self) -> Vec[T]` — 中身の Vec（順序はヒープの内部の並び）
+- `pub fn into_sorted_vec(mut self) -> Vec[T]` — 昇順に並べた Vec。O(n log n)
+- `pub fn append(&mut self, other: &mut BinaryHeap[T])` — other の要素をすべて移す。other は空になる
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F)` — f が false を返す要素を取り除く
+- `pub fn drain(&mut self) -> std.vec.IntoIter[T]` — すべての要素を取り出す（順序は定めない）。ヒープは空になる
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
+
+**`impl[T: Ord] std.default.Default for BinaryHeap[T]`**
+
+- `fn default() -> BinaryHeap[T]`
+
+**`impl[T: Ord + std.clone.Clone] std.clone.Clone for BinaryHeap[T]`**
+
+- `fn clone(&self) -> BinaryHeap[T]`
+
+**`impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BinaryHeap[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T]`**
+
+- `fn from(v: Vec[T]) -> BinaryHeap[T]` — Vec をそのままヒープの順に並べ直す。O(n)
+
+**`impl[T: Ord] std.iter.IntoIterator for BinaryHeap[T]`**
+
+- `type Item = T`
+- `type IntoIter = std.vec.IntoIter[T]`
+- `fn into_iter(self) -> std.vec.IntoIter[T]`
+
+**`impl['a, T: Ord] std.iter.IntoIterator for &'a BinaryHeap[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = std.slice.Iter['a, T]`
+- `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+```tsurugi
+pub struct PeekMut['a, T: Ord]
+```
+BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放すときに位置を直す
+
+**`impl['a, T: Ord] PeekMut['a, T]`**
+
+- `pub fn pop(mut self) -> T` — 最大の要素を取り除いて返す
+
+**`impl['a, T: Ord] std.ops.Deref for PeekMut['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T: Ord] std.ops.DerefMut for PeekMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T: Ord] std.ops.Drop for PeekMut['a, T]`**
+
+- `fn drop(&mut self)`
 
 ## `std.error`
 
