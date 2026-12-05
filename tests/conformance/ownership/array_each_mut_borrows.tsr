@@ -1,0 +1,8 @@
+// expect: error E3016
+// each_mut の可変参照を使っている間は、配列を読めない
+fn main() {
+    let mut a = [1, 2, 3]
+    let r = a.each_mut()
+    let x = a[0]
+    *r[1] = x
+}

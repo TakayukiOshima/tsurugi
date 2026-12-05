@@ -1,0 +1,7 @@
+// expect: error E2036
+// 配列の Clone は要素の Clone を要する（要素が Clone でなければ clone メソッドがない）
+struct P { x: i32 }
+fn main() {
+    let a = [P { x: 1 }, P { x: 2 }]
+    let b = a.clone()
+}

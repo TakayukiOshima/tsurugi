@@ -139,6 +139,7 @@ fn main() { assert(tsr_add(1, 2) == 3) }
 | `ptr_read`・`ptr_write`・`copy`・`copy_nonoverlapping` | unsafe | 生ポインタを通した読み書き・複製 |
 | `drop_in_place(p)` | unsafe | `*p` を drop する |
 | `transmute[T, U](v)` | unsafe | ビット列の再解釈（大きさが同じであること） |
+| `uninit[T]()` | unsafe | 中身を書いていない `T` の値（配列を要素ごとに作るため）。読む前にすべてを書き、書く前に drop してはならない。コンパイル時の評価では 0 で埋めた値になる |
 | `slice_from_raw_parts(p, len)` | unsafe | 生ポインタと長さからスライスを作る |
 | `str_from_utf8_unchecked(b)` | unsafe | 検査なしに `&[]u8` を `&str` にする |
 

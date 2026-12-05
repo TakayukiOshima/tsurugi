@@ -1,0 +1,6 @@
+// expect: error E2005
+// from_fn の長さ N は結果の型から決まる。決まらなければ型注釈が要る
+fn main() {
+    let a = std.array.from_fn(|i| i)
+    println("{}", a.len())
+}

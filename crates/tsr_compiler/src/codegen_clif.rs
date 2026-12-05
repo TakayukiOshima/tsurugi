@@ -1732,6 +1732,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 }
             }
             "forget" => {}
+            // 書き込み先（dst）を何もしないまま残す
+            "uninit" => {}
             "abort" => {
                 let f = self.g.rt_func("tsr_abort", &[], None);
                 let fr = self.fref(f);

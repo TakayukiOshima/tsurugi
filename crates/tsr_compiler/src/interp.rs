@@ -1391,6 +1391,8 @@ impl<'a> Interp<'a> {
                 a.clone()
             }
             "forget" => Bytes::default(),
+            // インタプリタでは 0 で埋めた値（読む前に書くのは呼ぶ側の責任）
+            "uninit" => Bytes::zeroed(n),
             "abort" => return self.err("program aborted", span),
             "is_comptime" => Bytes::from_u128((self.mode == Mode::Comptime) as u128, 1),
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
