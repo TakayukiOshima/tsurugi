@@ -2597,6 +2597,9 @@ impl<'a> FnCtxt<'a> {
         let it = self.check_expr(iter);
         let span = self.span(iter);
         let mut its = self.structurally_resolve(&it, span);
+        // 反復する値の型に残る推論変数（`v.iter().copied()` の要素型など）を、たまっている制約から先に決めておく
+        self.select_where_possible();
+        its = self.resolve(&its);
         // `for x in &arr` / `&mut arr`：配列への参照はスライスへの参照として反復する（§5.6）
         if let TyKind::Ref(r, m, inner) = its.kind() {
             let inner = self.shallow(inner);

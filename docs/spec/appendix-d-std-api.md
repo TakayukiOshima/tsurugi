@@ -1583,6 +1583,53 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `@track_caller pub fn windows['a](&'a self, n: usize) -> Windows['a, T]` — 長さ n の連続した部分スライスを、1つずつずらしながら先頭から返す反復子（重なりあり）。 長さが n 未満なら何も返さない。n が 0 ならパニック
 - `@track_caller pub fn chunks['a](&'a self, n: usize) -> Chunks['a, T]` — 長さ n ずつに区切った部分スライスを先頭から返す反復子（重なりなし）。最後の1つは n より短いことがある。 n が 0 ならパニック
 
+**`impl[T] []T`**
+
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]` — 添字 i の要素の可変参照（範囲外なら None）
+- `pub fn first_mut(&mut self) -> Option[&mut T]`
+- `pub fn last_mut(&mut self) -> Option[&mut T]`
+- `pub fn split_first['a](&'a self) -> Option[(&'a T, &'a []T)]` — 先頭の要素と残り
+- `pub fn split_last['a](&'a self) -> Option[(&'a T, &'a []T)]` — 末尾の要素と残り
+- `pub fn split_first_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)]` — 先頭の要素と残り（可変）
+- `pub fn split_last_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)]` — 末尾の要素と残り（可変）
+- `@track_caller pub fn swap_with_slice(&mut self, other: &mut []T)` — 同じ長さの other と要素を入れ替える。長さが違えばパニック
+- `pub fn binary_search_by[F: FnMut(&T) -> std.cmp.Ordering](&self, mut f: F) -> Result[usize, usize]` — 昇順に並んだスライスを、f（要素と探す値の比較）で2分探索する。見つかれば Ok(位置)、なければ Err(挿入位置)
+- `pub fn binary_search_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, b: &K, mut key: F) -> Result[usize, usize]` — key の値が昇順に並んだスライスで、key の値が b の要素を2分探索する
+- `pub fn partition_point[P: FnMut(&T) -> bool](&self, mut pred: P) -> usize` — pred が true の要素が前に、false の要素が後ろに並んだスライスで、最初の false の位置
+- `@track_caller pub fn select_nth_unstable_by['a, F: FnMut(&T, &T) -> std.cmp.Ordering](&'a mut self, index: usize, mut cmp: F) -> (&'a mut []T, &'a mut T, &'a mut []T)` — 添字 index に、並べ替えたときにそこへ来る要素を置き、前に小さい（以下の）要素、後ろに大きい（以上の）要素を集める。 (前の部分, その要素, 後ろの部分) を返す。平均 O(n)。index が範囲外ならパニック
+- `@track_caller pub fn select_nth_unstable_by_key['a, K: std.cmp.Ord, F: FnMut(&T) -> K](&'a mut self, index: usize, mut key: F) -> (&'a mut []T, &'a mut T, &'a mut []T)` — key の値で select_nth_unstable する
+- `pub fn split['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitPred['a, T, P]` — pred が true を返す要素で区切った部分スライスを先頭から返す反復子（区切りの要素は含めない）
+- `pub fn rsplit['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> std.iter.Rev[SplitPred['a, T, P]]` — split と同じ区切りで、末尾から返す反復子
+- `pub fn splitn['a, P: FnMut(&T) -> bool](&'a self, n: usize, pred: P) -> SplitNPred['a, T, P]` — split と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `@track_caller pub fn chunks_exact['a](&'a self, n: usize) -> ChunksExact['a, T]` — 長さちょうど n の部分スライスを先頭から返す反復子。最後の n に満たない部分は remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks['a](&'a self, n: usize) -> RChunks['a, T]` — 末尾から n ずつに区切った部分スライスを返す反復子。最後の1つ（先頭側）は n より短いことがある。n が 0 ならパニック
+- `@track_caller pub fn chunks_mut['a](&'a mut self, n: usize) -> ChunksMut['a, T]` — chunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+
+**`impl[T: std.cmp.Ord] []T`**
+
+- `pub fn is_sorted(&self) -> bool` — 昇順（隣どうしが a <= b）に並んでいるか
+- `@track_caller pub fn select_nth_unstable['a](&'a mut self, index: usize) -> (&'a mut []T, &'a mut T, &'a mut []T)` — select_nth_unstable_by の T: Ord の版
+
+**`impl[T] []T`**
+
+- `pub fn is_sorted_by[F: FnMut(&T, &T) -> bool](&self, mut f: F) -> bool` — 隣どうしの組すべてについて f(前, 後) が true か
+- `pub fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, mut key: F) -> bool` — key の値が昇順に並んでいるか
+
+**`impl[T: std.cmp.Eq] []T`**
+
+- `pub fn ends_with(&self, p: &[]T) -> bool` — 末尾が p と等しいか
+- `pub fn strip_prefix['a](&'a self, p: &[]T) -> Option[&'a []T]` — 先頭が p と等しければ残り
+- `pub fn strip_suffix['a](&'a self, p: &[]T) -> Option[&'a []T]` — 末尾が p と等しければ残り
+
+**`impl[T: std.marker.Copy] []T`**
+
+- `@track_caller pub fn copy_from_slice(&mut self, src: &[]T)` — 同じ長さの src の要素をコピーする。長さが違えばパニック
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `@track_caller pub fn clone_from_slice(&mut self, src: &[]T)` — 同じ長さの src の要素を複製して置き換える（古い要素は drop する）。長さが違えばパニック
+- `pub fn repeat(&self, n: usize) -> Vec[T]` — n 回くり返してつなげた Vec
+
 **`impl[T: std.clone.Clone] []Vec[T]`**
 
 - `pub fn concat(&self) -> Vec[T]`
@@ -1655,6 +1702,41 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `type Output = []T`
 - `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
 
+**`impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFull] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFull) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFull] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T`
+
 ```tsurugi
 @derive(Clone)
 pub struct Iter['a, T]
@@ -1712,6 +1794,82 @@ pub struct Chunks['a, T]
 **`impl['a, T] std.iter.DoubleEndedIterator for Chunks['a, T]`**
 
 - `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitPred['a, T, P]
+```
+`split`（条件で区切る）の反復子。まだ返していない範囲は pos..end
+
+**`impl['a, T, P: FnMut(&T) -> bool] SplitPred['a, T, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitPred['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitPred['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitNPred['a, T, P]
+```
+スライスの `splitn` の反復子
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNPred['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct ChunksExact['a, T]
+```
+`chunks_exact` の反復子。まだ返していない要素は i..end（end は n の倍数の位置）
+
+**`impl['a, T] ChunksExact['a, T]`**
+
+- `pub fn remainder(&self) -> &'a []T` — n に満たないため返さない末尾の部分
+
+**`impl['a, T] std.iter.Iterator for ChunksExact['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksExact['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct RChunks['a, T]
+```
+`rchunks` の反復子。まだ返していない要素は i..end（区切りは末尾から n ごと）
+
+**`impl['a, T] std.iter.Iterator for RChunks['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunks['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct ChunksMut['a, T]
+```
+`chunks_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T] std.iter.Iterator for ChunksMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
 
 **`impl['a, T] std.iter.IntoIterator for &'a mut []T`**
 
@@ -2175,6 +2333,55 @@ pub struct Vec[T]
 
 - `type Output = []T`
 - `fn index(&self, r: std.ops.Range[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.Range[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeTo[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFull] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFull) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFull] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T`
 
 **`impl[T: std.clone.Clone] std.clone.Clone for Vec[T]`**
 

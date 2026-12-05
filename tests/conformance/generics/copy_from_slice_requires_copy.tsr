@@ -1,0 +1,7 @@
+// expect: error E2020
+// copy_from_slice は T: Copy を要する（String は clone_from_slice を使う）
+fn main() {
+    let mut a = ["a".to_string()].to_vec()
+    let b = ["b".to_string()].to_vec()
+    a.copy_from_slice(&b)
+}

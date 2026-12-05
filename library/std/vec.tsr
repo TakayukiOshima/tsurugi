@@ -398,6 +398,44 @@ impl[T] std.ops.Index[std.ops.Range[usize]] for Vec[T] {
     type Output = []T
     fn index(&self, r: std.ops.Range[usize]) -> &[]T { &self.as_slice()[r] }
 }
+impl[T] std.ops.IndexMut[std.ops.Range[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeTo[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeFull] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFull) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFull] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
 
 impl[T: std.clone.Clone] std.clone.Clone for Vec[T] {
     fn clone(&self) -> Vec[T] { Vec.from_slice(self.as_slice()) }

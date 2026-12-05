@@ -193,7 +193,7 @@ fn main() {
        }
    }
    ```
-   `e` の型が `Iterator` も `IntoIterator` も実装しなければエラー（E2039）。パターン `p` は反駁不能でなければならない。
+   `e` の型が `Iterator` も `IntoIterator` も実装しなければエラー（E2039）。この判定の前に、`e` の型に残る推論変数をそれまでに集めた制約から決める（`for k in v.iter().copied()` の要素型など）。パターン `p` は反駁不能でなければならない。
    反復子の可変参照 `&mut it` も反復子である（`impl[I: Iterator] Iterator for &mut I`）。`for x in &mut it` は it を進め、ループを抜けた後も残りの要素を it から取り出せる（`it.by_ref()` も同じ、§13.7）。整数リテラルの範囲（`0..4`）とその可変参照は、整数の型が決まる前でも反復できる。
 
 ```tsurugi

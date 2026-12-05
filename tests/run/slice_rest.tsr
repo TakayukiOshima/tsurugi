@@ -1,0 +1,142 @@
+// スライスの残りのメソッド：get_mut・split_first/last・swap_with_slice・binary_search_by・partition_point・
+// select_nth_unstable・split/rsplit/splitn・chunks_exact・rchunks・chunks_mut・is_sorted・ends_with・
+// strip_prefix/suffix・copy_from_slice・clone_from_slice・repeat・範囲の添字
+
+fn main() {
+    let mut v = [5, 1, 4, 2, 3].to_vec()
+    if let Some(x) = v.get_mut(1) { *x = 10 }
+    if let Some(x) = v.first_mut() { *x += 100 }
+    if let Some(x) = v.last_mut() { *x *= 2 }
+    let none_mut = v.get_mut(9).is_none()
+    println("{:?} {}", v, none_mut)
+
+    let arr4 = [1, 2, 3, 4]
+    let s = arr4.as_slice()
+    println("{:?} {:?}", s.split_first(), s.split_last())
+    let e: [0]i32 = []
+    println("{:?} {:?}", e.as_slice().split_first(), e.as_slice().split_last())
+    let mut w = [1, 2, 3].to_vec()
+    if let Some((h, t)) = w.split_first_mut() {
+        *h = 7
+        t[0] = 8
+    }
+    if let Some((l, t)) = w.split_last_mut() {
+        *l += 1
+        t[0] += 1
+    }
+    println("{:?}", w)
+
+    let mut a = [1, 2, 3].to_vec()
+    let mut b = [4, 5, 6].to_vec()
+    a.swap_with_slice(&mut b)
+    println("{:?} {:?}", a, b)
+    a[0..2].swap_with_slice(&mut b[1..3])
+    println("{:?} {:?}", a, b)
+
+    // 2分探索
+    let sorted = [1, 3, 5, 7, 9, 11].to_vec()
+    println("{:?} {:?} {:?}", sorted.binary_search_by(|x| x.cmp(&7)), sorted.binary_search_by(|x| x.cmp(&4)), sorted.binary_search_by(|x| x.cmp(&100)))
+    let pairs = [(0, "a"), (2, "b"), (4, "c")].to_vec()
+    println("{:?} {:?}", pairs.binary_search_by_key(&2, |p| p.0), pairs.binary_search_by_key(&3, |p| p.0))
+    println("{} {} {}", sorted.partition_point(|x| *x < 6), sorted.partition_point(|x| *x < 0), sorted.partition_point(|x| *x < 100))
+
+    // select_nth_unstable：大きめのデータで、ソートした結果と比べる
+    let mut seed = 12345u64
+    let mut data: Vec[i64] = Vec.new()
+    let mut i = 0
+    while i < 500 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        data.push(((seed >> 33) % 100) as i64)
+        i += 1
+    }
+    let mut ref_sorted = data.clone()
+    ref_sorted.sort()
+    let mut ok = true
+    for k in [0usize, 1, 17, 250, 498, 499].iter().copied() {
+        let mut d = data.clone()
+        let (lo, m, hi) = d.select_nth_unstable(k)
+        let mv = *m
+        if mv != ref_sorted[k] { ok = false }
+        for x in lo.iter() { if *x > mv { ok = false } }
+        for x in hi.iter() { if *x < mv { ok = false } }
+        if lo.len() != k || hi.len() != 499 - k { ok = false }
+    }
+    println("select_nth ok = {}", ok)
+    let mut small = [3, 1, 2].to_vec()
+    let (l, m, h) = small.select_nth_unstable_by(0, |a, b| b.cmp(a))
+    println("{:?} {} {:?}", l, m, h)
+    let mut words = ["ccc", "a", "bb", "dddd"].to_vec()
+    let (_, m, _) = words.select_nth_unstable_by_key(2, |s| s.len())
+    println("{}", m)
+
+    // 条件で区切る
+    let xs = [1, 0, 2, 3, 0, 0, 4].to_vec()
+    let parts: Vec[&[]i32] = xs.split(|x| *x == 0).collect()
+    println("{:?}", parts)
+    let rparts: Vec[&[]i32] = xs.rsplit(|x| *x == 0).collect()
+    println("{:?}", rparts)
+    let nparts: Vec[&[]i32] = xs.splitn(2, |x| *x == 0).collect()
+    println("{:?}", nparts)
+    let none: Vec[&[]i32] = e.as_slice().split(|x| *x == 0).collect()
+    println("{:?} {}", none, xs.splitn(0, |x| *x == 0).count())
+    let mut sp = xs.split(|x| *x == 0)
+    println("{:?} {:?} {:?}", sp.next(), sp.next_back(), sp.next())
+
+    // chunks_exact・rchunks
+    let ys = [1, 2, 3, 4, 5, 6, 7].to_vec()
+    let mut ce = ys.chunks_exact(3)
+    println("{:?}", ce.remainder())
+    let c1: Vec[&[]i32] = ce.clone().collect()
+    let c2: Vec[&[]i32] = ce.rev().collect()
+    println("{:?} {:?}", c1, c2)
+    let r1: Vec[&[]i32] = ys.rchunks(3).collect()
+    let r2: Vec[&[]i32] = ys.rchunks(3).rev().collect()
+    let r3: Vec[&[]i32] = ys[0..6].rchunks(3).rev().collect()
+    println("{:?} {:?} {:?}", r1, r2, r3)
+
+    // chunks_mut
+    let mut zs = [1, 2, 3, 4, 5, 6, 7].to_vec()
+    for (i, c) in zs.chunks_mut(3).enumerate() {
+        for x in c.iter_mut() { *x *= (i as i32) + 1 }
+    }
+    println("{:?}", zs)
+    for c in zs.chunks_mut(2).rev() { c.reverse() }
+    println("{:?}", zs)
+    let mut cm = zs.chunks_mut(3)
+    let p = cm.next().unwrap()
+    let q = cm.next_back().unwrap()
+    p[0] = q[0]
+    println("{:?}", zs)
+
+    // 並びの判定
+    println("{} {} {} {}", sorted.is_sorted(), xs.is_sorted(), e.as_slice().is_sorted(), [1, 1, 2].as_slice().is_sorted())
+    println("{} {}", [3, 2, 1].as_slice().is_sorted_by(|a, b| a >= b), words.is_sorted_by_key(|s| s.len()))
+    println("{}", ["a", "bb", "ccc"].as_slice().is_sorted_by_key(|s| s.len()))
+
+    // 先頭・末尾
+    println("{} {} {}", ys.ends_with(&[6, 7]), ys.ends_with(&[5, 7]), ys.ends_with(&[]))
+    println("{:?} {:?}", ys.strip_prefix(&[1, 2]), ys.strip_prefix(&[2]))
+    println("{:?} {:?}", ys.strip_suffix(&[6, 7]), ys.strip_suffix(&[1, 2, 3, 4, 5, 6, 7, 8]))
+
+    // コピー・複製・くり返し
+    let mut dst = [0, 0, 0, 0].to_vec()
+    dst[1..4].copy_from_slice(&[7, 8, 9])
+    println("{:?}", dst)
+    let mut names = ["x".to_string(), "y".to_string()].to_vec()
+    let src = ["hello".to_string(), "world".to_string()].to_vec()
+    names.clone_from_slice(&src)
+    println("{:?} {:?}", names, src)
+    println("{:?} {:?}", [1, 2].as_slice().repeat(3), src.repeat(2))
+    println("{:?}", e.as_slice().repeat(5))
+
+    // 範囲の添字
+    let r = [10, 20, 30, 40, 50].to_vec()
+    println("{:?} {:?} {:?} {:?}", &r[1..=3], &r[..=1], &r[..], &r[3..])
+    let mut m2 = [1, 2, 3, 4, 5].to_vec()
+    m2[3..].reverse()
+    m2[..2].fill(0)
+    m2[1..=2].swap(0, 1)
+    m2[..=0].fill(9)
+    m2[..].rotate_left(1)
+    println("{:?}", m2)
+}
