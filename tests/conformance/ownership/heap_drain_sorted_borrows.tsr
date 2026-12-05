@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6 drain_sorted の反復子はヒープを可変で借りるので、使い終わるまでヒープを使えない
+use std.collections.BinaryHeap
+fn main() {
+    let mut h: BinaryHeap[i32] = BinaryHeap.from([1, 2].to_vec())
+    let mut it = h.drain_sorted()
+    h.push(3)
+    let _ = it.next()
+}

@@ -1,0 +1,7 @@
+[15, 10, 7, 7, 4, 3, 1] empty true
+Some(8)
+Some("pear") Some("kiwi") left 2
+after drop: 0 None
+2 0
+true true
+[exit 0]
