@@ -2430,6 +2430,7 @@ pub struct BinaryHeap[T: Ord]
 - `pub fn peek_mut['a](&'a mut self) -> Option[PeekMut['a, T]]` — 最大の要素への可変参照の代わり。PeekMut を手放すときにヒープの順を直す
 - `pub fn iter(&self) -> std.slice.Iter[T]` — 順序を定めない要素の参照の反復子
 - `pub fn into_vec(self) -> Vec[T]` — 中身の Vec（順序はヒープの内部の並び）
+- `pub fn into_iter_sorted(self) -> HeapIntoIterSorted[T]` — 大きい順に要素を値で返す反復子。1つ取り出すごとに O(log n) で、使った分だけ並べる
 - `pub fn into_sorted_vec(mut self) -> Vec[T]` — 昇順に並べた Vec。O(n log n)
 - `pub fn append(&mut self, other: &mut BinaryHeap[T])` — other の要素をすべて移す。other は空になる
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F)` — f が false を返す要素を取り除く
@@ -2464,6 +2465,20 @@ pub struct BinaryHeap[T: Ord]
 - `type Item = &'a T`
 - `type IntoIter = std.slice.Iter['a, T]`
 - `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+```tsurugi
+pub struct HeapIntoIterSorted[T: Ord]
+```
+BinaryHeap.into_iter_sorted の反復子。残りはヒープのまま持ち、next ごとに最大の要素を取り出す
+
+**`impl[T: Ord] HeapIntoIterSorted[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl[T: Ord] std.iter.Iterator for HeapIntoIterSorted[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
 
 ```tsurugi
 pub struct PeekMut['a, T: Ord]

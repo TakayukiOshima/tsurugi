@@ -2415,6 +2415,8 @@ impl[T: Ord] BinaryHeap[T] {
     pub fn iter(&self) -> std.slice.Iter[T] { self.data.iter() }
     /// 中身の Vec（順序はヒープの内部の並び）
     pub fn into_vec(self) -> Vec[T] { self.data }
+    /// 大きい順に要素を値で返す反復子。1つ取り出すごとに O(log n) で、使った分だけ並べる
+    pub fn into_iter_sorted(self) -> HeapIntoIterSorted[T] { HeapIntoIterSorted { heap: self } }
     /// 昇順に並べた Vec。O(n log n)
     pub fn into_sorted_vec(mut self) -> Vec[T] {
         let mut n = self.data.len()
@@ -2482,6 +2484,21 @@ impl['a, T: Ord] std.iter.IntoIterator for &'a BinaryHeap[T] {
     type Item = &'a T
     type IntoIter = std.slice.Iter['a, T]
     fn into_iter(self) -> std.slice.Iter['a, T] { self.data.iter() }
+}
+
+/// BinaryHeap.into_iter_sorted の反復子。残りはヒープのまま持ち、next ごとに最大の要素を取り出す
+pub struct HeapIntoIterSorted[T: Ord] {
+    heap: BinaryHeap[T]
+}
+
+impl[T: Ord] HeapIntoIterSorted[T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.heap.len() }
+}
+
+impl[T: Ord] std.iter.Iterator for HeapIntoIterSorted[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.heap.pop() }
 }
 
 /// BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放すときに位置を直す

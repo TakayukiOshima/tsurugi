@@ -1,0 +1,30 @@
+// BinaryHeap.into_iter_sorted：大きい順に値で返し、使った分だけ並べる（§13.6）
+use std.collections.BinaryHeap
+use std.cmp.Reverse
+
+fn main() {
+    let h = BinaryHeap.from([4, 10, 7, 1, 15, 3, 7].to_vec())
+    let v: Vec[i32] = h.into_iter_sorted().to_vec()
+    println("{:?}", v)
+    // 上位3件だけ：残りは並べない
+    let mut words: BinaryHeap[(u32, String)] = BinaryHeap.new()
+    for (i, w) in ["pear", "fig", "apple", "kiwi", "banana"].iter().enumerate() {
+        words.push((w.len() as u32 * 10 + i as u32, w.to_string()))
+    }
+    let mut it = words.into_iter_sorted()
+    let mut top: Vec[(u32, String)] = Vec.new()
+    for _ in 0..3 { if let Some(t) = it.next() { top.push(t) } }
+    println("{:?} left {}", top, it.len())
+    let mins: Vec[i64] = BinaryHeap.from_iter([5i64, 2, 9, 1].to_vec().into_iter().map(|x| Reverse(x))).into_iter_sorted().map(|r| r.0).to_vec()
+    println("{:?}", mins)
+    let e: BinaryHeap[i32] = BinaryHeap.new()
+    println("{}", e.into_iter_sorted().count())
+    let mut big: BinaryHeap[i64] = BinaryHeap.new()
+    let mut x = 7i64
+    for _ in 0..500 { x = (x * 1103515245 + 12345) % 2147483648; big.push(x % 997) }
+    let s = big.clone().into_sorted_vec()
+    let d: Vec[i64] = big.into_iter_sorted().to_vec()
+    let mut r = s.clone()
+    r.reverse()
+    println("{} {}", d == r, d.len())
+}
