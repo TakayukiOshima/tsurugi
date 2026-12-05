@@ -1949,6 +1949,9 @@ pub struct VecDeque[T]
 - `pub fn rotate_left(&mut self, n: usize)` — 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
 - `pub fn rotate_right(&mut self, n: usize)` — 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く（順序は保つ）
+- `@track_caller pub fn split_off(&mut self, at: usize) -> VecDeque[T]` — 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
+- `pub fn append(&mut self, other: &mut VecDeque[T])` — other の要素をすべて末尾へ移す。other は空になる
+- `@track_caller pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
 - `pub fn as_slices(&self) -> (&[]T, &[]T)` — 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
 - `pub fn as_mut_slices(&mut self) -> (&mut []T, &mut []T)` — as_slices の可変版
 - `pub fn make_contiguous(&mut self) -> &mut []T` — 要素を領域の先頭から連続して並べ直し、その全体を1つの可変スライスとして返す。 折り返していれば O(n)（容量と同じ大きさの領域を新しく確保して移す）、折り返していなければ O(1)
@@ -2028,6 +2031,21 @@ VecDeque の要素の可変参照を先頭から返す反復子
 
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct DequeDrain[T]
+```
+VecDeque.drain が取り除いた要素を先頭から値で返す反復子。使い残した要素は drop で解放される
+
+**`impl[T] DequeDrain[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+- `pub fn next_back(&mut self) -> Option[T]` — 末尾から1つ返す
+
+**`impl[T] std.iter.Iterator for DequeDrain[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
 
 ```tsurugi
 pub struct DequeIntoIter[T]

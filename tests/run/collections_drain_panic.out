@@ -1,0 +1,4 @@
+2
+panic at collections_drain_panic.tsr:8:13: VecDeque.drain: range out of bounds
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
