@@ -721,6 +721,28 @@ impl Tcx {
             imp.self_ty = self_ty;
             imp.trait_ref = trait_ref;
         }
+        // 2.4 上位トレイト（述語の中の `I.Item` を上位トレイトから探せるよう、述語より先に求める）
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if self.def(d).kind != DefKind::Trait {
+                continue;
+            }
+            let DefAst::Trait(t) = self.def(d).ast.clone() else { continue };
+            let scope = self.scope_for(d);
+            let self_ty = Ty::new(TyKind::Param(0, "Self".into()));
+            // where 節の `Self: Trait` も上位トレイトとして扱う
+            let mut sup_paths = t.supertraits.clone();
+            for wp in &t.generics.where_preds {
+                if is_self_ty(&wp.ty) {
+                    sup_paths.extend(wp.bounds.iter().cloned());
+                }
+            }
+            let sups: Vec<TraitRef> = sup_paths
+                .iter()
+                .filter_map(|p| self.lower_trait_path(&scope, p, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid))
+                .collect();
+            self.traits.get_mut(&d).unwrap().supertraits = sups;
+        }
         // 2.5 述語（境界）
         for i in 0..n {
             let d = DefId(i as u32);
@@ -808,23 +830,6 @@ impl Tcx {
                             self.const_tys.insert(d, ty);
                         }
                     }
-                }
-                DefKind::Trait => {
-                    let DefAst::Trait(t) = self.def(d).ast.clone() else { continue };
-                    let scope = self.scope_for(d);
-                    let self_ty = Ty::new(TyKind::Param(0, "Self".into()));
-                    // where 節の `Self: Trait` も上位トレイトとして扱う
-                    let mut sup_paths = t.supertraits.clone();
-                    for wp in &t.generics.where_preds {
-                        if is_self_ty(&wp.ty) {
-                            sup_paths.extend(wp.bounds.iter().cloned());
-                        }
-                    }
-                    let sups: Vec<TraitRef> = sup_paths
-                        .iter()
-                        .filter_map(|p| self.lower_trait_path(&scope, p, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid))
-                        .collect();
-                    self.traits.get_mut(&d).unwrap().supertraits = sups;
                 }
                 _ => {}
             }

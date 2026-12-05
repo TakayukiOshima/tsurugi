@@ -1,0 +1,30 @@
+// Iterator.rev（DoubleEndedIterator）・chain・sum・product（§13.7）
+use std.collections.VecDeque
+fn main() {
+    let v = [1, 2, 3, 4].to_vec()
+    let r: Vec[i32] = v.iter().rev().map(|x| *x * 10).collect()
+    let s: i32 = v.iter().sum()
+    let p: i64 = (1..=10).product()
+    let f: f64 = [0.5, 1.25].iter().sum()
+    let c: Vec[i32] = (0..3).chain(7..9).rev().collect()
+    let t: String = "aé日😀z".chars().rev().collect()
+    let mut it = (1..=5).chain([9, 8].to_vec())
+    println("{:?} {} {} {} {:?} {}", r, s, p, f, c, t)
+    println("{:?} {:?} {:?}", it.next(), it.next_back(), it.next_back())
+    let rest: Vec[i32] = it.collect()
+    println("{:?}", rest)
+    let mut d: VecDeque[i32] = (0..6).collect()
+    d.push_front(-1)
+    let dr: Vec[i32] = d.iter().rev().map(|x| *x).collect()
+    for x in d.iter_mut().rev().take(2) { *x *= 100 }
+    let s2: i32 = d.iter().sum()
+    println("{:?} {:?} {}", dr, d, s2)
+    let total: u64 = (0..5u64).map(|x| x * x).sum()
+    let n = (0..4).sum[i32]()
+    println("{} {}", total, n)
+    let words = ["ab", "cd"].to_vec()
+    let back: Vec[String] = words.into_iter().rev().map(|w| w.to_string()).collect()
+    println("{:?}", back)
+    let mut rr = 250u8..=255
+    println("{:?} {:?}", rr.next_back(), rr.rev().collect[Vec[u8]]())
+}

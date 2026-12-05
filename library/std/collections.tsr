@@ -1345,21 +1345,8 @@ impl['a, T] std.iter.Iterator for DequeIter['a, T] {
     }
 }
 
-impl['a, T] DequeIter['a, T] {
-    /// 末尾から順に返す反復子にする
-    pub fn rev(self) -> DequeRev['a, T] { DequeRev { d: self.d, i: self.i, end: self.end } }
-}
-
-/// VecDeque の要素の参照を末尾から返す反復子
-pub struct DequeRev['a, T] {
-    d: &'a VecDeque[T]
-    i: usize
-    end: usize
-}
-
-impl['a, T] std.iter.Iterator for DequeRev['a, T] {
-    type Item = &'a T
-    fn next(&mut self) -> Option[&'a T] {
+impl['a, T] std.iter.DoubleEndedIterator for DequeIter['a, T] {
+    fn next_back(&mut self) -> Option[&'a T] {
         if self.end <= self.i { return None }
         self.end -= 1
         self.d.get(self.end)
@@ -1379,6 +1366,15 @@ impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
         match self.first.next() {
             Some(x) => Some(x)
             None => self.second.next()
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for DequeIterMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut T] {
+        match self.second.next_back() {
+            Some(x) => Some(x)
+            None => self.first.next_back()
         }
     }
 }
@@ -1446,8 +1442,10 @@ pub struct DequeDrain[T] {
 impl[T] DequeDrain[T] {
     /// まだ返していない要素の数
     pub fn len(&self) -> usize { self.d.len() }
-    /// 末尾から1つ返す
-    pub fn next_back(&mut self) -> Option[T] { self.d.pop_back() }
+}
+
+impl[T] std.iter.DoubleEndedIterator for DequeDrain[T] {
+    fn next_back(&mut self) -> Option[T] { self.d.pop_back() }
 }
 
 impl[T] std.iter.Iterator for DequeDrain[T] {
@@ -1463,6 +1461,10 @@ pub struct DequeIntoIter[T] {
 impl[T] std.iter.Iterator for DequeIntoIter[T] {
     type Item = T
     fn next(&mut self) -> Option[T] { self.d.pop_front() }
+}
+
+impl[T] std.iter.DoubleEndedIterator for DequeIntoIter[T] {
+    fn next_back(&mut self) -> Option[T] { self.d.pop_back() }
 }
 
 impl[T] std.iter.IntoIterator for VecDeque[T] {
@@ -1856,8 +1858,11 @@ impl[K: Ord, V] BTreeMap[K, V] {
     }
     /// キーの昇順に (&K, &V) を返す反復子
     pub fn iter(&self) -> BTreeIter[K, V] {
-        let mut it = BTreeIter { stack: Vec.new(), left: self.len }
-        if let Some(r) = &self.root { it.descend(r.deref()) }
+        let mut it = BTreeIter { stack: Vec.new(), left: self.len, back: Vec.new(), root: None }
+        if let Some(r) = &self.root {
+            it.descend(r.deref())
+            it.root = Some(r.deref())
+        }
         it
     }
     pub fn keys(&self) -> BTreeKeys[K, V] { BTreeKeys { it: self.iter() } }
@@ -1913,7 +1918,7 @@ impl[K: Ord, V] BTreeMap[K, V] {
     }
     /// キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
     pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R] {
-        let mut it = BTreeIter { stack: Vec.new(), left: self.len }
+        let mut it = BTreeIter { stack: Vec.new(), left: self.len, back: Vec.new(), root: None }
         if let Some(n) = &self.root { it.seek(n.deref(), r.start_bound()) }
         BTreeRange { it: it, r: r, done: false }
     }
@@ -2023,7 +2028,12 @@ impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V] {
 pub struct BTreeIter['a, K, V] {
     /// (節, 次に返すキーの位置)。根から今いる節までの道で、上の節の子 i は処理済み
     stack: Vec[(&'a BNode[K, V], usize)]
+    /// まだ返していない要素の数（前後から出会ったら 0 になって終わる）
     left: usize
+    /// next_back 用の (節, まだ返していないキーの個数)。最初の next_back で根から右端へ降りて作る
+    back: Vec[(&'a BNode[K, V], usize)]
+    /// next_back 用の根（iter のときだけ持つ。range は末尾から反復しない）
+    root: Option[&'a BNode[K, V]]
 }
 
 impl['a, K, V] BTreeIter['a, K, V] {
@@ -2034,6 +2044,16 @@ impl['a, K, V] BTreeIter['a, K, V] {
             self.stack.push((cur, 0))
             if cur.kids.is_empty() { return }
             cur = cur.kids[0].deref()
+        }
+    }
+    /// n から右端の葉まで降りる（next_back 用）
+    fn descend_back(&mut self, n: &'a BNode[K, V]) {
+        let mut cur = n
+        loop {
+            let k = cur.keys.len()
+            self.back.push((cur, k))
+            if cur.kids.is_empty() { return }
+            cur = cur.kids[k].deref()
         }
     }
 }
@@ -2070,6 +2090,7 @@ impl['a, K: Ord, V] BTreeIter['a, K, V] {
 impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V] {
     type Item = (&'a K, &'a V)
     fn next(&mut self) -> Option[(&'a K, &'a V)] {
+        if self.left == 0 { return None }
         loop {
             let (n, i) = match self.stack.last() {
                 Some(t) => *t
@@ -2083,6 +2104,27 @@ impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V] {
                 return Some((&n.keys[i], &n.vals[i]))
             }
             let _ = self.stack.pop()
+        }
+    }
+}
+
+impl['a, K, V] std.iter.DoubleEndedIterator for BTreeIter['a, K, V] {
+    fn next_back(&mut self) -> Option[(&'a K, &'a V)] {
+        if self.left == 0 { return None }
+        if let Some(r) = self.root.take() { self.descend_back(r) }
+        loop {
+            let (n, j) = match self.back.last() {
+                Some(t) => *t
+                None => return None
+            }
+            if j > 0 {
+                let top = self.back.len() - 1
+                self.back[top].1 = j - 1
+                if !n.kids.is_empty() { self.descend_back(n.kids[j - 1].deref()) }
+                self.left -= 1
+                return Some((&n.keys[j - 1], &n.vals[j - 1]))
+            }
+            let _ = self.back.pop()
         }
     }
 }
@@ -2129,6 +2171,15 @@ impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V] {
     }
 }
 
+impl['a, K, V] std.iter.DoubleEndedIterator for BTreeKeys['a, K, V] {
+    fn next_back(&mut self) -> Option[&'a K] {
+        match self.it.next_back() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+}
+
 /// BTreeMap の値をキーの昇順に返す反復子
 pub struct BTreeValues['a, K, V] {
     it: BTreeIter['a, K, V]
@@ -2144,6 +2195,15 @@ impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V] {
     }
 }
 
+impl['a, K, V] std.iter.DoubleEndedIterator for BTreeValues['a, K, V] {
+    fn next_back(&mut self) -> Option[&'a V] {
+        match self.it.next_back() {
+            Some((_, v)) => Some(v)
+            None => None
+        }
+    }
+}
+
 /// BTreeMap の要素をキーの昇順に値で返す反復子
 pub struct BTreeIntoIter[K: Ord, V] {
     m: BTreeMap[K, V]
@@ -2152,6 +2212,10 @@ pub struct BTreeIntoIter[K: Ord, V] {
 impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V] {
     type Item = (K, V)
     fn next(&mut self) -> Option[(K, V)] { self.m.pop_first() }
+}
+
+impl[K: Ord, V] std.iter.DoubleEndedIterator for BTreeIntoIter[K, V] {
+    fn next_back(&mut self) -> Option[(K, V)] { self.m.pop_last() }
 }
 
 impl[K: Ord, V] std.iter.IntoIterator for BTreeMap[K, V] {
@@ -2710,6 +2774,10 @@ impl[T: Ord] std.iter.Iterator for BTreeSetIntoIter[T] {
     fn next(&mut self) -> Option[T] { self.s.pop_first() }
 }
 
+impl[T: Ord] std.iter.DoubleEndedIterator for BTreeSetIntoIter[T] {
+    fn next_back(&mut self) -> Option[T] { self.s.pop_last() }
+}
+
 impl[T: Ord] std.iter.IntoIterator for BTreeSet[T] {
     type Item = T
     type IntoIter = BTreeSetIntoIter[T]
@@ -2932,5 +3000,50 @@ impl['a, T: Ord] std.ops.Drop for PeekMut['a, T] {
     fn drop(&mut self) {
         let n = self.heap.data.len()
         self.heap.sift_down(0, n)
+    }
+}
+
+// ---------------------------------------------------------------- FromIterator（Iterator.collect）
+
+impl[K: Hash + Eq, V] std.iter.FromIterator[(K, V)] for HashMap[K, V] {
+    fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> HashMap[K, V] {
+        let mut m = HashMap.new()
+        m.extend(items)
+        m
+    }
+}
+impl[T: Hash + Eq] std.iter.FromIterator[T] for HashSet[T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T] {
+        let mut s = HashSet.new()
+        s.extend(items)
+        s
+    }
+}
+impl[T] std.iter.FromIterator[T] for VecDeque[T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T] {
+        let mut d = VecDeque.new()
+        d.extend(items)
+        d
+    }
+}
+impl[K: Ord, V] std.iter.FromIterator[(K, V)] for BTreeMap[K, V] {
+    fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V] {
+        let mut m = BTreeMap.new()
+        m.extend(items)
+        m
+    }
+}
+impl[T: Ord] std.iter.FromIterator[T] for BTreeSet[T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T] {
+        let mut s = BTreeSet.new()
+        s.extend(items)
+        s
+    }
+}
+impl[T: Ord] std.iter.FromIterator[T] for BinaryHeap[T] {
+    fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T] {
+        let mut h = BinaryHeap.new()
+        h.extend(items)
+        h
     }
 }

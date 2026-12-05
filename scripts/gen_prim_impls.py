@@ -9,6 +9,26 @@ INTS = {
     "u128": (0, 2**128 - 1), "usize": (0, 2**64 - 1),
 }
 
+# 合計・積（値と参照の両方）。オーバーフローは `+`・`*` と同じく検査する
+def sums(t, zero, one):
+    r = ""
+    for tr, m, acc0, op in (("Sum", "sum", zero, "+"), ("Product", "product", one, "*")):
+        for item, deref in ((t, ""), ("&'a " + t, "*")):
+            lt = "['a]" if deref else ""
+            r += f"""impl{lt} std.iter.{tr}[{item}] for {t} {{
+    fn {m}[I: std.iter.Iterator[Item = {item}]](mut it: I) -> {t} {{
+        let mut acc: {t} = {acc0}
+        loop {{
+            match it.next() {{
+                Some(x) => acc = acc {op} {deref}x
+                None => return acc
+            }}
+        }}
+    }}
+}}
+"""
+    return r
+
 out = ["// 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。", ""]
 for t, (lo, hi) in INTS.items():
     signed = t.startswith("i")
@@ -79,7 +99,29 @@ impl std.iter.Iterator for std.ops.RangeInclusive[{t}] {{
         Some(v)
     }}
 }}
-impl std.str.FromStr for {t} {{
+impl std.iter.DoubleEndedIterator for std.ops.Range[{t}] {{
+    fn next_back(&mut self) -> Option[{t}] {{
+        if self.start < self.end {{
+            self.end = self.end - 1
+            Some(self.end)
+        }} else {{
+            None
+        }}
+    }}
+}}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[{t}] {{
+    fn next_back(&mut self) -> Option[{t}] {{
+        if self.start > self.end {{ return None }}
+        let v = self.end
+        if v == self.start {{
+            if v < {t}.MAX {{ self.start = v + 1 }} else {{ self.end = v - 1 }}
+        }} else {{
+            self.end = v - 1
+        }}
+        Some(v)
+    }}
+}}
+""" + sums(t, "0", "1") + f"""impl std.str.FromStr for {t} {{
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[{t}, std.str.ParseIntError] {{
         match std.str.parse_i128(s, {plo}, {phi}) {{
@@ -134,6 +176,7 @@ impl {t} {{
 """ if signed else "") + "}\n")
 
 for t, u in [("f64", "u64"), ("f32", "u32")]:
+    out.append(sums(t, "0.0", "1.0"))
     out.append(f"""impl std.clone.Clone for {t} {{
     fn clone(&self) -> {t} {{ *self }}
 }}

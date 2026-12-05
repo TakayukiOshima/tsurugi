@@ -109,6 +109,24 @@ pub trait Iterator {
             }
         }
     }
+    /// 要素を集めて B（`Vec`・`String`・`HashMap` などの `FromIterator[Self.Item]` を実装する型）を作る。
+    /// B は受け取る側の型か `collect[B]()` で決める
+    fn collect[B: FromIterator[Self.Item]](self) -> B {
+        B.from_iter(self)
+    }
+    /// 要素の合計（`Sum[Self.Item]` を実装する型。整数・浮動小数点数とその参照）。空なら 0。
+    /// 整数のオーバーフローは `+` と同じく検査する
+    fn sum[S: Sum[Self.Item]](self) -> S {
+        S.sum(self)
+    }
+    /// 要素の積（`Product[Self.Item]` を実装する型）。空なら 1
+    fn product[P: Product[Self.Item]](self) -> P {
+        P.product(self)
+    }
+    /// 自分の要素を返し終えたら other の要素を返す反復子
+    fn chain[U: IntoIterator[Item = Self.Item]](self, other: U) -> Chain[Self, U.IntoIter] {
+        Chain { a: Some(self), b: Some(other.into_iter()) }
+    }
     /// p が true を返す最初の要素の位置
     fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize] {
         let mut i = 0usize
@@ -122,6 +140,29 @@ pub trait Iterator {
             }
         }
     }
+}
+
+/// 末尾からも要素を取り出せる反復子。`next` と `next_back` は同じ並びの両端から取り、出会ったら終わる
+pub trait DoubleEndedIterator: Iterator {
+    /// 末尾の要素を取り出す
+    fn next_back(&mut self) -> Option[Self.Item]
+    /// 逆順に返す反復子
+    fn rev(self) -> Rev[Self] { Rev { it: self } }
+}
+
+/// 反復子の要素から値を作る（`Iterator.collect` が使う）
+pub trait FromIterator[A] {
+    fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self
+}
+
+/// 反復子の要素の合計を作る（`Iterator.sum` が使う）
+pub trait Sum[A] {
+    fn sum[I: Iterator[Item = A]](it: I) -> Self
+}
+
+/// 反復子の要素の積を作る（`Iterator.product` が使う）
+pub trait Product[A] {
+    fn product[I: Iterator[Item = A]](it: I) -> Self
 }
 
 @lang("IntoIterator")
@@ -247,5 +288,113 @@ impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P] {
                 None => return None
             }
         }
+    }
+}
+
+impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> B] DoubleEndedIterator for Map[I, F] {
+    fn next_back(&mut self) -> Option[B] {
+        match self.it.next_back() {
+            Some(x) => Some((self.f)(x))
+            None => None
+        }
+    }
+}
+
+impl[I: DoubleEndedIterator, P: FnMut(&I.Item) -> bool] DoubleEndedIterator for Filter[I, P] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        loop {
+            match self.it.next_back() {
+                Some(x) => if (self.p)(&x) { return Some(x) }
+                None => return None
+            }
+        }
+    }
+}
+
+/// `Iterator.rev` の反復子
+pub struct Rev[I] {
+    it: I
+}
+impl[I: DoubleEndedIterator] Iterator for Rev[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] { self.it.next_back() }
+}
+impl[I: DoubleEndedIterator] DoubleEndedIterator for Rev[I] {
+    fn next_back(&mut self) -> Option[I.Item] { self.it.next() }
+}
+
+/// `Iterator.chain` の反復子。返し終えた側は None にして、二度と next を呼ばない
+pub struct Chain[A, B] {
+    a: Option[A]
+    b: Option[B]
+}
+impl[A: Iterator, B: Iterator[Item = A.Item]] Iterator for Chain[A, B] {
+    type Item = A.Item
+    fn next(&mut self) -> Option[A.Item] {
+        match &mut self.a {
+            Some(it) => match it.next() {
+                Some(x) => return Some(x)
+                None => {}
+            }
+            None => {}
+        }
+        self.a = None
+        match &mut self.b {
+            Some(it) => it.next()
+            None => None
+        }
+    }
+}
+impl[A: DoubleEndedIterator, B: DoubleEndedIterator[Item = A.Item]] DoubleEndedIterator for Chain[A, B] {
+    fn next_back(&mut self) -> Option[A.Item] {
+        match &mut self.b {
+            Some(it) => match it.next_back() {
+                Some(x) => return Some(x)
+                None => {}
+            }
+            None => {}
+        }
+        self.b = None
+        match &mut self.a {
+            Some(it) => it.next_back()
+            None => None
+        }
+    }
+}
+
+impl[T] FromIterator[T] for Vec[T] {
+    fn from_iter[I: IntoIterator[Item = T]](items: I) -> Vec[T] {
+        let mut v = Vec.new()
+        for x in items { v.push(x) }
+        v
+    }
+}
+
+/// Option の反復子を集めると、すべて Some なら Some(集めた値)、1つでも None なら None（そこで止める）
+impl[A, V: FromIterator[A]] FromIterator[Option[A]] for Option[V] {
+    fn from_iter[I: IntoIterator[Item = Option[A]]](items: I) -> Option[V] {
+        // いったん Vec に集めてから V を作る（None に出会ったら、それ以降の要素は取り出さない）
+        let mut buf: Vec[A] = Vec.new()
+        for x in items {
+            match x {
+                Some(v) => buf.push(v)
+                None => return None
+            }
+        }
+        Some(V.from_iter(buf))
+    }
+}
+
+/// Result の反復子を集めると、すべて Ok なら Ok(集めた値)、Err があれば最初の Err（そこで止める）
+impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E] {
+    fn from_iter[I: IntoIterator[Item = Result[A, E]]](items: I) -> Result[V, E] {
+        let mut buf: Vec[A] = Vec.new()
+        for x in items {
+            match x {
+                Ok(v) => buf.push(v)
+                Err(e) => return Err(e)
+            }
+        }
+        Ok(V.from_iter(buf))
     }
 }

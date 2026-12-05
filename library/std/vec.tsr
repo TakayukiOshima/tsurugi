@@ -327,6 +327,15 @@ impl[T] std.iter.Iterator for IntoIter[T] {
     }
 }
 
+impl[T] std.iter.DoubleEndedIterator for IntoIter[T] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.pos >= self.len { return None }
+        self.len -= 1
+        // SAFETY: pos..len は未読み出しの初期化済みの要素で、len を減らすので drop でもう一度読まない
+        unsafe { Some(std.intrinsics.ptr_read(self.ptr.add(self.len) as *const T)) }
+    }
+}
+
 impl[T] std.ops.Drop for IntoIter[T] {
     fn drop(&mut self) {
         unsafe {

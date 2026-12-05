@@ -64,6 +64,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i8] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[i8] {
+    fn next_back(&mut self) -> Option[i8] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i8] {
+    fn next_back(&mut self) -> Option[i8] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i8.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i8] for i8 {
+    fn sum[I: std.iter.Iterator[Item = i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i8] for i8 {
+    fn sum[I: std.iter.Iterator[Item = &'a i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i8] for i8 {
+    fn product[I: std.iter.Iterator[Item = i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i8] for i8 {
+    fn product[I: std.iter.Iterator[Item = &'a i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for i8 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[i8, std.str.ParseIntError] {
@@ -180,6 +246,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i16] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i16] {
+    fn next_back(&mut self) -> Option[i16] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i16] {
+    fn next_back(&mut self) -> Option[i16] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i16.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i16] for i16 {
+    fn sum[I: std.iter.Iterator[Item = i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i16] for i16 {
+    fn sum[I: std.iter.Iterator[Item = &'a i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i16] for i16 {
+    fn product[I: std.iter.Iterator[Item = i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i16] for i16 {
+    fn product[I: std.iter.Iterator[Item = &'a i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i16 {
@@ -300,6 +432,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i32] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[i32] {
+    fn next_back(&mut self) -> Option[i32] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i32] {
+    fn next_back(&mut self) -> Option[i32] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i32.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i32] for i32 {
+    fn sum[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i32] for i32 {
+    fn sum[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i32] for i32 {
+    fn product[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i32] for i32 {
+    fn product[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for i32 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[i32, std.str.ParseIntError] {
@@ -416,6 +614,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i64] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i64] {
+    fn next_back(&mut self) -> Option[i64] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i64] {
+    fn next_back(&mut self) -> Option[i64] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i64.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i64] for i64 {
+    fn sum[I: std.iter.Iterator[Item = i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i64] for i64 {
+    fn sum[I: std.iter.Iterator[Item = &'a i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i64] for i64 {
+    fn product[I: std.iter.Iterator[Item = i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i64] for i64 {
+    fn product[I: std.iter.Iterator[Item = &'a i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i64 {
@@ -536,6 +800,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i128] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[i128] {
+    fn next_back(&mut self) -> Option[i128] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i128] {
+    fn next_back(&mut self) -> Option[i128] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i128.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i128] for i128 {
+    fn sum[I: std.iter.Iterator[Item = i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i128] for i128 {
+    fn sum[I: std.iter.Iterator[Item = &'a i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i128] for i128 {
+    fn product[I: std.iter.Iterator[Item = i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i128] for i128 {
+    fn product[I: std.iter.Iterator[Item = &'a i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for i128 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[i128, std.str.ParseIntError] {
@@ -652,6 +982,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[isize] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[isize] {
+    fn next_back(&mut self) -> Option[isize] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[isize] {
+    fn next_back(&mut self) -> Option[isize] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < isize.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[isize] for isize {
+    fn sum[I: std.iter.Iterator[Item = isize]](mut it: I) -> isize {
+        let mut acc: isize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a isize] for isize {
+    fn sum[I: std.iter.Iterator[Item = &'a isize]](mut it: I) -> isize {
+        let mut acc: isize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[isize] for isize {
+    fn product[I: std.iter.Iterator[Item = isize]](mut it: I) -> isize {
+        let mut acc: isize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a isize] for isize {
+    fn product[I: std.iter.Iterator[Item = &'a isize]](mut it: I) -> isize {
+        let mut acc: isize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for isize {
@@ -772,6 +1168,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u8] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[u8] {
+    fn next_back(&mut self) -> Option[u8] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u8] {
+    fn next_back(&mut self) -> Option[u8] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u8.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u8] for u8 {
+    fn sum[I: std.iter.Iterator[Item = u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u8] for u8 {
+    fn sum[I: std.iter.Iterator[Item = &'a u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u8] for u8 {
+    fn product[I: std.iter.Iterator[Item = u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u8] for u8 {
+    fn product[I: std.iter.Iterator[Item = &'a u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for u8 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[u8, std.str.ParseIntError] {
@@ -887,6 +1349,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u16] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u16] {
+    fn next_back(&mut self) -> Option[u16] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u16] {
+    fn next_back(&mut self) -> Option[u16] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u16.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u16] for u16 {
+    fn sum[I: std.iter.Iterator[Item = u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u16] for u16 {
+    fn sum[I: std.iter.Iterator[Item = &'a u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u16] for u16 {
+    fn product[I: std.iter.Iterator[Item = u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u16] for u16 {
+    fn product[I: std.iter.Iterator[Item = &'a u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u16 {
@@ -1006,6 +1534,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u32] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[u32] {
+    fn next_back(&mut self) -> Option[u32] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u32] {
+    fn next_back(&mut self) -> Option[u32] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u32.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u32] for u32 {
+    fn sum[I: std.iter.Iterator[Item = u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u32] for u32 {
+    fn sum[I: std.iter.Iterator[Item = &'a u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u32] for u32 {
+    fn product[I: std.iter.Iterator[Item = u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u32] for u32 {
+    fn product[I: std.iter.Iterator[Item = &'a u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for u32 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[u32, std.str.ParseIntError] {
@@ -1121,6 +1715,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u64] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u64] {
+    fn next_back(&mut self) -> Option[u64] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u64] {
+    fn next_back(&mut self) -> Option[u64] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u64.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u64] for u64 {
+    fn sum[I: std.iter.Iterator[Item = u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u64] for u64 {
+    fn sum[I: std.iter.Iterator[Item = &'a u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u64] for u64 {
+    fn product[I: std.iter.Iterator[Item = u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u64] for u64 {
+    fn product[I: std.iter.Iterator[Item = &'a u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u64 {
@@ -1240,6 +1900,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u128] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[u128] {
+    fn next_back(&mut self) -> Option[u128] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u128] {
+    fn next_back(&mut self) -> Option[u128] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u128.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u128] for u128 {
+    fn sum[I: std.iter.Iterator[Item = u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u128] for u128 {
+    fn sum[I: std.iter.Iterator[Item = &'a u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u128] for u128 {
+    fn product[I: std.iter.Iterator[Item = u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u128] for u128 {
+    fn product[I: std.iter.Iterator[Item = &'a u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for u128 {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[u128, std.str.ParseIntError] {
@@ -1357,6 +2083,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[usize] {
         Some(v)
     }
 }
+impl std.iter.DoubleEndedIterator for std.ops.Range[usize] {
+    fn next_back(&mut self) -> Option[usize] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[usize] {
+    fn next_back(&mut self) -> Option[usize] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < usize.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[usize] for usize {
+    fn sum[I: std.iter.Iterator[Item = usize]](mut it: I) -> usize {
+        let mut acc: usize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a usize] for usize {
+    fn sum[I: std.iter.Iterator[Item = &'a usize]](mut it: I) -> usize {
+        let mut acc: usize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[usize] for usize {
+    fn product[I: std.iter.Iterator[Item = usize]](mut it: I) -> usize {
+        let mut acc: usize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a usize] for usize {
+    fn product[I: std.iter.Iterator[Item = &'a usize]](mut it: I) -> usize {
+        let mut acc: usize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
 impl std.str.FromStr for usize {
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[usize, std.str.ParseIntError] {
@@ -1410,6 +2202,51 @@ impl usize {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.iter.Sum[f64] for f64 {
+    fn sum[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a f64] for f64 {
+    fn sum[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[f64] for f64 {
+    fn product[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a f64] for f64 {
+    fn product[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
+
 impl std.clone.Clone for f64 {
     fn clone(&self) -> f64 { *self }
 }
@@ -1439,6 +2276,51 @@ impl f64 {
     pub fn to_bits(self) -> u64 { std.math.f64_to_bits(self) }
     pub fn from_bits(b: u64) -> f64 { std.math.f64_from_bits(b) }
     pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.iter.Sum[f32] for f32 {
+    fn sum[I: std.iter.Iterator[Item = f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a f32] for f32 {
+    fn sum[I: std.iter.Iterator[Item = &'a f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[f32] for f32 {
+    fn product[I: std.iter.Iterator[Item = f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a f32] for f32 {
+    fn product[I: std.iter.Iterator[Item = &'a f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
 }
 
 impl std.clone.Clone for f32 {

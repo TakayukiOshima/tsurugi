@@ -91,6 +91,28 @@ impl['a] std.convert.From[&'a str] for String {
     }
 }
 
+/// 文字・文字列の反復子を集めて1つの String にする（`Iterator.collect`）
+impl std.iter.FromIterator[char] for String {
+    fn from_iter[I: std.iter.IntoIterator[Item = char]](items: I) -> String {
+        let mut s = String.new()
+        for c in items { s.push(c) }
+        s
+    }
+}
+impl['a] std.iter.FromIterator[&'a str] for String {
+    fn from_iter[I: std.iter.IntoIterator[Item = &'a str]](items: I) -> String {
+        let mut s = String.new()
+        for x in items { s.push_str(x) }
+        s
+    }
+}
+impl std.iter.FromIterator[String] for String {
+    fn from_iter[I: std.iter.IntoIterator[Item = String]](items: I) -> String {
+        let mut s = String.new()
+        for x in items { s.push_str(x.as_str()) }
+        s
+    }
+}
 impl std.clone.Clone for String {
     fn clone(&self) -> String { String { vec: self.vec.clone() } }
 }

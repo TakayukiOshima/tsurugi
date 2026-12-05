@@ -22,7 +22,7 @@ pub use std.marker.{Copy, Send, Share}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
-pub use std.iter.{Iterator, IntoIterator}
+pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, FromIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr
@@ -483,7 +483,40 @@ pub trait Iterator
 - `fn any[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
 - `fn all[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
 - `fn find[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — p が true を返す最初の要素
+- `fn collect[B: FromIterator[Self.Item]](self) -> B` — 要素を集めて B（`Vec`・`String`・`HashMap` などの `FromIterator[Self.Item]` を実装する型）を作る。 B は受け取る側の型か `collect[B]()` で決める
+- `fn sum[S: Sum[Self.Item]](self) -> S` — 要素の合計（`Sum[Self.Item]` を実装する型。整数・浮動小数点数とその参照）。空なら 0。 整数のオーバーフローは `+` と同じく検査する
+- `fn product[P: Product[Self.Item]](self) -> P` — 要素の積（`Product[Self.Item]` を実装する型）。空なら 1
+- `fn chain[U: IntoIterator[Item = Self.Item]](self, other: U) -> Chain[Self, U.IntoIter]` — 自分の要素を返し終えたら other の要素を返す反復子
 - `fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize]` — p が true を返す最初の要素の位置
+
+```tsurugi
+pub trait DoubleEndedIterator: Iterator
+```
+末尾からも要素を取り出せる反復子。`next` と `next_back` は同じ並びの両端から取り、出会ったら終わる
+
+- `fn next_back(&mut self) -> Option[Self.Item]` — 末尾の要素を取り出す
+- `fn rev(self) -> Rev[Self]` — 逆順に返す反復子
+
+```tsurugi
+pub trait FromIterator[A]
+```
+反復子の要素から値を作る（`Iterator.collect` が使う）
+
+- `fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self`
+
+```tsurugi
+pub trait Sum[A]
+```
+反復子の要素の合計を作る（`Iterator.sum` が使う）
+
+- `fn sum[I: Iterator[Item = A]](it: I) -> Self`
+
+```tsurugi
+pub trait Product[A]
+```
+反復子の要素の積を作る（`Iterator.product` が使う）
+
+- `fn product[I: Iterator[Item = A]](it: I) -> Self`
 
 ```tsurugi
 pub trait IntoIterator
@@ -561,6 +594,54 @@ pub struct Filter[I, P]
 
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> B] DoubleEndedIterator for Map[I, F]`**
+
+- `fn next_back(&mut self) -> Option[B]`
+
+**`impl[I: DoubleEndedIterator, P: FnMut(&I.Item) -> bool] DoubleEndedIterator for Filter[I, P]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Rev[I]
+```
+`Iterator.rev` の反復子
+
+**`impl[I: DoubleEndedIterator] Iterator for Rev[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Rev[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Chain[A, B]
+```
+`Iterator.chain` の反復子。返し終えた側は None にして、二度と next を呼ばない
+
+**`impl[A: Iterator, B: Iterator[Item = A.Item]] Iterator for Chain[A, B]`**
+
+- `type Item = A.Item`
+- `fn next(&mut self) -> Option[A.Item]`
+
+**`impl[A: DoubleEndedIterator, B: DoubleEndedIterator[Item = A.Item]] DoubleEndedIterator for Chain[A, B]`**
+
+- `fn next_back(&mut self) -> Option[A.Item]`
+
+**`impl[T] FromIterator[T] for Vec[T]`**
+
+- `fn from_iter[I: IntoIterator[Item = T]](items: I) -> Vec[T]`
+
+**`impl[A, V: FromIterator[A]] FromIterator[Option[A]] for Option[V]`**
+
+- `fn from_iter[I: IntoIterator[Item = Option[A]]](items: I) -> Option[V]`
+
+**`impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E]`**
+
+- `fn from_iter[I: IntoIterator[Item = Result[A, E]]](items: I) -> Result[V, E]`
 
 ## `std.mem`
 
@@ -1073,6 +1154,14 @@ pub struct IterMut['a, T]
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
 
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
 **`impl['a, T] std.iter.IntoIterator for &'a mut []T`**
 
 - `type Item = &'a mut T`
@@ -1136,6 +1225,10 @@ pub struct Chars['a]
 
 - `type Item = char`
 - `fn next(&mut self) -> Option[char]`
+
+**`impl['a] std.iter.DoubleEndedIterator for Chars['a]`**
+
+- `fn next_back(&mut self) -> Option[char]`
 
 ```tsurugi
 pub struct Split['a]
@@ -1221,6 +1314,18 @@ pub struct String
 **`impl['a] std.convert.From[&'a str] for String`**
 
 - `fn from(s: &str) -> String`
+
+**`impl std.iter.FromIterator[char] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = char]](items: I) -> String`
+
+**`impl['a] std.iter.FromIterator[&'a str] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = &'a str]](items: I) -> String`
+
+**`impl std.iter.FromIterator[String] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = String]](items: I) -> String`
 
 **`impl std.clone.Clone for String`**
 
@@ -1367,6 +1472,10 @@ pub struct IntoIter[T]
 
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 **`impl[T] std.ops.Drop for IntoIter[T]`**
 
@@ -2059,19 +2168,9 @@ VecDeque の要素の参照を先頭から返す反復子
 - `type Item = &'a T`
 - `fn next(&mut self) -> Option[&'a T]`
 
-**`impl['a, T] DequeIter['a, T]`**
+**`impl['a, T] std.iter.DoubleEndedIterator for DequeIter['a, T]`**
 
-- `pub fn rev(self) -> DequeRev['a, T]` — 末尾から順に返す反復子にする
-
-```tsurugi
-pub struct DequeRev['a, T]
-```
-VecDeque の要素の参照を末尾から返す反復子
-
-**`impl['a, T] std.iter.Iterator for DequeRev['a, T]`**
-
-- `type Item = &'a T`
-- `fn next(&mut self) -> Option[&'a T]`
+- `fn next_back(&mut self) -> Option[&'a T]`
 
 ```tsurugi
 pub struct DequeIterMut['a, T]
@@ -2082,6 +2181,10 @@ VecDeque の要素の可変参照を先頭から返す反復子
 
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for DequeIterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
 
 ```tsurugi
 pub struct DequeExtractIf['a, T, F]
@@ -2105,7 +2208,10 @@ VecDeque.drain が取り除いた要素を先頭から値で返す反復子。�
 **`impl[T] DequeDrain[T]`**
 
 - `pub fn len(&self) -> usize` — まだ返していない要素の数
-- `pub fn next_back(&mut self) -> Option[T]` — 末尾から1つ返す
+
+**`impl[T] std.iter.DoubleEndedIterator for DequeDrain[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 **`impl[T] std.iter.Iterator for DequeDrain[T]`**
 
@@ -2121,6 +2227,10 @@ VecDeque の要素を先頭から値で返す反復子
 
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for DequeIntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 **`impl[T] std.iter.IntoIterator for VecDeque[T]`**
 
@@ -2239,6 +2349,7 @@ BTreeMap の要素をキーの昇順に返す反復子
 **`impl['a, K, V] BTreeIter['a, K, V]`**
 
 - `fn descend(&mut self, n: &'a BNode[K, V])` — n から左端の葉まで降りる
+- `fn descend_back(&mut self, n: &'a BNode[K, V])` — n から右端の葉まで降りる（next_back 用）
 
 **`impl['a, K: Ord, V] BTreeIter['a, K, V]`**
 
@@ -2248,6 +2359,10 @@ BTreeMap の要素をキーの昇順に返す反復子
 
 - `type Item = (&'a K, &'a V)`
 - `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeIter['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[(&'a K, &'a V)]`
 
 ```tsurugi
 pub struct BTreeRange['a, K, V, R]
@@ -2269,6 +2384,10 @@ BTreeMap のキーを昇順に返す反復子
 - `type Item = &'a K`
 - `fn next(&mut self) -> Option[&'a K]`
 
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeKeys['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[&'a K]`
+
 ```tsurugi
 pub struct BTreeValues['a, K, V]
 ```
@@ -2279,6 +2398,10 @@ BTreeMap の値をキーの昇順に返す反復子
 - `type Item = &'a V`
 - `fn next(&mut self) -> Option[&'a V]`
 
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeValues['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[&'a V]`
+
 ```tsurugi
 pub struct BTreeIntoIter[K: Ord, V]
 ```
@@ -2288,6 +2411,10 @@ BTreeMap の要素をキーの昇順に値で返す反復子
 
 - `type Item = (K, V)`
 - `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Ord, V] std.iter.DoubleEndedIterator for BTreeIntoIter[K, V]`**
+
+- `fn next_back(&mut self) -> Option[(K, V)]`
 
 **`impl[K: Ord, V] std.iter.IntoIterator for BTreeMap[K, V]`**
 
@@ -2526,6 +2653,10 @@ BTreeSet の要素を昇順に値で返す反復子
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
+**`impl[T: Ord] std.iter.DoubleEndedIterator for BTreeSetIntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
 **`impl[T: Ord] std.iter.IntoIterator for BTreeSet[T]`**
 
 - `type Item = T`
@@ -2649,6 +2780,30 @@ BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放す
 **`impl['a, T: Ord] std.ops.Drop for PeekMut['a, T]`**
 
 - `fn drop(&mut self)`
+
+**`impl[K: Hash + Eq, V] std.iter.FromIterator[(K, V)] for HashMap[K, V]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> HashMap[K, V]`
+
+**`impl[T: Hash + Eq] std.iter.FromIterator[T] for HashSet[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]`
+
+**`impl[T] std.iter.FromIterator[T] for VecDeque[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
+
+**`impl[K: Ord, V] std.iter.FromIterator[(K, V)] for BTreeMap[K, V]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V]`
+
+**`impl[T: Ord] std.iter.FromIterator[T] for BTreeSet[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T]`
+
+**`impl[T: Ord] std.iter.FromIterator[T] for BinaryHeap[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
 
 ## `std.error`
 
@@ -3314,6 +3469,22 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 
 - `fn hash(&self, h: &mut std.hash.Hasher)`
 
+**`impl std.iter.Sum[i32] for i32`**
+
+- `fn sum[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32`
+
+**`impl['a] std.iter.Sum[&'a i32] for i32`**
+
+- `fn sum[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32`
+
+**`impl std.iter.Product[i32] for i32`**
+
+- `fn product[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32`
+
+**`impl['a] std.iter.Product[&'a i32] for i32`**
+
+- `fn product[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32`
+
 **`impl std.str.FromStr for i32`**
 
 - `type Err = std.str.ParseIntError`
@@ -3336,6 +3507,22 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn saturating_sub(self, other: i32) -> i32`
 - `pub fn to_string(self) -> String`
 - `pub fn abs(self) -> i32`
+
+**`impl std.iter.Sum[f64] for f64`**
+
+- `fn sum[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64`
+
+**`impl['a] std.iter.Sum[&'a f64] for f64`**
+
+- `fn sum[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64`
+
+**`impl std.iter.Product[f64] for f64`**
+
+- `fn product[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64`
+
+**`impl['a] std.iter.Product[&'a f64] for f64`**
+
+- `fn product[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64`
 
 **`impl std.clone.Clone for f64`**
 
