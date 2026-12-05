@@ -1,0 +1,9 @@
+// VecDeque.range_mut の範囲が長さを超えるとパニックし、呼出し側の位置を報告する（§13.6）
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[i32] = VecDeque.from_iter(0..3)
+    for x in d.range_mut(1..=2) { *x += 1 }
+    println("{:?}", d)
+    for x in d.range_mut(2..4) { *x += 1 }
+    println("unreachable")
+}
