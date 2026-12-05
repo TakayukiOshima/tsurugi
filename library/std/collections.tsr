@@ -2327,6 +2327,8 @@ impl[T: Ord] BTreeSet[T] {
     pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R] {
         BTreeSetRange { it: self.map.range(r) }
     }
+    /// other の要素をすべて移す。other は空になる
+    pub fn append(&mut self, other: &mut BTreeSet[T]) { self.map.append(&mut other.map) }
     /// x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
     pub fn split_off(&mut self, x: &T) -> BTreeSet[T] { BTreeSet { map: self.map.split_off(x) } }
     /// 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
