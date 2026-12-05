@@ -1341,6 +1341,24 @@ impl['a, T] std.iter.IntoIterator for &'a mut VecDeque[T] {
 /// B 木の最小次数。根以外の節は B-1 〜 2B-1 個のキーを持つ
 const B: usize = 6
 
+/// k が下限 b を満たすか
+fn bound_below[K: Ord](k: &K, b: &Bound[&K]) -> bool {
+    match b {
+        Bound.Unbounded => true
+        Bound.Included(x) => k.cmp(*x) != Ordering.Less
+        Bound.Excluded(x) => k.cmp(*x) == Ordering.Greater
+    }
+}
+
+/// k が上限 b を満たすか
+fn bound_above[K: Ord](k: &K, b: &Bound[&K]) -> bool {
+    match b {
+        Bound.Unbounded => true
+        Bound.Included(x) => k.cmp(*x) != Ordering.Greater
+        Bound.Excluded(x) => k.cmp(*x) == Ordering.Less
+    }
+}
+
 /// B 木の節
 struct BNode[K, V] {
     keys: Vec[K]
@@ -1516,6 +1534,64 @@ impl[K: Ord, V] BNode[K, V] {
         }
         let i = self.fill(self.kids.len() - 1)
         self.kids[i].pop_max()
+    }
+    /// 下限 b を満たす最初のキーの位置（なければ keys.len()）
+    fn first_ge_index(&self, b: &Bound[&K]) -> usize {
+        match b {
+            Bound.Unbounded => 0
+            Bound.Included(k) => {
+                let (i, _) = self.search(*k)
+                i
+            }
+            Bound.Excluded(k) => {
+                let (i, found) = self.search(*k)
+                if found { i + 1 } else { i }
+            }
+        }
+    }
+    /// 部分木の最大のキーが下限 b を満たすか
+    fn max_satisfies(&self, b: &Bound[&K]) -> bool {
+        let (k, _) = self.last()
+        bound_below(k, b)
+    }
+    /// 下限 b を満たす最初のキー（取り除かずに見る）
+    fn first_ge(&self, b: &Bound[&K]) -> Option[(&K, &V)] {
+        let i = self.first_ge_index(b)
+        if !self.is_leaf() && self.kids[i].max_satisfies(b) {
+            return self.kids[i].first_ge(b)
+        }
+        if i < self.keys.len() { Some((&self.keys[i], &self.vals[i])) } else { None }
+    }
+    /// 下限 b を満たす最初のキーを取り除く（この節は根か、B 個以上のキーを持つ）。
+    /// キーを持たずに境界だけで降りるので、木の外にキーの値がなくてもよい
+    fn remove_first_ge(&mut self, b: &Bound[&K]) -> Option[(K, V)] {
+        let i = self.first_ge_index(b)
+        if self.is_leaf() {
+            if i < self.keys.len() { return Some((self.keys.remove(i), self.vals.remove(i))) }
+            return None
+        }
+        if self.kids[i].max_satisfies(b) {
+            // 子 i の中にある。兄弟から借りるか併合しても、下限を満たす最小のキーは同じ子に残る
+            let j = self.fill(i)
+            return self.kids[j].remove_first_ge(b)
+        }
+        if i == self.keys.len() { return None }
+        // keys[i] が答え（子 i のキーはすべて下限を満たさない）
+        if self.kids[i].keys.len() >= B {
+            let (pk, pv) = self.kids[i].pop_max()
+            let ok = std.mem.replace(&mut self.keys[i], pk)
+            let ov = std.mem.replace(&mut self.vals[i], pv)
+            return Some((ok, ov))
+        }
+        if self.kids[i + 1].keys.len() >= B {
+            let (sk, sv) = self.kids[i + 1].pop_min()
+            let ok = std.mem.replace(&mut self.keys[i], sk)
+            let ov = std.mem.replace(&mut self.vals[i], sv)
+            return Some((ok, ov))
+        }
+        // 併合した子では、下限を満たす最小のキーが元の keys[i]
+        self.merge(i)
+        self.kids[i].remove_first_ge(b)
     }
     /// k を取り除く（この節は根か、B 個以上のキーを持つ）
     fn remove(&mut self, k: &K) -> Option[(K, V)] {
@@ -1693,6 +1769,31 @@ impl[K: Ord, V] BTreeMap[K, V] {
         let mut it = BTreeIter { stack: Vec.new(), left: self.len }
         if let Some(n) = &self.root { it.seek(n.deref(), r.start_bound()) }
         BTreeRange { it: it, r: r, done: false }
+    }
+    /// キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log n)（k は取り除く数）
+    pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)] {
+        let mut out = Vec.new()
+        let lo = r.start_bound()
+        let hi = r.end_bound()
+        loop {
+            let more = match &self.root {
+                Some(n) => match n.first_ge(&lo) {
+                    Some((k, _)) => bound_above(k, &hi)
+                    None => false
+                }
+                None => false
+            }
+            if !more { return out }
+            let e = match &mut self.root { Some(n) => n.remove_first_ge(&lo), None => None }
+            self.shrink_root()
+            match e {
+                Some(kv) => {
+                    self.len -= 1
+                    out.push(kv)
+                }
+                None => return out
+            }
+        }
     }
     /// f が false を返す要素を取り除く
     pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F) {
@@ -2219,6 +2320,21 @@ impl[T: Ord] BTreeSet[T] {
     pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R] {
         BTreeSetRange { it: self.map.range(r) }
     }
+    /// 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
+    pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T] {
+        let mut out = Vec.new()
+        for (k, _) in self.map.extract_range(r) {
+            out.push(k)
+        }
+        out
+    }
+    /// 範囲 r に入る要素を書き換えるための入れ物を返す。要素はいったん集合から取り除かれ、
+    /// 入れ物（`iter_mut`・`&mut []T` として）で書き換えたあと、入れ物を手放すときに挿入し直されて順序が保たれる
+    /// （書き換えで等しくなった要素は1つにまとまる）。O(k log n)
+    pub fn range_mut['a, R: std.ops.RangeBounds[T]](&'a mut self, r: R) -> BTreeSetRangeMut['a, T] {
+        let items = self.extract_range(r)
+        BTreeSetRangeMut { set: self, items: items }
+    }
     /// f が false を返す要素を取り除く
     pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
         self.map.retain(|k, _| f(k))
@@ -2302,6 +2418,48 @@ impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BTreeSet[T] {
 
 impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T] {
     fn from(v: Vec[T]) -> BTreeSet[T] { BTreeSet.from_iter(v) }
+}
+
+/// BTreeSet.range_mut の入れ物。範囲の要素を昇順に持ち、手放すときに集合へ挿入し直す
+pub struct BTreeSetRangeMut['a, T: Ord] {
+    set: &'a mut BTreeSet[T]
+    items: Vec[T]
+}
+
+impl['a, T: Ord] BTreeSetRangeMut['a, T] {
+    /// 取り出した要素の数
+    pub fn len(&self) -> usize { self.items.len() }
+    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+    /// 要素の参照（取り出したときの昇順）
+    pub fn iter(&self) -> std.slice.Iter[T] { self.items.iter() }
+    /// 要素の可変参照（取り出したときの昇順）
+    pub fn iter_mut['b](&'b mut self) -> std.slice.IterMut['b, T] { self.items.iter_mut() }
+}
+
+impl['a, T: Ord] std.ops.Deref for BTreeSetRangeMut['a, T] {
+    type Target = []T
+    fn deref(&self) -> &[]T { self.items.as_slice() }
+}
+
+impl['a, T: Ord] std.ops.DerefMut for BTreeSetRangeMut['a, T] {
+    fn deref_mut(&mut self) -> &mut []T { self.items.as_mut_slice() }
+}
+
+impl['a, 'b, T: Ord] std.iter.IntoIterator for &'b mut BTreeSetRangeMut['a, T] {
+    type Item = &'b mut T
+    type IntoIter = std.slice.IterMut['b, T]
+    fn into_iter(self) -> std.slice.IterMut['b, T] { self.items.iter_mut() }
+}
+
+impl['a, T: Ord] std.ops.Drop for BTreeSetRangeMut['a, T] {
+    fn drop(&mut self) {
+        loop {
+            match self.items.pop() {
+                Some(x) => { let _ = self.set.insert(x) }
+                None => return
+            }
+        }
+    }
 }
 
 /// BTreeSet.range の反復子

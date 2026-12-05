@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6 BTreeSet.range_mut の入れ物は集合を可変で借りるので、手放すまで集合を使えない
+use std.collections.BTreeSet
+fn main() {
+    let mut s: BTreeSet[i32] = BTreeSet.from([5, 1, 3].to_vec())
+    let mut g = s.range_mut(..)
+    let n = s.len()
+    g[0] = n as i32
+}

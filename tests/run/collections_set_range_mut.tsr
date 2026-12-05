@@ -1,0 +1,98 @@
+// BTreeSet.range_mut（取り出して書き換え、手放すときに挿入し直す）と extract_range の全探索との照合（§13.6）
+use std.collections.{BTreeMap, BTreeSet}
+use std.ops.Bound
+
+fn mk(t: i64, v: i64) -> Bound[i64] {
+    if t == 0 { Bound.Included(v) } else if t == 1 { Bound.Excluded(v) } else { Bound.Unbounded }
+}
+
+fn in_range(k: i64, lo: &Bound[i64], hi: &Bound[i64]) -> bool {
+    let a = match lo { Bound.Included(x) => k >= *x, Bound.Excluded(x) => k > *x, Bound.Unbounded => true }
+    let b = match hi { Bound.Included(x) => k <= *x, Bound.Excluded(x) => k < *x, Bound.Unbounded => true }
+    a && b
+}
+
+fn check(s: &BTreeSet[i64]) {
+    let mut prev: Option[i64] = None
+    let mut n = 0usize
+    for x in s.iter() {
+        if let Some(p) = prev { assert(p < *x, "order") }
+        prev = Some(*x)
+        n += 1
+    }
+    assert(n == s.len(), "len")
+}
+
+fn main() {
+    let mut s: BTreeSet[i32] = BTreeSet.from([1, 3, 5, 7, 9, 11].to_vec())
+    {
+        let mut g = s.range_mut(3..=7)
+        println("took {:?} len {}", g.iter().to_vec(), g.len())
+        for x in &mut g { *x *= 10 }
+        g[0] += 1
+    }
+    println("{:?}", s)
+    // 書き換えで等しくなった要素は1つにまとまる
+    {
+        let mut g = s.range_mut(..)
+        for x in g.iter_mut() { *x = *x % 2 }
+    }
+    println("{:?}", s)
+    let mut t: BTreeSet[String] = BTreeSet.new()
+    for w in ["pear", "fig", "apple", "kiwi"].iter() { t.insert(w.to_string()); }
+    {
+        let mut g = t.range_mut("b".to_string()..)
+        g.sort()
+        for w in &mut g { w.push_str("_") }
+    }
+    println("{:?}", t)
+    println("{:?} {:?}", t.extract_range(.."g".to_string()), t)
+
+    // extract_range を全探索と照合（BTreeMap、分割・併合を伴う木）
+    let mut base: BTreeMap[i64, i64] = BTreeMap.new()
+    let mut x = 13i64
+    for i in 0..150 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        base.insert(x % 80 * 2, i)
+    }
+    let keys: Vec[i64] = base.keys().map(|k| *k).to_vec()
+    let mut cases = 0
+    for lt in 0..3i64 {
+        for ht in 0..3i64 {
+            let mut lv = -3i64
+            while lv < 165 {
+                let mut hv = lv - 2
+                while hv < 165 {
+                    let (lo, hi) = (mk(lt, lv), mk(ht, hv))
+                    let mut m = base.clone()
+                    let got: Vec[i64] = m.extract_range((lo, hi)).iter().map(|kv| kv.0).to_vec()
+                    let want: Vec[i64] = keys.iter().filter(|k| in_range(**k, &lo, &hi)).map(|k| *k).to_vec()
+                    assert(got == want, "extract_range")
+                    let rest: Vec[i64] = m.keys().map(|k| *k).to_vec()
+                    let want_rest: Vec[i64] = keys.iter().filter(|k| !in_range(**k, &lo, &hi)).map(|k| *k).to_vec()
+                    assert(rest == want_rest && m.len() == want_rest.len(), "rest")
+                    cases += 1
+                    hv += 37
+                }
+                lv += 29
+            }
+        }
+    }
+    println("{} keys, extract cases {}", keys.len(), cases)
+    // range_mut で範囲の値を大きく動かしても順序が保たれる
+    let mut big: BTreeSet[i64] = BTreeSet.from_iter(keys.iter().map(|k| *k))
+    {
+        let mut g = big.range_mut(40..120)
+        for v in g.iter_mut() { *v = 500 - *v }
+    }
+    check(&big)
+    println("{} {:?} {:?}", big.len(), big.first(), big.last())
+    inline_form()
+}
+
+/// for 文に直接書いた入れ物は、反復の終わりまで生きてから挿入し直す
+fn inline_form() {
+    let mut s: BTreeSet[i32] = BTreeSet.from([5, 1, 3].to_vec())
+    for x in &mut s.range_mut(2..) { *x += 10 }
+    println("{:?}", s)
+}
