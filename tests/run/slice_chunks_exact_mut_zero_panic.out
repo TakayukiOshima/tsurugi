@@ -1,0 +1,4 @@
+[0, 2, 3]
+panic at slice_chunks_exact_mut_zero_panic.tsr:7:5: chunks_exact_mut: size must be non-zero
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

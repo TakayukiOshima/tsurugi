@@ -1604,6 +1604,17 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `@track_caller pub fn chunks_exact['a](&'a self, n: usize) -> ChunksExact['a, T]` — 長さちょうど n の部分スライスを先頭から返す反復子。最後の n に満たない部分は remainder() で得る。n が 0 ならパニック
 - `@track_caller pub fn rchunks['a](&'a self, n: usize) -> RChunks['a, T]` — 末尾から n ずつに区切った部分スライスを返す反復子。最後の1つ（先頭側）は n より短いことがある。n が 0 ならパニック
 - `@track_caller pub fn chunks_mut['a](&'a mut self, n: usize) -> ChunksMut['a, T]` — chunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+- `@track_caller pub fn chunks_exact_mut['a](&'a mut self, n: usize) -> ChunksExactMut['a, T]` — chunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks_mut['a](&'a mut self, n: usize) -> RChunksMut['a, T]` — rchunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+- `@track_caller pub fn rchunks_exact['a](&'a self, n: usize) -> RChunksExact['a, T]` — 末尾から長さちょうど n の部分スライスを返す反復子。先頭側の n に満たない部分は remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks_exact_mut['a](&'a mut self, n: usize) -> RChunksExactMut['a, T]` — rchunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+- `pub fn split_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitMut['a, T, P]` — split と同じ区切りの、可変な部分スライスを返す反復子
+- `pub fn rsplit_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> std.iter.Rev[SplitMut['a, T, P]]` — split_mut と同じ区切りで、末尾から返す反復子
+- `pub fn splitn_mut['a, P: FnMut(&T) -> bool](&'a mut self, n: usize, pred: P) -> SplitNMut['a, T, P]` — split_mut と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn split_inclusive['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitInclusive['a, T, P]` — pred が true を返す要素を、その前の部分の末尾に含めて区切る反復子（空のスライスなら何も返さない）
+- `pub fn split_inclusive_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitInclusiveMut['a, T, P]` — split_inclusive と同じ区切りの、可変な部分スライスを返す反復子
+- `pub fn chunk_by['a, P: FnMut(&T, &T) -> bool](&'a self, pred: P) -> ChunkBy['a, T, P]` — 隣どうしの組について pred(前, 後) が true の間を1つの部分にまとめて返す反復子（`[1, 1, 2, 3, 3]` を `==` で → `[1, 1]`・`[2]`・`[3, 3]`）
+- `pub fn chunk_by_mut['a, P: FnMut(&T, &T) -> bool](&'a mut self, pred: P) -> ChunkByMut['a, T, P]` — chunk_by と同じ区切りの、可変な部分スライスを返す反復子
 
 **`impl[T: std.cmp.Ord] []T`**
 
@@ -1868,6 +1879,159 @@ pub struct ChunksMut['a, T]
 - `fn next(&mut self) -> Option[&'a mut []T]`
 
 **`impl['a, T] std.iter.DoubleEndedIterator for ChunksMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct ChunksExactMut['a, T]
+```
+`chunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は余り
+
+**`impl['a, T] ChunksExactMut['a, T]`**
+
+- `pub fn into_remainder(self) -> &'a mut []T` — n に満たないため返さない末尾の部分
+
+**`impl['a, T] std.iter.Iterator for ChunksExactMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksExactMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct RChunksMut['a, T]
+```
+`rchunks_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T] std.iter.Iterator for RChunksMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct RChunksExact['a, T]
+```
+`rchunks_exact` の反復子。まだ返していない要素は i..end（i は先頭の余りの後ろ）
+
+**`impl['a, T] RChunksExact['a, T]`**
+
+- `pub fn remainder(&self) -> &'a []T` — n に満たないため返さない先頭の部分
+
+**`impl['a, T] std.iter.Iterator for RChunksExact['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksExact['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct RChunksExactMut['a, T]
+```
+`rchunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は先頭の余り
+
+**`impl['a, T] RChunksExactMut['a, T]`**
+
+- `pub fn into_remainder(self) -> &'a mut []T` — n に満たないため返さない先頭の部分
+
+**`impl['a, T] std.iter.Iterator for RChunksExactMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksExactMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitMut['a, T, P]
+```
+`split_mut` の反復子。rest はまだ返していない部分（None なら終わり）
+
+**`impl['a, T, P: FnMut(&T) -> bool] SplitMut['a, T, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitMut['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitNMut['a, T, P]
+```
+スライスの `splitn_mut` の反復子
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitInclusive['a, T, P]
+```
+`split_inclusive` の反復子。まだ返していない範囲は pos..end
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusive['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusive['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitInclusiveMut['a, T, P]
+```
+`split_inclusive_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusiveMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusiveMut['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct ChunkBy['a, T, P]
+```
+`chunk_by` の反復子。s はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkBy['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkBy['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct ChunkByMut['a, T, P]
+```
+`chunk_by_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkByMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkByMut['a, T, P]`**
 
 - `fn next_back(&mut self) -> Option[&'a mut []T]`
 
