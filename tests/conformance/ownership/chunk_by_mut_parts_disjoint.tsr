@@ -1,0 +1,17 @@
+// expect: ok
+// chunk_by_mut・rchunks_mut が返す部分スライスは重ならないので、同時に持って書き換えられる
+fn main() {
+    let mut v = [1, 1, 2, 3, 3].to_vec()
+    let parts: Vec[&mut []i32] = v.chunk_by_mut(|a, b| a == b).collect()
+    let mut k = 0
+    for p in parts {
+        k += 1
+        p.fill(k)
+    }
+    assert(v[0] == 1 && v[2] == 2 && v[4] == 3)
+    let mut it = v.rchunks_mut(2)
+    let a = it.next().unwrap()
+    let b = it.next().unwrap()
+    std.mem.swap(&mut a[0], &mut b[0])
+    assert(v[1] == 3 && v[3] == 1)
+}

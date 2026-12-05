@@ -1,0 +1,9 @@
+// expect: error E3016
+// split_mut が返す部分スライスを使っている間は、元の Vec を使えない
+fn main() {
+    let mut v = [1, 0, 2].to_vec()
+    let mut it = v.split_mut(|x| *x == 0)
+    let a = it.next().unwrap()
+    let n = v.len()
+    a[0] = n as i32
+}
