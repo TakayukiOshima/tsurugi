@@ -161,6 +161,8 @@ trait Iterator {
     fn next(&mut self) -> Option[Self.Item]
     // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all
     //               for_each find position to_vec collect sum product chain
+    //               filter_map flat_map flatten take_while skip_while peekable
+    //               min max min_by max_by min_by_key max_by_key
 }
 trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
 trait DoubleEndedIterator: Iterator {
@@ -182,7 +184,12 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
 9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
 
-> **[v0.1 実装]** `enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。
+10. `filter_map[B, F: FnMut(Self.Item) -> Option[B]]` は f が `Some(y)` を返した要素の y だけを返す。`flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U]` は各要素に f を適用し、返された反復子の要素を順に返す。`flatten()`（`Self.Item: IntoIterator`）は要素の反復子をつなげる。3つとも元の反復子（`flat_map`・`flatten` は内側の反復子も）が `DoubleEndedIterator` なら末尾からも反復でき、前後から交互に取り出すと、まだ返していない要素だけが残る。
+11. `take_while(p)` は p が `true` を返す間だけ要素を返し、最初に `false` になった要素で終わる（その要素は捨てられ、以後は元の反復子を進めない）。`skip_while(p)` は p が `true` を返す先頭の要素を飛ばし、最初に `false` になった要素から後をすべて返す。
+12. `peekable()` は `Peekable[I]` を返す。`peek()` は次の要素の共有参照、`peek_mut()` は可変参照を取り出さずに返し（書き換えると次の `next` はその値を返す）、`next_if(f)` は次の要素が f を満たせば取り出し、`next_if_eq(&x)`（`Item: Eq`）は x と等しければ取り出す。`peek` の参照は反復子を可変で借りたままにする。
+13. `max()`・`min()`（`Self.Item: Ord`）は最大・最小の要素を `Option` で返す（空なら `None`）。等しいものが複数あれば、`max` 系は最後のもの、`min` 系は最初のものを返す。`max_by(cmp)`・`min_by(cmp)` は比較関数で、`max_by_key(f)`・`min_by_key(f)` は f の値（`K: Ord`）で比べる。`f64` などの `Ord` を実装しない型には `max_by`・`min_by` を使う。
+
+> **[v0.1 実装]** `enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
 
 ## 13.8 メモリとポインタ
 

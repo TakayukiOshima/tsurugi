@@ -487,6 +487,18 @@ pub trait Iterator
 - `fn sum[S: Sum[Self.Item]](self) -> S` — 要素の合計（`Sum[Self.Item]` を実装する型。整数・浮動小数点数とその参照）。空なら 0。 整数のオーバーフローは `+` と同じく検査する
 - `fn product[P: Product[Self.Item]](self) -> P` — 要素の積（`Product[Self.Item]` を実装する型）。空なら 1
 - `fn chain[U: IntoIterator[Item = Self.Item]](self, other: U) -> Chain[Self, U.IntoIter]` — 自分の要素を返し終えたら other の要素を返す反復子
+- `fn filter_map[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> FilterMap[Self, F]` — f が Some(y) を返した要素の y だけを返す反復子（filter と map を1度に行う）
+- `fn flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U](self, f: F) -> FlatMap[Self, U, F]` — 各要素に f を適用し、返された反復子（`IntoIterator`）の要素を順に返す反復子
+- `fn flatten(self) -> Flatten[Self, Self.Item] where Self.Item: IntoIterator` — 要素がそれぞれ反復子（`IntoIterator`）のとき、その要素を順に返す反復子
+- `fn take_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> TakeWhile[Self, P]` — p が true を返す間だけ要素を返し、最初に false になった要素で終わる反復子（その要素は捨てる）
+- `fn skip_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> SkipWhile[Self, P]` — p が true を返す先頭の要素を飛ばし、最初に false になった要素から後をすべて返す反復子
+- `fn peekable(self) -> Peekable[Self]` — 次の要素を取り出さずに覗ける反復子（`peek`・`peek_mut`・`next_if`・`next_if_eq`）
+- `fn max(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord` — 最大の要素。等しい最大が複数あれば最後のもの。空なら None
+- `fn min(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord` — 最小の要素。等しい最小が複数あれば最初のもの。空なら None
+- `fn max_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item]` — 比較関数で最大の要素（等しければ最後のもの）
+- `fn min_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item]` — 比較関数で最小の要素（等しければ最初のもの）
+- `fn max_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最大の要素（等しければ最後のもの）
+- `fn min_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最小の要素（等しければ最初のもの）
 - `fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize]` — p が true を返す最初の要素の位置
 
 ```tsurugi
@@ -642,6 +654,92 @@ pub struct Chain[A, B]
 **`impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E]`**
 
 - `fn from_iter[I: IntoIterator[Item = Result[A, E]]](items: I) -> Result[V, E]`
+
+```tsurugi
+pub struct FilterMap[I, F]
+```
+`Iterator.filter_map` の反復子
+
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for FilterMap[I, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+**`impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> Option[B]] DoubleEndedIterator for FilterMap[I, F]`**
+
+- `fn next_back(&mut self) -> Option[B]`
+
+```tsurugi
+pub struct FlatMap[I, U: IntoIterator, F]
+```
+`Iterator.flat_map` の反復子。front は前から、back は後ろから展開中の内側の反復子。 外側を使い切ったら it を None にする
+
+**`impl[I: Iterator, U: IntoIterator, F: FnMut(I.Item) -> U] Iterator for FlatMap[I, U, F] where U.IntoIter: Iterator[Item = U.Item]`**
+
+- `type Item = U.Item`
+- `fn next(&mut self) -> Option[U.Item]`
+
+**`impl[I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I.Item) -> U] DoubleEndedIterator for FlatMap[I, U, F] where U.IntoIter: DoubleEndedIterator[Item = U.Item]`**
+
+- `fn next_back(&mut self) -> Option[U.Item]`
+
+```tsurugi
+pub struct Flatten[I, U: IntoIterator]
+```
+`Iterator.flatten` の反復子 （U は外側の要素の型）
+
+**`impl[I: Iterator[Item = U], U: IntoIterator] Iterator for Flatten[I, U] where U.IntoIter: Iterator[Item = U.Item]`**
+
+- `type Item = U.Item`
+- `fn next(&mut self) -> Option[U.Item]`
+
+**`impl[I: DoubleEndedIterator[Item = U], U: IntoIterator] DoubleEndedIterator for Flatten[I, U] where U.IntoIter: DoubleEndedIterator[Item = U.Item]`**
+
+- `fn next_back(&mut self) -> Option[U.Item]`
+
+```tsurugi
+pub struct TakeWhile[I, P]
+```
+`Iterator.take_while` の反復子。一度 false になったら、それ以降は元の反復子を進めない
+
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct SkipWhile[I, P]
+```
+`Iterator.skip_while` の反復子
+
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for SkipWhile[I, P]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Peekable[I: Iterator]
+```
+`Iterator.peekable` の反復子。peeked は覗いた結果（Some(None) は「終わりを覗いた」）
+
+**`impl[I: Iterator] Peekable[I]`**
+
+- `pub fn peek(&mut self) -> Option[&I.Item]` — 次の要素の参照を、取り出さずに返す
+- `pub fn peek_mut(&mut self) -> Option[&mut I.Item]` — 次の要素の可変参照を、取り出さずに返す（書き換えると、次の next はその値を返す）
+- `pub fn next_if[F: FnOnce(&I.Item) -> bool](&mut self, f: F) -> Option[I.Item]` — 次の要素が f を満たせば取り出して返し、満たさなければ取り出さずに None を返す
+
+**`impl[I: Iterator] Peekable[I] where I.Item: std.cmp.Eq`**
+
+- `pub fn next_if_eq(&mut self, want: &I.Item) -> Option[I.Item]` — 次の要素が want と等しければ取り出して返す
+
+**`impl[I: Iterator] Iterator for Peekable[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Peekable[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
 
 ## `std.mem`
 

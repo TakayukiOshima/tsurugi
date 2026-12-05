@@ -1,0 +1,85 @@
+// Iterator.filter_map・flat_map・flatten・take_while・skip_while・peekable・min・max とその仲間（§13.7）
+use std.collections.BTreeMap
+
+@derive(Clone)
+struct P { name: String, age: u32 }
+
+fn main() {
+    // filter_map：解析できた数だけ
+    let words = ["3", "x", "10", "-2", "y"].to_vec()
+    let nums: Vec[i32] = words.iter().filter_map(|w| w.parse[i32]().ok()).collect()
+    let back: Vec[i32] = words.iter().filter_map(|w| w.parse[i32]().ok()).rev().collect()
+    println("{:?} {:?}", nums, back)
+
+    // flat_map・flatten（前から・後ろから・交互）
+    let fm: Vec[i32] = (1..4).flat_map(|n| (0..n).map(move |k| n * 10 + k)).collect()
+    let nested = [[1, 2].to_vec(), Vec.new(), [3].to_vec(), [4, 5, 6].to_vec()].to_vec()
+    let flat: Vec[i32] = nested.iter().flatten().map(|x| *x).collect()
+    let rflat: Vec[i32] = nested.iter().flatten().rev().map(|x| *x).collect()
+    let mut both = nested.clone().into_iter().flatten()
+    let ends = (both.next(), both.next_back(), both.next_back(), both.next())
+    let mid: Vec[i32] = both.collect()
+    let chars: String = ["ab", "cd"].iter().flat_map(|s| s.chars()).collect()
+    let opts: Vec[i32] = [Some(1), None, Some(3)].to_vec().into_iter().flat_map(|o| match o { Some(x) => [x, x].to_vec(), None => Vec.new() }).collect()
+    println("{:?} {:?} {:?} {:?} {}", fm, flat, rflat, mid, chars)
+    println("{:?} {:?} {:?} {:?} {:?}", ends.0, ends.1, ends.2, ends.3, opts)
+
+    // take_while・skip_while
+    let tw: Vec[i32] = [1, 3, 5, 6, 7, 9].iter().map(|x| *x).take_while(|x| *x % 2 == 1).collect()
+    let sw: Vec[i32] = [1, 3, 5, 6, 7, 9].iter().map(|x| *x).skip_while(|x| *x % 2 == 1).collect()
+    let mut it = (1..10).take_while(|x| *x < 3)
+    println("{:?} {:?} {:?} {:?} {:?} {:?}", tw, sw, it.next(), it.next(), it.next(), it.next())
+
+    // peekable：字句解析のように数字の並びをまとめる
+    let src = "12+345*6"
+    let mut cs = src.chars().peekable()
+    let mut toks: Vec[String] = Vec.new()
+    loop {
+        match cs.peek() {
+            None => break
+            Some(c) => {
+                if c.is_digit() {
+                    let mut num = String.new()
+                    loop {
+                        match cs.next_if(|d| d.is_digit()) {
+                            Some(d) => num.push(d)
+                            None => break
+                        }
+                    }
+                    toks.push(num)
+                } else {
+                    let op = cs.next().unwrap()
+                    toks.push(format("{}", op))
+                }
+            }
+        }
+    }
+    println("{:?}", toks)
+    let mut pk = [1, 2, 3].to_vec().into_iter().peekable()
+    match pk.peek_mut() { Some(x) => *x = 100, None => {} }
+    let e1 = pk.next_if_eq(&100)
+    let e2 = pk.next_if_eq(&5)
+    let pb = pk.next_back()
+    let rest: Vec[i32] = pk.collect()
+    println("{:?} {:?} {:?} {:?}", e1, e2, pb, rest)
+    let mut empty = Vec[i32].new().into_iter().peekable()
+    let p0 = empty.peek().is_none()
+    let p1 = empty.next_back()
+    println("{} {:?} {:?}", p0, p1, empty.next())
+
+    // min・max とその仲間
+    let v = [4, -1, 9, 9, 2, -1].to_vec()
+    let people = [P { name: "a".to_string(), age: 30 }, P { name: "b".to_string(), age: 25 }, P { name: "c".to_string(), age: 30 }].to_vec()
+    let oldest = people.iter().max_by_key(|p| p.age).map(|p| p.name.as_str())
+    let youngest = people.iter().min_by_key(|p| p.age).map(|p| p.name.as_str())
+    let first30 = people.iter().min_by(|a, b| b.age.cmp(&a.age)).map(|p| p.name.as_str())
+    let ws = ["aa", "b", "cccc", "dddd"]
+    let longest = ws.iter().max_by_key(|s| s.len())
+    let m: BTreeMap[String, i32] = [("x".to_string(), 3), ("y".to_string(), 7)].to_vec().into_iter().collect()
+    let best = m.iter().max_by_key(|kv| *kv.1).map(|kv| kv.0.clone())
+    println("{:?} {:?} {:?} {:?} {:?} {:?} {:?}", v.iter().max(), v.iter().min(), oldest, youngest, first30, longest, best)
+    let none: Option[i32] = Vec[i32].new().into_iter().max()
+    let fs = [1.5, 0.5]
+    let fmax = fs.iter().max_by(|a, b| if **a < **b { std.cmp.Ordering.Less } else { std.cmp.Ordering.Greater })
+    println("{:?} {:?} {:?} {:?}", none, (0..5).max(), "hello".chars().min(), fmax)
+}

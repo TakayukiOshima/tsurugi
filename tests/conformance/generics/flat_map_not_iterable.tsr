@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.7 flat_map の f は IntoIterator を実装する値を返さなければならない
+fn main() {
+    let v = [1, 2].to_vec()
+    let _ = v.into_iter().flat_map(|x| x * 2).count()
+}

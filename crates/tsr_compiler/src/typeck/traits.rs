@@ -401,7 +401,20 @@ impl Tcx {
             for p in self.all_predicates(*imp) {
                 match p {
                     Predicate::Trait(ptr) => {
-                        let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
+                        // 境界の中の関連型（`where U.IntoIter: Iterator`）は具体化してから選ぶ
+                        let ns: Vec<GenericArg> = subst_substs(&ptr.substs, &fresh)
+                            .iter()
+                            .map(|g| match g {
+                                GenericArg::Ty(t) if { let mut hp = false; t.walk(&mut |x| hp |= matches!(x.kind(), TyKind::Projection(..))); hp } => GenericArg::Ty(self.normalize(&mut probe, env, &erase_regions(t))),
+                                x => x.clone(),
+                            })
+                            .collect();
+                        let nested = TraitRef { def: ptr.def, substs: ns.into() };
+                        let nst = probe.resolve(&nested.self_ty());
+                        if matches!(nst.kind(), TyKind::Projection(..)) && nst.has_infer() {
+                            ambiguous = true;
+                            continue;
+                        }
                         match self.select_inner(&mut probe, env, &nested, depth + 1, true) {
                             SelectResult::Ok(_) => {}
                             SelectResult::NoImpl => {
@@ -413,7 +426,22 @@ impl Tcx {
                     }
                     // 関連型の束縛：正規化した結果が束縛した型と一致すること
                     Predicate::Projection(ptr, a, t) => {
-                        let s = subst_substs(&ptr.substs, &fresh);
+                        let s: Substs = subst_substs(&ptr.substs, &fresh)
+                            .iter()
+                            .map(|g| match g {
+                                GenericArg::Ty(t) => GenericArg::Ty(self.normalize(&mut probe, env, &erase_regions(t))),
+                                x => x.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        // 推論変数のためにまだ具体化できない関連型が残れば、後で決める
+                        if let Some(GenericArg::Ty(st)) = s.first() {
+                            let st = probe.resolve(st);
+                            if matches!(st.kind(), TyKind::Projection(..)) && st.has_infer() {
+                                ambiguous = true;
+                                continue;
+                            }
+                        }
                         match self.normalize_projection(&mut probe, env, ptr.def, &s, a) {
                             Ok(Some(n)) => {
                                 let want = erase_regions(&subst(&t, &fresh));
