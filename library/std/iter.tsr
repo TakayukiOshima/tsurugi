@@ -127,6 +127,122 @@ pub trait Iterator {
     fn chain[U: IntoIterator[Item = Self.Item]](self, other: U) -> Chain[Self, U.IntoIter] {
         Chain { a: Some(self), b: Some(other.into_iter()) }
     }
+    /// f が Some(y) を返した要素の y だけを返す反復子（filter と map を1度に行う）
+    fn filter_map[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> FilterMap[Self, F] {
+        FilterMap { it: self, f: f }
+    }
+    /// 各要素に f を適用し、返された反復子（`IntoIterator`）の要素を順に返す反復子
+    fn flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U](self, f: F) -> FlatMap[Self, U, F] {
+        FlatMap { it: Some(self), f: f, front: None, back: None }
+    }
+    /// 要素がそれぞれ反復子（`IntoIterator`）のとき、その要素を順に返す反復子
+    fn flatten(self) -> Flatten[Self, Self.Item] where Self.Item: IntoIterator {
+        Flatten { it: Some(self), front: None, back: None }
+    }
+    /// p が true を返す間だけ要素を返し、最初に false になった要素で終わる反復子（その要素は捨てる）
+    fn take_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> TakeWhile[Self, P] {
+        TakeWhile { it: self, p: p, done: false }
+    }
+    /// p が true を返す先頭の要素を飛ばし、最初に false になった要素から後をすべて返す反復子
+    fn skip_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> SkipWhile[Self, P] {
+        SkipWhile { it: self, p: p, started: false }
+    }
+    /// 次の要素を取り出さずに覗ける反復子（`peek`・`peek_mut`・`next_if`・`next_if_eq`）
+    fn peekable(self) -> Peekable[Self] {
+        Peekable { it: self, peeked: None }
+    }
+    /// 最大の要素。等しい最大が複数あれば最後のもの。空なら None
+    fn max(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        loop {
+            match self.next() {
+                Some(x) => if x.cmp(&best) != std.cmp.Ordering.Less { best = x }
+                None => return Some(best)
+            }
+        }
+    }
+    /// 最小の要素。等しい最小が複数あれば最初のもの。空なら None
+    fn min(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        loop {
+            match self.next() {
+                Some(x) => if x.cmp(&best) == std.cmp.Ordering.Less { best = x }
+                None => return Some(best)
+            }
+        }
+    }
+    /// 比較関数で最大の要素（等しければ最後のもの）
+    fn max_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item] {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        loop {
+            match self.next() {
+                Some(x) => if cmp(&x, &best) != std.cmp.Ordering.Less { best = x }
+                None => return Some(best)
+            }
+        }
+    }
+    /// 比較関数で最小の要素（等しければ最初のもの）
+    fn min_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item] {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        loop {
+            match self.next() {
+                Some(x) => if cmp(&x, &best) == std.cmp.Ordering.Less { best = x }
+                None => return Some(best)
+            }
+        }
+    }
+    /// f の値が最大の要素（等しければ最後のもの）
+    fn max_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item] {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        let mut bk = f(&best)
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let k = f(&x)
+                    if k.cmp(&bk) != std.cmp.Ordering.Less {
+                        best = x
+                        bk = k
+                    }
+                }
+                None => return Some(best)
+            }
+        }
+    }
+    /// f の値が最小の要素（等しければ最初のもの）
+    fn min_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item] {
+        let mut best = match self.next() {
+            Some(x) => x
+            None => return None
+        }
+        let mut bk = f(&best)
+        loop {
+            match self.next() {
+                Some(x) => {
+                    let k = f(&x)
+                    if k.cmp(&bk) == std.cmp.Ordering.Less {
+                        best = x
+                        bk = k
+                    }
+                }
+                None => return Some(best)
+            }
+        }
+    }
     /// p が true を返す最初の要素の位置
     fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize] {
         let mut i = 0usize
@@ -396,5 +512,298 @@ impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E] {
             }
         }
         Ok(V.from_iter(buf))
+    }
+}
+
+/// `Iterator.filter_map` の反復子
+pub struct FilterMap[I, F] {
+    it: I
+    f: F
+}
+impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for FilterMap[I, F] {
+    type Item = B
+    fn next(&mut self) -> Option[B] {
+        loop {
+            match self.it.next() {
+                Some(x) => match (self.f)(x) {
+                    Some(y) => return Some(y)
+                    None => {}
+                }
+                None => return None
+            }
+        }
+    }
+}
+impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> Option[B]] DoubleEndedIterator for FilterMap[I, F] {
+    fn next_back(&mut self) -> Option[B] {
+        loop {
+            match self.it.next_back() {
+                Some(x) => match (self.f)(x) {
+                    Some(y) => return Some(y)
+                    None => {}
+                }
+                None => return None
+            }
+        }
+    }
+}
+
+/// `Iterator.flat_map` の反復子。front は前から、back は後ろから展開中の内側の反復子。
+/// 外側を使い切ったら it を None にする
+pub struct FlatMap[I, U: IntoIterator, F] {
+    it: Option[I]
+    f: F
+    front: Option[U.IntoIter]
+    back: Option[U.IntoIter]
+}
+impl[I: Iterator, U: IntoIterator, F: FnMut(I.Item) -> U] Iterator for FlatMap[I, U, F] where U.IntoIter: Iterator[Item = U.Item] {
+    type Item = U.Item
+    fn next(&mut self) -> Option[U.Item] {
+        loop {
+            match &mut self.front {
+                Some(inner) => match inner.next() {
+                    Some(x) => return Some(x)
+                    None => self.front = None
+                }
+                None => {}
+            }
+            let nxt = match &mut self.it {
+                Some(outer) => outer.next()
+                None => None
+            }
+            match nxt {
+                Some(x) => self.front = Some((self.f)(x).into_iter())
+                None => {
+                    self.it = None
+                    // 外側を使い切った：後ろから展開中の残りを返す
+                    return match &mut self.back {
+                        Some(inner) => inner.next()
+                        None => None
+                    }
+                }
+            }
+        }
+    }
+}
+impl[I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I.Item) -> U] DoubleEndedIterator for FlatMap[I, U, F] where U.IntoIter: DoubleEndedIterator[Item = U.Item] {
+    fn next_back(&mut self) -> Option[U.Item] {
+        loop {
+            match &mut self.back {
+                Some(inner) => match inner.next_back() {
+                    Some(x) => return Some(x)
+                    None => self.back = None
+                }
+                None => {}
+            }
+            let nxt = match &mut self.it {
+                Some(outer) => outer.next_back()
+                None => None
+            }
+            match nxt {
+                Some(x) => self.back = Some((self.f)(x).into_iter())
+                None => {
+                    self.it = None
+                    return match &mut self.front {
+                        Some(inner) => inner.next_back()
+                        None => None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Iterator.flatten` の反復子
+/// （U は外側の要素の型）
+pub struct Flatten[I, U: IntoIterator] {
+    it: Option[I]
+    front: Option[U.IntoIter]
+    back: Option[U.IntoIter]
+}
+impl[I: Iterator[Item = U], U: IntoIterator] Iterator for Flatten[I, U] where U.IntoIter: Iterator[Item = U.Item] {
+    type Item = U.Item
+    fn next(&mut self) -> Option[U.Item] {
+        loop {
+            match &mut self.front {
+                Some(inner) => match inner.next() {
+                    Some(x) => return Some(x)
+                    None => self.front = None
+                }
+                None => {}
+            }
+            let nxt = match &mut self.it {
+                Some(outer) => outer.next()
+                None => None
+            }
+            match nxt {
+                Some(x) => self.front = Some(x.into_iter())
+                None => {
+                    self.it = None
+                    return match &mut self.back {
+                        Some(inner) => inner.next()
+                        None => None
+                    }
+                }
+            }
+        }
+    }
+}
+impl[I: DoubleEndedIterator[Item = U], U: IntoIterator] DoubleEndedIterator for Flatten[I, U] where U.IntoIter: DoubleEndedIterator[Item = U.Item] {
+    fn next_back(&mut self) -> Option[U.Item] {
+        loop {
+            match &mut self.back {
+                Some(inner) => match inner.next_back() {
+                    Some(x) => return Some(x)
+                    None => self.back = None
+                }
+                None => {}
+            }
+            let nxt = match &mut self.it {
+                Some(outer) => outer.next_back()
+                None => None
+            }
+            match nxt {
+                Some(x) => self.back = Some(x.into_iter())
+                None => {
+                    self.it = None
+                    return match &mut self.front {
+                        Some(inner) => inner.next_back()
+                        None => None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Iterator.take_while` の反復子。一度 false になったら、それ以降は元の反復子を進めない
+pub struct TakeWhile[I, P] {
+    it: I
+    p: P
+    done: bool
+}
+impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        if self.done { return None }
+        match self.it.next() {
+            Some(x) => {
+                if (self.p)(&x) { return Some(x) }
+                self.done = true
+                None
+            }
+            None => {
+                self.done = true
+                None
+            }
+        }
+    }
+}
+
+/// `Iterator.skip_while` の反復子
+pub struct SkipWhile[I, P] {
+    it: I
+    p: P
+    started: bool
+}
+impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for SkipWhile[I, P] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        if self.started { return self.it.next() }
+        loop {
+            match self.it.next() {
+                Some(x) => if !(self.p)(&x) {
+                    self.started = true
+                    return Some(x)
+                }
+                None => return None
+            }
+        }
+    }
+}
+
+/// `Iterator.peekable` の反復子。peeked は覗いた結果（Some(None) は「終わりを覗いた」）
+pub struct Peekable[I: Iterator] {
+    it: I
+    peeked: Option[Option[I.Item]]
+}
+impl[I: Iterator] Peekable[I] {
+    /// 次の要素の参照を、取り出さずに返す
+    pub fn peek(&mut self) -> Option[&I.Item] {
+        if self.peeked.is_none() { self.peeked = Some(self.it.next()) }
+        match &self.peeked {
+            Some(Some(x)) => Some(x)
+            _ => None
+        }
+    }
+    /// 次の要素の可変参照を、取り出さずに返す（書き換えると、次の next はその値を返す）
+    pub fn peek_mut(&mut self) -> Option[&mut I.Item] {
+        if self.peeked.is_none() { self.peeked = Some(self.it.next()) }
+        match &mut self.peeked {
+            Some(Some(x)) => Some(x)
+            _ => None
+        }
+    }
+    /// 次の要素が f を満たせば取り出して返し、満たさなければ取り出さずに None を返す
+    pub fn next_if[F: FnOnce(&I.Item) -> bool](&mut self, f: F) -> Option[I.Item] {
+        let x = match self.peeked.take() {
+            Some(p) => p
+            None => self.it.next()
+        }
+        match x {
+            Some(v) => {
+                if f(&v) { return Some(v) }
+                self.peeked = Some(Some(v))
+                None
+            }
+            None => {
+                self.peeked = Some(None)
+                None
+            }
+        }
+    }
+}
+impl[I: Iterator] Peekable[I] where I.Item: std.cmp.Eq {
+    /// 次の要素が want と等しければ取り出して返す
+    pub fn next_if_eq(&mut self, want: &I.Item) -> Option[I.Item] {
+        let x = match self.peeked.take() {
+            Some(p) => p
+            None => self.it.next()
+        }
+        match x {
+            Some(v) => {
+                if v.eq(want) { return Some(v) }
+                self.peeked = Some(Some(v))
+                None
+            }
+            None => {
+                self.peeked = Some(None)
+                None
+            }
+        }
+    }
+}
+impl[I: Iterator] Iterator for Peekable[I] {
+    type Item = I.Item
+    fn next(&mut self) -> Option[I.Item] {
+        match self.peeked.take() {
+            Some(p) => p
+            None => self.it.next()
+        }
+    }
+}
+impl[I: DoubleEndedIterator] DoubleEndedIterator for Peekable[I] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        match &self.peeked {
+            Some(None) => return None
+            _ => {}
+        }
+        match self.it.next_back() {
+            Some(x) => Some(x)
+            None => match self.peeked.take() {
+                Some(p) => p
+                None => None
+            }
+        }
     }
 }

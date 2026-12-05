@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.7 max・min は要素の型が Ord を実装するときだけ使える（f64 は Ord を実装しないので max_by を使う）
+fn main() {
+    let v = [1.5, 0.5].to_vec()
+    let _ = v.into_iter().max()
+}
