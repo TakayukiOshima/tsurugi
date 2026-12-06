@@ -482,6 +482,7 @@ impl<'a> FnCtxt<'a> {
 
     fn demand_eq(&mut self, span: Span, expected: &Ty, found: &Ty) -> bool {
         let n0 = self.inf.pending_consts.len();
+        self.inf.last_const_fail = None;
         let r = self.inf.unify(expected, found);
         // 後回しにした長さの等式に、報告する位置を付ける
         let n1 = self.inf.pending_consts.len();
@@ -497,13 +498,16 @@ impl<'a> FnCtxt<'a> {
             }
             // 解けていない長さは由来の comptime 引数の名前で示す（`[_ * _]i32` ではなく `[N * N]i32`）
             let (e, f) = (self.inf.name_consts_in(&e), self.inf.name_consts_in(&f));
-            self.err(
-                Diagnostic::error("E2001", "typeck-mismatch")
-                    .arg("expected", self.tcx.ty_str(&e))
-                    .arg("found", self.tcx.ty_str(&f))
-                    .span(span)
-                    .primary_label("typeck-mismatch.label"),
-            );
+            let d = Diagnostic::error("E2001", "typeck-mismatch")
+                .arg("expected", self.tcx.ty_str(&e))
+                .arg("found", self.tcx.ty_str(&f))
+                .span(span)
+                .primary_label("typeck-mismatch.label");
+            let d = match self.inf.last_const_fail.take() {
+                Some((a, b)) => self.no_solution_note(d, &a, &b),
+                None => d,
+            };
+            self.err(d);
             return false;
         }
         true
@@ -590,11 +594,25 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
+    /// 推論変数を含む長さの等式が成り立たないとき、「`N * N = 8` を満たす `N` の値はない」と注記する
+    fn no_solution_note(&self, d: Diagnostic, a: &Const, b: &Const) -> Diagnostic {
+        let mut names = vec![];
+        self.inf.unknown_const_names(a, &mut names);
+        self.inf.unknown_const_names(b, &mut names);
+        match Self::describe_const_names(&names) {
+            Some(n) => d
+                .arg("names", n)
+                .arg("eq", format!("{} = {}", ConstDisplay(&self.inf.name_const(a)), ConstDisplay(&self.inf.name_const(b))))
+                .note("typeck-len-no-solution"),
+            None => d,
+        }
+    }
+
     fn recheck_consts(&mut self, final_pass: bool) {
-        for (a, b, sp) in self.inf.recheck_consts(final_pass) {
+        for (a, b, sp, contradiction) in self.inf.recheck_consts(final_pass) {
             let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
             let span = sp.unwrap_or(self.body.expr(self.body.value).span);
-            if has_infer(&a) || has_infer(&b) {
+            if !contradiction && (has_infer(&a) || has_infer(&b)) {
                 if self.reported_unknown.insert(span) {
                     let mut names = vec![];
                     self.inf.unknown_const_names(&a, &mut names);
@@ -611,12 +629,12 @@ impl<'a> FnCtxt<'a> {
                     self.err(d.span(span));
                 }
             } else {
-                self.err(
-                    Diagnostic::error("E2073", "typeck-array-len-mismatch")
-                        .arg("expected", format!("{}", ConstDisplay(&a)))
-                        .arg("found", format!("{}", ConstDisplay(&b)))
-                        .span(span),
-                );
+                let d = Diagnostic::error("E2073", "typeck-array-len-mismatch")
+                    .arg("expected", format!("{}", ConstDisplay(&self.inf.name_const(&a))))
+                    .arg("found", format!("{}", ConstDisplay(&self.inf.name_const(&b))))
+                    .span(span);
+                let d = self.no_solution_note(d, &a, &b);
+                self.err(d);
             }
         }
     }

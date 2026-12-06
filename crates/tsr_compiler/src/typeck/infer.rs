@@ -18,6 +18,8 @@ pub struct InferTables {
     pub pending_consts: Vec<(Const, Const, Option<tsr_diag::Span>)>,
     /// 長さの推論変数の由来（comptime 引数の名前と、それを持つ関数・型の名前）。診断で名前を示すのに使う
     pub const_names: std::collections::HashMap<u32, (std::rc::Rc<str>, String)>,
+    /// 推論変数を含む長さの等式が成り立たなかったとき、その等式（診断の注記に使う。いちばん外側の等式が残る）
+    pub last_const_fail: Option<(Const, Const)>,
 }
 
 #[derive(Debug)]
@@ -287,9 +289,19 @@ impl InferTables {
     }
 
     pub fn unify_const(&mut self, a: &Const, b: &Const) -> Result<(), UnifyError> {
+        let (da, db) = (self.deep_const(a), self.deep_const(b));
+        let r = self.unify_const_inner(&da, &db);
+        let inf = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
+        if r.is_err() && (inf(&da) || inf(&db)) {
+            self.last_const_fail = Some((da, db));
+        }
+        r
+    }
+
+    fn unify_const_inner(&mut self, a: &Const, b: &Const) -> Result<(), UnifyError> {
         use Const::*;
-        let a = self.deep_const(a);
-        let b = self.deep_const(b);
+        let a = a.clone();
+        let b = b.clone();
         let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Infer(_)));
         match (&a, &b) {
             _ if a == b => Ok(()),
@@ -377,7 +389,8 @@ impl InferTables {
 
     /// 後回しにした長さの等式を解き直す。解けた・まだ決まらないものは除き、
     /// 矛盾したもの（と、final なら推論変数が残ったもの）を返す
-    pub fn recheck_consts(&mut self, final_pass: bool) -> Vec<(Const, Const, Option<tsr_diag::Span>)> {
+    /// 4つ目は「矛盾した」（true）か「最後まで決まらなかった」（false）か
+    pub fn recheck_consts(&mut self, final_pass: bool) -> Vec<(Const, Const, Option<tsr_diag::Span>, bool)> {
         let mut bad = vec![];
         loop {
             let list = std::mem::take(&mut self.pending_consts);
@@ -388,7 +401,7 @@ impl InferTables {
             for (a, b, sp) in list {
                 let n0 = self.pending_consts.len();
                 if self.unify_const(&a, &b).is_err() {
-                    bad.push((self.deep_const(&a), self.deep_const(&b), sp));
+                    bad.push((self.deep_const(&a), self.deep_const(&b), sp, true));
                 }
                 // 位置を引き継ぐ
                 for e in self.pending_consts[n0..].iter_mut() {
@@ -403,7 +416,7 @@ impl InferTables {
         }
         if final_pass {
             for (a, b, sp) in std::mem::take(&mut self.pending_consts) {
-                bad.push((self.deep_const(&a), self.deep_const(&b), sp));
+                bad.push((self.deep_const(&a), self.deep_const(&b), sp, false));
             }
         }
         bad

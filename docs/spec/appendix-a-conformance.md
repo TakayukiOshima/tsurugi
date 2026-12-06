@@ -35,6 +35,7 @@
 | §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |
 | §4.7・§8.5 | 掛け算を含む長さの式（多項式の正規化・定数での割り算・多項式の逆算・`[N * N]T` を対象とする実装） | run/array_len_poly、types/array_len_poly_normalize_ok、array_len_poly_solve_ok、array_len_poly_ambiguous、array_len_poly_no_solution、array_len_poly_mismatch、generics/impl_len_poly_ok、impl_len_poly_param_coefficient、impl_len_poly_no_match |
 | §4.7 | 長さが決まらないときの診断（comptime 引数の名前・持ち主・等式） | ui/len_param_unknown |
+| §4.7 | 解がない長さの等式の注記・後回しの等式の矛盾（E2073） | ui/len_no_solution、types/array_len_deferred_no_solution |
 | §6.3 | `match` のガードは束縛への共有参照で評価し、真になってから値を移す | run/match_guard_by_ref、ownership/guard_fallback_uses_value_ok、guard_then_mutate_ok、guard_move_binding、guard_mutate_binding、guard_mut_ref_binding_write、guard_moved_then_used |
 | §5.5.3 | let チェーン（`if`・`while` の条件で let と条件を `&&` でつなぐ。値は続く条件が真になってから移す） | run/let_chains、patterns/let_chain_ok、let_chain_not_in_else、syntax/let_outside_cond、let_in_parens、ownership/let_chain_fallback_ok、let_chain_move_in_cond、let_chain_mutate_in_cond、let_chain_moved_after、let_chain_committed_before_next_let |
 | §7.4 | &mut を経由した書込みと変数の mut | ownership/write_through_mut_ref_field、write_through_shared_in_mut_ref、reassign_mut_ref_field_needs_mut |
