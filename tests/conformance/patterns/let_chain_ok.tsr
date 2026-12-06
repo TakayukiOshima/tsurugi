@@ -1,0 +1,13 @@
+// expect: ok
+// let チェーン：前の let の束縛は後ろの項と本体で使える。while でも使える
+fn main() {
+    let v = Some(vec_of())
+    if let Some(xs) = v && let Some(first) = xs.first() && *first > 0 {
+        println("{} {:?}", first, xs)
+    }
+    let mut it = vec_of().into_iter()
+    while let Some(x) = it.next() && x < 3 { println("{}", x) }
+    let n = 4
+    if n > 3 && let Some(k) = Some(n * 2) { println("{}", k) } else if let 0 = n { println("zero") }
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v.push(5); v }

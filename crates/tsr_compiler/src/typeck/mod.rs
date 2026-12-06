@@ -1194,6 +1194,12 @@ impl<'a> FnCtxt<'a> {
                     }
                 }
             }
+            ExprKind::Let(p, s) => {
+                // let チェーンの項：パターンを照合した結果の bool
+                let st = self.check_expr(*s);
+                self.check_pat(*p, &st, BindingMode::ByValue);
+                Ty::bool()
+            }
             ExprKind::Match(s, arms) => {
                 let st = self.check_expr(*s);
                 let sdiv = self.diverges;
@@ -3167,6 +3173,10 @@ impl<'a> FnCtxt<'a> {
                 if let Some(f) = f {
                     self.cap_expr(*f, u, floor, acc);
                 }
+            }
+            ExprKind::Let(p, scrut) => {
+                let pu = self.cap_pat_use(*p);
+                self.cap_expr(*scrut, pu, floor, acc);
             }
             ExprKind::Match(scrut, arms) => {
                 let mut su = CapUse::Read;

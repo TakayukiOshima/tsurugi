@@ -1136,6 +1136,10 @@ impl<'a> Builder<'a> {
                 }
                 true
             }
+            ExprKind::If(c, t, els) if self.is_let_chain(*c) => {
+                self.lower_if_chain(dest, *c, *t, *els, span);
+                true
+            }
             ExprKind::If(c, t, els) => {
                 let cop = self.expr_operand(*c);
                 let tb = self.new_block();
@@ -1875,6 +1879,85 @@ impl<'a> Builder<'a> {
         }
         self.terminate(TermKind::Unreachable, span);
         self.switch_to(join);
+    }
+
+    fn is_let_chain(&self, c: ExprId) -> bool {
+        match &self.hir.expr(c).kind {
+            ExprKind::Binary(BinOp::And, a, b) => self.is_let_chain(*a) || self.is_let_chain(*b),
+            ExprKind::Let(..) => true,
+            _ => false,
+        }
+    }
+
+    fn chain_operands(&self, c: ExprId, out: &mut Vec<ExprId>) {
+        match &self.hir.expr(c).kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                self.chain_operands(*a, out);
+                self.chain_operands(*b, out);
+            }
+            _ => out.push(c),
+        }
+    }
+
+    /// let チェーン `if let p1 = e1 && c1 && let p2 = e2 && c2 { … }`（§5）。
+    /// let の照合が済んだら、束縛はまずガードと同じく共有参照として作り、続く bool の項を評価する。
+    /// 次の let の前（または最後）まで項がすべて真になったところで値を移す（束縛を確定する）。
+    /// どこかで偽・不一致になったら、それまでに確定した束縛を drop して else へ進む
+    fn lower_if_chain(&mut self, dest: Place, c: ExprId, then: ExprId, els: Option<ExprId>, span: Span) {
+        let mut ops = vec![];
+        self.chain_operands(c, &mut ops);
+        let else_bb = self.new_block();
+        let join = self.new_block();
+        self.push_scope();
+        let depth = self.scopes.len() - 1;
+        let saved = self.upvar_map.clone();
+        let mut pending: Vec<(PatId, Place)> = vec![];
+        for op in ops {
+            let fail = self.new_block();
+            match self.hir.expr(op).kind.clone() {
+                ExprKind::Let(p, scrut) => {
+                    self.commit_chain(&mut pending, &saved);
+                    let sp = self.expr_place(scrut, false);
+                    self.test_pat(p, sp.clone(), fail);
+                    self.guard_mode = true;
+                    self.bind_pat_phase(p, sp.clone(), false);
+                    self.guard_mode = false;
+                    pending.push((p, sp));
+                }
+                _ => {
+                    let cop = self.expr_operand(op);
+                    self.branch_if(cop, fail, span);
+                }
+            }
+            // 失敗したとき：ここまでに確定した束縛と一時変数を drop して else へ
+            let cont = self.cur;
+            self.switch_to(fail);
+            self.exit_scopes(depth, span);
+            self.goto(else_bb, span);
+            self.switch_to(cont);
+        }
+        self.commit_chain(&mut pending, &saved);
+        self.expr_into(dest.clone(), then);
+        self.pop_scope(span);
+        self.goto(join, span);
+        self.switch_to(else_bb);
+        match els {
+            Some(x) => self.expr_into(dest, x),
+            None => self.assign(dest, Rvalue::Use(Operand::unit()), span),
+        }
+        self.goto(join, span);
+        self.switch_to(join);
+    }
+
+    /// let チェーンの保留中の束縛を確定する（共有参照としての見せ方をやめ、値を移す）
+    fn commit_chain(&mut self, pending: &mut Vec<(PatId, Place)>, saved: &HashMap<LocalId, Place>) {
+        if pending.is_empty() {
+            return;
+        }
+        self.upvar_map = saved.clone();
+        for (p, pl) in std::mem::take(pending) {
+            self.bind_pat(p, pl);
+        }
     }
 
     fn lower_for(&mut self, dest: Place, e: ExprId, pat: PatId, iter: ExprId, body: ExprId, span: Span) {

@@ -1,0 +1,6 @@
+// expect: error E3001
+// 次の let に進んだ時点で前の let の値は移っているので、後で条件が偽になっても else では使えない
+fn main() {
+    let o = Some("a".to_string())
+    if let Some(s) = o && let Some(c) = s.chars().next() && c == 'z' { println("{}", s) } else { println("{:?}", o) }
+}

@@ -13,3 +13,4 @@ syntax-chained-comparison = 比較演算子は連続して使えません（`{ $
     .help = `&&` でつないだ2つの比較に分けてください。例: `a < b && b < c`
 syntax-rest-pattern-here = `..` はタプル・構造体・配列のパターンの中でのみ使えます（配列のパターンでは1つまで）
 syntax-bad-pattern-literal = このパターンにはリテラルしか書けません
+syntax-let-not-in-cond = `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます

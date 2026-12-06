@@ -1,0 +1,25 @@
+hello
+else Some("hi")
+else None
+first 1 of [1, 2, 5, 1]
+k = 10
+fallback true
+drop d3
+drop d2
+else2
+after
+x = 1
+x = 2
+Q1 1 2
+left -1
+other
+ab cde
+Some(["ab", "cde"])
+pop b
+drop b
+drop stop
+left 1
+end
+drop a
+drop d1
+[exit 0]

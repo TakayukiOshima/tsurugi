@@ -444,6 +444,8 @@ pub enum ExprKind {
     IfLet { pat: Pat, scrut: Box<Expr>, then: Block, els: Option<Box<Expr>> },
     /// `while let p = e { … }`
     WhileLet { pat: Pat, scrut: Box<Expr>, body: Block },
+    /// `let p = e`：if・while の条件の `&&` の項としてだけ書ける（let チェーン。§5）
+    Let { pat: Pat, scrut: Box<Expr> },
     /// ラベル付きのループ `'a: loop { … }`（中身は Loop・While・WhileLet・For）
     Labeled(Ident, Box<Expr>),
     Match { scrut: Box<Expr>, arms: Vec<MatchArm> },
