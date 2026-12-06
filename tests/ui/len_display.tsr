@@ -1,0 +1,5 @@
+// 長さの式の表示：定数の係数は前に書き、式にかけるときは括弧を付ける
+fn f[comptime N: usize, comptime M: usize](a: [N][M]i32) -> [(N + 1) * M * 3]i32 { a }
+fn g[comptime N: usize](a: [N - 1]i32) -> [(N - 1) * 2]i32 { a }
+fn h[comptime N: usize](a: [N / 2]i32) -> [N / 2 * 2 + 1]i32 { a }
+fn main() {}
