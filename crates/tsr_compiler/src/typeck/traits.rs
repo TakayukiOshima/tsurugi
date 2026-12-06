@@ -392,11 +392,30 @@ impl Tcx {
             let mut probe = inf.clone();
             let fresh = self.fresh_substs_for(&mut probe, *imp);
             let itr_s = subst_substs(&itr.substs, &fresh);
+            let n0 = probe.pending_consts.len();
             if probe.unify_substs(&itr_s, &tr.substs).is_err() {
                 continue;
             }
-            // 入れ子の義務（impl の境界）
+            // 長さの式（`impl[comptime N] … for [N + 1]T`）：後回しにした等式をこの候補の中で解き直す。
+            // 矛盾すれば当てはまらない。決まらないまま残れば、呼び出し側の長さがまだ推論中なら保留、
+            // そうでなければ（`[K]` に対する `[N + 1]` のように）当てはまるとは言えないので候補にしない
             let mut ambiguous = false;
+            match probe.settle_consts_from(n0) {
+                Err(()) => continue,
+                Ok(true) => {
+                    let caller_infer = tr.substs.iter().any(|g| match g {
+                        GenericArg::Ty(t) => crate::typeck::infer::has_const_infer(&inf.resolve(t)),
+                        GenericArg::Const(c) => inf.deep_const(c).any_leaf(&|x| matches!(x, Const::Infer(_))),
+                        _ => false,
+                    });
+                    if !caller_infer {
+                        continue;
+                    }
+                    ambiguous = true;
+                }
+                Ok(false) => {}
+            }
+            // 入れ子の義務（impl の境界）
             let mut ok = true;
             for p in self.all_predicates(*imp) {
                 match p {

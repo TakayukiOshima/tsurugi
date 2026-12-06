@@ -237,6 +237,93 @@ impl Const {
         Some(Ok((*v, (n - l.c) / c)))
     }
 
+    /// 長さの式が、det（もう決まる型引数）以外にただ1つの型引数を含み、それについて解ける
+    /// （線形な式の係数つきの1項として現れる）なら、その型引数の位置を返す。
+    /// impl の対象の型から comptime 引数が決まるかの判定に使う
+    pub fn determines_param(&self, det: &std::collections::HashSet<u32>) -> Option<u32> {
+        let mut ps = vec![];
+        fn leaves(c: &Const, out: &mut Vec<u32>) {
+            match c {
+                Const::Op(_, a, b) => {
+                    leaves(a, out);
+                    leaves(b, out);
+                }
+                Const::Param(i, _) => out.push(*i),
+                _ => {}
+            }
+        }
+        leaves(self, &mut ps);
+        ps.retain(|i| !det.contains(i));
+        ps.dedup();
+        let i = *ps.first()?;
+        if ps.iter().any(|j| *j != i) {
+            return None;
+        }
+        let l = Linear::of(self);
+        let mut found = false;
+        for (t, _) in &l.terms {
+            match t {
+                Const::Param(j, _) if *j == i => found = true,
+                t if t.any_leaf(&|x| matches!(x, Const::Param(j, _) if *j == i)) => return None,
+                _ => {}
+            }
+        }
+        found.then_some(i)
+    }
+
+    /// 線形な式どうしの等式 a = b を、ただ1つの推論変数 ?v について記号的に解く
+    /// （`?n + 1 = K + 2` → `?n = K + 1`）。推論変数がちょうど1つ、片側に係数 c で現れるときだけ扱う。
+    /// Some(Ok((v, 式)))：解けた、Some(Err(()))：解がないと分かる、None：この形では決まらない
+    pub fn solve_linear(a: &Const, b: &Const) -> Option<Result<(u32, Const), ()>> {
+        let is_inf = |t: &Const| matches!(t, Const::Infer(_));
+        let has_inf = |t: &Const| t.any_leaf(&|x| matches!(x, Const::Infer(_)));
+        let (la, lb) = (Linear::of(a), Linear::of(b));
+        let (mut lv, lo) = match (la.terms.iter().any(|(t, _)| has_inf(t)), lb.terms.iter().any(|(t, _)| has_inf(t))) {
+            (true, false) => (la, lb),
+            (false, true) => (lb, la),
+            _ => return None,
+        };
+        if lv.terms.iter().filter(|(t, _)| has_inf(t)).count() != 1 {
+            return None;
+        }
+        let i = lv.terms.iter().position(|(t, _)| has_inf(t)).unwrap();
+        if !is_inf(&lv.terms[i].0) {
+            return None;
+        }
+        let (Const::Infer(v), c) = lv.terms.remove(i) else { unreachable!() };
+        // c × ?v = lo - lv
+        let mut rest = lo;
+        let k = rest.try_sub_terms(&lv)?;
+        if rest.c < k {
+            // 項の値は 0 以上：残りが定数だけなら解はない
+            return if rest.terms.is_empty() { Some(Err(())) } else { None };
+        }
+        rest.c -= k;
+        if rest.c % c != 0 || rest.terms.iter().any(|(_, k)| k % c != 0) {
+            return if rest.terms.is_empty() { Some(Err(())) } else { None };
+        }
+        rest.c /= c;
+        for e in rest.terms.iter_mut() {
+            e.1 /= c;
+        }
+        Some(Ok((v, rest.build())))
+    }
+
+    /// 等式 a = b が（推論変数・型引数がどんな値でも）成り立たないと分かるか。
+    /// 項の値は 0 以上なので「定数だけの側 < もう片側の定数」なら成り立たず、
+    /// すべての項の係数が g の倍数なら両側の定数は g で割った余りが等しくなければならない
+    pub fn never_equal(a: &Const, b: &Const) -> bool {
+        let (la, lb) = (Linear::of(a), Linear::of(b));
+        if (la.terms.is_empty() && la.c < lb.c) || (lb.terms.is_empty() && lb.c < la.c) {
+            return true;
+        }
+        fn gcd(a: u64, b: u64) -> u64 {
+            if b == 0 { a } else { gcd(b, a % b) }
+        }
+        let g = la.terms.iter().chain(lb.terms.iter()).fold(0, |g, (_, k)| gcd(g, *k));
+        g > 1 && la.c % g != lb.c % g
+    }
+
     /// 式の葉（値・型引数・推論変数）を f で置き換えて作り直す（簡約もする）
     pub fn map_leaves(&self, f: &mut dyn FnMut(&Const) -> Const) -> Const {
         match self {

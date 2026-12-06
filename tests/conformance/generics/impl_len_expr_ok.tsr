@@ -1,0 +1,13 @@
+// expect: ok
+// 長さの式を impl の対象に使う：[0] と [N + 1]、[2 * N] と [2 * N + 1] は重ならない（§4.7・§8）
+trait Name { fn name(&self) -> i32 }
+impl Name for [0]i32 { fn name(&self) -> i32 { 0 } }
+impl[comptime N: usize] Name for [N + 1]i32 { fn name(&self) -> i32 { 1 } }
+trait Parity { fn odd(&self) -> bool }
+impl[comptime N: usize] Parity for [2 * N]u8 { fn odd(&self) -> bool { false } }
+impl[comptime N: usize] Parity for [2 * N + 1]u8 { fn odd(&self) -> bool { true } }
+fn head[comptime K: usize](a: [2 * K + 2]i32) -> i32 { a.name() }
+fn main() {
+    let _ = [1, 2].name() + [0i32; 0].name() + head([1, 2])
+    let _ = [1u8, 2, 3].odd()
+}
