@@ -942,6 +942,20 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
         Const::Param(_, n) => write!(f, "{}", n),
         Const::Infer(_) => write!(f, "_"),
         Const::Error => write!(f, "{{error}}"),
+        // 定数の係数は前に書く（正規形の `N * 2` は `2 * N`、`N * M * 3` は `3 * N * M`）
+        Const::Op(ConstOp::Mul, a, b) if matches!(**b, Const::Val(_)) && !matches!(**a, Const::Val(_)) => {
+            write_const(f, b)?;
+            write!(f, " * ")?;
+            let need = matches!(&**a, Const::Op(o, ..) if !matches!(o, ConstOp::Mul));
+            if need {
+                write!(f, "(")?;
+            }
+            write_const(f, a)?;
+            if need {
+                write!(f, ")")?;
+            }
+            Ok(())
+        }
         Const::Op(op, a, b) => {
             // 優先順位の低い式を中に持つときは括弧を付ける
             let paren = |c: &Const, f: &mut fmt::Formatter<'_>, tight: bool| -> fmt::Result {
