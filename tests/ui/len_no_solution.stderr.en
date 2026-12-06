@@ -1,0 +1,33 @@
+error[E2001]: mismatched types: expected `[N * N]i32`, found `[8]i32`
+ --> len_no_solution.tsr:7:18
+  |
+7 |     let _ = side([0; 8])
+  |                  ^^^^^^ expected `[N * N]i32`
+  |
+  = note: no value of comptime parameter(s) `N` (`side`) satisfies `N * N = 8`
+
+error[E2001]: mismatched types: expected `[N * 2]i32`, found `[3]i32`
+ --> len_no_solution.tsr:8:18
+  |
+8 |     let _ = even([0; 3])
+  |                  ^^^^^^ expected `[N * 2]i32`
+  |
+  = note: no value of comptime parameter(s) `N` (`even`) satisfies `N * 2 = 3`
+
+error[E2073]: mismatched array lengths: expected `N * 4`, found `6`
+ --> len_no_solution.tsr:9:17
+  |
+9 |     let _ = two([0; 6], [0; 4])
+  |                 ^^^^^^ 
+  |
+  = note: no value of comptime parameter(s) `N` (`two`) satisfies `N * 4 = 6`
+
+error[E2001]: mismatched types: expected `[N + 3]i32`, found `[2]i32`
+  --> len_no_solution.tsr:10:18
+   |
+10 |     let _ = plus([0; 2])
+   |                  ^^^^^^ expected `[N + 3]i32`
+   |
+  = note: no value of comptime parameter(s) `N` (`plus`) satisfies `N + 3 = 2`
+
+aborting due to 4 previous error(s)

@@ -1,0 +1,4 @@
+// expect: error E2073
+// 後回しにした N * M = 6 は、M = 4 が決まると矛盾する（E2005 ではない）
+fn two[comptime N: usize, comptime M: usize](_a: [N * M]i32, _b: [M]i32) -> usize { N }
+fn main() { let _ = two([0; 6], [0; 4]) }

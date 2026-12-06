@@ -129,3 +129,4 @@ typeck-unconstrained-comptime-param = comptime 引数 { $name } が実装の対�
 typeck-len-param-unknown = comptime 引数 { $names } の値を推論できません
     .note = 配列の長さは `{ $eq }` を満たす必要がありますが、これでは値が決まりません
     .help = comptime 引数を `{ $owner }[…]` のように明示してください
+typeck-len-no-solution = `{ $eq }` を満たす comptime 引数 { $names } の値はありません
