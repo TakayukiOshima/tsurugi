@@ -1,0 +1,5 @@
+// expect: error E2074
+// C が決まっても R * C の R は決まらない（C = 0 なら R は何でもよい）
+trait Grid { fn rows(&self) -> usize }
+impl[comptime R: usize, comptime C: usize] Grid for ([C]i32, [R * C]i32) { fn rows(&self) -> usize { R } }
+fn main() {}

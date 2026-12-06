@@ -1,0 +1,9 @@
+// expect: ok
+// 推論変数1つの多項式は値から解き（N * N = 9 → N = 3）、ほかの変数が決まれば線形になる（R * 3 = 6 → R = 2）。
+// ?n × 単項式 は記号的に解く（?r * M = N * M + M → ?r = N + 1）
+fn sq[comptime N: usize](a: [N * N]i32) -> usize { N }
+fn rows[comptime R: usize, comptime C: usize](a: [R * C]i32, c: [C]i32) -> usize { R }
+fn pass[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> usize { rows(a.flatten().concat(b), b) }
+fn main() {
+    let _ = sq([0; 9]) + rows([0; 6], [1, 2, 3]) + pass([[1, 2]], [3, 4])
+}

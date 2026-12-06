@@ -179,15 +179,15 @@ impl Const {
         if let (Val(x), Val(y)) = (&a, &b) {
             return op.eval(*x, *y).map(Val).unwrap_or(Error);
         }
-        // 足し算と定数倍は線形な形（係数 × 項 の和 + 定数）にそろえる：N * 2 と N + N、N + M と M + N が同じ形になる
-        if op == Add || (op == Mul && (matches!(a, Val(_)) || matches!(b, Val(_)))) {
+        // 足し算と掛け算は多項式の形（係数 × 単項式 の和 + 定数）にそろえる：N * 2 と N + N、N + M と M + N、
+        // (N + 1) * M と N * M + M、N * M と M * N が同じ形になる
+        if op == Add || op == Mul {
             let mut la = Linear::of(&a);
             let lb = Linear::of(&b);
             if op == Add {
                 la.add(&lb);
             } else {
-                let (l, k) = if let Val(k) = b { (la, k) } else if let Val(k) = a { (lb, k) } else { unreachable!() };
-                la = l.scale(k);
+                la = la.mul(&lb);
             }
             return la.build();
         }
@@ -214,9 +214,21 @@ impl Const {
                     return Op(Sub, Rc::new(la.build()), Rc::new(Val(k)));
                 }
             }
-            // 定数でない項どうしの掛け算は表示の順に並べる
-            (Mul, x, y) if format!("{}", ConstDisplay(y)) < format!("{}", ConstDisplay(x)) => {
-                return Op(op, Rc::new(b), Rc::new(a));
+            // 定数で割る・余りを取る：すべての係数と定数が割り切れるなら計算する（(2 * N + 4) / 2 → N + 2、(2 * N) % 2 → 0）。
+            // 型引数を含む式で割る簡約はしない（N * M / M は M = 0 のとき 0 で割ることになる）
+            (Div | Rem, _, Val(k)) if *k > 0 => {
+                let la = Linear::of(&a);
+                if la.c % k == 0 && la.terms.iter().all(|(_, c)| c % k == 0) {
+                    if op == Rem {
+                        return Val(0);
+                    }
+                    let mut la = la;
+                    la.c /= k;
+                    for e in la.terms.iter_mut() {
+                        e.1 /= k;
+                    }
+                    return la.build();
+                }
             }
             _ => {}
         }
@@ -227,14 +239,47 @@ impl Const {
     /// Some(Ok((v, 値)))：解けた、Some(Err(()))：解がない、None：この形では解けない
     pub fn solve_for_infer(&self, n: u64) -> Option<Result<(u32, u64), ()>> {
         let l = Linear::of(self);
-        if l.terms.len() != 1 {
-            return None;
+        if l.terms.len() == 1 {
+            if let (Const::Infer(v), c) = &l.terms[0] {
+                if n < l.c || (n - l.c) % c != 0 {
+                    return Some(Err(()));
+                }
+                return Some(Ok((*v, (n - l.c) / c)));
+            }
         }
-        let (Const::Infer(v), c) = &l.terms[0] else { return None };
-        if n < l.c || (n - l.c) % c != 0 {
-            return Some(Err(()));
+        // ただ1つの推論変数の多項式（`?n * ?n`、`?n * ?n + ?n`）：係数は 0 以上なので 0 以上で狭義単調増加。
+        // 二分探索で解く
+        let mut var = None;
+        for (t, _) in &l.terms {
+            for f in factors(t) {
+                match (f, var) {
+                    (Const::Infer(v), None) => var = Some(v),
+                    (Const::Infer(v), Some(w)) if v == w => {}
+                    _ => return None,
+                }
+            }
         }
-        Some(Ok((*v, (n - l.c) / c)))
+        let v = var?;
+        let eval = |x: u64| -> Option<u64> {
+            let mut sum = l.c;
+            for (t, k) in &l.terms {
+                let mut m = *k;
+                for _ in factors(t) {
+                    m = m.checked_mul(x)?;
+                }
+                sum = sum.checked_add(m)?;
+            }
+            Some(sum)
+        };
+        let (mut lo, mut hi) = (0u64, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match eval(mid) {
+                Some(y) if y >= n => hi = mid,
+                _ => lo = mid + 1,
+            }
+        }
+        if eval(lo) == Some(n) { Some(Ok((v, lo))) } else { Some(Err(())) }
     }
 
     /// 長さの式が、det（もう決まる型引数）以外にただ1つの型引数を含み、それについて解ける
@@ -259,13 +304,16 @@ impl Const {
         if ps.iter().any(|j| *j != i) {
             return None;
         }
+        // i を含む項は、i だけの単項式（係数は定数）でなければならない：線形な式（`N + 1`・`2 * N`）は
+        // 記号的に、i だけの多項式（`N * N`・`N * N + N`）は長さが値になってから解ける
         let l = Linear::of(self);
         let mut found = false;
         for (t, _) in &l.terms {
-            match t {
-                Const::Param(j, _) if *j == i => found = true,
-                t if t.any_leaf(&|x| matches!(x, Const::Param(j, _) if *j == i)) => return None,
-                _ => {}
+            let fs = factors(t);
+            if fs.iter().all(|f| matches!(f, Const::Param(j, _) if *j == i)) {
+                found = true;
+            } else if t.any_leaf(&|x| matches!(x, Const::Param(j, _) if *j == i)) {
+                return None;
             }
         }
         found.then_some(i)
@@ -288,7 +336,38 @@ impl Const {
         }
         let i = lv.terms.iter().position(|(t, _)| has_inf(t)).unwrap();
         if !is_inf(&lv.terms[i].0) {
-            return None;
+            // ?v × 単項式 m：?v が因子にちょうど1回現れる（`?n * M = N * M + M` → `?n = N + 1`）
+            let (t, c) = lv.terms.remove(i);
+            let mut fs = factors(&t);
+            let j = fs.iter().position(|f| is_inf(f))?;
+            let Const::Infer(v) = fs.remove(j) else { unreachable!() };
+            if fs.iter().any(|f| has_inf(f)) {
+                return None;
+            }
+            let mut rest = lo;
+            let k = rest.try_sub_terms(&lv)?;
+            // m は 0 かもしれないので、定数が残る・何も残らないときは決めない
+            if rest.c != k || rest.terms.is_empty() {
+                return None;
+            }
+            rest.c = 0;
+            let mut q = Linear { terms: vec![], c: 0 };
+            for (t, kt) in &rest.terms {
+                if kt % c != 0 {
+                    return None;
+                }
+                let mut tf = factors(t);
+                for f in &fs {
+                    let p = tf.iter().position(|x| x == f)?;
+                    tf.remove(p);
+                }
+                if tf.is_empty() {
+                    q.c += kt / c;
+                } else {
+                    q.terms.push((monomial(tf), kt / c));
+                }
+            }
+            return Some(Ok((v, q.build())));
         }
         let (Const::Infer(v), c) = lv.terms.remove(i) else { unreachable!() };
         // c × ?v = lo - lv
@@ -360,12 +439,34 @@ impl Linear {
                 l.add(&Linear::of(b));
                 l
             }
-            Const::Op(ConstOp::Mul, a, b) if matches!(**b, Const::Val(_)) => {
-                let Const::Val(k) = **b else { unreachable!() };
-                Linear::of(a).scale(k)
-            }
+            Const::Op(ConstOp::Mul, a, b) => Linear::of(a).mul(&Linear::of(b)),
             t => Linear { terms: vec![(t.clone(), 1)], c: 0 },
         }
+    }
+    /// 多項式どうしの積（単項式は因子を並べ直して作る）
+    fn mul(&self, o: &Linear) -> Linear {
+        let mut out = Linear { terms: vec![], c: self.c.saturating_mul(o.c) };
+        let push = |out: &mut Linear, t: Const, k: u64| {
+            if k == 0 {
+                return;
+            }
+            match out.terms.iter_mut().find(|(u, _)| *u == t) {
+                Some(e) => e.1 = e.1.saturating_add(k),
+                None => out.terms.push((t, k)),
+            }
+        };
+        for (ta, ka) in &self.terms {
+            for (tb, kb) in &o.terms {
+                let mut fs = factors(ta);
+                fs.extend(factors(tb));
+                push(&mut out, monomial(fs), ka.saturating_mul(*kb));
+            }
+            push(&mut out, ta.clone(), ka.saturating_mul(o.c));
+        }
+        for (tb, kb) in &o.terms {
+            push(&mut out, tb.clone(), kb.saturating_mul(self.c));
+        }
+        out
     }
     fn add(&mut self, o: &Linear) {
         for (t, k) in &o.terms {
@@ -375,14 +476,6 @@ impl Linear {
             }
         }
         self.c = self.c.saturating_add(o.c);
-    }
-    fn scale(mut self, k: u64) -> Linear {
-        for e in self.terms.iter_mut() {
-            e.1 = e.1.saturating_mul(k);
-        }
-        self.terms.retain(|e| e.1 > 0);
-        self.c = self.c.saturating_mul(k);
-        self
     }
     /// o の項をすべて self から引けるなら引いて、o の定数を返す
     fn try_sub_terms(&mut self, o: &Linear) -> Option<u64> {
@@ -401,7 +494,7 @@ impl Linear {
     }
     fn build(mut self) -> Const {
         self.terms.retain(|e| e.1 > 0);
-        self.terms.sort_by_cached_key(|(t, _)| format!("{}", ConstDisplay(t)));
+        self.terms.sort_by_cached_key(|(t, _)| factors(t).iter().map(atom_key).collect::<Vec<_>>());
         let mut out: Option<Const> = None;
         for (t, k) in self.terms {
             let term = if k == 1 { t } else { Const::Op(ConstOp::Mul, Rc::new(t), Rc::new(Const::Val(k))) };
@@ -416,6 +509,35 @@ impl Linear {
             Some(x) => Const::Op(ConstOp::Add, Rc::new(x), Rc::new(Const::Val(self.c))),
         }
     }
+}
+
+/// 単項式の因子（`N * M` → [N, M]）。定数倍は含まない
+fn factors(t: &Const) -> Vec<Const> {
+    match t {
+        Const::Op(ConstOp::Mul, a, b) if !matches!(**a, Const::Val(_)) && !matches!(**b, Const::Val(_)) => {
+            let mut v = factors(a);
+            v.extend(factors(b));
+            v
+        }
+        t => vec![t.clone()],
+    }
+}
+
+/// 因子の並べ順：型引数は宣言の順、推論変数、そのほかの式（表示の順）
+fn atom_key(t: &Const) -> (u8, u64, String) {
+    match t {
+        Const::Param(i, _) => (0, *i as u64, String::new()),
+        Const::Infer(v) => (1, *v as u64, String::new()),
+        t => (2, 0, format!("{}", ConstDisplay(t))),
+    }
+}
+
+/// 因子を並べて単項式を作る（左結合の掛け算）
+fn monomial(mut fs: Vec<Const>) -> Const {
+    fs.sort_by_cached_key(atom_key);
+    let mut it = fs.into_iter();
+    let first = it.next().unwrap();
+    it.fold(first, |acc, f| Const::Op(ConstOp::Mul, Rc::new(acc), Rc::new(f)))
 }
 
 pub struct ConstDisplay<'a>(pub &'a Const);

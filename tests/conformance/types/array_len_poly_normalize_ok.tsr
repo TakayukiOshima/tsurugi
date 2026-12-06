@@ -1,0 +1,11 @@
+// expect: ok
+// 掛け算を含む長さの式は多項式の形にそろえて比べる：(N + 1) * M と N * M + M、N * M と M * N は同じ型（§4.7）
+fn grow[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> [N * M + M]i32 { a.flatten().concat(b) }
+fn grow2[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> [(N + 1) * M]i32 { grow(a, b) }
+fn flat[comptime N: usize, comptime M: usize](a: [N][M]i32) -> [M * N]i32 { a.flatten() }
+fn half[comptime N: usize](a: [2 * N + 4]i32) -> [(2 * N + 4) / 2]i32 { let (x, _): ([N + 2]i32, [N + 2]i32) = a.split_array(); x }
+fn main() {
+    let _ = grow2([[1, 2]], [3, 4])
+    let _ = flat([[1], [2]])
+    let _ = half([1, 2, 3, 4])
+}

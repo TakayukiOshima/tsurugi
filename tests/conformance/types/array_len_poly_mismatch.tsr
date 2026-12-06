@@ -1,0 +1,4 @@
+// expect: error E2001
+// N * M と N + M は別の型
+fn f[comptime N: usize, comptime M: usize](a: [N * M]i32) -> [N + M]i32 { a }
+fn main() {}

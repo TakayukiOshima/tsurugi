@@ -1,0 +1,4 @@
+// expect: error E2001
+// N * N = 8 となる N はない
+fn sq[comptime N: usize](a: [N * N]i32) -> usize { N }
+fn main() { let _ = sq([0; 8]) }

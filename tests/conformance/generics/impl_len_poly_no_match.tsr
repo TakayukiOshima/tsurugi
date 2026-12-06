@@ -1,0 +1,5 @@
+// expect: error E2036
+// 長さ 15 は N * N にならない
+trait Square { fn side(&self) -> usize }
+impl[comptime N: usize] Square for [N * N]i32 { fn side(&self) -> usize { N } }
+fn main() { let _ = [0; 15].side() }

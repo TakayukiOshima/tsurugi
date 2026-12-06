@@ -1,0 +1,32 @@
+// 掛け算を含む長さの式（多項式の正規化・逆算・impl の対象）
+fn grow[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> [N * M + M]i32 {
+    a.flatten().concat(b)
+}
+// (N + 1) * M と N * M + M は同じ型
+fn append_row[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> [(N + 1) * M]i32 {
+    grow(a, b)
+}
+fn side[comptime N: usize](a: [N * N]i32) -> usize { N }
+fn rows[comptime R: usize, comptime C: usize](a: [R * C]i32, row: [C]i32) -> usize { R }
+// ?r * M = N * M + M を記号的に解く（R = N + 1）
+fn count_rows[comptime N: usize, comptime M: usize](a: [N][M]i32, b: [M]i32) -> usize {
+    rows(append_row(a, b), b)
+}
+fn halves[comptime N: usize](a: [2 * N + 4]i32) -> [(2 * N + 4) / 2]i32 {
+    let (x, _): ([N + 2]i32, [N + 2]i32) = a.split_array()
+    x
+}
+
+trait Square { fn side_len(&self) -> usize }
+impl[comptime N: usize] Square for [N * N]i32 {
+    fn side_len(&self) -> usize { N }
+}
+
+fn main() {
+    println("{:?}", append_row([[1, 2], [3, 4]], [5, 6]))
+    println("{} {}", side([0; 9]), side([0; 0]))
+    println("{}", rows([0; 6], [1, 2, 3]))
+    println("{}", count_rows([[1, 2, 3]], [4, 5, 6]))
+    println("{:?}", halves([1, 2, 3, 4, 5, 6]))
+    println("{} {}", [0; 16].side_len(), [7; 1].side_len())
+}
