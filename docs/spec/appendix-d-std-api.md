@@ -4808,7 +4808,13 @@ f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決ま
 - `pub fn each_ref['a](&'a self) -> [N]&'a T` — 各要素への参照の配列
 - `pub fn each_mut['a](&'a mut self) -> [N]&'a mut T` — 各要素への可変参照の配列
 - `pub fn zip[U](self, other: [N]U) -> [N](T, U)` — 2つの配列の同じ位置の要素の組の配列
+- `pub fn concat[comptime M: usize](self, other: [M]T) -> [N + M]T` — 2つの配列をつなげた配列 `[N + M]T`（要素を移す。`[1, 2].concat([3])` は `[1, 2, 3]`）
+- `@track_caller pub fn split_array[comptime K: usize](self) -> ([K]T, [N - K]T)` — 先頭の K 個と残りに分けた組 `([K]T, [N - K]T)`（要素を移す）。K > N ならパニックする
 - `pub fn into_vec(self) -> Vec[T]` — 要素を移した Vec
+
+**`impl[T, comptime N: usize, comptime M: usize] [N][M]T`**
+
+- `pub fn flatten(self) -> [N * M]T` — 配列の配列を1つの配列 `[N * M]T` に平らにする（要素を移す。`[[1, 2], [3, 4]].flatten()` は `[1, 2, 3, 4]`）
 
 **`impl[T, comptime N: usize] std.iter.IntoIterator for [N]T`**
 

@@ -1,0 +1,12 @@
+// expect: ok
+// 同じ値を表す長さの式は同じ型：N + M と M + N、N * 2 と N + N、(N + 1) - 1 と N
+fn a[comptime N: usize, comptime M: usize](x: [N + M]i32) -> [M + N]i32 { x }
+fn b[comptime N: usize](x: [N + N]i32) -> [N * 2]i32 { x }
+fn c[comptime N: usize](x: [N + 1 - 1]i32) -> [N]i32 { x }
+fn d[comptime N: usize, comptime M: usize](x: [N + M]i32) -> [N + M - M]i32 { std.array.from_fn(|i| x[i]) }
+fn main() {
+    let r: [3]i32 = a[1, 2]([1, 2, 3])
+    let s = b([1, 2, 3, 4])
+    let t: [2]i32 = d[2, 1]([1, 2, 3])
+    println("{:?} {:?} {:?} {:?}", r, s, c([5]), t)
+}

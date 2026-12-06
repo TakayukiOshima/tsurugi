@@ -1,0 +1,8 @@
+// expect: error E2005
+// N + M = 5 だけでは N と M が決まらない
+fn concat_copy[T: Copy, comptime N: usize, comptime M: usize](a: [N]T, b: [M]T) -> [N + M]T {
+    std.array.from_fn(|i| if i < N { a[i] } else { b[i - N] })
+}
+fn main() {
+    let e: [5]usize = concat_copy(std.array.from_fn(|i| i), std.array.from_fn(|i| i))
+}

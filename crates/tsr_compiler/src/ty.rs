@@ -126,22 +126,215 @@ pub enum Const {
     Param(u32, Rc<str>),
     Infer(u32),
     Error,
-    /// `c - k`（長さが型引数の配列のパターンの残り `[N - k]T`）。単相化で c が値になると引き算する
-    Sub(Rc<Const>, u64),
+    /// 長さの式 `a op b`（§4）。`[N + M]T`・`[N - 1]T`（パターンの残り）・`[N * 2]T` など。
+    /// 単相化で型引数が値になると計算する
+    Op(ConstOp, Rc<Const>, Rc<Const>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstOp {
+    Add,
+    /// 引き算は 0 で止まる（`N - k` は N < k なら 0）
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl ConstOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ConstOp::Add => "+",
+            ConstOp::Sub => "-",
+            ConstOp::Mul => "*",
+            ConstOp::Div => "/",
+            ConstOp::Rem => "%",
+        }
+    }
+    fn eval(self, a: u64, b: u64) -> Option<u64> {
+        match self {
+            ConstOp::Add => a.checked_add(b),
+            ConstOp::Sub => Some(a.saturating_sub(b)),
+            ConstOp::Mul => a.checked_mul(b),
+            ConstOp::Div => a.checked_div(b),
+            ConstOp::Rem => a.checked_rem(b),
+        }
+    }
 }
 
 impl Const {
-    /// `c - k` を作る（値なら計算し、引き算の入れ子はまとめる）
+    /// `c - k`
     pub fn sub(c: Const, k: u64) -> Const {
-        if k == 0 {
-            return c;
+        Const::op(ConstOp::Sub, c, Const::Val(k))
+    }
+
+    /// `a op b` を作り、簡約する：値どうしは計算し、定数を右へ寄せ、定数の足し算・掛け算をまとめる。
+    /// 同じ値を表す式は（よくある形では）同じ形になる
+    pub fn op(op: ConstOp, a: Const, b: Const) -> Const {
+        use Const::*;
+        use ConstOp::*;
+        if matches!(a, Error) || matches!(b, Error) {
+            return Error;
         }
-        match c {
-            Const::Val(v) => Const::Val(v.saturating_sub(k)),
-            Const::Error => Const::Error,
-            Const::Sub(b, j) => Const::Sub(b, j + k),
-            c => Const::Sub(Rc::new(c), k),
+        if let (Val(x), Val(y)) = (&a, &b) {
+            return op.eval(*x, *y).map(Val).unwrap_or(Error);
         }
+        // 足し算と定数倍は線形な形（係数 × 項 の和 + 定数）にそろえる：N * 2 と N + N、N + M と M + N が同じ形になる
+        if op == Add || (op == Mul && (matches!(a, Val(_)) || matches!(b, Val(_)))) {
+            let mut la = Linear::of(&a);
+            let lb = Linear::of(&b);
+            if op == Add {
+                la.add(&lb);
+            } else {
+                let (l, k) = if let Val(k) = b { (la, k) } else if let Val(k) = a { (lb, k) } else { unreachable!() };
+                la = l.scale(k);
+            }
+            return la.build();
+        }
+        match (op, &a, &b) {
+            (Sub, _, Val(0)) | (Div, _, Val(1)) => return a,
+            (Sub, x, y) if x == y => return Val(0),
+            // (x - j) - k → x - (j + k)
+            (Sub, Op(Sub, x, j), Val(k)) if matches!(**j, Val(_)) => {
+                let Val(j) = **j else { unreachable!() };
+                return Const::op(Sub, (**x).clone(), Val(j.saturating_add(*k)));
+            }
+            // 線形な式どうしの引き算：b の各項が a に（同じ係数以上で）含まれていれば引く（0 で止まる引き算でも同じ値）
+            (Sub, _, _) => {
+                let mut la = Linear::of(&a);
+                let lb = Linear::of(&b);
+                if let Some(rest_const) = la.try_sub_terms(&lb) {
+                    // 項は引けた。定数部分：la.c - rest_const
+                    if la.c >= rest_const {
+                        la.c -= rest_const;
+                        return la.build();
+                    }
+                    let k = rest_const - la.c;
+                    la.c = 0;
+                    return Op(Sub, Rc::new(la.build()), Rc::new(Val(k)));
+                }
+            }
+            // 定数でない項どうしの掛け算は表示の順に並べる
+            (Mul, x, y) if format!("{}", ConstDisplay(y)) < format!("{}", ConstDisplay(x)) => {
+                return Op(op, Rc::new(b), Rc::new(a));
+            }
+            _ => {}
+        }
+        Op(op, Rc::new(a), Rc::new(b))
+    }
+
+    /// 「この式 = n」を、ただ1つの推論変数 ?v について解く（線形な式 c × ?v + k = n）。
+    /// Some(Ok((v, 値)))：解けた、Some(Err(()))：解がない、None：この形では解けない
+    pub fn solve_for_infer(&self, n: u64) -> Option<Result<(u32, u64), ()>> {
+        let l = Linear::of(self);
+        if l.terms.len() != 1 {
+            return None;
+        }
+        let (Const::Infer(v), c) = &l.terms[0] else { return None };
+        if n < l.c || (n - l.c) % c != 0 {
+            return Some(Err(()));
+        }
+        Some(Ok((*v, (n - l.c) / c)))
+    }
+
+    /// 式の葉（値・型引数・推論変数）を f で置き換えて作り直す（簡約もする）
+    pub fn map_leaves(&self, f: &mut dyn FnMut(&Const) -> Const) -> Const {
+        match self {
+            Const::Op(op, a, b) => {
+                let a = a.map_leaves(f);
+                let b = b.map_leaves(f);
+                Const::op(*op, a, b)
+            }
+            c => f(c),
+        }
+    }
+
+    /// 葉のどれかが pred を満たすか
+    pub fn any_leaf(&self, pred: &dyn Fn(&Const) -> bool) -> bool {
+        match self {
+            Const::Op(_, a, b) => a.any_leaf(pred) || b.any_leaf(pred),
+            c => pred(c),
+        }
+    }
+}
+
+/// 線形な長さの式：Σ 係数 × 項 + 定数（項は型引数・推論変数・線形でない式）
+struct Linear {
+    terms: Vec<(Const, u64)>,
+    c: u64,
+}
+
+impl Linear {
+    fn of(x: &Const) -> Linear {
+        match x {
+            Const::Val(n) => Linear { terms: vec![], c: *n },
+            Const::Op(ConstOp::Add, a, b) => {
+                let mut l = Linear::of(a);
+                l.add(&Linear::of(b));
+                l
+            }
+            Const::Op(ConstOp::Mul, a, b) if matches!(**b, Const::Val(_)) => {
+                let Const::Val(k) = **b else { unreachable!() };
+                Linear::of(a).scale(k)
+            }
+            t => Linear { terms: vec![(t.clone(), 1)], c: 0 },
+        }
+    }
+    fn add(&mut self, o: &Linear) {
+        for (t, k) in &o.terms {
+            match self.terms.iter_mut().find(|(u, _)| u == t) {
+                Some(e) => e.1 = e.1.saturating_add(*k),
+                None => self.terms.push((t.clone(), *k)),
+            }
+        }
+        self.c = self.c.saturating_add(o.c);
+    }
+    fn scale(mut self, k: u64) -> Linear {
+        for e in self.terms.iter_mut() {
+            e.1 = e.1.saturating_mul(k);
+        }
+        self.terms.retain(|e| e.1 > 0);
+        self.c = self.c.saturating_mul(k);
+        self
+    }
+    /// o の項をすべて self から引けるなら引いて、o の定数を返す
+    fn try_sub_terms(&mut self, o: &Linear) -> Option<u64> {
+        for (t, k) in &o.terms {
+            let e = self.terms.iter().find(|(u, _)| u == t)?;
+            if e.1 < *k {
+                return None;
+            }
+        }
+        for (t, k) in &o.terms {
+            let e = self.terms.iter_mut().find(|(u, _)| u == t).unwrap();
+            e.1 -= k;
+        }
+        self.terms.retain(|e| e.1 > 0);
+        Some(o.c)
+    }
+    fn build(mut self) -> Const {
+        self.terms.retain(|e| e.1 > 0);
+        self.terms.sort_by_cached_key(|(t, _)| format!("{}", ConstDisplay(t)));
+        let mut out: Option<Const> = None;
+        for (t, k) in self.terms {
+            let term = if k == 1 { t } else { Const::Op(ConstOp::Mul, Rc::new(t), Rc::new(Const::Val(k))) };
+            out = Some(match out {
+                None => term,
+                Some(acc) => Const::Op(ConstOp::Add, Rc::new(acc), Rc::new(term)),
+            });
+        }
+        match out {
+            None => Const::Val(self.c),
+            Some(x) if self.c == 0 => x,
+            Some(x) => Const::Op(ConstOp::Add, Rc::new(x), Rc::new(Const::Val(self.c))),
+        }
+    }
+}
+
+pub struct ConstDisplay<'a>(pub &'a Const);
+impl fmt::Display for ConstDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_const(f, self.0)
     }
 }
 
@@ -344,7 +537,12 @@ impl Ty {
             if matches!(t.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
                 found = true
             }
-            if let TyKind::Array(_, Const::Param(..) | Const::Sub(..)) = t.kind() {
+            if let TyKind::Array(_, c) = t.kind() {
+                if c.any_leaf(&|x| matches!(x, Const::Param(..))) {
+                    found = true
+                }
+            }
+            if let TyKind::Array(_, Const::Param(..)) = t.kind() {
                 found = true
             }
         });
@@ -453,8 +651,8 @@ impl TyFolder for Subst<'_> {
                 return x.clone();
             }
         }
-        if let Const::Sub(b, k) = c {
-            return Const::sub(self.fold_const(b), *k);
+        if let Const::Op(..) = c {
+            return c.map_leaves(&mut |x| self.fold_const(x));
         }
         c.clone()
     }
@@ -535,9 +733,32 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
         Const::Param(_, n) => write!(f, "{}", n),
         Const::Infer(_) => write!(f, "_"),
         Const::Error => write!(f, "{{error}}"),
-        Const::Sub(b, k) => {
+        Const::Op(op, a, b) => {
+            // 優先順位の低い式を中に持つときは括弧を付ける
+            let paren = |c: &Const, f: &mut fmt::Formatter<'_>, tight: bool| -> fmt::Result {
+                let need = matches!(c, Const::Op(o, ..) if matches!(o, ConstOp::Add | ConstOp::Sub) && tight);
+                if need {
+                    write!(f, "(")?;
+                }
+                write_const(f, c)?;
+                if need {
+                    write!(f, ")")?;
+                }
+                Ok(())
+            };
+            let tight = matches!(op, ConstOp::Mul | ConstOp::Div | ConstOp::Rem);
+            paren(a, f, tight)?;
+            write!(f, " {} ", op.symbol())?;
+            // 右側は同じ優先順位でも括弧が要る（N - (M - 1)）
+            let need_r = matches!(&**b, Const::Op(o, ..) if tight || !matches!(o, ConstOp::Mul | ConstOp::Div | ConstOp::Rem));
+            if need_r {
+                write!(f, "(")?;
+            }
             write_const(f, b)?;
-            write!(f, " - {}", k)
+            if need_r {
+                write!(f, ")")?;
+            }
+            Ok(())
         }
     }
 }

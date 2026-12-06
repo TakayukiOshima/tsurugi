@@ -1,0 +1,8 @@
+// expect: ok
+// 配列の concat・split_array・flatten の型
+fn main() {
+    let a: [5]String = ["a".to_string(), "b".to_string()].concat(["c".to_string(), "d".to_string(), "e".to_string()])
+    let (l, r): ([2]String, [3]String) = a.split_array()
+    let f: [6]i32 = [[1, 2], [3, 4], [5, 6]].flatten()
+    println("{:?} {:?} {:?}", l, r, f)
+}
