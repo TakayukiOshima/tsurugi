@@ -1,0 +1,6 @@
+// expect: error E3013
+use std.mem.ManuallyDrop
+fn main() {
+    let m = ManuallyDrop.new("a".to_string())
+    let s: String = *m
+}

@@ -1,0 +1,7 @@
+// expect: error E3001
+use std.mem.ManuallyDrop
+fn main() {
+    let m = ManuallyDrop.new("a".to_string())
+    let s = ManuallyDrop.into_inner(m)
+    println("{}", m.len())
+}
