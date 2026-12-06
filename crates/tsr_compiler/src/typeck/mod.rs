@@ -471,8 +471,8 @@ impl<'a> FnCtxt<'a> {
                 if let Const::Infer(u32::MAX) = c {
                     return self.0.new_const_var();
                 }
-                if let Const::Sub(b, k) = c {
-                    return Const::sub(self.fold_const(b), *k);
+                if let Const::Op(..) = c {
+                    return c.map_leaves(&mut |x| self.fold_const(x));
                 }
                 c.clone()
             }
@@ -481,7 +481,16 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn demand_eq(&mut self, span: Span, expected: &Ty, found: &Ty) -> bool {
-        if self.inf.unify(expected, found).is_err() {
+        let n0 = self.inf.pending_consts.len();
+        let r = self.inf.unify(expected, found);
+        // 後回しにした長さの等式に、報告する位置を付ける
+        let n1 = self.inf.pending_consts.len();
+        for e in self.inf.pending_consts[n0.min(n1)..].iter_mut() {
+            if e.2.is_none() {
+                e.2 = Some(span);
+            }
+        }
+        if r.is_err() {
             let (e, f) = (self.resolve(expected), self.resolve(found));
             if e.has_error() || f.has_error() {
                 return false;
@@ -523,7 +532,28 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
+    /// 後回しにした長さの等式を解き直し、矛盾を報告する
+    fn recheck_consts(&mut self, final_pass: bool) {
+        for (a, b, sp) in self.inf.recheck_consts(final_pass) {
+            let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
+            let span = sp.unwrap_or(self.body.expr(self.body.value).span);
+            if has_infer(&a) || has_infer(&b) {
+                if self.reported_unknown.insert(span) {
+                    self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+                }
+            } else {
+                self.err(
+                    Diagnostic::error("E2073", "typeck-array-len-mismatch")
+                        .arg("expected", format!("{}", ConstDisplay(&a)))
+                        .arg("found", format!("{}", ConstDisplay(&b)))
+                        .span(span),
+                );
+            }
+        }
+    }
+
     pub fn select_where_possible(&mut self) {
+        self.recheck_consts(false);
         loop {
             let mut progress = false;
             let pend = std::mem::take(&mut self.pending);
@@ -3717,7 +3747,7 @@ impl<'a> FnCtxt<'a> {
                             }
                             Const::Error => Ty::error(),
                             // 長さが型引数の配列：長さは実行時に調べ、残りは `[N - k]T`
-                            Const::Param(..) | Const::Sub(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
+                            Const::Param(..) | Const::Op(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
                             Const::Infer(_) => {
                                 self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
                                 Ty::error()
@@ -3808,6 +3838,7 @@ impl<'a> FnCtxt<'a> {
 
     fn finish(&mut self) {
         self.select_where_possible();
+        self.recheck_consts(true);
         // 整数・浮動小数点の既定型
         for i in 0..self.inf.vars.len() {
             if self.inf.vars[i].0.is_none() {
@@ -4084,8 +4115,8 @@ impl<'a> FnCtxt<'a> {
                     if let Const::Infer(_) = c {
                         return Const::Error;
                     }
-                    if let Const::Sub(b, k) = c {
-                        return Const::sub(self.fold_const(b), *k);
+                    if let Const::Op(..) = c {
+                        return c.map_leaves(&mut |x| self.fold_const(x));
                     }
                     c.clone()
                 }

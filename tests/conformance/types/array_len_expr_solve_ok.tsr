@@ -1,0 +1,8 @@
+// expect: ok
+// 長さの式から型引数を逆算する：N + 1 = 3、2N + 1 = 5
+fn drop_first[comptime N: usize](a: [N + 1]i32) -> [N]i32 { std.array.from_fn(|i| a[i + 1]) }
+fn middle[comptime N: usize](a: [2 * N + 1]i32) -> i32 { a[N] }
+fn main() {
+    let x: [2]i32 = drop_first([1, 2, 3])
+    println("{:?} {}", x, middle([1, 2, 3, 4, 5]))
+}

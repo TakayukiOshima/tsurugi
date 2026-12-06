@@ -1,0 +1,4 @@
+// expect: error E4005
+// 長さの式で 0 で割ることはできない
+fn f[comptime N: usize](a: [N]i32) -> [N / 0]i32 { a }
+fn main() {}

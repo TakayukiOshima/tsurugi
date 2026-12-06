@@ -1,0 +1,6 @@
+// expect: error E2001
+// 2N + 1 は偶数にならない
+fn middle[comptime N: usize](a: [2 * N + 1]i32) -> i32 { a[N] }
+fn main() {
+    println("{}", middle([1, 2, 3, 4]))
+}

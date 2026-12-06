@@ -123,3 +123,4 @@ typeck-slice-pattern-len = this pattern has { $found } element(s), but the array
 typeck-slice-pattern-len-min = this pattern needs at least { $found } element(s), but the array has { $expected }
 typeck-slice-rest-unsized = the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T`
 typeck-slice-pattern-generic-len = the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation
+typeck-array-len-mismatch = mismatched array lengths: expected `{ $expected }`, found `{ $found }`

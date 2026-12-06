@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：145 コード、163 種類のメッセージ。
+収録数：146 コード、164 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -136,6 +136,7 @@
 | E2070 | このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です | this pattern needs at least { $found } element(s), but the array has { $expected } |  |
 | E2071 | スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます | the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T` |  |
 | E2072 | 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください | the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation |  |
+| E2073 | 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です | mismatched array lengths: expected `{ $expected }`, found `{ $found }` |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

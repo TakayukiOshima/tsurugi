@@ -51,6 +51,32 @@ impl[T, comptime N: usize] [N]T {
         std.mem.forget(b)
         out
     }
+    /// 2つの配列をつなげた配列 `[N + M]T`（要素を移す。`[1, 2].concat([3])` は `[1, 2, 3]`）
+    pub fn concat[comptime M: usize](self, other: [M]T) -> [N + M]T {
+        let a = self
+        let b = other
+        let pa = a.as_slice().as_ptr()
+        let pb = b.as_slice().as_ptr()
+        // SAFETY: a・b の各要素を1回だけ読み出して（移して）新しい配列に入れ、a・b は forget するので二重に drop しない
+        let out = from_fn(|i| unsafe {
+            if i < N { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pa, i)) } else { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pb, i - N)) }
+        })
+        std.mem.forget(a)
+        std.mem.forget(b)
+        out
+    }
+    /// 先頭の K 個と残りに分けた組 `([K]T, [N - K]T)`（要素を移す）。K > N ならパニックする
+    @track_caller
+    pub fn split_array[comptime K: usize](self) -> ([K]T, [N - K]T) {
+        if K > N { panic("split_array: K ({}) is greater than the array length ({})", K, N) }
+        let a = self
+        let p = a.as_slice().as_ptr()
+        // SAFETY: K <= N を確かめた。a の各要素を1回だけ読み出して（移して）どちらかの配列に入れ、a は forget する
+        let left: [K]T = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+        let right: [N - K]T = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, K + i)) })
+        std.mem.forget(a)
+        (left, right)
+    }
     /// 要素を移した Vec
     pub fn into_vec(self) -> Vec[T] {
         let src = self
@@ -64,6 +90,18 @@ impl[T, comptime N: usize] [N]T {
         }
         std.mem.forget(src)
         v
+    }
+}
+
+impl[T, comptime N: usize, comptime M: usize] [N][M]T {
+    /// 配列の配列を1つの配列 `[N * M]T` に平らにする（要素を移す。`[[1, 2], [3, 4]].flatten()` は `[1, 2, 3, 4]`）
+    pub fn flatten(self) -> [N * M]T {
+        let a = self
+        let p = a.as_slice().as_ptr() as *const T
+        // SAFETY: [N][M]T は T が N × M 個、隙間なく並んだ配置。各要素を1回だけ読み出して（移して）a は forget する
+        let out = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+        std.mem.forget(a)
+        out
     }
 }
 

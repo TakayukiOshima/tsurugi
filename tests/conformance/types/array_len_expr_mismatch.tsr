@@ -1,0 +1,4 @@
+// expect: error E2001
+// [N + M]T と [N]T は（M が 0 でも）別の型
+fn f[comptime N: usize, comptime M: usize](a: [N]i32) -> [N + M]i32 { a }
+fn main() {}

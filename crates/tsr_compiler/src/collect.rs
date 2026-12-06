@@ -214,14 +214,24 @@ impl Tcx {
                         return c;
                     }
                 }
-                // `N - k`（k は定数）：長さが型引数の配列のパターンの残りの型（§6.2）
-                if let ast::ExprKind::Binary(ast::BinOp::Sub, a, b) = &e.kind {
-                    if let Some(k) = self.fold_const_usize(scope, b, 0) {
-                        let base = self.lower_const_expr(scope, a);
-                        if matches!(base, Const::Param(..) | Const::Sub(..)) {
-                            return Const::sub(base, k);
+                // 型引数を含む長さの式 `N + M`・`N - 1`・`N * 2` など（§4）。単相化で計算する
+                if let ast::ExprKind::Binary(bop, a, b) = &e.kind {
+                    let op = match bop {
+                        ast::BinOp::Add => Some(ConstOp::Add),
+                        ast::BinOp::Sub => Some(ConstOp::Sub),
+                        ast::BinOp::Mul => Some(ConstOp::Mul),
+                        ast::BinOp::Div => Some(ConstOp::Div),
+                        ast::BinOp::Rem => Some(ConstOp::Rem),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        let a = self.lower_const_expr(scope, a);
+                        let b = self.lower_const_expr(scope, b);
+                        if matches!(op, ConstOp::Div | ConstOp::Rem) && b == Const::Val(0) {
+                            self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));
+                            return Const::Error;
                         }
-                        return Const::Error;
+                        return Const::op(op, a, b);
                     }
                 }
                 self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));

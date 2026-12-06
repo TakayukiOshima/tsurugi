@@ -123,3 +123,4 @@ typeck-slice-pattern-len = このパターンの要素は { $found } 個です�
 typeck-slice-pattern-len-min = このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です
 typeck-slice-rest-unsized = スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます
 typeck-slice-pattern-generic-len = 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください
+typeck-array-len-mismatch = 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です
