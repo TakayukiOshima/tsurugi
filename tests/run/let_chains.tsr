@@ -1,0 +1,77 @@
+// let チェーン：if・while の条件で let と bool の項を && でつなぐ。値は続く条件が真になってから移す
+struct D { name: String }
+impl Drop for D {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+fn f(o: Option[String]) -> String {
+    if let Some(s) = o && s.len() > 3 {
+        s
+    } else {
+        format("else {:?}", o)
+    }
+}
+fn main() {
+    println("{}", f(Some("hello".to_string())))
+    println("{}", f(Some("hi".to_string())))
+    println("{}", f(None))
+    let v = Some(vec_of())
+    if let Some(xs) = v && let Some(first) = xs.first() && *first > 0 {
+        println("first {} of {:?}", first, xs)
+    }
+    let n = 5
+    if n > 3 && let Some(k) = Some(n * 2) && k < 20 {
+        println("k = {}", k)
+    }
+    let d = Some(D { name: "d1".to_string() })
+    if let Some(x) = d && x.name.len() > 10 {
+        println("long {}", x.name)
+    } else {
+        println("fallback {}", d.is_some())
+    }
+    let e = Some(D { name: "d2".to_string() })
+    if let Some(x) = e && x.name.len() == 2 && let Some(y) = Some(D { name: "d3".to_string() }) && y.name == x.name {
+        println("never")
+    } else {
+        println("else2")
+    }
+    println("after")
+    let mut it = vec_of().into_iter()
+    while let Some(x) = it.next() && x < 3 {
+        println("x = {}", x)
+    }
+    // 構造体パターン・ネスト・else if
+    let pts = [Pt { x: 1, y: 2 }, Pt { x: -1, y: 5 }, Pt { x: 3, y: -3 }]
+    for p in pts {
+        if let Pt { x, y } = p && x > 0 && y > 0 {
+            println("Q1 {} {}", x, y)
+        } else if let Pt { x, .. } = p && x < 0 {
+            println("left {}", x)
+        } else {
+            println("other")
+        }
+    }
+    // 条件の中のクロージャ・参照の束縛
+    let words = Some(["ab".to_string(), "cde".to_string()])
+    if let Some(ws) = &words && let [a, b] = ws && { let total = || a.len() + b.len(); total() == 5 } {
+        println("{} {}", a, b)
+    }
+    println("{:?}", words)
+    // while の条件が偽になったとき、そこまでに確定した束縛は drop される
+    let mut q = vec_d()
+    while let Some(d) = q.pop() && d.name.as_str() != "stop" {
+        println("pop {}", d.name)
+    }
+    println("left {}", q.len())
+    println("end")
+}
+
+struct Pt { x: i32, y: i32 }
+
+fn vec_d() -> Vec[D] {
+    let mut v = Vec.new()
+    v.push(D { name: "a".to_string() })
+    v.push(D { name: "stop".to_string() })
+    v.push(D { name: "b".to_string() })
+    v
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v.push(2); v.push(5); v.push(1); v }

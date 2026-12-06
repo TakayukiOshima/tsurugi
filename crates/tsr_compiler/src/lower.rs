@@ -162,6 +162,23 @@ impl<'t> Lowerer<'t> {
         }
     }
     /// 脱糖で補う `_` の腕
+    /// let チェーンの条件を左から順に下ろす。let の束縛は今のスコープに入り、後ろの項から見える
+    fn lower_let_chain(&mut self, e: &ast::Expr) -> ExprId {
+        match &e.kind {
+            ast::ExprKind::Binary(ast::BinOp::And, a, b) => {
+                let a = self.lower_let_chain(a);
+                let b = self.lower_let_chain(b);
+                self.add(ExprKind::Binary(ast::BinOp::And, a, b), e.span)
+            }
+            ast::ExprKind::Let { pat, scrut } => {
+                let s = self.lower_expr(scrut);
+                let p = self.lower_pat(pat);
+                self.add(ExprKind::Let(p, s), e.span)
+            }
+            _ => self.lower_expr(e),
+        }
+    }
+
     fn wild_arm(&mut self, user_pat: Span, body: ExprId, span: Span) -> Arm {
         let w = self.add_pat(PatKind::Wild, user_pat);
         self.body.desugared_wild.push((w, user_pat));
@@ -850,6 +867,19 @@ impl<'t> Lowerer<'t> {
                 let x = self.lower_expr(x);
                 ExprKind::Cast(x, self.lower_ty(t))
             }
+            A::If { cond, then, els } if is_let_chain(cond) => {
+                // let チェーン：条件の let の束縛は、後ろの項と then の中で使える
+                self.scopes.push(vec![]);
+                let c = self.lower_let_chain(cond);
+                let t = self.lower_block(then, false);
+                self.scopes.pop();
+                let e = els.as_ref().map(|x| self.lower_expr(x));
+                ExprKind::If(c, t, e)
+            }
+            A::Let { .. } => {
+                self.err(Diagnostic::error("E0017", "syntax-let-not-in-cond").span(span));
+                ExprKind::Error
+            }
             A::If { cond, then, els } => {
                 let c = self.lower_expr(cond);
                 let t = self.lower_block(then, false);
@@ -922,8 +952,15 @@ impl<'t> Lowerer<'t> {
             A::While { cond, body } => {
                 // loop { if cond { body } else { break } }
                 self.push_loop();
-                let c = self.lower_expr(cond);
+                let chain = is_let_chain(cond);
+                if chain {
+                    self.scopes.push(vec![]);
+                }
+                let c = if chain { self.lower_let_chain(cond) } else { self.lower_expr(cond) };
                 let b = self.lower_block(body, false);
+                if chain {
+                    self.scopes.pop();
+                }
                 self.loops.pop();
                 let brk = self.add(ExprKind::Break(None, 0), cond.span);
                 let els = self.add(ExprKind::Block { stmts: vec![], tail: Some(brk), unsafe_: false }, cond.span);
@@ -1109,4 +1146,13 @@ pub fn lower_all(tcx: &mut Tcx) {
 
 fn init_span(body: &Body, e: ExprId) -> Span {
     body.expr(e).span
+}
+
+/// 条件が `&&` でつないだ項に `let p = e` を含む let チェーンか
+fn is_let_chain(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Binary(ast::BinOp::And, a, b) => is_let_chain(a) || is_let_chain(b),
+        ast::ExprKind::Let { .. } => true,
+        _ => false,
+    }
 }

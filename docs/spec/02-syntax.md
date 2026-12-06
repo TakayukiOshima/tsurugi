@@ -156,11 +156,13 @@ Primary     = Literal | Ident | "self" | "Self"
             | "return" [ Expr ] | "break" [ Label ] [ Expr ] | "continue" [ Label ]
             | [ "move" ] Closure ;
 LoopExpr    = "loop" Block
-            | "while" ExprNoStruct Block
-            | "while" "let" Pattern "=" ExprNoStruct Block
+            | "while" Cond Block
             | "for" Pattern "in" ExprNoStruct Block ;
 Label       = Lifetime ;                                 (* 'outer の形。ループにだけ付けられる（E0010） *)
-IfExpr      = "if" ( ExprNoStruct | "let" Pattern "=" ExprNoStruct ) Block [ "else" ( IfExpr | Block ) ] ;
+IfExpr      = "if" Cond Block [ "else" ( IfExpr | Block ) ] ;
+Cond        = ExprNoStruct                               (* let を含まない条件 *)
+            | CondItem { "&&" CondItem } ;               (* let チェーン（§5.5.3） *)
+CondItem    = "let" Pattern "=" ExprAboveAnd | ExprAboveAnd ;  (* ExprAboveAnd は && ・ || より強く結びつく式（構造体リテラルなし） *)
 MatchArm    = Pattern [ "if" Expr ] "=>" ArmBody ( "," | NL | (* 直後が "}" *) ) { FieldSep } ;
 ArmBody     = Expr [ AssignOp Expr ] ;                   (* 腕の本体には代入も書ける *)
 Closure     = ( "|" [ ClosureParam { "," ClosureParam } ] "|" | "||" )

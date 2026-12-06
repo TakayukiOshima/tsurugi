@@ -1,0 +1,7 @@
+// expect: error E3001
+// 条件がすべて真になって移った値は、if の後では使えない
+fn main() {
+    let o = Some("a".to_string())
+    if let Some(s) = o && s.len() > 0 { println("{}", s) }
+    println("{:?}", o)
+}

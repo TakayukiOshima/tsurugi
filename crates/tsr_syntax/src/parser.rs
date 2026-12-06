@@ -94,7 +94,7 @@ pub fn significant(tokens: &[Token], text: &str) -> (Vec<Token>, HashMap<usize, 
 pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
     let f = p.file();
     for e in p.errors {
         diags.emit(e);
@@ -106,7 +106,7 @@ pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
 pub fn parse_expr_str(text: &str, file: u32, diags: &Diags) -> Expr {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
     let e = p.expr().unwrap_or(Expr { kind: ExprKind::Error, span: Span::new(file, 0, 0) });
     for d in p.errors {
         diags.emit(d);
@@ -122,6 +122,8 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
     file: u32,
     no_struct: bool,
+    /// if・while の条件を読んでいる（`let p = e` を式として読む）
+    in_cond: bool,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -1271,7 +1273,12 @@ impl<'a> Parser<'a> {
 
     // ------------- expressions -------------
     fn expr(&mut self) -> PResult<Expr> {
-        self.range_expr()
+        // 括弧・引数・ブロックなど入れ子の式の中では `let` を式として読まない
+        let save = self.in_cond;
+        self.in_cond = false;
+        let r = self.range_expr();
+        self.in_cond = save;
+        r
     }
 
     fn assign_op(k: K) -> Option<Option<BinOp>> {
@@ -1800,6 +1807,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Comptime(self.block()?)
             }
             K::KwIf => return self.if_expr(),
+            K::KwLet if self.in_cond => return self.let_cond(),
             K::KwMatch => {
                 self.bump();
                 let scrut = self.expr_no_struct()?;
@@ -1844,20 +1852,14 @@ impl<'a> Parser<'a> {
                 let inner = self.primary()?;
                 ExprKind::Labeled(label, Box::new(inner))
             }
-            K::KwWhile if self.peek_n(1) == K::KwLet => {
-                self.bump();
-                self.bump();
-                let pat = self.pat()?;
-                self.expect(K::Eq)?;
-                let scrut = self.expr_no_struct()?;
-                let body = self.block()?;
-                ExprKind::WhileLet { pat, scrut: Box::new(scrut), body }
-            }
             K::KwWhile => {
                 self.bump();
-                let cond = self.expr_no_struct()?;
+                let cond = self.cond_expr()?;
                 let body = self.block()?;
-                ExprKind::While { cond: Box::new(cond), body }
+                match cond.kind {
+                    ExprKind::Let { pat, scrut } => ExprKind::WhileLet { pat, scrut, body },
+                    kind => ExprKind::While { cond: Box::new(Expr { kind, span: cond.span }), body },
+                }
             }
             K::KwFor => {
                 self.bump();
@@ -1937,12 +1939,7 @@ impl<'a> Parser<'a> {
 
     fn if_expr(&mut self) -> PResult<Expr> {
         let lo = self.expect(K::KwIf)?.span;
-        let mut let_pat = None;
-        if self.eat(K::KwLet) {
-            let_pat = Some(self.pat()?);
-            self.expect(K::Eq)?;
-        }
-        let cond = self.expr_no_struct()?;
+        let cond = self.cond_expr()?;
         let then = self.block()?;
         let els = if self.eat(K::KwElse) {
             if self.at(K::KwIf) {
@@ -1955,11 +1952,34 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let kind = match let_pat {
-            Some(pat) => ExprKind::IfLet { pat, scrut: Box::new(cond), then, els },
-            None => ExprKind::If { cond: Box::new(cond), then, els },
+        let kind = match cond.kind {
+            ExprKind::Let { pat, scrut } => ExprKind::IfLet { pat, scrut, then, els },
+            kind => ExprKind::If { cond: Box::new(Expr { kind, span: cond.span }), then, els },
         };
         Ok(Expr { kind, span: lo.to(self.prev_span()) })
+    }
+
+    /// if・while の条件。`let p = e` を `&&` でつないだ let チェーンも読む（置ける位置の検査は名前解決で行う）
+    fn cond_expr(&mut self) -> PResult<Expr> {
+        let save = (self.in_cond, self.no_struct);
+        self.in_cond = true;
+        self.no_struct = true;
+        let r = self.range_expr();
+        (self.in_cond, self.no_struct) = save;
+        r
+    }
+
+    /// `let p = e`（条件の中だけ）。e は `&&`・`||` より強く結びつく式
+    fn let_cond(&mut self) -> PResult<Expr> {
+        let lo = self.expect(K::KwLet)?.span;
+        // パターンの中では構造体パターン `S { … }` を読む
+        let ns = std::mem::replace(&mut self.no_struct, false);
+        let pat = self.pat();
+        self.no_struct = ns;
+        let pat = pat?;
+        self.expect(K::Eq)?;
+        let scrut = self.binary(3)?;
+        Ok(Expr { kind: ExprKind::Let { pat, scrut: Box::new(scrut) }, span: lo.to(self.prev_span()) })
     }
 }
 

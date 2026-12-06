@@ -13,3 +13,4 @@ syntax-chained-comparison = comparison operators cannot be chained (`{ $a }` fol
     .help = split it into two comparisons joined with `&&`, e.g. `a < b && b < c`
 syntax-rest-pattern-here = `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern)
 syntax-bad-pattern-literal = only literals can be used in this pattern
+syntax-let-not-in-cond = `let` expressions are only allowed in `if` and `while` conditions, joined with `&&`

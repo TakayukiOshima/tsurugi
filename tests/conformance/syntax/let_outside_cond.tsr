@@ -1,0 +1,6 @@
+// expect: error E0017
+// let 式は if・while の条件の && の項としてだけ書ける（|| の項にはできない）
+fn main() {
+    let o = Some(1)
+    if let Some(x) = o || true { println("{}", x) }
+}

@@ -1,0 +1,7 @@
+// expect: error E3013
+// 続く条件の中では束縛は共有参照なので、値をムーブできない
+fn eat(s: String) -> bool { s.len() > 0 }
+fn main() {
+    let o = Some("a".to_string())
+    if let Some(s) = o && eat(s) { println("y") }
+}

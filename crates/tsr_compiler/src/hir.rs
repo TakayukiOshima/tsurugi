@@ -99,6 +99,8 @@ pub enum ExprKind {
     Assign(ExprId, ExprId),
     AssignOp(BinOp, ExprId, ExprId),
     If(ExprId, ExprId, Option<ExprId>),
+    /// let チェーンの項 `let p = e`（if の条件の `&&` の項としてだけ現れる。型は bool）
+    Let(PatId, ExprId),
     Match(ExprId, Vec<Arm>),
     Loop(ExprId, LoopSource),
     /// for p in iter { body }：反復子の取得は型検査で決める
