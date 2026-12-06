@@ -1,0 +1,13 @@
+// expect: ok
+// 戻り値の型に [N - k]T を書ける。呼出し側では長さが計算される
+fn split_first[T, comptime N: usize](a: [N]T) -> Option[(T, [N - 1]T)] {
+    match a {
+        [x, rest @ ..] => Some((x, rest))
+        [] => None
+    }
+}
+fn main() {
+    let (h, t) = split_first(["a".to_string(), "b".to_string(), "c".to_string()]).unwrap()
+    let u: [2]String = t
+    println("{} {:?}", h, u)
+}

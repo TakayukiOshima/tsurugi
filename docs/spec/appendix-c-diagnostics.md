@@ -135,7 +135,7 @@
 | E2069 | 配列・スライスのパターンは配列とスライスにのみ使えます（`{ $ty }` には使えません） | slice patterns can only match arrays and slices, not `{ $ty }` |  |
 | E2070 | このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です | this pattern needs at least { $found } element(s), but the array has { $expected } |  |
 | E2071 | スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます | the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T` |  |
-| E2072 | 長さが型引数の配列（`{ $ty }`）は、`..` を含み残りを束縛しないパターンでのみ照合できます | an array of generic length (`{ $ty }`) can only be matched with `..`, without binding the rest |  |
+| E2072 | 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください | the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

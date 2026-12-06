@@ -1541,6 +1541,14 @@ impl<'a> Builder<'a> {
                 }
             }
             PatKind::Slice { prefix, rest, suffix } => {
+                if moving {
+                    if let TyKind::Array(et, c) = ty.kind() {
+                        if !matches!(c, Const::Val(_)) && self.pat_moves(p) {
+                            self.bind_generic_array_moves(&place, &ty, et, prefix, rest, suffix, span);
+                            return;
+                        }
+                    }
+                }
                 let (pre, suf, rest_place) = self.slice_pat_places(&place, &ty, prefix.len(), suffix.len());
                 for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
                     self.bind_pat_phase(*pi, pl, moving);
@@ -1575,6 +1583,52 @@ impl<'a> Builder<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// パターンが値をムーブする束縛を含むか
+    fn pat_moves(&self, p: PatId) -> bool {
+        match &self.hir.pat(p).kind {
+            PatKind::Binding { sub, .. } => {
+                let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                (mode == BindingMode::ByValue && !self.is_copy(&self.tr.pat_tys[p as usize])) || sub.is_some_and(|s| self.pat_moves(s))
+            }
+            PatKind::Tuple(v, _) => v.iter().any(|x| self.pat_moves(*x)),
+            PatKind::Or(v) => v.first().is_some_and(|x| self.pat_moves(*x)),
+            PatKind::TupleStruct { elems, .. } => elems.iter().any(|x| self.pat_moves(*x)),
+            PatKind::Struct { fields, .. } => fields.iter().any(|(_, x)| self.pat_moves(*x)),
+            PatKind::Ref(_, x) => self.pat_moves(*x),
+            PatKind::Slice { prefix, rest, suffix } => prefix.iter().chain(suffix.iter()).chain(rest.iter().flatten()).any(|x| self.pat_moves(*x)),
+            _ => false,
+        }
+    }
+
+    /// 長さが型引数の配列から値をムーブする束縛（§6.2）。要素ごとの初期化の追跡はできないので、
+    /// 配列全体を `ManuallyDrop` の一時変数へ移し、そこから前の要素・後ろの要素・残りをそれぞれ別の一時変数へ移してから
+    /// 部分パターンを束縛する。束縛されなかった部分（`_`・束縛しない `..`・部分的にしか移さない要素）は
+    /// それらの一時変数とともに、この腕（文）のスコープの終わりに drop される
+    #[allow(clippy::too_many_arguments)]
+    fn bind_generic_array_moves(&mut self, place: &Place, ty: &Ty, et: &Ty, prefix: &[PatId], rest: &Option<Option<PatId>>, suffix: &[PatId], span: Span) {
+        let md = self.tcx.lang_item("ManuallyDrop");
+        let mty = Ty::new(TyKind::Adt(md, vec![GenericArg::Ty(ty.clone())].into()));
+        let whole = self.temp(mty, span);
+        self.assign(Place::local(whole), Rvalue::Aggregate(AggKind::Adt(md, 0, vec![GenericArg::Ty(ty.clone())].into()), vec![Operand::Move(place.clone())]), span);
+        let arr = Place::local(whole).field(0, ty.clone());
+        let (pre, suf, rest_place) = self.slice_pat_places(&arr, ty, prefix.len(), suffix.len());
+        for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+            let e = self.temp(et.clone(), span);
+            self.assign(Place::local(e), Rvalue::Use(Operand::Move(pl)), span);
+            self.schedule_drop(e);
+            self.bind_pat_phase(*pi, Place::local(e), true);
+        }
+        if let Some(r) = rest {
+            let rty = self.place_ty(&rest_place);
+            let rt = self.temp(rty, span);
+            self.assign(Place::local(rt), Rvalue::Use(Operand::Move(rest_place)), span);
+            self.schedule_drop(rt);
+            if let Some(r) = r {
+                self.bind_pat_phase(*r, Place::local(rt), true);
+            }
         }
     }
 

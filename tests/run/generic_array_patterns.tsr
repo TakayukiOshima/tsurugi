@@ -1,0 +1,99 @@
+// 長さが型引数の配列のパターン：残りの束縛（[N - k]T）と、要素のムーブ
+struct D { n: i32 }
+impl Drop for D {
+    fn drop(&mut self) { println("drop {}", self.n) }
+}
+
+fn first[T, comptime N: usize](a: [N]T) -> Option[T] {
+    match a {
+        [x, ..] => Some(x)
+        [] => None
+    }
+}
+
+fn split_first[T, comptime N: usize](a: [N]T) -> Option[(T, [N - 1]T)] {
+    match a {
+        [x, rest @ ..] => Some((x, rest))
+        [] => None
+    }
+}
+
+fn ends[comptime N: usize](a: [N]D) -> i32 {
+    match a {
+        [x, _, rest @ .., y] => {
+            println("x={} y={} rest={}", x.n, y.n, rest.len())
+            x.n + y.n
+        }
+        _ => -1
+    }
+}
+
+fn tail[comptime N: usize](a: [N]i32) -> [N - 1]i32 {
+    match a {
+        [_, rest @ ..] => rest
+        [] => panic("empty")
+    }
+}
+
+fn sum_tail[comptime N: usize](a: &[N]i32) -> i32 {
+    match a {
+        [_, rest @ ..] => rest.iter().sum()
+        [] => 0
+    }
+}
+
+fn bump[comptime N: usize](a: &mut [N]i32) {
+    if let [first, rest @ .., last] = a {
+        *first += 100
+        *last += 1000
+        for x in rest { *x *= 2 }
+    }
+}
+
+struct W[comptime N: usize] { tag: String, items: [N]String }
+
+fn last_of[comptime N: usize](w: W[N]) -> (String, String) {
+    let W { tag, items } = w
+    match items {
+        [.., last] => (tag, last)
+        [] => (tag, "empty".to_string())
+    }
+}
+
+fn names[comptime N: usize](a: [N](String, i32)) -> i32 {
+    let [(s, n), rest @ ..] = a else { return 0 }
+    println("s={} rest={}", s, rest.len())
+    n
+}
+
+fn exact[comptime N: usize](a: [N]String) -> String {
+    match a {
+        [] => "none".to_string()
+        [x] => x
+        [x, y] => { let mut s = x; s.push_str(&y); s }
+        _ => "many".to_string()
+    }
+}
+
+fn main() {
+    println("{:?} {:?}", first(["a".to_string(), "b".to_string()]), first[String, 0]([]))
+    let (h, t) = split_first(["a".to_string(), "b".to_string(), "c".to_string()]).unwrap()
+    println("{} {:?} {}", h, t, t.len())
+    let (h2, t2) = split_first(t).unwrap()
+    println("{} {:?}", h2, t2)
+    println("{}", ends([D { n: 1 }, D { n: 2 }, D { n: 3 }, D { n: 4 }, D { n: 5 }]))
+    println("{}", ends([D { n: 6 }, D { n: 7 }]))
+    let t3 = tail([1, 2, 3])
+    println("{:?} {:?}", t3, tail(t3))
+    println("{} {}", sum_tail(&[1, 2, 3, 4]), sum_tail[0](&[]))
+    let mut b = [1, 2, 3, 4, 5]
+    bump(&mut b)
+    let mut c = [7]
+    bump(&mut c)
+    println("{:?} {:?}", b, c)
+    println("{:?}", last_of(W { tag: "t".to_string(), items: ["u".to_string(), "v".to_string()] }))
+    println("{}", names([("a".to_string(), 1), ("b".to_string(), 2)]))
+    println("{}", names[0]([]))
+    println("{} {} {} {}", exact[0]([]), exact(["p".to_string()]), exact(["p".to_string(), "q".to_string()]), exact(["p".to_string(), "q".to_string(), "r".to_string()]))
+    println("end")
+}

@@ -126,6 +126,23 @@ pub enum Const {
     Param(u32, Rc<str>),
     Infer(u32),
     Error,
+    /// `c - k`（長さが型引数の配列のパターンの残り `[N - k]T`）。単相化で c が値になると引き算する
+    Sub(Rc<Const>, u64),
+}
+
+impl Const {
+    /// `c - k` を作る（値なら計算し、引き算の入れ子はまとめる）
+    pub fn sub(c: Const, k: u64) -> Const {
+        if k == 0 {
+            return c;
+        }
+        match c {
+            Const::Val(v) => Const::Val(v.saturating_sub(k)),
+            Const::Error => Const::Error,
+            Const::Sub(b, j) => Const::Sub(b, j + k),
+            c => Const::Sub(Rc::new(c), k),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -327,7 +344,7 @@ impl Ty {
             if matches!(t.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
                 found = true
             }
-            if let TyKind::Array(_, Const::Param(..)) = t.kind() {
+            if let TyKind::Array(_, Const::Param(..) | Const::Sub(..)) = t.kind() {
                 found = true
             }
         });
@@ -436,6 +453,9 @@ impl TyFolder for Subst<'_> {
                 return x.clone();
             }
         }
+        if let Const::Sub(b, k) = c {
+            return Const::sub(self.fold_const(b), *k);
+        }
         c.clone()
     }
 }
@@ -515,6 +535,10 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
         Const::Param(_, n) => write!(f, "{}", n),
         Const::Infer(_) => write!(f, "_"),
         Const::Error => write!(f, "{{error}}"),
+        Const::Sub(b, k) => {
+            write_const(f, b)?;
+            write!(f, " - {}", k)
+        }
     }
 }
 

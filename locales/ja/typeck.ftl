@@ -122,4 +122,4 @@ typeck-slice-pattern-type = 配列・スライスのパターンは配列とス�
 typeck-slice-pattern-len = このパターンの要素は { $found } 個ですが、配列の長さは { $expected } です
 typeck-slice-pattern-len-min = このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です
 typeck-slice-rest-unsized = スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます
-typeck-slice-pattern-generic-len = 長さが型引数の配列（`{ $ty }`）は、`..` を含み残りを束縛しないパターンでのみ照合できます
+typeck-slice-pattern-generic-len = 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください

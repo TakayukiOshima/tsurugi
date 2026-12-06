@@ -1,0 +1,11 @@
+// expect: ok
+// 長さが型引数の配列の、長さがちょうどのパターンはそれぞれ別の場合（警告が出ないことは run/generic_array_patterns で確かめる）
+fn f[comptime N: usize](a: [N]i32) -> i32 {
+    match a {
+        [] => 0
+        [x] => x
+        [x, y] => x + y
+        _ => -1
+    }
+}
+fn main() { println("{}", f([1, 2])) }

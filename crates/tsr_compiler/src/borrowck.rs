@@ -1754,8 +1754,15 @@ impl<'a> Checker<'a> {
     fn check_move_out(&mut self, p: &Place, span: Span) {
         // 参照外し・添字の先からはムーブできない
         let mut t = self.body.locals[p.local as usize].ty.clone();
+        // 直前の段が ManuallyDrop の中身か（長さが型引数の配列のパターンが作る一時変数。§6.2）
+        let mut in_manual = false;
         for pr in p.proj.iter() {
+            let was_manual = std::mem::replace(&mut in_manual, false);
             match pr {
+                // ManuallyDrop の中の長さが型引数の配列：パターンの各部分を1回ずつ移すだけで、配列は drop されない
+                Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) if was_manual && matches!(t.kind(), TyKind::Array(..)) => {
+                    return;
+                }
                 Proj::Deref => {
                     if matches!(t.kind(), TyKind::Ref(..)) {
                         let name = self.place_name(p);
@@ -1788,6 +1795,7 @@ impl<'a> Checker<'a> {
                 }
                 Proj::Field(_, ft) => {
                     if let TyKind::Adt(d, _) = t.kind() {
+                        in_manual = self.tcx.is_lang(*d, "ManuallyDrop");
                         if self.tcx.drop_impl_of(*d).is_some() {
                             let dg = Diagnostic::error("E3015", "borrowck-move-out-of-drop")
                                 .arg("ty", self.tcx.def_name(*d))

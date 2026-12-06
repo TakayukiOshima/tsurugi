@@ -122,4 +122,4 @@ typeck-slice-pattern-type = slice patterns can only match arrays and slices, not
 typeck-slice-pattern-len = this pattern has { $found } element(s), but the array has { $expected }
 typeck-slice-pattern-len-min = this pattern needs at least { $found } element(s), but the array has { $expected }
 typeck-slice-rest-unsized = the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T`
-typeck-slice-pattern-generic-len = an array of generic length (`{ $ty }`) can only be matched with `..`, without binding the rest
+typeck-slice-pattern-generic-len = the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation

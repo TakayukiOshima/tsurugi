@@ -166,14 +166,7 @@ impl<'a> Cx<'a> {
                         slots.extend(suf);
                         product(slots).into_iter().map(|f| DPat { ctor: Ctor::Single, fields: f, ty: ty.clone() }).collect()
                     }
-                    // 長さが型引数の配列：`[..]` だけが全体を覆う
-                    (TyKind::Array(..), None) => {
-                        if pre.is_empty() && suf.is_empty() {
-                            vec![DPat::wild(ty)]
-                        } else {
-                            vec![DPat { ctor: Ctor::Opaque, fields: vec![], ty }]
-                        }
-                    }
+                    // スライスと長さが型引数の配列：長さで場合分けする構成子
                     _ => {
                         let ctor = if rest.is_some() {
                             Ctor::SliceVar(pre.len() as u64, suf.len() as u64)
@@ -252,8 +245,8 @@ impl<'a> Cx<'a> {
             (TyKind::Tuple(v), Ctor::Single) => v.clone(),
             (TyKind::Ref(_, _, t), Ctor::Single) => vec![t.clone()],
             (TyKind::Array(e, Const::Val(n)), Ctor::Single) => (0..*n).map(|_| e.clone()).collect(),
-            (TyKind::Slice(e), Ctor::SliceFixed(n)) => (0..*n).map(|_| e.clone()).collect(),
-            (TyKind::Slice(e), Ctor::SliceVar(p, s)) => (0..p + s).map(|_| e.clone()).collect(),
+            (_, Ctor::SliceFixed(n)) if slice_like(ty).is_some() => (0..*n).map(|_| slice_like(ty).unwrap()).collect(),
+            (_, Ctor::SliceVar(p, s)) if slice_like(ty).is_some() => (0..p + s).map(|_| slice_like(ty).unwrap()).collect(),
             _ => vec![],
         }
     }
@@ -271,7 +264,7 @@ impl<'a> Cx<'a> {
                 }
             }
             TyKind::Tuple(_) | TyKind::Ref(..) | TyKind::Array(_, Const::Val(_)) => Some(vec![Ctor::Single]),
-            TyKind::Slice(_) => Some(self.slice_split(column)),
+            TyKind::Slice(_) | TyKind::Array(..) => Some(self.slice_split(column)),
             TyKind::Never => Some(vec![]),
             _ => {
                 let (lo, hi) = int_range(ty)?;
@@ -318,8 +311,8 @@ impl<'a> Cx<'a> {
             if !self.covers(&h.ctor, c) {
                 continue;
             }
-            if let (TyKind::Slice(e), Ctor::SliceFixed(_) | Ctor::SliceVar(..)) = (h.ty.kind(), c) {
-                let Some(mut nr) = self.slice_fields(h, c, e) else { continue };
+            if let (Some(e), Ctor::SliceFixed(_) | Ctor::SliceVar(..)) = (slice_like(&h.ty), c) {
+                let Some(mut nr) = self.slice_fields(h, c, &e) else { continue };
                 nr.extend(r[1..].iter().cloned());
                 out.push(nr);
                 continue;
@@ -351,7 +344,8 @@ impl<'a> Cx<'a> {
         let head = &v[0];
         let ty = head.ty.clone();
         // 先頭が「長さ p+s 以上」のスライスなら、行の長さに合わせて分割したそれぞれを調べる
-        if let (Ctor::SliceVar(..), TyKind::Slice(e)) = (&head.ctor, ty.kind()) {
+        if let (Ctor::SliceVar(..), Some(e)) = (&head.ctor, slice_like(&ty)) {
+            let e = &e;
             let mut column: Vec<&Ctor> = rows.iter().map(|r| &r[0].ctor).filter(|c| **c != Ctor::Wild).collect();
             column.push(&head.ctor);
             for c in self.slice_split(&column) {
@@ -572,5 +566,14 @@ pub fn check(tcx: &Tcx, body: &hir::Body, res: &TypeckResults, id: u32, is_let: 
                 .primary_label("typeck-non-exhaustive.label")
                 .fix(last.shrink_to_hi(), format!("\n{} => todo()", pat), "typeck-non-exhaustive.fix"),
         );
+    }
+}
+
+/// スライス、または長さが型引数の配列（網羅性ではスライスと同じく長さで場合分けする）の要素の型
+fn slice_like(t: &Ty) -> Option<Ty> {
+    match t.kind() {
+        TyKind::Slice(e) => Some(e.clone()),
+        TyKind::Array(e, c) if !matches!(c, Const::Val(_)) => Some(e.clone()),
+        _ => None,
     }
 }
