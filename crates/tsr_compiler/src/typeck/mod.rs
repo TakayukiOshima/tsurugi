@@ -495,6 +495,8 @@ impl<'a> FnCtxt<'a> {
             if e.has_error() || f.has_error() {
                 return false;
             }
+            // 解けていない長さは由来の comptime 引数の名前で示す（`[_ * _]i32` ではなく `[N * N]i32`）
+            let (e, f) = (self.inf.name_consts_in(&e), self.inf.name_consts_in(&f));
             self.err(
                 Diagnostic::error("E2001", "typeck-mismatch")
                     .arg("expected", self.tcx.ty_str(&e))
@@ -533,13 +535,80 @@ impl<'a> FnCtxt<'a> {
     }
 
     /// 後回しにした長さの等式を解き直し、矛盾を報告する
+    /// 解けない長さの推論変数の由来を「`N`, `M` of `f`」の形にする。名前のないものが混じれば None
+    fn describe_const_names(names: &[Option<(std::rc::Rc<str>, String)>]) -> Option<String> {
+        if names.is_empty() || names.iter().any(|n| n.is_none()) {
+            return None;
+        }
+        let mut groups: Vec<(String, Vec<String>)> = vec![];
+        for (n, owner) in names.iter().flatten() {
+            let n = format!("`{}`", n);
+            match groups.iter_mut().find(|(o, _)| o == owner) {
+                Some((_, v)) => {
+                    if !v.contains(&n) {
+                        v.push(n)
+                    }
+                }
+                None => groups.push((owner.clone(), vec![n])),
+            }
+        }
+        Some(groups.into_iter().map(|(o, v)| format!("{} (`{}`)", v.join(", "), o)).collect::<Vec<_>>().join(", "))
+    }
+
+    /// 型が決まらないときの E2005。長さだけが決まらないなら、どの comptime 引数かを示す
+    fn unknown_ty_diag(&self, r: &Ty) -> Diagnostic {
+        let mut names = vec![];
+        if !r.has_infer() {
+            r.walk(&mut |x| {
+                if let TyKind::Array(_, c) = x.kind() {
+                    self.inf.unknown_const_names(c, &mut names);
+                }
+                if let TyKind::Adt(_, s) = x.kind() {
+                    for g in s.iter() {
+                        if let GenericArg::Const(c) = g {
+                            self.inf.unknown_const_names(c, &mut names);
+                        }
+                    }
+                }
+            });
+        }
+        match Self::describe_const_names(&names) {
+            Some(n) => Diagnostic::error("E2005", "typeck-len-param-unknown")
+                .arg("names", n)
+                .arg("owner", Self::first_const_owner(&names))
+                .note("typeck-len-param-unknown.help"),
+            None => Diagnostic::error("E2005", "typeck-type-annotations-needed"),
+        }
+    }
+
+    fn first_const_owner(names: &[Option<(std::rc::Rc<str>, String)>]) -> String {
+        // メソッド（`[N]T.split_array`）は呼出しの形 `.split_array[…]` で示す
+        let o = names.iter().flatten().next().map(|(_, o)| o.clone()).unwrap_or_default();
+        match o.rfind('.') {
+            Some(i) => o[i..].to_string(),
+            None => o,
+        }
+    }
+
     fn recheck_consts(&mut self, final_pass: bool) {
         for (a, b, sp) in self.inf.recheck_consts(final_pass) {
             let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
             let span = sp.unwrap_or(self.body.expr(self.body.value).span);
             if has_infer(&a) || has_infer(&b) {
                 if self.reported_unknown.insert(span) {
-                    self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+                    let mut names = vec![];
+                    self.inf.unknown_const_names(&a, &mut names);
+                    self.inf.unknown_const_names(&b, &mut names);
+                    let d = match Self::describe_const_names(&names) {
+                        Some(n) => Diagnostic::error("E2005", "typeck-len-param-unknown")
+                            .arg("names", n)
+                            .arg("owner", Self::first_const_owner(&names))
+                            .arg("eq", format!("{} = {}", ConstDisplay(&self.inf.name_const(&a)), ConstDisplay(&self.inf.name_const(&b))))
+                            .note("typeck-len-param-unknown.note")
+                            .note("typeck-len-param-unknown.help"),
+                        None => Diagnostic::error("E2005", "typeck-type-annotations-needed"),
+                    };
+                    self.err(d.span(span));
                 }
             } else {
                 self.err(
@@ -1479,7 +1548,7 @@ impl<'a> FnCtxt<'a> {
                 },
                 GenericParamKind::Const(_) => match it.next() {
                     Some(hir::GenericArgHir::Const(v)) => GenericArg::Const(Const::Val(*v)),
-                    _ => GenericArg::Const(self.inf.new_const_var()),
+                    _ => GenericArg::Const(self.inf.new_named_const_var(&p.name, self.tcx.def_name(d))),
                 },
             });
         }
@@ -3867,7 +3936,8 @@ impl<'a> FnCtxt<'a> {
                 SelectResult::Ambiguous => {
                     let st = self.resolve(&o.tr.self_ty());
                     if !st.has_error() && o.span != Span::DUMMY && self.reported_unknown.insert(o.span) {
-                        self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(o.span));
+                        let d = self.unknown_ty_diag(&st);
+                        self.err(d.span(o.span));
                     }
                 }
             }
@@ -4110,7 +4180,8 @@ impl<'a> FnCtxt<'a> {
         let r = self.resolve(&r);
         if r.has_infer() || infer::has_const_infer(&r) {
             if !self.res.tainted && span != Span::DUMMY && self.reported_unknown.insert(span) {
-                self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+                let d = self.unknown_ty_diag(&r);
+                self.err(d.span(span));
             }
             self.res.tainted = true;
             struct E;

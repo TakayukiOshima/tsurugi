@@ -78,12 +78,22 @@ impl Tcx {
     }
 
     pub fn fresh_substs_for(&self, inf: &mut InferTables, d: DefId) -> Substs {
-        self.all_generic_params(d)
+        let params = self.all_generic_params(d);
+        // 長さの推論変数の由来（診断用）。comptime 引数があるときだけ作る
+        let owner = if params.iter().any(|p| matches!(p.kind, GenericParamKind::Const(_))) {
+            match self.impls.get(&d) {
+                Some(i) => format!("impl {}", self.ty_str(&i.self_ty)),
+                None => self.def_name(d),
+            }
+        } else {
+            String::new()
+        };
+        params
             .iter()
             .map(|p| match &p.kind {
                 GenericParamKind::Type => GenericArg::Ty(inf.new_var()),
                 GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
-                GenericParamKind::Const(_) => GenericArg::Const(inf.new_const_var()),
+                GenericParamKind::Const(_) => GenericArg::Const(inf.new_named_const_var(&p.name, owner.clone())),
             })
             .collect::<Vec<_>>()
             .into()

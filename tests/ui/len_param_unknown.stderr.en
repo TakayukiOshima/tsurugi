@@ -1,0 +1,42 @@
+error[E2005]: cannot infer the value of comptime parameter(s) `N` (`side`)
+ --> len_param_unknown.tsr:5:58
+  |
+5 | fn generic[comptime K: usize](a: [K]i32) -> usize { side(a) }
+  |                                                          ^ 
+  |
+  = note: the array lengths must satisfy `N * N = K`, which does not determine it
+  = note: specify the comptime arguments explicitly, as in `side[…]`
+
+error[E2005]: cannot infer the value of comptime parameter(s) `N`, `M` (`sum2`)
+ --> len_param_unknown.tsr:7:18
+  |
+7 |     let _ = sum2([0; 5])
+  |                  ^^^^^^ 
+  |
+  = note: the array lengths must satisfy `N + M = 5`, which does not determine it
+  = note: specify the comptime arguments explicitly, as in `sum2[…]`
+
+error[E2001]: mismatched types: expected `[N * N]i32`, found `[8]i32`
+ --> len_param_unknown.tsr:8:18
+  |
+8 |     let _ = side([0; 8])
+  |                  ^^^^^^ expected `[N * N]i32`
+  |
+
+error[E2005]: cannot infer the value of comptime parameter(s) `N` (`zeros`)
+  --> len_param_unknown.tsr:11:29
+   |
+11 |     println("{:?} {:?} {}", z, x, generic([1]))
+   |                             ^ 
+   |
+  = note: specify the comptime arguments explicitly, as in `zeros[…]`
+
+error[E2005]: cannot infer the value of comptime parameter(s) `K` (`[N]T.split_array`)
+  --> len_param_unknown.tsr:11:32
+   |
+11 |     println("{:?} {:?} {}", z, x, generic([1]))
+   |                                ^ 
+   |
+  = note: specify the comptime arguments explicitly, as in `.split_array[…]`
+
+aborting due to 5 previous error(s)

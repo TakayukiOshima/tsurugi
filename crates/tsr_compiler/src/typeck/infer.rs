@@ -16,6 +16,8 @@ pub struct InferTables {
     /// まだ解けない長さの式の等式（`[?N + ?M]T` と `[5]T` など）。推論が進んでから解き直す。
     /// 3つ目は報告する位置（demand_eq が付ける）
     pub pending_consts: Vec<(Const, Const, Option<tsr_diag::Span>)>,
+    /// 長さの推論変数の由来（comptime 引数の名前と、それを持つ関数・型の名前）。診断で名前を示すのに使う
+    pub const_names: std::collections::HashMap<u32, (std::rc::Rc<str>, String)>,
 }
 
 #[derive(Debug)]
@@ -40,6 +42,59 @@ impl InferTables {
     pub fn new_const_var(&mut self) -> Const {
         self.consts.push(None);
         Const::Infer((self.consts.len() - 1) as u32)
+    }
+    /// comptime 引数 name（owner のもの）の値を表す推論変数
+    pub fn new_named_const_var(&mut self, name: &str, owner: String) -> Const {
+        let c = self.new_const_var();
+        if let Const::Infer(v) = c {
+            self.const_names.insert(v, (name.into(), owner));
+        }
+        c
+    }
+
+    /// 診断用：解けていない推論変数を由来の comptime 引数の名前で表す（`_ * _` → `N * M`）
+    pub fn name_const(&self, c: &Const) -> Const {
+        self.deep_const(c).map_leaves(&mut |x| match x {
+            Const::Infer(v) => match self.const_names.get(v) {
+                Some((n, _)) => Const::Param(u32::MAX / 2 + *v, n.clone()),
+                None => x.clone(),
+            },
+            x => x.clone(),
+        })
+    }
+
+    /// 診断用：型の中の解けていない長さを名前で表す
+    pub fn name_consts_in(&self, t: &Ty) -> Ty {
+        struct F<'b>(&'b InferTables);
+        impl TyFolder for F<'_> {
+            fn fold_const(&mut self, c: &Const) -> Const {
+                self.0.name_const(c)
+            }
+        }
+        F(self).fold_ty(&self.resolve(t))
+    }
+
+    /// 式の中の解けていない推論変数の由来（重複なし、現れた順）。名前のないものは None
+    pub fn unknown_const_names(&self, c: &Const, out: &mut Vec<Option<(std::rc::Rc<str>, String)>>) {
+        let c = self.deep_const(c);
+        let mut vs = vec![];
+        fn leaves(c: &Const, out: &mut Vec<u32>) {
+            match c {
+                Const::Op(_, a, b) => {
+                    leaves(a, out);
+                    leaves(b, out);
+                }
+                Const::Infer(v) => out.push(*v),
+                _ => {}
+            }
+        }
+        leaves(&c, &mut vs);
+        for v in vs {
+            let n = self.const_names.get(&v).cloned();
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
     }
 
     fn var_index(t: &Ty) -> Option<u32> {

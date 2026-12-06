@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：148 コード、166 種類のメッセージ。
+収録数：148 コード、167 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -61,6 +61,7 @@
 | E2002 | 定義のシグネチャに `_` は書けません。型を明示してください | the placeholder `_` is not allowed in item signatures; write the type explicitly |  |
 | E2003 | リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています | literal `{ $value }` out of range for `{ $ty }` ({ $min }..={ $max }) |  |
 | E2004 | 符号なし型 `{ $ty }` の値は符号反転できません | cannot negate a value of unsigned type `{ $ty }` |  |
+| E2005 | comptime 引数 { $names } の値を推論できません | cannot infer the value of comptime parameter(s) { $names } |  |
 | E2005 | 型を推論できません。型注釈を追加してください | type annotations needed: cannot infer the type here |  |
 | E2006 | `Result` の値が使われていません | unused `Result` value | ✓ |
 | E2007 | パターンが網羅されていません: `{ $pat }` が漏れています | non-exhaustive patterns: `{ $pat }` not covered | ✓ |

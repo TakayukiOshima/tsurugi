@@ -126,3 +126,6 @@ typeck-slice-pattern-generic-len = 配列（`{ $ty }`）の長さが決まって
 typeck-array-len-mismatch = 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です
 typeck-unconstrained-comptime-param = comptime 引数 { $name } が実装の対象の型 `{ $ty }` から決まりません
     .note = comptime 引数は型の中にそのまま（`[N]T`）か、線形な長さの式（`[N + 1]T`・`[2 * N]T`）か、その引数だけの多項式（`[N * N]T`）で現れなければなりません
+typeck-len-param-unknown = comptime 引数 { $names } の値を推論できません
+    .note = 配列の長さは `{ $eq }` を満たす必要がありますが、これでは値が決まりません
+    .help = comptime 引数を `{ $owner }[…]` のように明示してください
