@@ -375,6 +375,8 @@ pub fn proj_ty(_tcx: &crate::ctx::Tcx, t: &Ty, pr: &Proj) -> Ty {
 pub fn subslice_ty(t: &Ty, from: u64, end: u64, from_end: bool) -> Ty {
     match t.kind() {
         TyKind::Array(e, _) if !from_end => Ty::new(TyKind::Array(e.clone(), Const::Val(end.saturating_sub(from)))),
+        // 長さが型引数の配列の残り：`[N - (from + end)]T`（単相化の後は値になる）
+        TyKind::Array(e, c) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), from + end))),
         TyKind::Slice(e) => Ty::new(TyKind::Slice(e.clone())),
         _ => Ty::error(),
     }

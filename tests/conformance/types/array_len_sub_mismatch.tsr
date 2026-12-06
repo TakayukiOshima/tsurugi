@@ -1,0 +1,4 @@
+// expect: error E2001
+// [N - 1]T と [N]T は別の型
+fn f[comptime N: usize](a: [N]i32) -> [N - 1]i32 { a }
+fn main() { println("{:?}", f([1, 2])) }

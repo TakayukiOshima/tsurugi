@@ -214,6 +214,16 @@ impl Tcx {
                         return c;
                     }
                 }
+                // `N - k`（k は定数）：長さが型引数の配列のパターンの残りの型（§6.2）
+                if let ast::ExprKind::Binary(ast::BinOp::Sub, a, b) = &e.kind {
+                    if let Some(k) = self.fold_const_usize(scope, b, 0) {
+                        let base = self.lower_const_expr(scope, a);
+                        if matches!(base, Const::Param(..) | Const::Sub(..)) {
+                            return Const::sub(base, k);
+                        }
+                        return Const::Error;
+                    }
+                }
                 self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));
                 Const::Error
             }

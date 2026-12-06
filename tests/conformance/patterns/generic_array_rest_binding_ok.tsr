@@ -1,0 +1,12 @@
+// expect: ok
+// 長さが型引数の配列でも残りを束縛でき、その型は [N - k]T
+fn f[comptime N: usize](a: [N]i32) -> i32 {
+    match a {
+        [x, rest @ ..] => {
+            let r: [N - 1]i32 = rest
+            x + r.len() as i32
+        }
+        _ => 0
+    }
+}
+fn main() { println("{}", f([1, 2])) }

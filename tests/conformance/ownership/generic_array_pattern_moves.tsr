@@ -1,0 +1,11 @@
+// expect: error E3001
+// 長さが型引数の配列から値でムーブすると、配列全体がムーブされる
+fn f[comptime N: usize](a: [N]String) -> String {
+    let s = match a {
+        [x, ..] => x
+        [] => "".to_string()
+    }
+    println("{}", a.len())
+    s
+}
+fn main() { println("{}", f(["a".to_string()])) }

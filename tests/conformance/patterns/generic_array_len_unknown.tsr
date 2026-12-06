@@ -1,0 +1,9 @@
+// expect: error E2072
+// 長さがまだ推論されていない配列は、配列のパターンで照合できない
+fn main() {
+    let a = std.array.from_fn(|i| i)
+    match a {
+        [x, ..] => println("{}", x)
+        _ => {}
+    }
+}

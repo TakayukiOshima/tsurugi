@@ -471,6 +471,9 @@ impl<'a> FnCtxt<'a> {
                 if let Const::Infer(u32::MAX) = c {
                     return self.0.new_const_var();
                 }
+                if let Const::Sub(b, k) = c {
+                    return Const::sub(self.fold_const(b), *k);
+                }
                 c.clone()
             }
         }
@@ -3713,11 +3716,10 @@ impl<'a> FnCtxt<'a> {
                                 }
                             }
                             Const::Error => Ty::error(),
-                            _ => {
-                                // 長さが型引数の配列：`..` があり、残りを束縛しないときだけ照合できる
-                                if !matches!(rest, Some(None)) {
-                                    self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
-                                }
+                            // 長さが型引数の配列：長さは実行時に調べ、残りは `[N - k]T`
+                            Const::Param(..) | Const::Sub(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
+                            Const::Infer(_) => {
+                                self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
                                 Ty::error()
                             }
                         };
@@ -4081,6 +4083,9 @@ impl<'a> FnCtxt<'a> {
                 fn fold_const(&mut self, c: &Const) -> Const {
                     if let Const::Infer(_) = c {
                         return Const::Error;
+                    }
+                    if let Const::Sub(b, k) = c {
+                        return Const::sub(self.fold_const(b), *k);
                     }
                     c.clone()
                 }

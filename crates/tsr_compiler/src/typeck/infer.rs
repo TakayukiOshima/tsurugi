@@ -81,7 +81,10 @@ impl InferTables {
                 self.super_fold_ty(&s)
             }
             fn fold_const(&mut self, c: &Const) -> Const {
-                self.0.shallow_const(c)
+                match self.0.shallow_const(c) {
+                    Const::Sub(b, k) => Const::sub(self.fold_const(&b), k),
+                    c => c,
+                }
             }
         }
         if !t.has_infer() && !has_const_infer(t) {
@@ -217,9 +220,17 @@ impl InferTables {
         Ok(())
     }
 
+    /// 推論変数を `c - k` の中まで解決する
+    fn deep_const(&self, c: &Const) -> Const {
+        match self.shallow_const(c) {
+            Const::Sub(b, k) => Const::sub(self.deep_const(&b), k),
+            c => c,
+        }
+    }
+
     pub fn unify_const(&mut self, a: &Const, b: &Const) -> Result<(), UnifyError> {
-        let a = self.shallow_const(a);
-        let b = self.shallow_const(b);
+        let a = self.deep_const(a);
+        let b = self.deep_const(b);
         match (&a, &b) {
             _ if a == b => Ok(()),
             (Const::Error, _) | (_, Const::Error) => Ok(()),
@@ -231,6 +242,18 @@ impl InferTables {
                 self.consts[*v as usize] = Some(a.clone());
                 Ok(())
             }
+            // `x - j` と `y - k`：引く量をそろえて中身どうしを単一化する
+            (Const::Sub(x, j), Const::Sub(y, k)) => {
+                if j >= k {
+                    self.unify_const(&Const::sub((**x).clone(), j - k), y)
+                } else {
+                    self.unify_const(x, &Const::sub((**y).clone(), k - j))
+                }
+            }
+            // `x - k` と値 n：x = n + k
+            (Const::Sub(x, k), Const::Val(n)) | (Const::Val(n), Const::Sub(x, k)) if matches!(**x, Const::Infer(_)) => {
+                self.unify_const(x, &Const::Val(n + k))
+            }
             _ => Err(UnifyError::Mismatch),
         }
     }
@@ -239,11 +262,20 @@ impl InferTables {
 pub fn has_const_infer(t: &Ty) -> bool {
     let mut f = false;
     t.walk(&mut |x| {
-        if let TyKind::Array(_, Const::Infer(_)) = x.kind() {
-            f = true
+        fn ci(c: &Const) -> bool {
+            match c {
+                Const::Infer(_) => true,
+                Const::Sub(b, _) => ci(b),
+                _ => false,
+            }
+        }
+        if let TyKind::Array(_, c) = x.kind() {
+            if ci(c) {
+                f = true
+            }
         }
         if let TyKind::Adt(_, s) = x.kind() {
-            if s.iter().any(|a| matches!(a, GenericArg::Const(Const::Infer(_)))) {
+            if s.iter().any(|a| matches!(a, GenericArg::Const(c) if ci(c))) {
                 f = true
             }
         }
