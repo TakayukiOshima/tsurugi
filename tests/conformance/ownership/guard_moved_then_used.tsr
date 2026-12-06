@@ -1,0 +1,10 @@
+// expect: error E3001
+// ガードが真になって移った値は、match の後では使えない
+fn main() {
+    let o = Some("a".to_string())
+    match o {
+        Some(x) if x.len() == 1 => println("{}", x)
+        _ => {}
+    }
+    println("{:?}", o)
+}

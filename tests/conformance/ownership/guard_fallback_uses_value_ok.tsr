@@ -1,0 +1,16 @@
+// expect: ok
+// ガードが偽のとき値は移っていないので、後の腕で元の値を使える
+fn f(o: Option[String]) -> String {
+    match o {
+        Some(s) if s.len() > 3 => s
+        other => format("{:?}", other)
+    }
+}
+fn main() {
+    let a = [String.new(), "x".to_string()]
+    let t = match a {
+        [x, ..] if x.is_empty() => x
+        whole => whole[1].clone()
+    }
+    println("{} {}", f(Some("hi".to_string())), t)
+}

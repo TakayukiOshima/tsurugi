@@ -1,0 +1,19 @@
+long hello
+empty
+short hi
+none
+fallback true
+drop d1
+r = 2
+took d2
+drop d2
+after e
+a-person a 3
+adult bb
+kiwi / 2 items
+x + ["yy", "zzz"]
+Some([5])
+hello
+q3
+end
+[exit 0]

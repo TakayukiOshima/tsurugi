@@ -1595,12 +1595,29 @@ impl<'a> Checker<'a> {
         Some((name, skip))
     }
 
+    /// match のガードの中の変数（束縛への共有参照）を通した場所か
+    fn is_guard_place(&self, p: &Place) -> bool {
+        self.local_name(p.local).is_some_and(|n| n.starts_with("guard:")) && p.proj.first() == Some(&Proj::Deref)
+    }
+
     fn place_name(&self, p: &Place) -> String {
         let base = self.local_name(p.local).unwrap_or_else(|| "<temporary>".into());
         let mut s = base;
         let mut t = self.body.locals[p.local as usize].ty.clone();
         let cap = self.capture_prefix(p);
+        // match のガードの中の変数（束縛への共有参照 `guard:x` の参照外し）は x と表示する
+        let mut skip_first = false;
+        if let Some(n) = s.strip_prefix("guard:") {
+            if p.proj.first() == Some(&Proj::Deref) {
+                s = n.to_string();
+                t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                skip_first = true;
+            }
+        }
         for (k, pr) in p.proj.iter().enumerate() {
+            if skip_first && k == 0 {
+                continue;
+            }
             if let Some((name, skip)) = &cap {
                 if k + 1 == *skip {
                     s = name.clone();
@@ -1771,7 +1788,7 @@ impl<'a> Checker<'a> {
                             .arg("ty", self.tcx.ty_str(&place_ty(self.body, self.tcx, p)))
                             .span(span)
                             .primary_label("borrowck-move-out-of-ref.label")
-                            .note("borrowck-move-out-of-ref.note");
+                            .note(if self.is_guard_place(p) { "borrowck-guard-binding" } else { "borrowck-move-out-of-ref.note" });
                         self.err(d, "E3013");
                         return;
                     }
@@ -1929,7 +1946,7 @@ impl<'a> Checker<'a> {
                     let d = Diagnostic::error("E3012", if borrow { "borrowck-borrow-through-shared" } else { "borrowck-assign-through-shared" })
                         .arg("name", &name)
                         .span(span)
-                        .note("borrowck-assign-through-shared.note");
+                        .note(if self.is_guard_place(p) { "borrowck-guard-binding" } else { "borrowck-assign-through-shared.note" });
                     self.err(d, "E3012");
                     return;
                 }

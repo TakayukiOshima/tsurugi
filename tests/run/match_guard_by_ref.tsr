@@ -1,0 +1,85 @@
+// match のガードは束縛への共有参照で評価し、値はガードが真になってから移す
+struct D { name: String }
+impl Drop for D {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+
+fn classify(o: Option[String]) -> String {
+    match o {
+        Some(s) if s.len() > 3 => format("long {}", s)
+        Some(s) if s.is_empty() => "empty".to_string()
+        Some(s) => format("short {}", s)
+        None => "none".to_string()
+    }
+}
+
+
+fn arr[comptime N: usize](a: [N]String) -> String {
+    match a {
+        [x, ..] if x.starts_with("k") => x
+        whole => format("{} items", whole.len())
+    }
+}
+
+struct P { name: String, age: i32 }
+
+fn main() {
+    println("{}", classify(Some("hello".to_string())))
+    println("{}", classify(Some("".to_string())))
+    println("{}", classify(Some("hi".to_string())))
+    println("{}", classify(None))
+    // ガードが偽なら値は移らず、後の腕でそのまま使える。drop は1回だけ
+    let d = Some(D { name: "d1".to_string() })
+    let r = match d {
+        Some(x) if x.name.as_str() == "zz" => { println("matched {}", x.name); 1 }
+        other => { println("fallback {}", other.is_some()); 2 }
+    }
+    println("r = {}", r)
+    // ガードが真なら値はその腕の変数へ移る
+    let e = Some(D { name: "d2".to_string() })
+    match e {
+        Some(x) if x.name.len() == 2 => println("took {}", x.name)
+        _ => println("no")
+    }
+    println("after e")
+    // 構造体・配列・長さが型引数の配列
+    let ps = [P { name: "a".to_string(), age: 3 }, P { name: "bb".to_string(), age: 30 }]
+    for p in ps {
+        let s = match p {
+            P { name, age } if age > 18 && name.len() > 1 => format("adult {}", name)
+            q if q.name.starts_with("a") => format("a-person {} {}", q.name, q.age)
+            other => format("other {}", other.name)
+        }
+        println("{}", s)
+    }
+    println("{} / {}", arr(["kiwi".to_string(), "x".to_string()]), arr(["apple".to_string(), "x".to_string()]))
+    let words = ["x".to_string(), "yy".to_string(), "zzz".to_string()]
+    let t = match words {
+        [a, rest @ ..] if rest.len() == 2 && a.as_str() == "x" => format("{} + {:?}", a, rest)
+        other => format("{:?}", other)
+    }
+    println("{}", t)
+    // 参照で照合したときのガード（束縛は &mut のまま、ガードの中では読むだけ）
+    let mut v = Some(vec_of())
+    match &mut v {
+        Some(x) if x.len() == 0 => x.push(5)
+        _ => {}
+    }
+    println("{:?}", v)
+    // ガードの中のクロージャ
+    let s = Some("hello".to_string())
+    let f = match s {
+        Some(t) if { let c = || t.len(); c() > 3 } => t
+        _ => "short".to_string()
+    }
+    println("{}", f)
+    // Copy の束縛
+    let n = match (3, "q".to_string()) {
+        (k, s) if k > 5 => s
+        (k, s) => format("{}{}", s, k)
+    }
+    println("{}", n)
+    println("end")
+}
+
+fn vec_of() -> Vec[i32] { Vec.new() }

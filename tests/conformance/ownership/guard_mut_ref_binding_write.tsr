@@ -1,0 +1,10 @@
+// expect: error E3012
+// 参照で照合した &mut の束縛も、ガードの中では読むだけ
+fn main() {
+    let mut o = Some(vec_of())
+    match &mut o {
+        Some(v) if { v.push(1); true } => println("{:?}", v)
+        _ => println("no")
+    }
+}
+fn vec_of() -> Vec[i32] { Vec.new() }
