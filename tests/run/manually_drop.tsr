@@ -1,0 +1,92 @@
+// ManuallyDrop：中身を自動では drop しない包み
+use std.mem.ManuallyDrop
+use std.cell.Cell
+use std.rc.Rc
+
+struct Noisy {
+    name: String
+    log: Rc[Cell[i32]]
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println("drop {}", self.name)
+        (*self.log).set((*self.log).get() + 1)
+    }
+}
+
+struct Holder {
+    a: Noisy
+    b: ManuallyDrop[Noisy]
+}
+
+fn mk(name: &str, log: &Rc[Cell[i32]]) -> Noisy {
+    Noisy { name: name.to_string(), log: log.clone() }
+}
+
+fn main() {
+    let log = Rc.new(Cell.new(0))
+    // スコープを抜けても drop されない
+    {
+        let m = ManuallyDrop.new(mk("leak", &log))
+        println("name = {}", m.name)
+    }
+    println("after scope: {}", (*log).get())
+    // into_inner で取り出せば普通に drop される
+    {
+        let m = ManuallyDrop.new(mk("inner", &log))
+        let n = ManuallyDrop.into_inner(m)
+        println("got {}", n.name)
+    }
+    println("after into_inner: {}", (*log).get())
+    // 明示的な drop
+    {
+        let mut m = ManuallyDrop.new(mk("explicit", &log))
+        m.name.push_str("!")
+        unsafe { ManuallyDrop.drop(&mut m) }
+        println("dropped explicitly")
+    }
+    println("after drop: {}", (*log).get())
+    // take
+    {
+        let mut m = ManuallyDrop.new(mk("taken", &log))
+        let t = unsafe { ManuallyDrop.take(&mut m) }
+        println("took {}", t.name)
+    }
+    println("after take: {}", (*log).get())
+    // 構造体のフィールドにある ManuallyDrop も drop されない
+    {
+        let mut h = Holder { a: mk("field-a", &log), b: ManuallyDrop.new(mk("field-b", &log)) }
+        unsafe { ManuallyDrop.drop(&mut h.b) }
+    }
+    println("after holder: {}", (*log).get())
+    // needs_drop
+    println("needs_drop: {} {}", std.intrinsics.needs_drop[Noisy](), std.intrinsics.needs_drop[ManuallyDrop[Noisy]]())
+    // Clone・Default・Eq・Debug
+    let x = ManuallyDrop.new(vec_of(3))
+    let y = x.clone()
+    println("{:?} {} {}", y, x == y, x.len())
+    let d: ManuallyDrop[i32] = Default.default()
+    println("{:?}", d)
+    // Vec を包んだ場合も中身を取り出して解放する
+    let mut v = ManuallyDrop.new(vec_of(2))
+    v.push(9)
+    let w = ManuallyDrop.into_inner(v)
+    println("{:?}", w)
+    // 片付け：leak の分は Rc の参照が残る
+    let mut xs = x
+    unsafe { ManuallyDrop.drop(&mut xs) }
+    let mut ys = y
+    unsafe { ManuallyDrop.drop(&mut ys) }
+    println("rc count = {}", Rc.strong_count(&log))
+}
+
+fn vec_of(n: i32) -> Vec[i32] {
+    let mut v = Vec.new()
+    let mut i = 0
+    while i < n {
+        v.push(i)
+        i += 1
+    }
+    v
+}

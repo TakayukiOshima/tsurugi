@@ -67,11 +67,92 @@ impl[T, comptime N: usize] [N]T {
     }
 }
 
-/// 配列を値で反復する（要素を移す。`for s in [a, b]`）
+/// 配列を値で反復する（要素を移す。`for s in [a, b]`）。ヒープは使わない
 impl[T, comptime N: usize] std.iter.IntoIterator for [N]T {
     type Item = T
-    type IntoIter = std.vec.IntoIter[T]
-    fn into_iter(self) -> std.vec.IntoIter[T] { self.into_vec().into_iter() }
+    type IntoIter = IntoIter[T, N]
+    fn into_iter(self) -> IntoIter[T, N] {
+        IntoIter { data: std.mem.ManuallyDrop.new(self), start: 0, end: N }
+    }
+}
+
+/// 配列の要素を値で返す反復子（`[N]T` の `into_iter`）。
+/// 配列を `ManuallyDrop` に包んで持ち、まだ返していない添字 start..end の要素だけを drop で解放する
+@lang("ArrayIntoIter")
+pub struct IntoIter[T, comptime N: usize] {
+    data: std.mem.ManuallyDrop[[N]T]
+    start: usize
+    end: usize
+}
+
+impl[T, comptime N: usize] IntoIter[T, N] {
+    fn base(&mut self) -> *mut T { self.data.as_mut_slice().as_mut_ptr() }
+    /// まだ返していない要素のスライス
+    pub fn as_slice(&self) -> &[]T { &self.data.as_slice()[self.start..self.end] }
+    /// まだ返していない要素の可変スライス
+    pub fn as_mut_slice(&mut self) -> &mut []T {
+        let (s, e) = (self.start, self.end)
+        &mut self.data.as_mut_slice()[s..e]
+    }
+}
+
+impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        if self.start >= self.end { return None }
+        let i = self.start
+        self.start += 1
+        // SAFETY: start..end の要素は初期化済みでまだ返していない。start を進めるので二度と読まない
+        Some(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(self.base() as *const T, i)) })
+    }
+}
+
+impl[T, comptime N: usize] std.iter.DoubleEndedIterator for IntoIter[T, N] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.start >= self.end { return None }
+        self.end -= 1
+        let i = self.end
+        // SAFETY: start..end の要素は初期化済みでまだ返していない。end を戻すので二度と読まない
+        Some(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(self.base() as *const T, i)) })
+    }
+}
+
+impl[T, comptime N: usize] std.ops.Drop for IntoIter[T, N] {
+    fn drop(&mut self) {
+        let p = self.base()
+        while self.start < self.end {
+            // SAFETY: start..end はまだ返していない初期化済みの要素。1つずつ1回だけ drop する
+            unsafe { std.intrinsics.drop_in_place(std.intrinsics.ptr_offset_mut(p, self.start)) }
+            self.start += 1
+        }
+    }
+}
+
+impl[T: std.clone.Clone, comptime N: usize] std.clone.Clone for IntoIter[T, N] {
+    fn clone(&self) -> IntoIter[T, N] {
+        // 返していない要素だけを複製し、先頭から詰める（残りの添字は未初期化のまま）
+        let src = self.as_slice()
+        let n = src.len()
+        // SAFETY: 先頭 n 個だけを書き、反復子は 0..n の範囲しか読まず drop もしない
+        unsafe {
+            let mut out: [N]T = std.intrinsics.uninit[[N]T]()
+            let p = out.as_mut_slice().as_mut_ptr()
+            let mut i = 0usize
+            while i < n {
+                std.intrinsics.ptr_write(std.intrinsics.ptr_offset_mut(p, i), src[i].clone())
+                i += 1
+            }
+            IntoIter { data: std.mem.ManuallyDrop.new(out), start: 0, end: n }
+        }
+    }
+}
+
+impl[T: std.fmt.Debug, comptime N: usize] std.fmt.Debug for IntoIter[T, N] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("IntoIter(")?
+        std.fmt.Debug.fmt(self.as_slice(), f)?
+        f.write_str(")")
+    }
 }
 
 impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T {

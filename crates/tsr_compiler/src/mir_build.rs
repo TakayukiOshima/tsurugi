@@ -63,6 +63,10 @@ impl Tcx {
             TyKind::Tuple(v) => v.iter().any(|x| self.needs_drop_inner(x, depth + 1)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop_inner(e, depth + 1),
             TyKind::Adt(d, s) => {
+                // ManuallyDrop[T] は中身を自動では解放しない（§13）
+                if self.is_lang(*d, "ManuallyDrop") {
+                    return false;
+                }
                 if self.drop_impl_of(*d).is_some() {
                     return true;
                 }
@@ -89,8 +93,11 @@ impl Tcx {
             TyKind::Tuple(v) => v.iter().any(|x| self.drop_observes_inner(x, depth + 1)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.drop_observes_inner(e, depth + 1),
             TyKind::Adt(d, s) => {
+                if self.is_lang(*d, "ManuallyDrop") {
+                    return false;
+                }
                 if self.drop_impl_of(*d).is_some() {
-                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
+                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "ArrayIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
                     if !container {
                         return self.may_need_drop(t);
                     }

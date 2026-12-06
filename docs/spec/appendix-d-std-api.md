@@ -1155,6 +1155,43 @@ pub fn take[T: std.default.Default](dest: &mut T) -> T
 pub fn drop[T](v: T)
 ```
 
+```tsurugi
+pub struct ManuallyDrop[T]
+```
+中身を自動では drop しない包み（§13）。 `ManuallyDrop[T]` の値がスコープを抜けても、中身の `T` の解放処理は呼ばれない。 中身は `Deref`・`DerefMut` で使え、`into_inner` で取り出すか、`ManuallyDrop.drop` で明示的に解放する
+
+**`impl[T] ManuallyDrop[T]`**
+
+- `pub fn new(value: T) -> ManuallyDrop[T]`
+- `pub fn into_inner(slot: ManuallyDrop[T]) -> T` — 包みを外して中身を返す（以後は普通に drop される）
+- `pub unsafe fn take(slot: &mut ManuallyDrop[T]) -> T` — 中身を読み出して返す。包みの中身はそのまま残る。  # Safety この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+- `pub unsafe fn drop(slot: &mut ManuallyDrop[T])` — 中身をその場で drop する。  # Safety この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+
+**`impl[T] std.ops.Deref for ManuallyDrop[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.DerefMut for ManuallyDrop[T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for ManuallyDrop[T]`**
+
+- `fn clone(&self) -> ManuallyDrop[T]`
+
+**`impl[T: std.default.Default] std.default.Default for ManuallyDrop[T]`**
+
+- `fn default() -> ManuallyDrop[T]`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for ManuallyDrop[T]`**
+
+- `fn eq(&self, other: &ManuallyDrop[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for ManuallyDrop[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ## `std.ptr`
 
 生ポインタ
@@ -4776,8 +4813,40 @@ f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決ま
 **`impl[T, comptime N: usize] std.iter.IntoIterator for [N]T`**
 
 - `type Item = T`
-- `type IntoIter = std.vec.IntoIter[T]`
-- `fn into_iter(self) -> std.vec.IntoIter[T]`
+- `type IntoIter = IntoIter[T, N]`
+- `fn into_iter(self) -> IntoIter[T, N]`
+
+```tsurugi
+pub struct IntoIter[T, comptime N: usize]
+```
+配列の要素を値で返す反復子（`[N]T` の `into_iter`）。 配列を `ManuallyDrop` に包んで持ち、まだ返していない添字 start..end の要素だけを drop で解放する
+
+**`impl[T, comptime N: usize] IntoIter[T, N]`**
+
+- `fn base(&mut self) -> *mut T`
+- `pub fn as_slice(&self) -> &[]T` — まだ返していない要素のスライス
+- `pub fn as_mut_slice(&mut self) -> &mut []T` — まだ返していない要素の可変スライス
+
+**`impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T, comptime N: usize] std.iter.DoubleEndedIterator for IntoIter[T, N]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T, comptime N: usize] std.ops.Drop for IntoIter[T, N]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.clone.Clone, comptime N: usize] std.clone.Clone for IntoIter[T, N]`**
+
+- `fn clone(&self) -> IntoIter[T, N]`
+
+**`impl[T: std.fmt.Debug, comptime N: usize] std.fmt.Debug for IntoIter[T, N]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 **`impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T`**
 

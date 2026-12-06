@@ -1,0 +1,9 @@
+// expect: ok
+// 配列の反復子の drop は要素の参照の先を読まないので、反復子が生きていても元の配列を使える
+fn main() {
+    let mut m = [3, 1, 2]
+    let mut it = m.each_mut().into_iter()
+    let a = it.next().unwrap()
+    *a += 1
+    println("{:?}", m)
+}
