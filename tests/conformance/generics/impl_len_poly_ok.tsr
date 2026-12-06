@@ -1,0 +1,5 @@
+// expect: ok
+// その comptime 引数だけの多項式（[N * N]T）は長さが値なら解ける（§8.5）
+trait Square { fn side(&self) -> usize }
+impl[comptime N: usize] Square for [N * N]i32 { fn side(&self) -> usize { N } }
+fn main() { let _ = [0; 16].side() + [0i32; 0].side() }

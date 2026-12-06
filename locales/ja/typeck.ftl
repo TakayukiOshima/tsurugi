@@ -125,4 +125,4 @@ typeck-slice-rest-unsized = スライスの残り（`[]T`）は値では束縛�
 typeck-slice-pattern-generic-len = 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください
 typeck-array-len-mismatch = 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です
 typeck-unconstrained-comptime-param = comptime 引数 { $name } が実装の対象の型 `{ $ty }` から決まりません
-    .note = comptime 引数は型の中にそのまま（`[N]T`）か、解ける長さの式（`[N + 1]T`・`[2 * N]T`）で現れなければなりません
+    .note = comptime 引数は型の中にそのまま（`[N]T`）か、線形な長さの式（`[N + 1]T`・`[2 * N]T`）か、その引数だけの多項式（`[N * N]T`）で現れなければなりません
