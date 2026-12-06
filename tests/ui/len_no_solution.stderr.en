@@ -1,6 +1,9 @@
 error[E2001]: mismatched types: expected `[N * N]i32`, found `[8]i32`
  --> len_no_solution.tsr:7:18
   |
+2 | fn side[comptime N: usize](_a: [N * N]i32) -> usize { N }
+  |                                ---------- the expected length is declared here
+...
 7 |     let _ = side([0; 8])
   |                  ^^^^^^ expected `[N * N]i32`
   |
@@ -9,6 +12,9 @@ error[E2001]: mismatched types: expected `[N * N]i32`, found `[8]i32`
 error[E2001]: mismatched types: expected `[2 * N]i32`, found `[3]i32`
  --> len_no_solution.tsr:8:18
   |
+3 | fn even[comptime N: usize](_a: [2 * N]i32) -> usize { N }
+  |                                ---------- the expected length is declared here
+...
 8 |     let _ = even([0; 3])
   |                  ^^^^^^ expected `[2 * N]i32`
   |
@@ -17,6 +23,9 @@ error[E2001]: mismatched types: expected `[2 * N]i32`, found `[3]i32`
 error[E2073]: mismatched array lengths: expected `4 * N`, found `6`
  --> len_no_solution.tsr:9:17
   |
+4 | fn two[comptime N: usize, comptime M: usize](_a: [N * M]i32, _b: [M]i32) -> usize { N }
+  |                                                  ---------- the expected length is declared here
+...
 9 |     let _ = two([0; 6], [0; 4])
   |                 ^^^^^^ 
   |
@@ -25,6 +34,9 @@ error[E2073]: mismatched array lengths: expected `4 * N`, found `6`
 error[E2001]: mismatched types: expected `[N + 3]i32`, found `[2]i32`
   --> len_no_solution.tsr:10:18
    |
+ 5 | fn plus[comptime N: usize](_a: [N + 3]i32) -> usize { N }
+   |                                ---------- the expected length is declared here
+...
 10 |     let _ = plus([0; 2])
    |                  ^^^^^^ expected `[N + 3]i32`
    |

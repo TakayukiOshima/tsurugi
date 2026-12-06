@@ -219,6 +219,10 @@ pub struct FnSig {
     pub must_use: bool,
     /// パニックの位置として呼出し元の位置を報告する（隠れ引数で受け取る）
     pub track_caller: bool,
+    /// 引数の型注釈の位置（self を含む。診断で宣言を指すのに使う）
+    pub input_spans: Vec<Span>,
+    /// 戻り値の型注釈の位置
+    pub output_span: Option<Span>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

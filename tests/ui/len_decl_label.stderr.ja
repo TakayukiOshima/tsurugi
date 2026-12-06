@@ -1,0 +1,27 @@
+error[E2001]: 型が一致しません: `[N * M + M]i32` が必要ですが `[N * M]i32` です
+ --> len_decl_label.tsr:2:93
+  |
+2 | fn grow[comptime N: usize, comptime M: usize](a: [N][M]i32, _b: [M]i32) -> [(N + 1) * M]i32 {
+  |                                                                                             ^ `[N * M + M]i32` が必要です
+  |                                                                            ---------------- 期待する長さはここで宣言されています
+  |
+
+error[E2073]: 配列の長さが一致しません：`3 * R + 3` が必要ですが `7` です
+ --> len_decl_label.tsr:8:18
+  |
+5 | fn rows[comptime R: usize, comptime C: usize](_a: [(R + 1) * C]i32, _c: [C]i32) -> usize { R }
+  |                                                   ---------------- 期待する長さはここで宣言されています
+...
+8 |     let _ = rows([0; 7], [0; 3])
+  |                  ^^^^^^ 
+  |
+  = 注記: `3 * R + 3 = 7` を満たす comptime 引数 `R` (`rows`) の値はありません
+
+error[E2001]: 型が一致しません: `[3]i32` が必要ですが `[2]i32` です
+ --> len_decl_label.tsr:9:11
+  |
+9 |     plain([0; 2])
+  |           ^^^^^^ `[3]i32` が必要です
+  |
+
+3 件のエラーのためコンパイルを中止しました
