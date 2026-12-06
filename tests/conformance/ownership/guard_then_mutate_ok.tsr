@@ -1,0 +1,9 @@
+// expect: ok
+// ガードが真になった後は、腕の本体で mut の束縛を書き換えられる
+fn main() {
+    let o = Some("a".to_string())
+    match o {
+        Some(mut x) if x.len() == 1 => { x.push_str("b"); println("{}", x) }
+        _ => {}
+    }
+}

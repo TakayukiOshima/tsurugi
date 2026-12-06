@@ -1,0 +1,10 @@
+// expect: error E3013
+// ガードの中では束縛は共有参照なので、値をムーブできない
+fn eat(s: String) -> bool { s.len() > 0 }
+fn main() {
+    let o = Some("a".to_string())
+    match o {
+        Some(x) if eat(x) => println("yes")
+        _ => println("no")
+    }
+}

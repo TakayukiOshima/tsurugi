@@ -35,6 +35,8 @@ pub struct Builder<'a> {
     var_map: HashMap<LocalId, Local>,
     /// クロージャ本体の中で、捕捉した外側の変数を指す場所（環境のフィールド）
     upvar_map: HashMap<LocalId, Place>,
+    /// match のガードを評価するための束縛中（束縛を参照として作る。§6.3）
+    guard_mode: bool,
     scopes: Vec<Vec<Local>>,
     /// 生存期間を延長した一時値（`let x = &一時値` の一時値は x と同じ所まで生きる）
     extended: HashMap<ExprId, Place>,
@@ -192,6 +194,7 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         cur: 0,
         var_map: HashMap::new(),
         upvar_map: HashMap::new(),
+        guard_mode: false,
         scopes: vec![vec![]],
         extended: HashMap::new(),
         storage: vec![vec![]],
@@ -1480,6 +1483,29 @@ impl<'a> Builder<'a> {
         let span = self.hir.pat(p).span;
         let ty = self.tr.pat_tys[p as usize].clone();
         match &self.hir.pat(p).kind.clone() {
+            PatKind::Binding { local, sub } if self.guard_mode => {
+                // ガード用：変数を「束縛する値への共有参照」の参照外しとして見せる。値は移さない
+                let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let lty = self.tr.local_tys[*local as usize].clone();
+                let src = match mode {
+                    BindingMode::ByValue => place.clone(),
+                    BindingMode::ByRef(m) => {
+                        let t = self.temp(lty.clone(), span);
+                        let bk = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                        self.assign(Place::local(t), Rvalue::Ref(bk, place.clone()), span);
+                        Place::local(t)
+                    }
+                };
+                let gname = format!("guard:{}", self.hir.locals[*local as usize].name);
+                let g = self.new_local(Ty::mk_ref(Region::Erased, Mutbl::Not, lty), false, Some(gname), span, false);
+                self.push(StmtKind::StorageLive(g), span);
+                self.storage.last_mut().unwrap().push(g);
+                self.assign(Place::local(g), Rvalue::Ref(BorrowKind::Shared, src), span);
+                self.upvar_map.insert(*local, Place::local(g).deref());
+                if let Some(s) = sub {
+                    self.bind_pat_phase(*s, place, moving);
+                }
+            }
             PatKind::Binding { local, sub } => {
                 let mode0 = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
                 let moves = mode0 == BindingMode::ByValue && !self.is_copy(&ty);
@@ -1541,7 +1567,7 @@ impl<'a> Builder<'a> {
                 }
             }
             PatKind::Slice { prefix, rest, suffix } => {
-                if moving {
+                if moving && !self.guard_mode {
                     if let TyKind::Array(et, c) = ty.kind() {
                         if !matches!(c, Const::Val(_)) && self.pat_moves(p) {
                             self.bind_generic_array_moves(&place, &ty, et, prefix, rest, suffix, span);
@@ -1557,7 +1583,7 @@ impl<'a> Builder<'a> {
                     let mode = self.tr.binding_modes.get(r).copied().unwrap_or(BindingMode::ByValue);
                     match (mode, ty.kind()) {
                         // 配列の残りを値で束縛する：要素ごとに移して（複製して）新しい配列を作る
-                        (BindingMode::ByValue, TyKind::Array(et, Const::Val(n))) => {
+                        (BindingMode::ByValue, TyKind::Array(et, Const::Val(n))) if !self.guard_mode => {
                             let rty = self.tr.pat_tys[*r as usize].clone();
                             let moves = !self.is_copy(&rty);
                             if moves != moving {
@@ -1823,9 +1849,15 @@ impl<'a> Builder<'a> {
             let fail = self.new_block();
             self.test_pat(pat, sp.clone(), fail);
             self.push_scope();
-            self.bind_pat(pat, sp.clone());
             if let Some(g) = arm.guard {
+                // ガードは束縛への共有参照を通して評価し、値はガードが真になってから移す（§6.3）。
+                // これにより、ガードが偽のとき後の腕で元の値をそのまま使える
+                let saved = self.upvar_map.clone();
+                self.guard_mode = true;
+                self.bind_pat_phase(pat, sp.clone(), false);
+                self.guard_mode = false;
                 let c = self.expr_operand(g);
+                self.upvar_map = saved;
                 let gfail = self.new_block();
                 let ok = self.new_block();
                 self.terminate(TermKind::SwitchInt { discr: c, targets: vec![(0, gfail)], otherwise: ok }, span);
@@ -1835,6 +1867,7 @@ impl<'a> Builder<'a> {
                 self.goto(fail, span);
                 self.switch_to(ok);
             }
+            self.bind_pat(pat, sp.clone());
             self.expr_into(dest.clone(), arm.body);
             self.pop_scope(span);
             self.goto(join, span);

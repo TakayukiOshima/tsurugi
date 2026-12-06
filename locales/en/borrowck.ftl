@@ -18,6 +18,7 @@ borrowck-assign-through-shared = cannot assign to `{ $name }`, which is behind a
     .note = a shared reference `&T` does not allow modification; take `&mut T` instead
 borrowck-borrow-through-shared = cannot borrow `{ $name }` as mutable, as it is behind a `&` reference
 borrowck-assign-through-const-ptr = cannot write through a `*const` pointer; use `*mut`
+borrowck-guard-binding = in a `match` guard, bindings are shared references to the matched value; the value is moved into the binding only after the guard succeeds
 borrowck-move-out-of-ref = cannot move out of `{ $name }`, which is behind a reference
     .label = move occurs because `{ $name }` has type `{ $ty }`, which is not `Copy`
     .note = borrow it instead, or use `.clone()` to copy the value

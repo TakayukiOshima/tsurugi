@@ -18,6 +18,7 @@ borrowck-assign-through-shared = `&` 参照の先にある `{ $name }` には代
     .note = 共有参照 `&T` では変更できません。`&mut T` を受け取ってください
 borrowck-borrow-through-shared = `&` 参照の先にある `{ $name }` は可変借用できません
 borrowck-assign-through-const-ptr = `*const` ポインタを通して書き込めません。`*mut` を使ってください
+borrowck-guard-binding = `match` のガードの中では、束縛した変数は照合した値への共有参照として使えます。値はガードが真になってから変数へ移されます
 borrowck-move-out-of-ref = 参照の先にある `{ $name }` からはムーブできません
     .label = `{ $name }` の型 `{ $ty }` は `Copy` ではないためムーブになります
     .note = 借用するか、`.clone()` で値を複製してください
