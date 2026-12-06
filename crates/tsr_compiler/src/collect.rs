@@ -1007,6 +1007,7 @@ impl Tcx {
         let mut input_regions: Vec<Region> = vec![];
         let mut self_region: Option<Region> = None;
         let mut inputs = vec![];
+        let mut input_spans = vec![];
         let mut self_kind = None;
         {
             let mut mk = |span: Span| -> Region {
@@ -1041,11 +1042,13 @@ impl Tcx {
                     }
                 };
                 inputs.push(t);
+                input_spans.push(sp.span);
             }
             for p in &f.params {
                 let mut el = Elided::Synth(&mut mk);
                 let t = self.lower_ty(&scope, &p.ty, &mut el, &mut Holes::Forbid);
                 inputs.push(t);
+                input_spans.push(p.ty.span);
             }
         }
         for t in &inputs {
@@ -1141,6 +1144,8 @@ impl Tcx {
             is_intrinsic,
             must_use,
             track_caller,
+            input_spans,
+            output_span: f.ret.as_ref().map(|t| t.span),
         };
         if f.body.is_none() && f.abi.is_none() && !is_intrinsic && def.kind == DefKind::Fn {
             self.emit(Diagnostic::error("E2015", "typeck-fn-without-body").span(f.name.span));

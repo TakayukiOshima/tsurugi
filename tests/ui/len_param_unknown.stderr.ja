@@ -19,6 +19,9 @@ error[E2005]: comptime 引数 `N`, `M` (`sum2`) の値を推論できません
 error[E2001]: 型が一致しません: `[N * N]i32` が必要ですが `[8]i32` です
  --> len_param_unknown.tsr:8:18
   |
+3 | fn side[comptime N: usize](_a: [N * N]i32) -> usize { N }
+  |                                ---------- 期待する長さはここで宣言されています
+...
 8 |     let _ = side([0; 8])
   |                  ^^^^^^ `[N * N]i32` が必要です
   |

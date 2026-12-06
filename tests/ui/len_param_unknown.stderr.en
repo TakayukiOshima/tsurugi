@@ -19,6 +19,9 @@ error[E2005]: cannot infer the value of comptime parameter(s) `N`, `M` (`sum2`)
 error[E2001]: mismatched types: expected `[N * N]i32`, found `[8]i32`
  --> len_param_unknown.tsr:8:18
   |
+3 | fn side[comptime N: usize](_a: [N * N]i32) -> usize { N }
+  |                                ---------- the expected length is declared here
+...
 8 |     let _ = side([0; 8])
   |                  ^^^^^^ expected `[N * N]i32`
   |

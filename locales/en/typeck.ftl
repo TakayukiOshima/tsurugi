@@ -130,3 +130,4 @@ typeck-len-param-unknown = cannot infer the value of comptime parameter(s) { $na
     .note = the array lengths must satisfy `{ $eq }`, which does not determine it
     .help = specify the comptime arguments explicitly, as in `{ $owner }[…]`
 typeck-len-no-solution = no value of comptime parameter(s) { $names } satisfies `{ $eq }`
+typeck-len-declared-here = the expected length is declared here

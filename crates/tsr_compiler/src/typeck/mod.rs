@@ -279,6 +279,11 @@ pub struct FnCtxt<'a> {
     comptime_floor: Option<LocalId>,
     diverges: bool,
     reported_unknown: HashSet<Span>,
+    /// 長さの式を含む期待型と、それを宣言した型注釈の位置（呼び出す関数の引数・この関数の戻り値）。
+    /// 不一致の診断で、利用者が書いた形の宣言を指すのに使う
+    len_origins: Vec<(Ty, Span)>,
+    /// 後回しにした長さの等式（報告位置）→ 期待型を宣言した位置
+    deferred_origins: HashMap<Span, Span>,
     closure_rets: Vec<Ty>,
     closure_floor: Option<LocalId>,
 }
@@ -359,6 +364,8 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         comptime_floor: None,
         diverges: false,
         reported_unknown: HashSet::new(),
+        len_origins: vec![],
+        deferred_origins: HashMap::new(),
         closure_rets: vec![],
         closure_floor: None,
     };
@@ -374,6 +381,11 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
     }
     let ret = fcx.ret_ty.clone();
     let value = body.value;
+    if let Some(sp) = fcx.tcx.fn_sigs.get(&fcx.owner).and_then(|s| s.output_span) {
+        if has_len_expr(&ret) {
+            fcx.len_origins.push((ret.clone(), sp));
+        }
+    }
     let t = fcx.check_expr_with(value, Expect::Has(ret.clone()));
     if !(ret.is_unit() && fcx.is_block(value)) || !t.is_unit() {
         fcx.coerce(value, &t, &ret);
@@ -491,6 +503,12 @@ impl<'a> FnCtxt<'a> {
                 e.2 = Some(span);
             }
         }
+        let origin = self.len_origin(expected);
+        if n1 > n0 {
+            if let Some(o) = origin {
+                self.deferred_origins.insert(span, o);
+            }
+        }
         if r.is_err() {
             let (e, f) = (self.resolve(expected), self.resolve(found));
             if e.has_error() || f.has_error() {
@@ -505,6 +523,10 @@ impl<'a> FnCtxt<'a> {
                 .primary_label("typeck-mismatch.label");
             let d = match self.inf.last_const_fail.take() {
                 Some((a, b)) => self.no_solution_note(d, &a, &b),
+                None => d,
+            };
+            let d = match origin {
+                Some(o) => d.label(o, "typeck-len-declared-here"),
                 None => d,
             };
             self.err(d);
@@ -594,6 +616,15 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
+    /// 期待型 expected が、長さの式を含む宣言（len_origins）から来たものなら、その型注釈の位置
+    fn len_origin(&self, expected: &Ty) -> Option<Span> {
+        if self.len_origins.is_empty() {
+            return None;
+        }
+        let e = self.inf.resolve(expected);
+        self.len_origins.iter().rev().find(|(t, _)| self.inf.resolve(t) == e).map(|(_, s)| *s)
+    }
+
     /// 推論変数を含む長さの等式が成り立たないとき、「`N * N = 8` を満たす `N` の値はない」と注記する
     fn no_solution_note(&self, d: Diagnostic, a: &Const, b: &Const) -> Diagnostic {
         let mut names = vec![];
@@ -634,6 +665,10 @@ impl<'a> FnCtxt<'a> {
                     .arg("found", format!("{}", ConstDisplay(&self.inf.name_const(&b))))
                     .span(span);
                 let d = self.no_solution_note(d, &a, &b);
+                let d = match self.deferred_origins.get(&span) {
+                    Some(o) => d.label(*o, "typeck-len-declared-here"),
+                    None => d,
+                };
                 self.err(d);
             }
         }
@@ -1843,7 +1878,32 @@ impl<'a> FnCtxt<'a> {
         if self.tcx.is_lang(d, "thread_scope") {
             self.res.scope_closures.extend(args.iter().copied());
         }
+        // 長さの式を含む引数の型は、宣言（同じパッケージの関数の型注釈）を診断で指せるようにする
+        let decl_spans: Vec<Option<Span>> = match self.tcx.fn_sigs.get(&d) {
+            Some(sig) if self.tcx.def(d).package == self.tcx.def(self.owner).package && sig.input_spans.len() >= inputs.len() => {
+                let off = sig.input_spans.len() - inputs.len();
+                (0..inputs.len()).map(|i| Some(sig.input_spans[off + i])).collect()
+            }
+            _ => vec![None; inputs.len()],
+        };
         for (i, a) in args.iter().enumerate() {
+            let pushed = match (inputs.get(i), decl_spans.get(i).copied().flatten()) {
+                (Some(t), Some(sp)) if has_len_expr(t) => {
+                    self.len_origins.push((t.clone(), sp));
+                    true
+                }
+                _ => false,
+            };
+            self.check_arg(i, *a, inputs, &exp_inputs);
+            if pushed {
+                self.len_origins.pop();
+            }
+        }
+    }
+
+    fn check_arg(&mut self, i: usize, a: ExprId, inputs: &[Ty], exp_inputs: &Option<Vec<Ty>>) {
+        let a = &a;
+        {
             let exp = exp_inputs.as_ref().and_then(|v| v.get(i)).filter(|t| {
                 let mut d = false;
                 t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
@@ -4335,4 +4395,15 @@ impl CapAcc {
             CapUse::MutDeref => f.mut_deref = true,
         }
     }
+}
+
+/// 型が長さの式（`[N + 1]T` など）を含むか
+fn has_len_expr(t: &Ty) -> bool {
+    let mut f = false;
+    t.walk(&mut |x| {
+        if let TyKind::Array(_, Const::Op(..)) = x.kind() {
+            f = true;
+        }
+    });
+    f
 }

@@ -3,6 +3,7 @@ error[E2001]: mismatched types: expected `[3 * N * M + 3 * M]i32`, found `[N][M]
   |
 2 | fn f[comptime N: usize, comptime M: usize](a: [N][M]i32) -> [(N + 1) * M * 3]i32 { a }
   |                                                                                  ^^^^^ expected `[3 * N * M + 3 * M]i32`
+  |                                                             -------------------- the expected length is declared here
   |
 
 error[E2001]: mismatched types: expected `[2 * (N - 1)]i32`, found `[N - 1]i32`
@@ -10,6 +11,7 @@ error[E2001]: mismatched types: expected `[2 * (N - 1)]i32`, found `[N - 1]i32`
   |
 3 | fn g[comptime N: usize](a: [N - 1]i32) -> [(N - 1) * 2]i32 { a }
   |                                                            ^^^^^ expected `[2 * (N - 1)]i32`
+  |                                           ---------------- the expected length is declared here
   |
 
 error[E2001]: mismatched types: expected `[2 * (N / 2) + 1]i32`, found `[N / 2]i32`
@@ -17,6 +19,7 @@ error[E2001]: mismatched types: expected `[2 * (N / 2) + 1]i32`, found `[N / 2]i
   |
 4 | fn h[comptime N: usize](a: [N / 2]i32) -> [N / 2 * 2 + 1]i32 { a }
   |                                                              ^^^^^ expected `[2 * (N / 2) + 1]i32`
+  |                                           ------------------ the expected length is declared here
   |
 
 aborting due to 3 previous error(s)
