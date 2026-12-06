@@ -279,12 +279,44 @@ impl InferTables {
             (Op(o1, x1, y1), Op(o2, x2, y2)) if o1 == o2 && (x1 == x2 || y1 == y2) => {
                 if x1 == x2 { self.unify_const(y1, y2) } else { self.unify_const(x1, x2) }
             }
+            // 線形な式どうし：推論変数が1つなら記号的に解く（`?n + 1 = K + 2` → `?n = K + 1`）
+            _ if Const::solve_linear(&a, &b).is_some() => match Const::solve_linear(&a, &b).unwrap() {
+                Ok((v, x)) => self.unify_const(&Infer(v), &x),
+                Err(()) => Err(UnifyError::Mismatch),
+            },
+            // どんな値でも成り立たない（`2 × ?a = 2 × ?b + 1` など）
+            _ if Const::never_equal(&a, &b) => Err(UnifyError::Mismatch),
             // 推論変数を含んで今は決まらない：後で解き直す
             _ if has_infer(&a) || has_infer(&b) => {
                 self.pending_consts.push((a.clone(), b.clone(), None));
                 Ok(())
             }
             _ => Err(UnifyError::Mismatch),
+        }
+    }
+
+    /// 試し単一化（impl の候補選び）のあいだに後回しにした長さの等式（from 番目以降）を解き直す。
+    /// Err：矛盾した。Ok(true)：推論変数が残ってまだ決まらない。Ok(false)：すべて解けた
+    pub fn settle_consts_from(&mut self, from: usize) -> Result<bool, ()> {
+        loop {
+            if self.pending_consts.len() <= from {
+                return Ok(false);
+            }
+            let list: Vec<_> = self.pending_consts.drain(from..).collect();
+            let before = list.len();
+            for (a, b, sp) in list {
+                if self.unify_const(&a, &b).is_err() {
+                    return Err(());
+                }
+                if let Some(e) = self.pending_consts.last_mut() {
+                    if e.2.is_none() {
+                        e.2 = sp;
+                    }
+                }
+            }
+            if self.pending_consts.len() - from >= before {
+                return Ok(true);
+            }
         }
     }
 

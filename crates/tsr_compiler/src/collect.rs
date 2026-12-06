@@ -1202,6 +1202,11 @@ impl Tcx {
         if inf.unify_substs(&ra, &rb).is_err() {
             return false;
         }
+        // 長さの式どうし（`[N + 1]T` と `[2 * M]T` など）：解き直して矛盾すれば重ならない。
+        // 決まらない等式が残るときは重なりうるとみなす
+        if inf.settle_consts_from(0).is_err() {
+            return false;
+        }
         // 型が一致しても、どちらかの境界が満たされないことが分かれば重ならない
         for (imp, s) in [(a, &sa), (b, &sb)] {
             for p in self.param_env(imp).preds {
@@ -1244,6 +1249,71 @@ impl Tcx {
                     Diagnostic::error("E2067", "typeck-safe-impl-unsafe-trait")
                 };
                 self.emit(d.arg("trait", name).span(id.span));
+            }
+        }
+        // comptime 引数は impl の対象の型（とトレイトの引数）から決まらなければならない。
+        // `[N + 1]T` の N は決まるが、`[N * M]T` の N・M は長さが分かっても決まらない
+        let mut ids: Vec<&DefId> = self.impls.keys().collect();
+        ids.sort();
+        for d in ids {
+            let id = &self.impls[d];
+            let cparams: Vec<_> = self
+                .all_generic_params(*d)
+                .iter()
+                .filter(|p| matches!(p.kind, GenericParamKind::Const(_)))
+                .map(|p| (p.index, p.name.clone()))
+                .collect();
+            if cparams.is_empty() {
+                continue;
+            }
+            let mut consts: Vec<Const> = vec![];
+            let mut tys = vec![id.self_ty.clone()];
+            if let Some(tr) = &id.trait_ref {
+                for g in tr.substs.iter() {
+                    match g {
+                        GenericArg::Ty(t) => tys.push(t.clone()),
+                        GenericArg::Const(c) => consts.push(c.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            for t in &tys {
+                t.walk(&mut |x| match x.kind() {
+                    TyKind::Array(_, c) => consts.push(c.clone()),
+                    TyKind::Adt(_, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
+                        for g in s.iter() {
+                            if let GenericArg::Const(c) = g {
+                                consts.push(c.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+            }
+            let mut det = std::collections::HashSet::new();
+            loop {
+                let n = det.len();
+                for c in &consts {
+                    if let Some(i) = c.determines_param(&det) {
+                        det.insert(i);
+                    }
+                }
+                if det.len() == n {
+                    break;
+                }
+            }
+            let missing: Vec<String> = cparams.into_iter().filter(|(i, _)| !det.contains(i)).map(|(_, n)| format!("`{}`", n)).collect();
+            if !missing.is_empty() {
+                let name = missing.join(", ");
+                {
+                    self.emit(
+                        Diagnostic::error("E2074", "typeck-unconstrained-comptime-param")
+                            .arg("name", name)
+                            .arg("ty", self.ty_str(&id.self_ty))
+                            .span(id.span)
+                            .note("typeck-unconstrained-comptime-param.note"),
+                    );
+                }
             }
         }
         for (tr, imps) in &self.trait_impls {

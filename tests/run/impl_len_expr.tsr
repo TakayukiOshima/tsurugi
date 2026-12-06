@@ -1,0 +1,50 @@
+// 長さの式を含む型をトレイトの impl の対象にする（impl[comptime N] … for [N + 1]T）
+trait Head { fn head(&self) -> i32 }
+impl[comptime N: usize] Head for [N + 1]i32 {
+    fn head(&self) -> i32 { self[0] }
+}
+
+trait Describe { fn describe(&self) -> String }
+impl Describe for [0]i32 {
+    fn describe(&self) -> String { "empty".to_string() }
+}
+impl[comptime N: usize] Describe for [N + 1]i32 {
+    fn describe(&self) -> String { format("head {} and {} more", self[0], N) }
+}
+
+trait Parity { fn parity(&self) -> &'static str }
+impl[comptime N: usize] Parity for [2 * N]u8 {
+    fn parity(&self) -> &'static str { "even" }
+}
+impl[comptime N: usize] Parity for [2 * N + 1]u8 {
+    fn parity(&self) -> &'static str { "odd" }
+}
+
+trait Halves { fn halves(self) -> (usize, i32, i32) }
+impl[comptime N: usize] Halves for [2 * N]i32 {
+    fn halves(self) -> (usize, i32, i32) {
+        let (a, b): ([N]i32, [N]i32) = self.split_array()
+        let mut sa = 0
+        let mut sb = 0
+        for x in a { sa += x }
+        for x in b { sb += x }
+        (N, sa, sb)
+    }
+}
+
+// 呼び出し側の長さも式：[2 * K + 2] は [N + 1]（N = 2 * K + 1）に当てはまる
+fn first_of_even[comptime K: usize](a: [2 * K + 2]i32) -> i32 { a.head() }
+fn parity_of_odd[comptime K: usize](a: [2 * K + 1]u8) -> &'static str { a.parity() }
+fn describe_all[T: Describe](xs: &T) -> String { xs.describe() }
+
+fn main() {
+    println("{}", [5, 6, 7].head())
+    println("{}", [1, 2, 3].describe())
+    println("{}", [0i32; 0].describe())
+    println("{}", describe_all(&[9]))
+    println("{} {} {}", [1u8, 2].parity(), [1u8, 2, 3].parity(), [0u8; 0].parity())
+    println("{}", parity_of_odd([0u8; 7]))
+    println("{}", first_of_even([4, 3, 2, 1]))
+    let (n, a, b) = [1, 2, 3, 10, 20, 30].halves()
+    println("{} {} {}", n, a, b)
+}

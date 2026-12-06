@@ -124,3 +124,5 @@ typeck-slice-pattern-len-min = this pattern needs at least { $found } element(s)
 typeck-slice-rest-unsized = the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T`
 typeck-slice-pattern-generic-len = the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation
 typeck-array-len-mismatch = mismatched array lengths: expected `{ $expected }`, found `{ $found }`
+typeck-unconstrained-comptime-param = comptime parameter(s) { $name } are not determined by the implemented type `{ $ty }`
+    .note = each comptime parameter must appear in the type on its own (`[N]T`) or in a length expression it can be solved from (`[N + 1]T`, `[2 * N]T`)

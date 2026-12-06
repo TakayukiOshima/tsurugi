@@ -1,0 +1,5 @@
+// expect: error E2074
+// [N * M] の長さが分かっても N・M は決まらない
+trait T { fn t(&self) -> usize }
+impl[comptime N: usize, comptime M: usize] T for [N * M]i32 { fn t(&self) -> usize { N } }
+fn main() {}

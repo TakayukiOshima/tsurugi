@@ -1,0 +1,5 @@
+// expect: error E2036
+// 長さ 3 は 2 × N にならない
+trait Pairs { fn pairs(&self) -> usize }
+impl[comptime N: usize] Pairs for [2 * N]i32 { fn pairs(&self) -> usize { N } }
+fn main() { let _ = [1, 2, 3].pairs() }
