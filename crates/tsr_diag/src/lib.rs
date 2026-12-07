@@ -41,6 +41,9 @@ pub struct SourceFile {
     pub line_starts: Vec<u32>,
     /// 標準ライブラリなど利用者のコードでないファイル
     pub is_library: bool,
+    /// 生成物に埋め込む名前（パニックの位置など）。ビルドした場所に依存しない名前にして再現可能ビルドにする
+    /// （パッケージのファイルは `<パッケージ名>/src/...`）。既定は path と同じ
+    pub loc_path: String,
 }
 
 impl SourceFile {
@@ -68,13 +71,18 @@ pub struct SourceMap {
 
 impl SourceMap {
     pub fn add(&mut self, path: String, text: String, is_library: bool) -> u32 {
+        let loc = path.clone();
+        self.add_as(path, loc, text, is_library)
+    }
+    /// 生成物に埋め込む名前 loc_path を指定して加える
+    pub fn add_as(&mut self, path: String, loc_path: String, text: String, is_library: bool) -> u32 {
         let mut line_starts = vec![0u32];
         for (i, b) in text.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(i as u32 + 1);
             }
         }
-        self.files.push(SourceFile { path, text, line_starts, is_library });
+        self.files.push(SourceFile { path, text, line_starts, is_library, loc_path });
         (self.files.len() - 1) as u32
     }
     pub fn file(&self, id: u32) -> &SourceFile {

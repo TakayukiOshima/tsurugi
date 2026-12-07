@@ -1401,7 +1401,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 } else {
                     let f = self.tcx().sm.file(span.file);
                     let (l, c) = f.line_col(span.lo);
-                    format!("{}:{}:{}", f.path, l, c)
+                    format!("{}:{}:{}", f.loc_path, l, c)
                 };
                 let id = self.g.data_bytes(s.as_bytes());
                 let a = self.data_addr(id);

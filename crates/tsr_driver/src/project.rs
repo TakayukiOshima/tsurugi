@@ -118,7 +118,7 @@ fn read_package_dir(sm: &mut SourceMap, name: &str, src_dir: &Path, diags: &tsr_
     let mut files = vec![];
     for (rel, p) in v {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
-        let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
+        let fid = sm.add_as(p.to_string_lossy().into_owned(), format!("<{}>/src/{}", name.replace('-', "_"), rel), text, false);
         let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, diags);
         files.push((module_path_of(&rel), fid, ast));
     }
@@ -252,7 +252,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
         collect_tsr(&dir.join("tests"), &dir.join("tests"), &mut v);
         for (rel, p) in v {
             let text = std::fs::read_to_string(&p).unwrap_or_default();
-            let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
+            let fid = sm.add_as(p.to_string_lossy().into_owned(), format!("<{}>/tests/{}", m.name.replace('-', "_"), rel), text, false);
             let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
             let mut mp = vec!["tests".to_string()];
             mp.extend(module_path_of(&rel));

@@ -384,7 +384,7 @@ impl<'a> Builder<'a> {
         }
         let f = self.tcx.sm.file(span.file);
         let (l, c) = f.line_col(span.lo);
-        format!("{}:{}:{}", f.path, l, c)
+        format!("{}:{}:{}", f.loc_path, l, c)
     }
     fn str_const(&self, s: &str) -> Operand {
         Operand::Const(Constant { kind: ConstKind::Str(s.into()), ty: Ty::str_ref() })
