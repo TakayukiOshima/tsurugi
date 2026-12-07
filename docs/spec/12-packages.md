@@ -77,7 +77,13 @@ asm = ["src/arch/entry.S"]      # 一緒にアセンブルするファイル
 entry = "_start"                # 入口の記号
 cflags = []                     # コード生成への追加の指定
 ldflags = []
+cf-protection = "full"          # Intel CET：none（既定）| branch | return | full
 ```
+`cf-protection` は Intel CET（制御フロー保護）向けのコード生成を指定する（`kernel`・`freestanding` のみ）。
+`branch` は間接分岐の行き先になりうる関数の入口などに `endbr64` を置き（IBT）、`return` はシャドースタックに対応した生成物とする。
+`full` はその両方。LLVM のモジュールフラグ（`cf-protection-branch`・`cf-protection-return`）として IR に書き、生成物には
+`.note.gnu.property` の IBT・SHSTK が付く。`asm` のファイルは `-fcf-protection` 付きでアセンブルされ（`__CET__` が定義される）、
+入口の `endbr64` と `.note.gnu.property` はアセンブリ側で書く。
 | kind | 出力 | 主な指定 |
 |---|---|---|
 | `kernel` | x86-64 ELF、位置独立（ブートローダが再配置する） | red zone なし、汎用レジスタのみ（SSE を使わない） |
