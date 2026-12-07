@@ -62,7 +62,7 @@ impl Tcx {
                 // @derive の展開（生成コードは通常の型検査・借用検査を通る）
                 let generated = derive::expand_derives(self, &ast.items, file);
                 if !generated.is_empty() {
-                    let fid = self.sm.add(format!("<derive:{}>", self.sm.file(file).path), generated.clone(), true);
+                    let fid = self.sm.add_as(format!("<derive:{}>", self.sm.file(file).path), format!("<derive:{}>", self.sm.file(file).loc_path), generated.clone(), true);
                     let gast = tsr_syntax::parse_file(&generated, fid, &self.diags);
                     self.collect_items(m, &gast.items, pi);
                 }

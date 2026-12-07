@@ -1443,7 +1443,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
         }
         let f = self.tcx().sm.file(span.file);
         let (l, c) = f.line_col(span.lo);
-        format!("{}:{}:{}", f.path, l, c)
+        format!("{}:{}:{}", f.loc_path, l, c)
     }
 
     /// 引数の渡し方：スカラーは値、集成体は複製へのポインタ
