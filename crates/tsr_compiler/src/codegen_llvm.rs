@@ -388,16 +388,18 @@ impl<'a> LlvmGen<'a> {
     pub fn finish(mut self, entry: &str) -> String {
         // 解放処理の連鎖で新たに必要になったもの
         loop {
-            let pending: Vec<Ty> = self
+            // glue_needed は HashSet なので、出力の順（＝関数の配置）がビルドごとに変わらないよう記号名で並べる（再現可能ビルド）
+            let mut pending: Vec<(String, Ty)> = self
                 .glue_needed
                 .iter()
-                .filter(|t| !self.defined.contains(&self.fn_sym(&Instance { kind: InstKind::DropGlue((*t).clone()), substs: empty_substs() })))
-                .cloned()
+                .map(|t| (self.fn_sym(&Instance { kind: InstKind::DropGlue(t.clone()), substs: empty_substs() }), t.clone()))
+                .filter(|(sym, _)| !self.defined.contains(sym))
                 .collect();
             if pending.is_empty() {
                 break;
             }
-            for t in pending {
+            pending.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, t) in pending {
                 self.gen_drop_glue(&t);
             }
         }
