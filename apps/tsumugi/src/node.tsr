@@ -34,6 +34,8 @@ use tsumugi.ai.router.{Link, StageServer}
 
 const RPC_STREAM: u32 = 7
 const ANNOUNCE_STREAM: u32 = 8
+/// ピア情報の削除依頼（PEER-05。CH_CONTROL は p2p-core が自分で処理して捨てるので、アプリの通信路で送る）
+pub const DELETE_REQUEST_STREAM: u32 = 9
 
 /// 承認待ちのインストール
 /// 委譲したビルドの成果物を受け取る大きさの上限（256 MiB）
@@ -619,6 +621,13 @@ impl Node {
     fn on_message(&mut self, peer: &NodeId, ch: u8, stream: u32, data: &[]u8) {
         if ch == transport.CH_DIST && stream == ANNOUNCE_STREAM {
             match SignedRecord.decode(data) { Ok(r) => match dist.parse_info(&r) { Some(i) => { if !index_has(&self.index, &i.app) { self.say(format("[app] {} を見つけました（{}）", i.name, i.package)) }; self.index.add(i) }, None => {} }, Err(_) => {} }
+            return
+        }
+        if ch == transport.CH_CONSENSUS && stream == DELETE_REQUEST_STREAM {
+            match SignedRecord.decode(data) {
+                Ok(r) => if r.signer == *peer && self.peers.handle_delete_request(&r) { let _ = self.peers.save(); self.say(format("[peerinfo] {} の依頼でピア情報を削除しました", short(peer))) },
+                Err(_) => {}
+            }
             return
         }
         if stream != RPC_STREAM { return }

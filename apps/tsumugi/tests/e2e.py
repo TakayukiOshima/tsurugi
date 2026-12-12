@@ -176,6 +176,11 @@ def scenario_dist(tmp):
         # 取得したリポジトリは作成者の署名付き履歴を持つ
         b.ask("/history kakeibo", r"\[log\] \w+ AI 家計簿 を作成")
         b.ask("/peerinfo count", r"\[peerinfo\] 保存件数 1、保存期間 30 日")
+        # 削除依頼（PEER-05）：署名した本人の記録だけを相手に消してもらう
+        a.ask("/peerinfo count", r"\[peerinfo\] 保存件数 1")
+        b.ask("/peerinfo delete-request", r"\[ok\] 削除依頼を 1 台に送りました")
+        a.expect(r"\[peerinfo\] \w+ の依頼でピア情報を削除しました")
+        a.ask("/peerinfo count", r"\[peerinfo\] 保存件数 0")
     finally:
         a.close()
         if b:

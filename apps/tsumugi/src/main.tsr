@@ -413,7 +413,7 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
         else if sub == "delete-request" {
             let req = peers.delete_request(&n.id)
             let mut sent = 0
-            for p in n.ep.connected_peers().iter() { if n.ep.send(p, p2p_core.transport.CH_CONTROL, 9, req.encode().as_slice()) { sent += 1 } }
+            for p in n.ep.connected_peers().iter() { if n.ep.send(p, p2p_core.transport.CH_CONSENSUS, tsumugi.node.DELETE_REQUEST_STREAM, req.encode().as_slice()) { sent += 1 } }
             println("[ok] 削除依頼を {} 台に送りました", sent)
         }
     }
