@@ -21,6 +21,8 @@ period_us = 10000
 memory_mib = 32
 heap_mib = 4
 stack_mib = 2
+# 引数・環境変数（devd.env）を initrd から読む
+initrd = true
 devices = true
 driver = true
 restart = "always"

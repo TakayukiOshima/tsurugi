@@ -424,7 +424,21 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
 }
 
 /// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
-fn destroy(i: u64) {
+fn destroy(i: u64, devices: bool) {
+    if devices {
+        // デバイス Untyped は移して渡したため、サーバの CNode から root に戻し、切り出したもの（写したページ）を消して
+        // 切り出し位置を戻す。戻さないと、作り直したサーバはデバイスを扱えない
+        let mut d: u64 = 0
+        let mut k = bi().untyped_start
+        while k < bi().untyped_end && d < 16 {
+            let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
+            if desc.is_device != 0 {
+                if inv.move_cap(ROOT_CN, k, slot_base(i), server.S_DEVICE_UNTYPED + d) == kura_abi.OK { let _ = inv.revoke(ROOT_CN, k) }
+                d += 1
+            }
+            k += 1
+        }
+    }
     check(inv.revoke(ROOT_CN, slot_untyped(i)), "revoke server untyped")
     let _ = inv.revoke(ROOT_CN, slot_spawn(i))
     let mut s = slot_base(i)
@@ -523,7 +537,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             io.puts(")\n")
             if p.restart_always {
                 let t0 = sys.time_ns()
-                destroy(id)
+                destroy(id, p.devices)
                 spawn(&ps, n, id)
                 restarts[id as usize] += 1
                 io.puts("root: restarted ")
@@ -532,7 +546,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
                 io.dec((sys.time_ns() - t0) / 1000)
                 io.puts(" us\n")
             } else {
-                destroy(id)
+                destroy(id, p.devices)
             }
             r = sys.recv(SLOT_ROOT_EP, SLOT_ROOT_REPLY)
             continue

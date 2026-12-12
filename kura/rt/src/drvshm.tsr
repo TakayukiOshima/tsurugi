@@ -8,6 +8,7 @@
 //! | 0x10 | rx_head（デバイスサーバが置いた数）・rx_tail（利用者が取った数） |
 //! | 0x18 | tx_head（利用者が置いた数）・tx_tail（デバイスサーバが取った数） |
 //! | 0x20 | ディスクの大きさ（512 バイトのセクタの数。なければ 0）・FLUSH の有無 |
+//! | 0x30 | デバイスサーバが試験のために落ちた回数 |
 //! | 0x1000 | 受信リング（2048 バイト × 256：先頭 4 バイトが長さ、続けてイーサネットのフレーム） |
 //! | 0x81000 | 送信リング（同じ形） |
 //! | 0x101000 | ディスクの読み書きのデータ（1 回の要求で最大 BLK_MAX バイト） |
@@ -50,6 +51,9 @@ pub fn publish(sh: u64, mac: &[6]u8, sectors: u64, flush: bool) {
 }
 
 pub fn disk_sectors(sh: u64) -> u64 { r64(sh + 0x20) }
+/// デバイスサーバが落ちた回数（試験用。KURA_DEVD_CRASH_AFTER で落としたときに数える）
+pub fn crashes(sh: u64) -> u32 { r32(sh + 0x30) }
+pub fn count_crash(sh: u64) { w32(sh + 0x30, r32(sh + 0x30).wrapping_add(1u32)) }
 pub fn disk_flush(sh: u64) -> bool { r32(sh + 0x28) != 0u32 }
 
 fn push(sh: u64, ring: u64, head: u64, tail: u64, frame: &[]u8) -> bool {

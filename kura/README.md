@@ -159,7 +159,7 @@ initrd のファイルの上書きと削除・/tmp から移したもの）が�
 外部通信の権限を足す改修・付与と、Kura の上のアプリが宣言した名前を DNS で引き（試験用の DNS サーバ）、ホストの UDP サーバ・TCP サーバとやり取りする（50 KB 送って 100 KB 受け取る。宣言していない名前は引かず、宣言していない宛先は拒否）、
 TLS 1.3 のサーバ（試験用の CA から中間の CA を経た RSA の証明書）とやり取りする（信頼されない証明書は拒否）、
 HTTP と HTTPS で Web のページを取る（chunked、http から https への転送。宣言していない名前は拒否）、WebSocket（ws と wss）で 1 往復する、HTTP/2 のサーバ（ALPN で h2）から取る（転送を含む。HTTP/1.1 だけのサーバには HTTP/1.1。ホストに Python の h2 があるとき）、
-HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行 → 同じディスク（virtio-blk）で起動し直し、ノードの ID・入れたアプリ・アプリのデータが残っていることまでを確かめます。
+デバイスサーバが MSI-X を設定して割込みを受けること、試験用に一度わざと落とした（`devd.env` の `KURA_DEVD_CRASH_AFTER`）デバイスサーバを root が作り直し、その後の通信とディスクが続くこと、HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行 → 同じディスク（virtio-blk）で起動し直し、ノードの ID・入れたアプリ・アプリのデータが残っていることまでを確かめます。
 
 | 層 | 内容 |
 |---|---|
@@ -196,6 +196,7 @@ HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
 | policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（1 つまで）。root は起動時に共有の領域（2 MiB）・2 つの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）を作って持ち続け、両方の同じアドレス（`DRV_SHARED_VA`）に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者への合図・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2）・ディスクの要求の Endpoint を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`） |
+| デバイスを持つサーバの再起動 | 移して渡したデバイス Untyped を、消す前にサーバの CNode から root に戻して revoke する（切り出し位置が戻り、作り直したサーバがまたデバイスを写せる）。以前は再起動するとデバイスを失っていた |
 | `sys.wait_timeout` | タイムアウト付きの Notification の待ち（カーネルは SYS_RECV の R13 をそのまま使う） |
 
 ブートローダの ACPI 2.0 の GUID の誤り（末尾 2 バイト）も直しました。

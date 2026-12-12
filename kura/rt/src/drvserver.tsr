@@ -13,18 +13,39 @@ use kura_libos.{io, sys, server}
 use kura_abi
 use kura_rt.{netclient, blk, drvshm}
 
+/// 試験用：環境変数 KURA_DEVD_CRASH_AFTER（フレームの数）だけ受信を移したら、一度だけわざと落ちる（root が作り直す）
+static mut CRASH_AFTER: u64 = 0
+static mut FRAMES: u64 = 0
+
+fn maybe_crash(sh: u64) {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if CRASH_AFTER == 0 || FRAMES < CRASH_AFTER || drvshm.crashes(sh) != 0u32 { return }
+    }
+    drvshm.count_crash(sh)
+    io.puts("devd: crashing on purpose (KURA_DEVD_CRASH_AFTER)\n")
+    // SAFETY: 意図的に未マップのアドレスへ書き、ページフォールトを起こす
+    unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
+}
+
 /// 受信を移して利用者を起こし、送信を移す
 fn service(sh: u64) {
     let mut moved = false
     let mut returned = false
     while !drvshm.rx_full(sh) {
         match netclient.device_recv() {
-            Some(f) => { returned = true; if drvshm.push_rx(sh, f.as_slice()) { moved = true } }
+            Some(f) => {
+                returned = true
+                if drvshm.push_rx(sh, f.as_slice()) { moved = true }
+                // SAFETY: 単一スレッド
+                unsafe { FRAMES += 1 }
+            }
             None => break,
         }
     }
     if returned { netclient.device_rx_done() }
     if moved { let _ = sys.signal(server.S_DRV_PEER) }
+    maybe_crash(sh)
     while drvshm.tx_pending(sh) && netclient.device_tx_room() {
         match drvshm.pop_tx(sh) { Some(f) => { let _ = netclient.device_send(f.as_slice()) }, None => break }
     }
@@ -39,6 +60,16 @@ pub fn run() -> i32 {
         return 1
     }
     // DMA の領域（virtio-net と virtio-blk）は _start（start.tsr）が先に用意した
+    match std.env.var("KURA_DEVD_CRASH_AFTER") {
+        Some(v) => {
+            // SAFETY: 起動時
+            unsafe { CRASH_AFTER = v.as_str().parse[u64]().unwrap_or(0) }
+            io.puts("devd: test mode, will crash once after ")
+            io.puts(v.as_str())
+            io.puts(" frames\n")
+        }
+        None => {}
+    }
     let net = netclient.init_device(info.irq_vector)
     blk.init_device()
     let mac = if net { netclient.mac_raw() } else { [0u8; 6] }

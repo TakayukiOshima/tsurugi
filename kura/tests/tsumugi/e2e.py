@@ -490,6 +490,11 @@ def main():
     H2_PORT[0] = h2_server(os.path.dirname(envf))
     H3_PORT[0] = h3_server(os.path.dirname(envf))
     extra = [(n, p) for n, p in extra if n != "rootfs/etc/ssl/certs/ca-certificates.crt"] + [("rootfs/etc/ssl/certs/ca-certificates.crt", ca_pem)]
+    # デバイスサーバを一度わざと落とす（受信 10 フレームの後）。それより後の試験は作り直したデバイスサーバの上で動く
+    devd_env = os.path.join(os.path.dirname(envf), "devd.env")
+    with open(devd_env, "w") as f:
+        f.write("KURA_DEVD_CRASH_AFTER=10\n")
+    extra = extra + [("devd.env", devd_env)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
     if not os.path.exists(LINUX_EXE):
@@ -519,6 +524,9 @@ def main():
         vm.expect(r"\[conn\] %s 10\.0\.2\.2:\d+ tsumugi" % lin_id, 180)
         if not any("devd: first interrupt from virtio-net" in l for l in vm.lines):
             vm.expect(r"devd: first interrupt from virtio-net", 60)
+        if not any("root: restarted devd" in l for l in vm.lines):
+            vm.expect(r"root: restarted devd", 120)
+        print("ok   devd: the device server crashed on purpose and was restarted; the network and disk keep working", flush=True)
         print("ok   connect: Linux <-> Kura (Noise XX over virtio-net and UDP/IP; device server, interrupt-driven)", flush=True)
         # Kura のチャット（AI シェル）
         vm.send("こんにちは", slow=True)
