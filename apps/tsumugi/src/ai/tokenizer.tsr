@@ -12,6 +12,9 @@ use tsumugi.common.err.{Error, ai}
 use tsumugi.common.json.Json
 use tsumugi.common.unicode.{is_letter, is_number, is_space}
 
+/// 追加のトークン（特別なトークン）の数の上限
+pub const MAX_ADDED: usize = 65536
+
 pub struct Tokenizer {
     /// ID → バイト列（追加のトークンは中身の文字列）
     pub vocab: Vec[Vec[u8]]
@@ -193,12 +196,18 @@ impl Tokenizer {
 
     /// 語彙と結合の並び（順位の順）から作る。結合の両辺と結果は語彙にあること
     fn build(vocab: Vec[Vec[u8]], pairs: Vec[(Vec[u8], Vec[u8])], added: Vec[(String, u32, bool)]) -> Result[Tokenizer, Error] {
+        // 追加のトークンは空でない綴りで、数に上限がある（空だと encode が先へ進まない。他ノードから受け取るチャンクにもある）
+        if added.len() > MAX_ADDED { return Err(ai("too-many-added-tokens")) }
+        let mut added_ids = HashMap[u32, bool].new()
+        for a in added.iter() {
+            if a.0.is_empty() || a.0.len() > 1024 || a.1 as usize >= vocab.len() { return Err(ai("bad-added-token")) }
+            let _ = added_ids.insert(a.1, true)
+        }
         let mut ids = HashMap[Vec[u8], u32].new()
         let mut i = 0usize
         while i < vocab.len() {
             // 追加のトークンは綴りでは引かない（本文から先に切り出すため）
-            let mut is_added = false
-            for a in added.iter() { if a.1 as usize == i { is_added = true } }
+            let is_added = added_ids.contains_key(&(i as u32))
             if !is_added && !vocab[i].is_empty() && !ids.contains_key(&vocab[i]) { let _ = ids.insert(vocab[i].clone(), i as u32) }
             i += 1
         }

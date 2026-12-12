@@ -138,6 +138,8 @@ pub fn run[F: Fn(&[]u8)](name: &str, seeds: &Vec[Vec[u8]], max_len: usize, f: F)
     // SAFETY: name は run の間ずっと生きている
     unsafe { CUR_NAME_PTR = name.as_ptr() as usize; CUR_NAME_LEN = name.len() }
     let n = iterations()
+    // 止まらない（遅すぎる）入力を探すとき：P2P_FUZZ_TRACE に書いたファイルへ、試す前の入力を毎回書く
+    let trace = std.env.var("P2P_FUZZ_TRACE")
     let mut i = 0u64
     while i < n + (seeds.len() as u64) + 1 {
         let input = if i == 0 { Vec.new() } else if i <= seeds.len() as u64 { seeds[(i - 1) as usize].clone() } else {
@@ -147,6 +149,7 @@ pub fn run[F: Fn(&[]u8)](name: &str, seeds: &Vec[Vec[u8]], max_len: usize, f: F)
         }
         // SAFETY: input は f の呼出しのあいだ生きている
         unsafe { CUR_PTR = input.as_ptr() as usize; CUR_LEN = input.len(); CUR_ITER = i }
+        match &trace { Some(t) => { let _ = std.fs.write(t.as_str(), format("{} {} {}\n", name, i, p2p_core.crypto.hex(input.as_slice())).as_str()) }, None => {} }
         f(input.as_slice())
         i += 1
     }
