@@ -19,6 +19,8 @@ use tsumugi.core.perm
 use tsumugi.core.perm.Manifest
 use tsumugi.core.kura.ResourceLimits
 use tsumugi.core.rank
+use tsumugi.core.sched
+use tsumugi.core.sched.Sched
 use tsumugi.shell.apps.{Runtime, Installed}
 use tsumugi.shell.ai.{Shell, Backend, OpLog}
 use tsumugi.dev.pipeline
@@ -87,6 +89,10 @@ pub struct Node {
     delegated: Vec[(Hash, String, u64)]
     /// 手動の呼出し（/call）で動いているもの（呼出し番号, 表示）。結果はメインループが受け取って表示する
     pub calls: Vec[(u64, String)]
+    /// ノード評価の定期処理（計測・集計の合意）
+    pub sched: Sched
+    /// つながっていない相手に送るメッセージ（つながったら送る。期限を過ぎたら捨てる）
+    outbox: Vec[(NodeId, Vec[u8], u64)]
 }
 
 fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
@@ -118,16 +124,70 @@ impl Node {
         let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
-        let mut n = Node { calls: Vec.new(), home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
+        let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), consent: consent, dev_mode: false, local_only: false, card: None, install: None,
             stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
+        match std.fs.read(n.scores_file().as_str()) { Ok(b) => n.sched.load_scores(b.as_slice()), Err(_) => {} }
         Ok(n)
     }
 
     pub fn say(&mut self, s: String) { self.log.push(s) }
+
+    fn scores_file(&self) -> String { format("{}/core/scores.cbor", self.home) }
+
+    /// ノード評価に参加するか（ピア情報の保存に同意し、ローカル限定でない）
+    fn ranking(&self) -> bool { self.consent && !self.local_only }
+
+    /// スケジューラのメッセージを送る。つながっていなければ接続を頼み、つながってから送る
+    fn send_rank(&mut self, outs: Vec[sched.Out]) {
+        let now = std.time.unix_ms()
+        for o in outs.into_iter() {
+            if self.ep.is_connected(&o.to) { let _ = self.ep.send(&o.to, transport.CH_CONSENSUS, sched.RANK_STREAM, o.data.as_slice()) }
+            else if self.outbox.len() < 1024 { self.ep.connect_peer(&o.to); self.outbox.push((o.to, o.data, now + 30000)) }
+        }
+    }
+
+    /// 定期処理を進め、送れるようになったメッセージを送る
+    fn rank_tick(&mut self) {
+        let now = std.time.unix_ms()
+        let mut i = 0usize
+        while i < self.outbox.len() {
+            if self.ep.is_connected(&self.outbox[i].0) { let (to, d, _) = self.outbox.remove(i); let _ = self.ep.send(&to, transport.CH_CONSENSUS, sched.RANK_STREAM, d.as_slice()) }
+            else if now > self.outbox[i].2 { let _ = self.outbox.remove(i) }
+            else { i += 1 }
+        }
+        let conns = self.ep.connected_peers()
+        let outs = self.sched.step(now, &conns)
+        self.send_rank(outs)
+        self.rank_flush()
+    }
+
+    fn rank_flush(&mut self) {
+        for l in std.mem.replace(&mut self.sched.log, Vec.new()).into_iter() { self.say(l) }
+        if self.sched.dirty { self.sched.dirty = false; let _ = std.fs.write_bytes(self.scores_file().as_str(), self.sched.encode_scores().as_slice()) }
+    }
+
+    /// ノード評価の表示（/rank）
+    pub fn rank_report(&self) -> Vec[String] {
+        let mut v = Vec.new()
+        let e = self.sched.epoch(std.time.unix_ms())
+        match self.sched.latest(&self.id.node_id) {
+            Some(r) => {
+                let m = r.agg.metrics_f64()
+                v.push(format("[rank] 自分: スコア {:.3} 帯 {} 信頼係数 {:.2} 稼働 {:.2} 速度 {:.1} 通信 {:.1} 資源 {:.3} GiB（エポック {}、委員 {} 人の署名）",
+                    r.agg.score_f64(), rank.band_name(self.sched.band_of(&self.id.node_id)), (r.agg.trust as f64) / 1000000.0, m.uptime, m.speed, m.net, m.res, r.agg.epoch, r.sigs.len()))
+            }
+            None => v.push(format("[rank] 自分: まだスコアがありません（帯 D。今のエポック {}、候補 {} 台）", e, self.sched.known.len())),
+        }
+        for r in self.sched.latest_scores().iter() {
+            if r.agg.target == self.id.node_id { continue }
+            v.push(format("[rank] {} スコア {:.3} 帯 {} 信頼係数 {:.2}（エポック {}）", short(&r.agg.target), r.agg.score_f64(), rank.band_name(self.sched.band_of(&r.agg.target)), (r.agg.trust as f64) / 1000000.0, r.agg.epoch))
+        }
+        v
+    }
 
     pub fn give_consent(&mut self) {
         let _ = std.fs.write(format("{}/core/consent", self.home).as_str(), "yes")
@@ -611,6 +671,7 @@ impl Node {
                     }
                 }
                 self.say(format("[conn] {} {} {}", short(&peer), addr.to_string(), kind))
+                if kind.as_str() == "tsumugi" && self.ranking() { let outs = self.sched.on_connected(&peer, std.time.unix_ms()); self.send_rank(outs) }
             }
             Event.Disconnected { peer, reason } => self.say(format("[conn] {} 切断 ({})", short(&peer), reason)),
             Event.Message { peer, ch, stream, data } => self.on_message(&peer, ch, stream, data.as_slice()),
@@ -630,6 +691,14 @@ impl Node {
                 Ok(r) => if r.signer == *peer && self.peers.handle_delete_request(&r) { let _ = self.peers.save(); self.say(format("[peerinfo] {} の依頼でピア情報を削除しました", short(peer))) },
                 Err(_) => {}
             }
+            return
+        }
+        if ch == transport.CH_CONSENSUS && stream == sched.RANK_STREAM {
+            if !self.ranking() { return }
+            let conns = self.ep.connected_peers()
+            let outs = self.sched.on_message(peer, data, std.time.unix_ms(), &conns)
+            self.send_rank(outs)
+            self.rank_flush()
             return
         }
         if stream != RPC_STREAM { return }
@@ -659,6 +728,7 @@ impl Node {
         for e in self.ep.poll(wait_ms).into_iter() { self.handle(e) }
         let now = std.time.unix_ms()
         let _ = self.peers.purge_expired(now)
+        if self.ranking() { self.rank_tick() }
         for n in std.mem.replace(&mut self.rt.notices, Vec.new()).into_iter() { self.say(format("[notify] {}: {}", n.0, n.1)) }
     }
 
@@ -667,9 +737,9 @@ impl Node {
         let (conns, rt, recs) = self.ep.stats()
         let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
-        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} model={}",
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
-            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), self.backend.name())
+            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.backend.name())
     }
 }
 

@@ -1,0 +1,777 @@
+//! ノード評価の定期処理（M05 のスケジューラ。要件 RANK-01〜11、詳細設計書 9 章・4.2）。
+//!
+//! 通信路に依存しない状態機械で、時刻と受け取ったメッセージから、送るメッセージを返す（ノードは CH_CONSENSUS で送る）。
+//! エポック（既定 1 時間）ごとに次を回す：
+//! 1. 存在の告知：署名付きの記録（参加時刻・申告するメモリ量）を接続中のノードに送り、受け取ったものを中継する。これが候補の一覧になる
+//! 2. 計測：自分が観測者に選ばれた対象（SHA-256("observer" ‖ 対象 ‖ 日) に近い 5 台）に、エポックの前半のどこかで課題を出す。
+//!    応答（稼働）・往復時間（通信）・行列積（速度。Freivalds 法で確かめる）・メモリの課題（資源）。答えなければ不合格の記録になる
+//! 3. 収集：計測記録に署名し、その（対象, エポック）の集計委員（7 台）全員に送る
+//! 4. 突き合わせ・計算・署名：エポック終了の後、委員は記録を交換し、同じ集合から集計を計算して署名を交換する
+//! 5. 確定：同じ内容に 4 人以上の署名がそろったスコア記録を広め、各ノードは最新の記録を保持する（順位帯の判定に使う）
+//! 委員の計算は前のエポックまでに確定した記録だけを使い、時刻にはエポックの終わりを使う（委員どうしで同じ結果になる）。
+
+use p2p_core.crypto
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord, short}
+use tsumugi.common.err.{Hash, u64_be}
+use tsumugi.core.rank
+use tsumugi.core.rank.{Metrics, NetParams}
+use tsumugi.core.consensus
+use tsumugi.core.consensus.{Aggregate, History, Member, ScoreRecord}
+
+/// ノードがスケジューラのメッセージを送る通信路（CH_CONSENSUS の中のストリーム）
+pub const RANK_STREAM: u32 = 10
+pub const PRESENCE_TAG: &str = "tsumugi/presence/v1"
+
+const R_PRESENCE: u64 = 1
+const R_PING: u64 = 2
+const R_PONG: u64 = 3
+const R_SPEED: u64 = 4
+const R_SPEED_ANS: u64 = 5
+const R_MEM: u64 = 6
+const R_MEM_ANS: u64 = 7
+const R_MEASURE: u64 = 8
+const R_RECORDS: u64 = 9
+const R_VOTE: u64 = 10
+const R_SCORE: u64 = 11
+
+/// 1 つの相手から 1 エポックに受け付ける課題の数（計算を押し付けられないように）
+const MAX_CHALLENGES: u64 = 16
+/// 速度の課題の行列の大きさの上限
+const MAX_N: u64 = 128
+/// 対象ごとに保持するスコア記録の数
+const KEEP_SCORES: usize = 3
+
+/// 時間の設定（試験では短くする。環境変数 TSUMUGI_RANK_* で変えられる）
+@derive(Clone, Copy, Debug)
+pub struct Config {
+    pub epoch_ms: u64
+    /// 観測者・委員になれるまでの参加からの時間
+    pub min_age_ms: u64
+    /// エポック終了から突き合わせまで（計算はその倍）
+    pub exchange_ms: u64
+    /// エポック終了からあきらめるまで
+    pub give_up_ms: u64
+    /// 課題の応答を待つ時間
+    pub answer_ms: u64
+    pub speed_n: u64
+    /// 申告するメモリ量（資源の課題で確かめる）
+    pub mem_bytes: u64
+    pub mem_work: u32
+    /// 試験用：速度の課題をごまかす
+    pub cheat: bool
+}
+
+impl Config {
+    pub fn defaults() -> Config {
+        Config { epoch_ms: 3600000, min_age_ms: 7 * 86400000, exchange_ms: consensus.EXCHANGE_DELAY_MS, give_up_ms: consensus.GIVE_UP_MS, answer_ms: 10000,
+            speed_n: 64, mem_bytes: 16777216, mem_work: 16, cheat: false }
+    }
+    pub fn from_env() -> Config {
+        let mut c = Config.defaults()
+        let num = |k: &str| -> Option[u64] { match std.env.var(k) { Some(v) => v.parse[u64]().ok(), None => None } }
+        match num("TSUMUGI_RANK_EPOCH_MS") { Some(v) => if v >= 1000 { c.epoch_ms = v }, None => {} }
+        match num("TSUMUGI_RANK_MIN_AGE_MS") { Some(v) => c.min_age_ms = v, None => {} }
+        match num("TSUMUGI_RANK_EXCHANGE_MS") { Some(v) => c.exchange_ms = v, None => {} }
+        match num("TSUMUGI_RANK_GIVE_UP_MS") { Some(v) => c.give_up_ms = v, None => {} }
+        match num("TSUMUGI_RANK_ANSWER_MS") { Some(v) => c.answer_ms = v, None => {} }
+        match num("TSUMUGI_RANK_MEM_BYTES") { Some(v) => c.mem_bytes = v, None => {} }
+        c.cheat = std.env.var("TSUMUGI_RANK_CHEAT").is_some()
+        c
+    }
+}
+
+/// 送るメッセージ
+@derive(Clone, Debug)
+pub struct Out {
+    pub to: NodeId
+    pub data: Vec[u8]
+}
+
+/// 候補のノード（存在の告知から）
+@derive(Clone, Copy, Debug)
+pub struct Known {
+    pub id: NodeId
+    pub joined_ms: u64
+    pub mem_bytes: u64
+    pub epoch: u64
+}
+
+/// 出した課題
+struct Probe {
+    target: NodeId
+    epoch: u64
+    nonce: u64
+    kind: u64
+    sent: u64
+    rtt: u64
+    seed: Vec[u8]
+    index: u64
+}
+
+/// 集計委員としての仕事
+struct Job {
+    member: Member
+    end: u64
+    exchanged: bool
+    voted: bool
+    finalized: bool
+}
+
+pub struct Sched {
+    pub me: Identity
+    pub cfg: Config
+    pub params: NetParams
+    pub joined_ms: u64
+    pub known: Vec[Known]
+    presence_epoch: u64
+    probes: Vec[Probe]
+    next_nonce: u64
+    /// 計測を始めた（対象, エポック）
+    measured: Vec[(NodeId, u64)]
+    /// このエポックの計測の予定（対象, 時刻）
+    plan: Vec[(NodeId, u64)]
+    plan_epoch: u64
+    plan_dirty: bool
+    jobs: Vec[Job]
+    /// 確定したスコア記録（対象ごとに新しいものから KEEP_SCORES 件）
+    pub scores: Vec[ScoreRecord]
+    /// 相手ごとの、このエポックに受け付けた課題の数
+    load: Vec[(NodeId, u64, u64)]
+    mem: Option[(u64, rank.MemHolder)]
+    pub log: Vec[String]
+    /// 保存すべき変更があった
+    pub dirty: bool
+}
+
+fn msg(t: u64) -> MapB { let mut m = MapB.new(); m.u(0, t); m }
+
+fn f32s_to_bytes(v: &Vec[f32]) -> Vec[u8] {
+    let mut out = Vec.with_capacity(v.len() * 4)
+    for x in v.iter() { let b = x.to_bits(); out.push((b & 255) as u8); out.push(((b >> 8) & 255) as u8); out.push(((b >> 16) & 255) as u8); out.push((b >> 24) as u8) }
+    out
+}
+
+fn bytes_to_f32s(b: &[]u8) -> Vec[f32] {
+    let mut out = Vec.with_capacity(b.len() / 4)
+    let mut i = 0usize
+    while i + 4 <= b.len() {
+        let u = (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+        out.push(f32.from_bits(u))
+        i += 4
+    }
+    out
+}
+
+/// 対象がその日に保持するメモリの課題の種値（観測者も同じものを作れる）
+pub fn mem_seed(target: &NodeId, day: u64) -> Hash { crypto.sha256_parts(&[b"tsumugi/mem-seed", target.as_slice(), &u64_be(day)]) }
+
+/// 同じ（観測者, 対象, エポック）から決まる、エポックの前半の中の計測の時刻のずれ
+fn offset(me: &NodeId, target: &NodeId, epoch: u64, span: u64) -> u64 {
+    if span == 0 { return 0 }
+    let h = crypto.sha256_parts(&[b"tsumugi/measure-at", me.as_slice(), target.as_slice(), &u64_be(epoch)])
+    let mut x = 0u64
+    let mut i = 0usize
+    while i < 8 { x = (x << 8) | (h[i] as u64); i += 1 }
+    x % span
+}
+
+impl Sched {
+    pub fn new(me: Identity, joined_ms: u64, cfg: Config) -> Sched {
+        Sched { me: me, cfg: cfg, params: NetParams.defaults(), joined_ms: joined_ms, known: Vec.new(), presence_epoch: 0, probes: Vec.new(), next_nonce: 1,
+            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), dirty: false }
+    }
+
+    pub fn epoch(&self, now: u64) -> u64 { now / self.cfg.epoch_ms }
+    fn start_of(&self, epoch: u64) -> u64 { epoch * self.cfg.epoch_ms }
+
+    // ---------------- 候補と選出 ----------------
+
+    /// （ID, 参加時刻）の一覧。at の時点で参加から min_age 以上のものだけ
+    fn candidates(&self, at: u64) -> Vec[(NodeId, u64)] {
+        let mut v = Vec.new()
+        for k in self.known.iter() { if k.joined_ms + self.cfg.min_age_ms <= at { v.push((k.id, 0u64)) } }
+        v
+    }
+
+    /// 対象 T のエポック e の観測者（エポックの始まりの時点の候補から）
+    pub fn observers(&self, target: &NodeId, epoch: u64) -> Vec[NodeId] {
+        let at = self.start_of(epoch)
+        rank.select(&rank.observer_seed(target, at / 86400000), &self.candidates(at), target, at, self.params.observers, 0)
+    }
+
+    /// 対象 T のエポック e の集計委員
+    pub fn committee(&self, target: &NodeId, epoch: u64) -> Vec[NodeId] {
+        let at = self.start_of(epoch)
+        rank.select(&rank.committee_seed(target, epoch), &self.candidates(at), target, at, self.params.committee, 0)
+    }
+
+    fn known_of(&self, id: &NodeId) -> Option[Known] {
+        for k in self.known.iter() { if k.id == *id { return Some(*k) } }
+        None
+    }
+
+    fn learn(&mut self, k: Known) -> bool {
+        let mut i = 0usize
+        while i < self.known.len() {
+            if self.known[i].id == k.id {
+                if k.epoch <= self.known[i].epoch { return false }
+                self.known[i] = k
+                return true
+            }
+            i += 1
+        }
+        self.known.push(k)
+        self.plan_dirty = true
+        true
+    }
+
+    fn presence(&self, epoch: u64) -> SignedRecord {
+        let mut m = MapB.new()
+        m.u(0, self.joined_ms)
+        m.u(1, epoch)
+        m.u(2, self.cfg.mem_bytes)
+        self.me.sign_record(PRESENCE_TAG, m.build())
+    }
+
+    fn presence_msg(&self, epoch: u64) -> Vec[u8] {
+        let mut m = msg(R_PRESENCE)
+        m.b(1, self.presence(epoch).encode().as_slice())
+        m.encode()
+    }
+
+    /// 新しくつながったノードに、自分の存在と知っているスコア記録を送る
+    pub fn on_connected(&mut self, peer: &NodeId, now: u64) -> Vec[Out] {
+        let mut out = Vec.new()
+        out.push(Out { to: *peer, data: self.presence_msg(self.epoch(now)) })
+        for r in self.latest_scores().iter() { let mut m = msg(R_SCORE); m.put(1, r.encode()); out.push(Out { to: *peer, data: m.encode() }) }
+        out
+    }
+
+    // ---------------- 定期処理 ----------------
+
+    /// 時刻の経過による処理。connected は今つながっているノード
+    pub fn step(&mut self, now: u64, connected: &Vec[NodeId]) -> Vec[Out] {
+        let mut out = Vec.new()
+        let e = self.epoch(now)
+        // 1. 存在の告知（エポックごと）
+        if self.presence_epoch != e {
+            self.presence_epoch = e
+            let me = Known { id: self.me.node_id, joined_ms: self.joined_ms, mem_bytes: self.cfg.mem_bytes, epoch: e }
+            let _ = self.learn(me)
+            let d = self.presence_msg(e)
+            for p in connected.iter() { out.push(Out { to: *p, data: d.clone() }) }
+            // 古い記録を片付ける（2 エポックより前に告知のないノードは候補から外す）
+            self.known.retain(|k| k.epoch + 2 >= e)
+            self.measured.retain(|m| m.1 + 2 >= e)
+            self.load.retain(|l| l.1 + 1 >= e)
+        }
+        // 2. 計測：自分が観測者に選ばれた対象に、エポックの前半のどこかで課題を出す（予定はエポックごと・候補が増えたときに作る）
+        if self.plan_epoch != e || self.plan_dirty {
+            self.plan_epoch = e
+            self.plan_dirty = false
+            let start = self.start_of(e)
+            let mut plan = Vec.new()
+            for k in self.known.iter() {
+                if k.id == self.me.node_id || self.measured.contains(&(k.id, e)) { continue }
+                if self.observers(&k.id, e).contains(&self.me.node_id) { plan.push((k.id, start + offset(&self.me.node_id, &k.id, e, self.cfg.epoch_ms / 2))) }
+            }
+            self.plan = plan
+        }
+        let mut i = 0usize
+        while i < self.plan.len() {
+            if now < self.plan[i].1 { i += 1; continue }
+            let (t, _) = self.plan.remove(i)
+            if self.measured.contains(&(t, e)) { continue }
+            self.measured.push((t, e))
+            let nonce = self.nonce()
+            self.probes.push(Probe { target: t, epoch: e, nonce: nonce, kind: R_PING, sent: now, rtt: 0, seed: Vec.new(), index: 0 })
+            let mut m = msg(R_PING)
+            m.u(1, nonce)
+            out.push(Out { to: t, data: m.encode() })
+        }
+        // 3. 応答のない課題は不合格として記録する
+        i = 0
+        while i < self.probes.len() {
+            if now >= self.probes[i].sent + self.cfg.answer_ms {
+                let p = self.probes.remove(i)
+                let metric = if p.kind == R_PING { rank.M_UPTIME } else if p.kind == R_SPEED { rank.M_SPEED } else { rank.M_RES }
+                self.log.push(format("[rank] {} が課題に答えませんでした", short(&p.target)))
+                self.emit(&p.target, p.epoch, metric, 0.0, false, now, &mut out)
+            } else { i += 1 }
+        }
+        // 4. 委員の仕事：突き合わせ → 計算と署名 → 確定 / あきらめる
+        let mut j = 0usize
+        while j < self.jobs.len() {
+            let end = self.jobs[j].end
+            if now >= end + self.cfg.give_up_ms {
+                let job = self.jobs.remove(j)
+                if !job.finalized { self.log.push(format("[rank] {} のエポック {} の集計はそろいませんでした（前の値を使い続けます）", short(&job.member.target), job.member.epoch)) }
+                continue
+            }
+            if now >= end + self.cfg.exchange_ms && !self.jobs[j].exchanged {
+                self.jobs[j].exchanged = true
+                let mut m = msg(R_RECORDS)
+                let mut a = Vec.new()
+                for id in self.jobs[j].member.record_ids().iter() { match self.jobs[j].member.get_record(id) { Some(r) => a.push(r.to_cbor()), None => {} } }
+                m.put(1, Cbor.Array(a))
+                let d = m.encode()
+                for c in self.jobs[j].member.committee.iter() { if *c != self.me.node_id { out.push(Out { to: *c, data: d.clone() }) } }
+            }
+            if now >= end + 2 * self.cfg.exchange_ms && !self.jobs[j].voted {
+                self.jobs[j].voted = true
+                let target = self.jobs[j].member.target
+                let epoch = self.jobs[j].member.epoch
+                let (hist, sample) = self.history(&target, epoch)
+                let agg = self.jobs[j].member.compute(&hist, &sample, 0, 0, end, &self.params)
+                let (pk, sig) = self.jobs[j].member.sign(&agg)
+                let mut m = msg(R_VOTE)
+                m.put(1, agg.body())
+                m.b(2, &pk)
+                m.b(3, &sig)
+                let d = m.encode()
+                for c in self.jobs[j].member.committee.iter() { if *c != self.me.node_id { out.push(Out { to: *c, data: d.clone() }) } }
+            }
+            self.check_done(j, connected, &mut out)
+            j += 1
+        }
+        out
+    }
+
+    fn nonce(&mut self) -> u64 { self.next_nonce += 1; self.next_nonce ^ (crypto.random_u64() << 20) }
+
+    /// 計測記録に署名し、その（対象, エポック）の委員全員に送る
+    fn emit(&mut self, target: &NodeId, epoch: u64, metric: u64, value: f64, ok: bool, now: u64, out: &mut Vec[Out]) {
+        let r = rank.measure_record(&self.me, target, epoch, metric, value, ok, &[0u8; 32])
+        let mut m = msg(R_MEASURE)
+        m.put(1, r.to_cbor())
+        let d = m.encode()
+        for c in self.committee(target, epoch).iter() {
+            if *c == self.me.node_id { let _ = self.accept_measure(&r, now) } else { out.push(Out { to: *c, data: d.clone() }) }
+        }
+    }
+
+    /// 委員として計測記録を受け取る（自分が委員の（対象, エポック）だけ）
+    fn accept_measure(&mut self, r: &SignedRecord, now: u64) -> bool {
+        let target = match r.body.key32(0) { Some(t) => t, None => return false }
+        let epoch = match r.body.uint(1) { Some(e) => e, None => return false }
+        // 今のエポックか 1 つ前のものだけ
+        let cur = self.epoch(now)
+        if epoch > cur || epoch + 1 < cur { return false }
+        let j = match self.job_index(&target, epoch) { Some(j) => j, None => return false }
+        self.jobs[j].member.add_measure(r)
+    }
+
+    /// （対象, エポック）の委員の仕事。自分が委員でなければ None
+    fn job_index(&mut self, target: &NodeId, epoch: u64) -> Option[usize] {
+        let mut i = 0usize
+        while i < self.jobs.len() { if self.jobs[i].member.target == *target && self.jobs[i].member.epoch == epoch { return Some(i) }; i += 1 }
+        let committee = self.committee(target, epoch)
+        if !committee.contains(&self.me.node_id) { return None }
+        let observers = self.observers(target, epoch)
+        let end = self.start_of(epoch + 1)
+        self.jobs.push(Job { member: Member.new(self.me.clone(), *target, epoch, observers, committee), end: end, exchanged: false, voted: false, finalized: false })
+        Some(self.jobs.len() - 1)
+    }
+
+    /// 対象の過去の状態（エポック e より前に確定した最新の記録）と、パーセンタイルの標本（各ノードの e より前の最新の記録）
+    fn history(&self, target: &NodeId, epoch: u64) -> (History, Vec[Metrics]) {
+        let joined = match self.known_of(target) { Some(k) => k.joined_ms, None => 0 }
+        let mut hist = History { metrics: Metrics.zero(), passed: 0, total: 0, last_fraud: None, joined_ms: joined }
+        let mut sample = Vec.new()
+        let mut seen: Vec[NodeId] = Vec.new()
+        // scores は対象ごとに新しい順に並ぶ
+        for r in self.scores.iter() {
+            if r.agg.epoch >= epoch || seen.contains(&r.agg.target) { continue }
+            seen.push(r.agg.target)
+            sample.push(r.agg.metrics_f64())
+            if r.agg.target == *target { hist.metrics = r.agg.metrics_f64(); hist.passed = r.agg.passed; hist.total = r.agg.total }
+            if sample.len() >= self.params.sample_size { break }
+        }
+        (hist, sample)
+    }
+
+    fn check_done(&mut self, j: usize, connected: &Vec[NodeId], out: &mut Vec[Out]) {
+        if self.jobs[j].finalized { return }
+        let rec = match &self.jobs[j].member.done { Some(r) => r.clone(), None => return }
+        self.jobs[j].finalized = true
+        if self.store(&rec) {
+            self.log.push(format("[rank] {} のエポック {} のスコアが確定しました: {:.3}（委員 {} 人の署名）", short(&rec.agg.target), rec.agg.epoch, rec.agg.score_f64(), rec.sigs.len()))
+            let mut m = msg(R_SCORE)
+            m.put(1, rec.encode())
+            let d = m.encode()
+            for p in connected.iter() { out.push(Out { to: *p, data: d.clone() }) }
+        }
+    }
+
+    /// スコア記録を保持する（新しいものなら true）
+    fn store(&mut self, r: &ScoreRecord) -> bool {
+        for x in self.scores.iter() { if x.agg.target == r.agg.target && x.agg.epoch >= r.agg.epoch { if x.agg.epoch == r.agg.epoch { return false } } }
+        // 新しい順に並べる
+        let mut i = 0usize
+        while i < self.scores.len() && !(self.scores[i].agg.target == r.agg.target && self.scores[i].agg.epoch < r.agg.epoch) { i += 1 }
+        self.scores.insert(i, r.clone())
+        let mut n = 0usize
+        let target = r.agg.target
+        self.scores.retain(|x| if x.agg.target == target { n += 1; n <= KEEP_SCORES } else { true })
+        self.dirty = true
+        true
+    }
+
+    // ---------------- 受け取ったメッセージ ----------------
+
+    pub fn on_message(&mut self, from: &NodeId, data: &[]u8, now: u64, connected: &Vec[NodeId]) -> Vec[Out] {
+        let mut out = Vec.new()
+        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return out }
+        let t = c.uint(0).unwrap_or(0)
+        let e = self.epoch(now)
+        if t == R_PRESENCE {
+            let r = match c.bytes(1) { Some(b) => match SignedRecord.decode(b.as_slice()) { Ok(r) => r, Err(_) => return out }, None => return out }
+            if r.verify(PRESENCE_TAG).is_err() { return out }
+            let pe = r.body.uint(1).unwrap_or(0)
+            let joined = r.body.uint(0).unwrap_or(u64.MAX)
+            // 古すぎる・未来の告知、未来の参加時刻は受け付けない
+            if pe + 2 < e || pe > e + 1 || joined > now + 60000 { return out }
+            if self.learn(Known { id: r.signer, joined_ms: joined, mem_bytes: r.body.uint(2).unwrap_or(0), epoch: pe }) {
+                // 新しい告知は、送ってきたノード以外に中継する
+                for p in connected.iter() { if *p != *from && *p != r.signer { out.push(Out { to: *p, data: Vec.from_slice(data) }) } }
+            }
+        } else if t == R_PING || t == R_SPEED || t == R_MEM {
+            // 対象として課題に答える
+            if !self.allow_challenge(from, e) { return out }
+            let nonce = c.uint(1).unwrap_or(0)
+            if t == R_PING { let mut m = msg(R_PONG); m.u(1, nonce); out.push(Out { to: *from, data: m.encode() }) }
+            else if t == R_SPEED {
+                let n = c.uint(3).unwrap_or(0)
+                if n == 0 || n > MAX_N { return out }
+                let seed = c.bytes(2).unwrap_or(Vec.new())
+                let (a, b) = rank.bench_inputs(seed.as_slice(), n as usize)
+                let prod = if self.cfg.cheat { let mut r = rank.Prng.new(b"cheat"); rank.gen_matrix(&mut r, n as usize) } else { rank.matmul(&a, &b, n as usize) }
+                let mut m = msg(R_SPEED_ANS)
+                m.u(1, nonce)
+                m.b(2, f32s_to_bytes(&prod).as_slice())
+                out.push(Out { to: *from, data: m.encode() })
+            } else {
+                let day = now / 86400000
+                let rebuild = match &self.mem { Some(h) => h.0 != day, None => true }
+                if rebuild { self.mem = Some((day, rank.MemHolder.build(&mem_seed(&self.me.node_id, day), self.cfg.mem_bytes, self.cfg.mem_work))) }
+                let salt = c.bytes(3).unwrap_or(Vec.new())
+                let ans = match &self.mem { Some(h) => h.1.answer(c.uint(2).unwrap_or(0), salt.as_slice()), None => None }
+                match ans { Some(a) => { let mut m = msg(R_MEM_ANS); m.u(1, nonce); m.b(2, &a); out.push(Out { to: *from, data: m.encode() }) }, None => {} }
+            }
+        } else if t == R_PONG || t == R_SPEED_ANS || t == R_MEM_ANS {
+            self.on_answer(from, t, &c, now, &mut out)
+        } else if t == R_MEASURE {
+            match c.get(1) { Some(rc) => match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_measure(&r, now) }, Err(_) => {} }, None => {} }
+        } else if t == R_RECORDS {
+            match c.array(1) { Some(a) => for rc in a.iter() { match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_measure(&r, now) }, Err(_) => {} } }, None => {} }
+        } else if t == R_VOTE {
+            let agg = match c.get(1) { Some(b) => match Aggregate.from_body(b) { Some(a) => a, None => return out }, None => return out }
+            let pk = match c.key32(2) { Some(k) => k, None => return out }
+            let sig = match c.bytes(3) { Some(s) => match crypto.sig_from(s.as_slice()) { Some(s) => s, None => return out }, None => return out }
+            let cur = self.epoch(now)
+            if agg.epoch >= cur || agg.epoch + 2 < cur { return out }
+            match self.job_index(&agg.target, agg.epoch) {
+                Some(j) => { let _ = self.jobs[j].member.add_vote(&agg, &pk, &sig); self.check_done(j, connected, &mut out) }
+                None => {}
+            }
+        } else if t == R_SCORE {
+            let r = match c.get(1) { Some(b) => match ScoreRecord.decode(b) { Some(r) => r, None => return out }, None => return out }
+            if r.agg.epoch >= e { return out }
+            // 自分から見た委員の署名が 4 人以上あるか
+            if !r.verify(&self.committee(&r.agg.target, r.agg.epoch)) { return out }
+            if self.store(&r) {
+                for p in connected.iter() { if *p != *from { out.push(Out { to: *p, data: Vec.from_slice(data) }) } }
+            }
+        }
+        out
+    }
+
+    fn allow_challenge(&mut self, from: &NodeId, e: u64) -> bool {
+        let mut i = 0usize
+        while i < self.load.len() {
+            if self.load[i].0 == *from && self.load[i].1 == e { if self.load[i].2 >= MAX_CHALLENGES { return false }; self.load[i].2 += 1; return true }
+            i += 1
+        }
+        self.load.push((*from, e, 1))
+        true
+    }
+
+    /// 観測者として課題の答えを受け取り、記録して次の課題に進む（稼働・通信 → 速度 → 資源）
+    fn on_answer(&mut self, from: &NodeId, t: u64, c: &Cbor, now: u64, out: &mut Vec[Out]) {
+        let nonce = c.uint(1).unwrap_or(0)
+        let want = if t == R_PONG { R_PING } else if t == R_SPEED_ANS { R_SPEED } else { R_MEM }
+        let mut k = 0usize
+        while k < self.probes.len() && !(self.probes[k].nonce == nonce && self.probes[k].kind == want && self.probes[k].target == *from) { k += 1 }
+        if k >= self.probes.len() { return }
+        let p = self.probes.remove(k)
+        let elapsed = if now > p.sent { now - p.sent } else { 0 }
+        if t == R_PONG {
+            let rtt = if elapsed == 0 { 1 } else { elapsed }
+            self.emit(from, p.epoch, rank.M_UPTIME, 1.0, true, now, out)
+            // 通信：往復時間の逆数（1 秒 ÷ 往復時間）
+            self.emit(from, p.epoch, rank.M_NET, 1000.0 / (rtt as f64), true, now, out)
+            let nonce2 = self.nonce()
+            let seed = crypto.random_bytes(32)
+            let mut m = msg(R_SPEED)
+            m.u(1, nonce2)
+            m.b(2, seed.as_slice())
+            m.u(3, self.cfg.speed_n)
+            out.push(Out { to: *from, data: m.encode() })
+            self.probes.push(Probe { target: *from, epoch: p.epoch, nonce: nonce2, kind: R_SPEED, sent: now, rtt: rtt, seed: seed, index: 0 })
+        } else if t == R_SPEED_ANS {
+            let n = self.cfg.speed_n as usize
+            let (a, b) = rank.bench_inputs(p.seed.as_slice(), n)
+            let prod = bytes_to_f32s(c.bytes(2).unwrap_or(Vec.new()).as_slice())
+            let ok = rank.freivalds(&a, &b, &prod, n, 3)
+            // 速度：1 ミリ秒あたりの百万回の演算（往復時間を除く）
+            let ms = if elapsed > p.rtt { elapsed - p.rtt } else { 1 }
+            let value = if ok { 2.0 * (n as f64) * (n as f64) * (n as f64) / ((if ms == 0 { 1 } else { ms }) as f64) / 1000000.0 } else { 0.0 }
+            if !ok { self.log.push(format("[rank] {} の行列積の答えが合いませんでした", short(from))) }
+            self.emit(from, p.epoch, rank.M_SPEED, value, ok, now, out)
+            // 資源：申告したメモリ量の中の 1 ブロックを問う
+            let declared = match self.known_of(from) { Some(k) => k.mem_bytes, None => 0 }
+            let blocks = declared / (rank.MEM_BLOCK as u64)
+            if blocks == 0 { self.emit(from, p.epoch, rank.M_RES, 0.0, true, now, out); return }
+            let nonce2 = self.nonce()
+            let salt = crypto.random_bytes(16)
+            let index = crypto.random_below(blocks)
+            let mut m = msg(R_MEM)
+            m.u(1, nonce2)
+            m.u(2, index)
+            m.b(3, salt.as_slice())
+            out.push(Out { to: *from, data: m.encode() })
+            self.probes.push(Probe { target: *from, epoch: p.epoch, nonce: nonce2, kind: R_MEM, sent: now, rtt: p.rtt, seed: salt, index: index })
+        } else {
+            let day = now / 86400000
+            let expect = rank.mem_answer(&rank.mem_block_digest(&mem_seed(from, day), p.index, self.cfg.mem_work), p.seed.as_slice())
+            let ok = c.key32(2) == Some(expect)
+            let declared = match self.known_of(from) { Some(k) => k.mem_bytes, None => 0 }
+            // 資源：申告して確かめられたメモリ量（GiB）
+            self.emit(from, p.epoch, rank.M_RES, if ok { (declared as f64) / 1073741824.0 } else { 0.0 }, ok, now, out)
+        }
+    }
+
+    // ---------------- 結果 ----------------
+
+    /// 対象ごとの最新のスコア記録
+    pub fn latest_scores(&self) -> Vec[ScoreRecord] {
+        let mut v = Vec.new()
+        let mut seen: Vec[NodeId] = Vec.new()
+        for r in self.scores.iter() { if !seen.contains(&r.agg.target) { seen.push(r.agg.target); v.push(r.clone()) } }
+        v
+    }
+
+    pub fn latest(&self, id: &NodeId) -> Option[ScoreRecord] {
+        for r in self.scores.iter() { if r.agg.target == *id { return Some(r.clone()) } }
+        None
+    }
+
+    /// ノードの順位帯（0=A … 3=D）：知っている最新のスコアの中でのパーセンタイルから。記録がなければ D
+    pub fn band_of(&self, id: &NodeId) -> u8 {
+        let mine = match self.latest(id) { Some(r) => r.agg.score_f64(), None => return 3u8 }
+        let mut all = Vec.new()
+        for r in self.latest_scores().iter() { all.push(r.agg.score_f64()) }
+        rank.band(Some(rank.percentile(mine, &all)))
+    }
+
+    /// 各種のメッセージの例（変異による試験の種）
+    pub fn example_messages(&self, now: u64) -> Vec[Vec[u8]] {
+        let e = self.epoch(now)
+        let target = [7u8; 32]
+        let mut v = Vec.new()
+        v.push(self.presence_msg(e))
+        let mut p = msg(R_PING); p.u(1, 5); v.push(p.encode())
+        let mut sp = msg(R_SPEED); sp.u(1, 6); sp.b(2, &[1u8; 32]); sp.u(3, 8); v.push(sp.encode())
+        let mut sa = msg(R_SPEED_ANS); sa.u(1, 6); sa.b(2, f32s_to_bytes(&Vec.from_slice(&[1.0f32, 2.0f32])).as_slice()); v.push(sa.encode())
+        let mut mm = msg(R_MEM); mm.u(1, 7); mm.u(2, 3); mm.b(3, &[2u8; 16]); v.push(mm.encode())
+        let mut ma = msg(R_MEM_ANS); ma.u(1, 7); ma.b(2, &[3u8; 32]); v.push(ma.encode())
+        let r = rank.measure_record(&self.me, &target, e, rank.M_SPEED, 1.5, true, &[0u8; 32])
+        let mut me = msg(R_MEASURE); me.put(1, r.to_cbor()); v.push(me.encode())
+        let mut rs = msg(R_RECORDS); rs.put(1, Cbor.Array(Vec.from_slice(&[r.to_cbor()]))); v.push(rs.encode())
+        let agg = Aggregate { target: target, epoch: e - 1, metrics: [1, 2, 3, 4], trust: 5, score: 6, provided_cu: 0, used_cu: 0, passed: 1, total: 2 }
+        let sig = self.me.sign_tagged(consensus.SCORE_TAG, agg.body().encode().as_slice())
+        let mut vo = msg(R_VOTE); vo.put(1, agg.body()); vo.b(2, &self.me.public()); vo.b(3, &sig); v.push(vo.encode())
+        let mut sc = msg(R_SCORE); sc.put(1, ScoreRecord { agg: agg, sigs: Vec.from_slice(&[(self.me.public(), sig)]) }.encode()); v.push(sc.encode())
+        v
+    }
+
+    // ---------------- 保存 ----------------
+
+    pub fn encode_scores(&self) -> Vec[u8] {
+        let mut a = Vec.new()
+        for r in self.scores.iter() { a.push(r.encode()) }
+        Cbor.Array(a).encode()
+    }
+
+    pub fn load_scores(&mut self, b: &[]u8) {
+        match Cbor.decode(b) {
+            Ok(c) => match c.as_array() { Some(a) => for x in a.iter() { match ScoreRecord.decode(x) { Some(r) => { let _ = self.store(&r) }, None => {} } }, None => {} },
+            Err(_) => {}
+        }
+        self.dirty = false
+    }
+}
+
+// ---------------- 試験：メモリの中の仮想ネットワーク ----------------
+
+struct Sim {
+    nodes: Vec[Sched]
+    /// 届く時刻とメッセージ（送信元, 宛先, データ）
+    queue: Vec[(u64, NodeId, NodeId, Vec[u8])]
+    /// 応答しないノード
+    down: Vec[NodeId]
+}
+
+impl Sim {
+    fn new(n: usize, cfg: Config, cheaters: usize) -> Sim {
+        let mut nodes = Vec.new()
+        let mut i = 0usize
+        while i < n {
+            let mut c = cfg
+            c.cheat = i < cheaters
+            nodes.push(Sched.new(Identity.generate(), 0, c))
+            i += 1
+        }
+        Sim { nodes: nodes, queue: Vec.new(), down: Vec.new() }
+    }
+    fn ids(&self) -> Vec[NodeId] { let mut v = Vec.new(); for n in self.nodes.iter() { v.push(n.me.node_id) }; v }
+    fn index(&self, id: &NodeId) -> usize { let mut i = 0usize; while i < self.nodes.len() { if self.nodes[i].me.node_id == *id { return i }; i += 1 }; 0 }
+    fn send(&mut self, from: &NodeId, outs: Vec[Out], now: u64) {
+        // 遅延 20 ms で届く（全員がつながっている）
+        for o in outs.into_iter() { self.queue.push((now + 20, *from, o.to, o.data)) }
+    }
+    fn run(&mut self, from_ms: u64, to_ms: u64, step_ms: u64) {
+        let ids = self.ids()
+        let mut now = from_ms
+        while now < to_ms {
+            let mut i = 0usize
+            while i < self.nodes.len() {
+                let id = self.nodes[i].me.node_id
+                if !self.down.contains(&id) { let others = { let mut v = Vec.new(); for x in ids.iter() { if *x != id { v.push(*x) } }; v }; let o = self.nodes[i].step(now, &others); self.send(&id, o, now) }
+                i += 1
+            }
+            let mut k = 0usize
+            while k < self.queue.len() {
+                if self.queue[k].0 <= now {
+                    let (_, from, to, data) = self.queue.remove(k)
+                    if self.down.contains(&to) { continue }
+                    let j = self.index(&to)
+                    let others = { let mut v = Vec.new(); for x in ids.iter() { if *x != to { v.push(*x) } }; v }
+                    let o = self.nodes[j].on_message(&from, data.as_slice(), now, &others)
+                    self.send(&to, o, now)
+                } else { k += 1 }
+            }
+            now += step_ms
+        }
+    }
+}
+
+fn fast() -> Config {
+    let mut c = Config.defaults()
+    c.epoch_ms = 10000
+    c.min_age_ms = 0
+    c.exchange_ms = 500
+    c.give_up_ms = 8000
+    c.answer_ms = 1000
+    c.speed_n = 16
+    c.mem_bytes = 1048576
+    c.mem_work = 4
+    c
+}
+
+@test
+fn every_node_gets_a_committee_signed_score_each_epoch() {
+    assert(crypto.init())
+    let mut sim = Sim.new(10, fast(), 0)
+    let base = 1000 * 10000u64
+    // エポック 1000 で告知と計測、1001 の初めに委員が集計して確定する
+    sim.run(base, base + 14000, 50)
+    let ids = sim.ids()
+    for n in sim.nodes.iter() {
+        assert(n.known.len() == 10)
+        for id in ids.iter() {
+            let r = n.latest(id).unwrap()
+            assert(r.agg.epoch == 1000)
+            assert(r.verify(&n.committee(id, 1000)))
+            // 全員が応答したので稼働は 1、記録はすべて合格
+            assert(r.agg.metrics[0] == 1000000 && r.agg.passed == r.agg.total && r.agg.total >= 4 * 4)
+        }
+    }
+    // 次のエポックは前の記録を引き継ぐ（合格数が増える）
+    sim.run(base + 14000, base + 24000, 50)
+    let first = sim.nodes[0].latest(&ids[3]).unwrap()
+    assert(first.agg.epoch == 1001)
+    let prev = sim.nodes[0].scores.iter().filter(|r| r.agg.target == ids[3] && r.agg.epoch == 1000).count()
+    assert(prev == 1)
+    assert(first.agg.total > 16)
+    // 保存して読み直せる
+    let b = sim.nodes[0].encode_scores()
+    let mut fresh = Sched.new(Identity.generate(), 0, fast())
+    fresh.load_scores(b.as_slice())
+    assert(fresh.latest_scores().len() == 10)
+}
+
+@test
+fn cheating_and_unresponsive_nodes_lose_trust_and_rank() {
+    assert(crypto.init())
+    // 2 台が行列積をごまかし、1 台が応答しない
+    let mut sim = Sim.new(12, fast(), 2)
+    let ids = sim.ids()
+    let base = 2000 * 10000u64
+    // 告知を交わした直後に 1 台が止まる
+    sim.run(base, base + 200, 50)
+    sim.down.push(ids[11])
+    sim.run(base + 200, base + 14000, 50)
+    let n = &sim.nodes[5]
+    let honest = n.latest(&ids[5]).unwrap()
+    let cheat = n.latest(&ids[0]).unwrap()
+    assert(honest.agg.trust == 1000000)
+    // 速度の記録が不合格になり、信頼係数と速度が下がる
+    assert(cheat.agg.trust < 900000 && cheat.agg.metrics[1] == 0 && cheat.agg.score < honest.agg.score)
+    // 応答しないノードの記録も（残りの委員で）確定し、稼働（観測者の中央値）は 0、信頼係数は下がる
+    let gone = n.latest(&ids[11]).unwrap()
+    assert(gone.agg.metrics[0] == 0 && gone.agg.trust <= 500000 && gone.agg.score < honest.agg.score)
+    // 順位帯：ごまかしたノードは最下位の帯
+    assert(n.band_of(&ids[0]) == 3u8)
+    assert(n.band_of(&Identity.generate().node_id) == 3u8)
+}
+
+@test
+fn forged_and_out_of_place_messages_are_ignored() {
+    assert(crypto.init())
+    let mut sim = Sim.new(8, fast(), 0)
+    let ids = sim.ids()
+    let base = 3000 * 10000u64
+    sim.run(base, base + 14000, 50)
+    let good = sim.nodes[1].latest(&ids[2]).unwrap()
+    // 署名が 4 人に足りないスコア記録、委員でない者の署名の記録は受け付けない
+    let mut weak = good.clone()
+    weak.agg.epoch = 3001
+    let mut m = msg(R_SCORE)
+    m.put(1, weak.encode())
+    let mut x = Sched.new(Identity.generate(), 0, fast())
+    for k in sim.nodes[1].known.iter() { let _ = x.learn(*k) }
+    let _ = x.on_message(&ids[0], m.encode().as_slice(), base + 25000, &Vec.new())
+    assert(x.latest(&ids[2]).is_none())
+    let mut ok = msg(R_SCORE)
+    ok.put(1, good.encode())
+    let _ = x.on_message(&ids[0], ok.encode().as_slice(), base + 25000, &Vec.new())
+    assert(x.latest(&ids[2]).unwrap().agg.epoch == 3000)
+    // 未来の参加時刻の告知、壊れたメッセージは無視する
+    let liar = Identity.generate()
+    let mut pm = MapB.new()
+    pm.u(0, base + 999999999)
+    pm.u(1, 3002)
+    pm.u(2, 0)
+    let mut pr = msg(R_PRESENCE)
+    pr.b(1, liar.sign_record(PRESENCE_TAG, pm.build()).encode().as_slice())
+    let _ = x.on_message(&liar.node_id, pr.encode().as_slice(), base + 25000, &Vec.new())
+    assert(x.known_of(&liar.node_id).is_none())
+    assert(x.on_message(&liar.node_id, &[0xffu8, 1u8, 2u8], base + 25000, &Vec.new()).is_empty())
+    // 課題は 1 エポックに 16 個まで
+    let mut answered = 0usize
+    let mut i = 0
+    while i < 40 { let mut p = msg(R_PING); p.u(1, i as u64); answered += x.on_message(&liar.node_id, p.encode().as_slice(), base + 25000, &Vec.new()).len(); i += 1 }
+    assert(answered == 16)
+}

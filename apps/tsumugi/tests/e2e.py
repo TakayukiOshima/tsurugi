@@ -7,6 +7,7 @@
   dist     公開 → 相手のノードが索引で見つける → ソースごと取得して自分でビルド → 安全性レビュー → インストール → 操作
   core     中核の操作は確認コードなしでは行えない。AI の計画に中核の操作を入れても拒否される
   peerinfo ピア情報の保存（同意したノードだけ P2P に参加する）
+  rank     ノード評価（計測・集計委員の合意・スコアの確定）
 
 使い方: python3 tests/e2e.py [シナリオ名 ...]
 必要なもの: リポジトリのルートで cargo build --release、apps/tsumugi で ../../target/release/tsr build
@@ -22,11 +23,12 @@ SDK = os.path.join(ROOT, "packages")
 
 
 class Node:
-    def __init__(self, name, home, script, port=0, peers=(), consent=True):
+    def __init__(self, name, home, script, port=0, peers=(), consent=True, extra_env=None):
         self.name = name
         self.home = home
         self.script = script
         env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=SDK, NO_COLOR="1")
+        env.update(extra_env or {})
         if consent:
             subprocess.run([EXE, "init", "--home", home, "--consent"], env=env, check=True, capture_output=True)
         else:
@@ -219,7 +221,52 @@ def scenario_peerinfo(tmp):
         c.close()
 
 
-SCENARIOS = {"apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo}
+# ノード評価：短いエポックで、計測・委員の合意・スコアの確定まで回す
+RANK_ENV = {"TSUMUGI_RANK_EPOCH_MS": "8000", "TSUMUGI_RANK_MIN_AGE_MS": "0", "TSUMUGI_RANK_EXCHANGE_MS": "600",
+            "TSUMUGI_RANK_GIVE_UP_MS": "7000", "TSUMUGI_RANK_ANSWER_MS": "3000", "TSUMUGI_RANK_MEM_BYTES": "4194304"}
+
+
+def wait_rank(node, pattern, timeout):
+    """/rank を繰り返し、pattern の行が出るまで待つ"""
+    end = time.time() + timeout
+    while True:
+        node.send("/rank")
+        try:
+            return node.expect(pattern, 2)
+        except Exception:
+            if time.time() > end:
+                raise
+
+
+def scenario_rank(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("x", "SAY x")])
+    nodes = []
+    try:
+        # 6 台（委員は対象を除く 5 台、署名 4 人で確定）。f は行列積の課題をごまかす
+        for i, name in enumerate("abcdef"):
+            env = dict(RANK_ENV)
+            if name == "f":
+                env["TSUMUGI_RANK_CHEAT"] = "1"
+            peers = ["127.0.0.1:%d" % n.port for n in nodes]
+            nodes.append(Node(name, os.path.join(tmp, name), sc, peers=peers, extra_env=env))
+        a, f = nodes[0], nodes[-1]
+        # 各ノードに、委員の署名がそろった自分のスコアが届く
+        for n in nodes[:5]:
+            wait_rank(n, r"\[rank\] 自分: スコア [0-9.]+ 帯 [ABCD] 信頼係数 1\.00 稼働 1\.00 .*委員 [45] 人の署名", 60)
+        # ごまかしたノードは速度の記録が不合格になり、信頼係数が下がる
+        wait_rank(a, r"\[rank\] %s\w* スコア [0-9.]+ 帯 [ABCD] 信頼係数 0\.\d+" % f.id[:12], 30)
+        # スコア記録は保存され、再起動後も残る
+        a.close()
+        nodes[0] = Node("a", os.path.join(tmp, "a"), sc, extra_env=RANK_ENV)
+        nodes[0].ask("/rank", r"\[rank\] 自分: スコア [0-9.]+ 帯")
+        nodes[0].ask("/status", r"\[status\] .* band=[ABCD] ")
+    finally:
+        for n in nodes:
+            n.close()
+
+
+SCENARIOS = {"apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
 
 
 def main():

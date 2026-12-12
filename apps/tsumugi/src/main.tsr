@@ -26,7 +26,7 @@ const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--p
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /publish <アプリ> [public|private]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /publish <アプリ> [public|private]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -266,7 +266,7 @@ fn run(args: &Vec[String], home: &str) {
 /// 状態を見るだけの命令と手動の呼出しはすぐ処理し、AI シェルへの指示・アプリの入れ替えなどは終わるまで待たせる
 fn may_run_now(n: &Node, line: &str) -> bool {
     let c = match line.split(" ").next() { Some(c) => c, None => return true }
-    if c == "/help" || c == "/status" || c == "/peers" || c == "/invite" || c == "/connect" || c == "/apps" || c == "/history" || c == "/peerinfo" { return true }
+    if c == "/help" || c == "/status" || c == "/peers" || c == "/invite" || c == "/connect" || c == "/apps" || c == "/history" || c == "/peerinfo" || c == "/rank" { return true }
     if c == "/call" || c == "/call!" { return !n.shell.running() }
     !n.shell.running() && !n.rt.busy()
 }
@@ -341,6 +341,7 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     let tail = |p: &Vec[&str], k: usize| -> String { let mut s = String.new(); let mut i = k; while i < p.len() { if i > k { s.push(' ') }; s.push_str(p[i]); i += 1 }; s }
     if c == "/help" { println("{}", HELP) }
     else if c == "/status" { println("{}", n.status()) }
+    else if c == "/rank" { for l in n.rank_report().iter() { println("{}", l) } }
     else if c == "/peers" { for p in n.ep.connected_peers().iter() { println("[peer] {} {} rtt={}ms", short(p), match n.ep.peer_addr(p) { Some(a) => a.to_string(), None => String.new() }, n.ep.peer_rtt(p).unwrap_or(0.0) as u64) } }
     else if c == "/invite" {
         let mut m = MapB.new()

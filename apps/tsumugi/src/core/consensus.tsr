@@ -34,6 +34,9 @@ pub struct Aggregate {
     pub score: u64
     pub provided_cu: u64
     pub used_cu: u64
+    /// 信頼係数の元：これまでの計測の合格数と総数（次のエポックの委員が引き継ぐ）
+    pub passed: u64
+    pub total: u64
 }
 
 fn s6(x: f64) -> u64 { if x <= 0.0 { 0 } else { (x * 1000000.0 + 0.5) as u64 } }
@@ -48,15 +51,21 @@ impl Aggregate {
         m.u(4, self.score)
         m.u(5, self.provided_cu)
         m.u(6, self.used_cu)
+        m.u(7, self.passed)
+        m.u(8, self.total)
         m.build()
     }
     pub fn from_body(c: &Cbor) -> Option[Aggregate] {
         let a = c.array(2)?
         if a.len() != 4 { return None }
         Some(Aggregate { target: c.key32(0)?, epoch: c.uint(1)?, metrics: [a[0].as_uint()?, a[1].as_uint()?, a[2].as_uint()?, a[3].as_uint()?],
-            trust: c.uint(3)?, score: c.uint(4)?, provided_cu: c.uint(5)?, used_cu: c.uint(6)? })
+            trust: c.uint(3)?, score: c.uint(4)?, provided_cu: c.uint(5)?, used_cu: c.uint(6)?,
+            passed: c.uint(7).unwrap_or(0), total: c.uint(8).unwrap_or(0) })
     }
     pub fn score_f64(&self) -> f64 { (self.score as f64) / 1000000.0 }
+    pub fn metrics_f64(&self) -> Metrics {
+        Metrics { uptime: (self.metrics[0] as f64) / 1000000.0, speed: (self.metrics[1] as f64) / 1000000.0, net: (self.metrics[2] as f64) / 1000000.0, res: (self.metrics[3] as f64) / 1000000.0 }
+    }
 }
 
 /// 委員の署名がそろったスコア記録
@@ -179,7 +188,7 @@ impl Member {
         let pct = Metrics { uptime: rank.percentile(m.uptime, &su), speed: rank.percentile(m.speed, &ss), net: rank.percentile(m.net, &sn), res: rank.percentile(m.res, &sr) }
         let c = rank.trust(passed, total, hist.last_fraud, now, p)
         let s = rank.score(&pct, c, hist.joined_ms, now, p)
-        Aggregate { target: self.target, epoch: self.epoch, metrics: [s6(m.uptime), s6(m.speed), s6(m.net), s6(m.res)], trust: s6(c), score: s6(s), provided_cu: provided, used_cu: used }
+        Aggregate { target: self.target, epoch: self.epoch, metrics: [s6(m.uptime), s6(m.speed), s6(m.net), s6(m.res)], trust: s6(c), score: s6(s), provided_cu: provided, used_cu: used, passed: passed, total: total }
     }
 
     /// 自分の集計に署名する（他の委員に送る）

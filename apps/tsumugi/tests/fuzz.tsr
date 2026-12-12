@@ -19,6 +19,7 @@ use tsumugi.vcs.object
 use tsumugi.vcs.object.{TreeEntry, Commit, AuthorKind}
 use tsumugi.core.perm.Manifest
 use tsumugi.core.consensus.{Aggregate, ScoreRecord}
+use tsumugi.core.sched
 use tsumugi.dist.dist
 use tsumugi.shell.apps
 use tsumugi.shell.ai
@@ -266,7 +267,7 @@ fn fuzz_app_manifest() {
 
 @test
 fn fuzz_score_records() {
-    let agg = Aggregate { target: [1u8; 32], epoch: 3, metrics: [1, 2, 3, 4], trust: 5, score: 6, provided_cu: 7, used_cu: 8 }
+    let agg = Aggregate { target: [1u8; 32], epoch: 3, metrics: [1, 2, 3, 4], trust: 5, score: 6, provided_cu: 7, used_cu: 8, passed: 9, total: 10 }
     let rec = ScoreRecord { agg: agg.clone(), sigs: Vec.from_slice(&[([2u8; 32], [3u8; 64])]) }
     let seeds = fuzz.seeds(&[agg.body().encode(), rec.encode().encode()])
     fuzz.run("score-records", &seeds, 1024, |b: &[]u8| {
@@ -277,6 +278,28 @@ fn fuzz_score_records() {
             },
             Err(_) => {}
         }
+    })
+}
+
+@test
+fn fuzz_rank_scheduler_messages() {
+    assert(crypto.init())
+    let me = Identity.from_seed(&[8u8; 32])
+    let peer = Identity.from_seed(&[9u8; 32]).node_id
+    let now = 500000 * 3600000u64
+    let mut cfg = sched.Config.defaults()
+    cfg.min_age_ms = 0
+    cfg.mem_bytes = 262144
+    let seeds = fuzz.seeds(&sched.Sched.new(me.clone(), 0, cfg).example_messages(now))
+    let conns = Vec.from_slice(&[peer])
+    fuzz.run("rank-scheduler", &seeds, 4096, |b: &[]u8| {
+        let mut s = sched.Sched.new(me.clone(), 0, cfg)
+        let _ = s.step(now, &conns)
+        // 同じものを 2 回（重複の扱い）と、時間が進んだ後の処理
+        let _ = s.on_message(&peer, b, now, &conns)
+        let _ = s.on_message(&peer, b, now, &conns)
+        let _ = s.step(now + 3600000, &conns)
+        assert(s.known.len() <= 2)
     })
 }
 
