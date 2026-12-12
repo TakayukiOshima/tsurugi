@@ -58,10 +58,35 @@ pub fn unmap(slot: u64) {
     let _ = inv.delete(server.S_CNODE, slot)
 }
 
+/// 先に切り出しておいた DMA 用の Frame（スロット）
+static mut DMA_POOL: [4]u64 = [0; 4]
+static mut DMA_POOL_N: usize = 0
+
+/// DMA 用の 2 MiB を n 個、ページ表より先に切り出しておく。Untyped は前から順に切り出すため、
+/// ページ表の後に 2 MiB 境界の Frame を作ると間が空き、8 MiB の Untyped では子プロセスのページ表が足りなくなる
+pub fn reserve_dma(n: usize) {
+    let mut i = 0usize
+    while i < n && i < 4 {
+        let slot = take_slot()
+        if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 21, server.S_CNODE, slot, 1) != kura_abi.OK { return }
+        // SAFETY: 単一スレッド（起動時）
+        unsafe { DMA_POOL[DMA_POOL_N] = slot; DMA_POOL_N += 1 }
+        i += 1
+    }
+}
+
 /// DMA 用の 2 MiB（仮想アドレス, 物理アドレス）
 pub fn dma_region() -> Option[(u64, u64)] {
-    let slot = take_slot()
-    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 21, server.S_CNODE, slot, 1) != kura_abi.OK { return None }
+    // SAFETY: 単一スレッド
+    let pooled = unsafe { if DMA_POOL_N > 0 { DMA_POOL_N -= 1; Some(DMA_POOL[DMA_POOL_N]) } else { None } }
+    let slot = match pooled {
+        Some(s) => s,
+        None => {
+            let s = take_slot()
+            if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 21, server.S_CNODE, s, 1) != kura_abi.OK { return None }
+            s
+        }
+    }
     let pa = inv.frame_address(slot)?
     // ドライバごとに別の 2 MiB（virtio-net と virtio-blk）
     // SAFETY: 単一スレッド

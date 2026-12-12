@@ -35,6 +35,8 @@ extern "C" fn _start(info: u64) -> ! {
         kura_rt.sys.init_child()
     } else {
         kura_rt.sys.init_args()
+        // virtio-net と virtio-blk の DMA の領域（ページ表より先に）
+        if kura_rt.dev.available() { kura_rt.dev.reserve_dma(2) }
         kura_rt.netclient.init()
         // ディスクがあれば、前回までのファイルを読み直す
         kura_rt.blk.init()
