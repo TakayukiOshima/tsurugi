@@ -31,7 +31,7 @@ dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]
 name = "p2p-core"
-version = "1.0.0"
+version = "2.0.0"
 source = "path+/home/user/tsurugi/kura/apps/rtchild/../../../packages/p2p-core"
-sha256 = "4f62d749cbe725fbf22c76fdba1dd3f615dcaccd720ffc3ca6f6ce64c950c944"
+sha256 = "8b50a1a6a9eaec53145b9a3b532a17d50987e7a7f772e18e5cad662374c48da2"
 dependencies = []
