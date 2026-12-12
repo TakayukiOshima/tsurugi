@@ -1,7 +1,10 @@
 //! QUIC v1（RFC 9000・9001・9002）のクライアントと、その上の HTTP/3（RFC 9114）の要求。
 //! パケットの保護は AES-128-GCM（TLS_AES_128_GCM_SHA256 だけを申し出る）とヘッダの保護、TLS 1.3 は CRYPTO 枠で運ぶ。
 //! 確認応答（ACK）、時間切れでの再送（PTO）、ストリームの組み立て、送受信の流量制御、Retry、PATH_CHALLENGE に対応する。
-//! 簡略化：1 つの接続で 1 つの要求、輻輳制御は送りっぱなしの量の上限（32 パケット）だけ、鍵の更新・接続の移動・0-RTT はしない
+//! 損失の検出と輻輳制御は RFC 9002：RTT の推定（最小・平滑・ばらつき、相手の ACK の遅れを差し引く）、
+//! パケットの数（3 つ後のものが確認された）と時間（RTT の 9/8 倍）による損失の判定、PTO、NewReno の輻輳窓
+//! （スロースタート・輻輳回避・回復期間・PTO が続いたら最小の窓）。
+//! 簡略化：1 つの接続で 1 つの要求、鍵の更新・接続の移動・0-RTT はしない、ペーシングはしない
 
 use p2p_core.crypto
 use p2p_core.platform.{Addr, UdpSocket}
@@ -17,7 +20,19 @@ const INITIAL_SALT: &str = "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
 const RETRY_KEY: &str = "be0c690b9f66575a1d766b54e368c84e"
 const RETRY_NONCE: &str = "461599d35d632bf2239825bb"
 const MAX_PAYLOAD: usize = 1100
-const MAX_IN_FLIGHT: usize = 32
+/// 輻輳制御の大きさの単位（RFC 9002 の max_datagram_size。このクライアントが送るデータグラムはこれ以下）
+const MAX_DATAGRAM: u64 = 1200
+/// 初めの輻輳窓（RFC 9002 7.2：min(10 × max_datagram_size, max(14720, 2 × max_datagram_size))）
+const INITIAL_CWND: u64 = 12000
+const MIN_CWND: u64 = 2400
+/// これだけ後のパケットが確認されたら、前のものは失われたとみなす（RFC 9002 6.1.1）
+const PACKET_THRESHOLD: u64 = 3
+/// 相手が ACK を遅らせる上限の既定値（transport parameter の max_ack_delay、ミリ秒）
+const MAX_ACK_DELAY_MS: u64 = 25
+/// RTT を測る前の値（RFC 9002 6.2.2）
+const INITIAL_RTT_MS: u64 = 333
+/// PTO が続けてこの回数になったら、ひどい輻輳とみなして窓を最小にする（RFC 9002 7.6 の簡略版）
+const PERSISTENT_PTO: u32 = 2
 const RECV_WINDOW: u64 = 16777216
 /// 相手が開く単方向のストリームの受信の窓と、その数の上限（転送の約束で申し出る値）
 const UNI_WINDOW: u64 = 1048576
@@ -104,7 +119,96 @@ fn decode_pn(largest: i64, truncated: u64, nbits: u32) -> u64 {
 
 enum Rtx { Crypto(u64, usize), Stream(u64, u64, usize, bool), Raw(Vec[u8]) }
 
-struct Sent { pn: u64, items: Vec[Rtx], time: u64, eliciting: bool }
+/// size：データグラムの中のこのパケットの大きさ（eliciting なものだけが送りっぱなしの量に数えられる）
+struct Sent { pn: u64, items: Vec[Rtx], time: u64, eliciting: bool, size: u64 }
+
+/// RFC 9002 の RTT の推定と NewReno の輻輳制御。時刻はミリ秒
+pub struct Recovery {
+    pub cwnd: u64
+    pub ssthresh: u64
+    /// 送ったが、確認も損失の判定もされていないバイト数
+    pub in_flight: u64
+    /// 回復期間に入った時刻（0 は回復期間でない）。これより前に送ったものの損失・確認では窓を変えない
+    pub recovery_start: u64
+    pub srtt: u64
+    pub rttvar: u64
+    pub min_rtt: u64
+    pub latest_rtt: u64
+    pub has_sample: bool
+}
+
+impl Recovery {
+    pub fn new() -> Recovery {
+        Recovery { cwnd: INITIAL_CWND, ssthresh: 18446744073709551615u64, in_flight: 0, recovery_start: 0, srtt: INITIAL_RTT_MS, rttvar: INITIAL_RTT_MS / 2,
+            min_rtt: 0, latest_rtt: 0, has_sample: false }
+    }
+
+    /// RTT の標本（RFC 9002 5.3）。ack_delay は相手が知らせた ACK の遅れ（ハンドシェイクが終わってからだけ差し引く）
+    pub fn on_rtt(&mut self, latest: u64, ack_delay: u64, confirmed: bool) {
+        self.latest_rtt = latest
+        if !self.has_sample {
+            self.has_sample = true
+            self.min_rtt = latest
+            self.srtt = latest
+            self.rttvar = latest / 2
+            return
+        }
+        if latest < self.min_rtt { self.min_rtt = latest }
+        let d = if confirmed { if ack_delay > MAX_ACK_DELAY_MS { MAX_ACK_DELAY_MS } else { ack_delay } } else { ack_delay }
+        let adjusted = if latest >= self.min_rtt + d { latest - d } else { latest }
+        let diff = if self.srtt > adjusted { self.srtt - adjusted } else { adjusted - self.srtt }
+        self.rttvar = (3 * self.rttvar + diff) / 4
+        self.srtt = (7 * self.srtt + adjusted) / 8
+    }
+
+    /// PTO の長さ（RFC 9002 6.2.1。pto_count 回続いたら 2^pto_count 倍）
+    pub fn pto(&self, pto_count: u32, with_ack_delay: bool) -> u64 {
+        let v = if 4 * self.rttvar > 1 { 4 * self.rttvar } else { 1 }
+        let base = self.srtt + v + (if with_ack_delay { MAX_ACK_DELAY_MS } else { 0 })
+        let shift = if pto_count > 10 { 10u64 } else { pto_count as u64 }
+        base << shift
+    }
+
+    /// 時間で損失とみなすまでの長さ（RFC 9002 6.1.2：max(srtt, latest_rtt) の 9/8 倍、1 ミリ秒以上）
+    pub fn loss_delay(&self) -> u64 {
+        let r = if self.latest_rtt > self.srtt { self.latest_rtt } else { self.srtt }
+        let d = r * 9 / 8
+        if d < 1 { 1 } else { d }
+    }
+
+    /// size バイトのパケットを今送ってよいか（輻輳窓）
+    pub fn can_send(&self, size: u64) -> bool { self.in_flight + size <= self.cwnd }
+
+    pub fn on_sent(&mut self, size: u64) { self.in_flight += size }
+
+    fn remove(&mut self, size: u64) { self.in_flight = if self.in_flight > size { self.in_flight - size } else { 0 } }
+
+    /// 確認された（RFC 9002 7.3：スロースタートでは確認された分、輻輳回避では 1 往復に 1 データグラム分ふやす）
+    pub fn on_acked(&mut self, size: u64, sent_time: u64) {
+        self.remove(size)
+        if self.recovery_start != 0 && sent_time <= self.recovery_start { return }
+        if self.cwnd < self.ssthresh { self.cwnd += size }
+        else { self.cwnd += (MAX_DATAGRAM * size) / self.cwnd + (if (MAX_DATAGRAM * size) / self.cwnd == 0 { 1 } else { 0 }) }
+    }
+
+    /// 失われた（送りっぱなしの量から外すだけ。窓は congestion_event で縮める）
+    pub fn on_lost(&mut self, size: u64) { self.remove(size) }
+
+    /// 輻輳の知らせ（損失）：回復期間に送ったものなら何もしない。そうでなければ窓を半分にして回復期間に入る（NewReno）
+    pub fn congestion_event(&mut self, sent_time: u64, now: u64) {
+        if self.recovery_start != 0 && sent_time <= self.recovery_start { return }
+        self.recovery_start = now
+        self.ssthresh = self.cwnd / 2
+        if self.ssthresh < MIN_CWND { self.ssthresh = MIN_CWND }
+        self.cwnd = self.ssthresh
+    }
+
+    /// ひどい輻輳（PTO が続いた）：窓を最小にしてスロースタートからやり直す
+    pub fn persistent_congestion(&mut self) {
+        self.cwnd = MIN_CWND
+        self.recovery_start = 0
+    }
+}
 
 struct Space {
     tx: Option[PKeys]
@@ -125,11 +229,13 @@ struct Space {
     rx_floor: u64
     sent: Vec[Sent]
     discarded: bool
+    /// 相手が確認した最大のパケット番号（-1 はまだない）
+    largest_acked: i64
 }
 
 fn new_space() -> Space {
     Space { tx: None, rx: None, next_pn: 0, largest_rx: -1, rx_pns: Vec.new(), ack_pending: false, crypto_out: Vec.new(), crypto_sent: 0, crypto_rtx: Vec.new(),
-        crypto_in: Vec.new(), crypto_off: 0, crypto_buf: Vec.new(), crypto_buffered: 0, rx_floor: 0, sent: Vec.new(), discarded: false }
+        crypto_in: Vec.new(), crypto_off: 0, crypto_buf: Vec.new(), crypto_buffered: 0, rx_floor: 0, sent: Vec.new(), discarded: false, largest_acked: -1 }
 }
 
 struct SendStream { id: u64, data: Vec[u8], off: u64, fin: bool, fin_sent: bool, max: u64, rtx: Vec[(u64, usize, bool)] }
@@ -174,6 +280,7 @@ pub struct Quic {
     pto_count: u32
     last_send: u64
     closed: Option[String]
+    rec: Recovery
 }
 
 fn space_of_type(ty: u8) -> usize { if ty == 0u8 { 0 } else { 1 } }
@@ -186,7 +293,7 @@ impl Quic {
         Quic { sock: sock, peer: peer, scid: Quic.rand_cid(), dcid: dcid.clone(), odcid: dcid, token: Vec.new(), retry_scid: None, server_scid: None,
             spaces: { let mut v = Vec.new(); v.push(new_space()); v.push(new_space()); v.push(new_space()); v }, dh: crypto.DhKey.generate(), transcript: Vec.new(), certs: Vec.new(), verified: false,
             c_hs: Vec.new(), s_hs: Vec.new(), master: Vec.new(), server_name: server_name, ip: ip, roots: roots, hs_complete: false, hs_state: 0u8,
-            max_data: 0, data_sent: 0, max_bidi: 0, max_uni: 0, sends: Vec.new(), recvs: Vec.new(), rx_data: 0, control: Vec.new(), pto_count: 0, last_send: 0, closed: None }
+            max_data: 0, data_sent: 0, max_bidi: 0, max_uni: 0, sends: Vec.new(), recvs: Vec.new(), rx_data: 0, control: Vec.new(), pto_count: 0, last_send: 0, closed: None, rec: Recovery.new() }
     }
 
     fn set_initial_keys(&mut self) {
@@ -427,7 +534,7 @@ impl Quic {
             self.hs_complete = true
             self.hs_state = 5u8
             // 最初の Handshake のパケットを送るときに Initial の鍵を捨てる
-            self.spaces[0].discarded = true
+            self.discard_space(0)
             return Ok(())
         } else { return Err(unexpected) }
         self.transcript.extend_from_slice(m.as_slice())
@@ -551,10 +658,10 @@ impl Quic {
                     items.push(Rtx.Raw(c))
                     eliciting = true
                 }
-                // ストリームのデータ（送りっぱなしの量の上限と、相手の流量制御の範囲で）
+                // ストリームのデータ（輻輳窓と、相手の流量制御の範囲で。このパケットの分が窓に入らなければ次の確認を待つ）
                 let mut k = 0usize
                 while k < self.sends.len() && frames.len() + 40 < MAX_PAYLOAD {
-                    if self.in_flight() >= MAX_IN_FLIGHT && self.sends[k].rtx.is_empty() { break }
+                    if !self.rec.can_send(MAX_DATAGRAM) { break }
                     let room = MAX_PAYLOAD - frames.len() - 30
                     let id = self.sends[k].id
                     let (off, len, fin, fresh) = {
@@ -629,8 +736,9 @@ impl Quic {
         while i < pn_len { pkt[pn_off + i] ^= mask[1 + i]; i += 1 }
         if !self.sock.send_to_addr(pkt.as_slice(), &self.peer) { return Err(String.from("udp-send-failed")) }
         let now = std.time.unix_ms()
-        if eliciting { self.last_send = now }
-        self.spaces[si].sent.push(Sent { pn: pn, items: items, time: now, eliciting: eliciting })
+        let size = pkt.len() as u64
+        if eliciting { self.last_send = now; self.rec.on_sent(size) }
+        self.spaces[si].sent.push(Sent { pn: pn, items: items, time: now, eliciting: eliciting, size: size })
         Ok(())
     }
 
@@ -644,18 +752,13 @@ impl Quic {
     fn on_pto(&mut self) -> Result[(), String] {
         self.pto_count += 1
         if self.pto_count > 10 { return Err(String.from("timeout")) }
+        if self.pto_count >= PERSISTENT_PTO { self.rec.persistent_congestion() }
         let mut si = 0usize
         while si < 3 {
             let sent = std.mem.replace(&mut self.spaces[si].sent, Vec.new())
             for p in sent.into_iter() {
-                for it in p.items.into_iter() {
-                    match it {
-                        Rtx.Crypto(o, l) => self.spaces[si].crypto_rtx.push((o, l)),
-                        Rtx.Stream(id, o, l, f) => { for s in self.sends.iter_mut() { if s.id == id { s.rtx.push((o, l, f)) } } }
-                        // PATH_RESPONSE は送り直さない（RFC 9000 13.3）
-                        Rtx.Raw(r) => { if !r.is_empty() && r[0] != 27u8 && self.control.len() < MAX_CONTROL { self.control.push(r) } }
-                    }
-                }
+                if p.eliciting { self.rec.on_lost(p.size) }
+                self.requeue(si, p.items)
             }
             si += 1
         }
@@ -665,6 +768,91 @@ impl Quic {
         for s in self.sends.iter() { if !s.rtx.is_empty() { any = true } }
         if !any { let si = if self.spaces[2].tx.is_some() && self.hs_complete { 2 } else if self.spaces[1].tx.is_some() { 1 } else { 0 }; self.send_packet(si, Vec.from_slice(&[1u8]), Vec.new(), true)? }
         self.flush()
+    }
+
+    /// 失われた（とみなした）パケットの中身を、送り直す列に戻す
+    fn requeue(&mut self, si: usize, items: Vec[Rtx]) {
+        for it in items.into_iter() {
+            match it {
+                Rtx.Crypto(o, l) => self.spaces[si].crypto_rtx.push((o, l)),
+                Rtx.Stream(id, o, l, f) => { for s in self.sends.iter_mut() { if s.id == id { s.rtx.push((o, l, f)) } } }
+                // PATH_RESPONSE は送り直さない（RFC 9000 13.3）
+                Rtx.Raw(r) => { if !r.is_empty() && r[0] != 27u8 && self.control.len() < MAX_CONTROL { self.control.push(r) } }
+            }
+        }
+    }
+
+    /// 確認応答（RFC 9002 5.1・6.1）：ranges は (下, 上) の範囲。確認されたものを外して窓を広げ、
+    /// 最大の番号が新しく確認されたら RTT を測り、それより前の失われたものを探す
+    fn on_ack(&mut self, si: usize, ranges: &Vec[(u64, u64)], ack_delay: u64) {
+        let now = std.time.unix_ms()
+        let largest = ranges[0].1
+        let mut newly: Vec[Sent] = Vec.new()
+        {
+            let sp = &mut self.spaces[si]
+            let mut i = 0usize
+            while i < sp.sent.len() {
+                let pn = sp.sent[i].pn
+                let mut hit = false
+                for r in ranges.iter() { if pn >= r.0 && pn <= r.1 { hit = true } }
+                if hit { newly.push(sp.sent.remove(i)) } else { i += 1 }
+            }
+            if (largest as i64) > sp.largest_acked { sp.largest_acked = largest as i64 }
+        }
+        if newly.is_empty() { return }
+        self.pto_count = 0
+        let mut any_eliciting = false
+        for p in newly.iter() { if p.eliciting { any_eliciting = true } }
+        for p in newly.iter() {
+            if p.pn == largest && any_eliciting {
+                let rtt = if now > p.time { now - p.time } else { 0 }
+                self.rec.on_rtt(rtt, if si == 2 { ack_delay } else { 0 }, self.hs_complete)
+            }
+        }
+        for p in newly.iter() { if p.eliciting { self.rec.on_acked(p.size, p.time) } }
+        self.detect_lost(si, now)
+    }
+
+    /// 損失の判定（RFC 9002 6.1）：確認された最大の番号より前で、PACKET_THRESHOLD 以上前のもの・loss_delay より前に送ったもの
+    fn detect_lost(&mut self, si: usize, now: u64) {
+        let la = self.spaces[si].largest_acked
+        if la < 0 { return }
+        let delay = self.rec.loss_delay()
+        let mut lost: Vec[Sent] = Vec.new()
+        {
+            let sp = &mut self.spaces[si]
+            let mut i = 0usize
+            while i < sp.sent.len() {
+                let p = &sp.sent[i]
+                let old = (p.pn as i64) < la && ((la as u64) - p.pn >= PACKET_THRESHOLD || now >= p.time + delay)
+                if old { lost.push(sp.sent.remove(i)) } else { i += 1 }
+            }
+        }
+        let mut newest = 0u64
+        let mut any = false
+        for p in lost.into_iter() {
+            if p.eliciting { self.rec.on_lost(p.size); any = true; if p.time > newest { newest = p.time } }
+            self.requeue(si, p.items)
+        }
+        if any { self.rec.congestion_event(newest, now) }
+    }
+
+    /// 時間で失われたとみなせるようになる、いちばん早い時刻（なければ 0）
+    fn loss_time(&self) -> u64 {
+        let delay = self.rec.loss_delay()
+        let mut t = 0u64
+        for sp in self.spaces.iter() {
+            if sp.largest_acked < 0 { continue }
+            for p in sp.sent.iter() { if (p.pn as i64) < sp.largest_acked && (t == 0 || p.time + delay < t) { t = p.time + delay } }
+        }
+        t
+    }
+
+    /// 鍵を捨てた空間の送ったものは、送りっぱなしの量に数えない（RFC 9002 6.4）
+    fn discard_space(&mut self, si: usize) {
+        self.spaces[si].discarded = true
+        let sent = std.mem.replace(&mut self.spaces[si].sent, Vec.new())
+        for p in sent.iter() { if p.eliciting { self.rec.on_lost(p.size) } }
     }
 
     // ---------------- 受信 ----------------
@@ -793,14 +981,6 @@ impl Quic {
         Ok(true)
     }
 
-    fn mark_acked(&mut self, si: usize, lo: u64, hi: u64) {
-        let sp = &mut self.spaces[si]
-        let mut i = 0usize
-        let mut any = false
-        while i < sp.sent.len() { if sp.sent[i].pn >= lo && sp.sent[i].pn <= hi { let _ = sp.sent.remove(i); any = true } else { i += 1 } }
-        if any { self.pto_count = 0 }
-    }
-
     fn on_frames(&mut self, si: usize, b: &[]u8) -> Result[bool, String] {
         let mut p = 0usize
         let mut eliciting = false
@@ -813,7 +993,7 @@ impl Quic {
             if t == 0 || t == 1 { p = q; continue }
             if t == 2 || t == 3 {
                 let (largest, q1) = get_varint(b, q).ok_or(bad.clone())?
-                let (_, q2) = get_varint(b, q1).ok_or(bad.clone())?
+                let (delay_raw, q2) = get_varint(b, q1).ok_or(bad.clone())?
                 let (cnt, q3) = get_varint(b, q2).ok_or(bad.clone())?
                 let (first, q4) = get_varint(b, q3).ok_or(bad.clone())?
                 if first > largest { return Err(bad) }
@@ -821,7 +1001,8 @@ impl Quic {
                 if largest >= self.spaces[si].next_pn { return Err(String.from("ack-of-unsent-packet")) }
                 let mut hi = largest
                 let mut lo = largest - first
-                self.mark_acked(si, lo, hi)
+                let mut ranges: Vec[(u64, u64)] = Vec.new()
+                ranges.push((lo, hi))
                 q = q4
                 let mut k = 0u64
                 while k < cnt {
@@ -831,11 +1012,14 @@ impl Quic {
                     hi = lo - gap - 2
                     if hi < len { return Err(bad) }
                     lo = hi - len
-                    self.mark_acked(si, lo, hi)
+                    if ranges.len() < 256 { ranges.push((lo, hi)) }
                     q = a2
                     k += 1
                 }
                 if t == 3 { let mut e = 0; while e < 3 { q = get_varint(b, q).ok_or(bad.clone())?.1; e += 1 } }
+                // ACK の遅れは 2^ack_delay_exponent（既定 3）マイクロ秒単位
+                let delay_ms = if delay_raw > 1000000000 { 1000000 } else { delay_raw * 8 / 1000 }
+                self.on_ack(si, &ranges, delay_ms)
                 p = q
                 continue
             }
@@ -924,7 +1108,7 @@ impl Quic {
                 self.closed = Some(format("connection-closed-{}:{}", code, reason))
                 return Ok(eliciting)
             }
-            if t == 30 { self.spaces[1].discarded = true; p = q; continue }
+            if t == 30 { self.discard_space(1); p = q; continue }
             return Err(format("unknown-frame-{}", t))
         }
         Ok(eliciting)
@@ -1104,8 +1288,11 @@ pub fn request(url: &Url, method: &str, headers: &Vec[(String, String)], body: &
         }
         let now = std.time.unix_ms()
         if now >= deadline { return Err(String.from("timeout")) }
-        let pto = (500u64 << (q.pto_count as u64)) as u64
-        let wake = if q.in_flight() > 0 { if q.last_send + pto > now { q.last_send + pto - now } else { 0 } } else { deadline - now }
+        // RTT を測る前は 500 ミリ秒から（ハンドシェイクの途中の相手の遅れを見込む）
+        let pto = if q.rec.has_sample { q.rec.pto(q.pto_count, q.hs_complete) } else { (500u64 << (q.pto_count as u64)) as u64 }
+        let mut wake = if q.in_flight() > 0 { if q.last_send + pto > now { q.last_send + pto - now } else { 0 } } else { deadline - now }
+        let lt = q.loss_time()
+        if lt != 0 { let d = if lt > now { lt - now } else { 0 }; if d < wake { wake = d } }
         let w = if wake > deadline - now { deadline - now } else { wake }
         let _ = q.sock.wait(if w > 1000 { 1000 } else { w as i32 })
         let mut got = false
@@ -1113,7 +1300,10 @@ pub fn request(url: &Url, method: &str, headers: &Vec[(String, String)], body: &
             let mut buf = Vec.new()
             match q.sock.try_recv_addr(&mut buf) { Some(_) => { got = true; q.on_datagram(buf.as_slice())? }, None => break }
         }
-        if !got && q.in_flight() > 0 && std.time.unix_ms() >= q.last_send + pto { q.on_pto()? }
+        // 時間で失われたとみなすもの
+        let now2 = std.time.unix_ms()
+        if lt != 0 && now2 >= lt { let mut si = 0usize; while si < 3 { q.detect_lost(si, now2); si += 1 } }
+        if !got && q.in_flight() > 0 && now2 >= q.last_send + pto { q.on_pto()? }
     }
 }
 
@@ -1139,6 +1329,80 @@ fn quic_pieces() {
     assert(crypto.hex(&hp_mask(&k, sample.as_slice())[0..5]).as_str() == "437b9aec36")
 }
 
+@test
+fn recovery_rtt_and_window() {
+    let mut r = Recovery.new()
+    // RTT：初めの標本はそのまま、次からは平滑化。相手の ACK の遅れは min_rtt を下回らない範囲で差し引く
+    r.on_rtt(100, 0, true)
+    assert(r.srtt == 100 && r.rttvar == 50 && r.min_rtt == 100)
+    r.on_rtt(140, 20, true)
+    assert(r.srtt == (7 * 100 + 120) / 8 && r.rttvar == (3 * 50 + 20) / 4 && r.min_rtt == 100)
+    r.on_rtt(80, 500, true)
+    assert(r.min_rtt == 80 && r.latest_rtt == 80)
+    assert(r.loss_delay() == r.srtt * 9 / 8)
+    assert(r.pto(1, true) == 2 * r.pto(0, true) && r.pto(0, false) + MAX_ACK_DELAY_MS == r.pto(0, true))
+    // スロースタート：確認された分だけ広がる
+    let mut c = Recovery.new()
+    assert(c.can_send(INITIAL_CWND) && !c.can_send(INITIAL_CWND + 1))
+    c.on_sent(1200); c.on_sent(1200)
+    c.on_acked(1200, 10)
+    assert(c.cwnd == INITIAL_CWND + 1200 && c.in_flight == 1200)
+    // 損失：半分になり回復期間に入る。回復期間の前に送ったものの損失・確認では変わらない
+    c.on_lost(1200)
+    c.congestion_event(10, 50)
+    let half = (INITIAL_CWND + 1200) / 2
+    assert(c.cwnd == half && c.ssthresh == half && c.in_flight == 0)
+    c.congestion_event(40, 60)
+    c.on_sent(1200)
+    c.on_acked(1200, 45)
+    assert(c.cwnd == half)
+    // 回復期間の後に送ったもの：輻輳回避（1 往復に約 1 データグラム）
+    let mut k = 0
+    while k < 5 { c.on_sent(1200); c.on_acked(1200, 70); k += 1 }
+    assert(c.cwnd > half && c.cwnd <= half + 1200)
+    // 窓は最小より小さくならない。PTO が続くと最小に戻る
+    let mut m = 0
+    while m < 20 { c.congestion_event(1000 + m as u64 * 10, 1001 + m as u64 * 10); m += 1 }
+    assert(c.cwnd == MIN_CWND)
+    c.cwnd = 50000
+    c.persistent_congestion()
+    assert(c.cwnd == MIN_CWND && c.recovery_start == 0)
+}
+
+@test
+fn quic_ack_detects_loss_and_grows_window() {
+    // 0〜7 を送ってある（どれも 1200 バイト、時刻 0）。5〜7 の確認で、2 つ以上前の 0〜4 は失われたとみなす
+    let mut q = test_quic_established()
+    let before = q.rec.cwnd
+    let mut ranges: Vec[(u64, u64)] = Vec.new()
+    ranges.push((5, 7))
+    q.on_ack(2, &ranges, 0)
+    assert(q.spaces[2].largest_acked == 7 && q.spaces[2].sent.is_empty())
+    // 確認された 3 つ（回復期間の前に送った）で広がり、そのあと損失で半分に
+    assert(q.rec.cwnd == (before + 3 * 1200) / 2 && q.rec.recovery_start != 0 && q.rec.has_sample)
+    // 送りっぱなしの量：空間 0・1 の 16 個分が残る
+    assert(q.rec.in_flight == 16 * 1200)
+    // 同じ確認がもう一度来ても何も変わらない
+    let c = q.rec.cwnd
+    q.on_ack(2, &ranges, 0)
+    assert(q.rec.cwnd == c)
+    // 鍵を捨てた空間の分は数えない
+    q.discard_space(0)
+    assert(q.rec.in_flight == 8 * 1200 && q.spaces[0].sent.is_empty())
+    // パケットの数の基準に満たない新しいもの（確認された最大の 1 つ前）は、時間がたつまで失われたとみなさない
+    let mut r = test_quic_established()
+    let mut one: Vec[(u64, u64)] = Vec.new()
+    one.push((7, 7))
+    let now = std.time.unix_ms()
+    let mut k = 0usize
+    while k < 8 { r.spaces[2].sent[k].time = now - 1000; k += 1 }
+    r.spaces[2].sent[6].time = now
+    r.spaces[2].sent[7].time = now - 10
+    r.on_ack(2, &one, 0)
+    assert(r.spaces[2].sent.len() == 1 && r.spaces[2].sent[0].pn == 6)
+    assert(r.loss_time() != 0)
+}
+
 /// 相互接続の試験（tests/h3_interop.py が Python の aioquic のサーバを立てる。環境変数がなければ何もしない）
 @test
 fn h3_interop_with_aioquic() {
@@ -1157,6 +1421,20 @@ fn h3_interop_with_aioquic() {
     assert(r.status == 200u16 && r.text().as_str() == "hello h3" && r.url.ends_with("/hello"))
     let r = p2p_core.http.Request.new("GET", format("{}/trailers", base).as_str()).http3().send().unwrap()
     assert(r.text().as_str() == "body" && r.header("x-trailer").unwrap().as_str() == "yes")
+    // 3% のデータグラムを捨てる中継を通す：損失を見つけて送り直し、窓を縮めても、上りも下りも届く
+    match std.env.var("H3_LOSSY_PORT") {
+        Some(lp) => {
+            let lb = format("https://localhost:{}", lp)
+            let t0 = std.time.unix_ms()
+            let up = Vec.repeat_value(118u8, 400000)
+            let r = p2p_core.http.Request.new("POST", format("{}/echo", lb).as_str()).header("Content-Type", "application/x-lossy").body(up.as_slice()).http3().timeout_ms(60000).send().unwrap()
+            assert(r.text().as_str() == "len:400000 type:application/x-lossy")
+            let r = p2p_core.http.Request.new("GET", format("{}/big", lb).as_str()).http3().timeout_ms(60000).send().unwrap()
+            assert(r.body.len() == 1048576 && r.body[1048575] == 122u8)
+            println("lossy: upload 400 KB and download 1 MB in {} ms", std.time.unix_ms() - t0)
+        }
+        None => {}
+    }
     // Retry を求めるサーバ
     let r = p2p_core.http.Request.new("GET", format("https://localhost:{}/hello", rp).as_str()).http3().send().unwrap()
     assert(r.text().as_str() == "hello h3")
@@ -1193,7 +1471,7 @@ fn test_quic_established() -> Quic {
     si = 0
     while si < 3 {
         let mut k = 0u64
-        while k < 8 { q.spaces[si].sent.push(Sent { pn: k, items: Vec.new(), time: 0, eliciting: true }); k += 1 }
+        while k < 8 { q.spaces[si].sent.push(Sent { pn: k, items: Vec.new(), time: 0, eliciting: true, size: 1200 }); q.rec.on_sent(1200); k += 1 }
         q.spaces[si].next_pn = 10
         si += 1
     }

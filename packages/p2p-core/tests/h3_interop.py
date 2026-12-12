@@ -102,13 +102,49 @@ def start(d, host="127.0.0.1", cert="leaf.pem", key="leaf.key"):
     return ports
 
 
+def lossy_relay(server_port, rate=0.03, seed=7):
+    """UDP の中継：クライアント→サーバ・サーバ→クライアントの両方向で、決まった割合のデータグラムを捨てる（輻輳制御・損失の検出の試験）"""
+    import random, socket
+    rnd = random.Random(seed)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    up.connect(("127.0.0.1", server_port))
+    client = [None]
+    stats = {"up": 0, "down": 0, "dropped": 0}
+
+    def c2s():
+        while True:
+            d, a = s.recvfrom(65536)
+            client[0] = a
+            stats["up"] += 1
+            if rnd.random() < rate:
+                stats["dropped"] += 1
+                continue
+            up.send(d)
+
+    def s2c():
+        while True:
+            d = up.recv(65536)
+            stats["down"] += 1
+            if client[0] is None or rnd.random() < rate:
+                stats["dropped"] += 1
+                continue
+            s.sendto(d, client[0])
+    threading.Thread(target=c2s, daemon=True).start()
+    threading.Thread(target=s2c, daemon=True).start()
+    return s.getsockname()[1], stats
+
+
 def main():
     d = tempfile.mkdtemp(prefix="h3-interop-")
     certs(d)
     ports = start(d)
-    env = dict(os.environ, H3_TEST_PORT=str(ports[0]), H3_RETRY_PORT=str(ports[1]), TSUMUGI_TLS_CA=os.path.join(d, "ca.pem"))
+    lossy, stats = lossy_relay(ports[0])
+    env = dict(os.environ, H3_TEST_PORT=str(ports[0]), H3_RETRY_PORT=str(ports[1]), H3_LOSSY_PORT=str(lossy), TSUMUGI_TLS_CA=os.path.join(d, "ca.pem"))
     r = subprocess.run([TSR, "test", "h3_interop"], cwd=PKG, env=env, capture_output=True, text=True, timeout=600)
     print(r.stdout[-3000:], r.stderr[-3000:])
+    print("lossy relay: %d datagrams up, %d down, %d dropped" % (stats["up"], stats["down"], stats["dropped"]))
     ok = r.returncode == 0 and "1 passed" in r.stdout
     print("p2p-core: HTTP/3 interop test", "PASSED" if ok else "FAILED")
     sys.exit(0 if ok else 1)
