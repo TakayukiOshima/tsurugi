@@ -81,8 +81,8 @@ pub fn secure(addr: String) -> String {
 
 @operation(desc = "外部のサーバと TCP でやり取りする")
 pub fn fetch(addr: String) -> String {
-    let body = Vec.repeat_value(97u8, 50000)
-    match tsumugi_sdk.net.tcp_request(addr.as_str(), body.as_slice(), 20000) {
+    let body = Vec.repeat_value(97u8, 400000)
+    match tsumugi_sdk.net.tcp_request(addr.as_str(), body.as_slice(), 60000) {
         Some(b) => format("{} bytes, head={}", b.len(), String.from_utf8_lossy(&b.as_slice()[0..if b.len() < 10 { b.len() } else { 10 }])),
         None => String.from("no-answer"),
     }
@@ -105,7 +105,7 @@ def udp_echo():
 
 
 def tcp_server():
-    """ホストの TCP サーバ：相手が送り終えるまで読み、「tcp:受け取った長さ:」と 100 KB を返して閉じる"""
+    """ホストの TCP サーバ：相手が送り終えるまで読み、「tcp:受け取った長さ:」と 1 MB を返して閉じる"""
     import socket
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -119,7 +119,7 @@ def tcp_server():
             if not b:
                 break
             data += b
-        c.sendall(b"tcp:%d:" % len(data) + b"z" * 100000)
+        c.sendall(b"tcp:%d:" % len(data) + b"z" * 1000000)
         c.close()
 
     def loop():
@@ -494,6 +494,8 @@ def main():
     devd_env = os.path.join(os.path.dirname(envf), "devd.env")
     with open(devd_env, "w") as f:
         f.write("KURA_DEVD_CRASH_AFTER=10\n")
+        # TCP のフレームを両方向で 3% 捨てる（TCP の輻輳制御・高速再送・順序の違うセグメントの保持の試験）
+        f.write("KURA_DEVD_DROP_TCP_PERMILLE=30\n")
     extra = extra + [("devd.env", devd_env)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -587,7 +589,11 @@ def main():
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
         tport = tcp_server()
         vm.send('/call memo.fetch(addr="echo.tsumugi.test:%d")' % tport, slow=True)
-        vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*100010 bytes, head=tcp:50000:", 180)
+        t_fetch = time.time()
+        vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*1000011 bytes, head=tcp:400000", 300)
+        print("info TCP 400 KB up and 1 MB down from a Kura app with 3%% of TCP frames dropped: %.1f s" % (time.time() - t_fetch), flush=True)
+        if not any("devd: test loss: dropped" in l for l in vm.lines):
+            vm.expect(r"devd: test loss: dropped", 30)
         vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*no-answer", 180)
         vm.send('/call memo.secure(addr="echo.tsumugi.test:%d")' % TLS_PORTS[0], slow=True)

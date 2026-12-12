@@ -1,5 +1,8 @@
-//! TCP（RFC 9293 の最小限）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK を返す）、
-//! go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN による終了と RST。TIME_WAIT は置かない（すぐに閉じる）。
+//! TCP（RFC 9293 の最小限）：能動・受動のオープン、順序の違うセグメントの保持と組み立て、FIN による終了と RST。
+//! 輻輳制御（RFC 5681・6582 NewReno：スロースタート・輻輳回避・重複 ACK 3 つで高速再送と高速回復）と、
+//! RTT から決める再送時間（RFC 6298。時間切れでは窓を 1 セグメントにして go-back-N で送り直し、2 倍ずつ、8 回で諦める）は
+//! tcpcc.tsr。窓のスケール（RFC 7323。受信の列は 256 KiB）と相手の MSS を使う。TIME_WAIT は置かない（すぐに閉じる）。
+//! SACK・タイムスタンプ・遅延 ACK・ペーシングはない。
 //! IPv4 と IPv6 の両方（アドレスは 16 バイト、IPv4 は ::ffff:a.b.c.d）。
 //! ループバック（127.0.0.0/8・::1）と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
 //! ソケットの番号（fd）との対応は sock.tsr が持つ。ここでは接続を id で扱う
@@ -7,13 +10,15 @@
 use kura_libos.sys
 use kura_rt.netif
 use kura_rt.ip
+use kura_rt.tcpcc.{Cong, Reasm, AckAction}
 
 const MSS: usize = 1400
 pub const SNDBUF: usize = 262144
 const RCVBUF: usize = 262144
-const RTO_INIT: u64 = 300000000
 const RTO_MAX: u64 = 4000000000
 const MAX_RETRIES: u32 = 8
+/// 自分の受信の窓のスケール（256 KiB の受信の列を 65535 × 8 で表せる）
+const RCV_SCALE: u8 = 3
 
 const FIN: u8 = 1
 const SYN: u8 = 2
@@ -60,6 +65,19 @@ struct Tcb {
     backlog: Vec[i32]
     /// アプリが閉じた（閉じ終わったら表から消す）
     released: bool
+    /// 送った最大の位置（時間切れで snd_nxt を戻しても、ここまでの確認は受け入れる）
+    snd_max: u32
+    /// FIN を一度は送った（fin_seq が決まっている）
+    fin_ever: bool
+    /// 相手の MSS と窓のスケール（相手が申し出たときだけ使う）
+    mss: usize
+    snd_scale: u8
+    rcv_scale: u8
+    cong: Cong
+    /// RTT を測っているセグメントの終わりと送った時刻（0 は測っていない）
+    rtt_seq: u32
+    rtt_time: u64
+    reasm: Reasm
     /// 待受けが IPv6 の接続も受けるか（AF_INET6 のソケット。IPv4 の接続も受ける）
     dual: bool
 }
@@ -95,26 +113,32 @@ fn new_tcb(state: u8) -> Tcb {
     s.next_id += 1
     let iss = (sys.rdtsc() as u32).wrapping_mul(2654435761u32)
     Tcb { id: id, state: state, lip: [0u8; 16], lport: 0, rip: [0u8; 16], rport: 0, iss: iss, snd_una: iss, snd_nxt: iss, snd_wnd: 65535, rcv_nxt: 0,
-        sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: RTO_INIT, deadline: 0,
-        retries: 0, listener: -1, backlog: Vec.new(), released: false, dual: false }
+        sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: kura_rt.tcpcc.RTO_INIT, deadline: 0,
+        retries: 0, listener: -1, backlog: Vec.new(), released: false, dual: false, snd_max: iss, fin_ever: false, mss: MSS, snd_scale: 0, rcv_scale: 0,
+        cong: Cong.new(MSS, iss), rtt_seq: 0, rtt_time: 0, reasm: Reasm.new() }
 }
 
 // ---------------- 送信 ----------------
 
 fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
 
-fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) {
+/// wscale：SYN に付ける窓のスケール（255 は付けない）
+fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) { raw_opt(lip, rip, sport, dport, seq, ack, flags, wnd, data, 255u8) }
+
+fn raw_opt(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8, wscale: u8) {
     let mut v = Vec.new()
     v.push((sport >> 8) as u8); v.push(sport as u8)
     v.push((dport >> 8) as u8); v.push(dport as u8)
     push32(&mut v, seq)
     push32(&mut v, ack)
     let syn = flags & SYN != 0u8
-    v.push(if syn { 96u8 } else { 80u8 })
+    let ws = syn && wscale != 255u8
+    v.push(if ws { 112u8 } else if syn { 96u8 } else { 80u8 })
     v.push(flags)
     v.push((wnd >> 8) as u8); v.push(wnd as u8)
     v.push(0u8); v.push(0u8); v.push(0u8); v.push(0u8)
     if syn { v.push(2u8); v.push(4u8); v.push((MSS >> 8) as u8); v.push(MSS as u8) }
+    if ws { v.push(1u8); v.push(3u8); v.push(3u8); v.push(wscale) }
     v.extend_from_slice(data)
     let c = ip.l4_csum(&lip, &rip, 6u8, v.as_slice())
     v[16] = (c >> 8) as u8
@@ -122,10 +146,57 @@ fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, fla
     if netif.is_local(&rip) { st().lo.push((lip, rip, v)) } else { let _ = netif.send_tcp(rip, v.as_slice()) }
 }
 
+fn rcv_room(t: &Tcb) -> usize { if t.recvq.len() < RCVBUF { RCVBUF - t.recvq.len() } else { 0 } }
+
 fn emit(t: &Tcb, flags: u8, seq: u32, data: &[]u8) {
-    let room = if t.recvq.len() < RCVBUF { RCVBUF - t.recvq.len() } else { 0 }
-    let wnd = if room > 65535 { 65535u16 } else { room as u16 }
-    raw(t.lip, t.rip, t.lport, t.rport, seq, t.rcv_nxt, flags, wnd, data)
+    // SYN の窓はスケールしない
+    let w = if flags & SYN != 0u8 { rcv_room(t) } else { rcv_room(t) >> (t.rcv_scale as usize) }
+    let wnd = if w > 65535 { 65535u16 } else { w as u16 }
+    // 能動オープンの SYN はいつも、受動オープンの SYN+ACK は相手が申し出たときだけ、窓のスケールを付ける
+    let ws = if flags & SYN == 0u8 { 255u8 } else if flags & ACK == 0u8 || t.rcv_scale != 0u8 { RCV_SCALE } else { 255u8 }
+    raw_opt(t.lip, t.rip, t.lport, t.rport, seq, t.rcv_nxt, flags, wnd, data, ws)
+}
+
+/// 送りっぱなしの量
+fn flight(t: &Tcb) -> usize { t.snd_max.wrapping_sub(t.snd_una) as usize }
+
+/// SYN の MSS（kind 2）と窓のスケール（kind 3）を読む
+fn syn_options(seg: &[]u8, hl: usize) -> (usize, u8) {
+    let mut mss = 536usize
+    let mut ws = 255u8
+    let mut i = 20usize
+    while i < hl {
+        let k = seg[i]
+        if k == 0u8 { break }
+        if k == 1u8 { i += 1; continue }
+        if i + 1 >= hl { break }
+        let l = seg[i + 1] as usize
+        if l < 2 || i + l > hl { break }
+        if k == 2u8 && l == 4 { mss = rd16(seg, i + 2) as usize }
+        if k == 3u8 && l == 3 { ws = if seg[i + 2] > 14u8 { 14u8 } else { seg[i + 2] } }
+        i += l
+    }
+    (mss, ws)
+}
+
+/// 相手の SYN の申し出を使う（窓のスケールは両方が申し出たときだけ）
+fn apply_syn(t: &mut Tcb, mss: usize, ws: u8) {
+    t.mss = if mss < MSS { if mss < 64 { 64 } else { mss } } else { MSS }
+    t.cong = Cong.new(t.mss, t.iss)
+    if ws != 255u8 { t.snd_scale = ws; t.rcv_scale = RCV_SCALE } else { t.snd_scale = 0u8; t.rcv_scale = 0u8 }
+}
+
+/// 確認されていない先頭（1 セグメント分、または FIN）を送り直す（高速再送・部分 ACK）
+fn retransmit_first(t: &mut Tcb) {
+    t.rtt_time = 0
+    let n = if t.sendq.len() < t.mss { t.sendq.len() } else { t.mss }
+    if n > 0 {
+        let chunk = Vec.from_slice(&t.sendq.as_slice()[0..n])
+        emit(t, ACK | PSH, t.snd_una, chunk.as_slice())
+    } else if t.fin_ever && t.snd_una == t.fin_seq {
+        emit(t, FIN | ACK, t.fin_seq, &[])
+    }
+    t.deadline = sys.time_ns() + t.rto
 }
 
 fn arm(t: &mut Tcb) { if t.deadline == 0 { t.deadline = sys.time_ns() + t.rto } }
@@ -134,18 +205,24 @@ fn arm(t: &mut Tcb) { if t.deadline == 0 { t.deadline = sys.time_ns() + t.rto } 
 fn output(t: &mut Tcb) {
     let s = t.state
     if s != ESTABLISHED && s != CLOSE_WAIT && s != FIN_WAIT1 && s != CLOSING && s != LAST_ACK { return }
-    let wnd = if t.snd_wnd > 65536u32 { 65536usize } else { t.snd_wnd as usize }
+    // 送れる量：相手の窓と輻輳窓の小さいほう
+    let pw = t.snd_wnd as usize
+    let wnd = if pw < t.cong.cwnd { pw } else { t.cong.cwnd }
     loop {
         if t.fin_sent { break }
         let off = t.snd_nxt.wrapping_sub(t.snd_una) as usize
         if off >= t.sendq.len() { break }
         if off >= wnd { arm(t); break }
         let mut n = t.sendq.len() - off
-        if n > MSS { n = MSS }
+        if n > t.mss { n = t.mss }
         if n > wnd - off { n = wnd - off }
         let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
         emit(t, ACK | PSH, t.snd_nxt, chunk.as_slice())
+        let fresh = t.snd_nxt == t.snd_max
         t.snd_nxt = t.snd_nxt.wrapping_add(n as u32)
+        if lt(t.snd_max, t.snd_nxt) { t.snd_max = t.snd_nxt }
+        // 新しいデータで、測っていなければ RTT を測り始める
+        if fresh && t.rtt_time == 0 { t.rtt_time = sys.time_ns(); t.rtt_seq = t.snd_nxt }
         arm(t)
     }
     let off = t.snd_nxt.wrapping_sub(t.snd_una) as usize
@@ -153,7 +230,9 @@ fn output(t: &mut Tcb) {
         t.fin_seq = t.snd_nxt
         emit(t, FIN | ACK, t.snd_nxt, &[])
         t.snd_nxt = t.snd_nxt.wrapping_add(1)
+        if lt(t.snd_max, t.snd_nxt) { t.snd_max = t.snd_nxt }
         t.fin_sent = true
+        t.fin_ever = true
         if t.state == ESTABLISHED { t.state = FIN_WAIT1 } else if t.state == CLOSE_WAIT { t.state = LAST_ACK }
         arm(t)
     }
@@ -203,8 +282,11 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
                     t.rcv_nxt = seq.wrapping_add(1)
                     t.snd_wnd = wnd
                     t.listener = lid
+                    let (m, ws) = syn_options(seg, hl)
+                    apply_syn(&mut t, m, ws)
                     emit(&t, SYN | ACK, t.iss, &[])
                     t.snd_nxt = t.iss.wrapping_add(1)
+                    t.snd_max = t.snd_nxt
                     arm(&mut t)
                     st().tcbs.push(t)
                 }
@@ -222,13 +304,15 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
         if flags & ACK != 0u8 && ack != t.snd_nxt { if flags & RST == 0u8 { raw(dst, src, dport, sport, ack, 0, RST, 0, &[]) }; return }
         if flags & RST != 0u8 { if flags & ACK != 0u8 { t.err = true; t.state = CLOSED; t.deadline = 0 }; return }
         if flags & SYN != 0u8 && flags & ACK != 0u8 {
+            let (m, ws) = syn_options(seg, hl)
+            apply_syn(t, m, ws)
             t.rcv_nxt = seq.wrapping_add(1)
             t.snd_una = ack
             t.snd_wnd = wnd
             t.state = ESTABLISHED
             t.deadline = 0
             t.retries = 0
-            t.rto = RTO_INIT
+            t.rto = t.cong.rto()
             emit(t, ACK, t.snd_nxt, &[])
             output(t)
         }
@@ -250,17 +334,39 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
     }
     if flags & ACK == 0u8 { return }
     // ---- ACK ----
-    if lt(t.snd_una, ack) && le(ack, t.snd_nxt) {
+    // SYN 以外のセグメントの窓はスケールする（SYN は上で処理済み）
+    let swnd = wnd << (t.snd_scale as u32)
+    // 重複 ACK：確認が進まず、データも窓の変化もなく、送りっぱなしのものがある（RFC 5681 の定義）
+    if ack == t.snd_una && data.is_empty() && flags & (SYN | FIN) == 0u8 && swnd == t.snd_wnd && t.snd_una != t.snd_max && t.state != SYN_RCVD {
+        let fl = flight(t)
+        let sm = t.snd_max
+        if t.cong.on_dupack(ack, fl, sm) { retransmit_first(t) }
+        output(t)
+        return
+    }
+    if lt(t.snd_una, ack) && le(ack, t.snd_max) {
         let mut n = ack.wrapping_sub(t.snd_una) as usize
         if t.snd_una == t.iss { n -= 1 }   // SYN の分
-        let fin_acked = t.fin_sent && ack == t.fin_seq.wrapping_add(1)
-        if fin_acked { n -= 1 }
+        let fin_acked = t.fin_ever && ack == t.fin_seq.wrapping_add(1)
+        if fin_acked { n -= 1; t.fin_sent = true }
         if n > t.sendq.len() { n = t.sendq.len() }
         t.sendq.drain_front(n)
         t.snd_una = ack
+        // 時間切れで戻した snd_nxt より先まで確認された（相手が順序の違うものを取っておいた）
+        if lt(t.snd_nxt, ack) { t.snd_nxt = ack }
+        // RTT（再送していないセグメントだけ）
+        if t.rtt_time != 0 && le(t.rtt_seq, ack) {
+            let r = sys.time_ns() - t.rtt_time
+            t.cong.on_rtt(r)
+            t.rtt_time = 0
+        }
         t.retries = 0
-        t.rto = RTO_INIT
-        t.deadline = if t.snd_una != t.snd_nxt { sys.time_ns() + t.rto } else { 0 }
+        t.rto = t.cong.rto()
+        t.deadline = if t.snd_una != t.snd_max { sys.time_ns() + t.rto } else { 0 }
+        if t.state != SYN_RCVD {
+            let fl = flight(t)
+            match t.cong.on_new_ack(ack, n, fl) { AckAction.RetransmitFirst => retransmit_first(t), AckAction.Nothing => {} }
+        }
         if t.state == SYN_RCVD {
             t.state = ESTABLISHED
             let l = t.listener
@@ -275,16 +381,17 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
     }
     let t = &mut st().tcbs[ti]
     if t.state == SYN_RCVD { return }
-    t.snd_wnd = wnd
+    t.snd_wnd = swnd
     // ---- データと FIN ----
     let has_fin = flags & FIN != 0u8
     if !data.is_empty() || has_fin {
-        if seq == t.rcv_nxt && !t.peer_fin {
-            let room = if t.recvq.len() < RCVBUF { RCVBUF - t.recvq.len() } else { 0 }
-            let take = if data.len() < room { data.len() } else { room }
-            t.recvq.extend_from_slice(&data[0..take])
-            t.rcv_nxt = t.rcv_nxt.wrapping_add(take as u32)
-            if has_fin && take == data.len() {
+        if !t.peer_fin {
+            // 順序どおりのものは渡し、先のものは取っておく（欠けが埋まればつなぐ）
+            let room = rcv_room(t)
+            let (got, fin) = t.reasm.input(t.rcv_nxt, seq, data, has_fin, room)
+            t.recvq.extend_from_slice(got.as_slice())
+            t.rcv_nxt = t.rcv_nxt.wrapping_add(got.len() as u32)
+            if fin {
                 t.rcv_nxt = t.rcv_nxt.wrapping_add(1)
                 t.peer_fin = true
                 if t.state == ESTABLISHED { t.state = CLOSE_WAIT }
@@ -292,6 +399,7 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
                 else if t.state == FIN_WAIT2 { t.state = CLOSED; t.deadline = 0 }
             }
         }
+        // 順序の違うものにもすぐ ACK を返す（相手の高速再送のため）
         emit(t, ACK, t.snd_nxt, &[])
     }
     output(t)
@@ -327,11 +435,15 @@ pub fn tick() {
                 if t.state == SYN_SENT { emit(t, SYN, t.iss, &[]) }
                 else if t.state == SYN_RCVD { emit(t, SYN | ACK, t.iss, &[]) }
                 else {
-                    // go-back-N：確認されていないところから送り直す（窓が 0 なら 1 区切り分を送って窓を確かめる）
+                    // go-back-N：確認されていないところから、窓 1 セグメントで送り直す（窓が 0 なら 1 区切り分を送って窓を確かめる）
+                    let fl = flight(t)
+                    let sm = t.snd_max
+                    t.cong.on_timeout(fl, sm)
+                    t.rtt_time = 0
                     t.snd_nxt = t.snd_una
                     if t.fin_sent && le(t.snd_una, t.fin_seq) { t.fin_sent = false }
                     let w = t.snd_wnd
-                    if t.snd_wnd == 0u32 { t.snd_wnd = MSS as u32 }
+                    if t.snd_wnd == 0u32 { t.snd_wnd = t.mss as u32 }
                     t.deadline = 0
                     output(t)
                     t.snd_wnd = w

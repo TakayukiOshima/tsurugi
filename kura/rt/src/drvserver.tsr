@@ -28,6 +28,38 @@ fn maybe_crash(sh: u64) {
     unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
 }
 
+/// 試験用：環境変数 KURA_DEVD_DROP_TCP_PERMILLE（千分率）の割合で、TCP のフレームを両方向で捨てる（輻輳制御の試験）
+static mut DROP_PERMILLE: u64 = 0
+static mut DROPPED: u64 = 0
+static mut RNG: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// TCP（IPv4・IPv6、拡張ヘッダなし）のイーサネットのフレームか
+pub fn is_tcp(f: &[]u8) -> bool {
+    if f.len() < 34 { return false }
+    let ty = ((f[12] as u16) << 8) | (f[13] as u16)
+    if ty == 2048u16 { return f[23] == 6u8 }
+    if ty == 34525u16 && f.len() >= 54 { return f[20] == 6u8 }
+    false
+}
+
+fn drop_it(f: &[]u8) -> bool {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if DROP_PERMILLE == 0 || !is_tcp(f) { return false }
+        RNG ^= RNG << 13
+        RNG ^= RNG >> 7
+        RNG ^= RNG << 17
+        if RNG % 1000 >= DROP_PERMILLE { return false }
+        DROPPED += 1
+        if DROPPED % 25 == 0 {
+            io.puts("devd: test loss: dropped ")
+            io.dec(DROPPED)
+            io.puts(" TCP frames\n")
+        }
+        true
+    }
+}
+
 /// 受信を移して利用者を起こし、送信を移す
 fn service(sh: u64) {
     let mut moved = false
@@ -36,7 +68,7 @@ fn service(sh: u64) {
         match netclient.device_recv() {
             Some(f) => {
                 returned = true
-                if drvshm.push_rx(sh, f.as_slice()) { moved = true }
+                if !drop_it(f.as_slice()) && drvshm.push_rx(sh, f.as_slice()) { moved = true }
                 // SAFETY: 単一スレッド
                 unsafe { FRAMES += 1 }
             }
@@ -47,7 +79,7 @@ fn service(sh: u64) {
     if moved { let _ = sys.signal(server.S_DRV_PEER) }
     maybe_crash(sh)
     while drvshm.tx_pending(sh) && netclient.device_tx_room() {
-        match drvshm.pop_tx(sh) { Some(f) => { let _ = netclient.device_send(f.as_slice()) }, None => break }
+        match drvshm.pop_tx(sh) { Some(f) => { if !drop_it(f.as_slice()) { let _ = netclient.device_send(f.as_slice()) } }, None => break }
     }
 }
 
@@ -67,6 +99,17 @@ pub fn run() -> i32 {
             io.puts("devd: test mode, will crash once after ")
             io.puts(v.as_str())
             io.puts(" frames\n")
+        }
+        None => {}
+    }
+    match std.env.var("KURA_DEVD_DROP_TCP_PERMILLE") {
+        Some(v) => {
+            let n = v.as_str().parse[u64]().unwrap_or(0)
+            // SAFETY: 起動時
+            unsafe { DROP_PERMILLE = if n > 500 { 500 } else { n }; RNG ^= sys.rdtsc() | 1 }
+            io.puts("devd: test mode, dropping ")
+            io.puts(v.as_str())
+            io.puts(" per mille of TCP frames\n")
         }
         None => {}
     }

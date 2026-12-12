@@ -1,0 +1,269 @@
+//! TCP の輻輳制御と順序の違うセグメントの保持（tcp.tsr が使う。システムコールを使わないので Linux の上で試験できる）
+//!
+//! - RTT と再送時間（RFC 6298）：1 往復に 1 つのセグメントで測る（再送したものは測らない：Karn）。
+//!   RTO = SRTT + max(G, 4 × RTTVAR)、200 ミリ秒〜4 秒
+//! - 輻輳制御（RFC 5681・RFC 6582 NewReno）：初めの窓は 10 セグメント（RFC 6928）、スロースタート・輻輳回避、
+//!   重複 ACK 3 つで高速再送と高速回復（部分 ACK では次の欠けを送り直し、回復点まで確認されたら抜ける）、
+//!   時間切れでは窓を 1 セグメントにしてスロースタートから
+//! - 順序の違うセグメント（Reasm）：受信窓の中のものを取っておき、欠けが埋まったらつないで渡す
+
+pub const RTO_INIT: u64 = 300000000
+pub const RTO_MIN: u64 = 200000000
+pub const RTO_MAX: u64 = 4000000000
+/// 時計の細かさ（RFC 6298 の G）
+const CLOCK_G: u64 = 1000000
+
+fn lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
+fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
+
+/// 確認応答を受けたあとにすること
+pub enum AckAction { Nothing, RetransmitFirst }
+
+pub struct Cong {
+    pub mss: usize
+    pub cwnd: usize
+    pub ssthresh: usize
+    pub dupacks: u32
+    /// 回復点（高速回復に入ったときの送った最大の位置）
+    pub recover: u32
+    pub in_recovery: bool
+    pub srtt: u64
+    pub rttvar: u64
+    pub has_rtt: bool
+}
+
+impl Cong {
+    pub fn new(mss: usize, iss: u32) -> Cong {
+        Cong { mss: mss, cwnd: 10 * mss, ssthresh: 1usize << 30, dupacks: 0, recover: iss, in_recovery: false, srtt: 0, rttvar: 0, has_rtt: false }
+    }
+
+    /// RTT の標本（ナノ秒）
+    pub fn on_rtt(&mut self, r: u64) {
+        if !self.has_rtt {
+            self.has_rtt = true
+            self.srtt = r
+            self.rttvar = r / 2
+            return
+        }
+        let diff = if self.srtt > r { self.srtt - r } else { r - self.srtt }
+        self.rttvar = (3 * self.rttvar + diff) / 4
+        self.srtt = (7 * self.srtt + r) / 8
+    }
+
+    /// 再送時間（測る前は RTO_INIT）
+    pub fn rto(&self) -> u64 {
+        if !self.has_rtt { return RTO_INIT }
+        let v = if 4 * self.rttvar > CLOCK_G { 4 * self.rttvar } else { CLOCK_G }
+        let r = self.srtt + v
+        if r < RTO_MIN { RTO_MIN } else if r > RTO_MAX { RTO_MAX } else { r }
+    }
+
+    fn halve(&mut self, flight: usize) {
+        let h = flight / 2
+        self.ssthresh = if h < 2 * self.mss { 2 * self.mss } else { h }
+    }
+
+    /// 新しいデータの確認（acked バイト。flight は確認後の送りっぱなしの量）
+    pub fn on_new_ack(&mut self, ack: u32, acked: usize, flight: usize) -> AckAction {
+        self.dupacks = 0
+        if self.in_recovery {
+            if le(self.recover, ack) {
+                // 回復点まで確認された：窓を ssthresh（送りっぱなしの量＋1 セグメントを超えない）に戻して抜ける
+                let lim = (if flight > self.mss { flight } else { self.mss }) + self.mss
+                self.cwnd = if self.ssthresh < lim { self.ssthresh } else { lim }
+                self.in_recovery = false
+                return AckAction.Nothing
+            }
+            // 部分 ACK：次の欠けを送り直し、確認された分だけ窓を縮めて 1 セグメント分戻す
+            self.cwnd = if self.cwnd > acked { self.cwnd - acked } else { 0 }
+            if acked >= self.mss { self.cwnd += self.mss }
+            if self.cwnd < self.mss { self.cwnd = self.mss }
+            return AckAction.RetransmitFirst
+        }
+        if self.cwnd < self.ssthresh {
+            self.cwnd += if acked < self.mss { acked } else { self.mss }
+        } else {
+            let inc = self.mss * self.mss / self.cwnd
+            self.cwnd += if inc == 0 { 1 } else { inc }
+        }
+        AckAction.Nothing
+    }
+
+    /// 重複 ACK（snd_una と同じで、データも窓の変化もないもの）。高速再送するときは true
+    pub fn on_dupack(&mut self, ack: u32, flight: usize, snd_max: u32) -> bool {
+        self.dupacks += 1
+        if self.in_recovery {
+            // 回復中：届いて抜けた分だけ窓を広げる（新しいデータを送れる）
+            self.cwnd += self.mss
+            return false
+        }
+        if self.dupacks == 3 && lt(self.recover, ack) {
+            self.halve(flight)
+            self.cwnd = self.ssthresh + 3 * self.mss
+            self.recover = snd_max
+            self.in_recovery = true
+            return true
+        }
+        false
+    }
+
+    /// 時間切れ：窓を 1 セグメントに（RFC 5681 の loss window）、回復点を送った最大の位置に
+    pub fn on_timeout(&mut self, flight: usize, snd_max: u32) {
+        self.halve(flight)
+        self.cwnd = self.mss
+        self.in_recovery = false
+        self.dupacks = 0
+        self.recover = snd_max
+    }
+}
+
+/// 順序の違うセグメント：(先頭の位置, データ, FIN つき)
+pub struct Reasm { pub segs: Vec[(u32, Vec[u8], bool)], pub bytes: usize }
+
+const MAX_SEGS: usize = 128
+
+impl Reasm {
+    pub fn new() -> Reasm { Reasm { segs: Vec.new(), bytes: 0 } }
+
+    /// セグメントを受け取る。rcv_nxt から続くデータ（渡すもの）と、FIN まで届いたかを返す。
+    /// room は受信の列の空き（取っておく量もこれに数える）
+    pub fn input(&mut self, rcv_nxt: u32, seq: u32, data: &[]u8, fin: bool, room: usize) -> (Vec[u8], bool) {
+        let mut out = Vec.new()
+        let mut got_fin = false
+        let end = seq.wrapping_add(data.len() as u32)
+        if le(seq, rcv_nxt) {
+            let skip = rcv_nxt.wrapping_sub(seq) as usize
+            if skip <= data.len() {
+                let part = &data[skip..data.len()]
+                let take = if part.len() < room { part.len() } else { room }
+                out.extend_from_slice(&part[0..take])
+                if fin && take == part.len() { got_fin = true }
+            }
+        } else if data.len() > 0 && (self.bytes + data.len() <= room) && self.segs.len() < MAX_SEGS {
+            // 窓の中の先のデータ：同じ位置のものがなければ取っておく
+            let mut dup = false
+            for s in self.segs.iter() { if s.0 == seq && s.1.len() >= data.len() { dup = true } }
+            if !dup && lt(end.wrapping_sub(1), rcv_nxt.wrapping_add(room as u32)) {
+                self.segs.push((seq, Vec.from_slice(data), fin))
+                self.bytes += data.len()
+            }
+            return (out, false)
+        }
+        // 欠けが埋まった：取っておいたものをつなぐ
+        let mut nxt = rcv_nxt.wrapping_add(out.len() as u32)
+        loop {
+            if got_fin { break }
+            let mut found: Option[usize] = None
+            let mut i = 0usize
+            while i < self.segs.len() { if le(self.segs[i].0, nxt) { found = Some(i); break }; i += 1 }
+            let i = match found { Some(i) => i, None => break }
+            let (s, d, f) = self.segs.remove(i)
+            self.bytes -= d.len()
+            let skip = nxt.wrapping_sub(s) as usize
+            if skip > d.len() { continue }
+            let left = if room > out.len() { room - out.len() } else { 0 }
+            let part = &d.as_slice()[skip..d.len()]
+            let take = if part.len() < left { part.len() } else { left }
+            out.extend_from_slice(&part[0..take])
+            nxt = nxt.wrapping_add(take as u32)
+            if f && take == part.len() { got_fin = true }
+        }
+        if got_fin { self.segs = Vec.new(); self.bytes = 0 }
+        (out, got_fin)
+    }
+}
+
+@test
+fn rtt_and_rto() {
+    let mut c = Cong.new(1000, 0)
+    assert(c.rto() == RTO_INIT)
+    c.on_rtt(100000000)
+    assert(c.srtt == 100000000 && c.rttvar == 50000000 && c.rto() == 300000000)
+    c.on_rtt(100000000)
+    assert(c.rttvar == 37500000 && c.rto() == 250000000)
+    let mut k = 0
+    while k < 50 { c.on_rtt(1000000); k += 1 }
+    assert(c.rto() == RTO_MIN)
+    c.on_rtt(30000000000)
+    assert(c.rto() == RTO_MAX)
+}
+
+@test
+fn slow_start_avoidance_and_fast_recovery() {
+    let mss = 1000usize
+    let mut c = Cong.new(mss, 0)
+    assert(c.cwnd == 10 * mss)
+    // スロースタート：確認された分（1 セグメントまで）ずつ
+    let _ = c.on_new_ack(1000, 1000, 9000)
+    let _ = c.on_new_ack(1500, 500, 9000)
+    assert(c.cwnd == 10 * mss + 1500)
+    // 重複 ACK 3 つで高速再送、窓は半分＋3 セグメント
+    assert(!c.on_dupack(1500, 20000, 21500))
+    assert(!c.on_dupack(1500, 20000, 21500))
+    assert(c.on_dupack(1500, 20000, 21500))
+    assert(c.in_recovery && c.ssthresh == 10000 && c.cwnd == 13000 && c.recover == 21500)
+    // 回復中の重複 ACK は窓を広げる。4 つ目以降は再送しない
+    assert(!c.on_dupack(1500, 20000, 21500))
+    assert(c.cwnd == 14000)
+    // 部分 ACK：次の欠けを送り直す
+    match c.on_new_ack(5500, 4000, 16000) { AckAction.RetransmitFirst => {}, AckAction.Nothing => assert(false) }
+    assert(c.in_recovery && c.cwnd == 14000 - 4000 + 1000)
+    // 回復点まで：抜けて ssthresh に
+    match c.on_new_ack(21500, 16000, 0) { AckAction.Nothing => {}, AckAction.RetransmitFirst => assert(false) }
+    assert(!c.in_recovery && c.cwnd == 2000)
+    c.cwnd = 10000
+    // 輻輳回避：1 往復（窓 1 つ分の確認）で約 1 セグメント
+    let mut n = 0
+    while n < 10 { let _ = c.on_new_ack(22500 + n as u32 * 1000, 1000, 9000); n += 1 }
+    assert(c.cwnd >= 10900 && c.cwnd <= 11000)
+    // 時間切れ：1 セグメントから
+    c.on_timeout(8000, 40000)
+    assert(c.cwnd == mss && c.ssthresh == 4000 && c.recover == 40000)
+    // 回復点より前の重複 ACK では高速再送しない（時間切れの再送で起きる重複）
+    let mut d = 0
+    while d < 3 { assert(!c.on_dupack(30000, 8000, 40000)); d += 1 }
+    // 番号の折り返しをまたいでも比べられる
+    let mut w = Cong.new(mss, 4294967000u32)
+    let mut e = 0
+    let mut hit = false
+    while e < 3 { if w.on_dupack(500, 10000, 9000) { hit = true }; e += 1 }
+    assert(hit && w.recover == 9000)
+}
+
+@test
+fn reassembly_holds_out_of_order_segments() {
+    let mut r = Reasm.new()
+    // 100 から 3 つ：200・300 が先に届く
+    let (o, f) = r.input(100, 200, &[2u8; 100], false, 10000)
+    assert(o.is_empty() && !f && r.bytes == 100)
+    let (o, _) = r.input(100, 300, &[3u8; 50], true, 10000)
+    assert(o.is_empty() && r.segs.len() == 2)
+    // 同じものの再送は取っておかない
+    let _ = r.input(100, 300, &[3u8; 50], true, 10000)
+    assert(r.segs.len() == 2)
+    // 欠けが埋まると、つないで FIN まで
+    let (o, f) = r.input(100, 100, &[1u8; 100], false, 10000)
+    assert(o.len() == 250 && o[0] == 1u8 && o[100] == 2u8 && o[249] == 3u8 && f && r.bytes == 0)
+    // 重なった再送：先頭の重なりを除く
+    let mut q = Reasm.new()
+    let (o, _) = q.input(150, 100, &[9u8; 100], false, 10000)
+    assert(o.len() == 50)
+    // 全部古いもの
+    let (o, _) = q.input(150, 0, &[9u8; 100], false, 10000)
+    assert(o.is_empty())
+    // 空きを超える先のデータは取っておかない
+    let (o, _) = q.input(150, 200, &[9u8; 100], false, 80)
+    assert(o.is_empty() && q.segs.is_empty())
+    // 重なり合う取っておいたもの
+    let mut z = Reasm.new()
+    let _ = z.input(0, 10, &[1u8; 20], false, 1000)
+    let _ = z.input(0, 20, &[2u8; 20], false, 1000)
+    let (o, _) = z.input(0, 0, &[0u8; 10], false, 1000)
+    assert(o.len() == 40 && o[9] == 0u8 && o[10] == 1u8 && o[29] == 1u8 && o[30] == 2u8 && z.bytes == 0)
+    // 番号の折り返しをまたぐ
+    let mut w = Reasm.new()
+    let base = 4294967246u32
+    let _ = w.input(base, base.wrapping_add(50), &[5u8; 60], false, 1000)
+    let (o, _) = w.input(base, base, &[4u8; 50], false, 1000)
+    assert(o.len() == 110 && o[50] == 5u8)
+}
