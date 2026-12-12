@@ -29,7 +29,8 @@ PROFILES = {
     "test": (PROGRAMS, EXTRA, 512, []),
     # kura_rt（標準ライブラリのランタイム）の動作確認
     # Tsumugi（P2P 分散 AI OS）。シリアルコンソールがチャットの画面になる
-    "tsumugi": (BASE + [("tsumugi.elf", "apps/tsumugi")],
+    # virtio-net・virtio-blk はデバイスサーバ（devd、MSI-X の割込み）が扱い、Tsumugi とは共有の領域でやり取りする
+    "tsumugi": (BASE + [("devd.elf", "apps/devd"), ("tsumugi.elf", "apps/tsumugi")],
                 [("policy.toml", "profiles/tsumugi/policy.toml"), ("tsumugi.args", "profiles/tsumugi/tsumugi.args"),
                  ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
                  ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")]

@@ -1,0 +1,77 @@
+//! デバイスサーバ（policy で driver = true。apps/devd）の本体：virtio-net と virtio-blk を扱い、利用者（kind = "driver" の
+//! caps を持つサーバ）と共有の領域（drvshm.tsr）でやり取りする。
+//!
+//! - 受信：virtio-net が MSI-X の割込み（ベクタ server.info().irq_vector）を出すと、カーネルが自分の Notification を
+//!   badge 1 で鳴らす。Notification は自分のスレッドに結び付けてあるため、Endpoint で要求を待っている間でも起きる。
+//!   届いたフレームを受信リングに移し、利用者の Notification を鳴らす。受信リングがいっぱいなら virtio のバッファを
+//!   返さずに待つ（利用者が取ると badge 2 で起こされる）。
+//! - 送信：利用者が送信リングに置いて badge 2 で鳴らす。virtio-net の送信の待ち行列へ移す。
+//! - ディスク：利用者の Call（drvshm.BLK_*）を受けて virtio-blk に読み書きさせ、返事をする。
+//! - 割込みが使えなければ（MSI-X がない・写せない）1 ミリ秒ごとに見に行く。使えても、取りこぼしに備えて 100 ミリ秒ごとに見る
+
+use kura_libos.{io, sys, server}
+use kura_abi
+use kura_rt.{netclient, blk, drvshm}
+
+/// 受信を移して利用者を起こし、送信を移す
+fn service(sh: u64) {
+    let mut moved = false
+    let mut returned = false
+    while !drvshm.rx_full(sh) {
+        match netclient.device_recv() {
+            Some(f) => { returned = true; if drvshm.push_rx(sh, f.as_slice()) { moved = true } }
+            None => break,
+        }
+    }
+    if returned { netclient.device_rx_done() }
+    if moved { let _ = sys.signal(server.S_DRV_PEER) }
+    while drvshm.tx_pending(sh) && netclient.device_tx_room() {
+        match drvshm.pop_tx(sh) { Some(f) => { let _ = netclient.device_send(f.as_slice()) }, None => break }
+    }
+}
+
+/// デバイスを用意して、要求と割込みを待ち続ける
+pub fn run() -> i32 {
+    let info = server.info()
+    let sh = info.drv_shared_va
+    if info.drv_role != server.ROLE_DRIVER || sh == 0 {
+        io.puts("devd: not configured as a device server (policy: driver = true)\n")
+        return 1
+    }
+    // DMA の領域（virtio-net と virtio-blk）は _start（start.tsr）が先に用意した
+    let net = netclient.init_device(info.irq_vector)
+    blk.init_device()
+    let mac = if net { netclient.mac_raw() } else { [0u8; 6] }
+    drvshm.publish(sh, &mac, blk.sectors(), blk.flushes())
+    if net {
+        io.puts("devd: virtio-net up, mac ")
+        io.puts(netclient.fmt_mac(&mac).as_str())
+        if netclient.device_irq() {
+            io.puts(" (MSI-X vector 0x")
+            io.puts(format("{:x}", info.irq_vector).as_str())
+            io.puts(")\n")
+        } else { io.puts(" (polling)\n") }
+    }
+    // 利用者が先に待っていれば起こす
+    let _ = sys.signal(server.S_DRV_PEER)
+    let tick: u64 = if netclient.device_irq() { 100_000_000 } else { 1_000_000 }
+    let mut seen_irq = false
+    let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
+    loop {
+        if r.err() == kura_abi.OK && r.label() != 0 {
+            // ディスクの要求（Call）
+            let res = blk.serve(sh, r.label(), r.rdx, r.r8)
+            if net { service(sh) }
+            let _ = sys.reply(server.S_REPLY, 0, 1, [res, 0, 0, 0])
+            r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
+            continue
+        }
+        // 割込み（badge 1）・利用者の合図（badge 2）・時間切れ
+        if r.err() == kura_abi.OK && r.badge() & 1 != 0 && !seen_irq {
+            seen_irq = true
+            io.puts("devd: first interrupt from virtio-net\n")
+        }
+        if net { service(sh) }
+        r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
+    }
+}

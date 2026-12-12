@@ -229,6 +229,14 @@ pub fn wait(ntfn: u64) -> (u64, u64) {
     (r.rax, r.rdi)
 }
 
+/// Notification を待つ（timeout_ns 経っても来なければ E_TIMEOUT）
+pub fn wait_timeout(ntfn: u64, timeout_ns: u64) -> (u64, u64) {
+    let mut r = Regs.new(kura_abi.SYS_RECV, ntfn, 0)
+    r.r13 = timeout_ns
+    syscall(&mut r)
+    (r.rax, r.rdi)
+}
+
 pub fn yield_now() {
     let mut r = Regs.new(kura_abi.SYS_YIELD, 0, 0)
     syscall(&mut r)

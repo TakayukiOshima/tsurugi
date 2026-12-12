@@ -1,8 +1,11 @@
 //! virtio-blk（PCI、virtio 1.0 の modern）のドライバ。1 本の待ち行列で、要求は 1 つずつ同期して処理する（ポーリング）。
-//! 読み書きは 512 バイトのセクタ単位。VIRTIO_BLK_F_FLUSH があれば flush でホストのディスクまで書かせる
+//! 読み書きは 512 バイトのセクタ単位。VIRTIO_BLK_F_FLUSH があれば flush でホストのディスクまで書かせる。
+//! policy で caps に kind = "driver" を持つサーバでは、ディスクはデバイスサーバ（apps/devd）が扱い、ここからは
+//! Call（drvshm.BLK_*）で頼む。データは共有の領域（drvshm.tsr）を通す
 
 use kura_rt.dev.{r8, r16, r32, r64, w8, w16, w32, w64}
 use kura_libos.{io, sys}
+use kura_abi
 
 const QN: u64 = 16
 /// 1 回の要求で運べる大きさ（DMA の領域の後ろ半分）
@@ -11,7 +14,7 @@ const T_IN: u32 = 0
 const T_OUT: u32 = 1
 const T_FLUSH: u32 = 4
 
-struct Disk { common: u64, notify: u64, va: u64, pa: u64, sectors: u64, flush: bool, avail: u16, used: u16 }
+struct Disk { shared: u64, common: u64, notify: u64, va: u64, pa: u64, sectors: u64, flush: bool, avail: u16, used: u16 }
 
 static mut DISK: u64 = 0
 
@@ -24,7 +27,29 @@ pub fn present() -> bool { disk().is_some() }
 /// 大きさ（512 バイトのセクタの数）
 pub fn sectors() -> u64 { match disk() { Some(d) => d.sectors, None => 0 } }
 
+/// FLUSH でホストのディスクまで書かせられるか
+pub fn flushes() -> bool { match disk() { Some(d) => d.flush, None => false } }
+
 pub fn init() {
+    let info = kura_libos.server.info()
+    if info.drv_role == kura_libos.server.ROLE_CLIENT {
+        let sh = info.drv_shared_va
+        if !kura_rt.drvshm.ready(sh) || kura_rt.drvshm.disk_sectors(sh) == 0 { return }
+        let sectors = kura_rt.drvshm.disk_sectors(sh)
+        let d = Disk { shared: sh, common: 0, notify: 0, va: 0, pa: 0, sectors: sectors, flush: kura_rt.drvshm.disk_flush(sh), avail: 0, used: 0 }
+        // SAFETY: 起動時に 1 回だけ
+        unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
+        io.puts("kura_rt: disk via device server, ")
+        io.dec(sectors / 2048)
+        io.puts(" MiB\n")
+        return
+    }
+    if info.drv_role == kura_libos.server.ROLE_DRIVER { return }
+    init_device()
+}
+
+/// virtio-blk を用意する（デバイスサーバと、devices = true のサーバ）
+pub fn init_device() {
     let v = match kura_rt.pci.virtio(4162u16) { Some(v) => v, None => return }
     let common = v.common
     let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for virtio-blk\n"); return } }
@@ -52,7 +77,7 @@ pub fn init() {
     w16(common + 28, 1u16)
     w8(common + 20, 15u8)
     let sectors = r64(v.devcfg)
-    let d = Disk { common: common, notify: v.notify + off * (v.mult as u64), va: dva, pa: dpa, sectors: sectors, flush: flush, avail: 0, used: 0 }
+    let d = Disk { shared: 0, common: common, notify: v.notify + off * (v.mult as u64), va: dva, pa: dpa, sectors: sectors, flush: flush, avail: 0, used: 0 }
     // SAFETY: 起動時に 1 回だけ
     unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
     io.puts("kura_rt: virtio-blk up, ")
@@ -94,10 +119,49 @@ fn request(d: &mut Disk, ty: u32, sector: u64, len: usize, write: bool) -> bool 
     r8(status) == 0u8
 }
 
+/// デバイスサーバに頼む（データは共有の領域の BLK_DATA から）
+fn remote(label: u64, sector: u64, count: u64) -> bool {
+    let r = sys.call(kura_libos.server.S_DRV_EP, label, 2, [sector, count, 0, 0])
+    r.err() == kura_abi.OK && r.rdx == kura_abi.OK
+}
+
+/// デバイスサーバ：利用者の要求を処理する（データは共有の領域 sh の BLK_DATA）。返事の値（OK かエラー）
+pub fn serve(sh: u64, label: u64, sector: u64, count: u64) -> u64 {
+    let d = match disk() { Some(d) => d, None => return kura_abi.E_ILLEGAL_OPERATION }
+    let len = count * 512
+    if len > kura_rt.drvshm.BLK_MAX as u64 || sector + count > d.sectors || sector + count < sector { return kura_abi.E_RANGE }
+    let stage = sh + kura_rt.drvshm.BLK_DATA
+    let ok = if label == kura_rt.drvshm.BLK_READ {
+        let r = request(d, T_IN, sector, len as usize, false)
+        // SAFETY: どちらも len バイト以上ある（DMA の後ろ半分と共有の領域）
+        if r { unsafe { std.intrinsics.copy_nonoverlapping((d.va + MAX_IO as u64) as *const u8, stage as *mut u8, len as usize) } }
+        r
+    } else if label == kura_rt.drvshm.BLK_WRITE {
+        // SAFETY: 同上
+        unsafe { std.intrinsics.copy_nonoverlapping(stage as *const u8, (d.va + MAX_IO as u64) as *mut u8, len as usize) }
+        request(d, T_OUT, sector, len as usize, true)
+    } else if label == kura_rt.drvshm.BLK_FLUSH {
+        if d.flush { request(d, T_FLUSH, 0, 0, false) } else { true }
+    } else { return kura_abi.E_ILLEGAL_OPERATION }
+    if ok { kura_abi.OK } else { kura_abi.E_FAILED_LOOKUP }
+}
+
 /// sector から count セクタを読む
 pub fn read(sector: u64, count: u64) -> Option[Vec[u8]] {
     let d = disk()?
     if sector + count > d.sectors { return None }
+    if d.shared != 0 {
+        let mut out = Vec.new()
+        let mut done = 0u64
+        while done < count {
+            let n = { let left = count - done; let m = (kura_rt.drvshm.BLK_MAX / 512) as u64; if left > m { m } else { left } }
+            if !remote(kura_rt.drvshm.BLK_READ, sector + done, n) { return None }
+            // SAFETY: デバイスサーバが共有の領域に n セクタ書いた
+            unsafe { out.extend_from_slice(std.intrinsics.slice_from_raw_parts((d.shared + kura_rt.drvshm.BLK_DATA) as *const u8, (n * 512) as usize)) }
+            done += n
+        }
+        return Some(out)
+    }
     let mut out = Vec.new()
     let mut done = 0u64
     while done < count {
@@ -115,6 +179,17 @@ pub fn read(sector: u64, count: u64) -> Option[Vec[u8]] {
 pub fn write(sector: u64, data: &[]u8) -> bool {
     let d = match disk() { Some(d) => d, None => return false }
     if data.len() % 512 != 0 || sector + (data.len() / 512) as u64 > d.sectors { return false }
+    if d.shared != 0 {
+        let mut off = 0usize
+        while off < data.len() {
+            let n = if data.len() - off > kura_rt.drvshm.BLK_MAX { kura_rt.drvshm.BLK_MAX } else { data.len() - off }
+            // SAFETY: 共有の領域の BLK_DATA から BLK_MAX バイト
+            unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr().add(off), (d.shared + kura_rt.drvshm.BLK_DATA) as *mut u8, n) }
+            if !remote(kura_rt.drvshm.BLK_WRITE, sector + (off / 512) as u64, (n / 512) as u64) { return false }
+            off += n
+        }
+        return true
+    }
     let mut off = 0usize
     while off < data.len() {
         let n = if data.len() - off > MAX_IO { MAX_IO } else { data.len() - off }
@@ -130,5 +205,6 @@ pub fn write(sector: u64, data: &[]u8) -> bool {
 pub fn flush() -> bool {
     let d = match disk() { Some(d) => d, None => return false }
     if !d.flush { return true }
+    if d.shared != 0 { return remote(kura_rt.drvshm.BLK_FLUSH, 0, 0) }
     request(d, T_FLUSH, 0, 0, false)
 }

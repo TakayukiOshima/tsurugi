@@ -10,6 +10,22 @@ restart = "always"
 audit_ring = true
 caps = []
 
+# デバイスサーバ：virtio-net（MSI-X の割込み）と virtio-blk を扱う（PCI の設定空間・BAR・DMA）。
+# 落ちても作り直し、共有の領域のリングの続きから動く
+[[server]]
+name = "devd"
+image = "devd.elf"
+priority = 190
+budget_us = 2000
+period_us = 10000
+memory_mib = 32
+heap_mib = 4
+stack_mib = 2
+devices = true
+driver = true
+restart = "always"
+caps = []
+
 [[server]]
 name = "tsumugi"
 image = "tsumugi.elf"
@@ -20,9 +36,8 @@ memory_mib = 128
 heap_mib = 96
 stack_mib = 8
 initrd = true
-# virtio-net を直接扱う（PCI の設定空間・BAR・DMA）
-devices = true
 # アプリ（Kura 用の ELF）を子プロセスとして動かす
 spawn_mib = 64
 restart = "always"
-caps = []
+# ネットワークとディスクはデバイスサーバ経由（共有の領域・Notification・ディスクの要求の Endpoint）
+caps = [{ to = "devd", kind = "driver" }]

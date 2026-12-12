@@ -17,6 +17,15 @@ pub const S_SCHED_CONTROL: u64 = 9
 pub const S_SPAWN_UNTYPED: u64 = 10
 /// 子プロセスだけ：親への Endpoint（終了の知らせ）
 pub const S_PARENT: u64 = 11
+/// デバイスサーバ（driver = true）とその利用者（caps の kind = "driver"）の間の連絡：
+/// 自分が待つ Notification（デバイスサーバでは割込みと利用者からの合図、利用者ではデバイスサーバからの合図）
+pub const S_DRV_NTFN: u64 = 12
+/// 相手の Notification（合図を送るだけ）
+pub const S_DRV_PEER: u64 = 13
+/// 利用者だけ：デバイスサーバの Endpoint（ディスクの読み書きの要求）
+pub const S_DRV_EP: u64 = 14
+/// デバイスサーバだけ：割込みの IRQHandler（root が Notification に結び付け済み）
+pub const S_IRQ_HANDLER: u64 = 15
 /// devices = true のサーバ：デバイス Untyped の先頭のスロット
 pub const S_DEVICE_UNTYPED: u64 = 32
 /// ポリシーの caps に書いたケイパビリティが、ここから順に並ぶ
@@ -29,6 +38,15 @@ pub const SERVER_CNODE_BITS: u64 = 12
 pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
 /// initrd を読取専用で写す位置（ファイルサーバなど）
 pub const INITRD_VA: u64 = 0x0000_7FFE_0000_0000
+/// デバイスサーバと利用者が共有する領域（2 MiB）を写す位置
+pub const DRV_SHARED_VA: u64 = 0x0000_7FFC_0000_0000
+pub const DRV_SHARED_LEN: u64 = 2097152
+/// デバイスサーバの割込みのベクタ（MSI-X。DRV_VECTOR から利用者の数だけでなく、デバイスごとに 1 つ）
+pub const DRV_VECTOR: u64 = 0x40
+/// drv_role の値
+pub const ROLE_NONE: u64 = 0
+pub const ROLE_DRIVER: u64 = 1
+pub const ROLE_CLIENT: u64 = 2
 /// 監査リングを写す位置（監査サーバ）
 pub const AUDIT_RING_VA: u64 = 0x0000_7FFD_0000_0000
 /// ヒープを写す位置（2 MiB の Frame を並べる）
@@ -63,6 +81,11 @@ pub struct ServerInfo {
     /// 子プロセスだけ：親と共有する領域（引数・環境変数・ファイル・結果の受け渡し）
     pub child_region_va: u64
     pub child_region_len: u64
+    /// デバイスサーバとの関係（ROLE_*）と、共有する領域（なければ 0）
+    pub drv_role: u64
+    pub drv_shared_va: u64
+    /// デバイスサーバだけ：割込みのベクタ（MSI-X のメッセージに書く。なければ 0）
+    pub irq_vector: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

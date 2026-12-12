@@ -1,0 +1,110 @@
+//! デバイスサーバ（apps/devd）と利用者（Tsumugi など）が共有する 2 MiB の領域の形。root task が両方の同じ仮想アドレス
+//! （server.DRV_SHARED_VA）に写し、どちらが再起動しても同じ物理メモリを渡す。
+//!
+//! | 位置 | 中身 |
+//! |---|---|
+//! | 0x0 | MAGIC（デバイスサーバが用意できたら書く） |
+//! | 0x8 | MAC アドレス（6 バイト） |
+//! | 0x10 | rx_head（デバイスサーバが置いた数）・rx_tail（利用者が取った数） |
+//! | 0x18 | tx_head（利用者が置いた数）・tx_tail（デバイスサーバが取った数） |
+//! | 0x20 | ディスクの大きさ（512 バイトのセクタの数。なければ 0）・FLUSH の有無 |
+//! | 0x1000 | 受信リング（2048 バイト × 256：先頭 4 バイトが長さ、続けてイーサネットのフレーム） |
+//! | 0x81000 | 送信リング（同じ形） |
+//! | 0x101000 | ディスクの読み書きのデータ（1 回の要求で最大 BLK_MAX バイト） |
+//!
+//! 数は u32 で数え続け（あふれたら 0 に戻る）、リングの位置は数 % 256。片方だけが書く欄を分けてあるため、
+//! ロックは要らない（x86 の書き込み順序のとおり、中身を書いてから数を進める）
+
+use kura_rt.dev.{r32, w32, r64, w64, r8, w8}
+
+pub const MAGIC: u32 = 0x4B44_5256
+const RING: u64 = 256
+const SLOT: u64 = 2048
+const RX: u64 = 0x1000
+const TX: u64 = 0x81000
+pub const BLK_DATA: u64 = 0x101000
+/// 1 回のディスクの要求で運べる大きさ
+pub const BLK_MAX: usize = 524288
+
+/// ディスクの要求（Call のラベル）：MR0 = セクタ、MR1 = セクタの数。返事の MR0 は OK かエラー
+pub const BLK_READ: u64 = 0x0D01
+pub const BLK_WRITE: u64 = 0x0D02
+pub const BLK_FLUSH: u64 = 0x0D03
+
+pub fn ready(sh: u64) -> bool { sh != 0 && r32(sh) == MAGIC }
+
+pub fn mac(sh: u64) -> [6]u8 {
+    let mut m = [0u8; 6]
+    let mut i = 0u64
+    while i < 6 { m[i as usize] = r8(sh + 8 + i); i += 1 }
+    m
+}
+
+/// デバイスサーバ：MAC とディスクを書いてから MAGIC を書く
+pub fn publish(sh: u64, mac: &[6]u8, sectors: u64, flush: bool) {
+    let mut i = 0u64
+    while i < 6 { w8(sh + 8 + i, mac[i as usize]); i += 1 }
+    w64(sh + 0x20, sectors)
+    w32(sh + 0x28, if flush { 1u32 } else { 0u32 })
+    w32(sh, MAGIC)
+}
+
+pub fn disk_sectors(sh: u64) -> u64 { r64(sh + 0x20) }
+pub fn disk_flush(sh: u64) -> bool { r32(sh + 0x28) != 0u32 }
+
+fn push(sh: u64, ring: u64, head: u64, tail: u64, frame: &[]u8) -> bool {
+    let h = r32(sh + head)
+    let t = r32(sh + tail)
+    if h.wrapping_sub(t) as u64 >= RING || frame.len() as u64 > SLOT - 4 { return false }
+    let s = sh + ring + ((h as u64) % RING) * SLOT
+    // SAFETY: s から SLOT バイトは共有の領域の中
+    unsafe { std.intrinsics.copy_nonoverlapping(frame.as_ptr(), (s + 4) as *mut u8, frame.len()) }
+    w32(s, frame.len() as u32)
+    w32(sh + head, h.wrapping_add(1u32))
+    true
+}
+
+fn pop(sh: u64, ring: u64, head: u64, tail: u64) -> Option[Vec[u8]] {
+    let h = r32(sh + head)
+    let t = r32(sh + tail)
+    if h == t { return None }
+    let s = sh + ring + ((t as u64) % RING) * SLOT
+    let len = r32(s) as u64
+    let f = if len <= SLOT - 4 {
+        // SAFETY: 同上
+        unsafe { Vec.from_slice(std.intrinsics.slice_from_raw_parts((s + 4) as *const u8, len as usize)) }
+    } else { Vec.new() }
+    w32(sh + tail, t.wrapping_add(1u32))
+    Some(f)
+}
+
+/// 受信リング：デバイスサーバが置き、利用者が取る
+pub fn push_rx(sh: u64, frame: &[]u8) -> bool { push(sh, RX, 0x10, 0x14, frame) }
+pub fn pop_rx(sh: u64) -> Option[Vec[u8]] { pop(sh, RX, 0x10, 0x14) }
+pub fn rx_full(sh: u64) -> bool { r32(sh + 0x10).wrapping_sub(r32(sh + 0x14)) as u64 >= RING }
+/// 送信リング：利用者が置き、デバイスサーバが取る
+pub fn push_tx(sh: u64, frame: &[]u8) -> bool { push(sh, TX, 0x18, 0x1C, frame) }
+pub fn pop_tx(sh: u64) -> Option[Vec[u8]] { pop(sh, TX, 0x18, 0x1C) }
+pub fn tx_pending(sh: u64) -> bool { r32(sh + 0x18) != r32(sh + 0x1C) }
+
+@test
+fn rings_wrap_and_reject_when_full() {
+    let mem: Vec[u8] = Vec.repeat_value(0u8, 0x200000)
+    let sh = mem.as_ptr() as u64
+    assert(!ready(sh))
+    publish(sh, &[2u8, 0u8, 0u8, 0u8, 0u8, 1u8], 2048, true)
+    assert(ready(sh) && mac(sh)[5] == 1u8 && disk_sectors(sh) == 2048 && disk_flush(sh))
+    let mut round = 0
+    while round < 3 {
+        let mut i = 0u64
+        while i < RING { assert(push_rx(sh, &[i as u8, 7u8])); i += 1 }
+        assert(rx_full(sh) && !push_rx(sh, &[1u8]))
+        i = 0
+        while i < RING { let f = pop_rx(sh).unwrap(); assert(f[0] == i as u8 && f.len() == 2); i += 1 }
+        assert(pop_rx(sh).is_none())
+        round += 1
+    }
+    assert(!push_tx(sh, Vec.repeat_value(0u8, SLOT as usize).as_slice()))
+    assert(push_tx(sh, &[9u8]) && tx_pending(sh))
+    assert(pop_tx(sh).unwrap()[0] == 9u8 && !tx_pending(sh))
+}

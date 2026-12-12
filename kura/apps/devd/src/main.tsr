@@ -1,0 +1,7 @@
+//! デバイスサーバ：virtio-net（MSI-X の割込み）と virtio-blk を扱い、利用者（Tsumugi）と共有の領域・IPC でやり取りする。
+//! 中身は kura_rt.drvserver。policy で driver = true・devices = true にし、利用者の caps に { to = "devd", kind = "driver" } を書く。
+//! 落ちても root task が作り直し、共有の領域のリングの続きから動く
+
+fn main() {
+    std.process.exit(kura_rt.drvserver.run())
+}

@@ -91,12 +91,12 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-05 | ○ | 4 KiB / 2 MiB ページ、ページテーブル操作、Frame の受け渡しによる共有メモリ、ページフォールトの fault_handler への転送 |
 | FR-06 | ○ | カーネルは起動後に動的確保をしない（オブジェクトはすべて Untyped から retype）。言語側で `std = "core"` によりヒープを禁止 |
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
-| FR-08 | △ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。実デバイスのドライバはない |
+| FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
 | FR-10 | × | コアごとのデータ構造（最大 64）は用意済み。AP の起動と NUMA は未実装 |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
-| FR-22 | × | virtio・NVMe ドライバ |
+| FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
 | FR-23 | × | TCP/IP スタック（net サーバは待受権の管理のみ） |
 | FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
 | FR-25 | × | Linux 互換レイヤ |
@@ -146,7 +146,7 @@ python3 kura/tools/kura.py persist
 
 **永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
 Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
-サーバは policy.toml の `devices = true` で virtio-blk を使います。Tsumugi のノードの鍵・入れたアプリ・アプリのデータは再起動後も残ります。
+`smoke` ではサーバが policy.toml の `devices = true` で virtio-blk を直接使い、`tsumugi` ではデバイスサーバ（`devd`）経由で使います。Tsumugi のノードの鍵・入れたアプリ・アプリのデータは再起動後も残ります。
 `persist` は新しい 8 MiB のディスクで `rtsmoke` を 3 回起動し、毎回、前の起動で書いたもの（書き直したファイル・開いたファイルへの書込み・名前の変更・削除・ディレクトリごとの削除・
 initrd のファイルの上書きと削除・/tmp から移したもの）が残り、/tmp の下が残らないことと、領域の切り替えが起きても残ることを確かめます。
 
@@ -164,9 +164,10 @@ HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに
 | 層 | 内容 |
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。サーバは 1 スレッドで、CPU の数を 1 と答える（std.thread でスレッドは作れない。推論エンジンの行列計算などは 1 スレッドで動く） |
-| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
-| `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。virtio-net と virtio-blk が使う |
-| `rt/src/blk.tsr` | virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング） |
+| `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者とは root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と 2 つの Notification でやり取りする。落ちても root が作り直し、リングの続きから動く |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
+| `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
+| `rt/src/blk.tsr` | virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
 | `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する |
 | `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
 | `rt/src/tcp.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
@@ -177,7 +178,7 @@ HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに
 | `rt/src/sock.tsr` | POSIX のソケット（AF_INET・AF_INET6、SOCK_DGRAM・SOCK_STREAM。AF_INET6 のソケットは IPv4 にも使える）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
 | `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
 | `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
-| `profiles/tsumugi/` | policy.toml（`heap_mib`・`stack_mib`・`devices`）、引数・環境変数、台本 |
+| `profiles/tsumugi/` | policy.toml（デバイスサーバ `devd` と、それを `kind = "driver"` で使う `tsumugi`。`heap_mib`・`stack_mib`）、引数・環境変数、台本 |
 
 カーネルと root task に足したもの：
 
@@ -194,6 +195,8 @@ HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
+| policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（1 つまで）。root は起動時に共有の領域（2 MiB）・2 つの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）を作って持ち続け、両方の同じアドレス（`DRV_SHARED_VA`）に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者への合図・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2）・ディスクの要求の Endpoint を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`） |
+| `sys.wait_timeout` | タイムアウト付きの Notification の待ち（カーネルは SYS_RECV の R13 をそのまま使う） |
 
 ブートローダの ACPI 2.0 の GUID の誤り（末尾 2 バイト）も直しました。
 
@@ -244,8 +247,10 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - TCP は順序の違うセグメントを捨てる（再送を待つ）ため、損失の多い回線では遅くなります。輻輳制御はなく、送る量は相手の窓（最大 64 KiB）で決まります
 - ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）。保存するデータは暗号化せず、マスター鍵も TPM で封印せずにディスクに置きます
 - ディスクへの書込みは 1 つずつ同期して行い、flush するまではホストのキャッシュにあります（flush の前に電源が切れると、最後の数件の変更は失われることがあります）
-- コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
-- 割込みを使わずポーリングで待つため、待っている間も CPU を使います
+- コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
+- デバイスサーバは 1 つ、利用者も 1 つです。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
+- `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
+- IOMMU がないため、デバイスサーバ（とそれが扱うデバイスの DMA）は物理メモリのどこにでも書けます
 
 ## 詳細設計書との違い
 
@@ -263,6 +268,6 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、ネットワークとディスクのドライバの専用サーバへの分離、保存データの暗号化と TPM での鍵の封印、
+SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
 子プロセスの同時実行（今は 1 つずつ。親は待たずに進められる）、ルータ広告による IPv6 のアドレスの設定、TCP の輻輳制御と順序の違うセグメントの保持、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

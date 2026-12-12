@@ -32,6 +32,8 @@ pub struct Server {
     pub test_privileges: bool
     /// デバイスを直接扱うサーバ（自分の VSpace、DMA 用の Untyped、デバイス Untyped を渡す）
     pub devices: bool
+    /// デバイスサーバ（割込みを受け、kind = "driver" の宛先になる）
+    pub driver: bool
     /// 子プロセス（Tsumugi のアプリ）を作るための Untyped の大きさ（MiB、0 なら作れない）
     pub spawn_mib: u64
     pub caps: [MAX_CAPS]CapSpec
@@ -45,9 +47,16 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, heap_mib: 0, stack_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, devices: false, spawn_mib: 0,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, devices: false, driver: false, spawn_mib: 0,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
+}
+
+fn same(a: &[]u8, b: &[]u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0
+    while i < a.len() { if a[i] != b[i] { return false }; i += 1 }
+    true
 }
 
 pub fn eq(a: &[]u8, b: &str) -> bool {
@@ -224,6 +233,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "audit_ring") { s.audit_ring = x }
                 else if eq(k, "test_privileges") { s.test_privileges = x }
                 else if eq(k, "devices") { s.devices = x }
+                else if eq(k, "driver") { s.driver = x }
                 else { return Err(p.line) }
             }
             Val.Arr => {
@@ -253,6 +263,26 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
         i += 1
     }
     if ndev > 1 { return Err(0) }
+    // デバイスサーバは devices を持つこと。kind = "driver" の宛先はデバイスサーバで、利用者は 1 つだけ
+    let mut nclient = 0
+    i = 0
+    while i < n {
+        if out[i].driver && !out[i].devices { return Err(0) }
+        let mut k = 0
+        while k < out[i].ncaps {
+            if eq(out[i].caps[k].kind, "driver") {
+                nclient += 1
+                if out[i].devices || out[i].driver { return Err(0) }
+                let mut ok = false
+                let mut j = 0
+                while j < n { if out[j].driver && out[j].name.len() == out[i].caps[k].to.len() && same(out[j].name, out[i].caps[k].to) { ok = true }; j += 1 }
+                if !ok { return Err(0) }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    if nclient > 1 { return Err(0) }
     Ok(n)
 }
 

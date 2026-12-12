@@ -500,6 +500,10 @@ def main():
     vm = Proc("kura", kura.qemu_cmd())
     lin = None
     try:
+        # ネットワークとディスクはデバイスサーバ（devd）が MSI-X の割込みで扱い、Tsumugi は共有の領域でやり取りする
+        vm.expect(r"devd: virtio-net up, mac \S+ \(MSI-X vector 0x40\)", 600)
+        vm.expect(r"kura_rt: network via device server", 60)
+        vm.expect(r"kura_rt: disk via device server", 60)
         m = vm.expect(r"\[ready\] id=(\w+) port=47100", 600)
         kura_id = m.group(1)
         print("ok   boot: Tsumugi on Kura is ready (id %s)" % kura_id, flush=True)
@@ -513,7 +517,9 @@ def main():
         # 接続（Noise XX の相互認証）
         lin.expect(r"\[conn\] %s 127\.0\.0\.1:47100 tsumugi" % kura_id, 180)
         vm.expect(r"\[conn\] %s 10\.0\.2\.2:\d+ tsumugi" % lin_id, 180)
-        print("ok   connect: Linux <-> Kura (Noise XX over virtio-net and UDP/IP)", flush=True)
+        if not any("devd: first interrupt from virtio-net" in l for l in vm.lines):
+            vm.expect(r"devd: first interrupt from virtio-net", 60)
+        print("ok   connect: Linux <-> Kura (Noise XX over virtio-net and UDP/IP; device server, interrupt-driven)", flush=True)
         # Kura のチャット（AI シェル）
         vm.send("こんにちは", slow=True)
         vm.expect(r"\[chat\] こんにちは。Kura の上の Tsumugi です", 120)

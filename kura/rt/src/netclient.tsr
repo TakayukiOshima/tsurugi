@@ -1,12 +1,16 @@
 //! ネットワーク：virtio-net（PCI、virtio 1.0 の modern）のドライバと、最小限の Ethernet・ARP・IPv4・IPv6・UDP。
 //! IPv6 の近隣探索（NS・NA）と ICMPv6 のエコーにも答える。拡張ヘッダは扱わない（そのパケットは捨てる）。
-//! 割込みは使わずに受信リングを見に行く（ポーリング）。アドレスは環境変数 KURA_IP・KURA_GATEWAY・KURA_IP6・KURA_GATEWAY6
+//! アドレスは環境変数 KURA_IP・KURA_GATEWAY・KURA_IP6・KURA_GATEWAY6
 //! （既定は QEMU のユーザーモードネットワークの 10.0.2.15 / 10.0.2.2 と fec0::2 のゲートウェイ）。IPv6 のアドレスの既定は、
 //! 接頭辞 KURA_PREFIX6（既定 fec0::、/64）に MAC から作る EUI-64 をつないだもの（SLAAC と同じ形）。
 //! リンクローカルのアドレス fe80::（MAC から作る EUI-64）も持つ。
 //!
-//! この試作版では、ドライバと IP の処理を Tsumugi のサーバの中（このランタイム）で動かす。Kura の設計どおりの
-//! 独立したネットワークサーバ（IPC と共有リング）に分けるのは今後の作業
+//!
+//! フレームの出し入れには 2 つの形がある：
+//! - 直接（policy で devices = true のサーバ）：このランタイムが virtio-net を扱い、受信リングを見に行く（ポーリング）。
+//! - デバイスサーバ経由（policy で caps に kind = "driver"）：virtio-net はデバイスサーバ（apps/devd、driver = true）が
+//!   MSI-X の割込みで扱い、フレームは root task が渡した共有の領域のリング（drvshm.tsr）でやり取りする。
+//!   届いたら Notification で起こされるため、待つ間は CPU を使わない。IP から上（このファイルの残り）はこのサーバの中で動く
 
 use kura_rt.dev
 use kura_rt.dev.{r8, r16, r32, w8, w16, w32, w64}
@@ -18,6 +22,8 @@ const BUF: u64 = 2048
 const HDR: usize = 12
 
 struct Nic {
+    /// 共有の領域（デバイスサーバ経由のとき。直接なら 0）
+    shared: u64
     common: u64
     notify: u64
     notify_mult: u32
@@ -72,13 +78,22 @@ fn env_ip(key: &str, default: [4]u8) -> [4]u8 {
 // ---------------- PCI ----------------
 
 pub fn init() {
+    let role = kura_libos.server.info().drv_role
+    if role == kura_libos.server.ROLE_CLIENT { init_remote(); return }
+    // デバイスサーバは自分で init_device を呼ぶ（IP から上は動かさない）
+    if role == kura_libos.server.ROLE_DRIVER { return }
     if !dev.available() { return }
-    let v = match kura_rt.pci.virtio(4161u16) { Some(v) => v, None => { io.puts("kura_rt: no virtio-net device\n"); return } }
+    if init_device(0) { start_stack("virtio-net up") }
+}
+
+/// virtio-net を用意する（vector が 0 でなければ MSI-X の割込みを使う）。IP から上はまだ動かさない
+pub fn init_device(vector: u64) -> bool {
+    let v = match kura_rt.pci.virtio(4161u16) { Some(v) => v, None => { io.puts("kura_rt: no virtio-net device\n"); return false } }
     let common = v.common
     let notify = v.notify
     let mult = v.mult
     let devcfg = v.devcfg
-    let (dva, dpa) = match dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return } }
+    let (dva, dpa) = match dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return false } }
     // 初期化（virtio 1.0 の 3.1.1）
     w8(common + 20, 0u8)
     w8(common + 20, 1u8)
@@ -88,7 +103,11 @@ pub fn init() {
     w32(common + 8, 0u32)
     w32(common + 12, 32u32)
     w8(common + 20, 11u8)
-    if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-net rejected features\n"); return }
+    if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-net rejected features\n"); return false }
+    let msix = vector != 0 && kura_rt.pci.enable_msix(&v, vector)
+    // 設定の変化は知らせない（0xFFFF）。受信・送信の待ち行列は MSI-X の入口 0
+    if msix { w16(common + 16, 65535u16) }
+    let mut irq = msix
     let mut mac = [0u8; 6]
     let mut i = 0u64
     while i < 6 { mac[i as usize] = r8(devcfg + i); i += 1 }
@@ -104,21 +123,16 @@ pub fn init() {
         w64(common + 40, dpa + qb + 1024)
         w64(common + 48, dpa + qb + 2048)
         offs[q as usize] = r16(common + 30)
+        if msix {
+            w16(common + 26, 0u16)
+            if r16(common + 26) != 0u16 { irq = false }
+        }
         w16(common + 28, 1u16)
         q += 1
     }
-    let ip4 = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
-    let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
-    let gw6 = env_ip6("KURA_GATEWAY6", "fec0::2")
-    // リンクローカル：fe80::（MAC の EUI-64）。グローバル：接頭辞（/64）＋ EUI-64
-    let ll6 = [254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, mac[0] ^ 2u8, mac[1], mac[2], 255u8, 254u8, mac[3], mac[4], mac[5]]
-    let mut ip6 = env_ip6("KURA_PREFIX6", "fec0::")
-    let mut k = 8usize
-    while k < 16 { ip6[k] = ll6[k]; k += 1 }
-    match std.env.var("KURA_IP6") { Some(v) => match ip.parse(v.as_str()) { Some(a) => if !ip.is_v4(&a) { ip6 = a }, None => {} }, None => {} }
-    let n = Nic { common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
-        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: ip4, gw: gw, arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
-        ip6: ip6, ll6: ll6, gw6: gw6, ndp: Vec.new(), pending6: Vec.new() }
+    let n = Nic { shared: 0, common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
+        rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
+        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -136,17 +150,58 @@ pub fn init() {
     w16(rx + 1024 + 2, QN as u16)
     w8(common + 20, 15u8)
     kick(0)
-    kura_rt.netif.configure(ip4, ip6, ll6)
-    io.puts("kura_rt: virtio-net up, mac ")
-    i = 0
-    while i < 6 {
-        let b = mac[i as usize]
-        let hx = "0123456789abcdef".as_bytes()
-        let pair = [hx[(b >> 4) as usize], hx[(b & 15u8) as usize]]
-        if i > 0 { io.puts(":") }
-        io.put_bytes(&pair)
-        i += 1
+    // SAFETY: 単一スレッド
+    unsafe { IRQ = irq }
+    true
+}
+
+static mut IRQ: bool = false
+
+/// init_device で MSI-X の割込みを使えるようになったか
+pub fn device_irq() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { IRQ }
+}
+
+/// デバイスサーバ経由：共有の領域にデバイスサーバが MAC を書くのを待つ（最大 10 秒）
+fn init_remote() {
+    let sh = kura_libos.server.info().drv_shared_va
+    let end = sys.time_ns() + 10_000_000_000
+    while !kura_rt.drvshm.ready(sh) {
+        if sys.time_ns() > end { io.puts("kura_rt: device server did not come up (no network)\n"); return }
+        let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, 50_000_000)
     }
+    let n = Nic { shared: sh, common: 0, notify: 0, notify_mult: 0u32, devcfg: 0, rx_notify_off: 0u16, tx_notify_off: 0u16, va: 0, pa: 0,
+        rx_last: 0, tx_idx: 0, tx_last: 0, mac: kura_rt.drvshm.mac(sh), ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
+        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new() }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
+    start_stack("network via device server")
+}
+
+/// アドレスを決めて IP から上を動かす
+fn start_stack(what: &str) {
+    let mac = nic().mac
+    let ip4 = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
+    let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
+    let gw6 = env_ip6("KURA_GATEWAY6", "fec0::2")
+    // リンクローカル：fe80::（MAC の EUI-64）。グローバル：接頭辞（/64）＋ EUI-64
+    let ll6 = [254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, mac[0] ^ 2u8, mac[1], mac[2], 255u8, 254u8, mac[3], mac[4], mac[5]]
+    let mut ip6 = env_ip6("KURA_PREFIX6", "fec0::")
+    let mut k = 8usize
+    while k < 16 { ip6[k] = ll6[k]; k += 1 }
+    match std.env.var("KURA_IP6") { Some(v) => match ip.parse(v.as_str()) { Some(a) => if !ip.is_v4(&a) { ip6 = a }, None => {} }, None => {} }
+    let n = nic()
+    n.ip = ip4
+    n.gw = gw
+    n.gw6 = gw6
+    n.ll6 = ll6
+    n.ip6 = ip6
+    kura_rt.netif.configure(ip4, ip6, ll6)
+    io.puts("kura_rt: ")
+    io.puts(what)
+    io.puts(", mac ")
+    io.puts(fmt_mac(&mac).as_str())
     io.puts(" ip ")
     io.dec(ip4[0] as u64); io.puts("."); io.dec(ip4[1] as u64); io.puts("."); io.dec(ip4[2] as u64); io.puts("."); io.dec(ip4[3] as u64)
     io.puts(" ip6 ")
@@ -155,6 +210,19 @@ pub fn init() {
     // ゲートウェイの MAC を先に調べる
     arp_request(gw)
     neighbor_solicit(gw6)
+}
+
+pub fn fmt_mac(mac: &[6]u8) -> String {
+    let hx = "0123456789abcdef".as_bytes()
+    let mut out = String.new()
+    let mut i = 0usize
+    while i < 6 {
+        if i > 0 { out.push(':') }
+        out.push(hx[(mac[i] >> 4) as usize] as char)
+        out.push(hx[(mac[i] & 15u8) as usize] as char)
+        i += 1
+    }
+    out
 }
 
 fn kick(q: u16) {
@@ -167,14 +235,24 @@ fn kick(q: u16) {
 
 fn send_frame(frame: &[]u8) {
     let n = nic()
+    if n.shared != 0 {
+        if kura_rt.drvshm.push_tx(n.shared, frame) { let _ = sys.signal(kura_libos.server.S_DRV_PEER) }
+        return
+    }
+    let _ = device_send(frame)
+}
+
+/// virtio-net の送信の待ち行列にフレームを置く。いっぱいなら false
+pub fn device_send(frame: &[]u8) -> bool {
+    let n = nic()
     let tx = n.va + 4096
     // 使い終わった送信の記述子を回収する（送信は同期的に扱い、記述子は順に使い回す）
     n.tx_last = r16(tx + 2048 + 2)
-    if n.tx_idx.wrapping_sub(n.tx_last) as u64 >= QN { return }
+    if n.tx_idx.wrapping_sub(n.tx_last) as u64 >= QN { return false }
     let slot = (n.tx_idx as u64) % QN
     let buf_va = n.va + 0x50000 + slot * BUF
     let len = HDR + frame.len()
-    if len as u64 > BUF { return }
+    if len as u64 > BUF { return true }
     let mut i = 0usize
     // SAFETY: buf_va は DMA 領域の中の BUF バイト
     unsafe {
@@ -191,6 +269,7 @@ fn send_frame(frame: &[]u8) {
     n.tx_idx = n.tx_idx.wrapping_add(1)
     w16(tx + 1024 + 2, n.tx_idx)
     kick(1)
+    true
 }
 
 fn eth(dst: &[6]u8, ty: u16, payload: &[]u8) -> Vec[u8] {
@@ -477,27 +556,62 @@ fn handle(f: &[]u8) {
     if nic().inbox.len() < 1024 { nic().inbox.push((dport, ip.v4(src), sport, Vec.from_slice(&u[8..u.len()]))) }
 }
 
-/// 受信リングに届いたものを処理する。何か届いていれば true
-fn pump() -> bool {
-    if !kura_rt.netif.present() { return false }
+/// virtio-net の受信の待ち行列から 1 つ取り出す（バッファはすぐに返す。返したら device_rx_done で知らせる）
+pub fn device_recv() -> Option[Vec[u8]] {
     let n = nic()
     let rx = n.va
-    let used_idx = r16(rx + 2048 + 2)
-    let mut any = false
-    while n.rx_last != used_idx {
+    loop {
+        if n.rx_last == r16(rx + 2048 + 2) { return None }
         let e = rx + 2048 + 4 + ((n.rx_last as u64) % QN) * 8
         let id = r32(e) as u64
         let len = r32(e + 4) as usize
         let va = n.va + 0x10000 + id * BUF
-        // SAFETY: デバイスが書いた受信バッファ（len バイト）
-        let data = unsafe { std.intrinsics.slice_from_raw_parts(va as *const u8, len) }
-        if len > HDR { let fr = Vec.from_slice(&data[HDR..len]); handle(fr.as_slice()) }
+        let fr = if len > HDR && len as u64 <= BUF {
+            // SAFETY: デバイスが書いた受信バッファ（len バイト）
+            let data = unsafe { std.intrinsics.slice_from_raw_parts(va as *const u8, len) }
+            Some(Vec.from_slice(&data[HDR..len]))
+        } else { None }
         // バッファを返す
         let avail = r16(rx + 1024 + 2)
         w16(rx + 1024 + 4 + 2 * ((avail as u64) % QN), id as u16)
         w16(rx + 1024 + 2, avail.wrapping_add(1))
         n.rx_last = n.rx_last.wrapping_add(1)
-        any = true
+        if fr.is_some() { return fr }
+    }
+}
+
+/// 受信バッファを返したことをデバイスに知らせる
+pub fn device_rx_done() { kick(0) }
+
+/// 届いていないか（デバイスの受信の待ち行列が空か）
+pub fn device_rx_empty() -> bool { nic().rx_last == r16(nic().va + 2048 + 2) }
+
+/// 送信の待ち行列にまだ置けるか
+pub fn device_tx_room() -> bool {
+    let n = nic()
+    n.tx_last = r16(n.va + 4096 + 2048 + 2)
+    (n.tx_idx.wrapping_sub(n.tx_last) as u64) < QN
+}
+
+/// 届いたものを処理する。何か届いていれば true
+fn pump() -> bool {
+    if !kura_rt.netif.present() { return false }
+    let n = nic()
+    let mut any = false
+    if n.shared != 0 {
+        let sh = n.shared
+        let mut k = 0
+        // 一度に処理しすぎない（受信リング 1 周分）
+        while k < 256 {
+            match kura_rt.drvshm.pop_rx(sh) { Some(f) => { handle(f.as_slice()); any = true }, None => break }
+            k += 1
+        }
+        // 空きができたことをデバイスサーバに知らせる（受信リングがいっぱいで止まっていたかもしれない）
+        if any { let _ = sys.signal(kura_libos.server.S_DRV_PEER) }
+        return any
+    }
+    loop {
+        match device_recv() { Some(f) => { handle(f.as_slice()); any = true }, None => break }
     }
     if any { kick(0) }
     any
@@ -517,6 +631,9 @@ pub fn poll() -> Vec[(u16, [16]u8, u16, Vec[u8])] {
     std.mem.replace(&mut nic().inbox, Vec.new())
 }
 
+/// init_device で用意した NIC の MAC アドレス
+pub fn mac_raw() -> [6]u8 { nic().mac }
+
 /// この NIC の MAC アドレス（ネットワークがなければ 0）
 pub fn mac() -> [6]u8 { if kura_rt.netif.present() { nic().mac } else { [0u8; 6] } }
 
@@ -528,8 +645,13 @@ pub fn poll_tcp() -> Vec[([16]u8, [16]u8, Vec[u8])] {
 
 pub fn wait(timeout_ns: u64) {
     let end = sys.time_ns() + timeout_ns
-    while sys.time_ns() < end {
+    loop {
         if pump() || !nic().inbox.is_empty() || !nic().tcp_inbox.is_empty() { return }
-        sys.yield_now()
+        let now = sys.time_ns()
+        if now >= end { return }
+        if nic().shared != 0 {
+            // デバイスサーバが受信リングに置くと Notification で起こされる
+            let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, end - now)
+        } else { sys.yield_now() }
     }
 }
