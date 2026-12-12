@@ -251,6 +251,17 @@ impl Node {
         if self.spawn_ok { m.flag(16, true) }
         let (resp, builder) = self.delegate(r, m)?
         let mut br = parse_built(&resp)?
+        // 起動し直したときに load_apps が読む場所に、届いたマニフェストを置く（自分でビルドしたときと同じ場所）
+        if br.ok {
+            match resp.bytes(14) {
+                Some(mb) => {
+                    let mpath = format("{}/build/{}/main/target/manifest.cbor", self.home, name)
+                    tsumugi.common.err.ensure_parent(mpath.as_str())?
+                    tsumugi.common.err.write_atomic(mpath.as_str(), mb.as_slice())?
+                }
+                None => {}
+            }
+        }
         if br.ok && self.spawn_ok {
             match (resp.uint(17), resp.key32(18), resp.key32(19)) {
                 (Some(size), Some(sum), Some(file)) => {
