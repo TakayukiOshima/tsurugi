@@ -23,6 +23,7 @@ pub enum NoiseError {
     WrongState
 }
 
+@derive(Clone)
 struct Symmetric {
     ck: Key
     h: Key
@@ -79,6 +80,7 @@ impl Symmetric {
 }
 
 /// ハンドシェイクの進行状態
+@derive(Clone)
 pub struct Handshake {
     pub initiator: bool
     sym: Symmetric
@@ -158,8 +160,25 @@ impl Handshake {
         Ok(out)
     }
 
-    /// 相手のメッセージを読み、ペイロードを返す
+    /// 相手のメッセージを読み、ペイロードを返す。
+    /// 失敗したときは状態を読む前に戻す（偽の・壊れたメッセージを 1 通送り込むだけで、
+    /// 進行中のハンドシェイクのハッシュや鍵が狂い、正しい相手の次のメッセージまで読めなくなるのを防ぐ）
     pub fn read(&mut self, msg: &[]u8) -> Result[Vec[u8], NoiseError] {
+        let saved_sym = self.sym.clone()
+        let saved = (self.re, self.rs, self.has_rs)
+        match self.read_inner(msg) {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                self.sym = saved_sym
+                self.re = saved.0
+                self.rs = saved.1
+                self.has_rs = saved.2
+                Err(e)
+            }
+        }
+    }
+
+    fn read_inner(&mut self, msg: &[]u8) -> Result[Vec[u8], NoiseError] {
         let payload = if !self.initiator && self.step == 1 {
             if msg.len() < DH_LEN { return Err(NoiseError.BadLength) }
             self.re = crypto.to_key(&msg[0..32])
@@ -271,4 +290,45 @@ fn xx_matches_independent_reference() {
     assert(crypto.hex(&t.send_key).as_str() == "48e7caed022edfaee586f54d0e367363c77df4094e4ff53a5fbaa73d4808881d")
     assert(crypto.hex(&t.recv_key).as_str() == "97936d4246f49091be4b42fde57fa96ecd2237faf2fdbf276579e3bc1450ceb8")
     assert(crypto.hex(&t.handshake_hash).as_str() == "8f4a50d8f7c35c048fff92aba871caeb47e73a8827ef583ba6d71325873ecfc2")
+}
+
+@test
+fn fuzz_noise_read() {
+    assert(crypto.init())
+    // 各段のメッセージを種にし、壊したものを読ませる。読めなかった後も、正しいメッセージで続きができること
+    let mut a0 = Handshake.new(true, DhKey.from_secret([1u8; 32]), b"p")
+    let mut b0 = Handshake.new(false, DhKey.from_secret([3u8; 32]), b"p")
+    let b_init = b0.clone()
+    let m1 = a0.write(b"").unwrap()
+    let _ = b0.read(m1.as_slice()).unwrap()
+    let m2 = b0.write(b"identity-b").unwrap()
+    let a_step2 = a0.clone()
+    let _ = a0.read(m2.as_slice()).unwrap()
+    let m3 = a0.write(b"identity-a").unwrap()
+    let b_step3 = b0.clone()
+    let _ = b0.read(m3.as_slice()).unwrap()
+    let ta = a0.split().unwrap()
+    let tb = b0.split().unwrap()
+    let seeds = p2p_core.fuzz.seeds(&[m1.clone(), m2.clone(), m3.clone()])
+    p2p_core.fuzz.run("noise-read", &seeds, 512, |inp: &[]u8| {
+        // 1 通目を待つ応答側・2 通目を待つ始動側・3 通目を待つ応答側・完了後、のどれに届いても落ちない
+        let mut x = b_init.clone()
+        let _ = x.read(inp)
+        let mut y = a_step2.clone()
+        if y.read(inp).is_err() {
+            // 状態は壊れていない：本物の 2 通目はまだ読める
+            assert(y.read(m2.as_slice()).is_ok(), "state corrupted by bad message 2")
+        }
+        let mut z = b_step3.clone()
+        if z.read(inp).is_err() { assert(z.read(m3.as_slice()).is_ok(), "state corrupted by bad message 3") }
+        let mut d = a0.clone()
+        assert(d.read(inp) == Err(NoiseError.WrongState))
+        let _ = tb.open(1u64, b"", inp)
+    })
+    // 転送：nonce・追加データが違えば開けない
+    let c = ta.seal(7u64, b"hdr", b"data")
+    assert(tb.open(7u64, b"hdr", c.as_slice()).is_some())
+    assert(tb.open(8u64, b"hdr", c.as_slice()).is_none())
+    assert(tb.open(18446744073709551615u64, b"hdr", c.as_slice()).is_none())
+    assert(tb.open(7u64, b"hd", c.as_slice()).is_none())
 }

@@ -28,6 +28,14 @@ pub const REQUEST_TIMEOUT_MS: u64 = 3000
 pub const BODY_KEY: u64 = 99
 /// 1 ノードが保管する記録の上限
 pub const MAX_STORED: usize = 100000
+/// 1 つのキーに保管する記録（署名者）の数の上限。
+/// 上限がないと、使い捨ての身元で 1 つのキーに記録を積み上げ、FIND_VALUE の応答をメッセージの上限を超える大きさにできた。
+/// 一杯のキーには新しい署名者を入れない（既にある署名者の置き換え・再登録はできる）
+pub const MAX_RECORDS_PER_KEY: usize = 32
+/// 1 つの応答に入れる・応答から受け取る記録の数の上限（4 KB × 32 = 128 KB）
+pub const MAX_RECORDS_PER_REPLY: usize = 32
+/// 1 回の検索で集める記録の数の上限
+pub const MAX_LOOKUP_RECORDS: usize = 256
 
 pub const M_FIND_NODE: u64 = 1
 pub const M_NODES: u64 = 2
@@ -216,6 +224,8 @@ impl RecordStore {
             }
             i += 1
         }
+        if v.len() >= MAX_RECORDS_PER_KEY { return false }
+        if self.count >= MAX_STORED { return false }
         v.push(Stored { key: *key, record: r, expires: now + RECORD_TTL_MS })
         self.count += 1
         true
@@ -345,6 +355,7 @@ impl Lookup {
         let mut i = 0usize
         while i < self.cands.len() { if self.cands[i].node.id == *from { self.cands[i].state = CandState.Answered }; i += 1 }
         for r in records.iter() {
+            if self.records.len() >= MAX_LOOKUP_RECORDS { break }
             let mut dup = false
             for x in self.records.iter() { if x.signer == r.signer && x.sig == r.sig { dup = true } }
             if !dup { self.records.push(r.clone()) }
@@ -379,19 +390,33 @@ pub fn encode_nodes(nodes: &[]NodeEntry) -> Cbor {
 }
 
 pub fn decode_nodes(c: Option[&Cbor]) -> Vec[NodeEntry] {
-    let mut out = Vec.new()
+    let mut out: Vec[NodeEntry] = Vec.new()
     match c {
         Some(Cbor.Array(a)) => {
             for x in a.iter() {
                 if out.len() >= K { break }
                 let id = match x.key32(0) { Some(v) => v, None => continue }
                 let addr = match x.text(1) { Some(t) => match SocketAddr.parse(t.as_str()) { Some(a) => a, None => continue }, None => continue }
+                // 接続先にならないアドレス（未指定・ポート 0・マルチキャスト・ブロードキャスト）は捨てる。
+                // 偽の応答で、こちらからそうした宛先へパケットを送らせないため
+                if !usable_addr(&addr) { continue }
+                let mut dup = false
+                for o in out.iter() { if o.id == id { dup = true } }
+                if dup { continue }
                 out.push(NodeEntry { id: id, addr: addr, last_seen: 0 })
             }
         }
         _ => {}
     }
     out
+}
+
+/// ノードの接続先として使えるアドレスか
+pub fn usable_addr(a: &SocketAddr) -> bool {
+    if a.port == 0u16 { return false }
+    if a.ip[0] == 0u8 { return false }
+    if a.ip[0] >= 224u8 { return false }
+    true
 }
 
 pub fn request(mtype: u64, req: u64, target: &[32]u8) -> Vec[u8] {
@@ -425,7 +450,7 @@ pub fn values_reply(req: u64, nodes: &[]NodeEntry, records: &[]SignedRecord) -> 
     m.u(1, req)
     m.put(3, encode_nodes(nodes))
     let mut a = Vec.new()
-    for r in records.iter() { a.push(r.to_cbor()) }
+    for r in records.iter() { if a.len() >= MAX_RECORDS_PER_REPLY { break }; a.push(r.to_cbor()) }
     m.put(4, Cbor.Array(a))
     m.encode()
 }
@@ -441,7 +466,14 @@ pub fn stored_reply(req: u64, ok: bool) -> Vec[u8] {
 pub fn decode_records(c: Option[&Cbor]) -> Vec[SignedRecord] {
     let mut out = Vec.new()
     match c {
-        Some(Cbor.Array(a)) => { for x in a.iter() { match SignedRecord.from_cbor(x) { Ok(r) => out.push(r), Err(_) => {} } } }
+        Some(Cbor.Array(a)) => {
+            for x in a.iter() {
+                // 数と大きさの上限（どちらも署名の検証より前に確かめ、検証の計算を無駄に強いられないようにする）
+                if out.len() >= MAX_RECORDS_PER_REPLY { break }
+                if x.encode().len() > MAX_RECORD { continue }
+                match SignedRecord.from_cbor(x) { Ok(r) => out.push(r), Err(_) => {} }
+            }
+        }
         _ => {}
     }
     out
@@ -567,4 +599,65 @@ fn iterative_lookup_converges_in_simulated_network() {
         assert(hit)
         k += 1
     }
+}
+
+@test
+fn fuzz_dht_decode() {
+    assert(crypto.init())
+    let me = p2p_core.identity.Identity.from_seed(&[4u8; 32])
+    let key = crypto.sha256(b"k")
+    let mut m = MapB.new()
+    bind_key(&mut m, &key)
+    m.t(1, "v")
+    let r = me.sign_record("tsumugi/t/v1", m.build())
+    let nodes = Vec.from_slice(&[NodeEntry { id: nid(1), addr: SocketAddr.parse("203.0.113.9:4000").unwrap(), last_seen: 0 }, NodeEntry { id: nid(2), addr: SocketAddr.parse("198.51.100.1:1").unwrap(), last_seen: 0 }])
+    let seeds = p2p_core.fuzz.seeds(&[values_reply(7, nodes.as_slice(), &[r.clone(), r.clone()]), nodes_reply(8, nodes.as_slice()), store_request(9, &key, &r), request(M_FIND_NODE, 1, &key)])
+    p2p_core.fuzz.run("dht-decode", &seeds, 2048, |inp: &[]u8| {
+        match Cbor.decode(inp) {
+            Ok(c) => {
+                let ns = decode_nodes(c.get(3))
+                assert(ns.len() <= K)
+                for n in ns.iter() { assert(usable_addr(&n.addr)) }
+                let rs = decode_records(c.get(4))
+                assert(rs.len() <= MAX_RECORDS_PER_REPLY)
+                let mut l = Lookup.new(1, key, 1, nodes.as_slice(), 0)
+                l.on_response(&nid(1), ns.as_slice(), rs.as_slice())
+                let _ = l.next_queries(10)
+                let mut st = RecordStore.new()
+                match c.get(5) { Some(rc) => match SignedRecord.from_cbor(rc) { Ok(x) => { let _ = st.put(&key, x, 0, accept_all) }, Err(_) => {} }, None => {} }
+                for x in rs.iter() { let _ = st.put(&key, x.clone(), 0, accept_all) }
+            }
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn record_store_caps_per_key() {
+    assert(crypto.init())
+    let key = crypto.sha256(b"popular")
+    let mut s = RecordStore.new()
+    let mut i = 0usize
+    let mut first: Option[p2p_core.identity.Identity] = None
+    while i < MAX_RECORDS_PER_KEY + 5 {
+        let who = p2p_core.identity.Identity.generate()
+        let mut m = MapB.new()
+        bind_key(&mut m, &key)
+        m.u(1, i as u64)
+        let ok = s.put(&key, who.sign_record("tsumugi/t/v1", m.build()), 0, accept_all)
+        assert(ok == (i < MAX_RECORDS_PER_KEY))
+        if i == 0 { first = Some(who) }
+        i += 1
+    }
+    assert(s.len() == MAX_RECORDS_PER_KEY)
+    // 既にいる署名者は置き換えられる
+    let mut m = MapB.new()
+    bind_key(&mut m, &key)
+    m.u(1, 999)
+    assert(s.put(&key, first.unwrap().sign_record("tsumugi/t/v1", m.build()), 0, accept_all))
+    // 応答に入れるのも上限まで
+    let recs = s.get(&key, 1)
+    let rep = values_reply(1, &[], recs.as_slice())
+    let c = Cbor.decode(rep.as_slice()).unwrap()
+    assert(decode_records(c.get(4)).len() == MAX_RECORDS_PER_REPLY)
 }

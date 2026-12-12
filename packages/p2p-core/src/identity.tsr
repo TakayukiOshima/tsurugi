@@ -146,3 +146,26 @@ fn signed_record_roundtrip_and_tamper() {
     let s1 = me.sign_tagged("tsumugi/a/v1", b"body")
     assert(!verify_tagged(&me.public(), "tsumugi/b/v1", b"body", &s1))
 }
+
+@test
+fn fuzz_signed_record() {
+    assert(crypto.init())
+    let me = Identity.from_seed(&[5u8; 32])
+    let mut b = MapB.new()
+    b.b(99, &[1u8; 32])
+    b.t(1, "x")
+    let r = me.sign_record("tsumugi/test/v1", b.build())
+    let enc = r.encode()
+    let seeds = p2p_core.fuzz.seeds(&[enc.clone()])
+    p2p_core.fuzz.run("signed-record", &seeds, 1024, |inp: &[]u8| {
+        match SignedRecord.decode(inp) {
+            Ok(d) => {
+                // 署名が通るのは、元の記録と同じ内容のときだけ（用途タグ・本体・鍵・NodeId の結び付き）
+                if d.verify("tsumugi/test/v1").is_ok() { assert(d.encode().as_slice() == enc.as_slice(), "forged record verified") }
+                let _ = d.verify_any()
+                let _ = d.id()
+            }
+            Err(_) => {}
+        }
+    })
+}

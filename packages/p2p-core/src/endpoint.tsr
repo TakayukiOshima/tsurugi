@@ -8,6 +8,9 @@
 //! 身元情報（用途タグ tsumugi/identity/v1）：Ed25519 公開鍵、X25519 静的鍵、対応プロトコル版、アプリ種別、時刻。
 //! 受け取った側は Ed25519 で署名を検証し、署名に含まれる X25519 鍵がハンドシェイクの静的鍵と一致することを確かめる。
 //! アプリ種別が異なる相手とは DHT と制御のチャネルだけを共有する（3.3）。
+//!
+//! ハンドシェイクの 1 通目は、見出しを含めて HANDSHAKE1_MIN_LEN（256 B）以上になるよう本体に詰め物をする。
+//! 応答側はこれより小さい 1 通目に応えない（送信元を偽った小さな要求で大きな 2 通目を送らせる増幅の防止）。
 
 use p2p_core.crypto
 use p2p_core.crypto.{Key, DhKey}
@@ -31,6 +34,41 @@ const C_PUNCH_NOTIFY: u64 = 2
 const C_RELAY_SEND: u64 = 3
 const C_RELAY_DELIVER: u64 = 4
 const C_ADDR_OBSERVED: u64 = 6
+
+// ---- 外部からの入力に対する上限（いずれも、認証前の相手・悪意のあるピアに資源を使い尽くさせないためのもの） ----
+
+/// 1 通目の最小の大きさ（見出しを含む）。2 通目は身元情報を含み約 280 B になるため、小さな 1 通目
+/// （送信元を偽った UDP）で大きな応答を第三者へ送らせる反射・増幅攻撃に使われる。始動側はこの長さまで詰め物をする
+pub const HANDSHAKE1_MIN_LEN: usize = 256
+/// 応答（2 通目）の大きさは 1 通目の 3 倍まで（QUIC の増幅制限と同じ考え方）
+const AMPLIFICATION_FACTOR: usize = 3
+/// 1 通目の再送に応えて 2 通目を送り直すのは、この間隔より空いたときだけ、この回数まで
+const HANDSHAKE2_RESEND_MIN_MS: u64 = 100
+const HANDSHAKE2_MAX_RESENDS: u32 = 8
+/// 応答側の半開きのハンドシェイクの上限。一杯なら最も古いものを捨てて新しいものを入れる
+const MAX_PENDING_INBOUND: usize = 1024
+/// 送信元（IP アドレス。中継経由なら中継ノード）ごとの半開きのハンドシェイクの上限
+const MAX_PENDING_PER_SOURCE: usize = 8
+/// 1 秒あたりに受け付ける新しいハンドシェイクの上限（1 件ごとに鍵の生成と鍵交換 2 回の計算を強いられる）
+const MAX_NEW_INBOUND_PER_SEC: u32 = 512
+/// 自分から始める進行中のハンドシェイクの上限（DHT の偽の応答などで多数の宛先へ送らされないように）
+const MAX_PENDING_OUTBOUND: usize = 256
+/// 接続の総数と、1 つのピアとの接続の数の上限（超えたピアの接続は古いものから閉じる）
+const MAX_CONNS: usize = 4096
+const MAX_CONNS_PER_PEER: usize = 4
+/// 中継経由の相手に割り当てる仮のアドレスの上限（ポート番号 1〜この値を使う）
+const MAX_RELAY_TARGETS: usize = 1024
+/// 中継の流量を数える組（送り手・宛先）の上限
+const MAX_RELAY_FLOWS: usize = 4096
+/// 同時に進めるホールパンチングの上限と、1 つのピアから受け付ける依頼・通知の頻度（10 秒あたり 4 件）
+const MAX_PUNCHES: usize = 16
+const PUNCH_WINDOW_MS: u64 = 10000
+const MAX_PUNCH_MSGS_PER_WINDOW: u32 = 4
+/// 接続待ちの間に溜める DHT 要求の上限（古いものから捨てる）
+const MAX_QUEUED: usize = 256
+/// 時刻差の中央値を使うのに必要なピアの数。1〜2 台では 1 台の悪意あるピアが中央値を決められるため、
+/// 3 台未満では時刻差を 0 とみなし、警告も出さない
+const MIN_SKEW_PEERS: usize = 3
 
 pub struct Config {
     /// "fumi" または "tsumugi"
@@ -157,8 +195,12 @@ pub struct Endpoint {
     last_expire: u64
     last_lan: u64
     relay_flows: HashMap[u64, RelayFlow]
-    /// 外から見た自分のアドレス（ピアの観測の多数決）
-    observed: Vec[SocketAddr]
+    /// 外から見た自分のアドレス（ピアの観測の多数決。1 ピア 1 票）
+    observed: Vec[(NodeId, SocketAddr)]
+    /// 新しいハンドシェイクを数える 1 秒の窓（開始時刻、件数）
+    hs_window: (u64, u32)
+    /// ピアごとのホールパンチングの依頼・通知の数（窓の開始時刻、件数）
+    punch_budget: HashMap[NodeId, (u64, u32)]
     skew_reported: bool
     /// 接続したいピア（DHT で所在を探している）
     want: Vec[(NodeId, u64)]
@@ -203,6 +245,19 @@ fn verify_identity(payload: &[]u8, handshake_static: &Key) -> Option[(NodeId, St
     Some((node_id_of(&ed), kind))
 }
 
+/// 半開きのハンドシェイクを数える送信元：直接なら IP アドレス、中継経由なら中継ノード
+fn source_of(addr: &SocketAddr, path: &Path) -> [32]u8 {
+    match path {
+        Path.Relay(r) => *r,
+        Path.Direct => { let mut k = [0u8; 32]; k[0] = addr.ip[0]; k[1] = addr.ip[1]; k[2] = addr.ip[2]; k[3] = addr.ip[3]; k[31] = 1u8; k }
+    }
+}
+
+/// こちらから接続してよい宛先か（中継経由の仮のアドレスは対象外）
+fn connectable(addr: &SocketAddr, path: &Path) -> bool {
+    match path { Path.Relay(_) => true, Path.Direct => dht.usable_addr(addr) || addr.is_loopback() }
+}
+
 fn flow_key(a: &NodeId, b: &NodeId) -> u64 { get_u64(&crypto.sha256_parts(&[a.as_slice(), b.as_slice()]), 0) }
 
 fn median_i64(v: &mut Vec[i64]) -> i64 {
@@ -226,7 +281,7 @@ impl Endpoint {
         Some(Endpoint {
             id: id, cfg: cfg, sock: sock, lan: lan, static_key: sk, identity_payload: ip, pending: HashMap.new(), conns: HashMap.new(),
             peers: HashMap.new(), routing: rt, records: RecordStore.new(), lookups: HashMap.new(), rpcs: HashMap.new(), queued: Vec.new(),
-            next_id: 1, published: Vec.new(), last_republish: 0, last_expire: 0, last_lan: 0, relay_flows: HashMap.new(), observed: Vec.new(),
+            next_id: 1, published: Vec.new(), last_republish: 0, last_expire: 0, last_lan: 0, relay_flows: HashMap.new(), observed: Vec.new(), hs_window: (0, 0), punch_budget: HashMap.new(),
             skew_reported: false, want: Vec.new(), events: Vec.new(), relayed_bytes: 0, relay_targets: Vec.new(), punches: Vec.new(),
         })
     }
@@ -238,12 +293,12 @@ impl Endpoint {
     /// 外から見た自分のアドレス（分からなければ待ち受けアドレス）
     pub fn public_addr(&self) -> SocketAddr {
         if self.observed.is_empty() { return self.sock.local }
-        let mut best = self.observed[0]
+        let mut best = self.observed[0].1
         let mut best_n = 0usize
         for a in self.observed.iter() {
             let mut n = 0usize
-            for b in self.observed.iter() { if a == b { n += 1 } }
-            if n > best_n { best = *a; best_n = n }
+            for b in self.observed.iter() { if a.1 == b.1 { n += 1 } }
+            if n > best_n { best = a.1; best_n = n }
         }
         best
     }
@@ -281,11 +336,21 @@ impl Endpoint {
     fn connect_path(&mut self, addr: SocketAddr, expect: Option[NodeId], path: Path) {
         match expect { Some(e) => if self.peers.contains_key(&e) || e == self.id.node_id { return }, None => {} }
         // 同じ相手・アドレスへの試行中のものがあれば重ねない
-        for p in self.pending.entries() { if p.1.hs.initiator && p.1.addr == addr && p.1.expect == expect && p.1.path == path { return } }
+        let mut outbound = 0usize
+        for p in self.pending.entries() {
+            if p.1.hs.initiator && p.1.addr == addr && p.1.expect == expect && p.1.path == path { return }
+            if p.1.hs.initiator { outbound += 1 }
+        }
+        if outbound >= MAX_PENDING_OUTBOUND || !connectable(&addr, &path) {
+            self.events.push(Event.ConnectFailed { addr: addr, expect: expect })
+            return
+        }
         let now = std.time.unix_ms()
         let conn_id = crypto.random_u64()
         let mut hs = Handshake.new(true, self.static_key.clone(), PROLOGUE)
-        let msg = match hs.write(&[]) { Ok(m) => m, Err(_) => return }
+        // 1 通目の本体は詰め物（応答側が読み捨てる）。見出しと一時鍵を合わせて HANDSHAKE1_MIN_LEN にする
+        let pad = Vec.repeat_value(0u8, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - p2p_core.noise.DH_LEN)
+        let msg = match hs.write(pad.as_slice()) { Ok(m) => m, Err(_) => return }
         let h = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: conn_id, pn: 1 }
         let mut pkt = h.encode()
         pkt.extend_from_slice(msg.as_slice())
@@ -341,7 +406,7 @@ impl Endpoint {
         }
     }
 
-    /// 中継経由の相手は、仮のアドレス（0.0.0.0:0）と別表で管理する
+    /// 中継経由の相手は、仮のアドレス（0.0.0.1:n）と別表で管理する
     fn target_of_relay(&self, addr: &SocketAddr) -> NodeId {
         for e in self.relay_targets.iter() { if e.1 == *addr { return e.0 } }
         [0u8; 32]
@@ -349,6 +414,8 @@ impl Endpoint {
 
     /// メッセージを送る（接続していなければ false）
     pub fn send(&mut self, peer: &NodeId, ch: u8, stream: u32, data: &[]u8) -> bool {
+        // 大きすぎるメッセージは送らない（転送層の assert で落ちないように）
+        if data.len() > transport.MAX_MESSAGE { return false }
         let primary = match self.peers.get(peer) { Some(p) => p.primary, None => return false }
         match self.conns.get_mut(&primary) {
             Some(cs) => {
@@ -376,13 +443,38 @@ impl Endpoint {
     fn on_handshake(&mut self, h: &Header, msg: &[]u8, from: SocketAddr, path: Path, now: u64) {
         if h.pn == 1 {
             if self.pending.contains_key(&h.conn_id) {
-                // 2 通目を再送する（1 通目が再送されてきた）
-                let p = self.pending.get(&h.conn_id).unwrap()
-                if !p.hs.initiator { let pk = p.last_pkt.clone(); let a = p.addr; let pa = p.path; self.send_raw(&pk, a, pa) }
+                // 2 通目を再送する（1 通目が再送されてきた）。宛先は最初の送信元のまま。
+                // 1 通目を繰り返し送り込んで 2 通目を大量に送らせられないよう、間隔と回数を制限する
+                let p = self.pending.get_mut(&h.conn_id).unwrap()
+                let again = !p.hs.initiator && now >= p.sent_at + HANDSHAKE2_RESEND_MIN_MS && p.tries < HANDSHAKE2_MAX_RESENDS
+                if again {
+                    p.sent_at = now
+                    p.tries += 1
+                    let pk = p.last_pkt.clone(); let a = p.addr; let pa = p.path
+                    self.send_raw(&pk, a, pa)
+                }
                 return
             }
             if self.conns.contains_key(&h.conn_id) { return }
-            if self.pending.len() > 1024 { return }
+            // 詰め物のない小さな 1 通目には応えない（増幅の防止）
+            if msg.len() + transport.HEADER_LEN < HANDSHAKE1_MIN_LEN { return }
+            // 新しいハンドシェイクの頻度の上限（鍵交換の計算を強いられる量を抑える）
+            if now >= self.hs_window.0 + 1000 { self.hs_window = (now, 0) }
+            if self.hs_window.1 >= MAX_NEW_INBOUND_PER_SEC { return }
+            self.hs_window.1 += 1
+            // 半開きのハンドシェイク：送信元ごとの上限と、全体の上限（一杯なら最も古いものを捨てる）
+            let src = source_of(&from, &path)
+            let mut same = 0usize
+            let mut inbound = 0usize
+            let mut oldest: Option[(u64, u64)] = None
+            for e in self.pending.entries() {
+                if e.1.hs.initiator { continue }
+                inbound += 1
+                if source_of(&e.1.addr, &e.1.path) == src { same += 1 }
+                match oldest { Some(o) => if e.1.started < o.1 { oldest = Some((*e.0, e.1.started)) }, None => oldest = Some((*e.0, e.1.started)) }
+            }
+            if same >= MAX_PENDING_PER_SOURCE { return }
+            if inbound >= MAX_PENDING_INBOUND { match oldest { Some(o) => { let _ = self.pending.remove(&o.0) }, None => {} } }
             let mut hs = Handshake.new(false, self.static_key.clone(), PROLOGUE)
             if hs.read(msg).is_err() { return }
             let ip = self.identity_payload.clone()
@@ -390,6 +482,7 @@ impl Endpoint {
             let hh = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: h.conn_id, pn: 2 }
             let mut pkt = hh.encode()
             pkt.extend_from_slice(m2.as_slice())
+            if pkt.len() > AMPLIFICATION_FACTOR * (msg.len() + transport.HEADER_LEN) { return }
             self.send_raw(&pkt, from, path)
             let _ = self.pending.insert(h.conn_id, Pending { hs: hs, addr: from, path: path, expect: None, last_pkt: pkt, sent_at: now, started: now, tries: 1 })
         } else if h.pn == 2 {
@@ -397,7 +490,7 @@ impl Endpoint {
             if !p.hs.initiator || p.hs.step != 2u8 { let _ = self.pending.insert(h.conn_id, p); return }
             let payload = match p.hs.read(msg) { Ok(x) => x, Err(_) => { let _ = self.pending.insert(h.conn_id, p); return } }
             let rs = p.hs.rs
-            let (peer, kind) = match verify_identity(payload.as_slice(), &rs) { Some(x) => x, None => return }
+            let (peer, kind) = match verify_identity(payload.as_slice(), &rs) { Some(x) => x, None => { self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect }); return } }
             match p.expect { Some(e) => if e != peer { self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect }); return }, None => {} }
             let ip = self.identity_payload.clone()
             let m3 = match p.hs.write(ip.as_slice()) { Ok(m) => m, Err(_) => return }
@@ -429,6 +522,8 @@ impl Endpoint {
 
     fn establish(&mut self, conn_id: u64, conn: Conn, peer: NodeId, kind: String, addr: SocketAddr, path: Path, initiator_is_me: bool, now: u64) {
         if peer == self.id.node_id { return }
+        // 接続の総数の上限（使い捨ての身元を大量に作って接続してくる相手に、状態を無制限に持たされないように）
+        if self.conns.len() >= MAX_CONNS { return }
         let _ = self.conns.insert(conn_id, ConnState { conn: conn, peer: peer, addr: addr, path: path, kind: kind.clone(), initiator_is_me: initiator_is_me,
             last_recv: now, last_ping: now, misses: 0, offset_ms: 0, has_offset: false })
         let is_new = !self.peers.contains_key(&peer)
@@ -440,6 +535,15 @@ impl Endpoint {
             let pi = self.peers.get_mut(&peer).unwrap()
             pi.conns.push(conn_id)
             if initiator_is_me == my_small { pi.primary = conn_id }
+            // 1 つのピアとの接続の数の上限：送信に使っていない古い接続から閉じる
+            let mut drop_ids = Vec.new()
+            while pi.conns.len() > MAX_CONNS_PER_PEER {
+                let mut i = 0usize
+                while i < pi.conns.len() && pi.conns[i] == pi.primary { i += 1 }
+                if i >= pi.conns.len() { break }
+                drop_ids.push(pi.conns.remove(i))
+            }
+            for d in drop_ids.iter() { let _ = self.conns.remove(d) }
         }
         if path == Path.Direct { let _ = self.routing.add(&peer, addr, now) }
         if is_new {
@@ -478,14 +582,15 @@ impl Endpoint {
                     if ch == transport.CH_DHT {
                         self.on_dht_message(&peer, data.as_slice(), now)
                     } else if ch == transport.CH_CONTROL {
-                        self.on_control(&peer, data.as_slice(), now)
+                        self.on_control(&peer, data.as_slice(), path != Path.Direct, now)
                     } else if kind == self.cfg.app_kind {
                         self.events.push(Event.Message { peer: peer, ch: ch, stream: stream, data: data })
                     }
                 }
                 RecvEvent.Pong { rtt_ms, offset_ms } => {
                     let _ = rtt_ms
-                    let cs = self.conns.get_mut(&h.conn_id).unwrap()
+                    // 制御メッセージの処理で接続が閉じられていることがある
+                    let cs = match self.conns.get_mut(&h.conn_id) { Some(c) => c, None => return }
                     cs.offset_ms = offset_ms
                     cs.has_offset = true
                     self.check_skew()
@@ -501,9 +606,13 @@ impl Endpoint {
     }
 
     /// 接続中のピアとの時刻差の中央値（相手 − 自分、ミリ秒。詳細設計書 2.4）
+    /// 1 ピア 1 票（送信に使う接続の値）で数え、MIN_SKEW_PEERS 台に満たなければ 0
     pub fn clock_offset_ms(&self) -> i64 {
         let mut v = Vec.new()
-        for e in self.conns.entries() { if e.1.has_offset { v.push(e.1.offset_ms) } }
+        for p in self.peers.entries() {
+            match self.conns.get(&p.1.primary) { Some(cs) => if cs.has_offset { v.push(cs.offset_ms) }, None => {} }
+        }
+        if v.len() < MIN_SKEW_PEERS { return 0 }
         median_i64(&mut v)
     }
 
@@ -519,14 +628,24 @@ impl Endpoint {
 
     // ---------------- 制御チャネル（NAT 越え・中継） ----------------
 
-    fn on_control(&mut self, from: &NodeId, data: &[]u8, now: u64) {
+    /// via_relay：このメッセージが中継経由の接続で届いた
+    fn on_control(&mut self, from: &NodeId, data: &[]u8, via_relay: bool, now: u64) {
         let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
         let t = c.uint(0).unwrap_or(0)
         if t == C_ADDR_OBSERVED {
-            match c.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => { self.observed.push(a); if self.observed.len() > 16 { let _ = self.observed.remove(0) } }, None => {} }, None => {} }
+            // 直接つながっているピアの観測だけを、1 ピア 1 票で数える（1 台のピアが繰り返し送って多数決を握れないように）
+            let direct = match self.peer_conn(from) { Some(cs) => cs.path == Path.Direct, None => false }
+            if !direct { return }
+            let a = match c.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => a, None => return }, None => return }
+            if !dht.usable_addr(&a) { return }
+            let mut i = 0usize
+            while i < self.observed.len() { if self.observed[i].0 == *from { let _ = self.observed.remove(i) } else { i += 1 } }
+            self.observed.push((*from, a))
+            if self.observed.len() > 16 { let _ = self.observed.remove(0) }
         } else if t == C_PUNCH_REQUEST {
             // 仲介者：双方に相手の外向きアドレスを知らせる
             let target = match c.key32(1) { Some(x) => x, None => return }
+            if target == *from || !self.punch_allowed(from, now) { return }
             let (a_addr, b_addr) = match (self.peer_addr(from), self.peer_addr(&target)) { (Some(a), Some(b)) => (a, b), _ => return }
             let mut m1 = MapB.new()
             m1.u(0, C_PUNCH_NOTIFY)
@@ -541,6 +660,11 @@ impl Endpoint {
         } else if t == C_PUNCH_NOTIFY {
             let peer = match c.key32(1) { Some(x) => x, None => return }
             let addr = match c.text(2) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => a, None => return }, None => return }
+            // 通知はどのピアからでも届くため、任意の第三者へ探査を送らせる踏み台にされないよう、
+            // 頻度・同時の数を制限し、自分自身・接続済みの相手・使えないアドレスへの通知は捨てる
+            if peer == self.id.node_id || self.peers.contains_key(&peer) || !dht.usable_addr(&addr) { return }
+            for p in self.punches.iter() { if p.0 == peer { return } }
+            if self.punches.len() >= MAX_PUNCHES || !self.punch_allowed(from, now) { return }
             // 双方が同時に探査パケットを送り、NodeId の小さい側からハンドシェイクを始める
             self.punches.push((peer, addr, now, 0))
         } else if t == C_RELAY_SEND {
@@ -549,8 +673,13 @@ impl Endpoint {
             let to = match c.key32(1) { Some(x) => x, None => return }
             let pkt = match c.bytes(2) { Some(b) => b, None => return }
             if pkt.len() > transport.MAX_PACKET + 64 { return }
+            // 宛先は接続中のピアに限る（流量の表を任意の宛先で埋められないよう、表に入れる前に確かめる）
+            if to == *from || !self.peers.contains_key(&to) { return }
             let fk = flow_key(from, &to)
-            if !self.relay_flows.contains_key(&fk) { self.relay_flows.insert(fk, RelayFlow { window_start: now, bytes: 0 }) }
+            if !self.relay_flows.contains_key(&fk) {
+                if self.relay_flows.len() >= MAX_RELAY_FLOWS { return }
+                self.relay_flows.insert(fk, RelayFlow { window_start: now, bytes: 0 })
+            }
             let f = self.relay_flows.get_mut(&fk).unwrap()
             if now >= f.window_start + 1000 { f.window_start = now; f.bytes = 0 }
             if f.bytes + (pkt.len() as u64) > self.cfg.relay_rate_bps { return }
@@ -564,20 +693,57 @@ impl Endpoint {
                 self.events.push(Event.Relayed { from: *from, to: to, bytes: pkt.len() as u64 })
             }
         } else if t == C_RELAY_DELIVER {
+            // 中継経由の接続で届いた中継パケットは扱わない（中継の入れ子で再帰が深くなり、スタックを使い尽くすのを防ぐ）
+            if via_relay { return }
             let src = match c.key32(1) { Some(x) => x, None => return }
             let pkt = match c.bytes(2) { Some(b) => b, None => return }
-            let vaddr = self.relay_vaddr(&src)
+            if pkt.len() > transport.MAX_PACKET + 64 { return }
+            let vaddr = match self.relay_vaddr(&src) { Some(a) => a, None => return }
             self.on_datagram(pkt.as_slice(), vaddr, Path.Relay(*from), now)
         }
     }
 
-    /// 中継経由の相手に割り当てる仮のアドレス（0.0.0.x:n）
-    fn relay_vaddr(&mut self, target: &NodeId) -> SocketAddr {
-        for e in self.relay_targets.iter() { if e.0 == *target { return e.1 } }
-        let n = self.relay_targets.len() as u16 + 1u16
-        let a = SocketAddr.new([0u8, 0u8, 0u8, 1u8], n)
+    /// ホールパンチングの依頼・通知を from から受け付けてよいか（窓あたりの件数を数える）
+    fn punch_allowed(&mut self, from: &NodeId, now: u64) -> bool {
+        if !self.punch_budget.contains_key(from) {
+            // 表が大きくなったら、窓の過ぎたものを捨てる
+            if self.punch_budget.len() >= MAX_CONNS {
+                let old: Vec[NodeId] = { let mut v = Vec.new(); for e in self.punch_budget.entries() { if now >= e.1.0 + PUNCH_WINDOW_MS { v.push(*e.0) } }; v }
+                for k in old.iter() { let _ = self.punch_budget.remove(k) }
+                if self.punch_budget.len() >= MAX_CONNS { return false }
+            }
+            let _ = self.punch_budget.insert(*from, (now, 0))
+        }
+        let b = self.punch_budget.get_mut(from).unwrap()
+        if now >= b.0 + PUNCH_WINDOW_MS { *b = (now, 0) }
+        if b.1 >= MAX_PUNCH_MSGS_PER_WINDOW { return false }
+        b.1 += 1
+        true
+    }
+
+    /// 中継経由の相手に割り当てる仮のアドレス（0.0.0.1:n、n は 1〜MAX_RELAY_TARGETS）。
+    /// 表が一杯で、使われていない（接続・ハンドシェイクのない）ものを捨てても空かなければ None
+    fn relay_vaddr(&mut self, target: &NodeId) -> Option[SocketAddr] {
+        for e in self.relay_targets.iter() { if e.0 == *target { return Some(e.1) } }
+        if self.relay_targets.len() >= MAX_RELAY_TARGETS {
+            let mut kept = Vec.new()
+            for e in self.relay_targets.iter() {
+                let mut used = false
+                for c in self.conns.entries() { if c.1.addr == e.1 { used = true } }
+                for p in self.pending.entries() { if p.1.addr == e.1 { used = true } }
+                if used { kept.push(*e) }
+            }
+            self.relay_targets = kept
+            if self.relay_targets.len() >= MAX_RELAY_TARGETS { return None }
+        }
+        // 空いているポート番号を探す（表は MAX_RELAY_TARGETS 未満なので必ず見つかり、u16 もあふれない）
+        let mut used = Vec.repeat_value(false, MAX_RELAY_TARGETS + 1)
+        for e in self.relay_targets.iter() { let p = e.1.port as usize; if p < used.len() { used[p] = true } }
+        let mut n = 1usize
+        while n <= MAX_RELAY_TARGETS && used[n] { n += 1 }
+        let a = SocketAddr.new([0u8, 0u8, 0u8, 1u8], n as u16)
         self.relay_targets.push((*target, a))
-        a
+        Some(a)
     }
 
     /// 仲介者に頼んでホールパンチングを試みる（詳細設計書 3.6）
@@ -591,7 +757,7 @@ impl Endpoint {
     /// 中継ノード経由で接続する（ホールパンチングも失敗した場合）
     pub fn connect_via_relay(&mut self, relay: &NodeId, target: &NodeId) {
         if self.peers.contains_key(target) { return }
-        let vaddr = self.relay_vaddr(target)
+        let vaddr = match self.relay_vaddr(target) { Some(a) => a, None => { self.events.push(Event.ConnectFailed { addr: SocketAddr.any(0), expect: Some(*target) }); return } }
         self.connect_path(vaddr, Some(*target), Path.Relay(*relay))
     }
 
@@ -620,8 +786,11 @@ impl Endpoint {
             }
             let _ = self.send(from, transport.CH_DHT, 0, dht.stored_reply(req, ok).as_slice())
         } else if t == dht.M_NODES || t == dht.M_VALUES || t == dht.M_STORED {
-            let rpc = match self.rpcs.remove(&req) { Some(r) => r, None => return }
-            if rpc.node != *from { return }
+            // 要求を送った相手からの応答だけを受け付ける（他のピアが番号を当てて、こちらの要求を取り消せないように、
+            // 確かめてから表から外す）
+            let ok_from = match self.rpcs.get(&req) { Some(r) => r.node == *from, None => false }
+            if !ok_from { return }
+            let rpc = self.rpcs.remove(&req).unwrap()
             let mut nodes = Vec.new()
             for nd in dht.decode_nodes(c.get(3)).iter() { if nd.id != self.id.node_id { nodes.push(*nd) } }
             let mut recs = Vec.new()
@@ -695,6 +864,7 @@ impl Endpoint {
                 let msg = dht.request(mtype, req, &target)
                 let _ = self.rpcs.insert(req, Rpc { lookup: *lid, node: q.id, sent: now })
                 if !self.send(&q.id, transport.CH_DHT, 0, msg.as_slice()) {
+                    if self.queued.len() >= MAX_QUEUED { let _ = self.queued.remove(0) }
                     self.queued.push((q.id, msg))
                     self.connect(q.addr, Some(q.id))
                 }
@@ -741,7 +911,7 @@ impl Endpoint {
                 let _ = self.want.remove(i)
                 for r in recs.iter() {
                     if r.tag.as_str() == PEER_ADDR_TAG && r.signer == key {
-                        match r.body.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => { self.connect(a, Some(key)); return }, None => {} }, None => {} }
+                        match r.body.text(1) { Some(s) => match SocketAddr.parse(s.as_str()) { Some(a) => if dht.usable_addr(&a) { self.connect(a, Some(key)); return }, None => {} }, None => {} }
                     }
                 }
                 self.events.push(Event.ConnectFailed { addr: SocketAddr.any(0), expect: Some(key) })
@@ -789,11 +959,17 @@ impl Endpoint {
         for pid in pids.iter() {
             let (expired, resend) = {
                 let p = self.pending.get(pid).unwrap()
-                (p.started + self.cfg.handshake_timeout_ms <= now, p.sent_at + 500 <= now)
+                // 応答側は時間では再送しない（送信元を偽った 1 通目 1 つで、第三者へ何度も 2 通目を送らされないように。
+                // 始動側が 1 通目を再送すれば、それに応えて送り直す）
+                (p.started + self.cfg.handshake_timeout_ms <= now, p.hs.initiator && p.sent_at + 500 <= now)
             }
             if expired {
                 let p = self.pending.remove(pid).unwrap()
-                if p.hs.initiator { self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect }) }
+                if p.hs.initiator {
+                    self.events.push(Event.ConnectFailed { addr: p.addr, expect: p.expect })
+                    // つながらなかった相手への DHT 要求は捨てる
+                    match p.expect { Some(e) => { let q = std.mem.replace(&mut self.queued, Vec.new()); for it in q.into_iter() { if it.0 != e { self.queued.push(it) } } }, None => {} }
+                }
             } else if resend {
                 let (pk, a, pa) = { let p = self.pending.get_mut(pid).unwrap(); p.sent_at = now; p.tries += 1; (p.last_pkt.clone(), p.addr, p.path) }
                 self.send_raw(&pk, a, pa)
@@ -828,6 +1004,9 @@ impl Endpoint {
             }
         }
         for d in dead.iter() { self.drop_peer(d, "no response to liveness checks") }
+        // 窓の過ぎた中継の流量の記録を捨てる
+        let stale_flows: Vec[u64] = { let mut v = Vec.new(); for e in self.relay_flows.entries() { if now >= e.1.window_start + 10000 { v.push(*e.0) } }; v }
+        for k in stale_flows.iter() { let _ = self.relay_flows.remove(k) }
         self.drive_lookups(now)
         // 期限切れの記録と再登録
         if now >= self.last_expire + 60000 { self.records.expire(now); self.last_expire = now }
@@ -856,8 +1035,9 @@ impl Endpoint {
                             if c.text(0).unwrap_or(String.new()).as_str() != LAN_MAGIC { continue }
                             let id = match c.key32(1) { Some(x) => x, None => continue }
                             if id == self.id.node_id { continue }
-                            let port = c.uint(2).unwrap_or(0) as u16
-                            found.push((id, SocketAddr.new(from.ip, port)))
+                            let port = c.uint(2).unwrap_or(0)
+                            if port == 0 || port > 65535 { continue }
+                            found.push((id, SocketAddr.new(from.ip, port as u16)))
                         }
                         Err(_) => {}
                     }
@@ -1037,4 +1217,292 @@ fn hole_punch_via_intermediary_connects_directly() {
     let mut direct = false
     for e in log.iter() { match &e.1 { Event.Connected { peer, relayed, .. } => if *peer == c && !*relayed { direct = true }, _ => {} } }
     assert(direct)
+}
+
+// ---------------- 試験：悪意のある入力 ----------------
+
+/// 試験用：始動側として 1 通目のパケットを作る（詰め物を含む）
+fn test_msg1(hs: &mut Handshake, conn_id: u64, pad: usize) -> Vec[u8] {
+    let m = hs.write(Vec.repeat_value(0u8, pad).as_slice()).unwrap()
+    let mut pkt = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: conn_id, pn: 1 }.encode()
+    pkt.extend_from_slice(m.as_slice())
+    pkt
+}
+
+fn ctl(t: u64, k1: Option[&[]u8], t2: Option[&str]) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, t)
+    match k1 { Some(b) => m.b(1, b), None => {} }
+    match t2 { Some(s) => m.t(2, s), None => {} }
+    m.encode()
+}
+
+/// 2 つの端点を実際につなぎ、(端点の列、A の NodeId、B の NodeId) を返す
+fn connected_pair() -> (Vec[Endpoint], NodeId, NodeId) {
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let (a, b) = (eps[0].node_id(), eps[1].node_id())
+    let b_addr = eps[1].local_addr()
+    eps[0].connect(b_addr, Some(b))
+    let mut log = Vec.new()
+    let start = std.time.unix_ms()
+    while !(eps[0].is_connected(&b) && eps[1].is_connected(&a)) && std.time.unix_ms() < start + 2000 { run(&mut eps, 20, &mut log) }
+    assert(eps[0].is_connected(&b) && eps[1].is_connected(&a))
+    (eps, a, b)
+}
+
+@test
+fn fuzz_endpoint_inputs() {
+    assert(crypto.init())
+    let (mut eps, a, b) = connected_pair()
+    // 種：A から B への本物のデータパケット（制御・DHT のメッセージ入り）
+    let key = crypto.sha256(b"fuzz-key")
+    let mut rm = MapB.new()
+    dht.bind_key(&mut rm, &key)
+    m_text(&mut rm)
+    let rec = eps[0].id.sign_record("tsumugi/app-info/v1", rm.build())
+    let nodes = Vec.from_slice(&[NodeEntry { id: [7u8; 32], addr: SocketAddr.localhost(9), last_seen: 0 }])
+    let ctl_msgs = Vec.from_slice(&[
+        ctl(C_ADDR_OBSERVED, None, None),
+        ctl(C_PUNCH_REQUEST, Some(&b), None),
+        ctl(C_PUNCH_NOTIFY, Some(&[3u8; 32]), Some("127.0.0.1:9")),
+        ctl(C_RELAY_SEND, Some(&a), None),
+    ])
+    let mut seeds_v: Vec[Vec[u8]] = Vec.new()
+    for m in ctl_msgs.iter() { let mut s = Vec.from_slice(&[1u8]); s.extend_from_slice(m.as_slice()); seeds_v.push(s) }
+    let mut obs = MapB.new()
+    obs.u(0, C_ADDR_OBSERVED)
+    obs.t(1, "203.0.113.5:4000")
+    let mut s_obs = Vec.from_slice(&[1u8]); s_obs.extend_from_slice(obs.encode().as_slice()); seeds_v.push(s_obs)
+    // 中継で届く 1 通目
+    let mut ihs = Handshake.new(true, DhKey.generate(), PROLOGUE)
+    let m1 = test_msg1(&mut ihs, 4242, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+    let mut rd = MapB.new()
+    rd.u(0, C_RELAY_DELIVER)
+    rd.b(1, &[5u8; 32])
+    rd.b(2, m1.as_slice())
+    let mut s_rd = Vec.from_slice(&[1u8]); s_rd.extend_from_slice(rd.encode().as_slice()); seeds_v.push(s_rd)
+    let mut rs = MapB.new()
+    rs.u(0, C_RELAY_SEND)
+    rs.b(1, &a)
+    rs.b(2, m1.as_slice())
+    let mut s_rs = Vec.from_slice(&[1u8]); s_rs.extend_from_slice(rs.encode().as_slice()); seeds_v.push(s_rs)
+    let dht_msgs = Vec.from_slice(&[
+        dht.request(dht.M_FIND_NODE, 1, &key), dht.request(dht.M_FIND_VALUE, 2, &key), dht.store_request(3, &key, &rec),
+        dht.nodes_reply(4, nodes.as_slice()), dht.values_reply(5, nodes.as_slice(), &[rec.clone()]), dht.stored_reply(6, true),
+    ])
+    for m in dht_msgs.iter() { let mut s = Vec.from_slice(&[2u8]); s.extend_from_slice(m.as_slice()); seeds_v.push(s) }
+    // 見知らぬアドレスからのデータグラム：1 通目、3 通目らしきもの、データ、探査
+    let mut s0 = Vec.from_slice(&[0u8]); s0.extend_from_slice(m1.as_slice()); seeds_v.push(s0.clone())
+    let mut s3 = s0.clone(); s3[18] = 3u8; seeds_v.push(s3)
+    // A の接続から B 宛ての本物のデータパケット
+    let _ = eps[0].send(&b, transport.CH_DHT, 0, dht_msgs[0].as_slice())
+    let _ = eps[0].send(&b, transport.CH_CONTROL, 0, ctl_msgs[1].as_slice())
+    let now0 = std.time.unix_ms()
+    let pkts = {
+        let p = eps[0].peers.get(&b).unwrap().primary
+        eps[0].conns.get_mut(&p).unwrap().conn.poll_transmit(now0)
+    }
+    for p in pkts.iter() { let mut s = Vec.from_slice(&[0u8]); s.extend_from_slice(p.as_slice()); seeds_v.push(s.clone()); s[0] = 3u8; seeds_v.push(s) }
+    let mut probe = Header { version: transport.WIRE_VERSION, ptype: transport.PT_PROBE, conn_id: 0, pn: 0 }.encode()
+    probe.extend_from_slice(&a)
+    let mut sp = Vec.from_slice(&[0u8]); sp.extend_from_slice(probe.as_slice()); seeds_v.push(sp)
+    let seeds = p2p_core.fuzz.seeds(seeds_v.as_slice())
+    let mut bb = eps.remove(1)
+    // DHT の応答が届く先：検索を 1 つ進行中にしておく（要求番号 4〜6 は A への問い合わせ）
+    let ltag = bb.dht_find_value(&key)
+    let ep = std.cell.RefCell.new(bb)
+    let clock = std.cell.Cell.new(now0)
+    let unknown = SocketAddr.localhost(9)
+    p2p_core.fuzz.run("endpoint", &seeds, 1400, |inp: &[]u8| {
+        if inp.is_empty() { return }
+        let now = clock.get() + 7
+        clock.set(now)
+        let mut e = ep.borrow_mut()
+        let body = &inp[1..inp.len()]
+        let mode = inp[0] % 4u8
+        if mode == 0u8 { e.on_datagram(body, unknown, Path.Direct, now) }
+        else if mode == 1u8 { e.on_control(&a, body, false, now) }
+        else if mode == 2u8 {
+            let mut r = 4u64
+            while r <= 6 { let _ = e.rpcs.insert(r, Rpc { lookup: ltag, node: a, sent: now }); r += 1 }
+            e.on_dht_message(&a, body, now)
+            match e.lookups.get(&ltag) { Some(l) => assert(l.records.len() <= dht.MAX_LOOKUP_RECORDS && l.cands.len() <= dht.K * 3), None => {} }
+        }
+        else { e.on_datagram(body, SocketAddr.new([0u8, 0u8, 0u8, 1u8], 1), Path.Relay(a), now) }
+        // 溜まった応答は時々流す（宛先はこの試験の端点か、捨てられる宛先）
+        if now % 64 == 0 { e.flush(now) }
+        // どんな入力の後でも上限は守られている
+        assert(e.punches.len() <= MAX_PUNCHES)
+        assert(e.relay_targets.len() <= MAX_RELAY_TARGETS)
+        assert(e.observed.len() <= 16 && e.queued.len() <= MAX_QUEUED)
+        assert(e.relay_flows.len() <= MAX_RELAY_FLOWS && e.pending.len() <= MAX_PENDING_INBOUND + MAX_PENDING_OUTBOUND)
+    })
+}
+
+fn m_text(m: &mut MapB) { m.t(1, "fuzz") }
+
+@test
+fn unauthenticated_handshake_flood_is_bounded() {
+    assert(crypto.init())
+    let mut b = Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap()
+    // 受け手のソケット（2 通目が届く先）
+    let sink = UdpSocket.bind(SocketAddr.localhost(0)).unwrap()
+    let sink_addr = sink.local
+    let now = std.time.unix_ms()
+    // 詰め物のない小さな 1 通目には応えない
+    let mut hs = Handshake.new(true, DhKey.generate(), PROLOGUE)
+    let small = test_msg1(&mut hs, 1, 0)
+    b.on_datagram(small.as_slice(), sink_addr, Path.Direct, now)
+    assert(b.pending.is_empty())
+    // 詰め物のある 1 通目には応え、2 通目は 1 通目の 3 倍以内
+    let mut hs2 = Handshake.new(true, DhKey.generate(), PROLOGUE)
+    let ok1 = test_msg1(&mut hs2, 2, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+    assert(ok1.len() == HANDSHAKE1_MIN_LEN)
+    b.on_datagram(ok1.as_slice(), sink_addr, Path.Direct, now)
+    assert(b.pending.len() == 1)
+    let mut buf = Vec.new()
+    let mut got = 0usize
+    let t0 = std.time.unix_ms()
+    while got == 0 && std.time.unix_ms() < t0 + 500 { match sink.try_recv(&mut buf) { Some(_) => got = buf.len(), None => {} } }
+    assert(got > 0 && got <= AMPLIFICATION_FACTOR * ok1.len())
+    // 同じ 1 通目を繰り返し送っても、2 通目の再送は間隔と回数で制限される
+    let mut i = 0
+    while i < 50 { b.on_datagram(ok1.as_slice(), sink_addr, Path.Direct, now + 1); i += 1 }
+    assert(b.pending.get(&2u64).unwrap().tries == 1)
+    // 応答側は時間で 2 通目を再送しない
+    b.tick(now + 1000)
+    assert(b.pending.get(&2u64).unwrap().tries == 1)
+    // 同じ送信元からの半開きは MAX_PENDING_PER_SOURCE まで
+    let mut cid = 100u64
+    while cid < 150 {
+        let mut h = Handshake.new(true, DhKey.generate(), PROLOGUE)
+        let m = test_msg1(&mut h, cid, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+        b.on_datagram(m.as_slice(), sink_addr, Path.Direct, now + 2)
+        cid += 1
+    }
+    assert(b.pending.len() == MAX_PENDING_PER_SOURCE)
+    // 送信元を変えても、1 秒あたりの新しいハンドシェイクの数で止まり、全体の上限も超えない
+    let mut n = 0u32
+    while n < MAX_NEW_INBOUND_PER_SEC + 50 {
+        let mut h = Handshake.new(true, DhKey.generate(), PROLOGUE)
+        let m = test_msg1(&mut h, 1000 + n as u64, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+        let src = SocketAddr.new([127u8, 1u8, (n / 256) as u8, (n % 256) as u8], 9)
+        b.on_datagram(m.as_slice(), src, Path.Direct, now + 3)
+        n += 1
+    }
+    assert(b.pending.len() <= (MAX_NEW_INBOUND_PER_SEC as usize) + 1 && b.pending.len() <= MAX_PENDING_INBOUND)
+}
+
+@test
+fn malicious_peer_control_and_dht_are_bounded() {
+    assert(crypto.init())
+    let (mut eps, a, b) = connected_pair()
+    let now = std.time.unix_ms()
+    let mut e = eps.remove(1)
+    // 中継の宛先を大量に作らせても、u16 があふれず表も上限で止まる
+    let mut ihs = Handshake.new(true, DhKey.generate(), PROLOGUE)
+    let m1 = test_msg1(&mut ihs, 77, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+    let mut i = 0usize
+    while i < MAX_RELAY_TARGETS + 200 {
+        let mut src = [0u8; 32]
+        src[0] = (i >> 8) as u8
+        src[1] = i as u8
+        let mut rd = MapB.new()
+        rd.u(0, C_RELAY_DELIVER)
+        rd.b(1, &src)
+        rd.b(2, b"x")
+        e.on_control(&a, rd.encode().as_slice(), false, now)
+        i += 1
+    }
+    assert(e.relay_targets.len() <= MAX_RELAY_TARGETS)
+    // 中継経由の接続で届いた中継パケットは扱わない（入れ子の防止）
+    let mut rd = MapB.new()
+    rd.u(0, C_RELAY_DELIVER)
+    rd.b(1, &[9u8; 32])
+    rd.b(2, m1.as_slice())
+    let before = e.pending.len()
+    e.on_control(&a, rd.encode().as_slice(), true, now)
+    assert(e.pending.len() == before)
+    // 接続していない宛先への中継依頼は、流量の表にも入れない
+    let mut k = 0usize
+    while k < 100 {
+        let mut to = [1u8; 32]
+        to[0] = k as u8
+        let mut rs = MapB.new()
+        rs.u(0, C_RELAY_SEND)
+        rs.b(1, &to)
+        rs.b(2, b"pkt")
+        e.on_control(&a, rs.encode().as_slice(), false, now)
+        k += 1
+    }
+    assert(e.relay_flows.is_empty())
+    // 任意のアドレスへのホールパンチングの通知は、頻度と同時の数で制限される
+    let mut j = 0usize
+    while j < 100 {
+        let mut p = [2u8; 32]
+        p[0] = j as u8
+        e.on_control(&a, ctl(C_PUNCH_NOTIFY, Some(&p), Some("198.51.100.7:4000")).as_slice(), false, now)
+        j += 1
+    }
+    assert(e.punches.len() <= MAX_PUNCH_MSGS_PER_WINDOW as usize)
+    // 自分の外向きアドレスの観測は 1 ピア 1 票
+    j = 0
+    while j < 40 {
+        let mut o = MapB.new()
+        o.u(0, C_ADDR_OBSERVED)
+        o.t(1, format("203.0.113.{}:5000", j).as_str())
+        e.on_control(&a, o.encode().as_slice(), false, now)
+        j += 1
+    }
+    assert(e.observed.len() == 1)
+    // 時刻差：1 台だけのピアが大きくずれた値を返しても、中央値に使わず警告も出さない
+    let p = e.peers.get(&a).unwrap().primary
+    {
+        let cs = e.conns.get_mut(&p).unwrap()
+        cs.offset_ms = 9000000000
+        cs.has_offset = true
+    }
+    e.check_skew()
+    assert(e.clock_offset_ms() == 0 && !e.clock_skewed())
+    // 他のピアからの DHT 応答で、こちらの要求を取り消せない
+    let _ = e.rpcs.insert(555, Rpc { lookup: 1, node: [8u8; 32], sent: now })
+    e.on_dht_message(&a, dht.nodes_reply(555, &[]).as_slice(), now)
+    assert(e.rpcs.contains_key(&555u64))
+    // 大きすぎるメッセージの送信は（落ちずに）断る
+    assert(!e.send(&a, transport.CH_APP, 0, Vec.repeat_value(0u8, transport.MAX_MESSAGE + 1).as_slice()))
+    let _ = b
+}
+
+@test
+fn same_peer_connections_are_capped() {
+    assert(crypto.init())
+    let (mut eps, a, b) = connected_pair()
+    // A の静的鍵と身元情報を使って、試験のソケットから B へ何度もハンドシェイクを完了させる
+    let sink = UdpSocket.bind(SocketAddr.localhost(0)).unwrap()
+    let mut n = 0u64
+    while n < (MAX_CONNS_PER_PEER as u64) + 4 {
+        let now = std.time.unix_ms()
+        let mut hs = Handshake.new(true, eps[0].static_key.clone(), PROLOGUE)
+        let cid = 9000 + n
+        let m1 = test_msg1(&mut hs, cid, HANDSHAKE1_MIN_LEN - transport.HEADER_LEN - 32)
+        eps[1].on_datagram(m1.as_slice(), sink.local, Path.Direct, now)
+        let mut buf = Vec.new()
+        let mut got = false
+        let t0 = std.time.unix_ms()
+        while !got && std.time.unix_ms() < t0 + 500 { match sink.try_recv(&mut buf) { Some(_) => got = true, None => {} } }
+        assert(got)
+        let _ = hs.read(&buf[transport.HEADER_LEN..buf.len()]).unwrap()
+        let ip = eps[0].identity_payload.clone()
+        let m3 = hs.write(ip.as_slice()).unwrap()
+        let mut pkt = Header { version: transport.WIRE_VERSION, ptype: transport.PT_HANDSHAKE, conn_id: cid, pn: 3 }.encode()
+        pkt.extend_from_slice(m3.as_slice())
+        eps[1].on_datagram(pkt.as_slice(), sink.local, Path.Direct, now)
+        n += 1
+    }
+    assert(eps[1].peers.get(&a).unwrap().conns.len() == MAX_CONNS_PER_PEER)
+    assert(eps[1].conns.len() == MAX_CONNS_PER_PEER)
+    // 本来の接続（送信に使うもの）は生きている
+    assert(eps[1].is_connected(&a) && eps[0].is_connected(&b))
 }

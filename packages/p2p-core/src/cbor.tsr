@@ -30,6 +30,10 @@ pub enum CborError {
 }
 
 pub const MAX_DEPTH: usize = 16
+/// 配列・マップの要素数として宣言された値で、先に確保してよい要素数の上限。
+/// 宣言された数は入力の残りの長さ以下に限っているが、値 1 つ（Cbor）は 1 バイトより大きいため、
+/// 宣言どおりに確保すると入力の数十倍の領域を一度に取られる。超える分は要素を読みながら伸ばす
+const PREALLOC_MAX: u64 = 64
 
 fn head(out: &mut Vec[u8], major: u8, v: u64) {
     let m = major << 5
@@ -206,14 +210,14 @@ impl['a] Decoder['a] {
         let rest = (self.b.len() - self.pos) as u64
         if major == 4u8 {
             if v > rest { return Err(CborError.Truncated) }
-            let mut a = Vec.with_capacity(v as usize)
+            let mut a = Vec.with_capacity((if v < PREALLOC_MAX { v } else { PREALLOC_MAX }) as usize)
             let mut i = 0u64
             while i < v { a.push(self.value(depth + 1)?); i += 1 }
             return Ok(Cbor.Array(a))
         }
         // major == 5：マップ。キーの符号化が厳密に昇順であること（重複も拒否）
         if v > rest / 2 { return Err(CborError.Truncated) }
-        let mut m = Vec.with_capacity(v as usize)
+        let mut m = Vec.with_capacity((if v < PREALLOC_MAX { v } else { PREALLOC_MAX }) as usize)
         let mut prev_start = 0usize
         let mut prev_end = 0usize
         let mut i = 0u64
@@ -294,4 +298,38 @@ fn decode_random_inputs_never_panics() {
         }
         i += 1
     }
+}
+
+@test
+fn fuzz_cbor_decode() {
+    // 復号できたものは、決定的符号化で元のバイト列に戻る（厳格な復号の確認）
+    let mut m = MapB.new()
+    m.b(0, b"abc")
+    m.t(1, "あいう")
+    m.put(2, Cbor.Array(Vec.from_slice(&[uint(1), Cbor.Nint(70000), Cbor.Null, Cbor.Bool(true), Cbor.Bool(false)])))
+    m.u(3, 1000000000000)
+    let mut inner = MapB.new()
+    inner.b(99, &[7u8; 32])
+    inner.put(1, Cbor.Array(Vec.from_slice(&[text("x"), Cbor.Array(Vec.new()), Cbor.Map(Vec.new())])))
+    m.put(4, inner.build())
+    let seeds = p2p_core.fuzz.seeds(&[m.encode(), Vec.from_slice(b"\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x00"), Vec.from_slice(b"\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x00")])
+    p2p_core.fuzz.run("cbor", &seeds, 512, |b: &[]u8| {
+        match Cbor.decode(b) {
+            Ok(v) => assert(v.encode().as_slice() == b, "non-canonical input accepted"),
+            Err(_) => {}
+        }
+    })
+    // 巨大な長さの宣言は先に確保せず、残りの長さで拒否する
+    assert(Cbor.decode(b"\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x00") == Err(CborError.Truncated))
+    assert(Cbor.decode(b"\xbb\xff\xff\xff\xff\xff\xff\xff\xff\x00") == Err(CborError.Truncated))
+    assert(Cbor.decode(b"\x5b\xff\xff\xff\xff\xff\xff\xff\xff\x00") == Err(CborError.Truncated))
+    assert(Cbor.decode(b"\x7b\xff\xff\xff\xff\xff\xff\xff\xff\x00") == Err(CborError.Truncated))
+    // 不定長の文字列・マップ
+    assert(Cbor.decode(b"\x5f\x41\x00\xff").is_err())
+    assert(Cbor.decode(b"\xbf\xff").is_err())
+    // 入れ子はちょうど上限まで受け付ける
+    let ok_deep = Vec.repeat_value(129u8, MAX_DEPTH)
+    let mut od = ok_deep.clone()
+    od.push(0u8)
+    assert(Cbor.decode(od.as_slice()).is_ok())
 }
