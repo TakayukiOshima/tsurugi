@@ -38,6 +38,31 @@ fn string(b: &[]u8, pos: usize, prefix: u32) -> Result[(Vec[u8], usize), String]
     Ok((if huff { hpack.huffman_decode(raw)? } else { Vec.from_slice(raw) }, p + n))
 }
 
+/// 復号したフィールドの区切りの大きさの上限（名前 + 値 + 32 の和、RFC 9114 4.2.2 の数え方）。
+/// 1 バイトの静的表の参照が数十バイトに広がるので、復号の後の大きさで抑える
+pub const MAX_FIELD_SECTION: usize = 65536
+
+/// フィールドの名前と値が HTTP/3 で許される形か（RFC 9114 4.2：名前は小文字で区切りや制御文字を含まない、値は NUL・CR・LF を含まない）
+fn valid_field(name: &[]u8, value: &[]u8) -> bool {
+    if name.is_empty() { return false }
+    let mut i = 0usize
+    while i < name.len() {
+        let c = name[i]
+        if c <= 32u8 || c >= 127u8 || (c >= 65u8 && c <= 90u8) || (c == 58u8 && i > 0) { return false }
+        i += 1
+    }
+    for c in value.iter() { if *c == 0u8 || *c == 10u8 || *c == 13u8 { return false } }
+    true
+}
+
+fn push_field(out: &mut Vec[(String, String)], size: &mut usize, name: &[]u8, value: &[]u8) -> Result[(), String] {
+    if !valid_field(name, value) { return Err(String.from("malformed-field")) }
+    *size += name.len() + value.len() + 32
+    if *size > MAX_FIELD_SECTION { return Err(String.from("header-list-too-large")) }
+    out.push((String.from_utf8_lossy(name), String.from_utf8_lossy(value)))
+    Ok(())
+}
+
 fn static_entry(i: usize) -> Result[(String, String), String] {
     if i >= 99 { return Err(String.from("bad-static-index")) }
     Ok((String.from(STATIC[i].0), String.from(STATIC[i].1)))
@@ -45,17 +70,22 @@ fn static_entry(i: usize) -> Result[(String, String), String] {
 
 /// フィールドの区切り（HEADERS の中身）を復号する。動的表を参照するものは誤り
 pub fn decode(b: &[]u8) -> Result[Vec[(String, String)], String] {
+    if b.len() > MAX_FIELD_SECTION { return Err(String.from("header-list-too-large")) }
     let (ric, p1) = hpack.decode_int(b, 0, 8)?
     if ric != 0 { return Err(String.from("dynamic-table-not-allowed")) }
+    // Required Insert Count が 0 のとき、負の Base（符号のビットが 1）は誤り
+    if p1 >= b.len() || b[p1] & 128u8 != 0u8 { return Err(String.from("bad-base")) }
     let (_, mut p) = hpack.decode_int(b, p1, 7)?
     let mut out = Vec.new()
+    let mut size = 0usize
     while p < b.len() {
         let c = b[p]
         if c & 128u8 != 0u8 {
             // 索引付き（1 T index6）
             if c & 64u8 == 0u8 { return Err(String.from("dynamic-table-not-allowed")) }
             let (i, np) = hpack.decode_int(b, p, 6)?
-            out.push(static_entry(i)?)
+            let e = static_entry(i)?
+            push_field(&mut out, &mut size, e.0.as_bytes(), e.1.as_bytes())?
             p = np
         } else if c & 192u8 == 64u8 {
             // 名前を参照するリテラル（01 N T index4）
@@ -63,13 +93,13 @@ pub fn decode(b: &[]u8) -> Result[Vec[(String, String)], String] {
             let (i, np) = hpack.decode_int(b, p, 4)?
             let name = static_entry(i)?.0
             let (v, np2) = string(b, np, 7)?
-            out.push((name, String.from_utf8_lossy(v.as_slice())))
+            push_field(&mut out, &mut size, name.as_bytes(), v.as_slice())?
             p = np2
         } else if c & 224u8 == 32u8 {
             // 名前もリテラル（001 N H len3）
             let (n, np) = string(b, p, 3)?
             let (v, np2) = string(b, np, 7)?
-            out.push((String.from_utf8_lossy(n.as_slice()), String.from_utf8_lossy(v.as_slice())))
+            push_field(&mut out, &mut size, n.as_slice(), v.as_slice())?
             p = np2
         } else {
             return Err(String.from("dynamic-table-not-allowed"))
@@ -102,4 +132,38 @@ fn qpack_vectors() {
     let hs = Vec.from_slice(&[(String.from(":method"), String.from("POST")), (String.from("x-long"), String.from_utf8_lossy(Vec.repeat_value(98u8, 200).as_slice()))])
     assert(decode(encode(&hs).as_slice()).unwrap() == hs)
     assert(decode(&[1u8, 0u8]).is_err() && decode(&[0u8, 0u8, 128u8]).is_err())
+}
+
+@test
+fn qpack_limits() {
+    // 静的表の外の索引・動的表の参照（容量 0 を申し出ている）・負の Base・大きすぎる整数
+    assert(decode(&[0u8, 0u8, 255u8, 100u8]).is_err() && decode(&[0u8, 0u8, 0x80u8]).is_err() && decode(&[0u8, 0u8, 0x10u8]).is_err())
+    assert(decode(&[0u8, 128u8, 0xc0u8]).is_err() && decode(&[0u8, 0u8, 0x3fu8, 255u8, 255u8, 255u8, 255u8, 255u8, 1u8]).is_err())
+    // 1 バイトの参照を大量に並べても、復号の後の大きさで止まる
+    let mut b = Vec.from_slice(&[0u8, 0u8])
+    let mut k = 0
+    while k < 5000 { b.push(0xc0u8 | 52u8); k += 1 }
+    assert(decode(b.as_slice()).unwrap_err().as_str() == "header-list-too-large")
+    // 名前の大文字・値の改行は誤り
+    let bad = Vec.from_slice(&[(String.from("X-A"), String.from("1"))])
+    assert(decode(encode(&bad).as_slice()).is_err())
+    let bad = Vec.from_slice(&[(String.from("x-a"), String.from("1\r\nset-cookie: a"))])
+    assert(decode(encode(&bad).as_slice()).is_err())
+}
+
+@test
+fn fuzz_qpack_decode() {
+    let v = p2p_core.crypto.unhex("0000c0c1c2d1d9f6ff23e95f1d8e1d75d0620d263d4c795896a127a72f00f2b2516d36cc6f03e7b4a1").unwrap()
+    let hs = Vec.from_slice(&[(String.from(":status"), String.from("200")), (String.from("x-long"), String.from_utf8_lossy(Vec.repeat_value(98u8, 200).as_slice()))])
+    p2p_core.fuzz.run("qpack-decode", &p2p_core.fuzz.seeds(&[v, encode(&hs)]), 2048, |b: &[]u8| {
+        match decode(b) {
+            Ok(out) => {
+                let mut size = 0usize
+                for h in out.iter() { size += h.0.len() + h.1.len() + 32 }
+                // 置き換え文字（U+FFFD）で長くなることがあるので、余裕をみる
+                assert(size <= MAX_FIELD_SECTION * 3)
+            }
+            Err(_) => {}
+        }
+    })
 }

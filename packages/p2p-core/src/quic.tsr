@@ -19,6 +19,31 @@ const RETRY_NONCE: &str = "461599d35d632bf2239825bb"
 const MAX_PAYLOAD: usize = 1100
 const MAX_IN_FLIGHT: usize = 32
 const RECV_WINDOW: u64 = 16777216
+/// 相手が開く単方向のストリームの受信の窓と、その数の上限（転送の約束で申し出る値）
+const UNI_WINDOW: u64 = 1048576
+const MAX_UNI_STREAMS: u64 = 16
+/// 可変長の整数で表せる最大（2^62 - 1）。ストリーム・CRYPTO の位置はこれを超えてはならない
+const MAX_VARINT: u64 = 4611686018427387903
+/// 接続 ID の長さの上限（RFC 9000 17.2）
+const MAX_CID: usize = 20
+/// CRYPTO のデータを、読み終えた位置からどこまで先まで受け付けるか（これを超えたら CRYPTO_BUFFER_EXCEEDED）
+const CRYPTO_WINDOW: u64 = 262144
+/// TLS のハンドシェイクのメッセージ 1 つの大きさの上限
+const MAX_HS_MSG: usize = 262144
+/// 証明書の連鎖の長さの上限
+const MAX_CERTS: usize = 10
+/// 順番待ちの断片（CRYPTO・ストリーム）の数の上限
+const MAX_CHUNKS: usize = 1024
+/// 送る ACK に載せる範囲の数の上限（パケットに収まるように）
+const MAX_ACK_RANGES: usize = 32
+/// 覚えておく受け取ったパケット番号の数
+const MAX_RX_PNS: usize = 256
+/// 送り待ちの制御の枠（PATH_RESPONSE など）の数の上限
+const MAX_CONTROL: usize = 16
+/// Retry のトークンの長さの上限（これより長い Retry は捨てる：Initial が大きくなりすぎるため）
+const MAX_TOKEN: usize = 512
+/// HTTP/3 の HEADERS 枠の数の上限（1xx の応答を含む）
+const MAX_H3_HEADERS: usize = 16
 
 // ---------------- 可変長の整数 ----------------
 
@@ -94,17 +119,22 @@ struct Space {
     crypto_in: Vec[(u64, Vec[u8])]
     crypto_off: u64
     crypto_buf: Vec[u8]
+    /// crypto_in に入っている（順番待ちの）バイト数
+    crypto_buffered: usize
+    /// これより小さいパケット番号は、重複を確かめられないので捨てる
+    rx_floor: u64
     sent: Vec[Sent]
     discarded: bool
 }
 
 fn new_space() -> Space {
     Space { tx: None, rx: None, next_pn: 0, largest_rx: -1, rx_pns: Vec.new(), ack_pending: false, crypto_out: Vec.new(), crypto_sent: 0, crypto_rtx: Vec.new(),
-        crypto_in: Vec.new(), crypto_off: 0, crypto_buf: Vec.new(), sent: Vec.new(), discarded: false }
+        crypto_in: Vec.new(), crypto_off: 0, crypto_buf: Vec.new(), crypto_buffered: 0, rx_floor: 0, sent: Vec.new(), discarded: false }
 }
 
 struct SendStream { id: u64, data: Vec[u8], off: u64, fin: bool, fin_sent: bool, max: u64, rtx: Vec[(u64, usize, bool)] }
-struct RecvStream { id: u64, chunks: Vec[(u64, Vec[u8])], off: u64, buf: Vec[u8], fin_at: i64 }
+/// off：先頭からつながって buf に入った位置、hi：届いた最大の位置、buffered：chunks に入っているバイト数
+struct RecvStream { id: u64, chunks: Vec[(u64, Vec[u8])], off: u64, buf: Vec[u8], fin_at: i64, hi: u64, buffered: usize }
 
 pub struct Quic {
     sock: UdpSocket
@@ -128,6 +158,9 @@ pub struct Quic {
     ip: Option[Vec[u8]]
     roots: Roots
     hs_complete: bool
+    /// ハンドシェイクの進み具合：0 ServerHello 待ち、1 EncryptedExtensions 待ち、2 Certificate 待ち、
+    /// 3 CertificateVerify 待ち、4 Finished 待ち、5 完了
+    hs_state: u8
     // 相手の上限
     max_data: u64
     data_sent: u64
@@ -135,6 +168,8 @@ pub struct Quic {
     max_uni: u64
     sends: Vec[SendStream]
     recvs: Vec[RecvStream]
+    /// 受け取ったストリームのデータの量（各ストリームの最大の位置の和。接続の流量制御）
+    rx_data: u64
     control: Vec[Vec[u8]]
     pto_count: u32
     last_send: u64
@@ -145,6 +180,14 @@ fn space_of_type(ty: u8) -> usize { if ty == 0u8 { 0 } else { 1 } }
 
 impl Quic {
     fn rand_cid() -> Vec[u8] { crypto.random_bytes(8) }
+
+    fn new(sock: UdpSocket, peer: Addr, server_name: String, ip: Option[Vec[u8]], roots: Roots) -> Quic {
+        let dcid = Quic.rand_cid()
+        Quic { sock: sock, peer: peer, scid: Quic.rand_cid(), dcid: dcid.clone(), odcid: dcid, token: Vec.new(), retry_scid: None, server_scid: None,
+            spaces: { let mut v = Vec.new(); v.push(new_space()); v.push(new_space()); v.push(new_space()); v }, dh: crypto.DhKey.generate(), transcript: Vec.new(), certs: Vec.new(), verified: false,
+            c_hs: Vec.new(), s_hs: Vec.new(), master: Vec.new(), server_name: server_name, ip: ip, roots: roots, hs_complete: false, hs_state: 0u8,
+            max_data: 0, data_sent: 0, max_bidi: 0, max_uni: 0, sends: Vec.new(), recvs: Vec.new(), rx_data: 0, control: Vec.new(), pto_count: 0, last_send: 0, closed: None }
+    }
 
     fn set_initial_keys(&mut self) {
         let salt = crypto.unhex(INITIAL_SALT).unwrap()
@@ -184,9 +227,9 @@ impl Quic {
         tp_int(&mut tp, 4, RECV_WINDOW)
         tp_int(&mut tp, 5, RECV_WINDOW)
         tp_int(&mut tp, 6, 65536)
-        tp_int(&mut tp, 7, 1048576)
+        tp_int(&mut tp, 7, UNI_WINDOW)
         tp_int(&mut tp, 8, 0)
-        tp_int(&mut tp, 9, 16)
+        tp_int(&mut tp, 9, MAX_UNI_STREAMS)
         put_varint(&mut tp, 15)
         put_varint(&mut tp, self.scid.len() as u64)
         tp.extend_from_slice(self.scid.as_slice())
@@ -202,28 +245,35 @@ impl Quic {
     /// level の CRYPTO のデータが届いた
     fn on_crypto(&mut self, level: usize, off: u64, data: Vec[u8]) -> Result[(), String] {
         let sp = &mut self.spaces[level]
-        if off + data.len() as u64 <= sp.crypto_off { return Ok(()) }
+        let end = off + data.len() as u64
+        if end > MAX_VARINT { return Err(String.from("frame-encoding-error")) }
+        if end <= sp.crypto_off || data.is_empty() { return Ok(()) }
+        // 読み終えた位置から先、決まった量までしか溜めない（CRYPTO_BUFFER_EXCEEDED）
+        if end > sp.crypto_off + CRYPTO_WINDOW { return Err(String.from("crypto-buffer-exceeded")) }
+        if sp.crypto_buffered + data.len() > 2 * (CRYPTO_WINDOW as usize) || sp.crypto_in.len() >= MAX_CHUNKS { return Err(String.from("crypto-buffer-exceeded")) }
+        sp.crypto_buffered += data.len()
         sp.crypto_in.push((off, data))
         // 順番どおりにつながったものを取り出す
         loop {
             let mut progressed = false
             let mut i = 0usize
             while i < sp.crypto_in.len() {
-                let (o, d) = (sp.crypto_in[i].0, sp.crypto_in[i].1.clone())
-                if o <= sp.crypto_off {
+                if sp.crypto_in[i].0 <= sp.crypto_off {
+                    let (o, d) = sp.crypto_in.remove(i)
+                    sp.crypto_buffered -= d.len()
                     let skip = (sp.crypto_off - o) as usize
                     if skip < d.len() { sp.crypto_buf.extend_from_slice(&d.as_slice()[skip..d.len()]); sp.crypto_off = o + d.len() as u64 }
-                    let _ = sp.crypto_in.remove(i)
                     progressed = true
                 } else { i += 1 }
             }
             if !progressed { break }
         }
-        if sp.crypto_buf.len() > 262144 { return Err(String.from("crypto-buffer-too-large")) }
+        if sp.crypto_buf.len() > MAX_HS_MSG + 4 { return Err(String.from("crypto-buffer-too-large")) }
         loop {
             let buf = &self.spaces[level].crypto_buf
             if buf.len() < 4 { break }
             let n = 4 + u24be(buf.as_slice(), 1)
+            if n > MAX_HS_MSG { return Err(String.from("handshake-message-too-large")) }
             if buf.len() < n { break }
             let m = Vec.from_slice(&buf.as_slice()[0..n])
             self.spaces[level].crypto_buf.drain_front(n)
@@ -232,31 +282,55 @@ impl Quic {
         Ok(())
     }
 
+    /// ServerHello の中身を読み、相手の鍵の共有（X25519 の公開鍵）を返す
+    fn server_hello(mb: &[]u8) -> Result[[32]u8, String] {
+        let bad = String.from("bad-server-hello")
+        // legacy_version(2) random(32) session_id(1+0) cipher_suite(2) compression(1) extensions(2+)
+        if mb.len() < 40 || u16be(mb, 0) != 771 { return Err(bad) }
+        // 空の session_id を送ったので、同じ（空の）ものが返るはず
+        if mb[34] != 0u8 { return Err(bad) }
+        let mut i = 35usize
+        if u16be(mb, i) != 4865 { return Err(String.from("bad-cipher-suite")) }
+        if mb[i + 2] != 0u8 { return Err(bad) }
+        i += 3
+        let el = u16be(mb, i)
+        i += 2
+        let end = i + el
+        if end != mb.len() { return Err(bad) }
+        let mut ok = false
+        let mut spub: Option[[32]u8] = None
+        let mut seen: Vec[usize] = Vec.new()
+        while i < end {
+            if i + 4 > end { return Err(bad) }
+            let ty = u16be(mb, i)
+            let l = u16be(mb, i + 2)
+            if i + 4 + l > end { return Err(bad) }
+            for s in seen.iter() { if *s == ty { return Err(String.from("duplicate-extension")) } }
+            seen.push(ty)
+            let d = &mb[i + 4..i + 4 + l]
+            if ty == 43 { if l == 2 && d[0] == 3u8 && d[1] == 4u8 { ok = true } else { return Err(String.from("not-tls13")) } }
+            if ty == 51 {
+                if l != 36 || u16be(d, 0) != 29 || u16be(d, 2) != 32 { return Err(String.from("bad-key-share")) }
+                spub = crypto.key_from(&d[4..36])
+            }
+            i += 4 + l
+        }
+        if !ok { return Err(String.from("not-tls13")) }
+        match spub { Some(k) => Ok(k), None => Err(String.from("no-key-share")) }
+    }
+
     fn on_handshake(&mut self, level: usize, m: Vec[u8]) -> Result[(), String] {
         let mb = &m.as_slice()[4..m.len()]
+        let unexpected = format("unexpected-handshake-{}", m[0])
+        if level == 2 {
+            // 1-RTT の CRYPTO：NewSessionTicket だけを受け付ける（再開はしないので捨てる）
+            if m[0] == 4u8 && self.hs_state == 5u8 { return Ok(()) }
+            return Err(unexpected)
+        }
         if level == 0 {
-            if m[0] != 2u8 { return Err(String.from("expected-server-hello")) }
-            if mb.len() < 38 { return Err(String.from("bad-server-hello")) }
-            let sid = mb[34] as usize
-            let mut i = 35 + sid
-            if i + 5 > mb.len() || u16be(mb, i) != 4865 { return Err(String.from("bad-cipher-suite")) }
-            i += 3
-            let el = u16be(mb, i)
-            i += 2
-            let end = i + el
-            if end > mb.len() { return Err(String.from("bad-server-hello")) }
-            let mut ok = false
-            let mut spub: Option[[32]u8] = None
-            while i + 4 <= end {
-                let ty = u16be(mb, i)
-                let l = u16be(mb, i + 2)
-                let d = &mb[i + 4..i + 4 + l]
-                if ty == 43 && l == 2 && d[0] == 3u8 && d[1] == 4u8 { ok = true }
-                if ty == 51 && l == 36 && d[1] == 29u8 { spub = crypto.key_from(&d[4..36]) }
-                i += 4 + l
-            }
-            if !ok { return Err(String.from("not-tls13")) }
-            let shared = match spub { Some(k) => match self.dh.dh(&k) { Some(s) => s, None => return Err(String.from("bad-key-share")) }, None => return Err(String.from("no-key-share")) }
+            if m[0] != 2u8 || self.hs_state != 0u8 { return Err(String.from("expected-server-hello")) }
+            let spub = Quic.server_hello(mb)?
+            let shared = match self.dh.dh(&spub) { Some(s) => s, None => return Err(String.from("bad-key-share")) }
             self.transcript.extend_from_slice(m.as_slice())
             let empty = client.hash(&[])
             let early = client.extract(&[], &[0u8; 32])
@@ -269,50 +343,74 @@ impl Quic {
             self.master = client.extract(d2.as_slice(), &[0u8; 32])
             self.spaces[1].tx = Some(pkeys(self.c_hs.as_slice()))
             self.spaces[1].rx = Some(pkeys(self.s_hs.as_slice()))
+            self.hs_state = 1u8
             return Ok(())
         }
         if level != 1 { return Err(String.from("unexpected-handshake-level")) }
-        if m[0] == 8u8 {
-            // EncryptedExtensions：ALPN（h3）と相手の転送の約束
+        // Handshake の空間のメッセージは決まった順番でしか来ない
+        if m[0] == 8u8 && self.hs_state == 1u8 {
+            // EncryptedExtensions：ALPN（h3）と相手の転送の約束（どちらも必須、重複は誤り）
+            let bad = String.from("bad-encrypted-extensions")
+            if mb.len() < 2 { return Err(bad) }
+            let end = 2 + u16be(mb, 0)
+            if end != mb.len() { return Err(bad) }
             let mut alpn_ok = false
-            let el = u16be(mb, 0)
+            let mut tp_ok = false
+            let mut seen: Vec[usize] = Vec.new()
             let mut q = 2usize
-            while q + 4 <= 2 + el {
+            while q < end {
+                if q + 4 > end { return Err(bad) }
                 let ty = u16be(mb, q)
                 let l = u16be(mb, q + 2)
+                if q + 4 + l > end { return Err(bad) }
+                for s in seen.iter() { if *s == ty { return Err(String.from("duplicate-extension")) } }
+                seen.push(ty)
                 let d = &mb[q + 4..q + 4 + l]
-                if ty == 16 && l == 5 && d[3] == 104u8 && d[4] == 51u8 { alpn_ok = true }
-                if ty == 57 { self.peer_params(d)? }
+                if ty == 16 { if l == 5 && d[0] == 0u8 && d[1] == 3u8 && d[2] == 2u8 && d[3] == 104u8 && d[4] == 51u8 { alpn_ok = true } else { return Err(String.from("alpn-h3-not-selected")) } }
+                if ty == 57 { self.peer_params(d)?; tp_ok = true }
                 q += 4 + l
             }
             if !alpn_ok { return Err(String.from("alpn-h3-not-selected")) }
-        } else if m[0] == 11u8 {
-            let mut p = 1 + mb[0] as usize
-            let total = u24be(mb, p)
+            if !tp_ok { return Err(String.from("missing-transport-parameters")) }
+            self.hs_state = 2u8
+        } else if m[0] == 11u8 && self.hs_state == 2u8 {
+            let bad = String.from("bad-certificate-message")
+            // certificate_request_context はサーバからは空
+            if mb.len() < 4 || mb[0] != 0u8 { return Err(bad) }
+            let mut p = 1usize
+            let lend = p + 3 + u24be(mb, p)
             p += 3
-            let lend = p + total
-            while p + 3 <= lend {
+            if lend != mb.len() { return Err(bad) }
+            while p < lend {
+                if p + 3 > lend { return Err(bad) }
                 let cl = u24be(mb, p)
                 p += 3
+                if cl == 0 || p + cl > lend { return Err(bad) }
+                if self.certs.len() >= MAX_CERTS { return Err(String.from("certificate-chain-too-long")) }
                 match x509.parse(&mb[p..p + cl]) { Some(c) => self.certs.push(c), None => return Err(String.from("unparsable-certificate")) }
                 p += cl
+                if p + 2 > lend { return Err(bad) }
                 p += 2 + u16be(mb, p)
+                if p > lend { return Err(bad) }
             }
             match x509.verify_chain(&self.certs, &self.roots, self.server_name.as_str(), self.ip.clone(), (std.time.unix_ms() / 1000) as i64) {
                 Ok(()) => {}
                 Err(e) => return Err(format("certificate:{}", e)),
             }
-        } else if m[0] == 15u8 {
-            if self.certs.is_empty() { return Err(String.from("bad-certificate-verify")) }
+            self.hs_state = 3u8
+        } else if m[0] == 15u8 && self.hs_state == 3u8 {
+            if self.certs.is_empty() || mb.len() < 4 { return Err(String.from("bad-certificate-verify")) }
             let scheme = u16be(mb, 0)
             let sl = u16be(mb, 2)
+            if 4 + sl != mb.len() { return Err(String.from("bad-certificate-verify")) }
             let mut signed = Vec.repeat_value(32u8, 64)
             signed.extend_from_slice(b"TLS 1.3, server CertificateVerify")
             signed.push(0u8)
             signed.extend_from_slice(client.hash(self.transcript.as_slice()).as_slice())
             if !client.verify_cv(&self.certs[0].key, scheme, signed.as_slice(), &mb[4..4 + sl]) { return Err(String.from("bad-certificate-verify-signature")) }
             self.verified = true
-        } else if m[0] == 20u8 {
+            self.hs_state = 4u8
+        } else if m[0] == 20u8 && self.hs_state == 4u8 {
             if !self.verified { return Err(String.from("server-not-authenticated")) }
             let fk = expand_label(self.s_hs.as_slice(), "finished", &[], 32)
             let want = crypto.hmac_sha256(fk.as_slice(), client.hash(self.transcript.as_slice()).as_slice())
@@ -327,35 +425,58 @@ impl Quic {
             self.spaces[2].tx = Some(pkeys(c_ap.as_slice()))
             self.spaces[2].rx = Some(pkeys(s_ap.as_slice()))
             self.hs_complete = true
+            self.hs_state = 5u8
             // 最初の Handshake のパケットを送るときに Initial の鍵を捨てる
             self.spaces[0].discarded = true
             return Ok(())
-        } else { return Err(format("unexpected-handshake-{}", m[0])) }
+        } else { return Err(unexpected) }
         self.transcript.extend_from_slice(m.as_slice())
         Ok(())
     }
 
+    /// 相手の転送の約束（RFC 9000 18.2）。接続 ID の 3 つの欄（7.3）はハンドシェイクの認証の一部なので必ず確かめる
     fn peer_params(&mut self, d: &[]u8) -> Result[(), String] {
+        let bad = String.from("bad-transport-parameters")
         let mut p = 0usize
         let mut odcid_ok = false
         let mut iscid_ok = false
         let mut rscid_ok = self.retry_scid.is_none()
+        let mut seen: Vec[u64] = Vec.new()
+        let mut max_data = 0u64
+        let mut max_bidi = 0u64
+        let mut max_uni = 0u64
         while p < d.len() {
-            let (id, p1) = match get_varint(d, p) { Some(x) => x, None => return Err(String.from("bad-transport-parameters")) }
-            let (l, p2) = match get_varint(d, p1) { Some(x) => x, None => return Err(String.from("bad-transport-parameters")) }
+            let (id, p1) = match get_varint(d, p) { Some(x) => x, None => return Err(bad) }
+            let (l, p2) = match get_varint(d, p1) { Some(x) => x, None => return Err(bad) }
+            if l > (d.len() - p2) as u64 { return Err(bad) }
             let e = p2 + l as usize
-            if e > d.len() { return Err(String.from("bad-transport-parameters")) }
             let v = &d[p2..e]
-            let iv = match get_varint(v, 0) { Some(x) => x.0, None => 0 }
+            for s in seen.iter() { if *s == id { return Err(String.from("duplicate-transport-parameter")) } }
+            seen.push(id)
+            // 整数の値をとるもの：中身はちょうど 1 つの可変長の整数
+            let is_int = id == 1 || (id >= 3 && id <= 11) || id == 14
+            let mut iv = 0u64
+            if is_int { match get_varint(v, 0) { Some(x) => { if x.1 != v.len() { return Err(bad) }; iv = x.0 }, None => return Err(bad) } }
+            if (id == 0 || id == 15 || id == 16) && v.len() > MAX_CID { return Err(bad) }
             if id == 0 { odcid_ok = v == self.odcid.as_slice() }
             if id == 15 { iscid_ok = match &self.server_scid { Some(s) => v == s.as_slice(), None => false } }
             if id == 16 { rscid_ok = match &self.retry_scid { Some(s) => v == s.as_slice(), None => false } }
-            if id == 4 { self.max_data = iv }
-            if id == 6 { self.max_bidi = iv }
-            if id == 7 { self.max_uni = iv }
+            if id == 2 && v.len() != 16 { return Err(bad) }
+            if id == 3 && iv < 1200 { return Err(bad) }
+            if (id == 8 || id == 9) && iv > 1152921504606846976 { return Err(bad) }
+            if id == 10 && iv > 20 { return Err(bad) }
+            if id == 11 && iv >= 16384 { return Err(bad) }
+            if id == 12 && v.len() != 0 { return Err(bad) }
+            if id == 14 && iv < 2 { return Err(bad) }
+            if id == 4 { max_data = iv }
+            if id == 6 { max_bidi = iv }
+            if id == 7 { max_uni = iv }
             p = e
         }
         if !odcid_ok || !iscid_ok || !rscid_ok { return Err(String.from("connection-id-mismatch")) }
+        self.max_data = max_data
+        self.max_bidi = max_bidi
+        self.max_uni = max_uni
         for s in self.sends.iter_mut() { s.max = if s.id % 4 == 0 { self.max_bidi } else { self.max_uni } }
         Ok(())
     }
@@ -376,6 +497,8 @@ impl Quic {
             let mut lo = hi
             while i > 0 && pns[i - 1] + 1 == lo { i -= 1; lo = pns[i] }
             ranges.push((hi, lo))
+            // 新しいほうから決まった数だけ（古い範囲は相手が再送で補う）
+            if ranges.len() >= MAX_ACK_RANGES { break }
         }
         let mut f = Vec.from_slice(&[2u8])
         put_varint(&mut f, ranges[0].0)
@@ -529,7 +652,8 @@ impl Quic {
                     match it {
                         Rtx.Crypto(o, l) => self.spaces[si].crypto_rtx.push((o, l)),
                         Rtx.Stream(id, o, l, f) => { for s in self.sends.iter_mut() { if s.id == id { s.rtx.push((o, l, f)) } } }
-                        Rtx.Raw(r) => self.control.push(r),
+                        // PATH_RESPONSE は送り直さない（RFC 9000 13.3）
+                        Rtx.Raw(r) => { if !r.is_empty() && r[0] != 27u8 && self.control.len() < MAX_CONTROL { self.control.push(r) } }
                     }
                 }
             }
@@ -545,50 +669,84 @@ impl Quic {
 
     // ---------------- 受信 ----------------
 
+    /// データグラムを 1 つ受け取る。形の悪いもの・自分あてでないもの・復号できないパケットは黙って捨てる
+    /// （経路の途中の第三者が差し込めるため。誤りを返すのは、認証されたパケットの中身が規約に反するときだけ）
     fn on_datagram(&mut self, d: &[]u8) -> Result[(), String] {
         let mut p = 0usize
         while p < d.len() {
             let b0 = d[p]
-            if b0 & 128u8 != 0u8 {
-                if p + 7 > d.len() { return Ok(()) }
-                let ver = u24be(d, p + 1) << 8 | d[p + 4] as usize
-                if ver == 0 { return Err(String.from("version-negotiation")) }
-                let mut q = p + 5
-                let dl = d[q] as usize
-                q += 1 + dl
-                if q >= d.len() { return Ok(()) }
-                let sl = d[q] as usize
-                let scid = Vec.from_slice(&d[q + 1..q + 1 + sl])
-                q += 1 + sl
-                let ty = (b0 >> 4) & 3u8
-                if ty == 3u8 { return self.on_retry(&d[p..d.len()], scid) }
-                if ty == 0u8 { let (tl, q2) = match get_varint(d, q) { Some(x) => x, None => return Ok(()) }; q = q2 + tl as usize }
-                let (len, q3) = match get_varint(d, q) { Some(x) => x, None => return Ok(()) }
-                let end = q3 + len as usize
-                if end > d.len() || ty == 1u8 { return Ok(()) }
-                let si = space_of_type(ty)
-                if si == 0 && self.server_scid.is_none() { self.server_scid = Some(scid.clone()); self.dcid = scid }
-                self.on_packet(si, &d[p..end], q3 - p, true)?
-                p = end
-            } else {
-                self.on_packet(2, &d[p..d.len()], 1 + self.scid.len(), false)?
+            if b0 & 128u8 == 0u8 {
+                // 短いヘッダ：残りすべてが 1 つのパケット。固定のビットが 0 のもの・宛先の接続 ID が違うものは捨てる
+                let cl = self.scid.len()
+                if b0 & 64u8 == 0u8 || p + 1 + cl > d.len() { return Ok(()) }
+                if &d[p + 1..p + 1 + cl] != self.scid.as_slice() { return Ok(()) }
+                let _ = self.on_packet(2, &d[p..d.len()], 1 + cl, false)?
                 return Ok(())
             }
+            if p + 7 > d.len() { return Ok(()) }
+            let ver = (u24be(d, p + 1) << 8) | d[p + 4] as usize
+            let dl = d[p + 5] as usize
+            if dl > MAX_CID || p + 6 + dl >= d.len() { return Ok(()) }
+            let dcid = &d[p + 6..p + 6 + dl]
+            let mut q = p + 6 + dl
+            let sl = d[q] as usize
+            if sl > MAX_CID || q + 1 + sl > d.len() { return Ok(()) }
+            let scid = Vec.from_slice(&d[q + 1..q + 1 + sl])
+            q += 1 + sl
+            if ver == 0 { return self.on_version_negotiation(dcid, scid.as_slice(), &d[q..d.len()]) }
+            if ver != 1 || dcid != self.scid.as_slice() || b0 & 64u8 == 0u8 { return Ok(()) }
+            let ty = (b0 >> 4) & 3u8
+            if ty == 3u8 { return self.on_retry(&d[p..d.len()], scid) }
+            // 正しい Initial を受け取った後は、違う送信元の接続 ID のパケットを捨てる（RFC 9000 7.2）
+            match &self.server_scid { Some(s) => { if s.as_slice() != scid.as_slice() { return Ok(()) } }, None => {} }
+            if ty == 0u8 {
+                // サーバからの Initial のトークンは空でなければならない
+                let (tl, q2) = match get_varint(d, q) { Some(x) => x, None => return Ok(()) }
+                if tl != 0 { return Ok(()) }
+                q = q2
+            }
+            let (len, q3) = match get_varint(d, q) { Some(x) => x, None => return Ok(()) }
+            if len > (d.len() - q3) as u64 { return Ok(()) }
+            let end = q3 + len as usize
+            // 0-RTT はサーバからは来ない
+            if ty == 1u8 { p = end; continue }
+            let si = space_of_type(ty)
+            let ok = self.on_packet(si, &d[p..end], q3 - p, true)?
+            // 送信元の接続 ID は、復号できた最初の Initial のものだけを信じる
+            if ok && si == 0 && self.server_scid.is_none() { self.server_scid = Some(scid.clone()); self.dcid = scid }
+            p = end
         }
         Ok(())
     }
 
+    /// 版の交渉（RFC 9000 6.2）。何かを受け取った後のもの・接続 ID が合わないもの・自分の版を含むものは無視する
+    fn on_version_negotiation(&mut self, dcid: &[]u8, scid: &[]u8, versions: &[]u8) -> Result[(), String] {
+        if self.server_scid.is_some() || self.retry_scid.is_some() { return Ok(()) }
+        if dcid != self.scid.as_slice() || scid != self.odcid.as_slice() { return Ok(()) }
+        if versions.is_empty() || versions.len() % 4 != 0 { return Ok(()) }
+        let mut i = 0usize
+        while i < versions.len() {
+            if versions[i] == 0u8 && versions[i + 1] == 0u8 && versions[i + 2] == 0u8 && versions[i + 3] == 1u8 { return Ok(()) }
+            i += 4
+        }
+        Err(String.from("version-negotiation"))
+    }
+
     fn on_retry(&mut self, pkt: &[]u8, scid: Vec[u8]) -> Result[(), String] {
+        // Retry は 1 度だけ、どのパケットも受け取っていないときだけ（RFC 9000 17.2.5.2）
         if self.retry_scid.is_some() || self.server_scid.is_some() || pkt.len() < 16 + 7 { return Ok(()) }
+        let dl = pkt[5] as usize
+        if 6 + dl >= pkt.len() { return Ok(()) }
+        let sl = pkt[6 + dl] as usize
+        let tok_start = 7 + dl + sl
+        // トークンが空のもの・長すぎるものは捨てる
+        if tok_start + 16 >= pkt.len() || pkt.len() - 16 - tok_start > MAX_TOKEN { return Ok(()) }
         // 完全性のタグを確かめる
         let mut pseudo = Vec.from_slice(&[self.odcid.len() as u8])
         pseudo.extend_from_slice(self.odcid.as_slice())
         pseudo.extend_from_slice(&pkt[0..pkt.len() - 16])
         let tag = aesgcm.seal(crypto.unhex(RETRY_KEY).unwrap().as_slice(), crypto.unhex(RETRY_NONCE).unwrap().as_slice(), pseudo.as_slice(), &[])
         if !crypto.ct_eq(tag.as_slice(), &pkt[pkt.len() - 16..pkt.len()]) { return Ok(()) }
-        let dl = pkt[5] as usize
-        let sl = pkt[6 + dl] as usize
-        let tok_start = 7 + dl + sl
         self.token = Vec.from_slice(&pkt[tok_start..pkt.len() - 16])
         self.retry_scid = Some(scid.clone())
         self.dcid = scid
@@ -600,10 +758,11 @@ impl Quic {
         Ok(())
     }
 
-    fn on_packet(&mut self, si: usize, pkt: &[]u8, pn_off: usize, long: bool) -> Result[(), String] {
-        if self.spaces[si].discarded && si != 2 { return Ok(()) }
-        let keys = match &self.spaces[si].rx { Some(k) => k, None => return Ok(()) }
-        if pn_off + 20 > pkt.len() { return Ok(()) }
+    /// パケットを 1 つ復号して処理する。復号できて処理したら true
+    fn on_packet(&mut self, si: usize, pkt: &[]u8, pn_off: usize, long: bool) -> Result[bool, String] {
+        if self.spaces[si].discarded && si != 2 { return Ok(false) }
+        let keys = match &self.spaces[si].rx { Some(k) => k, None => return Ok(false) }
+        if pn_off + 20 > pkt.len() { return Ok(false) }
         let mask = hp_mask(keys, &pkt[pn_off + 4..pn_off + 20])
         let mut hdr = Vec.from_slice(&pkt[0..pn_off + 4])
         hdr[0] ^= mask[0] & (if long { 15u8 } else { 31u8 })
@@ -614,14 +773,24 @@ impl Quic {
         hdr.truncate(pn_off + pn_len)
         let pn = decode_pn(self.spaces[si].largest_rx, tr, (pn_len * 8) as u32)
         let n = nonce(keys.iv.as_slice(), pn)
-        let payload = match aesgcm.open(keys.key.as_slice(), &n, hdr.as_slice(), &pkt[pn_off + pn_len..pkt.len()]) { Some(x) => x, None => return Ok(()) }
+        let payload = match aesgcm.open(keys.key.as_slice(), &n, hdr.as_slice(), &pkt[pn_off + pn_len..pkt.len()]) { Some(x) => x, None => return Ok(false) }
+        // 予約のビットが 0 でないもの・中身が空のものは規約違反
+        if hdr[0] & (if long { 12u8 } else { 24u8 }) != 0u8 || payload.is_empty() { return Err(String.from("protocol-violation")) }
+        // 重複（再送の攻撃を含む）は捨てる
+        if pn > MAX_VARINT || pn < self.spaces[si].rx_floor { return Ok(false) }
+        for x in self.spaces[si].rx_pns.iter() { if *x == pn { return Ok(false) } }
         if (pn as i64) > self.spaces[si].largest_rx { self.spaces[si].largest_rx = pn as i64 }
         let eliciting = self.on_frames(si, payload.as_slice())?
         let sp = &mut self.spaces[si]
         sp.rx_pns.push(pn)
-        if sp.rx_pns.len() > 256 { sp.rx_pns.drain_front(128) }
+        if sp.rx_pns.len() > MAX_RX_PNS {
+            // 古い（小さい）半分を忘れ、それより前の番号は以後捨てる
+            sp.rx_pns.sort()
+            sp.rx_floor = sp.rx_pns[MAX_RX_PNS / 2 - 1] + 1
+            sp.rx_pns.drain_front(MAX_RX_PNS / 2)
+        }
         if eliciting { sp.ack_pending = true }
-        Ok(())
+        Ok(true)
     }
 
     fn mark_acked(&mut self, si: usize, lo: u64, hi: u64) {
@@ -638,6 +807,8 @@ impl Quic {
         let bad = String.from("bad-frame")
         while p < b.len() {
             let (t, mut q) = match get_varint(b, p) { Some(x) => x, None => return Err(bad) }
+            // Initial・Handshake の空間に来てよいのは PADDING・PING・ACK・CRYPTO・CONNECTION_CLOSE（0x1c）だけ（RFC 9000 12.4）
+            if si != 2 && t > 3 && t != 6 && t != 28 { return Err(String.from("frame-not-allowed-in-space")) }
             if t != 0 && t != 2 && t != 3 && t != 28 && t != 29 { eliciting = true }
             if t == 0 || t == 1 { p = q; continue }
             if t == 2 || t == 3 {
@@ -646,6 +817,8 @@ impl Quic {
                 let (cnt, q3) = get_varint(b, q2).ok_or(bad.clone())?
                 let (first, q4) = get_varint(b, q3).ok_or(bad.clone())?
                 if first > largest { return Err(bad) }
+                // 送っていないパケットの確認応答は規約違反
+                if largest >= self.spaces[si].next_pn { return Err(String.from("ack-of-unsent-packet")) }
                 let mut hi = largest
                 let mut lo = largest - first
                 self.mark_acked(si, lo, hi)
@@ -666,17 +839,32 @@ impl Quic {
                 p = q
                 continue
             }
-            if t == 4 { let (id, _) = get_varint(b, q).ok_or(bad.clone())?; return Err(format("stream-reset-{}", id)) }
+            if t == 4 {
+                // RESET_STREAM：要求のストリームなら失敗、自分の単方向のストリームには来ない、ほかは無視する
+                let (id, q1) = get_varint(b, q).ok_or(bad.clone())?
+                let (_, q2) = get_varint(b, q1).ok_or(bad.clone())?
+                let (_, q3) = get_varint(b, q2).ok_or(bad.clone())?
+                if id == 0 { return Err(format("stream-reset-{}", id)) }
+                if id % 4 == 2 { return Err(String.from("stream-state-error")) }
+                p = q3
+                continue
+            }
             if t == 5 { let (id, q1) = get_varint(b, q).ok_or(bad.clone())?; let (_, q2) = get_varint(b, q1).ok_or(bad.clone())?; if id % 4 == 0 { return Err(String.from("stop-sending")) }; p = q2; continue }
             if t == 6 {
                 let (off, q1) = get_varint(b, q).ok_or(bad.clone())?
                 let (len, q2) = get_varint(b, q1).ok_or(bad.clone())?
-                if q2 + len as usize > b.len() { return Err(bad) }
+                if len > (b.len() - q2) as u64 { return Err(bad) }
                 self.on_crypto(si, off, Vec.from_slice(&b[q2..q2 + len as usize]))?
                 p = q2 + len as usize
                 continue
             }
-            if t == 7 { let (l, q1) = get_varint(b, q).ok_or(bad.clone())?; p = q1 + l as usize; continue }
+            if t == 7 {
+                // NEW_TOKEN（使わない）
+                let (l, q1) = get_varint(b, q).ok_or(bad.clone())?
+                if l == 0 || l > (b.len() - q1) as u64 { return Err(bad) }
+                p = q1 + l as usize
+                continue
+            }
             if t >= 8 && t <= 15 {
                 let (id, q1) = get_varint(b, q).ok_or(bad.clone())?
                 let mut q2 = q1
@@ -684,7 +872,8 @@ impl Quic {
                 if t & 4 != 0 { let x = get_varint(b, q2).ok_or(bad.clone())?; off = x.0; q2 = x.1 }
                 let mut len = (b.len() - q2) as u64
                 if t & 2 != 0 { let x = get_varint(b, q2).ok_or(bad.clone())?; len = x.0; q2 = x.1 }
-                if q2 + len as usize > b.len() { return Err(bad) }
+                if len > (b.len() - q2) as u64 { return Err(bad) }
+                if off + len > MAX_VARINT { return Err(String.from("frame-encoding-error")) }
                 self.on_stream(id, off, Vec.from_slice(&b[q2..q2 + len as usize]), t & 1 != 0)?
                 p = q2 + len as usize
                 continue
@@ -697,23 +886,41 @@ impl Quic {
                 p = q2
                 continue
             }
-            if t >= 18 && t <= 23 { if t == 21 { q = get_varint(b, q).ok_or(bad.clone())?.1 }; p = get_varint(b, q).ok_or(bad.clone())?.1; continue }
+            if t >= 18 && t <= 23 {
+                if t == 21 { q = get_varint(b, q).ok_or(bad.clone())?.1 }
+                let (v, q1) = get_varint(b, q).ok_or(bad.clone())?
+                // MAX_STREAMS・STREAMS_BLOCKED の数は 2^60 まで
+                if (t == 18 || t == 19 || t == 22 || t == 23) && v > 1152921504606846976 { return Err(String.from("frame-encoding-error")) }
+                p = q1
+                continue
+            }
             if t == 24 {
-                let (_, q1) = get_varint(b, q).ok_or(bad.clone())?
-                let (_, q2) = get_varint(b, q1).ok_or(bad.clone())?
-                if q2 >= b.len() { return Err(bad) }
-                p = q2 + 1 + b[q2] as usize + 16
+                // NEW_CONNECTION_ID（使わないが、形は確かめる）
+                let (seq, q1) = get_varint(b, q).ok_or(bad.clone())?
+                let (rpt, q2) = get_varint(b, q1).ok_or(bad.clone())?
+                if rpt > seq || q2 >= b.len() { return Err(bad) }
+                let cl = b[q2] as usize
+                if cl == 0 || cl > MAX_CID || q2 + 1 + cl + 16 > b.len() { return Err(bad) }
+                p = q2 + 1 + cl + 16
                 continue
             }
             if t == 25 { p = get_varint(b, q).ok_or(bad.clone())?.1; continue }
-            if t == 26 { if q + 8 > b.len() { return Err(bad) }; let mut r = Vec.from_slice(&[27u8]); r.extend_from_slice(&b[q..q + 8]); self.control.push(r); p = q + 8; continue }
-            if t == 27 { p = q + 8; continue }
+            if t == 26 || t == 27 {
+                if q + 8 > b.len() { return Err(bad) }
+                // PATH_CHALLENGE には PATH_RESPONSE で答える（溜まりすぎたら古いものは答えない）
+                if t == 26 && self.control.len() < MAX_CONTROL { let mut r = Vec.from_slice(&[27u8]); r.extend_from_slice(&b[q..q + 8]); self.control.push(r) }
+                p = q + 8
+                continue
+            }
             if t == 28 || t == 29 {
                 let (code, q1) = get_varint(b, q).ok_or(bad.clone())?
                 let mut q2 = q1
                 if t == 28 { q2 = get_varint(b, q2).ok_or(bad.clone())?.1 }
                 let (rl, q3) = get_varint(b, q2).ok_or(bad.clone())?
-                let reason = String.from_utf8_lossy(&b[q3..if q3 + rl as usize > b.len() { b.len() } else { q3 + rl as usize }])
+                if rl > (b.len() - q3) as u64 { return Err(bad) }
+                // 理由の文は表示のために短く切る
+                let shown = if rl > 256 { 256usize } else { rl as usize }
+                let reason = String.from_utf8_lossy(&b[q3..q3 + shown])
                 self.closed = Some(format("connection-closed-{}:{}", code, reason))
                 return Ok(eliciting)
             }
@@ -724,15 +931,36 @@ impl Quic {
     }
 
     fn on_stream(&mut self, id: u64, off: u64, data: Vec[u8], fin: bool) -> Result[(), String] {
-        // 自分が開いた単方向のストリームには届かない。サーバの双方向のストリームは許していない
-        if id % 4 == 2 || id % 4 == 1 { return Err(String.from("stream-state-error")) }
-        if off + data.len() as u64 > RECV_WINDOW { return Err(String.from("flow-control-error")) }
+        // 自分が開いた単方向のストリームには届かない。サーバの双方向のストリームは許していない。
+        // 自分が開いた双方向のストリームは 0 だけ、サーバの単方向のストリームは申し出た数まで
+        let kind = id % 4
+        if kind == 1 || kind == 2 || (kind == 0 && id != 0) { return Err(String.from("stream-state-error")) }
+        if kind == 3 && id / 4 >= MAX_UNI_STREAMS { return Err(String.from("stream-limit-error")) }
+        let limit = if kind == 0 { RECV_WINDOW } else { UNI_WINDOW }
+        let end = off + data.len() as u64
+        if end > limit { return Err(String.from("flow-control-error")) }
         let mut idx = None
         let mut i = 0usize
         while i < self.recvs.len() { if self.recvs[i].id == id { idx = Some(i) }; i += 1 }
-        let i = match idx { Some(i) => i, None => { self.recvs.push(RecvStream { id: id, chunks: Vec.new(), off: 0, buf: Vec.new(), fin_at: -1 }); self.recvs.len() - 1 } }
+        let i = match idx { Some(i) => i, None => { self.recvs.push(RecvStream { id: id, chunks: Vec.new(), off: 0, buf: Vec.new(), fin_at: -1, hi: 0, buffered: 0 }); self.recvs.len() - 1 } }
+        // 最終の大きさは変わらない・それを超えるデータは来ない（RFC 9000 4.5）
+        let fin_at = self.recvs[i].fin_at
+        let hi = self.recvs[i].hi
+        if fin_at >= 0 && (end > fin_at as u64 || (fin && end != fin_at as u64)) { return Err(String.from("final-size-error")) }
+        if fin && end < hi { return Err(String.from("final-size-error")) }
+        // 接続全体の流量制御（申し出た initial_max_data は RECV_WINDOW で、増やさない）
+        if end > hi {
+            if self.rx_data + (end - hi) > RECV_WINDOW { return Err(String.from("flow-control-error")) }
+            self.rx_data += end - hi
+            self.recvs[i].hi = end
+        }
         let r = &mut self.recvs[i]
-        if fin { r.fin_at = (off + data.len() as u64) as i64 }
+        if fin { r.fin_at = end as i64 }
+        if end <= r.off || data.is_empty() { return Ok(()) }
+        // 順番待ちの断片：同じ位置のもの（再送）は 1 つにし、量と数を窓で抑える
+        for c in r.chunks.iter() { if c.0 == off && c.1.len() >= data.len() { return Ok(()) } }
+        if r.buffered + data.len() > limit as usize || r.chunks.len() >= MAX_CHUNKS { return Err(String.from("stream-buffer-exceeded")) }
+        r.buffered += data.len()
         r.chunks.push((off, data))
         loop {
             let mut progressed = false
@@ -741,6 +969,7 @@ impl Quic {
                 let o = r.chunks[k].0
                 if o <= r.off {
                     let d = r.chunks.remove(k).1
+                    r.buffered -= d.len()
                     let skip = (r.off - o) as usize
                     if skip < d.len() { r.buf.extend_from_slice(&d.as_slice()[skip..d.len()]); r.off = o + d.len() as u64 }
                     progressed = true
@@ -764,7 +993,8 @@ fn tp_int(v: &mut Vec[u8], id: u64, x: u64) { put_varint(v, id); let mut t = Vec
 
 fn h3_frame(ty: u64, payload: &[]u8) -> Vec[u8] { let mut f = Vec.new(); put_varint(&mut f, ty); put_varint(&mut f, payload.len() as u64); f.extend_from_slice(payload); f }
 
-/// HTTP/3 の応答を、要求のストリームの中身から組み立てる。そろっていなければ None
+/// HTTP/3 の応答を、要求のストリームの中身から組み立てる。そろっていなければ None。
+/// 枠の順番は HEADERS（1xx は何度でも）→ 最終の HEADERS → DATA* → トレーラーの HEADERS（RFC 9114 4.1）
 fn parse_response(r: &RecvStream) -> Result[Option[Response], String] {
     if r.fin_at < 0 || r.off < r.fin_at as u64 { return Ok(None) }
     let b = r.buf.as_slice()
@@ -772,25 +1002,47 @@ fn parse_response(r: &RecvStream) -> Result[Option[Response], String] {
     let mut status = 0u16
     let mut headers = Vec.new()
     let mut body = Vec.new()
+    // 0：最終の応答のヘッダ待ち、1：本体、2：トレーラーの後
+    let mut state = 0u8
+    let mut nheaders = 0usize
     while p < b.len() {
         let (ty, p1) = match get_varint(b, p) { Some(x) => x, None => return Err(String.from("bad-h3-frame")) }
         let (len, p2) = match get_varint(b, p1) { Some(x) => x, None => return Err(String.from("bad-h3-frame")) }
+        if len > (b.len() - p2) as u64 { return Err(String.from("bad-h3-frame")) }
         let e = p2 + len as usize
-        if e > b.len() { return Err(String.from("bad-h3-frame")) }
         let payload = &b[p2..e]
         if ty == 1 {
+            nheaders += 1
+            if nheaders > MAX_H3_HEADERS || state == 2u8 { return Err(String.from("h3-frame-unexpected")) }
             let hs = qpack.decode(payload)?
-            if status == 0u16 || status < 200u16 {
-                for h in hs.iter() { if h.0.as_str() == ":status" { status = h.1.parse[u16]().unwrap_or(0) } else if !h.0.starts_with(":") { headers.push(h.clone()) } }
-                if status >= 100u16 && status < 200u16 { headers = Vec.new() }
-            } else { for h in hs.iter() { if !h.0.starts_with(":") { headers.push(h.clone()) } } }
+            if state == 0u8 {
+                let mut st = 0u16
+                let mut regular = false
+                let mut hv = Vec.new()
+                for h in hs.iter() {
+                    if h.0.starts_with(":") {
+                        // 応答の擬似ヘッダは :status 1 つだけ、普通のヘッダより前
+                        if h.0.as_str() != ":status" || st != 0u16 || regular { return Err(String.from("h3-malformed-response")) }
+                        st = match h.1.parse[u16]().ok() { Some(x) => x, None => return Err(String.from("h3-malformed-response")) }
+                        if h.1.len() != 3 { return Err(String.from("h3-malformed-response")) }
+                    } else { regular = true; hv.push(h.clone()) }
+                }
+                if st < 100u16 || st > 999u16 { return Err(String.from("h3-malformed-response")) }
+                if st >= 200u16 { status = st; headers = hv; state = 1u8 }
+            } else {
+                // トレーラー：擬似ヘッダは来ない
+                for h in hs.iter() { if h.0.starts_with(":") { return Err(String.from("h3-malformed-response")) }; headers.push(h.clone()) }
+                state = 2u8
+            }
         } else if ty == 0 {
-            if status < 200u16 { return Err(String.from("data-before-headers")) }
+            if state == 0u8 { return Err(String.from("data-before-headers")) }
+            if state == 2u8 { return Err(String.from("h3-frame-unexpected")) }
             body.extend_from_slice(payload)
-        } else if ty == 3 || ty == 4 || ty == 7 || ty == 13 || ty == 5 { return Err(String.from("h3-frame-unexpected")) }
+        } else if ty == 2 || ty == 3 || ty == 4 || ty == 5 || ty == 6 || ty == 7 || ty == 8 || ty == 9 || ty == 13 { return Err(String.from("h3-frame-unexpected")) }
+        // それ以外（予約・未知の種類）は読み飛ばす
         p = e
     }
-    if status < 200u16 { return Err(String.from("no-final-response")) }
+    if state == 0u8 { return Err(String.from("no-final-response")) }
     Ok(Some(Response { status: status, reason: String.new(), headers: headers, body: body, url: String.new(), version: String.from("HTTP/3") }))
 }
 
@@ -802,11 +1054,7 @@ pub fn request(url: &Url, method: &str, headers: &Vec[(String, String)], body: &
         Some(Addr.V4(a)) => Some(Vec.from_slice(&a.ip)),
         _ => match p2p_core.platform.parse_ipv6(url.host.as_str()) { Some(a) => Some(Vec.from_slice(&a)), None => None },
     }
-    let dcid = Quic.rand_cid()
-    let mut q = Quic { sock: sock, peer: addr, scid: Quic.rand_cid(), dcid: dcid.clone(), odcid: dcid, token: Vec.new(), retry_scid: None, server_scid: None,
-        spaces: { let mut v = Vec.new(); v.push(new_space()); v.push(new_space()); v.push(new_space()); v }, dh: crypto.DhKey.generate(), transcript: Vec.new(), certs: Vec.new(), verified: false,
-        c_hs: Vec.new(), s_hs: Vec.new(), master: Vec.new(), server_name: url.host.clone(), ip: ip, roots: Roots.system(), hs_complete: false,
-        max_data: 0, data_sent: 0, max_bidi: 0, max_uni: 0, sends: Vec.new(), recvs: Vec.new(), control: Vec.new(), pto_count: 0, last_send: 0, closed: None }
+    let mut q = Quic.new(sock, addr, url.host.clone(), ip, Roots.system())
     q.set_initial_keys()
     let ch = q.client_hello()
     q.spaces[0].crypto_out = ch
@@ -839,7 +1087,8 @@ pub fn request(url: &Url, method: &str, headers: &Vec[(String, String)], body: &
         }
         // 応答がそろったか
         for r in q.recvs.iter() {
-            if r.id == 0 {
+            // ハンドシェイクが終わる前のストリームのデータは信じない
+            if r.id == 0 && q.hs_complete {
                 match parse_response(r)? {
                     Some(resp) => {
                         let mut close = Vec.from_slice(&[29u8])
@@ -913,4 +1162,523 @@ fn h3_interop_with_aioquic() {
     assert(r.text().as_str() == "hello h3")
     // 名前の違う証明書
     match p2p_core.http.Request.new("GET", format("https://127.0.0.1:{}/hello", p).as_str()).http3().timeout_ms(5000).send() { Err(e) => assert(e.as_str() == "certificate:name-mismatch"), Ok(_) => assert(false) }
+}
+
+// ---------------- 試験の道具（悪意のあるサーバ・経路の途中の第三者からの入力） ----------------
+
+const TEST_CERT: &str = "3081f03081a3a003020102020101300506032b657030143112301006035504030c096c6f63616c686f73743020170d3230303130313030303030305a180f32303939303130313030303030305a30143112301006035504030c096c6f63616c686f7374302a300506032b657003210003a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8a318301630140603551d11040d300b82096c6f63616c686f7374300506032b65700341003fe195807ecdccdcce6ddf1067590f104dded4e37151e5efd2865b3a8b4a06199ce81e46dfe47d6e3ff62db06ef8d519f1abffaa541862c556720648af11c407"
+const TEST_SCID: &str = "c11e47c11e47c11e"
+const TEST_ODCID: &str = "8394c8f03e515708"
+const TEST_SERVER_CID: &str = "5e57e75e"
+
+/// 決まった接続 ID のクライアントの接続（送り先は使わない）
+fn test_quic() -> Quic {
+    let addr = Addr.parse("127.0.0.1:9").unwrap()
+    let sock = UdpSocket.bind_for(&addr).unwrap()
+    let mut q = Quic.new(sock, addr, String.from("localhost"), None, Roots.empty())
+    q.scid = crypto.unhex(TEST_SCID).unwrap()
+    q.dcid = crypto.unhex(TEST_ODCID).unwrap()
+    q.odcid = q.dcid.clone()
+    q.set_initial_keys()
+    q
+}
+
+/// ハンドシェイクを終えたところまで状態を進めた接続（鍵は決まった秘密から作る。送ったパケットとストリーム 0 を持つ）
+fn test_quic_established() -> Quic {
+    let mut q = test_quic()
+    q.server_scid = Some(crypto.unhex(TEST_SERVER_CID).unwrap())
+    q.dcid = crypto.unhex(TEST_SERVER_CID).unwrap()
+    let mut si = 1usize
+    while si < 3 { q.spaces[si].tx = Some(pkeys(&[si as u8; 32])); q.spaces[si].rx = Some(pkeys(&[(si + 10) as u8; 32])); si += 1 }
+    si = 0
+    while si < 3 {
+        let mut k = 0u64
+        while k < 8 { q.spaces[si].sent.push(Sent { pn: k, items: Vec.new(), time: 0, eliciting: true }); k += 1 }
+        q.spaces[si].next_pn = 10
+        si += 1
+    }
+    q.hs_state = 5u8
+    q.hs_complete = true
+    q.max_data = 1000000
+    q.max_bidi = 1000000
+    q.open_stream(0, Vec.repeat_value(97u8, 100), true)
+    q
+}
+
+/// サーバの側から見たパケット（si 0：Initial、1：Handshake、2：短いヘッダ）。鍵は q の受信の鍵
+fn test_seal(q: &Quic, si: usize, pn: u64, frames: &[]u8) -> Vec[u8] {
+    let mut f = Vec.from_slice(frames)
+    while f.len() < 4 { f.push(0u8) }
+    let mut hdr = Vec.new()
+    if si < 2 {
+        hdr.push(192u8 | (if si == 0 { 0u8 } else { 32u8 }) | 1u8)
+        hdr.extend_from_slice(&[0u8, 0u8, 0u8, 1u8])
+        hdr.push(q.scid.len() as u8)
+        hdr.extend_from_slice(q.scid.as_slice())
+        let s = crypto.unhex(TEST_SERVER_CID).unwrap()
+        hdr.push(s.len() as u8)
+        hdr.extend_from_slice(s.as_slice())
+        if si == 0 { hdr.push(0u8) }
+        let l = 2 + f.len() + 16
+        hdr.push(64u8 | (l >> 8) as u8)
+        hdr.push(l as u8)
+    } else {
+        hdr.push(65u8)
+        hdr.extend_from_slice(q.scid.as_slice())
+    }
+    let pn_off = hdr.len()
+    hdr.push((pn >> 8) as u8)
+    hdr.push(pn as u8)
+    let keys = q.spaces[si].rx.as_ref().unwrap()
+    let ct = aesgcm.seal(keys.key.as_slice(), &nonce(keys.iv.as_slice(), pn), hdr.as_slice(), f.as_slice())
+    let mut pkt = hdr.clone()
+    pkt.extend_from_slice(ct.as_slice())
+    let mask = hp_mask(keys, &pkt.as_slice()[pn_off + 4..pn_off + 20])
+    pkt[0] ^= mask[0] & (if si < 2 { 15u8 } else { 31u8 })
+    pkt[pn_off] ^= mask[1]
+    pkt[pn_off + 1] ^= mask[2]
+    pkt
+}
+
+/// Retry のパケット（完全性のタグは正しい）
+fn test_retry(q: &Quic, token: &[]u8) -> Vec[u8] {
+    let mut pkt = Vec.from_slice(&[240u8, 0u8, 0u8, 0u8, 1u8])
+    pkt.push(q.scid.len() as u8)
+    pkt.extend_from_slice(q.scid.as_slice())
+    pkt.push(6u8)
+    pkt.extend_from_slice(b"retry!")
+    pkt.extend_from_slice(token)
+    let mut pseudo = Vec.from_slice(&[q.odcid.len() as u8])
+    pseudo.extend_from_slice(q.odcid.as_slice())
+    pseudo.extend_from_slice(pkt.as_slice())
+    let tag = aesgcm.seal(crypto.unhex(RETRY_KEY).unwrap().as_slice(), crypto.unhex(RETRY_NONCE).unwrap().as_slice(), pseudo.as_slice(), &[])
+    pkt.extend_from_slice(tag.as_slice())
+    pkt
+}
+
+fn test_server_hello() -> Vec[u8] {
+    let mut body = Vec.from_slice(&[3u8, 3u8])
+    body.extend_from_slice(&[7u8; 32])
+    body.extend_from_slice(&[0u8, 19u8, 1u8, 0u8])
+    let mut exts = Vec.new()
+    ext(&mut exts, 43, &[3u8, 4u8])
+    let mut ks = Vec.from_slice(&[0u8, 29u8, 0u8, 32u8])
+    ks.extend_from_slice(&crypto.DhKey.generate().public)
+    ext(&mut exts, 51, ks.as_slice())
+    body.push((exts.len() >> 8) as u8)
+    body.push(exts.len() as u8)
+    body.extend_from_slice(exts.as_slice())
+    client.handshake_msg(2u8, body.as_slice())
+}
+
+fn test_transport_params() -> Vec[u8] {
+    let mut tp = Vec.new()
+    put_varint(&mut tp, 0); put_varint(&mut tp, 8); tp.extend_from_slice(crypto.unhex(TEST_ODCID).unwrap().as_slice())
+    put_varint(&mut tp, 15); put_varint(&mut tp, 4); tp.extend_from_slice(crypto.unhex(TEST_SERVER_CID).unwrap().as_slice())
+    tp_int(&mut tp, 4, 1048576)
+    tp_int(&mut tp, 6, 262144)
+    tp_int(&mut tp, 7, 262144)
+    tp_int(&mut tp, 8, 100)
+    tp_int(&mut tp, 3, 1472)
+    tp_int(&mut tp, 11, 25)
+    put_varint(&mut tp, 2); put_varint(&mut tp, 16); tp.extend_from_slice(&[1u8; 16])
+    // 知らない id（GREASE）
+    put_varint(&mut tp, 27 + 31 * 5); put_varint(&mut tp, 3); tp.extend_from_slice(&[1u8, 2u8, 3u8])
+    tp
+}
+
+fn test_encrypted_extensions() -> Vec[u8] {
+    let mut exts = Vec.new()
+    ext(&mut exts, 16, &[0u8, 3u8, 2u8, 104u8, 51u8])
+    ext(&mut exts, 57, test_transport_params().as_slice())
+    let mut body = Vec.new()
+    body.push((exts.len() >> 8) as u8)
+    body.push(exts.len() as u8)
+    body.extend_from_slice(exts.as_slice())
+    client.handshake_msg(8u8, body.as_slice())
+}
+
+fn test_certificate() -> Vec[u8] {
+    let der = crypto.unhex(TEST_CERT).unwrap()
+    let mut entries = Vec.new()
+    entries.push(0u8); entries.push((der.len() >> 8) as u8); entries.push(der.len() as u8)
+    entries.extend_from_slice(der.as_slice())
+    entries.extend_from_slice(&[0u8, 0u8])
+    let mut body = Vec.from_slice(&[0u8, 0u8, (entries.len() >> 8) as u8, entries.len() as u8])
+    body.extend_from_slice(entries.as_slice())
+    client.handshake_msg(11u8, body.as_slice())
+}
+
+/// 状態 st（hs_state）の接続を作る。3 以上なら証明書を持ち、4 以上なら確かめ済み
+fn test_quic_at(st: u8) -> Quic {
+    let mut q = test_quic()
+    q.server_scid = Some(crypto.unhex(TEST_SERVER_CID).unwrap())
+    if st >= 1u8 { q.spaces[1].rx = Some(pkeys(&[1u8; 32])); q.spaces[1].tx = Some(pkeys(&[2u8; 32])); q.s_hs = Vec.repeat_value(3u8, 32); q.c_hs = Vec.repeat_value(4u8, 32); q.master = Vec.repeat_value(5u8, 32) }
+    if st >= 3u8 { q.certs.push(x509.parse(crypto.unhex(TEST_CERT).unwrap().as_slice()).unwrap()) }
+    if st >= 4u8 { q.verified = true }
+    if st >= 5u8 { q.hs_complete = true; q.spaces[2].rx = Some(pkeys(&[6u8; 32])) }
+    q.hs_state = st
+    q
+}
+
+fn h3_resp(frames: &[]Vec[u8]) -> RecvStream {
+    let mut buf = Vec.new()
+    for f in frames.iter() { buf.extend_from_slice(f.as_slice()) }
+    RecvStream { id: 0, chunks: Vec.new(), off: buf.len() as u64, fin_at: buf.len() as i64, hi: buf.len() as u64, buffered: 0, buf: buf }
+}
+
+fn hdrs(xs: &[](&str, &str)) -> Vec[u8] {
+    let mut v = Vec.new()
+    for x in xs.iter() { v.push((String.from(x.0), String.from(x.1))) }
+    h3_frame(1, qpack.encode(&v).as_slice())
+}
+
+/// 組み立ての途中の量が上限を超えていないこと
+fn check_bounds(q: &Quic) {
+    for sp in q.spaces.iter() {
+        assert(sp.crypto_buffered <= 2 * (CRYPTO_WINDOW as usize) && sp.crypto_in.len() <= MAX_CHUNKS && sp.crypto_buf.len() <= MAX_HS_MSG + 4)
+        assert(sp.rx_pns.len() <= MAX_RX_PNS)
+        let mut sum = 0usize
+        for c in sp.crypto_in.iter() { sum += c.1.len() }
+        assert(sum == sp.crypto_buffered)
+    }
+    assert(q.recvs.len() <= 1 + MAX_UNI_STREAMS as usize && q.control.len() <= MAX_CONTROL && q.rx_data <= RECV_WINDOW)
+    for r in q.recvs.iter() {
+        let mut sum = 0usize
+        for c in r.chunks.iter() { sum += c.1.len(); assert(c.0 > r.off) }
+        assert(sum == r.buffered && r.buffered <= RECV_WINDOW as usize && r.chunks.len() <= MAX_CHUNKS && r.off == r.buf.len() as u64 && r.off <= r.hi)
+    }
+}
+
+@test
+fn quic_rejects_hostile_input() {
+    // 経路の途中の第三者は Initial の鍵を計算できる：Initial に STREAM を入れて偽の応答を差し込めてはならない
+    let mut q = test_quic()
+    q.open_stream(0, Vec.new(), true)
+    let mut f = Vec.from_slice(&[15u8, 0u8, 0u8, 20u8])
+    f.extend_from_slice(hdrs(&[(":status", "200")]).as_slice())
+    while f.len() < 24 { f.push(0u8) }
+    let pkt = test_seal(&q, 0, 0, f.as_slice())
+    assert(q.on_datagram(pkt.as_slice()).unwrap_err().as_str() == "frame-not-allowed-in-space" && q.recvs.is_empty())
+    // 復号できない Initial で、サーバの接続 ID を決めてしまわない
+    let mut q = test_quic()
+    let mut pkt = test_seal(&q, 0, 0, &[1u8])
+    let n = pkt.len()
+    pkt[n - 1] ^= 1u8
+    assert(q.on_datagram(pkt.as_slice()).is_ok() && q.server_scid.is_none())
+    // 復号できたら決まる。その後は違う送信元の接続 ID のパケットを捨てる
+    let pkt = test_seal(&q, 0, 0, &[1u8])
+    assert(q.on_datagram(pkt.as_slice()).is_ok() && q.server_scid.is_some() && q.spaces[0].ack_pending)
+    // 同じパケットをもう一度（再送の攻撃）は処理しない
+    q.spaces[0].ack_pending = false
+    assert(q.on_datagram(pkt.as_slice()).is_ok() && !q.spaces[0].ack_pending && q.spaces[0].rx_pns.len() == 1)
+    // 長いヘッダの切れたもの・接続 ID が長すぎるもの
+    let mut q = test_quic()
+    assert(q.on_datagram(&[192u8, 0u8, 0u8, 0u8, 1u8, 0u8, 200u8]).is_ok())
+    assert(q.on_datagram(&[192u8, 0u8, 0u8, 0u8, 1u8, 21u8, 0u8, 0u8]).is_ok())
+    assert(q.on_datagram(&[192u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 9u8, 1u8]).is_ok())
+    // 版の交渉：自分の版を含むものは無視、含まないものは失敗
+    let mut vn = Vec.from_slice(&[128u8, 0u8, 0u8, 0u8, 0u8, 8u8])
+    vn.extend_from_slice(q.scid.as_slice()); vn.push(8u8); vn.extend_from_slice(q.odcid.as_slice())
+    let mut vn1 = vn.clone()
+    vn1.extend_from_slice(&[0u8, 0u8, 0u8, 1u8])
+    assert(q.on_datagram(vn1.as_slice()).is_ok())
+    vn.extend_from_slice(&[0u8, 0u8, 0u8, 2u8])
+    assert(q.on_datagram(vn.as_slice()).unwrap_err().as_str() == "version-negotiation")
+    // Retry：空のトークンは捨てる、正しいものは 1 度だけ受け付ける
+    let mut q = test_quic()
+    assert(q.on_datagram(test_retry(&q, &[]).as_slice()).is_ok() && q.retry_scid.is_none())
+    assert(q.on_datagram(test_retry(&q, b"tok").as_slice()).is_ok() && q.retry_scid.is_some() && q.token == Vec.from_slice(b"tok"))
+    let dcid = q.dcid.clone()
+    let mut r2 = test_retry(&q, b"other")
+    r2[12] = 0u8
+    assert(q.on_datagram(r2.as_slice()).is_ok() && q.token == Vec.from_slice(b"tok") && q.dcid == dcid)
+    // ServerHello の 2 度目・拡張の長さの偽り
+    let mut q = test_quic()
+    let sh = test_server_hello()
+    assert(q.on_crypto(0, 0, sh.clone()).is_ok() && q.hs_state == 1u8)
+    assert(q.on_crypto(0, sh.len() as u64, sh.clone()).unwrap_err().as_str() == "expected-server-hello")
+    let mut q = test_quic()
+    let mut sh2 = sh.clone()
+    sh2[46] = 200u8
+    assert(q.on_crypto(0, 0, sh2).is_err() && q.hs_state == 0u8)
+    // 転送の約束のない EncryptedExtensions（接続 ID の確かめを飛ばせてはならない）
+    let mut q = test_quic_at(1u8)
+    let mut exts = Vec.new()
+    ext(&mut exts, 16, &[0u8, 3u8, 2u8, 104u8, 51u8])
+    let mut body = Vec.from_slice(&[0u8, exts.len() as u8])
+    body.extend_from_slice(exts.as_slice())
+    assert(q.on_crypto(1, 0, client.handshake_msg(8u8, body.as_slice())).unwrap_err().as_str() == "missing-transport-parameters")
+    // 正しい EncryptedExtensions は通る。順番を飛ばした Finished は誤り
+    let mut q = test_quic_at(1u8)
+    assert(q.on_crypto(1, 0, test_encrypted_extensions()).is_ok() && q.hs_state == 2u8 && q.max_data == 1048576)
+    assert(q.on_crypto(1, test_encrypted_extensions().len() as u64, client.handshake_msg(20u8, &[0u8; 32])).unwrap_err().as_str() == "unexpected-handshake-20")
+    // 転送の約束：重複・元の接続 ID の違い・Retry していないのに retry_source_connection_id
+    let mut q = test_quic_at(1u8)
+    let mut tp = test_transport_params()
+    tp_int(&mut tp, 4, 5)
+    assert(q.peer_params(tp.as_slice()).unwrap_err().as_str() == "duplicate-transport-parameter")
+    let mut tp = test_transport_params()
+    tp[3] ^= 1u8
+    assert(q.peer_params(tp.as_slice()).unwrap_err().as_str() == "connection-id-mismatch")
+    let mut tp = test_transport_params()
+    put_varint(&mut tp, 16); put_varint(&mut tp, 1); tp.push(1u8)
+    assert(q.peer_params(tp.as_slice()).unwrap_err().as_str() == "connection-id-mismatch")
+    // ACK の範囲のあふれ・送っていない番号
+    let mut q = test_quic_established()
+    assert(q.on_frames(2, &[2u8, 5u8, 0u8, 1u8, 2u8, 9u8, 0u8]).unwrap_err().as_str() == "bad-frame")
+    assert(q.on_frames(2, &[2u8, 50u8, 0u8, 0u8, 0u8]).unwrap_err().as_str() == "ack-of-unsent-packet")
+    assert(q.on_frames(2, &[2u8, 9u8, 0u8, 0u8, 9u8]).is_ok() && q.spaces[2].sent.is_empty())
+    // CRYPTO・STREAM の大きすぎる位置
+    let mut f = Vec.from_slice(&[6u8])
+    put_varint(&mut f, 1u64 << 40); put_varint(&mut f, 1); f.push(0u8)
+    assert(q.on_frames(2, f.as_slice()).unwrap_err().as_str() == "crypto-buffer-exceeded")
+    let mut f = Vec.from_slice(&[14u8, 0u8])
+    put_varint(&mut f, MAX_VARINT); put_varint(&mut f, 1); f.push(0u8)
+    assert(q.on_frames(2, f.as_slice()).unwrap_err().as_str() == "frame-encoding-error")
+    let mut f = Vec.from_slice(&[14u8, 0u8])
+    put_varint(&mut f, RECV_WINDOW); put_varint(&mut f, 1); f.push(0u8)
+    assert(q.on_frames(2, f.as_slice()).unwrap_err().as_str() == "flow-control-error")
+    // 申し出た数を超える単方向のストリーム・開いていない双方向のストリーム
+    assert(q.on_stream(3 + 4 * MAX_UNI_STREAMS, 0, Vec.from_slice(&[0u8]), false).unwrap_err().as_str() == "stream-limit-error")
+    assert(q.on_stream(4, 0, Vec.from_slice(&[0u8]), false).unwrap_err().as_str() == "stream-state-error")
+    // 同じ断片を何度送られても溜まらない。最終の大きさは変えられない
+    let mut k = 0
+    while k < 5000 { assert(q.on_stream(0, 1000, Vec.repeat_value(1u8, 1000), false).is_ok()); k += 1 }
+    assert(q.recvs[0].buffered == 1000 && q.recvs[0].chunks.len() == 1)
+    assert(q.on_stream(0, 0, Vec.repeat_value(1u8, 10), true).unwrap_err().as_str() == "final-size-error")
+    assert(q.on_stream(0, 0, Vec.repeat_value(1u8, 3000), true).is_ok() && q.recvs[0].buf.len() == 3000 && q.recvs[0].buffered == 0)
+    assert(q.on_stream(0, 3000, Vec.repeat_value(1u8, 1), false).unwrap_err().as_str() == "final-size-error")
+    // PATH_CHALLENGE を大量に送られても答えの列は伸びない
+    let mut f = Vec.new()
+    let mut k = 0
+    while k < 100 { f.push(26u8); f.extend_from_slice(&[9u8; 8]); k += 1 }
+    assert(q.on_frames(2, f.as_slice()).is_ok() && q.control.len() == MAX_CONTROL)
+    // NEW_CONNECTION_ID の長さの偽り、切れた PATH_RESPONSE・CONNECTION_CLOSE
+    assert(q.on_frames(2, &[24u8, 1u8, 0u8, 40u8, 1u8]).is_err())
+    assert(q.on_frames(2, &[27u8, 1u8]).is_err())
+    assert(q.on_frames(2, &[28u8, 0u8, 0u8, 60u8, 65u8]).is_err())
+    // 送る ACK の範囲の数は抑える（とびとびの番号を大量に受け取っても）
+    let mut k = 0u64
+    while k < 600 { q.spaces[2].rx_pns.push(k * 2); k += 1 }
+    q.spaces[2].rx_pns.drain_front(600 - MAX_RX_PNS)
+    assert(Quic.ack_frame(&q.spaces[2]).len() < 200)
+    check_bounds(&q)
+}
+
+@test
+fn h3_response_rules() {
+    let ok = parse_response(&h3_resp(&[hdrs(&[(":status", "103"), ("link", "x")]), hdrs(&[(":status", "200"), ("a", "b")]), h3_frame(0, b"hi"), h3_frame(33, b"grease"), hdrs(&[("t", "1")])])).unwrap().unwrap()
+    assert(ok.status == 200u16 && ok.body == Vec.from_slice(b"hi") && ok.headers.len() == 2)
+    assert(parse_response(&h3_resp(&[h3_frame(0, b"hi")])).is_err())
+    assert(parse_response(&h3_resp(&[hdrs(&[(":status", "200")]), hdrs(&[("t", "1")]), h3_frame(0, b"x")])).is_err())
+    assert(parse_response(&h3_resp(&[hdrs(&[(":status", "200"), (":path", "/")])])).is_err())
+    assert(parse_response(&h3_resp(&[hdrs(&[(":status", "2000")])])).is_err())
+    assert(parse_response(&h3_resp(&[hdrs(&[(":status", "200"), ("x", "a\r\nb")])])).is_err())
+    assert(parse_response(&h3_resp(&[hdrs(&[(":status", "200")]), h3_frame(4, &[])])).is_err())
+    let mut big = hdrs(&[(":status", "200")])
+    big.extend_from_slice(&[0u8, 200u8, 255u8, 255u8, 255u8])
+    assert(parse_response(&h3_resp(&[big])).is_err())
+}
+
+// ---------------- 変異による試験 ----------------
+
+@test
+fn fuzz_varint_pn() {
+    let mut s1 = Vec.new()
+    put_varint(&mut s1, 151288809941952652); put_varint(&mut s1, 15293); put_varint(&mut s1, 37); put_varint(&mut s1, MAX_VARINT)
+    p2p_core.fuzz.run("quic-varint-pn", &p2p_core.fuzz.seeds(&[s1, crypto.unhex("a82f30ea9b32ffffffff").unwrap()]), 64, |b: &[]u8| {
+        let mut i = 0usize
+        while i <= b.len() {
+            match get_varint(b, i) {
+                Some((v, n)) => {
+                    assert(n > i && n <= b.len() && v <= MAX_VARINT)
+                    let mut w = Vec.new(); put_varint(&mut w, v)
+                    assert(get_varint(w.as_slice(), 0).unwrap().0 == v)
+                }
+                None => {}
+            }
+            i += 1
+        }
+        if b.len() >= 13 {
+            let mut largest = 0u64
+            let mut k = 0usize
+            while k < 8 { largest = (largest << 8) | (b[k] as u64); k += 1 }
+            let largest = (largest % (MAX_VARINT + 2)) as i64 - 1
+            let nbits = 8u32 * (1u32 + (b[8] % 4u8) as u32)
+            let mut tr = 0u64
+            k = 9
+            while k < 13 { tr = (tr << 8) | (b[k] as u64); k += 1 }
+            let tr = tr & ((1u64 << nbits as u64) - 1)
+            let pn = decode_pn(largest, tr, nbits)
+            assert(pn & ((1u64 << nbits as u64) - 1) == tr && pn < (1u64 << 63))
+        }
+    })
+}
+
+@test
+fn fuzz_datagram() {
+    let q = test_quic()
+    let sh = test_server_hello()
+    let mut f = Vec.from_slice(&[6u8, 0u8])
+    put_varint(&mut f, sh.len() as u64)
+    f.extend_from_slice(sh.as_slice())
+    f.extend_from_slice(&[1u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8])
+    let init = test_seal(&q, 0, 0, f.as_slice())
+    let mut coalesced = test_seal(&q, 0, 1, &[1u8, 0u8, 0u8])
+    coalesced.extend_from_slice(init.as_slice())
+    coalesced.extend_from_slice(&[64u8, 1u8, 2u8, 3u8])
+    let mut short = Vec.from_slice(&[65u8])
+    short.extend_from_slice(q.scid.as_slice())
+    short.extend_from_slice(&[0u8; 24])
+    let mut vn = Vec.from_slice(&[200u8, 0u8, 0u8, 0u8, 0u8, 8u8])
+    vn.extend_from_slice(q.scid.as_slice()); vn.push(8u8); vn.extend_from_slice(q.odcid.as_slice()); vn.extend_from_slice(&[0u8, 0u8, 0u8, 2u8])
+    let retry = test_retry(&q, b"token-token")
+    let mut retry_then = retry.clone()
+    retry_then.extend_from_slice(init.as_slice())
+    p2p_core.fuzz.run("quic-datagram", &p2p_core.fuzz.seeds(&[init, coalesced, short, vn, retry, retry_then]), 1500, |b: &[]u8| {
+        let mut q = test_quic()
+        let _ = q.on_datagram(b)
+        check_bounds(&q)
+    })
+}
+
+/// 復号できる Initial の中身（枠の並び）を壊す：ヘッダ・復号・枠の読み取りを通して
+@test
+fn fuzz_initial_payload() {
+    let sh = test_server_hello()
+    let mut f = Vec.from_slice(&[6u8, 0u8])
+    put_varint(&mut f, sh.len() as u64)
+    f.extend_from_slice(sh.as_slice())
+    f.extend_from_slice(&[2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8])
+    p2p_core.fuzz.run("quic-initial-payload", &p2p_core.fuzz.seeds(&[f, Vec.from_slice(&[3u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 28u8, 1u8, 6u8, 2u8, 104u8, 105u8])]), 1200, |b: &[]u8| {
+        let mut q = test_quic()
+        q.spaces[0].next_pn = 1
+        let pkt = test_seal(&q, 0, 3, b)
+        let _ = q.on_datagram(pkt.as_slice())
+        check_bounds(&q)
+    })
+}
+
+@test
+fn fuzz_frames() {
+    let mut seeds = Vec.new()
+    // ACK（範囲 2 つ）・ACK_ECN・PADDING・PING
+    seeds.push(Vec.from_slice(&[2u8, 9u8, 1u8, 1u8, 1u8, 0u8, 2u8, 3u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]))
+    // CRYPTO（NewSessionTicket）
+    seeds.push(Vec.from_slice(&[6u8, 0u8, 8u8, 4u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8]))
+    // STREAM（位置・長さ・FIN あり）、単方向のストリーム（長さなし）
+    let mut s = Vec.from_slice(&[15u8, 0u8, 0u8, 13u8])
+    s.extend_from_slice(hdrs(&[(":status", "200")]).as_slice())
+    while s.len() < 17 { s.push(0u8) }
+    s.extend_from_slice(&[12u8, 3u8, 64u8, 100u8, 0u8, 4u8, 0u8])
+    seeds.push(s)
+    // RESET_STREAM・STOP_SENDING・MAX_DATA・MAX_STREAM_DATA・MAX_STREAMS・DATA_BLOCKED・STREAM_DATA_BLOCKED・STREAMS_BLOCKED
+    seeds.push(Vec.from_slice(&[4u8, 3u8, 0u8, 5u8, 5u8, 7u8, 0u8, 16u8, 68u8, 0u8, 17u8, 0u8, 68u8, 0u8, 18u8, 9u8, 19u8, 9u8, 20u8, 1u8, 21u8, 0u8, 1u8, 22u8, 1u8, 23u8, 1u8]))
+    // NEW_CONNECTION_ID・RETIRE_CONNECTION_ID・NEW_TOKEN・PATH_CHALLENGE・PATH_RESPONSE・HANDSHAKE_DONE
+    let mut s = Vec.from_slice(&[24u8, 1u8, 0u8, 4u8, 1u8, 2u8, 3u8, 4u8])
+    s.extend_from_slice(&[5u8; 16])
+    s.extend_from_slice(&[25u8, 0u8, 7u8, 3u8, 1u8, 2u8, 3u8, 26u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 27u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 30u8])
+    seeds.push(s)
+    // CONNECTION_CLOSE（理由つき）・未知の種類
+    seeds.push(Vec.from_slice(&[29u8, 64u8, 255u8, 4u8, 98u8, 121u8, 101u8, 33u8]))
+    seeds.push(Vec.from_slice(&[28u8, 10u8, 6u8, 2u8, 104u8, 105u8]))
+    seeds.push(Vec.from_slice(&[64u8, 33u8, 0u8]))
+    p2p_core.fuzz.run("quic-frames", &seeds, 1200, |b: &[]u8| {
+        let mut si = 0usize
+        while si < 3 {
+            let mut q = test_quic_established()
+            let _ = q.on_frames(si, b)
+            // 同じものを繰り返し受け取っても
+            let _ = q.on_frames(si, b)
+            check_bounds(&q)
+            si += 1
+        }
+    })
+}
+
+/// ストリーム・CRYPTO の組み立てに、順番の乱れた断片・重なり・大きな位置を与える
+@test
+fn fuzz_reassembly() {
+    let ids = [0u64, 3u64, 7u64, 63u64, 67u64, 2u64, 1u64, 4u64]
+    p2p_core.fuzz.run("quic-reassembly", &p2p_core.fuzz.seeds(&[Vec.from_slice(&[0u8, 0u8, 0u8, 0u8, 50u8, 0u8, 0u8, 0u8, 100u8, 0u8, 50u8, 0u8, 0u8, 1u8, 50u8, 0u8, 50u8, 0u8, 0u8, 1u8]),
+        Vec.from_slice(&[1u8, 0u8, 0u8, 9u8, 200u8, 1u8, 0u8, 0u8, 0u8, 255u8, 128u8, 1u8, 255u8, 255u8, 100u8])]), 400, |b: &[]u8| {
+        let mut q = test_quic_established()
+        q.hs_state = 1u8
+        let mut i = 0usize
+        while i + 5 <= b.len() {
+            let sel = b[i]
+            // 位置：16 ビットの値を 0〜63 ビットずらしたもの（とても大きな値も）
+            let raw = ((b[i + 1] as u64) << 8) | (b[i + 2] as u64)
+            let sh = (b[i + 3] % 64u8) as u64
+            let off = if sh >= 48 { raw << 48 } else { raw << sh }
+            let len = b[i + 4] as usize * 7
+            let data = Vec.repeat_value(sel, len)
+            if sel & 128u8 == 0u8 {
+                let _ = q.on_stream(ids[(sel % 8u8) as usize], off, data, sel & 8u8 != 0u8)
+            } else {
+                let _ = q.on_crypto((sel % 3u8) as usize, off, data)
+            }
+            check_bounds(&q)
+            i += 5
+        }
+    })
+}
+
+/// TLS のハンドシェイクのメッセージ（最初のバイトで、どの状態から始めるかを選ぶ）
+@test
+fn fuzz_tls_handshake() {
+    let with = |st: u8, m: &Vec[u8]| -> Vec[u8] { let mut v = Vec.from_slice(&[st]); v.extend_from_slice(m.as_slice()); v }
+    let ee = test_encrypted_extensions()
+    let cert = test_certificate()
+    let mut cv_body = Vec.from_slice(&[8u8, 7u8, 0u8, 64u8])
+    cv_body.extend_from_slice(&[1u8; 64])
+    let cv = client.handshake_msg(15u8, cv_body.as_slice())
+    let fin = client.handshake_msg(20u8, &[0u8; 32])
+    let mut flight = ee.clone()
+    flight.extend_from_slice(cert.as_slice())
+    flight.extend_from_slice(cv.as_slice())
+    flight.extend_from_slice(fin.as_slice())
+    let nst = client.handshake_msg(4u8, &[0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let seeds = p2p_core.fuzz.seeds(&[with(0u8, &test_server_hello()), with(1u8, &ee), with(1u8, &flight), with(2u8, &cert), with(3u8, &cv), with(4u8, &fin), with(5u8, &nst)])
+    p2p_core.fuzz.run("quic-tls-handshake", &seeds, 1500, |b: &[]u8| {
+        if b.is_empty() { return }
+        let st = b[0] % 6u8
+        let mut q = test_quic_at(st)
+        let level = if st == 0u8 { 0usize } else if st == 5u8 { 2usize } else { 1usize }
+        // 2 つに分けて届ける（組み立ても通る）
+        let rest = &b[1..b.len()]
+        let cut = rest.len() / 2
+        let _ = q.on_crypto(level, cut as u64, Vec.from_slice(&rest[cut..rest.len()]))
+        let _ = q.on_crypto(level, 0, Vec.from_slice(&rest[0..cut]))
+        check_bounds(&q)
+        assert(q.hs_state <= 5u8)
+    })
+}
+
+@test
+fn fuzz_transport_params() {
+    p2p_core.fuzz.run("quic-transport-params", &p2p_core.fuzz.seeds(&[test_transport_params()]), 512, |b: &[]u8| {
+        let mut q = test_quic_at(1u8)
+        match q.peer_params(b) {
+            // 受け入れたなら、接続 ID の欄はそろっていたはず
+            Ok(()) => assert(q.retry_scid.is_none()),
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn fuzz_h3_response() {
+    let a = h3_resp(&[hdrs(&[(":status", "200"), ("content-type", "text/plain")]), h3_frame(0, b"hello h3")]).buf
+    let b2 = h3_resp(&[hdrs(&[(":status", "103"), ("link", "</a>")]), hdrs(&[(":status", "200")]), h3_frame(0, b"body"), h3_frame(33, b"x"), hdrs(&[("x-trailer", "yes")])]).buf
+    let c = h3_resp(&[h3_frame(1, crypto.unhex("0000c0c1c2d1d9f6ff23e95f1d8e1d75d0620d263d4c795896a127a72f00f2b2516d36cc6f03e7b4a1").unwrap().as_slice())]).buf
+    p2p_core.fuzz.run("h3-response", &p2p_core.fuzz.seeds(&[a, b2, c]), 1024, |b: &[]u8| {
+        let r = RecvStream { id: 0, chunks: Vec.new(), off: b.len() as u64, fin_at: b.len() as i64, hi: b.len() as u64, buffered: 0, buf: Vec.from_slice(b) }
+        match parse_response(&r) {
+            Ok(Some(resp)) => assert(resp.status >= 200u16 && resp.body.len() <= b.len()),
+            Ok(None) => assert(false),
+            Err(_) => {}
+        }
+    })
 }
