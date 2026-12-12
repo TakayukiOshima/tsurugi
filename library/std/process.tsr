@@ -108,6 +108,29 @@ impl Command {
         Ok(Child { pid: pid })
     }
 
+    /// 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、
+    /// 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
+    pub fn start(&self) -> Result[Process, StartError] {
+        let mut argv = Vec[u8].new()
+        for a in self.args.iter() {
+            if a.as_bytes().contains(&0u8) { return Err(StartError.Failed) }
+            argv.extend_from_slice(a.as_bytes())
+            argv.push(0u8)
+        }
+        let mut envb = Vec[u8].new()
+        for e in self.env.iter() {
+            if e.as_bytes().contains(&0u8) { return Err(StartError.Failed) }
+            envb.extend_from_slice(e.as_bytes())
+            envb.push(0u8)
+        }
+        // SAFETY: すべてのバッファは有効なスライスで、ランタイムは呼出しのあいだに写し取る
+        let h = unsafe { std.sys.tsr_proc_start(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
+            envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms) }
+        if h == -2 { return Err(StartError.Busy) }
+        if h < 0 { return Err(StartError.Failed) }
+        Ok(Process { h: h, done: false })
+    }
+
     /// 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
     pub fn output(&self) -> Result[Output, std.fs.IoError] {
         let mut argv = Vec[u8].new()
@@ -132,6 +155,57 @@ impl Command {
             if !ep.is_null() { err = Vec.from_slice(std.intrinsics.slice_from_raw_parts(ep as *const u8, el)); std.sys.free(ep) }
             Ok(Output { status: res[0], stdout: out, stderr: err, timed_out: res[1] != 0 })
         }
+    }
+}
+
+/// Command.start が起動できなかった理由
+@derive(Debug, Clone, Copy, Eq)
+pub enum StartError {
+    /// 同時に動かせる子プロセスの数を超えた（Kura では 1 つずつ）。後でやり直せる
+    Busy
+    /// 起動できなかった
+    Failed
+}
+
+/// Command.start で起動した、待たずに扱う子プロセス。poll を終わるまで呼ぶ（呼ばないと資源が残る）
+pub struct Process {
+    h: i64
+    done: bool
+}
+
+impl Process {
+    /// 終わっていれば結果を返す。wait_ms のあいだ出力か終了を待つ（0 なら待たない）。
+    /// 起動できなかったプログラムは終了コード 127
+    pub fn poll(&mut self, wait_ms: i32) -> Option[Output] {
+        if self.done { return None }
+        let mut res = [0i32; 2]
+        // SAFETY: 出力先は有効。ランタイムは終わったときに malloc した出力領域（空なら null）を渡すので、Vec に写してから free する
+        unsafe {
+            let mut op = std.ptr.null_mut[u8]()
+            let mut ol = 0usize
+            let mut ep = std.ptr.null_mut[u8]()
+            let mut el = 0usize
+            let r = std.sys.tsr_proc_poll(self.h, wait_ms, &mut res as *mut i32, &mut op as *mut *mut u8, &mut ol as *mut usize, &mut ep as *mut *mut u8, &mut el as *mut usize)
+            if r == 0 { return None }
+            self.done = true
+            if r < 0 { return Some(Output { status: 255, stdout: Vec.new(), stderr: Vec.new(), timed_out: false }) }
+            let mut out = Vec.new()
+            let mut err = Vec.new()
+            if !op.is_null() { out = Vec.from_slice(std.intrinsics.slice_from_raw_parts(op as *const u8, ol)); std.sys.free(op) }
+            if !ep.is_null() { err = Vec.from_slice(std.intrinsics.slice_from_raw_parts(ep as *const u8, el)); std.sys.free(ep) }
+            Some(Output { status: res[0], stdout: out, stderr: err, timed_out: res[1] != 0 })
+        }
+    }
+    /// 終わったか（poll が結果を返したか）
+    pub fn is_done(&self) -> bool { self.done }
+    /// 強制終了する（プロセスグループごと）。結果はその後の poll で受け取る
+    pub fn kill(&mut self) {
+        // SAFETY: 番号を渡すだけ
+        if !self.done { let _ = unsafe { std.sys.tsr_proc_kill(self.h) } }
+    }
+    /// 終わるまで待つ
+    pub fn wait(&mut self) -> Output {
+        loop { match self.poll(100) { Some(o) => return o, None => { if self.done { return Output { status: 255, stdout: Vec.new(), stderr: Vec.new(), timed_out: false } } } } }
     }
 }
 

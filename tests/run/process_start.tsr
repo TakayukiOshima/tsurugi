@@ -1,0 +1,39 @@
+// backends: native
+// 待たない子プロセス：起動してすぐ戻り、終わるまでのあいだに他のことができる。複数を同時に動かせる
+use std.process.{Command, StartError}
+
+fn main() {
+    let t0 = std.time.Instant.now()
+    let mut a = Command.new("sh").args(&["-c", "sleep 0.3; echo slow; echo e >&2; exit 4"]).start().unwrap()
+    let mut b = Command.new("sh").args(&["-c", "cat; echo fast"]).stdin(b"in:").start().unwrap()
+    let mut ticks = 0
+    let mut ra = None
+    let mut rb = None
+    while ra.is_none() || rb.is_none() {
+        if ra.is_none() { ra = a.poll(10) }
+        if rb.is_none() { rb = b.poll(10) }
+        ticks += 1
+    }
+    let oa = ra.unwrap()
+    let ob = rb.unwrap()
+    println("{} {:?} {:?} {}", oa.status, String.from_utf8_lossy(oa.stdout.as_slice()), String.from_utf8_lossy(oa.stderr.as_slice()), oa.timed_out)
+    println("{} {:?}", ob.status, String.from_utf8_lossy(ob.stdout.as_slice()))
+    // 待っているあいだにループが回った（待たない）
+    println("looped {}", ticks > 5)
+    // 2 つは並んで動くので、合わせても 0.3 秒ほど
+    println("parallel {}", t0.elapsed_ms() < 2000)
+    // 時間切れはプロセスグループごと止める
+    let t1 = std.time.Instant.now()
+    let mut c = Command.new("sh").args(&["-c", "sleep 5 & sleep 5; echo never"]).timeout_ms(200).start().unwrap()
+    let oc = c.wait()
+    println("timeout {} {:?} {}", oc.timed_out, String.from_utf8_lossy(oc.stdout.as_slice()), t1.elapsed_ms() < 2000)
+    // 強制終了
+    let mut d = Command.new("sleep").arg("5").start().unwrap()
+    d.kill()
+    let od = d.wait()
+    println("killed {} {}", od.status, d.is_done())
+    // 見つからないプログラム
+    let mut e = Command.new("/nonexistent-binary").start().unwrap()
+    println("missing {}", e.wait().status)
+    println("{}", Command.new("a\0b").start().err() == Some(StartError.Failed))
+}

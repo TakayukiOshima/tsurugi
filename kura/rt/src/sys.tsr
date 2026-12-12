@@ -266,17 +266,16 @@ extern "C" fn tsr_wait(pid: i64, block: i32) -> i64 { let _ = pid; let _ = block
 extern "C" fn tsr_kill(pid: i64, sig: i32) -> i32 { let _ = pid; let _ = sig; -1 }
 @export
 extern "C" fn tsr_getpid() -> i64 { server.info().id as i64 }
-@export
-extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
-    // Kura の ELF を子プロセスとして動かす（spawn_mib のあるサーバだけ）
-    let _ = argc
-    let _ = envc
+/// 子プロセスの起動の指定（tsr_process_run と tsr_proc_start で共通）
+struct Launch { args: Vec[String], env: Vec[String], dir: String, input: Vec[u8], net: Option[kura_rt.spawn.NetAllow] }
+
+fn launch(argv: *const u8, argv_len: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, inp: *const u8, in_len: usize) -> Option[Launch] {
     // SAFETY: 各バッファは呼出し側が渡した長さの読込み可能な領域
     let (args, envs, dir, input) = unsafe {
         (split_nul(std.intrinsics.slice_from_raw_parts(argv, argv_len)), split_nul(std.intrinsics.slice_from_raw_parts(env, env_len)),
          String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(cwd, cwd_len)), Vec.from_slice(std.intrinsics.slice_from_raw_parts(inp, in_len)))
     }
-    if args.is_empty() { return -1 }
+    if args.is_empty() { return None }
     // 環境変数は親のものを引き継ぎ、指定されたもので上書きする
     let mut all: Vec[String] = Vec.new()
     // SAFETY: ENV は init_args で設定済み
@@ -312,7 +311,10 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
             net = Some(a)
         }
     }
-    let o = match kura_rt.spawn.run(args[0].as_str(), &args, &all, d.as_str(), input.as_slice(), timeout_ms, net) { Some(o) => o, None => return -1 }
+    Some(Launch { args: args, env: all, dir: d, input: input, net: net })
+}
+
+fn put_outcome(o: &kura_rt.spawn.Outcome, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) {
     // SAFETY: 出力先は書込み可能。出力領域は呼出し側が free する
     unsafe {
         *res = o.status
@@ -321,6 +323,61 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
         *out_len = o.out.len()
         *err = if o.err.is_empty() { 0 as *mut u8 } else { copy_out(o.err.as_slice()) }
         *err_len = o.err.len()
+    }
+}
+
+@export
+extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
+    // Kura の ELF を子プロセスとして動かす（spawn_mib のあるサーバだけ）
+    let _ = argc
+    let _ = envc
+    let l = match launch(argv, argv_len, cwd, cwd_len, env, env_len, inp, in_len) { Some(l) => l, None => return -1 }
+    let o = match kura_rt.spawn.run(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net) { Some(o) => o, None => return -1 }
+    put_outcome(&o, res, out, out_len, err, err_len)
+    0
+}
+
+/// 待たない子プロセス（std.process.Command.start）。Kura では同時に 1 つだけで、動いているあいだは -2（あとでやり直す）
+static mut RUNNING: u64 = 0
+
+@export
+extern "C" fn tsr_proc_start(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64) -> i64 {
+    let _ = argc
+    let _ = envc
+    // SAFETY: 単一スレッド
+    if unsafe { RUNNING != 0 } || kura_rt.spawn.busy() { return -2 }
+    let l = match launch(argv, argv_len, cwd, cwd_len, env, env_len, inp, in_len) { Some(l) => l, None => return -1 }
+    let r = match kura_rt.spawn.start(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net) { Some(r) => r, None => return -1 }
+    // SAFETY: 単一スレッド。tsr_proc_poll が終わったときに Box に戻して捨てる
+    unsafe { RUNNING = std.boxed.Box.into_raw(std.boxed.Box.new(r)) as u64 }
+    1
+}
+
+@export
+extern "C" fn tsr_proc_poll(h: i64, wait_ms: i32, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
+    // SAFETY: 単一スレッド。RUNNING は tsr_proc_start が作った Box
+    unsafe {
+        if h != 1 || RUNNING == 0 { return -1 }
+        let r = &mut *(RUNNING as *mut kura_rt.spawn.Running)
+        let w = if wait_ms <= 0 { 0u64 } else { wait_ms as u64 * 1000000 }
+        match r.poll(w) {
+            Some(o) => {
+                put_outcome(&o, res, out, out_len, err, err_len)
+                let _ = std.boxed.Box.from_raw(RUNNING as *mut kura_rt.spawn.Running)
+                RUNNING = 0
+                1
+            }
+            None => 0,
+        }
+    }
+}
+
+@export
+extern "C" fn tsr_proc_kill(h: i64) -> i32 {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if h != 1 || RUNNING == 0 { return -1 }
+        (&mut *(RUNNING as *mut kura_rt.spawn.Running)).kill()
     }
     0
 }

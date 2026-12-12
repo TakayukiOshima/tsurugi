@@ -480,6 +480,155 @@ int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
     return 0;
 }
 
+/* ---- 待たない子プロセス（std.process.Command.start） ----
+ * tsr_process_run と同じ起動のしかたで、標準入出力をつないだまま返す。tsr_proc_poll が少しずつ読み書きし、
+ * 終わったら（時間切れなら強制終了して）結果を渡して表の欄を空ける。標準出力・標準エラー出力は 64 MiB まで集める。 */
+#define TSR_PROC_MAX 64
+#define TSR_PROC_OUT_MAX (64u * 1024u * 1024u)
+struct tsr_proc {
+    int used;
+    pid_t pid;
+    int in_fd, out_fd, err_fd;
+    uint8_t *in; size_t in_len, in_off;
+    uint8_t *ob, *eb; size_t ol, oc, el, ec;
+    uint64_t start_ms, timeout_ms;
+    int timed_out;
+};
+static struct tsr_proc tsr_procs[TSR_PROC_MAX];
+
+static uint64_t tsr_mono_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000ull + (uint64_t)t.tv_nsec / 1000000ull;
+}
+
+/* 戻り値：表の番号（0 以上）、-1=起動できなかった、-2=同時に動かせる数を超えた */
+int64_t tsr_proc_start(const uint8_t *argv_buf, size_t argv_len, size_t argc,
+                       const uint8_t *cwd, size_t cwd_len,
+                       const uint8_t *env_buf, size_t env_len, size_t envc,
+                       const uint8_t *in, size_t in_len, uint64_t timeout_ms) {
+    if (argc == 0) return -1;
+    int slot = -1;
+    for (int i = 0; i < TSR_PROC_MAX; i++) if (!tsr_procs[i].used) { slot = i; break; }
+    if (slot < 0) return -2;
+    char **argv = calloc(argc + 1, sizeof(char *));
+    char *abuf = malloc(argv_len + 1);
+    char *ebuf = malloc(env_len + 1);
+    uint8_t *inb = in_len ? malloc(in_len) : NULL;
+    if (!argv || !abuf || !ebuf || (in_len && !inb)) { free(argv); free(abuf); free(ebuf); free(inb); return -1; }
+    memcpy(abuf, argv_buf, argv_len);
+    abuf[argv_len] = 0;
+    memcpy(ebuf, env_buf, env_len);
+    ebuf[env_len] = 0;
+    if (in_len) memcpy(inb, in, in_len);
+    size_t off = 0;
+    for (size_t i = 0; i < argc; i++) { argv[i] = abuf + off; off += strlen(abuf + off) + 1; }
+    char dir[4096];
+    int has_dir = cwd_len > 0 && path_cstr(dir, sizeof dir, cwd, cwd_len) == 0;
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin)) { free(argv); free(abuf); free(ebuf); free(inb); return -1; }
+    if (pipe(pout)) { close(pin[0]); close(pin[1]); free(argv); free(abuf); free(ebuf); free(inb); return -1; }
+    if (pipe(perr)) { close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); free(argv); free(abuf); free(ebuf); free(inb); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        free(argv); free(abuf); free(ebuf); free(inb); return -1;
+    }
+    if (pid == 0) {
+        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+        close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
+        setpgid(0, 0);
+        if (has_dir && chdir(dir) != 0) _exit(127);
+        size_t eo = 0;
+        for (size_t i = 0; i < envc; i++) { putenv(ebuf + eo); eo += strlen(ebuf + eo) + 1; }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    /* 親：子と同じプロセスグループにして、時間切れのときにまとめて止められるようにする（子の側の setpgid と競合しても同じ結果） */
+    setpgid(pid, pid);
+    close(pin[0]); close(pout[1]); close(perr[1]);
+    fcntl(pin[1], F_SETFD, FD_CLOEXEC); fcntl(pout[0], F_SETFD, FD_CLOEXEC); fcntl(perr[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pin[1], F_SETFL, O_NONBLOCK); fcntl(pout[0], F_SETFL, O_NONBLOCK); fcntl(perr[0], F_SETFL, O_NONBLOCK);
+    signal(SIGPIPE, SIG_IGN);
+    struct tsr_proc *p = &tsr_procs[slot];
+    memset(p, 0, sizeof *p);
+    p->used = 1;
+    p->pid = pid;
+    p->in_fd = pin[1];
+    p->out_fd = pout[0];
+    p->err_fd = perr[0];
+    p->in = inb; p->in_len = in_len; p->in_off = 0;
+    if (in_len == 0) { close(p->in_fd); p->in_fd = -1; }
+    p->start_ms = tsr_mono_ms();
+    p->timeout_ms = timeout_ms;
+    free(argv); free(abuf); free(ebuf);
+    return slot;
+}
+
+static void tsr_proc_drain(struct tsr_proc *p, int *fd, uint8_t **buf, size_t *len, size_t *cap) {
+    uint8_t tmp[65536];
+    for (;;) {
+        ssize_t n = read(*fd, tmp, sizeof tmp);
+        if (n > 0) { if (*len + (size_t)n <= TSR_PROC_OUT_MAX) append_buf(buf, len, cap, tmp, (size_t)n); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n < 0 && errno == EINTR) continue;
+        close(*fd); *fd = -1; return;
+    }
+    (void)p;
+}
+
+/* 戻り値：0=まだ動いている、1=終わった（res・出力を埋めて欄を空ける）、-1=番号が正しくない。
+ * wait_ms のあいだ、出力か終了を待つ（0 なら待たない） */
+int32_t tsr_proc_poll(int64_t h, int32_t wait_ms, int32_t *res, uint8_t **out, size_t *out_len, uint8_t **err, size_t *err_len) {
+    if (h < 0 || h >= TSR_PROC_MAX || !tsr_procs[h].used) return -1;
+    struct tsr_proc *p = &tsr_procs[h];
+    struct pollfd fds[3];
+    int nf = 0;
+    if (p->out_fd >= 0) { fds[nf].fd = p->out_fd; fds[nf].events = POLLIN; nf++; }
+    if (p->err_fd >= 0) { fds[nf].fd = p->err_fd; fds[nf].events = POLLIN; nf++; }
+    if (p->in_fd >= 0) { fds[nf].fd = p->in_fd; fds[nf].events = POLLOUT; nf++; }
+    if (nf > 0 && wait_ms > 0) { int r = poll(fds, nf, wait_ms); (void)r; }
+    if (p->out_fd >= 0) tsr_proc_drain(p, &p->out_fd, &p->ob, &p->ol, &p->oc);
+    if (p->err_fd >= 0) tsr_proc_drain(p, &p->err_fd, &p->eb, &p->el, &p->ec);
+    if (p->in_fd >= 0) {
+        ssize_t n = write(p->in_fd, p->in + p->in_off, p->in_len - p->in_off);
+        if (n > 0) p->in_off += (size_t)n;
+        if ((n < 0 && errno != EAGAIN && errno != EINTR) || p->in_off >= p->in_len) { close(p->in_fd); p->in_fd = -1; }
+    }
+    if (p->timeout_ms > 0 && !p->timed_out && tsr_mono_ms() - p->start_ms > p->timeout_ms) {
+        p->timed_out = 1;
+        kill(-p->pid, SIGKILL);
+        kill(p->pid, SIGKILL);
+    }
+    /* 出力が閉じても子が残っていることがあるので、終了を確かめてから返す */
+    int st = 0;
+    pid_t r = waitpid(p->pid, &st, WNOHANG);
+    if (r == 0) {
+        if (nf == 0 && wait_ms > 0) { struct timespec ts = { 0, (long)(wait_ms < 20 ? wait_ms : 20) * 1000000L }; nanosleep(&ts, NULL); }
+        return 0;
+    }
+    /* 終わった：残りの出力を読み切る（孫が出力をつないだままでも待たない） */
+    if (p->out_fd >= 0) { tsr_proc_drain(p, &p->out_fd, &p->ob, &p->ol, &p->oc); if (p->out_fd >= 0) close(p->out_fd); }
+    if (p->err_fd >= 0) { tsr_proc_drain(p, &p->err_fd, &p->eb, &p->el, &p->ec); if (p->err_fd >= 0) close(p->err_fd); }
+    if (p->in_fd >= 0) close(p->in_fd);
+    if (p->timed_out) kill(-p->pid, SIGKILL);
+    if (r < 0) res[0] = 255;
+    else res[0] = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    res[1] = p->timed_out;
+    *out = p->ob; *out_len = p->ol; *err = p->eb; *err_len = p->el;
+    free(p->in);
+    memset(p, 0, sizeof *p);
+    return 1;
+}
+
+/* 強制終了する（結果は次の tsr_proc_poll で受け取る） */
+int32_t tsr_proc_kill(int64_t h) {
+    if (h < 0 || h >= TSR_PROC_MAX || !tsr_procs[h].used) return -1;
+    kill(-tsr_procs[h].pid, SIGKILL);
+    kill(tsr_procs[h].pid, SIGKILL);
+    return 0;
+}
+
 /* 現在の作業ディレクトリ（malloc 領域） */
 uint8_t *tsr_getcwd(size_t *out_len) {
     char *p = getcwd(NULL, 0);

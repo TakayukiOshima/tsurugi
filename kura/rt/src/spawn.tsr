@@ -179,8 +179,9 @@ impl Builder {
 
 /// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
 /// net：外部通信を許すか。許すなら、その宛先
-pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Outcome] {
-    if !available() { return None }
+/// 子プロセスを起動して、待たずに返す（動いている子があれば None）
+pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Running] {
+    if !available() || busy() { return None }
     let img = fs.read(path)?
     let el = elf.parse(img.as_slice())?
     let me = server.info()
@@ -286,44 +287,98 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     if inv.sc_bind(sc, tcb) != kura_abi.OK { b.ok = false }
     if !b.ok { cleanup(); return None }
     if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { cleanup(); return None }
-    // ---- 終わるのを待つ ----
-    let start = sys.time_ns()
+    // SAFETY: 単一スレッド
+    unsafe { BUSY = true }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
-    let mut result = Outcome { status: 124, out: Vec.new(), err: Vec.new(), timed_out: true }
-    let mut proxy = NetProxy { allow: net, fds: Vec.new() }
-    loop {
-        let now = sys.time_ns()
-        if now >= start + limit { break }
-        let r = sys.recv_timeout(ep, reply, start + limit - now)
-        if r.err() != kura_abi.OK { continue }
-        if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_RESOLVE {
-            // 子のソケットの操作を、自分のネットワークで代わりに行う
-            let out = proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], PARENT_REGION_VA + region_len - MAILBOX)
-            let _ = sys.reply(reply, 0, 4, out)
-            continue
-        }
-        if r.badge() == BADGE_FAULT {
-            let _ = inv.tcb_suspend(tcb)
-            io.puts("kura_rt: child process faulted (label ")
-            io.hex(r.label())
-            io.puts(", addr ")
-            io.hex(r.mr(0))
-            io.puts(", rip ")
-            io.hex(r.mr(2))
-            io.puts(")\n")
-            result = Outcome { status: 139, out: Vec.new(), err: Vec.new(), timed_out: false }
-            break
-        }
-        if r.badge() == BADGE_EXIT {
-            let _ = inv.tcb_suspend(tcb)
-            match read_outcome(&share) { Some(o) => result = o, None => result = Outcome { status: 125, out: Vec.new(), err: Vec.new(), timed_out: false } }
-            break
+    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new() }, region_len: region_len, done: false, killed: false })
+}
+
+/// 子プロセスを動かして、終わるのを待つ（start と poll をまとめたもの）
+pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Outcome] {
+    let mut r = start(path, args, env, cwd, stdin, timeout_ms, net)?
+    loop { match r.poll(100000000) { Some(o) => return Some(o), None => {} } }
+}
+
+/// 動いている子プロセス（同時に 1 つだけ：子のオブジェクトは決まった CSpace の欄と子プロセス用の Untyped から作るため）
+pub struct Running {
+    tcb: u64
+    ep: u64
+    reply: u64
+    share: Vec[String]
+    start: u64
+    limit: u64
+    proxy: NetProxy
+    region_len: u64
+    done: bool
+    killed: bool
+}
+
+static mut BUSY: bool = false
+
+/// 子プロセスが動いているか（そのあいだ start は None を返す）
+pub fn busy() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe { BUSY }
+}
+
+impl Running {
+    /// 子の要求（ソケットの操作）に答え、終わっていれば結果を返す。wait_ns のあいだ待つ（0 なら待たない）
+    pub fn poll(&mut self, wait_ns: u64) -> Option[Outcome] {
+        if self.done { return None }
+        if self.killed { return Some(self.finish(Outcome { status: 137, out: Vec.new(), err: Vec.new(), timed_out: false })) }
+        let until = sys.time_ns() + wait_ns
+        loop {
+            let now = sys.time_ns()
+            if now >= self.start + self.limit { return Some(self.finish(Outcome { status: 124, out: Vec.new(), err: Vec.new(), timed_out: true })) }
+            let left = if until > now { until - now } else { 0 }
+            let cap = self.start + self.limit - now
+            let r = if left == 0 { sys.nbrecv(self.ep, self.reply) } else { sys.recv_timeout(self.ep, self.reply, if left < cap { left } else { cap }) }
+            if r.err() != kura_abi.OK {
+                if sys.time_ns() >= until { return None }
+                continue
+            }
+            if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_RESOLVE {
+                // 子のソケットの操作を、自分のネットワークで代わりに行う
+                let out = self.proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], PARENT_REGION_VA + self.region_len - MAILBOX)
+                let _ = sys.reply(self.reply, 0, 4, out)
+                continue
+            }
+            if r.badge() == BADGE_FAULT {
+                let _ = inv.tcb_suspend(self.tcb)
+                io.puts("kura_rt: child process faulted (label ")
+                io.hex(r.label())
+                io.puts(", addr ")
+                io.hex(r.mr(0))
+                io.puts(", rip ")
+                io.hex(r.mr(2))
+                io.puts(")\n")
+                return Some(self.finish(Outcome { status: 139, out: Vec.new(), err: Vec.new(), timed_out: false }))
+            }
+            if r.badge() == BADGE_EXIT {
+                let _ = inv.tcb_suspend(self.tcb)
+                let o = match read_outcome(&self.share) { Some(o) => o, None => Outcome { status: 125, out: Vec.new(), err: Vec.new(), timed_out: false } }
+                return Some(self.finish(o))
+            }
         }
     }
-    let _ = inv.tcb_suspend(tcb)
-    for fd in proxy.fds.iter() { let _ = kura_rt.sock.p_close(*fd) }
-    cleanup()
-    Some(result)
+
+    /// 強制終了する（結果は次の poll で、終了コード 137）
+    pub fn kill(&mut self) {
+        if self.done { return }
+        let _ = inv.tcb_suspend(self.tcb)
+        self.killed = true
+    }
+
+    fn finish(&mut self, o: Outcome) -> Outcome {
+        let _ = inv.tcb_suspend(self.tcb)
+        for fd in self.proxy.fds.iter() { let _ = kura_rt.sock.p_close(*fd) }
+        self.proxy.fds = Vec.new()
+        cleanup()
+        self.done = true
+        // SAFETY: 単一スレッド
+        unsafe { BUSY = false }
+        o
+    }
 }
 
 // ---------------- 子の外部通信（親が代わりに行う） ----------------
