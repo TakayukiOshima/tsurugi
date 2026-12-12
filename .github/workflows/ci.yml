@@ -31,8 +31,10 @@ jobs:
         working-directory: apps/tsumugi
         run: |
           python3 -m pip install --user numpy tokenizers
+          # 公開されている Qwen3 のトークナイザ（約 11 MB）。乱数の重みの Qwen3-MoE とトークン化の照合に使う
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/tokenizer.json" https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/tokenizer.json
           ../../target/release/tsr build --release
-          python3 tests/llm_check.py
+          TSUMUGI_TOKENIZER_JSON="$RUNNER_TEMP/tokenizer.json" python3 tests/llm_check.py
   fuzz-seeds:
     # 乱数の種を変えて、変異による試験を少し長く回す
     runs-on: ubuntu-24.04

@@ -312,3 +312,20 @@ fn tokenizer_rejects_empty_added_token() {
     let b = fuzz.from_hex("5453544b0000000b000000016100000001620000000163000000012000000002616200000003616263000000022061000000010a00000001780000000c3c7c696d5f73746172747c3e000000073c7468696e6b3e000000030000000000000001000000040000000200000003000000000000000200000009010000000c3c7c696d5f7374617274713e0000000a00000000007fff68696e6b3e")
     assert(Tokenizer.decode_chunk(b.as_slice()).is_err())
 }
+
+@test
+fn layer_shape_check_accepts_dense_layers_in_moe_models() {
+    // Qwen3-MoE の mlp_only_layers：MoE のモデルの中の MoE でない層（ルーターは 0 行、mlp は ffn 行）
+    let moe = Config { vocab: 40, hidden: 32, layers: 2, heads: 2, kv_heads: 1, head_dim: 16, experts: 2, top_k: 1, expert_ffn: 32, rope_theta_milli: 10000000,
+        ffn: 64, rms_eps_nano: 1000, qk_norm: true, norm_topk: true }
+    let mut dense_cfg = moe
+    dense_cfg.experts = 0
+    dense_cfg.top_k = 0
+    let (_, dl) = engine.random_model(&dense_cfg, b"dense")
+    let (_, ml) = engine.random_model(&moe, b"moe")
+    assert(dl[0].fits(&dense_cfg) && dl[0].fits(&moe) && ml[0].fits(&moe))
+    assert(!ml[0].fits(&dense_cfg))
+    let mut wrong = moe
+    wrong.ffn = 96
+    assert(!dl[0].fits(&wrong))
+}

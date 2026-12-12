@@ -390,14 +390,18 @@ impl Layer {
         let h = cfg.hidden
         let qd = cfg.heads * cfg.head_dim
         let kd = cfg.kv_heads * cfg.head_dim
-        let qkn = if cfg.qk_norm { cfg.head_dim } else { 0 }
-        if self.attn_norm.len() != h || self.ffn_norm.len() != h || self.q_norm.len() != qkn || self.k_norm.len() != qkn { return false }
+        // q_norm・k_norm は使わないなら空でもよい
+        let qkn_ok = (self.q_norm.len() == cfg.head_dim || (!cfg.qk_norm && self.q_norm.is_empty())) && self.k_norm.len() == self.q_norm.len()
+        if self.attn_norm.len() != h || self.ffn_norm.len() != h || !qkn_ok { return false }
         if !shape(&self.wq, qd, h) || !shape(&self.wk, kd, h) || !shape(&self.wv, kd, h) || !shape(&self.wo, h, qd) { return false }
-        if !shape(&self.router, cfg.experts, h) || self.experts.len() != cfg.experts { return false }
-        for e in self.experts.iter() { if !shape(&e.gate, cfg.expert_ffn, h) || !shape(&e.up, cfg.expert_ffn, h) || !shape(&e.down, h, cfg.expert_ffn) { return false } }
         match &self.mlp {
-            Some(e) => cfg.experts == 0 && shape(&e.gate, cfg.ffn, h) && shape(&e.up, cfg.ffn, h) && shape(&e.down, h, cfg.ffn),
-            None => cfg.experts > 0,
+            // MoE でない層（MoE のモデルでも mlp_only_layers の層はこちら。ルーターは 0 行）
+            Some(e) => cfg.ffn > 0 && self.experts.is_empty() && self.router.rows == 0 && shape(&e.gate, cfg.ffn, h) && shape(&e.up, cfg.ffn, h) && shape(&e.down, h, cfg.ffn),
+            None => {
+                if cfg.experts == 0 || self.experts.len() != cfg.experts || !shape(&self.router, cfg.experts, h) { return false }
+                for e in self.experts.iter() { if !shape(&e.gate, cfg.expert_ffn, h) || !shape(&e.up, cfg.expert_ffn, h) || !shape(&e.down, h, cfg.expert_ffn) { return false } }
+                true
+            }
         }
     }
 }
