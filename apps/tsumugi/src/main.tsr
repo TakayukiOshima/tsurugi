@@ -18,10 +18,15 @@ use tsumugi.core.kura
 use tsumugi.dist.dist.Visibility
 use tsumugi.vcs.repo.{Repo, MAIN}
 use tsumugi.common.err.hex
+use tsumugi.ai.local
+use tsumugi.ai.local.LocalLlm
+use tsumugi.ai.tokenizer.Tokenizer
+
+const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] --home <dir>"
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /publish <アプリ> [public|private]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /publish <アプリ> [public|private]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -37,18 +42,25 @@ fn toolchain() -> Toolchain {
     Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: kura }
 }
 
-fn backend_from(args: &Vec[String]) -> Backend {
+fn backend_from(args: &Vec[String], home: &str) -> Backend {
     match arg_value(args, "--script") {
         Some(p) => match Backend.scripted_from_file(p.as_str()) { Some(b) => return b, None => {} },
         None => {}
     }
-    if arg_value(args, "--model").unwrap_or(String.new()).as_str() == "tiny" {
+    let which = arg_value(args, "--model").unwrap_or(String.from("local"))
+    if which.as_str() == "none" { return Backend.Unavailable }
+    if which.as_str() == "tiny" {
         // 試作の小型モデル（構造は qwen-moe、重みは種値から作る試験用）。実際のモデルの重みは M08 で配布する
         let cfg = tsumugi.ai.engine.Config.tiny()
         let (ends, layers) = tsumugi.ai.engine.random_model(&cfg, b"tsumugi-local-small")
         return Backend.Model(tsumugi.shell.ai.LocalModel { ends: ends, stage: tsumugi.ai.engine.Stage.new(cfg, 0, layers), name: String.from("tiny-qwen-moe (test weights)"), max_new: 64 })
     }
-    Backend.Unavailable
+    // 取り込んだローカル小型モデル（tsumugi model import）があれば使う
+    if local.active(home).is_none() { return Backend.Unavailable }
+    match LocalLlm.load(home) {
+        Ok(m) => Backend.Llm(m),
+        Err(e) => { eprintln("[warn] ローカル小型モデルを読めません: {}", e); Backend.Unavailable }
+    }
 }
 
 fn main() {
@@ -59,8 +71,114 @@ fn main() {
     let cmd = args[1].clone()
     if cmd.as_str() == "init" { init(&args, home.as_str()); return }
     if cmd.as_str() == "run" { run(&args, home.as_str()); return }
-    eprintln("使い方: tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model tiny]")
+    if cmd.as_str() == "model" { model_cmd(&args, home.as_str()); return }
+    eprintln("{}", USAGE)
     std.process.exit(2)
+}
+
+struct Dots { last: usize }
+impl tsumugi.ai.import.Progress for Dots {
+    fn step(&mut self, done: usize, total: usize) {
+        let pct = if total == 0 { 100 } else { done * 100 / total }
+        if pct / 10 != self.last / 10 || done == total { println("[model] 取込み {}/{}（{}%）", done, total, pct); self.last = pct }
+    }
+}
+
+fn node_identity(home: &str) -> p2p_core.identity.Identity {
+    let ks = match platform.KeyStore.open(format("{}/core", home).as_str()) { Some(k) => k, None => { eprintln("[err] 鍵の保管場所を開けません"); std.process.exit(1) } }
+    match ks.get("node-seed") {
+        Some(seed) => p2p_core.identity.Identity.from_seed(&crypto.to_key(seed.as_slice())),
+        None => { eprintln("[err] ノードがありません。先に tsumugi init --home {} を実行してください", home); std.process.exit(1) }
+    }
+}
+
+/// モデルの取込み・確認（M08）
+fn model_cmd(args: &Vec[String], home: &str) {
+    let sub = if args.len() >= 3 { args[2].clone() } else { String.new() }
+    if sub.as_str() == "import" && args.len() >= 4 {
+        let dir = args[3].clone()
+        let license = match arg_value(args, "--license") { Some(l) => l, None => { eprintln("[err] --license（Apache-2.0 か MIT）が必要です"); std.process.exit(2) } }
+        let base = String.from(dir.as_str().trim_end_matches("/"))
+        let dname = match base.rfind("/") { Some(i) => String.from(base.slice(i + 1, base.len())), None => base.clone() }
+        let name = arg_value(args, "--name").unwrap_or(dname)
+        let version = arg_value(args, "--version").unwrap_or(String.from("1"))
+        let signer = node_identity(home)
+        let store = local.chunk_store(home)
+        let mut dots = Dots { last: 0 }
+        let t0 = std.time.unix_ms()
+        match tsumugi.ai.import.import_hf(dir.as_str(), name.as_str(), version.as_str(), license.as_str(), &store, &signer, &mut dots) {
+            Ok((m, r)) => match local.install(home, &r) {
+                Ok(id) => println("[ok] {} {} を取り込みました model={} 層={} 秒={}", m.name, m.version, hex(&id), m.cfg.layers, (std.time.unix_ms() - t0) / 1000),
+                Err(e) => { eprintln("[err] {}", e); std.process.exit(1) }
+            },
+            Err(e) => { eprintln("[err] {}", e); std.process.exit(1) }
+        }
+        return
+    }
+    if sub.as_str() == "list" || sub.as_str() == "info" {
+        match local.active(home) {
+            Some((m, r)) => {
+                println("[model] {} {} family={} purpose={} license={} quant={} model={}", m.name, m.version, m.family, m.purpose, m.license, m.quant, hex(&m.model_id()))
+                println("[model] hidden={} layers={} heads={}/{} experts={} top_k={} vocab={} 署名者={}", m.cfg.hidden, m.cfg.layers, m.cfg.heads, m.cfg.kv_heads, m.cfg.experts, m.cfg.top_k, m.cfg.vocab, short(&r.signer))
+            }
+            None => println("[model] ローカル小型モデルはありません（tsumugi model import で取り込めます）"),
+        }
+        return
+    }
+    if sub.as_str() == "tokenize" {
+        let (m, _) = match local.active(home) { Some(x) => x, None => { eprintln("[err] no-local-model"); std.process.exit(1) } }
+        let mut tok = match local.chunk_store(home).get(&m.tokenizer_chunk) { Ok(b) => match Tokenizer.decode_chunk(b.as_slice()) { Ok(t) => t, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+        let mut raw = Vec[u8].new()
+        loop { match platform.read_stdin() { Some(b) => raw.extend_from_slice(b.as_slice()), None => break } }
+        let text = String.from_utf8_lossy(raw.as_slice())
+        for line in text.lines() {
+            let ids = tok.encode(unescape(line).as_str(), true)
+            let mut s = String.new()
+            for (i, x) in ids.iter().enumerate() { if i > 0 { s.push(' ') }; s.push_str(format("{}", x).as_str()) }
+            println("{}", s)
+        }
+        return
+    }
+    if sub.as_str() == "generate" && args.len() >= 4 {
+        let mut m = match LocalLlm.load(home) { Ok(m) => m, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+        let max = arg_value(args, "--max").unwrap_or(String.from("32")).parse[usize]().unwrap_or(32)
+        let prompt = unescape(args[3].as_str())
+        let t0 = std.time.unix_ms()
+        if has_flag(args, "--chat") {
+            match m.chat("", prompt.as_str(), max) { Ok(s) => println("{}", s), Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+        } else {
+            let ids = m.tok.encode(prompt.as_str(), true)
+            match m.generate(&ids, max) {
+                Ok(out) => println("{}{}", prompt, m.tok.decode(out.as_slice())),
+                Err(e) => { eprintln("[err] {}", e); std.process.exit(1) }
+            }
+        }
+        eprintln("[model] {} ms（スレッド {}）", std.time.unix_ms() - t0, tsumugi.ai.engine.threads())
+        return
+    }
+    eprintln("{}", USAGE)
+    std.process.exit(2)
+}
+
+/// 試験用：\n・\t・\\ を戻す
+fn unescape(s: &str) -> String {
+    let mut out = String.new()
+    let b = s.as_bytes()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == 92u8 && i + 1 < b.len() {
+            let e = b[i + 1]
+            if e == 110u8 { out.push('\n'); i += 2; continue }
+            if e == 116u8 { out.push('\t'); i += 2; continue }
+            if e == 114u8 { out.push('\r'); i += 2; continue }
+            if e == 92u8 { out.push('\\'); i += 2; continue }
+        }
+        let st = i
+        i += 1
+        while i < b.len() && (b[i] & 192u8) == 128u8 { i += 1 }
+        out.push_str(s.slice(st, i))
+    }
+    out
 }
 
 fn init(args: &Vec[String], home: &str) {
@@ -100,7 +218,7 @@ fn core_confirm(what: &str, input: &mut Vec[String]) -> bool {
 
 fn run(args: &Vec[String], home: &str) {
     let port = arg_value(args, "--port").unwrap_or(String.from("0")).parse[u16]().unwrap_or(0)
-    let mut n = match Node.open(home, port, toolchain(), backend_from(args)) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+    let mut n = match Node.open(home, port, toolchain(), backend_from(args, home)) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
     println("[ready] id={} port={} model={}", short(&n.id.node_id), n.ep.local_addr().port, n.backend.name())
     if !n.consent { println("[warn] ピア情報の保存に同意していないため、P2P には参加せずローカルだけで動きます（tsumugi init --consent）") }
     else {
@@ -267,6 +385,24 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
             n.dev_mode = true
         } else { n.dev_mode = false }
         println("[ok] 開発者モード: {}", n.dev_mode)
+    }
+    else if c == "/model" {
+        let sub = if parts.len() >= 2 { parts[1] } else { "" }
+        if sub == "fetch" && parts.len() >= 3 {
+            // つながっているノードを ID の先頭で選ぶ
+            let mut peer = None
+            for p in n.ep.connected_peers().iter() { if hex(p).starts_with(parts[2]) { peer = Some(*p) } }
+            let pin = if parts.len() >= 4 { match tsumugi.common.err.hash_from_hex(parts[3]) { Some(h) => Some(h), None => { println("[err] モデル ID は 64 桁の 16 進です"); return } } } else { None }
+            match peer {
+                Some(p) => match n.fetch_model(&p, pin) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) },
+                None => println("[err] つながっているノードにありません（/peers で確かめてください）"),
+            }
+        } else {
+            match local.active(n.home.as_str()) {
+                Some((m, r)) => println("[model] {} {} model={} license={} 署名者={} 使用中={}", m.name, m.version, hex(&m.model_id()), m.license, short(&r.signer), n.backend.name()),
+                None => println("[model] ローカル小型モデルはありません（使用中={}）", n.backend.name()),
+            }
+        }
     }
     else if c == "/local" && parts.len() >= 2 { n.local_only = parts[1] == "on"; println("[ok] ローカル限定モード: {}", n.local_only) }
     else if c == "/peerinfo" {

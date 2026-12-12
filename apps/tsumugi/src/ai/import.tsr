@@ -1,0 +1,243 @@
+//! モデルの取込み（M08、要件 LLM-01・05・06）：Hugging Face の形式（config.json・safetensors・tokenizer.json）の
+//! Qwen3 / Qwen3-MoE を読み、4 ビットに量子化して層ごとのチャンクとトークナイザのチャンクを作り、署名付きのマニフェストにする。
+//!
+//! 重みはテンソルごとに読み（ファイル全体をメモリに読まない）、専門家も 1 つずつ量子化するので、
+//! 大きな MoE のモデルでも、必要なメモリは 1 層分の量子化済みの重み程度で済む。
+//! 対応する形式：BF16・F16・F32。safetensors は 1 つのファイルか、model.safetensors.index.json による分割。
+
+use p2p_core.crypto
+use p2p_core.identity.{Identity, SignedRecord}
+use tsumugi.common.err.{Error, ai}
+use tsumugi.common.json.Json
+use tsumugi.ai.engine.{Config, Layer, Ends, Expert, QMatrix}
+use tsumugi.ai.model.{ModelManifest, ChunkStore, FAMILY, MANIFEST_TAG}
+use tsumugi.ai.tokenizer.Tokenizer
+
+/// テンソルの場所
+@derive(Clone)
+struct TensorRef {
+    file: String
+    dtype: String
+    shape: Vec[usize]
+    start: u64
+    end: u64
+}
+
+pub struct Weights {
+    tensors: HashMap[String, TensorRef]
+}
+
+impl Weights {
+    /// dir の safetensors（1 つ、または index.json の weight_map による分割）の見出しを読む
+    pub fn open(dir: &str) -> Result[Weights, Error] {
+        let mut files = Vec[String].new()
+        let index = format("{}/model.safetensors.index.json", dir)
+        if std.fs.exists(index.as_str()) {
+            let j = read_json(index.as_str())?
+            match j.get("weight_map") {
+                Some(Json.Obj(m)) => for p in m.iter() { match p.1.as_str() { Some(f) => { let f = String.from(f); if !files.contains(&f) { files.push(f) } }, None => {} } },
+                _ => return Err(ai("import-bad-index")),
+            }
+        } else {
+            files.push(String.from("model.safetensors"))
+        }
+        let mut tensors = HashMap.new()
+        for f in files.iter() {
+            if f.contains("/") || f.contains("..") { return Err(ai("import-bad-index")) }
+            let path = format("{}/{}", dir, f)
+            let fh = match std.fs.File.open(path.as_str()) { Ok(h) => h, Err(_) => return Err(ai(format("import-missing:{}", f).as_str())) }
+            let head = match fh.read_at(0, 8) { Ok(b) => b, Err(_) => return Err(ai("import-read")) }
+            if head.len() < 8 { return Err(ai("import-bad-safetensors")) }
+            let mut n = 0u64
+            let mut k = 0usize
+            while k < 8 { n = n | ((head[k] as u64) << (8 * k as u64)); k += 1 }
+            if n > 100000000 { return Err(ai("import-bad-safetensors")) }
+            let hb = match fh.read_at(8, n as usize) { Ok(b) => b, Err(_) => return Err(ai("import-read")) }
+            let j = match tsumugi.common.json.parse_bytes(hb.as_slice()) { Ok(j) => j, Err(e) => return Err(ai(format("import-header:{}", e).as_str())) }
+            let base = 8 + n
+            match j {
+                Json.Obj(m) => for p in m.iter() {
+                    if p.0.as_str() == "__metadata__" { continue }
+                    let dtype = p.1.str_of("dtype").unwrap_or(String.new())
+                    let mut shape = Vec.new()
+                    match p.1.get("shape") { Some(Json.Arr(a)) => for d in a.iter() { shape.push(d.as_i64().unwrap_or(0) as usize) }, _ => {} }
+                    let (a, b) = match p.1.get("data_offsets") { Some(Json.Arr(o)) => if o.len() == 2 { (o[0].as_i64().unwrap_or(0) as u64, o[1].as_i64().unwrap_or(0) as u64) } else { return Err(ai("import-bad-safetensors")) }, _ => return Err(ai("import-bad-safetensors")) }
+                    let _ = tensors.insert(p.0.clone(), TensorRef { file: path.clone(), dtype: dtype, shape: shape, start: base + a, end: base + b })
+                },
+                _ => return Err(ai("import-bad-safetensors")),
+            }
+        }
+        Ok(Weights { tensors: tensors })
+    }
+
+    pub fn has(&self, name: &str) -> bool { self.tensors.contains_key(&String.from(name)) }
+
+    /// テンソルを f32 で読む：(形, 値)
+    pub fn read(&self, name: &str) -> Result[(Vec[usize], Vec[f32]), Error] {
+        let t = match self.tensors.get(&String.from(name)) { Some(t) => t.clone(), None => return Err(ai(format("import-no-tensor:{}", name).as_str())) }
+        let mut count = 1usize
+        for d in t.shape.iter() { count = count * *d }
+        let width = if t.dtype.as_str() == "F32" { 4usize } else if t.dtype.as_str() == "BF16" || t.dtype.as_str() == "F16" { 2usize } else { return Err(ai(format("import-dtype:{}", t.dtype).as_str())) }
+        if (t.end - t.start) as usize != count * width { return Err(ai("import-bad-tensor-size")) }
+        let fh = match std.fs.File.open(t.file.as_str()) { Ok(h) => h, Err(_) => return Err(ai("import-read")) }
+        let raw = match fh.read_at(t.start, count * width) { Ok(b) => b, Err(_) => return Err(ai("import-read")) }
+        if raw.len() != count * width { return Err(ai("import-truncated")) }
+        let mut v = Vec.with_capacity(count)
+        let mut i = 0usize
+        if t.dtype.as_str() == "BF16" {
+            while i < count { v.push(f32.from_bits(((raw[2 * i] as u32) | ((raw[2 * i + 1] as u32) << 8)) << 16)); i += 1 }
+        } else if t.dtype.as_str() == "F16" {
+            while i < count { v.push(f16_to_f32((raw[2 * i] as u32) | ((raw[2 * i + 1] as u32) << 8))); i += 1 }
+        } else {
+            while i < count { v.push(f32.from_bits((raw[4 * i] as u32) | ((raw[4 * i + 1] as u32) << 8) | ((raw[4 * i + 2] as u32) << 16) | ((raw[4 * i + 3] as u32) << 24))); i += 1 }
+        }
+        Ok((t.shape, v))
+    }
+
+    /// 2 次元の重み（rows × cols）を読んで量子化する
+    pub fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result[QMatrix, Error] {
+        let (shape, v) = self.read(name)?
+        if shape.len() != 2 || shape[0] != rows || shape[1] != cols { return Err(ai(format("import-shape:{}", name).as_str())) }
+        Ok(QMatrix.quantize(rows, cols, &v))
+    }
+
+    pub fn vector(&self, name: &str, n: usize) -> Result[Vec[f32], Error] {
+        let (shape, v) = self.read(name)?
+        if shape.len() != 1 || shape[0] != n { return Err(ai(format("import-shape:{}", name).as_str())) }
+        Ok(v)
+    }
+}
+
+fn f16_to_f32(h: u32) -> f32 {
+    let sign = (h >> 15) & 1u32
+    let e = (h >> 10) & 31u32
+    let m = h & 1023u32
+    let bits = if e == 0 {
+        if m == 0 { sign << 31 } else {
+            // 非正規化数
+            let mut mm = m
+            let mut ee = 113u32
+            while mm & 1024u32 == 0 { mm = mm << 1; ee -= 1 }
+            (sign << 31) | (ee << 23) | ((mm & 1023u32) << 13)
+        }
+    } else if e == 31 { (sign << 31) | (255u32 << 23) | (m << 13) } else { (sign << 31) | ((e + 112u32) << 23) | (m << 13) }
+    f32.from_bits(bits)
+}
+
+fn read_json(path: &str) -> Result[Json, Error] {
+    let t = match std.fs.read_to_string(path) { Ok(t) => t, Err(_) => return Err(ai(format("import-missing:{}", path).as_str())) }
+    match tsumugi.common.json.parse(t.as_str()) { Ok(j) => Ok(j), Err(e) => Err(ai(format("import-json:{}", e).as_str())) }
+}
+
+/// config.json → 構造パラメータと、MoE でない層の番号（Qwen3-MoE の mlp_only_layers・decoder_sparse_step）
+pub fn config_from_hf(j: &Json) -> Result[(Config, Vec[bool], bool), Error] {
+    let mt = j.str_of("model_type").unwrap_or(String.new())
+    if mt.as_str() != "qwen3" && mt.as_str() != "qwen3_moe" { return Err(ai(format("import-unsupported-model-type:{}", mt).as_str())) }
+    match j.get("rope_scaling") { Some(r) => if !r.is_null() { return Err(ai("import-rope-scaling-unsupported")) }, None => {} }
+    let gi = |k: &str| -> usize { match j.int_of(k) { Some(v) => if v > 0 { v as usize } else { 0 }, None => 0 } }
+    let hidden = gi("hidden_size")
+    let heads = gi("num_attention_heads")
+    let layers = gi("num_hidden_layers")
+    let head_dim = if gi("head_dim") > 0 { gi("head_dim") } else if heads > 0 { hidden / heads } else { 0 }
+    let moe = mt.as_str() == "qwen3_moe"
+    let experts = if moe { gi("num_experts") } else { 0 }
+    let theta = j.f64_of("rope_theta").unwrap_or(10000.0)
+    let eps = j.f64_of("rms_norm_eps").unwrap_or(0.000001)
+    let cfg = Config { vocab: gi("vocab_size"), hidden: hidden, layers: layers, heads: heads, kv_heads: gi("num_key_value_heads"), head_dim: head_dim,
+        experts: experts, top_k: if moe { gi("num_experts_per_tok") } else { 0 }, expert_ffn: if moe { gi("moe_intermediate_size") } else { 0 },
+        rope_theta_milli: (theta * 1000.0 + 0.5) as u64, ffn: gi("intermediate_size"), rms_eps_nano: (eps * 1000000000.0 + 0.5) as u64,
+        qk_norm: true, norm_topk: if moe { j.bool_of("norm_topk_prob").unwrap_or(false) } else { true } }
+    // 層ごとに MoE か
+    let mut dense = Vec.new()
+    let step = if moe { let s = gi("decoder_sparse_step"); if s == 0 { 1 } else { s } } else { 1 }
+    let mut only = Vec[usize].new()
+    match j.get("mlp_only_layers") { Some(Json.Arr(a)) => for x in a.iter() { only.push(x.as_i64().unwrap_or(-1) as usize) }, _ => {} }
+    let mut l = 0usize
+    while l < layers { dense.push(!moe || only.contains(&l) || (l + 1) % step != 0); l += 1 }
+    let tied = j.bool_of("tie_word_embeddings").unwrap_or(false)
+    if hidden == 0 || layers == 0 || heads == 0 || cfg.kv_heads == 0 || cfg.vocab == 0 { return Err(ai("import-bad-config")) }
+    Ok((cfg, dense, tied))
+}
+
+/// 取り込みの進み具合（層の番号）を知らせる先
+pub trait Progress {
+    fn step(&mut self, done: usize, total: usize)
+}
+
+/// dir（Hugging Face の形式）を取り込み、チャンクを store に置いて、署名付きのマニフェストを返す
+pub fn import_hf(dir: &str, name: &str, version: &str, license: &str, store: &ChunkStore, signer: &Identity, progress: &mut dyn Progress) -> Result[(ModelManifest, SignedRecord), Error] {
+    if license != "MIT" && license != "Apache-2.0" { return Err(ai("license-not-allowed")) }
+    let cj = read_json(format("{}/config.json", dir).as_str())?
+    let (cfg, dense, tied) = config_from_hf(&cj)?
+    let w = Weights.open(dir)?
+    let h = cfg.hidden
+    let qd = cfg.heads * cfg.head_dim
+    let kd = cfg.kv_heads * cfg.head_dim
+    // トークナイザ
+    let tt = match std.fs.read_to_string(format("{}/tokenizer.json", dir).as_str()) { Ok(t) => t, Err(_) => return Err(ai("import-no-tokenizer")) }
+    let tok = Tokenizer.from_hf_json(tt.as_str())?
+    let tb = tok.encode_chunk()
+    let th = crypto.sha256(tb.as_slice())
+    store.put(&th, tb.as_slice())?
+    // 埋め込みと出力
+    let embed = w.matrix("model.embed_tokens.weight", cfg.vocab, h)?
+    let lm_head = if tied || !w.has("lm_head.weight") { QMatrix.quantize(0, h, &Vec.new()) } else { w.matrix("lm_head.weight", cfg.vocab, h)? }
+    let ends = Ends { embed: embed, final_norm: w.vector("model.norm.weight", h)?, lm_head: lm_head, eps_nano: cfg.rms_eps_nano }
+    let eb = ends.encode()
+    let eh = crypto.sha256(eb.as_slice())
+    store.put(&eh, eb.as_slice())?
+    // 層
+    let mut chunks = Vec.new()
+    let mut l = 0usize
+    while l < cfg.layers {
+        progress.step(l, cfg.layers)
+        let p = format("model.layers.{}.", l)
+        let n = |s: &str| -> String { format("{}{}", p, s) }
+        let mut experts = Vec.new()
+        let mut mlp = None
+        let router = if dense[l] {
+            mlp = Some(Expert { gate: w.matrix(n("mlp.gate_proj.weight").as_str(), cfg.ffn, h)?, up: w.matrix(n("mlp.up_proj.weight").as_str(), cfg.ffn, h)?,
+                down: w.matrix(n("mlp.down_proj.weight").as_str(), h, cfg.ffn)? })
+            QMatrix.quantize(0, h, &Vec.new())
+        } else {
+            let mut e = 0usize
+            while e < cfg.experts {
+                let q = format("{}mlp.experts.{}.", p, e)
+                experts.push(Expert { gate: w.matrix(format("{}gate_proj.weight", q).as_str(), cfg.expert_ffn, h)?, up: w.matrix(format("{}up_proj.weight", q).as_str(), cfg.expert_ffn, h)?,
+                    down: w.matrix(format("{}down_proj.weight", q).as_str(), h, cfg.expert_ffn)? })
+                e += 1
+            }
+            w.matrix(n("mlp.gate.weight").as_str(), cfg.experts, h)?
+        }
+        let layer = Layer { attn_norm: w.vector(n("input_layernorm.weight").as_str(), h)?, wq: w.matrix(n("self_attn.q_proj.weight").as_str(), qd, h)?,
+            wk: w.matrix(n("self_attn.k_proj.weight").as_str(), kd, h)?, wv: w.matrix(n("self_attn.v_proj.weight").as_str(), kd, h)?,
+            wo: w.matrix(n("self_attn.o_proj.weight").as_str(), h, qd)?, q_norm: w.vector(n("self_attn.q_norm.weight").as_str(), cfg.head_dim)?,
+            k_norm: w.vector(n("self_attn.k_norm.weight").as_str(), cfg.head_dim)?, ffn_norm: w.vector(n("post_attention_layernorm.weight").as_str(), h)?,
+            router: router, experts: experts, mlp: mlp }
+        let b = layer.encode()
+        let hsh = crypto.sha256(b.as_slice())
+        store.put(&hsh, b.as_slice())?
+        chunks.push(hsh)
+        l += 1
+    }
+    progress.step(cfg.layers, cfg.layers)
+    let m = ModelManifest { name: String.from(name), version: String.from(version), family: String.from(FAMILY), cfg: cfg, purpose: String.from("small"),
+        license: String.from(license), quant: String.from("q4g32"), ends_chunk: eh, layer_chunks: chunks, tokenizer_chunk: th }
+    m.check()?
+    let r = signer.sign_record(MANIFEST_TAG, m.body())
+    Ok((m, r))
+}
+
+@test
+fn reads_qwen3_configs() {
+    let dense = tsumugi.common.json.parse("{\"model_type\": \"qwen3\", \"hidden_size\": 1024, \"num_attention_heads\": 16, \"num_key_value_heads\": 8, \"head_dim\": 128,
+        \"num_hidden_layers\": 28, \"intermediate_size\": 3072, \"vocab_size\": 151936, \"rope_theta\": 1000000, \"rms_norm_eps\": 1e-06, \"tie_word_embeddings\": true, \"rope_scaling\": null}").unwrap()
+    let (c, d, tied) = config_from_hf(&dense).unwrap()
+    assert(c.hidden == 1024 && c.head_dim == 128 && c.ffn == 3072 && c.experts == 0 && c.rope_theta_milli == 1000000000 && c.rms_eps_nano == 1000 && tied && d.len() == 28 && d[0])
+    let moe = tsumugi.common.json.parse("{\"model_type\": \"qwen3_moe\", \"hidden_size\": 2048, \"num_attention_heads\": 32, \"num_key_value_heads\": 4, \"head_dim\": 128,
+        \"num_hidden_layers\": 4, \"num_experts\": 128, \"num_experts_per_tok\": 8, \"moe_intermediate_size\": 768, \"norm_topk_prob\": true, \"decoder_sparse_step\": 1,
+        \"mlp_only_layers\": [1], \"vocab_size\": 151936, \"rope_theta\": 1000000.0, \"rms_norm_eps\": 1e-06}").unwrap()
+    let (m, dm, _) = config_from_hf(&moe).unwrap()
+    assert(m.experts == 128 && m.top_k == 8 && m.expert_ffn == 768 && m.norm_topk && !dm[0] && dm[1] && !dm[2])
+    assert(config_from_hf(&tsumugi.common.json.parse("{\"model_type\": \"llama\"}").unwrap()).is_err())
+}

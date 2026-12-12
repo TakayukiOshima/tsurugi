@@ -1,0 +1,410 @@
+//! トークナイザ（Qwen2・Qwen3 のバイト単位の BPE、要件 LLM-05）。
+//!
+//! Hugging Face の tokenizer.json（BPE、前処理は Qwen の正規表現による分割とバイト単位の変換）から作り、
+//! 配布用のチャンク（"TSTK"）に符号化する。手順は tokenizer.json と同じ：
+//!   1. 追加のトークン（<|im_start|> など）を本文から先に切り出す
+//!   2. 残りを正規表現 `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+//!      で区切る（この正規表現を、選択肢の順と後戻りの動きのとおりに手で書いたもの）
+//!   3. 区切りごとに UTF-8 のバイト列にし、1 バイトずつのトークンから、順位の小さい結合を繰り返す
+//! 正規化（NFC）は行わない（入力は NFC であることを前提とする）。
+
+use tsumugi.common.err.{Error, ai}
+use tsumugi.common.json.Json
+use tsumugi.common.unicode.{is_letter, is_number, is_space}
+
+pub struct Tokenizer {
+    /// ID → バイト列（追加のトークンは中身の文字列）
+    pub vocab: Vec[Vec[u8]]
+    /// 1 バイトのトークンの ID
+    byte_id: [256]u32
+    /// (左の ID << 32 | 右の ID) → (順位 << 32 | 結合後の ID)
+    merges: HashMap[u64, u64]
+    /// 追加のトークン：(中身, ID, special)
+    pub added: Vec[(String, u32, bool)]
+    /// 語ごとの結果の覚え（同じ語はもう一度計算しない）
+    cache: HashMap[String, Vec[u32]]
+}
+
+const NONE: u32 = 4294967295
+
+// ---------------- バイト単位の変換（GPT-2 の bytes_to_unicode） ----------------
+
+/// バイト → 表示用の文字（符号点）
+fn byte_to_cp(b: u32) -> u32 {
+    if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) { return b }
+    // 表示できないバイトは 256 から順に割り当てる
+    let mut n = 0u32
+    let mut x = 0u32
+    while x < b {
+        if !((x >= 33 && x <= 126) || (x >= 161 && x <= 172) || (x >= 174 && x <= 255)) { n += 1 }
+        x += 1
+    }
+    256 + n
+}
+
+/// 表示用の文字の列（トークンの綴り）→ バイト列。変換表にない文字があれば None
+fn decode_bytelevel(s: &str, inv: &HashMap[u32, u8]) -> Option[Vec[u8]] {
+    let mut out = Vec.new()
+    for c in s.chars() {
+        match inv.get(&(c as u32)) { Some(b) => out.push(*b), None => return None }
+    }
+    Some(out)
+}
+
+fn utf8_cps(s: &str) -> Vec[(u32, usize, usize)] {
+    // (符号点, 開始, 終了) の並び
+    let b = s.as_bytes()
+    let mut v = Vec.new()
+    let mut i = 0usize
+    while i < b.len() {
+        let c = b[i] as u32
+        let (cp, n) = if c < 128 { (c, 1usize) }
+            else if c >> 5 == 6 && i + 1 < b.len() { (((c & 31) << 6) | ((b[i + 1] as u32) & 63), 2usize) }
+            else if c >> 4 == 14 && i + 2 < b.len() { (((c & 15) << 12) | (((b[i + 1] as u32) & 63) << 6) | ((b[i + 2] as u32) & 63), 3usize) }
+            else if i + 3 < b.len() { (((c & 7) << 18) | (((b[i + 1] as u32) & 63) << 12) | (((b[i + 2] as u32) & 63) << 6) | ((b[i + 3] as u32) & 63), 4usize) }
+            else { (65533u32, 1usize) }
+        v.push((cp, i, i + n))
+        i += n
+    }
+    v
+}
+
+// ---------------- 前処理（正規表現による分割） ----------------
+
+fn is_crlf(c: u32) -> bool { c == 13 || c == 10 }
+fn is_ln(c: u32) -> bool { is_letter(c) || is_number(c) }
+/// [^\s\p{L}\p{N}]
+fn is_other(c: u32) -> bool { !is_space(c) && !is_ln(c) }
+
+/// 位置 i から始まる区切りの終わり（符号点の番号）。正規表現の選択肢を順に試す
+fn match_at(cs: &Vec[(u32, usize, usize)], i: usize) -> usize {
+    let n = cs.len()
+    let c = cs[i].0
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if c == 39 && i + 1 < n {
+        let a = lower(cs[i + 1].0)
+        if a == 115 || a == 116 || a == 109 || a == 100 { return i + 2 }
+        if i + 2 < n {
+            let b2 = lower(cs[i + 2].0)
+            if (a == 114 && b2 == 101) || (a == 118 && b2 == 101) || (a == 108 && b2 == 108) { return i + 3 }
+        }
+    }
+    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+    if !is_crlf(c) && !is_ln(c) && i + 1 < n && is_letter(cs[i + 1].0) {
+        let mut j = i + 1
+        while j < n && is_letter(cs[j].0) { j += 1 }
+        return j
+    }
+    if is_letter(c) {
+        let mut j = i
+        while j < n && is_letter(cs[j].0) { j += 1 }
+        return j
+    }
+    // 3. \p{N}
+    if is_number(c) { return i + 1 }
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*（先頭の空白 1 つは、後ろに記号が続くときだけ含める）
+    let st = if c == 32 && i + 1 < n && is_other(cs[i + 1].0) { i + 1 } else if is_other(c) { i } else { n }
+    if st < n {
+        let mut j = st
+        while j < n && is_other(cs[j].0) { j += 1 }
+        while j < n && is_crlf(cs[j].0) { j += 1 }
+        return j
+    }
+    // 空白の並び
+    let mut w = i
+    while w < n && is_space(cs[w].0) { w += 1 }
+    if w > i {
+        // 5. \s*[\r\n]+：空白の並びのうち、改行で終わる最長の部分
+        let mut last = w
+        while last > i && !is_crlf(cs[last - 1].0) { last -= 1 }
+        if last > i { return last }
+        // 6. \s+(?!\S)：後ろが空白でない文字なら 1 つ手前まで（1 文字だけなら 7 へ）
+        if w == n { return w }
+        if w - i >= 2 { return w - 1 }
+        // 7. \s+
+        return w
+    }
+    // どれにも当たらない（ここには来ない）：1 文字
+    i + 1
+}
+
+fn lower(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// 正規表現による区切り（バイトの範囲）
+pub fn pretokenize(s: &str) -> Vec[(usize, usize)] {
+    let cs = utf8_cps(s)
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < cs.len() {
+        let j = match_at(&cs, i)
+        out.push((cs[i].1, cs[j - 1].2))
+        i = j
+    }
+    out
+}
+
+impl Tokenizer {
+    /// Hugging Face の tokenizer.json から作る（BPE・バイト単位の前処理のものだけ）
+    pub fn from_hf_json(text: &str) -> Result[Tokenizer, Error] {
+        let j = match tsumugi.common.json.parse(text) { Ok(j) => j, Err(e) => return Err(ai(format("tokenizer-json:{}", e).as_str())) }
+        let model = match j.get("model") { Some(m) => m, None => return Err(ai("tokenizer-no-model")) }
+        if model.str_of("type").unwrap_or(String.new()).as_str() != "BPE" { return Err(ai("tokenizer-not-bpe")) }
+        // バイト単位の変換表（表示用の文字 → バイト）
+        let mut inv = HashMap[u32, u8].new()
+        let mut b = 0u32
+        while b < 256 { let _ = inv.insert(byte_to_cp(b), b as u8); b += 1 }
+        // 語彙
+        let vocab_obj = match model.get("vocab") { Some(v) => match v.as_obj() { Some(o) => o, None => return Err(ai("tokenizer-bad-vocab")) }, None => return Err(ai("tokenizer-no-vocab")) }
+        let mut max_id = 0usize
+        for p in vocab_obj.iter() { match p.1.as_i64() { Some(id) => if id as usize > max_id { max_id = id as usize }, None => return Err(ai("tokenizer-bad-vocab")) } }
+        let added_arr = match j.get("added_tokens") { Some(a) => match a.as_arr() { Some(v) => v.clone(), None => Vec.new() }, None => Vec.new() }
+        for a in added_arr.iter() { let id = a.int_of("id").unwrap_or(0) as usize; if id > max_id { max_id = id } }
+        if max_id > 4000000 { return Err(ai("tokenizer-too-large")) }
+        let mut vocab: Vec[Vec[u8]] = Vec.new()
+        let mut i = 0usize
+        while i <= max_id { vocab.push(Vec.new()); i += 1 }
+        for p in vocab_obj.iter() {
+            let id = p.1.as_i64().unwrap_or(0) as usize
+            match decode_bytelevel(p.0.as_str(), &inv) { Some(bytes) => vocab[id] = bytes, None => return Err(ai("tokenizer-not-bytelevel")) }
+        }
+        let mut added = Vec.new()
+        for a in added_arr.iter() {
+            let id = a.int_of("id").unwrap_or(0) as usize
+            let content = a.str_of("content").unwrap_or(String.new())
+            if content.is_empty() { continue }
+            vocab[id] = Vec.from_slice(content.as_bytes())
+            added.push((content, id as u32, a.bool_of("special").unwrap_or(false)))
+        }
+        // 結合（["a", "b"] または "a b" の形）
+        let mut pairs = Vec.new()
+        let merges = match model.get("merges") { Some(m) => match m.as_arr() { Some(v) => v, None => return Err(ai("tokenizer-bad-merges")) }, None => return Err(ai("tokenizer-no-merges")) }
+        for m in merges.iter() {
+            let (l, r) = match m {
+                Json.Arr(v) => if v.len() == 2 { (v[0].as_str().unwrap_or(""), v[1].as_str().unwrap_or("")) } else { return Err(ai("tokenizer-bad-merge")) },
+                Json.Str(s) => match s.find(" ") { Some(k) => (s.slice(0, k), s.slice(k + 1, s.len())), None => return Err(ai("tokenizer-bad-merge")) },
+                _ => return Err(ai("tokenizer-bad-merge")),
+            }
+            let lb = match decode_bytelevel(l, &inv) { Some(x) => x, None => return Err(ai("tokenizer-bad-merge")) }
+            let rb = match decode_bytelevel(r, &inv) { Some(x) => x, None => return Err(ai("tokenizer-bad-merge")) }
+            pairs.push((lb, rb))
+        }
+        Tokenizer.build(vocab, pairs, added)
+    }
+
+    /// 語彙と結合の並び（順位の順）から作る。結合の両辺と結果は語彙にあること
+    fn build(vocab: Vec[Vec[u8]], pairs: Vec[(Vec[u8], Vec[u8])], added: Vec[(String, u32, bool)]) -> Result[Tokenizer, Error] {
+        let mut ids = HashMap[Vec[u8], u32].new()
+        let mut i = 0usize
+        while i < vocab.len() {
+            // 追加のトークンは綴りでは引かない（本文から先に切り出すため）
+            let mut is_added = false
+            for a in added.iter() { if a.1 as usize == i { is_added = true } }
+            if !is_added && !vocab[i].is_empty() && !ids.contains_key(&vocab[i]) { let _ = ids.insert(vocab[i].clone(), i as u32) }
+            i += 1
+        }
+        let mut byte_id = [NONE; 256]
+        let mut b = 0usize
+        while b < 256 { match ids.get(&Vec.from_slice(&[b as u8])) { Some(id) => byte_id[b] = *id, None => {} }; b += 1 }
+        let mut merges = HashMap[u64, u64].new()
+        let mut rank = 0u64
+        for p in pairs.iter() {
+            let mut joined = p.0.clone()
+            joined.extend_from_slice(p.1.as_slice())
+            match (ids.get(&p.0), ids.get(&p.1), ids.get(&joined)) {
+                (Some(l), Some(r), Some(m)) => {
+                    let key = ((*l as u64) << 32) | (*r as u64)
+                    if !merges.contains_key(&key) { let _ = merges.insert(key, (rank << 32) | (*m as u64)) }
+                }
+                _ => return Err(ai("tokenizer-merge-not-in-vocab")),
+            }
+            rank += 1
+        }
+        Ok(Tokenizer { vocab: vocab, byte_id: byte_id, merges: merges, added: added, cache: HashMap.new() })
+    }
+
+    pub fn vocab_size(&self) -> usize { self.vocab.len() }
+
+    /// 追加のトークンの ID（名前で）
+    pub fn special(&self, content: &str) -> Option[u32] {
+        for a in self.added.iter() { if a.0.as_str() == content { return Some(a.1) } }
+        None
+    }
+
+    /// 1 つの区切り（バイト列）を BPE でトークンにする
+    fn bpe(&mut self, piece: &str) -> Vec[u32] {
+        match self.cache.get(&String.from(piece)) { Some(v) => return v.clone(), None => {} }
+        let mut parts = Vec[u32].new()
+        for b in piece.as_bytes().iter() { parts.push(self.byte_id[*b as usize]) }
+        loop {
+            // 順位の最も小さい隣り合う組を結合する（同じ組は左から全部）
+            let mut best = 18446744073709551615u64
+            let mut i = 0usize
+            while i + 1 < parts.len() {
+                match self.merges.get(&(((parts[i] as u64) << 32) | (parts[i + 1] as u64))) { Some(v) => if *v < best { best = *v }, None => {} }
+                i += 1
+            }
+            if best == 18446744073709551615u64 { break }
+            let mut next = Vec.with_capacity(parts.len())
+            i = 0
+            while i < parts.len() {
+                if i + 1 < parts.len() {
+                    match self.merges.get(&(((parts[i] as u64) << 32) | (parts[i + 1] as u64))) {
+                        Some(v) => if *v == best { next.push((best & 4294967295u64) as u32); i += 2; continue },
+                        None => {}
+                    }
+                }
+                next.push(parts[i])
+                i += 1
+            }
+            parts = next
+        }
+        if self.cache.len() < 100000 { let _ = self.cache.insert(String.from(piece), parts.clone()) }
+        parts
+    }
+
+    /// 文字列をトークンにする。special が偽なら、特別なトークン（<|im_start|> など）の綴りも普通の文字として扱う
+    pub fn encode(&mut self, text: &str, special: bool) -> Vec[u32] {
+        let mut out = Vec.new()
+        let b = text.as_bytes()
+        let mut seg_start = 0usize
+        let mut i = 0usize
+        while i < b.len() {
+            let mut hit: Option[(usize, u32)] = None
+            for a in self.added.iter() {
+                if (special || !a.2) && b.len() - i >= a.0.len() && &b[i..i + a.0.len()] == a.0.as_bytes() {
+                    let better = match hit { Some(h) => a.0.len() > h.0, None => true }
+                    if better { hit = Some((a.0.len(), a.1)) }
+                }
+            }
+            match hit {
+                Some((n, id)) => {
+                    if seg_start < i { self.encode_plain(text.slice(seg_start, i), &mut out) }
+                    out.push(id)
+                    i += n
+                    seg_start = i
+                }
+                None => i += 1,
+            }
+        }
+        if seg_start < b.len() { self.encode_plain(text.slice(seg_start, b.len()), &mut out) }
+        out
+    }
+
+    fn encode_plain(&mut self, s: &str, out: &mut Vec[u32]) {
+        for r in pretokenize(s).iter() { out.extend_from_slice(self.bpe(s.slice(r.0, r.1)).as_slice()) }
+    }
+
+    /// トークンの並びのバイト列（途中で切れた UTF-8 を含みうる）
+    pub fn decode_bytes(&self, ids: &[]u32) -> Vec[u8] {
+        let mut out = Vec.new()
+        for id in ids.iter() { if (*id as usize) < self.vocab.len() { out.extend_from_slice(self.vocab[*id as usize].as_slice()) } }
+        out
+    }
+    pub fn decode(&self, ids: &[]u32) -> String { String.from_utf8_lossy(self.decode_bytes(ids).as_slice()) }
+
+    // ---------------- 配布用のチャンク ----------------
+
+    pub fn encode_chunk(&self) -> Vec[u8] {
+        let mut o = Vec.new()
+        o.extend_from_slice(b"TSTK")
+        put32(&mut o, self.vocab.len() as u32)
+        for v in self.vocab.iter() { put32(&mut o, v.len() as u32); o.extend_from_slice(v.as_slice()) }
+        // 結合は順位の順に（左の ID・右の ID）
+        let mut list = Vec[(u64, u64)].new()
+        for k in self.merges.keys() { let v = *self.merges.get(k).unwrap(); list.push((v >> 32, *k)) }
+        list.sort()
+        put32(&mut o, list.len() as u32)
+        for e in list.iter() { put32(&mut o, (e.1 >> 32) as u32); put32(&mut o, (e.1 & 4294967295u64) as u32) }
+        put32(&mut o, self.added.len() as u32)
+        for a in self.added.iter() { put32(&mut o, a.1); o.push(if a.2 { 1u8 } else { 0u8 }); put32(&mut o, a.0.len() as u32); o.extend_from_slice(a.0.as_bytes()) }
+        o
+    }
+
+    pub fn decode_chunk(b: &[]u8) -> Result[Tokenizer, Error] {
+        if b.len() < 4 || !b.starts_with(b"TSTK") { return Err(ai("bad-tokenizer-chunk")) }
+        let mut p = 4usize
+        let n = get32(b, &mut p)? as usize
+        if n > 4000000 { return Err(ai("bad-tokenizer-chunk")) }
+        let mut vocab = Vec.with_capacity(n)
+        let mut i = 0usize
+        while i < n {
+            let l = get32(b, &mut p)? as usize
+            if p + l > b.len() { return Err(ai("truncated")) }
+            vocab.push(Vec.from_slice(&b[p..p + l]))
+            p += l
+            i += 1
+        }
+        let m = get32(b, &mut p)? as usize
+        let mut pairs = Vec.with_capacity(m)
+        i = 0
+        while i < m {
+            let l = get32(b, &mut p)? as usize
+            let r = get32(b, &mut p)? as usize
+            if l >= n || r >= n { return Err(ai("bad-tokenizer-chunk")) }
+            pairs.push((vocab[l].clone(), vocab[r].clone()))
+            i += 1
+        }
+        let na = get32(b, &mut p)? as usize
+        let mut added = Vec.new()
+        i = 0
+        while i < na {
+            let id = get32(b, &mut p)?
+            if p >= b.len() || id as usize >= n { return Err(ai("bad-tokenizer-chunk")) }
+            let sp = b[p] == 1u8
+            p += 1
+            let l = get32(b, &mut p)? as usize
+            if p + l > b.len() { return Err(ai("truncated")) }
+            added.push((String.from_utf8_lossy(&b[p..p + l]), id, sp))
+            p += l
+            i += 1
+        }
+        Tokenizer.build(vocab, pairs, added)
+    }
+}
+
+fn put32(o: &mut Vec[u8], v: u32) { o.push((v >> 24) as u8); o.push(((v >> 16) & 255u32) as u8); o.push(((v >> 8) & 255u32) as u8); o.push((v & 255u32) as u8) }
+fn get32(b: &[]u8, pos: &mut usize) -> Result[u32, Error] {
+    if *pos + 4 > b.len() { return Err(ai("truncated")) }
+    let v = ((b[*pos] as u32) << 24) | ((b[*pos + 1] as u32) << 16) | ((b[*pos + 2] as u32) << 8) | (b[*pos + 3] as u32)
+    *pos += 4
+    Ok(v)
+}
+
+// ---------------- 試験 ----------------
+
+/// 小さな語彙の試験用トークナイザ（tokenizer.json と同じ形）
+pub fn test_json() -> String {
+    String.from("{\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": 0, \"b\": 1, \"c\": 2, \"Ġ\": 3, \"ab\": 4, \"abc\": 5, \"Ġa\": 6, \"Ċ\": 7, \"x\": 8},
+        \"merges\": [\"a b\", [\"ab\", \"c\"], \"Ġ a\"]},
+        \"added_tokens\": [{\"id\": 9, \"content\": \"<|im_start|>\", \"special\": true}, {\"id\": 10, \"content\": \"<think>\", \"special\": false}]}")
+}
+
+@test
+fn splits_like_the_qwen_regex() {
+    let s = "Hello world's  test 123 !!?\n\n  x\t y"
+    let parts = pretokenize(s)
+    let mut got = Vec.new()
+    for p in parts.iter() { got.push(String.from(s.slice(p.0, p.1))) }
+    let want = ["Hello", " world", "'s", " ", " test", " ", "1", "2", "3", " !!?\n\n", " ", " x", "\t", " y"]
+    assert(got.len() == want.len())
+    let mut i = 0usize
+    while i < want.len() { assert(got[i].as_str() == want[i]); i += 1 }
+    let j = "日本語のテスト、です。"
+    let mut gj = Vec.new()
+    for p in pretokenize(j).iter() { gj.push(String.from(j.slice(p.0, p.1))) }
+    assert(gj.len() == 3 && gj[0].as_str() == "日本語のテスト" && gj[1].as_str() == "、です" && gj[2].as_str() == "。")
+}
+
+@test
+fn bpe_and_chunk_roundtrip() {
+    let mut t = Tokenizer.from_hf_json(test_json().as_str()).unwrap()
+    assert(t.encode("abc", true) == Vec.from_slice(&[5u32]))
+    assert(t.encode("ab a", true) == Vec.from_slice(&[4u32, 6u32]))
+    assert(t.encode("<|im_start|>abc<think>", true) == Vec.from_slice(&[9u32, 5u32, 10u32]))
+    assert(t.decode(&[9u32, 5u32, 6u32]).as_str() == "<|im_start|>abc a")
+    let chunk = t.encode_chunk()
+    let mut t2 = Tokenizer.decode_chunk(chunk.as_slice()).unwrap()
+    assert(t2.encode("ab a\nabc", true) == t.encode("ab a\nabc", true))
+    assert(t2.special("<|im_start|>") == Some(9u32))
+    assert(Tokenizer.decode_chunk(&chunk.as_slice()[0..chunk.len() - 3]).is_err())
+}

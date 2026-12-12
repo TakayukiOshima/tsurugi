@@ -1,0 +1,131 @@
+//! ローカル小型モデルの配布（M08、要件 LLM-06）：つながっているノードから、署名付きのマニフェストと
+//! チャンクを取り寄せる。
+//!
+//! - 配る側：自分のローカル小型モデルのマニフェストと、そのマニフェストにあるチャンクだけを渡す（ほかのファイルは渡さない）
+//! - 受け取る側：マニフェストの署名・ライセンス・構造を確かめ、署名者が配布用の鍵（{home}/core/model-keys に
+//!   16 進で 1 行に 1 つ）であるか、利用者がモデル ID を指定した場合だけ受け入れる。チャンクはハッシュで確かめて保存する
+
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.SignedRecord
+use tsumugi.common.err.{Error, Hash, ai, hash_from_hex}
+use tsumugi.ai.model.{ModelManifest, MANIFEST_TAG}
+use tsumugi.ai.local
+
+pub const D_GET_MODEL: u64 = 13
+pub const D_MODEL: u64 = 14
+pub const D_GET_CHUNK: u64 = 15
+pub const D_CHUNK: u64 = 16
+pub const D_MODEL_ERR: u64 = 7
+/// 1 回の応答で渡す大きさ
+pub const PIECE: usize = 524288
+
+fn file_len(path: &str) -> Option[u64] { std.fs.File.open(path).ok()?.len().ok() }
+
+pub fn is_model_request(t: u64) -> bool { t == D_GET_MODEL || t == D_GET_CHUNK }
+
+fn err(why: &str) -> Vec[u8] { let mut m = MapB.new(); m.u(0, D_MODEL_ERR); m.t(1, why); m.encode() }
+
+/// マニフェストにあるチャンク
+pub fn chunks_of(m: &ModelManifest) -> Vec[Hash] {
+    let mut v = Vec.new()
+    v.push(m.ends_chunk)
+    for h in m.layer_chunks.iter() { v.push(*h) }
+    if m.tokenizer_chunk != [0u8; 32] { v.push(m.tokenizer_chunk) }
+    v
+}
+
+/// 配る側：要求に答える
+pub fn serve(home: &str, c: &Cbor) -> Vec[u8] {
+    let (m, r) = match local.active(home) { Some(x) => x, None => return err("no-local-model") }
+    let t = c.uint(0).unwrap_or(0)
+    if t == D_GET_MODEL {
+        let mut o = MapB.new()
+        o.u(0, D_MODEL)
+        o.put(1, r.to_cbor())
+        let mut sizes = Vec.new()
+        let store = local.chunk_store(home)
+        for h in chunks_of(&m).iter() { sizes.push(Cbor.Uint(file_len(store.path(h).as_str()).unwrap_or(0))) }
+        o.put(2, Cbor.Array(sizes))
+        return o.encode()
+    }
+    if t == D_GET_CHUNK {
+        let h = match c.key32(1) { Some(h) => h, None => return err("no-chunk") }
+        if !chunks_of(&m).contains(&h) { return err("unknown-chunk") }
+        let off = c.uint(2).unwrap_or(0)
+        let path = local.chunk_store(home).path(&h)
+        let size = match file_len(path.as_str()) { Some(n) => n, None => return err("chunk-missing") }
+        if off >= size { return err("offset") }
+        let n = if size - off < PIECE as u64 { (size - off) as usize } else { PIECE }
+        let f = match std.fs.File.open(path.as_str()) { Ok(f) => f, Err(_) => return err("chunk-missing") }
+        let data = match f.read_at(off, n) { Ok(b) => b, Err(_) => return err("chunk-read") }
+        let mut o = MapB.new()
+        o.u(0, D_CHUNK)
+        o.b(2, data.as_slice())
+        return o.encode()
+    }
+    err("unknown-request")
+}
+
+/// 配布用の鍵の一覧
+pub fn trusted_keys(home: &str) -> Vec[Hash] {
+    let mut v = Vec.new()
+    match std.fs.read_to_string(format("{}/core/model-keys", home).as_str()) {
+        Ok(t) => for l in t.lines() { match hash_from_hex(l.trim()) { Some(h) => v.push(h), None => {} } },
+        Err(_) => {}
+    }
+    v
+}
+
+/// 受け取る側：マニフェストを受け入れるか決める
+pub fn accept(rec: &SignedRecord, trusted: &Vec[Hash], pin: Option[Hash]) -> Result[ModelManifest, Error] {
+    if rec.verify(MANIFEST_TAG).is_err() { return Err(tsumugi.common.err.sig("model-manifest-signature")) }
+    let m = ModelManifest.from_body(&rec.body)?
+    m.check()?
+    if m.purpose.as_str() != "small" { return Err(ai("not-a-local-model")) }
+    if m.tokenizer_chunk == [0u8; 32] { return Err(ai("model-without-tokenizer")) }
+    match pin {
+        Some(id) => if m.model_id() != id { return Err(ai("model-id-mismatch")) },
+        None => if !trusted.contains(&rec.pubkey) { return Err(ai("untrusted-model-signer")) },
+    }
+    Ok(m)
+}
+
+/// 要求の組み立て
+pub fn get_model() -> Vec[u8] { let mut m = MapB.new(); m.u(0, D_GET_MODEL); m.encode() }
+pub fn get_chunk(h: &Hash, off: u64) -> Vec[u8] { let mut m = MapB.new(); m.u(0, D_GET_CHUNK); m.b(1, h); m.u(2, off); m.encode() }
+
+// ---------------- 試験 ----------------
+
+@test
+fn serves_only_listed_chunks_and_checks_trust() {
+    let home = format("/tmp/tsumugi-share-test-{}", std.time.unix_ms())
+    let me = p2p_core.identity.Identity.generate()
+    let store = local.chunk_store(home.as_str())
+    let (mut m, _) = tsumugi.ai.model.build_test_model(&tsumugi.ai.engine.Config.tiny(), b"share", "tiny", "MIT", &store, &me).unwrap()
+    let tb = tsumugi.ai.tokenizer.Tokenizer.from_hf_json(tsumugi.ai.tokenizer.test_json().as_str()).unwrap().encode_chunk()
+    m.tokenizer_chunk = p2p_core.crypto.sha256(tb.as_slice())
+    store.put(&m.tokenizer_chunk, tb.as_slice()).unwrap()
+    m.purpose = String.from("small")
+    let r = me.sign_record(MANIFEST_TAG, m.body())
+    let _ = local.install(home.as_str(), &r).unwrap()
+    // マニフェスト
+    let resp = Cbor.decode(serve(home.as_str(), &Cbor.decode(get_model().as_slice()).unwrap()).as_slice()).unwrap()
+    assert(resp.uint(0) == Some(D_MODEL))
+    let rec = SignedRecord.from_cbor(resp.get(1).unwrap()).unwrap()
+    // 信頼の確かめ：鍵が一覧にあるか、モデル ID を指定したときだけ
+    assert(accept(&rec, &Vec.new(), None).is_err())
+    assert(accept(&rec, &Vec.from_slice(&[me.public()]), None).is_ok())
+    assert(accept(&rec, &Vec.new(), Some(m.model_id())).is_ok())
+    assert(accept(&rec, &Vec.new(), Some([1u8; 32])).is_err())
+    // チャンク：一覧にあるものだけ、少しずつ
+    let mut got = Vec[u8].new()
+    loop {
+        let c = Cbor.decode(serve(home.as_str(), &Cbor.decode(get_chunk(&m.tokenizer_chunk, got.len() as u64).as_slice()).unwrap()).as_slice()).unwrap()
+        if c.uint(0) != Some(D_CHUNK) { break }
+        got.extend_from_slice(c.bytes(2).unwrap().as_slice())
+    }
+    assert(got == tb)
+    let other = Cbor.decode(serve(home.as_str(), &Cbor.decode(get_chunk(&[7u8; 32], 0).as_slice()).unwrap()).as_slice()).unwrap()
+    assert(other.uint(0) == Some(D_MODEL_ERR) && other.text(1).unwrap().as_str() == "unknown-chunk")
+    let _ = std.fs.remove_dir_all(home.as_str())
+}

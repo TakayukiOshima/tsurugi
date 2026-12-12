@@ -1,0 +1,168 @@
+//! ローカル小型モデル（M06・M08、要件 AI-05・LLM-03）：取り込んだモデル（import.tsr）を自ノードで動かす。
+//!
+//! モデルの置き場所（{home}/models）：
+//!   chunks/<ハッシュ>       層・埋め込み・トークナイザのチャンク（ハッシュで検証して読む）
+//!   <ModelId>.manifest      署名付きのモデルマニフェスト
+//!   local                   ローカル小型モデルとして使うものの ModelId
+//! 生成は貪欲法（毎回同じ結果になる。AI シェルの操作計画に使うため）。前回の入力と先頭が同じ部分は
+//! KV キャッシュを使い回す（AI シェルの長い指示文を毎回計算しない）。
+
+
+use p2p_core.identity.SignedRecord
+use tsumugi.common.err.{Error, Hash, ai, hex, write_atomic}
+use tsumugi.ai.engine
+use tsumugi.ai.engine.{Config, Ends, Stage, Session}
+use tsumugi.ai.model.{ModelManifest, ChunkStore, MANIFEST_TAG}
+use tsumugi.ai.tokenizer.Tokenizer
+
+/// 入力をまとめて通す個数
+pub const PREFILL_CHUNK: usize = 64
+
+pub fn models_dir(home: &str) -> String { format("{}/models", home) }
+pub fn chunk_store(home: &str) -> ChunkStore { ChunkStore.new(format("{}/models/chunks", home).as_str()) }
+
+/// 署名付きのマニフェストを保存し、ローカル小型モデルにする
+pub fn install(home: &str, r: &SignedRecord) -> Result[Hash, Error] {
+    if r.verify(MANIFEST_TAG).is_err() { return Err(tsumugi.common.err.sig("model-manifest-signature")) }
+    let m = ModelManifest.from_body(&r.body)?
+    m.check()?
+    let id = m.model_id()
+    let _ = std.fs.create_dir_all(models_dir(home).as_str())
+    write_atomic(format("{}/{}.manifest", models_dir(home), hex(&id)).as_str(), r.encode().as_slice())?
+    write_atomic(format("{}/local", models_dir(home)).as_str(), hex(&id).as_bytes())?
+    Ok(id)
+}
+
+/// ローカル小型モデルのマニフェスト
+pub fn active(home: &str) -> Option[(ModelManifest, SignedRecord)] {
+    let id = std.fs.read_to_string(format("{}/local", models_dir(home)).as_str()).ok()?
+    let raw = std.fs.read(format("{}/{}.manifest", models_dir(home), id.trim()).as_str()).ok()?
+    let r = SignedRecord.decode(raw.as_slice()).ok()?
+    if r.verify(MANIFEST_TAG).is_err() { return None }
+    let m = ModelManifest.from_body(&r.body).ok()?
+    if m.check().is_err() { return None }
+    Some((m, r))
+}
+
+pub struct LocalLlm {
+    pub name: String
+    pub cfg: Config
+    pub ends: Ends
+    pub stage: Stage
+    pub tok: Tokenizer
+    /// 生成を止めるトークン
+    pub eos: Vec[u32]
+    pub max_ctx: usize
+    /// 各段の上位 5 個のロジットを標準エラーに出す（基準実装との照合用。TSUMUGI_TRACE=1）
+    pub trace: bool
+    /// 前回の入力（KV キャッシュの中身）
+    cached: Vec[u32]
+    session: Option[Session]
+}
+
+impl LocalLlm {
+    /// ローカル小型モデルを読み込む（チャンクはハッシュで検証される）
+    pub fn load(home: &str) -> Result[LocalLlm, Error] {
+        let (m, _) = match active(home) { Some(x) => x, None => return Err(ai("no-local-model")) }
+        if m.tokenizer_chunk == [0u8; 32] { return Err(ai("model-without-tokenizer")) }
+        let store = chunk_store(home)
+        let tok = Tokenizer.decode_chunk(store.get(&m.tokenizer_chunk)?.as_slice())?
+        let ends = tsumugi.ai.model.load_ends(&m, &store)?
+        let layers = tsumugi.ai.model.load_layers(&m, &store, 0, m.cfg.layers)?
+        let mut eos = Vec.new()
+        for t in ["<|im_end|>", "<|endoftext|>"].iter() { match tok.special(*t) { Some(id) => eos.push(id), None => {} } }
+        Ok(LocalLlm { name: format("{} {}", m.name, m.version), cfg: m.cfg, ends: ends, stage: Stage.new(m.cfg, 0, layers), tok: tok, eos: eos,
+            max_ctx: 4096, trace: std.env.var("TSUMUGI_TRACE").is_some(), cached: Vec.new(), session: None })
+    }
+
+    /// ids に続くトークンを最大 max_new 個作る（貪欲法。eos で止まる）
+    pub fn generate(&mut self, ids: &Vec[u32], max_new: usize) -> Result[Vec[u32], Error] {
+        if ids.is_empty() { return Err(ai("empty-prompt")) }
+        if ids.len() + max_new > self.max_ctx { return Err(ai("context-full")) }
+        // 前回と先頭が同じ部分は使い回す（最後の 1 つは計算し直して、その出力から始める）
+        let mut s = match self.session.take() { Some(s) => s, None => { self.cached.clear(); self.stage.open_session(self.max_ctx) } }
+        let mut common = 0usize
+        while common < ids.len() && common < self.cached.len() && ids[common] == self.cached[common] { common += 1 }
+        if common >= ids.len() { common = ids.len() - 1 }
+        self.stage.truncate(&mut s, common)
+        self.cached.truncate(common)
+        // 入力はまとめて通す（PREFILL_CHUNK 個ずつ）
+        let mut last = Vec.new()
+        let mut i = common
+        while i < ids.len() {
+            let end = if i + PREFILL_CHUNK < ids.len() { i + PREFILL_CHUNK } else { ids.len() }
+            let mut xs = Vec.new()
+            let mut j = i
+            while j < end { xs.push(self.ends.embed_token(ids[j] as usize)); j += 1 }
+            let mut ys = self.stage.forward_batch(&mut s, &xs)?
+            last = ys.pop().unwrap()
+            while i < end { self.cached.push(ids[i]); i += 1 }
+        }
+        let mut out = Vec.new()
+        while out.len() < max_new {
+            let lg = self.ends.logits(last.as_slice())
+            let t = engine.argmax(&lg) as u32
+            if self.trace {
+                let mut l = String.from("[trace]")
+                for j in engine.top_k(&lg, 5).iter() { l.push_str(format(" {}:{}", j, lg[*j]).as_str()) }
+                eprintln("{}", l)
+            }
+            if self.eos.contains(&t) { break }
+            out.push(t)
+            last = self.stage.forward(&mut s, &self.ends.embed_token(t as usize))?
+            self.cached.push(t)
+        }
+        self.session = Some(s)
+        Ok(out)
+    }
+
+    /// 対話の形（Qwen3 の ChatML。考える過程（<think>）は使わない）で 1 回答える
+    pub fn chat(&mut self, system: &str, user: &str, max_new: usize) -> Result[String, Error] {
+        let mut p = String.new()
+        if !system.is_empty() { p.push_str(format("<|im_start|>system\n{}<|im_end|>\n", system).as_str()) }
+        p.push_str(format("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", user).as_str())
+        let ids = self.tok.encode(p.as_str(), true)
+        let t0 = std.time.unix_ms()
+        let out = self.generate(&ids, max_new)?
+        let text = self.tok.decode(out.as_slice())
+        if self.trace { eprintln("[trace] 入力 {} トークン・出力 {} トークン・{} ms\n{}", ids.len(), out.len(), std.time.unix_ms() - t0, text) }
+        Ok(text)
+    }
+}
+
+// ---------------- 試験 ----------------
+
+@test
+fn install_load_and_prefix_cache() {
+    let home = format("/tmp/tsumugi-local-test-{}", std.time.unix_ms())
+    let me = p2p_core.identity.Identity.generate()
+    let store = chunk_store(home.as_str())
+    let (mut m, _) = tsumugi.ai.model.build_test_model(&Config.tiny(), b"local", "tiny", "MIT", &store, &me).unwrap()
+    // トークナイザのチャンクがないモデルは読まない
+    let r0 = me.sign_record(MANIFEST_TAG, m.body())
+    let _ = install(home.as_str(), &r0).unwrap()
+    assert(LocalLlm.load(home.as_str()).is_err())
+    let tb = Tokenizer.from_hf_json(tsumugi.ai.tokenizer.test_json().as_str()).unwrap().encode_chunk()
+    m.tokenizer_chunk = p2p_core.crypto.sha256(tb.as_slice())
+    store.put(&m.tokenizer_chunk, tb.as_slice()).unwrap()
+    m.purpose = String.from("small")
+    let r = me.sign_record(MANIFEST_TAG, m.body())
+    let id = install(home.as_str(), &r).unwrap()
+    assert(id == m.model_id())
+    assert(active(home.as_str()).unwrap().0.model_id() == id)
+    // 署名を壊したマニフェストは入れない
+    let mut bad = r.clone()
+    bad.sig = me.sign_record("other", m.body()).sig
+    assert(install(home.as_str(), &bad).is_err())
+
+    let mut a = LocalLlm.load(home.as_str()).unwrap()
+    let p1 = a.tok.encode("abc ab", true)
+    let p2 = a.tok.encode("abc abc", true)
+    let _ = a.generate(&p1, 5).unwrap()
+    // 先頭が同じ続きの入力（KV キャッシュを使い回す）と、読み込み直したもの（使い回さない）の結果は同じ
+    let cached = a.generate(&p2, 5).unwrap()
+    let mut b = LocalLlm.load(home.as_str()).unwrap()
+    assert(cached == b.generate(&p2, 5).unwrap())
+    assert(a.generate(&Vec.new(), 1).is_err())
+    let _ = std.fs.remove_dir_all(home.as_str())
+}

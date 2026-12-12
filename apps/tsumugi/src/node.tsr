@@ -28,6 +28,8 @@ use tsumugi.dist.dist.{AppInfo, Published, Visibility, Index}
 use tsumugi.vcs.repo.{Repo, MAIN}
 use tsumugi.vcs.object.AuthorKind
 use tsumugi.ai.router
+use tsumugi.ai.share
+use tsumugi.ai.local
 use tsumugi.ai.router.{Link, StageServer}
 
 const RPC_STREAM: u32 = 7
@@ -277,6 +279,46 @@ impl Node {
         }
         self.say(format("[info] {} のビルドを {} に頼みました（{}{}）", name, short(&builder), if br.ok { "成功" } else { "失敗" }, if br.exe.is_empty() { "" } else { "、Kura 用の実行ファイルあり" }))
         Ok(br)
+    }
+
+    /// つながっているノードのローカル小型モデルを取り寄せて、自分のローカル小型モデルにする（LLM-06）。
+    /// pin を指定しなければ、署名者が配布用の鍵（core/model-keys）のものだけを受け入れる
+    pub fn fetch_model(&mut self, from: &NodeId, pin: Option[Hash]) -> Result[String, Error] {
+        let resp = match self.call(from, &share.get_model(), 30000) { Some(b) => b, None => return Err(tsumugi.common.err.dist("model:timeout")) }
+        let c = match Cbor.decode(resp.as_slice()) { Ok(c) => c, Err(_) => return Err(tsumugi.common.err.dist("model:malformed")) }
+        if c.uint(0) != Some(share.D_MODEL) { return Err(tsumugi.common.err.dist(format("model:{}", c.text(1).unwrap_or(String.from("refused"))).as_str())) }
+        let rec = match c.get(1) { Some(x) => match SignedRecord.from_cbor(x) { Ok(r) => r, Err(_) => return Err(tsumugi.common.err.sig("model-manifest")) }, None => return Err(tsumugi.common.err.dist("model:malformed")) }
+        let m = share.accept(&rec, &share.trusted_keys(self.home.as_str()), pin)?
+        let store = local.chunk_store(self.home.as_str())
+        let chunks = share.chunks_of(&m)
+        let mut fetched = 0u64
+        let t0 = std.time.unix_ms()
+        for (i, h) in chunks.iter().enumerate() {
+            if store.get(h).is_ok() { continue }
+            let mut data = Vec[u8].new()
+            loop {
+                let r = match self.call(from, &share.get_chunk(h, data.len() as u64), 60000) { Some(b) => b, None => return Err(tsumugi.common.err.dist("model:chunk-timeout")) }
+                let rc = match Cbor.decode(r.as_slice()) { Ok(x) => x, Err(_) => return Err(tsumugi.common.err.dist("model:malformed")) }
+                if rc.uint(0) == Some(share.D_CHUNK) {
+                    let part = rc.bytes(2).unwrap_or(Vec.new())
+                    if part.is_empty() { return Err(tsumugi.common.err.dist("model:empty-piece")) }
+                    data.extend_from_slice(part.as_slice())
+                    if data.len() > 4294967296 { return Err(tsumugi.common.err.dist("model:chunk-too-large")) }
+                    continue
+                }
+                // 最後まで読んだ（offset）か、失敗
+                if rc.text(1).unwrap_or(String.new()).as_str() == "offset" && !data.is_empty() { break }
+                return Err(tsumugi.common.err.dist(format("model:{}", rc.text(1).unwrap_or(String.from("refused"))).as_str()))
+            }
+            // ハッシュが合わなければ保存しない
+            store.put(h, data.as_slice())?
+            fetched += data.len() as u64
+            self.say(format("[model] チャンク {}/{} を受け取りました", i + 1, chunks.len()))
+        }
+        let id = local.install(self.home.as_str(), &rec)?
+        // AI シェルがモデルなしで動いていたら、取り寄せたモデルに切り替える
+        match &self.backend { Backend.Unavailable => match local.LocalLlm.load(self.home.as_str()) { Ok(l) => self.backend = Backend.Llm(l), Err(_) => {} }, _ => {} }
+        Ok(format("{} {} を {} から取り寄せました（model={}、{} バイト、{} 秒、ライセンス {}）", m.name, m.version, short(from), tsumugi.common.err.short(&id), fetched, (std.time.unix_ms() - t0) / 1000, m.license))
     }
 
     /// 委譲先にあるファイルを少しずつ取り寄せる
@@ -580,7 +622,11 @@ impl Node {
         let payload = c.bytes(2).unwrap_or(Vec.new())
         if kind == 1 { self.responses.push((id, payload)); return }
         // 要求に答える
-        let reply = if ch == transport.CH_DIST && is_delegation(payload.as_slice()) {
+        let model_req = match Cbor.decode(payload.as_slice()) { Ok(mc) => if ch == transport.CH_DIST && share.is_model_request(mc.uint(0).unwrap_or(0)) { Some(mc) } else { None }, Err(_) => None }
+        let reply = if model_req.is_some() {
+            // ローカル小型モデルの配布（LLM-06）。P2P に参加しているときだけ
+            if !self.consent || self.local_only { delegation_err("not-serving") } else { share.serve(self.home.as_str(), &model_req.unwrap()) }
+        } else if ch == transport.CH_DIST && is_delegation(payload.as_slice()) {
             self.serve_delegation(peer, payload.as_slice())
         } else if ch == transport.CH_DIST {
             dist.serve(&self.pubs, peer, payload.as_slice())

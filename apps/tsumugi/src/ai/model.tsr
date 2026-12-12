@@ -1,7 +1,8 @@
 //! モデル管理（M08、詳細設計書 5.3・5.7、要件 LLM-01〜06・AI-04）。
 //!
 //! モデルは「モデルマニフェスト」と層ごとのチャンクで配布する。マニフェストの署名とライセンス（MIT または Apache-2.0）、
-//! 構造の系統（初期版は qwen-moe のみ）を確かめてから取得し、チャンクごとにハッシュを検証する。
+//! 構造の系統（初期版は qwen3 のみ。Qwen3 と Qwen3-MoE）を確かめてから取得し、チャンクごとにハッシュを検証する。
+//! トークナイザ（tokenizer.tsr の形式）も 1 つのチャンクとして配る。
 //! 利用者が持ち込んだモデル（配布用の署名がない）は「自分のノードでのみ使う」扱いとする。
 
 use p2p_core.crypto
@@ -13,7 +14,7 @@ use tsumugi.ai.engine.{Config, Layer, Ends}
 
 pub const MANIFEST_TAG: &str = "tsumugi/model-manifest/v1"
 pub const LAYER_HOLDER_TAG: &str = "tsumugi/layer-holder/v1"
-pub const FAMILY: &str = "qwen-moe"
+pub const FAMILY: &str = "qwen3"
 pub const MIN_HOLDERS: u64 = 3
 pub const SWITCH_HOLDERS: u64 = 6
 
@@ -31,6 +32,8 @@ pub struct ModelManifest {
     pub ends_chunk: Hash
     /// 層ごとのチャンク
     pub layer_chunks: Vec[Hash]
+    /// トークナイザのチャンク（なければ 0。試験用のモデルはバイト単位）
+    pub tokenizer_chunk: Hash
 }
 
 impl ModelManifest {
@@ -43,6 +46,7 @@ impl ModelManifest {
         let mut s = MapB.new()
         s.u(0, c.vocab as u64); s.u(1, c.hidden as u64); s.u(2, c.layers as u64); s.u(3, c.heads as u64); s.u(4, c.kv_heads as u64)
         s.u(5, c.head_dim as u64); s.u(6, c.experts as u64); s.u(7, c.top_k as u64); s.u(8, c.expert_ffn as u64); s.u(9, c.rope_theta_milli)
+        s.u(10, c.ffn as u64); s.u(11, c.rms_eps_nano); s.u(12, if c.qk_norm { 1 } else { 0 }); s.u(13, if c.norm_topk { 1 } else { 0 })
         m.put(3, s.build())
         m.t(4, self.purpose.as_str())
         m.t(5, self.license.as_str())
@@ -51,6 +55,7 @@ impl ModelManifest {
         let mut a = Vec.new()
         for h in self.layer_chunks.iter() { a.push(p2p_core.cbor.bytes(h)) }
         m.put(8, Cbor.Array(a))
+        if self.tokenizer_chunk != [0u8; 32] { m.b(9, &self.tokenizer_chunk) }
         m.build()
     }
 
@@ -58,12 +63,13 @@ impl ModelManifest {
         let s = match c.get(3) { Some(x) => x, None => return Err(ai("manifest-no-structure")) }
         let cfg = Config { vocab: s.uint(0).unwrap_or(0) as usize, hidden: s.uint(1).unwrap_or(0) as usize, layers: s.uint(2).unwrap_or(0) as usize,
             heads: s.uint(3).unwrap_or(0) as usize, kv_heads: s.uint(4).unwrap_or(0) as usize, head_dim: s.uint(5).unwrap_or(0) as usize,
-            experts: s.uint(6).unwrap_or(0) as usize, top_k: s.uint(7).unwrap_or(0) as usize, expert_ffn: s.uint(8).unwrap_or(0) as usize, rope_theta_milli: s.uint(9).unwrap_or(0) }
+            experts: s.uint(6).unwrap_or(0) as usize, top_k: s.uint(7).unwrap_or(0) as usize, expert_ffn: s.uint(8).unwrap_or(0) as usize, rope_theta_milli: s.uint(9).unwrap_or(0),
+            ffn: s.uint(10).unwrap_or(0) as usize, rms_eps_nano: s.uint(11).unwrap_or(1000), qk_norm: s.uint(12).unwrap_or(0) == 1, norm_topk: s.uint(13).unwrap_or(1) == 1 }
         let mut chunks = Vec.new()
         match c.array(8) { Some(a) => { for x in a.iter() { match x.as_bytes() { Some(b) => match crypto.key_from(b.as_slice()) { Some(h) => chunks.push(h), None => return Err(ai("bad-chunk-id")) }, None => return Err(ai("bad-chunk-id")) } } }, None => {} }
         Ok(ModelManifest { name: c.text(0).unwrap_or(String.new()), version: c.text(1).unwrap_or(String.new()), family: c.text(2).unwrap_or(String.new()), cfg: cfg,
             purpose: c.text(4).unwrap_or(String.new()), license: c.text(5).unwrap_or(String.new()), quant: c.text(6).unwrap_or(String.new()),
-            ends_chunk: c.key32(7).unwrap_or([0u8; 32]), layer_chunks: chunks })
+            ends_chunk: c.key32(7).unwrap_or([0u8; 32]), layer_chunks: chunks, tokenizer_chunk: c.key32(9).unwrap_or([0u8; 32]) })
     }
 
     /// ModelId（署名を除いたマニフェストのハッシュ）
@@ -74,7 +80,9 @@ impl ModelManifest {
         if self.family.as_str() != FAMILY { return Err(ai("unsupported-family")) }
         if self.license.as_str() != "MIT" && self.license.as_str() != "Apache-2.0" { return Err(ai("license-not-allowed")) }
         let c = self.cfg
-        if c.layers == 0 || c.layers != self.layer_chunks.len() || c.heads == 0 || c.kv_heads == 0 || c.heads % c.kv_heads != 0 || c.top_k == 0 || c.top_k > c.experts || c.hidden % 32 != 0 {
+        let ffn_ok = if c.experts > 0 { c.top_k > 0 && c.top_k <= c.experts && c.expert_ffn % 32 == 0 } else { c.ffn > 0 && c.ffn % 32 == 0 }
+        let attn_ok = c.heads > 0 && c.kv_heads > 0 && c.heads % c.kv_heads == 0 && c.head_dim > 0 && c.head_dim % 2 == 0 && (c.heads * c.head_dim) % 32 == 0
+        if c.layers == 0 || c.layers != self.layer_chunks.len() || !attn_ok || !ffn_ok || c.hidden == 0 || c.hidden % 32 != 0 || c.vocab == 0 {
             return Err(ai("bad-structure"))
         }
         if self.quant.as_str() != "q4g32" { return Err(ai("unsupported-quant")) }
@@ -128,7 +136,7 @@ pub fn build_test_model(cfg: &Config, seed: &[]u8, name: &str, license: &str, st
         chunks.push(h)
     }
     let m = ModelManifest { name: String.from(name), version: String.from("1.0.0"), family: String.from(FAMILY), cfg: *cfg, purpose: String.from("large"),
-        license: String.from(license), quant: String.from("q4g32"), ends_chunk: eh, layer_chunks: chunks }
+        license: String.from(license), quant: String.from("q4g32"), ends_chunk: eh, layer_chunks: chunks, tokenizer_chunk: [0u8; 32] }
     let r = signer.sign_record(MANIFEST_TAG, m.body())
     Ok((m, r))
 }
