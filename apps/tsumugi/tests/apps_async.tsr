@@ -1,0 +1,113 @@
+//! アプリの呼出しを待たずに進める試験：呼出し中もメインループ（ノードの処理）は回り続け、
+//! 別のアプリの呼出しは同時に動き、同じアプリの呼出しは順に 1 つずつ動く
+
+use p2p_core.crypto
+use tsumugi.shell.apps.{Runtime, Installed}
+use tsumugi.shell.ai.{Shell, Backend, OpLog, Outcome}
+use tsumugi.core.perm.{Manifest, OpDecl, Value}
+
+/// 操作 slow は 1 秒かかって 7 を返し、fast はすぐ 1 を返し、boom は結果を返さずに終わる（シェルスクリプトのアプリ）
+fn fake_app(home: &str, name: &str) -> Installed {
+    let dir = format("{}/{}", home, name)
+    std.fs.create_dir_all(dir.as_str()).unwrap()
+    let exe = format("{}/app.sh", dir)
+    std.fs.write(exe.as_str(), "#!/bin/sh\ncase \"$TSUMUGI_OP\" in\n slow) sleep 1; echo 'TSUMUGI-RESULT 07' ;;\n fast) echo 'TSUMUGI-RESULT 01' ;;\n boom) exit 3 ;;\nesac\n").unwrap()
+    assert(std.process.Command.new("chmod").args(&["+x", exe.as_str()]).output().unwrap().success())
+    let op = |n: &str| OpDecl { name: String.from(n), desc: String.new(), risk: String.from("normal"), undo: None, params: Vec.new(), returns: String.from("u64") }
+    let m = Manifest { name: String.from(name), version: String.from("1.0.0"), license: String.from("MIT"), description: String.new(), package: String.from(name),
+        permissions: Vec.new(), operations: Vec.from_slice(&[op("slow"), op("fast"), op("boom")]), uses: Vec.new(), unsafe_blocks: 0 }
+    Installed { name: String.from(name), repo_dir: dir.clone(), exe: exe, manifest: m, data_dir: format("{}/data", dir), granted: Vec.new(), user_dir: String.new(), updated_ms: 0, stopped: false }
+}
+
+fn shown(r: &Result[Value, String]) -> String { match r { Ok(v) => v.show(), Err(e) => e.clone() } }
+
+fn setup() -> (String, Runtime) {
+    assert(crypto.init())
+    let home = format("/tmp/tsumugi-async-{}", crypto.random_u64())
+    let mut rt = Runtime.new()
+    rt.install(fake_app(home.as_str(), "a"))
+    rt.install(fake_app(home.as_str(), "b"))
+    (home, rt)
+}
+
+@test
+fn calls_to_different_apps_run_concurrently_while_the_loop_keeps_going() {
+    let (home, mut rt) = setup()
+    let t0 = std.time.unix_ms()
+    let x = rt.start("a", "slow", &Vec.new()).unwrap()
+    let y = rt.start("b", "slow", &Vec.new()).unwrap()
+    // start は待たない
+    assert(std.time.unix_ms() - t0 < 500)
+    assert(rt.running_count() == 2 && rt.busy())
+    let mut ticks = 0u64
+    let mut rx: Option[Result[Value, tsumugi.common.err.Error]] = None
+    let mut ry: Option[Result[Value, tsumugi.common.err.Error]] = None
+    while rx.is_none() || ry.is_none() {
+        let _ = rt.poll(10)
+        // ノードの処理の代わり：呼出し中もループは回る
+        ticks += 1
+        if rx.is_none() { rx = rt.take(x) }
+        if ry.is_none() { ry = rt.take(y) }
+    }
+    let took = std.time.unix_ms() - t0
+    assert(rx.unwrap().unwrap().show().as_str() == "7" && ry.unwrap().unwrap().show().as_str() == "7")
+    // 2 つ同時に動いたので 2 秒かからない。その間ループは何度も回った
+    assert(took < 1800)
+    assert(ticks > 20)
+    assert(!rt.busy())
+    let _ = std.fs.remove_dir_all(home.as_str())
+}
+
+@test
+fn calls_to_the_same_app_run_one_at_a_time_in_order() {
+    let (home, mut rt) = setup()
+    let x = rt.start("a", "slow", &Vec.new()).unwrap()
+    let y = rt.start("a", "fast", &Vec.new()).unwrap()
+    // 同じアプリの 2 つ目は順番待ち
+    assert(rt.running_count() == 1)
+    let mut order = Vec[u64].new()
+    while order.len() < 2 {
+        let _ = rt.poll(10)
+        match rt.take(x) { Some(r) => { assert(r.unwrap().show().as_str() == "7"); order.push(x) }, None => {} }
+        match rt.take(y) { Some(r) => { assert(r.unwrap().show().as_str() == "1"); order.push(y) }, None => {} }
+    }
+    assert(order[0] == x && order[1] == y)
+    // 異常終了は呼出しの失敗になり、記録される
+    match rt.call("b", "boom", &Vec.new()) { Err(e) => assert(format("{}", e).contains("app-crashed")), Ok(_) => assert(false) }
+    assert(rt.recent_crashes("b", std.time.unix_ms()) == 1)
+    // 権限の検査は起動の前に行う
+    assert(rt.start("a", "nope", &Vec.new()).is_err())
+    let _ = std.fs.remove_dir_all(home.as_str())
+}
+
+@test
+fn shell_plan_advances_step_by_step_without_blocking() {
+    let (home, mut rt) = setup()
+    let mut be = Backend.Scripted(Vec.from_slice(&[
+        (String.from("遅い"), String.from("CALL a.slow()")),
+        (String.from("二つ"), String.from("CALL b.fast()\nCALL a.slow()")),
+    ]))
+    let mut sh = Shell.new(OpLog.open(format("{}/oplog.sealed", home).as_str(), crypto.random_key()))
+    let t0 = std.time.unix_ms()
+    match sh.instruct("遅いのをやって", &mut rt, &mut be) { Outcome.Started(_) => {}, _ => assert(false) }
+    assert(std.time.unix_ms() - t0 < 500 && sh.running())
+    // 実行中は次の指示を受け付けない
+    match sh.instruct("遅いのをもう一回", &mut rt, &mut be) { Outcome.Rejected(_) => {}, _ => assert(false) }
+    let mut ticks = 0u64
+    let res = loop {
+        let _ = rt.poll(10)
+        ticks += 1
+        match sh.advance(&mut rt) { Some(o) => break o, None => {} }
+    }
+    match res { Outcome.Executed(r) => assert(r.len() == 1 && shown(&r[0].1).as_str() == "7"), _ => assert(false) }
+    assert(ticks > 20 && !sh.running())
+    // 2 手順の計画はカードを出し、承認後に手順を順に進める
+    match sh.instruct("二つやって", &mut rt, &mut be) { Outcome.Card { .. } => {}, _ => assert(false) }
+    let o = sh.approve(&mut rt)
+    match sh.wait(o, &mut rt) {
+        Outcome.Executed(r) => assert(r.len() == 2 && shown(&r[0].1).as_str() == "1" && shown(&r[1].1).as_str() == "7"),
+        _ => assert(false),
+    }
+    assert(sh.oplog.entries.len() == 3)
+    let _ = std.fs.remove_dir_all(home.as_str())
+}

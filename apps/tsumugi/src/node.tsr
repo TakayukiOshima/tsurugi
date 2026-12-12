@@ -85,6 +85,8 @@ pub struct Node {
     pub spawn_ok: bool
     /// 委譲を受けて作った作業用リポジトリ（貸出 ID, 場所, 作った時刻）。頼んだノードが結果を取り寄せ終わるまで残す
     delegated: Vec[(Hash, String, u64)]
+    /// 手動の呼出し（/call）で動いているもの（呼出し番号, 表示）。結果はメインループが受け取って表示する
+    pub calls: Vec[(u64, String)]
 }
 
 fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
@@ -116,7 +118,7 @@ impl Node {
         let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
-        let mut n = Node { home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
+        let mut n = Node { calls: Vec.new(), home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), consent: consent, dev_mode: false, local_only: false, card: None, install: None,
             stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)

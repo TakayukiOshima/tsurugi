@@ -12,6 +12,8 @@ use tsumugi.core.perm.{Manifest, Value}
 use tsumugi.core.perm
 
 pub const OP_TIMEOUT_MS: u64 = 10000
+/// 同時に動かすアプリの呼出しの数の上限
+pub const MAX_RUNNING: usize = 8
 pub const CRASH_WINDOW_MS: u64 = 600000
 pub const CRASH_LIMIT: usize = 3
 pub const RECENT_UPDATE_MS: u64 = 86400000
@@ -62,6 +64,24 @@ pub struct Runtime {
     /// アプリからの通知（UI シェルが表示する）
     pub notices: Vec[(String, String)]
     pub use_netns: bool
+    next_id: u64
+    queue: Vec[Job]
+    running: Vec[Running]
+    finished: Vec[(u64, Result[Value, Error])]
+}
+
+/// 起動を待っている呼出し
+struct Job {
+    id: u64
+    app: String
+    cmd: std.process.Command
+    notify: bool
+}
+
+/// 動いている呼出し
+struct Running {
+    job: Job
+    proc: std.process.Process
 }
 
 /// アプリに渡す CA の束：環境変数 TSUMUGI_TLS_CA、なければ OS の束
@@ -83,7 +103,7 @@ impl Runtime {
         // ネットワーク名前空間が使えるか（使えない環境では時間と環境の制限だけになる）
         let c = std.process.Command.new("unshare").args(&["-rn", "true"]).timeout_ms(2000)
         let ok = match c.output() { Ok(o) => o.success(), Err(_) => false }
-        Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok }
+        Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok, next_id: 0, queue: Vec.new(), running: Vec.new(), finished: Vec.new() }
     }
 
     pub fn get(&self, name: &str) -> Option[&Installed] {
@@ -105,9 +125,29 @@ impl Runtime {
         r
     }
 
-    /// 操作を呼ぶ。呼出しごとに権限を再確認する（基本設計書 5.4 の 6）
+    /// 操作を呼んで終わるまで待つ（試験や、待ってよい場面のため）。通常の利用者操作は start と poll で待たずに進める
     pub fn call(&mut self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[Value, Error] {
-        let a = match self.get(app) { Some(a) => a.clone(), None => return Err(deny("no-such-app")) }
+        let id = self.start(app, op, args)?
+        loop {
+            self.poll(50)
+            match self.take(id) { Some(r) => return r, None => {} }
+        }
+    }
+
+    /// 操作の呼出しを始めて呼出し番号を返す（待たない）。呼出しごとに権限を再確認する（基本設計書 5.4 の 6）。
+    /// 同じアプリの呼出しは順に 1 つずつ（データ領域を共有するため）、同時に動かすのは MAX_RUNNING まで。
+    /// それを超える分や、OS が今は起動できない場合（Kura は子プロセスを 1 つずつ動かす）は順番待ちにする
+    pub fn start(&mut self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[u64, Error] {
+        let c = self.prepare(app, op, args)?
+        self.next_id += 1
+        let id = self.next_id
+        self.queue.push(Job { id, app: String.from(app), cmd: c, notify: self.get(app).map(|a| a.manifest.has_perm("notify")).unwrap_or(false) })
+        self.pump()
+        Ok(id)
+    }
+
+    fn prepare(&self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[std.process.Command, Error] {
+        let a = match self.get(app) { Some(a) => a, None => return Err(deny("no-such-app")) }
         if a.stopped { return Err(deny("app-stopped")) }
         if a.manifest.op(op).is_none() { return Err(deny("no-such-operation")) }
         perm.verify_build(&a.manifest)?
@@ -129,7 +169,58 @@ impl Runtime {
             // TLS の信頼する CA（Kura では、このファイルだけが読める形でアプリに渡る）
             match tls_ca() { Some(p) => c = c.env("TSUMUGI_TLS_CA", p.as_str()), None => {} }
         }
-        let out = match c.output() { Ok(o) => o, Err(_) => return Err(io("cannot-start-app")) }
+        Ok(c)
+    }
+
+    /// 順番待ちの呼出しを、動かせるだけ起動する
+    fn pump(&mut self) {
+        let mut i = 0usize
+        while i < self.queue.len() && self.running.len() < MAX_RUNNING {
+            let mut same = false
+            for r in self.running.iter() { if r.job.app == self.queue[i].app { same = true } }
+            if same { i += 1; continue }
+            match self.queue[i].cmd.start() {
+                Ok(p) => { let job = self.queue.remove(i); self.running.push(Running { job, proc: p }) }
+                // OS が今は起動できない：今動いているものが終わってから
+                Err(std.process.StartError.Busy) => return,
+                Err(_) => { let job = self.queue.remove(i); self.finished.push((job.id, Err(io("cannot-start-app")))) }
+            }
+        }
+    }
+
+    /// 動いている呼出しの様子を見る（最大 wait_ms 待つ）。終わった呼出しの結果は take で受け取る。
+    /// 何か終わったら true
+    pub fn poll(&mut self, wait_ms: i32) -> bool {
+        self.pump()
+        let mut any = false
+        let mut i = 0usize
+        // 待つのは先頭だけ（ほかは様子を見るだけ）
+        let mut wait = wait_ms
+        while i < self.running.len() {
+            match self.running[i].proc.poll(wait) {
+                Some(out) => { let r = self.running.remove(i); let res = self.finish(&r.job, &out); self.finished.push((r.job.id, res)); any = true }
+                None => i += 1,
+            }
+            wait = 0
+        }
+        if any || !self.queue.is_empty() { self.pump() }
+        // 起動を待つものしかない（OS が今は起動できない）なら、空回りしないよう少し待つ
+        if self.running.is_empty() && !self.queue.is_empty() && wait_ms > 0 { std.thread.sleep_ms(wait_ms as u64) }
+        any
+    }
+
+    /// 終わった呼出しの結果（まだなら None）
+    pub fn take(&mut self, id: u64) -> Option[Result[Value, Error]] {
+        let mut i = 0usize
+        while i < self.finished.len() { if self.finished[i].0 == id { return Some(self.finished.remove(i).1) }; i += 1 }
+        None
+    }
+
+    /// 動いている、または順番待ちの呼出しがあるか
+    pub fn busy(&self) -> bool { !self.running.is_empty() || !self.queue.is_empty() }
+    pub fn running_count(&self) -> usize { self.running.len() }
+
+    fn finish(&mut self, job: &Job, out: &std.process.Output) -> Result[Value, Error] {
         let text = String.from_utf8_lossy(out.stdout.as_slice())
         let mut result: Option[Result[Value, Error]] = None
         for line in text.lines() {
@@ -138,15 +229,15 @@ impl Runtime {
                 result = Some(Ok(v))
             } else if line.starts_with("TSUMUGI-ERROR ") {
                 result = Some(Err(Error.new(tsumugi.common.err.Class.Perm, line.slice(14, line.len()))))
-            } else if line.starts_with("TSUMUGI-NOTIFY ") && a.manifest.has_perm("notify") {
-                self.notices.push((String.from(app), String.from(line.slice(15, line.len()))))
+            } else if line.starts_with("TSUMUGI-NOTIFY ") && job.notify {
+                self.notices.push((job.app.clone(), String.from(line.slice(15, line.len()))))
             }
         }
         match result {
             Some(r) => r,
             None => {
                 // 異常終了：記録して再起動の判断に使う
-                self.crashes.push((String.from(app), std.time.unix_ms()))
+                self.crashes.push((job.app.clone(), std.time.unix_ms()))
                 Err(io(if out.timed_out { "app-timeout" } else { "app-crashed" }))
             }
         }

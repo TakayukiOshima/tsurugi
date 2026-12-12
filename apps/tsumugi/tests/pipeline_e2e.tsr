@@ -43,13 +43,15 @@ fn template_app_builds_runs_and_undoes() {
         (String.from("一覧"), String.from("CALL memo.list_notes()")),
     ]))
     let mut sh = Shell.new(OpLog.open(format("{}/oplog.sealed", home).as_str(), crypto.random_key()))
-    match sh.instruct("卵もメモして", &mut rt, &mut be) { Outcome.Executed(res) => assert(res.len() == 1), _ => assert(false) }
+    let o = sh.instruct("卵もメモして", &mut rt, &mut be)
+    match sh.wait(o, &mut rt) { Outcome.Executed(res) => assert(res.len() == 1), _ => assert(false) }
     // 要承認の操作はカードを出して止まる（R4）
     match sh.instruct("全部消して", &mut rt, &mut be) { Outcome.Card { reasons, .. } => assert(reasons[0].starts_with("R4")), _ => assert(false) }
     sh.cancel()
     // 元に戻す（add_note の取り消し操作 remove_note に番号を渡す）
     assert(sh.undo_last(&mut rt).is_ok())
-    match sh.instruct("一覧を見せて", &mut rt, &mut be) {
+    let o = sh.instruct("一覧を見せて", &mut rt, &mut be)
+    match sh.wait(o, &mut rt) {
         Outcome.Executed(res) => match &res[0].1 { Ok(Value.Text(t)) => assert(t.contains("牛乳") && !t.contains("卵")), _ => assert(false) },
         _ => assert(false),
     }

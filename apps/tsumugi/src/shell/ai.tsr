@@ -366,6 +366,10 @@ pub enum Outcome {
     Executed(Vec[(String, Result[Value, String])])
     Rejected(String)
     Failed { done: Vec[String], error: String, undo_offer: bool }
+    /// 計画の実行を始めた（番号）。結果は Shell.advance が返す
+    Started(u64)
+    /// 取り消しの結果
+    Undone(Result[String, String])
 }
 
 pub struct Shell {
@@ -374,13 +378,15 @@ pub struct Shell {
     pub oplog: OpLog
     pending: Option[Plan]
     next_plan: u64
+    task: Option[Task]
 }
 
 impl Shell {
-    pub fn new(oplog: OpLog) -> Shell { Shell { state: ShellState.Idle, history: Vec.new(), oplog: oplog, pending: None, next_plan: 1 } }
+    pub fn new(oplog: OpLog) -> Shell { Shell { state: ShellState.Idle, history: Vec.new(), oplog: oplog, pending: None, next_plan: 1, task: None } }
 
     /// 指示を受け付けて計画を作り、規則で検査する（最大 2 回まで作り直し）
     pub fn instruct(&mut self, text: &str, rt: &mut Runtime, backend: &mut Backend) -> Outcome {
+        if self.task.is_some() { return Outcome.Rejected(String.from("実行中の操作が終わるまでお待ちください")) }
         self.history.push((String.from("利用者"), String.from(text)))
         self.state = ShellState.Planning
         let reg = rt.registry()
@@ -420,44 +426,97 @@ impl Shell {
 
     /// 承認された計画を実行する
     pub fn approve(&mut self, rt: &mut Runtime) -> Outcome {
+        if self.task.is_some() { return Outcome.Rejected(String.from("実行中の操作が終わるまでお待ちください")) }
         match self.pending.take() { Some(p) => self.execute(p, rt), None => Outcome.Rejected(String.from("承認待ちの計画はありません")) }
     }
 
+    /// 計画の実行を始める。アプリの呼出しは待たずに進め、結果は advance で受け取る（実行中はノードが止まらない）
     fn execute(&mut self, plan: Plan, rt: &mut Runtime) -> Outcome {
         self.state = ShellState.Running
         let pid = self.next_plan
         self.next_plan += 1
-        let mut results = Vec.new()
-        let mut done = Vec.new()
-        let mut i = 0usize
-        while i < plan.steps.len() {
-            let s = &plan.steps[i]
-            let undo = match rt.get(s.app.as_str()) { Some(a) => match a.manifest.op(s.op.as_str()) { Some(d) => d.undo.clone(), None => None }, None => None }
-            match rt.call(s.app.as_str(), s.op.as_str(), &s.args) {
-                Ok(v) => {
-                    self.oplog.entries.push(LogEntry { time: std.time.unix_ms(), plan_id: pid, step: i as u64, app: s.app.clone(), op: s.op.clone(), args: s.show(),
-                        result: v.show(), undo: undo.clone(), undo_arg: if undo.is_some() { Some(v.clone()) } else { None }, undone: false })
-                    done.push(s.show())
-                    results.push((s.show(), Ok(v)))
-                }
-                Err(e) => {
-                    self.oplog.save()
-                    self.state = ShellState.Done
-                    // 失敗したらそこで止め、完了済みの手順の取り消しを提案する
-                    let can_undo = !done.is_empty()
-                    return Outcome.Failed { done: done, error: format("{}: {}", s.show(), e), undo_offer: can_undo }
-                }
-            }
-            i += 1
-        }
-        self.oplog.save()
-        self.state = ShellState.Done
-        self.history.push((String.from("AI"), format("{} 件の操作を実行しました", results.len())))
-        Outcome.Executed(results)
+        self.task = Some(Task.Plan(PlanRun { pid, plan, i: 0, call: 0, results: Vec.new(), done: Vec.new() }))
+        match self.start_step(rt) { Some(o) => o, None => Outcome.Started(pid) }
     }
 
-    /// 直前の取り消せる操作を元に戻す（CHAT-06）
-    pub fn undo_last(&mut self, rt: &mut Runtime) -> Result[String, Error] {
+    /// 実行中の計画や取り消しがあるか
+    pub fn running(&self) -> bool { self.task.is_some() }
+
+    /// 今の手順を起動する。起動できなければ計画を終えて結果を返す
+    fn start_step(&mut self, rt: &mut Runtime) -> Option[Outcome] {
+        let started = match &self.task {
+            Some(Task.Plan(r)) => { let s = &r.plan.steps[r.i]; rt.start(s.app.as_str(), s.op.as_str(), &s.args) }
+            _ => return None,
+        }
+        match started {
+            Ok(id) => { match &mut self.task { Some(Task.Plan(r)) => r.call = id, _ => {} }; None }
+            Err(e) => Some(self.step_failed(e)),
+        }
+    }
+
+    fn step_failed(&mut self, e: Error) -> Outcome {
+        let r = match self.task.take() { Some(Task.Plan(r)) => r, _ => return Outcome.Rejected(String.from("実行中の計画はありません")) }
+        self.oplog.save()
+        self.state = ShellState.Done
+        // 失敗したらそこで止め、完了済みの手順の取り消しを提案する
+        let can_undo = !r.done.is_empty()
+        Outcome.Failed { done: r.done, error: format("{}: {}", r.plan.steps[r.i].show(), e), undo_offer: can_undo }
+    }
+
+    /// 実行中のアプリの呼出しが終わっていれば先へ進める。計画（または取り消し）が終わったらその結果を返す。
+    /// メインループから繰り返し呼ぶ（rt.poll の後）
+    pub fn advance(&mut self, rt: &mut Runtime) -> Option[Outcome] {
+        let call = match &self.task { Some(Task.Plan(r)) => r.call, Some(Task.Undo { call, .. }) => *call, None => return None }
+        let res = match rt.take(call) { Some(x) => x, None => return None }
+        let undo_entry = match &self.task { Some(Task.Undo { entry, .. }) => Some(*entry), _ => None }
+        match undo_entry {
+            Some(i) => {
+                self.task = None
+                self.state = ShellState.Done
+                return Some(match res {
+                    Ok(_) => { self.oplog.entries[i].undone = true; self.oplog.save(); Outcome.Undone(Ok(format("{} を元に戻しました", self.oplog.entries[i].args))) }
+                    Err(e) => Outcome.Undone(Err(format("{}", e))),
+                })
+            }
+            None => {}
+        }
+        let v = match res { Ok(v) => v, Err(e) => return Some(self.step_failed(e)) }
+        let finished = match &mut self.task {
+            Some(Task.Plan(r)) => {
+                let s = &r.plan.steps[r.i]
+                let undo = match rt.get(s.app.as_str()) { Some(a) => match a.manifest.op(s.op.as_str()) { Some(d) => d.undo.clone(), None => None }, None => None }
+                self.oplog.entries.push(LogEntry { time: std.time.unix_ms(), plan_id: r.pid, step: r.i as u64, app: s.app.clone(), op: s.op.clone(), args: s.show(),
+                    result: v.show(), undo: undo.clone(), undo_arg: if undo.is_some() { Some(v.clone()) } else { None }, undone: false })
+                r.done.push(s.show())
+                r.results.push((s.show(), Ok(v)))
+                r.i += 1
+                r.i >= r.plan.steps.len()
+            }
+            _ => return None,
+        }
+        if !finished { return self.start_step(rt) }
+        let r = match self.task.take() { Some(Task.Plan(r)) => r, _ => return None }
+        self.oplog.save()
+        self.state = ShellState.Done
+        self.history.push((String.from("AI"), format("{} 件の操作を実行しました", r.results.len())))
+        Some(Outcome.Executed(r.results))
+    }
+
+    /// 結果が出るまで待つ（試験や、待ってよい場面のため）。Started なら計画が終わるまで進める
+    pub fn wait(&mut self, o: Outcome, rt: &mut Runtime) -> Outcome {
+        match o {
+            Outcome.Started(_) => {}
+            other => return other,
+        }
+        loop {
+            rt.poll(50)
+            match self.advance(rt) { Some(o) => return o, None => {} }
+        }
+    }
+
+    /// 直前の取り消せる操作を元に戻し始める（CHAT-06）。結果は advance が Outcome.Undone で返す
+    pub fn start_undo(&mut self, rt: &mut Runtime) -> Result[(), Error] {
+        if self.task.is_some() { return Err(ai("busy")) }
         let mut i = self.oplog.entries.len()
         while i > 0 {
             i -= 1
@@ -469,16 +528,43 @@ impl Shell {
                     let d = match m.op(u.as_str()) { Some(d) => d.clone(), None => return Err(ai("undo-op-missing")) }
                     let mut args = Vec.new()
                     if d.params.len() == 1 { args.push((d.params[0].0.clone(), e.undo_arg.clone().unwrap_or(Value.Null))) }
-                    let _ = rt.call(e.app.as_str(), u.as_str(), &args)?
-                    self.oplog.entries[i].undone = true
-                    self.oplog.save()
-                    return Ok(format("{} を元に戻しました", e.args))
+                    let call = rt.start(e.app.as_str(), u.as_str(), &args)?
+                    self.state = ShellState.Running
+                    self.task = Some(Task.Undo { entry: i, call })
+                    return Ok(())
                 }
                 None => {}
             }
         }
         Err(ai("nothing-to-undo"))
     }
+
+    /// 直前の取り消せる操作を元に戻し、終わるまで待つ
+    pub fn undo_last(&mut self, rt: &mut Runtime) -> Result[String, String] {
+        match self.start_undo(rt) { Ok(()) => {}, Err(e) => return Err(format("{}", e)) }
+        loop {
+            rt.poll(50)
+            match self.advance(rt) { Some(Outcome.Undone(r)) => return r, Some(_) => return Err(String.from("unexpected")), None => {} }
+        }
+    }
+}
+
+/// 実行中の計画
+struct PlanRun {
+    pid: u64
+    plan: Plan
+    /// 実行中の手順
+    i: usize
+    /// その手順の呼出し番号（Runtime.start）
+    call: u64
+    results: Vec[(String, Result[Value, String])]
+    done: Vec[String]
+}
+
+/// シェルが進めている仕事（1 つずつ）
+enum Task {
+    Plan(PlanRun)
+    Undo { entry: usize, call: u64 }
 }
 
 @test

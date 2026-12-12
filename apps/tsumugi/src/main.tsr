@@ -233,25 +233,72 @@ fn run(args: &Vec[String], home: &str) {
     platform.stdin_nonblocking()
     let mut pending_lines = Vec[String].new()
     let mut partial = Vec[u8].new()
+    let mut eof = false
     loop {
-        let _ = platform.wait_any(&[n.ep.socket_fd(), 0], 50)
-        match platform.read_stdin() {
-            Some(b) => take_lines(&mut partial, b.as_slice(), &mut pending_lines),
-            None => { if pending_lines.is_empty() { break } }
+        let _ = platform.wait_any(&[n.ep.socket_fd(), 0], if n.rt.busy() { 10 } else { 50 })
+        if !eof {
+            match platform.read_stdin() {
+                Some(b) => take_lines(&mut partial, b.as_slice(), &mut pending_lines),
+                None => eof = true,
+            }
         }
         if n.consent { n.tick(0) }
+        // アプリの呼出しは待たずに進める：終わったものの結果をここで受け取る（その間も通信は止まらない）
+        collect(&mut n)
         flush(&mut n)
+        // 入力は順に処理する。アプリの状態に関わる命令は、実行中の操作が終わるまで待たせる（順序を保つ）
         while !pending_lines.is_empty() {
+            if pending_lines[0].is_empty() { let _ = pending_lines.remove(0); continue }
+            if !may_run_now(&n, pending_lines[0].as_str()) { break }
             let line = pending_lines.remove(0)
-            if line.is_empty() { continue }
             if line.as_str() == "/quit" { flush(&mut n); return }
             command(&mut n, line.as_str(), &mut pending_lines)
             flush(&mut n)
         }
+        if eof && pending_lines.is_empty() && !n.rt.busy() && !n.shell.running() { break }
     }
     // 標準入力が閉じたあとも、少しのあいだ他ノードの要求に答える
     let until = std.time.unix_ms() + match std.env.var("TSUMUGI_LINGER_MS") { Some(v) => v.parse[u64]().unwrap_or(0), None => 0 }
     while std.time.unix_ms() < until { n.tick(50); flush(&mut n) }
+}
+
+/// 実行中のアプリの呼出しがあっても今すぐ処理してよい命令か。
+/// 状態を見るだけの命令と手動の呼出しはすぐ処理し、AI シェルへの指示・アプリの入れ替えなどは終わるまで待たせる
+fn may_run_now(n: &Node, line: &str) -> bool {
+    let c = match line.split(" ").next() { Some(c) => c, None => return true }
+    if c == "/help" || c == "/status" || c == "/peers" || c == "/invite" || c == "/connect" || c == "/apps" || c == "/history" || c == "/peerinfo" { return true }
+    if c == "/call" || c == "/call!" { return !n.shell.running() }
+    !n.shell.running() && !n.rt.busy()
+}
+
+/// 終わったアプリの呼出しの結果を受け取って表示する
+fn collect(n: &mut Node) {
+    if !n.rt.busy() && !n.shell.running() && n.calls.is_empty() { return }
+    let _ = n.rt.poll(0)
+    let mut i = 0usize
+    while i < n.calls.len() {
+        match n.rt.take(n.calls[i].0) {
+            Some(r) => {
+                let (_, show) = n.calls.remove(i)
+                match r { Ok(v) => println("[ok] {} => {}", show, v.show()), Err(e) => println("[err] {}", e) }
+                check_crashes(n)
+            }
+            None => i += 1,
+        }
+    }
+    match n.shell.advance(&mut n.rt) {
+        Some(o) => { show_outcome(o); check_crashes(n) }
+        None => {}
+    }
+}
+
+fn check_crashes(n: &mut Node) {
+    for app in n.rt.apps.clone().iter() { match n.rt.crash_policy(app.name.as_str(), std.time.unix_ms()) { Some(m) => println("[warn] {}", m), None => {} } }
+}
+
+/// 手動の呼出しを始める（結果は collect が表示する）
+fn start_call(n: &mut Node, s: &tsumugi.core.perm.Step) {
+    match n.rt.start(s.app.as_str(), s.op.as_str(), &s.args) { Ok(id) => n.calls.push((id, s.show())), Err(e) => println("[err] {}", e) }
 }
 
 fn flush(n: &mut Node) {
@@ -271,6 +318,9 @@ fn show_outcome(o: Outcome) {
         }
         Outcome.Executed(res) => { for r in res.iter() { match &r.1 { Ok(v) => println("[ok] {} => {}", r.0, v.show()), Err(e) => println("[err] {} => {}", r.0, e) } } }
         Outcome.Rejected(w) => println("[err] {}", w),
+        // 結果は終わったときに表示する
+        Outcome.Started(_) => {}
+        Outcome.Undone(r) => match r { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) },
         Outcome.Failed { done, error, undo_offer } => {
             println("[err] 失敗: {}", error)
             for d in done.iter() { println("[err] 完了済み: {}", d) }
@@ -283,7 +333,7 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     if !line.starts_with("/") {
         let r = n.shell.instruct(line, &mut n.rt, &mut n.backend)
         show_outcome(r)
-        for app in n.rt.apps.clone().iter() { match n.rt.crash_policy(app.name.as_str(), std.time.unix_ms()) { Some(m) => println("[warn] {}", m), None => {} } }
+        check_crashes(n)
         return
     }
     let parts: Vec[&str] = line.split(" ").to_vec()
@@ -316,7 +366,7 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
                 match perm.check(&plan, &reg, None, false) {
                     perm.Verdict.Reject(w) => println("[err] {}", w),
                     perm.Verdict.NeedsApproval(w) => { for x in w.iter() { println("[card] 要承認: {}", x) }; println("[card] 内容を確かめて、実行するには /call! で同じ操作を入力してください") }
-                    _ => { let s = &plan.steps[0]; match n.rt.call(s.app.as_str(), s.op.as_str(), &s.args) { Ok(v) => println("[ok] {} => {}", s.show(), v.show()), Err(e) => println("[err] {}", e) } }
+                    _ => start_call(n, &plan.steps[0]),
                 }
             }
             _ => println("[err] 書式: /call アプリ.操作(引数=値, …)"),
@@ -324,13 +374,13 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     }
     else if c == "/call!" && parts.len() >= 2 {
         match shell_ai.parse_reply(format("CALL {}", tail(&parts, 1)).as_str()) {
-            Ok(Reply.Calls(plan)) => { let s = &plan.steps[0]; match n.rt.call(s.app.as_str(), s.op.as_str(), &s.args) { Ok(v) => println("[ok] {} => {}", s.show(), v.show()), Err(e) => println("[err] {}", e) } }
+            Ok(Reply.Calls(plan)) => start_call(n, &plan.steps[0]),
             _ => println("[err] 書式: /call! アプリ.操作(引数=値, …)"),
         }
     }
     else if c == "/approve" { let o = n.shell.approve(&mut n.rt); show_outcome(o) }
     else if c == "/cancel" { n.shell.cancel(); n.install = None; println("[ok] 中止しました") }
-    else if c == "/undo" { match n.shell.undo_last(&mut n.rt) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
+    else if c == "/undo" { match n.shell.start_undo(&mut n.rt) { Ok(()) => {}, Err(e) => println("[err] {}", e) } }
     else if c == "/edit" && parts.len() >= 3 {
         match n.edit_app(parts[1], tail(&parts, 2).as_str()) { Ok(card) => { for l in card.lines() { println("[card] {}", l) } }, Err(e) => println("[err] {}", e) }
     }

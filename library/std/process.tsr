@@ -73,7 +73,8 @@ impl Output {
 }
 
 /// 起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。
-/// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output だけが使う）
+/// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output と start だけが使う）。
+/// start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）
 pub struct Command {
     args: Vec[String]
     cwd: String
