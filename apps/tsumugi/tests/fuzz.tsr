@@ -1,0 +1,307 @@
+//! 変異による試験：他ノード・ファイル・モデルの出力から来るデータを読む関数に、壊したデータを与えても
+//! 異常終了（範囲外の添字・溢れ・無限の確保）しないことを確かめる。
+//! 反復回数は P2P_FUZZ_ITERS（既定 2000）、乱数の種は P2P_FUZZ_SEED で変えられる。
+
+use p2p_core.crypto
+use p2p_core.fuzz
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, SignedRecord}
+use tsumugi.common.json
+use tsumugi.ai.engine
+use tsumugi.ai.engine.{Config, Layer, Ends, Stage, QMatrix}
+use tsumugi.ai.router
+use tsumugi.ai.router.StageServer
+use tsumugi.ai.model.{ModelManifest, MANIFEST_TAG}
+use tsumugi.ai.tokenizer.Tokenizer
+use tsumugi.ai.share
+use tsumugi.vcs.zlib
+use tsumugi.vcs.object
+use tsumugi.vcs.object.{TreeEntry, Commit, AuthorKind}
+use tsumugi.core.perm.Manifest
+use tsumugi.core.consensus.{Aggregate, ScoreRecord}
+use tsumugi.dist.dist
+use tsumugi.shell.apps
+use tsumugi.shell.ai
+use tsumugi.dev.pipeline
+
+fn text_seeds(xs: &[]&str) -> Vec[Vec[u8]] { let mut v = Vec.new(); for x in xs.iter() { v.push(Vec.from_slice(x.as_bytes())) }; v }
+fn as_text(b: &[]u8) -> String { String.from_utf8_lossy(b) }
+
+@test
+fn fuzz_json() {
+    let seeds = text_seeds(&["{\"a\": [1, 2.5e3, -0.1, true, false, null], \"b\": {\"c\": \"x\\u00e9\\ud83d\\ude00\\n\"}}", "[[[[[]]]]]", "\"\\\\\"", "1e999", "{\"model\": {\"vocab\": {\"a\": 0}}}"])
+    fuzz.run("json", &seeds, 512, |b: &[]u8| { let _ = json.parse_bytes(b) })
+}
+
+@test
+fn fuzz_json_depth() {
+    // 深い入れ子でスタックを使い切らない
+    let mut s = String.new()
+    let mut i = 0
+    while i < 100000 { s.push('['); i += 1 }
+    assert(json.parse(s.as_str()).is_err())
+    let mut o = String.new()
+    i = 0
+    while i < 100000 { o.push_str("{\"a\":"); i += 1 }
+    assert(json.parse(o.as_str()).is_err())
+}
+
+@test
+fn fuzz_tokenizer_chunk() {
+    let t = Tokenizer.from_hf_json(tsumugi.ai.tokenizer.test_json().as_str()).unwrap()
+    let seeds = fuzz.seeds(&[t.encode_chunk()])
+    fuzz.run("tokenizer-chunk", &seeds, 1024, |b: &[]u8| {
+        match Tokenizer.decode_chunk(b) {
+            Ok(mut t) => {
+                let ids = t.encode("abc ab <|im_start|>x\né", true)
+                let _ = t.decode(ids.as_slice())
+                let _ = t.decode(&[0u32, 3u32, 9u32, 4000000000u32])
+            },
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn fuzz_tokenizer_json() {
+    let seeds = fuzz.seeds(&[Vec.from_slice(tsumugi.ai.tokenizer.test_json().as_bytes())])
+    fuzz.run("tokenizer-json", &seeds, 1024, |b: &[]u8| {
+        match Tokenizer.from_hf_json(as_text(b).as_str()) {
+            Ok(mut t) => { let ids = t.encode("abc ab x", true); let _ = t.decode(ids.as_slice()) },
+            Err(_) => {}
+        }
+    })
+}
+
+fn small_cfg() -> Config {
+    Config { vocab: 40, hidden: 32, layers: 2, heads: 2, kv_heads: 1, head_dim: 16, experts: 2, top_k: 1, expert_ffn: 32, rope_theta_milli: 10000000,
+        ffn: 0, rms_eps_nano: 1000, qk_norm: true, norm_topk: true }
+}
+
+@test
+fn fuzz_weight_chunks() {
+    let cfg = small_cfg()
+    let (ends, layers) = engine.random_model(&cfg, b"fuzz")
+    assert(layers[0].fits(&cfg) && ends.fits(&cfg))
+    let seeds = fuzz.seeds(&[layers[0].encode(), ends.encode()])
+    fuzz.run("weight-chunks", &seeds, 16384, |b: &[]u8| {
+        match Layer.decode(b) {
+            Ok(l) => if l.fits(&cfg) {
+                // 形が合うものだけを計算に使う（読み込みの経路と同じ）
+                let st = Stage.new(cfg, 0, Vec.from_slice(&[l]))
+                let mut s = st.open_session(4)
+                let _ = st.forward(&mut s, &Vec.repeat_value(0.5f32, cfg.hidden))
+            },
+            Err(_) => {}
+        }
+        match Ends.decode(b) {
+            Ok(e) => if e.fits(&cfg) { let _ = e.logits(e.embed_token(3).as_slice()) },
+            Err(_) => {}
+        }
+        let mut p = 0usize
+        let _ = QMatrix.decode(b, &mut p)
+        let _ = engine.decode_activations(b)
+    })
+}
+
+@test
+fn fuzz_stage_server() {
+    assert(crypto.init())
+    let cfg = small_cfg()
+    let (ends, layers) = engine.random_model(&cfg, b"fuzz")
+    let model = crypto.sha256(b"fuzz-model")
+    let x = ends.embed_token(5)
+    let one = Vec.from_slice(&[x.clone()])
+    let seeds = fuzz.seeds(&[
+        router.msg(router.T_OPEN, 7, 0, 0, 2, &model, &Vec.new()),
+        router.msg(router.T_FORWARD, 7, 1, 0, 2, &model, &one),
+        router.msg(router.T_RECOMPUTE, 7, 2, 0, 2, &model, &Vec.from_slice(&[x.clone(), x.clone()])),
+        router.msg(router.T_VERIFY, 7, 3, 0, 2, &model, &one),
+        router.msg(router.T_CLOSE, 7, 4, 0, 2, &model, &Vec.new()),
+    ])
+    let from = crypto.sha256(b"peer")
+    fuzz.run("stage-server", &seeds, 1024, |b: &[]u8| {
+        let mut srv = StageServer.new(model, Stage.new(cfg, 0, layers.clone()), 2)
+        let _ = router.decode(b)
+        // 開いたセッションの上でも、開いていない状態でも処理させる
+        let r1 = srv.handle(&from, b)
+        let _ = srv.handle(&from, router.msg(router.T_OPEN, 7, 0, 0, 2, &model, &Vec.new()).as_slice())
+        let r2 = srv.handle(&from, b)
+        assert(Cbor.decode(r1.as_slice()).is_ok() && Cbor.decode(r2.as_slice()).is_ok())
+        assert(srv.sessions_len() <= 2)
+    })
+}
+
+@test
+fn stage_server_limits_sessions_opened_by_forward() {
+    let cfg = small_cfg()
+    let (ends, layers) = engine.random_model(&cfg, b"fuzz")
+    let model = crypto.sha256(b"fuzz-model")
+    let mut srv = StageServer.new(model, Stage.new(cfg, 0, layers), 3)
+    let from = crypto.sha256(b"peer")
+    let one = Vec.from_slice(&[ends.embed_token(1)])
+    let mut s = 0u64
+    while s < 50 { let _ = srv.handle(&from, router.msg(router.T_FORWARD, s, 1, 0, 2, &model, &one).as_slice()); s += 1 }
+    assert(srv.sessions_len() == 3)
+}
+
+fn manifest_seed() -> (Vec[u8], ModelManifest) {
+    let me = Identity.from_seed(&[3u8; 32])
+    let home = format("/tmp/tsumugi-fuzz-{}", std.time.unix_ms())
+    let store = tsumugi.ai.local.chunk_store(home.as_str())
+    let (m, r) = tsumugi.ai.model.build_test_model(&small_cfg(), b"fuzz", "tiny", "MIT", &store, &me).unwrap()
+    let _ = std.fs.remove_dir_all(home.as_str())
+    let _ = me
+    (r.encode(), m)
+}
+
+@test
+fn fuzz_model_manifest() {
+    assert(crypto.init())
+    let (rec, m) = manifest_seed()
+    let seeds = fuzz.seeds(&[m.body().encode(), rec])
+    fuzz.run("model-manifest", &seeds, 4096, |b: &[]u8| {
+        match Cbor.decode(b) {
+            Ok(c) => match ModelManifest.from_body(&c) { Ok(m) => { if m.check().is_ok() { let _ = m.model_id() } }, Err(_) => {} },
+            Err(_) => {}
+        }
+        match SignedRecord.decode(b) { Ok(r) => { let _ = share.accept(&r, &Vec.new(), None) }, Err(_) => {} }
+    })
+}
+
+@test
+fn manifest_rejects_absurd_structure() {
+    let (_, m) = manifest_seed()
+    assert(m.check().is_ok())
+    let mut big = m.clone()
+    big.cfg.hidden = 1usize << 40
+    assert(big.check().is_err())
+    let mut wide = m.clone()
+    wide.cfg.heads = 1usize << 62
+    wide.cfg.head_dim = 64
+    assert(wide.check().is_err())
+    let mut voc = m.clone()
+    voc.cfg.vocab = 1usize << 50
+    assert(voc.check().is_err())
+}
+
+@test
+fn fuzz_share_requests() {
+    // 配る側は手元にモデルがなくても、どんな要求にも応答を返す
+    let home = format("/tmp/tsumugi-fuzz-share-{}", std.time.unix_ms())
+    let seeds = fuzz.seeds(&[share.get_model(), share.get_chunk(&[1u8; 32], 5)])
+    fuzz.run("share-requests", &seeds, 256, |b: &[]u8| {
+        match Cbor.decode(b) { Ok(c) => { let r = share.serve(home.as_str(), &c); assert(Cbor.decode(r.as_slice()).is_ok()) }, Err(_) => {} }
+    })
+}
+
+@test
+fn fuzz_zlib() {
+    let mut data = Vec.new()
+    let mut i = 0usize
+    while i < 300 { data.push((i * 31 % 7) as u8); i += 1 }
+    // 固定・動的ハフマンの例（zlib.compress(b"hello hello hello world", 9) と 300 バイトの繰り返し）
+    let seeds = fuzz.seeds(&[zlib.compress_stored(data.as_slice()), fuzz.from_hex("789ccb48cdc9c957c840270a72f2735200c5c8099d"),
+        fuzz.from_hex("78da636460646261e7e0e4e2e6e1e5e3171014121611151317909492969195939757505452565155535700001b1e05b1")])
+    fuzz.run("zlib", &seeds, 1024, |b: &[]u8| {
+        match zlib.decompress(b, 65536) { Ok(v) => assert(v.len() <= 65536), Err(_) => {} }
+        if b.len() > 2 { match zlib.inflate_raw(&b[2..b.len()], 4096) { Ok(v) => assert(v.0.len() <= 4096 && v.1 <= b.len() - 2), Err(_) => {} } }
+    })
+}
+
+@test
+fn fuzz_vcs_objects() {
+    let h = crypto.sha256(b"x")
+    let tree = object.encode_tree(&Vec.from_slice(&[TreeEntry { mode: String.from(object.MODE_FILE), name: String.from("a.tsr"), hash: h },
+        TreeEntry { mode: String.from(object.MODE_TREE), name: String.from("src"), hash: h }]))
+    let mut c = Commit { tree: h, parents: Vec.from_slice(&[h]), author_node: String.from("ab"), author_kind: AuthorKind.Ai, time: 5, message: String.from("msg\n\nbody"),
+        instruction: String.from("make it"), model: String.from("m"), work_id: String.from("w"), signer_pub: None, sig: None }
+    assert(crypto.init())
+    c.sign(&Identity.from_seed(&[4u8; 32]))
+    let seeds = fuzz.seeds(&[tree, c.encode(), object.framed(object.Kind.Blob, b"hi")])
+    fuzz.run("vcs-objects", &seeds, 1024, |b: &[]u8| {
+        match object.decode_tree(b) { Ok(es) => { for e in es.iter() { assert(object.safe_name(e.name.as_str())) } }, Err(_) => {} }
+        match Commit.decode(b) { Ok(c) => { let _ = c.verify(); let _ = c.summary(); let _ = c.encode() }, Err(_) => {} }
+        let _ = object.unframe(b)
+    })
+}
+
+@test
+fn tree_names_cannot_escape_or_touch_git() {
+    let h = crypto.sha256(b"x")
+    for bad in ["..", ".", ".git", ".GIT", ".Git", "a/b", "", "a\\b"].iter() {
+        let mut t = Vec.new()
+        t.extend_from_slice(b"100644 ")
+        t.extend_from_slice(bad.as_bytes())
+        t.push(0u8)
+        t.extend_from_slice(&h)
+        assert(object.decode_tree(t.as_slice()).is_err())
+    }
+    assert(object.safe_name(".gitignore") && object.safe_name("git"))
+}
+
+@test
+fn fuzz_app_manifest() {
+    let mut s2 = Vec.new()
+    // tsr が出力する manifest.cbor と同じ形（文字列キー）
+    let mut perms = Vec.new()
+    let mut p = Vec.new()
+    p.push((Cbor.Text(String.from("kind")), Cbor.Text(String.from("net"))))
+    p.push((Cbor.Text(String.from("params")), Cbor.Map(Vec.from_slice(&[(Cbor.Text(String.from("host")), Cbor.Text(String.from("example.com")))]))))
+    perms.push(Cbor.Map(p))
+    let mut ops = Vec.new()
+    let mut o = Vec.new()
+    o.push((Cbor.Text(String.from("name")), Cbor.Text(String.from("add"))))
+    o.push((Cbor.Text(String.from("risk")), Cbor.Text(String.from("normal"))))
+    o.push((Cbor.Text(String.from("params")), Cbor.Array(Vec.from_slice(&[Cbor.Array(Vec.from_slice(&[Cbor.Text(String.from("x")), Cbor.Text(String.from("int"))]))]))))
+    ops.push(Cbor.Map(o))
+    let top = Cbor.Map(Vec.from_slice(&[(Cbor.Text(String.from("name")), Cbor.Text(String.from("kakeibo"))), (Cbor.Text(String.from("permissions")), Cbor.Array(perms)),
+        (Cbor.Text(String.from("operations")), Cbor.Array(ops)), (Cbor.Text(String.from("unsafe_blocks")), Cbor.Uint(0))]))
+    s2.push(top.encode())
+    fuzz.run("app-manifest", &s2, 1024, |b: &[]u8| {
+        match Manifest.decode(b) { Ok(m) => { let _ = m.encode() }, Err(_) => {} }
+        match Cbor.decode(b) { Ok(c) => { let _ = apps.from_cbor(&c) }, Err(_) => {} }
+    })
+}
+
+@test
+fn fuzz_score_records() {
+    let agg = Aggregate { target: [1u8; 32], epoch: 3, metrics: [1, 2, 3, 4], trust: 5, score: 6, provided_cu: 7, used_cu: 8 }
+    let rec = ScoreRecord { agg: agg.clone(), sigs: Vec.from_slice(&[([2u8; 32], [3u8; 64])]) }
+    let seeds = fuzz.seeds(&[agg.body().encode(), rec.encode().encode()])
+    fuzz.run("score-records", &seeds, 1024, |b: &[]u8| {
+        match Cbor.decode(b) {
+            Ok(c) => {
+                let _ = Aggregate.from_body(&c)
+                match ScoreRecord.decode(&c) { Some(r) => { let _ = r.verify(&Vec.from_slice(&[[9u8; 32]])) }, None => {} }
+            },
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn fuzz_dist_records() {
+    assert(crypto.init())
+    let me = Identity.from_seed(&[5u8; 32])
+    let info = dist.AppInfo { app: dist.app_id(&me.node_id, "pkg"), package: String.from("pkg"), name: String.from("App"), description: String.from("d"), version: String.from("1.0.0"),
+        permissions: Vec.from_slice(&[String.from("net")]), license: String.from("MIT"), state_hash: [6u8; 32], creator: me.node_id, upstream: None }
+    let rec = dist.info_record(&me, &info)
+    let node = me.node_id
+    let seeds = fuzz.seeds(&[rec.encode()])
+    fuzz.run("dist-records", &seeds, 1024, |b: &[]u8| {
+        match SignedRecord.decode(b) { Ok(r) => { let _ = dist.parse_info(&r); let _ = dist.validate(&dist.info_key(&info.app), &r) }, Err(_) => {} }
+        // 公開していないノードへの要求
+        let _ = dist.serve(&Vec.new(), &node, b)
+    })
+}
+
+@test
+fn fuzz_model_output_parsers() {
+    let seeds = text_seeds(&["CALL kakeibo.add amount=1200 memo=\"昼食\"\nSAY 追加しました", "=== FILE src/main.tsr\nfn main() {}\n=== END\n", "PLAN\n1. x\nCALL a.b c=-1.5e3 d=[1,2] e=true"])
+    fuzz.run("model-output", &seeds, 512, |b: &[]u8| {
+        let t = as_text(b)
+        let _ = ai.parse_reply(t.as_str())
+        for f in pipeline.parse_files(t.as_str()).iter() { let _ = pipeline.is_core_path(f.0.as_str()) }
+    })
+}

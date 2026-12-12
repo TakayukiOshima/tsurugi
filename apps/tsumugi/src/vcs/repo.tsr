@@ -20,6 +20,9 @@ use tsumugi.vcs.diff
 pub const MAIN: &str = "refs/heads/main"
 
 /// 作業ディレクトリのうち、版管理の対象外とする名前
+/// ツリーの入れ子の上限
+pub const MAX_TREE_DEPTH: usize = 64
+
 fn ignored(name: &str) -> bool { name == ".git" || name == "target" || name == ".tsumugi" || name == ".sdk" }
 
 /// ファイルの変更
@@ -124,15 +127,17 @@ impl Repo {
     /// ツリーをファイルの一覧（パス, ハッシュ）に平らにする
     pub fn tree_files(&self, tree: &Hash) -> Result[Vec[(String, Hash)], Error] {
         let mut out = Vec.new()
-        self.flatten(tree, "", &mut out)?
+        self.flatten(tree, "", 0, &mut out)?
         Ok(out)
     }
-    fn flatten(&self, tree: &Hash, prefix: &str, out: &mut Vec[(String, Hash)]) -> Result[(), Error] {
+    fn flatten(&self, tree: &Hash, prefix: &str, depth: usize, out: &mut Vec[(String, Hash)]) -> Result[(), Error] {
+        // 深すぎる入れ子（他ノードが作れる）で再帰がスタックを使い切らないようにする
+        if depth > MAX_TREE_DEPTH { return Err(vcs("tree-too-deep")) }
         let (k, body) = self.store.read(tree)?
         if k != Kind.Tree { return Err(vcs("not-a-tree")) }
         for e in decode_tree(body.as_slice())?.iter() {
             let p = if prefix.is_empty() { e.name.clone() } else { format("{}/{}", prefix, e.name) }
-            if e.is_tree() { self.flatten(&e.hash, p.as_str(), out)? } else { out.push((p, e.hash)) }
+            if e.is_tree() { self.flatten(&e.hash, p.as_str(), depth + 1, out)? } else { out.push((p, e.hash)) }
         }
         Ok(())
     }

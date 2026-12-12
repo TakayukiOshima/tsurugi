@@ -132,6 +132,13 @@ pub fn encode_tree(entries: &Vec[TreeEntry]) -> Vec[u8] {
     out
 }
 
+/// 作業ディレクトリに書き出してよい名前か（他ノードから受け取ったツリーで .git や親ディレクトリを書き換えさせない。
+/// 大文字小文字を区別しないファイルシステムも考えて .GIT なども拒む）
+pub fn safe_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0") { return false }
+    name.to_lowercase().as_str() != ".git"
+}
+
 pub fn decode_tree(b: &[]u8) -> Result[Vec[TreeEntry], Error] {
     let mut out = Vec.new()
     let mut i = 0usize
@@ -143,7 +150,7 @@ pub fn decode_tree(b: &[]u8) -> Result[Vec[TreeEntry], Error] {
         if nul + 33 > b.len() || sp >= nul { return Err(vcs("tree-malformed")) }
         let mode = String.from_utf8_lossy(&b[i..sp])
         let name = String.from_utf8_lossy(&b[sp + 1..nul])
-        if name.is_empty() || name.as_str() == "." || name.as_str() == ".." || name.contains("/") { return Err(vcs("tree-bad-name")) }
+        if !safe_name(name.as_str()) { return Err(vcs("tree-bad-name")) }
         out.push(TreeEntry { mode: mode, name: name, hash: crypto.to_key(&b[nul + 1..nul + 33]) })
         i = nul + 33
     }
@@ -177,6 +184,13 @@ pub struct Commit {
     pub sig: Option[[64]u8]
 }
 
+/// 先頭の 8 文字（他ノードのコミットでは短いことも、ASCII でないこともある）
+fn short(s: &str) -> String {
+    let mut o = String.new()
+    for c in s.chars() { if o.len() >= 8 { break }; o.push(c) }
+    o
+}
+
 fn one_line(s: &str) -> String {
     let mut o = String.new()
     for c in s.chars() { if c == '\n' || c == '\r' { o.push(' ') } else { o.push(c) } }
@@ -188,7 +202,7 @@ impl Commit {
     pub fn unsigned_text(&self) -> String {
         let mut s = format("tree {}\n", hex(&self.tree))
         for p in self.parents.iter() { s.push_str(format("parent {}\n", hex(p)).as_str()) }
-        let who = format("tsumugi-{} <{}@tsumugi.invalid> {} +0000", self.author_node.slice(0, 8), self.author_node, self.time / 1000)
+        let who = format("tsumugi-{} <{}@tsumugi.invalid> {} +0000", short(self.author_node.as_str()), self.author_node, self.time / 1000)
         s.push_str(format("author {}\ncommitter {}\n", who, who).as_str())
         s
     }
@@ -267,7 +281,7 @@ impl Commit {
                     Some(g) => {
                         let rest = line.slice(g + 2, line.len())
                         let t = match rest.find(" ") { Some(sp) => rest.slice(0, sp), None => rest }
-                        c.time = t.parse[u64]().unwrap_or(0) * 1000
+                        c.time = { let s = t.parse[u64]().unwrap_or(0); if s > 18446744073709551u64 { 18446744073709551000u64 } else { s * 1000 } }
                     }
                     None => {}
                 }

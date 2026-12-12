@@ -36,6 +36,11 @@ pub struct ModelManifest {
     pub tokenizer_chunk: Hash
 }
 
+/// 受け入れるモデルの構造の上限
+pub const MAX_VOCAB: usize = 1048576
+pub const MAX_DIM: usize = 65536
+pub const MAX_LAYERS: usize = 1024
+
 impl ModelManifest {
     pub fn body(&self) -> Cbor {
         let c = self.cfg
@@ -80,6 +85,9 @@ impl ModelManifest {
         if self.family.as_str() != FAMILY { return Err(ai("unsupported-family")) }
         if self.license.as_str() != "MIT" && self.license.as_str() != "Apache-2.0" { return Err(ai("license-not-allowed")) }
         let c = self.cfg
+        // 掛け算が溢れず、確保が現実的な大きさに収まる範囲に限る（他ノードから受け取るマニフェスト）
+        let lim = c.vocab <= MAX_VOCAB && c.hidden <= MAX_DIM && c.layers <= MAX_LAYERS && c.heads <= 1024 && c.kv_heads <= 1024 && c.head_dim <= 4096 && c.experts <= 1024 && c.top_k <= 64 && c.expert_ffn <= MAX_DIM && c.ffn <= MAX_DIM
+        if !lim || c.heads * c.head_dim > MAX_DIM { return Err(ai("bad-structure")) }
         let ffn_ok = if c.experts > 0 { c.top_k > 0 && c.top_k <= c.experts && c.expert_ffn % 32 == 0 } else { c.ffn > 0 && c.ffn % 32 == 0 }
         let attn_ok = c.heads > 0 && c.kv_heads > 0 && c.heads % c.kv_heads == 0 && c.head_dim > 0 && c.head_dim % 2 == 0 && (c.heads * c.head_dim) % 32 == 0
         if c.layers == 0 || c.layers != self.layer_chunks.len() || !attn_ok || !ffn_ok || c.hidden == 0 || c.hidden % 32 != 0 || c.vocab == 0 {
@@ -142,12 +150,22 @@ pub fn build_test_model(cfg: &Config, seed: &[]u8, name: &str, license: &str, st
 }
 
 pub fn load_layers(m: &ModelManifest, store: &ChunkStore, start: usize, end: usize) -> Result[Vec[Layer], Error] {
+    if start > end || end > m.layer_chunks.len() { return Err(ai("bad-layer-range")) }
     let mut v = Vec.new()
     let mut i = start
-    while i < end { v.push(Layer.decode(store.get(&m.layer_chunks[i])?.as_slice())?); i += 1 }
+    while i < end {
+        let l = Layer.decode(store.get(&m.layer_chunks[i])?.as_slice())?
+        if !l.fits(&m.cfg) { return Err(ai("layer-shape-mismatch")) }
+        v.push(l)
+        i += 1
+    }
     Ok(v)
 }
-pub fn load_ends(m: &ModelManifest, store: &ChunkStore) -> Result[Ends, Error] { Ends.decode(store.get(&m.ends_chunk)?.as_slice()) }
+pub fn load_ends(m: &ModelManifest, store: &ChunkStore) -> Result[Ends, Error] {
+    let e = Ends.decode(store.get(&m.ends_chunk)?.as_slice())?
+    if !e.fits(&m.cfg) { return Err(ai("ends-shape-mismatch")) }
+    Ok(e)
+}
 
 // ---------------- 層の保持の割り当て（詳細設計書 5.3） ----------------
 

@@ -179,6 +179,9 @@ impl StageServer {
         None
     }
 
+    /// 開いているセッションの数
+    pub fn sessions_len(&self) -> usize { self.sessions.len() }
+
     fn run(&mut self, idx: usize, start: usize, end: usize, x: &Vec[f32]) -> Result[Vec[f32], Error] {
         if start != self.stage.start || end != self.stage.end {
             // 持っている区間の一部だけを計算する場合は、その層だけの一時的なステージを使う（区間の一致を要求して単純にする）
@@ -206,6 +209,8 @@ impl StageServer {
         }
         if d.t == T_FORWARD || d.t == T_RECOMPUTE {
             let idx = match self.find(from, d.session) { Some(i) => i, None => {
+                // 開いていないセッションも受けるが、上限は T_OPEN と同じに守る（KV キャッシュでメモリを使い切らせない）
+                if self.sessions.len() >= self.max_sessions { return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
                 self.sessions.push((*from, d.session, self.stage.open_session(4096)))
                 self.sessions.len() - 1
             } }

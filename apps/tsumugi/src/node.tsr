@@ -36,6 +36,9 @@ const RPC_STREAM: u32 = 7
 const ANNOUNCE_STREAM: u32 = 8
 
 /// 承認待ちのインストール
+/// 委譲したビルドの成果物を受け取る大きさの上限（256 MiB）
+pub const MAX_DOWNLOAD: u64 = 268435456
+
 pub struct PendingInstall {
     pub info: AppInfo
     pub repo_dir: String
@@ -323,6 +326,8 @@ impl Node {
 
     /// 委譲先にあるファイルを少しずつ取り寄せる
     fn download(&mut self, from: &NodeId, file: &Hash, size: u64) -> Result[Vec[u8], Error] {
+        // 委譲先が示す大きさを鵜呑みにしない（ビルド成果物の上限）
+        if size > MAX_DOWNLOAD { return Err(tsumugi.common.err.dist("delegate:download-too-large")) }
         let mut data = Vec[u8].new()
         while (data.len() as u64) < size {
             let mut m = MapB.new()
@@ -333,6 +338,7 @@ impl Node {
             let c = match Cbor.decode(resp.as_slice()) { Ok(c) => c, Err(_) => return Err(tsumugi.common.err.dist("delegate:download")) }
             let part = match (c.uint(0), c.bytes(2)) { (Some(t), Some(b)) => if t == dist.D_FILE && !b.is_empty() { b } else { return Err(tsumugi.common.err.dist("delegate:download")) }, _ => return Err(tsumugi.common.err.dist("delegate:download")) }
             data.extend_from_slice(part.as_slice())
+            if data.len() as u64 > size { return Err(tsumugi.common.err.dist("delegate:download-size")) }
         }
         if data.len() as u64 != size { return Err(tsumugi.common.err.dist("delegate:download-size")) }
         Ok(data)

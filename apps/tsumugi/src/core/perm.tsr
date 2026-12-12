@@ -88,7 +88,7 @@ impl Manifest {
         }
         let mut uses = Vec.new()
         match field(&c, "uses") { Some(Cbor.Array(a)) => { for u in a.iter() { match u { Cbor.Text(t) => uses.push(t.clone()), _ => {} } } }, _ => {} }
-        let ub = match field(&c, "unsafe_blocks") { Some(Cbor.Uint(n)) => *n, _ => 0 }
+        let ub = match field(&c, "unsafe_blocks") { Some(Cbor.Uint(n)) => if *n > 1000000000 { 1000000000 } else { *n }, _ => 0 }  // 差を i64 で計算するので上限を付ける
         let m = Manifest { name: ftext(&c, "name"), version: ftext(&c, "version"), license: ftext(&c, "license"), description: ftext(&c, "description"),
             package: ftext(&c, "package"), permissions: perms, operations: ops, uses: uses, unsafe_blocks: ub }
         if m.name.is_empty() || m.version.is_empty() { return Err(perm("manifest-incomplete")) }
