@@ -334,6 +334,82 @@ fn put_u(buf: *mut u8, n: &mut usize, v: u64) {
     while k > 0 { k -= 1; unsafe { *buf.add(*n) = d[k] }; *n += 1 }
 }
 
+fn push_u(out: &mut Vec[u8], v: u64, width: u64) {
+    let mut d: [20]u8 = [0; 20]
+    let mut k = 0usize
+    let mut x = v
+    while x > 0 || k == 0 || (k as u64) < width { d[k] = 48u8 + (x % 10) as u8; x = x / 10; k += 1 }
+    while k > 0 { k -= 1; out.push(d[k]) }
+}
+
+fn pow10(p: u64) -> u64 { let mut r = 1u64; let mut i = 0u64; while i < p { r = r * 10; i += 1 }; r }
+
+/// 精度・指数表記つきの浮動小数点の書式化（std.fmt の {:.N}・{:e}・{:E}）。mode：0 固定小数点、1 指数（e）、2 指数（E）、+4 で f32。
+/// 指数表記で prec が u64 の最大値なら最短表現（ここでは 15 桁（f32 は 6 桁）に丸めて末尾の 0 を省く近似。DBL_DIG の桁なら往復で同じ値に戻る）。
+/// 有効桁は 17 桁までで、それより後ろは 0 を書く。必要な長さを返し、cap バイトまで buf に書く
+@export
+extern "C" fn tsr_fmt_f64_spec(v: f64, mode: u64, prec: u64, buf: *mut u8, cap: usize) -> usize {
+    let f32m = mode & 4 != 0
+    let m = mode & 3
+    let prec = if prec != 18446744073709551615 && prec > 65535 { 65535 } else { prec }
+    let mut out = Vec[u8].new()
+    if v != v { out.extend_from_slice(b"NaN") }
+    else if v > 1.7976931348623157e308 || v < -1.7976931348623157e308 { out.extend_from_slice(if v > 0.0 { b"inf" } else { b"-inf" }) }
+    else {
+        let mut x = v
+        if x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) { out.push(45u8); x = -x }
+        if m == 0 {
+            let p = if prec > 17 { 17 } else { prec }
+            let scaled = x * (pow10(p) as f64)
+            if scaled < 1.8e19 {
+                let r = (scaled + 0.5) as u64
+                push_u(&mut out, r / pow10(p), 1)
+                if prec > 0 { out.push(46u8); if p > 0 { push_u(&mut out, r % pow10(p), p) } }
+            } else {
+                // 大きな数：上の桁から 1 桁ずつ
+                let mut d = 1.0f64
+                while d * 10.0 <= x { d = d * 10.0 }
+                let mut y = x
+                while d >= 1.0 { let q = (y / d) as u64; let q = if q > 9 { 9 } else { q }; out.push(48u8 + q as u8); y = y - (q as f64) * d; d = d / 10.0 }
+                if prec > 0 { out.push(46u8); if p > 0 { push_u(&mut out, 0, p) } }
+            }
+            let mut extra = if prec > 17 { prec - 17 } else { 0 }
+            while extra > 0 { out.push(48u8); extra -= 1 }
+        } else {
+            // 仮数 1 ≦ mant < 10 と指数
+            let mut ex = 0i64
+            let mut mant = x
+            if mant != 0.0 {
+                while mant >= 10.0 { mant = mant / 10.0; ex += 1 }
+                while mant < 1.0 { mant = mant * 10.0; ex -= 1 }
+            }
+            let shortest = prec == 18446744073709551615
+            let p = if shortest { if f32m { 5 } else { 14 } } else if prec > 16 { 16 } else { prec }
+            let mut r = (mant * (pow10(p) as f64) + 0.5) as u64
+            if r >= pow10(p + 1) { r = r / 10; ex += 1 }
+            let mut digits = Vec[u8].new()
+            push_u(&mut digits, r, p + 1)
+            let mut keep = digits.len()
+            if shortest { while keep > 1 && digits[keep - 1] == 48u8 { keep -= 1 } }
+            out.push(digits[0])
+            if keep > 1 || (!shortest && prec > 0) {
+                out.push(46u8)
+                let mut i = 1usize
+                while i < keep { out.push(digits[i]); i += 1 }
+                if !shortest { let mut extra = if prec > 16 { prec - 16 } else { 0 }; while extra > 0 { out.push(48u8); extra -= 1 } }
+            }
+            out.push(if m == 2 { 69u8 } else { 101u8 })
+            if ex < 0 { out.push(45u8); ex = -ex }
+            push_u(&mut out, ex as u64, 1)
+        }
+    }
+    let n = out.len()
+    let w = if n < cap { n } else { cap }
+    // SAFETY: 呼出し側の buf は cap バイト以上
+    unsafe { std.intrinsics.copy_nonoverlapping(out.as_ptr(), buf, w) }
+    n
+}
+
 @export
 extern "C" fn tsr_fmt_f64(v: f64, buf: *mut u8) -> usize {
     let mut n = 0usize

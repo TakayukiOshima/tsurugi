@@ -24,6 +24,7 @@ fn main() {
     let e = (1.0f64).exp()
     check("libm", e > 2.71828 && e < 2.71829 && (2.0f64).ln() > 0.6931 && (0.5f64).sin() > 0.4794 && (0.5f64).sin() < 0.4795 && (2.0f64).powf(10.0) > 1023.99)
     println("RTSMOKE: format {} {}", 1.5f64, std.time.unix_secs())
+    check("float format with precision and exponent", format("{:.2} {:.0} {:e} {:E} {:.3e} {:.1}", 3.14159f64, 2.5f64, 1500.0f64, 0.00025f64, 123456.0f64, -0.04f64).as_str() == "3.14 3 1.5e3 2.5E-4 1.235e5 -0.0")
     check("wall clock", std.time.unix_secs() > 1700000000)
     check("sodium init", crypto.init())
     let me = Identity.generate()
