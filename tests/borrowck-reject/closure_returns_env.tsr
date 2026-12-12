@@ -1,0 +1,8 @@
+// expect: error E3021
+// §5.11 環境への参照を返すクロージャ
+fn once[F: FnOnce() -> R, R](f: F) -> R { f() }
+fn main() {
+    let s = String.from("abc")
+    let r = once(move || &s)
+    println("{}", r)
+}

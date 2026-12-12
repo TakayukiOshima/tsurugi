@@ -25,22 +25,52 @@
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
-| §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut |
+| §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |
+| §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |
+| §5.4.6 | 配列への可変な範囲添字 | run/array_range_index_mut、ownership/array_range_mut_ok、array_range_mut_requires_mut、array_range_mut_conflict、array_range_mut_closure_fnmut |
+| §6.2 | 配列・スライスのパターンと束縛して照合（`name @ pat`） | run/slice_patterns、patterns/slice_exhaustive、slice_non_exhaustive、array_non_exhaustive、slice_let_refutable、array_pattern_length、slice_pattern_type、slice_rest_by_value、generic_array_rest_binding_ok、rest_twice、at_binding、let_through_ref_irrefutable、ownership/slice_pattern_disjoint_mut、slice_pattern_overlap、array_pattern_partial_move、index_after_move、slice_pattern_move_out_of_ref |
+| §6.2・§4 | 長さが型引数の配列のパターン（残りの束縛 `[N - k]T`・要素のムーブ・網羅性） | run/generic_array_patterns、patterns/generic_array_rest_binding_ok、generic_array_len_unknown、generic_array_non_exhaustive、generic_array_exact_reachable、types/array_len_sub_mismatch、array_len_sub_return_ok、ownership/generic_array_pattern_moves、generic_array_index_move |
+| §4 | 配列の長さの式（`[N + M]T` など）・正規化・逆算・後回しの等式 | run/array_len_expr、types/array_len_expr_normalize_ok、array_len_expr_solve_ok、array_len_expr_mismatch、array_len_expr_no_solution、array_len_expr_ambiguous、array_len_deferred_mismatch、array_len_div_zero |
+| §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |
+| §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |
+| §4.7・§8.5 | 掛け算を含む長さの式（多項式の正規化・定数での割り算・多項式の逆算・`[N * N]T` を対象とする実装） | run/array_len_poly、types/array_len_poly_normalize_ok、array_len_poly_solve_ok、array_len_poly_ambiguous、array_len_poly_no_solution、array_len_poly_mismatch、generics/impl_len_poly_ok、impl_len_poly_param_coefficient、impl_len_poly_no_match |
+| §4.7 | 長さが決まらないときの診断（comptime 引数の名前・持ち主・等式） | ui/len_param_unknown |
+| §4.7 | 解がない長さの等式の注記・後回しの等式の矛盾（E2073） | ui/len_no_solution、types/array_len_deferred_no_solution |
+| §4.7 | 長さの式の表示（定数の係数を前に・括弧） | ui/len_display |
+| §4.7 | 長さの式の不一致で宣言の型注釈を指す | ui/len_decl_label、len_no_solution |
+| §6.3 | `match` のガードは束縛への共有参照で評価し、真になってから値を移す | run/match_guard_by_ref、ownership/guard_fallback_uses_value_ok、guard_then_mutate_ok、guard_move_binding、guard_mutate_binding、guard_mut_ref_binding_write、guard_moved_then_used |
+| §5.5.3 | let チェーン（`if`・`while` の条件で let と条件を `&&` でつなぐ。値は続く条件が真になってから移す） | run/let_chains、patterns/let_chain_ok、let_chain_not_in_else、syntax/let_outside_cond、let_in_parens、ownership/let_chain_fallback_ok、let_chain_move_in_cond、let_chain_mutate_in_cond、let_chain_moved_after、let_chain_committed_before_next_let |
+| §7.4 | &mut を経由した書込みと変数の mut | ownership/write_through_mut_ref_field、write_through_shared_in_mut_ref、reassign_mut_ref_field_needs_mut |
+| §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
+| §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
+| §5.7 | メソッドの探索（値渡しの self を先に選ぶ） | generics/method_by_value_first |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
+| §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
+| §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
+| §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
-| §6.1 | `let` の反駁不能性 | conformance/patterns/refutable_let |
+| §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |
+| §6.1.1 | let … else | run/if_let_labels、let_else_comptime、conformance/types/let_else_must_diverge、ownership/let_else_immutable、ui/let_else_not_diverging、borrowck-reject/let_else_borrow_then_push |
 | §7.2 | ムーブ・コピー | conformance/ownership/clone_fixes_move、copy_types、ui/use_after_move、borrowck-reject/use_after_move、move_in_loop、partial_move、move_out_of_ref、move_while_borrowed |
-| §7.3 | drop の順序・drop フラグ | run/ownership_drop |
+| §7.3 | drop の順序・drop フラグ・部分ムーブ後の drop・一時値の延長 | run/ownership_drop、closures_drop、temp_lifetime、conformance/ownership/partial_move_then_borrow、ui/temporary_dropped、borrowck-reject/temporary_dropped |
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
-| §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch |
+| §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch、implied_outlives_caller、conformance/ownership/implied_outlives、cell_invariant |
 | §7.9 | 初期化 | borrowck-reject/immutable_and_uninit |
-| §7.10 | 実行時検査（オーバーフロー） | run/overflow |
+| §7.10 | 実行時検査（オーバーフロー・RefCell） | run/overflow、refcell_panic |
+| §7.11 | 内部可変性（Cell・RefCell）と共有所有（Rc・Weak） | run/cell_refcell、rc_weak、refcell_panic、conformance/ownership/cell_invariant、borrowck-reject/refcell_ref_outlives、refcell_guard_outlives、cell_store_short_ref |
+| §7.12 | スレッドと共有（Send・Share・unsafe impl・'static の境界・Arc・Mutex・Condvar・チャネル・static） | run/threads、sync、threads_contended、conformance/concurrency/rc_not_send、arc_cell_not_send、share_cell_ref、raw_ptr_not_send、structural_send_ok、unsafe_impl_send_ok、safe_impl_unsafe_trait、unsafe_impl_safe_trait、spawn_borrow_local、param_not_static、param_static_ok、static_str_ok、conformance/statics/static_not_share、static_atomic_ok、ui/thread_rc_not_send、borrowck-reject/spawn_borrow_local |
+| §7.12.9 | スコープ付きスレッド（入れ子を含む） | run/scoped_threads、conformance/concurrency/scope_ok、scope_race、scope_borrow_inner_local、scope_move_capture、scope_closure_called_twice、scope_rc_not_send、ui/scope_race、borrowck-reject/scope_race、scope_borrow_inner_local、run/scoped_threads_nested、conformance/concurrency/scope_nested_race、scope_nested_borrow_thread_local、scope_nested_move_capture、scope_nested_other_scope、scope_nested_via_closure、scope_nested_rebind_ok、ui/scope_nested_other_scope、borrowck-reject/scope_nested_race、scope_nested_other_scope |
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
+| §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
+| §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
+| §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.6 | 一貫性（孤児規則・重なり） | conformance/generics/orphan_rule、overlapping_impls、disjoint_by_bound |
-| §8.10 | dyn Trait（v0.1 は未対応） | conformance/generics/dyn_unsupported |
-| §8.11 | トレイトの境界の充足 | conformance/generics/trait_bound_missing |
+| §8.10 | dyn Trait（型強制・vtable・上位トレイト・drop・ライフタイム） | run/dyn_trait、dyn_trait_std、conformance/generics/dyn_not_object_safe_static、dyn_not_object_safe_by_value、dyn_not_object_safe_generic、dyn_not_object_safe_uses_self、dyn_not_object_safe_assoc_type、dyn_not_object_safe_supertrait、dyn_not_implemented、dyn_shared_to_mut、dyn_multiple_traits、dyn_lifetime_bound、ui/dyn_not_object_safe、borrowck-reject/dyn_box_borrowed_local、dyn_ref_outlives、dyn_borrow_then_assign |
+| §8.10.1・§8.10.2 | `dyn Tr + Send`・`+ Share`（自動トレイトの要求、減らす変換） | conformance/generics/dyn_send_ok、dyn_send_not_send、dyn_add_auto_trait、dyn_without_send_to_thread、ui/dyn_fn_errors |
+| §8.10.6 | `dyn Fn`・`dyn FnMut`・`dyn FnOnce`（呼出し・Box[dyn FnOnce] の消費・推論・ライフタイム） | run/dyn_fn、dyn_fn_threads、conformance/generics/dyn_fn_ok、dyn_fnonce_through_ref、dyn_fnmut_through_shared、dyn_fn_wrong_signature、dyn_fn_kind_too_weak、ui/dyn_fn_not_static、borrowck-reject/dyn_fn_captures_local、dyn_fn_ref_outlives |
+| §8.11 | トレイトの境界の充足、関連型の束縛からの推論 | conformance/generics/trait_bound_missing、generics/iterator_into_iterator、types/deref_pending_int、run/infer_range_item、generics/collect_needs_type、run/iter_adapters、generics/int_range_into_iter |
 | §9.2 | `?` と `From` の変換 | conformance/errors/try_conversion、run/errors_result |
 | §9.3 | 未使用の Result | conformance/errors/unused_result、let_underscore_ok |
 | §9.5 | パニックとフック | run/panic_hook |
@@ -49,12 +79,19 @@
 | §10.5 | 値引数 | run/comptime_params |
 | §11.1 | unsafe 操作 | conformance/unsafe/raw_deref_requires_unsafe、extern_call_requires_unsafe |
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
-| §13.6 | コレクション | run/hashmap、run/strings_iter |
+| §13.2.1 | Option と Result のメソッド | run/option_result_combinators、run/result_expect_err_panic、generics/option_copied_requires_copy、generics/option_flatten_requires_nested、ownership/option_get_or_insert_borrows |
+| §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_float、width_arg_usize、named_unknown、ui/fmt_invalid |
+| §13.5 | 文字列のパターン・分割・検索、String・char のメソッド | run/str_char_methods、run/string_remove_panic、generics/str_pattern_required、ownership/split_borrows_string |
+| §13.6 | コレクション | run/hashmap、run/strings_iter、run/collections_hashset、run/collections_extract_if、ownership/extract_if_borrows_set、run/collections_btree_extract_if、ownership/extract_if_borrows_btree、run/vec_extract_if、run/vec_extract_if_panic、ownership/extract_if_borrows_vec、run/vec_extend_drain、run/vec_drain_panic、run/vec_dedup_resize_splice、run/vec_swap_remove_panic、run/vec_splice_panic、generics/dedup_requires_eq、generics/resize_requires_clone、generics/splice_item_mismatch、ownership/splice_releases_vec、ownership/swap_remove_moves_out、run/slice_windows_chunks、run/slice_chunks_zero_panic、run/slice_sort_unstable_fill_rotate、run/slice_rotate_panic、generics/sort_unstable_requires_ord、generics/fill_requires_clone、ownership/fill_with_moves、run/slice_rest、run/slice_copy_from_slice_panic、run/slice_select_nth_panic、generics/copy_from_slice_requires_copy、ownership/chunks_mut_borrows_slice、ownership/split_first_mut_disjoint、run/slice_mut_rest、run/slice_chunks_exact_mut_zero_panic、ownership/split_mut_borrows_vec、ownership/chunk_by_mut_parts_disjoint、ownership/slice_windows_borrow、ownership/slice_chunks_outlive、ownership/drain_borrows_vec、run/collections_deque_extract_if、run/collections_deque_extract_if_panic、ownership/extract_if_borrows_deque、run/collections_vecdeque、run/collections_btree、run/collections_entry、run/collections_heap、run/collections_heap_sorted、run/collections_heap_drain_sorted、ownership/heap_drain_sorted_borrows、run/collections_btree_entry、run/collections_set_range_mut、run/collections_btree_split_off、run/collections_btree_append、ownership/set_range_mut_borrows、run/collections_range_mut、run/collections_vecdeque_model、run/collections_drain、run/collections_drain_panic、run/collections_deque_range、run/collections_deque_range_panic、ownership/deque_range_mut_borrows、ownership/drain_owns_elements、ownership/make_contiguous_borrows、ownership/btree_iter_mut_borrows_map、ownership/btree_iter_mut_key_immutable、ownership/entry_borrows_map、generics/binary_heap_requires_ord、generics/hashset_requires_hash、generics/btreemap_requires_ord、generics/range_bounds_type |
+| §13.6 | 配列のメソッド | run/array_methods、generics/array_from_fn_needs_len、generics/array_clone_requires_clone、ownership/array_each_mut_borrows、ownership/array_into_iter_moves |
+| §13.6 | 配列の値の反復子 `std.array.IntoIter` | run/array_into_iter、ownership/array_into_iter_refs_dangle_ok |
+| §13 | `std.mem.ManuallyDrop` | run/manually_drop、ownership/manually_drop_ok、manually_drop_into_inner_moves、manually_drop_move_out_of_deref、manually_drop_field_private、unsafe/manually_drop_drop_requires_unsafe、manually_drop_take_requires_unsafe |
+| §13.7 | 反復子（collect・rev・chain・sum・product、DoubleEndedIterator・FromIterator・Sum・Product） | run/iter_collect、run/iter_rev_chain_sum、run/collections_btree_rev、run/infer_range_item、generics/collect_needs_type、generics/sum_not_numeric、generics/rev_not_double_ended、generics/chain_item_mismatch、run/iter_adapters、ownership/peek_borrows_iter、generics/max_needs_ord、generics/flat_map_not_iterable、run/iter_rest、generics/copied_requires_copy_items、generics/cycle_requires_clone、ownership/by_ref_borrows_iter |
 | §14 | 診断の文面（日英） | ui/*.stderr.en・*.stderr.ja、tsr_diag の訳の欠落検出 |
 
 ## A.3 借用検査の反例集
 
-`tests/borrowck-reject/` の 22 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
+`tests/borrowck-reject/` の 58 件は、それぞれ §7.1 の安全性の性質のどれかを破るプログラムである。
 
 | テスト | 破る性質 | 期待するエラー |
 |---|---|---|
@@ -80,3 +117,33 @@
 | struct_holding_ref_outlives | 参照を持つ構造体の生存期間 | E3003 |
 | return_ref_to_local | 局所変数への参照を返す | E3004 |
 | lifetime_mismatch | ライフタイムの関係の不足 | E3020 |
+| closure_capture_then_mutate | 共有参照で捕捉中の変数の変更 | E3002 |
+| closure_mut_capture_then_read | 可変参照で捕捉中の変数の読み出し | E3016 |
+| closure_capture_then_move | 捕捉中の変数のムーブ | E3006 |
+| move_closure_use_after | `move` で捕捉した変数の使用 | E3001 |
+| fnonce_called_twice | `FnOnce` クロージャの2回目の呼出し | E3001 |
+| closure_mut_capture_immutable | 不変の変数を変更するクロージャ | E3011 |
+| closure_not_mut | `mut` でない変数に入れた `FnMut` クロージャの呼出し | E3011 |
+| two_mut_closures | 同じ変数を可変参照で捕捉する2つのクロージャ | E3017 |
+| closure_escapes_scope | 捕捉した変数より長く生きるクロージャ | E3003 |
+| closure_in_loop_dangling | ループの各回の変数を借用するクロージャの保持 | E3018 |
+| closure_result_borrows_capture | クロージャが返した参照による捕捉先の借用中の変更 | E3002 |
+| closure_returns_env | 環境への参照を返すクロージャ | E3021 |
+| let_else_borrow_then_push | let … else で束縛した参照が生きている間の変更 | E3002 |
+| while_let_borrow_then_push | while let で束縛した参照が生きている間の変更 | E3002 |
+| if_let_mut_borrow_then_read | if let で可変に借用している間の読み出し | E3016 |
+| if_let_moves_scrutinee | if let でムーブした値の使用 | E3001 |
+| labeled_break_dangling | ラベル付き break で抜けたループの局所変数への参照 | E3003 |
+| deref_mut_immutable_box | mut でない Box の中身の DerefMut による変更 | E3011 |
+| deref_mut_while_shared | deref で借用している間の deref_mut による変更 | E3002 |
+| deref_mut_twice | deref_mut による可変借用の重複 | E3017 |
+| dyn_box_borrowed_local | 局所変数を借用する値の `Box[dyn Trait]` への変換 | E3003 |
+| dyn_ref_outlives | `&dyn Trait` より短く生きる借用を持つ具体型 | E3003 |
+| dyn_borrow_then_assign | `&dyn Trait` で借用している間の代入 | E3018 |
+| dyn_fn_captures_local | 局所変数を参照で捕捉したクロージャの `Box[dyn Fn]` への変換 | E3003 |
+| dyn_fn_ref_outlives | `&dyn Fn` より短く生きる変数を捕捉したクロージャ | E3003 |
+| temporary_dropped | 文の終わりで解放される一時値への参照の保持 | E3003 |
+| implied_outlives_caller | `&'s &'a T` を通して `'a` より長く参照を使う | E3003 |
+| refcell_ref_outlives | `RefCell` より長く生きる `Ref` | E3003 |
+| refcell_guard_outlives | `Ref` より長く生きる中身への参照 | E3003 |
+| cell_store_short_ref | `Cell[&'a T]` への短い参照の書込み（不変性） | E3003 |

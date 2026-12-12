@@ -48,9 +48,23 @@ impl[T] Box[T] {
     }
 }
 
+/// `Box[dyn FnOnce…]` の呼出し（§8.10.6）：値を取り出した後の領域だけを解放する。
+///
+/// # Safety
+/// p は Box.new が確保した領域で、値はすでに取り出してあること。
+@lang("box_free_moved")
+pub unsafe fn box_free_moved[T](p: *mut T) {
+    // SAFETY: 呼出し側（コンパイラが生成する呼出し口）が上の条件を保証する
+    if std.intrinsics.size_of[T]() > 0 { std.sys.free(p as *mut u8) }
+}
+
 impl[T] std.ops.Deref for Box[T] {
     type Target = T
     fn deref(&self) -> &T { self.get() }
+}
+
+impl[T] std.ops.DerefMut for Box[T] {
+    fn deref_mut(&mut self) -> &mut T { self.get_mut() }
 }
 
 impl[T] std.ops.Drop for Box[T] {
@@ -58,7 +72,8 @@ impl[T] std.ops.Drop for Box[T] {
         unsafe {
             // SAFETY: ptr は new で確保した、初期化済みの値を指す
             std.intrinsics.drop_in_place(self.ptr)
-            if std.intrinsics.size_of[T]() > 0 { std.sys.free(self.ptr as *mut u8) }
+            // T は dyn Trait でもよい：大きさは値から求める
+            if std.intrinsics.size_of_val(self.ptr as *const T) > 0 { std.sys.free(self.ptr as *mut u8) }
         }
     }
 }
@@ -75,3 +90,7 @@ impl[T: std.fmt.Display] std.fmt.Display for Box[T] {
 impl[T: std.cmp.Eq] std.cmp.Eq for Box[T] {
     fn eq(&self, other: &Box[T]) -> bool { self.get() == other.get() }
 }
+
+// SAFETY: Box は中身を一意に所有するので、中身と同じ条件でスレッドをまたげる
+unsafe impl[T: Send] std.marker.Send for Box[T] {}
+unsafe impl[T: Share] std.marker.Share for Box[T] {}

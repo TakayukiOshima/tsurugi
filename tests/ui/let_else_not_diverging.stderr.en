@@ -1,0 +1,9 @@
+error[E2058]: the `else` block of `let ... else` must not finish normally
+ --> let_else_not_diverging.tsr:3:26
+  |
+3 |     let Some(x) = o else { println("none") }
+  |                          ^^^^^^^^^^^^^^^^^^^ 
+  |
+  = note: end the block with `return`, `break`, `continue` or a call that never returns such as `panic(...)`
+
+aborting due to 1 previous error(s)

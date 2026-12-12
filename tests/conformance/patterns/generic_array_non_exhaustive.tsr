@@ -1,0 +1,8 @@
+// expect: error E2007
+// 長さが型引数の配列は長さ 0 のこともあるので、[x, ..] だけでは網羅しない
+fn f[comptime N: usize](a: [N]i32) -> i32 {
+    match a {
+        [x, ..] => x
+    }
+}
+fn main() { println("{}", f([1])) }

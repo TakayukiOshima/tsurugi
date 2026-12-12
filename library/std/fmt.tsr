@@ -8,12 +8,35 @@ pub type Result = std.result.Result[(), Error]
 @lang("Formatter")
 pub struct Formatter {
     buf: String
+    /// 書式化中の穴の指定（FLAG_*）。穴の外では 0
+    flags: u32
+    fill: char
+    width: usize
+    precision: usize
+}
+
+// Formatter のフラグ（crates/tsr_compiler/src/typeck/mod.rs の FMT_* と一致させる）
+const FLAG_PLUS: u32 = 1
+const FLAG_ALT: u32 = 2
+const FLAG_ZERO: u32 = 4
+const FLAG_HAS_WIDTH: u32 = 8
+const FLAG_HAS_PREC: u32 = 16
+const ALIGN_SHIFT: u32 = 5
+const FLAG_NUMERIC: u32 = 128
+const FLAG_PRETTY: u32 = 256
+
+/// 揃え（`{:<}`・`{:^}`・`{:>}`）
+@derive(Debug, Clone, Copy, Eq)
+pub enum Alignment {
+    Left
+    Center
+    Right
 }
 
 impl Formatter {
     @lang("fmt_new")
     pub fn new() -> Formatter {
-        Formatter { buf: String.new() }
+        Formatter { buf: String.new(), flags: 0, fill: ' ', width: 0, precision: 0 }
     }
     @lang("fmt_write_str")
     pub fn write_str(&mut self, s: &str) -> Result {
@@ -26,6 +49,168 @@ impl Formatter {
     }
     pub fn as_str(&self) -> &str {
         self.buf.as_str()
+    }
+
+    // ---- 書式の指定（§13.3）。Display・Debug などの実装から参照できる ----
+
+    /// 幅（`{:8}`）
+    pub fn width(&self) -> Option[usize] { if self.flags & FLAG_HAS_WIDTH != 0 { Some(self.width) } else { None } }
+    /// 精度（`{:.2}`）
+    pub fn precision(&self) -> Option[usize] { if self.flags & FLAG_HAS_PREC != 0 { Some(self.precision) } else { None } }
+    /// 埋め文字（既定は空白）
+    pub fn fill(&self) -> char { self.fill }
+    /// 揃え。指定がなければ None
+    pub fn align(&self) -> Option[Alignment] {
+        match (self.flags >> ALIGN_SHIFT) & 3u32 {
+            1 => Some(Alignment.Left)
+            2 => Some(Alignment.Center)
+            3 => Some(Alignment.Right)
+            _ => None
+        }
+    }
+    /// `+` フラグ：0 以上の数にも符号を付ける
+    pub fn sign_plus(&self) -> bool { self.flags & FLAG_PLUS != 0 }
+    /// `#` フラグ：別の形式（`0x` などの接頭辞、整形した Debug）
+    pub fn alternate(&self) -> bool { self.flags & FLAG_ALT != 0 }
+    /// `0` フラグ：符号・接頭辞の後ろを 0 で埋める
+    pub fn sign_aware_zero_pad(&self) -> bool { self.flags & FLAG_ZERO != 0 }
+
+    /// 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
+    pub fn pad(&mut self, s: &str) -> Result {
+        match self.precision() {
+            Some(p) => {
+                let mut n = 0usize
+                for c in s.chars() {
+                    if n == p { break }
+                    self.buf.push(c)
+                    n += 1
+                }
+                Ok(())
+            }
+            None => self.write_str(s)
+        }
+    }
+
+    /// 穴の書式化の開始：指定を設定し、出力の開始位置を返す
+    @lang("fmt_begin")
+    pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize {
+        self.fill = fill
+        self.flags = flags
+        self.width = width
+        self.precision = precision
+        self.buf.len()
+    }
+
+    /// 穴の書式化の終了：`{:#?}` の整形と、幅に合わせた埋め・揃えを行い、指定を消す
+    @lang("fmt_end")
+    pub fn end_arg(&mut self, start: usize) {
+        let flags = self.flags
+        self.flags = 0
+        if flags & FLAG_PRETTY != 0 {
+            let seg = self.buf.split_off(start)
+            pretty_debug(seg.as_str(), &mut self.buf)
+        }
+        if flags & FLAG_HAS_WIDTH == 0 { return }
+        let mut n = 0usize
+        for _ in self.buf.as_str().slice(start, self.buf.len()).chars() { n += 1 }
+        if n >= self.width { return }
+        let pad = self.width - n
+        let seg = self.buf.split_off(start)
+        let s = seg.as_str()
+        if flags & FLAG_ZERO != 0 {
+            // 符号と接頭辞（0x など）の後ろを 0 で埋める
+            let mut k = 0usize
+            if s.starts_with("+") || s.starts_with("-") { k = 1 }
+            let rest = s.slice(k, s.len())
+            if flags & FLAG_ALT != 0 && (rest.starts_with("0x") || rest.starts_with("0X") || rest.starts_with("0b") || rest.starts_with("0o")) { k += 2 }
+            self.buf.push_str(s.slice(0, k))
+            push_n(&mut self.buf, '0', pad)
+            self.buf.push_str(s.slice(k, s.len()))
+            return
+        }
+        let mut align = (flags >> ALIGN_SHIFT) & 3u32
+        if align == 0u32 { align = if flags & FLAG_NUMERIC != 0 { 3u32 } else { 1u32 } }
+        let left = if align == 1u32 { 0usize } else if align == 3u32 { pad } else { pad / 2 }
+        push_n(&mut self.buf, self.fill, left)
+        self.buf.push_str(s)
+        push_n(&mut self.buf, self.fill, pad - left)
+    }
+}
+
+fn push_n(s: &mut String, c: char, n: usize) {
+    let mut i = 0usize
+    while i < n {
+        s.push(c)
+        i += 1
+    }
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    out.push('\n')
+    push_n(out, ' ', depth * 4)
+}
+
+/// `{:#?}`：1行の Debug 出力を、括弧ごとに改行・字下げした形に整える。
+/// 文字列・文字のリテラルの中は変えない
+fn pretty_debug(s: &str, out: &mut String) {
+    let cs: Vec[char] = s.chars().to_vec()
+    let n = cs.len()
+    let mut depth = 0usize
+    let mut i = 0usize
+    while i < n {
+        let c = cs[i]
+        if c == '"' || (c == '\'' && i + 2 < n && (cs[i + 2] == '\'' || cs[i + 1] == '\\')) {
+            // リテラル：閉じる引用符まで（\ のエスケープを考慮）そのまま写す
+            out.push(c)
+            i += 1
+            while i < n {
+                let d = cs[i]
+                out.push(d)
+                i += 1
+                if d == '\\' && i < n {
+                    out.push(cs[i])
+                    i += 1
+                } else if d == c {
+                    break
+                }
+            }
+            continue
+        }
+        if c == '{' || c == '[' || c == '(' {
+            let close = if c == '{' { '}' } else if c == '[' { ']' } else { ')' }
+            let mut j = i + 1
+            while j < n && cs[j] == ' ' { j += 1 }
+            out.push(c)
+            if j < n && cs[j] == close {
+                // 空の括弧
+                out.push(close)
+                i = j + 1
+                continue
+            }
+            depth += 1
+            push_indent(out, depth)
+            i = j
+            continue
+        }
+        if c == '}' || c == ']' || c == ')' {
+            // 直前の空白を除き、最後の要素にも , を付ける
+            while out.as_str().ends_with(" ") { out.truncate(out.len() - 1) }
+            out.push(',')
+            if depth > 0 { depth -= 1 }
+            push_indent(out, depth)
+            out.push(c)
+            i += 1
+            continue
+        }
+        if c == ',' && depth > 0 {
+            out.push(',')
+            push_indent(out, depth)
+            i += 1
+            while i < n && cs[i] == ' ' { i += 1 }
+            continue
+        }
+        out.push(c)
+        i += 1
     }
 }
 
@@ -74,7 +259,7 @@ impl['a, T: Debug] Debug for &'a mut T {
 }
 
 impl Display for str {
-    fn fmt(&self, f: &mut Formatter) -> Result { f.write_str(self) }
+    fn fmt(&self, f: &mut Formatter) -> Result { f.pad(self) }
 }
 impl Debug for str {
     fn fmt(&self, f: &mut Formatter) -> Result {
@@ -165,7 +350,7 @@ impl[T] Debug for *mut T {
     }
 }
 
-pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
+fn write_u64_digits(v: u64, f: &mut Formatter) -> Result {
     if v == 0 { return f.write_str("0") }
     let mut buf = [0u8; 20]
     let mut i = 20usize
@@ -180,16 +365,21 @@ pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..20]) })
 }
 
+pub fn fmt_u64(v: u64, f: &mut Formatter) -> Result {
+    if f.sign_plus() { f.write_str("+")? }
+    write_u64_digits(v, f)
+}
+
 pub fn fmt_i64(v: i64, f: &mut Formatter) -> Result {
     if v < 0 {
         f.write_str("-")?
         // i64 の最小値も扱えるよう符号なしで反転する
-        return fmt_u64(std.intrinsics.wrapping_sub(0u64, v as u64), f)
+        return write_u64_digits(std.intrinsics.wrapping_sub(0u64, v as u64), f)
     }
     fmt_u64(v as u64, f)
 }
 
-pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
+fn write_u128_digits(v: u128, f: &mut Formatter) -> Result {
     if v == 0 { return f.write_str("0") }
     let mut buf = [0u8; 40]
     let mut i = 40usize
@@ -204,38 +394,153 @@ pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
     f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..40]) })
 }
 
+pub fn fmt_u128(v: u128, f: &mut Formatter) -> Result {
+    if f.sign_plus() { f.write_str("+")? }
+    write_u128_digits(v, f)
+}
+
 pub fn fmt_i128(v: i128, f: &mut Formatter) -> Result {
     if v < 0 {
         f.write_str("-")?
-        return fmt_u128(std.intrinsics.wrapping_sub(0u128, v as u128), f)
+        return write_u128_digits(std.intrinsics.wrapping_sub(0u128, v as u128), f)
     }
     fmt_u128(v as u128, f)
 }
 
-pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result {
+pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result { write_radix(v as u128, 16u128, false, f) }
+
+fn write_radix(v: u128, radix: u128, upper: bool, f: &mut Formatter) -> Result {
     if v == 0 { return f.write_str("0") }
-    let mut buf = [0u8; 16]
-    let mut i = 16usize
+    let mut buf = [0u8; 128]
+    let mut i = 128usize
     let mut x = v
-    let digits = "0123456789abcdef".as_bytes()
+    let digits = if upper { "0123456789ABCDEF".as_bytes() } else { "0123456789abcdef".as_bytes() }
     while x > 0 {
         i -= 1
-        buf[i] = digits[(x % 16) as usize]
-        x = x / 16
+        buf[i] = digits[(x % radix) as usize]
+        x = x / radix
     }
     let s: &[]u8 = &buf
-    // SAFETY: buf[i..16] には ASCII の16進数字だけを書き込んだため有効な UTF-8 である
-    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..16]) })
+    // SAFETY: buf[i..128] には ASCII の数字だけを書き込んだため有効な UTF-8 である
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s[i..128]) })
 }
 
+/// 整数の16進・2進・8進表記（`{:x}`・`{:X}`・`{:b}`・`{:o}`）。負の数は2の補数のビット列で表す。
+/// `#` フラグで接頭辞（0x・0b・0o）を付ける
+pub fn fmt_radix(v: u128, radix: u32, upper: bool, f: &mut Formatter) -> Result {
+    if f.alternate() {
+        f.write_str(if radix == 16u32 { "0x" } else if radix == 2u32 { "0b" } else { "0o" })?
+    }
+    write_radix(v, radix as u128, upper, f)
+}
+
+/// 浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
 pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result {
+    match f.precision() {
+        Some(p) => fmt_float_spec(v, 0u64, p as u64, f)
+        None => {
+            if f.sign_plus() && !(v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) || v != v) { f.write_str("+")? }
+            let mut buf = [0u8; 64]
+            let s: &mut []u8 = &mut buf
+            // SAFETY: buf は 64 バイトあり、tsr_fmt_f64 は最大 32 バイトしか書き込まない
+            let n = unsafe { std.sys.tsr_fmt_f64(v, std.intrinsics.slice_ptr_mut(s)) }
+            let s2: &[]u8 = &buf
+            // SAFETY: tsr_fmt_f64 は ASCII の文字だけを n バイト書き込む
+            f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s2[0..n]) })
+        }
+    }
+}
+
+/// mode：0 固定小数点、1 指数（e）、2 指数（E）、+4 で f32。prec が u64 の最大値なら最短表現
+fn fmt_float_spec(v: f64, mode: u64, prec: u64, f: &mut Formatter) -> Result {
+    if f.sign_plus() && !(v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) || v != v) { f.write_str("+")? }
     let mut buf = [0u8; 64]
     let s: &mut []u8 = &mut buf
-    // SAFETY: buf は 64 バイトあり、tsr_fmt_f64 は最大 32 バイトしか書き込まない
-    let n = unsafe { std.sys.tsr_fmt_f64(v, std.intrinsics.slice_ptr_mut(s)) }
-    let s2: &[]u8 = &buf
-    // SAFETY: tsr_fmt_f64 は ASCII の文字だけを n バイト書き込む
-    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s2[0..n]) })
+    // SAFETY: tsr_fmt_f64_spec は cap（64）バイトまでしか書き込まず、必要な長さを返す
+    let n = unsafe { std.sys.tsr_fmt_f64_spec(v, mode, prec, std.intrinsics.slice_ptr_mut(s), 64) }
+    if n <= 64 {
+        let s2: &[]u8 = &buf
+        // SAFETY: tsr_fmt_f64_spec は ASCII の文字だけを書き込む
+        return f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(&s2[0..n]) })
+    }
+    let mut big = Vec.repeat_value(0u8, n)
+    // SAFETY: big は n バイトあり、2回目の呼出しは n バイトちょうどを書き込む
+    unsafe { std.sys.tsr_fmt_f64_spec(v, mode, prec, big.as_mut_ptr(), n) }
+    // SAFETY: 同上（ASCII のみ）
+    f.write_str(unsafe { std.intrinsics.str_from_utf8_unchecked(big.as_slice()) })
+}
+
+/// 指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
+pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result {
+    let mut mode = if upper { 2u64 } else { 1u64 }
+    if is_f32 { mode += 4u64 }
+    let p = match f.precision() {
+        Some(p) => p as u64
+        None => 18446744073709551615u64
+    }
+    fmt_float_spec(v, mode, p, f)
+}
+
+/// `{:x}`：小文字の16進表記
+@lang("LowerHex")
+pub trait LowerHex {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+/// `{:X}`：大文字の16進表記
+@lang("UpperHex")
+pub trait UpperHex {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+/// `{:b}`：2進表記
+@lang("Binary")
+pub trait Binary {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+/// `{:o}`：8進表記
+@lang("Octal")
+pub trait Octal {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+/// `{:e}`：指数表記（小文字の e）
+@lang("LowerExp")
+pub trait LowerExp {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+/// `{:E}`：指数表記（大文字の E）
+@lang("UpperExp")
+pub trait UpperExp {
+    fn fmt(&self, f: &mut Formatter) -> Result
+}
+
+impl['a, T: LowerHex] LowerHex for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { LowerHex.fmt(*self, f) }
+}
+impl['a, T: UpperHex] UpperHex for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { UpperHex.fmt(*self, f) }
+}
+impl['a, T: Binary] Binary for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Binary.fmt(*self, f) }
+}
+impl['a, T: Octal] Octal for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { Octal.fmt(*self, f) }
+}
+impl['a, T: LowerExp] LowerExp for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { LowerExp.fmt(*self, f) }
+}
+impl['a, T: UpperExp] UpperExp for &'a T {
+    fn fmt(&self, f: &mut Formatter) -> Result { UpperExp.fmt(*self, f) }
+}
+impl LowerExp for f64 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_exp(*self, false, false, f) }
+}
+impl UpperExp for f64 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_exp(*self, true, false, f) }
+}
+impl LowerExp for f32 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_exp(*self as f64, false, true, f) }
+}
+impl UpperExp for f32 {
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_exp(*self as f64, true, true, f) }
 }
 
 impl Display for f64 {
@@ -244,9 +549,9 @@ impl Display for f64 {
 impl Debug for f64 {
     fn fmt(&self, f: &mut Formatter) -> Result {
         fmt_f64(*self, f)?
-        // 整数値でも浮動小数点であることが分かるよう .0 を付ける
+        // 整数値でも浮動小数点であることが分かるよう .0 を付ける（精度の指定がなければ）
         let v = *self
-        if v == std.intrinsics.floor_f64(v) && v < 1e16 && v > -1e16 { f.write_str(".0")? }
+        if f.precision().is_none() && v == std.intrinsics.floor_f64(v) && v < 1e16 && v > -1e16 { f.write_str(".0")? }
         Ok(())
     }
 }

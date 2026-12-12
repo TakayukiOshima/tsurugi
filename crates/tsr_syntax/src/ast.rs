@@ -81,6 +81,16 @@ pub enum ItemKind {
 #[derive(Clone, Debug)]
 pub struct Generics {
     pub params: Vec<GenericParam>,
+    /// where 節の述語
+    pub where_preds: Vec<WherePred>,
+    pub span: Span,
+}
+
+/// where 節の述語 `型: 境界 + 境界`（型は型引数に限らない：`I.Item: Debug`、`Vec[T]: Clone`）
+#[derive(Clone, Debug)]
+pub struct WherePred {
+    pub ty: Type,
+    pub bounds: Vec<Path>,
     pub span: Span,
 }
 
@@ -174,6 +184,8 @@ pub struct TraitDef {
     pub generics: Generics,
     pub supertraits: Vec<Path>,
     pub items: Vec<Item>,
+    /// `unsafe trait`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +194,8 @@ pub struct ImplDef {
     pub trait_: Option<Path>,
     pub self_ty: Type,
     pub items: Vec<Item>,
+    /// `unsafe impl`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +244,8 @@ pub enum GenericArg {
     Type(Type),
     Lifetime(Ident),
     Const(Expr),
+    /// 関連型の束縛 `Item = T`（境界の中でのみ使える：`I: Iterator[Item = T]`）
+    Binding(Ident, Type),
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +302,10 @@ pub enum PatKind {
     Ref { mutable: bool, inner: Box<Pat> },
     Or(Vec<Pat>),
     Rest,
+    /// 配列・スライスのパターン `[a, b, rest @ ..]`（要素に `..` を1つまで含む）
+    Slice(Vec<Pat>),
+    /// 束縛して、さらにパターンで照合する `name @ pat`
+    Bind { name: Ident, mutable: bool, sub: Box<Pat> },
 }
 
 // ---------------- expressions ----------------
@@ -300,7 +320,8 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Let { pat: Pat, ty: Option<Type>, init: Option<Expr>, span: Span },
+    /// `let p = e else { … }` の else ブロックは els（発散しなければならない）
+    Let { pat: Pat, ty: Option<Type>, init: Option<Expr>, els: Option<Block>, span: Span },
     Expr { expr: Expr, semi: bool },
     Assign { lhs: Expr, op: Option<BinOp>, rhs: Expr, span: Span },
     Item(Item),
@@ -419,6 +440,14 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, Type),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    /// `if let p = e { … } else …`
+    IfLet { pat: Pat, scrut: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    /// `while let p = e { … }`
+    WhileLet { pat: Pat, scrut: Box<Expr>, body: Block },
+    /// `let p = e`：if・while の条件の `&&` の項としてだけ書ける（let チェーン。§5）
+    Let { pat: Pat, scrut: Box<Expr> },
+    /// ラベル付きのループ `'a: loop { … }`（中身は Loop・While・WhileLet・For）
+    Labeled(Ident, Box<Expr>),
     Match { scrut: Box<Expr>, arms: Vec<MatchArm> },
     Loop(Block),
     While { cond: Box<Expr>, body: Block },
@@ -426,8 +455,8 @@ pub enum ExprKind {
     Block(Block),
     Unsafe(Block),
     Comptime(Block),
-    Break(Option<Box<Expr>>),
-    Continue,
+    Break(Option<Ident>, Option<Box<Expr>>),
+    Continue(Option<Ident>),
     Return(Option<Box<Expr>>),
     StructLit { path: Box<Expr>, fields: Vec<(Ident, Expr)>, base: Option<Box<Expr>> },
     Tuple(Vec<Expr>),
@@ -435,7 +464,8 @@ pub enum ExprKind {
     ArrayRepeat(Box<Expr>, Box<Expr>),
     Try(Box<Expr>),
     Range { lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, inclusive: bool },
-    Closure { params: Vec<ClosureParam>, ret: Option<Type>, body: Box<Expr> },
+    /// `move` を付けたクロージャは捕捉する変数をすべて値で取り込む
+    Closure { params: Vec<ClosureParam>, ret: Option<Type>, body: Box<Expr>, is_move: bool },
     Await(Box<Expr>),
     /// match の腕などに書かれた代入（値は ()）
     Assign { lhs: Box<Expr>, op: Option<BinOp>, rhs: Box<Expr> },

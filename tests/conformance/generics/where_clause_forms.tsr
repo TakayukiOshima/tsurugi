@@ -1,0 +1,32 @@
+// expect: ok
+// §8.1 where 節の書き方：改行・末尾のカンマ・関連型のパスを主語にする述語
+use std.fmt.Debug
+fn a[I, T](it: I) -> Vec[T]
+where
+    I: Iterator[Item = T],
+    T: Clone + Debug,
+{
+    let mut it = it
+    let mut v = Vec.new()
+    while let Some(x) = it.next() {
+        v.push(x.clone())
+    }
+    v
+}
+fn b[I: Iterator](it: I) -> String where I.Item: Debug {
+    let mut it = it
+    format("{:?}", it.next())
+}
+struct P[T] where T: Clone { x: T }
+enum E[T] where T: Debug { A(T), B }
+trait Show where Self: Debug {
+    fn show(&self) -> String { format("{:?}", self) }
+}
+impl Show for i32 {}
+fn main() {
+    let v: Vec[i32] = a(Vec.from_slice(&[1, 2]).into_iter())
+    let _ = b(v.into_iter())
+    let _ = P { x: 1 }
+    let _: E[i32] = E.B
+    let _ = 3.show()
+}

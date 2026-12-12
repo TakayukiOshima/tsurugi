@@ -1,0 +1,10 @@
+// expect: error E3016
+// §13.6 make_contiguous が返すスライスは VecDeque を可変で借りるので、使い終わるまで VecDeque を使えない
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[i32] = VecDeque.new()
+    d.push_back(1)
+    let s = d.make_contiguous()
+    d.push_front(0)
+    s[0] = 2
+}

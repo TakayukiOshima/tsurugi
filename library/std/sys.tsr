@@ -12,6 +12,7 @@ extern "C" {
     pub fn tsr_get_hook() -> *const u8
     pub fn tsr_print_backtrace()
     pub fn tsr_fmt_f64(v: f64, buf: *mut u8) -> usize
+    pub fn tsr_fmt_f64_spec(v: f64, mode: u64, prec: u64, buf: *mut u8, cap: usize) -> usize
     pub fn tsr_argc() -> usize
     pub fn tsr_argv(i: usize, len: *mut usize) -> *const u8
     pub fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) -> *const u8
@@ -35,6 +36,14 @@ extern "C" {
     pub fn tsr_file_close(fd: i32) -> i32
     pub fn tsr_write_file_private(path: *const u8, path_len: usize, data: *const u8, len: usize) -> i32
     pub fn tsr_alloc_failed(size: usize) -> !
+    // スレッド（std.thread・std.sync）
+    pub fn tsr_thread_spawn(f: *const u8, arg: *mut u8) -> u64
+    pub fn tsr_thread_join(h: u64) -> i32
+    pub fn tsr_futex_wait(addr: *mut u32, expected: u32)
+    pub fn tsr_futex_wake(addr: *mut u32, n: u32)
+    pub fn tsr_sleep_ns(ns: u64)
+    pub fn tsr_thread_yield()
+    pub fn tsr_cpu_count() -> u64
     // libm（std.math から使う）
     pub fn exp(x: f64) -> f64
     pub fn log(x: f64) -> f64

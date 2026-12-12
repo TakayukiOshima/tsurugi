@@ -1,5 +1,17 @@
 // 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。
 
+impl std.fmt.LowerHex for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -50,6 +62,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i8] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i8] {
+    fn next_back(&mut self) -> Option[i8] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i8] {
+    fn next_back(&mut self) -> Option[i8] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i8.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i8] for i8 {
+    fn sum[I: std.iter.Iterator[Item = i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i8] for i8 {
+    fn sum[I: std.iter.Iterator[Item = &'a i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i8] for i8 {
+    fn product[I: std.iter.Iterator[Item = i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i8] for i8 {
+    fn product[I: std.iter.Iterator[Item = &'a i8]](mut it: I) -> i8 {
+        let mut acc: i8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i8 {
@@ -106,6 +184,18 @@ impl i8 {
     pub fn abs(self) -> i8 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -156,6 +246,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i16] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i16] {
+    fn next_back(&mut self) -> Option[i16] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i16] {
+    fn next_back(&mut self) -> Option[i16] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i16.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i16] for i16 {
+    fn sum[I: std.iter.Iterator[Item = i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i16] for i16 {
+    fn sum[I: std.iter.Iterator[Item = &'a i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i16] for i16 {
+    fn product[I: std.iter.Iterator[Item = i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i16] for i16 {
+    fn product[I: std.iter.Iterator[Item = &'a i16]](mut it: I) -> i16 {
+        let mut acc: i16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i16 {
@@ -212,6 +368,18 @@ impl i16 {
     pub fn abs(self) -> i16 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -262,6 +430,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i32] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i32] {
+    fn next_back(&mut self) -> Option[i32] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i32] {
+    fn next_back(&mut self) -> Option[i32] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i32.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i32] for i32 {
+    fn sum[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i32] for i32 {
+    fn sum[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i32] for i32 {
+    fn product[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i32] for i32 {
+    fn product[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32 {
+        let mut acc: i32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i32 {
@@ -318,6 +552,18 @@ impl i32 {
     pub fn abs(self) -> i32 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -368,6 +614,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i64] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i64] {
+    fn next_back(&mut self) -> Option[i64] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i64] {
+    fn next_back(&mut self) -> Option[i64] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i64.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i64] for i64 {
+    fn sum[I: std.iter.Iterator[Item = i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i64] for i64 {
+    fn sum[I: std.iter.Iterator[Item = &'a i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i64] for i64 {
+    fn product[I: std.iter.Iterator[Item = i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i64] for i64 {
+    fn product[I: std.iter.Iterator[Item = &'a i64]](mut it: I) -> i64 {
+        let mut acc: i64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i64 {
@@ -424,6 +736,18 @@ impl i64 {
     pub fn abs(self) -> i64 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for i128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 8, false, f) }
+}
 impl std.fmt.Display for i128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
 }
@@ -474,6 +798,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i128] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[i128] {
+    fn next_back(&mut self) -> Option[i128] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[i128] {
+    fn next_back(&mut self) -> Option[i128] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < i128.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[i128] for i128 {
+    fn sum[I: std.iter.Iterator[Item = i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a i128] for i128 {
+    fn sum[I: std.iter.Iterator[Item = &'a i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[i128] for i128 {
+    fn product[I: std.iter.Iterator[Item = i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a i128] for i128 {
+    fn product[I: std.iter.Iterator[Item = &'a i128]](mut it: I) -> i128 {
+        let mut acc: i128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for i128 {
@@ -530,6 +920,18 @@ impl i128 {
     pub fn abs(self) -> i128 { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) }
+}
+impl std.fmt.Binary for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 2, false, f) }
+}
+impl std.fmt.Octal for isize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 8, false, f) }
+}
 impl std.fmt.Display for isize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
@@ -580,6 +982,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[isize] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[isize] {
+    fn next_back(&mut self) -> Option[isize] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[isize] {
+    fn next_back(&mut self) -> Option[isize] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < isize.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[isize] for isize {
+    fn sum[I: std.iter.Iterator[Item = isize]](mut it: I) -> isize {
+        let mut acc: isize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a isize] for isize {
+    fn sum[I: std.iter.Iterator[Item = &'a isize]](mut it: I) -> isize {
+        let mut acc: isize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[isize] for isize {
+    fn product[I: std.iter.Iterator[Item = isize]](mut it: I) -> isize {
+        let mut acc: isize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a isize] for isize {
+    fn product[I: std.iter.Iterator[Item = &'a isize]](mut it: I) -> isize {
+        let mut acc: isize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for isize {
@@ -636,6 +1104,18 @@ impl isize {
     pub fn abs(self) -> isize { if self < 0 { -self } else { self } }
 }
 
+impl std.fmt.LowerHex for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u8 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u8 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -686,6 +1166,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u8] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u8] {
+    fn next_back(&mut self) -> Option[u8] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u8] {
+    fn next_back(&mut self) -> Option[u8] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u8.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u8] for u8 {
+    fn sum[I: std.iter.Iterator[Item = u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u8] for u8 {
+    fn sum[I: std.iter.Iterator[Item = &'a u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u8] for u8 {
+    fn product[I: std.iter.Iterator[Item = u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u8] for u8 {
+    fn product[I: std.iter.Iterator[Item = &'a u8]](mut it: I) -> u8 {
+        let mut acc: u8 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u8 {
@@ -741,6 +1287,18 @@ impl u8 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u16 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u16 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -791,6 +1349,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u16] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u16] {
+    fn next_back(&mut self) -> Option[u16] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u16] {
+    fn next_back(&mut self) -> Option[u16] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u16.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u16] for u16 {
+    fn sum[I: std.iter.Iterator[Item = u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u16] for u16 {
+    fn sum[I: std.iter.Iterator[Item = &'a u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u16] for u16 {
+    fn product[I: std.iter.Iterator[Item = u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u16] for u16 {
+    fn product[I: std.iter.Iterator[Item = &'a u16]](mut it: I) -> u16 {
+        let mut acc: u16 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u16 {
@@ -846,6 +1470,18 @@ impl u16 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u32 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u32 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -896,6 +1532,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u32] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u32] {
+    fn next_back(&mut self) -> Option[u32] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u32] {
+    fn next_back(&mut self) -> Option[u32] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u32.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u32] for u32 {
+    fn sum[I: std.iter.Iterator[Item = u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u32] for u32 {
+    fn sum[I: std.iter.Iterator[Item = &'a u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u32] for u32 {
+    fn product[I: std.iter.Iterator[Item = u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u32] for u32 {
+    fn product[I: std.iter.Iterator[Item = &'a u32]](mut it: I) -> u32 {
+        let mut acc: u32 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u32 {
@@ -951,6 +1653,18 @@ impl u32 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u64 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u64 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -1001,6 +1715,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u64] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u64] {
+    fn next_back(&mut self) -> Option[u64] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u64] {
+    fn next_back(&mut self) -> Option[u64] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u64.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u64] for u64 {
+    fn sum[I: std.iter.Iterator[Item = u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u64] for u64 {
+    fn sum[I: std.iter.Iterator[Item = &'a u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u64] for u64 {
+    fn product[I: std.iter.Iterator[Item = u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u64] for u64 {
+    fn product[I: std.iter.Iterator[Item = &'a u64]](mut it: I) -> u64 {
+        let mut acc: u64 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u64 {
@@ -1056,6 +1836,18 @@ impl u64 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) }
+}
+impl std.fmt.Binary for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 2, false, f) }
+}
+impl std.fmt.Octal for u128 {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as u128 as u128, 8, false, f) }
+}
 impl std.fmt.Display for u128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
 }
@@ -1106,6 +1898,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u128] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[u128] {
+    fn next_back(&mut self) -> Option[u128] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[u128] {
+    fn next_back(&mut self) -> Option[u128] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < u128.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[u128] for u128 {
+    fn sum[I: std.iter.Iterator[Item = u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a u128] for u128 {
+    fn sum[I: std.iter.Iterator[Item = &'a u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[u128] for u128 {
+    fn product[I: std.iter.Iterator[Item = u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a u128] for u128 {
+    fn product[I: std.iter.Iterator[Item = &'a u128]](mut it: I) -> u128 {
+        let mut acc: u128 = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for u128 {
@@ -1161,6 +2019,18 @@ impl u128 {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.fmt.LowerHex for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) }
+}
+impl std.fmt.UpperHex for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) }
+}
+impl std.fmt.Binary for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 2, false, f) }
+}
+impl std.fmt.Octal for usize {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_radix(*self as usize as u128, 8, false, f) }
+}
 impl std.fmt.Display for usize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
@@ -1211,6 +2081,72 @@ impl std.iter.Iterator for std.ops.RangeInclusive[usize] {
             self.start = v + 1
         }
         Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[usize] {
+    fn next_back(&mut self) -> Option[usize] {
+        if self.start < self.end {
+            self.end = self.end - 1
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[usize] {
+    fn next_back(&mut self) -> Option[usize] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < usize.MAX { self.start = v + 1 } else { self.end = v - 1 }
+        } else {
+            self.end = v - 1
+        }
+        Some(v)
+    }
+}
+impl std.iter.Sum[usize] for usize {
+    fn sum[I: std.iter.Iterator[Item = usize]](mut it: I) -> usize {
+        let mut acc: usize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a usize] for usize {
+    fn sum[I: std.iter.Iterator[Item = &'a usize]](mut it: I) -> usize {
+        let mut acc: usize = 0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[usize] for usize {
+    fn product[I: std.iter.Iterator[Item = usize]](mut it: I) -> usize {
+        let mut acc: usize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a usize] for usize {
+    fn product[I: std.iter.Iterator[Item = &'a usize]](mut it: I) -> usize {
+        let mut acc: usize = 1
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
     }
 }
 impl std.str.FromStr for usize {
@@ -1266,6 +2202,51 @@ impl usize {
     pub fn to_string(self) -> String { format("{}", self) }
 }
 
+impl std.iter.Sum[f64] for f64 {
+    fn sum[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a f64] for f64 {
+    fn sum[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[f64] for f64 {
+    fn product[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a f64] for f64 {
+    fn product[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64 {
+        let mut acc: f64 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
+}
+
 impl std.clone.Clone for f64 {
     fn clone(&self) -> f64 { *self }
 }
@@ -1295,6 +2276,51 @@ impl f64 {
     pub fn to_bits(self) -> u64 { std.math.f64_to_bits(self) }
     pub fn from_bits(b: u64) -> f64 { std.math.f64_from_bits(b) }
     pub fn to_string(self) -> String { format("{}", self) }
+}
+
+impl std.iter.Sum[f32] for f32 {
+    fn sum[I: std.iter.Iterator[Item = f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a f32] for f32 {
+    fn sum[I: std.iter.Iterator[Item = &'a f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 0.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc + *x
+                None => return acc
+            }
+        }
+    }
+}
+impl std.iter.Product[f32] for f32 {
+    fn product[I: std.iter.Iterator[Item = f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * x
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Product[&'a f32] for f32 {
+    fn product[I: std.iter.Iterator[Item = &'a f32]](mut it: I) -> f32 {
+        let mut acc: f32 = 1.0
+        loop {
+            match it.next() {
+                Some(x) => acc = acc * *x
+                None => return acc
+            }
+        }
+    }
 }
 
 impl std.clone.Clone for f32 {
@@ -1367,7 +2393,59 @@ impl std.default.Default for () {
 impl char {
     pub fn is_digit(self) -> bool { self >= '0' && self <= '9' }
     pub fn is_alphabetic(self) -> bool { (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z') }
-    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\n' || self == '\t' || self == '\r' }
+    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\n' || self == '\t' || self == '\r' || self == '\u{B}' || self == '\u{C}' }
     pub fn to_digit(self) -> Option[u32] { if self.is_digit() { Some((self as u32) - 48u32) } else { None } }
+    /// 数字（`0`〜`9`）か英字か
+    pub fn is_alphanumeric(self) -> bool { self.is_alphabetic() || self.is_digit() }
+    /// 数字（`0`〜`9`）か
+    pub fn is_numeric(self) -> bool { self.is_digit() }
+    /// 英大文字（`A`〜`Z`）か
+    pub fn is_uppercase(self) -> bool { self >= 'A' && self <= 'Z' }
+    /// 英小文字（`a`〜`z`）か
+    pub fn is_lowercase(self) -> bool { self >= 'a' && self <= 'z' }
+    /// 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
+    pub fn is_control(self) -> bool { let v = self as u32; v < 32u32 || (v >= 127u32 && v < 160u32) }
+    /// ASCII（U+0000〜U+007F）か
+    pub fn is_ascii(self) -> bool { (self as u32) < 128u32 }
+    pub fn is_ascii_digit(self) -> bool { self >= '0' && self <= '9' }
+    pub fn is_ascii_alphabetic(self) -> bool { self.is_ascii_uppercase() || self.is_ascii_lowercase() }
+    pub fn is_ascii_alphanumeric(self) -> bool { self.is_ascii_alphabetic() || self.is_ascii_digit() }
+    pub fn is_ascii_uppercase(self) -> bool { self >= 'A' && self <= 'Z' }
+    pub fn is_ascii_lowercase(self) -> bool { self >= 'a' && self <= 'z' }
+    pub fn is_ascii_hexdigit(self) -> bool { self.is_ascii_digit() || (self >= 'a' && self <= 'f') || (self >= 'A' && self <= 'F') }
+    /// ASCII の空白（空白・タブ・改行・改ページ・復帰）か
+    pub fn is_ascii_whitespace(self) -> bool { self == ' ' || self == '\t' || self == '\n' || self == '\u{C}' || self == '\r' }
+    /// ASCII の記号（`!`〜`/`、`:`〜`@`、`[`〜`` ` ``、`{`〜`~`）か
+    pub fn is_ascii_punctuation(self) -> bool { self.is_ascii_graphic() && !self.is_ascii_alphanumeric() }
+    /// ASCII の図形文字（`!`〜`~`）か
+    pub fn is_ascii_graphic(self) -> bool { self >= '!' && self <= '~' }
+    pub fn is_ascii_control(self) -> bool { let v = self as u32; v < 32u32 || v == 127u32 }
+    /// ASCII の小文字なら大文字に、それ以外はそのまま
+    pub fn to_ascii_uppercase(self) -> char { if self.is_ascii_lowercase() { ((self as u32) - 32u32) as u8 as char } else { self } }
+    /// ASCII の大文字なら小文字に、それ以外はそのまま
+    pub fn to_ascii_lowercase(self) -> char { if self.is_ascii_uppercase() { ((self as u32) + 32u32) as u8 as char } else { self } }
+    /// ASCII の大文字・小文字を区別せずに等しいか
+    pub fn eq_ignore_ascii_case(self, other: char) -> bool { self.to_ascii_lowercase() == other.to_ascii_lowercase() }
+    /// 基数 radix（2〜36）の数字としての値
+    pub fn to_digit_radix(self, radix: u32) -> Option[u32] {
+        let v = self as u32
+        let d = if self >= '0' && self <= '9' { v - 48u32 } else if self >= 'a' && self <= 'z' { v - 87u32 } else if self >= 'A' && self <= 'Z' { v - 55u32 } else { return None }
+        if d < radix { Some(d) } else { None }
+    }
+    /// 値 d の基数 radix（2〜36）の数字。d が radix 以上なら None
+    pub fn from_digit(d: u32, radix: u32) -> Option[char] {
+        if d >= radix || radix > 36u32 { return None }
+        if d < 10u32 { Some((d + 48u32) as u8 as char) } else { Some((d + 87u32) as u8 as char) }
+    }
+    /// Unicode スカラー値なら char にする（サロゲートと U+10FFFF を超える値は None）
+    pub fn from_u32(v: u32) -> Option[char] {
+        if v > 1114111u32 || (v >= 55296u32 && v <= 57343u32) { return None }
+        // SAFETY: サロゲートと範囲外の値を除いたので、有効な Unicode スカラー値である
+        Some(unsafe { std.intrinsics.transmute[u32, char](v) })
+    }
+    /// UTF-8 で表したときのバイト数
+    pub fn len_utf8(self) -> usize { let v = self as u32; if v < 128u32 { 1 } else if v < 2048u32 { 2 } else if v < 65536u32 { 3 } else { 4 } }
+    /// 1文字の文字列
+    pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }
 

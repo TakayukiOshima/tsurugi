@@ -1,0 +1,4 @@
+// expect: error E2005
+// N * M = 6 は N・M が決まらない
+fn two[comptime N: usize, comptime M: usize](a: [N * M]i32) -> usize { N }
+fn main() { let _ = two([0; 6]) }

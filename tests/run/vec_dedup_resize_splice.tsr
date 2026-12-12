@@ -1,0 +1,104 @@
+// Vec.dedup・dedup_by・dedup_by_key・resize・resize_with・swap_remove・retain_mut・splice（§13.6）
+fn strs(xs: &[]&str) -> Vec[String] { xs.iter().map(|s| s.to_string()).collect() }
+
+fn main() {
+    // dedup：連続する等しい要素を1つに（離れた重複は残る）
+    let mut a = [1, 1, 2, 3, 3, 3, 1, 4, 4].to_vec()
+    a.dedup()
+    println("{:?}", a)
+    let mut s = strs(&["a", "a", "b", "b", "a"])
+    s.dedup()
+    println("{:?}", s)
+    let mut e: Vec[i32] = Vec.new()
+    e.dedup()
+    let mut one = [5].to_vec()
+    one.dedup()
+    let mut same = [7, 7, 7, 7].to_vec()
+    same.dedup()
+    println("{:?} {:?} {:?}", e, one, same)
+
+    // dedup_by_key：キーが等しい連続要素をまとめる
+    let mut b = [10, 11, 20, 25, 31, 39, 40].to_vec()
+    b.dedup_by_key(|x| *x / 10)
+    println("{:?}", b)
+    let mut w = strs(&["Apple", "avocado", "Banana", "blueberry", "cherry", "Cranberry"])
+    w.dedup_by_key(|s| s.to_lowercase().chars().next())
+    println("{:?}", w)
+
+    // dedup_by：直前に残した要素を書き換えられる（連続する同じ文字の数を数える）
+    let mut runs: Vec[(char, i32)] = "aaabccdddd".chars().map(|c| (c, 1)).collect()
+    runs.dedup_by(|cur, prev| {
+        if cur.0 == prev.0 {
+            prev.1 += cur.1
+            true
+        } else { false }
+    })
+    println("{:?}", runs)
+
+    // resize・resize_with
+    let mut r = [1, 2].to_vec()
+    r.resize(5, 0)
+    println("{:?}", r)
+    r.resize(3, 9)
+    println("{:?}", r)
+    r.resize(3, 9)
+    println("{:?}", r)
+    let mut rs = strs(&["x"])
+    rs.resize(4, String.from("pad"))
+    println("{:?}", rs)
+    rs.resize(1, String.from("unused"))
+    println("{:?}", rs)
+    let mut n = 0
+    let mut rw: Vec[i32] = Vec.new()
+    rw.resize_with(4, || { n += 1; n * n })
+    println("{:?}", rw)
+    rw.resize_with(2, || 0)
+    println("{:?}", rw)
+
+    // swap_remove：末尾の要素が空いた位置へ来る
+    let mut sw = strs(&["a", "b", "c", "d", "e"])
+    println("{} {:?}", sw.swap_remove(1), sw)
+    println("{} {:?}", sw.swap_remove(3), sw)
+    println("{} {:?}", sw.swap_remove(0), sw)
+    let mut last = [1].to_vec()
+    println("{} {:?}", last.swap_remove(0), last)
+
+    // retain_mut：残す要素を書き換えながら選ぶ
+    let mut rm = [1, 2, 3, 4, 5, 6].to_vec()
+    rm.retain_mut(|x| {
+        *x *= 10
+        *x % 20 != 0
+    })
+    println("{:?}", rm)
+    let mut names = strs(&["ann", "bob", "cy"])
+    names.retain_mut(|s| {
+        s.push('!')
+        s.len() > 3
+    })
+    println("{:?}", names)
+
+    // splice：範囲を置き換え、取り除いた要素を返す
+    let mut sp = [1, 2, 3, 4, 5].to_vec()
+    let removed: Vec[i32] = sp.splice(1..3, [20, 30, 40].to_vec()).collect()
+    println("{:?} {:?}", removed, sp)
+    // 文として：取り除いた要素は捨てる
+    sp.splice(..2, 0..0)
+    println("{:?}", sp)
+    // 空の範囲に挿入
+    let gone = sp.splice(1..1, [7, 8].to_vec()).count()
+    println("{} {:?}", gone, sp)
+    // 末尾へ・全体を置き換え・反復子から
+    sp.splice(sp.len().., [99].to_vec())
+    println("{:?}", sp)
+    let all: Vec[i32] = sp.splice(.., (1..4).map(|x| x * 100)).rev().collect()
+    println("{:?} {:?}", all, sp)
+    let mut ss = strs(&["a", "b", "c", "d"])
+    {
+        let mut it = ss.splice(1..=2, strs(&["X"]))
+        println("{} {:?}", it.len(), it.next())
+    }
+    println("{:?}", ss)
+    let mut it2 = ss.splice(0..1, strs(&["P", "Q"]))
+    ss.push(String.from("after"))
+    println("{:?} {:?}", it2.next(), ss)
+}

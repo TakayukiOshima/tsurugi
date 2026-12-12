@@ -1,0 +1,6 @@
+// expect: ok
+// 続く条件が偽なら値は移っていないので、else で元の値を使える
+fn f(o: Option[String]) -> String {
+    if let Some(s) = o && s.len() > 3 { s } else { format("{:?}", o) }
+}
+fn main() { println("{}", f(Some("hi".to_string()))) }

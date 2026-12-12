@@ -156,6 +156,31 @@ impl[T] Vec[T] {
         self.len = at
         r
     }
+    /// 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
+    pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I) {
+        for x in items { self.push(x) }
+    }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。
+    /// 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。
+    /// 範囲が長さを超えるとパニック
+    @track_caller
+    pub fn drain['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> Drain['a, T] {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("Vec.drain: range {}..{} out of bounds for length {}", a, b, self.len) }
+        let tail_len = self.len - b
+        // 反復子が生きている間、len を a にしておく（反復子が手放されずに忘れられても、範囲と後ろの要素は二重に drop されない）
+        self.len = a
+        Drain { vec: self, idx: a, end: b, tail: b, tail_len: tail_len }
+    }
     /// 先頭の n 個の要素を取り除く
     pub fn drain_front(&mut self, n: usize) {
         let m = if n < self.len { n } else { self.len }
@@ -170,17 +195,124 @@ impl[T] Vec[T] {
         }
         self.len -= m
     }
+}
+
+impl[T] Vec[T] {
     /// f が true を返す要素だけを残す（順序は保つ）
-    pub fn retain(&mut self, f: fn(&T) -> bool) {
+    pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F) {
+        let mut keep = 0usize
         let mut i = 0usize
         while i < self.len {
-            if f(&self.as_slice()[i]) { i += 1 } else { let _ = self.remove(i) }
+            if f(&self[i]) {
+                if i != keep { self.swap(i, keep) }
+                keep += 1
+            }
+            i += 1
+        }
+        self.truncate(keep)
+    }
+    /// 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素のうち f が true を返すものを取り除いて
+    /// 先頭から返す反復子。残す要素は順序を保って前へ詰める。f は要素を `&mut` で受け取るので、残す要素を
+    /// 書き換えられる。反復子が進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+    @track_caller
+    pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> ExtractIf['a, T, F] {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("Vec.extract_if: range {}..{} out of bounds for length {}", a, b, self.len) }
+        let old_len = self.len
+        // 反復子が生きている間、len を 0 にしておく（反復子が手放されずに忘れられても二重に drop されない）
+        self.len = 0
+        ExtractIf { vec: self, idx: a, end: b, del: 0, old_len: old_len, pred: f }
+    }
+    /// f が true を返す要素だけを残す（順序は保つ）。f は要素を `&mut` で受け取るので、残す要素を書き換えられる
+    pub fn retain_mut[F: FnMut(&mut T) -> bool](&mut self, mut f: F) {
+        let mut keep = 0usize
+        let mut i = 0usize
+        while i < self.len {
+            if f(&mut self[i]) {
+                if i != keep { self.swap(i, keep) }
+                keep += 1
+            }
+            i += 1
+        }
+        self.truncate(keep)
+    }
+    /// 添字 index の要素を取り除いて返し、空いた位置へ末尾の要素を移す（O(1)、順序は保たない）。範囲外ならパニック
+    @track_caller
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        if index >= self.len { panic("swap_remove index (is {}) should be < len (is {})", index, self.len) }
+        let last = self.len - 1
+        if index != last { self.swap(index, last) }
+        match self.pop() {
+            Some(x) => x
+            None => panic("unreachable")
         }
     }
-    /// 比較関数で並べ替える（安定）
-    pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering) {
-        self.as_mut_slice().sort_by(cmp)
+    /// 連続する要素のうち、same(今の要素, 直前に残した要素) が true を返すものを取り除く（最初の1つを残す）。
+    /// same は両方を `&mut` で受け取る
+    pub fn dedup_by[F: FnMut(&mut T, &mut T) -> bool](&mut self, mut same: F) {
+        let n = self.len
+        if n < 2 { return }
+        let mut w = 1usize
+        let mut r = 1usize
+        while r < n {
+            let dup = {
+                let (left, right) = self.as_mut_slice().split_at_mut(r)
+                same(&mut right[0], &mut left[w - 1])
+            }
+            if !dup {
+                if r != w { self.swap(r, w) }
+                w += 1
+            }
+            r += 1
+        }
+        self.truncate(w)
     }
+    /// 連続する要素のうち、key の値が等しいものを取り除く（最初の1つを残す）
+    pub fn dedup_by_key[K: std.cmp.Eq, F: FnMut(&mut T) -> K](&mut self, mut key: F) {
+        self.dedup_by(|a, b| key(a) == key(b))
+    }
+    /// 長さを n にする。短くするときは末尾を drop し、長くするときは f() の値を末尾に足す
+    pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F) {
+        if n <= self.len {
+            self.truncate(n)
+            return
+        }
+        self.reserve(n - self.len)
+        while self.len < n { self.push(f()) }
+    }
+    /// 範囲 r の要素を取り除いて replace_with の要素に置き換え、取り除いた要素を先頭から値で返す反復子 `Splice` にする。
+    /// 置き換えは呼んだ時点で終わり、反復子は元の Vec を借りない。範囲が長さを超えるとパニック
+    @track_caller
+    pub fn splice[R: std.ops.RangeBounds[usize], I: std.iter.IntoIterator[Item = T]](&mut self, r: R, replace_with: I) -> Splice[T] {
+        let a = match r.start_bound() {
+            std.ops.Bound.Included(x) => *x
+            std.ops.Bound.Excluded(x) => *x + 1
+            std.ops.Bound.Unbounded => 0
+        }
+        let b = match r.end_bound() {
+            std.ops.Bound.Included(x) => *x + 1
+            std.ops.Bound.Excluded(x) => *x
+            std.ops.Bound.Unbounded => self.len
+        }
+        if !(a <= b && b <= self.len) { panic("Vec.splice: range {}..{} out of bounds for length {}", a, b, self.len) }
+        let mut tail = self.split_off(b)
+        let removed = self.split_off(a)
+        self.extend(replace_with)
+        self.append(&mut tail)
+        Splice { it: removed.into_iter() }
+    }
+    /// 比較関数で並べ替える（安定）
+    pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F) { self.as_mut_slice().sort_by(cmp) }
+    pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F) { self.as_mut_slice().sort_by_key(key) }
 }
 
 impl[T: std.clone.Clone] Vec[T] {
@@ -195,6 +327,16 @@ impl[T: std.clone.Clone] Vec[T] {
         v.extend_from_slice(s)
         v
     }
+    /// 長さを n にする。短くするときは末尾を drop し、長くするときは value の複製を末尾に足す（最後の1つには value そのものを移す）
+    pub fn resize(&mut self, n: usize, value: T) {
+        if n <= self.len {
+            self.truncate(n)
+            return
+        }
+        self.reserve(n - self.len)
+        while self.len + 1 < n { self.push(value.clone()) }
+        self.push(value)
+    }
     pub fn repeat_value(value: T, n: usize) -> Vec[T] {
         let mut v = Vec.with_capacity(n)
         let mut i = 0usize
@@ -208,6 +350,10 @@ impl[T: std.clone.Clone] Vec[T] {
 
 impl[T: std.cmp.Eq] Vec[T] {
     pub fn contains(&self, x: &T) -> bool { self.as_slice().contains(x) }
+    /// 連続する等しい要素を1つにまとめる（最初の1つを残す）
+    pub fn dedup(&mut self) {
+        self.dedup_by(|a, b| *a == *b)
+    }
 }
 
 impl[T: std.cmp.Ord] Vec[T] {
@@ -237,6 +383,10 @@ impl[T] std.ops.Deref for Vec[T] {
     fn deref(&self) -> &[]T { self.as_slice() }
 }
 
+impl[T] std.ops.DerefMut for Vec[T] {
+    fn deref_mut(&mut self) -> &mut []T { self.as_mut_slice() }
+}
+
 impl[T] std.ops.Index[usize] for Vec[T] {
     type Output = T
     fn index(&self, i: usize) -> &T { &self.as_slice()[i] }
@@ -247,6 +397,44 @@ impl[T] std.ops.IndexMut[usize] for Vec[T] {
 impl[T] std.ops.Index[std.ops.Range[usize]] for Vec[T] {
     type Output = []T
     fn index(&self, r: std.ops.Range[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.Range[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeTo[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T { &mut self.as_mut_slice()[r] }
+}
+impl[T] std.ops.Index[std.ops.RangeFull] for Vec[T] {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFull) -> &[]T { &self.as_slice()[r] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFull] for Vec[T] {
+    fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T { &mut self.as_mut_slice()[r] }
 }
 
 impl[T: std.clone.Clone] std.clone.Clone for Vec[T] {
@@ -294,6 +482,15 @@ impl[T] std.iter.Iterator for IntoIter[T] {
     }
 }
 
+impl[T] std.iter.DoubleEndedIterator for IntoIter[T] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.pos >= self.len { return None }
+        self.len -= 1
+        // SAFETY: pos..len は未読み出しの初期化済みの要素で、len を減らすので drop でもう一度読まない
+        unsafe { Some(std.intrinsics.ptr_read(self.ptr.add(self.len) as *const T)) }
+    }
+}
+
 impl[T] std.ops.Drop for IntoIter[T] {
     fn drop(&mut self) {
         unsafe {
@@ -319,4 +516,130 @@ impl['a, T] std.iter.IntoIterator for &'a Vec[T] {
     type Item = &'a T
     type IntoIter = std.slice.Iter['a, T]
     fn into_iter(self) -> std.slice.Iter['a, T] { self.as_slice().iter() }
+}
+
+// SAFETY: Vec・IntoIter は要素を一意に所有するので、要素と同じ条件でスレッドをまたげる
+unsafe impl[T: Send] std.marker.Send for Vec[T] {}
+unsafe impl[T: Share] std.marker.Share for Vec[T] {}
+unsafe impl[T: Send] std.marker.Send for IntoIter[T] {}
+unsafe impl[T: Share] std.marker.Share for IntoIter[T] {}
+
+/// Vec.extract_if の反復子。idx が次に調べる添字、del がここまでに取り除いた個数で、
+/// 残す要素は del だけ前へ詰める。vec.len は手放すときに戻す
+pub struct ExtractIf['a, T, F] {
+    vec: &'a mut Vec[T]
+    idx: usize
+    end: usize
+    del: usize
+    old_len: usize
+    pred: F
+}
+
+impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for ExtractIf['a, T, F] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        while self.idx < self.end {
+            let i = self.idx
+            unsafe {
+                // SAFETY: i < end <= old_len で、添字 i の要素はまだ調べておらず初期化済み。
+                // 取り出すときは idx を進めるので二度読まない。残すときは空いた添字 i - del へ移す
+                let p = self.vec.ptr.add(i)
+                let take = (self.pred)(&mut *p)
+                self.idx = i + 1
+                if take {
+                    self.del += 1
+                    return Some(std.intrinsics.ptr_read(p as *const T))
+                }
+                if self.del > 0 {
+                    std.intrinsics.copy_nonoverlapping(p as *const T, self.vec.ptr.add(i - self.del), 1)
+                }
+            }
+        }
+        None
+    }
+}
+
+impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F] {
+    fn drop(&mut self) {
+        let n = self.old_len - self.idx
+        if self.del > 0 && n > 0 {
+            unsafe {
+                // SAFETY: idx..old_len はまだ調べていない初期化済みの要素で、空いた idx - del 以降へ詰める（重なりうるので copy）
+                std.intrinsics.copy(self.vec.ptr.add(self.idx) as *const T, self.vec.ptr.add(self.idx - self.del), n)
+            }
+        }
+        self.vec.len = self.old_len - self.del
+    }
+}
+
+/// Vec.drain の反復子。まだ返していない要素は idx..end、後ろに残す要素は tail..tail + tail_len。
+/// 手放すときに残りを drop し、後ろの要素を vec.len の位置へ詰める
+pub struct Drain['a, T] {
+    vec: &'a mut Vec[T]
+    idx: usize
+    end: usize
+    tail: usize
+    tail_len: usize
+}
+
+impl['a, T] Drain['a, T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.end - self.idx }
+}
+
+impl['a, T] std.iter.Iterator for Drain['a, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        if self.idx >= self.end { return None }
+        let i = self.idx
+        self.idx += 1
+        // SAFETY: i は idx..end にあり、まだ読んでいない初期化済みの要素。idx を進めたので二度読まない
+        unsafe { Some(std.intrinsics.ptr_read(self.vec.ptr.add(i) as *const T)) }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Drain['a, T] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.idx >= self.end { return None }
+        self.end -= 1
+        // SAFETY: end を減らした後の添字は idx..元の end にあり、まだ読んでいない初期化済みの要素
+        unsafe { Some(std.intrinsics.ptr_read(self.vec.ptr.add(self.end) as *const T)) }
+    }
+}
+
+impl['a, T] std.ops.Drop for Drain['a, T] {
+    fn drop(&mut self) {
+        unsafe {
+            // SAFETY: idx..end はまだ読んでいない初期化済みの要素なので、ここで drop する
+            while self.idx < self.end {
+                std.intrinsics.drop_in_place(self.vec.ptr.add(self.idx))
+                self.idx += 1
+            }
+            // SAFETY: tail..tail + tail_len は残す初期化済みの要素で、vec.len 以降は空いている（重なりうるので copy）
+            let start = self.vec.len
+            if self.tail_len > 0 && self.tail != start {
+                std.intrinsics.copy(self.vec.ptr.add(self.tail) as *const T, self.vec.ptr.add(start), self.tail_len)
+            }
+            self.vec.len = start + self.tail_len
+        }
+    }
+}
+
+/// Vec.splice が返す、取り除いた要素の反復子（先頭から値で返す。使い残しは手放すときに drop する）
+pub struct Splice[T] {
+    it: IntoIter[T]
+}
+
+impl[T] Splice[T] {
+    /// まだ返していない要素の数
+    pub fn len(&self) -> usize { self.it.len - self.it.pos }
+}
+
+impl[T] std.iter.Iterator for Splice[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.it.next() }
+}
+
+impl[T] std.iter.DoubleEndedIterator for Splice[T] {
+    fn next_back(&mut self) -> Option[T] { self.it.next_back() }
 }

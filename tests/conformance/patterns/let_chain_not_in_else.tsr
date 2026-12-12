@@ -1,0 +1,6 @@
+// expect: error E1013
+// let チェーンの束縛は else では使えない
+fn main() {
+    let o = Some(1)
+    if let Some(x) = o && x > 0 { println("{}", x) } else { println("{}", x) }
+}

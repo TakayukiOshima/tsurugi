@@ -25,6 +25,8 @@ pub fn lints(tcx: &Tcx) -> Vec<Diagnostic> {
                 match &body.expr(e).kind {
                     ExprKind::Local(l) => return Some(*l),
                     ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => e = *b,
+                    // DerefMut による参照外し（Box など）は元の変数を可変借用する
+                    ExprKind::Unary(tsr_syntax::ast::UnOp::Deref, b) if tr.deref_overloads.contains_key(&e) => e = *b,
                     _ => return None,
                 }
             }
@@ -36,6 +38,12 @@ pub fn lints(tcx: &Tcx) -> Vec<Diagnostic> {
                 }
                 ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => {
                     if let Some(r) = root_local(*l) {
+                        mutated.insert(r);
+                    }
+                }
+                // FnMut の呼出しは呼び出す値を可変借用する
+                ExprKind::Call(callee, _) if tr.closure_calls.get(&(i as u32)).map(|c| c.mode == crate::typeck::CallMode::Mut && c.derefs == 0).unwrap_or(false) => {
+                    if let Some(r) = root_local(*callee) {
                         mutated.insert(r);
                     }
                 }

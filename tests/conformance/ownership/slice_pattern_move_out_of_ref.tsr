@@ -1,0 +1,10 @@
+// expect: error E3013
+// 参照の先のスライスの要素は、値ではムーブできない
+fn main() {
+    let v = ["a".to_string()].to_vec()
+    let s = v.as_slice()
+    match *s {
+        [x] => println("{}", x)
+        _ => {}
+    }
+}

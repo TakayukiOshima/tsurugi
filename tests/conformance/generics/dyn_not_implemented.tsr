@@ -1,0 +1,5 @@
+// expect: error E2020
+// §8.10 トレイトを実装しない型は dyn に変換できない
+trait A { fn a(&self) -> i32 }
+struct S {}
+fn main() { let _x: &dyn A = &S {} }

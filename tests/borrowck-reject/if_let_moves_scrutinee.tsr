@@ -1,0 +1,7 @@
+// expect: error E3001
+// §5.5.3 if let で値をムーブした後の使用
+fn main() {
+    let s = Some(String.from("a"))
+    if let Some(t) = s { println("{}", t) }
+    println("{:?}", s)
+}

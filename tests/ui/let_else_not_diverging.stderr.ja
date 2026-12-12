@@ -1,0 +1,9 @@
+error[E2058]: `let ... else` の `else` ブロックは、最後まで実行されて終わってはいけません
+ --> let_else_not_diverging.tsr:3:26
+  |
+3 |     let Some(x) = o else { println("none") }
+  |                          ^^^^^^^^^^^^^^^^^^^ 
+  |
+  = 注記: ブロックを `return`・`break`・`continue` か、`panic(...)` など戻らない呼出しで終えてください
+
+1 件のエラーのためコンパイルを中止しました

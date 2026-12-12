@@ -1,0 +1,9 @@
+// expect: error E3017
+// §5.4.5 deref_mut による可変借用の重複
+fn main() {
+    let mut b = Box.new(1)
+    let a = &mut *b
+    let c = &mut *b
+    *a += 1
+    *c += 1
+}

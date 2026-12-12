@@ -1,0 +1,18 @@
+// Iterator.collect と FromIterator：Vec・String・各コレクション・Result・Option へ集める（§13.7、§13.6）
+use std.collections.{HashMap, HashSet, BTreeMap, BTreeSet, VecDeque, BinaryHeap}
+fn main() {
+    let s: String = "hello".chars().filter(|c| *c != 'l').collect()
+    let w: String = ["a", "b", "c"].iter().map(|x| *x).collect()
+    let m: BTreeMap[String, usize] = ["x", "yy"].iter().map(|x| (x.to_string(), x.len())).collect()
+    let hs: HashSet[i32] = [1, 2, 2, 3].iter().map(|x| *x).collect()
+    let bs = (0..5).map(|x| x % 3).collect[BTreeSet[i32]]()
+    let d: VecDeque[i32] = (1..4).collect()
+    let h: BinaryHeap[i32] = [3, 1, 2].to_vec().into_iter().collect()
+    let hm: HashMap[i32, i32] = (0..3).map(|x| (x, x * x)).collect()
+    let big: Vec[i64] = (0..3).map(|x| x * 3000000000).collect()
+    let ok: Result[Vec[i32], String] = ["1", "2"].iter().map(|x| x.parse[i32]().map_err(|_| "bad".to_string())).collect()
+    let bad: Result[Vec[i32], String] = ["1", "x", "3"].iter().map(|x| x.parse[i32]().map_err(|_| format("bad {}", x))).collect()
+    let so: Option[Vec[i32]] = [Some(1), None].to_vec().into_iter().collect()
+    println("{} {} {:?} {} {:?} {:?} {:?} {:?} {:?}", s, w, m, hs.len(), bs, d, h.into_sorted_vec(), hm.get(&2), big)
+    println("{:?} {:?} {:?}", ok, bad, so)
+}

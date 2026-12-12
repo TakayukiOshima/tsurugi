@@ -1,0 +1,9 @@
+// expect: error E3012
+// ガードの中では mut の束縛でも書き換えられない（値はまだ移っていない）
+fn main() {
+    let o = Some("a".to_string())
+    match o {
+        Some(mut x) if { x.push_str("b"); true } => println("{}", x)
+        _ => println("no")
+    }
+}

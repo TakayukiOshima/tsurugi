@@ -45,8 +45,8 @@ fn main() {
    - 1つのスコープの局所変数は、**宣言の逆順**に drop する（シャドーイングで隠れた変数も含む）。
    - 構造体・タプルのフィールドは宣言順、配列の要素は添字の昇順に drop する。
    - 関数の引数は、関数の終わりに局所変数の後で drop する。
-   - 一時的な値（式の途中で作られて名前を持たない値）は、その値を含む**文の終わり**で drop する。ただし `let` の初期化式で参照を取られた一時的な値は、その変数のスコープの終わりまで延長される。
-3. ムーブされた値は、移動元では drop しない。条件によってムーブされたかどうかが変わる変数は、実行時の **drop フラグ** で管理し、二重解放も解放漏れも起こさない。
+   - 一時的な値（式の途中で作られて名前を持たない値）は、その値を含む**文の終わり**で drop する。ただし `let` の初期化式で参照を取られた一時的な値（`let x = &式`、`let s: &[]i32 = &[1, 2]`。入れ子の構造体式・タプル式・配列式の中の `&式` も含む）は、その変数のスコープの終わりまで延長される。関数の引数の中の一時値（`let r = id(&S { … })`）は延長されないので、その借用を文の後で使うと E3003（`temporary value dropped while borrowed`）となる。
+3. ムーブされた値は、移動元では drop しない。部分的にムーブされた値（§7.2）は、ムーブされていないフィールドだけを宣言順に drop する。条件によってムーブされたかどうかが変わる変数は、実行時の **drop フラグ** で管理し、二重解放も解放漏れも起こさない。
 4. `return`・`break`・`continue`・`?` でスコープを抜けるときも、抜けるスコープの値を上の順で drop する。
 5. パニックしたときは drop を実行しない（プロセスを停止する、§9.5）。
 6. `std.mem.forget(v)` は `v` を drop せずに所有権を放棄する（メモリリークは安全性を損なわない）。
@@ -72,10 +72,11 @@ fn main() {
 
 1. `p` の生きている可変ローンがある間、`p`（とその部分・それを含む場所）に、そのローンを経由しない読み出し・書き込み・借用・ムーブをしてはならない（E3016・E3017・E3002）。
 2. `p` の生きている共有ローンがある間、`p` に書き込み・可変借用・ムーブをしてはならない（E3002・E3018・E3006）。読み出しと共有借用はできる。
-3. 不変の変数（`mut` なし）は可変借用できない（E3011）。共有参照の先は変更・可変借用できない（E3012）。
+3. 不変の変数（`mut` なし）は可変借用できない（E3011）。共有参照の先は変更・可変借用できない（E3012）。ただし `&mut` の参照外しを経由した場所（`*s.p`・`*r[0]`・`*t.0`、`s.p: &mut T`）の変更・可変借用では、その参照を持つ変数は `mut` でなくてよい（変更するのは参照の先で、参照そのものではない）。参照そのものの入れ替え（`s.p = &mut b`）には `mut` が要る（E3010）。経路の途中に共有参照があれば E3012 である。
 4. 参照は参照先の値より長く生存できない（E3003・E3004）。
 
-場所の重なりはパス単位で判定する。`a.x` の借用と `a.y` の変更は衝突しない。`v[i]` と `v[j]` は同じ場所の部分とみなす（添字は区別しない）。
+場所の重なりはパス単位で判定する。`a.x` の借用と `a.y` の変更は衝突しない。`v[i]` と `v[j]` は同じ場所の部分とみなす（添字は区別しない）。配列・スライスのパターンの要素（先頭からの位置・末尾からの位置）と残りは、照合で確かめた長さの下限から重ならないとわかるときだけ別の場所とみなす。
+ムーブした値・一部をムーブした値は、添字（`v[i]`）や参照外しを通しても使えない（E3001）。
 
 ## 7.5 非字句的なライフタイム（NLL）
 
@@ -168,9 +169,24 @@ fn main() {}
 
 ## 7.8 ライフタイムの関係の検査
 
-1. 参照の型 `&'a T` は、`T` に含まれる参照が `'a` より長く生存することを要求する。
-2. 関数の本体は、シグネチャに書いたライフタイムの関係だけを仮定して検査する。たとえば `'a` のデータを `'b` の参照として返すには、`'a` が `'b` より長く生存することが必要で、それが示せなければエラー（E3020）。
-3. `&'a mut T` は `T` について不変（invariant）、`&'a T` と多くの型の引数は共変として扱う。
+1. 参照の型 `&'a T` は、`T` に含まれる参照が `'a` より長く生存することを要求する。借用 `&x`（`x: T`）を作るとき、この関係を検査する。
+2. 関数の本体は、シグネチャから分かるライフタイムの関係だけを仮定して検査する。たとえば `'a` のデータを `'b` の参照として返すには、`'a` が `'b` より長く生存することが必要で、それが示せなければエラー（E3020）。
+3. シグネチャから分かる関係には、引数の型から導かれるもの（implied bounds）を含む：引数の型に `&'s X` があれば、`X` に含まれるライフタイムはすべて `'s` より長く生存する（1 により、呼出し側がそのような値を作れた時点で成り立っている）。たとえば `fn f['a, 's](x: &'s &'a i32) -> &'s i32 { *x }`、`impl['a] Ref['a, T] { fn deref(&self) -> &T { self.value } }` は受け入れられる。
+4. **変性**：値を別の型の位置に置くとき（代入・引数・戻り値）、参照のライフタイムを短くできる（共変）。ただし次の位置では、ライフタイムが完全に一致しなければならない（不変、invariant）：
+   - `&'a mut T` の `T`
+   - 内部可変性の型（`UnsafeCell[T]`、それを含む `Cell[T]`・`RefCell[T]` など、§7.11）の引数
+   - 構造体・列挙型のフィールドで、上の位置に現れる型引数・ライフタイム引数（たとえば `struct S['a] { c: Cell[&'a i32] }` の `'a`）
+
+   生ポインタ `*const T`・`*mut T` の先は、変性の計算では共変とみなす（`Vec[T]`・`Box[T]`・`Rc[T]` は `T` について共変）。
+
+```tsurugi
+// error: E3020
+use std.cell.Cell
+fn shorten['a](c: &'a Cell[&'static i32]) -> &'a Cell[&'a i32] { c }
+fn main() {}
+```
+
+> **[v0.1 実装]** ライフタイムどうしの境界 `'a: 'b` を書く構文はまだない。関係は implied bounds で表す。
 
 ## 7.9 初期化
 
@@ -191,7 +207,7 @@ fn main() {}
 | シフト量 | シフト量がビット幅以上 | `attempt to shift left with overflow` など |
 | ゼロ除算 | 整数の `/` `%` の除数が 0 | `attempt to divide by zero` |
 | `unwrap`・`expect` | `None`・`Err` に対して呼んだ | ``called `Option.unwrap()` on a `None` value`` など |
-| `RefCell` 相当・`Rc` | （v0.1 では該当なし） | |
+| `RefCell` の借用 | `borrow()` を可変の借用中に、`borrow_mut()` を他の借用中に呼んだ（§7.11） | ``already mutably borrowed: …``・``already borrowed: …`` |
 
 1. 整数オーバーフローの検査はデバッグ・リリースのどちらでも既定で有効である。マニフェストの `[profile.debug]`・`[profile.release]` の `overflow = "wrap"`（または環境変数 `TSR_OVERFLOW=wrap`）で無効にでき、その場合は2の補数で折り返す。範囲検査とゼロ除算の検査は無効にできない。
 2. 最適化により、検査が失敗しえないと証明できる箇所の検査は取り除かれる（例：`for i in 0..v.len() { v[i] }`）。
@@ -208,7 +224,224 @@ fn main() {
 
 ## 7.11 内部可変性と共有所有
 
-- `Rc[T]` は参照カウントによる共有所有のポインタである。`clone()` でカウントを増やし、最後の `Rc` が drop されたときに中身を drop する。中身へは共有参照でのみアクセスできる。
-- 循環参照はメモリリークを起こしうる（安全性は損なわない）。
+借用規則（§7.4）は、共有参照 `&T` を通した変更を禁じる。**内部可変性**の型は、この規則を型の中に閉じ込めた形で緩め、`&` を通した変更を安全に行えるようにする。どれも標準ライブラリの通常の型で、`use std.cell.{Cell, RefCell}` で使う。
 
-> **[v0.1 実装]** `Cell`・`RefCell`（実行時の借用検査による内部可変性）、`Weak`、スレッド間で共有する `Arc` は未実装である。
+**条項 7.11.1（UnsafeCell）**：`std.cell.UnsafeCell[T]` は内部可変性の土台である。`get(&self) -> *mut T` は中身への生ポインタを返し、その参照外しは `unsafe`（§11.1）である。処理系は `&UnsafeCell[T]` の先が変わらないとは仮定しない。`UnsafeCell[T]` は `T` について不変である（§7.8）。
+
+**条項 7.11.2（Cell）**：`Cell[T]` は値を丸ごと出し入れする入れ物で、中身への参照を外に出さない。そのため実行時の検査なしに、常に安全に変更できる。
+
+| メソッド | 条件 | 意味 |
+|---|---|---|
+| `Cell.new(v)` | | 作る |
+| `c.get()` | `T: Copy` | 中身の複製 |
+| `c.set(v)` | | 置き換える（元の値は drop） |
+| `c.replace(v)` | | 置き換えて元の値を返す |
+| `c.take()` | `T: Default` | 既定値と置き換えて元の値を返す |
+| `c.update(f)` | `T: Copy` | `f(中身)` を書き込み、新しい値を返す |
+| `c.swap(&d)` | | 2つの中身を入れ替える |
+| `c.get_mut()`・`c.into_inner()` | `&mut self`・`self` | 検査なしに中身を得る |
+
+**条項 7.11.3（RefCell）**：`RefCell[T]` は借用規則を**実行時に**検査する入れ物である。
+
+1. `r.borrow()` は共有の借用 `Ref['a, T]`、`r.borrow_mut()` は可変の借用 `RefMut['a, T]` を返す。`Ref` は `Deref`、`RefMut` は `Deref`・`DerefMut` を実装し、drop されると借用が終わる。
+2. 共有の借用はいくつでも同時に持てるが、可変の借用は他の借用と同時に持てない。違反すると呼出し元の位置でパニックする（§7.10）。パニックの代わりに `Result` で受け取るには `try_borrow()`・`try_borrow_mut()`（失敗は `BorrowError`）を使う。
+3. `Ref`・`RefMut` は借用元の `RefCell` より長く生存できず、それらを通した参照も `Ref`・`RefMut` より長く生存できない（静的に検査する、E3003）。
+4. このほか `replace`・`take`・`swap`・`get_mut`・`into_inner`・`is_borrowed`、`Ref.clone(&r)` を持つ。
+
+```tsurugi
+use std.cell.{Cell, RefCell}
+struct Counter { hits: Cell[i32], log: RefCell[Vec[String]] }
+impl Counter {
+    // &self のまま記録できる
+    fn hit(&self, s: &str) {
+        self.hits.set(self.hits.get() + 1)
+        self.log.borrow_mut().push(s.to_string())
+    }
+}
+fn main() {
+    let c = Counter { hits: Cell.new(0), log: RefCell.new(Vec.new()) }
+    c.hit("a")
+    c.hit("b")
+    assert(c.hits.get() == 2 && c.log.borrow().len() == 2)
+    let r = c.log.borrow()
+    assert(c.log.try_borrow_mut().is_err())
+    assert(r[0].as_str() == "a")
+}
+```
+
+**条項 7.11.4（Rc）**：`Rc[T]` は参照カウントによる共有所有のポインタである。
+
+1. `clone()` で強参照の数を増やし、最後の強参照が drop されたときに中身を drop する。
+2. 中身へは共有参照でのみアクセスできる（`DerefMut` を実装しないため、`*r = v` や `r.push(…)` は E2059、§5.4.5）。共有したまま変更するには `Rc[RefCell[T]]`・`Rc[Cell[T]]` とする。
+3. `Rc.strong_count(&r)`・`Rc.weak_count(&r)`・`Rc.ptr_eq(&a, &b)`、他に参照がなければ中身を可変で得る `Rc.get_mut(&mut r)`（`Option`）、強参照が1つなら中身を取り出す `Rc.try_unwrap(r)`（`Result`）を持つ。
+
+**条項 7.11.5（Weak）**：`std.rc.Weak[T]` は中身を生かさない弱参照である。
+
+1. `Rc.downgrade(&r)` で作り、`w.upgrade()` で、中身がまだ生きていれば `Some(Rc)` を、drop 済みなら `None` を得る。`Weak.new()` はどの値も指さない弱参照を作る。
+2. 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。中身の drop の中で最後の弱参照が drop されても、領域は二重に解放されない。
+3. 循環参照（親子の相互参照など）は、片方向を `Weak` にすることでリークを防げる。`Rc` だけで循環を作るとメモリリークを起こしうる（安全性は損なわない）。
+
+```tsurugi
+use std.cell.RefCell
+use std.rc.Weak
+struct Node { parent: RefCell[Weak[Node]], children: RefCell[Vec[Rc[Node]]] }
+fn main() {
+    let leaf = Rc.new(Node { parent: RefCell.new(Weak.new()), children: RefCell.new(Vec.new()) })
+    {
+        let root = Rc.new(Node { parent: RefCell.new(Weak.new()), children: RefCell.new(Vec.new()) })
+        *leaf.parent.borrow_mut() = Rc.downgrade(&root)
+        root.children.borrow_mut().push(leaf.clone())
+        assert(leaf.parent.borrow().upgrade().is_some())
+    }
+    // root は drop された（leaf からは弱参照だけ）
+    assert(leaf.parent.borrow().upgrade().is_none())
+}
+```
+
+`Cell`・`RefCell`・`Rc` はスレッドをまたいで使えない（`Share`・`Send` でない、§7.12）。スレッド間で共有するには `std.sync` の `Arc`・`Mutex` などを使う。
+
+## 7.12 スレッドと共有
+
+所有権と借用の規則は、スレッドをまたぐ場合にもそのまま働く。2つの**自動トレイト** `Send`・`Share` が、ある型の値をスレッド間で受け渡してよいか、共有してよいかを表し、データ競合をコンパイル時に排除する。
+
+**条項 7.12.1（Send・Share）**：`std.marker.Send` は「値の所有権を別のスレッドへ移してよい」、`std.marker.Share` は「共有参照 `&T` を複数のスレッドから同時に使ってよい」ことを表す。どちらもプレリュードにある `unsafe trait`（§11.1）である。明示的な実装がない型については、処理系が次の規則で構造的に判定する。
+
+| 型 | `Send` | `Share` |
+|---|---|---|
+| 基本型・`str`・関数・関数ポインタ | 満たす | 満たす |
+| 生ポインタ `*const T`・`*mut T` | 満たさない | 満たさない |
+| `&T` | `T: Share` のとき | `T: Share` のとき |
+| `&mut T` | `T: Send` のとき | `T: Share` のとき |
+| 配列・スライス・タプル | すべての要素が満たすとき | 同左 |
+| 構造体・列挙型 | そのトレイトの明示的な実装があればそれに従い、なければすべてのフィールドが満たすとき（再帰する型は、判定中の型に戻ったら満たすとみなす） | 同左。ただし `UnsafeCell[T]` は満たさない |
+| クロージャ | 捕捉したすべての値（参照で捕捉したものはその参照）が満たすとき | 同左 |
+| `dyn Tr` | `dyn Tr + Send` と書いたとき、または `Tr` の上位トレイトに `Send` があるとき | `dyn Tr + Share` と書いたとき、または `Tr` の上位トレイトに `Share` があるとき |
+| 型引数・関連型 | 境界（§8.1）にあるとき | 同左 |
+
+この規則により、`Rc[T]`（生ポインタを持つ）は `Send` でも `Share` でもなく、`Cell[T]`・`RefCell[T]`（`UnsafeCell` を持つ）は `Share` でない。`Vec[T]`・`Box[T]`・`String`・`HashMap[K, V]` は要素が満たせば満たす（標準ライブラリが `unsafe impl` で宣言する）。境界を満たさなければ E2020 とし、クロージャならどの捕捉が原因かを注記に示す。
+
+**条項 7.12.2（unsafe impl）**：`unsafe trait` を実装するには `unsafe impl` と書く。`unsafe trait` でないトレイトを `unsafe impl` で実装すること、`unsafe trait` を `impl` で実装すること、固有の impl を `unsafe` にすることは E2067 である。生ポインタで領域を所有する型は、それが健全であるときに限り、`// SAFETY:` コメントとともに `unsafe impl[T: Send] Send for MyBox[T] {}` のように宣言する。
+
+**条項 7.12.3（型のライフタイムの境界）**：境界にはライフタイムを書ける（`T: 'static`、`F: FnOnce() + Send + 'static`）。`T: 'a` は「`T` に含まれるすべての参照が `'a` より長く生存する」ことを要求する。呼出し元で、型引数に含まれる参照が足りなければ E3003、呼出し元の型引数 `U` に `U: 'static` の境界がなければ E3022 とする。
+
+**条項 7.12.4（スレッド）**：`std.thread.spawn(f)` は `f` を新しいスレッドで実行し、`JoinHandle[T]` を返す。`f: FnOnce() -> T + Send + 'static`、`T: Send + 'static` である。すなわちスレッドへは値を**ムーブ**して渡し、局所変数への参照は渡せない（局所変数を借用するにはスコープ付きスレッドを使う、§7.12.9）。
+
+1. `h.join()` はスレッドの終了を待ち、`f` の戻り値を返す。`join` せずに `JoinHandle` を drop すると、スレッドは切り離されて動き続ける。`main` が戻るとプロセスが終わり、残ったスレッドも終わる。
+2. スレッドの中でパニックすると、プロセス全体がパニックの終了コード（101）で終わる。
+3. このほか `sleep_ms(ms)`・`sleep_ns(ns)`・`yield_now()`・`available_parallelism()` を持つ。
+
+**条項 7.12.5（Arc）**：`std.sync.Arc[T]` は参照数をアトミックに数える `Rc`（§7.11.4）で、`T: Send + Share` なら `Send`・`Share` である。`Rc` と同じ操作（`clone`・`Deref`・`strong_count`・`weak_count`・`downgrade`・`ptr_eq`・`get_mut`・`try_unwrap`）と、弱参照 `std.sync.Weak[T]`（`upgrade`）を持つ。中身へは共有参照でのみアクセスでき、変更するには `Mutex`・アトミック型（`std.atomic`）と組み合わせる。
+
+**条項 7.12.6（Mutex・Condvar）**：`std.sync.Mutex[T]` は中身への排他的なアクセスを与えるロックで、`T: Send` なら `Send`・`Share` である。
+
+1. `m.lock()` はロックを取り（他のスレッドが持っていれば待ち）、`MutexGuard['a, T]` を返す。ガードは `Deref`・`DerefMut` を実装し、drop されるとロックが外れる。ガードは `Mutex` より長く生存できない（E3003）。`try_lock()` は待たずに `Option` を返す。
+2. 同じスレッドで2回ロックするとデッドロックする。ロック中のパニックはプロセスを終えるため、ロックの「毒」状態はない。
+3. `std.sync.Condvar` は、条件が成り立つまでロックを手放して待つ。`cv.wait(guard)` はロックを外して通知を待ち、取り直したガードを返す（通知がなくても戻りうる）。`cv.wait_while(guard, f)` は `f(&mut 中身)` が true の間待つ。`notify_one()`・`notify_all()` で起こす。
+
+**条項 7.12.7（チャネル）**：`std.sync.channel[T]()` は送り手 `Sender[T]` と受け手 `Receiver[T]` の組を返す。`Sender` は複製でき、複数のスレッドから送れる。
+
+1. `tx.send(v)` は値を送る（待たない）。受け手が drop されていれば `Err(SendError { value })` で値を返す。
+2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。
+3. 1つの送り手が送った値は送った順に受け取られる。`for v in rx`・`rx.iter()` は、すべての送り手が drop されるまで値を順に返す。
+4. 仕事（クロージャ）を別のスレッドへ送るには `Box[dyn FnOnce() + Send]`（§8.10.6）を値として送る。`+ Send` がなければ Box は `Send` でなく、チャネルを別のスレッドへ渡せない（E2020）。
+
+```tsurugi
+use std.sync.{Arc, Mutex, channel}
+fn main() {
+    let (tx, rx) = channel[Box[dyn FnOnce() + Send]]()
+    let total = Arc.new(Mutex.new(0))
+    let worker = std.thread.spawn(move || {
+        for job in rx {
+            job()
+        }
+    })
+    for i in 1..=4 {
+        let total = total.clone()
+        tx.send(Box.new(move || { *total.lock() += i })).unwrap()
+    }
+    std.mem.drop(tx)
+    worker.join()
+    println("{}", *total.lock())
+}
+```
+
+**条項 7.12.8（static）**：可変でない `static`（§3.5）は複数のスレッドから同時に参照されうるので、その型は `Share` でなければならない（E2068）。`static mut` は `unsafe` でしか使えないので、この制限を受けない。
+
+**条項 7.12.9（スコープ付きスレッド）**：`std.thread.scope(f)` は、局所変数を借用するスレッドを作る区間である。`f` には `&Scope['env]` が渡され、`s.spawn(g)` で起動したスレッドの `g` と戻り値は `'env` の間有効なデータ（`scope` の外の局所変数への参照など）を借用できる（`g: FnOnce() -> T + Send + 'env`、`T: Send + 'env`）。
+
+1. `scope` は、`f` が戻った後、`f` の中で起動されたすべてのスレッドの終了を待ってから `f` の戻り値を返す。`s.spawn` が返す `ScopedJoinHandle[T]` の `join()` で個別に待って戻り値を受け取ることもできる（`is_finished()` で終了を確かめられる）。
+2. スレッドが借用している変数は、`f` の中では借用規則に従って使えない（スレッドは `f` が戻った後も動きうるため、`'env` は `f` の本体全体にわたる）。`scope` が戻った後は再び使える。
+3. `f` の中の局所変数、および `f` が値で捕捉した変数（`move |s| …`）は、スレッドより先に解放されるので、スレッドから借用できない（E3003・E3021）。
+4. 捕捉した参照を `'env` の間スレッドへ渡せるのは、`scope` に直接渡したクロージャと、`s.spawn` に直接渡したクロージャ（起動したスレッドの本体）だけである。どちらも一度だけ呼ばれ、`scope` はすべてのスレッドを待ってから戻る。`&Scope` を受け取る別のクロージャや、スレッドの中で作った別のクロージャを通すと、捕捉した参照を渡せない（E3020。2回呼べば同じ変数を2つのスレッドが可変借用できてしまうため）。
+5. **入れ子**：起動したスレッドの中から、同じ `Scope` で `s.spawn` できる（`s` は `&Scope` なのでコピーして捕捉される、§5.11.1）。スレッドが捕捉した参照は孫のスレッドへ渡せる。ただし `s.spawn(f)` の `f` の中で別の `Scope`（外側の `scope` の `s1` など）に `spawn` するときは、`f` が捕捉した参照を渡せない（E3020。`f` は内側の `scope` の間しか有効でない参照を捕捉しうるため）。スレッドの局所変数・値で捕捉した変数を孫のスレッドが借用することはできない（E3003・E3021）。
+6. `Scope['env]` は `'env` について不変である（§7.8）。
+
+```tsurugi
+use std.atomic.{AtomicU64, Ordering}
+fn sum_into['env](s: &'env std.thread.Scope['env], xs: &'env []u64, total: &'env AtomicU64) {
+    if xs.len() <= 2 {
+        total.fetch_add(xs.iter().fold(0, |a, b| a + *b), Ordering.SeqCst)
+        return
+    }
+    let (a, b) = xs.split_at(xs.len() / 2)
+    // 再帰的に分割し、片方を別のスレッドで処理する（入れ子のスコープ付きスレッド）
+    s.spawn(move || sum_into(s, a, total))
+    sum_into(s, b, total)
+}
+fn main() {
+    let xs = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let total = AtomicU64.new(0)
+    let mut out: Vec[u64] = Vec.new()
+    std.thread.scope(|s| {
+        sum_into(s, &xs, &total)
+        s.spawn(|| {
+            // スレッドが借用した out を、孫のスレッドへ渡す
+            s.spawn(|| out.push(1))
+        })
+    })
+    assert(total.load(Ordering.SeqCst) == 55 && out.len() == 1)
+}
+```
+
+```tsurugi
+use std.sync.{Arc, Mutex, channel}
+use std.thread
+fn main() {
+    let total = Arc.new(Mutex.new(0))
+    let (tx, rx) = channel()
+    let mut hs = Vec.new()
+    for id in 0..4 {
+        let total = total.clone()
+        let tx = tx.clone()
+        hs.push(thread.spawn(move || {
+            *total.lock() += id
+            tx.send(id * 10).unwrap()
+            id
+        }))
+    }
+    std.mem.drop(tx)
+    let mut sum = 0
+    for h in hs { sum += h.join() }
+    let mut got = rx.iter().to_vec()
+    got.sort()
+    assert(sum == 6 && *total.lock() == 6)
+    assert(got.len() == 4 && got[3] == 30)
+}
+```
+
+```tsurugi
+fn main() {
+    let data = [1, 2, 3, 4, 5, 6]
+    let mut log: Vec[String] = Vec.new()
+    let (a, b) = std.thread.scope(|s| {
+        let h1 = s.spawn(|| data[0..3].iter().fold(0, |x, y| x + *y))
+        let h2 = s.spawn(|| data[3..6].iter().fold(0, |x, y| x + *y))
+        s.spawn(|| log.push(String.from("done")))
+        (h1.join(), h2.join())
+    })
+    log.push(String.from("after"))
+    assert(a + b == 21 && log.len() == 2)
+}
+```
+
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。`RwLock`・容量に上限のあるチャネルは未実装である。

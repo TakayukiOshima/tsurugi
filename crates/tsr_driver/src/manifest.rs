@@ -250,6 +250,9 @@ pub struct TargetSpec {
     pub entry: Option<String>,
     pub cflags: Vec<String>,
     pub ldflags: Vec<String>,
+    /// Intel CET 向けのコード生成：none | branch（関数の入口などに ENDBR64、IBT）| return（シャドースタックに対応）| full（両方）。
+    /// 生成物には .note.gnu.property の IBT・SHSTK が付く
+    pub cf_protection: String,
 }
 
 impl TargetSpec {
@@ -327,17 +330,27 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
                 return Err(format!("{}: unknown target.kind `{}` (kernel, freestanding or uefi)", path.display(), kind));
             }
             for k in tb.keys() {
-                if !["kind", "linker-script", "asm", "entry", "cflags", "ldflags"].contains(&k.as_str()) {
+                if !["kind", "linker-script", "asm", "entry", "cflags", "ldflags", "cf-protection"].contains(&k.as_str()) {
                     return Err(format!("{}: unknown key `target.{}`", path.display(), k));
                 }
             }
             Some(TargetSpec {
-                kind,
+                kind: kind.clone(),
                 linker_script: tb.get("linker-script").and_then(|x| x.as_str()).map(|s| dir.join(s)),
                 asm: tb.get("asm").map(|x| x.as_str_array()).unwrap_or_default().iter().map(|s| dir.join(s)).collect(),
                 entry: tb.get("entry").and_then(|x| x.as_str()).map(|s| s.to_string()),
                 cflags: tb.get("cflags").map(|x| x.as_str_array()).unwrap_or_default(),
                 ldflags: tb.get("ldflags").map(|x| x.as_str_array()).unwrap_or_default(),
+                cf_protection: {
+                    let c = tb.get("cf-protection").and_then(|x| x.as_str()).unwrap_or("none").to_string();
+                    if !["none", "branch", "return", "full"].contains(&c.as_str()) {
+                        return Err(format!("{}: unknown target.cf-protection `{}` (none, branch, return or full)", path.display(), c));
+                    }
+                    if c != "none" && kind == "uefi" {
+                        return Err(format!("{}: target.cf-protection is not supported for kind = \"uefi\"", path.display()));
+                    }
+                    c
+                },
             })
         }
         None => None,

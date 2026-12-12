@@ -13,9 +13,12 @@ impl[T] Clone for *mut T {
     fn clone(&self) -> Self { *self }
 }
 impl['a, T] std.marker.Copy for &'a T {}
-/// 配列の複製（要素が Copy の場合。v0.1 では未初期化の配列を作れないため Copy に限る）
-impl[T: std.marker.Copy, comptime N: usize] Clone for [N]T {
-    fn clone(&self) -> [N]T { *self }
+/// 配列の複製（各要素を先頭から複製する）
+impl[T: Clone, comptime N: usize] Clone for [N]T {
+    fn clone(&self) -> [N]T {
+        let s = self.as_slice()
+        std.array.from_fn(|i| s[i].clone())
+    }
 }
 impl[A: Clone, B: Clone] Clone for (A, B) {
     fn clone(&self) -> (A, B) { (self.0.clone(), self.1.clone()) }

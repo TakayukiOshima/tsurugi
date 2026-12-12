@@ -1,0 +1,9 @@
+error[E2066]: the trait `Shape` cannot be made into an object (`dyn Shape`)
+ --> dyn_not_object_safe.tsr:5:14
+  |
+5 | fn total(s: &dyn Shape) -> f64 { s.area() }
+  |              ^^^^^^^^^ 
+  |
+  = note: the method `same` uses `Self` in its parameters or return type
+
+aborting due to 1 previous error(s)

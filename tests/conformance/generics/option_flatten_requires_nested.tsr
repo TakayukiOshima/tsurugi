@@ -1,0 +1,6 @@
+// expect: error E2036
+// §13.2.1 flatten は Option[Option[T]] にだけある
+fn main() {
+    let x: Option[i32] = Some(1)
+    let y = x.flatten()
+}

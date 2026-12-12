@@ -1,0 +1,119 @@
+// Option・Result の組み合わせメソッドと反復子（§13.2.1）
+fn parse(s: &str) -> Result[i32, String] {
+    match s.parse[i32]() {
+        Ok(v) => Ok(v)
+        Err(_) => Err(format("bad: {}", s))
+    }
+}
+
+fn main() {
+    let some: Option[i32] = Some(4)
+    let none: Option[i32] = None
+
+    // map_or・map_or_else・ok_or_else
+    println("{} {}", some.map_or(0, |x| x * 2), none.map_or(0, |x| x * 2))
+    println("{} {}", some.map_or_else(|| -1, |x| x + 1), none.map_or_else(|| -1, |x| x + 1))
+    println("{:?} {:?}", some.ok_or_else(|| "missing"), none.ok_or_else(|| "missing"))
+
+    // and・or・or_else・xor
+    println("{:?} {:?}", some.and(Some("x")), none.and(Some("x")))
+    println("{:?} {:?} {:?}", some.or(Some(9)), none.or(Some(9)), none.or(None))
+    let mut calls = 0
+    let a = some.or_else(|| { calls += 1; Some(0) })
+    let b = none.or_else(|| { calls += 1; Some(0) })
+    println("{:?} {:?} calls={}", a, b, calls)
+    println("{:?} {:?} {:?} {:?}", some.xor(None), none.xor(Some(1)), some.xor(Some(1)), none.xor(None))
+
+    // is_some_and・is_none_or・zip・unzip
+    println("{} {} {}", some.is_some_and(|x| x > 3), some.is_some_and(|x| x > 5), none.is_some_and(|x| x > 3))
+    println("{} {} {}", some.is_none_or(|x| x > 3), some.is_none_or(|x| x > 5), none.is_none_or(|x| x > 5))
+    let z = some.zip(Some("four"))
+    println("{:?} {:?}", z, some.zip(None[&str]))
+    let (n, s) = z.unzip()
+    println("{:?} {:?}", n, s)
+
+    // inspect
+    let seen = Some(String.from("hi")).inspect(|s| println("inspect {}", s)).map(|s| s.len())
+    println("{:?}", seen)
+
+    // insert・get_or_insert・get_or_insert_with・replace・take_if
+    let mut slot: Option[String] = None
+    slot.get_or_insert_with(|| String.from("a")).push('b')
+    slot.get_or_insert(String.from("unused")).push('c')
+    println("{:?}", slot)
+    let old = slot.replace(String.from("new"))
+    println("{:?} {:?}", old, slot)
+    slot.insert(String.from("ins")).push_str("!")
+    println("{:?}", slot)
+    let mut cnt: Option[i32] = Some(3)
+    println("{:?} {:?}", cnt.take_if(|x| { *x += 1; *x > 10 }), cnt)
+    println("{:?} {:?}", cnt.take_if(|x| *x == 4), cnt)
+
+    // copied・cloned・flatten・transpose
+    let v = [10, 20, 30].to_vec()
+    let first: Option[i32] = v.first().copied()
+    println("{:?} {:?}", first, v.get(9).copied())
+    let words = [String.from("w")].to_vec()
+    let w: Option[String] = words.first().cloned()
+    println("{:?}", w)
+    let mut m = Some(String.from("m"))
+    let mc: Option[String] = m.as_mut().cloned()
+    println("{:?}", mc)
+    let nested: Option[Option[i32]] = Some(Some(1))
+    let nested2: Option[Option[i32]] = Some(None)
+    println("{:?} {:?}", nested.flatten(), nested2.flatten())
+    let t1: Option[Result[i32, String]] = Some(Ok(1))
+    let t2: Option[Result[i32, String]] = Some(Err(String.from("e")))
+    let t3: Option[Result[i32, String]] = None
+    println("{:?} {:?} {:?}", t1.transpose(), t2.transpose(), t3.transpose())
+
+    // 反復子：iter・iter_mut・into_iter・for
+    for x in some.iter() { println("iter {}", x) }
+    let mut om = Some(5)
+    for x in om.iter_mut() { *x *= 10 }
+    for x in &mut om { *x += 1 }
+    println("{:?}", om)
+    let total: i32 = [Some(1), None, Some(3)].to_vec().into_iter().flatten().sum()
+    println("{}", total)
+    let joined: Vec[i32] = some.into_iter().chain(none).chain(Some(7)).collect()
+    println("{:?}", joined)
+    for x in &Some("ref") { println("{}", x) }
+
+    // Result
+    let ok: Result[i32, String] = Ok(2)
+    let err: Result[i32, String] = Err(String.from("boom"))
+    println("{} {}", ok.clone().map_or(0, |x| x * 3), err.clone().map_or(0, |x| x * 3))
+    println("{} {}", ok.clone().map_or_else(|e| e.len() as i32, |x| x), err.clone().map_or_else(|e| e.len() as i32, |x| x))
+    println("{:?} {:?}", ok.clone().and(Ok[&str, String]("next")), err.clone().and(Ok[&str, String]("next")))
+    println("{:?} {:?}", ok.clone().or(Ok[i32, i32](0)), err.clone().or(Err[i32, i32](7)))
+    println("{:?} {:?}", parse("12").or_else(|_| parse("0")), parse("x").or_else(|e| Err[i32, usize](e.len())))
+    println("{} {} {}", ok.clone().is_ok_and(|x| x == 2), err.clone().is_ok_and(|x| x == 2), err.clone().is_err_and(|e| e.starts_with("bo")))
+    let r = parse("5").inspect(|v| println("ok {}", v)).inspect_err(|e| println("err {}", e)).map(|v| v + 1)
+    let r2 = parse("?").inspect(|v| println("ok {}", v)).inspect_err(|e| println("err {}", e))
+    println("{:?} {:?}", r, r2)
+    println("{} {}", ok.clone().unwrap_or_default(), err.clone().unwrap_or_default())
+    println("{}", err.clone().expect_err("should fail"))
+    let mut rm: Result[i32, String] = Ok(1)
+    match rm.as_mut() {
+        Ok(v) => *v += 100
+        Err(_) => {}
+    }
+    for v in rm.iter_mut() { *v += 1 }
+    for v in &mut rm { *v += 1 }
+    println("{:?} {:?}", rm, rm.iter().next())
+    let rr: Result[&i32, String] = Ok(&v[1])
+    println("{:?}", rr.copied())
+    let rs: Result[&String, i32] = Ok(&words[0])
+    println("{:?}", rs.cloned())
+    let f1: Result[Result[i32, String], String] = Ok(Err(String.from("inner")))
+    println("{:?}", f1.flatten())
+    let tr1: Result[Option[i32], String] = Ok(Some(1))
+    let tr2: Result[Option[i32], String] = Ok(None)
+    println("{:?} {:?}", tr1.transpose(), tr2.transpose())
+    let oks: Vec[i32] = [parse("1"), parse("a"), parse("3")].to_vec().into_iter().flatten().collect()
+    println("{:?}", oks)
+    let mut c = 0
+    for _ in &err { c += 1 }
+    for _ in err { c += 1 }
+    println("{}", c)
+}

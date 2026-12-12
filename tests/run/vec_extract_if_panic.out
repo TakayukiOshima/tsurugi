@@ -1,0 +1,4 @@
+3
+panic at vec_extract_if_panic.tsr:5:13: Vec.extract_if: range 1..5 out of bounds for length 3
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

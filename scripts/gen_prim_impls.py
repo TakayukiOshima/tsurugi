@@ -9,6 +9,26 @@ INTS = {
     "u128": (0, 2**128 - 1), "usize": (0, 2**64 - 1),
 }
 
+# 合計・積（値と参照の両方）。オーバーフローは `+`・`*` と同じく検査する
+def sums(t, zero, one):
+    r = ""
+    for tr, m, acc0, op in (("Sum", "sum", zero, "+"), ("Product", "product", one, "*")):
+        for item, deref in ((t, ""), ("&'a " + t, "*")):
+            lt = "['a]" if deref else ""
+            r += f"""impl{lt} std.iter.{tr}[{item}] for {t} {{
+    fn {m}[I: std.iter.Iterator[Item = {item}]](mut it: I) -> {t} {{
+        let mut acc: {t} = {acc0}
+        loop {{
+            match it.next() {{
+                Some(x) => acc = acc {op} {deref}x
+                None => return acc
+            }}
+        }}
+    }}
+}}
+"""
+    return r
+
 out = ["// 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。", ""]
 for t, (lo, hi) in INTS.items():
     signed = t.startswith("i")
@@ -22,6 +42,11 @@ for t, (lo, hi) in INTS.items():
         fmt = "std.fmt.fmt_u64(*self as u64, f)"
     plo = max(lo, -(2**127))
     phi = min(hi, 2**127 - 1)
+    ut = "u" + t[1:] if signed else t
+    for tr, radix, upper in (("LowerHex", 16, "false"), ("UpperHex", 16, "true"), ("Binary", 2, "false"), ("Octal", 8, "false")):
+        out.append(f"""impl std.fmt.{tr} for {t} {{
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ std.fmt.fmt_radix(*self as {ut} as u128, {radix}, {upper}, f) }}
+}}""")
     out.append(f"""impl std.fmt.Display for {t} {{
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ {fmt} }}
 }}
@@ -74,7 +99,29 @@ impl std.iter.Iterator for std.ops.RangeInclusive[{t}] {{
         Some(v)
     }}
 }}
-impl std.str.FromStr for {t} {{
+impl std.iter.DoubleEndedIterator for std.ops.Range[{t}] {{
+    fn next_back(&mut self) -> Option[{t}] {{
+        if self.start < self.end {{
+            self.end = self.end - 1
+            Some(self.end)
+        }} else {{
+            None
+        }}
+    }}
+}}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[{t}] {{
+    fn next_back(&mut self) -> Option[{t}] {{
+        if self.start > self.end {{ return None }}
+        let v = self.end
+        if v == self.start {{
+            if v < {t}.MAX {{ self.start = v + 1 }} else {{ self.end = v - 1 }}
+        }} else {{
+            self.end = v - 1
+        }}
+        Some(v)
+    }}
+}}
+""" + sums(t, "0", "1") + f"""impl std.str.FromStr for {t} {{
     type Err = std.str.ParseIntError
     fn from_str(s: &str) -> Result[{t}, std.str.ParseIntError] {{
         match std.str.parse_i128(s, {plo}, {phi}) {{
@@ -129,6 +176,7 @@ impl {t} {{
 """ if signed else "") + "}\n")
 
 for t, u in [("f64", "u64"), ("f32", "u32")]:
+    out.append(sums(t, "0.0", "1.0"))
     out.append(f"""impl std.clone.Clone for {t} {{
     fn clone(&self) -> {t} {{ *self }}
 }}
@@ -186,8 +234,60 @@ impl std.default.Default for () {
 impl char {
     pub fn is_digit(self) -> bool { self >= '0' && self <= '9' }
     pub fn is_alphabetic(self) -> bool { (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z') }
-    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\\n' || self == '\\t' || self == '\\r' }
+    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\\n' || self == '\\t' || self == '\\r' || self == '\\u{B}' || self == '\\u{C}' }
     pub fn to_digit(self) -> Option[u32] { if self.is_digit() { Some((self as u32) - 48u32) } else { None } }
+    /// 数字（`0`〜`9`）か英字か
+    pub fn is_alphanumeric(self) -> bool { self.is_alphabetic() || self.is_digit() }
+    /// 数字（`0`〜`9`）か
+    pub fn is_numeric(self) -> bool { self.is_digit() }
+    /// 英大文字（`A`〜`Z`）か
+    pub fn is_uppercase(self) -> bool { self >= 'A' && self <= 'Z' }
+    /// 英小文字（`a`〜`z`）か
+    pub fn is_lowercase(self) -> bool { self >= 'a' && self <= 'z' }
+    /// 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
+    pub fn is_control(self) -> bool { let v = self as u32; v < 32u32 || (v >= 127u32 && v < 160u32) }
+    /// ASCII（U+0000〜U+007F）か
+    pub fn is_ascii(self) -> bool { (self as u32) < 128u32 }
+    pub fn is_ascii_digit(self) -> bool { self >= '0' && self <= '9' }
+    pub fn is_ascii_alphabetic(self) -> bool { self.is_ascii_uppercase() || self.is_ascii_lowercase() }
+    pub fn is_ascii_alphanumeric(self) -> bool { self.is_ascii_alphabetic() || self.is_ascii_digit() }
+    pub fn is_ascii_uppercase(self) -> bool { self >= 'A' && self <= 'Z' }
+    pub fn is_ascii_lowercase(self) -> bool { self >= 'a' && self <= 'z' }
+    pub fn is_ascii_hexdigit(self) -> bool { self.is_ascii_digit() || (self >= 'a' && self <= 'f') || (self >= 'A' && self <= 'F') }
+    /// ASCII の空白（空白・タブ・改行・改ページ・復帰）か
+    pub fn is_ascii_whitespace(self) -> bool { self == ' ' || self == '\\t' || self == '\\n' || self == '\\u{C}' || self == '\\r' }
+    /// ASCII の記号（`!`〜`/`、`:`〜`@`、`[`〜`` ` ``、`{`〜`~`）か
+    pub fn is_ascii_punctuation(self) -> bool { self.is_ascii_graphic() && !self.is_ascii_alphanumeric() }
+    /// ASCII の図形文字（`!`〜`~`）か
+    pub fn is_ascii_graphic(self) -> bool { self >= '!' && self <= '~' }
+    pub fn is_ascii_control(self) -> bool { let v = self as u32; v < 32u32 || v == 127u32 }
+    /// ASCII の小文字なら大文字に、それ以外はそのまま
+    pub fn to_ascii_uppercase(self) -> char { if self.is_ascii_lowercase() { ((self as u32) - 32u32) as u8 as char } else { self } }
+    /// ASCII の大文字なら小文字に、それ以外はそのまま
+    pub fn to_ascii_lowercase(self) -> char { if self.is_ascii_uppercase() { ((self as u32) + 32u32) as u8 as char } else { self } }
+    /// ASCII の大文字・小文字を区別せずに等しいか
+    pub fn eq_ignore_ascii_case(self, other: char) -> bool { self.to_ascii_lowercase() == other.to_ascii_lowercase() }
+    /// 基数 radix（2〜36）の数字としての値
+    pub fn to_digit_radix(self, radix: u32) -> Option[u32] {
+        let v = self as u32
+        let d = if self >= '0' && self <= '9' { v - 48u32 } else if self >= 'a' && self <= 'z' { v - 87u32 } else if self >= 'A' && self <= 'Z' { v - 55u32 } else { return None }
+        if d < radix { Some(d) } else { None }
+    }
+    /// 値 d の基数 radix（2〜36）の数字。d が radix 以上なら None
+    pub fn from_digit(d: u32, radix: u32) -> Option[char] {
+        if d >= radix || radix > 36u32 { return None }
+        if d < 10u32 { Some((d + 48u32) as u8 as char) } else { Some((d + 87u32) as u8 as char) }
+    }
+    /// Unicode スカラー値なら char にする（サロゲートと U+10FFFF を超える値は None）
+    pub fn from_u32(v: u32) -> Option[char] {
+        if v > 1114111u32 || (v >= 55296u32 && v <= 57343u32) { return None }
+        // SAFETY: サロゲートと範囲外の値を除いたので、有効な Unicode スカラー値である
+        Some(unsafe { std.intrinsics.transmute[u32, char](v) })
+    }
+    /// UTF-8 で表したときのバイト数
+    pub fn len_utf8(self) -> usize { let v = self as u32; if v < 128u32 { 1 } else if v < 2048u32 { 2 } else if v < 65536u32 { 3 } else { 4 } }
+    /// 1文字の文字列
+    pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }
 """)
 print("\n".join(out))

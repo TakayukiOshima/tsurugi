@@ -1,0 +1,4 @@
+// expect: error E2001
+// §8.10.2 自動トレイトを加える変換（dyn Fn() → dyn Fn() + Send）はない
+fn f(x: Box[dyn Fn()]) -> Box[dyn Fn() + Send] { x }
+fn main() {}

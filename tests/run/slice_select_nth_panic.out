@@ -1,0 +1,4 @@
+2
+panic at slice_select_nth_panic.tsr:6:5: select_nth_unstable: index 3 out of range for length 3
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

@@ -3,6 +3,10 @@
 use std::fmt;
 use std::rc::Rc;
 
+/// `dyn Tr + Send` の自動トレイト（TyKind::Dyn の第3要素のビット）
+pub const AUTO_SEND: u8 = 1;
+pub const AUTO_SHARE: u8 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);
 
@@ -122,6 +126,425 @@ pub enum Const {
     Param(u32, Rc<str>),
     Infer(u32),
     Error,
+    /// 長さの式 `a op b`（§4）。`[N + M]T`・`[N - 1]T`（パターンの残り）・`[N * 2]T` など。
+    /// 単相化で型引数が値になると計算する
+    Op(ConstOp, Rc<Const>, Rc<Const>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstOp {
+    Add,
+    /// 引き算は 0 で止まる（`N - k` は N < k なら 0）
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl ConstOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ConstOp::Add => "+",
+            ConstOp::Sub => "-",
+            ConstOp::Mul => "*",
+            ConstOp::Div => "/",
+            ConstOp::Rem => "%",
+        }
+    }
+    fn eval(self, a: u64, b: u64) -> Option<u64> {
+        match self {
+            ConstOp::Add => a.checked_add(b),
+            ConstOp::Sub => Some(a.saturating_sub(b)),
+            ConstOp::Mul => a.checked_mul(b),
+            ConstOp::Div => a.checked_div(b),
+            ConstOp::Rem => a.checked_rem(b),
+        }
+    }
+}
+
+impl Const {
+    /// `c - k`
+    pub fn sub(c: Const, k: u64) -> Const {
+        Const::op(ConstOp::Sub, c, Const::Val(k))
+    }
+
+    /// `a op b` を作り、簡約する：値どうしは計算し、定数を右へ寄せ、定数の足し算・掛け算をまとめる。
+    /// 同じ値を表す式は（よくある形では）同じ形になる
+    pub fn op(op: ConstOp, a: Const, b: Const) -> Const {
+        use Const::*;
+        use ConstOp::*;
+        if matches!(a, Error) || matches!(b, Error) {
+            return Error;
+        }
+        if let (Val(x), Val(y)) = (&a, &b) {
+            return op.eval(*x, *y).map(Val).unwrap_or(Error);
+        }
+        // 足し算と掛け算は多項式の形（係数 × 単項式 の和 + 定数）にそろえる：N * 2 と N + N、N + M と M + N、
+        // (N + 1) * M と N * M + M、N * M と M * N が同じ形になる
+        if op == Add || op == Mul {
+            let mut la = Linear::of(&a);
+            let lb = Linear::of(&b);
+            if op == Add {
+                la.add(&lb);
+            } else {
+                la = la.mul(&lb);
+            }
+            return la.build();
+        }
+        match (op, &a, &b) {
+            (Sub, _, Val(0)) | (Div, _, Val(1)) => return a,
+            (Sub, x, y) if x == y => return Val(0),
+            // (x - j) - k → x - (j + k)
+            (Sub, Op(Sub, x, j), Val(k)) if matches!(**j, Val(_)) => {
+                let Val(j) = **j else { unreachable!() };
+                return Const::op(Sub, (**x).clone(), Val(j.saturating_add(*k)));
+            }
+            // 線形な式どうしの引き算：b の各項が a に（同じ係数以上で）含まれていれば引く（0 で止まる引き算でも同じ値）
+            (Sub, _, _) => {
+                let mut la = Linear::of(&a);
+                let lb = Linear::of(&b);
+                if let Some(rest_const) = la.try_sub_terms(&lb) {
+                    // 項は引けた。定数部分：la.c - rest_const
+                    if la.c >= rest_const {
+                        la.c -= rest_const;
+                        return la.build();
+                    }
+                    let k = rest_const - la.c;
+                    la.c = 0;
+                    return Op(Sub, Rc::new(la.build()), Rc::new(Val(k)));
+                }
+            }
+            // 定数で割る・余りを取る：すべての係数と定数が割り切れるなら計算する（(2 * N + 4) / 2 → N + 2、(2 * N) % 2 → 0）。
+            // 型引数を含む式で割る簡約はしない（N * M / M は M = 0 のとき 0 で割ることになる）
+            (Div | Rem, _, Val(k)) if *k > 0 => {
+                let la = Linear::of(&a);
+                if la.c % k == 0 && la.terms.iter().all(|(_, c)| c % k == 0) {
+                    if op == Rem {
+                        return Val(0);
+                    }
+                    let mut la = la;
+                    la.c /= k;
+                    for e in la.terms.iter_mut() {
+                        e.1 /= k;
+                    }
+                    return la.build();
+                }
+            }
+            _ => {}
+        }
+        Op(op, Rc::new(a), Rc::new(b))
+    }
+
+    /// 「この式 = n」を、ただ1つの推論変数 ?v について解く（線形な式 c × ?v + k = n）。
+    /// Some(Ok((v, 値)))：解けた、Some(Err(()))：解がない、None：この形では解けない
+    pub fn solve_for_infer(&self, n: u64) -> Option<Result<(u32, u64), ()>> {
+        let l = Linear::of(self);
+        if l.terms.len() == 1 {
+            if let (Const::Infer(v), c) = &l.terms[0] {
+                if n < l.c || (n - l.c) % c != 0 {
+                    return Some(Err(()));
+                }
+                return Some(Ok((*v, (n - l.c) / c)));
+            }
+        }
+        // ただ1つの推論変数の多項式（`?n * ?n`、`?n * ?n + ?n`）：係数は 0 以上なので 0 以上で狭義単調増加。
+        // 二分探索で解く
+        let mut var = None;
+        for (t, _) in &l.terms {
+            for f in factors(t) {
+                match (f, var) {
+                    (Const::Infer(v), None) => var = Some(v),
+                    (Const::Infer(v), Some(w)) if v == w => {}
+                    _ => return None,
+                }
+            }
+        }
+        let v = var?;
+        let eval = |x: u64| -> Option<u64> {
+            let mut sum = l.c;
+            for (t, k) in &l.terms {
+                let mut m = *k;
+                for _ in factors(t) {
+                    m = m.checked_mul(x)?;
+                }
+                sum = sum.checked_add(m)?;
+            }
+            Some(sum)
+        };
+        let (mut lo, mut hi) = (0u64, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match eval(mid) {
+                Some(y) if y >= n => hi = mid,
+                _ => lo = mid + 1,
+            }
+        }
+        if eval(lo) == Some(n) { Some(Ok((v, lo))) } else { Some(Err(())) }
+    }
+
+    /// 長さの式が、det（もう決まる型引数）以外にただ1つの型引数を含み、それについて解ける
+    /// （線形な式の係数つきの1項として現れる）なら、その型引数の位置を返す。
+    /// impl の対象の型から comptime 引数が決まるかの判定に使う
+    pub fn determines_param(&self, det: &std::collections::HashSet<u32>) -> Option<u32> {
+        let mut ps = vec![];
+        fn leaves(c: &Const, out: &mut Vec<u32>) {
+            match c {
+                Const::Op(_, a, b) => {
+                    leaves(a, out);
+                    leaves(b, out);
+                }
+                Const::Param(i, _) => out.push(*i),
+                _ => {}
+            }
+        }
+        leaves(self, &mut ps);
+        ps.retain(|i| !det.contains(i));
+        ps.dedup();
+        let i = *ps.first()?;
+        if ps.iter().any(|j| *j != i) {
+            return None;
+        }
+        // i を含む項は、i だけの単項式（係数は定数）でなければならない：線形な式（`N + 1`・`2 * N`）は
+        // 記号的に、i だけの多項式（`N * N`・`N * N + N`）は長さが値になってから解ける
+        let l = Linear::of(self);
+        let mut found = false;
+        for (t, _) in &l.terms {
+            let fs = factors(t);
+            if fs.iter().all(|f| matches!(f, Const::Param(j, _) if *j == i)) {
+                found = true;
+            } else if t.any_leaf(&|x| matches!(x, Const::Param(j, _) if *j == i)) {
+                return None;
+            }
+        }
+        found.then_some(i)
+    }
+
+    /// 線形な式どうしの等式 a = b を、ただ1つの推論変数 ?v について記号的に解く
+    /// （`?n + 1 = K + 2` → `?n = K + 1`）。推論変数がちょうど1つ、片側に係数 c で現れるときだけ扱う。
+    /// Some(Ok((v, 式)))：解けた、Some(Err(()))：解がないと分かる、None：この形では決まらない
+    pub fn solve_linear(a: &Const, b: &Const) -> Option<Result<(u32, Const), ()>> {
+        let is_inf = |t: &Const| matches!(t, Const::Infer(_));
+        let has_inf = |t: &Const| t.any_leaf(&|x| matches!(x, Const::Infer(_)));
+        let (la, lb) = (Linear::of(a), Linear::of(b));
+        let (mut lv, lo) = match (la.terms.iter().any(|(t, _)| has_inf(t)), lb.terms.iter().any(|(t, _)| has_inf(t))) {
+            (true, false) => (la, lb),
+            (false, true) => (lb, la),
+            _ => return None,
+        };
+        if lv.terms.iter().filter(|(t, _)| has_inf(t)).count() != 1 {
+            return None;
+        }
+        let i = lv.terms.iter().position(|(t, _)| has_inf(t)).unwrap();
+        if !is_inf(&lv.terms[i].0) {
+            // ?v × 単項式 m：?v が因子にちょうど1回現れる（`?n * M = N * M + M` → `?n = N + 1`）
+            let (t, c) = lv.terms.remove(i);
+            let mut fs = factors(&t);
+            let j = fs.iter().position(|f| is_inf(f))?;
+            let Const::Infer(v) = fs.remove(j) else { unreachable!() };
+            if fs.iter().any(|f| has_inf(f)) {
+                return None;
+            }
+            let mut rest = lo;
+            let k = rest.try_sub_terms(&lv)?;
+            // m は 0 かもしれないので、定数が残る・何も残らないときは決めない
+            if rest.c != k || rest.terms.is_empty() {
+                return None;
+            }
+            rest.c = 0;
+            let mut q = Linear { terms: vec![], c: 0 };
+            for (t, kt) in &rest.terms {
+                if kt % c != 0 {
+                    return None;
+                }
+                let mut tf = factors(t);
+                for f in &fs {
+                    let p = tf.iter().position(|x| x == f)?;
+                    tf.remove(p);
+                }
+                if tf.is_empty() {
+                    q.c += kt / c;
+                } else {
+                    q.terms.push((monomial(tf), kt / c));
+                }
+            }
+            return Some(Ok((v, q.build())));
+        }
+        let (Const::Infer(v), c) = lv.terms.remove(i) else { unreachable!() };
+        // c × ?v = lo - lv
+        let mut rest = lo;
+        let k = rest.try_sub_terms(&lv)?;
+        if rest.c < k {
+            // 項の値は 0 以上：残りが定数だけなら解はない
+            return if rest.terms.is_empty() { Some(Err(())) } else { None };
+        }
+        rest.c -= k;
+        if rest.c % c != 0 || rest.terms.iter().any(|(_, k)| k % c != 0) {
+            return if rest.terms.is_empty() { Some(Err(())) } else { None };
+        }
+        rest.c /= c;
+        for e in rest.terms.iter_mut() {
+            e.1 /= c;
+        }
+        Some(Ok((v, rest.build())))
+    }
+
+    /// 等式 a = b が（推論変数・型引数がどんな値でも）成り立たないと分かるか。
+    /// 項の値は 0 以上なので「定数だけの側 < もう片側の定数」なら成り立たず、
+    /// すべての項の係数が g の倍数なら両側の定数は g で割った余りが等しくなければならない
+    pub fn never_equal(a: &Const, b: &Const) -> bool {
+        let (la, lb) = (Linear::of(a), Linear::of(b));
+        if (la.terms.is_empty() && la.c < lb.c) || (lb.terms.is_empty() && lb.c < la.c) {
+            return true;
+        }
+        fn gcd(a: u64, b: u64) -> u64 {
+            if b == 0 { a } else { gcd(b, a % b) }
+        }
+        let g = la.terms.iter().chain(lb.terms.iter()).fold(0, |g, (_, k)| gcd(g, *k));
+        g > 1 && la.c % g != lb.c % g
+    }
+
+    /// 式の葉（値・型引数・推論変数）を f で置き換えて作り直す（簡約もする）
+    pub fn map_leaves(&self, f: &mut dyn FnMut(&Const) -> Const) -> Const {
+        match self {
+            Const::Op(op, a, b) => {
+                let a = a.map_leaves(f);
+                let b = b.map_leaves(f);
+                Const::op(*op, a, b)
+            }
+            c => f(c),
+        }
+    }
+
+    /// 葉のどれかが pred を満たすか
+    pub fn any_leaf(&self, pred: &dyn Fn(&Const) -> bool) -> bool {
+        match self {
+            Const::Op(_, a, b) => a.any_leaf(pred) || b.any_leaf(pred),
+            c => pred(c),
+        }
+    }
+}
+
+/// 線形な長さの式：Σ 係数 × 項 + 定数（項は型引数・推論変数・線形でない式）
+struct Linear {
+    terms: Vec<(Const, u64)>,
+    c: u64,
+}
+
+impl Linear {
+    fn of(x: &Const) -> Linear {
+        match x {
+            Const::Val(n) => Linear { terms: vec![], c: *n },
+            Const::Op(ConstOp::Add, a, b) => {
+                let mut l = Linear::of(a);
+                l.add(&Linear::of(b));
+                l
+            }
+            Const::Op(ConstOp::Mul, a, b) => Linear::of(a).mul(&Linear::of(b)),
+            t => Linear { terms: vec![(t.clone(), 1)], c: 0 },
+        }
+    }
+    /// 多項式どうしの積（単項式は因子を並べ直して作る）
+    fn mul(&self, o: &Linear) -> Linear {
+        let mut out = Linear { terms: vec![], c: self.c.saturating_mul(o.c) };
+        let push = |out: &mut Linear, t: Const, k: u64| {
+            if k == 0 {
+                return;
+            }
+            match out.terms.iter_mut().find(|(u, _)| *u == t) {
+                Some(e) => e.1 = e.1.saturating_add(k),
+                None => out.terms.push((t, k)),
+            }
+        };
+        for (ta, ka) in &self.terms {
+            for (tb, kb) in &o.terms {
+                let mut fs = factors(ta);
+                fs.extend(factors(tb));
+                push(&mut out, monomial(fs), ka.saturating_mul(*kb));
+            }
+            push(&mut out, ta.clone(), ka.saturating_mul(o.c));
+        }
+        for (tb, kb) in &o.terms {
+            push(&mut out, tb.clone(), kb.saturating_mul(self.c));
+        }
+        out
+    }
+    fn add(&mut self, o: &Linear) {
+        for (t, k) in &o.terms {
+            match self.terms.iter_mut().find(|(u, _)| u == t) {
+                Some(e) => e.1 = e.1.saturating_add(*k),
+                None => self.terms.push((t.clone(), *k)),
+            }
+        }
+        self.c = self.c.saturating_add(o.c);
+    }
+    /// o の項をすべて self から引けるなら引いて、o の定数を返す
+    fn try_sub_terms(&mut self, o: &Linear) -> Option<u64> {
+        for (t, k) in &o.terms {
+            let e = self.terms.iter().find(|(u, _)| u == t)?;
+            if e.1 < *k {
+                return None;
+            }
+        }
+        for (t, k) in &o.terms {
+            let e = self.terms.iter_mut().find(|(u, _)| u == t).unwrap();
+            e.1 -= k;
+        }
+        self.terms.retain(|e| e.1 > 0);
+        Some(o.c)
+    }
+    fn build(mut self) -> Const {
+        self.terms.retain(|e| e.1 > 0);
+        self.terms.sort_by_cached_key(|(t, _)| factors(t).iter().map(atom_key).collect::<Vec<_>>());
+        let mut out: Option<Const> = None;
+        for (t, k) in self.terms {
+            let term = if k == 1 { t } else { Const::Op(ConstOp::Mul, Rc::new(t), Rc::new(Const::Val(k))) };
+            out = Some(match out {
+                None => term,
+                Some(acc) => Const::Op(ConstOp::Add, Rc::new(acc), Rc::new(term)),
+            });
+        }
+        match out {
+            None => Const::Val(self.c),
+            Some(x) if self.c == 0 => x,
+            Some(x) => Const::Op(ConstOp::Add, Rc::new(x), Rc::new(Const::Val(self.c))),
+        }
+    }
+}
+
+/// 単項式の因子（`N * M` → [N, M]）。定数倍は含まない
+fn factors(t: &Const) -> Vec<Const> {
+    match t {
+        Const::Op(ConstOp::Mul, a, b) if !matches!(**a, Const::Val(_)) && !matches!(**b, Const::Val(_)) => {
+            let mut v = factors(a);
+            v.extend(factors(b));
+            v
+        }
+        t => vec![t.clone()],
+    }
+}
+
+/// 因子の並べ順：型引数は宣言の順、推論変数、そのほかの式（表示の順）
+fn atom_key(t: &Const) -> (u8, u64, String) {
+    match t {
+        Const::Param(i, _) => (0, *i as u64, String::new()),
+        Const::Infer(v) => (1, *v as u64, String::new()),
+        t => (2, 0, format!("{}", ConstDisplay(t))),
+    }
+}
+
+/// 因子を並べて単項式を作る（左結合の掛け算）
+fn monomial(mut fs: Vec<Const>) -> Const {
+    fs.sort_by_cached_key(atom_key);
+    let mut it = fs.into_iter();
+    let first = it.next().unwrap();
+    it.fold(first, |acc, f| Const::Op(ConstOp::Mul, Rc::new(acc), Rc::new(f)))
+}
+
+pub struct ConstDisplay<'a>(pub &'a Const);
+impl fmt::Display for ConstDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_const(f, self.0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -176,12 +599,14 @@ pub enum TyKind {
     Adt(DefId, Substs),
     FnDef(DefId, Substs),
     FnPtr(Rc<FnPtrSig>),
-    /// クロージャ：定義元のDefId（関数）と本体内の式番号、外側のジェネリクス引数
+    /// クロージャ：定義元のDefId（関数）と本体内の式番号。代入は外側のジェネリクス引数の後に、
+    /// 捕捉した変数の型を並べたタプル（環境のフィールド）を1つ加えたもの
     Closure(DefId, u32, Substs),
     Param(u32, Rc<str>),
     /// <Self as Trait>.Name ：トレイト DefId、トレイト引数（[0]は Self）、関連型 DefId
     Projection(DefId, Substs, DefId),
-    Dyn(DefId, Substs),
+    /// トレイトオブジェクト：主トレイト、その引数（Self を除く）、追加の自動トレイト（AUTO_SEND・AUTO_SHARE のビット集合）
+    Dyn(DefId, Substs, u8),
     Infer(InferTy),
     Error,
 }
@@ -189,7 +614,59 @@ pub enum TyKind {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Ty(pub Rc<TyKind>);
 
+/// クロージャの呼出し方（捕捉した変数の使い方から決まる）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ClosureKind {
+    /// 共有参照を通して呼べる
+    Fn,
+    /// 可変参照を通して呼べる（捕捉した変数を書き換える）
+    FnMut,
+    /// 値として1回だけ呼べる（捕捉した変数を消費する）
+    FnOnce,
+}
+
+impl ClosureKind {
+    pub fn trait_name(self) -> &'static str {
+        match self {
+            ClosureKind::Fn => "Fn",
+            ClosureKind::FnMut => "FnMut",
+            ClosureKind::FnOnce => "FnOnce",
+        }
+    }
+    /// このクロージャがトレイト `want` を満たすか（Fn ⊂ FnMut ⊂ FnOnce）
+    pub fn satisfies(self, want: ClosureKind) -> bool {
+        self <= want
+    }
+}
+
+/// 型検査が決めたクロージャのシグネチャ（定義元のジェネリクスで書かれる）
+#[derive(Clone, Debug)]
+pub struct ClosureSig {
+    pub inputs: Vec<Ty>,
+    pub output: Ty,
+    pub kind: ClosureKind,
+    /// 捕捉した変数がある（本体は環境を第1引数に取る）
+    pub has_env: bool,
+}
+
 impl Ty {
+    /// クロージャ型の環境（捕捉した変数の型）
+    pub fn closure_upvars(&self) -> Option<Vec<Ty>> {
+        match self.kind() {
+            TyKind::Closure(_, _, s) => match s.last() {
+                Some(GenericArg::Ty(t)) => match t.kind() {
+                    TyKind::Tuple(v) => Some(v.clone()),
+                    _ => Some(vec![]),
+                },
+                _ => Some(vec![]),
+            },
+            _ => None,
+        }
+    }
+    /// クロージャ型と同じ配置を持つタプル型
+    pub fn closure_env_tuple(&self) -> Option<Ty> {
+        self.closure_upvars().map(|v| Ty::new(TyKind::Tuple(v)))
+    }
     pub fn new(k: TyKind) -> Ty {
         Ty(Rc::new(k))
     }
@@ -269,6 +746,11 @@ impl Ty {
             if matches!(t.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
                 found = true
             }
+            if let TyKind::Array(_, c) = t.kind() {
+                if c.any_leaf(&|x| matches!(x, Const::Param(..))) {
+                    found = true
+                }
+            }
             if let TyKind::Array(_, Const::Param(..)) = t.kind() {
                 found = true
             }
@@ -290,7 +772,7 @@ impl Ty {
         match self.kind() {
             TyKind::Tuple(v) => v.iter().for_each(|t| t.walk(f)),
             TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
-            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s) => {
+            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
                         t.walk(f)
@@ -338,7 +820,7 @@ pub trait TyFolder {
             TyKind::FnDef(d, s) => TyKind::FnDef(*d, self.fold_substs(s)),
             TyKind::Closure(d, i, s) => TyKind::Closure(*d, *i, self.fold_substs(s)),
             TyKind::Projection(tr, s, a) => TyKind::Projection(*tr, self.fold_substs(s), *a),
-            TyKind::Dyn(d, s) => TyKind::Dyn(*d, self.fold_substs(s)),
+            TyKind::Dyn(d, s, a) => TyKind::Dyn(*d, self.fold_substs(s), *a),
             TyKind::FnPtr(sig) => TyKind::FnPtr(Rc::new(FnPtrSig {
                 inputs: sig.inputs.iter().map(|x| self.fold_ty(x)).collect(),
                 output: self.fold_ty(&sig.output),
@@ -377,6 +859,9 @@ impl TyFolder for Subst<'_> {
             if let Some(GenericArg::Const(x)) = self.substs.get(*i as usize) {
                 return x.clone();
             }
+        }
+        if let Const::Op(..) = c {
+            return c.map_leaves(&mut |x| self.fold_const(x));
         }
         c.clone()
     }
@@ -457,6 +942,47 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
         Const::Param(_, n) => write!(f, "{}", n),
         Const::Infer(_) => write!(f, "_"),
         Const::Error => write!(f, "{{error}}"),
+        // 定数の係数は前に書く（正規形の `N * 2` は `2 * N`、`N * M * 3` は `3 * N * M`）
+        Const::Op(ConstOp::Mul, a, b) if matches!(**b, Const::Val(_)) && !matches!(**a, Const::Val(_)) => {
+            write_const(f, b)?;
+            write!(f, " * ")?;
+            let need = matches!(&**a, Const::Op(o, ..) if !matches!(o, ConstOp::Mul));
+            if need {
+                write!(f, "(")?;
+            }
+            write_const(f, a)?;
+            if need {
+                write!(f, ")")?;
+            }
+            Ok(())
+        }
+        Const::Op(op, a, b) => {
+            // 優先順位の低い式を中に持つときは括弧を付ける
+            let paren = |c: &Const, f: &mut fmt::Formatter<'_>, tight: bool| -> fmt::Result {
+                let need = matches!(c, Const::Op(o, ..) if matches!(o, ConstOp::Add | ConstOp::Sub) && tight);
+                if need {
+                    write!(f, "(")?;
+                }
+                write_const(f, c)?;
+                if need {
+                    write!(f, ")")?;
+                }
+                Ok(())
+            };
+            let tight = matches!(op, ConstOp::Mul | ConstOp::Div | ConstOp::Rem);
+            paren(a, f, tight)?;
+            write!(f, " {} ", op.symbol())?;
+            // 右側は同じ優先順位でも括弧が要る（N - (M - 1)）
+            let need_r = matches!(&**b, Const::Op(o, ..) if tight || !matches!(o, ConstOp::Mul | ConstOp::Div | ConstOp::Rem));
+            if need_r {
+                write!(f, "(")?;
+            }
+            write_const(f, b)?;
+            if need_r {
+                write!(f, ")")?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -512,7 +1038,15 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             write!(f, "{}", names(*d))?;
             write_substs(f, s, names)
         }
-        TyKind::FnDef(d, _) => write!(f, "fn {}", names(*d)),
+        TyKind::FnDef(d, s) => {
+            let n = names(*d);
+            write!(f, "fn {}", n)?;
+            // 内部表現（Debug、記号名の生成に使う）では代入も区別する
+            if n.starts_with('#') {
+                write_substs(f, s, names)?;
+            }
+            Ok(())
+        }
         TyKind::FnPtr(sig) => {
             write!(f, "fn(")?;
             for (i, t) in sig.inputs.iter().enumerate() {
@@ -528,7 +1062,17 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             }
             Ok(())
         }
-        TyKind::Closure(..) => write!(f, "{{closure}}"),
+        TyKind::Closure(d, e, s) => {
+            let n = names(*d);
+            if n.starts_with('#') {
+                // 内部表現：定義元・式番号・代入（捕捉した変数の型を含む）で区別する
+                write!(f, "{{closure{}:{}", n, e)?;
+                write_substs(f, s, names)?;
+                write!(f, "}}")
+            } else {
+                write!(f, "{{closure}}")
+            }
+        }
         TyKind::Param(_, n) => write!(f, "{}", n),
         TyKind::Projection(_tr, s, a) => {
             if let Some(GenericArg::Ty(st)) = s.first() {
@@ -536,9 +1080,35 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             }
             write!(f, ".{}", names(*a))
         }
-        TyKind::Dyn(d, s) => {
-            write!(f, "dyn {}", names(*d))?;
-            write_substs(f, &s[1..], names)
+        TyKind::Dyn(d, s, a) => {
+            let name = names(*d);
+            write!(f, "dyn {}", name)?;
+            // Fn・FnMut・FnOnce は糖衣構文 `Fn(A, B) -> R` で書く
+            match (name.as_str(), s.first(), s.get(1)) {
+                ("Fn" | "FnMut" | "FnOnce", Some(GenericArg::Ty(args)), Some(GenericArg::Ty(ret))) if matches!(args.kind(), TyKind::Tuple(_)) => {
+                    let TyKind::Tuple(v) = args.kind() else { unreachable!() };
+                    write!(f, "(")?;
+                    for (i, x) in v.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write_ty(f, x, names)?;
+                    }
+                    write!(f, ")")?;
+                    if !matches!(ret.kind(), TyKind::Tuple(r) if r.is_empty()) {
+                        write!(f, " -> ")?;
+                        write_ty(f, ret, names)?;
+                    }
+                }
+                _ => write_substs(f, s, names)?,
+            }
+            if a & AUTO_SEND != 0 {
+                write!(f, " + Send")?;
+            }
+            if a & AUTO_SHARE != 0 {
+                write!(f, " + Share")?;
+            }
+            Ok(())
         }
         TyKind::Infer(InferTy::Int(_)) => write!(f, "{{integer}}"),
         TyKind::Infer(InferTy::Float(_)) => write!(f, "{{float}}"),

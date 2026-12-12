@@ -1,0 +1,6 @@
+// expect: ok
+// §7.12 `T: Send + 'static` を付ければ、型引数の値をスレッドへ移せる
+fn run[T: Send + 'static](t: T) -> T {
+    std.thread.spawn(move || t).join()
+}
+fn main() { println("{}", run(String.from("x"))) }

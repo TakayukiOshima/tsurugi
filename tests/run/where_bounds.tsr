@@ -1,0 +1,98 @@
+use std.fmt.Debug
+
+// 関連型を束縛する境界
+fn sum_all[I: Iterator[Item = i32]](it: I) -> i32 {
+    let mut it = it
+    let mut t = 0
+    while let Some(x) = it.next() {
+        t += x
+    }
+    t
+}
+
+// where 節と束縛：要素の型を別の型引数として受け取る
+fn collect_into[I, T](it: I) -> Vec[T]
+where
+    I: Iterator[Item = T],
+    T: Clone,
+{
+    let mut it = it
+    let mut v = Vec.new()
+    while let Some(x) = it.next() {
+        v.push(x.clone())
+    }
+    v
+}
+
+// 関連型のパスを主語とする where 節
+fn show_first[I: Iterator](it: I) -> String where I.Item: Debug {
+    let mut it = it
+    match it.next() {
+        Some(x) => format("{:?}", x),
+        None => "none".to_string(),
+    }
+}
+
+trait Shape {
+    type Unit
+    fn area(&self) -> Self.Unit
+}
+@derive(Clone)
+struct Sq { s: i32 }
+impl Shape for Sq {
+    type Unit = i32
+    fn area(&self) -> i32 { self.s * self.s }
+}
+struct Circle { r: f64 }
+impl Shape for Circle {
+    type Unit = f64
+    fn area(&self) -> f64 { 3.0 * self.r * self.r }
+}
+
+fn total_area[S](v: &Vec[S]) -> i32 where S: Shape[Unit = i32] {
+    let mut t = 0
+    for s in v {
+        t += s.area()
+    }
+    t
+}
+
+// where 節つきの構造体・impl
+struct Pair[T] where T: Clone { a: T, b: T }
+impl[T] Pair[T] where T: Clone + Debug {
+    fn swap(&self) -> Pair[T] { Pair { a: self.b.clone(), b: self.a.clone() } }
+    fn show(&self) -> String { format("({:?}, {:?})", self.a, self.b) }
+}
+
+trait Describe where Self: Debug {
+    fn describe(&self) -> String { format("<{:?}>", self) }
+}
+impl Describe for i32 {}
+
+// impl の where 節での束縛
+trait Total { fn total(self) -> i64 }
+struct Wrap[I] { it: I }
+impl[I] Total for Wrap[I] where I: Iterator[Item = i32] {
+    fn total(self) -> i64 {
+        let mut it = self.it
+        let mut t: i64 = 0
+        while let Some(x) = it.next() { t += x as i64 }
+        t
+    }
+}
+
+fn main() {
+    let v = Vec.from_slice(&[1, 2, 3, 4])
+    println("{}", sum_all(v.clone().into_iter()))
+    let w: Vec[i32] = collect_into(v.clone().into_iter())
+    println("{:?}", w)
+    println("{}", show_first(v.clone().into_iter()))
+    let shapes = Vec.from_slice(&[Sq { s: 2 }, Sq { s: 3 }])
+    println("{}", total_area(&shapes))
+    let p = Pair { a: 1, b: 2 }
+    println("{}", p.swap().show())
+    println("{}", 7.describe())
+    println("{}", Wrap { it: v.into_iter() }.total())
+    let c = Circle { r: 1.0 }
+    println("{}", c.area())
+}

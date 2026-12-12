@@ -1,0 +1,7 @@
+// expect: ok
+// §7.12 生ポインタを持つ型は Send でないが、健全なら `unsafe impl` で Send にできる
+struct Handle { p: *mut u8 }
+// SAFETY: p が指す領域は Handle だけが所有する
+unsafe impl Send for Handle {}
+fn need_send[T: Send](_t: T) {}
+fn main() { need_send(Handle { p: std.ptr.null_mut[u8]() }) }

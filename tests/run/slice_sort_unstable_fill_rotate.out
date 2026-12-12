@@ -1,0 +1,27 @@
+[1, 1, 3, 4, 5, 8, 9]
+[9, 8, 5, 4, 3, 1, 1]
+["apple", "banana", "fig", "kiwi", "pear"]
+[3, 4, 4, 5, 6]
+[] [7]
+random n=2000 sorted=true same=true
+dups n=2000 sorted=true same=true
+sorted n=2000 sorted=true same=true
+reversed n=2000 sorted=true same=true
+organ n=2000 sorted=true same=true
+equal n=2000 sorted=true same=true
+small n=17 sorted=true same=true
+strings same=true
+[9, 8, 3, 4, 5, 6, 7, 2, 1]
+[0, 0, 0, 0]
+["z", "z", "z"]
+["n1", "n2", "n3"]
+[]
+[0, 9, 9, 9, 0]
+[3, 4, 5, 6, 1, 2]
+[1, 2, 3, 4, 5, 6]
+[1, 2, 3, 4, 5, 6]
+[1, 2, 3, 4, 5, 6]
+["z", "x", "y"]
+[1, 3, 4, 5, 2, 6]
+[]
+[exit 0]

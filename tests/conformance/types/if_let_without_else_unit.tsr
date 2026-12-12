@@ -1,0 +1,7 @@
+// expect: error E2001
+// §5.5.3 else のない if let の値は ()
+fn main() {
+    let o = Some(1)
+    let v = if let Some(x) = o { x }
+    println("{}", v)
+}

@@ -1,0 +1,45 @@
+// VecDeque.drain・split_off・append：折り返した状態からの取り出しと分割（§13.6）
+use std.collections.VecDeque
+
+fn deque(n: i32) -> VecDeque[String] {
+    // 折り返した状態を作る：先頭側へ半分、末尾側へ半分
+    let mut d: VecDeque[String] = VecDeque.with_capacity(8)
+    let mut i = n / 2
+    while i > 0 { i -= 1; d.push_front(format("s{}", i)) }
+    let mut j = n / 2
+    while j < n { d.push_back(format("s{}", j)); j += 1 }
+    d
+}
+
+fn main() {
+    let mut d = deque(10)
+    let tail = d.split_off(6)
+    println("{:?} | {:?}", d, tail)
+    let all = d.split_off(0)
+    println("{:?} | {:?} {}", d, all, d.is_empty())
+    let mut e = deque(10)
+    let none = e.split_off(10)
+    println("{} {}", e.len(), none.len())
+
+    let mut f = deque(10)
+    let got: Vec[String] = f.drain(2..5).to_vec()
+    println("{:?} | {:?}", got, f)
+    let got2: Vec[String] = f.drain(..=1).to_vec()
+    println("{:?} | {:?}", got2, f)
+    {
+        let mut it = f.drain(1..)
+        println("first {:?} back {:?} left {}", it.next(), it.next_back(), it.len())
+    }
+    println("{:?}", f)
+    let mut g = deque(8)
+    let _ = g.drain(3..3)
+    println("{} {:?}", g.len(), g.drain(..).count())
+    println("{:?} {}", g, g.capacity() >= 8)
+    let mut h = deque(6)
+    let mut t2 = deque(4)
+    h.append(&mut t2)
+    println("{:?} {}", h, t2.len())
+    let mut nums: VecDeque[i64] = VecDeque.from_iter(0..20)
+    let evens: i64 = nums.drain(5..15).filter(|x| *x % 2 == 0).fold(0, |a, x| a + x)
+    println("{} {:?}", evens, nums)
+}

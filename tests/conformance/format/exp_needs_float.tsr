@@ -1,0 +1,3 @@
+// expect: error E2020
+// §13.3 {:e} は LowerExp を実装する型（浮動小数点数）だけ
+fn main() { println("{:e}", 3) }

@@ -1,0 +1,111 @@
+// §5.5.3 if let、§5.6 while let・ラベル付きの break/continue、§6.1 let … else
+struct Noisy { name: String }
+impl Drop for Noisy {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+enum Shape {
+    Circle(f64)
+    Rect { w: i32, h: i32 }
+    Empty
+}
+fn area(s: &Shape) -> i32 {
+    if let Shape.Rect { w, h } = s {
+        return *w * *h
+    }
+    if let Shape.Circle(r) = s {
+        *r as i32 * 3
+    } else if let Shape.Empty = s {
+        -1
+    } else {
+        0
+    }
+}
+fn parse_pair(s: &str) -> Option[(i32, i32)] {
+    let Some(i) = s.find(",") else { return None }
+    let Ok(a) = s.slice(0, i).parse[i32]() else { return None }
+    let Ok(mut b) = s.slice(i + 1, s.len()).parse[i32]() else {
+        return None
+    }
+    b += 1
+    Some((a, b))
+}
+fn first_even(v: &Vec[i32]) -> i32 {
+    for x in v {
+        let 0 = *x % 2 else { continue }
+        return *x
+    }
+    -1
+}
+fn main() {
+    println("{} {} {}", area(&Shape.Rect { w: 2, h: 3 }), area(&Shape.Circle(2.0)), area(&Shape.Empty))
+    println("{:?} {:?} {:?}", parse_pair("3,4"), parse_pair("x,4"), parse_pair("34"))
+    // while let
+    let mut stack = Vec.from_slice(&[1, 2, 3])
+    while let Some(top) = stack.pop() {
+        print("{} ", top)
+    }
+    println("")
+    let mut it = 0..10
+    let mut sum = 0
+    while let Some(x) = it.next() {
+        if x == 3 { continue }
+        if x == 6 { break }
+        sum += x
+    }
+    println("sum {}", sum)
+    // labels
+    let mut found = (0, 0)
+    'outer: for i in 0..5 {
+        for j in 0..5 {
+            if i * j == 6 {
+                found = (i, j)
+                break 'outer
+            }
+            if j > i { continue 'outer }
+        }
+    }
+    println("found {:?}", found)
+    let v = 'search: loop {
+        let mut n = 0
+        loop {
+            n += 1
+            if n == 7 { break 'search n * 10 }
+        }
+    }
+    println("v {}", v)
+    let mut count = 0
+    'a: while count < 100 {
+        count += 1
+        let mut k = 0
+        'b: loop {
+            k += 1
+            if k > 3 { continue 'a }
+            if count == 5 { break 'a }
+            if k == 2 { break 'b }
+        }
+    }
+    println("count {}", count)
+    // if let with else-if chains and values
+    let o: Option[i32] = Some(4)
+    let d = if let Some(x) = o { x * 2 } else { 0 }
+    println("d {}", d)
+    println("even {} {}", first_even(&Vec.from_slice(&[3, 5, 8, 9])), first_even(&Vec.from_slice(&[1])))
+    // drops with let-else and while let
+    let maybe = Some(Noisy { name: String.from("m") })
+    let Some(n) = maybe else { return }
+    println("got {}", n.name)
+    let mut q = Vec.new()
+    q.push(Noisy { name: String.from("q1") })
+    q.push(Noisy { name: String.from("q2") })
+    while let Some(x) = q.pop() {
+        println("pop {}", x.name)
+    }
+    // binding by reference
+    let pair = (String.from("l"), 5)
+    let (s, 5) = &pair else { panic("no") }
+    println("ref {} {}", s, pair.0)
+    let mut opt = Some(1)
+    if let Some(x) = &mut opt { *x += 10 }
+    println("opt {:?}", opt)
+    println("end")
+}

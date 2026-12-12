@@ -1,0 +1,6 @@
+// expect: error E2020
+// §13.7 Iterator.copied は要素が Copy への参照のときだけ使える（複製するなら cloned）
+fn main() {
+    let v: Vec[String] = Vec.new()
+    let w: Vec[String] = v.iter().copied().collect()
+}

@@ -1,0 +1,26 @@
+use std.thread
+use std.sync.Mutex
+fn main() {
+    let mut v: Vec[i32] = Vec.new()
+    let data = [1, 2, 3, 4, 5, 6, 7, 8]
+    let total = Mutex.new(0)
+    let n = 10
+    let r = thread.scope(|s| {
+        // 共有参照の借用
+        let h1 = s.spawn(|| data[0..4].iter().fold(0, |a, b| a + *b))
+        let h2 = s.spawn(|| data[4..8].iter().fold(0, |a, b| a + *b))
+        for i in 0..4 {
+            let total = &total
+            s.spawn(move || { *total.lock() += i })
+        }
+        // 可変借用
+        s.spawn(|| v.push(n))
+        h1.join() + h2.join()
+    })
+    v.push(2)
+    println("{} {} {:?}", r, *total.lock(), v)
+    // 結果を借用で返す
+    let words = Vec.from_slice(&["a", "bb", "ccc"])
+    let longest = thread.scope(|s| s.spawn(|| words.iter().fold("", |a, b| if b.len() > a.len() { *b } else { a })).join())
+    println("{}", longest)
+}

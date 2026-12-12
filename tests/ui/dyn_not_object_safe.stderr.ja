@@ -1,0 +1,9 @@
+error[E2066]: トレイト `Shape` はトレイトオブジェクト（`dyn Shape`）にできません
+ --> dyn_not_object_safe.tsr:5:14
+  |
+5 | fn total(s: &dyn Shape) -> f64 { s.area() }
+  |              ^^^^^^^^^ 
+  |
+  = 注記: メソッド `same` が引数か戻り値の型に `Self` を使うためです
+
+1 件のエラーのためコンパイルを中止しました

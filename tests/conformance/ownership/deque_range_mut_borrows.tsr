@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6 range_mut の反復子は VecDeque を可変で借りるので、反復中に VecDeque を使えない
+use std.collections.VecDeque
+fn main() {
+    let mut d: VecDeque[i32] = VecDeque.from_iter(0..3)
+    for x in d.range_mut(..) {
+        *x += d.len() as i32
+    }
+}

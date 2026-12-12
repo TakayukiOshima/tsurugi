@@ -1,0 +1,18 @@
+moved p0
+in closure x y
+drop x
+drop y
+end
+took cb
+drop cb
+cond end true
+drop ca
+drop cc
+cond end false
+drop ca
+drop cb
+drop cc
+3 3
+drop p0
+drop p1
+[exit 0]

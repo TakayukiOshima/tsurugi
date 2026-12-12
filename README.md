@@ -82,7 +82,7 @@ crates/
                 → drop 展開 → 単相化 → LLVM IR / Cranelift、MIR インタプリタ（comptime・UB 検出）
   tsr_fmt       フォーマッタ
   tsr_driver    tsr コマンド、マニフェスト・ロックファイル、レジストリ、LSP
-library/std     標準ライブラリ（Tsurugi で記述、約3,700行）
+library/std     標準ライブラリ（Tsurugi で記述、約8,000行）
 runtime/        C ランタイム（OS とのやり取りのみ）
 locales/        日英メッセージカタログ・エラー説明
 tests/          適合テスト・借用検査の反例集・UI スナップショット・差分テスト
@@ -135,7 +135,7 @@ cargo test --release
 | スイート | 内容 |
 |---|---|
 | `tests/conformance` | 言語仕様の条項ごとの適合テスト（`// expect: ok` / `// expect: error E3002`） |
-| `tests/borrowck-reject` | 拒否されるべきプログラム 22 件。1件でも通れば失敗 |
+| `tests/borrowck-reject` | 拒否されるべきプログラム 58 件。1件でも通れば失敗 |
 | `tests/ui` | 診断メッセージの日英スナップショット（更新は `TSR_BLESS=1`） |
 | `tests/run` | 同じプログラムを **Cranelift・LLVM・MIR インタプリタ** で実行し出力を照合する差分テスト |
 | tsr_diag | 日本語訳の欠落・未定義のメッセージ ID の検出 |
@@ -156,12 +156,12 @@ cargo test --release
 | 区分 | 状態 |
 |---|---|
 | 型システム L-T-01〜07 | 実装済み（静的型・推論、null なし、ADT と網羅性検査、単相化ジェネリクスとトレイト・関連型、不変既定、暗黙変換なし、comptime と `type_info`）。L-T-08 は 1.0 以降 |
-| メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`）。`Arc` と L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
-| 並行性 L-C-01〜05 | **未実装**（スレッド・Send/Share・構造化並行性・async。ロードマップではフェーズ3） |
+| メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`・`Weak`、`Cell`・`RefCell` による内部可変性、スレッド間の共有所有 `Arc`）。L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
+| 並行性 L-C-01〜05 | 一部実装（OS スレッド `std.thread`、自動トレイト `Send`・`Share` によるデータ競合の静的な排除、`Arc`・`Mutex`・`Condvar`・チャネル、局所変数を借用するスコープ付きスレッド `std.thread.scope`（入れ子可）、§7.12）。構造化並行性・async は未実装 |
 | エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor は未実装 |
 | 構文・モジュール L-S-01〜06 | 実装済み（文脈自由・改行規則、ファイル＝モジュール、循環インポート禁止、C FFI 双方向・bindgen、マクロなし、edition 欄）。FFI の構造体の値渡しは未対応 |
 | ツール T-01〜10 | T-01〜06・08・09 は実装済み（LLVM＋Cranelift、統合コマンド、署名・ロックファイル付きパッケージ管理、LSP、フォーマッタ、テスト）。T-07 は LLVM デバッグビルドで `-g` のみ（Tsurugi の変数の DWARF は未出力）。T-10 は MIR インタプリタの UB 検出のみ。プロパティベーステスト・ドキュメント内テストは未実装 |
-| 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 48 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |
+| 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 205 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |
 | 品質 N-Q-01〜05 | Linux x86_64 のみ対応。日英の診断と欠落検出、仕様書（[docs/spec/](docs/spec/README.md)、例は `scripts/check_spec_examples.py` で検査）を用意 |
 
 ### 設計書からの主な差異（v0.1 での判断）
@@ -169,8 +169,8 @@ cargo test --release
 - クエリベースの増分コンパイル（salsa）は未導入。モジュール単位の並列コンパイルも未実装（現状でも N-P-05 の目標内）。
 - `@derive` はコンパイラが Tsurugi ソースを生成して通常の検査に通す方式。
 - `as` は Rust と同じ意味（設計書のサンプル `n as u16` と両立させるため）。
-- クロージャは捕捉なしのみ（関数ポインタとして扱う）。`dyn Trait` は vtable 未実装のため E2019 で拒否する。
-- HashMap は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。
+- クロージャは外側の変数を捕捉できる（共有参照・可変参照・`move` による値、`Fn`/`FnMut`/`FnOnce`）。受け取る関数は単相化される。`dyn Trait` は vtable による動的ディスパッチで実装した。`dyn Fn`/`dyn FnMut`/`dyn FnOnce` も使え（vtable に呼出し口を置く）、`Box[dyn FnOnce() + Send]` のように自動トレイトを加えた `dyn` でスレッドへ仕事を送れる。
+- HashMap・HashSet は SwissTable ではなく開番地法・線形探索（ハッシュは SipHash-1-3）。VecDeque は環状バッファ、BTreeMap・BTreeSet は最小次数 6 の B 木（`range` は `RangeBounds` で範囲を受け取る）、BinaryHeap は2分ヒープ。HashMap・BTreeMap は `entry` API を持ち、Vec・VecDeque・HashMap・HashSet・BTreeMap・BTreeSet は `extract_if` を持ち、Vec は `drain`・`splice`・`dedup`・`resize`・`swap_remove`・`retain_mut` なども持つ。反復子は `collect`（`FromIterator`）・`sum`・`product`・`chain`・`rev`（`DoubleEndedIterator`）・`filter_map`・`flat_map`・`flatten`・`take_while`・`skip_while`・`peekable`・`min`・`max`・`reduce`・`partition`・`unzip`・`scan`・`try_fold`・`by_ref`・`copied`・`cloned`・`cycle`・`eq`・`cmp` などを持ち、スライスは `windows`・`chunks`（両端から反復できる）・`concat`・`join`・`sort_unstable`（作業領域を使わない内省ソート）・`fill`・`rotate_left`・`rotate_right`・`select_nth_unstable`・`binary_search_by`・`partition_point`・`split`・`chunks_exact`・`rchunks`・`chunks_mut`・`split_mut`・`chunk_by`・`split_inclusive`・`rchunks_exact`・`copy_from_slice`・`is_sorted` などを持ち、範囲の添字（`v[2..]`・`v[..=3]`）で可変な部分スライスも得られる。 配列は `std.array.from_fn`・`map`・`each_ref`・`each_mut`・`zip`・値での反復を持ち、スライスの `as_array`・`first_chunk` で配列として見られる。 Option・Result は `map_or`・`or_else`・`is_some_and`・`zip`・`get_or_insert_with`・`copied`・`cloned`・`flatten`・`transpose`・反復子などの組み合わせメソッドを持つ。 文字列の検索・分割は `&str`・`char`・クロージャをパターンに取り（`split`・`rsplit`・`splitn`・`split_once`・`split_whitespace`・`strip_prefix`・`trim_matches`・`matches` など）、`char` は ASCII の判定・変換を持つ。
 - レジストリはローカルのディレクトリ（`TSR_REGISTRY`）。秘密鍵は OS の鍵ストアではなく `~/.tsurugi/credentials`。
 - comptime では標準ライブラリ内の監査済み unsafe を実行可能とした（利用者コードの unsafe は不可）。
 

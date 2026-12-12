@@ -1,0 +1,40 @@
+// BTreeMap.extract_if・BTreeSet.extract_if：条件に合う要素を昇順に取り除く遅延反復子（§13.6）
+use std.collections.{BTreeMap, BTreeSet}
+
+fn main() {
+    let mut m: BTreeMap[i32, String] = BTreeMap.new()
+    for i in 0..10 { m.insert(i, format("v{}", i)); }
+    let odd: Vec[(i32, String)] = m.extract_if(|k, v| { v.push_str("!"); *k % 2 == 1 }).to_vec()
+    println("{:?}", odd)
+    println("{:?}", m)
+    // 途中で手放すと、まだ調べていない要素は残る
+    {
+        let mut it = m.extract_if(|k, _| *k >= 2)
+        println("{:?} {:?}", it.next(), it.next())
+    }
+    println("{:?}", m)
+    let none = m.extract_if(|_, _| false).count()
+    println("{} {}", none, m.len())
+
+    let mut s: BTreeSet[String] = BTreeSet.new()
+    for w in ["pear", "fig", "apple", "kiwi", "banana"].iter() { s.insert(w.to_string()); }
+    let long: Vec[String] = s.extract_if(|w| w.len() > 4).to_vec()
+    println("{:?} {:?}", long, s)
+
+    // 大きな木：取り出した後も順序・長さ・検索が正しい
+    let mut big: BTreeMap[i64, i64] = BTreeMap.new()
+    let mut x = 29i64
+    for i in 0..500 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        big.insert(x % 400, i)
+    }
+    let before: Vec[i64] = big.keys().map(|k| *k).to_vec()
+    let got: Vec[i64] = big.extract_if(|k, _| *k % 3 == 0).map(|kv| kv.0).to_vec()
+    let want: Vec[i64] = before.iter().filter(|k| **k % 3 == 0).map(|k| *k).to_vec()
+    let rest: Vec[i64] = big.keys().map(|k| *k).to_vec()
+    let want_rest: Vec[i64] = before.iter().filter(|k| **k % 3 != 0).map(|k| *k).to_vec()
+    println("{} {} {}", got == want, rest == want_rest, big.len() == want_rest.len())
+    let mut ok = true
+    for k in 0..400i64 { if big.contains_key(&k) != (k % 3 != 0 && before.contains(&k)) { ok = false } }
+    println("{}", ok)
+}

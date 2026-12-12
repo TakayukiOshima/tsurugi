@@ -1,0 +1,3 @@
+// expect: error E2001
+// §13.3 幅の引数（1$）は usize
+fn main() { println("{:>1$}", 1, 2.0) }

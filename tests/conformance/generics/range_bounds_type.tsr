@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.6 BTreeSet.range の範囲は要素と同じ型の RangeBounds でなければならない
+use std.collections.BTreeSet
+fn main() {
+    let s: BTreeSet[i64] = BTreeSet.new()
+    let _r = s.range(1.5..2.0)
+}

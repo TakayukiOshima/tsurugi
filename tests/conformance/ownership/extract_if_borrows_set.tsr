@@ -1,0 +1,9 @@
+// expect: error E3016
+// §13.6 extract_if の反復子は集合を可変で借りるので、使い終わるまで集合を使えない
+use std.collections.HashSet
+fn main() {
+    let mut s: HashSet[i32] = HashSet.from_iter(0..5)
+    let mut it = s.extract_if(|x| *x > 2)
+    let n = s.len()
+    let _ = (it.next(), n)
+}

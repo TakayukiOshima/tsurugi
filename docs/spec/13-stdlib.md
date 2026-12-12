@@ -8,9 +8,9 @@
 
 | 層 | 前提 | モジュール |
 |---|---|---|
-| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `str` `prim` `atomic` |
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
-| std | OS あり | `panic` `process` `env` `fs` `time` `sys`、および出力の組込み関数 |
+| std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `sys`、および出力の組込み関数 |
 
 1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
 2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
@@ -22,10 +22,27 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `FromIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
+
+### 13.2.1 Option と Result
+
+`Option[T]`（`Some(T)`・`None`）と `Result[T, E]`（`Ok(T)`・`Err(E)`）は次のメソッドを持つ。f・d などの関数は必要なときだけ呼ばれ、値を取る（`self`）メソッドは中身をムーブする。
+
+| 分類 | Option | Result |
+|---|---|---|
+| 調べる | `is_some`・`is_none`・`is_some_and(f)`・`is_none_or(f)` | `is_ok`・`is_err`・`is_ok_and(f)`・`is_err_and(f)` |
+| 取り出す | `unwrap`・`expect(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` | `unwrap`・`expect(msg)`・`unwrap_err`・`expect_err(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` |
+| 変換する | `map(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`filter(p)`・`inspect(f)`・`ok_or(e)`・`ok_or_else(f)`・`zip(o)` | `map(f)`・`map_err(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`inspect(f)`・`inspect_err(f)`・`ok()`・`err()`・`context(msg)` |
+| 組み合わせる | `and(o)`・`and_then(f)`・`or(o)`・`or_else(f)`・`xor(o)` | `and(r)`・`and_then(f)`・`or(r)`・`or_else(f)` |
+| 参照 | `as_ref()`・`as_mut()` | `as_ref()`・`as_mut()` |
+| 書き換える | `take()`・`take_if(f)`・`replace(v)`・`insert(v)`・`get_or_insert(v)`・`get_or_insert_with(f)`（後ろの3つは中身への `&mut T` を返し、Option を可変で借りる） | — |
+| 中身の型による | `Option[&T]` の `copied()`（`T: Copy`）・`cloned()`（`T: Clone`、`Option[&mut T]` も）、`Option[Option[T]]` の `flatten()`、`Option[Result[T, E]]` の `transpose()`、`Option[(T, U)]` の `unzip()` | `Result[&T, E]` の `copied()`・`cloned()`、`Result[Result[T, E], E]` の `flatten()`、`Result[Option[T], E]` の `transpose()` |
+| 反復 | `iter()`・`iter_mut()`・`IntoIterator`（`Option[T]`・`&Option[T]`・`&mut Option[T]`）。中身を0個か1個返し（`DoubleEndedIterator`）、`Iterator.flatten` で None を飛ばせる | `iter()`・`iter_mut()`・`IntoIterator`（`Ok` の中身を0個か1個返す。`Err` は飛ばす） |
+
+`expect_err` は Ok のとき `msg: 中身` を示してパニックする（`@track_caller`）。`xor` はちょうど一方だけが Some のときそれを返す。`take_if(f)` は f が `true` を返したときだけ中身を取り出して None にし、f は中身を `&mut` で受け取る。
 
 ## 13.3 組込み関数と書式文字列
 
@@ -41,10 +58,57 @@
 
 **条項 13.3（書式文字列）**：
 1. 書式文字列は文字列リテラルでなければならない（E2060）。`println()` のように引数なしで呼べるものもある。
-2. `{}` は次の引数を `Display` で、`{:?}` は `Debug` で書式化する。`{{` と `}}` はそれぞれ `{`・`}` を表す。それ以外の `{…}` の指定（幅・精度・位置・名前）は v0.1 では使えず、エラー（E2061）。
-3. プレースホルダの数と引数の数が一致しなければエラー（E2062）。各引数の型が対応するトレイトを実装していなければエラー（E2020）。
-4. これらの検査はすべてコンパイル時に行い、実行時に書式文字列を解析しない。
-5. 引数は借用して書式化する（ムーブしない）。
+2. `{{` と `}}` はそれぞれ `{`・`}` を表す。それ以外の `{…}` はプレースホルダ（穴）で、次の形をとる。形に合わなければエラー（E2061）。
+
+```text
+穴     := '{' [引数] [':' 指定] '}'
+引数   := 整数 | 識別子
+指定   := [[埋め文字] 揃え] ['+'] ['#'] ['0'] [幅] ['.' 精度] [種類]
+揃え   := '<' | '^' | '>'
+幅     := 整数 | 整数 '$' | 識別子 '$'
+精度   := 整数 | 整数 '$' | 識別子 '$' | '*'
+種類   := '' | '?' | 'x' | 'X' | 'b' | 'o' | 'e' | 'E'
+```
+
+3. **引数**：省略すると次の位置引数（`{}` が現れるたびに 0, 1, 2, … と進む）、整数はその位置の引数（0 から数える。`{0} {0:?}` のように同じ引数を何度でも使える）、識別子はその名前の変数（`{x}` は `x` を書式化する。スコープにない名前は E1013）。
+4. **種類**と、引数の型が実装しなければならないトレイト（実装していなければ E2020）：
+
+| 種類 | トレイト | 実装する型 | 例 |
+|---|---|---|---|
+| なし | `Display` | | `{}` |
+| `?` | `Debug` | | `{:?}` |
+| `x`・`X` | `LowerHex`・`UpperHex` | 整数 | `255` → `ff`・`FF` |
+| `b` | `Binary` | 整数 | `5` → `101` |
+| `o` | `Octal` | 整数 | `8` → `10` |
+| `e`・`E` | `LowerExp`・`UpperExp` | 浮動小数点数 | `1234.5` → `1.2345e3`・`1.2345E3` |
+
+   負の整数の `x`・`b`・`o` は、その型の幅の2の補数のビット列を表す（`-1i8` → `ff`）。`e` は、精度がなければ読み戻したときに同じ値になる最短の仮数で、指数に `+` や先頭の `0` を付けない（`0.00012` → `1.2e-4`）。
+
+5. **幅**：書式化した結果が幅（文字数）に満たなければ、埋め文字（既定は空白）で埋める。揃えは `<` 左、`^` 中央（余りは右側）、`>` 右で、省略すると数値（整数・浮動小数点数）は右、それ以外は左に揃える。幅は穴の出力全体に対して適用する（`{:20?}` は構造体の Debug 出力全体を 20 文字に揃える）。
+6. **精度**：浮動小数点数では小数点以下の桁数（最も近い値に丸め、ちょうど中間なら偶数側：`{:.1}` で `0.25` → `0.2`）、`e`・`E` では仮数の小数点以下の桁数、`str`・`String` の `Display` では最大の文字数（`{:.3}` で `"abcdef"` → `abc`）。それ以外の型の扱いは各実装による（標準の Debug は、`Vec[f64]` の要素など中の浮動小数点数に精度を伝える）。
+7. **幅・精度の引数**：`N$` は位置 N の引数、`名前$` はその名前の変数を幅・精度に使い、`.*` は次の位置引数を精度に、その次を値に使う。これらの引数の型は `usize` でなければならない（E2001）。
+8. **フラグ**：`+` は 0 以上の数にも `+` を付ける。`0` は、符号（と `#` の接頭辞）の後ろを `0` で埋めて幅に合わせる（揃え・埋め文字は無視する）。`#` は `x`・`b`・`o` に接頭辞 `0x`・`0b`・`0o` を付け、`?` と組み合わせた `{:#?}` は Debug の出力を整形する：括弧 `{ } [ ] ( )` ごとに改行して 4 文字ずつ字下げし、要素の後ろに `,` を付ける（文字列・文字のリテラルの中は変えない）。
+9. 引数の数の検査：位置を明示せず名前も使わない書式文字列で、穴の数と引数の数が一致しなければエラー（E2062）。存在しない位置の参照、使われない引数もエラー（E2062）。
+10. これらの検査はすべてコンパイル時に行い、実行時に書式文字列を解析しない。
+11. 引数は借用して書式化する（ムーブしない）。
+
+```tsurugi
+@derive(Debug)
+struct Point { x: i32, y: i32 }
+fn main() {
+    let name = "pi"
+    let w = 8
+    assert(format("[{:>6}|{:<6}|{:^6}]", 42, "ab", 'c').as_str() == "[    42|ab    |  c   ]")
+    assert(format("{:.2} {:+} {:05} {:08.3}", 3.14159, 7, -42, -1.5).as_str() == "3.14 +7 -0042 -001.500")
+    assert(format("{:x} {:#X} {:#010b} {:o}", 255, 255, 5, 8).as_str() == "ff 0xFF 0b00000101 10")
+    assert(format("{:e} {:.1e}", 1234.5, 0.00012).as_str() == "1.2345e3 1.2e-4")
+    assert(format("{name}={:>w$.3}", 3.14159).as_str() == "pi=   3.142")
+    assert(format("{0}-{0:?}-{1:*^5}", "a", 1).as_str() == "a-\"a\"-**1**")
+    assert(format("{:#?}", Point { x: 1, y: 2 }).as_str() == "Point {\n    x: 1,\n    y: 2,\n}")
+}
+```
+
+> **[v0.1 実装]** 名前で参照できるのはスコープにある変数だけで、`format("{x}", x = 1)` のような名前付きの引数の構文はない。`-` フラグ、16進の Debug（`{:x?}`）は使えない（E2061）。
 
 ## 13.4 書式化のトレイト
 
@@ -53,6 +117,8 @@ trait Display { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 ```
 - `Display` は利用者向けの表示、`Debug` は開発者向けの表示である。`@derive(Debug)` で生成できる。
+- `LowerHex`・`UpperHex`・`Binary`・`Octal`・`LowerExp`・`UpperExp`（§13.3 の種類 `x`・`X`・`b`・`o`・`e`・`E`）も同じ形のトレイトで、標準ライブラリは整数（前の4つ）・浮動小数点数（後の2つ）に実装する。
+- `Formatter` は、実装から書式の指定を参照するメソッドを持つ：`width()`・`precision()`（`Option[usize]`）、`fill()`、`align()`（`Option[Alignment]`）、`sign_plus()`・`alternate()`・`sign_aware_zero_pad()`、精度で切り詰めて書く `pad(s)`。幅の埋めは処理系が穴の出力全体に対して行うので、実装が幅を扱う必要はない。
 - 基本型の表示：
 
 | 型 | `Display` | `Debug` |
@@ -73,17 +139,47 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - 部分文字列の境界が文字の途中にあればパニックする。
 - `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す（整数は `ParseIntError`）。
 - `std.str.from_utf8(b)`・`String.from_utf8(v)` はバイト列を検査して文字列にする（不正なら `Utf8Error`）。`String.from_utf8_lossy(b)` は不正な部分を U+FFFD に置き換える。
+- **パターン**：検索・分割のメソッドの引数は、トレイト `std.str.Pattern` を実装する型（`&str`：部分文字列、`char`：その1文字、`FnMut(char) -> bool`：条件を満たす1文字（`char.is_whitespace` のような関数も）、`&String`、`&&str`）である。空の文字列は、すべての文字の境界に長さ 0 で一致する（`"ab".split("")` は `["", "a", "b", ""]`）。それ以外の型を渡すと E2020。
+- 検索：`find(p)`・`rfind(p)`（一致の始まりのバイト位置）、`contains(p)`・`starts_with(p)`・`ends_with(p)`、`matches(p)`（一致した部分の反復子）・`match_indices(p)`（位置との組）。
+- 分割：`split(p)`（区切りが続けば空の部分も返す。空の文字列は `[""]`）、`split_terminator(p)`（末尾の空の部分を返さない）、`rsplit(p)`（末尾から）、`splitn(n, p)`・`rsplitn(n, p)`（最大 n 個で、最後の部分は残り全体）、`split_once(p)`・`rsplit_once(p)`（最初・最後の一致で2つに分けた `Option[(&str, &str)]`）、`split_whitespace()`（空白で区切った空でない部分。末尾からも）、`lines()`（`\n` で区切り、行末の `\r` を取り除く。最後が改行なら空の行を返さない）。返す部分文字列は元の文字列を借用する。
+- 取り除く：`strip_prefix(p)`・`strip_suffix(p)`（一致すれば残りを `Some`）、`trim_matches(p)`・`trim_start_matches(p)`・`trim_end_matches(p)`（くり返し取り除く）、`trim`・`trim_start`・`trim_end`（ASCII の空白）。置き換え：`replace(p, to)`・`replacen(p, to, n)`（先頭から n 個まで。空の文字列のパターンはすべての境界に一致するので `"x".replace("", "y")` は `"yxy"`）。
+- 文字：`chars()`、`char_indices()`（バイト位置との組。末尾からも）、`char_count()`、`is_char_boundary(i)`。ASCII：`is_ascii`・`eq_ignore_ascii_case`・`to_ascii_uppercase`・`to_ascii_lowercase`（`to_uppercase`・`to_lowercase` も ASCII の英字だけを変える）。
+- `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
+- `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。
+
+> **[v0.1 実装]** `is_alphabetic`・`is_alphanumeric`・`is_uppercase`・`is_lowercase`・`is_numeric`・`is_whitespace` と `split_whitespace` は ASCII の範囲だけを判定する（Unicode の文字種の表を持たない）。`is_digit()`・`to_digit()` は引数を取らない10進の版で、基数を指定するときは `to_digit_radix(r)` を使う（Rust の `is_digit(radix)`・`to_digit(radix)` と異なる）。`&str` のパターンは素朴な探索（最悪 O(nm)）で、`String.retain` は新しい文字列を作って置き換える。
 
 ## 13.6 コレクション
 
 | 型 | 規範的な性質 |
 |---|---|
-| `Vec[T]` | 連続したメモリに要素を置く可変長配列。`push` は償却 O(1)、添字アクセスは O(1) で範囲検査付き。容量が足りなければ再確保し、要素はムーブされる（要素への参照は再確保をまたいで生存できない。借用検査で保証される） |
+| `Vec[T]` | 連続したメモリに要素を置く可変長配列。`push` は償却 O(1)、添字アクセスは O(1) で範囲検査付き。容量が足りなければ再確保し、要素はムーブされる（要素への参照は再確保をまたいで生存できない。借用検査で保証される）。`extract_if(r, f)` は範囲 r（`RangeBounds[usize]`）の要素のうち f（`FnMut(&mut T) -> bool`）が `true` を返すものを取り除いて先頭から返す遅延の反復子で、残す要素は順序を保って前へ詰める。f は残す要素も書き換えられる。進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニックし、反復子は配列を可変で借りる。`extend(items)` は `items: IntoIterator[Item = T]` の要素をすべて末尾に追加する。`drain(r)` は範囲 r の要素を取り除き、それを先頭から値で返す反復子 `Drain`（`next_back`・`len` も持つ）にする。反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（使い残しは drop する）、後ろの要素が前へ詰まる。容量は変わらない。範囲が長さを超えるとパニックし、反復子は配列を可変で借りる（`let _ = v.drain(r)` の反復子はスコープの終わりまで生存する（§7.3）ので、すぐ手放すには文として `v.drain(r)` と書く）。`dedup()`（`T: Eq`）は連続する等しい要素を1つにまとめ（最初の1つを残す。離れた重複は残る）、`dedup_by_key(key)` はキーの値が等しい連続要素を、`dedup_by(same)` は `same(今の要素, 直前に残した要素)`（どちらも `&mut`）が `true` を返す要素を取り除く。`resize(n, value)`（`T: Clone`）は長さを n にし（短くするときは末尾を drop、長くするときは value の複製を足し、最後の1つには value そのものを移す）、`resize_with(n, f)` は f() の値を足す。`swap_remove(i)` は添字 i の要素を取り除いて返し、空いた位置へ末尾の要素を移す（O(1)、順序は保たない。範囲外はパニック）。`retain_mut(f)` は `retain` と同じだが f が要素を `&mut` で受け取る。`splice(r, items)` は範囲 r の要素を取り除いて `items: IntoIterator[Item = T]` の要素に置き換え、取り除いた要素を先頭から値で返す反復子 `Splice`（`next_back`・`len` も持つ）にする。範囲が長さを超えるとパニックする |
+| `[]T`（スライス） | 連続した要素の借用した並び（`Vec[T]`・`[N]T` から自動参照外しで呼べる）。`windows(n)` は長さ n の部分スライス `&[]T` を1つずつずらしながら（重なりあり）先頭から返す反復子 `Windows`、`chunks(n)` は先頭から n ずつに区切った部分スライス（重なりなし、最後の1つは n より短いことがある）を返す反復子 `Chunks` で、どちらも `DoubleEndedIterator` を実装する（`chunks(n).rev()` の最初は短い末尾の区切り）。長さが n 未満なら `windows` は何も返さず、n が 0 ならどちらもパニックする（`@track_caller`）。部分スライスは元のスライスを借用し続ける。`concat()` は部分の並び（`[]Vec[T]`・`[]&[]T`、`T: Clone`）を1つの `Vec[T]` に、文字列の並び（`[]&str`・`[]String`）を1つの `String` につなげ、`join(sep)` は部分の間に区切り（`&[]T`・`&str`）を挟んでつなげる（空の並びは空、1つなら区切りを挟まない）。`sort_unstable()`（`T: Ord`）・`sort_unstable_by(cmp)`・`sort_unstable_by_key(f)` は等しい要素の順序を保たない並べ替えで、作業領域を確保せず、最悪でも O(n log n) で終わる（`sort` 系は安定で、長さ n の作業領域を使う）。比較関数がパニックしても要素は失われず、重複もしない。`fill(value)`（`T: Clone`）はすべての要素を value の複製で置き換え（最後の要素には value そのものを移す）、`fill_with(f)` は f() の値で先頭から置き換える（古い要素は drop する）。`rotate_left(mid)` は先頭の mid 個を末尾へ、`rotate_right(k)` は末尾の k 個を先頭へ回し（O(n)、作業領域なし）、量が長さを超えるとパニックする（`@track_caller`）。`get_mut`・`first_mut`・`last_mut` は可変参照、`split_first`・`split_last`（と `_mut`）は端の要素と残りの組を返す（空なら `None`）。`binary_search_by(f)`・`binary_search_by_key(b, key)` は比較関数・キーで2分探索し（見つかれば `Ok(位置)`、なければ `Err(挿入位置)`）、`partition_point(pred)` は pred が真の要素が前に並んだスライスで最初の偽の位置を返す。`select_nth_unstable(k)`（`T: Ord`）・`_by(k, cmp)`・`_by_key(k, f)` は添字 k に並べ替えたときそこへ来る要素を置き、前に以下、後ろに以上の要素を集めて `(&mut 前, &mut 要素, &mut 後ろ)` を返す（平均 O(n)、最悪 O(n log n)。k が範囲外ならパニック）。`split(pred)`・`rsplit(pred)`・`splitn(n, pred)` は pred が真の要素で区切った部分スライスを返し（区切りの要素は含めず、隣り合う区切りの間や端には空のスライスを返す）、`chunks_exact(n)` は長さちょうど n の部分だけを返して余りを `remainder()` で、`rchunks(n)` は末尾から n ずつ区切り（先頭側の1つが短いことがある）、`chunks_mut(n)` は `chunks` と同じ区切りの `&mut []T` を返す（いずれも両端から反復でき、n が 0 ならパニック）。可変版として `chunks_exact_mut(n)`（余りは `into_remainder()`）・`rchunks_mut(n)`・`rchunks_exact(n)`／`rchunks_exact_mut(n)`（先頭側の余りは `remainder()`・`into_remainder()`）・`split_mut(pred)`・`rsplit_mut(pred)`・`splitn_mut(n, pred)` もある。`split_inclusive(pred)`・`split_inclusive_mut(pred)` は区切りの要素を前の部分の末尾に含め（最後の要素が区切りでも空の部分を返さず、空のスライスなら何も返さない）、`chunk_by(pred)`・`chunk_by_mut(pred)` は隣どうしの組について pred(前, 後) が真の間を1つの部分にまとめる（`[1, 1, 2, 3, 3]` を `==` で `[1, 1]`・`[2]`・`[3, 3]`）。可変版の部分スライスは互いに重ならないので、同時に持って書き換えられる。`is_sorted()`（`T: Ord`）・`is_sorted_by(f)`・`is_sorted_by_key(f)`、`ends_with`・`strip_prefix`・`strip_suffix`（`T: Eq`）、`swap_with_slice`・`copy_from_slice`（`T: Copy`）・`clone_from_slice`（`T: Clone`）は長さが違えばパニックし（`@track_caller`）、`repeat(n)`（`T: Clone`）は n 回つなげた `Vec[T]` を返す。添字には `usize` と6種類の範囲（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）を使え、`Vec[T]` とスライスでは範囲の添字から可変な部分スライスも得られる（`v[2..].reverse()`） |
+| `[N]T`（配列） | 長さが型で決まる並び（スライスのメソッドも自動参照外しで呼べる）。`std.array.from_fn(f)` は f(0)…f(N−1) を要素とする配列を作る（N は結果の型から決まり、決まらなければ E2005）。`map(f)` は要素を先頭から順に f へ移して `[N]U` を、`each_ref()`・`each_mut()` は各要素への参照・可変参照の配列（可変参照は互いに重ならない）を、`zip(other)` は同じ位置の要素の組の配列を、`into_vec()`・`Vec.from(a)` は要素を移した `Vec[T]` を返す。`concat(other)` は2つの配列をつなげた `[N + M]T` を、`split_array[K]()` は先頭の K 個と残りの組 `([K]T, [N - K]T)` を（K > N ならパニック、`@track_caller`）、配列の配列の `flatten()` は `[N][M]T` を平らにした `[N * M]T` を返す（いずれも要素を移す。長さの式は §4）。配列は値で反復でき（`for s in [a, b]`、`IntoIterator`。反復子 `std.array.IntoIter[T, N]` は要素を移し、両端から反復でき、残りを `as_slice()`・`as_mut_slice()` で見られ、途中で手放すと残りを drop する。`T` に応じて `Clone`・`Debug` を実装する）、`Clone`（`T: Clone`、要素ごとに複製）・`Default`（`T: Default`、長さによらない）を実装する。スライスの `as_array()`・`as_mut_array()` は長さがちょうど N なら `&[N]T`・`&mut [N]T` として見た参照を、`first_chunk()`・`last_chunk()` は先頭・末尾の N 個を、`to_array()`（`T: Copy`）は複製した配列を `Option` で返す（N は型注釈か `s.as_array[3]()` で与える） |
 | `HashMap[K, V]` | `K: Hash + Eq`。挿入・検索・削除は平均 O(1)。既定のハッシュ関数は HashDoS 耐性のある鍵付きハッシュ（SipHash-1-3）で、反復の順序は定めない |
-| `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する |
-| `Rc[T]` | 参照カウントによる共有所有（§7.11） |
+| `HashMap.entry(k)` | キーの入口 `Entry`（`Occupied(OccupiedEntry)`・`Vacant(VacantEntry)`）を返し、探索1回で調べて書き換えられる。`or_insert(v)`・`or_insert_with(f)`・`or_insert_with_key(f)`・`or_default()` は値への `&mut V` を返し、`and_modify(f)` は値があれば書き換えて `Entry` を返す。`OccupiedEntry` は `get`・`get_mut`・`into_mut`・`insert`・`remove`・`remove_entry`、`VacantEntry` は `insert`・`into_key`。入口は表を可変で借りる |
+| `std.collections.HashSet[T]` | `T: Hash + Eq` の重複のない集合（`HashMap[T, ()]` と同じ性質）。`insert` は新しく入ったとき `true` を返す。集合演算 `union`・`intersection`・`difference`・`symmetric_difference` は要素の参照を返す反復子、`is_subset`・`is_superset`・`is_disjoint`。`extract_if(f)` は f が true を返す要素を取り除いて値で返す反復子で、集合を可変で借り、進んだ分だけ調べて取り除く（途中で手放すと、まだ調べていない要素は残る）。`HashMap.extract_if(f)`（`f: FnMut(&K, &mut V) -> bool`）も同じ |
+| `std.collections.VecDeque[T]` | 両端キュー。`push_front`・`push_back`・`pop_front`・`pop_back` は償却 O(1)、添字アクセス（`d[i]`・`get`）は O(1) で範囲検査付き。`insert`・`remove` は近い方の端から詰めて O(min(i, n−i))。`rotate_left`・`rotate_right`・`iter().rev()`（§13.7 の `DoubleEndedIterator`）。`as_slices()`・`as_mut_slices()` は要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）、`make_contiguous()` は要素を連続に並べ直してその全体を `&mut []T` で返す。`split_off(at)` は位置 `at` 以降を新しい `VecDeque` に移して返し、`append(&mut other)` は other の要素をすべて末尾へ移す。`drain(r)`（`r: RangeBounds[usize]`）は範囲の要素を呼んだ時点で取り除き、それを先頭から値で返す反復子 `DequeDrain`（`next_back` も持つ）にする。範囲が長さを超えるとパニックする。`range(r)`・`range_mut(r)` は範囲の要素の参照・可変参照を先頭から返す反復子（範囲が長さを超えるとパニック）、`resize(n, value)`（`T: Clone`）・`resize_with(n, f)` は長さを n にする（短くするときは末尾を捨て、長くするときは value の複製か f() の値を末尾に足す）。`extract_if(r, f)` は `Vec.extract_if` と同じく、範囲 r の要素のうち f（`FnMut(&mut T) -> bool`）が `true` を返すものを取り除いて先頭から返す遅延の反復子で、残す要素は順序を保って前へ詰める（途中で手放すとまだ調べていない要素は残り、範囲が長さを超えるとパニックする） |
+| `std.collections.BTreeMap[K, V]` | `K: Ord`。キーの昇順に並ぶ表で、挿入・検索・削除は O(log n)、反復（`iter`・`keys`・`values`・`into_iter`）はキーの昇順。`first_key_value`・`last_key_value`・`pop_first`・`pop_last`、`range(r)` は `r: RangeBounds[K]`（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`・`(Bound, Bound)`）に入る要素を昇順に返す。`iter_mut`・`values_mut`・`for (k, v) in &mut m`・`range_mut(r)` はキーの昇順に `(&K, &mut V)` を返す（キーは書き換えられない）。`entry(k)` は `BTreeEntry`（`Occupied(BTreeOccupiedEntry)`・`Vacant(BTreeVacantEntry)`）を返し、`HashMap.entry` と同じメソッドを持つ。`split_off(&k)` はキーが k 以上の要素を新しい `BTreeMap` に移して返し、`append(&mut other)` は other の要素をすべて移す（同じキーは other の値になり、other は空になる）。`extract_if(f)` は f（`FnMut(&K, &mut V) -> bool`）が `true` を返す要素を取り除いて `(K, V)` をキーの昇順に返す遅延の反復子で、進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る（反復子は表を可変で借りる）。`BTreeSet` も `split_off`・`append`・`extract_if`（f は `FnMut(&T) -> bool`）を持つ |
+| `std.collections.BTreeSet[T]` | `T: Ord` の順序付き集合（`BTreeMap[T, ()]` と同じ性質）。`first`・`last`・`pop_first`・`pop_last`・`range`、集合演算は新しい `BTreeSet` を返す。`extract_range(r)` は範囲の要素を取り除いて昇順の `Vec[T]` で返す（`BTreeMap.extract_range` も同じ）。`range_mut(r)` は範囲の要素をいったん取り除いて入れ物 `BTreeSetRangeMut` に移し、入れ物（`iter_mut`・`for x in &mut g`・`&mut []T`）で書き換えたあと、入れ物を手放すときに挿入し直す。要素を直接 `&mut` で渡さないので順序は壊れず、書き換えで等しくなった要素は1つにまとまる。入れ物は集合を可変で借りる |
+| `std.collections.BinaryHeap[T]` | `T: Ord` の優先度付きキュー（2分ヒープ）。`pop` は最大の要素を返す。`push`・`pop` は O(log n)、`peek` は O(1)、`From[Vec[T]]` は O(n)。`peek_mut()` が返す `PeekMut` で最大の要素を書き換えると、手放すときに位置を直す。`into_sorted_vec()` は昇順、`into_iter_sorted()` は大きい順に値で返す反復子 `HeapIntoIterSorted`（1つ取り出すごとに O(log n) で、使った分だけ並べる）、`drain_sorted()` は同じ順で取り出す反復子 `HeapDrainSorted` でヒープを可変で借り、手放すと残りの要素も取り除く（ヒープは空になる）、`iter`・`into_iter`・`drain` の順序は定めない。最小値から取り出すには `std.cmp.Reverse[T]`（順序を逆にする包み）で包む |
+| `Box[T]` | ヒープ上の1つの値を所有する。drop で中身を drop して解放する。`Deref`・`DerefMut`（`Target = T`）を実装し、`*b = v`・`b.field = v`・`b.method()` で中身を扱える |
+| `Rc[T]` | 参照カウントによる共有所有（§7.11）。`Deref` だけを実装する（中身を変更するには `Rc[RefCell[T]]`） |
+| `std.rc.Weak[T]` | 中身を生かさない弱参照（§7.11.5）。`Rc.downgrade` で作り `upgrade()` で `Option[Rc[T]]` を得る |
+| `std.cell.Cell[T]` | 値を丸ごと出し入れする内部可変の入れ物（§7.11.2） |
+| `std.cell.RefCell[T]` | 借用規則を実行時に検査する内部可変の入れ物（§7.11.3）。`borrow()`・`borrow_mut()` |
+| `std.cell.UnsafeCell[T]` | 内部可変性の土台（§7.11.1）。中身への `*mut T` を返す |
+| `std.sync.Arc[T]`・`std.sync.Weak[T]` | スレッド間で共有できる参照カウント（参照数をアトミックに数える、§7.12.5） |
+| `std.sync.Mutex[T]`・`Condvar` | 排他ロックと条件変数（§7.12.6）。`lock()` が `MutexGuard` を返す |
+| `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
 
-> **[v0.1 実装]** `HashMap` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`BTreeMap`・`HashSet`・`VecDeque` は未実装である。
+共通の操作：
+1. どのコレクションも（`BinaryHeap` の `Eq` を除き）`new()`・`len()`・`is_empty()`・`clear()`・`retain(f)`・`extend(items)`・`from_iter(items)`（`items: IntoIterator`）を持ち、`Default`・`Clone`（要素が `Clone` のとき）・`Eq`・`Debug` を実装する。`Debug` は表を `{k: v, …}`、集合を `{a, …}`、`VecDeque` を `[a, …]` と書く。
+2. `From[Vec[T]]`（表は `From[Vec[(K, V)]]`）で `Vec` から作れる。
+3. 所有する値・共有参照について `IntoIterator` を実装し、`for x in c`・`for x in &c` で反復できる（`VecDeque` は `&mut` も）。
+4. 範囲の型 `std.ops.Bound[T]`（`Included(T)`・`Excluded(T)`・`Unbounded`）と、範囲を表すトレイト `std.ops.RangeBounds[T]`（`start_bound`・`end_bound`）は `core` 層に置く。
+
+> **[v0.1 実装]** `HashMap`・`HashSet` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`VecDeque` は `Vec` と同じく生ポインタの領域を使う環状バッファで、満杯になると容量を2倍にし、折り返していた部分を広げた領域の続きへ移す。`make_contiguous` は折り返していれば容量と同じ大きさの領域を新しく確保して移す（O(n)）。`drain` は `split_off` を2回と `append` で実装し、`DequeDrain` は取り除いた要素を持つ `VecDeque` なので元の `VecDeque` を借りない（Rust の `Drain` と異なり、反復中も元の `VecDeque` を使える）。`range_mut` は `as_mut_slices` の2つのスライスを範囲で切り分けて反復する。`BTreeMap`・`BTreeSet` は最小次数 6（節のキーは 5〜11 個）の B 木で、削除は兄弟から借りるか併合して節の下限を保つ（CLRS の方式）。`BinaryHeap` は `Vec[T]` 上の2分ヒープである。`BTreeMap.iter_mut` は各節のキー・値・子の反復子を積んだスタックで、節のフィールドを別々に借りるので unsafe を使わない。`BTreeOccupiedEntry` は探したキーを持ち、値をそのキーで引き直す（O(log n)）。`extract_range` は下限だけを手がかりに「下限を満たす最小のキー」を取り除く操作（子の最大のキーで降りる先を決め、節の下限を保つ）を k 回くり返す（O(k log² n)）。`split_off` も同じ操作で k 以上の要素を取り出して新しい木に挿入する（移す要素の数を m として O(m log² n)。Rust の O(log n) の分割とは異なる）。`BTreeMap.range_mut` は下限まで降りる道の各節の反復子を、飛ばすキーと子の分だけ進めて積む。`Vec.extract_if` は作るときに長さを 0 にしておき（反復子が手放されずに忘れられても要素が二重に drop されない）、調べた位置と取り除いた個数を持って、残す要素をその個数だけ前へ移す。手放すときにまだ調べていない後ろの部分を詰めて長さを戻す。全体で O(n)。`Vec.splice` は範囲の後ろと範囲を `split_off` で切り離し、置き換えの要素を足してから後ろを `append` で戻す（O(n)）。置き換えは呼んだ時点で終わり、`Splice` は取り除いた要素を持つので元の `Vec` を借りない（Rust の `Splice` は手放すときに置き換え、反復中は元の `Vec` を借りる）。`dedup_by`・`retain_mut` は `swap` だけで要素を動かして最後に `truncate` する。スライスの `sort_unstable_by` は内省ソート（3つの中央値を基準値とする Hoare 分割のクイックソートで、大きい方の区間はループ、小さい方は再帰で扱う。再帰の深さが 2⌊log₂ n⌋+2 を超えた区間はヒープソートに切り替え、長さ 16 以下の区間は挿入ソート）で、要素を `swap` だけで動かす。`rotate_left`・`rotate_right` は3回の反転で実装する。`select_nth_unstable_by` は内省ソートと同じ分割で k を含む側だけを続けて調べるクイックセレクトで、分割の回数が 2⌊log₂ n⌋+2 を超えたらヒープソートに切り替える。配列の `from_fn` は `std.intrinsics.uninit` で作った配列に要素を先頭から書く（パニックは巻き戻さずに中断するので、書いていない要素を drop しない）。`map`・`zip`・`into_vec` は要素を `ptr_read` で移して元の配列を `forget` する。配列を値で反復する `IntoIterator` の `std.array.IntoIter[T, N]` は配列を `ManuallyDrop[[N]T]` に包んで持ち、まだ返していない添字の範囲だけを `ptr_read` で移し、手放すときに `drop_in_place` で drop する（ヒープを使わない）。その drop は要素を drop するだけなので、`Vec` などと同じく、要素の型が参照の先を読まなければ借用の生存期間を延ばさない（§7.4）。`chunks_mut` などスライスの可変版の反復子はすべて、残りの部分を `Option[&mut []T]` で持ち、`split_at_mut` で切り分けるので unsafe を使わない。`Vec.drain` も作るときに長さを範囲の先頭にしておき、手放すときに使い残しを drop して後ろの要素を詰め、長さを戻す（O(n)）。`VecDeque.extract_if` も同じ方式で、論理位置を物理位置に直して1要素ずつ移す（全体で O(n)）。`BTreeMap.extract_if`・`BTreeSet.extract_if` は作るときに表全体を反復子へ移し、`pop_first` で昇順に1つずつ調べて、残す要素は表へ挿入し直す。反復子を手放すとき、まだ調べていない要素を `append` で表へ戻す。全体で O(n log n)。
 
 ## 13.7 反復子
 
@@ -91,19 +187,54 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 trait Iterator {
     type Item
     fn next(&mut self) -> Option[Self.Item]
-    // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all to_vec
+    // 既定メソッド：count last nth enumerate take skip step_by zip map filter fold any all
+    //               for_each find position to_vec collect sum product chain
+    //               filter_map flat_map flatten take_while skip_while peekable
+    //               min max min_by max_by min_by_key max_by_key
+    //               reduce find_map partition unzip scan inspect map_while fuse cycle
+    //               try_fold try_for_each by_ref copied cloned eq ne cmp lt le gt ge
+    //               is_sorted is_sorted_by is_sorted_by_key
 }
+impl[I: Iterator] Iterator for &mut I                // by_ref・for x in &mut it
 trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self.IntoIter }
+trait DoubleEndedIterator: Iterator {
+    fn next_back(&mut self) -> Option[Self.Item]
+    fn rev(self) -> Rev[Self]                       // 既定メソッド：rev nth_back rfind rfold
+}
+trait Extend[A] { fn extend_one(&mut self, item: A) }     // partition・unzip の集め先
+trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
+trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
+trait Sum[A] { fn sum[I: Iterator[Item = A]](it: I) -> Self }
+trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 ```
-1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。
+1. `for` 文は `IntoIterator`（または `Iterator`）を使う（§5.6）。すべての `Iterator` は自分自身を返す `IntoIterator` でもある（`impl[I: Iterator] IntoIterator for I`）ので、`IntoIterator[Item = T]` を取る関数に範囲や反復子をそのまま渡せる。
 2. 反復子の適合子（`map`・`filter` など）は遅延評価で、`next` が呼ばれたときに1要素ずつ計算する。
-3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、`str.chars()`・`split()` など。
+3. 標準の実装：`Vec[T]`（要素をムーブ）、`&Vec[T]`・`&[]T`・`&[N]T`（共有参照）、`&mut Vec[T]`・`&mut []T`・`&mut [N]T`（可変参照）、整数の範囲 `a..b`・`a..=b`、`str.chars()`・`split()`、§13.6 のコレクションなど。
 
-> **[v0.1 実装]** 捕捉するクロージャがないため、`map`・`filter` などに渡す関数は関数ポインタ（捕捉のないクロージャ）に限られる。
+4. クロージャを受け取るメソッドの境界：`map[B, F: FnMut(Self.Item) -> B]`、`filter[P: FnMut(&Self.Item) -> bool]`、`fold[B, F: FnMut(B, Self.Item) -> B]`、`any`・`all`・`find`・`position`（`FnMut`）、`for_each[F: FnMut(Self.Item)]`。`map`・`filter` は適合子 `Map[I, F]`・`Filter[I, P]` を返す。
+5. クロージャを受け取るその他のメソッド：`Option.map`・`and_then`・`unwrap_or_else`・`filter`、`Result.map`・`map_err`・`and_then`・`unwrap_or_else`（`FnOnce`）、`Vec.retain`、`[]T.sort_by`・`sort_by_key`（`FnMut`。`Vec[T]` でも使える）。
+6. `collect[B: FromIterator[Self.Item]](self) -> B` は要素を集めて B を作る。B は受け取る側の型（`let v: Vec[i32] = it.collect()`）か `collect[B]()` で決め、決まらなければ E2005。標準の実装は `Vec[T]`、`String`（`char`・`&str`・`String` の反復子から）、`HashMap`・`HashSet`・`BTreeMap`・`BTreeSet`・`VecDeque`・`BinaryHeap`、`Option[V]`（すべて `Some` なら `Some(集めた値)`、`None` があれば `None`）、`Result[V, E]`（すべて `Ok` なら `Ok(集めた値)`、そうでなければ最初の `Err`）。`Option`・`Result` は `None`・`Err` に出会うと、それ以降の要素を取り出さない。集める先の型から要素の型が決まる（`let v: Vec[i64] = (0..5).collect()` の範囲は `Range[i64]`）。
+7. `DoubleEndedIterator` は末尾からも取り出せる反復子で、`next` と `next_back` は同じ並びの両端から取り、出会ったら両方とも `None` を返す。`rev()` は逆順に返す適合子 `Rev[I]` を返す。実装するのは、整数の範囲 `a..b`・`a..=b`、スライスの `iter`・`iter_mut`、`Vec.into_iter`、`str.chars()`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`BTreeSet` の `iter`・`into_iter`、適合子 `map`・`filter`・`rev`・`chain`（元の反復子が実装するとき）。順序のない `HashMap`・`HashSet` の反復子は実装しない。
+8. `chain(other)` は自分の要素を返し終えたら `other`（`IntoIterator[Item = Self.Item]`）の要素を返す適合子 `Chain[A, B]` を返す。要素の型が違えば E2065。
+9. `sum[S: Sum[Self.Item]]()`・`product[P: Product[Self.Item]]()` は要素の合計・積を返す。結果の型は受け取る側の型か `sum[S]()` で決める。`Sum`・`Product` はすべての整数型・浮動小数点型について、値の反復子と参照（`&T`）の反復子の両方で実装する。空なら 0・1。整数のオーバーフローは `+`・`*` と同じく検査する（§4.2）。
+
+10. `filter_map[B, F: FnMut(Self.Item) -> Option[B]]` は f が `Some(y)` を返した要素の y だけを返す。`flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U]` は各要素に f を適用し、返された反復子の要素を順に返す。`flatten()`（`Self.Item: IntoIterator`）は要素の反復子をつなげる。3つとも元の反復子（`flat_map`・`flatten` は内側の反復子も）が `DoubleEndedIterator` なら末尾からも反復でき、前後から交互に取り出すと、まだ返していない要素だけが残る。
+11. `take_while(p)` は p が `true` を返す間だけ要素を返し、最初に `false` になった要素で終わる（その要素は捨てられ、以後は元の反復子を進めない）。`skip_while(p)` は p が `true` を返す先頭の要素を飛ばし、最初に `false` になった要素から後をすべて返す。
+12. `peekable()` は `Peekable[I]` を返す。`peek()` は次の要素の共有参照、`peek_mut()` は可変参照を取り出さずに返し（書き換えると次の `next` はその値を返す）、`next_if(f)` は次の要素が f を満たせば取り出し、`next_if_eq(&x)`（`Item: Eq`）は x と等しければ取り出す。`peek` の参照は反復子を可変で借りたままにする。
+13. `max()`・`min()`（`Self.Item: Ord`）は最大・最小の要素を `Option` で返す（空なら `None`）。等しいものが複数あれば、`max` 系は最後のもの、`min` 系は最初のものを返す。`max_by(cmp)`・`min_by(cmp)` は比較関数で、`max_by_key(f)`・`min_by_key(f)` は f の値（`K: Ord`）で比べる。`f64` などの `Ord` を実装しない型には `max_by`・`min_by` を使う。
+
+14. `reduce(f)` は最初の要素を初期値として畳み込む（空なら `None`）。`find_map(f)` は f が `Some` を返す最初の値。`partition(f)` は f（`FnMut(&Self.Item) -> bool`）が `true` の要素と `false` の要素を、順序を保って2つの集まり（`B: Default + Extend[Self.Item]`。`Vec[T]`、`String` は `char`・`&str`・`String` から）に分ける。`unzip()` は組 `(A, Z)` の反復子を2つの集まりに分ける。集まりの型は受け取る側の型で決める（`let (a, b): (Vec[i32], Vec[i32]) = it.partition(f)`）。
+15. `scan(init, f)` は状態（f が `&mut St` で受け取る）を持ち回りながら f の `Some` の値を返し、f が `None` を返すと終わる。`inspect(f)` は各要素を f に参照で渡してからそのまま返す。`map_while(f)` は f が `Some` を返す間だけその値を返し、最初の `None` で終わる（以後は元の反復子を進めない）。`fuse()` は一度 `None` を返したら以後も `None` だけを返す（元の反復子を手放す）。`cycle()`（`Self: Clone`）は終わると最初の状態の複製からくり返す（空なら何も返さない）。`Clone` を実装するのは、整数の範囲、スライスの `iter`・`windows`・`chunks`、`str.chars()`、適合子 `enumerate`・`take`・`skip`・`step_by`・`zip`・`rev`・`chain`・`copied`・`cloned`・`fuse`・`cycle`（元の反復子が `Clone` のとき）。クロージャを持つ適合子（`map` など）は複製できない（E2020）。
+16. `try_fold(init, f)`・`try_for_each(f)` は f が失敗（`None`・`Err`）を返したらそこで止まってそれを返し、最後まで成功すれば `Some(値)`・`Ok(値)` を返す。成功と失敗の区別はトレイト `std.ops.Try`（`Option[T]`・`Result[T, E]` が実装する。`branch` は成功なら `Ok(値)`、失敗なら `Err(そのまま返す値)`）で決める。反復子を `&mut self` で使うので、止まった後も残りの要素を取り出せる。
+17. `by_ref()` は反復子の可変参照を返す。反復子の可変参照 `&mut I` も反復子（`DoubleEndedIterator` も）なので、`it.by_ref().take(3)`・`for x in &mut it` で一部を使い、残りを it から続けて使える。参照を使っている間は it を使えない（E3016）。
+18. `copied()`・`cloned()` は参照の要素（`&T`）をコピー（`T: Copy`）・複製（`T: Clone`）した値にする（元が `DoubleEndedIterator` なら末尾からも）。`eq(other)`・`ne`（`Item: Eq`）は2つの並びが同じ長さで要素がすべて等しいか、`cmp(other)`・`lt`・`le`・`gt`・`ge`（`Item: Ord`）は辞書式の比較（先に尽きた方が小さい）。other は要素の型が同じ `IntoIterator`。`is_sorted()`（`Item: Ord`）・`is_sorted_by(f)`（隣どうしの組すべてで f(前, 後) が `true`）・`is_sorted_by_key(f)` は並びが昇順か。
+19. `DoubleEndedIterator` の `nth_back(n)` は末尾から n 個飛ばした要素、`rfind(p)` は末尾から探した最初の要素、`rfold(init, f)` は末尾から畳み込んだ値。
+
+> **[v0.1 実装]** `copied`・`cloned` の適合子 `Copied['a, I, T]`・`Cloned['a, I, T]` は、要素の型 T を大きさ 0 の欄（`[0]&'a T`）で持つ（impl の型引数が self の型に現れる必要があるため）。`partition`・`unzip` は1要素ずつ `Extend.extend_one` で足す。`enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
 
 ## 13.8 メモリとポインタ
 
-- `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`。
+- `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`、`ManuallyDrop[T]`。`ManuallyDrop.new(v)` で包んだ値は、スコープを抜けても、構造体のフィールドや配列の要素として親が drop されても、中身の drop が呼ばれない（`needs_drop[ManuallyDrop[T]]()` は偽）。中身は `Deref`・`DerefMut` で使い、`ManuallyDrop.into_inner(m)` で取り出す（以後は普通に drop される）。`unsafe fn ManuallyDrop.drop(&mut m)` は中身をその場で drop し、`unsafe fn ManuallyDrop.take(&mut m)` は中身を読み出して返す（どちらも、その後に同じ中身を使うと未定義動作）。`T` に応じて `Clone`・`Default`・`Eq`・`Debug` を実装する。
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
 

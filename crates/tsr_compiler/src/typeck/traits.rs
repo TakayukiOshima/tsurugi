@@ -23,17 +23,44 @@ pub enum SelectResult {
 #[derive(Clone, Default, Debug)]
 pub struct ParamEnv {
     pub preds: Vec<TraitRef>,
+    /// 関連型の束縛：(トレイト参照, 関連型, 型)
+    pub projs: Vec<(TraitRef, DefId, Ty)>,
 }
 
 impl Tcx {
     pub fn param_env(&self, d: DefId) -> ParamEnv {
         let mut preds: Vec<TraitRef> = vec![];
+        let mut projs = vec![];
         for p in self.all_predicates(d) {
-            if let Predicate::Trait(tr) = p {
-                self.elaborate(&tr, &mut preds, 0);
+            match p {
+                Predicate::Trait(tr) => self.elaborate(&tr, &mut preds, 0),
+                Predicate::Projection(tr, a, t) => projs.push((tr, a, t)),
+                Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
             }
         }
-        ParamEnv { preds }
+        let mut env = ParamEnv { preds, projs };
+        if !env.projs.is_empty() {
+            // 束縛した関連型を述語の中でも具体化する（`I: Iterator[Item = T], I.Item: Debug` → `T: Debug`）
+            let mut inf = InferTables::default();
+            let norm = |tcx: &Tcx, inf: &mut InferTables, env: &ParamEnv, s: &Substs| -> Substs {
+                s.iter()
+                    .map(|a| match a {
+                        GenericArg::Ty(t) => GenericArg::Ty(tcx.normalize(inf, env, t)),
+                        x => x.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            };
+            let preds: Vec<TraitRef> =
+                env.preds.iter().map(|p| TraitRef { def: p.def, substs: norm(self, &mut inf, &env, &p.substs) }).collect();
+            let projs: Vec<(TraitRef, DefId, Ty)> = env
+                .projs
+                .iter()
+                .map(|(tr, a, t)| (tr.clone(), *a, self.normalize(&mut inf, &env, t)))
+                .collect();
+            env = ParamEnv { preds, projs };
+        }
+        env
     }
 
     /// 上位トレイトを展開する（T: Ord なら T: Eq も成り立つ）
@@ -51,12 +78,22 @@ impl Tcx {
     }
 
     pub fn fresh_substs_for(&self, inf: &mut InferTables, d: DefId) -> Substs {
-        self.all_generic_params(d)
+        let params = self.all_generic_params(d);
+        // 長さの推論変数の由来（診断用）。comptime 引数があるときだけ作る
+        let owner = if params.iter().any(|p| matches!(p.kind, GenericParamKind::Const(_))) {
+            match self.impls.get(&d) {
+                Some(i) => format!("impl {}", self.ty_str(&i.self_ty)),
+                None => self.def_name(d),
+            }
+        } else {
+            String::new()
+        };
+        params
             .iter()
             .map(|p| match &p.kind {
                 GenericParamKind::Type => GenericArg::Ty(inf.new_var()),
                 GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
-                GenericParamKind::Const(_) => GenericArg::Const(inf.new_const_var()),
+                GenericParamKind::Const(_) => GenericArg::Const(inf.new_named_const_var(&p.name, owner.clone())),
             })
             .collect::<Vec<_>>()
             .into()
@@ -104,6 +141,147 @@ impl Tcx {
         })
     }
 
+    /// 型 t（構造体・列挙型）に自動トレイト tr の明示的な実装があるか
+    fn has_explicit_auto_impl(&self, tr: DefId, t: &Ty) -> bool {
+        let TyKind::Adt(d, _) = t.kind() else {
+            return false;
+        };
+        self.trait_impls
+            .get(&tr)
+            .map(|v| {
+                v.iter()
+                    .any(|i| matches!(self.impls[i].self_ty.kind(), TyKind::Adt(x, _) if x == d))
+            })
+            .unwrap_or(false)
+    }
+
+    /// 自動トレイト Send・Share の構造的な判定。None は推論変数が残っていて決められない。
+    /// - 基本型・関数は両方を満たし、生ポインタはどちらも満たさない
+    /// - `&T` は T: Share なら両方、`&mut T` は T: Send なら Send、T: Share なら Share
+    /// - 構造体・列挙型は、そのトレイトの明示的な実装（`unsafe impl`）があればそれに従い、なければすべてのフィールドが満たすとき。
+    ///   `UnsafeCell` は Share を満たさない
+    /// - クロージャは捕捉した値の型、`dyn Tr` は Tr の上位トレイトにそのトレイトがあるとき
+    pub fn builtin_auto(
+        &self,
+        inf: &InferTables,
+        env: &ParamEnv,
+        tr: DefId,
+        t: &Ty,
+        depth: u32,
+    ) -> Option<bool> {
+        thread_local! {
+            static IN_PROGRESS: std::cell::RefCell<Vec<(DefId, Ty)>> = std::cell::RefCell::new(vec![]);
+        }
+        let t = inf.shallow(t);
+        if depth > 48 {
+            return Some(false);
+        }
+        let share = self.is_lang(tr, "Share");
+        let other = if share {
+            self.lang("Send")
+        } else {
+            self.lang("Share")
+        };
+        let all = |v: &[Ty], tr: DefId| -> Option<bool> {
+            let mut amb = false;
+            for x in v {
+                match self.builtin_auto(inf, env, tr, x, depth + 1) {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => amb = true,
+                }
+            }
+            if amb {
+                None
+            } else {
+                Some(true)
+            }
+        };
+        Some(match t.kind() {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Never
+            | TyKind::Str => true,
+            TyKind::FnPtr(_) | TyKind::FnDef(..) => true,
+            TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error => true,
+            TyKind::Infer(_) => return None,
+            TyKind::Ptr(..) => false,
+            TyKind::Ref(_, m, x) => {
+                // &T：Send・Share とも T: Share。&mut T：Send は T: Send、Share は T: Share
+                let need = if *m == Mutbl::Not {
+                    if share {
+                        tr
+                    } else {
+                        other?
+                    }
+                } else {
+                    tr
+                };
+                return self.builtin_auto(inf, env, need, x, depth + 1);
+            }
+            TyKind::Slice(x) | TyKind::Array(x, _) => return all(std::slice::from_ref(x), tr),
+            TyKind::Tuple(v) => return all(v, tr),
+            TyKind::Closure(_, _, cs) => {
+                if let Some(GenericArg::Ty(u)) = cs.last() {
+                    let u = inf.shallow(u);
+                    return match u.kind() {
+                        TyKind::Tuple(v) => all(v, tr),
+                        TyKind::Infer(_) => None,
+                        _ => Some(true),
+                    };
+                }
+                true
+            }
+            TyKind::Dyn(d, ds, autos) => {
+                let mut sup = vec![];
+                self.elaborate(&self.dyn_trait_ref(&t, *d, ds), &mut sup, 0);
+                let bit = if self.is_lang(tr, "Send") { AUTO_SEND } else { AUTO_SHARE };
+                autos & bit != 0 || sup.iter().any(|x| x.def == tr)
+            }
+            TyKind::Param(..) | TyKind::Projection(..) => {
+                env.preds.iter().any(|p| p.def == tr && p.self_ty() == t)
+            }
+            TyKind::Adt(d, s) => {
+                // 明示的な実装があればそれに従う
+                if self.has_explicit_auto_impl(tr, &t) {
+                    let mut inf2 = inf.clone();
+                    let trf = TraitRef {
+                        def: tr,
+                        substs: vec![GenericArg::Ty(t.clone())].into(),
+                    };
+                    return match self.select_impl_only(&mut inf2, env, &trf, depth + 1) {
+                        SelectResult::Ok(_) => Some(true),
+                        SelectResult::NoImpl => Some(false),
+                        SelectResult::Ambiguous => None,
+                    };
+                }
+                if share && self.is_lang(*d, "UnsafeCell") {
+                    return Some(false);
+                }
+                // 再帰する型（連結リストなど）：判定中の型に戻ったら満たすとみなす（余帰納的）
+                let key = (tr, t.clone());
+                if IN_PROGRESS.with(|p| p.borrow().contains(&key)) {
+                    return Some(true);
+                }
+                IN_PROGRESS.with(|p| p.borrow_mut().push(key));
+                let adt = self.adt(*d);
+                let mut fields = vec![];
+                for v in &adt.variants {
+                    for f in &v.fields {
+                        fields.push(erase_regions(&subst(&f.ty, s)));
+                    }
+                }
+                let r = all(&fields, tr);
+                IN_PROGRESS.with(|p| {
+                    p.borrow_mut().pop();
+                });
+                return r;
+            }
+        })
+    }
+
     pub fn is_copy(&self, env: &ParamEnv, t: &Ty) -> bool {
         let inf = InferTables::default();
         self.builtin_copy(&inf, env, t, 0).unwrap_or(false)
@@ -136,12 +314,66 @@ impl Tcx {
                 None => SelectResult::Ambiguous,
             };
         }
+        // Send・Share：明示的な（unsafe）実装がなければ構造的に判定する（§7.12）
+        if (self.is_lang(tr.def, "Send") || self.is_lang(tr.def, "Share"))
+            && !matches!(self_ty.kind(), TyKind::Param(..) | TyKind::Projection(..))
+            && !self.has_explicit_auto_impl(tr.def, &self_ty)
+        {
+            return match self.builtin_auto(inf, env, tr.def, &self_ty, depth) {
+                Some(true) => SelectResult::Ok(Selection::Builtin),
+                Some(false) => SelectResult::NoImpl,
+                None => SelectResult::Ambiguous,
+            };
+        }
+        // Fn・FnMut・FnOnce：クロージャ・関数・関数ポインタとそれらへの参照に組込みの実装がある
+        if let Some(want) = self.fn_trait_kind(tr.def) {
+            if !matches!(self_ty.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
+                let Some((inputs, output, kind)) = self.callable_sig(inf, env, &self_ty, depth) else { return SelectResult::NoImpl };
+                if !kind.satisfies(want) {
+                    return SelectResult::NoImpl;
+                }
+                let mut probe = inf.clone();
+                let want_args = match tr.substs.get(1) {
+                    Some(GenericArg::Ty(t)) => self.normalize(&mut probe, env, t),
+                    _ => return SelectResult::NoImpl,
+                };
+                let want_ret = match tr.substs.get(2) {
+                    Some(GenericArg::Ty(t)) => self.normalize(&mut probe, env, t),
+                    _ => return SelectResult::NoImpl,
+                };
+                // 推論変数を含むため正規化できない関連型が残っていれば、後でもう一度試す
+                let mut unresolved = false;
+                for t in [&want_args, &want_ret] {
+                    probe.resolve(t).walk(&mut |x| {
+                        if matches!(x.kind(), TyKind::Projection(..)) {
+                            unresolved = true;
+                        }
+                    });
+                }
+                if unresolved {
+                    return SelectResult::Ambiguous;
+                }
+                let args = Ty::new(TyKind::Tuple(inputs));
+                if probe.unify(&want_args, &args).is_err() || probe.unify(&want_ret, &output).is_err() {
+                    return SelectResult::NoImpl;
+                }
+                *inf = probe;
+                return SelectResult::Ok(Selection::Builtin);
+            }
+        }
         // dyn Trait
-        if let TyKind::Dyn(d, _) = self_ty.kind() {
+        if let TyKind::Dyn(d, ds, _) = self_ty.kind() {
             let mut all = vec![];
-            self.elaborate(&TraitRef { def: *d, substs: vec![GenericArg::Ty(self_ty.clone())].into() }, &mut all, 0);
-            if all.iter().any(|t| t.def == tr.def) {
-                return SelectResult::Ok(Selection::Dyn);
+            self.elaborate(&self.dyn_trait_ref(&self_ty, *d, ds), &mut all, 0);
+            for t in &all {
+                if t.def != tr.def {
+                    continue;
+                }
+                let mut probe = inf.clone();
+                if probe.unify_substs(&t.substs, &tr.substs).is_ok() {
+                    *inf = probe;
+                    return SelectResult::Ok(Selection::Dyn);
+                }
             }
         }
         // 境界（where 句）は impl より優先する
@@ -170,23 +402,92 @@ impl Tcx {
             let mut probe = inf.clone();
             let fresh = self.fresh_substs_for(&mut probe, *imp);
             let itr_s = subst_substs(&itr.substs, &fresh);
+            let n0 = probe.pending_consts.len();
             if probe.unify_substs(&itr_s, &tr.substs).is_err() {
                 continue;
             }
-            // 入れ子の義務（impl の境界）
+            // 長さの式（`impl[comptime N] … for [N + 1]T`）：後回しにした等式をこの候補の中で解き直す。
+            // 矛盾すれば当てはまらない。決まらないまま残れば、呼び出し側の長さがまだ推論中なら保留、
+            // そうでなければ（`[K]` に対する `[N + 1]` のように）当てはまるとは言えないので候補にしない
             let mut ambiguous = false;
+            match probe.settle_consts_from(n0) {
+                Err(()) => continue,
+                Ok(true) => {
+                    let caller_infer = tr.substs.iter().any(|g| match g {
+                        GenericArg::Ty(t) => crate::typeck::infer::has_const_infer(&inf.resolve(t)),
+                        GenericArg::Const(c) => inf.deep_const(c).any_leaf(&|x| matches!(x, Const::Infer(_))),
+                        _ => false,
+                    });
+                    if !caller_infer {
+                        continue;
+                    }
+                    ambiguous = true;
+                }
+                Ok(false) => {}
+            }
+            // 入れ子の義務（impl の境界）
             let mut ok = true;
             for p in self.all_predicates(*imp) {
-                if let Predicate::Trait(ptr) = p {
-                    let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
-                    match self.select_inner(&mut probe, env, &nested, depth + 1, true) {
-                        SelectResult::Ok(_) => {}
-                        SelectResult::NoImpl => {
-                            ok = false;
-                            break;
+                match p {
+                    Predicate::Trait(ptr) => {
+                        // 境界の中の関連型（`where U.IntoIter: Iterator`）は具体化してから選ぶ
+                        let ns: Vec<GenericArg> = subst_substs(&ptr.substs, &fresh)
+                            .iter()
+                            .map(|g| match g {
+                                GenericArg::Ty(t) if { let mut hp = false; t.walk(&mut |x| hp |= matches!(x.kind(), TyKind::Projection(..))); hp } => GenericArg::Ty(self.normalize(&mut probe, env, &erase_regions(t))),
+                                x => x.clone(),
+                            })
+                            .collect();
+                        let nested = TraitRef { def: ptr.def, substs: ns.into() };
+                        let nst = probe.resolve(&nested.self_ty());
+                        if matches!(nst.kind(), TyKind::Projection(..)) && nst.has_infer() {
+                            ambiguous = true;
+                            continue;
                         }
-                        SelectResult::Ambiguous => ambiguous = true,
+                        match self.select_inner(&mut probe, env, &nested, depth + 1, true) {
+                            SelectResult::Ok(_) => {}
+                            SelectResult::NoImpl => {
+                                ok = false;
+                                break;
+                            }
+                            SelectResult::Ambiguous => ambiguous = true,
+                        }
                     }
+                    // 関連型の束縛：正規化した結果が束縛した型と一致すること
+                    Predicate::Projection(ptr, a, t) => {
+                        let s: Substs = subst_substs(&ptr.substs, &fresh)
+                            .iter()
+                            .map(|g| match g {
+                                GenericArg::Ty(t) => GenericArg::Ty(self.normalize(&mut probe, env, &erase_regions(t))),
+                                x => x.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        // 推論変数のためにまだ具体化できない関連型が残れば、後で決める
+                        if let Some(GenericArg::Ty(st)) = s.first() {
+                            let st = probe.resolve(st);
+                            if matches!(st.kind(), TyKind::Projection(..)) && st.has_infer() {
+                                ambiguous = true;
+                                continue;
+                            }
+                        }
+                        match self.normalize_projection(&mut probe, env, ptr.def, &s, a) {
+                            Ok(Some(n)) => {
+                                let want = erase_regions(&subst(&t, &fresh));
+                                let want = self.normalize(&mut probe, env, &want);
+                                if probe.unify(&erase_regions(&n), &want).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Ok(None) => ambiguous = true,
+                            Err(()) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
                 }
             }
             if ok {
@@ -204,6 +505,82 @@ impl Tcx {
                 SelectResult::Ok(Selection::Impl(imp, fresh))
             }
             _ => SelectResult::Ambiguous,
+        }
+    }
+
+    /// トレイトが Fn・FnMut・FnOnce のどれか
+    pub fn fn_trait_kind(&self, tr: DefId) -> Option<ClosureKind> {
+        if self.is_lang(tr, "Fn") {
+            Some(ClosureKind::Fn)
+        } else if self.is_lang(tr, "FnMut") {
+            Some(ClosureKind::FnMut)
+        } else if self.is_lang(tr, "FnOnce") {
+            Some(ClosureKind::FnOnce)
+        } else {
+            None
+        }
+    }
+
+    /// 呼び出せる型の（引数の型, 戻り値の型, 呼出し方）。呼び出せなければ None
+    pub fn callable_sig(&self, inf: &mut InferTables, env: &ParamEnv, t: &Ty, depth: u32) -> Option<(Vec<Ty>, Ty, ClosureKind)> {
+        if depth > 16 {
+            return None;
+        }
+        let t = inf.shallow(t);
+        match t.kind() {
+            TyKind::Closure(d, e, s) => {
+                let sig = self.closure_sigs.borrow().get(&(*d, *e)).cloned()?;
+                let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
+                Some((inputs, erase_regions(&subst(&sig.output, s)), sig.kind))
+            }
+            TyKind::FnPtr(sig) => Some((sig.inputs.clone(), sig.output.clone(), ClosureKind::Fn)),
+            TyKind::FnDef(d, s) if matches!(self.def(*d).kind, DefKind::Fn | DefKind::AssocFn) => {
+                let sig = self.fn_sig(*d);
+                let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
+                Some((inputs, erase_regions(&subst(&sig.output, s)), ClosureKind::Fn))
+            }
+            TyKind::Ref(_, m, inner) => {
+                let (i, o, k) = self.callable_sig(inf, env, inner, depth + 1)?;
+                match m {
+                    // &F は F: Fn のときに限り呼べる。&mut F は F: FnMut のとき
+                    Mutbl::Not if k == ClosureKind::Fn => Some((i, o, ClosureKind::Fn)),
+                    Mutbl::Mut if k != ClosureKind::FnOnce => Some((i, o, ClosureKind::FnMut)),
+                    _ => None,
+                }
+            }
+            // dyn Fn…（§8.10.6）
+            TyKind::Dyn(d, ds, _) => {
+                let k = self.fn_trait_kind(*d)?;
+                let (i, o) = self.dyn_fn_sig(ds);
+                Some((i, o, k))
+            }
+            // Box[dyn Fn…] は中身と同じ呼出し方で呼べる
+            TyKind::Adt(d, s) if Some(*d) == self.lang("Box") => {
+                let Some(GenericArg::Ty(inner)) = s.first() else { return None };
+                let inner = inf.shallow(inner);
+                if !matches!(inner.kind(), TyKind::Dyn(..)) {
+                    return None;
+                }
+                self.callable_sig(inf, env, &inner, depth + 1)
+            }
+            TyKind::Param(..) | TyKind::Projection(..) => {
+                // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）
+                let mut best: Option<(Vec<Ty>, Ty, ClosureKind)> = None;
+                for p in &env.preds {
+                    let Some(k) = self.fn_trait_kind(p.def) else { continue };
+                    if p.self_ty() != t {
+                        continue;
+                    }
+                    let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (p.substs.get(1), p.substs.get(2)) else { continue };
+                    let a = self.normalize(inf, env, a);
+                    let TyKind::Tuple(ins) = a.kind() else { continue };
+                    if best.as_ref().map(|b| k < b.2).unwrap_or(true) {
+                        best = Some((ins.clone(), self.normalize(inf, env, r), k));
+                    }
+                }
+                best
+            }
+            _ => None,
         }
     }
 
@@ -249,9 +626,167 @@ impl Tcx {
                 let n = self.normalize(inf, env, &t);
                 Ok(Some(inf.resolve(&n)))
             }
-            SelectResult::Ok(_) => Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc)))),
-            SelectResult::Ambiguous => Ok(None),
+            SelectResult::Ok(_) => {
+                // 境界で束縛した関連型（`I: Iterator[Item = T]`）なら、その型にする
+                for (ptr, a, t) in env.projs.clone() {
+                    if a != assoc || ptr.def != tr {
+                        continue;
+                    }
+                    let mut probe = inf.clone();
+                    if probe.unify_substs(&ptr.substs, &substs).is_ok() {
+                        *inf = probe;
+                        return Ok(Some(self.normalize(inf, env, &t)));
+                    }
+                }
+                Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc))))
+            }
+            SelectResult::Ambiguous => Ok(self.uniform_assoc_var(inf, &trf, &name)),
             SelectResult::NoImpl => Err(()),
+        }
+    }
+
+    /// impl が1つに決まらない関連型でも、当てはまりうるどの impl でも関連型が引数の中の同じ推論変数の値になるなら、
+    /// その推論変数を関連型とする。例：整数ごとに `Iterator for Range[i32]` などの impl がある `Range[{integer}].Item` は、
+    /// どの impl でも `{integer}` の値そのものなので `{integer}` になる（`(0..3).map(|x| x * x)` の x が整数と分かる）
+    fn uniform_assoc_var(&self, inf: &mut InferTables, trf: &TraitRef, name: &str) -> Option<Ty> {
+        let mut vars: Vec<Ty> = vec![];
+        for g in trf.substs.iter() {
+            if let GenericArg::Ty(t) = g {
+                t.walk(&mut |x| {
+                    if matches!(x.kind(), TyKind::Infer(_)) && !vars.contains(x) {
+                        vars.push(x.clone());
+                    }
+                });
+            }
+        }
+        if vars.is_empty() {
+            return None;
+        }
+        let impls = self.trait_impls.get(&trf.def)?;
+        let mut seen = 0;
+        let mut uniform = vars.clone();
+        // 頭部で当てはまる impl がただ1つのときの、その関連型（推論変数を含む型でもよい）
+        let mut single: Option<(Ty, InferTables)> = None;
+        for imp in impls {
+            let id = &self.impls[imp];
+            let Some(itr) = &id.trait_ref else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &trf.substs).is_err() {
+                continue;
+            }
+            let Some(at) = id.assoc_tys.get(name) else { return None };
+            let at = probe.resolve(&erase_regions(&subst(at, &fresh)));
+            uniform.retain(|v| probe.resolve(v) == at);
+            seen += 1;
+            single = if seen == 1 { Some((at, probe)) } else { None };
+        }
+        if seen >= 1 && uniform.len() == 1 {
+            return Some(uniform[0].clone());
+        }
+        // 例：`(1..10).into_iter()` の `Range[{integer}].IntoIter` は、頭部で当てはまる impl が
+        // `impl[I: Iterator] IntoIterator for I` だけで、その関連型 `I` は `Range[{integer}]` に決まる。
+        // 関連型が元の推論変数だけで書けるとき（impl の型引数が残らないとき）に限って使う
+        let (at, probe) = single?;
+        let roots: Vec<Ty> = vars.iter().map(|v| probe.resolve(v)).collect();
+        let mut ok = true;
+        at.walk(&mut |x| {
+            if matches!(x.kind(), TyKind::Infer(_)) && !roots.contains(x) || matches!(x.kind(), TyKind::Projection(..)) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return None;
+        }
+        *inf = probe;
+        Some(at)
+    }
+
+    /// impl の頭部（`impl[…] Tr for Type` の型の形）だけで当てはまる impl がただ1つなら、その impl と型引数。
+    /// 境界の検査はしない（呼び出し側が義務として保留する）
+    pub fn unique_impl_by_header(&self, inf: &mut InferTables, tr: &TraitRef) -> Option<(DefId, Substs)> {
+        let impls = self.trait_impls.get(&tr.def)?;
+        let mut found: Option<(DefId, Substs, InferTables)> = None;
+        for imp in impls {
+            let Some(itr) = &self.impls[imp].trait_ref else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &tr.substs).is_err() {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((*imp, fresh, probe));
+        }
+        let (imp, fresh, probe) = found?;
+        *inf = probe;
+        Some((imp, fresh))
+    }
+
+    /// 関連型の束縛からの推論：`<S as Tr>.A == want` で、S に推論変数が残って impl が1つに決まらないとき、
+    /// 関連型が want と一致しうる impl がただ1つなら、その impl に決めて推論変数を埋める。
+    /// 例：`HashSet[i64].from_iter(5..15)` の `Range[{integer}]` は、`Item == i64` を満たす
+    /// `Iterator for Range[i64]` に決まる（関連型がさらに関連型なら、入れ子にたどる）
+    pub fn guide_projection(&self, inf: &mut InferTables, env: &ParamEnv, tr: DefId, substs: &Substs, assoc: DefId, want: &Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let Some(impls) = self.trait_impls.get(&tr) else { return false };
+        let name = self.def(assoc).name.clone();
+        let mut found: Option<InferTables> = None;
+        for imp in impls {
+            let id = &self.impls[imp];
+            let Some(itr) = &id.trait_ref else { continue };
+            let Some(at) = id.assoc_tys.get(&name) else { continue };
+            let mut probe = inf.clone();
+            let fresh = self.fresh_substs_for(&mut probe, *imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), substs).is_err() {
+                continue;
+            }
+            // 関連型が impl の型引数そのもの（`type Item = B`）なら、先に want と合わせてから境界を調べる。
+            // そうすると `F: FnMut(I.Item) -> B` のような境界で、want と合わない候補を除ける
+            let t0 = erase_regions(&subst(at, &fresh));
+            let direct = !matches!(probe.resolve(&t0).kind(), TyKind::Projection(..));
+            if direct && probe.unify(&t0, want).is_err() {
+                continue;
+            }
+            // impl の境界を満たせないことが分かっている候補は除く
+            let mut ok = true;
+            for p in self.all_predicates(*imp) {
+                if let Predicate::Trait(ptr) = p {
+                    let nested = TraitRef { def: ptr.def, substs: subst_substs(&ptr.substs, &fresh) };
+                    if matches!(self.select_inner(&mut probe, env, &nested, depth + 1, true), SelectResult::NoImpl) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if !direct {
+                let t = self.normalize(&mut probe, env, &t0);
+                let t = probe.resolve(&t);
+                let fits = match t.kind() {
+                    TyKind::Projection(tr2, s2, a2) => self.guide_projection(&mut probe, env, *tr2, s2, *a2, want, depth + 1),
+                    _ => probe.unify(&t, want).is_ok(),
+                };
+                if !fits {
+                    continue;
+                }
+            }
+            if found.is_some() {
+                return false;
+            }
+            found = Some(probe);
+        }
+        match found {
+            Some(p) => {
+                *inf = p;
+                true
+            }
+            None => false,
         }
     }
 

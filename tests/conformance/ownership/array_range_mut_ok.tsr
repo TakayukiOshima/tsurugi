@@ -1,0 +1,12 @@
+// expect: ok
+// 配列の範囲添字から可変な部分スライスを得る（受け手・&mut・代入・参照の先の配列）
+fn f(a: &mut [4]i32) { a[1..].fill(7) }
+fn main() {
+    let mut arr = [4, 3, 2, 1]
+    arr[..].sort()
+    let s = &mut arr[2..]
+    s[0] = 0
+    arr[0..2][1] = 9
+    f(&mut arr)
+    assert(arr[0] == 1 && arr[1] == 7 && arr[3] == 7)
+}

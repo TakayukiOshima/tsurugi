@@ -1,0 +1,11 @@
+// expect: error E3003
+// §8.10.5 &'a dyn Fn：捕捉した参照は 'a より長く生きなければならない
+fn main() {
+    let f: &dyn Fn() -> i64
+    {
+        let x = 5
+        let c = || x
+        f = &c
+    }
+    let _y = f()
+}

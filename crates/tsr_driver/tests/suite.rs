@@ -149,3 +149,34 @@ fn core_layer() {
     assert!(!o.status.success() && output_text(&o).contains("E5011"), "expected E5011:\n{}", output_text(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 再現可能ビルド：同じソースを 2 回 --release でビルドすると、LLVM IR が 1 バイトも違わない。
+/// 解放処理（drop glue）を集める表が HashSet で、出力の順がプロセスごとに変わっていた（dyn の vtable が多いと現れる）
+#[test]
+fn release_build_is_deterministic() {
+    let dir = std::env::temp_dir().join(format!("tsr-repro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    // 解放の要らない型を &dyn で使う（vtable ごとに何もしない解放処理が要る）
+    let mut src = String::from("trait Shape {\n    fn area(&self) -> u64\n}\nfn total(v: &[]&dyn Shape) -> u64 {\n    let mut t: u64 = 0\n    for s in v { t += s.area() }\n    t\n}\n");
+    let mut body = String::from("fn main() {\n");
+    let mut refs = vec![];
+    for i in 0..12 {
+        src.push_str(&format!("struct S{i} {{ n: u64 }}\nimpl Shape for S{i} {{\n    fn area(&self) -> u64 {{ self.n * {i} }}\n}}\n"));
+        body.push_str(&format!("    let s{i} = S{i} {{ n: {i} }}\n"));
+        refs.push(format!("&s{i}"));
+    }
+    body.push_str(&format!("    let v: [12]&dyn Shape = [{}]\n    println(\"{{}}\", total(&v))\n}}\n", refs.join(", ")));
+    src.push_str(&body);
+    std::fs::write(dir.join("src/main.tsr"), src).unwrap();
+    let mut irs = vec![];
+    for k in 0..3 {
+        let ll = dir.join(format!("out{}.ll", k));
+        let o = tsr().arg("build").arg("--release").arg("--emit-llvm").arg(&ll).current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "build failed:\n{}", output_text(&o));
+        irs.push(std::fs::read_to_string(&ll).unwrap());
+    }
+    assert!(irs[0] == irs[1] && irs[1] == irs[2], "LLVM IR differs between identical release builds");
+    let _ = std::fs::remove_dir_all(&dir);
+}

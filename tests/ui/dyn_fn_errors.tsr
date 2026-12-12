@@ -1,0 +1,7 @@
+// expect: error E2001
+// §8.10.6 dyn Fn の診断：型の表示（糖衣構文）、Send の不足
+fn widen(f: Box[dyn Fn(i64) -> i64]) -> Box[dyn Fn(i64) -> i64 + Send] { f }
+fn main() {
+    let r = std.rc.Rc.new(1)
+    let _b: Box[dyn FnOnce() -> i64 + Send] = Box.new(move || *r)
+}

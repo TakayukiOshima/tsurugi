@@ -1,0 +1,69 @@
+// §8.10.6・§7.12 dyn Fn をフィールドに持つ構造体、Box[dyn Fn] を返す関数・合成、Option[Box[dyn FnOnce]]、
+// Box[dyn FnOnce() + Send] をチャネルで送るスレッドプール
+use std.sync.{Arc, Mutex, channel}
+struct D { n: i64 }
+impl Drop for D { fn drop(&mut self) { println("drop {}", self.n) } }
+struct Button { label: String, on_click: Box[dyn Fn(&str) -> usize] }
+impl Button {
+    fn click(&self) -> usize { (self.on_click)(self.label.as_str()) }
+}
+fn call_once[F: FnOnce() -> i64](f: F) -> i64 { f() }
+fn rep[F: FnMut()](mut f: F) { f(); f() }
+fn make_adder(n: i64) -> Box[dyn Fn(i64) -> i64] { Box.new(move |x| x + n) }
+fn compose(f: Box[dyn Fn(i64) -> i64], g: Box[dyn Fn(i64) -> i64]) -> Box[dyn Fn(i64) -> i64] {
+    Box.new(move |x| g(f(x)))
+}
+fn main() {
+    let b = Button { label: "hello".to_string(), on_click: Box.new(|s| s.len()) }
+    println("{}", b.click())
+    let d = D { n: 7 }
+    let bf: Box[dyn Fn() -> i64] = Box.new(move || d.n)
+    println("{}", call_once(bf))
+    let bo: Box[dyn FnOnce() -> i64] = Box.new(|| 42)
+    println("{}", call_once(bo))
+    let mut cnt = 0
+    {
+        let mut inc = || cnt += 1
+        let r: &mut dyn FnMut() = &mut inc
+        rep(r)
+    }
+    println("cnt {}", cnt)
+    let h = compose(make_adder(1), make_adder(10))
+    println("{}", h(0))
+    let mut slot: Option[Box[dyn FnOnce() -> String]] = Some(Box.new(|| "taken".to_string()))
+    if let Some(f) = slot.take() { println("{}", f()) }
+    println("{}", slot.is_none())
+    let v = vec_of()
+    let total = v.iter().fold(0, |a, f| a + f(2))
+    println("total {}", total)
+    // thread pool
+    let (tx, rx) = channel[Box[dyn FnOnce() + Send]]()
+    let rx = Arc.new(Mutex.new(rx))
+    let out = Arc.new(Mutex.new(0))
+    let mut ws = Vec.new()
+    for _ in 0..3 {
+        let rx = rx.clone()
+        ws.push(std.thread.spawn(move || {
+            loop {
+                let job = rx.lock().recv()
+                match job {
+                    Ok(j) => j(),
+                    Err(_) => break,
+                }
+            }
+        }))
+    }
+    for i in 1..=10 {
+        let out = out.clone()
+        tx.send(Box.new(move || { *out.lock() += i })).unwrap()
+    }
+    std.mem.drop(tx)
+    for w in ws { w.join() }
+    println("sum {}", *out.lock())
+}
+fn vec_of() -> Vec[Box[dyn Fn(i64) -> i64]] {
+    let mut v: Vec[Box[dyn Fn(i64) -> i64]] = Vec.new()
+    v.push(make_adder(1))
+    v.push(Box.new(|x| x * x))
+    v
+}

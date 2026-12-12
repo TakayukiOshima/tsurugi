@@ -1,0 +1,17 @@
+// expect: ok
+// フィールド・要素に入った &mut を通して書き換えるとき、それを持つ変数は mut でなくてよい
+struct S['a] { p: &'a mut i32 }
+fn main() {
+    let mut a = 1
+    let mut b = 2
+    let mut c = 3
+    {
+        let s = S { p: &mut a }
+        *s.p = 5
+        let r = [&mut b]
+        *r[0] += 5
+        let t = (&mut c, 0)
+        *t.0 *= 2
+    }
+    assert(a == 5 && b == 7 && c == 6)
+}

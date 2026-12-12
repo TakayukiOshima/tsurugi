@@ -1,0 +1,29 @@
+// expect: ok
+// [] と [_, ..]、[x] と [_, _, ..] と [] などの組合せは網羅的
+fn f(s: &[]i32) -> i32 {
+    match s {
+        [] => 0
+        [x, ..] => *x
+    }
+}
+fn g(s: &[]bool) -> u8 {
+    match s {
+        [] => 0
+        [true] => 1
+        [false] => 2
+        [_, _] => 3
+        [.., true] => 4
+        [_, .., false] => 5
+    }
+}
+fn h(a: [2]bool) -> u8 {
+    match a {
+        [true, true] => 0
+        [false, _] => 1
+        [_, false] => 2
+    }
+}
+fn main() {
+    let [x, y] = [1, 2]
+    assert(f(&[3, 4]) == 3 && g(&[true, false, false]) == 5 && h([true, false]) == 2 && x + y == 3)
+}

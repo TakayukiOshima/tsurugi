@@ -1,0 +1,6 @@
+// expect: error E3012
+// 続く条件の中では mut の束縛でも書き換えられない
+fn main() {
+    let o = Some("a".to_string())
+    if let Some(mut s) = o && { s.push_str("b"); true } { println("{}", s) }
+}

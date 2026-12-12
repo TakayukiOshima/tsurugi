@@ -1,0 +1,6 @@
+// expect: error E2052
+// [N + 1] と [N + 2] は長さ 2 以上で重なる
+trait T { fn t(&self) -> i32 }
+impl[comptime N: usize] T for [N + 1]i32 { fn t(&self) -> i32 { 1 } }
+impl[comptime N: usize] T for [N + 2]i32 { fn t(&self) -> i32 { 2 } }
+fn main() {}

@@ -1,0 +1,10 @@
+// expect: error E3016
+// §13.6 iter_mut の反復中は表を可変で借りているので、表を使えない
+use std.collections.BTreeMap
+fn main() {
+    let mut m: BTreeMap[i32, i32] = BTreeMap.new()
+    let _ = m.insert(1, 1)
+    for (_, v) in m.iter_mut() {
+        *v += m.len() as i32
+    }
+}

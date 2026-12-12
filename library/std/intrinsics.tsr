@@ -2,6 +2,9 @@
 
 @intrinsic pub fn size_of[T]() -> usize
 @intrinsic pub fn align_of[T]() -> usize
+/// 値の大きさ・整列。スライス・str は要素数から、トレイトオブジェクトは vtable から求める
+@intrinsic pub fn size_of_val[T](p: *const T) -> usize
+@intrinsic pub fn align_of_val[T](p: *const T) -> usize
 @intrinsic pub fn needs_drop[T]() -> bool
 @intrinsic pub fn type_name[T]() -> &'static str
 @intrinsic pub unsafe fn drop_in_place[T](p: *mut T)
@@ -19,6 +22,8 @@
 @intrinsic pub unsafe fn str_from_utf8_unchecked['a](b: &'a []u8) -> &'a str
 @intrinsic pub fn str_as_bytes['a](s: &'a str) -> &'a []u8
 @intrinsic pub fn forget[T](v: T)
+/// 中身を書いていない T の値（配列を要素ごとに作るときに使う）。読む前にすべてのバイトを書かなければならず、書く前に drop してはならない
+@intrinsic pub unsafe fn uninit[T]() -> T
 @intrinsic pub unsafe fn transmute[T, U](v: T) -> U
 @intrinsic pub fn abort() -> !
 @intrinsic pub fn wrapping_add[T](a: T, b: T) -> T

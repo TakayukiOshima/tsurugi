@@ -1,0 +1,104 @@
+// スライスの sort_unstable・sort_unstable_by・sort_unstable_by_key（不安定・作業領域なし）と
+// fill・fill_with・rotate_left・rotate_right（§13.6）
+
+struct Lcg { s: u64 }
+impl Lcg {
+    fn next(&mut self, m: u64) -> i64 {
+        self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        ((self.s >> 33) % m) as i64
+    }
+}
+
+fn is_sorted(v: &[]i64) -> bool {
+    let mut i = 1usize
+    while i < v.len() {
+        if v[i - 1] > v[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn check(name: &str, mut v: Vec[i64]) {
+    let mut expect = v.clone()
+    expect.sort()
+    v.sort_unstable()
+    println("{} n={} sorted={} same={}", name, v.len(), is_sorted(v.as_slice()), v == expect)
+}
+
+fn main() {
+    // 小さな例
+    let mut a = [5, 3, 9, 1, 4, 1, 8].to_vec()
+    a.sort_unstable()
+    println("{:?}", a)
+    a.sort_unstable_by(|x, y| y.cmp(x))
+    println("{:?}", a)
+    let mut words: Vec[String] = ["pear", "fig", "banana", "kiwi", "apple"].iter().map(|s| s.to_string()).collect()
+    words.sort_unstable()
+    println("{:?}", words)
+    words.sort_unstable_by_key(|w| w.len())
+    let lens: Vec[usize] = words.iter().map(|w| w.len()).collect()
+    println("{:?}", lens)
+    let mut e: Vec[i32] = Vec.new()
+    e.sort_unstable()
+    let mut one = [7].to_vec()
+    one.sort_unstable()
+    println("{:?} {:?}", e, one)
+
+    // 大きな入力：乱数・等しい要素だらけ・整列済み・逆順・山型・すべて等しい
+    let mut r = Lcg { s: 42 }
+    check("random", (0..2000).map(|_| r.next(1000000)).collect())
+    check("dups", (0..2000).map(|_| r.next(3)).collect())
+    check("sorted", (0..2000).map(|i| i as i64).collect())
+    check("reversed", (0..2000).map(|i| (2000 - i) as i64).collect())
+    check("organ", (0..2000).map(|i| if i < 1000 { i as i64 } else { (2000 - i) as i64 }).collect())
+    check("equal", (0..2000).map(|_| 7i64).collect())
+    check("small", (0..17).map(|_| r.next(10)).collect())
+
+    // 所有する要素（String）の並べ替え
+    let mut ss: Vec[String] = (0..300).map(|_| format("s{}", r.next(50))).collect()
+    let mut sorted = ss.clone()
+    sorted.sort()
+    ss.sort_unstable()
+    println("strings same={}", ss == sorted)
+    // 部分スライスだけを並べ替える
+    let mut part = [9, 8, 7, 6, 5, 4, 3, 2, 1].to_vec()
+    part.as_mut_slice()[2..7].sort_unstable()
+    println("{:?}", part)
+
+    // fill・fill_with
+    let mut f = [1, 2, 3, 4].to_vec()
+    f.fill(0)
+    println("{:?}", f)
+    let mut fs: Vec[String] = ["a", "b", "c"].iter().map(|s| s.to_string()).collect()
+    fs.fill(String.from("z"))
+    println("{:?}", fs)
+    let mut n = 0
+    fs.fill_with(|| { n += 1; format("n{}", n) })
+    println("{:?}", fs)
+    let mut ef: Vec[String] = Vec.new()
+    ef.fill(String.from("unused"))
+    println("{:?}", ef)
+    let mut arr = [0u8; 5]
+    arr.as_mut_slice()[1..4].fill(9)
+    println("{:?}", arr)
+
+    // rotate_left・rotate_right
+    let mut ro = [1, 2, 3, 4, 5, 6].to_vec()
+    ro.rotate_left(2)
+    println("{:?}", ro)
+    ro.rotate_right(2)
+    println("{:?}", ro)
+    ro.rotate_left(0)
+    ro.rotate_right(6)
+    println("{:?}", ro)
+    ro.rotate_left(6)
+    println("{:?}", ro)
+    let mut rs: Vec[String] = ["x", "y", "z"].iter().map(|s| s.to_string()).collect()
+    rs.rotate_right(1)
+    println("{:?}", rs)
+    ro.as_mut_slice()[1..5].rotate_left(1)
+    println("{:?}", ro)
+    let mut er: Vec[i32] = Vec.new()
+    er.rotate_left(0)
+    println("{:?}", er)
+}

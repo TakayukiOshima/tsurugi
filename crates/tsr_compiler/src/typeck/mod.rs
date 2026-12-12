@@ -10,7 +10,7 @@ use crate::ty::*;
 use infer::{InferTables, VarKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use traits::{ParamEnv, SelectResult, Selection};
+use traits::{ParamEnv, SelectResult};
 use tsr_diag::{Diagnostic, Span};
 use tsr_syntax::ast::{BinOp, Lit, UnOp};
 
@@ -22,6 +22,8 @@ pub enum Adjust {
     Borrow(Mutbl),
     /// &[N]T → &[]T
     Unsize,
+    /// トレイトオブジェクトへの変換（&T → &dyn Tr、Box[T] → Box[dyn Tr]）。変換先の型
+    DynUnsize(Ty),
     /// 関数定義から関数ポインタへ（変換先の型）
     ReifyFnPtr(Ty),
 }
@@ -52,13 +54,48 @@ pub struct TryInfo {
 #[derive(Clone, Debug)]
 pub enum FmtPiece {
     Lit(String),
-    Arg { index: usize, debug: bool },
+    Arg(FmtHole),
 }
+
+/// 幅・精度：なし、定数、usize の引数（位置）
+#[derive(Clone, Debug, PartialEq)]
+pub enum FmtCount {
+    None,
+    Lit(usize),
+    Arg(usize),
+}
+
+/// 書式文字列の穴（§13.3）
+#[derive(Clone, Debug)]
+pub struct FmtHole {
+    /// 書式化する引数の位置
+    pub index: usize,
+    /// arg_fns の中の書式化関数の位置
+    pub func: usize,
+    /// 幅・精度・フラグを持たない（`{}`・`{:?}`）
+    pub plain: bool,
+    pub fill: char,
+    /// std.fmt の FLAG_*（揃え・符号・# ・0・pretty）。幅・精度の有無と数値かどうかは MIR 構築で加える
+    pub flags: u32,
+    pub width: FmtCount,
+    pub precision: FmtCount,
+}
+
+/// Formatter のフラグ（library/std/fmt.tsr と一致させる）
+pub const FMT_PLUS: u32 = 1;
+pub const FMT_ALT: u32 = 2;
+pub const FMT_ZERO: u32 = 4;
+pub const FMT_HAS_WIDTH: u32 = 8;
+pub const FMT_HAS_PREC: u32 = 16;
+/// 揃え（2 ビット、fmtspec::ALIGN_*）
+pub const FMT_ALIGN_SHIFT: u32 = 5;
+pub const FMT_NUMERIC: u32 = 128;
+pub const FMT_PRETTY: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub struct FmtInfo {
     pub pieces: Vec<FmtPiece>,
-    /// 各引数の書式化関数（Display.fmt / Debug.fmt）
+    /// 書式化関数（assert_eq の Eq.eq・Debug.fmt と、各穴の Display.fmt・Debug.fmt など）
     pub arg_fns: Vec<(DefId, Substs)>,
     /// 第1引数（書式文字列）の位置
     pub first_arg: usize,
@@ -81,6 +118,50 @@ pub struct IndexOverload {
 pub struct ClosureInfo {
     pub inputs: Vec<Ty>,
     pub output: Ty,
+    /// 捕捉した外側の変数（環境のフィールドの順）
+    pub captures: Vec<Capture>,
+    pub kind: ClosureKind,
+    /// 関数ポインタが期待される位置の、捕捉のないクロージャ（関数ポインタとして作る）
+    pub as_fn_ptr: bool,
+}
+
+/// 外側の変数の捕捉の仕方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// 共有参照 `&x` を環境に入れる
+    ByRef,
+    /// 可変参照 `&mut x` を環境に入れる
+    ByMut,
+    /// 値をムーブ（またはコピー）して環境に入れる
+    ByValue,
+    /// `x: &mut T` の先を再借用した `&mut *x` を環境に入れる（x 自体は可変でなくてよい）
+    Reborrow,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    pub local: LocalId,
+    pub mode: CaptureMode,
+    /// 環境のフィールドの型
+    pub ty: Ty,
+}
+
+/// クロージャ・Fn 境界を持つ値の呼出しで、呼び出す値をどう渡すか
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallMode {
+    /// `&f` を渡す（Fn）
+    Ref,
+    /// `&mut f` を渡す（FnMut）
+    Mut,
+    /// `f` をムーブして渡す（FnOnce）
+    Value,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureCall {
+    /// 呼び出す値に至るまでに外す参照の数（`f: &F` なら 1）
+    pub derefs: u32,
+    pub mode: CallMode,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,6 +190,12 @@ pub struct TypeckResults {
     /// 末尾の値を捨てるブロック（unit が期待される位置）
     pub discarded_tails: HashSet<ExprId>,
     pub closures: HashMap<ExprId, ClosureInfo>,
+    /// クロージャ・Fn 境界を持つ値の呼出し
+    pub closure_calls: HashMap<ExprId, ClosureCall>,
+    /// std.thread.scope に直接渡したクロージャ（一度だけ呼ばれる。借用検査で特別に扱う、§7.12.9）
+    pub scope_closures: HashSet<ExprId>,
+    /// Scope.spawn に直接渡したクロージャ → 受け手（`s.spawn(…)` の s）の局所変数（§7.12.9）
+    pub spawn_closures: HashMap<ExprId, LocalId>,
     pub tainted: bool,
 }
 
@@ -141,7 +228,7 @@ pub fn apply_adjust_ty(t: &Ty, a: &Adjust) -> Ty {
             },
             _ => t.clone(),
         },
-        Adjust::ReifyFnPtr(t2) => t2.clone(),
+        Adjust::ReifyFnPtr(t2) | Adjust::DynUnsize(t2) => t2.clone(),
     }
 }
 
@@ -182,6 +269,8 @@ pub struct FnCtxt<'a> {
     loops: Vec<LoopCtx>,
     pending: Vec<Obligation>,
     pending_proj: Vec<(Ty, Ty, Span)>,
+    /// 関連型の束縛の義務：(トレイト, トレイト参照の引数, 関連型, 束縛した型, 位置)
+    pending_eq: Vec<(DefId, Substs, DefId, Ty, Span)>,
     casts: Vec<(ExprId, Ty, Ty)>,
     int_lits: Vec<(ExprId, u128, bool)>,
     matches: Vec<(ExprId, bool)>,
@@ -190,6 +279,11 @@ pub struct FnCtxt<'a> {
     comptime_floor: Option<LocalId>,
     diverges: bool,
     reported_unknown: HashSet<Span>,
+    /// 長さの式を含む期待型と、それを宣言した型注釈の位置（呼び出す関数の引数・この関数の戻り値）。
+    /// 不一致の診断で、利用者が書いた形の宣言を指すのに使う
+    len_origins: Vec<(Ty, Span)>,
+    /// 後回しにした長さの等式（報告位置）→ 期待型を宣言した位置
+    deferred_origins: HashMap<Span, Span>,
     closure_rets: Vec<Ty>,
     closure_floor: Option<LocalId>,
 }
@@ -210,6 +304,21 @@ pub fn typeck_all(tcx: &mut Tcx) {
             tcx.const_tys.insert(d, t);
         }
         tcx.typeck.insert(d, Rc::new(r));
+        // 可変でない static は複数のスレッドから同時に参照されうるので Share が必要（§7.12）
+        if let DefAst::Const(c) = &tcx.def(d).ast {
+            if c.static_mut == Some(false) {
+                let t = tcx.const_tys.get(&d).cloned().unwrap_or_else(Ty::error);
+                if tcx.lang("Share").is_some() && !t.is_error() && !tcx.implements(&t, "Share") {
+                    let span = c.ty.as_ref().map(|t| t.span).unwrap_or(c.name.span);
+                    tcx.emit(
+                        Diagnostic::error("E2068", "typeck-static-not-share")
+                            .arg("ty", tcx.ty_str(&t))
+                            .span(span)
+                            .note("typeck-static-not-share.help"),
+                    );
+                }
+            }
+        }
     }
     let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| !matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     ds.sort();
@@ -246,6 +355,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         loops: vec![],
         pending: vec![],
         pending_proj: vec![],
+        pending_eq: vec![],
         casts: vec![],
         int_lits: vec![],
         matches: vec![],
@@ -254,6 +364,8 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         comptime_floor: None,
         diverges: false,
         reported_unknown: HashSet::new(),
+        len_origins: vec![],
+        deferred_origins: HashMap::new(),
         closure_rets: vec![],
         closure_floor: None,
     };
@@ -269,6 +381,11 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
     }
     let ret = fcx.ret_ty.clone();
     let value = body.value;
+    if let Some(sp) = fcx.tcx.fn_sigs.get(&fcx.owner).and_then(|s| s.output_span) {
+        if has_len_expr(&ret) {
+            fcx.len_origins.push((ret.clone(), sp));
+        }
+    }
     let t = fcx.check_expr_with(value, Expect::Has(ret.clone()));
     if !(ret.is_unit() && fcx.is_block(value)) || !t.is_unit() {
         fcx.coerce(value, &t, &ret);
@@ -366,6 +483,9 @@ impl<'a> FnCtxt<'a> {
                 if let Const::Infer(u32::MAX) = c {
                     return self.0.new_const_var();
                 }
+                if let Const::Op(..) = c {
+                    return c.map_leaves(&mut |x| self.fold_const(x));
+                }
                 c.clone()
             }
         }
@@ -373,18 +493,43 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn demand_eq(&mut self, span: Span, expected: &Ty, found: &Ty) -> bool {
-        if self.inf.unify(expected, found).is_err() {
+        let n0 = self.inf.pending_consts.len();
+        self.inf.last_const_fail = None;
+        let r = self.inf.unify(expected, found);
+        // 後回しにした長さの等式に、報告する位置を付ける
+        let n1 = self.inf.pending_consts.len();
+        for e in self.inf.pending_consts[n0.min(n1)..].iter_mut() {
+            if e.2.is_none() {
+                e.2 = Some(span);
+            }
+        }
+        let origin = self.len_origin(expected);
+        if n1 > n0 {
+            if let Some(o) = origin {
+                self.deferred_origins.insert(span, o);
+            }
+        }
+        if r.is_err() {
             let (e, f) = (self.resolve(expected), self.resolve(found));
             if e.has_error() || f.has_error() {
                 return false;
             }
-            self.err(
-                Diagnostic::error("E2001", "typeck-mismatch")
-                    .arg("expected", self.tcx.ty_str(&e))
-                    .arg("found", self.tcx.ty_str(&f))
-                    .span(span)
-                    .primary_label("typeck-mismatch.label"),
-            );
+            // 解けていない長さは由来の comptime 引数の名前で示す（`[_ * _]i32` ではなく `[N * N]i32`）
+            let (e, f) = (self.inf.name_consts_in(&e), self.inf.name_consts_in(&f));
+            let d = Diagnostic::error("E2001", "typeck-mismatch")
+                .arg("expected", self.tcx.ty_str(&e))
+                .arg("found", self.tcx.ty_str(&f))
+                .span(span)
+                .primary_label("typeck-mismatch.label");
+            let d = match self.inf.last_const_fail.take() {
+                Some((a, b)) => self.no_solution_note(d, &a, &b),
+                None => d,
+            };
+            let d = match origin {
+                Some(o) => d.label(o, "typeck-len-declared-here"),
+                None => d,
+            };
+            self.err(d);
             return false;
         }
         true
@@ -400,21 +545,196 @@ impl<'a> FnCtxt<'a> {
 
     fn register_predicates(&mut self, d: DefId, substs: &Substs, span: Span) {
         for p in self.tcx.all_predicates(d) {
-            if let Predicate::Trait(tr) = p {
-                let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
-                self.register(tr, span);
+            match p {
+                Predicate::Trait(tr) => {
+                    let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&subst_substs(&tr.substs, substs)) };
+                    self.register(tr, span);
+                }
+                Predicate::Projection(tr, a, t) => {
+                    let s = erase_regions_substs(&subst_substs(&tr.substs, substs));
+                    let want = erase_regions(&subst(&t, substs));
+                    self.pending_eq.push((tr.def, s, a, want, span));
+                }
+                Predicate::Outlives(..) | Predicate::TypeOutlives(..) => {}
+            }
+        }
+    }
+
+    /// 後回しにした長さの等式を解き直し、矛盾を報告する
+    /// 解けない長さの推論変数の由来を「`N`, `M` of `f`」の形にする。名前のないものが混じれば None
+    fn describe_const_names(names: &[Option<(std::rc::Rc<str>, String)>]) -> Option<String> {
+        if names.is_empty() || names.iter().any(|n| n.is_none()) {
+            return None;
+        }
+        let mut groups: Vec<(String, Vec<String>)> = vec![];
+        for (n, owner) in names.iter().flatten() {
+            let n = format!("`{}`", n);
+            match groups.iter_mut().find(|(o, _)| o == owner) {
+                Some((_, v)) => {
+                    if !v.contains(&n) {
+                        v.push(n)
+                    }
+                }
+                None => groups.push((owner.clone(), vec![n])),
+            }
+        }
+        Some(groups.into_iter().map(|(o, v)| format!("{} (`{}`)", v.join(", "), o)).collect::<Vec<_>>().join(", "))
+    }
+
+    /// 型が決まらないときの E2005。長さだけが決まらないなら、どの comptime 引数かを示す
+    fn unknown_ty_diag(&self, r: &Ty) -> Diagnostic {
+        let mut names = vec![];
+        if !r.has_infer() {
+            r.walk(&mut |x| {
+                if let TyKind::Array(_, c) = x.kind() {
+                    self.inf.unknown_const_names(c, &mut names);
+                }
+                if let TyKind::Adt(_, s) = x.kind() {
+                    for g in s.iter() {
+                        if let GenericArg::Const(c) = g {
+                            self.inf.unknown_const_names(c, &mut names);
+                        }
+                    }
+                }
+            });
+        }
+        match Self::describe_const_names(&names) {
+            Some(n) => Diagnostic::error("E2005", "typeck-len-param-unknown")
+                .arg("names", n)
+                .arg("owner", Self::first_const_owner(&names))
+                .note("typeck-len-param-unknown.help"),
+            None => Diagnostic::error("E2005", "typeck-type-annotations-needed"),
+        }
+    }
+
+    fn first_const_owner(names: &[Option<(std::rc::Rc<str>, String)>]) -> String {
+        // メソッド（`[N]T.split_array`）は呼出しの形 `.split_array[…]` で示す
+        let o = names.iter().flatten().next().map(|(_, o)| o.clone()).unwrap_or_default();
+        match o.rfind('.') {
+            Some(i) => o[i..].to_string(),
+            None => o,
+        }
+    }
+
+    /// 期待型 expected が、長さの式を含む宣言（len_origins）から来たものなら、その型注釈の位置
+    fn len_origin(&self, expected: &Ty) -> Option<Span> {
+        if self.len_origins.is_empty() {
+            return None;
+        }
+        let e = self.inf.resolve(expected);
+        self.len_origins.iter().rev().find(|(t, _)| self.inf.resolve(t) == e).map(|(_, s)| *s)
+    }
+
+    /// 推論変数を含む長さの等式が成り立たないとき、「`N * N = 8` を満たす `N` の値はない」と注記する
+    fn no_solution_note(&self, d: Diagnostic, a: &Const, b: &Const) -> Diagnostic {
+        let mut names = vec![];
+        self.inf.unknown_const_names(a, &mut names);
+        self.inf.unknown_const_names(b, &mut names);
+        match Self::describe_const_names(&names) {
+            Some(n) => d
+                .arg("names", n)
+                .arg("eq", format!("{} = {}", ConstDisplay(&self.inf.name_const(a)), ConstDisplay(&self.inf.name_const(b))))
+                .note("typeck-len-no-solution"),
+            None => d,
+        }
+    }
+
+    fn recheck_consts(&mut self, final_pass: bool) {
+        for (a, b, sp, contradiction) in self.inf.recheck_consts(final_pass) {
+            let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
+            let span = sp.unwrap_or(self.body.expr(self.body.value).span);
+            if !contradiction && (has_infer(&a) || has_infer(&b)) {
+                if self.reported_unknown.insert(span) {
+                    let mut names = vec![];
+                    self.inf.unknown_const_names(&a, &mut names);
+                    self.inf.unknown_const_names(&b, &mut names);
+                    let d = match Self::describe_const_names(&names) {
+                        Some(n) => Diagnostic::error("E2005", "typeck-len-param-unknown")
+                            .arg("names", n)
+                            .arg("owner", Self::first_const_owner(&names))
+                            .arg("eq", format!("{} = {}", ConstDisplay(&self.inf.name_const(&a)), ConstDisplay(&self.inf.name_const(&b))))
+                            .note("typeck-len-param-unknown.note")
+                            .note("typeck-len-param-unknown.help"),
+                        None => Diagnostic::error("E2005", "typeck-type-annotations-needed"),
+                    };
+                    self.err(d.span(span));
+                }
+            } else {
+                let d = Diagnostic::error("E2073", "typeck-array-len-mismatch")
+                    .arg("expected", format!("{}", ConstDisplay(&self.inf.name_const(&a))))
+                    .arg("found", format!("{}", ConstDisplay(&self.inf.name_const(&b))))
+                    .span(span);
+                let d = self.no_solution_note(d, &a, &b);
+                let d = match self.deferred_origins.get(&span) {
+                    Some(o) => d.label(*o, "typeck-len-declared-here"),
+                    None => d,
+                };
+                self.err(d);
             }
         }
     }
 
     pub fn select_where_possible(&mut self) {
+        self.recheck_consts(false);
         loop {
             let mut progress = false;
             let pend = std::mem::take(&mut self.pending);
-            for o in pend {
+            for mut o in pend {
+                // 述語の中の関連型（`I.Item: Debug`）を具体化する。推論変数のために決まらなければ後で
+                let mut has_proj = false;
+                for g in o.tr.substs.iter() {
+                    if let GenericArg::Ty(t) = g {
+                        t.walk(&mut |x| has_proj |= matches!(x.kind(), TyKind::Projection(..)));
+                    }
+                }
+                if has_proj {
+                    let substs: Vec<GenericArg> = o
+                        .tr
+                        .substs
+                        .iter()
+                        .map(|g| match g {
+                            GenericArg::Ty(t) => {
+                                let t = self.inf.resolve(t);
+                                GenericArg::Ty(self.tcx.normalize(&mut self.inf, &self.env, &t))
+                            }
+                            x => x.clone(),
+                        })
+                        .collect();
+                    o.tr = TraitRef { def: o.tr.def, substs: substs.into() };
+                    let mut stuck = false;
+                    for g in o.tr.substs.iter() {
+                        if let GenericArg::Ty(t) = g {
+                            t.walk(&mut |x| {
+                                if let TyKind::Projection(_, ps, _) = x.kind() {
+                                    for pa in ps.iter() {
+                                        if let GenericArg::Ty(pt) = pa {
+                                            // 整数・浮動小数点の推論変数も、既定型が決まるまで関連型を決められない
+                                            pt.walk(&mut |y| stuck |= matches!(y.kind(), TyKind::Infer(_)));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if stuck {
+                        // 型の形だけで impl がただ1つに決まるなら、その impl のトレイト引数から関連型の値を求め、
+                        // 関連型の側の推論変数を導く。例：`let v: Vec[i64] = (0..5).collect()` の
+                        // `Vec[i64]: FromIterator[Range[{integer}].Item]` は `Item == i64` から `Range[i64]` に決まる
+                        if self.guide_stuck_projections(&o.tr) {
+                            progress = true;
+                        }
+                        self.pending.push(o);
+                        continue;
+                    }
+                }
                 match self.tcx.select(&mut self.inf, &self.env, &o.tr) {
                     SelectResult::Ok(_) => progress = true,
-                    SelectResult::Ambiguous => self.pending.push(o),
+                    SelectResult::Ambiguous => {
+                        if self.guide_numeric(&o.tr) {
+                            progress = true;
+                        }
+                        self.pending.push(o)
+                    }
                     SelectResult::NoImpl => {
                         progress = true;
                         self.report_unsatisfied(&o.tr, o.span);
@@ -433,10 +753,157 @@ impl<'a> FnCtxt<'a> {
                     Err(()) => progress = true,
                 }
             }
+            let pe = std::mem::take(&mut self.pending_eq);
+            for (tr, s, a, want, span) in pe {
+                match self.tcx.normalize_projection(&mut self.inf, &self.env, tr, &s, a) {
+                    Ok(Some(t)) => {
+                        progress = true;
+                        let want = self.tcx.normalize(&mut self.inf, &self.env, &want);
+                        if self.inf.unify(&erase_regions(&t), &want).is_err() {
+                            let st = match s.first() {
+                                Some(GenericArg::Ty(x)) => self.resolve(x),
+                                _ => Ty::error(),
+                            };
+                            let (t, want) = (self.resolve(&t), self.resolve(&want));
+                            if !st.has_error() && !t.has_error() && !want.has_error() {
+                                self.err(
+                                    Diagnostic::error("E2065", "typeck-assoc-binding-mismatch")
+                                        .arg("ty", self.tcx.ty_str(&st))
+                                        .arg("assoc", format!("{}.{}", self.tcx.def_name(tr), self.tcx.def(a).name))
+                                        .arg("expected", self.tcx.ty_str(&want))
+                                        .arg("found", self.tcx.ty_str(&t))
+                                        .span(span),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // impl が1つに決まらない：束縛した型と合う impl がただ1つなら、それに決める
+                        let w = self.tcx.normalize(&mut self.inf, &self.env, &want);
+                        let w = self.inf.resolve(&w);
+                        if !matches!(w.kind(), TyKind::Infer(_)) {
+                            // 推論変数が実際に埋まったときだけ進んだとみなす（埋まらなければ繰り返さない）
+                            let before: Vec<Ty> = s.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+                            if self.tcx.guide_projection(&mut self.inf, &self.env, tr, &s, a, &w, 0) {
+                                let after: Vec<Ty> = s.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+                                if before != after {
+                                    progress = true;
+                                }
+                            }
+                        }
+                        self.pending_eq.push((tr, s, a, want, span))
+                    }
+                    // トレイトを実装しない：トレイトの義務の側で報告する
+                    Err(()) => progress = true,
+                }
+            }
             if !progress {
                 break;
             }
         }
+    }
+
+    /// 整数・浮動小数点の推論変数を引数に含む義務（`i128: Sum[{integer}]`）で、型の形だけで当てはまる impl がただ1つ
+    /// （`Sum[i128]` と `Sum[&i128]` のうち、整数になりうるのは前者だけ）なら、その impl に合わせて推論変数を埋める。
+    /// 推論変数が実際に埋まったら true
+    fn guide_numeric(&mut self, tr: &TraitRef) -> bool {
+        let tr = TraitRef { def: tr.def, substs: tr.substs.iter().map(|g| match g { GenericArg::Ty(t) => GenericArg::Ty(self.inf.resolve(t)), x => x.clone() }).collect::<Vec<_>>().into() };
+        let mut numeric = false;
+        for g in tr.substs.iter() {
+            if let GenericArg::Ty(t) = g {
+                t.walk(&mut |x| numeric |= matches!(x.kind(), TyKind::Infer(InferTy::Int(_) | InferTy::Float(_))));
+            }
+        }
+        if !numeric {
+            return false;
+        }
+        let mut probe = self.inf.clone();
+        if self.tcx.unique_impl_by_header(&mut probe, &tr).is_none() {
+            return false;
+        }
+        let before: Vec<Ty> = tr.substs.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(self.inf.resolve(t)) } else { None }).collect();
+        let after: Vec<Ty> = tr.substs.iter().filter_map(|g| if let GenericArg::Ty(t) = g { Some(probe.resolve(t)) } else { None }).collect();
+        if before == after {
+            return false;
+        }
+        self.inf = probe;
+        true
+    }
+
+    /// 推論変数のために決まらない関連型を含む義務 `S: Tr[…, P.A, …]` について、関連型を新しい推論変数に置き換えて
+    /// 型の形だけで impl がただ1つに決まれば、その変数の値 w を使って `P.A == w` から P の推論変数を導く。
+    /// 推論変数が実際に埋まったら true
+    fn guide_stuck_projections(&mut self, tr: &TraitRef) -> bool {
+        let base = self.inf.clone();
+        let mut projs: Vec<(Ty, Ty)> = vec![];
+        let mut probe0 = base.clone();
+        let substs: Vec<GenericArg> = tr
+            .substs
+            .iter()
+            .map(|g| match g {
+                GenericArg::Ty(t) if matches!(t.kind(), TyKind::Projection(..)) => {
+                    let v = probe0.new_var();
+                    projs.push((t.clone(), v.clone()));
+                    GenericArg::Ty(v)
+                }
+                x => x.clone(),
+            })
+            .collect();
+        if projs.is_empty() {
+            return false;
+        }
+        let Some(impls) = self.tcx.trait_impls.get(&tr.def).cloned() else { return false };
+        // 型の形で当てはまる impl ごとに、関連型の値 w を求めて `P.A == w` が成り立ちうるか調べ、ただ1つならそれに決める
+        let mut found: Option<InferTables> = None;
+        for imp in impls {
+            let Some(itr) = self.tcx.impls[&imp].trait_ref.clone() else { continue };
+            let mut probe = probe0.clone();
+            let fresh = self.tcx.fresh_substs_for(&mut probe, imp);
+            if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &substs.clone().into()).is_err() {
+                continue;
+            }
+            let mut ok = true;
+            for (proj, v) in &projs {
+                let w = probe.resolve(v);
+                let TyKind::Projection(ptr, ps, pa) = proj.kind() else { ok = false; break };
+                if w.has_infer() && matches!(w.kind(), TyKind::Infer(InferTy::Var(_))) {
+                    ok = false;
+                    break;
+                }
+                if !self.tcx.guide_projection(&mut probe, &self.env, *ptr, ps, *pa, &w, 0) {
+                    // 関連型がすでに決まっていて w と一致する場合も候補に残す
+                    let n = self.tcx.normalize(&mut probe, &self.env, proj);
+                    if matches!(n.kind(), TyKind::Projection(..)) || probe.unify(&n, &w).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if found.is_some() {
+                return false;
+            }
+            found = Some(probe);
+        }
+        let Some(probe) = found else { return false };
+        let mut changed = false;
+        for (proj, _) in &projs {
+            if let TyKind::Projection(_, ps, _) = proj.kind() {
+                for g in ps.iter() {
+                    if let GenericArg::Ty(t) = g {
+                        if base.resolve(t) != probe.resolve(t) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.inf = probe;
+        }
+        changed
     }
 
     fn report_unsatisfied(&mut self, tr: &TraitRef, span: Span) {
@@ -446,6 +913,49 @@ impl<'a> FnCtxt<'a> {
         }
         let tname = self.tcx.def_name(tr.def);
         let mut d = Diagnostic::error("E2020", "typeck-trait-not-impl").arg("ty", self.tcx.ty_str(&st)).arg("trait", &tname).span(span);
+        // クロージャの呼出し方が足りない：どの捕捉が原因かを示す
+        if let (TyKind::Closure(_, idx, _), Some(_)) = (st.kind(), self.tcx.fn_trait_kind(tr.def)) {
+            if let Some(ci) = self.res.closures.get(idx) {
+                let cause = match ci.kind {
+                    ClosureKind::FnOnce => ci.captures.iter().find(|c| c.mode == CaptureMode::ByValue && !self.cap_is_copy(&c.ty)).map(|c| (c.local, "typeck-closure-kind-fnonce")),
+                    ClosureKind::FnMut => ci.captures.iter().find(|c| c.mode != CaptureMode::ByRef).map(|c| (c.local, "typeck-closure-kind-fnmut")),
+                    ClosureKind::Fn => None,
+                };
+                if let Some((l, msg)) = cause {
+                    d = d.arg("name", &self.body.locals[l as usize].name).note(msg);
+                }
+            }
+        }
+        // Send・Share を満たさないクロージャ：どの捕捉が原因かを示す
+        if let TyKind::Closure(_, idx, _) = st.kind() {
+            if self.tcx.is_lang(tr.def, "Send") || self.tcx.is_lang(tr.def, "Share") {
+                let ups = self.resolve(&st).closure_upvars().unwrap_or_default();
+                let caps: Vec<LocalId> = self
+                    .res
+                    .closures
+                    .get(idx)
+                    .map(|ci| ci.captures.iter().map(|c| c.local).collect())
+                    .unwrap_or_default();
+                for (u, l) in ups.iter().zip(caps) {
+                    let mut probe = self.inf.clone();
+                    let trf = TraitRef {
+                        def: tr.def,
+                        substs: vec![GenericArg::Ty(u.clone())].into(),
+                    };
+                    if matches!(
+                        self.tcx.select(&mut probe, &self.env, &trf),
+                        SelectResult::NoImpl
+                    ) {
+                        let ut = self.resolve(u);
+                        d = d
+                            .arg("name", &self.body.locals[l as usize].name)
+                            .arg("capty", self.tcx.ty_str(&ut))
+                            .note("typeck-closure-capture-not-auto");
+                        break;
+                    }
+                }
+            }
+        }
         if matches!(tname.as_str(), "Debug" | "Clone" | "Eq" | "Ord" | "Copy" | "Default") {
             if let TyKind::Adt(a, _) = st.kind() {
                 if self.tcx.is_user_def(*a) {
@@ -497,6 +1007,28 @@ impl<'a> FnCtxt<'a> {
                     }
                     return;
                 }
+                // &T → &dyn Tr（T: Tr）
+                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                    if self.dyn_drop_autos(&a_s, &b_s) {
+                        if ms != mt {
+                            self.add_adjust(e, Adjust::Deref(None));
+                            self.add_adjust(e, Adjust::Borrow(*mt));
+                        }
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
+                    if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
+                        let span = self.span(e);
+                        self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_autos(&a_s, *autos, span);
+                        if ms != mt {
+                            self.add_adjust(e, Adjust::Deref(None));
+                            self.add_adjust(e, Adjust::Borrow(*mt));
+                        }
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
+                }
                 // 参照外しによる変換：&String → &str、&Vec[T] → &[]T
                 let mut cur = a_s.clone();
                 let mut adjs = vec![Adjust::Deref(None)];
@@ -520,6 +1052,42 @@ impl<'a> FnCtxt<'a> {
                 }
                 self.demand_eq(self.span(e), &t, &s);
             }
+            // Box[T] → Box[dyn Tr]（T: Tr）
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && Some(*da) == self.tcx.lang("Box") => {
+                let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
+                let (a_s, b_s) = (self.shallow(a), self.shallow(b));
+                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                    if self.dyn_drop_autos(&a_s, &b_s) {
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
+                    if !matches!(a_s.kind(), TyKind::Dyn(..) | TyKind::Infer(InferTy::Var(_)) | TyKind::Error) {
+                        let span = self.span(e);
+                        self.register(self.tcx.dyn_trait_ref(&a_s, *tr, ds), span);
+                        self.register_dyn_autos(&a_s, *autos, span);
+                        self.add_adjust(e, Adjust::DynUnsize(t.clone()));
+                        return;
+                    }
+                }
+                self.demand_eq(self.span(e), &t, &s);
+            }
+            (TyKind::Closure(_, idx, _), TyKind::FnPtr(sig)) => {
+                let Some(ci) = self.res.closures.get(idx).cloned() else { return };
+                if let Some(c) = ci.captures.first() {
+                    let name = self.body.locals[c.local as usize].name.clone();
+                    self.err(
+                        Diagnostic::error("E2054", "typeck-closure-to-fn-ptr")
+                            .arg("name", &name)
+                            .span(self.span(e))
+                            .note("typeck-closure-to-fn-ptr.note"),
+                    );
+                    return;
+                }
+                let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs: ci.inputs.clone(), output: ci.output.clone(), abi_c: sig.abi_c })));
+                if self.demand_eq(self.span(e), &t, &fp) {
+                    self.add_adjust(e, Adjust::ReifyFnPtr(fp.clone()));
+                }
+            }
             (TyKind::FnDef(d, substs), TyKind::FnPtr(sig)) => {
                 if let Some((inputs, output)) = self.fn_def_sig(*d, substs) {
                     let fp = Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: sig.abi_c })));
@@ -538,7 +1106,8 @@ impl<'a> FnCtxt<'a> {
     fn overloaded_deref_target(&mut self, t: &Ty) -> Option<(Ty, (DefId, Substs))> {
         let deref = self.tcx.lang("Deref")?;
         let t = self.shallow(t);
-        if !matches!(t.kind(), TyKind::Adt(..)) {
+        // 型引数・関連型は境界（P: Deref、P: DerefMut など）から
+        if !matches!(t.kind(), TyKind::Adt(..) | TyKind::Param(..) | TyKind::Projection(..)) {
             return None;
         }
         let tr = TraitRef { def: deref, substs: vec![GenericArg::Ty(t.clone())].into() };
@@ -549,6 +1118,18 @@ impl<'a> FnCtxt<'a> {
                 let target_def = self.tcx.traits[&deref].assoc_tys.iter().find(|(n, _)| n == "Target")?.1;
                 let proj = Ty::new(TyKind::Projection(deref, tr.substs.clone(), target_def));
                 let n = self.normalize(&proj);
+                let m = self.tcx.traits[&deref].methods.iter().find(|(n, _)| n == "deref")?.1;
+                Some((n, (m, tr.substs)))
+            }
+            // 実装の境界が整数リテラルなどの未確定な型で決まらない（`PeekMut[{integer}]` の `T: Ord`）：
+            // Target が求まるなら、義務を保留して進める
+            SelectResult::Ambiguous if matches!(t.kind(), TyKind::Adt(..)) => {
+                let mut probe = self.inf.clone();
+                let (imp, fresh) = self.tcx.unique_impl_by_header(&mut probe, &tr)?;
+                let at = self.tcx.impls[&imp].assoc_tys.get("Target")?.clone();
+                self.inf = probe;
+                let n = self.normalize(&erase_regions(&subst(&at, &fresh)));
+                self.register(tr.clone(), Span::DUMMY);
                 let m = self.tcx.traits[&deref].methods.iter().find(|(n, _)| n == "deref")?.1;
                 Some((n, (m, tr.substs)))
             }
@@ -596,7 +1177,7 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn is_diverging_expr(&self, e: ExprId) -> bool {
-        matches!(self.body.expr(e).kind, ExprKind::Return(_) | ExprKind::Break(_) | ExprKind::Continue)
+        matches!(self.body.expr(e).kind, ExprKind::Return(_) | ExprKind::Break(..) | ExprKind::Continue(_))
     }
 
     fn check_expr(&mut self, e: ExprId) -> Ty {
@@ -632,16 +1213,6 @@ impl<'a> FnCtxt<'a> {
                             Diagnostic::error("E4001", "comptime-runtime-local")
                                 .arg("name", &body.locals[*l as usize].name)
                                 .span(span),
-                        );
-                    }
-                }
-                if let Some(floor) = self.closure_floor {
-                    if *l < floor {
-                        self.err(
-                            Diagnostic::error("E2019", "typeck-closure-capture")
-                                .arg("name", &body.locals[*l as usize].name)
-                                .span(span)
-                                .note("typeck-closure-capture.note"),
                         );
                     }
                 }
@@ -745,9 +1316,18 @@ impl<'a> FnCtxt<'a> {
                     }
                 }
             }
+            ExprKind::Let(p, s) => {
+                // let チェーンの項：パターンを照合した結果の bool
+                let st = self.check_expr(*s);
+                self.check_pat(*p, &st, BindingMode::ByValue);
+                Ty::bool()
+            }
             ExprKind::Match(s, arms) => {
                 let st = self.check_expr(*s);
                 let sdiv = self.diverges;
+                // else のない if let は else のない if と同じく ()
+                let no_else = self.body.if_let_no_else.contains(&e);
+                let expect = if no_else { Expect::Has(Ty::unit()) } else { expect };
                 let mut results = vec![];
                 let mut all_div = !arms.is_empty();
                 for arm in arms {
@@ -756,7 +1336,17 @@ impl<'a> FnCtxt<'a> {
                         self.check_has_type(g, &Ty::bool());
                     }
                     self.diverges = false;
-                    let t = self.check_expr_with(arm.body, expect.clone());
+                    let mut t = self.check_expr_with(arm.body, expect.clone());
+                    if self.body.let_else.contains(&arm.body) && !self.diverges && !t.has_error() {
+                        // let … else の else ブロックは発散しなければならない
+                        let sp = self.span(arm.body);
+                        self.err(Diagnostic::error("E2058", "typeck-let-else-not-diverging").span(sp).note("typeck-let-else-not-diverging.note"));
+                        t = Ty::error();
+                    }
+                    if no_else {
+                        self.unit_block_result(arm.body, &t);
+                        t = Ty::unit();
+                    }
                     all_div &= self.diverges;
                     results.push((arm.body, t));
                 }
@@ -792,45 +1382,46 @@ impl<'a> FnCtxt<'a> {
                 self.check_for(e, *pat, *iter, *b);
                 Ty::unit()
             }
-            ExprKind::Break(v) => {
-                let has_loop = !self.loops.is_empty();
+            ExprKind::Break(v, target) => {
+                // 対象のループ（ラベルで外側のループを指せる）
+                let li = self.loops.len().checked_sub(1 + *target as usize);
                 match v {
                     Some(x) => {
-                        let bt = self.loops.last().and_then(|l| l.break_ty.clone());
-                        let is_loop = self.loops.last().map(|l| l.is_loop).unwrap_or(false);
-                        if !is_loop && has_loop {
+                        let bt = li.and_then(|i| self.loops[i].break_ty.clone());
+                        let is_loop = li.map(|i| self.loops[i].is_loop).unwrap_or(false);
+                        if !is_loop && li.is_some() {
                             self.err(Diagnostic::error("E2026", "typeck-break-value-in-while").span(span));
                         }
                         match bt {
                             Some(t) => self.check_coerce(*x, &t),
                             None => {
                                 let t = self.check_expr(*x);
-                                if let Some(l) = self.loops.last_mut() {
-                                    l.break_ty = Some(t);
+                                if let Some(i) = li {
+                                    self.loops[i].break_ty = Some(t);
                                 }
                             }
                         }
                     }
                     None => {
-                        if let Some(l) = self.loops.last_mut() {
-                            if l.is_loop {
-                                match &l.break_ty {
+                        if let Some(i) = li {
+                            if self.loops[i].is_loop {
+                                match &self.loops[i].break_ty {
                                     Some(t) => {
                                         let t = t.clone();
                                         self.demand_eq(span, &t, &Ty::unit());
                                     }
-                                    None => l.break_ty = Some(Ty::unit()),
+                                    None => self.loops[i].break_ty = Some(Ty::unit()),
                                 }
                             }
                         }
                     }
                 }
-                if let Some(l) = self.loops.last_mut() {
-                    l.has_break = true;
+                if let Some(i) = li {
+                    self.loops[i].has_break = true;
                 }
                 Ty::never()
             }
-            ExprKind::Continue => Ty::never(),
+            ExprKind::Continue(_) => Ty::never(),
             ExprKind::Return(v) => {
                 let ret = self.closure_rets.last().cloned().unwrap_or_else(|| self.ret_ty.clone());
                 if self.comptime_floor.is_some() {
@@ -894,7 +1485,7 @@ impl<'a> FnCtxt<'a> {
                 Ty::new(TyKind::Array(t, n.clone()))
             }
             ExprKind::Try(x) => self.check_try(e, *x, span),
-            ExprKind::Closure { params, ret, body: cb, first_local } => self.check_closure(e, params, ret.as_ref(), *cb, *first_local, &expect),
+            ExprKind::Closure { params, ret, body: cb, first_local, is_move } => self.check_closure(e, params, ret.as_ref(), *cb, *first_local, *is_move, &expect),
             ExprKind::Comptime(x, first) => {
                 let saved = self.comptime_floor;
                 self.comptime_floor = Some(*first);
@@ -1010,7 +1601,7 @@ impl<'a> FnCtxt<'a> {
                 },
                 GenericParamKind::Const(_) => match it.next() {
                     Some(hir::GenericArgHir::Const(v)) => GenericArg::Const(Const::Val(*v)),
-                    _ => GenericArg::Const(self.inf.new_const_var()),
+                    _ => GenericArg::Const(self.inf.new_named_const_var(&p.name, self.tcx.def_name(d))),
                 },
             });
         }
@@ -1139,6 +1730,7 @@ impl<'a> FnCtxt<'a> {
             }
         }
         traits_with.sort();
+        let mut ambiguous = vec![];
         for (tr, m) in traits_with {
             let mut probe = self.inf.clone();
             let tsub = self.tcx.fresh_substs_for(&mut probe, tr);
@@ -1153,8 +1745,19 @@ impl<'a> FnCtxt<'a> {
                     self.res.callees.insert(e, (m, substs.clone()));
                     return Ty::new(TyKind::FnDef(m, substs));
                 }
+                SelectResult::Ambiguous => ambiguous.push((m, probe, tsub_v)),
                 _ => continue,
             }
+        }
+        // 型引数が未確定で実装を決められない（`HashSet.from(v)` の HashSet[_]）が、候補のトレイトが1つなら
+        // それを使い、実装の選択は引数の型が決まった後に行う
+        if ambiguous.len() == 1 {
+            let (m, probe, tsub_v) = ambiguous.pop().unwrap();
+            self.inf = probe;
+            let substs = self.own_substs_with(m, &tsub_v, ga, span);
+            self.register_predicates(m, &substs, span);
+            self.res.callees.insert(e, (m, substs.clone()));
+            return Ty::new(TyKind::FnDef(m, substs));
         }
         if !ty.has_error() {
             self.err(
@@ -1189,12 +1792,25 @@ impl<'a> FnCtxt<'a> {
                 let substs = substs.clone();
                 let Some((inputs, output)) = self.fn_def_sig(d, &substs) else { return Ty::error() };
                 // 戻り値の期待型を先に単一化すると、引数のクロージャ・リテラルの推論が進む
+                // ただし期待型がトレイトオブジェクトを含むなら行わない（Box.new(x) から Box[dyn Tr] への型強制のため）
+                let has_dyn = |t: &Ty| {
+                    let mut d = false;
+                    t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
+                    d
+                };
+                let mut exp_inputs = None;
                 if let Some(t) = expect.only_has_type() {
                     let mut probe = self.inf.clone();
                     if probe.unify(&t, &output).is_ok() && !output.has_params() {
                         let o = self.shallow(&output);
-                        if matches!(o.kind(), TyKind::Adt(..)) {
-                            self.inf = probe;
+                        if !has_dyn(&self.resolve(&t)) {
+                            if matches!(o.kind(), TyKind::Adt(..)) {
+                                self.inf = probe;
+                            }
+                        } else {
+                            // トレイトオブジェクトを含む期待型は、引数の期待型としてだけ使う（単一化はしない）。
+                            // `Some(Box.new(|x| …))` を Option[Box[dyn Fn(i64)]] として検査する
+                            exp_inputs = Some(inputs.iter().map(|x| probe.resolve(x)).collect::<Vec<_>>());
                         }
                     }
                 }
@@ -1216,7 +1832,7 @@ impl<'a> FnCtxt<'a> {
                 if self.comptime_floor.is_some() && self.tcx.fn_sigs.get(&d).map(|s| s.abi_c).unwrap_or(false) {
                     self.err(Diagnostic::error("E4002", "comptime-io").arg("name", self.tcx.def_name(d)).span(span));
                 }
-                self.check_args(span, &inputs, args, variadic, d);
+                self.check_args_exp(span, &inputs, args, variadic, d, exp_inputs);
                 output
             }
             TyKind::FnPtr(sig) => {
@@ -1224,15 +1840,8 @@ impl<'a> FnCtxt<'a> {
                 self.check_args(span, &sig.inputs, args, false, self.owner);
                 sig.output.clone()
             }
-            TyKind::Closure(_, idx, _) => {
-                let info = self.res.closures.get(idx).cloned();
-                match info {
-                    Some(ci) => {
-                        self.check_args(span, &ci.inputs, args, false, self.owner);
-                        ci.output
-                    }
-                    None => Ty::error(),
-                }
+            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Adt(..) if self.callable_info(&ct).is_some() => {
+                self.check_fn_like_call(e, callee, &ct, args, span)
             }
             TyKind::Error => {
                 for a in args {
@@ -1251,6 +1860,12 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn check_args(&mut self, span: Span, inputs: &[Ty], args: &[ExprId], variadic: bool, d: DefId) {
+        self.check_args_exp(span, inputs, args, variadic, d, None)
+    }
+
+    /// exp_inputs：戻り値の期待型から求めた引数の期待型。トレイトオブジェクトを含むものは、
+    /// その型への型強制を行ってから仮引数の型と一致させる（Rust の expected inputs と同じ）
+    fn check_args_exp(&mut self, span: Span, inputs: &[Ty], args: &[ExprId], variadic: bool, d: DefId, exp_inputs: Option<Vec<Ty>>) {
         if args.len() != inputs.len() && !(variadic && args.len() >= inputs.len()) {
             self.err(
                 Diagnostic::error("E2030", "typeck-arg-count")
@@ -1260,8 +1875,52 @@ impl<'a> FnCtxt<'a> {
                     .span(span),
             );
         }
+        if self.tcx.is_lang(d, "thread_scope") {
+            self.res.scope_closures.extend(args.iter().copied());
+        }
+        // 長さの式を含む引数の型は、宣言（同じパッケージの関数の型注釈）を診断で指せるようにする
+        let decl_spans: Vec<Option<Span>> = match self.tcx.fn_sigs.get(&d) {
+            Some(sig) if self.tcx.def(d).package == self.tcx.def(self.owner).package && sig.input_spans.len() >= inputs.len() => {
+                let off = sig.input_spans.len() - inputs.len();
+                (0..inputs.len()).map(|i| Some(sig.input_spans[off + i])).collect()
+            }
+            _ => vec![None; inputs.len()],
+        };
         for (i, a) in args.iter().enumerate() {
+            let pushed = match (inputs.get(i), decl_spans.get(i).copied().flatten()) {
+                (Some(t), Some(sp)) if has_len_expr(t) => {
+                    self.len_origins.push((t.clone(), sp));
+                    true
+                }
+                _ => false,
+            };
+            self.check_arg(i, *a, inputs, &exp_inputs);
+            if pushed {
+                self.len_origins.pop();
+            }
+        }
+    }
+
+    fn check_arg(&mut self, i: usize, a: ExprId, inputs: &[Ty], exp_inputs: &Option<Vec<Ty>>) {
+        let a = &a;
+        {
+            let exp = exp_inputs.as_ref().and_then(|v| v.get(i)).filter(|t| {
+                let mut d = false;
+                t.walk(&mut |x| d |= matches!(x.kind(), TyKind::Dyn(..)));
+                d && !t.has_infer()
+            });
             match inputs.get(i) {
+                Some(t) if exp.is_some() => {
+                    let et = exp.unwrap().clone();
+                    if matches!(et.kind(), TyKind::Dyn(..)) {
+                        // 大きさの決まらない期待型（Box.new の引数が dyn Fn）は推論の手掛かりとしてだけ使う
+                        let at = self.check_expr_with(*a, Expect::Has(et));
+                        self.coerce(*a, &at, t);
+                    } else {
+                        self.check_coerce(*a, &et);
+                        self.demand_eq(self.span(*a), t, &et);
+                    }
+                }
                 Some(t) => self.check_coerce(*a, t),
                 None => {
                     // 可変長引数の関数項目は関数ポインタにする（C の関数から関数ポインタへの変換と同じ）
@@ -1402,17 +2061,39 @@ impl<'a> FnCtxt<'a> {
                 }
             }
         }
+        // 2. トレイトオブジェクト：トレイトと上位トレイトのメソッド
+        if let TyKind::Dyn(tr, ds, _) = s.kind() {
+            for (m, ts) in self.tcx.dyn_methods(s, *tr, ds) {
+                if self.tcx.def(m).name == name && ok_kind(self.tcx, m) {
+                    return Some((m, ts));
+                }
+            }
+        }
         // 2. 境界のトレイト（型引数）
+        // 同じ段では、値渡しの self を取るメソッドを &self・&mut self より先に選ぶ（Rust と同じ。
+        // 例：Range は Eq と Iterator を実装し、`r.eq(x)` は Iterator.eq になる）
+        let kind_rank = |tcx: &Tcx, m: DefId| match tcx.fn_sigs.get(&m).and_then(|x| x.self_kind) {
+            Some(SelfKind::Value) => 0u8,
+            Some(SelfKind::Ref) => 1,
+            _ => 2,
+        };
         let env_preds = self.env.preds.clone();
+        let mut env_hit: Option<(u8, DefId, Substs)> = None;
         for p in &env_preds {
             if p.self_ty() != *s {
                 continue;
             }
             if let Some((_, m)) = self.tcx.traits[&p.def].methods.iter().find(|(n, _)| n == name) {
                 if ok_kind(self.tcx, *m) {
-                    return Some((*m, p.substs.clone()));
+                    let r = kind_rank(self.tcx, *m);
+                    if env_hit.as_ref().map_or(true, |h| r < h.0) {
+                        env_hit = Some((r, *m, p.substs.clone()));
+                    }
                 }
             }
+        }
+        if let Some((_, m, ps)) = env_hit {
+            return Some((m, ps));
         }
         // 3. impl のあるトレイト
         let mut cands: Vec<(DefId, DefId)> = vec![];
@@ -1423,7 +2104,7 @@ impl<'a> FnCtxt<'a> {
                 }
             }
         }
-        cands.sort();
+        cands.sort_by_key(|(tr, m)| (kind_rank(self.tcx, *m), *tr, *m));
         let mut ambiguous_hit: Option<(DefId, Substs, InferTables)> = None;
         for (tr, m) in cands {
             let mut probe = self.inf.clone();
@@ -1508,6 +2189,14 @@ impl<'a> FnCtxt<'a> {
             self.demand_eq(self.span(recv), first, &adjusted);
         }
         self.res.callees.insert(e, (m, substs));
+        // Scope.spawn に直接渡したクロージャ：受け手の局所変数（`s.spawn(…)` の s）を記録する（§7.12.9）
+        if self.tcx.is_lang(m, "thread_scope_spawn") {
+            if let hir::ExprKind::Local(l) = self.body.expr(recv).kind {
+                for a in args {
+                    self.res.spawn_closures.insert(*a, l);
+                }
+            }
+        }
         self.check_args(span, &inputs[1.min(inputs.len())..], args, false, m);
         output
     }
@@ -2094,6 +2783,9 @@ impl<'a> FnCtxt<'a> {
         let it = self.check_expr(iter);
         let span = self.span(iter);
         let mut its = self.structurally_resolve(&it, span);
+        // 反復する値の型に残る推論変数（`v.iter().copied()` の要素型など）を、たまっている制約から先に決めておく
+        self.select_where_possible();
+        its = self.resolve(&its);
         // `for x in &arr` / `&mut arr`：配列への参照はスライスへの参照として反復する（§5.6）
         if let TyKind::Ref(r, m, inner) = its.kind() {
             let inner = self.shallow(inner);
@@ -2111,7 +2803,12 @@ impl<'a> FnCtxt<'a> {
         // 整数リテラルの範囲（`0..4`）は型が未確定でも反復できる。
         // 整数型の Range / RangeInclusive の実装はすべて Item = T なので、要素型は T とし、
         // 実装の選択は整数の既定型が決まった後（単相化時）に行う。
-        let int_range_elem = match its.kind() {
+        // `for x in &mut r`（反復子の可変参照、`&mut I: Iterator`）も同じ
+        let range_ty = match its.kind() {
+            TyKind::Ref(_, Mutbl::Mut, inner) => self.shallow(inner),
+            _ => its.clone(),
+        };
+        let int_range_elem = match range_ty.kind() {
             TyKind::Adt(d, s) if Some(*d) == self.tcx.lang("Range") || Some(*d) == self.tcx.lang("RangeInclusive") => {
                 let a = self.shallow(&s[0].ty());
                 if matches!(a.kind(), TyKind::Infer(InferTy::Int(_))) {
@@ -2151,6 +2848,11 @@ impl<'a> FnCtxt<'a> {
             Ty::error()
         } else if let Some(t) = int_range_elem {
             t
+        } else if let Some((_, s)) = &into_iter {
+            // IntoIterator の Item（`I: IntoIterator[Item = T]` の境界からも求まる。具体的な型では IntoIter.Item と同じ）
+            let td = &self.tcx.traits[&into_tr];
+            let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;
+            self.normalize(&Ty::new(TyKind::Projection(into_tr, s.clone(), ad)))
         } else {
             let td = &self.tcx.traits[&iter_tr];
             let ad = td.assoc_tys.iter().find(|(n, _)| n == "Item").unwrap().1;
@@ -2235,11 +2937,22 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
-    fn check_closure(&mut self, e: ExprId, params: &[(PatId, Option<Ty>)], ret: Option<&Ty>, body: ExprId, first_local: LocalId, expect: &Expect) -> Ty {
-        // 期待型が関数ポインタなら引数型を伝播する
-        let exp_sig = match expect.only_has_type().map(|t| self.shallow(&t)) {
+    #[allow(clippy::too_many_arguments)]
+    fn check_closure(&mut self, e: ExprId, params: &[(PatId, Option<Ty>)], ret: Option<&Ty>, body: ExprId, first_local: LocalId, is_move: bool, expect: &Expect) -> Ty {
+        // 期待型（関数ポインタ、または Fn 境界を持つ推論変数）から引数・戻り値の型を伝播する
+        let mut expect_fn_ptr = false;
+        let exp_sig: Option<(Vec<Ty>, Ty)> = match expect.only_has_type().map(|t| self.shallow(&t)) {
             Some(t) => match t.kind() {
-                TyKind::FnPtr(s) if s.inputs.len() == params.len() => Some(s.clone()),
+                TyKind::FnPtr(s) if s.inputs.len() == params.len() => {
+                    expect_fn_ptr = true;
+                    Some((s.inputs.clone(), s.output.clone()))
+                }
+                TyKind::Infer(InferTy::Var(_)) => self.deduce_closure_sig(&t, params.len()),
+                // dyn Fn(A) -> R（&dyn Fn・Box[dyn Fn] の中身として期待される）
+                TyKind::Dyn(d, ds, _) if self.tcx.fn_trait_kind(*d).is_some() => {
+                    let (ins, o) = self.tcx.dyn_fn_sig(ds);
+                    (ins.len() == params.len()).then_some((ins, o))
+                }
                 _ => None,
             },
             None => None,
@@ -2247,9 +2960,15 @@ impl<'a> FnCtxt<'a> {
         let mut inputs = vec![];
         for (i, (p, t)) in params.iter().enumerate() {
             let t = match t {
-                Some(t) => self.instantiate_holes(t),
+                Some(t) => {
+                    let t = self.instantiate_holes(t);
+                    if let Some((ins, _)) = &exp_sig {
+                        let _ = self.inf.unify(&ins[i], &t);
+                    }
+                    t
+                }
                 None => match &exp_sig {
-                    Some(s) => s.inputs[i].clone(),
+                    Some((ins, _)) => ins[i].clone(),
                     None => self.inf.new_var(),
                 },
             };
@@ -2259,11 +2978,14 @@ impl<'a> FnCtxt<'a> {
         let output = match ret {
             Some(t) => self.instantiate_holes(t),
             None => match &exp_sig {
-                Some(s) => s.output.clone(),
+                Some((_, o)) => o.clone(),
                 None => self.inf.new_var(),
             },
         };
-        self.res.closures.insert(e, ClosureInfo { inputs: inputs.clone(), output: output.clone() });
+        self.res.closures.insert(
+            e,
+            ClosureInfo { inputs: inputs.clone(), output: output.clone(), captures: vec![], kind: ClosureKind::Fn, as_fn_ptr: false },
+        );
         self.closure_rets.push(output.clone());
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_div = self.diverges;
@@ -2273,8 +2995,428 @@ impl<'a> FnCtxt<'a> {
         self.diverges = saved_div;
         self.loops = saved_loops;
         self.closure_rets.pop();
-        // v0.1 のクロージャは外側の変数を捕捉しない：関数ポインタとして扱う
-        Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })))
+        // 捕捉の解析：本体での外側の変数の使い方から、捕捉の仕方と呼出し方を決める
+        let (captures, kind) = self.analyze_captures(body, first_local, is_move);
+        let as_fn_ptr = expect_fn_ptr && captures.is_empty();
+        if expect_fn_ptr && !captures.is_empty() {
+            let name = self.body.locals[captures[0].local as usize].name.clone();
+            self.err(
+                Diagnostic::error("E2054", "typeck-closure-to-fn-ptr")
+                    .arg("name", &name)
+                    .span(self.span(e))
+                    .note("typeck-closure-to-fn-ptr.note"),
+            );
+        }
+        let has_env = !captures.is_empty();
+        let upvars: Vec<Ty> = captures.iter().map(|c| c.ty.clone()).collect();
+        self.res.closures.insert(e, ClosureInfo { inputs: inputs.clone(), output: output.clone(), captures, kind, as_fn_ptr });
+        self.tcx.closure_sigs.borrow_mut().insert((self.owner, e), ClosureSig { inputs: inputs.clone(), output: output.clone(), kind, has_env });
+        if expect_fn_ptr {
+            return Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: false })));
+        }
+        Ty::new(TyKind::Closure(self.owner, e, self.closure_substs(upvars)))
+    }
+
+    /// `dyn Tr + Send` への変換：具体型が自動トレイトも満たすことを求める（§8.10.1）
+    fn register_dyn_autos(&mut self, concrete: &Ty, autos: u8, span: Span) {
+        for (bit, name) in [(AUTO_SEND, "Send"), (AUTO_SHARE, "Share")] {
+            if autos & bit != 0 {
+                let def = self.tcx.lang_item(name);
+                self.register(TraitRef { def, substs: vec![GenericArg::Ty(concrete.clone())].into() }, span);
+            }
+        }
+    }
+
+    /// `dyn Tr + Send` → `dyn Tr`：自動トレイトを減らす変換（表現は変わらない）。成り立てば型を単一化して true
+    fn dyn_drop_autos(&mut self, a: &Ty, b: &Ty) -> bool {
+        let (TyKind::Dyn(da, sa, aa), TyKind::Dyn(db, sb, ab)) = (a.kind(), b.kind()) else { return false };
+        if da != db || aa == ab || aa & ab != *ab {
+            return false;
+        }
+        let mut probe = self.inf.clone();
+        if probe.unify_substs(sa, sb).is_err() {
+            return false;
+        }
+        self.inf = probe;
+        true
+    }
+
+    /// クロージャ型の代入：定義元のジェネリクス（領域は消去）の後に環境のタプルを加える
+    fn closure_substs(&self, upvars: Vec<Ty>) -> Substs {
+        let mut v: Vec<GenericArg> = erase_regions_substs(&self.tcx.identity_substs(self.owner)).iter().cloned().collect();
+        v.push(GenericArg::Ty(Ty::new(TyKind::Tuple(upvars))));
+        v.into()
+    }
+
+    /// 推論変数 `t` に課された Fn 系の境界から、クロージャの引数・戻り値の型を求める
+    fn deduce_closure_sig(&mut self, t: &Ty, n: usize) -> Option<(Vec<Ty>, Ty)> {
+        let t = self.inf.shallow(t);
+        let cands: Vec<TraitRef> = self.pending.iter().map(|o| o.tr.clone()).collect();
+        for tr in cands {
+            if self.tcx.fn_trait_kind(tr.def).is_none() {
+                continue;
+            }
+            if self.inf.shallow(&tr.self_ty()) != t {
+                continue;
+            }
+            let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (tr.substs.get(1), tr.substs.get(2)) else { continue };
+            let a = self.normalize(a);
+            let a = self.shallow(&a);
+            if let TyKind::Tuple(ins) = a.kind() {
+                if ins.len() == n {
+                    let r = self.normalize(r);
+                    return Some((ins.clone(), r));
+                }
+            }
+        }
+        None
+    }
+
+    /// 呼び出せる値の（引数, 戻り値, 呼出し方, 外す参照の数, 最も内側の参照の可変性）
+    fn callable_info(&mut self, t: &Ty) -> Option<(Vec<Ty>, Ty, ClosureKind, u32, Option<Mutbl>)> {
+        let mut cur = self.shallow(t);
+        let mut derefs = 0;
+        let mut last_ref = None;
+        loop {
+            match cur.kind() {
+                TyKind::Ref(_, m, inner) => {
+                    last_ref = Some(*m);
+                    derefs += 1;
+                    cur = self.shallow(inner);
+                }
+                TyKind::Closure(_, idx, s) => {
+                    let ci = self.res.closures.get(idx)?.clone();
+                    let _ = s;
+                    return Some((ci.inputs, ci.output, ci.kind, derefs, last_ref));
+                }
+                TyKind::FnPtr(_) | TyKind::FnDef(..) if derefs > 0 => {
+                    let (i, o, _) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, ClosureKind::Fn, derefs, last_ref));
+                }
+                TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) => {
+                    let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, k, derefs, last_ref));
+                }
+                // Box[dyn Fn…]：Fn・FnMut なら Box への参照を、FnOnce なら Box を渡す（単相化で展開する）
+                TyKind::Adt(..) => {
+                    let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
+                    return Some((i, o, k, derefs, last_ref));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// クロージャ・Fn 境界を持つ値の呼出し
+    fn check_fn_like_call(&mut self, e: ExprId, callee: ExprId, ct: &Ty, args: &[ExprId], span: Span) -> Ty {
+        let Some((inputs, output, kind, derefs, last_ref)) = self.callable_info(ct) else { return Ty::error() };
+        let mode = match (kind, last_ref) {
+            (ClosureKind::Fn, _) => CallMode::Ref,
+            (ClosureKind::FnMut, None | Some(Mutbl::Mut)) => CallMode::Mut,
+            (ClosureKind::FnMut, Some(Mutbl::Not)) => {
+                self.err(Diagnostic::error("E2055", "typeck-call-fnmut-through-shared").span(self.span(callee)).note("typeck-call-fnmut-through-shared.note"));
+                CallMode::Mut
+            }
+            (ClosureKind::FnOnce, None) => CallMode::Value,
+            (ClosureKind::FnOnce, Some(_)) => {
+                self.err(Diagnostic::error("E2056", "typeck-call-fnonce-through-ref").span(self.span(callee)).note("typeck-call-fnonce-through-ref.note"));
+                CallMode::Value
+            }
+        };
+        self.res.closure_calls.insert(e, ClosureCall { derefs, mode });
+        self.check_args(span, &inputs, args, false, self.owner);
+        output
+    }
+
+    /// 捕捉の解析。本体の中で外側の変数（番号が floor 未満の局所変数）がどう使われるかを調べる
+    fn analyze_captures(&mut self, body: ExprId, floor: LocalId, is_move: bool) -> (Vec<Capture>, ClosureKind) {
+        let mut acc = CapAcc::default();
+        self.cap_expr(body, CapUse::Move, floor, &mut acc);
+        let mut caps = vec![];
+        let mut kind = ClosureKind::Fn;
+        for l in acc.order.clone() {
+            let f = acc.flags[&l];
+            let lt = self.resolve(&self.res.local_tys[l as usize]);
+            let is_mut_ref = matches!(lt.kind(), TyKind::Ref(_, Mutbl::Mut, _));
+            let mode = if is_move || f.moved {
+                CaptureMode::ByValue
+            } else if f.mutated {
+                CaptureMode::ByMut
+            } else if f.mut_deref && is_mut_ref {
+                CaptureMode::Reborrow
+            } else if matches!(lt.kind(), TyKind::Ref(_, Mutbl::Not, _)) {
+                // 読むだけの共有参照は、参照そのものを複製して捕捉する（`&&T` にしない）。
+                // 共有参照は Copy で書き換えられないので、参照で捕捉するのと同じ値を見る（Rust の `*r` の捕捉に当たる）
+                CaptureMode::ByValue
+            } else {
+                CaptureMode::ByRef
+            };
+            if f.moved {
+                kind = ClosureKind::FnOnce;
+            } else if (f.mutated || (f.mut_deref && is_mut_ref)) && kind == ClosureKind::Fn {
+                kind = ClosureKind::FnMut;
+            }
+            let ty = match mode {
+                CaptureMode::ByRef => Ty::mk_ref(Region::Erased, Mutbl::Not, lt.clone()),
+                CaptureMode::ByMut => Ty::mk_ref(Region::Erased, Mutbl::Mut, lt.clone()),
+                CaptureMode::ByValue | CaptureMode::Reborrow => lt.clone(),
+            };
+            caps.push(Capture { local: l, mode, ty });
+        }
+        (caps, kind)
+    }
+
+    fn cap_is_copy(&self, t: &Ty) -> bool {
+        let t = self.resolve(t);
+        self.tcx.builtin_copy(&self.inf, &self.env, &t, 0).unwrap_or(true)
+    }
+
+    /// パターンが照合する値をどう使うか（値で束縛するならムーブ、ref mut なら書換え）
+    fn cap_pat_use(&self, p: PatId) -> CapUse {
+        let mut u = CapUse::Read;
+        let mut stack = vec![p];
+        while let Some(p) = stack.pop() {
+            match &self.body.pat(p).kind {
+                PatKind::Binding { sub, .. } => {
+                    match self.res.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue) {
+                        BindingMode::ByValue => {
+                            if !self.cap_is_copy(&self.res.pat_tys[p as usize]) {
+                                u = CapUse::Move;
+                            }
+                        }
+                        BindingMode::ByRef(Mutbl::Mut) => {
+                            if u != CapUse::Move {
+                                u = CapUse::Mut;
+                            }
+                        }
+                        BindingMode::ByRef(Mutbl::Not) => {}
+                    }
+                    if let Some(s) = sub {
+                        stack.push(*s);
+                    }
+                }
+                PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => stack.extend(ps.iter().copied()),
+                PatKind::Struct { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
+                PatKind::Ref(_, x) => stack.push(*x),
+                PatKind::Slice { prefix, rest, suffix } => {
+                    stack.extend(prefix.iter().chain(suffix.iter()).copied());
+                    if let Some(Some(r)) = rest {
+                        stack.push(*r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        u
+    }
+
+    fn cap_expr(&self, e: ExprId, u: CapUse, floor: LocalId, acc: &mut CapAcc) {
+        // 調整（自動借用・参照外し）を外側から内側へたどり、調整前の式の使い方を求める
+        let mut u = u;
+        if let Some(adjs) = self.res.adjustments.get(&e) {
+            for (k, a) in adjs.iter().enumerate().rev() {
+                u = match a {
+                    // 配列をスライスとして可変に使う（`arr[1..3].reverse()`）：この借用は可変借用になる（mut_place）
+                    Adjust::Borrow(Mutbl::Not)
+                        if matches!(adjs.get(k + 1), Some(Adjust::Unsize)) && matches!(u, CapUse::Mut | CapUse::MutDeref) =>
+                    {
+                        CapUse::Mut
+                    }
+                    Adjust::Borrow(Mutbl::Not) => CapUse::Read,
+                    // DerefMut による参照外しは元の値を可変借用する
+                    Adjust::Deref(Some(_)) => match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    },
+                    Adjust::Borrow(Mutbl::Mut) => CapUse::Mut,
+                    Adjust::Deref(None) => match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
+                        _ => CapUse::Read,
+                    },
+                    Adjust::NeverToAny | Adjust::Unsize | Adjust::ReifyFnPtr(_) | Adjust::DynUnsize(_) => u,
+                };
+            }
+        }
+        if u == CapUse::Move && self.cap_is_copy(&self.res.expr_tys[e as usize]) {
+            u = CapUse::Read;
+        }
+        let mv = CapUse::Move;
+        match &self.body.expr(e).kind {
+            ExprKind::Local(l) => {
+                if *l < floor {
+                    acc.record(*l, u);
+                }
+            }
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) => self.cap_expr(*b, u, floor, acc),
+            ExprKind::Index(b, i) => {
+                let bu = if self.res.index_overloads.contains_key(&e) {
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    }
+                } else {
+                    match u {
+                        CapUse::Move => CapUse::Read,
+                        x => x,
+                    }
+                };
+                self.cap_expr(*b, bu, floor, acc);
+                self.cap_expr(*i, mv, floor, acc);
+            }
+            ExprKind::Unary(UnOp::Deref, x) => {
+                let xu = if self.res.deref_overloads.contains_key(&e) {
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::Mut,
+                        _ => CapUse::Read,
+                    }
+                } else {
+                    match u {
+                        CapUse::Mut | CapUse::MutDeref => CapUse::MutDeref,
+                        _ => CapUse::Read,
+                    }
+                };
+                self.cap_expr(*x, xu, floor, acc);
+            }
+            ExprKind::Unary(_, x) => self.cap_expr(*x, mv, floor, acc),
+            ExprKind::AddrOf(m, x) => self.cap_expr(*x, if *m { CapUse::Mut } else { CapUse::Read }, floor, acc),
+            ExprKind::Assign(l, r) | ExprKind::AssignOp(_, l, r) => {
+                self.cap_expr(*l, CapUse::Mut, floor, acc);
+                self.cap_expr(*r, mv, floor, acc);
+            }
+            ExprKind::Binary(op, a, b) => {
+                let by_ref = match self.res.op_kinds.get(&e) {
+                    Some(OpKind::Overloaded { by_ref, .. }) => *by_ref,
+                    _ => matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                };
+                let cu = if by_ref { CapUse::Read } else { mv };
+                self.cap_expr(*a, cu, floor, acc);
+                self.cap_expr(*b, cu, floor, acc);
+            }
+            ExprKind::Cast(x, _) | ExprKind::Try(x) | ExprKind::Repeat(x, _) => self.cap_expr(*x, mv, floor, acc),
+            ExprKind::Call(callee, args) => {
+                let cu = match self.res.closure_calls.get(&e) {
+                    Some(c) => match (c.mode, c.derefs) {
+                        (CallMode::Ref, _) => CapUse::Read,
+                        (CallMode::Mut, 0) => CapUse::Mut,
+                        (CallMode::Mut, _) => CapUse::MutDeref,
+                        (CallMode::Value, _) => mv,
+                    },
+                    None => mv,
+                };
+                self.cap_expr(*callee, cu, floor, acc);
+                for a in args {
+                    self.cap_expr(*a, mv, floor, acc);
+                }
+            }
+            ExprKind::MethodCall { recv, args, .. } => {
+                self.cap_expr(*recv, mv, floor, acc);
+                for a in args {
+                    self.cap_expr(*a, mv, floor, acc);
+                }
+            }
+            ExprKind::If(c, t, f) => {
+                self.cap_expr(*c, mv, floor, acc);
+                self.cap_expr(*t, u, floor, acc);
+                if let Some(f) = f {
+                    self.cap_expr(*f, u, floor, acc);
+                }
+            }
+            ExprKind::Let(p, scrut) => {
+                let pu = self.cap_pat_use(*p);
+                self.cap_expr(*scrut, pu, floor, acc);
+            }
+            ExprKind::Match(scrut, arms) => {
+                let mut su = CapUse::Read;
+                for a in arms {
+                    match self.cap_pat_use(a.pat) {
+                        CapUse::Move => su = CapUse::Move,
+                        CapUse::Mut if su != CapUse::Move => su = CapUse::Mut,
+                        _ => {}
+                    }
+                }
+                self.cap_expr(*scrut, su, floor, acc);
+                for a in arms {
+                    if let Some(g) = a.guard {
+                        self.cap_expr(g, mv, floor, acc);
+                    }
+                    self.cap_expr(a.body, u, floor, acc);
+                }
+            }
+            ExprKind::Loop(b, _) => self.cap_expr(*b, mv, floor, acc),
+            ExprKind::For { iter, body, .. } => {
+                self.cap_expr(*iter, mv, floor, acc);
+                self.cap_expr(*body, mv, floor, acc);
+            }
+            ExprKind::Break(v, _) | ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    self.cap_expr(*v, mv, floor, acc);
+                }
+            }
+            ExprKind::Block { stmts, tail, .. } => {
+                for st in stmts {
+                    match st {
+                        hir::Stmt::Let { pat, init, .. } => {
+                            if let Some(i) = init {
+                                let pu = self.cap_pat_use(*pat);
+                                self.cap_expr(*i, pu, floor, acc);
+                            }
+                        }
+                        hir::Stmt::Expr { expr, .. } => self.cap_expr(*expr, mv, floor, acc),
+                    }
+                }
+                if let Some(t) = tail {
+                    self.cap_expr(*t, u, floor, acc);
+                }
+            }
+            ExprKind::StructLit { fields, base, .. } => {
+                for (_, f) in fields {
+                    self.cap_expr(*f, mv, floor, acc);
+                }
+                if let Some(b) = base {
+                    self.cap_expr(*b, mv, floor, acc);
+                }
+            }
+            ExprKind::Tuple(xs) | ExprKind::Array(xs) => {
+                for x in xs {
+                    self.cap_expr(*x, mv, floor, acc);
+                }
+            }
+            ExprKind::Builtin { args, .. } => {
+                // 書式化の引数は参照で渡す
+                for a in args {
+                    self.cap_expr(*a, CapUse::Read, floor, acc);
+                }
+            }
+            ExprKind::Closure { .. } => {
+                // 内側のクロージャが捕捉する変数は、外側のクロージャも捕捉する
+                if let Some(ci) = self.res.closures.get(&e) {
+                    for c in &ci.captures {
+                        if c.local < floor {
+                            let cu = match c.mode {
+                                CaptureMode::ByRef => CapUse::Read,
+                                CaptureMode::ByMut => CapUse::Mut,
+                                CaptureMode::Reborrow => CapUse::MutDeref,
+                                CaptureMode::ByValue => {
+                                    if self.cap_is_copy(&self.res.local_tys[c.local as usize]) {
+                                        CapUse::Read
+                                    } else {
+                                        CapUse::Move
+                                    }
+                                }
+                            };
+                            acc.record(c.local, cu);
+                        }
+                    }
+                }
+            }
+            ExprKind::Lit(_)
+            | ExprKind::ConstParam(..)
+            | ExprKind::Path { .. }
+            | ExprKind::TypeRelative { .. }
+            | ExprKind::Continue(_)
+            | ExprKind::Comptime(..)
+            | ExprKind::Error => {}
+        }
     }
 
     // ---------------- builtins (書式化) ----------------
@@ -2339,34 +3481,138 @@ impl<'a> FnCtxt<'a> {
                 }
                 return ret;
             };
-            match parse_fmt(&lit) {
-                Ok(p) => pieces = p,
+            let rest = &args[fmt_start + 1..];
+            let parsed = match crate::fmtspec::parse(&lit) {
+                Ok(p) => p,
                 Err(msg) => {
                     self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", msg).span(self.span(fs)));
+                    for a in rest {
+                        self.check_expr(*a);
+                    }
+                    self.res.fmt_info.insert(e, FmtInfo { pieces: vec![], arg_fns, first_arg: fmt_start });
+                    return ret;
+                }
+            };
+            // 引数の位置を決める：`{}` は次の位置引数、`.*` は精度・値の順に2つ取る
+            use crate::fmtspec::{ArgRef, Count, Piece};
+            let mut next = 0usize;
+            let mut holes: Vec<(usize, crate::fmtspec::Spec, FmtCount, FmtCount)> = vec![];
+            let mut bad = false;
+            let mut resolve = |a: &ArgRef, next: &mut usize, bad: &mut bool| -> usize {
+                match a {
+                    ArgRef::Next => {
+                        *next += 1;
+                        *next - 1
+                    }
+                    ArgRef::Index(i) => *i,
+                    ArgRef::Name(_) => {
+                        *bad = true;
+                        0
+                    }
+                }
+            };
+            for p in &parsed {
+                match p {
+                    Piece::Lit(l) => pieces.push(FmtPiece::Lit(l.clone())),
+                    Piece::Hole { arg, spec } => {
+                        let width = match &spec.width {
+                            Count::None => FmtCount::None,
+                            Count::Lit(n) => FmtCount::Lit(*n),
+                            Count::Arg(a) => FmtCount::Arg(resolve(a, &mut next, &mut bad)),
+                        };
+                        let precision = if spec.precision_star {
+                            FmtCount::Arg(resolve(&ArgRef::Next, &mut next, &mut bad))
+                        } else {
+                            match &spec.precision {
+                                Count::None => FmtCount::None,
+                                Count::Lit(n) => FmtCount::Lit(*n),
+                                Count::Arg(a) => FmtCount::Arg(resolve(a, &mut next, &mut bad)),
+                            }
+                        };
+                        let index = resolve(arg, &mut next, &mut bad);
+                        holes.push((index, spec.clone(), width, precision));
+                        pieces.push(FmtPiece::Lit(String::new()));
+                    }
                 }
             }
-            let n_holes = pieces.iter().filter(|p| matches!(p, FmtPiece::Arg { .. })).count();
-            let rest = &args[fmt_start + 1..];
-            if n_holes != rest.len() {
+            if bad {
+                self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", "named arguments are only allowed in a format string literal").span(self.span(fs)));
+            }
+            // 引数の数・位置の検査：範囲外の参照、使われない引数
+            let mut used = vec![false; rest.len()];
+            let mut as_count = vec![false; rest.len()];
+            let mut out_of_range = None;
+            for (index, _, w, p) in &holes {
+                for (i, c) in [(*index, false), (if let FmtCount::Arg(x) = w { *x } else { usize::MAX }, true), (if let FmtCount::Arg(x) = p { *x } else { usize::MAX }, true)] {
+                    if i == usize::MAX {
+                        continue;
+                    }
+                    if i >= rest.len() {
+                        out_of_range.get_or_insert(i);
+                    } else {
+                        used[i] = true;
+                        as_count[i] |= c;
+                    }
+                }
+            }
+            let implicit_only = parsed.iter().all(|p| match p {
+                Piece::Hole { arg, spec } => *arg == ArgRef::Next && !matches!(spec.width, Count::Arg(_)) && !matches!(spec.precision, Count::Arg(_)) && !spec.precision_star,
+                _ => true,
+            });
+            if implicit_only && holes.len() != rest.len() {
                 self.err(
                     Diagnostic::error("E2062", "typeck-fmt-arg-count")
-                        .arg("holes", n_holes)
+                        .arg("holes", holes.len())
                         .arg("args", rest.len())
                         .span(self.span(fs)),
                 );
+            } else if let Some(i) = out_of_range {
+                self.err(Diagnostic::error("E2062", "typeck-fmt-arg-index").arg("index", i).arg("args", rest.len()).span(self.span(fs)));
+            } else if let Some(u) = used.iter().position(|x| !x) {
+                self.err(Diagnostic::error("E2062", "typeck-fmt-arg-unused").arg("index", u).span(self.span(rest[u])));
             }
-            let mut hole_kinds = pieces.iter().filter_map(|p| if let FmtPiece::Arg { debug, .. } = p { Some(*debug) } else { None });
-            for a in rest {
-                let t = self.check_expr(*a);
-                let debug = hole_kinds.next().unwrap_or(false);
-                let tn = if debug { "Debug" } else { "Display" };
-                if let Some(tr) = self.tcx.lang(tn) {
+            // 引数の型：幅・精度に使う引数は usize
+            let mut arg_tys = vec![];
+            for (i, a) in rest.iter().enumerate() {
+                let t = if as_count[i] { self.check_has_type(*a, &Ty::usize()) } else { self.check_expr(*a) };
+                arg_tys.push(t);
+            }
+            // 穴ごとの書式化関数
+            let mut hi = 0;
+            for p in pieces.iter_mut() {
+                if !matches!(p, FmtPiece::Lit(l) if l.is_empty()) {
+                    continue;
+                }
+                let (index, spec, width, precision) = holes[hi].clone();
+                hi += 1;
+                let mut func = usize::MAX;
+                if let (Some(t), Some(tr)) = (arg_tys.get(index), self.tcx.lang(spec.tr.lang())) {
                     let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t.clone())].into() };
-                    self.register(trf.clone(), self.span(*a));
+                    self.register(trf.clone(), self.span(rest[index]));
                     let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == "fmt").unwrap().1;
+                    func = arg_fns.len();
                     arg_fns.push((m, trf.substs));
                 }
+                if func == usize::MAX {
+                    *p = FmtPiece::Lit(String::new());
+                    continue;
+                }
+                let mut flags = (spec.align as u32) << FMT_ALIGN_SHIFT;
+                if spec.plus {
+                    flags |= FMT_PLUS;
+                }
+                if spec.alternate {
+                    flags |= FMT_ALT;
+                    if spec.tr == crate::fmtspec::FmtTrait::Debug {
+                        flags |= FMT_PRETTY;
+                    }
+                }
+                if spec.zero {
+                    flags |= FMT_ZERO;
+                }
+                *p = FmtPiece::Arg(FmtHole { index, func, plain: spec.is_plain(), fill: spec.fill, flags, width, precision });
             }
+            pieces.retain(|p| !matches!(p, FmtPiece::Lit(l) if l.is_empty()));
         } else if kind != Builtin::Assert && kind != Builtin::AssertEq && kind != Builtin::Unreachable && kind != Builtin::Todo && kind != Builtin::Println && kind != Builtin::Eprintln {
             self.err(Diagnostic::error("E2060", "typeck-fmt-not-literal").span(span));
         }
@@ -2410,7 +3656,7 @@ impl<'a> FnCtxt<'a> {
         // マッチの省略記法：参照でない型のパターンが参照に当たったら暗黙に参照を外す
         let peels = matches!(
             pat.kind,
-            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Tuple(..) | PatKind::Path(_) | PatKind::Range { .. }
+            PatKind::Struct { .. } | PatKind::TupleStruct { .. } | PatKind::Tuple(..) | PatKind::Path(_) | PatKind::Range { .. } | PatKind::Slice { .. }
         ) || matches!(&pat.kind, PatKind::Lit(l, _) if !matches!(l, Lit::Str(_)));
         if peels {
             let mut derefs = vec![];
@@ -2636,6 +3882,58 @@ impl<'a> FnCtxt<'a> {
                 }
                 expected.clone()
             }
+            PatKind::Slice { prefix, rest, suffix } => {
+                let s = self.structurally_resolve(&expected, pat.span);
+                let n = prefix.len() + suffix.len();
+                let (elem, rest_ty) = match s.kind() {
+                    TyKind::Array(e, c) => {
+                        let rest_ty = match c {
+                            Const::Val(len) => {
+                                let ok = if rest.is_some() { n as u64 <= *len } else { n as u64 == *len };
+                                if !ok {
+                                    self.err(
+                                        Diagnostic::error("E2070", if rest.is_some() { "typeck-slice-pattern-len-min" } else { "typeck-slice-pattern-len" })
+                                            .arg("found", n)
+                                            .arg("expected", *len)
+                                            .span(pat.span),
+                                    );
+                                    Ty::error()
+                                } else {
+                                    Ty::new(TyKind::Array(e.clone(), Const::Val(len.saturating_sub(n as u64))))
+                                }
+                            }
+                            Const::Error => Ty::error(),
+                            // 長さが型引数の配列：長さは実行時に調べ、残りは `[N - k]T`
+                            Const::Param(..) | Const::Op(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
+                            Const::Infer(_) => {
+                                self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
+                                Ty::error()
+                            }
+                        };
+                        (e.clone(), rest_ty)
+                    }
+                    TyKind::Slice(e) => (e.clone(), s.clone()),
+                    TyKind::Error => (Ty::error(), Ty::error()),
+                    _ => {
+                        self.err(Diagnostic::error("E2069", "typeck-slice-pattern-type").arg("ty", self.ty_str(&s)).span(pat.span));
+                        (Ty::error(), Ty::error())
+                    }
+                };
+                for x in prefix.iter().chain(suffix.iter()) {
+                    self.check_pat(*x, &elem, bm);
+                }
+                if let Some(Some(r)) = rest {
+                    // スライスの残り `[]T` は大きさが決まらないので、値では束縛できない（参照で照合する）
+                    let r_mut = matches!(&self.body.pat(*r).kind, PatKind::Binding { local, .. } if self.body.locals[*local as usize].mutable);
+                    if matches!(s.kind(), TyKind::Slice(_)) && (bm == BindingMode::ByValue || r_mut) {
+                        self.err(Diagnostic::error("E2071", "typeck-slice-rest-unsized").span(self.body.pat(*r).span));
+                        self.check_pat(*r, &Ty::error(), bm);
+                    } else {
+                        self.check_pat(*r, &rest_ty, bm);
+                    }
+                }
+                expected.clone()
+            }
         };
         self.write_pat(p, t);
     }
@@ -2697,6 +3995,7 @@ impl<'a> FnCtxt<'a> {
 
     fn finish(&mut self) {
         self.select_where_possible();
+        self.recheck_consts(true);
         // 整数・浮動小数点の既定型
         for i in 0..self.inf.vars.len() {
             if self.inf.vars[i].0.is_none() {
@@ -2715,7 +4014,8 @@ impl<'a> FnCtxt<'a> {
                 SelectResult::Ambiguous => {
                     let st = self.resolve(&o.tr.self_ty());
                     if !st.has_error() && o.span != Span::DUMMY && self.reported_unknown.insert(o.span) {
-                        self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(o.span));
+                        let d = self.unknown_ty_diag(&st);
+                        self.err(d.span(o.span));
                     }
                 }
             }
@@ -2776,6 +4076,7 @@ impl<'a> FnCtxt<'a> {
                 .map(|a| match a {
                     Adjust::Deref(Some((d, s, t))) => Adjust::Deref(Some((d, fix_substs(self, &s), self.final_ty(&t, Span::DUMMY)))),
                     Adjust::ReifyFnPtr(t) => Adjust::ReifyFnPtr(self.final_ty(&t, Span::DUMMY)),
+                    Adjust::DynUnsize(t) => Adjust::DynUnsize(self.final_ty(&t, Span::DUMMY)),
                     x => x,
                 })
                 .collect();
@@ -2824,7 +4125,14 @@ impl<'a> FnCtxt<'a> {
             let ci = ClosureInfo {
                 inputs: c.inputs.iter().map(|t| self.final_ty(t, Span::DUMMY)).collect(),
                 output: self.final_ty(&c.output, Span::DUMMY),
+                captures: c.captures.iter().map(|x| Capture { local: x.local, mode: x.mode, ty: self.final_ty(&x.ty, Span::DUMMY) }).collect(),
+                kind: c.kind,
+                as_fn_ptr: c.as_fn_ptr,
             };
+            self.tcx.closure_sigs.borrow_mut().insert(
+                (self.owner, k),
+                ClosureSig { inputs: ci.inputs.clone(), output: ci.output.clone(), kind: ci.kind, has_env: !ci.captures.is_empty() },
+            );
             self.res.closures.insert(k, ci);
         }
         self.check_casts();
@@ -2839,7 +4147,109 @@ impl<'a> FnCtxt<'a> {
             for (id, is_let) in std::mem::take(&mut self.matches) {
                 exhaust::check(self.tcx, self.body, &self.res, id, is_let);
             }
+            self.check_deref_mut_uses();
         }
+    }
+
+    // ---------------- DerefMut ----------------
+
+    /// 可変な場所として使われる式をたどり、途中の Deref トレイトによる参照外しが DerefMut も
+    /// 実装していることを確かめる（§5.4.5）。実装していなければ E2059
+    fn check_deref_mut_uses(&mut self) {
+        if self.tcx.lang("DerefMut").is_none() {
+            return;
+        }
+        let mut reported = HashSet::new();
+        for i in 0..self.body.exprs.len() as ExprId {
+            match &self.body.expr(i).kind {
+                ExprKind::Assign(l, _) | ExprKind::AssignOp(_, l, _) => self.mut_place(*l, &mut reported),
+                ExprKind::AddrOf(true, x) => self.mut_place(*x, &mut reported),
+                ExprKind::Call(callee, _) => {
+                    // FnMut の呼出しは呼び出す値を可変借用する
+                    if self.res.closure_calls.get(&i).map(|c| c.mode == CallMode::Mut && c.derefs == 0).unwrap_or(false) {
+                        self.mut_place(*callee, &mut reported);
+                    }
+                }
+                _ => {}
+            }
+            // 自動的な可変借用（&mut self のメソッドの受け手、&mut への型強制）
+            let adj = self.res.adjustments.get(&i).cloned().unwrap_or_default();
+            if let Some(k) = adj.iter().rposition(|a| matches!(a, Adjust::Borrow(Mutbl::Mut))) {
+                let before_borrow = adj[..k].iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+                let start = before_borrow.map(|b| b + 1).unwrap_or(0);
+                for a in &adj[start..k] {
+                    if let Adjust::Deref(Some((_, s, _))) = a {
+                        self.require_deref_mut(s, i, &mut reported);
+                    }
+                }
+                if before_borrow.is_none() {
+                    self.mut_place_unadjusted(i, &mut reported);
+                }
+            }
+        }
+    }
+
+    /// e（調整後の値）が可変な場所として使われる
+    fn mut_place(&mut self, e: ExprId, reported: &mut HashSet<ExprId>) {
+        let adj = self.res.adjustments.get(&e).cloned().unwrap_or_default();
+        let last_borrow = adj.iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+        // 配列をスライスとして添字を付ける自動借用（`arr[1..3]` の `&arr → &[]T`）は、
+        // 可変な場所として使われるなら可変借用にする（`arr[1..3].reverse()`、`arr[..2] = …` など）
+        if let Some(k) = last_borrow {
+            if matches!(adj[k], Adjust::Borrow(Mutbl::Not)) && matches!(adj.get(k + 1), Some(Adjust::Unsize)) {
+                let mut adj2 = adj.clone();
+                adj2[k] = Adjust::Borrow(Mutbl::Mut);
+                self.res.adjustments.insert(e, adj2);
+                let before_borrow = adj[..k].iter().rposition(|a| matches!(a, Adjust::Borrow(_)));
+                for a in &adj[before_borrow.map(|b| b + 1).unwrap_or(0)..k] {
+                    if let Adjust::Deref(Some((_, s, _))) = a {
+                        self.require_deref_mut(s, e, reported);
+                    }
+                }
+                if before_borrow.is_none() {
+                    self.mut_place_unadjusted(e, reported);
+                }
+                return;
+            }
+        }
+        for a in &adj[last_borrow.map(|k| k + 1).unwrap_or(0)..] {
+            if let Adjust::Deref(Some((_, s, _))) = a {
+                self.require_deref_mut(s, e, reported);
+            }
+        }
+        if last_borrow.is_none() {
+            self.mut_place_unadjusted(e, reported);
+        }
+    }
+
+    fn mut_place_unadjusted(&mut self, e: ExprId, reported: &mut HashSet<ExprId>) {
+        match self.body.expr(e).kind.clone() {
+            ExprKind::Field(b, _) | ExprKind::TupleField(b, _) | ExprKind::Index(b, _) => self.mut_place(b, reported),
+            ExprKind::Unary(UnOp::Deref, x) => {
+                if let Some((_, s)) = self.res.deref_overloads.get(&e).cloned() {
+                    self.require_deref_mut(&s, x, reported);
+                    self.mut_place(x, reported);
+                }
+                // 参照・生ポインタの参照外しの先の可変性は借用検査で調べる
+            }
+            _ => {}
+        }
+    }
+
+    fn require_deref_mut(&mut self, s: &Substs, e: ExprId, reported: &mut HashSet<ExprId>) {
+        let Some(dm) = self.tcx.lang("DerefMut") else { return };
+        let Some(GenericArg::Ty(t)) = s.first() else { return };
+        if t.has_error() || reported.contains(&e) {
+            return;
+        }
+        let tr = TraitRef { def: dm, substs: s.clone() };
+        let mut probe = self.inf.clone();
+        if matches!(self.tcx.select(&mut probe, &self.env, &tr), SelectResult::Ok(_)) {
+            return;
+        }
+        reported.insert(e);
+        let ts = self.tcx.ty_str(t);
+        self.err(Diagnostic::error("E2059", "typeck-deref-mut-missing").arg("ty", &ts).span(self.span(e)).note("typeck-deref-mut-missing.note"));
     }
 
     fn final_ty(&mut self, t: &Ty, span: Span) -> Ty {
@@ -2848,7 +4258,8 @@ impl<'a> FnCtxt<'a> {
         let r = self.resolve(&r);
         if r.has_infer() || infer::has_const_infer(&r) {
             if !self.res.tainted && span != Span::DUMMY && self.reported_unknown.insert(span) {
-                self.err(Diagnostic::error("E2005", "typeck-type-annotations-needed").span(span));
+                let d = self.unknown_ty_diag(&r);
+                self.err(d.span(span));
             }
             self.res.tainted = true;
             struct E;
@@ -2862,6 +4273,9 @@ impl<'a> FnCtxt<'a> {
                 fn fold_const(&mut self, c: &Const) -> Const {
                     if let Const::Infer(_) = c {
                         return Const::Error;
+                    }
+                    if let Const::Op(..) = c {
+                        return c.map_leaves(&mut |x| self.fold_const(x));
                     }
                     c.clone()
                 }
@@ -2942,48 +4356,54 @@ fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Option<Ve
     }
 }
 
-/// 書式文字列を解析する：{} は Display、{:?} は Debug、{{ }} はエスケープ
-pub fn parse_fmt(s: &str) -> Result<Vec<FmtPiece>, String> {
-    let mut out = vec![];
-    let mut lit = String::new();
-    let mut chars = s.chars().peekable();
-    let mut idx = 0;
-    while let Some(c) = chars.next() {
-        match c {
-            '{' if chars.peek() == Some(&'{') => {
-                chars.next();
-                lit.push('{');
-            }
-            '}' if chars.peek() == Some(&'}') => {
-                chars.next();
-                lit.push('}');
-            }
-            '{' => {
-                let mut spec = String::new();
-                loop {
-                    match chars.next() {
-                        Some('}') => break,
-                        Some(c) => spec.push(c),
-                        None => return Err("unterminated `{`".into()),
-                    }
-                }
-                let debug = match spec.as_str() {
-                    "" => false,
-                    ":?" => true,
-                    other => return Err(format!("unsupported format spec `{{{}}}`", other)),
-                };
-                if !lit.is_empty() {
-                    out.push(FmtPiece::Lit(std::mem::take(&mut lit)));
-                }
-                out.push(FmtPiece::Arg { index: idx, debug });
-                idx += 1;
-            }
-            '}' => return Err("unmatched `}`".into()),
-            c => lit.push(c),
+/// 捕捉の解析での、外側の変数の使われ方
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapUse {
+    /// 読む（コピー・共有借用）
+    Read,
+    /// 値をムーブする
+    Move,
+    /// 書き換える・可変借用する
+    Mut,
+    /// 参照の先を書き換える（`*r = v`）
+    MutDeref,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct CapFlags {
+    moved: bool,
+    mutated: bool,
+    mut_deref: bool,
+}
+
+#[derive(Default)]
+struct CapAcc {
+    order: Vec<LocalId>,
+    flags: HashMap<LocalId, CapFlags>,
+}
+
+impl CapAcc {
+    fn record(&mut self, l: LocalId, u: CapUse) {
+        if !self.flags.contains_key(&l) {
+            self.order.push(l);
+        }
+        let f = self.flags.entry(l).or_default();
+        match u {
+            CapUse::Read => {}
+            CapUse::Move => f.moved = true,
+            CapUse::Mut => f.mutated = true,
+            CapUse::MutDeref => f.mut_deref = true,
         }
     }
-    if !lit.is_empty() {
-        out.push(FmtPiece::Lit(lit));
-    }
-    Ok(out)
+}
+
+/// 型が長さの式（`[N + 1]T` など）を含むか
+fn has_len_expr(t: &Ty) -> bool {
+    let mut f = false;
+    t.walk(&mut |x| {
+        if let TyKind::Array(_, Const::Op(..)) = x.kind() {
+            f = true;
+        }
+    });
+    f
 }

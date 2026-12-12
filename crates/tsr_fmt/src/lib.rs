@@ -71,6 +71,8 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
     let mut use_group = false;
     let mut in_closure = false;
     let mut closure_open_just = false;
+    // 単独の行の `where` に続く述語の行（`{` まで）は1段下げる
+    let mut where_block = false;
     for line in &lines {
         if line.is_empty() {
             blank += 1;
@@ -97,6 +99,20 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
         // 行頭の . ? による継続行
         if matches!(line[0].kind, K::Dot | K::Question) || prev_line_cont {
             indent += 1;
+        }
+        if where_block {
+            if line[0].kind == K::LBrace {
+                where_block = false;
+            } else {
+                indent += 1;
+                if line.iter().rev().find(|t| !t.kind.is_trivia()).map(|t| t.kind) == Some(K::LBrace) {
+                    where_block = false;
+                }
+            }
+        }
+        let sig: Vec<&Token> = line.iter().filter(|t| !t.kind.is_trivia()).collect();
+        if sig.len() == 1 && sig[0].kind == K::Ident && text(sig[0]) == "where" {
+            where_block = true;
         }
         let mut s = "    ".repeat(indent as usize);
         let mut prev: Option<K> = None;
@@ -208,6 +224,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         return false;
     }
     match (p, k) {
+        // 束縛して照合するパターン `name @ pat`・`rest @ ..`（属性 `@derive` は名前の後には来ない）
+        (At, _) if matches!(pp, Some(Ident | RawIdent)) => true,
         (KwFn, LParen) => false,
         (a, Amp | Star | Minus | Bang | AndAnd) if is_keyword(a) => true,
         (_, Comma) | (_, Semi) => false,

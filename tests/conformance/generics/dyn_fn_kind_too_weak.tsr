@@ -1,0 +1,6 @@
+// expect: error E2020
+// §8.10.6 捕捉した値をムーブするクロージャは FnOnce なので dyn Fn にできない
+fn main() {
+    let s = "a".to_string()
+    let _b: Box[dyn Fn()] = Box.new(move || std.mem.drop(s))
+}

@@ -1,0 +1,13 @@
+// expect: ok
+// §7.12 Send・Share は構造的に判定する：すべてのフィールドが満たせば満たす（再帰する型も）
+struct Node { v: i32, next: Option[Box[Node]] }
+struct Pair { name: String, items: Vec[i32] }
+fn need_send[T: Send](_t: T) {}
+fn need_share[T: Share](_t: &T) {}
+fn main() {
+    need_send(Node { v: 1, next: None })
+    let p = Pair { name: String.from("a"), items: Vec.new() }
+    need_share(&p)
+    need_send(p)
+    need_send(std.sync.Arc.new(std.sync.Mutex.new(std.cell.Cell.new(1))))
+}

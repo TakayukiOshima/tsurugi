@@ -1,0 +1,9 @@
+// expect: ok
+// 参照を照合する let（暗黙の参照外し）は、参照の先のパターンが反駁不能なら反駁不能
+fn main() {
+    let t = (1, 2)
+    let (a, b) = &t
+    let arr = [3, 4]
+    let [c, d] = &arr
+    assert(*a + *b + *c + *d == 10)
+}

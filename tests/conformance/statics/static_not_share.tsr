@@ -1,0 +1,4 @@
+// expect: error E2068
+// §7.12 可変でない static は複数のスレッドから同時に使われうるので、型が Share でなければならない
+static COUNTER: std.cell.Cell[i32] = std.cell.Cell.new(0)
+fn main() {}

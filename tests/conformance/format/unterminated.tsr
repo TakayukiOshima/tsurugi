@@ -1,0 +1,3 @@
+// expect: error E2061
+// §13.3 閉じていない {
+fn main() { println("value {", 1) }

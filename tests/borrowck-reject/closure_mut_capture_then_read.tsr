@@ -1,0 +1,8 @@
+// expect: error E3016
+// §5.11 可変に捕捉中の変数は読めない
+fn main() {
+    let mut c = 0
+    let mut inc = || c += 1
+    println("{}", c)
+    inc()
+}

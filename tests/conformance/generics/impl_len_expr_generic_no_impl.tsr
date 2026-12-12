@@ -1,0 +1,6 @@
+// expect: error E2036
+// 長さが型引数 K の配列は [N + 1] に当てはまるとは言えない（K = 0 かもしれない）
+trait Head { fn head(&self) -> i32 }
+impl[comptime N: usize] Head for [N + 1]i32 { fn head(&self) -> i32 { self[0] } }
+fn f[comptime K: usize](a: [K]i32) -> i32 { a.head() }
+fn main() { let _ = f([1]) }

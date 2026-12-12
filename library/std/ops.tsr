@@ -5,10 +5,31 @@ pub trait Drop {
     fn drop(&mut self)
 }
 
+/// 値で1回だけ呼び出せる（捕捉した値を消費してよい）。`FnOnce(A, B) -> R` は `FnOnce[(A, B), R]` の糖衣構文
+/// 実装はコンパイラが与える：クロージャ・関数・関数ポインタと、それらへの参照
+@lang("FnOnce")
+pub trait FnOnce[Args, R] {}
+
+/// 可変参照を通して何度でも呼び出せる（捕捉した値を書き換えてよい）
+@lang("FnMut")
+pub trait FnMut[Args, R]: FnOnce[Args, R] {}
+
+/// 共有参照を通して何度でも呼び出せる
+@lang("Fn")
+pub trait Fn[Args, R]: FnMut[Args, R] {}
+
+/// 参照外し `*x` と、メソッド呼出し・フィールドアクセス・型強制での自動的な参照外し
 @lang("Deref")
 pub trait Deref {
     type Target
     fn deref(&self) -> &Self.Target
+}
+
+/// 可変な場所としての参照外し（`*x = v`、`x.push(…)` など）。
+/// 実装しない型（`Rc` など）の中身は、参照外しを通して変更できない（E2059）
+@lang("DerefMut")
+pub trait DerefMut: Deref {
+    fn deref_mut(&mut self) -> &mut Self.Target
 }
 
 @lang("Index")
@@ -91,4 +112,93 @@ impl[T: std.cmp.Ord] Range[T] {
 }
 impl[T: std.cmp.Ord] RangeInclusive[T] {
     pub fn contains(&self, v: &T) -> bool { v.ge(&self.start) && v.le(&self.end) }
+}
+
+/// 範囲の端（BTreeMap.range などで使う）
+@derive(Debug, Clone, Copy, Eq)
+pub enum Bound[T] {
+    /// 端の値を含む
+    Included(T)
+    /// 端の値を含まない
+    Excluded(T)
+    /// 端がない
+    Unbounded
+}
+
+/// 範囲の両端を返す。`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..` が実装する
+pub trait RangeBounds[T] {
+    fn start_bound(&self) -> Bound[&T]
+    fn end_bound(&self) -> Bound[&T]
+}
+impl[T] RangeBounds[T] for Range[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Excluded(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeInclusive[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Included(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeFrom[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Included(&self.start) }
+    fn end_bound(&self) -> Bound[&T] { Bound.Unbounded }
+}
+impl[T] RangeBounds[T] for RangeTo[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Excluded(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeToInclusive[T] {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Included(&self.end) }
+}
+impl[T] RangeBounds[T] for RangeFull {
+    fn start_bound(&self) -> Bound[&T] { Bound.Unbounded }
+    fn end_bound(&self) -> Bound[&T] { Bound.Unbounded }
+}
+/// `(下限, 上限)` の組も範囲として使える（`(Bound.Excluded(a), Bound.Included(b))` など）
+impl[T] RangeBounds[T] for (Bound[T], Bound[T]) {
+    fn start_bound(&self) -> Bound[&T] {
+        match &self.0 {
+            Bound.Included(x) => Bound.Included(x)
+            Bound.Excluded(x) => Bound.Excluded(x)
+            Bound.Unbounded => Bound.Unbounded
+        }
+    }
+    fn end_bound(&self) -> Bound[&T] {
+        match &self.1 {
+            Bound.Included(x) => Bound.Included(x)
+            Bound.Excluded(x) => Bound.Excluded(x)
+            Bound.Unbounded => Bound.Unbounded
+        }
+    }
+}
+
+/// 成功の値を取り出せるか、途中で止めるべき失敗かを表す型（`Option`・`Result`）。`Iterator.try_fold`・`try_for_each` が使う
+pub trait Try {
+    type Output
+    /// 成功の値から作る（Some(v)・Ok(v)）
+    fn from_output(v: Self.Output) -> Self
+    /// 成功なら Ok(値)、失敗なら Err(そのまま返す値)
+    fn branch(self) -> Result[Self.Output, Self]
+}
+
+impl[T] Try for Option[T] {
+    type Output = T
+    fn from_output(v: T) -> Option[T] { Some(v) }
+    fn branch(self) -> Result[T, Option[T]] {
+        match self {
+            Some(v) => Ok(v)
+            None => Err(None)
+        }
+    }
+}
+
+impl[T, E] Try for Result[T, E] {
+    type Output = T
+    fn from_output(v: T) -> Result[T, E] { Ok(v) }
+    fn branch(self) -> Result[T, Result[T, E]] {
+        match self {
+            Ok(v) => Ok(v)
+            Err(e) => Err(Err(e))
+        }
+    }
 }

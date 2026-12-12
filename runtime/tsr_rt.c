@@ -17,6 +17,12 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#include <pthread.h>
+#include <sched.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 extern char **environ;
 #if defined(__GLIBC__)
 #include <execinfo.h>
@@ -27,7 +33,8 @@ extern void tsr_rt_panic(const uint8_t *msg, int64_t len, const uint8_t *loc, in
 
 static int g_argc;
 static char **g_argv;
-static int g_panicking;
+/* パニック中かはスレッドごと（別スレッドのパニックを二重パニックと取り違えない） */
+static _Thread_local int g_panicking;
 static const void *g_hook;
 
 int main(int argc, char **argv) {
@@ -97,6 +104,56 @@ size_t tsr_fmt_f64(double v, uint8_t *buf) {
     }
     size_t n = strlen(tmp);
     memcpy(buf, tmp, n);
+    return n;
+}
+
+__attribute__((noreturn)) void tsr_alloc_failed(size_t size);
+
+/* 精度・指数表記つきの浮動小数点の書式化（§13.3）。
+ * mode: 0 固定小数点（prec 桁）、1 指数（e）、2 指数（E）。+4 で f32（最短表現の判定を f32 で行う）。
+ * 指数表記で prec == UINT64_MAX なら最短表現。出力は "1.5e3" の形（指数に + や先頭の 0 を付けない）。
+ * 必要な長さを返し、cap バイトまで buf に書く。 */
+size_t tsr_fmt_f64_spec(double v, uint64_t mode, uint64_t prec, uint8_t *buf, size_t cap) {
+    char small[96];
+    char *out = small;
+    size_t n;
+    int is_f32 = (mode & 4) != 0;
+    mode &= 3;
+    if (prec != UINT64_MAX && prec > 65535) prec = 65535;
+    if (v != v) {
+        strcpy(small, "NaN");
+        n = 3;
+    } else if (v == 1.0 / 0.0 || v == -1.0 / 0.0) {
+        strcpy(small, v > 0 ? "inf" : "-inf");
+        n = strlen(small);
+    } else if (mode == 0) {
+        int m = snprintf(NULL, 0, "%.*f", (int)prec, v);
+        out = malloc((size_t)m + 1);
+        if (!out) tsr_alloc_failed((size_t)m + 1);
+        snprintf(out, (size_t)m + 1, "%.*f", (int)prec, v);
+        n = (size_t)m;
+    } else {
+        size_t sz = (prec == UINT64_MAX ? 64 : (size_t)prec + 64);
+        char *m = malloc(sz);
+        if (!m) tsr_alloc_failed(sz);
+        if (prec == UINT64_MAX) {
+            for (int p = 0; p <= 17; p++) {
+                snprintf(m, sz, "%.*e", p, v);
+                if (is_f32 ? (strtof(m, NULL) == (float)v) : (strtod(m, NULL) == v)) break;
+            }
+        } else {
+            snprintf(m, sz, "%.*e", (int)prec, v);
+        }
+        char *e = strchr(m, 'e');
+        int ex = atoi(e + 1);
+        *e = 0;
+        out = malloc(sz + 16);
+        if (!out) tsr_alloc_failed(sz + 16);
+        n = (size_t)snprintf(out, sz + 16, "%s%c%d", m, mode == 2 ? 'E' : 'e', ex);
+        free(m);
+    }
+    memcpy(buf, out, n < cap ? n : cap);
+    if (out != small) free(out);
     return n;
 }
 
@@ -482,6 +539,70 @@ __attribute__((noreturn)) void tsr_alloc_failed(size_t size) {
     int n = snprintf(buf, sizeof buf, "memory allocation of %zu bytes failed\n", size);
     tsr_write(2, (const uint8_t *)buf, (size_t)n);
     abort();
+}
+
+/* ---- スレッド（std.thread・std.sync、§7.12） ---- */
+
+struct tsr_thread_start {
+    void (*f)(uint8_t *);
+    uint8_t *arg;
+};
+
+static void *tsr_thread_entry(void *p) {
+    struct tsr_thread_start s = *(struct tsr_thread_start *)p;
+    free(p);
+    s.f(s.arg);
+    return NULL;
+}
+
+/* f(arg) を新しいスレッドで実行する。失敗したら 0 を返す */
+uint64_t tsr_thread_spawn(const uint8_t *f, uint8_t *arg) {
+    struct tsr_thread_start *s = malloc(sizeof *s);
+    if (!s) tsr_alloc_failed(sizeof *s);
+    s->f = (void (*)(uint8_t *))f;
+    s->arg = arg;
+    pthread_t t;
+    if (pthread_create(&t, NULL, tsr_thread_entry, s) != 0) {
+        free(s);
+        return 0;
+    }
+    return (uint64_t)t;
+}
+
+int32_t tsr_thread_join(uint64_t h) {
+    return pthread_join((pthread_t)h, NULL) == 0 ? 0 : -1;
+}
+
+/* *addr == expected の間、起こされるまで眠る（起こされずに戻ることもある） */
+void tsr_futex_wait(uint32_t *addr, uint32_t expected) {
+#if defined(__linux__)
+    syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#else
+    if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected) sched_yield();
+#endif
+}
+
+/* addr で眠っているスレッドを最大 n 個起こす */
+void tsr_futex_wake(uint32_t *addr, uint32_t n) {
+#if defined(__linux__)
+    syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n > 0x7fffffffu ? 0x7fffffff : (int)n, NULL, NULL, 0);
+#else
+    (void)addr;
+    (void)n;
+#endif
+}
+
+void tsr_sleep_ns(uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+void tsr_thread_yield(void) { sched_yield(); }
+
+uint64_t tsr_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint64_t)n : 1;
 }
 
 /* 範囲検査の失敗：メッセージを作って Tsurugi のパニック処理（フックを含む）へ渡す */

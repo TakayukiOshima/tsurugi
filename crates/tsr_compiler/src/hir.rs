@@ -26,6 +26,13 @@ pub struct Body {
     pub value: ExprId,
     /// クロージャ本体の式（定義元関数の中にある）
     pub closures: Vec<ExprId>,
+    /// if let・while let・let … else の脱糖で補った `_` の腕：(補ったパターン, 利用者のパターンの位置)。
+    /// この腕に到達しえない（利用者のパターンが反駁不能）ときは W0004 を出す
+    pub desugared_wild: Vec<(PatId, Span)>,
+    /// let … else の else ブロック（発散しなければならない、E2058）
+    pub let_else: Vec<ExprId>,
+    /// else のない if let から作った match（then の値は () でなければならない）
+    pub if_let_no_else: Vec<ExprId>,
 }
 
 impl Body {
@@ -92,12 +99,15 @@ pub enum ExprKind {
     Assign(ExprId, ExprId),
     AssignOp(BinOp, ExprId, ExprId),
     If(ExprId, ExprId, Option<ExprId>),
+    /// let チェーンの項 `let p = e`（if の条件の `&&` の項としてだけ現れる。型は bool）
+    Let(PatId, ExprId),
     Match(ExprId, Vec<Arm>),
     Loop(ExprId, LoopSource),
     /// for p in iter { body }：反復子の取得は型検査で決める
     For { pat: PatId, iter: ExprId, body: ExprId },
-    Break(Option<ExprId>),
-    Continue,
+    /// 第2要素は対象のループ：内側から数えて何個外側か（0 が最も内側）
+    Break(Option<ExprId>, u32),
+    Continue(u32),
     Return(Option<ExprId>),
     Block { stmts: Vec<Stmt>, tail: Option<ExprId>, unsafe_: bool },
     StructLit { res: Res, ty: Option<Ty>, fields: Vec<(Ident, ExprId)>, base: Option<ExprId> },
@@ -105,7 +115,7 @@ pub enum ExprKind {
     Array(Vec<ExprId>),
     Repeat(ExprId, crate::ty::Const),
     Try(ExprId),
-    Closure { params: Vec<(PatId, Option<Ty>)>, ret: Option<Ty>, body: ExprId, first_local: LocalId },
+    Closure { params: Vec<(PatId, Option<Ty>)>, ret: Option<Ty>, body: ExprId, first_local: LocalId, is_move: bool },
     /// comptime ブロック。第2要素はブロック内で最初に宣言される局所変数の番号
     Comptime(ExprId, LocalId),
     /// 書式化の組込み（print/println/format/eprintln/panic/assert）
@@ -170,6 +180,9 @@ pub enum PatKind {
     Path(Res),
     Ref(bool, PatId),
     Or(Vec<PatId>),
+    /// 配列・スライスのパターン。rest は `..` がなければ None、`..` なら Some(None)、
+    /// `name @ ..` なら Some(Some(残りを束縛する Binding パターン))
+    Slice { prefix: Vec<PatId>, rest: Option<Option<PatId>>, suffix: Vec<PatId> },
     Error,
 }
 

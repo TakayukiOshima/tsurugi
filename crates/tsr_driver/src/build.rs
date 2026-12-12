@@ -39,7 +39,7 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if !opts.release {
         cmd.arg("-g");
     }
-    cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm");
+    cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if opts.static_link {
         cmd.arg("-static");
     }
@@ -62,7 +62,7 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
     let clang = find_clang();
     let mut cmd = Command::new(&clang);
-    cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm");
+    cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if static_link {
         cmd.arg("-static");
     }
@@ -79,13 +79,40 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     Ok(())
 }
 
+/// Intel CET（IBT・シャドースタック）向けのコード生成を LLVM のモジュールフラグで指定する。
+/// clang の -fcf-protection は C から IR を作るときにしか効かないため、IR に直接書く
+pub fn with_cf_protection(ll: &str, mode: &str) -> String {
+    let (branch, ret) = match mode {
+        "branch" => (true, false),
+        "return" => (false, true),
+        "full" => (true, true),
+        _ => return ll.to_string(),
+    };
+    let mut flags = vec![];
+    let mut s = ll.to_string();
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    if branch {
+        s.push_str("!90001 = !{i32 8, !\"cf-protection-branch\", i32 1}\n");
+        flags.push("!90001");
+    }
+    if ret {
+        s.push_str("!90002 = !{i32 8, !\"cf-protection-return\", i32 1}\n");
+        flags.push("!90002");
+    }
+    s.push_str(&format!("!llvm.module.flags = !{{{}}}\n", flags.join(", ")));
+    s
+}
+
 /// ベアメタル向けのビルド：LLVM IR とアセンブリをオブジェクトにし、リンカスクリプトでリンクする（LR-01、LR-03）
 pub fn compile_bare(ll: &str, out: &Path, work: &Path, t: &crate::manifest::TargetSpec, release: bool, emit_ll: Option<&Path>) -> Result<(), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let ll_path = work.join("main.ll");
-    std::fs::write(&ll_path, ll).map_err(|e| e.to_string())?;
+    let ll = with_cf_protection(ll, &t.cf_protection);
+    std::fs::write(&ll_path, &ll).map_err(|e| e.to_string())?;
     if let Some(p) = emit_ll {
-        std::fs::write(p, ll).map_err(|e| e.to_string())?;
+        std::fs::write(p, &ll).map_err(|e| e.to_string())?;
     }
     let clang = find_clang();
     let triple = t.triple();
@@ -99,6 +126,10 @@ pub fn compile_bare(ll: &str, out: &Path, work: &Path, t: &crate::manifest::Targ
         _ => common.extend(["-fno-pic"].iter().map(|s| s.to_string())),
     }
     common.extend(t.cflags.iter().cloned());
+    // アセンブリでは __CET__ が定義される（入口に endbr64 を置き、.note.gnu.property を書くのはアセンブリ側）
+    if t.cf_protection != "none" {
+        common.push(format!("-fcf-protection={}", t.cf_protection));
+    }
     let mut objs = vec![];
     let obj = work.join("main.o");
     let mut cmd = Command::new(&clang);
@@ -141,4 +172,18 @@ fn run(mut cmd: Command, tool: &str) -> Result<(), String> {
         return Err(format!("{} failed:\n{}{}", tool, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cf_tests {
+    use super::with_cf_protection;
+
+    #[test]
+    fn cf_protection_flags() {
+        assert_eq!(with_cf_protection("x\n", "none"), "x\n");
+        let f = with_cf_protection("x", "full");
+        assert!(f.contains("cf-protection-branch") && f.contains("cf-protection-return") && f.contains("!llvm.module.flags = !{!90001, !90002}"));
+        let b = with_cf_protection("x\n", "branch");
+        assert!(b.contains("cf-protection-branch") && !b.contains("cf-protection-return"));
+    }
 }

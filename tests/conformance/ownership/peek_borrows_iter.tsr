@@ -1,0 +1,8 @@
+// expect: error E3016
+// §13.7 Peekable.peek が返す参照は反復子を可変で借りたままにするので、参照を使い終わるまで反復子を進められない
+fn main() {
+    let mut it = [1, 2].to_vec().into_iter().peekable()
+    let first = it.peek()
+    let second = it.next()
+    let _ = (first, second)
+}

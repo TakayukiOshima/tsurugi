@@ -1,0 +1,504 @@
+//! スレッド間の共有と同期（§7.12）
+//!
+//! - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照
+//! - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる
+//! - `Condvar`：条件が成り立つまで Mutex を手放して待つ
+//! - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）
+
+use std.atomic.{AtomicU32, AtomicU64, Ordering, fence}
+use std.cell.UnsafeCell
+
+// ---- Arc ----
+
+struct ArcInner[T] {
+    strong: AtomicU64
+    /// 弱参照の数＋1（強参照が1つでもある間、強参照全体で1つの弱参照を持つ）
+    weak: AtomicU64
+    value: T
+}
+
+/// スレッド間で共有できる参照カウント。中身は共有参照 `&T` でしか触れられないので、
+/// 変更するには `Mutex`・アトミック型などと組み合わせる
+pub struct Arc[T] {
+    ptr: *mut ArcInner[T]
+}
+
+/// 中身を生かさない Arc の参照。`upgrade()` で、中身がまだ生きていれば `Arc` を得られる
+pub struct Weak[T] {
+    /// `Weak.new()` で作ったものは null（領域を持たない）
+    ptr: *mut ArcInner[T]
+}
+
+// SAFETY: Arc は中身を複数のスレッドから共有参照するので T: Share が、
+// 最後の Arc を drop したスレッドが中身を drop するので T: Send が必要
+unsafe impl[T: Send + Share] Send for Arc[T] {}
+unsafe impl[T: Send + Share] Share for Arc[T] {}
+unsafe impl[T: Send + Share] Send for Weak[T] {}
+unsafe impl[T: Send + Share] Share for Weak[T] {}
+
+/// 領域だけを解放する（中身は drop 済み）
+///
+/// # Safety
+/// p は Box.into_raw で確保した ArcInner で、強参照・弱参照がもう残っておらず、中身は drop 済みであること
+unsafe fn dealloc_arc[T](p: *mut ArcInner[T]) {
+    // SAFETY: p は Box.into_raw で確保した ArcInner で、他に参照はない。中身は drop 済みなので drop せずに解放する
+    if std.intrinsics.size_of[ArcInner[T]]() > 0 { std.sys.free(p as *mut u8) }
+}
+
+impl[T] Arc[T] {
+    pub fn new(v: T) -> Arc[T] {
+        Arc { ptr: Box.into_raw(Box.new(ArcInner { strong: AtomicU64.new(1), weak: AtomicU64.new(1), value: v })) }
+    }
+    fn inner(&self) -> &ArcInner[T] {
+        // SAFETY: 強参照がある間は ArcInner は解放されない
+        unsafe { &*self.ptr }
+    }
+    pub fn strong_count(this: &Arc[T]) -> usize { this.inner().strong.load(Ordering.SeqCst) as usize }
+    pub fn weak_count(this: &Arc[T]) -> usize { this.inner().weak.load(Ordering.SeqCst) as usize - 1 }
+    /// 弱参照を作る
+    pub fn downgrade(this: &Arc[T]) -> Weak[T] {
+        this.inner().weak.fetch_add(1, Ordering.Relaxed)
+        Weak { ptr: this.ptr }
+    }
+    /// 2つの Arc が同じ領域を指すか
+    pub fn ptr_eq(a: &Arc[T], b: &Arc[T]) -> bool { a.ptr as usize == b.ptr as usize }
+    /// 他に強参照も弱参照もなければ、中身への可変参照を返す
+    pub fn get_mut(this: &mut Arc[T]) -> Option[&mut T] {
+        let i = this.inner()
+        if i.strong.load(Ordering.Acquire) == 1 && i.weak.load(Ordering.Acquire) == 1 {
+            // SAFETY: 参照が this だけなので、&mut this の間は中身に他のスレッドからも触れられない
+            Some(unsafe { &mut (*this.ptr).value })
+        } else {
+            None
+        }
+    }
+    /// 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+    pub fn try_unwrap(this: Arc[T]) -> Result[T, Arc[T]] {
+        if this.inner().strong.compare_exchange(1, 0, Ordering.Acquire).is_err() { return Err(this) }
+        let p = this.ptr
+        std.intrinsics.forget(this)
+        unsafe {
+            // SAFETY: 強参照を 1→0 にしたのはこのスレッドなので、中身の所有権はここに移った
+            let v = std.intrinsics.ptr_read(&(*p).value as *const T)
+            if (*p).weak.fetch_sub(1, Ordering.Release) == 1 {
+                fence(Ordering.Acquire)
+                dealloc_arc(p)
+            }
+            Ok(v)
+        }
+    }
+    pub fn get(&self) -> &T { &self.inner().value }
+}
+
+impl[T] Clone for Arc[T] {
+    fn clone(&self) -> Arc[T] {
+        self.inner().strong.fetch_add(1, Ordering.Relaxed)
+        Arc { ptr: self.ptr }
+    }
+}
+
+impl[T] std.ops.Deref for Arc[T] {
+    type Target = T
+    fn deref(&self) -> &T { self.get() }
+}
+
+impl[T] Drop for Arc[T] {
+    fn drop(&mut self) {
+        let p = self.ptr
+        unsafe {
+            // SAFETY: 強参照が0になったスレッドだけが中身を drop し、弱参照もなくなったときだけ領域を解放する。
+            // Release で減らし、最後に Acquire の fence を置くことで、他のスレッドが中身に行った変更をすべて見てから drop する
+            if (*p).strong.fetch_sub(1, Ordering.Release) != 1 { return }
+            fence(Ordering.Acquire)
+            std.intrinsics.drop_in_place(&mut (*p).value as *mut T)
+            if (*p).weak.fetch_sub(1, Ordering.Release) == 1 {
+                fence(Ordering.Acquire)
+                dealloc_arc(p)
+            }
+        }
+    }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for Arc[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.get(), f) }
+}
+impl[T: std.fmt.Display] std.fmt.Display for Arc[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(self.get(), f) }
+}
+impl[T: Eq] Eq for Arc[T] {
+    fn eq(&self, other: &Arc[T]) -> bool { self.get() == other.get() }
+}
+
+impl[T] Weak[T] {
+    /// どの値も指さない弱参照（upgrade は常に None）
+    pub fn new() -> Weak[T] { Weak { ptr: std.ptr.null_mut[ArcInner[T]]() } }
+    /// 中身がまだ生きていれば、強参照を作って返す
+    pub fn upgrade(&self) -> Option[Arc[T]] {
+        if self.ptr.is_null() { return None }
+        // SAFETY: 弱参照がある間は ArcInner の領域は解放されない
+        let i = unsafe { &*self.ptr }
+        let mut n = i.strong.load(Ordering.Relaxed)
+        loop {
+            // 0 からは増やさない（中身はもう drop された、または drop の途中）
+            if n == 0 { return None }
+            match i.strong.compare_exchange(n, n + 1, Ordering.Acquire) {
+                Ok(_) => return Some(Arc { ptr: self.ptr })
+                Err(cur) => n = cur
+            }
+        }
+    }
+    /// 中身を指す強参照の数
+    pub fn strong_count(&self) -> usize {
+        // SAFETY: 弱参照がある間は ArcInner の領域は解放されない
+        if self.ptr.is_null() { 0 } else { unsafe { (*self.ptr).strong.load(Ordering.SeqCst) as usize } }
+    }
+    /// 弱参照の数（強参照がなければ 0）
+    pub fn weak_count(&self) -> usize {
+        if self.ptr.is_null() { return 0 }
+        // SAFETY: 同上
+        let i = unsafe { &*self.ptr }
+        if i.strong.load(Ordering.SeqCst) == 0 { 0 } else { i.weak.load(Ordering.SeqCst) as usize - 1 }
+    }
+    /// 2つの Weak が同じ領域を指すか
+    pub fn ptr_eq(&self, other: &Weak[T]) -> bool { self.ptr as usize == other.ptr as usize }
+}
+
+impl[T] Clone for Weak[T] {
+    fn clone(&self) -> Weak[T] {
+        // SAFETY: 弱参照がある間は ArcInner の領域は解放されない
+        if !self.ptr.is_null() { unsafe { (*self.ptr).weak.fetch_add(1, Ordering.Relaxed) } }
+        Weak { ptr: self.ptr }
+    }
+}
+
+impl[T] Default for Weak[T] {
+    fn default() -> Weak[T] { Weak.new() }
+}
+
+impl[T] Drop for Weak[T] {
+    fn drop(&mut self) {
+        if self.ptr.is_null() { return }
+        unsafe {
+            // SAFETY: 弱参照の数が0になれば、強参照もない（強参照全体の弱参照が残っていない）ので中身は drop 済み
+            if (*self.ptr).weak.fetch_sub(1, Ordering.Release) == 1 {
+                fence(Ordering.Acquire)
+                dealloc_arc(self.ptr)
+            }
+        }
+    }
+}
+
+impl[T] std.fmt.Debug for Weak[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("(Weak)") }
+}
+
+// ---- Mutex ----
+
+/// 状態：0 = 空き、1 = ロック中（待っているスレッドなし）、2 = ロック中（待っているスレッドがあるかもしれない）
+const UNLOCKED: u32 = 0
+const LOCKED: u32 = 1
+const CONTENDED: u32 = 2
+
+/// 中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` を通して中身を読み書きし、
+/// ガードを drop するとロックが外れる。ロック中にパニックするとプロセスが終わるため、ロックの「毒」状態はない
+pub struct Mutex[T] {
+    state: AtomicU32
+    value: UnsafeCell[T]
+}
+
+// SAFETY: Mutex は中身へのアクセスを一度に1つのスレッドに限るので、T が Send なら共有してよい
+unsafe impl[T: Send] Send for Mutex[T] {}
+unsafe impl[T: Send] Share for Mutex[T] {}
+
+/// `Mutex.lock` が返すロックの保持。drop するとロックが外れる
+pub struct MutexGuard['a, T] {
+    m: &'a Mutex[T]
+}
+
+// SAFETY: ガードへの共有参照からは &T しか得られないので、T: Share なら共有してよい
+unsafe impl['a, T: Send] Send for MutexGuard['a, T] {}
+unsafe impl['a, T: Share] Share for MutexGuard['a, T] {}
+
+impl[T] Mutex[T] {
+    pub fn new(v: T) -> Mutex[T] { Mutex { state: AtomicU32.new(UNLOCKED), value: UnsafeCell.new(v) } }
+
+    /// ロックを取る。他のスレッドが持っていれば、外れるまで待つ。
+    /// 同じスレッドで2回ロックすると、永久に待つ（デッドロック）
+    pub fn lock['a](&'a self) -> MutexGuard['a, T] {
+        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire).is_err() {
+            self.lock_contended()
+        }
+        MutexGuard { m: self }
+    }
+
+    fn lock_contended(&self) {
+        // 待つスレッドがいることを記録してから眠る。外した側は CONTENDED を見て起こす
+        while self.state.swap(CONTENDED, Ordering.Acquire) != UNLOCKED {
+            // SAFETY: state は self が生きている間有効な u32
+            unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), CONTENDED) }
+        }
+    }
+
+    /// ロックが空いていれば取る。空いていなければ None
+    pub fn try_lock['a](&'a self) -> Option[MutexGuard['a, T]] {
+        match self.state.compare_exchange(UNLOCKED, LOCKED, Ordering.Acquire) {
+            Ok(_) => Some(MutexGuard { m: self })
+            Err(_) => None
+        }
+    }
+
+    fn unlock(&self) {
+        if self.state.swap(UNLOCKED, Ordering.Release) == CONTENDED {
+            // SAFETY: state は self が生きている間有効な u32
+            unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 1) }
+        }
+    }
+
+    /// `&mut self` は一意なので、ロックせずに可変参照を返せる
+    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }
+    pub fn into_inner(self) -> T { self.value.into_inner() }
+}
+
+impl[T: Default] Default for Mutex[T] {
+    fn default() -> Mutex[T] { Mutex.new(Default.default()) }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for Mutex[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.try_lock() {
+            Some(g) => {
+                f.write_str("Mutex { data: ")?
+                std.fmt.Debug.fmt(&*g, f)?
+                f.write_str(" }")
+            }
+            None => f.write_str("Mutex { data: <locked> }")
+        }
+    }
+}
+
+impl['a, T] std.ops.Deref for MutexGuard['a, T] {
+    type Target = T
+    // SAFETY: ガードがある間はこのスレッドだけが中身に触れる
+    fn deref(&self) -> &T { unsafe { &*self.m.value.get() } }
+}
+impl['a, T] std.ops.DerefMut for MutexGuard['a, T] {
+    // SAFETY: 同上
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.m.value.get() } }
+}
+impl['a, T] Drop for MutexGuard['a, T] {
+    fn drop(&mut self) { self.m.unlock() }
+}
+impl['a, T: std.fmt.Debug] std.fmt.Debug for MutexGuard['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&**self, f) }
+}
+impl['a, T: std.fmt.Display] std.fmt.Display for MutexGuard['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(&**self, f) }
+}
+
+// ---- Condvar ----
+
+/// 条件変数。Mutex で守った条件が成り立つまで、ロックを手放して待つ。
+/// `wait` は通知がなくても戻ることがあるので、条件はループで確かめる（または `wait_while` を使う）
+pub struct Condvar {
+    /// 通知のたびに増える番号。待つ側は、ロックを外す前に読んだ番号から変わるまで眠る
+    seq: AtomicU32
+}
+
+impl Condvar {
+    pub fn new() -> Condvar { Condvar { seq: AtomicU32.new(0) } }
+
+    /// ガードのロックを外して通知を待ち、ロックを取り直して返す
+    pub fn wait['a, T](&self, guard: MutexGuard['a, T]) -> MutexGuard['a, T] {
+        let s = self.seq.load(Ordering.Relaxed)
+        let m = guard.m
+        std.mem.drop(guard)
+        // SAFETY: seq は self が生きている間有効な u32
+        unsafe { std.sys.tsr_futex_wait(self.seq.as_ptr(), s) }
+        m.lock()
+    }
+
+    /// cond が true の間、待ち続ける。戻ったときは cond が false でロックを持っている
+    pub fn wait_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], mut cond: F) -> MutexGuard['a, T] {
+        let mut g = guard
+        while cond(&mut *g) {
+            g = self.wait(g)
+        }
+        g
+    }
+
+    /// 待っているスレッドを1つ起こす
+    pub fn notify_one(&self) {
+        self.seq.fetch_add(1, Ordering.Release)
+        // SAFETY: seq は self が生きている間有効な u32
+        unsafe { std.sys.tsr_futex_wake(self.seq.as_ptr(), 1) }
+    }
+
+    /// 待っているスレッドをすべて起こす
+    pub fn notify_all(&self) {
+        self.seq.fetch_add(1, Ordering.Release)
+        // SAFETY: 同上
+        unsafe { std.sys.tsr_futex_wake(self.seq.as_ptr(), 4294967295) }
+    }
+}
+
+impl Default for Condvar {
+    fn default() -> Condvar { Condvar.new() }
+}
+
+// ---- channel ----
+
+/// 送られて、まだ受け取られていない値（2つのスタックで作る待ち行列）
+struct Queue[T] {
+    /// 受け取る側：末尾から取り出す（送られた順の逆に並ぶ）
+    front: Vec[T]
+    /// 送る側：末尾に積む
+    back: Vec[T]
+    senders: usize
+    receiver_alive: bool
+}
+
+struct Chan[T] {
+    q: Mutex[Queue[T]]
+    ready: Condvar
+}
+
+/// 値を送る側。複製して複数のスレッドから送れる。すべての Sender が drop されると、受け手の `recv` は Err を返す
+pub struct Sender[T] {
+    chan: Arc[Chan[T]]
+}
+
+/// 値を受け取る側
+pub struct Receiver[T] {
+    chan: Arc[Chan[T]]
+}
+
+/// 受け手が drop されていて送れなかった。送ろうとした値を返す
+pub struct SendError[T] {
+    pub value: T
+}
+
+/// すべての送り手が drop されていて、もう値が来ない
+@derive(Debug, Clone, Copy, Eq)
+pub struct RecvError {}
+
+/// `try_recv` が値を返せなかった理由
+@derive(Debug, Clone, Copy, Eq)
+pub enum TryRecvError {
+    /// まだ値が来ていない
+    Empty
+    /// すべての送り手が drop されていて、もう値が来ない
+    Disconnected
+}
+
+impl[T] std.fmt.Debug for SendError[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("SendError { .. }") }
+}
+impl[T] std.fmt.Display for SendError[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("sending on a closed channel") }
+}
+impl std.fmt.Display for RecvError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("receiving on a closed channel") }
+}
+
+/// 送り手と受け手の組を作る。送った値は送った順に受け取られる（送り手ごと）。容量の上限はない
+pub fn channel[T]() -> (Sender[T], Receiver[T]) {
+    let q = Queue { front: Vec.new(), back: Vec.new(), senders: 1, receiver_alive: true }
+    let chan = Arc.new(Chan { q: Mutex.new(q), ready: Condvar.new() })
+    (Sender { chan: chan.clone() }, Receiver { chan: chan })
+}
+
+impl[T] Sender[T] {
+    /// 値を送る。受け手が drop されていれば Err で値を返す
+    pub fn send(&self, v: T) -> Result[(), SendError[T]] {
+        let mut q = self.chan.q.lock()
+        if !q.receiver_alive { return Err(SendError { value: v }) }
+        q.back.push(v)
+        std.mem.drop(q)
+        self.chan.ready.notify_one()
+        Ok(())
+    }
+}
+
+impl[T] Clone for Sender[T] {
+    fn clone(&self) -> Sender[T] {
+        self.chan.q.lock().senders += 1
+        Sender { chan: self.chan.clone() }
+    }
+}
+
+impl[T] Drop for Sender[T] {
+    fn drop(&mut self) {
+        let mut q = self.chan.q.lock()
+        q.senders -= 1
+        let last = q.senders == 0
+        std.mem.drop(q)
+        if last { self.chan.ready.notify_all() }
+    }
+}
+
+impl[T] Queue[T] {
+    fn pop(&mut self) -> Option[T] {
+        if self.front.is_empty() {
+            while let Some(v) = self.back.pop() { self.front.push(v) }
+        }
+        self.front.pop()
+    }
+}
+
+impl[T] Receiver[T] {
+    /// 値が来るまで待って受け取る。すべての送り手が drop されていて、残っている値もなければ Err
+    pub fn recv(&self) -> Result[T, RecvError] {
+        let mut q = self.chan.q.lock()
+        loop {
+            if let Some(v) = q.pop() { return Ok(v) }
+            if q.senders == 0 { return Err(RecvError {}) }
+            q = self.chan.ready.wait(q)
+        }
+    }
+    /// 待たずに受け取る
+    pub fn try_recv(&self) -> Result[T, TryRecvError] {
+        let mut q = self.chan.q.lock()
+        match q.pop() {
+            Some(v) => Ok(v)
+            None => if q.senders == 0 { Err(TryRecvError.Disconnected) } else { Err(TryRecvError.Empty) }
+        }
+    }
+    /// すべての送り手が drop されるまで、来た値を順に返す反復子
+    pub fn iter['a](&'a self) -> Iter['a, T] { Iter { rx: self } }
+}
+
+impl[T] Drop for Receiver[T] {
+    fn drop(&mut self) {
+        let mut q = self.chan.q.lock()
+        q.receiver_alive = false
+        // 受け取られなかった値はここで drop する
+        q.front.clear()
+        q.back.clear()
+    }
+}
+
+/// `Receiver.iter` が返す反復子
+pub struct Iter['a, T] {
+    rx: &'a Receiver[T]
+}
+
+impl['a, T] std.iter.Iterator for Iter['a, T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.rx.recv().ok() }
+}
+
+impl[T] std.iter.IntoIterator for Receiver[T] {
+    type Item = T
+    type IntoIter = IntoIter[T]
+    fn into_iter(self) -> IntoIter[T] { IntoIter { rx: self } }
+}
+
+/// Receiver を消費して、来た値を順に返す反復子
+pub struct IntoIter[T] {
+    rx: Receiver[T]
+}
+
+impl[T] std.iter.Iterator for IntoIter[T] {
+    type Item = T
+    fn next(&mut self) -> Option[T] { self.rx.recv().ok() }
+}

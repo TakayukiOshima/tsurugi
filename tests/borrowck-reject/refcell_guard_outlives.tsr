@@ -1,0 +1,13 @@
+// expect: error E3003
+// §7.11 Ref を通した参照は Ref より長く生きられない
+use std.cell.RefCell
+fn main() {
+    let c = RefCell.new(vec_of())
+    let first: &i32
+    {
+        let g = c.borrow()
+        first = &g[0]
+    }
+    println("{}", *first)
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v }

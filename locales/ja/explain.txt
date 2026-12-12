@@ -156,3 +156,24 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 ## E5011
 `std = "core"` の実行ファイルでは、パニックしたときの処理を利用者が決めます。`@panic_handler` を付けた
 `fn(msg: &str, loc: &str) -> !` を1つ定義してください（停止のみで、巻き戻しはしません。LR-06）。
+
+## E2058
+`let ... else` の `else` ブロックが最後まで実行されて終わりました。パターンが一致しないときは束縛する値がないため、
+ブロックは `return`・`break`・`continue`・`panic(...)` などで外へ抜けなければなりません。
+
+誤り:
+    let Some(x) = find(id) else { println("missing") }
+正しい:
+    let Some(x) = find(id) else { return }
+
+## E2059
+`Deref` だけを実装し `DerefMut` を実装しない型を通して値を変更しようとしました。スマートポインタ `x` について
+`*x = v`・`x.field = v`・`x.push(...)`・`&mut *x` と書くには `DerefMut` が必要です。
+`Rc` は値を共有しうるため、意図的に `DerefMut` を実装していません。
+
+誤り:
+    let r = Rc.new(Vec.new())
+    r.push(1)
+正しい:
+    let mut b = Box.new(Vec.new())
+    b.push(1)

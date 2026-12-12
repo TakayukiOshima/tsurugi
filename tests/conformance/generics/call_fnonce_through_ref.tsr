@@ -1,0 +1,6 @@
+// expect: error E2056
+// §5.11 FnOnce は参照経由では呼べない
+fn call[F: FnOnce()](f: &F) {
+    f()
+}
+fn main() {}

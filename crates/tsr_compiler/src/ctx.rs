@@ -191,8 +191,12 @@ impl TraitRef {
 #[derive(Clone, Debug)]
 pub enum Predicate {
     Trait(TraitRef),
+    /// 関連型の束縛：`<T as Trait>.Item == ty`（`T: Iterator[Item = ty]`）
+    Projection(TraitRef, DefId, Ty),
     /// 'a: 'b
     Outlives(Region, Region),
+    /// T: 'a（T の中の参照はすべて 'a より長く生きる。`F: 'static` など）
+    TypeOutlives(Ty, Region),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +219,10 @@ pub struct FnSig {
     pub must_use: bool,
     /// パニックの位置として呼出し元の位置を報告する（隠れ引数で受け取る）
     pub track_caller: bool,
+    /// 引数の型注釈の位置（self を含む。診断で宣言を指すのに使う）
+    pub input_spans: Vec<Span>,
+    /// 戻り値の型注釈の位置
+    pub output_span: Option<Span>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +271,8 @@ pub struct TraitData {
     pub assoc_tys: Vec<(String, DefId)>,
     pub supertraits: Vec<TraitRef>,
     pub is_marker_builtin: bool,
+    /// `unsafe trait`：実装には `unsafe impl` が必要
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +282,8 @@ pub struct ImplData {
     pub items: HashMap<String, DefId>,
     pub assoc_tys: HashMap<String, Ty>,
     pub span: Span,
+    /// `unsafe impl`
+    pub is_unsafe: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -307,7 +319,7 @@ pub fn simplify_ty(t: &Ty) -> Option<SimpleTy> {
         TyKind::Tuple(_) => SimpleTy::Tuple,
         TyKind::Never => SimpleTy::Never,
         TyKind::FnPtr(_) => SimpleTy::FnPtr,
-        TyKind::Dyn(d, _) => SimpleTy::Dyn(*d),
+        TyKind::Dyn(d, ..) => SimpleTy::Dyn(*d),
         _ => return None,
     })
 }
@@ -357,10 +369,17 @@ pub struct Tcx {
     pub mir_sub: HashMap<(DefId, u32), Rc<crate::mir::Body>>,
     /// 非公開関数の推論されたライフタイム関係（戻り値の領域 → 紐づく引数の領域）
     pub inferred_outlives: RefCell<HashMap<DefId, Vec<(u32, u32)>>>,
+    /// クロージャのシグネチャ（定義元関数, 式番号）。型検査中は推論変数を含みうる
+    pub closure_sigs: RefCell<HashMap<(DefId, u32), ClosureSig>>,
+    /// 単相化した本体（クロージャ呼出しを具体的な呼出しに置き換えたもの）
+    pub mono_bodies: RefCell<HashMap<crate::mono::Instance, Rc<crate::mir::Body>>>,
     pub const_values: RefCell<HashMap<(DefId, Substs), Result<crate::interp::ConstValue, ()>>>,
     pub comptime_blocks: RefCell<HashMap<(DefId, u32, Substs), Result<crate::interp::ConstValue, ()>>>,
     /// 関数ごとの unsafe ブロックの位置（tsr audit）
     pub unsafe_sites: RefCell<Vec<(DefId, Span)>>,
+    /// dyn 型に使ったトレイト（シグネチャの収集が終わってからオブジェクト安全性を検査する）
+    pub dyn_checks: RefCell<Vec<(DefId, Span)>>,
+    pub sigs_done: std::cell::Cell<bool>,
     pub test_fns: Vec<DefId>,
     pub empty_generics: Generics,
 }
@@ -393,9 +412,13 @@ impl Tcx {
             mir: HashMap::new(),
             mir_sub: HashMap::new(),
             inferred_outlives: RefCell::new(HashMap::new()),
+            closure_sigs: RefCell::new(HashMap::new()),
+            mono_bodies: RefCell::new(HashMap::new()),
             const_values: RefCell::new(HashMap::new()),
             comptime_blocks: RefCell::new(HashMap::new()),
             unsafe_sites: RefCell::new(vec![]),
+            dyn_checks: RefCell::new(vec![]),
+            sigs_done: std::cell::Cell::new(false),
             test_fns: vec![],
             empty_generics: Generics::default(),
         }

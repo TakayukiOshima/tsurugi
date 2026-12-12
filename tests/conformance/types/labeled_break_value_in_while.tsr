@@ -1,0 +1,7 @@
+// expect: error E2026
+// §5.6 値付きの break の対象は loop でなければならない
+fn main() {
+    'a: while true {
+        loop { break 'a 5 }
+    }
+}

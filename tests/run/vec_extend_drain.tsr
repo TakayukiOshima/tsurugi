@@ -1,0 +1,49 @@
+// Vec.extend（IntoIterator から追加）・Vec.drain（範囲を取り除いて値で返す反復子、§13.6）
+use std.collections.{BTreeSet, VecDeque}
+
+fn strs(n: i32) -> Vec[String] { (0..n).map(|i| format("s{}", i)).collect() }
+
+fn main() {
+    // extend：Vec・範囲・反復子・他のコレクション・参照の複製から
+    let mut v: Vec[i32] = Vec.new()
+    v.extend([1, 2].to_vec())
+    v.extend(3..6)
+    v.extend((0..3).map(|x| x * 100))
+    let set: BTreeSet[i32] = (7..9).collect()
+    v.extend(set)
+    let d: VecDeque[i32] = (20..22).collect()
+    v.extend(d.iter().map(|x| *x))
+    println("{:?}", v)
+    let mut w = strs(2)
+    w.extend(strs(3).into_iter().rev())
+    println("{:?}", w)
+
+    // drain：範囲の要素を値で返し、後ろが詰まる
+    let mut a = strs(8)
+    let mid: Vec[String] = a.drain(2..5).collect()
+    println("{:?} {:?}", mid, a)
+    let tail: Vec[String] = a.drain(3..).collect()
+    println("{:?} {:?}", tail, a)
+    let all: Vec[String] = a.drain(..).rev().collect()
+    println("{:?} {:?} {}", all, a, a.len())
+
+    // 途中で手放しても、範囲の要素はすべて取り除かれる（残りは drop される）
+    let mut b = strs(10)
+    {
+        let mut it = b.drain(1..=6)
+        println("{:?} {:?} {}", it.next(), it.next_back(), it.len())
+    }
+    println("{:?}", b)
+    b.drain(0..2)
+    println("{:?}", b)
+    // 空の範囲・末尾の空範囲
+    let n0 = b.drain(1..1).count()
+    let n1 = b.drain(b.len()..).count()
+    println("{} {} {:?}", n0, n1, b)
+    // drain の後も push・extend できる（容量は保つ）
+    let cap = b.capacity()
+    b.drain(..1).for_each(|s| println("dropped {}", s))
+    b.push("z".to_string())
+    b.extend(strs(2))
+    println("{:?} {}", b, b.capacity() >= cap)
+}

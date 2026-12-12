@@ -1,0 +1,10 @@
+// expect: error E3012
+// §13.6 iter_mut はキーを共有参照で返すので、キーは書き換えられない
+use std.collections.BTreeMap
+fn main() {
+    let mut m: BTreeMap[i32, i32] = BTreeMap.new()
+    let _ = m.insert(1, 1)
+    for (k, _) in m.iter_mut() {
+        *k += 1
+    }
+}

@@ -1,0 +1,11 @@
+// expect: error E3020
+// §7.12.9 内側の scope のスレッドから外側の scope に spawn するときは、捕捉した参照を渡せない（内側の scope の間しか有効でない）
+fn main() {
+    std.thread.scope(|s1| {
+        let mut w: Vec[i32] = Vec.new()
+        std.thread.scope(|s2| {
+            s2.spawn(|| { s1.spawn(|| w.push(1)) })
+        })
+        w.push(2)
+    })
+}

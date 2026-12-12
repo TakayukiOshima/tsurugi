@@ -1,0 +1,8 @@
+// expect: error E3012
+// &mut の先にある & を通しては書き換えられない
+fn main() {
+    let x = 1
+    let mut r = &x
+    let rr = &mut r
+    **rr = 2
+}

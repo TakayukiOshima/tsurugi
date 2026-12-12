@@ -1,0 +1,7 @@
+// expect: error E2058
+// §6.1 let … else の else ブロックは発散しなければならない
+fn main() {
+    let o: Option[i32] = None
+    let Some(x) = o else { println("none") }
+    println("{}", x)
+}

@@ -1,7 +1,12 @@
-//! 単一スレッド用の参照カウント（L-M-08）
+//! 単一スレッド用の参照カウント（L-M-08、§7.11）
+//!
+//! `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。
+//! 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
 
 struct RcBox[T] {
     strong: usize
+    /// 弱参照の数＋1（強参照が1つでもある間、強参照全体で1つの弱参照を持つ）
+    weak: usize
     value: T
 }
 
@@ -10,12 +15,58 @@ pub struct Rc[T] {
     ptr: *mut RcBox[T]
 }
 
+/// 中身を生かさない参照。`upgrade()` で、中身がまだ生きていれば `Rc` を得られる。
+/// 循環する構造（親子の相互参照など）で、片方向を Weak にするとリークを防げる
+pub struct Weak[T] {
+    /// `Weak.new()` で作ったものは null（領域を持たない）
+    ptr: *mut RcBox[T]
+}
+
+/// 領域だけを解放する（中身は drop 済み）
+///
+/// # Safety
+/// p は Box.into_raw で確保した RcBox で、強参照・弱参照がもう残っておらず、中身は drop 済みであること
+unsafe fn dealloc_box[T](p: *mut RcBox[T]) {
+    if std.intrinsics.size_of[RcBox[T]]() > 0 { std.sys.free(p as *mut u8) }
+}
+
 impl[T] Rc[T] {
     pub fn new(v: T) -> Rc[T] {
-        Rc { ptr: Box.into_raw(Box.new(RcBox { strong: 1, value: v })) }
+        Rc { ptr: Box.into_raw(Box.new(RcBox { strong: 1, weak: 1, value: v })) }
     }
     // SAFETY: ptr は Rc.new が確保した RcBox を指し、強参照がある間は解放されない
     pub fn strong_count(this: &Rc[T]) -> usize { unsafe { (*this.ptr).strong } }
+    // SAFETY: 同上
+    pub fn weak_count(this: &Rc[T]) -> usize { unsafe { (*this.ptr).weak - 1 } }
+    /// 弱参照を作る
+    pub fn downgrade(this: &Rc[T]) -> Weak[T] {
+        // SAFETY: 強参照があるので RcBox は有効。単一スレッドのため更新は競合しない
+        unsafe { (*this.ptr).weak += 1 }
+        Weak { ptr: this.ptr }
+    }
+    /// 2つの Rc が同じ領域を指すか
+    pub fn ptr_eq(a: &Rc[T], b: &Rc[T]) -> bool { a.ptr as usize == b.ptr as usize }
+    /// 他に強参照も弱参照もなければ、中身への可変参照を返す
+    pub fn get_mut(this: &mut Rc[T]) -> Option[&mut T] {
+        unsafe {
+            // SAFETY: 参照が this だけなら、&mut this の間は中身に他から触れられない
+            if (*this.ptr).strong == 1 && (*this.ptr).weak == 1 { Some(&mut (*this.ptr).value) } else { None }
+        }
+    }
+    /// 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+    pub fn try_unwrap(this: Rc[T]) -> Result[T, Rc[T]] {
+        unsafe {
+            // SAFETY: 強参照が1つだけなので、中身を読み出して所有権を移しても他から使われない
+            if (*this.ptr).strong != 1 { return Err(this) }
+            let p = this.ptr
+            std.intrinsics.forget(this)
+            let v = std.intrinsics.ptr_read(&(*p).value as *const T)
+            (*p).strong = 0
+            (*p).weak -= 1
+            if (*p).weak == 0 { dealloc_box(p) }
+            Ok(v)
+        }
+    }
     // SAFETY: ptr は強参照がある間は有効な RcBox を指す
     pub fn get(&self) -> &T { unsafe { &(*self.ptr).value } }
 }
@@ -36,10 +87,14 @@ impl[T] std.ops.Deref for Rc[T] {
 impl[T] std.ops.Drop for Rc[T] {
     fn drop(&mut self) {
         unsafe {
-            // SAFETY: 強参照が0になったときだけ中身と領域を解放する
-            (*self.ptr).strong -= 1
-            if (*self.ptr).strong == 0 {
-                std.mem.drop(Box.from_raw(self.ptr))
+            // SAFETY: 強参照が0になったときだけ中身を drop し、弱参照もなくなったときだけ領域を解放する。
+            // 中身の drop の中で最後の Weak が drop されても、強参照全体の弱参照が残っているので領域は解放されない
+            let p = self.ptr
+            (*p).strong -= 1
+            if (*p).strong == 0 {
+                std.intrinsics.drop_in_place(&mut (*p).value as *mut T)
+                (*p).weak -= 1
+                if (*p).weak == 0 { dealloc_box(p) }
             }
         }
     }
@@ -47,4 +102,67 @@ impl[T] std.ops.Drop for Rc[T] {
 
 impl[T: std.fmt.Debug] std.fmt.Debug for Rc[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(self.get(), f) }
+}
+impl[T: std.fmt.Display] std.fmt.Display for Rc[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Display.fmt(self.get(), f) }
+}
+impl[T: std.cmp.Eq] std.cmp.Eq for Rc[T] {
+    fn eq(&self, other: &Rc[T]) -> bool { self.get() == other.get() }
+}
+
+impl[T] Weak[T] {
+    /// どの値も指さない弱参照（upgrade は常に None）
+    pub fn new() -> Weak[T] { Weak { ptr: std.ptr.null_mut[RcBox[T]]() } }
+    /// 中身がまだ生きていれば、強参照を作って返す
+    pub fn upgrade(&self) -> Option[Rc[T]] {
+        if self.ptr.is_null() { return None }
+        unsafe {
+            // SAFETY: 弱参照がある間は RcBox の領域は解放されない
+            if (*self.ptr).strong == 0 { return None }
+            (*self.ptr).strong += 1
+        }
+        Some(Rc { ptr: self.ptr })
+    }
+    /// 中身を指す強参照の数
+    pub fn strong_count(&self) -> usize {
+        // SAFETY: 弱参照がある間は RcBox の領域は解放されない
+        if self.ptr.is_null() { 0 } else { unsafe { (*self.ptr).strong } }
+    }
+    /// 弱参照の数（強参照がなければ 0）
+    pub fn weak_count(&self) -> usize {
+        if self.ptr.is_null() { return 0 }
+        unsafe {
+            // SAFETY: 同上
+            if (*self.ptr).strong == 0 { 0 } else { (*self.ptr).weak - 1 }
+        }
+    }
+    /// 2つの Weak が同じ領域を指すか
+    pub fn ptr_eq(&self, other: &Weak[T]) -> bool { self.ptr as usize == other.ptr as usize }
+}
+
+impl[T] std.clone.Clone for Weak[T] {
+    fn clone(&self) -> Weak[T] {
+        // SAFETY: 弱参照がある間は RcBox の領域は解放されない
+        if !self.ptr.is_null() { unsafe { (*self.ptr).weak += 1 } }
+        Weak { ptr: self.ptr }
+    }
+}
+
+impl[T] std.default.Default for Weak[T] {
+    fn default() -> Weak[T] { Weak.new() }
+}
+
+impl[T] std.ops.Drop for Weak[T] {
+    fn drop(&mut self) {
+        if self.ptr.is_null() { return }
+        unsafe {
+            // SAFETY: 弱参照の数が0になれば、強参照もない（強参照全体の弱参照が残っていない）ので中身は drop 済み
+            (*self.ptr).weak -= 1
+            if (*self.ptr).weak == 0 { dealloc_box(self.ptr) }
+        }
+    }
+}
+
+impl[T] std.fmt.Debug for Weak[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("(Weak)") }
 }

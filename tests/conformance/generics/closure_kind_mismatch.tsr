@@ -1,0 +1,10 @@
+// expect: error E2020
+// §5.11 FnMut クロージャは Fn を要求する引数に渡せない
+fn twice[F: Fn()](f: F) {
+    f()
+    f()
+}
+fn main() {
+    let mut c = 0
+    twice(|| c += 1)
+}

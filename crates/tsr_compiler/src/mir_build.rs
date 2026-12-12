@@ -4,7 +4,7 @@ use crate::ctx::*;
 use crate::hir::{self, Builtin, ExprId, ExprKind, LocalId, PatId, PatKind, Stmt};
 use crate::mir::*;
 use crate::typeck::traits::ParamEnv;
-use crate::typeck::{Adjust, BindingMode, FmtPiece, OpKind, TypeckResults};
+use crate::typeck::{Adjust, BindingMode, CallMode, CaptureMode, FmtCount, FmtPiece, OpKind, TypeckResults};
 use crate::ty::*;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -33,7 +33,13 @@ pub struct Builder<'a> {
     blocks: Vec<BlockData>,
     cur: BB,
     var_map: HashMap<LocalId, Local>,
+    /// クロージャ本体の中で、捕捉した外側の変数を指す場所（環境のフィールド）
+    upvar_map: HashMap<LocalId, Place>,
+    /// match のガードを評価するための束縛中（束縛を参照として作る。§6.3）
+    guard_mode: bool,
     scopes: Vec<Vec<Local>>,
+    /// 生存期間を延長した一時値（`let x = &一時値` の一時値は x と同じ所まで生きる）
+    extended: HashMap<ExprId, Place>,
     /// スコープ終了時に StorageDead を出す変数
     storage: Vec<Vec<Local>>,
     loops: Vec<LoopCtx>,
@@ -59,13 +65,18 @@ impl Tcx {
             TyKind::Tuple(v) => v.iter().any(|x| self.needs_drop_inner(x, depth + 1)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.needs_drop_inner(e, depth + 1),
             TyKind::Adt(d, s) => {
+                // ManuallyDrop[T] は中身を自動では解放しない（§13）
+                if self.is_lang(*d, "ManuallyDrop") {
+                    return false;
+                }
                 if self.drop_impl_of(*d).is_some() {
                     return true;
                 }
                 let a = self.adt(*d);
                 a.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_inner(&subst(&f.ty, s), depth + 1)))
             }
-            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+            TyKind::Closure(..) => t.closure_upvars().unwrap_or_default().iter().any(|x| self.needs_drop_inner(x, depth + 1)),
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Infer(_) => true,
         }
     }
     /// 値の解放処理が、その型に含まれる参照の先を読む可能性があるか（借用の生存期間の計算に使う）。
@@ -84,8 +95,11 @@ impl Tcx {
             TyKind::Tuple(v) => v.iter().any(|x| self.drop_observes_inner(x, depth + 1)),
             TyKind::Array(e, _) | TyKind::Slice(e) => self.drop_observes_inner(e, depth + 1),
             TyKind::Adt(d, s) => {
+                if self.is_lang(*d, "ManuallyDrop") {
+                    return false;
+                }
                 if self.drop_impl_of(*d).is_some() {
-                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
+                    let container = ["Vec", "Box", "Rc", "HashMap", "VecIntoIter", "ArrayIntoIter", "String"].iter().any(|n| self.is_lang(*d, n));
                     if !container {
                         return self.may_need_drop(t);
                     }
@@ -156,7 +170,13 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         BodyKind::Closure(e) => {
             let ExprKind::Closure { params, body, .. } = &hir.expr(*e).kind else { unreachable!() };
             let ci = &tr.closures[e];
-            (ci.output.clone(), ci.inputs.clone(), params.iter().map(|p| p.0).collect(), *body)
+            // 捕捉した変数があれば、環境を第1引数に取る（Fn は &環境、FnMut は &mut 環境、FnOnce は環境の値）
+            let mut inputs = vec![];
+            if !ci.captures.is_empty() {
+                inputs.push(closure_env_param_ty(tcx, d, *e, ci));
+            }
+            inputs.extend(ci.inputs.iter().cloned());
+            (ci.output.clone(), inputs, params.iter().map(|p| p.0).collect(), *body)
         }
         BodyKind::Comptime(e) => {
             let ExprKind::Comptime(x, _) = &hir.expr(*e).kind else { unreachable!() };
@@ -173,7 +193,10 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         blocks: vec![],
         cur: 0,
         var_map: HashMap::new(),
+        upvar_map: HashMap::new(),
+        guard_mode: false,
         scopes: vec![vec![]],
+        extended: HashMap::new(),
         storage: vec![vec![]],
         loops: vec![],
         unsafe_depth: if tcx.fn_sigs.get(&d).map(|s| s.is_unsafe).unwrap_or(false) && kind == BodyKind::Fn { 1 } else { 0 },
@@ -194,9 +217,30 @@ pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind
         b.arg_count += 1;
     }
     b.cur = b.new_block();
+    // クロージャの環境：捕捉した変数を環境のフィールドとして参照する
+    let mut first_arg = 1;
+    if let BodyKind::Closure(e) = &kind {
+        let ci = &tr.closures[e];
+        if !ci.captures.is_empty() {
+            first_arg = 2;
+            b.locals[1].name = Some("<closure env>".into());
+            let env = if ci.kind == ClosureKind::FnOnce { Place::local(1) } else { Place::local(1).deref() };
+            for (i, c) in ci.captures.iter().enumerate() {
+                let f = env.field(i as u32, c.ty.clone());
+                let p = match c.mode {
+                    CaptureMode::ByRef | CaptureMode::ByMut => f.deref(),
+                    CaptureMode::ByValue | CaptureMode::Reborrow => f,
+                };
+                b.upvar_map.insert(c.local, p);
+            }
+            if ci.kind == ClosureKind::FnOnce {
+                b.schedule_drop(1);
+            }
+        }
+    }
     // 引数パターン
     for (i, p) in params.iter().enumerate() {
-        let arg = (i + 1) as Local;
+        let arg = (i + first_arg) as Local;
         match &hir.pat(*p).kind {
             PatKind::Binding { local, sub: None } if tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Not)) && tr.binding_modes.get(p) != Some(&BindingMode::ByRef(Mutbl::Mut)) => {
                 let ld = &hir.locals[*local as usize];
@@ -340,7 +384,7 @@ impl<'a> Builder<'a> {
         }
         let f = self.tcx.sm.file(span.file);
         let (l, c) = f.line_col(span.lo);
-        format!("{}:{}:{}", f.path, l, c)
+        format!("{}:{}:{}", f.loc_path, l, c)
     }
     fn str_const(&self, s: &str) -> Operand {
         Operand::Const(Constant { kind: ConstKind::Str(s.into()), ty: Ty::str_ref() })
@@ -431,6 +475,9 @@ impl<'a> Builder<'a> {
     }
 
     fn expr_place(&mut self, e: ExprId, mutable: bool) -> Place {
+        if let Some(p) = self.extended.remove(&e) {
+            return p;
+        }
         let v = self.lower_adjusted(e, mutable);
         let t = self.tr.expr_ty_adjusted(e);
         self.val_to_place(v, &t, self.span(e))
@@ -468,8 +515,30 @@ impl<'a> Builder<'a> {
         let mut v = self.lower_unadjusted(e, base_mut);
         let mut ty = self.ety(e);
         let n = adj.len();
+        // 各調整の後の値が可変な場所として使われるか（後ろに &mut の自動借用がある、または場所自体が可変）
+        let need_mut: Vec<bool> = (0..n)
+            .map(|i| {
+                let later_borrow = adj[i + 1..].iter().position(|a| matches!(a, Adjust::Borrow(_)));
+                match later_borrow {
+                    Some(k) => matches!(adj[i + 1 + k], Adjust::Borrow(Mutbl::Mut)),
+                    None => mutable,
+                }
+            })
+            .collect();
         for (i, a) in adj.into_iter().enumerate() {
             match a {
+                Adjust::Deref(Some((_, substs, target))) if need_mut[i] && self.deref_mut_method(&substs).is_some() => {
+                    // 可変な場所としての参照外し：DerefMut.deref_mut(&mut v)
+                    let (m, s) = self.deref_mut_method(&substs).unwrap();
+                    let p = self.val_to_place(v, &ty, span);
+                    let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, ty.clone()), span);
+                    self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, p), span);
+                    let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, target.clone()), span);
+                    let f = self.fn_const(m, s);
+                    self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                    ty = target;
+                    v = Val::Place(Place::local(res).deref());
+                }
                 Adjust::NeverToAny => {}
                 Adjust::Deref(None) => {
                     let p = self.val_to_place(v, &ty, span);
@@ -503,6 +572,24 @@ impl<'a> Builder<'a> {
                     v = Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()));
                     ty = nt;
                 }
+                Adjust::DynUnsize(nt) => {
+                    let op = self.val_to_operand(v, &ty, span);
+                    // dyn → dyn（自動トレイトを減らすだけ）は表現が同じ
+                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() {
+                        Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()))
+                    } else {
+                        Val::Rv(Rvalue::Use(op))
+                    };
+                    ty = nt.clone();
+                }
+                Adjust::ReifyFnPtr(nt) if matches!(ty.kind(), TyKind::Closure(..)) => {
+                    // 捕捉のないクロージャ：本体への関数ポインタ（環境は空なので値は捨てる）
+                    let TyKind::Closure(cd, ce, _) = ty.kind() else { unreachable!() };
+                    let _ = self.val_to_operand(v, &ty, span);
+                    let substs = closure_fn_substs(self.tcx, *cd, vec![]);
+                    v = Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(*cd, *ce, substs), ty: nt.clone() }));
+                    ty = nt;
+                }
                 Adjust::ReifyFnPtr(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
                     v = Val::Rv(Rvalue::Cast(CastKind::ReifyFnPtr, op, nt.clone()));
@@ -511,6 +598,20 @@ impl<'a> Builder<'a> {
             }
         }
         v
+    }
+
+    /// 型が DerefMut を実装していれば、その deref_mut メソッド（Deref と同じトレイト引数）
+    fn deref_mut_method(&self, substs: &Substs) -> Option<(DefId, Substs)> {
+        let dm = self.tcx.lang("DerefMut")?;
+        let tr = crate::ctx::TraitRef { def: dm, substs: substs.clone() };
+        let mut inf = crate::typeck::infer::InferTables::default();
+        match self.tcx.select(&mut inf, &self.env, &tr) {
+            crate::typeck::traits::SelectResult::Ok(_) => {
+                let m = self.tcx.traits[&dm].methods.iter().find(|(n, _)| n == "deref_mut")?.1;
+                Some((m, substs.clone()))
+            }
+            _ => None,
+        }
     }
 
     fn is_method_recv(&self, e: ExprId) -> bool {
@@ -544,6 +645,9 @@ impl<'a> Builder<'a> {
         let ty = self.ety(e);
         match &self.hir.expr(e).kind {
             ExprKind::Local(l) => {
+                if let Some(p) = self.upvar_map.get(l) {
+                    return Val::Place(p.clone());
+                }
                 let m = self.local_of(*l);
                 Val::Place(Place::local(m))
             }
@@ -555,6 +659,19 @@ impl<'a> Builder<'a> {
             ExprKind::Index(base, idx) => self.lower_index(e, *base, *idx, mutable),
             ExprKind::Unary(AUnOp::Deref, x) => {
                 if let Some((m, substs)) = self.tr.deref_overloads.get(&e).cloned() {
+                    if mutable {
+                        if let Some((dm, ds)) = self.deref_mut_method(&substs) {
+                            // *x を可変な場所として使う：DerefMut.deref_mut(&mut x)
+                            let p = self.expr_place(*x, true);
+                            let xt = self.tr.expr_ty_adjusted(*x);
+                            let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, xt), span);
+                            self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, p), span);
+                            let res = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, ty), span);
+                            let f = self.fn_const(dm, ds);
+                            self.call(f, vec![Operand::Move(Place::local(r))], Place::local(res), false, span);
+                            return Val::Place(Place::local(res).deref());
+                        }
+                    }
                     let p = self.expr_place(*x, false);
                     let xt = self.tr.expr_ty_adjusted(*x);
                     let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, xt), span);
@@ -767,8 +884,39 @@ impl<'a> Builder<'a> {
                 Val::Op(Operand::Const(Constant { kind: ConstKind::Comptime(self.owner, e, substs), ty }))
             }
             ExprKind::Closure { .. } => {
-                let substs = self.tcx.identity_substs(self.owner);
-                Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(self.owner, e, substs), ty }))
+                let ci = &self.tr.closures[&e];
+                if ci.as_fn_ptr {
+                    let substs = closure_fn_substs(self.tcx, self.owner, vec![]);
+                    return Some(Val::Op(Operand::Const(Constant { kind: ConstKind::Closure(self.owner, e, substs), ty })));
+                }
+                // 環境（捕捉した変数の参照・値の組）を作る
+                let caps = ci.captures.clone();
+                let mut ops = vec![];
+                for c in caps {
+                    let p = self.var_place(c.local);
+                    let op = match c.mode {
+                        CaptureMode::ByRef | CaptureMode::ByMut | CaptureMode::Reborrow => {
+                            let (bk, target, m) = match c.mode {
+                                CaptureMode::ByRef => (BorrowKind::Shared, p, Mutbl::Not),
+                                CaptureMode::ByMut => (BorrowKind::Mut, p, Mutbl::Mut),
+                                _ => (BorrowKind::Mut, p.deref(), Mutbl::Mut),
+                            };
+                            let tt = self.place_ty(&target);
+                            let t = self.temp(Ty::mk_ref(Region::Erased, m, tt), span);
+                            self.assign(Place::local(t), Rvalue::Ref(bk, target), span);
+                            Operand::Move(Place::local(t))
+                        }
+                        CaptureMode::ByValue => {
+                            if self.is_copy(&c.ty) {
+                                Operand::Copy(p)
+                            } else {
+                                Operand::Move(p)
+                            }
+                        }
+                    };
+                    ops.push(op);
+                }
+                Val::Rv(Rvalue::Aggregate(AggKind::Tuple, ops))
             }
             _ => return None,
         })
@@ -988,6 +1136,10 @@ impl<'a> Builder<'a> {
                 }
                 true
             }
+            ExprKind::If(c, t, els) if self.is_let_chain(*c) => {
+                self.lower_if_chain(dest, *c, *t, *els, span);
+                true
+            }
             ExprKind::If(c, t, els) => {
                 let cop = self.expr_operand(*c);
                 let tb = self.new_block();
@@ -1047,8 +1199,9 @@ impl<'a> Builder<'a> {
                 self.lower_for(dest, e, *pat, *iter, *body, span);
                 true
             }
-            ExprKind::Break(v) => {
-                let Some(lp) = self.loops.last() else { return true };
+            ExprKind::Break(v, target) => {
+                let Some(i) = self.loops.len().checked_sub(1 + *target as usize) else { return true };
+                let lp = &self.loops[i];
                 let (brk, ldest, depth) = (lp.brk, lp.dest.clone(), lp.depth);
                 match (v, ldest) {
                     (Some(x), Some(d)) => self.expr_into(d, *x),
@@ -1060,8 +1213,9 @@ impl<'a> Builder<'a> {
                 self.dead_block();
                 true
             }
-            ExprKind::Continue => {
-                let Some(lp) = self.loops.last() else { return true };
+            ExprKind::Continue(target) => {
+                let Some(i) = self.loops.len().checked_sub(1 + *target as usize) else { return true };
+                let lp = &self.loops[i];
                 let (cont, depth) = (lp.cont, lp.depth);
                 self.exit_scopes(depth, span);
                 self.goto(cont, span);
@@ -1153,6 +1307,9 @@ impl<'a> Builder<'a> {
                     PatKind::Binding { local, sub: None } if self.tr.binding_modes.get(pat).copied().unwrap_or(BindingMode::ByValue) == BindingMode::ByValue => Some(*local),
                     _ => None,
                 };
+                if let Some(i) = init {
+                    self.extend_temps(*i);
+                }
                 match (simple, init) {
                     (Some(l), Some(i)) => {
                         let m = self.local_of(l);
@@ -1196,6 +1353,38 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// 一時値の生存期間の延長：`let x = &e`（e が場所でない式）の e を、let を含むブロックの終わりまで生かす。
+    /// 初期化式が構造体・タプル・配列のリテラルなら、そのフィールド・要素の `&e` も延長する
+    fn extend_temps(&mut self, e: ExprId) {
+        // 型強制などの調整（&T → &dyn Tr など）は延長を妨げない
+        let kind = self.hir.expr(e).kind.clone();
+        match kind {
+            ExprKind::AddrOf(_, x) => {
+                let x_kind = self.hir.expr(x).kind.clone();
+                let is_place = match &x_kind {
+                    ExprKind::Local(_) | ExprKind::Field(..) | ExprKind::TupleField(..) | ExprKind::Index(..) | ExprKind::Unary(AUnOp::Deref, _) => true,
+                    ExprKind::Path { res: Res::Def(d), .. } => self.tcx.def(*d).kind == DefKind::Static,
+                    _ => false,
+                };
+                let adjusted = self.tr.adjustments.get(&x).map(|a| !a.is_empty()).unwrap_or(false);
+                if is_place || adjusted {
+                    return;
+                }
+                // 内側の &e も延長する（&&S { .. }、&[&S { .. }]）
+                self.extend_temps(x);
+                let span = self.span(x);
+                let t = self.tr.expr_ty_adjusted(x);
+                let l = self.temp(t, span);
+                self.expr_into(Place::local(l), x);
+                if self.tcx.may_need_drop(&self.locals[l as usize].ty.clone()) {
+                    self.scopes.last_mut().unwrap().push(l);
+                }
+                self.extended.insert(x, Place::local(l));
+            }
+            _ => {}
+        }
+    }
+
     fn bind_pat_uninit(&mut self, p: PatId) {
         if let PatKind::Binding { local, .. } = &self.hir.pat(p).kind {
             let m = self.local_of(*local);
@@ -1216,10 +1405,60 @@ impl<'a> Builder<'a> {
                 return;
             }
         }
-        let func = self.expr_operand(callee);
+        let func = match self.tr.closure_calls.get(&e).copied() {
+            // クロージャ・Fn 境界を持つ値：呼び出す値（またはその参照）を渡し、単相化で具体的な呼出しに置き換える
+            Some(cc) => {
+                let mut p = self.expr_place(callee, cc.mode == CallMode::Mut);
+                for _ in 0..cc.derefs {
+                    p = p.deref();
+                }
+                let pt = self.place_ty(&p);
+                match cc.mode {
+                    CallMode::Value => {
+                        if self.is_copy(&pt) {
+                            Operand::Copy(p)
+                        } else {
+                            Operand::Move(p)
+                        }
+                    }
+                    CallMode::Ref | CallMode::Mut => {
+                        let (bk, m) = if cc.mode == CallMode::Ref { (BorrowKind::Shared, Mutbl::Not) } else { (BorrowKind::Mut, Mutbl::Mut) };
+                        let t = self.temp(Ty::mk_ref(Region::Erased, m, pt), span);
+                        self.assign(Place::local(t), Rvalue::Ref(bk, p), span);
+                        Operand::Move(Place::local(t))
+                    }
+                }
+            }
+            None => self.expr_operand(callee),
+        };
         let ops = args.iter().map(|a| self.expr_operand(*a)).collect();
         let div = self.ety(e).is_never();
         self.call(func, ops, dest, div, span);
+    }
+
+    /// 変数の場所（クロージャ本体の中では、捕捉した変数は環境のフィールド）
+    fn var_place(&mut self, l: LocalId) -> Place {
+        if let Some(p) = self.upvar_map.get(&l) {
+            return p.clone();
+        }
+        Place::local(self.local_of(l))
+    }
+
+    fn place_ty(&self, p: &Place) -> Ty {
+        let mut t = self.locals[p.local as usize].ty.clone();
+        for pr in p.proj.iter() {
+            t = match pr {
+                Proj::Field(_, ft) => ft.clone(),
+                Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
+                    TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                    _ => Ty::error(),
+                },
+                Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
+                Proj::Downcast(_) => t,
+            };
+        }
+        t
     }
 
     // ---------------- patterns ----------------
@@ -1248,6 +1487,29 @@ impl<'a> Builder<'a> {
         let span = self.hir.pat(p).span;
         let ty = self.tr.pat_tys[p as usize].clone();
         match &self.hir.pat(p).kind.clone() {
+            PatKind::Binding { local, sub } if self.guard_mode => {
+                // ガード用：変数を「束縛する値への共有参照」の参照外しとして見せる。値は移さない
+                let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                let lty = self.tr.local_tys[*local as usize].clone();
+                let src = match mode {
+                    BindingMode::ByValue => place.clone(),
+                    BindingMode::ByRef(m) => {
+                        let t = self.temp(lty.clone(), span);
+                        let bk = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                        self.assign(Place::local(t), Rvalue::Ref(bk, place.clone()), span);
+                        Place::local(t)
+                    }
+                };
+                let gname = format!("guard:{}", self.hir.locals[*local as usize].name);
+                let g = self.new_local(Ty::mk_ref(Region::Erased, Mutbl::Not, lty), false, Some(gname), span, false);
+                self.push(StmtKind::StorageLive(g), span);
+                self.storage.last_mut().unwrap().push(g);
+                self.assign(Place::local(g), Rvalue::Ref(BorrowKind::Shared, src), span);
+                self.upvar_map.insert(*local, Place::local(g).deref());
+                if let Some(s) = sub {
+                    self.bind_pat_phase(*s, place, moving);
+                }
+            }
             PatKind::Binding { local, sub } => {
                 let mode0 = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
                 let moves = mode0 == BindingMode::ByValue && !self.is_copy(&ty);
@@ -1308,7 +1570,112 @@ impl<'a> Builder<'a> {
                     self.bind_pat_phase(*a, place, moving);
                 }
             }
+            PatKind::Slice { prefix, rest, suffix } => {
+                if moving && !self.guard_mode {
+                    if let TyKind::Array(et, c) = ty.kind() {
+                        if !matches!(c, Const::Val(_)) && self.pat_moves(p) {
+                            self.bind_generic_array_moves(&place, &ty, et, prefix, rest, suffix, span);
+                            return;
+                        }
+                    }
+                }
+                let (pre, suf, rest_place) = self.slice_pat_places(&place, &ty, prefix.len(), suffix.len());
+                for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+                    self.bind_pat_phase(*pi, pl, moving);
+                }
+                if let Some(Some(r)) = rest {
+                    let mode = self.tr.binding_modes.get(r).copied().unwrap_or(BindingMode::ByValue);
+                    match (mode, ty.kind()) {
+                        // 配列の残りを値で束縛する：要素ごとに移して（複製して）新しい配列を作る
+                        (BindingMode::ByValue, TyKind::Array(et, Const::Val(n))) if !self.guard_mode => {
+                            let rty = self.tr.pat_tys[*r as usize].clone();
+                            let moves = !self.is_copy(&rty);
+                            if moves != moving {
+                                return;
+                            }
+                            let PatKind::Binding { local, .. } = self.hir.pat(*r).kind.clone() else { return };
+                            let rspan = self.hir.pat(*r).span;
+                            let m = self.local_of(local);
+                            self.push(StmtKind::StorageLive(m), rspan);
+                            let start = prefix.len() as u64;
+                            let end = n - suffix.len() as u64;
+                            let ops = (start..end)
+                                .map(|j| {
+                                    let pl = place.project(Proj::ConstIndex(j));
+                                    if self.is_copy(et) { Operand::Copy(pl) } else { Operand::Move(pl) }
+                                })
+                                .collect();
+                            self.assign(Place::local(m), Rvalue::Aggregate(AggKind::Array(et.clone()), ops), rspan);
+                            self.schedule_drop(m);
+                        }
+                        _ => self.bind_pat_phase(*r, rest_place, moving),
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// パターンが値をムーブする束縛を含むか
+    fn pat_moves(&self, p: PatId) -> bool {
+        match &self.hir.pat(p).kind {
+            PatKind::Binding { sub, .. } => {
+                let mode = self.tr.binding_modes.get(&p).copied().unwrap_or(BindingMode::ByValue);
+                (mode == BindingMode::ByValue && !self.is_copy(&self.tr.pat_tys[p as usize])) || sub.is_some_and(|s| self.pat_moves(s))
+            }
+            PatKind::Tuple(v, _) => v.iter().any(|x| self.pat_moves(*x)),
+            PatKind::Or(v) => v.first().is_some_and(|x| self.pat_moves(*x)),
+            PatKind::TupleStruct { elems, .. } => elems.iter().any(|x| self.pat_moves(*x)),
+            PatKind::Struct { fields, .. } => fields.iter().any(|(_, x)| self.pat_moves(*x)),
+            PatKind::Ref(_, x) => self.pat_moves(*x),
+            PatKind::Slice { prefix, rest, suffix } => prefix.iter().chain(suffix.iter()).chain(rest.iter().flatten()).any(|x| self.pat_moves(*x)),
+            _ => false,
+        }
+    }
+
+    /// 長さが型引数の配列から値をムーブする束縛（§6.2）。要素ごとの初期化の追跡はできないので、
+    /// 配列全体を `ManuallyDrop` の一時変数へ移し、そこから前の要素・後ろの要素・残りをそれぞれ別の一時変数へ移してから
+    /// 部分パターンを束縛する。束縛されなかった部分（`_`・束縛しない `..`・部分的にしか移さない要素）は
+    /// それらの一時変数とともに、この腕（文）のスコープの終わりに drop される
+    #[allow(clippy::too_many_arguments)]
+    fn bind_generic_array_moves(&mut self, place: &Place, ty: &Ty, et: &Ty, prefix: &[PatId], rest: &Option<Option<PatId>>, suffix: &[PatId], span: Span) {
+        let md = self.tcx.lang_item("ManuallyDrop");
+        let mty = Ty::new(TyKind::Adt(md, vec![GenericArg::Ty(ty.clone())].into()));
+        let whole = self.temp(mty, span);
+        self.assign(Place::local(whole), Rvalue::Aggregate(AggKind::Adt(md, 0, vec![GenericArg::Ty(ty.clone())].into()), vec![Operand::Move(place.clone())]), span);
+        let arr = Place::local(whole).field(0, ty.clone());
+        let (pre, suf, rest_place) = self.slice_pat_places(&arr, ty, prefix.len(), suffix.len());
+        for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+            let e = self.temp(et.clone(), span);
+            self.assign(Place::local(e), Rvalue::Use(Operand::Move(pl)), span);
+            self.schedule_drop(e);
+            self.bind_pat_phase(*pi, Place::local(e), true);
+        }
+        if let Some(r) = rest {
+            let rty = self.place_ty(&rest_place);
+            let rt = self.temp(rty, span);
+            self.assign(Place::local(rt), Rvalue::Use(Operand::Move(rest_place)), span);
+            self.schedule_drop(rt);
+            if let Some(r) = r {
+                self.bind_pat_phase(*r, Place::local(rt), true);
+            }
+        }
+    }
+
+    /// 配列・スライスのパターンの、前の要素・後ろの要素・残りの場所。
+    /// 長さが決まった配列は先頭からの定数の添字、スライス（と長さが型引数の配列）の後ろの要素は末尾からの添字
+    fn slice_pat_places(&self, place: &Place, ty: &Ty, np: usize, ns: usize) -> (Vec<Place>, Vec<Place>, Place) {
+        let min = (np + ns) as u64;
+        let pre: Vec<Place> = (0..np as u64).map(|i| place.project(Proj::ConstIndex(i))).collect();
+        match ty.kind() {
+            TyKind::Array(_, Const::Val(n)) => {
+                let suf = (0..ns as u64).map(|j| place.project(Proj::ConstIndex(n - ns as u64 + j))).collect();
+                (pre, suf, place.project(Proj::Subslice(np as u64, n - ns as u64, false)))
+            }
+            _ => {
+                let suf = (0..ns as u64).map(|j| place.project(Proj::ConstIndexEnd(ns as u64 - j, min))).collect();
+                (pre, suf, place.project(Proj::Subslice(np as u64, ns as u64, true)))
+            }
         }
     }
 
@@ -1407,6 +1774,23 @@ impl<'a> Builder<'a> {
                 }
             }
             PatKind::Ref(_, inner) => self.test_pat(*inner, place.deref(), fail),
+            PatKind::Slice { prefix, rest, suffix } => {
+                // スライスは長さを調べる（`..` があれば下限、なければ一致）。長さが決まった配列は調べない
+                // （長さが型引数の配列は単相化の後に長さが決まるので調べる）
+                if matches!(ty.kind(), TyKind::Slice(_)) || matches!(ty.kind(), TyKind::Array(_, c) if !matches!(c, Const::Val(_))) {
+                    let n = (prefix.len() + suffix.len()) as u128;
+                    let len = self.temp(Ty::usize(), span);
+                    self.assign(Place::local(len), Rvalue::Len(place.clone()), span);
+                    let r = self.temp(Ty::bool(), span);
+                    let op = if rest.is_some() { BinOp::Ge } else { BinOp::Eq };
+                    self.assign(Place::local(r), Rvalue::BinOp(op, Operand::Copy(Place::local(len)), Operand::int(n, Ty::usize())), span);
+                    self.branch_if(Operand::Copy(Place::local(r)), fail, span);
+                }
+                let (pre, suf, _) = self.slice_pat_places(&place, &ty, prefix.len(), suffix.len());
+                for (pi, pl) in prefix.iter().zip(pre).chain(suffix.iter().zip(suf)) {
+                    self.test_pat(*pi, pl, fail);
+                }
+            }
             PatKind::Or(alts) => {
                 let ok = self.new_block();
                 for a in alts {
@@ -1445,6 +1829,7 @@ impl<'a> Builder<'a> {
             PatKind::TupleStruct { elems, .. } => elems.iter().any(|x| self.pat_has_bindings(*x)),
             PatKind::Struct { fields, .. } => fields.iter().any(|(_, x)| self.pat_has_bindings(*x)),
             PatKind::Ref(_, x) => self.pat_has_bindings(*x),
+            PatKind::Slice { prefix, rest, suffix } => matches!(rest, Some(Some(_))) || prefix.iter().chain(suffix.iter()).any(|x| self.pat_has_bindings(*x)),
             _ => false,
         }
     }
@@ -1468,9 +1853,15 @@ impl<'a> Builder<'a> {
             let fail = self.new_block();
             self.test_pat(pat, sp.clone(), fail);
             self.push_scope();
-            self.bind_pat(pat, sp.clone());
             if let Some(g) = arm.guard {
+                // ガードは束縛への共有参照を通して評価し、値はガードが真になってから移す（§6.3）。
+                // これにより、ガードが偽のとき後の腕で元の値をそのまま使える
+                let saved = self.upvar_map.clone();
+                self.guard_mode = true;
+                self.bind_pat_phase(pat, sp.clone(), false);
+                self.guard_mode = false;
                 let c = self.expr_operand(g);
+                self.upvar_map = saved;
                 let gfail = self.new_block();
                 let ok = self.new_block();
                 self.terminate(TermKind::SwitchInt { discr: c, targets: vec![(0, gfail)], otherwise: ok }, span);
@@ -1480,6 +1871,7 @@ impl<'a> Builder<'a> {
                 self.goto(fail, span);
                 self.switch_to(ok);
             }
+            self.bind_pat(pat, sp.clone());
             self.expr_into(dest.clone(), arm.body);
             self.pop_scope(span);
             self.goto(join, span);
@@ -1487,6 +1879,85 @@ impl<'a> Builder<'a> {
         }
         self.terminate(TermKind::Unreachable, span);
         self.switch_to(join);
+    }
+
+    fn is_let_chain(&self, c: ExprId) -> bool {
+        match &self.hir.expr(c).kind {
+            ExprKind::Binary(BinOp::And, a, b) => self.is_let_chain(*a) || self.is_let_chain(*b),
+            ExprKind::Let(..) => true,
+            _ => false,
+        }
+    }
+
+    fn chain_operands(&self, c: ExprId, out: &mut Vec<ExprId>) {
+        match &self.hir.expr(c).kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                self.chain_operands(*a, out);
+                self.chain_operands(*b, out);
+            }
+            _ => out.push(c),
+        }
+    }
+
+    /// let チェーン `if let p1 = e1 && c1 && let p2 = e2 && c2 { … }`（§5）。
+    /// let の照合が済んだら、束縛はまずガードと同じく共有参照として作り、続く bool の項を評価する。
+    /// 次の let の前（または最後）まで項がすべて真になったところで値を移す（束縛を確定する）。
+    /// どこかで偽・不一致になったら、それまでに確定した束縛を drop して else へ進む
+    fn lower_if_chain(&mut self, dest: Place, c: ExprId, then: ExprId, els: Option<ExprId>, span: Span) {
+        let mut ops = vec![];
+        self.chain_operands(c, &mut ops);
+        let else_bb = self.new_block();
+        let join = self.new_block();
+        self.push_scope();
+        let depth = self.scopes.len() - 1;
+        let saved = self.upvar_map.clone();
+        let mut pending: Vec<(PatId, Place)> = vec![];
+        for op in ops {
+            let fail = self.new_block();
+            match self.hir.expr(op).kind.clone() {
+                ExprKind::Let(p, scrut) => {
+                    self.commit_chain(&mut pending, &saved);
+                    let sp = self.expr_place(scrut, false);
+                    self.test_pat(p, sp.clone(), fail);
+                    self.guard_mode = true;
+                    self.bind_pat_phase(p, sp.clone(), false);
+                    self.guard_mode = false;
+                    pending.push((p, sp));
+                }
+                _ => {
+                    let cop = self.expr_operand(op);
+                    self.branch_if(cop, fail, span);
+                }
+            }
+            // 失敗したとき：ここまでに確定した束縛と一時変数を drop して else へ
+            let cont = self.cur;
+            self.switch_to(fail);
+            self.exit_scopes(depth, span);
+            self.goto(else_bb, span);
+            self.switch_to(cont);
+        }
+        self.commit_chain(&mut pending, &saved);
+        self.expr_into(dest.clone(), then);
+        self.pop_scope(span);
+        self.goto(join, span);
+        self.switch_to(else_bb);
+        match els {
+            Some(x) => self.expr_into(dest, x),
+            None => self.assign(dest, Rvalue::Use(Operand::unit()), span),
+        }
+        self.goto(join, span);
+        self.switch_to(join);
+    }
+
+    /// let チェーンの保留中の束縛を確定する（共有参照としての見せ方をやめ、値を移す）
+    fn commit_chain(&mut self, pending: &mut Vec<(PatId, Place)>, saved: &HashMap<LocalId, Place>) {
+        if pending.is_empty() {
+            return;
+        }
+        self.upvar_map = saved.clone();
+        for (p, pl) in std::mem::take(pending) {
+            self.bind_pat(p, pl);
+        }
     }
 
     fn lower_for(&mut self, dest: Place, e: ExprId, pat: PatId, iter: ExprId, body: ExprId, span: Span) {
@@ -1604,7 +2075,6 @@ impl<'a> Builder<'a> {
         let rest = &args[(fi.first_arg + 1).min(args.len())..];
         // 引数は先に評価する（左から右）
         let mut arg_places = vec![];
-        let fmt_offset = fi.arg_fns.len() - rest.len();
         for a in rest {
             let p = self.expr_place(*a, false);
             arg_places.push(p);
@@ -1619,14 +2089,65 @@ impl<'a> Builder<'a> {
                     let lit = self.str_const(s);
                     self.call(func, vec![Operand::Move(Place::local(r)), lit], Place::local(out), false, span);
                 }
-                FmtPiece::Arg { index, .. } => {
-                    let Some(p) = arg_places.get(*index).cloned() else { continue };
-                    let (m, substs) = fi.arg_fns[fmt_offset + *index].clone();
-                    let at = self.tr.expr_ty_adjusted(rest[*index]);
+                FmtPiece::Arg(h) => {
+                    let index = h.index;
+                    let Some(p) = arg_places.get(index).cloned() else { continue };
+                    let (m, substs) = fi.arg_fns[h.func].clone();
+                    let at = self.tr.expr_ty_adjusted(rest[index]);
+                    // 幅・精度・フラグ：Formatter に設定し、書式化の後で幅に合わせて埋める（§13.3）
+                    let start = if h.plain {
+                        None
+                    } else {
+                        let mut flags = h.flags;
+                        let count = |c: &FmtCount, places: &Vec<Place>| -> Option<Operand> {
+                            match c {
+                                FmtCount::None => None,
+                                FmtCount::Lit(n) => Some(Operand::Const(Constant { kind: ConstKind::Int(*n as u128), ty: Ty::usize() })),
+                                FmtCount::Arg(i) => places.get(*i).map(|p| Operand::Copy(p.clone())),
+                            }
+                        };
+                        let zero = || Operand::Const(Constant { kind: ConstKind::Int(0), ty: Ty::usize() });
+                        let w = count(&h.width, &arg_places);
+                        let pr = count(&h.precision, &arg_places);
+                        if w.is_some() {
+                            flags |= crate::typeck::FMT_HAS_WIDTH;
+                        }
+                        if pr.is_some() {
+                            flags |= crate::typeck::FMT_HAS_PREC;
+                        }
+                        let mut base = at.clone();
+                        while let TyKind::Ref(_, _, x) = base.kind() {
+                            base = x.clone();
+                        }
+                        if matches!(base.kind(), TyKind::Int(_) | TyKind::Float(_)) {
+                            flags |= crate::typeck::FMT_NUMERIC;
+                        }
+                        let rb = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                        self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        let st = self.temp(Ty::usize(), span);
+                        let func = self.fn_const(self.lang_fn("fmt_begin"), empty_substs());
+                        let fill = Operand::Const(Constant { kind: ConstKind::Char(h.fill), ty: Ty::new(TyKind::Char) });
+                        let fl = Operand::Const(Constant { kind: ConstKind::Int(flags as u128), ty: Ty::int(IntTy::U32) });
+                        self.call(
+                            func,
+                            vec![Operand::Move(Place::local(rb)), fill, fl, w.unwrap_or_else(zero), pr.unwrap_or_else(zero)],
+                            Place::local(st),
+                            false,
+                            span,
+                        );
+                        Some(st)
+                    };
                     let ar = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Not, at), span);
                     self.assign(Place::local(ar), Rvalue::Ref(BorrowKind::Shared, p), span);
                     let func = self.fn_const(m, substs);
                     self.call(func, vec![Operand::Move(Place::local(ar)), Operand::Move(Place::local(r))], Place::local(out), false, span);
+                    if let Some(st) = start {
+                        let re = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
+                        self.assign(Place::local(re), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        let u = self.temp(Ty::unit(), span);
+                        let func = self.fn_const(self.lang_fn("fmt_end"), empty_substs());
+                        self.call(func, vec![Operand::Move(Place::local(re)), Operand::Move(Place::local(st))], Place::local(u), false, span);
+                    }
                 }
             }
         }
@@ -1822,10 +2343,11 @@ fn place_ty_of(locals: &[LocalDecl], p: &Place) -> Ty {
         t = match pr {
             Proj::Field(_, ft) => ft.clone(),
             Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-            Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+            Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                 TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                 _ => Ty::error(),
             },
+            Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
             Proj::Downcast(_) => t,
         };
     }
@@ -1842,4 +2364,22 @@ fn expand_rest(n_pats: usize, rest: Option<usize>, n_fields: usize) -> Vec<usize
             v
         }
     }
+}
+
+/// クロージャ本体の環境引数の型
+pub fn closure_env_param_ty(tcx: &Tcx, owner: DefId, e: ExprId, ci: &crate::typeck::ClosureInfo) -> Ty {
+    let upvars: Vec<Ty> = ci.captures.iter().map(|c| c.ty.clone()).collect();
+    let env = Ty::new(TyKind::Closure(owner, e, closure_fn_substs(tcx, owner, upvars)));
+    match ci.kind {
+        ClosureKind::Fn => Ty::mk_ref(Region::Erased, Mutbl::Not, env),
+        ClosureKind::FnMut => Ty::mk_ref(Region::Erased, Mutbl::Mut, env),
+        ClosureKind::FnOnce => env,
+    }
+}
+
+/// クロージャ型の代入（定義元の恒等代入 + 環境のタプル）
+pub fn closure_fn_substs(tcx: &Tcx, owner: DefId, upvars: Vec<Ty>) -> Substs {
+    let mut v: Vec<GenericArg> = erase_regions_substs(&tcx.identity_substs(owner)).iter().cloned().collect();
+    v.push(GenericArg::Ty(Ty::new(TyKind::Tuple(upvars))));
+    v.into()
 }

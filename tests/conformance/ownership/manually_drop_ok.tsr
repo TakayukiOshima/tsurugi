@@ -1,0 +1,19 @@
+// expect: ok
+use std.mem.ManuallyDrop
+struct Pair {
+    a: String
+    b: ManuallyDrop[String]
+}
+fn main() {
+    let mut m = ManuallyDrop.new(vec_of())
+    m.push(3)
+    let n: usize = m.len()
+    let v = ManuallyDrop.into_inner(m)
+    // ManuallyDrop のフィールドがあっても、他のフィールドを移せる
+    let p = Pair { a: "x".to_string(), b: ManuallyDrop.new("y".to_string()) }
+    let a = p.a
+    let mut b = p.b
+    unsafe { ManuallyDrop.drop(&mut b) }
+    let c: bool = std.intrinsics.needs_drop[ManuallyDrop[String]]()
+}
+fn vec_of() -> Vec[i32] { Vec.new() }

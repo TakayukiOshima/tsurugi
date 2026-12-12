@@ -1,0 +1,6 @@
+// expect: error E5001
+use std.mem.ManuallyDrop
+fn main() {
+    let mut m = ManuallyDrop.new("a".to_string())
+    ManuallyDrop.drop(&mut m)
+}

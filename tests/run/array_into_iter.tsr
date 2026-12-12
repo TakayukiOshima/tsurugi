@@ -1,0 +1,35 @@
+// 配列の値の反復子 std.array.IntoIter（ヒープを使わない）
+struct D { n: i32 }
+impl Drop for D {
+    fn drop(&mut self) { println("drop {}", self.n) }
+}
+
+fn main() {
+    let mut it = [1, 2, 3, 4, 5].into_iter()
+    println("{:?} {:?}", it.next(), it.next_back())
+    println("{:?} {:?}", it.as_slice(), it)
+    for x in it.as_mut_slice() { *x *= 10 }
+    let c = it.clone()
+    println("{:?}", c.collect[Vec[i32]]())
+    println("{:?}", it.rev().collect[Vec[i32]]())
+    // 途中まで使ってから drop：残りの要素だけ drop される
+    let mut ds = [D { n: 1 }, D { n: 2 }, D { n: 3 }, D { n: 4 }].into_iter()
+    let a = ds.next().unwrap()
+    let b = ds.next_back().unwrap()
+    println("got {} {}", a.n, b.n)
+    std.mem.drop(ds)
+    println("after iterator")
+    // for 文で全部取り出す
+    for d in [D { n: 5 }, D { n: 6 }] {
+        println("visit {}", d.n)
+    }
+    // 長さ 0 の配列
+    let empty: [0]String = []
+    println("{}", empty.into_iter().count())
+    // String の配列
+    let names = ["x".to_string(), "y".to_string(), "z".to_string()]
+    let joined: Vec[String] = names.into_iter().map(|mut s| { s.push_str("!"); s }).collect()
+    println("{:?}", joined)
+    println("size {}", std.mem.size_of[std.array.IntoIter[u64, 4]]())
+    println("end")
+}

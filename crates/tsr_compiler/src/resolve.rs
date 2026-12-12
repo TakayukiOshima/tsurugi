@@ -62,7 +62,7 @@ impl Tcx {
                 // @derive の展開（生成コードは通常の型検査・借用検査を通る）
                 let generated = derive::expand_derives(self, &ast.items, file);
                 if !generated.is_empty() {
-                    let fid = self.sm.add(format!("<derive:{}>", self.sm.file(file).path), generated.clone(), true);
+                    let fid = self.sm.add_as(format!("<derive:{}>", self.sm.file(file).path), format!("<derive:{}>", self.sm.file(file).loc_path), generated.clone(), true);
                     let gast = tsr_syntax::parse_file(&generated, fid, &self.diags);
                     self.collect_items(m, &gast.items, pi);
                 }
@@ -184,6 +184,7 @@ impl Tcx {
                     let d = self.mk_def(DefKind::Trait, &t.name, None, m, item, DefAst::Trait(t.clone()), pkg);
                     self.define(m, Ns::Type, &t.name.name, Res::Def(d), item.is_pub, t.name.span);
                     let mut data = TraitData::default();
+                    data.is_unsafe = t.is_unsafe;
                     for ti in &t.items {
                         match &ti.kind {
                             ItemKind::Fn(f) => {
@@ -238,6 +239,7 @@ impl Tcx {
                             items,
                             assoc_tys: HashMap::new(),
                             span: item.span,
+                            is_unsafe: i.is_unsafe,
                         },
                     );
                 }

@@ -1,0 +1,8 @@
+// expect: error E2036
+// §13.7 rev は DoubleEndedIterator のメソッドなので、それを実装しない反復子（順序のない HashMap の反復子）にはない
+use std.collections.HashMap
+fn main() {
+    let mut m: HashMap[i32, i32] = HashMap.new()
+    m.insert(1, 2)
+    for (k, v) in m.iter().rev() { let _ = (k, v) }
+}

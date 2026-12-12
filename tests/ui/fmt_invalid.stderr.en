@@ -1,0 +1,15 @@
+error[E2062]: argument 1 is never used in the format string
+ --> fmt_invalid.tsr:3:36
+  |
+3 |     println("{0:>8} items", total, 7)
+  |                                    ^ 
+  |
+
+error[E2061]: invalid format string: expected a precision after `.`
+ --> fmt_invalid.tsr:4:13
+  |
+4 |     println("{:5.q}", total)
+  |             ^^^^^^^^ 
+  |
+
+aborting due to 2 previous error(s)

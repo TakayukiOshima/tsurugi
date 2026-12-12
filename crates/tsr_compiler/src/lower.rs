@@ -19,7 +19,10 @@ pub struct Lowerer<'t> {
     scope: TyScope,
     body: Body,
     scopes: Vec<Vec<(String, LocalId)>>,
-    loop_depth: u32,
+    /// 囲んでいるループのラベル（内側が後ろ）
+    loops: Vec<Option<String>>,
+    /// 次に作るループに付けるラベル
+    pending_label: Option<String>,
     in_closure: u32,
 }
 
@@ -64,9 +67,10 @@ impl<'t> Lowerer<'t> {
         Lowerer {
             tcx,
             scope: tcx.scope_for(d),
-            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![] },
+            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], let_else: vec![], if_let_no_else: vec![] },
             scopes: vec![vec![]],
-            loop_depth: 0,
+            loops: vec![],
+            pending_label: None,
             in_closure: 0,
         }
     }
@@ -97,6 +101,88 @@ impl<'t> Lowerer<'t> {
     }
     fn err(&self, d: Diagnostic) {
         self.tcx.emit(d);
+    }
+    fn push_loop(&mut self) {
+        let l = self.pending_label.take();
+        self.loops.push(l);
+    }
+    /// break・continue の対象のループ（内側から何個外側か）
+    fn loop_target(&self, label: &Option<ast::Ident>, span: Span) -> u32 {
+        match label {
+            None => {
+                if self.loops.is_empty() {
+                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
+                }
+                0
+            }
+            Some(l) => match self.loops.iter().rev().position(|x| x.as_deref() == Some(l.name.as_str())) {
+                Some(i) => i as u32,
+                None => {
+                    self.err(Diagnostic::error("E1021", "resolve-undeclared-label").arg("name", &l.name).span(l.span).note("resolve-undeclared-label.note"));
+                    0
+                }
+            },
+        }
+    }
+    /// パターンが束縛する局所変数（出現順）
+    fn pat_bindings(&self, p: PatId, out: &mut Vec<LocalId>) {
+        match &self.body.pat(p).kind {
+            PatKind::Binding { local, sub } => {
+                if !out.contains(local) {
+                    out.push(*local);
+                }
+                if let Some(s) = sub {
+                    self.pat_bindings(*s, out);
+                }
+            }
+            PatKind::Tuple(ps, _) | PatKind::TupleStruct { elems: ps, .. } | PatKind::Or(ps) => {
+                for x in ps.clone() {
+                    self.pat_bindings(x, out);
+                }
+            }
+            PatKind::Struct { fields, .. } => {
+                for (_, x) in fields.clone() {
+                    self.pat_bindings(x, out);
+                }
+            }
+            PatKind::Ref(_, x) => self.pat_bindings(*x, out),
+            PatKind::Slice { prefix, rest, suffix } => {
+                let (prefix, rest, suffix) = (prefix.clone(), *rest, suffix.clone());
+                for x in prefix {
+                    self.pat_bindings(x, out);
+                }
+                if let Some(Some(r)) = rest {
+                    self.pat_bindings(r, out);
+                }
+                for x in suffix {
+                    self.pat_bindings(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// 脱糖で補う `_` の腕
+    /// let チェーンの条件を左から順に下ろす。let の束縛は今のスコープに入り、後ろの項から見える
+    fn lower_let_chain(&mut self, e: &ast::Expr) -> ExprId {
+        match &e.kind {
+            ast::ExprKind::Binary(ast::BinOp::And, a, b) => {
+                let a = self.lower_let_chain(a);
+                let b = self.lower_let_chain(b);
+                self.add(ExprKind::Binary(ast::BinOp::And, a, b), e.span)
+            }
+            ast::ExprKind::Let { pat, scrut } => {
+                let s = self.lower_expr(scrut);
+                let p = self.lower_pat(pat);
+                self.add(ExprKind::Let(p, s), e.span)
+            }
+            _ => self.lower_expr(e),
+        }
+    }
+
+    fn wild_arm(&mut self, user_pat: Span, body: ExprId, span: Span) -> Arm {
+        let w = self.add_pat(PatKind::Wild, user_pat);
+        self.body.desugared_wild.push((w, user_pat));
+        Arm { pat: w, guard: None, body, span }
     }
 
     pub fn lower_ty(&self, t: &ast::Type) -> Ty {
@@ -129,6 +215,10 @@ impl<'t> Lowerer<'t> {
                 _ => None,
             },
             ast::GenericArg::Lifetime(_) => None,
+            ast::GenericArg::Binding(n, _) => {
+                self.tcx.emit(Diagnostic::error("E2063", "typeck-binding-not-allowed").arg("name", &n.name).span(n.span));
+                None
+            }
         }
     }
 
@@ -429,6 +519,49 @@ impl<'t> Lowerer<'t> {
                 let i = self.lower_pat(inner);
                 PatKind::Ref(*mutable, i)
             }
+            ast::PatKind::Bind { name, mutable, sub } => {
+                if let ast::PatKind::Rest = sub.kind {
+                    // `name @ ..` は配列・スライスのパターンの要素としてだけ書ける
+                    self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(p.span));
+                    return self.add_pat(PatKind::Error, p.span);
+                }
+                let local = self.new_local(&name.name, *mutable, name.span);
+                let s = self.lower_pat(sub);
+                PatKind::Binding { local, sub: Some(s) }
+            }
+            ast::PatKind::Slice(elems) => {
+                let mut prefix = vec![];
+                let mut suffix = vec![];
+                let mut rest: Option<Option<PatId>> = None;
+                for e in elems {
+                    let rest_here = match &e.kind {
+                        ast::PatKind::Rest => Some(None),
+                        ast::PatKind::Bind { name, mutable, sub } if matches!(sub.kind, ast::PatKind::Rest) => {
+                            let local = self.new_local(&name.name, *mutable, name.span);
+                            Some(Some(self.add_pat(PatKind::Binding { local, sub: None }, e.span)))
+                        }
+                        _ => None,
+                    };
+                    match rest_here {
+                        Some(r) => {
+                            if rest.is_some() {
+                                self.err(Diagnostic::error("E0015", "syntax-rest-pattern-here").span(e.span));
+                            } else {
+                                rest = Some(r);
+                            }
+                        }
+                        None => {
+                            let id = self.lower_pat(e);
+                            if rest.is_some() {
+                                suffix.push(id);
+                            } else {
+                                prefix.push(id);
+                            }
+                        }
+                    }
+                }
+                PatKind::Slice { prefix, rest, suffix }
+            }
             ast::PatKind::Or(alts) => {
                 // 各選択肢は同じ名前を束縛する：最初の選択肢の束縛を後続でも共有する
                 let mark = self.scopes.last().unwrap().len();
@@ -480,6 +613,12 @@ impl<'t> Lowerer<'t> {
             PatKind::TupleStruct { elems, .. } => elems.iter().for_each(|x| self.rebind(*x, from, to)),
             PatKind::Struct { fields, .. } => fields.iter().for_each(|(_, x)| self.rebind(*x, from, to)),
             PatKind::Ref(_, x) => self.rebind(x, from, to),
+            PatKind::Slice { prefix, rest, suffix } => {
+                prefix.iter().chain(suffix.iter()).for_each(|x| self.rebind(*x, from, to));
+                if let Some(Some(r)) = rest {
+                    self.rebind(r, from, to);
+                }
+            }
             _ => {}
         }
     }
@@ -491,7 +630,47 @@ impl<'t> Lowerer<'t> {
         let mut stmts = vec![];
         for s in &b.stmts {
             match s {
-                ast::Stmt::Let { pat, ty, init, span } => {
+                ast::Stmt::Let { pat, ty, init: Some(init), els: Some(els), span } => {
+                    // let p = e else { b } は
+                    //   let (x, y) = match e { p => (x, y), _ => b }
+                    // とする。p の中の束縛は腕の中だけの変数で、外側に同名の変数を作り直す
+                    let mut init = self.lower_expr(init);
+                    if let Some(t) = ty {
+                        let t = self.lower_ty(t);
+                        let tmp = self.new_local("{let-else}", false, Span::DUMMY);
+                        let tp = self.add_pat(PatKind::Binding { local: tmp, sub: None }, init_span(&self.body, init));
+                        stmts.push(Stmt::Let { pat: tp, ty: Some(t), init: Some(init), span: *span });
+                        init = self.add(ExprKind::Local(tmp), Span::DUMMY);
+                    }
+                    self.scopes.push(vec![]);
+                    let p = self.lower_pat(pat);
+                    self.scopes.pop();
+                    let mut inner = vec![];
+                    self.pat_bindings(p, &mut inner);
+                    let e = self.lower_block(els, false);
+                    self.body.let_else.push(e);
+                    let mut outer_pats = vec![];
+                    let mut vals = vec![];
+                    for li in &inner {
+                        let ld = self.body.locals[*li as usize].clone();
+                        // 腕の中の変数は利用者に見せない（未使用・不要な mut の警告の対象外）
+                        self.body.locals[*li as usize].span = Span::DUMMY;
+                        vals.push(self.add(ExprKind::Local(*li), ld.span));
+                        let lo = self.new_local(&ld.name, ld.mutable, ld.span);
+                        outer_pats.push(self.add_pat(PatKind::Binding { local: lo, sub: None }, ld.span));
+                    }
+                    let pspan = pat.span;
+                    let (val, opat) = if vals.len() == 1 {
+                        (vals[0], outer_pats[0])
+                    } else {
+                        (self.add(ExprKind::Tuple(vals), pspan), self.add_pat(PatKind::Tuple(outer_pats, None), pspan))
+                    };
+                    let arm = Arm { pat: p, guard: None, body: val, span: pspan };
+                    let w = self.wild_arm(pspan, e, *span);
+                    let m = self.add(ExprKind::Match(init, vec![arm, w]), *span);
+                    stmts.push(Stmt::Let { pat: opat, ty: None, init: Some(m), span: *span });
+                }
+                ast::Stmt::Let { pat, ty, init, span, .. } => {
                     // 初期化式は束縛より前のスコープで解決する
                     let init = init.as_ref().map(|e| self.lower_expr(e));
                     let ty = ty.as_ref().map(|t| self.lower_ty(t));
@@ -526,6 +705,28 @@ impl<'t> Lowerer<'t> {
     }
 
     // ---------------- expressions ----------------
+
+    /// 書式文字列の中で名前で参照した変数（`{x}`・`{:w$}`）を、位置引数として後ろに追加する（§13.3）
+    fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>) {
+        let pos = match b {
+            Builtin::Assert => 1,
+            Builtin::AssertEq => 2,
+            Builtin::SizeOf | Builtin::TypeName | Builtin::Asm => return,
+            _ => 0,
+        };
+        let Some(&fe) = args.get(pos) else { return };
+        let (lit, lspan) = match &self.body.exprs[fe as usize].kind {
+            ExprKind::Lit(ast::Lit::Str(s)) => (s.clone(), self.body.exprs[fe as usize].span),
+            _ => return,
+        };
+        let Some((new_fmt, names)) = crate::fmtspec::rewrite_named(&lit, args.len() - pos - 1) else { return };
+        self.body.exprs[fe as usize].kind = ExprKind::Lit(ast::Lit::Str(new_fmt));
+        for n in names {
+            let ne = ast::Expr { kind: ast::ExprKind::Name(ast::Ident { name: n, span: lspan }), span: lspan };
+            let id = self.lower_expr(&ne);
+            args.push(id);
+        }
+    }
 
     pub fn lower_expr(&mut self, e: &ast::Expr) -> ExprId {
         use ast::ExprKind as A;
@@ -618,7 +819,8 @@ impl<'t> Lowerer<'t> {
                         && self.tcx.lookup_scope(self.scope.module, &id.name, Ns::Value).is_none()
                     {
                         if let Some(b) = Builtin::from_name(&id.name) {
-                            let args = args.iter().map(|a| self.lower_expr(a)).collect();
+                            let mut args: Vec<ExprId> = args.iter().map(|a| self.lower_expr(a)).collect();
+                            self.capture_fmt_names(b, &mut args);
                             return self.add(ExprKind::Builtin { kind: b, args }, span);
                         }
                     }
@@ -665,11 +867,68 @@ impl<'t> Lowerer<'t> {
                 let x = self.lower_expr(x);
                 ExprKind::Cast(x, self.lower_ty(t))
             }
+            A::If { cond, then, els } if is_let_chain(cond) => {
+                // let チェーン：条件の let の束縛は、後ろの項と then の中で使える
+                self.scopes.push(vec![]);
+                let c = self.lower_let_chain(cond);
+                let t = self.lower_block(then, false);
+                self.scopes.pop();
+                let e = els.as_ref().map(|x| self.lower_expr(x));
+                ExprKind::If(c, t, e)
+            }
+            A::Let { .. } => {
+                self.err(Diagnostic::error("E0017", "syntax-let-not-in-cond").span(span));
+                ExprKind::Error
+            }
             A::If { cond, then, els } => {
                 let c = self.lower_expr(cond);
                 let t = self.lower_block(then, false);
                 let e = els.as_ref().map(|x| self.lower_expr(x));
                 ExprKind::If(c, t, e)
+            }
+            A::IfLet { pat, scrut, then, els } => {
+                // if let p = e { a } else { b }  →  match e { p => a, _ => b }
+                let s = self.lower_expr(scrut);
+                self.scopes.push(vec![]);
+                let p = self.lower_pat(pat);
+                let t = self.lower_block(then, false);
+                self.scopes.pop();
+                let e = match els {
+                    Some(x) => self.lower_expr(x),
+                    None => self.add(ExprKind::Block { stmts: vec![], tail: None, unsafe_: false }, then.span.shrink_to_hi()),
+                };
+                let arm = Arm { pat: p, guard: None, body: t, span: pat.span.to(then.span) };
+                let w = self.wild_arm(pat.span, e, span);
+                let m = self.add(ExprKind::Match(s, vec![arm, w]), span);
+                if els.is_none() {
+                    self.body.if_let_no_else.push(m);
+                }
+                return m;
+            }
+            A::WhileLet { pat, scrut, body } => {
+                // loop { match e { p => body, _ => break } }
+                self.push_loop();
+                let s = self.lower_expr(scrut);
+                self.scopes.push(vec![]);
+                let p = self.lower_pat(pat);
+                let b = self.lower_block(body, false);
+                self.scopes.pop();
+                self.loops.pop();
+                let brk = self.add(ExprKind::Break(None, 0), scrut.span);
+                let arm = Arm { pat: p, guard: None, body: b, span: pat.span.to(body.span) };
+                let w = self.wild_arm(pat.span, brk, span);
+                let m = self.add(ExprKind::Match(s, vec![arm, w]), span);
+                let blk = self.add(ExprKind::Block { stmts: vec![Stmt::Expr { expr: m, semi: true }], tail: None, unsafe_: false }, span);
+                ExprKind::Loop(blk, LoopSource::While)
+            }
+            A::Labeled(label, inner) => {
+                if self.loops.iter().any(|l| l.as_deref() == Some(label.name.as_str())) {
+                    // 同じ名前のラベルの入れ子は内側が優先される（警告はしない）
+                }
+                self.pending_label = Some(label.name.clone());
+                let x = self.lower_expr(inner);
+                self.pending_label = None;
+                return x;
             }
             A::Match { scrut, arms } => {
                 let s = self.lower_expr(scrut);
@@ -685,30 +944,39 @@ impl<'t> Lowerer<'t> {
                 ExprKind::Match(s, hir_arms)
             }
             A::Loop(b) => {
-                self.loop_depth += 1;
+                self.push_loop();
                 let body = self.lower_block(b, false);
-                self.loop_depth -= 1;
+                self.loops.pop();
                 ExprKind::Loop(body, LoopSource::Loop)
             }
             A::While { cond, body } => {
                 // loop { if cond { body } else { break } }
-                self.loop_depth += 1;
-                let c = self.lower_expr(cond);
+                self.push_loop();
+                let chain = is_let_chain(cond);
+                if chain {
+                    self.scopes.push(vec![]);
+                }
+                let c = if chain { self.lower_let_chain(cond) } else { self.lower_expr(cond) };
                 let b = self.lower_block(body, false);
-                self.loop_depth -= 1;
-                let brk = self.add(ExprKind::Break(None), cond.span);
+                if chain {
+                    self.scopes.pop();
+                }
+                self.loops.pop();
+                let brk = self.add(ExprKind::Break(None, 0), cond.span);
                 let els = self.add(ExprKind::Block { stmts: vec![], tail: Some(brk), unsafe_: false }, cond.span);
                 let iff = self.add(ExprKind::If(c, b, Some(els)), span);
                 let blk = self.add(ExprKind::Block { stmts: vec![Stmt::Expr { expr: iff, semi: true }], tail: None, unsafe_: false }, span);
                 ExprKind::Loop(blk, LoopSource::While)
             }
             A::For { pat, iter, body } => {
+                let label = self.pending_label.take();
                 let it = self.lower_expr(iter);
                 self.scopes.push(vec![]);
                 let p = self.lower_pat(pat);
-                self.loop_depth += 1;
+                self.pending_label = label;
+                self.push_loop();
                 let b = self.lower_block(body, false);
-                self.loop_depth -= 1;
+                self.loops.pop();
                 self.scopes.pop();
                 ExprKind::For { pat: p, iter: it, body: b }
             }
@@ -719,18 +987,11 @@ impl<'t> Lowerer<'t> {
                 let x = self.lower_block(b, false);
                 ExprKind::Comptime(x, first)
             }
-            A::Break(v) => {
-                if self.loop_depth == 0 {
-                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
-                }
-                ExprKind::Break(v.as_ref().map(|x| self.lower_expr(x)))
+            A::Break(label, v) => {
+                let t = self.loop_target(label, span);
+                ExprKind::Break(v.as_ref().map(|x| self.lower_expr(x)), t)
             }
-            A::Continue => {
-                if self.loop_depth == 0 {
-                    self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
-                }
-                ExprKind::Continue
-            }
+            A::Continue(label) => ExprKind::Continue(self.loop_target(label, span)),
             A::Return(v) => ExprKind::Return(v.as_ref().map(|x| self.lower_expr(x))),
             A::StructLit { path, fields, base } => {
                 let (res, ty) = match self.classify(path) {
@@ -783,19 +1044,19 @@ impl<'t> Lowerer<'t> {
                 }
                 ExprKind::StructLit { res: Res::Def(d), ty: None, fields: fs, base: None }
             }
-            A::Closure { params, ret, body } => {
+            A::Closure { params, ret, body, is_move } => {
                 let first_local = self.body.locals.len() as LocalId;
                 self.scopes.push(vec![]);
                 let ps = params.iter().map(|p| (self.lower_pat(&p.pat), p.ty.as_ref().map(|t| self.lower_ty(t)))).collect();
                 let r = ret.as_ref().map(|t| self.lower_ty(t));
-                let saved = self.loop_depth;
-                self.loop_depth = 0;
+                // クロージャの中から外側のループは指せない
+                let saved = std::mem::take(&mut self.loops);
                 self.in_closure += 1;
                 let b = self.lower_expr(body);
                 self.in_closure -= 1;
-                self.loop_depth = saved;
+                self.loops = saved;
                 self.scopes.pop();
-                let id = self.add(ExprKind::Closure { params: ps, ret: r, body: b, first_local }, span);
+                let id = self.add(ExprKind::Closure { params: ps, ret: r, body: b, first_local, is_move: *is_move }, span);
                 self.body.closures.push(id);
                 return id;
             }
@@ -880,5 +1141,18 @@ pub fn lower_all(tcx: &mut Tcx) {
     }
     for (d, b) in bodies {
         tcx.hir.insert(d, Rc::new(b));
+    }
+}
+
+fn init_span(body: &Body, e: ExprId) -> Span {
+    body.expr(e).span
+}
+
+/// 条件が `&&` でつないだ項に `let p = e` を含む let チェーンか
+fn is_let_chain(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Binary(ast::BinOp::And, a, b) => is_let_chain(a) || is_let_chain(b),
+        ast::ExprKind::Let { .. } => true,
+        _ => false,
     }
 }

@@ -1,0 +1,5 @@
+// expect: error E2066
+// §8.10 self を値で受け取るメソッド
+trait Bad { fn take(self) }
+fn f(_x: &dyn Bad) {}
+fn main() {}

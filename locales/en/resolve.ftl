@@ -28,3 +28,5 @@ resolve-private = `{ $name }` is private
 resolve-private-field = field `{ $name }` of `{ $ty }` is private
 internal-missing-lang = internal error: the standard library does not define `{ $name }`
 driver-cannot-read = cannot read `{ $path }`
+resolve-undeclared-label = use of undeclared label `{ $name }`
+    .note = labels name an enclosing `loop`, `while` or `for` (for example `'outer: loop { ... break 'outer }`); a closure cannot refer to labels outside it

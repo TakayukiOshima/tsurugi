@@ -118,7 +118,10 @@ impl MoveData {
             let step = match pr {
                 Proj::Field(i, _) => *i,
                 Proj::Downcast(v) => 0x8000_0000u32 | *v,
-                Proj::Deref | Proj::Index(_) | Proj::ConstIndex(_) => return None,
+                // 配列の要素（配列・スライスのパターンが作る、長さが決まった配列の定数の添字）は1段のパス。
+                // 参照外しの先（スライス）にはここまで来ない
+                Proj::ConstIndex(i) => 0x4000_0000u32 | (*i as u32 & 0x3fff_ffff),
+                Proj::Deref | Proj::Index(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) => return None,
             };
             fields.push(step);
             let key = (p.local, fields.clone());
@@ -163,7 +166,7 @@ fn visit_operand_places(o: &Operand, f: &mut dyn FnMut(&Place)) {
 }
 fn visit_rvalue_places(rv: &Rvalue, f: &mut dyn FnMut(&Place)) {
     match rv {
-        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => visit_operand_places(o, f),
+        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) | Rvalue::VtableLoad(o, _) => visit_operand_places(o, f),
         Rvalue::BinOp(_, a, b) | Rvalue::CheckedBinOp(_, a, b) => {
             visit_operand_places(a, f);
             visit_operand_places(b, f)
@@ -512,6 +515,12 @@ pub struct Checker<'a> {
     infer_ret: Option<u32>,
     reported: HashSet<(Span, &'static str)>,
     in_progress: HashSet<DefId>,
+    /// 呼出し先の `T: 'static` 制約で 'static より長く生きることを求めた領域変数
+    static_bound: HashSet<u32>,
+    /// そのうち、Box[dyn …]・生ポインタの dyn への変換による 'static の要求（§8.10.5）
+    dyn_static: HashSet<u32>,
+    /// std.thread.scope に直接渡したクロージャの本体か
+    scope_closure: bool,
 }
 
 thread_local! {
@@ -568,9 +577,26 @@ impl<'a> Checker<'a> {
                 }
                 self.relate(ta, tb, invariant || *m == Mutbl::Mut, depth + 1);
             }
-            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+                // 引数ごとの変性（UnsafeCell・&mut の中に現れる引数は不変）
+                let inv = self.tcx.adt_invariant_params(*da);
+                for (i, (x, y)) in sa.iter().zip(sb.iter()).enumerate() {
+                    let iv = invariant || inv.get(i).copied().unwrap_or(false);
+                    match (x, y) {
+                        (GenericArg::Region(ra), GenericArg::Region(rb)) => {
+                            self.outlives(*ra, *rb);
+                            if iv {
+                                self.outlives(*rb, *ra);
+                            }
+                        }
+                        (GenericArg::Ty(ta), GenericArg::Ty(tb)) => self.relate(ta, tb, iv, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
             (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
-            (TyKind::Dyn(_, sa), TyKind::Dyn(_, sb)) => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Closure(_, _, sa), TyKind::Closure(_, _, sb)) => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Dyn(_, sa, _), TyKind::Dyn(_, sb, _)) => self.relate_substs(sa, sb, invariant, depth),
             (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Tuple(x), TyKind::Tuple(y)) => {
                 for (p, q) in x.iter().zip(y.iter()) {
@@ -597,6 +623,59 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// 型に含まれる呼出し元の型引数 T が `T: 'static` で制約されているか検査する
+    fn check_param_static(&mut self, t: &Ty, span: Span) {
+        let preds = self.tcx.all_predicates(self.owner);
+        let mut bad: Vec<String> = vec![];
+        t.walk(&mut |x| {
+            if let TyKind::Param(i, name) = x.kind() {
+                let ok = preds.iter().any(|p| matches!(p, Predicate::TypeOutlives(pt, Region::Static) if matches!(pt.kind(), TyKind::Param(j, _) if j == i)));
+                if !ok && &**name != "Self" && !bad.iter().any(|b| b == &**name) {
+                    bad.push(name.to_string());
+                }
+            }
+        });
+        for name in bad {
+            let d = Diagnostic::error("E3022", "borrowck-param-not-static")
+                .arg("name", &name)
+                .span(span)
+                .note("borrowck-param-not-static.note");
+            self.err(d, "E3022");
+        }
+    }
+
+    /// 領域 r が（outlives 制約をたどって）`T: 'static` で制約された領域に流れ込むか
+    fn flows_to_static_bound(&self, r: u32) -> bool {
+        self.flows_to(r, &self.static_bound)
+    }
+
+    /// 領域 r が `Box[dyn …]` の 'static の要求に流れ込むか
+    fn flows_to_dyn_static(&self, r: u32) -> bool {
+        self.flows_to(r, &self.dyn_static)
+    }
+
+    fn flows_to(&self, r: u32, set: &HashSet<u32>) -> bool {
+        if set.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![r];
+        while let Some(x) = stack.pop() {
+            if set.contains(&x) {
+                return true;
+            }
+            if !seen.insert(x) {
+                continue;
+            }
+            for &(a, b) in &self.rcx.constraints {
+                if a == x && b != 0 {
+                    stack.push(b);
+                }
+            }
+        }
+        false
     }
 
     fn regions_of(t: &Ty, out: &mut Vec<u32>) {
@@ -626,16 +705,18 @@ impl<'a> Checker<'a> {
                             }
                         }
                         TyKind::Tuple(v) => v.get(*i as usize).cloned().unwrap_or_else(|| erased.clone()),
+                        TyKind::Closure(..) => t.closure_upvars().and_then(|v| v.get(*i as usize).cloned()).unwrap_or_else(|| erased.clone()),
                         _ => erased.clone(),
                     };
                     variant = None;
                     r
                 }
                 Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-                Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                     TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                     _ => Ty::error(),
                 },
+                Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                 Proj::Downcast(v) => {
                     variant = Some(*v);
                     t
@@ -710,7 +791,7 @@ impl<'a> Checker<'a> {
             }
             if let TermKind::Call { func, args, dest, .. } = &blk.term().kind {
                 let loc = Loc { bb, idx: n };
-                self.call_constraints(func, args, dest, loc);
+                self.call_constraints(func, args, dest, loc, blk.term().span);
             }
         }
     }
@@ -720,6 +801,24 @@ impl<'a> Checker<'a> {
             Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
                 let t = self.operand_ty_r(o);
                 self.relate(&t, dest_ty, false, 0);
+                // トレイトオブジェクトは具体型を忘れるため、具体型の中の参照の生存期間を固定する（§8.10）：
+                // &'a dyn Tr・&'a mut dyn Tr では 'a より長く、Box[dyn Tr]・生ポインタでは 'static
+                if let Some((src, _)) = self.tcx.dyn_unsize_pointees(&t, dest_ty) {
+                    let bound = match dest_ty.kind() {
+                        TyKind::Ref(r, _, _) => *r,
+                        _ => Region::Static,
+                    };
+                    let mut rs = vec![];
+                    crate::collect::collect_regions(&src, &mut rs);
+                    for r in rs {
+                        self.outlives(r, bound);
+                        // 'static の要求で生存期間不足（E3003）になれば、E3004 は重ねない
+                        if let (Region::Var(x), Region::Static) = (r, bound) {
+                            self.static_bound.insert(x);
+                            self.dyn_static.insert(x);
+                        }
+                    }
+                }
             }
             Rvalue::Repeat(o, _) => {
                 let t = self.operand_ty_r(o);
@@ -733,6 +832,12 @@ impl<'a> Checker<'a> {
                 self.rcx.liveness_pts.push(vec![]);
                 let pty = self.place_ty_r(place);
                 let m = if *bk == BorrowKind::Shared { Mutbl::Not } else { Mutbl::Mut };
+                // `&'r T` が有効であるために、T の中のライフタイムはすべて 'r より長く生きる（関数側の implied bounds の根拠）
+                let mut inner = vec![];
+                crate::collect::collect_regions(&pty, &mut inner);
+                for x in inner {
+                    self.outlives(x, Region::Var(r));
+                }
                 let rt = Ty::mk_ref(Region::Var(r), m, pty);
                 self.relate(&rt, dest_ty, false, 0);
                 // 参照外しを経由した再借用：外側の参照より長く生存できない
@@ -762,6 +867,8 @@ impl<'a> Checker<'a> {
                 }
             }
             Rvalue::Aggregate(AggKind::Tuple, ops) => {
+                // クロージャの環境はタプルと同じに扱う
+                let dest_ty = &dest_ty.closure_env_tuple().unwrap_or_else(|| dest_ty.clone());
                 if let TyKind::Tuple(ts) = dest_ty.kind() {
                     let ts = ts.clone();
                     for (t, o) in ts.iter().zip(ops.iter()) {
@@ -790,8 +897,15 @@ impl<'a> Checker<'a> {
             tys.push(self.place_ty_r(&sub));
         }
         // 後ろから見て、参照外しごとに外側の参照の領域 ⊇ r。共有参照で止める
+        let mut through_ref = false;
         for i in (0..place.proj.len()).rev() {
             if place.proj[i] == Proj::Deref {
+                // scope のクロージャで、参照で捕捉した変数の先を借用する（`*(*env).x`）：一度だけ呼ばれるので、
+                // 環境への参照の領域は制約しない（捕捉した参照の領域だけで足りる）
+                if i == 0 && through_ref && self.scope_closure && place.local == 1 {
+                    break;
+                }
+                through_ref = true;
                 if let TyKind::Ref(rr, m, _) = tys[i].kind() {
                     let rv = self.rvar(*rr);
                     if rv != r {
@@ -808,7 +922,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn call_constraints(&mut self, func: &Operand, args: &[Operand], dest: &Place, _loc: Loc) {
+    fn call_constraints(
+        &mut self,
+        func: &Operand,
+        args: &[Operand],
+        dest: &Place,
+        _loc: Loc,
+        span: Span,
+    ) {
         let dest_ty = self.place_ty_r(dest);
         let ft = match func {
             Operand::Const(c) => c.ty.clone(),
@@ -854,6 +975,56 @@ impl<'a> Checker<'a> {
                 }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
+                // 呼出し先の `T: 'a` 制約：型引数に含まれるすべての領域が 'a より長く生きる（§7.12）
+                for p in self.tcx.all_predicates(d) {
+                    let Predicate::TypeOutlives(t, r) = p else {
+                        continue;
+                    };
+                    let t = subst(&t, &s);
+                    let r = match r {
+                        Region::Early(i) => match s.get(i as usize) {
+                            Some(GenericArg::Region(x)) => *x,
+                            _ => Region::Static,
+                        },
+                        x => x,
+                    };
+                    let mut rs = vec![];
+                    Self::regions_of(&t, &mut rs);
+                    for x in rs {
+                        self.outlives(Region::Var(x), r);
+                        if r == Region::Static {
+                            self.static_bound.insert(x);
+                        }
+                    }
+                    if r == Region::Static {
+                        self.check_param_static(&t, span);
+                    }
+                }
+                // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
+                // （`apply(|| &v[0])` の結果は v を借用している）
+                let mut cap_rs = vec![];
+                for a in s.iter() {
+                    if let GenericArg::Ty(t) = a {
+                        t.walk(&mut |x| {
+                            if let Some(ups) = x.closure_upvars() {
+                                for u in ups {
+                                    Self::regions_of(&u, &mut cap_rs);
+                                }
+                            }
+                        });
+                    }
+                }
+                if !cap_rs.is_empty() {
+                    let mut outs = vec![];
+                    Self::regions_of(&dest_ty, &mut outs);
+                    for o in outs {
+                        for i in &cap_rs {
+                            if *i != o {
+                                self.rcx.constraints.push((*i, o));
+                            }
+                        }
+                    }
+                }
                 // 推論されたシグネチャの関係（7.5）
                 if let Some(p) = params.iter().find(|p| p.infer_from_body) {
                     let rels = self.tcx.inferred_outlives_of(d);
@@ -866,9 +1037,13 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            TyKind::FnPtr(_) => {
-                // 関数ポインタ：戻り値の参照はすべての引数の参照に紐づくとみなす
+            TyKind::FnPtr(_) | TyKind::Ref(..) | TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) => {
+                // 関数ポインタ・クロージャ・Fn 境界を持つ値：戻り値の参照はすべての引数の参照と、
+                // 呼び出す値（クロージャが捕捉した参照）に紐づくとみなす
                 let mut ins = vec![];
+                if !matches!(ft.kind(), TyKind::FnPtr(_)) {
+                    Self::regions_of(&ft, &mut ins);
+                }
                 for a in args {
                     let t = self.operand_ty_r(a);
                     Self::regions_of(&t, &mut ins);
@@ -960,6 +1135,117 @@ impl Tcx {
     }
 }
 
+impl Tcx {
+    /// 構造体・列挙型の各ジェネリクス引数が不変（invariant）かどうか。
+    /// `UnsafeCell`（内部可変性の土台）の引数と、`&mut` の先に現れる引数は不変で、それ以外は共変として扱う。
+    /// 生ポインタの先は共変とみなす（`Vec`・`Box`・`Rc` を共変に保つため。不変にしたい型は UnsafeCell を使う）
+    pub fn adt_invariant_params(&self, d: DefId) -> Rc<Vec<bool>> {
+        thread_local! {
+            static CACHE: std::cell::RefCell<HashMap<DefId, Rc<Vec<bool>>>> = std::cell::RefCell::new(HashMap::new());
+        }
+        if let Some(v) = CACHE.with(|c| c.borrow().get(&d).cloned()) {
+            return v;
+        }
+        let n = self.generics_of(d).params.len();
+        // 再帰中は共変とみなす
+        CACHE.with(|c| c.borrow_mut().insert(d, Rc::new(vec![false; n])));
+        let mut inv = vec![false; n];
+        // std.thread.Scope['env] も 'env について不変（短いライフタイムの Scope に変えて、局所変数を借用するスレッドを作れないように）
+        if self.is_lang(d, "UnsafeCell") || self.is_lang(d, "ThreadScope") {
+            inv = vec![true; n];
+        } else {
+            let adt = self.adt(d);
+            for v in &adt.variants {
+                for f in &v.fields {
+                    self.mark_invariant(&f.ty, false, &mut inv);
+                }
+            }
+        }
+        let r = Rc::new(inv);
+        CACHE.with(|c| c.borrow_mut().insert(d, r.clone()));
+        r
+    }
+
+    fn mark_invariant(&self, t: &Ty, inv: bool, out: &mut Vec<bool>) {
+        let mark_r = |r: &Region, out: &mut Vec<bool>| {
+            if let Region::Early(i) = r {
+                if let Some(x) = out.get_mut(*i as usize) {
+                    *x = true;
+                }
+            }
+        };
+        match t.kind() {
+            TyKind::Param(i, _) => {
+                if inv {
+                    if let Some(x) = out.get_mut(*i as usize) {
+                        *x = true;
+                    }
+                }
+            }
+            TyKind::Ref(r, m, inner) => {
+                if inv {
+                    mark_r(r, out);
+                }
+                self.mark_invariant(inner, inv || *m == Mutbl::Mut, out);
+            }
+            TyKind::Adt(d2, s) => {
+                let v2 = self.adt_invariant_params(*d2);
+                for (k, a) in s.iter().enumerate() {
+                    let iv = inv || v2.get(k).copied().unwrap_or(false);
+                    match a {
+                        GenericArg::Ty(t) => self.mark_invariant(t, iv, out),
+                        GenericArg::Region(r) if iv => mark_r(r, out),
+                        _ => {}
+                    }
+                }
+            }
+            TyKind::Ptr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.mark_invariant(x, inv, out),
+            TyKind::Tuple(v) => v.iter().for_each(|x| self.mark_invariant(x, inv, out)),
+            TyKind::Dyn(_, s, _) => {
+                for a in s.iter() {
+                    match a {
+                        GenericArg::Ty(t) => self.mark_invariant(t, inv, out),
+                        GenericArg::Region(r) if inv => mark_r(r, out),
+                        _ => {}
+                    }
+                }
+            }
+            TyKind::Projection(..) => {
+                let mut rs = vec![];
+                crate::collect::collect_regions(t, &mut rs);
+                rs.iter().for_each(|r| mark_r(r, out));
+                t.walk(&mut |x| {
+                    if let TyKind::Param(i, _) = x.kind() {
+                        if let Some(y) = out.get_mut(*i as usize) {
+                            *y = true;
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 型 t が有効であるために必要な、普遍領域どうしの関係（a: b）を集める
+fn implied_outlives(t: &Ty, nu: u32, out: &mut HashSet<(u32, u32)>) {
+    t.walk(&mut |x| {
+        if let TyKind::Ref(Region::Var(r), _, inner) = x.kind() {
+            if *r < nu {
+                let mut rs = vec![];
+                crate::collect::collect_regions(inner, &mut rs);
+                for i in rs {
+                    if let Region::Var(i) = i {
+                        if i < nu && i != *r {
+                            out.insert((i, *r));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ================= main entry =================
 
 /// 借用検査を行い、エラーを報告する。返り値は推論されたシグネチャ（7.5）
@@ -997,6 +1283,9 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         infer_ret: None,
         reported: HashSet::new(),
         in_progress: HashSet::new(),
+        static_bound: HashSet::new(),
+        dyn_static: HashSet::new(),
+        scope_closure: false,
     };
     ck.rcx.nvars = 1;
     // 普遍領域：関数の（親を含む）ライフタイム引数
@@ -1015,6 +1304,8 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     }
     // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
     let mut closure_rels: Vec<(u32, u32)> = vec![];
+    let mut env_region: Option<u32> = None;
+    let mut scope_envs: HashSet<u32> = HashSet::new();
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
@@ -1033,12 +1324,110 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             let vs = u.1;
             (r, vs)
         };
+        let has_env = match body.kind {
+            BodyKind::Closure(e) => tcx.typeck.get(&owner).and_then(|r| r.closures.get(&e)).map(|c| !c.captures.is_empty()).unwrap_or(false),
+            _ => false,
+        };
         let mut ins = vec![];
         let mut in_rs = vec![];
         for a in body.args() {
-            let (t, rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            let (t, mut rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            // 環境への参照（&self に当たる）の領域は戻り値に紐づけない：戻り値は捕捉した参照の先は指せるが、
+            // 値で捕捉した変数（環境そのもの）は指せない。環境は呼出しの後に解放されうる
+            if has_env && a == 1 {
+                if let TyKind::Ref(Region::Var(v), _, _) = t.kind() {
+                    rs.retain(|x| x != v);
+                    env_region = Some(*v);
+                }
+            }
             ins.push(t);
             in_rs.extend(rs);
+        }
+        // スコープ付きスレッド（§7.12.9）。値で捕捉した変数（環境そのもの、env_region）は呼出しの後に
+        // 解放されうるので、どの場合も 'env より長いとはしない。
+        // 引数・捕捉した値の型に現れる Scope['env] の 'env（診断で使う）
+        if let Some(scope_d) = tcx.lang("ThreadScope") {
+            for t in &ins {
+                t.walk(&mut |x| {
+                    if let TyKind::Adt(d, ss) = x.kind() {
+                        if *d == scope_d {
+                            if let Some(GenericArg::Region(Region::Var(b))) = ss.first() {
+                                scope_envs.insert(*b);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        // std.thread.scope に直接渡したクロージャと、Scope.spawn に直接渡したクロージャは一度だけ呼ばれる
+        let (is_scope_closure, spawn_recv) = match body.kind {
+            BodyKind::Closure(e) => match tcx.typeck.get(&owner) {
+                Some(r) => (r.scope_closures.contains(&e), r.spawn_closures.get(&e).copied()),
+                None => (false, None),
+            },
+            _ => (false, None),
+        };
+        if let (Some(scope_d), true) = (tcx.lang("ThreadScope"), is_scope_closure || spawn_recv.is_some()) {
+            ck.scope_closure = true;
+            // 環境の型（クロージャ型）と、捕捉した値の型
+            let env_ty = if has_env {
+                ins.first().map(|t| match t.kind() {
+                    TyKind::Ref(_, _, inner) => inner.clone(),
+                    _ => t.clone(),
+                })
+            } else {
+                None
+            };
+            let ups: Vec<Ty> = env_ty.as_ref().and_then(|t| t.closure_upvars()).unwrap_or_default();
+            let mut up_rs = vec![];
+            for u in &ups {
+                Checker::regions_of(u, &mut up_rs);
+            }
+            // `&'a Scope['env]` を含む型について、'a と捕捉した参照は 'env より長く生きるとする
+            let mut declare = |t: &Ty, rels: &mut Vec<(u32, u32)>| {
+                t.walk(&mut |x| {
+                    if let TyKind::Ref(Region::Var(a), _, inner) = x.kind() {
+                        if let TyKind::Adt(d, ss) = inner.kind() {
+                            if *d == scope_d {
+                                if let Some(GenericArg::Region(Region::Var(b))) = ss.first() {
+                                    rels.push((*a, *b));
+                                    for u in &up_rs {
+                                        if u != b {
+                                            rels.push((*u, *b));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            };
+            if is_scope_closure {
+                // scope のクロージャ（§7.12.9）：引数 `&'a Scope['env]`。scope はこのクロージャを、捕捉した参照が有効な間に
+                // 一度だけ呼び、戻る前にすべてのスレッドを待つ
+                for t in &ins {
+                    declare(t, &mut closure_rels);
+                }
+            }
+            if let Some(recv) = spawn_recv {
+                // 入れ子のスコープ付きスレッド（§7.12.9）：`s.spawn(f)` の f が捕捉した s（`&'a Scope['env]`）。
+                // spawn は f: 'env を要求するので、f が捕捉したすべての参照と 'a は 'env より長く生きる。
+                // 別の Scope（外側の scope の s1 など）の 'env には何も仮定しない
+                let caps: Vec<crate::hir::LocalId> = match body.kind {
+                    BodyKind::Closure(e) => tcx
+                        .typeck
+                        .get(&owner)
+                        .and_then(|r| r.closures.get(&e))
+                        .map(|c| c.captures.iter().map(|c| c.local).collect())
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+                if let Some(i) = caps.iter().position(|l| *l == recv) {
+                    if let Some(t) = ups.get(i) {
+                        declare(t, &mut closure_rels);
+                    }
+                }
+            }
         }
         let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
         for o in &out_rs {
@@ -1088,8 +1477,36 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         ck.check_loans(&pts, &ends);
     }
     // 普遍領域の検査
-    let declared: HashSet<(u32, u32)> = closure_rels.iter().copied().collect();
     let nu = ck.rcx.n_universal as usize;
+    let mut declared: HashSet<(u32, u32)> = closure_rels.iter().copied().collect();
+    if is_fn {
+        // 宣言された境界 'a: 'b
+        for p in tcx.all_predicates(owner) {
+            if let Predicate::Outlives(a, b) = p {
+                declared.insert((ck.rvar(a), ck.rvar(b)));
+            }
+        }
+        // 引数の型から導かれる関係（implied bounds）：`&'r X` が有効なら、X の中のライフタイムはすべて 'r より長い。
+        // 例：`&'s Ref['a, T]` を受け取る関数では 'a: 's
+        for a in body.args() {
+            implied_outlives(&ck.local_tys[a as usize], nu as u32, &mut declared);
+        }
+        // 推移閉包
+        loop {
+            let cur: Vec<(u32, u32)> = declared.iter().copied().collect();
+            let mut changed = false;
+            for (a, b) in &cur {
+                for (c, d) in &cur {
+                    if b == c && a != d && declared.insert((*a, *d)) {
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     let mut inferred = vec![];
     for u in 1..nu {
         for v in ends[u].iter() {
@@ -1105,6 +1522,24 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
             if declared.contains(&(u as u32, v as u32)) {
                 continue;
+            }
+            // 一度だけ呼ばれるクロージャで環境そのものの領域が問題になるのは、値で捕捉した変数を借用したとき（E3021 で報告する）
+            if !quiet && scope_envs.contains(&(v as u32)) && !(ck.scope_closure && env_region == Some(u as u32)) {
+                // スコープ付きスレッドへ、'env の間有効と分からない参照を渡した（§7.12.9）
+                if let BodyKind::Closure(e) = body.kind {
+                    let span = tcx.hir[&owner].expr(e).span;
+                    let d = Diagnostic::error("E3020", "borrowck-scope-env").span(span).note("borrowck-scope-env.note");
+                    ck.err(d, "E3020");
+                    continue;
+                }
+            }
+            if !quiet && env_region == Some(u as u32) {
+                if let BodyKind::Closure(e) = body.kind {
+                    let span = tcx.hir[&owner].expr(e).span;
+                    let d = Diagnostic::error("E3021", "borrowck-closure-returns-env").span(span).note("borrowck-closure-returns-env.note");
+                    ck.err(d, "E3021");
+                    continue;
+                }
             }
             if !quiet {
                 let span = tcx.def(owner).span;
@@ -1138,11 +1573,61 @@ impl<'a> Checker<'a> {
         self.body.locals[l as usize].name.clone()
     }
 
+    /// クロージャ本体で、環境のフィールド（捕捉した変数）を指す場所の先頭：(捕捉した変数の名前, 読み飛ばす射影の数)。
+    /// `*env.i` は値で捕捉した変数、`**env.i` は参照で捕捉した変数そのもの
+    fn capture_prefix(&self, p: &Place) -> Option<(String, usize)> {
+        let BodyKind::Closure(e) = self.body.kind else { return None };
+        if p.local != 1 || p.proj.first() != Some(&Proj::Deref) {
+            return None;
+        }
+        let Some(Proj::Field(i, _)) = p.proj.get(1) else { return None };
+        let ci = self.tcx.typeck.get(&self.owner)?.closures.get(&e)?;
+        let c = ci.captures.get(*i as usize)?;
+        let name = self.tcx.hir.get(&self.owner)?.locals.get(c.local as usize)?.name.to_string();
+        let by_ref = c.mode != crate::typeck::CaptureMode::ByValue;
+        let skip = if by_ref && p.proj.get(2) == Some(&Proj::Deref) {
+            3
+        } else if by_ref {
+            return None;
+        } else {
+            2
+        };
+        Some((name, skip))
+    }
+
+    /// match のガードの中の変数（束縛への共有参照）を通した場所か
+    fn is_guard_place(&self, p: &Place) -> bool {
+        self.local_name(p.local).is_some_and(|n| n.starts_with("guard:")) && p.proj.first() == Some(&Proj::Deref)
+    }
+
     fn place_name(&self, p: &Place) -> String {
         let base = self.local_name(p.local).unwrap_or_else(|| "<temporary>".into());
         let mut s = base;
         let mut t = self.body.locals[p.local as usize].ty.clone();
-        for pr in p.proj.iter() {
+        let cap = self.capture_prefix(p);
+        // match のガードの中の変数（束縛への共有参照 `guard:x` の参照外し）は x と表示する
+        let mut skip_first = false;
+        if let Some(n) = s.strip_prefix("guard:") {
+            if p.proj.first() == Some(&Proj::Deref) {
+                s = n.to_string();
+                t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
+                skip_first = true;
+            }
+        }
+        for (k, pr) in p.proj.iter().enumerate() {
+            if skip_first && k == 0 {
+                continue;
+            }
+            if let Some((name, skip)) = &cap {
+                if k + 1 == *skip {
+                    s = name.clone();
+                    t = self.place_ty_r(&Place { local: p.local, proj: p.proj[..=k].to_vec().into() });
+                    continue;
+                }
+                if k + 1 < *skip {
+                    continue;
+                }
+            }
             match pr {
                 Proj::Deref => {
                     s = format!("*{}", s);
@@ -1159,12 +1644,23 @@ impl<'a> Checker<'a> {
                     s = format!("{}.{}", s, name);
                     t = ft.clone();
                 }
-                Proj::Index(_) | Proj::ConstIndex(_) => {
+                Proj::Index(_) | Proj::ConstIndexEnd(..) => {
                     s = format!("{}[..]", s);
                     t = match t.kind() {
                         TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                         _ => Ty::error(),
                     };
+                }
+                Proj::ConstIndex(i) => {
+                    s = format!("{}[{}]", s, i);
+                    t = match t.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                }
+                Proj::Subslice(a, b, e) => {
+                    s = format!("{}[{}..]", s, a);
+                    t = crate::mir::subslice_ty(&t, *a, *b, *e);
                 }
                 Proj::Downcast(_) => {}
             }
@@ -1275,8 +1771,15 @@ impl<'a> Checker<'a> {
     fn check_move_out(&mut self, p: &Place, span: Span) {
         // 参照外し・添字の先からはムーブできない
         let mut t = self.body.locals[p.local as usize].ty.clone();
+        // 直前の段が ManuallyDrop の中身か（長さが型引数の配列のパターンが作る一時変数。§6.2）
+        let mut in_manual = false;
         for pr in p.proj.iter() {
+            let was_manual = std::mem::replace(&mut in_manual, false);
             match pr {
+                // ManuallyDrop の中の長さが型引数の配列：パターンの各部分を1回ずつ移すだけで、配列は drop されない
+                Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) if was_manual && matches!(t.kind(), TyKind::Array(..)) => {
+                    return;
+                }
                 Proj::Deref => {
                     if matches!(t.kind(), TyKind::Ref(..)) {
                         let name = self.place_name(p);
@@ -1285,13 +1788,20 @@ impl<'a> Checker<'a> {
                             .arg("ty", self.tcx.ty_str(&place_ty(self.body, self.tcx, p)))
                             .span(span)
                             .primary_label("borrowck-move-out-of-ref.label")
-                            .note("borrowck-move-out-of-ref.note");
+                            .note(if self.is_guard_place(p) { "borrowck-guard-binding" } else { "borrowck-move-out-of-ref.note" });
                         self.err(d, "E3013");
                         return;
                     }
                     t = t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error);
                 }
-                Proj::Index(_) | Proj::ConstIndex(_) => {
+                // 長さが決まった配列の定数の添字（配列のパターン）からはムーブできる。残りの要素は個別に解放する
+                Proj::ConstIndex(_) if matches!(t.kind(), TyKind::Array(_, Const::Val(_))) => {
+                    t = match t.kind() {
+                        TyKind::Array(e, _) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                }
+                Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..) => {
                     let name = self.place_name(p);
                     let d = Diagnostic::error("E3014", "borrowck-move-out-of-index")
                         .arg("name", &name)
@@ -1302,6 +1812,7 @@ impl<'a> Checker<'a> {
                 }
                 Proj::Field(_, ft) => {
                     if let TyKind::Adt(d, _) = t.kind() {
+                        in_manual = self.tcx.is_lang(*d, "ManuallyDrop");
                         if self.tcx.drop_impl_of(*d).is_some() {
                             let dg = Diagnostic::error("E3015", "borrowck-move-out-of-drop")
                                 .arg("ty", self.tcx.def_name(*d))
@@ -1319,14 +1830,12 @@ impl<'a> Checker<'a> {
 
     fn check_place_init(&mut self, p: &Place, s: &InitState, md: &mut MoveData, ms: &HashMap<usize, Span>, span: Span, _is_move: bool) {
         let Some(mp) = md.path_of(p, false) else {
-            // 参照外しの場合、基底の変数（参照）が初期化済みか
-            let base = Place::local(p.local);
-            if p.has_deref() {
-                if let Some(bp) = md.path_of(&base, false) {
-                    if s.maybe_uninit.contains(bp) {
-                        self.report_uninit(&base, bp, s, ms, span);
-                    }
-                }
+            // 参照外し・添字の先：その手前の場所（参照・配列）全体が初期化済みでなければならない
+            // （`v[i]` は v 全体を、`(*r).x` は r を使う）
+            let k = p.proj.iter().position(|x| matches!(x, Proj::Deref | Proj::Index(_) | Proj::ConstIndexEnd(..) | Proj::Subslice(..))).unwrap_or(0);
+            let base = Place { local: p.local, proj: p.proj[..k].to_vec().into() };
+            if md.path_of(&base, false).is_some() {
+                self.check_place_init(&base, s, md, ms, span, false);
             }
             return;
         };
@@ -1404,9 +1913,15 @@ impl<'a> Checker<'a> {
     /// 可変借用・参照外し経由の書込みが許されるか。最も内側の参照外しで判定する
     fn check_mutable_place(&mut self, p: &Place, span: Span, borrow: bool) {
         let mut cur = p.clone();
+        // `&mut` の参照外しを経由したか。経由したなら、その参照を持つ変数は mut でなくてよい
+        // （`*s.p = 5`・`*r[0] = 7`：書き換えるのは参照の先で、参照そのものではない）
+        let mut through_mut_ref = false;
         loop {
             let last_deref = cur.proj.iter().rposition(|x| *x == Proj::Deref);
             let Some(i) = last_deref else {
+                if through_mut_ref {
+                    return;
+                }
                 if borrow || cur.local != p.local || cur.proj.len() != p.proj.len() || true {
                     let decl = &self.body.locals[cur.local as usize];
                     // 参照外しを経由しない可変借用：変数自体が mut である必要がある
@@ -1431,7 +1946,7 @@ impl<'a> Checker<'a> {
                     let d = Diagnostic::error("E3012", if borrow { "borrowck-borrow-through-shared" } else { "borrowck-assign-through-shared" })
                         .arg("name", &name)
                         .span(span)
-                        .note("borrowck-assign-through-shared.note");
+                        .note(if self.is_guard_place(p) { "borrowck-guard-binding" } else { "borrowck-assign-through-shared.note" });
                     self.err(d, "E3012");
                     return;
                 }
@@ -1446,6 +1961,7 @@ impl<'a> Checker<'a> {
                     if prefix.proj.is_empty() {
                         return;
                     }
+                    through_mut_ref = true;
                     cur = prefix;
                 }
             }
@@ -1530,7 +2046,11 @@ impl<'a> Checker<'a> {
             if r >= ends.len() || ends[r].is_empty() {
                 continue;
             }
-            if self.borrows_local_storage(&l.place) {
+            // `T: 'static` の制約で生存期間不足（E3003）を報告済みなら重ねない
+            if self.borrows_local_storage(&l.place)
+                && !(self.reported.contains(&(l.span, "E3003"))
+                    && (self.scope_closure || self.flows_to_static_bound(l.region)))
+            {
                 let name = self.place_name(&l.place);
                 let d = Diagnostic::error("E3004", "borrowck-escaping-local")
                     .arg("name", &name)
@@ -1585,6 +2105,15 @@ impl<'a> Checker<'a> {
             match (x, y) {
                 (Proj::Field(i, _), Proj::Field(j, _)) if i != j => return false,
                 (Proj::ConstIndex(i), Proj::ConstIndex(j)) if i != j => return false,
+                // 配列・スライスのパターンの要素どうし・残りとの重なり（照合で長さの下限を確かめてある）
+                (Proj::ConstIndexEnd(i, _), Proj::ConstIndexEnd(j, _)) if i != j => return false,
+                (Proj::ConstIndex(i), Proj::ConstIndexEnd(k, m)) | (Proj::ConstIndexEnd(k, m), Proj::ConstIndex(i)) if i + k < *m => return false,
+                (Proj::ConstIndex(i), Proj::Subslice(f, e, from_end)) | (Proj::Subslice(f, e, from_end), Proj::ConstIndex(i))
+                    if i < f || (!*from_end && i >= e) =>
+                {
+                    return false
+                }
+                (Proj::ConstIndexEnd(k, _), Proj::Subslice(_, e, true)) | (Proj::Subslice(_, e, true), Proj::ConstIndexEnd(k, _)) if k <= e => return false,
                 (Proj::Downcast(i), Proj::Downcast(j)) if i != j => return false,
                 _ => {}
             }
@@ -1740,11 +2269,24 @@ impl<'a> Checker<'a> {
                     .span(span)
                     .primary_label("borrowck-move-while-borrowed.label")
                     .label(l.span, "borrowck-mut-while-shared.borrowed-here"),
-                Access::Dead => Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
-                    .arg("name", &lname)
+                // 一時値（名前のない値）が借用されたまま解放される
+                Access::Dead if self.local_name(l.place.local).is_none() => Diagnostic::error("E3003", "borrowck-temporary-dropped")
                     .span(l.span)
-                    .primary_label("borrowck-does-not-live-long-enough.label")
-                    .label(span, "borrowck-does-not-live-long-enough.dropped"),
+                    .primary_label("borrowck-temporary-dropped.label")
+                    .label(span, "borrowck-temporary-dropped.dropped")
+                    .note("borrowck-temporary-dropped.note"),
+                Access::Dead => {
+                    let d = Diagnostic::error("E3003", "borrowck-does-not-live-long-enough")
+                        .arg("name", &lname)
+                        .span(l.span)
+                        .primary_label("borrowck-does-not-live-long-enough.label")
+                        .label(span, "borrowck-does-not-live-long-enough.dropped");
+                    if self.flows_to_dyn_static(l.region) {
+                        d.note("borrowck-dyn-static")
+                    } else {
+                        d
+                    }
+                }
             };
             let key = match kind {
                 Access::Dead => "E3003",
@@ -1755,7 +2297,8 @@ impl<'a> Checker<'a> {
                 _ => "E3016",
             };
             // 一時変数どうしの衝突は内部的なもののため、利用者の変数が関わる場合のみ報告
-            if self.local_name(place.local).is_none() && self.local_name(l.place.local).is_none() {
+            // ただし一時値が借用されたまま解放されるのは、利用者の書いた借用の誤り
+            if self.local_name(place.local).is_none() && self.local_name(l.place.local).is_none() && kind != Access::Dead {
                 continue;
             }
             self.err(d, key);
@@ -1873,7 +2416,7 @@ fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
         let t = place_ty(body, tcx, place);
         let ok = match t.kind() {
             TyKind::Adt(def, _) => tcx.drop_impl_of(*def).is_none(),
-            TyKind::Tuple(_) => true,
+            TyKind::Tuple(_) | TyKind::Closure(..) | TyKind::Array(_, Const::Val(_)) => true,
             _ => false,
         };
         if ok {
@@ -1898,11 +2441,29 @@ fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
             }
             next
         };
+        // クロージャの環境は捕捉した値のタプルとして開く
+        let t = t.closure_env_tuple().unwrap_or(t);
         match t.kind() {
             TyKind::Tuple(v) => {
                 let fs: Vec<(u32, Ty)> = v.iter().enumerate().map(|(i, x)| (i as u32, x.clone())).collect();
                 let first = chain(body, &place, fs, target);
                 body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(first), span });
+            }
+            // 一部の要素がムーブされた配列は、要素ごとの Drop に開く
+            TyKind::Array(et, Const::Val(n)) => {
+                let mut next = target;
+                if tcx.may_need_drop(et) {
+                    for i in (0..*n).rev() {
+                        let b = body.blocks.len() as BB;
+                        body.blocks.push(BlockData {
+                            stmts: vec![],
+                            term: Some(Terminator { kind: TermKind::Drop { place: place.project(Proj::ConstIndex(i)), target: next }, span }),
+                            is_unsafe: false,
+                        });
+                        next = b;
+                    }
+                }
+                body.blocks[bi as usize].term = Some(Terminator { kind: TermKind::Goto(next), span });
             }
             TyKind::Adt(def, substs) => {
                 let a = tcx.adt(*def);

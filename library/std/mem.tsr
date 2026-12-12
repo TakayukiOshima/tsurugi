@@ -31,3 +31,59 @@ pub fn take[T: std.default.Default](dest: &mut T) -> T {
 }
 
 pub fn drop[T](v: T) {}
+
+/// 中身を自動では drop しない包み（§13）。
+/// `ManuallyDrop[T]` の値がスコープを抜けても、中身の `T` の解放処理は呼ばれない。
+/// 中身は `Deref`・`DerefMut` で使え、`into_inner` で取り出すか、`ManuallyDrop.drop` で明示的に解放する
+@lang("ManuallyDrop")
+pub struct ManuallyDrop[T] {
+    value: T
+}
+
+impl[T] ManuallyDrop[T] {
+    pub fn new(value: T) -> ManuallyDrop[T] { ManuallyDrop { value: value } }
+    /// 包みを外して中身を返す（以後は普通に drop される）
+    pub fn into_inner(slot: ManuallyDrop[T]) -> T { slot.value }
+    /// 中身を読み出して返す。包みの中身はそのまま残る。
+    ///
+    /// # Safety
+    /// この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+    pub unsafe fn take(slot: &mut ManuallyDrop[T]) -> T {
+        // SAFETY: 呼出し側が、以後この中身を使わないことを保証する（# Safety）
+        std.intrinsics.ptr_read(&slot.value as *const T)
+    }
+    /// 中身をその場で drop する。
+    ///
+    /// # Safety
+    /// この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+    pub unsafe fn drop(slot: &mut ManuallyDrop[T]) {
+        // SAFETY: 呼出し側が、以後この中身を使わないことを保証する（# Safety）
+        std.intrinsics.drop_in_place(&mut slot.value as *mut T)
+    }
+}
+
+impl[T] std.ops.Deref for ManuallyDrop[T] {
+    type Target = T
+    fn deref(&self) -> &T { &self.value }
+}
+
+impl[T] std.ops.DerefMut for ManuallyDrop[T] {
+    fn deref_mut(&mut self) -> &mut T { &mut self.value }
+}
+
+impl[T: std.clone.Clone] std.clone.Clone for ManuallyDrop[T] {
+    fn clone(&self) -> ManuallyDrop[T] { ManuallyDrop.new(self.value.clone()) }
+}
+impl[T: std.default.Default] std.default.Default for ManuallyDrop[T] {
+    fn default() -> ManuallyDrop[T] { ManuallyDrop.new(std.default.Default.default()) }
+}
+impl[T: std.cmp.Eq] std.cmp.Eq for ManuallyDrop[T] {
+    fn eq(&self, other: &ManuallyDrop[T]) -> bool { self.value == other.value }
+}
+impl[T: std.fmt.Debug] std.fmt.Debug for ManuallyDrop[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("ManuallyDrop { value: ")?
+        std.fmt.Debug.fmt(&self.value, f)?
+        f.write_str(" }")
+    }
+}

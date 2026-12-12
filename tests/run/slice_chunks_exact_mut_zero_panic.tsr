@@ -1,0 +1,8 @@
+// chunks_exact_mut は大きさ 0 ならパニックする
+fn main() {
+    let mut v = [1, 2, 3].to_vec()
+    for c in v.chunks_exact_mut(2) { c[0] = 0 }
+    println("{:?}", v)
+    let n = v.len() - 3
+    v.chunks_exact_mut(n)
+}

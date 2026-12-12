@@ -1,0 +1,16 @@
+error[E2001]: 型が一致しません: `Box[dyn Fn(i64) -> i64 + Send]` が必要ですが `Box[dyn Fn(i64) -> i64]` です
+ --> dyn_fn_errors.tsr:3:72
+  |
+3 | fn widen(f: Box[dyn Fn(i64) -> i64]) -> Box[dyn Fn(i64) -> i64 + Send] { f }
+  |                                                                        ^^^^^ `Box[dyn Fn(i64) -> i64 + Send]` が必要です
+  |
+
+error[E2020]: `{closure}` はトレイト `Send` を実装していません
+ --> dyn_fn_errors.tsr:6:47
+  |
+6 |     let _b: Box[dyn FnOnce() -> i64 + Send] = Box.new(move || *r)
+  |                                               ^^^^^^^^^^^^^^^^^^^ 
+  |
+  = 注記: クロージャが捕捉した `r` の型 `Rc[i64]` が `Send` を実装していません
+
+2 件のエラーのためコンパイルを中止しました

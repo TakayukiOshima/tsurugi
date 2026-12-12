@@ -6,49 +6,140 @@ impl str {
     pub fn as_bytes(&self) -> &[]u8 { std.intrinsics.str_as_bytes(self) }
     pub fn as_ptr(&self) -> *const u8 { std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(self)) }
     pub fn to_string(&self) -> String { String.from(self) }
-    pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0 } }
+    pub fn chars(&self) -> Chars { Chars { b: self.as_bytes(), i: 0, end: self.len() } }
     pub fn bytes(&self) -> std.slice.Iter[u8] { self.as_bytes().iter() }
 
-    pub fn starts_with(&self, p: &str) -> bool {
-        let a = self.as_bytes()
-        let b = p.as_bytes()
-        b.len() <= a.len() && &a[0..b.len()] == b
+    /// パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
+    pub fn starts_with[P: Pattern](&self, mut p: P) -> bool { p.prefix_len(self).is_some() }
+    /// パターン p で終わるか
+    pub fn ends_with[P: Pattern](&self, mut p: P) -> bool { p.suffix_len(self).is_some() }
+    /// パターン p に最初に一致する位置（バイト）
+    pub fn find[P: Pattern](&self, mut p: P) -> Option[usize] {
+        match p.find_in(self, 0) {
+            Some((a, _)) => Some(a)
+            None => None
+        }
     }
-    pub fn ends_with(&self, p: &str) -> bool {
-        let a = self.as_bytes()
-        let b = p.as_bytes()
-        b.len() <= a.len() && &a[a.len() - b.len()..a.len()] == b
+    /// パターン p に最後に一致する位置（バイト）
+    pub fn rfind[P: Pattern](&self, mut p: P) -> Option[usize] {
+        match p.rfind_in(self, self.len()) {
+            Some((a, _)) => Some(a)
+            None => None
+        }
     }
-    pub fn find(&self, p: &str) -> Option[usize] {
+    pub fn contains[P: Pattern](&self, p: P) -> bool { self.find(p).is_some() }
+    /// p に一致する部分をすべて to に置き換えた新しい文字列
+    pub fn replace[P: Pattern](&self, p: P, to: &str) -> String {
+        self.replacen(p, to, usize.MAX)
+    }
+    /// p に一致する部分を先頭から n 個まで to に置き換えた新しい文字列
+    pub fn replacen[P: Pattern](&self, p: P, to: &str, n: usize) -> String {
+        let mut out = String.new()
+        let mut last = 0usize
+        let mut k = 0usize
+        for (i, m) in self.match_indices(p) {
+            if k >= n { break }
+            out.push_str(self.slice(last, i))
+            out.push_str(to)
+            last = i + m.len()
+            k += 1
+        }
+        out.push_str(self.slice(last, self.len()))
+        out
+    }
+    /// 先頭が p に一致すれば、それを取り除いた残り
+    pub fn strip_prefix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str] {
+        match p.prefix_len(self) {
+            Some(n) => Some(self.slice(n, self.len()))
+            None => None
+        }
+    }
+    /// 末尾が p に一致すれば、それを取り除いた残り
+    pub fn strip_suffix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str] {
+        match p.suffix_len(self) {
+            Some(n) => Some(self.slice(0, self.len() - n))
+            None => None
+        }
+    }
+    /// 先頭と末尾から p に一致する部分をくり返し取り除く
+    pub fn trim_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str {
+        let a = trim_start_len(self, &mut p)
+        let rest = self.slice(a, self.len())
+        let b = trim_end_len(rest, &mut p)
+        rest.slice(0, rest.len() - b)
+    }
+    /// 先頭から p に一致する部分をくり返し取り除く
+    pub fn trim_start_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str {
+        let a = trim_start_len(self, &mut p)
+        self.slice(a, self.len())
+    }
+    /// 末尾から p に一致する部分をくり返し取り除く
+    pub fn trim_end_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str {
+        let b = trim_end_len(self, &mut p)
+        self.slice(0, self.len() - b)
+    }
+    /// 最初に p に一致した位置で2つに分ける（一致した部分は含めない）
+    pub fn split_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)] {
+        match p.find_in(self, 0) {
+            Some((a, b)) => Some((self.slice(0, a), self.slice(b, self.len())))
+            None => None
+        }
+    }
+    /// 最後に p に一致した位置で2つに分ける（一致した部分は含めない）
+    pub fn rsplit_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)] {
+        match p.rfind_in(self, self.len()) {
+            Some((a, b)) => Some((self.slice(0, a), self.slice(b, self.len())))
+            None => None
+        }
+    }
+    /// 位置 i（バイト）が文字の境界か（0 と長さも境界）
+    pub fn is_char_boundary(&self, i: usize) -> bool {
+        i <= self.len() && is_char_boundary(self.as_bytes(), i)
+    }
+    /// すべての文字が ASCII か
+    pub fn is_ascii(&self) -> bool {
+        for b in self.as_bytes().iter() {
+            if *b >= 128u8 { return false }
+        }
+        true
+    }
+    /// ASCII の大文字・小文字を区別せずに等しいか
+    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
         let a = self.as_bytes()
-        let b = p.as_bytes()
-        if b.len() > a.len() { return None }
+        let b = other.as_bytes()
+        if a.len() != b.len() { return false }
         let mut i = 0usize
-        while i + b.len() <= a.len() {
-            if &a[i..i + b.len()] == b { return Some(i) }
+        while i < a.len() {
+            if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
             i += 1
         }
-        None
+        true
     }
-    pub fn contains(&self, p: &str) -> bool { self.find(p).is_some() }
-    /// from をすべて to に置き換えた新しい文字列。from が空なら元の写し
-    pub fn replace(&self, from: &str, to: &str) -> String {
-        let a = self.as_bytes()
-        let f = from.as_bytes()
-        let mut out = String.new()
-        if f.is_empty() { out.push_str(self); return out }
-        let mut i = 0usize
-        let mut start = 0usize
-        while i + f.len() <= a.len() {
-            if &a[i..i + f.len()] == f {
-                out.push_str(self.slice(start, i))
-                out.push_str(to)
-                i += f.len()
-                start = i
-            } else { i += 1 }
+    /// ASCII の小文字を大文字にした新しい文字列（ASCII 以外はそのまま）
+    pub fn to_ascii_uppercase(&self) -> String { self.to_uppercase() }
+    /// ASCII の大文字を小文字にした新しい文字列（ASCII 以外はそのまま）
+    pub fn to_ascii_lowercase(&self) -> String { self.to_lowercase() }
+    /// 文字とその位置（バイト）の組を先頭から返す反復子（末尾からも）
+    pub fn char_indices['a](&'a self) -> CharIndices['a] { CharIndices { it: self.chars() } }
+    /// 空白（ASCII の空白・タブ・改行・復帰・垂直タブ・改ページ）で区切った空でない部分を返す反復子（末尾からも）
+    pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a] {
+        SplitWhitespace { s: self, i: 0, end: self.len() }
+    }
+    /// p に一致する部分を先頭から返す反復子
+    pub fn matches['a, P: Pattern](&'a self, p: P) -> Matches['a, P] {
+        Matches { it: self.match_indices(p) }
+    }
+    /// p に一致する部分とその位置（バイト）を先頭から返す反復子
+    pub fn match_indices['a, P: Pattern](&'a self, p: P) -> MatchIndices['a, P] {
+        MatchIndices { s: self, search: 0, pat: p }
+    }
+    /// 文字数
+    pub fn char_count(&self) -> usize {
+        let mut n = 0usize
+        for b in self.as_bytes().iter() {
+            if (*b & 192u8) != 128u8 { n += 1 }
         }
-        out.push_str(self.slice(start, a.len()))
-        out
+        n
     }
 
     /// バイト位置で部分文字列を取り出す。文字の境界でなければパニック
@@ -77,11 +168,29 @@ impl str {
         while j > 0 && is_space(b[j - 1]) { j -= 1 }
         self.slice(0, j)
     }
-    pub fn split['a](&'a self, sep: &'a str) -> Split['a] {
-        Split { s: self, sep: sep, done: false }
+    /// p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
+    pub fn split['a, P: Pattern](&'a self, p: P) -> Split['a, P] {
+        Split { s: self, pos: 0, search: 0, pat: p, done: false, terminator: false }
     }
-    pub fn lines(&self) -> Split {
-        Split { s: self, sep: "\n", done: false }
+    /// split と同じだが、末尾が空の部分なら返さない（区切りを終端記号として扱う）
+    pub fn split_terminator['a, P: Pattern](&'a self, p: P) -> Split['a, P] {
+        Split { s: self, pos: 0, search: 0, pat: p, done: false, terminator: true }
+    }
+    /// p に一致する部分で区切った部分を末尾から返す反復子
+    pub fn rsplit['a, P: Pattern](&'a self, p: P) -> RSplit['a, P] {
+        RSplit { s: self, end: self.len(), search: Some(self.len()), pat: p, done: false }
+    }
+    /// 先頭から最大 n 個に区切る（最後の部分には残りをすべて含める）
+    pub fn splitn['a, P: Pattern](&'a self, n: usize, p: P) -> SplitN['a, P] {
+        SplitN { it: self.split(p), n: n }
+    }
+    /// 末尾から最大 n 個に区切る（最後の部分には残りをすべて含める）
+    pub fn rsplitn['a, P: Pattern](&'a self, n: usize, p: P) -> RSplitN['a, P] {
+        RSplitN { it: self.rsplit(p), n: n }
+    }
+    /// 行（`\n` で区切り、末尾の `\r` を取り除く）を返す反復子。最後が改行で終われば空の行は返さない
+    pub fn lines['a](&'a self) -> Lines['a] {
+        Lines { it: self.split_terminator('\n') }
     }
     pub fn parse[F: FromStr](&self) -> Result[F, F.Err] {
         FromStr.from_str(self)
@@ -135,15 +244,18 @@ impl std.cmp.Ord for str {
     }
 }
 
+@derive(Clone)
 pub struct Chars['a] {
     b: &'a []u8
+    /// まだ返していないバイトは i..end
     i: usize
+    end: usize
 }
 
 impl['a] std.iter.Iterator for Chars['a] {
     type Item = char
     fn next(&mut self) -> Option[char] {
-        if self.i >= self.b.len() { return None }
+        if self.i >= self.end { return None }
         let b0 = self.b[self.i] as u32
         let (n, init) = if b0 < 128u32 {
             (1usize, b0)
@@ -166,27 +278,426 @@ impl['a] std.iter.Iterator for Chars['a] {
     }
 }
 
-pub struct Split['a] {
-    s: &'a str
-    sep: &'a str
-    done: bool
+impl['a] std.iter.DoubleEndedIterator for Chars['a] {
+    fn next_back(&mut self) -> Option[char] {
+        if self.i >= self.end { return None }
+        // 継続バイト（0b10xxxxxx）でない位置まで戻ると、そこが末尾の文字の先頭
+        let mut s = self.end - 1
+        while s > self.i && (self.b[s] & 192u8) == 128u8 { s -= 1 }
+        let b0 = self.b[s] as u32
+        let (n, init) = if b0 < 128u32 {
+            (1usize, b0)
+        } else if b0 < 224u32 {
+            (2usize, b0 & 31u32)
+        } else if b0 < 240u32 {
+            (3usize, b0 & 15u32)
+        } else {
+            (4usize, b0 & 7u32)
+        }
+        let mut c = init
+        let mut k = 1usize
+        while k < n {
+            c = (c << 6u32) | ((self.b[s + k] as u32) & 63u32)
+            k += 1
+        }
+        self.end = s
+        // SAFETY: 文字列は正しい UTF-8 なので、末尾の文字を復号した値は有効な Unicode スカラー値である
+        Some(unsafe { std.intrinsics.transmute[u32, char](c) })
+    }
 }
 
-impl['a] std.iter.Iterator for Split['a] {
+/// 位置 i から始まる文字のバイト数（i は文字の境界）
+fn char_len_at(b: &[]u8, i: usize) -> usize {
+    let b0 = b[i]
+    if b0 < 128u8 { 1 } else if b0 < 224u8 { 2 } else if b0 < 240u8 { 3 } else { 4 }
+}
+
+/// 位置 i（文字の境界、0 より大きい）の直前の文字のバイト数
+fn char_len_before(b: &[]u8, i: usize) -> usize {
+    let mut s = i - 1
+    while s > 0 && (b[s] & 192u8) == 128u8 { s -= 1 }
+    i - s
+}
+
+fn ascii_lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+fn is_space_ext(b: u8) -> bool { is_space(b) || b == 11u8 || b == 12u8 }
+
+fn trim_start_len[P: Pattern](s: &str, p: &mut P) -> usize {
+    let mut a = 0usize
+    loop {
+        match p.prefix_len(s.slice(a, s.len())) {
+            Some(n) => {
+                if n == 0 { return a }
+                a += n
+            }
+            None => return a
+        }
+    }
+}
+
+fn trim_end_len[P: Pattern](s: &str, p: &mut P) -> usize {
+    let mut b = 0usize
+    loop {
+        match p.suffix_len(s.slice(0, s.len() - b)) {
+            Some(n) => {
+                if n == 0 { return b }
+                b += n
+            }
+            None => return b
+        }
+    }
+}
+
+/// 文字列の中を探すパターン。`&str`（部分文字列）・`char`（1文字）・`FnMut(char) -> bool`（条件を満たす1文字）・
+/// `&String`・`&&str` が実装する。空の文字列は、すべての文字の境界に長さ 0 で一致する
+pub trait Pattern {
+    /// s のバイト位置 from（文字の境界）以降で最初に一致する範囲 (始まり, 終わり)
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]
+    /// s の中で、終わりがバイト位置 to（文字の境界）以下の、最後に一致する範囲
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]
+    /// s の先頭が一致すれば、一致した長さ（バイト）
+    fn prefix_len(&mut self, s: &str) -> Option[usize]
+    /// s の末尾が一致すれば、一致した長さ（バイト）
+    fn suffix_len(&mut self, s: &str) -> Option[usize]
+}
+
+impl['b] Pattern for &'b str {
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)] {
+        let a = s.as_bytes()
+        let n = self.len()
+        if from > a.len() { return None }
+        if n == 0 { return Some((from, from)) }
+        let nb = self.as_bytes()
+        let mut i = from
+        while i + n <= a.len() {
+            if &a[i..i + n] == nb { return Some((i, i + n)) }
+            i += 1
+        }
+        None
+    }
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)] {
+        let a = s.as_bytes()
+        let n = self.len()
+        if to > a.len() { return None }
+        if n == 0 { return Some((to, to)) }
+        if n > to { return None }
+        let nb = self.as_bytes()
+        let mut i = to - n
+        loop {
+            if &a[i..i + n] == nb { return Some((i, i + n)) }
+            if i == 0 { return None }
+            i -= 1
+        }
+    }
+    fn prefix_len(&mut self, s: &str) -> Option[usize] {
+        let a = s.as_bytes()
+        let b = self.as_bytes()
+        if b.len() <= a.len() && &a[0..b.len()] == b { Some(b.len()) } else { None }
+    }
+    fn suffix_len(&mut self, s: &str) -> Option[usize] {
+        let a = s.as_bytes()
+        let b = self.as_bytes()
+        if b.len() <= a.len() && &a[a.len() - b.len()..a.len()] == b { Some(b.len()) } else { None }
+    }
+}
+
+impl['b] Pattern for &'b String {
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)] { let mut p = self.as_str(); p.find_in(s, from) }
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)] { let mut p = self.as_str(); p.rfind_in(s, to) }
+    fn prefix_len(&mut self, s: &str) -> Option[usize] { let mut p = self.as_str(); p.prefix_len(s) }
+    fn suffix_len(&mut self, s: &str) -> Option[usize] { let mut p = self.as_str(); p.suffix_len(s) }
+}
+
+impl['b, 'c] Pattern for &'b &'c str {
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)] { let mut p: &str = **self; p.find_in(s, from) }
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)] { let mut p: &str = **self; p.rfind_in(s, to) }
+    fn prefix_len(&mut self, s: &str) -> Option[usize] { let mut p: &str = **self; p.prefix_len(s) }
+    fn suffix_len(&mut self, s: &str) -> Option[usize] { let mut p: &str = **self; p.suffix_len(s) }
+}
+
+impl Pattern for char {
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)] {
+        let c = *self
+        let mut f = |x: char| x == c
+        find_char_in(s, from, &mut f)
+    }
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)] {
+        let c = *self
+        let mut f = |x: char| x == c
+        rfind_char_in(s, to, &mut f)
+    }
+    fn prefix_len(&mut self, s: &str) -> Option[usize] {
+        match s.chars().next() {
+            Some(x) => if x == *self { Some(char_len_at(s.as_bytes(), 0)) } else { None }
+            None => None
+        }
+    }
+    fn suffix_len(&mut self, s: &str) -> Option[usize] {
+        match s.chars().next_back() {
+            Some(x) => if x == *self { Some(char_len_before(s.as_bytes(), s.len())) } else { None }
+            None => None
+        }
+    }
+}
+
+impl[F: FnMut(char) -> bool] Pattern for F {
+    fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)] { find_char_in(s, from, self) }
+    fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)] { rfind_char_in(s, to, self) }
+    fn prefix_len(&mut self, s: &str) -> Option[usize] {
+        match s.chars().next() {
+            Some(x) => if self(x) { Some(char_len_at(s.as_bytes(), 0)) } else { None }
+            None => None
+        }
+    }
+    fn suffix_len(&mut self, s: &str) -> Option[usize] {
+        match s.chars().next_back() {
+            Some(x) => if self(x) { Some(char_len_before(s.as_bytes(), s.len())) } else { None }
+            None => None
+        }
+    }
+}
+
+/// s[from..] で f を満たす最初の文字の範囲
+fn find_char_in[F: FnMut(char) -> bool](s: &str, from: usize, f: &mut F) -> Option[(usize, usize)] {
+    if from > s.len() { return None }
+    let mut it = Chars { b: s.as_bytes(), i: from, end: s.len() }
+    loop {
+        let at = it.i
+        match it.next() {
+            Some(c) => if f(c) { return Some((at, it.i)) }
+            None => return None
+        }
+    }
+}
+
+/// s[..to] で f を満たす最後の文字の範囲
+fn rfind_char_in[F: FnMut(char) -> bool](s: &str, to: usize, f: &mut F) -> Option[(usize, usize)] {
+    if to > s.len() { return None }
+    let mut it = Chars { b: s.as_bytes(), i: 0, end: to }
+    loop {
+        let e = it.end
+        match it.next_back() {
+            Some(c) => if f(c) { return Some((it.end, e)) }
+            None => return None
+        }
+    }
+}
+
+/// `split`・`split_terminator` の反復子。pos は今の部分の始まり、search は次に探し始める位置
+pub struct Split['a, P] {
+    s: &'a str
+    pos: usize
+    search: usize
+    pat: P
+    done: bool
+    terminator: bool
+}
+
+impl['a, P: Pattern] Split['a, P] {
+    /// まだ返していない残り全体を返して終わる
+    fn remainder(&mut self) -> Option[&'a str] {
+        if self.done { return None }
+        self.done = true
+        let s = self.s
+        if self.terminator && self.pos == s.len() { return None }
+        Some(s.slice(self.pos, s.len()))
+    }
+}
+
+impl['a, P: Pattern] std.iter.Iterator for Split['a, P] {
     type Item = &'a str
     fn next(&mut self) -> Option[&'a str] {
         if self.done { return None }
         let s = self.s
-        match s.find(self.sep) {
-            Some(i) => {
-                let head = s.slice(0, i)
-                self.s = s.slice(i + self.sep.len(), s.len())
-                Some(head)
+        match self.pat.find_in(s, self.search) {
+            Some((a, b)) => {
+                let piece = s.slice(self.pos, a)
+                self.pos = b
+                // 長さ 0 の一致の後は、同じ位置でまた一致しないよう1文字進めて探す
+                self.search = if b > a { b } else if b < s.len() { b + char_len_at(s.as_bytes(), b) } else { s.len() + 1 }
+                Some(piece)
             }
-            None => {
-                self.done = true
-                Some(s)
+            None => self.remainder()
+        }
+    }
+}
+
+/// `rsplit` の反復子。end は今の部分の終わり、search は次に探す範囲の終わり（None なら探し終えた）
+pub struct RSplit['a, P] {
+    s: &'a str
+    end: usize
+    search: Option[usize]
+    pat: P
+    done: bool
+}
+
+impl['a, P: Pattern] RSplit['a, P] {
+    fn remainder(&mut self) -> Option[&'a str] {
+        if self.done { return None }
+        self.done = true
+        Some(self.s.slice(0, self.end))
+    }
+}
+
+impl['a, P: Pattern] std.iter.Iterator for RSplit['a, P] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        if self.done { return None }
+        let s = self.s
+        let found = match self.search {
+            Some(to) => self.pat.rfind_in(s, to)
+            None => None
+        }
+        match found {
+            Some((a, b)) => {
+                let piece = s.slice(b, self.end)
+                self.end = a
+                self.search = if a < b { Some(a) } else if a > 0 { Some(a - char_len_before(s.as_bytes(), a)) } else { None }
+                Some(piece)
             }
+            None => self.remainder()
+        }
+    }
+}
+
+/// `splitn` の反復子
+pub struct SplitN['a, P] {
+    it: Split['a, P]
+    n: usize
+}
+
+impl['a, P: Pattern] std.iter.Iterator for SplitN['a, P] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        if self.n == 0 { return None }
+        self.n -= 1
+        if self.n == 0 { self.it.remainder() } else { self.it.next() }
+    }
+}
+
+/// `rsplitn` の反復子
+pub struct RSplitN['a, P] {
+    it: RSplit['a, P]
+    n: usize
+}
+
+impl['a, P: Pattern] std.iter.Iterator for RSplitN['a, P] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        if self.n == 0 { return None }
+        self.n -= 1
+        if self.n == 0 { self.it.remainder() } else { self.it.next() }
+    }
+}
+
+/// `lines` の反復子
+pub struct Lines['a] {
+    it: Split['a, char]
+}
+
+impl['a] std.iter.Iterator for Lines['a] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        match self.it.next() {
+            Some(l) => match l.strip_suffix('\r') {
+                Some(t) => Some(t)
+                None => Some(l)
+            }
+            None => None
+        }
+    }
+}
+
+/// `char_indices` の反復子
+@derive(Clone)
+pub struct CharIndices['a] {
+    it: Chars['a]
+}
+
+impl['a] std.iter.Iterator for CharIndices['a] {
+    type Item = (usize, char)
+    fn next(&mut self) -> Option[(usize, char)] {
+        let at = self.it.i
+        match self.it.next() {
+            Some(c) => Some((at, c))
+            None => None
+        }
+    }
+}
+
+impl['a] std.iter.DoubleEndedIterator for CharIndices['a] {
+    fn next_back(&mut self) -> Option[(usize, char)] {
+        match self.it.next_back() {
+            Some(c) => Some((self.it.end, c))
+            None => None
+        }
+    }
+}
+
+/// `split_whitespace` の反復子。まだ調べていないバイトは i..end
+@derive(Clone)
+pub struct SplitWhitespace['a] {
+    s: &'a str
+    i: usize
+    end: usize
+}
+
+impl['a] std.iter.Iterator for SplitWhitespace['a] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        let b = self.s.as_bytes()
+        while self.i < self.end && is_space_ext(b[self.i]) { self.i += 1 }
+        if self.i >= self.end { return None }
+        let a = self.i
+        while self.i < self.end && !is_space_ext(b[self.i]) { self.i += 1 }
+        Some(self.s.slice(a, self.i))
+    }
+}
+
+impl['a] std.iter.DoubleEndedIterator for SplitWhitespace['a] {
+    fn next_back(&mut self) -> Option[&'a str] {
+        let b = self.s.as_bytes()
+        while self.end > self.i && is_space_ext(b[self.end - 1]) { self.end -= 1 }
+        if self.end <= self.i { return None }
+        let e = self.end
+        while self.end > self.i && !is_space_ext(b[self.end - 1]) { self.end -= 1 }
+        Some(self.s.slice(self.end, e))
+    }
+}
+
+/// `match_indices` の反復子
+pub struct MatchIndices['a, P] {
+    s: &'a str
+    search: usize
+    pat: P
+}
+
+impl['a, P: Pattern] std.iter.Iterator for MatchIndices['a, P] {
+    type Item = (usize, &'a str)
+    fn next(&mut self) -> Option[(usize, &'a str)] {
+        let s = self.s
+        match self.pat.find_in(s, self.search) {
+            Some((a, b)) => {
+                self.search = if b > a { b } else if b < s.len() { b + char_len_at(s.as_bytes(), b) } else { s.len() + 1 }
+                Some((a, s.slice(a, b)))
+            }
+            None => None
+        }
+    }
+}
+
+/// `matches` の反復子
+pub struct Matches['a, P] {
+    it: MatchIndices['a, P]
+}
+
+impl['a, P: Pattern] std.iter.Iterator for Matches['a, P] {
+    type Item = &'a str
+    fn next(&mut self) -> Option[&'a str] {
+        match self.it.next() {
+            Some((_, m)) => Some(m)
+            None => None
         }
     }
 }

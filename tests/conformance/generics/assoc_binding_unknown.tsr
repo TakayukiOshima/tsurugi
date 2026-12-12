@@ -1,0 +1,4 @@
+// expect: error E2013
+// §8.1 トレイトにない関連型は束縛できない
+fn f[I: Iterator[Elem = i32]](_it: I) {}
+fn main() {}

@@ -1,0 +1,238 @@
+//! 固定長配列 `[N]T` を作る関数と、配列のメソッド
+
+/// f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決まる（`let a: [4]usize = std.array.from_fn(|i| i * i)`）
+pub fn from_fn[T, comptime N: usize, F: FnMut(usize) -> T](mut f: F) -> [N]T {
+    // SAFETY: 未初期化の配列の要素を先頭から1回ずつ書き、すべて書いてから返す。
+    // f がパニックしても巻き戻さずに中断するので、書いていない要素を drop することはない
+    unsafe {
+        let mut out: [N]T = std.intrinsics.uninit[[N]T]()
+        let p = out.as_mut_slice().as_mut_ptr()
+        let mut i = 0usize
+        while i < N {
+            std.intrinsics.ptr_write(std.intrinsics.ptr_offset_mut(p, i), f(i))
+            i += 1
+        }
+        out
+    }
+}
+
+impl[T, comptime N: usize] [N]T {
+    pub fn is_empty(&self) -> bool { N == 0 }
+    /// 各要素を f で変換した配列（要素を先頭から順に f へ移す）
+    pub fn map[U, F: FnMut(T) -> U](self, mut f: F) -> [N]U {
+        let src = self
+        let p = src.as_slice().as_ptr()
+        // SAFETY: src の各要素を先頭から1回だけ読み出して（移して）f に渡し、src は forget するので二重に drop しない
+        let out = from_fn(|i| f(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) }))
+        std.mem.forget(src)
+        out
+    }
+    /// 各要素への参照の配列
+    pub fn each_ref['a](&'a self) -> [N]&'a T {
+        let s = self.as_slice()
+        from_fn(move |i| &s[i])
+    }
+    /// 各要素への可変参照の配列
+    pub fn each_mut['a](&'a mut self) -> [N]&'a mut T {
+        let p = self.as_mut_slice().as_mut_ptr()
+        // SAFETY: 添字 i ごとに異なる要素を指す可変参照を1つずつ作るので、可変参照は重ならない。
+        // どれも self の可変借用（'a）の間だけ有効
+        from_fn(move |i| unsafe { &mut *std.intrinsics.ptr_offset_mut(p, i) })
+    }
+    /// 2つの配列の同じ位置の要素の組の配列
+    pub fn zip[U](self, other: [N]U) -> [N](T, U) {
+        let a = self
+        let b = other
+        let pa = a.as_slice().as_ptr()
+        let pb = b.as_slice().as_ptr()
+        // SAFETY: a・b の各要素を1回だけ読み出して（移して）組にし、a・b は forget するので二重に drop しない
+        let out = from_fn(|i| unsafe { (std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pa, i)), std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pb, i))) })
+        std.mem.forget(a)
+        std.mem.forget(b)
+        out
+    }
+    /// 2つの配列をつなげた配列 `[N + M]T`（要素を移す。`[1, 2].concat([3])` は `[1, 2, 3]`）
+    pub fn concat[comptime M: usize](self, other: [M]T) -> [N + M]T {
+        let a = self
+        let b = other
+        let pa = a.as_slice().as_ptr()
+        let pb = b.as_slice().as_ptr()
+        // SAFETY: a・b の各要素を1回だけ読み出して（移して）新しい配列に入れ、a・b は forget するので二重に drop しない
+        let out = from_fn(|i| unsafe {
+            if i < N { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pa, i)) } else { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(pb, i - N)) }
+        })
+        std.mem.forget(a)
+        std.mem.forget(b)
+        out
+    }
+    /// 先頭の K 個と残りに分けた組 `([K]T, [N - K]T)`（要素を移す）。K > N ならパニックする
+    @track_caller
+    pub fn split_array[comptime K: usize](self) -> ([K]T, [N - K]T) {
+        if K > N { panic("split_array: K ({}) is greater than the array length ({})", K, N) }
+        let a = self
+        let p = a.as_slice().as_ptr()
+        // SAFETY: K <= N を確かめた。a の各要素を1回だけ読み出して（移して）どちらかの配列に入れ、a は forget する
+        let left: [K]T = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+        let right: [N - K]T = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, K + i)) })
+        std.mem.forget(a)
+        (left, right)
+    }
+    /// 要素を移した Vec
+    pub fn into_vec(self) -> Vec[T] {
+        let src = self
+        let p = src.as_slice().as_ptr()
+        let mut v = Vec.with_capacity(N)
+        let mut i = 0usize
+        while i < N {
+            // SAFETY: src の各要素を1回だけ読み出して（移して）v に入れ、src は forget するので二重に drop しない
+            v.push(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+            i += 1
+        }
+        std.mem.forget(src)
+        v
+    }
+}
+
+impl[T, comptime N: usize, comptime M: usize] [N][M]T {
+    /// 配列の配列を1つの配列 `[N * M]T` に平らにする（要素を移す。`[[1, 2], [3, 4]].flatten()` は `[1, 2, 3, 4]`）
+    pub fn flatten(self) -> [N * M]T {
+        let a = self
+        let p = a.as_slice().as_ptr() as *const T
+        // SAFETY: [N][M]T は T が N × M 個、隙間なく並んだ配置。各要素を1回だけ読み出して（移して）a は forget する
+        let out = from_fn(|i| unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(p, i)) })
+        std.mem.forget(a)
+        out
+    }
+}
+
+/// 配列を値で反復する（要素を移す。`for s in [a, b]`）。ヒープは使わない
+impl[T, comptime N: usize] std.iter.IntoIterator for [N]T {
+    type Item = T
+    type IntoIter = IntoIter[T, N]
+    fn into_iter(self) -> IntoIter[T, N] {
+        IntoIter { data: std.mem.ManuallyDrop.new(self), start: 0, end: N }
+    }
+}
+
+/// 配列の要素を値で返す反復子（`[N]T` の `into_iter`）。
+/// 配列を `ManuallyDrop` に包んで持ち、まだ返していない添字 start..end の要素だけを drop で解放する
+@lang("ArrayIntoIter")
+pub struct IntoIter[T, comptime N: usize] {
+    data: std.mem.ManuallyDrop[[N]T]
+    start: usize
+    end: usize
+}
+
+impl[T, comptime N: usize] IntoIter[T, N] {
+    fn base(&mut self) -> *mut T { self.data.as_mut_slice().as_mut_ptr() }
+    /// まだ返していない要素のスライス
+    pub fn as_slice(&self) -> &[]T { &self.data.as_slice()[self.start..self.end] }
+    /// まだ返していない要素の可変スライス
+    pub fn as_mut_slice(&mut self) -> &mut []T {
+        let (s, e) = (self.start, self.end)
+        &mut self.data.as_mut_slice()[s..e]
+    }
+}
+
+impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N] {
+    type Item = T
+    fn next(&mut self) -> Option[T] {
+        if self.start >= self.end { return None }
+        let i = self.start
+        self.start += 1
+        // SAFETY: start..end の要素は初期化済みでまだ返していない。start を進めるので二度と読まない
+        Some(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(self.base() as *const T, i)) })
+    }
+}
+
+impl[T, comptime N: usize] std.iter.DoubleEndedIterator for IntoIter[T, N] {
+    fn next_back(&mut self) -> Option[T] {
+        if self.start >= self.end { return None }
+        self.end -= 1
+        let i = self.end
+        // SAFETY: start..end の要素は初期化済みでまだ返していない。end を戻すので二度と読まない
+        Some(unsafe { std.intrinsics.ptr_read(std.intrinsics.ptr_offset(self.base() as *const T, i)) })
+    }
+}
+
+impl[T, comptime N: usize] std.ops.Drop for IntoIter[T, N] {
+    fn drop(&mut self) {
+        let p = self.base()
+        while self.start < self.end {
+            // SAFETY: start..end はまだ返していない初期化済みの要素。1つずつ1回だけ drop する
+            unsafe { std.intrinsics.drop_in_place(std.intrinsics.ptr_offset_mut(p, self.start)) }
+            self.start += 1
+        }
+    }
+}
+
+impl[T: std.clone.Clone, comptime N: usize] std.clone.Clone for IntoIter[T, N] {
+    fn clone(&self) -> IntoIter[T, N] {
+        // 返していない要素だけを複製し、先頭から詰める（残りの添字は未初期化のまま）
+        let src = self.as_slice()
+        let n = src.len()
+        // SAFETY: 先頭 n 個だけを書き、反復子は 0..n の範囲しか読まず drop もしない
+        unsafe {
+            let mut out: [N]T = std.intrinsics.uninit[[N]T]()
+            let p = out.as_mut_slice().as_mut_ptr()
+            let mut i = 0usize
+            while i < n {
+                std.intrinsics.ptr_write(std.intrinsics.ptr_offset_mut(p, i), src[i].clone())
+                i += 1
+            }
+            IntoIter { data: std.mem.ManuallyDrop.new(out), start: 0, end: n }
+        }
+    }
+}
+
+impl[T: std.fmt.Debug, comptime N: usize] std.fmt.Debug for IntoIter[T, N] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("IntoIter(")?
+        std.fmt.Debug.fmt(self.as_slice(), f)?
+        f.write_str(")")
+    }
+}
+
+impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T {
+    fn default() -> [N]T { from_fn(|_| std.default.Default.default()) }
+}
+
+impl[T, comptime N: usize] std.convert.From[[N]T] for Vec[T] {
+    fn from(a: [N]T) -> Vec[T] { a.into_vec() }
+}
+
+impl[T] []T {
+    /// 長さがちょうど N なら、同じ要素を配列 `[N]T` として見た参照（`let a: Option[&[3]i32] = s.as_array()`）
+    pub fn as_array['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        if self.len() != N { return None }
+        // SAFETY: スライスの要素は連続に並び、長さが N なので [N]T と同じ配置。借用の期間は self と同じ
+        Some(unsafe { &*(self.as_ptr() as *const [N]T) })
+    }
+    /// 長さがちょうど N なら、配列 `[N]T` として見た可変参照
+    pub fn as_mut_array['a, comptime N: usize](&'a mut self) -> Option[&'a mut [N]T] {
+        if self.len() != N { return None }
+        // SAFETY: as_array と同じ。可変借用の期間は self と同じ
+        Some(unsafe { &mut *(self.as_mut_ptr() as *mut [N]T) })
+    }
+    /// 先頭の N 個を配列として見た参照（長さが N 未満なら None）
+    pub fn first_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        if self.len() < N { return None }
+        self[0..N].as_array()
+    }
+    /// 末尾の N 個を配列として見た参照（長さが N 未満なら None）
+    pub fn last_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T] {
+        let n = self.len()
+        if n < N { return None }
+        self[n - N..n].as_array()
+    }
+}
+
+impl[T: Copy] []T {
+    /// 長さがちょうど N なら、要素をコピーした配列
+    pub fn to_array[comptime N: usize](&self) -> Option[[N]T] {
+        match self.as_array() {
+            Some(a) => Some(*a)
+            None => None
+        }
+    }
+}

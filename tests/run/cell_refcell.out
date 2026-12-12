@@ -1,0 +1,8 @@
+2 RefCell { value: ["a", "b"] }
+2 a
+true
+true
+10
+Cell { value: 1 } 10
+15
+[exit 0]

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：125 コード、137 種類のメッセージ。
+収録数：148 コード、167 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -22,8 +22,9 @@
 | E0012 | `for` の前にはトレイト名が必要です | expected a trait name before `for` |  |
 | E0013 | 範囲演算子は連続して使えません | range operators cannot be chained |  |
 | E0014 | 比較演算子は連続して使えません（`{ $a }` の後に `{ $b }`） | comparison operators cannot be chained (`{ $a }` followed by `{ $b }`) | ✓ |
-| E0015 | `..` はタプル・構造体のパターンの中でのみ使えます | `..` is only allowed inside tuple and struct patterns |  |
+| E0015 | `..` はタプル・構造体・配列のパターンの中でのみ使えます（配列のパターンでは1つまで） | `..` is only allowed inside tuple, struct and slice patterns (at most once in a slice pattern) |  |
 | E0016 | このパターンにはリテラルしか書けません | only literals can be used in this pattern |  |
+| E0017 | `let` 式は `if`・`while` の条件の中で、`&&` でつないだ項としてだけ書けます | `let` expressions are only allowed in `if` and `while` conditions, joined with `&&` |  |
 
 ## 名前解決・モジュール（E1xxx）
 
@@ -50,6 +51,7 @@
 | E1018 | 値が必要ですが、トレイト `{ $name }` が書かれています | expected a value, found trait `{ $name }` |  |
 | E1019 | `{ $name }` は非公開です | `{ $name }` is private |  |
 | E1020 | `{ $ty }` のフィールド `{ $name }` は非公開です | field `{ $name }` of `{ $ty }` is private |  |
+| E1021 | 宣言されていないラベル `{ $name }` です | use of undeclared label `{ $name }` |  |
 
 ## 型検査・トレイト（E2xxx）
 
@@ -59,6 +61,7 @@
 | E2002 | 定義のシグネチャに `_` は書けません。型を明示してください | the placeholder `_` is not allowed in item signatures; write the type explicitly |  |
 | E2003 | リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています | literal `{ $value }` out of range for `{ $ty }` ({ $min }..={ $max }) |  |
 | E2004 | 符号なし型 `{ $ty }` の値は符号反転できません | cannot negate a value of unsigned type `{ $ty }` |  |
+| E2005 | comptime 引数 { $names } の値を推論できません | cannot infer the value of comptime parameter(s) { $names } |  |
 | E2005 | 型を推論できません。型注釈を追加してください | type annotations needed: cannot infer the type here |  |
 | E2006 | `Result` の値が使われていません | unused `Result` value | ✓ |
 | E2007 | パターンが網羅されていません: `{ $pat }` が漏れています | non-exhaustive patterns: `{ $pat }` not covered | ✓ |
@@ -74,8 +77,8 @@
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
 | E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
-| E2019 | v0.1 のクロージャは局所変数 `{ $name }` を捕捉できません | closures cannot capture the local variable `{ $name }` in v0.1 |  |
-| E2019 | `dyn Trait`（トレイトオブジェクト）は v0.1 では未対応です。ジェネリクス（`fn f[T: Trait](x: &T)`）か列挙型を使ってください | `dyn Trait` (trait objects) is not supported yet in v0.1; use generics (`fn f[T: Trait](x: &T)`) or an enum |  |
+| E2019 | `dyn` のライフタイム境界は `'static` 以外は未対応です | a lifetime bound other than `'static` is not supported on `dyn` yet |  |
+| E2019 | `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |
 | E2022 | 型 `{ $ty }` にフィールド `{ $name }` がありません | no field `{ $name }` on type `{ $ty }` |  |
@@ -112,9 +115,31 @@
 | E2050 | `@derive` は構造体と列挙型にのみ付けられます | `@derive` can only be applied to structs and enums |  |
 | E2051 | `{ $name }` は derive できません（対応: { $list }） | cannot derive `{ $name }` (supported: { $list }) |  |
 | E2052 | トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています | conflicting implementations of trait `{ $trait }` for type `{ $ty }` |  |
+| E2054 | `{ $name }` を捕捉するクロージャは関数ポインタに変換できません | a closure that captures `{ $name }` cannot be converted to a function pointer |  |
+| E2055 | `FnMut` のクロージャを共有参照を通して呼び出すことはできません | cannot call a `FnMut` closure through a shared reference |  |
+| E2056 | `FnOnce` のクロージャを参照を通して呼び出すことはできません | cannot call a `FnOnce` closure through a reference |  |
+| E2057 | トレイト `Fn`・`FnMut`・`FnOnce` を手で実装することはできません | the traits `Fn`, `FnMut` and `FnOnce` cannot be implemented manually |  |
+| E2058 | `let ... else` の `else` ブロックは、最後まで実行されて終わってはいけません | the `else` block of `let ... else` must not finish normally | ✓ |
+| E2059 | `{ $ty }` の参照先は変更できません：`Deref` は実装していますが `DerefMut` は実装していません | cannot modify the value behind `{ $ty }`: it implements `Deref` but not `DerefMut` | ✓ |
 | E2060 | 最初の引数は書式文字列のリテラルである必要があります | the first argument must be a format string literal |  |
 | E2061 | 書式文字列が正しくありません: { $detail } | invalid format string: { $detail } |  |
 | E2062 | 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です | format string has { $holes } placeholder(s) but { $args } argument(s) were given |  |
+| E2062 | 引数 { $index } を参照していますが、引数は { $args } 個です（位置は 0 から数えます） | invalid reference to argument { $index } (there are { $args } argument(s); positions start at 0) |  |
+| E2062 | 引数 { $index } が書式文字列で使われていません | argument { $index } is never used in the format string |  |
+| E2063 | 関連型の束縛 `{ $name } = …` は境界の中でのみ書けます | associated type binding `{ $name } = …` is only allowed in a trait bound |  |
+| E2064 | 関連型 `{ $name }` を2回以上束縛しています | associated type `{ $name }` is bound more than once |  |
+| E2065 | `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています | `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }` |  |
+| E2066 | トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません | the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`) |  |
+| E2067 | トレイト `{ $trait }` の実装は unsafe です。`unsafe impl` と書き、それが健全である理由を `// SAFETY:` コメントに書いてください | the trait `{ $trait }` is unsafe to implement; write `unsafe impl` and state why it is sound in a `// SAFETY:` comment |  |
+| E2067 | トレイト `{ $trait }` は unsafe ではありません。この impl から `unsafe` を外してください | the trait `{ $trait }` is not unsafe; remove `unsafe` from this impl |  |
+| E2067 | 固有の impl は `unsafe` にできません | an inherent impl cannot be `unsafe` |  |
+| E2068 | `static` は複数のスレッドから同時に使われうるため、その型 `{ $ty }` は `Share` を実装する必要があります | the type `{ $ty }` of a `static` must implement `Share`, because a `static` can be used from several threads at once |  |
+| E2069 | 配列・スライスのパターンは配列とスライスにのみ使えます（`{ $ty }` には使えません） | slice patterns can only match arrays and slices, not `{ $ty }` |  |
+| E2070 | このパターンには少なくとも { $found } 個の要素が要りますが、配列の長さは { $expected } です | this pattern needs at least { $found } element(s), but the array has { $expected } |  |
+| E2071 | スライスの残り（`[]T`）は値では束縛できません。参照を通して照合すると `&[]T` として束縛できます | the rest of a slice (`[]T`) cannot be bound by value; match through a reference to bind it as `&[]T` |  |
+| E2072 | 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください | the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation |  |
+| E2073 | 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です | mismatched array lengths: expected `{ $expected }`, found `{ $found }` |  |
+| E2074 | comptime 引数 { $name } が実装の対象の型 `{ $ty }` から決まりません | comptime parameter(s) { $name } are not determined by the implemented type `{ $ty }` |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 
@@ -123,6 +148,7 @@
 | E3001 | ムーブ済みの値 `{ $name }` が使われています | use of moved value: `{ $name }` | ✓ |
 | E3002 | `{ $name }` は共有借用されているため、可変借用できません | cannot borrow `{ $name }` as mutable because it is also borrowed as immutable | ✓ |
 | E3003 | `{ $name }` の生存期間が足りません | `{ $name }` does not live long enough | ✓ |
+| E3003 | 借用されている一時値が解放されます | temporary value dropped while borrowed | ✓ |
 | E3004 | 局所変数 `{ $name }` への参照は返せません | cannot return a reference to local data `{ $name }` | ✓ |
 | E3005 | 初期化前の変数 `{ $name }` が使われています | used binding `{ $name }` before it is initialized | ✓ |
 | E3006 | `{ $name }` は借用されているためムーブできません | cannot move out of `{ $name }` because it is borrowed |  |
@@ -142,6 +168,9 @@
 | E3017 | `{ $name }` を同時に2回可変借用することはできません | cannot borrow `{ $name }` as mutable more than once at a time | ✓ |
 | E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
 | E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
+| E3020 | このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません | this closure passes captured references to a scoped thread, but they are not known to live as long as the scope | ✓ |
+| E3021 | クロージャは値で捕捉した変数への参照を返せません | a closure cannot return a reference to a variable it captured by value |  |
+| E3022 | 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります | the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here |  |
 
 ## コンパイル時評価（E4xxx）
 
@@ -181,6 +210,7 @@
 | W0001 | 変数 `{ $name }` は使われていません | unused variable: `{ $name }` |  |
 | W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
 | W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
+| W0004 | `if let`・`while let`・`let ... else` のパターンが反駁不能です | irrefutable pattern in `if let`, `while let` or `let ... else` |  |
 | W0010 | unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません | unsafe function `{ $name }` has no `# Safety` section in its documentation comment |  |
 | W0020 | 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください | operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval` |  |
 

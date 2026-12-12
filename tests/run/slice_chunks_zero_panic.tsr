@@ -1,0 +1,7 @@
+// スライスの windows・chunks は大きさ 0 でパニックし、呼出し側の位置を報告する（§13.6、@track_caller）
+fn main() {
+    let v: Vec[i32] = [1, 2, 3].to_vec()
+    println("{}", v.windows(3).count())
+    let n = v.chunks(0).count()
+    println("unreachable {}", n)
+}

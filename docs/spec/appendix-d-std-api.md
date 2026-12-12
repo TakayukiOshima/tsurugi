@@ -18,11 +18,11 @@ pub use std.string.String
 pub use std.boxed.Box
 pub use std.rc.Rc
 pub use std.clone.Clone
-pub use std.marker.Copy
+pub use std.marker.{Copy, Send, Share}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
-pub use std.ops.Drop
-pub use std.iter.{Iterator, IntoIterator}
+pub use std.ops.{Drop, Fn, FnMut, FnOnce}
+pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, FromIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr
@@ -50,8 +50,115 @@ pub enum Option[T]
 - `pub fn as_ref(&self) -> Option[&T]`
 - `pub fn as_mut(&mut self) -> Option[&mut T]`
 - `pub fn take(&mut self) -> Option[T]`
-- `pub fn map[U](self, f: fn(T) -> U) -> Option[U]`
-- `pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U]`
+- `pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Option[U]`
+- `pub fn and_then[U, F: FnOnce(T) -> Option[U]](self, f: F) -> Option[U]`
+- `pub fn unwrap_or_else[F: FnOnce() -> T](self, f: F) -> T` — None なら f の結果を返す（f は必要なときだけ呼ばれる）
+- `pub fn filter[P: FnOnce(&T) -> bool](self, p: P) -> Option[T]` — p が true を返す Some だけを残す
+
+**`impl[T] Option[T]`**
+
+- `pub fn map_or[U, F: FnOnce(T) -> U](self, default: U, f: F) -> U` — Some(v) なら f(v)、None なら default
+- `pub fn map_or_else[U, D: FnOnce() -> U, F: FnOnce(T) -> U](self, d: D, f: F) -> U` — Some(v) なら f(v)、None なら d()（d は必要なときだけ呼ばれる）
+- `pub fn ok_or_else[E, F: FnOnce() -> E](self, f: F) -> Result[T, E]` — None なら f() の値で Err にする
+- `pub fn and[U](self, other: Option[U]) -> Option[U]` — 両方 Some なら other、どちらかが None なら None
+- `pub fn or(self, other: Option[T]) -> Option[T]` — Some ならそのまま、None なら other
+- `pub fn or_else[F: FnOnce() -> Option[T]](self, f: F) -> Option[T]` — Some ならそのまま、None なら f() の値（f は必要なときだけ呼ばれる）
+- `pub fn xor(self, other: Option[T]) -> Option[T]` — ちょうど一方だけが Some ならそれを、そうでなければ None
+- `pub fn is_some_and[F: FnOnce(T) -> bool](self, f: F) -> bool` — Some で、中身について f が true を返すか
+- `pub fn is_none_or[F: FnOnce(T) -> bool](self, f: F) -> bool` — None か、中身について f が true を返すか
+- `pub fn zip[U](self, other: Option[U]) -> Option[(T, U)]` — 両方 Some なら組にする
+- `pub fn inspect[F: FnOnce(&T)](self, f: F) -> Option[T]` — Some なら中身を f に参照で渡し、そのまま返す
+- `pub fn insert(&mut self, value: T) -> &mut T` — value を入れ、それへの可変参照を返す（前の値は drop する）
+- `pub fn get_or_insert(&mut self, value: T) -> &mut T` — None なら value を入れ、中身への可変参照を返す
+- `pub fn get_or_insert_with[F: FnOnce() -> T](&mut self, f: F) -> &mut T` — None なら f() の値を入れ、中身への可変参照を返す（f は必要なときだけ呼ばれる）
+- `pub fn replace(&mut self, value: T) -> Option[T]` — value を入れ、前の値を返す
+- `pub fn take_if[F: FnOnce(&mut T) -> bool](&mut self, f: F) -> Option[T]` — Some で中身について f が true を返すときだけ取り出し、self を None にする
+- `pub fn iter(&self) -> Iter[T]` — 中身への参照を0個か1個返す反復子
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, T]` — 中身への可変参照を0個か1個返す反復子
+
+**`impl['a, T: std.marker.Copy] Option[&'a T]`**
+
+- `pub fn copied(self) -> Option[T]` — Option[&T] を、中身をコピーした Option[T] にする
+
+**`impl['a, T: std.clone.Clone] Option[&'a T]`**
+
+- `pub fn cloned(self) -> Option[T]` — Option[&T] を、中身を複製した Option[T] にする
+
+**`impl['a, T: std.clone.Clone] Option[&'a mut T]`**
+
+- `pub fn cloned(self) -> Option[T]` — Option[&mut T] を、中身を複製した Option[T] にする
+
+**`impl[T] Option[Option[T]]`**
+
+- `pub fn flatten(self) -> Option[T]` — 入れ子の Option を1段にする
+
+**`impl[T, E] Option[Result[T, E]]`**
+
+- `pub fn transpose(self) -> Result[Option[T], E]` — Option[Result[T, E]] を Result[Option[T], E] にする（None は Ok(None)）
+
+**`impl[T, U] Option[(T, U)]`**
+
+- `pub fn unzip(self) -> (Option[T], Option[U])` — Option[(T, U)] を (Option[T], Option[U]) に分ける
+
+```tsurugi
+pub struct Iter['a, T]
+```
+Option.iter の反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct IterMut['a, T]
+```
+Option.iter_mut の反復子
+
+**`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Option の中身を0個か1個、値で返す反復子
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for Option[T]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a Option[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = Iter['a, T]`
+- `fn into_iter(self) -> Iter['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut Option[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = IterMut['a, T]`
+- `fn into_iter(self) -> IterMut['a, T]`
 
 **`impl[T: std.default.Default] Option[T]`**
 
@@ -80,8 +187,109 @@ pub enum Result[T, E]
 - `pub fn err(self) -> Option[E]`
 - `pub fn unwrap_or(self, default: T) -> T`
 - `pub fn as_ref(&self) -> Result[&T, &E]`
-- `pub fn map[U](self, f: fn(T) -> U) -> Result[U, E]`
-- `pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F]`
+- `pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Result[U, E]`
+- `pub fn map_err[G, F: FnOnce(E) -> G](self, f: F) -> Result[T, G]`
+- `pub fn and_then[U, F: FnOnce(T) -> Result[U, E]](self, f: F) -> Result[U, E]`
+- `pub fn unwrap_or_else[F: FnOnce(E) -> T](self, f: F) -> T` — Err なら f(e) の結果を返す
+
+**`impl[T, E] Result[T, E]`**
+
+- `pub fn as_mut(&mut self) -> Result[&mut T, &mut E]`
+- `pub fn map_or[U, F: FnOnce(T) -> U](self, default: U, f: F) -> U` — Ok(v) なら f(v)、Err なら default
+- `pub fn map_or_else[U, D: FnOnce(E) -> U, F: FnOnce(T) -> U](self, d: D, f: F) -> U` — Ok(v) なら f(v)、Err(e) なら d(e)
+- `pub fn and[U](self, other: Result[U, E]) -> Result[U, E]` — Ok なら other、Err ならその Err
+- `pub fn or[G](self, other: Result[T, G]) -> Result[T, G]` — Ok ならそのまま、Err なら other
+- `pub fn or_else[G, F: FnOnce(E) -> Result[T, G]](self, f: F) -> Result[T, G]` — Ok ならそのまま、Err(e) なら f(e) の値（f は必要なときだけ呼ばれる）
+- `pub fn is_ok_and[F: FnOnce(T) -> bool](self, f: F) -> bool` — Ok で、中身について f が true を返すか
+- `pub fn is_err_and[F: FnOnce(E) -> bool](self, f: F) -> bool` — Err で、中身について f が true を返すか
+- `pub fn inspect[F: FnOnce(&T)](self, f: F) -> Result[T, E]` — Ok なら中身を f に参照で渡し、そのまま返す
+- `pub fn inspect_err[F: FnOnce(&E)](self, f: F) -> Result[T, E]` — Err なら中身を f に参照で渡し、そのまま返す
+- `pub fn iter(&self) -> Iter[T]` — Ok の中身への参照を0個か1個返す反復子
+- `pub fn iter_mut['a](&'a mut self) -> IterMut['a, T]` — Ok の中身への可変参照を0個か1個返す反復子
+
+**`impl[T: std.default.Default, E] Result[T, E]`**
+
+- `pub fn unwrap_or_default(self) -> T` — Ok なら中身、Err なら T の既定値
+
+**`impl[T: std.fmt.Debug, E] Result[T, E]`**
+
+- `@track_caller pub fn expect_err(self, msg: &str) -> E` — Err の中身を取り出す。Ok なら msg と中身を示してパニックする
+
+**`impl['a, T: std.marker.Copy, E] Result[&'a T, E]`**
+
+- `pub fn copied(self) -> Result[T, E]` — Result[&T, E] を、中身をコピーした Result[T, E] にする
+
+**`impl['a, T: std.clone.Clone, E] Result[&'a T, E]`**
+
+- `pub fn cloned(self) -> Result[T, E]` — Result[&T, E] を、中身を複製した Result[T, E] にする
+
+**`impl[T, E] Result[Result[T, E], E]`**
+
+- `pub fn flatten(self) -> Result[T, E]` — 入れ子の Result を1段にする
+
+**`impl[T, E] Result[Option[T], E]`**
+
+- `pub fn transpose(self) -> Option[Result[T, E]]` — Result[Option[T], E] を Option[Result[T, E]] にする（Ok(None) は None）
+
+```tsurugi
+pub struct Iter['a, T]
+```
+Result.iter の反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct IterMut['a, T]
+```
+Result.iter_mut の反復子
+
+**`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Result の Ok の中身を0個か1個、値で返す反復子（Err の中身は drop する）
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T, E] std.iter.IntoIterator for Result[T, E]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+**`impl['a, T, E] std.iter.IntoIterator for &'a Result[T, E]`**
+
+- `type Item = &'a T`
+- `type IntoIter = Iter['a, T]`
+- `fn into_iter(self) -> Iter['a, T]`
+
+**`impl['a, T, E] std.iter.IntoIterator for &'a mut Result[T, E]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = IterMut['a, T]`
+- `fn into_iter(self) -> IterMut['a, T]`
 
 **`impl[T: std.fmt.Debug, E] Result[T, E]`**
 
@@ -178,6 +386,16 @@ pub fn min[T: Ord](a: T, b: T) -> T
 
 - `fn cmp(&self, other: &(A, B)) -> Ordering`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Reverse[T](pub T)
+```
+順序を逆にする包み。`BinaryHeap[Reverse[T]]` は最小値から取り出すヒープになる
+
+**`impl[T: Ord] Ord for Reverse[T]`**
+
+- `fn cmp(&self, other: &Reverse[T]) -> Ordering`
+
 ## `std.clone`
 
 ```tsurugi
@@ -199,7 +417,7 @@ pub trait Clone
 - `fn clone(&self) -> Self`
 
 - `impl['a, T] std.marker.Copy for &'a T {}`
-**`impl[T: std.marker.Copy, comptime N: usize] Clone for [N]T`**
+**`impl[T: Clone, comptime N: usize] Clone for [N]T`**
 
 - `fn clone(&self) -> [N]T`
 
@@ -222,6 +440,16 @@ pub trait Clone
 ```tsurugi
 pub trait Copy: std.clone.Clone
 ```
+
+```tsurugi
+pub unsafe trait Send
+```
+値の所有権を別のスレッドへ移してよい型（§7.12）。 明示的な実装がなければ構造的に判定される：すべてのフィールドが Send なら Send。 生ポインタは Send でない。`&T` は T: Share のとき Send
+
+```tsurugi
+pub unsafe trait Share
+```
+共有参照 `&T` を複数のスレッドから同時に使ってよい型（§7.12）。 明示的な実装がなければ構造的に判定される：すべてのフィールドが Share なら Share。 生ポインタと `UnsafeCell` は Share でない
 
 ## `std.default`
 
@@ -262,11 +490,34 @@ pub trait Drop
 - `fn drop(&mut self)`
 
 ```tsurugi
+pub trait FnOnce[Args, R]
+```
+値で1回だけ呼び出せる（捕捉した値を消費してよい）。`FnOnce(A, B) -> R` は `FnOnce[(A, B), R]` の糖衣構文 実装はコンパイラが与える：クロージャ・関数・関数ポインタと、それらへの参照
+
+```tsurugi
+pub trait FnMut[Args, R]: FnOnce[Args, R]
+```
+可変参照を通して何度でも呼び出せる（捕捉した値を書き換えてよい）
+
+```tsurugi
+pub trait Fn[Args, R]: FnMut[Args, R]
+```
+共有参照を通して何度でも呼び出せる
+
+```tsurugi
 pub trait Deref
 ```
+参照外し `*x` と、メソッド呼出し・フィールドアクセス・型強制での自動的な参照外し
 
 - `type Target`
 - `fn deref(&self) -> &Self.Target`
+
+```tsurugi
+pub trait DerefMut: Deref
+```
+可変な場所としての参照外し（`*x = v`、`x.push(…)` など）。 実装しない型（`Rc` など）の中身は、参照外しを通して変更できない（E2059）
+
+- `fn deref_mut(&mut self) -> &mut Self.Target`
 
 ```tsurugi
 pub trait Index[Idx]
@@ -361,6 +612,76 @@ pub struct RangeFull
 
 - `pub fn contains(&self, v: &T) -> bool`
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Bound[T]
+```
+範囲の端（BTreeMap.range などで使う）
+
+```tsurugi
+pub trait RangeBounds[T]
+```
+範囲の両端を返す。`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..` が実装する
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for Range[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeInclusive[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeFrom[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeTo[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeToInclusive[T]`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for RangeFull`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+**`impl[T] RangeBounds[T] for (Bound[T], Bound[T])`**
+
+- `fn start_bound(&self) -> Bound[&T]`
+- `fn end_bound(&self) -> Bound[&T]`
+
+```tsurugi
+pub trait Try
+```
+成功の値を取り出せるか、途中で止めるべき失敗かを表す型（`Option`・`Result`）。`Iterator.try_fold`・`try_for_each` が使う
+
+- `type Output`
+- `fn from_output(v: Self.Output) -> Self` — 成功の値から作る（Some(v)・Ok(v)）
+- `fn branch(self) -> Result[Self.Output, Self]` — 成功なら Ok(値)、失敗なら Err(そのまま返す値)
+
+**`impl[T] Try for Option[T]`**
+
+- `type Output = T`
+- `fn from_output(v: T) -> Option[T]`
+- `fn branch(self) -> Result[T, Option[T]]`
+
+**`impl[T, E] Try for Result[T, E]`**
+
+- `type Output = T`
+- `fn from_output(v: T) -> Result[T, E]`
+- `fn branch(self) -> Result[T, Result[T, E]]`
+
 ## `std.iter`
 
 反復子
@@ -380,11 +701,102 @@ pub trait Iterator
 - `fn step_by(self, step: usize) -> StepBy[Self]`
 - `fn zip[U: Iterator](self, other: U) -> Zip[Self, U]`
 - `fn to_vec(mut self) -> Vec[Self.Item]`
-- `fn map[B](self, f: fn(Self.Item) -> B) -> Map[Self, B]`
-- `fn filter(self, f: fn(&Self.Item) -> bool) -> Filter[Self]`
-- `fn fold[B](mut self, init: B, f: fn(B, Self.Item) -> B) -> B`
-- `fn any(&mut self, f: fn(Self.Item) -> bool) -> bool`
-- `fn all(&mut self, f: fn(Self.Item) -> bool) -> bool`
+- `fn map[B, F: FnMut(Self.Item) -> B](self, f: F) -> Map[Self, F]` — 各要素に f を適用する反復子
+- `fn filter[P: FnMut(&Self.Item) -> bool](self, p: P) -> Filter[Self, P]` — p が true を返す要素だけを返す反復子
+- `fn fold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B`
+- `fn for_each[F: FnMut(Self.Item)](mut self, mut f: F)`
+- `fn any[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
+- `fn all[F: FnMut(Self.Item) -> bool](&mut self, mut f: F) -> bool`
+- `fn find[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — p が true を返す最初の要素
+- `fn collect[B: FromIterator[Self.Item]](self) -> B` — 要素を集めて B（`Vec`・`String`・`HashMap` などの `FromIterator[Self.Item]` を実装する型）を作る。 B は受け取る側の型か `collect[B]()` で決める
+- `fn sum[S: Sum[Self.Item]](self) -> S` — 要素の合計（`Sum[Self.Item]` を実装する型。整数・浮動小数点数とその参照）。空なら 0。 整数のオーバーフローは `+` と同じく検査する
+- `fn product[P: Product[Self.Item]](self) -> P` — 要素の積（`Product[Self.Item]` を実装する型）。空なら 1
+- `fn chain[U: IntoIterator[Item = Self.Item]](self, other: U) -> Chain[Self, U.IntoIter]` — 自分の要素を返し終えたら other の要素を返す反復子
+- `fn filter_map[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> FilterMap[Self, F]` — f が Some(y) を返した要素の y だけを返す反復子（filter と map を1度に行う）
+- `fn flat_map[U: IntoIterator, F: FnMut(Self.Item) -> U](self, f: F) -> FlatMap[Self, U, F]` — 各要素に f を適用し、返された反復子（`IntoIterator`）の要素を順に返す反復子
+- `fn flatten(self) -> Flatten[Self, Self.Item] where Self.Item: IntoIterator` — 要素がそれぞれ反復子（`IntoIterator`）のとき、その要素を順に返す反復子
+- `fn take_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> TakeWhile[Self, P]` — p が true を返す間だけ要素を返し、最初に false になった要素で終わる反復子（その要素は捨てる）
+- `fn skip_while[P: FnMut(&Self.Item) -> bool](self, p: P) -> SkipWhile[Self, P]` — p が true を返す先頭の要素を飛ばし、最初に false になった要素から後をすべて返す反復子
+- `fn peekable(self) -> Peekable[Self]` — 次の要素を取り出さずに覗ける反復子（`peek`・`peek_mut`・`next_if`・`next_if_eq`）
+- `fn max(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord` — 最大の要素。等しい最大が複数あれば最後のもの。空なら None
+- `fn min(mut self) -> Option[Self.Item] where Self.Item: std.cmp.Ord` — 最小の要素。等しい最小が複数あれば最初のもの。空なら None
+- `fn max_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item]` — 比較関数で最大の要素（等しければ最後のもの）
+- `fn min_by[F: FnMut(&Self.Item, &Self.Item) -> std.cmp.Ordering](mut self, mut cmp: F) -> Option[Self.Item]` — 比較関数で最小の要素（等しければ最初のもの）
+- `fn max_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最大の要素（等しければ最後のもの）
+- `fn min_by_key[K: std.cmp.Ord, F: FnMut(&Self.Item) -> K](mut self, mut f: F) -> Option[Self.Item]` — f の値が最小の要素（等しければ最初のもの）
+- `fn position[P: FnMut(Self.Item) -> bool](&mut self, mut p: P) -> Option[usize]` — p が true を返す最初の要素の位置
+- `fn reduce[F: FnMut(Self.Item, Self.Item) -> Self.Item](mut self, mut f: F) -> Option[Self.Item]` — 最初の要素を初期値として f で畳み込む。空なら None
+- `fn find_map[B, F: FnMut(Self.Item) -> Option[B]](&mut self, mut f: F) -> Option[B]` — f が Some を返す最初の値
+- `fn partition[B: std.default.Default + Extend[Self.Item], F: FnMut(&Self.Item) -> bool](mut self, mut f: F) -> (B, B)` — f が true を返す要素と false を返す要素に分ける（順序は保つ）
+- `fn unzip[A, Z, FA: std.default.Default + Extend[A], FZ: std.default.Default + Extend[Z]](mut self) -> (FA, FZ) where Self: Iterator[Item = (A, Z)]` — 組の反復子を、1つ目の並びと2つ目の並びに分ける
+- `fn scan[St, B, F: FnMut(&mut St, Self.Item) -> Option[B]](self, init: St, f: F) -> Scan[Self, St, F]` — 状態 st を持ち回りながら要素を写す。f が None を返すと終わる
+- `fn inspect[F: FnMut(&Self.Item)](self, f: F) -> Inspect[Self, F]` — 各要素を f に参照で渡してから、そのまま返す
+- `fn map_while[B, F: FnMut(Self.Item) -> Option[B]](self, f: F) -> MapWhile[Self, F]` — f が Some を返す間だけ、その値を返す（最初の None で終わる）
+- `fn fuse(self) -> Fuse[Self]` — 一度 None を返したら、その後も None だけを返す
+- `fn cycle(self) -> Cycle[Self] where Self: std.clone.Clone` — 終わったら最初からくり返す（反復子を複製して使う）。空なら何も返さない
+- `fn try_fold[B, R: std.ops.Try[Output = B], F: FnMut(B, Self.Item) -> R](&mut self, init: B, mut f: F) -> R` — f が失敗（None・Err）を返したらそこで止めてそれを返す fold
+- `fn try_for_each[R: std.ops.Try[Output = ()], F: FnMut(Self.Item) -> R](&mut self, mut f: F) -> R` — f が失敗（None・Err）を返したらそこで止めてそれを返す for_each
+- `fn by_ref(&mut self) -> &mut Self` — 反復子を可変で借りる。借りた側で進めた分は元の反復子でも進んでいる
+- `fn copied['a, T: 'a + std.marker.Copy](self) -> Copied['a, Self, T] where Self: Iterator[Item = &'a T]` — 参照の要素をコピーした値にする
+- `fn cloned['a, T: 'a + std.clone.Clone](self) -> Cloned['a, Self, T] where Self: Iterator[Item = &'a T]` — 参照の要素を複製した値にする
+- `fn eq[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item]` — 2つの並びが同じ長さで、要素がすべて等しいか
+- `fn ne[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Eq, J.IntoIter: Iterator[Item = Self.Item]` — eq の否定
+- `fn cmp[J: IntoIterator[Item = Self.Item]](mut self, other: J) -> std.cmp.Ordering where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]` — 2つの並びを辞書式に比べる（短い方が先に尽きたら小さい）
+- `fn lt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn le[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn gt[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn ge[J: IntoIterator[Item = Self.Item]](self, other: J) -> bool where Self.Item: std.cmp.Ord, J.IntoIter: Iterator[Item = Self.Item]`
+- `fn is_sorted(mut self) -> bool where Self.Item: std.cmp.Ord` — 要素が昇順（隣どうしが a <= b）に並んでいるか
+- `fn is_sorted_by[F: FnMut(&Self.Item, &Self.Item) -> bool](mut self, mut f: F) -> bool` — 隣どうしの組すべてについて f(前, 後) が true か
+- `fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(Self.Item) -> K](self, f: F) -> bool` — key の値が昇順に並んでいるか
+
+**`impl['a, I: Iterator] Iterator for &'a mut I`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl['a, I: DoubleEndedIterator] DoubleEndedIterator for &'a mut I`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub trait Extend[A]
+```
+反復子の要素を1つずつ足して集まりを広げる（`partition`・`unzip` が使う）
+
+- `fn extend_one(&mut self, item: A)`
+
+```tsurugi
+pub trait DoubleEndedIterator: Iterator
+```
+末尾からも要素を取り出せる反復子。`next` と `next_back` は同じ並びの両端から取り、出会ったら終わる
+
+- `fn next_back(&mut self) -> Option[Self.Item]` — 末尾の要素を取り出す
+- `fn rev(self) -> Rev[Self]` — 逆順に返す反復子
+- `fn nth_back(&mut self, n: usize) -> Option[Self.Item]` — 末尾から n 個飛ばした要素
+- `fn rfind[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — 末尾から探して、p が true を返す最初の要素
+- `fn rfold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B` — 末尾から畳み込む
+
+```tsurugi
+pub trait FromIterator[A]
+```
+反復子の要素から値を作る（`Iterator.collect` が使う）
+
+- `fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self`
+
+```tsurugi
+pub trait Sum[A]
+```
+反復子の要素の合計を作る（`Iterator.sum` が使う）
+
+- `fn sum[I: Iterator[Item = A]](it: I) -> Self`
+
+```tsurugi
+pub trait Product[A]
+```
+反復子の要素の積を作る（`Iterator.product` が使う）
+
+- `fn product[I: Iterator[Item = A]](it: I) -> Self`
 
 ```tsurugi
 pub trait IntoIterator
@@ -394,7 +806,14 @@ pub trait IntoIterator
 - `type IntoIter`
 - `fn into_iter(self) -> Self.IntoIter`
 
+**`impl[I: Iterator] IntoIterator for I`**
+
+- `type Item = I.Item`
+- `type IntoIter = I`
+- `fn into_iter(self) -> I`
+
 ```tsurugi
+@derive(Clone)
 pub struct Enumerate[I]
 ```
 
@@ -404,6 +823,7 @@ pub struct Enumerate[I]
 - `fn next(&mut self) -> Option[(usize, I.Item)]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Take[I]
 ```
 
@@ -413,6 +833,7 @@ pub struct Take[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Skip[I]
 ```
 
@@ -422,6 +843,7 @@ pub struct Skip[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct StepBy[I]
 ```
 
@@ -431,6 +853,7 @@ pub struct StepBy[I]
 - `fn next(&mut self) -> Option[I.Item]`
 
 ```tsurugi
+@derive(Clone)
 pub struct Zip[A, B]
 ```
 
@@ -440,22 +863,264 @@ pub struct Zip[A, B]
 - `fn next(&mut self) -> Option[(A.Item, B.Item)]`
 
 ```tsurugi
-pub struct Map[I: Iterator, B]
+pub struct Map[I, F]
 ```
 
-**`impl[I: Iterator, B] Iterator for Map[I, B]`**
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F]`**
 
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
 ```tsurugi
-pub struct Filter[I: Iterator]
+pub struct Filter[I, P]
 ```
 
-**`impl[I: Iterator] Iterator for Filter[I]`**
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P]`**
 
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> B] DoubleEndedIterator for Map[I, F]`**
+
+- `fn next_back(&mut self) -> Option[B]`
+
+**`impl[I: DoubleEndedIterator, P: FnMut(&I.Item) -> bool] DoubleEndedIterator for Filter[I, P]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Rev[I]
+```
+`Iterator.rev` の反復子
+
+**`impl[I: DoubleEndedIterator] Iterator for Rev[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Rev[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Chain[A, B]
+```
+`Iterator.chain` の反復子。返し終えた側は None にして、二度と next を呼ばない
+
+**`impl[A: Iterator, B: Iterator[Item = A.Item]] Iterator for Chain[A, B]`**
+
+- `type Item = A.Item`
+- `fn next(&mut self) -> Option[A.Item]`
+
+**`impl[A: DoubleEndedIterator, B: DoubleEndedIterator[Item = A.Item]] DoubleEndedIterator for Chain[A, B]`**
+
+- `fn next_back(&mut self) -> Option[A.Item]`
+
+**`impl[T] FromIterator[T] for Vec[T]`**
+
+- `fn from_iter[I: IntoIterator[Item = T]](items: I) -> Vec[T]`
+
+**`impl[A, V: FromIterator[A]] FromIterator[Option[A]] for Option[V]`**
+
+- `fn from_iter[I: IntoIterator[Item = Option[A]]](items: I) -> Option[V]`
+
+**`impl[A, E, V: FromIterator[A]] FromIterator[Result[A, E]] for Result[V, E]`**
+
+- `fn from_iter[I: IntoIterator[Item = Result[A, E]]](items: I) -> Result[V, E]`
+
+```tsurugi
+pub struct FilterMap[I, F]
+```
+`Iterator.filter_map` の反復子
+
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for FilterMap[I, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+**`impl[I: DoubleEndedIterator, B, F: FnMut(I.Item) -> Option[B]] DoubleEndedIterator for FilterMap[I, F]`**
+
+- `fn next_back(&mut self) -> Option[B]`
+
+```tsurugi
+pub struct FlatMap[I, U: IntoIterator, F]
+```
+`Iterator.flat_map` の反復子。front は前から、back は後ろから展開中の内側の反復子。 外側を使い切ったら it を None にする
+
+**`impl[I: Iterator, U: IntoIterator, F: FnMut(I.Item) -> U] Iterator for FlatMap[I, U, F] where U.IntoIter: Iterator[Item = U.Item]`**
+
+- `type Item = U.Item`
+- `fn next(&mut self) -> Option[U.Item]`
+
+**`impl[I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I.Item) -> U] DoubleEndedIterator for FlatMap[I, U, F] where U.IntoIter: DoubleEndedIterator[Item = U.Item]`**
+
+- `fn next_back(&mut self) -> Option[U.Item]`
+
+```tsurugi
+pub struct Flatten[I, U: IntoIterator]
+```
+`Iterator.flatten` の反復子 （U は外側の要素の型）
+
+**`impl[I: Iterator[Item = U], U: IntoIterator] Iterator for Flatten[I, U] where U.IntoIter: Iterator[Item = U.Item]`**
+
+- `type Item = U.Item`
+- `fn next(&mut self) -> Option[U.Item]`
+
+**`impl[I: DoubleEndedIterator[Item = U], U: IntoIterator] DoubleEndedIterator for Flatten[I, U] where U.IntoIter: DoubleEndedIterator[Item = U.Item]`**
+
+- `fn next_back(&mut self) -> Option[U.Item]`
+
+```tsurugi
+pub struct TakeWhile[I, P]
+```
+`Iterator.take_while` の反復子。一度 false になったら、それ以降は元の反復子を進めない
+
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct SkipWhile[I, P]
+```
+`Iterator.skip_while` の反復子
+
+**`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for SkipWhile[I, P]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct Peekable[I: Iterator]
+```
+`Iterator.peekable` の反復子。peeked は覗いた結果（Some(None) は「終わりを覗いた」）
+
+**`impl[I: Iterator] Peekable[I]`**
+
+- `pub fn peek(&mut self) -> Option[&I.Item]` — 次の要素の参照を、取り出さずに返す
+- `pub fn peek_mut(&mut self) -> Option[&mut I.Item]` — 次の要素の可変参照を、取り出さずに返す（書き換えると、次の next はその値を返す）
+- `pub fn next_if[F: FnOnce(&I.Item) -> bool](&mut self, f: F) -> Option[I.Item]` — 次の要素が f を満たせば取り出して返し、満たさなければ取り出さずに None を返す
+
+**`impl[I: Iterator] Peekable[I] where I.Item: std.cmp.Eq`**
+
+- `pub fn next_if_eq(&mut self, want: &I.Item) -> Option[I.Item]` — 次の要素が want と等しければ取り出して返す
+
+**`impl[I: Iterator] Iterator for Peekable[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Peekable[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+**`impl[T] Extend[T] for Vec[T]`**
+
+- `fn extend_one(&mut self, item: T)`
+
+**`impl Extend[char] for String`**
+
+- `fn extend_one(&mut self, item: char)`
+
+**`impl['a] Extend[&'a str] for String`**
+
+- `fn extend_one(&mut self, item: &'a str)`
+
+**`impl Extend[String] for String`**
+
+- `fn extend_one(&mut self, item: String)`
+
+```tsurugi
+pub struct Scan[I, St, F]
+```
+`scan` の反復子
+
+**`impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Scan[I, St, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+```tsurugi
+pub struct Inspect[I, F]
+```
+`inspect` の反復子
+
+**`impl[I: Iterator, F: FnMut(&I.Item)] Iterator for Inspect[I, F]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator, F: FnMut(&I.Item)] DoubleEndedIterator for Inspect[I, F]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+pub struct MapWhile[I, F]
+```
+`map_while` の反復子
+
+**`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for MapWhile[I, F]`**
+
+- `type Item = B`
+- `fn next(&mut self) -> Option[B]`
+
+```tsurugi
+@derive(Clone)
+pub struct Fuse[I]
+```
+`fuse` の反復子。元の反復子が None を返したら手放す
+
+**`impl[I: Iterator] Iterator for Fuse[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+**`impl[I: DoubleEndedIterator] DoubleEndedIterator for Fuse[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Cycle[I]
+```
+`cycle` の反復子。orig は最初の状態の複製
+
+**`impl[I: Iterator + std.clone.Clone] Iterator for Cycle[I]`**
+
+- `type Item = I.Item`
+- `fn next(&mut self) -> Option[I.Item]`
+
+```tsurugi
+@derive(Clone)
+pub struct Copied['a, I, T]
+```
+`copied` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+
+**`impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: 'a + std.marker.Copy, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Copied['a, I, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+```tsurugi
+@derive(Clone)
+pub struct Cloned['a, I, T]
+```
+`cloned` の反復子（_t は要素の型を表すだけの大きさ 0 の欄）
+
+**`impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: 'a + std.clone.Clone, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Cloned['a, I, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 ## `std.mem`
 
@@ -489,6 +1154,43 @@ pub fn take[T: std.default.Default](dest: &mut T) -> T
 ```tsurugi
 pub fn drop[T](v: T)
 ```
+
+```tsurugi
+pub struct ManuallyDrop[T]
+```
+中身を自動では drop しない包み（§13）。 `ManuallyDrop[T]` の値がスコープを抜けても、中身の `T` の解放処理は呼ばれない。 中身は `Deref`・`DerefMut` で使え、`into_inner` で取り出すか、`ManuallyDrop.drop` で明示的に解放する
+
+**`impl[T] ManuallyDrop[T]`**
+
+- `pub fn new(value: T) -> ManuallyDrop[T]`
+- `pub fn into_inner(slot: ManuallyDrop[T]) -> T` — 包みを外して中身を返す（以後は普通に drop される）
+- `pub unsafe fn take(slot: &mut ManuallyDrop[T]) -> T` — 中身を読み出して返す。包みの中身はそのまま残る。  # Safety この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+- `pub unsafe fn drop(slot: &mut ManuallyDrop[T])` — 中身をその場で drop する。  # Safety この後、同じ包みの中身を再び使ったり、取り出したり、drop したりしないこと（二重解放になる）。
+
+**`impl[T] std.ops.Deref for ManuallyDrop[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.DerefMut for ManuallyDrop[T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for ManuallyDrop[T]`**
+
+- `fn clone(&self) -> ManuallyDrop[T]`
+
+**`impl[T: std.default.Default] std.default.Default for ManuallyDrop[T]`**
+
+- `fn default() -> ManuallyDrop[T]`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for ManuallyDrop[T]`**
+
+- `fn eq(&self, other: &ManuallyDrop[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for ManuallyDrop[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ## `std.ptr`
 
@@ -567,12 +1269,28 @@ pub type Result = std.result.Result[(), Error]
 pub struct Formatter
 ```
 
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Alignment
+```
+揃え（`{:<}`・`{:^}`・`{:>}`）
+
 **`impl Formatter`**
 
 - `pub fn new() -> Formatter`
 - `pub fn write_str(&mut self, s: &str) -> Result`
 - `pub fn write_char(&mut self, c: char) -> Result`
 - `pub fn as_str(&self) -> &str`
+- `pub fn width(&self) -> Option[usize]` — 幅（`{:8}`）
+- `pub fn precision(&self) -> Option[usize]` — 精度（`{:.2}`）
+- `pub fn fill(&self) -> char` — 埋め文字（既定は空白）
+- `pub fn align(&self) -> Option[Alignment]` — 揃え。指定がなければ None
+- `pub fn sign_plus(&self) -> bool` — `+` フラグ：0 以上の数にも符号を付ける
+- `pub fn alternate(&self) -> bool` — `#` フラグ：別の形式（`0x` などの接頭辞、整形した Debug）
+- `pub fn sign_aware_zero_pad(&self) -> bool` — `0` フラグ：符号・接頭辞の後ろを 0 で埋める
+- `pub fn pad(&mut self, s: &str) -> Result` — 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
+- `pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize` — 穴の書式化の開始：指定を設定し、出力の開始位置を返す
+- `pub fn end_arg(&mut self, start: usize)` — 穴の書式化の終了：`{:#?}` の整形と、幅に合わせた埋め・揃えを行い、指定を消す
 
 ```tsurugi
 pub trait Display
@@ -683,8 +1401,101 @@ pub fn fmt_hex(v: u64, f: &mut Formatter) -> Result
 ```
 
 ```tsurugi
+pub fn fmt_radix(v: u128, radix: u32, upper: bool, f: &mut Formatter) -> Result
+```
+整数の16進・2進・8進表記（`{:x}`・`{:X}`・`{:b}`・`{:o}`）。負の数は2の補数のビット列で表す。 `#` フラグで接頭辞（0x・0b・0o）を付ける
+
+```tsurugi
 pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result
 ```
+浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
+
+```tsurugi
+pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result
+```
+指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現
+
+```tsurugi
+pub trait LowerHex
+```
+`{:x}`：小文字の16進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait UpperHex
+```
+`{:X}`：大文字の16進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait Binary
+```
+`{:b}`：2進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait Octal
+```
+`{:o}`：8進表記
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait LowerExp
+```
+`{:e}`：指数表記（小文字の e）
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait UpperExp
+```
+`{:E}`：指数表記（大文字の E）
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: LowerHex] LowerHex for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: UpperHex] UpperHex for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Binary] Binary for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: Octal] Octal for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: LowerExp] LowerExp for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl['a, T: UpperExp] UpperExp for &'a T`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl LowerExp for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl UpperExp for f64`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl LowerExp for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
+**`impl UpperExp for f32`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
 
 **`impl Display for f64`**
 
@@ -788,21 +1599,124 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `pub fn split_at(&self, mid: usize) -> (&[]T, &[]T)`
 - `pub fn split_at_mut(&mut self, mid: usize) -> (&mut []T, &mut []T)`
 
+**`impl[T] []T`**
+
+- `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（安定）
+
 **`impl[T: std.cmp.Eq] []T`**
 
 - `pub fn contains(&self, x: &T) -> bool`
 
 **`impl[T] []T`**
 
-- `pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering)` — 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
 
 **`impl[T: std.clone.Clone] []T`**
 
 - `pub fn to_vec(&self) -> Vec[T]`
 
+**`impl[T] []T`**
+
+- `@track_caller pub fn windows['a](&'a self, n: usize) -> Windows['a, T]` — 長さ n の連続した部分スライスを、1つずつずらしながら先頭から返す反復子（重なりあり）。 長さが n 未満なら何も返さない。n が 0 ならパニック
+- `@track_caller pub fn chunks['a](&'a self, n: usize) -> Chunks['a, T]` — 長さ n ずつに区切った部分スライスを先頭から返す反復子（重なりなし）。最後の1つは n より短いことがある。 n が 0 ならパニック
+
+**`impl[T] []T`**
+
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]` — 添字 i の要素の可変参照（範囲外なら None）
+- `pub fn first_mut(&mut self) -> Option[&mut T]`
+- `pub fn last_mut(&mut self) -> Option[&mut T]`
+- `pub fn split_first['a](&'a self) -> Option[(&'a T, &'a []T)]` — 先頭の要素と残り
+- `pub fn split_last['a](&'a self) -> Option[(&'a T, &'a []T)]` — 末尾の要素と残り
+- `pub fn split_first_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)]` — 先頭の要素と残り（可変）
+- `pub fn split_last_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)]` — 末尾の要素と残り（可変）
+- `@track_caller pub fn swap_with_slice(&mut self, other: &mut []T)` — 同じ長さの other と要素を入れ替える。長さが違えばパニック
+- `pub fn binary_search_by[F: FnMut(&T) -> std.cmp.Ordering](&self, mut f: F) -> Result[usize, usize]` — 昇順に並んだスライスを、f（要素と探す値の比較）で2分探索する。見つかれば Ok(位置)、なければ Err(挿入位置)
+- `pub fn binary_search_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, b: &K, mut key: F) -> Result[usize, usize]` — key の値が昇順に並んだスライスで、key の値が b の要素を2分探索する
+- `pub fn partition_point[P: FnMut(&T) -> bool](&self, mut pred: P) -> usize` — pred が true の要素が前に、false の要素が後ろに並んだスライスで、最初の false の位置
+- `@track_caller pub fn select_nth_unstable_by['a, F: FnMut(&T, &T) -> std.cmp.Ordering](&'a mut self, index: usize, mut cmp: F) -> (&'a mut []T, &'a mut T, &'a mut []T)` — 添字 index に、並べ替えたときにそこへ来る要素を置き、前に小さい（以下の）要素、後ろに大きい（以上の）要素を集める。 (前の部分, その要素, 後ろの部分) を返す。平均 O(n)。index が範囲外ならパニック
+- `@track_caller pub fn select_nth_unstable_by_key['a, K: std.cmp.Ord, F: FnMut(&T) -> K](&'a mut self, index: usize, mut key: F) -> (&'a mut []T, &'a mut T, &'a mut []T)` — key の値で select_nth_unstable する
+- `pub fn split['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitPred['a, T, P]` — pred が true を返す要素で区切った部分スライスを先頭から返す反復子（区切りの要素は含めない）
+- `pub fn rsplit['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> std.iter.Rev[SplitPred['a, T, P]]` — split と同じ区切りで、末尾から返す反復子
+- `pub fn splitn['a, P: FnMut(&T) -> bool](&'a self, n: usize, pred: P) -> SplitNPred['a, T, P]` — split と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `@track_caller pub fn chunks_exact['a](&'a self, n: usize) -> ChunksExact['a, T]` — 長さちょうど n の部分スライスを先頭から返す反復子。最後の n に満たない部分は remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks['a](&'a self, n: usize) -> RChunks['a, T]` — 末尾から n ずつに区切った部分スライスを返す反復子。最後の1つ（先頭側）は n より短いことがある。n が 0 ならパニック
+- `@track_caller pub fn chunks_mut['a](&'a mut self, n: usize) -> ChunksMut['a, T]` — chunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+- `@track_caller pub fn chunks_exact_mut['a](&'a mut self, n: usize) -> ChunksExactMut['a, T]` — chunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks_mut['a](&'a mut self, n: usize) -> RChunksMut['a, T]` — rchunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+- `@track_caller pub fn rchunks_exact['a](&'a self, n: usize) -> RChunksExact['a, T]` — 末尾から長さちょうど n の部分スライスを返す反復子。先頭側の n に満たない部分は remainder() で得る。n が 0 ならパニック
+- `@track_caller pub fn rchunks_exact_mut['a](&'a mut self, n: usize) -> RChunksExactMut['a, T]` — rchunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+- `pub fn split_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitMut['a, T, P]` — split と同じ区切りの、可変な部分スライスを返す反復子
+- `pub fn rsplit_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> std.iter.Rev[SplitMut['a, T, P]]` — split_mut と同じ区切りで、末尾から返す反復子
+- `pub fn splitn_mut['a, P: FnMut(&T) -> bool](&'a mut self, n: usize, pred: P) -> SplitNMut['a, T, P]` — split_mut と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn split_inclusive['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitInclusive['a, T, P]` — pred が true を返す要素を、その前の部分の末尾に含めて区切る反復子（空のスライスなら何も返さない）
+- `pub fn split_inclusive_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitInclusiveMut['a, T, P]` — split_inclusive と同じ区切りの、可変な部分スライスを返す反復子
+- `pub fn chunk_by['a, P: FnMut(&T, &T) -> bool](&'a self, pred: P) -> ChunkBy['a, T, P]` — 隣どうしの組について pred(前, 後) が true の間を1つの部分にまとめて返す反復子（`[1, 1, 2, 3, 3]` を `==` で → `[1, 1]`・`[2]`・`[3, 3]`）
+- `pub fn chunk_by_mut['a, P: FnMut(&T, &T) -> bool](&'a mut self, pred: P) -> ChunkByMut['a, T, P]` — chunk_by と同じ区切りの、可変な部分スライスを返す反復子
+
+**`impl[T: std.cmp.Ord] []T`**
+
+- `pub fn is_sorted(&self) -> bool` — 昇順（隣どうしが a <= b）に並んでいるか
+- `@track_caller pub fn select_nth_unstable['a](&'a mut self, index: usize) -> (&'a mut []T, &'a mut T, &'a mut []T)` — select_nth_unstable_by の T: Ord の版
+
+**`impl[T] []T`**
+
+- `pub fn is_sorted_by[F: FnMut(&T, &T) -> bool](&self, mut f: F) -> bool` — 隣どうしの組すべてについて f(前, 後) が true か
+- `pub fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, mut key: F) -> bool` — key の値が昇順に並んでいるか
+
+**`impl[T: std.cmp.Eq] []T`**
+
+- `pub fn ends_with(&self, p: &[]T) -> bool` — 末尾が p と等しいか
+- `pub fn strip_prefix['a](&'a self, p: &[]T) -> Option[&'a []T]` — 先頭が p と等しければ残り
+- `pub fn strip_suffix['a](&'a self, p: &[]T) -> Option[&'a []T]` — 末尾が p と等しければ残り
+
+**`impl[T: std.marker.Copy] []T`**
+
+- `@track_caller pub fn copy_from_slice(&mut self, src: &[]T)` — 同じ長さの src の要素をコピーする。長さが違えばパニック
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `@track_caller pub fn clone_from_slice(&mut self, src: &[]T)` — 同じ長さの src の要素を複製して置き換える（古い要素は drop する）。長さが違えばパニック
+- `pub fn repeat(&self, n: usize) -> Vec[T]` — n 回くり返してつなげた Vec
+
+**`impl[T: std.clone.Clone] []Vec[T]`**
+
+- `pub fn concat(&self) -> Vec[T]`
+- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+
+**`impl['b, T: std.clone.Clone] []&'b []T`**
+
+- `pub fn concat(&self) -> Vec[T]`
+- `pub fn join(&self, sep: &[]T) -> Vec[T]`
+
+**`impl['b] []&'b str`**
+
+- `pub fn concat(&self) -> String`
+- `pub fn join(&self, sep: &str) -> String`
+
+**`impl[] []String`**
+
+- `pub fn concat(&self) -> String`
+- `pub fn join(&self, sep: &str) -> String`
+
 **`impl[T: std.cmp.Eq] []T`**
 
 - `pub fn starts_with(&self, p: &[]T) -> bool`
+
+**`impl[T] []T`**
+
+- `pub fn sort_unstable_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F)` — 比較関数で並べ替える（不安定）。作業領域を確保しない内省ソート（クイックソートの再帰が深くなればヒープソート、 短い区間は挿入ソート）で、最悪でも O(n log n)。要素は交換だけで動かすので、cmp がパニックしても要素は失われない
+- `pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F)` — キーによる並べ替え（不安定）
+- `@track_caller pub fn rotate_left(&mut self, mid: usize)` — 先頭の mid 個を末尾へ回す（`[a, b, c, d].rotate_left(1)` は `[b, c, d, a]`）。mid が長さを超えるとパニック
+- `@track_caller pub fn rotate_right(&mut self, k: usize)` — 末尾の k 個を先頭へ回す（`[a, b, c, d].rotate_right(1)` は `[d, a, b, c]`）。k が長さを超えるとパニック
+- `pub fn fill_with[F: FnMut() -> T](&mut self, mut f: F)` — すべての要素を f() の値で置き換える（古い要素は drop する）
+
+**`impl[T: std.clone.Clone] []T`**
+
+- `pub fn fill(&mut self, value: T)` — すべての要素を value の複製で置き換える（古い要素は drop する。最後の要素には value そのものを移す）
+
+**`impl[T: std.cmp.Ord] []T`**
+
+- `pub fn sort_unstable(&mut self)` — 並べ替え（不安定、作業領域を確保しない）
 
 **`impl[T: std.cmp.Ord] std.cmp.Ord for []T`**
 
@@ -836,7 +1750,43 @@ pub fn hash_of[T: Hash](v: &T) -> u64
 - `type Output = []T`
 - `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
 
+**`impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFull] for []T`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFull) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFull] for []T`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T`
+
 ```tsurugi
+@derive(Clone)
 pub struct Iter['a, T]
 ```
 
@@ -854,6 +1804,273 @@ pub struct IterMut['a, T]
 
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+@derive(Clone)
+pub struct Windows['a, T]
+```
+`windows` の反復子。まだ返していない窓の開始位置は i..end
+
+**`impl['a, T] std.iter.Iterator for Windows['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Windows['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct Chunks['a, T]
+```
+`chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
+
+**`impl['a, T] std.iter.Iterator for Chunks['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Chunks['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitPred['a, T, P]
+```
+`split`（条件で区切る）の反復子。まだ返していない範囲は pos..end
+
+**`impl['a, T, P: FnMut(&T) -> bool] SplitPred['a, T, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitPred['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitPred['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitNPred['a, T, P]
+```
+スライスの `splitn` の反復子
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNPred['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct ChunksExact['a, T]
+```
+`chunks_exact` の反復子。まだ返していない要素は i..end（end は n の倍数の位置）
+
+**`impl['a, T] ChunksExact['a, T]`**
+
+- `pub fn remainder(&self) -> &'a []T` — n に満たないため返さない末尾の部分
+
+**`impl['a, T] std.iter.Iterator for ChunksExact['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksExact['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct RChunks['a, T]
+```
+`rchunks` の反復子。まだ返していない要素は i..end（区切りは末尾から n ごと）
+
+**`impl['a, T] std.iter.Iterator for RChunks['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunks['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct ChunksMut['a, T]
+```
+`chunks_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T] std.iter.Iterator for ChunksMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct ChunksExactMut['a, T]
+```
+`chunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は余り
+
+**`impl['a, T] ChunksExactMut['a, T]`**
+
+- `pub fn into_remainder(self) -> &'a mut []T` — n に満たないため返さない末尾の部分
+
+**`impl['a, T] std.iter.Iterator for ChunksExactMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for ChunksExactMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct RChunksMut['a, T]
+```
+`rchunks_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T] std.iter.Iterator for RChunksMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+@derive(Clone)
+pub struct RChunksExact['a, T]
+```
+`rchunks_exact` の反復子。まだ返していない要素は i..end（i は先頭の余りの後ろ）
+
+**`impl['a, T] RChunksExact['a, T]`**
+
+- `pub fn remainder(&self) -> &'a []T` — n に満たないため返さない先頭の部分
+
+**`impl['a, T] std.iter.Iterator for RChunksExact['a, T]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksExact['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct RChunksExactMut['a, T]
+```
+`rchunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は先頭の余り
+
+**`impl['a, T] RChunksExactMut['a, T]`**
+
+- `pub fn into_remainder(self) -> &'a mut []T` — n に満たないため返さない先頭の部分
+
+**`impl['a, T] std.iter.Iterator for RChunksExactMut['a, T]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for RChunksExactMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitMut['a, T, P]
+```
+`split_mut` の反復子。rest はまだ返していない部分（None なら終わり）
+
+**`impl['a, T, P: FnMut(&T) -> bool] SplitMut['a, T, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitMut['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitNMut['a, T, P]
+```
+スライスの `splitn_mut` の反復子
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct SplitInclusive['a, T, P]
+```
+`split_inclusive` の反復子。まだ返していない範囲は pos..end
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusive['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusive['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct SplitInclusiveMut['a, T, P]
+```
+`split_inclusive_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusiveMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusiveMut['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
+
+```tsurugi
+pub struct ChunkBy['a, T, P]
+```
+`chunk_by` の反復子。s はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkBy['a, T, P]`**
+
+- `type Item = &'a []T`
+- `fn next(&mut self) -> Option[&'a []T]`
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkBy['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a []T]`
+
+```tsurugi
+pub struct ChunkByMut['a, T, P]
+```
+`chunk_by_mut` の反復子。rest はまだ返していない部分
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkByMut['a, T, P]`**
+
+- `type Item = &'a mut []T`
+- `fn next(&mut self) -> Option[&'a mut []T]`
+
+**`impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkByMut['a, T, P]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut []T]`
 
 **`impl['a, T] std.iter.IntoIterator for &'a mut []T`**
 
@@ -886,17 +2103,40 @@ pub struct IterMut['a, T]
 - `pub fn to_string(&self) -> String`
 - `pub fn chars(&self) -> Chars`
 - `pub fn bytes(&self) -> std.slice.Iter[u8]`
-- `pub fn starts_with(&self, p: &str) -> bool`
-- `pub fn ends_with(&self, p: &str) -> bool`
-- `pub fn find(&self, p: &str) -> Option[usize]`
-- `pub fn contains(&self, p: &str) -> bool`
-- `pub fn replace(&self, from: &str, to: &str) -> String` — from をすべて to に置き換えた新しい文字列。from が空なら元の写し
+- `pub fn starts_with[P: Pattern](&self, mut p: P) -> bool` — パターン p（`&str`・`char`・`FnMut(char) -> bool` など）で始まるか
+- `pub fn ends_with[P: Pattern](&self, mut p: P) -> bool` — パターン p で終わるか
+- `pub fn find[P: Pattern](&self, mut p: P) -> Option[usize]` — パターン p に最初に一致する位置（バイト）
+- `pub fn rfind[P: Pattern](&self, mut p: P) -> Option[usize]` — パターン p に最後に一致する位置（バイト）
+- `pub fn contains[P: Pattern](&self, p: P) -> bool`
+- `pub fn replace[P: Pattern](&self, p: P, to: &str) -> String` — p に一致する部分をすべて to に置き換えた新しい文字列
+- `pub fn replacen[P: Pattern](&self, p: P, to: &str, n: usize) -> String` — p に一致する部分を先頭から n 個まで to に置き換えた新しい文字列
+- `pub fn strip_prefix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str]` — 先頭が p に一致すれば、それを取り除いた残り
+- `pub fn strip_suffix['a, P: Pattern](&'a self, mut p: P) -> Option[&'a str]` — 末尾が p に一致すれば、それを取り除いた残り
+- `pub fn trim_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 先頭と末尾から p に一致する部分をくり返し取り除く
+- `pub fn trim_start_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 先頭から p に一致する部分をくり返し取り除く
+- `pub fn trim_end_matches['a, P: Pattern](&'a self, mut p: P) -> &'a str` — 末尾から p に一致する部分をくり返し取り除く
+- `pub fn split_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最初に p に一致した位置で2つに分ける（一致した部分は含めない）
+- `pub fn rsplit_once['a, P: Pattern](&'a self, mut p: P) -> Option[(&'a str, &'a str)]` — 最後に p に一致した位置で2つに分ける（一致した部分は含めない）
+- `pub fn is_char_boundary(&self, i: usize) -> bool` — 位置 i（バイト）が文字の境界か（0 と長さも境界）
+- `pub fn is_ascii(&self) -> bool` — すべての文字が ASCII か
+- `pub fn eq_ignore_ascii_case(&self, other: &str) -> bool` — ASCII の大文字・小文字を区別せずに等しいか
+- `pub fn to_ascii_uppercase(&self) -> String` — ASCII の小文字を大文字にした新しい文字列（ASCII 以外はそのまま）
+- `pub fn to_ascii_lowercase(&self) -> String` — ASCII の大文字を小文字にした新しい文字列（ASCII 以外はそのまま）
+- `pub fn char_indices['a](&'a self) -> CharIndices['a]` — 文字とその位置（バイト）の組を先頭から返す反復子（末尾からも）
+- `pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a]` — 空白（ASCII の空白・タブ・改行・復帰・垂直タブ・改ページ）で区切った空でない部分を返す反復子（末尾からも）
+- `pub fn matches['a, P: Pattern](&'a self, p: P) -> Matches['a, P]` — p に一致する部分を先頭から返す反復子
+- `pub fn match_indices['a, P: Pattern](&'a self, p: P) -> MatchIndices['a, P]` — p に一致する部分とその位置（バイト）を先頭から返す反復子
+- `pub fn char_count(&self) -> usize` — 文字数
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
 - `pub fn trim(&self) -> &str`
 - `pub fn trim_start(&self) -> &str`
 - `pub fn trim_end(&self) -> &str`
-- `pub fn split['a](&'a self, sep: &'a str) -> Split['a]`
-- `pub fn lines(&self) -> Split`
+- `pub fn split['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
+- `pub fn split_terminator['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — split と同じだが、末尾が空の部分なら返さない（区切りを終端記号として扱う）
+- `pub fn rsplit['a, P: Pattern](&'a self, p: P) -> RSplit['a, P]` — p に一致する部分で区切った部分を末尾から返す反復子
+- `pub fn splitn['a, P: Pattern](&'a self, n: usize, p: P) -> SplitN['a, P]` — 先頭から最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn rsplitn['a, P: Pattern](&'a self, n: usize, p: P) -> RSplitN['a, P]` — 末尾から最大 n 個に区切る（最後の部分には残りをすべて含める）
+- `pub fn lines['a](&'a self) -> Lines['a]` — 行（`\n` で区切り、末尾の `\r` を取り除く）を返す反復子。最後が改行で終われば空の行は返さない
 - `pub fn parse[F: FromStr](&self) -> Result[F, F.Err]`
 - `pub fn repeat(&self, n: usize) -> String`
 - `pub fn to_uppercase(&self) -> String`
@@ -911,6 +2151,7 @@ pub struct IterMut['a, T]
 - `fn cmp(&self, other: &str) -> std.cmp.Ordering`
 
 ```tsurugi
+@derive(Clone)
 pub struct Chars['a]
 ```
 
@@ -919,11 +2160,159 @@ pub struct Chars['a]
 - `type Item = char`
 - `fn next(&mut self) -> Option[char]`
 
-```tsurugi
-pub struct Split['a]
-```
+**`impl['a] std.iter.DoubleEndedIterator for Chars['a]`**
 
-**`impl['a] std.iter.Iterator for Split['a]`**
+- `fn next_back(&mut self) -> Option[char]`
+
+```tsurugi
+pub trait Pattern
+```
+文字列の中を探すパターン。`&str`（部分文字列）・`char`（1文字）・`FnMut(char) -> bool`（条件を満たす1文字）・ `&String`・`&&str` が実装する。空の文字列は、すべての文字の境界に長さ 0 で一致する
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]` — s のバイト位置 from（文字の境界）以降で最初に一致する範囲 (始まり, 終わり)
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]` — s の中で、終わりがバイト位置 to（文字の境界）以下の、最後に一致する範囲
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]` — s の先頭が一致すれば、一致した長さ（バイト）
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]` — s の末尾が一致すれば、一致した長さ（バイト）
+
+**`impl['b] Pattern for &'b str`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b] Pattern for &'b String`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl['b, 'c] Pattern for &'b &'c str`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl Pattern for char`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+**`impl[F: FnMut(char) -> bool] Pattern for F`**
+
+- `fn find_in(&mut self, s: &str, from: usize) -> Option[(usize, usize)]`
+- `fn rfind_in(&mut self, s: &str, to: usize) -> Option[(usize, usize)]`
+- `fn prefix_len(&mut self, s: &str) -> Option[usize]`
+- `fn suffix_len(&mut self, s: &str) -> Option[usize]`
+
+```tsurugi
+pub struct Split['a, P]
+```
+`split`・`split_terminator` の反復子。pos は今の部分の始まり、search は次に探し始める位置
+
+**`impl['a, P: Pattern] Split['a, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a str]` — まだ返していない残り全体を返して終わる
+
+**`impl['a, P: Pattern] std.iter.Iterator for Split['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct RSplit['a, P]
+```
+`rsplit` の反復子。end は今の部分の終わり、search は次に探す範囲の終わり（None なら探し終えた）
+
+**`impl['a, P: Pattern] RSplit['a, P]`**
+
+- `fn remainder(&mut self) -> Option[&'a str]`
+
+**`impl['a, P: Pattern] std.iter.Iterator for RSplit['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct SplitN['a, P]
+```
+`splitn` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for SplitN['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct RSplitN['a, P]
+```
+`rsplitn` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for RSplitN['a, P]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct Lines['a]
+```
+`lines` の反復子
+
+**`impl['a] std.iter.Iterator for Lines['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+```tsurugi
+@derive(Clone)
+pub struct CharIndices['a]
+```
+`char_indices` の反復子
+
+**`impl['a] std.iter.Iterator for CharIndices['a]`**
+
+- `type Item = (usize, char)`
+- `fn next(&mut self) -> Option[(usize, char)]`
+
+**`impl['a] std.iter.DoubleEndedIterator for CharIndices['a]`**
+
+- `fn next_back(&mut self) -> Option[(usize, char)]`
+
+```tsurugi
+@derive(Clone)
+pub struct SplitWhitespace['a]
+```
+`split_whitespace` の反復子。まだ調べていないバイトは i..end
+
+**`impl['a] std.iter.Iterator for SplitWhitespace['a]`**
+
+- `type Item = &'a str`
+- `fn next(&mut self) -> Option[&'a str]`
+
+**`impl['a] std.iter.DoubleEndedIterator for SplitWhitespace['a]`**
+
+- `fn next_back(&mut self) -> Option[&'a str]`
+
+```tsurugi
+pub struct MatchIndices['a, P]
+```
+`match_indices` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for MatchIndices['a, P]`**
+
+- `type Item = (usize, &'a str)`
+- `fn next(&mut self) -> Option[(usize, &'a str)]`
+
+```tsurugi
+pub struct Matches['a, P]
+```
+`matches` の反復子
+
+**`impl['a, P: Pattern] std.iter.Iterator for Matches['a, P]`**
 
 - `type Item = &'a str`
 - `fn next(&mut self) -> Option[&'a str]`
@@ -989,7 +2378,18 @@ pub struct String
 - `pub fn push_str(&mut self, s: &str)`
 - `pub fn push(&mut self, c: char)`
 - `pub fn clear(&mut self)`
+- `pub fn truncate(&mut self, n: usize)` — 長さを n バイトに縮める。n が文字の境界でなければパニック
+- `pub fn split_off(&mut self, at: usize) -> String` — at バイト目以降を切り離して返す。at が文字の境界でなければパニック
 - `pub fn into_bytes(self) -> Vec[u8]`
+- `pub fn capacity(&self) -> usize`
+- `pub fn reserve(&mut self, additional: usize)`
+- `pub fn pop(&mut self) -> Option[char]` — 末尾の文字を取り除いて返す
+- `@track_caller pub fn remove(&mut self, idx: usize) -> char` — バイト位置 idx の文字を取り除いて返す。idx が文字の境界でないか範囲外ならパニック
+- `@track_caller pub fn insert(&mut self, idx: usize, c: char)` — バイト位置 idx に文字 c を挿入する。idx が文字の境界でないか長さを超えるとパニック
+- `@track_caller pub fn insert_str(&mut self, idx: usize, s: &str)` — バイト位置 idx に文字列 s を挿入する。idx が文字の境界でないか長さを超えるとパニック
+- `pub fn retain[F: FnMut(char) -> bool](&mut self, mut f: F)` — f が true を返す文字だけを残す
+- `pub fn make_ascii_uppercase(&mut self)` — ASCII の小文字をその場で大文字にする
+- `pub fn make_ascii_lowercase(&mut self)` — ASCII の大文字をその場で小文字にする
 - `pub fn from_utf8(v: Vec[u8]) -> Result[String, std.str.Utf8Error]` — バイト列を検査して String にする
 - `pub fn from_utf8_lossy(b: &[]u8) -> String` — 不正な部分を U+FFFD に置き換えて String にする
 
@@ -1001,6 +2401,18 @@ pub struct String
 **`impl['a] std.convert.From[&'a str] for String`**
 
 - `fn from(s: &str) -> String`
+
+**`impl std.iter.FromIterator[char] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = char]](items: I) -> String`
+
+**`impl['a] std.iter.FromIterator[&'a str] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = &'a str]](items: I) -> String`
+
+**`impl std.iter.FromIterator[String] for String`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = String]](items: I) -> String`
 
 **`impl std.clone.Clone for String`**
 
@@ -1063,19 +2475,34 @@ pub struct Vec[T]
 - `pub fn last_mut(&mut self) -> Option[&mut T]`
 - `pub fn append(&mut self, other: &mut Vec[T])` — other の要素をすべて末尾へ移す（other は空になる）
 - `@track_caller pub fn split_off(&mut self, at: usize) -> Vec[T]` — 添字 at 以降の要素を新しい Vec として切り離す
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)` — 反復子の要素をすべて末尾に追加する（`items: IntoIterator[Item = T]`。`Vec`・範囲・反復子など）
+- `@track_caller pub fn drain['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> Drain['a, T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から値で返す反復子にする。 反復子を最後まで使わなくても、手放した時点で範囲の要素はすべて取り除かれ（残りは drop する）、後ろの要素が前へ詰まる。 範囲が長さを超えるとパニック
 - `pub fn drain_front(&mut self, n: usize)` — 先頭の n 個の要素を取り除く
-- `pub fn retain(&mut self, f: fn(&T) -> bool)` — f が true を返す要素だけを残す（順序は保つ）
-- `pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering)` — 比較関数で並べ替える（安定）
+
+**`impl[T] Vec[T]`**
+
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）
+- `@track_caller pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> ExtractIf['a, T, F]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素のうち f が true を返すものを取り除いて 先頭から返す反復子。残す要素は順序を保って前へ詰める。f は要素を `&mut` で受け取るので、残す要素を 書き換えられる。反復子が進んだ分だけ調べ、途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+- `pub fn retain_mut[F: FnMut(&mut T) -> bool](&mut self, mut f: F)` — f が true を返す要素だけを残す（順序は保つ）。f は要素を `&mut` で受け取るので、残す要素を書き換えられる
+- `@track_caller pub fn swap_remove(&mut self, index: usize) -> T` — 添字 index の要素を取り除いて返し、空いた位置へ末尾の要素を移す（O(1)、順序は保たない）。範囲外ならパニック
+- `pub fn dedup_by[F: FnMut(&mut T, &mut T) -> bool](&mut self, mut same: F)` — 連続する要素のうち、same(今の要素, 直前に残した要素) が true を返すものを取り除く（最初の1つを残す）。 same は両方を `&mut` で受け取る
+- `pub fn dedup_by_key[K: std.cmp.Eq, F: FnMut(&mut T) -> K](&mut self, mut key: F)` — 連続する要素のうち、key の値が等しいものを取り除く（最初の1つを残す）
+- `pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F)` — 長さを n にする。短くするときは末尾を drop し、長くするときは f() の値を末尾に足す
+- `@track_caller pub fn splice[R: std.ops.RangeBounds[usize], I: std.iter.IntoIterator[Item = T]](&mut self, r: R, replace_with: I) -> Splice[T]` — 範囲 r の要素を取り除いて replace_with の要素に置き換え、取り除いた要素を先頭から値で返す反復子 `Splice` にする。 置き換えは呼んだ時点で終わり、反復子は元の Vec を借りない。範囲が長さを超えるとパニック
+- `pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, cmp: F)` — 比較関数で並べ替える（安定）
+- `pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, key: F)`
 
 **`impl[T: std.clone.Clone] Vec[T]`**
 
 - `pub fn extend_from_slice(&mut self, s: &[]T)`
 - `pub fn from_slice(s: &[]T) -> Vec[T]`
+- `pub fn resize(&mut self, n: usize, value: T)` — 長さを n にする。短くするときは末尾を drop し、長くするときは value の複製を末尾に足す（最後の1つには value そのものを移す）
 - `pub fn repeat_value(value: T, n: usize) -> Vec[T]`
 
 **`impl[T: std.cmp.Eq] Vec[T]`**
 
 - `pub fn contains(&self, x: &T) -> bool`
+- `pub fn dedup(&mut self)` — 連続する等しい要素を1つにまとめる（最初の1つを残す）
 
 **`impl[T: std.cmp.Ord] Vec[T]`**
 
@@ -1090,6 +2517,10 @@ pub struct Vec[T]
 - `type Target = []T`
 - `fn deref(&self) -> &[]T`
 
+**`impl[T] std.ops.DerefMut for Vec[T]`**
+
+- `fn deref_mut(&mut self) -> &mut []T`
+
 **`impl[T] std.ops.Index[usize] for Vec[T]`**
 
 - `type Output = T`
@@ -1103,6 +2534,55 @@ pub struct Vec[T]
 
 - `type Output = []T`
 - `fn index(&self, r: std.ops.Range[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.Range[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.Range[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFrom[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFrom[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeTo[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T`
+
+**`impl[T] std.ops.Index[std.ops.RangeFull] for Vec[T]`**
+
+- `type Output = []T`
+- `fn index(&self, r: std.ops.RangeFull) -> &[]T`
+
+**`impl[T] std.ops.IndexMut[std.ops.RangeFull] for Vec[T]`**
+
+- `fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T`
 
 **`impl[T: std.clone.Clone] std.clone.Clone for Vec[T]`**
 
@@ -1139,6 +2619,10 @@ pub struct IntoIter[T]
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
+**`impl[T] std.iter.DoubleEndedIterator for IntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
 **`impl[T] std.ops.Drop for IntoIter[T]`**
 
 - `fn drop(&mut self)`
@@ -1154,6 +2638,60 @@ pub struct IntoIter[T]
 - `type Item = &'a T`
 - `type IntoIter = std.slice.Iter['a, T]`
 - `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+```tsurugi
+pub struct ExtractIf['a, T, F]
+```
+Vec.extract_if の反復子。idx が次に調べる添字、del がここまでに取り除いた個数で、 残す要素は del だけ前へ詰める。vec.len は手放すときに戻す
+
+**`impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for ExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T, F] std.ops.Drop for ExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Drain['a, T]
+```
+Vec.drain の反復子。まだ返していない要素は idx..end、後ろに残す要素は tail..tail + tail_len。 手放すときに残りを drop し、後ろの要素を vec.len の位置へ詰める
+
+**`impl['a, T] Drain['a, T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl['a, T] std.iter.Iterator for Drain['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for Drain['a, T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl['a, T] std.ops.Drop for Drain['a, T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Splice[T]
+```
+Vec.splice が返す、取り除いた要素の反復子（先頭から値で返す。使い残しは手放すときに drop する）
+
+**`impl[T] Splice[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl[T] std.iter.Iterator for Splice[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for Splice[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
 
 ## `std.boxed`
 
@@ -1173,10 +2711,19 @@ pub struct Box[T]
 - `pub fn set(&mut self, v: T)`
 - `pub fn into_inner(self) -> T`
 
+```tsurugi
+pub unsafe fn box_free_moved[T](p: *mut T)
+```
+`Box[dyn FnOnce…]` の呼出し（§8.10.6）：値を取り出した後の領域だけを解放する。  # Safety p は Box.new が確保した領域で、値はすでに取り出してあること。
+
 **`impl[T] std.ops.Deref for Box[T]`**
 
 - `type Target = T`
 - `fn deref(&self) -> &T`
+
+**`impl[T] std.ops.DerefMut for Box[T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
 
 **`impl[T] std.ops.Drop for Box[T]`**
 
@@ -1200,16 +2747,26 @@ pub struct Box[T]
 
 ## `std.rc`
 
-単一スレッド用の参照カウント（L-M-08）
+単一スレッド用の参照カウント（L-M-08、§7.11）  `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
 
 ```tsurugi
 pub struct Rc[T]
 ```
 
+```tsurugi
+pub struct Weak[T]
+```
+中身を生かさない参照。`upgrade()` で、中身がまだ生きていれば `Rc` を得られる。 循環する構造（親子の相互参照など）で、片方向を Weak にするとリークを防げる
+
 **`impl[T] Rc[T]`**
 
 - `pub fn new(v: T) -> Rc[T]`
 - `pub fn strong_count(this: &Rc[T]) -> usize`
+- `pub fn weak_count(this: &Rc[T]) -> usize`
+- `pub fn downgrade(this: &Rc[T]) -> Weak[T]` — 弱参照を作る
+- `pub fn ptr_eq(a: &Rc[T], b: &Rc[T]) -> bool` — 2つの Rc が同じ領域を指すか
+- `pub fn get_mut(this: &mut Rc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
+- `pub fn try_unwrap(this: Rc[T]) -> Result[T, Rc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
 - `pub fn get(&self) -> &T`
 
 **`impl[T] std.clone.Clone for Rc[T]`**
@@ -1229,9 +2786,196 @@ pub struct Rc[T]
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
+**`impl[T: std.fmt.Display] std.fmt.Display for Rc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Eq] std.cmp.Eq for Rc[T]`**
+
+- `fn eq(&self, other: &Rc[T]) -> bool`
+
+**`impl[T] Weak[T]`**
+
+- `pub fn new() -> Weak[T]` — どの値も指さない弱参照（upgrade は常に None）
+- `pub fn upgrade(&self) -> Option[Rc[T]]` — 中身がまだ生きていれば、強参照を作って返す
+- `pub fn strong_count(&self) -> usize` — 中身を指す強参照の数
+- `pub fn weak_count(&self) -> usize` — 弱参照の数（強参照がなければ 0）
+- `pub fn ptr_eq(&self, other: &Weak[T]) -> bool` — 2つの Weak が同じ領域を指すか
+
+**`impl[T] std.clone.Clone for Weak[T]`**
+
+- `fn clone(&self) -> Weak[T]`
+
+**`impl[T] std.default.Default for Weak[T]`**
+
+- `fn default() -> Weak[T]`
+
+**`impl[T] std.ops.Drop for Weak[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.fmt.Debug for Weak[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+## `std.cell`
+
+内部可変性（§7.11）：共有参照 `&` を通して中身を変更できる入れ物  - `UnsafeCell[T]`：内部可変性の土台。中身への生ポインタを返すだけで、検査はしない - `Cell[T]`：値を丸ごと出し入れする（中身への参照は作らない）。検査の費用がない - `RefCell[T]`：借用規則（共有はいくつでも、可変は1つだけ）を実行時に検査する。違反はパニック
+
+```tsurugi
+pub struct UnsafeCell[T]
+```
+内部可変性の土台。`&UnsafeCell[T]` から中身への `*mut T` を得られる。 中身を変更するときに、同じ中身への別の参照が生きていないことは使う側が保証する。 型引数は不変（invariant）として借用検査される（`Cell[&'a T]` に短い参照を書き込めないように）
+
+**`impl[T] UnsafeCell[T]`**
+
+- `pub fn new(v: T) -> UnsafeCell[T]`
+- `pub fn get(&self) -> *mut T` — 中身への生ポインタ。参照外しは unsafe
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、検査なしに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+
+```tsurugi
+pub struct Cell[T]
+```
+値を丸ごと出し入れする内部可変の入れ物。中身への参照を外に出さないので、常に安全に変更できる
+
+**`impl[T] Cell[T]`**
+
+- `pub fn new(v: T) -> Cell[T]`
+- `pub fn set(&self, v: T)` — 中身を v に置き換える（元の値は drop する）
+- `pub fn replace(&self, v: T) -> T` — 中身を v に置き換え、元の値を返す
+- `pub fn swap(&self, other: &Cell[T])` — 2つの Cell の中身を入れ替える
+- `pub fn get_mut(&mut self) -> &mut T`
+- `pub fn into_inner(self) -> T`
+
+**`impl[T: Copy] Cell[T]`**
+
+- `pub fn get(&self) -> T` — 中身の複製を返す
+- `pub fn update[F: FnOnce(T) -> T](&self, f: F) -> T` — 中身に f を適用した値を書き込み、新しい値を返す
+
+**`impl[T: Default] Cell[T]`**
+
+- `pub fn take(&self) -> T` — 中身を既定値に置き換え、元の値を返す
+
+**`impl[T: Copy] Clone for Cell[T]`**
+
+- `fn clone(&self) -> Cell[T]`
+
+**`impl[T: Default] Default for Cell[T]`**
+
+- `fn default() -> Cell[T]`
+
+**`impl[T: Copy + Eq] Eq for Cell[T]`**
+
+- `fn eq(&self, other: &Cell[T]) -> bool`
+
+**`impl[T: Copy + std.fmt.Debug] std.fmt.Debug for Cell[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct RefCell[T]
+```
+借用規則を実行時に検査する内部可変の入れ物。 `borrow()` は共有の借用 `Ref`、`borrow_mut()` は可変の借用 `RefMut` を返し、それらが drop されると借用が終わる
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct BorrowError
+```
+`RefCell.try_borrow`・`try_borrow_mut` が失敗したときのエラー
+
+**`impl std.fmt.Display for BorrowError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] RefCell[T]`**
+
+- `pub fn new(v: T) -> RefCell[T]`
+- `@track_caller pub fn borrow['a](&'a self) -> Ref['a, T]` — 共有の借用。可変の借用中ならパニックする
+- `@track_caller pub fn borrow_mut['a](&'a self) -> RefMut['a, T]` — 可変の借用。他に借用があればパニックする
+- `pub fn try_borrow['a](&'a self) -> Result[Ref['a, T], BorrowError]`
+- `pub fn try_borrow_mut['a](&'a self) -> Result[RefMut['a, T], BorrowError]`
+- `@track_caller pub fn replace(&self, v: T) -> T` — 中身を v に置き換え、元の値を返す。借用中ならパニックする
+- `@track_caller pub fn swap(&self, other: &RefCell[T])` — 2つの RefCell の中身を入れ替える。どちらかが借用中ならパニックする
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、検査なしに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+- `pub fn is_borrowed(&self) -> bool` — 借用中かどうか（共有・可変のどちらか）
+
+**`impl[T: Default] RefCell[T]`**
+
+- `@track_caller pub fn take(&self) -> T`
+
+**`impl[T: Clone] Clone for RefCell[T]`**
+
+- `@track_caller fn clone(&self) -> RefCell[T]`
+
+**`impl[T: Default] Default for RefCell[T]`**
+
+- `fn default() -> RefCell[T]`
+
+**`impl[T: Eq] Eq for RefCell[T]`**
+
+- `@track_caller fn eq(&self, other: &RefCell[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for RefCell[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Ref['a, T]
+```
+`RefCell.borrow` が返す共有の借用。drop すると借用が終わる
+
+**`impl['a, T] Ref['a, T]`**
+
+- `pub fn clone(r: &Ref['a, T]) -> Ref['a, T]` — 同じ中身を指す共有の借用をもう1つ作る
+
+**`impl['a, T] std.ops.Deref for Ref['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] Drop for Ref['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for Ref['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for Ref['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct RefMut['a, T]
+```
+`RefCell.borrow_mut` が返す可変の借用。drop すると借用が終わる
+
+**`impl['a, T] std.ops.Deref for RefMut['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] std.ops.DerefMut for RefMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T] Drop for RefMut['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for RefMut['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for RefMut['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ## `std.collections`
 
-コレクション：HashMap（開番地法・線形探索。v0.1 の簡易実装）
+コレクション（§13.6）  - HashMap・HashSet：開番地法（線形探索）のハッシュ表 - VecDeque：環状バッファによる両端キュー - BTreeMap・BTreeSet：B 木による順序付きの表と集合
 
 ```tsurugi
 pub struct HashMap[K: Hash + Eq, V]
@@ -1252,9 +2996,1000 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
 - `pub fn entries(&self) -> Vec[(&K, &V)]`
 
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `pub fn iter(&self) -> Iter[K, V]` — (キー, 値) の参照を返す反復子（順序は定めない）
+- `pub fn values(&self) -> Values[K, V]` — 値の参照を返す反復子
+- `pub fn clear(&mut self)` — すべての要素を取り除く
+- `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> ExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) で返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
+- `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)` — 反復子の要素をすべて挿入する
+
 **`impl[K: Hash + Eq, V] std.default.Default for HashMap[K, V]`**
 
 - `fn default() -> HashMap[K, V]`
+
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `fn find_slot(&self, k: &K) -> Option[usize]` — k のある枠の位置
+- `fn insert_absent(&mut self, k: K, v: V) -> usize` — 入っていないと分かっているキーを挿入し、その枠の位置を返す
+- `pub fn entry['a](&'a mut self, k: K) -> Entry['a, K, V]` — k の入口。あれば Entry.Occupied、なければ Entry.Vacant を返し、探索1回で調べて書き換えられる
+
+```tsurugi
+pub enum Entry['a, K: Hash + Eq, V]
+```
+HashMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+
+**`impl['a, K: Hash + Eq, V] Entry['a, K, V]`**
+
+- `pub fn or_insert(self, v: V) -> &'a mut V` — あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+- `pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V` — なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+- `pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V` — なければ f(&key) の値を挿入する
+- `pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> Entry['a, K, V]` — あれば f で値を書き換える。Entry をそのまま返すので or_insert などを続けられる
+- `pub fn key(&self) -> &K`
+
+**`impl['a, K: Hash + Eq, V: std.default.Default] Entry['a, K, V]`**
+
+- `pub fn or_default(self) -> &'a mut V` — なければ V.default() を挿入する
+
+```tsurugi
+pub struct OccupiedEntry['a, K: Hash + Eq, V]
+```
+キーがある入口。枠の位置を覚えている
+
+**`impl['a, K: Hash + Eq, V] OccupiedEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn get(&self) -> &V`
+- `pub fn get_mut(&mut self) -> &mut V`
+- `pub fn into_mut(self) -> &'a mut V` — 表を借りている間ずっと使える、値への可変参照にする
+- `pub fn insert(&mut self, v: V) -> V` — 値を置き換えて古い値を返す
+- `pub fn remove(self) -> V` — 取り除いて値を返す
+- `pub fn remove_entry(self) -> (K, V)` — 取り除いてキーと値を返す
+
+```tsurugi
+pub struct VacantEntry['a, K: Hash + Eq, V]
+```
+キーがない入口。挿入するキーを持っている
+
+**`impl['a, K: Hash + Eq, V] VacantEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn into_key(self) -> K` — 挿入せずにキーを取り戻す
+- `pub fn insert(self, v: V) -> &'a mut V` — v を挿入して、その可変参照を返す
+
+**`impl[K: Hash + Eq, V] HashMap[K, V]`**
+
+- `fn extract_next[F: FnMut(&K, &mut V) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[(K, V)]` — 枠 i から先で、f が true を返す最初の要素を取り除いて返す。調べ終えた位置を i に残す
+- `fn extract_next_key[F: FnMut(&K) -> bool](&mut self, i: &mut usize, f: &mut F) -> Option[K]` — 枠 i から先で、f(キー) が true を返す最初の要素を取り除いてキーを返す
+
+```tsurugi
+pub struct ExtractIf['a, K: Hash + Eq, V, F]
+```
+HashMap.extract_if の反復子
+
+**`impl['a, K: Hash + Eq, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for ExtractIf['a, K, V, F]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+```tsurugi
+pub struct SetExtractIf['a, T: Hash + Eq, F]
+```
+HashSet.extract_if の反復子
+
+**`impl['a, T: Hash + Eq, F: FnMut(&T) -> bool] std.iter.Iterator for SetExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub struct Iter['a, K, V]
+```
+HashMap の (キー, 値) の参照を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for Iter['a, K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct Values['a, K, V]
+```
+HashMap の値の参照を返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for Values['a, K, V]`**
+
+- `type Item = &'a V`
+- `fn next(&mut self) -> Option[&'a V]`
+
+```tsurugi
+pub struct IntoIter[K, V]
+```
+HashMap の要素を値で返す反復子
+
+**`impl[K, V] std.iter.Iterator for IntoIter[K, V]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Hash + Eq, V] std.iter.IntoIterator for HashMap[K, V]`**
+
+- `type Item = (K, V)`
+- `type IntoIter = IntoIter[K, V]`
+- `fn into_iter(self) -> IntoIter[K, V]`
+
+**`impl['a, K: Hash + Eq, V] std.iter.IntoIterator for &'a HashMap[K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `type IntoIter = Iter['a, K, V]`
+- `fn into_iter(self) -> Iter['a, K, V]`
+
+**`impl[K: Hash + Eq + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for HashMap[K, V]`**
+
+- `fn clone(&self) -> HashMap[K, V]`
+
+**`impl[K: Hash + Eq, V: Eq] Eq for HashMap[K, V]`**
+
+- `fn eq(&self, other: &HashMap[K, V]) -> bool`
+
+**`impl[K: Hash + Eq + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for HashMap[K, V]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct HashSet[T: Hash + Eq]
+```
+重複のない値の集合。`T: Hash + Eq`。挿入・検索・削除は平均 O(1)、反復の順序は定めない
+
+**`impl[T: Hash + Eq] HashSet[T]`**
+
+- `pub fn new() -> HashSet[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn insert(&mut self, v: T) -> bool` — 値を加える。新しく加えたら true（既にあれば何もせず false）
+- `pub fn contains(&self, v: &T) -> bool`
+- `pub fn remove(&mut self, v: &T) -> bool` — 値を取り除く。あれば true
+- `pub fn clear(&mut self)`
+- `pub fn iter(&self) -> SetIter[T]`
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す値を取り除く
+- `pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> SetExtractIf['a, T, F]` — f が true を返す要素を取り除いて返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る（順序は定めない）
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]` — Vec などの反復できる値から作る
+- `pub fn union['a](&'a self, other: &'a HashSet[T]) -> Union['a, T]` — self か other の少なくとも一方にある値（和集合）
+- `pub fn intersection['a](&'a self, other: &'a HashSet[T]) -> Intersection['a, T]` — self と other の両方にある値（積集合）
+- `pub fn difference['a](&'a self, other: &'a HashSet[T]) -> Difference['a, T]` — self にあって other にない値（差集合）
+- `pub fn symmetric_difference['a](&'a self, other: &'a HashSet[T]) -> SymmetricDifference['a, T]` — 一方だけにある値（対称差）
+- `pub fn is_subset(&self, other: &HashSet[T]) -> bool`
+- `pub fn is_superset(&self, other: &HashSet[T]) -> bool`
+- `pub fn is_disjoint(&self, other: &HashSet[T]) -> bool`
+
+**`impl[T: Hash + Eq] std.default.Default for HashSet[T]`**
+
+- `fn default() -> HashSet[T]`
+
+**`impl[T: Hash + Eq] Eq for HashSet[T]`**
+
+- `fn eq(&self, other: &HashSet[T]) -> bool`
+
+**`impl[T: Hash + Eq + std.clone.Clone] std.clone.Clone for HashSet[T]`**
+
+- `fn clone(&self) -> HashSet[T]`
+
+**`impl[T: Hash + Eq + std.fmt.Debug] std.fmt.Debug for HashSet[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Hash + Eq] std.convert.From[Vec[T]] for HashSet[T]`**
+
+- `fn from(v: Vec[T]) -> HashSet[T]`
+
+```tsurugi
+pub struct SetIter['a, T]
+```
+HashSet の値の参照を返す反復子
+
+**`impl['a, T] std.iter.Iterator for SetIter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct SetIntoIter[T]
+```
+HashSet の値を値で返す反復子
+
+**`impl[T] std.iter.Iterator for SetIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Hash + Eq] std.iter.IntoIterator for HashSet[T]`**
+
+- `type Item = T`
+- `type IntoIter = SetIntoIter[T]`
+- `fn into_iter(self) -> SetIntoIter[T]`
+
+**`impl['a, T: Hash + Eq] std.iter.IntoIterator for &'a HashSet[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = SetIter['a, T]`
+- `fn into_iter(self) -> SetIter['a, T]`
+
+```tsurugi
+pub struct Union['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Union['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct Intersection['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Intersection['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct Difference['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for Difference['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct SymmetricDifference['a, T: Hash + Eq]
+```
+
+**`impl['a, T: Hash + Eq] std.iter.Iterator for SymmetricDifference['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct VecDeque[T]
+```
+両端キュー（環状バッファ）。両端への追加・取り出しは償却 O(1)、添字アクセスは O(1)
+
+**`impl[T] VecDeque[T]`**
+
+- `pub fn new() -> VecDeque[T]`
+- `pub fn with_capacity(n: usize) -> VecDeque[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn capacity(&self) -> usize`
+- `fn phys(&self, i: usize) -> usize` — 論理的な位置 i（0 が先頭、i < cap）の物理位置
+- `fn raw_slice(&self, a: usize, n: usize) -> &[]T` — 物理位置 a から n 個（折り返さない範囲）の共有スライス
+- `fn grow_to(&mut self, n: usize)` — 容量を n 以上にする。折り返していた部分は、広げた領域の続きへ移して並びを保つ
+- `fn grow_if_full(&mut self)`
+- `pub fn push_back(&mut self, v: T)`
+- `pub fn push_front(&mut self, v: T)`
+- `pub fn pop_front(&mut self) -> Option[T]`
+- `pub fn pop_back(&mut self) -> Option[T]`
+- `pub fn get(&self, i: usize) -> Option[&T]`
+- `pub fn get_mut(&mut self, i: usize) -> Option[&mut T]`
+- `pub fn front(&self) -> Option[&T]`
+- `pub fn back(&self) -> Option[&T]`
+- `pub fn front_mut(&mut self) -> Option[&mut T]`
+- `pub fn back_mut(&mut self) -> Option[&mut T]`
+- `pub fn swap(&mut self, a: usize, b: usize)` — 位置 a と b の要素を入れ替える（範囲外ならパニック）
+- `pub fn insert(&mut self, i: usize, v: T)` — 位置 i に挿入する（i == len なら末尾。i > len ならパニック）。O(min(i, len - i))
+- `pub fn remove(&mut self, i: usize) -> Option[T]` — 位置 i の要素を取り除いて返す。O(min(i, len - i))
+- `pub fn truncate(&mut self, n: usize)` — 先頭の n 個を残して後ろを捨てる
+- `pub fn clear(&mut self)`
+- `pub fn rotate_left(&mut self, n: usize)` — 要素を先頭へ n 個ずらす（先頭の n 個が末尾へ回る）
+- `pub fn rotate_right(&mut self, n: usize)` — 要素を末尾へ n 個ずらす（末尾の n 個が先頭へ回る）
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く（順序は保つ）
+- `@track_caller fn range_bounds[R: std.ops.RangeBounds[usize]](&self, r: &R, what: &str) -> (usize, usize)` — 範囲 r を添字の区間 [a, b) にする。長さを超えるか a > b ならパニック（what はメソッド名）
+- `@track_caller pub fn range[R: std.ops.RangeBounds[usize]](&self, r: R) -> DequeIter[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素の参照を先頭から返す反復子（`rev()` で末尾から）。 範囲が長さを超えるとパニック
+- `@track_caller pub fn range_mut['a, R: std.ops.RangeBounds[usize]](&'a mut self, r: R) -> DequeIterMut['a, T]` — 範囲 r の要素の可変参照を先頭から返す反復子。範囲が長さを超えるとパニック
+- `pub fn resize_with[F: FnMut() -> T](&mut self, n: usize, mut f: F)` — 長さを n にする。短くするときは末尾を捨て、長くするときは f() の値を末尾に足す
+- `@track_caller pub fn split_off(&mut self, at: usize) -> VecDeque[T]` — 位置 at 以降の要素を新しい VecDeque に移して返し、自分には先頭の at 個を残す（at > len ならパニック）。O(len - at)
+- `pub fn append(&mut self, other: &mut VecDeque[T])` — other の要素をすべて末尾へ移す。other は空になる
+- `@track_caller pub fn extract_if['a, R: std.ops.RangeBounds[usize], F: FnMut(&mut T) -> bool](&'a mut self, r: R, f: F) -> DequeExtractIf['a, T, F]` — 範囲 r の要素のうち f が true を返すものを取り除いて先頭から返す反復子。残す要素は順序を保って前へ詰める。 f は要素を `&mut` で受け取るので、残す要素を書き換えられる。反復子が進んだ分だけ調べ、 途中で手放すとまだ調べていない要素は残る。範囲が長さを超えるとパニック
+- `@track_caller pub fn drain[R: std.ops.RangeBounds[usize]](&mut self, r: R) -> DequeDrain[T]` — 範囲 r（`a..b`・`a..=b`・`a..`・`..b`・`..=b`・`..`）の要素を取り除き、それを先頭から返す反復子にする。 要素は呼んだ時点で取り除かれる（反復子を最後まで使わなくてもよい）。範囲が不正ならパニック
+- `pub fn as_slices(&self) -> (&[]T, &[]T)` — 要素を先頭から順に並べた2つのスライス（折り返していなければ2つ目は空）
+- `pub fn as_mut_slices(&mut self) -> (&mut []T, &mut []T)` — as_slices の可変版
+- `pub fn make_contiguous(&mut self) -> &mut []T` — 要素を領域の先頭から連続して並べ直し、その全体を1つの可変スライスとして返す。 折り返していれば O(n)（容量と同じ大きさの領域を新しく確保して移す）、折り返していなければ O(1)
+- `pub fn iter(&self) -> DequeIter[T]`
+- `pub fn iter_mut['a](&'a mut self) -> DequeIterMut['a, T]`
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
+- `pub fn into_vec(mut self) -> Vec[T]` — 先頭から順に並べた Vec にする
+
+**`impl[T] std.ops.Drop for VecDeque[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.clone.Clone] VecDeque[T]`**
+
+- `pub fn resize(&mut self, n: usize, value: T)` — 長さを n にする。短くするときは末尾を捨て、長くするときは value の複製を末尾に足す
+
+**`impl[T: Eq] VecDeque[T]`**
+
+- `pub fn contains(&self, x: &T) -> bool`
+
+**`impl[T] std.ops.Index[usize] for VecDeque[T]`**
+
+- `type Output = T`
+- `fn index(&self, i: usize) -> &T`
+
+**`impl[T] std.ops.IndexMut[usize] for VecDeque[T]`**
+
+- `fn index_mut(&mut self, i: usize) -> &mut T`
+
+**`impl[T] std.default.Default for VecDeque[T]`**
+
+- `fn default() -> VecDeque[T]`
+
+**`impl[T: std.clone.Clone] std.clone.Clone for VecDeque[T]`**
+
+- `fn clone(&self) -> VecDeque[T]`
+
+**`impl[T: Eq] Eq for VecDeque[T]`**
+
+- `fn eq(&self, other: &VecDeque[T]) -> bool`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for VecDeque[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.convert.From[Vec[T]] for VecDeque[T]`**
+
+- `fn from(v: Vec[T]) -> VecDeque[T]`
+
+```tsurugi
+pub struct DequeIter['a, T]
+```
+VecDeque の要素の参照を先頭から返す反復子
+
+**`impl['a, T] std.iter.Iterator for DequeIter['a, T]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for DequeIter['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct DequeIterMut['a, T]
+```
+VecDeque の要素の可変参照を先頭から返す反復子
+
+**`impl['a, T] std.iter.Iterator for DequeIterMut['a, T]`**
+
+- `type Item = &'a mut T`
+- `fn next(&mut self) -> Option[&'a mut T]`
+
+**`impl['a, T] std.iter.DoubleEndedIterator for DequeIterMut['a, T]`**
+
+- `fn next_back(&mut self) -> Option[&'a mut T]`
+
+```tsurugi
+pub struct DequeExtractIf['a, T, F]
+```
+VecDeque.extract_if の反復子。idx が次に調べる論理位置、del がここまでに取り除いた個数で、 残す要素は論理位置で del だけ前へ詰める。deque.len は手放すときに戻す
+
+**`impl['a, T, F: FnMut(&mut T) -> bool] std.iter.Iterator for DequeExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T, F] std.ops.Drop for DequeExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct DequeDrain[T]
+```
+VecDeque.drain が取り除いた要素を先頭から値で返す反復子。使い残した要素は drop で解放される
+
+**`impl[T] DequeDrain[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl[T] std.iter.DoubleEndedIterator for DequeDrain[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.Iterator for DequeDrain[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub struct DequeIntoIter[T]
+```
+VecDeque の要素を先頭から値で返す反復子
+
+**`impl[T] std.iter.Iterator for DequeIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.DoubleEndedIterator for DequeIntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for VecDeque[T]`**
+
+- `type Item = T`
+- `type IntoIter = DequeIntoIter[T]`
+- `fn into_iter(self) -> DequeIntoIter[T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a VecDeque[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = DequeIter['a, T]`
+- `fn into_iter(self) -> DequeIter['a, T]`
+
+**`impl['a, T] std.iter.IntoIterator for &'a mut VecDeque[T]`**
+
+- `type Item = &'a mut T`
+- `type IntoIter = DequeIterMut['a, T]`
+- `fn into_iter(self) -> DequeIterMut['a, T]`
+
+**`impl[K, V] BNode[K, V]`**
+
+- `fn leaf() -> BNode[K, V]`
+- `fn is_leaf(&self) -> bool`
+- `fn first(&self) -> (&K, &V)`
+- `fn last(&self) -> (&K, &V)`
+
+**`impl[K: Ord, V] BNode[K, V]`**
+
+- `fn search(&self, k: &K) -> (usize, bool)` — k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
+- `fn split_child(&mut self, i: usize)` — 満杯（2B-1 個）の子 i を2つに分け、中央のキーをこの節へ上げる
+- `fn insert_nonfull(&mut self, k: K, v: V) -> Option[V]` — 満杯でない節への挿入。既にあれば値を置き換えて古い値を返す
+- `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを満杯でない節へ挿入し、入れた値への可変参照を返す
+- `fn find(&self, k: &K) -> Option[&V]`
+- `fn find_key(&self, k: &K) -> &K` — 表の中の k と等しいキー（あると分かっているとき）
+- `fn find_mut(&mut self, k: &K) -> Option[&mut V]`
+- `fn merge(&mut self, i: usize)` — 子 i・キー i・子 i+1 を子 i にまとめる
+- `fn fill(&mut self, i: usize) -> usize` — 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
+- `fn pop_min(&mut self) -> (K, V)` — 最小のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn pop_max(&mut self) -> (K, V)` — 最大のキーを取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn first_ge_index(&self, b: &Bound[&K]) -> usize` — 下限 b を満たす最初のキーの位置（なければ keys.len()）
+- `fn max_satisfies(&self, b: &Bound[&K]) -> bool` — 部分木の最大のキーが下限 b を満たすか
+- `fn first_ge(&self, b: &Bound[&K]) -> Option[(&K, &V)]` — 下限 b を満たす最初のキー（取り除かずに見る）
+- `fn remove_first_ge(&mut self, b: &Bound[&K]) -> Option[(K, V)]` — 下限 b を満たす最初のキーを取り除く（この節は根か、B 個以上のキーを持つ）。 キーを持たずに境界だけで降りるので、木の外にキーの値がなくてもよい
+- `fn remove(&mut self, k: &K) -> Option[(K, V)]` — k を取り除く（この節は根か、B 個以上のキーを持つ）
+
+**`impl[K: std.clone.Clone, V: std.clone.Clone] BNode[K, V]`**
+
+- `fn clone_node(&self) -> BNode[K, V]`
+
+```tsurugi
+pub struct BTreeMap[K: Ord, V]
+```
+キーの順に並ぶ表。`K: Ord`。B 木で、挿入・検索・削除は O(log n)、反復はキーの昇順
+
+**`impl[K: Ord, V] BTreeMap[K, V]`**
+
+- `pub fn new() -> BTreeMap[K, V]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 挿入する。既にあったキーなら値を置き換えて古い値を返す
+- `pub fn get(&self, k: &K) -> Option[&V]`
+- `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
+- `pub fn contains_key(&self, k: &K) -> bool`
+- `pub fn remove(&mut self, k: &K) -> Option[V]` — k を取り除いて値を返す
+- `pub fn remove_entry(&mut self, k: &K) -> Option[(K, V)]` — k を取り除いてキーと値を返す
+- `fn shrink_root(&mut self)` — 根が空になったら、葉なら木を空に、そうでなければ唯一の子を根にする（木の高さが1つ減る）
+- `pub fn first_key_value(&self) -> Option[(&K, &V)]` — 最小のキーとその値
+- `pub fn last_key_value(&self) -> Option[(&K, &V)]` — 最大のキーとその値
+- `pub fn pop_first(&mut self) -> Option[(K, V)]` — 最小のキーを取り除いて返す
+- `pub fn pop_last(&mut self) -> Option[(K, V)]` — 最大のキーを取り除いて返す
+- `pub fn iter(&self) -> BTreeIter[K, V]` — キーの昇順に (&K, &V) を返す反復子
+- `pub fn keys(&self) -> BTreeKeys[K, V]`
+- `pub fn values(&self) -> BTreeValues[K, V]`
+- `pub fn iter_mut['a](&'a mut self) -> BTreeIterMut['a, K, V]` — キーの昇順に (&K, &mut V) を返す反復子。値だけを書き換えられる
+- `pub fn range_mut['a, R: std.ops.RangeBounds[K]](&'a mut self, r: R) -> BTreeRangeMut['a, K, V, R]` — キーが範囲 r に入る要素を昇順に (&K, &mut V) で返す反復子
+- `pub fn values_mut['a](&'a mut self) -> BTreeValuesMut['a, K, V]` — 値の可変参照をキーの昇順に返す反復子
+- `fn split_full_root(&mut self)` — 根が満杯なら、新しい根の下で2つに分けておく（木の高さが1つ増える）。挿入の前に呼ぶ
+- `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを挿入し、入れた値への可変参照を返す
+- `pub fn entry['a](&'a mut self, k: K) -> BTreeEntry['a, K, V]` — k の入口。あれば BTreeEntry.Occupied、なければ BTreeEntry.Vacant を返す
+- `pub fn range[R: std.ops.RangeBounds[K]](&self, r: R) -> BTreeRange[K, V, R]` — キーが範囲 r（`a..b` `a..=b` `a..` `..b` `..=b` `..`）に入る要素を昇順に返す反復子
+- `pub fn extract_range[R: std.ops.RangeBounds[K]](&mut self, r: R) -> Vec[(K, V)]` — キーが範囲 r に入る要素をすべて取り除き、キーの昇順の Vec で返す。O(k log² n)（k は取り除く数）
+- `fn extract_bounds(&mut self, lo: Bound[&K], hi: Bound[&K]) -> Vec[(K, V)]` — 下限 lo・上限 hi の間の要素をすべて取り除き、キーの昇順の Vec で返す
+- `pub fn extract_if['a, F: FnMut(&K, &mut V) -> bool](&'a mut self, f: F) -> BTreeExtractIf['a, K, V, F]` — f が true を返す要素を取り除いて (キー, 値) をキーの昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る
+- `pub fn split_off(&mut self, k: &K) -> BTreeMap[K, V]` — キーが k 以上の要素を新しい BTreeMap に移して返し、自分には k より小さい要素を残す
+- `pub fn retain[F: FnMut(&K, &mut V) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn append(&mut self, other: &mut BTreeMap[K, V])` — other の要素をすべて移す（同じキーは other の値になる）。other は空になる
+- `pub fn extend[I: std.iter.IntoIterator[Item = (K, V)]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V]`
+
+**`impl[K: Ord, V] std.default.Default for BTreeMap[K, V]`**
+
+- `fn default() -> BTreeMap[K, V]`
+
+**`impl[K: Ord + std.clone.Clone, V: std.clone.Clone] std.clone.Clone for BTreeMap[K, V]`**
+
+- `fn clone(&self) -> BTreeMap[K, V]`
+
+**`impl[K: Ord, V: Eq] Eq for BTreeMap[K, V]`**
+
+- `fn eq(&self, other: &BTreeMap[K, V]) -> bool`
+
+**`impl[K: Ord + std.fmt.Debug, V: std.fmt.Debug] std.fmt.Debug for BTreeMap[K, V]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[K: Ord, V] std.convert.From[Vec[(K, V)]] for BTreeMap[K, V]`**
+
+- `fn from(v: Vec[(K, V)]) -> BTreeMap[K, V]`
+
+```tsurugi
+pub struct BTreeIter['a, K, V]
+```
+BTreeMap の要素をキーの昇順に返す反復子
+
+**`impl['a, K, V] BTreeIter['a, K, V]`**
+
+- `fn descend(&mut self, n: &'a BNode[K, V])` — n から左端の葉まで降りる
+- `fn descend_back(&mut self, n: &'a BNode[K, V])` — n から右端の葉まで降りる（next_back 用）
+
+**`impl['a, K: Ord, V] BTreeIter['a, K, V]`**
+
+- `fn seek(&mut self, n: &'a BNode[K, V], b: Bound[&K])` — 下限 b を満たす最初のキーの手前まで降りる
+
+**`impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeIter['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct BTreeRange['a, K, V, R]
+```
+BTreeMap.range の反復子
+
+**`impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRange['a, K, V, R]`**
+
+- `type Item = (&'a K, &'a V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a V)]`
+
+```tsurugi
+pub struct BTreeKeys['a, K, V]
+```
+BTreeMap のキーを昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V]`**
+
+- `type Item = &'a K`
+- `fn next(&mut self) -> Option[&'a K]`
+
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeKeys['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[&'a K]`
+
+```tsurugi
+pub struct BTreeValues['a, K, V]
+```
+BTreeMap の値をキーの昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V]`**
+
+- `type Item = &'a V`
+- `fn next(&mut self) -> Option[&'a V]`
+
+**`impl['a, K, V] std.iter.DoubleEndedIterator for BTreeValues['a, K, V]`**
+
+- `fn next_back(&mut self) -> Option[&'a V]`
+
+```tsurugi
+pub struct BTreeIntoIter[K: Ord, V]
+```
+BTreeMap の要素をキーの昇順に値で返す反復子
+
+**`impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Ord, V] std.iter.DoubleEndedIterator for BTreeIntoIter[K, V]`**
+
+- `fn next_back(&mut self) -> Option[(K, V)]`
+
+**`impl[K: Ord, V] std.iter.IntoIterator for BTreeMap[K, V]`**
+
+- `type Item = (K, V)`
+- `type IntoIter = BTreeIntoIter[K, V]`
+- `fn into_iter(self) -> BTreeIntoIter[K, V]`
+
+**`impl['a, K: Ord, V] std.iter.IntoIterator for &'a BTreeMap[K, V]`**
+
+- `type Item = (&'a K, &'a V)`
+- `type IntoIter = BTreeIter['a, K, V]`
+- `fn into_iter(self) -> BTreeIter['a, K, V]`
+
+```tsurugi
+pub struct BTreeIterMut['a, K, V]
+```
+BTreeMap の要素をキーの昇順に (&K, &mut V) で返す反復子
+
+**`impl['a, K, V] BTreeIterMut['a, K, V]`**
+
+- `fn push_node(&mut self, n: &'a mut BNode[K, V])` — 節を3つの反復子に分けて積む（それぞれ別のフィールドを借りるので同時に持てる）
+
+**`impl['a, K: Ord, V] BTreeIterMut['a, K, V]`**
+
+- `fn seek(&mut self, n: &'a mut BNode[K, V], b: Bound[&K])` — 下限 b を満たす最初のキーの手前まで降りる。各節の反復子を、飛ばすキーと子の分だけ進めて積む
+
+**`impl['a, K, V] std.iter.Iterator for BTreeIterMut['a, K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
+
+```tsurugi
+pub struct BTreeRangeMut['a, K, V, R]
+```
+BTreeMap.range_mut の反復子
+
+**`impl['a, K: Ord, V, R: std.ops.RangeBounds[K]] std.iter.Iterator for BTreeRangeMut['a, K, V, R]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `fn next(&mut self) -> Option[(&'a K, &'a mut V)]`
+
+```tsurugi
+pub struct BTreeExtractIf['a, K: Ord, V, F]
+```
+BTreeMap.extract_if の反復子。調べる前の要素を rest に移しておき、残す要素は昇順に表へ戻す。 手放すときに、まだ調べていない要素を表へ戻す
+
+**`impl['a, K: Ord, V, F: FnMut(&K, &mut V) -> bool] std.iter.Iterator for BTreeExtractIf['a, K, V, F]`**
+
+- `type Item = (K, V)`
+- `fn next(&mut self) -> Option[(K, V)]`
+
+**`impl['a, K: Ord, V, F] std.ops.Drop for BTreeExtractIf['a, K, V, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct BTreeSetExtractIf['a, T: Ord, F]
+```
+BTreeSet.extract_if の反復子
+
+**`impl['a, T: Ord, F: FnMut(&T) -> bool] std.iter.Iterator for BTreeSetExtractIf['a, T, F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: Ord, F] std.ops.Drop for BTreeSetExtractIf['a, T, F]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct BTreeValuesMut['a, K, V]
+```
+BTreeMap の値の可変参照をキーの昇順に返す反復子
+
+**`impl['a, K, V] std.iter.Iterator for BTreeValuesMut['a, K, V]`**
+
+- `type Item = &'a mut V`
+- `fn next(&mut self) -> Option[&'a mut V]`
+
+**`impl['a, K: Ord, V] std.iter.IntoIterator for &'a mut BTreeMap[K, V]`**
+
+- `type Item = (&'a K, &'a mut V)`
+- `type IntoIter = BTreeIterMut['a, K, V]`
+- `fn into_iter(self) -> BTreeIterMut['a, K, V]`
+
+```tsurugi
+pub enum BTreeEntry['a, K: Ord, V]
+```
+BTreeMap.entry の結果：キーがあるか（Occupied）ないか（Vacant）
+
+**`impl['a, K: Ord, V] BTreeEntry['a, K, V]`**
+
+- `pub fn or_insert(self, v: V) -> &'a mut V` — あれば値への可変参照を、なければ v を挿入してその可変参照を返す
+- `pub fn or_insert_with[F: FnOnce() -> V](self, f: F) -> &'a mut V` — なければ f() の値を挿入する（f はキーがないときだけ呼ばれる）
+- `pub fn or_insert_with_key[F: FnOnce(&K) -> V](self, f: F) -> &'a mut V` — なければ f(&key) の値を挿入する
+- `pub fn and_modify[F: FnOnce(&mut V)](self, f: F) -> BTreeEntry['a, K, V]` — あれば f で値を書き換える。入口をそのまま返すので or_insert などを続けられる
+- `pub fn key(&self) -> &K`
+
+**`impl['a, K: Ord, V: std.default.Default] BTreeEntry['a, K, V]`**
+
+- `pub fn or_default(self) -> &'a mut V` — なければ V.default() を挿入する
+
+```tsurugi
+pub struct BTreeOccupiedEntry['a, K: Ord, V]
+```
+キーがある入口。探したキーを持っていて、値はそのキーで引く（O(log n)）
+
+**`impl['a, K: Ord, V] BTreeOccupiedEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K` — 表の中のキー
+- `pub fn get(&self) -> &V`
+- `pub fn get_mut(&mut self) -> &mut V`
+- `pub fn into_mut(self) -> &'a mut V` — 表を借りている間ずっと使える、値への可変参照にする
+- `pub fn insert(&mut self, v: V) -> V` — 値を置き換えて古い値を返す
+- `pub fn remove(self) -> V` — 取り除いて値を返す
+- `pub fn remove_entry(self) -> (K, V)` — 取り除いて（表の中の）キーと値を返す
+
+```tsurugi
+pub struct BTreeVacantEntry['a, K: Ord, V]
+```
+キーがない入口。挿入するキーを持っている
+
+**`impl['a, K: Ord, V] BTreeVacantEntry['a, K, V]`**
+
+- `pub fn key(&self) -> &K`
+- `pub fn into_key(self) -> K` — 挿入せずにキーを取り戻す
+- `pub fn insert(self, v: V) -> &'a mut V` — v を挿入して、その可変参照を返す
+
+```tsurugi
+pub struct BTreeSet[T: Ord]
+```
+順序付きの集合。`T: Ord`。BTreeMap[T, ()] の上に作り、反復は昇順
+
+**`impl[T: Ord] BTreeSet[T]`**
+
+- `pub fn new() -> BTreeSet[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `pub fn insert(&mut self, x: T) -> bool` — 追加する。新しく入ったなら true
+- `pub fn contains(&self, x: &T) -> bool`
+- `pub fn remove(&mut self, x: &T) -> bool` — 取り除く。入っていたなら true
+- `pub fn first(&self) -> Option[&T]`
+- `pub fn last(&self) -> Option[&T]`
+- `pub fn pop_first(&mut self) -> Option[T]`
+- `pub fn pop_last(&mut self) -> Option[T]`
+- `pub fn iter(&self) -> BTreeKeys[T, ()]`
+- `pub fn range[R: std.ops.RangeBounds[T]](&self, r: R) -> BTreeSetRange[T, R]` — 範囲 r に入る要素を昇順に返す反復子
+- `pub fn append(&mut self, other: &mut BTreeSet[T])` — other の要素をすべて移す。other は空になる
+- `pub fn extract_if['a, F: FnMut(&T) -> bool](&'a mut self, f: F) -> BTreeSetExtractIf['a, T, F]` — f が true を返す要素を取り除いて昇順に返す反復子。反復子が進んだ分だけ調べて取り除き、 途中で手放すと、まだ調べていない要素は残る
+- `pub fn split_off(&mut self, x: &T) -> BTreeSet[T]` — x 以上の要素を新しい BTreeSet に移して返し、自分には x より小さい要素を残す
+- `pub fn extract_range[R: std.ops.RangeBounds[T]](&mut self, r: R) -> Vec[T]` — 範囲 r に入る要素をすべて取り除き、昇順の Vec で返す
+- `pub fn range_mut['a, R: std.ops.RangeBounds[T]](&'a mut self, r: R) -> BTreeSetRangeMut['a, T]` — 範囲 r に入る要素を書き換えるための入れ物を返す。要素はいったん集合から取り除かれ、 入れ物（`iter_mut`・`&mut []T` として）で書き換えたあと、入れ物を手放すときに挿入し直されて順序が保たれる （書き換えで等しくなった要素は1つにまとまる）。O(k log n)
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す要素を取り除く
+- `pub fn is_subset(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn is_superset(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn is_disjoint(&self, other: &BTreeSet[T]) -> bool`
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T]`
+
+**`impl[T: Ord + std.clone.Clone] BTreeSet[T]`**
+
+- `pub fn union(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — どちらかにある要素（昇順）
+- `pub fn intersection(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — 両方にある要素（昇順）
+- `pub fn difference(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — self にあって other にない要素（昇順）
+- `pub fn symmetric_difference(&self, other: &BTreeSet[T]) -> BTreeSet[T]` — どちらか一方にだけある要素（昇順）
+
+**`impl[T: Ord] std.default.Default for BTreeSet[T]`**
+
+- `fn default() -> BTreeSet[T]`
+
+**`impl[T: Ord + std.clone.Clone] std.clone.Clone for BTreeSet[T]`**
+
+- `fn clone(&self) -> BTreeSet[T]`
+
+**`impl[T: Ord] Eq for BTreeSet[T]`**
+
+- `fn eq(&self, other: &BTreeSet[T]) -> bool`
+
+**`impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BTreeSet[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Ord] std.convert.From[Vec[T]] for BTreeSet[T]`**
+
+- `fn from(v: Vec[T]) -> BTreeSet[T]`
+
+```tsurugi
+pub struct BTreeSetRangeMut['a, T: Ord]
+```
+BTreeSet.range_mut の入れ物。範囲の要素を昇順に持ち、手放すときに集合へ挿入し直す
+
+**`impl['a, T: Ord] BTreeSetRangeMut['a, T]`**
+
+- `pub fn len(&self) -> usize` — 取り出した要素の数
+- `pub fn is_empty(&self) -> bool`
+- `pub fn iter(&self) -> std.slice.Iter[T]` — 要素の参照（取り出したときの昇順）
+- `pub fn iter_mut['b](&'b mut self) -> std.slice.IterMut['b, T]` — 要素の可変参照（取り出したときの昇順）
+
+**`impl['a, T: Ord] std.ops.Deref for BTreeSetRangeMut['a, T]`**
+
+- `type Target = []T`
+- `fn deref(&self) -> &[]T`
+
+**`impl['a, T: Ord] std.ops.DerefMut for BTreeSetRangeMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut []T`
+
+**`impl['a, 'b, T: Ord] std.iter.IntoIterator for &'b mut BTreeSetRangeMut['a, T]`**
+
+- `type Item = &'b mut T`
+- `type IntoIter = std.slice.IterMut['b, T]`
+- `fn into_iter(self) -> std.slice.IterMut['b, T]`
+
+**`impl['a, T: Ord] std.ops.Drop for BTreeSetRangeMut['a, T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct BTreeSetRange['a, T, R]
+```
+BTreeSet.range の反復子
+
+**`impl['a, T: Ord, R: std.ops.RangeBounds[T]] std.iter.Iterator for BTreeSetRange['a, T, R]`**
+
+- `type Item = &'a T`
+- `fn next(&mut self) -> Option[&'a T]`
+
+```tsurugi
+pub struct BTreeSetIntoIter[T: Ord]
+```
+BTreeSet の要素を昇順に値で返す反復子
+
+**`impl[T: Ord] std.iter.Iterator for BTreeSetIntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Ord] std.iter.DoubleEndedIterator for BTreeSetIntoIter[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T: Ord] std.iter.IntoIterator for BTreeSet[T]`**
+
+- `type Item = T`
+- `type IntoIter = BTreeSetIntoIter[T]`
+- `fn into_iter(self) -> BTreeSetIntoIter[T]`
+
+**`impl['a, T: Ord] std.iter.IntoIterator for &'a BTreeSet[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = BTreeKeys['a, T, ()]`
+- `fn into_iter(self) -> BTreeKeys['a, T, ()]`
+
+```tsurugi
+pub struct BinaryHeap[T: Ord]
+```
+最大値を先に取り出す優先度付きキュー（2分ヒープ）。`T: Ord`。 push・pop は O(log n)、peek は O(1)。最小値から取り出すには `std.cmp.Reverse` で包む
+
+**`impl[T: Ord] BinaryHeap[T]`**
+
+- `pub fn new() -> BinaryHeap[T]`
+- `pub fn with_capacity(n: usize) -> BinaryHeap[T]`
+- `pub fn len(&self) -> usize`
+- `pub fn is_empty(&self) -> bool`
+- `pub fn clear(&mut self)`
+- `fn sift_up(&mut self, i: usize)` — 位置 i の要素を、親より大きい間だけ上へ動かす
+- `fn sift_down(&mut self, i: usize, n: usize)` — 位置 i の要素を、大きい方の子より小さい間だけ下へ動かす（先頭 n 個の範囲で）
+- `fn rebuild(&mut self)` — 全体をヒープの順に並べ直す。O(n)
+- `pub fn push(&mut self, x: T)`
+- `pub fn pop(&mut self) -> Option[T]` — 最大の要素を取り除いて返す
+- `pub fn peek(&self) -> Option[&T]` — 最大の要素
+- `pub fn peek_mut['a](&'a mut self) -> Option[PeekMut['a, T]]` — 最大の要素への可変参照の代わり。PeekMut を手放すときにヒープの順を直す
+- `pub fn iter(&self) -> std.slice.Iter[T]` — 順序を定めない要素の参照の反復子
+- `pub fn into_vec(self) -> Vec[T]` — 中身の Vec（順序はヒープの内部の並び）
+- `pub fn into_iter_sorted(self) -> HeapIntoIterSorted[T]` — 大きい順に要素を値で返す反復子。1つ取り出すごとに O(log n) で、使った分だけ並べる
+- `pub fn drain_sorted['a](&'a mut self) -> HeapDrainSorted['a, T]` — 大きい順に要素を値で取り出す反復子。ヒープを可変で借り、反復子を手放すと残りの要素も取り除く（ヒープは空になる）
+- `pub fn into_sorted_vec(mut self) -> Vec[T]` — 昇順に並べた Vec。O(n log n)
+- `pub fn append(&mut self, other: &mut BinaryHeap[T])` — other の要素をすべて移す。other は空になる
+- `pub fn retain[F: FnMut(&T) -> bool](&mut self, f: F)` — f が false を返す要素を取り除く
+- `pub fn drain(&mut self) -> std.vec.IntoIter[T]` — すべての要素を取り出す（順序は定めない）。ヒープは空になる
+- `pub fn extend[I: std.iter.IntoIterator[Item = T]](&mut self, items: I)`
+- `pub fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
+
+**`impl[T: Ord] std.default.Default for BinaryHeap[T]`**
+
+- `fn default() -> BinaryHeap[T]`
+
+**`impl[T: Ord + std.clone.Clone] std.clone.Clone for BinaryHeap[T]`**
+
+- `fn clone(&self) -> BinaryHeap[T]`
+
+**`impl[T: Ord + std.fmt.Debug] std.fmt.Debug for BinaryHeap[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Ord] std.convert.From[Vec[T]] for BinaryHeap[T]`**
+
+- `fn from(v: Vec[T]) -> BinaryHeap[T]` — Vec をそのままヒープの順に並べ直す。O(n)
+
+**`impl[T: Ord] std.iter.IntoIterator for BinaryHeap[T]`**
+
+- `type Item = T`
+- `type IntoIter = std.vec.IntoIter[T]`
+- `fn into_iter(self) -> std.vec.IntoIter[T]`
+
+**`impl['a, T: Ord] std.iter.IntoIterator for &'a BinaryHeap[T]`**
+
+- `type Item = &'a T`
+- `type IntoIter = std.slice.Iter['a, T]`
+- `fn into_iter(self) -> std.slice.Iter['a, T]`
+
+```tsurugi
+pub struct HeapIntoIterSorted[T: Ord]
+```
+BinaryHeap.into_iter_sorted の反復子。残りはヒープのまま持ち、next ごとに最大の要素を取り出す
+
+**`impl[T: Ord] HeapIntoIterSorted[T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl[T: Ord] std.iter.Iterator for HeapIntoIterSorted[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub struct HeapDrainSorted['a, T: Ord]
+```
+BinaryHeap.drain_sorted の反復子。next ごとに最大の要素を取り出し、drop で残りを捨てる
+
+**`impl['a, T: Ord] HeapDrainSorted['a, T]`**
+
+- `pub fn len(&self) -> usize` — まだ返していない要素の数
+
+**`impl['a, T: Ord] std.iter.Iterator for HeapDrainSorted['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl['a, T: Ord] std.ops.Drop for HeapDrainSorted['a, T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct PeekMut['a, T: Ord]
+```
+BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放すときに位置を直す
+
+**`impl['a, T: Ord] PeekMut['a, T]`**
+
+- `pub fn pop(mut self) -> T` — 最大の要素を取り除いて返す
+
+**`impl['a, T: Ord] std.ops.Deref for PeekMut['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T: Ord] std.ops.DerefMut for PeekMut['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T: Ord] std.ops.Drop for PeekMut['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[K: Hash + Eq, V] std.iter.FromIterator[(K, V)] for HashMap[K, V]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> HashMap[K, V]`
+
+**`impl[T: Hash + Eq] std.iter.FromIterator[T] for HashSet[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> HashSet[T]`
+
+**`impl[T] std.iter.FromIterator[T] for VecDeque[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> VecDeque[T]`
+
+**`impl[K: Ord, V] std.iter.FromIterator[(K, V)] for BTreeMap[K, V]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = (K, V)]](items: I) -> BTreeMap[K, V]`
+
+**`impl[T: Ord] std.iter.FromIterator[T] for BTreeSet[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BTreeSet[T]`
+
+**`impl[T: Ord] std.iter.FromIterator[T] for BinaryHeap[T]`**
+
+- `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
 
 ## `std.error`
 
@@ -1559,11 +4294,334 @@ pub fn unix_ms() -> u64
 ```
 現在の UNIX 時刻（ミリ秒）
 
+## `std.thread`
+
+スレッド（§7.12）  `spawn(f)` は f を新しいスレッドで実行し、`JoinHandle` を返す。`join()` はスレッドの終了を待って f の戻り値を返す。 f と戻り値はスレッドをまたいで移るので `Send` を満たし、借用を含まない（`'static`）必要がある。 スレッドを共有したいデータは `std.sync.Arc` で包み、変更するなら `std.sync.Mutex` などで保護する。 スレッドの中でパニックすると、プロセス全体がパニックの終了コードで終わる。
+
+```tsurugi
+pub struct JoinHandle[T]
+```
+実行中のスレッド。`join()` で終了を待ち、戻り値を受け取る。join せずに drop すると、スレッドは切り離されて動き続ける
+
+```tsurugi
+@track_caller
+pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> JoinHandle[T]
+```
+
+**`impl[T] JoinHandle[T]`**
+
+- `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
+
+**`impl[T] Drop for JoinHandle[T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub fn sleep_ms(ms: u64)
+```
+現在のスレッドを ms ミリ秒止める
+
+```tsurugi
+pub fn sleep_ns(ns: u64)
+```
+現在のスレッドを ns ナノ秒止める
+
+```tsurugi
+pub fn yield_now()
+```
+他のスレッドに実行を譲る
+
+```tsurugi
+pub fn available_parallelism() -> usize
+```
+同時に実行できるスレッドの数の目安（CPU の数）
+
+```tsurugi
+pub struct Scope['env]
+```
+`scope` の中でスレッドを起動するためのもの。`s.spawn(f)` の f は、scope の外の局所変数を借用できる。 'env は借用できるデータの生存期間で、Scope['env] は 'env について不変である
+
+```tsurugi
+pub struct ScopedJoinHandle[T]
+```
+スコープ付きスレッドの終了を待ち、戻り値を受け取るもの。join しなくても、scope が戻る前にスレッドは終わる
+
+```tsurugi
+pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T
+```
+スコープ付きスレッドを使う区間を作る。f には `&Scope` が渡され、`s.spawn(…)` で起動したスレッドは scope の外の局所変数を借用できる。scope は、f が戻った後、起動されたすべてのスレッドの終了を待ってから f の戻り値を返す  ``` let mut v = Vec.new() let n = 3 std.thread.scope(|s| { s.spawn(|| v.push(n)) }) ```
+
+**`impl['env] Scope['env]`**
+
+- `@track_caller pub fn spawn[F: FnOnce() -> T + Send + 'env, T: Send + 'env](&self, f: F) -> ScopedJoinHandle[T]` — f を新しいスレッドで実行する。f と戻り値は 'env の間有効なデータ（scope の外の局所変数への参照など）を借用できる
+
+**`impl[T] ScopedJoinHandle[T]`**
+
+- `pub fn is_finished(&self) -> bool` — スレッドが終わったか
+- `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
+
+**`impl[T] Drop for ScopedJoinHandle[T]`**
+
+- `fn drop(&mut self)`
+
+## `std.sync`
+
+スレッド間の共有と同期（§7.12）  - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照 - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる - `Condvar`：条件が成り立つまで Mutex を手放して待つ - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）
+
+```tsurugi
+pub struct Arc[T]
+```
+スレッド間で共有できる参照カウント。中身は共有参照 `&T` でしか触れられないので、 変更するには `Mutex`・アトミック型などと組み合わせる
+
+```tsurugi
+pub struct Weak[T]
+```
+中身を生かさない Arc の参照。`upgrade()` で、中身がまだ生きていれば `Arc` を得られる
+
+**`impl[T] Arc[T]`**
+
+- `pub fn new(v: T) -> Arc[T]`
+- `fn inner(&self) -> &ArcInner[T]`
+- `pub fn strong_count(this: &Arc[T]) -> usize`
+- `pub fn weak_count(this: &Arc[T]) -> usize`
+- `pub fn downgrade(this: &Arc[T]) -> Weak[T]` — 弱参照を作る
+- `pub fn ptr_eq(a: &Arc[T], b: &Arc[T]) -> bool` — 2つの Arc が同じ領域を指すか
+- `pub fn get_mut(this: &mut Arc[T]) -> Option[&mut T]` — 他に強参照も弱参照もなければ、中身への可変参照を返す
+- `pub fn try_unwrap(this: Arc[T]) -> Result[T, Arc[T]]` — 強参照が this だけなら中身を取り出す。そうでなければ this をそのまま返す
+- `pub fn get(&self) -> &T`
+
+**`impl[T] Clone for Arc[T]`**
+
+- `fn clone(&self) -> Arc[T]`
+
+**`impl[T] std.ops.Deref for Arc[T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl[T] Drop for Arc[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Arc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.fmt.Display] std.fmt.Display for Arc[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: Eq] Eq for Arc[T]`**
+
+- `fn eq(&self, other: &Arc[T]) -> bool`
+
+**`impl[T] Weak[T]`**
+
+- `pub fn new() -> Weak[T]` — どの値も指さない弱参照（upgrade は常に None）
+- `pub fn upgrade(&self) -> Option[Arc[T]]` — 中身がまだ生きていれば、強参照を作って返す
+- `pub fn strong_count(&self) -> usize` — 中身を指す強参照の数
+- `pub fn weak_count(&self) -> usize` — 弱参照の数（強参照がなければ 0）
+- `pub fn ptr_eq(&self, other: &Weak[T]) -> bool` — 2つの Weak が同じ領域を指すか
+
+**`impl[T] Clone for Weak[T]`**
+
+- `fn clone(&self) -> Weak[T]`
+
+**`impl[T] Default for Weak[T]`**
+
+- `fn default() -> Weak[T]`
+
+**`impl[T] Drop for Weak[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] std.fmt.Debug for Weak[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Mutex[T]
+```
+中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` を通して中身を読み書きし、 ガードを drop するとロックが外れる。ロック中にパニックするとプロセスが終わるため、ロックの「毒」状態はない
+
+```tsurugi
+pub struct MutexGuard['a, T]
+```
+`Mutex.lock` が返すロックの保持。drop するとロックが外れる
+
+**`impl[T] Mutex[T]`**
+
+- `pub fn new(v: T) -> Mutex[T]`
+- `pub fn lock['a](&'a self) -> MutexGuard['a, T]` — ロックを取る。他のスレッドが持っていれば、外れるまで待つ。 同じスレッドで2回ロックすると、永久に待つ（デッドロック）
+- `fn lock_contended(&self)`
+- `pub fn try_lock['a](&'a self) -> Option[MutexGuard['a, T]]` — ロックが空いていれば取る。空いていなければ None
+- `fn unlock(&self)`
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、ロックせずに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+
+**`impl[T: Default] Default for Mutex[T]`**
+
+- `fn default() -> Mutex[T]`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for Mutex[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T] std.ops.Deref for MutexGuard['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] std.ops.DerefMut for MutexGuard['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T] Drop for MutexGuard['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for MutexGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Display] std.fmt.Display for MutexGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct Condvar
+```
+条件変数。Mutex で守った条件が成り立つまで、ロックを手放して待つ。 `wait` は通知がなくても戻ることがあるので、条件はループで確かめる（または `wait_while` を使う）
+
+**`impl Condvar`**
+
+- `pub fn new() -> Condvar`
+- `pub fn wait['a, T](&self, guard: MutexGuard['a, T]) -> MutexGuard['a, T]` — ガードのロックを外して通知を待ち、ロックを取り直して返す
+- `pub fn wait_while['a, T, F: FnMut(&mut T) -> bool](&self, guard: MutexGuard['a, T], mut cond: F) -> MutexGuard['a, T]` — cond が true の間、待ち続ける。戻ったときは cond が false でロックを持っている
+- `pub fn notify_one(&self)` — 待っているスレッドを1つ起こす
+- `pub fn notify_all(&self)` — 待っているスレッドをすべて起こす
+
+**`impl Default for Condvar`**
+
+- `fn default() -> Condvar`
+
+```tsurugi
+pub struct Sender[T]
+```
+値を送る側。複製して複数のスレッドから送れる。すべての Sender が drop されると、受け手の `recv` は Err を返す
+
+```tsurugi
+pub struct Receiver[T]
+```
+値を受け取る側
+
+```tsurugi
+pub struct SendError[T]
+```
+受け手が drop されていて送れなかった。送ろうとした値を返す
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct RecvError
+```
+すべての送り手が drop されていて、もう値が来ない
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum TryRecvError
+```
+`try_recv` が値を返せなかった理由
+
+**`impl[T] std.fmt.Debug for SendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.fmt.Display for SendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Display for RecvError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn channel[T]() -> (Sender[T], Receiver[T])
+```
+送り手と受け手の組を作る。送った値は送った順に受け取られる（送り手ごと）。容量の上限はない
+
+**`impl[T] Sender[T]`**
+
+- `pub fn send(&self, v: T) -> Result[(), SendError[T]]` — 値を送る。受け手が drop されていれば Err で値を返す
+
+**`impl[T] Clone for Sender[T]`**
+
+- `fn clone(&self) -> Sender[T]`
+
+**`impl[T] Drop for Sender[T]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T] Queue[T]`**
+
+- `fn pop(&mut self) -> Option[T]`
+
+**`impl[T] Receiver[T]`**
+
+- `pub fn recv(&self) -> Result[T, RecvError]` — 値が来るまで待って受け取る。すべての送り手が drop されていて、残っている値もなければ Err
+- `pub fn try_recv(&self) -> Result[T, TryRecvError]` — 待たずに受け取る
+- `pub fn iter['a](&'a self) -> Iter['a, T]` — すべての送り手が drop されるまで、来た値を順に返す反復子
+
+**`impl[T] Drop for Receiver[T]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Iter['a, T]
+```
+`Receiver.iter` が返す反復子
+
+**`impl['a, T] std.iter.Iterator for Iter['a, T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.IntoIterator for Receiver[T]`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T]`
+- `fn into_iter(self) -> IntoIter[T]`
+
+```tsurugi
+pub struct IntoIter[T]
+```
+Receiver を消費して、来た値を順に返す反復子
+
+**`impl[T] std.iter.Iterator for IntoIter[T]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
 ## `std.sys`
 
 OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。実装は runtime/tsr_rt.c。
 
 ## `std.prim`
+
+**`impl std.fmt.LowerHex for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.UpperHex for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Binary for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.fmt.Octal for i32`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 **`impl std.fmt.Display for i32`**
 
@@ -1597,6 +4655,22 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 
 - `fn hash(&self, h: &mut std.hash.Hasher)`
 
+**`impl std.iter.Sum[i32] for i32`**
+
+- `fn sum[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32`
+
+**`impl['a] std.iter.Sum[&'a i32] for i32`**
+
+- `fn sum[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32`
+
+**`impl std.iter.Product[i32] for i32`**
+
+- `fn product[I: std.iter.Iterator[Item = i32]](mut it: I) -> i32`
+
+**`impl['a] std.iter.Product[&'a i32] for i32`**
+
+- `fn product[I: std.iter.Iterator[Item = &'a i32]](mut it: I) -> i32`
+
 **`impl std.str.FromStr for i32`**
 
 - `type Err = std.str.ParseIntError`
@@ -1619,6 +4693,22 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn saturating_sub(self, other: i32) -> i32`
 - `pub fn to_string(self) -> String`
 - `pub fn abs(self) -> i32`
+
+**`impl std.iter.Sum[f64] for f64`**
+
+- `fn sum[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64`
+
+**`impl['a] std.iter.Sum[&'a f64] for f64`**
+
+- `fn sum[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64`
+
+**`impl std.iter.Product[f64] for f64`**
+
+- `fn product[I: std.iter.Iterator[Item = f64]](mut it: I) -> f64`
+
+**`impl['a] std.iter.Product[&'a f64] for f64`**
+
+- `fn product[I: std.iter.Iterator[Item = &'a f64]](mut it: I) -> f64`
 
 **`impl std.clone.Clone for f64`**
 
@@ -1688,6 +4778,100 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_alphabetic(self) -> bool`
 - `pub fn is_whitespace(self) -> bool`
 - `pub fn to_digit(self) -> Option[u32]`
+- `pub fn is_alphanumeric(self) -> bool` — 数字（`0`〜`9`）か英字か
+- `pub fn is_numeric(self) -> bool` — 数字（`0`〜`9`）か
+- `pub fn is_uppercase(self) -> bool` — 英大文字（`A`〜`Z`）か
+- `pub fn is_lowercase(self) -> bool` — 英小文字（`a`〜`z`）か
+- `pub fn is_control(self) -> bool` — 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
+- `pub fn is_ascii(self) -> bool` — ASCII（U+0000〜U+007F）か
+- `pub fn is_ascii_digit(self) -> bool`
+- `pub fn is_ascii_alphabetic(self) -> bool`
+- `pub fn is_ascii_alphanumeric(self) -> bool`
+- `pub fn is_ascii_uppercase(self) -> bool`
+- `pub fn is_ascii_lowercase(self) -> bool`
+- `pub fn is_ascii_hexdigit(self) -> bool`
+- `pub fn is_ascii_whitespace(self) -> bool` — ASCII の空白（空白・タブ・改行・改ページ・復帰）か
+
+## `std.array`
+
+固定長配列 `[N]T` を作る関数と、配列のメソッド
+
+```tsurugi
+pub fn from_fn[T, comptime N: usize, F: FnMut(usize) -> T](mut f: F) -> [N]T
+```
+f(0), f(1), …, f(N-1) を要素とする配列。N は結果の型から決まる（`let a: [4]usize = std.array.from_fn(|i| i * i)`）
+
+**`impl[T, comptime N: usize] [N]T`**
+
+- `pub fn is_empty(&self) -> bool`
+- `pub fn map[U, F: FnMut(T) -> U](self, mut f: F) -> [N]U` — 各要素を f で変換した配列（要素を先頭から順に f へ移す）
+- `pub fn each_ref['a](&'a self) -> [N]&'a T` — 各要素への参照の配列
+- `pub fn each_mut['a](&'a mut self) -> [N]&'a mut T` — 各要素への可変参照の配列
+- `pub fn zip[U](self, other: [N]U) -> [N](T, U)` — 2つの配列の同じ位置の要素の組の配列
+- `pub fn concat[comptime M: usize](self, other: [M]T) -> [N + M]T` — 2つの配列をつなげた配列 `[N + M]T`（要素を移す。`[1, 2].concat([3])` は `[1, 2, 3]`）
+- `@track_caller pub fn split_array[comptime K: usize](self) -> ([K]T, [N - K]T)` — 先頭の K 個と残りに分けた組 `([K]T, [N - K]T)`（要素を移す）。K > N ならパニックする
+- `pub fn into_vec(self) -> Vec[T]` — 要素を移した Vec
+
+**`impl[T, comptime N: usize, comptime M: usize] [N][M]T`**
+
+- `pub fn flatten(self) -> [N * M]T` — 配列の配列を1つの配列 `[N * M]T` に平らにする（要素を移す。`[[1, 2], [3, 4]].flatten()` は `[1, 2, 3, 4]`）
+
+**`impl[T, comptime N: usize] std.iter.IntoIterator for [N]T`**
+
+- `type Item = T`
+- `type IntoIter = IntoIter[T, N]`
+- `fn into_iter(self) -> IntoIter[T, N]`
+
+```tsurugi
+pub struct IntoIter[T, comptime N: usize]
+```
+配列の要素を値で返す反復子（`[N]T` の `into_iter`）。 配列を `ManuallyDrop` に包んで持ち、まだ返していない添字 start..end の要素だけを drop で解放する
+
+**`impl[T, comptime N: usize] IntoIter[T, N]`**
+
+- `fn base(&mut self) -> *mut T`
+- `pub fn as_slice(&self) -> &[]T` — まだ返していない要素のスライス
+- `pub fn as_mut_slice(&mut self) -> &mut []T` — まだ返していない要素の可変スライス
+
+**`impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T, comptime N: usize] std.iter.DoubleEndedIterator for IntoIter[T, N]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T, comptime N: usize] std.ops.Drop for IntoIter[T, N]`**
+
+- `fn drop(&mut self)`
+
+**`impl[T: std.clone.Clone, comptime N: usize] std.clone.Clone for IntoIter[T, N]`**
+
+- `fn clone(&self) -> IntoIter[T, N]`
+
+**`impl[T: std.fmt.Debug, comptime N: usize] std.fmt.Debug for IntoIter[T, N]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.default.Default, comptime N: usize] std.default.Default for [N]T`**
+
+- `fn default() -> [N]T`
+
+**`impl[T, comptime N: usize] std.convert.From[[N]T] for Vec[T]`**
+
+- `fn from(a: [N]T) -> Vec[T]`
+
+**`impl[T] []T`**
+
+- `pub fn as_array['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 長さがちょうど N なら、同じ要素を配列 `[N]T` として見た参照（`let a: Option[&[3]i32] = s.as_array()`）
+- `pub fn as_mut_array['a, comptime N: usize](&'a mut self) -> Option[&'a mut [N]T]` — 長さがちょうど N なら、配列 `[N]T` として見た可変参照
+- `pub fn first_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 先頭の N 個を配列として見た参照（長さが N 未満なら None）
+- `pub fn last_chunk['a, comptime N: usize](&'a self) -> Option[&'a [N]T]` — 末尾の N 個を配列として見た参照（長さが N 未満なら None）
+
+**`impl[T: Copy] []T`**
+
+- `pub fn to_array[comptime N: usize](&self) -> Option[[N]T]` — 長さがちょうど N なら、要素をコピーした配列
 
 ## `std.atomic`
 
@@ -1734,6 +4918,9 @@ pub struct AtomicBool
 - `pub fn load(&self, o: Ordering) -> u32`
 - `pub fn store(&self, v: u32, o: Ordering)`
 - `pub fn fetch_add(&self, v: u32, o: Ordering) -> u32`
+- `pub fn fetch_sub(&self, v: u32, o: Ordering) -> u32`
+- `pub fn swap(&self, v: u32, o: Ordering) -> u32`
+- `pub fn as_ptr(&self) -> *mut u32` — 中身への生ポインタ（futex による待機に使う）
 - `pub fn compare_exchange(&self, current: u32, new: u32, o: Ordering) -> Result[u32, u32]`
 
 **`impl AtomicBool`**

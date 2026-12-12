@@ -1,0 +1,63 @@
+// §7.11 Weak：親への弱参照を持つ木、upgrade、get_mut・try_unwrap、中身の drop の中での Weak の drop
+use std.cell.RefCell
+use std.rc.Weak
+
+struct Node {
+    name: String
+    parent: RefCell[Weak[Node]]
+    children: RefCell[Vec[Rc[Node]]]
+}
+impl Drop for Node {
+    fn drop(&mut self) { println("drop {}", self.name) }
+}
+fn node(name: &str) -> Rc[Node] {
+    Rc.new(Node { name: name.to_string(), parent: RefCell.new(Weak.new()), children: RefCell.new(Vec.new()) })
+}
+fn add_child(p: &Rc[Node], c: Rc[Node]) {
+    *c.parent.borrow_mut() = Rc.downgrade(p)
+    p.children.borrow_mut().push(c)
+}
+
+struct Holder { w: Weak[Holder2] }
+struct Holder2 { h: RefCell[Option[Holder]] }
+
+fn main() {
+    let leaf = node("leaf")
+    {
+        let root = node("root")
+        add_child(&root, leaf.clone())
+        add_child(&root, node("other"))
+        match leaf.parent.borrow().upgrade() {
+            Some(p) => println("parent of leaf: {}", p.name)
+            None => println("no parent")
+        }
+        println("root strong {} weak {}", Rc.strong_count(&root), Rc.weak_count(&root))
+        println("leaf strong {}", Rc.strong_count(&leaf))
+    }
+    println("after scope: parent alive? {}", leaf.parent.borrow().upgrade().is_some())
+    println("leaf strong {}", Rc.strong_count(&leaf))
+
+    let w: Weak[i32]
+    {
+        let r = Rc.new(5)
+        w = Rc.downgrade(&r)
+        println("{:?} {}", w.upgrade(), w.strong_count())
+    }
+    println("{:?} {} {}", w.upgrade(), w.strong_count(), w.weak_count())
+    let e: Weak[String] = Weak.new()
+    println("{}", e.upgrade().is_none())
+
+    let mut solo = Rc.new(vec_of())
+    Rc.get_mut(&mut solo).unwrap().push(3)
+    let other = solo.clone()
+    println("{}", Rc.get_mut(&mut solo).is_none())
+    std.mem.drop(other)
+    println("{:?}", Rc.try_unwrap(solo).unwrap())
+
+    // 中身の drop の中で最後の Weak が drop される場合
+    let a = Rc.new(Holder2 { h: RefCell.new(None) })
+    *a.h.borrow_mut() = Some(Holder { w: Rc.downgrade(&a) })
+    std.mem.drop(a)
+    println("end")
+}
+fn vec_of() -> Vec[i32] { let mut v = Vec.new(); v.push(1); v.push(2); v }

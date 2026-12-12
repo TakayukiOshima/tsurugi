@@ -1,0 +1,4 @@
+a
+panic at string_remove_panic.tsr:5:19: String.remove: index 1 is not a char boundary
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

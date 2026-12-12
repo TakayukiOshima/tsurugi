@@ -1,0 +1,84 @@
+// BTreeMap.range_mut の全探索との照合と、VecDeque.make_contiguous・as_slices・as_mut_slices（§13.6）
+use std.collections.{BTreeMap, VecDeque}
+use std.ops.Bound
+
+fn in_range(k: i64, lo: &Bound[i64], hi: &Bound[i64]) -> bool {
+    let a = match lo { Bound.Included(x) => k >= *x, Bound.Excluded(x) => k > *x, Bound.Unbounded => true }
+    let b = match hi { Bound.Included(x) => k <= *x, Bound.Excluded(x) => k < *x, Bound.Unbounded => true }
+    a && b
+}
+
+fn mk(t: i64, v: i64) -> Bound[i64] {
+    if t == 0 { Bound.Included(v) } else if t == 1 { Bound.Excluded(v) } else { Bound.Unbounded }
+}
+
+fn main() {
+    // range_mut：全探索と照合し、範囲の値だけが 1 増えることを確かめる
+    let mut m: BTreeMap[i64, i64] = BTreeMap.new()
+    let mut x = 9i64
+    for _ in 0..300 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        m.insert(x % 150 * 2, 0)
+    }
+    let keys: Vec[i64] = m.keys().map(|k| *k).to_vec()
+    let mut cases = 0
+    for lt in 0..3i64 {
+        for ht in 0..3i64 {
+            let mut lv = -3i64
+            while lv < 305 {
+                let mut hv = lv - 2
+                while hv < 305 {
+                    let (lo, hi) = (mk(lt, lv), mk(ht, hv))
+                    let want: Vec[i64] = keys.iter().filter(|k| in_range(**k, &lo, &hi)).map(|k| *k).to_vec()
+                    let mut got: Vec[i64] = Vec.new()
+                    for (k, v) in m.range_mut((lo, hi)) {
+                        got.push(*k)
+                        *v += 1
+                    }
+                    assert(want == got, "range_mut mismatch")
+                    cases += 1
+                    hv += 67
+                }
+                lv += 41
+            }
+        }
+    }
+    let total: i64 = m.values().fold(0, |a, v| a + *v)
+    println("{} keys, {} cases, {} increments", keys.len(), cases, total)
+    for (_, v) in m.range_mut(10..=20) { *v = -1 }
+    let r: Vec[(&i64, &i64)] = m.range(8..24).to_vec()
+    println("{:?}", r)
+    let mut e: BTreeMap[i32, i32] = BTreeMap.new()
+    for _ in e.range_mut(..) { println("never") }
+
+    // make_contiguous：折り返した状態から並べ直す
+    let mut d: VecDeque[String] = VecDeque.with_capacity(4)
+    d.push_back("c".to_string())
+    d.push_back("d".to_string())
+    d.push_front("b".to_string())
+    d.push_front("a".to_string())
+    let (s1, s2) = d.as_slices()
+    println("{:?} {:?} cap={}", s1, s2, d.capacity())
+    {
+        let s = d.make_contiguous()
+        s.sort_by(|a, b| b.cmp(a))
+        s[0].push_str("!")
+    }
+    let (t1, t2) = d.as_slices()
+    println("{:?} {:?} {:?}", t1, t2, d)
+    d.push_front("z".to_string())
+    for x in d.iter_mut() { x.push_str("_") }
+    let (a, b) = d.as_mut_slices()
+    println("{} {}", a.len(), b.len())
+    println("{:?}", d.make_contiguous())
+    println("{:?}", d.as_slices().1)
+    let mut q: VecDeque[i32] = VecDeque.new()
+    for i in 0..50 { q.push_back(i); if i % 2 == 0 { let _ = q.pop_front() } }
+    for i in 0..7 { q.push_front(-i) }
+    let c = q.make_contiguous()
+    c.sort()
+    println("{:?}", q)
+    let mut z: VecDeque[()] = VecDeque.new()
+    for _ in 0..10 { z.push_front(()) }
+    println("{} {}", z.make_contiguous().len(), z.len())
+}

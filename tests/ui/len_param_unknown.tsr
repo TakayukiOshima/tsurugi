@@ -1,0 +1,12 @@
+// 長さの式に推論中の変数が残ったときは、決まらない comptime 引数を名前で示す
+fn sum2[comptime N: usize, comptime M: usize](_a: [N + M]i32) -> usize { N }
+fn side[comptime N: usize](_a: [N * N]i32) -> usize { N }
+fn zeros[comptime N: usize]() -> [N]i32 { [0; N] }
+fn generic[comptime K: usize](a: [K]i32) -> usize { side(a) }
+fn main() {
+    let _ = sum2([0; 5])
+    let _ = side([0; 8])
+    let z = zeros()
+    let (x, _) = [1, 2, 3, 4].split_array()
+    println("{:?} {:?} {}", z, x, generic([1]))
+}

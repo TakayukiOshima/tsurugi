@@ -19,6 +19,11 @@ enum Ctor {
     Str(String),
     /// 照合できない構成子（浮動小数点など）。どの行も覆わない
     Opaque,
+    /// スライスの長さちょうど n（フィールドは n 個）
+    SliceFixed(u64),
+    /// スライスの長さ p + s 以上（フィールドは前の p 個と後ろの s 個）。
+    /// 網羅性の分割では「長さ L 以上」を SliceVar(L, 0) で表す
+    SliceVar(u64, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +148,74 @@ impl<'a> Cx<'a> {
                 self.lower(*inner).into_iter().map(|d| DPat { ctor: Ctor::Single, fields: vec![d], ty: ty.clone() }).collect()
             }
             PatKind::Or(alts) => alts.iter().flat_map(|a| self.lower(*a)).collect(),
+            PatKind::Slice { prefix, rest, suffix } => {
+                let (elem, len) = match ty.kind() {
+                    TyKind::Array(e, Const::Val(n)) => (e.clone(), Some(*n)),
+                    TyKind::Array(e, _) => (e.clone(), None),
+                    TyKind::Slice(e) => (e.clone(), None),
+                    _ => return vec![DPat::wild(ty)],
+                };
+                let pre: Vec<Vec<DPat>> = prefix.iter().map(|x| self.lower(*x)).collect();
+                let suf: Vec<Vec<DPat>> = suffix.iter().map(|x| self.lower(*x)).collect();
+                match (ty.kind(), len) {
+                    // 長さが決まった配列：要素を n 個のフィールドとする単一の構成子
+                    (TyKind::Array(..), Some(n)) => {
+                        let mid = (n as usize).saturating_sub(pre.len() + suf.len());
+                        let mut slots = pre;
+                        slots.extend((0..mid).map(|_| vec![DPat::wild(elem.clone())]));
+                        slots.extend(suf);
+                        product(slots).into_iter().map(|f| DPat { ctor: Ctor::Single, fields: f, ty: ty.clone() }).collect()
+                    }
+                    // スライスと長さが型引数の配列：長さで場合分けする構成子
+                    _ => {
+                        let ctor = if rest.is_some() {
+                            Ctor::SliceVar(pre.len() as u64, suf.len() as u64)
+                        } else {
+                            Ctor::SliceFixed(pre.len() as u64)
+                        };
+                        let mut slots = pre;
+                        slots.extend(suf);
+                        product(slots).into_iter().map(|f| DPat { ctor: ctor.clone(), fields: f, ty: ty.clone() }).collect()
+                    }
+                }
+            }
         }
+    }
+
+    /// スライスの行の先頭 h を構成子 c で特殊化したフィールド（覆わなければ None）
+    fn slice_fields(&self, h: &DPat, c: &Ctor, elem: &Ty) -> Option<Vec<DPat>> {
+        let arity = match c {
+            Ctor::SliceFixed(n) => *n,
+            Ctor::SliceVar(p, s) => p + s,
+            _ => return None,
+        };
+        match (&h.ctor, c) {
+            (Ctor::Wild, _) => Some((0..arity).map(|_| DPat::wild(elem.clone())).collect()),
+            (Ctor::SliceFixed(n), Ctor::SliceFixed(m)) if n == m => Some(h.fields.clone()),
+            (Ctor::SliceVar(p, s), _) if p + s <= arity && (matches!(c, Ctor::SliceFixed(_)) || matches!(c, Ctor::SliceVar(..))) => {
+                let (p, s) = (*p as usize, *s as usize);
+                let mut f: Vec<DPat> = h.fields[..p].to_vec();
+                f.extend((0..arity as usize - p - s).map(|_| DPat::wild(elem.clone())));
+                f.extend(h.fields[p..p + s].iter().cloned());
+                Some(f)
+            }
+            _ => None,
+        }
+    }
+
+    /// スライスの列の構成子をすべて覆う分割：長さ 0〜L−1 と「長さ L 以上」
+    fn slice_split(&self, column: &[&Ctor]) -> Vec<Ctor> {
+        let mut l = 0u64;
+        for c in column {
+            match c {
+                Ctor::SliceFixed(n) => l = l.max(n + 1),
+                Ctor::SliceVar(p, s) => l = l.max(p + s),
+                _ => {}
+            }
+        }
+        let mut out: Vec<Ctor> = (0..l).map(Ctor::SliceFixed).collect();
+        out.push(Ctor::SliceVar(l, 0));
+        out
     }
 
     fn lower_adt(&self, p: PatId, ty: Ty, elems: &[(Option<String>, PatId)]) -> Vec<DPat> {
@@ -172,6 +244,9 @@ impl<'a> Cx<'a> {
             }
             (TyKind::Tuple(v), Ctor::Single) => v.clone(),
             (TyKind::Ref(_, _, t), Ctor::Single) => vec![t.clone()],
+            (TyKind::Array(e, Const::Val(n)), Ctor::Single) => (0..*n).map(|_| e.clone()).collect(),
+            (_, Ctor::SliceFixed(n)) if slice_like(ty).is_some() => (0..*n).map(|_| slice_like(ty).unwrap()).collect(),
+            (_, Ctor::SliceVar(p, s)) if slice_like(ty).is_some() => (0..p + s).map(|_| slice_like(ty).unwrap()).collect(),
             _ => vec![],
         }
     }
@@ -188,7 +263,8 @@ impl<'a> Cx<'a> {
                     Some(vec![Ctor::Single])
                 }
             }
-            TyKind::Tuple(_) | TyKind::Ref(..) => Some(vec![Ctor::Single]),
+            TyKind::Tuple(_) | TyKind::Ref(..) | TyKind::Array(_, Const::Val(_)) => Some(vec![Ctor::Single]),
+            TyKind::Slice(_) | TyKind::Array(..) => Some(self.slice_split(column)),
             TyKind::Never => Some(vec![]),
             _ => {
                 let (lo, hi) = int_range(ty)?;
@@ -221,6 +297,8 @@ impl<'a> Cx<'a> {
         match (row_ctor, c) {
             (Ctor::Wild, _) => true,
             (Ctor::Range(a, b), Ctor::Range(x, y)) => a <= x && y <= b,
+            (Ctor::SliceVar(p, s), Ctor::SliceFixed(n)) => p + s <= *n,
+            (Ctor::SliceVar(p, s), Ctor::SliceVar(x, y)) => p + s <= x + y,
             (Ctor::Opaque, _) | (_, Ctor::Opaque) => false,
             (a, b) => a == b,
         }
@@ -231,6 +309,12 @@ impl<'a> Cx<'a> {
         for r in rows {
             let h = &r[0];
             if !self.covers(&h.ctor, c) {
+                continue;
+            }
+            if let (Some(e), Ctor::SliceFixed(_) | Ctor::SliceVar(..)) = (slice_like(&h.ty), c) {
+                let Some(mut nr) = self.slice_fields(h, c, &e) else { continue };
+                nr.extend(r[1..].iter().cloned());
+                out.push(nr);
                 continue;
             }
             let mut nr: Vec<DPat> = if h.ctor == Ctor::Wild {
@@ -259,6 +343,28 @@ impl<'a> Cx<'a> {
         }
         let head = &v[0];
         let ty = head.ty.clone();
+        // 先頭が「長さ p+s 以上」のスライスなら、行の長さに合わせて分割したそれぞれを調べる
+        if let (Ctor::SliceVar(..), Some(e)) = (&head.ctor, slice_like(&ty)) {
+            let e = &e;
+            let mut column: Vec<&Ctor> = rows.iter().map(|r| &r[0].ctor).filter(|c| **c != Ctor::Wild).collect();
+            column.push(&head.ctor);
+            for c in self.slice_split(&column) {
+                if !self.covers(&head.ctor, &c) {
+                    continue;
+                }
+                let ftys = self.field_tys(&ty, &c);
+                let spec = self.specialize(rows, &c, &ftys);
+                let Some(mut nv) = self.slice_fields(head, &c, e) else { continue };
+                let n = nv.len();
+                nv.extend(v[1..].iter().cloned());
+                if let Some(w) = self.useful(&spec, &nv, depth + 1) {
+                    let mut out = vec![DPat { ctor: c.clone(), fields: w[..n].to_vec(), ty: ty.clone() }];
+                    out.extend(w[n..].iter().cloned());
+                    return Some(out);
+                }
+            }
+            return None;
+        }
         if head.ctor != Ctor::Wild {
             let ftys = self.field_tys(&ty, &head.ctor);
             let spec = self.specialize(rows, &head.ctor, &ftys);
@@ -353,6 +459,15 @@ impl<'a> Cx<'a> {
             }
             (Ctor::Single, TyKind::Tuple(_)) => format!("({})", d.fields.iter().map(|f| self.show(f)).collect::<Vec<_>>().join(", ")),
             (Ctor::Single, TyKind::Ref(..)) => format!("&{}", self.show(&d.fields[0])),
+            (Ctor::Single, TyKind::Array(..)) | (Ctor::SliceFixed(_), _) => {
+                format!("[{}]", d.fields.iter().map(|f| self.show(f)).collect::<Vec<_>>().join(", "))
+            }
+            (Ctor::SliceVar(p, _), _) => {
+                let mut parts: Vec<String> = d.fields[..(*p as usize).min(d.fields.len())].iter().map(|f| self.show(f)).collect();
+                parts.push("..".into());
+                parts.extend(d.fields[(*p as usize).min(d.fields.len())..].iter().map(|f| self.show(f)));
+                format!("[{}]", parts.join(", "))
+            }
             (Ctor::Single, TyKind::Adt(ad, _)) => {
                 let a = self.tcx.adt(*ad);
                 let v = &a.variants[0];
@@ -395,7 +510,11 @@ pub fn check(tcx: &Tcx, body: &hir::Body, res: &TypeckResults, id: u32, is_let: 
     if is_let {
         let p = id as PatId;
         let rows: Vec<Vec<DPat>> = cx.lower(p).into_iter().map(|d| vec![d]).collect();
-        let ty = res.pat_tys[p as usize].clone();
+        // pat_tys は暗黙の参照外しの後の型。照合する値の型（外側の参照）に戻す
+        let mut ty = res.pat_tys[p as usize].clone();
+        for m in res.pat_derefs.get(&p).cloned().unwrap_or_default().iter().rev() {
+            ty = Ty::mk_ref(Region::Erased, *m, ty);
+        }
         if ty.has_error() {
             return;
         }
@@ -425,7 +544,11 @@ pub fn check(tcx: &Tcx, body: &hir::Body, res: &TypeckResults, id: u32, is_let: 
             }
         }
         if !any_useful {
-            tcx.emit(Diagnostic::warning("W0003", "typeck-unreachable-arm").span(body.pat(arm.pat).span));
+            match body.desugared_wild.iter().find(|(w, _)| *w == arm.pat) {
+                // if let・while let・let … else のパターンが反駁不能
+                Some((_, user)) => tcx.emit(Diagnostic::warning("W0004", "typeck-irrefutable-let").span(*user).note("typeck-irrefutable-let.note")),
+                None => tcx.emit(Diagnostic::warning("W0003", "typeck-unreachable-arm").span(body.pat(arm.pat).span)),
+            }
         }
         if arm.guard.is_none() {
             for a in alts {
@@ -443,5 +566,14 @@ pub fn check(tcx: &Tcx, body: &hir::Body, res: &TypeckResults, id: u32, is_let: 
                 .primary_label("typeck-non-exhaustive.label")
                 .fix(last.shrink_to_hi(), format!("\n{} => todo()", pat), "typeck-non-exhaustive.fix"),
         );
+    }
+}
+
+/// スライス、または長さが型引数の配列（網羅性ではスライスと同じく長さで場合分けする）の要素の型
+fn slice_like(t: &Ty) -> Option<Ty> {
+    match t.kind() {
+        TyKind::Slice(e) => Some(e.clone()),
+        TyKind::Array(e, c) if !matches!(c, Const::Val(_)) => Some(e.clone()),
+        _ => None,
     }
 }

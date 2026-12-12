@@ -1,0 +1,4 @@
+borrowed 1
+panic at refcell_panic.tsr:7:13: already borrowed: cannot borrow a `RefCell` mutably while it is borrowed
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

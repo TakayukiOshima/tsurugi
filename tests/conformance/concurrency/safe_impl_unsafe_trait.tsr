@@ -1,0 +1,5 @@
+// expect: error E2067
+// §7.12 Send・Share は unsafe トレイト：実装には `unsafe impl` が必要
+struct Handle { p: *mut u8 }
+impl Send for Handle {}
+fn main() {}

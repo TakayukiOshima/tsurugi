@@ -1,0 +1,6 @@
+// expect: error E3022
+// §7.12 型引数 T は短い参照を含みうるので、'static を要する spawn には `T: 'static` が必要
+fn run[T: Send](t: T) -> T {
+    std.thread.spawn(move || t).join()
+}
+fn main() { println("{}", run(1)) }

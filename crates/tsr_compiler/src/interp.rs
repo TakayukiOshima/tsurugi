@@ -144,6 +144,12 @@ pub struct Interp<'a> {
     children: HashMap<i64, std::process::Child>,
     panicking: bool,
     fn_ptrs: Vec<Instance>,
+    /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
+    /// インタプリタはスレッドを協調的に動かす：join・待機（futex）・sleep・yield のときに、まだ動いていないスレッドを最後まで実行する
+    threads: Vec<Option<(Ptr, Ptr)>>,
+    /// vtable（項目の列）。トレイトオブジェクトの vtable へのポインタは VTABLE_BASE + 番号で表す
+    vtables: Vec<Vec<Bytes>>,
+    vtable_ids: HashMap<(Ty, Ty), usize>,
     call_stack: Vec<(DefId, Span)>,
     pub exit_code: Option<i32>,
 }
@@ -171,6 +177,7 @@ struct PlaceRef {
 }
 
 const FN_PTR_BASE: u64 = 0x7000_0000_0000;
+const VTABLE_BASE: u64 = 0x7800_0000_0000;
 
 impl<'a> Interp<'a> {
     pub fn new(tcx: &'a Tcx, lcx: &'a LayoutCx, mode: Mode) -> Self {
@@ -193,6 +200,9 @@ impl<'a> Interp<'a> {
             children: HashMap::new(),
             panicking: false,
             fn_ptrs: vec![],
+            threads: vec![],
+            vtables: vec![],
+            vtable_ids: HashMap::new(),
             call_stack: vec![],
             exit_code: None,
         }
@@ -303,6 +313,30 @@ impl<'a> Interp<'a> {
         b
     }
 
+    /// 具体型 concrete を dyn_ty として使うときの vtable の番号（配置は dynobj.rs）
+    fn vtable(&mut self, concrete: &Ty, dyn_ty: &Ty) -> u64 {
+        let key = (concrete.clone(), dyn_ty.clone());
+        if let Some(i) = self.vtable_ids.get(&key) {
+            return VTABLE_BASE + *i as u64;
+        }
+        let l = self.layout(concrete);
+        let ptr_bytes = |p: Ptr| {
+            let mut b = Bytes::zeroed(8);
+            b.set_ptr(0, p);
+            b
+        };
+        let mut v = vec![ptr_bytes(self.fn_ptr(Instance { kind: InstKind::DropGlue(concrete.clone()), substs: empty_substs() }))];
+        v.push(Bytes::from_u128(l.size as u128, 8));
+        v.push(Bytes::from_u128(l.align.max(1) as u128, 8));
+        for m in self.tcx.vtable_methods(concrete, dyn_ty) {
+            let p = self.fn_ptr(m);
+            v.push(ptr_bytes(p));
+        }
+        self.vtables.push(v);
+        self.vtable_ids.insert(key, self.vtables.len() - 1);
+        VTABLE_BASE + (self.vtables.len() - 1) as u64
+    }
+
     fn fn_ptr(&mut self, inst: Instance) -> Ptr {
         let idx = match self.fn_ptrs.iter().position(|i| *i == inst) {
             Some(i) => i,
@@ -312,6 +346,24 @@ impl<'a> Interp<'a> {
             }
         };
         Ptr { alloc: None, off: FN_PTR_BASE + idx as u64 * 16 }
+    }
+
+    /// まだ動いていないスレッド i を最後まで実行する（協調的なスレッド）
+    fn run_thread(&mut self, i: usize, span: Span) -> R<()> {
+        let Some((f, arg)) = self.threads[i].take() else {
+            return Ok(());
+        };
+        if f.alloc.is_some()
+            || f.off < FN_PTR_BASE
+            || ((f.off - FN_PTR_BASE) / 16) as usize >= self.fn_ptrs.len()
+        {
+            return self.err("thread started with an invalid function pointer", span);
+        }
+        let inst = self.fn_ptrs[((f.off - FN_PTR_BASE) / 16) as usize].clone();
+        let mut a = Bytes::zeroed(8);
+        a.set_ptr(0, arg);
+        self.call_instance(&inst, vec![a], span)?;
+        Ok(())
     }
 
     // ---------------- entry points ----------------
@@ -329,6 +381,14 @@ impl<'a> Interp<'a> {
     }
 
     fn call_inner(&mut self, inst: &Instance, args: Vec<Bytes>, span: Span) -> R<Bytes> {
+        // vtable の解放処理
+        if let InstKind::DropGlue(t) = &inst.kind {
+            if let Some(a) = args.first() {
+                let p = a.ptr(0);
+                self.drop_in_place(p, t, span)?;
+            }
+            return Ok(Bytes::zeroed(0));
+        }
         if let InstKind::Item(d) = &inst.kind {
             let sig = self.tcx.fn_sigs.get(d);
             if let Some(sig) = sig {
@@ -353,6 +413,7 @@ impl<'a> Interp<'a> {
             InstKind::Item(d) | InstKind::Intrinsic(d) => self.tcx.def_path(*d),
             InstKind::Closure(d, _) => format!("{}::{{closure}}", self.tcx.def_path(*d)),
             InstKind::DropGlue(t) => format!("drop<{}>", self.tcx.ty_str(t)),
+            InstKind::FnShim(c, d) => format!("<{} as {}>::call", self.tcx.ty_str(c), self.tcx.ty_str(d)),
         }
     }
 
@@ -511,6 +572,7 @@ impl<'a> Interp<'a> {
                 }
             }
             TyKind::Tuple(v) => v.get(i as usize).cloned().unwrap_or_else(Ty::error),
+            TyKind::Closure(..) => t.closure_upvars().and_then(|v| v.get(i as usize).cloned()).unwrap_or_else(Ty::error),
             _ => mono_ty(self.tcx, fallback, substs),
         }
     }
@@ -561,6 +623,40 @@ impl<'a> Interp<'a> {
                     let st = self.layout(&et).size;
                     PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + i * st }, meta: None, ty: et, variant: None }
                 }
+                Proj::ConstIndexEnd(k, _) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let len = match (r.ty.kind(), r.meta) {
+                        (TyKind::Array(_, Const::Val(n)), _) => *n,
+                        (_, Some(m)) => m,
+                        _ => 0,
+                    };
+                    if *k > len {
+                        return self.err("index from the end out of range", span);
+                    }
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + (len - k) * st }, meta: None, ty: et, variant: None }
+                }
+                Proj::Subslice(from, end, from_end) => {
+                    let et = match r.ty.kind() {
+                        TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
+                        _ => Ty::error(),
+                    };
+                    let st = self.layout(&et).size;
+                    let nt = crate::mir::subslice_ty(&r.ty, *from, *end, *from_end);
+                    let meta = match (r.meta, from_end) {
+                        (Some(m), true) => {
+                            if from + end > m {
+                                return self.err("subslice out of range", span);
+                            }
+                            Some(m - from - end)
+                        }
+                        _ => None,
+                    };
+                    PlaceRef { ptr: Ptr { alloc: r.ptr.alloc, off: r.ptr.off + from * st }, meta, ty: nt, variant: None }
+                }
                 Proj::Downcast(v) => PlaceRef { variant: Some(*v), ..r },
             };
         }
@@ -580,10 +676,11 @@ impl<'a> Interp<'a> {
                             variant = None;
                             r
                         }
-                        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+                        Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
                             TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
                             _ => Ty::error(),
                         },
+                        Proj::Subslice(a, b, e) => crate::mir::subslice_ty(&t, *a, *b, *e),
                         Proj::Downcast(v) => {
                             variant = Some(*v);
                             t
@@ -656,6 +753,7 @@ impl<'a> Interp<'a> {
                 let s = erase_regions_substs(&subst_substs(s, &f.substs));
                 let body = self.tcx.mir.get(d).cloned();
                 let Some(body) = body else { return self.err("constant has no body", span) };
+                let body = self.tcx.mono_body(&body, &s);
                 self.depth += 1;
                 let r = self.run_body(&body, &s, vec![]);
                 self.depth -= 1;
@@ -664,6 +762,7 @@ impl<'a> Interp<'a> {
             ConstKind::Comptime(d, e, s) => {
                 let s = erase_regions_substs(&subst_substs(s, &f.substs));
                 let Some(body) = self.tcx.mir_sub.get(&(*d, *e)).cloned() else { return self.err("comptime block has no body", span) };
+                let body = self.tcx.mono_body(&body, &s);
                 self.run_body(&body, &s, vec![])?
             }
             ConstKind::Value(cv) => self.import_const(&cv.alloc)?,
@@ -966,6 +1065,19 @@ impl<'a> Interp<'a> {
                 }
                 out
             }
+            Rvalue::VtableLoad(o, idx) => {
+                let v = self.operand(f, o, span)?;
+                let meta = u64::from_le_bytes(v.data[8..16].try_into().unwrap());
+                let entry = meta
+                    .checked_sub(VTABLE_BASE)
+                    .and_then(|i| self.vtables.get(i as usize))
+                    .and_then(|t| t.get(*idx as usize))
+                    .cloned();
+                match entry {
+                    Some(b) => b,
+                    None => return self.err("use of an invalid trait object (bad vtable pointer)", span),
+                }
+            }
             Rvalue::Len(p) => {
                 let r = self.place(f, p, span)?;
                 let n = match (r.meta, r.ty.kind()) {
@@ -1018,6 +1130,10 @@ impl<'a> Interp<'a> {
         let tl = self.layout(to);
         match kind {
             CastKind::Unsize => {
+                if let Some((concrete, dyn_ty)) = self.tcx.dyn_unsize_pointees(&from, to) {
+                    let vt = self.vtable(&concrete, &dyn_ty);
+                    return Ok(self.fat(v.ptr(0), vt));
+                }
                 let n = match from.builtin_deref().map(|x| x.1).map(|t| t.kind().clone()) {
                     Some(TyKind::Array(_, Const::Val(n))) => n,
                     _ => 0,
@@ -1046,6 +1162,10 @@ impl<'a> Interp<'a> {
             return Ok(Bytes::from_u128(d as u128, tl.size as usize));
         }
         let fl = self.layout(&from);
+        // 太いポインタ → 細いポインタ：データへのポインタだけを取る
+        if fl.scalar.is_none() && tl.scalar == Some(Prim::Ptr) && v.data.len() >= 8 {
+            return Ok(v.slice(0, 8));
+        }
         let (Some(fp), Some(tp)) = (fl.scalar, tl.scalar) else { return Ok(v) };
         if v.init.iter().any(|x| !x) {
             return self.err("cast of uninitialized value", span);
@@ -1144,7 +1264,7 @@ impl<'a> Interp<'a> {
         if !self.tcx.may_need_drop(t) {
             return Ok(());
         }
-        match t.kind() {
+        match t.closure_env_tuple().unwrap_or_else(|| t.clone()).kind() {
             TyKind::Adt(d, s) => {
                 if self.tcx.drop_impl_of(*d).is_some() {
                     let dr = self.tcx.lang_item("Drop");
@@ -1197,6 +1317,24 @@ impl<'a> Interp<'a> {
         let n = dl.size as usize;
         Ok(match name {
             "size_of" => Bytes::from_u128(self.layout(&ty0).size as u128, 8),
+            // トレイトオブジェクトの場合は単相化で vtable の読み出しに置き換えている
+            "size_of_val" | "align_of_val" => {
+                let (elem, is_slice) = match ty0.kind() {
+                    TyKind::Slice(e) => (e.clone(), true),
+                    TyKind::Str => (Ty::int(IntTy::U8), true),
+                    _ => (ty0.clone(), false),
+                };
+                let l = self.layout(&elem);
+                let v = if name == "align_of_val" {
+                    l.align.max(1)
+                } else if is_slice {
+                    let m = args.first().map(|a| u64::from_le_bytes(a.data[8..16].try_into().unwrap())).unwrap_or(0);
+                    m * (l.size.div_ceil(l.align.max(1)) * l.align.max(1))
+                } else {
+                    l.size
+                };
+                Bytes::from_u128(v as u128, 8)
+            }
             "align_of" => Bytes::from_u128(self.layout(&ty0).align as u128, 8),
             "needs_drop" => Bytes::from_u128(self.tcx.may_need_drop(&ty0) as u128, 1),
             "type_name" => {
@@ -1288,6 +1426,8 @@ impl<'a> Interp<'a> {
                 a.clone()
             }
             "forget" => Bytes::default(),
+            // インタプリタでは 0 で埋めた値（読む前に書くのは呼ぶ側の責任）
+            "uninit" => Bytes::zeroed(n),
             "abort" => return self.err("program aborted", span),
             "is_comptime" => Bytes::from_u128((self.mode == Mode::Comptime) as u128, 1),
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
@@ -1316,7 +1456,7 @@ impl<'a> Interp<'a> {
 
     fn extern_call(&mut self, d: DefId, args: &[Bytes], span: Span) -> R<Bytes> {
         let name = self.tcx.def(d).name.clone();
-        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_alloc_failed");
+        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_fmt_f64_spec" | "tsr_alloc_failed");
         if self.mode == Mode::Comptime && !allowed_comptime {
             return self.err(format!("`{}` performs I/O and cannot run at compile time", name), span);
         }
@@ -1326,6 +1466,44 @@ impl<'a> Interp<'a> {
             b
         };
         Ok(match name.as_str() {
+            "tsr_thread_spawn" => {
+                self.threads.push(Some((args[0].ptr(0), args[1].ptr(0))));
+                Bytes::from_u128(self.threads.len() as u128, 8)
+            }
+            "tsr_thread_join" => {
+                let h = args[0].to_u128() as usize;
+                if h == 0 || h > self.threads.len() {
+                    return self.err("join of an invalid thread handle", span);
+                }
+                self.run_thread(h - 1, span)?;
+                Bytes::from_u128(0, 4)
+            }
+            "tsr_futex_wait" => {
+                let p = args[0].ptr(0);
+                let expected = args[1].to_u128() as u32;
+                let cur = self.read_scalar(p, 4, span)?.to_u128() as u32;
+                if cur == expected {
+                    // 待っている値を変えられるのは他のスレッドだけ：まだ動いていないスレッドを1つ実行する
+                    match self.threads.iter().position(|t| t.is_some()) {
+                        Some(i) => self.run_thread(i, span)?,
+                        None => return self.err("deadlock: the thread waits for a change that no other thread can make (the interpreter runs threads cooperatively, one at a time)", span),
+                    }
+                }
+                Bytes::default()
+            }
+            "tsr_futex_wake" => Bytes::default(),
+            "tsr_sleep_ns" | "tsr_thread_yield" => {
+                if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
+                    self.run_thread(i, span)?;
+                }
+                Bytes::default()
+            }
+            "tsr_cpu_count" => Bytes::from_u128(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1) as u128,
+                8,
+            ),
             "malloc" => {
                 let n = args[0].to_u128() as u64;
                 let a = self.alloc(n, 16, AllocKind::Heap, span)?;
@@ -1385,6 +1563,17 @@ impl<'a> Interp<'a> {
                 let s = fmt_f64(v);
                 let p = args[1].ptr(0);
                 self.write(p, &Bytes { data: s.as_bytes().to_vec(), init: vec![true; s.len()], prov: vec![] }, span)?;
+                Bytes::from_u128(s.len() as u128, 8)
+            }
+            "tsr_fmt_f64_spec" => {
+                let v = f64::from_bits(args[0].to_u128() as u64);
+                let mode = args[1].to_u128() as u64;
+                let prec = args[2].to_u128() as u64;
+                let s = fmt_f64_spec(v, mode, prec);
+                let p = args[3].ptr(0);
+                let cap = args[4].to_u128() as usize;
+                let k = s.len().min(cap);
+                self.write(p, &Bytes { data: s.as_bytes()[..k].to_vec(), init: vec![true; k], prov: vec![] }, span)?;
                 Bytes::from_u128(s.len() as u128, 8)
             }
             "tsr_begin_panic" => {
@@ -1594,6 +1783,7 @@ pub fn eval_const_item(tcx: &Tcx, d: DefId, substs: &Substs) -> Result<ConstValu
         return v.clone();
     }
     let Some(body) = tcx.mir.get(&d).cloned() else { return Err(()) };
+    let body = tcx.mono_body(&body, substs);
     let r = eval_body(tcx, &body, substs, &format!("const {}", tcx.def_name(d)), d, tcx.def(d).span);
     tcx.const_values.borrow_mut().insert(key, r.clone());
     r
@@ -1605,6 +1795,7 @@ pub fn eval_comptime_block(tcx: &Tcx, owner: DefId, e: u32, substs: &Substs) -> 
         return v.clone();
     }
     let Some(body) = tcx.mir_sub.get(&(owner, e)).cloned() else { return Err(()) };
+    let body = tcx.mono_body(&body, substs);
     let span = tcx.hir.get(&owner).map(|h| h.expr(e).span).unwrap_or(Span::DUMMY);
     let r = eval_body(tcx, &body, substs, "comptime block", owner, span);
     tcx.comptime_blocks.borrow_mut().insert(key, r.clone());
@@ -1735,4 +1926,26 @@ pub fn type_info_value(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<ConstValue> 
     rel.push((o as u64, variants_alloc, 0));
     bytes[o + 8..o + 16].copy_from_slice(&(variants.len() as u64).to_le_bytes());
     Some(ConstValue { alloc: Rc::new(ConstAlloc { bytes, relocs: rel, align: ti_l.align }) })
+}
+
+/// runtime/tsr_rt.c の tsr_fmt_f64_spec と同じ書式化
+fn fmt_f64_spec(v: f64, mode: u64, prec: u64) -> String {
+    let is_f32 = mode & 4 != 0;
+    let mode = mode & 3;
+    let prec = if prec != u64::MAX { prec.min(65535) as usize } else { usize::MAX };
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if mode == 0 {
+        return format!("{:.*}", prec, v);
+    }
+    let s = match (prec == usize::MAX, is_f32) {
+        (true, true) => format!("{:e}", v as f32),
+        (true, false) => format!("{:e}", v),
+        (false, _) => format!("{:.*e}", prec, v),
+    };
+    if mode == 2 { s.replace('e', "E") } else { s }
 }

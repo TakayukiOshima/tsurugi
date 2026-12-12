@@ -1,0 +1,8 @@
+error[E2065]: `Iterator.Item` of `IntoIter[i32]` is `i32`, but the bound requires `i64`
+  --> assoc_binding_mismatch.tsr:11:13
+   |
+11 |     let _ = total(v.into_iter())
+   |             ^^^^^ 
+   |
+
+aborting due to 1 previous error(s)

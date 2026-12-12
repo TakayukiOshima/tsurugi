@@ -1,0 +1,8 @@
+// expect: error E1021
+// §5.6 クロージャの中から外側のラベルは指せない
+fn main() {
+    'a: loop {
+        let f = || { break 'a }
+        f()
+    }
+}

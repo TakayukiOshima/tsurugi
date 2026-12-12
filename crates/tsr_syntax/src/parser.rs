@@ -94,7 +94,7 @@ pub fn significant(tokens: &[Token], text: &str) -> (Vec<Token>, HashMap<usize, 
 pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
     let f = p.file();
     for e in p.errors {
         diags.emit(e);
@@ -106,7 +106,7 @@ pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
 pub fn parse_expr_str(text: &str, file: u32, diags: &Diags) -> Expr {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
     let e = p.expr().unwrap_or(Expr { kind: ExprKind::Error, span: Span::new(file, 0, 0) });
     for d in p.errors {
         diags.emit(d);
@@ -122,6 +122,8 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
     file: u32,
     no_struct: bool,
+    /// if・while の条件を読んでいる（`let p = e` を式として読む）
+    in_cond: bool,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -351,6 +353,19 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ItemKind::Fn(Rc::new(self.fn_decl(true, false, None)?))
             }
+            // unsafe trait・unsafe impl（§11.1：実装する側が安全性の条件を保証するトレイト）
+            K::KwUnsafe if self.peek_n(1) == K::KwTrait => {
+                self.bump();
+                let mut t = self.trait_def()?;
+                t.is_unsafe = true;
+                ItemKind::Trait(Rc::new(t))
+            }
+            K::KwUnsafe if self.peek_n(1) == K::KwImpl => {
+                self.bump();
+                let mut i = self.impl_def()?;
+                i.is_unsafe = true;
+                ItemKind::Impl(Rc::new(i))
+            }
             K::KwAsync => {
                 self.bump();
                 ItemKind::Fn(Rc::new(self.fn_decl(false, true, None)?))
@@ -431,7 +446,7 @@ impl<'a> Parser<'a> {
         let lo = self.span();
         let mut params = vec![];
         if !self.at(K::LBracket) {
-            return Ok(Generics { params, span: lo.shrink_to_lo() });
+            return Ok(Generics { params, where_preds: vec![], span: lo.shrink_to_lo() });
         }
         self.bump();
         while !self.at(K::RBracket) {
@@ -459,22 +474,84 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(K::RBracket)?;
-        Ok(Generics { params, span: lo.to(self.prev_span()) })
+        Ok(Generics { params, where_preds: vec![], span: lo.to(self.prev_span()) })
     }
 
+    /// where 節（`where` は文脈依存の語）。直前の改行を越えて書いてもよい。
+    /// 述語は `,` で区切り、`,` の後と節の後（`{` の前）の改行は無視する
+    fn where_clause(&mut self, g: &mut Generics) -> PResult<()> {
+        let mut i = 0;
+        while self.peek_n(i) == K::Newline {
+            i += 1;
+        }
+        let t = self.toks[self.pos + i];
+        if !(t.kind == K::Ident && self.text_of(t) == "where") {
+            return Ok(());
+        }
+        for _ in 0..=i {
+            self.bump();
+        }
+        loop {
+            while self.eat(K::Newline) {}
+            let lo = self.span();
+            let ty = self.ty()?;
+            self.expect(K::Colon)?;
+            let bounds = self.bounds()?;
+            g.where_preds.push(WherePred { ty, bounds, span: lo.to(self.prev_span()) });
+            if !self.eat(K::Comma) {
+                break;
+            }
+            // 末尾の , の後に { が来てもよい
+            let mut j = 0;
+            while self.peek_n(j) == K::Newline {
+                j += 1;
+            }
+            if self.peek_n(j) == K::LBrace {
+                break;
+            }
+        }
+        // 節の後の改行を越えて { に続けてよい
+        let mut j = 0;
+        while self.peek_n(j) == K::Newline {
+            j += 1;
+        }
+        if j > 0 && self.peek_n(j) == K::LBrace {
+            for _ in 0..j {
+                self.bump();
+            }
+        }
+        Ok(())
+    }
+
+    /// 境界の列。ライフタイムの境界（`T: 'static`）は、`'` で始まる名前の1区間のパスで表す
     fn bounds(&mut self) -> PResult<Vec<Path>> {
-        let mut v = vec![self.path_ty()?];
+        let mut v = vec![self.bound()?];
         while self.eat(K::Plus) {
-            v.push(self.path_ty()?);
+            v.push(self.bound()?);
         }
         Ok(v)
+    }
+
+    fn bound(&mut self) -> PResult<Path> {
+        if self.at(K::Lifetime) {
+            let t = self.bump();
+            let ident = Ident {
+                name: self.text_of(t).to_string(),
+                span: t.span,
+            };
+            return Ok(Path {
+                segments: vec![PathSegment { ident, args: None }],
+                span: t.span,
+            });
+        }
+        self.path_ty()
     }
 
     fn fn_decl(&mut self, is_unsafe: bool, is_async: bool, abi: Option<String>) -> PResult<FnDecl> {
         let lo = self.span();
         self.expect(K::KwFn)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         self.expect(K::LParen)?;
         let mut self_param = None;
         let mut params = vec![];
@@ -529,6 +606,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(K::RParen)?;
         let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
+        self.where_clause(&mut generics)?;
         let body = if self.at(K::LBrace) { Some(self.block()?) } else { None };
         Ok(FnDecl {
             name,
@@ -587,7 +665,8 @@ impl<'a> Parser<'a> {
     fn struct_def(&mut self) -> PResult<StructDef> {
         self.expect(K::KwStruct)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
+        self.where_clause(&mut generics)?;
         let data = if self.at(K::LBrace) {
             VariantData::Named(self.fields_named()?)
         } else if self.at(K::LParen) {
@@ -601,7 +680,8 @@ impl<'a> Parser<'a> {
     fn enum_def(&mut self) -> PResult<EnumDef> {
         self.expect(K::KwEnum)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
+        self.where_clause(&mut generics)?;
         self.expect(K::LBrace)?;
         let mut variants = vec![];
         loop {
@@ -650,15 +730,16 @@ impl<'a> Parser<'a> {
     fn trait_def(&mut self) -> PResult<TraitDef> {
         self.expect(K::KwTrait)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         let supertraits = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
+        self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
-        Ok(TraitDef { name, generics, supertraits, items })
+        Ok(TraitDef { name, generics, supertraits, items, is_unsafe: false })
     }
 
     fn impl_def(&mut self) -> PResult<ImplDef> {
         self.expect(K::KwImpl)?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         let first = self.ty()?;
         let (trait_, self_ty) = if self.eat(K::KwFor) {
             let p = match first.kind {
@@ -672,8 +753,9 @@ impl<'a> Parser<'a> {
         } else {
             (None, first)
         };
+        self.where_clause(&mut generics)?;
         let items = self.assoc_items()?;
-        Ok(ImplDef { generics, trait_, self_ty, items })
+        Ok(ImplDef { generics, trait_, self_ty, items, is_unsafe: false })
     }
 
     fn type_alias(&mut self) -> PResult<TypeAlias> {
@@ -850,7 +932,30 @@ impl<'a> Parser<'a> {
             } else {
                 self.ident()?
             };
-            let args = if self.at(K::LBracket) { Some(self.generic_args()?) } else { None };
+            let args = if self.at(K::LBracket) {
+                Some(self.generic_args()?)
+            } else if self.at(K::LParen) && matches!(ident.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+                // 糖衣構文 `Fn(A, B) -> R` は `Fn[(A, B), R]` を表す
+                let plo = self.span();
+                self.bump();
+                let mut params = vec![];
+                while !self.at(K::RParen) {
+                    params.push(self.ty()?);
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                self.expect(K::RParen)?;
+                let args_ty = Type { kind: TypeKind::Tuple(params), span: plo.to(self.prev_span()) };
+                let ret = if self.eat(K::Arrow) {
+                    self.ty()?
+                } else {
+                    Type { kind: TypeKind::Tuple(vec![]), span: self.prev_span() }
+                };
+                Some(vec![GenericArg::Type(args_ty), GenericArg::Type(ret)])
+            } else {
+                None
+            };
             segments.push(PathSegment { ident, args });
             if self.at(K::Dot) && matches!(self.peek_n(1), K::Ident | K::RawIdent) {
                 self.bump();
@@ -882,6 +987,12 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), K::Int | K::LBrace | K::Minus) {
             let e = self.unary()?;
             return Ok(GenericArg::Const(e));
+        }
+        // 関連型の束縛 `Item = T`
+        if self.at(K::Ident) && self.peek_n(1) == K::Eq {
+            let name = self.ident()?;
+            self.bump();
+            return Ok(GenericArg::Binding(name, self.ty()?));
         }
         Ok(GenericArg::Type(self.ty()?))
     }
@@ -923,7 +1034,30 @@ impl<'a> Parser<'a> {
             K::KwMut => {
                 self.bump();
                 let name = self.ident()?;
-                PatKind::Ident { name, mutable: true }
+                if self.eat(K::At) {
+                    let sub = self.pat_no_or()?;
+                    PatKind::Bind { name, mutable: true, sub: Box::new(sub) }
+                } else {
+                    PatKind::Ident { name, mutable: true }
+                }
+            }
+            K::LBracket => {
+                self.bump();
+                let mut elems = vec![];
+                loop {
+                    while self.eat(K::Newline) {}
+                    if self.at(K::RBracket) {
+                        break;
+                    }
+                    elems.push(self.pat()?);
+                    while self.eat(K::Newline) {}
+                    if !self.eat(K::Comma) {
+                        break;
+                    }
+                }
+                while self.eat(K::Newline) {}
+                self.expect(K::RBracket)?;
+                PatKind::Slice(elems)
             }
             K::Amp | K::AndAnd => {
                 let dbl = self.at(K::AndAnd);
@@ -1016,7 +1150,12 @@ impl<'a> Parser<'a> {
                     self.expect(K::RBrace)?;
                     PatKind::Struct { path, fields, rest }
                 } else if path.segments.len() == 1 && path.segments[0].args.is_none() && path.segments[0].ident.name != "Self" {
-                    PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                    if self.eat(K::At) {
+                        let sub = self.pat_no_or()?;
+                        PatKind::Bind { name: path.segments[0].ident.clone(), mutable: false, sub: Box::new(sub) }
+                    } else {
+                        PatKind::Ident { name: path.segments[0].ident.clone(), mutable: false }
+                    }
                 } else {
                     PatKind::Path(path)
                 }
@@ -1088,9 +1227,16 @@ impl<'a> Parser<'a> {
                 let pat = self.pat()?;
                 let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
                 let init = if self.eat(K::Eq) { Some(self.expr()?) } else { None };
+                // let p = e else { … }
+                let els = if init.is_some() && self.at(K::KwElse) {
+                    self.bump();
+                    Some(self.block()?)
+                } else {
+                    None
+                };
                 let span = lo.to(self.prev_span());
                 self.end_stmt()?;
-                Ok(Stmt::Let { pat, ty, init, span })
+                Ok(Stmt::Let { pat, ty, init, els, span })
             }
             K::KwFn | K::KwStruct | K::KwEnum | K::KwUse | K::KwTrait | K::KwImpl | K::KwType | K::At | K::KwConst | K::KwStatic => {
                 Ok(Stmt::Item(self.item()?))
@@ -1127,7 +1273,12 @@ impl<'a> Parser<'a> {
 
     // ------------- expressions -------------
     fn expr(&mut self) -> PResult<Expr> {
-        self.range_expr()
+        // 括弧・引数・ブロックなど入れ子の式の中では `let` を式として読まない
+        let save = self.in_cond;
+        self.in_cond = false;
+        let r = self.range_expr();
+        self.in_cond = save;
+        r
     }
 
     fn assign_op(k: K) -> Option<Option<BinOp>> {
@@ -1492,6 +1643,15 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> PResult<Expr> {
         let t = self.tok();
         let lo = t.span;
+        // `move |x| …`：move は文脈依存の語（クロージャの前でだけ意味を持つ）
+        if t.kind == K::Ident && self.text_of(t) == "move" && matches!(self.peek_n(1), K::Pipe | K::OrOr) {
+            self.bump();
+            let mut c = self.primary()?;
+            if let ExprKind::Closure { is_move, .. } = &mut c.kind {
+                *is_move = true;
+            }
+            return Ok(Expr { kind: c.kind, span: lo.to(self.prev_span()) });
+        }
         let kind = match t.kind {
             K::Int => {
                 self.bump();
@@ -1647,6 +1807,7 @@ impl<'a> Parser<'a> {
                 ExprKind::Comptime(self.block()?)
             }
             K::KwIf => return self.if_expr(),
+            K::KwLet if self.in_cond => return self.let_cond(),
             K::KwMatch => {
                 self.bump();
                 let scrut = self.expr_no_struct()?;
@@ -1679,11 +1840,26 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::Loop(self.block()?)
             }
+            K::Lifetime if self.peek_n(1) == K::Colon => {
+                // ラベル付きのループ
+                let label = Ident { name: self.text_of(t).to_string(), span: t.span };
+                self.bump();
+                self.bump();
+                if !matches!(self.peek(), K::KwLoop | K::KwWhile | K::KwFor) {
+                    self.expected("`loop`, `while` or `for` after a label");
+                    return Err(());
+                }
+                let inner = self.primary()?;
+                ExprKind::Labeled(label, Box::new(inner))
+            }
             K::KwWhile => {
                 self.bump();
-                let cond = self.expr_no_struct()?;
+                let cond = self.cond_expr()?;
                 let body = self.block()?;
-                ExprKind::While { cond: Box::new(cond), body }
+                match cond.kind {
+                    ExprKind::Let { pat, scrut } => ExprKind::WhileLet { pat, scrut, body },
+                    kind => ExprKind::While { cond: Box::new(Expr { kind, span: cond.span }), body },
+                }
             }
             K::KwFor => {
                 self.bump();
@@ -1700,12 +1876,13 @@ impl<'a> Parser<'a> {
             }
             K::KwBreak => {
                 self.bump();
+                let label = self.opt_label();
                 let v = if self.can_start_expr() { Some(Box::new(self.expr()?)) } else { None };
-                ExprKind::Break(v)
+                ExprKind::Break(label, v)
             }
             K::KwContinue => {
                 self.bump();
-                ExprKind::Continue
+                ExprKind::Continue(self.opt_label())
             }
             K::Pipe | K::OrOr => {
                 let mut params = vec![];
@@ -1726,9 +1903,21 @@ impl<'a> Parser<'a> {
                     let sp = b.span;
                     Expr { kind: ExprKind::Block(b), span: sp }
                 } else {
-                    self.expr()?
+                    let blo = self.span();
+                    let e = self.expr()?;
+                    // 本体には代入を直接書ける（`|x| total += x`、値は ()）
+                    match Self::assign_op(self.peek()) {
+                        Some(op) => {
+                            self.bump();
+                            let rhs = self.expr()?;
+                            let sp = blo.to(self.prev_span());
+                            let st = Stmt::Assign { lhs: e, op, rhs, span: sp };
+                            Expr { kind: ExprKind::Block(Block { stmts: vec![st], tail: None, span: sp }), span: sp }
+                        }
+                        None => e,
+                    }
                 };
-                ExprKind::Closure { params, ret, body: Box::new(body) }
+                ExprKind::Closure { params, ret, body: Box::new(body), is_move: false }
             }
             _ => {
                 self.expected("expression");
@@ -1738,9 +1927,19 @@ impl<'a> Parser<'a> {
         Ok(Expr { kind, span: lo.to(self.prev_span()) })
     }
 
+    /// break・continue の後のラベル
+    fn opt_label(&mut self) -> Option<Ident> {
+        if self.at(K::Lifetime) {
+            let t = self.bump();
+            Some(Ident { name: self.text_of(t).to_string(), span: t.span })
+        } else {
+            None
+        }
+    }
+
     fn if_expr(&mut self) -> PResult<Expr> {
         let lo = self.expect(K::KwIf)?.span;
-        let cond = self.expr_no_struct()?;
+        let cond = self.cond_expr()?;
         let then = self.block()?;
         let els = if self.eat(K::KwElse) {
             if self.at(K::KwIf) {
@@ -1753,7 +1952,34 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Expr { kind: ExprKind::If { cond: Box::new(cond), then, els }, span: lo.to(self.prev_span()) })
+        let kind = match cond.kind {
+            ExprKind::Let { pat, scrut } => ExprKind::IfLet { pat, scrut, then, els },
+            kind => ExprKind::If { cond: Box::new(Expr { kind, span: cond.span }), then, els },
+        };
+        Ok(Expr { kind, span: lo.to(self.prev_span()) })
+    }
+
+    /// if・while の条件。`let p = e` を `&&` でつないだ let チェーンも読む（置ける位置の検査は名前解決で行う）
+    fn cond_expr(&mut self) -> PResult<Expr> {
+        let save = (self.in_cond, self.no_struct);
+        self.in_cond = true;
+        self.no_struct = true;
+        let r = self.range_expr();
+        (self.in_cond, self.no_struct) = save;
+        r
+    }
+
+    /// `let p = e`（条件の中だけ）。e は `&&`・`||` より強く結びつく式
+    fn let_cond(&mut self) -> PResult<Expr> {
+        let lo = self.expect(K::KwLet)?.span;
+        // パターンの中では構造体パターン `S { … }` を読む
+        let ns = std::mem::replace(&mut self.no_struct, false);
+        let pat = self.pat();
+        self.no_struct = ns;
+        let pat = pat?;
+        self.expect(K::Eq)?;
+        let scrut = self.binary(3)?;
+        Ok(Expr { kind: ExprKind::Let { pat, scrut: Box::new(scrut) }, span: lo.to(self.prev_span()) })
     }
 }
 

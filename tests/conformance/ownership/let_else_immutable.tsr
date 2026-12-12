@@ -1,0 +1,8 @@
+// expect: error E3010
+// §6.1 let … else の束縛は mut がなければ不変
+fn main() {
+    let o = Some(1)
+    let Some(x) = o else { return }
+    x = 2
+    println("{}", x)
+}

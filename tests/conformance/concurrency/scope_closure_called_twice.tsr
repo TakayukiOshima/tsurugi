@@ -1,0 +1,11 @@
+// expect: error E3020
+// §7.12.9 scope に直接渡したクロージャ以外は、捕捉した参照を 'env の間借用できない（2回呼ぶと同じ変数を2つのスレッドが可変借用する）
+use std.thread.Scope
+fn main() {
+    let mut v: Vec[i32] = Vec.new()
+    std.thread.scope(|s| {
+        let mut g = |s2: &Scope| { s2.spawn(|| v.push(1)) }
+        g(s)
+        g(s)
+    })
+}

@@ -156,7 +156,9 @@ impl LayoutCx {
                     Layout::scalar(Prim::Ptr)
                 }
             }
-            TyKind::FnPtr(_) | TyKind::Closure(..) => Layout::scalar(Prim::Ptr),
+            TyKind::FnPtr(_) => Layout::scalar(Prim::Ptr),
+            // クロージャは捕捉した変数のタプル（環境）と同じ配置
+            TyKind::Closure(..) => (*self.of_depth(tcx, &t.closure_env_tuple().unwrap(), depth + 1)).clone(),
             TyKind::Str => Layout { size: 0, align: 1, scalar: None, fields: vec![], variants: Variants::Single, stride: 1 },
             TyKind::Slice(e) => {
                 let el = self.of_depth(tcx, e, depth + 1);

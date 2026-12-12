@@ -1,0 +1,20 @@
+name = leak
+after scope: 0
+got inner
+drop inner
+after into_inner: 1
+drop explicit!
+dropped explicitly
+after drop: 2
+took taken
+drop taken
+after take: 3
+drop field-b
+drop field-a
+after holder: 5
+needs_drop: true false
+ManuallyDrop { value: [0, 1, 2] } true 3
+ManuallyDrop { value: 0 }
+[0, 1, 9]
+rc count = 2
+[exit 0]

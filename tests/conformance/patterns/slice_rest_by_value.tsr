@@ -1,0 +1,9 @@
+// expect: error E2071
+// スライスの残りは値では束縛できない（参照を照合すれば &[]T になる）
+fn f(s: &[]i32) -> usize {
+    match *s {
+        [_, rest @ ..] => rest.len()
+        _ => 0
+    }
+}
+fn main() { println("{}", f(&[1, 2])) }

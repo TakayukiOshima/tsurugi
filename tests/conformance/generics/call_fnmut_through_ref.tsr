@@ -1,0 +1,6 @@
+// expect: error E2055
+// §5.11 FnMut は共有参照経由では呼べない
+fn call[F: FnMut()](f: &F) {
+    f()
+}
+fn main() {}

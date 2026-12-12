@@ -1,0 +1,27 @@
+error[E2001]: mismatched types: expected `[N * M + M]i32`, found `[N * M]i32`
+ --> len_decl_label.tsr:2:93
+  |
+2 | fn grow[comptime N: usize, comptime M: usize](a: [N][M]i32, _b: [M]i32) -> [(N + 1) * M]i32 {
+  |                                                                                             ^ expected `[N * M + M]i32`
+  |                                                                            ---------------- the expected length is declared here
+  |
+
+error[E2073]: mismatched array lengths: expected `3 * R + 3`, found `7`
+ --> len_decl_label.tsr:8:18
+  |
+5 | fn rows[comptime R: usize, comptime C: usize](_a: [(R + 1) * C]i32, _c: [C]i32) -> usize { R }
+  |                                                   ---------------- the expected length is declared here
+...
+8 |     let _ = rows([0; 7], [0; 3])
+  |                  ^^^^^^ 
+  |
+  = note: no value of comptime parameter(s) `R` (`rows`) satisfies `3 * R + 3 = 7`
+
+error[E2001]: mismatched types: expected `[3]i32`, found `[2]i32`
+ --> len_decl_label.tsr:9:11
+  |
+9 |     plain([0; 2])
+  |           ^^^^^^ expected `[3]i32`
+  |
+
+aborting due to 3 previous error(s)

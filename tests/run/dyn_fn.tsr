@@ -1,0 +1,104 @@
+// §8.10.6 dyn Fn・dyn FnMut・dyn FnOnce：参照・Box を通した呼出し、関数・関数ポインタ・クロージャ、
+// ジェネリクスへの受け渡し、Box[dyn FnOnce] の消費、捕捉した値の解放の順序、参照を引数に取る dyn Fn
+use std.mem.drop
+fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn twice(f: &mut dyn FnMut()) { f(); f() }
+fn double(x: i64) -> i64 { x * 2 }
+fn gen_call[F: Fn(i64) -> i64](f: F, x: i64) -> i64 { f(x) }
+fn basics() {
+    let k = 10
+    let add = |x: i64| x + k
+    println("{}", apply(&add, 1))
+    println("{}", apply(&double, 4))
+    let fp: fn(i64) -> i64 = double
+    println("{}", apply(&fp, 5))
+    let mut n = 0
+    let mut inc = || n += 1
+    twice(&mut inc)
+    println("n={}", n)
+    let mut v: Vec[Box[dyn Fn(i64) -> i64]] = Vec.new()
+    v.push(Box.new(move |x: i64| x + k))
+    v.push(Box.new(double))
+    let s = "hi".to_string()
+    v.push(Box.new(move |x: i64| x + s.len() as i64))
+    for f in &v { println("{}", f(100)) }
+    println("{}", v[0](1))
+    let r: &dyn Fn(i64) -> i64 = &add
+    println("{}", gen_call(r, 3))
+    let b: Box[dyn Fn(i64) -> i64] = Box.new(move |x: i64| x - 1)
+    println("{}", gen_call(b, 3))
+    let name = "once".to_string()
+    let o: Box[dyn FnOnce() -> String] = Box.new(move || name)
+    println("{}", o())
+    let mut jobs: Vec[Box[dyn FnOnce() + Send]] = Vec.new()
+    for i in 0..3 {
+        let t = format("job{}", i)
+        jobs.push(Box.new(move || println("{}", t)))
+    }
+    for j in jobs { j() }
+    let mut c = 0
+    {
+        let mut m: Box[dyn FnMut() -> i64] = Box.new(move || { c += 5; c })
+        m()
+        println("{}", m())
+    }
+}
+
+struct D { n: i64 }
+impl Drop for D { fn drop(&mut self) { println("drop {}", self.n) } }
+fn run_all(v: Vec[Box[dyn FnOnce() + Send]]) { for j in v { j() } }
+fn drops() {
+    println("{}", apply(&|x| x + 1, 2))
+    let f: Box[dyn Fn(i64) -> i64] = Box.new(|x| x * 3)
+    println("{}", f(2))
+    let d1 = D { n: 1 }
+    let a: Box[dyn FnOnce()] = Box.new(move || println("call {}", d1.n))
+    let d2 = D { n: 2 }
+    let b: Box[dyn FnOnce()] = Box.new(move || println("never {}", d2.n))
+    a()
+    println("after a")
+    drop(b)
+    println("after b")
+    let d3 = D { n: 3 }
+    let c: Box[dyn FnOnce() -> D] = Box.new(move || d3)
+    let got = c()
+    println("got {}", got.n)
+    let d4 = D { n: 4 }
+    let g: Box[dyn Fn()] = Box.new(move || println("g {}", d4.n))
+    g()
+    g()
+    let mut v: Vec[Box[dyn FnOnce() + Send]] = Vec.new()
+    v.push(Box.new(|| println("v0")))
+    v.push(Box.new(move || println("v1")))
+    let h = std.thread.spawn(move || run_all(v))
+    h.join()
+    println("end")
+}
+
+fn apply_str(f: &dyn Fn(&str) -> usize) -> usize {
+    let s = "local string".to_string()
+    f(s.as_str())
+}
+fn pick(f: &dyn Fn(&Vec[i64]) -> i64) -> i64 {
+    let v = vec2()
+    f(&v)
+}
+fn vec2() -> Vec[i64] { let mut v = Vec.new(); v.push(3); v.push(4); v }
+fn refs() {
+    println("{}", apply_str(&|s| s.len()))
+    println("{}", pick(&|v| v[0] + v[1]))
+    let mut log: Vec[String] = Vec.new()
+    {
+        let mut push = |s: &str| log.push(s.to_string())
+        let r: &mut dyn FnMut(&str) = &mut push
+        r("a")
+        r("b")
+    }
+    println("{}", log.len())
+}
+
+fn main() {
+    basics()
+    drops()
+    refs()
+}

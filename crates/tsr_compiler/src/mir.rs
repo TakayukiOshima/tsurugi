@@ -28,6 +28,12 @@ pub enum Proj {
     Deref,
     Index(Local),
     ConstIndex(u64),
+    /// 末尾から k 番目（k ≥ 1）の要素。2つ目は照合で確かめた長さの下限（借用の重なりの判定に使う）。
+    /// 長さが型引数の配列とスライスの、配列・スライスのパターンの後ろの要素
+    ConstIndexEnd(u64, u64),
+    /// 部分スライス（配列・スライスのパターンの `rest @ ..`）。(先頭, 終わり, 終わりが末尾からの個数か)。
+    /// 配列では終わりは絶対位置で、型は `[終わり − 先頭]T`。スライスでは末尾から数えた個数で、型は `[]T`
+    Subslice(u64, u64, bool),
     Downcast(u32),
 }
 
@@ -179,6 +185,9 @@ pub enum Rvalue {
     Repeat(Operand, u64),
     /// インラインアセンブリ（命令テンプレート、LLVM の制約文字列、入力）。結果は u64
     InlineAsm(Rc<str>, Rc<str>, Vec<Operand>),
+    /// トレイトオブジェクトへのポインタ（データ, vtable）の vtable の項目を読む（dynobj.rs）。
+    /// 単相化の後でだけ現れる
+    VtableLoad(Operand, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -353,11 +362,23 @@ pub fn proj_ty(_tcx: &crate::ctx::Tcx, t: &Ty, pr: &Proj) -> Ty {
     match pr {
         Proj::Field(_, ft) => ft.clone(),
         Proj::Deref => t.builtin_deref().map(|x| x.1).unwrap_or_else(Ty::error),
-        Proj::Index(_) | Proj::ConstIndex(_) => match t.kind() {
+        Proj::Index(_) | Proj::ConstIndex(_) | Proj::ConstIndexEnd(..) => match t.kind() {
             TyKind::Array(e, _) | TyKind::Slice(e) => e.clone(),
             _ => Ty::error(),
         },
+        Proj::Subslice(from, end, from_end) => subslice_ty(t, *from, *end, *from_end),
         Proj::Downcast(_) => t.clone(),
+    }
+}
+
+/// 部分スライスの型：配列なら `[終わり − 先頭]T`、スライスなら `[]T`
+pub fn subslice_ty(t: &Ty, from: u64, end: u64, from_end: bool) -> Ty {
+    match t.kind() {
+        TyKind::Array(e, _) if !from_end => Ty::new(TyKind::Array(e.clone(), Const::Val(end.saturating_sub(from)))),
+        // 長さが型引数の配列の残り：`[N - (from + end)]T`（単相化の後は値になる）
+        TyKind::Array(e, c) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), from + end))),
+        TyKind::Slice(e) => Ty::new(TyKind::Slice(e.clone())),
+        _ => Ty::error(),
     }
 }
 
@@ -372,6 +393,8 @@ impl fmt::Display for Place {
                 Proj::Deref => format!("(*{})", s),
                 Proj::Index(l) => format!("{}[_{}]", s, l),
                 Proj::ConstIndex(i) => format!("{}[{}]", s, i),
+                Proj::ConstIndexEnd(k, m) => format!("{}[-{} of {}]", s, k, m),
+                Proj::Subslice(a, b, e) => format!("{}[{}..{}{}]", s, a, if *e { "-" } else { "" }, b),
                 Proj::Downcast(v) => format!("({} as #{})", s, v),
             };
         }

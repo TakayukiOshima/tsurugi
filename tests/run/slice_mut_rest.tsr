@@ -1,0 +1,101 @@
+// スライスの可変版の残り：chunks_exact_mut・rchunks_mut・rchunks_exact(_mut)・split_mut・rsplit_mut・
+// splitn_mut・split_inclusive(_mut)・chunk_by(_mut)
+
+fn show(v: &[]i32) -> String { format("{:?}", v) }
+
+fn main() {
+    // chunks_exact_mut
+    let mut v = [1, 2, 3, 4, 5, 6, 7, 8].to_vec()
+    let mut it = v.chunks_exact_mut(3)
+    for c in it.by_ref() { c.reverse() }
+    let rem = it.into_remainder()
+    rem[0] = 70
+    println("{:?}", v)
+    for c in v.chunks_exact_mut(3).rev() { c[0] = 0 }
+    println("{:?}", v)
+
+    // rchunks_mut
+    let mut w = [1, 2, 3, 4, 5, 6, 7].to_vec()
+    for (i, c) in w.rchunks_mut(3).enumerate() { c.fill(i as i32) }
+    println("{:?}", w)
+    let mut w2 = [1, 2, 3, 4, 5, 6, 7].to_vec()
+    for (i, c) in w2.rchunks_mut(3).rev().enumerate() { c[0] = -(i as i32) }
+    println("{:?}", w2)
+
+    // rchunks_exact・rchunks_exact_mut
+    let r = [1, 2, 3, 4, 5, 6, 7].to_vec()
+    let re = r.rchunks_exact(3)
+    println("{:?}", re.remainder())
+    let a: Vec[String] = re.clone().map(show).collect()
+    let b: Vec[String] = re.rev().map(show).collect()
+    println("{:?} {:?}", a, b)
+    let mut r2 = r.clone()
+    let mut it2 = r2.rchunks_exact_mut(2)
+    if let Some(c) = it2.next() { c.swap(0, 1) }
+    if let Some(c) = it2.next_back() { c.fill(0) }
+    let rr = it2.into_remainder()
+    rr[0] = 100
+    println("{:?}", r2)
+
+    // split_mut・rsplit_mut・splitn_mut
+    let mut s = [1, 0, 2, 3, 0, 0, 4].to_vec()
+    for part in s.split_mut(|x| *x == 0) {
+        if let Some(f) = part.first_mut() { *f *= 10 }
+    }
+    println("{:?}", s)
+    let mut cnt = 0
+    for part in s.rsplit_mut(|x| *x == 0) {
+        cnt += 1
+        part.reverse()
+        if !part.is_empty() { part[0] += cnt }
+    }
+    println("{:?} {}", s, cnt)
+    let mut s2 = [5, 0, 6, 0, 7, 0, 8].to_vec()
+    let parts: Vec[String] = s2.splitn_mut(2, |x| *x == 0).map(|p| { p.fill(1); show(p) }).collect()
+    println("{:?} {:?}", parts, s2)
+    let mut e: Vec[i32] = Vec.new()
+    println("{} {}", e.split_mut(|x| *x == 0).count(), e.splitn_mut(0, |x| *x == 0).count())
+    let mut sm = s2.split_mut(|x| *x == 0)
+    let p1 = sm.next().unwrap()
+    let p2 = sm.next_back().unwrap()
+    p1[0] = 9
+    p2[0] = 9
+    println("{:?}", s2)
+
+    // split_inclusive・split_inclusive_mut
+    let t = [1, 0, 2, 3, 0, 0].to_vec()
+    let si: Vec[String] = t.split_inclusive(|x| *x == 0).map(show).collect()
+    let sib: Vec[String] = t.split_inclusive(|x| *x == 0).rev().map(show).collect()
+    println("{:?} {:?}", si, sib)
+    let u = [1, 0, 2].to_vec()
+    let su: Vec[String] = u.split_inclusive(|x| *x == 0).map(show).collect()
+    println("{:?} {}", su, e.split_inclusive(|x| *x == 0).count())
+    let mut t2 = t.clone()
+    for p in t2.split_inclusive_mut(|x| *x == 0) { p.reverse() }
+    println("{:?}", t2)
+    for p in t2.split_inclusive_mut(|x| *x == 0).rev() { p[0] += 1 }
+    println("{:?}", t2)
+
+    // chunk_by・chunk_by_mut
+    let g = [1, 1, 2, 3, 3, 3, 2, 2].to_vec()
+    let cb: Vec[String] = g.chunk_by(|a, b| a == b).map(show).collect()
+    let cbr: Vec[String] = g.chunk_by(|a, b| a == b).rev().map(show).collect()
+    println("{:?} {:?}", cb, cbr)
+    let asc: Vec[String] = [1, 2, 3, 2, 3, 1].as_slice().chunk_by(|a, b| a < b).map(show).collect()
+    println("{:?} {}", asc, e.chunk_by(|a, b| a == b).count())
+    let mut g2 = g.clone()
+    for c in g2.chunk_by_mut(|a, b| a == b) {
+        let n = c.len() as i32
+        c.fill(n)
+    }
+    println("{:?}", g2)
+    let mut g3 = [3, 1, 2, 9, 8].to_vec()
+    for c in g3.chunk_by_mut(|a, b| a > b).rev() { c.sort() }
+    println("{:?}", g3)
+
+    // 文字列の要素（drop を伴う）
+    let mut names: Vec[String] = ["b", "a", "-", "d", "c"].iter().map(|x| x.to_string()).collect()
+    for p in names.split_mut(|x| x.as_str() == "-") { p.sort() }
+    for c in names.chunks_exact_mut(2) { c.swap(0, 1) }
+    println("{:?}", names)
+}

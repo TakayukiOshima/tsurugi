@@ -1,0 +1,8 @@
+// expect: error E3003
+// §7.12 spawn のクロージャは 'static：局所変数への参照を捕捉できない
+fn main() {
+    let v: Vec[i32] = Vec.new()
+    let r = &v
+    let h = std.thread.spawn(move || r.len())
+    println("{}", h.join())
+}

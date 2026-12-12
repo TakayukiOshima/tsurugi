@@ -1,0 +1,6 @@
+// expect: error E2005
+// §13.7 collect の結果の型は、受け取る側の型か collect[B]() で決める必要がある
+fn main() {
+    let v = (0..3).collect()
+    let _ = v
+}

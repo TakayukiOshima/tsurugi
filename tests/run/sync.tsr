@@ -1,0 +1,65 @@
+use std.sync.{Arc, Mutex, Condvar, channel}
+use std.thread
+
+fn main() {
+    // Arc + Mutex counter
+    let counter = Arc.new(Mutex.new(0))
+    let mut hs = Vec.new()
+    for _ in 0..8 {
+        let c = counter.clone()
+        hs.push(thread.spawn(move || {
+            for _ in 0..1000 {
+                *c.lock() += 1
+            }
+        }))
+    }
+    for h in hs { h.join() }
+    println("count = {}", *counter.lock())
+    println("strong = {}", Arc.strong_count(&counter))
+
+    // channel
+    let (tx, rx) = channel()
+    for id in 0..3 {
+        let tx = tx.clone()
+        thread.spawn(move || {
+            for k in 0..3 {
+                tx.send(id * 10 + k).unwrap()
+            }
+        })
+    }
+    std.mem.drop(tx)
+    let mut got: Vec[i32] = rx.iter().to_vec()
+    got.sort()
+    println("{:?}", got)
+
+    // Condvar
+    let pair = Arc.new((Mutex.new(false), Condvar.new()))
+    let p2 = pair.clone()
+    let h = thread.spawn(move || {
+        let (m, cv) = &*p2
+        *m.lock() = true
+        cv.notify_one()
+    })
+    let (m, cv) = &*pair
+    let g = cv.wait_while(m.lock(), |ready| !*ready)
+    println("ready = {}", *g)
+    std.mem.drop(g)
+    h.join()
+
+    // Weak
+    let a = Arc.new(String.from("shared"))
+    let w = Arc.downgrade(&a)
+    println("{:?}", w.upgrade().map(|s| s.len()))
+    std.mem.drop(a)
+    println("{}", w.upgrade().is_none())
+    let v = Arc.new(vec_of(5))
+    let v2 = v.clone()
+    let sum = thread.spawn(move || v2.iter().fold(0, |a, b| a + *b)).join()
+    println("sum = {} {}", sum, Arc.try_unwrap(v).unwrap().len())
+}
+
+fn vec_of(n: i32) -> Vec[i32] {
+    let mut v = Vec.new()
+    for i in 0..n { v.push(i) }
+    v
+}

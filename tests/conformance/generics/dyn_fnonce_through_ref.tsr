@@ -1,0 +1,4 @@
+// expect: error E2056
+// §8.10.6 dyn FnOnce は Box を値で渡して呼ぶ。参照を通しては呼べない
+fn f(g: &dyn FnOnce()) { g() }
+fn main() {}

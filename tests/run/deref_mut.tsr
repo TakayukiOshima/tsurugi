@@ -1,0 +1,79 @@
+// §5.4.5 DerefMut：Box・Vec・利用者定義の型を通した変更、型強制、ジェネリクス、クロージャの捕捉
+// 利用者定義のスマートポインタ
+struct Guarded[T] { inner: T, writes: i32 }
+impl[T] std.ops.Deref for Guarded[T] {
+    type Target = T
+    fn deref(&self) -> &T { &self.inner }
+}
+impl[T] std.ops.DerefMut for Guarded[T] {
+    fn deref_mut(&mut self) -> &mut T {
+        self.writes += 1
+        &mut self.inner
+    }
+}
+
+struct Point { x: i32, y: i32 }
+impl Point {
+    fn shift(&mut self, d: i32) {
+        self.x += d
+        self.y += d
+    }
+    fn sum(&self) -> i32 { self.x + self.y }
+}
+
+fn bump(n: &mut i32) { *n += 100 }
+fn total(s: &mut []i32) -> i32 {
+    s[0] = 0
+    let mut t = 0
+    for x in s { t += *x }
+    t
+}
+fn grow[P: std.ops.DerefMut](p: &mut P, f: fn(&mut P.Target)) { f(&mut **p) }
+fn add_one(v: &mut Vec[i32]) { v.push(1) }
+
+fn main() {
+    // Box: 代入・複合代入・フィールド・&mut self メソッド・&mut の借用
+    let mut b = Box.new(5)
+    *b = 6
+    *b += 1
+    bump(&mut *b)
+    println("box {}", *b)
+    let mut bp = Box.new(Point { x: 1, y: 2 })
+    bp.x = 10
+    bp.shift(5)
+    println("point {} {} {}", bp.x, bp.y, bp.sum())
+    let mut bv = Box.new(Vec[i32].new())
+    bv.push(3)
+    bv.push(4)
+    bv[0] = 30
+    println("boxed vec {:?} {}", *bv, bv.len())
+    // 入れ子の Box
+    let mut bb = Box.new(Box.new(1))
+    **bb = 2
+    println("nested {}", **bb)
+    // Vec → []T：スライスの &mut self メソッドと &mut [] への型強制
+    let mut v = Vec.from_slice(&[5, 1, 4])
+    v.swap(0, 2)
+    println("swapped {:?}", v)
+    println("total {} {:?}", total(&mut v), v)
+    // 利用者定義の DerefMut
+    let mut g = Guarded { inner: Point { x: 0, y: 0 }, writes: 0 }
+    g.x = 1
+    g.shift(2)
+    let r = g.sum()
+    println("guarded {} writes {}", r, g.writes)
+    let mut gv = Guarded { inner: Vec[i32].new(), writes: 0 }
+    grow(&mut gv, add_one)
+    gv.push(2)
+    println("gv {:?} {} writes {}", gv.inner, gv.len(), gv.writes)
+    // クロージャによる捕捉（可変参照で捕捉する）
+    let mut cb = Box.new(0)
+    let mut inc = || *cb += 1
+    inc()
+    inc()
+    println("closure {}", *cb)
+    // 読むだけなら deref（writes は増えない）
+    let before = g.writes
+    let s = g.x + g.y
+    println("read {} {}", s, g.writes == before)
+}

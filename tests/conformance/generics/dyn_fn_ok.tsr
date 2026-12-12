@@ -1,0 +1,14 @@
+// expect: ok
+// §8.10.6 dyn Fn・dyn FnMut・dyn FnOnce：参照と Box を通して呼び出せる
+fn apply(f: &dyn Fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn twice(f: &mut dyn FnMut()) { f(); f() }
+fn run(f: Box[dyn FnOnce() -> String]) -> String { f() }
+fn main() {
+    let k = 1
+    let _a = apply(&|x| x + k, 2)
+    let mut n = 0
+    twice(&mut || n += 1)
+    let s = "s".to_string()
+    let _r = run(Box.new(move || s))
+    let _v: Vec[Box[dyn Fn(&str) -> usize]] = Vec.new()
+}

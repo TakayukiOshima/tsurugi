@@ -1,0 +1,13 @@
+// expect: error E3003
+// §7.11 Cell[&'a T] は 'a について不変：短い参照を書き込めない
+use std.cell.Cell
+fn put['a](c: &Cell[&'a i32], r: &'a i32) { c.set(r) }
+fn main() {
+    let s: i32 = 1
+    let c: Cell[&i32] = Cell.new(&s)
+    {
+        let x = 2
+        put(&c, &x)
+    }
+    println("{}", *c.get())
+}

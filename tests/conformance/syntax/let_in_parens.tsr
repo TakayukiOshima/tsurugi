@@ -1,0 +1,6 @@
+// expect: error E0010
+// 括弧の中の let は式として読まない
+fn main() {
+    let o = Some(1)
+    if (let Some(x) = o) && true { }
+}

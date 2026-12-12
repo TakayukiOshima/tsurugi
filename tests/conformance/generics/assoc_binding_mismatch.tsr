@@ -1,0 +1,7 @@
+// expect: error E2065
+// §8.1 束縛した関連型が一致しない
+fn sum_all[I: Iterator[Item = i32]](it: I) -> i32 { 0 }
+fn main() {
+    let v = Vec.from_slice(&[1.5, 2.0])
+    let _ = sum_all(v.into_iter())
+}

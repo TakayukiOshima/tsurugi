@@ -1,0 +1,11 @@
+// 長さの式の不一致では、期待型を宣言した型注釈（利用者が書いた形）を指す
+fn grow[comptime N: usize, comptime M: usize](a: [N][M]i32, _b: [M]i32) -> [(N + 1) * M]i32 {
+    a.flatten()
+}
+fn rows[comptime R: usize, comptime C: usize](_a: [(R + 1) * C]i32, _c: [C]i32) -> usize { R }
+fn plain(_a: [3]i32) {}
+fn main() {
+    let _ = rows([0; 7], [0; 3])
+    plain([0; 2])
+    let _ = grow([[1]], [2])
+}

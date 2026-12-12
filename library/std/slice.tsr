@@ -13,7 +13,7 @@ impl[T] []T {
         if self.is_empty() { None } else { self.get(self.len() - 1) }
     }
     pub fn iter(&self) -> Iter[T] {
-        Iter { s: self, i: 0 }
+        Iter { s: self, i: 0, end: self.len() }
     }
     /// 要素を可変参照で順に返す反復子
     pub fn iter_mut['a](&'a mut self) -> IterMut['a, T] {
@@ -55,6 +55,13 @@ impl[T] []T {
     }
 }
 
+impl[T] []T {
+    /// キーによる並べ替え（安定）
+    pub fn sort_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
+        self.sort_by(|a, b| key(a).cmp(&key(b)))
+    }
+}
+
 impl[T: std.cmp.Eq] []T {
     pub fn contains(&self, x: &T) -> bool {
         let mut i = 0usize
@@ -68,7 +75,7 @@ impl[T: std.cmp.Eq] []T {
 
 impl[T] []T {
     /// 比較関数で並べ替える（安定）。要素数が少なければ挿入ソート、多ければ底上げ式のマージソート
-    pub fn sort_by(&mut self, cmp: fn(&T, &T) -> std.cmp.Ordering) {
+    pub fn sort_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F) {
         let n = self.len()
         if n < 2 { return }
         // 長さ 16 の区間ごとに挿入ソート
@@ -141,6 +148,366 @@ impl[T: std.clone.Clone] []T {
     pub fn to_vec(&self) -> Vec[T] { Vec.from_slice(self) }
 }
 
+impl[T] []T {
+    /// 長さ n の連続した部分スライスを、1つずつずらしながら先頭から返す反復子（重なりあり）。
+    /// 長さが n 未満なら何も返さない。n が 0 ならパニック
+    @track_caller
+    pub fn windows['a](&'a self, n: usize) -> Windows['a, T] {
+        if n == 0 { panic("windows: size must be non-zero") }
+        let cnt = if self.len() >= n { self.len() - n + 1 } else { 0 }
+        Windows { s: self, n: n, i: 0, end: cnt }
+    }
+    /// 長さ n ずつに区切った部分スライスを先頭から返す反復子（重なりなし）。最後の1つは n より短いことがある。
+    /// n が 0 ならパニック
+    @track_caller
+    pub fn chunks['a](&'a self, n: usize) -> Chunks['a, T] {
+        if n == 0 { panic("chunks: size must be non-zero") }
+        Chunks { s: self, n: n, i: 0, end: self.len() }
+    }
+}
+
+impl[T] []T {
+    /// 添字 i の要素の可変参照（範囲外なら None）
+    pub fn get_mut(&mut self, i: usize) -> Option[&mut T] {
+        if i < self.len() { Some(&mut self[i]) } else { None }
+    }
+    pub fn first_mut(&mut self) -> Option[&mut T] { self.get_mut(0) }
+    pub fn last_mut(&mut self) -> Option[&mut T] {
+        let n = self.len()
+        if n == 0 { None } else { self.get_mut(n - 1) }
+    }
+    /// 先頭の要素と残り
+    pub fn split_first['a](&'a self) -> Option[(&'a T, &'a []T)] {
+        if self.is_empty() { None } else { Some((&self[0], &self[1..self.len()])) }
+    }
+    /// 末尾の要素と残り
+    pub fn split_last['a](&'a self) -> Option[(&'a T, &'a []T)] {
+        let n = self.len()
+        if n == 0 { None } else { Some((&self[n - 1], &self[0..n - 1])) }
+    }
+    /// 先頭の要素と残り（可変）
+    pub fn split_first_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)] {
+        if self.is_empty() { return None }
+        let (a, b) = self.split_at_mut(1)
+        Some((&mut a[0], b))
+    }
+    /// 末尾の要素と残り（可変）
+    pub fn split_last_mut['a](&'a mut self) -> Option[(&'a mut T, &'a mut []T)] {
+        let n = self.len()
+        if n == 0 { return None }
+        let (a, b) = self.split_at_mut(n - 1)
+        Some((&mut b[0], a))
+    }
+    /// 同じ長さの other と要素を入れ替える。長さが違えばパニック
+    @track_caller
+    pub fn swap_with_slice(&mut self, other: &mut []T) {
+        if self.len() != other.len() { panic("swap_with_slice: lengths differ ({} and {})", self.len(), other.len()) }
+        let mut i = 0usize
+        while i < self.len() {
+            std.mem.swap(&mut self[i], &mut other[i])
+            i += 1
+        }
+    }
+    /// 昇順に並んだスライスを、f（要素と探す値の比較）で2分探索する。見つかれば Ok(位置)、なければ Err(挿入位置)
+    pub fn binary_search_by[F: FnMut(&T) -> std.cmp.Ordering](&self, mut f: F) -> Result[usize, usize] {
+        let mut lo = 0usize
+        let mut hi = self.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            match f(&self[mid]) {
+                std.cmp.Ordering.Less => lo = mid + 1
+                std.cmp.Ordering.Greater => hi = mid
+                std.cmp.Ordering.Equal => return Ok(mid)
+            }
+        }
+        Err(lo)
+    }
+    /// key の値が昇順に並んだスライスで、key の値が b の要素を2分探索する
+    pub fn binary_search_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, b: &K, mut key: F) -> Result[usize, usize] {
+        self.binary_search_by(|x| key(x).cmp(b))
+    }
+    /// pred が true の要素が前に、false の要素が後ろに並んだスライスで、最初の false の位置
+    pub fn partition_point[P: FnMut(&T) -> bool](&self, mut pred: P) -> usize {
+        let mut lo = 0usize
+        let mut hi = self.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pred(&self[mid]) { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+    /// 添字 index に、並べ替えたときにそこへ来る要素を置き、前に小さい（以下の）要素、後ろに大きい（以上の）要素を集める。
+    /// (前の部分, その要素, 後ろの部分) を返す。平均 O(n)。index が範囲外ならパニック
+    @track_caller
+    pub fn select_nth_unstable_by['a, F: FnMut(&T, &T) -> std.cmp.Ordering](&'a mut self, index: usize, mut cmp: F) -> (&'a mut []T, &'a mut T, &'a mut []T) {
+        let n = self.len()
+        if index >= n { panic("select_nth_unstable: index {} out of range for length {}", index, n) }
+        let mut limit = 0usize
+        let mut m = n
+        while m > 0 {
+            limit += 2
+            m = m / 2
+        }
+        quick_select(self, index, limit, &mut cmp)
+        let (a, rest) = self.split_at_mut(index)
+        let (b, c) = rest.split_at_mut(1)
+        (a, &mut b[0], c)
+    }
+    /// key の値で select_nth_unstable する
+    @track_caller
+    pub fn select_nth_unstable_by_key['a, K: std.cmp.Ord, F: FnMut(&T) -> K](&'a mut self, index: usize, mut key: F) -> (&'a mut []T, &'a mut T, &'a mut []T) {
+        self.select_nth_unstable_by(index, move |a, b| key(a).cmp(&key(b)))
+    }
+    /// pred が true を返す要素で区切った部分スライスを先頭から返す反復子（区切りの要素は含めない）
+    pub fn split['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitPred['a, T, P] {
+        SplitPred { s: self, pos: 0, end: self.len(), pred: pred, done: false }
+    }
+    /// split と同じ区切りで、末尾から返す反復子
+    pub fn rsplit['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> std.iter.Rev[SplitPred['a, T, P]] {
+        self.split(pred).rev()
+    }
+    /// split と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+    pub fn splitn['a, P: FnMut(&T) -> bool](&'a self, n: usize, pred: P) -> SplitNPred['a, T, P] {
+        SplitNPred { it: self.split(pred), n: n }
+    }
+    /// 長さちょうど n の部分スライスを先頭から返す反復子。最後の n に満たない部分は remainder() で得る。n が 0 ならパニック
+    @track_caller
+    pub fn chunks_exact['a](&'a self, n: usize) -> ChunksExact['a, T] {
+        if n == 0 { panic("chunks_exact: size must be non-zero") }
+        let full = self.len() - self.len() % n
+        ChunksExact { s: self, n: n, i: 0, end: full }
+    }
+    /// 末尾から n ずつに区切った部分スライスを返す反復子。最後の1つ（先頭側）は n より短いことがある。n が 0 ならパニック
+    @track_caller
+    pub fn rchunks['a](&'a self, n: usize) -> RChunks['a, T] {
+        if n == 0 { panic("rchunks: size must be non-zero") }
+        RChunks { s: self, n: n, i: 0, end: self.len() }
+    }
+    /// chunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+    @track_caller
+    pub fn chunks_mut['a](&'a mut self, n: usize) -> ChunksMut['a, T] {
+        if n == 0 { panic("chunks_mut: size must be non-zero") }
+        ChunksMut { rest: Some(self), n: n }
+    }
+    /// chunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+    @track_caller
+    pub fn chunks_exact_mut['a](&'a mut self, n: usize) -> ChunksExactMut['a, T] {
+        if n == 0 { panic("chunks_exact_mut: size must be non-zero") }
+        let full = self.len() - self.len() % n
+        let (a, b) = self.split_at_mut(full)
+        ChunksExactMut { rest: Some(a), rem: b, n: n }
+    }
+    /// rchunks と同じ区切りの、可変な部分スライスを返す反復子。n が 0 ならパニック
+    @track_caller
+    pub fn rchunks_mut['a](&'a mut self, n: usize) -> RChunksMut['a, T] {
+        if n == 0 { panic("rchunks_mut: size must be non-zero") }
+        RChunksMut { rest: Some(self), n: n }
+    }
+    /// 末尾から長さちょうど n の部分スライスを返す反復子。先頭側の n に満たない部分は remainder() で得る。n が 0 ならパニック
+    @track_caller
+    pub fn rchunks_exact['a](&'a self, n: usize) -> RChunksExact['a, T] {
+        if n == 0 { panic("rchunks_exact: size must be non-zero") }
+        RChunksExact { s: self, n: n, i: self.len() % n, end: self.len() }
+    }
+    /// rchunks_exact と同じ区切りの、可変な部分スライスを返す反復子。余りは into_remainder() で得る。n が 0 ならパニック
+    @track_caller
+    pub fn rchunks_exact_mut['a](&'a mut self, n: usize) -> RChunksExactMut['a, T] {
+        if n == 0 { panic("rchunks_exact_mut: size must be non-zero") }
+        let r = self.len() % n
+        let (a, b) = self.split_at_mut(r)
+        RChunksExactMut { rest: Some(b), rem: a, n: n }
+    }
+    /// split と同じ区切りの、可変な部分スライスを返す反復子
+    pub fn split_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitMut['a, T, P] {
+        SplitMut { rest: Some(self), pred: pred }
+    }
+    /// split_mut と同じ区切りで、末尾から返す反復子
+    pub fn rsplit_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> std.iter.Rev[SplitMut['a, T, P]] {
+        self.split_mut(pred).rev()
+    }
+    /// split_mut と同じ区切りで、最大 n 個に区切る（最後の部分には残りをすべて含める）
+    pub fn splitn_mut['a, P: FnMut(&T) -> bool](&'a mut self, n: usize, pred: P) -> SplitNMut['a, T, P] {
+        SplitNMut { it: self.split_mut(pred), n: n }
+    }
+    /// pred が true を返す要素を、その前の部分の末尾に含めて区切る反復子（空のスライスなら何も返さない）
+    pub fn split_inclusive['a, P: FnMut(&T) -> bool](&'a self, pred: P) -> SplitInclusive['a, T, P] {
+        SplitInclusive { s: self, pos: 0, end: self.len(), pred: pred }
+    }
+    /// split_inclusive と同じ区切りの、可変な部分スライスを返す反復子
+    pub fn split_inclusive_mut['a, P: FnMut(&T) -> bool](&'a mut self, pred: P) -> SplitInclusiveMut['a, T, P] {
+        SplitInclusiveMut { rest: Some(self), pred: pred }
+    }
+    /// 隣どうしの組について pred(前, 後) が true の間を1つの部分にまとめて返す反復子（`[1, 1, 2, 3, 3]` を `==` で → `[1, 1]`・`[2]`・`[3, 3]`）
+    pub fn chunk_by['a, P: FnMut(&T, &T) -> bool](&'a self, pred: P) -> ChunkBy['a, T, P] {
+        ChunkBy { s: self, pred: pred }
+    }
+    /// chunk_by と同じ区切りの、可変な部分スライスを返す反復子
+    pub fn chunk_by_mut['a, P: FnMut(&T, &T) -> bool](&'a mut self, pred: P) -> ChunkByMut['a, T, P] {
+        ChunkByMut { rest: Some(self), pred: pred }
+    }
+}
+
+impl[T: std.cmp.Ord] []T {
+    /// 昇順（隣どうしが a <= b）に並んでいるか
+    pub fn is_sorted(&self) -> bool {
+        let mut i = 1usize
+        while i < self.len() {
+            if self[i - 1] > self[i] { return false }
+            i += 1
+        }
+        true
+    }
+    /// select_nth_unstable_by の T: Ord の版
+    @track_caller
+    pub fn select_nth_unstable['a](&'a mut self, index: usize) -> (&'a mut []T, &'a mut T, &'a mut []T) {
+        self.select_nth_unstable_by(index, ord_cmp[T])
+    }
+}
+
+impl[T] []T {
+    /// 隣どうしの組すべてについて f(前, 後) が true か
+    pub fn is_sorted_by[F: FnMut(&T, &T) -> bool](&self, mut f: F) -> bool {
+        let mut i = 1usize
+        while i < self.len() {
+            if !f(&self[i - 1], &self[i]) { return false }
+            i += 1
+        }
+        true
+    }
+    /// key の値が昇順に並んでいるか
+    pub fn is_sorted_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&self, mut key: F) -> bool {
+        let mut i = 1usize
+        while i < self.len() {
+            if key(&self[i - 1]) > key(&self[i]) { return false }
+            i += 1
+        }
+        true
+    }
+}
+
+impl[T: std.cmp.Eq] []T {
+    /// 末尾が p と等しいか
+    pub fn ends_with(&self, p: &[]T) -> bool {
+        let n = self.len()
+        p.len() <= n && &self[n - p.len()..n] == p
+    }
+    /// 先頭が p と等しければ残り
+    pub fn strip_prefix['a](&'a self, p: &[]T) -> Option[&'a []T] {
+        if self.starts_with(p) { Some(&self[p.len()..self.len()]) } else { None }
+    }
+    /// 末尾が p と等しければ残り
+    pub fn strip_suffix['a](&'a self, p: &[]T) -> Option[&'a []T] {
+        if self.ends_with(p) { Some(&self[0..self.len() - p.len()]) } else { None }
+    }
+}
+
+impl[T: std.marker.Copy] []T {
+    /// 同じ長さの src の要素をコピーする。長さが違えばパニック
+    @track_caller
+    pub fn copy_from_slice(&mut self, src: &[]T) {
+        if self.len() != src.len() { panic("copy_from_slice: source length {} does not match destination length {}", src.len(), self.len()) }
+        let mut i = 0usize
+        while i < src.len() {
+            self[i] = src[i]
+            i += 1
+        }
+    }
+}
+
+impl[T: std.clone.Clone] []T {
+    /// 同じ長さの src の要素を複製して置き換える（古い要素は drop する）。長さが違えばパニック
+    @track_caller
+    pub fn clone_from_slice(&mut self, src: &[]T) {
+        if self.len() != src.len() { panic("clone_from_slice: source length {} does not match destination length {}", src.len(), self.len()) }
+        let mut i = 0usize
+        while i < src.len() {
+            self[i] = src[i].clone()
+            i += 1
+        }
+    }
+    /// n 回くり返してつなげた Vec
+    pub fn repeat(&self, n: usize) -> Vec[T] {
+        let mut out = Vec.with_capacity(self.len() * n)
+        let mut k = 0usize
+        while k < n {
+            out.extend_from_slice(self)
+            k += 1
+        }
+        out
+    }
+}
+
+/// 部分スライスをつなげる（`[]Vec[T]`・`[]&[]T`）。join は区切り sep を間に挟む
+impl[T: std.clone.Clone] []Vec[T] {
+    pub fn concat(&self) -> Vec[T] {
+        let mut out = Vec.new()
+        for v in self.iter() { out.extend_from_slice(v.as_slice()) }
+        out
+    }
+    pub fn join(&self, sep: &[]T) -> Vec[T] {
+        let mut out = Vec.new()
+        let mut first = true
+        for v in self.iter() {
+            if !first { out.extend_from_slice(sep) }
+            first = false
+            out.extend_from_slice(v.as_slice())
+        }
+        out
+    }
+}
+impl['b, T: std.clone.Clone] []&'b []T {
+    pub fn concat(&self) -> Vec[T] {
+        let mut out = Vec.new()
+        for v in self.iter() { out.extend_from_slice(*v) }
+        out
+    }
+    pub fn join(&self, sep: &[]T) -> Vec[T] {
+        let mut out = Vec.new()
+        let mut first = true
+        for v in self.iter() {
+            if !first { out.extend_from_slice(sep) }
+            first = false
+            out.extend_from_slice(*v)
+        }
+        out
+    }
+}
+/// 文字列をつなげる（`[]&str`・`[]String`）。join は区切り sep を間に挟む
+impl['b] []&'b str {
+    pub fn concat(&self) -> String {
+        let mut out = String.new()
+        for x in self.iter() { out.push_str(*x) }
+        out
+    }
+    pub fn join(&self, sep: &str) -> String {
+        let mut out = String.new()
+        let mut first = true
+        for x in self.iter() {
+            if !first { out.push_str(sep) }
+            first = false
+            out.push_str(*x)
+        }
+        out
+    }
+}
+impl[] []String {
+    pub fn concat(&self) -> String {
+        let mut out = String.new()
+        for x in self.iter() { out.push_str(x.as_str()) }
+        out
+    }
+    pub fn join(&self, sep: &str) -> String {
+        let mut out = String.new()
+        let mut first = true
+        for x in self.iter() {
+            if !first { out.push_str(sep) }
+            first = false
+            out.push_str(x.as_str())
+        }
+        out
+    }
+}
+
 impl[T: std.cmp.Eq] []T {
     pub fn starts_with(&self, p: &[]T) -> bool {
         p.len() <= self.len() && &self[0..p.len()] == p
@@ -148,6 +515,212 @@ impl[T: std.cmp.Eq] []T {
 }
 
 fn ord_cmp[T: std.cmp.Ord](a: &T, b: &T) -> std.cmp.Ordering { a.cmp(b) }
+
+impl[T] []T {
+    /// 比較関数で並べ替える（不安定）。作業領域を確保しない内省ソート（クイックソートの再帰が深くなればヒープソート、
+    /// 短い区間は挿入ソート）で、最悪でも O(n log n)。要素は交換だけで動かすので、cmp がパニックしても要素は失われない
+    pub fn sort_unstable_by[F: FnMut(&T, &T) -> std.cmp.Ordering](&mut self, mut cmp: F) {
+        let n = self.len()
+        if n < 2 { return }
+        let mut limit = 0usize
+        let mut m = n
+        while m > 0 {
+            limit += 2
+            m = m / 2
+        }
+        intro_sort(self, 0, n, limit, &mut cmp)
+    }
+    /// キーによる並べ替え（不安定）
+    pub fn sort_unstable_by_key[K: std.cmp.Ord, F: FnMut(&T) -> K](&mut self, mut key: F) {
+        self.sort_unstable_by(|a, b| key(a).cmp(&key(b)))
+    }
+    /// 先頭の mid 個を末尾へ回す（`[a, b, c, d].rotate_left(1)` は `[b, c, d, a]`）。mid が長さを超えるとパニック
+    @track_caller
+    pub fn rotate_left(&mut self, mid: usize) {
+        let n = self.len()
+        if mid > n { panic("rotate_left: mid {} out of range for length {}", mid, n) }
+        reverse_range(self, 0, mid)
+        reverse_range(self, mid, n)
+        reverse_range(self, 0, n)
+    }
+    /// 末尾の k 個を先頭へ回す（`[a, b, c, d].rotate_right(1)` は `[d, a, b, c]`）。k が長さを超えるとパニック
+    @track_caller
+    pub fn rotate_right(&mut self, k: usize) {
+        let n = self.len()
+        if k > n { panic("rotate_right: k {} out of range for length {}", k, n) }
+        reverse_range(self, 0, n - k)
+        reverse_range(self, n - k, n)
+        reverse_range(self, 0, n)
+    }
+    /// すべての要素を f() の値で置き換える（古い要素は drop する）
+    pub fn fill_with[F: FnMut() -> T](&mut self, mut f: F) {
+        let mut i = 0usize
+        while i < self.len() {
+            self[i] = f()
+            i += 1
+        }
+    }
+}
+
+impl[T: std.clone.Clone] []T {
+    /// すべての要素を value の複製で置き換える（古い要素は drop する。最後の要素には value そのものを移す）
+    pub fn fill(&mut self, value: T) {
+        let n = self.len()
+        if n == 0 { return }
+        let mut i = 0usize
+        while i + 1 < n {
+            self[i] = value.clone()
+            i += 1
+        }
+        self[n - 1] = value
+    }
+}
+
+impl[T: std.cmp.Ord] []T {
+    /// 並べ替え（不安定、作業領域を確保しない）
+    pub fn sort_unstable(&mut self) {
+        self.sort_unstable_by(ord_cmp[T])
+    }
+}
+
+/// v[a..b] を逆順にする
+fn reverse_range[T](v: &mut []T, a: usize, b: usize) {
+    let mut i = a
+    let mut j = b
+    while i + 1 < j {
+        j -= 1
+        v.swap(i, j)
+        i += 1
+    }
+}
+
+/// v[lo..hi] の内省ソート。大きい方の区間はループで、小さい方は再帰で扱うので再帰の深さは O(log n)
+fn intro_sort[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo0: usize, hi: usize, depth0: usize, cmp: &mut F) {
+    let mut lo = lo0
+    let mut hi = hi
+    let mut depth = depth0
+    while hi - lo > 16 {
+        if depth == 0 {
+            heap_sort(v, lo, hi, cmp)
+            return
+        }
+        depth -= 1
+        // 3つの中央値を基準値として v[lo] に置く
+        let mid = lo + (hi - lo) / 2
+        let last = hi - 1
+        if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        if cmp(&v[last], &v[mid]).is_lt() {
+            v.swap(last, mid)
+            if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        }
+        v.swap(lo, mid)
+        // Hoare の分割：基準値と等しい要素は両側で止まって交換されるので、等しい要素が多くても偏らない
+        let mut i = lo + 1
+        let mut j = last
+        loop {
+            while i <= j && cmp(&v[i], &v[lo]).is_lt() { i += 1 }
+            while i <= j && cmp(&v[j], &v[lo]).is_gt() { j -= 1 }
+            if i >= j { break }
+            v.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        v.swap(lo, j)
+        // v[lo..j] ≤ v[j] ≤ v[j+1..hi]
+        if j - lo < hi - (j + 1) {
+            intro_sort(v, lo, j, depth, cmp)
+            lo = j + 1
+        } else {
+            intro_sort(v, j + 1, hi, depth, cmp)
+            hi = j
+        }
+    }
+    // 短い区間は挿入ソート
+    let mut i = lo + 1
+    while i < hi {
+        let mut k = i
+        while k > lo && cmp(&v[k], &v[k - 1]).is_lt() {
+            v.swap(k - 1, k)
+            k -= 1
+        }
+        i += 1
+    }
+}
+
+/// v の添字 k に、並べ替えたときにそこへ来る要素を置く（Hoare 分割のクイックセレクト。深くなればヒープソート）
+fn quick_select[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, k: usize, depth0: usize, cmp: &mut F) {
+    let mut lo = 0usize
+    let mut hi = v.len()
+    let mut depth = depth0
+    while hi - lo > 16 {
+        if depth == 0 {
+            heap_sort(v, lo, hi, cmp)
+            return
+        }
+        depth -= 1
+        let mid = lo + (hi - lo) / 2
+        let last = hi - 1
+        if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        if cmp(&v[last], &v[mid]).is_lt() {
+            v.swap(last, mid)
+            if cmp(&v[mid], &v[lo]).is_lt() { v.swap(mid, lo) }
+        }
+        v.swap(lo, mid)
+        let mut i = lo + 1
+        let mut j = last
+        loop {
+            while i <= j && cmp(&v[i], &v[lo]).is_lt() { i += 1 }
+            while i <= j && cmp(&v[j], &v[lo]).is_gt() { j -= 1 }
+            if i >= j { break }
+            v.swap(i, j)
+            i += 1
+            j -= 1
+        }
+        v.swap(lo, j)
+        // v[lo..j] ≤ v[j] ≤ v[j+1..hi]：k を含む側だけを続けて調べる
+        if k == j { return }
+        if k < j { hi = j } else { lo = j + 1 }
+    }
+    // 短い区間は挿入ソート
+    let mut i = lo + 1
+    while i < hi {
+        let mut m = i
+        while m > lo && cmp(&v[m], &v[m - 1]).is_lt() {
+            v.swap(m - 1, m)
+            m -= 1
+        }
+        i += 1
+    }
+}
+
+/// v[lo..hi] のヒープソート
+fn heap_sort[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo: usize, hi: usize, cmp: &mut F) {
+    let n = hi - lo
+    let mut i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_down(v, lo, i, n, cmp)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        v.swap(lo, lo + end)
+        sift_down(v, lo, 0, end, cmp)
+    }
+}
+
+/// v[lo..lo+end] を最大ヒープとみて、root の要素を下へ沈める
+fn sift_down[T, F: FnMut(&T, &T) -> std.cmp.Ordering](v: &mut []T, lo: usize, root0: usize, end: usize, cmp: &mut F) {
+    let mut root = root0
+    loop {
+        let mut child = 2 * root + 1
+        if child >= end { break }
+        if child + 1 < end && cmp(&v[lo + child], &v[lo + child + 1]).is_lt() { child += 1 }
+        if !cmp(&v[lo + root], &v[lo + child]).is_lt() { break }
+        v.swap(lo + root, lo + child)
+        root = child
+    }
+}
 
 impl[T: std.cmp.Ord] std.cmp.Ord for []T {
     /// 辞書式順序
@@ -222,16 +795,46 @@ impl[T] std.ops.Index[std.ops.RangeTo[usize]] for []T {
     type Output = []T
     fn index(&self, r: std.ops.RangeTo[usize]) -> &[]T { &self[0..r.end] }
 }
+impl[T] std.ops.Index[std.ops.RangeInclusive[usize]] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeInclusive[usize]) -> &[]T { &self[r.start..r.end + 1] }
+}
+impl[T] std.ops.Index[std.ops.RangeToInclusive[usize]] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &[]T { &self[0..r.end + 1] }
+}
+impl[T] std.ops.Index[std.ops.RangeFull] for []T {
+    type Output = []T
+    fn index(&self, r: std.ops.RangeFull) -> &[]T { self }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFrom[usize]] for []T {
+    fn index_mut(&mut self, r: std.ops.RangeFrom[usize]) -> &mut []T { let n = self.len(); &mut self[r.start..n] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeTo[usize]] for []T {
+    fn index_mut(&mut self, r: std.ops.RangeTo[usize]) -> &mut []T { &mut self[0..r.end] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeInclusive[usize]] for []T {
+    fn index_mut(&mut self, r: std.ops.RangeInclusive[usize]) -> &mut []T { &mut self[r.start..r.end + 1] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeToInclusive[usize]] for []T {
+    fn index_mut(&mut self, r: std.ops.RangeToInclusive[usize]) -> &mut []T { &mut self[0..r.end + 1] }
+}
+impl[T] std.ops.IndexMut[std.ops.RangeFull] for []T {
+    fn index_mut(&mut self, r: std.ops.RangeFull) -> &mut []T { self }
+}
 
+@derive(Clone)
 pub struct Iter['a, T] {
     s: &'a []T
+    /// まだ返していない要素は i..end
     i: usize
+    end: usize
 }
 
 impl['a, T] std.iter.Iterator for Iter['a, T] {
     type Item = &'a T
     fn next(&mut self) -> Option[&'a T] {
-        if self.i < self.s.len() {
+        if self.i < self.end {
             let i = self.i
             self.i += 1
             Some(&self.s[i])
@@ -263,6 +866,591 @@ impl['a, T] std.iter.Iterator for IterMut['a, T] {
     }
 }
 
+impl['a, T] std.iter.DoubleEndedIterator for Iter['a, T] {
+    fn next_back(&mut self) -> Option[&'a T] {
+        if self.i < self.end {
+            self.end -= 1
+            Some(&self.s[self.end])
+        } else {
+            None
+        }
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for IterMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut T] {
+        if self.i < self.len {
+            self.len -= 1
+            // SAFETY: p は 'a の間可変借用されたスライスの先頭で、len を減らした後の添字は i 以上・元の len 未満。
+            // 前後どちらから返した要素も i..len から外れるため、返す可変参照どうしは重ならない
+            Some(unsafe { &mut *self.p.add(self.len) })
+        } else {
+            None
+        }
+    }
+}
+
+/// `windows` の反復子。まだ返していない窓の開始位置は i..end
+@derive(Clone)
+pub struct Windows['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for Windows['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        self.i += 1
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Windows['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        self.end -= 1
+        let a = self.end
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+/// `chunks` の反復子。まだ返していない要素は i..end（区切りは先頭から n ごと）
+@derive(Clone)
+pub struct Chunks['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for Chunks['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        let b = if self.end - a > self.n { a + self.n } else { self.end }
+        self.i = b
+        Some(&self.s[a..b])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for Chunks['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        // 末尾の区切りは、先頭から n ごとに区切った最後のもの（短いことがある）
+        let rem = (self.end - self.i) % self.n
+        let a = if rem == 0 { self.end - self.n } else { self.end - rem }
+        let b = self.end
+        self.end = a
+        Some(&self.s[a..b])
+    }
+}
+
+/// `split`（条件で区切る）の反復子。まだ返していない範囲は pos..end
+pub struct SplitPred['a, T, P] {
+    s: &'a []T
+    pos: usize
+    end: usize
+    pred: P
+    done: bool
+}
+
+impl['a, T, P: FnMut(&T) -> bool] SplitPred['a, T, P] {
+    fn remainder(&mut self) -> Option[&'a []T] {
+        if self.done { return None }
+        self.done = true
+        Some(&self.s[self.pos..self.end])
+    }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitPred['a, T, P] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.done { return None }
+        let mut i = self.pos
+        while i < self.end {
+            if (self.pred)(&self.s[i]) {
+                let a = self.pos
+                self.pos = i + 1
+                return Some(&self.s[a..i])
+            }
+            i += 1
+        }
+        self.remainder()
+    }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitPred['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.done { return None }
+        let mut i = self.end
+        while i > self.pos {
+            if (self.pred)(&self.s[i - 1]) {
+                let e = self.end
+                self.end = i - 1
+                return Some(&self.s[i..e])
+            }
+            i -= 1
+        }
+        self.remainder()
+    }
+}
+
+/// スライスの `splitn` の反復子
+pub struct SplitNPred['a, T, P] {
+    it: SplitPred['a, T, P]
+    n: usize
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNPred['a, T, P] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.n == 0 { return None }
+        self.n -= 1
+        if self.n == 0 { self.it.remainder() } else { self.it.next() }
+    }
+}
+
+/// `chunks_exact` の反復子。まだ返していない要素は i..end（end は n の倍数の位置）
+@derive(Clone)
+pub struct ChunksExact['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] ChunksExact['a, T] {
+    /// n に満たないため返さない末尾の部分
+    pub fn remainder(&self) -> &'a []T {
+        let s = self.s
+        let n = s.len()
+        &s[n - n % self.n..n]
+    }
+}
+
+impl['a, T] std.iter.Iterator for ChunksExact['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        self.i += self.n
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for ChunksExact['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        self.end -= self.n
+        let a = self.end
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+/// `rchunks` の反復子。まだ返していない要素は i..end（区切りは末尾から n ごと）
+@derive(Clone)
+pub struct RChunks['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] std.iter.Iterator for RChunks['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let b = self.end
+        let a = if b - self.i > self.n { b - self.n } else { self.i }
+        self.end = a
+        Some(&self.s[a..b])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for RChunks['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        // 先頭側の区切りは、末尾から n ごとに区切った最後のもの（短いことがある）
+        let rem = (self.end - self.i) % self.n
+        let a = self.i
+        let b = if rem == 0 { a + self.n } else { a + rem }
+        self.i = b
+        Some(&self.s[a..b])
+    }
+}
+
+/// `chunks_mut` の反復子。rest はまだ返していない部分
+pub struct ChunksMut['a, T] {
+    rest: Option[&'a mut []T]
+    n: usize
+}
+
+impl['a, T] std.iter.Iterator for ChunksMut['a, T] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = match self.rest.take() {
+            Some(s) => s
+            None => return None
+        }
+        if s.is_empty() { return None }
+        let k = if s.len() > self.n { self.n } else { s.len() }
+        let (a, b) = s.split_at_mut(k)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for ChunksMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = match self.rest.take() {
+            Some(s) => s
+            None => return None
+        }
+        if s.is_empty() { return None }
+        let rem = s.len() % self.n
+        let k = if rem == 0 { self.n } else { rem }
+        let at = s.len() - k
+        let (a, b) = s.split_at_mut(at)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
+/// `chunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は余り
+pub struct ChunksExactMut['a, T] {
+    rest: Option[&'a mut []T]
+    rem: &'a mut []T
+    n: usize
+}
+
+impl['a, T] ChunksExactMut['a, T] {
+    /// n に満たないため返さない末尾の部分
+    pub fn into_remainder(self) -> &'a mut []T { self.rem }
+}
+
+impl['a, T] std.iter.Iterator for ChunksExactMut['a, T] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let (a, b) = s.split_at_mut(self.n)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for ChunksExactMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let at = s.len() - self.n
+        let (a, b) = s.split_at_mut(at)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
+/// `rchunks_mut` の反復子。rest はまだ返していない部分
+pub struct RChunksMut['a, T] {
+    rest: Option[&'a mut []T]
+    n: usize
+}
+
+impl['a, T] std.iter.Iterator for RChunksMut['a, T] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let at = if s.len() > self.n { s.len() - self.n } else { 0 }
+        let (a, b) = s.split_at_mut(at)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for RChunksMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let rem = s.len() % self.n
+        let k = if rem == 0 { self.n } else { rem }
+        let (a, b) = s.split_at_mut(k)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+/// `rchunks_exact` の反復子。まだ返していない要素は i..end（i は先頭の余りの後ろ）
+@derive(Clone)
+pub struct RChunksExact['a, T] {
+    s: &'a []T
+    n: usize
+    i: usize
+    end: usize
+}
+
+impl['a, T] RChunksExact['a, T] {
+    /// n に満たないため返さない先頭の部分
+    pub fn remainder(&self) -> &'a []T {
+        let s = self.s
+        &s[0..s.len() % self.n]
+    }
+}
+
+impl['a, T] std.iter.Iterator for RChunksExact['a, T] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let b = self.end
+        self.end -= self.n
+        Some(&self.s[b - self.n..b])
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for RChunksExact['a, T] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.i >= self.end { return None }
+        let a = self.i
+        self.i += self.n
+        Some(&self.s[a..a + self.n])
+    }
+}
+
+/// `rchunks_exact_mut` の反復子。rest はまだ返していない部分（長さは n の倍数）、rem は先頭の余り
+pub struct RChunksExactMut['a, T] {
+    rest: Option[&'a mut []T]
+    rem: &'a mut []T
+    n: usize
+}
+
+impl['a, T] RChunksExactMut['a, T] {
+    /// n に満たないため返さない先頭の部分
+    pub fn into_remainder(self) -> &'a mut []T { self.rem }
+}
+
+impl['a, T] std.iter.Iterator for RChunksExactMut['a, T] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let at = s.len() - self.n
+        let (a, b) = s.split_at_mut(at)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
+impl['a, T] std.iter.DoubleEndedIterator for RChunksExactMut['a, T] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let (a, b) = s.split_at_mut(self.n)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+/// `split_mut` の反復子。rest はまだ返していない部分（None なら終わり）
+pub struct SplitMut['a, T, P] {
+    rest: Option[&'a mut []T]
+    pred: P
+}
+
+impl['a, T, P: FnMut(&T) -> bool] SplitMut['a, T, P] {
+    fn remainder(&mut self) -> Option[&'a mut []T] { self.rest.take() }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitMut['a, T, P] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        let mut i = 0usize
+        while i < s.len() {
+            if (self.pred)(&s[i]) { break }
+            i += 1
+        }
+        if i == s.len() { return Some(s) }
+        let (a, b) = s.split_at_mut(i)
+        let (_, c) = b.split_at_mut(1)
+        self.rest = Some(c)
+        Some(a)
+    }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitMut['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        let mut i = s.len()
+        while i > 0 {
+            if (self.pred)(&s[i - 1]) { break }
+            i -= 1
+        }
+        if i == 0 { return Some(s) }
+        let (a, b) = s.split_at_mut(i - 1)
+        let (_, c) = b.split_at_mut(1)
+        self.rest = Some(a)
+        Some(c)
+    }
+}
+
+/// スライスの `splitn_mut` の反復子
+pub struct SplitNMut['a, T, P] {
+    it: SplitMut['a, T, P]
+    n: usize
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitNMut['a, T, P] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        if self.n == 0 { return None }
+        self.n -= 1
+        if self.n == 0 { self.it.remainder() } else { self.it.next() }
+    }
+}
+
+/// `split_inclusive` の反復子。まだ返していない範囲は pos..end
+pub struct SplitInclusive['a, T, P] {
+    s: &'a []T
+    pos: usize
+    end: usize
+    pred: P
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusive['a, T, P] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        if self.pos >= self.end { return None }
+        let a = self.pos
+        let mut i = a
+        while i < self.end {
+            if (self.pred)(&self.s[i]) { break }
+            i += 1
+        }
+        let b = if i < self.end { i + 1 } else { self.end }
+        self.pos = b
+        Some(&self.s[a..b])
+    }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusive['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        if self.pos >= self.end { return None }
+        let b = self.end
+        // 最後の要素は区切りでも、この部分の末尾に含める
+        let mut i = b - 1
+        while i > self.pos {
+            if (self.pred)(&self.s[i - 1]) { break }
+            i -= 1
+        }
+        self.end = i
+        Some(&self.s[i..b])
+    }
+}
+
+/// `split_inclusive_mut` の反復子。rest はまだ返していない部分
+pub struct SplitInclusiveMut['a, T, P] {
+    rest: Option[&'a mut []T]
+    pred: P
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.Iterator for SplitInclusiveMut['a, T, P] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let mut i = 0usize
+        while i < s.len() {
+            if (self.pred)(&s[i]) { break }
+            i += 1
+        }
+        let at = if i < s.len() { i + 1 } else { s.len() }
+        let (a, b) = s.split_at_mut(at)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+impl['a, T, P: FnMut(&T) -> bool] std.iter.DoubleEndedIterator for SplitInclusiveMut['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let mut i = s.len() - 1
+        while i > 0 {
+            if (self.pred)(&s[i - 1]) { break }
+            i -= 1
+        }
+        let (a, b) = s.split_at_mut(i)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
+/// `chunk_by` の反復子。s はまだ返していない部分
+pub struct ChunkBy['a, T, P] {
+    s: &'a []T
+    pred: P
+}
+
+impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkBy['a, T, P] {
+    type Item = &'a []T
+    fn next(&mut self) -> Option[&'a []T] {
+        let s = self.s
+        if s.is_empty() { return None }
+        let mut i = 1usize
+        while i < s.len() && (self.pred)(&s[i - 1], &s[i]) { i += 1 }
+        self.s = &s[i..s.len()]
+        Some(&s[0..i])
+    }
+}
+
+impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkBy['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a []T] {
+        let s = self.s
+        let n = s.len()
+        if n == 0 { return None }
+        let mut i = n - 1
+        while i > 0 && (self.pred)(&s[i - 1], &s[i]) { i -= 1 }
+        self.s = &s[0..i]
+        Some(&s[i..n])
+    }
+}
+
+/// `chunk_by_mut` の反復子。rest はまだ返していない部分
+pub struct ChunkByMut['a, T, P] {
+    rest: Option[&'a mut []T]
+    pred: P
+}
+
+impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.Iterator for ChunkByMut['a, T, P] {
+    type Item = &'a mut []T
+    fn next(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let mut i = 1usize
+        while i < s.len() && (self.pred)(&s[i - 1], &s[i]) { i += 1 }
+        let (a, b) = s.split_at_mut(i)
+        self.rest = Some(b)
+        Some(a)
+    }
+}
+
+impl['a, T, P: FnMut(&T, &T) -> bool] std.iter.DoubleEndedIterator for ChunkByMut['a, T, P] {
+    fn next_back(&mut self) -> Option[&'a mut []T] {
+        let s = self.rest.take()?
+        if s.is_empty() { return None }
+        let mut i = s.len() - 1
+        while i > 0 && (self.pred)(&s[i - 1], &s[i]) { i -= 1 }
+        let (a, b) = s.split_at_mut(i)
+        self.rest = Some(a)
+        Some(b)
+    }
+}
+
 impl['a, T] std.iter.IntoIterator for &'a mut []T {
     type Item = &'a mut T
     type IntoIter = IterMut['a, T]
@@ -280,3 +1468,7 @@ impl[T, comptime N: usize] [N]T {
     pub fn as_mut_slice(&mut self) -> &mut []T { self }
     pub fn len(&self) -> usize { N }
 }
+
+// SAFETY: IterMut['a, T] は &'a mut []T と同じ
+unsafe impl['a, T: Send] std.marker.Send for IterMut['a, T] {}
+unsafe impl['a, T: Share] std.marker.Share for IterMut['a, T] {}

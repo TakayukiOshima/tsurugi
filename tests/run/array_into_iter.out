@@ -1,0 +1,19 @@
+Some(1) Some(5)
+[2, 3, 4] IntoIter([2, 3, 4])
+[20, 30, 40]
+[40, 30, 20]
+got 1 4
+drop 2
+drop 3
+after iterator
+visit 5
+drop 5
+visit 6
+drop 6
+0
+["x!", "y!", "z!"]
+size 48
+end
+drop 4
+drop 1
+[exit 0]

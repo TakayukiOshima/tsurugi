@@ -1,0 +1,12 @@
+// expect: error E2073
+// 後で決まった長さが、先に求めた長さの式と合わない
+fn concat_copy[T: Copy, comptime N: usize, comptime M: usize](a: [N]T, b: [M]T) -> [N + M]T {
+    std.array.from_fn(|i| if i < N { a[i] } else { b[i - N] })
+}
+fn main() {
+    let a = std.array.from_fn(|i| i)
+    let b = std.array.from_fn(|i| i)
+    let e: [6]usize = concat_copy(a, b)
+    let x: [2]usize = a
+    let y: [3]usize = b
+}

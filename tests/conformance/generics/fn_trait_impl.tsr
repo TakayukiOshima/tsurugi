@@ -1,0 +1,5 @@
+// expect: error E2057
+// §8 Fn トレイトは手で実装できない
+struct S
+impl Fn[(), ()] for S {}
+fn main() {}

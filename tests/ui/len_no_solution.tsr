@@ -1,0 +1,12 @@
+// 長さの等式を満たす comptime 引数の値がないときは、その等式を引数の名前で注記する
+fn side[comptime N: usize](_a: [N * N]i32) -> usize { N }
+fn even[comptime N: usize](_a: [2 * N]i32) -> usize { N }
+fn two[comptime N: usize, comptime M: usize](_a: [N * M]i32, _b: [M]i32) -> usize { N }
+fn plus[comptime N: usize](_a: [N + 3]i32) -> usize { N }
+fn main() {
+    let _ = side([0; 8])
+    let _ = even([0; 3])
+    let _ = two([0; 6], [0; 4])
+    let _ = plus([0; 2])
+    let _ = side([0; 9])
+}

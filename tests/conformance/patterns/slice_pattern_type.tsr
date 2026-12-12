@@ -1,0 +1,9 @@
+// expect: error E2069
+// 配列・スライスのパターンは配列とスライスにだけ使える（Vec は as_slice() を照合する）
+fn main() {
+    let v = [1, 2].to_vec()
+    match v {
+        [a, ..] => println("{}", a)
+        _ => {}
+    }
+}
