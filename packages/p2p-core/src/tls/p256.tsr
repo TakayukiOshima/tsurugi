@@ -148,3 +148,28 @@ fn ecdsa_p256_vector() {
     bad[40] ^= 1u8
     assert(!verify(bad.as_slice(), &h, r.as_slice(), s.as_slice()))
 }
+
+@test
+fn fuzz_p256_verify() {
+    // 公開鍵（65）‖ r（32）‖ s（32）を壊しても、パニックせず、元のもの以外は受け入れない
+    let uh = |s: &str| -> Vec[u8] { p2p_core.crypto.unhex(s).unwrap() }
+    let seed = uh("0437472cce6eff565a36b162416bdb3cc81d6abf5029450627678b96c407220557d62a0f8d4ccba2c90e3720e7e708638090c174d3699dfa6e5d39b76db08e721b5b9213f3e920f581fd70207a74c29df0a4e048585f2316e3a39b302a26242ce4a761de7f97683fe8ac21c0cb0cae0b06bd8494e68b6107170f45e8edd6111e65")
+    let h = p2p_core.crypto.sha256(b"tsumugi tls test")
+    let seeds = p2p_core.fuzz.seeds(&[seed.clone()])
+    p2p_core.fuzz.run("p256", &seeds, 160, |b: &[]u8| {
+        if b.len() < 65 { assert(!verify(b, &h, &[1u8], &[1u8])); return }
+        // 検証は重いので、入力の 4 つに 1 つ（ハッシュで決める）だけ最後まで試す
+        if b != seed.as_slice() && p2p_core.crypto.sha256(b)[0] & 3u8 != 0u8 { return }
+        let rest = &b[65..b.len()]
+        let half = if rest.len() > 32 { 32 } else { rest.len() }
+        let ok = verify(&b[0..65], &h, &rest[0..half], &rest[half..rest.len()])
+        if ok { assert(b == seed.as_slice()) }
+    })
+    // r・s の範囲（0 と n 以上）と、曲線の上にない点
+    let pk = &seed.as_slice()[0..65]
+    let n = uh(N)
+    assert(!verify(pk, &h, &[0u8], &seed.as_slice()[97..129]) && !verify(pk, &h, n.as_slice(), &seed.as_slice()[97..129]) && !verify(pk, &h, &seed.as_slice()[65..97], n.as_slice()))
+    let mut inf = Vec.repeat_value(0u8, 65)
+    inf[0] = 4u8
+    assert(!verify(inf.as_slice(), &h, &seed.as_slice()[65..97], &seed.as_slice()[97..129]))
+}

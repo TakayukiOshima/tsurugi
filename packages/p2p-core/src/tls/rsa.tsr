@@ -23,12 +23,24 @@ fn digest_info(h: Hash) -> &'static str {
     }
 }
 
+/// 法の大きさの範囲（バイト）：2048〜8192 ビット
+const MIN_N: usize = 256
+const MAX_N: usize = 1024
+
+/// 公開指数として認めるもの：奇数で 3 以上 2^32 未満（大きな e で検証を遅くさせない）
+fn exponent_ok(e: &[]u8) -> bool {
+    let mut eb = e
+    while !eb.is_empty() && eb[0] == 0u8 { eb = &eb[1..eb.len()] }
+    if eb.is_empty() || eb.len() > 4 || eb[eb.len() - 1] & 1u8 == 0u8 { return false }
+    !(eb.len() == 1 && eb[0] < 3u8)
+}
+
 /// s^e mod n（署名の長さは法の長さと同じであること）
 fn public_op(n: &[]u8, e: &[]u8, sig: &[]u8) -> Option[(Vec[u8], usize)] {
     let mut nb = n
     while !nb.is_empty() && nb[0] == 0u8 { nb = &nb[1..nb.len()] }
     let len = nb.len()
-    if len < 128 || len > 1024 || sig.len() != len || nb[len - 1] & 1u8 == 0u8 { return None }
+    if len < MIN_N || len > MAX_N || sig.len() != len || nb[len - 1] & 1u8 == 0u8 || !exponent_ok(e) { return None }
     let k = (len + 7) / 8
     let nv = bignum.from_be(nb, k)?
     let s = bignum.from_be(sig, k)?
@@ -109,4 +121,37 @@ fn rsa_vectors() {
     assert(!verify_pkcs1(n.as_slice(), e.as_slice(), Hash.Sha256, b"other", s1.as_slice()))
     assert(!verify_pss(n.as_slice(), e.as_slice(), Hash.Sha256, msg, s1.as_slice()))
     assert(!verify_pkcs1(n.as_slice(), e.as_slice(), Hash.Sha384, msg, s1.as_slice()))
+    // 公開指数と法と署名の長さの範囲
+    assert(!verify_pkcs1(n.as_slice(), &[1u8], Hash.Sha256, msg, s1.as_slice()))
+    assert(!verify_pkcs1(n.as_slice(), &[1u8, 0u8, 0u8, 0u8, 1u8], Hash.Sha256, msg, s1.as_slice()))
+    assert(!verify_pkcs1(n.as_slice(), &[], Hash.Sha256, msg, s1.as_slice()))
+    assert(!verify_pkcs1(&n.as_slice()[0..128], e.as_slice(), Hash.Sha256, msg, &s1.as_slice()[0..128]))
+    assert(!verify_pkcs1(n.as_slice(), e.as_slice(), Hash.Sha256, msg, &s1.as_slice()[1..s1.len()]))
+    let mut s0 = Vec.from_slice(&[0u8])
+    s0.extend_from_slice(s1.as_slice())
+    assert(!verify_pkcs1(n.as_slice(), e.as_slice(), Hash.Sha256, msg, s0.as_slice()))
+    assert(verify_pkcs1(n.as_slice(), &[0u8, 1u8, 0u8, 1u8], Hash.Sha256, msg, s1.as_slice()))
+}
+
+@test
+fn fuzz_rsa_verify() {
+    // 署名と公開指数を壊しても、パニックせず、受け入れもしない
+    let uh = |s: &str| -> Vec[u8] { p2p_core.crypto.unhex(s).unwrap() }
+    let n = uh("c420e1ea0a822a19dd3cab7f93a44a34593b0736c2ca4234c9b7f887914c73439106423198a1985a42318e592f7c54b5e89f1c39a03cec71835767cb6103b97652913366f710a6dc9a7efac923d3eb9f62f620e58fea580a8c16def3d001bcdc603834a027cada867d7d0e46fbe89c714888f2e7ddc5269e3f9f6dc42b019e1a7ca0db243a56bc475f137cf7e61c685913dc1d3c6301a3c9cbd45b92d7edb3927bddaa2fa5219bacbcd89d855e090da2e8c42028affcddab817dc015482ee7feccfb894cd2da48ce9ea55893621469afa04c8c72fd22babb6cfaa911a32e376538d5442190b847ad96a6662d8b60f97511b92e30092b75bc593af6432f823011")
+    let s2 = uh("2cb624e875c620fc7c4fe70af7b16a7826087c591ccb2514522a013f507eee78b60844ecce5a426bdcf337062353bb0bce982165203dc9d46f9e3305c8826c354f2d0cce4472f46506b71f096f5aaada048a9f4009bb2b9c9c19982d6a1f365918471628b18ac2147f9192d0404e20dadc0a8c9aeee4177092a39fa56406ce550cb5e5baa9b839c306052ae60c0232411dfe300d350d72dcc7bca3b4827882cd2747111b945a94850de154c55120f9797511e3f1f5067be4dcbc2e8eb24604cf9cf49f281d273a5a3d36287000fe929d875dd0571dfc0c9a1c577a399a29bfdce274fcf3754c823afb995bcb5b01231ab8f0668704c117e12261eec8dff856e8")
+    let s1 = uh("41996f66a8a9178d3710870abf2708bd392573aab0af6253af506ed1399d9bfc30039a83108ef5854581ffc408ed7d0a1a1978024226d08530dab4b4d9deec17be74ec2bb4f1761ee298909df6c5c50e69a06a554fecc16e8de98ba5f320eebdf922c54cb0f190abcdb8c0028084c9e9ee5cfa01cb01cd0aa94669bd772718bb0b9f8ca2c57dd817064161529a1d8e9b4e9600adbda38a068d12bc7a1fe992e48a78e05b5904e9c8e44eba5ca2d46e7643b518032b8077f6233458ffea39d658d6789e15803758c2cc3ed37579f34e13818374e3ed83d90781ea1add4b5e64ffe18978c8b749c7edae8b6742781a64fc5f3467183d8cf91c6f0ab8f2934ec35a")
+    // 入力は 方式（偶数は PSS、奇数は PKCS#1 v1.5）1 バイト ‖ 公開指数 4 バイト ‖ 署名（検証は重いので 1 回に 1 つ）
+    let mut pss = uh("0000010001")
+    pss.extend_from_slice(s2.as_slice())
+    let mut v15 = uh("0100010001")
+    v15.extend_from_slice(s1.as_slice())
+    let seeds = p2p_core.fuzz.seeds(&[pss, v15])
+    p2p_core.fuzz.run("rsa", &seeds, 600, |b: &[]u8| {
+        if b.len() < 5 { return }
+        let e = &b[1..5]
+        let sig = &b[5..b.len()]
+        let ok = if b[0] & 1u8 == 0u8 { verify_pss(n.as_slice(), e, Hash.Sha256, b"tsumugi tls test", sig) } else { verify_pkcs1(n.as_slice(), e, Hash.Sha256, b"tsumugi tls test", sig) }
+        // 受け入れてよいのは元の署名と同じもの（方式の欄の他のビットと、公開指数の書き方だけが違ってよい）
+        if ok { assert(sig == &seeds[(b[0] & 1u8) as usize].as_slice()[5..261]) }
+    })
 }

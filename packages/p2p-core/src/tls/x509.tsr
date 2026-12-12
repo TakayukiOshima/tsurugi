@@ -23,6 +23,14 @@ pub fn tlv(b: &[]u8, pos: usize) -> Option[(u8, usize, usize)] {
     Some((tag, start, start + len))
 }
 
+/// 位置 pos の TLV が end までに収まるときだけ
+pub fn tlv_in(b: &[]u8, pos: usize, end: usize) -> Option[(u8, usize, usize)] {
+    if pos >= end { return None }
+    let t = tlv(b, pos)?
+    if t.2 > end { return None }
+    Some(t)
+}
+
 /// 中身の中の TLV を順に
 pub fn children(b: &[]u8, start: usize, end: usize) -> Option[Vec[(u8, usize, usize)]] {
     let mut v = Vec.new()
@@ -68,7 +76,9 @@ fn parse_time(tag: u8, s: &[]u8) -> Option[i64] {
     let h = digits(s, off + 4, 2)?
     let mi = digits(s, off + 6, 2)?
     let se = digits(s, off + 8, 2)?
+    if tag != 23u8 && tag != 24u8 { return None }
     if s.len() != off + 11 || s[off + 10] != 90u8 { return None }
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60 { return None }
     Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se)
 }
 
@@ -85,6 +95,9 @@ const OID_ECDSA_SHA384: &str = "2a8648ce3d040303"
 const OID_ED25519: &str = "2b6570"
 const OID_SAN: &str = "551d11"
 const OID_BC: &str = "551d13"
+/// critical でも読み飛ばしてよい拡張（keyUsage・extKeyUsage・subjectKeyIdentifier・authorityKeyIdentifier）。
+/// それ以外の critical な拡張（nameConstraints など）は、意味を確かめられないので連鎖の中では認めない（RFC 5280 4.2）
+const OID_KNOWN: [4]&str = ["551d0f", "551d25", "551d0e", "551d23"]
 
 /// 公開鍵
 @derive(Clone, Debug)
@@ -109,6 +122,8 @@ pub struct Cert {
     pub dns_names: Vec[String]
     pub ip_addrs: Vec[Vec[u8]]
     pub is_ca: bool
+    /// 扱えない critical な拡張がある
+    pub unknown_critical: bool
 }
 
 fn hex(b: &[]u8) -> String { p2p_core.crypto.hex(b) }
@@ -121,6 +136,7 @@ pub fn parse(der: &[]u8) -> Option[Cert] {
     if top.len() != 3 || top[0].0 != 48u8 || top[2].0 != 3u8 { return None }
     let tbs_hdr = tlv(der, s0)?
     let tbs = Vec.from_slice(&der[s0..tbs_hdr.2])
+    if top[1].0 != 48u8 { return None }
     let alg = children(der, top[1].1, top[1].2)?
     let sig_alg = hex(&der[alg.get(0)?.1..alg.get(0)?.2])
     let sigb = &der[top[2].1..top[2].2]
@@ -129,6 +145,9 @@ pub fn parse(der: &[]u8) -> Option[Cert] {
     let f = children(der, top[0].1, top[0].2)?
     // [0] version があれば 1 つずれる
     let o = if f.get(0)?.0 == 160u8 { 1usize } else { 0usize }
+    // TBS の中の署名の方式は外側のものと同じであること（RFC 5280 4.1.1.2）
+    let inner = f.get(o + 1)?
+    if inner.0 != 48u8 || der[inner.1..inner.2] != der[top[1].1..top[1].2] { return None }
     let issuer = f.get(o + 2)?
     let validity = children(der, f.get(o + 3)?.1, f.get(o + 3)?.2)?
     let subject = f.get(o + 4)?
@@ -163,17 +182,23 @@ pub fn parse(der: &[]u8) -> Option[Cert] {
     let mut dns = Vec.new()
     let mut ips = Vec.new()
     let mut is_ca = false
+    let mut unknown_critical = false
     for x in f.iter() {
         if x.0 != 163u8 { continue }
-        let (t, s, e) = tlv(der, x.1)?
+        let (t, s, e) = tlv_in(der, x.1, x.2)?
         if t != 48u8 { return None }
         for ext in children(der, s, e)?.iter() {
+            if ext.0 != 48u8 { return None }
             let parts = children(der, ext.1, ext.2)?
-            let oid = hex(&der[parts.get(0)?.1..parts.get(0)?.2])
-            let val = parts.get(parts.len() - 1)?
-            if val.0 != 4u8 { continue }
+            if parts.len() < 2 || parts.len() > 3 || parts[0].0 != 6u8 { return None }
+            let oid = hex(&der[parts[0].1..parts[0].2])
+            let val = parts[parts.len() - 1]
+            if val.0 != 4u8 { return None }
+            let critical = parts.len() == 3 && parts[1].0 == 1u8 && parts[1].2 > parts[1].1 && der[parts[1].1] != 0u8
+            let known = oid.as_str() == OID_SAN || oid.as_str() == OID_BC || OID_KNOWN.contains(&oid.as_str())
+            if critical && !known { unknown_critical = true }
             if oid.as_str() == OID_SAN {
-                let (t2, s2, e2) = tlv(der, val.1)?
+                let (t2, s2, e2) = tlv_in(der, val.1, val.2)?
                 if t2 != 48u8 { return None }
                 for n in children(der, s2, e2)?.iter() {
                     if n.0 == 130u8 { dns.push(String.from_utf8_lossy(&der[n.1..n.2])) }
@@ -181,13 +206,13 @@ pub fn parse(der: &[]u8) -> Option[Cert] {
                 }
             }
             if oid.as_str() == OID_BC {
-                let (t2, s2, e2) = tlv(der, val.1)?
+                let (t2, s2, e2) = tlv_in(der, val.1, val.2)?
                 if t2 == 48u8 { for c in children(der, s2, e2)?.iter() { if c.0 == 1u8 && c.2 > c.1 && der[c.1] != 0u8 { is_ca = true } } }
             }
         }
     }
     Some(Cert { raw: Vec.from_slice(der), tbs: tbs, sig_alg: sig_alg, sig: sig, issuer: Vec.from_slice(&der[issuer.1..issuer.2]),
-        subject: Vec.from_slice(&der[subject.1..subject.2]), not_before: nb, not_after: na, key: key, dns_names: dns, ip_addrs: ips, is_ca: is_ca })
+        subject: Vec.from_slice(&der[subject.1..subject.2]), not_before: nb, not_after: na, key: key, dns_names: dns, ip_addrs: ips, is_ca: is_ca, unknown_critical: unknown_critical })
 }
 
 /// ECDSA の署名（DER の SEQUENCE { r, s }）
@@ -310,6 +335,7 @@ pub fn verify_chain(chain: &Vec[Cert], roots: &Roots, host: &str, ip: Option[Vec
         if now < cur.not_before || now > cur.not_after { return Err(String.from("expired-or-not-yet-valid")) }
         // 信頼する証明書そのもの（自己署名の相手を直接信頼している場合も含む）
         for r in roots.certs.iter() { if r.raw == cur.raw { return Ok(()) } }
+        if cur.unknown_critical { return Err(String.from("unknown-critical-extension")) }
         // 信頼する証明書が発行したもの
         for r in roots.certs.iter() {
             if r.subject == cur.issuer && verify_signed(&r.key, cur.sig_alg.as_str(), cur.tbs.as_slice(), cur.sig.as_slice()) {
@@ -326,4 +352,111 @@ pub fn verify_chain(chain: &Vec[Cert], roots: &Roots, host: &str, ip: Option[Vec
         depth += 1
         if depth > 8 { return Err(String.from("chain-too-long")) }
     }
+}
+
+// ---------------- 試験 ----------------
+
+// 試験用の証明書（Python の cryptography で作ったもの。有効期間は 2025〜2045 年）：P-256 のルート → RSA-2048 の中間 → P-256 の相手（example.com と *.wild.example.com）、
+// CA でない証明書が発行したもの、critical な nameConstraints つきの中間が発行したもの
+pub const T_ROOT: &str = "308201293081d0a003020102020101300a06082a8648ce3d04030230143112301006035504030c0946757a7a20526f6f74301e170d3235303130313030303030305a170d3435303130313030303030305a30143112301006035504030c0946757a7a20526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004e4018bc56ee49e5668dc9832a34a9a3acbd34b9b7db29f595d468497681ad5d09ae01e971f03a00fb3e7a85b533c8e820f102b37598dbaf3a549f8768d4cdd8fa3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020348003045022100dbafa45b1c561ad49f46e1f13e2e551f160bfeb661bbd557dd75c8e6a5e8fba902202e0fc9e55adc8edb36e6ea57c7325d980e2ae0f585cda812140b755eed24f7db"
+pub const T_INTER: &str = "308201f73082019ca003020102020102300a06082a8648ce3d04030230143112301006035504030c0946757a7a20526f6f74301e170d3235303130313030303030305a170d3435303130313030303030305a30153113301106035504030c0a46757a7a20496e74657230820122300d06092a864886f70d01010105000382010f003082010a0282010100a064f3709f704364059b58724b2d323fbdaec77454c97025e39ca4112d1d84273213ec46c6adfb22ba8945cbda11b327ddea8ffec29dc2be28aecf46d067adee5bcab965d2dd596f8d22dd9b25070b89291762715e6f60fa2b2ed3206e6aab4e542d7cf96e12287a8e840e8715621e6e53ed0ca1cb55aa3f706b3bc4b7f141471e410cafd9b24cc071d837ba1c22009f81266da20ec02e9b399f73d9dee51a73199dcbab6be648b4bdcb9ed9b643c1682b5620aa8c9f01945ff1c34745b5711437bbe4ac16990b4782cdca476173253a1e801ed3723ab2ae11c6d76e1c1991e64653c3ce979e257f03587fa409fbead7c4ef935030e033b838ef718aca1403d90203010001a3133011300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210082555b7748e10f1001ddc56181f1c508efb68bae90726100f108f3a1598686e70221009ea4d0c6c239b2e8a6afb5c437f28f232094c13a9165887e26451749f7ac3c06"
+pub const T_LEAF: &str = "3082020f3081f8a003020102020103300d06092a864886f70d01010b050030153113301106035504030c0a46757a7a20496e746572301e170d3235303130313030303030305a170d3435303130313030303030305a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d03010703420004bca79e98bf19782d8a6d08060d34d84a698338fc601d3318fa68a1d61373229f9c2527f3630e7c2b134b8396d2c68b31ec9c2ea36a7f015d83ad8e9efdff56e7a33c303a300c0603551d130101ff04023000302a0603551d1104233021820b6578616d706c652e636f6d82122a2e77696c642e6578616d706c652e636f6d300d06092a864886f70d01010b05000382010100951609afa6865b9f7fd89e031ef14df2f5c1b2486786217101d53744242f3addce54023d054b5886aa21c88fdc0bf1095f461b4774b45fa7c8a8ba0793d9164626f87989ead95d978c680d50cd2b7071329ea42d75a4dce57ef64b66f0691ff850dba18e3d5d014e05cd2735df75b8083201d29bf83364c4bd23945e5a94dbcabc08a4c54e48f3af318eff32d85fc97f4d25715ce24e24613a53e220f563c5b7bb7b75b9d9ac187cad5afe2b1047abb5c05181fd533aeac7efc014afce5ab70f010e883bff185b83f500b039cd6fc4dcdaff0228e41097e3229453ba0903deaedad43ae54652c0f20b196fbf141e333a0def83e56a67dee33824195f485063cf"
+const T_NONCA: &str = "308201243081caa003020102020104300a06082a8648ce3d04030230143112301006035504030c0946757a7a20526f6f74301e170d3235303130313030303030305a170d3435303130313030303030305a3011310f300d06035504030c064e6f742043413059301306072a8648ce3d020106082a8648ce3d03010703420004f6024a7127d42620254913d5920ac14659c299108110dbc3cfe8687671712dea407e20ddb3109df40d6d359e9affc392d0df7367e4f753e795c6763f395fbb95a310300e300c0603551d130101ff04023000300a06082a8648ce3d0403020349003046022100d279901dee26f94bca8331dd422fd91f2a85a760115f5e644459e5204b1c08ff022100e06ce907bc2a4fe0f09da373acc73c16245ffbdc8b1529ec8da67d9d2848e92f"
+const T_BADLEAF: &str = "308201373081dea003020102020105300a06082a8648ce3d0403023011310f300d06035504030c064e6f74204341301e170d3235303130313030303030305a170d3435303130313030303030305a3010310e300c06035504030c056c656166323059301306072a8648ce3d020106082a8648ce3d03010703420004bca79e98bf19782d8a6d08060d34d84a698338fc601d3318fa68a1d61373229f9c2527f3630e7c2b134b8396d2c68b31ec9c2ea36a7f015d83ad8e9efdff56e7a3283026300c0603551d130101ff0402300030160603551d11040f300d820b6578616d706c652e636f6d300a06082a8648ce3d0403020348003045022100f928188d273dc32f004d170f3b662b806adb0f887456b6da85a9e1c6b5075e9702200b82a56afa3c85e237076e672c3b2b17225b156f476450e6921ea686b6801ac2"
+const T_CINTER: &str = "3082014a3081f1a003020102020106300a06082a8648ce3d04030230143112301006035504030c0946757a7a20526f6f74301e170d3235303130313030303030305a170d3435303130313030303030305a30163114301206035504030c0b436f6e73747261696e65643059301306072a8648ce3d020106082a8648ce3d03010703420004a7c88104f84bc64112b69513f599b921e97410a743754b2ea2e50f79275695fe1457aeb9b21d6e6a55198b232fa9d41e6c8170ab5b9258cc98053e9ee3c811d2a3323030300f0603551d130101ff040530030101ff301d0603551d1e0101ff04133011a00f300d820b6578616d706c652e6f7267300a06082a8648ce3d040302034800304502207ba9772b833498674cc9cabd08bbe1f50192f22b328521a10a5df408e1369d4f022100d56a6b5080b8a4bd77d3d2729c867f9e27f6a7016705ed536d86edcd1e8fde9d"
+const T_CLEAF: &str = "3082013c3081e3a003020102020107300a06082a8648ce3d04030230163114301206035504030c0b436f6e73747261696e6564301e170d3235303130313030303030305a170d3435303130313030303030305a3010310e300c06035504030c056c656166333059301306072a8648ce3d020106082a8648ce3d03010703420004bca79e98bf19782d8a6d08060d34d84a698338fc601d3318fa68a1d61373229f9c2527f3630e7c2b134b8396d2c68b31ec9c2ea36a7f015d83ad8e9efdff56e7a3283026300c0603551d130101ff0402300030160603551d11040f300d820b6578616d706c652e636f6d300a06082a8648ce3d04030203480030450221009bad6d69b1640c461d27d197bdfe822dbe1209d4b7c48f4db213d52a10d40fd802205fb406b5e889cc483ef4ec0dc28a7522c307505e2248caa23eac450e3f91d9e8"
+const T_NOW: i64 = 1893456000
+
+fn t_cert(h: &str) -> Cert { parse(p2p_core.crypto.unhex(h).unwrap().as_slice()).unwrap() }
+
+@test
+fn chain_rules() {
+    let root = t_cert(T_ROOT)
+    let inter = t_cert(T_INTER)
+    let leaf = t_cert(T_LEAF)
+    assert(root.is_ca && inter.is_ca && !leaf.is_ca && t_cert(T_CINTER).is_ca && t_cert(T_CINTER).unknown_critical && !inter.unknown_critical)
+    let roots = Roots { certs: Vec.from_slice(&[root.clone()]) }
+    let chain = Vec.from_slice(&[leaf.clone(), inter.clone()])
+    assert(verify_chain(&chain, &roots, "example.com", None, T_NOW) == Ok(()))
+    assert(verify_chain(&chain, &roots, "a.wild.example.com", None, T_NOW) == Ok(()))
+    assert(verify_chain(&chain, &roots, "EXAMPLE.com.", None, T_NOW) == Ok(()))
+    // ワイルドカードは左端のラベル 1 つだけ
+    assert(verify_chain(&chain, &roots, "a.b.wild.example.com", None, T_NOW) == Err(String.from("name-mismatch")))
+    assert(verify_chain(&chain, &roots, "wild.example.com", None, T_NOW) == Err(String.from("name-mismatch")))
+    assert(verify_chain(&chain, &roots, "example.com", Some(Vec.from_slice(&[127u8, 0u8, 0u8, 1u8])), T_NOW) == Err(String.from("name-mismatch")))
+    // 有効期間
+    assert(verify_chain(&chain, &roots, "example.com", None, 1600000000) == Err(String.from("expired-or-not-yet-valid")))
+    assert(verify_chain(&chain, &roots, "example.com", None, 2400000000) == Err(String.from("expired-or-not-yet-valid")))
+    // 中間がなければたどれない、ルートがなければ信頼しない
+    assert(verify_chain(&Vec.from_slice(&[leaf.clone()]), &roots, "example.com", None, T_NOW) == Err(String.from("untrusted-issuer")))
+    assert(verify_chain(&chain, &Roots.empty(), "example.com", None, T_NOW) == Err(String.from("untrusted-issuer")))
+    // CA でない証明書は発行者になれない
+    let bad = Vec.from_slice(&[t_cert(T_BADLEAF), t_cert(T_NONCA)])
+    assert(verify_chain(&bad, &roots, "example.com", None, T_NOW) == Err(String.from("untrusted-issuer")))
+    // 扱えない critical な拡張（nameConstraints）を持つ中間は認めない
+    let cons = Vec.from_slice(&[t_cert(T_CLEAF), t_cert(T_CINTER)])
+    assert(verify_chain(&cons, &roots, "example.com", None, T_NOW) == Err(String.from("unknown-critical-extension")))
+    // 署名を 1 ビット変えたもの
+    let mut l2 = leaf.clone()
+    l2.sig[10] ^= 1u8
+    assert(verify_chain(&Vec.from_slice(&[l2, inter.clone()]), &roots, "example.com", None, T_NOW) == Err(String.from("untrusted-issuer")))
+    // 日時と PEM
+    assert(parse_time(23u8, b"250101000000Z") == Some(1735689600) && parse_time(24u8, b"20250101000000Z") == Some(1735689600))
+    assert(parse_time(23u8, b"251301000000Z").is_none() && parse_time(23u8, b"250100000000Z").is_none() && parse_time(23u8, b"250101250000Z").is_none() && parse_time(2u8, b"250101000000Z").is_none())
+    let der = p2p_core.crypto.unhex(T_ROOT).unwrap()
+    let pem = format("junk\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", p2p_core.websocket.base64(der.as_slice()))
+    assert(parse_pem(pem.as_str()).len() == 1 && parse_pem(pem.as_str())[0].raw == der)
+}
+
+@test
+fn fuzz_x509_parse() {
+    let mut seeds = Vec.new()
+    for h in [T_ROOT, T_INTER, T_LEAF, T_CINTER].iter() { seeds.push(p2p_core.crypto.unhex(*h).unwrap()) }
+    p2p_core.fuzz.run("x509", &seeds, 2048, |b: &[]u8| {
+        match parse(b) {
+            Some(c) => { let _ = name_matches(&c, "example.com", None); let _ = name_matches(&c, "a.wild.example.com", None); let _ = name_matches(&c, "x", Some(Vec.from_slice(&[1u8, 2u8, 3u8, 4u8]))) }
+            None => {}
+        }
+        let _ = ecdsa_rs(b)
+        let _ = children(b, 0, b.len())
+        let _ = tlv_in(b, 1, b.len())
+    })
+}
+
+@test
+fn fuzz_x509_chain() {
+    // 相手の証明書を壊したもので連鎖を確かめても、パニックせず、元と同じ TBS と署名でなければ受け入れない
+    let root = t_cert(T_ROOT)
+    let inter = t_cert(T_INTER)
+    let leaf = t_cert(T_LEAF)
+    let roots = Roots { certs: Vec.from_slice(&[root]) }
+    let seeds = p2p_core.fuzz.seeds(&[leaf.raw.clone()])
+    p2p_core.fuzz.run("x509-chain", &seeds, 2048, |b: &[]u8| {
+        let c = match parse(b) { Some(c) => c, None => return }
+        // 署名の検証は重いので、4 つに 1 つ（ハッシュで決める）だけ
+        if b != leaf.raw.as_slice() && p2p_core.crypto.sha256(b)[0] & 3u8 != 0u8 { return }
+        let chain = Vec.from_slice(&[c.clone(), inter.clone()])
+        match verify_chain(&chain, &roots, "example.com", None, T_NOW) {
+            Ok(()) => assert(c.tbs == leaf.tbs && c.sig == leaf.sig),
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn fuzz_x509_text() {
+    // PEM・Base64・日時・名前の照合
+    let der = p2p_core.crypto.unhex(T_LEAF).unwrap()
+    let pem = format("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", p2p_core.websocket.base64(der.as_slice()))
+    let leaf = t_cert(T_LEAF)
+    let seeds = p2p_core.fuzz.seeds(&[Vec.from_slice(pem.as_bytes()), Vec.from_slice(b"20250101000000Z"), Vec.from_slice(b"a.wild.example.com"), Vec.from_slice(b"*.Example.com.")])
+    p2p_core.fuzz.run("x509-text", &seeds, 2048, |b: &[]u8| {
+        let s = String.from_utf8_lossy(b)
+        let _ = parse_pem(s.as_str())
+        let _ = base64_decode(s.as_str())
+        let _ = parse_time(23u8, b)
+        let _ = parse_time(24u8, b)
+        let _ = name_matches(&leaf, s.as_str(), None)
+        let _ = name_matches(&leaf, s.as_str(), Some(Vec.from_slice(b)))
+    })
 }

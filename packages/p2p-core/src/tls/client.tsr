@@ -12,6 +12,10 @@ use p2p_core.tls.rsa.Hash
 const CHACHA: u16 = 4867
 const AES128: u16 = 4865
 const MAX_PLAIN: usize = 16384
+/// 受け取るハンドシェイクのメッセージ 1 つの上限（長さの欄は 24 ビットで 16 MiB まで書けるが、そこまでは溜めない）
+pub const MAX_HS_MSG: usize = 262144
+/// 相手が送る証明書の数の上限
+pub const MAX_CERTS: usize = 10
 
 // ---------------- 鍵の導出（SHA-256） ----------------
 
@@ -101,6 +105,8 @@ pub struct TlsStream {
     tcp: TcpStream
     rx: Vec[u8]
     plain: Vec[u8]
+    /// ハンドシェイクの後のメッセージ（記録をまたぐことがある）
+    hs: Vec[u8]
     read_keys: Keys
     write_keys: Keys
     eof: bool
@@ -155,6 +161,124 @@ pub fn verify_cv(key: &PubKey, scheme: usize, msg: &[]u8, sig: &[]u8) -> bool {
         }
         PubKey.Unsupported => false,
     }
+}
+
+// ---------------- ハンドシェイクのメッセージの読み取り（I/O なし。どんな入力でもパニックしない） ----------------
+
+/// 溜まったバイト列から、揃ったハンドシェイクのメッセージ（4 バイトのヘッダつき）を 1 つ取り出す。足りなければ None、
+/// 長すぎれば（MAX_HS_MSG）Err
+pub fn take_msg(hs: &mut Vec[u8]) -> Result[Option[Vec[u8]], String] {
+    if hs.len() < 4 { return Ok(None) }
+    let l = u24be(hs.as_slice(), 1)
+    if l > MAX_HS_MSG { return Err(String.from("handshake-message-too-large")) }
+    if hs.len() < 4 + l { return Ok(None) }
+    let m = Vec.from_slice(&hs.as_slice()[0..4 + l])
+    hs.drain_front(4 + l)
+    Ok(Some(m))
+}
+
+/// ServerHello の中身（ヘッダを除く）を読む：(暗号の組, 相手の X25519 の公開鍵)。sid は送った legacy_session_id
+pub fn parse_server_hello(shb: &[]u8, sid: &[]u8) -> Result[(u16, crypto.Key), String] {
+    if shb.len() < 2 + 32 + 1 { return Err(String.from("expected-server-hello")) }
+    let hrr = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+    if crypto.hex(&shb[2..34]).as_str() == hrr { return Err(String.from("hello-retry-request-unsupported")) }
+    let sl = shb[34] as usize
+    let mut i = 35 + sl
+    if i + 5 > shb.len() { return Err(String.from("bad-server-hello")) }
+    // legacy_session_id_echo は送ったものと同じ、圧縮は null（RFC 8446 4.1.3）
+    if !crypto.ct_eq(&shb[35..i], sid) { return Err(String.from("bad-session-id-echo")) }
+    let suite = u16be(shb, i) as u16
+    if suite != CHACHA && suite != AES128 { return Err(String.from("bad-cipher-suite")) }
+    if shb[i + 2] != 0u8 { return Err(String.from("bad-server-hello")) }
+    i += 3
+    let el = u16be(shb, i)
+    i += 2
+    let end = i + el
+    if end != shb.len() { return Err(String.from("bad-server-hello")) }
+    let mut version_ok = false
+    let mut server_pub: Option[crypto.Key] = None
+    while i < end {
+        if i + 4 > end { return Err(String.from("bad-server-hello")) }
+        let ty = u16be(shb, i)
+        let l = u16be(shb, i + 2)
+        if i + 4 + l > end { return Err(String.from("bad-server-hello")) }
+        let d = &shb[i + 4..i + 4 + l]
+        if ty == 43 && l == 2 && d[0] == 3u8 && d[1] == 4u8 { version_ok = true }
+        if ty == 51 && l == 36 && d[0] == 0u8 && d[1] == 29u8 && d[2] == 0u8 && d[3] == 32u8 { server_pub = crypto.key_from(&d[4..36]) }
+        i += 4 + l
+    }
+    if !version_ok { return Err(String.from("server-does-not-support-tls13")) }
+    match server_pub { Some(k) => Ok((suite, k)), None => Err(String.from("no-key-share")) }
+}
+
+/// EncryptedExtensions の中身を読む：ALPN で選ばれたプロトコル（申し出たもののどれかであること）
+pub fn parse_encrypted_extensions(mb: &[]u8, alpn: &Vec[String]) -> Result[Option[String], String] {
+    if mb.len() < 2 || 2 + u16be(mb, 0) != mb.len() { return Err(String.from("bad-encrypted-extensions")) }
+    let mut chosen: Option[String] = None
+    let mut q = 2usize
+    while q < mb.len() {
+        if q + 4 > mb.len() { return Err(String.from("bad-encrypted-extensions")) }
+        let ty = u16be(mb, q)
+        let l = u16be(mb, q + 2)
+        if q + 4 + l > mb.len() { return Err(String.from("bad-encrypted-extensions")) }
+        if ty == 16 {
+            // ProtocolNameList に名前がちょうど 1 つ
+            if l < 3 || u16be(mb, q + 4) + 2 != l { return Err(String.from("bad-alpn")) }
+            let n = mb[q + 6] as usize
+            if n == 0 || 3 + n != l { return Err(String.from("bad-alpn")) }
+            let name = String.from_utf8_lossy(&mb[q + 7..q + 7 + n])
+            if !alpn.contains(&name) { return Err(String.from("unexpected-alpn")) }
+            chosen = Some(name)
+        }
+        q += 4 + l
+    }
+    Ok(chosen)
+}
+
+/// Certificate の中身を読む（連鎖の確認はしない）。先頭が相手自身
+pub fn parse_certificate(mb: &[]u8) -> Result[Vec[Cert], String] {
+    // certificate_request_context はサーバの認証では空（RFC 8446 4.4.2）
+    if mb.len() < 4 || mb[0] != 0u8 { return Err(String.from("bad-certificate")) }
+    let mut p = 1usize
+    let total = u24be(mb, p)
+    p += 3
+    let lend = p + total
+    if lend != mb.len() { return Err(String.from("bad-certificate")) }
+    let mut certs: Vec[Cert] = Vec.new()
+    while p < lend {
+        if p + 3 > lend { return Err(String.from("bad-certificate")) }
+        let cl = u24be(mb, p)
+        p += 3
+        if cl == 0 || p + cl + 2 > lend { return Err(String.from("bad-certificate")) }
+        if certs.len() >= MAX_CERTS { return Err(String.from("too-many-certificates")) }
+        match x509.parse(&mb[p..p + cl]) { Some(c) => certs.push(c), None => return Err(String.from("unparsable-certificate")) }
+        p += cl
+        let xl = u16be(mb, p)
+        p += 2
+        if p + xl > lend { return Err(String.from("bad-certificate")) }
+        p += xl
+    }
+    Ok(certs)
+}
+
+/// CertificateVerify の中身を読む：(署名の方式, 署名)
+pub fn parse_certificate_verify(mb: &[]u8) -> Result[(usize, Vec[u8]), String] {
+    if mb.len() < 4 { return Err(String.from("bad-certificate-verify")) }
+    let scheme = u16be(mb, 0)
+    let sl = u16be(mb, 2)
+    if 4 + sl != mb.len() { return Err(String.from("bad-certificate-verify")) }
+    Ok((scheme, Vec.from_slice(&mb[4..4 + sl])))
+}
+
+/// ハンドシェイクの後のメッセージ 1 つ（ヘッダつき）。KeyUpdate なら Some(相手が更新を求めているか)、NewSessionTicket なら None
+pub fn parse_post_handshake(m: &[]u8) -> Result[Option[bool], String] {
+    if m.len() < 4 { return Err(String.from("bad-post-handshake")) }
+    if m[0] == 4u8 { return Ok(None) }
+    if m[0] == 24u8 {
+        if m.len() != 5 || m[4] > 1u8 { return Err(String.from("bad-key-update")) }
+        return Ok(Some(m[4] == 1u8))
+    }
+    Err(format("unexpected-handshake-{}", m[0]))
 }
 
 impl TlsStream {
@@ -229,34 +353,12 @@ impl TlsStream {
             if hdr[0] == 21u8 { return Err(alert_name(if b.len() > 1 { b[1] } else { 0 })) }
             if hdr[0] != 22u8 { return Err(String.from("unexpected-record")) }
             hs.extend_from_slice(b.as_slice())
-            if hs.len() >= 4 && hs.len() >= 4 + u24be(hs.as_slice(), 1) { let n = 4 + u24be(hs.as_slice(), 1); let m = Vec.from_slice(&hs.as_slice()[0..n]); hs.drain_front(n); break m }
+            match take_msg(&mut hs)? { Some(m) => break m, None => {} }
         }
-        if sh[0] != 2u8 || sh.len() < 4 + 2 + 32 + 1 { return Err(String.from("expected-server-hello")) }
-        let shb = &sh.as_slice()[4..sh.len()]
-        let hrr = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
-        if crypto.hex(&shb[2..34]).as_str() == hrr { return Err(String.from("hello-retry-request-unsupported")) }
-        let sid = shb[34] as usize
-        let mut i = 35 + sid
-        if i + 5 > shb.len() { return Err(String.from("bad-server-hello")) }
-        let suite = u16be(shb, i) as u16
-        if suite != CHACHA && suite != AES128 { return Err(String.from("bad-cipher-suite")) }
-        i += 3
-        let el = u16be(shb, i)
-        i += 2
-        let end = i + el
-        if end > shb.len() { return Err(String.from("bad-server-hello")) }
-        let mut version_ok = false
-        let mut server_pub: Option[[32]u8] = None
-        while i + 4 <= end {
-            let ty = u16be(shb, i)
-            let l = u16be(shb, i + 2)
-            let d = &shb[i + 4..i + 4 + l]
-            if ty == 43 && l == 2 && d[0] == 3u8 && d[1] == 4u8 { version_ok = true }
-            if ty == 51 && l == 36 && d[0] == 0u8 && d[1] == 29u8 { server_pub = crypto.key_from(&d[4..36]) }
-            i += 4 + l
-        }
-        if !version_ok { return Err(String.from("server-does-not-support-tls13")) }
-        let spub = match server_pub { Some(k) => k, None => return Err(String.from("no-key-share")) }
+        // 鍵が変わる境目をまたぐハンドシェイクのメッセージは認めない
+        if !hs.is_empty() { return Err(String.from("unexpected-message")) }
+        if sh[0] != 2u8 { return Err(String.from("expected-server-hello")) }
+        let (suite, spub) = parse_server_hello(&sh.as_slice()[4..sh.len()], &body.as_slice()[35..67])?
         let shared = match dh.dh(&spub) { Some(s) => s, None => return Err(String.from("bad-key-share")) }
         transcript.extend_from_slice(sh.as_slice())
         // ---- 鍵の導出 ----
@@ -272,82 +374,55 @@ impl TlsStream {
         let mut sk = Keys.new(suite, s_hs.clone())
         let mut ck = Keys.new(suite, c_hs.clone())
         // ---- 暗号化されたハンドシェイク ----
+        // 順序は EncryptedExtensions → Certificate → CertificateVerify → Finished に限る（stage は次に待つもの）
+        let mut stage = 0u8
         let mut certs: Vec[Cert] = Vec.new()
-        let mut verified = false
         let mut chosen: Option[String] = None
+        let mut seen_ccs = false
         loop {
             // 揃っているメッセージを処理する
-            while hs.len() >= 4 && hs.len() >= 4 + u24be(hs.as_slice(), 1) {
-                let n = 4 + u24be(hs.as_slice(), 1)
-                let m = Vec.from_slice(&hs.as_slice()[0..n])
-                hs.drain_front(n)
+            loop {
+                let m = match take_msg(&mut hs)? { Some(m) => m, None => break }
                 let mb = &m.as_slice()[4..m.len()]
-                if m[0] == 8u8 {
+                if m[0] == 13u8 { return Err(String.from("client-certificate-unsupported")) }
+                if m[0] == 8u8 && stage == 0u8 {
                     // EncryptedExtensions：ALPN で選ばれたプロトコル（申し出たものであること）
-                    if mb.len() >= 2 {
-                        let el = u16be(mb, 0)
-                        let mut q = 2usize
-                        while q + 4 <= 2 + el && q + 4 <= mb.len() {
-                            let ty = u16be(mb, q)
-                            let l = u16be(mb, q + 2)
-                            if q + 4 + l > mb.len() { return Err(String.from("bad-encrypted-extensions")) }
-                            if ty == 16 && l >= 3 {
-                                let n = mb[q + 6] as usize
-                                if 3 + n != l { return Err(String.from("bad-alpn")) }
-                                let name = String.from_utf8_lossy(&mb[q + 7..q + 7 + n])
-                                if !alpn.contains(&name) { return Err(String.from("unexpected-alpn")) }
-                                chosen = Some(name)
-                            }
-                            q += 4 + l
-                        }
-                    }
+                    chosen = parse_encrypted_extensions(mb, alpn)?
                     transcript.extend_from_slice(m.as_slice())
+                    stage = 1
                     continue
                 }
-                if m[0] == 13u8 { return Err(String.from("client-certificate-unsupported")) }
-                if m[0] == 11u8 {
+                if m[0] == 11u8 && stage == 1u8 {
                     // Certificate：文脈（空）、証明書の並び
-                    if mb.len() < 4 { return Err(String.from("bad-certificate")) }
-                    let mut p = 1 + mb[0] as usize
-                    let total = u24be(mb, p)
-                    p += 3
-                    let lend = p + total
-                    if lend > mb.len() { return Err(String.from("bad-certificate")) }
-                    while p + 3 <= lend {
-                        let cl = u24be(mb, p)
-                        p += 3
-                        if p + cl + 2 > lend { return Err(String.from("bad-certificate")) }
-                        match x509.parse(&mb[p..p + cl]) { Some(c) => certs.push(c), None => return Err(String.from("unparsable-certificate")) }
-                        p += cl
-                        p += 2 + u16be(mb, p)
-                    }
+                    certs = parse_certificate(mb)?
                     match x509.verify_chain(&certs, roots, server_name, ip.clone(), (std.time.unix_ms() / 1000) as i64) {
                         Ok(()) => {}
                         Err(e) => return Err(format("certificate:{}", e)),
                     }
                     transcript.extend_from_slice(m.as_slice())
+                    stage = 2
                     continue
                 }
-                if m[0] == 15u8 {
+                if m[0] == 15u8 && stage == 2u8 {
                     // CertificateVerify：相手の鍵で、ここまでのやり取りへの署名を確かめる
-                    if certs.is_empty() || mb.len() < 4 { return Err(String.from("bad-certificate-verify")) }
-                    let scheme = u16be(mb, 0)
-                    let sl = u16be(mb, 2)
-                    if 4 + sl > mb.len() { return Err(String.from("bad-certificate-verify")) }
+                    let (scheme, sig) = parse_certificate_verify(mb)?
+                    if certs.is_empty() { return Err(String.from("bad-certificate-verify")) }
                     let mut signed = Vec.repeat_value(32u8, 64)
                     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify")
                     signed.push(0u8)
                     signed.extend_from_slice(hash(transcript.as_slice()).as_slice())
-                    if !verify_cv(&certs[0].key, scheme, signed.as_slice(), &mb[4..4 + sl]) { return Err(String.from("bad-certificate-verify-signature")) }
-                    verified = true
+                    if !verify_cv(&certs[0].key, scheme, signed.as_slice(), sig.as_slice()) { return Err(String.from("bad-certificate-verify-signature")) }
                     transcript.extend_from_slice(m.as_slice())
+                    stage = 3
                     continue
                 }
                 if m[0] == 20u8 {
-                    if !verified { return Err(String.from("server-not-authenticated")) }
+                    if stage != 3u8 { return Err(String.from("server-not-authenticated")) }
                     let fk = expand_label(s_hs.as_slice(), "finished", &[], 32)
                     let want = crypto.hmac_sha256(fk.as_slice(), hash(transcript.as_slice()).as_slice())
                     if !crypto.ct_eq(&want, mb) { return Err(String.from("bad-server-finished")) }
+                    // Finished のあとは鍵が変わるので、同じ記録に続きがあってはならない
+                    if !hs.is_empty() { return Err(String.from("unexpected-message")) }
                     transcript.extend_from_slice(m.as_slice())
                     // 自分の Finished と、アプリケーションの鍵
                     let th2 = hash(transcript.as_slice())
@@ -358,15 +433,21 @@ impl TlsStream {
                     let mut out = Vec.from_slice(&[20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
                     out.extend_from_slice(ck.seal(22u8, cf.as_slice()).as_slice())
                     if !tcp.write_all(out.as_slice()) { return Err(String.from("write-failed")) }
-                    return Ok(TlsStream { tcp: tcp, rx: rx, plain: Vec.new(), read_keys: Keys.new(suite, s_ap), write_keys: Keys.new(suite, c_ap), eof: false, failed: false, alpn: chosen })
+                    return Ok(TlsStream { tcp: tcp, rx: rx, plain: Vec.new(), hs: Vec.new(), read_keys: Keys.new(suite, s_ap), write_keys: Keys.new(suite, c_ap), eof: false, failed: false, alpn: chosen })
                 }
                 return Err(format("unexpected-handshake-{}", m[0]))
             }
             let (hdr, b) = read_record(&tcp, &mut rx, deadline)?
-            if hdr[0] == 20u8 { continue }
+            // 互換のための ChangeCipherSpec（中身は 1 バイトの 1、1 度だけ）
+            if hdr[0] == 20u8 {
+                if seen_ccs || b.len() != 1 || b[0] != 1u8 { return Err(String.from("unexpected-record")) }
+                seen_ccs = true
+                continue
+            }
             if hdr[0] == 21u8 { return Err(alert_name(if b.len() > 1 { b[1] } else { 0 })) }
             if hdr[0] != 23u8 { return Err(String.from("unexpected-record")) }
             let (t, pt) = match sk.open(hdr.as_slice(), b.as_slice()) { Some(x) => x, None => return Err(String.from("decrypt-failed")) }
+            if pt.len() > MAX_PLAIN { return Err(String.from("record-overflow")) }
             if t == 21u8 { return Err(alert_name(if pt.len() > 1 { pt[1] } else { 0 })) }
             if t != 22u8 { return Err(String.from("unexpected-record")) }
             hs.extend_from_slice(pt.as_slice())
@@ -397,9 +478,12 @@ impl TlsStream {
                 Ok(x) => x,
                 Err(e) => { if e.as_str() == "timeout" { return TcpRead.Timeout }; self.failed = true; return TcpRead.Error }
             }
-            if hdr[0] == 20u8 { continue }
+            // ハンドシェイクの後の ChangeCipherSpec や平文の記録は認めない
             if hdr[0] != 23u8 { self.failed = true; return TcpRead.Error }
             let (t, pt) = match self.read_keys.open(hdr.as_slice(), b.as_slice()) { Some(x) => x, None => { self.failed = true; return TcpRead.Error } }
+            if pt.len() > MAX_PLAIN { self.failed = true; return TcpRead.Error }
+            // 途中まで届いたハンドシェイクのメッセージの間に、別の種類の記録を挟むことは認めない
+            if t != 22u8 && !self.hs.is_empty() { self.failed = true; return TcpRead.Error }
             if t == 23u8 { if pt.is_empty() { continue }; return TcpRead.Data(pt) }
             if t == 21u8 {
                 if pt.len() >= 2 && pt[1] == 0u8 { self.eof = true; return TcpRead.Eof }
@@ -408,19 +492,25 @@ impl TlsStream {
             }
             if t == 22u8 {
                 // ハンドシェイクの後のメッセージ：NewSessionTicket は使わない、KeyUpdate は鍵を進める
-                let mut p = 0usize
-                while p + 4 <= pt.len() {
-                    let l = u24be(pt.as_slice(), p + 1)
-                    if pt[p] == 24u8 && l == 1 {
-                        self.read_keys.update()
-                        if pt[p + 4] == 1u8 {
-                            let ku = handshake_msg(24u8, &[0u8])
-                            let r = self.write_keys.seal(22u8, ku.as_slice())
-                            let _ = self.tcp.write_all(r.as_slice())
-                            self.write_keys.update()
+                if pt.is_empty() { self.failed = true; return TcpRead.Error }
+                self.hs.extend_from_slice(pt.as_slice())
+                loop {
+                    let m = match take_msg(&mut self.hs) { Ok(Some(m)) => m, Ok(None) => break, Err(_) => { self.failed = true; return TcpRead.Error } }
+                    match parse_post_handshake(m.as_slice()) {
+                        Ok(None) => {}
+                        Ok(Some(req)) => {
+                            // 鍵が変わる境目をまたぐものは認めない
+                            if !self.hs.is_empty() { self.failed = true; return TcpRead.Error }
+                            self.read_keys.update()
+                            if req {
+                                let ku = handshake_msg(24u8, &[0u8])
+                                let r = self.write_keys.seal(22u8, ku.as_slice())
+                                if !self.tcp.write_all(r.as_slice()) { self.failed = true; return TcpRead.Error }
+                                self.write_keys.update()
+                            }
                         }
+                        Err(_) => { self.failed = true; return TcpRead.Error }
                     }
-                    p += 4 + l
                 }
                 continue
             }
@@ -452,4 +542,160 @@ impl TlsStream {
         let _ = self.tcp.write_all(r.as_slice())
         self.tcp.shutdown_write()
     }
+}
+
+// ---------------- 試験 ----------------
+
+fn t_server_hello(sid: &[]u8) -> Vec[u8] {
+    let mut b = Vec.from_slice(&[3u8, 3u8])
+    b.extend_from_slice(Vec.repeat_value(7u8, 32).as_slice())
+    b.push(sid.len() as u8)
+    b.extend_from_slice(sid)
+    b.extend_from_slice(&[19u8, 3u8, 0u8])
+    let mut exts = Vec.new()
+    ext(&mut exts, 43, &[3u8, 4u8])
+    let mut ks = Vec.from_slice(&[0u8, 29u8, 0u8, 32u8])
+    ks.extend_from_slice(Vec.repeat_value(9u8, 32).as_slice())
+    ext(&mut exts, 51, ks.as_slice())
+    push16(&mut b, exts.len())
+    b.extend_from_slice(exts.as_slice())
+    b
+}
+
+fn t_ee() -> Vec[u8] {
+    let mut exts = Vec.new()
+    ext(&mut exts, 0, &[])
+    ext(&mut exts, 16, &[0u8, 3u8, 2u8, 104u8, 50u8])
+    let mut b = Vec.new()
+    push16(&mut b, exts.len())
+    b.extend_from_slice(exts.as_slice())
+    b
+}
+
+fn t_certificate() -> Vec[u8] {
+    let mut list = Vec.new()
+    for h in [x509.T_LEAF, x509.T_INTER].iter() {
+        let der = crypto.unhex(*h).unwrap()
+        push24(&mut list, der.len())
+        list.extend_from_slice(der.as_slice())
+        push16(&mut list, 0)
+    }
+    let mut b = Vec.from_slice(&[0u8])
+    push24(&mut b, list.len())
+    b.extend_from_slice(list.as_slice())
+    b
+}
+
+fn t_alpn() -> Vec[String] { Vec.from_slice(&[String.from("h2"), String.from("http/1.1")]) }
+
+@test
+fn handshake_messages() {
+    let sid = Vec.repeat_value(5u8, 32)
+    let (suite, k) = parse_server_hello(t_server_hello(sid.as_slice()).as_slice(), sid.as_slice()).unwrap()
+    assert(suite == CHACHA && k == [9u8; 32])
+    assert(parse_server_hello(t_server_hello(sid.as_slice()).as_slice(), &[6u8; 32]) == Err(String.from("bad-session-id-echo")))
+    // 拡張の長さが中身をはみ出すもの（以前は範囲外の添字でパニックした）
+    let mut sh = t_server_hello(sid.as_slice())
+    let n = sh.len()
+    sh[n - 37] = 255u8
+    assert(parse_server_hello(sh.as_slice(), sid.as_slice()).is_err())
+    assert(parse_encrypted_extensions(t_ee().as_slice(), &t_alpn()) == Ok(Some(String.from("h2"))))
+    assert(parse_encrypted_extensions(t_ee().as_slice(), &Vec.new()) == Err(String.from("unexpected-alpn")))
+    assert(parse_encrypted_extensions(&[0u8, 0u8], &Vec.new()) == Ok(None))
+    let certs = parse_certificate(t_certificate().as_slice()).unwrap()
+    assert(certs.len() == 2 && certs[0].dns_names.contains(&String.from("example.com")))
+    // 文脈の長さで証明書の並びの長さの欄を越えるもの（以前は範囲外の添字でパニックした）
+    assert(parse_certificate(&[200u8, 0u8, 0u8, 0u8]).is_err())
+    assert(parse_certificate(&[0u8, 0u8, 0u8, 0u8]).unwrap().is_empty())
+    assert(parse_certificate_verify(&[4u8, 3u8, 0u8, 2u8, 1u8, 2u8]) == Ok((1027, Vec.from_slice(&[1u8, 2u8]))))
+    assert(parse_certificate_verify(&[4u8, 3u8, 0u8, 3u8, 1u8, 2u8]).is_err())
+    // メッセージの長さの上限
+    let mut big = Vec.from_slice(&[11u8, 255u8, 255u8, 255u8])
+    assert(take_msg(&mut big).is_err())
+    let mut two = handshake_msg(4u8, &[1u8, 2u8])
+    two.extend_from_slice(handshake_msg(24u8, &[1u8]).as_slice())
+    two.extend_from_slice(&[24u8, 0u8])
+    assert(parse_post_handshake(take_msg(&mut two).unwrap().unwrap().as_slice()) == Ok(None))
+    assert(parse_post_handshake(take_msg(&mut two).unwrap().unwrap().as_slice()) == Ok(Some(true)))
+    assert(take_msg(&mut two) == Ok(None) && two.len() == 2)
+    assert(parse_post_handshake(handshake_msg(24u8, &[2u8]).as_slice()).is_err() && parse_post_handshake(handshake_msg(13u8, &[]).as_slice()).is_err())
+}
+
+@test
+fn fuzz_server_hello() {
+    let sid = Vec.repeat_value(5u8, 32)
+    let seeds = p2p_core.fuzz.seeds(&[t_server_hello(sid.as_slice()), t_server_hello(&[])])
+    p2p_core.fuzz.run("tls-server-hello", &seeds, 512, |b: &[]u8| {
+        let _ = parse_server_hello(b, sid.as_slice())
+        let _ = parse_server_hello(b, &[])
+    })
+}
+
+@test
+fn fuzz_encrypted_extensions() {
+    let alpn = t_alpn()
+    let seeds = p2p_core.fuzz.seeds(&[t_ee(), Vec.from_slice(&[0u8, 0u8])])
+    p2p_core.fuzz.run("tls-encrypted-extensions", &seeds, 256, |b: &[]u8| {
+        match parse_encrypted_extensions(b, &alpn) { Ok(Some(n)) => assert(alpn.contains(&n)), _ => {} }
+    })
+}
+
+@test
+fn fuzz_certificate() {
+    let seeds = p2p_core.fuzz.seeds(&[t_certificate()])
+    p2p_core.fuzz.run("tls-certificate", &seeds, 4096, |b: &[]u8| {
+        match parse_certificate(b) { Ok(c) => assert(c.len() <= MAX_CERTS), Err(_) => {} }
+    })
+}
+
+@test
+fn fuzz_certificate_verify() {
+    // 方式 ‖ 長さ ‖ 署名。Ed25519・RSA・P-256 の鍵で確かめても、パニックせず、受け入れない
+    let certs = parse_certificate(t_certificate().as_slice()).unwrap()
+    let ec = certs[0].key.clone()
+    let rsa_key = certs[1].key.clone()
+    let ed = PubKey.Ed25519([3u8; 32])
+    let mut der = Vec.from_slice(&[4u8, 3u8, 0u8, 70u8, 48u8, 68u8, 2u8, 32u8])
+    der.extend_from_slice(Vec.repeat_value(17u8, 32).as_slice())
+    der.extend_from_slice(&[2u8, 32u8])
+    der.extend_from_slice(Vec.repeat_value(34u8, 32).as_slice())
+    let mut eds = Vec.from_slice(&[8u8, 7u8, 0u8, 64u8])
+    eds.extend_from_slice(Vec.repeat_value(1u8, 64).as_slice())
+    let mut rs = Vec.from_slice(&[8u8, 4u8, 1u8, 0u8])
+    rs.extend_from_slice(Vec.repeat_value(1u8, 256).as_slice())
+    let seeds = p2p_core.fuzz.seeds(&[der, eds, rs])
+    p2p_core.fuzz.run("tls-certificate-verify", &seeds, 600, |b: &[]u8| {
+        let (scheme, sig) = match parse_certificate_verify(b) { Ok(x) => x, Err(_) => return }
+        assert(!verify_cv(&ed, scheme, b"msg", sig.as_slice()))
+        // P-256 と RSA の検証は重いので、4 つに 1 つ（ハッシュで決める）だけ
+        if crypto.sha256(b)[0] & 3u8 != 0u8 { return }
+        assert(!verify_cv(&ec, scheme, b"msg", sig.as_slice()))
+        assert(!verify_cv(&rsa_key, scheme, b"msg", sig.as_slice()))
+    })
+}
+
+@test
+fn fuzz_handshake_stream() {
+    // ハンドシェイクのメッセージの並び（記録の中身を連ねたもの）を、メッセージに分けてそれぞれ読む
+    let alpn = t_alpn()
+    let sid = Vec.repeat_value(5u8, 32)
+    let mut flight = handshake_msg(8u8, t_ee().as_slice())
+    flight.extend_from_slice(handshake_msg(15u8, &[4u8, 3u8, 0u8, 2u8, 48u8, 0u8]).as_slice())
+    flight.extend_from_slice(handshake_msg(20u8, &[0u8; 32]).as_slice())
+    let mut post = handshake_msg(4u8, &[0u8, 0u8, 1u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    post.extend_from_slice(handshake_msg(24u8, &[1u8]).as_slice())
+    let seeds = p2p_core.fuzz.seeds(&[handshake_msg(2u8, t_server_hello(sid.as_slice()).as_slice()), flight, post])
+    p2p_core.fuzz.run("tls-handshake-stream", &seeds, 1024, |b: &[]u8| {
+        let mut hs = Vec.from_slice(b)
+        loop {
+            let m = match take_msg(&mut hs) { Ok(Some(m)) => m, _ => break }
+            assert(m.len() >= 4 && m.len() <= 4 + MAX_HS_MSG)
+            let mb = &m.as_slice()[4..m.len()]
+            if m[0] == 2u8 { let _ = parse_server_hello(mb, sid.as_slice()) }
+            if m[0] == 8u8 { let _ = parse_encrypted_extensions(mb, &alpn) }
+            if m[0] == 11u8 { let _ = parse_certificate(mb) }
+            if m[0] == 15u8 { let _ = parse_certificate_verify(mb) }
+            let _ = parse_post_handshake(m.as_slice())
+        }
+    })
 }
