@@ -325,7 +325,7 @@ impl Tokenizer {
         let mut p = 4usize
         let n = get32(b, &mut p)? as usize
         if n > 4000000 { return Err(ai("bad-tokenizer-chunk")) }
-        let mut vocab = Vec.with_capacity(n)
+        let mut vocab = Vec.with_capacity(if n < (b.len() - p) / 4 { n } else { (b.len() - p) / 4 })
         let mut i = 0usize
         while i < n {
             let l = get32(b, &mut p)? as usize
@@ -335,7 +335,7 @@ impl Tokenizer {
             i += 1
         }
         let m = get32(b, &mut p)? as usize
-        let mut pairs = Vec.with_capacity(m)
+        let mut pairs = Vec.with_capacity(if m < (b.len() - p) / 8 { m } else { (b.len() - p) / 8 })
         i = 0
         while i < m {
             let l = get32(b, &mut p)? as usize

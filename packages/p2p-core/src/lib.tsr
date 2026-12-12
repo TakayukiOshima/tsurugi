@@ -24,10 +24,12 @@
 //! | fuzz | 変異による試験の道具（パーサがどんな入力でもパニックしないことを確かめる） |
 //!
 //! 版は「大・中・小」の3段とし、通信形式を変える変更は「大」を上げる（詳細設計書 3.1）。
+//! 2.0 でハンドシェイクの最初のメッセージを 256 バイト以上に詰めるようにした（偽の送信元からの増幅を防ぐ）。
+//! 2.0 のノードは 1.x のノードへ接続できるが、1.x のノードからの接続（短い最初のメッセージ）は受けない。
 
-pub const VERSION_MAJOR: u32 = 1
+pub const VERSION_MAJOR: u32 = 2
 pub const VERSION_MINOR: u32 = 0
 pub const VERSION_PATCH: u32 = 0
 
 /// 対応するプロトコルの「大」版（現行版と直前の版。基本設計書 3.3）
-pub const SUPPORTED_MAJORS: [2]u32 = [1, 0]
+pub const SUPPORTED_MAJORS: [2]u32 = [2, 1]
