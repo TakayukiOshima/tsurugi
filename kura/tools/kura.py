@@ -6,6 +6,7 @@
   python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
+  python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk）：小さなディスクで 3 回起動して確かめる
   python3 kura/tools/kura.py --profile tsumugi run   # Tsumugi（P2P 分散 AI OS）を起動する
 
 署名鍵（開発用）は kura/keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
@@ -38,9 +39,11 @@ PROFILES = {
     "net6": (BASE + [("rtnet6.elf", "apps/rtnet6")], [("policy.toml", "profiles/net6/policy.toml"), ("rtnet6.env", "profiles/net6/rtnet6.env")], 512, []),
     "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke"), ("rootfs/bin/rtchild", "apps/rtchild")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
-               ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt")], 1024, []),
+               ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt"), ("rootfs/etc/delete-me.txt", "profiles/smoke/hello.txt")], 1024, []),
 }
 PROFILE = "test"
+# 永続ディスク（virtio-blk）を付ける構成と大きさ（MiB）。build/<構成>-disk.img に作り、作り直さない（KURA_DISK で別のファイル）
+DISKS = {"smoke": 64, "tsumugi": 256}
 
 
 def sh(cmd, cwd=None):
@@ -143,9 +146,24 @@ def qemu_cmd(extra=()):
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
+    img = disk_image()
+    if img:
+        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     return cmd
+
+
+def disk_image():
+    """永続ディスクのイメージ。なければ 0 で埋めて作る（Kura が最初の起動で初期化する）"""
+    if PROFILE not in DISKS:
+        return None
+    img = os.environ.get("KURA_DISK") or os.path.join(BUILD, PROFILE + "-disk.img")
+    if not os.path.exists(img):
+        os.makedirs(os.path.dirname(os.path.abspath(img)), exist_ok=True)
+        with open(img, "wb") as f:
+            f.truncate(int(os.environ.get("KURA_DISK_MIB", DISKS[PROFILE])) * 1048576)
+    return img
 
 
 def qemu(timeout=120, extra=()):
@@ -201,6 +219,30 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "persist":
+        # 永続ストレージ：新しい小さなディスクで 3 回起動する。毎回、前の起動で書いたものを確かめ、領域の切り替えも起こす
+        PROFILE = "smoke"
+        img = os.path.join(BUILD, "persist-disk.img")
+        if os.path.exists(img):
+            os.remove(img)
+        os.environ["KURA_DISK"] = img
+        os.environ["KURA_DISK_MIB"] = "8"
+        build()
+        ok = True
+        gens = []
+        for boot in (1, 2, 3):
+            rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+            good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and ("RTSMOKE: persist boot %d" % boot) in out
+            good = good and (boot == 1 or "persistent store loaded" in out) and "persistence stopped" not in out
+            import re
+            m = re.findall(r"generation (\d+)", out)
+            gens.append(int(m[-1]) if m else 0)
+            print("\nkura: persist boot %d %s (generation %d)" % (boot, "ok" if good else "FAILED", gens[-1]))
+            ok = ok and good
+        # 2 回目・3 回目の起動では、前の起動で切り替えた後の領域から読んでいる
+        ok = ok and gens[1] > gens[0] and gens[2] > gens[1]
+        print("\nkura: persistent storage test", "PASSED" if ok else "FAILED", gens)
         sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)

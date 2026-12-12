@@ -1,0 +1,120 @@
+//! PCI（バス 0）と virtio 1.0 の modern のデバイスを見つけて写す。virtio-net（netclient.tsr）と virtio-blk（blk.tsr）が使う。
+//! 設定空間は ACPI の MCFG で分かった ECAM から読み、virtio の構造体（common・notify・device）は PCI の capability で探す。
+//! 4 GiB より上に置かれた BAR は、32 ビットの窓の空いた所へ置き直す
+
+use kura_rt.dev
+use kura_rt.dev.{r8, r16, r32, w16, w32}
+use kura_libos.io
+
+/// 見つけた virtio のデバイスの構造体（自分の空間の仮想アドレス）
+pub struct Virtio { pub common: u64, pub notify: u64, pub mult: u32, pub devcfg: u64 }
+
+struct Found { dev: u64, cfg: u64, vendor: u16, device: u16, used: bool }
+
+struct Bus { devs: Vec[Found], max_end: u64 }
+
+static mut BUS: u64 = 0
+
+fn cfg_base(dev: u64) -> u64 {
+    let e = kura_libos.server.info().pcie_ecam
+    (if e != 0 { e } else { 0xB000_0000 }) + (dev << 15)
+}
+
+/// BAR の大きさ（メモリ空間の BAR。デコードを止めて全ビット 1 を書き、戻す）
+fn bar_size(cfg: u64, off: u64) -> u64 {
+    let orig = r32(cfg + off)
+    w32(cfg + off, 4294967295u32)
+    let v = r32(cfg + off) & 4294967280u32
+    w32(cfg + off, orig)
+    if v == 0u32 { 0 } else { ((!v) as u64 & 4294967295u64) + 1 }
+}
+
+/// バス 0 を 1 度だけ調べる
+fn bus() -> &'static mut Bus {
+    // SAFETY: 単一スレッド。初回に作る
+    unsafe {
+        if BUS == 0 {
+            let mut b = Bus { devs: Vec.new(), max_end: 0xC000_0000 }
+            let mut d = 0u64
+            while d < 32 {
+                match dev.map_device_page(cfg_base(d)) {
+                    Some((cfg, slot)) => {
+                        let vendor = r16(cfg)
+                        if vendor != 65535u16 {
+                            let cmd = r16(cfg + 4)
+                            w16(cfg + 4, cmd & !2u16)
+                            let mut k = 0u64
+                            while k < 6 {
+                                let v = r32(cfg + 0x10 + 4 * k)
+                                if v & 1u32 == 0u32 {
+                                    let is64 = (v >> 1) & 3u32 == 2u32
+                                    let base = (v & 4294967280u32) as u64 | (if is64 { (r32(cfg + 0x14 + 4 * k) as u64) << 32 } else { 0 })
+                                    let size = bar_size(cfg, 0x10 + 4 * k)
+                                    if base != 0 && base < 0x1_0000_0000 && base + size > b.max_end { b.max_end = base + size }
+                                    if is64 { k += 1 }
+                                }
+                                k += 1
+                            }
+                            w16(cfg + 4, cmd)
+                            b.devs.push(Found { dev: d, cfg: cfg, vendor: vendor, device: r16(cfg + 2), used: false })
+                        } else { dev.unmap(slot) }
+                    }
+                    None => {}
+                }
+                d += 1
+            }
+            BUS = std.boxed.Box.into_raw(std.boxed.Box.new(b)) as u64
+        }
+        &mut *(BUS as *mut Bus)
+    }
+}
+
+/// virtio の modern のデバイス（device_id：virtio-net は 0x1041、virtio-blk は 0x1042）を写す。まだ使っていない最初のもの
+pub fn virtio(device_id: u16) -> Option[Virtio] {
+    if !dev.available() { return None }
+    let b = bus()
+    let mut idx: Option[usize] = None
+    let mut i = 0usize
+    while i < b.devs.len() { if b.devs[i].vendor == 6900u16 && b.devs[i].device == device_id && !b.devs[i].used { idx = Some(i); break }; i += 1 }
+    let i = idx?
+    b.devs[i].used = true
+    let cfg = b.devs[i].cfg
+    let mut caps: [5](u64, u64, u64) = [(0, 0, 0); 5]
+    let mut mult = 0u32
+    let mut p = r8(cfg + 0x34) as u64
+    while p != 0 {
+        if r8(cfg + p) == 9u8 {
+            let t = r8(cfg + p + 3) as usize
+            if t >= 1 && t <= 4 { caps[t] = (r8(cfg + p + 4) as u64, r32(cfg + p + 8) as u64, r32(cfg + p + 12) as u64) }
+            if t == 2 { mult = r32(cfg + p + 16) }
+        }
+        p = r8(cfg + p + 1) as u64
+    }
+    let bar = caps[1].0
+    let boff = 0x10 + 4 * bar
+    let mut base = (r32(cfg + boff) & 4294967280u32) as u64
+    let is64 = (r32(cfg + boff) >> 1) & 3u32 == 2u32
+    if is64 { base = base | ((r32(cfg + boff + 4) as u64) << 32) }
+    let cmd = r16(cfg + 4)
+    w16(cfg + 4, cmd & !6u16)
+    let size = bar_size(cfg, boff)
+    if base == 0 || base >= 0x1_0000_0000 {
+        base = (b.max_end + size - 1) & !(size - 1)
+        b.max_end = base + size
+        w32(cfg + boff, base as u32)
+        if is64 { w32(cfg + boff + 4, 0u32) }
+    }
+    // メモリ空間とバスマスタを有効にする
+    w16(cfg + 4, cmd | 6u16)
+    let mut span = 0u64
+    let mut k = 1usize
+    while k <= 4 { if caps[k].0 == bar && caps[k].1 + caps[k].2 > span { span = caps[k].1 + caps[k].2 }; k += 1 }
+    let pages = (span + 4095) / 4096
+    let mut va0 = 0u64
+    let mut j = 0u64
+    while j < pages {
+        match dev.map_device_page(base + j * 4096) { Some((va, _)) => { if j == 0 { va0 = va } }, None => { io.puts("kura_rt: cannot map virtio BAR\n"); return None } }
+        j += 1
+    }
+    Some(Virtio { common: va0 + caps[1].1, notify: va0 + caps[2].1, mult: mult, devcfg: va0 + caps[4].1 })
+}

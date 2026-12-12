@@ -470,12 +470,18 @@ fn read_outcome(share: &Vec[String]) -> Option[Outcome] {
     let out = r.bytes()?
     let err = r.bytes()?
     let files = read_files(&mut r)?
-    for d in share.iter() { for f in fs.files_under(d.as_str()).iter() { fs.remove(f.as_str()) } }
+    // 変わったものだけを置き換える（永続化の記録を増やさない）
+    let mut kept: Vec[String] = Vec.new()
     for f in files.iter() {
         let mut inside = false
         for d in share.iter() { if f.0.starts_with(format("{}/", d).as_str()) { inside = true } }
-        if inside { fs.put(f.0.as_str(), f.1.as_slice()) }
+        if inside {
+            kept.push(f.0.clone())
+            let same = match fs.read(f.0.as_str()) { Some(old) => old == f.1, None => false }
+            if !same { fs.put(f.0.as_str(), f.1.as_slice()) }
+        }
     }
+    for d in share.iter() { for f in fs.files_under(d.as_str()).iter() { if !kept.contains(f) { fs.remove(f.as_str()) } } }
     Some(Outcome { status: status, out: out, err: err, timed_out: false })
 }
 

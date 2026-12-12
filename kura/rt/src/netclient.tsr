@@ -71,96 +71,13 @@ fn env_ip(key: &str, default: [4]u8) -> [4]u8 {
 
 // ---------------- PCI ----------------
 
-fn cfg_base(dev: u64) -> u64 {
-    let e = kura_libos.server.info().pcie_ecam
-    (if e != 0 { e } else { 0xB000_0000 }) + (dev << 15)
-}
-
-/// BAR の大きさ（メモリ空間の BAR。デコードを止めて全ビット 1 を書き、戻す）
-fn bar_size(cfg: u64, off: u64) -> u64 {
-    let orig = r32(cfg + off)
-    w32(cfg + off, 4294967295u32)
-    let v = r32(cfg + off) & 4294967280u32
-    w32(cfg + off, orig)
-    if v == 0u32 { 0 } else { ((!v) as u64 & 4294967295u64) + 1 }
-}
-
 pub fn init() {
     if !dev.available() { return }
-    // バス 0 の各デバイスを調べる（設定空間のページは小さい順に写す）
-    let mut found: Option[(u64, u64)] = None
-    let mut max_end: u64 = 0xC000_0000
-    let mut d = 0u64
-    while d < 32 {
-        let (cfg, slot) = match dev.map_device_page(cfg_base(d)) { Some(x) => x, None => { d += 1; continue } }
-        let vendor = r16(cfg)
-        if vendor != 65535u16 {
-            let cmd = r16(cfg + 4)
-            w16(cfg + 4, cmd & !2u16)
-            let mut b = 0u64
-            while b < 6 {
-                let v = r32(cfg + 0x10 + 4 * b)
-                if v & 1u32 == 0u32 {
-                    let is64 = (v >> 1) & 3u32 == 2u32
-                    let base = (v & 4294967280u32) as u64 | (if is64 { (r32(cfg + 0x14 + 4 * b) as u64) << 32 } else { 0 })
-                    let size = bar_size(cfg, 0x10 + 4 * b)
-                    if base != 0 && base < 0x1_0000_0000 && base + size > max_end { max_end = base + size }
-                    if is64 { b += 1 }
-                }
-                b += 1
-            }
-            w16(cfg + 4, cmd)
-            if vendor == 6900u16 && r16(cfg + 2) == 4161u16 && found.is_none() {
-                found = Some((cfg, slot))
-                d += 1
-                continue
-            }
-        }
-        dev.unmap(slot)
-        d += 1
-    }
-    let (cfg, _) = match found { Some(x) => x, None => { io.puts("kura_rt: no virtio-net device\n"); return } }
-    // virtio の構造体（common・notify・device）の場所
-    let mut caps: [5](u64, u64, u64) = [(0, 0, 0); 5]
-    let mut mult = 0u32
-    let mut p = r8(cfg + 0x34) as u64
-    while p != 0 {
-        if r8(cfg + p) == 9u8 {
-            let t = r8(cfg + p + 3) as usize
-            if t >= 1 && t <= 4 { caps[t] = (r8(cfg + p + 4) as u64, r32(cfg + p + 8) as u64, r32(cfg + p + 12) as u64) }
-            if t == 2 { mult = r32(cfg + p + 16) }
-        }
-        p = r8(cfg + p + 1) as u64
-    }
-    let bar = caps[1].0
-    let boff = 0x10 + 4 * bar
-    let mut base = (r32(cfg + boff) & 4294967280u32) as u64
-    let is64 = (r32(cfg + boff) >> 1) & 3u32 == 2u32
-    if is64 { base = base | ((r32(cfg + boff + 4) as u64) << 32) }
-    let cmd = r16(cfg + 4)
-    w16(cfg + 4, cmd & !6u16)
-    let size = bar_size(cfg, boff)
-    if base == 0 || base >= 0x1_0000_0000 {
-        // 4 GiB より上に置かれた BAR は、写せる 32 ビットの窓の空いた所へ置き直す
-        base = (max_end + size - 1) & !(size - 1)
-        w32(cfg + boff, base as u32)
-        if is64 { w32(cfg + boff + 4, 0u32) }
-    }
-    // メモリ空間とバスマスタを有効にする
-    w16(cfg + 4, cmd | 6u16)
-    let mut span = 0u64
-    let mut k = 1usize
-    while k <= 4 { if caps[k].0 == bar && caps[k].1 + caps[k].2 > span { span = caps[k].1 + caps[k].2 }; k += 1 }
-    let pages = (span + 4095) / 4096
-    let mut va0 = 0u64
-    let mut i = 0u64
-    while i < pages {
-        match dev.map_device_page(base + i * 4096) { Some((va, _)) => { if i == 0 { va0 = va } }, None => { io.puts("kura_rt: cannot map virtio BAR\n"); return } }
-        i += 1
-    }
-    let common = va0 + caps[1].1
-    let notify = va0 + caps[2].1
-    let devcfg = va0 + caps[4].1
+    let v = match kura_rt.pci.virtio(4161u16) { Some(v) => v, None => { io.puts("kura_rt: no virtio-net device\n"); return } }
+    let common = v.common
+    let notify = v.notify
+    let mult = v.mult
+    let devcfg = v.devcfg
     let (dva, dpa) = match dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return } }
     // 初期化（virtio 1.0 の 3.1.1）
     w8(common + 20, 0u8)
@@ -173,7 +90,7 @@ pub fn init() {
     w8(common + 20, 11u8)
     if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-net rejected features\n"); return }
     let mut mac = [0u8; 6]
-    i = 0
+    let mut i = 0u64
     while i < 6 { mac[i as usize] = r8(devcfg + i); i += 1 }
     let mut q = 0u64
     let mut offs = [0u16; 2]

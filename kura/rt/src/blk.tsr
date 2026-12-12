@@ -1,0 +1,134 @@
+//! virtio-blk（PCI、virtio 1.0 の modern）のドライバ。1 本の待ち行列で、要求は 1 つずつ同期して処理する（ポーリング）。
+//! 読み書きは 512 バイトのセクタ単位。VIRTIO_BLK_F_FLUSH があれば flush でホストのディスクまで書かせる
+
+use kura_rt.dev.{r8, r16, r32, r64, w8, w16, w32, w64}
+use kura_libos.{io, sys}
+
+const QN: u64 = 16
+/// 1 回の要求で運べる大きさ（DMA の領域の後ろ半分）
+const MAX_IO: usize = 1048576
+const T_IN: u32 = 0
+const T_OUT: u32 = 1
+const T_FLUSH: u32 = 4
+
+struct Disk { common: u64, notify: u64, va: u64, pa: u64, sectors: u64, flush: bool, avail: u16, used: u16 }
+
+static mut DISK: u64 = 0
+
+fn disk() -> Option[&'static mut Disk] {
+    // SAFETY: init で設定済み。単一スレッド
+    unsafe { if DISK == 0 { None } else { Some(&mut *(DISK as *mut Disk)) } }
+}
+
+pub fn present() -> bool { disk().is_some() }
+/// 大きさ（512 バイトのセクタの数）
+pub fn sectors() -> u64 { match disk() { Some(d) => d.sectors, None => 0 } }
+
+pub fn init() {
+    let v = match kura_rt.pci.virtio(4162u16) { Some(v) => v, None => return }
+    let common = v.common
+    let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for virtio-blk\n"); return } }
+    // 初期化（virtio 1.0 の 3.1.1）：VERSION_1 と、あれば FLUSH
+    w8(common + 20, 0u8)
+    w8(common + 20, 1u8)
+    w8(common + 20, 3u8)
+    w32(common + 0, 0u32)
+    let f0 = r32(common + 4)
+    let flush = f0 & 512u32 != 0u32
+    w32(common + 8, 1u32)
+    w32(common + 12, 1u32)
+    w32(common + 8, 0u32)
+    w32(common + 12, if flush { 512u32 } else { 0u32 })
+    w8(common + 20, 11u8)
+    if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-blk rejected features\n"); return }
+    w16(common + 22, 0u16)
+    let max = r16(common + 24) as u64
+    let n = if max < QN { max } else { QN }
+    w16(common + 24, n as u16)
+    w64(common + 32, dpa)
+    w64(common + 40, dpa + 1024)
+    w64(common + 48, dpa + 2048)
+    let off = r16(common + 30) as u64
+    w16(common + 28, 1u16)
+    w8(common + 20, 15u8)
+    let sectors = r64(v.devcfg)
+    let d = Disk { common: common, notify: v.notify + off * (v.mult as u64), va: dva, pa: dpa, sectors: sectors, flush: flush, avail: 0, used: 0 }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
+    io.puts("kura_rt: virtio-blk up, ")
+    io.dec(sectors / 2048)
+    io.puts(" MiB\n")
+}
+
+/// 要求を 1 つ出して終わるのを待つ（ヘッダ・データ・状態の 3 つの記述子）。状態 0 なら成功
+fn request(d: &mut Disk, ty: u32, sector: u64, len: usize, write: bool) -> bool {
+    let hdr = d.va + 4096
+    w32(hdr, ty)
+    w32(hdr + 4, 0u32)
+    w64(hdr + 8, sector)
+    let status = d.va + 4096 + 64
+    w8(status, 255u8)
+    let desc = d.va
+    // 0：ヘッダ（デバイスが読む）
+    w64(desc, d.pa + 4096); w32(desc + 8, 16u32); w16(desc + 12, 1u16); w16(desc + 14, 1u16)
+    if len > 0 {
+        // 1：データ（読むときはデバイスが書く）
+        w64(desc + 16, d.pa + MAX_IO as u64); w32(desc + 24, len as u32); w16(desc + 28, if write { 1u16 } else { 3u16 }); w16(desc + 30, 2u16)
+        w64(desc + 32, d.pa + 4096 + 64); w32(desc + 40, 1u32); w16(desc + 44, 2u16); w16(desc + 46, 0u16)
+    } else {
+        w16(desc + 14, 2u16)
+        w16(desc + 12, 1u16)
+        w64(desc + 32, d.pa + 4096 + 64); w32(desc + 40, 1u32); w16(desc + 44, 2u16); w16(desc + 46, 0u16)
+    }
+    let avail = d.va + 1024
+    w16(avail + 4 + 2 * ((d.avail as u64) % QN), 0u16)
+    d.avail = d.avail.wrapping_add(1)
+    w16(avail + 2, d.avail)
+    w16(d.notify, 0u16)
+    let used = d.va + 2048
+    let start = sys.time_ns()
+    while r16(used + 2) == d.used {
+        if sys.time_ns() > start + 30000000000 { io.puts("kura_rt: virtio-blk timeout\n"); return false }
+    }
+    d.used = d.used.wrapping_add(1)
+    r8(status) == 0u8
+}
+
+/// sector から count セクタを読む
+pub fn read(sector: u64, count: u64) -> Option[Vec[u8]] {
+    let d = disk()?
+    if sector + count > d.sectors { return None }
+    let mut out = Vec.new()
+    let mut done = 0u64
+    while done < count {
+        let n = { let left = count - done; let m = (MAX_IO / 512) as u64; if left > m { m } else { left } }
+        if !request(d, T_IN, sector + done, (n * 512) as usize, false) { return None }
+        let base = d.va + MAX_IO as u64
+        // SAFETY: DMA の領域に n セクタ書かれた
+        unsafe { out.extend_from_slice(std.intrinsics.slice_from_raw_parts(base as *const u8, (n * 512) as usize)) }
+        done += n
+    }
+    Some(out)
+}
+
+/// sector から data（512 の倍数）を書く
+pub fn write(sector: u64, data: &[]u8) -> bool {
+    let d = match disk() { Some(d) => d, None => return false }
+    if data.len() % 512 != 0 || sector + (data.len() / 512) as u64 > d.sectors { return false }
+    let mut off = 0usize
+    while off < data.len() {
+        let n = if data.len() - off > MAX_IO { MAX_IO } else { data.len() - off }
+        // SAFETY: DMA の領域の後ろ半分は MAX_IO バイト
+        unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr().add(off), (d.va + MAX_IO as u64) as *mut u8, n) }
+        if !request(d, T_OUT, sector + (off / 512) as u64, n, true) { return false }
+        off += n
+    }
+    true
+}
+
+/// 書いたものをホストのディスクまで届ける（FLUSH がなければ何もしない）
+pub fn flush() -> bool {
+    let d = match disk() { Some(d) => d, None => return false }
+    if !d.flush { return true }
+    request(d, T_FLUSH, 0, 0, false)
+}

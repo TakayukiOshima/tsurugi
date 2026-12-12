@@ -127,6 +127,56 @@ fn main() {
     check("child resolves anything with *", dns(Some("*"), "localhost").contains("dns localhost=127.0.0.1"))
     check("child cannot resolve other names", dns(Some("example.test"), "localhost").contains("dns localhost=none"))
     check("child without KURA_NET cannot resolve", dns(None, "localhost").contains("dns localhost=none"))
+    persist()
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
+}
+
+/// 起動ごとに変わる中身（seed から決まる n バイト）
+fn pattern(seed: u64, n: usize) -> Vec[u8] {
+    let mut v = Vec.new()
+    let mut x = seed.wrapping_mul(2654435761).wrapping_add(1)
+    while v.len() < n { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); v.push((x >> 33) as u8) }
+    v
+}
+
+/// 永続ストレージ（virtio-blk）：起動の回数を数え、前の起動で書いたものが残っていることを確かめてから、この起動の分を書く。
+/// 大きなファイルを何度も書き直すので、ディスクが小さいと（tools/kura.py persist）途中で領域の切り替えが起きる
+fn persist() {
+    if !kura_rt.store.enabled() { println("RTSMOKE: persist none"); return }
+    let d = "/data/persist"
+    let boot = std.fs.read_to_string("/data/persist/boot").unwrap_or(String.from("0")).trim().parse[u64]().unwrap_or(0) + 1
+    println("RTSMOKE: persist boot {}", boot)
+    if boot > 1 {
+        let prev = boot - 1
+        check("persist: file written by the previous boot", std.fs.read("/data/persist/big.bin").unwrap_or(Vec.new()) == pattern(prev, 300000))
+        check("persist: fd write + sync", std.fs.read_to_string("/data/persist/fd.txt").unwrap_or(String.new()) == format("fd {} ok", prev))
+        check("persist: rename", std.fs.read_to_string("/data/persist/renamed.txt").unwrap_or(String.new()) == format("r{}", prev) && !std.fs.exists("/data/persist/old.txt"))
+        check("persist: remove_dir_all", !std.fs.exists("/data/persist/tree/a/b/f.txt") && !std.fs.is_dir("/data/persist/tree"))
+        check("persist: remove_file", !std.fs.exists("/data/persist/gone.txt"))
+        check("persist: /tmp is not kept", !std.fs.exists("/tmp/persist.txt"))
+        check("persist: moved out of /tmp", std.fs.read_to_string("/data/persist/from-tmp.txt").unwrap_or(String.new()) == format("t{}", prev))
+        check("persist: initrd file overwritten", std.fs.read_to_string("/etc/hello.txt").unwrap_or(String.new()) == format("Kura persisted {}", prev))
+        check("persist: initrd file removed", !std.fs.exists("/etc/delete-me.txt"))
+    }
+    let mut ok = std.fs.create_dir_all(d).is_ok()
+    // 書き直し（最後のものだけが残る）
+    let mut k = 0u64
+    while k < 12 { ok = ok && std.fs.write_bytes("/data/persist/big.bin", pattern(boot * 100 + k, 300000).as_slice()).is_ok(); k += 1 }
+    ok = ok && std.fs.write_bytes("/data/persist/big.bin", pattern(boot, 300000).as_slice()).is_ok()
+    // 開いたファイルへの書込み
+    let f = std.fs.File.open_rw("/data/persist/fd.txt")
+    ok = ok && f.is_ok() && { let f = f.unwrap(); f.write_at(0, b"fd ").is_ok() && f.write_at(3, format("{} ok", boot).as_bytes()).is_ok() && f.sync().is_ok() }
+    // 名前の変更・削除・ディレクトリごとの削除・/tmp
+    let _ = std.fs.remove_file("/data/persist/renamed.txt")
+    ok = ok && std.fs.write("/data/persist/old.txt", format("r{}", boot).as_str()).is_ok() && std.fs.rename("/data/persist/old.txt", "/data/persist/renamed.txt").is_ok()
+    ok = ok && std.fs.write("/data/persist/gone.txt", "x").is_ok() && std.fs.remove_file("/data/persist/gone.txt").is_ok()
+    ok = ok && std.fs.create_dir_all("/data/persist/tree/a/b").is_ok() && std.fs.write("/data/persist/tree/a/b/f.txt", "f").is_ok() && std.fs.remove_dir_all("/data/persist/tree").is_ok()
+    ok = ok && std.fs.create_dir_all("/tmp").is_ok() && std.fs.write("/tmp/persist.txt", "tmp").is_ok()
+    ok = ok && std.fs.write("/tmp/t.txt", format("t{}", boot).as_str()).is_ok() && std.fs.rename("/tmp/t.txt", "/data/persist/from-tmp.txt").is_ok()
+    ok = ok && std.fs.write("/etc/hello.txt", format("Kura persisted {}", boot).as_str()).is_ok()
+    if boot == 1 { ok = ok && std.fs.remove_file("/etc/delete-me.txt").is_ok() }
+    ok = ok && std.fs.write("/data/persist/boot", format("{}", boot).as_str()).is_ok()
+    kura_rt.store.sync()
+    check("persist: writes", ok)
 }

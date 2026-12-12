@@ -1,7 +1,8 @@
 //! メモリ上のファイルシステム。起動時に initrd の rootfs/ 以下を読み込む（rootfs/a/b → /a/b）。
-//! 書き込みはメモリの中だけで、電源を切ると消える（書込み可能なストレージは Kura に未実装）
+//! 変更は store.tsr がディスク（virtio-blk）に記録し、次の起動で読み直す（ディスクがなければメモリの中だけ）
 
 use kura_libos.server
+use kura_rt.store
 use kura_abi.boot
 
 struct Fs {
@@ -12,6 +13,8 @@ struct Fs {
     next_fd: i32
     /// 作業ディレクトリ（相対パスの基準）
     cwd: String
+    /// fd で書いたが、まだ記録していないファイル（sync か close で記録する）
+    dirty: Vec[String]
 }
 
 static mut FS: u64 = 0
@@ -54,10 +57,67 @@ pub fn is_dir(p: &str) -> bool { fs().dirs.contains(&resolve(p)) }
 /// ファイルを置く（途中のディレクトリも作る）
 pub fn put(p: &str, data: &[]u8) {
     let n = resolve(p)
-    mkdirs(parent(n.as_str()).as_str())
-    let _ = fs().files.insert(n, Vec.from_slice(data))
+    raw_put(n.as_str(), data)
+    log_put(n.as_str())
 }
-pub fn remove(p: &str) { let _ = fs().files.remove(&resolve(p)) }
+pub fn remove(p: &str) { let n = resolve(p); if fs().files.remove(&n).is_some() { log(store.OP_DEL, n.as_str(), &[]) } }
+
+// ---------------- 永続化（store.tsr）との間 ----------------
+
+fn log(op: u8, p: &str, rest: &[]u8) { if !store.excluded(p) { store.append(op, store.payload(p, rest).as_slice()) } }
+fn log_put(p: &str) { if store.enabled() && !store.excluded(p) { match fs().files.get(&String.from(p)) { Some(d) => { let d2 = d.clone(); store.append(store.OP_PUT, store.payload(p, d2.as_slice()).as_slice()) }, None => {} } } }
+
+/// 記録を読み直すときに使う（記録しない）
+pub fn raw_put(p: &str, data: &[]u8) { mkdirs(parent(p).as_str()); let _ = fs().files.insert(String.from(p), Vec.from_slice(data)) }
+pub fn raw_remove(p: &str) { let _ = fs().files.remove(&String.from(p)) }
+pub fn raw_mkdir(p: &str) { mkdirs(p) }
+pub fn raw_rename(a: &str, b: &str) { match fs().files.remove(&String.from(a)) { Some(d) => { mkdirs(parent(b).as_str()); let _ = fs().files.insert(String.from(b), d) }, None => {} } }
+pub fn raw_rmtree(p: &str) {
+    let prefix = format("{}/", p)
+    let keys: Vec[String] = { let mut v = Vec.new(); for k in fs().files.keys() { if k.starts_with(prefix.as_str()) || k.as_str() == p { v.push(k.clone()) } }; v }
+    for k in keys.iter() { let _ = fs().files.remove(k) }
+    let mut kept = Vec.new()
+    for d in fs().dirs.iter() { if !(d.starts_with(prefix.as_str()) || d.as_str() == p) || d.as_str() == "/" { kept.push(d.clone()) } }
+    fs().dirs = kept
+}
+
+/// いまの中身を記録の並びにする（切り替えのとき）：initrd の rootfs/ と同じものは書かず、rootfs/ から消えたものは DEL にする
+pub fn snapshot() -> Vec[(u8, Vec[u8])] {
+    let mut out = Vec.new()
+    let orig = initrd_files()
+    for d in fs().dirs.iter() { if d.as_str() != "/" && !store.excluded(d.as_str()) { out.push((store.OP_MKDIR, store.payload(d.as_str(), &[]))) } }
+    let keys: Vec[String] = { let mut v = Vec.new(); for k in fs().files.keys() { v.push(k.clone()) }; v }
+    for k in keys.iter() {
+        if store.excluded(k.as_str()) { continue }
+        let v = fs().files.get(k).unwrap().clone()
+        let same = { let mut s = false; for o in orig.iter() { if o.0 == *k && o.1 == v { s = true } }; s }
+        if !same { out.push((store.OP_PUT, store.payload(k.as_str(), v.as_slice()))) }
+    }
+    for o in orig.iter() { if !fs().files.contains_key(&o.0) { out.push((store.OP_DEL, store.payload(o.0.as_str(), &[]))) } }
+    out
+}
+
+fn initrd_files() -> Vec[(String, Vec[u8])] {
+    let mut v = Vec.new()
+    let n = server.info().initrd_len
+    if n == 0 { return v }
+    // SAFETY: initrd が INITRD_VA に写されている
+    let img = unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+    let cnt = boot.initrd_count(img)
+    let mut k = 0usize
+    while k < cnt {
+        match boot.initrd_entry(img, k) {
+            Some((nl, off, len)) => {
+                let e = 16 + k * 64
+                let name = String.from_utf8_lossy(&img[e..e + nl])
+                if name.starts_with("rootfs/") { v.push((norm(name.slice(6, name.len())), Vec.from_slice(&img[off..off + len]))) }
+            }
+            None => {}
+        }
+        k += 1
+    }
+    v
+}
 /// dir（絶対パス）の下にあるファイルのパスをすべて
 pub fn files_under(dir: &str) -> Vec[String] {
     let d = norm(dir)
@@ -66,7 +126,7 @@ pub fn files_under(dir: &str) -> Vec[String] {
     for k in fs().files.keys() { if k.starts_with(prefix.as_str()) { v.push(k.clone()) } }
     v
 }
-pub fn mkdir_p(p: &str) { mkdirs(resolve(p).as_str()) }
+pub fn mkdir_p(p: &str) { let n = resolve(p); mkdirs(n.as_str()); log(store.OP_MKDIR, n.as_str(), &[]) }
 
 fn parent(p: &str) -> String {
     match p.rfind_slash() { Some(i) => if i == 0 { String.from("/") } else { String.from(p.slice(0, i)) }, None => String.from("/") }
@@ -94,7 +154,7 @@ fn mkdirs(p: &str) {
 }
 
 pub fn init() {
-    let f = Fs { files: HashMap.new(), dirs: Vec.from_slice(&[String.from("/")]), open: Vec.new(), next_fd: 100, cwd: String.from("/") }
+    let f = Fs { files: HashMap.new(), dirs: Vec.from_slice(&[String.from("/")]), open: Vec.new(), next_fd: 100, cwd: String.from("/"), dirty: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { FS = std.boxed.Box.into_raw(std.boxed.Box.new(f)) as u64 }
     let n = server.info().initrd_len
@@ -146,7 +206,8 @@ fn write_file(path: *const u8, path_len: usize, data: *const u8, len: usize) -> 
     if !fs().dirs.contains(&parent(p.as_str())) { return -1 }
     // SAFETY: data は len バイト
     let d = Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts(data, len) })
-    let _ = fs().files.insert(p, d)
+    let _ = fs().files.insert(p.clone(), d)
+    log_put(p.as_str())
     0
 }
 
@@ -166,20 +227,31 @@ extern "C" fn tsr_create_dir_all(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
     if fs().files.contains_key(&p) { return -1 }
     mkdirs(p.as_str())
+    log(store.OP_MKDIR, p.as_str(), &[])
     0
 }
 
 @export
 extern "C" fn tsr_remove_file(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
-    match fs().files.remove(&p) { Some(_) => 0, None => -1 }
+    match fs().files.remove(&p) { Some(_) => { log(store.OP_DEL, p.as_str(), &[]); 0 }, None => -1 }
 }
 
 @export
 extern "C" fn tsr_rename_file(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> i32 {
     let a = path_of(from, from_len)
     let b = path_of(to, to_len)
-    match fs().files.remove(&a) { Some(d) => { let _ = fs().files.insert(b, d); 0 }, None => -1 }
+    match fs().files.remove(&a) {
+        Some(d) => {
+            let _ = fs().files.insert(b.clone(), d)
+            // 書かない場所との間の移動は、消すか置くかにする
+            if store.excluded(a.as_str()) { log_put(b.as_str()) }
+            else if store.excluded(b.as_str()) { log(store.OP_DEL, a.as_str(), &[]) }
+            else { log(store.OP_RENAME, a.as_str(), store.payload(b.as_str(), &[]).as_slice()) }
+            0
+        }
+        None => -1,
+    }
 }
 
 /// ディレクトリの直下の項目（種別＋名前＋NUL の並び）
@@ -208,12 +280,8 @@ extern "C" fn tsr_read_dir(path: *const u8, path_len: usize, out_len: *mut usize
 @export
 extern "C" fn tsr_remove_dir_all(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
-    let prefix = format("{}/", p)
-    let keys: Vec[String] = { let mut v = Vec.new(); for k in fs().files.keys() { if k.starts_with(prefix.as_str()) || *k == p { v.push(k.clone()) } }; v }
-    for k in keys.iter() { let _ = fs().files.remove(k) }
-    let mut kept = Vec.new()
-    for d in fs().dirs.iter() { if !(d.starts_with(prefix.as_str()) || *d == p) || d.as_str() == "/" { kept.push(d.clone()) } }
-    fs().dirs = kept
+    raw_rmtree(p.as_str())
+    log(store.OP_RMTREE, p.as_str(), &[])
     0
 }
 
@@ -233,6 +301,7 @@ extern "C" fn tsr_file_open(path: *const u8, path_len: usize, mode: i32) -> i32 
     if !fs().files.contains_key(&p) {
         if mode == 0 || !fs().dirs.contains(&parent(p.as_str())) { return -1 }
         let _ = fs().files.insert(p.clone(), Vec.new())
+        if !fs().dirty.contains(&p) { fs().dirty.push(p.clone()) }
     }
     let fd = fs().next_fd
     fs().next_fd += 1
@@ -261,7 +330,20 @@ extern "C" fn tsr_file_write_at(fd: i32, buf: *const u8, len: usize, off: u64) -
     let src = unsafe { std.intrinsics.slice_from_raw_parts(buf, len) }
     let mut i = 0usize
     while i < len { d[off as usize + i] = src[i]; i += 1 }
+    if !fs().dirty.contains(&p) { fs().dirty.push(p) }
     len as i64
+}
+
+/// fd で書いたものを記録する
+fn flush_fd(fd: i32) {
+    match fd_path(fd) {
+        Some(p) => {
+            let f = fs()
+            let mut i = 0usize
+            while i < f.dirty.len() { if f.dirty[i] == p { let _ = f.dirty.remove(i); log_put(p.as_str()) } else { i += 1 } }
+        }
+        None => {}
+    }
 }
 
 @export
@@ -269,9 +351,10 @@ extern "C" fn tsr_file_len(fd: i32) -> i64 {
     match fd_path(fd) { Some(p) => match fs().files.get(&p) { Some(d) => d.len() as i64, None => -1 }, None => -1 }
 }
 @export
-extern "C" fn tsr_file_sync(fd: i32) -> i32 { let _ = fd; 0 }
+extern "C" fn tsr_file_sync(fd: i32) -> i32 { flush_fd(fd); store.sync(); 0 }
 @export
 extern "C" fn tsr_file_close(fd: i32) -> i32 {
+    flush_fd(fd)
     let f = fs()
     let mut i = 0usize
     while i < f.open.len() { if f.open[i].0 == fd { let _ = f.open.remove(i); return 0 }; i += 1 }

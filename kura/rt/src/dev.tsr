@@ -5,9 +5,9 @@ use kura_libos.{inv, server}
 use kura_abi
 
 const DEV_VA: u64 = 0x0000_5000_0000_0000
-const DMA_VA: u64 = 0x0000_5100_0000_0000
 
 static mut NEXT_SLOT: u64 = 64
+static mut NEXT_DMA: u64 = 0x0000_5100_0000_0000
 static mut NEXT_VA: u64 = 0x0000_5000_0000_0000
 
 pub fn available() -> bool { server.info().dev_count > 0 }
@@ -63,8 +63,11 @@ pub fn dma_region() -> Option[(u64, u64)] {
     let slot = take_slot()
     if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 21, server.S_CNODE, slot, 1) != kura_abi.OK { return None }
     let pa = inv.frame_address(slot)?
-    if !map_at(slot, DMA_VA, kura_abi.MAP_RW) { return None }
-    Some((DMA_VA, pa))
+    // ドライバごとに別の 2 MiB（virtio-net と virtio-blk）
+    // SAFETY: 単一スレッド
+    let va = unsafe { let v = NEXT_DMA; NEXT_DMA += 0x20_0000; v }
+    if !map_at(slot, va, kura_abi.MAP_RW) { return None }
+    Some((va, pa))
 }
 
 pub fn r8(a: u64) -> u8 {
@@ -91,4 +94,5 @@ pub fn w32(a: u64, v: u32) {
     // SAFETY: 同上
     unsafe { std.atomic.write_volatile(a as *mut u32, v) }
 }
+pub fn r64(a: u64) -> u64 { (r32(a) as u64) | ((r32(a + 4) as u64) << 32) }
 pub fn w64(a: u64, v: u64) { w32(a, (v & 4294967295u64) as u32); w32(a + 4, (v >> 32) as u32) }

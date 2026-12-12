@@ -140,6 +140,16 @@ python3 kura/tests/tsumugi/e2e.py
 python3 kura/tests/net6/run.py
 ```
 
+```bash
+python3 kura/tools/kura.py persist
+```
+
+**永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
+Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
+サーバは policy.toml の `devices = true` で virtio-blk を使います。Tsumugi のノードの鍵・入れたアプリ・アプリのデータは再起動後も残ります。
+`persist` は新しい 8 MiB のディスクで `rtsmoke` を 3 回起動し、毎回、前の起動で書いたもの（書き直したファイル・開いたファイルへの書込み・名前の変更・削除・ディレクトリごとの削除・
+initrd のファイルの上書きと削除・/tmp から移したもの）が残り、/tmp の下が残らないことと、領域の切り替えが起きても残ることを確かめます。
+
 `net6/run.py` は 2 台の Kura を仮想の Ethernet（QEMU の `-netdev socket`）でつなぎ、IPv6 の近隣探索・UDP（グローバルとリンクローカル）・TCP（200 KB の往復）を確かめます
 （この環境のホストは IPv6 を使えないため、ホストとの間ではなく Kura どうしで試します）。IPv6 のループバック（`::1`、子プロセスからも）は `smoke` が確かめます。
 
@@ -149,12 +159,15 @@ python3 kura/tests/net6/run.py
 外部通信の権限を足す改修・付与と、Kura の上のアプリが宣言した名前を DNS で引き（試験用の DNS サーバ）、ホストの UDP サーバ・TCP サーバとやり取りする（50 KB 送って 100 KB 受け取る。宣言していない名前は引かず、宣言していない宛先は拒否）、
 TLS 1.3 のサーバ（試験用の CA から中間の CA を経た RSA の証明書）とやり取りする（信頼されない証明書は拒否）、
 HTTP と HTTPS で Web のページを取る（chunked、http から https への転送。宣言していない名前は拒否）、WebSocket（ws と wss）で 1 往復する、HTTP/2 のサーバ（ALPN で h2）から取る（転送を含む。HTTP/1.1 だけのサーバには HTTP/1.1。ホストに Python の h2 があるとき）、
-HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行までを確かめます。
+HTTP/3 のサーバ（QUIC、UDP）から取る（転送を含む。ホストに Python の aioquic があるとき）→ 新しいアプリの作成と実行 → 同じディスク（virtio-blk）で起動し直し、ノードの ID・入れたアプリ・アプリのデータが残っていることまでを確かめます。
 
 | 層 | 内容 |
 |---|---|
-| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
+| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装） |
 | `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す。受信・送信はポーリング |
+| `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。virtio-net と virtio-blk が使う |
+| `rt/src/blk.tsr` | virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング） |
+| `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する |
 | `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
 | `rt/src/tcp.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序どおりの受信（順序の違うものは捨てて ACK）、go-back-N の再送（再送時間は 2 倍ずつ、8 回で諦める）、FIN・RST。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
 | `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`、既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
@@ -227,7 +240,8 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - 子プロセスは一度に 1 つだけ動きます。名前の解決に /etc/hosts や検索ドメインはありません
 - IPv6 のアドレスは固定（接頭辞＋EUI-64）で、ルータ広告（SLAAC）や DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
 - TCP は順序の違うセグメントを捨てる（再送を待つ）ため、損失の多い回線では遅くなります。輻輳制御はなく、送る量は相手の窓（最大 64 KiB）で決まります
-- ファイルシステムは RAM 上だけで、再起動で消えます（鍵も起動のたびに作り直されます）
+- ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）。保存するデータは暗号化せず、マスター鍵も TPM で封印せずにディスクに置きます
+- ディスクへの書込みは 1 つずつ同期して行い、flush するまではホストのキャッシュにあります（flush の前に電源が切れると、最後の数件の変更は失われることがあります）
 - コンソールはデバッグ用の syscall で、ドライバは Tsumugi のサーバの中にあります（専用のネットワークサーバ・ドライバサーバに分けるのは今後）
 - 割込みを使わずポーリングで待つため、待っている間も CPU を使います
 
@@ -247,6 +261,6 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、virtio-blk のドライバと TCP、ネットワークのドライバの専用サーバへの分離、
+SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、ネットワークとディスクのドライバの専用サーバへの分離、保存データの暗号化と TPM での鍵の封印、
 子プロセスの同時実行、ルータ広告による IPv6 のアドレスの設定、TCP の輻輳制御と順序の違うセグメントの保持、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

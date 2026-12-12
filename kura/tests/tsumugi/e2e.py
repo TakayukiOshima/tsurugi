@@ -495,6 +495,8 @@ def main():
     if not os.path.exists(LINUX_EXE):
         subprocess.run([TSR, "build"], cwd=os.path.join(ROOT, "apps", "tsumugi"), check=True)
     tmp = tempfile.mkdtemp(prefix="tsumugi-kura-")
+    # 永続ディスクは新しく作る（最後に同じディスクで起動し直し、残っていることを確かめる）
+    os.environ["KURA_DISK"] = os.path.join(tmp, "disk.img")
     vm = Proc("kura", kura.qemu_cmd())
     lin = None
     try:
@@ -624,6 +626,19 @@ def main():
         print("ok   create: new app on Kura, build delegated, runs on Kura", flush=True)
         vm.send("/status", slow=True)
         vm.expect(r"\[status\] id=\w+ .* peers=1", 60)
+        # 起動し直す（同じディスク）：ノードの鍵・入れたアプリ・アプリのデータが残っている
+        vm.close()
+        vm.p.wait()
+        lin.close()
+        lin = None
+        vm = Proc("kura", kura.qemu_cmd())
+        vm.expect(r"kura_rt: persistent store loaded \(\d+ records", 600)
+        vm.expect(r"\[ready\] id=%s port=47100" % kura_id, 600)
+        vm.send("/call memo.count_notes()", slow=True)
+        vm.expect(r"\[ok\] memo\.count_notes\(\) => 1", 120)
+        vm.send('/call note.add_note(text="y")', slow=True)
+        vm.expect(r"\[ok\] note\.add_note\(.*\) => 2", 120)
+        print("ok   persist: after a reboot on the same virtio-blk disk, the node keeps its id, installed apps and their data", flush=True)
         print("PASSED", flush=True)
     except BaseException:
         vm.dump()

@@ -36,6 +36,9 @@ extern "C" fn _start(info: u64) -> ! {
     } else {
         kura_rt.sys.init_args()
         kura_rt.netclient.init()
+        // ディスクがあれば、前回までのファイルを読み直す
+        kura_rt.blk.init()
+        kura_rt.store.load()
     }
     // SAFETY: tsr_main はコンパイラが main から作る入口
     let code = unsafe { tsr_main() }

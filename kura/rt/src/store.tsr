@@ -1,0 +1,272 @@
+//! 永続化：RAM のファイルシステム（fs.tsr）の変更を virtio-blk のディスクに追記の記録（ログ）として書き、起動のときに読み直す。
+//!
+//! ディスクの配置（512 バイトのセクタ）：0 と 1 に同じ superblock（世代・使っている領域・領域の大きさ・検査和）、
+//! 2048 セクタ（1 MiB）から 2 つの領域 A・B。使っている領域の先頭から記録が並ぶ。記録は
+//! 「印 KREC・世代の下位 32 ビット・中身の長さ・種類・中身・SHA-256 の先頭 8 バイト」で、世代が違うか検査和が合わない所で終わる
+//! （書いている途中で止まった最後の記録は捨てられる）。領域がいっぱいになったら、いまの中身（initrd の rootfs/ と違うものだけ）を
+//! もう一方の領域に書き、flush してから superblock を 0・1 の順に書き換える（どちらかが壊れても、世代の大きい正しい方を使う）。
+//! /tmp の下は書かない。flush は 32 件ごと・ファイルの sync・切り替えのとき
+
+use kura_libos.io
+use kura_rt.blk
+
+const SB_MAGIC: u64 = 0x3130534641525543
+const REC_MAGIC: u32 = 0x4345524B
+const AREA0: u64 = 2048
+const REC_HDR: usize = 13
+pub const OP_PUT: u8 = 1
+pub const OP_DEL: u8 = 2
+pub const OP_MKDIR: u8 = 3
+pub const OP_RMTREE: u8 = 4
+pub const OP_RENAME: u8 = 5
+
+// ---------------- 形式（ディスクを使わない部分。ホストで試験する） ----------------
+
+fn put32(v: &mut Vec[u8], x: u32) { v.push(x as u8); v.push((x >> 8) as u8); v.push((x >> 16) as u8); v.push((x >> 24) as u8) }
+fn put64(v: &mut Vec[u8], x: u64) { put32(v, x as u32); put32(v, (x >> 32) as u32) }
+fn get32(b: &[]u8, i: usize) -> u32 { (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24) }
+fn get64(b: &[]u8, i: usize) -> u64 { (get32(b, i) as u64) | ((get32(b, i + 4) as u64) << 32) }
+fn check8(b: &[]u8) -> u64 { let h = kura_crypto.sha256.hash(b); get64(&h, 0) }
+
+pub fn encode_sb(gen: u64, active: u64, area_sectors: u64) -> Vec[u8] {
+    let mut v = Vec.new()
+    put64(&mut v, SB_MAGIC)
+    put64(&mut v, gen)
+    put64(&mut v, active)
+    put64(&mut v, area_sectors)
+    let c = check8(v.as_slice())
+    put64(&mut v, c)
+    while v.len() < 512 { v.push(0u8) }
+    v
+}
+
+/// (世代, 使っている領域, 領域の大きさ)。壊れていれば None
+pub fn decode_sb(b: &[]u8) -> Option[(u64, u64, u64)] {
+    if b.len() < 40 || get64(b, 0) != SB_MAGIC || check8(&b[0..32]) != get64(b, 32) { return None }
+    let active = get64(b, 16)
+    if active > 1 { return None }
+    Some((get64(b, 8), active, get64(b, 24)))
+}
+
+pub fn encode_record(gen: u64, op: u8, payload: &[]u8) -> Vec[u8] {
+    let mut v = Vec.new()
+    put32(&mut v, REC_MAGIC)
+    put32(&mut v, gen as u32)
+    put32(&mut v, payload.len() as u32)
+    v.push(op)
+    v.extend_from_slice(payload)
+    let c = check8(v.as_slice())
+    put64(&mut v, c)
+    v
+}
+
+/// 記録を 1 つ読む：(種類, 中身, 次の位置)。足りなければ Ok(None)、正しい記録でなければ Err（ログの終わり）
+pub fn decode_record(b: &[]u8, pos: usize, gen: u64) -> Result[Option[(u8, Vec[u8], usize)], ()] {
+    if pos + REC_HDR > b.len() { return Ok(None) }
+    if get32(b, pos) != REC_MAGIC || get32(b, pos + 4) != gen as u32 { return Err(()) }
+    let n = get32(b, pos + 8) as usize
+    if n > 268435456 { return Err(()) }
+    let end = pos + REC_HDR + n + 8
+    if end > b.len() { return Ok(None) }
+    if check8(&b[pos..pos + REC_HDR + n]) != get64(b, pos + REC_HDR + n) { return Err(()) }
+    Ok(Some((b[pos + 12], Vec.from_slice(&b[pos + REC_HDR..pos + REC_HDR + n]), end)))
+}
+
+/// 中身：パスと（PUT なら）データ、RENAME なら 2 つのパス
+pub fn payload(a: &str, b: &[]u8) -> Vec[u8] {
+    let mut v = Vec.new()
+    put32(&mut v, a.len() as u32)
+    v.extend_from_slice(a.as_bytes())
+    v.extend_from_slice(b)
+    v
+}
+
+pub fn split_payload(p: &[]u8) -> Option[(String, Vec[u8])] {
+    if p.len() < 4 { return None }
+    let n = get32(p, 0) as usize
+    if 4 + n > p.len() { return None }
+    Some((String.from_utf8_lossy(&p[4..4 + n]), Vec.from_slice(&p[4 + n..p.len()])))
+}
+
+// ---------------- ディスク ----------------
+
+struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool }
+
+static mut STORE: u64 = 0
+
+fn st() -> Option[&'static mut Store] {
+    // SAFETY: load で設定済み。単一スレッド
+    unsafe { if STORE == 0 { None } else { Some(&mut *(STORE as *mut Store)) } }
+}
+
+pub fn enabled() -> bool { match st() { Some(s) => !s.broken, None => false } }
+
+fn area_start(s: &Store, a: u64) -> u64 { AREA0 + a * s.area_sectors }
+
+/// 書かない場所（/tmp の下）
+pub fn excluded(p: &str) -> bool { p == "/tmp" || p.starts_with("/tmp/") }
+
+fn write_sb(gen: u64, active: u64, area_sectors: u64) -> bool {
+    let sb = encode_sb(gen, active, area_sectors)
+    blk.write(0, sb.as_slice()) && blk.flush() && blk.write(1, sb.as_slice()) && blk.flush()
+}
+
+/// 起動のとき：ディスクがあれば記録を読み直して fs に当てる（なければ RAM だけで動く）
+pub fn load() {
+    if !blk.present() { return }
+    let total = blk.sectors()
+    if total < 8192 { io.puts("kura_rt: disk too small for persistence (need 4 MiB)\n"); return }
+    let area_sectors = (total - AREA0) / 2
+    let a = blk.read(0, 1).unwrap_or(Vec.new())
+    let b = blk.read(1, 1).unwrap_or(Vec.new())
+    let mut best: Option[(u64, u64, u64)] = None
+    for x in [decode_sb(a.as_slice()), decode_sb(b.as_slice())].iter() {
+        match x { Some(sb) => { if sb.2 == area_sectors && (best.is_none() || sb.0 > best.unwrap().0) { best = Some(*sb) } }, None => {} }
+    }
+    let (gen, active) = match best {
+        Some(sb) => (sb.0, sb.1),
+        None => {
+            // 新しいディスク：初期化する
+            if !write_sb(1, 0, area_sectors) { io.puts("kura_rt: cannot format disk\n"); return }
+            io.puts("kura_rt: formatted persistent store\n")
+            (1, 0)
+        }
+    }
+    let s = Store { gen: gen, active: active, area_sectors: area_sectors, end: 0, tail: Vec.new(), unsynced: 0, replaying: true, broken: false }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { STORE = std.boxed.Box.into_raw(std.boxed.Box.new(s)) as u64 }
+    let s = st().unwrap()
+    // 記録を 1 MiB ずつ読み、そろったものから当てる
+    let start = area_start(s, active)
+    let mut buf = Vec[u8].new()
+    let mut base = 0u64
+    let mut read_off = 0u64
+    let mut n = 0u64
+    loop {
+        let mut progressed = true
+        while progressed {
+            progressed = false
+            match decode_record(buf.as_slice(), 0, gen) {
+                Ok(Some((op, p, next))) => { apply(op, p.as_slice()); n += 1; base += next as u64; buf.drain_front(next); progressed = true }
+                Ok(None) => {}
+                Err(()) => { read_off = area_sectors * 512 }
+            }
+        }
+        if read_off >= area_sectors * 512 { break }
+        let chunk = { let left = area_sectors - read_off / 512; if left > 2048 { 2048 } else { left } }
+        match blk.read(start + read_off / 512, chunk) { Some(d) => buf.extend_from_slice(d.as_slice()), None => break }
+        read_off += chunk * 512
+    }
+    s.end = base
+    let tail_start = (base / 512) * 512
+    s.tail = match blk.read(start + tail_start / 512, 1) { Some(d) => Vec.from_slice(&d.as_slice()[0..(base - tail_start) as usize]), None => Vec.new() }
+    s.replaying = false
+    io.puts("kura_rt: persistent store loaded (")
+    io.dec(n)
+    io.puts(" records, generation ")
+    io.dec(gen)
+    io.puts(")\n")
+}
+
+fn apply(op: u8, p: &[]u8) {
+    let (a, rest) = match split_payload(p) { Some(x) => x, None => return }
+    if op == OP_PUT { kura_rt.fs.raw_put(a.as_str(), rest.as_slice()) }
+    else if op == OP_DEL { kura_rt.fs.raw_remove(a.as_str()) }
+    else if op == OP_MKDIR { kura_rt.fs.raw_mkdir(a.as_str()) }
+    else if op == OP_RMTREE { kura_rt.fs.raw_rmtree(a.as_str()) }
+    else if op == OP_RENAME { match split_payload(rest.as_slice()) { Some((b, _)) => kura_rt.fs.raw_rename(a.as_str(), b.as_str()), None => {} } }
+}
+
+/// 記録を足す（領域が足りなければ切り替えてから）
+pub fn append(op: u8, p: &[]u8) {
+    let s = match st() { Some(s) => s, None => return }
+    if s.replaying || s.broken { return }
+    let rec = encode_record(s.gen, op, p)
+    if s.end + rec.len() as u64 > s.area_sectors * 512 {
+        // いまの fs の中身はこの記録を当てた後のものなので、切り替えればこの記録は要らない
+        compact()
+        return
+    }
+    let first = s.end / 512
+    let mut data = s.tail.clone()
+    data.extend_from_slice(rec.as_slice())
+    let new_end = s.end + rec.len() as u64
+    let keep = (new_end % 512) as usize
+    let tail = Vec.from_slice(&data.as_slice()[data.len() - keep..data.len()])
+    while data.len() % 512 != 0 { data.push(0u8) }
+    if !blk.write(area_start(s, s.active) + first, data.as_slice()) { s.broken = true; io.puts("kura_rt: disk write failed; persistence stopped\n"); return }
+    s.end = new_end
+    s.tail = tail
+    s.unsynced += 1
+    if s.unsynced >= 32 { sync() }
+}
+
+pub fn sync() {
+    match st() { Some(s) => { if s.unsynced > 0 && !s.broken { let _ = blk.flush(); s.unsynced = 0 } }, None => {} }
+}
+
+/// いまの中身をもう一方の領域に書いて切り替える
+pub fn compact() {
+    let s = match st() { Some(s) => s, None => return }
+    let gen = s.gen + 1
+    let other = 1 - s.active
+    let start = area_start(s, other)
+    let limit = s.area_sectors * 512
+    let mut out = Vec[u8].new()
+    let mut written = 0u64
+    let mut ok = true
+    let recs = kura_rt.fs.snapshot()
+    let mut i = 0usize
+    while i < recs.len() && ok {
+        let r = encode_record(gen, recs[i].0, recs[i].1.as_slice())
+        if written + out.len() as u64 + r.len() as u64 > limit { ok = false; break }
+        out.extend_from_slice(r.as_slice())
+        // 1 MiB ずつ書く
+        if out.len() >= 1048576 {
+            let full = (out.len() / 512) * 512
+            if !blk.write(start + written / 512, &out.as_slice()[0..full]) { ok = false; break }
+            written += full as u64
+            out.drain_front(full)
+        }
+        i += 1
+    }
+    if !ok { s.broken = true; io.puts("kura_rt: disk full; persistence stopped (the RAM file system keeps working)\n"); return }
+    let end = written + out.len() as u64
+    let keep = out.len() % 512
+    let tail = Vec.from_slice(&out.as_slice()[out.len() - keep..out.len()])
+    while out.len() % 512 != 0 { out.push(0u8) }
+    // 古い記録が続きに見えないよう、次のセクタを空にしておく
+    out.extend_from_slice(Vec.repeat_value(0u8, 512).as_slice())
+    if (!out.is_empty() && !blk.write(start + written / 512, out.as_slice())) || !blk.flush() || !write_sb(gen, other, s.area_sectors) {
+        s.broken = true
+        io.puts("kura_rt: disk write failed; persistence stopped\n")
+        return
+    }
+    s.gen = gen
+    s.active = other
+    s.end = end
+    s.tail = tail
+    s.unsynced = 0
+}
+
+@test
+fn formats() {
+    let sb = encode_sb(7, 1, 1000)
+    assert(sb.len() == 512 && decode_sb(sb.as_slice()) == Some((7, 1, 1000)))
+    let mut bad = sb.clone()
+    bad[9] ^= 1u8
+    assert(decode_sb(bad.as_slice()).is_none())
+    let mut log = encode_record(3, OP_PUT, payload("/a/b", b"hello").as_slice())
+    log.extend_from_slice(encode_record(3, OP_DEL, payload("/c", &[]).as_slice()).as_slice())
+    let (op, p, next) = decode_record(log.as_slice(), 0, 3).unwrap().unwrap()
+    assert(op == OP_PUT && split_payload(p.as_slice()).unwrap() == (String.from("/a/b"), Vec.from_slice(b"hello")))
+    let (op2, _, end) = decode_record(log.as_slice(), next, 3).unwrap().unwrap()
+    assert(op2 == OP_DEL && end == log.len())
+    // 世代の違う記録・壊れた記録・途中で切れた記録
+    assert(decode_record(log.as_slice(), 0, 4).is_err())
+    let mut torn = log.clone()
+    torn[next + 14] ^= 1u8
+    assert(decode_record(torn.as_slice(), next, 3).is_err())
+    assert(decode_record(&log.as_slice()[0..next + 5], next, 3).unwrap().is_none())
+    assert(excluded("/tmp/x") && !excluded("/tmpx") && !excluded("/tsumugi/core/keys"))
+}

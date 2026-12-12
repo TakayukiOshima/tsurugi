@@ -22,4 +22,6 @@ stack_mib = 8
 # 子プロセス（rootfs/bin/rtchild）を作る
 spawn_mib = 64
 initrd = true
+# 永続ディスク（virtio-blk）を使う
+devices = true
 caps = []
