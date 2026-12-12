@@ -1,0 +1,179 @@
+//! 変異による試験（fuzzing）の道具。外部から届くデータを読む部分（パーサ）に、正しい入力を少しずつ壊したものを
+//! 大量に与え、パニック（範囲外の添字・あふれ・無限の割当て）が起きないことを確かめる。
+//!
+//! - 乱数は種から決まる（同じ種なら同じ入力の列）。失敗したら、パニックのフックが対象・回数・入力（16 進）を表示する
+//! - 回数は環境変数 P2P_FUZZ_ITERS（既定 2000）、種は P2P_FUZZ_SEED（既定 1）。CI では既定、手元では大きくして回す
+//!
+//! ```tsurugi
+//! fuzz.run("x509", &seeds, 4096, |b: &[]u8| { let _ = x509.parse(b) })
+//! ```
+
+/// xorshift64*（暗号用ではない）
+pub struct Rng { s: u64 }
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng { Rng { s: if seed == 0 { 0x9e3779b97f4a7c15u64 } else { seed } } }
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.s
+        x ^= x >> 12
+        x ^= x << 25
+        x ^= x >> 27
+        self.s = x
+        x.wrapping_mul(0x2545f4914f6cdd1du64)
+    }
+    /// 0..n（n > 0）
+    pub fn below(&mut self, n: usize) -> usize { if n == 0 { 0 } else { (self.next() % (n as u64)) as usize } }
+    pub fn chance(&mut self, k: usize) -> bool { self.below(k) == 0 }
+}
+
+const INTERESTING: [12]u64 = [0, 1, 2, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0xffffffff, 0x40]
+
+/// seed を 1〜4 回変異させる（長さは max_len まで）
+pub fn mutate(rng: &mut Rng, seed: &[]u8, max_len: usize) -> Vec[u8] {
+    let mut v = Vec.from_slice(seed)
+    let n = 1 + rng.below(4)
+    let mut k = 0usize
+    while k < n {
+        let op = rng.below(10)
+        let len = v.len()
+        if op == 0 && len > 0 {
+            // 1 ビット反転
+            let i = rng.below(len)
+            v[i] ^= (1u8 << (rng.below(8) as u8))
+        } else if op == 1 && len > 0 {
+            // 1 バイトを乱数か特別な値に
+            let i = rng.below(len)
+            v[i] = if rng.chance(2) { rng.next() as u8 } else { INTERESTING[rng.below(12)] as u8 }
+        } else if op == 2 && len >= 2 {
+            // 2 バイト（ビッグエンディアンの長さの欄）を特別な値か、前後に少しずらす
+            let i = rng.below(len - 1)
+            let cur = ((v[i] as u64) << 8) | (v[i + 1] as u64)
+            let x = match rng.below(3) { 0 => INTERESTING[rng.below(12)], 1 => cur.wrapping_add(1 + rng.below(16) as u64), _ => cur.wrapping_sub(1 + rng.below(16) as u64) }
+            v[i] = (x >> 8) as u8
+            v[i + 1] = x as u8
+        } else if op == 3 && len >= 4 {
+            let i = rng.below(len - 3)
+            let x = INTERESTING[rng.below(12)]
+            v[i] = (x >> 24) as u8; v[i + 1] = (x >> 16) as u8; v[i + 2] = (x >> 8) as u8; v[i + 3] = x as u8
+        } else if op == 4 && len > 0 {
+            // 末尾を切る
+            v.truncate(rng.below(len))
+        } else if op == 5 && len > 0 {
+            // 範囲を消す
+            let a = rng.below(len)
+            let b = a + rng.below(len - a + 1)
+            let mut w = Vec.from_slice(&v.as_slice()[0..a])
+            w.extend_from_slice(&v.as_slice()[b..len])
+            v = w
+        } else if op == 6 {
+            // 乱数のバイトを差し込む
+            let at = rng.below(len + 1)
+            let m = 1 + rng.below(8)
+            let mut w = Vec.from_slice(&v.as_slice()[0..at])
+            let mut j = 0usize
+            while j < m { w.push(rng.next() as u8); j += 1 }
+            w.extend_from_slice(&v.as_slice()[at..len])
+            v = w
+        } else if op == 7 && len > 0 {
+            // 一部を複製して差し込む
+            let a = rng.below(len)
+            let b = a + rng.below(if len - a < 64 { len - a } else { 64 }) + 1
+            let at = rng.below(len + 1)
+            let piece = Vec.from_slice(&v.as_slice()[a..b])
+            let mut w = Vec.from_slice(&v.as_slice()[0..at])
+            w.extend_from_slice(piece.as_slice())
+            w.extend_from_slice(&v.as_slice()[at..len])
+            v = w
+        } else if op == 8 && len > 0 {
+            // 1 バイトを足し引きする
+            let i = rng.below(len)
+            v[i] = if rng.chance(2) { v[i].wrapping_add(1 + rng.below(4) as u8) } else { v[i].wrapping_sub(1 + rng.below(4) as u8) }
+        } else {
+            // まったくの乱数（短い）
+            if rng.chance(8) {
+                let m = rng.below(64)
+                v = Vec.new()
+                let mut j = 0usize
+                while j < m { v.push(rng.next() as u8); j += 1 }
+            }
+        }
+        k += 1
+    }
+    if v.len() > max_len { v.truncate(max_len) }
+    v
+}
+
+pub fn iterations() -> u64 {
+    match std.env.var("P2P_FUZZ_ITERS") { Some(s) => s.parse[u64]().unwrap_or(2000), None => 2000 }
+}
+pub fn base_seed() -> u64 {
+    match std.env.var("P2P_FUZZ_SEED") { Some(s) => s.parse[u64]().unwrap_or(1), None => 1 }
+}
+
+// 失敗したときに表示するための、いま試している入力
+static mut CUR_NAME_PTR: usize = 0
+static mut CUR_NAME_LEN: usize = 0
+static mut CUR_PTR: usize = 0
+static mut CUR_LEN: usize = 0
+static mut CUR_ITER: u64 = 0
+
+fn hook(info: &std.panic.PanicInfo) {
+    eprintln("panic at {}: {}", info.location, info.message)
+    // SAFETY: 試験の実行中だけ、run の中の生きている文字列と入力を指す
+    unsafe {
+        if CUR_NAME_LEN > 0 {
+            let nb: &[]u8 = std.intrinsics.slice_from_raw_parts(CUR_NAME_PTR as *const u8, CUR_NAME_LEN)
+            let input: &[]u8 = std.intrinsics.slice_from_raw_parts(CUR_PTR as *const u8, CUR_LEN)
+            let hx = if CUR_LEN == 0 { String.new() } else { p2p_core.crypto.hex(input) }
+            eprintln("fuzz {} iteration {} (P2P_FUZZ_SEED={}) input {}", String.from_utf8_lossy(nb), CUR_ITER, base_seed(), hx)
+        }
+    }
+}
+
+/// seeds を変異させた入力を f に与える。f はどんな入力でもパニックしてはならない（エラーを返すのはよい）。
+/// 元の種そのもの・空の入力も試す
+pub fn run[F: Fn(&[]u8)](name: &str, seeds: &Vec[Vec[u8]], max_len: usize, f: F) {
+    std.panic.set_hook(hook)
+    let mut rng = Rng.new(base_seed() ^ p2p_core.crypto.sha256(name.as_bytes())[0] as u64 ^ ((name.len() as u64) << 32))
+    // SAFETY: name は run の間ずっと生きている
+    unsafe { CUR_NAME_PTR = name.as_ptr() as usize; CUR_NAME_LEN = name.len() }
+    let n = iterations()
+    let mut i = 0u64
+    while i < n + (seeds.len() as u64) + 1 {
+        let input = if i == 0 { Vec.new() } else if i <= seeds.len() as u64 { seeds[(i - 1) as usize].clone() } else {
+            let s = &seeds[rng.below(seeds.len())]
+            // ときどき、前の変異の結果をさらに変異させる
+            mutate(&mut rng, s.as_slice(), max_len)
+        }
+        // SAFETY: input は f の呼出しのあいだ生きている
+        unsafe { CUR_PTR = input.as_ptr() as usize; CUR_LEN = input.len(); CUR_ITER = i }
+        f(input.as_slice())
+        i += 1
+    }
+    unsafe { CUR_PTR = 0; CUR_LEN = 0; CUR_NAME_LEN = 0 }
+}
+
+/// 16 進の入力（失敗の表示から写したもの）を再現する
+pub fn from_hex(s: &str) -> Vec[u8] { p2p_core.crypto.unhex(s).unwrap_or(Vec.new()) }
+
+@test
+fn mutation_is_deterministic_and_bounded() {
+    let mut a = Rng.new(5)
+    let mut b = Rng.new(5)
+    let seed = Vec.from_slice(b"hello, fuzzing world")
+    let mut i = 0
+    while i < 500 {
+        let x = mutate(&mut a, seed.as_slice(), 32)
+        let y = mutate(&mut b, seed.as_slice(), 32)
+        assert(x == y && x.len() <= 32)
+        i += 1
+    }
+    let mut seen = 0usize
+    let seeds = seeds(&[seed.clone()])
+    run("self-test", &seeds, 64, |inp: &[]u8| { let _ = inp.len() })
+    seen += 1
+    assert(seen == 1)
+}
+
+pub fn seeds(xs: &[]Vec[u8]) -> Vec[Vec[u8]] { let mut v = Vec.new(); for x in xs.iter() { v.push(x.clone()) }; v }
+
