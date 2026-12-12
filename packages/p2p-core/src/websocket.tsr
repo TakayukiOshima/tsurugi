@@ -108,6 +108,8 @@ pub fn decode_frame(b: &[]u8) -> Result[Option[(bool, u8, Vec[u8], usize)], Stri
         let mut v = 0u64
         let mut k = 0usize
         while k < 8 { v = (v << 8) | (b[2 + k] as u64); k += 1 }
+        // 最上位のビットは 0（RFC 6455 5.2）。上限を越える長さは、中身が届くのを待たずに断る
+        if v >> 63 != 0u64 { return Err(String.from("bad-length")) }
         if v > MAX_MESSAGE as u64 { return Err(String.from("message-too-large")) }
         (v as usize, 10usize)
     }
@@ -157,22 +159,29 @@ impl WebSocket {
         req.push_str("\r\n")
         if !conn.write_all(req.as_bytes()) { return Err(String.from("write-failed")) }
         let mut buf = Vec.new()
+        let mut scanned = 0usize
         loop {
-            match p2p_core.http.find_crlf2(buf.as_slice()) {
+            let found = p2p_core.http.find_crlf2_from(buf.as_slice(), scanned)
+            scanned = if buf.len() > 3 { buf.len() - 3 } else { 0 }
+            match found {
                 Some(e) => {
                     let (st, _, hs) = match p2p_core.http.parse_head(&buf.as_slice()[0..e]) { Some(x) => x, None => return Err(String.from("bad-handshake-response")) }
                     if st != 101u16 { return Err(format("handshake-status-{}", st)) }
                     let mut upgrade = false
                     let mut connection = false
                     let mut accept = String.new()
+                    let mut proto_ok = true
                     for h in hs.iter() {
                         let n = h.0.to_lowercase()
                         if n.as_str() == "upgrade" && h.1.to_lowercase().as_str() == "websocket" { upgrade = true }
                         if n.as_str() == "connection" && h.1.to_lowercase().contains("upgrade") { connection = true }
                         if n.as_str() == "sec-websocket-accept" { accept = h.1.clone() }
                         if n.as_str() == "sec-websocket-extensions" { return Err(String.from("unexpected-extension")) }
+                        // サーバが選んだサブプロトコルは、申し出たもののどれかであること
+                        if n.as_str() == "sec-websocket-protocol" && !protocols.contains(&h.1) { proto_ok = false }
                     }
                     if !upgrade || !connection || accept != accept_key(key.as_str()) { return Err(String.from("bad-handshake")) }
+                    if !proto_ok { return Err(String.from("unexpected-protocol")) }
                     // 握手の応答のあとに届いた枠は残しておく
                     let rest = Vec.from_slice(&buf.as_slice()[e + 4..buf.len()])
                     return Ok(WebSocket { conn: conn, rx: rest, frag: Vec.new(), frag_op: 0, closed: false, sent_close: false })
@@ -211,6 +220,8 @@ impl WebSocket {
                     if op == 9u8 { let _ = self.send_frame(10u8, payload.as_slice()); continue }
                     if op == 10u8 { continue }
                     if op == 8u8 {
+                        // close の中身は空か、状態コード（2 バイト）とそれに続く UTF-8 の理由
+                        if payload.len() == 1 || (payload.len() > 2 && !valid_utf8(&payload.as_slice()[2..payload.len()])) { self.fail(1002u16); return WsEvent.Error(String.from("bad-close-frame")) }
                         let code = if payload.len() >= 2 { ((payload[0] as u16) << 8) | (payload[1] as u16) } else { 1005u16 }
                         let reason = if payload.len() > 2 { String.from_utf8_lossy(&payload.as_slice()[2..payload.len()]) } else { String.new() }
                         if !self.sent_close { let _ = self.send_frame(8u8, &payload.as_slice()[0..if payload.len() >= 2 { 2 } else { 0 }]); self.sent_close = true }
@@ -224,8 +235,8 @@ impl WebSocket {
                         if self.frag_op != 0u8 { self.fail(1002u16); return WsEvent.Error(String.from("interleaved-message")) }
                         self.frag_op = op
                     } else { self.fail(1002u16); return WsEvent.Error(format("unknown-opcode-{}", op)) }
+                    if self.frag.len() + payload.len() > MAX_MESSAGE { self.fail(1009u16); return WsEvent.Error(String.from("message-too-large")) }
                     self.frag.extend_from_slice(payload.as_slice())
-                    if self.frag.len() > MAX_MESSAGE { self.fail(1009u16); return WsEvent.Error(String.from("message-too-large")) }
                     if fin {
                         let data = std.mem.replace(&mut self.frag, Vec.new())
                         let kind = self.frag_op
@@ -287,7 +298,35 @@ fn websocket_pieces() {
     assert(fin && op == 1u8 && p == Vec.from_slice(b"Hello") && used == 7)
     assert(decode_frame(&[129u8, 133u8, 0u8]).is_err())
     assert(decode_frame(&[129u8, 126u8, 1u8]).unwrap().is_none())
+    assert(decode_frame(&[130u8, 127u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]).is_err() && decode_frame(&[130u8, 127u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]).is_err())
+    assert(decode_frame(&[137u8, 126u8, 0u8, 126u8]).is_err() && decode_frame(&[9u8, 0u8]).is_err())
     assert(valid_utf8("紡ぐ".as_bytes()) && !valid_utf8(&[237u8, 160u8, 128u8]) && !valid_utf8(&[192u8, 128u8]) && !valid_utf8(&[226u8, 130u8]))
+}
+
+@test
+fn fuzz_websocket_frames() {
+    // 枠の並びを、足りなくなるか誤りになるまで読む
+    let mut a = Vec.from_slice(&[1u8, 3u8, 104u8, 101u8, 108u8, 137u8, 1u8, 112u8, 128u8, 2u8, 108u8, 111u8])
+    let mut big = Vec.from_slice(&[130u8, 126u8, 1u8, 0u8])
+    big.extend_from_slice(Vec.repeat_value(7u8, 256).as_slice())
+    a.extend_from_slice(big.as_slice())
+    let mut c = Vec.from_slice(&[130u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8])
+    c.extend_from_slice(Vec.repeat_value(1u8, 300).as_slice())
+    let seeds = p2p_core.fuzz.seeds(&[a, c, Vec.from_slice(&[136u8, 5u8, 3u8, 232u8, 98u8, 121u8, 101u8]), Vec.from_slice("\u{81}\u{6}紡ぐ".as_bytes())])
+    p2p_core.fuzz.run("websocket-frames", &seeds, 1024, |b: &[]u8| {
+        let mut p = 0usize
+        loop {
+            match decode_frame(&b[p..b.len()]) {
+                Ok(Some((fin, op, payload, used))) => {
+                    assert(used > 0 && p + used <= b.len() && payload.len() <= MAX_MESSAGE)
+                    if op >= 8u8 { assert(fin && payload.len() <= 125) }
+                    let _ = valid_utf8(payload.as_slice())
+                    p += used
+                }
+                _ => break,
+            }
+        }
+    })
 }
 
 /// 相互接続の試験（tests/websocket_interop.py が Python の websockets のサーバを立てる。環境変数がなければ何もしない）

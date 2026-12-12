@@ -50,6 +50,17 @@ const HUFF_LENS: [257]u8 = [
     26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ]
 
+/// 正準ハフマン符号として復号するための表（HUFF_CODES・HUFF_LENS から作ったもの。huffman_tables の試験で照合する）：
+/// 長さごとの最初の符号、その長さの符号の数、HUFF_SYMS の中の始まり、(長さ, 符号) の順に並べた記号
+const HUFF_FIRST: [31]u32 = [0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x14, 0x5c, 0xf8, 0x1fc, 0x3f8, 0x7fa, 0xffa, 0x1ff8, 0x3ffc, 0x7ffc, 0xfffe, 0x1fffc, 0x3fff8, 0x7fff0, 0xfffe6, 0x1fffdc, 0x3fffd2, 0x7fffd8, 0xffffea, 0x1ffffec, 0x3ffffe0, 0x7ffffde, 0xfffffe2, 0x1ffffffe, 0x3ffffffc]
+const HUFF_COUNT: [31]u16 = [0, 0, 0, 0, 0, 10, 26, 32, 6, 0, 5, 3, 2, 6, 2, 3, 0, 0, 0, 3, 8, 13, 26, 29, 12, 4, 15, 19, 29, 0, 4]
+const HUFF_OFFSET: [31]u16 = [0, 0, 0, 0, 0, 0, 10, 36, 68, 0, 74, 79, 82, 84, 90, 92, 0, 0, 0, 95, 98, 106, 119, 145, 174, 186, 190, 205, 224, 0, 253]
+const HUFF_SYMS: [257]u16 = [48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51, 52, 53, 54, 55, 56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109, 110, 112, 114, 117, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118, 119, 120, 121, 122, 38, 42, 44, 59, 88, 90, 33, 34, 40, 41, 63, 39, 43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92, 195, 208, 128, 130, 131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177, 179, 209, 216, 217, 227, 229, 230, 129, 132, 133, 134, 136, 146, 154, 156, 160, 163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232, 233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157, 158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239, 9, 142, 144, 145, 148, 159, 171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193, 200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255, 203, 204, 211, 212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250, 251, 252, 253, 254, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22, 256]
+
+/// 復号したヘッダの並びの大きさ（名前 + 値 + 32 の和）の上限。動的表の 1 つの項目を何度も参照させて、
+/// 小さな塊から大きなヘッダを作らせないように
+pub const MAX_HEADER_LIST: usize = 262144
+
 const STATIC: [61](&str, &str) = [
     (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"), (":path", "/index.html"), (":scheme", "http"), (":scheme", "https"),
     (":status", "200"), (":status", "204"), (":status", "206"), (":status", "304"), (":status", "400"), (":status", "404"), (":status", "500"),
@@ -61,7 +72,7 @@ const STATIC: [61](&str, &str) = [
     ("proxy-authenticate", ""), ("proxy-authorization", ""), ("range", ""), ("referer", ""), ("refresh", ""), ("retry-after", ""), ("server", ""),
     ("set-cookie", ""), ("strict-transport-security", ""), ("transfer-encoding", ""), ("user-agent", ""), ("vary", ""), ("via", ""), ("www-authenticate", "")]
 
-/// ハフマン符号の復号（末尾の詰め物は 7 ビット以下の 1 であること）
+/// ハフマン符号の復号（末尾の詰め物は 7 ビット以下の 1 であること）。正準符号なので、長さごとに範囲を見るだけでよい
 pub fn huffman_decode(b: &[]u8) -> Result[Vec[u8], String] {
     let mut out = Vec.new()
     let mut code = 0u32
@@ -73,16 +84,14 @@ pub fn huffman_decode(b: &[]u8) -> Result[Vec[u8], String] {
             code = (code << 1) | (((*byte >> (bit as u8)) & 1u8) as u32)
             len += 1
             if len > 30u8 { return Err(String.from("bad-huffman")) }
-            let mut s = 0usize
-            while s < 257 {
-                if HUFF_LENS[s] == len && HUFF_CODES[s] == code {
-                    if s == 256 { return Err(String.from("huffman-eos")) }
-                    out.push(s as u8)
-                    code = 0
-                    len = 0
-                    break
-                }
-                s += 1
+            let l = len as usize
+            let first = HUFF_FIRST[l]
+            if HUFF_COUNT[l] > 0u16 && code >= first && code - first < HUFF_COUNT[l] as u32 {
+                let s = HUFF_SYMS[HUFF_OFFSET[l] as usize + (code - first) as usize]
+                if s == 256u16 { return Err(String.from("huffman-eos")) }
+                out.push(s as u8)
+                code = 0
+                len = 0
             }
         }
     }
@@ -153,13 +162,17 @@ impl Decoder {
 
     /// ヘッダの塊を復号する
     pub fn decode(&mut self, b: &[]u8) -> Result[Vec[(String, String)], String] {
-        let mut out = Vec.new()
+        let mut out: Vec[(String, String)] = Vec.new()
+        let mut total = 0usize
         let mut p = 0usize
         while p < b.len() {
             let c = b[p]
             if c & 128u8 != 0u8 {
                 let (i, np) = decode_int(b, p, 7)?
-                out.push(self.entry(i)?)
+                let e = self.entry(i)?
+                total += e.0.len() + e.1.len() + 32
+                if total > MAX_HEADER_LIST { return Err(String.from("header-list-too-large")) }
+                out.push(e)
                 p = np
             } else if c & 192u8 == 64u8 || c & 240u8 == 0u8 || c & 240u8 == 16u8 {
                 // リテラル（64：索引に加える、0：加えない、16：決して加えない）
@@ -177,6 +190,8 @@ impl Decoder {
                     self.size += sz
                     self.evict()
                 }
+                total += name.len() + value.len() + 32
+                if total > MAX_HEADER_LIST { return Err(String.from("header-list-too-large")) }
                 out.push((name, value))
             } else {
                 // 動的表の大きさの変更（001xxxxx）。ヘッダの塊の先頭でだけ許す
@@ -228,4 +243,52 @@ fn hpack_vectors() {
     assert(Decoder.new(4096).decode(encode(&hs).as_slice()).unwrap() == hs)
     assert(Decoder.new(4096).decode(&[255u8]).is_err())
     assert(huffman_decode(&[255u8, 255u8]).is_err())
+    // 動的表の大きな項目を何度も参照する小さな塊は、ヘッダの並びの上限で止める
+    let mut d4 = Decoder.new(4096)
+    let mut blk = Vec.from_slice(&[64u8, 1u8, 120u8])
+    encode_int(&mut blk, 0u8, 3000, 7)
+    blk.extend_from_slice(Vec.repeat_value(97u8, 3000).as_slice())
+    let mut k = 0
+    while k < 200 { blk.push(190u8); k += 1 }
+    assert(d4.decode(blk.as_slice()) == Err(String.from("header-list-too-large")))
+    // 表の大きさの変更は先頭だけ、上限まで
+    assert(Decoder.new(4096).decode(&[63u8, 225u8, 31u8]).is_ok() && Decoder.new(4096).decode(&[63u8, 226u8, 31u8]).is_err() && Decoder.new(4096).decode(&[130u8, 32u8]).is_err())
+}
+
+@test
+fn huffman_tables() {
+    // 正準符号の表が HUFF_CODES・HUFF_LENS と一致し、すべての記号が符号どおりに復号できる
+    let mut s = 0usize
+    while s < 256 {
+        let l = HUFF_LENS[s] as usize
+        let k = (HUFF_CODES[s] - HUFF_FIRST[l]) as usize
+        assert(k < HUFF_COUNT[l] as usize && HUFF_SYMS[HUFF_OFFSET[l] as usize + k] as usize == s)
+        // 符号を左に詰め、残りを 1 で埋めたもの
+        let total = l + ((8 - l % 8) % 8)
+        let v = ((HUFF_CODES[s] as u64) << ((total - l) as u64)) | ((1u64 << ((total - l) as u64)) - 1)
+        let mut bytes = Vec.new()
+        let mut q = total
+        while q > 0 { q -= 8; bytes.push((v >> (q as u64)) as u8) }
+        assert(huffman_decode(bytes.as_slice()) == Ok(Vec.from_slice(&[s as u8])))
+        s += 1
+    }
+}
+
+@test
+fn fuzz_hpack() {
+    let uh = |s: &str| -> Vec[u8] { p2p_core.crypto.unhex(s).unwrap() }
+    let seeds = p2p_core.fuzz.seeds(&[uh("828684418cf1e3c2e5f23a6ba0ab90f4ff"), uh("828684410f7777772e6578616d706c652e636f6d"),
+        uh("885f92497ca589d34d1f6a1271d882a60b532acf7f588daec3771a4bf4a523f2b0e62c006196d07abe940054be52282009c5020b8005c0014c5a37ff"),
+        uh("488264026e989d29ad171863c78f0b97c8e9ae82ae43d2c545f29ff3cc01c1778f1c11fda9ac699e063ed4dc525b617f6196d07abe940054be52282009c5020b8005c0054c5a37ff"),
+        uh("3fe11f88c44086f2b12d424f4f89ffffe7ffffb7fffbbf")])
+    p2p_core.fuzz.run("hpack", &seeds, 1024, |b: &[]u8| {
+        // 同じ復号器に 2 回与える（動的表が残る）
+        let mut d = Decoder.new(4096)
+        let _ = d.decode(b)
+        match d.decode(b) { Ok(h) => { let mut t = 0usize; for x in h.iter() { t += x.0.len() + x.1.len() + 32 }; assert(t <= MAX_HEADER_LIST) }, Err(_) => {} }
+        assert(d.size <= d.max && d.max <= 4096)
+        let _ = huffman_decode(b)
+        let _ = decode_int(b, 0, 5)
+        let _ = decode_int(b, 1, 8)
+    })
 }

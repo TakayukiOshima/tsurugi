@@ -85,18 +85,32 @@ impl Mont {
         let mut i = 0
         while i < 7 { x = x.wrapping_mul(2u64.wrapping_sub(n[0].wrapping_mul(x))); i += 1 }
         let ninv = 0u64.wrapping_sub(x)
-        // R^2 mod n：1 を 2 倍しては n を引くのを 128k 回
+        let mut m = Mont { n: n, k: k, ninv: ninv, rr: Vec.repeat_value(0u64, k) }
+        let bits = bit_len(m.n.as_slice())
+        if bits == 0 { return m }
+        // 2R mod n：n より小さい 2 の冪 2^(bits-1) から、2 倍しては n を引くのを 64k+1 ビットまで（高々 65 回）
         let mut r = Vec.repeat_value(0u64, k)
-        r[0] = 1
-        let mut j = 0usize
-        while j < 128 * k {
+        r[(bits - 1) / 64] = 1u64 << (((bits - 1) % 64) as u64)
+        let mut j = bits - 1
+        while j < 64 * k + 1 {
             let mut carry = 0u64
             let mut t = 0usize
             while t < k { let nc = r[t] >> 63; r[t] = (r[t] << 1) | carry; carry = nc; t += 1 }
-            if carry != 0u64 || ge(r.as_slice(), n.as_slice()) { let _ = sub_in(r.as_mut_slice(), n.as_slice()) }
+            if carry != 0u64 || ge(r.as_slice(), m.n.as_slice()) { let _ = sub_in(r.as_mut_slice(), m.n.as_slice()) }
             j += 1
         }
-        Mont { n: n, k: k, ninv: ninv, rr: r }
+        // R^2 mod n は 2^(64k) のモンゴメリ表現：2 の表現（= 2R mod n）を、指数 64k の上位のビットから二乗と掛算で
+        let e = 64 * k
+        let mut eb = 0usize
+        while (e >> eb) > 1 { eb += 1 }
+        let mut acc = r.clone()
+        while eb > 0 {
+            eb -= 1
+            acc = m.mul(acc.as_slice(), acc.as_slice())
+            if (e >> eb) & 1 == 1 { acc = m.mul(acc.as_slice(), r.as_slice()) }
+        }
+        m.rr = acc
+        m
     }
 
     /// a * b * R^-1 mod n（a, b < n）

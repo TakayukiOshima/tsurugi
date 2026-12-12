@@ -9,6 +9,11 @@ use p2p_core.tls.x509.Roots
 /// 本文の上限（16 MiB）
 pub const MAX_BODY: usize = 16777216
 const MAX_HEADER: usize = 65536
+/// chunked の大きさの行（拡張を含む）と trailer の 1 行の上限
+const MAX_CHUNK_LINE: usize = 4096
+
+/// URL に使えない文字（制御文字・空白・DEL）を含むか。要求の行やヘッダに改行を差し込まれないように
+fn has_ctl(s: &str) -> bool { for b in s.as_bytes().iter() { if *b <= 32u8 || *b == 127u8 { return true } }; false }
 
 /// URL の部品
 @derive(Clone, Debug, Eq)
@@ -22,6 +27,7 @@ pub struct Url {
 
 impl Url {
     pub fn parse(s: &str) -> Option[Url] {
+        if has_ctl(s) { return None }
         let (https, rest) = if s.starts_with("https://") { (true, s.slice(8, s.len())) } else if s.starts_with("http://") { (false, s.slice(7, s.len())) } else { return None }
         let (auth, path) = match rest.find("/") { Some(i) => (rest.slice(0, i), String.from(rest.slice(i, rest.len()))), None => (rest, String.from("/")) }
         let auth = match auth.find("@") { Some(_) => return None, None => auth }
@@ -50,6 +56,7 @@ impl Url {
 
     /// Location の値を、この URL を基準に解決する（絶対 URL・"/" から始まるパス・相対パス）
     pub fn join(&self, loc: &str) -> Option[Url] {
+        if has_ctl(loc) { return None }
         if loc.starts_with("http://") || loc.starts_with("https://") { return Url.parse(loc) }
         if loc.starts_with("//") { return Url.parse(format("{}:{}", if self.https { "https" } else { "http" }, loc).as_str()) }
         let mut u = self.clone()
@@ -188,8 +195,11 @@ pub fn encode_request(url: &Url, method: &str, headers: &Vec[(String, String)], 
     v
 }
 
-pub fn find_crlf2(b: &[]u8) -> Option[usize] {
-    let mut i = 0usize
+pub fn find_crlf2(b: &[]u8) -> Option[usize] { find_crlf2_from(b, 0) }
+
+/// from から探す（少しずつ届くものを、毎回最初から探し直さないように）
+pub fn find_crlf2_from(b: &[]u8, from: usize) -> Option[usize] {
+    let mut i = from
     while i + 3 < b.len() { if b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8 { return Some(i) }; i += 1 }
     None
 }
@@ -200,10 +210,15 @@ pub fn parse_head(h: &[]u8) -> Option[(u16, String, Vec[(String, String)])] {
     let mut lines = text.split("\r\n")
     let status = lines.next()?
     if !status.starts_with("HTTP/1.") { return None }
+    // 状態コードは 3 桁の数字（バイトで見る。文字の境界でないところで切らない）
+    let sb = status.as_bytes()
     let sp = status.find(" ")?
-    let rest = status.slice(sp + 1, status.len())
-    let code = rest.slice(0, if rest.len() >= 3 { 3 } else { rest.len() }).parse[u16]().ok()?
-    let reason = String.from(if rest.len() > 4 { rest.slice(4, rest.len()) } else { "" })
+    let rb = &sb[sp + 1..sb.len()]
+    if rb.len() < 3 || (rb.len() > 3 && rb[3] != 32u8) { return None }
+    let mut code = 0u16
+    for c in rb[0..3].iter() { if *c < 48u8 || *c > 57u8 { return None }; code = code * 10 + ((*c - 48u8) as u16) }
+    if code < 100u16 { return None }
+    let reason = if rb.len() > 4 { String.from_utf8_lossy(&rb[4..rb.len()]) } else { String.new() }
     let mut hs = Vec.new()
     for l in lines {
         if l.is_empty() { continue }
@@ -213,39 +228,76 @@ pub fn parse_head(h: &[]u8) -> Option[(u16, String, Vec[(String, String)])] {
     Some((code, reason, hs))
 }
 
+/// chunked の本文を、届くたびに少しずつ解く（解いたところを覚えておき、最初から読み直さない）
+pub struct Dechunker {
+    /// 次に読む位置（本文の始めから）
+    pos: usize
+    out: Vec[u8]
+    /// 0 の大きさの行のあとの trailer を読んでいる
+    trailer: bool
+    trailer_len: usize
+}
+
+impl Dechunker {
+    pub fn new() -> Dechunker { Dechunker { pos: 0, out: Vec.new(), trailer: false, trailer_len: 0 } }
+
+    /// pos から CRLF までの行の終わり。足りなければ None、行が長すぎれば Err
+    fn line_end(&self, b: &[]u8) -> Result[Option[usize], String] {
+        let mut j = self.pos
+        while j + 1 < b.len() {
+            if b[j] == 13u8 && b[j + 1] == 10u8 { return Ok(Some(j)) }
+            if j - self.pos > MAX_CHUNK_LINE { return Err(String.from("bad-chunk")) }
+            j += 1
+        }
+        if b.len() > self.pos + MAX_CHUNK_LINE + 2 { return Err(String.from("bad-chunk")) }
+        Ok(None)
+    }
+
+    /// b は本文の始めからいま届いているすべて（前回の b に続きが足されたもの）。終われば Ok(true)
+    pub fn feed(&mut self, b: &[]u8) -> Result[bool, String] {
+        loop {
+            let j = match self.line_end(b)? { Some(j) => j, None => return Ok(false) }
+            if self.trailer {
+                // 末尾のヘッダ（trailer）を空行まで読み飛ばす
+                if j == self.pos { self.pos = j + 2; return Ok(true) }
+                self.trailer_len += j + 2 - self.pos
+                if self.trailer_len > MAX_HEADER { return Err(String.from("header-too-large")) }
+                self.pos = j + 2
+                continue
+            }
+            let line = &b[self.pos..j]
+            let mut k = 0usize
+            while k < line.len() && line[k] != 59u8 { k += 1 }
+            let mut a = 0usize
+            let mut e = k
+            while a < e && (line[a] == 32u8 || line[a] == 9u8) { a += 1 }
+            while e > a && (line[e - 1] == 32u8 || line[e - 1] == 9u8) { e -= 1 }
+            if a == e { return Err(String.from("bad-chunk")) }
+            let mut n = 0usize
+            for c in line[a..e].iter() {
+                let d = if *c >= 48u8 && *c <= 57u8 { *c - 48u8 } else if *c >= 97u8 && *c <= 102u8 { *c - 87u8 } else if *c >= 65u8 && *c <= 70u8 { *c - 55u8 } else { return Err(String.from("bad-chunk")) }
+                n = n * 16 + d as usize
+                if n > MAX_BODY { return Err(String.from("body-too-large")) }
+            }
+            let i = j + 2
+            if n == 0 { self.trailer = true; self.pos = i; continue }
+            if self.out.len() + n > MAX_BODY { return Err(String.from("body-too-large")) }
+            if i + n + 2 > b.len() { return Ok(false) }
+            // 中身のすぐあとは CRLF
+            if b[i + n] != 13u8 || b[i + n + 1] != 10u8 { return Err(String.from("bad-chunk")) }
+            self.out.extend_from_slice(&b[i..i + n])
+            self.pos = i + n + 2
+        }
+    }
+
+    /// 解いた本文を取り出す
+    pub fn take(&mut self) -> Vec[u8] { std.mem.replace(&mut self.out, Vec.new()) }
+}
+
 /// chunked の本文を解く。足りなければ None（続きを読む）、壊れていれば Err
 pub fn dechunk(b: &[]u8) -> Result[Option[Vec[u8]], String] {
-    let mut out = Vec.new()
-    let mut i = 0usize
-    loop {
-        let mut j = i
-        while j + 1 < b.len() && !(b[j] == 13u8 && b[j + 1] == 10u8) { j += 1 }
-        if j + 1 >= b.len() { return Ok(None) }
-        let line = String.from_utf8_lossy(&b[i..j])
-        let hexpart = match line.find(";") { Some(k) => String.from(line.slice(0, k).trim()), None => String.from(line.trim()) }
-        let mut n = 0usize
-        if hexpart.is_empty() { return Err(String.from("bad-chunk")) }
-        for c in hexpart.as_bytes().iter() {
-            let d = if *c >= 48u8 && *c <= 57u8 { *c - 48u8 } else if *c >= 97u8 && *c <= 102u8 { *c - 87u8 } else if *c >= 65u8 && *c <= 70u8 { *c - 55u8 } else { return Err(String.from("bad-chunk")) }
-            n = n * 16 + d as usize
-            if n > MAX_BODY { return Err(String.from("body-too-large")) }
-        }
-        i = j + 2
-        if n == 0 {
-            // 末尾のヘッダ（trailer）を空行まで読み飛ばす
-            loop {
-                let mut k = i
-                while k + 1 < b.len() && !(b[k] == 13u8 && b[k + 1] == 10u8) { k += 1 }
-                if k + 1 >= b.len() { return Ok(None) }
-                if k == i { return Ok(Some(out)) }
-                i = k + 2
-            }
-        }
-        if i + n + 2 > b.len() { return Ok(None) }
-        out.extend_from_slice(&b[i..i + n])
-        if out.len() > MAX_BODY { return Err(String.from("body-too-large")) }
-        i += n + 2
-    }
+    let mut d = Dechunker.new()
+    if d.feed(b)? { Ok(Some(d.take())) } else { Ok(None) }
 }
 
 fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, timeout_ms: u64, http2: bool) -> Result[Response, String] {
@@ -262,10 +314,15 @@ fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, t
     let mut buf = Vec[u8].new()
     let mut eof = false
     let mut head: Option[(u16, String, Vec[(String, String)], usize)] = None
+    let mut chunks = Dechunker.new()
+    // ヘッダの終わりを探し終えたところ
+    let mut scanned = 0usize
     loop {
         // ヘッダがそろったら、本文の終わりを判断する
         if head.is_none() {
-            match find_crlf2(buf.as_slice()) {
+            let found = find_crlf2_from(buf.as_slice(), scanned)
+            scanned = if buf.len() > 3 { buf.len() - 3 } else { 0 }
+            match found {
                 Some(e) => match parse_head(&buf.as_slice()[0..e]) {
                     Some((st, rs, hs)) => head = Some((st, rs, hs, e + 4)),
                     None => return Err(String.from("bad-response")),
@@ -273,7 +330,7 @@ fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, t
                 None => { if buf.len() > MAX_HEADER { return Err(String.from("header-too-large")) } }
             }
             // 1xx（100 Continue など）は読み飛ばす
-            match &head { Some(h) => if h.0 >= 100u16 && h.0 < 200u16 { let n = h.3; buf.drain_front(n); head = None; continue }, None => {} }
+            match &head { Some(h) => if h.0 >= 100u16 && h.0 < 200u16 { let n = h.3; buf.drain_front(n); head = None; scanned = 0; continue }, None => {} }
         }
         match &head {
             Some((st, rs, hs, start)) => {
@@ -283,8 +340,10 @@ fn once(url: &Url, method: &str, headers: &Vec[(String, String)], body: &[]u8, t
                 if no_body { c.close(); return Ok(resp) }
                 let te = resp.header("transfer-encoding").map(|v| lower(v.as_str())).unwrap_or(String.new())
                 if te.contains("chunked") {
-                    match dechunk(rest)? { Some(b) => { c.close(); let mut r = resp; r.body = b; return Ok(r) }, None => {} }
+                    if chunks.feed(rest)? { c.close(); let mut r = resp; r.body = chunks.take(); return Ok(r) }
                 } else {
+                    // Content-Length が複数あって値が違えば、本文の終わりが決まらない
+                    for h in hs.iter() { if lower(h.0.as_str()).as_str() == "content-length" && Some(h.1.clone()) != resp.header("content-length") { return Err(String.from("bad-content-length")) } }
                     match resp.header("content-length") {
                         Some(l) => {
                             let n = match l.trim().parse[usize]() { Ok(n) => n, Err(_) => return Err(String.from("bad-content-length")) }
@@ -325,6 +384,57 @@ fn urls_and_parsing() {
     assert(dechunk(b"4\r\nWiki\r\n5;ext\r\npedia\r\n0\r\nT: 1\r\n\r\n").unwrap().unwrap() == Vec.from_slice(b"Wikipedia"))
     assert(dechunk(b"4\r\nWiki\r\n5\r\nped").unwrap().is_none())
     assert(dechunk(b"zz\r\n").is_err())
+    // 中身のあとが CRLF でないもの、大きさの行が長すぎるもの
+    assert(dechunk(b"4\r\nWikiXX5\r\npedia\r\n0\r\n\r\n").is_err())
+    assert(dechunk(Vec.repeat_value(49u8, 5000).as_slice()).is_err())
+    // 状態行の 3 桁目のあとに複数バイトの文字があるもの（以前は文字の境界でないところで切ってパニックした）
+    assert(parse_head("HTTP/1.1 20紡 OK".as_bytes()).is_none() && parse_head("HTTP/1.1 200紡".as_bytes()).is_none())
+    assert(parse_head(b"HTTP/1.1 200").unwrap().0 == 200u16 && parse_head(b"HTTP/1.1 099 x").is_none())
+    // 改行や空白を含む URL（Location から要求の行にヘッダを差し込まれないように）
+    assert(Url.parse("http://h/a\nX-Injected: 1").is_none() && u.join("/a\rb").is_none() && u.join("a b").is_none())
+}
+
+/// chunked を 1 度に与えても、少しずつ与えても同じ結果になること
+fn dechunk_split(b: &[]u8, step: usize) -> Result[Option[Vec[u8]], String] {
+    let mut d = Dechunker.new()
+    let mut n = 0usize
+    loop {
+        n = if n + step > b.len() { b.len() } else { n + step }
+        if d.feed(&b[0..n])? { return Ok(Some(d.take())) }
+        if n == b.len() { return Ok(None) }
+    }
+}
+
+@test
+fn fuzz_http_head() {
+    let seeds = p2p_core.fuzz.seeds(&[Vec.from_slice(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nX-Y:  z "), Vec.from_slice(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked"),
+        Vec.from_slice("HTTP/1.1 101 切替\r\nUpgrade: websocket".as_bytes())])
+    p2p_core.fuzz.run("http-head", &seeds, 512, |b: &[]u8| {
+        match parse_head(b) { Some((st, _, _)) => assert(st >= 100u16 && st <= 999u16), None => {} }
+        let _ = find_crlf2(b)
+        let _ = find_crlf2_from(b, 3)
+    })
+}
+
+@test
+fn fuzz_http_chunked() {
+    let seeds = p2p_core.fuzz.seeds(&[Vec.from_slice(b"4\r\nWiki\r\n5;ext\r\npedia\r\n0\r\nT: 1\r\n\r\n"), Vec.from_slice(b"1a\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n"), Vec.from_slice(b"0\r\n\r\n")])
+    p2p_core.fuzz.run("http-chunked", &seeds, 512, |b: &[]u8| {
+        let whole = dechunk(b)
+        // 終わりまで揃ったものは、分けて与えても同じ
+        match &whole { Ok(Some(_)) => { assert(dechunk_split(b, 1) == whole); assert(dechunk_split(b, 7) == whole) }, _ => {} }
+    })
+}
+
+@test
+fn fuzz_http_url() {
+    let base = Url.parse("https://example.com/a/b?x=1").unwrap()
+    let seeds = p2p_core.fuzz.seeds(&[Vec.from_slice(b"https://example.com/a/b?x=1#frag"), Vec.from_slice(b"http://[::1]:8080"), Vec.from_slice(b"//other:81/x"), Vec.from_slice(b"../c?d")])
+    p2p_core.fuzz.run("http-url", &seeds, 256, |b: &[]u8| {
+        let s = String.from_utf8_lossy(b)
+        match Url.parse(s.as_str()) { Some(u) => { assert(!u.host.is_empty() && u.path.starts_with("/") && !has_ctl(u.path.as_str())); let _ = u.target(); let _ = u.host_header() }, None => {} }
+        match base.join(s.as_str()) { Some(u) => { let _ = encode_request(&u, "GET", &Vec.new(), &[]) }, None => {} }
+    })
 }
 
 /// 相互接続の試験（tests/http_interop.py が Python のサーバを立て、環境変数で場所を渡す。なければ何もしない）
