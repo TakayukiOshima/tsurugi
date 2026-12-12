@@ -1,0 +1,54 @@
+# 変更のたびに、コンパイラを作り、P2P の基盤（p2p-core）と Tsumugi の試験（変異による試験を含む）を実行する
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 変異による試験の反復回数（手元では P2P_FUZZ_ITERS=100000 などで長く回せる）
+      P2P_FUZZ_ITERS: "3000"
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依存パッケージ
+        run: sudo apt-get update && sudo apt-get install -y clang lld libsodium-dev python3
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: コンパイラ（tsr）を作る
+        run: cargo build --release
+      - name: p2p-core の試験
+        working-directory: packages/p2p-core
+        run: ../../target/release/tsr test
+      - name: Tsumugi の試験
+        working-directory: apps/tsumugi
+        run: ../../target/release/tsr test
+      - name: Tsumugi の LLM の検査（実モデルなし。numpy の基準実装と比べる）
+        working-directory: apps/tsumugi
+        run: |
+          python3 -m pip install --user numpy tokenizers
+          ../../target/release/tsr build --release
+          python3 tests/llm_check.py
+  fuzz-seeds:
+    # 乱数の種を変えて、変異による試験を少し長く回す
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        seed: ["2", "3"]
+    env:
+      P2P_FUZZ_ITERS: "20000"
+      P2P_FUZZ_SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld libsodium-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - working-directory: packages/p2p-core
+        run: ../../target/release/tsr test fuzz
+      - working-directory: apps/tsumugi
+        run: ../../target/release/tsr test fuzz
