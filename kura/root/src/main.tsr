@@ -292,6 +292,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.drv_role = if p.driver { server.ROLE_DRIVER } else if driver_of(&p, ps, n).is_some() { server.ROLE_CLIENT } else { server.ROLE_NONE }
     info.drv_shared_va = if info.drv_role != server.ROLE_NONE { server.DRV_SHARED_VA } else { 0 }
     info.irq_vector = if p.driver { server.DRV_VECTOR } else { 0 }
+    info.cores = bi().core_count as u64
+    info.threads = p.threads
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
@@ -338,8 +340,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
         None => {}
     }
-    if p.devices || p.spawn_mib > 0 {
-        // デバイスを扱う・子プロセスを作るサーバ：自分の VSpace（ページ表を足す）、DMA とページ表用の Untyped（8 MiB）
+    if p.devices || p.spawn_mib > 0 || (p.threads > 0 && !p.test_privileges) {
+        // デバイスを扱う・子プロセスを作る・スレッドを作るサーバ：自分の VSpace（ページ表を足す）、DMA とページ表用の Untyped（8 MiB）
         check(inv.copy(cn, server.S_VSPACE, ROOT_CN, b.vs, kura_abi.R_ALL), "copy vspace (devices)")
         let u = b.take()
         check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 23, ROOT_CN, u, 1), "dma untyped")
@@ -353,6 +355,11 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         let su = b.take()
         check(inv.retype(slot_spawn(i), kura_abi.OBJ_UNTYPED, bits_for_mib(p.spawn_mib), ROOT_CN, su, 1), "spawn untyped")
         check(inv.move_cap(cn, server.S_SPAWN_UNTYPED, ROOT_CN, su), "move spawn untyped")
+    }
+    if p.threads > 0 && p.spawn_mib == 0 && !p.test_privileges {
+        // スレッドを作るサーバ：自分の TCB（優先度の権限）と SchedControl（スレッドの TCB・SchedContext は S_UNTYPED から作る）
+        check(inv.copy(cn, server.S_TCB, ROOT_CN, tcb, kura_abi.R_ALL), "copy tcb (threads)")
+        check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control (threads)")
     }
     if p.devices {
         // IOSpace：DMA に使う Frame を IOMMU に登録する権限（登録していないメモリへのデバイスの DMA は IOMMU が止める）
@@ -418,6 +425,10 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     // ---- スレッド ----
     let fault = b.take()
     check(inv.mint(ROOT_CN, fault, ROOT_CN, SLOT_ROOT_EP, kura_abi.R_WRITE, FAULT_BADGE + i), "mint fault ep")
+    if p.threads > 0 {
+        // 追加のスレッドのフォールトも root に届ける（どのスレッドのフォールトでもサーバを再起動する）
+        check(inv.copy(cn, server.S_THREAD_FAULT, ROOT_CN, fault, kura_abi.R_WRITE), "copy fault ep (threads)")
+    }
     check(inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, b.vs, ipcbuf), "tcb configure")
     check(inv.tcb_set_priority(tcb, kura_abi.SLOT_TCB, p.priority, if p.test_privileges { 254 } else { p.priority }), "set priority")
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)

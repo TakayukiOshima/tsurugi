@@ -6,6 +6,13 @@ static mut END: u64 = 0
 static mut TOP: u64 = 0
 static mut FREE: [48]u64 = [0; 48]
 static mut USED: u64 = 0
+/// 複数のスレッド（kura_rt.thread）から使うためのロック
+static mut LOCK: u32 = 0
+
+fn lk() -> *mut u32 {
+    // SAFETY: static のアドレスを取るだけ
+    unsafe { &mut LOCK as *mut u32 }
+}
 
 pub fn init(base: u64, len: u64) {
     // SAFETY: 起動時に 1 回だけ、スレッドが 1 つのときに呼ぶ
@@ -25,10 +32,17 @@ fn class_of(n: u64) -> u64 {
 
 @export
 extern "C" fn malloc(size: usize) -> *mut u8 {
+    kura_rt.thread.lock(lk())
+    let p = alloc(size)
+    kura_rt.thread.unlock(lk())
+    p
+}
+
+fn alloc(size: usize) -> *mut u8 {
     let need = size as u64 + 16
     let c = class_of(need)
     if c >= 48 { return 0 as *mut u8 }
-    // SAFETY: ヒープは BASE..END の読み書き可能な領域。単一スレッドで使う
+    // SAFETY: ヒープは BASE..END の読み書き可能な領域。ロックの中で呼ぶ
     unsafe {
         let head = FREE[c as usize]
         let blk = if head != 0 {
@@ -50,6 +64,12 @@ extern "C" fn malloc(size: usize) -> *mut u8 {
 @export
 extern "C" fn free(p: *mut u8) {
     if p.is_null() { return }
+    kura_rt.thread.lock(lk())
+    release(p)
+    kura_rt.thread.unlock(lk())
+}
+
+fn release(p: *mut u8) {
     // SAFETY: p は malloc が返した値（16 バイト前に区分の番号がある）
     unsafe {
         let blk = (p as u64) - 16

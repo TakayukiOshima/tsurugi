@@ -1,0 +1,343 @@
+//! スレッド（std.thread の下の関数の Kura 版）。
+//!
+//! policy の `threads = N` を書いたサーバは、std.thread で最大 N 個の追加のスレッドを使える。
+//! 追加のスレッドは「ワーカー」として必要になったときに作り、仕事（std.thread の関数と引数）を終えても消さずに次の仕事を待つ。
+//! - ワーカー k（1 から）は TCB・SchedContext・Notification と、IPC バッファ（sys.ipc_buffer_va(k)）を持つ。
+//!   オブジェクトはサーバの S_UNTYPED から作り、スタックはヒープから取る（サーバを消すとまとめて戻る）
+//! - 優先度・CPU 予算は最初のスレッドと同じ。コアは 1 番から順に割り振る（最初のスレッドが動くコアを避ける）
+//! - ワーカーのフォールト（パニックを含む）は最初のスレッドと同じく root に届き、サーバごと再起動される
+//! - 空いたワーカーがなく、上限まで作ってあれば、仕事は待ち行列に入り、手が空いたワーカーが順に取る
+//!
+//! futex は（アドレス, 待つスレッドの Notification）の表で実装する。ヒープ（malloc・free）は spin lock で守る。
+//! スレッドの中では計算とメモリの確保・解放を行う。ファイル・ソケット・標準入出力は最初のスレッドから使う
+//! （それらの表はロックで守っていない）。
+
+use kura_libos.{inv, server, sys}
+use kura_abi
+use std.intrinsics
+
+/// ワーカーのスタックの大きさ（ヒープの区分 2^18 に収まる大きさ）
+const STACK_LEN: u64 = 262144 - 64
+const MAX_JOBS: u64 = 64
+const MAX_WAITERS: u64 = 64
+
+const J_FREE: u32 = 0
+const J_QUEUED: u32 = 1
+const J_RUNNING: u32 = 2
+const J_DONE: u32 = 3
+
+// ---------------- spin lock ----------------
+
+/// 取れるまで回る（取れなければ他のスレッドに譲る）
+pub fn lock(l: *mut u32) {
+    loop {
+        // SAFETY: l は static の u32
+        if unsafe { intrinsics.atomic_swap[u32, 4](l, 1) } == 0 { return }
+        let mut spins = 0
+        // SAFETY: 同上
+        while unsafe { intrinsics.atomic_load[u32, 0](l as *const u32) } != 0 {
+            spins += 1
+            if spins > 64 { sys.yield_now(); spins = 0 }
+        }
+    }
+}
+
+pub fn unlock(l: *mut u32) {
+    // SAFETY: l は static の u32
+    unsafe { intrinsics.atomic_store[u32, 1](l, 0) }
+}
+
+// ---------------- 表 ----------------
+
+@derive(Clone, Copy)
+struct Job { gen: u32, state: u32, f: u64, arg: u64, seq: u64 }
+@derive(Clone, Copy)
+struct Worker { tcb: u64, ntfn: u64, signal: u64, job: u64, idle: bool }
+@derive(Clone, Copy)
+struct Waiter { addr: u64, signal: u64 }
+
+static mut LOCK: u32 = 0
+static mut JOBS: [64]Job = [Job { gen: 0, state: 0, f: 0, arg: 0, seq: 0 }; 64]
+static mut SEQ: u64 = 0
+static mut WORKERS: [16]Worker = [Worker { tcb: 0, ntfn: 0, signal: 0, job: 0, idle: false }; 16]
+static mut NWORKERS: u64 = 0
+static mut WAITERS: [64]Waiter = [Waiter { addr: 0, signal: 0 }; 64]
+/// 最初のスレッドの Notification（futex で待つときに作る）と、合図用の複製
+static mut MAIN_NTFN: u64 = 0
+static mut MAIN_SIGNAL: u64 = 0
+
+fn lk() -> *mut u32 {
+    // SAFETY: static のアドレスを取るだけ
+    unsafe { &mut LOCK as *mut u32 }
+}
+
+/// 作れる追加のスレッドの数
+pub fn limit() -> u64 {
+    let i = server.info()
+    let t = if i.threads > sys.MAX_THREADS { sys.MAX_THREADS } else { i.threads }
+    if t == 0 || i.cores == 0 { 0 } else { t }
+}
+
+/// 同時に動けるスレッドの数（std.thread.available_parallelism の値）
+pub fn cpu_count() -> u64 {
+    let i = server.info()
+    let t = limit()
+    if t == 0 { return 1 }
+    if t + 1 < i.cores { t + 1 } else { i.cores }
+}
+
+// ---------------- 待つ・起こす ----------------
+
+/// 今のスレッドの（待つ Notification, 合図用の複製）。最初のスレッドの分は初めて使うときに作る
+fn my_ntfn() -> Option[(u64, u64)] {
+    let k = sys.current_thread()
+    // SAFETY: WORKERS[k-1] はワーカー k 自身だけが待つのに使う。MAIN_* は最初のスレッドだけが書く
+    unsafe {
+        if k > 0 { let w = &WORKERS[(k - 1) as usize]; return Some((w.ntfn, w.signal)) }
+        if MAIN_NTFN == 0 {
+            let n = new_ntfn()?
+            MAIN_SIGNAL = n.1
+            MAIN_NTFN = n.0
+        }
+        Some((MAIN_NTFN, MAIN_SIGNAL))
+    }
+}
+
+fn new_ntfn() -> Option[(u64, u64)] {
+    let n = kura_rt.dev.take_slot()
+    let s = kura_rt.dev.take_slot()
+    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_NOTIFICATION, 0, server.S_CNODE, n, 1) != kura_abi.OK { return None }
+    if inv.mint(server.S_CNODE, s, server.S_CNODE, n, kura_abi.R_WRITE, 1) != kura_abi.OK { return None }
+    Some((n, s))
+}
+
+/// *addr が expected の間、起こされるまで待つ（起こされずに戻ることもある。呼出し側が値を確かめ直す）
+pub fn futex_wait(addr: *mut u32, expected: u32) {
+    if limit() == 0 { return }
+    let (ntfn, signal) = match my_ntfn() { Some(x) => x, None => { sys.yield_now(); return } }
+    lock(lk())
+    // SAFETY: addr は呼出し側の有効な u32。表はロックの中で触る
+    unsafe {
+        if intrinsics.atomic_load[u32, 4](addr as *const u32) != expected { unlock(lk()); return }
+        let mut i = 0usize
+        while i < MAX_WAITERS as usize && WAITERS[i].addr != 0 { i += 1 }
+        if i == MAX_WAITERS as usize { unlock(lk()); sys.yield_now(); return }
+        WAITERS[i] = Waiter { addr: addr as u64, signal: signal }
+    }
+    unlock(lk())
+    let _ = sys.wait(ntfn)
+}
+
+/// addr で待っているスレッドを最大 n 個起こす
+pub fn futex_wake(addr: *mut u32, n: u32) {
+    if limit() == 0 { return }
+    let mut woke = 0u32
+    lock(lk())
+    // SAFETY: 表はロックの中で触る
+    unsafe {
+        let mut i = 0usize
+        while i < MAX_WAITERS as usize && woke < n {
+            if WAITERS[i].addr == addr as u64 {
+                let _ = sys.signal(WAITERS[i].signal)
+                WAITERS[i].addr = 0
+                woke += 1
+            }
+            i += 1
+        }
+    }
+    unlock(lk())
+}
+
+// ---------------- ワーカー ----------------
+
+/// ワーカー k の入口（rdi = k）
+extern "C" fn worker_main(k: u64) -> ! {
+    let idx = (k - 1) as usize
+    loop {
+        // 割り当てられた仕事、なければ待ち行列の先頭を取る
+        lock(lk())
+        // SAFETY: 表はロックの中で触る
+        let job = unsafe {
+            let mut j = WORKERS[idx].job
+            if j == 0 { j = take_queued() }
+            if j != 0 {
+                WORKERS[idx].job = 0
+                WORKERS[idx].idle = false
+                JOBS[(j - 1) as usize].state = J_RUNNING
+            } else {
+                WORKERS[idx].idle = true
+            }
+            j
+        }
+        unlock(lk())
+        if job == 0 {
+            // SAFETY: ntfn はこのワーカーの Notification
+            let _ = sys.wait(unsafe { WORKERS[idx].ntfn })
+            continue
+        }
+        // SAFETY: 仕事は RUNNING の間このワーカーだけが読む。f は std.thread の入口（fn(*mut u8)）
+        unsafe {
+            let jb = &JOBS[(job - 1) as usize]
+            let f = intrinsics.transmute[u64, fn(*mut u8)](jb.f)
+            f(jb.arg as *mut u8)
+        }
+        lock(lk())
+        // SAFETY: 同上
+        let st = unsafe { let p = &mut JOBS[(job - 1) as usize].state as *mut u32; intrinsics.atomic_store[u32, 4](p, J_DONE); p }
+        unlock(lk())
+        futex_wake(st, 4294967295)
+    }
+}
+
+/// 待ち行列でいちばん古い仕事（番号 + 1）。なければ 0。ロックの中で呼ぶ
+fn take_queued() -> u64 {
+    let mut best = 0u64
+    let mut seq = 0u64
+    let mut i = 0u64
+    // SAFETY: ロックの中
+    unsafe {
+        while i < MAX_JOBS {
+            let j = &JOBS[i as usize]
+            if j.state == J_QUEUED && (best == 0 || j.seq < seq) { best = i + 1; seq = j.seq }
+            i += 1
+        }
+    }
+    best
+}
+
+/// ワーカー k（1 から）を作って動かす。失敗したら false
+fn create_worker(k: u64) -> bool {
+    let me = server.info()
+    let tcb = kura_rt.dev.take_slot()
+    let sc = kura_rt.dev.take_slot()
+    let ipc = kura_rt.dev.take_slot()
+    let (ntfn, signal) = match new_ntfn() { Some(x) => x, None => return false }
+    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_TCB, 0, server.S_CNODE, tcb, 1) != kura_abi.OK { return false }
+    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_SCHED_CONTEXT, 0, server.S_CNODE, sc, 1) != kura_abi.OK { return false }
+    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 12, server.S_CNODE, ipc, 1) != kura_abi.OK { return false }
+    if !kura_rt.dev.map_at(ipc, sys.ipc_buffer_va(k), kura_abi.MAP_RW) { return false }
+    // SAFETY: ヒープから取るだけ（ワーカーは消さないので返さない）
+    let stack = unsafe { std.sys.malloc(STACK_LEN as usize) } as u64
+    if stack == 0 { return false }
+    let top = (stack + STACK_LEN) & !15
+    // SAFETY: ワーカー k の表の要素は、まだ誰も使っていない
+    unsafe { WORKERS[(k - 1) as usize] = Worker { tcb: tcb, ntfn: ntfn, signal: signal, job: 0, idle: false } }
+    sys.register_thread(k, stack, top)
+    if inv.tcb_configure(tcb, server.S_THREAD_FAULT, sys.ipc_buffer_va(k), server.S_CNODE, server.S_VSPACE, ipc) != kura_abi.OK { return false }
+    if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { return false }
+    if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { return false }
+    if inv.sc_bind(sc, tcb) != kura_abi.OK { return false }
+    // 最初のスレッドが動くコア（0）を避けて、1 番から順に割り振る
+    let core = if me.cores > 1 { 1 + (k - 1) % (me.cores - 1) } else { 0 }
+    if inv.tcb_set_affinity(tcb, core) != kura_abi.OK { return false }
+    let entry: extern "C" fn(u64) -> ! = worker_main
+    // SAFETY: 関数のアドレスを取るだけ
+    let rip = unsafe { intrinsics.transmute[extern "C" fn(u64) -> !, u64](entry) }
+    inv.tcb_write_registers5(tcb, true, rip, top - 8, k, 0) == kura_abi.OK
+}
+
+/// 仕事 f(arg) を始める。戻り値は識別子（0 なら作れなかった）
+pub fn spawn(f: *const u8, arg: *mut u8) -> u64 {
+    let max = limit()
+    if max == 0 { return 0 }
+    lock(lk())
+    // SAFETY: 表はロックの中で触る
+    let (h, j) = unsafe {
+        let mut i = 0usize
+        while i < MAX_JOBS as usize && JOBS[i].state != J_FREE && JOBS[i].state != J_DONE { i += 1 }
+        if i == MAX_JOBS as usize { unlock(lk()); return 0 }
+        SEQ += 1
+        let g = JOBS[i].gen + 1
+        JOBS[i] = Job { gen: g, state: J_QUEUED, f: f as u64, arg: arg as u64, seq: SEQ }
+        (((g as u64) << 8) | i as u64, i as u64 + 1)
+    }
+    // 空いているワーカーに渡す
+    // SAFETY: 同上
+    let target = unsafe {
+        let mut w = 0u64
+        let mut k = 0u64
+        while k < NWORKERS {
+            if WORKERS[k as usize].idle && WORKERS[k as usize].job == 0 { w = k + 1; break }
+            k += 1
+        }
+        if w > 0 {
+            // 直接渡した仕事は待ち行列から外す（他のワーカーが同じ仕事を取らないように）
+            WORKERS[(w - 1) as usize].job = j
+            WORKERS[(w - 1) as usize].idle = false
+            JOBS[(j - 1) as usize].state = J_RUNNING
+        }
+        w
+    }
+    // SAFETY: 同上
+    let grow = unsafe { if target == 0 && NWORKERS < max { NWORKERS += 1; NWORKERS } else { 0 } }
+    unlock(lk())
+    if target > 0 {
+        // SAFETY: signal はワーカーの Notification への合図用の複製
+        let _ = sys.signal(unsafe { WORKERS[(target - 1) as usize].signal })
+    } else if grow > 0 {
+        // 新しいワーカーは、動き出すと待ち行列の先頭（この仕事か、それより前の仕事）を取る
+        if !create_worker(grow) {
+            // 作れなかったワーカーの番号は使わない（数は戻さない）。仕事がまだ誰にも取られていなければ取り消す
+            lock(lk())
+            // SAFETY: 同上
+            let cancel = unsafe { let q = JOBS[(j - 1) as usize].state == J_QUEUED; if q { JOBS[(j - 1) as usize].state = J_FREE }; q }
+            unlock(lk())
+            if cancel { return 0 }
+        }
+    }
+    h
+}
+
+/// 仕事 h が終わるのを待つ
+pub fn join(h: u64) -> i32 {
+    let i = (h & 255) as usize
+    let g = (h >> 8) as u32
+    if i >= MAX_JOBS as usize { return -1 }
+    loop {
+        lock(lk())
+        // SAFETY: 表はロックの中で触る
+        let (gen, st, p) = unsafe { (JOBS[i].gen, JOBS[i].state, &mut JOBS[i].state as *mut u32) }
+        if gen != g || st == J_DONE {
+            // SAFETY: 同上。終わった仕事の欄を空ける
+            unsafe { if gen == g { JOBS[i].state = J_FREE } }
+            unlock(lk())
+            return 0
+        }
+        unlock(lk())
+        futex_wait(p, st)
+    }
+}
+
+// ---------------- std.sys の関数 ----------------
+
+@export
+extern "C" fn tsr_cpu_count() -> u64 { cpu_count() }
+@export
+extern "C" fn tsr_thread_spawn(f: *const u8, arg: *mut u8) -> u64 { spawn(f, arg) }
+@export
+extern "C" fn tsr_thread_join(h: u64) -> i32 { join(h) }
+@export
+extern "C" fn tsr_futex_wait(addr: *mut u32, expected: u32) { futex_wait(addr, expected) }
+@export
+extern "C" fn tsr_futex_wake(addr: *mut u32, n: u32) { futex_wake(addr, n) }
+@export
+extern "C" fn tsr_thread_yield() { sys.yield_now() }
+@export
+extern "C" fn tsr_sleep_ns(ns: u64) {
+    // 自分の Notification を時間切れまで待つ（Notification がなければ時刻を見ながら譲る）
+    let end = sys.time_ns() + ns
+    let n = my_ntfn_if_threads()
+    loop {
+        let now = sys.time_ns()
+        if now >= end { return }
+        match n {
+            Some(c) => { let _ = sys.wait_timeout(c, end - now) }
+            None => sys.yield_now()
+        }
+    }
+}
+
+fn my_ntfn_if_threads() -> Option[u64] {
+    if limit() == 0 { return None }
+    match my_ntfn() { Some((n, _)) => Some(n), None => None }
+}

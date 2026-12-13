@@ -534,6 +534,13 @@ def main():
         vm.send("こんにちは", slow=True)
         vm.expect(r"\[chat\] こんにちは。Kura の上の Tsumugi です", 120)
         print("ok   chat: AI shell on Kura", flush=True)
+        # 推論の行列計算は std.thread のワーカー（追加の TCB）で複数のコアに分ける
+        vm.send("/model bench", slow=True)
+        m = vm.expect(r"\[model\] 行列計算 .*?：1 スレッド (\d+) ms、(\d+) スレッド (\d+) ms（結果は(\S+)）", 600)
+        one, nthr, many, same = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+        cores = int(os.environ.get("KURA_SMP", "2"))
+        assert nthr == min(cores, 16) and same == "同じ" and (nthr == 1 or many < one), m.group(0)
+        print("ok   threads: inference matvec on %d cores (%d ms -> %d ms, same result)" % (nthr, one, many), flush=True)
         # Linux で作ったアプリが Kura に知らされ、Kura が検索してソースごと取得する
         lin.send("/new memo memo メモ")
         lin.expect(r"\[ok\] メモ（memo）を作成しました", 600)

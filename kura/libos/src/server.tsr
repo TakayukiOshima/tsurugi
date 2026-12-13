@@ -34,6 +34,8 @@ pub const S_DEVICE_UNTYPED: u64 = 32
 pub const S_POLICY_CAPS: u64 = 16
 /// 空きスロットの先頭（サーバが自由に使う）
 pub const S_FREE: u64 = 64
+/// threads のサーバ：追加のスレッドのフォールトの送り先（root への Endpoint。最初のスレッドと同じ badge）
+pub const S_THREAD_FAULT: u64 = 1022
 pub const SERVER_CNODE_BITS: u64 = 12
 
 /// 起動情報のページ（BOOTINFO_VA に読取専用でマップ）
@@ -88,6 +90,10 @@ pub struct ServerInfo {
     pub drv_shared_va: u64
     /// デバイスサーバだけ：割込みのベクタ（MSI-X のメッセージに書く。なければ 0）
     pub irq_vector: u64
+    /// 動いている CPU コアの数
+    pub cores: u64
+    /// policy の threads：std.thread で作れる追加のスレッドの数（0 なら 1 スレッド）
+    pub threads: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

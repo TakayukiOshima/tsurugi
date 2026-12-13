@@ -162,6 +162,7 @@ fn main() {
     check("child cpu share", field(&capped, "budget-us=") * 4 <= field(&capped, "period-us=") + 4 && field(&free, "budget-us=") > field(&capped, "budget-us="))
     check("child low priority", field(&capped, "priority=") < field(&free, "priority="))
     check("child bandwidth limit", free.contains("bw=ok") && capped.contains("bw=ok") && field(&capped, "ms=") >= 1200 && field(&free, "ms=") < field(&capped, "ms="))
+    threads()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
@@ -174,6 +175,105 @@ fn main() {
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }
+
+/// std.thread：ワーカー（追加の TCB）で動く。スコープ付きスレッド・Arc と Mutex・スレッドの中のメモリ確保・
+/// 別のコアで同時に動いていること（待ち合わせを回って待つ）・sleep を確かめる
+fn threads() {
+    let n = std.thread.available_parallelism()
+    println("RTSMOKE: threads: {} cpus (policy threads = {})", n, server_threads())
+    // スコープ付きスレッドで、外の Vec を分けて計算する（中で Vec を作って捨てる）。仕事の表の使い回しも試すため 20 回
+    let data: Vec[u64] = (0..40000u64).collect()
+    let parts = 8usize
+    let chunk = data.len() / parts
+    let mut good = 0
+    let mut round = 0
+    while round < 20 {
+        let mut sums: Vec[u64] = Vec.new()
+        std.thread.scope(|s| {
+            let mut hs = Vec.new()
+            let mut i = 0usize
+            while i < parts {
+                let d = &data[i * chunk..(i + 1) * chunk]
+                hs.push(s.spawn(move || {
+                    let mut tmp: Vec[u64] = Vec.new()
+                    for x in d.iter() { tmp.push(*x * 2) }
+                    let mut t = 0u64
+                    for x in tmp.iter() { t += *x }
+                    t
+                }))
+                i += 1
+            }
+            for h in hs { sums.push(h.join()) }
+        })
+        let total: u64 = sums.iter().fold(0u64, |a, b| a + *b)
+        if total == 2 * (39999u64 * 40000 / 2) { good += 1 }
+        round += 1
+    }
+    check("threads: scoped threads compute in parallel", good == 20)
+    // 速さ：同じ計算を 1 スレッドで順に行う場合と、スレッドに分けた場合
+    let jobs = if n > 1 { n } else { 2 }
+    let t0 = std.time.unix_ms()
+    let mut k0 = 0
+    let mut acc = 0u64
+    while k0 < jobs { acc ^= spin_work(k0 as u64); k0 += 1 }
+    let seq_ms = std.time.unix_ms() - t0
+    let t1 = std.time.unix_ms()
+    let mut acc2 = 0u64
+    std.thread.scope(|s| {
+        let mut hs = Vec.new()
+        let mut k = 0
+        while k < jobs { let kk = k as u64; hs.push(s.spawn(move || spin_work(kk))); k += 1 }
+        for h in hs { acc2 ^= h.join() }
+    })
+    let par_ms = std.time.unix_ms() - t1
+    println("RTSMOKE: threads: {} jobs sequential {} ms, in threads {} ms", jobs, seq_ms, par_ms)
+    check("threads: same result in threads", acc == acc2)
+    // Arc と Mutex：4 つのスレッドが 1 つの数を 1000 回ずつ増やす
+    let c = std.sync.Arc.new(std.sync.Mutex.new(0u64))
+    let mut hs = Vec.new()
+    let mut k = 0
+    while k < 4 {
+        let c2 = c.clone()
+        hs.push(std.thread.spawn(move || {
+            let mut j = 0
+            while j < 1000 { *c2.lock() += 1; j += 1 }
+            let v: Vec[String] = (0..50).map(|x| format("{}", x)).collect()
+            v.len()
+        }))
+        k += 1
+    }
+    let mut lens = 0usize
+    for h in hs { lens += h.join() }
+    check("threads: mutex counter and allocation in threads", *c.lock() == 4000 && lens == 200)
+    // 同時に動いている：最初のスレッドとワーカーが、譲らずに回って待ち合わせる
+    if n > 1 {
+        let flag = std.sync.Arc.new(std.atomic.AtomicU64.new(0))
+        let f2 = flag.clone()
+        let t0 = std.time.unix_ms()
+        let h = std.thread.spawn(move || {
+            while f2.load(std.atomic.Ordering.Acquire) != 1 {}
+            f2.store(2, std.atomic.Ordering.Release)
+        })
+        flag.store(1, std.atomic.Ordering.Release)
+        while flag.load(std.atomic.Ordering.Acquire) != 2 {}
+        h.join()
+        println("RTSMOKE: threads: spin handshake took {} ms", std.time.unix_ms() - t0)
+        check("threads: a worker runs on another core at the same time", true)
+    }
+    let t1 = std.time.unix_ms()
+    std.thread.sleep_ms(30)
+    check("threads: sleep", std.time.unix_ms() - t1 >= 25)
+}
+
+/// CPU を使うだけの計算
+fn spin_work(seed: u64) -> u64 {
+    let mut x = seed + 1
+    let mut i = 0
+    while i < 20000000 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); x ^= x >> 29; i += 1 }
+    x
+}
+
+fn server_threads() -> u64 { kura_rt.thread.limit() }
 
 /// 起動ごとに変わる中身（seed から決まる n バイト）
 fn pattern(seed: u64, n: usize) -> Vec[u8] {

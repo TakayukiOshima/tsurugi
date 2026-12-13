@@ -165,7 +165,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 
 | 層 | 内容 |
 |---|---|
-| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。サーバは 1 スレッドで、CPU の数を 1 と答える（std.thread でスレッドは作れない。推論エンジンの行列計算などは 1 スレッドで動く） |
+| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
 | `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者とは root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と 2 つの Notification でやり取りする。落ちても root が作り直し、リングの続きから動く |
 | `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
@@ -197,6 +197,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
 | policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
 | policy の `spawn_mib` | 子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って `S_SPAWN_UNTYPED` に移す）と、自分の TCB・SchedControl・VSpace を渡す |
+| policy の `threads` | std.thread で使える追加のスレッドの数（0〜16）。自分の TCB（優先度の権限）・SchedControl・VSpace・8 MiB の Untyped（スレッドの TCB・SchedContext・Notification・IPC バッファを作る）と、root へのフォールトの Endpoint（`S_THREAD_FAULT`。最初のスレッドと同じ badge なので、どのスレッドが落ちてもサーバを再起動する）を渡す。ServerInfo の `cores`・`threads` に書く。スレッド k の IPC バッファは `ipc_buffer_va(k)` で、libos はスタックの位置から今のスレッドを見分けて使い分ける |
 | 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）・IOSpace（`S_IO_SPACE`）を渡す。持てるのは 1 サーバだけ。kura_rt は DMA の領域（2 MiB）を IOVA = 物理アドレスで IOSpace に登録し、virtio の ACCESS_PLATFORM を受け入れる |
@@ -246,6 +247,13 @@ Tsumugi は `net` 権限（`@permission(net(host = "…"))`）を宣言し、付
 （トークンバケット、0.25 秒分までためられる。TCP の送信は受け付けるバイト数を減らし、受信は「まだない」と答え、UDP は超えた分を捨て、poll は使い切った向きを知らせない）。
 付けなければ、子の優先度と CPU 予算は親と同じで、ヒープは 32 MiB です。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます（外部通信と資源の上限も含む）。
 
+**スレッド**：policy に `threads = N`（最大 16）を書いたサーバでは、`std.thread.spawn`・`std.thread.scope`・`std.sync.Mutex`・`Arc`・`sleep_ms` が使えます。
+kura_rt は spawn のたびに空いているワーカー（追加のスレッド）に仕事を渡し、なければ N 個まで作ります。ワーカーは TCB・SchedContext（最初のスレッドと同じ優先度・予算）・
+Notification・IPC バッファを `S_UNTYPED` から、256 KiB のスタックをヒープから取り、コア 1 番から順に割り振ります。join と futex は Notification で待ち、ヒープは spin lock で守ります。
+`std.thread.available_parallelism()` は `N + 1` とコアの数の小さい方です。ワーカーがパニックすると、root がサーバごと作り直します。
+`tools/kura.py smoke` が確かめます（スコープ付きスレッドの計算を 20 回、仕事の表の使い回し、Mutex、スレッドの中のメモリ確保、別のコアで同時に動いていること、sleep）。
+Tsumugi の構成は `threads = 15` で、推論エンジンの行列計算をコアの数だけのスレッドに分けます（`/model bench`。Kura の e2e が結果が同じで速くなることを確かめます）。
+
 Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼むときに Kura 用の ELF も作ってもらいます。頼まれた Linux のノードは、
 通常のビルドと試験のあとで、同じソースに `[target] kind = "freestanding"` と `kura_rt` への依存を足して Kura 用にビルドし（`TSUMUGI_KURA`、
 既定は SDK の隣の `kura/`）、ELF を一時的な ID で渡します。Kura のノードは少しずつ取り寄せ、SHA-256 を確かめてから保存します。
@@ -263,7 +271,9 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
 - カーネルはビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
-- root task と Tsumugi のサーバはコア 0 で動きます（policy でのコアの指定はまだありません）。kura_rt は CPU の数を 1 と答えます
+- root task と Tsumugi のサーバの最初のスレッドはコア 0 で動きます（policy でのコアの指定はまだありません）。std.thread のワーカーはコア 1 番から順に割り振ります
+- std.thread のワーカーは一度作ると消さず、次の仕事を待ちます（最大 `threads` 個。それより多く同時に spawn すると、待ち行列に入って空いたワーカーが順に動かします）。ワーカーのスタックは 256 KiB です
+- kura_rt のファイル・ソケット・標準入出力の表はロックで守っていないため、std.thread のスレッドの中では計算とメモリの確保・解放だけを行います（入出力は最初のスレッドから）
 - NUMA のノード番号は BootInfo の Untyped に書くだけで、root はまだノードを見てメモリを選びません
 - KPTI のトランポリン（入口のコード・GDT・TSS・IDT・コアごとの領域）の位置はユーザ実行中も TLB に載るため、カーネルの位置（KASLR）の手がかりになります（Linux の cpu_entry_area と同じ）。PCID は TCG にないため、PCID を使う経路は QEMU では試せていません
 

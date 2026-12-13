@@ -61,13 +61,50 @@ pub fn ipc_buffer_va(thread: u64) -> u64 { IPC_BUFFER_VA + 0x10000 * thread }
 
 static mut MY_IPCBUF: u64 = IPC_BUFFER_VA
 
-/// このスレッドの IPC バッファの位置を設定する（追加スレッドの最初に呼ぶ）
+/// このスレッドの IPC バッファの位置を設定する（スレッドが 1 つのプログラムの追加スレッド用）
 pub fn set_ipc_buffer(va: u64) {
-    // SAFETY: スレッドごとに一度書く（v0.1 のユーザ空間はスレッドを持つプログラムでも同じ位置を共有しない）
+    // SAFETY: スレッドごとに一度書く（スタックを登録したスレッドは register_thread の表が優先する）
     unsafe { MY_IPCBUF = va }
 }
 
+/// 追加のスレッドの数の上限（スレッド k の IPC バッファは ipc_buffer_va(k)、k = 1..MAX_THREADS）
+pub const MAX_THREADS: u64 = 16
+static mut NTHREADS: u64 = 0
+static mut STACK_LO: [16]u64 = [0; 16]
+static mut STACK_HI: [16]u64 = [0; 16]
+
+/// 追加のスレッド k（1 から）のスタックの範囲を登録する。スレッドを動かす前に、作る側のスレッドが呼ぶ。
+/// 登録した範囲にスタックがあるスレッドは、IPC バッファとして ipc_buffer_va(k) を使う
+pub fn register_thread(k: u64, lo: u64, hi: u64) {
+    if k == 0 || k > MAX_THREADS { return }
+    // SAFETY: 範囲を書いてから数を増やす（読む側は数より前の要素だけを読む）
+    unsafe {
+        STACK_LO[(k - 1) as usize] = lo
+        STACK_HI[(k - 1) as usize] = hi
+        std.atomic.fence(std.atomic.Ordering.SeqCst)
+        if k > NTHREADS { NTHREADS = k }
+    }
+}
+
+/// 今動いているスレッドの番号（最初のスレッドは 0、register_thread したスレッドは k）
+pub fn current_thread() -> u64 {
+    // SAFETY: 読むだけ。NTHREADS は増えるだけ
+    unsafe {
+        let n = std.intrinsics.volatile_load(&NTHREADS as *const u64)
+        if n == 0 { return 0 }
+        let sp: u64 = asm("movq %rsp, %rax", "={rax}")
+        let mut k = 0u64
+        while k < n {
+            if sp >= STACK_LO[k as usize] && sp < STACK_HI[k as usize] { return k + 1 }
+            k += 1
+        }
+        0
+    }
+}
+
 pub fn ipcbuf() -> u64 {
+    let k = current_thread()
+    if k > 0 { return ipc_buffer_va(k) }
     // SAFETY: 読むだけ
     unsafe { MY_IPCBUF }
 }

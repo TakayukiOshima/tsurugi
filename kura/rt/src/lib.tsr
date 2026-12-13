@@ -11,7 +11,8 @@
 //! | 時刻 | 起動からの時刻と、起動時に RTC から読んだ UTC |
 //! | ファイル | メモリ上のファイルシステム（起動時に initrd の `rootfs/` 以下を読み込む）。電源を切ると消える |
 //! | 引数・環境変数 | initrd の `<サーバ名>.args`・`<サーバ名>.env` |
-//! | 子プロセス | 使えない（失敗を返す） |
+//! | 子プロセス | spawn_mib のサーバで、Kura の ELF を子プロセスとして動かす（spawn.tsr） |
+//! | スレッド | threads のサーバで、std.thread の関数をワーカー（追加の TCB）で動かす（thread.tsr） |
 //! | UDP ソケット | 同じサーバの中のループバックと、ネットワークサーバ（netstack）への IPC |
 //! | 数学関数 | exp・log・sin・cos・tanh・pow |
 //! | libsodium 互換 | kura_crypto（Ed25519・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・SHA-256・HMAC・BLAKE2b） |

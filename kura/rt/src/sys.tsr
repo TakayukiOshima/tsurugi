@@ -240,21 +240,7 @@ extern "C" fn tsr_getenv(name: *const u8, name_len: usize, out_len: *mut usize) 
     }
 }
 
-// ---------------- スレッド（Kura のサーバは 1 スレッド） ----------------
-// CPU の数を 1 と答えるので、std.thread を使うライブラリ（推論エンジンの行列計算など）は 1 スレッドで動く。
-// スレッドは作れない（作ろうとすると std.thread の側で失敗になる）。
-
-@export
-extern "C" fn tsr_cpu_count() -> u64 { 1 }
-@export
-extern "C" fn tsr_thread_spawn(f: *const u8, arg: *mut u8) -> u64 { let _ = f; let _ = arg; 0 }
-@export
-extern "C" fn tsr_thread_join(h: u64) -> i32 { let _ = h; -1 }
-/// 待つ相手のスレッドがいないので、すぐ戻る（呼び出し側は値を確かめ直す）
-@export
-extern "C" fn tsr_futex_wait(addr: *mut u32, expected: u32) { let _ = addr; let _ = expected }
-@export
-extern "C" fn tsr_futex_wake(addr: *mut u32, n: u32) { let _ = addr; let _ = n }
+// スレッド（tsr_thread_spawn・tsr_futex_wait など）は thread.tsr
 
 // ---------------- 子プロセス（Kura の上では使えない） ----------------
 

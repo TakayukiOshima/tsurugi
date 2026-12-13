@@ -27,7 +27,7 @@ const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--p
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -486,7 +486,11 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     }
     else if c == "/model" {
         let sub = if parts.len() >= 2 { parts[1] } else { "" }
-        if sub == "fetch" && parts.len() >= 3 {
+        if sub == "bench" {
+            // 推論の行列計算（4 ビット量子化の行列 × ベクトル）を 1 スレッドと複数のスレッドで比べる
+            let (one, many, n, same) = tsumugi.ai.engine.bench(1024, 1024, 32)
+            println("[model] 行列計算 1024×1024 ×32 回：1 スレッド {} ms、{} スレッド {} ms（結果は{}）", one, n, many, if same { "同じ" } else { "異なる" })
+        } else if sub == "fetch" && parts.len() >= 3 {
             // つながっているノードを ID の先頭で選ぶ
             let mut peer = None
             for p in n.ep.connected_peers().iter() { if hex(p).starts_with(parts[2]) { peer = Some(*p) } }

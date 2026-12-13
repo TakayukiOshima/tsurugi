@@ -13,8 +13,10 @@ static mut NEXT_VA: u64 = 0x0000_5000_0000_0000
 pub fn available() -> bool { server.info().dev_count > 0 }
 
 pub fn take_slot() -> u64 {
-    // SAFETY: 単一スレッド
-    unsafe { let s = NEXT_SLOT; NEXT_SLOT += 1; if NEXT_SLOT > 1000 { kura_libos.rt.die("device slots exhausted") }; s }
+    // SAFETY: 複数のスレッド（kura_rt.thread のワーカーを作るとき）から呼ばれるので、アトミックに進める
+    let s = unsafe { std.intrinsics.atomic_fetch_add[u64, 4](&mut NEXT_SLOT as *mut u64, 1) }
+    if s >= 1000 { kura_libos.rt.die("device slots exhausted") }
+    s
 }
 
 /// Frame を va に写す（途中の表がなければ DMA 用の Untyped から作る）
