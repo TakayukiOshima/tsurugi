@@ -5,5 +5,5 @@ version = 1
 name = "p2p-core"
 version = "2.0.0"
 source = "path+/home/user/tsurugi/apps/tsumugi/../../packages/p2p-core"
-sha256 = "67f36eaebc3cb6f3f19c1700c18150faf2569047019156283536f8966e3fd04a"
+sha256 = "74d718a94af24fbfd3b5bd0a0e438f58da9ee258166b241a2fe2edcdbc5fbbb6"
 dependencies = []

@@ -803,15 +803,19 @@ impl Link for Node {
         // 推論の要求は推論チャネル、それ以外は配布チャネル
         let ch = match Cbor.decode(req.as_slice()) { Ok(c) => if c.get(6).is_some() { transport.CH_INFER } else { transport.CH_DIST }, Err(_) => transport.CH_DIST }
         if !self.ep.send(to, ch, RPC_STREAM, rpc_env(0, id, req.as_slice()).as_slice()) { return None }
-        while std.time.unix_ms() < start + timeout_ms {
+        // 相手は答えを作る間（ビルドなど、資源の上限で遅くなることもある）止まって見えることがある。待つ間は離脱としない
+        self.ep.hold_liveness(to, timeout_ms)
+        let mut got = None
+        while got.is_none() && std.time.unix_ms() < start + timeout_ms {
             self.tick(10)
             let mut i = 0usize
             while i < self.responses.len() {
-                if self.responses[i].0 == id { let r = self.responses.remove(i); return Some(r.1) }
+                if self.responses[i].0 == id { let r = self.responses.remove(i); got = Some(r.1); break }
                 i += 1
             }
         }
-        None
+        self.ep.hold_liveness(to, 0)
+        got
     }
 }
 

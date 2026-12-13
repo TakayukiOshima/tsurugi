@@ -151,6 +151,8 @@ struct ConnState {
     last_recv: u64
     last_ping: u64
     misses: u32
+    /// この時刻までは、応答がなくても離脱としない（相手に頼んだ長い処理の答えを待つ間。hold_liveness）
+    hold_until: u64
     pub offset_ms: i64
     has_offset: bool
 }
@@ -525,7 +527,7 @@ impl Endpoint {
         // 接続の総数の上限（使い捨ての身元を大量に作って接続してくる相手に、状態を無制限に持たされないように）
         if self.conns.len() >= MAX_CONNS { return }
         let _ = self.conns.insert(conn_id, ConnState { conn: conn, peer: peer, addr: addr, path: path, kind: kind.clone(), initiator_is_me: initiator_is_me,
-            last_recv: now, last_ping: now, misses: 0, offset_ms: 0, has_offset: false })
+            last_recv: now, last_ping: now, misses: 0, hold_until: 0, offset_ms: 0, has_offset: false })
         let is_new = !self.peers.contains_key(&peer)
         if is_new {
             let _ = self.peers.insert(peer, PeerInfo { primary: conn_id, conns: Vec.from_slice(&[conn_id]), kind: kind.clone() })
@@ -998,6 +1000,7 @@ impl Endpoint {
         for cid in cids.iter() {
             let cs = self.conns.get_mut(cid).unwrap()
             cs.conn.on_timer(now)
+            if now < cs.hold_until { continue }
             let since = if now > cs.last_recv { now - cs.last_recv } else { 0 }
             // PING は前の PING から間隔をあけて送る（自分が長く止まっていた後でも、相手に答える時間を残す）
             let since_ping = if now > cs.last_ping { now - cs.last_ping } else { 0 }
@@ -1067,6 +1070,18 @@ impl Endpoint {
     }
 
     /// 統計：(接続数, 経路表のノード数, 保管している記録数)
+    /// 相手に長い処理（ビルドなど）を頼んで答えを待つ間、相手が止まって見えても ms ミリ秒は離脱としない（0 で元に戻す）。
+    /// 頼まれた側は処理の間ネットワークを扱えないことがあるため
+    pub fn hold_liveness(&mut self, peer: &NodeId, ms: u64) {
+        let now = std.time.unix_ms()
+        let until = if ms == 0 { 0 } else { now + ms }
+        let cids: Vec[u64] = { let mut v = Vec.new(); for k in self.conns.keys() { v.push(*k) }; v }
+        for cid in cids.iter() {
+            let cs = self.conns.get_mut(cid).unwrap()
+            if cs.peer == *peer { cs.hold_until = until; if ms == 0 { cs.misses = 0; cs.last_ping = now } }
+        }
+    }
+
     pub fn stats(&self) -> (usize, usize, usize) { (self.peers.len(), self.routing.len(), self.records.len()) }
 }
 
@@ -1217,6 +1232,32 @@ fn liveness_survives_a_long_stall_of_both_sides() {
     let mut gone = false
     for e in log.iter() { match &e.1 { Event.Disconnected { .. } => gone = true, _ => {} } }
     assert(!gone && eps[0].is_connected(&b))
+}
+
+@test
+fn held_peer_is_kept_while_it_works_for_us() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let b = eps[1].node_id()
+    let addr = eps[1].local_addr()
+    eps[0].connect(addr, Some(b))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    assert(eps[0].is_connected(&b))
+    // 相手（1）が長い処理で止まっている間、待つ側（0）は離脱としない
+    eps[0].hold_liveness(&b, 5000)
+    let worker = eps.remove(1)
+    run(&mut eps, 1200, &mut log)
+    assert(eps[0].is_connected(&b))
+    eps.push(worker)
+    run(&mut eps, 300, &mut log)
+    eps[0].hold_liveness(&b, 0)
+    run(&mut eps, 600, &mut log)
+    let mut gone = false
+    for e in log.iter() { match &e.1 { Event.Disconnected { .. } => gone = true, _ => {} } }
+    assert(!gone && eps[0].is_connected(&b) && eps[1].is_connected(&eps[0].node_id()))
 }
 
 @test
