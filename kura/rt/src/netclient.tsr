@@ -5,7 +5,12 @@
 //! 接頭辞 KURA_PREFIX6（既定 fec0::、/64）に MAC から作る EUI-64 をつないだもの（SLAAC と同じ形）。
 //! リンクローカルのアドレス fe80::（MAC から作る EUI-64）も持つ。
 //! 起動時にルータ要請（RS）を送り、ルータ広告（RA）の接頭辞情報（A フラグ、/64）でアドレスを、送り元でゲートウェイを決める
-//! （KURA_IP6・KURA_GATEWAY6 を指定したときは、そちらを使う）。
+//! （KURA_IP6・KURA_GATEWAY6 を指定したときは、そちらを使う）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、
+//! 名前の解決に使う（KURA_DNS を指定したときは、そちらを使う）。
+//! IPv6 のアドレスは使う前に重複アドレス検出（DAD、RFC 4862。送り元 :: の近隣要請を 1 回送り、1 秒待つ）をする。
+//! 待つ間もアドレスは使う（RFC 4429 の楽観的 DAD と同じ考え方）。ほかの台が同じアドレスを使っている（近隣広告が来る）か、
+//! 同時に同じアドレスを検出している（送り元 :: の近隣要請が来る）と分かったら、そのアドレスは使わない
+//! （前のアドレスがあればそれに戻し、なければグローバルのアドレスを持たない。リンクローカルが重複したときは記録に残すだけ）。
 //!
 //!
 //! フレームの出し入れには 2 つの形がある：
@@ -51,6 +56,12 @@ struct Nic {
     gw6: [16]u8
     ndp: Vec[([16]u8, [6]u8)]
     pending6: Vec[([16]u8, Vec[u8])]
+    /// DAD を待っているアドレスと期限、重複が分かったアドレス、重複したら戻すアドレス
+    tent: Vec[([16]u8, u64)]
+    dup: Vec[[16]u8]
+    prev6: [16]u8
+    /// ルータ広告で知った DNS サーバ（RDNSS）と期限
+    rdnss: Vec[([16]u8, u64)]
 }
 
 static mut NIC: u64 = 0
@@ -143,7 +154,8 @@ pub fn init_device(vector: u64) -> bool {
     }
     let n = Nic { shared: 0, common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
-        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new() }
+        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -184,7 +196,8 @@ fn init_remote() {
     }
     let n = Nic { shared: sh, common: 0, notify: 0, notify_mult: 0u32, devcfg: 0, rx_notify_off: 0u16, tx_notify_off: 0u16, va: 0, pa: 0,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: kura_rt.drvshm.mac(sh), ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
-        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new() }
+        ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     start_stack("network via device server")
@@ -220,10 +233,143 @@ fn start_stack(what: &str) {
     io.puts(" ip6 ")
     io.puts(ip.fmt(&ip6).as_str())
     io.puts("\n")
+    // 重複アドレス検出
+    dad_start(ll6)
+    dad_start(ip6)
     // ゲートウェイの MAC を先に調べる
     arp_request(gw)
     neighbor_solicit(gw6)
     router_solicit()
+}
+
+const DAD_NS: u64 = 1000000000
+
+/// 重複アドレス検出を始める：送り元 :: で、目標のアドレスの要請ノードマルチキャストに近隣要請を送る（リンク層アドレスの選択肢は付けない）
+fn dad_start(a: [16]u8) {
+    let n = nic()
+    let mut i = 0usize
+    while i < n.dup.len() { if n.dup[i] == a { let _ = n.dup.remove(i) } else { i += 1 } }
+    for t in n.tent.iter() { if t.0 == a { return } }
+    n.tent.push((a, sys.time_ns() + DAD_NS))
+    let dst = solicited_node(&a)
+    let src = [0u8; 16]
+    let mut b = Vec.from_slice(&[135u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.extend_from_slice(&a)
+    icmp6(&src, &dst, &mut b)
+    let pkt = ip6_packet(&src, &dst, 58u8, 255u8, b.as_slice())
+    let f = eth(&mac_of6(&dst).unwrap(), 34525u16, pkt.as_slice())
+    send_frame(f.as_slice())
+}
+
+fn tentative(a: &[16]u8) -> bool { for t in nic().tent.iter() { if t.0 == *a { return true } }; false }
+
+/// 重複が分かった：使わない（グローバルは前のアドレスに戻す）
+fn dad_failed(a: [16]u8) {
+    let n = nic()
+    let mut i = 0usize
+    while i < n.tent.len() { if n.tent[i].0 == a { let _ = n.tent.remove(i) } else { i += 1 } }
+    if n.dup.contains(&a) { return }
+    n.dup.push(a)
+    io.puts("kura_rt: ipv6 duplicate address ")
+    io.puts(ip.fmt(&a).as_str())
+    if a == n.ip6 {
+        let back = n.prev6
+        n.ip6 = back
+        kura_rt.netif.set_ip6(back)
+        io.puts(" (DAD), not used; ip6 ")
+        io.puts(if ip.is_unspecified(&back) { String.from("none") } else { ip.fmt(&back) }.as_str())
+        io.puts("\n")
+    } else { io.puts(" (DAD)\n") }
+}
+
+/// 期限まで重複が分からなかったアドレスを使える状態にする
+fn dad_tick() {
+    let n = nic()
+    if n.tent.is_empty() { return }
+    let now = sys.time_ns()
+    let mut i = 0usize
+    while i < n.tent.len() {
+        if now >= n.tent[i].1 {
+            let (a, _) = n.tent.remove(i)
+            io.puts("kura_rt: ipv6 address ")
+            io.puts(ip.fmt(&a).as_str())
+            io.puts(" ready (DAD)\n")
+        } else { i += 1 }
+    }
+}
+
+/// アドレスの DAD の状態：0 = 使える、1 = 検出中、2 = 重複していた
+pub fn dad_state(a: &[16]u8) -> u8 {
+    if !kura_rt.netif.present() { return 0u8 }
+    if tentative(a) { 1u8 } else if nic().dup.contains(a) { 2u8 } else { 0u8 }
+}
+
+/// IPv6 のグローバルのアドレスを a に変える（DAD をして、重複していたら今のアドレスに戻す）
+pub fn set_ipv6(a: [16]u8) {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    n.prev6 = n.ip6
+    n.ip6 = a
+    kura_rt.netif.set_ip6(a)
+    dad_start(a)
+}
+
+/// 今の IPv6 のグローバルのアドレス
+pub fn ipv6_address() -> [16]u8 { if kura_rt.netif.present() { nic().ip6 } else { [0u8; 16] } }
+
+/// ルータ広告の RDNSS の選択肢（type 25）から、DNS サーバのアドレスと寿命（秒）を読む
+pub fn ra_rdnss(opts: &[]u8) -> Vec[([16]u8, u32)] {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i + 2 <= opts.len() {
+        let l = (opts[i + 1] as usize) * 8
+        if l == 0 || i + l > opts.len() { return out }
+        if opts[i] == 25u8 && l >= 24 && (l - 8) % 16 == 0 {
+            let life = ((opts[i + 4] as u32) << 24) | ((opts[i + 5] as u32) << 16) | ((opts[i + 6] as u32) << 8) | (opts[i + 7] as u32)
+            let mut j = i + 8
+            while j + 16 <= i + l {
+                let mut a = [0u8; 16]
+                let mut k = 0usize
+                while k < 16 { a[k] = opts[j + k]; k += 1 }
+                if !ip.is_multicast6(&a) && !ip.is_unspecified(&a) { out.push((a, life)) }
+                j += 16
+            }
+        }
+        i += l
+    }
+    out
+}
+
+/// 試験用：ルータ広告（RA）を全ノード（ff02::1）に送る。/64 の接頭辞（A フラグ）と DNS サーバ（RDNSS、寿命 dns_life 秒）を
+/// 載せる。ルータの寿命は 0（ゲートウェイにはならない）
+pub fn advertise(prefix: [8]u8, dns: &[][16]u8, dns_life: u32) {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    let dst = [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let mut b = Vec.from_slice(&[134u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    b.extend_from_slice(&[1u8, 1u8])
+    b.extend_from_slice(&n.mac)
+    b.extend_from_slice(&[3u8, 4u8, 64u8, 192u8, 0u8, 0u8, 14u8, 16u8, 0u8, 0u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8])
+    b.extend_from_slice(&prefix)
+    b.extend_from_slice(&[0u8; 8])
+    if !dns.is_empty() {
+        b.extend_from_slice(&[25u8, (1 + 2 * dns.len()) as u8, 0u8, 0u8, (dns_life >> 24) as u8, (dns_life >> 16) as u8, (dns_life >> 8) as u8, dns_life as u8])
+        for d in dns.iter() { b.extend_from_slice(d) }
+    }
+    let src = n.ll6
+    icmp6(&src, &dst, &mut b)
+    let pkt = ip6_packet(&src, &dst, 58u8, 255u8, b.as_slice())
+    let f = eth(&mac_of6(&dst).unwrap(), 34525u16, pkt.as_slice())
+    send_frame(f.as_slice())
+}
+
+/// ルータ広告で知った DNS サーバ（期限の切れていないもの）
+pub fn dns_servers() -> Vec[[16]u8] {
+    let mut out = Vec.new()
+    if !kura_rt.netif.present() { return out }
+    let now = sys.time_ns()
+    for e in nic().rdnss.iter() { if e.1 > now { out.push(e.0) } }
+    out
 }
 
 /// ルータ要請（RS）：全ルータ（ff02::2）に送る
@@ -270,6 +416,22 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
     match ll_option(opts, 1u8) { Some(m) => learn6(*src, m), None => {} }
     let lifetime = ((body[6] as u16) << 8) | (body[7] as u16)
     let mut changed = false
+    // DNS サーバ（寿命 0 は取り消し。寿命 0xFFFFFFFF は無期限）
+    let now = sys.time_ns()
+    for (a, life) in ra_rdnss(opts).iter() {
+        let exp = if *life == 4294967295u32 { 18446744073709551615u64 } else { now + (*life as u64) * 1000000000 }
+        let mut found = false
+        let mut k = 0usize
+        while k < n.rdnss.len() {
+            if n.rdnss[k].0 == *a {
+                found = true
+                if *life == 0u32 { let _ = n.rdnss.remove(k); changed = true; continue }
+                n.rdnss[k].1 = exp
+            }
+            k += 1
+        }
+        if !found && *life != 0u32 && n.rdnss.len() < 4 { n.rdnss.push((*a, exp)); changed = true }
+    }
     // SAFETY: 単一スレッド
     if lifetime != 0u16 && !unsafe { GW6_FIXED } && n.gw6 != *src { n.gw6 = *src; changed = true }
     if !unsafe { IP6_FIXED } {
@@ -278,7 +440,7 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
                 let mut a = n.ll6
                 let mut k = 0usize
                 while k < 8 { a[k] = p[k]; k += 1 }
-                if a != n.ip6 { n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true }
+                if a != n.ip6 && !n.dup.contains(&a) { n.prev6 = [0u8; 16]; n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true; dad_start(a) }
             }
             None => {}
         }
@@ -290,6 +452,7 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
         io.puts(ip.fmt(&n.ip6).as_str())
         io.puts(" gateway ")
         io.puts(ip.fmt(&n.gw6).as_str())
+        for d in n.rdnss.iter() { io.puts(" dns "); io.puts(ip.fmt(&d.0).as_str()) }
         io.puts("\n")
     }
 }
@@ -593,8 +756,10 @@ fn handle6(p: &[]u8) {
             let mut t = [0u8; 16]
             i = 0
             while i < 16 { t[i] = body[8 + i]; i += 1 }
-            if t != n.ip6 && t != n.ll6 { return }
             let unspec = ip.is_unspecified(&src)
+            // 検出中のアドレス：ほかの台も同じアドレスを検出している（送り元 ::）なら重複。答えない
+            if tentative(&t) { if unspec { dad_failed(t) }; return }
+            if t != n.ip6 && t != n.ll6 { return }
             match ll_option(&body[24..body.len()], 1u8) { Some(m) => if !unspec { learn6(src, m) }, None => {} }
             let to = if unspec { [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] } else { src }
             let mut b = Vec.from_slice(&[136u8, 0u8, 0u8, 0u8, if unspec { 32u8 } else { 96u8 }, 0u8, 0u8, 0u8])
@@ -609,6 +774,8 @@ fn handle6(p: &[]u8) {
             let mut t = [0u8; 16]
             i = 0
             while i < 16 { t[i] = body[8 + i]; i += 1 }
+            // 検出中のアドレスの近隣広告：ほかの台が使っている
+            if tentative(&t) { dad_failed(t); return }
             match ll_option(&body[24..body.len()], 2u8) { Some(m) => learn6(t, m), None => {} }
         } else if ty == 134u8 && p[7] == 255u8 {
             router_advert(&src, body)
@@ -722,6 +889,7 @@ pub fn device_tx_room() -> bool {
 /// 届いたものを処理する。何か届いていれば true
 fn pump() -> bool {
     if !kura_rt.netif.present() { return false }
+    dad_tick()
     let n = nic()
     let mut any = false
     if n.shared != 0 {
@@ -780,4 +948,26 @@ pub fn wait(timeout_ns: u64) {
             let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, end - now)
         } else { sys.yield_now() }
     }
+}
+
+@test
+fn router_advert_options() {
+    // 接頭辞情報（/64、A フラグ）と RDNSS（2 つ、寿命 600 秒）
+    let mut o: Vec[u8] = Vec.new()
+    o.extend_from_slice(&[3u8, 4u8, 64u8, 192u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    o.extend_from_slice(&[253u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    o.extend_from_slice(&[25u8, 5u8, 0u8, 0u8, 0u8, 0u8, 2u8, 88u8])
+    let d1 = ip.parse("fd00::53").unwrap()
+    let d2 = ip.parse("2001:db8::1").unwrap()
+    o.extend_from_slice(&d1)
+    o.extend_from_slice(&d2)
+    assert(ra_prefix(o.as_slice()) == Some([253u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8]))
+    let r = ra_rdnss(o.as_slice())
+    assert(r.len() == 2 && r[0] == (d1, 600u32) && r[1] == (d2, 600u32))
+    // 長さが合わない・マルチキャストのアドレスは使わない。長さ 0 の選択肢で止まる
+    let mut bad: Vec[u8] = Vec.from_slice(&[25u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    bad.extend_from_slice(&[25u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    bad.extend_from_slice(&ip.parse("ff02::1").unwrap())
+    bad.extend_from_slice(&[25u8, 0u8])
+    assert(ra_rdnss(bad.as_slice()).is_empty())
 }

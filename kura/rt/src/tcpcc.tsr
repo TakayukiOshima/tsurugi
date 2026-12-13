@@ -5,7 +5,10 @@
 //! - 輻輳制御（RFC 5681・RFC 6582 NewReno）：初めの窓は 10 セグメント（RFC 6928）、スロースタート・輻輳回避、
 //!   重複 ACK 3 つで高速再送と高速回復（部分 ACK では次の欠けを送り直し、回復点まで確認されたら抜ける）、
 //!   時間切れでは窓を 1 セグメントにしてスロースタートから
-//! - 順序の違うセグメント（Reasm）：受信窓の中のものを取っておき、欠けが埋まったらつないで渡す
+//! - 順序の違うセグメント（Reasm）：受信窓の中のものを取っておき、欠けが埋まったらつないで渡す。
+//!   取っておいた範囲は SACK のブロック（RFC 2018。最後に届いたものを含むブロックを先に、最大 3 つ）として返す
+//! - SACK の記録（Scoreboard）：相手が SACK で知らせた範囲を覚え、回復中は確認も SACK もされていない欠けを
+//!   前から順に送り直す（RFC 6675 の考え方を簡略にしたもの：届いた ACK 1 つにつき欠けを 1 つ。欠けがなければ新しいデータ）
 
 pub const RTO_INIT: u64 = 300000000
 pub const RTO_MIN: u64 = 200000000
@@ -117,13 +120,13 @@ impl Cong {
     }
 }
 
-/// 順序の違うセグメント：(先頭の位置, データ, FIN つき)
-pub struct Reasm { pub segs: Vec[(u32, Vec[u8], bool)], pub bytes: usize }
+/// 順序の違うセグメント：(先頭の位置, データ, FIN つき)。last は最後に取っておいたものの先頭
+pub struct Reasm { pub segs: Vec[(u32, Vec[u8], bool)], pub bytes: usize, pub last: u32 }
 
 const MAX_SEGS: usize = 128
 
 impl Reasm {
-    pub fn new() -> Reasm { Reasm { segs: Vec.new(), bytes: 0 } }
+    pub fn new() -> Reasm { Reasm { segs: Vec.new(), bytes: 0, last: 0 } }
 
     /// セグメントを受け取る。rcv_nxt から続くデータ（渡すもの）と、FIN まで届いたかを返す。
     /// room は受信の列の空き（取っておく量もこれに数える）
@@ -147,6 +150,7 @@ impl Reasm {
                 self.segs.push((seq, Vec.from_slice(data), fin))
                 self.bytes += data.len()
             }
+            self.last = seq
             return (out, false)
         }
         // 欠けが埋まった：取っておいたものをつなぐ
@@ -171,6 +175,101 @@ impl Reasm {
         if got_fin { self.segs = Vec.new(); self.bytes = 0 }
         (out, got_fin)
     }
+
+    /// 取っておいた範囲を SACK のブロック [先頭, 終わり) にする（rcv_nxt より先のもの、つながったものはまとめる）。
+    /// 最後に届いたものを含むブロックを先に、残りは位置の大きい順に、最大 max 個
+    pub fn sack_blocks(&self, rcv_nxt: u32, max: usize) -> Vec[(u32, u32)] {
+        let mut rs: Vec[(u32, u32)] = Vec.new()
+        for sg in self.segs.iter() {
+            let a = sg.0
+            let b = sg.0.wrapping_add(sg.1.len() as u32)
+            if le(b, rcv_nxt) { continue }
+            let a = if lt(a, rcv_nxt) { rcv_nxt } else { a }
+            rs = merge_range(rs, a, b)
+        }
+        let mut out = Vec.new()
+        let mut first: Option[usize] = None
+        let mut i = 0usize
+        while i < rs.len() { if le(rs[i].0, self.last) && lt(self.last, rs[i].1) { first = Some(i) }; i += 1 }
+        match first { Some(f) => out.push(rs[f]), None => {} }
+        let mut j = rs.len()
+        while j > 0 && out.len() < max {
+            j -= 1
+            if first != Some(j) { out.push(rs[j]) }
+        }
+        out
+    }
+}
+
+/// 範囲の列（先頭の順、重ならない）に [a, b) を加える（重なる・接するものはまとめる）
+pub fn merge_range(rs: Vec[(u32, u32)], a: u32, b: u32) -> Vec[(u32, u32)] {
+    let mut out: Vec[(u32, u32)] = Vec.new()
+    let mut na = a
+    let mut nb = b
+    let mut placed = false
+    for r in rs.iter() {
+        if lt(r.1, na) { out.push(*r); continue }
+        if lt(nb, r.0) {
+            if !placed { out.push((na, nb)); placed = true }
+            out.push(*r)
+            continue
+        }
+        // 重なるか接する
+        if lt(r.0, na) { na = r.0 }
+        if lt(nb, r.1) { nb = r.1 }
+    }
+    if !placed { out.push((na, nb)) }
+    out
+}
+
+/// SACK の記録（送る側）：相手が受け取ったと知らせた範囲と、回復中に送り直した最大の位置（RFC 6675 の HighRxt）
+pub struct Scoreboard { pub blocks: Vec[(u32, u32)], pub high_rxt: u32 }
+
+impl Scoreboard {
+    pub fn new(iss: u32) -> Scoreboard { Scoreboard { blocks: Vec.new(), high_rxt: iss } }
+
+    /// 届いた ACK の SACK のブロックを覚える（snd_una より先で snd_max までのものだけ。古いものは捨てる）
+    pub fn update(&mut self, snd_una: u32, snd_max: u32, blocks: &[](u32, u32)) {
+        let old = std.mem.replace(&mut self.blocks, Vec.new())
+        let mut rs: Vec[(u32, u32)] = Vec.new()
+        for r in old.iter() { if lt(snd_una, r.1) { rs.push((if lt(r.0, snd_una) { snd_una } else { r.0 }, r.1)) } }
+        for b in blocks.iter() {
+            // 正しくないもの（逆向き、確認済みの範囲、送っていない範囲）は使わない（D-SACK も含む）
+            if !lt(b.0, b.1) || !lt(snd_una, b.1) || lt(snd_max, b.1) || lt(b.0, snd_una) { continue }
+            rs = merge_range(rs, b.0, b.1)
+        }
+        self.blocks = rs
+    }
+
+    /// SACK された量
+    pub fn sacked(&self) -> usize {
+        let mut n = 0usize
+        for r in self.blocks.iter() { n += r.1.wrapping_sub(r.0) as usize }
+        n
+    }
+
+    /// 次に送り直す欠け（先頭, 長さ）：snd_una と high_rxt の先で、SACK されていなくて、その先に SACK された範囲があるもの
+    pub fn next_hole(&self, snd_una: u32, mss: usize) -> Option[(u32, usize)] {
+        if self.blocks.is_empty() { return None }
+        let mut at = if lt(snd_una, self.high_rxt) { self.high_rxt } else { snd_una }
+        for r in self.blocks.iter() {
+            if lt(at, r.0) {
+                let gap = r.0.wrapping_sub(at) as usize
+                return Some((at, if gap < mss { gap } else { mss }))
+            }
+            if lt(at, r.1) { at = r.1 }
+        }
+        None
+    }
+
+    /// 送り直した（high_rxt を進める）
+    pub fn sent(&mut self, seq: u32, len: usize) {
+        let e = seq.wrapping_add(len as u32)
+        if lt(self.high_rxt, e) { self.high_rxt = e }
+    }
+
+    /// 時間切れ・回復の終わり：SACK の記録を捨てる（相手が取っておいたものを捨てたかもしれない：RFC 2018 の 8 節）
+    pub fn clear(&mut self, snd_una: u32) { self.blocks = Vec.new(); self.high_rxt = snd_una }
 }
 
 @test
@@ -266,4 +365,61 @@ fn reassembly_holds_out_of_order_segments() {
     let _ = w.input(base, base.wrapping_add(50), &[5u8; 60], false, 1000)
     let (o, _) = w.input(base, base, &[4u8; 50], false, 1000)
     assert(o.len() == 110 && o[50] == 5u8)
+}
+
+@test
+fn sack_blocks_from_held_segments() {
+    let mut r = Reasm.new()
+    // 1000 から：2000〜2500 と 3000〜3500 と 3500〜4000（つながる）を取っておく
+    let _ = r.input(1000, 2000, &[1u8; 500], false, 100000)
+    let _ = r.input(1000, 3500, &[2u8; 500], false, 100000)
+    let _ = r.input(1000, 3000, &[3u8; 500], false, 100000)
+    let b = r.sack_blocks(1000, 3)
+    // 最後に届いた 3000 を含むブロックが先
+    assert(b.len() == 2 && b[0] == (3000u32, 4000u32) && b[1] == (2000u32, 2500u32))
+    let _ = r.input(1000, 6000, &[4u8; 100], false, 100000)
+    let _ = r.input(1000, 8000, &[4u8; 100], false, 100000)
+    let b = r.sack_blocks(1000, 3)
+    assert(b.len() == 3 && b[0] == (8000u32, 8100u32) && b[1] == (6000u32, 6100u32) && b[2] == (3000u32, 4000u32))
+    // 欠けが埋まると、つながった分はブロックから消える
+    let (o, _) = r.input(1000, 1000, &[0u8; 1000], false, 100000)
+    assert(o.len() == 1500)
+    let b = r.sack_blocks(2500, 4)
+    assert(b.len() == 3 && b[0] == (8000u32, 8100u32) && b[2] == (3000u32, 4000u32))
+    // 何も取っておいていなければ空
+    assert(Reasm.new().sack_blocks(0, 3).is_empty())
+}
+
+@test
+fn scoreboard_finds_holes_in_order() {
+    let mut s = Scoreboard.new(0)
+    // 0〜10000 を送り、1000〜2000 と 4000〜5000 が欠けた
+    s.update(1000, 10000, &[(2000u32, 4000u32), (5000u32, 10000u32)])
+    assert(s.sacked() == 7000)
+    assert(s.next_hole(1000, 1000) == Some((1000u32, 1000usize)))
+    s.sent(1000, 1000)
+    // 2 つ目の欠け（1 往復の中で両方とも送り直せる）
+    assert(s.next_hole(1000, 1000) == Some((4000u32, 1000usize)))
+    s.sent(4000, 1000)
+    assert(s.next_hole(1000, 1000).is_none())
+    // 部分 ACK：確認された分は捨てる
+    s.update(4000, 10000, &[(5000u32, 10000u32)])
+    assert(s.blocks.len() == 1 && s.sacked() == 5000 && s.next_hole(4000, 1000).is_none())
+    // 正しくないブロック（逆向き・確認済み・送っていない範囲）は使わない
+    let mut t = Scoreboard.new(0)
+    t.update(1000, 5000, &[(3000u32, 2000u32), (0u32, 500u32), (4000u32, 9000u32), (500u32, 1500u32)])
+    assert(t.blocks.is_empty())
+    // 重なり・接するブロックはまとめる。欠けは MSS で区切る
+    t.update(1000, 20000, &[(5000u32, 6000u32), (6000u32, 7000u32), (5500u32, 8000u32)])
+    assert(t.blocks.len() == 1 && t.blocks[0] == (5000u32, 8000u32))
+    assert(t.next_hole(1000, 1400) == Some((1000u32, 1400usize)))
+    t.sent(1000, 1400)
+    assert(t.next_hole(1000, 1400) == Some((2400u32, 1400usize)))
+    t.clear(1000)
+    assert(t.blocks.is_empty() && t.next_hole(1000, 1400).is_none())
+    // 番号の折り返し
+    let base = 4294966296u32
+    let mut w = Scoreboard.new(base)
+    w.update(base, base.wrapping_add(5000), &[(base.wrapping_add(2000), base.wrapping_add(3000))])
+    assert(w.next_hole(base, 1000) == Some((base, 1000usize)))
 }

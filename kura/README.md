@@ -198,13 +198,13 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。TPM 2.0（`rt/src/tpm.tsr`：TIS のドライバ、鍵の封印と解除、起動の記録、PCR）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
 | `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者とは root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と 2 つの Notification でやり取りする。落ちても root が作り直し、リングの続きから動く |
-| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP（IPv4 の同報の送受信と、ARP 表を `/proc/net/arp` の形式で読む `arp_text` を含む）。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP（IPv4 の同報の送受信と、ARP 表を `/proc/net/arp` の形式で読む `arp_text` を含む）。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。ルータ広告の接頭辞と DNS サーバ（RDNSS）を使い、アドレスは重複アドレス検出（DAD）をしてから確定する。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
 | `rt/src/blk.tsr` | virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
 | `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する |
 | `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
-| `rt/src/tcp.tsr`・`rt/src/tcpcc.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序の違うセグメントの保持と組み立て、FIN・RST。輻輳制御は RFC 5681・6582（NewReno：初めの窓 10 セグメント、スロースタート・輻輳回避、重複 ACK 3 つで高速再送と高速回復、部分 ACK で次の欠けを再送）。再送時間は RTT から（RFC 6298、200 ミリ秒〜4 秒。時間切れでは窓を 1 セグメントにして送り直し、2 倍ずつ、8 回で諦める）。窓のスケール（RFC 7323）と相手の MSS を使う。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
-| `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、3 回まで再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`、既定は QEMU の 10.0.2.3:53）。`getaddrinfo`・`freeaddrinfo` として使える |
+| `rt/src/tcp.tsr`・`rt/src/tcpcc.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序の違うセグメントの保持と組み立て、FIN・RST。輻輳制御は RFC 5681・6582（NewReno：初めの窓 10 セグメント、スロースタート・輻輳回避、重複 ACK 3 つで高速再送と高速回復、部分 ACK で次の欠けを再送）と SACK（RFC 2018。両方が申し出たとき、回復中は SACK で分かった欠けを順に再送）。再送時間は RTT から（RFC 6298、200 ミリ秒〜4 秒。時間切れでは窓を 1 セグメントにして送り直し、2 倍ずつ、8 回で諦める）。窓のスケール（RFC 7323）と相手の MSS を使う。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
+| `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、問い合わせ先 1 つなら 3 回・複数なら 2 回ずつ再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`）、指定がなければルータ広告の DNS サーバ（RDNSS）、最後に QEMU の 10.0.2.3:53 の順。`getaddrinfo`・`freeaddrinfo` として使える |
 | WebSocket | p2p-core の `websocket`（ws と wss）を、同じく kura_rt の TCP と p2p-core の TLS の上でそのまま使う |
 | HTTP | p2p-core の `http`（HTTP/1.1 と HTTP/2。https では ALPN で h2 を申し出る。`.http3()` なら QUIC の HTTP/3 を kura_rt の UDP の上で）を、kura_rt の TCP と p2p-core の TLS の上でそのまま使う。転送先の名前も `KURA_NET` で検査される |
 | TLS | p2p-core の `tls`（Tsurugi で書いた TLS 1.3 のクライアント）を、kura_rt の TCP の上でそのまま使う。アプリには Tsumugi が CA の束（`TSUMUGI_TLS_CA`、Kura の像では `/etc/ssl/certs/ca-certificates.crt`。ビルドしたホストの束を入れる）を読むだけのファイルとして渡す |
@@ -294,8 +294,8 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 ### 制限
 
 - 子プロセスは同時に最大 4 つです（区画が空くまで Busy。Tsumugi は順番待ちにする）。親は子のソケットの操作を poll の中で代わりに行うので、1 つの子を長く待つ poll の間はほかの子の通信が進みません。名前の解決は /etc/hosts（RAM のファイルシステムにあれば）を先に見ます。検索ドメインはありません
-- IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。重複アドレス検出（DAD）・DHCPv6・RDNSS は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
-- TCP に SACK・タイムスタンプ・遅延 ACK・ペーシングはありません（失われたものが 1 往復に複数あると、部分 ACK ごとに 1 つずつ送り直します）
+- IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。使う前に重複アドレス検出（DAD）をします（RFC 4862。待つ 1 秒の間もアドレスは使い、重複と分かったら使わない。リンクローカルの重複は記録に残すだけ）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、KURA_DNS の指定がなければ先に問い合わせます（最後に 10.0.2.3）。DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
+- TCP の SACK（RFC 2018）は、回復中に届いた ACK 1 つにつき SACK で分かった欠けを 1 つ送り直す、RFC 6675 を簡略にした形です（相手が SACK を申し出なければ NewReno で、部分 ACK ごとに 1 つずつ送り直します）。2 台の Kura の試験（セグメントの 1/6 を捨てて 200 KB）では、SACK なしの 2.3 秒・時間切れ 7 回に対し、SACK ありは 1.2 秒・時間切れ 2 回でした。タイムスタンプ・遅延 ACK・ペーシングはありません
 - ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）
 - ディスクの鍵の封印は PCR に結び付けていません（更新のたびに封印し直さずに済むよう。結び付けるには署名した方針（PolicyAuthorize）が要ります）。
   記録の種類と長さは暗号化しません。ログイン情報は環境変数で渡し、ログインの画面はまだありません
@@ -332,5 +332,4 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
 ディスクの鍵の封印を PCR と署名した方針に結び付けること、ESP への更新の書込み、
-TCP の SACK、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、UEFI Secure Boot、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

@@ -1,7 +1,10 @@
 //! IPv6 の試験。MAC の末尾が 0x57 の台がサーバ（UDP 7000 のエコーと TCP 7001 のエコー）、ほかの台がクライアント。
 //! アドレスは既定の fec0::/64 ＋ EUI-64（MAC から）なので、相手のアドレスは MAC から分かる。
 //! IPv4 は MAC の末尾をアドレスの末尾にし（10.0.2.87 と 10.0.2.88）、LAN 内の自動検出（UDP の同報）と、
-//! 近隣表（/proc/net/arp）から相手の MAC アドレスが分かることも確かめる
+//! 近隣表（/proc/net/arp）から相手の MAC アドレスが分かることも確かめる。
+//! TCP はクライアントが初めて送るセグメントを 7 つに 1 つ捨てて送り、SACK で欠けを埋めることを確かめる。
+//! 最後に、相手と同じアドレスを付けようとして重複アドレス検出（DAD）で断られることと、
+//! サーバが送るルータ広告（接頭辞と RDNSS）でアドレスと DNS サーバが決まることを確かめる
 
 use p2p_core.platform.{Addr, SocketAddr, SocketAddr6, UdpSocket, TcpListener, TcpStream, LanDiscovery, neighbor_mac}
 
@@ -39,6 +42,11 @@ fn server() {
         match u.try_recv_addr(&mut buf) {
             Some(from) => { let mut r = Vec.from_slice(b"echo:"); r.extend_from_slice(buf.as_slice()); let _ = u.send_to_addr(r.as_slice(), &from); println("NET6: udp from {}", from.to_string()) }
             None => {}
+        }
+        // クライアントに頼まれたら、ルータ広告（fd00:1::/64、DNS サーバ fd00:1::53）を送る
+        if buf == Vec.from_slice(b"advertise") {
+            kura_rt.netclient.advertise([253u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8], &[kura_rt.ip.parse("fd00:1::53").unwrap()], 600)
+            println("NET6: sent router advertisement")
         }
         match l.accept(20) {
             Some(c) => {
@@ -97,6 +105,29 @@ fn lan_client(peer_mac: [6]u8) -> bool {
     ok && mac == Some(mac_str(peer_mac))
 }
 
+/// 失われるセグメントのある TCP で big を送って返してもらう：(正しく返ったか, かかった時間, 統計)
+fn tcp_lossy(global: [16]u8, big: &Vec[u8], sack: bool) -> (bool, u64, String) {
+    kura_rt.tcp.reset_stats()
+    kura_rt.tcp.set_sack(sack)
+    kura_rt.tcp.set_test_drop(12)
+    let t0 = std.time.unix_ms()
+    let mut ok = false
+    let end = std.time.unix_ms() + 60000
+    while std.time.unix_ms() < end && !ok {
+        match TcpStream.connect(&Addr.V6(SocketAddr6.new(global, 7001)), 5000) {
+            Some(c) => {
+                if c.write_all(big.as_slice()) { c.shutdown_write(); ok = c.read_to_end(60000).unwrap_or(Vec.new()) == *big }
+                break
+            }
+            None => {}
+        }
+    }
+    kura_rt.tcp.set_test_drop(0)
+    kura_rt.tcp.set_sack(true)
+    let (sc, sr, sh, fr, to, dr) = kura_rt.tcp.stats()
+    (ok, std.time.unix_ms() - t0, format("(dropped {}, sack connections {}, sack retransmits {} later holes {}, fast retransmits {}, timeouts {})", dr, sc, sr, sh, fr, to))
+}
+
 fn client(peer_mac: [6]u8) {
     let global = eui([254u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
     let link = eui([254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
@@ -109,20 +140,33 @@ fn client(peer_mac: [6]u8) {
     let mut big = Vec.new()
     let mut i = 0u32
     while i < 200000 { big.push((i % 251) as u8); i += 1 }
-    let mut ok_tcp = false
-    let end = std.time.unix_ms() + 60000
-    while std.time.unix_ms() < end && !ok_tcp {
-        match TcpStream.connect(&Addr.V6(SocketAddr6.new(global, 7001)), 5000) {
-            Some(c) => {
-                if c.write_all(big.as_slice()) { c.shutdown_write(); ok_tcp = c.read_to_end(60000).unwrap_or(Vec.new()) == big }
-                break
-            }
-            None => {}
-        }
-    }
+    // 送るセグメントを 12 個に 2 つ捨てる（1 つの窓に欠けが 2 つできる）。SACK なし（NewReno だけ）と SACK ありで比べる
+    let (ok_plain, ms_plain, st_plain) = tcp_lossy(global, &big, false)
+    let (ok_tcp, ms_sack, st) = tcp_lossy(global, &big, true)
+    println("NET6: tcp without sack {} ms {} / with sack {} ms {}", ms_plain, st_plain, ms_sack, st)
+    let (sc, _, sh, _, _, dr) = kura_rt.tcp.stats()
+    // SACK を使い、1 つの回復の中で先頭以外の欠けも送り直した
+    let ok_sack = ok_plain && sc >= 1 && sh >= 1 && dr >= 10
     let ok_lan = lan_client(peer_mac)
-    println("NET6: udp={} link-local={} tcp(200000)={} lan+mac={}", ok_udp, ok_ll, ok_tcp, ok_lan)
-    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_lan { "PASS" } else { "FAIL" })
+    // DAD：相手のアドレスを付けようとすると重複と分かり、元のアドレスに戻る
+    let mine = kura_rt.netclient.ipv6_address()
+    let ok_mine = kura_rt.netclient.dad_state(&mine) == 0u8
+    kura_rt.netclient.set_ipv6(global)
+    let t1 = std.time.unix_ms()
+    while kura_rt.netclient.dad_state(&global) == 1u8 && std.time.unix_ms() - t1 < 5000 { kura_rt.netclient.wait(50_000_000) }
+    let ok_dad = ok_mine && kura_rt.netclient.dad_state(&global) == 2u8 && kura_rt.netclient.ipv6_address() == mine
+    println("NET6: dad own={} duplicate-detected={} back to {}", ok_mine, kura_rt.netclient.dad_state(&global) == 2u8, kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()))
+    // ルータ広告：接頭辞 fd00:1::/64 からアドレスを作って DAD をし、DNS サーバ（RDNSS）を覚える
+    let _ = udp_request(&ga, b"advertise")
+    let want = eui([253u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8], [peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], kura_rt.netclient.mac()[5]])
+    let dns = kura_rt.ip.parse("fd00:1::53").unwrap()
+    let t2 = std.time.unix_ms()
+    while (kura_rt.netclient.ipv6_address() != want || kura_rt.netclient.dad_state(&want) != 0u8 || !kura_rt.netclient.dns_servers().contains(&dns)) && std.time.unix_ms() - t2 < 10000 { kura_rt.netclient.wait(50_000_000) }
+    let ds = kura_rt.dns.servers()
+    let ok_ra = kura_rt.netclient.ipv6_address() == want && kura_rt.netclient.dad_state(&want) == 0u8 && ds.len() >= 2 && ds[0] == (dns, 53u16)
+    println("NET6: ra ip6 {} rdnss {} first-dns {}", kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()), kura_rt.netclient.dns_servers().contains(&dns), if ds.is_empty() { String.from("-") } else { kura_rt.ip.fmt(&ds[0].0) })
+    println("NET6: udp={} link-local={} tcp(200000)={} sack={} lan+mac={} dad={} ra+rdnss={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_lan, ok_dad, ok_ra)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_lan && ok_dad && ok_ra { "PASS" } else { "FAIL" })
 }
 
 fn main() {

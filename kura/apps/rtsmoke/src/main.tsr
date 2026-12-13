@@ -211,6 +211,15 @@ fn main() {
         }
         None => check("ipv6 address from router advertisement", false),
     }
+    // 重複アドレス検出（DAD）：ほかに同じアドレスはないので 1 秒ほどで使える状態になる。ルータ広告の DNS サーバ（RDNSS）
+    let me6 = kura_rt.netclient.ipv6_address()
+    let t2 = std.time.unix_ms()
+    while kura_rt.netclient.dad_state(&me6) == 1u8 && std.time.unix_ms() - t2 < 5000 { kura_rt.netclient.wait(50_000_000) }
+    check("ipv6 address passes duplicate address detection", kura_rt.netclient.dad_state(&me6) == 0u8 && !kura_rt.ip.is_unspecified(&me6))
+    let ds = kura_rt.netclient.dns_servers()
+    let mut dl = String.new()
+    for d in ds.iter() { dl.push_str(" "); dl.push_str(kura_rt.ip.fmt(d).as_str()) }
+    println("RTSMOKE: dns servers from router advertisement:{}", dl)
     // 子の TCP：子の中の折り返しは使えるが、親の待受けには接続できない
     let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port()).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
     let tt = String.from_utf8_lossy(t1.stdout.as_slice())

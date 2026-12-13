@@ -1,8 +1,10 @@
 //! TCP（RFC 9293 の最小限）：能動・受動のオープン、順序の違うセグメントの保持と組み立て、FIN による終了と RST。
 //! 輻輳制御（RFC 5681・6582 NewReno：スロースタート・輻輳回避・重複 ACK 3 つで高速再送と高速回復）と、
+//! SACK（RFC 2018。両方が SYN で申し出たとき：順序の違うものを取っておいたら ACK にブロックを付け、
+//! 相手のブロックを覚えて、回復中は欠けを前から 1 つずつ送り直す。1 往復の中で複数の欠けを埋められる）と、
 //! RTT から決める再送時間（RFC 6298。時間切れでは窓を 1 セグメントにして go-back-N で送り直し、2 倍ずつ、8 回で諦める）は
 //! tcpcc.tsr。窓のスケール（RFC 7323。受信の列は 256 KiB）と相手の MSS を使う。TIME_WAIT は置かない（すぐに閉じる）。
-//! SACK・タイムスタンプ・遅延 ACK・ペーシングはない。
+//! タイムスタンプ・遅延 ACK・ペーシングはない。
 //! IPv4 と IPv6 の両方（アドレスは 16 バイト、IPv4 は ::ffff:a.b.c.d）。
 //! ループバック（127.0.0.0/8・::1）と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
 //! ソケットの番号（fd）との対応は sock.tsr が持つ。ここでは接続を id で扱う
@@ -10,7 +12,7 @@
 use kura_libos.sys
 use kura_rt.netif
 use kura_rt.ip
-use kura_rt.tcpcc.{Cong, Reasm, AckAction}
+use kura_rt.tcpcc.{Cong, Reasm, AckAction, Scoreboard}
 
 const MSS: usize = 1400
 pub const SNDBUF: usize = 262144
@@ -80,6 +82,9 @@ struct Tcb {
     reasm: Reasm
     /// 待受けが IPv6 の接続も受けるか（AF_INET6 のソケット。IPv4 の接続も受ける）
     dual: bool
+    /// SACK を使う（両方が SYN で申し出た）
+    sack_ok: bool
+    sb: Scoreboard
 }
 
 struct Stack { tcbs: Vec[Tcb], next_id: i32, lo: Vec[([16]u8, [16]u8, Vec[u8])] }
@@ -115,30 +120,27 @@ fn new_tcb(state: u8) -> Tcb {
     Tcb { id: id, state: state, lip: [0u8; 16], lport: 0, rip: [0u8; 16], rport: 0, iss: iss, snd_una: iss, snd_nxt: iss, snd_wnd: 65535, rcv_nxt: 0,
         sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: kura_rt.tcpcc.RTO_INIT, deadline: 0,
         retries: 0, listener: -1, backlog: Vec.new(), released: false, dual: false, snd_max: iss, fin_ever: false, mss: MSS, snd_scale: 0, rcv_scale: 0,
-        cong: Cong.new(MSS, iss), rtt_seq: 0, rtt_time: 0, reasm: Reasm.new() }
+        cong: Cong.new(MSS, iss), rtt_seq: 0, rtt_time: 0, reasm: Reasm.new(), sack_ok: false, sb: Scoreboard.new(iss) }
 }
 
 // ---------------- 送信 ----------------
 
 fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
 
-/// wscale：SYN に付ける窓のスケール（255 は付けない）
-fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) { raw_opt(lip, rip, sport, dport, seq, ack, flags, wnd, data, 255u8) }
+fn raw(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8) { raw_opt(lip, rip, sport, dport, seq, ack, flags, wnd, data, &[]) }
 
-fn raw_opt(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8, wscale: u8) {
+/// opts：TCP の選択肢（4 バイトの倍数にそろえたもの）
+fn raw_opt(lip: [16]u8, rip: [16]u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, wnd: u16, data: &[]u8, opts: &[]u8) {
     let mut v = Vec.new()
     v.push((sport >> 8) as u8); v.push(sport as u8)
     v.push((dport >> 8) as u8); v.push(dport as u8)
     push32(&mut v, seq)
     push32(&mut v, ack)
-    let syn = flags & SYN != 0u8
-    let ws = syn && wscale != 255u8
-    v.push(if ws { 112u8 } else if syn { 96u8 } else { 80u8 })
+    v.push((((20 + opts.len()) / 4) << 4) as u8)
     v.push(flags)
     v.push((wnd >> 8) as u8); v.push(wnd as u8)
     v.push(0u8); v.push(0u8); v.push(0u8); v.push(0u8)
-    if syn { v.push(2u8); v.push(4u8); v.push((MSS >> 8) as u8); v.push(MSS as u8) }
-    if ws { v.push(1u8); v.push(3u8); v.push(3u8); v.push(wscale) }
+    v.extend_from_slice(opts)
     v.extend_from_slice(data)
     let c = ip.l4_csum(&lip, &rip, 6u8, v.as_slice())
     v[16] = (c >> 8) as u8
@@ -152,18 +154,32 @@ fn emit(t: &Tcb, flags: u8, seq: u32, data: &[]u8) {
     // SYN の窓はスケールしない
     let w = if flags & SYN != 0u8 { rcv_room(t) } else { rcv_room(t) >> (t.rcv_scale as usize) }
     let wnd = if w > 65535 { 65535u16 } else { w as u16 }
-    // 能動オープンの SYN はいつも、受動オープンの SYN+ACK は相手が申し出たときだけ、窓のスケールを付ける
-    let ws = if flags & SYN == 0u8 { 255u8 } else if flags & ACK == 0u8 || t.rcv_scale != 0u8 { RCV_SCALE } else { 255u8 }
-    raw_opt(t.lip, t.rip, t.lport, t.rport, seq, t.rcv_nxt, flags, wnd, data, ws)
+    let mut o: Vec[u8] = Vec.new()
+    if flags & SYN != 0u8 {
+        let active = flags & ACK == 0u8
+        o.push(2u8); o.push(4u8); o.push((MSS >> 8) as u8); o.push(MSS as u8)
+        // 能動オープンの SYN はいつも、受動オープンの SYN+ACK は相手が申し出たときだけ、窓のスケールと SACK を付ける
+        if active || t.rcv_scale != 0u8 { o.push(1u8); o.push(3u8); o.push(3u8); o.push(RCV_SCALE) }
+        if (active && sack_enabled()) || t.sack_ok { o.push(1u8); o.push(1u8); o.push(4u8); o.push(2u8) }
+    } else if t.sack_ok && !t.reasm.segs.is_empty() {
+        // 取っておいた範囲を SACK で知らせる（最大 3 つ）
+        let bs = t.reasm.sack_blocks(t.rcv_nxt, 3)
+        if !bs.is_empty() {
+            o.push(1u8); o.push(1u8); o.push(5u8); o.push((2 + 8 * bs.len()) as u8)
+            for b in bs.iter() { push32(&mut o, b.0); push32(&mut o, b.1) }
+        }
+    }
+    raw_opt(t.lip, t.rip, t.lport, t.rport, seq, t.rcv_nxt, flags, wnd, data, o.as_slice())
 }
 
 /// 送りっぱなしの量
 fn flight(t: &Tcb) -> usize { t.snd_max.wrapping_sub(t.snd_una) as usize }
 
-/// SYN の MSS（kind 2）と窓のスケール（kind 3）を読む
-fn syn_options(seg: &[]u8, hl: usize) -> (usize, u8) {
+/// SYN の MSS（kind 2）と窓のスケール（kind 3）と SACK の申し出（kind 4）を読む
+fn syn_options(seg: &[]u8, hl: usize) -> (usize, u8, bool) {
     let mut mss = 536usize
     let mut ws = 255u8
+    let mut sack = false
     let mut i = 20usize
     while i < hl {
         let k = seg[i]
@@ -174,15 +190,39 @@ fn syn_options(seg: &[]u8, hl: usize) -> (usize, u8) {
         if l < 2 || i + l > hl { break }
         if k == 2u8 && l == 4 { mss = rd16(seg, i + 2) as usize }
         if k == 3u8 && l == 3 { ws = if seg[i + 2] > 14u8 { 14u8 } else { seg[i + 2] } }
+        if k == 4u8 && l == 2 { sack = true }
         i += l
     }
-    (mss, ws)
+    (mss, ws, sack)
+}
+
+/// SACK のブロック（kind 5）を読む
+fn sack_option(seg: &[]u8, hl: usize) -> Vec[(u32, u32)] {
+    let mut out = Vec.new()
+    let mut i = 20usize
+    while i < hl {
+        let k = seg[i]
+        if k == 0u8 { break }
+        if k == 1u8 { i += 1; continue }
+        if i + 1 >= hl { break }
+        let l = seg[i + 1] as usize
+        if l < 2 || i + l > hl { break }
+        if k == 5u8 && l >= 10 && (l - 2) % 8 == 0 {
+            let mut j = i + 2
+            while j + 8 <= i + l { out.push((rd32(seg, j), rd32(seg, j + 4))); j += 8 }
+        }
+        i += l
+    }
+    out
 }
 
 /// 相手の SYN の申し出を使う（窓のスケールは両方が申し出たときだけ）
-fn apply_syn(t: &mut Tcb, mss: usize, ws: u8) {
+fn apply_syn(t: &mut Tcb, mss: usize, ws: u8, sack: bool) {
     t.mss = if mss < MSS { if mss < 64 { 64 } else { mss } } else { MSS }
     t.cong = Cong.new(t.mss, t.iss)
+    t.sack_ok = sack && sack_enabled()
+    // SAFETY: 単一スレッド
+    if t.sack_ok { unsafe { STATS.sack_conns += 1 } }
     if ws != 255u8 { t.snd_scale = ws; t.rcv_scale = RCV_SCALE } else { t.snd_scale = 0u8; t.rcv_scale = 0u8 }
 }
 
@@ -193,10 +233,74 @@ fn retransmit_first(t: &mut Tcb) {
     if n > 0 {
         let chunk = Vec.from_slice(&t.sendq.as_slice()[0..n])
         emit(t, ACK | PSH, t.snd_una, chunk.as_slice())
+        let u = t.snd_una
+        t.sb.sent(u, n)
+        // SAFETY: 単一スレッド
+        unsafe { STATS.fast_rexmits += 1 }
     } else if t.fin_ever && t.snd_una == t.fin_seq {
         emit(t, FIN | ACK, t.fin_seq, &[])
     }
     t.deadline = sys.time_ns() + t.rto
+}
+
+/// SACK で分かった次の欠けを送り直す。送ったら true
+fn retransmit_hole(t: &mut Tcb) -> bool {
+    let (seq, len) = match t.sb.next_hole(t.snd_una, t.mss) { Some(h) => h, None => return false }
+    let off = seq.wrapping_sub(t.snd_una) as usize
+    if off >= t.sendq.len() { return false }
+    let n = if len < t.sendq.len() - off { len } else { t.sendq.len() - off }
+    let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
+    t.rtt_time = 0
+    emit(t, ACK | PSH, seq, chunk.as_slice())
+    t.sb.sent(seq, n)
+    // SAFETY: 単一スレッド
+    unsafe { if seq != t.snd_una { STATS.sack_holes += 1 }; STATS.sack_rexmits += 1 }
+    t.deadline = sys.time_ns() + t.rto
+    true
+}
+
+/// SACK を申し出るか（試験で比べるため。既定は申し出る）
+static mut SACK_ENABLED: bool = true
+pub fn set_sack(on: bool) {
+    // SAFETY: 単一スレッド
+    unsafe { SACK_ENABLED = on }
+}
+fn sack_enabled() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { SACK_ENABLED }
+}
+
+pub fn reset_stats() {
+    // SAFETY: 単一スレッド
+    unsafe { STATS = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0 } }
+}
+
+/// 統計（試験用）：SACK を使う接続、SACK による再送（うち先頭以外の欠け）、高速再送、時間切れ
+pub struct Stats { pub sack_conns: u64, pub sack_rexmits: u64, pub sack_holes: u64, pub fast_rexmits: u64, pub timeouts: u64, pub dropped: u64 }
+
+static mut STATS: Stats = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0 }
+
+pub fn stats() -> (u64, u64, u64, u64, u64, u64) {
+    // SAFETY: 読むだけ（単一スレッド）
+    unsafe { (STATS.sack_conns, STATS.sack_rexmits, STATS.sack_holes, STATS.fast_rexmits, STATS.timeouts, STATS.dropped) }
+}
+
+/// 試験用：初めて送るデータのセグメントを every 個に 2 つ捨てる（1 つの窓に欠けが 2 つできる。送り直すものは捨てない）。0 で止める
+static mut DROP_EVERY: u32 = 0
+static mut DROP_COUNT: u32 = 0
+pub fn set_test_drop(every: u32) {
+    // SAFETY: 単一スレッド
+    unsafe { DROP_EVERY = every; DROP_COUNT = 0 }
+}
+fn test_drop() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if DROP_EVERY == 0 { return false }
+        DROP_COUNT += 1
+        let k = DROP_COUNT % DROP_EVERY
+        if k == DROP_EVERY / 3 || k == 2 * DROP_EVERY / 3 { STATS.dropped += 1; return true }
+        false
+    }
 }
 
 fn arm(t: &mut Tcb) { if t.deadline == 0 { t.deadline = sys.time_ns() + t.rto } }
@@ -217,8 +321,8 @@ fn output(t: &mut Tcb) {
         if n > t.mss { n = t.mss }
         if n > wnd - off { n = wnd - off }
         let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
-        emit(t, ACK | PSH, t.snd_nxt, chunk.as_slice())
         let fresh = t.snd_nxt == t.snd_max
+        if !(fresh && test_drop()) { emit(t, ACK | PSH, t.snd_nxt, chunk.as_slice()) }
         t.snd_nxt = t.snd_nxt.wrapping_add(n as u32)
         if lt(t.snd_max, t.snd_nxt) { t.snd_max = t.snd_nxt }
         // 新しいデータで、測っていなければ RTT を測り始める
@@ -282,8 +386,8 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
                     t.rcv_nxt = seq.wrapping_add(1)
                     t.snd_wnd = wnd
                     t.listener = lid
-                    let (m, ws) = syn_options(seg, hl)
-                    apply_syn(&mut t, m, ws)
+                    let (m, ws, sk) = syn_options(seg, hl)
+                    apply_syn(&mut t, m, ws, sk)
                     emit(&t, SYN | ACK, t.iss, &[])
                     t.snd_nxt = t.iss.wrapping_add(1)
                     t.snd_max = t.snd_nxt
@@ -304,8 +408,8 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
         if flags & ACK != 0u8 && ack != t.snd_nxt { if flags & RST == 0u8 { raw(dst, src, dport, sport, ack, 0, RST, 0, &[]) }; return }
         if flags & RST != 0u8 { if flags & ACK != 0u8 { t.err = true; t.state = CLOSED; t.deadline = 0 }; return }
         if flags & SYN != 0u8 && flags & ACK != 0u8 {
-            let (m, ws) = syn_options(seg, hl)
-            apply_syn(t, m, ws)
+            let (m, ws, sk) = syn_options(seg, hl)
+            apply_syn(t, m, ws, sk)
             t.rcv_nxt = seq.wrapping_add(1)
             t.snd_una = ack
             t.snd_wnd = wnd
@@ -336,11 +440,15 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
     // ---- ACK ----
     // SYN 以外のセグメントの窓はスケールする（SYN は上で処理済み）
     let swnd = wnd << (t.snd_scale as u32)
+    let sblocks = if t.sack_ok && hl > 20 { sack_option(seg, hl) } else { Vec.new() }
     // 重複 ACK：確認が進まず、データも窓の変化もなく、送りっぱなしのものがある（RFC 5681 の定義）
     if ack == t.snd_una && data.is_empty() && flags & (SYN | FIN) == 0u8 && swnd == t.snd_wnd && t.snd_una != t.snd_max && t.state != SYN_RCVD {
         let fl = flight(t)
         let sm = t.snd_max
-        if t.cong.on_dupack(ack, fl, sm) { retransmit_first(t) }
+        if t.sack_ok { let u = t.snd_una; t.sb.update(u, sm, sblocks.as_slice()) }
+        if t.cong.on_dupack(ack, fl, sm) { retransmit_first(t); output(t); return }
+        // 回復中：届いて抜けたセグメント 1 つにつき、SACK で分かった欠けを 1 つ送り直す（なければ新しいデータ）
+        if t.cong.in_recovery && t.sack_ok && retransmit_hole(t) { return }
         output(t)
         return
     }
@@ -365,7 +473,16 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
         t.deadline = if t.snd_una != t.snd_max { sys.time_ns() + t.rto } else { 0 }
         if t.state != SYN_RCVD {
             let fl = flight(t)
-            match t.cong.on_new_ack(ack, n, fl) { AckAction.RetransmitFirst => retransmit_first(t), AckAction.Nothing => {} }
+            if t.sack_ok { let sm = t.snd_max; t.sb.update(ack, sm, sblocks.as_slice()) }
+            match t.cong.on_new_ack(ack, n, fl) {
+                AckAction.RetransmitFirst => {
+                    // 部分 ACK：SACK があれば次の欠けを（先頭がまだ送り直していないものなら先頭を）
+                    if !t.sack_ok { retransmit_first(t) }
+                    else if !retransmit_hole(t) && le(t.sb.high_rxt, t.snd_una) { retransmit_first(t) }
+                }
+                AckAction.Nothing => {}
+            }
+            if !t.cong.in_recovery { t.sb.high_rxt = t.snd_una }
         }
         if t.state == SYN_RCVD {
             t.state = ESTABLISHED
@@ -439,6 +556,10 @@ pub fn tick() {
                     let fl = flight(t)
                     let sm = t.snd_max
                     t.cong.on_timeout(fl, sm)
+                    let u = t.snd_una
+                    t.sb.clear(u)
+                    // SAFETY: 単一スレッド
+                    unsafe { STATS.timeouts += 1 }
                     t.rtt_time = 0
                     t.snd_nxt = t.snd_una
                     if t.fin_sent && le(t.snd_una, t.fin_seq) { t.fin_sent = false }
