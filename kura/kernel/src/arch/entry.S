@@ -816,3 +816,85 @@ kura_load_gdt:
 kura_load_idt:
     lidt (%rdi)
     ret
+
+/* ---------------- AP（2 番目以降のコア）の起動 ----------------
+ * kura_ap_tramp_start〜end を 1 MiB 未満のページ（base）に写し、INIT-SIPI-SIPI でそのページから実行させる。
+ * 実モード（CS = base >> 4）→ 32 ビットの保護モード → 64 ビットのロングモードへ進み、
+ * 引数の欄（AP_*、BSP が書く）の CR3・スタック・入口へ飛ぶ。CR3 は 4 GiB 未満の一時的な表
+ * （1 MiB 未満の恒等写像とカーネルの半分）。欄の位置は boot.tsr の start_aps と一致させる */
+    .set AP_GDTR, 0x100
+    .set AP_PM_PTR, 0x110
+    .set AP_LM_PTR, 0x118
+    .set AP_CR3, 0x120
+    .set AP_STACK, 0x128
+    .set AP_ENTRY, 0x130
+    .set AP_ARG, 0x138
+    .set AP_GDT, 0x140
+
+    .section .rodata
+    .globl kura_ap_tramp_start
+    .globl kura_ap_tramp_end
+    .p2align 12
+kura_ap_tramp_start:
+    .code16
+    cli
+    cld
+    movw %cs, %ax
+    movw %ax, %ds
+    xorl %ebx, %ebx
+    movw %ax, %bx
+    shll $4, %ebx
+    lgdtl AP_GDTR
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmpl *AP_PM_PTR
+    .code32
+ap_pm:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl AP_CR3(%ebx), %eax
+    movl %eax, %cr3
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl $0x900, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000001, %eax
+    movl %eax, %cr0
+    ljmpl *AP_LM_PTR(%ebx)
+    .code64
+ap_lm:
+    movl %ebx, %ebx
+    movq AP_STACK(%rbx), %rsp
+    movq AP_ARG(%rbx), %rdi
+    movq AP_ENTRY(%rbx), %rax
+    xorq %rbp, %rbp
+    jmpq *%rax
+kura_ap_tramp_end:
+
+    .text
+/* 写す元のアドレスと大きさ、各段の入口の位置（トランポリンの先頭からの距離） */
+    .globl kura_ap_tramp_addr
+kura_ap_tramp_addr:
+    leaq kura_ap_tramp_start(%rip), %rax
+    ret
+    .globl kura_ap_tramp_len
+kura_ap_tramp_len:
+    movq $(kura_ap_tramp_end - kura_ap_tramp_start), %rax
+    ret
+    .globl kura_ap_offsets
+kura_ap_offsets:
+    movq $(ap_pm - kura_ap_tramp_start), %rax
+    shlq $32, %rax
+    orq $(ap_lm - kura_ap_tramp_start), %rax
+    ret
+    .globl kura_ap_main_addr
+kura_ap_main_addr:
+    leaq kura_ap_main(%rip), %rax
+    ret

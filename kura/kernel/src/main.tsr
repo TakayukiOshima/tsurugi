@@ -5,6 +5,7 @@ use kura_kernel.console
 use kura_kernel.arch.cpu
 use kura_kernel.arch.gdt
 use kura_kernel.arch.apic
+use kura_kernel.arch.smp
 use kura_kernel.boot
 use kura_kernel.mm.kpti
 use kura_kernel.syscall
@@ -43,6 +44,10 @@ extern "C" fn kura_main(handoff: u64) {
     // FPU の初期状態を作っておく（新しいスレッドに渡す）
     // SAFETY: CR0/CR4 の設定後に fninit して退避するだけ
     gdt.init_core(0)
+    // ここからコアごとの領域（GS）が使える。起動処理はビッグカーネルロックを持って行い、AP はその後でスケジューラに入る
+    // SAFETY: 起動処理の中で一度だけ書く
+    unsafe { smp.ON = true }
+    smp.lock()
     unsafe {
         asm("fninit", "")
         cpu.fxsave(&syscall.CLEAN_FPU as *const [64]u64 as u64)
@@ -59,5 +64,22 @@ extern "C" fn kura_main(handoff: u64) {
     cpu.write_cr3(h.pml4_phys)
     console.puts("kura: entering user space\n")
     // SAFETY: root task を実行可能にした。entry.S が次のスレッドを選んで戻る
+    unsafe { kura_return_to_user() }
+}
+
+/// AP（2 番目以降のコア）の入口：トランポリン（entry.S）が 64 ビットに切り替え、このコアのカーネルスタックで呼ぶ
+@export
+extern "C" fn kura_ap_main(core: u64) {
+    gdt.init_core(core)
+    // KPTI の PCID は、最初のコアと同じく CR4 で有効にする（CR3 の PCID が 0 の間に）
+    if kpti.pcid_enabled() { cpu.write_cr4(cpu.read_cr4() | (1 << 17)) }
+    // SAFETY: 起動時に書かれたカーネルの最上位表
+    cpu.write_cr3(unsafe { smp.KERNEL_PML4 })
+    apic.init_local()
+    // SAFETY: FPU を初期化するだけ（スレッドの内容は切替えのときに読み込む）
+    unsafe { asm("fninit", "") }
+    smp.mark_online(core)
+    smp.lock()
+    // SAFETY: 実行するスレッドを選んで（なければアイドルで待って）ユーザへ戻る
     unsafe { kura_return_to_user() }
 }

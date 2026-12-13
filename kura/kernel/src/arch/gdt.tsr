@@ -35,14 +35,15 @@ pub const ENTRY_STACK_SIZE: u64 = 512
 
 /// トランポリン領域（KPTI）。ユーザの CR3 にもこの領域だけはカーネルの半分として写す。
 /// CPU が割込み・syscall の入口で読むもの（GDT・TSS・IDT・コアごとの領域・入口用スタック・IST スタック）を
-/// ここに集め、4 KiB の倍数の大きさにして他のカーネルデータとページを共有しないようにする
+/// ここに集め、4 KiB の倍数の大きさにして他のカーネルデータとページを共有しないようにする。
+/// GDT と TSS はコアごと（TSS の RSP0・IST と、使用中の印がコアごとに要る）、IDT は共有
 @repr(C)
 pub struct Tramp {
     pub percpu: [64]PerCpu
     pub idt: [512]u64
-    pub gdt: [8]u64
-    pub tss: [26]u32
-    pub pad: [3928]u8
+    pub gdt: [512]u64
+    pub tss: [1664]u32
+    pub pad: [1536]u8
     pub entry_stacks: [32768]u8
     /// 二重フォールト・NMI・マシンチェック用の別スタック（IST1、コアごとに 4 KiB）
     pub ist: [262144]u8
@@ -52,14 +53,15 @@ pub struct Tramp {
 pub static mut TRAMP: Tramp = Tramp {
     percpu: [PerCpu { self_ptr: 0, kstack_top: 0, current_tcb: 0, scratch: 0, core_id: 0, kcr3_or: 0, user_cr3: 0, entry_top: 0 }; 64],
     idt: [0; 512],
-    gdt: [0; 8],
-    tss: [0; 26],
-    pad: [0; 3928],
+    gdt: [0; 512],
+    tss: [0; 1664],
+    pad: [0; 1536],
     entry_stacks: [0; 32768],
     ist: [0; 262144],
 }
-pub const TRAMP_SIZE: u64 = 307200
+pub const TRAMP_SIZE: u64 = 315392
 
+/// GDTR・IDTR の記述子（コアの起動は 1 つずつ行うので共有してよい）
 static mut DESC: [2]u64 = [0; 2]
 
 /// トランポリン領域のカーネル仮想アドレスと大きさ
@@ -68,9 +70,15 @@ pub fn tramp_range() -> (u64, u64) {
     (unsafe { &TRAMP as *const Tramp as u64 }, TRAMP_SIZE)
 }
 
-fn addr_of_gdt() -> u64 {
+fn addr_of_gdt(i: u64) -> u64 {
     // SAFETY: アドレスを取るだけ
-    unsafe { &TRAMP.gdt as *const [8]u64 as u64 }
+    unsafe { &TRAMP.gdt as *const [512]u64 as u64 + (i & 63) * 64 }
+}
+
+/// コア i のカーネルスタックの先頭（AP は起動直後からこれを使う）
+pub fn kstack_top(i: u64) -> u64 {
+    // SAFETY: アドレスを取るだけ
+    unsafe { &KSTACKS as *const [1048576]u8 as u64 + ((i & 63) + 1) * KSTACK_SIZE }
 }
 
 pub fn percpu(i: u64) -> &'static mut PerCpu {
@@ -93,23 +101,26 @@ pub fn init_core(i: u64) {
         p.entry_top = entry_top
         // TSS：rsp0 = 入口用スタック（KPTI：ユーザの CR3 でも写っている）、IST1 = 別スタック。
         // 入口は CR3 をカーネルのものへ切り替えてから、カーネルスタック（kstack_top）へ移る
+        let tb = ((i & 63) * 26) as usize
         let tss_a = &mut TRAMP.tss
-        tss_a[1] = entry_top as u32
-        tss_a[2] = (entry_top >> 32) as u32
-        tss_a[9] = ist_top as u32
-        tss_a[10] = (ist_top >> 32) as u32
-        tss_a[25] = 104 << 16
-        let tss = &TRAMP.tss as *const [26]u32 as u64
+        tss_a[tb + 1] = entry_top as u32
+        tss_a[tb + 2] = (entry_top >> 32) as u32
+        tss_a[tb + 9] = ist_top as u32
+        tss_a[tb + 10] = (ist_top >> 32) as u32
+        tss_a[tb + 25] = 104 << 16
+        let tss = &TRAMP.tss as *const [1664]u32 as u64 + (tb as u64) * 4
+        let gb = ((i & 63) * 8) as usize
         let g = &mut TRAMP.gdt
-        g[0] = 0
-        g[1] = 0x00AF_9A00_0000_FFFF
-        g[2] = 0x00CF_9200_0000_FFFF
-        g[3] = 0x00CF_F200_0000_FFFF
-        g[4] = 0x00AF_FA00_0000_FFFF
-        g[5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
-        g[6] = tss >> 32
-        DESC[0] = (7 * 8 - 1) | (addr_of_gdt() << 16)
-        DESC[1] = addr_of_gdt() >> 48
+        g[gb] = 0
+        g[gb + 1] = 0x00AF_9A00_0000_FFFF
+        g[gb + 2] = 0x00CF_9200_0000_FFFF
+        g[gb + 3] = 0x00CF_F200_0000_FFFF
+        g[gb + 4] = 0x00AF_FA00_0000_FFFF
+        g[gb + 5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
+        g[gb + 6] = tss >> 32
+        g[gb + 7] = 0
+        DESC[0] = (7 * 8 - 1) | (addr_of_gdt(i) << 16)
+        DESC[1] = addr_of_gdt(i) >> 48
         kura_load_gdt(&DESC as *const [2]u64 as u64)
         // IDT：割込みゲート（DPL 0）。2（NMI）・8（二重フォールト）・18（マシンチェック）は IST1
         let mut v: u64 = 0

@@ -10,6 +10,7 @@ use kura_kernel.object.cspace
 use kura_kernel.object.untyped
 use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
+use kura_kernel.arch.smp
 use kura_abi
 
 /// 割込み番号 → Notification（物理アドレス）と badge（IRQHandler、6.2）
@@ -46,6 +47,7 @@ fn clear_embedded(pa: u64) {
 /// スレッドを止める（Suspend）：待ちを取り消し、実行キューから外す
 pub fn suspend(tp: u64) {
     let t = tcb(tp)
+    stop_remote(tp)
     ipc.cancel_ipc(tp)
     sched.dequeue(tp)
     t.state = kura_abi.TS_INACTIVE
@@ -53,11 +55,20 @@ pub fn suspend(tp: u64) {
     if c.current == tp { c.current = 0 }
 }
 
+/// 別のコアで実行中のスレッドを止める前に、そのコアをカーネルに入れて待たせる（レジスタと FPU の内容が TCB に
+/// 書かれ、以後そのコアはロックを取るまで TCB に触れない）。破棄する TCB に後から書き込まれないようにする
+pub fn stop_remote(tp: u64) {
+    let t = tcb(tp)
+    let ci = t.affinity as u64
+    if ci != smp.this_core() && (sched.core(ci).current == tp || smp.fpu_holder(tp) == ci) { smp.sync(ci) }
+}
+
 /// TCB の破棄時：FPU の持ち主の記録を消す（解放後のメモリに退避しないように）
 fn forget_fpu(tp: u64) {
     let mut i: u64 = 0
     while i < 64 {
-        if sched.core(i).fpu_owner == tp { sched.core(i).fpu_owner = 0 }
+        // SAFETY: ビッグカーネルロックの内側
+        unsafe { if smp.FPU_OWNER[i as usize] == tp { smp.FPU_OWNER[i as usize] = 0 } }
         i += 1
     }
 }
@@ -117,6 +128,8 @@ fn finalize(slot: u64) {
             s.tcb = 0
         }
         kura_abi.OBJ_VSPACE => {
+            // どのコアの CR3 にも残さない（破棄した表をたどらないように）
+            vspace.forget(obj)
             vspace.asid_free(cte(slot).cap.w1 & 0xFFF)
         }
         kura_abi.OBJ_CNODE => {

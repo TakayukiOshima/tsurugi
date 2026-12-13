@@ -184,10 +184,19 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             // SAFETY: 起動時に一度だけ書かれる
             if a0 >= unsafe { sched.CORE_COUNT } { return kura_abi.E_RANGE }
             let tg = c.obj()
+            // 別のコアで実行中なら、そのコアをカーネルに入れてから移す（そのコアは次に選ぶときに手放す）
+            cnode.stop_remote(tg)
             let was = tcb(tg).in_ready != 0
             sched.dequeue(tg)
+            let scp = tcb(tg).sched_context
+            let in_rel = scp != 0 && types.sched_context(scp).in_release != 0
+            if in_rel { sched.release_remove(types.sched_context(scp).core, scp) }
+            // 待っているタイムアウトも移す（外すのは元のコアの列から）
+            let tmo = if tcb(tg).in_timeout != 0 { let at = tcb(tg).timeout_at; sched.timeout_remove(tg); at } else { 0 }
             tcb(tg).affinity = a0 as u16
-            if tcb(tg).sched_context != 0 { types.sched_context(tcb(tg).sched_context).core = a0 }
+            if scp != 0 { types.sched_context(scp).core = a0 }
+            if in_rel { sched.release_insert(a0, scp) }
+            if tmo != 0 { tcb(tg).timeout_at = tmo; sched.timeout_insert(tg) }
             if was { sched.enqueue(tg) }
             kura_abi.OK
         }

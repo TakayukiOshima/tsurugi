@@ -8,6 +8,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.arch.cpu
 use kura_kernel.arch.gdt
+use kura_kernel.arch.smp
 
 extern "C" {
     fn kura_tramp_text_start() -> u64
@@ -24,8 +25,6 @@ pub const NOFLUSH: u64 = 1 << 63
 /// ユーザ用の最上位表の雛形（カーネル半分だけを使う）の物理アドレス。0 なら KPTI は無効（ホスト上の単体テスト）
 pub static mut TRAMP_PML4: u64 = 0
 pub static mut PCID: bool = false
-/// 次にユーザの CR3 を書くとき、PCID 1 の TLB を消す必要があるか（アドレス空間の切替え・unmap の後）
-pub static mut USER_FLUSH: bool = true
 
 /// トランポリン用のページ表（最大 16 ページ）
 @align(4096)
@@ -138,8 +137,8 @@ pub fn mirror(pml4_entry: u64, value: u64) {
 
 /// ユーザの TLB（PCID 1）を次の復帰で消すよう印を付ける
 pub fn note_flush() {
-    // SAFETY: ビッグカーネルロックの内側
-    unsafe { USER_FLUSH = true }
+    // SAFETY: ビッグカーネルロックの内側（コアごとの欄）
+    unsafe { smp.USER_FLUSH[smp.this_core() as usize] = true }
 }
 
 /// ユーザへ戻るときに CR3 へ書く値（KPTI が無効ならカーネル用の表そのもの）
@@ -149,8 +148,9 @@ pub fn user_cr3(pml4: u64) -> u64 {
         if TRAMP_PML4 == 0 { return pml4 }
         if !PCID { return pml4 + 4096 }
         let mut v = pml4 + 4096 + PCID_USER
-        if !USER_FLUSH { v |= NOFLUSH }
-        USER_FLUSH = false
+        let me = smp.this_core() as usize
+        if !smp.USER_FLUSH[me] { v |= NOFLUSH }
+        smp.USER_FLUSH[me] = false
         v
     }
 }

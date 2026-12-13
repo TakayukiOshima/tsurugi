@@ -149,17 +149,38 @@ def iommu_args():
     return ["-device", "intel-iommu,intremap=off,aw-bits=" + os.environ.get("KURA_IOMMU_AW", "48")]
 
 
+def smp_args(mem):
+    """コアの数（KURA_SMP、既定 2）と NUMA ノードの数（KURA_NUMA、既定 1）。ノードにはコアとメモリを等分する"""
+    n = int(os.environ.get("KURA_SMP", "2"))
+    nodes = int(os.environ.get("KURA_NUMA", "1"))
+    if n <= 1:
+        return []
+    args = ["-smp", str(n)]
+    if nodes > 1:
+        per_cpu = max(1, n // nodes)
+        per_mem = mem // nodes
+        for i in range(nodes):
+            lo = i * per_cpu
+            hi = n - 1 if i == nodes - 1 else lo + per_cpu - 1
+            size = mem - per_mem * (nodes - 1) if i == nodes - 1 else per_mem
+            args += ["-object", "memory-backend-ram,id=mem%d,size=%dM" % (i, size),
+                     "-numa", "node,nodeid=%d,cpus=%d-%d,memdev=mem%d" % (i, lo, hi, i)]
+    return args
+
+
 def qemu_cmd(extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
     _, _, mem, net = PROFILES[PROFILE]
     if net:
         extra = list(net) + list(extra)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max"] + iommu_args() + ["-m", str(mem), "-nographic", "-no-reboot",
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max"] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
+    if os.environ.get("KURA_QEMU_EXTRA"):
+        cmd += os.environ["KURA_QEMU_EXTRA"].split()
     img = disk_image()
     if img:
         cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0," + VIRTIO]
@@ -222,10 +243,17 @@ def main():
         build()
         qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "300")))
     elif cmd == "test":
+        # T-13（SMP）：既定で 4 コア・2 NUMA ノード。KURA_SMP=64 KURA_NUMA=2 で設計書どおりの構成
+        os.environ.setdefault("KURA_SMP", "4")
+        os.environ.setdefault("KURA_NUMA", "2")
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
         ok = "KTEST: ALL PASSED" in out and "KPTI self-check passed" in out
+        want = "kura: %s cores online, NUMA nodes: %s" % (os.environ["KURA_SMP"], os.environ["KURA_NUMA"])
+        if int(os.environ["KURA_SMP"]) > 1 and want not in out:
+            print("kura: expected '%s'" % want)
+            ok = False
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "smoke":

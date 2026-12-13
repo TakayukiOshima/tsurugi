@@ -102,8 +102,16 @@ extern "C" fn echo(ep: u64, reply: u64) {
     }
 }
 
+/// T-13：共有ページの値を読み続けて、状態のページに書き写すスレッド（TLB の無効化の試験）
+extern "C" fn reader(shared: u64, status: u64) {
+    loop { wr(status, rd(shared)) }
+}
+
 /// スレッドを作る：TCB・IPC バッファ・スタック（2 ページ）。戻り値は TCB のスロット
-fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64) -> u64 {
+fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64) -> u64 { thread_fh(entry, stack_top, arg0, arg1, prio, idx, 0) }
+
+/// フォールトを fault_ep に送るスレッドを作る
+fn thread_fh(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64, fault_ep: u64) -> u64 {
     let t = new_obj(kura_abi.OBJ_TCB, 0)
     let ib = new_obj(kura_abi.OBJ_FRAME, 12)
     map(ib, sys.ipc_buffer_va(idx), kura_abi.MAP_RW)
@@ -113,7 +121,7 @@ fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64)
         map(f, stack_top - (k + 1) * 4096, kura_abi.MAP_RW)
         k += 1
     }
-    let e = inv.tcb_configure(t, 0, sys.ipc_buffer_va(idx), CN, VS, ib)
+    let e = inv.tcb_configure(t, fault_ep, sys.ipc_buffer_va(idx), CN, VS, ib)
     if e != kura_abi.OK { result("thread", false, kura_abi.error_name(e)) }
     inv.tcb_set_priority(t, server.S_TCB, prio, prio)
     inv.tcb_write_registers5(t, false, entry, stack_top - 8, arg0, arg1)
@@ -366,6 +374,8 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("\n")
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
 
+    smp_test()
+
     // SAFETY: 単一スレッド
     let fails = unsafe { FAILS }
     if fails == 0 {
@@ -376,4 +386,139 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+// ---------------- T-13：マルチコア ----------------
+
+const SMP_COUNTERS_VA: u64 = 0x0000_6300_0000_0000
+const SMP_SHARED_VA: u64 = 0x0000_6300_0001_0000
+const SMP_STATUS_VA: u64 = 0x0000_6300_0002_0000
+const SMP_STACKS: u64 = 0x0000_6400_0000_0000
+
+fn counter(core: u64) -> u64 { rd(SMP_COUNTERS_VA + core * 8) }
+
+/// 予算いっぱい（周期 10 ms のすべて）を持つ SchedContext を付けて、コア core で動かす
+fn run_on(t: u64, core: u64) -> u64 {
+    let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+    inv.sc_configure(sc, SCTL, 10_000_000, 10_000_000)
+    inv.sc_bind(sc, t)
+    let e = inv.tcb_set_affinity(t, core)
+    if e == kura_abi.OK { inv.tcb_resume(t) }
+    e
+}
+
+fn wait_ns(ns: u64) {
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    sys.recv_timeout(ep, 0, ns)
+}
+
+/// T-13（詳細設計書 10.3）：コアごとに実行キューを持ち、別々のコアのスレッドが同時に動く。
+/// 他のコアで動いているスレッドの停止・移動、コアをまたぐ IPC、ページの unmap 後に他のコアの TLB が消えること（shootdown）
+fn smp_test() {
+    let cf = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(cf, SMP_COUNTERS_VA, kura_abi.MAP_RW)
+    // コアの数：1 番から順にスレッドを置いてみて、Range になるまで
+    let mut spin = [0u64; 64]
+    let mut n: u64 = 1
+    while n < 64 {
+        let t = thread(fnaddr1(spinner), SMP_STACKS + n * 0x10000, SMP_COUNTERS_VA + n * 8, 0, 100, 3 + n)
+        if run_on(t, n) != kura_abi.OK { break }
+        spin[n as usize] = t
+        n += 1
+    }
+    io.puts("KTEST: T-13 cores ")
+    io.dec(n)
+    io.puts("\n")
+    if n < 2 {
+        result("T-13", true, "single core (multi-core checks skipped)")
+        return
+    }
+    // 1. 並行に動く：他のコアのすべてのスレッドが進み、自分の仕事量も 1 コアだけのときと同じ程度
+    let alone_ref = busy_ns(50_000_000)
+    let mut before = [0u64; 64]
+    let mut k: u64 = 1
+    while k < n { before[k as usize] = counter(k); k += 1 }
+    let par = busy_ns(100_000_000)
+    let mut all_moved = true
+    k = 1
+    while k < n { if counter(k) == before[k as usize] { all_moved = false }; k += 1 }
+    io.puts("KTEST: T-13 own work in 50 ms before ")
+    io.dec(alone_ref)
+    io.puts(", in 100 ms with ")
+    io.dec(n - 1)
+    io.puts(" spinning cores ")
+    io.dec(par)
+    io.puts("\n")
+    let parallel = all_moved && par >= alone_ref
+    // 2. 他のコアで動いているスレッドを止める・再開する・別のコアへ移す
+    let c1 = 1u64
+    inv.tcb_suspend(spin[c1 as usize])
+    let s0 = counter(c1)
+    wait_ns(20_000_000)
+    let stopped = counter(c1) == s0
+    let moved_to = n - 1
+    let em = inv.tcb_set_affinity(spin[c1 as usize], moved_to)
+    inv.tcb_resume(spin[c1 as usize])
+    let s1 = counter(c1)
+    wait_ns(20_000_000)
+    let resumed = counter(c1) > s1 && em == kura_abi.OK
+    // 動いている最中に別のコアへ移す
+    let mv = inv.tcb_set_affinity(spin[c1 as usize], 1)
+    let s2 = counter(c1)
+    wait_ns(20_000_000)
+    let migrated = mv == kura_abi.OK && counter(c1) > s2
+    // 回し続けるスレッドを止める（以降の試験のため）
+    k = 1
+    while k < n { inv.tcb_suspend(spin[k as usize]); k += 1 }
+    io.puts("KTEST: T-13 remote suspend ")
+    io.puts(if stopped { "stops" } else { "DOES NOT STOP" })
+    io.puts(", resume on core ")
+    io.dec(moved_to)
+    io.puts(if resumed { " runs" } else { " DOES NOT RUN" })
+    io.puts(", migrate while running ")
+    io.puts(if migrated { "ok" } else { "FAILED" })
+    io.puts("\n")
+    // 3. コアをまたぐ IPC：最後のコアのサーバを呼ぶ
+    let ep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rp = new_obj(kura_abi.OBJ_REPLY, 0)
+    let et = thread(fnaddr2(echo), SMP_STACKS + 0x80_0000, ep, rp, 150, 70)
+    run_on(et, n - 1)
+    let rounds: u64 = 2000
+    let t0 = sys.rdtsc()
+    let mut ipc_ok = true
+    k = 0
+    while k < rounds {
+        let q = sys.call(ep, 1, 2, [k, 0, 0, 0])
+        if q.err() != kura_abi.OK || q.mr(0) != k + 1 { ipc_ok = false }
+        k += 1
+    }
+    let cyc = (sys.rdtsc() - t0) / rounds
+    inv.tcb_suspend(et)
+    io.puts("KTEST: T-13 cross-core IPC round trip: ")
+    io.dec(cyc)
+    io.puts(" cycles\n")
+    // 4. TLB の shootdown：別のコアで読み続けているページを unmap すると、そのスレッドはすぐにページフォールトになる
+    let fs = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(fs, SMP_SHARED_VA, kura_abi.MAP_RW)
+    let st = new_obj(kura_abi.OBJ_FRAME, 12)
+    map(st, SMP_STATUS_VA, kura_abi.MAP_RW)
+    wr(SMP_SHARED_VA, 77)
+    let fep = new_obj(kura_abi.OBJ_ENDPOINT, 0)
+    let rt = thread_fh(fnaddr2(reader), SMP_STACKS + 0x90_0000, SMP_SHARED_VA, SMP_STATUS_VA, 100, 71, fep)
+    run_on(rt, 1)
+    let w0 = sys.time_ns()
+    while rd(SMP_STATUS_VA) != 77 && sys.time_ns() - w0 < 2_000_000_000 {}
+    let seen = rd(SMP_STATUS_VA) == 77
+    let ue = inv.frame_unmap(fs)
+    let f = sys.recv_timeout(fep, 0, 1_000_000_000)
+    let faulted = f.err() == kura_abi.OK && f.label() == kura_abi.L_FAULT_PAGE && f.mr(0) == SMP_SHARED_VA
+    inv.tcb_suspend(rt)
+    io.puts("KTEST: T-13 reader on core 1 saw the page ")
+    io.puts(if seen { "yes" } else { "no" })
+    io.puts(", unmap ")
+    io.puts(kura_abi.error_name(ue))
+    io.puts(", then ")
+    io.puts(if faulted { "page fault at the unmapped address" } else { "NO FAULT (stale TLB)" })
+    io.puts("\n")
+    result("T-13", parallel && stopped && resumed && migrated && ipc_ok && seen && faulted, "threads run in parallel on all cores; remote suspend/migrate, cross-core IPC and TLB shootdown")
 }

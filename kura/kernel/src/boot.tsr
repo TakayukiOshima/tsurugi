@@ -15,11 +15,21 @@ use kura_kernel.sched.sched
 use kura_kernel.ipc.ipc
 use kura_kernel.audit
 use kura_kernel.console
+use kura_kernel.arch.apic
+use kura_kernel.arch.gdt
+use kura_kernel.arch.smp
 use kura_abi
 use kura_abi.{BootInfo, UntypedDesc}
 use kura_abi.boot
 use kura_abi.boot.Handoff
 use kura_abi.elf
+
+extern "C" {
+    fn kura_ap_tramp_addr() -> u64
+    fn kura_ap_tramp_len() -> u64
+    fn kura_ap_offsets() -> u64
+    fn kura_ap_main_addr() -> u64
+}
 
 pub const ROOT_CNODE_BITS: u64 = 15
 pub const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
@@ -41,6 +51,7 @@ struct Ctx {
     vs: Cap
     next: u64
     boot_ut: u64
+    rsdp: u64
 }
 
 impl Ctx {
@@ -103,7 +114,7 @@ fn give_untyped(cx: &mut Ctx, bi: &mut BootInfo, base: u64, end: u64, device: bo
         let s = cx.take()
         cte(cx.slot(s)).cap = untyped.untyped_cap(b, bits, device)
         cdt.init_root(cx.slot(s))
-        bi.untyped_desc[n as usize] = UntypedDesc { paddr: b, size_bits: bits as u8, is_device: if device { 1 } else { 0 }, numa_node: 0, pad: [0; 5] }
+        bi.untyped_desc[n as usize] = UntypedDesc { paddr: b, size_bits: bits as u8, is_device: if device { 1 } else { 0 }, numa_node: if device { 0 } else { srat_node_of_mem(cx.rsdp, b) as u8 }, pad: [0; 5] }
         b += 1u64 << bits
     }
 }
@@ -140,6 +151,182 @@ fn find_table(rsdp: u64, sig: u64) -> u64 {
     0
 }
 
+// ---------------- AP の起動（SMP） ----------------
+
+fn wr16(pa: u64, v: u64) { phys.wr8(pa, v as u8); phys.wr8(pa + 1, (v >> 8) as u8) }
+fn wr32(pa: u64, v: u64) { wr16(pa, v & 0xFFFF); wr16(pa + 2, (v >> 16) & 0xFFFF) }
+
+/// MADT（"APIC"）から、有効な Local APIC の ID を並べる（自分 me を先頭に。最大 64）
+fn madt_apics(rsdp: u64, me: u64, out: &mut [64]u64) -> u64 {
+    out[0] = me
+    let mut n: u64 = 1
+    let t = find_table(rsdp, 0x4349_5041)
+    if t == 0 { return n }
+    let tl = rd32(t + 4)
+    let mut e: u64 = 44
+    while e + 2 <= tl {
+        let typ = phys.rd8(t + e) as u64
+        let len = phys.rd8(t + e + 1) as u64
+        if len < 2 { break }
+        // 0：Local APIC（ID 1 バイト）、9：x2APIC（ID 4 バイト）。フラグのビット 0 が有効
+        let (id, flags) = if typ == 0 { (phys.rd8(t + e + 3) as u64, rd32(t + e + 4)) } else if typ == 9 { (rd32(t + e + 4), rd32(t + e + 8)) } else { (0xFFFF_FFFF, 0) }
+        if flags & 1 != 0 && id != me && id < 255 && n < 64 {
+            out[n as usize] = id
+            n += 1
+        }
+        e += len
+    }
+    n
+}
+
+/// SRAT から、Local APIC の ID の NUMA ノード（近接ドメイン）を引く（なければ 0）
+fn srat_node_of_apic(rsdp: u64, apic_id: u64) -> u64 {
+    let t = find_table(rsdp, 0x5441_5253)
+    if t == 0 { return 0 }
+    let tl = rd32(t + 4)
+    let mut e: u64 = 48
+    while e + 2 <= tl {
+        let typ = phys.rd8(t + e) as u64
+        let len = phys.rd8(t + e + 1) as u64
+        if len < 2 { break }
+        if typ == 0 && phys.rd8(t + e + 3) as u64 == apic_id && rd32(t + e + 4) & 1 != 0 {
+            return phys.rd8(t + e + 2) as u64 | (phys.rd8(t + e + 9) as u64) << 8 | (phys.rd8(t + e + 10) as u64) << 16 | (phys.rd8(t + e + 11) as u64) << 24
+        }
+        if typ == 2 && rd32(t + e + 8) == apic_id && rd32(t + e + 12) & 1 != 0 { return rd32(t + e + 4) }
+        e += len
+    }
+    0
+}
+
+/// SRAT から、物理アドレスの NUMA ノードを引く（なければ 0）
+fn srat_node_of_mem(rsdp: u64, pa: u64) -> u64 {
+    let t = find_table(rsdp, 0x5441_5253)
+    if t == 0 { return 0 }
+    let tl = rd32(t + 4)
+    let mut e: u64 = 48
+    while e + 2 <= tl {
+        let typ = phys.rd8(t + e) as u64
+        let len = phys.rd8(t + e + 1) as u64
+        if len < 2 { break }
+        if typ == 1 && rd32(t + e + 28) & 1 != 0 {
+            let b = rd64u(t + e + 8)
+            let l = rd64u(t + e + 16)
+            if pa >= b && pa < b + l { return rd32(t + e + 2) }
+        }
+        e += len
+    }
+    0
+}
+
+/// アイドル中・同期の後に CR3 に載せるカーネルの最上位表。8 KiB 境界に置き、ビット 12 が立たないようにする
+/// （entry.S のカーネル内の割込みの入口は、CR3 のビット 12 でユーザ用の表（KPTI）かどうかを見分ける）
+/// （カーネルの物理アドレスは 4 KiB 境界にしか揃っていないので、12 KiB の中から物理アドレスが 8 KiB 境界の 4 KiB を使う）
+@align(4096)
+static mut IDLE_PML4: [1536]u64 = [0; 1536]
+
+/// 1 MiB 未満の空きメモリから、4 KiB 境界の 16 KiB（トランポリンと一時的なページ表）を探す（なければ 0）
+fn low_pages(h: &Handoff) -> u64 {
+    let mut i: usize = 0
+    while i < h.mem_count as usize {
+        let r = h.mem[i]
+        if r.kind == boot.MEM_USABLE {
+            let b = if r.base < 0x8000 { 0x8000 } else { (r.base + 4095) & !4095 }
+            let e = r.base + r.len
+            if b + 0x4000 <= e && b + 0x4000 <= 0x9_F000 { return b }
+        }
+        i += 1
+    }
+    0
+}
+
+/// ほかのコア（AP）を INIT-SIPI-SIPI で 1 つずつ起動する。起動したコアはロックを待ってからスケジューラに入る
+fn start_aps(h: &Handoff) {
+    let me = apic.id()
+    let mut ids = [0u64; 64]
+    let n = madt_apics(h.rsdp_phys, me, &mut ids)
+    // SAFETY: 起動処理（ロックの内側、AP はまだ動いていない）で書く
+    unsafe {
+        smp.APIC_ID[0] = me
+        smp.NUMA_NODE[0] = srat_node_of_apic(h.rsdp_phys, me)
+        smp.ONLINE[0] = 1
+        let va = &IDLE_PML4 as *const [1536]u64 as u64
+        let pa = (va - h.kernel_virt + h.kernel_phys + 0x1FFF) & !0x1FFF
+        let mut i: u64 = 0
+        while i < 512 { phys.wr64(pa + i * 8, phys.rd64(h.pml4_phys + i * 8)); i += 1 }
+        smp.KERNEL_PML4 = pa
+    }
+    sched.core(0).numa_node = srat_node_of_apic(h.rsdp_phys, me)
+    if n <= 1 { return }
+    let base = low_pages(h)
+    if base == 0 {
+        console.puts("kura: no low memory for the AP trampoline: running on 1 core\n")
+        return
+    }
+    // トランポリンのコードを写し、引数の欄と一時的なページ表（PML4・PDPT・PD）を作る
+    // SAFETY: entry.S の AP 用トランポリンの位置と大きさを返すだけ
+    let (src, len, offs, entry) = unsafe { (kura_ap_tramp_addr(), kura_ap_tramp_len(), kura_ap_offsets(), kura_ap_main_addr()) }
+    phys.zero(base, 0x4000)
+    phys.copy(base, phys.pa_of(src) , len)
+    let pml4 = base + 0x1000
+    let pdpt = base + 0x2000
+    let pd = base + 0x3000
+    let mut k: u64 = 256
+    while k < 512 { phys.wr64(pml4 + k * 8, phys.rd64(h.pml4_phys + k * 8)); k += 1 }
+    phys.wr64(pml4, pdpt | 3)
+    phys.wr64(pdpt, pd | 3)
+    phys.wr64(pd, 0x83)
+    // GDT（0x140）：null、32 ビットのコード（0x08）、データ（0x10）、64 ビットのコード（0x18）
+    phys.wr64(base + 0x148, 0x00CF_9A00_0000_FFFF)
+    phys.wr64(base + 0x150, 0x00CF_9200_0000_FFFF)
+    phys.wr64(base + 0x158, 0x00AF_9A00_0000_FFFF)
+    wr16(base + 0x100, 31)
+    wr32(base + 0x102, base + 0x140)
+    wr32(base + 0x110, base + (offs >> 32))
+    wr16(base + 0x114, 0x08)
+    wr32(base + 0x118, base + (offs & 0xFFFF_FFFF))
+    wr16(base + 0x11C, 0x18)
+    phys.wr64(base + 0x120, pml4)
+    phys.wr64(base + 0x130, entry)
+    let mut c: u64 = 1
+    while c < n {
+        // SAFETY: 起動処理で書く
+        unsafe {
+            smp.APIC_ID[c as usize] = ids[c as usize]
+            smp.NUMA_NODE[c as usize] = srat_node_of_apic(h.rsdp_phys, ids[c as usize])
+        }
+        phys.wr64(base + 0x128, gdt.kstack_top(c) - 8)
+        phys.wr64(base + 0x138, c)
+        apic.send_init(ids[c as usize])
+        smp.delay_us(10_000, h.tsc_hz)
+        apic.send_sipi(ids[c as usize], base >> 12)
+        smp.delay_us(200, h.tsc_hz)
+        if !smp.is_online(c) { apic.send_sipi(ids[c as usize], base >> 12) }
+        // 遅いエミュレータでも待てるように、最大 2 秒
+        let t0 = kura_kernel.arch.cpu.rdtsc()
+        while !smp.is_online(c) && kura_kernel.arch.cpu.rdtsc() - t0 < h.tsc_hz * 2 { kura_kernel.arch.cpu.pause() }
+        if !smp.is_online(c) {
+            console.puts("kura: core ")
+            console.dec(c)
+            console.puts(" did not start\n")
+            break
+        }
+        sched.core(c).online = 1
+        // SAFETY: 同上
+        sched.core(c).numa_node = unsafe { smp.NUMA_NODE[c as usize] }
+        c += 1
+    }
+    let mut nodes: u64 = 1
+    k = 0
+    // SAFETY: 同上
+    while k < c { if unsafe { smp.NUMA_NODE[k as usize] } + 1 > nodes { nodes = unsafe { smp.NUMA_NODE[k as usize] } + 1 }; k += 1 }
+    // SAFETY: 同上
+    unsafe {
+        smp.COUNT = c
+        smp.NUMA_NODES = nodes
+        sched.CORE_COUNT = c
+    }
+}
+
 /// 起動処理の本体。戻ったら root task が実行可能になっている
 pub fn init(h: &Handoff) {
     // SAFETY: 単一コア・割込み禁止の起動処理の中で一度だけ書く
@@ -155,6 +342,15 @@ pub fn init(h: &Handoff) {
     if !kpti.init(h.kernel_virt, h.kernel_phys) { panic("cannot build the KPTI trampoline tables") }
     // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
     phys.wr64(h.pml4_phys, 0)
+    // ほかのコアを起動する（root task の BootInfo にコアの数と SchedControl を書く前に）
+    start_aps(h)
+    console.puts("kura: ")
+    console.dec(smp.count())
+    console.puts(if smp.count() == 1 { " core online" } else { " cores online" })
+    // SAFETY: 起動後は読むだけ
+    console.puts(", NUMA nodes: ")
+    console.dec(unsafe { smp.NUMA_NODES })
+    console.puts("\n")
     // SAFETY: アドレスを取るだけ（BOOT_SLOTS はカーネルだけが使う起動用のスロット）
     let boot_slots = unsafe { &BOOT_SLOTS as *const [32]u64 as u64 }
     let mut cx = Ctx {
@@ -164,6 +360,7 @@ pub fn init(h: &Handoff) {
         vs: Cap.null(),
         next: 0,
         boot_ut: 0,
+        rsdp: h.rsdp_phys,
     }
     let bs = cx.kpa(boot_slots)
     let boot_cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 3, bs, 0)
@@ -211,7 +408,7 @@ pub fn init(h: &Handoff) {
     // SAFETY: bip は消去済みの 4 KiB の Frame で、BootInfo は 4096 バイト以下
     let bi = unsafe { phys.at[BootInfo](bip) }
     bi.version = kura_abi.BOOTINFO_VERSION
-    bi.core_count = 1
+    bi.core_count = smp.count() as u16
     bi.root_cnode_bits = ROOT_CNODE_BITS as u8
     bi.fixed_caps[0] = kura_abi.SLOT_TCB
     bi.fixed_caps[1] = kura_abi.SLOT_CNODE
@@ -241,11 +438,16 @@ pub fn init(h: &Handoff) {
     // SchedControl（コアごと）
     cx.next = kura_abi.FIRST_FREE_SLOT
     bi.sched_control_start = cx.next
-    let sc0 = cx.take()
-    cte(cx.slot(sc0)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, 0)
-    cdt.init_root(cx.slot(sc0))
+    let mut ci: u64 = 0
+    while ci < smp.count() {
+        let s = cx.take()
+        // w1 がコア番号（SchedContext の設定で、そのコアの補充待ちに入れる）
+        cte(cx.slot(s)).cap = Cap.new(kura_abi.OBJ_SCHED_CONTROL, kura_abi.R_ALL, 0, 0, ci)
+        cdt.init_root(cx.slot(s))
+        ci += 1
+    }
     bi.sched_control_end = cx.next
-    cx.next = 64
+    if cx.next < 64 { cx.next = 64 }
 
     // ---- root.elf の読込み ----
     // SAFETY: initrd はブートローダが署名を検証して読み込んだ物理メモリで、以後書き換えない

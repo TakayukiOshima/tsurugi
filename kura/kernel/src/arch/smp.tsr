@@ -1,0 +1,222 @@
+//! マルチコア（SMP、基本設計書 6.3）。カーネルの状態はビッグカーネルロック（チケットロック）1 本で守り、
+//! コアどうしは IPI で知らせ合う：
+//! - 再スケジュール（kick）：別のコアの実行キューにスレッドを入れたとき、そのコアをカーネルに入れて選び直させる
+//! - 同期（sync）：相手のコアがカーネルに入り、ロックを待つ状態になるまで待つ。待つ間に相手は
+//!   FPU の内容をスレッドへ退避し、CR3 をカーネルの表に替えて TLB を消す。ページの unmap・VSpace の破棄
+//!   （TLB の無効化、shootdown）と、他のコアで実行中のスレッドを止める・移すときに使う
+//! ロックを待つコアは割込みを止めているので、同期の要求はロックを待つループの中で処理する（デッドロックしない）。
+
+use kura_kernel.arch.cpu
+use kura_kernel.arch.apic
+use kura_kernel.mm.phys
+use kura_kernel.object.types
+
+/// 再スケジュール・同期の IPI のベクタ
+pub const KICK_VECTOR: u64 = 0xF0
+
+pub const MAX: usize = 64
+
+/// 実機で GS（コアごとの領域）を設定した後か（ホスト上の単体テストでは常に 0 番のコア）
+pub static mut ON: bool = false
+/// 起動したコアの数と、コア番号から Local APIC の ID への対応
+pub static mut COUNT: u64 = 1
+pub static mut APIC_ID: [64]u64 = [0; 64]
+pub static mut NUMA_NODE: [64]u64 = [0; 64]
+pub static mut NUMA_NODES: u64 = 1
+/// コアの起動の知らせ（AP が書き、BSP が待つ）
+pub static mut ONLINE: [64]u64 = [0; 64]
+/// コアごとの状態（ビッグカーネルロックの内側か、同期の処理の中でだけ書く）
+/// 今 CR3 に載っている VSpace（0 ならカーネルの表）
+pub static mut CURRENT_VSPACE: [64]u64 = [0; 64]
+/// 次にユーザの CR3 を書くとき、ユーザの PCID の TLB を消す必要があるか
+pub static mut USER_FLUSH: [64]bool = [true; 64]
+/// FPU の内容を持っているスレッド（TCB の物理アドレス、0 ならなし）
+pub static mut FPU_OWNER: [64]u64 = [0; 64]
+/// カーネルの最上位表（同期で CR3 をこれに替える）
+pub static mut KERNEL_PML4: u64 = 0
+/// 同期の要求（要求する側が 1 を書き、受けたコアが 0 に戻す）
+static mut SYNC_REQ: [64]u64 = [0; 64]
+
+/// ビッグカーネルロック（チケットロック）。next と owner を別のキャッシュラインに置く
+@repr(C)
+struct Ticket {
+    next: u32
+    pad0: [15]u32
+    owner: u32
+    pad1: [15]u32
+}
+@align(64)
+static mut BKL: Ticket = Ticket { next: 0, pad0: [0; 15], owner: 0, pad1: [0; 15] }
+/// ロックを持っているコア（調べるため。持っていなければ 64）
+static mut HOLDER: u64 = 64
+
+/// このコアの番号（GS のコアごとの領域から読む）
+pub fn this_core() -> u64 {
+    // SAFETY: 起動時に一度だけ書かれる
+    if !unsafe { ON } { return 0 }
+    // SAFETY: GS はコアごとの領域（gdt.init_core が設定）で、32 バイト目がコア番号
+    unsafe { asm("movq %gs:32, $0", "=r") }
+}
+
+pub fn count() -> u64 {
+    // SAFETY: 起動後は読むだけ
+    unsafe { COUNT }
+}
+
+fn atomic_fetch_inc(p: *mut u32) -> u32 {
+    // SAFETY: p は BKL の欄。lock xadd で 1 を足し、前の値を返す
+    unsafe { asm("lock xaddl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", p, 1u32) as u32 }
+}
+
+fn load32(p: *const u32) -> u32 {
+    // SAFETY: 揃った 4 バイトの読み出し
+    unsafe { std.intrinsics.volatile_load(p) }
+}
+fn load64(p: *const u64) -> u64 {
+    // SAFETY: 揃った 8 バイトの読み出し
+    unsafe { std.intrinsics.volatile_load(p) }
+}
+fn store64(p: *mut u64, v: u64) {
+    // SAFETY: 揃った 8 バイトの書込み（x86 では後の読み書きより前に見える）
+    unsafe { std.intrinsics.volatile_store(p, v) }
+}
+fn barrier() {
+    // SAFETY: コンパイラの並べ替えを止めるだけ
+    unsafe { asm("", "~{memory}") }
+}
+
+/// ビッグカーネルロックを取る。待つ間も、このコアへの同期の要求には答える
+pub fn lock() {
+    // SAFETY: 1 コアの間（起動中）も同じように取る
+    if !unsafe { ON } { return }
+    let me = this_core()
+    // SAFETY: BKL のアドレスを取るだけ
+    let (np, op) = unsafe { (&mut BKL.next as *mut u32, &BKL.owner as *const u32) }
+    let t = atomic_fetch_inc(np)
+    while load32(op) != t {
+        serve(me)
+        cpu.pause()
+    }
+    barrier()
+    // SAFETY: ロックの内側
+    unsafe { HOLDER = me }
+    serve(me)
+}
+
+pub fn unlock() {
+    // SAFETY: 同上
+    if !unsafe { ON } { return }
+    barrier()
+    // SAFETY: ロックの内側。owner を 1 進めて次のチケットに渡す（揃った 4 バイトの書込みは不可分）
+    unsafe {
+        HOLDER = 64
+        let op = &mut BKL.owner as *mut u32
+        std.intrinsics.volatile_store(op, std.intrinsics.volatile_load(op as *const u32) + 1)
+    }
+}
+
+/// ロックを持っているか（不変条件の確認用）
+pub fn held() -> bool {
+    // SAFETY: 読むだけ
+    !unsafe { ON } || unsafe { HOLDER } == this_core()
+}
+
+/// 同期の要求に答える：FPU の内容を持ち主の TCB に退避し、カーネルの表に切り替えて TLB を消す
+fn serve(me: u64) {
+    // SAFETY: SYNC_REQ[me] は他のコアが書き、このコアが消す。他の欄はこのコアだけのもの
+    unsafe {
+        let rp = &mut SYNC_REQ[me as usize] as *mut u64
+        if load64(rp as *const u64) == 0 { return }
+        let owner = FPU_OWNER[me as usize]
+        if owner != 0 {
+            cpu.fxsave(phys.va(owner + types.TCB_FPU_OFFSET))
+            FPU_OWNER[me as usize] = 0
+        }
+        cpu.write_cr3(KERNEL_PML4)
+        CURRENT_VSPACE[me as usize] = 0
+        USER_FLUSH[me as usize] = true
+        barrier()
+        store64(rp, 0)
+    }
+}
+
+/// Local APIC への IPI（固定の配送）
+fn send(core: u64, vector: u64) {
+    // SAFETY: 起動後は読むだけ
+    apic.send_ipi(unsafe { APIC_ID[(core & 63) as usize] }, vector)
+}
+
+fn online(core: u64) -> bool { core < count() && is_online(core) }
+
+/// コアが起動を知らせたか（AP の起動を待つときにも使う）
+pub fn is_online(core: u64) -> bool {
+    // SAFETY: 読むだけ
+    unsafe { load64(&ONLINE[(core & 63) as usize] as *const u64) } != 0
+}
+
+/// AP が起動を知らせる
+pub fn mark_online(core: u64) {
+    // SAFETY: このコアの欄に書くだけ
+    unsafe { store64(&mut ONLINE[(core & 63) as usize] as *mut u64, 1) }
+}
+
+/// 別のコアに選び直させる（そのコアの実行キュー・タイマが変わったとき）
+pub fn kick(core: u64) {
+    if count() <= 1 || core == this_core() || !online(core) { return }
+    send(core, KICK_VECTOR)
+}
+
+/// mask のコア（自分は除く）がカーネルに入り、FPU の退避と TLB の消去を終えるまで待つ（ロックを持って呼ぶ）
+pub fn sync_mask(mask: u64) {
+    if count() <= 1 { return }
+    let me = this_core()
+    let mut i: u64 = 0
+    while i < count() {
+        if mask & (1u64 << i) != 0 && i != me && online(i) {
+            // SAFETY: 要求の欄に書くだけ
+            unsafe { store64(&mut SYNC_REQ[i as usize] as *mut u64, 1) }
+            send(i, KICK_VECTOR)
+        }
+        i += 1
+    }
+    i = 0
+    while i < count() {
+        if mask & (1u64 << i) != 0 && i != me && online(i) {
+            // SAFETY: 相手が 0 に戻すのを待つ
+            while unsafe { load64(&SYNC_REQ[i as usize] as *const u64) } != 0 { cpu.pause() }
+        }
+        i += 1
+    }
+}
+
+pub fn sync(core: u64) { if core < 64 { sync_mask(1u64 << core) } }
+
+/// VSpace（PML4 の物理アドレス）を CR3 に載せている他のコアの TLB を消す（unmap・破棄の後、ロックを持って呼ぶ）
+pub fn shootdown(pml4: u64) {
+    if count() <= 1 { return }
+    let mut mask: u64 = 0
+    let mut i: u64 = 0
+    while i < count() {
+        // SAFETY: ロックの内側で読む
+        if unsafe { CURRENT_VSPACE[i as usize] } == pml4 { mask |= 1u64 << i }
+        i += 1
+    }
+    sync_mask(mask)
+}
+
+/// FPU の内容を持っているコア（なければ 64）
+pub fn fpu_holder(tp: u64) -> u64 {
+    let mut i: u64 = 0
+    while i < MAX as u64 {
+        // SAFETY: ロックの内側で読む
+        if unsafe { FPU_OWNER[i as usize] } == tp { return i }
+        i += 1
+    }
+    64
+}
+
+pub fn delay_us(us: u64, tsc_hz: u64) {
+    let t0 = cpu.rdtsc()
+    let n = tsc_hz / 1_000_000 * us
+    while cpu.rdtsc() - t0 < n { cpu.pause() }
+}

@@ -6,6 +6,7 @@ use kura_kernel.mm.kpti
 use kura_kernel.mm.iommu
 use kura_kernel.object.types.{Cap, cte}
 use kura_kernel.arch.cpu
+use kura_kernel.arch.smp
 use kura_abi
 
 pub const PTE_P: u64 = 1
@@ -21,8 +22,28 @@ pub static mut ASIDS: [4096]u64 = [0; 4096]
 pub static mut KERNEL_PML4: u64 = 0
 /// 実機で動いているか（ホスト上の単体テストでは TLB 操作をしない）
 pub static mut ON_HW: bool = false
-/// 現在 CR3 に載っている VSpace
-pub static mut CURRENT_VSPACE: u64 = 0
+/// 現在 CR3 に載っている VSpace（コアごと、smp.CURRENT_VSPACE）
+pub fn current() -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe { smp.CURRENT_VSPACE[smp.this_core() as usize] }
+}
+
+pub fn set_current(pml4: u64) {
+    // SAFETY: 同上
+    unsafe { smp.CURRENT_VSPACE[smp.this_core() as usize] = pml4 }
+}
+
+/// VSpace が破棄されるとき：どのコアの CR3 にも残さない（自分はカーネルの表へ替え、他のコアは同期で替えさせる）
+pub fn forget(pml4: u64) {
+    // SAFETY: 同上
+    unsafe {
+        if ON_HW && current() == pml4 {
+            cpu.write_cr3(smp.KERNEL_PML4)
+            set_current(0)
+        }
+    }
+    smp.shootdown(pml4)
+}
 
 pub fn asid_alloc(vs: u64) -> u64 {
     // 4095（iommu.IO_ASID）は IOSpace に写した Frame の印に使うので割り当てない
@@ -78,15 +99,17 @@ fn next(table: u64, va: u64, level: u64) -> u64 {
     e & ADDR_MASK
 }
 
-/// va の TLB を無効化する（現在の VSpace のときだけ。他の VSpace は CR3 の切替えで消える）
+/// va の TLB を無効化する（この VSpace を CR3 に載せているコアだけ。他の VSpace は CR3 の切替えで消える）。
+/// 他のコアには同期の IPI を送り、カーネルに入って TLB を消し終えるまで待つ（shootdown）
 pub fn flush(pml4: u64, va: u64) {
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
-        if ON_HW && CURRENT_VSPACE == pml4 {
+        if ON_HW && current() == pml4 {
             cpu.invlpg(va)
             // invlpg は現在の PCID（カーネル）の項目しか消さない。ユーザの PCID は次の復帰で消す
             kpti.note_flush()
         }
+        if ON_HW { smp.shootdown(pml4) }
     }
 }
 

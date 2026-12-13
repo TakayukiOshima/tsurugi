@@ -88,14 +88,14 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 |---|---|---|
 | FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。UEFI Secure Boot でのローダ自身の検証と TPM は未対応 |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
-| FR-03 | △ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。複数コアは未対応 |
+| FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。スレッドは `TCB.SetAffinity` で決めたコアで動き、動いている最中にも移せる |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
 | FR-05 | ○ | 4 KiB / 2 MiB ページ、ページテーブル操作、Frame の受け渡しによる共有メモリ、ページフォールトの fault_handler への転送 |
 | FR-06 | ○ | カーネルは起動後に動的確保をしない（オブジェクトはすべて Untyped から retype）。言語側で `std = "core"` によりヒープを禁止 |
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | × | コアごとのデータ構造（最大 64）は用意済み。AP の起動と NUMA は未実装 |
+| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルはビッグカーネルロック（チケットロック）で守る。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped にノード番号を書く。コアごとに SchedControl を root に渡す |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
@@ -191,6 +191,8 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `Frame.GetAddress`（0x44） | Frame の物理アドレス（DMA の宛先をデバイスに教えるため） |
 | `IOSpace.MapDMA`（0x60）・`UnmapDMA`（0x61） | Frame をデバイスの DMA の範囲（IOVA）に写す・外す。Frame のケイパビリティ 1 つにつき 1 か所で、写している間は CPU 用に写せず、Unmap・Delete・Revoke で IOMMU の表からも外れる。IOMMU がなければ IllegalOperation |
 | VSpace の大きさ | 4 KiB から 8 KiB に（KPTI：後ろの 4 KiB がユーザ実行中の最上位表） |
+| `TCB.SetAffinity` | 動いている最中・待ちの最中のスレッドも移せる（他のコアで動いていれば IPI で止めてから移す）。補充とタイムアウトの待ち行列も新しいコアに移す |
+| BootInfo の `core_count`・SchedControl | 起動したコアの数と、コアごとの SchedControl（`w1` がコア番号） |
 | BootInfo の `pcie_ecam` | ACPI の MCFG から得た ECAM の物理アドレス |
 | デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
 | policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
@@ -260,6 +262,9 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
 - IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
+- カーネルはビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
+- root task と Tsumugi のサーバはコア 0 で動きます（policy でのコアの指定はまだありません）。kura_rt は CPU の数を 1 と答えます
+- NUMA のノード番号は BootInfo の Untyped に書くだけで、root はまだノードを見てメモリを選びません
 - KPTI のトランポリン（入口のコード・GDT・TSS・IDT・コアごとの領域）の位置はユーザ実行中も TLB に載るため、カーネルの位置（KASLR）の手がかりになります（Linux の cpu_entry_area と同じ）。PCID は TCG にないため、PCID を使う経路は QEMU では試せていません
 
 ## 詳細設計書との違い
@@ -278,6 +283,6 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
+カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
 子プロセスの同時実行（今は 1 つずつ。親は待たずに進められる）、ルータ広告による IPv6 のアドレスの設定、TCP の SACK、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
