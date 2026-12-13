@@ -1134,10 +1134,10 @@ impl Node {
         let (conns, rt, recs) = self.ep.stats()
         let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
-        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} busy={} tp={}",
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} tp={} busy={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
-            days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() },
-            match &self.backend { Backend.Llm(m) => m.list[0].tp_peers().len() + 1, _ => 1 })
+            days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), match &self.backend { Backend.Llm(m) => m.list[0].tp_peers().len() + 1, _ => 1 },
+            if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
     }
 }
 
