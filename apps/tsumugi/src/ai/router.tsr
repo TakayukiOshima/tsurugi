@@ -9,7 +9,8 @@
 
 use p2p_core.crypto
 use p2p_core.cbor.{Cbor, MapB}
-use p2p_core.identity.NodeId
+use p2p_core.identity.{Identity, NodeId, SignedRecord}
+use tsumugi.core.rank
 use tsumugi.common.err.{Error, Hash, ai}
 use tsumugi.ai.engine
 use tsumugi.ai.engine.{Stage, Session, Ends, Config}
@@ -117,6 +118,10 @@ pub const T_RECOMPUTE: u64 = 4
 pub const T_VERIFY: u64 = 5
 pub const T_CLOSE: u64 = 6
 pub const T_ERROR: u64 = 7
+/// 要求元から提供元への受領証（キー 7 に署名付きの記録）
+pub const T_RECEIPT: u64 = 8
+/// 1 つの提供元が預かる受領証の数の上限（ノードが取り出して委員に送る）
+const MAX_RECEIPTS: usize = 1024
 
 /// 計算値の転送：セッション ID、手番号、層の区間、bf16 の配列（詳細設計書 5.6）
 pub fn msg(t: u64, session: u64, step: u64, start: usize, end: usize, model: &Hash, data: &Vec[Vec[f32]]) -> Vec[u8] {
@@ -132,6 +137,20 @@ pub fn msg(t: u64, session: u64, step: u64, start: usize, end: usize, model: &Ha
     m.put(6, Cbor.Array(a))
     m.encode()
 }
+
+/// 受領証を渡すメッセージ
+pub fn receipt_msg(session: u64, model: &Hash, r: &SignedRecord) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, T_RECEIPT)
+    m.u(1, session)
+    m.b(5, model)
+    m.put(6, Cbor.Array(Vec.new()))
+    m.b(7, r.encode().as_slice())
+    m.encode()
+}
+
+/// メッセージの種類だけを読む（壊れていれば 0）
+pub fn msg_type(b: &[]u8) -> u64 { match Cbor.decode(b) { Ok(c) => c.uint(0).unwrap_or(0), Err(_) => 0 } }
 
 pub struct Decoded {
     pub t: u64
@@ -167,10 +186,22 @@ pub struct StageServer {
     /// 試験用：わざと計算結果を変える不正なノード
     pub tamper: bool
     pub served_tokens: u64
+    /// 要求元から受け取った受領証（ノードが取り出して集計委員に送る）
+    pub receipts: Vec[SignedRecord]
 }
 
 impl StageServer {
-    pub fn new(model: Hash, stage: Stage, max_sessions: usize) -> StageServer { StageServer { model: model, stage: stage, sessions: Vec.new(), max_sessions: max_sessions, tamper: false, served_tokens: 0 } }
+    pub fn new(model: Hash, stage: Stage, max_sessions: usize) -> StageServer { StageServer { model: model, stage: stage, sessions: Vec.new(), max_sessions: max_sessions, tamper: false, served_tokens: 0, receipts: Vec.new() } }
+
+    /// 要求の計算量（CU）：層数 × トークン数 × 1 層あたりの活性パラメータ数。開く・閉じる・受領証は 1
+    pub fn cost(&self, req: &[]u8) -> u64 {
+        let c = match Cbor.decode(req) { Ok(c) => c, Err(_) => return 1 }
+        let t = c.uint(0).unwrap_or(0)
+        if t != T_FORWARD && t != T_RECOMPUTE && t != T_VERIFY { return 1 }
+        let tokens = match c.array(6) { Some(a) => a.len() as u64, None => 0 }
+        let layers = (self.stage.end - self.stage.start) as u64
+        rank.infer_cu(layers, if tokens == 0 { 1 } else { tokens }, self.stage.cfg.active_params_per_layer())
+    }
     pub fn load(&self) -> f64 { (self.sessions.len() as f64) / (self.max_sessions as f64) }
 
     fn find(&self, from: &NodeId, sid: u64) -> Option[usize] {
@@ -202,6 +233,20 @@ impl StageServer {
             let s = self.stage.open_session(4096)
             self.sessions.push((*from, d.session, s))
             return msg(T_RESULT, d.session, 0, d.start, d.end, &self.model, &Vec.new())
+        }
+        if d.t == T_RECEIPT {
+            // 要求元が署名した、自分宛ての受領証だけを預かる（宛先が自分かはノードが確かめる）
+            let ok = match Cbor.decode(req) {
+                Ok(c) => match c.bytes(7) {
+                    Some(b) => match SignedRecord.decode(b.as_slice()) {
+                        Ok(r) => if r.signer == *from && rank.check_receipt(&r).is_some() && self.receipts.len() < MAX_RECEIPTS { self.receipts.push(r); true } else { false },
+                        Err(_) => false,
+                    },
+                    None => false,
+                },
+                Err(_) => false,
+            }
+            return msg(if ok { T_RESULT } else { T_ERROR }, d.session, 0, 0, 0, &self.model, &Vec.new())
         }
         if d.t == T_CLOSE {
             match self.find(from, d.session) { Some(i) => { let _ = self.sessions.remove(i) }, None => {} }
@@ -235,6 +280,74 @@ impl StageServer {
             return msg(T_RESULT, d.session, d.step, d.start, d.end, &self.model, &Vec.from_slice(&[out]))
         }
         msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new())
+    }
+}
+
+// ---------------- 引き受ける要求の処理順（公平な待ち行列、詳細設計書 9.4） ----------------
+
+/// 待っている要求
+@derive(Clone, Debug)
+pub struct Pending {
+    pub qid: u64
+    pub from: NodeId
+    /// 要求元の RPC の番号（応答に付ける）
+    pub rpc: u64
+    pub req: Vec[u8]
+    pub cost: u64
+}
+
+/// 他ノードからの計算の要求を、貢献枠・最低枠・順位枠の順に並べる
+pub struct ServeQueue {
+    pub q: rank.FairQueue
+    items: Vec[Pending]
+    /// (要求元, エポック, 貢献枠で使った CU)
+    spent: Vec[(NodeId, u64, u64)]
+    next: u64
+}
+
+impl ServeQueue {
+    pub fn new(p: rank.NetParams) -> ServeQueue { ServeQueue { q: rank.FairQueue.new(p), items: Vec.new(), spent: Vec.new(), next: 1 } }
+    pub fn len(&self) -> usize { self.items.len() }
+
+    fn spent_of(&self, from: &NodeId, epoch: u64) -> u64 {
+        for s in self.spent.iter() { if s.0 == *from && s.1 == epoch { return s.2 } }
+        0
+    }
+
+    /// 要求を並べる。balance は確定した記録から求めた要求元の残高（このエポックに貢献枠で使った分を引いて使う）。
+    /// 断る要求（あふれて押し出されたもの・この要求自身）を返す
+    pub fn push(&mut self, from: &NodeId, band: u8, balance: u64, epoch: u64, rpc: u64, req: Vec[u8], cost: u64, now: u64) -> Vec[Pending] {
+        self.spent.retain(|s| s.1 == epoch)
+        let used = self.spent_of(from, epoch)
+        let avail = if balance > used { balance - used } else { 0 }
+        let _ = self.q.balances.insert(*from, avail)
+        let qid = self.next
+        self.next += 1
+        let p = Pending { qid: qid, from: *from, rpc: rpc, req: req, cost: cost }
+        let ok = self.q.push(rank.Request { id: qid, from: *from, band: band, cost: cost, arrived: now })
+        let after = match self.q.balances.get(from) { Some(b) => *b, None => 0 }
+        let _ = self.q.balances.remove(from)
+        if after < avail {
+            let mut found = false
+            for s in self.spent.iter_mut() { if s.0 == *from && s.1 == epoch { s.2 += avail - after; found = true } }
+            if !found { self.spent.push((*from, epoch, avail - after)) }
+        }
+        let mut refused = Vec.new()
+        for id in std.mem.replace(&mut self.q.dropped, Vec.new()).into_iter() {
+            let mut i = 0usize
+            while i < self.items.len() { if self.items[i].qid == id { refused.push(self.items.remove(i)); break }; i += 1 }
+        }
+        if ok { self.items.push(p) } else { refused.push(p) }
+        refused
+    }
+
+    /// 次に処理する要求
+    pub fn pop(&mut self) -> Option[Pending] {
+        loop {
+            let r = self.q.pop()?
+            let mut i = 0usize
+            while i < self.items.len() { if self.items[i].qid == r.id { return Some(self.items.remove(i)) }; i += 1 }
+        }
     }
 }
 
@@ -277,7 +390,7 @@ pub struct Requester {
     pub verifications: u32
     pub step: u64
     pub timeout_ms: u64
-    /// (ノード, 計算したトークン数) — 受領証を作るのに使う
+    /// (ノード, 計算した層数 × トークン数) — 受領証を作るのに使う
     pub served: Vec[(NodeId, u64)]
     /// 不一致のときに 3 台目として使える候補（同じ区間を持つノード）
     pub third_candidates: Vec[NodeId]
@@ -307,10 +420,32 @@ impl Requester {
         }
     }
 
-    fn credit(&mut self, node: &NodeId) {
+    fn credit(&mut self, node: &NodeId, k: usize, tokens: usize) {
+        let n = ((self.route[k].end - self.route[k].start) * tokens) as u64
         let mut i = 0usize
-        while i < self.served.len() { if self.served[i].0 == *node { self.served[i].1 += 1; return }; i += 1 }
-        self.served.push((*node, 1))
+        while i < self.served.len() { if self.served[i].0 == *node { self.served[i].1 += n; return }; i += 1 }
+        self.served.push((*node, n))
+    }
+
+    /// 計算してもらったノードごとの受領証（要求元が署名する。計算量はノードごとの層数 × トークン数から）
+    pub fn receipts(&self, me: &Identity, epoch: u64) -> Vec[(NodeId, SignedRecord)] {
+        let per_layer = self.cfg.active_params_per_layer()
+        let mut v = Vec.new()
+        for s in self.served.iter() {
+            if s.1 == 0 || s.0 == me.node_id { continue }
+            v.push((s.0, rank.receipt(me, &s.0, rank.K_INFER, rank.infer_cu(s.1, 1, per_layer), epoch)))
+        }
+        v
+    }
+
+    /// 受領証を各ノードに渡す（渡せた数を返す）。渡したノードの分は記録から消す
+    pub fn send_receipts[L: Link](&mut self, link: &mut L, me: &Identity, epoch: u64) -> usize {
+        let mut sent = 0usize
+        for (node, r) in self.receipts(me, epoch).into_iter() {
+            let ok = match link.call(&node, &receipt_msg(self.session, &self.model, &r), 500) { Some(resp) => msg_type(resp.as_slice()) == T_RESULT, None => false }
+            if ok { sent += 1; self.served.retain(|s| s.0 != node) }
+        }
+        sent
     }
 
     fn call_stage[L: Link](&mut self, link: &mut L, k: usize, node: &NodeId, t: u64, data: &Vec[Vec[f32]]) -> Option[Vec[f32]] {
@@ -338,7 +473,7 @@ impl Requester {
             let primary = self.route[k].node.id
             let out = self.call_stage(link, k, &primary, T_FORWARD, &Vec.from_slice(&[h.clone()]))
             let y = match out {
-                Some(y) => { self.credit(&primary); y }
+                Some(y) => { self.credit(&primary, k, 1); y }
                 None => {
                     // 切替：予備ノードがそれまでの入力を再計算してから続ける
                     self.state = State.Switching
@@ -349,7 +484,7 @@ impl Requester {
                     let r = match backup {
                         Some(b) => {
                             let y = self.call_stage(link, k, &b, T_RECOMPUTE, &hist)
-                            match y { Some(v) => { self.route[k].node = self.route[k].backup.unwrap(); self.route[k].backup = None; self.credit(&b); Some(v) }, None => { self.excluded.push(b); None } }
+                            match y { Some(v) => { self.route[k].node = self.route[k].backup.unwrap(); self.route[k].backup = None; self.credit(&b, k, hist.len()); Some(v) }, None => { self.excluded.push(b); None } }
                         }
                         None => None,
                     }
@@ -388,6 +523,7 @@ impl Requester {
         let b = self.route[k].backup.unwrap().id
         let hist = self.history[k].clone()
         let check = match self.call_stage_verify(link, k, &b, &hist) { Some(v) => v, None => return }
+        self.credit(&b, k, hist.len())
         if engine.outputs_match(primary_out, &check, 0.999, 0.01) { return }
         // 不一致：3 台目で多数決
         let p = self.route[k].node.id
@@ -396,6 +532,7 @@ impl Requester {
         for t in self.third_candidates.iter() { if *t != p && *t != b { third = Some(*t) } }
         let t = match third { Some(t) => t, None => return }
         let tv = match self.call_stage_verify(link, k, &t, &hist) { Some(v) => v, None => return }
+        self.credit(&t, k, hist.len())
         let primary_ok = engine.outputs_match(primary_out, &tv, 0.999, 0.01)
         let backup_ok = engine.outputs_match(&check, &tv, 0.999, 0.01)
         let mut ev = Vec.new()
@@ -570,4 +707,87 @@ fn verification_detects_tampering_node() {
     let _ = r.forward_token(&mut net, &ends.embed_token(5), &holders).unwrap()
     assert(r.frauds.len() == 1 && r.frauds[0].node == bad)
     assert(r.route[1].node.id != bad)
+}
+
+@test
+fn receipts_reach_the_providers_that_computed() {
+    assert(crypto.init())
+    let cfg = Config.tiny()
+    let (ends, layers) = engine.random_model(&cfg, b"tiny-qwen-moe")
+    let (mut net, holders) = sim(cfg, &layers)
+    let me = Identity.generate()
+    net.me = me.node_id
+    let mut r = Requester.new(crypto.sha256(b"tiny"), cfg, ends.clone())
+    // 検証（予備ノードの計算も受領証の対象になる）は別の試験で確かめる
+    r.verify_pct = 0
+    assert(r.route_with(&holders))
+    let out = r.generate(&mut net, &Vec.from_slice(&[72usize, 101usize]), 3, &holders).unwrap()
+    assert(out.len() == 3)
+    // 2 ステージ × 2 層 × 5 トークン（入力 2 + 生成 3）
+    assert(r.served.len() == 2)
+    for s in r.served.iter() { assert(s.1 == 10) }
+    let rs = r.receipts(&me, 77)
+    assert(rs.len() == 2)
+    let info = rank.check_receipt(&rs[0].1).unwrap()
+    assert(info.requester == me.node_id && info.epoch == 77 && info.cu == rank.infer_cu(10, 1, cfg.active_params_per_layer()))
+    assert(r.send_receipts(&mut net, &me, 77) == 2)
+    assert(r.served.is_empty())
+    let mut got = 0usize
+    for s in net.servers.iter() { for x in s.receipts.iter() { assert(x.signer == me.node_id); got += 1 } }
+    assert(got == 2)
+    // 他人が署名した受領証（要求元と送り主が違う）は預からない
+    let other = Identity.generate()
+    let forged = receipt_msg(1, &crypto.sha256(b"tiny"), &rank.receipt(&other, &net.ids[0], rank.K_INFER, 9, 77))
+    let me_id = me.node_id
+    assert(msg_type(net.servers[0].handle(&me_id, forged.as_slice()).as_slice()) == T_ERROR)
+}
+
+@test
+fn serve_queue_orders_by_contribution_minimum_and_band() {
+    assert(crypto.init())
+    let cfg = Config.tiny()
+    let (_, layers) = engine.random_model(&cfg, b"tiny-qwen-moe")
+    let model = crypto.sha256(b"tiny")
+    let server = StageServer.new(model, Stage.new(cfg, 0, Vec.from_slice(&layers[0..2])), 8)
+    let x = Vec.repeat_value(0.5f32, cfg.hidden)
+    let fwd = msg(T_FORWARD, 1, 0, 0, 2, &model, &Vec.from_slice(&[x.clone()]))
+    let cost = server.cost(fwd.as_slice())
+    assert(cost == rank.infer_cu(2, 1, cfg.active_params_per_layer()))
+    assert(server.cost(msg(T_OPEN, 1, 0, 0, 2, &model, &Vec.new()).as_slice()) == 1)
+    let mut q = ServeQueue.new(rank.NetParams.defaults())
+    let top = crypto.sha256(b"top")
+    let low = crypto.sha256(b"low")
+    let giver = crypto.sha256(b"giver")
+    let mut i = 0u64
+    while i < 40 { assert(q.push(&top, 0u8, 0, 5, i, fwd.clone(), 10, 0).is_empty()); i += 1 }
+    i = 0
+    while i < 10 { assert(q.push(&low, 3u8, 0, 5, 100 + i, fwd.clone(), 10, 0).is_empty()); i += 1 }
+    // 残高 25 CU の提供者：2 件は貢献枠（最優先）、3 件目は残高を使い切って順位枠へ
+    assert(q.push(&giver, 3u8, 25, 5, 200, fwd.clone(), 10, 0).is_empty())
+    assert(q.push(&giver, 3u8, 25, 5, 201, fwd.clone(), 10, 0).is_empty())
+    assert(q.push(&giver, 3u8, 25, 5, 202, fwd.clone(), 10, 0).is_empty())
+    assert(q.pop().unwrap().rpc == 200 && q.pop().unwrap().rpc == 201)
+    let mut low_served = 0
+    let mut n = 0
+    while n < 20 { let p = q.pop().unwrap(); if p.from == low { low_served += 1 }; n += 1 }
+    // 下位の帯も最低枠で早いうちに処理される（残りは順位枠の重みの順）
+    assert(low_served >= 1)
+    let mut rest_low = 0
+    loop { match q.pop() { Some(p) => if p.from == low { rest_low += 1 }, None => break } }
+    assert(low_served + rest_low == 10)
+    // 次のエポックは残高を使い直せる
+    assert(q.push(&giver, 3u8, 25, 6, 300, fwd.clone(), 10, 0).is_empty())
+    assert(q.pop().unwrap().rpc == 300)
+    // あふれたら下位帯の要求を断る（断った要求は呼出し側に返る）
+    let mut small = ServeQueue.new(rank.NetParams { queue_max: 3, ..rank.NetParams.defaults() })
+    i = 0
+    while i < 3 { assert(small.push(&low, 3u8, 0, 5, i, fwd.clone(), 10, 0).is_empty()); i += 1 }
+    let refused = small.push(&top, 0u8, 0, 5, 9, fwd.clone(), 10, 0)
+    assert(refused.len() == 1 && refused[0].from == low && refused[0].rpc == 2 && small.len() == 3)
+    let refused2 = small.push(&low, 3u8, 0, 5, 10, fwd.clone(), 10, 0)
+    assert(refused2.len() == 1 && refused2[0].rpc == 10)
+    // 処理した要求は計算サーバで処理できる
+    let mut srv = server
+    let p = small.pop().unwrap()
+    assert(msg_type(srv.handle(&p.from, p.req.as_slice()).as_slice()) == T_RESULT)
 }

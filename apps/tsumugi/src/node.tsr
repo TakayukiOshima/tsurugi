@@ -79,7 +79,8 @@ pub struct Node {
     pub merge: Option[(String, MergeCard)]
     pub install: Option[PendingInstall]
     pub stage_server: Option[StageServer]
-    pub ledger: rank.Ledger
+    /// 他ノードからの計算の要求（公平な待ち行列の順に tick で処理する）
+    pub serveq: router.ServeQueue
     pub joined_ms: u64
     next_rpc: u64
     responses: Vec[(u64, Vec[u8])]
@@ -162,7 +163,7 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
-            stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
+            stage_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
@@ -941,15 +942,52 @@ impl Node {
         } else if ch == transport.CH_DIST {
             dist.serve(&self.pubs, peer, payload.as_slice())
         } else if ch == transport.CH_INFER {
-            if !self.limits.providing_now(std.time.unix_ms()) { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
-            else { match &mut self.stage_server { Some(s) => s.handle(peer, payload.as_slice()), None => router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) } }
+            let now = std.time.unix_ms()
+            if !self.limits.providing_now(now) || self.stage_server.is_none() { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
+            else if router.msg_type(payload.as_slice()) == router.T_RECEIPT {
+                // 受領証はすぐに預かり、集計委員に送る
+                let r = match &mut self.stage_server { Some(s) => s.handle(peer, payload.as_slice()), None => Vec.new() }
+                self.forward_receipts()
+                r
+            } else {
+                // 計算の要求は公平な待ち行列に並べ、tick で順に処理する（あふれたものは断る）
+                let cost = match &self.stage_server { Some(s) => s.cost(payload.as_slice()), None => 1 }
+                let band = self.sched.band_of(peer)
+                let bal = self.sched.balance(peer, now)
+                let e = self.sched.epoch(now)
+                for p in self.serveq.push(peer, band, bal, e, id, payload.clone(), cost, now).into_iter() {
+                    let _ = self.ep.send(&p.from, transport.CH_INFER, RPC_STREAM, rpc_env(1, p.rpc, router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()).as_slice()).as_slice())
+                }
+                return
+            }
         } else { return }
         let _ = self.ep.send(peer, ch, RPC_STREAM, rpc_env(1, id, reply.as_slice()).as_slice())
+    }
+
+    /// 預かった受領証を集計委員に送る
+    fn forward_receipts(&mut self) {
+        let rs = match &mut self.stage_server { Some(s) => std.mem.replace(&mut s.receipts, Vec.new()), None => Vec.new() }
+        if rs.is_empty() || !self.ranking() { return }
+        let now = std.time.unix_ms()
+        for r in rs.iter() { let outs = self.sched.submit_receipt(r, now); self.send_rank(outs) }
+    }
+
+    /// 待っている計算の要求を公平な待ち行列の順に処理する（1 回の tick で 20 ms まで）
+    fn serve_infer(&mut self) {
+        if self.serveq.len() == 0 { return }
+        let start = std.time.unix_ms()
+        while std.time.unix_ms() < start + 20 {
+            let p = match self.serveq.pop() { Some(p) => p, None => break }
+            let reply = if !self.limits.providing_now(std.time.unix_ms()) { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
+                else { match &mut self.stage_server { Some(s) => s.handle(&p.from, p.req.as_slice()), None => router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) } }
+            let _ = self.ep.send(&p.from, transport.CH_INFER, RPC_STREAM, rpc_env(1, p.rpc, reply.as_slice()).as_slice())
+        }
     }
 
     /// 1 回分の処理（受信・タイマー）
     pub fn tick(&mut self, wait_ms: i32) {
         for e in self.ep.poll(wait_ms).into_iter() { self.handle(e) }
+        self.serve_infer()
         let now = std.time.unix_ms()
         let _ = self.peers.purge_expired(now)
         if self.ranking() { self.rank_tick() }
@@ -964,7 +1002,7 @@ impl Node {
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
         format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} busy={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
-            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
+            days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
     }
 }
 

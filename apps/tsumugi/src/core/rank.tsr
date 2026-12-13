@@ -317,6 +317,8 @@ pub struct FairQueue {
     /// 要求元ごとの貢献の残高（CU）
     pub balances: HashMap[NodeId, u64]
     pub rejected: u64
+    /// あふれて押し出した要求の ID（呼出し側が取り出して断る）
+    pub dropped: Vec[u64]
 }
 
 pub const QUANTUM: u64 = 100
@@ -324,7 +326,7 @@ pub const QUANTUM: u64 = 100
 impl FairQueue {
     pub fn new(p: NetParams) -> FairQueue {
         FairQueue { params: p, contrib: Vec.new(), minq: Vec.new(), rankq: Vec.from_slice(&[Vec.new(), Vec.new(), Vec.new(), Vec.new()]), deficit: [0u64; 4],
-            rr_last: Vec.new(), served_min: 0, served_rank: 0, balances: HashMap.new(), rejected: 0 }
+            rr_last: Vec.new(), served_min: 0, served_rank: 0, balances: HashMap.new(), rejected: 0, dropped: Vec.new() }
     }
     pub fn len(&self) -> usize {
         // 最低枠と順位枠には同じ要求が両方に入っているため、片方だけを数える
@@ -345,9 +347,12 @@ impl FairQueue {
             let mut dropped = false
             while b >= 0 && !dropped {
                 let bi = b as usize
-                if !self.rankq[bi].is_empty() && (bi as u8) >= r.band {
+                // 同じ帯なら来たばかりのこの要求が最も新しいので、これを断る
+                if (bi as u8) == r.band { break }
+                if !self.rankq[bi].is_empty() && (bi as u8) > r.band {
                     let victim = self.rankq[bi].pop().unwrap()
                     self.remove_min(victim.id)
+                    self.dropped.push(victim.id)
                     self.rejected += 1
                     dropped = true
                 }
@@ -459,7 +464,33 @@ pub fn receipt(requester: &Identity, provider: &NodeId, kind: u64, cu: u64, epoc
     requester.sign_record(RECEIPT_TAG, m.build())
 }
 
-/// 貢献の帳簿（集計委員が受領証から累計する）
+/// 1 枚の受領証に書ける計算量の上限（壊れた・水増しした受領証で帳簿をあふれさせない）
+pub const MAX_RECEIPT_CU: u64 = 1000000000
+/// 帳簿に残すエポック数（30 日）
+pub const LEDGER_EPOCHS: u64 = 720
+
+/// 受領証の中身
+@derive(Clone, Copy, Debug)
+pub struct ReceiptInfo {
+    pub provider: NodeId
+    pub requester: NodeId
+    pub kind: u64
+    pub cu: u64
+    pub epoch: u64
+}
+
+/// 受領証を検証して中身を返す（署名・自分宛てでない・計算量の範囲）
+pub fn check_receipt(r: &SignedRecord) -> Option[ReceiptInfo] {
+    if r.verify(RECEIPT_TAG).is_err() { return None }
+    let provider = r.body.key32(0)?
+    if provider == r.signer { return None }
+    let kind = r.body.uint(1)?
+    let cu = r.body.uint(2)?
+    if kind > K_ROLE || cu == 0 || cu > MAX_RECEIPT_CU { return None }
+    Some(ReceiptInfo { provider: provider, requester: r.signer, kind: kind, cu: cu, epoch: r.body.uint(3)? })
+}
+
+/// 貢献の帳簿（集計委員が受領証から累計する。各ノードは確定したスコア記録のエポックごとの提供・利用の量を記帳する）
 pub struct Ledger {
     /// (提供元, エポック, CU)
     provided: Vec[(NodeId, u64, u64)]
@@ -496,6 +527,29 @@ impl Ledger {
         for x in self.used.iter() { if x.0 == *who && x.1 >= from_epoch { s += x.2 } }
         s
     }
+    /// 確定したスコア記録の（ノード, エポック）の提供・利用の量を記帳する（同じエポックは置き換える）
+    pub fn set_epoch(&mut self, who: &NodeId, epoch: u64, provided: u64, used: u64) {
+        let w = *who
+        self.provided.retain(|x| !(x.0 == w && x.1 == epoch))
+        self.used.retain(|x| !(x.0 == w && x.1 == epoch))
+        if provided > 0 { self.provided.push((w, epoch, provided)) }
+        if used > 0 { self.used.push((w, epoch, used)) }
+    }
+    /// 30 日より前の記帳を捨てる
+    pub fn prune(&mut self, now_epoch: u64) {
+        self.provided.retain(|x| x.1 + LEDGER_EPOCHS >= now_epoch)
+        self.used.retain(|x| x.1 + LEDGER_EPOCHS >= now_epoch)
+        if self.seen.len() > 65536 { let n = self.seen.len() - 65536; self.seen.drain_front(n) }
+    }
+    pub fn encode(&self) -> Cbor {
+        let mut m = MapB.new()
+        m.put(0, entries_cbor(&self.provided))
+        m.put(1, entries_cbor(&self.used))
+        m.build()
+    }
+    pub fn decode(c: &Cbor) -> Ledger {
+        Ledger { provided: entries_from(c.array(0)), used: entries_from(c.array(1)), seen: Vec.new() }
+    }
     /// 残高 = 提供 − 利用。上限は直近 30 日の提供量
     pub fn balance(&self, who: &NodeId, now_epoch: u64) -> u64 {
         let p = self.provided_since(who, 0)
@@ -504,6 +558,31 @@ impl Ledger {
         let cap = self.provided_since(who, if now_epoch > 720 { now_epoch - 720 } else { 0 })
         if b > cap { cap } else { b }
     }
+}
+
+fn entries_cbor(v: &Vec[(NodeId, u64, u64)]) -> Cbor {
+    let mut a = Vec.new()
+    for x in v.iter() { a.push(Cbor.Array(Vec.from_slice(&[p2p_core.cbor.bytes(&x.0), Cbor.Uint(x.1), Cbor.Uint(x.2)]))) }
+    Cbor.Array(a)
+}
+
+fn entries_from(a: Option[&Vec[Cbor]]) -> Vec[(NodeId, u64, u64)] {
+    let mut v = Vec.new()
+    match a {
+        Some(xs) => for x in xs.iter() {
+            match x.as_array() {
+                Some(e) => if e.len() == 3 {
+                    match (e[0].as_bytes(), e[1].as_uint(), e[2].as_uint()) {
+                        (Some(b), Some(ep), Some(cu)) => if b.len() == 32 { let mut id = [0u8; 32]; id.copy_from_slice(b.as_slice()); v.push((id, ep, cu)) },
+                        _ => {}
+                    }
+                },
+                None => {}
+            }
+        },
+        None => {}
+    }
+    v
 }
 
 // ---------------- 試験 ----------------
@@ -611,6 +690,23 @@ fn receipts_and_balance_cap() {
     // 古い提供分は上限の計算から外れる
     assert(l.balance(&prov.node_id, 1000 + 721) == 0)
     assert(infer_cu(10, 100, 3000000000) == 3000)
+    // 受領証の中身の検証
+    let info = check_receipt(&r).unwrap()
+    assert(info.provider == prov.node_id && info.requester == req.node_id && info.cu == 40 && info.epoch == 1000)
+    assert(check_receipt(&receipt(&prov, &prov.node_id, K_INFER, 5, 1000)).is_none())
+    assert(check_receipt(&receipt(&req, &prov.node_id, K_INFER, 0, 1000)).is_none())
+    assert(check_receipt(&receipt(&req, &prov.node_id, 9, 5, 1000)).is_none())
+    // 確定した記録のエポックごとの量：置き換え・保存・古いものを捨てる
+    let mut t = Ledger.new()
+    t.set_epoch(&prov.node_id, 10, 100, 0)
+    t.set_epoch(&prov.node_id, 10, 70, 0)
+    t.set_epoch(&prov.node_id, 11, 50, 20)
+    t.set_epoch(&req.node_id, 11, 0, 120)
+    assert(t.balance(&prov.node_id, 12) == 100 && t.balance(&req.node_id, 12) == 0)
+    let back = Ledger.decode(&Cbor.decode(t.encode().encode().as_slice()).unwrap())
+    assert(back.balance(&prov.node_id, 12) == 100 && back.used_since(&req.node_id, 0) == 120)
+    t.prune(10 + LEDGER_EPOCHS + 1)
+    assert(t.provided_since(&prov.node_id, 0) == 50)
 }
 
 @test

@@ -9,6 +9,10 @@
 //! 4. 突き合わせ・計算・署名：エポック終了の後、委員は記録を交換し、同じ集合から集計を計算して署名を交換する
 //! 5. 確定：同じ内容に 4 人以上の署名がそろったスコア記録を広め、各ノードは最新の記録を保持する（順位帯の判定に使う）
 //! 委員の計算は前のエポックまでに確定した記録だけを使い、時刻にはエポックの終わりを使う（委員どうしで同じ結果になる）。
+//!
+//! 貢献量：推論を引き受けたノード（提供元）は要求元が署名した受領証を、提供元と要求元それぞれの（対象, エポック）の委員に送る。
+//! 委員は突き合わせで受領証も交換し、対象が提供した・利用した CU の合計をスコア記録に書く。各ノードは確定した記録から
+//! エポックごとの提供・利用の量を帳簿に記し、残高（提供 − 利用。上限は直近 30 日の提供量）を公平な待ち行列の貢献枠に使う。
 
 use p2p_core.crypto
 use p2p_core.cbor.{Cbor, MapB}
@@ -34,6 +38,10 @@ const R_MEASURE: u64 = 8
 const R_RECORDS: u64 = 9
 const R_VOTE: u64 = 10
 const R_SCORE: u64 = 11
+const R_RECEIPT: u64 = 12
+
+/// 1 つの（対象, エポック）で委員が預かる受領証の数の上限
+const MAX_JOB_RECEIPTS: usize = 4096
 
 /// 1 つの相手から 1 エポックに受け付ける課題の数（計算を押し付けられないように）
 const MAX_CHALLENGES: u64 = 16
@@ -112,6 +120,8 @@ struct Probe {
 /// 集計委員としての仕事
 struct Job {
     member: Member
+    /// 対象が提供元か要求元である受領証
+    receipts: Vec[SignedRecord]
     end: u64
     exchanged: bool
     voted: bool
@@ -140,8 +150,26 @@ pub struct Sched {
     load: Vec[(NodeId, u64, u64)]
     mem: Option[(u64, rank.MemHolder)]
     pub log: Vec[String]
+    /// 確定した記録から記帳した、エポックごとの提供・利用の量
+    pub ledger: rank.Ledger
     /// 保存すべき変更があった
     pub dirty: bool
+}
+
+/// 委員の仕事の対象が提供した・利用した CU（その（対象, エポック）の受領証から。同じ集合なら委員どうしで同じ値）
+fn job_cu(j: &Job) -> (u64, u64) {
+    let mut p = 0u64
+    let mut u = 0u64
+    for r in j.receipts.iter() {
+        match rank.check_receipt(r) {
+            Some(i) => if i.epoch == j.member.epoch {
+                if i.provider == j.member.target { p = p.saturating_add(i.cu) }
+                if i.requester == j.member.target { u = u.saturating_add(i.cu) }
+            },
+            None => {}
+        }
+    }
+    (p, u)
 }
 
 fn msg(t: u64) -> MapB { let mut m = MapB.new(); m.u(0, t); m }
@@ -179,7 +207,7 @@ fn offset(me: &NodeId, target: &NodeId, epoch: u64, span: u64) -> u64 {
 impl Sched {
     pub fn new(me: Identity, joined_ms: u64, cfg: Config) -> Sched {
         Sched { me: me, cfg: cfg, params: NetParams.defaults(), joined_ms: joined_ms, known: Vec.new(), presence_epoch: 0, probes: Vec.new(), next_nonce: 1,
-            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), dirty: false }
+            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), ledger: rank.Ledger.new(), dirty: false }
     }
 
     pub fn epoch(&self, now: u64) -> u64 { now / self.cfg.epoch_ms }
@@ -315,6 +343,9 @@ impl Sched {
                 let mut a = Vec.new()
                 for id in self.jobs[j].member.record_ids().iter() { match self.jobs[j].member.get_record(id) { Some(r) => a.push(r.to_cbor()), None => {} } }
                 m.put(1, Cbor.Array(a))
+                let mut rs = Vec.new()
+                for r in self.jobs[j].receipts.iter() { rs.push(r.to_cbor()) }
+                m.put(2, Cbor.Array(rs))
                 let d = m.encode()
                 for c in self.jobs[j].member.committee.iter() { if *c != self.me.node_id { out.push(Out { to: *c, data: d.clone() }) } }
             }
@@ -323,7 +354,8 @@ impl Sched {
                 let target = self.jobs[j].member.target
                 let epoch = self.jobs[j].member.epoch
                 let (hist, sample) = self.history(&target, epoch)
-                let agg = self.jobs[j].member.compute(&hist, &sample, 0, 0, end, &self.params)
+                let (provided, used) = job_cu(&self.jobs[j])
+                let agg = self.jobs[j].member.compute(&hist, &sample, provided, used, end, &self.params)
                 let (pk, sig) = self.jobs[j].member.sign(&agg)
                 let mut m = msg(R_VOTE)
                 m.put(1, agg.body())
@@ -370,9 +402,50 @@ impl Sched {
         if !committee.contains(&self.me.node_id) { return None }
         let observers = self.observers(target, epoch)
         let end = self.start_of(epoch + 1)
-        self.jobs.push(Job { member: Member.new(self.me.clone(), *target, epoch, observers, committee), end: end, exchanged: false, voted: false, finalized: false })
+        self.jobs.push(Job { member: Member.new(self.me.clone(), *target, epoch, observers, committee), receipts: Vec.new(), end: end, exchanged: false, voted: false, finalized: false })
         Some(self.jobs.len() - 1)
     }
+
+    // ---------------- 貢献量（受領証） ----------------
+
+    /// 提供元として、要求元から受け取った受領証を委員に送る（提供元と要求元の、その（対象, エポック）の委員）
+    pub fn submit_receipt(&mut self, r: &SignedRecord, now: u64) -> Vec[Out] {
+        let mut out = Vec.new()
+        let info = match rank.check_receipt(r) { Some(i) => i, None => return out }
+        if info.provider != self.me.node_id { return out }
+        let cur = self.epoch(now)
+        if info.epoch > cur || info.epoch + 1 < cur { return out }
+        let mut m = msg(R_RECEIPT)
+        m.put(1, r.to_cbor())
+        let d = m.encode()
+        let mut to: Vec[NodeId] = Vec.new()
+        for c in self.committee(&info.provider, info.epoch).iter() { if !to.contains(c) { to.push(*c) } }
+        for c in self.committee(&info.requester, info.epoch).iter() { if !to.contains(c) { to.push(*c) } }
+        for c in to.iter() {
+            if *c == self.me.node_id { let _ = self.accept_receipt(r, now) } else { out.push(Out { to: *c, data: d.clone() }) }
+        }
+        out
+    }
+
+    /// 委員として受領証を預かる（対象が提供元か要求元で、自分が委員の（対象, エポック）。突き合わせの前まで）
+    fn accept_receipt(&mut self, r: &SignedRecord, now: u64) -> bool {
+        let info = match rank.check_receipt(r) { Some(i) => i, None => return false }
+        let cur = self.epoch(now)
+        if info.epoch > cur || info.epoch + 1 < cur { return false }
+        let id = r.id()
+        let mut added = false
+        for t in [info.provider, info.requester].iter() {
+            let j = match self.job_index(t, info.epoch) { Some(j) => j, None => continue }
+            if self.jobs[j].voted || self.jobs[j].receipts.len() >= MAX_JOB_RECEIPTS { continue }
+            let mut dup = false
+            for x in self.jobs[j].receipts.iter() { if x.id() == id { dup = true; break } }
+            if !dup { self.jobs[j].receipts.push(r.clone()); added = true }
+        }
+        added
+    }
+
+    /// 確定した記録から求めた残高
+    pub fn balance(&self, who: &NodeId, now: u64) -> u64 { self.ledger.balance(who, self.epoch(now)) }
 
     /// 対象の過去の状態（エポック e より前に確定した最新の記録）と、パーセンタイルの標本（各ノードの e より前の最新の記録）
     fn history(&self, target: &NodeId, epoch: u64) -> (History, Vec[Metrics]) {
@@ -411,6 +484,9 @@ impl Sched {
         let mut i = 0usize
         while i < self.scores.len() && !(self.scores[i].agg.target == r.agg.target && self.scores[i].agg.epoch < r.agg.epoch) { i += 1 }
         self.scores.insert(i, r.clone())
+        // 貢献量を帳簿に記す（30 日より前のものは捨てる）
+        self.ledger.set_epoch(&r.agg.target, r.agg.epoch, r.agg.provided_cu, r.agg.used_cu)
+        self.ledger.prune(r.agg.epoch)
         let mut n = 0usize
         let target = r.agg.target
         self.scores.retain(|x| if x.agg.target == target { n += 1; n <= KEEP_SCORES } else { true })
@@ -465,6 +541,9 @@ impl Sched {
             match c.get(1) { Some(rc) => match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_measure(&r, now) }, Err(_) => {} }, None => {} }
         } else if t == R_RECORDS {
             match c.array(1) { Some(a) => for rc in a.iter() { match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_measure(&r, now) }, Err(_) => {} } }, None => {} }
+            match c.array(2) { Some(a) => for rc in a.iter().take(MAX_JOB_RECEIPTS) { match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_receipt(&r, now) }, Err(_) => {} } }, None => {} }
+        } else if t == R_RECEIPT {
+            match c.get(1) { Some(rc) => match SignedRecord.from_cbor(rc) { Ok(r) => { let _ = self.accept_receipt(&r, now) }, Err(_) => {} }, None => {} }
         } else if t == R_VOTE {
             let agg = match c.get(1) { Some(b) => match Aggregate.from_body(b) { Some(a) => a, None => return out }, None => return out }
             let pk = match c.key32(2) { Some(k) => k, None => return out }
@@ -592,21 +671,32 @@ impl Sched {
         let agg = Aggregate { target: target, epoch: e - 1, metrics: [1, 2, 3, 4], trust: 5, score: 6, provided_cu: 0, used_cu: 0, passed: 1, total: 2 }
         let sig = self.me.sign_tagged(consensus.SCORE_TAG, agg.body().encode().as_slice())
         let mut vo = msg(R_VOTE); vo.put(1, agg.body()); vo.b(2, &self.me.public()); vo.b(3, &sig); v.push(vo.encode())
+        let rc = rank.receipt(&self.me, &target, rank.K_INFER, 12, e)
+        let mut re = msg(R_RECEIPT); re.put(1, rc.to_cbor()); v.push(re.encode())
         let mut sc = msg(R_SCORE); sc.put(1, ScoreRecord { agg: agg, sigs: Vec.from_slice(&[(self.me.public(), sig)]) }.encode()); v.push(sc.encode())
         v
     }
 
     // ---------------- 保存 ----------------
 
+    /// 保存する形：{0: スコア記録の配列, 1: 帳簿}（以前の形のスコア記録の配列も読める）
     pub fn encode_scores(&self) -> Vec[u8] {
         let mut a = Vec.new()
         for r in self.scores.iter() { a.push(r.encode()) }
-        Cbor.Array(a).encode()
+        let mut m = MapB.new()
+        m.put(0, Cbor.Array(a))
+        m.put(1, self.ledger.encode())
+        m.encode()
     }
 
     pub fn load_scores(&mut self, b: &[]u8) {
         match Cbor.decode(b) {
-            Ok(c) => match c.as_array() { Some(a) => for x in a.iter() { match ScoreRecord.decode(x) { Some(r) => { let _ = self.store(&r) }, None => {} } }, None => {} },
+            Ok(c) => {
+                let recs = match c.as_array() { Some(a) => Some(a), None => c.array(0) }
+                match recs { Some(a) => for x in a.iter() { match ScoreRecord.decode(x) { Some(r) => { let _ = self.store(&r) }, None => {} } }, None => {} }
+                // 帳簿は保存したものを正とする（3 件より前の記録の分も残っている）
+                match c.get(1) { Some(l) => { let mut led = rank.Ledger.decode(l); for r in self.scores.iter() { led.set_epoch(&r.agg.target, r.agg.epoch, r.agg.provided_cu, r.agg.used_cu) }; self.ledger = led }, None => {} }
+            }
             Err(_) => {}
         }
         self.dirty = false
@@ -774,4 +864,41 @@ fn forged_and_out_of_place_messages_are_ignored() {
     let mut i = 0
     while i < 40 { let mut p = msg(R_PING); p.u(1, i as u64); answered += x.on_message(&liar.node_id, p.encode().as_slice(), base + 25000, &Vec.new()).len(); i += 1 }
     assert(answered == 16)
+}
+
+@test
+fn receipts_are_counted_in_scores_and_balances() {
+    assert(crypto.init())
+    let mut sim = Sim.new(10, fast(), 0)
+    let ids = sim.ids()
+    let base = 4000 * 10000u64
+    sim.run(base, base + 2000, 50)
+    // ノード 1 がノード 2 の推論を 2 回引き受け、ノード 3 の推論を 1 回引き受けた
+    let r1 = rank.receipt(&sim.nodes[2].me, &ids[1], rank.K_INFER, 300, 4000)
+    let r2 = rank.receipt(&sim.nodes[2].me, &ids[1], rank.K_INFER, 200, 4000)
+    let r3 = rank.receipt(&sim.nodes[3].me, &ids[1], rank.K_INFER, 100, 4000)
+    for r in [r1.clone(), r2.clone(), r3.clone(), r1.clone()].iter() { let o = sim.nodes[1].submit_receipt(r, base + 2000); let me = ids[1]; sim.send(&me, o, base + 2000) }
+    // 自分宛てでない受領証・古い受領証は送らない
+    assert(sim.nodes[4].submit_receipt(&r1, base + 2000).is_empty())
+    let stale = rank.receipt(&sim.nodes[2].me, &ids[1], rank.K_INFER, 5, 3990)
+    assert(sim.nodes[1].submit_receipt(&stale, base + 2000).is_empty())
+    sim.run(base + 2000, base + 14000, 50)
+    for n in sim.nodes.iter() {
+        let p = n.latest(&ids[1]).unwrap()
+        assert(p.agg.epoch == 4000 && p.agg.provided_cu == 600 && p.agg.used_cu == 0)
+        let u = n.latest(&ids[2]).unwrap()
+        assert(u.agg.provided_cu == 0 && u.agg.used_cu == 500)
+        assert(n.latest(&ids[3]).unwrap().agg.used_cu == 100)
+        assert(n.balance(&ids[1], base + 14000) == 600 && n.balance(&ids[2], base + 14000) == 0)
+    }
+    // 帳簿は保存して読み直せる（以前の形の保存も読める）
+    let b = sim.nodes[0].encode_scores()
+    let mut fresh = Sched.new(Identity.generate(), 0, fast())
+    fresh.load_scores(b.as_slice())
+    assert(fresh.balance(&ids[1], base + 14000) == 600)
+    let mut a = Vec.new()
+    for r in sim.nodes[0].scores.iter() { a.push(r.encode()) }
+    let mut old = Sched.new(Identity.generate(), 0, fast())
+    old.load_scores(Cbor.Array(a).encode().as_slice())
+    assert(old.latest_scores().len() == 10 && old.balance(&ids[1], base + 14000) == 600)
 }
