@@ -178,6 +178,26 @@ pub fn merge3(base: &str, ours: &str, theirs: &str) -> Merged {
     Merged { text: text, conflicts: conflicts }
 }
 
+/// 衝突の印を入れた内容から、衝突箇所を片方（ours なら <<<<<<< 側、そうでなければ >>>>>>> 側）だけにする
+pub fn pick_side(marked: &str, ours: bool) -> String {
+    let mut out = String.new()
+    // 0：衝突の外、1：ours 側、2：theirs 側
+    let mut state = 0u8
+    for l in marked.lines() {
+        if state == 0 && l == "<<<<<<< ours" { state = 1; continue }
+        if state == 1 && l == "=======" { state = 2; continue }
+        if state == 2 && l == ">>>>>>> theirs" { state = 0; continue }
+        if state == 0 || (state == 1 && ours) || (state == 2 && !ours) { out.push_str(l); out.push('\n') }
+    }
+    out
+}
+
+/// 衝突の印が残っているか
+pub fn has_markers(text: &str) -> bool {
+    for l in text.lines() { if l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ") { return true } }
+    false
+}
+
 fn slice_lines(v: &Vec[String], s: usize, e: usize) -> Vec[String] {
     let mut out = Vec.new()
     let mut i = s
@@ -228,4 +248,8 @@ fn three_way_merge_clean_and_conflict() {
     assert(c.text.contains("<<<<<<< ours\n2\n=======\nTWO\n>>>>>>> theirs"))
     // 同じ変更は衝突しない
     assert(merge3(base, "one\nX\nthree\nfour\n", "one\nX\nthree\nfour\n").conflicts == 0)
+    // 衝突箇所をどちらか一方にする
+    assert(pick_side(c.text.as_str(), true).as_str() == "one\n2\nthree\nfour\n")
+    assert(pick_side(c.text.as_str(), false).as_str() == "one\nTWO\nthree\nfour\n")
+    assert(has_markers(c.text.as_str()) && !has_markers(pick_side(c.text.as_str(), true).as_str()))
 }

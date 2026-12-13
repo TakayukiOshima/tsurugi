@@ -24,7 +24,7 @@ use tsumugi.core.sched.Sched
 use tsumugi.shell.apps.{Runtime, Installed}
 use tsumugi.shell.ai.{Shell, Backend, OpLog}
 use tsumugi.dev.pipeline
-use tsumugi.dev.pipeline.{Toolchain, ChangeCard, BuildResult}
+use tsumugi.dev.pipeline.{Toolchain, ChangeCard, BuildResult, MergeCard, Applied}
 use tsumugi.dist.dist
 use tsumugi.dist.dist.{AppInfo, Published, Visibility, Index}
 use tsumugi.vcs.repo.{Repo, MAIN}
@@ -75,6 +75,8 @@ pub struct Node {
     pub dev_mode: bool
     pub local_only: bool
     pub card: Option[(String, ChangeCard)]
+    /// 反映で衝突した変更（VCS-07）
+    pub merge: Option[(String, MergeCard)]
     pub install: Option[PendingInstall]
     pub stage_server: Option[StageServer]
     pub ledger: rank.Ledger
@@ -127,7 +129,7 @@ impl Node {
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
-            pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, install: None,
+            pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
             stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
@@ -291,16 +293,91 @@ impl Node {
         Ok(text)
     }
 
-    /// 変更を反映する（利用者の承認後）。権限が増える場合は、呼出し側が先に承認を得ていること
+    /// Git（SHA-1 形式）のリポジトリを履歴ごと取り込み、アプリとしてビルド・インストールする（VCS-08）
+    pub fn import_app(&mut self, src: &str, name: &str) -> Result[String, Error] {
+        if name.is_empty() || name.contains("/") || !tsumugi.vcs.gitimport.safe_path(name) { return Err(tsumugi.common.err.vcs("bad-name")) }
+        let dir = self.repo_dir(name)
+        if std.fs.exists(dir.as_str()) { return Err(tsumugi.common.err.dist("already-installed")) }
+        let r = Repo.init(dir.as_str())?
+        let im = match tsumugi.vcs.gitimport.import(src, &r) { Ok(i) => i, Err(e) => { let _ = std.fs.remove_dir_all(dir.as_str()); return Err(e) } }
+        match self.build_and_install(name, &r, &im.head) { Ok(_) => {}, Err(e) => { let _ = std.fs.remove_dir_all(dir.as_str()); return Err(e) } }
+        Ok(format("{} を取り込みました（コミット {} 件・ファイル {} 個を Git の SHA-1 形式から SHA-256 形式に変換。先頭 {}）", name, im.commits, im.blobs, tsumugi.common.err.short(&im.head)))
+    }
+
+    /// 変更を反映する（利用者の承認後）。権限が増える場合は、呼出し側が先に承認を得ていること。
+    /// 変更を作った後に main が進んでいて衝突したときは、AI に解消案を作らせて衝突の確認カードを返す（VCS-07）
     pub fn apply_card(&mut self) -> Result[String, Error] {
         let (name, card) = match self.card.take() { Some(c) => c, None => return Err(tsumugi.common.err.vcs("no-pending-change")) }
         let r = Repo.open(self.repo_dir(name.as_str()).as_str())?
-        let tag = pipeline.apply(&r, &card, &self.id)?
+        match pipeline.apply(&r, &card, &self.id)? {
+            Applied.Done(tag) => {
+                let head = r.head().unwrap()
+                let _ = self.build_and_install(name.as_str(), &r, &head)?
+                self.grant_added(name.as_str(), &card)
+                Ok(format("{} を反映しました（切り戻し用のタグ {}）", card.work_id, tag))
+            }
+            Applied.Conflict(mc) => {
+                let mut mc = mc
+                self.propose_merge(name.as_str(), &r, &mut mc)
+                self.merge = Some((name, mc))
+                Err(tsumugi.common.err.vcs("merge-conflict"))
+            }
+        }
+    }
+
+    /// 変更で増えた権限のうち、高危険度でないものを付与する（反映後のマニフェストにあるものだけ）
+    fn grant_added(&mut self, name: &str, card: &ChangeCard) {
+        let now: Vec[String] = match self.rt.get(name) { Some(a) => { let mut v = Vec.new(); for p in a.manifest.permissions.iter() { v.push(p.kind.clone()) }; v }, None => Vec.new() }
+        for p in card.perm_added.iter() {
+            match self.rt.get_mut(name) { Some(a) => if !perm.is_high(p.kind.as_str()) && now.contains(&p.kind) && !a.granted.contains(&p.kind) { a.granted.push(p.kind.clone()) }, None => {} }
+        }
+        self.save_apps()
+    }
+
+    /// AI の解消案を作り、ビルド・テストが通るまで最大 3 回直させる（このノードでビルドできるとき。できなければビルドは反映時）
+    fn propose_merge(&mut self, name: &str, r: &Repo, mc: &mut MergeCard) {
+        let mut feedback = String.new()
+        let mut attempts = 0u32
+        while attempts < self.tc.max_fixes + 1 {
+            attempts += 1
+            let files = match pipeline.ai_resolve(mc, feedback.as_str(), &mut self.backend) { Ok(f) => f, Err(e) => { feedback = format("{}", e); mc.note = feedback.clone(); continue } }
+            let c = match pipeline.merge_commit(r, mc, &files, tsumugi.vcs.object.AuthorKind.Ai, self.backend.name().as_str(), &self.id) { Ok(c) => c, Err(e) => { mc.note = format("{}", e); return } }
+            let br = if self.tc_ok {
+                match pipeline.build_commit(r, &c, format("{}/build/{}/{}-merge", self.home, name, mc.change.work_id).as_str(), &self.tc) { Ok(b) => b, Err(e) => { mc.note = format("{}", e); return } }
+            } else {
+                let mut b = mc.change.build.clone()
+                b.warnings.push(String.from("解消案のビルドは反映のときに行います"))
+                b
+            }
+            mc.proposal_diff = pipeline.diff_from_main(r, mc, &c).unwrap_or(String.new())
+            let ok = br.ok
+            if !ok { feedback = br.log.clone(); mc.note = String.from("ビルドかテストが通りません") }
+            mc.proposal = Some((c, br))
+            if ok { return }
+        }
+    }
+
+    /// 衝突の解消を選ぶ（ai：AI の解消案、main：現在の版を優先、change：この変更を優先）
+    pub fn resolve_merge(&mut self, choice: &str) -> Result[String, Error] {
+        let (name, mc) = match self.merge.take() { Some(m) => m, None => return Err(tsumugi.common.err.vcs("no-pending-merge")) }
+        let r = Repo.open(self.repo_dir(name.as_str()).as_str())?
+        let c = if choice == "ai" {
+            match &mc.proposal {
+                Some(p) => if p.1.ok { p.0 } else { self.merge = Some((name, mc)); return Err(tsumugi.common.err.vcs("ai-proposal-does-not-build")) },
+                None => { self.merge = Some((name, mc)); return Err(tsumugi.common.err.vcs("no-ai-proposal")) }
+            }
+        } else if choice == "main" || choice == "change" {
+            let files = pipeline.side_resolution(&mc, choice == "main")
+            pipeline.merge_commit(&r, &mc, &files, tsumugi.vcs.object.AuthorKind.Human, "", &self.id)?
+        } else {
+            self.merge = Some((name, mc))
+            return Err(tsumugi.common.err.vcs("choose ai|main|change"))
+        }
+        let tag = pipeline.apply_merge(&r, &mc, &c, &self.id)?
         let head = r.head().unwrap()
         let _ = self.build_and_install(name.as_str(), &r, &head)?
-        for p in card.perm_added.iter() { match self.rt.get_mut(name.as_str()) { Some(a) => if !perm.is_high(p.kind.as_str()) { a.granted.push(p.kind.clone()) }, None => {} } }
-        self.save_apps()
-        Ok(format("{} を反映しました（切り戻し用のタグ {}）", card.work_id, tag))
+        self.grant_added(name.as_str(), &mc.change)
+        Ok(format("{} を反映しました（{}で衝突を解消、切り戻し用のタグ {}）", mc.change.work_id, if choice == "ai" { "AI の解消案" } else if choice == "main" { "現在の版を優先" } else { "この変更を優先" }, tag))
     }
 
     pub fn rollback_app(&mut self, name: &str) -> Result[String, Error] {

@@ -16,7 +16,8 @@
 
 use p2p_core.identity.Identity
 use tsumugi.common.err.{Error, Hash, vcs, io, hex, join}
-use tsumugi.vcs.repo.{Repo, MAIN, Change}
+use tsumugi.vcs.repo.{Repo, MAIN, Change, MergeState}
+use tsumugi.vcs.diff
 use tsumugi.vcs.object.AuthorKind
 use tsumugi.core.perm
 use tsumugi.core.perm.Manifest
@@ -291,16 +292,118 @@ fn latest_manifest(repo: &Repo, commit: &Hash, build_root: &str, tc: &Toolchain)
     match std.fs.read(p.as_str()) { Ok(b) => Manifest.decode(b.as_slice()).ok(), Err(_) => None }
 }
 
-/// 反映：直前の main にタグを付けてから main を進める（変更を承認した後に呼ぶ）
-pub fn apply(repo: &Repo, card: &ChangeCard, id: &Identity) -> Result[String, Error] {
+/// 反映の結果
+pub enum Applied {
+    /// 反映した（切り戻し用のタグ）
+    Done(String)
+    /// main が変更の作成後に進んでいて、衝突した（VCS-07）
+    Conflict(MergeCard)
+}
+
+/// 衝突の確認カード（VCS-07）：AI の解消案と、どちらか一方を採る案を示し、利用者が選ぶ
+@derive(Clone, Debug)
+pub struct MergeCard {
+    pub change: ChangeCard
+    pub state: MergeState
+    /// AI の解消案（マージコミット。作業ブランチ merge/<作業 ID>）とそのビルド結果、main からの差分
+    pub proposal: Option[(Hash, BuildResult)]
+    pub proposal_diff: String
+    /// 解消案を作れなかった理由
+    pub note: String
+}
+
+impl MergeCard {
+    pub fn branch(&self) -> String { format("refs/heads/merge/{}", self.change.work_id) }
+
+    pub fn render(&self) -> String {
+        let mut s = format("┌ 衝突の確認 {}（反映の前に main が進んでいました）\n│ 指示: {}\n", self.change.work_id, self.change.instruction)
+        for c in self.state.conflicted.iter() { s.push_str(format("│ 衝突: {}\n", c.path).as_str()) }
+        match &self.proposal {
+            Some(p) => s.push_str(format("│ AI の解消案: ビルド {}  テスト {}\n", if p.1.ok { "成功" } else { "失敗" }, if p.1.tests_passed { "成功" } else { "失敗" }).as_str()),
+            None => s.push_str(format("│ AI の解消案: なし（{}）\n", self.note).as_str()),
+        }
+        s.push_str("└ /resolve ai で AI の解消案、/resolve main で現在の版を優先、/resolve change でこの変更を優先、/mergediff で解消案の差分、/discard で破棄\n")
+        s
+    }
+}
+
+/// 反映：直前の main にタグを付けてから main を進める（変更を承認した後に呼ぶ）。
+/// 変更を作った後に main が進んでいて衝突すれば、何もせずに衝突の確認カードを返す
+pub fn apply(repo: &Repo, card: &ChangeCard, id: &Identity) -> Result[Applied, Error] {
     if !card.build.ok { return Err(vcs("build-not-ok")) }
     let prev = match repo.head() { Some(h) => h, None => return Err(vcs("no-main")) }
+    if prev != card.commit && !repo.ancestors(&card.commit).contains(&prev) {
+        let ms = repo.merge_prepare(&prev, &card.commit)?
+        if !ms.conflicted.is_empty() {
+            return Ok(Applied.Conflict(MergeCard { change: card.clone(), state: ms, proposal: None, proposal_diff: String.new(), note: String.new() }))
+        }
+    }
     let tag = format("pre-{}", card.work_id)
     let _ = repo.tag(tag.as_str(), &prev, format("{} を反映する前の版", card.work_id).as_str(), id)?
     let (_, conflicts) = repo.merge(MAIN, &card.commit, id)?
     if conflicts > 0 { return Err(vcs("merge-conflict")) }
     repo.delete_ref(card.branch.as_str())
+    Ok(Applied.Done(tag))
+}
+
+/// AI に衝突の解消案を書かせる（1 回分）。衝突したファイルをすべて、衝突の印なしで出力させる
+pub fn ai_resolve(mc: &MergeCard, feedback: &str, backend: &mut Backend) -> Result[Vec[(String, String)], Error] {
+    let mut ctx = String.new()
+    for c in mc.state.conflicted.iter() { ctx.push_str(format("=== FILE {}\n{}=== END\n", c.path, c.marked).as_str()) }
+    let prompt = format("<<<指針>>>\nTsurugi のアプリのソースで、2 つの変更がぶつかりました。`<<<<<<< ours` から `=======` までが現在の版、`=======` から `>>>>>>> theirs` までが反映しようとしている変更です。両方の意図を生かすように直し、衝突したファイルを `=== FILE パス` から `=== END` までで全文出力してください。衝突の印は残さないでください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<変更の指示>>>\n{}\n",
+        tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback), mc.change.instruction)
+    let out = backend.complete(prompt.as_str(), "__merge__")?
+    let files = parse_files(out.as_str())
+    let mut res = Vec.new()
+    for c in mc.state.conflicted.iter() {
+        let mut found = None
+        for f in files.iter() { if f.0 == c.path { found = Some(f.1.clone()) } }
+        match found {
+            Some(t) => {
+                if diff.has_markers(t.as_str()) { return Err(vcs(format("ai-left-markers in {}", c.path).as_str())) }
+                res.push((c.path.clone(), t))
+            }
+            None => return Err(vcs(format("ai-missing {}", c.path).as_str())),
+        }
+    }
+    Ok(res)
+}
+
+/// 解消した内容でマージコミットを作る（main は動かさず、作業ブランチに）
+pub fn merge_commit(repo: &Repo, mc: &MergeCard, resolved: &Vec[(String, String)], kind: AuthorKind, model: &str, id: &Identity) -> Result[Hash, Error] {
+    let files = repo.resolved_files(&mc.state, resolved)?
+    let msg = format("Merge {}（衝突を解消）", mc.change.work_id)
+    let h = repo.commit_merge(mc.branch().as_str(), &mc.state, &files, msg.as_str(), kind, mc.change.instruction.as_str(), model, mc.change.work_id.as_str(), id)?
+    // 作業ツリーは main に戻しておく
+    repo.checkout_tree(&repo.read_commit(&mc.state.ours)?.tree)?
+    Ok(h)
+}
+
+/// 衝突箇所をどちらか一方にした内容（main = 現在の版を優先）
+pub fn side_resolution(mc: &MergeCard, main_side: bool) -> Vec[(String, String)] {
+    let mut v = Vec.new()
+    for c in mc.state.conflicted.iter() { v.push((c.path.clone(), diff.pick_side(c.marked.as_str(), main_side))) }
+    v
+}
+
+/// 選んだ解消のマージコミットで main を進める（直前の main にタグを付ける）
+pub fn apply_merge(repo: &Repo, mc: &MergeCard, merge: &Hash, id: &Identity) -> Result[String, Error] {
+    let prev = match repo.head() { Some(h) => h, None => return Err(vcs("no-main")) }
+    if prev != mc.state.ours { return Err(vcs("main-moved-again")) }
+    let tag = format("pre-{}", mc.change.work_id)
+    let _ = repo.tag(tag.as_str(), &prev, format("{} を反映する前の版", mc.change.work_id).as_str(), id)?
+    repo.write_ref(MAIN, merge)?
+    repo.checkout_tree(&repo.read_commit(merge)?.tree)?
+    repo.delete_ref(mc.change.branch.as_str())
+    repo.delete_ref(mc.branch().as_str())
     Ok(tag)
+}
+
+/// main からの差分（衝突の確認カードの /mergediff）
+pub fn diff_from_main(repo: &Repo, mc: &MergeCard, merge: &Hash) -> Result[String, Error] {
+    let mut d = String.new()
+    for ch in repo.changes(Some(mc.state.ours), merge)?.iter() { d.push_str(repo.unified(ch).as_str()) }
+    Ok(d)
 }
 
 /// 切り戻し：反映時に付けたタグの位置に main を戻す新しいコミットを作る（履歴は消さない）

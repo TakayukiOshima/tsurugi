@@ -1,0 +1,129 @@
+//! Git（SHA-1 形式）のリポジトリの取込み（VCS-08）。
+//!
+//! Tsumugi のリポジトリは Git の SHA-256 形式なので、そのまま git で読める（書き出し）。
+//! 逆向きの、広く使われている SHA-1 形式のリポジトリは、git コマンドで履歴を読み、
+//! ブロブ・ツリー・コミットを SHA-256 形式に書き直して取り込む。親子関係と作成日時と
+//! メッセージは保ち、元の作成者と SHA-1 はメッセージの末尾に残す。取り込んだコミットは
+//! 署名のない「外部由来」として扱う。
+
+use tsumugi.common.err.{Error, Hash, vcs}
+use tsumugi.vcs.repo.{Repo, MAIN}
+use tsumugi.vcs.object.{Commit, AuthorKind, Kind}
+
+/// 取り込める上限（コミットの数・1 ファイルの大きさ）
+pub const MAX_COMMITS: usize = 10000
+pub const MAX_FILE: usize = 16 * 1024 * 1024
+
+pub struct Imported {
+    pub head: Hash
+    pub commits: usize
+    pub blobs: usize
+}
+
+fn git(src: &str, args: &[]&str) -> Result[Vec[u8], Error] {
+    match std.process.Command.new("git").arg("-C").arg(src).args(args).env("GIT_CONFIG_NOSYSTEM", "1").output() {
+        Ok(o) => {
+            if o.success() { Ok(o.stdout) }
+            else { Err(vcs(format("git {}: {}", args[0], String.from_utf8_lossy(o.stderr.as_slice()).trim()).as_str())) }
+        }
+        Err(_) => Err(vcs("git-not-found")),
+    }
+}
+
+/// 取り込むファイルのパスとして安全か（.git・..・絶対パスを拒む）
+pub fn safe_path(p: &str) -> bool {
+    if p.is_empty() || p.starts_with("/") { return false }
+    for c in p.split("/") { if c.is_empty() || c == "." || c == ".." || c == ".git" { return false } }
+    true
+}
+
+/// コミットの本体（git cat-file commit）から、親・作成者・時刻・メッセージを取り出す
+pub fn parse_commit(text: &str) -> (Vec[String], String, u64, String) {
+    let split = match text.find("\n\n") { Some(i) => i, None => text.len() }
+    let head = text.slice(0, split)
+    let msg = if split + 2 <= text.len() { text.slice(split + 2, text.len()) } else { "" }
+    let mut parents = Vec.new()
+    let mut author = String.new()
+    let mut time = 0u64
+    for line in head.split("\n") {
+        if line.starts_with("parent ") { parents.push(String.from(line.slice(7, line.len()))) }
+        else if line.starts_with("author ") {
+            let rest = line.slice(7, line.len())
+            match rest.find("> ") {
+                Some(g) => {
+                    author = String.from(rest.slice(0, g + 1))
+                    let t = rest.slice(g + 2, rest.len())
+                    let secs = match t.find(" ") { Some(sp) => t.slice(0, sp), None => t }
+                    time = secs.parse[u64]().unwrap_or(0)
+                }
+                None => author = String.from(rest),
+            }
+        }
+    }
+    (parents, author, time, String.from(msg.trim_end()))
+}
+
+/// src（git のリポジトリ）の HEAD までの履歴を dst の main に取り込む
+pub fn import(src: &str, dst: &Repo) -> Result[Imported, Error] {
+    let list = String.from_utf8_lossy(git(src, &["rev-list", "--reverse", "--topo-order", "HEAD"])?.as_slice())
+    let mut commits: HashMap[String, Hash] = HashMap.new()
+    let mut blobs: HashMap[String, Hash] = HashMap.new()
+    let mut head: Option[Hash] = None
+    let mut n = 0usize
+    for sha in list.lines() {
+        let sha = sha.trim()
+        if sha.is_empty() { continue }
+        n += 1
+        if n > MAX_COMMITS { return Err(vcs("too-many-commits")) }
+        let raw = String.from_utf8_lossy(git(src, &["cat-file", "commit", sha])?.as_slice())
+        let (parents, author, time, msg) = parse_commit(raw.as_str())
+        // ファイルの一覧：「モード 種類 SHA-1<TAB>パス」を NUL で区切る
+        let ls = git(src, &["ls-tree", "-r", "-z", "--full-tree", sha])?
+        let mut files: Vec[(String, Hash)] = Vec.new()
+        for ent in String.from_utf8_lossy(ls.as_slice()).split("\0") {
+            if ent.is_empty() { continue }
+            let tab = match ent.find("\t") { Some(t) => t, None => continue }
+            let meta: Vec[&str] = ent.slice(0, tab).split(" ").to_vec()
+            let path = ent.slice(tab + 1, ent.len())
+            // 通常のファイルだけ（シンボリックリンク 120000・サブモジュール 160000 は取り込まない）
+            if meta.len() != 3 || meta[1] != "blob" || meta[0] == "120000" { continue }
+            if !safe_path(path) { return Err(vcs(format("bad-path {}", path).as_str())) }
+            let key = String.from(meta[2])
+            let h = match blobs.get(&key) {
+                Some(h) => *h,
+                None => {
+                    let body = git(src, &["cat-file", "blob", meta[2]])?
+                    if body.len() > MAX_FILE { return Err(vcs(format("file-too-large {}", path).as_str())) }
+                    let h = dst.store.write(Kind.Blob, body.as_slice())?
+                    let _ = blobs.insert(key, h)
+                    h
+                }
+            }
+            files.push((String.from(path), h))
+        }
+        let tree = dst.write_tree_files(&files)?
+        let mut ps = Vec.new()
+        for p in parents.iter() { match commits.get(p) { Some(h) => ps.push(*h), None => {} } }
+        let message = format("{}\n\nImported-From: git {}\nOriginal-Author: {}", msg, sha, author)
+        let c = Commit { tree: tree, parents: ps, author_node: String.from("git-import"), author_kind: AuthorKind.Human, time: time * 1000, message: message,
+            instruction: String.new(), model: String.new(), work_id: String.new(), signer_pub: None, sig: None }
+        let h = dst.store.write(Kind.Commit, c.encode().as_slice())?
+        let _ = commits.insert(String.from(sha), h)
+        head = Some(h)
+    }
+    let h = match head { Some(h) => h, None => return Err(vcs("empty-repository")) }
+    dst.write_ref(MAIN, &h)?
+    dst.checkout_tree(&dst.read_commit(&h)?.tree)?
+    Ok(Imported { head: h, commits: n, blobs: blobs.len() })
+}
+
+@test
+fn parse_git_commit_and_paths() {
+    let t = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent aaaa\nparent bbbb\nauthor A U Thor <a@example.com> 1700000000 +0900\ncommitter C <c@example.com> 1700000001 +0900\n\nfirst line\n\nbody\n"
+    let (ps, a, tm, m) = parse_commit(t)
+    assert(ps.len() == 2 && ps[1].as_str() == "bbbb")
+    assert(a.as_str() == "A U Thor <a@example.com>")
+    assert(tm == 1700000000)
+    assert(m.as_str() == "first line\n\nbody")
+    assert(safe_path("src/main.tsr") && !safe_path(".git/config") && !safe_path("a/../b") && !safe_path("/etc/x") && !safe_path("a//b"))
+}

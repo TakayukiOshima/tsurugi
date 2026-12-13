@@ -35,6 +35,25 @@ pub struct Change {
     pub new: Option[Hash]
 }
 
+/// 衝突したファイル（VCS-07）
+@derive(Clone, Debug)
+pub struct Conflicted {
+    pub path: String
+    pub ours: String
+    pub theirs: String
+    pub marked: String
+}
+
+/// 3 方向マージの途中の状態
+@derive(Clone, Debug)
+pub struct MergeState {
+    pub ours: Hash
+    pub theirs: Hash
+    pub files: Vec[(String, Hash)]
+    pub conflicted: Vec[Conflicted]
+    pub conflicts: usize
+}
+
 pub struct Repo {
     pub root: String
     pub gitdir: String
@@ -299,7 +318,7 @@ impl Repo {
     }
 
     /// theirs をブランチに 3 方向マージする。衝突がなければマージコミットを作って (コミット, 0) を返す。
-    /// 衝突があれば、衝突の印を入れた内容を作業ディレクトリに書いて (ブランチの先頭, 衝突数) を返す（AI が解消案を作る：VCS-07）
+    /// 衝突があれば、衝突の印を入れた内容を作業ディレクトリに書いて (ブランチの先頭, 衝突数) を返す（解消は merge_prepare と commit_merge で：VCS-07）
     pub fn merge(&self, branch: &str, theirs: &Hash, id: &Identity) -> Result[(Hash, usize), Error] {
         let ours = match self.read_ref(branch) { Some(h) => h, None => { self.write_ref(branch, theirs)?; return Ok((*theirs, 0)) } }
         if ours == *theirs || self.ancestors(&ours).contains(theirs) { return Ok((ours, 0)) }
@@ -309,14 +328,27 @@ impl Repo {
             self.checkout_tree(&self.read_commit(theirs)?.tree)?
             return Ok((*theirs, 0))
         }
-        let base = self.merge_base(&ours, theirs)
+        let ms = self.merge_prepare(&ours, theirs)?
+        if !ms.conflicted.is_empty() {
+            let tree = self.write_tree_files(&ms.files)?
+            self.checkout_tree(&tree)?
+            return Ok((ours, ms.conflicts))
+        }
+        let h = self.commit_merge(branch, &ms, &ms.files, format("Merge {}", hex(&theirs[0..6])).as_str(), AuthorKind.Human, "", "", "", id)?
+        Ok((h, 0))
+    }
+
+    /// 3 方向マージの内容を作る（ブランチは動かさない）。衝突したファイルは衝突の印を入れた内容で files に入り、conflicted に (パス, ours 側, theirs 側, 印入り) が並ぶ
+    pub fn merge_prepare(&self, ours: &Hash, theirs: &Hash) -> Result[MergeState, Error] {
+        let base = self.merge_base(ours, theirs)
         let bf = match base { Some(b) => self.tree_files(&self.read_commit(&b)?.tree)?, None => Vec.new() }
-        let of = self.tree_files(&self.read_commit(&ours)?.tree)?
+        let of = self.tree_files(&self.read_commit(ours)?.tree)?
         let tf = self.tree_files(&self.read_commit(theirs)?.tree)?
         let mut paths = Vec[String].new()
         for f in of.iter() { if !paths.contains(&f.0) { paths.push(f.0.clone()) } }
         for f in tf.iter() { if !paths.contains(&f.0) { paths.push(f.0.clone()) } }
-        let mut result = Vec.new()
+        let mut files = Vec.new()
+        let mut conflicted = Vec.new()
         let mut conflicts = 0usize
         for p in paths.iter() {
             let b = find(&bf, p)
@@ -324,26 +356,38 @@ impl Repo {
             let t = find(&tf, p)
             let pick = if o == t { o } else if o == b { t } else if t == b { o } else { None }
             if o == t || o == b || t == b {
-                match pick { Some(h) => result.push((p.clone(), h)), None => {} }
+                match pick { Some(h) => files.push((p.clone(), h)), None => {} }
                 continue
             }
             let bs = self.text_of(b)
             let os = self.text_of(o)
             let ts = self.text_of(t)
             let m = diff.merge3(bs.as_str(), os.as_str(), ts.as_str())
+            if m.conflicts > 0 { conflicted.push(Conflicted { path: p.clone(), ours: os, theirs: ts, marked: m.text.clone() }) }
             conflicts += m.conflicts
             let h = self.store.write(Kind.Blob, m.text.as_bytes())?
-            result.push((p.clone(), h))
+            files.push((p.clone(), h))
         }
-        let tree = self.write_tree_files(&result)?
-        if conflicts > 0 {
-            self.checkout_tree(&tree)?
-            return Ok((ours, conflicts))
+        Ok(MergeState { ours: *ours, theirs: *theirs, files: files, conflicted: conflicted, conflicts: conflicts })
+    }
+
+    /// merge_prepare の結果に、衝突を解消した内容（パスと全文）を当てたファイルの一覧
+    pub fn resolved_files(&self, ms: &MergeState, resolved: &Vec[(String, String)]) -> Result[Vec[(String, Hash)], Error] {
+        let mut files = Vec.new()
+        for f in ms.files.iter() {
+            let mut h = f.1
+            for r in resolved.iter() { if r.0 == f.0 { h = self.store.write(Kind.Blob, r.1.as_bytes())? } }
+            files.push((f.0.clone(), h))
         }
-        let msg = format("Merge {}", hex(&theirs[0..6]))
-        let h = self.commit_tree(branch, &tree, Vec.from_slice(&[ours, *theirs]), msg.as_str(), AuthorKind.Human, "", "", "", id)?
+        Ok(files)
+    }
+
+    /// files を木にして、ours・theirs を親とするマージコミットをブランチに作り、作業ツリーもその内容にする
+    pub fn commit_merge(&self, branch: &str, ms: &MergeState, files: &Vec[(String, Hash)], message: &str, kind: AuthorKind, instruction: &str, model: &str, work_id: &str, id: &Identity) -> Result[Hash, Error] {
+        let tree = self.write_tree_files(files)?
+        let h = self.commit_tree(branch, &tree, Vec.from_slice(&[ms.ours, ms.theirs]), message, kind, instruction, model, work_id, id)?
         self.checkout_tree(&tree)?
-        Ok((h, 0))
+        Ok(h)
     }
 
     fn text_of(&self, h: Option[Hash]) -> String {

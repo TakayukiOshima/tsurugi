@@ -124,6 +124,14 @@ pub fn count_notes() -> u64 {
 }
 '''
 
+LAST_EXTRA = '''
+@operation(desc = "最後のメモを返す")
+pub fn last_note() -> String {
+    let v = load()
+    if v.is_empty() { String.new() } else { v[v.len() - 1].clone() }
+}
+'''
+
 
 def scenario_edit(tmp):
     sc = os.path.join(tmp, "script.txt")
@@ -147,11 +155,54 @@ def scenario_edit(tmp):
         a.ask("/call memo.add_note(text=\"x\")", r"\[ok\] .* => 1")
         a.ask("/call memo.count_notes()", r"\[ok\] memo\.count_notes\(\) => 1")
         a.ask("/history memo", r"\[log\] \w+ AI AI: メモの件数を返す操作を足して 「メモの件数を返す操作を足して」")
+        # 衝突（VCS-07）：変更を作った後に main を戻すと、同じ箇所がぶつかる。AI の解消案を選ぶ
+        write_script(sc, [
+            ("最後", "=== FILE src/main.tsr\n" + main + MEMO_EXTRA + LAST_EXTRA + "=== END"),
+            ("__merge__", "=== FILE src/main.tsr\n" + main + LAST_EXTRA + "=== END"),
+        ])
+        a.ask("/edit memo 最後のメモを返す操作を足して", r"\[card\] ┌ 変更確認 .*（1 回目で成功=true）", 600)
         a.ask("/rollback memo", r"\[ok\] memo を直前の版に戻しました", 600)
         a.ask("/call memo.count_notes()", r"\[err\] R1: memo に操作 count_notes はありません")
+        a.ask("/apply", r"\[err\] VCS:merge-conflict", 600)
+        a.expect(r"\[card\] ┌ 衝突の確認")
+        a.expect(r"\[card\] │ 衝突: src/main\.tsr")
+        a.expect(r"\[card\] │ AI の解消案: ビルド 成功  テスト 成功")
+        a.ask("/mergediff", r"\[diff\] \+pub fn last_note\(\) -> String \{")
+        a.ask("/resolve x", r"\[err\] VCS:choose ai\|main\|change")
+        a.ask("/resolve ai", r"\[ok\] .* を反映しました（AI の解消案で衝突を解消、切り戻し用のタグ pre-", 600)
+        a.ask("/call memo.last_note()", r'\[ok\] memo\.last_note\(\) => "x"')
+        a.ask("/call memo.count_notes()", r"\[err\] R1: memo に操作 count_notes はありません")
+        a.ask("/history memo", r"\[log\] \w+ AI Merge .*（衝突を解消）")
         # 中核のパスは書き換えられない（EDIT-06）
         write_script(sc, [("中核", "=== FILE core/perm.tsr\nfn x() {}\n=== END")])
         a.ask("/edit memo 中核を書き換えて", r"\[err\] PERM:core-is-read-only", 120)
+        # Git（SHA-1 形式）からの取込み（VCS-08）：memo の作業ツリーを 2 コミットの git のリポジトリにして、別のノードで取り込む
+        g = os.path.join(tmp, "gitsrc")
+        shutil.copytree(os.path.join(tmp, "a", "apps", "memo"), g, ignore=shutil.ignore_patterns(".git", "target"))
+        genv = dict(os.environ, GIT_AUTHOR_NAME="Old Dev", GIT_AUTHOR_EMAIL="old@example.com", GIT_COMMITTER_NAME="Old Dev", GIT_COMMITTER_EMAIL="old@example.com")
+        def git(*args, cwd=g):
+            return subprocess.run(["git", "-C", cwd] + list(args), check=True, capture_output=True, text=True, env=genv).stdout
+        git("init", "-q", "--object-format=sha1")
+        git("add", "-A")
+        git("commit", "-q", "-m", "first")
+        with open(os.path.join(g, "NOTES.txt"), "w") as f:
+            f.write("imported\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "second")
+        b = Node("bob", os.path.join(tmp, "b"), sc)
+        try:
+            b.ask("/import %s memo" % g, r"\[ok\] memo を取り込みました（コミット 2 件", 600)
+            b.ask('/call memo.add_note(text="y")', r"\[ok\] .* => 1")
+            b.ask("/history memo", r"\[log\] \w+ 人 second\s+\(署名なし・外部由来\)")
+            b.ask("/import %s memo" % g, r"\[err\] DIST:already-installed")
+            # 取り込んだリポジトリは SHA-256 形式の git のリポジトリとして壊れていない
+            dst = os.path.join(tmp, "b", "apps", "memo")
+            assert git("rev-parse", "--show-object-format", cwd=dst).strip() == "sha256"
+            git("fsck", "--strict", cwd=dst)
+            log = git("log", "--format=%s", cwd=dst).split()
+            assert log == ["second", "first"], log
+        finally:
+            b.close()
     finally:
         a.close()
 
@@ -183,6 +234,16 @@ def scenario_dist(tmp):
         b.ask("/peerinfo delete-request", r"\[ok\] 削除依頼を 1 台に送りました")
         a.expect(r"\[peerinfo\] \w+ の依頼でピア情報を削除しました")
         a.ask("/peerinfo count", r"\[peerinfo\] 保存件数 0")
+        # 指定ピアのみの公開（DIST-01）：b にだけ知らせ、つながっている c には見えない
+        c = Node("carol", os.path.join(tmp, "c"), sc, peers=["127.0.0.1:%d" % a.port])
+        c.expect(r"\[conn\] \w+ 127\.0\.0\.1:%d tsumugi" % a.port)
+        a.ask("/new memo memo メモ", r"\[ok\] メモ（memo）を作成しました", 300)
+        a.ask("/publish memo peers zz", r"\[err\] zz: つながっているノードにありません")
+        a.ask("/publish memo peers %s" % b.id, r"\[ok\] 公開しました app=\w+（1 台に限定）")
+        b.expect(r"\[app\] メモ を見つけました（memo）")
+        b.ask("/search メモ", r"\[search\] memo メモ v")
+        c.ask("/search メモ", r"\[search\] 見つかりません")
+        c.close()
     finally:
         a.close()
         if b:
