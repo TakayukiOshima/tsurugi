@@ -9,6 +9,7 @@
   peerinfo ピア情報の保存（同意したノードだけ P2P に参加する）
   rank     ノード評価（計測・集計委員の合意・スコアの確定）
   busy     ビルドの間もノードが止まらない（新しいノードとの接続、状態を見る命令、後に回した指示）
+  lan      LAN 内の自動検出：--peer なしで、UDP の同報で互いを見つけて接続する（ほかのシナリオでは使わない）
 
 使い方: python3 tests/e2e.py [シナリオ名 ...]
 必要なもの: リポジトリのルートで cargo build --release、apps/tsumugi で ../../target/release/tsr build
@@ -28,7 +29,8 @@ class Node:
         self.name = name
         self.home = home
         self.script = script
-        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=SDK, NO_COLOR="1")
+        # LAN 内の自動検出は、それを確かめるシナリオ（lan）だけで使う（同じホストの他のノードとつながらないように）
+        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=SDK, NO_COLOR="1", TSUMUGI_LAN_PORT="0")
         env.update(extra_env or {})
         if consent:
             subprocess.run([EXE, "init", "--home", home, "--consent"], env=env, check=True, capture_output=True)
@@ -367,7 +369,29 @@ def scenario_busy(tmp):
             c.close()
 
 
-SCENARIOS = {"busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
+def scenario_lan(tmp):
+    import socket
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("0.0.0.0", 0))
+    lan = str(u.getsockname()[1])
+    u.close()
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("x", "SAY x")])
+    env = {"TSUMUGI_LAN_PORT": lan}
+    a = Node("alice", os.path.join(tmp, "a"), sc, extra_env=env)
+    b = Node("bob", os.path.join(tmp, "b"), sc, extra_env=env)
+    try:
+        # --peer も招待コードもなしで、同報の告知（10 秒ごと）から互いを見つけて接続する
+        a.expect(r"\[conn\] %s\S* .* tsumugi" % b.id[:8], 40)
+        b.expect(r"\[conn\] %s\S* .* tsumugi" % a.id[:8], 40)
+        assert any("[lan] 同じ LAN に" in l for l in a.lines + b.lines), "no [lan] notice"
+        a.ask("/peerinfo count", r"\[peerinfo\] 保存件数 1")
+    finally:
+        a.close()
+        b.close()
+
+
+SCENARIOS = {"lan": scenario_lan, "busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
 
 
 def main():

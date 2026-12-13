@@ -157,6 +157,9 @@ impl Node {
         let joined = match std.fs.read_to_string(format("{}/core/joined", home).as_str()) { Ok(s) => s.trim().parse[u64]().unwrap_or(0), Err(_) => 0 }
         let mut cfg = Config.new("tsumugi", SocketAddr.any(port))
         cfg.validator = dist.validate
+        // LAN 内の自動検出（UDP の同報、既定 47800）：P2P に参加する同意があるときだけ。TSUMUGI_LAN_PORT で変える（0 で使わない）
+        let consent_now = std.fs.exists(format("{}/core/consent", home).as_str())
+        cfg.lan_port = match std.env.var("TSUMUGI_LAN_PORT") { Some(v) => v.trim().parse[u16]().unwrap_or(0u16), None => if consent_now { p2p_core.platform.LAN_PORT } else { 0u16 } }
         let ep = match Endpoint.new(id.clone(), cfg) { Some(e) => e, None => return Err(io("bind")) }
         let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
@@ -880,7 +883,9 @@ impl Node {
         match e {
             Event.Connected { peer, addr, kind, .. } => {
                 if kind.as_str() == "tsumugi" {
-                    self.peers.record_contact(&peer, format("{}.{}.{}.{}", addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3]).as_str(), None, MacSource.Measured, std.time.unix_ms())
+                    // 同じ LAN の相手なら、OS の近隣表から MAC アドレスを実測して記録する（PEER-06）
+                    let mac = if addr.is_private() { p2p_core.platform.neighbor_mac(addr.ip) } else { None }
+                    self.peers.record_contact(&peer, format("{}.{}.{}.{}", addr.ip[0], addr.ip[1], addr.ip[2], addr.ip[3]).as_str(), mac, MacSource.Measured, std.time.unix_ms())
                     let _ = self.peers.save()
                     // 公開中のアプリを知らせる
                     for p in self.pubs.clone().iter() {
@@ -896,6 +901,7 @@ impl Node {
             Event.Message { peer, ch, stream, data } => self.on_message(&peer, ch, stream, data.as_slice()),
             Event.ClockSkew { offset_ms, exceeded } => if exceeded { self.say(format("[warn] 時計が {} 秒ずれています。時計を合わせてください", offset_ms / 1000)) },
             Event.Relayed { bytes, .. } => { let _ = bytes }
+            Event.LanPeer { id, addr } => self.say(format("[lan] 同じ LAN に {} を見つけました（{}）", short(&id), addr.to_string())),
             _ => {}
         }
     }

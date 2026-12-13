@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """IPv6 の試験：2 台の Kura（QEMU）を仮想の Ethernet（-netdev socket）でつなぎ、近隣探索・UDP・TCP（200 KB）・リンクローカルを確かめる。
+あわせて IPv4 の同報による LAN 内の自動検出と、近隣表（/proc/net/arp）から相手の MAC アドレスが分かること（PEER-06）も確かめる。
 
     python3 kura/tests/net6/run.py
 
@@ -52,11 +53,12 @@ def main():
         print("ok   server up", flush=True)
         b = Proc("client", vm_cmd(tmp, "b", "52:54:00:12:34:58", "connect=127.0.0.1:%d" % port))
         m = b.expect(r"NET6: (PASS|FAIL)", 600)
+        ms = a.expect(r"NET6: lan-server=(true|false)", 60)
         for x in (a, b):
             x.dump()
-        if m.group(1) != "PASS":
+        if m.group(1) != "PASS" or ms.group(1) != "true":
             sys.exit("kura: IPv6 test FAILED")
-        print("kura: IPv6 test PASSED (neighbor discovery, UDP, TCP 200 KB, link-local between two Kura VMs)", flush=True)
+        print("kura: IPv6 test PASSED (neighbor discovery, UDP, TCP 200 KB, link-local, LAN broadcast discovery and ARP MAC between two Kura VMs)", flush=True)
     finally:
         for x in (a, b):
             if x:

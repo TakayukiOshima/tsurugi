@@ -524,7 +524,7 @@ def main():
             # 入力を待つようになったら、起動がうまくいったと TPM に記録する（KURA_CONFIRM_BOOT=1）
             vm.expect(r"kura_rt: boot confirmed \(slot A, minimum image version 1\)", 120)
             print("ok   tpm: disk key sealed by the TPM (device server), boot recorded in the TPM", flush=True)
-        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=os.path.join(ROOT, "packages"), NO_COLOR="1")
+        env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=os.path.join(ROOT, "packages"), NO_COLOR="1", TSUMUGI_LAN_PORT="0")
         home = os.path.join(tmp, "linux")
         script = os.path.join(tmp, "script.txt")
         write_script(script, [("x", "SAY x")])

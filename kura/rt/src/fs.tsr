@@ -198,6 +198,8 @@ fn super_malloc(n: usize) -> *mut u8 {
 @export
 extern "C" fn tsr_read_file(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8 {
     let p = path_of(path, path_len)
+    // 近隣表（Linux と同じ形。ネットワークを持つサーバだけが中身を持ち、子プロセスでは空）
+    if p.as_str() == "/proc/net/arp" { return out_bytes(kura_rt.netclient.arp_text().as_bytes(), out_len) }
     match fs().files.get(&p) { Some(d) => out_bytes(d.as_slice(), out_len), None => 0 as *mut u8 }
 }
 

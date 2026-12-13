@@ -13,10 +13,10 @@ Tsumugi の中核は Kura の上でも動きます（`kura/README.md` の「Kura
 | TPM の単調増加カウンター | M15（詳細設計書 10.3） | OS 更新で入れた最新の版を記録し、戻せない | ファイル（`core.update.Slots`） | TPM の NV のカウンター（TPM_NT_COUNTER）。ブートローダは「カウンター − 基準 + 1」より古い版を起動しない。起動を記録する（`kura_rt.tpm.confirm`、Tsumugi は `KURA_CONFIRM_BOOT=1` で初めて入力を待つとき）と、いま動いている版まで進む |
 | A 面・B 面の起動切り替え | M15 | 「次回だけ新しい面で起動」の印、起動失敗回数の記録、3 回で元の面に戻す | ファイル（同上） | ESP の `\kura\a\`・`\kura\b\` と TPM の NV の起動の状態。`kura_rt.tpm.set_trial` で次回から試す面を決め、ブートローダが回数を数え、3 回確認されなければ元の面に戻る。更新したイメージを ESP に書く処理はまだない |
 | UDP ソケット | p2p-core の platform | 非ブロッキングの送受信、待ち合わせ（poll 相当） | POSIX のソケット | kura_rt の POSIX 風ソケット（IPv4・IPv6、UDP・TCP、DNS。virtio-net はデバイスサーバ devd が MSI-X の割込みで扱い、フレームは共有のリングで受け渡す）。TLS 1.3・HTTP/1.1・HTTP/2・HTTP/3（QUIC）・WebSocket は p2p-core（Tsurugi で記述）で、CA の束はアプリに読むだけで渡す |
-| LAN 内の自動検出 | p2p-core の LanDiscovery | 同報（ブロードキャスト）の送受信 | UDP ブロードキャスト（ポート 47800） | 未（同報は送らない） |
+| LAN 内の自動検出 | p2p-core の LanDiscovery | 同報（ブロードキャスト）の送受信 | UDP ブロードキャスト（ポート 47800）。Tsumugi は同意ファイルがあれば既定で使う（`TSUMUGI_LAN_PORT` で変える、0 で使わない） | UDP の同報（255.255.255.255 と自分の /24 の .255）を Ethernet の同報で送り、同報宛ての UDP を受け取る（`kura/rt/src/netclient.tsr`。2 台の Kura の試験 `kura/tests/net6/run.py` で確認） |
 | 中核だけが描画できる画面領域 | M14（詳細設計書 11.2） | 権限の承認・開発者モード・更新の適用の画面は、アプリも AI シェルも描画できず、入力の合成もできない領域に出す | 端末に乱数の確認コードを出し、利用者に打ち込ませる | シリアルコンソール（確認コードの方式のまま） |
 | ベクトル命令（AVX2・AVX-512）、将来は GPU | M06 | 利用できる命令の情報とスレッド | スカラー実装（Tsurugi のコンパイラの最適化に任せる）。行列計算は CPU の数だけのスレッドに分ける | スカラー実装。行列計算は std.thread で複数のコアに分ける（policy の `threads = 15`。kura_rt のワーカー（追加の TCB）をコア 1 番から順に割り振り、CPU の数は `threads + 1` とコアの数の小さい方） |
-| 同一 LAN の MAC アドレスの実測 | M03 のピア情報（PEER-06） | 近隣表（ARP）の読み取り（中核のみ） | ユーザー空間では取得しない（記録の形式と期限の規則のみ実装） | 未 |
+| 同一 LAN の MAC アドレスの実測 | M03 のピア情報（PEER-06） | 近隣表（ARP）の読み取り（中核のみ） | `/proc/net/arp` を読み、接続したピアがプライベートアドレスなら MAC を記録する（`p2p_core.platform.neighbor_mac`） | 中核（ネットワークを持つサーバ）の ARP 表を `/proc/net/arp` と同じ形式で読める（`kura_rt.netclient.arp_text`）。子プロセスからは読めない（空） |
 
 Kura の上ではビルドできない（`tsr` がない）ため、アプリのビルドと AI 改修は接続中の Linux のノードに委譲します（配布チャネルの `D_BUILD`・`D_EDIT`、`apps/tsumugi/src/node.tsr`）。
 ビルドを頼むときは Kura 用の ELF も作ってもらい（`D_GET_FILE` で取り寄せ、SHA-256 を確かめる）、操作の呼出しはその ELF を子プロセスとして動かします。

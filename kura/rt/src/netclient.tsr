@@ -420,6 +420,36 @@ fn mac_of(ip: &[4]u8) -> Option[[6]u8] {
     None
 }
 
+/// 同報の宛先か（255.255.255.255 と、自分の /24 の .255）
+pub fn is_broadcast4(dst: &[4]u8) -> bool {
+    let n = nic()
+    (dst[0] == 255u8 && dst[1] == 255u8 && dst[2] == 255u8 && dst[3] == 255u8) || (dst[0] == n.ip[0] && dst[1] == n.ip[1] && dst[2] == n.ip[2] && dst[3] == 255u8)
+}
+
+/// 近隣表（ARP で分かった IPv4 のアドレスと MAC）。ネットワークを持つサーバ（中核）だけが読める
+pub fn arp_table() -> Vec[([4]u8, [6]u8)] { if kura_rt.netif.present() { nic().arp.clone() } else { Vec.new() } }
+
+/// 近隣表を Linux の /proc/net/arp と同じ形の文字列にする（p2p-core の neighbor_mac が読む）
+pub fn arp_text() -> String {
+    let mut s = String.from("IP address       HW type     Flags       HW address            Mask     Device\n")
+    for e in arp_table().iter() {
+        let a = format("{}.{}.{}.{}", e.0[0], e.0[1], e.0[2], e.0[3])
+        let mut pad = String.new()
+        let mut k = a.len()
+        while k < 17 { pad.push(' '); k += 1 }
+        s.push_str(format("{}{}0x1         0x2         {}     *        eth0\n", a, pad, fmt_mac(&e.1)).as_str())
+    }
+    s
+}
+
+/// IPv4 のアドレスを変える（試験で、同じ設定の 2 台に別のアドレスを付けるため）
+pub fn set_ipv4(ip4: [4]u8) {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    n.ip = ip4
+    kura_rt.netif.configure(ip4, n.ip6, n.ll6)
+}
+
 pub fn send(src_port: u16, dst: [16]u8, port: u16, data: &[]u8) -> bool {
     if !kura_rt.netif.present() { return false }
     let mut u = Vec.from_slice(&[(src_port >> 8) as u8, (src_port & 255u16) as u8, (port >> 8) as u8, (port & 255u16) as u8])
@@ -449,6 +479,8 @@ pub fn send_ip(dst: [16]u8, proto: u8, payload: &[]u8) -> bool {
     if !ip.is_v4(&dst) { send6(dst, proto, payload, 64u8); return true }
     let d4 = ip.to_v4(&dst)
     let pkt = ip_packet(&d4, proto, payload)
+    // 同報は ARP を使わず、Ethernet の同報で送る
+    if is_broadcast4(&d4) { let f = eth(&[255u8; 6], 2048u16, pkt.as_slice()); send_frame(f.as_slice()); return true }
     let hop = next_hop(&d4)
     match mac_of(&hop) {
         Some(m) => { let f = eth(&m, 2048u16, pkt.as_slice()); send_frame(f.as_slice()) }
@@ -635,7 +667,9 @@ fn handle(f: &[]u8) {
     let total = ((p[2] as usize) << 8) | (p[3] as usize)
     if (p[9] != 17u8 && p[9] != 6u8) || total > p.len() || ihl < 20 || total < ihl + 8 { return }
     let dst = [p[16], p[17], p[18], p[19]]
-    if dst != nic().ip { return }
+    // 自分宛てと同報（同報は UDP だけ）
+    let bcast = is_broadcast4(&dst)
+    if dst != nic().ip && !(bcast && p[9] == 17u8) { return }
     let src = [p[12], p[13], p[14], p[15]]
     if p[9] == 6u8 {
         if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((ip.v4(src), ip.v4(dst), Vec.from_slice(&p[ihl..total]))) }

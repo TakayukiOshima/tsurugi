@@ -659,6 +659,33 @@ impl KeyStore {
     }
 }
 
+// ---------------- 同じ LAN の MAC アドレス ----------------
+
+/// 近隣表（/proc/net/arp の形：IP、HW type、Flags、HW address、Mask、Device）から ip の MAC を探す。
+/// 解決済み（Flags の 0x2）で、全 0 でないものだけ
+pub fn parse_arp(text: &str, ip: [4]u8) -> Option[String] {
+    let want = format("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+    for line in text.lines() {
+        let cols: Vec[&str] = line.split_whitespace().to_vec()
+        if cols.len() < 4 || cols[0] != want.as_str() { continue }
+        let mut f = 0u64
+        for cb in cols[2].trim_start_matches("0x").as_bytes().iter() {
+            let c = *cb
+            let d = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else { 0u8 }
+            f = f * 16 + d as u64
+        }
+        let mac = cols[3].to_lowercase()
+        if f & 2 == 0 || mac.len() != 17 || mac.as_str() == "00:00:00:00:00:00" { continue }
+        return Some(mac)
+    }
+    None
+}
+
+/// 同じ LAN にいる相手の MAC アドレス（OS の近隣表から。Linux と Kura は /proc/net/arp。分からなければ None）
+pub fn neighbor_mac(ip: [4]u8) -> Option[String] {
+    match std.fs.read_to_string("/proc/net/arp") { Ok(t) => parse_arp(t.as_str(), ip), Err(_) => None }
+}
+
 // ---------------- LAN 内の自動検出 ----------------
 
 /// LAN 内の自動検出の既定ポート（UDP ブロードキャスト）
@@ -701,6 +728,15 @@ impl LanDiscovery {
         }
         out
     }
+}
+
+@test
+fn arp_table_lookup() {
+    let t = "IP address       HW type     Flags       HW address            Mask     Device\n10.0.2.2         0x1         0x2         52:55:0A:00:02:02     *        eth0\n10.0.2.9         0x1         0x0         00:00:00:00:00:00     *        eth0\n"
+    assert(parse_arp(t, [10u8, 0u8, 2u8, 2u8]) == Some(String.from("52:55:0a:00:02:02")))
+    assert(parse_arp(t, [10u8, 0u8, 2u8, 9u8]).is_none())
+    assert(parse_arp(t, [10u8, 0u8, 2u8, 3u8]).is_none())
+    assert(parse_arp("", [10u8, 0u8, 2u8, 2u8]).is_none())
 }
 
 @test

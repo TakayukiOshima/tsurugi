@@ -1,7 +1,13 @@
 //! IPv6 の試験。MAC の末尾が 0x57 の台がサーバ（UDP 7000 のエコーと TCP 7001 のエコー）、ほかの台がクライアント。
-//! アドレスは既定の fec0::/64 ＋ EUI-64（MAC から）なので、相手のアドレスは MAC から分かる
+//! アドレスは既定の fec0::/64 ＋ EUI-64（MAC から）なので、相手のアドレスは MAC から分かる。
+//! IPv4 は MAC の末尾をアドレスの末尾にし（10.0.2.87 と 10.0.2.88）、LAN 内の自動検出（UDP の同報）と、
+//! 近隣表（/proc/net/arp）から相手の MAC アドレスが分かることも確かめる
 
-use p2p_core.platform.{Addr, SocketAddr6, UdpSocket, TcpListener, TcpStream}
+use p2p_core.platform.{Addr, SocketAddr, SocketAddr6, UdpSocket, TcpListener, TcpStream, LanDiscovery, neighbor_mac}
+
+const LAN_PORT: u16 = 47800
+
+fn mac_str(m: [6]u8) -> String { kura_rt.netclient.fmt_mac(&m) }
 
 fn eui(prefix: [8]u8, mac: [6]u8) -> [16]u8 {
     [prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7], mac[0] ^ 2u8, mac[1], mac[2], 255u8, 254u8, mac[3], mac[4], mac[5]]
@@ -10,8 +16,25 @@ fn eui(prefix: [8]u8, mac: [6]u8) -> [16]u8 {
 fn server() {
     let u = UdpSocket.bind_addr(Addr.V6(SocketAddr6.any(7000))).unwrap()
     let l = TcpListener.bind(Addr.V6(SocketAddr6.any(7001))).unwrap()
+    let lan = LanDiscovery.open(LAN_PORT)
+    let u4 = UdpSocket.bind(SocketAddr.any(7002)).unwrap()
     println("NET6: server ready")
     loop {
+        // 同報の告知に同報で答える（相手のアドレスは知らない）
+        for (from, data) in lan.poll().into_iter() {
+            if data == Vec.from_slice(b"lan-client") { println("NET6: lan announce from {}", from.to_string()); lan.announce(b"lan-server") }
+        }
+        // 告知で見つけた相手からの直接の UDP：近隣表に相手の MAC があるか
+        let mut b4 = Vec.new()
+        match u4.try_recv(&mut b4) {
+            Some(from) => {
+                let mac = neighbor_mac(from.ip)
+                let want = mac_str([0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x58u8])
+                println("NET6: lan-server={} (client {} mac {})", mac == Some(want.clone()), from.to_string(), mac.unwrap_or(String.from("?")))
+                let _ = u4.send_to(b"lan-ok", &from)
+            }
+            None => {}
+        }
         let mut buf = Vec.new()
         match u.try_recv_addr(&mut buf) {
             Some(from) => { let mut r = Vec.from_slice(b"echo:"); r.extend_from_slice(buf.as_slice()); let _ = u.send_to_addr(r.as_slice(), &from); println("NET6: udp from {}", from.to_string()) }
@@ -44,6 +67,36 @@ fn udp_request(to: &Addr, msg: &[]u8) -> Option[Vec[u8]] {
     None
 }
 
+/// LAN 内の自動検出で相手を見つけ、直接の UDP のあと近隣表に相手の MAC があるか
+fn lan_client(peer_mac: [6]u8) -> bool {
+    let lan = LanDiscovery.open(LAN_PORT)
+    let end = std.time.unix_ms() + 60000
+    let mut found: Option[SocketAddr] = None
+    while std.time.unix_ms() < end && found.is_none() {
+        lan.announce(b"lan-client")
+        let t = std.time.unix_ms() + 500
+        while std.time.unix_ms() < t && found.is_none() {
+            for (from, data) in lan.poll().into_iter() { if data == Vec.from_slice(b"lan-server") && from.ip != [127u8, 0u8, 0u8, 1u8] { found = Some(from) } }
+            std.thread.sleep_ms(20)
+        }
+    }
+    let srv = match found { Some(f) => f, None => { println("NET6: no lan announce"); return false } }
+    println("NET6: lan peer at {}", srv.to_string())
+    let s = UdpSocket.bind(SocketAddr.any(0)).unwrap()
+    let to = SocketAddr.new(srv.ip, 7002)
+    let mut ok = false
+    let end2 = std.time.unix_ms() + 30000
+    while std.time.unix_ms() < end2 && !ok {
+        let _ = s.send_to(b"hello", &to)
+        let _ = s.wait(500)
+        let mut b = Vec.new()
+        match s.try_recv(&mut b) { Some(_) => ok = b == Vec.from_slice(b"lan-ok"), None => {} }
+    }
+    let mac = neighbor_mac(srv.ip)
+    println("NET6: lan reply={} neighbor mac {}", ok, mac.clone().unwrap_or(String.from("?")))
+    ok && mac == Some(mac_str(peer_mac))
+}
+
 fn client(peer_mac: [6]u8) {
     let global = eui([254u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
     let link = eui([254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
@@ -67,11 +120,14 @@ fn client(peer_mac: [6]u8) {
             None => {}
         }
     }
-    println("NET6: udp={} link-local={} tcp(200000)={}", ok_udp, ok_ll, ok_tcp)
-    println("NET6: {}", if ok_udp && ok_ll && ok_tcp { "PASS" } else { "FAIL" })
+    let ok_lan = lan_client(peer_mac)
+    println("NET6: udp={} link-local={} tcp(200000)={} lan+mac={}", ok_udp, ok_ll, ok_tcp, ok_lan)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_lan { "PASS" } else { "FAIL" })
 }
 
 fn main() {
     let mac = kura_rt.netclient.mac()
+    // 2 台に別の IPv4 のアドレスを付ける（設定は同じなので MAC の末尾から）
+    kura_rt.netclient.set_ipv4([10u8, 0u8, 2u8, mac[5]])
     if mac[5] == 87u8 { server() } else { client([mac[0], mac[1], mac[2], mac[3], mac[4], 87u8]) }
 }
