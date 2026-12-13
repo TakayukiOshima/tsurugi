@@ -120,6 +120,13 @@ pub const L_TCB_WRITE_REGISTERS: u64 = 0x23
 pub const L_TCB_READ_REGISTERS: u64 = 0x24
 pub const L_TCB_RESUME_SUSPEND: u64 = 0x25
 pub const L_TCB_BIND_NOTIFICATION: u64 = 0x26
+/// スレッドの FS ベース（MR0。ユーザの正規のアドレス）。Linux のプログラムの TLS（arch_prctl(ARCH_SET_FS)）に使う
+pub const L_TCB_SET_FS_BASE: u64 = 0x27
+/// スレッドの syscall の扱い（MR0：ABI_KURA か ABI_LINUX）
+pub const L_TCB_SET_ABI: u64 = 0x28
+pub const ABI_KURA: u64 = 0
+/// Linux の ABI：syscall 命令をカーネルは解釈せず、L_FAULT_LINUX_SYSCALL のフォールトとして fault_handler に送る
+pub const ABI_LINUX: u64 = 1
 pub const L_SC_CONFIGURE: u64 = 0x30
 pub const L_SC_BIND: u64 = 0x31
 pub const L_FRAME_MAP: u64 = 0x40
@@ -146,6 +153,9 @@ pub const L_FAULT_INVALID_OP: u64 = 0xF03
 pub const L_FAULT_DIVIDE: u64 = 0xF04
 pub const L_FAULT_OTHER: u64 = 0xF05
 pub const L_FAULT_BAD_SYSCALL: u64 = 0xF06
+/// Linux の ABI のスレッドの syscall（MR0 = rax（番号）、MR1〜6 = rdi・rsi・rdx・r10・r8・r9、MR7 = rip、MR8 = rsp、長さ 9）。
+/// これへの返信は、返信の MR0 をスレッドの rax にするだけで、ほかのレジスタは変えない（syscall 命令の次から続ける）
+pub const L_FAULT_LINUX_SYSCALL: u64 = 0xF07
 
 // ---------------- メッセージタグ（2.2） ----------------
 pub const MSG_MAX_LEN: u64 = 120

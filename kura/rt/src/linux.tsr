@@ -1,0 +1,1232 @@
+//! Linux 互換レイヤ（FR-25）：Linux の静的な ELF（x86-64）を、そのまま子プロセスとして動かす。
+//!
+//! 子のスレッドは Linux の ABI（kura_abi.ABI_LINUX）にする。子が syscall 命令を実行すると、カーネルは解釈せずに
+//! L_FAULT_LINUX_SYSCALL のフォールト（番号・6 つの引数・rip・rsp）として親（このランタイムを使うサーバ）に送る。
+//! 親はここで Linux の syscall を代わりに行い、返信の MR0 が子の rax になる（ほかのレジスタは変わらない）。
+//!
+//! 子の空間（ゲストのアドレス、1 TiB 未満）：
+//! - ELF の LOAD（4 KiB の Frame。ページごとに R・RX・RW、W と X の両方は断る）。PIE は PIE_BASE に置く。動的リンクは断る
+//! - brk の領域（ELF の後ろの 2 MiB 境界から）と mmap の領域（MMAP_BASE から）：2 MiB の Frame を必要になったときに足す
+//! - スタック（STACK_TOP の下 8 MiB）：引数・環境変数・補助ベクタ（AT_PHDR・AT_RANDOM など）を Linux と同じ形で置く
+//! 子のページはすべて親の空間にも写す（親の位置 = mirror + ゲストのアドレス）ので、親はそのまま読み書きできる。
+//! ゲストのアドレスは写した範囲の中かを必ず確かめる（外なら -EFAULT）。
+//!
+//! ファイルは親の RAM のファイルシステム（fs.tsr）を使う。読み書きできるのは作業ディレクトリと環境変数で渡した
+//! ディレクトリの下だけ、読むだけなのは環境変数で渡したファイル（Kura の子プロセスと同じ規則）。/dev/null・/dev/urandom もある。
+//! ソケットは親のソケット（sock.tsr）を使い、外部通信の宛先は KURA_NET で許したものだけ（spawn.kura_rt.spawn.NetProxy と同じ検査）。
+//! 待つ syscall（ソケットの read・accept、poll・epoll_wait・nanosleep）は返信を遅らせて、親が繰り返し試す。
+//! スレッド（clone）・シグナルの配送・fork/exec・io_uring はまだない（-ENOSYS）。
+
+use kura_libos.{inv, server, sys, io}
+use kura_abi
+use kura_abi.elf
+use kura_rt.fs
+use kura_rt.dev
+
+/// ゲストのアドレスの上限（1 TiB）
+pub const GUEST_LIMIT: u64 = 0x0000_0100_0000_0000
+pub const STACK_TOP: u64 = 0x0000_00FF_FFE0_0000
+const STACK_FRAMES: u64 = 4
+pub const MMAP_BASE: u64 = 0x0000_0080_0000_0000
+pub const PIE_BASE: u64 = 0x0000_0055_5555_0000
+const BLOCK: u64 = 2097152
+/// 標準出力・標準エラー出力をためる上限
+const OUT_MAX: usize = 4194304
+const MAX_FDS: usize = 256
+pub const TID: u64 = 100
+
+// errno
+const EPERM: i64 = 1
+const ENOENT: i64 = 2
+const EBADF: i64 = 9
+const EAGAIN: i64 = 11
+const ENOMEM: i64 = 12
+const EACCES: i64 = 13
+const EFAULT: i64 = 14
+const EEXIST: i64 = 17
+const ENOTDIR: i64 = 20
+const EISDIR: i64 = 21
+const EINVAL: i64 = 22
+const EMFILE: i64 = 24
+const ENOTTY: i64 = 25
+const ESPIPE: i64 = 29
+const ERANGE: i64 = 34
+const ENOSYS: i64 = 38
+const ENOTEMPTY: i64 = 39
+const ENOTSOCK: i64 = 88
+const EAFNOSUPPORT: i64 = 97
+const EADDRINUSE: i64 = 98
+const ECONNRESET: i64 = 104
+const ENOTCONN: i64 = 107
+const ECONNREFUSED: i64 = 111
+
+// 開いたものの種類
+const K_FREE: u8 = 0
+const K_STDIN: u8 = 1
+const K_STDOUT: u8 = 2
+const K_STDERR: u8 = 3
+const K_FILE: u8 = 4
+const K_DIR: u8 = 5
+const K_SOCK: u8 = 6
+const K_EPOLL: u8 = 7
+const K_NULL: u8 = 8
+const K_RANDOM: u8 = 9
+
+/// 開いたもの（ファイル・ディレクトリ・ソケットなど）
+struct F {
+    kind: u8
+    path: String
+    data: Vec[u8]
+    pos: u64
+    write: bool
+    append: bool
+    dirty: bool
+    nonblock: bool
+    /// ソケット：親の fd と種類
+    pfd: i32
+    stream: bool
+    ents: Vec[(String, bool)]
+    /// epoll：(fd, events, data)
+    ep: Vec[(i32, u32, u64)]
+}
+
+fn f_new(kind: u8) -> F {
+    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new() }
+}
+
+fn f_copy(f: &F) -> F {
+    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone() }
+}
+
+/// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
+pub enum Act { Ret(i64), Block, Exit(i32) }
+
+/// Linux のプロセス（1 スレッド）
+pub struct Proc {
+    pub b: kura_rt.spawn.Builder
+    vs: u64
+    tcb: u64
+    mirror: u64
+    /// 写したゲストの範囲 [始め, 終わり)
+    ranges: Vec[(u64, u64)]
+    frames_left: u64
+    brk_start: u64
+    brk: u64
+    brk_mapped: u64
+    mmap_next: u64
+    mmap_end: u64
+    /// munmap した範囲（使い直す）
+    free: Vec[(u64, u64)]
+    fs_base: u64
+    fds: Vec[F]
+    cwd: String
+    rw: Vec[String]
+    ro: Vec[String]
+    stdin: Vec[u8]
+    stdin_pos: usize
+    pub out: Vec[u8]
+    pub err: Vec[u8]
+    /// 待っている syscall と期限（0 は期限なし）
+    pub pending: Option[[9]u64]
+    deadline: u64
+    told: Vec[u64]
+    exe: String
+    pub count: u64
+}
+
+fn align_up(x: u64, a: u64) -> u64 { (x + a - 1) & !(a - 1) }
+
+fn rdrand() -> u64 {
+    // SAFETY: rdrand は乱数を返すだけ（失敗したらやり直す）
+    unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
+}
+
+/// Linux の ELF か：Kura の ELF は LOAD だけを持つ。Linux のリンカは GNU_STACK・NOTE・TLS・INTERP なども出す
+pub fn is_linux_elf(img: &[]u8) -> bool {
+    let el = match elf.parse(img) { Some(e) => e, None => return false }
+    let mut i = 0u64
+    while i < el.phnum {
+        match elf.phdr(img, &el, i) {
+            Some(p) => if p.kind == 0x6474e551u32 || p.kind == 3u32 || p.kind == 4u32 || p.kind == 7u32 || p.kind == 6u32 { return true },
+            None => return false,
+        }
+        i += 1
+    }
+    false
+}
+
+impl Proc {
+    /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
+    pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
+        let mut p = Proc { b: b, vs: vs, tcb: tcb, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+            free: Vec.new(), fs_base: 0, fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), pending: None, deadline: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
+        p.fds.push(f_new(K_STDIN))
+        p.fds.push(f_new(K_STDOUT))
+        p.fds.push(f_new(K_STDERR))
+        match p.load_elf(img, args, env) {
+            Some((entry, sp)) => Ok((p, entry, sp)),
+            None => Err(p.b),
+        }
+    }
+
+    fn load_elf(&mut self, img: &[]u8, args: &Vec[String], env: &Vec[String]) -> Option[(u64, u64)] {
+        let el = elf.parse(img)?
+        let et = (img[16] as u16) | ((img[17] as u16) << 8)
+        let bias = if et == 3u16 { PIE_BASE } else { 0 }
+        // ページごとの権限（R = 4、W = 2、X = 1 の和）
+        let mut pages: Vec[(u64, u32)] = Vec.new()
+        let mut phdr_va = 0u64
+        let mut max_end = 0u64
+        let mut i = 0u64
+        while i < el.phnum {
+            let ph = elf.phdr(img, &el, i)?
+            if ph.kind == 3u32 { io.puts("kura_rt: linux: dynamically linked programs are not supported\n"); return None }
+            if ph.kind == 6u32 { phdr_va = ph.vaddr + bias }
+            if ph.kind == elf.PT_LOAD && ph.memsz > 0 {
+                let lo = (ph.vaddr + bias) & !4095
+                let hi = align_up(ph.vaddr + bias + ph.memsz, 4096)
+                if lo < 0x10000 || hi > MMAP_BASE { return None }
+                if hi > max_end { max_end = hi }
+                if phdr_va == 0 && el.phoff >= ph.offset && el.phoff < ph.offset + ph.filesz { phdr_va = ph.vaddr + bias + (el.phoff - ph.offset) }
+                let mut va = lo
+                while va < hi {
+                    let mut found = false
+                    for pg in pages.iter_mut() { if pg.0 == va { pg.1 = pg.1 | ph.flags; found = true } }
+                    if !found { pages.push((va, ph.flags)) }
+                    va += 4096
+                }
+            }
+            i += 1
+        }
+        if pages.is_empty() || pages.len() > 4096 { return None }
+        for pg in pages.iter() {
+            let w = pg.1 & elf.PF_W != 0u32
+            let x = pg.1 & elf.PF_X != 0u32
+            if w && x { io.puts("kura_rt: linux: a page is both writable and executable (W^X)\n"); return None }
+            let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
+            let f = self.b.make(kura_abi.OBJ_FRAME, 12)
+            self.b.map(f, self.vs, pg.0, perm)
+            if !self.mirror_map(f, pg.0) { return None }
+            self.add_range(pg.0, pg.0 + 4096)
+        }
+        if !self.b.ok { return None }
+        // ファイルの中身を写す（bss は Frame が 0 なので何もしない）
+        i = 0
+        while i < el.phnum {
+            let ph = elf.phdr(img, &el, i)?
+            if ph.kind == elf.PT_LOAD && ph.filesz > 0 {
+                let s = ph.offset as usize
+                let n = ph.filesz as usize
+                // SAFETY: 写した範囲（上で add_range したページ）への書込み
+                unsafe { std.intrinsics.copy_nonoverlapping(img[s..s + n].as_ptr(), (self.mirror + ph.vaddr + bias) as *mut u8, n) }
+            }
+            i += 1
+        }
+        self.brk_start = align_up(max_end, BLOCK)
+        self.brk = self.brk_start
+        self.brk_mapped = self.brk_start
+        // スタック
+        let mut k = 0u64
+        while k < STACK_FRAMES {
+            let va = STACK_TOP - (k + 1) * BLOCK
+            let f = self.b.make(kura_abi.OBJ_FRAME, 21)
+            self.b.map(f, self.vs, va, kura_abi.MAP_RW)
+            if !self.mirror_map(f, va) { return None }
+            k += 1
+        }
+        self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
+        if !self.b.ok { return None }
+        let sp = self.build_stack(args, env, el.entry + bias, phdr_va, el.phnum)?
+        Some((el.entry + bias, sp))
+    }
+
+    /// 子の Frame を親の空間にも写す
+    fn mirror_map(&mut self, frame: u64, va: u64) -> bool {
+        let c = self.b.take()
+        if inv.copy(server.S_CNODE, c, server.S_CNODE, frame, kura_abi.R_ALL) != kura_abi.OK { return false }
+        dev.map_at(c, self.mirror + va, kura_abi.MAP_RW)
+    }
+
+    fn add_range(&mut self, a: u64, e: u64) {
+        for r in self.ranges.iter_mut() { if r.1 == a { r.1 = e; return }; if r.0 == e { r.0 = a; return } }
+        self.ranges.push((a, e))
+    }
+
+    /// [a, a+n) がすべて写した範囲か
+    fn ok(&self, a: u64, n: u64) -> bool {
+        if a >= GUEST_LIMIT || n > GUEST_LIMIT || a + n > GUEST_LIMIT { return false }
+        let end = a + n
+        let mut cur = a
+        let mut rounds = 0
+        while cur < end && rounds < 64 {
+            let mut hit = false
+            for r in self.ranges.iter() { if r.0 <= cur && cur < r.1 { cur = r.1; hit = true; break } }
+            if !hit { return false }
+            rounds += 1
+        }
+        cur >= end
+    }
+
+    fn rd(&self, a: u64, n: u64) -> Option[Vec[u8]] {
+        if n == 0 { return Some(Vec.new()) }
+        if !self.ok(a, n) { return None }
+        // SAFETY: ok で写した範囲と確かめた
+        Some(Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + a) as *const u8, n as usize) }))
+    }
+    fn wr(&self, a: u64, d: &[]u8) -> bool {
+        if d.is_empty() { return true }
+        if !self.ok(a, d.len() as u64) { return false }
+        // SAFETY: 同上
+        unsafe { std.intrinsics.copy_nonoverlapping(d.as_ptr(), (self.mirror + a) as *mut u8, d.len()) }
+        true
+    }
+    fn rd64(&self, a: u64) -> Option[u64] {
+        if !self.ok(a, 8) { return None }
+        let b = self.rd(a, 8)?
+        let mut v = 0u64
+        let mut k = 0usize
+        while k < 8 { v = v | ((b[k] as u64) << (8 * k as u64)); k += 1 }
+        Some(v)
+    }
+    fn wr64(&self, a: u64, v: u64) -> bool { self.wr(a, &le64(v)) }
+    fn wr32(&self, a: u64, v: u32) -> bool { self.wr(a, &[v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]) }
+    fn rd32(&self, a: u64) -> Option[u32] { let v = self.rd(a, 4)?; Some((v[0] as u32) | ((v[1] as u32) << 8) | ((v[2] as u32) << 16) | ((v[3] as u32) << 24)) }
+    /// NUL で終わる文字列（最大 4096 バイト）
+    fn cstr(&self, a: u64) -> Option[String] {
+        let mut out = Vec.new()
+        let mut p = a
+        while out.len() < 4096 {
+            if !self.ok(p, 1) { return None }
+            // SAFETY: 同上
+            let c = unsafe { *((self.mirror + p) as *const u8) }
+            if c == 0u8 { return Some(String.from_utf8_lossy(out.as_slice())) }
+            out.push(c)
+            p += 1
+        }
+        None
+    }
+
+    /// Linux と同じ形の最初のスタック：argc、argv、NULL、envp、NULL、補助ベクタ、そして文字列
+    fn build_stack(&mut self, args: &Vec[String], env: &Vec[String], entry: u64, phdr: u64, phnum: u64) -> Option[u64] {
+        let mut sp = STACK_TOP - 64
+        let exe = self.exe.clone()
+        let execfn = self.push_str(&mut sp, exe.as_bytes())
+        let platform = self.push_str(&mut sp, "x86_64".as_bytes())
+        let mut argv = Vec.new()
+        for a in args.iter() { argv.push(self.push_str(&mut sp, a.as_bytes())) }
+        let mut envp = Vec.new()
+        for e in env.iter() { envp.push(self.push_str(&mut sp, e.as_bytes())) }
+        sp &= !15
+        sp -= 16
+        let random = sp
+        let mut rb = Vec.new()
+        rb.extend_from_slice(&le64(rdrand()))
+        rb.extend_from_slice(&le64(rdrand()))
+        let _ = self.wr(random, rb.as_slice())
+        let aux: Vec[(u64, u64)] = Vec.from_slice(&[(3, phdr), (4, 56), (5, phnum), (6, 4096), (7, 0), (8, 0), (9, entry), (11, 1000), (12, 1000), (13, 1000), (14, 1000),
+            (15, platform), (16, 0), (17, 100), (23, 0), (25, random), (26, 0), (31, execfn), (0, 0)])
+        let words = 1 + argv.len() + 1 + envp.len() + 1 + aux.len() * 2
+        sp -= (words * 8) as u64
+        sp &= !15
+        let mut w = sp
+        let _ = self.wr64(w, args.len() as u64); w += 8
+        for a in argv.iter() { let _ = self.wr64(w, *a); w += 8 }
+        let _ = self.wr64(w, 0); w += 8
+        for e in envp.iter() { let _ = self.wr64(w, *e); w += 8 }
+        let _ = self.wr64(w, 0); w += 8
+        for x in aux.iter() { let _ = self.wr64(w, x.0); let _ = self.wr64(w + 8, x.1); w += 16 }
+        if !self.ok(sp, w - sp) { return None }
+        Some(sp)
+    }
+
+    fn push_str(&self, sp: &mut u64, s: &[]u8) -> u64 {
+        *sp -= (s.len() + 1) as u64
+        let a = *sp
+        let _ = self.wr(a, s)
+        let _ = self.wr(a + s.len() as u64, &[0u8])
+        a
+    }
+
+    // ---------------- メモリ ----------------
+
+    /// [a, e) を 2 MiB の Frame で裏付ける（まだのブロックだけ）
+    fn back(&mut self, a: u64, e: u64) -> bool {
+        let mut blk = a & !(BLOCK - 1)
+        while blk < e {
+            if !self.ok(blk, 1) {
+                if self.frames_left == 0 { return false }
+                let f = self.b.make(kura_abi.OBJ_FRAME, 21)
+                self.b.map(f, self.vs, blk, kura_abi.MAP_RW)
+                if !self.b.ok || !self.mirror_map(f, blk) { self.b.ok = true; return false }
+                self.frames_left -= 1
+                self.add_range(blk, blk + BLOCK)
+            }
+            blk += BLOCK
+        }
+        true
+    }
+
+    fn zero(&self, a: u64, n: u64) {
+        if n == 0 || !self.ok(a, n) { return }
+        // SAFETY: 写した範囲
+        let d = unsafe { std.intrinsics.slice_from_raw_parts_mut((self.mirror + a) as *mut u8, n as usize) }
+        let mut k = 0usize
+        while k < d.len() { d[k] = 0u8; k += 1 }
+    }
+
+    fn sys_brk(&mut self, want: u64) -> i64 {
+        if want < self.brk_start || want >= MMAP_BASE { return self.brk as i64 }
+        if want > self.brk {
+            if !self.back(self.brk, want) { return self.brk as i64 }
+        } else {
+            // 縮めた分は 0 にする（伸ばし直したとき 0 で見えるように。malloc は前提にする）
+            self.zero(want, self.brk - want)
+        }
+        self.brk = want
+        self.brk as i64
+    }
+
+    fn sys_mmap(&mut self, addr: u64, len: u64, flags: u64, fd: i64, off: u64) -> i64 {
+        if len == 0 || len > GUEST_LIMIT { return -EINVAL }
+        let n = align_up(len, 4096)
+        let anon = flags & 0x20 != 0
+        let fixed = flags & 0x10 != 0
+        let mut at = 0u64
+        if fixed {
+            // 自分で前に取った範囲の上に重ねるときだけ（0 にして返す）
+            if addr & 4095 != 0 || !self.ok(addr, n) { return -ENOMEM }
+            at = addr
+            self.zero(at, n)
+        } else {
+            // munmap した範囲を先に使う
+            let mut k = 0usize
+            while k < self.free.len() {
+                let (a, e) = self.free[k]
+                if e - a >= n {
+                    at = a
+                    if e - a == n { let _ = self.free.remove(k) } else { self.free[k] = (a + n, e) }
+                    self.zero(at, n)
+                    break
+                }
+                k += 1
+            }
+            if at == 0 {
+                if self.mmap_next + n > self.mmap_end { return -ENOMEM }
+                if !self.back(self.mmap_next, self.mmap_next + n) { return -ENOMEM }
+                at = self.mmap_next
+                self.mmap_next += n
+            }
+        }
+        if !anon {
+            // ファイルの写像：中身を写す（書いても元のファイルは変わらない）
+            let i = fd as usize
+            if fd < 0 || i >= self.fds.len() || self.fds[i].kind != K_FILE { return -EBADF }
+            let d = &self.fds[i].data
+            if off < d.len() as u64 {
+                let m = if (d.len() as u64 - off) < len { d.len() as u64 - off } else { len }
+                let part = Vec.from_slice(&d.as_slice()[off as usize..(off + m) as usize])
+                let _ = self.wr(at, part.as_slice())
+            }
+        }
+        at as i64
+    }
+
+    fn sys_munmap(&mut self, a: u64, len: u64) -> i64 {
+        if a & 4095 != 0 { return -EINVAL }
+        let n = align_up(len, 4096)
+        // mmap の領域の中だけを使い直す（ELF・スタックは外さない）
+        if a >= MMAP_BASE && a + n <= self.mmap_next {
+            let mut merged = false
+            for r in self.free.iter_mut() { if r.1 == a { r.1 = a + n; merged = true; break }; if r.0 == a + n { r.0 = a; merged = true; break } }
+            if !merged && self.free.len() < 1024 { self.free.push((a, a + n)) }
+        }
+        0
+    }
+
+    // ---------------- ファイル ----------------
+
+    fn alloc_fd(&mut self, f: F, min: usize) -> i64 {
+        let mut i = min
+        while i < self.fds.len() { if self.fds[i].kind == K_FREE { self.fds[i] = f; return i as i64 }; i += 1 }
+        while self.fds.len() < min { self.fds.push(f_new(K_FREE)) }
+        if self.fds.len() >= MAX_FDS { return -EMFILE }
+        self.fds.push(f)
+        (self.fds.len() - 1) as i64
+    }
+
+    fn fdi(&self, fd: u64) -> Option[usize] {
+        let i = fd as i64
+        if i < 0 || i as usize >= self.fds.len() || self.fds[i as usize].kind == K_FREE { None } else { Some(i as usize) }
+    }
+
+    /// dirfd を基準にした絶対パス
+    fn path_at(&self, dirfd: u64, p: &str) -> Option[String] {
+        if p.starts_with("/") { return Some(fs.norm(p)) }
+        let d = dirfd as i64 as i32
+        if d == -100 { return Some(fs.norm(format("{}/{}", self.cwd, p).as_str())) }
+        let i = self.fdi(dirfd)?
+        if self.fds[i].kind != K_DIR { return None }
+        Some(fs.norm(format("{}/{}", self.fds[i].path, p).as_str()))
+    }
+
+    fn under(p: &str, dirs: &Vec[String]) -> bool {
+        for d in dirs.iter() { if p == d.as_str() || p.starts_with(format("{}/", d).as_str()) || d.as_str() == "/" { return true } }
+        false
+    }
+    fn may_read(&self, p: &str) -> bool { Proc.under(p, &self.rw) || self.ro.contains(&String.from(p)) || p == "/" }
+    fn may_write(&self, p: &str) -> bool { Proc.under(p, &self.rw) }
+
+    fn entries(p: &str) -> Vec[(String, bool)] {
+        let mut v: Vec[(String, bool)] = Vec.new()
+        for e in fs.entries(p).into_iter() { v.push(e) }
+        v
+    }
+
+    fn sys_open(&mut self, dirfd: u64, pa: u64, flags: u64) -> i64 {
+        let raw = match self.cstr(pa) { Some(s) => s, None => return -EFAULT }
+        let p = match self.path_at(dirfd, raw.as_str()) { Some(p) => p, None => return -EBADF }
+        if p.as_str() == "/dev/null" { return self.alloc_fd(f_new(K_NULL), 0) }
+        if p.as_str() == "/dev/urandom" || p.as_str() == "/dev/random" { return self.alloc_fd(f_new(K_RANDOM), 0) }
+        let acc = flags & 3
+        let create = flags & 0x40 != 0
+        let excl = flags & 0x80 != 0
+        let trunc = flags & 0x200 != 0
+        let want_dir = flags & 0x10000 != 0
+        let writing = acc != 0 || create || trunc
+        if fs.is_dir(p.as_str()) {
+            if writing { return -EISDIR }
+            if !self.may_read(p.as_str()) && !Proc.under(p.as_str(), &self.ro) { return -EACCES }
+            let mut f = f_new(K_DIR)
+            f.path = p.clone()
+            f.ents = Proc.entries(p.as_str())
+            return self.alloc_fd(f, 0)
+        }
+        if want_dir { return if fs.read(p.as_str()).is_some() { -ENOTDIR } else { -ENOENT } }
+        let exists = fs.read(p.as_str()).is_some()
+        if writing && !self.may_write(p.as_str()) { return if exists || !create { -EACCES } else { -EACCES } }
+        if !writing && !self.may_read(p.as_str()) { return -ENOENT }
+        if exists && create && excl { return -EEXIST }
+        if !exists && !create { return -ENOENT }
+        if !exists {
+            let par = match p.rfind("/") { Some(i) => if i == 0 { String.from("/") } else { String.from(p.slice(0, i)) }, None => String.from("/") }
+            if !fs.is_dir(par.as_str()) { return -ENOENT }
+        }
+        let mut f = f_new(K_FILE)
+        f.path = p.clone()
+        f.data = if exists && !trunc { fs.read(p.as_str()).unwrap_or(Vec.new()) } else { Vec.new() }
+        f.write = acc != 0
+        f.append = flags & 0x400 != 0
+        f.dirty = !exists || trunc
+        f.nonblock = flags & 0x800 != 0
+        let r = self.alloc_fd(f, 0)
+        if r >= 0 && !exists { fs.put(p.as_str(), &[]) }
+        r
+    }
+
+    fn flush(&mut self, i: usize) {
+        if self.fds[i].kind == K_FILE && self.fds[i].dirty {
+            let p = self.fds[i].path.clone()
+            fs.put(p.as_str(), self.fds[i].data.as_slice())
+            self.fds[i].dirty = false
+        }
+    }
+
+    /// 終わるとき：書いたファイルを記録し、ソケットを閉じる
+    pub fn close_all(&mut self, proxy: &mut kura_rt.spawn.NetProxy) {
+        let mut i = 0usize
+        while i < self.fds.len() { let _ = self.sys_close(i as u64, proxy); i += 1 }
+    }
+
+    fn sys_close(&mut self, fd: u64, proxy: &mut kura_rt.spawn.NetProxy) -> i64 {
+        let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
+        self.flush(i)
+        if self.fds[i].kind == K_SOCK {
+            let pfd = self.fds[i].pfd
+            // dup した fd がほかになければ、親のソケットを閉じる
+            let mut others = false
+            let mut k = 0usize
+            while k < self.fds.len() { if k != i && self.fds[k].kind == K_SOCK && self.fds[k].pfd == pfd { others = true }; k += 1 }
+            if !others {
+                let _ = kura_rt.sock.p_close(pfd)
+                let mut j = 0usize
+                while j < proxy.fds.len() { if proxy.fds[j] == pfd { let _ = proxy.fds.remove(j) } else { j += 1 } }
+            }
+        }
+        self.fds[i] = f_new(K_FREE)
+        0
+    }
+
+    fn stat_buf(&self, path: &str, kind: u8, size: u64) -> Vec[u8] {
+        let mut b = Vec.new()
+        let mut h = 1469598103934665603u64
+        for c in path.as_bytes().iter() { h = (h ^ (*c as u64)).wrapping_mul(1099511628211) }
+        let mode: u64 = if kind == K_DIR { 0o040755 } else if kind == K_FILE { 0o100755 } else if kind == K_SOCK { 0o140777 } else { 0o020666 }
+        let now = kura_rt.sys.realtime_ns()
+        b.extend_from_slice(&le64(1))
+        b.extend_from_slice(&le64(h))
+        b.extend_from_slice(&le64(1))
+        b.extend_from_slice(&le32(mode as u32))
+        b.extend_from_slice(&le32(1000))
+        b.extend_from_slice(&le32(1000))
+        b.extend_from_slice(&le32(0))
+        b.extend_from_slice(&le64(0))
+        b.extend_from_slice(&le64(size))
+        b.extend_from_slice(&le64(4096))
+        b.extend_from_slice(&le64((size + 511) / 512))
+        let mut t = 0
+        while t < 3 { b.extend_from_slice(&le64(now / 1000000000)); b.extend_from_slice(&le64(now % 1000000000)); t += 1 }
+        while b.len() < 144 { b.push(0u8) }
+        b
+    }
+
+    fn stat_path(&self, p: &str) -> Option[Vec[u8]] {
+        if p == "/dev/null" || p == "/dev/urandom" { return Some(self.stat_buf(p, K_NULL, 0)) }
+        if fs.is_dir(p) { if !self.may_read(p) && !Proc.under(p, &self.ro) { return None }; return Some(self.stat_buf(p, K_DIR, 4096)) }
+        if !self.may_read(p) { return None }
+        let d = fs.read(p)?
+        Some(self.stat_buf(p, K_FILE, d.len() as u64))
+    }
+
+    fn sys_read(&mut self, fd: u64, buf: u64, len: u64, at: Option[u64]) -> Act {
+        let i = match self.fdi(fd) { Some(i) => i, None => return Act.Ret(-EBADF) }
+        if len > 0 && !self.ok(buf, len) { return Act.Ret(-EFAULT) }
+        let k = self.fds[i].kind
+        if k == K_STDIN {
+            let left = self.stdin.len() - self.stdin_pos
+            let n = if (left as u64) < len { left } else { len as usize }
+            let part = Vec.from_slice(&self.stdin.as_slice()[self.stdin_pos..self.stdin_pos + n])
+            let _ = self.wr(buf, part.as_slice())
+            self.stdin_pos += n
+            return Act.Ret(n as i64)
+        }
+        if k == K_NULL || k == K_STDOUT || k == K_STDERR { return Act.Ret(0) }
+        if k == K_RANDOM {
+            let mut v = Vec.new()
+            while (v.len() as u64) < len { v.extend_from_slice(&le64(rdrand())) }
+            let _ = self.wr(buf, &v.as_slice()[0..len as usize])
+            return Act.Ret(len as i64)
+        }
+        if k == K_DIR { return Act.Ret(-EISDIR) }
+        if k == K_FILE {
+            let pos = match at { Some(o) => o, None => self.fds[i].pos }
+            let dl = self.fds[i].data.len() as u64
+            if pos >= dl { return Act.Ret(0) }
+            let n = if dl - pos < len { dl - pos } else { len }
+            let part = Vec.from_slice(&self.fds[i].data.as_slice()[pos as usize..(pos + n) as usize])
+            let _ = self.wr(buf, part.as_slice())
+            if at.is_none() { self.fds[i].pos = pos + n }
+            return Act.Ret(n as i64)
+        }
+        if k == K_SOCK { return self.sock_recv(i, buf, len, 0, 0) }
+        Act.Ret(-EINVAL)
+    }
+
+    fn sys_write(&mut self, fd: u64, buf: u64, len: u64, at: Option[u64]) -> Act {
+        let i = match self.fdi(fd) { Some(i) => i, None => return Act.Ret(-EBADF) }
+        let data = match self.rd(buf, len) { Some(d) => d, None => return Act.Ret(-EFAULT) }
+        let k = self.fds[i].kind
+        if k == K_STDOUT || k == K_STDERR {
+            let o = if k == K_STDOUT { &mut self.out } else { &mut self.err }
+            let room = if o.len() < OUT_MAX { OUT_MAX - o.len() } else { 0 }
+            let n = if data.len() < room { data.len() } else { room }
+            o.extend_from_slice(&data.as_slice()[0..n])
+            return Act.Ret(len as i64)
+        }
+        if k == K_NULL || k == K_RANDOM { return Act.Ret(len as i64) }
+        if k == K_FILE {
+            if !self.fds[i].write { return Act.Ret(-EBADF) }
+            let f = &mut self.fds[i]
+            let pos = match at { Some(o) => o, None => if f.append { f.data.len() as u64 } else { f.pos } }
+            if pos + len > 256 * 1048576 { return Act.Ret(-ENOMEM) }
+            while (f.data.len() as u64) < pos { f.data.push(0u8) }
+            let mut j = 0usize
+            while j < data.len() {
+                let q = pos as usize + j
+                if q < f.data.len() { f.data[q] = data[j] } else { f.data.push(data[j]) }
+                j += 1
+            }
+            if at.is_none() { f.pos = pos + len }
+            f.dirty = true
+            return Act.Ret(len as i64)
+        }
+        if k == K_SOCK { return self.sock_send(i, data.as_slice(), None) }
+        Act.Ret(-EBADF)
+    }
+
+    /// iovec の並び（readv・writev）
+    fn iov(&self, a: u64, n: u64) -> Option[Vec[(u64, u64)]] {
+        if n > 1024 { return None }
+        let mut v = Vec.new()
+        let mut k = 0u64
+        while k < n { v.push((self.rd64(a + k * 16)?, self.rd64(a + k * 16 + 8)?)); k += 1 }
+        Some(v)
+    }
+
+    fn sys_getdents(&mut self, fd: u64, buf: u64, len: u64) -> i64 {
+        let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
+        if self.fds[i].kind != K_DIR { return -ENOTDIR }
+        let mut out = Vec.new()
+        loop {
+            let pos = self.fds[i].pos as usize
+            // "." と ".." を先に
+            let (name, dir) = if pos == 0 { (String.from("."), true) } else if pos == 1 { (String.from(".."), true) } else if pos - 2 < self.fds[i].ents.len() { self.fds[i].ents[pos - 2].clone() } else { break }
+            let reclen = align_up((19 + name.len() + 1) as u64, 8) as usize
+            if out.len() + reclen > len as usize { if out.is_empty() { return -EINVAL }; break }
+            let mut h = 1469598103934665603u64
+            for c in name.as_bytes().iter() { h = (h ^ (*c as u64)).wrapping_mul(1099511628211) }
+            out.extend_from_slice(&le64(h | 1))
+            out.extend_from_slice(&le64((pos + 1) as u64))
+            out.push(reclen as u8); out.push((reclen >> 8) as u8)
+            out.push(if dir { 4u8 } else { 8u8 })
+            out.extend_from_slice(name.as_bytes())
+            while out.len() % 8 != 0 || out.len() < (out.len() / 8) * 8 { out.push(0u8) }
+            let want = out.len()
+            let _ = want
+            self.fds[i].pos += 1
+        }
+        if !self.wr(buf, out.as_slice()) { return -EFAULT }
+        out.len() as i64
+    }
+
+    // ---------------- ソケット ----------------
+
+    /// struct sockaddr を読む：(アドレス, ポート)
+    fn sockaddr(&self, a: u64, len: u64) -> Option[([16]u8, u16)] {
+        if len < 8 { return None }
+        let b = self.rd(a, if len > 28 { 28 } else { len })?
+        let fam = (b[0] as u16) | ((b[1] as u16) << 8)
+        let port = ((b[2] as u16) << 8) | (b[3] as u16)
+        if fam == 2u16 { return Some((kura_rt.ip.v4([b[4], b[5], b[6], b[7]]), port)) }
+        if fam == 10u16 && b.len() >= 24 {
+            let mut x = [0u8; 16]
+            let mut k = 0usize
+            while k < 16 { x[k] = b[8 + k]; k += 1 }
+            return Some((x, port))
+        }
+        None
+    }
+
+    /// struct sockaddr を書く（lenp の大きさまで、lenp に本当の大きさ）
+    fn put_sockaddr(&self, a: u64, lenp: u64, ip: [16]u8, port: u16, v6: bool) {
+        if a == 0 || lenp == 0 { return }
+        let mut b = Vec.new()
+        if v6 {
+            b.extend_from_slice(&[10u8, 0u8, (port >> 8) as u8, port as u8, 0u8, 0u8, 0u8, 0u8])
+            b.extend_from_slice(&ip)
+            b.extend_from_slice(&[0u8, 0u8, 0u8, 0u8])
+        } else {
+            b.extend_from_slice(&[2u8, 0u8, (port >> 8) as u8, port as u8, ip[12], ip[13], ip[14], ip[15], 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        }
+        let room = match self.rd32(lenp) { Some(x) => x as usize, None => return }
+        let n = if room < b.len() { room } else { b.len() }
+        let _ = self.wr(a, &b.as_slice()[0..n])
+        let _ = self.wr32(lenp, b.len() as u32)
+    }
+
+    fn sock_v6(pfd: i32) -> bool {
+        match kura_rt.sock.p_getsockname(pfd) { Some((a, _)) => !kura_rt.ip.is_v4(&a), None => false }
+    }
+
+    fn sock_send(&mut self, i: usize, data: &[]u8, to: Option[([16]u8, u16)]) -> Act {
+        let pfd = self.fds[i].pfd
+        let nb = self.fds[i].nonblock
+        if self.fds[i].stream {
+            if data.is_empty() { return Act.Ret(0) }
+            let r = kura_rt.sock.p_send(pfd, data.as_ptr(), data.len())
+            if r < 0 { return Act.Ret(-ECONNRESET) }
+            if r == 0 { return if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
+            return Act.Ret(r as i64)
+        }
+        let (ip, port) = match to { Some(t) => t, None => match kura_rt.sock.p_getpeername(pfd) { Some(t) => t, None => return Act.Ret(-ENOTCONN) } }
+        let _ = (ip, port)
+        let r = kura_rt.sock.p_sendto(pfd, data.as_ptr(), data.len(), ip, port)
+        if r < 0 { return Act.Ret(-EINVAL) }
+        Act.Ret(r as i64)
+    }
+
+    fn sock_recv(&mut self, i: usize, buf: u64, len: u64, from: u64, fromlen: u64) -> Act {
+        let pfd = self.fds[i].pfd
+        let nb = self.fds[i].nonblock
+        let n = if len > 65536 { 65536 } else { len } as usize
+        let mut tmp: Vec[u8] = Vec.new()
+        tmp.resize(n, 0u8)
+        if self.fds[i].stream {
+            let r = kura_rt.sock.p_recv(pfd, tmp.as_mut_ptr(), n)
+            if r == -2 { return if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
+            if r < 0 { return Act.Ret(-ECONNRESET) }
+            let _ = self.wr(buf, &tmp.as_slice()[0..r as usize])
+            if from != 0 { match kura_rt.sock.p_getpeername(pfd) { Some((a, p)) => self.put_sockaddr(from, fromlen, a, p, Proc.sock_v6(pfd)), None => {} } }
+            return Act.Ret(r as i64)
+        }
+        let (r, a, p) = kura_rt.sock.p_recvfrom(pfd, tmp.as_mut_ptr(), n)
+        if r < 0 { return if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
+        let _ = self.wr(buf, &tmp.as_slice()[0..r as usize])
+        self.put_sockaddr(from, fromlen, a, p, Proc.sock_v6(pfd))
+        Act.Ret(r as i64)
+    }
+
+    fn sock_fd(&self, fd: u64) -> Result[usize, i64] {
+        let i = match self.fdi(fd) { Some(i) => i, None => return Err(-EBADF) }
+        if self.fds[i].kind != K_SOCK { return Err(-ENOTSOCK) }
+        Ok(i)
+    }
+
+    /// 読める・書ける（poll の revents。1 = POLLIN、4 = POLLOUT、8 = POLLERR、16 = POLLHUP）
+    fn ready(&self, fd: i32, events: u32) -> u32 {
+        if fd < 0 || fd as usize >= self.fds.len() { return 32 }
+        let f = &self.fds[fd as usize]
+        if f.kind == K_FREE { return 32 }
+        if f.kind == K_SOCK {
+            let mut p = [0u8; 8]
+            let u = f.pfd as u32
+            p[0] = u as u8; p[1] = (u >> 8) as u8; p[2] = (u >> 16) as u8; p[3] = (u >> 24) as u8
+            p[4] = (events & 0xff) as u8
+            let _ = kura_rt.sock.p_poll(&mut p as *mut u8, 1, 0)
+            return (p[6] as u32) & (events | 24)
+        }
+        if f.kind == K_EPOLL { return 0 }
+        // ファイル・標準入出力はいつでも
+        events & 5
+    }
+
+    fn sys_poll(&mut self, a: u64, n: u64, timeout_ms: i64) -> Act {
+        if n > 1024 || !self.ok(a, n * 8) && n > 0 { return Act.Ret(-EFAULT) }
+        let mut count = 0i64
+        let mut k = 0u64
+        while k < n {
+            let fd = self.rd32(a + k * 8).unwrap_or(0) as i32
+            let ev = self.rd(a + k * 8 + 4, 2).unwrap_or(Vec.from_slice(&[0u8, 0u8]))
+            let events = (ev[0] as u32) | ((ev[1] as u32) << 8)
+            let re = if fd < 0 { 0 } else { self.ready(fd, events) }
+            let _ = self.wr(a + k * 8 + 6, &[re as u8, (re >> 8) as u8])
+            if re != 0 { count += 1 }
+            k += 1
+        }
+        self.wait_or(count, timeout_ms)
+    }
+
+    /// 何か用意できていれば返し、なければ期限まで待つ（timeout_ms < 0 は限りなく）
+    fn wait_or(&mut self, count: i64, timeout_ms: i64) -> Act {
+        if count > 0 || timeout_ms == 0 { self.deadline = 0; return Act.Ret(count) }
+        let now = sys.time_ns()
+        if self.deadline == 0 && timeout_ms > 0 { self.deadline = now + timeout_ms as u64 * 1000000 }
+        if self.deadline != 0 && now >= self.deadline { self.deadline = 0; return Act.Ret(0) }
+        Act.Block
+    }
+
+    fn sys_epoll_wait(&mut self, epfd: u64, evs: u64, max: u64, timeout_ms: i64) -> Act {
+        let e = match self.fdi(epfd) { Some(e) => e, None => return Act.Ret(-EBADF) }
+        if self.fds[e].kind != K_EPOLL || max == 0 || max > 4096 { return Act.Ret(-EINVAL) }
+        if !self.ok(evs, max * 12) { return Act.Ret(-EFAULT) }
+        let items = self.fds[e].ep.clone()
+        let mut n = 0u64
+        for it in items.iter() {
+            if n >= max { break }
+            let re = self.ready(it.0, it.1 | 24)
+            if re != 0 {
+                let mut b = Vec.new()
+                b.extend_from_slice(&le32(re))
+                b.extend_from_slice(&le64(it.2))
+                let _ = self.wr(evs + n * 12, b.as_slice())
+                n += 1
+            }
+        }
+        self.wait_or(n as i64, timeout_ms)
+    }
+
+    // ---------------- syscall ----------------
+
+    fn tell_unsupported(&mut self, nr: u64) {
+        if self.told.contains(&nr) { return }
+        self.told.push(nr)
+        io.puts("kura_rt: linux: unsupported syscall ")
+        io.dec(nr)
+        io.puts("\n")
+    }
+
+    /// syscall を 1 つ行う。mr = [番号, rdi, rsi, rdx, r10, r8, r9, rip, rsp]
+    pub fn syscall(&mut self, mr: [9]u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        self.count += 1
+        let nr = mr[0]
+        let a0 = mr[1]
+        let a1 = mr[2]
+        let a2 = mr[3]
+        let a3 = mr[4]
+        let a4 = mr[5]
+        let _a5 = mr[6]
+        match nr {
+            0 => self.sys_read(a0, a1, a2, None),
+            1 => self.sys_write(a0, a1, a2, None),
+            17 => self.sys_read(a0, a1, a2, Some(a3)),
+            18 => self.sys_write(a0, a1, a2, Some(a3)),
+            19 | 20 => {
+                // readv・writev（最初に待つことになったものまで）
+                let v = match self.iov(a1, a2) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+                let mut total = 0i64
+                for x in v.iter() {
+                    if x.1 == 0 { continue }
+                    let res = if nr == 19 { self.sys_read(a0, x.0, x.1, None) } else { self.sys_write(a0, x.0, x.1, None) }
+                    match res {
+                        Act.Ret(n) => { if n < 0 { return if total > 0 { Act.Ret(total) } else { Act.Ret(n) } }; total += n; if (n as u64) < x.1 { break } }
+                        Act.Block => return if total > 0 { Act.Ret(total) } else { Act.Block },
+                        Act.Exit(c) => return Act.Exit(c),
+                    }
+                }
+                Act.Ret(total)
+            }
+            2 => Act.Ret(self.sys_open((-100i64) as u64, a0, a1)),
+            257 => Act.Ret(self.sys_open(a0, a1, a2)),
+            3 => Act.Ret(self.sys_close(a0, proxy)),
+            4 | 6 => {
+                let p = match self.cstr(a0) { Some(s) => fs.norm(if s.starts_with("/") { s } else { format("{}/{}", self.cwd, s) }.as_str()), None => return Act.Ret(-EFAULT) }
+                match self.stat_path(p.as_str()) { Some(b) => Act.Ret(if self.wr(a1, b.as_slice()) { 0 } else { -EFAULT }), None => Act.Ret(-ENOENT) }
+            }
+            5 => Act.Ret(self.fstat(a0, a1)),
+            262 => {
+                // newfstatat：AT_EMPTY_PATH（0x1000）なら fd そのもの
+                let s = match self.cstr(a1) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                if s.is_empty() && a3 & 0x1000 != 0 { return Act.Ret(self.fstat(a0, a2)) }
+                let p = match self.path_at(a0, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                match self.stat_path(p.as_str()) { Some(b) => Act.Ret(if self.wr(a2, b.as_slice()) { 0 } else { -EFAULT }), None => Act.Ret(-ENOENT) }
+            }
+            8 => {
+                let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                if self.fds[i].kind != K_FILE && self.fds[i].kind != K_DIR { return Act.Ret(-ESPIPE) }
+                let base: i64 = if a2 == 0 { 0 } else if a2 == 1 { self.fds[i].pos as i64 } else if a2 == 2 { self.fds[i].data.len() as i64 } else { return Act.Ret(-EINVAL) }
+                let np = base + a1 as i64
+                if np < 0 { return Act.Ret(-EINVAL) }
+                self.fds[i].pos = np as u64
+                Act.Ret(np)
+            }
+            9 => Act.Ret(self.sys_mmap(a0, a1, a3, a4 as i64, mr[6])),
+            10 | 28 => Act.Ret(0),
+            11 => Act.Ret(self.sys_munmap(a0, a1)),
+            12 => Act.Ret(self.sys_brk(a0)),
+            25 => Act.Ret(-ENOMEM),
+            13 => { if a2 != 0 { let _ = self.wr(a2, &[0u8; 32]) }; Act.Ret(0) }
+            14 => { if a2 != 0 && a3 <= 128 { let z = Vec.from_slice(&[0u8; 128]); let _ = self.wr(a2, &z.as_slice()[0..a3 as usize]) }; Act.Ret(0) }
+            131 => Act.Ret(0),
+            16 => {
+                // ioctl：端末ではない。FIONBIO だけ
+                let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                if a1 == 0x5421 { let v = self.rd32(a2).unwrap_or(0); self.fds[i].nonblock = v != 0; return Act.Ret(0) }
+                Act.Ret(-ENOTTY)
+            }
+            21 | 269 => {
+                let (d, pa) = if nr == 21 { ((-100i64) as u64, a0) } else { (a0, a1) }
+                let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let p = match self.path_at(d, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                if self.stat_path(p.as_str()).is_some() { Act.Ret(0) } else { Act.Ret(-ENOENT) }
+            }
+            24 => Act.Ret(0),
+            32 | 33 | 292 => {
+                let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                let f = f_copy(&self.fds[i])
+                if nr == 32 { return Act.Ret(self.alloc_fd(f, 0)) }
+                if a1 == a0 { return Act.Ret(if nr == 292 { -EINVAL } else { a1 as i64 }) }
+                if a1 as usize >= MAX_FDS { return Act.Ret(-EBADF) }
+                if self.fdi(a1).is_some() { let _ = self.sys_close(a1, proxy) }
+                while self.fds.len() <= a1 as usize { self.fds.push(f_new(K_FREE)) }
+                self.fds[a1 as usize] = f
+                Act.Ret(a1 as i64)
+            }
+            35 | 230 => {
+                // nanosleep・clock_nanosleep（TIMER_ABSTIME は使わない前提）
+                let ts = if nr == 35 { a0 } else { a2 }
+                let now = sys.time_ns()
+                if self.deadline == 0 {
+                    let s = match self.rd64(ts) { Some(x) => x, None => return Act.Ret(-EFAULT) }
+                    let ns = self.rd64(ts + 8).unwrap_or(0)
+                    if nr == 230 && a1 & 1 != 0 { return Act.Ret(-EINVAL) }
+                    self.deadline = now + s * 1000000000 + ns
+                }
+                if now >= self.deadline { self.deadline = 0; Act.Ret(0) } else { Act.Block }
+            }
+            39 | 186 => Act.Ret(TID as i64),
+            110 => Act.Ret(1),
+            102 | 104 | 107 | 108 => Act.Ret(1000),
+            95 => Act.Ret(0o022),
+            60 | 231 => { self.close_all(proxy); Act.Exit((a0 & 255) as i32) }
+            63 => {
+                let mut b = Vec.new()
+                for s in ["Linux", "kura", "6.1.0-kura", "#1 Kura", "x86_64", "(none)"].iter() {
+                    let mut f = Vec.from_slice(s.as_bytes())
+                    f.resize(65, 0u8)
+                    b.extend_from_slice(f.as_slice())
+                }
+                Act.Ret(if self.wr(a0, b.as_slice()) { 0 } else { -EFAULT })
+            }
+            72 => {
+                let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                match a1 {
+                    0 | 1030 => { let f = f_copy(&self.fds[i]); Act.Ret(self.alloc_fd(f, a2 as usize)) }
+                    1 | 2 => Act.Ret(0),
+                    3 => Act.Ret(2 | (if self.fds[i].nonblock { 0x800 } else { 0 }) | (if self.fds[i].append { 0x400 } else { 0 })),
+                    4 => { self.fds[i].nonblock = a2 & 0x800 != 0; Act.Ret(0) }
+                    _ => Act.Ret(-EINVAL),
+                }
+            }
+            74 | 75 => { match self.fdi(a0) { Some(i) => { self.flush(i); Act.Ret(0) }, None => Act.Ret(-EBADF) } }
+            77 => {
+                let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                if self.fds[i].kind != K_FILE || !self.fds[i].write { return Act.Ret(-EINVAL) }
+                self.fds[i].data.resize(a1 as usize, 0u8)
+                self.fds[i].dirty = true
+                Act.Ret(0)
+            }
+            79 => {
+                let mut b = Vec.from_slice(self.cwd.as_bytes())
+                b.push(0u8)
+                if (b.len() as u64) > a1 { return Act.Ret(-ERANGE) }
+                Act.Ret(if self.wr(a0, b.as_slice()) { b.len() as i64 } else { -EFAULT })
+            }
+            80 => {
+                let s = match self.cstr(a0) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let p = match self.path_at((-100i64) as u64, s.as_str()) { Some(p) => p, None => return Act.Ret(-ENOENT) }
+                if !fs.is_dir(p.as_str()) { return Act.Ret(-ENOENT) }
+                self.cwd = p
+                Act.Ret(0)
+            }
+            83 | 258 => {
+                let (d, pa) = if nr == 83 { ((-100i64) as u64, a0) } else { (a0, a1) }
+                let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let p = match self.path_at(d, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                if !self.may_write(p.as_str()) { return Act.Ret(-EACCES) }
+                if fs.is_dir(p.as_str()) || fs.read(p.as_str()).is_some() { return Act.Ret(-EEXIST) }
+                fs.mkdir_p(p.as_str())
+                Act.Ret(0)
+            }
+            87 | 263 | 84 => {
+                let (d, pa, fl) = if nr == 263 { (a0, a1, a2) } else { ((-100i64) as u64, a0, if nr == 84 { 0x200 } else { 0 }) }
+                let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let p = match self.path_at(d, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                if !self.may_write(p.as_str()) { return Act.Ret(-EACCES) }
+                if fl & 0x200 != 0 {
+                    if !fs.is_dir(p.as_str()) { return Act.Ret(-ENOTDIR) }
+                    if !fs.entries(p.as_str()).is_empty() { return Act.Ret(-ENOTEMPTY) }
+                    fs.remove_dir(p.as_str())
+                    return Act.Ret(0)
+                }
+                if fs.is_dir(p.as_str()) { return Act.Ret(-EISDIR) }
+                if fs.read(p.as_str()).is_none() { return Act.Ret(-ENOENT) }
+                fs.remove(p.as_str())
+                Act.Ret(0)
+            }
+            82 | 264 | 316 => {
+                let (d1, p1, d2, p2) = if nr == 82 { ((-100i64) as u64, a0, (-100i64) as u64, a1) } else { (a0, a1, a2, a3) }
+                let s1 = match self.cstr(p1) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let s2 = match self.cstr(p2) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                let x = match self.path_at(d1, s1.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                let y = match self.path_at(d2, s2.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                if !self.may_write(x.as_str()) || !self.may_write(y.as_str()) { return Act.Ret(-EACCES) }
+                let data = match fs.read(x.as_str()) { Some(d) => d, None => return Act.Ret(-ENOENT) }
+                fs.put(y.as_str(), data.as_slice())
+                fs.remove(x.as_str())
+                Act.Ret(0)
+            }
+            89 | 267 => {
+                let (d, pa, buf, n) = if nr == 89 { ((-100i64) as u64, a0, a1, a2) } else { (a0, a1, a2, a3) }
+                let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+                if s.as_str() == "/proc/self/exe" {
+                    let b = Vec.from_slice(self.exe.as_bytes())
+                    let m = if (b.len() as u64) < n { b.len() } else { n as usize }
+                    return Act.Ret(if self.wr(buf, &b.as_slice()[0..m]) { m as i64 } else { -EFAULT })
+                }
+                let p = match self.path_at(d, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
+                if self.stat_path(p.as_str()).is_some() { Act.Ret(-EINVAL) } else { Act.Ret(-ENOENT) }
+            }
+            96 => {
+                let now = kura_rt.sys.realtime_ns()
+                if a0 != 0 { let _ = self.wr64(a0, now / 1000000000); let _ = self.wr64(a0 + 8, (now % 1000000000) / 1000) }
+                Act.Ret(0)
+            }
+            201 => { let s = kura_rt.sys.realtime_ns() / 1000000000; if a0 != 0 { let _ = self.wr64(a0, s) }; Act.Ret(s as i64) }
+            228 => {
+                let ns = if a0 == 0 || a0 == 5 || a0 == 8 || a0 == 11 { kura_rt.sys.realtime_ns() } else { sys.time_ns() }
+                let ok = self.wr64(a1, ns / 1000000000) && self.wr64(a1 + 8, ns % 1000000000)
+                Act.Ret(if ok { 0 } else { -EFAULT })
+            }
+            229 => { if a1 != 0 { let _ = self.wr64(a1, 0); let _ = self.wr64(a1 + 8, 1) }; Act.Ret(0) }
+            97 | 302 => {
+                // getrlimit・prlimit64（自分だけ）。スタック 8 MiB、ファイル 256、ほかは無制限
+                let (res, old) = if nr == 97 { (a0, a1) } else { (a1, a3) }
+                if nr == 302 && a0 != 0 && a0 != TID { return Act.Ret(-EPERM) }
+                if old != 0 {
+                    let v: u64 = if res == 3 { 8388608 } else if res == 7 { MAX_FDS as u64 } else { 0xFFFF_FFFF_FFFF_FFFF }
+                    if !(self.wr64(old, v) && self.wr64(old + 8, v)) { return Act.Ret(-EFAULT) }
+                }
+                Act.Ret(0)
+            }
+            158 => {
+                // arch_prctl：ARCH_SET_FS（TLS）と ARCH_GET_FS
+                if a0 == 0x1002 {
+                    if a1 >= GUEST_LIMIT { return Act.Ret(-EPERM) }
+                    if inv.tcb_set_fs_base(self.tcb, a1) != kura_abi.OK { return Act.Ret(-EPERM) }
+                    self.fs_base = a1
+                    return Act.Ret(0)
+                }
+                if a0 == 0x1003 { return Act.Ret(if self.wr64(a1, self.fs_base) { 0 } else { -EFAULT }) }
+                Act.Ret(-EINVAL)
+            }
+            202 => {
+                // futex（スレッドは 1 つ）：WAIT は値が違えば EAGAIN、同じなら起こす相手がいないので EAGAIN
+                let op = a1 & 0x7f
+                if op == 1 { Act.Ret(0) } else { Act.Ret(-EAGAIN) }
+            }
+            217 => Act.Ret(self.sys_getdents(a0, a1, a2)),
+            218 => Act.Ret(TID as i64),
+            273 => Act.Ret(0),
+            // rseq：glibc は ENOSYS なら使わない
+            334 => Act.Ret(-ENOSYS),
+            318 => {
+                if a1 > 1048576 { return Act.Ret(-EINVAL) }
+                let mut v = Vec.new()
+                while (v.len() as u64) < a1 { v.extend_from_slice(&le64(rdrand())) }
+                Act.Ret(if self.wr(a0, &v.as_slice()[0..a1 as usize]) { a1 as i64 } else { -EFAULT })
+            }
+            7 => self.sys_poll(a0, a1, a2 as i64 as i32 as i64),
+            271 => {
+                let t = if a2 == 0 { -1i64 } else { match self.rd64(a2) { Some(s) => (s * 1000 + self.rd64(a2 + 8).unwrap_or(0) / 1000000) as i64, None => return Act.Ret(-EFAULT) } }
+                self.sys_poll(a0, a1, t)
+            }
+            213 | 291 => { let f = f_new(K_EPOLL); Act.Ret(self.alloc_fd(f, 0)) }
+            233 => {
+                let e = match self.fdi(a0) { Some(e) => e, None => return Act.Ret(-EBADF) }
+                if self.fds[e].kind != K_EPOLL { return Act.Ret(-EINVAL) }
+                if self.fdi(a2).is_none() { return Act.Ret(-EBADF) }
+                let fd = a2 as i32
+                let (ev, data) = if a1 == 2 { (0u32, 0u64) } else { (match self.rd32(a3) { Some(x) => x, None => return Act.Ret(-EFAULT) }, self.rd64(a3 + 4).unwrap_or(0)) }
+                let list = &mut self.fds[e].ep
+                let mut idx: Option[usize] = None
+                let mut k = 0usize
+                while k < list.len() { if list[k].0 == fd { idx = Some(k) }; k += 1 }
+                match a1 {
+                    1 => { if idx.is_some() { return Act.Ret(-EEXIST) }; list.push((fd, ev, data)); Act.Ret(0) }
+                    2 => match idx { Some(k) => { let _ = list.remove(k); Act.Ret(0) }, None => Act.Ret(-ENOENT) },
+                    3 => match idx { Some(k) => { list[k] = (fd, ev, data); Act.Ret(0) }, None => Act.Ret(-ENOENT) },
+                    _ => Act.Ret(-EINVAL),
+                }
+            }
+            232 => self.sys_epoll_wait(a0, a1, a2, a3 as i64 as i32 as i64),
+            281 => self.sys_epoll_wait(a0, a1, a2, a3 as i64 as i32 as i64),
+            41 => {
+                // socket
+                if proxy.allow.is_none() { return Act.Ret(-EACCES) }
+                if a0 != 2 && a0 != 10 { return Act.Ret(-EAFNOSUPPORT) }
+                let ty = a1 & 15
+                if ty != 1 && ty != 2 { return Act.Ret(-EINVAL) }
+                if proxy.fds.len() >= 16 { return Act.Ret(-EMFILE) }
+                let pfd = kura_rt.sock.p_socket(ty as i32, a0 == 10)
+                if pfd < 0 { return Act.Ret(-EMFILE) }
+                proxy.fds.push(pfd)
+                let mut f = f_new(K_SOCK)
+                f.pfd = pfd
+                f.stream = ty == 1
+                f.nonblock = a1 & 0x800 != 0
+                Act.Ret(self.alloc_fd(f, 0))
+            }
+            49 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                let (_, port) = match self.sockaddr(a1, a2) { Some(x) => x, None => return Act.Ret(-EINVAL) }
+                if kura_rt.sock.p_bind(self.fds[i].pfd, port) != 0 { return Act.Ret(-EADDRINUSE) }
+                Act.Ret(0)
+            }
+            50 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                Act.Ret(if kura_rt.sock.p_listen(self.fds[i].pfd) == 0 { 0 } else { -EINVAL })
+            }
+            43 | 288 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                if proxy.fds.len() >= 16 { return Act.Ret(-EMFILE) }
+                let (nfd, ip, port) = kura_rt.sock.p_accept(self.fds[i].pfd)
+                if nfd == -2 { return if self.fds[i].nonblock { Act.Ret(-EAGAIN) } else { Act.Block } }
+                if nfd < 0 { return Act.Ret(-EINVAL) }
+                proxy.fds.push(nfd)
+                let v6 = Proc.sock_v6(self.fds[i].pfd)
+                self.put_sockaddr(a1, a2, ip, port, v6)
+                let mut f = f_new(K_SOCK)
+                f.pfd = nfd
+                f.stream = true
+                f.nonblock = nr == 288 && a3 & 0x800 != 0
+                Act.Ret(self.alloc_fd(f, 0))
+            }
+            42 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                let (ip, port) = match self.sockaddr(a1, a2) { Some(x) => x, None => return Act.Ret(-EINVAL) }
+                if !proxy.may_send(ip, port, self.fds[i].stream) { return Act.Ret(-ECONNREFUSED) }
+                Act.Ret(if kura_rt.sock.p_connect(self.fds[i].pfd, ip, port, true) == 0 { 0 } else { -ECONNREFUSED })
+            }
+            44 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                let data = match self.rd(a1, a2) { Some(d) => d, None => return Act.Ret(-EFAULT) }
+                if a4 != 0 && !self.fds[i].stream {
+                    let to = match self.sockaddr(a4, mr[6]) { Some(x) => x, None => return Act.Ret(-EINVAL) }
+                    if !proxy.may_send(to.0, to.1, false) { return Act.Ret(-EACCES) }
+                    return self.sock_send(i, data.as_slice(), Some(to))
+                }
+                self.sock_send(i, data.as_slice(), None)
+            }
+            45 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                if a3 & 0x40 != 0 && !self.fds[i].nonblock {
+                    // MSG_DONTWAIT
+                    self.fds[i].nonblock = true
+                    let res = self.sock_recv(i, a1, a2, a4, mr[6])
+                    self.fds[i].nonblock = false
+                    return res
+                }
+                self.sock_recv(i, a1, a2, a4, mr[6])
+            }
+            48 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                let _ = kura_rt.sock.p_shutdown(self.fds[i].pfd, a1 as i32)
+                Act.Ret(0)
+            }
+            51 | 52 => {
+                let i = match self.sock_fd(a0) { Ok(i) => i, Err(e) => return Act.Ret(e) }
+                let pfd = self.fds[i].pfd
+                let x = if nr == 51 { kura_rt.sock.p_getsockname(pfd) } else { kura_rt.sock.p_getpeername(pfd) }
+                match x { Some((ip, port)) => { self.put_sockaddr(a1, a2, ip, port, Proc.sock_v6(pfd)); Act.Ret(0) }, None => Act.Ret(-ENOTCONN) }
+            }
+            54 => { match self.sock_fd(a0) { Ok(_) => Act.Ret(0), Err(e) => Act.Ret(e) } }
+            55 => {
+                match self.sock_fd(a0) { Ok(_) => {}, Err(e) => return Act.Ret(e) }
+                if a3 != 0 { let _ = self.wr32(a3, 0); let _ = self.wr32(a4, 4) }
+                Act.Ret(0)
+            }
+            40 => {
+                // sendfile(out, in, offset*, count)：ファイルから
+                let src = match self.fdi(a1) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                if self.fds[src].kind != K_FILE { return Act.Ret(-EINVAL) }
+                let pos = if a2 != 0 { match self.rd64(a2) { Some(x) => x, None => return Act.Ret(-EFAULT) } } else { self.fds[src].pos }
+                let dl = self.fds[src].data.len() as u64
+                if pos >= dl { return Act.Ret(0) }
+                let n = if dl - pos < a3 { dl - pos } else { a3 }
+                let n = if n > 65536 { 65536 } else { n }
+                let chunk = Vec.from_slice(&self.fds[src].data.as_slice()[pos as usize..(pos + n) as usize])
+                let dst = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
+                let res = if self.fds[dst].kind == K_SOCK { self.sock_send(dst, chunk.as_slice(), None) }
+                    else if self.fds[dst].kind == K_STDOUT { self.out.extend_from_slice(chunk.as_slice()); Act.Ret(n as i64) }
+                    else { return Act.Ret(-EINVAL) }
+                match res {
+                    Act.Ret(m) => {
+                        if m > 0 { if a2 != 0 { let _ = self.wr64(a2, pos + m as u64) } else { self.fds[src].pos = pos + m as u64 } }
+                        Act.Ret(m)
+                    }
+                    x => x,
+                }
+            }
+            _ => { self.tell_unsupported(nr); Act.Ret(-ENOSYS) }
+        }
+    }
+
+    fn fstat(&self, fd: u64, buf: u64) -> i64 {
+        let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
+        let f = &self.fds[i]
+        let b = if f.kind == K_FILE { self.stat_buf(f.path.as_str(), K_FILE, f.data.len() as u64) } else if f.kind == K_DIR { self.stat_buf(f.path.as_str(), K_DIR, 4096) } else { self.stat_buf("", f.kind, 0) }
+        if self.wr(buf, b.as_slice()) { 0 } else { -EFAULT }
+    }
+}
+
+fn le64(v: u64) -> [8]u8 { [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8, (v >> 32) as u8, (v >> 40) as u8, (v >> 48) as u8, (v >> 56) as u8] }
+fn le32(v: u32) -> [4]u8 { [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8] }

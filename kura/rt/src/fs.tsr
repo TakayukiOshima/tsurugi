@@ -126,6 +126,33 @@ pub fn files_under(dir: &str) -> Vec[String] {
     for k in fs().files.keys() { if k.starts_with(prefix.as_str()) { v.push(k.clone()) } }
     v
 }
+/// ディレクトリの中身：(名前, ディレクトリか)。ディレクトリでなければ空
+pub fn entries(dir: &str) -> Vec[(String, bool)] {
+    let p = resolve(dir)
+    let mut v: Vec[(String, bool)] = Vec.new()
+    if !fs().dirs.contains(&p) { return v }
+    let prefix = if p.as_str() == "/" { String.from("/") } else { format("{}/", p) }
+    for d in fs().dirs.iter() {
+        if d.starts_with(prefix.as_str()) && d.len() > prefix.len() {
+            let rest = String.from(d.slice(prefix.len(), d.len()))
+            if !rest.contains("/") && !v.contains(&(rest.clone(), true)) { v.push((rest, true)) }
+        }
+    }
+    for k in fs().files.keys() {
+        if k.starts_with(prefix.as_str()) {
+            let rest = String.from(k.slice(prefix.len(), k.len()))
+            if !rest.contains("/") { v.push((rest, false)) }
+        }
+    }
+    v
+}
+/// 空のディレクトリを消す
+pub fn remove_dir(p: &str) {
+    let n = resolve(p)
+    if n.as_str() == "/" || !entries(n.as_str()).is_empty() { return }
+    raw_rmtree(n.as_str())
+    log(store.OP_RMTREE, n.as_str(), &[])
+}
 pub fn mkdir_p(p: &str) { let n = resolve(p); mkdirs(n.as_str()); log(store.OP_MKDIR, n.as_str(), &[]) }
 
 fn parent(p: &str) -> String {

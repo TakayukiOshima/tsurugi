@@ -90,6 +90,8 @@ pub struct Tcb {
     /// Call の返信を待つ間に貸している SchedContext（パッシブサーバへの貸出し）
     pub lent_sc: u64
     pub id: u64
+    /// syscall の扱い（kura_abi.ABI_KURA・ABI_LINUX）
+    pub abi: u64
 }
 
 /// FPU・SSE 状態の退避先（TCB の 2 KiB 目から 512 バイト）

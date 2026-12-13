@@ -92,7 +92,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
 | IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
-| T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
+| T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤは静的な ELF・1 スレッドまで。io_uring・動的リンクがない） |
 | T-13 | 64 コア・2 NUMA ノード | 合格（`KURA_SMP=64 KURA_NUMA=2`。全 64 コアでスレッドが動く、他のコアで動くスレッドと並行に自分の仕事が進む、他のコアで動いているスレッドの停止・再開・移動、コアをまたぐ Call/ReplyRecv、別のコアが読んでいるページを unmap するとすぐにページフォールト（TLB shootdown））。`kura.py test` は既定で 4 コア・2 NUMA ノード |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
@@ -118,7 +118,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
 | FR-23 | × | TCP/IP スタック（net サーバは待受権の管理のみ） |
 | FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
-| FR-25 | × | Linux 互換レイヤ |
+| FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。スレッド（clone）・シグナルの配送・fork/exec・動的リンク・io_uring はない |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -291,8 +291,32 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 通常のビルドと試験のあとで、同じソースに `[target] kind = "freestanding"` と `kura_rt` への依存を足して Kura 用にビルドし（`TSUMUGI_KURA`、
 既定は SDK の隣の `kura/`）、ELF を一時的な ID で渡します。Kura のノードは少しずつ取り寄せ、SHA-256 を確かめてから保存します。
 
+### Linux のプログラム（`kura/rt/src/linux.tsr`、FR-25）
+
+子プロセスとして起動する ELF が Linux のもの（PT_GNU_STACK・PT_NOTE・PT_TLS などを持つ。Kura の ELF は PT_LOAD だけ）なら、`spawn.start` は Linux のプログラムとして動かします。
+`std.process.Command` の使い方（引数・環境変数・作業ディレクトリ・標準入力・`KURA_NET`・資源の上限・終了コード・出力）は Kura の子と同じです。
+
+1. カーネル：スレッドに `TCB.SetABI(ABI_LINUX)` を設定すると、そのスレッドの `syscall` 命令を Kura の syscall として解釈せず、
+   `L_FAULT_LINUX_SYSCALL` のフォールト（番号・6 つの引数・rip・rsp）として fault_handler に送ります。返信の MR0 が rax になり、ほかのレジスタは変わりません。
+   `TCB.SetFSBase` で FS の基底（TLS）を設定し、カーネルはスレッドを切り替えるたびに FS_BASE の MSR を書きます（ユーザ空間の上限より上は拒む）
+2. 親（kura_rt）：ELF の LOAD を 4 KiB の Frame でページごとの権限（W と X の両方は拒む）で写し、PIE は 0x5555_5555_0000 に置きます（PT_INTERP があれば拒む）。
+   スタック（8 MiB）に引数・環境変数・補助ベクタ（AT_PHDR・AT_ENTRY・AT_RANDOM・AT_PAGESZ など）を Linux と同じ形で置きます。
+   子のページはすべて親の空間にも写し（区画ごとに 2 TiB の窓）、syscall の引数のポインタは写した範囲の中かを確かめてから読み書きします（外なら -EFAULT）
+3. brk と mmap（無名・ファイルの写し、MAP_FIXED は自分が取った範囲の中だけ）は 2 MiB の Frame を必要になったときに区画から足し、munmap した範囲は使い直します
+4. ファイルは親の RAM のファイルシステムで、読み書きできるのは作業ディレクトリと環境変数で渡したディレクトリの下、読むだけなのは環境変数で渡したファイルです（Kura の子と同じ）。
+   書いたファイルは close・fsync・終了のときに記録します。`/dev/null`・`/dev/urandom`・`/proc/self/exe`（readlink）があります
+5. ソケット（TCP・UDP、IPv4・IPv6）は親のソケットを使い、`KURA_NET` で許した宛先だけに送れます（Kura の子と同じ検査）。待つ syscall（ブロックするソケットの読み書き・accept、
+   poll・ppoll・epoll_wait・nanosleep）は返信を遅らせ、親が poll のたびに試し直します（その間も親は自分の通信を処理する）。O_NONBLOCK・MSG_DONTWAIT なら EAGAIN を返します
+6. 知らない syscall は一度だけ記録して -ENOSYS を返します。ページフォールトなどは Kura の子と同じく終了コード 139 です
+
+`tools/kura.py smoke` は gcc があれば `kura/tests/linux/lxtest.c` を `gcc -static` でビルドして initrd の `/bin/lxtest` に入れ、
+引数・環境変数・標準入力・ファイル（作成・改名・削除・stat・getdents）・サンドボックスの外が見えないこと・brk と mmap（24 MiB）・TLS（`__thread`）・getrandom・時刻・
+nanosleep・ループバックの TCP（poll と非ブロッキングの送受信、200 KB）・`KURA_NET` のないときの拒否・NULL への書込み（139）を確かめます。
+
 ### 制限
 
+- Linux のプログラムは 1 スレッドで、clone・fork・execve・シグナルの配送（rt_sigaction は受け付けるだけ）・動的リンク・io_uring・/proc の大半がありません。futex は待たずに返します。
+  mprotect は何もしません（ページの権限は ELF の LOAD のまま、ヒープ・mmap は読み書きのみで実行できない）。ファイルは開いたときに中身を読み込み、書き戻すのは close・fsync・終了のときです
 - 子プロセスは同時に最大 4 つです（区画が空くまで Busy。Tsumugi は順番待ちにする）。親は子のソケットの操作を poll の中で代わりに行うので、1 つの子を長く待つ poll の間はほかの子の通信が進みません。名前の解決は /etc/hosts（RAM のファイルシステムにあれば）を先に見ます。検索ドメインはありません
 - IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。使う前に重複アドレス検出（DAD）をします（RFC 4862。待つ 1 秒の間もアドレスは使い、重複と分かったら使わない。リンクローカルの重複は記録に残すだけ）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、KURA_DNS の指定がなければ先に問い合わせます（最後に 10.0.2.3）。DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
 - TCP の SACK（RFC 2018）は、回復中に届いた ACK 1 つにつき SACK で分かった欠けを 1 つ送り直す、RFC 6675 を簡略にした形です（相手が SACK を申し出なければ NewReno で、部分 ACK ごとに 1 つずつ送り直します）。2 台の Kura の試験（セグメントの 1/6 を捨てて 200 KB）では、SACK なしの 2.3 秒・時間切れ 7 回に対し、SACK ありは 1.2 秒・時間切れ 2 回でした。タイムスタンプ・遅延 ACK・ペーシングはありません
@@ -332,4 +356,4 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
 ディスクの鍵の封印を PCR と署名した方針に結び付けること、ESP への更新の書込み、
-Linux 互換レイヤ（nginx の実測による syscall の確定）、UEFI Secure Boot、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、UEFI Secure Boot、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

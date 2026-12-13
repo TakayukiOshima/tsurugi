@@ -83,6 +83,9 @@ pub fn init_clock() {
 @export
 extern "C" fn tsr_clock_ns() -> u64 { sys.time_ns() }
 
+/// いまの UTC（1970 年からのナノ秒）
+pub fn realtime_ns() -> u64 { tsr_clock_realtime_ns() }
+
 @export
 extern "C" fn tsr_clock_realtime_ns() -> u64 {
     // SAFETY: 起動時に書いた値を読むだけ

@@ -22,6 +22,7 @@ pub const R13: usize = 12
 pub const RIP: usize = 15
 pub const RFLAGS: usize = 16
 pub const RSP: usize = 17
+pub const FS_BASE: usize = 18
 pub const KIND: usize = 20
 
 pub fn set_result(tp: u64, err: u64) { tcb(tp).ctx[RAX] = err }
@@ -110,6 +111,27 @@ pub fn set_mr(t: &mut Tcb, i: u64, v: u64) {
 pub fn transfer(sp: u64, rp: u64, badge: u64) {
     let s = tcb(sp)
     let r = tcb(rp)
+    if s.has_fault != 0 && s.fault[0] == kura_abi.L_FAULT_LINUX_SYSCALL {
+        // Linux の syscall：番号と 6 つの引数、rip・rsp（受信側に IPC バッファがなければ先頭の 4 つだけ）
+        let rb = ipc_buffer_pa(r)
+        r.ctx[RDX] = s.ctx[RAX]
+        r.ctx[R8] = s.ctx[RDI]
+        r.ctx[R9] = s.ctx[RSI]
+        r.ctx[R10] = s.ctx[RDX]
+        let mut len: u64 = 4
+        if rb != 0 {
+            phys.wr64(rb + 32, s.ctx[R10])
+            phys.wr64(rb + 40, s.ctx[R8])
+            phys.wr64(rb + 48, s.ctx[R9])
+            phys.wr64(rb + 56, s.ctx[RIP])
+            phys.wr64(rb + 64, s.ctx[RSP])
+            len = 9
+        }
+        r.ctx[RSI] = kura_abi.tag(kura_abi.L_FAULT_LINUX_SYSCALL, len, 0)
+        r.ctx[RDI] = badge
+        r.ctx[RAX] = kura_abi.OK
+        return
+    }
     if s.has_fault != 0 {
         // フォールトの通知：label と 4 ワードの情報（10.1）
         r.ctx[RSI] = kura_abi.tag(s.fault[0], 4, 0)
@@ -298,9 +320,11 @@ pub fn do_reply(sp: u64, rplp: u64, now: u64) -> u64 {
     let c = tcb(cp)
     if c.state != kura_abi.TS_BLOCKED_REPLY || c.blocked_on != rplp { return kura_abi.E_ILLEGAL_OPERATION }
     sched.timeout_remove(cp)
+    let linux = c.has_fault != 0 && c.fault[0] == kura_abi.L_FAULT_LINUX_SYSCALL
     c.has_fault = 0
     tcb(sp).ipc_flags = 0
-    transfer(sp, cp, 0)
+    // Linux の syscall への返信：rax だけを書く（syscall 命令の規約どおり rcx・r11 のほかは変えない）
+    if linux { c.ctx[RAX] = tcb(sp).ctx[RDX] } else { transfer(sp, cp, 0) }
     return_sc(rplp)
     rpl.caller = 0
     c.blocked_on = 0

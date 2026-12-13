@@ -50,6 +50,23 @@ PROFILES = {
               ["-netdev", "user,id=n0,ipv6-prefix=fd00:6b75:7261::,ipv6-prefixlen=64", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
 }
 PROFILE = "test"
+# Linux 互換レイヤ（FR-25）の試験用の Linux の静的な ELF（tests/linux/*.c を gcc -static でビルドする。gcc がなければ入れない）
+LINUX_TESTS = ["lxtest"]
+
+
+def linux_test_bins():
+    out = []
+    if not shutil.which("gcc"):
+        print("kura: gcc not found, skipping the Linux test programs")
+        return out
+    os.makedirs(BUILD, exist_ok=True)
+    for n in LINUX_TESTS:
+        src = os.path.join(KURA, "tests", "linux", n + ".c")
+        dst = os.path.join(BUILD, "linux-" + n)
+        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+            sh(["gcc", "-static", "-O2", "-o", dst, src])
+        out.append(("rootfs/bin/" + n, dst))
+    return out
 # 永続ディスク（virtio-blk）を付ける構成と大きさ（MiB）。build/<構成>-disk.img に作り、作り直さない（KURA_DISK で別のファイル）
 DISKS = {"smoke": 64, "tsumugi": 256}
 
@@ -123,6 +140,8 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
         if not os.path.exists(binary):
             binary = os.path.join(out, os.path.basename(d))
         files.append((name, open(binary, "rb").read()))
+    if PROFILE == "smoke":
+        extra = list(extra) + linux_test_bins()
     for name, p in extra:
         data = open(os.path.join(KURA, p), "rb").read()
         if env and name.endswith(".env"):
@@ -383,6 +402,9 @@ def main():
         # IOMMU（既定で付ける）があれば、否定側の試験（登録していないページへの DMA が止まる）も行われたこと
         if iommu_args():
             ok = ok and "RTSMOKE: PASS iommu blocks device DMA" in out
+        # Linux 互換レイヤ：gcc があれば Linux の ELF を動かしたこと
+        if shutil.which("gcc"):
+            ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":

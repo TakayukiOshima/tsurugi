@@ -33,6 +33,8 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_REGISTERS) => (kura_abi.R_READ, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_RESUME_SUSPEND) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FS_BASE) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => (w, 1, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -232,6 +234,17 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             } else {
                 cnode.suspend(tg)
             }
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FS_BASE) => {
+            // ユーザの半分の正規のアドレスだけ（カーネルの半分を指させない）
+            if a0 >= 0x0000_8000_0000_0000 { return kura_abi.E_INVALID_ARGUMENT }
+            tcb(c.obj()).ctx[ipc.FS_BASE] = a0
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => {
+            if a0 != kura_abi.ABI_KURA && a0 != kura_abi.ABI_LINUX { return kura_abi.E_INVALID_ARGUMENT }
+            tcb(c.obj()).abi = a0
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => {

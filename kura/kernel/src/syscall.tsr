@@ -81,6 +81,12 @@ extern "C" fn kura_syscall() {
     if tp == 0 { return }
     let t = tcb(tp)
     let num = t.ctx[ipc.RAX]
+    // Linux の ABI のスレッド：syscall はすべて fault_handler（Linux 互換のサーバ）が代わりに行う
+    if t.abi == kura_abi.ABI_LINUX {
+        t.timeout_at = 0
+        ipc.send_fault(tp, kura_abi.L_FAULT_LINUX_SYSCALL, num, 0, t.ctx[ipc.RIP], now)
+        return
+    }
     let r13 = t.ctx[ipc.R13]
     t.timeout_at = if r13 != 0 && (num == kura_abi.SYS_CALL || num == kura_abi.SYS_RECV || num == kura_abi.SYS_REPLY_RECV) { now + sched.ns_to_ticks(r13) } else { 0 }
     if kura_abi.tag_reserved(t.ctx[ipc.RSI]) != 0 && num >= 1 && num <= 7 && num != kura_abi.SYS_RECV && num != kura_abi.SYS_NBRECV {
@@ -408,6 +414,9 @@ extern "C" fn kura_prepare_return() -> u64 {
         }
         gdt.percpu(ci).user_cr3 = kpti.user_cr3(pml4)
         switch_fpu(ci, tp)
+        // FS ベース（Linux のプログラムの TLS）。コアごとに今の値を覚え、違うときだけ書く（CR4.FSGSBASE は立てないので、ユーザは変えられない）
+        let fb = t.ctx[ipc.FS_BASE]
+        if c.fs_base != fb { cpu.wrmsr(0xC0000100, fb); c.fs_base = fb }
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()
         apic.set_deadline(sched.next_deadline(ci, n2))

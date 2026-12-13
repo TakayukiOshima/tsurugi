@@ -96,6 +96,43 @@ fn concurrent_children() {
     check("partition is reused", d.wait().status == 3 && std.fs.read_to_string("/w3/tag.txt").unwrap_or(String.new()).as_str() == "four")
 }
 
+/// Linux 互換レイヤ（FR-25）：gcc -static でビルドした Linux の ELF（tests/linux/lxtest.c）を子プロセスとして動かす
+fn linux_test() {
+    if std.fs.read("/bin/lxtest").is_err() { println("RTSMOKE: no Linux test program (gcc not found)"); return }
+    let _ = std.fs.create_dir_all("/lx")
+    let _ = std.fs.write("/lx/in.txt", "hello")
+    let _ = std.fs.write("/lx/gone.txt", "x")
+    let t0 = std.time.unix_ms()
+    let o = std.process.Command.new("/bin/lxtest").args(&["a", "b"]).current_dir("/lx").env("LX_X", "42").stdin(b"hi").timeout_ms(30000).output()
+    check("linux program starts", o.is_ok())
+    if o.is_err() { return }
+    let o = o.unwrap()
+    let text = String.from_utf8_lossy(o.stdout.as_slice())
+    println("RTSMOKE: linux program took {} ms: {}", std.time.unix_ms() - t0, text.trim().replace("\n", " | "))
+    check("linux exit code", o.status == 3 && !o.timed_out)
+    check("linux args, env, stdin, cwd", text.contains("args=3 first=a x=42 stdin=hi cwd=/lx"))
+    check("linux files, stat, getdents, sandbox", text.contains("file=hello stat=1 dir=3 denied=1"))
+    check("linux brk and mmap", text.contains("mem=2003"))
+    check("linux tls, getrandom, time, uname", text.contains("tls=8 random=16 year_ok=1 sys=Linux pid=1"))
+    check("linux stderr", String.from_utf8_lossy(o.stderr.as_slice()).contains("to stderr"))
+    check("linux file changes", std.fs.read_to_string("/lx/sub/out.txt").unwrap_or(String.new()).as_str() == "hello+linux"
+        && std.fs.read_to_string("/lx/moved.txt").unwrap_or(String.new()).as_str() == "temp" && std.fs.read("/lx/gone.txt").is_err() && std.fs.read("/lx/tmp.txt").is_err())
+    let s = std.process.Command.new("/bin/lxtest").arg("sleep").current_dir("/lx").timeout_ms(30000).output().unwrap()
+    let st = String.from_utf8_lossy(s.stdout.as_slice())
+    println("RTSMOKE: linux {}", st.trim())
+    check("linux nanosleep", s.status == 0 && st.starts_with("slept=") && { let v = st.trim().slice(6, st.trim().len()).parse[u64]().unwrap_or(0); v >= 195 && v < 1000 })
+    let t = std.process.Command.new("/bin/lxtest").arg("tcp").env("KURA_NET", "*").current_dir("/lx").timeout_ms(30000).output().unwrap()
+    let tt = String.from_utf8_lossy(t.stdout.as_slice())
+    println("RTSMOKE: linux {}", tt.trim())
+    check("linux tcp with poll and non-blocking sockets", t.status == 0 && tt.contains("tcp=ok bytes=200000"))
+    let n = std.process.Command.new("/bin/lxtest").arg("tcp").current_dir("/lx").output().unwrap()
+    check("linux without KURA_NET has no network", n.status == 1 && String.from_utf8_lossy(n.stdout.as_slice()).contains("listen-failed errno=13"))
+    let f = std.process.Command.new("/bin/lxtest").arg("fault").current_dir("/lx").output().unwrap()
+    check("linux fault is reported", f.status == 139)
+    let mut k = 0
+    while k < 3 { check("repeated linux programs", std.process.Command.new("/bin/lxtest").arg("sleep").current_dir("/lx").output().unwrap().status == 0); k += 1 }
+}
+
 fn main() {
     tpm_test()
     if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }
@@ -162,6 +199,7 @@ fn main() {
     let mut k = 0
     while k < 5 { check("repeated children", std.process.Command.new("/bin/rtchild").current_dir("/work").output().unwrap().status == 3); k += 1 }
     check("missing program", std.process.Command.new("/bin/nothing").output().is_err())
+    linux_test()
     // 子の外部通信：KURA_NET を付けたときだけソケットを使える（親が代わりに送受信する）。親のソケットへは送れない
     let ps = p2p_core.platform.UdpSocket.bind(SocketAddr.localhost(0)).unwrap()
     let pport = ps.local.port
