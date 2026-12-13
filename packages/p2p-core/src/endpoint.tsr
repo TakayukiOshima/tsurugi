@@ -999,7 +999,9 @@ impl Endpoint {
             let cs = self.conns.get_mut(cid).unwrap()
             cs.conn.on_timer(now)
             let since = if now > cs.last_recv { now - cs.last_recv } else { 0 }
-            if since >= self.cfg.ping_interval_ms * (cs.misses as u64 + 1) {
+            // PING は前の PING から間隔をあけて送る（自分が長く止まっていた後でも、相手に答える時間を残す）
+            let since_ping = if now > cs.last_ping { now - cs.last_ping } else { 0 }
+            if since >= self.cfg.ping_interval_ms && (cs.misses == 0 || since_ping >= self.cfg.ping_interval_ms) {
                 if cs.misses >= self.cfg.ping_misses { dead.push(cs.peer) } else { cs.conn.queue_ping(); cs.misses += 1; cs.last_ping = now }
             }
         }
@@ -1194,6 +1196,27 @@ fn liveness_detects_departure_and_kinds_are_separated() {
     let mut gone = false
     for e in log.iter() { match &e.1 { Event.Disconnected { peer, .. } => if *peer == f { gone = true }, _ => {} } }
     assert(gone && !alone[0].is_connected(&f))
+}
+
+@test
+fn liveness_survives_a_long_stall_of_both_sides() {
+    assert(crypto.init())
+    let mut eps = Vec.new()
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    eps.push(Endpoint.new(Identity.generate(), test_cfg("tsumugi")).unwrap())
+    let b = eps[1].node_id()
+    let addr = eps[1].local_addr()
+    eps[0].connect(addr, Some(b))
+    let mut log = Vec.new()
+    run(&mut eps, 300, &mut log)
+    assert(eps[0].is_connected(&b))
+    // 両方が生存確認 3 回分より長く止まっても（長いビルドなど）、再開後の PING に答えれば切れない
+    let t = std.time.unix_ms()
+    while std.time.unix_ms() < t + 1500 {}
+    run(&mut eps, 600, &mut log)
+    let mut gone = false
+    for e in log.iter() { match &e.1 { Event.Disconnected { .. } => gone = true, _ => {} } }
+    assert(!gone && eps[0].is_connected(&b))
 }
 
 @test
