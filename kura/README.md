@@ -73,6 +73,8 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
+| KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
+| IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
 | T-13 | 64 コア・2 NUMA ノード | 未実施（SMP が未実装） |
 
@@ -104,10 +106,10 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
-| SR-03 | × | IOMMU（IOSpace の MapDMA は IllegalOperation を返す） |
+| SR-03 | ○ | IOMMU（Intel VT-d の DMA リマッピング）。デバイスが DMA できるのは IOSpace に登録した Frame だけ（ktest の IOMMU、smoke の否定側の試験） |
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要） |
-| SR-06 | △ | ユーザへ戻る前の verw（CPU バッファの消去）。KPTI・IBRS は未実装 |
+| SR-06 | △ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。IBRS・STIBP は未実装 |
 | SR-07 | △ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM の計測ブートは未対応 |
 | SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。dm-verity 相当のハッシュ木はなく、initrd 全体のハッシュ |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
@@ -187,13 +189,15 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `SYS_DEBUG_GETC`（0xFF03）・`SYS_DEBUG_WALLCLOCK`（0xFF04） | シリアル（COM1）からの 1 文字の読取り、RTC の UNIX 時刻 |
 | `Untyped.RetypeAt`（0x02） | デバイス Untyped の指定位置から Frame を切り出す（PCI の設定空間・BAR を写すため） |
 | `Frame.GetAddress`（0x44） | Frame の物理アドレス（DMA の宛先をデバイスに教えるため） |
+| `IOSpace.MapDMA`（0x60）・`UnmapDMA`（0x61） | Frame をデバイスの DMA の範囲（IOVA）に写す・外す。Frame のケイパビリティ 1 つにつき 1 か所で、写している間は CPU 用に写せず、Unmap・Delete・Revoke で IOMMU の表からも外れる。IOMMU がなければ IllegalOperation |
+| VSpace の大きさ | 4 KiB から 8 KiB に（KPTI：後ろの 4 KiB がユーザ実行中の最上位表） |
 | BootInfo の `pcie_ecam` | ACPI の MCFG から得た ECAM の物理アドレス |
 | デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
 | policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
 | policy の `spawn_mib` | 子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って `S_SPAWN_UNTYPED` に移す）と、自分の TCB・SchedControl・VSpace を渡す |
 | 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
-| policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）を渡す。持てるのは 1 サーバだけ |
+| policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）・IOSpace（`S_IO_SPACE`）を渡す。持てるのは 1 サーバだけ。kura_rt は DMA の領域（2 MiB）を IOVA = 物理アドレスで IOSpace に登録し、virtio の ACCESS_PLATFORM を受け入れる |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
 | policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（1 つまで）。root は起動時に共有の領域（2 MiB）・2 つの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）を作って持ち続け、両方の同じアドレス（`DRV_SHARED_VA`）に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者への合図・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2）・ディスクの要求の Endpoint を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`） |
 | デバイスを持つサーバの再起動 | 移して渡したデバイス Untyped を、消す前にサーバの CNode から root に戻して revoke する（切り出し位置が戻り、作り直したサーバがまたデバイスを写せる）。以前は再起動するとデバイスを失っていた |
@@ -251,7 +255,9 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
 - デバイスサーバは 1 つ、利用者も 1 つです。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
 - `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
-- IOMMU がないため、デバイスサーバ（とそれが扱うデバイスの DMA）は物理メモリのどこにでも書けます
+- IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
+- 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
+- KPTI のトランポリン（入口のコード・GDT・TSS・IDT・コアごとの領域）の位置はユーザ実行中も TLB に載るため、カーネルの位置（KASLR）の手がかりになります（Linux の cpu_entry_area と同じ）。PCID は TCG にないため、PCID を使う経路は QEMU では試せていません
 
 ## 詳細設計書との違い
 
@@ -269,6 +275,6 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ## 今後の作業
 
-SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、KPTI と PCID、IOMMU、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
+SMP（AP の起動・ビッグカーネルロック・IPI）と NUMA、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
 子プロセスの同時実行（今は 1 つずつ。親は待たずに進められる）、ルータ広告による IPv6 のアドレスの設定、TCP の SACK、
 Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

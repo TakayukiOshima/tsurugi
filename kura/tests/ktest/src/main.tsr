@@ -249,7 +249,7 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(" us\n")
     result("T-11", rt2.err() == kura_abi.E_TIMEOUT && el >= 9_000_000 && el < 200_000_000, kura_abi.error_name(rt2.err()))
 
-    // T-12：IOMMU（VT-d）の IOSpace。Frame をデバイスの DMA の範囲に写す。1 つのケイパビリティで写せるのは 1 か所、
+    // IOMMU（VT-d）の IOSpace。Frame をデバイスの DMA の範囲に写す。1 つのケイパビリティで写せるのは 1 か所、
     // 同じ IOVA に二重には写せない、DMA 用に写したケイパビリティは CPU 用には写せない、消せば DMA の範囲から外れる
     let iof = new_obj(kura_abi.OBJ_FRAME, 12)
     let iopa = match inv.frame_address(iof) { Some(x) => x, None => 0 }
@@ -271,7 +271,7 @@ extern "C" fn _start(info: u64) -> ! {
     let m8 = inv.io_unmap_dma(iosp, iopa)
     let ok12 = m1 == kura_abi.OK && m2 == kura_abi.E_ILLEGAL_OPERATION && m3 == kura_abi.E_DELETE_FIRST && m4 == kura_abi.E_ALIGNMENT
     let ok12b = m5 == kura_abi.E_ILLEGAL_OPERATION && m6 == kura_abi.E_PERMISSION_DENIED && d1 == kura_abi.OK && m7 == kura_abi.OK && m8 == kura_abi.OK
-    io.puts("KTEST: T-12 map ")
+    io.puts("KTEST: IOMMU map ")
     io.puts(kura_abi.error_name(m1))
     io.puts(", twice ")
     io.puts(kura_abi.error_name(m2))
@@ -284,7 +284,7 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(", after delete ")
     io.puts(kura_abi.error_name(m7))
     io.puts("\n")
-    result("T-12", ok12 && ok12b, "IOMMU: DMA only to registered frames, one mapping per capability, removed on delete")
+    result("IOMMU", ok12 && ok12b, "IOMMU: DMA only to registered frames, one mapping per capability, removed on delete")
 
     // T-08：予算 1 ms / 周期 10 ms のスレッドが（より高い優先度で）無限ループしても、他のスレッドは動き続ける
     let base = busy_ns(100_000_000)
