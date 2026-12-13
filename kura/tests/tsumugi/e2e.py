@@ -528,6 +528,9 @@ def main():
             vm.expect(r"devd: first interrupt from virtio-net", 60)
         if not any("root: restarted devd" in l for l in vm.lines):
             vm.expect(r"root: restarted devd", 120)
+        # 作り直したデバイスサーバの起動の表示が終わるまで待つ（シリアルを共有しているので、チャットの返事と混ざらないように）
+        if sum("devd: virtio-net up" in l for l in vm.lines) < 2:
+            vm.expect(r"devd: virtio-net up", 120)
         print("ok   devd: the device server crashed on purpose and was restarted; the network and disk keep working", flush=True)
         print("ok   connect: Linux <-> Kura (Noise XX over virtio-net and UDP/IP; device server, interrupt-driven)", flush=True)
         # Kura のチャット（AI シェル）
