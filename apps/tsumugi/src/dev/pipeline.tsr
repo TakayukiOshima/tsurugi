@@ -277,7 +277,7 @@ pub fn ai_change_p(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &T
             }
         }
         let prompt = format("<<<指針>>>\nTsurugi のアプリのソースを、指示に従って書き換えます。変更したファイルを `=== FILE パス` から `=== END` までで全文出力してください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<指示>>>\n{}\n", tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback.as_str()), instruction)
-        let out = backend.complete_p(prompt.as_str(), if attempts == 1 { instruction } else { "__fix__" }, p)?
+        let out = backend.complete_task_p(tsumugi.ai.local.TASK_CODE, prompt.as_str(), if attempts == 1 { instruction } else { "__fix__" }, p)?
         let files = parse_files(out.as_str())
         if files.is_empty() { feedback = String.from("ファイルが出力されていません"); continue }
         // 作業ツリーをブランチの内容にしてから書き換える
@@ -375,7 +375,7 @@ pub fn ai_resolve(mc: &MergeCard, feedback: &str, backend: &mut Backend, p: &mut
     for c in mc.state.conflicted.iter() { ctx.push_str(format("=== FILE {}\n{}=== END\n", c.path, c.marked).as_str()) }
     let prompt = format("<<<指針>>>\nTsurugi のアプリのソースで、2 つの変更がぶつかりました。`<<<<<<< ours` から `=======` までが現在の版、`=======` から `>>>>>>> theirs` までが反映しようとしている変更です。両方の意図を生かすように直し、衝突したファイルを `=== FILE パス` から `=== END` までで全文出力してください。衝突の印は残さないでください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<変更の指示>>>\n{}\n",
         tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback), mc.change.instruction)
-    let out = backend.complete_p(prompt.as_str(), "__merge__", p)?
+    let out = backend.complete_task_p(tsumugi.ai.local.TASK_CODE, prompt.as_str(), "__merge__", p)?
     let files = parse_files(out.as_str())
     let mut res = Vec.new()
     for c in mc.state.conflicted.iter() {

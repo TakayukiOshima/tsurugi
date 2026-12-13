@@ -1,0 +1,619 @@
+//! テンソル並列（M07、要件 AI-01 の LAN 内）：1 つの層の行列を複数のノードで分けて計算する。
+//!
+//! 分け方は「行で分ける」だけにする。各ノードは行列の自分の行だけを持ち、入力の全体を受け取って自分の行の結果を返す。
+//! 各行の計算（内積と丸め）は行列を分けても変わらないので、結果は 1 台で計算した場合とビット単位で同じになる
+//! （検証（AI-06）の比較や、ローカルへの切替のあとも同じ続きが出る）。
+//!
+//! 1 つの層は次のように進む（調整役＝要求元のノードが残差・正規化・ルーターを受け持ち、受け持ちの 0 番も自分で計算する）：
+//!   1. OP_ATTN：正規化した入力 → 自分の頭（kv の頭を分け、その頭を使う q の頭）の q・k・v、RoPE、注意。KV キャッシュは自分の頭の分だけ持つ
+//!   2. OP_WO：全部の頭の注意の出力 → wo の自分の行
+//!   3. 密な層：OP_UP（FFN の中間の自分の行：silu(gate·x)·(up·x)）→ OP_DOWN（中間の全体 → down の自分の行）
+//!      MoE の層：OP_EXPERTS（調整役が選んだ専門家のうち、自分が持つ専門家の出力。専門家は番号の区間で分ける）
+//! 往復は 1 層に 3〜4 回なので、往復時間の短い LAN 内のノードだけで組む。
+
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.NodeId
+use tsumugi.common.err.{Error, Hash, ai}
+use tsumugi.common.pump.Pump
+use tsumugi.ai.engine
+use tsumugi.ai.engine.{Config, Layer, QMatrix, Expert, bf16, rmsnorm}
+
+/// 受け持ちの数の上限（自分を含む）
+pub const MAX_SHARDS: usize = 8
+
+pub const OP_ATTN: u64 = 1
+pub const OP_WO: u64 = 2
+pub const OP_UP: u64 = 3
+pub const OP_DOWN: u64 = 4
+pub const OP_EXPERTS: u64 = 5
+
+/// total を n 個に分けたときの j 番目の区間
+pub fn part(total: usize, j: usize, n: usize) -> (usize, usize) { (total * j / n, total * (j + 1) / n) }
+
+/// 受け持ち j の範囲：(kv の頭, q の頭, 出力の行（hidden）, FFN の中間の行, 専門家)
+pub struct Ranges {
+    pub kv: (usize, usize)
+    pub q: (usize, usize)
+    pub rows: (usize, usize)
+    pub ffn: (usize, usize)
+    pub experts: (usize, usize)
+}
+
+pub fn ranges(c: &Config, j: usize, n: usize) -> Ranges {
+    let group = c.heads / c.kv_heads
+    let kv = part(c.kv_heads, j, n)
+    Ranges { kv: kv, q: (kv.0 * group, kv.1 * group), rows: part(c.hidden, j, n), ffn: part(c.ffn, j, n), experts: part(c.experts, j, n) }
+}
+
+/// 分けられる数か（kv の頭が 1 つもない受け持ちは作らない）
+pub fn can_split(c: &Config, n: usize) -> bool { n >= 1 && n <= MAX_SHARDS && n <= c.kv_heads && c.kv_heads > 0 && c.heads % c.kv_heads == 0 }
+
+// ---------------- 受け持ち（行列の一部） ----------------
+
+pub struct ShardLayer {
+    wq: QMatrix
+    wk: QMatrix
+    wv: QMatrix
+    q_norm: Vec[f32]
+    k_norm: Vec[f32]
+    wo: QMatrix
+    /// 密な層の gate・up（中間の自分の行）と down（出力の自分の行）
+    mlp: Option[Expert]
+    /// MoE の層：自分が持つ専門家（番号は experts.0 から）
+    experts: Vec[Expert]
+}
+
+pub struct Shard {
+    pub cfg: Config
+    pub index: usize
+    pub count: usize
+    pub r: Ranges
+    layers: Vec[ShardLayer]
+}
+
+/// 受け持ちのセッション（自分の kv の頭の分の KV キャッシュ）
+pub struct ShardSession {
+    keys: Vec[Vec[Vec[f32]]]
+    vals: Vec[Vec[Vec[f32]]]
+    pub max_ctx: usize
+}
+
+impl ShardSession {
+    pub fn pos(&self) -> usize { if self.keys.is_empty() { 0 } else { self.keys[0].len() } }
+}
+
+impl Shard {
+    /// 層の全体から受け持ち index（count 個のうち）の分を切り出す
+    pub fn from_layers(cfg: &Config, layers: &Vec[Layer], index: usize, count: usize) -> Result[Shard, Error] {
+        if !can_split(cfg, count) || index >= count { return Err(ai("tp-bad-split")) }
+        let r = ranges(cfg, index, count)
+        let hd = cfg.head_dim
+        let mut out = Vec.new()
+        for l in layers.iter() {
+            let mlp = match &l.mlp {
+                Some(e) => Some(Expert { gate: e.gate.rows_slice(r.ffn.0, r.ffn.1), up: e.up.rows_slice(r.ffn.0, r.ffn.1), down: e.down.rows_slice(r.rows.0, r.rows.1) }),
+                None => None,
+            }
+            let mut ex = Vec.new()
+            if mlp.is_none() {
+                if l.experts.len() != cfg.experts { return Err(ai("tp-bad-layer")) }
+                let mut e = r.experts.0
+                while e < r.experts.1 { ex.push(l.experts[e].clone()); e += 1 }
+            }
+            out.push(ShardLayer { wq: l.wq.rows_slice(r.q.0 * hd, r.q.1 * hd), wk: l.wk.rows_slice(r.kv.0 * hd, r.kv.1 * hd), wv: l.wv.rows_slice(r.kv.0 * hd, r.kv.1 * hd),
+                q_norm: l.q_norm.clone(), k_norm: l.k_norm.clone(), wo: l.wo.rows_slice(r.rows.0, r.rows.1), mlp: mlp, experts: ex })
+        }
+        Ok(Shard { cfg: *cfg, index: index, count: count, r: r, layers: out })
+    }
+
+    pub fn open_session(&self, max_ctx: usize) -> ShardSession {
+        let mut k = Vec.new()
+        let mut v = Vec.new()
+        let mut i = 0usize
+        while i < self.layers.len() { k.push(Vec.new()); v.push(Vec.new()); i += 1 }
+        ShardSession { keys: k, vals: v, max_ctx: max_ctx }
+    }
+
+    pub fn truncate(&self, s: &mut ShardSession, n: usize) {
+        let mut i = 0usize
+        while i < s.keys.len() { s.keys[i].truncate(n); s.vals[i].truncate(n); i += 1 }
+    }
+
+    /// 1 つの操作。xs の形は操作ごとに確かめる（他ノードから来る入力なので、添字が範囲外にならないように）
+    pub fn op(&self, s: &mut ShardSession, op: u64, li: usize, xs: &Vec[Vec[f32]], eids: &Vec[u64]) -> Result[Vec[Vec[f32]], Error] {
+        let c = self.cfg
+        if li >= self.layers.len() { return Err(ai("tp-bad-layer")) }
+        let l = &self.layers[li]
+        let want = if op == OP_ATTN || op == OP_UP || op == OP_EXPERTS { c.hidden } else if op == OP_WO { c.heads * c.head_dim } else if op == OP_DOWN { c.ffn } else { return Err(ai("tp-bad-op")) }
+        for x in xs.iter() { if x.len() != want { return Err(ai("tp-bad-shape")) } }
+        if op == OP_ATTN {
+            let pos = s.keys[li].len()
+            if pos + xs.len() > s.max_ctx { return Err(ai("context-full")) }
+            let nq = self.r.q.1 - self.r.q.0
+            let nkv = self.r.kv.1 - self.r.kv.0
+            return Ok(engine.attention(&c, &l.wq, &l.wk, &l.wv, &l.q_norm, &l.k_norm, xs, nq, nkv, &mut s.keys[li], &mut s.vals[li], pos))
+        }
+        if op == OP_WO { return Ok(l.wo.matmat(xs)) }
+        if op == OP_UP || op == OP_DOWN {
+            let e = match &l.mlp { Some(e) => e, None => return Err(ai("tp-not-dense")) }
+            return Ok(if op == OP_UP { engine.swiglu_act(&e.gate, &e.up, xs) } else { e.down.matmat(xs) })
+        }
+        // OP_EXPERTS：eids はトークンごとに top_k 個の専門家の番号
+        if l.mlp.is_some() || eids.len() != xs.len() * c.top_k { return Err(ai("tp-bad-experts")) }
+        let mut picks = Vec.new()
+        let mut t = 0usize
+        while t < xs.len() {
+            let mut v = Vec.new()
+            let mut k = 0usize
+            while k < c.top_k { let e = eids[t * c.top_k + k] as usize; if e >= c.experts { return Err(ai("tp-bad-experts")) }; v.push((e, 0.0f32)); k += 1 }
+            picks.push(v)
+            t += 1
+        }
+        Ok(engine.run_experts(&l.experts, self.r.experts.0, self.r.experts.1, &picks, xs))
+    }
+}
+
+// ---------------- 受け持ちの集まり ----------------
+
+/// 受け持ちの全部に同じ操作を頼み、受け持ちの順に結果を返す。ネットワークでは全部に送ってから待つ（並行に計算される）
+pub trait Shards {
+    fn count(&self) -> usize
+    fn run(&mut self, p: &mut dyn Pump, op: u64, li: usize, xs: &Vec[Vec[f32]], eids: &Vec[u64]) -> Result[Vec[Vec[Vec[f32]]], Error]
+    fn truncate(&mut self, p: &mut dyn Pump, n: usize) -> Result[(), Error]
+}
+
+/// 同じプロセスの中の受け持ち（試験用。調整役の 0 番の計算にも使う）
+pub struct LocalShards {
+    pub shards: Vec[Shard]
+    sess: Vec[ShardSession]
+}
+
+impl LocalShards {
+    pub fn new(cfg: &Config, layers: &Vec[Layer], n: usize, max_ctx: usize) -> Result[LocalShards, Error] {
+        let mut v = Vec.new()
+        let mut ss = Vec.new()
+        let mut j = 0usize
+        while j < n { let s = Shard.from_layers(cfg, layers, j, n)?; ss.push(s.open_session(max_ctx)); v.push(s); j += 1 }
+        Ok(LocalShards { shards: v, sess: ss })
+    }
+}
+
+impl Shards for LocalShards {
+    fn count(&self) -> usize { self.shards.len() }
+    fn run(&mut self, p: &mut dyn Pump, op: u64, li: usize, xs: &Vec[Vec[f32]], eids: &Vec[u64]) -> Result[Vec[Vec[Vec[f32]]], Error] {
+        let mut out = Vec.new()
+        let mut j = 0usize
+        while j < self.shards.len() { let r = self.shards[j].op(&mut self.sess[j], op, li, xs, eids)?; out.push(r); j += 1 }
+        p.pump()
+        Ok(out)
+    }
+    fn truncate(&mut self, p: &mut dyn Pump, n: usize) -> Result[(), Error] {
+        let mut j = 0usize
+        while j < self.shards.len() { self.shards[j].truncate(&mut self.sess[j], n); j += 1 }
+        Ok(())
+    }
+}
+
+// ---------------- 調整役 ----------------
+
+/// 調整役：残差・正規化・MoE のルーターを受け持ち、行列の計算は受け持ちに頼む
+pub struct Coord {
+    pub cfg: Config
+    attn_norm: Vec[Vec[f32]]
+    ffn_norm: Vec[Vec[f32]]
+    routers: Vec[QMatrix]
+    dense: Vec[bool]
+    pub pos: usize
+}
+
+/// 受け持ちの順につなげる（トークンごと）
+fn concat(parts: &Vec[Vec[Vec[f32]]], nt: usize) -> Result[Vec[Vec[f32]], Error] {
+    let mut out = Vec.new()
+    let mut t = 0usize
+    while t < nt {
+        let mut v = Vec.new()
+        for p in parts.iter() { if p.len() != nt { return Err(ai("tp-bad-reply")) }; v.extend_from_slice(p[t].as_slice()) }
+        out.push(v)
+        t += 1
+    }
+    Ok(out)
+}
+
+impl Coord {
+    pub fn new(cfg: &Config, layers: &Vec[Layer]) -> Coord {
+        let mut an = Vec.new()
+        let mut fnm = Vec.new()
+        let mut rs = Vec.new()
+        let mut d = Vec.new()
+        for l in layers.iter() { an.push(l.attn_norm.clone()); fnm.push(l.ffn_norm.clone()); rs.push(l.router.clone()); d.push(l.mlp.is_some()) }
+        Coord { cfg: *cfg, attn_norm: an, ffn_norm: fnm, routers: rs, dense: d, pos: 0 }
+    }
+
+    pub fn truncate(&mut self, sh: &mut dyn Shards, p: &mut dyn Pump, n: usize) -> Result[(), Error] {
+        sh.truncate(p, n)?
+        if n < self.pos { self.pos = n }
+        Ok(())
+    }
+
+    /// 続いた複数のトークンを全部の層に通す（結果は engine.Stage.forward_batch と同じ）
+    pub fn forward_batch(&mut self, sh: &mut dyn Shards, p: &mut dyn Pump, xs: &Vec[Vec[f32]]) -> Result[Vec[Vec[f32]], Error] {
+        let c = self.cfg
+        let eps = c.eps()
+        let nt = xs.len()
+        let none = Vec.new()
+        let mut h = xs.clone()
+        let mut li = 0usize
+        while li < self.dense.len() {
+            let mut n = Vec.with_capacity(nt)
+            for x in h.iter() { n.push(rmsnorm(x.as_slice(), &self.attn_norm[li], eps)) }
+            let atts = concat(&sh.run(p, OP_ATTN, li, &n, &none)?, nt)?
+            let os = concat(&sh.run(p, OP_WO, li, &atts, &none)?, nt)?
+            let mut n2 = Vec.with_capacity(nt)
+            let mut t = 0usize
+            while t < nt {
+                if os[t].len() != c.hidden { return Err(ai("tp-bad-reply")) }
+                let mut i = 0usize
+                while i < c.hidden { h[t][i] = bf16(h[t][i] + os[t][i]); i += 1 }
+                n2.push(rmsnorm(h[t].as_slice(), &self.ffn_norm[li], eps))
+                t += 1
+            }
+            let ffn = if self.dense[li] {
+                let a = concat(&sh.run(p, OP_UP, li, &n2, &none)?, nt)?
+                concat(&sh.run(p, OP_DOWN, li, &a, &none)?, nt)?
+            } else {
+                let picks = engine.moe_picks(&c, &self.routers[li], &n2)
+                let mut eids = Vec.new()
+                for pk in picks.iter() { for e in pk.iter() { eids.push(e.0 as u64) } }
+                let parts = sh.run(p, OP_EXPERTS, li, &n2, &eids)?
+                let mut outs = Vec.new()
+                for q in parts.iter() { for o in q.iter() { if o.len() != c.hidden { return Err(ai("tp-bad-reply")) }; outs.push(o.clone()) } }
+                if outs.len() != nt * c.top_k { return Err(ai("tp-bad-reply")) }
+                engine.moe_combine(&c, &picks, 0, c.experts, &outs)
+            }
+            t = 0
+            while t < nt {
+                if ffn[t].len() != c.hidden { return Err(ai("tp-bad-reply")) }
+                let mut i = 0usize
+                while i < c.hidden { h[t][i] = bf16(h[t][i] + ffn[t][i]); i += 1 }
+                t += 1
+            }
+            p.pump()
+            li += 1
+        }
+        self.pos += nt
+        Ok(h)
+    }
+}
+
+// ---------------- 通信 ----------------
+
+/// 推論チャネルのテンソル並列のメッセージ（キー 0）。キー 9 が操作（OP_*、または下の S_*）
+pub const T_TP: u64 = 9
+/// 応答（router の T_RESULT・T_ERROR と同じ値）
+pub const R_OK: u64 = 3
+pub const R_ERR: u64 = 7
+/// 同じモデルを持っているか
+pub const S_PROBE: u64 = 20
+/// セッションを開く（キー 4 に受け持ちの番号、10 に数、12 に文脈の長さ）
+pub const S_OPEN: u64 = 21
+pub const S_TRUNCATE: u64 = 22
+pub const S_CLOSE: u64 = 23
+
+pub fn req(op: u64, session: u64, model: &Hash, li: usize, xs: &Vec[Vec[f32]], eids: &Vec[u64], extra: &Vec[(u64, u64)]) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, T_TP)
+    m.u(1, session)
+    m.u(3, li as u64)
+    m.b(5, model)
+    let mut a = Vec.new()
+    for x in xs.iter() { a.push(p2p_core.cbor.bytes(engine.encode_activations(x).as_slice())) }
+    // キー 6 は必ず入れる（ノードは推論チャネルの要求かをキー 6 で見分ける）
+    m.put(6, Cbor.Array(a))
+    if !eids.is_empty() { let mut ev = Vec.new(); for e in eids.iter() { ev.push(Cbor.Uint(*e)) }; m.put(8, Cbor.Array(ev)) }
+    m.u(9, op)
+    for kv in extra.iter() { m.u(kv.0, kv.1) }
+    m.encode()
+}
+
+pub fn reply(ok: bool, session: u64, model: &Hash, ys: &Vec[Vec[f32]]) -> Vec[u8] {
+    let mut m = MapB.new()
+    m.u(0, if ok { R_OK } else { R_ERR })
+    m.u(1, session)
+    m.b(5, model)
+    let mut a = Vec.new()
+    for y in ys.iter() { a.push(p2p_core.cbor.bytes(engine.encode_activations(y).as_slice())) }
+    m.put(6, Cbor.Array(a))
+    m.encode()
+}
+
+fn data_of(c: &Cbor) -> Result[Vec[Vec[f32]], Error] {
+    let mut out = Vec.new()
+    match c.array(6) {
+        Some(a) => {
+            if a.len() > 4096 { return Err(ai("tp-too-many")) }
+            for x in a.iter() { match x.as_bytes() { Some(b) => out.push(engine.decode_activations(b.as_slice())?), None => return Err(ai("bad-activations")) } }
+        }
+        None => {}
+    }
+    Ok(out)
+}
+
+/// 応答を読む
+pub fn parse_reply(b: &[]u8) -> Result[Vec[Vec[f32]], Error] {
+    let c = match Cbor.decode(b) { Ok(c) => c, Err(_) => return Err(ai("tp-bad-reply")) }
+    if c.uint(0) != Some(R_OK) { return Err(ai("tp-shard-error")) }
+    data_of(&c)
+}
+
+/// 計算を引き受ける側：同じモデルの層の全体を持ち、頼まれた分け方の受け持ちを切り出して計算する
+pub struct TpServer {
+    pub model: Hash
+    pub cfg: Config
+    layers: Vec[Layer]
+    shards: Vec[Shard]
+    sessions: Vec[(NodeId, u64, usize, ShardSession)]
+    pub max_sessions: usize
+    pub served_ops: u64
+}
+
+impl TpServer {
+    pub fn new(model: Hash, cfg: Config, layers: Vec[Layer], max_sessions: usize) -> TpServer {
+        TpServer { model: model, cfg: cfg, layers: layers, shards: Vec.new(), sessions: Vec.new(), max_sessions: max_sessions, served_ops: 0 }
+    }
+    pub fn sessions_len(&self) -> usize { self.sessions.len() }
+
+    /// 要求の計算量（CU）：トークン数 × 1 層の活性パラメータ数 ÷ 受け持ちの数 ÷ 4（1 層は 3〜4 回の操作）
+    pub fn cost(&self, b: &[]u8) -> u64 {
+        let c = match Cbor.decode(b) { Ok(c) => c, Err(_) => return 1 }
+        let tokens = match c.array(6) { Some(a) => a.len() as u64, None => 0 }
+        let per = self.cfg.active_params_per_layer() / 4 / (if self.shards.is_empty() { 1 } else { self.shards[0].count as u64 })
+        tsumugi.core.rank.infer_cu(1, if tokens == 0 { 1 } else { tokens }, per)
+    }
+
+    fn find(&self, from: &NodeId, sid: u64) -> Option[usize] {
+        let mut i = 0usize
+        while i < self.sessions.len() { if self.sessions[i].0 == *from && self.sessions[i].1 == sid { return Some(i) }; i += 1 }
+        None
+    }
+
+    fn shard_for(&mut self, index: usize, count: usize) -> Result[usize, Error] {
+        let mut i = 0usize
+        while i < self.shards.len() { if self.shards[i].index == index && self.shards[i].count == count { return Ok(i) }; i += 1 }
+        // 使っていない切り出しは捨てる（同時に使う分け方は少ない）
+        let mut k = 0usize
+        while k < self.shards.len() {
+            let used = self.sessions.iter().any(|s| s.2 == k)
+            if !used && self.shards.len() >= 2 {
+                let _ = self.shards.remove(k)
+                for s in self.sessions.iter_mut() { if s.2 > k { s.2 -= 1 } }
+            } else { k += 1 }
+        }
+        self.shards.push(Shard.from_layers(&self.cfg, &self.layers, index, count)?)
+        Ok(self.shards.len() - 1)
+    }
+
+    pub fn handle(&mut self, from: &NodeId, b: &[]u8) -> Vec[u8] {
+        let c = match Cbor.decode(b) { Ok(c) => c, Err(_) => return reply(false, 0, &self.model, &Vec.new()) }
+        let sid = c.uint(1).unwrap_or(0)
+        if c.uint(0) != Some(T_TP) || c.key32(5) != Some(self.model) { return reply(false, sid, &self.model, &Vec.new()) }
+        let op = c.uint(9).unwrap_or(0)
+        if op == S_PROBE { return reply(true, sid, &self.model, &Vec.new()) }
+        if op == S_OPEN {
+            let index = c.uint(4).unwrap_or(0) as usize
+            let count = c.uint(10).unwrap_or(0) as usize
+            let max_ctx = c.uint(12).unwrap_or(4096) as usize
+            match self.find(from, sid) { Some(i) => { let _ = self.sessions.remove(i) }, None => {} }
+            if self.sessions.len() >= self.max_sessions || max_ctx > 32768 { return reply(false, sid, &self.model, &Vec.new()) }
+            let k = match self.shard_for(index, count) { Ok(k) => k, Err(_) => return reply(false, sid, &self.model, &Vec.new()) }
+            let s = self.shards[k].open_session(max_ctx)
+            self.sessions.push((*from, sid, k, s))
+            return reply(true, sid, &self.model, &Vec.new())
+        }
+        let i = match self.find(from, sid) { Some(i) => i, None => return reply(false, sid, &self.model, &Vec.new()) }
+        if op == S_CLOSE { let _ = self.sessions.remove(i); return reply(true, sid, &self.model, &Vec.new()) }
+        let k = self.sessions[i].2
+        if op == S_TRUNCATE {
+            let n = c.uint(11).unwrap_or(0) as usize
+            self.shards[k].truncate(&mut self.sessions[i].3, n)
+            return reply(true, sid, &self.model, &Vec.new())
+        }
+        let xs = match data_of(&c) { Ok(x) => x, Err(_) => return reply(false, sid, &self.model, &Vec.new()) }
+        let mut eids = Vec.new()
+        match c.array(8) { Some(a) => { if a.len() > 65536 { return reply(false, sid, &self.model, &Vec.new()) }; for e in a.iter() { eids.push(e.as_uint().unwrap_or(u64.MAX)) } }, None => {} }
+        let li = c.uint(3).unwrap_or(u64.MAX)
+        if li > 100000 { return reply(false, sid, &self.model, &Vec.new()) }
+        match self.shards[k].op(&mut self.sessions[i].3, op, li as usize, &xs, &eids) {
+            Ok(ys) => { self.served_ops += 1; reply(true, sid, &self.model, &ys) }
+            Err(_) => reply(false, sid, &self.model, &Vec.new()),
+        }
+    }
+}
+
+/// 他ノードの受け持ち（0 番は自分で計算する）。要求は全部に送ってから自分の分を計算し、そのあと応答を待つ
+pub struct NetShards {
+    pub model: Hash
+    pub session: u64
+    pub peers: Vec[NodeId]
+    local: Shard
+    local_s: ShardSession
+    pub timeout_ms: u64
+}
+
+impl NetShards {
+    /// peers の全員にセッションを開いてもらう（受け持ちの数は 1 + peers）
+    pub fn open(p: &mut dyn Pump, model: &Hash, cfg: &Config, layers: &Vec[Layer], peers: &Vec[NodeId], max_ctx: usize, timeout_ms: u64) -> Result[NetShards, Error] {
+        let n = 1 + peers.len()
+        let local = Shard.from_layers(cfg, layers, 0, n)?
+        let rb = p2p_core.crypto.random_bytes(8)
+        let mut session = 1u64
+        for x in rb.iter() { session = (session << 8) | (*x as u64) }
+        session = session | 1u64
+        let mut ids = Vec.new()
+        let mut j = 0usize
+        while j < peers.len() {
+            let extra = Vec.from_slice(&[(4u64, (j + 1) as u64), (10u64, n as u64), (12u64, max_ctx as u64)])
+            ids.push(p.send_req(&peers[j], &req(S_OPEN, session, model, 0, &Vec.new(), &Vec.new(), &extra)))
+            j += 1
+        }
+        for id in ids.iter() {
+            match p.wait_resp(*id, timeout_ms) { Some(b) => { let _ = parse_reply(b.as_slice())? }, None => return Err(ai("tp-open-timeout")) }
+        }
+        let ls = local.open_session(max_ctx)
+        Ok(NetShards { model: *model, session: session, peers: peers.clone(), local: local, local_s: ls, timeout_ms: timeout_ms })
+    }
+
+    /// 他ノードのセッションを閉じる（応答は待たない）
+    pub fn close(&mut self, p: &mut dyn Pump) {
+        for q in self.peers.iter() { let _ = p.send_req(q, &req(S_CLOSE, self.session, &self.model, 0, &Vec.new(), &Vec.new(), &Vec.new())) }
+    }
+}
+
+/// 同じモデルを持っているノードだけを返す
+pub fn probe(p: &mut dyn Pump, model: &Hash, peers: &Vec[NodeId], timeout_ms: u64) -> Vec[NodeId] {
+    let mut ids = Vec.new()
+    for q in peers.iter() { ids.push(p.send_req(q, &req(S_PROBE, 0, model, 0, &Vec.new(), &Vec.new(), &Vec.new()))) }
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < peers.len() {
+        match p.wait_resp(ids[i], timeout_ms) { Some(b) => if parse_reply(b.as_slice()).is_ok() { out.push(peers[i]) }, None => {} }
+        i += 1
+    }
+    out
+}
+
+impl Shards for NetShards {
+    fn count(&self) -> usize { 1 + self.peers.len() }
+    fn run(&mut self, p: &mut dyn Pump, op: u64, li: usize, xs: &Vec[Vec[f32]], eids: &Vec[u64]) -> Result[Vec[Vec[Vec[f32]]], Error] {
+        let m = req(op, self.session, &self.model, li, xs, eids, &Vec.new())
+        let mut ids = Vec.new()
+        for q in self.peers.iter() { ids.push(p.send_req(q, &m)) }
+        let mut out = Vec.new()
+        out.push(self.local.op(&mut self.local_s, op, li, xs, eids)?)
+        for id in ids.iter() {
+            if *id == 0 { return Err(ai("tp-send-failed")) }
+            match p.wait_resp(*id, self.timeout_ms) { Some(b) => out.push(parse_reply(b.as_slice())?), None => return Err(ai("tp-timeout")) }
+        }
+        Ok(out)
+    }
+    fn truncate(&mut self, p: &mut dyn Pump, n: usize) -> Result[(), Error] {
+        self.local.truncate(&mut self.local_s, n)
+        let m = req(S_TRUNCATE, self.session, &self.model, 0, &Vec.new(), &Vec.new(), &Vec.from_slice(&[(11u64, n as u64)]))
+        let mut ids = Vec.new()
+        for q in self.peers.iter() { ids.push(p.send_req(q, &m)) }
+        for id in ids.iter() {
+            match p.wait_resp(*id, self.timeout_ms) { Some(b) => { let _ = parse_reply(b.as_slice())? }, None => return Err(ai("tp-timeout")) }
+        }
+        Ok(())
+    }
+}
+
+// ---------------- 試験 ----------------
+
+/// 試験用：仮想のノード（TpServer）に直接届ける Pump
+struct SimPump {
+    servers: Vec[(NodeId, TpServer)]
+    me: NodeId
+    replies: Vec[(u64, Vec[u8])]
+    next: u64
+    down: Vec[NodeId]
+}
+
+impl Pump for SimPump {
+    fn pump(&mut self) {}
+    fn send_req(&mut self, to: &NodeId, req: &Vec[u8]) -> u64 {
+        let id = self.next
+        self.next += 1
+        if self.down.contains(to) { return id }
+        let me = self.me
+        for s in self.servers.iter_mut() { if s.0 == *to { let r = s.1.handle(&me, req.as_slice()); self.replies.push((id, r)) } }
+        id
+    }
+    fn wait_resp(&mut self, id: u64, timeout_ms: u64) -> Option[Vec[u8]] {
+        let mut i = 0usize
+        while i < self.replies.len() { if self.replies[i].0 == id { return Some(self.replies.remove(i).1) }; i += 1 }
+        None
+    }
+}
+
+fn dense_cfg() -> Config {
+    Config { vocab: 260, hidden: 64, layers: 3, heads: 8, kv_heads: 4, head_dim: 32, experts: 0, top_k: 0, expert_ffn: 0, rope_theta_milli: 1000000000,
+        ffn: 96, rms_eps_nano: 1000, qk_norm: true, norm_topk: false }
+}
+
+fn check_split(cfg: &Config, seed: &[]u8, n: usize) {
+    let (ends, layers) = engine.random_model(cfg, seed)
+    let full = engine.Stage.new(*cfg, 0, layers.clone())
+    let mut fs = full.open_session(64)
+    let mut sh = LocalShards.new(cfg, &layers, n, 64).unwrap()
+    let mut co = Coord.new(cfg, &layers)
+    let mut np = tsumugi.common.pump.none()
+    // まとめて通す入力と、1 つずつの入力
+    let mut xs = Vec.new()
+    for t in [3usize, 41usize, 200usize, 7usize].iter() { xs.push(ends.embed_token(*t)) }
+    assert(full.forward_batch(&mut fs, &xs).unwrap() == co.forward_batch(&mut sh, &mut np, &xs).unwrap())
+    for t in [9usize, 120usize].iter() {
+        let x = Vec.from_slice(&[ends.embed_token(*t)])
+        assert(full.forward_batch(&mut fs, &x).unwrap() == co.forward_batch(&mut sh, &mut np, &x).unwrap())
+    }
+    // 切り詰めて計算し直しても同じ
+    full.truncate(&mut fs, 2)
+    co.truncate(&mut sh, &mut np, 2).unwrap()
+    let x = Vec.from_slice(&[ends.embed_token(77)])
+    assert(full.forward_batch(&mut fs, &x).unwrap() == co.forward_batch(&mut sh, &mut np, &x).unwrap())
+    assert(co.pos == 3)
+}
+
+@test
+fn tensor_parallel_equals_single_node_bit_for_bit() {
+    // 密な層（kv の頭 4）：2・3・4 台
+    let d = dense_cfg()
+    check_split(&d, b"tp-dense", 2)
+    check_split(&d, b"tp-dense", 3)
+    check_split(&d, b"tp-dense", 4)
+    // MoE（kv の頭 2、専門家 4）：2 台
+    check_split(&Config.tiny(), b"tp-moe", 2)
+    assert(!can_split(&d, 5))
+    assert(!can_split(&d, 0))
+    assert(Shard.from_layers(&d, &engine.random_model(&d, b"x").1, 4, 4).is_err())
+}
+
+@test
+fn tensor_parallel_over_the_network_and_bad_input() {
+    let cfg = dense_cfg()
+    let (ends, layers) = engine.random_model(&cfg, b"tp-net")
+    let model = p2p_core.crypto.sha256(b"model")
+    let a = [1u8; 32]
+    let b = [2u8; 32]
+    let mut sp = SimPump { servers: Vec.new(), me: [9u8; 32], replies: Vec.new(), next: 1, down: Vec.new() }
+    sp.servers.push((a, TpServer.new(model, cfg, layers.clone(), 4)))
+    sp.servers.push((b, TpServer.new(model, cfg, layers.clone(), 4)))
+    // モデルが違うノードは probe で外れる
+    let other = [3u8; 32]
+    sp.servers.push((other, TpServer.new(p2p_core.crypto.sha256(b"other"), cfg, layers.clone(), 4)))
+    let found = probe(&mut sp, &model, &Vec.from_slice(&[a, other, b]), 1000)
+    assert(found == Vec.from_slice(&[a, b]))
+    let mut ns = NetShards.open(&mut sp, &model, &cfg, &layers, &found, 64, 1000).unwrap()
+    assert(ns.count() == 3)
+    let mut co = Coord.new(&cfg, &layers)
+    let full = engine.Stage.new(cfg, 0, layers.clone())
+    let mut fs = full.open_session(64)
+    let mut xs = Vec.new()
+    for t in [5usize, 6usize, 250usize].iter() { xs.push(ends.embed_token(*t)) }
+    assert(full.forward_batch(&mut fs, &xs).unwrap() == co.forward_batch(&mut ns, &mut sp, &xs).unwrap())
+    co.truncate(&mut ns, &mut sp, 1).unwrap()
+    full.truncate(&mut fs, 1)
+    let x = Vec.from_slice(&[ends.embed_token(11)])
+    assert(full.forward_batch(&mut fs, &x).unwrap() == co.forward_batch(&mut ns, &mut sp, &x).unwrap())
+    assert(sp.servers[0].1.sessions_len() == 1 && sp.servers[0].1.served_ops > 0)
+    // 壊れた入力（形の違い・範囲外の層・知らないセッション）は断る
+    let bad = req(OP_ATTN, ns.session, &model, 0, &Vec.from_slice(&[Vec.repeat_value(0.0f32, 3)]), &Vec.new(), &Vec.new())
+    assert(parse_reply(sp.servers[0].1.handle(&[9u8; 32], bad.as_slice()).as_slice()).is_err())
+    let far = req(OP_WO, ns.session, &model, 99, &Vec.new(), &Vec.new(), &Vec.new())
+    assert(parse_reply(sp.servers[0].1.handle(&[9u8; 32], far.as_slice()).as_slice()).is_err())
+    assert(parse_reply(sp.servers[0].1.handle(&[8u8; 32], bad.as_slice()).as_slice()).is_err())
+    // 1 台が止まると誤りになる（呼んだ側はローカルの計算に切り替える）
+    sp.down.push(b)
+    assert(co.forward_batch(&mut ns, &mut sp, &x).is_err())
+    ns.close(&mut sp)
+    assert(sp.servers[0].1.sessions_len() == 0)
+}

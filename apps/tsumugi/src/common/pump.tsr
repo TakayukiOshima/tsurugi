@@ -8,6 +8,10 @@
 pub trait Pump {
     /// 少しだけ（待たずに）ほかの仕事を進める
     fn pump(&mut self)
+    /// 他ノードへの要求を送る（応答は wait_resp で待つ）。送れなければ 0。ノード以外（試験・コマンドライン）は送れない
+    fn send_req(&mut self, to: &[32]u8, req: &Vec[u8]) -> u64 { 0 }
+    /// send_req の応答を待つ（待つ間もノードの通信と入力を回す）
+    fn wait_resp(&mut self, id: u64, timeout_ms: u64) -> Option[Vec[u8]] { None }
 }
 
 /// 何もしない Pump（試験やコマンドラインの単発の処理）

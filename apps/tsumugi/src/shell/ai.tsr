@@ -191,7 +191,7 @@ pub fn parse_reply(text: &str) -> Result[Reply, String] {
 pub enum Backend {
     Model(LocalModel)
     /// 取り込んだ実際のモデル（Qwen3 系。ai/local.tsr）
-    Llm(tsumugi.ai.local.LocalLlm)
+    Llm(tsumugi.ai.local.Models)
     Scripted(Vec[(String, String)])
     /// 台本ファイル（呼ばれるたびに読み直す）
     ScriptFile(String)
@@ -232,7 +232,7 @@ impl Backend {
     }
 
     pub fn name(&self) -> String {
-        match self { Backend.Model(m) => m.name.clone(), Backend.Llm(m) => m.name.clone(), Backend.Scripted(_) => String.from("scripted"), Backend.ScriptFile(_) => String.from("scripted"), Backend.Unavailable => String.from("none") }
+        match self { Backend.Model(m) => m.name.clone(), Backend.Llm(m) => m.name(), Backend.Scripted(_) => String.from("scripted"), Backend.ScriptFile(_) => String.from("scripted"), Backend.Unavailable => String.from("none") }
     }
 
     /// 生成する。instruction は台本の照合に使う
@@ -240,6 +240,11 @@ impl Backend {
 
     /// complete と同じ。生成の間は p でノードの通信と入力を回す（ビルドや生成の間もノードを止めない）
     pub fn complete_p(&mut self, prompt: &str, instruction: &str, p: &mut dyn tsumugi.common.pump.Pump) -> Result[String, Error] {
+        self.complete_task_p(tsumugi.ai.local.TASK_PLAN, prompt, instruction, p)
+    }
+
+    /// complete_p と同じ。task（tsumugi.ai.local.TASK_PLAN・TASK_CODE）に合うモデルを使う（要件 AI-09）
+    pub fn complete_task_p(&mut self, task: &str, prompt: &str, instruction: &str, p: &mut dyn tsumugi.common.pump.Pump) -> Result[String, Error] {
         match self {
             Backend.Scripted(rules) => {
                 for r in rules.iter() { if instruction.contains(r.0.as_str()) { return Ok(r.1.clone()) } }
@@ -266,7 +271,7 @@ impl Backend {
             }
             Backend.Llm(m) => {
                 // 入力の先頭（指針・道具一覧）は毎回同じなので、KV キャッシュが使い回される
-                let out = m.chat_p(LLM_SYSTEM, prompt, LLM_MAX_NEW, p)?
+                let out = m.chat_task_p(task, LLM_SYSTEM, prompt, LLM_MAX_NEW, p)?
                 Ok(String.from(out.trim()))
             }
             Backend.ScriptFile(p) => {

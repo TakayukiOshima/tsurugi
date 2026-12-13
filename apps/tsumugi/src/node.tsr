@@ -33,6 +33,7 @@ use tsumugi.ai.router
 use tsumugi.ai.share
 use tsumugi.ai.local
 use tsumugi.ai.router.{Link, StageServer}
+use tsumugi.ai.tensor
 
 const RPC_STREAM: u32 = 7
 const ANNOUNCE_STREAM: u32 = 8
@@ -79,6 +80,8 @@ pub struct Node {
     pub merge: Option[(String, MergeCard)]
     pub install: Option[PendingInstall]
     pub stage_server: Option[StageServer]
+    /// テンソル並列の受け持ち（LAN 内の他ノードに頼まれたとき、同じモデルを読み込む）
+    pub tp_server: Option[tensor.TpServer]
     /// 他ノードからの計算の要求（公平な待ち行列の順に tick で処理する）
     pub serveq: router.ServeQueue
     pub joined_ms: u64
@@ -130,6 +133,33 @@ impl tsumugi.common.pump.Pump for Node {
         self.print_log()
         self.in_pump = false
     }
+
+    /// 推論チャネルの要求を送る（つながっていなければ 0）
+    fn send_req(&mut self, to: &[32]u8, req: &Vec[u8]) -> u64 {
+        if !self.ep.is_connected(to) { return 0 }
+        let id = self.next_rpc
+        self.next_rpc += 1
+        if !self.ep.send(to, transport.CH_INFER, RPC_STREAM, rpc_env(0, id, req.as_slice()).as_slice()) { return 0 }
+        // すぐ送り出す（相手が計算する間に、自分の受け持ちを計算する）
+        self.ep.flush_now()
+        id
+    }
+
+    /// 応答を待つ。待つ間も通信と入力を回す
+    fn wait_resp(&mut self, id: u64, timeout_ms: u64) -> Option[Vec[u8]] {
+        if id == 0 { return None }
+        let start = std.time.unix_ms()
+        loop {
+            let mut i = 0usize
+            while i < self.responses.len() { if self.responses[i].0 == id { return Some(self.responses.remove(i).1) }; i += 1 }
+            if std.time.unix_ms() > start + timeout_ms { return None }
+            self.tick(1)
+            if !self.in_pump {
+                let now = std.time.unix_ms()
+                if now >= self.last_pump_ms + 20 { self.last_pump_ms = now; self.service_input(); self.print_log() }
+            }
+        }
+    }
 }
 
 fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
@@ -166,7 +196,7 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
-            stage_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
+            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
@@ -587,7 +617,7 @@ impl Node {
         }
         let id = local.install(self.home.as_str(), &rec)?
         // AI シェルがモデルなしで動いていたら、取り寄せたモデルに切り替える
-        match &self.backend { Backend.Unavailable => match local.LocalLlm.load(self.home.as_str()) { Ok(l) => self.backend = Backend.Llm(l), Err(_) => {} }, _ => {} }
+        match &self.backend { Backend.Unavailable => match local.Models.load(self.home.as_str()) { Ok(l) => self.backend = Backend.Llm(l), Err(_) => {} }, _ => {} }
         Ok(format("{} {} を {} から取り寄せました（model={}、{} バイト、{} 秒、ライセンス {}）", m.name, m.version, short(from), tsumugi.common.err.short(&id), fetched, (std.time.unix_ms() - t0) / 1000, m.license))
     }
 
@@ -947,6 +977,30 @@ impl Node {
             self.serve_delegation(peer, payload.as_slice())
         } else if ch == transport.CH_DIST {
             dist.serve(&self.pubs, peer, payload.as_slice())
+        } else if ch == transport.CH_INFER && router.msg_type(payload.as_slice()) == tensor.T_TP {
+            // テンソル並列（LAN 内）：同じモデルを持っていれば受け持つ。計算の要求は公平な待ち行列に並べる
+            let now = std.time.unix_ms()
+            let c = match Cbor.decode(payload.as_slice()) { Ok(c) => c, Err(_) => return }
+            let model = c.key32(5).unwrap_or([0u8; 32])
+            let op = c.uint(9).unwrap_or(0)
+            if !self.consent || self.local_only || !self.limits.providing_now(now) || local.manifest_of(self.home.as_str(), hex(&model).as_str()).is_none() { tensor.reply(false, 0, &model, &Vec.new()) }
+            else if op == tensor.S_PROBE { tensor.reply(true, c.uint(1).unwrap_or(0), &model, &Vec.new()) }
+            else {
+                let have = match &self.tp_server { Some(t) => t.model == model, None => false }
+                if !have {
+                    match self.load_tp_server(&model) { Ok(t) => self.tp_server = Some(t), Err(e) => { self.say(format("[warn] テンソル並列の受け持ちを用意できません: {}", e)); self.tp_server = None } }
+                }
+                if self.tp_server.is_none() { tensor.reply(false, 0, &model, &Vec.new()) } else {
+                    let cost = match &self.tp_server { Some(t) => t.cost(payload.as_slice()), None => 1 }
+                    let band = self.sched.band_of(peer)
+                    let bal = self.sched.balance(peer, now)
+                    let e = self.sched.epoch(now)
+                    for p in self.serveq.push(peer, band, bal, e, id, payload.clone(), cost, now).into_iter() {
+                        let _ = self.ep.send(&p.from, transport.CH_INFER, RPC_STREAM, rpc_env(1, p.rpc, tensor.reply(false, 0, &model, &Vec.new()).as_slice()).as_slice())
+                    }
+                    return
+                }
+            }
         } else if ch == transport.CH_INFER {
             let now = std.time.unix_ms()
             if !self.limits.providing_now(now) || self.stage_server.is_none() { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
@@ -985,9 +1039,12 @@ impl Node {
         while std.time.unix_ms() < start + 20 {
             let p = match self.serveq.pop() { Some(p) => p, None => break }
             let reply = if !self.limits.providing_now(std.time.unix_ms()) { router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) }
+                else if router.msg_type(p.req.as_slice()) == tensor.T_TP { match &mut self.tp_server { Some(t) => t.handle(&p.from, p.req.as_slice()), None => tensor.reply(false, 0, &[0u8; 32], &Vec.new()) } }
                 else { match &mut self.stage_server { Some(s) => s.handle(&p.from, p.req.as_slice()), None => router.msg(router.T_ERROR, 0, 0, 0, 0, &[0u8; 32], &Vec.new()) } }
             let _ = self.ep.send(&p.from, transport.CH_INFER, RPC_STREAM, rpc_env(1, p.rpc, reply.as_slice()).as_slice())
         }
+        // 応答は次の poll を待たずに送り出す
+        self.ep.flush_now()
     }
 
     /// 1 回分の処理（受信・タイマー）
@@ -998,7 +1055,78 @@ impl Node {
         let _ = self.peers.purge_expired(now)
         if self.ranking() { self.rank_tick() }
         for n in std.mem.replace(&mut self.rt.notices, Vec.new()).into_iter() { self.say(format("[notify] {}: {}", n.0, n.1)) }
+        // テンソル並列で組んだノードが答えず、自分だけで計算し直したとき
+        let note = match &mut self.backend { Backend.Llm(m) => m.list[0].tp_note.take(), _ => None }
+        match note { Some(n) => self.say(format("[ai] テンソル並列で組んだノードが答えないため、自分だけで計算し直しました（{}）", n)), None => {} }
         if !self.in_pump { self.serve_deferred() }
+    }
+
+    /// テンソル並列の受け持ち用に、保存してあるモデルの層を読み込む
+    fn load_tp_server(&self, model: &Hash) -> Result[tensor.TpServer, Error] {
+        let (m, _) = match local.manifest_of(self.home.as_str(), hex(model).as_str()) { Some(x) => x, None => return Err(tsumugi.common.err.ai("no-such-model")) }
+        let layers = tsumugi.ai.model.load_layers(&m, &local.chunk_store(self.home.as_str()), 0, m.cfg.layers)?
+        Ok(tensor.TpServer.new(*model, m.cfg, layers, 8))
+    }
+
+    /// LAN 内（プライベートアドレス・同じ機械）でつながっているノード
+    pub fn lan_peers(&self) -> Vec[NodeId] {
+        let mut out = Vec.new()
+        for p in self.ep.connected_peers().iter() {
+            match self.ep.peer_addr(p) { Some(a) => if a.is_private() || a.is_loopback() { out.push(*p) }, None => {} }
+        }
+        out
+    }
+
+    /// テンソル並列を始める（AI シェルが使うモデルを、LAN 内の同じモデルを持つノードと分けて計算する）
+    pub fn tp_on(&mut self) -> String {
+        if self.local_only || !self.consent { return String.from("[err] P2P に参加していない（ローカル限定）ため使えません") }
+        let lan = self.lan_peers()
+        if lan.is_empty() { return String.from("[err] LAN 内でつながっているノードがありません") }
+        let mut be = self.take_backend()
+        let msg = match &mut be {
+            Backend.Llm(m) => match m.primary().enable_tp(&mut *self, &lan, 10000) {
+                Ok(ps) => {
+                    let mut names = String.new()
+                    for (i, q) in ps.iter().enumerate() { if i > 0 { names.push_str(", ") }; names.push_str(short(q).as_str()) }
+                    format("[ok] テンソル並列: {} 台（自分と {}）で 1 層の行列を分けて計算します", ps.len() + 1, names)
+                }
+                Err(e) => format("[err] テンソル並列を始められません: {}", e),
+            },
+            _ => String.from("[err] ローカル小型モデルがありません"),
+        }
+        self.put_backend(be)
+        msg
+    }
+
+    pub fn tp_off(&mut self) -> String {
+        let mut be = self.take_backend()
+        match &mut be { Backend.Llm(m) => m.primary().disable_tp(&mut *self), _ => {} }
+        self.put_backend(be)
+        String.from("[ok] テンソル並列をやめました")
+    }
+
+    /// テンソル並列で組んでいる台数（自分を含む。組んでいなければ 1）
+    pub fn tp_count(&mut self) -> usize {
+        match &mut self.backend { Backend.Llm(m) => m.primary().tp_peers().len() + 1, _ => 1 }
+    }
+
+    /// AI シェルのモデルでそのまま続きを生成する（動作確認用）
+    pub fn gen_text(&mut self, max_new: usize, prompt: &str) -> String {
+        let mut be = self.take_backend()
+        self.begin("文章の生成")
+        let r = match &mut be {
+            Backend.Llm(m) => {
+                let l = m.primary()
+                let ids = l.tok.encode(prompt, true)
+                match l.generate_p(&ids, max_new, &mut *self) { Ok(out) => Ok(format("{}{}", prompt, l.tok.decode(out.as_slice()))), Err(e) => Err(e) }
+            }
+            _ => Err(tsumugi.common.err.ai("no-local-model")),
+        }
+        self.end()
+        let note = match &mut be { Backend.Llm(m) => m.primary().tp_note.take(), _ => None }
+        self.put_backend(be)
+        match note { Some(n) => self.say(format("[ai] テンソル並列で組んだノードが答えないため、自分だけで計算し直しました（{}）", n)), None => {} }
+        match r { Ok(t) => format("[gen] {}", t.replace("\n", "\\n")), Err(e) => format("[err] {}", e) }
     }
 
     /// ノードの状態（RANK-08 の表示に使う）
@@ -1006,9 +1134,10 @@ impl Node {
         let (conns, rt, recs) = self.ep.stats()
         let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
-        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} busy={}",
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} busy={} tp={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
-            days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
+            days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() },
+            match &self.backend { Backend.Llm(m) => m.list[0].tp_peers().len() + 1, _ => 1 })
     }
 }
 

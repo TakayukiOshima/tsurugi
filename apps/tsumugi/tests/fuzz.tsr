@@ -11,6 +11,7 @@ use tsumugi.ai.engine
 use tsumugi.ai.engine.{Config, Layer, Ends, Stage, QMatrix}
 use tsumugi.ai.router
 use tsumugi.ai.router.StageServer
+use tsumugi.ai.tensor
 use tsumugi.ai.model.{ModelManifest, MANIFEST_TAG}
 use tsumugi.ai.tokenizer.Tokenizer
 use tsumugi.ai.share
@@ -144,6 +145,37 @@ fn stage_server_limits_sessions_opened_by_forward() {
     let mut s = 0u64
     while s < 50 { let _ = srv.handle(&from, router.msg(router.T_FORWARD, s, 1, 0, 2, &model, &one).as_slice()); s += 1 }
     assert(srv.sessions_len() == 3)
+}
+
+@test
+fn fuzz_tensor_parallel_server() {
+    assert(crypto.init())
+    let cfg = small_cfg()
+    let (ends, layers) = engine.random_model(&cfg, b"fuzz-tp")
+    let model = crypto.sha256(b"fuzz-model")
+    let x = ends.embed_token(5)
+    let one = Vec.from_slice(&[x.clone()])
+    let none = Vec.new()
+    let open = tensor.req(tensor.S_OPEN, 7, &model, 0, &none, &Vec.new(), &Vec.from_slice(&[(4u64, 0u64), (10u64, 1u64), (12u64, 64u64)]))
+    let seeds = fuzz.seeds(&[
+        open.clone(),
+        tensor.req(tensor.S_PROBE, 0, &model, 0, &none, &Vec.new(), &Vec.new()),
+        tensor.req(tensor.OP_ATTN, 7, &model, 1, &one, &Vec.new(), &Vec.new()),
+        tensor.req(tensor.OP_WO, 7, &model, 0, &Vec.from_slice(&[Vec.repeat_value(0.5f32, 32)]), &Vec.new(), &Vec.new()),
+        tensor.req(tensor.OP_EXPERTS, 7, &model, 0, &one, &Vec.from_slice(&[1u64]), &Vec.new()),
+        tensor.req(tensor.S_TRUNCATE, 7, &model, 0, &none, &Vec.new(), &Vec.from_slice(&[(11u64, 0u64)])),
+        tensor.req(tensor.S_CLOSE, 7, &model, 0, &none, &Vec.new(), &Vec.new()),
+    ])
+    let from = crypto.sha256(b"peer")
+    fuzz.run("tensor-parallel-server", &seeds, 1024, |b: &[]u8| {
+        let mut srv = tensor.TpServer.new(model, cfg, layers.clone(), 2)
+        let r1 = srv.handle(&from, b)
+        let _ = srv.handle(&from, open.as_slice())
+        let r2 = srv.handle(&from, b)
+        let _ = tensor.parse_reply(b)
+        assert(Cbor.decode(r1.as_slice()).is_ok() && Cbor.decode(r2.as_slice()).is_ok())
+        assert(srv.sessions_len() <= 2)
+    })
 }
 
 fn manifest_seed() -> (Vec[u8], ModelManifest) {

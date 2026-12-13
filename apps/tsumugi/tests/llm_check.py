@@ -230,6 +230,8 @@ class Node:
                 return m
         raise RuntimeError("待っていた行が出ません: %s\n%s" % (pat, "\n".join(self.lines[-20:])))
     def close(self):
+        if self.p.poll() is not None:
+            return
         try:
             self.send("/quit")
             self.p.wait(timeout=10)
@@ -256,6 +258,29 @@ def distribution(tmp, model_dir):
             nb.expect(r"\[ok\] .*取り寄せました", 120)
             nb.send("/status")
             nb.expect(r"\[status\] .*model=tiny-moe 1")
+            # テンソル並列：B が A（同じ機械＝LAN 内）と 1 層の行列を分けて計算する。結果は 1 台のときと同じ
+            want, _ = tsumugi("model", "generate", "分散して計算", "--max", "6", "--home", a)
+            want = want[:-1].replace("\n", "\\n") if want.endswith("\n") else want
+            nb.send("/model tp on")
+            nb.expect(r"\[ok\] テンソル並列: 2 台")
+            nb.send("/status")
+            nb.expect(r"\[status\] .* tp=2")
+            nb.send("/model gen 6 分散して計算")
+            got = nb.expect(r"\[gen\] (.*)", 120).group(1)
+            if got != want:
+                raise RuntimeError("テンソル並列の生成が 1 台のときと違います: %r / %r" % (got, want))
+            print("PASS テンソル並列（2 台）の生成が 1 台のときと同じ")
+            # 組んだノードが止まると、自分だけで計算し直す（結果は同じ）
+            na.close()
+            nb.send("/model gen 6 分散して計算")
+            got = nb.expect(r"\[gen\] (.*)", 120).group(1)
+            if not any("[ai] テンソル並列で組んだノードが答えない" in l for l in nb.lines):
+                nb.expect(r"\[ai\] テンソル並列で組んだノードが答えない", 30)
+            if got != want:
+                raise RuntimeError("切り替え後の生成が違います: %r / %r" % (got, want))
+            nb.send("/status")
+            nb.expect(r"\[status\] .* tp=1")
+            print("PASS テンソル並列の相手が止まったら自分だけで計算し直す")
         finally:
             nb.close()
     finally:
@@ -344,6 +369,35 @@ def main():
                 ok = got == p + ht.decode(want)
                 print(("PASS" if ok else "FAIL") + " %r → %r（基準 %r）" % (p, got[len(p):], ht.decode(want)))
                 fails += 0 if ok else 1
+            # テンソル並列（2 台）でも同じ続きになる（2 台目は同じモデルを置いたノード）
+            h2 = new_home(tmp, "real-home-2")
+            shutil.rmtree(os.path.join(h2, "models"), ignore_errors=True)
+            shutil.copytree(os.path.join(h, "models"), os.path.join(h2, "models"))
+            tsumugi("init", "--home", h, "--consent")
+            tsumugi("init", "--home", h2, "--consent")
+            p = "The capital of France is"
+            ref.cache = [([], []) for _ in range(ref.c["num_hidden_layers"])]
+            _, want = ref.run(ht.encode(p).ids, 8)
+            na = Node(h2, ["--port", "0", "--model", "none"])
+            try:
+                m = na.expect(r"\[ready\] id=([0-9a-f]+) port=(\d+)")
+                nb = Node(h, ["--port", "0", "--peer", "127.0.0.1:" + m.group(2)])
+                try:
+                    nb.expect(r"\[conn\] " + m.group(1), 60)
+                    nb.send("/model tp on")
+                    nb.expect(r"\[ok\] テンソル並列: 2 台", 60)
+                    nb.send("/model gen 8 " + p)
+                    got = nb.expect(r"\[gen\] (.*)", 600).group(1)
+                    ok = got == (p + ht.decode(want)).replace("\n", "\\n")
+                except RuntimeError as e:
+                    print(e)
+                    ok = False
+                finally:
+                    nb.close()
+            finally:
+                na.close()
+            print(("PASS" if ok else "FAIL") + " テンソル並列（2 台）で %r → 基準と同じ続き" % p)
+            fails += 0 if ok else 1
         else:
             print("SKIP 実際のモデル（TSUMUGI_QWEN_DIR）がありません")
     return 1 if fails else 0

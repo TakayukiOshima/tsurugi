@@ -264,6 +264,12 @@ impl QMatrix {
         ys
     }
 
+    /// 行 lo..hi だけの行列（各行の計算は元の行列と同じなので、結果も同じ）。テンソル並列で重みを分けるのに使う
+    pub fn rows_slice(&self, lo: usize, hi: usize) -> QMatrix {
+        let gpr = self.cols / GROUP
+        QMatrix { rows: hi - lo, cols: self.cols, scales: Vec.from_slice(&self.scales[lo * gpr..hi * gpr]), q: Vec.from_slice(&self.q[lo * self.cols / 2..hi * self.cols / 2]) }
+    }
+
     pub fn encode(&self, out: &mut Vec[u8]) {
         put32(out, self.rows as u32)
         put32(out, self.cols as u32)
@@ -553,9 +559,12 @@ fn head_norm(v: &mut Vec[f32], heads: usize, hd: usize, w: &Vec[f32], eps: f32) 
 }
 
 /// SwiGLU の FFN：down(silu(gate·x) * (up·x))。複数の入力をまとめて計算する
-fn swiglu(e: &Expert, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
-    let gs = e.gate.matmat(xs)
-    let us = e.up.matmat(xs)
+fn swiglu(e: &Expert, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] { e.down.matmat(&swiglu_act(&e.gate, &e.up, xs)) }
+
+/// SwiGLU の中間の値 silu(gate·x) * (up·x)（要素ごとに計算するので、gate・up の行を分けても同じ値になる）
+pub fn swiglu_act(gate: &QMatrix, up: &QMatrix, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
+    let gs = gate.matmat(xs)
+    let us = up.matmat(xs)
     let mut a = Vec.with_capacity(xs.len())
     let mut t = 0usize
     while t < xs.len() {
@@ -565,7 +574,7 @@ fn swiglu(e: &Expert, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
         a.push(v)
         t += 1
     }
-    e.down.matmat(&a)
+    a
 }
 
 fn rope(v: &mut Vec[f32], heads: usize, hd: usize, pos: usize, theta: f64) {
@@ -584,6 +593,72 @@ fn rope(v: &mut Vec[f32], heads: usize, hd: usize, pos: usize, theta: f64) {
         }
         h += 1
     }
+}
+
+/// 注意（GQA）。頭 nq 個・kv の頭 nkv 個の分（テンソル並列では、各ノードが自分の頭の行だけを持つ wq・wk・wv で呼ぶ）。
+/// 頭ごとの計算は他の頭によらないので、頭を分けても値は同じ。keys・vals はその kv の頭の分の KV キャッシュ（位置ごと）
+pub fn attention(c: &Config, wq: &QMatrix, wk: &QMatrix, wv: &QMatrix, q_norm: &Vec[f32], k_norm: &Vec[f32], n: &Vec[Vec[f32]], nq: usize, nkv: usize,
+        keys: &mut Vec[Vec[f32]], vals: &mut Vec[Vec[f32]], pos: usize) -> Vec[Vec[f32]] {
+    let hd = c.head_dim
+    let nt = n.len()
+    let theta = (c.rope_theta_milli as f64) / 1000.0
+    let eps = c.eps()
+    let mut qs = wq.matmat(n)
+    let mut ks = wk.matmat(n)
+    let vs = wv.matmat(n)
+    let base = keys.len()
+    let mut t = 0usize
+    while t < nt {
+        head_norm(&mut qs[t], nq, hd, q_norm, eps)
+        head_norm(&mut ks[t], nkv, hd, k_norm, eps)
+        rope(&mut qs[t], nq, hd, pos + t, theta)
+        rope(&mut ks[t], nkv, hd, pos + t, theta)
+        keys.push(ks[t].clone())
+        vals.push(vs[t].clone())
+        t += 1
+    }
+    let group = c.heads / c.kv_heads
+    let scale = 1.0f32 / ((hd as f64).sqrt() as f32)
+    let mut atts = Vec.with_capacity(nt)
+    t = 0
+    while t < nt {
+        // 位置 base + t までを見る（因果的）
+        let len = base + t + 1
+        let q = &qs[t]
+        let mut att = Vec.repeat_value(0.0f32, nq * hd)
+        let mut hh = 0usize
+        while hh < nq {
+            let kvh = hh / group
+            let mut scores = Vec.with_capacity(len)
+            let mut mx = -1.0e30f32
+            let mut p = 0usize
+            while p < len {
+                let mut d = 0.0f32
+                let mut i = 0usize
+                while i < hd { d = d + q[hh * hd + i] * keys[p][kvh * hd + i]; i += 1 }
+                let sc = d * scale
+                if sc > mx { mx = sc }
+                scores.push(sc)
+                p += 1
+            }
+            let mut sum = 0.0f32
+            p = 0
+            while p < len { scores[p] = (scores[p] - mx).exp(); sum = sum + scores[p]; p += 1 }
+            p = 0
+            while p < len {
+                let w = scores[p] / sum
+                let mut i = 0usize
+                while i < hd { att[hh * hd + i] = att[hh * hd + i] + w * vals[p][kvh * hd + i]; i += 1 }
+                p += 1
+            }
+            hh += 1
+        }
+        let mut i = 0usize
+        while i < att.len() { att[i] = bf16(att[i]); i += 1 }
+        atts.push(att)
+        t += 1
+    }
+    atts
 }
 
 /// 層の区間（ステージ）。区間 [start, end) の層の重みを持つ
@@ -660,72 +735,16 @@ impl Stage {
     fn layer_forward(&self, li: usize, s: &mut Session, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
         let c = self.cfg
         let l = &self.layers[li]
-        let hd = c.head_dim
         let nt = xs.len()
-        let theta = (c.rope_theta_milli as f64) / 1000.0
         let eps = c.eps()
         // 注意（GQA）
         let mut n = Vec.with_capacity(nt)
         for x in xs.iter() { n.push(rmsnorm(x.as_slice(), &l.attn_norm, eps)) }
-        let mut qs = l.wq.matmat(&n)
-        let mut ks = l.wk.matmat(&n)
-        let vs = l.wv.matmat(&n)
-        let base = s.keys[li].len()
-        let mut t = 0usize
-        while t < nt {
-            head_norm(&mut qs[t], c.heads, hd, &l.q_norm, eps)
-            head_norm(&mut ks[t], c.kv_heads, hd, &l.k_norm, eps)
-            rope(&mut qs[t], c.heads, hd, s.pos + t, theta)
-            rope(&mut ks[t], c.kv_heads, hd, s.pos + t, theta)
-            s.keys[li].push(ks[t].clone())
-            s.vals[li].push(vs[t].clone())
-            t += 1
-        }
-        let group = c.heads / c.kv_heads
-        let scale = 1.0f32 / ((hd as f64).sqrt() as f32)
-        let mut atts = Vec.with_capacity(nt)
-        t = 0
-        while t < nt {
-            // 位置 base + t までを見る（因果的）
-            let len = base + t + 1
-            let q = &qs[t]
-            let mut att = Vec.repeat_value(0.0f32, c.heads * hd)
-            let mut hh = 0usize
-            while hh < c.heads {
-                let kvh = hh / group
-                let mut scores = Vec.with_capacity(len)
-                let mut mx = -1.0e30f32
-                let mut p = 0usize
-                while p < len {
-                    let mut d = 0.0f32
-                    let mut i = 0usize
-                    while i < hd { d = d + q[hh * hd + i] * s.keys[li][p][kvh * hd + i]; i += 1 }
-                    let sc = d * scale
-                    if sc > mx { mx = sc }
-                    scores.push(sc)
-                    p += 1
-                }
-                let mut sum = 0.0f32
-                p = 0
-                while p < len { scores[p] = (scores[p] - mx).exp(); sum = sum + scores[p]; p += 1 }
-                p = 0
-                while p < len {
-                    let w = scores[p] / sum
-                    let mut i = 0usize
-                    while i < hd { att[hh * hd + i] = att[hh * hd + i] + w * s.vals[li][p][kvh * hd + i]; i += 1 }
-                    p += 1
-                }
-                hh += 1
-            }
-            let mut i = 0usize
-            while i < att.len() { att[i] = bf16(att[i]); i += 1 }
-            atts.push(att)
-            t += 1
-        }
+        let atts = attention(&c, &l.wq, &l.wk, &l.wv, &l.q_norm, &l.k_norm, &n, c.heads, c.kv_heads, &mut s.keys[li], &mut s.vals[li], s.pos)
         let os = l.wo.matmat(&atts)
         let mut hs = Vec.with_capacity(nt)
         let mut n2 = Vec.with_capacity(nt)
-        t = 0
+        let mut t = 0usize
         while t < nt {
             let mut h = Vec.with_capacity(c.hidden)
             let mut i = 0usize
@@ -751,61 +770,84 @@ impl Stage {
     /// MoE：ルーターの softmax の上位 k 個の専門家（norm_topk なら選んだものの和で割る）。
     /// 同じ専門家を選んだトークンはまとめて計算する
     fn moe(&self, l: &Layer, xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
-        let c = self.cfg
-        let nt = xs.len()
-        let logits = l.router.matmat(xs)
-        // トークンごとの (専門家, 重み)
-        let mut picks = Vec.with_capacity(nt)
-        for lg in logits.iter() {
-            let chosen = top_k(lg, c.top_k)
-            let mut mx = -1.0e30f32
-            for z in lg.iter() { if *z > mx { mx = *z } }
-            let mut total = 0.0f32
-            for z in lg.iter() { total = total + (*z - mx).exp() }
-            let mut ws = Vec.new()
-            let mut wsum = 0.0f32
-            for e in chosen.iter() { let w = (lg[*e] - mx).exp() / total; ws.push(w); wsum = wsum + w }
-            let mut v = Vec.new()
-            let mut ci = 0usize
-            while ci < chosen.len() { v.push((chosen[ci], if c.norm_topk { ws[ci] / wsum } else { ws[ci] })); ci += 1 }
-            picks.push(v)
-        }
-        // 専門家ごとに、選んだトークンをまとめて計算する。結果は (トークン, 選んだ順) の位置に置く
-        let mut res: Vec[Vec[Vec[f32]]] = Vec.new()
-        for p in picks.iter() { let mut r = Vec.new(); let mut k = 0usize; while k < p.len() { r.push(Vec.new()); k += 1 }; res.push(r) }
-        let mut e = 0usize
-        while e < l.experts.len() {
-            let mut who = Vec.new()
-            let mut inp = Vec.new()
-            let mut t = 0usize
-            while t < nt {
-                let mut k = 0usize
-                while k < picks[t].len() { if picks[t][k].0 == e { who.push((t, k)); inp.push(xs[t].clone()) }; k += 1 }
-                t += 1
-            }
-            if !who.is_empty() {
-                let outs = swiglu(&l.experts[e], &inp)
-                let mut j = 0usize
-                while j < who.len() { res[who[j].0][who[j].1] = outs[j].clone(); j += 1 }
-            }
-            e += 1
-        }
-        let mut out = Vec.with_capacity(nt)
+        let picks = moe_picks(&self.cfg, &l.router, xs)
+        let outs = run_experts(&l.experts, 0, l.experts.len(), &picks, xs)
+        moe_combine(&self.cfg, &picks, 0, l.experts.len(), &outs)
+    }
+}
+
+/// トークンごとの（専門家, 重み）：ルーターの softmax の上位 k 個
+pub fn moe_picks(c: &Config, router: &QMatrix, xs: &Vec[Vec[f32]]) -> Vec[Vec[(usize, f32)]] {
+    let logits = router.matmat(xs)
+    let mut picks = Vec.with_capacity(xs.len())
+    for lg in logits.iter() {
+        let chosen = top_k(lg, c.top_k)
+        let mut mx = -1.0e30f32
+        for z in lg.iter() { if *z > mx { mx = *z } }
+        let mut total = 0.0f32
+        for z in lg.iter() { total = total + (*z - mx).exp() }
+        let mut ws = Vec.new()
+        let mut wsum = 0.0f32
+        for e in chosen.iter() { let w = (lg[*e] - mx).exp() / total; ws.push(w); wsum = wsum + w }
+        let mut v = Vec.new()
+        let mut ci = 0usize
+        while ci < chosen.len() { v.push((chosen[ci], if c.norm_topk { ws[ci] / wsum } else { ws[ci] })); ci += 1 }
+        picks.push(v)
+    }
+    picks
+}
+
+/// 専門家 [e0, e1) の計算（experts[i] が専門家 e0 + i）。結果は 専門家の順 → トークンの順 → 選んだ順 に並べる
+/// （テンソル並列では、専門家を分けて持つノードがそれぞれ自分の分を返す）
+pub fn run_experts(experts: &Vec[Expert], e0: usize, e1: usize, picks: &Vec[Vec[(usize, f32)]], xs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
+    let mut out = Vec.new()
+    let mut e = e0
+    while e < e1 {
+        let mut inp = Vec.new()
         let mut t = 0usize
-        while t < nt {
-            let mut o = Vec.repeat_value(0.0f32, c.hidden)
-            let mut k = 0usize
-            while k < picks[t].len() {
-                let w = picks[t][k].1
-                let mut j = 0usize
-                while j < c.hidden { o[j] = o[j] + w * res[t][k][j]; j += 1 }
-                k += 1
-            }
-            out.push(o)
+        while t < picks.len() {
+            for pk in picks[t].iter() { if pk.0 == e { inp.push(xs[t].clone()) } }
             t += 1
         }
-        out
+        if !inp.is_empty() { for o in swiglu(&experts[e - e0], &inp).into_iter() { out.push(o) } }
+        e += 1
     }
+    out
+}
+
+/// run_experts の結果（専門家 [e0, e1) の分を順に並べたもの。複数のノードの分は e0 の順につなげる）を、選んだ重みで足す
+pub fn moe_combine(c: &Config, picks: &Vec[Vec[(usize, f32)]], e0: usize, e1: usize, outs: &Vec[Vec[f32]]) -> Vec[Vec[f32]] {
+    let nt = picks.len()
+    // (トークン, 選んだ順) の位置に置く
+    let mut res: Vec[Vec[usize]] = Vec.new()
+    for p in picks.iter() { res.push(Vec.repeat_value(0usize, p.len())) }
+    let mut j = 0usize
+    let mut e = e0
+    while e < e1 {
+        let mut t = 0usize
+        while t < nt {
+            let mut k = 0usize
+            while k < picks[t].len() { if picks[t][k].0 == e { res[t][k] = j; j += 1 }; k += 1 }
+            t += 1
+        }
+        e += 1
+    }
+    let mut out = Vec.with_capacity(nt)
+    let mut t = 0usize
+    while t < nt {
+        let mut o = Vec.repeat_value(0.0f32, c.hidden)
+        let mut k = 0usize
+        while k < picks[t].len() {
+            let w = picks[t][k].1
+            let r = &outs[res[t][k]]
+            let mut i = 0usize
+            while i < c.hidden { o[i] = o[i] + w * r[i]; i += 1 }
+            k += 1
+        }
+        out.push(o)
+        t += 1
+    }
+    out
 }
 
 /// 値の大きい順に k 個の番号（同点は番号の小さい方）

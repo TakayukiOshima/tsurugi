@@ -3,7 +3,8 @@
 //! モデルの置き場所（{home}/models）：
 //!   chunks/<ハッシュ>       層・埋め込み・トークナイザのチャンク（ハッシュで検証して読む）
 //!   <ModelId>.manifest      署名付きのモデルマニフェスト
-//!   local                   ローカル小型モデルとして使うものの ModelId
+//!   local                   ローカル小型モデルとして使うもの（既定）の ModelId
+//!   roles                   用途ごとに使うモデル（要件 AI-09）：1 行に「用途 ModelId」。用途は plan（AI シェルの操作計画）と code（アプリの生成・改修・衝突の解消）
 //! 生成は貪欲法（毎回同じ結果になる。AI シェルの操作計画に使うため）。前回の入力と先頭が同じ部分は
 //! KV キャッシュを使い回す（AI シェルの長い指示文を毎回計算しない）。
 
@@ -14,6 +15,8 @@ use tsumugi.ai.engine
 use tsumugi.ai.engine.{Config, Ends, Stage, Session}
 use tsumugi.ai.model.{ModelManifest, ChunkStore, MANIFEST_TAG}
 use tsumugi.ai.tokenizer.Tokenizer
+use tsumugi.ai.tensor
+use p2p_core.identity.NodeId
 
 /// 入力をまとめて通す個数
 pub const PREFILL_CHUNK: usize = 64
@@ -33,15 +36,129 @@ pub fn install(home: &str, r: &SignedRecord) -> Result[Hash, Error] {
     Ok(id)
 }
 
-/// ローカル小型モデルのマニフェスト
+/// ローカル小型モデル（既定）のマニフェスト
 pub fn active(home: &str) -> Option[(ModelManifest, SignedRecord)] {
     let id = std.fs.read_to_string(format("{}/local", models_dir(home)).as_str()).ok()?
-    let raw = std.fs.read(format("{}/{}.manifest", models_dir(home), id.trim()).as_str()).ok()?
+    manifest_of(home, id.trim())
+}
+
+/// 保存してあるモデルのマニフェスト（署名と内容を確かめる）
+pub fn manifest_of(home: &str, idhex: &str) -> Option[(ModelManifest, SignedRecord)] {
+    if idhex.len() != 64 { return None }
+    let raw = std.fs.read(format("{}/{}.manifest", models_dir(home), idhex).as_str()).ok()?
     let r = SignedRecord.decode(raw.as_slice()).ok()?
     if r.verify(MANIFEST_TAG).is_err() { return None }
     let m = ModelManifest.from_body(&r.body).ok()?
     if m.check().is_err() { return None }
     Some((m, r))
+}
+
+// ---------------- 複数のモデルの使い分け（要件 AI-09） ----------------
+
+/// 用途：AI シェルの操作計画（短い応答を速く）
+pub const TASK_PLAN: &str = "plan"
+/// 用途：アプリの生成・改修・修正・衝突の解消（コードを書く）
+pub const TASK_CODE: &str = "code"
+
+/// 保存してあるモデルの全部（ModelId の順）
+pub fn installed(home: &str) -> Vec[(ModelManifest, SignedRecord)] {
+    let mut names: Vec[String] = Vec.new()
+    match std.fs.read_dir(models_dir(home).as_str()) {
+        Ok(es) => for e in es.iter() { if !e.is_dir && e.name.ends_with(".manifest") { names.push(e.name.clone()) } },
+        Err(_) => {}
+    }
+    let mut out = Vec.new()
+    for n in names.iter() { match manifest_of(home, n.slice(0, n.len() - 9)) { Some(x) => out.push(x), None => {} } }
+    out
+}
+
+fn roles_path(home: &str) -> String { format("{}/roles", models_dir(home)) }
+
+/// 用途に割り当てたモデル（割り当てがなければ None）
+pub fn role(home: &str, task: &str) -> Option[Hash] {
+    let text = std.fs.read_to_string(roles_path(home).as_str()).ok()?
+    for line in text.lines() {
+        let parts: Vec[&str] = line.split(" ").to_vec()
+        if parts.len() == 2 && parts[0] == task { return tsumugi.common.err.hash_from_hex(parts[1]) }
+    }
+    None
+}
+
+/// 用途にモデルを割り当てる（None で割り当てを消す）
+pub fn set_role(home: &str, task: &str, id: Option[Hash]) -> Result[(), Error] {
+    if task != TASK_PLAN && task != TASK_CODE { return Err(ai("unknown-task")) }
+    let mut out = String.new()
+    for t in [TASK_PLAN, TASK_CODE].iter() {
+        let v = if *t == task { id } else { role(home, *t) }
+        match v { Some(h) => out.push_str(format("{} {}\n", *t, hex(&h)).as_str()), None => {} }
+    }
+    let _ = std.fs.create_dir_all(models_dir(home).as_str())
+    write_atomic(roles_path(home).as_str(), out.as_bytes())
+}
+
+/// 既定のモデルにする
+pub fn set_default(home: &str, id: &Hash) -> Result[(), Error] {
+    if manifest_of(home, hex(id).as_str()).is_none() { return Err(ai("no-such-model")) }
+    write_atomic(format("{}/local", models_dir(home)).as_str(), hex(id).as_bytes())
+}
+
+/// モデルの大きさ（1 トークンあたりの活性パラメータ数）
+pub fn model_size(m: &ModelManifest) -> u64 { m.cfg.active_params_per_layer() * (m.cfg.layers as u64) + (m.cfg.vocab * m.cfg.hidden) as u64 }
+
+/// 用途に使うモデル：割り当てがあればそれ。なければ、操作計画は既定のモデル、コードは保存してあるうちで最も大きいモデル
+pub fn pick(home: &str, task: &str) -> Option[Hash] {
+    match role(home, task) { Some(h) => if manifest_of(home, hex(&h).as_str()).is_some() { return Some(h) }, None => {} }
+    let all = installed(home)
+    if task == TASK_CODE {
+        let mut best: Option[(u64, Hash)] = None
+        for x in all.iter() {
+            if x.0.tokenizer_chunk == [0u8; 32] { continue }
+            let sz = model_size(&x.0)
+            let better = match &best { Some(b) => sz > b.0, None => true }
+            if better { best = Some((sz, x.0.model_id())) }
+        }
+        match best { Some(b) => return Some(b.1), None => {} }
+    }
+    match active(home) { Some(x) => Some(x.0.model_id()), None => if all.is_empty() { None } else { Some(all[0].0.model_id()) } }
+}
+
+/// 読み込んだモデルの組。0 番は操作計画のモデル（テンソル並列もこのモデルで組む）。
+/// ほかの用途のモデルは使うときに読み込み、読み込んでおくのは 0 番を含めて 2 つまで
+pub struct Models {
+    home: String
+    pub list: Vec[LocalLlm]
+}
+
+impl Models {
+    pub fn load(home: &str) -> Result[Models, Error] {
+        let id = match pick(home, TASK_PLAN) { Some(i) => i, None => return Err(ai("no-local-model")) }
+        let mut list = Vec.new()
+        list.push(LocalLlm.load_id(home, &id)?)
+        Ok(Models { home: String.from(home), list: list })
+    }
+
+    pub fn primary(&mut self) -> &mut LocalLlm { &mut self.list[0] }
+
+    pub fn name(&self) -> String {
+        if self.list.len() > 1 { format("{}（コード: {}）", self.list[0].name, self.list[1].name) } else { self.list[0].name.clone() }
+    }
+
+    /// 用途に使うモデルの番号（読み込んでいなければ読み込む。読めなければ 0 番を使う）
+    pub fn for_task(&mut self, task: &str) -> usize {
+        let id = match pick(self.home.as_str(), task) { Some(i) => i, None => return 0 }
+        let mut i = 0usize
+        while i < self.list.len() { if self.list[i].id == id { return i }; i += 1 }
+        match LocalLlm.load_id(self.home.as_str(), &id) {
+            Ok(m) => { while self.list.len() >= 2 { let _ = self.list.pop() }; self.list.push(m); self.list.len() - 1 }
+            Err(_) => 0,
+        }
+    }
+
+    /// 用途に合うモデルで 1 回答える
+    pub fn chat_task_p(&mut self, task: &str, system: &str, user: &str, max_new: usize, p: &mut dyn tsumugi.common.pump.Pump) -> Result[String, Error] {
+        let i = self.for_task(task)
+        self.list[i].chat_p(system, user, max_new, p)
+    }
 }
 
 pub struct LocalLlm {
@@ -58,28 +175,91 @@ pub struct LocalLlm {
     /// 前回の入力（KV キャッシュの中身）
     cached: Vec[u32]
     session: Option[Session]
+    /// テンソル並列（LAN 内の同じモデルを持つノードと 1 層の行列を分けて計算する。tensor.tsr）
+    pub tp: Option[(tensor.Coord, tensor.NetShards)]
+    /// テンソル並列を止めた理由（ノードが表示する）
+    pub tp_note: Option[String]
+    pub id: Hash
 }
 
 impl LocalLlm {
     /// ローカル小型モデルを読み込む（チャンクはハッシュで検証される）
     pub fn load(home: &str) -> Result[LocalLlm, Error] {
         let (m, _) = match active(home) { Some(x) => x, None => return Err(ai("no-local-model")) }
+        LocalLlm.from_manifest(home, &m)
+    }
+
+    /// 保存してあるモデルを ModelId で読み込む
+    pub fn load_id(home: &str, id: &Hash) -> Result[LocalLlm, Error] {
+        let (m, _) = match manifest_of(home, hex(id).as_str()) { Some(x) => x, None => return Err(ai("no-such-model")) }
+        LocalLlm.from_manifest(home, &m)
+    }
+
+    fn from_manifest(home: &str, m: &ModelManifest) -> Result[LocalLlm, Error] {
         if m.tokenizer_chunk == [0u8; 32] { return Err(ai("model-without-tokenizer")) }
         let store = chunk_store(home)
         let tok = Tokenizer.decode_chunk(store.get(&m.tokenizer_chunk)?.as_slice())?
-        let ends = tsumugi.ai.model.load_ends(&m, &store)?
-        let layers = tsumugi.ai.model.load_layers(&m, &store, 0, m.cfg.layers)?
+        let ends = tsumugi.ai.model.load_ends(m, &store)?
+        let layers = tsumugi.ai.model.load_layers(m, &store, 0, m.cfg.layers)?
         let mut eos = Vec.new()
         for t in ["<|im_end|>", "<|endoftext|>"].iter() { match tok.special(*t) { Some(id) => eos.push(id), None => {} } }
         Ok(LocalLlm { name: format("{} {}", m.name, m.version), cfg: m.cfg, ends: ends, stage: Stage.new(m.cfg, 0, layers), tok: tok, eos: eos,
-            max_ctx: 4096, trace: std.env.var("TSUMUGI_TRACE").is_some(), cached: Vec.new(), session: None })
+            max_ctx: 4096, trace: std.env.var("TSUMUGI_TRACE").is_some(), cached: Vec.new(), session: None, tp: None, tp_note: None, id: m.model_id() })
     }
 
     /// ids に続くトークンを最大 max_new 個作る（貪欲法。eos で止まる）
     pub fn generate(&mut self, ids: &Vec[u32], max_new: usize) -> Result[Vec[u32], Error] { self.generate_p(ids, max_new, &mut tsumugi.common.pump.none()) }
 
-    /// generate と同じ。層・トークンごとに p でノードの通信と入力を回す
+    /// テンソル並列を始める：peers のうち同じモデルを持つノードと組む（分けられる数まで）。組んだノードを返す
+    pub fn enable_tp(&mut self, p: &mut dyn tsumugi.common.pump.Pump, peers: &Vec[NodeId], timeout_ms: u64) -> Result[Vec[NodeId], Error] {
+        self.disable_tp(p)
+        let mut found = tensor.probe(p, &self.id, peers, timeout_ms)
+        while found.len() > 0 && !tensor.can_split(&self.cfg, found.len() + 1) { let _ = found.pop() }
+        if found.is_empty() { return Err(ai("tp-no-peer-with-model")) }
+        let ns = tensor.NetShards.open(p, &self.id, &self.cfg, &self.stage.layers, &found, self.max_ctx, timeout_ms)?
+        self.tp = Some((tensor.Coord.new(&self.cfg, &self.stage.layers), ns))
+        // KV キャッシュは受け持ちの側に作り直す
+        self.session = None
+        self.cached.clear()
+        Ok(found)
+    }
+
+    pub fn disable_tp(&mut self, p: &mut dyn tsumugi.common.pump.Pump) {
+        match &mut self.tp { Some(t) => t.1.close(p), None => {} }
+        if self.tp.is_some() { self.session = None; self.cached.clear() }
+        self.tp = None
+    }
+
+    /// テンソル並列で組んでいるノード
+    pub fn tp_peers(&self) -> Vec[NodeId] { match &self.tp { Some(t) => t.1.peers.clone(), None => Vec.new() } }
+
+    fn fwd(&mut self, s: &mut Session, xs: &Vec[Vec[f32]], p: &mut dyn tsumugi.common.pump.Pump) -> Result[Vec[Vec[f32]], Error] {
+        match &mut self.tp {
+            Some(t) => t.0.forward_batch(&mut t.1, p, xs),
+            None => self.stage.forward_batch_p(s, xs, p),
+        }
+    }
+
+    fn trunc(&mut self, s: &mut Session, n: usize, p: &mut dyn tsumugi.common.pump.Pump) -> Result[(), Error] {
+        self.stage.truncate(s, n)
+        match &mut self.tp { Some(t) => t.0.truncate(&mut t.1, p, n), None => Ok(()) }
+    }
+
+    /// generate と同じ。層・トークンごとに p でノードの通信と入力を回す。
+    /// テンソル並列で組んだノードが答えなければ、テンソル並列をやめて自分だけで計算し直す（結果は同じ）
     pub fn generate_p(&mut self, ids: &Vec[u32], max_new: usize, p: &mut dyn tsumugi.common.pump.Pump) -> Result[Vec[u32], Error] {
+        match self.generate_once(ids, max_new, p) {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                if self.tp.is_none() { return Err(e) }
+                self.tp_note = Some(format("{}", e))
+                self.disable_tp(p)
+                self.generate_once(ids, max_new, p)
+            }
+        }
+    }
+
+    fn generate_once(&mut self, ids: &Vec[u32], max_new: usize, p: &mut dyn tsumugi.common.pump.Pump) -> Result[Vec[u32], Error] {
         if ids.is_empty() { return Err(ai("empty-prompt")) }
         if ids.len() + max_new > self.max_ctx { return Err(ai("context-full")) }
         // 前回と先頭が同じ部分は使い回す（最後の 1 つは計算し直して、その出力から始める）
@@ -87,7 +267,7 @@ impl LocalLlm {
         let mut common = 0usize
         while common < ids.len() && common < self.cached.len() && ids[common] == self.cached[common] { common += 1 }
         if common >= ids.len() { common = ids.len() - 1 }
-        self.stage.truncate(&mut s, common)
+        match self.trunc(&mut s, common, p) { Ok(_) => {}, Err(e) => { self.cached.clear(); return Err(e) } }
         self.cached.truncate(common)
         // 入力はまとめて通す（PREFILL_CHUNK 個ずつ）
         let mut last = Vec.new()
@@ -97,7 +277,7 @@ impl LocalLlm {
             let mut xs = Vec.new()
             let mut j = i
             while j < end { xs.push(self.ends.embed_token(ids[j] as usize)); j += 1 }
-            let mut ys = self.stage.forward_batch_p(&mut s, &xs, p)?
+            let mut ys = match self.fwd(&mut s, &xs, p) { Ok(y) => y, Err(e) => { self.cached.clear(); return Err(e) } }
             last = ys.pop().unwrap()
             while i < end { self.cached.push(ids[i]); i += 1 }
         }
@@ -112,7 +292,8 @@ impl LocalLlm {
             }
             if self.eos.contains(&t) { break }
             out.push(t)
-            last = self.stage.forward(&mut s, &self.ends.embed_token(t as usize))?
+            let x1 = Vec.from_slice(&[self.ends.embed_token(t as usize)])
+            last = match self.fwd(&mut s, &x1, p) { Ok(mut y) => y.pop().unwrap(), Err(e) => { self.cached.clear(); return Err(e) } }
             self.cached.push(t)
             p.pump()
         }
@@ -177,6 +358,57 @@ fn install_load_and_prefix_cache() {
     let out = fresh.generate_p(&p2, 5, &mut c).unwrap()
     assert(out == cached)
     assert(c.n >= 5)
+    let _ = std.fs.remove_dir_all(home.as_str())
+}
+
+/// 試験用：トークナイザ付きのモデルを作って入れる
+fn add_model(home: &str, cfg: &Config, seed: &[]u8, name: &str, me: &p2p_core.identity.Identity) -> Hash {
+    let store = chunk_store(home)
+    let (mut m, _) = tsumugi.ai.model.build_test_model(cfg, seed, name, "MIT", &store, me).unwrap()
+    let tb = Tokenizer.from_hf_json(tsumugi.ai.tokenizer.test_json().as_str()).unwrap().encode_chunk()
+    m.tokenizer_chunk = p2p_core.crypto.sha256(tb.as_slice())
+    store.put(&m.tokenizer_chunk, tb.as_slice()).unwrap()
+    m.purpose = String.from("small")
+    install(home, &me.sign_record(MANIFEST_TAG, m.body())).unwrap()
+}
+
+@test
+fn models_are_picked_by_task() {
+    let home = format("/tmp/tsumugi-models-test-{}", std.time.unix_ms())
+    let me = p2p_core.identity.Identity.generate()
+    assert(pick(home.as_str(), TASK_PLAN).is_none())
+    let small = add_model(home.as_str(), &Config.tiny(), b"small", "small", &me)
+    let mut big_cfg = Config.tiny()
+    big_cfg.layers = 6
+    big_cfg.hidden = 96
+    let big = add_model(home.as_str(), &big_cfg, b"big", "big", &me)
+    assert(installed(home.as_str()).len() == 2)
+    // 取り込んだものが既定になる。割り当てがなければ、計画は既定、コードは最も大きいモデル
+    assert(pick(home.as_str(), TASK_PLAN) == Some(big))
+    set_default(home.as_str(), &small).unwrap()
+    assert(pick(home.as_str(), TASK_PLAN) == Some(small))
+    assert(pick(home.as_str(), TASK_CODE) == Some(big))
+    // 割り当ては用途ごと
+    set_role(home.as_str(), TASK_CODE, Some(small)).unwrap()
+    assert(pick(home.as_str(), TASK_CODE) == Some(small))
+    set_role(home.as_str(), TASK_PLAN, Some(big)).unwrap()
+    assert(pick(home.as_str(), TASK_PLAN) == Some(big) && role(home.as_str(), TASK_CODE) == Some(small))
+    set_role(home.as_str(), TASK_PLAN, None).unwrap()
+    set_role(home.as_str(), TASK_CODE, None).unwrap()
+    assert(set_role(home.as_str(), "other", Some(big)).is_err())
+    assert(set_default(home.as_str(), &[7u8; 32]).is_err())
+    // 用途に合うモデルを読み込み、同じ入力でも用途で別のモデルが答える
+    let mut ms = Models.load(home.as_str()).unwrap()
+    assert(ms.list.len() == 1 && ms.list[0].id == small)
+    let mut np = tsumugi.common.pump.none()
+    let a = ms.chat_task_p(TASK_PLAN, "", "abc", 4, &mut np).unwrap()
+    let b = ms.chat_task_p(TASK_CODE, "", "abc", 4, &mut np).unwrap()
+    assert(ms.list.len() == 2 && ms.list[1].id == big)
+    assert(ms.name().contains("コード"))
+    let mut lb = LocalLlm.load_id(home.as_str(), &big).unwrap()
+    assert(b == lb.chat("", "abc", 4).unwrap())
+    let mut la = LocalLlm.load_id(home.as_str(), &small).unwrap()
+    assert(a == la.chat("", "abc", 4).unwrap())
     let _ = std.fs.remove_dir_all(home.as_str())
 }
 

@@ -1058,6 +1058,9 @@ impl Endpoint {
         }
     }
 
+    /// 積んである送信をすぐ送り出す（応答を次の poll まで待たせない。往復の多い処理で使う）
+    pub fn flush_now(&mut self) { self.flush(std.time.unix_ms()) }
+
     fn flush(&mut self, now: u64) {
         let cids: Vec[u64] = { let mut v = Vec.new(); for k in self.conns.keys() { v.push(*k) }; v }
         for cid in cids.iter() {

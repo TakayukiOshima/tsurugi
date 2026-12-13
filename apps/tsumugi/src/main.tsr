@@ -23,11 +23,11 @@ use tsumugi.ai.local
 use tsumugi.ai.local.LocalLlm
 use tsumugi.ai.tokenizer.Tokenizer
 
-const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] --home <dir>"
+const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model use <モデル ID の先頭> [--task plan|code] --home <dir>   既定のモデル・用途ごとに使うモデル\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] [--task plan|code] --home <dir>"
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID]     つながっているノードからモデルを取り寄せる\n  /model list  /model use <モデル ID の先頭> [plan|code]  保存してあるモデルと、既定・用途ごとに使うモデル\n  /model tp [on|off]                            LAN 内の同じモデルを持つノードとのテンソル並列\n  /model gen <最大のトークン数> <文>               AI シェルのモデルで続きを生成する（動作確認用）\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -58,10 +58,40 @@ fn backend_from(args: &Vec[String], home: &str) -> Backend {
     }
     // 取り込んだローカル小型モデル（tsumugi model import）があれば使う
     if local.active(home).is_none() { return Backend.Unavailable }
-    match LocalLlm.load(home) {
+    match local.Models.load(home) {
         Ok(m) => Backend.Llm(m),
         Err(e) => { eprintln("[warn] ローカル小型モデルを読めません: {}", e); Backend.Unavailable }
     }
+}
+
+/// 保存してあるモデルと、用途ごとに使うモデル
+fn print_models(home: &str) {
+    let all = local.installed(home)
+    if all.is_empty() { println("[model] モデルはありません（tsumugi model import で取り込めます）"); return }
+    let def = match local.active(home) { Some(x) => Some(x.0.model_id()), None => None }
+    let plan = local.pick(home, local.TASK_PLAN)
+    let code = local.pick(home, local.TASK_CODE)
+    for (m, _) in all.iter() {
+        let id = m.model_id()
+        let mut uses = Vec.new()
+        if def == Some(id) { uses.push("既定") }
+        if plan == Some(id) { uses.push("計画") }
+        if code == Some(id) { uses.push("コード") }
+        let mut u = String.new()
+        for (i, x) in uses.iter().enumerate() { if i > 0 { u.push_str("・") }; u.push_str(*x) }
+        println("[model] {} {} model={} 層={} hidden={} 専門家={} 用途={}", m.name, m.version, hex(&id), m.cfg.layers, m.cfg.hidden, m.cfg.experts, if u.is_empty() { String.from("-") } else { u })
+    }
+}
+
+/// ModelId の先頭で選んだモデルを、既定（task が空）か用途（plan・code）に使う
+fn use_model(home: &str, prefix: &str, task: &str) -> Result[String, tsumugi.common.err.Error] {
+    let mut found = Vec.new()
+    for (m, _) in local.installed(home).iter() { if hex(&m.model_id()).starts_with(prefix) { found.push((m.model_id(), format("{} {}", m.name, m.version))) } }
+    if found.len() != 1 || prefix.len() < 4 { return Err(tsumugi.common.err.ai("model-prefix-not-unique")) }
+    let (id, name) = found.remove(0)
+    if task.is_empty() { local.set_default(home, &id)?; return Ok(format("[ok] 既定のモデルを {} にしました", name)) }
+    local.set_role(home, task, Some(id))?
+    Ok(format("[ok] 用途 {} に {} を使います", task, name))
 }
 
 fn main() {
@@ -116,7 +146,13 @@ fn model_cmd(args: &Vec[String], home: &str) {
         }
         return
     }
-    if sub.as_str() == "list" || sub.as_str() == "info" {
+    if sub.as_str() == "list" { print_models(home); return }
+    if sub.as_str() == "use" && args.len() >= 4 {
+        let task = arg_value(args, "--task").unwrap_or(String.new())
+        match use_model(home, args[3].as_str(), task.as_str()) { Ok(m) => println("{}", m), Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+        return
+    }
+    if sub.as_str() == "info" {
         match local.active(home) {
             Some((m, r)) => {
                 println("[model] {} {} family={} purpose={} license={} quant={} model={}", m.name, m.version, m.family, m.purpose, m.license, m.quant, hex(&m.model_id()))
@@ -141,7 +177,10 @@ fn model_cmd(args: &Vec[String], home: &str) {
         return
     }
     if sub.as_str() == "generate" && args.len() >= 4 {
-        let mut m = match LocalLlm.load(home) { Ok(m) => m, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+        // --task で用途に合うモデルを使う（plan・code。要件 AI-09）
+        let task = arg_value(args, "--task").unwrap_or(String.from(local.TASK_PLAN))
+        let id = match local.pick(home, task.as_str()) { Some(i) => i, None => { eprintln("[err] no-local-model"); std.process.exit(1) } }
+        let mut m = match LocalLlm.load_id(home, &id) { Ok(m) => m, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
         let max = arg_value(args, "--max").unwrap_or(String.from("32")).parse[usize]().unwrap_or(32)
         let prompt = unescape(args[3].as_str())
         let t0 = std.time.unix_ms()
@@ -497,6 +536,29 @@ fn command(n: &mut Node, line: &str) {
             match peer {
                 Some(p) => match n.fetch_model(&p, pin) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) },
                 None => println("[err] つながっているノードにありません（/peers で確かめてください）"),
+            }
+        } else if sub == "tp" {
+            // テンソル並列（LAN 内の同じモデルを持つノードと 1 層の行列を分けて計算する）
+            let arg = if parts.len() >= 3 { parts[2] } else { "" }
+            if arg == "on" { println("{}", n.tp_on()) }
+            else if arg == "off" { println("{}", n.tp_off()) }
+            else { println("[model] テンソル並列: {} 台", n.tp_count()) }
+        } else if sub == "gen" && parts.len() >= 4 {
+            // 続きの生成（動作確認用）：/model gen <最大のトークン数> <文>
+            let max = parts[2].parse[usize]().unwrap_or(8)
+            let start = parts[0].len() + parts[1].len() + parts[2].len() + 3
+            println("{}", n.gen_text(max, unescape(line.slice(start, line.len())).as_str()))
+        } else if sub == "list" {
+            print_models(n.home.as_str())
+        } else if sub == "use" && parts.len() >= 3 {
+            let task = if parts.len() >= 4 { parts[3] } else { "" }
+            match use_model(n.home.as_str(), parts[2], task) {
+                Ok(m) => {
+                    // AI シェルのモデルを読み込み直す
+                    match &n.backend { Backend.Llm(_) => match local.Models.load(n.home.as_str()) { Ok(ms) => n.backend = Backend.Llm(ms), Err(_) => {} }, _ => {} }
+                    println("{}", m)
+                }
+                Err(e) => println("[err] {}", e),
             }
         } else {
             match local.active(n.home.as_str()) {
