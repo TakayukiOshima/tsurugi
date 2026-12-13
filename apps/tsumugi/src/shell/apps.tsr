@@ -161,6 +161,7 @@ impl Runtime {
         let use_ns = self.use_netns && !a.manifest.has_perm("net")
         let base = if use_ns { std.process.Command.new("unshare").args(&["-rn", "--", a.exe.as_str()]) } else { std.process.Command.new(a.exe.as_str()) }
         let mut c = base.current_dir(a.data_dir.as_str()).env("TSUMUGI_OP", op).env("TSUMUGI_ARGS", argx.as_str()).env("TSUMUGI_DATA", a.data_dir.as_str()).timeout_ms(OP_TIMEOUT_MS)
+            .limits(tsumugi.core.kura.app_limits())
         if a.manifest.has_perm("user_files") && !a.user_dir.is_empty() { c = c.env("TSUMUGI_USER_DIR", a.user_dir.as_str()) }
         // 外部通信の権限：宛先（host）を Kura に渡す。Kura は子プロセスのソケットの操作を代わりに行い、この宛先だけに送らせる
         // （Linux では使わない。権限のないアプリはネットワーク名前空間で切り離す）

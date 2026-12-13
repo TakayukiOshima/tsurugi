@@ -239,7 +239,10 @@ Tsumugi は起動時に `tsr` と同梱の SDK が使えるかを調べ、使え
 親の側の操作は待たないもの（送信列に入るだけ入れる・届いているものだけ受け取る）で、待つのは子の側です（親に poll を頼んで待つ）。
 子のソケットは 16 個まで、終われば親が閉じます。`KURA_NET` のない子は socket が失敗します。名前の解決（DNS）はありません。
 Tsumugi は `net` 権限（`@permission(net(host = "…"))`）を宣言し、付与されたアプリにだけ、`host` の値を `KURA_NET` で渡します。
-子の優先度と CPU 予算は親と同じです。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます（外部通信も含む）。
+**資源の上限**：`Command.limits(std.process.Limits { cpu_pct, memory_mib, net_kbps, low_priority })` を付けると、子の SchedContext の予算を周期の `cpu_pct`%（親の予算以下）、
+ヒープを `memory_mib`（2 MiB 単位、1〜16 枚）、優先度を親より 20 下げ（`low_priority`）、親が代わりに行うソケットの操作を送り・受けそれぞれ `net_kbps` に絞ります
+（トークンバケット、0.25 秒分までためられる。TCP の送信は受け付けるバイト数を減らし、受信は「まだない」と答え、UDP は超えた分を捨て、poll は使い切った向きを知らせない）。
+付けなければ、子の優先度と CPU 予算は親と同じで、ヒープは 32 MiB です。一度に動かせる子は 1 つです。`tools/kura.py smoke` が `apps/rtchild` を使って確かめます（外部通信と資源の上限も含む）。
 
 Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼むときに Kura 用の ELF も作ってもらいます。頼まれた Linux のノードは、
 通常のビルドと試験のあとで、同じソースに `[target] kind = "freestanding"` と `kura_rt` への依存を足して Kura 用にビルドし（`TSUMUGI_KURA`、

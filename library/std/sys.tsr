@@ -57,5 +57,6 @@ extern "C" {
     pub fn tsr_proc_start(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64) -> i64
     pub fn tsr_proc_poll(h: i64, wait_ms: i32, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32
     pub fn tsr_proc_kill(h: i64) -> i32
+    pub fn tsr_proc_limits(cpu_pct: u32, mem_mib: u64, net_kbps: u64, low: i32)
     pub fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32
 }

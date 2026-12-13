@@ -4105,9 +4105,21 @@ pub struct Output
 - `pub fn success(&self) -> bool`
 
 ```tsurugi
+@derive(Clone, Copy, Debug, Eq)
+pub struct Limits
+```
+起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。 子プロセスの資源の上限（Command.limits）。0 は上限なし。 - cpu_pct：CPU 時間の割合（1〜99%。子孫を含むプロセスグループ全体） - memory_mib：メモリ（Linux はヒープなどの書込み可能な領域、Kura はヒープの大きさ） - net_kbps：外部通信の帯域（キロビット毎秒。Kura だけで強制。Linux では効かない） - low_priority：優先度を下げる（利用者の操作を妨げない、他ノード向けの計算など）
+
+**`impl Limits`**
+
+- `pub fn none() -> Limits`
+- `pub fn is_none(&self) -> bool`
+- `fn hand_over(&self)`
+
+```tsurugi
 pub struct Command
 ```
-起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。 spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output だけが使う）
+spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output と start だけが使う）。 start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）
 
 **`impl Command`**
 
@@ -4118,8 +4130,28 @@ pub struct Command
 - `pub fn env(mut self, key: &str, value: &str) -> Command` — 環境変数を追加・上書きする
 - `pub fn stdin(mut self, data: &[]u8) -> Command` — 標準入力に渡すデータ
 - `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+- `pub fn limits(mut self, l: Limits) -> Command` — 資源の上限（output と start だけが使う）
 - `pub fn spawn(&self) -> Result[Child, std.error.Error]`
+- `pub fn start(&self) -> Result[Process, StartError]` — 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
 - `pub fn output(&self) -> Result[Output, std.fs.IoError]` — 実行して終了を待ち、標準出力・標準エラー出力を集める。起動できなければ Err（見つからないプログラムは終了コード 127）
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum StartError
+```
+Command.start が起動できなかった理由
+
+```tsurugi
+pub struct Process
+```
+Command.start で起動した、待たずに扱う子プロセス。poll を終わるまで呼ぶ（呼ばないと資源が残る）
+
+**`impl Process`**
+
+- `pub fn poll(&mut self, wait_ms: i32) -> Option[Output]` — 終わっていれば結果を返す。wait_ms のあいだ出力か終了を待つ（0 なら待たない）。 起動できなかったプログラムは終了コード 127
+- `pub fn is_done(&self) -> bool` — 終わったか（poll が結果を返したか）
+- `pub fn kill(&mut self)` — 強制終了する（プロセスグループごと）。結果はその後の poll で受け取る
+- `pub fn wait(&mut self) -> Output` — 終わるまで待つ
 
 ```tsurugi
 pub fn id() -> i64

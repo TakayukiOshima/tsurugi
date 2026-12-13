@@ -4,7 +4,7 @@
 //! | Kura に求める機能 | Linux 版の代替 |
 //! |---|---|
 //! | ケーパビリティの作成・譲渡・失効 | アプリのプロセスに渡す環境変数と作業ディレクトリ、ネットワーク名前空間（shell.apps） |
-//! | サンドボックスごとの CPU・メモリ・帯域の上限 | 子プロセスの時間の上限。CPU・メモリは prlimit があれば使う（ResourceLimits） |
+//! | サンドボックスごとの CPU・メモリ・帯域の上限 | std.process.Limits：CPU は親が子のプロセスグループを止めて・再開して割合に収め、メモリは RLIMIT_DATA、優先度は nice（帯域は Kura だけ） |
 //! | TPM：鍵の封印と解除、単調増加カウンター | 0600 のマスター鍵ファイル（p2p_core.platform.KeyStore）、カウンターはファイル（core.update.Slots） |
 //! | A 面・B 面の起動切り替えと起動失敗回数 | core.update.Slots（ファイル） |
 //! | UDP ソケットと LAN 内の自動検出 | p2p_core.platform（POSIX ソケット、ブロードキャスト） |
@@ -42,12 +42,29 @@ impl ResourceLimits {
     }
 }
 
-/// 利用者が操作中は他ノード向けの計算の優先度を下げる（基本設計書 4.7）。最後の操作からの経過で判断する
 /// Kura の上で、Kura 用の ELF を子プロセスとして動かせるか（kura_rt が KURA_SPAWN=1 を渡す）。
 /// できれば、アプリのビルドを頼むときに Kura 用の ELF も作ってもらい、操作の呼出しはその ELF を子プロセスとして動かす
 pub fn can_spawn() -> bool { match std.env.var("KURA_SPAWN") { Some(v) => v.as_str() == "1", None => false } }
 
-pub fn user_active(last_input_ms: u64, now_ms: u64) -> bool { now_ms < last_input_ms + 5000 }
+/// 利用者が操作中は他ノード向けの計算の優先度を下げる（基本設計書 4.7）。最後の操作からの経過で判断する
+pub fn user_active(last_input_ms: u64, now_ms: u64) -> bool { last_input_ms > 0 && now_ms < last_input_ms + 5000 }
+
+/// 利用者が操作中のとき、他ノード向けの計算に回す CPU の割合（ResourceLimits.cpu_pct に対して）
+pub const ACTIVE_CPU_DIVISOR: u64 = 4
+
+/// アプリのサンドボックス（操作の呼出し）の上限：メモリだけ（利用者自身の操作なので CPU は絞らない）
+pub const APP_MEMORY_MIB: u64 = 1024
+
+pub fn app_limits() -> std.process.Limits { std.process.Limits { cpu_pct: 0, memory_mib: APP_MEMORY_MIB, net_kbps: 0, low_priority: false } }
+
+impl ResourceLimits {
+    /// 他ノードに頼まれた計算（ビルド・改修）を動かす子プロセスの上限。いつも優先度を下げ、利用者が操作中なら CPU をさらに絞る
+    pub fn for_others(&self, active: bool) -> std.process.Limits {
+        let mut cpu = if self.cpu_pct >= 100 { 0 } else { self.cpu_pct }
+        if active { let base = if cpu == 0 { 100 } else { cpu }; cpu = base / ACTIVE_CPU_DIVISOR; if cpu == 0 { cpu = 1 } }
+        std.process.Limits { cpu_pct: cpu as u32, memory_mib: self.memory_mb, net_kbps: self.bandwidth_kbps, low_priority: true }
+    }
+}
 
 /// 中核だけが表示できる確認（基本設計書 11 章、詳細設計書 11.2）。AI シェルやアプリは呼べない。
 /// Kura では専用の画面領域に描画し入力の合成を禁じる。Linux 版では端末に乱数の確認コードを出し、利用者に打ち込ませる
@@ -65,4 +82,17 @@ fn resource_limits_hours() {
     assert(l.providing_now(23 * 3600000) && l.providing_now(3 * 3600000) && !l.providing_now(12 * 3600000))
     assert(l.layers_that_fit(1048576) == 2048)
     assert(confirmation_code().len() == 6)
+}
+
+@test
+fn limits_for_others() {
+    let l = ResourceLimits.defaults()
+    let idle = l.for_others(false)
+    assert(idle.cpu_pct == 50 && idle.memory_mib == 2048 && idle.net_kbps == 4096 && idle.low_priority)
+    assert(l.for_others(true).cpu_pct == 12)
+    let mut all = l
+    all.cpu_pct = 100
+    assert(all.for_others(false).cpu_pct == 0 && all.for_others(true).cpu_pct == 25)
+    assert(!user_active(0, 1000) && user_active(10000, 12000) && !user_active(10000, 16000))
+    assert(app_limits().memory_mib == APP_MEMORY_MIB && !app_limits().low_priority)
 }

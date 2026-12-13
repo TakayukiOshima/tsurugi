@@ -1,0 +1,9 @@
+data limit 65536
+no limit unlimited
+nice 10
+nice by start 10
+next is free 0
+big alloc refused true
+cpu unlimited busy true
+cpu capped (output) true
+cpu capped (start) true

@@ -86,10 +86,26 @@ fn net_test(parent_port: u16) {
     }
 }
 
+/// 資源の上限の試験：ヒープの大きさ・優先度・CPU 予算を知らせ、子の中の TCP で 200 KB を送り合うのにかかった時間を測る
+fn limits_test() {
+    let me = kura_libos.server.info()
+    println("heap-mib={} priority={} budget-us={} period-us={}", me.heap_len / 1048576, me.priority, me.budget_us, me.period_us)
+    let l = match TcpListener.bind(SocketAddr.localhost(0).to_addr()) { Some(l) => l, None => { println("bw=denied"); return } }
+    let c = TcpStream.connect(&l.local, 5000).unwrap()
+    let a = l.accept(5000).unwrap()
+    let t = std.time.Instant.now()
+    let big = Vec.repeat_value(7u8, 200000)
+    let ok = c.write_all(big.as_slice())
+    c.shutdown_write()
+    let got = a.read_to_end(30000).unwrap_or(Vec.new())
+    println("bw={} ms={}", if ok && got.len() == 200000 { "ok" } else { "ng" }, t.elapsed_ms())
+}
+
 fn main() {
     let args = std.env.args()
     if args.len() > 1 && args[1].as_str() == "panic" { panic("child panics on purpose") }
     if args.len() > 1 && args[1].as_str() == "loop" { loop {} }
+    if args.len() > 1 && args[1].as_str() == "limits" { limits_test(); return }
     if args.len() > 2 && args[1].as_str() == "net" { net_test(args[2].parse[u16]().unwrap_or(1)); return }
     if args.len() > 2 && args[1].as_str() == "dns" {
         match p2p_core.platform.resolve_ipv4(args[2].as_str()) { Some(ip) => println("dns {}={}.{}.{}.{}", args[2], ip[0], ip[1], ip[2], ip[3]), None => println("dns {}=none", args[2]) }

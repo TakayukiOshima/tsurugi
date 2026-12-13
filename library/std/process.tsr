@@ -73,6 +73,28 @@ impl Output {
 }
 
 /// 起動するプロセスの指定。`Command.new("tsr").arg("build").current_dir(d)` のように値を受け取って返す形で組み立てる。
+/// 子プロセスの資源の上限（Command.limits）。0 は上限なし。
+/// - cpu_pct：CPU 時間の割合（1〜99%。子孫を含むプロセスグループ全体）
+/// - memory_mib：メモリ（Linux はヒープなどの書込み可能な領域、Kura はヒープの大きさ）
+/// - net_kbps：外部通信の帯域（キロビット毎秒。Kura だけで強制。Linux では効かない）
+/// - low_priority：優先度を下げる（利用者の操作を妨げない、他ノード向けの計算など）
+@derive(Clone, Copy, Debug, Eq)
+pub struct Limits {
+    pub cpu_pct: u32
+    pub memory_mib: u64
+    pub net_kbps: u64
+    pub low_priority: bool
+}
+
+impl Limits {
+    pub fn none() -> Limits { Limits { cpu_pct: 0, memory_mib: 0, net_kbps: 0, low_priority: false } }
+    pub fn is_none(&self) -> bool { self.cpu_pct == 0 && self.memory_mib == 0 && self.net_kbps == 0 && !self.low_priority }
+    fn hand_over(&self) {
+        // SAFETY: 値を渡すだけ。ランタイムは次の起動でこれを使って消す
+        unsafe { std.sys.tsr_proc_limits(self.cpu_pct, self.memory_mib, self.net_kbps, if self.low_priority { 1 } else { 0 }) }
+    }
+}
+
 /// spawn は起動して待たない（作業ディレクトリ・環境変数・標準入力・時間の上限は output と start だけが使う）。
 /// start は output と同じ指定で起動して待たず、Process.poll で終わったかを見る（結果は output と同じ形）
 pub struct Command {
@@ -81,10 +103,11 @@ pub struct Command {
     env: Vec[String]
     input: Vec[u8]
     timeout_ms: u64
+    limits: Limits
 }
 
 impl Command {
-    pub fn new(program: &str) -> Command { Command { args: Vec.from_slice(&[String.from(program)]), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0 } }
+    pub fn new(program: &str) -> Command { Command { args: Vec.from_slice(&[String.from(program)]), cwd: String.new(), env: Vec.new(), input: Vec.new(), timeout_ms: 0, limits: Limits.none() } }
     pub fn arg(mut self, a: &str) -> Command { self.args.push(String.from(a)); self }
     pub fn args(mut self, a: &[]&str) -> Command { for x in a.iter() { self.args.push(String.from(*x)) }; self }
     /// 作業ディレクトリ（空なら親と同じ）
@@ -95,6 +118,8 @@ impl Command {
     pub fn stdin(mut self, data: &[]u8) -> Command { self.input = Vec.from_slice(data); self }
     /// 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
     pub fn timeout_ms(mut self, ms: u64) -> Command { self.timeout_ms = ms; self }
+    /// 資源の上限（output と start だけが使う）
+    pub fn limits(mut self, l: Limits) -> Command { self.limits = l; self }
 
     pub fn spawn(&self) -> Result[Child, std.error.Error] {
         let mut buf = Vec[u8].new()
@@ -124,6 +149,7 @@ impl Command {
             envb.extend_from_slice(e.as_bytes())
             envb.push(0u8)
         }
+        self.limits.hand_over()
         // SAFETY: すべてのバッファは有効なスライスで、ランタイムは呼出しのあいだに写し取る
         let h = unsafe { std.sys.tsr_proc_start(argv.as_ptr(), argv.len(), self.args.len(), self.cwd.as_ptr(), self.cwd.len(),
             envb.as_ptr(), envb.len(), self.env.len(), self.input.as_ptr(), self.input.len(), self.timeout_ms) }
@@ -139,6 +165,7 @@ impl Command {
         let mut envb = Vec[u8].new()
         for e in self.env.iter() { envb.extend_from_slice(e.as_bytes()); envb.push(0u8) }
         let mut res = [0i32; 2]
+        self.limits.hand_over()
         // SAFETY: すべてのバッファは有効なスライス。ランタイムは成功時に malloc した出力領域（空なら null）を返すので、
         // Vec にコピーしてから free する
         unsafe {

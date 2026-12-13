@@ -12,4 +12,5 @@ entry = "_start"
 
 [dependencies]
 kura_rt = { path = "../../rt" }
+kura_libos = { path = "../../libos" }
 p2p-core = { path = "../../../packages/p2p-core" }

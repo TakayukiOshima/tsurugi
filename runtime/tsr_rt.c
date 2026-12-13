@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <spawn.h>
 #include <pthread.h>
 #include <sched.h>
@@ -393,6 +394,98 @@ static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *sr
     return 0;
 }
 
+/* ---- 子プロセスの資源の上限（std.process.Limits） ----
+ * std は tsr_proc_limits で次に起動する子の上限を渡し、tsr_process_run・tsr_proc_start がそれを使って消す。
+ * メモリは RLIMIT_DATA（ヒープと無名の書込み可能な領域。予約だけの仮想領域は数えない）、
+ * 優先度は nice 10、CPU の割合は親が子のプロセスグループの CPU 時間を /proc から数え、使いすぎたら SIGSTOP・
+ * 取り戻したら SIGCONT で止め動かす（1 秒ごとの区切り。cgroup を使えない環境でも働く）。
+ * 外部通信の帯域は Linux では強制しない（Kura では親が子のソケットの操作を代わりに行うときに絞る） */
+static uint64_t tsr_mono_ms(void);
+struct tsr_limits { uint32_t cpu_pct; uint64_t mem_mib; uint64_t net_kbps; int32_t low; };
+static struct tsr_limits tsr_pending_limits;
+
+void tsr_proc_limits(uint32_t cpu_pct, uint64_t mem_mib, uint64_t net_kbps, int32_t low) {
+    tsr_pending_limits.cpu_pct = cpu_pct;
+    tsr_pending_limits.mem_mib = mem_mib;
+    tsr_pending_limits.net_kbps = net_kbps;
+    tsr_pending_limits.low = low;
+}
+
+static struct tsr_limits tsr_take_limits(void) {
+    struct tsr_limits l = tsr_pending_limits;
+    memset(&tsr_pending_limits, 0, sizeof tsr_pending_limits);
+    return l;
+}
+
+/* fork した子の中で、exec の前に呼ぶ */
+static void tsr_apply_child_limits(const struct tsr_limits *l) {
+    if (l->mem_mib > 0) {
+        struct rlimit r;
+        r.rlim_cur = r.rlim_max = (rlim_t)(l->mem_mib << 20);
+        setrlimit(RLIMIT_DATA, &r);
+    }
+    if (l->low) { errno = 0; (void)setpriority(PRIO_PROCESS, 0, 10); }
+}
+
+/* プロセスグループ pgid の CPU 時間の合計（ミリ秒）。終わって回収された子孫の分（cutime・cstime）も含む */
+static uint64_t tsr_group_cpu_ms(pid_t pgid) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    uint64_t ticks = 0;
+    struct dirent *e;
+    char path[64], buf[1024];
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        /* comm は括弧で囲まれ空白を含みうるので、最後の ')' の後から数える：3 state 4 ppid 5 pgrp ... 14 utime 15 stime 16 cutime 17 cstime */
+        char *q = strrchr(buf, ')');
+        if (!q) continue;
+        q += 2;
+        unsigned long long f[16];
+        int k = 0;
+        char *t = q;
+        while (k < 16 && *t) {
+            while (*t == ' ') t++;
+            if (k == 0) { f[k++] = 0; while (*t && *t != ' ') t++; continue; }
+            f[k++] = strtoull(t, &t, 10);
+        }
+        if (k < 16) continue;
+        /* f[0]=state f[1]=ppid f[2]=pgrp ... f[11]=utime f[12]=stime f[13]=cutime f[14]=cstime */
+        if ((pid_t)f[2] != pgid) continue;
+        ticks += f[11] + f[12] + f[13] + f[14];
+    }
+    closedir(d);
+    return ticks * 1000ull / (uint64_t)hz;
+}
+
+struct tsr_throttle { uint32_t pct; uint64_t win_start, win_cpu, last; int stopped; };
+
+/* CPU の割合の上限を守らせる。10 ms ごとに数え、1 秒ごとに区切り直す */
+static void tsr_throttle_tick(struct tsr_throttle *t, pid_t pgid, uint64_t now) {
+    if (t->pct == 0 || t->pct >= 100) return;
+    if (t->last != 0 && now - t->last < 10) return;
+    t->last = now;
+    uint64_t cpu = tsr_group_cpu_ms(pgid);
+    if (t->win_start == 0) { t->win_start = now; t->win_cpu = cpu; return; }
+    uint64_t used = cpu > t->win_cpu ? cpu - t->win_cpu : 0;
+    uint64_t allowed = (now - t->win_start) * t->pct / 100;
+    if (!t->stopped && used > allowed + 10) { kill(-pgid, SIGSTOP); t->stopped = 1; }
+    else if (t->stopped && used <= allowed) { kill(-pgid, SIGCONT); t->stopped = 0; }
+    if (!t->stopped && now - t->win_start >= 1000) { t->win_start = now; t->win_cpu = cpu; }
+}
+
+static void tsr_throttle_release(struct tsr_throttle *t, pid_t pgid) {
+    if (t->stopped) { kill(-pgid, SIGCONT); t->stopped = 0; }
+}
+
 /* 子プロセスを実行し、終了を待って標準出力・標準エラー出力を集める。
  * argv・envp は「\0 で終わる文字列」を連ねたもの（envp は追加・上書きする変数 "K=V"）。
  * timeout_ms > 0 で時間を超えたら SIGKILL する。戻り値：0=実行した、-1=起動できなかった。
@@ -402,6 +495,7 @@ int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
                         const uint8_t *env_buf, size_t env_len, size_t envc,
                         const uint8_t *in, size_t in_len, uint64_t timeout_ms,
                         int32_t *res, uint8_t **out, size_t *out_len, uint8_t **err, size_t *err_len) {
+    struct tsr_limits lim = tsr_take_limits();
     if (argc == 0) return -1;
     char **argv = calloc(argc + 1, sizeof(char *));
     char *abuf = malloc(argv_len + 1);
@@ -423,12 +517,17 @@ int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
         dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
         setpgid(0, 0);
+        tsr_apply_child_limits(&lim);
         if (has_dir && chdir(dir) != 0) _exit(127);
         size_t eo = 0;
         for (size_t i = 0; i < envc; i++) { putenv(ebuf + eo); eo += strlen(ebuf + eo) + 1; }
         execvp(argv[0], argv);
         _exit(127);
     }
+    setpgid(pid, pid);
+    struct tsr_throttle thr;
+    memset(&thr, 0, sizeof thr);
+    thr.pct = lim.cpu_pct;
     close(pin[0]); close(pout[1]); close(perr[1]);
     fcntl(pin[1], F_SETFL, O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -445,8 +544,9 @@ int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
         if (open_out) { fds[nf].fd = pout[0]; fds[nf].events = POLLIN; iout = nf++; }
         if (open_err) { fds[nf].fd = perr[0]; fds[nf].events = POLLIN; ierr = nf++; }
         if (pin[1] >= 0) { fds[nf].fd = pin[1]; fds[nf].events = POLLOUT; iin = nf++; }
-        int wait_ms = 100;
+        int wait_ms = (thr.pct > 0 && thr.pct < 100) ? 10 : 100;
         int r = poll(fds, nf, wait_ms);
+        tsr_throttle_tick(&thr, pid, tsr_mono_ms());
         if (r < 0 && errno != EINTR) break;
         uint8_t tmp[65536];
         if (iout >= 0 && (fds[iout].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -471,6 +571,8 @@ int32_t tsr_process_run(const uint8_t *argv_buf, size_t argv_len, size_t argc,
         }
     }
     if (pin[1] >= 0) close(pin[1]);
+    /* 出力を閉じた後も動き続ける子がいるので、止めていれば動かしてから待つ */
+    tsr_throttle_release(&thr, pid);
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     res[0] = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
@@ -493,6 +595,7 @@ struct tsr_proc {
     uint8_t *ob, *eb; size_t ol, oc, el, ec;
     uint64_t start_ms, timeout_ms;
     int timed_out;
+    struct tsr_throttle thr;
 };
 static struct tsr_proc tsr_procs[TSR_PROC_MAX];
 
@@ -507,6 +610,7 @@ int64_t tsr_proc_start(const uint8_t *argv_buf, size_t argv_len, size_t argc,
                        const uint8_t *cwd, size_t cwd_len,
                        const uint8_t *env_buf, size_t env_len, size_t envc,
                        const uint8_t *in, size_t in_len, uint64_t timeout_ms) {
+    struct tsr_limits lim = tsr_take_limits();
     if (argc == 0) return -1;
     int slot = -1;
     for (int i = 0; i < TSR_PROC_MAX; i++) if (!tsr_procs[i].used) { slot = i; break; }
@@ -538,6 +642,7 @@ int64_t tsr_proc_start(const uint8_t *argv_buf, size_t argv_len, size_t argc,
         dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
         close(pin[0]); close(pin[1]); close(pout[0]); close(pout[1]); close(perr[0]); close(perr[1]);
         setpgid(0, 0);
+        tsr_apply_child_limits(&lim);
         if (has_dir && chdir(dir) != 0) _exit(127);
         size_t eo = 0;
         for (size_t i = 0; i < envc; i++) { putenv(ebuf + eo); eo += strlen(ebuf + eo) + 1; }
@@ -561,6 +666,7 @@ int64_t tsr_proc_start(const uint8_t *argv_buf, size_t argv_len, size_t argc,
     if (in_len == 0) { close(p->in_fd); p->in_fd = -1; }
     p->start_ms = tsr_mono_ms();
     p->timeout_ms = timeout_ms;
+    p->thr.pct = lim.cpu_pct;
     free(argv); free(abuf); free(ebuf);
     return slot;
 }
@@ -587,7 +693,10 @@ int32_t tsr_proc_poll(int64_t h, int32_t wait_ms, int32_t *res, uint8_t **out, s
     if (p->out_fd >= 0) { fds[nf].fd = p->out_fd; fds[nf].events = POLLIN; nf++; }
     if (p->err_fd >= 0) { fds[nf].fd = p->err_fd; fds[nf].events = POLLIN; nf++; }
     if (p->in_fd >= 0) { fds[nf].fd = p->in_fd; fds[nf].events = POLLOUT; nf++; }
+    /* CPU の割合に上限があれば、止め動かしを間に合わせるため 10 ms より長くは待たない */
+    if (p->thr.pct > 0 && p->thr.pct < 100 && wait_ms > 10) wait_ms = 10;
     if (nf > 0 && wait_ms > 0) { int r = poll(fds, nf, wait_ms); (void)r; }
+    tsr_throttle_tick(&p->thr, p->pid, tsr_mono_ms());
     if (p->out_fd >= 0) tsr_proc_drain(p, &p->out_fd, &p->ob, &p->ol, &p->oc);
     if (p->err_fd >= 0) tsr_proc_drain(p, &p->err_fd, &p->eb, &p->el, &p->ec);
     if (p->in_fd >= 0) {
@@ -607,7 +716,8 @@ int32_t tsr_proc_poll(int64_t h, int32_t wait_ms, int32_t *res, uint8_t **out, s
         if (nf == 0 && wait_ms > 0) { struct timespec ts = { 0, (long)(wait_ms < 20 ? wait_ms : 20) * 1000000L }; nanosleep(&ts, NULL); }
         return 0;
     }
-    /* 終わった：残りの出力を読み切る（孫が出力をつないだままでも待たない） */
+    /* 終わった：止めていた子孫があれば動かす。残りの出力を読み切る（孫が出力をつないだままでも待たない） */
+    tsr_throttle_release(&p->thr, p->pid);
     if (p->out_fd >= 0) { tsr_proc_drain(p, &p->out_fd, &p->ob, &p->ol, &p->oc); if (p->out_fd >= 0) close(p->out_fd); }
     if (p->err_fd >= 0) { tsr_proc_drain(p, &p->err_fd, &p->eb, &p->el, &p->ec); if (p->err_fd >= 0) close(p->err_fd); }
     if (p->in_fd >= 0) close(p->in_fd);

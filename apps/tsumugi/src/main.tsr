@@ -39,7 +39,7 @@ fn toolchain() -> Toolchain {
     let tsr = match std.env.var("TSUMUGI_TSR") { Some(t) => t, None => String.from("tsr") }
     let sdk = match std.env.var("TSUMUGI_SDK") { Some(s) => s, None => String.from("/usr/lib/tsumugi/packages") }
     let kura = match std.env.var("TSUMUGI_KURA") { Some(k) => k, None => format("{}/../kura", sdk) }
-    Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: kura }
+    Toolchain { tsr: tsr, sdk_dir: sdk, build_timeout_ms: 600000, test_timeout_ms: 600000, max_fixes: 3, kura_dir: kura, limits: std.process.Limits.none() }
 }
 
 fn backend_from(args: &Vec[String], home: &str) -> Backend {
@@ -238,7 +238,8 @@ fn run(args: &Vec[String], home: &str) {
         let _ = platform.wait_any(&[n.ep.socket_fd(), 0], if n.rt.busy() { 10 } else { 50 })
         if !eof {
             match platform.read_stdin() {
-                Some(b) => take_lines(&mut partial, b.as_slice(), &mut pending_lines),
+                // 利用者が操作している間は、他ノードに頼まれた計算を絞る（ResourceLimits.for_others）
+                Some(b) => { if !b.is_empty() { n.last_input_ms = std.time.unix_ms() }; take_lines(&mut partial, b.as_slice(), &mut pending_lines) }
                 None => eof = true,
             }
         }

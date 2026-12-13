@@ -40,6 +40,8 @@ pub struct Toolchain {
     pub max_fixes: u32
     /// Kura のランタイムのパッケージ（abi・libos・crypto・rt）の場所。Kura の上のノードに頼まれて Kura 用にビルドするのに使う（空ならできない）
     pub kura_dir: String
+    /// ビルド・試験の子プロセスの資源の上限（自分のためのビルドは上限なし。他ノードに頼まれたものは Node が ResourceLimits から決める）
+    pub limits: std.process.Limits
 }
 
 @derive(Clone, Debug)
@@ -54,7 +56,7 @@ pub struct BuildResult {
 }
 
 fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64) -> (bool, String) {
-    let c = std.process.Command.new(tc.tsr.as_str()).current_dir(dir).args(args).env("TSR_LANG", "ja").env("NO_COLOR", "1").timeout_ms(timeout)
+    let c = std.process.Command.new(tc.tsr.as_str()).current_dir(dir).args(args).env("TSR_LANG", "ja").env("NO_COLOR", "1").timeout_ms(timeout).limits(tc.limits)
     match c.output() {
         Ok(o) => {
             let mut t = String.from_utf8_lossy(o.stdout.as_slice())

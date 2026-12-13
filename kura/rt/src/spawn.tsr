@@ -180,11 +180,17 @@ impl Builder {
 /// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
 /// net：外部通信を許すか。許すなら、その宛先
 /// 子プロセスを起動して、待たずに返す（動いている子があれば None）
-pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Running] {
+/// 子の資源の上限（std.process.Limits）：
+/// - cpu_pct：子の SchedContext の予算を、周期（自分と同じ）の cpu_pct% にする（自分の予算より大きくはしない）
+/// - memory_mib：子のヒープの大きさ（2 MiB 単位、1〜CHILD_HEAP_FRAMES 枚。既定は最大）
+/// - net_kbps：親が代わりに行うソケットの操作の帯域（送り・受けそれぞれ。トークンバケット）
+/// - low_priority：子の優先度を自分より LOW_PRIORITY_DROP 下げる
+pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits) -> Option[Running] {
     if !available() || busy() { return None }
     let img = fs.read(path)?
     let el = elf.parse(img.as_slice())?
     let me = server.info()
+    let prio = child_priority(me.priority, lim.low_priority)
     let mut b = Builder { next: SLOT_FIRST, ok: true }
     // ---- オブジェクト ----
     let cn = b.make(kura_abi.OBJ_CNODE, 8)
@@ -226,8 +232,9 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- スタック・ヒープ・IPC バッファ ----
     let mut k = 0u64
     while k < CHILD_STACK_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, STACK_TOP - (k + 1) * 2097152, kura_abi.MAP_RW); k += 1 }
+    let heap_frames = heap_frames_for(lim.memory_mib)
     k = 0
-    while k < CHILD_HEAP_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, server.HEAP_VA + k * 2097152, kura_abi.MAP_RW); k += 1 }
+    while k < heap_frames { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, server.HEAP_VA + k * 2097152, kura_abi.MAP_RW); k += 1 }
     b.map(ipcbuf, vs, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
     // ---- 共有領域：子と自分の両方に写す ----
     k = 0
@@ -265,8 +272,8 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     if w.overflow { cleanup(); return None }
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
-        heap_va: server.HEAP_VA, heap_len: CHILD_HEAP_FRAMES * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
-        priority: me.priority, budget_us: me.budget_us, period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0 }
+        heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
+        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0 }
     // SAFETY: 単一スレッド
     info.id = unsafe { SEQ += 1; SEQ }
     let nm = "app".as_bytes()
@@ -281,21 +288,21 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let _ = inv.delete(server.S_CNODE, SLOT_FAULT)
     if inv.mint(server.S_CNODE, SLOT_FAULT, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
     if inv.tcb_configure(tcb, SLOT_FAULT, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
-    if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { b.ok = false }
+    if inv.tcb_set_priority(tcb, server.S_TCB, prio, prio) != kura_abi.OK { b.ok = false }
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
-    if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
+    if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { b.ok = false }
     if !b.ok { cleanup(); return None }
     if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { cleanup(); return None }
     // SAFETY: 単一スレッド
     unsafe { BUSY = true }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
-    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new() }, region_len: region_len, done: false, killed: false })
+    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: region_len, done: false, killed: false })
 }
 
 /// 子プロセスを動かして、終わるのを待つ（start と poll をまとめたもの）
-pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow]) -> Option[Outcome] {
-    let mut r = start(path, args, env, cwd, stdin, timeout_ms, net)?
+pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits) -> Option[Outcome] {
+    let mut r = start(path, args, env, cwd, stdin, timeout_ms, net, lim)?
     loop { match r.poll(100000000) { Some(o) => return Some(o), None => {} } }
 }
 
@@ -393,8 +400,70 @@ fn get_addr(mbox: u64) -> ([16]u8, u16) {
     unsafe { let mut i = 0u64; while i < 16 { a[i as usize] = *((mbox + ADDR_SLOT + i) as *const u8); i += 1 }; (a, *((mbox + ADDR_SLOT + 16) as *const u16)) }
 }
 
-/// 子のソケット（親の fd）と、許された宛先
-struct NetProxy { allow: Option[NetAllow], fds: Vec[i32] }
+/// 子のソケット（親の fd）と、許された宛先、帯域の上限（送り up・受け down）
+struct NetProxy { allow: Option[NetAllow], fds: Vec[i32], up: Bucket, down: Bucket }
+
+/// 帯域の上限（トークンバケット）。rate はバイト毎秒（0 なら上限なし）、ためられるのは 0.25 秒分（16 KiB 以上）。
+/// 受信は読んだ後で引くので、一時的に負になる（その分だけ次を待たせる）
+pub struct Bucket { pub rate: u64, pub tokens: i64, last: u64 }
+
+impl Bucket {
+    pub fn new(kbps: u64) -> Bucket {
+        let mut b = Bucket { rate: kbps * 125, tokens: 0, last: sys.time_ns() }
+        b.tokens = b.burst()
+        b
+    }
+    fn burst(&self) -> i64 { let q = self.rate / 4; (if q < 16384 { 16384 } else { q }) as i64 }
+    pub fn refill_at(&mut self, now: u64) {
+        if self.rate == 0 || now <= self.last { return }
+        let dt = if now - self.last > 10_000_000_000 { 10_000_000_000 } else { now - self.last }
+        // マイクロ秒で数える（10 秒 × 1 GB/s でも u64 に収まる）
+        let add = (dt / 1000 * self.rate / 1_000_000) as i64
+        if add > 0 {
+            self.tokens = if self.tokens + add > self.burst() { self.burst() } else { self.tokens + add }
+            self.last = now
+        }
+    }
+    /// いま使ってよいバイト数（want 以下）
+    pub fn allow_at(&mut self, want: u64, now: u64) -> u64 {
+        if self.rate == 0 { return want }
+        self.refill_at(now)
+        if self.tokens <= 0 { return 0 }
+        if (self.tokens as u64) < want { self.tokens as u64 } else { want }
+    }
+    pub fn allow(&mut self, want: u64) -> u64 { self.allow_at(want, sys.time_ns()) }
+    pub fn take(&mut self, n: u64) { if self.rate > 0 { self.tokens -= n as i64 } }
+    /// 使えるようになるまでの時間（ナノ秒）
+    pub fn wait_ns(&self) -> u64 {
+        if self.rate == 0 || self.tokens > 0 { return 0 }
+        let need = (1 - self.tokens) as u64
+        need * 1_000_000 / self.rate * 1000 + 1000
+    }
+}
+
+/// 子のヒープの 2 MiB の枚数（memory_mib が 0 なら最大）
+pub fn heap_frames_for(memory_mib: u64) -> u64 {
+    if memory_mib == 0 { return CHILD_HEAP_FRAMES }
+    let f = memory_mib / 2
+    if f < 1 { 1 } else if f > CHILD_HEAP_FRAMES { CHILD_HEAP_FRAMES } else { f }
+}
+
+/// 子の SchedContext の予算（マイクロ秒）：周期の cpu_pct%。自分の予算を超えず、最低 1%（cpu_pct が 0 か 100 以上なら自分と同じ）
+pub fn child_budget_us(budget_us: u64, period_us: u64, cpu_pct: u32) -> u64 {
+    if cpu_pct == 0 || cpu_pct >= 100 { return budget_us }
+    let mut b = period_us * cpu_pct as u64 / 100
+    if b < period_us / 100 { b = period_us / 100 }
+    if b == 0 { b = 1 }
+    if b > budget_us { budget_us } else { b }
+}
+
+/// 優先度を下げるときの幅
+pub const LOW_PRIORITY_DROP: u64 = 20
+
+pub fn child_priority(parent: u64, low: bool) -> u64 {
+    if !low { return parent }
+    if parent > LOW_PRIORITY_DROP { parent - LOW_PRIORITY_DROP } else { 1 }
+}
 
 impl NetProxy {
     fn owns(&self, fd: i32) -> bool { self.fds.contains(&fd) }
@@ -461,12 +530,35 @@ impl NetProxy {
                 pfd[(i * 8 + 4) as usize] = ev
                 i += 1
             }
-            let t = if mr[1] > 1000 { 1000 } else { mr[1] }
-            let ready = kura_rt.sock.p_poll(&mut pfd as *mut u8, n, t as i32)
+            let mut t = if mr[1] > 1000 { 1000 } else { mr[1] }
+            // 帯域を使い切っている向きは、たまるまで（最長 t）待ってから調べ、それでも足りなければ知らせない
+            let now = sys.time_ns()
+            let up_empty = self.up.allow_at(1, now) == 0
+            let down_empty = self.down.allow_at(1, now) == 0
+            if up_empty || down_empty {
+                let w = { let a = if up_empty { self.up.wait_ns() } else { 0 }; let b = if down_empty { self.down.wait_ns() } else { 0 }; if a > b { a } else { b } } / 1000000 + 1
+                let s = if w < t { w } else { t }
+                let mut none = [0u8; 8]
+                let _ = kura_rt.sock.p_poll(&mut none as *mut u8, 0, s as i32)
+                // 待った後は、いまの様子だけを調べる
+                t = 0
+            }
+            let _ = kura_rt.sock.p_poll(&mut pfd as *mut u8, n, t as i32)
+            let now2 = sys.time_ns()
+            let mask_in = self.down.allow_at(1, now2) == 0
+            let mask_out = self.up.allow_at(1, now2) == 0
+            let mut ready = 0i64
             i = 0
-            // SAFETY: 同上
-            while i < n { unsafe { *((mbox + 96 + i) as *mut u8) = pfd[(i * 8 + 6) as usize] }; i += 1 }
-            return [ready as i64 as u64, 0, 0, 0]
+            while i < n {
+                let mut ev = pfd[(i * 8 + 6) as usize]
+                if mask_in { ev = ev & !1u8 }
+                if mask_out { ev = ev & !4u8 }
+                if ev != 0u8 { ready += 1 }
+                // SAFETY: 同上
+                unsafe { *((mbox + 96 + i) as *mut u8) = ev }
+                i += 1
+            }
+            return [ready as u64, 0, 0, 0]
         }
         let fd = mr[0] as i64 as i32
         if !self.owns(fd) { return fail }
@@ -479,12 +571,19 @@ impl NetProxy {
             let (to, port) = get_addr(mbox)
             let len = mr[1]
             if len > DATA_MAX || !self.may_send(to, port, false) { return fail }
-            return [kura_rt.sock.p_sendto(fd, mbox as *const u8, len as usize, to, port) as i64 as u64, 0, 0, 0]
+            // 帯域を超えるデータグラムは捨てる（混雑した回線と同じ。送れたことにする）
+            if self.up.allow(len) < len { return [len, 0, 0, 0] }
+            let r = kura_rt.sock.p_sendto(fd, mbox as *const u8, len as usize, to, port)
+            if r > 0 { self.up.take(r as u64) }
+            return [r as i64 as u64, 0, 0, 0]
         }
         if label == L_RECVFROM {
             let max = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
+            // 受けの帯域を使い切っていれば、まだ届いていないことにする
+            if self.down.allow(1) == 0 { return fail }
             let (r, a, p) = kura_rt.sock.p_recvfrom(fd, mbox as *mut u8, max as usize)
             if r >= 0 { put_addr(mbox, a, p) }
+            if r > 0 { self.down.take(r as u64) }
             return [r as i64 as u64, 0, 0, 0]
         }
         if label == L_CONNECT {
@@ -493,12 +592,22 @@ impl NetProxy {
             return [kura_rt.sock.p_connect(fd, to, port, mr[1] == 0) as i64 as u64, 0, 0, 0]
         }
         if label == L_SEND {
-            let len = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
-            return [kura_rt.sock.p_send(fd, mbox as *const u8, len as usize) as i64 as u64, 0, 0, 0]
+            let want = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
+            // 帯域の分だけ受け付ける（0 なら空きなしと同じ。子は書けるようになるのを待つ）
+            let len = self.up.allow(want)
+            if len == 0 && want > 0 { return [0, 0, 0, 0] }
+            let r = kura_rt.sock.p_send(fd, mbox as *const u8, len as usize)
+            if r > 0 { self.up.take(r as u64) }
+            return [r as i64 as u64, 0, 0, 0]
         }
         if label == L_RECV {
-            let max = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
-            return [kura_rt.sock.p_recv(fd, mbox as *mut u8, max as usize) as i64 as u64, 0, 0, 0]
+            let want = if mr[1] > DATA_MAX { DATA_MAX } else { mr[1] }
+            let max = self.down.allow(want)
+            // 受けの帯域を使い切っていれば「まだない」（-2）
+            if max == 0 && want > 0 { return [(-2i64) as u64, 0, 0, 0] }
+            let r = kura_rt.sock.p_recv(fd, mbox as *mut u8, max as usize)
+            if r > 0 { self.down.take(r as u64) }
+            return [r as i64 as u64, 0, 0, 0]
         }
         if label == L_LISTEN { return [kura_rt.sock.p_listen(fd) as i64 as u64, 0, 0, 0] }
         if label == L_ACCEPT {

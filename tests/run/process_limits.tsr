@@ -1,0 +1,38 @@
+// backends: native
+// 子プロセスの資源の上限（std.process.Limits）：メモリ（RLIMIT_DATA）、優先度（nice 10）、CPU 時間の割合（親が止め動かす）
+use std.process.{Command, Limits}
+
+fn text(c: Command) -> String {
+    let o = c.output().unwrap()
+    String.from(String.from_utf8_lossy(o.stdout.as_slice()).trim())
+}
+
+/// 1.5 秒のあいだ回り続ける子が使った CPU 時間の割合（%）
+fn busy_pct(l: Limits, start: bool) -> u64 {
+    let prog = "import time\nt=time.time()\nwhile time.time()-t<1.5: pass\nprint(int(time.process_time()*100/1.5))"
+    let c = Command.new("python3").args(&["-c", prog]).limits(l)
+    let o = if start { c.start().unwrap().wait() } else { c.output().unwrap() }
+    String.from_utf8_lossy(o.stdout.as_slice()).trim().parse[u64]().unwrap_or(999)
+}
+
+fn main() {
+    let mem = Limits { cpu_pct: 0, memory_mib: 64, net_kbps: 0, low_priority: false }
+    println("data limit {}", text(Command.new("sh").args(&["-c", "ulimit -d"]).limits(mem)))
+    println("no limit {}", text(Command.new("sh").args(&["-c", "ulimit -d"])))
+    let low = Limits { cpu_pct: 0, memory_mib: 0, net_kbps: 0, low_priority: true }
+    println("nice {}", text(Command.new("sh").args(&["-c", "cut -d' ' -f19 /proc/self/stat"]).limits(low)))
+    println("nice by start {}", String.from_utf8_lossy(Command.new("sh").args(&["-c", "cut -d' ' -f19 /proc/self/stat"]).limits(low).start().unwrap().wait().stdout.as_slice()).trim())
+    // 上限は 1 回の起動だけに効く
+    println("next is free {}", text(Command.new("sh").args(&["-c", "cut -d' ' -f19 /proc/self/stat"])))
+    // 割り当てすぎは失敗する（64 MiB の上限で 256 MiB）
+    let big = Command.new("python3").args(&["-c", "b=bytearray(256*1048576); print('allocated')"]).limits(mem).output().unwrap()
+    println("big alloc refused {}", !big.success() && !String.from_utf8_lossy(big.stdout.as_slice()).contains("allocated"))
+    let cpu = Limits { cpu_pct: 25, memory_mib: 0, net_kbps: 0, low_priority: false }
+    let free = busy_pct(Limits.none(), false)
+    let capped = busy_pct(cpu, false)
+    let capped2 = busy_pct(cpu, true)
+    println("cpu unlimited busy {}", free >= 60)
+    println("cpu capped (output) {}", capped >= 5 && capped <= 40)
+    println("cpu capped (start) {}", capped2 >= 5 && capped2 <= 40)
+    if capped > 40 || capped2 > 40 || free < 60 { println("measured {} {} {}", free, capped, capped2) }
+}

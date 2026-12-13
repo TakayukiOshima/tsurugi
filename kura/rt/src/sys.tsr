@@ -331,10 +331,25 @@ extern "C" fn tsr_process_run(argv: *const u8, argv_len: usize, argc: usize, cwd
     // Kura の ELF を子プロセスとして動かす（spawn_mib のあるサーバだけ）
     let _ = argc
     let _ = envc
+    let lim = take_limits()
     let l = match launch(argv, argv_len, cwd, cwd_len, env, env_len, inp, in_len) { Some(l) => l, None => return -1 }
-    let o = match kura_rt.spawn.run(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net) { Some(o) => o, None => return -1 }
+    let o = match kura_rt.spawn.run(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net, lim) { Some(o) => o, None => return -1 }
     put_outcome(&o, res, out, out_len, err, err_len)
     0
+}
+
+/// 次に起動する子プロセスの資源の上限（std.process.Limits。tsr_proc_limits で受け取り、起動で使って消す）
+static mut PENDING_LIMITS: std.process.Limits = std.process.Limits { cpu_pct: 0, memory_mib: 0, net_kbps: 0, low_priority: false }
+
+@export
+extern "C" fn tsr_proc_limits(cpu_pct: u32, mem_mib: u64, net_kbps: u64, low: i32) {
+    // SAFETY: 単一スレッド
+    unsafe { PENDING_LIMITS = std.process.Limits { cpu_pct: cpu_pct, memory_mib: mem_mib, net_kbps: net_kbps, low_priority: low != 0 } }
+}
+
+fn take_limits() -> std.process.Limits {
+    // SAFETY: 単一スレッド
+    unsafe { let l = PENDING_LIMITS; PENDING_LIMITS = std.process.Limits.none(); l }
 }
 
 /// 待たない子プロセス（std.process.Command.start）。Kura では同時に 1 つだけで、動いているあいだは -2（あとでやり直す）
@@ -346,8 +361,9 @@ extern "C" fn tsr_proc_start(argv: *const u8, argv_len: usize, argc: usize, cwd:
     let _ = envc
     // SAFETY: 単一スレッド
     if unsafe { RUNNING != 0 } || kura_rt.spawn.busy() { return -2 }
+    let lim = take_limits()
     let l = match launch(argv, argv_len, cwd, cwd_len, env, env_len, inp, in_len) { Some(l) => l, None => return -1 }
-    let r = match kura_rt.spawn.start(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net) { Some(r) => r, None => return -1 }
+    let r = match kura_rt.spawn.start(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net, lim) { Some(r) => r, None => return -1 }
     // SAFETY: 単一スレッド。tsr_proc_poll が終わったときに Box に戻して捨てる
     unsafe { RUNNING = std.boxed.Box.into_raw(std.boxed.Box.new(r)) as u64 }
     1

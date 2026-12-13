@@ -128,6 +128,24 @@ fn main() {
     check("child resolves anything with *", dns(Some("*"), "localhost").contains("dns localhost=127.0.0.1"))
     check("child cannot resolve other names", dns(Some("example.test"), "localhost").contains("dns localhost=none"))
     check("child without KURA_NET cannot resolve", dns(None, "localhost").contains("dns localhost=none"))
+    // 子の資源の上限：ヒープ・CPU 予算・優先度・帯域（送り・受けそれぞれ 800 kbps = 100 KB/s）
+    let lim_of = |lim: std.process.Limits| -> String {
+        String.from_utf8_lossy(std.process.Command.new("/bin/rtchild").arg("limits").env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).limits(lim).output().unwrap().stdout.as_slice())
+    }
+    let free = lim_of(std.process.Limits.none())
+    let capped = lim_of(std.process.Limits { cpu_pct: 25, memory_mib: 8, net_kbps: 800, low_priority: true })
+    println("RTSMOKE: child without limits: {}", free.trim().replace("\n", " / "))
+    println("RTSMOKE: child with limits: {}", capped.trim().replace("\n", " / "))
+    let field = |out: &String, key: &str| -> u64 {
+        match out.find(key) {
+            Some(i) => { let b = out.as_bytes(); let mut e = i + key.len(); let mut v = 0u64; while e < b.len() && b[e] >= 48u8 && b[e] <= 57u8 { v = v * 10 + (b[e] - 48u8) as u64; e += 1 }; v }
+            None => 0,
+        }
+    }
+    check("child memory limit", field(&free, "heap-mib=") == 32 && field(&capped, "heap-mib=") == 8)
+    check("child cpu share", field(&capped, "budget-us=") * 4 <= field(&capped, "period-us=") + 4 && field(&free, "budget-us=") > field(&capped, "budget-us="))
+    check("child low priority", field(&capped, "priority=") < field(&free, "priority="))
+    check("child bandwidth limit", free.contains("bw=ok") && capped.contains("bw=ok") && field(&capped, "ms=") >= 1200 && field(&free, "ms=") < field(&capped, "ms="))
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {

@@ -4,7 +4,7 @@ version = 1
 [[package]]
 name = "kura_abi"
 version = "0.1.0"
-source = "path+/home/user/tsurugi/kura/apps/rtchild/../../rt/../abi"
+source = "path+/home/user/tsurugi/kura/apps/rtchild/../../libos/../abi"
 sha256 = "663d16062bc3e5b22156588d32c543801274c5d2f82d0689e8b622e3808cf67f"
 dependencies = []
 
@@ -18,7 +18,7 @@ dependencies = []
 [[package]]
 name = "kura_libos"
 version = "0.1.0"
-source = "path+/home/user/tsurugi/kura/apps/rtchild/../../rt/../libos"
+source = "path+/home/user/tsurugi/kura/apps/rtchild/../../libos"
 sha256 = "a180a4e904be4f857a8c2c5b096f485bd43f5d77c2ea95868701176ff5b1a76d"
 dependencies = ["kura_abi"]
 
@@ -26,7 +26,7 @@ dependencies = ["kura_abi"]
 name = "kura_rt"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtchild/../../rt"
-sha256 = "cd341ebb150948419a7b20de10ff40a55d878978959b5a469582918c4c0633a3"
+sha256 = "bfdee228d88654eae99906ad3b56b97f5906ff2074810d124573347e7dd0fbcd"
 dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]
