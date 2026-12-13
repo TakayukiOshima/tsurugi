@@ -76,7 +76,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
 | IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤが未実装） |
-| T-13 | 64 コア・2 NUMA ノード | 未実施（SMP が未実装） |
+| T-13 | 64 コア・2 NUMA ノード | 合格（`KURA_SMP=64 KURA_NUMA=2`。全 64 コアでスレッドが動く、他のコアで動くスレッドと並行に自分の仕事が進む、他のコアで動いているスレッドの停止・再開・移動、コアをまたぐ Call/ReplyRecv、別のコアが読んでいるページを unmap するとすぐにページフォールト（TLB shootdown））。`kura.py test` は既定で 4 コア・2 NUMA ノード |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
 

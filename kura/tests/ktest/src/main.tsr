@@ -417,40 +417,51 @@ fn wait_ns(ns: u64) {
 fn smp_test() {
     let cf = new_obj(kura_abi.OBJ_FRAME, 12)
     map(cf, SMP_COUNTERS_VA, kura_abi.MAP_RW)
-    // コアの数：1 番から順にスレッドを置いてみて、Range になるまで
+    // コアの数：1 番から順にスレッドを置いてみて、Range になるまで。
+    // どのコアでも動くことを 1 つずつ確かめて止める（全コアで回し続けると、少ない CPU で模擬する QEMU では遅くなりすぎる）
     let mut spin = [0u64; 64]
     let mut n: u64 = 1
+    let mut every_core_ran = true
     while n < 64 {
         let t = thread(fnaddr1(spinner), SMP_STACKS + n * 0x10000, SMP_COUNTERS_VA + n * 8, 0, 100, 3 + n)
         if run_on(t, n) != kura_abi.OK { break }
+        let w = sys.time_ns()
+        while counter(n) == 0 && sys.time_ns() - w < 2_000_000_000 {}
+        if counter(n) == 0 { every_core_ran = false }
+        inv.tcb_suspend(t)
         spin[n as usize] = t
         n += 1
     }
     io.puts("KTEST: T-13 cores ")
     io.dec(n)
-    io.puts("\n")
+    io.puts(if every_core_ran { ", a thread ran on each core\n" } else { ", SOME CORE DID NOT RUN ITS THREAD\n" })
     if n < 2 {
         result("T-13", true, "single core (multi-core checks skipped)")
         return
     }
-    // 1. 並行に動く：他のコアのすべてのスレッドが進み、自分の仕事量も 1 コアだけのときと同じ程度
+    // 1. 並行に動く：他のコア（最大 3 つ）で回し続けるスレッドがすべて進み、自分の仕事量も 1 コアだけのときと同じ程度
+    let m = if n > 4 { 4 } else { n }
     let alone_ref = busy_ns(50_000_000)
-    let mut before = [0u64; 64]
     let mut k: u64 = 1
-    while k < n { before[k as usize] = counter(k); k += 1 }
+    while k < m { inv.tcb_resume(spin[k as usize]); k += 1 }
+    let mut before = [0u64; 64]
+    k = 1
+    while k < m { before[k as usize] = counter(k); k += 1 }
     let par = busy_ns(100_000_000)
     let mut all_moved = true
     k = 1
-    while k < n { if counter(k) == before[k as usize] { all_moved = false }; k += 1 }
+    while k < m { if counter(k) == before[k as usize] { all_moved = false }; k += 1 }
     io.puts("KTEST: T-13 own work in 50 ms before ")
     io.dec(alone_ref)
     io.puts(", in 100 ms with ")
-    io.dec(n - 1)
+    io.dec(m - 1)
     io.puts(" spinning cores ")
     io.dec(par)
     io.puts("\n")
-    let parallel = all_moved && par >= alone_ref
-    // 2. 他のコアで動いているスレッドを止める・再開する・別のコアへ移す
+    let parallel = every_core_ran && all_moved && par >= alone_ref
+    // 2. 他のコアで動いているスレッドを止める・再開する・別のコアへ移す（移した先で同じ優先度のスレッドが回り続けないよう、コア 1 のほかは止める）
+    k = 2
+    while k < m { inv.tcb_suspend(spin[k as usize]); k += 1 }
     let c1 = 1u64
     inv.tcb_suspend(spin[c1 as usize])
     let s0 = counter(c1)
