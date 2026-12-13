@@ -26,7 +26,6 @@ const PHYS_MAP_BASE: u64 = 0xFFFF_8000_0000_0000
 const PTE_P: u64 = 1
 const PTE_W: u64 = 2
 const PTE_PS: u64 = 128
-const PTE_G: u64 = 256
 const PTE_PCD: u64 = 16
 const PTE_NX: u64 = 1 << 63
 
@@ -307,10 +306,11 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     pa = 0
     while pa < top {
         let uc = if pa >= 0xC000_0000 && pa < 0x1_0000_0000 { PTE_PCD } else { 0 }
-        map_2m(&mut pool, pml4, phys_offset + pa, pa, PTE_W | PTE_NX | PTE_G | uc)
+        map_2m(&mut pool, pml4, phys_offset + pa, pa, PTE_W | PTE_NX | uc)
         pa += 0x20_0000
     }
-    // (c) カーネル：セグメントの権限どおり（R、RW+NX、RX）。書込み可かつ実行可のページは作らない
+    // (c) カーネル：セグメントの権限どおり（R、RW+NX、RX）。書込み可かつ実行可のページは作らない。
+    // KPTI のため、カーネルと物理メモリの写像は大域（G）にしない（ユーザの CR3 に切り替えたら TLB から消えるように）
     i = 0
     while i < el.phnum {
         let ph = match elf.phdr(kimg, &el, i) { Some(x) => x, None => refuse("bad program header") }
@@ -318,7 +318,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
             let w = ph.flags & elf.PF_W != 0
             let x = ph.flags & elf.PF_X != 0
             if w && x { refuse("kernel has a writable and executable segment (W^X)") }
-            let mut fl = PTE_G
+            let mut fl: u64 = 0
             if w { fl |= PTE_W }
             if !x { fl |= PTE_NX }
             let mut v = ph.vaddr & !4095

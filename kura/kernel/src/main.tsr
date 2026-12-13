@@ -6,6 +6,7 @@ use kura_kernel.arch.cpu
 use kura_kernel.arch.gdt
 use kura_kernel.arch.apic
 use kura_kernel.boot
+use kura_kernel.mm.kpti
 use kura_kernel.syscall
 use kura_abi.boot as hb
 use kura_abi.boot.Handoff
@@ -52,6 +53,8 @@ extern "C" fn kura_main(handoff: u64) {
     apic.init()
     console.puts(if apic.deadline_mode() { "kura: APIC timer: TSC-deadline\n" } else { "kura: APIC timer: one-shot\n" })
     boot.init(h)
+    console.puts(if kpti.enabled() { "kura: KPTI on" } else { "kura: KPTI off" })
+    console.puts(if kpti.pcid_enabled() { ", PCID on\n" } else { ", PCID off\n" })
     // CR3 を読み直して恒等写像を外した表を有効にする
     cpu.write_cr3(h.pml4_phys)
     console.puts("kura: entering user space\n")

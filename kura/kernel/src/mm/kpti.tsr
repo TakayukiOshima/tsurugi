@@ -1,0 +1,184 @@
+//! KPTI（カーネルページテーブル分離、SR-06）。各 VSpace は 8 KiB で、先頭 4 KiB がカーネル実行中の最上位表、
+//! 続く 4 KiB がユーザ実行中の最上位表。ユーザ用の表のユーザ半分（0〜255）はカーネル用の表と同じ下位の表を指し、
+//! カーネル半分（256〜511）はトランポリン（入口・出口のコードと gdt.TRAMP）だけを写す。
+//! これでユーザ実行中にはカーネルのデータも物理メモリの写像も TLB・ページ表の上に存在しなくなり、
+//! 投機実行でカーネルのメモリを読む攻撃（Meltdown 型）が届かない。
+//! CPU が PCID を持てば、カーネルは PCID 0、ユーザは PCID 1 を使い、切替えのたびに TLB を消さずに済ませる。
+
+use kura_kernel.mm.phys
+use kura_kernel.arch.cpu
+use kura_kernel.arch.gdt
+
+extern "C" {
+    fn kura_tramp_text_start() -> u64
+    fn kura_tramp_text_end() -> u64
+}
+
+const PTE_P: u64 = 1
+const PTE_W: u64 = 2
+const PTE_NX: u64 = 1 << 63
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
+pub const PCID_USER: u64 = 1
+pub const NOFLUSH: u64 = 1 << 63
+
+/// ユーザ用の最上位表の雛形（カーネル半分だけを使う）の物理アドレス。0 なら KPTI は無効（ホスト上の単体テスト）
+pub static mut TRAMP_PML4: u64 = 0
+pub static mut PCID: bool = false
+/// 次にユーザの CR3 を書くとき、PCID 1 の TLB を消す必要があるか（アドレス空間の切替え・unmap の後）
+pub static mut USER_FLUSH: bool = true
+
+/// トランポリン用のページ表（最大 16 ページ）
+@align(4096)
+static mut POOL: [65536]u8 = [0; 65536]
+static mut POOL_USED: u64 = 0
+
+struct Kmap {
+    kvirt: u64
+    kphys: u64
+}
+
+impl Kmap {
+    fn pa(&self, va: u64) -> u64 { va - self.kvirt + self.kphys }
+    fn take(&self) -> u64 {
+        // SAFETY: 起動処理（単一コア・割込み禁止）の中だけで使う
+        unsafe {
+            if POOL_USED >= 16 { return 0 }
+            let va = &POOL as *const [65536]u8 as u64 + POOL_USED * 4096
+            POOL_USED += 1
+            self.pa(va)
+        }
+    }
+    /// top から va を pa へ 4 KiB で写す。途中の表はプールから作る
+    fn map(&self, top: u64, va: u64, pa: u64, leaf: u64) -> bool {
+        let mut table = top
+        let mut level: u64 = 4
+        while level > 1 {
+            let ep = table + ((va >> (12 + 9 * (level - 1))) & 511) * 8
+            let e = phys.rd64(ep)
+            if e & PTE_P == 0 {
+                let n = self.take()
+                if n == 0 { return false }
+                phys.zero(n, 4096)
+                phys.wr64(ep, n | PTE_P | PTE_W)
+                table = n
+            } else {
+                table = e & ADDR_MASK
+            }
+            level -= 1
+        }
+        phys.wr64(table + ((va >> 12) & 511) * 8, pa | leaf)
+        true
+    }
+    fn map_range(&self, top: u64, start: u64, end: u64, leaf: u64) -> bool {
+        let mut v = start & !4095
+        while v < end {
+            if !self.map(top, v, self.pa(v), leaf) { return false }
+            v += 4096
+        }
+        true
+    }
+}
+
+/// トランポリンの表を作り、PCID があれば有効にする。最初の VSpace を作る前に一度だけ呼ぶ
+pub fn init(kvirt: u64, kphys: u64) -> bool {
+    let k = Kmap { kvirt: kvirt, kphys: kphys }
+    let top = k.take()
+    if top == 0 { return false }
+    phys.zero(top, 4096)
+    // SAFETY: entry.S のトランポリン区間の先頭と末尾（4 KiB 境界）を返すだけ
+    let (ts, te) = unsafe { (kura_tramp_text_start(), kura_tramp_text_end()) }
+    let (ds, dn) = gdt.tramp_range()
+    if !k.map_range(top, ts, te, PTE_P) { return false }
+    if !k.map_range(top, ds, ds + dn, PTE_P | PTE_W | PTE_NX) { return false }
+    let (_, _, c1, _) = cpu.cpuid(1, 0)
+    let pcid = (c1 >> 17) & 1 == 1
+    if pcid {
+        // CR3 の PCID は 0（ブートローダの表）なので CR4.PCIDE を立てられる
+        cpu.write_cr4(cpu.read_cr4() | (1 << 17))
+    }
+    // SAFETY: 起動処理の中で一度だけ書く
+    unsafe {
+        TRAMP_PML4 = top
+        PCID = pcid
+    }
+    let mut i: u64 = 0
+    while i < 64 {
+        gdt.percpu(i).kcr3_or = if pcid { NOFLUSH } else { 0 }
+        i += 1
+    }
+    true
+}
+
+pub fn enabled() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { TRAMP_PML4 != 0 }
+}
+
+pub fn pcid_enabled() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { PCID }
+}
+
+/// 新しい VSpace のユーザ用の表（pml4 + 4096）のカーネル半分にトランポリンを写す
+pub fn init_user_half(pml4: u64) {
+    // SAFETY: 起動後は読むだけ
+    let t = unsafe { TRAMP_PML4 }
+    if t == 0 { return }
+    let mut i: u64 = 256
+    while i < 512 {
+        phys.wr64(pml4 + 4096 + i * 8, phys.rd64(t + i * 8))
+        i += 1
+    }
+}
+
+/// 最上位表のユーザ半分のエントリを書いたら、ユーザ用の表にも同じ値を書く
+pub fn mirror(pml4_entry: u64, value: u64) {
+    if enabled() { phys.wr64(pml4_entry + 4096, value) }
+}
+
+/// ユーザの TLB（PCID 1）を次の復帰で消すよう印を付ける
+pub fn note_flush() {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe { USER_FLUSH = true }
+}
+
+/// ユーザへ戻るときに CR3 へ書く値（KPTI が無効ならカーネル用の表そのもの）
+pub fn user_cr3(pml4: u64) -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        if TRAMP_PML4 == 0 { return pml4 }
+        if !PCID { return pml4 + 4096 }
+        let mut v = pml4 + 4096 + PCID_USER
+        if !USER_FLUSH { v |= NOFLUSH }
+        USER_FLUSH = false
+        v
+    }
+}
+
+/// top から va をたどり、写っていれば true（2 MiB・1 GiB のページも数える）
+pub fn mapped(top: u64, va: u64) -> bool {
+    let mut table = top
+    let mut level: u64 = 4
+    while level >= 1 {
+        let e = phys.rd64(table + ((va >> (12 + 9 * (level - 1))) & 511) * 8)
+        if e & PTE_P == 0 { return false }
+        if level == 1 || e & 128 != 0 { return true }
+        table = e & ADDR_MASK
+        level -= 1
+    }
+    false
+}
+
+/// 自己検査：VSpace の二つの最上位表について、カーネル用の表にはカーネルと物理メモリの写像があり、
+/// ユーザ用の表にはトランポリンだけがあることを確かめる。kernel_va はトランポリンの外のカーネルのアドレス
+pub fn self_check(pml4: u64, kernel_va: u64) -> bool {
+    if !enabled() { return true }
+    let user = pml4 + 4096
+    // SAFETY: アドレスを返すだけ
+    let ts = unsafe { kura_tramp_text_start() }
+    let (ds, _) = gdt.tramp_range()
+    let physmap = phys.va(0x10_0000)
+    if !mapped(pml4, kernel_va) || !mapped(pml4, physmap) || !mapped(pml4, ts) { return false }
+    if mapped(user, kernel_va) || mapped(user, physmap) { return false }
+    mapped(user, ts) && mapped(user, ds)
+}

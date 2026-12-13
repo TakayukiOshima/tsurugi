@@ -2,6 +2,7 @@
 //! W と X を同時に持つページテーブルエントリは作らない（SR-04、検証項目 map_wx）。
 
 use kura_kernel.mm.phys
+use kura_kernel.mm.kpti
 use kura_kernel.object.types.{Cap, cte}
 use kura_kernel.arch.cpu
 use kura_abi
@@ -50,9 +51,11 @@ pub fn asid_lookup(asid: u64) -> u64 {
     unsafe { ASIDS[asid as usize] }
 }
 
-/// VSpace を初期化する：ユーザ半分を空にし、カーネル半分（256〜511）をカーネルの表から写す
+/// VSpace（8 KiB）を初期化する：ユーザ半分を空にし、カーネル用の表のカーネル半分（256〜511）をカーネルの表から、
+/// ユーザ用の表（後ろの 4 KiB、KPTI）のカーネル半分をトランポリンの表から写す
 pub fn init_vspace(pml4: u64) {
-    phys.zero(pml4, 4096)
+    phys.zero(pml4, 8192)
+    kpti.init_user_half(pml4)
     // SAFETY: 起動時に一度だけ書かれる
     let k = unsafe { KERNEL_PML4 }
     if k != 0 {
@@ -77,7 +80,11 @@ fn next(table: u64, va: u64, level: u64) -> u64 {
 pub fn flush(pml4: u64, va: u64) {
     // SAFETY: ビッグカーネルロックの内側
     unsafe {
-        if ON_HW && CURRENT_VSPACE == pml4 { cpu.invlpg(va) }
+        if ON_HW && CURRENT_VSPACE == pml4 {
+            cpu.invlpg(va)
+            // invlpg は現在の PCID（カーネル）の項目しか消さない。ユーザの PCID は次の復帰で消す
+            kpti.note_flush()
+        }
     }
 }
 
@@ -169,6 +176,8 @@ pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
         if e & PTE_P == 0 {
             let tpa = p.obj()
             phys.wr64(ep, tpa | PTE_P | PTE_W | PTE_U)
+            // 最上位表のエントリはユーザ用の表（KPTI）にも同じものを書く
+            if level == 4 { kpti.mirror(ep, tpa | PTE_P | PTE_W | PTE_U) }
             let asid = vs.w1 & 0xFFF
             let c = &mut cte(pt_slot).cap
             c.w0 = (c.w0 & !(63u64 << 48)) | ((level - 1) << 48)
@@ -199,7 +208,10 @@ pub fn unmap_table(pt_slot: u64) -> u64 {
         }
         if table != 0 {
             let ep = table + idx(vaddr, level + 1) * 8
-            if phys.rd64(ep) & ADDR_MASK == p.obj() { phys.wr64(ep, 0) }
+            if phys.rd64(ep) & ADDR_MASK == p.obj() {
+                phys.wr64(ep, 0)
+                if level == 3 { kpti.mirror(ep, 0) }
+            }
         }
         flush(pml4, vaddr)
     }

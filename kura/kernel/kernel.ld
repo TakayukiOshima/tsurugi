@@ -9,7 +9,16 @@ PHDRS {
 }
 SECTIONS {
     . = 0;
-    .text : ALIGN(4096) { *(.text.entry) *(.text .text.*) } :text
+    .text : ALIGN(4096) {
+        *(.text.entry)
+        /* KPTI のトランポリン：ユーザの CR3 にも写すので、ほかのコードとページを共有しない */
+        . = ALIGN(4096);
+        __tramp_text_start = .;
+        *(.tramp.text)
+        . = ALIGN(4096);
+        __tramp_text_end = .;
+        *(.text .text.*)
+    } :text
     . = ALIGN(4096);
     .rodata : ALIGN(4096) { *(.rodata .rodata.*) } :rodata
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata

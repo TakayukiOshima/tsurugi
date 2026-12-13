@@ -7,7 +7,15 @@
  *   0 rax 1 rbx 2 rcx 3 rdx 4 rsi 5 rdi 6 rbp 7 r8 8 r9 9 r10 10 r11 11 r12 12 r13 13 r14 14 r15
  *   15 rip 16 rflags 17 rsp 18 fs_base 19 gs_base 20 入口の種類（0=syscall、1=割込み・例外・新規）
  * コアごとの領域（GS ベース）：0 自身 8 カーネルスタックの先頭 16 現在の TCB 24 退避用 32 コア番号
+ *   40 入口でカーネルの CR3 に重ねるビット 48 ユーザへ戻るときの CR3 56 入口用スタックの先頭
+ *
+ * KPTI（SR-06）：ユーザ実行中の CR3 は VSpace の後ろ半分（ユーザ用の最上位表、ビット 12 が立つ）で、カーネル半分には
+ * トランポリン（この .tramp.text と gdt.TRAMP）しか写っていない。入口は最初に CR3 のビット 12 と PCID を落として
+ * カーネル用の表へ切り替え、出口は最後にユーザ用の値（gs:48）を書く。CPU が積む割込みフレームは入口用スタック（TSS.RSP0）
  */
+    .set PC_KCR3_OR, 40
+    .set PC_USER_CR3, 48
+    .set PC_ENTRY_TOP, 56
     .set CTX_RIP, 120
     .set CTX_RFLAGS, 128
     .set CTX_RSP, 136
@@ -26,12 +34,20 @@ _start:
     hlt
     jmp 1b
 
-    .text
+    .section .tramp.text, "ax"
+    .globl kura_user_ds
+kura_user_ds:
+    .word USER_SS
+    .p2align 4
 /* ---------------- syscall ---------------- */
     .globl kura_syscall_entry
 kura_syscall_entry:
     swapgs
     movq %rsp, %gs:24
+    movq %cr3, %rsp
+    andq $-0x2000, %rsp
+    orq %gs:PC_KCR3_OR, %rsp
+    movq %rsp, %cr3
     movq %gs:16, %rsp
     movq %rax, 0(%rsp)
     movq %rbx, 8(%rsp)
@@ -334,6 +350,10 @@ isr_common:
     jz kernel_trap
     swapgs
     movq %rax, %gs:24
+    movq %cr3, %rax
+    andq $-0x2000, %rax
+    orq %gs:PC_KCR3_OR, %rax
+    movq %rax, %cr3
     movq %gs:16, %rax
     movq %rbx, 8(%rax)
     movq %rcx, 16(%rax)
@@ -367,6 +387,8 @@ isr_common:
     jmp kura_return_to_user
 
 /* カーネル内（アイドル中の hlt、またはカーネルの不具合）での割込み・例外 */
+/* NMI・マシンチェックがユーザの CR3 のままの短い区間（出口の直前）に来ることもあるので、CR3 を保存して
+ * カーネル用の表へ切り替え、終わったら元へ戻す（スタックの 16 バイト境界を保つため 2 語積む） */
 kernel_trap:
     pushq %rax
     pushq %rcx
@@ -377,12 +399,24 @@ kernel_trap:
     pushq %r9
     pushq %r10
     pushq %r11
-    movq 72(%rsp), %rdi
-    movq 80(%rsp), %rsi
-    leaq 88(%rsp), %rdx
+    movq %cr3, %rax
+    pushq %rax
+    pushq %rax
+    testq $0x1000, %rax
+    jz 3f
+    andq $-0x2000, %rax
+    movq %rax, %cr3
+3:  movq 88(%rsp), %rdi
+    movq 96(%rsp), %rsi
+    leaq 104(%rsp), %rdx
     movq %cr2, %rcx
     call kura_kernel_trap
-    popq %r11
+    popq %rax
+    popq %rax
+    testq $0x1000, %rax
+    jz 4f
+    movq %rax, %cr3
+4:  popq %r11
     popq %r10
     popq %r9
     popq %r8
@@ -422,14 +456,20 @@ kura_return_to_user:
     movq 104(%rsp), %r14
     movq 112(%rsp), %r15
     movq CTX_RSP(%rsp), %rsp
+    /* KPTI：ユーザ用の表へ切り替える（ここから先はトランポリンだけが写っている） */
+    movq %rax, %gs:24
+    movq %gs:PC_USER_CR3, %rax
+    movq %rax, %cr3
+    movq %gs:24, %rax
     /* ユーザへ戻る前に CPU バッファを消去する（MDS 対策、SR-06） */
     verw kura_user_ds(%rip)
     swapgs
     sysretq
 2:
     /* iretq：割込みで止まったスレッドや新しいスレッドは全レジスタを復元する */
+    /* フレームは入口用スタックに積む（ユーザの CR3 に切り替えた後で iretq が読む） */
     movq %rsp, %rax
-    movq %gs:8, %rsp
+    movq %gs:PC_ENTRY_TOP, %rsp
     pushq $USER_SS
     pushq CTX_RSP(%rax)
     pushq CTX_RFLAGS(%rax)
@@ -449,10 +489,15 @@ kura_return_to_user:
     movq 96(%rax), %r13
     movq 104(%rax), %r14
     movq 112(%rax), %r15
-    movq 0(%rax), %rax
+    pushq 0(%rax)
+    movq %gs:PC_USER_CR3, %rax
+    movq %rax, %cr3
+    popq %rax
     verw kura_user_ds(%rip)
     swapgs
     iretq
+
+    .text
 
 /* アイドル：割込みを許して待つ。割込みは kernel_trap で処理され、ここへ戻る */
     .globl kura_idle_wait
@@ -461,11 +506,6 @@ kura_idle_wait:
     hlt
     cli
     ret
-
-    .section .rodata
-    .globl kura_user_ds
-kura_user_ds:
-    .word USER_SS
 
     .section .data.rel.ro, "aw"
     .globl kura_isr_table
@@ -735,6 +775,15 @@ boot_stack:
 boot_stack_top:
 
     .text
+/* トランポリン区間（KPTI でユーザの CR3 にも写すコード）の先頭と末尾 */
+    .globl kura_tramp_text_start
+kura_tramp_text_start:
+    leaq __tramp_text_start(%rip), %rax
+    ret
+    .globl kura_tramp_text_end
+kura_tramp_text_end:
+    leaq __tramp_text_end(%rip), %rax
+    ret
 /* Tsurugi から割込み入口・syscall 入口のアドレスを得るための補助 */
     .globl kura_isr_addr
 kura_isr_addr:

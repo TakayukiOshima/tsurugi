@@ -3,6 +3,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
+use kura_kernel.mm.kpti
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
 use kura_kernel.object.cdt
@@ -143,6 +144,8 @@ pub fn init(h: &Handoff) {
         sched.CORE_COUNT = 1
     }
     sched.core(0).online = 1
+    // KPTI：最初の VSpace（root task）を作る前にトランポリンの表を用意する
+    if !kpti.init(h.kernel_virt, h.kernel_phys) { panic("cannot build the KPTI trampoline tables") }
     // 恒等写像（ブートローダの名残り）を外す。ユーザ空間の半分は VSpace ごとに作る
     phys.wr64(h.pml4_phys, 0)
     // SAFETY: アドレスを取るだけ（BOOT_SLOTS はカーネルだけが使う起動用のスロット）
@@ -187,6 +190,9 @@ pub fn init(h: &Handoff) {
     let tcb_pa = cx.make(kura_abi.OBJ_TCB, 0, kura_abi.SLOT_TCB)
     cx.make(kura_abi.OBJ_VSPACE, 0, kura_abi.SLOT_VSPACE)
     cx.vs = cte(cx.slot(kura_abi.SLOT_VSPACE)).cap.dup()
+    // KPTI の自己検査：ユーザ用の表からはカーネル本体（イメージ先頭の _start のページ）も物理メモリの写像も見えない
+    if !kpti.self_check(cx.vs.obj(), h.kernel_virt) { panic("KPTI self-check failed") }
+    console.puts("kura: KPTI self-check passed (user page tables map only the entry trampoline)\n")
     cte(cx.slot(kura_abi.SLOT_IRQ_CONTROL)).cap = Cap.new(kura_abi.OBJ_IRQ_CONTROL, kura_abi.R_ALL, 0, 0, 0)
     cdt.init_root(cx.slot(kura_abi.SLOT_IRQ_CONTROL))
     let ipcbuf = cx.make(kura_abi.OBJ_FRAME, 12, kura_abi.SLOT_IPC_BUFFER)

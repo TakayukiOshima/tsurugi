@@ -213,7 +213,8 @@ def main():
     elif cmd == "test":
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
-        ok = "KTEST: ALL PASSED" in out
+        # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
+        ok = "KTEST: ALL PASSED" in out and "KPTI self-check passed" in out
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "smoke":

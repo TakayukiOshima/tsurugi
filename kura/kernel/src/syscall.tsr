@@ -2,6 +2,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
+use kura_kernel.mm.kpti
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
 use kura_kernel.object.cspace
@@ -366,8 +367,10 @@ extern "C" fn kura_prepare_return() -> u64 {
             if vspace.CURRENT_VSPACE != pml4 {
                 cpu.write_cr3(pml4)
                 vspace.CURRENT_VSPACE = pml4
+                kpti.note_flush()
             }
         }
+        gdt.percpu(ci).user_cr3 = kpti.user_cr3(pml4)
         switch_fpu(ci, tp)
         gdt.percpu(ci).current_tcb = phys.va(tp)
         let n2 = cpu.rdtsc()

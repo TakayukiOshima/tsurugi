@@ -10,7 +10,7 @@ extern "C" {
     fn kura_load_idt(desc: u64)
 }
 
-/// コアごとの領域（GS ベース）。並びは entry.S と一致させる
+/// コアごとの領域（GS ベース）。並びは entry.S と一致させる（64 バイト）
 @repr(C)
 @derive(Clone, Copy)
 pub struct PerCpu {
@@ -19,31 +19,63 @@ pub struct PerCpu {
     pub current_tcb: u64
     pub scratch: u64
     pub core_id: u64
+    /// 入口でカーネルの CR3 に重ねるビット（PCID があれば 63＝TLB を消さない）
+    pub kcr3_or: u64
+    /// ユーザへ戻るときに CR3 へ書く値（ユーザ用の最上位表、PCID 1、必要なら 63）
+    pub user_cr3: u64
+    /// 入口用スタックの先頭（TSS の RSP0。ユーザの CR3 のままでも写っている）
+    pub entry_top: u64
 }
-
-pub static mut PERCPU: [64]PerCpu = [PerCpu { self_ptr: 0, kstack_top: 0, current_tcb: 0, scratch: 0, core_id: 0 }; 64]
 
 pub const KSTACK_SIZE: u64 = 16384
 @align(4096)
 pub static mut KSTACKS: [1048576]u8 = [0; 1048576]
-/// 二重フォールト・NMI 用の別スタック（IST1）
-@align(4096)
-static mut IST_STACKS: [262144]u8 = [0; 262144]
 
-static mut GDT: [7]u64 = [0; 7]
-static mut TSS: [26]u32 = [0; 26]
-@align(16)
-static mut IDT: [512]u64 = [0; 512]
+pub const ENTRY_STACK_SIZE: u64 = 512
+
+/// トランポリン領域（KPTI）。ユーザの CR3 にもこの領域だけはカーネルの半分として写す。
+/// CPU が割込み・syscall の入口で読むもの（GDT・TSS・IDT・コアごとの領域・入口用スタック・IST スタック）を
+/// ここに集め、4 KiB の倍数の大きさにして他のカーネルデータとページを共有しないようにする
+@repr(C)
+pub struct Tramp {
+    pub percpu: [64]PerCpu
+    pub idt: [512]u64
+    pub gdt: [8]u64
+    pub tss: [26]u32
+    pub pad: [3928]u8
+    pub entry_stacks: [32768]u8
+    /// 二重フォールト・NMI・マシンチェック用の別スタック（IST1、コアごとに 4 KiB）
+    pub ist: [262144]u8
+}
+
+@align(4096)
+pub static mut TRAMP: Tramp = Tramp {
+    percpu: [PerCpu { self_ptr: 0, kstack_top: 0, current_tcb: 0, scratch: 0, core_id: 0, kcr3_or: 0, user_cr3: 0, entry_top: 0 }; 64],
+    idt: [0; 512],
+    gdt: [0; 8],
+    tss: [0; 26],
+    pad: [0; 3928],
+    entry_stacks: [0; 32768],
+    ist: [0; 262144],
+}
+pub const TRAMP_SIZE: u64 = 307200
+
 static mut DESC: [2]u64 = [0; 2]
+
+/// トランポリン領域のカーネル仮想アドレスと大きさ
+pub fn tramp_range() -> (u64, u64) {
+    // SAFETY: アドレスを取るだけ
+    (unsafe { &TRAMP as *const Tramp as u64 }, TRAMP_SIZE)
+}
 
 fn addr_of_gdt() -> u64 {
     // SAFETY: アドレスを取るだけ
-    unsafe { &GDT as *const [7]u64 as u64 }
+    unsafe { &TRAMP.gdt as *const [8]u64 as u64 }
 }
 
 pub fn percpu(i: u64) -> &'static mut PerCpu {
     // SAFETY: i は 64 未満。各コアは自分の領域だけを書く
-    unsafe { &mut PERCPU[(i & 63) as usize] }
+    unsafe { &mut TRAMP.percpu[(i & 63) as usize] }
 }
 
 /// コア i の GDT・TSS・IDT・syscall・保護機能を設定する
@@ -51,26 +83,31 @@ pub fn init_core(i: u64) {
     // SAFETY: 起動処理（割込み禁止・単一コア）の中で一度だけ行う。各値は Intel SDM の形式どおり
     unsafe {
         let kstack_top = &KSTACKS as *const [1048576]u8 as u64 + (i + 1) * KSTACK_SIZE
-        let ist_top = &IST_STACKS as *const [262144]u8 as u64 + (i + 1) * 4096
-        let self_ptr = &PERCPU[(i & 63) as usize] as *const PerCpu as u64
+        let ist_top = &TRAMP.ist as *const [262144]u8 as u64 + (i + 1) * 4096
+        let entry_top = &TRAMP.entry_stacks as *const [32768]u8 as u64 + (i + 1) * ENTRY_STACK_SIZE
+        let self_ptr = &TRAMP.percpu[(i & 63) as usize] as *const PerCpu as u64
         let p = percpu(i)
         p.self_ptr = self_ptr
         p.kstack_top = kstack_top
         p.core_id = i
-        // TSS：rsp0 = カーネルスタック、IST1 = 別スタック
-        TSS[1] = kstack_top as u32
-        TSS[2] = (kstack_top >> 32) as u32
-        TSS[9] = ist_top as u32
-        TSS[10] = (ist_top >> 32) as u32
-        TSS[25] = 104 << 16
-        let tss = &TSS as *const [26]u32 as u64
-        GDT[0] = 0
-        GDT[1] = 0x00AF_9A00_0000_FFFF
-        GDT[2] = 0x00CF_9200_0000_FFFF
-        GDT[3] = 0x00CF_F200_0000_FFFF
-        GDT[4] = 0x00AF_FA00_0000_FFFF
-        GDT[5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
-        GDT[6] = tss >> 32
+        p.entry_top = entry_top
+        // TSS：rsp0 = 入口用スタック（KPTI：ユーザの CR3 でも写っている）、IST1 = 別スタック。
+        // 入口は CR3 をカーネルのものへ切り替えてから、カーネルスタック（kstack_top）へ移る
+        let tss_a = &mut TRAMP.tss
+        tss_a[1] = entry_top as u32
+        tss_a[2] = (entry_top >> 32) as u32
+        tss_a[9] = ist_top as u32
+        tss_a[10] = (ist_top >> 32) as u32
+        tss_a[25] = 104 << 16
+        let tss = &TRAMP.tss as *const [26]u32 as u64
+        let g = &mut TRAMP.gdt
+        g[0] = 0
+        g[1] = 0x00AF_9A00_0000_FFFF
+        g[2] = 0x00CF_9200_0000_FFFF
+        g[3] = 0x00CF_F200_0000_FFFF
+        g[4] = 0x00AF_FA00_0000_FFFF
+        g[5] = 103 | ((tss & 0xFF_FFFF) << 16) | (0x89u64 << 40) | (((tss >> 24) & 0xFF) << 56)
+        g[6] = tss >> 32
         DESC[0] = (7 * 8 - 1) | (addr_of_gdt() << 16)
         DESC[1] = addr_of_gdt() >> 48
         kura_load_gdt(&DESC as *const [2]u64 as u64)
@@ -79,12 +116,12 @@ pub fn init_core(i: u64) {
         while v < 256 {
             let h = kura_isr_addr(v)
             let ist: u64 = if v == 2 || v == 8 || v == 18 { 1 } else { 0 }
-            IDT[(2 * v) as usize] = (h & 0xFFFF) | (0x08u64 << 16) | (ist << 32) | (0x8Eu64 << 40) | (((h >> 16) & 0xFFFF) << 48)
-            IDT[(2 * v + 1) as usize] = h >> 32
+            TRAMP.idt[(2 * v) as usize] = (h & 0xFFFF) | (0x08u64 << 16) | (ist << 32) | (0x8Eu64 << 40) | (((h >> 16) & 0xFFFF) << 48)
+            TRAMP.idt[(2 * v + 1) as usize] = h >> 32
             v += 1
         }
-        DESC[0] = (256 * 16 - 1) | ((&IDT as *const [512]u64 as u64) << 16)
-        DESC[1] = (&IDT as *const [512]u64 as u64) >> 48
+        DESC[0] = (256 * 16 - 1) | ((&TRAMP.idt as *const [512]u64 as u64) << 16)
+        DESC[1] = (&TRAMP.idt as *const [512]u64 as u64) >> 48
         kura_load_idt(&DESC as *const [2]u64 as u64)
         // GS：カーネル実行中はコアごとの領域、ユーザへ戻るとき swapgs で入れ替える
         cpu.wrmsr(0xC000_0101, self_ptr)
