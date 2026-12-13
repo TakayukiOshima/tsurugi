@@ -6,11 +6,26 @@
 //! （書いている途中で止まった最後の記録は捨てられる）。領域がいっぱいになったら、いまの中身（initrd の rootfs/ と違うものだけ）を
 //! もう一方の領域に書き、flush してから superblock を 0・1 の順に書き換える（どちらかが壊れても、世代の大きい正しい方を使う）。
 //! /tmp の下は書かない。flush は 32 件ごと・ファイルの sync・切り替えのとき
+//!
+//! 暗号化：記録の中身（パスとデータ）は、ディスクの鍵（32 バイトの乱数）による XChaCha20-Poly1305 で暗号化する
+//! （nonce は記録ごとの乱数 24 バイト、記録の頭の 13 バイトを関連データにする）。ディスクの鍵は TPM で封印し、
+//! 封印したもの（TPM の外では読めない）をセクタ 2 と 3 に置く。取り出すには同じ TPM と、利用者のログイン情報
+//! （環境変数 KURA_LOGIN。なければ空）から作った userAuth が要る。TPM がなければ鍵をそのまま置く（警告を出す。
+//! 後で TPM が付けば封印し直す）。暗号化する前の形（superblock の印が SB_MAGIC）のディスクは、読んだ後で暗号化した形に書き直す
 
 use kura_libos.io
 use kura_rt.blk
+use kura_crypto.{sha256, chacha}
 
+/// 暗号化しない古い形と、暗号化した形の superblock の印
 const SB_MAGIC: u64 = 0x3130534641525543
+const SB_MAGIC_ENC: u64 = 0x3230534641525543
+const KEY_MAGIC: u64 = 0x3159454B4152554B
+const KEY_SECTOR: u64 = 2
+const KEY_SEALED: u64 = 1
+const KEY_PLAIN: u64 = 2
+const NONCE: usize = 24
+const TAG: usize = 16
 const REC_MAGIC: u32 = 0x4345524B
 const AREA0: u64 = 2048
 const REC_HDR: usize = 13
@@ -30,7 +45,7 @@ fn check8(b: &[]u8) -> u64 { let h = kura_crypto.sha256.hash(b); get64(&h, 0) }
 
 pub fn encode_sb(gen: u64, active: u64, area_sectors: u64) -> Vec[u8] {
     let mut v = Vec.new()
-    put64(&mut v, SB_MAGIC)
+    put64(&mut v, SB_MAGIC_ENC)
     put64(&mut v, gen)
     put64(&mut v, active)
     put64(&mut v, area_sectors)
@@ -40,28 +55,54 @@ pub fn encode_sb(gen: u64, active: u64, area_sectors: u64) -> Vec[u8] {
     v
 }
 
-/// (世代, 使っている領域, 領域の大きさ)。壊れていれば None
-pub fn decode_sb(b: &[]u8) -> Option[(u64, u64, u64)] {
-    if b.len() < 40 || get64(b, 0) != SB_MAGIC || check8(&b[0..32]) != get64(b, 32) { return None }
+/// (世代, 使っている領域, 領域の大きさ, 暗号化した形か)。壊れていれば None
+pub fn decode_sb(b: &[]u8) -> Option[(u64, u64, u64, bool)] {
+    if b.len() < 40 || (get64(b, 0) != SB_MAGIC && get64(b, 0) != SB_MAGIC_ENC) || check8(&b[0..32]) != get64(b, 32) { return None }
     let active = get64(b, 16)
     if active > 1 { return None }
-    Some((get64(b, 8), active, get64(b, 24)))
+    Some((get64(b, 8), active, get64(b, 24), get64(b, 0) == SB_MAGIC_ENC))
 }
 
-pub fn encode_record(gen: u64, op: u8, payload: &[]u8) -> Vec[u8] {
+fn rdrand() -> u64 {
+    // SAFETY: RDRAND（x86-64。キャリーが立つまで再試行する）
+    unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
+}
+
+pub fn random32() -> [32]u8 {
+    let mut k = [0u8; 32]
+    let mut i = 0usize
+    while i < 32 { let v = rdrand(); let mut j = 0usize; while j < 8 { k[i + j] = (v >> (8 * j as u64)) as u8; j += 1 }; i += 8 }
+    k
+}
+
+/// 記録を作る。key があれば中身を暗号化する（nonce は記録ごとに違う乱数を渡す）
+pub fn encode_record(gen: u64, op: u8, payload: &[]u8, key: Option[&[32]u8], n: &[32]u8) -> Vec[u8] {
     let mut v = Vec.new()
     put32(&mut v, REC_MAGIC)
     put32(&mut v, gen as u32)
-    put32(&mut v, payload.len() as u32)
-    v.push(op)
-    v.extend_from_slice(payload)
+    match key {
+        Some(k) => {
+            put32(&mut v, (NONCE + payload.len() + TAG) as u32)
+            v.push(op)
+            let mut out: Vec[u8] = Vec.repeat_value(0u8, payload.len() + TAG)
+            chacha.xaead_encrypt(k, &n[0..NONCE], v.as_slice(), payload, out.as_mut_slice())
+            v.extend_from_slice(&n[0..NONCE])
+            v.extend_from_slice(out.as_slice())
+        }
+        None => {
+            put32(&mut v, payload.len() as u32)
+            v.push(op)
+            v.extend_from_slice(payload)
+        }
+    }
     let c = check8(v.as_slice())
     put64(&mut v, c)
     v
 }
 
-/// 記録を 1 つ読む：(種類, 中身, 次の位置)。足りなければ Ok(None)、正しい記録でなければ Err（ログの終わり）
-pub fn decode_record(b: &[]u8, pos: usize, gen: u64) -> Result[Option[(u8, Vec[u8], usize)], ()] {
+/// 記録を 1 つ読む：(種類, 中身, 次の位置)。足りなければ Ok(None)、正しい記録でなければ Err（ログの終わり）。
+/// key があれば中身を復号する（改ざんされていれば Err）
+pub fn decode_record(b: &[]u8, pos: usize, gen: u64, key: Option[&[32]u8]) -> Result[Option[(u8, Vec[u8], usize)], ()] {
     if pos + REC_HDR > b.len() { return Ok(None) }
     if get32(b, pos) != REC_MAGIC || get32(b, pos + 4) != gen as u32 { return Err(()) }
     let n = get32(b, pos + 8) as usize
@@ -69,7 +110,55 @@ pub fn decode_record(b: &[]u8, pos: usize, gen: u64) -> Result[Option[(u8, Vec[u
     let end = pos + REC_HDR + n + 8
     if end > b.len() { return Ok(None) }
     if check8(&b[pos..pos + REC_HDR + n]) != get64(b, pos + REC_HDR + n) { return Err(()) }
-    Ok(Some((b[pos + 12], Vec.from_slice(&b[pos + REC_HDR..pos + REC_HDR + n]), end)))
+    let body = &b[pos + REC_HDR..pos + REC_HDR + n]
+    match key {
+        Some(k) => {
+            if n < NONCE + TAG { return Err(()) }
+            let mut out: Vec[u8] = Vec.repeat_value(0u8, n - NONCE - TAG)
+            if !chacha.xaead_decrypt(k, &body[0..NONCE], &b[pos..pos + REC_HDR], &body[NONCE..n], out.as_mut_slice()) { return Err(()) }
+            Ok(Some((b[pos + 12], out, end)))
+        }
+        None => Ok(Some((b[pos + 12], Vec.from_slice(body), end))),
+    }
+}
+
+/// ディスクの鍵が正しいかを確かめる値
+fn key_check(key: &[32]u8) -> [32]u8 { sha256.hmac(key, b"kura store key check") }
+
+/// 鍵の欄（セクタ 2・3）：印・形（KEY_SEALED か KEY_PLAIN）・中身の長さ・中身（封印したものか鍵そのもの）・確認の値・検査和
+pub fn encode_key_block(kind: u64, blob: &[]u8, key: &[32]u8) -> Option[Vec[u8]] {
+    if blob.len() > 400 { return None }
+    let mut v = Vec.new()
+    put64(&mut v, KEY_MAGIC)
+    put64(&mut v, kind)
+    put64(&mut v, blob.len() as u64)
+    v.extend_from_slice(blob)
+    v.extend_from_slice(&key_check(key))
+    let c = check8(v.as_slice())
+    put64(&mut v, c)
+    while v.len() < 512 { v.push(0u8) }
+    Some(v)
+}
+
+/// (形, 中身, 確認の値)
+pub fn decode_key_block(b: &[]u8) -> Option[(u64, Vec[u8], [32]u8)] {
+    if b.len() < 512 || get64(b, 0) != KEY_MAGIC { return None }
+    let kind = get64(b, 8)
+    let n = get64(b, 16) as usize
+    if n > 400 || (kind != KEY_SEALED && kind != KEY_PLAIN) { return None }
+    let end = 24 + n + 32
+    if check8(&b[0..end]) != get64(b, end) { return None }
+    let mut chk = [0u8; 32]
+    let mut i = 0usize
+    while i < 32 { chk[i] = b[24 + n + i]; i += 1 }
+    Some((kind, Vec.from_slice(&b[24..24 + n]), chk))
+}
+
+/// 利用者のログイン情報から TPM の userAuth を作る
+pub fn login_auth(login: &str) -> [32]u8 {
+    let mut v = Vec.from_slice(b"kura-login\0")
+    v.extend_from_slice(login.as_bytes())
+    sha256.hash(v.as_slice())
 }
 
 /// 中身：パスと（PUT なら）データ、RENAME なら 2 つのパス
@@ -90,7 +179,7 @@ pub fn split_payload(p: &[]u8) -> Option[(String, Vec[u8])] {
 
 // ---------------- ディスク ----------------
 
-struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool }
+struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool, key: [32]u8 }
 
 static mut STORE: u64 = 0
 
@@ -111,6 +200,57 @@ fn write_sb(gen: u64, active: u64, area_sectors: u64) -> bool {
     blk.write(0, sb.as_slice()) && blk.flush() && blk.write(1, sb.as_slice()) && blk.flush()
 }
 
+fn write_key_block(kind: u64, blob: &[]u8, key: &[32]u8) -> bool {
+    let b = match encode_key_block(kind, blob, key) { Some(b) => b, None => return false }
+    blk.write(KEY_SECTOR, b.as_slice()) && blk.flush() && blk.write(KEY_SECTOR + 1, b.as_slice()) && blk.flush()
+}
+
+fn login() -> [32]u8 { login_auth(std.env.var("KURA_LOGIN").unwrap_or(String.new()).as_str()) }
+
+/// 新しいディスクの鍵を作って置く
+fn new_key() -> Option[[32]u8] {
+    let key = random32()
+    if kura_rt.tpm.present() {
+        let blob = match kura_rt.tpm.seal(&login(), &key) { Some(b) => b, None => { io.puts("kura_rt: TPM could not seal the disk key\n"); return None } }
+        if !write_key_block(KEY_SEALED, blob.as_slice(), &key) { return None }
+        io.puts("kura_rt: new disk key sealed by the TPM\n")
+    } else {
+        if !write_key_block(KEY_PLAIN, &key, &key) { return None }
+        io.puts("kura_rt: warning: no TPM; the disk key is stored unsealed\n")
+    }
+    Some(key)
+}
+
+/// 置いてある鍵の欄からディスクの鍵を取り出す（取り出せなければ理由を出して None）
+fn open_key() -> Option[[32]u8] {
+    let a = blk.read(KEY_SECTOR, 1).unwrap_or(Vec.new())
+    let b = blk.read(KEY_SECTOR + 1, 1).unwrap_or(Vec.new())
+    let (kind, blob, chk) = match decode_key_block(a.as_slice()) { Some(x) => x, None => match decode_key_block(b.as_slice()) { Some(x) => x, None => { io.puts("kura_rt: the disk key block is damaged\n"); return None } } }
+    let mut key = [0u8; 32]
+    if kind == KEY_PLAIN {
+        if blob.len() != 32 { return None }
+        let mut i = 0usize
+        while i < 32 { key[i] = blob[i]; i += 1 }
+    } else {
+        if !kura_rt.tpm.present() { io.puts("kura_rt: the disk key is sealed by a TPM that is not present\n"); return None }
+        match kura_rt.tpm.unseal(blob.as_slice(), &login()) {
+            Ok(k) => { if k.len() != 32 { return None }; let mut i = 0usize; while i < 32 { key[i] = k[i]; i += 1 } }
+            Err(kura_rt.tpm.UnsealError.WrongAuth) => { io.puts("kura_rt: the TPM refused the login (KURA_LOGIN)\n"); return None }
+            Err(kura_rt.tpm.UnsealError.Locked) => { io.puts("kura_rt: the TPM is locked out after wrong logins\n"); return None }
+            Err(kura_rt.tpm.UnsealError.Unavailable) => { io.puts(format("kura_rt: the TPM could not unseal the disk key (a different TPM?), TPM code 0x{:x}\n", kura_rt.tpm.last_rc()).as_str()); return None }
+        }
+    }
+    if key_check(&key) != chk { io.puts("kura_rt: the disk key does not match the disk\n"); return None }
+    // TPM がなかったときに作った鍵は、TPM があれば封印し直す
+    if kind == KEY_PLAIN && kura_rt.tpm.present() {
+        match kura_rt.tpm.seal(&login(), &key) {
+            Some(bl) => { if write_key_block(KEY_SEALED, bl.as_slice(), &key) { io.puts("kura_rt: disk key is now sealed by the TPM\n") } }
+            None => {}
+        }
+    }
+    Some(key)
+}
+
 /// 起動のとき：ディスクがあれば記録を読み直して fs に当てる（なければ RAM だけで動く）
 pub fn load() {
     if !blk.present() { return }
@@ -119,20 +259,28 @@ pub fn load() {
     let area_sectors = (total - AREA0) / 2
     let a = blk.read(0, 1).unwrap_or(Vec.new())
     let b = blk.read(1, 1).unwrap_or(Vec.new())
-    let mut best: Option[(u64, u64, u64)] = None
+    let mut best: Option[(u64, u64, u64, bool)] = None
     for x in [decode_sb(a.as_slice()), decode_sb(b.as_slice())].iter() {
         match x { Some(sb) => { if sb.2 == area_sectors && (best.is_none() || sb.0 > best.unwrap().0) { best = Some(*sb) } }, None => {} }
     }
-    let (gen, active) = match best {
-        Some(sb) => (sb.0, sb.1),
+    let (gen, active, enc, key) = match best {
+        Some(sb) => {
+            if sb.3 {
+                match open_key() { Some(k) => (sb.0, sb.1, true, k), None => { io.puts("kura_rt: persistent store locked; running from RAM only (disk left untouched)\n"); return } }
+            } else {
+                // 暗号化する前の形：鍵を作り、読み終えたら暗号化した形に書き直す
+                match new_key() { Some(k) => (sb.0, sb.1, false, k), None => { io.puts("kura_rt: cannot prepare the disk key\n"); return } }
+            }
+        }
         None => {
-            // 新しいディスク：初期化する
+            // 新しいディスク：鍵を作ってから初期化する
+            let k = match new_key() { Some(k) => k, None => { io.puts("kura_rt: cannot format disk\n"); return } }
             if !write_sb(1, 0, area_sectors) { io.puts("kura_rt: cannot format disk\n"); return }
-            io.puts("kura_rt: formatted persistent store\n")
-            (1, 0)
+            io.puts("kura_rt: formatted persistent store (encrypted)\n")
+            (1, 0, true, k)
         }
     }
-    let s = Store { gen: gen, active: active, area_sectors: area_sectors, end: 0, tail: Vec.new(), unsynced: 0, replaying: true, broken: false }
+    let s = Store { gen: gen, active: active, area_sectors: area_sectors, end: 0, tail: Vec.new(), unsynced: 0, replaying: true, broken: false, key: key }
     // SAFETY: 起動時に 1 回だけ
     unsafe { STORE = std.boxed.Box.into_raw(std.boxed.Box.new(s)) as u64 }
     let s = st().unwrap()
@@ -146,7 +294,7 @@ pub fn load() {
         let mut progressed = true
         while progressed {
             progressed = false
-            match decode_record(buf.as_slice(), 0, gen) {
+            match decode_record(buf.as_slice(), 0, gen, if enc { Some(&s.key) } else { None }) {
                 Ok(Some((op, p, next))) => { apply(op, p.as_slice()); n += 1; base += next as u64; buf.drain_front(next); progressed = true }
                 Ok(None) => {}
                 Err(()) => { read_off = area_sectors * 512 }
@@ -161,10 +309,15 @@ pub fn load() {
     let tail_start = (base / 512) * 512
     s.tail = match blk.read(start + tail_start / 512, 1) { Some(d) => Vec.from_slice(&d.as_slice()[0..(base - tail_start) as usize]), None => Vec.new() }
     s.replaying = false
+    if !enc {
+        compact()
+        if s.broken { return }
+        io.puts("kura_rt: persistent store converted to the encrypted format\n")
+    }
     io.puts("kura_rt: persistent store loaded (")
     io.dec(n)
     io.puts(" records, generation ")
-    io.dec(gen)
+    io.dec(s.gen)
     io.puts(")\n")
 }
 
@@ -181,7 +334,7 @@ fn apply(op: u8, p: &[]u8) {
 pub fn append(op: u8, p: &[]u8) {
     let s = match st() { Some(s) => s, None => return }
     if s.replaying || s.broken { return }
-    let rec = encode_record(s.gen, op, p)
+    let rec = encode_record(s.gen, op, p, Some(&s.key), &random32())
     if s.end + rec.len() as u64 > s.area_sectors * 512 {
         // いまの fs の中身はこの記録を当てた後のものなので、切り替えればこの記録は要らない
         compact()
@@ -218,7 +371,7 @@ pub fn compact() {
     let recs = kura_rt.fs.snapshot()
     let mut i = 0usize
     while i < recs.len() && ok {
-        let r = encode_record(gen, recs[i].0, recs[i].1.as_slice())
+        let r = encode_record(gen, recs[i].0, recs[i].1.as_slice(), Some(&s.key), &random32())
         if written + out.len() as u64 + r.len() as u64 > limit { ok = false; break }
         out.extend_from_slice(r.as_slice())
         // 1 MiB ずつ書く
@@ -252,21 +405,47 @@ pub fn compact() {
 @test
 fn formats() {
     let sb = encode_sb(7, 1, 1000)
-    assert(sb.len() == 512 && decode_sb(sb.as_slice()) == Some((7, 1, 1000)))
+    let d = decode_sb(sb.as_slice()).unwrap()
+    assert(sb.len() == 512 && d.0 == 7 && d.1 == 1 && d.2 == 1000 && d.3)
     let mut bad = sb.clone()
     bad[9] ^= 1u8
     assert(decode_sb(bad.as_slice()).is_none())
-    let mut log = encode_record(3, OP_PUT, payload("/a/b", b"hello").as_slice())
-    log.extend_from_slice(encode_record(3, OP_DEL, payload("/c", &[]).as_slice()).as_slice())
-    let (op, p, next) = decode_record(log.as_slice(), 0, 3).unwrap().unwrap()
-    assert(op == OP_PUT && split_payload(p.as_slice()).unwrap() == (String.from("/a/b"), Vec.from_slice(b"hello")))
-    let (op2, _, end) = decode_record(log.as_slice(), next, 3).unwrap().unwrap()
-    assert(op2 == OP_DEL && end == log.len())
-    // 世代の違う記録・壊れた記録・途中で切れた記録
-    assert(decode_record(log.as_slice(), 0, 4).is_err())
-    let mut torn = log.clone()
-    torn[next + 14] ^= 1u8
-    assert(decode_record(torn.as_slice(), next, 3).is_err())
-    assert(decode_record(&log.as_slice()[0..next + 5], next, 3).unwrap().is_none())
+    // 試験では乱数（RDRAND）の代わりに決まった値を使う
+    let n1 = [1u8; 32]
+    let n2 = [2u8; 32]
+    for enc in [false, true].iter() {
+        let k = [7u8; 32]
+        let key = if *enc { Some(&k) } else { None }
+        let mut log = encode_record(3, OP_PUT, payload("/a/b", b"hello").as_slice(), key, &n1)
+        log.extend_from_slice(encode_record(3, OP_DEL, payload("/c", &[]).as_slice(), key, &n2).as_slice())
+        let (op, p, next) = decode_record(log.as_slice(), 0, 3, key).unwrap().unwrap()
+        assert(op == OP_PUT && split_payload(p.as_slice()).unwrap() == (String.from("/a/b"), Vec.from_slice(b"hello")))
+        let (op2, _, end) = decode_record(log.as_slice(), next, 3, key).unwrap().unwrap()
+        assert(op2 == OP_DEL && end == log.len())
+        // 世代の違う記録・壊れた記録・途中で切れた記録
+        assert(decode_record(log.as_slice(), 0, 4, key).is_err())
+        let mut torn = log.clone()
+        torn[next + 14] ^= 1u8
+        assert(decode_record(torn.as_slice(), next, 3, key).is_err())
+        assert(decode_record(&log.as_slice()[0..next + 5], next, 3, key).unwrap().is_none())
+        // 暗号化した記録には、パスもデータも平文では現れない。別の鍵では読めない（検査和を合わせても）
+        if *enc {
+            let mut found = false
+            let mut i = 0usize
+            while i + 5 <= log.len() { if &log.as_slice()[i..i + 5] == &b"hello"[0..5] { found = true }; i += 1 }
+            assert(!found)
+            let other = [8u8; 32]
+            assert(decode_record(log.as_slice(), 0, 3, Some(&other)).is_err())
+        }
+    }
+    // 鍵の欄
+    let k = [9u8; 32]
+    let kb = encode_key_block(KEY_SEALED, b"blob", &k).unwrap()
+    let (kind, blob, chk) = decode_key_block(kb.as_slice()).unwrap()
+    assert(kind == KEY_SEALED && blob.as_slice() == &b"blob"[0..4] && chk == key_check(&k) && chk != key_check(&[10u8; 32]))
+    let mut bad_kb = kb.clone()
+    bad_kb[25] ^= 1u8
+    assert(decode_key_block(bad_kb.as_slice()).is_none())
+    assert(login_auth("a") != login_auth("b"))
     assert(excluded("/tmp/x") && !excluded("/tmpx") && !excluded("/tsumugi/core/keys"))
 }

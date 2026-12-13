@@ -32,8 +32,25 @@ python3 kura/tools/kura.py test-unsigned
 ```
 
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
-Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動ディスクを作ります。開発用の鍵は初回に `kura/keys/` に作られ、
-公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。
+Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動ディスクを作ります（A 面 `\kura\a\` に置く）。開発用の鍵は初回に `kura/keys/` に作られ、
+公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。`swtpm` があれば QEMU に TPM 2.0（TIS）を付けます（状態は `kura/build/<構成>-tpm`。
+`KURA_TPM` で別の場所、`KURA_TPM=0` で付けない）。
+
+**TPM・A/B 面・計測ブート**（`python3 kura/tools/kura.py ab`）：
+
+- ブートローダは UEFI の EFI_TCG2_PROTOCOL で TPM を使います。初めての起動で NV に単調増加カウンターと起動の状態（いつもの面・次回だけ試す面・試した回数）を作り、
+  辞書攻撃対策の値（32 回で締め出し、10 秒ごとに 1 回分を忘れる）を設定します。
+- 起動する面は起動の状態で決めます。試す面は回数を数えてから使い、3 回起動しても確認されなければ元の面に戻ります。選んだ面が使えなければ（ファイルがない・署名が違う・版が古い）もう一方を試します。
+- 起動を許す最小の版は「カウンター − 基準 + 1」です（基準は最初に増やしたときの値）。それより古い版は、署名が正しくても拒否します（巻き戻しの防止）。
+- 選んだ面のカーネルと initrd（policy.toml を含む）を PCR 9 に計測します。`ab` は PCR 9 の値がイメージから計算した値と一致することを確かめます。
+- ユーザ空間では `kura_rt.tpm` が TPM のレジスタ（物理 0xFED40000 の 4 KiB。カーネルがデバイス Untyped として渡す）を使います。
+  デバイスサーバがある構成では、コマンドを共有の領域に置いて頼みます。`tpm.set_trial(面)` で次回からその面を試させ、`tpm.confirm()` で起動の成功を記録します。
+  記録すると、試していた面がいつもの面になり、カウンターがいま動いている版まで進みます。環境変数 `KURA_CONFIRM_BOOT=1` のサーバ（Tsumugi）は、初めて入力を待つときに記録します。
+- `ab` は新しい TPM とディスクで 7 回起動し、次の 4 つを確かめます。
+  - 更新（A 版 1 → B 版 2）とその確認
+  - 古い版（A 版 1）の拒否と B 面での起動
+  - 確認されない版 3 を 3 回試した後で B 面に戻ること
+  - カウンターが版 2 のままであること
 
 単体テスト：各パッケージのディレクトリで `../target/release/tsr test`（例：`kura/kernel`、`kura/crypto`、`kura/abi`）。
 形式検証：`python3 kura/verify/z3/check.py`、TLA+ は `kura/verify/README.md` を参照。
@@ -42,9 +59,9 @@ Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動
 
 | ディレクトリ | 内容 | 行数（Tsurugi） |
 |---|---|---|
-| `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り（カーネルとユーザ空間で共有、LR-09） | 480 |
+| `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り・TPM 2.0 のコマンドと起動の状態の形（カーネル・ブートローダ・ユーザ空間で共有、LR-09） | 865 |
 | `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 3,428（うちテスト 250）＋ asm 769 |
-| `boot/` | UEFI ブートローダ | 586 |
+| `boot/` | UEFI ブートローダ（A/B 面の選択、TPM のカウンターとの比較、計測ブート） | 812 |
 | `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 455 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動） | 659 |
@@ -86,7 +103,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。UEFI Secure Boot でのローダ自身の検証と TPM は未対応 |
+| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 で計測ブート（PCR 9）と A/B 面の切り替え。UEFI Secure Boot でのローダ自身の検証は未対応 |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。スレッドは `TCB.SetAffinity` で決めたコアで動き、動いている最中にも移せる |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -110,7 +127,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要） |
 | SR-06 | △ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。IBRS・STIBP は未実装 |
-| SR-07 | △ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。TPM の計測ブートは未対応 |
+| SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
 | SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。dm-verity 相当のハッシュ木はなく、initrd 全体のハッシュ |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | △ | retype 時のゼロクリア（T-04）。秘密鍵用の専用領域はない（鍵は鍵管理サーバのメモリ内のみ） |
@@ -149,8 +166,22 @@ python3 kura/tools/kura.py persist
 **永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
 Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
 `smoke` ではサーバが policy.toml の `devices = true` で virtio-blk を直接使い、`tsumugi` ではデバイスサーバ（`devd`）経由で使います。Tsumugi のノードの鍵・入れたアプリ・アプリのデータは再起動後も残ります。
-`persist` は新しい 8 MiB のディスクで `rtsmoke` を 3 回起動し、毎回、前の起動で書いたもの（書き直したファイル・開いたファイルへの書込み・名前の変更・削除・ディレクトリごとの削除・
-initrd のファイルの上書きと削除・/tmp から移したもの）が残り、/tmp の下が残らないことと、領域の切り替えが起きても残ることを確かめます。
+ディスクの記録の中身（パスとデータ）はディスクの鍵による XChaCha20-Poly1305 で暗号化します。ディスクの鍵は TPM で封印し、取り出すには同じ TPM と
+利用者のログイン情報（`KURA_LOGIN`。この試作版では環境変数、なければ空）が要ります。ログイン情報を間違えると TPM の辞書攻撃対策が数えます。
+鍵を取り出せなければ、ディスクに触れずに RAM だけで動きます。TPM がなければ鍵をそのまま置き（警告を出す）、後で TPM が付けば封印し直します。
+暗号化する前の形のディスクは、最初に読んだときに暗号化した形に書き直します。
+
+`persist` は新しい 8 MiB のディスクと新しい TPM で `rtsmoke` を 3 回起動し、毎回次のことを確かめます。
+
+- 前の起動で書いたものが残ること：書き直したファイル、開いたファイルへの書込み、名前の変更、削除、ディレクトリごとの削除、initrd のファイルの上書きと削除、/tmp から移したもの
+- /tmp の下は残らないこと
+- 領域の切り替えが起きても残ること
+
+続けて、次のことも確かめます。
+
+- ディスクのイメージに平文（書いた文字列やパス）が残らないこと
+- 違うログイン情報では鍵が出ず、ディスクがそのままであること。正しいログイン情報に戻すと続きから使えること
+- 別の TPM（状態を消したもの）では鍵を取り出せないこと
 
 `net6/run.py` は 2 台の Kura を仮想の Ethernet（QEMU の `-netdev socket`）でつなぎ、IPv6 の近隣探索・UDP（グローバルとリンクローカル）・TCP（200 KB の往復）を確かめます
 （この環境のホストは IPv6 を使えないため、ホストとの間ではなく Kura どうしで試します）。IPv6 のループバック（`::1`、子プロセスからも）は `smoke` が確かめます。
@@ -165,7 +196,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 
 | 層 | 内容 |
 |---|---|
-| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
+| `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。TPM 2.0（`rt/src/tpm.tsr`：TIS のドライバ、鍵の封印と解除、起動の記録、PCR）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
 | `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者とは root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と 2 つの Notification でやり取りする。落ちても root が作り直し、リングの続きから動く |
 | `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
@@ -263,7 +294,11 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 - 子プロセスは一度に 1 つだけ動きます（2 つ目は Busy。Tsumugi は順番待ちにする）。名前の解決は /etc/hosts（RAM のファイルシステムにあれば）を先に見ます。検索ドメインはありません
 - IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。重複アドレス検出（DAD）・DHCPv6・RDNSS は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
 - TCP に SACK・タイムスタンプ・遅延 ACK・ペーシングはありません（失われたものが 1 往復に複数あると、部分 ACK ごとに 1 つずつ送り直します）
-- ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）。保存するデータは暗号化せず、マスター鍵も TPM で封印せずにディスクに置きます
+- ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）
+- ディスクの鍵の封印は PCR に結び付けていません（更新のたびに封印し直さずに済むよう。結び付けるには署名した方針（PolicyAuthorize）が要ります）。
+  記録の種類と長さは暗号化しません。ログイン情報は環境変数で渡し、ログインの画面はまだありません
+- 所有者・lockout の階層の認証は空のままです（TPM のレジスタを写せるのはデバイスを扱うサーバだけ、というケイパビリティで守る）。
+  Tsumugi は試すたびに起動を記録するだけで、更新したイメージを ESP に書く処理（UEFI の FAT）はまだありません（試験では `kura.py` が面に置く）
 - ディスクへの書込みは 1 つずつ同期して行い、flush するまではホストのキャッシュにあります（flush の前に電源が切れると、最後の数件の変更は失われることがあります）
 - コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
 - デバイスサーバは 1 つ、利用者も 1 つです。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
@@ -293,6 +328,7 @@ Tsumugi は `KURA_SPAWN=1`（kura_rt が渡す）を見て、ビルドを頼む�
 
 ## 今後の作業
 
-カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、保存データの暗号化と TPM での鍵の封印、
+カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
+ディスクの鍵の封印を PCR と署名した方針に結び付けること、ESP への更新の書込み、
 子プロセスの同時実行（今は 1 つずつ。親は待たずに進められる）、TCP の SACK、
-Linux 互換レイヤ（nginx の実測による syscall の確定）、TPM の計測ブート、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+Linux 互換レイヤ（nginx の実測による syscall の確定）、UEFI Secure Boot、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

@@ -115,8 +115,9 @@ pub fn run() -> i32 {
     }
     let net = netclient.init_device(info.irq_vector)
     blk.init_device()
+    let tpm = kura_rt.tpm.init_device()
     let mac = if net { netclient.mac_raw() } else { [0u8; 6] }
-    drvshm.publish(sh, &mac, blk.sectors(), blk.flushes())
+    drvshm.publish(sh, &mac, blk.sectors(), blk.flushes(), tpm)
     if net {
         io.puts("devd: virtio-net up, mac ")
         io.puts(netclient.fmt_mac(&mac).as_str())
@@ -133,8 +134,8 @@ pub fn run() -> i32 {
     let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
     loop {
         if r.err() == kura_abi.OK && r.label() != 0 {
-            // ディスクの要求（Call）
-            let res = blk.serve(sh, r.label(), r.rdx, r.r8)
+            // ディスクと TPM の要求（Call）
+            let res = if r.label() == drvshm.TPM_CMD { kura_rt.tpm.serve(sh, r.rdx) } else { blk.serve(sh, r.label(), r.rdx, r.r8) }
             if net { service(sh) }
             let _ = sys.reply(server.S_REPLY, 0, 1, [res, 0, 0, 0])
             r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)

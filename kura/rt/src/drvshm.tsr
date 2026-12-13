@@ -9,6 +9,7 @@
 //! | 0x18 | tx_head（利用者が置いた数）・tx_tail（デバイスサーバが取った数） |
 //! | 0x20 | ディスクの大きさ（512 バイトのセクタの数。なければ 0）・FLUSH の有無 |
 //! | 0x30 | デバイスサーバが試験のために落ちた回数 |
+//! | 0x38 | TPM の有無（あれば 1。コマンドと応答は BLK_DATA を通す） |
 //! | 0x1000 | 受信リング（2048 バイト × 256：先頭 4 バイトが長さ、続けてイーサネットのフレーム） |
 //! | 0x81000 | 送信リング（同じ形） |
 //! | 0x101000 | ディスクの読み書きのデータ（1 回の要求で最大 BLK_MAX バイト） |
@@ -31,6 +32,8 @@ pub const BLK_MAX: usize = 524288
 pub const BLK_READ: u64 = 0x0D01
 pub const BLK_WRITE: u64 = 0x0D02
 pub const BLK_FLUSH: u64 = 0x0D03
+/// TPM のコマンド（MR0 = BLK_DATA に置いたコマンドの長さ）。返事の MR0 は BLK_DATA に書いた応答の長さ（失敗なら 0）
+pub const TPM_CMD: u64 = 0x0D10
 
 pub fn ready(sh: u64) -> bool { sh != 0 && r32(sh) == MAGIC }
 
@@ -42,7 +45,8 @@ pub fn mac(sh: u64) -> [6]u8 {
 }
 
 /// デバイスサーバ：MAC とディスクを書いてから MAGIC を書く
-pub fn publish(sh: u64, mac: &[6]u8, sectors: u64, flush: bool) {
+pub fn publish(sh: u64, mac: &[6]u8, sectors: u64, flush: bool, tpm: bool) {
+    w32(sh + 0x38, if tpm { 1u32 } else { 0u32 })
     let mut i = 0u64
     while i < 6 { w8(sh + 8 + i, mac[i as usize]); i += 1 }
     w64(sh + 0x20, sectors)
@@ -55,6 +59,7 @@ pub fn disk_sectors(sh: u64) -> u64 { r64(sh + 0x20) }
 pub fn crashes(sh: u64) -> u32 { r32(sh + 0x30) }
 pub fn count_crash(sh: u64) { w32(sh + 0x30, r32(sh + 0x30).wrapping_add(1u32)) }
 pub fn disk_flush(sh: u64) -> bool { r32(sh + 0x28) != 0u32 }
+pub fn tpm_present(sh: u64) -> bool { r32(sh + 0x38) != 0u32 }
 
 fn push(sh: u64, ring: u64, head: u64, tail: u64, frame: &[]u8) -> bool {
     let h = r32(sh + head)
@@ -96,8 +101,8 @@ fn rings_wrap_and_reject_when_full() {
     let mem: Vec[u8] = Vec.repeat_value(0u8, 0x200000)
     let sh = mem.as_ptr() as u64
     assert(!ready(sh))
-    publish(sh, &[2u8, 0u8, 0u8, 0u8, 0u8, 1u8], 2048, true)
-    assert(ready(sh) && mac(sh)[5] == 1u8 && disk_sectors(sh) == 2048 && disk_flush(sh))
+    publish(sh, &[2u8, 0u8, 0u8, 0u8, 0u8, 1u8], 2048, true, true)
+    assert(ready(sh) && mac(sh)[5] == 1u8 && disk_sectors(sh) == 2048 && disk_flush(sh) && tpm_present(sh))
     let mut round = 0
     while round < 3 {
         let mut i = 0u64

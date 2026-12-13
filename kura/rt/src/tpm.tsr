@@ -1,0 +1,307 @@
+//! TPM 2.0（TIS の FIFO、locality 0）のドライバと、Kura が使う TPM の機能：鍵の封印と解除、単調増加カウンター、
+//! A 面・B 面の起動の状態（ブートローダと同じ NV。kura_abi.tpm）、PCR の読み出し。
+//!
+//! TPM のレジスタ（物理 0xFED40000 の 4 KiB）はカーネルがデバイス Untyped として渡し、policy で devices = true のサーバだけが写せる。
+//! デバイスサーバ（drv_role = ROLE_DRIVER）があれば、利用者はコマンドを共有の領域に置いて Call（drvshm.TPM_CMD）で頼む
+
+use kura_rt.dev.{r8, r32, w8}
+use kura_libos.{io, sys, server}
+use kura_abi
+use kura_abi.tpm
+use kura_abi.tpm.{BootState, NO_SLOT}
+
+const ACCESS: u64 = 0x00
+const STS: u64 = 0x18
+const FIFO: u64 = 0x24
+const STS_VALID: u8 = 0x80
+const STS_READY: u8 = 0x40
+const STS_GO: u8 = 0x20
+const STS_AVAIL: u8 = 0x10
+
+/// 0 = 未確認、1 = なし、2 = レジスタを直接、3 = デバイスサーバ経由
+static mut MODE: u8 = 0
+static mut BASE: u64 = 0
+
+fn mode() -> u8 {
+    // SAFETY: 起動時に init が決める。以後は読むだけ
+    unsafe {
+        if MODE == 0 {
+            let info = server.info()
+            if info.drv_role == server.ROLE_CLIENT && kura_rt.drvshm.ready(info.drv_shared_va) {
+                MODE = if kura_rt.drvshm.tpm_present(info.drv_shared_va) { 3 } else { 1 }
+            } else { MODE = 1 }
+        }
+        MODE
+    }
+}
+
+pub fn present() -> bool { let m = mode(); m == 2 || m == 3 }
+
+/// いま動いているイメージの (面, 版, 起動の状態 kura_abi.boot.BOOT_*)
+pub fn booted() -> (u64, u64, u64) { let i = server.info(); (i.boot_slot, i.image_version, i.boot_flags) }
+
+/// レジスタを写して TPM を確かめる（devices = true のサーバ。デバイスサーバと、それがない構成のサーバ）
+pub fn init_device() -> bool {
+    let info = server.info()
+    if info.drv_role == server.ROLE_CLIENT { return false }
+    let mut d = 0u64
+    let mut found = false
+    while d < info.dev_count {
+        if info.dev_paddr[d as usize] == tpm.TIS_BASE { found = true }
+        d += 1
+    }
+    // SAFETY: 起動時（単一スレッド）
+    unsafe { MODE = 1 }
+    if !found { return false }
+    let (va, _) = match kura_rt.dev.map_device_page(tpm.TIS_BASE) { Some(x) => x, None => return false }
+    // 何もなければ 0xFF が読める
+    if r8(va + ACCESS) == 0xFFu8 || r32(va + 0xF00) == 0xFFFF_FFFFu32 { return false }
+    // locality 0 を使う（requestUse）
+    w8(va + ACCESS, 0x02u8)
+    if !wait(va + ACCESS, 0xA0u8, 0xA0u8, 1000) { io.puts("kura_rt: TPM locality 0 not granted\n"); return false }
+    // SAFETY: 起動時
+    unsafe { BASE = va; MODE = 2 }
+    // ファームウェアが Startup を送っているはずだが、念のため（済んでいれば TPM_RC_INITIALIZE）
+    let _ = transmit(tpm.startup().done())
+    io.puts("kura_rt: TPM 2.0 (TIS) ready\n")
+    true
+}
+
+fn wait(reg: u64, mask: u8, want: u8, ms: u64) -> bool {
+    let t0 = std.time.Instant.now()
+    loop {
+        if r8(reg) & mask == want { return true }
+        if t0.elapsed_ms() > ms { return false }
+        let _ = sys.yield_now()
+    }
+}
+
+fn burst(base: u64) -> u64 { ((r8(base + STS + 1) as u64) | ((r8(base + STS + 2) as u64) << 8)) }
+
+/// コマンドを送って応答を受け取る
+pub fn transmit(cmd: &[]u8) -> Option[Vec[u8]] {
+    match mode() {
+        2 => direct(cmd),
+        3 => remote(cmd),
+        _ => None,
+    }
+}
+
+fn direct(cmd: &[]u8) -> Option[Vec[u8]] {
+    // SAFETY: init_device で設定済み
+    let base = unsafe { BASE }
+    w8(base + STS, STS_READY)
+    if !wait(base + STS, STS_READY, STS_READY, 1000) { return None }
+    let mut i = 0usize
+    while i < cmd.len() {
+        let t0 = std.time.Instant.now()
+        while burst(base) == 0 { if t0.elapsed_ms() > 1000 { return None }; let _ = sys.yield_now() }
+        let mut n = burst(base)
+        while n > 0 && i < cmd.len() { w8(base + FIFO, cmd[i]); i += 1; n -= 1 }
+    }
+    w8(base + STS, STS_GO)
+    // 鍵の生成は時間がかかる
+    if !wait(base + STS, STS_VALID | STS_AVAIL, STS_VALID | STS_AVAIL, 60000) { w8(base + STS, STS_READY); return None }
+    let mut out = Vec[u8].new()
+    let mut want = 10usize
+    while out.len() < want {
+        if r8(base + STS) & STS_AVAIL == 0u8 { break }
+        out.push(r8(base + FIFO))
+        if out.len() == 6 { want = tpm.be32(out.as_slice(), 2) as usize; if want < 10 || want > 4096 { break } }
+    }
+    w8(base + STS, STS_READY)
+    if out.len() < 10 || out.len() != want { return None }
+    Some(out)
+}
+
+// ---------------- デバイスサーバ経由 ----------------
+
+fn remote(cmd: &[]u8) -> Option[Vec[u8]] {
+    let sh = server.info().drv_shared_va
+    if cmd.len() > 4096 { return None }
+    // SAFETY: 共有の領域の BLK_DATA から 4 KiB
+    unsafe { std.intrinsics.copy_nonoverlapping(cmd.as_ptr(), (sh + kura_rt.drvshm.BLK_DATA) as *mut u8, cmd.len()) }
+    let r = sys.call(server.S_DRV_EP, kura_rt.drvshm.TPM_CMD, 1, [cmd.len() as u64, 0, 0, 0])
+    let n = r.rdx as usize
+    if r.err() != kura_abi.OK || n < 10 || n > 4096 { return None }
+    // SAFETY: デバイスサーバが応答を書いた
+    unsafe { Some(Vec.from_slice(std.intrinsics.slice_from_raw_parts((sh + kura_rt.drvshm.BLK_DATA) as *const u8, n))) }
+}
+
+/// デバイスサーバ：利用者のコマンド（共有の領域 sh の BLK_DATA、len バイト）を送り、応答を同じ場所に書く。返事は応答の長さ（失敗なら 0）
+pub fn serve(sh: u64, len: u64) -> u64 {
+    if len < 10 || len > 4096 { return 0 }
+    // SAFETY: 共有の領域
+    let cmd = unsafe { Vec.from_slice(std.intrinsics.slice_from_raw_parts((sh + kura_rt.drvshm.BLK_DATA) as *const u8, len as usize)) }
+    match direct(cmd.as_slice()) {
+        Some(r) => {
+            // SAFETY: 共有の領域
+            unsafe { std.intrinsics.copy_nonoverlapping(r.as_ptr(), (sh + kura_rt.drvshm.BLK_DATA) as *mut u8, r.len()) }
+            r.len() as u64
+        }
+        None => 0,
+    }
+}
+
+// ---------------- 鍵の封印 ----------------
+
+fn run(c: &mut tpm.Cmd) -> Option[Vec[u8]] {
+    if c.overflow() { return None }
+    let b = c.done()
+    let mut n = 0
+    loop {
+        let r = transmit(b)
+        match &r { Some(v) => { if !tpm.should_retry(tpm.rc(v.as_slice())) || n >= 20 { return r } }, None => return r }
+        n += 1
+        std.thread.sleep_ms(10)
+    }
+}
+
+/// TPM の結果コード（応答がなければ 0xFFFF_FFFF）
+fn code(r: &Option[Vec[u8]]) -> u32 { match r { Some(v) => tpm.rc(v.as_slice()), None => 0xFFFF_FFFF } }
+
+fn primary() -> Option[u32] {
+    let r = run(&mut tpm.create_primary())?
+    tpm.handle(r.as_slice())
+}
+
+fn flush(h: u32) { let _ = run(&mut tpm.flush(h)) }
+
+/// data を封印する：ディスクに置く封印済みのデータ（TPM の外では読めない）。auth を知っている者だけが取り出せる
+pub fn seal(auth: &[32]u8, data: &[]u8) -> Option[Vec[u8]] { seal_with(auth, data, true) }
+
+/// 試験用：間違えた auth を辞書攻撃対策が数えない封印
+pub fn seal_no_da(auth: &[32]u8, data: &[]u8) -> Option[Vec[u8]] { seal_with(auth, data, false) }
+
+fn seal_with(auth: &[32]u8, data: &[]u8, da: bool) -> Option[Vec[u8]] {
+    let p = primary()?
+    let r = run(&mut tpm.create_sealed(p, auth, data, da))
+    flush(p)
+    let r = r?
+    let (s, n) = tpm.created_blobs(r.as_slice())?
+    Some(Vec.from_slice(&r.as_slice()[s..s + n]))
+}
+
+static mut LAST_RC: u32 = 0
+
+/// 最後の Load・Unseal の結果コード（診断用）
+pub fn last_rc() -> u32 {
+    // SAFETY: 単一スレッド
+    unsafe { LAST_RC }
+}
+
+pub enum UnsealError {
+    /// TPM がない・応答がない・封印したデータが壊れている（別の TPM で作ったものなど）
+    Unavailable
+    /// ログイン情報が違う
+    WrongAuth
+    /// 間違いが続いて、TPM の辞書攻撃対策で締め出されている
+    Locked
+}
+
+pub fn unseal(blob: &[]u8, auth: &[32]u8) -> Result[Vec[u8], UnsealError] {
+    let p = match primary() { Some(p) => p, None => return Err(UnsealError.Unavailable) }
+    let lr = run(&mut tpm.load(p, blob))
+    // SAFETY: 単一スレッド
+    unsafe { LAST_RC = code(&lr) }
+    flush(p)
+    let item = match &lr { Some(v) => match tpm.handle(v.as_slice()) { Some(h) => h, None => return Err(UnsealError.Unavailable) }, None => return Err(UnsealError.Unavailable) }
+    let r = run(&mut tpm.unseal(item, auth))
+    flush(item)
+    let rc = code(&r)
+    // SAFETY: 単一スレッド
+    unsafe { LAST_RC = rc }
+    if rc == tpm.RC_LOCKOUT { return Err(UnsealError.Locked) }
+    if tpm.is_auth_fail(rc) { return Err(UnsealError.WrongAuth) }
+    let v = match r { Some(v) => v, None => return Err(UnsealError.Unavailable) }
+    match tpm.tpm2b(v.as_slice(), tpm.params(v.as_slice(), 0)) {
+        Some((s, n, _)) => { if rc == 0 { Ok(Vec.from_slice(&v.as_slice()[s..s + n])) } else { Err(UnsealError.Unavailable) } }
+        None => Err(UnsealError.Unavailable),
+    }
+}
+
+/// 電源を切る前に（TPM2_Shutdown）
+pub fn shutdown() { if present() { kura_rt.store.sync(); let _ = run(&mut tpm.shutdown()) } }
+
+/// SHA-256 の PCR の値
+pub fn pcr(n: u32) -> Option[[32]u8] {
+    let r = run(&mut tpm.pcr_read(n))?
+    let i = tpm.pcr_value(r.as_slice())?
+    let mut out = [0u8; 32]
+    let mut k = 0usize
+    while k < 32 { out[k] = r[i + k]; k += 1 }
+    Some(out)
+}
+
+// ---------------- 起動の状態と単調増加カウンター ----------------
+
+pub fn counter() -> Option[u64] {
+    let r = run(&mut tpm.nv_read(tpm.NV_COUNTER, 8))?
+    let (s, n) = tpm.nv_read_data(r.as_slice())?
+    if n != 8 { return None }
+    Some(tpm.be64(r.as_slice(), s))
+}
+
+/// 起動の状態とカウンターの値（ブートローダが作る）
+pub fn boot_state() -> Option[(BootState, u64)] {
+    let r = run(&mut tpm.nv_read(tpm.NV_BOOT, tpm.BOOT_STATE_LEN as u16))?
+    let (s, n) = tpm.nv_read_data(r.as_slice())?
+    let st = BootState.decode(&r.as_slice()[s..s + n])?
+    Some((st, counter()?))
+}
+
+fn save(st: &BootState) -> bool {
+    let e = st.encode()
+    code(&run(&mut tpm.nv_write(tpm.NV_BOOT, &e))) == 0
+}
+
+/// 次回の起動から slot（0 = A、1 = B）を試す（確認されるまで最大 3 回。OS の更新を入れた後に呼ぶ）
+pub fn set_trial(slot: u8) -> bool {
+    if slot > 1 { return false }
+    let (mut st, _) = match boot_state() { Some(x) => x, None => return false }
+    if slot == st.active { st.trial = NO_SLOT } else { st.trial = slot }
+    st.tries = 0
+    save(&st)
+}
+
+static mut AUTO_DONE: bool = false
+
+/// 環境変数 KURA_CONFIRM_BOOT=1 のサーバは、初めて入力を待つとき（起動を終えて利用者を待つとき）に、起動がうまくいったと記録する
+pub fn auto_confirm() {
+    // SAFETY: 単一スレッド（入力を読むのは main のスレッドだけ）
+    unsafe {
+        if AUTO_DONE { return }
+        AUTO_DONE = true
+    }
+    if std.env.var("KURA_CONFIRM_BOOT").unwrap_or(String.new()).as_str() != "1" || !present() { return }
+    match confirm() {
+        Some((active, min)) => {
+            io.puts(format("kura_rt: boot confirmed (slot {}, minimum image version {})\n", if active == 0u8 { "A" } else { "B" }, min).as_str())
+        }
+        None => io.puts("kura_rt: could not record the boot in the TPM\n"),
+    }
+}
+
+/// いまの起動がうまくいったことを記録する：試しの面で起動していれば、それをいつもの面にする。
+/// そのうえで単調増加カウンターを進め、いま動いている版より古いイメージを以後起動させない。(いつもの面, 最小の版)
+pub fn confirm() -> Option[(u8, u64)] {
+    let info = server.info()
+    let slot = info.boot_slot as u8
+    let (mut st, mut c) = boot_state()?
+    if st.trial == slot && info.boot_flags & kura_abi.boot.BOOT_TRIAL != 0 {
+        st.active = slot
+        st.trial = NO_SLOT
+        st.tries = 0
+        if !save(&st) { return None }
+    }
+    // いつもの面で動いているときだけ版を固定する（試しの途中の面の版では進めない）
+    if st.active == slot {
+        let mut n = 0
+        while st.min_version(c) < info.image_version && n < 256 {
+            if code(&run(&mut tpm.nv_increment(tpm.NV_COUNTER))) != 0 { return None }
+            c = counter()?
+            n += 1
+        }
+    }
+    Some((st.active, st.min_version(c)))
+}

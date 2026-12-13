@@ -504,6 +504,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix="tsumugi-kura-")
     # 永続ディスクは新しく作る（最後に同じディスクで起動し直し、残っていることを確かめる）
     os.environ["KURA_DISK"] = os.path.join(tmp, "disk.img")
+    # TPM（swtpm があれば）も新しくする：ディスクの鍵を封印し、起動を記録する
+    os.environ["KURA_TPM"] = os.path.join(tmp, "tpm")
+    tpm = kura.tpm_dir() is not None
     vm = Proc("kura", kura.qemu_cmd())
     lin = None
     try:
@@ -511,9 +514,16 @@ def main():
         vm.expect(r"devd: virtio-net up, mac \S+ \(MSI-X vector 0x40\)", 600)
         vm.expect(r"kura_rt: network via device server", 60)
         vm.expect(r"kura_rt: disk via device server", 60)
+        if tpm:
+            vm.expect(r"kura_rt: new disk key sealed by the TPM", 120)
+            vm.expect(r"kura_rt: formatted persistent store \(encrypted\)", 60)
         m = vm.expect(r"\[ready\] id=(\w+) port=47100", 600)
         kura_id = m.group(1)
         print("ok   boot: Tsumugi on Kura is ready (id %s)" % kura_id, flush=True)
+        if tpm:
+            # 入力を待つようになったら、起動がうまくいったと TPM に記録する（KURA_CONFIRM_BOOT=1）
+            vm.expect(r"kura_rt: boot confirmed \(slot A, minimum image version 1\)", 120)
+            print("ok   tpm: disk key sealed by the TPM (device server), boot recorded in the TPM", flush=True)
         env = dict(os.environ, TSUMUGI_TSR=TSR, TSUMUGI_SDK=os.path.join(ROOT, "packages"), NO_COLOR="1")
         home = os.path.join(tmp, "linux")
         script = os.path.join(tmp, "script.txt")
@@ -663,6 +673,8 @@ def main():
         lin = None
         vm = Proc("kura", kura.qemu_cmd())
         vm.expect(r"kura_rt: persistent store loaded \(\d+ records", 600)
+        if tpm:
+            assert not any("could not unseal" in l or "store locked" in l for l in vm.lines)
         vm.expect(r"\[ready\] id=%s port=47100" % kura_id, 600)
         vm.send("/call memo.count_notes()", slow=True)
         vm.expect(r"\[ok\] memo\.count_notes\(\) => 1", 120)

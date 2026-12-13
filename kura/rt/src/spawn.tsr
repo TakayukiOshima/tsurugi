@@ -273,7 +273,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
         heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
-        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0 }
+        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags }
     // SAFETY: 単一スレッド
     info.id = unsafe { SEQ += 1; SEQ }
     let nm = "app".as_bytes()

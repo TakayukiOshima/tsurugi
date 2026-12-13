@@ -6,7 +6,8 @@
   python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
-  python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk）：小さなディスクで 3 回起動して確かめる
+  python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
+  python3 kura/tools/kura.py ab               # TPM（swtpm）：A 面・B 面の更新、巻き戻しの拒否、確認されない更新からの復帰、計測ブート
   python3 kura/tools/kura.py --profile tsumugi run   # Tsumugi（P2P 分散 AI OS）を起動する
 
 署名鍵（開発用）は kura/keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
@@ -106,8 +107,12 @@ def mkinitrd(files):
     return bytes(out)
 
 
-def build(tamper=False):
+def build(tamper=False, version=None, slot="a", env=None, fresh=True):
+    """起動イメージを作り、ESP の面（slot = "a" か "b"、\\kura\\<slot>\\）に置く。fresh なら ESP を作り直す（もう一方の面は消える）。
+    env：プロファイルの *.env に足す行（A/B の試験で面ごとに振る舞いを変える）"""
     programs, extra, _, _ = PROFILES[PROFILE]
+    if env is None and os.environ.get("KURA_ENV"):
+        env = os.environ["KURA_ENV"].split(";")
     k = key()
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
@@ -119,10 +124,13 @@ def build(tamper=False):
             binary = os.path.join(out, os.path.basename(d))
         files.append((name, open(binary, "rb").read()))
     for name, p in extra:
-        files.append((name, open(os.path.join(KURA, p), "rb").read()))
+        data = open(os.path.join(KURA, p), "rb").read()
+        if env and name.endswith(".env"):
+            data = data.rstrip(b"\n") + b"\n" + "".join(l + "\n" for l in env).encode()
+        files.append((name, data))
     initrd = mkinitrd(files)
     kimg = open(kernel, "rb").read()
-    signed = struct.pack("<QQ", 0x3147495341525548 if False else 0x314749534152554B, IMAGE_VERSION) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
+    signed = struct.pack("<QQ", 0x314749534152554B, IMAGE_VERSION if version is None else version) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
     sig = signed + k.sign(signed)
     assert len(sig) == 144
     if tamper:
@@ -132,14 +140,18 @@ def build(tamper=False):
         b[4096 + 100] ^= 0x01
         initrd = bytes(b)
     esp = os.path.join(BUILD, "esp")
-    shutil.rmtree(esp, ignore_errors=True)
-    os.makedirs(os.path.join(esp, "EFI", "BOOT"))
-    os.makedirs(os.path.join(esp, "kura"))
+    if fresh:
+        shutil.rmtree(esp, ignore_errors=True)
+    os.makedirs(os.path.join(esp, "EFI", "BOOT"), exist_ok=True)
+    d = os.path.join(esp, "kura", slot)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
     shutil.copy(loader, os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"))
-    shutil.copy(kernel, os.path.join(esp, "kura", "kernel.elf"))
-    open(os.path.join(esp, "kura", "initrd.img"), "wb").write(initrd)
-    open(os.path.join(esp, "kura", "boot.sig"), "wb").write(sig)
-    print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
+    shutil.copy(kernel, os.path.join(d, "kernel.elf"))
+    open(os.path.join(d, "initrd.img"), "wb").write(initrd)
+    open(os.path.join(d, "boot.sig"), "wb").write(sig)
+    print("kura: image ready in slot %s: kernel %d bytes, initrd %d bytes (%d files), version %d" % (slot.upper(), len(kimg), len(initrd), len(files), IMAGE_VERSION if version is None else version))
+    return kimg, initrd
 
 
 
@@ -186,6 +198,9 @@ def qemu_cmd(extra=()):
     img = disk_image()
     if img:
         cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0," + VIRTIO]
+    global TPM_PROC
+    TPM_PROC, targs = start_tpm()
+    cmd += targs
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     return cmd
@@ -203,8 +218,44 @@ def disk_image():
     return img
 
 
+def tpm_dir():
+    """TPM（swtpm）の状態を置く場所。KURA_TPM=0 か swtpm がなければ TPM を付けない"""
+    # net6 は 2 台を同時に起動するので付けない
+    if os.environ.get("KURA_TPM") == "0" or not shutil.which("swtpm") or PROFILE == "net6":
+        return None
+    return os.environ.get("KURA_TPM") or os.path.join(BUILD, PROFILE + "-tpm")
+
+
+def start_tpm():
+    """swtpm を起動し、QEMU への指定を返す（QEMU が終われば swtpm も終わる）"""
+    d = tpm_dir()
+    if not d:
+        return None, []
+    os.makedirs(d, exist_ok=True)
+    sock = os.path.join(d, "swtpm.sock")
+    if os.path.exists(sock):
+        os.remove(sock)
+    p = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--ctrl", "type=unixio,path=" + sock,
+                          "--terminate", "--log", "level=0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.05)
+    return p, ["-chardev", "socket,id=chrtpm,path=" + sock, "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"]
+
+
+def reset_tpm():
+    d = tpm_dir()
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+TPM_PROC = None
+
+
 def qemu(timeout=120, extra=()):
     cmd = qemu_cmd(extra)
+    tp = TPM_PROC
     start = time.time()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     import threading
@@ -227,8 +278,70 @@ def qemu(timeout=120, extra=()):
     finally:
         p.wait()
         timer.cancel()
+        if tp:
+            try:
+                tp.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                tp.kill()
     # isa-debug-exit：書いた値 v に対して終了コード (v << 1) | 1
     return p.returncode, out.decode("utf-8", "replace")
+
+
+def qemu_env(env):
+    """env の行を足したイメージ（A 面）で 1 回起動する"""
+    build(env=env)
+    return qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+
+
+def pcr_extend(pcr, data):
+    return hashlib.sha256(pcr + hashlib.sha256(data).digest()).digest()
+
+
+def ab_test():
+    """A 面・B 面と TPM の単調増加カウンター（新しい TPM とディスクで 7 回起動する）"""
+    global PROFILE
+    PROFILE = "smoke"
+    os.environ["KURA_DISK"] = os.path.join(BUILD, "ab-disk.img")
+    os.environ["KURA_DISK_MIB"] = "8"
+    os.environ["KURA_TPM"] = os.path.join(BUILD, "ab-tpm")
+    if os.path.exists(os.environ["KURA_DISK"]):
+        os.remove(os.environ["KURA_DISK"])
+    if not tpm_dir():
+        print("kura: swtpm is not installed; A/B test skipped")
+        return False
+    reset_tpm()
+    only = "RTSMOKE_BOOT_ONLY=1"
+    results = []
+
+    def boot(n, wants, avoid=()):
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        miss = [w for w in wants if w not in out] + [a for a in avoid if a in out]
+        print("\nkura: A/B boot %d %s%s" % (n, "ok" if not miss else "FAILED", "" if not miss else " " + repr(miss)), flush=True)
+        results.append(not miss)
+        return out
+
+    # 1. A 面（版 1）で起動して確認し、次回から B 面（版 2、更新を模す）を試すよう印を付ける
+    ka, ia = build(version=1, slot="a", env=[only, "RTSMOKE_TRY=b"])
+    build(version=2, slot="b", env=[only, "RTSMOKE_TRY=a"], fresh=False)
+    out = boot(1, ["KURA-BOOT: slot A: signature OK", "boot confirmed active A minimum version 1", "next boot tries slot B", "boot slot A version 1 flags 3"])
+    # 計測ブート：PCR 9 = 拡張(拡張(0, SHA-256(カーネル)), SHA-256(initrd))
+    want = pcr_extend(pcr_extend(b"\0" * 32, ka), ia).hex()
+    got = [l.split()[-1] for l in out.splitlines() if l.startswith("RTSMOKE: PCR9 ")]
+    print("kura: PCR 9 %s (expected %s)" % (got[-1] if got else "-", want))
+    results.append(bool(got) and got[-1] == want)
+    # 2. B 面を試して確認：B がいつもの面になり、カウンターが版 2 に進む（B は次回 A を試すよう印を付ける）
+    boot(2, ["trying slot B (attempt 1 of 3)", "slot B: signature OK (Ed25519), image version 2", "boot confirmed active B minimum version 2", "next boot tries slot A"])
+    # 3. A 面（版 1）を試すが、カウンターより古いので拒否され、B 面で起動する
+    boot(3, ["trying slot A (attempt 1 of 3)", "slot A unusable: image version is older than the minimum (rollback)", "slot B: signature OK", "boot slot B version 2"])
+    # 4〜6. A 面に確認しない版 3（壊れた更新）を置く：3 回試しても確認されない
+    build(version=3, slot="a", env=[only, "RTSMOKE_NO_CONFIRM=1"], fresh=False)
+    for i in (1, 2, 3):
+        boot(3 + i, ["trying slot A (attempt %d of 3)" % i, "slot A: signature OK (Ed25519), image version 3", "boot not confirmed (test)"])
+    # 7. 元の B 面に戻る。カウンターは版 2 のまま
+    boot(7, ["was not confirmed after 3 boots; falling back to slot B", "slot B: signature OK", "boot confirmed active B minimum version 2"])
+    ok = all(results)
+    print("\nkura: A/B update test", "PASSED" if ok else "FAILED", results)
+    return ok
 
 
 def main():
@@ -276,6 +389,8 @@ def main():
             os.remove(img)
         os.environ["KURA_DISK"] = img
         os.environ["KURA_DISK_MIB"] = "8"
+        os.environ.setdefault("KURA_TPM", os.path.join(BUILD, "persist-tpm"))
+        reset_tpm()
         build()
         ok = True
         gens = []
@@ -290,8 +405,31 @@ def main():
             ok = ok and good
         # 2 回目・3 回目の起動では、前の起動で切り替えた後の領域から読んでいる
         ok = ok and gens[1] > gens[0] and gens[2] > gens[1]
+        # ディスクには平文が残らない（記録の中身は TPM で封印した鍵で暗号化される）
+        raw = open(img, "rb").read()
+        plain = [w for w in (b"Kura persisted", b"/data/persist", b"fd 3 ok") if w in raw]
+        print("\nkura: plaintext on disk:", plain if plain else "none")
+        ok = ok and not plain
+        if tpm_dir():
+            # 違うログイン情報では TPM が鍵を出さず、ディスクに触れない。正しいログインに戻せば続きから使える
+            rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "KURA_LOGIN=intruder"])
+            good = "the TPM refused the login" in out and "persistent store locked" in out
+            print("\nkura: persist wrong login %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
+            rc, out = qemu_env(None)
+            good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and "RTSMOKE: persist boot 4" in out
+            print("\nkura: persist boot 4 after the wrong login %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
+            # 別の TPM（状態を消したもの）では鍵を取り出せない
+            reset_tpm()
+            rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+            good = "could not unseal the disk key" in out and "persistent store locked" in out
+            print("\nkura: persist with another TPM %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
         print("\nkura: persistent storage test", "PASSED" if ok else "FAILED", gens)
         sys.exit(0 if ok else 1)
+    elif cmd == "ab":
+        sys.exit(0 if ab_test() else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
         rc, out = qemu(timeout=120)

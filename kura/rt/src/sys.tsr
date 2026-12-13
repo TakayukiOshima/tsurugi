@@ -21,6 +21,8 @@ static mut INLEN: usize = 0
 
 /// シリアルに届いている文字を取り込む。1 文字でもあれば true
 pub fn pump_stdin() -> bool {
+    // 起動を終えて入力を待つようになった（KURA_CONFIRM_BOOT=1 なら、起動がうまくいったと TPM に記録する）
+    kura_rt.tpm.auto_confirm()
     // SAFETY: 単一スレッド
     unsafe {
         loop {
@@ -101,7 +103,11 @@ extern "C" fn tsr_exit(code: i32) -> ! {
     let mut n = 0usize
     let key = "KURA_HALT_ON_EXIT"
     let v = tsr_getenv(key.as_ptr(), key.len(), &mut n as *mut usize)
-    if !v.is_null() && n == 1 { sys.halt(code as u64) }
+    if !v.is_null() && n == 1 {
+        // 電源を切る前に TPM へ知らせる（知らせずに切ると、TPM は辞書攻撃の試みとして数える）
+        kura_rt.tpm.shutdown()
+        sys.halt(code as u64)
+    }
     loop { sys.yield_now() }
 }
 

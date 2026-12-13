@@ -1,0 +1,362 @@
+//! TPM 2.0 のコマンドの組み立てと応答の読み取り（TCG TPM 2.0 Library Part 3）。メモリを確保しないので、
+//! ブートローダ（UEFI の EFI_TCG2_PROTOCOL で送る）とユーザ空間（kura_rt.tpm、TIS のレジスタで送る）が同じものを使う。
+//!
+//! Kura が使う TPM の資源：
+//! - NV_COUNTER（単調増加カウンター、TPM_NT_COUNTER）：起動を許すイメージの最小の版 = (値 − 基準) + 1。
+//!   基準は最初に 1 回増やしたときの値で、BootState に入れる（カウンターの初期値は TPM ごとに違うため）
+//! - NV_BOOT（32 バイト、BootState）：A 面・B 面のどちらで起動するか、「次回だけ試す面」、試した回数
+//! - 封印したデータ（KEYEDHASH）：保存データの鍵。所有者の階層の主鍵（ECC P-256、毎回同じものが作られる）の下に作り、
+//!   利用者のログイン情報から作った userAuth がないと取り出せない（間違えると TPM の辞書攻撃対策が数える）
+
+/// TIS（FIFO）のレジスタ（locality 0）の物理アドレス
+pub const TIS_BASE: u64 = 0xFED4_0000
+
+pub const ST_NO_SESSIONS: u16 = 0x8001
+pub const ST_SESSIONS: u16 = 0x8002
+
+pub const CC_NV_DEFINE: u32 = 0x12A
+pub const CC_CREATE_PRIMARY: u32 = 0x131
+pub const CC_NV_INCREMENT: u32 = 0x134
+pub const CC_DA_PARAMETERS: u32 = 0x13A
+pub const CC_NV_WRITE: u32 = 0x137
+pub const CC_STARTUP: u32 = 0x144
+pub const CC_SHUTDOWN: u32 = 0x145
+pub const CC_NV_READ: u32 = 0x14E
+pub const CC_CREATE: u32 = 0x153
+pub const CC_LOAD: u32 = 0x157
+pub const CC_UNSEAL: u32 = 0x15E
+pub const CC_FLUSH: u32 = 0x165
+pub const CC_NV_READ_PUBLIC: u32 = 0x169
+pub const CC_PCR_READ: u32 = 0x17E
+
+pub const RH_OWNER: u32 = 0x4000_0001
+pub const RH_LOCKOUT: u32 = 0x4000_000A
+pub const RS_PW: u32 = 0x4000_0009
+
+pub const RC_SUCCESS: u32 = 0
+/// TPM2_Startup をもう受けている
+pub const RC_INITIALIZE: u32 = 0x100
+/// 認証の失敗（userAuth の間違い）。下位の 0x3F だけで比べる（セッションの番号が上位に入る）
+pub const RC_AUTH_FAIL: u32 = 0x08E
+pub const RC_BAD_AUTH: u32 = 0x0A2
+/// 辞書攻撃対策で締め出されている
+pub const RC_LOCKOUT: u32 = 0x921
+/// 送り直せばよい警告（TPM_RC_RETRY・YIELDED・TESTING・NV_RATE ではない一時的なもの）
+pub fn should_retry(r: u32) -> bool { r == 0x922 || r == 0x908 || r == 0x90A }
+
+/// NV の場所（所有者の範囲 0x0150_0000〜）
+pub const NV_COUNTER: u32 = 0x0150_4B00
+pub const NV_BOOT: u32 = 0x0150_4B01
+/// TPMA_NV：OWNERWRITE | OWNERREAD | NO_DA、カウンターは TPM_NT_COUNTER
+pub const NV_ATTR_BOOT: u32 = 0x0202_0002
+pub const NV_ATTR_COUNTER: u32 = 0x0202_0012
+pub const BOOT_STATE_LEN: usize = 32
+
+/// 計測ブート：カーネルと initrd を拡張する PCR と、イベントの種類（EV_IPL）
+pub const PCR_KURA: u32 = 9
+pub const EV_IPL: u32 = 0xD
+
+/// 1 つのコマンド（最大 1 KiB）
+pub struct Cmd {
+    pub b: [1024]u8
+    pub n: usize
+}
+
+impl Cmd {
+    pub fn new(tag: u16, cc: u32) -> Cmd {
+        let mut c = Cmd { b: [0u8; 1024], n: 0 }
+        c.u16(tag)
+        c.u32(0)
+        c.u32(cc)
+        c
+    }
+    pub fn u8(&mut self, v: u8) { if self.n < 1024 { self.b[self.n] = v; self.n += 1 } }
+    pub fn u16(&mut self, v: u16) { self.u8((v >> 8) as u8); self.u8(v as u8) }
+    pub fn u32(&mut self, v: u32) { self.u16((v >> 16) as u16); self.u16(v as u16) }
+    pub fn bytes(&mut self, d: &[]u8) { let mut i = 0; while i < d.len() { self.u8(d[i]); i += 1 } }
+    /// TPM2B（長さ 2 バイト＋中身）
+    pub fn b2(&mut self, d: &[]u8) { self.u16(d.len() as u16); self.bytes(d) }
+    /// パスワードのセッション（TPM_RS_PW）1 つの認証の欄
+    pub fn pw(&mut self, pw: &[]u8) {
+        self.u32((9 + pw.len()) as u32)
+        self.u32(RS_PW)
+        self.u16(0)
+        self.u8(0)
+        self.b2(pw)
+    }
+    /// 長さを書いて、送るバイト列を返す
+    pub fn done(&mut self) -> &[]u8 {
+        let n = self.n as u32
+        self.b[2] = (n >> 24) as u8
+        self.b[3] = (n >> 16) as u8
+        self.b[4] = (n >> 8) as u8
+        self.b[5] = n as u8
+        &self.b[0..self.n]
+    }
+    pub fn overflow(&self) -> bool { self.n >= 1024 }
+}
+
+pub fn be16(b: &[]u8, i: usize) -> u32 { if i + 2 > b.len() { 0 } else { ((b[i] as u32) << 8) | (b[i + 1] as u32) } }
+pub fn be32(b: &[]u8, i: usize) -> u32 { if i + 4 > b.len() { 0 } else { (be16(b, i) << 16) | be16(b, i + 2) } }
+pub fn be64(b: &[]u8, i: usize) -> u64 { ((be32(b, i) as u64) << 32) | (be32(b, i + 4) as u64) }
+
+/// 応答の結果コード（短すぎる応答は 0xFFFF_FFFF）
+pub fn rc(resp: &[]u8) -> u32 {
+    if resp.len() < 10 || be32(resp, 2) as usize != resp.len() { return 0xFFFF_FFFF }
+    be32(resp, 6)
+}
+
+/// 認証の失敗か（ログイン情報が違う）
+pub fn is_auth_fail(r: u32) -> bool { r & 0x8FF == 0x88E || r & 0x8FF == 0x8A2 || r == RC_AUTH_FAIL || r == RC_BAD_AUTH }
+
+/// セッション付きの応答で、ハンドル handles 個の後の引数の始まり
+pub fn params(resp: &[]u8, handles: usize) -> usize { 10 + handles * 4 + 4 }
+
+/// TPM2B を読む：(中身の始まり, 長さ, 次の位置)
+pub fn tpm2b(b: &[]u8, i: usize) -> Option[(usize, usize, usize)] {
+    let n = be16(b, i) as usize
+    if i + 2 + n > b.len() { return None }
+    Some((i + 2, n, i + 2 + n))
+}
+
+// ---------------- コマンド ----------------
+
+pub fn startup() -> Cmd { let mut c = Cmd.new(ST_NO_SESSIONS, CC_STARTUP); c.u16(0); c }
+
+pub fn shutdown() -> Cmd { let mut c = Cmd.new(ST_NO_SESSIONS, CC_SHUTDOWN); c.u16(0); c }
+
+/// 辞書攻撃対策の設定（lockout の階層。認証は空）：失敗 max_tries 回で締め出し、recovery 秒ごとに 1 回分を忘れる。
+/// 電源を TPM2_Shutdown なしで切ると、TPM は次の起動で 1 回の失敗として数える
+pub fn da_parameters(max_tries: u32, recovery: u32, lockout_recovery: u32) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_DA_PARAMETERS)
+    c.u32(RH_LOCKOUT)
+    c.pw(&[])
+    c.u32(max_tries)
+    c.u32(recovery)
+    c.u32(lockout_recovery)
+    c
+}
+
+pub fn nv_read_public(index: u32) -> Cmd { let mut c = Cmd.new(ST_NO_SESSIONS, CC_NV_READ_PUBLIC); c.u32(index); c }
+
+pub fn nv_define(index: u32, attrs: u32, size: u16) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_NV_DEFINE)
+    c.u32(RH_OWNER)
+    c.pw(&[])
+    c.u16(0)
+    // TPM2B_NV_PUBLIC：nvIndex・nameAlg（SHA-256）・属性・authPolicy（空）・大きさ
+    c.u16(14)
+    c.u32(index)
+    c.u16(0x000B)
+    c.u32(attrs)
+    c.u16(0)
+    c.u16(size)
+    c
+}
+
+pub fn nv_increment(index: u32) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_NV_INCREMENT)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.pw(&[])
+    c
+}
+
+pub fn nv_read(index: u32, size: u16) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_NV_READ)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.pw(&[])
+    c.u16(size)
+    c.u16(0)
+    c
+}
+
+pub fn nv_write(index: u32, data: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_NV_WRITE)
+    c.u32(RH_OWNER)
+    c.u32(index)
+    c.pw(&[])
+    c.b2(data)
+    c.u16(0)
+    c
+}
+
+/// NV_Read の応答から中身を取り出す：(始まり, 長さ)
+pub fn nv_read_data(resp: &[]u8) -> Option[(usize, usize)] {
+    if rc(resp) != RC_SUCCESS { return None }
+    match tpm2b(resp, params(resp, 0)) { Some((s, n, _)) => Some((s, n)), None => None }
+}
+
+/// 所有者の階層の主鍵（ECC P-256 の保管用の鍵）。同じ TPM なら毎回同じ鍵ができる
+pub fn create_primary() -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_CREATE_PRIMARY)
+    c.u32(RH_OWNER)
+    c.pw(&[])
+    // inSensitive：userAuth と data は空
+    c.u16(4)
+    c.u16(0)
+    c.u16(0)
+    // inPublic（TPMT_PUBLIC）
+    c.u16(26)
+    c.u16(0x0023)
+    c.u16(0x000B)
+    // fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA | restricted | decrypt
+    c.u32(0x0003_0472)
+    c.u16(0)
+    // AES-128-CFB・署名なし・NIST P-256・KDF なし
+    c.u16(0x0006)
+    c.u16(128)
+    c.u16(0x0043)
+    c.u16(0x0010)
+    c.u16(0x0003)
+    c.u16(0x0010)
+    c.u16(0)
+    c.u16(0)
+    // outsideInfo・creationPCR
+    c.u16(0)
+    c.u32(0)
+    c
+}
+
+/// 主鍵（parent）の下に、data を封印したオブジェクトを作る。auth を知っている者だけが取り出せる。
+/// da なら間違えた auth を TPM の辞書攻撃対策が数える（ディスクの鍵）。試験用のものは数えない
+pub fn create_sealed(parent: u32, auth: &[]u8, data: &[]u8, da: bool) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_CREATE)
+    c.u32(parent)
+    c.pw(&[])
+    c.u16((4 + auth.len() + data.len()) as u16)
+    c.b2(auth)
+    c.b2(data)
+    c.u16(14)
+    c.u16(0x0008)
+    c.u16(0x000B)
+    // fixedTPM | fixedParent | userWithAuth（da でなければ noDA）
+    c.u32(if da { 0x0000_0052 } else { 0x0000_0452 })
+    c.u16(0)
+    c.u16(0x0010)
+    c.u16(0)
+    c.u16(0)
+    c.u32(0)
+    c
+}
+
+/// Create の応答から (outPrivate の TPM2B の始まり, outPrivate と outPublic を合わせた長さ)：そのままディスクに置ける
+pub fn created_blobs(resp: &[]u8) -> Option[(usize, usize)] {
+    if rc(resp) != RC_SUCCESS { return None }
+    let p = params(resp, 0)
+    let (_, _, n1) = tpm2b(resp, p)?
+    let (_, _, n2) = tpm2b(resp, n1)?
+    Some((p, n2 - p))
+}
+
+/// 封印したオブジェクトを読み込む（blobs は created_blobs の範囲そのもの）
+pub fn load(parent: u32, blobs: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_LOAD)
+    c.u32(parent)
+    c.pw(&[])
+    c.bytes(blobs)
+    c
+}
+
+/// CreatePrimary・Load の応答のハンドル
+pub fn handle(resp: &[]u8) -> Option[u32] { if rc(resp) != RC_SUCCESS || resp.len() < 14 { None } else { Some(be32(resp, 10)) } }
+
+pub fn unseal(item: u32, auth: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_UNSEAL)
+    c.u32(item)
+    c.pw(auth)
+    c
+}
+
+pub fn flush(h: u32) -> Cmd { let mut c = Cmd.new(ST_NO_SESSIONS, CC_FLUSH); c.u32(h); c }
+
+/// SHA-256 の PCR を 1 つ読む
+pub fn pcr_read(pcr: u32) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_PCR_READ)
+    c.u32(1)
+    c.u16(0x000B)
+    c.u8(3)
+    c.u8(if pcr < 8 { (1u32 << pcr) as u8 } else { 0 })
+    c.u8(if pcr >= 8 && pcr < 16 { (1u32 << (pcr - 8)) as u8 } else { 0 })
+    c.u8(if pcr >= 16 && pcr < 24 { (1u32 << (pcr - 16)) as u8 } else { 0 })
+    c
+}
+
+/// PCR_Read の応答の値の位置（32 バイト）
+pub fn pcr_value(resp: &[]u8) -> Option[usize] {
+    if rc(resp) != RC_SUCCESS { return None }
+    // pcrUpdateCounter(4)・TPML_PCR_SELECTION（count 4 + hash 2 + size 1 + 選択 3）・TPML_DIGEST の count(4)
+    let i = 10 + 4 + 10 + 4
+    if be32(resp, i - 4) != 1 || be16(resp, i) != 32 || i + 2 + 32 > resp.len() { return None }
+    Some(i + 2)
+}
+
+// ---------------- 起動の状態（NV_BOOT） ----------------
+
+pub const NO_SLOT: u8 = 0xFF
+/// 試しの面で起動を試す回数（これを超えたら元の面に戻る）
+pub const MAX_TRIES: u8 = 3
+const BOOT_MAGIC: u32 = 0x3153_424B
+
+@derive(Clone, Copy)
+pub struct BootState {
+    /// いつも起動する面（0 = A、1 = B）
+    pub active: u8
+    /// 次回から試す面（NO_SLOT ならなし）と、試した回数
+    pub trial: u8
+    pub tries: u8
+    /// カウンターの基準（最初に増やしたときの値）
+    pub base: u64
+}
+
+impl BootState {
+    pub fn fresh(base: u64) -> BootState { BootState { active: 0, trial: NO_SLOT, tries: 0, base: base } }
+    pub fn encode(&self) -> [32]u8 {
+        let mut b = [0u8; 32]
+        b[0] = BOOT_MAGIC as u8
+        b[1] = (BOOT_MAGIC >> 8) as u8
+        b[2] = (BOOT_MAGIC >> 16) as u8
+        b[3] = (BOOT_MAGIC >> 24) as u8
+        b[4] = self.active
+        b[5] = self.trial
+        b[6] = self.tries
+        let mut i = 0
+        while i < 8 { b[8 + i] = (self.base >> (8 * i as u64)) as u8; i += 1 }
+        b
+    }
+    pub fn decode(b: &[]u8) -> Option[BootState] {
+        if b.len() < 16 || b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16 | (b[3] as u32) << 24 != BOOT_MAGIC { return None }
+        if b[4] > 1 || (b[5] > 1 && b[5] != NO_SLOT) { return None }
+        let mut base = 0u64
+        let mut i = 0
+        while i < 8 { base |= (b[8 + i] as u64) << (8 * i as u64); i += 1 }
+        Some(BootState { active: b[4], trial: b[5], tries: b[6], base: base })
+    }
+    /// 起動を許す最小の版（カウンターの値 counter から）
+    pub fn min_version(&self, counter: u64) -> u64 { if counter < self.base { 1 } else { counter - self.base + 1 } }
+}
+
+@test
+fn commands_and_state() {
+    let mut c = nv_read(NV_BOOT, 32)
+    let b = c.done()
+    assert(be16(b, 0) == 0x8002 && be32(b, 2) as usize == b.len() && be32(b, 6) == CC_NV_READ)
+    assert(be32(b, 10) == RH_OWNER && be32(b, 14) == NV_BOOT && be32(b, 18) == 9 && be32(b, 22) == RS_PW)
+    let mut p = create_primary()
+    let pb = p.done()
+    // inPublic の大きさの欄と、実際の中身の長さが合う
+    assert(be16(pb, 33) == 26 && pb.len() == 35 + 26 + 6)
+    let s = BootState { active: 1, trial: 0, tries: 2, base: 77 }
+    let e = s.encode()
+    let d = BootState.decode(&e).unwrap()
+    assert(d.active == 1 && d.trial == 0 && d.tries == 2 && d.base == 77)
+    assert(d.min_version(77) == 1 && d.min_version(80) == 4 && d.min_version(3) == 1)
+    let mut bad = e
+    bad[0] = 0
+    assert(BootState.decode(&bad).is_none())
+    // 応答：結果コードと NV_Read の中身
+    let resp: [20]u8 = [0x80, 0x02, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0xAB, 0xCD, 0, 0]
+    assert(rc(&resp) == 0 && nv_read_data(&resp) == Some((16usize, 2usize)))
+    assert(is_auth_fail(0x98E) && !is_auth_fail(0))
+}

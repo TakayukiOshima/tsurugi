@@ -421,6 +421,9 @@ pub fn init(h: &Handoff) {
     bi.tsc_hz = h.tsc_hz
     bi.random_seed = h.random_seed
     bi.pcie_ecam = find_ecam(h.rsdp_phys)
+    bi.image_version = h.image_version
+    bi.boot_slot = h.boot_slot
+    bi.boot_flags = h.boot_flags
     // IOMMU（VT-d）：DMAR 表があれば DMA リマッピングを有効にし、root に IOSpace を渡す（デバイスサーバへ配る）
     let dmar = find_table(h.rsdp_phys, 0x5241_4D44)   // "DMAR"
     let drhd = iommu.drhd_base(dmar)
@@ -547,6 +550,8 @@ pub fn init(h: &Handoff) {
     }
     low_top = (low_top + 0xFF_FFFF) & !0xFF_FFFF
     if low_top < 0xFEC0_0000 { give_untyped(&mut cx, bi, low_top, 0xFEC0_0000, true) }
+    // TPM（TIS、locality 0 のレジスタ 4 KiB）：鍵の封印とカウンター（kura_rt.tpm）。ほかの locality は渡さない
+    give_untyped(&mut cx, bi, kura_abi.tpm.TIS_BASE, kura_abi.tpm.TIS_BASE + 4096, true)
     bi.untyped_end = cx.next
     bi.empty_start = cx.next
     bi.empty_end = 1u64 << ROOT_CNODE_BITS

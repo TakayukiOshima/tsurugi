@@ -1,0 +1,105 @@
+//! ブートローダから TPM を使う：UEFI の EFI_TCG2_PROTOCOL（ファームウェアの TPM ドライバ）でコマンドを送り、
+//! カーネルと initrd を PCR に計測する（計測ブート）。コマンドの形は kura_abi.tpm
+
+use kura_boot.efi
+use kura_boot.efi.{Efi, rd, call3, call5}
+use kura_abi.tpm
+use kura_abi.tpm.{Cmd, BootState}
+
+pub struct Tpm {
+    proto: u64
+}
+
+/// EFI_TCG2_PROTOCOL を探す（TPM 2.0 がなければ None）
+pub fn open(e: &Efi) -> Option[Tpm] {
+    let mut g: [16]u8 = [0; 16]
+    let gp = &mut g as *mut [16]u8 as u64
+    efi.guid(gp, 0x607f766c, 0x7455, 0x42be, [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f])
+    let mut p: u64 = 0
+    if call3(rd(e.bs + 320), gp, 0, &mut p as *mut u64 as u64) != 0 || p == 0 { return None }
+    let t = Tpm { proto: p }
+    // 動いているか（NV の公開情報の問い合わせは、なくても応答が返る）
+    let mut out: [1024]u8 = [0; 1024]
+    if t.submit(&mut tpm.nv_read_public(tpm.NV_BOOT), &mut out) == 0xFFFF_FFFF { return None }
+    Some(t)
+}
+
+impl Tpm {
+    /// コマンドを送り、結果コードを返す（送れなければ 0xFFFF_FFFF）。応答は out に入る
+    pub fn submit(&self, c: &mut Cmd, out: &mut [1024]u8) -> u32 {
+        let mut n = 0
+        loop {
+            let r = self.submit_once(c, out)
+            if !tpm.should_retry(r) || n >= 20 { return r }
+            n += 1
+        }
+    }
+
+    fn submit_once(&self, c: &mut Cmd, out: &mut [1024]u8) -> u32 {
+        let b = c.done()
+        let r = call5(rd(self.proto + 24), self.proto, b.len() as u64, b.as_ptr() as u64, 1024, &mut out[0] as *mut u8 as u64)
+        if r != 0 { return 0xFFFF_FFFF }
+        let n = tpm.be32(out, 2) as usize
+        if n < 10 || n > 1024 { return 0xFFFF_FFFF }
+        tpm.rc(&out[0..n])
+    }
+
+    fn counter(&self) -> Option[u64] {
+        let mut out: [1024]u8 = [0; 1024]
+        if self.submit(&mut tpm.nv_read(tpm.NV_COUNTER, 8), &mut out) != 0 { return None }
+        let n = tpm.be32(&out, 2) as usize
+        let (s, len) = tpm.nv_read_data(&out[0..n])?
+        if len != 8 { return None }
+        Some(tpm.be64(&out, s))
+    }
+
+    /// 起動の状態とカウンターの値。初めてなら NV の場所を作る（カウンターを 1 回増やして基準にする）
+    pub fn state(&self) -> Option[(BootState, u64)] {
+        let mut out: [1024]u8 = [0; 1024]
+        if self.submit(&mut tpm.nv_read_public(tpm.NV_BOOT), &mut out) != 0 {
+            // 前の試みの途中で止まっていても続きから作る（作ってあれば NV_DEFINED が返るだけ）
+            let _ = self.submit(&mut tpm.nv_define(tpm.NV_COUNTER, tpm.NV_ATTR_COUNTER, 8), &mut out)
+            if self.counter().is_none() { let _ = self.submit(&mut tpm.nv_increment(tpm.NV_COUNTER), &mut out) }
+            let base = self.counter()?
+            // 辞書攻撃対策：32 回の失敗で締め出し、10 秒ごとに 1 回分を忘れる（電源断も 1 回と数えられるため、少なすぎない値）
+            let _ = self.submit(&mut tpm.da_parameters(32, 10, 60), &mut out)
+            if self.submit(&mut tpm.nv_define(tpm.NV_BOOT, tpm.NV_ATTR_BOOT, tpm.BOOT_STATE_LEN as u16), &mut out) != 0 { return None }
+            if !self.save(&BootState.fresh(base)) { return None }
+        }
+        if self.submit(&mut tpm.nv_read(tpm.NV_BOOT, tpm.BOOT_STATE_LEN as u16), &mut out) != 0 { return None }
+        let n = tpm.be32(&out, 2) as usize
+        let (s, len) = tpm.nv_read_data(&out[0..n])?
+        let st = BootState.decode(&out[s..s + len])?
+        Some((st, self.counter()?))
+    }
+
+    pub fn save(&self, st: &BootState) -> bool {
+        let mut out: [1024]u8 = [0; 1024]
+        let e = st.encode()
+        self.submit(&mut tpm.nv_write(tpm.NV_BOOT, &e), &mut out) == 0
+    }
+
+    /// addr から len バイトを PCR（SHA-256 の銀行すべて）に拡張し、イベントログに desc を残す
+    pub fn measure(&self, addr: u64, len: u64, desc: &str) -> bool {
+        // EFI_TCG2_EVENT（詰めた構造体）：Size(4)・HeaderSize(4)=14・HeaderVersion(2)=1・PCRIndex(4)・EventType(4)・Event
+        let mut ev: [96]u8 = [0; 96]
+        let d = desc.as_bytes()
+        let dl = if d.len() > 64 { 64 } else { d.len() }
+        let size = (18 + dl) as u32
+        put32(&mut ev, 0, size)
+        put32(&mut ev, 4, 14)
+        ev[8] = 1
+        put32(&mut ev, 10, tpm.PCR_KURA)
+        put32(&mut ev, 14, tpm.EV_IPL)
+        let mut i = 0
+        while i < dl { ev[18 + i] = d[i]; i += 1 }
+        call5(rd(self.proto + 16), self.proto, 0, addr, len, &ev as *const [96]u8 as u64) == 0
+    }
+}
+
+fn put32(b: &mut [96]u8, i: usize, v: u32) {
+    b[i] = v as u8
+    b[i + 1] = (v >> 8) as u8
+    b[i + 2] = (v >> 16) as u8
+    b[i + 3] = (v >> 24) as u8
+}

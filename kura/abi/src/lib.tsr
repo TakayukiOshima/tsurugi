@@ -238,6 +238,10 @@ pub struct BootInfo {
     pub random_seed: u64
     /// PCI Express の設定空間（ECAM）の物理アドレス（ACPI の MCFG から。なければ 0）
     pub pcie_ecam: u64
+    /// 起動したイメージの版・面・状態（ブートローダの Handoff から。boot.BOOT_*）
+    pub image_version: u64
+    pub boot_slot: u64
+    pub boot_flags: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

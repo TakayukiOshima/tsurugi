@@ -294,6 +294,9 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.irq_vector = if p.driver { server.DRV_VECTOR } else { 0 }
     info.cores = bi().core_count as u64
     info.threads = p.threads
+    info.image_version = bi().image_version
+    info.boot_slot = bi().boot_slot
+    info.boot_flags = bi().boot_flags
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {

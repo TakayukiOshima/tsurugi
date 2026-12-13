@@ -94,6 +94,10 @@ pub struct ServerInfo {
     pub cores: u64
     /// policy の threads：std.thread で作れる追加のスレッドの数（0 なら 1 スレッド）
     pub threads: u64
+    /// 起動したイメージの版・面（0 = A、1 = B）・状態（kura_abi.boot.BOOT_*）
+    pub image_version: u64
+    pub boot_slot: u64
+    pub boot_flags: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

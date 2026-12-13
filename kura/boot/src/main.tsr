@@ -1,14 +1,18 @@
 //! Kura のブートローダ（UEFI アプリ、Tsurugi で記述）。基本設計書 7.1 の 1〜4 を担う：
-//!   1. \kura\kernel.elf・\kura\initrd.img・\kura\boot.sig を読み込む
-//!   2. 署名（Ed25519）とハッシュ（SHA-256）を検証し、古い版を拒否する（SR-07、T-09）
-//!   3. カーネルを乱数で選んだ位置に置いて再配置し（KASLR、SR-04）、物理メモリの写像の位置も乱数で決める（詳細設計書 6.4）
-//!   4. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
-//! TPM の PCR への計測とモノトニックカウンタは、この試作版では MIN_IMAGE_VERSION との比較で代える（README 参照）。
+//!   1. 起動する面（A = \kura\a\、B = \kura\b\）を TPM の NV にある起動の状態から決め、kernel.elf・initrd.img・boot.sig を読み込む
+//!   2. 署名（Ed25519）とハッシュ（SHA-256）を検証し、TPM の単調増加カウンターが示す版より古いものを拒否する（SR-07、T-09）。
+//!      「次回だけ試す面」で 3 回起動しても確認されなければ、元の面に戻る。選んだ面が使えなければもう一方の面を試す
+//!   3. カーネルと initrd を TPM の PCR 9 に計測する（計測ブート。EFI_TCG2_PROTOCOL）
+//!   4. カーネルを乱数で選んだ位置に置いて再配置し（KASLR、SR-04）、物理メモリの写像の位置も乱数で決める（詳細設計書 6.4）
+//!   5. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
+//! TPM がなければ A 面だけを使い、古い版の拒否は MIN_IMAGE_VERSION との比較で代える。
 
 use kura_boot.efi
 use kura_boot.efi.{Efi, rd, wr, call2, call3, call5}
 use kura_boot.serial
 use kura_boot.pubkey
+use kura_boot.tpm
+use kura_abi.tpm.{BootState, NO_SLOT, MAX_TRIES}
 use kura_abi.boot
 use kura_abi.boot.{Handoff, MemRegion, le64}
 use kura_abi.elf
@@ -90,21 +94,25 @@ fn bytes(addr: u64, len: u64) -> &'static []u8 {
     unsafe { intrinsics.slice_from_raw_parts(addr as *const u8, len as usize) }
 }
 
-/// UTF-16 のパス文字列を作る
-fn path16(s: &str, out: &mut [64]u16) {
-    let b = s.as_bytes()
+/// UTF-16 のパス文字列を作る（dir と name をつなげる）
+fn path16(dir: &str, name: &str, out: &mut [64]u16) {
     let mut i = 0
-    while i < b.len() && i < 63 {
-        out[i] = b[i] as u16
-        i += 1
+    for s in [dir, name].iter() {
+        let b = s.as_bytes()
+        let mut j = 0
+        while j < b.len() && i < 63 {
+            out[i] = b[j] as u16
+            i += 1
+            j += 1
+        }
     }
     out[i] = 0
 }
 
 /// ファイルを読み込む：(物理アドレス, 長さ)
-fn read_file(e: &Efi, root: u64, name: &str) -> Option[(u64, u64)] {
+fn read_file(e: &Efi, root: u64, dir: &str, name: &str) -> Option[(u64, u64)] {
     let mut p: [64]u16 = [0; 64]
-    path16(name, &mut p)
+    path16(dir, name, &mut p)
     let mut h: u64 = 0
     let open = rd(root + efi.FILE_OPEN)
     if call5(open, root, &mut h as *mut u64 as u64, &p as *const [64]u16 as u64, 1, 0) != 0 { return None }
@@ -160,28 +168,59 @@ fn map_4k(pool: &mut Pool, pml4: u64, va: u64, pa: u64, flags: u64) {
     wr(pt + ((va >> 12) & 511) * 8, pa | flags | PTE_P)
 }
 
-/// 署名を検証する（SR-07）。カーネルと initrd のハッシュが署名済みの値と一致し、版が新しいこと
-fn verify(k: &[]u8, i: &[]u8, sig: &[]u8) -> u64 {
-    if sig.len() != boot.SIG_TOTAL_LEN || le64(sig, 0) != boot.SIG_MAGIC { refuse("boot.sig is malformed") }
+/// 面を使えない理由
+const E_MISSING: u64 = 1
+const E_SIG_FORMAT: u64 = 2
+const E_SIG: u64 = 3
+const E_ROLLBACK: u64 = 4
+const E_KERNEL_HASH: u64 = 5
+const E_INITRD_HASH: u64 = 6
+
+fn reason(e: u64) -> &'static str {
+    match e {
+        E_MISSING => "image files not found",
+        E_SIG_FORMAT => "boot.sig is malformed",
+        E_SIG => "signature of boot.sig is invalid",
+        E_ROLLBACK => "image version is older than the minimum (rollback)",
+        E_KERNEL_HASH => "kernel image hash does not match the signature",
+        _ => "initrd (root task and servers) hash does not match the signature",
+    }
+}
+
+/// 署名を検証する（SR-07）。カーネルと initrd のハッシュが署名済みの値と一致し、版が min 以上であること
+fn verify(k: &[]u8, i: &[]u8, sig: &[]u8, min: u64) -> Result[u64, u64] {
+    if sig.len() != boot.SIG_TOTAL_LEN || le64(sig, 0) != boot.SIG_MAGIC { return Err(E_SIG_FORMAT) }
     let mut s: [64]u8 = [0; 64]
     let mut n = 0
     while n < 64 { s[n] = sig[boot.SIG_SIGNED_LEN + n]; n += 1 }
-    if !ed25519.verify(&pubkey.PUBKEY, &sig[0..boot.SIG_SIGNED_LEN], &s) { refuse("signature of boot.sig is invalid") }
+    if !ed25519.verify(&pubkey.PUBKEY, &sig[0..boot.SIG_SIGNED_LEN], &s) { return Err(E_SIG) }
     let version = le64(sig, 8)
-    if version < MIN_IMAGE_VERSION { refuse("image version is older than the minimum (rollback)") }
+    if version < min { return Err(E_ROLLBACK) }
     let kh = sha256.hash(k)
     let ih = sha256.hash(i)
     n = 0
     while n < 32 {
-        if kh[n] != sig[16 + n] { refuse("kernel image hash does not match the signature") }
-        if ih[n] != sig[48 + n] { refuse("initrd (root task and servers) hash does not match the signature") }
+        if kh[n] != sig[16 + n] { return Err(E_KERNEL_HASH) }
+        if ih[n] != sig[48 + n] { return Err(E_INITRD_HASH) }
         n += 1
     }
-    version
+    Ok(version)
 }
 
+/// 面（0 = A、1 = B）を読み込んで検証する：(カーネル, その長さ, initrd, その長さ, 版)
+fn load_slot(e: &Efi, root: u64, slot: u8, min: u64) -> Result[(u64, u64, u64, u64, u64), u64] {
+    let d = if slot == 0 { "\\kura\\a\\" } else { "\\kura\\b\\" }
+    let (kaddr, klen) = match read_file(e, root, d, "kernel.elf") { Some(x) => x, None => return Err(E_MISSING) }
+    let (iaddr, ilen) = match read_file(e, root, d, "initrd.img") { Some(x) => x, None => return Err(E_MISSING) }
+    let (saddr, slen) = match read_file(e, root, d, "boot.sig") { Some(x) => x, None => return Err(E_MISSING) }
+    let v = verify(bytes(kaddr, klen), bytes(iaddr, ilen), bytes(saddr, slen), min)?
+    Ok((kaddr, klen, iaddr, ilen, v))
+}
+
+fn slot_name(s: u8) -> &'static str { if s == 0 { "A" } else { "B" } }
+
 fn efi_to_kind(t: u32) -> u64 {
-    match t {
+    match &t {
         1 | 3 | 4 | 7 => boot.MEM_USABLE
         2 => boot.MEM_LOADER
         9 | 10 => boot.MEM_ACPI
@@ -207,18 +246,98 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     if sfs == 0 { refuse("no SIMPLE_FILE_SYSTEM on the boot device") }
     let mut root: u64 = 0
     if call2(rd(sfs + 8), sfs, &mut root as *mut u64 as u64) != 0 { refuse("cannot open the boot volume") }
-    let (kaddr, klen) = match read_file(&e, root, "\\kura\\kernel.elf") { Some(x) => x, None => refuse("\\kura\\kernel.elf not found") }
-    let (iaddr, ilen) = match read_file(&e, root, "\\kura\\initrd.img") { Some(x) => x, None => refuse("\\kura\\initrd.img not found") }
-    let (saddr, slen) = match read_file(&e, root, "\\kura\\boot.sig") { Some(x) => x, None => refuse("\\kura\\boot.sig not found (unsigned image)") }
 
-    // ---- 2. 署名の検証 ----
+    // ---- 2. 面の選択と署名の検証 ----
+    let t = tpm.open(&e)
+    let mut flags: u64 = 0
+    let mut bst = BootState.fresh(0)
+    let mut min = MIN_IMAGE_VERSION
+    let mut have_state = false
+    match &t {
+        Some(tp) => {
+            flags |= boot.BOOT_TPM
+            match tp.state() {
+                Some((s0, counter)) => {
+                    bst = s0
+                    have_state = true
+                    let m = bst.min_version(counter)
+                    if m > min { min = m }
+                    serial.puts("KURA-BOOT: TPM 2.0: active slot ")
+                    serial.puts(slot_name(bst.active))
+                    serial.puts(", minimum image version ")
+                    serial.dec(min)
+                    serial.puts("\n")
+                }
+                None => serial.puts("KURA-BOOT: TPM 2.0 present but its boot state is unreadable; booting slot A\n"),
+            }
+        }
+        None => serial.puts("KURA-BOOT: no TPM 2.0; booting slot A\n"),
+    }
+    // 試しの面があれば、回数を数えてから使う（数え終わる前に止まっても、次の起動で数が進む）
+    let mut chosen = bst.active
+    if have_state && bst.trial != NO_SLOT {
+        if bst.tries >= MAX_TRIES {
+            serial.puts("KURA-BOOT: slot ")
+            serial.puts(slot_name(bst.trial))
+            serial.puts(" was not confirmed after 3 boots; falling back to slot ")
+            serial.puts(slot_name(bst.active))
+            serial.puts("\n")
+            bst.trial = NO_SLOT
+            bst.tries = 0
+            flags |= boot.BOOT_FELL_BACK
+        } else {
+            bst.tries += 1
+            chosen = bst.trial
+            flags |= boot.BOOT_TRIAL
+            serial.puts("KURA-BOOT: trying slot ")
+            serial.puts(slot_name(chosen))
+            serial.puts(" (attempt ")
+            serial.dec(bst.tries as u64)
+            serial.puts(" of 3)\n")
+        }
+        match &t { Some(tp) => { if !tp.save(&bst) { refuse("cannot write the boot state to the TPM") } }, None => {} }
+    }
+    let (kaddr, klen, iaddr, ilen, version) = match load_slot(&e, root, chosen, min) {
+        Ok(x) => x,
+        Err(why) => {
+            serial.puts("KURA-BOOT: slot ")
+            serial.puts(slot_name(chosen))
+            serial.puts(" unusable: ")
+            serial.puts(reason(why))
+            serial.puts("\n")
+            // 試しの面が使えなければ試しをやめる。いつもの面が使えなければもう一方を試す
+            if flags & boot.BOOT_TRIAL != 0 {
+                bst.trial = NO_SLOT
+                bst.tries = 0
+                flags = (flags & !boot.BOOT_TRIAL) | boot.BOOT_FELL_BACK
+                match &t { Some(tp) => { let _ = tp.save(&bst) }, None => {} }
+            }
+            chosen = if chosen == bst.active { 1 - bst.active } else { bst.active }
+            match load_slot(&e, root, chosen, min) {
+                Ok(x) => { flags |= boot.BOOT_FELL_BACK; x }
+                Err(w2) => refuse(reason(if why == E_MISSING { w2 } else { why })),
+            }
+        }
+    }
     let kimg = bytes(kaddr, klen)
-    let version = verify(kimg, bytes(iaddr, ilen), bytes(saddr, slen))
-    serial.puts("KURA-BOOT: signature OK (Ed25519), image version ")
+    serial.puts("KURA-BOOT: slot ")
+    serial.puts(slot_name(chosen))
+    serial.puts(": signature OK (Ed25519), image version ")
     serial.dec(version)
     serial.puts("\n")
 
-    // ---- 3. カーネルの配置と再配置（KASLR） ----
+    // ---- 3. 計測ブート ----
+    match &t {
+        Some(tp) => {
+            if tp.measure(kaddr, klen, "kura kernel") && tp.measure(iaddr, ilen, "kura initrd") {
+                flags |= boot.BOOT_MEASURED
+                serial.puts("KURA-BOOT: kernel and initrd measured into PCR 9\n")
+            } else { serial.puts("KURA-BOOT: warning: measurement into the TPM failed\n") }
+        }
+        None => {}
+    }
+
+    // ---- 4. カーネルの配置と再配置（KASLR） ----
     let el = match elf.parse(kimg) { Some(x) => x, None => refuse("kernel is not an x86-64 ELF") }
     let mut vmin: u64 = 0xFFFF_FFFF_FFFF_FFFF
     let mut vmax: u64 = 0
@@ -279,7 +398,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     }
     let entry = slide + el.entry
 
-    // ---- 4. ページテーブル ----
+    // ---- 5. ページテーブル ----
     let mapbuf = e.alloc_pages(8)
     let (msize, _, dsize) = match e.memory_map(mapbuf, 8 * 4096) { Some(x) => x, None => refuse("GetMemoryMap failed") }
     let mut top: u64 = 0x1_0000_0000
@@ -330,7 +449,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
         i += 1
     }
 
-    // ---- 5. 引き渡し情報 ----
+    // ---- 6. 引き渡し情報 ----
     let hp = e.alloc_pages(1)
     // SAFETY: hp は確保・消去済みの 1 ページで、Handoff は 4096 バイト以下
     let h = unsafe { &mut *(hp as *mut Handoff) }
@@ -346,6 +465,8 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.random_seed = random()
     h.verified = 3
     h.image_version = version
+    h.boot_slot = chosen as u64
+    h.boot_flags = flags
     efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])
     h.rsdp_phys = e.config_table(gp)
     let t0 = rdtsc()
@@ -359,7 +480,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     serial.dec(h.tsc_hz / 1000000)
     serial.puts(" MHz\n")
 
-    // ---- 6. ブートサービスの終了（以後 UEFI は呼ばない） ----
+    // ---- 7. ブートサービスの終了（以後 UEFI は呼ばない） ----
     let mut tries = 0
     loop {
         let (ms, key, ds) = match e.memory_map(mapbuf, 8 * 4096) { Some(x) => x, None => refuse("GetMemoryMap failed") }
@@ -383,7 +504,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
         if tries > 3 { refuse("ExitBootServices failed") }
     }
 
-    // ---- 7. カーネルへ ----
+    // ---- 8. カーネルへ ----
     // SAFETY: NXE を有効にしてから新しいページテーブルに切り替える。この関数自身は恒等写像の範囲で動いている
     unsafe {
         wrmsr(0xC000_0080, rdmsr(0xC000_0080) | (1 << 11))

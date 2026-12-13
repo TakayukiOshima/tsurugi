@@ -11,7 +11,56 @@ fn check(name: &str, ok: bool) {
     println("RTSMOKE: {} {}", if ok { "PASS" } else { "FAIL" }, name)
 }
 
+fn hex(b: &[]u8) -> String { let mut s = String.new(); for x in b.iter() { s.push_str(format("{:02x}", *x).as_str()) }; s }
+
+fn slot_name(s: u64) -> &'static str { if s == 0 { "A" } else { "B" } }
+
+/// TPM：計測ブートの PCR 9、鍵の封印と解除、起動の記録（A 面・B 面）。
+/// 環境変数 RTSMOKE_NO_CONFIRM=1 なら起動を記録しない（壊れた更新を模す）、RTSMOKE_TRY=a|b なら次回からその面を試す
+fn tpm_test() {
+    let (slot, version, flags) = kura_rt.tpm.booted()
+    println("RTSMOKE: boot slot {} version {} flags {}", slot_name(slot), version, flags)
+    if !kura_rt.tpm.present() { println("RTSMOKE: tpm none"); return }
+    let pcr = kura_rt.tpm.pcr(9)
+    check("tpm: PCR 9 holds the measurement of the kernel and initrd", match &pcr { Some(v) => *v != [0u8; 32], None => false })
+    match &pcr { Some(v) => println("RTSMOKE: PCR9 {}", hex(v)), None => {} }
+    let auth = kura_rt.store.login_auth("alice")
+    let blob = kura_rt.tpm.seal(&auth, b"disk key 0123456789abcdef012345")
+    check("tpm: seal", blob.is_some())
+    let blob = blob.unwrap_or(Vec.new())
+    let u = kura_rt.tpm.unseal(blob.as_slice(), &auth)
+    check("tpm: unseal with the right login", match &u { Ok(v) => *v == Vec.from_slice(b"disk key 0123456789abcdef012345"), Err(_) => false })
+    if u.is_err() { println("RTSMOKE: unseal rc 0x{:x} blob {}", kura_rt.tpm.last_rc(), blob.len()) }
+    // 間違えたログイン情報（辞書攻撃対策の数を増やさない封印で試す）
+    let b2 = kura_rt.tpm.seal_no_da(&auth, b"x").unwrap_or(Vec.new())
+    check("tpm: unseal with a wrong login is refused", match kura_rt.tpm.unseal(b2.as_slice(), &kura_rt.store.login_auth("mallory")) { Err(kura_rt.tpm.UnsealError.WrongAuth) => true, _ => false })
+    // 封印したものを書き換えると読み込めない
+    let mut bad = blob.clone()
+    if bad.len() > 40 { bad[40] ^= 1u8 }
+    check("tpm: tampered sealed blob is rejected", kura_rt.tpm.unseal(bad.as_slice(), &auth).is_err())
+    if std.env.var("RTSMOKE_NO_CONFIRM").unwrap_or(String.new()).as_str() != "1" {
+        match kura_rt.tpm.confirm() {
+            Some((active, min)) => println("RTSMOKE: boot confirmed active {} minimum version {}", slot_name(active as u64), min),
+            None => check("tpm: confirm the boot", false),
+        }
+    } else { println("RTSMOKE: boot not confirmed (test)") }
+    match std.env.var("RTSMOKE_TRY") {
+        Some(t) => {
+            let s = if t.as_str() == "b" { 1u8 } else { 0u8 }
+            check("tpm: set the trial slot", kura_rt.tpm.set_trial(s))
+            println("RTSMOKE: next boot tries slot {}", slot_name(s as u64))
+        }
+        None => {}
+    }
+    match kura_rt.tpm.boot_state() {
+        Some((st, c)) => println("RTSMOKE: boot state active {} trial {} tries {} minimum version {}", slot_name(st.active as u64), st.trial, st.tries, st.min_version(c)),
+        None => check("tpm: read the boot state", false),
+    }
+}
+
 fn main() {
+    tpm_test()
+    if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }
     let args = std.env.args()
     check("args from initrd", args.len() >= 2 && args[1].as_str() == "--smoke")
     let mut m = HashMap[String, u64].new()

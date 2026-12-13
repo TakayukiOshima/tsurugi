@@ -6,6 +6,12 @@ pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
 pub const HANDOFF_VERSION: u64 = 1
 pub const MAX_MEM_REGIONS: usize = 128
 
+/// Handoff.boot_flags：TPM がある・カーネルと initrd を PCR に計測した・試しの面で起動した（確認待ち）・元の面に戻った
+pub const BOOT_TPM: u64 = 1
+pub const BOOT_MEASURED: u64 = 2
+pub const BOOT_TRIAL: u64 = 4
+pub const BOOT_FELL_BACK: u64 = 8
+
 /// 物理メモリ領域の種別
 pub const MEM_USABLE: u64 = 1
 /// ブートローダが使った領域（カーネル・initrd・ページテーブル・本構造体）
@@ -45,6 +51,9 @@ pub struct Handoff {
     pub verified: u64
     /// 起動したイメージの版（TPM のモノトニックカウンタと比べる値）
     pub image_version: u64
+    /// 起動した面（0 = A、1 = B）と、起動の状態（BOOT_*）
+    pub boot_slot: u64
+    pub boot_flags: u64
     pub mem_count: u64
     pub mem: [128]MemRegion
 }

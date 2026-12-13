@@ -40,6 +40,8 @@ extern "C" fn _start(info: u64) -> ! {
         kura_rt.netclient.init()
         // ディスクがあれば、前回までのファイルを読み直す
         kura_rt.blk.init()
+        // TPM（レジスタを写せるサーバだけ。デバイスサーバがある構成では、それが扱う）
+        if kura_rt.dev.available() && server.info().drv_role == server.ROLE_NONE { let _ = kura_rt.tpm.init_device() }
         kura_rt.store.load()
     }
     // SAFETY: tsr_main はコンパイラが main から作る入口
