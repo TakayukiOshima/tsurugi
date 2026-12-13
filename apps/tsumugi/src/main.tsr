@@ -12,7 +12,7 @@ use p2p_core.cbor.{Cbor, MapB}
 use tsumugi.node.Node
 use tsumugi.dev.pipeline.Toolchain
 use tsumugi.shell.ai as shell_ai
-use tsumugi.shell.ai.{Backend, Outcome, Reply}
+use tsumugi.shell.ai.{Backend, Outcome, Reply, Shell, OpLog, Planned}
 use tsumugi.core.perm
 use tsumugi.core.peers
 use tsumugi.core.kura
@@ -191,36 +191,33 @@ fn init(args: &Vec[String], home: &str) {
 }
 
 /// 標準入力から届いたバイト列を行に分ける。行の途中や文字の途中で届いても、行がそろってから UTF-8 として読む
-fn take_lines(partial: &mut Vec[u8], b: &[]u8, out: &mut Vec[String]) {
-    for x in b.iter() {
-        if *x == 10u8 {
-            out.push(String.from(String.from_utf8_lossy(partial.as_slice()).trim()))
-            partial.clear()
-        } else {
-            partial.push(*x)
-        }
+
+/// 中核だけが表示できる確認（Kura では専用の画面領域。ここでは確認コードを打ち込ませる）
+fn core_confirm(n: &mut Node, what: &str) -> bool {
+    let code = kura.confirmation_code()
+    println("[core] {} を行うには、次の確認コードを入力してください: {}", what, code)
+    loop {
+        n.service_input()
+        if !n.inbox.is_empty() { let l = n.inbox.remove(0); return l == code }
+        if n.stdin_eof { return false }
+        let _ = platform.wait_any(&[n.ep.socket_fd(), 0], 200)
+        n.tick(0)
     }
 }
 
-/// 中核だけが表示できる確認（Kura では専用の画面領域。ここでは確認コードを打ち込ませる）
-fn core_confirm(what: &str, input: &mut Vec[String]) -> bool {
-    let code = kura.confirmation_code()
-    println("[core] {} を行うには、次の確認コードを入力してください: {}", what, code)
-    let mut partial = Vec[u8].new()
-    loop {
-        match platform.read_stdin() {
-            Some(b) => take_lines(&mut partial, b.as_slice(), input),
-            None => return false,
-        }
-        if !input.is_empty() { let l = input.remove(0); return l == code }
-        let _ = platform.wait_any(&[0], 200)
-    }
+/// 長い処理（ビルド・AI の生成）の途中でもすぐ答える命令（状態を見るだけのもの）
+fn is_quick(line: &str) -> bool {
+    let c = match line.split(" ").next() { Some(c) => c, None => return false }
+    if c == "/help" || c == "/status" || c == "/peers" || c == "/apps" || c == "/rank" || c == "/invite" { return true }
+    line == "/peerinfo" || line == "/peerinfo count"
 }
+
+fn quick_command(n: &mut Node, line: &str) { command(n, line); n.print_log() }
 
 fn run(args: &Vec[String], home: &str) {
     let port = arg_value(args, "--port").unwrap_or(String.from("0")).parse[u16]().unwrap_or(0)
     let mut n = match Node.open(home, port, toolchain(), backend_from(args, home)) { Ok(n) => n, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
-    println("[ready] id={} port={} model={}", short(&n.id.node_id), n.ep.local_addr().port, n.backend.name())
+    println("[ready] id={} port={} model={}", short(&n.id.node_id), n.ep.local_addr().port, n.model_name())
     if !n.consent { println("[warn] ピア情報の保存に同意していないため、P2P には参加せずローカルだけで動きます（tsumugi init --consent）") }
     else {
         // ブートストラップ：過去の接続履歴 → 指定されたピア（招待コード・既知ピア）
@@ -232,32 +229,27 @@ fn run(args: &Vec[String], home: &str) {
         }
     }
     platform.stdin_nonblocking()
-    let mut pending_lines = Vec[String].new()
-    let mut partial = Vec[u8].new()
-    let mut eof = false
+    // 標準入力はノードが読む（ビルドや AI の生成の間も、状態を見る命令にはすぐ答える）。
+    // 利用者が操作している間は、他ノードに頼まれた計算を絞る（ResourceLimits.for_others）
+    n.stdin_on = true
+    n.quick = Some((is_quick, quick_command))
     loop {
         let _ = platform.wait_any(&[n.ep.socket_fd(), 0], if n.rt.busy() { 10 } else { 50 })
-        if !eof {
-            match platform.read_stdin() {
-                // 利用者が操作している間は、他ノードに頼まれた計算を絞る（ResourceLimits.for_others）
-                Some(b) => { if !b.is_empty() { n.last_input_ms = std.time.unix_ms() }; take_lines(&mut partial, b.as_slice(), &mut pending_lines) }
-                None => eof = true,
-            }
-        }
+        n.service_input()
         if n.consent { n.tick(0) }
         // アプリの呼出しは待たずに進める：終わったものの結果をここで受け取る（その間も通信は止まらない）
         collect(&mut n)
         flush(&mut n)
         // 入力は順に処理する。アプリの状態に関わる命令は、実行中の操作が終わるまで待たせる（順序を保つ）
-        while !pending_lines.is_empty() {
-            if pending_lines[0].is_empty() { let _ = pending_lines.remove(0); continue }
-            if !may_run_now(&n, pending_lines[0].as_str()) { break }
-            let line = pending_lines.remove(0)
+        while !n.inbox.is_empty() {
+            if n.inbox[0].is_empty() { let _ = n.inbox.remove(0); continue }
+            if !may_run_now(&n, n.inbox[0].as_str()) { break }
+            let line = n.inbox.remove(0)
             if line.as_str() == "/quit" { flush(&mut n); return }
-            command(&mut n, line.as_str(), &mut pending_lines)
+            command(&mut n, line.as_str())
             flush(&mut n)
         }
-        if eof && pending_lines.is_empty() && !n.rt.busy() && !n.shell.running() { break }
+        if n.stdin_eof && n.inbox.is_empty() && !n.rt.busy() && !n.shell.running() { break }
     }
     // 標準入力が閉じたあとも、少しのあいだ他ノードの要求に答える
     let until = std.time.unix_ms() + match std.env.var("TSUMUGI_LINGER_MS") { Some(v) => v.parse[u64]().unwrap_or(0), None => 0 }
@@ -303,9 +295,7 @@ fn start_call(n: &mut Node, s: &tsumugi.core.perm.Step) {
     match n.rt.start(s.app.as_str(), s.op.as_str(), &s.args) { Ok(id) => n.calls.push((id, s.show())), Err(e) => println("[err] {}", e) }
 }
 
-fn flush(n: &mut Node) {
-    for l in std.mem.replace(&mut n.log, Vec.new()).iter() { println("{}", l) }
-}
+fn flush(n: &mut Node) { n.print_log() }
 
 fn show_outcome(o: Outcome) {
     match o {
@@ -346,9 +336,18 @@ fn peer_by_id(n: &Node, s: &str) -> Result[NodeId, String] {
     else { Err(String.from("複数のノードに当てはまります。もっと長く指定してください")) }
 }
 
-fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
+fn command(n: &mut Node, line: &str) {
     if !line.starts_with("/") {
-        let r = n.shell.instruct(line, &mut n.rt, &mut n.backend)
+        // AI の生成の間も通信と入力を回す：シェルとバックエンドを取り出し、ノード自身を Pump として渡す
+        let reg = n.rt.registry()
+        let mut be = n.take_backend()
+        let mut sh = std.mem.replace(&mut n.shell, Shell.new(OpLog.open("", [0u8; 32])))
+        n.begin("AI の応答")
+        let planned = sh.plan(line, &reg, &mut be, &mut *n)
+        n.end()
+        n.put_backend(be)
+        n.shell = sh
+        let r = match planned { Planned.Done(o) => o, Planned.Run(p) => n.shell.run_plan(p, &mut n.rt) }
         show_outcome(r)
         check_crashes(n)
         return
@@ -406,7 +405,7 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     else if c == "/apply" {
         // 権限が増える場合は先に中核の確認を求める
         let needs = match &n.card { Some(cd) => !cd.1.perm_added.is_empty(), None => false }
-        if needs && !core_confirm("権限の追加を伴う変更の反映", input) { println("[err] 確認コードが違います"); return }
+        if needs && !core_confirm(n, "権限の追加を伴う変更の反映") { println("[err] 確認コードが違います"); return }
         match n.apply_card() { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) }
         // 衝突したときは衝突の確認カード（VCS-07）
         match &n.merge { Some(m) => { for l in m.1.render().lines() { println("[card] {}", l) } }, None => {} }
@@ -473,13 +472,13 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
     else if c == "/review" && parts.len() >= 3 { match n.review(parts[1], parts[2].parse[u64]().unwrap_or(0), None, tail(&parts, 3).as_str()) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
     else if c == "/report" && parts.len() >= 3 { match n.review(parts[1], 0, Some(parts[2]), tail(&parts, 3).as_str()) { Ok(m) => println("[ok] {}", m), Err(e) => println("[err] {}", e) } }
     else if c == "/grant" && parts.len() >= 3 {
-        if !core_confirm(format("{} への権限 {} の付与", parts[1], parts[2]).as_str(), input) { println("[err] 確認コードが違います"); return }
+        if !core_confirm(n, format("{} への権限 {} の付与", parts[1], parts[2]).as_str()) { println("[err] 確認コードが違います"); return }
         match n.rt.get_mut(parts[1]) { Some(a) => { a.granted.push(String.from(parts[2])); println("[ok] 権限 {} を付与しました", parts[2]) }, None => println("[err] アプリがありません") }
         n.save_apps()
     }
     else if c == "/devmode" && parts.len() >= 2 {
         if parts[1] == "on" {
-            if !core_confirm("開発者モードの有効化（中核の改修を許可）", input) { println("[err] 確認コードが違います"); return }
+            if !core_confirm(n, "開発者モードの有効化（中核の改修を許可）") { println("[err] 確認コードが違います"); return }
             n.dev_mode = true
         } else { n.dev_mode = false }
         println("[ok] 開発者モード: {}", n.dev_mode)
@@ -501,8 +500,8 @@ fn command(n: &mut Node, line: &str, input: &mut Vec[String]) {
             }
         } else {
             match local.active(n.home.as_str()) {
-                Some((m, r)) => println("[model] {} {} model={} license={} 署名者={} 使用中={}", m.name, m.version, hex(&m.model_id()), m.license, short(&r.signer), n.backend.name()),
-                None => println("[model] ローカル小型モデルはありません（使用中={}）", n.backend.name()),
+                Some((m, r)) => println("[model] {} {} model={} license={} 署名者={} 使用中={}", m.name, m.version, hex(&m.model_id()), m.license, short(&r.signer), n.model_name()),
+                None => println("[model] ローカル小型モデルはありません（使用中={}）", n.model_name()),
             }
         }
     }

@@ -76,7 +76,10 @@ impl LocalLlm {
     }
 
     /// ids に続くトークンを最大 max_new 個作る（貪欲法。eos で止まる）
-    pub fn generate(&mut self, ids: &Vec[u32], max_new: usize) -> Result[Vec[u32], Error] {
+    pub fn generate(&mut self, ids: &Vec[u32], max_new: usize) -> Result[Vec[u32], Error] { self.generate_p(ids, max_new, &mut tsumugi.common.pump.none()) }
+
+    /// generate と同じ。層・トークンごとに p でノードの通信と入力を回す
+    pub fn generate_p(&mut self, ids: &Vec[u32], max_new: usize, p: &mut dyn tsumugi.common.pump.Pump) -> Result[Vec[u32], Error] {
         if ids.is_empty() { return Err(ai("empty-prompt")) }
         if ids.len() + max_new > self.max_ctx { return Err(ai("context-full")) }
         // 前回と先頭が同じ部分は使い回す（最後の 1 つは計算し直して、その出力から始める）
@@ -94,7 +97,7 @@ impl LocalLlm {
             let mut xs = Vec.new()
             let mut j = i
             while j < end { xs.push(self.ends.embed_token(ids[j] as usize)); j += 1 }
-            let mut ys = self.stage.forward_batch(&mut s, &xs)?
+            let mut ys = self.stage.forward_batch_p(&mut s, &xs, p)?
             last = ys.pop().unwrap()
             while i < end { self.cached.push(ids[i]); i += 1 }
         }
@@ -111,19 +114,23 @@ impl LocalLlm {
             out.push(t)
             last = self.stage.forward(&mut s, &self.ends.embed_token(t as usize))?
             self.cached.push(t)
+            p.pump()
         }
         self.session = Some(s)
         Ok(out)
     }
 
     /// 対話の形（Qwen3 の ChatML。考える過程（<think>）は使わない）で 1 回答える
-    pub fn chat(&mut self, system: &str, user: &str, max_new: usize) -> Result[String, Error] {
+    pub fn chat(&mut self, system: &str, user: &str, max_new: usize) -> Result[String, Error] { self.chat_p(system, user, max_new, &mut tsumugi.common.pump.none()) }
+
+    /// chat と同じ。生成の間は p でノードの通信と入力を回す
+    pub fn chat_p(&mut self, system: &str, user: &str, max_new: usize, pm: &mut dyn tsumugi.common.pump.Pump) -> Result[String, Error] {
         let mut p = String.new()
         if !system.is_empty() { p.push_str(format("<|im_start|>system\n{}<|im_end|>\n", system).as_str()) }
         p.push_str(format("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", user).as_str())
         let ids = self.tok.encode(p.as_str(), true)
         let t0 = std.time.unix_ms()
-        let out = self.generate(&ids, max_new)?
+        let out = self.generate_p(&ids, max_new, pm)?
         let text = self.tok.decode(out.as_slice())
         if self.trace { eprintln("[trace] 入力 {} トークン・出力 {} トークン・{} ms\n{}", ids.len(), out.len(), std.time.unix_ms() - t0, text) }
         Ok(text)
@@ -164,5 +171,17 @@ fn install_load_and_prefix_cache() {
     let mut b = LocalLlm.load(home.as_str()).unwrap()
     assert(cached == b.generate(&p2, 5).unwrap())
     assert(a.generate(&Vec.new(), 1).is_err())
+    // 生成の途中で、層ごと・語ごとにノードへ処理を返す（呼ばれた回数を数える）
+    let mut c = Counter { n: 0 }
+    let mut fresh = LocalLlm.load(home.as_str()).unwrap()
+    let out = fresh.generate_p(&p2, 5, &mut c).unwrap()
+    assert(out == cached)
+    assert(c.n >= 5)
     let _ = std.fs.remove_dir_all(home.as_str())
+}
+
+struct Counter { n: usize }
+
+impl tsumugi.common.pump.Pump for Counter {
+    fn pump(&mut self) { self.n += 1 }
 }

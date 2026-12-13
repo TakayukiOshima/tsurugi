@@ -236,7 +236,10 @@ impl Backend {
     }
 
     /// 生成する。instruction は台本の照合に使う
-    pub fn complete(&mut self, prompt: &str, instruction: &str) -> Result[String, Error] {
+    pub fn complete(&mut self, prompt: &str, instruction: &str) -> Result[String, Error] { self.complete_p(prompt, instruction, &mut tsumugi.common.pump.none()) }
+
+    /// complete と同じ。生成の間は p でノードの通信と入力を回す（ビルドや生成の間もノードを止めない）
+    pub fn complete_p(&mut self, prompt: &str, instruction: &str, p: &mut dyn tsumugi.common.pump.Pump) -> Result[String, Error] {
         match self {
             Backend.Scripted(rules) => {
                 for r in rules.iter() { if instruction.contains(r.0.as_str()) { return Ok(r.1.clone()) } }
@@ -249,7 +252,7 @@ impl Backend {
                 let mut s = m.stage.open_session(2048)
                 let mut last = Vec.new()
                 let mut i = start
-                while i < bytes.len() { last = m.stage.forward(&mut s, &m.ends.embed_token(bytes[i] as usize))?; i += 1 }
+                while i < bytes.len() { last = m.stage.forward(&mut s, &m.ends.embed_token(bytes[i] as usize))?; p.pump(); i += 1 }
                 let mut out = Vec[u8].new()
                 while out.len() < m.max_new {
                     let tok = tsumugi.ai.engine.argmax(&m.ends.logits(last.as_slice()))
@@ -257,12 +260,13 @@ impl Backend {
                     if tok >= 256 { break }
                     out.push(tok as u8)
                     last = m.stage.forward(&mut s, &m.ends.embed_token(tok))?
+                    p.pump()
                 }
                 Ok(String.from_utf8_lossy(out.as_slice()))
             }
             Backend.Llm(m) => {
                 // 入力の先頭（指針・道具一覧）は毎回同じなので、KV キャッシュが使い回される
-                let out = m.chat(LLM_SYSTEM, prompt, LLM_MAX_NEW)?
+                let out = m.chat_p(LLM_SYSTEM, prompt, LLM_MAX_NEW, p)?
                 Ok(String.from(out.trim()))
             }
             Backend.ScriptFile(p) => {
@@ -372,6 +376,14 @@ pub enum Outcome {
     Undone(Result[String, String])
 }
 
+/// Shell.plan の結果
+pub enum Planned {
+    /// 答え・質問・確認カード・拒否
+    Done(Outcome)
+    /// すぐ実行してよい計画
+    Run(Plan)
+}
+
 pub struct Shell {
     pub state: ShellState
     pub history: Vec[(String, String)]
@@ -386,40 +398,52 @@ impl Shell {
 
     /// 指示を受け付けて計画を作り、規則で検査する（最大 2 回まで作り直し）
     pub fn instruct(&mut self, text: &str, rt: &mut Runtime, backend: &mut Backend) -> Outcome {
-        if self.task.is_some() { return Outcome.Rejected(String.from("実行中の操作が終わるまでお待ちください")) }
+        let reg = rt.registry()
+        match self.plan(text, &reg, backend, &mut tsumugi.common.pump.none()) {
+            Planned.Done(o) => o,
+            Planned.Run(plan) => self.execute(plan, rt),
+        }
+    }
+
+    /// instruct の前半（計画を作って検査する）。AI の生成の間は p でノードの通信と入力を回す。
+    /// すぐ実行してよい計画なら Planned.Run を返すので、呼出し側が run_plan で実行を始める
+    pub fn plan(&mut self, text: &str, reg: &Registry, backend: &mut Backend, p: &mut dyn tsumugi.common.pump.Pump) -> Planned {
+        if self.task.is_some() { return Planned.Done(Outcome.Rejected(String.from("実行中の操作が終わるまでお待ちください"))) }
         self.history.push((String.from("利用者"), String.from(text)))
         self.state = ShellState.Planning
-        let reg = rt.registry()
         let mut feedback = Vec.new()
         let mut tries = 0usize
         loop {
-            let prompt = build_prompt(text, &reg, &self.history, &feedback)
-            let out = match backend.complete(prompt.as_str(), text) { Ok(o) => o, Err(e) => { self.state = ShellState.Idle; return Outcome.Rejected(format("AI を使えません（{}）。手動操作をお使いください", e)) } }
+            let prompt = build_prompt(text, reg, &self.history, &feedback)
+            let out = match backend.complete_p(prompt.as_str(), text, p) { Ok(o) => o, Err(e) => { self.state = ShellState.Idle; return Planned.Done(Outcome.Rejected(format("AI を使えません（{}）。手動操作をお使いください", e))) } }
             let reply = parse_reply(out.as_str())
             self.state = ShellState.Checking
             let plan = match reply {
-                Ok(Reply.Ask(q)) => { self.state = ShellState.Idle; self.history.push((String.from("AI"), q.clone())); return Outcome.Question(q) }
-                Ok(Reply.Say(a)) => { self.state = ShellState.Idle; self.history.push((String.from("AI"), a.clone())); return Outcome.Answer(a) }
+                Ok(Reply.Ask(q)) => { self.state = ShellState.Idle; self.history.push((String.from("AI"), q.clone())); return Planned.Done(Outcome.Question(q)) }
+                Ok(Reply.Say(a)) => { self.state = ShellState.Idle; self.history.push((String.from("AI"), a.clone())); return Planned.Done(Outcome.Answer(a)) }
                 Ok(Reply.Calls(p)) => p,
                 Err(e) => {
                     tries += 1
-                    if tries > MAX_REPLANS { self.state = ShellState.Idle; return Outcome.Rejected(format("計画を作れませんでした: {}", e)) }
+                    if tries > MAX_REPLANS { self.state = ShellState.Idle; return Planned.Done(Outcome.Rejected(format("計画を作れませんでした: {}", e))) }
                     feedback.push((String.from("検査"), e))
                     continue
                 }
             }
-            match perm.check(&plan, &reg, None, false) {
+            match perm.check(&plan, reg, None, false) {
                 Verdict.Reject(why) => {
                     tries += 1
-                    if tries > MAX_REPLANS { self.state = ShellState.Idle; return Outcome.Rejected(why) }
+                    if tries > MAX_REPLANS { self.state = ShellState.Idle; return Planned.Done(Outcome.Rejected(why)) }
                     feedback.push((String.from("検査"), why))
                 }
-                Verdict.NeedsApproval(reasons) => { self.pending = Some(plan.clone()); self.state = ShellState.AwaitingApproval; return Outcome.Card { plan: plan, reasons: reasons } }
-                Verdict.ShowPlan => { self.pending = Some(plan.clone()); self.state = ShellState.AwaitingApproval; return Outcome.Card { plan: plan, reasons: Vec.new() } }
-                Verdict.Execute => return self.execute(plan, rt),
+                Verdict.NeedsApproval(reasons) => { self.pending = Some(plan.clone()); self.state = ShellState.AwaitingApproval; return Planned.Done(Outcome.Card { plan: plan, reasons: reasons }) }
+                Verdict.ShowPlan => { self.pending = Some(plan.clone()); self.state = ShellState.AwaitingApproval; return Planned.Done(Outcome.Card { plan: plan, reasons: Vec.new() }) }
+                Verdict.Execute => return Planned.Run(plan),
             }
         }
     }
+
+    /// plan が返した、すぐ実行してよい計画の実行を始める
+    pub fn run_plan(&mut self, plan: Plan, rt: &mut Runtime) -> Outcome { self.execute(plan, rt) }
 
     pub fn has_pending(&self) -> bool { self.pending.is_some() }
     pub fn cancel(&mut self) { self.pending = None; self.state = ShellState.Idle }

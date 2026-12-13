@@ -8,6 +8,7 @@
   core     中核の操作は確認コードなしでは行えない。AI の計画に中核の操作を入れても拒否される
   peerinfo ピア情報の保存（同意したノードだけ P2P に参加する）
   rank     ノード評価（計測・集計委員の合意・スコアの確定）
+  busy     ビルドの間もノードが止まらない（新しいノードとの接続、状態を見る命令、後に回した指示）
 
 使い方: python3 tests/e2e.py [シナリオ名 ...]
 必要なもの: リポジトリのルートで cargo build --release、apps/tsumugi で ../../target/release/tsr build
@@ -327,7 +328,46 @@ def scenario_rank(tmp):
             n.close()
 
 
-SCENARIOS = {"apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
+def drain(n):
+    """届いている出力をすべて読む（待たない）"""
+    while True:
+        try:
+            n.lines.append(n.q.get_nowait())
+        except queue.Empty:
+            return
+
+
+def scenario_busy(tmp):
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("牛乳", 'CALL memo.add_note(text="牛乳を買う")')])
+    a = Node("alice", os.path.join(tmp, "a"), sc)
+    c = None
+    try:
+        # ビルド（tsr build と tsr test、数十秒）を始め、その間に状態を見る命令と AI シェルへの指示を送る
+        a.send("/new memo memo メモ")
+        time.sleep(0.5)
+        a.send("/status")
+        a.send("牛乳をメモして")
+        # 状態を見る命令にはビルドの途中で答える
+        a.expect(r"\[status\] .* busy=ビルド", 60)
+        # 指示は後に回す（知らせる）
+        a.expect(r"\[wait\] ビルドの途中です。終わってから実行します: 牛乳をメモして", 60)
+        # ビルドの途中でも、新しいノードとの接続（Noise の握手）に答える
+        c = Node("carol", os.path.join(tmp, "c"), sc, peers=["127.0.0.1:%d" % a.port])
+        c.expect(r"\[conn\] %s 127\.0\.0\.1:%d tsumugi" % (a.id, a.port), 60)
+        drain(a)
+        assert not any("作成しました" in l for l in a.lines), "the build finished before the new peer connected; the test proves nothing"
+        a.expect(r"\[ok\] メモ（memo）を作成しました", 600)
+        # 後に回した指示は、ビルドが終わってから順に実行する
+        a.expect(r'\[ok\] memo\.add_note\(text="牛乳を買う"\) => 1', 120)
+        a.ask("/status", r"\[status\] .* busy=-$")
+    finally:
+        a.close()
+        if c:
+            c.close()
+
+
+SCENARIOS = {"busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
 
 
 def main():

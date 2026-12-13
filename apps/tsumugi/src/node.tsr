@@ -97,6 +97,38 @@ pub struct Node {
     pub sched: Sched
     /// つながっていない相手に送るメッセージ（つながったら送る。期限を過ぎたら捨てる）
     outbox: Vec[(NodeId, Vec[u8], u64)]
+    /// 実行中の長い処理（ビルド・AI の生成・委譲の待ち）。入れ子になる
+    pub busy: Vec[String]
+    in_pump: bool
+    last_pump_ms: u64
+    /// 長い処理の間に届いた、ビルド・改修の委譲の要求（相手, チャネル, 要求番号, 中身）。処理が終わってから答える
+    deferred: Vec[(NodeId, u8, u64, Vec[u8])]
+    /// 長い処理のためにバックエンドを取り出している間の、その名前
+    backend_label: String
+    /// 標準入力（メインループと、長い処理の間の pump が読む）
+    pub stdin_on: bool
+    pub inbox: Vec[String]
+    pub stdin_eof: bool
+    partial: Vec[u8]
+    /// inbox のうち「後で実行します」と知らせた行の数
+    announced: usize
+    /// 長い処理の間でもすぐ答える命令（状態を見るだけのもの）の判定と処理（メインループが設定する）
+    pub quick: Option[(fn(&str) -> bool, fn(&mut Node, &str))]
+}
+
+impl tsumugi.common.pump.Pump for Node {
+    /// 長い処理の途中で呼ばれる：通信（接続の維持・他ノードの要求）、入力（状態を見る命令はすぐ答える）、表示
+    fn pump(&mut self) {
+        if self.in_pump { return }
+        let now = std.time.unix_ms()
+        if now < self.last_pump_ms + 5 { return }
+        self.in_pump = true
+        self.last_pump_ms = now
+        self.tick(0)
+        self.service_input()
+        self.print_log()
+        self.in_pump = false
+    }
 }
 
 fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
@@ -128,7 +160,7 @@ impl Node {
         let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
-        let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
+        let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
             stage_server: None, ledger: rank.Ledger.new(), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
@@ -139,6 +171,69 @@ impl Node {
     }
 
     pub fn say(&mut self, s: String) { self.log.push(s) }
+
+    /// たまった表示を出す
+    pub fn print_log(&mut self) { for l in std.mem.replace(&mut self.log, Vec.new()).iter() { println("{}", l) } }
+
+    // ---------------- 長い処理の間もノードを止めない ----------------
+
+    /// 長い処理を始める（終わったら end）。実行中は、届いた委譲の要求を後に回す
+    pub fn begin(&mut self, what: &str) { self.busy.push(String.from(what)) }
+    pub fn end(&mut self) { let _ = self.busy.pop() }
+
+    /// 長い処理に渡すため、AI のバックエンドを取り出す（put_backend で戻す）
+    pub fn take_backend(&mut self) -> Backend {
+        self.backend_label = self.backend.name()
+        std.mem.replace(&mut self.backend, Backend.Unavailable)
+    }
+    pub fn put_backend(&mut self, b: Backend) { self.backend = b; self.backend_label = String.new() }
+
+    /// 使っている AI のモデルの名前（長い処理で取り出している間も同じ名前）
+    pub fn model_name(&self) -> String { if !self.backend_label.is_empty() { self.backend_label.clone() } else { self.backend.name() } }
+
+    /// 標準入力を読み、行に分けて inbox にためる。長い処理の間なら、状態を見る命令にはすぐ答え、
+    /// ほかの命令は「終わってから実行します」と知らせる
+    pub fn service_input(&mut self) {
+        if !self.stdin_on { return }
+        if !self.stdin_eof {
+            match p2p_core.platform.read_stdin() {
+                Some(b) => {
+                    if !b.is_empty() { self.last_input_ms = std.time.unix_ms() }
+                    for x in b.iter() {
+                        if *x == 10u8 { self.inbox.push(String.from(String.from_utf8_lossy(self.partial.as_slice()).trim())); self.partial.clear() } else { self.partial.push(*x) }
+                    }
+                }
+                None => self.stdin_eof = true,
+            }
+        }
+        if self.busy.is_empty() { self.announced = 0; return }
+        let (is_quick, run) = match self.quick { Some(q) => q, None => return }
+        let mut i = 0usize
+        while i < self.inbox.len() {
+            if self.inbox[i].is_empty() { let _ = self.inbox.remove(i); continue }
+            if is_quick(self.inbox[i].as_str()) {
+                let line = self.inbox.remove(i)
+                if i < self.announced { self.announced -= 1 }
+                run(self, line.as_str())
+                continue
+            }
+            if i >= self.announced {
+                let what = self.busy[self.busy.len() - 1].clone()
+                println("[wait] {}の途中です。終わってから実行します: {}", what, self.inbox[i])
+                self.announced = i + 1
+            }
+            i += 1
+        }
+    }
+
+    /// 長い処理の間に後回しにした委譲の要求に答える（長い処理が終わってから、メインループの tick で）
+    fn serve_deferred(&mut self) {
+        while self.busy.is_empty() && !self.deferred.is_empty() {
+            let (peer, ch, id, payload) = self.deferred.remove(0)
+            let reply = self.serve_delegation(&peer, payload.as_slice())
+            let _ = self.ep.send(&peer, ch, RPC_STREAM, rpc_env(1, id, reply.as_slice()).as_slice())
+        }
+    }
 
     fn scores_file(&self) -> String { format("{}/core/scores.cbor", self.home) }
 
@@ -286,7 +381,18 @@ impl Node {
     /// AI による改修（EDIT-02〜04）。変更確認カードを返す
     pub fn edit_app(&mut self, name: &str, instruction: &str) -> Result[String, Error] {
         let r = Repo.open(self.repo_dir(name).as_str())?
-        let card = if self.tc_ok { pipeline.ai_change(&r, instruction, &mut self.backend, &self.tc, format("{}/build/{}", self.home, name).as_str(), &self.id, self.dev_mode)? }
+        let card = if self.tc_ok {
+            let mut be = self.take_backend()
+            let tc = self.tc.clone()
+            let id = self.id.clone()
+            let root = format("{}/build/{}", self.home, name)
+            let dev = self.dev_mode
+            self.begin("AI 改修")
+            let res = pipeline.ai_change_p(&r, instruction, &mut be, &tc, root.as_str(), &id, dev, &mut *self)
+            self.end()
+            self.put_backend(be)
+            res?
+        }
             else { self.remote_edit(name, &r, instruction)? }
         let text = card.render()
         self.card = Some((String.from(name), card))
@@ -340,10 +446,15 @@ impl Node {
         let mut attempts = 0u32
         while attempts < self.tc.max_fixes + 1 {
             attempts += 1
-            let files = match pipeline.ai_resolve(mc, feedback.as_str(), &mut self.backend) { Ok(f) => f, Err(e) => { feedback = format("{}", e); mc.note = feedback.clone(); continue } }
+            let mut be = self.take_backend()
+            self.begin("AI による衝突の解消")
+            let res = pipeline.ai_resolve(mc, feedback.as_str(), &mut be, &mut *self)
+            self.end()
+            self.put_backend(be)
+            let files = match res { Ok(f) => f, Err(e) => { feedback = format("{}", e); mc.note = feedback.clone(); continue } }
             let c = match pipeline.merge_commit(r, mc, &files, tsumugi.vcs.object.AuthorKind.Ai, self.backend.name().as_str(), &self.id) { Ok(c) => c, Err(e) => { mc.note = format("{}", e); return } }
             let br = if self.tc_ok {
-                match pipeline.build_commit(r, &c, format("{}/build/{}/{}-merge", self.home, name, mc.change.work_id).as_str(), &self.tc) { Ok(b) => b, Err(e) => { mc.note = format("{}", e); return } }
+                match self.build_here(r, &c, format("{}/build/{}/{}-merge", self.home, name, mc.change.work_id).as_str()) { Ok(b) => b, Err(e) => { mc.note = format("{}", e); return } }
             } else {
                 let mut b = mc.change.build.clone()
                 b.warnings.push(String.from("解消案のビルドは反映のときに行います"))
@@ -389,9 +500,18 @@ impl Node {
 
     // ---------------- ビルドと改修の委譲 ----------------
 
+    /// このノードでビルドする（その間も通信と入力を回す）
+    fn build_here(&mut self, r: &Repo, c: &Hash, dir: &str) -> Result[BuildResult, Error] {
+        let tc = self.tc.clone()
+        self.begin("ビルド")
+        let res = pipeline.build_commit_p(r, c, dir, &tc, &mut *self)
+        self.end()
+        res
+    }
+
     /// コミットをビルドする。このノードでビルドできなければ、接続中のノードに頼む
     pub fn build(&mut self, name: &str, r: &Repo, c: &Hash) -> Result[BuildResult, Error] {
-        if self.tc_ok { return pipeline.build_commit(r, c, format("{}/build/{}/main", self.home, name).as_str(), &self.tc) }
+        if self.tc_ok { return self.build_here(r, c, format("{}/build/{}/main", self.home, name).as_str()) }
         let mut m = MapB.new()
         m.u(0, dist.D_BUILD)
         m.b(2, c)
@@ -597,10 +717,14 @@ impl Node {
             if want_kura && !pipeline.kura_available(&self.tc) { let _ = std.fs.remove_dir_all(dir); return delegation_err("no-kura-sdk") }
             self.say(format("[info] {} からビルドを頼まれました{}", short(peer), if want_kura { "（Kura 用）" } else { "" }))
             let bdir = format("{}/main", build_root)
-            let mut br = match pipeline.build_commit(r, commit, bdir.as_str(), &self.tc) { Ok(b) => b, Err(_) => { let _ = std.fs.remove_dir_all(build_root); let _ = std.fs.remove_dir_all(dir); return delegation_err("build") } }
+            let mut br = match self.build_here(r, commit, bdir.as_str()) { Ok(b) => b, Err(_) => { let _ = std.fs.remove_dir_all(build_root); let _ = std.fs.remove_dir_all(dir); return delegation_err("build") } }
             let mut extra = MapB.new()
             if br.ok && want_kura {
-                match pipeline.build_for_kura(bdir.as_str(), &self.tc) {
+                let tc = self.tc.clone()
+                self.begin("Kura 用のビルド")
+                let kb = pipeline.build_for_kura(bdir.as_str(), &tc, &mut *self)
+                self.end()
+                match kb {
                     Ok(exe) => match std.fs.read(exe.as_str()) {
                         Ok(data) => {
                             // ELF は頼んだノードが取り寄せ終わるまで残す（貸出 ID で引く）
@@ -625,7 +749,14 @@ impl Node {
         self.say(format("[info] {} から改修を頼まれました", short(peer)))
         let instruction = c.text(3).unwrap_or(String.new())
         let dev = c.boolean(4).unwrap_or(false)
-        let card = match pipeline.ai_change(r, instruction.as_str(), &mut self.backend, &self.tc, build_root, &self.id, dev) { Ok(x) => x, Err(e) => return delegation_err(format("edit:{}", e).as_str()) }
+        let mut be = self.take_backend()
+        let tc = self.tc.clone()
+        let id = self.id.clone()
+        self.begin("頼まれた AI 改修")
+        let res = pipeline.ai_change_p(r, instruction.as_str(), &mut be, &tc, build_root, &id, dev, &mut *self)
+        self.end()
+        self.put_backend(be)
+        let card = match res { Ok(x) => x, Err(e) => return delegation_err(format("edit:{}", e).as_str()) }
         let _ = std.fs.remove_dir_all(build_root)
         match dist.state_record(&self.id, lend, r) {
             Ok(st) => self.pubs.push(Published { app: *lend, repo_dir: String.from(dir), visibility: Visibility.Peers(Vec.from_slice(&[*peer])), state: st }),
@@ -800,6 +931,12 @@ impl Node {
             // ローカル小型モデルの配布（LLM-06）。P2P に参加しているときだけ
             if !self.consent || self.local_only { delegation_err("not-serving") } else { share.serve(self.home.as_str(), &model_req.unwrap()) }
         } else if ch == transport.CH_DIST && is_delegation(payload.as_slice()) {
+            // ビルド・改修の委譲は長い処理なので、別の長い処理の途中なら終わってから答える（相手は答えを待っている）
+            if (!self.busy.is_empty() || self.in_pump) && is_long_delegation(payload.as_slice()) {
+                self.deferred.push((*peer, ch, id, payload.clone()))
+                self.say(format("[info] {} からの依頼は、いまの処理が終わってから行います", short(peer)))
+                return
+            }
             self.serve_delegation(peer, payload.as_slice())
         } else if ch == transport.CH_DIST {
             dist.serve(&self.pubs, peer, payload.as_slice())
@@ -817,6 +954,7 @@ impl Node {
         let _ = self.peers.purge_expired(now)
         if self.ranking() { self.rank_tick() }
         for n in std.mem.replace(&mut self.rt.notices, Vec.new()).into_iter() { self.say(format("[notify] {}: {}", n.0, n.1)) }
+        if !self.in_pump { self.serve_deferred() }
     }
 
     /// ノードの状態（RANK-08 の表示に使う）
@@ -824,13 +962,17 @@ impl Node {
         let (conns, rt, recs) = self.ep.stats()
         let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
-        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={}",
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} busy={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
-            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.backend.name())
+            days_left, self.ledger.balance(&self.id.node_id, tsumugi.common.err.now_epoch()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
     }
 }
 
 fn delegation_err(why: &str) -> Vec[u8] { let mut m = MapB.new(); m.u(0, dist.D_ERR); m.t(1, why); m.encode() }
+
+fn is_long_delegation(payload: &[]u8) -> bool {
+    match Cbor.decode(payload) { Ok(c) => { let t = c.uint(0).unwrap_or(0); t == dist.D_BUILD || t == dist.D_EDIT }, Err(_) => false }
+}
 
 fn is_delegation(payload: &[]u8) -> bool {
     match Cbor.decode(payload) { Ok(c) => { let t = c.uint(0).unwrap_or(0); t == dist.D_BUILD || t == dist.D_EDIT || t == dist.D_GET_FILE }, Err(_) => false }
@@ -883,14 +1025,17 @@ impl Link for Node {
         // 相手は答えを作る間（ビルドなど、資源の上限で遅くなることもある）止まって見えることがある。待つ間は離脱としない
         self.ep.hold_liveness(to, timeout_ms)
         let mut got = None
+        self.begin("他のノードの応答待ち")
         while got.is_none() && std.time.unix_ms() < start + timeout_ms {
             self.tick(10)
+            if !self.in_pump { self.service_input(); self.print_log() }
             let mut i = 0usize
             while i < self.responses.len() {
                 if self.responses[i].0 == id { let r = self.responses.remove(i); got = Some(r.1); break }
                 i += 1
             }
         }
+        self.end()
         self.ep.hold_liveness(to, 0)
         got
     }

@@ -633,7 +633,10 @@ impl Stage {
 
     /// 続いた複数のトークンをまとめて通す（プロンプトの先読み。重みを戻すのが 1 回で済む）。
     /// 結果は 1 つずつ forward した場合と同じ
-    pub fn forward_batch(&self, s: &mut Session, xs: &Vec[Vec[f32]]) -> Result[Vec[Vec[f32]], Error] {
+    pub fn forward_batch(&self, s: &mut Session, xs: &Vec[Vec[f32]]) -> Result[Vec[Vec[f32]], Error] { self.forward_batch_p(s, xs, &mut tsumugi.common.pump.none()) }
+
+    /// forward_batch と同じ。層を 1 つ通すたびに p でノードの通信と入力を回す
+    pub fn forward_batch_p(&self, s: &mut Session, xs: &Vec[Vec[f32]], p: &mut dyn tsumugi.common.pump.Pump) -> Result[Vec[Vec[f32]], Error] {
         for x in xs.iter() { if x.len() != self.cfg.hidden { return Err(ai("bad-activation-shape")) } }
         if s.pos + xs.len() > s.max_ctx { return Err(ai("context-full")) }
         if xs.is_empty() { return Ok(Vec.new()) }
@@ -641,6 +644,7 @@ impl Stage {
         let mut li = 0usize
         while li < self.layers.len() {
             h = self.layer_forward(li, s, &h)
+            p.pump()
             li += 1
         }
         s.pos += xs.len()

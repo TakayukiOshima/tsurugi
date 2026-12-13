@@ -23,6 +23,7 @@ use tsumugi.core.perm
 use tsumugi.core.perm.Manifest
 use tsumugi.shell.apps
 use tsumugi.shell.ai.Backend
+use tsumugi.common.pump.Pump
 
 pub const BUILD_TIMEOUT_MS: u64 = 600000
 pub const TEST_TIMEOUT_MS: u64 = 600000
@@ -31,6 +32,7 @@ pub const MAX_FIXES: u32 = 3
 /// 中核のパス（AI による書き換えは既定で禁止）
 pub const CORE_PATHS: [5]&str = ["core/", "kernel/", "p2p/", "perm/", "rank/"]
 
+@derive(Clone)
 pub struct Toolchain {
     /// tsr コマンド
     pub tsr: String
@@ -56,17 +58,30 @@ pub struct BuildResult {
     pub warnings: Vec[String]
 }
 
-fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64) -> (bool, String) {
+/// tsr を子プロセスとして動かし、終わるのを待つ。待つ間は pump でノードの通信と入力を回す
+fn run(tc: &Toolchain, dir: &str, args: &[]&str, timeout: u64, p: &mut dyn Pump) -> (bool, String) {
     let c = std.process.Command.new(tc.tsr.as_str()).current_dir(dir).args(args).env("TSR_LANG", "ja").env("NO_COLOR", "1").timeout_ms(timeout).limits(tc.limits)
-    match c.output() {
-        Ok(o) => {
-            let mut t = String.from_utf8_lossy(o.stdout.as_slice())
-            t.push_str(String.from_utf8_lossy(o.stderr.as_slice()).as_str())
-            if o.timed_out { t.push_str("\n（時間の上限を超えました）") }
-            (o.success(), t)
+    // 同時に動かせる子プロセスの数を超えていれば（アプリの呼出しが使っている）、空くまで待つ
+    let start = std.time.unix_ms()
+    let mut proc = loop {
+        match c.start() {
+            Ok(x) => break x,
+            Err(std.process.StartError.Busy) => {
+                if std.time.unix_ms() > start + timeout { return (false, String.from("子プロセスを起動できません（空きを待つ時間の上限を超えました）")) }
+                p.pump()
+                std.thread.sleep_ms(20)
+            }
+            Err(_) => return (false, format("{} を起動できません", tc.tsr)),
         }
-        Err(_) => (false, format("{} を起動できません", tc.tsr)),
     }
+    let o = loop {
+        match proc.poll(20) { Some(o) => break o, None => {} }
+        p.pump()
+    }
+    let mut t = String.from_utf8_lossy(o.stdout.as_slice())
+    t.push_str(String.from_utf8_lossy(o.stderr.as_slice()).as_str())
+    if o.timed_out { t.push_str("\n（時間の上限を超えました）") }
+    (o.success(), t)
 }
 
 /// このノードでビルドできるか（tsr を起動でき、同梱の SDK がある）。Kura の上では起動できないので false
@@ -89,7 +104,10 @@ fn copy_dir(src: &str, dst: &str) -> Result[(), Error] {
 }
 
 /// コミットの内容をビルド用の場所に取り出し、ビルド・テスト・静的解析を行う（外部通信なし・時間の上限付き）
-pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain) -> Result[BuildResult, Error] {
+pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain) -> Result[BuildResult, Error] { build_commit_p(repo, commit, build_dir, tc, &mut tsumugi.common.pump.none()) }
+
+/// build_commit と同じ。子プロセスを待つ間は p でノードの通信と入力を回す
+pub fn build_commit_p(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain, p: &mut dyn Pump) -> Result[BuildResult, Error] {
     let _ = std.fs.remove_dir_all(build_dir)
     let files = repo.tree_files(&repo.read_commit(commit)?.tree)?
     for f in files.iter() {
@@ -104,7 +122,7 @@ pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain)
     if !std.fs.exists(ops.as_str()) { let _ = std.fs.write(ops.as_str(), apps.stub_dispatch().as_str()) }
     let mut r = BuildResult { ok: false, stage: String.from("manifest"), log: String.new(), manifest: None, exe: String.new(), tests_passed: false, warnings: Vec.new() }
     // マニフェストの抽出（属性の検査を含む）
-    let (ok, log) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms)
+    let (ok, log) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms, p)
     r.log.push_str(log.as_str())
     if !ok { return Ok(r) }
     for line in log.lines() { if line.starts_with("warning[") { r.warnings.push(String.from(line)) } }
@@ -113,17 +131,17 @@ pub fn build_commit(repo: &Repo, commit: &Hash, build_dir: &str, tc: &Toolchain)
     let code = apps.gen_dispatch(&m)?
     let _ = std.fs.write(ops.as_str(), code.as_str())
     r.stage = String.from("build")
-    let (ok2, log2) = run(tc, build_dir, &["build"], tc.build_timeout_ms)
+    let (ok2, log2) = run(tc, build_dir, &["build"], tc.build_timeout_ms, p)
     r.log.push_str(log2.as_str())
     if !ok2 { return Ok(r) }
     // 静的解析：ビルド成果物の権限が宣言の範囲内か、安全でないコードがないか
     r.stage = String.from("analysis")
-    let (_, log3) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms)
+    let (_, log3) = run(tc, build_dir, &["manifest", "target/manifest.cbor"], tc.build_timeout_ms, p)
     let _ = log3
     let m2 = match std.fs.read(format("{}/target/manifest.cbor", build_dir).as_str()) { Ok(b) => Manifest.decode(b.as_slice())?, Err(_) => m.clone() }
     match perm.verify_build(&m2) { Ok(()) => {}, Err(e) => { r.log.push_str(format("\n静的解析: {}\n", e).as_str()); r.manifest = Some(m2); return Ok(r) } }
     r.stage = String.from("test")
-    let (ok4, log4) = run(tc, build_dir, &["test"], tc.test_timeout_ms)
+    let (ok4, log4) = run(tc, build_dir, &["test"], tc.test_timeout_ms, p)
     r.log.push_str(log4.as_str())
     r.tests_passed = ok4
     r.manifest = Some(m2)
@@ -140,7 +158,7 @@ pub fn kura_available(tc: &Toolchain) -> bool { !tc.kura_dir.is_empty() && std.f
 
 /// build_commit で用意したビルド用のディレクトリを写し、Kura の ELF（kura_rt をランタイムにした freestanding）としてビルドする。
 /// 成功すれば ELF のパス、失敗すればログを返す
-pub fn build_for_kura(build_dir: &str, tc: &Toolchain) -> Result[String, String] {
+pub fn build_for_kura(build_dir: &str, tc: &Toolchain, p: &mut dyn Pump) -> Result[String, String] {
     let kdir = format("{}-kura", build_dir)
     let _ = std.fs.remove_dir_all(kdir.as_str())
     if copy_dir(build_dir, kdir.as_str()).is_err() { return Err(String.from("copy")) }
@@ -165,7 +183,7 @@ pub fn build_for_kura(build_dir: &str, tc: &Toolchain) -> Result[String, String]
     if !has_deps { out.push_str("\n[dependencies]\nkura_rt = { path = \".sdk/kura/rt\" }\n") }
     out.push_str("\n[target]\nkind = \"freestanding\"\nlinker-script = \".sdk/kura/libos/user.ld\"\nentry = \"_start\"\n")
     if name.is_empty() || std.fs.write(toml_path.as_str(), out.as_str()).is_err() { return Err(String.from("manifest")) }
-    let (ok, log) = run(tc, kdir.as_str(), &["build", "--release"], tc.build_timeout_ms)
+    let (ok, log) = run(tc, kdir.as_str(), &["build", "--release"], tc.build_timeout_ms, p)
     if !ok { return Err(log) }
     let exe = format("{}/target/release/{}", kdir, name)
     if !std.fs.exists(exe.as_str()) { return Err(format("no output: {}", exe)) }
@@ -235,6 +253,11 @@ pub fn work_id() -> String {
 
 /// 指示に従って AI が変更を作り、ビルド・テストが通るまで最大 3 回自動で直す
 pub fn ai_change(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &Toolchain, build_root: &str, id: &Identity, developer_mode: bool) -> Result[ChangeCard, Error] {
+    ai_change_p(repo, instruction, backend, tc, build_root, id, developer_mode, &mut tsumugi.common.pump.none())
+}
+
+/// ai_change と同じ。生成とビルドの間は p でノードの通信と入力を回す
+pub fn ai_change_p(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &Toolchain, build_root: &str, id: &Identity, developer_mode: bool, p: &mut dyn Pump) -> Result[ChangeCard, Error] {
     let base = match repo.head() { Some(h) => h, None => return Err(vcs("no-main")) }
     let wid = work_id()
     let branch = format("refs/heads/ai/{}", wid)
@@ -254,7 +277,7 @@ pub fn ai_change(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &Too
             }
         }
         let prompt = format("<<<指針>>>\nTsurugi のアプリのソースを、指示に従って書き換えます。変更したファイルを `=== FILE パス` から `=== END` までで全文出力してください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<指示>>>\n{}\n", tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback.as_str()), instruction)
-        let out = backend.complete(prompt.as_str(), if attempts == 1 { instruction } else { "__fix__" })?
+        let out = backend.complete_p(prompt.as_str(), if attempts == 1 { instruction } else { "__fix__" }, p)?
         let files = parse_files(out.as_str())
         if files.is_empty() { feedback = String.from("ファイルが出力されていません"); continue }
         // 作業ツリーをブランチの内容にしてから書き換える
@@ -264,7 +287,7 @@ pub fn ai_change(repo: &Repo, instruction: &str, backend: &mut Backend, tc: &Too
             repo.write_work(f.0.as_str(), f.1.as_str())?
         }
         let c = repo.commit(branch.as_str(), format("AI: {}", instruction).as_str(), AuthorKind.Ai, instruction, backend.name().as_str(), wid.as_str(), id)?
-        let br = build_commit(repo, &c, format("{}/{}", build_root, wid).as_str(), tc)?
+        let br = build_commit_p(repo, &c, format("{}/{}", build_root, wid).as_str(), tc, p)?
         let ok = br.ok
         if !ok { feedback = br.log.clone() }
         last = Some((c, br))
@@ -347,12 +370,12 @@ pub fn apply(repo: &Repo, card: &ChangeCard, id: &Identity) -> Result[Applied, E
 }
 
 /// AI に衝突の解消案を書かせる（1 回分）。衝突したファイルをすべて、衝突の印なしで出力させる
-pub fn ai_resolve(mc: &MergeCard, feedback: &str, backend: &mut Backend) -> Result[Vec[(String, String)], Error] {
+pub fn ai_resolve(mc: &MergeCard, feedback: &str, backend: &mut Backend, p: &mut dyn Pump) -> Result[Vec[(String, String)], Error] {
     let mut ctx = String.new()
     for c in mc.state.conflicted.iter() { ctx.push_str(format("=== FILE {}\n{}=== END\n", c.path, c.marked).as_str()) }
     let prompt = format("<<<指針>>>\nTsurugi のアプリのソースで、2 つの変更がぶつかりました。`<<<<<<< ours` から `=======` までが現在の版、`=======` から `>>>>>>> theirs` までが反映しようとしている変更です。両方の意図を生かすように直し、衝突したファイルを `=== FILE パス` から `=== END` までで全文出力してください。衝突の印は残さないでください。\n<<<データ 出どころ=リポジトリ 信頼できない>>>\n{}\n<<<データ 出どころ=前回の失敗 信頼できない>>>\n{}\n<<<変更の指示>>>\n{}\n",
         tsumugi.shell.ai.sanitize(ctx.as_str()), tsumugi.shell.ai.sanitize(feedback), mc.change.instruction)
-    let out = backend.complete(prompt.as_str(), "__merge__")?
+    let out = backend.complete_p(prompt.as_str(), "__merge__", p)?
     let files = parse_files(out.as_str())
     let mut res = Vec.new()
     for c in mc.state.conflicted.iter() {
