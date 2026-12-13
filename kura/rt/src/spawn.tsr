@@ -5,6 +5,10 @@
 //! （作業ディレクトリなど）の中身を渡す。子は終わるときに、終了コード・標準出力・標準エラー出力・共有ディレクトリの中身を
 //! 同じ領域に書き、親への Endpoint で知らせる。子が壊れたときはフォールトが親に届く。
 //! 子のオブジェクトはすべて子プロセス用の Untyped（S_SPAWN_UNTYPED）から作り、終わったら revoke でまとめて消す。
+//!
+//! 子は同時に最大 MAX_CHILDREN 個動かせる：S_SPAWN_UNTYPED を最初に同じ大きさの区画（1 つ 64 MiB 以上）に分け、子ごとに
+//! 空いている区画を 1 つ使う（終わったらその区画だけを revoke する。ウォーターマークが戻り、次の子が使い直す）。
+//! 子のケイパビリティを置く CSpace の欄は共通の空き欄から取り、共有領域は区画ごとに自分の空間の別の位置に写す。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -15,7 +19,14 @@ use kura_rt.fs
 const SLOT_FIRST: u64 = 1024
 const SLOT_END: u64 = 4096
 const SLOT_TMP: u64 = 1020
-const SLOT_FAULT: u64 = 1021
+/// 欄が足りなくなったときに使う欄（その子はすぐに片付けるので、ほかの子と重なっても残らない）
+const SLOT_SPARE: u64 = 1023
+/// 区画の Untyped を置く欄（MAX_CHILDREN 個）
+const SLOT_PART: u64 = 1008
+/// 同時に動かせる子プロセスの数の上限
+pub const MAX_CHILDREN: u64 = 4
+/// 1 つの区画の最小の大きさ（64 MiB）。これより小さくなるようには分けない
+const PART_MIN_BITS: u64 = 26
 /// 親の空間：子のページに書き込むための窓と、共有領域
 const PARENT_SCRATCH_VA: u64 = 0x0000_5200_0000_0000
 const PARENT_REGION_VA: u64 = 0x0000_5300_0000_0000
@@ -56,6 +67,76 @@ pub const L_RESOLVE: u64 = 24
 pub struct NetAllow { pub any: bool, pub ips: Vec[([16]u8, u16)], pub names: Vec[(String, u16)] }
 /// 子の識別番号（ServerInfo.id）
 static mut SEQ: u64 = 1000
+/// 区画の数（0 ならまだ分けていない）と大きさ（ビット数）、使用中か
+static mut PARTS: u64 = 0
+static mut PART_BITS: u64 = 0
+static mut PART_BUSY: [4]bool = [false; 4]
+/// CSpace の欄（SLOT_FIRST から）が使用中か
+static mut SLOT_USED: [3072]bool = [false; 3072]
+static mut SLOT_HINT: u64 = 0
+
+/// 区画の数（spawn_bits から：64 MiB 未満に分けない範囲で MAX_CHILDREN まで）
+pub fn parts_for(spawn_bits: u64) -> u64 {
+    if spawn_bits >= PART_MIN_BITS + 2 { 4 } else if spawn_bits >= PART_MIN_BITS + 1 { 2 } else { 1 }
+}
+
+/// 最初に S_SPAWN_UNTYPED を区画に分ける（単一スレッド）
+fn ensure_parts() -> u64 {
+    // SAFETY: 単一スレッド
+    unsafe {
+        if PARTS > 0 { return PARTS }
+        let bits = server.info().spawn_bits
+        if bits == 0 { return 0 }
+        let n = parts_for(bits)
+        let pb = bits - (if n == 4 { 2 } else if n == 2 { 1 } else { 0 })
+        if inv.retype(server.S_SPAWN_UNTYPED, kura_abi.OBJ_UNTYPED, pb, server.S_CNODE, SLOT_PART, n) != kura_abi.OK { return 0 }
+        PARTS = n
+        PART_BITS = pb
+        n
+    }
+}
+
+/// 空いている区画を取る
+fn take_part() -> Option[u64] {
+    let n = ensure_parts()
+    let mut i = 0u64
+    // SAFETY: 単一スレッド
+    unsafe { while i < n { if !PART_BUSY[i as usize] { PART_BUSY[i as usize] = true; return Some(i) }; i += 1 } }
+    None
+}
+
+/// 空いている CSpace の欄を取る（なければ None）
+fn take_slot() -> Option[u64] {
+    let n = SLOT_END - SLOT_FIRST
+    // SAFETY: 単一スレッド
+    unsafe {
+        let mut k = 0u64
+        while k < n {
+            let i = (SLOT_HINT + k) % n
+            if !SLOT_USED[i as usize] { SLOT_USED[i as usize] = true; SLOT_HINT = (i + 1) % n; return Some(SLOT_FIRST + i) }
+            k += 1
+        }
+    }
+    None
+}
+
+fn free_slot(s: u64) {
+    if s < SLOT_FIRST || s >= SLOT_END { return }
+    // SAFETY: 単一スレッド
+    unsafe { SLOT_USED[(s - SLOT_FIRST) as usize] = false }
+}
+
+/// 動いている子の数
+pub fn running() -> u64 {
+    let mut c = 0u64
+    let mut i = 0usize
+    // SAFETY: 単一スレッド
+    unsafe { while i < 4 { if PART_BUSY[i] { c += 1 }; i += 1 } }
+    c
+}
+
+/// 同時に動かせる子の数
+pub fn capacity() -> u64 { ensure_parts() }
 
 pub fn available() -> bool { server.info().spawn_bits > 0 }
 
@@ -139,20 +220,24 @@ pub fn read_files(r: &mut Reader) -> Option[Vec[(String, Vec[u8])]] {
 
 // ---------------- 親の側 ----------------
 
-struct Builder { next: u64, ok: bool }
+/// 子を作る途中の状態：使う区画と、取った CSpace の欄
+struct Builder { part: u64, slots: Vec[u64], ok: bool }
 
 impl Builder {
     fn take(&mut self) -> u64 {
-        let s = self.next
-        self.next += 1
-        if self.next > SLOT_END { self.ok = false; return SLOT_END - 1 }
-        s
+        match take_slot() {
+            Some(s) => { self.slots.push(s); s }
+            None => { self.ok = false; let _ = inv.delete(server.S_CNODE, SLOT_SPARE); SLOT_SPARE }
+        }
     }
     fn make(&mut self, typ: u64, bits: u64) -> u64 {
         let s = self.take()
-        if inv.retype(server.S_SPAWN_UNTYPED, typ, bits, server.S_CNODE, s, 1) != kura_abi.OK { self.ok = false }
+        if !self.ok { return s }
+        if inv.retype(SLOT_PART + self.part, typ, bits, server.S_CNODE, s, 1) != kura_abi.OK { self.ok = false }
         s
     }
+    /// 途中でやめる：作ったものを消して欄と区画を返す
+    fn abort(&mut self) { cleanup(self.part, &self.slots) }
     /// 子の空間に写す（途中の表は子プロセス用の Untyped から作る）
     fn map(&mut self, frame: u64, vs: u64, va: u64, perm: u64) {
         let mut tries = 0
@@ -179,7 +264,7 @@ impl Builder {
 
 /// ELF のプログラムを子プロセスとして実行し、終わるまで待つ。起動できなければ None
 /// net：外部通信を許すか。許すなら、その宛先
-/// 子プロセスを起動して、待たずに返す（動いている子があれば None）
+/// 子プロセスを起動して、待たずに返す（空いている区画がなければ None。busy() で前もって分かる）
 /// 子の資源の上限（std.process.Limits）：
 /// - cpu_pct：子の SchedContext の予算を、周期（自分と同じ）の cpu_pct% にする（自分の予算より大きくはしない）
 /// - memory_mib：子のヒープの大きさ（2 MiB 単位、1〜CHILD_HEAP_FRAMES 枚。既定は最大）
@@ -191,7 +276,9 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let el = elf.parse(img.as_slice())?
     let me = server.info()
     let prio = child_priority(me.priority, lim.low_priority)
-    let mut b = Builder { next: SLOT_FIRST, ok: true }
+    let part = take_part()?
+    let region_va = PARENT_REGION_VA + part * REGION_FRAMES * 2097152
+    let mut b = Builder { part: part, slots: Vec.new(), ok: true }
     // ---- オブジェクト ----
     let cn = b.make(kura_abi.OBJ_CNODE, 8)
     let cn_g = b.take()
@@ -202,15 +289,15 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let infof = b.make(kura_abi.OBJ_FRAME, 12)
     let ep = b.make(kura_abi.OBJ_ENDPOINT, 0)
     let reply = b.make(kura_abi.OBJ_REPLY, 0)
-    if !b.ok { cleanup(); return None }
+    if !b.ok { b.abort(); return None }
     // ---- ELF（W^X を守る） ----
     let mut i = 0u64
     while i < el.phnum && b.ok {
-        let ph = match elf.phdr(img.as_slice(), &el, i) { Some(x) => x, None => { cleanup(); return None } }
+        let ph = match elf.phdr(img.as_slice(), &el, i) { Some(x) => x, None => { b.abort(); return None } }
         if ph.kind == elf.PT_LOAD {
             let w = ph.flags & elf.PF_W != 0
             let x = ph.flags & elf.PF_X != 0
-            if w && x { cleanup(); return None }
+            if w && x { b.abort(); return None }
             let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
             let mut va = ph.vaddr & !4095
             while va < ph.vaddr + ph.memsz && b.ok {
@@ -220,7 +307,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
                 if lo < hi && lo < va + 4096 {
                     let end = if hi < va + 4096 { hi } else { va + 4096 }
                     let s = (ph.offset + lo - ph.vaddr) as usize
-                    if s + (end - lo) as usize > img.len() { cleanup(); return None }
+                    if s + (end - lo) as usize > img.len() { b.abort(); return None }
                     b.fill(f, &img.as_slice()[s..s + (end - lo) as usize], lo - va)
                 }
                 b.map(f, vs, va, perm)
@@ -232,7 +319,8 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- スタック・ヒープ・IPC バッファ ----
     let mut k = 0u64
     while k < CHILD_STACK_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, STACK_TOP - (k + 1) * 2097152, kura_abi.MAP_RW); k += 1 }
-    let heap_frames = heap_frames_for(lim.memory_mib)
+    // SAFETY: 単一スレッド
+    let heap_frames = fit_heap(heap_frames_for(lim.memory_mib), unsafe { PART_BITS })
     k = 0
     while k < heap_frames { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, server.HEAP_VA + k * 2097152, kura_abi.MAP_RW); k += 1 }
     b.map(ipcbuf, vs, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
@@ -242,11 +330,11 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
         let f = b.make(kura_abi.OBJ_FRAME, 21)
         let c = b.take()
         if inv.copy(server.S_CNODE, c, server.S_CNODE, f, kura_abi.R_ALL) != kura_abi.OK { b.ok = false }
-        if !dev.map_at(c, PARENT_REGION_VA + k * 2097152, kura_abi.MAP_RW) { b.ok = false }
+        if b.ok && !dev.map_at(c, region_va + k * 2097152, kura_abi.MAP_RW) { b.ok = false }
         b.map(f, vs, CHILD_REGION_VA + k * 2097152, kura_abi.MAP_RW)
         k += 1
     }
-    if !b.ok { cleanup(); return None }
+    if !b.ok { b.abort(); return None }
     let region_len = REGION_FRAMES * 2097152
     // 共有するもの：作業ディレクトリと、環境変数で渡したディレクトリ（書き戻す）、環境変数で渡したファイル（読むだけ。CA の束など）
     let mut share = Vec.from_slice(&[fs.resolve(cwd)])
@@ -261,7 +349,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
             None => {}
         }
     }
-    let mut w = Writer.new(PARENT_REGION_VA, region_len - MAILBOX)
+    let mut w = Writer.new(region_va, region_len - MAILBOX)
     w.u64(MAGIC_IN)
     w.strings(args)
     w.strings(env)
@@ -269,7 +357,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     w.bytes(stdin)
     w.strings(&share)
     write_files_with(&mut w, &share, &ro)
-    if w.overflow { cleanup(); return None }
+    if w.overflow { b.abort(); return None }
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
         heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
@@ -285,19 +373,18 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     b.map(infof, vs, server.INFO_VA, kura_abi.MAP_R)
     // ---- 親への口とスレッド ----
     if inv.mint(cn, server.S_PARENT, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_EXIT) != kura_abi.OK { b.ok = false }
-    let _ = inv.delete(server.S_CNODE, SLOT_FAULT)
-    if inv.mint(server.S_CNODE, SLOT_FAULT, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
-    if inv.tcb_configure(tcb, SLOT_FAULT, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
+    let fault = b.take()
+    if inv.mint(server.S_CNODE, fault, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
+    if inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
     if inv.tcb_set_priority(tcb, server.S_TCB, prio, prio) != kura_abi.OK { b.ok = false }
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { b.ok = false }
-    if !b.ok { cleanup(); return None }
-    if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { cleanup(); return None }
-    // SAFETY: 単一スレッド
-    unsafe { BUSY = true }
+    if !b.ok { b.abort(); return None }
+    if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { b.abort(); return None }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
-    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: region_len, done: false, killed: false })
+    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: region_len, done: false, killed: false,
+        part: part, slots: std.mem.replace(&mut b.slots, Vec.new()), region_va: region_va })
 }
 
 /// 子プロセスを動かして、終わるのを待つ（start と poll をまとめたもの）
@@ -306,7 +393,7 @@ pub fn run(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: 
     loop { match r.poll(100000000) { Some(o) => return Some(o), None => {} } }
 }
 
-/// 動いている子プロセス（同時に 1 つだけ：子のオブジェクトは決まった CSpace の欄と子プロセス用の Untyped から作るため）
+/// 動いている子プロセス（区画 part を使い、CSpace の欄 slots にケイパビリティを置く）
 pub struct Running {
     tcb: u64
     ep: u64
@@ -318,15 +405,13 @@ pub struct Running {
     region_len: u64
     done: bool
     killed: bool
+    part: u64
+    slots: Vec[u64]
+    region_va: u64
 }
 
-static mut BUSY: bool = false
-
-/// 子プロセスが動いているか（そのあいだ start は None を返す）
-pub fn busy() -> bool {
-    // SAFETY: 単一スレッド
-    unsafe { BUSY }
-}
+/// 空いている区画がないか（そのあいだ start は None を返す）
+pub fn busy() -> bool { running() >= ensure_parts() }
 
 impl Running {
     /// 子の要求（ソケットの操作）に答え、終わっていれば結果を返す。wait_ns のあいだ待つ（0 なら待たない）
@@ -346,7 +431,7 @@ impl Running {
             }
             if r.badge() == BADGE_EXIT && r.label() >= L_SOCKET && r.label() <= L_RESOLVE {
                 // 子のソケットの操作を、自分のネットワークで代わりに行う
-                let out = self.proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], PARENT_REGION_VA + self.region_len - MAILBOX)
+                let out = self.proxy.handle(r.label(), [r.mr(0), r.mr(1), r.mr(2), r.mr(3)], self.region_va + self.region_len - MAILBOX)
                 let _ = sys.reply(self.reply, 0, 4, out)
                 continue
             }
@@ -363,7 +448,7 @@ impl Running {
             }
             if r.badge() == BADGE_EXIT {
                 let _ = inv.tcb_suspend(self.tcb)
-                let o = match read_outcome(&self.share) { Some(o) => o, None => Outcome { status: 125, out: Vec.new(), err: Vec.new(), timed_out: false } }
+                let o = match read_outcome(&self.share, self.region_va) { Some(o) => o, None => Outcome { status: 125, out: Vec.new(), err: Vec.new(), timed_out: false } }
                 return Some(self.finish(o))
             }
         }
@@ -380,10 +465,9 @@ impl Running {
         let _ = inv.tcb_suspend(self.tcb)
         for fd in self.proxy.fds.iter() { let _ = kura_rt.sock.p_close(*fd) }
         self.proxy.fds = Vec.new()
-        cleanup()
+        cleanup(self.part, &self.slots)
+        self.slots = Vec.new()
         self.done = true
-        // SAFETY: 単一スレッド
-        unsafe { BUSY = false }
         o
     }
 }
@@ -627,8 +711,8 @@ impl NetProxy {
 }
 
 /// 子が書いた結果を読み、共有したディレクトリの中身を置き換える
-fn read_outcome(share: &Vec[String]) -> Option[Outcome] {
-    let mut r = Reader.new(PARENT_REGION_VA, REGION_FRAMES * 2097152)
+fn read_outcome(share: &Vec[String], region_va: u64) -> Option[Outcome] {
+    let mut r = Reader.new(region_va, REGION_FRAMES * 2097152)
     if r.u64()? != MAGIC_OUT { return None }
     let status = r.u64()? as i32
     let out = r.bytes()?
@@ -649,13 +733,23 @@ fn read_outcome(share: &Vec[String]) -> Option[Outcome] {
     Some(Outcome { status: status, out: out, err: err, timed_out: false })
 }
 
-/// 子のオブジェクトをすべて消す（子プロセス用の Untyped を revoke すると、そこから作ったものがすべて消え、自分の空間の写しも外れる）
-fn cleanup() {
+/// 子のオブジェクトをすべて消す（区画の Untyped を revoke すると、そこから作ったものがすべて消え、自分の空間の写しも外れる）。
+/// 欄と区画を空きに戻す
+fn cleanup(part: u64, slots: &Vec[u64]) {
     let _ = inv.delete(server.S_CNODE, SLOT_TMP)
-    let _ = inv.delete(server.S_CNODE, SLOT_FAULT)
-    let _ = inv.revoke(server.S_CNODE, server.S_SPAWN_UNTYPED)
-    let mut s = SLOT_FIRST
-    while s < SLOT_END { let _ = inv.delete(server.S_CNODE, s); s += 1 }
+    let _ = inv.delete(server.S_CNODE, SLOT_SPARE)
+    let _ = inv.revoke(server.S_CNODE, SLOT_PART + part)
+    for s in slots.iter() { let _ = inv.delete(server.S_CNODE, *s); free_slot(*s) }
+    // SAFETY: 単一スレッド
+    unsafe { PART_BUSY[part as usize] = false }
+}
+
+/// 子のヒープの枚数を区画に収まるように減らす（スタック・共有領域・ELF とページ表の分を残す）
+pub fn fit_heap(frames: u64, part_bits: u64) -> u64 {
+    let total = (1u64 << part_bits) / 2097152
+    let fixed = CHILD_STACK_FRAMES + REGION_FRAMES + 2
+    let max = if total > fixed + 1 { total - fixed } else { 1 }
+    if frames > max { max } else { frames }
 }
 
 // ---------------- 子の側 ----------------

@@ -189,7 +189,7 @@ impl Command {
 /// Command.start が起動できなかった理由
 @derive(Debug, Clone, Copy, Eq)
 pub enum StartError {
-    /// 同時に動かせる子プロセスの数を超えた（Kura では 1 つずつ）。後でやり直せる
+    /// 同時に動かせる子プロセスの数を超えた（Kura では spawn_mib に応じて最大 4 つ）。後でやり直せる
     Busy
     /// 起動できなかった
     Failed

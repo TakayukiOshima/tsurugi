@@ -344,35 +344,44 @@ fn take_limits() -> std.process.Limits {
     unsafe { let l = PENDING_LIMITS; PENDING_LIMITS = std.process.Limits.none(); l }
 }
 
-/// 待たない子プロセス（std.process.Command.start）。Kura では同時に 1 つだけで、動いているあいだは -2（あとでやり直す）
-static mut RUNNING: u64 = 0
+/// 待たない子プロセス（std.process.Command.start）。Kura では同時に spawn.capacity() 個まで（最大 4）で、
+/// 空きがなければ -2（あとでやり直す）。番号は表の位置 + 1
+static mut RUNNING: [4]u64 = [0; 4]
+
+fn running_at(h: i64) -> Option[*mut kura_rt.spawn.Running] {
+    if h < 1 || h > 4 { return None }
+    // SAFETY: 単一スレッド
+    let p = unsafe { RUNNING[(h - 1) as usize] }
+    if p == 0 { None } else { Some(p as *mut kura_rt.spawn.Running) }
+}
 
 @export
 extern "C" fn tsr_proc_start(argv: *const u8, argv_len: usize, argc: usize, cwd: *const u8, cwd_len: usize, env: *const u8, env_len: usize, envc: usize, inp: *const u8, in_len: usize, timeout_ms: u64) -> i64 {
     let _ = argc
     let _ = envc
     // SAFETY: 単一スレッド
-    if unsafe { RUNNING != 0 } || kura_rt.spawn.busy() { return -2 }
+    let free = unsafe { let mut k = 0usize; while k < 4 && RUNNING[k] != 0 { k += 1 }; k }
+    if free >= 4 || kura_rt.spawn.busy() { return -2 }
     let lim = take_limits()
     let l = match launch(argv, argv_len, cwd, cwd_len, env, env_len, inp, in_len) { Some(l) => l, None => return -1 }
     let r = match kura_rt.spawn.start(l.args[0].as_str(), &l.args, &l.env, l.dir.as_str(), l.input.as_slice(), timeout_ms, l.net, lim) { Some(r) => r, None => return -1 }
     // SAFETY: 単一スレッド。tsr_proc_poll が終わったときに Box に戻して捨てる
-    unsafe { RUNNING = std.boxed.Box.into_raw(std.boxed.Box.new(r)) as u64 }
-    1
+    unsafe { RUNNING[free] = std.boxed.Box.into_raw(std.boxed.Box.new(r)) as u64 }
+    (free + 1) as i64
 }
 
 @export
 extern "C" fn tsr_proc_poll(h: i64, wait_ms: i32, res: *mut i32, out: *mut *mut u8, out_len: *mut usize, err: *mut *mut u8, err_len: *mut usize) -> i32 {
-    // SAFETY: 単一スレッド。RUNNING は tsr_proc_start が作った Box
+    let p = match running_at(h) { Some(p) => p, None => return -1 }
+    // SAFETY: 単一スレッド。RUNNING の要素は tsr_proc_start が作った Box
     unsafe {
-        if h != 1 || RUNNING == 0 { return -1 }
-        let r = &mut *(RUNNING as *mut kura_rt.spawn.Running)
+        let r = &mut *p
         let w = if wait_ms <= 0 { 0u64 } else { wait_ms as u64 * 1000000 }
         match r.poll(w) {
             Some(o) => {
                 put_outcome(&o, res, out, out_len, err, err_len)
-                let _ = std.boxed.Box.from_raw(RUNNING as *mut kura_rt.spawn.Running)
-                RUNNING = 0
+                let _ = std.boxed.Box.from_raw(p)
+                RUNNING[(h - 1) as usize] = 0
                 1
             }
             None => 0,
@@ -382,11 +391,9 @@ extern "C" fn tsr_proc_poll(h: i64, wait_ms: i32, res: *mut i32, out: *mut *mut 
 
 @export
 extern "C" fn tsr_proc_kill(h: i64) -> i32 {
-    // SAFETY: 単一スレッド
-    unsafe {
-        if h != 1 || RUNNING == 0 { return -1 }
-        (&mut *(RUNNING as *mut kura_rt.spawn.Running)).kill()
-    }
+    let p = match running_at(h) { Some(p) => p, None => return -1 }
+    // SAFETY: 単一スレッド。RUNNING の要素は tsr_proc_start が作った Box
+    unsafe { (&mut *p).kill() }
     0
 }
 

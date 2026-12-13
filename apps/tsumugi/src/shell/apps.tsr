@@ -136,7 +136,7 @@ impl Runtime {
 
     /// 操作の呼出しを始めて呼出し番号を返す（待たない）。呼出しごとに権限を再確認する（基本設計書 5.4 の 6）。
     /// 同じアプリの呼出しは順に 1 つずつ（データ領域を共有するため）、同時に動かすのは MAX_RUNNING まで。
-    /// それを超える分や、OS が今は起動できない場合（Kura は子プロセスを 1 つずつ動かす）は順番待ちにする
+    /// それを超える分や、OS が今は起動できない場合（Kura は子プロセス用のメモリに応じて同時に最大 4 つ）は順番待ちにする
     pub fn start(&mut self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[u64, Error] {
         let c = self.prepare(app, op, args)?
         self.next_id += 1

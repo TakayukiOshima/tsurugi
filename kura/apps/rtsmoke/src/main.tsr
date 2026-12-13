@@ -58,6 +58,44 @@ fn tpm_test() {
     }
 }
 
+/// 子プロセスを同時に動かす（policy の spawn_mib = 128 で 2 つの区画）：2 つが並んで動き、3 つ目は空くまで Busy。
+/// それぞれの作業ディレクトリの変更が戻り、終わった区画を次の子が使い直せる
+fn concurrent_children() {
+    let _ = std.fs.create_dir_all("/w1")
+    let _ = std.fs.create_dir_all("/w2")
+    let _ = std.fs.create_dir_all("/w3")
+    let t0 = std.time.unix_ms()
+    let mut a = std.process.Command.new("/bin/rtchild").args(&["sleep", "1500", "one"]).current_dir("/w1").timeout_ms(30000).start()
+    let mut b = std.process.Command.new("/bin/rtchild").args(&["sleep", "1500", "two"]).current_dir("/w2").timeout_ms(30000).start()
+    check("two children start together", a.is_ok() && b.is_ok())
+    let c = std.process.Command.new("/bin/rtchild").args(&["sleep", "10", "three"]).current_dir("/w3").start()
+    check("third child waits (busy)", match c { Err(e) => e == std.process.StartError.Busy, Ok(_) => false })
+    if a.is_err() || b.is_err() { return }
+    let mut pa = a.unwrap()
+    let mut pb = b.unwrap()
+    let mut oa: Option[std.process.Output] = None
+    let mut ob: Option[std.process.Output] = None
+    while oa.is_none() || ob.is_none() {
+        if oa.is_none() { oa = pa.poll(0) }
+        if ob.is_none() { ob = pb.poll(0) }
+        if std.time.unix_ms() > t0 + 30000 { break }
+        std.thread.sleep_ms(5)
+    }
+    let ms = std.time.unix_ms() - t0
+    println("RTSMOKE: two children (1.5 s each) took {} ms", ms)
+    let ok_a = match &oa { Some(o) => o.status == 3 && String.from_utf8_lossy(o.stdout.as_slice()).contains("slept one"), None => false }
+    let ok_b = match &ob { Some(o) => o.status == 3 && String.from_utf8_lossy(o.stdout.as_slice()).contains("slept two"), None => false }
+    check("concurrent children finish with their own output", ok_a && ok_b)
+    check("concurrent children run in parallel", ms < 2800)
+    check("concurrent children write their own directories", std.fs.read_to_string("/w1/tag.txt").unwrap_or(String.new()).as_str() == "one"
+        && std.fs.read_to_string("/w2/tag.txt").unwrap_or(String.new()).as_str() == "two")
+    // 1 つが動いているあいだに、待つ呼出し（output）も使える。終わった区画は使い直せる
+    let mut d = std.process.Command.new("/bin/rtchild").args(&["sleep", "300", "four"]).current_dir("/w3").start().unwrap()
+    let e = std.process.Command.new("/bin/rtchild").current_dir("/work").output()
+    check("blocking child while another runs", match &e { Ok(o) => o.status == 3, Err(_) => false })
+    check("partition is reused", d.wait().status == 3 && std.fs.read_to_string("/w3/tag.txt").unwrap_or(String.new()).as_str() == "four")
+}
+
 fn main() {
     tpm_test()
     if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }
@@ -211,6 +249,7 @@ fn main() {
     check("child cpu share", field(&capped, "budget-us=") * 4 <= field(&capped, "period-us=") + 4 && field(&free, "budget-us=") > field(&capped, "budget-us="))
     check("child low priority", field(&capped, "priority=") < field(&free, "priority="))
     check("child bandwidth limit", free.contains("bw=ok") && capped.contains("bw=ok") && field(&capped, "ms=") >= 1200 && field(&free, "ms=") < field(&capped, "ms="))
+    concurrent_children()
     threads()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
