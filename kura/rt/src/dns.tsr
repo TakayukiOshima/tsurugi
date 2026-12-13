@@ -1,5 +1,6 @@
 //! 名前の解決（DNS の A・AAAA レコード、UDP）。問い合わせ先は環境変数 KURA_DNS（"a.b.c.d"・"a.b.c.d:port"・"[v6]:port"、
 //! 既定は QEMU のユーザーモードネットワークの 10.0.2.3:53）。答えは TTL（最大 5 分）のあいだ覚えておく。
+//! 問い合わせる前に /etc/hosts（RAM のファイルシステムにあれば）を見る。
 //! 子プロセスは直接は問い合わせず、親に頼む（spawn.tsr。親は許された名前だけを引く）
 
 use kura_libos.sys
@@ -135,6 +136,35 @@ fn lookup(n: &str, qtype: u16) -> Vec[[16]u8] {
     result.unwrap_or(Vec.new())
 }
 
+/// /etc/hosts の書式（「アドレス 名前 別名…」、# 以降は注釈）から name のアドレスを引く（IPv6 を先に）
+pub fn hosts_lookup(text: &str, name: &str, want: u8) -> Vec[[16]u8] {
+    let mut v6 = Vec.new()
+    let mut v4 = Vec.new()
+    for line in text.lines() {
+        let l = match line.find("#") { Some(i) => line.slice(0, i), None => line }
+        let mut first = true
+        let mut addr: Option[[16]u8] = None
+        for tok in l.split_whitespace() {
+            if first { addr = ip.parse(tok); first = false; continue }
+            if normalize(tok).as_str() == name {
+                match addr {
+                    Some(a) => if ip.is_v4(&a) { if want != 6u8 && !v4.contains(&a) { v4.push(a) } } else { if want != 4u8 && !v6.contains(&a) { v6.push(a) } },
+                    None => {}
+                }
+            }
+        }
+    }
+    for a in v4.iter() { v6.push(*a) }
+    v6
+}
+
+fn hosts(name: &str, want: u8) -> Vec[[16]u8] {
+    match kura_rt.fs.read("/etc/hosts") {
+        Some(b) => hosts_lookup(String.from_utf8_lossy(b.as_slice()).as_str(), name, want),
+        None => Vec.new(),
+    }
+}
+
 /// 名前からアドレスを引く（want：4 なら IPv4、6 なら IPv6、0 なら両方で IPv6 を先に）。アドレスの形ならそのまま
 pub fn resolve_all(name: &str, want: u8) -> Vec[[16]u8] {
     match ip.parse(name) { Some(a) => return Vec.from_slice(&[a]), None => {} }
@@ -145,6 +175,8 @@ pub fn resolve_all(name: &str, want: u8) -> Vec[[16]u8] {
         if want != 6u8 { out.push(ip.v4([127u8, 0u8, 0u8, 1u8])) }
         return out
     }
+    let h = hosts(n.as_str(), want)
+    if !h.is_empty() { return h }
     if want != 4u8 { for a in lookup(n.as_str(), 28u16).iter() { out.push(*a) } }
     if want != 6u8 { for a in lookup(n.as_str(), 1u16).iter() { out.push(*a) } }
     out

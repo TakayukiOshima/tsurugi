@@ -1435,6 +1435,28 @@ fn h3_interop_with_aioquic() {
         }
         None => {}
     }
+    // Alt-Svc（RFC 7838）：TCP の応答で HTTP/3 の代替を知り、次から HTTP/3 で送る。届かない代替は忘れて TCP に戻る
+    match std.env.var("H3_ALT_PORT") {
+        Some(ap) => {
+            let ab = format("https://localhost:{}", ap)
+            let r = p2p_core.http.Request.new("GET", format("{}/alt", ab).as_str()).send().unwrap()
+            assert(r.version.as_str() != "HTTP/3" && r.text().as_str() == "hello tcp")
+            let r = p2p_core.http.Request.new("GET", format("{}/alt", ab).as_str()).send().unwrap()
+            println("alt-svc: second request over {} {}", r.version, r.text())
+            assert(r.version.as_str() == "HTTP/3" && r.text().as_str() == "hello h3 alt")
+            let r = p2p_core.http.Request.new("GET", format("{}/alt", ab).as_str()).no_alt_svc().send().unwrap()
+            assert(r.version.as_str() != "HTTP/3")
+            // 別のオリジン：代替のポートには誰もいない
+            let db = format("https://localhost:{}", std.env.var("H3_ALT_DEAD_PORT").unwrap())
+            let r = p2p_core.http.Request.new("GET", format("{}/alt", db).as_str()).send().unwrap()
+            assert(r.text().as_str() == "dead tcp")
+            let t0 = std.time.unix_ms()
+            let r = p2p_core.http.Request.new("GET", format("{}/alt", db).as_str()).send().unwrap()
+            println("alt-svc: unreachable alternative fell back to {} in {} ms", r.version, std.time.unix_ms() - t0)
+            assert(r.version.as_str() != "HTTP/3" && r.text().as_str() == "dead tcp")
+        }
+        None => {}
+    }
     // Retry を求めるサーバ
     let r = p2p_core.http.Request.new("GET", format("https://localhost:{}/hello", rp).as_str()).http3().send().unwrap()
     assert(r.text().as_str() == "hello h3")

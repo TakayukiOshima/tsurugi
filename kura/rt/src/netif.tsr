@@ -13,6 +13,11 @@ pub fn configure(ip4: [4]u8, ip6: [16]u8, ll6: [16]u8) {
     // SAFETY: 起動時に 1 回だけ
     unsafe { HAVE_NET = true; LOCAL_IP = ip4; LOCAL_IP6 = ip6; LINK_IP6 = ll6 }
 }
+/// ルータ広告で決まった IPv6 のアドレスに変える
+pub fn set_ip6(ip6: [16]u8) {
+    // SAFETY: 単一スレッド
+    unsafe { LOCAL_IP6 = ip6 }
+}
 pub fn present() -> bool {
     // SAFETY: 読むだけ
     unsafe { HAVE_NET }

@@ -4,6 +4,8 @@
 //! （既定は QEMU のユーザーモードネットワークの 10.0.2.15 / 10.0.2.2 と fec0::2 のゲートウェイ）。IPv6 のアドレスの既定は、
 //! 接頭辞 KURA_PREFIX6（既定 fec0::、/64）に MAC から作る EUI-64 をつないだもの（SLAAC と同じ形）。
 //! リンクローカルのアドレス fe80::（MAC から作る EUI-64）も持つ。
+//! 起動時にルータ要請（RS）を送り、ルータ広告（RA）の接頭辞情報（A フラグ、/64）でアドレスを、送り元でゲートウェイを決める
+//! （KURA_IP6・KURA_GATEWAY6 を指定したときは、そちらを使う）。
 //!
 //!
 //! フレームの出し入れには 2 つの形がある：
@@ -52,6 +54,12 @@ struct Nic {
 }
 
 static mut NIC: u64 = 0
+
+/// KURA_IP6・KURA_GATEWAY6 で固定したか（固定ならルータ広告で変えない）
+static mut IP6_FIXED: bool = false
+static mut GW6_FIXED: bool = false
+/// ルータ広告でアドレスを決めたか
+static mut RA_DONE: bool = false
 
 fn nic() -> &'static mut Nic {
     // SAFETY: init で設定済み。単一スレッド
@@ -193,7 +201,9 @@ fn start_stack(what: &str) {
     let mut ip6 = env_ip6("KURA_PREFIX6", "fec0::")
     let mut k = 8usize
     while k < 16 { ip6[k] = ll6[k]; k += 1 }
-    match std.env.var("KURA_IP6") { Some(v) => match ip.parse(v.as_str()) { Some(a) => if !ip.is_v4(&a) { ip6 = a }, None => {} }, None => {} }
+    match std.env.var("KURA_IP6") { Some(v) => match ip.parse(v.as_str()) { Some(a) => if !ip.is_v4(&a) { ip6 = a; unsafe { IP6_FIXED = true } }, None => {} }, None => {} }
+    // SAFETY: 起動時に 1 回だけ
+    if std.env.var("KURA_GATEWAY6").is_some() { unsafe { GW6_FIXED = true } }
     let n = nic()
     n.ip = ip4
     n.gw = gw
@@ -213,6 +223,83 @@ fn start_stack(what: &str) {
     // ゲートウェイの MAC を先に調べる
     arp_request(gw)
     neighbor_solicit(gw6)
+    router_solicit()
+}
+
+/// ルータ要請（RS）：全ルータ（ff02::2）に送る
+fn router_solicit() {
+    let n = nic()
+    let dst = [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    let mut b = Vec.from_slice(&[133u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8])
+    b.extend_from_slice(&n.mac)
+    let src = n.ll6
+    icmp6(&src, &dst, &mut b)
+    let pkt = ip6_packet(&src, &dst, 58u8, 255u8, b.as_slice())
+    let f = eth(&mac_of6(&dst).unwrap(), 34525u16, pkt.as_slice())
+    send_frame(f.as_slice())
+}
+
+/// ルータ広告の選択肢から、自動設定してよい /64 の接頭辞（A フラグ、有効期間が 0 でない）を探す
+pub fn ra_prefix(opts: &[]u8) -> Option[[8]u8] {
+    let mut i = 0usize
+    while i + 2 <= opts.len() {
+        let l = (opts[i + 1] as usize) * 8
+        if l == 0 || i + l > opts.len() { return None }
+        if opts[i] == 3u8 && l == 32 {
+            let plen = opts[i + 2]
+            let auto = opts[i + 3] & 64u8 != 0u8
+            let valid = ((opts[i + 4] as u32) << 24) | ((opts[i + 5] as u32) << 16) | ((opts[i + 6] as u32) << 8) | (opts[i + 7] as u32)
+            if plen == 64u8 && auto && valid != 0u32 {
+                let mut p = [0u8; 8]
+                let mut k = 0usize
+                while k < 8 { p[k] = opts[i + 16 + k]; k += 1 }
+                // リンクローカル・マルチキャストの接頭辞は使わない
+                if !(p[0] == 254u8 && (p[1] & 192u8) == 128u8) && p[0] != 255u8 { return Some(p) }
+            }
+        }
+        i += l
+    }
+    None
+}
+
+/// ルータ広告（RA）：接頭辞からアドレスを、送り元（ルータの寿命が 0 でなければ）からゲートウェイを決める
+fn router_advert(src: &[16]u8, body: &[]u8) {
+    if body.len() < 16 || !ip.is_link_local(src) || body[1] != 0u8 { return }
+    let n = nic()
+    let opts = &body[16..body.len()]
+    match ll_option(opts, 1u8) { Some(m) => learn6(*src, m), None => {} }
+    let lifetime = ((body[6] as u16) << 8) | (body[7] as u16)
+    let mut changed = false
+    // SAFETY: 単一スレッド
+    if lifetime != 0u16 && !unsafe { GW6_FIXED } && n.gw6 != *src { n.gw6 = *src; changed = true }
+    if !unsafe { IP6_FIXED } {
+        match ra_prefix(opts) {
+            Some(p) => {
+                let mut a = n.ll6
+                let mut k = 0usize
+                while k < 8 { a[k] = p[k]; k += 1 }
+                if a != n.ip6 { n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true }
+            }
+            None => {}
+        }
+    }
+    // SAFETY: 単一スレッド
+    if changed || !unsafe { RA_DONE } {
+        unsafe { RA_DONE = true }
+        io.puts("kura_rt: ipv6 router advertisement: ip6 ")
+        io.puts(ip.fmt(&n.ip6).as_str())
+        io.puts(" gateway ")
+        io.puts(ip.fmt(&n.gw6).as_str())
+        io.puts("\n")
+    }
+}
+
+/// ルータ広告で決まった IPv6 のアドレスとゲートウェイ（まだなら None）と、ゲートウェイの MAC を知っているか
+pub fn ipv6_router() -> Option[([16]u8, [16]u8, bool)] {
+    // SAFETY: 読むだけ
+    if !kura_rt.netif.present() || !unsafe { RA_DONE } { return None }
+    let n = nic()
+    Some((n.ip6, n.gw6, mac_of6(&n.gw6).is_some()))
 }
 
 pub fn fmt_mac(mac: &[6]u8) -> String {
@@ -491,6 +578,8 @@ fn handle6(p: &[]u8) {
             i = 0
             while i < 16 { t[i] = body[8 + i]; i += 1 }
             match ll_option(&body[24..body.len()], 2u8) { Some(m) => learn6(t, m), None => {} }
+        } else if ty == 134u8 && p[7] == 255u8 {
+            router_advert(&src, body)
         } else if ty == 128u8 && mine {
             // エコー要求：同じ中身で答える
             let mut b = Vec.from_slice(body)

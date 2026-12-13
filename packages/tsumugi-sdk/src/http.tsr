@@ -1,5 +1,5 @@
 //! HTTP（net 権限）：http と https（TLS 1.3、証明書を確かめる。サーバが ALPN で h2 を選べば HTTP/2、`.http3()` なら QUIC の HTTP/3。
-//! `Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
+//! 前の応答の Alt-Svc で HTTP/3 が使えると分かったサーバには、次から HTTP/3 で送る。`Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
 //! 宛先の名前は `@permission(net(host = "…"))` に書いたものだけ（Kura では転送先も親が検査する）
 //!
 //! ```

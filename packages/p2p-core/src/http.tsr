@@ -113,11 +113,13 @@ pub struct Request {
     pub http2: bool
     /// https を HTTP/3（QUIC）で送るか（既定は false。サーバが HTTP/3 に対応していると分かっているとき）
     pub http3: bool
+    /// 以前の応答の Alt-Svc（RFC 7838）で HTTP/3 が使えると分かっていれば HTTP/3 で送り、だめなら TCP に戻すか（既定は true）
+    pub alt_svc: bool
 }
 
 impl Request {
     pub fn new(method: &str, url: &str) -> Request {
-        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5, http2: true, http3: false }
+        Request { method: String.from(method), url: String.from(url), headers: Vec.new(), body: Vec.new(), timeout_ms: 30000, max_redirects: 5, http2: true, http3: false, alt_svc: true }
     }
     pub fn header(mut self, name: &str, value: &str) -> Request { self.headers.push((String.from(name), String.from(value))); self }
     pub fn body(mut self, b: &[]u8) -> Request { self.body = Vec.from_slice(b); self }
@@ -126,6 +128,8 @@ impl Request {
     pub fn http1_only(mut self) -> Request { self.http2 = false; self }
     /// https を HTTP/3（QUIC、UDP）で送る
     pub fn http3(mut self) -> Request { self.http3 = true; self }
+    /// Alt-Svc を使わない（いつも TCP。`.http3()` なら HTTP/3）
+    pub fn no_alt_svc(mut self) -> Request { self.alt_svc = false; self }
 
     /// 送って応答を受け取る（転送をたどる）
     pub fn send(&self) -> Result[Response, String] {
@@ -134,8 +138,24 @@ impl Request {
         let mut body = self.body.clone()
         let mut n = 0u32
         loop {
+            let alt = if url.https && !self.http3 && self.alt_svc { alt_h3(&url) } else { None }
             let mut r = if url.https && self.http3 { p2p_core.quic.request(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms)? }
-                else { once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)? }
+                else {
+                    match alt {
+                        Some(port) => {
+                            // Alt-Svc で知った HTTP/3 の代替（同じ名前・別のポート）。届かなければ忘れて TCP で送り直す
+                            let mut u3 = url.clone()
+                            u3.port = port
+                            let t = if self.timeout_ms > ALT_TIMEOUT_MS { ALT_TIMEOUT_MS } else { self.timeout_ms }
+                            match p2p_core.quic.request(&u3, method.as_str(), &self.headers, body.as_slice(), t) {
+                                Ok(r) => r,
+                                Err(_) => { alt_forget(&url); once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)? }
+                            }
+                        }
+                        None => once(&url, method.as_str(), &self.headers, body.as_slice(), self.timeout_ms, self.http2)?,
+                    }
+                }
+            if url.https && self.alt_svc && r.version.as_str() != "HTTP/3" { match r.header("alt-svc") { Some(v) => alt_record(&url, v.as_str()), None => {} } }
             let s = r.status
             if (s == 301u16 || s == 302u16 || s == 303u16 || s == 307u16 || s == 308u16) && n < self.max_redirects {
                 let loc = match r.header("location") { Some(l) => l, None => return Ok(r) }
@@ -151,6 +171,83 @@ impl Request {
             return Ok(r)
         }
     }
+}
+
+// ---------------- Alt-Svc（RFC 7838） ----------------
+
+/// Alt-Svc の HTTP/3 を試すときの時間の上限（届かなければ TCP に戻す）
+const ALT_TIMEOUT_MS: u64 = 5000
+/// 覚える期間の上限（秒）と、覚える数の上限
+const ALT_MAX_AGE: u64 = 7 * 86400
+const ALT_MAX: usize = 64
+
+/// 覚えている HTTP/3 の代替：(オリジン "名前:ポート", HTTP/3 のポート, 期限 ms)。プロセスの中で共有する（同時に複数のスレッドからは使わない）
+struct AltCache { entries: Vec[(String, u16, u64)] }
+
+static mut ALT: usize = 0
+
+fn alt_cache() -> &'static mut AltCache {
+    // SAFETY: 初回に作り、プロセスが終わるまで残す
+    unsafe {
+        if ALT == 0 { ALT = std.boxed.Box.into_raw(std.boxed.Box.new(AltCache { entries: Vec.new() })) as usize }
+        &mut *(ALT as *mut AltCache)
+    }
+}
+
+/// Alt-Svc の値から、同じ名前の HTTP/3（h3）の代替のポートと有効期間（秒、ma。既定 24 時間）を取り出す。
+/// "clear" は (0, 0)。別の名前への代替（"other.example:443"）は、証明書の名前が変わるため使わない
+pub fn parse_alt_svc(v: &str) -> Option[(u16, u64)] {
+    let t = v.trim()
+    if t == "clear" { return Some((0u16, 0)) }
+    for alt in t.split(",") {
+        let mut first = true
+        let mut port = 0u16
+        let mut ma = 86400u64
+        for part in alt.split(";") {
+            let p = part.trim()
+            let eq = match p.find("=") { Some(i) => i, None => { first = false; continue } }
+            let k = p.slice(0, eq).trim()
+            let mut val = p.slice(eq + 1, p.len()).trim()
+            if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") { val = val.slice(1, val.len() - 1) }
+            if first {
+                first = false
+                if k != "h3" || !val.starts_with(":") { port = 0u16; break }
+                port = val.slice(1, val.len()).parse[u16]().unwrap_or(0u16)
+            } else if k == "ma" {
+                ma = val.parse[u64]().unwrap_or(86400)
+            }
+        }
+        if port != 0u16 { return Some((port, if ma > ALT_MAX_AGE { ALT_MAX_AGE } else { ma })) }
+    }
+    None
+}
+
+/// url のオリジンに、使える HTTP/3 の代替があればそのポート
+pub fn alt_h3(url: &Url) -> Option[u16] {
+    let o = url.target()
+    let now = std.time.unix_ms()
+    for e in alt_cache().entries.iter() { if e.0 == o && e.2 > now { return Some(e.1) } }
+    None
+}
+
+/// 応答の Alt-Svc を覚える（clear・ma=0 なら忘れる）
+pub fn alt_record(url: &Url, value: &str) {
+    match parse_alt_svc(value) {
+        Some((port, ma)) => {
+            alt_forget(url)
+            if port == 0u16 || ma == 0 { return }
+            let c = alt_cache()
+            if c.entries.len() >= ALT_MAX { let _ = c.entries.remove(0) }
+            c.entries.push((url.target(), port, std.time.unix_ms() + ma * 1000))
+        }
+        None => {}
+    }
+}
+
+/// url のオリジンの代替を忘れる
+pub fn alt_forget(url: &Url) {
+    let o = url.target()
+    alt_cache().entries.retain(|e| e.0 != o)
 }
 
 pub fn get(url: &str) -> Result[Response, String] { Request.new("GET", url).send() }
@@ -470,4 +567,21 @@ fn http_interop_with_python() {
     assert(r.status == 200u16 && r.url.starts_with("https://") && r.text().as_str() == "hello")
     assert(get(format("{}/tohttp", sbase).as_str()).unwrap_err().as_str() == "redirect-to-insecure-http")
     assert(get(format("https://127.0.0.1:{}/hello", sp).as_str()).unwrap_err().as_str() == "certificate:name-mismatch")
+}
+
+@test
+fn alt_svc_header() {
+    assert(parse_alt_svc("h3=\":443\"; ma=3600") == Some((443u16, 3600)))
+    assert(parse_alt_svc("h3-29=\":443\", h3=\":8443\"") == Some((8443u16, 86400)))
+    assert(parse_alt_svc("h2=\":443\"") == None)
+    // 別の名前への代替は使わない
+    assert(parse_alt_svc("h3=\"other.example:443\"") == None)
+    assert(parse_alt_svc("clear") == Some((0u16, 0)))
+    assert(parse_alt_svc("h3=\":443\"; ma=999999999") == Some((443u16, 7 * 86400)))
+    let u = Url.parse("https://example.test:8443/x").unwrap()
+    alt_record(&u, "h3=\":9443\"")
+    assert(alt_h3(&u) == Some(9443u16))
+    assert(alt_h3(&Url.parse("https://example.test/x").unwrap()) == None)
+    alt_record(&u, "clear")
+    assert(alt_h3(&u) == None)
 }

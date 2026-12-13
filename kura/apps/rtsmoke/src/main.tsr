@@ -108,6 +108,22 @@ fn main() {
     check("ipv6 cannot reach an ipv4-only listener", TcpStream.connect(&Addr.V6(SocketAddr6.localhost(l.local.port())), 2000).is_none())
     let aaaa = p2p_core.platform.resolve_all("localhost")
     check("localhost resolves to ::1 and 127.0.0.1", aaaa.len() == 2 && aaaa[0].is_v6() && !aaaa[1].is_v6())
+    // /etc/hosts（DNS より先に見る。大文字・小文字は区別しない）
+    let hs = p2p_core.platform.resolve_all("kura-hosts.test")
+    let al = p2p_core.platform.resolve_all("alias.TEST.")
+    println("RTSMOKE: /etc/hosts kura-hosts.test -> {} address(es), alias.test -> {}", hs.len(), al.len())
+    check("/etc/hosts names resolve", hs.len() == 2 && hs[0].is_v6() && !hs[1].is_v6() && al.len() == 1 && !al[0].is_v6())
+    // IPv6 のルータ広告（RA）：QEMU が広告する接頭辞（fd00:6b75:7261::/64）からアドレスを作り、ゲートウェイの MAC を近隣探索で知る
+    let t0 = std.time.unix_ms()
+    let mut ra = kura_rt.netclient.ipv6_router()
+    while (ra.is_none() || !ra.unwrap().2) && std.time.unix_ms() - t0 < 10000 { kura_rt.netclient.wait(50_000_000); ra = kura_rt.netclient.ipv6_router() }
+    match ra {
+        Some(r) => {
+            println("RTSMOKE: ipv6 from router advertisement {} gateway {} gateway-mac {}", kura_rt.ip.fmt(&r.0), kura_rt.ip.fmt(&r.1), r.2)
+            check("ipv6 address from router advertisement", r.0[0] == 253u8 && r.0[1] == 0u8 && r.0[2] == 107u8 && r.0[3] == 117u8 && r.0[4] == 114u8 && r.0[5] == 97u8 && r.2)
+        }
+        None => check("ipv6 address from router advertisement", false),
+    }
     // 子の TCP：子の中の折り返しは使えるが、親の待受けには接続できない
     let t1 = std.process.Command.new("/bin/rtchild").args(&["tcp", format("{}", l.local.port()).as_str()]).env("KURA_NET", "*").current_dir("/work").timeout_ms(60000).output().unwrap()
     let tt = String.from_utf8_lossy(t1.stdout.as_slice())
