@@ -3,6 +3,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
+use kura_kernel.mm.iommu
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, Tcb, cte, tcb}
 use kura_kernel.object.cdt
@@ -299,8 +300,17 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => kura_abi.OK
-        // IOMMU（VT-d）はこの試作版では未対応：DMA 範囲の設定は拒否する
-        (kura_abi.OBJ_IO_SPACE, _) => kura_abi.E_ILLEGAL_OPERATION
+        // IOMMU（VT-d）：Frame をデバイスの DMA の範囲に写す（MR0 = IOVA、MR1 = MAP_R / MAP_RW）。IOMMU がなければ拒否する
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => {
+            let f = cte(extra[0]).cap.dup()
+            if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            if a1 != kura_abi.MAP_R && a1 != kura_abi.MAP_RW { return kura_abi.E_INVALID_ARGUMENT }
+            if a1 == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
+            let e = iommu.map(f.obj(), 1u64 << f.size_bits(), a0, a1 == kura_abi.MAP_RW)
+            if e == kura_abi.OK { cte(extra[0]).cap.w1 = (a0 & !0xFFF) | iommu.IO_ASID }
+            e
+        }
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => iommu.unmap_page(a0)
         _ => kura_abi.E_ILLEGAL_OPERATION
     }
 }

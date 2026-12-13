@@ -28,6 +28,8 @@ const CAP_ROOT: u64 = server.S_POLICY_CAPS + 4
 const CAP_AUDIT_Q: u64 = server.S_POLICY_CAPS + 5
 
 static mut NEXT: u64 = server.S_FREE
+/// T-12 で CPU 用に写そうとする位置（写せないことを確かめる）
+const IO_TEST_VA: u64 = 0x0000_6100_0000_0000
 static mut FAILS: u64 = 0
 static mut PT_VA_DONE: [8]u64 = [0; 8]
 
@@ -246,6 +248,43 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(el / 1000)
     io.puts(" us\n")
     result("T-11", rt2.err() == kura_abi.E_TIMEOUT && el >= 9_000_000 && el < 200_000_000, kura_abi.error_name(rt2.err()))
+
+    // T-12：IOMMU（VT-d）の IOSpace。Frame をデバイスの DMA の範囲に写す。1 つのケイパビリティで写せるのは 1 か所、
+    // 同じ IOVA に二重には写せない、DMA 用に写したケイパビリティは CPU 用には写せない、消せば DMA の範囲から外れる
+    let iof = new_obj(kura_abi.OBJ_FRAME, 12)
+    let iopa = match inv.frame_address(iof) { Some(x) => x, None => 0 }
+    let iosp = server.S_IO_SPACE
+    let ca = slot()
+    let _ = inv.copy(CN, ca, CN, iof, kura_abi.R_ALL)
+    let m1 = inv.io_map_dma(iosp, ca, iopa, kura_abi.MAP_RW)
+    let m2 = inv.io_map_dma(iosp, ca, iopa + 0x1000_0000, kura_abi.MAP_RW)
+    let cb = slot()
+    let _ = inv.copy(CN, cb, CN, iof, kura_abi.R_ALL)
+    let m3 = inv.io_map_dma(iosp, cb, iopa, kura_abi.MAP_RW)
+    let m4 = inv.io_map_dma(iosp, cb, iopa + 8, kura_abi.MAP_RW)
+    let m5 = inv.frame_map(ca, VS, IO_TEST_VA, kura_abi.MAP_RW)
+    let ro = slot()
+    let _ = inv.mint(CN, ro, CN, iof, kura_abi.R_READ, 0)
+    let m6 = inv.io_map_dma(iosp, ro, iopa + 0x2000_0000, kura_abi.MAP_RW)
+    let d1 = inv.delete(CN, ca)
+    let m7 = inv.io_map_dma(iosp, cb, iopa, kura_abi.MAP_R)
+    let m8 = inv.io_unmap_dma(iosp, iopa)
+    let ok12 = m1 == kura_abi.OK && m2 == kura_abi.E_ILLEGAL_OPERATION && m3 == kura_abi.E_DELETE_FIRST && m4 == kura_abi.E_ALIGNMENT
+    let ok12b = m5 == kura_abi.E_ILLEGAL_OPERATION && m6 == kura_abi.E_PERMISSION_DENIED && d1 == kura_abi.OK && m7 == kura_abi.OK && m8 == kura_abi.OK
+    io.puts("KTEST: T-12 map ")
+    io.puts(kura_abi.error_name(m1))
+    io.puts(", twice ")
+    io.puts(kura_abi.error_name(m2))
+    io.puts(", same iova ")
+    io.puts(kura_abi.error_name(m3))
+    io.puts(", cpu map ")
+    io.puts(kura_abi.error_name(m5))
+    io.puts(", read-only cap ")
+    io.puts(kura_abi.error_name(m6))
+    io.puts(", after delete ")
+    io.puts(kura_abi.error_name(m7))
+    io.puts("\n")
+    result("T-12", ok12 && ok12b, "IOMMU: DMA only to registered frames, one mapping per capability, removed on delete")
 
     // T-08：予算 1 ms / 周期 10 ms のスレッドが（より高い優先度で）無限ループしても、他のスレッドは動き続ける
     let base = busy_ns(100_000_000)

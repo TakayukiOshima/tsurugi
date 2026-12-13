@@ -24,6 +24,8 @@ PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "s
             ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
 BASE = [p for p in PROGRAMS if p[0] != "ktest.elf"]
+# virtio の PCI デバイスの指定。iommu_platform=on で、デバイスの DMA も IOMMU（intel-iommu）を通す
+VIRTIO = "disable-legacy=on,iommu_platform=on"
 # 構成（--profile）：(initrd に入れるプログラム, その他のファイル [(名前, パス)], メモリ（MiB）, QEMU への追加の指定)
 PROFILES = {
     "test": (PROGRAMS, EXTRA, 512, []),
@@ -35,14 +37,14 @@ PROFILES = {
                  ("tsumugi.env", "profiles/tsumugi/tsumugi.env"), ("rootfs/tsumugi/core/consent", "profiles/tsumugi/consent"),
                  ("rootfs/tsumugi/script.txt", "profiles/tsumugi/script.txt")]
                 + ([("rootfs/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-certificates.crt")] if os.path.exists("/etc/ssl/certs/ca-certificates.crt") else []), 1024,
-                ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
+                ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
     # IPv6 の試験（tests/net6/run.py が 2 台を仮想の Ethernet でつないで起動する）
     "net6": (BASE + [("rtnet6.elf", "apps/rtnet6")], [("policy.toml", "profiles/net6/policy.toml"), ("rtnet6.env", "profiles/net6/rtnet6.env")], 512, []),
     "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke"), ("rootfs/bin/rtchild", "apps/rtchild")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
                ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt"), ("rootfs/etc/delete-me.txt", "profiles/smoke/hello.txt")], 1024,
               # virtio-net と virtio-blk を両方付ける（DMA の領域と子プロセスのページ表が同じ Untyped から取れることも確かめる）
-              ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]),
+              ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
 }
 PROFILE = "test"
 # 永続ディスク（virtio-blk）を付ける構成と大きさ（MiB）。build/<構成>-disk.img に作り、作り直さない（KURA_DISK で別のファイル）
@@ -138,20 +140,29 @@ def build(tamper=False):
     print("kura: image ready: kernel %d bytes, initrd %d bytes (%d files)" % (len(kimg), len(initrd), len(files)))
 
 
+
+
+def iommu_args():
+    """IOMMU（VT-d）。他の PCI デバイスより先に指定する。KURA_IOMMU=0 で付けない（比較のため）"""
+    if os.environ.get("KURA_IOMMU", "1") == "0":
+        return []
+    return ["-device", "intel-iommu,intremap=off,aw-bits=" + os.environ.get("KURA_IOMMU_AW", "48")]
+
+
 def qemu_cmd(extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
     _, _, mem, net = PROFILES[PROFILE]
     if net:
         extra = list(net) + list(extra)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", str(mem), "-nographic", "-no-reboot",
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max"] + iommu_args() + ["-m", str(mem), "-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
     img = disk_image()
     if img:
-        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0,disable-legacy=on"]
+        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0," + VIRTIO]
     if os.path.exists("/dev/kvm"):
         cmd[1:1] = ["-enable-kvm"]
     return cmd
@@ -222,6 +233,9 @@ def main():
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         ok = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
+        # IOMMU（既定で付ける）があれば、否定側の試験（登録していないページへの DMA が止まる）も行われたこと
+        if iommu_args():
+            ok = ok and "RTSMOKE: PASS iommu blocks device DMA" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":

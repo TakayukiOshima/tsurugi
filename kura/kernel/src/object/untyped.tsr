@@ -58,7 +58,7 @@ pub static mut NEXT_TCB_ID: u64 = 1
 fn free_asids() -> u64 {
     let mut n: u64 = 0
     let mut i: u64 = 1
-    while i < 4096 {
+    while i < 4095 {
         if vspace.asid_lookup(i) == 0 { n += 1 }
         i += 1
     }

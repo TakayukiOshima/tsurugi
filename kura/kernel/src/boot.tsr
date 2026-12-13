@@ -4,6 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.mm.kpti
+use kura_kernel.mm.iommu
 use kura_kernel.object.types
 use kura_kernel.object.types.{Cap, cte, tcb}
 use kura_kernel.object.cdt
@@ -112,6 +113,19 @@ fn rd64u(pa: u64) -> u64 { rd32(pa) | rd32(pa + 4) << 32 }
 
 /// ACPI の MCFG 表から、セグメント 0 の ECAM の物理アドレスを探す（なければ 0）
 fn find_ecam(rsdp: u64) -> u64 {
+    let t = find_table(rsdp, 0x4746_434D)   // "MCFG"
+    if t == 0 { return 0 }
+    let tl = rd32(t + 4)
+    let mut e: u64 = 44
+    while e + 16 <= tl {
+        if rd32(t + e + 8) & 0xFFFF == 0 { return rd64u(t + e) }
+        e += 16
+    }
+    0
+}
+
+/// RSDT/XSDT から署名 sig（4 文字を小さい順に並べた値）の ACPI 表を探す（なければ 0）
+fn find_table(rsdp: u64, sig: u64) -> u64 {
     if rsdp == 0 || rd32(rsdp) != 0x2044_5352 { return 0 }   // "RSD "
     let xsdt = if phys.rd8(rsdp + 15) >= 2 { rd64u(rsdp + 24) } else { 0 }
     let (table, width) = if xsdt != 0 { (xsdt, 8u64) } else { (rd32(rsdp + 16), 4u64) }
@@ -120,14 +134,7 @@ fn find_ecam(rsdp: u64) -> u64 {
     let mut off: u64 = 36
     while off + width <= len && off < 4096 {
         let t = if width == 8 { rd64u(table + off) } else { rd32(table + off) }
-        if t != 0 && rd32(t) == 0x4746_434D {   // "MCFG"
-            let tl = rd32(t + 4)
-            let mut e: u64 = 44
-            while e + 16 <= tl {
-                if rd32(t + e + 8) & 0xFFFF == 0 { return rd64u(t + e) }
-                e += 16
-            }
-        }
+        if t != 0 && rd32(t) == sig { return t }
         off += width
     }
     0
@@ -217,6 +224,17 @@ pub fn init(h: &Handoff) {
     bi.tsc_hz = h.tsc_hz
     bi.random_seed = h.random_seed
     bi.pcie_ecam = find_ecam(h.rsdp_phys)
+    // IOMMU（VT-d）：DMAR 表があれば DMA リマッピングを有効にし、root に IOSpace を渡す（デバイスサーバへ配る）
+    let dmar = find_table(h.rsdp_phys, 0x5241_4D44)   // "DMAR"
+    let drhd = iommu.drhd_base(dmar)
+    if iommu.init(drhd, h.kernel_virt, h.kernel_phys) {
+        console.puts("kura: IOMMU (VT-d) DMA remapping on\n")
+    } else {
+        console.puts("kura: IOMMU not found: device DMA is not restricted\n")
+    }
+    cte(cx.slot(kura_abi.SLOT_IO_SPACE)).cap = Cap.new(kura_abi.OBJ_IO_SPACE, kura_abi.R_ALL, 0, 0, 0)
+    cdt.init_root(cx.slot(kura_abi.SLOT_IO_SPACE))
+    bi.fixed_caps[6] = kura_abi.SLOT_IO_SPACE
     bi.ipc_buffer_vaddr = IPC_BUFFER_VA
     bi.bootinfo_vaddr = BOOTINFO_VA
 

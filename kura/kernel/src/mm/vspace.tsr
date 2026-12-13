@@ -3,6 +3,7 @@
 
 use kura_kernel.mm.phys
 use kura_kernel.mm.kpti
+use kura_kernel.mm.iommu
 use kura_kernel.object.types.{Cap, cte}
 use kura_kernel.arch.cpu
 use kura_abi
@@ -24,8 +25,9 @@ pub static mut ON_HW: bool = false
 pub static mut CURRENT_VSPACE: u64 = 0
 
 pub fn asid_alloc(vs: u64) -> u64 {
+    // 4095（iommu.IO_ASID）は IOSpace に写した Frame の印に使うので割り当てない
     let mut i: usize = 1
-    while i < 4096 {
+    while i < iommu.IO_ASID as usize {
         // SAFETY: ビッグカーネルロックの内側
         unsafe {
             if ASIDS[i] == 0 {
@@ -139,6 +141,12 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
     let vaddr = f.mapped_vaddr()
     let size: u64 = 1u64 << f.size_bits()
     let pa = f.obj()
+    if asid == iommu.IO_ASID {
+        // IOSpace（DMA）に写した Frame：IOMMU の表から外す
+        iommu.unmap(pa, size, vaddr)
+        cte(frame_slot).cap.w1 = 0
+        return kura_abi.OK
+    }
     let pml4 = asid_lookup(asid)
     if pml4 != 0 {
         let pdpt = next(pml4, vaddr, 4)

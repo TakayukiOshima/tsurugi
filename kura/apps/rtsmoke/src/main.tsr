@@ -129,6 +129,14 @@ fn main() {
     check("child cannot resolve other names", dns(Some("example.test"), "localhost").contains("dns localhost=none"))
     check("child without KURA_NET cannot resolve", dns(None, "localhost").contains("dns localhost=none"))
     persist()
+    // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
+    match kura_rt.blk.iommu_probe() {
+        Some((ok, st)) => {
+            println("RTSMOKE: iommu probe: virtio-blk read into an unregistered page, device status {:#x}", st as u64)
+            check("iommu blocks device DMA to an unregistered page", ok)
+        }
+        None => println("RTSMOKE: iommu probe skipped (no IOMMU or no local disk)")
+    }
     println("RTSMOKE: heap used {} KiB", kura_rt.heap.used_bytes() / 1024)
     println("RTSMOKE: DONE")
 }

@@ -52,6 +52,12 @@ pub fn sc_bind(sc: u64, tcb: u64) -> u64 { sys.call_caps(sc, kura_abi.L_SC_BIND,
 pub fn frame_map(frame: u64, vspace: u64, va: u64, perm: u64) -> u64 {
     sys.call_caps(frame, kura_abi.L_FRAME_MAP, 2, [va, perm, 0, 0], &[vspace]).err()
 }
+/// IOSpace に Frame を写す（デバイスが iova へ DMA できるようにする）。perm は MAP_R か MAP_RW。
+/// Frame のケイパビリティ 1 つにつき写せるのは 1 か所（CPU 用に写すものとは別の複製を使う）
+pub fn io_map_dma(io_space: u64, frame: u64, iova: u64, perm: u64) -> u64 {
+    sys.call_caps(io_space, kura_abi.L_IO_MAP_DMA, 2, [iova, perm, 0, 0], &[frame]).err()
+}
+pub fn io_unmap_dma(io_space: u64, iova: u64) -> u64 { sys.call(io_space, kura_abi.L_IO_UNMAP_DMA, 1, [iova, 0, 0, 0]).err() }
 pub fn frame_unmap(frame: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_UNMAP, 0, [0, 0, 0, 0]).err() }
 pub fn pt_map(pt: u64, vspace: u64, va: u64) -> u64 { sys.call_caps(pt, kura_abi.L_PT_MAP, 1, [va, 0, 0, 0], &[vspace]).err() }
 pub fn irq_get(irq_control: u64, vector: u64, cnode: u64, slot: u64) -> u64 {

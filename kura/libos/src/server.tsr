@@ -12,6 +12,8 @@ pub const S_AUDIT: u64 = 4
 pub const S_TCB: u64 = 5
 pub const S_VSPACE: u64 = 6
 pub const S_UNTYPED: u64 = 7
+/// devices = true のサーバ：IOSpace（DMA に使う Frame を IOMMU に登録する）
+pub const S_IO_SPACE: u64 = 8
 pub const S_SCHED_CONTROL: u64 = 9
 /// spawn_mib のサーバだけ：子プロセス用の Untyped（子を消すたびに revoke してまとめて回収する）
 pub const S_SPAWN_UNTYPED: u64 = 10

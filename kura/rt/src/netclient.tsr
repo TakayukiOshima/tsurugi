@@ -98,8 +98,11 @@ pub fn init_device(vector: u64) -> bool {
     w8(common + 20, 0u8)
     w8(common + 20, 1u8)
     w8(common + 20, 3u8)
+    // VERSION_1 と、デバイスが求めれば ACCESS_PLATFORM（DMA が IOMMU を通る）
+    w32(common + 0, 1u32)
+    let f1 = r32(common + 4)
     w32(common + 8, 1u32)
-    w32(common + 12, 1u32)
+    w32(common + 12, 1u32 | (f1 & 2u32))
     w32(common + 8, 0u32)
     w32(common + 12, 32u32)
     w8(common + 20, 11u8)

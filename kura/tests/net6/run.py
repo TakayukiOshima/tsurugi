@@ -34,7 +34,7 @@ def vm_cmd(tmp, name, mac, netdev):
             a = "format=raw,file=fat:rw:" + os.path.join(d, "esp")
         out.append(a)
         i += 1
-    return out + ["-netdev", "socket,id=n0," + netdev, "-device", "virtio-net-pci,netdev=n0,disable-legacy=on,mac=" + mac]
+    return out + ["-netdev", "socket,id=n0," + netdev, "-device", "virtio-net-pci,netdev=n0," + kura.VIRTIO + ",mac=" + mac]
 
 
 def main():

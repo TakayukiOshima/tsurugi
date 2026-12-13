@@ -60,8 +60,11 @@ pub fn init_device() {
     w32(common + 0, 0u32)
     let f0 = r32(common + 4)
     let flush = f0 & 512u32 != 0u32
+    // ACCESS_PLATFORM（ビット 33）：デバイスの DMA が IOMMU を通る。デバイスが求めれば受け入れる
+    w32(common + 0, 1u32)
+    let f1 = r32(common + 4)
     w32(common + 8, 1u32)
-    w32(common + 12, 1u32)
+    w32(common + 12, 1u32 | (f1 & 2u32))
     w32(common + 8, 0u32)
     w32(common + 12, if flush { 512u32 } else { 0u32 })
     w8(common + 20, 11u8)
@@ -117,6 +120,46 @@ fn request(d: &mut Disk, ty: u32, sector: u64, len: usize, write: bool) -> bool 
     }
     d.used = d.used.wrapping_add(1)
     r8(status) == 0u8
+}
+
+/// 試験用（rtsmoke）：IOMMU に登録していないページへ virtio-blk に 1 セクタ読ませ、IOMMU が DMA を止めることを確かめる。
+/// 対照として同じセクタを登録済みの DMA の領域へ読み、その中身が目印（0x5A の並び）と違うことも確かめる
+/// （DMA が通っていればページが書き換わるはず）。デバイスによっては止められた後に使えなくなるので、最後に 1 回だけ呼ぶ。
+/// IOMMU がない・ディスクがない（またはデバイスサーバ経由）なら None。止められれば Some((true, デバイスの状態))
+pub fn iommu_probe() -> Option[(bool, u8)] {
+    if !kura_rt.dev.iommu_active() { return None }
+    let d = disk()?
+    if d.shared != 0 { return None }
+    let control = read(0, 1)?
+    let mut differs = false
+    for b in control.iter() { if *b != 90u8 { differs = true } }
+    let (va, pa) = kura_rt.dev.unregistered_page()?
+    let mut i = 0u64
+    while i < 512 { w8(va + i, 90u8); i += 1 }
+    let hdr = d.va + 4096
+    w32(hdr, T_IN)
+    w32(hdr + 4, 0u32)
+    w64(hdr + 8, 0)
+    let status = d.va + 4096 + 64
+    w8(status, 255u8)
+    let desc = d.va
+    w64(desc, d.pa + 4096); w32(desc + 8, 16u32); w16(desc + 12, 1u16); w16(desc + 14, 1u16)
+    // データの記述子だけが、登録していないページ（pa）を指す
+    w64(desc + 16, pa); w32(desc + 24, 512u32); w16(desc + 28, 3u16); w16(desc + 30, 2u16)
+    w64(desc + 32, d.pa + 4096 + 64); w32(desc + 40, 1u32); w16(desc + 44, 2u16); w16(desc + 46, 0u16)
+    let avail = d.va + 1024
+    w16(avail + 4 + 2 * ((d.avail as u64) % QN), 0u16)
+    d.avail = d.avail.wrapping_add(1)
+    w16(avail + 2, d.avail)
+    w16(d.notify, 0u16)
+    let used = d.va + 2048
+    let start = sys.time_ns()
+    while r16(used + 2) == d.used && sys.time_ns() < start + 1000000000 {}
+    if r16(used + 2) != d.used { d.used = d.used.wrapping_add(1) }
+    let mut same = true
+    i = 0
+    while i < 512 { if r8(va + i) != 90u8 { same = false }; i += 1 }
+    Some((same && differs, r8(d.common + 20)))
 }
 
 /// デバイスサーバに頼む（データは共有の領域の BLK_DATA から）

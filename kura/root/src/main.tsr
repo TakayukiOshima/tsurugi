@@ -355,6 +355,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         check(inv.move_cap(cn, server.S_SPAWN_UNTYPED, ROOT_CN, su), "move spawn untyped")
     }
     if p.devices {
+        // IOSpace：DMA に使う Frame を IOMMU に登録する権限（登録していないメモリへのデバイスの DMA は IOMMU が止める）
+        check(inv.copy(cn, server.S_IO_SPACE, ROOT_CN, kura_abi.SLOT_IO_SPACE, kura_abi.R_ALL), "copy io space")
         let mut d: u64 = 0
         let mut k = bi().untyped_start
         while k < bi().untyped_end && d < 16 {
@@ -375,6 +377,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         check(inv.retype(b.ut, kura_abi.OBJ_UNTYPED, 22, ROOT_CN, u, 1), "test untyped")
         check(inv.move_cap(cn, server.S_UNTYPED, ROOT_CN, u), "move test untyped")
         check(inv.copy(cn, server.S_SCHED_CONTROL, ROOT_CN, bi().sched_control_start, kura_abi.R_ALL), "sched control")
+        check(inv.copy(cn, server.S_IO_SPACE, ROOT_CN, kura_abi.SLOT_IO_SPACE, kura_abi.R_ALL), "copy io space (test)")
     }
     if p.driver {
         // デバイスサーバ：自分の Notification（割込み badge 1・利用者の合図 badge 2）、利用者への合図、IRQHandler

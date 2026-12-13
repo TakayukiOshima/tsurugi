@@ -88,11 +88,49 @@ pub fn dma_region() -> Option[(u64, u64)] {
         }
     }
     let pa = inv.frame_address(slot)?
+    // IOMMU があれば、この 2 MiB だけをデバイスの DMA の範囲として登録する（IOVA = 物理アドレス）。
+    // ケイパビリティ 1 つにつき写せるのは 1 か所なので、複製を IOSpace に写す
+    if !register_dma(slot, pa) { return None }
     // ドライバごとに別の 2 MiB（virtio-net と virtio-blk）
     // SAFETY: 単一スレッド
     let va = unsafe { let v = NEXT_DMA; NEXT_DMA += 0x20_0000; v }
     if !map_at(slot, va, kura_abi.MAP_RW) { return None }
     Some((va, pa))
+}
+
+static mut IOMMU: u8 = 0
+
+/// 試験用：IOMMU に登録しない 4 KiB（仮想アドレス, 物理アドレス）。デバイスに DMA させても届かないはずのページ
+pub fn unregistered_page() -> Option[(u64, u64)] {
+    let slot = take_slot()
+    if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 12, server.S_CNODE, slot, 1) != kura_abi.OK { return None }
+    let pa = inv.frame_address(slot)?
+    // SAFETY: 単一スレッド
+    let va = unsafe { let v = NEXT_VA; NEXT_VA += 4096; v }
+    if !map_at(slot, va, kura_abi.MAP_RW) { return None }
+    Some((va, pa))
+}
+
+/// IOMMU が DMA を制限しているか（最初の登録の結果。登録前は false）
+pub fn iommu_active() -> bool {
+    // SAFETY: 単一スレッド
+    unsafe { IOMMU == 1 }
+}
+
+/// Frame（slot、物理アドレス pa）をデバイスの DMA の範囲に登録する。IOMMU がない（E_ILLEGAL_OPERATION）なら何もしない
+pub fn register_dma(slot: u64, pa: u64) -> bool {
+    let io = take_slot()
+    if inv.copy(server.S_CNODE, io, server.S_CNODE, slot, kura_abi.R_ALL) != kura_abi.OK { return false }
+    let e = inv.io_map_dma(server.S_IO_SPACE, io, pa, kura_abi.MAP_RW)
+    if e == kura_abi.OK {
+        // SAFETY: 単一スレッド
+        unsafe { IOMMU = 1 }
+        return true
+    }
+    let _ = inv.delete(server.S_CNODE, io)
+    if e == kura_abi.E_ILLEGAL_OPERATION || e == kura_abi.E_INVALID_CAPABILITY { return true }
+    kura_libos.io.puts("kura_rt: IOMMU refused the DMA region\n")
+    false
 }
 
 pub fn r8(a: u64) -> u8 {

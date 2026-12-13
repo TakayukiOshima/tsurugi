@@ -1,0 +1,320 @@
+//! IOMMU（Intel VT-d の DMA リマッピング、SR-06・基本設計書 5.1）。デバイスが DMA で読み書きできる物理メモリを、
+//! IOSpace に登録した Frame だけに限る。デバイスを扱うサーバ（devd など）が壊れたり乗っ取られたりしても、
+//! デバイスに DMA を命じてカーネルや他のプロセスのメモリを読み書きすることはできない。
+//!
+//! 構成：ACPI の DMAR 表の最初の DRHD（INCLUDE_PCI_ALL）を使う。ルート表の全バスが 1 つのコンテキスト表を指し、
+//! 全デバイスがドメイン 1（第 2 段のページ表 1 組）に入る。デバイスを扱えるサーバは 1 つだけなので（root のポリシー）、
+//! ドメインも 1 つで足りる。表に載っていないアドレスへの DMA は IOMMU が止める（トランスレーション・フォールト）。
+//! ページ表は 4 KiB のページだけを使い、カーネルの静的な領域（POOL）から作る。Frame を IOSpace に写すと、その
+//! Frame のケイパビリティの w1 に「IOVA | IO_ASID」を記録し、ケイパビリティを消す・Unmap すると表からも外す。
+
+use kura_kernel.mm.phys
+use kura_kernel.console
+use kura_abi
+
+/// IOSpace に写した Frame の印（VSpace の ASID は 4095 を使わない）
+pub const IO_ASID: u64 = 4095
+
+const R: u64 = 1
+const W: u64 = 2
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
+const POOL_PAGES: u64 = 128
+
+// レジスタ（VT-d 仕様 10.4）
+const REG_CAP: u64 = 0x08
+const REG_ECAP: u64 = 0x10
+const REG_GCMD: u64 = 0x18
+const REG_GSTS: u64 = 0x1C
+const REG_RTADDR: u64 = 0x20
+const REG_CCMD: u64 = 0x28
+const REG_FSTS: u64 = 0x34
+const GCMD_TE: u64 = 1 << 31
+const GCMD_SRTP: u64 = 1 << 30
+const GCMD_WBF: u64 = 1 << 27
+
+pub static mut BASE: u64 = 0
+/// IOVA の上限（2^39 または 2^48）
+pub static mut IOVA_LIMIT: u64 = 0
+static mut IOTLB_REG: u64 = 0
+static mut RWBF: bool = false
+/// 4 段の表の最上位（3 段の IOMMU では、その 0 番が指す表をハードウェアに渡す）
+static mut TOP: u64 = 0
+static mut POOL_PA: u64 = 0
+static mut POOL_USED: u64 = 0
+static mut FAULTS_SEEN: u64 = 0
+
+@align(4096)
+static mut POOL: [524288]u8 = [0; 524288]
+
+fn mmio_rd32(off: u64) -> u64 {
+    // SAFETY: BASE は DMAR 表の DRHD のレジスタ（物理メモリの写像の、キャッシュしない 3〜4 GiB の範囲）
+    unsafe { std.atomic.read_volatile((phys.va(BASE) + off) as *const u32) as u64 }
+}
+fn mmio_wr32(off: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.atomic.write_volatile((phys.va(BASE) + off) as *mut u32, v as u32) }
+}
+fn mmio_rd64(off: u64) -> u64 { mmio_rd32(off) | (mmio_rd32(off + 4) << 32) }
+fn mmio_wr64(off: u64, v: u64) {
+    mmio_wr32(off, v & 0xFFFF_FFFF)
+    mmio_wr32(off + 4, v >> 32)
+}
+
+pub fn enabled() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { BASE != 0 }
+}
+
+fn take() -> u64 {
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        if POOL_USED >= POOL_PAGES { return 0 }
+        let pa = POOL_PA + POOL_USED * 4096
+        POOL_USED += 1
+        phys.zero(pa, 4096)
+        pa
+    }
+}
+
+fn pool_left() -> u64 {
+    // SAFETY: 同上
+    unsafe { POOL_PAGES - POOL_USED }
+}
+
+/// ACPI の DMAR 表（物理アドレス）から、DMA リマッピングの装置（DRHD）のレジスタの物理アドレスを探す。
+/// 全 PCI デバイスを受け持つもの（INCLUDE_PCI_ALL）を選び、なければ DRHD が 1 つだけのときにそれを使う
+/// （QEMU の intel-iommu は、割込みの再割当てがないときこの印を立てず、装置も 1 つだけ）
+pub fn drhd_base(dmar: u64) -> u64 {
+    if dmar == 0 { return 0 }
+    let len = rd32(dmar + 4)
+    let mut off: u64 = 48
+    let mut only: u64 = 0
+    let mut count: u64 = 0
+    while off + 16 <= len && off < 65536 {
+        let ty = rd16(dmar + off)
+        let l = rd16(dmar + off + 2)
+        if l < 4 { return 0 }
+        if ty == 0 {
+            let base = rd32(dmar + off + 8) | (rd32(dmar + off + 12) << 32)
+            if phys.rd8(dmar + off + 4) & 1 == 1 { return base }
+            only = base
+            count += 1
+        }
+        off += l
+    }
+    if count == 1 { only } else { 0 }
+}
+
+fn rd16(pa: u64) -> u64 { phys.rd8(pa) as u64 | (phys.rd8(pa + 1) as u64) << 8 }
+fn rd32(pa: u64) -> u64 { rd16(pa) | rd16(pa + 2) << 16 }
+
+fn gcmd(bit: u64) {
+    // 一度だけ効くビットを除いた現在の状態に、命令のビットを重ねる（VT-d 仕様 10.4.4）
+    let st = mmio_rd32(REG_GSTS) & 0x96FF_FFFF
+    mmio_wr32(REG_GCMD, st | bit)
+    let mut n: u64 = 0
+    while mmio_rd32(REG_GSTS) & bit == 0 && n < 100_000_000 { n += 1 }
+}
+
+/// コンテキストキャッシュと IOTLB を全部無効にする
+fn invalidate_all() {
+    // SAFETY: 起動後は読むだけ
+    let (iotlb, rwbf) = unsafe { (IOTLB_REG, RWBF) }
+    if rwbf {
+        let st = mmio_rd32(REG_GSTS) & 0x96FF_FFFF
+        mmio_wr32(REG_GCMD, st | GCMD_WBF)
+        let mut n: u64 = 0
+        while mmio_rd32(REG_GSTS) & GCMD_WBF != 0 && n < 100_000_000 { n += 1 }
+    }
+    mmio_wr64(REG_CCMD, (1u64 << 63) | (1u64 << 61))
+    let mut n: u64 = 0
+    while mmio_rd64(REG_CCMD) & (1u64 << 63) != 0 && n < 100_000_000 { n += 1 }
+    // IOTLB：IVT | 全体（IIRG = 01）| DR | DW
+    mmio_wr64(iotlb, (1u64 << 63) | (1u64 << 60) | (1u64 << 49) | (1u64 << 48))
+    n = 0
+    while mmio_rd64(iotlb) & (1u64 << 63) != 0 && n < 100_000_000 { n += 1 }
+}
+
+/// DMA リマッピングを有効にする。base は DRHD のレジスタ、kvirt/kphys はカーネルの配置（静的な表の物理アドレスのため）
+pub fn init(base: u64, kvirt: u64, kphys: u64) -> bool {
+    if base == 0 { return false }
+    // デバイス Untyped（3〜4 GiB の手前、0xFEC0_0000 まで）の中にあると、利用者がレジスタを写して IOMMU を止められる
+    if base < 0xFEC0_0000 {
+        console.puts("kura: warning: IOMMU registers lie inside the device window; DMA remapping left off\n")
+        return false
+    }
+    // SAFETY: 起動処理（単一コア・割込み禁止）の中で一度だけ書く
+    unsafe {
+        BASE = base
+        POOL_PA = (&POOL as *const [524288]u8 as u64) - kvirt + kphys
+        POOL_USED = 0
+    }
+    let cap = mmio_rd64(REG_CAP)
+    let ecap = mmio_rd64(REG_ECAP)
+    let sagaw = (cap >> 8) & 31
+    let four = sagaw & 4 != 0
+    if !four && sagaw & 2 == 0 {
+        console.puts("kura: warning: IOMMU supports neither 3- nor 4-level tables; DMA remapping left off\n")
+        // SAFETY: 同上
+        unsafe { BASE = 0 }
+        return false
+    }
+    let root = take()
+    let ctx = take()
+    let top = take()
+    let l3 = take()
+    phys.wr64(top, l3 | R | W)
+    let hw_root = if four { top } else { l3 }
+    let aw: u64 = if four { 2 } else { 1 }
+    // コンテキスト表：全デバイス（devfn 0〜255）をドメイン 1 へ。TT = 0（翻訳されない要求だけを第 2 段で翻訳する）
+    let mut d: u64 = 0
+    while d < 256 {
+        phys.wr64(ctx + d * 16, hw_root | 1)
+        phys.wr64(ctx + d * 16 + 8, aw | (1u64 << 8))
+        d += 1
+    }
+    // ルート表：全バスが同じコンテキスト表を指す
+    let mut b: u64 = 0
+    while b < 256 {
+        phys.wr64(root + b * 16, ctx | 1)
+        phys.wr64(root + b * 16 + 8, 0)
+        b += 1
+    }
+    // ページ表をメモリへ書き出す（IOMMU がキャッシュと一貫しない場合、ECAP.C = 0）
+    if ecap & 1 == 0 {
+        // SAFETY: キャッシュの書き戻し（副作用は性能だけ）
+        unsafe { asm("wbinvd", "~{memory}") }
+    }
+    // SAFETY: 同上
+    unsafe {
+        TOP = top
+        IOVA_LIMIT = if four { 1u64 << 48 } else { 1u64 << 39 }
+        IOTLB_REG = ((ecap >> 8) & 0x3FF) * 16 + 8
+        RWBF = (cap >> 4) & 1 == 1
+    }
+    mmio_wr64(REG_RTADDR, root)
+    gcmd(GCMD_SRTP)
+    invalidate_all()
+    gcmd(GCMD_TE)
+    if mmio_rd32(REG_GSTS) & GCMD_TE == 0 {
+        console.puts("kura: warning: IOMMU did not enable translation\n")
+        // SAFETY: 同上
+        unsafe { BASE = 0 }
+        return false
+    }
+    true
+}
+
+fn idx(va: u64, level: u64) -> u64 { (va >> (12 + 9 * (level - 1))) & 511 }
+
+/// iova の 4 KiB のエントリの物理アドレス。create なら途中の表を作る（作れなければ 0）
+fn leaf(iova: u64, create: bool) -> u64 {
+    // SAFETY: 起動後は読むだけ
+    let mut table = unsafe { TOP }
+    let mut level: u64 = 4
+    while level > 1 {
+        let ep = table + idx(iova, level) * 8
+        let e = phys.rd64(ep)
+        if e & R == 0 {
+            if !create { return 0 }
+            let n = take()
+            if n == 0 { return 0 }
+            phys.wr64(ep, n | R | W)
+            table = n
+        } else {
+            table = e & ADDR_MASK
+        }
+        level -= 1
+    }
+    table + idx(iova, 1) * 8
+}
+
+/// 途中の表が足りるか（最悪で 1 段につき 1 枚、2 MiB ごとに PT が 1 枚）
+fn tables_needed(iova: u64, size: u64) -> u64 { 3 + (size + 0x1F_FFFF) / 0x20_0000 + if iova & 0x1F_FFFF != 0 { 1 } else { 0 } }
+
+/// IOSpace の MapDMA：Frame（frame_pa、大きさ size）を iova に写す。write なら書込みも許す
+pub fn map(frame_pa: u64, size: u64, iova: u64, write: bool) -> u64 {
+    if !enabled() { return kura_abi.E_ILLEGAL_OPERATION }
+    // SAFETY: 起動後は読むだけ
+    let limit = unsafe { IOVA_LIMIT }
+    if iova & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
+    if iova >= limit || size > limit - iova { return kura_abi.E_RANGE }
+    if pool_left() < tables_needed(iova, size) { return kura_abi.E_NOT_ENOUGH_MEMORY }
+    // 先に全部が空いていることを確かめる（4.2：検査をすべて通ってから状態を変える）
+    let mut off: u64 = 0
+    while off < size {
+        let ep = leaf(iova + off, false)
+        if ep != 0 && phys.rd64(ep) & (R | W) != 0 { return kura_abi.E_DELETE_FIRST }
+        off += 4096
+    }
+    off = 0
+    let fl = if write { R | W } else { R }
+    while off < size {
+        let ep = leaf(iova + off, true)
+        if ep == 0 { return kura_abi.E_NOT_ENOUGH_MEMORY }
+        phys.wr64(ep, (frame_pa + off) | fl)
+        off += 4096
+    }
+    flush()
+    kura_abi.OK
+}
+
+/// Frame（frame_pa、大きさ size）を iova から外す。別の Frame に置き換わっていれば触らない
+pub fn unmap(frame_pa: u64, size: u64, iova: u64) {
+    if !enabled() { return }
+    let mut off: u64 = 0
+    while off < size {
+        let ep = leaf(iova + off, false)
+        if ep != 0 && phys.rd64(ep) & ADDR_MASK == frame_pa + off { phys.wr64(ep, 0) }
+        off += 4096
+    }
+    flush()
+}
+
+/// iova の 1 ページを外す（UnmapDMA）
+pub fn unmap_page(iova: u64) -> u64 {
+    if !enabled() { return kura_abi.E_ILLEGAL_OPERATION }
+    if iova & 4095 != 0 { return kura_abi.E_ALIGNMENT }
+    let ep = leaf(iova, false)
+    if ep != 0 { phys.wr64(ep, 0) }
+    flush()
+    kura_abi.OK
+}
+
+fn flush() {
+    if enabled() {
+        // SAFETY: 起動後は読むだけ
+        let coherent = mmio_rd64(REG_ECAP) & 1 == 1
+        if !coherent {
+            // SAFETY: キャッシュの書き戻し
+            unsafe { asm("wbinvd", "~{memory}") }
+        }
+        invalidate_all()
+    }
+}
+
+/// 記録されたフォールトの数（FSTS の PPF が立っていれば、記録レジスタを数えて消す）。試験と監査のため
+pub fn take_faults() -> u64 {
+    if !enabled() { return 0 }
+    let cap = mmio_rd64(REG_CAP)
+    let fro = ((cap >> 24) & 0x3FF) * 16
+    let nfr = ((cap >> 40) & 0xFF) + 1
+    let mut n: u64 = 0
+    let mut i: u64 = 0
+    while i < nfr {
+        let hi = mmio_rd64(fro + i * 16 + 8)
+        if hi & (1u64 << 63) != 0 {
+            n += 1
+            // F ビットは 1 を書いて消す
+            mmio_wr32(fro + i * 16 + 12, 1u64 << 31)
+        }
+        i += 1
+    }
+    // FSTS の PFO・PPF などを消す
+    mmio_wr32(REG_FSTS, mmio_rd32(REG_FSTS) & 0x7F)
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        FAULTS_SEEN += n
+        FAULTS_SEEN
+    }
+}
