@@ -33,5 +33,5 @@ dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 name = "p2p-core"
 version = "2.0.0"
 source = "path+/home/user/tsurugi/kura/apps/tsumugi/../../../packages/p2p-core"
-sha256 = "b416343a0ddc4905c9fa5fc7da6005da99603a96f80d9ed73cc6e9bed6190006"
+sha256 = "67f36eaebc3cb6f3f19c1700c18150faf2569047019156283536f8966e3fd04a"
 dependencies = []
