@@ -70,8 +70,8 @@ pub fn asid_free(asid: u64) {
 
 pub fn asid_lookup(asid: u64) -> u64 {
     if asid == 0 || asid >= 4096 { return 0 }
-    // SAFETY: 同上
-    unsafe { ASIDS[asid as usize] }
+    // SAFETY: 同上（添字は投機的にも範囲内に補正する）
+    unsafe { ASIDS[kura_kernel.arch.spec.index_nospec(asid, 4096) as usize] }
 }
 
 /// VSpace（8 KiB）を初期化する：ユーザ半分を空にし、カーネル用の表のカーネル半分（256〜511）をカーネルの表から、

@@ -188,7 +188,7 @@ def qemu_cmd(extra=()):
     _, _, mem, net = PROFILES[PROFILE]
     if net:
         extra = list(net) + list(extra)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max"] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
+    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", os.environ.get("KURA_CPU", "max")] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
@@ -365,6 +365,10 @@ def main():
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
         ok = "KTEST: ALL PASSED" in out and "KPTI self-check passed" in out
+        # 投機実行への対策（SR-06）の一覧が出ていること（CPU が持つものは各コアで設定して読み直している）
+        if "kura: speculation controls:" not in out:
+            print("kura: expected the speculation controls line")
+            ok = False
         want = "kura: %s cores online, NUMA nodes: %s" % (os.environ["KURA_SMP"], os.environ["KURA_NUMA"])
         if int(os.environ["KURA_SMP"]) > 1 and want not in out:
             print("kura: expected '%s'" % want)

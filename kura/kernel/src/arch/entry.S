@@ -349,6 +349,8 @@ isr_common:
     testq $3, 24(%rsp)
     jz kernel_trap
     swapgs
+    /* swapgs の投機的な実行・飛越しで、ユーザの GS のまま読み進めないようにする（Spectre v1 の swapgs 型） */
+    lfence
     movq %rax, %gs:24
     movq %cr3, %rax
     andq $-0x2000, %rax
@@ -390,6 +392,7 @@ isr_common:
 /* NMI・マシンチェックがユーザの CR3 のままの短い区間（出口の直前）に来ることもあるので、CR3 を保存して
  * カーネル用の表へ切り替え、終わったら元へ戻す（スタックの 16 バイト境界を保つため 2 語積む） */
 kernel_trap:
+    lfence
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -498,6 +501,30 @@ kura_return_to_user:
     iretq
 
     .text
+
+/* RSB（戻り先の予測）を無害な場所で埋め直す：32 回の call で積み、積んだ分のスタックを戻す（SR-06） */
+    .globl kura_rsb_fill
+kura_rsb_fill:
+    pushq %rcx
+    movl $16, %ecx
+1:
+    call 2f
+3:
+    pause
+    lfence
+    jmp 3b
+2:
+    call 4f
+5:
+    pause
+    lfence
+    jmp 5b
+4:
+    decl %ecx
+    jnz 1b
+    addq $256, %rsp
+    popq %rcx
+    ret
 
 /* アイドル：割込みを許して待つ。割込みは kernel_trap で処理され、ここへ戻る */
     .globl kura_idle_wait

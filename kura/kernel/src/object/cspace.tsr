@@ -51,8 +51,10 @@ pub fn lookup(root: &Cap, cptr: u64) -> Result[u64, u64] {
 /// CNode ケイパビリティと番号から宛先スロットを得る（範囲外は RangeError）
 pub fn index(cnode: &Cap, i: u64) -> Result[u64, u64] {
     if cnode.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_INVALID_CAPABILITY) }
-    if i >= (1u64 << cnode.size_bits()) { return Err(kura_abi.E_RANGE) }
-    Ok(slot_pa(cnode, i))
+    let n = 1u64 << cnode.size_bits()
+    if i >= n { return Err(kura_abi.E_RANGE) }
+    // 範囲の検査を投機的に飛び越えても、範囲外のスロットを読まない（SR-06）
+    Ok(slot_pa(cnode, kura_kernel.arch.spec.index_nospec(i, n)))
 }
 
 pub fn get(pa: u64) -> &'static mut Cte { cte(pa) }

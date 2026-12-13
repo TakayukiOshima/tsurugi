@@ -287,6 +287,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => {
             // デバイス割込み（MSI / MSI-X）に使えるベクタは 0x30〜0xEF
             if a0 < 0x30 || a0 > 0xEF { return kura_abi.E_RANGE }
+            let a0 = kura_kernel.arch.spec.index_nospec(a0, 0xF0)
             let cn = cte(extra[0]).cap.dup()
             let dst = match cspace.index(&cn, a1) { Ok(s) => s, Err(e) => return e }
             if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }

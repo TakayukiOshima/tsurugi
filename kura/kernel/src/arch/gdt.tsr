@@ -144,6 +144,8 @@ pub fn init_core(i: u64) {
         cpu.wrmsr(0xC000_0084, 0x4_7700)
     }
     enable_protections()
+    // 投機実行への対策（SR-06）：SPEC_CTRL をこのコアに設定する
+    kura_kernel.arch.spec.init_core(i)
 }
 
 /// CR0.WP、CR4 の SMEP・SMAP・UMIP・PGE・OSFXSR（SR-04）。CPU が持たない機能は飛ばして報告する

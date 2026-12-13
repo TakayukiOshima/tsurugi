@@ -402,6 +402,8 @@ extern "C" fn kura_prepare_return() -> u64 {
                 cpu.write_cr3(pml4)
                 vspace.set_current(pml4)
                 kpti.note_flush()
+                // 別のアドレス空間に移るとき：分岐予測の消去（IBPB）と RSB の埋め直し（SR-06）
+                kura_kernel.arch.spec.on_address_space_switch()
             }
         }
         gdt.percpu(ci).user_cr3 = kpti.user_cr3(pml4)

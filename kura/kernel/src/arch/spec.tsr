@@ -1,0 +1,161 @@
+//! 投機実行への対策（SR-06）。
+//!
+//! - IBRS（間接分岐の予測の制限）：拡張版（ARCH_CAPABILITIES の IBRS_ALL）があればそれを、なければ従来の IBRS を
+//!   常に有効にする（カーネル・ユーザとも。入口ごとに切り替えない分、遅くなるが単純で漏れがない）
+//! - STIBP（同じコアの別スレッド（SMT）との分岐予測の共有を止める）・SSBD（投機的なストアの回避の無効化）：持っていれば常に有効
+//! - IBPB（分岐予測の消去）：コアで動かすアドレス空間が変わるたびに行う（別のサーバ・アプリが学習させた予測を使わせない）
+//! - RSB の埋め直し：アドレス空間が変わるたびに、戻り先の予測を無害な場所で埋める（RSB の下溢れ・汚染への対策）
+//! - swapgs の後の lfence（entry.S）と、利用者が決める添字の範囲外を投機的にも読まない添字の補正（index_nospec）
+//! - ユーザへ戻る前の verw（CPU バッファの消去。MDS 対策）は entry.S が行う
+//!
+//! 各コアは起動時に SPEC_CTRL を設定し、読み直して確かめる（違えば停止する）。
+
+use kura_kernel.console
+use kura_kernel.arch.cpu
+
+const MSR_SPEC_CTRL: u64 = 0x48
+const MSR_PRED_CMD: u64 = 0x49
+const MSR_ARCH_CAPABILITIES: u64 = 0x10A
+
+const SPEC_IBRS: u64 = 1
+const SPEC_STIBP: u64 = 2
+const SPEC_SSBD: u64 = 4
+
+pub struct Features {
+    pub ibrs: bool
+    pub eibrs: bool
+    pub ibpb: bool
+    pub stibp: bool
+    pub ssbd: bool
+    pub ssb_no: bool
+    pub md_clear: bool
+}
+
+static mut FEAT: Features = Features { ibrs: false, eibrs: false, ibpb: false, stibp: false, ssbd: false, ssb_no: false, md_clear: false }
+/// 各コアに書く SPEC_CTRL の値
+static mut WANT: u64 = 0
+static mut DETECTED: bool = false
+/// IBPB を行った回数（ktest が SYS_DEBUG で読む）
+pub static mut IBPB_COUNT: u64 = 0
+
+extern "C" {
+    fn kura_rsb_fill()
+}
+
+/// CPUID から対策の有無を調べる（Intel：葉 7 の EDX、AMD：葉 0x80000008 の EBX）
+fn detect() -> Features {
+    let (_, _, _, d7) = cpu.cpuid(7, 0)
+    let (maxe, _, _, _) = cpu.cpuid(0x8000_0000, 0)
+    let amd = if maxe >= 0x8000_0008 { cpu.cpuid(0x8000_0008, 0).1 } else { 0 }
+    // ARCH_CAPABILITIES（葉 7 の EDX のビット 29）があるときだけ MSR を読む
+    let caps = if (d7 >> 29) & 1 == 1 { cpu.rdmsr(MSR_ARCH_CAPABILITIES) } else { 0 }
+    features_from(d7, amd, caps)
+}
+
+/// CPUID の値（葉 7 の EDX、葉 0x80000008 の EBX）と ARCH_CAPABILITIES から対策の有無を決める
+pub fn features_from(d7: u64, amd: u64, caps: u64) -> Features {
+    let mut f = Features { ibrs: (d7 >> 26) & 1 == 1 || (amd >> 14) & 1 == 1, eibrs: false, ibpb: (d7 >> 26) & 1 == 1 || (amd >> 12) & 1 == 1,
+        stibp: (d7 >> 27) & 1 == 1 || (amd >> 15) & 1 == 1, ssbd: (d7 >> 31) & 1 == 1 || (amd >> 24) & 1 == 1, ssb_no: (amd >> 26) & 1 == 1,
+        md_clear: (d7 >> 10) & 1 == 1 }
+    // ARCH_CAPABILITIES：IBRS_ALL（拡張版の IBRS）と SSB_NO
+    if (d7 >> 29) & 1 == 1 {
+        f.eibrs = (caps >> 1) & 1 == 1 && f.ibrs
+        if (caps >> 4) & 1 == 1 { f.ssb_no = true }
+    }
+    // AMD の「IBRS は常に有効が望ましい」（0x80000008 の EBX のビット 16・18）も IBRS として扱う
+    if (amd >> 16) & 1 == 1 || (amd >> 18) & 1 == 1 { f.eibrs = f.ibrs }
+    f
+}
+
+/// 各コアに書く SPEC_CTRL の値
+pub fn spec_ctrl_for(f: &Features) -> u64 {
+    (if f.ibrs { SPEC_IBRS } else { 0 }) | (if f.stibp { SPEC_STIBP } else { 0 }) | (if f.ssbd && !f.ssb_no { SPEC_SSBD } else { 0 })
+}
+
+/// コアの起動処理で呼ぶ：SPEC_CTRL を設定して読み直す
+pub fn init_core(core: u64) {
+    // SAFETY: 最初のコアの起動処理（単一コア）で一度だけ調べ、AP はその値を読むだけ
+    unsafe {
+        if !DETECTED {
+            FEAT = detect()
+            WANT = spec_ctrl_for(&FEAT)
+            DETECTED = true
+        }
+        if WANT != 0 {
+            cpu.wrmsr(MSR_SPEC_CTRL, WANT)
+            let got = cpu.rdmsr(MSR_SPEC_CTRL)
+            if got & WANT != WANT {
+                console.puts("kura: SPEC_CTRL was not applied on core ")
+                console.dec(core)
+                console.puts("\n")
+                panic("SPEC_CTRL not applied")
+            }
+        }
+    }
+}
+
+/// 起動ログに対策の一覧を出す
+pub fn report() {
+    // SAFETY: 起動後は読むだけ
+    let (f, want) = unsafe { (&FEAT, WANT) }
+    console.puts("kura: speculation controls:")
+    console.puts(if f.eibrs && f.ibrs { " IBRS(enhanced)" } else if f.ibrs { " IBRS(always on)" } else { " IBRS(n/a)" })
+    console.puts(if f.stibp { " STIBP" } else { " STIBP(n/a)" })
+    console.puts(if want & SPEC_SSBD != 0 { " SSBD" } else if f.ssb_no { " SSBD(not needed)" } else { " SSBD(n/a)" })
+    console.puts(if f.ibpb { " IBPB-on-switch" } else { " IBPB(n/a)" })
+    console.puts(" RSB-fill-on-switch swapgs-lfence index-masking verw")
+    console.puts(if f.md_clear { "(md-clear)\n" } else { "\n" })
+}
+
+/// 有効にした SPEC_CTRL の値（試験用）
+pub fn spec_ctrl_value() -> u64 { unsafe { WANT } }
+
+/// コアで動かすアドレス空間が変わるときに呼ぶ：分岐予測の消去と RSB の埋め直し
+pub fn on_address_space_switch() {
+    // SAFETY: 起動後は FEAT を読むだけ。PRED_CMD への書込みと RSB の埋め直しは状態を壊さない
+    unsafe {
+        if FEAT.ibpb {
+            cpu.wrmsr(MSR_PRED_CMD, 1)
+            IBPB_COUNT += 1
+        }
+        kura_rsb_fill()
+    }
+}
+
+/// 利用者が決める添字 i（範囲 [0, len)）を、範囲の検査を投機的に飛び越えても範囲内に収まるように補正する
+/// （Spectre v1。検査に通らない値は分岐なしで 0 になる）。i・len は 2^63 未満であること
+pub fn index_nospec(i: u64, len: u64) -> u64 {
+    // i < len のとき (i - len) の最上位ビットが立つ → 算術シフトで全ビット 1 のマスク
+    let mask = ((i.wrapping_sub(len) as i64) >> 63) as u64
+    i & mask
+}
+
+// ---------------- 試験（ホスト上） ----------------
+
+@test
+fn speculation_features_and_spec_ctrl() {
+    // 何もない CPU（QEMU の TCG）：何も書かない
+    let none = features_from(0, 0, 0)
+    assert(spec_ctrl_for(&none) == 0 && !none.ibpb)
+    // Intel：IBRS/IBPB（26）・STIBP（27）・SSBD（31）・ARCH_CAPABILITIES（29）、IBRS_ALL と SSB_NO なし
+    let d7 = (1u64 << 26) | (1u64 << 27) | (1u64 << 31) | (1u64 << 29) | (1u64 << 10)
+    let a = features_from(d7, 0, 0)
+    assert(a.ibrs && a.ibpb && a.stibp && a.ssbd && !a.eibrs && a.md_clear)
+    assert(spec_ctrl_for(&a) == SPEC_IBRS | SPEC_STIBP | SPEC_SSBD)
+    // 拡張版の IBRS（IBRS_ALL）と SSB_NO：SSBD は書かない
+    let b = features_from(d7, 0, 2 | 16)
+    assert(b.eibrs && b.ssb_no && spec_ctrl_for(&b) == SPEC_IBRS | SPEC_STIBP)
+    // AMD：IBPB（12）・IBRS（14）・STIBP（15）・SSBD（24）
+    let c = features_from(0, (1u64 << 12) | (1u64 << 14) | (1u64 << 15) | (1u64 << 24), 0)
+    assert(c.ibpb && c.ibrs && c.stibp && c.ssbd && spec_ctrl_for(&c) == 7)
+}
+
+@test
+fn index_masking_keeps_valid_indices_and_zeroes_others() {
+    assert(index_nospec(0, 64) == 0)
+    assert(index_nospec(63, 64) == 63)
+    assert(index_nospec(64, 64) == 0)
+    assert(index_nospec(1000, 64) == 0)
+    assert(index_nospec(0x3FFF_FFFF_FFFF_FFFF, 0x4000_0000_0000_0000) == 0x3FFF_FFFF_FFFF_FFFF)
+    assert(index_nospec(0x4000_0000_0000_0000, 0x4000_0000_0000_0000) == 0)
+}

@@ -125,8 +125,8 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
 | SR-03 | ○ | IOMMU（Intel VT-d の DMA リマッピング）。デバイスが DMA できるのは IOSpace に登録した Frame だけ（ktest の IOMMU、smoke の否定側の試験） |
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
-| SR-05 | × | CET（言語側のコード生成オプションが必要） |
-| SR-06 | △ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。IBRS・STIBP は未実装 |
+| SR-05 | × | CET（言語側のコード生成オプションが必要。この環境の QEMU 8.2 は shstk/ibt を持たず確かめられない） |
+| SR-06 | ○ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。SPEC_CTRL の IBRS（拡張版があればそれ、なければ常に有効）・STIBP・SSBD（SSB_NO なら書かない）を各コアで設定して読み直す。コアで動かすアドレス空間が変わるたびに IBPB と RSB の埋め直し。割込みの入口の swapgs の後と、カーネル内の割込みの入口に lfence。利用者が決める添字（CNode のスロット・ASID・割込みのベクタ）は範囲の検査のあと分岐なしで補正する（`kernel/src/arch/spec.tsr`）。この環境の QEMU（TCG）は SPEC_CTRL を持たないため、MSR を書く経路はホストの単体テストで判定だけを確かめ、起動ログに一覧を出す（`KURA_CPU` で QEMU の CPU を変えられる） |
 | SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
 | SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。dm-verity 相当のハッシュ木はなく、initrd 全体のハッシュ |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
