@@ -19,14 +19,14 @@ dependencies = []
 name = "kura_libos"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtnet6/../../rt/../libos"
-sha256 = "4d04f27a14731910cd823ccff19edffc17e01275cc4c048e90379105caed9bc0"
+sha256 = "b7ceb69f4bd4369db0b440fc2296c69d90d2f2323a10c9765686f1dc26532c62"
 dependencies = ["kura_abi"]
 
 [[package]]
 name = "kura_rt"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtnet6/../../rt"
-sha256 = "9fa852ba1800b81119203c90fd250c30987671e943e53e1297c5518097ce6730"
+sha256 = "9a77455cca8c37b7135be9191b20a516e83210e7904c86cc8352436c1af5d3ed"
 dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]
