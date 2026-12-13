@@ -19,7 +19,7 @@ dependencies = []
 name = "kura_libos"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtchild/../../libos"
-sha256 = "a180a4e904be4f857a8c2c5b096f485bd43f5d77c2ea95868701176ff5b1a76d"
+sha256 = "4d04f27a14731910cd823ccff19edffc17e01275cc4c048e90379105caed9bc0"
 dependencies = ["kura_abi"]
 
 [[package]]
@@ -33,5 +33,5 @@ dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 name = "p2p-core"
 version = "2.0.0"
 source = "path+/home/user/tsurugi/kura/apps/rtchild/../../../packages/p2p-core"
-sha256 = "b416343a0ddc4905c9fa5fc7da6005da99603a96f80d9ed73cc6e9bed6190006"
+sha256 = "74d718a94af24fbfd3b5bd0a0e438f58da9ee258166b241a2fe2edcdbc5fbbb6"
 dependencies = []
