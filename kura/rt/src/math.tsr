@@ -1,4 +1,4 @@
-//! libm の代わり（exp・log・sin・cos・tanh・pow・floor）。推論エンジンの softmax・SiLU・RoPE に十分な精度
+//! libm の代わり（exp・exp2・log・sin・cos・tanh・pow・floor）。推論エンジンの softmax・SiLU・RoPE に十分な精度
 
 const LN2: f64 = 0.6931471805599453
 const PI: f64 = 3.141592653589793
@@ -92,4 +92,15 @@ extern "C" fn pow(x: f64, y: f64) -> f64 {
     } else {
         exp(y * log(x))
     }
+}
+
+/// 2 の x 乗。LLVM は `pow(2.0, x)` をこの関数の呼出しに置き換えることがある（最適化の段階による）
+@export
+extern "C" fn exp2(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 1024.0 { return 1.0e308 * 10.0 }
+    if x < -1075.0 { return 0.0 }
+    let k = floor(x)
+    if k == x { return pow2i(k as i64) }
+    exp((x - k) * LN2) * pow2i(k as i64)
 }

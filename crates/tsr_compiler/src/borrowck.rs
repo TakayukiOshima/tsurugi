@@ -2533,7 +2533,8 @@ pub fn elaborate_drops(tcx: &Tcx, body: &mut Body) {
         }
     }
     // 条件付きのものはフラグを用意する
-    let mut flags: HashMap<usize, Local> = HashMap::new();
+    // BTreeMap：フラグの更新を決まった順に出す（再現可能なビルド、N-S-05）
+    let mut flags: std::collections::BTreeMap<usize, Local> = std::collections::BTreeMap::new();
     for (_, p) in &plans {
         if let DropPlan::Flag(mp) = p {
             if !flags.contains_key(mp) {

@@ -120,6 +120,46 @@ fn differential() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// 再現可能なビルド（N-S-05）：同じソースを深さの異なる2つのディレクトリでビルドすると、デバッグ・リリース・
+/// Cranelift・LLVM・静的リンクのどれでも、実行ファイルがビット単位で一致する（パス・時刻・ハッシュ表の順序を埋め込まない）。
+/// リポジトリ全体とすべてのパッケージの検査は scripts/check_repro.py
+#[test]
+fn reproducible() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run/task_group.tsr")).unwrap();
+    let base = std::env::temp_dir().join(format!("tsr-repro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dirs = [base.join("a"), base.join("bb/ccc/dddd")];
+    for d in &dirs {
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("Tsurugi.toml"), "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+        std::fs::write(d.join("src/main.tsr"), &src).unwrap();
+    }
+    let mut modes: Vec<Vec<&str>> = vec![vec![], vec!["--release"], vec!["--backend=llvm"], vec!["--static", "--release"]];
+    if Command::new("musl-gcc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        modes.push(vec!["--static"]);
+    }
+    let mut failures = vec![];
+    for m in &modes {
+        let mut sums = vec![];
+        for (i, d) in dirs.iter().enumerate() {
+            let mut c = tsr();
+            c.arg("build").args(m).current_dir(d);
+            if i == 1 {
+                c.env("TZ", "Asia/Tokyo").env("SOURCE_DATE_EPOCH", "1").env("LC_ALL", "C");
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success(), "build {:?} failed:\n{}", m, output_text(&o));
+            let prof = if m.contains(&"--release") { "release" } else { "debug" };
+            sums.push(std::fs::read(d.join("target").join(prof).join("repro")).unwrap());
+        }
+        if sums[0] != sums[1] {
+            failures.push(format!("{:?}", m));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(failures.is_empty(), "builds differ between directories: {}", failures.join(", "));
+}
+
 /// 静的リンク（N-P-07）：musl があれば `--static` は musl でリンクし、同じプログラムが同じ出力になる。
 /// 小さなプログラムは 300 KB 以内（glibc の静的リンクでは約 1 MB）
 #[test]

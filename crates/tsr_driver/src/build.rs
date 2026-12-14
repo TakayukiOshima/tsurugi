@@ -48,10 +48,20 @@ pub fn static_libc(libs: &[String]) -> Result<Option<String>, String> {
     }
 }
 
+/// 再現可能なビルド（N-S-05）：デバッグ情報に作業ディレクトリ（`/tmp/tsr-<pid>` など）と
+/// 現在のディレクトリの絶対パスを書かない。gcc（musl-gcc）と clang の両方が受け付ける
+fn repro_flags(cmd: &mut Command, work: &Path) {
+    cmd.arg(format!("-ffile-prefix-map={}=/tsr-build", work.display()));
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.arg(format!("-ffile-prefix-map={}=.", cwd.display()));
+    }
+}
+
 /// musl で静的リンクする：オブジェクトとランタイム（musl のヘッダで翻訳する）を musl-gcc でリンクする
 fn link_musl(cc: &str, obj: &Path, rt: &Path, out: &Path, release: bool, libs: &[String], search: &[String]) -> Result<(), String> {
     let mut cmd = Command::new(cc);
     cmd.arg("-static").arg(if release { "-O2" } else { "-O0" }).arg("-w");
+    repro_flags(&mut cmd, rt.parent().unwrap_or(Path::new(".")));
     if !release {
         cmd.arg("-g");
     }
@@ -83,6 +93,7 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
             if !opts.release {
                 cmd.arg("-g");
             }
+            repro_flags(&mut cmd, work);
             cmd.arg("-w").arg("-Wno-override-module").arg("-c").arg(&ll_path).arg("-o").arg(&obj);
             run(cmd, &clang)?;
             return link_musl(&cc, &obj, &rt, out, opts.release, &opts.link_libs, &opts.link_search);
@@ -93,6 +104,7 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if !opts.release {
         cmd.arg("-g");
     }
+    repro_flags(&mut cmd, work);
     cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if opts.static_link {
         cmd.arg("-static");
@@ -121,6 +133,7 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     }
     let clang = find_clang();
     let mut cmd = Command::new(&clang);
+    repro_flags(&mut cmd, work);
     cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if static_link {
         cmd.arg("-static");
@@ -181,7 +194,8 @@ pub fn compile_bare(ll: &str, out: &Path, work: &Path, t: &crate::manifest::Targ
         // カーネル内では SSE/AVX のレジスタを使わない（ユーザの FPU 状態を退避せずに済むようにする）
         // 位置独立（PIE）にして、ブートローダが乱数で決めた位置へ再配置できるようにする（KASLR、SR-04）
         "kernel" => common.extend(["-fpie", "-mno-red-zone", "-mgeneral-regs-only"].iter().map(|s| s.to_string())),
-        "uefi" => common.extend(["-mno-red-zone", "-mgeneral-regs-only", "-mno-stack-arg-probe"].iter().map(|s| s.to_string())),
+        // -mno-incremental-linker-compatible：COFF オブジェクトの時刻欄を 0 にする（再現可能なビルド、N-S-05）
+        "uefi" => common.extend(["-mno-red-zone", "-mgeneral-regs-only", "-mno-stack-arg-probe", "-mno-incremental-linker-compatible"].iter().map(|s| s.to_string())),
         _ => common.extend(["-fno-pic"].iter().map(|s| s.to_string())),
     }
     common.extend(t.cflags.iter().cloned());
@@ -192,19 +206,22 @@ pub fn compile_bare(ll: &str, out: &Path, work: &Path, t: &crate::manifest::Targ
     let mut objs = vec![];
     let obj = work.join("main.o");
     let mut cmd = Command::new(&clang);
+    repro_flags(&mut cmd, work);
     cmd.args(&common).arg(if release { "-O2" } else { "-O1" }).arg("-Wno-override-module").arg("-c").arg(&ll_path).arg("-o").arg(&obj);
     run(cmd, &clang)?;
     objs.push(obj);
     for (i, a) in t.asm.iter().enumerate() {
         let o = work.join(format!("asm{}.o", i));
         let mut cmd = Command::new(&clang);
+        repro_flags(&mut cmd, work);
         cmd.args(&common).arg("-c").arg(a).arg("-o").arg(&o);
         run(cmd, &clang)?;
         objs.push(o);
     }
     if t.kind == "uefi" {
         let mut cmd = Command::new("lld-link");
-        cmd.arg("/nologo").arg("/subsystem:efi_application").arg("/nodefaultlib").arg("/dll").arg("/machine:x64");
+        // /Brepro：PE ヘッダの時刻の代わりに内容のハッシュを書く（再現可能なビルド、N-S-05）
+        cmd.arg("/nologo").arg("/Brepro").arg("/subsystem:efi_application").arg("/nodefaultlib").arg("/dll").arg("/machine:x64");
         cmd.arg(format!("/entry:{}", t.entry.clone().unwrap_or_else(|| "efi_main".into())));
         cmd.arg(format!("/out:{}", out.display()));
         cmd.args(&t.ldflags).args(&objs);

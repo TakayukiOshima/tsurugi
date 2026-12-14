@@ -23,6 +23,10 @@ jobs:
         run: cargo build --release
       - name: 静的リンク（musl。tests/run のすべてが同じ出力になり、300 KB 以内、N-P-07）
         run: cargo test --release --test suite static_musl
+      - name: 再現可能なビルド（深さの異なる2つのディレクトリでビルドして成果物を照合する、N-S-05）
+        run: |
+          cargo test --release --test suite reproducible
+          python3 scripts/check_repro.py --quick
       - name: p2p-core の試験
         working-directory: packages/p2p-core
         run: ../../target/release/tsr test
