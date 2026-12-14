@@ -1,6 +1,21 @@
 //! シリアルコンソール（COM1）。デバッグ出力とパニック時の情報出力に使う（FR-11）
 
 use kura_kernel.arch.cpu
+use kura_kernel.arch.smp
+
+/// コンソールのロック（ビッグカーネルロックを持たない syscall の fast path からも使うので、別に守る）。
+/// 1 文字・1 回の読み出しの単位で取る（行の途中で他のコアの出力が混ざるのは、これまでと同じ）
+@align(64)
+static mut LOCK: u32 = 0
+
+fn lock() {
+    // SAFETY: LOCK のアドレスを取るだけ
+    smp.spin_lock(unsafe { &mut LOCK as *mut u32 })
+}
+fn unlock() {
+    // SAFETY: 同上
+    smp.spin_unlock(unsafe { &mut LOCK as *mut u32 })
+}
 
 pub fn init() {
     cpu.outb(0x3F9, 0x00)
@@ -14,8 +29,10 @@ pub fn init() {
 
 /// 受信した文字があれば返す（待たない）
 pub fn getc() -> Option[u8] {
-    if (cpu.inb(0x3FD) & 1) == 0 { return None }
-    Some(cpu.inb(0x3F8))
+    lock()
+    let r = if (cpu.inb(0x3FD) & 1) == 0 { None } else { Some(cpu.inb(0x3F8)) }
+    unlock()
+    r
 }
 
 fn cmos(reg: u8) -> u64 {
@@ -28,6 +45,13 @@ fn bcd(v: u64, binary: bool) -> u64 { if binary { v } else { (v & 15) + (v >> 4)
 
 /// CMOS の RTC（UTC として扱う）から UNIX 秒を求める
 pub fn rtc_unix_secs() -> u64 {
+    lock()
+    let v = rtc_read()
+    unlock()
+    v
+}
+
+fn rtc_read() -> u64 {
     // 更新中でないときに読む
     let mut n = 0
     while (cmos(0x0A) & 0x80) != 0 && n < 1000000 { n += 1 }
@@ -54,9 +78,11 @@ pub fn rtc_unix_secs() -> u64 {
 }
 
 pub fn putc(c: u8) {
+    lock()
     let mut n = 0
     while (cpu.inb(0x3FD) & 0x20) == 0 && n < 100000 { n += 1 }
     cpu.outb(0x3F8, c)
+    unlock()
 }
 
 pub fn puts(s: &str) {

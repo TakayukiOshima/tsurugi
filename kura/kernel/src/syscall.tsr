@@ -70,10 +70,68 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
     rp
 }
 
-/// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）
+/// ビッグカーネルロックを取らずに処理できる syscall か（fast path、smp.tsr の冒頭）
+fn is_fast(num: u64) -> bool {
+    num == kura_abi.SYS_DEBUG_PUTC || num == kura_abi.SYS_DEBUG_TIME || num == kura_abi.SYS_DEBUG_GETC ||
+        num == kura_abi.SYS_DEBUG_WALLCLOCK || num == kura_abi.SYS_DEBUG_LOCKSTAT
+}
+
+/// fast path の syscall の本体：呼んだスレッドのレジスタと、コンソール（専用のロック）・読むだけの値にしか触れない
+fn fast_call(t: &mut types.Tcb, num: u64, now: u64) {
+    // SAFETY: DEBUG_SYSCALLS は起動時に一度だけ書かれる
+    let dbg = unsafe { DEBUG_SYSCALLS }
+    match num {
+        kura_abi.SYS_DEBUG_PUTC => {
+            if dbg { console.putc(t.ctx[ipc.RDI] as u8) }
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_TIME => {
+            t.ctx[ipc.RDX] = sched.ticks_to_ns(now)
+            t.ctx[ipc.R8] = cpu.rdtsc()
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_GETC => {
+            match if dbg { console.getc() } else { None } {
+                Some(c) => { t.ctx[ipc.RDX] = c as u64; t.ctx[ipc.RAX] = kura_abi.OK }
+                None => { t.ctx[ipc.RAX] = kura_abi.E_TIMEOUT }
+            }
+        }
+        kura_abi.SYS_DEBUG_WALLCLOCK => {
+            t.ctx[ipc.RDX] = console.rtc_unix_secs()
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        kura_abi.SYS_DEBUG_LOCKSTAT => {
+            t.ctx[ipc.RDX] = smp.stat(t.ctx[ipc.RDI])
+            t.ctx[ipc.RAX] = kura_abi.OK
+        }
+        _ => t.ctx[ipc.RAX] = kura_abi.E_INVALID_ARGUMENT
+    }
+}
+
+/// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）。
+/// fast path で済んだときは同じスレッドの TCB（仮想アドレス）を返し、entry.S はスケジューラを通さずそのまま戻る
+/// （ビッグカーネルロックは取っていない）。0 を返したときは kura_prepare_return を通る（ロックを持っている）
 @export
-extern "C" fn kura_syscall() {
-    // レジスタは entry.S が現在の TCB に保存済み。ここからユーザへ戻るまでビッグカーネルロックを持つ
+extern "C" fn kura_syscall() -> u64 {
+    let ci = this_core()
+    // 今のコアで動いているスレッド。別のコアがこれを書き換えるのは、このコアを同期させた後だけ（cnode.stop_remote）
+    let tp = sched.core(ci).current
+    if tp != 0 && !smp.sync_pending(ci) {
+        let t = tcb(tp)
+        let num = t.ctx[ipc.RAX]
+        if is_fast(num) && t.abi != kura_abi.ABI_LINUX && t.affinity as u64 == ci && t.state == kura_abi.TS_READY {
+            // 予算は消費しない（last_entry を進めないので、次にロックを取って入ったときにまとめて消費する）
+            fast_call(t, num, cpu.rdtsc())
+            smp.count_fast(ci)
+            return phys.va(tp)
+        }
+    }
+    syscall_slow()
+    0
+}
+
+/// ビッグカーネルロックを取って行う syscall。ここからユーザへ戻るまでロックを持つ
+fn syscall_slow() {
     smp.lock()
     let ci = this_core()
     let now = enter(ci)
@@ -159,26 +217,9 @@ extern "C" fn kura_syscall() {
             sched.core(ci).current = 0
             sched.enqueue(tp)
         }
-        kura_abi.SYS_DEBUG_PUTC => {
-            // SAFETY: 起動時に一度だけ書かれる
-            if unsafe { DEBUG_SYSCALLS } { console.putc(t.ctx[ipc.RDI] as u8) }
-            t.ctx[ipc.RAX] = kura_abi.OK
-        }
-        kura_abi.SYS_DEBUG_TIME => {
-            t.ctx[ipc.RDX] = sched.ticks_to_ns(now)
-            t.ctx[ipc.R8] = cpu.rdtsc()
-            t.ctx[ipc.RAX] = kura_abi.OK
-        }
-        kura_abi.SYS_DEBUG_GETC => {
-            // SAFETY: 起動時に一度だけ書かれる
-            match if unsafe { DEBUG_SYSCALLS } { console.getc() } else { None } {
-                Some(c) => { t.ctx[ipc.RDX] = c as u64; t.ctx[ipc.RAX] = kura_abi.OK }
-                None => { t.ctx[ipc.RAX] = kura_abi.E_TIMEOUT }
-            }
-        }
-        kura_abi.SYS_DEBUG_WALLCLOCK => {
-            t.ctx[ipc.RDX] = console.rtc_unix_secs()
-            t.ctx[ipc.RAX] = kura_abi.OK
+        kura_abi.SYS_DEBUG_PUTC | kura_abi.SYS_DEBUG_TIME | kura_abi.SYS_DEBUG_GETC | kura_abi.SYS_DEBUG_WALLCLOCK | kura_abi.SYS_DEBUG_LOCKSTAT => {
+            // fast path を使えなかったとき（同期の要求が来ていたときなど）は、ロックの内側で同じ処理をする
+            fast_call(t, num, now)
         }
         kura_abi.SYS_DEBUG_HALT => {
             // SAFETY: 同上

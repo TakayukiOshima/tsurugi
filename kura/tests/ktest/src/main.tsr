@@ -107,6 +107,14 @@ extern "C" fn reader(shared: u64, status: u64) {
     loop { wr(status, rd(shared)) }
 }
 
+/// T-14：時刻の syscall を呼び続けて、呼んだ回数を数えるスレッド（ビッグカーネルロックを取らない fast path の試験）
+extern "C" fn time_caller(counter: u64) {
+    loop {
+        let _ = sys.time_ns()
+        wr(counter, rd(counter) + 1)
+    }
+}
+
 /// スレッドを作る：TCB・IPC バッファ・スタック（2 ページ）。戻り値は TCB のスロット
 fn thread(entry: u64, stack_top: u64, arg0: u64, arg1: u64, prio: u64, idx: u64) -> u64 { thread_fh(entry, stack_top, arg0, arg1, prio, idx, 0) }
 
@@ -439,6 +447,7 @@ fn smp_test() {
         result("T-13", true, "single core (multi-core checks skipped)")
         return
     }
+    lock_test(n)
     // 1. 並行に動く：他のコア（最大 3 つ）で回し続けるスレッドがすべて進み、自分の仕事量も 1 コアだけのときと同じ程度
     let m = if n > 4 { 4 } else { n }
     let alone_ref = busy_ns(50_000_000)
@@ -532,4 +541,60 @@ fn smp_test() {
     io.puts(if faulted { "page fault at the unmapped address" } else { "NO FAULT (stale TLB)" })
     io.puts("\n")
     result("T-13", parallel && stopped && resumed && migrated && ipc_ok && seen && faulted, "threads run in parallel on all cores; remote suspend/migrate, cross-core IPC and TLB shootdown")
+}
+
+/// T-14（細かいロック）：時刻・コンソール・統計の syscall はビッグカーネルロックを取らない（fast path）。
+/// 他のコア（最大 3 つ）で時刻の syscall を呼び続けるスレッドを動かしても、ロックを取る回数は呼んだ回数よりずっと少なく、
+/// このコアの時刻の syscall も同じように進む
+fn lock_test(n: u64) {
+    let m = if n > 4 { 4 } else { n }
+    let base = SMP_COUNTERS_VA + 0x800
+    let mut ts = [0u64; 4]
+    let mut k: u64 = 1
+    while k < m {
+        let t = thread(fnaddr1(time_caller), SMP_STACKS + 0xA0_0000 + k * 0x10000, base + k * 8, 0, 100, 72 + k)
+        let sc = new_obj(kura_abi.OBJ_SCHED_CONTEXT, 0)
+        inv.sc_configure(sc, SCTL, 10_000_000, 10_000_000)
+        inv.sc_bind(sc, t)
+        let _ = inv.tcb_set_affinity(t, k)
+        ts[k as usize] = t
+        k += 1
+    }
+    let alone = busy_ns(50_000_000)
+    let f0 = sys.lock_stat(0)
+    let a0 = sys.lock_stat(1)
+    let w0 = sys.lock_stat(2)
+    k = 1
+    while k < m { inv.tcb_resume(ts[k as usize]); k += 1 }
+    let mut c0 = [0u64; 4]
+    k = 1
+    while k < m { c0[k as usize] = rd(base + k * 8); k += 1 }
+    let mine = busy_ns(100_000_000)
+    let mut others: u64 = 0
+    k = 1
+    while k < m { others += rd(base + k * 8) - c0[k as usize]; k += 1 }
+    k = 1
+    while k < m { inv.tcb_suspend(ts[k as usize]); k += 1 }
+    let fast = sys.lock_stat(0) - f0
+    let acq = sys.lock_stat(1) - a0
+    let cont = sys.lock_stat(2) - w0
+    let calls = mine + others
+    io.puts("KTEST: T-14 time syscalls in 100 ms: this core ")
+    io.dec(mine)
+    io.puts(" (alone in 50 ms ")
+    io.dec(alone)
+    io.puts("), ")
+    io.dec(m - 1)
+    io.puts(" other cores ")
+    io.dec(others)
+    io.puts("; fast path ")
+    io.dec(fast)
+    io.puts(", big kernel lock taken ")
+    io.dec(acq)
+    io.puts(" times (contended ")
+    io.dec(cont)
+    io.puts(")\n")
+    // このコアの速さは QEMU（TCG）がホストの CPU をどれだけ使えるかで変わるので、表示だけにする
+    let ok = others > 0 && mine > 0 && fast >= calls && acq * 10 < calls
+    result("T-14", ok, "time syscalls on several cores at once use the fast path without the big kernel lock")
 }

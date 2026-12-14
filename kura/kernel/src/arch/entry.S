@@ -72,6 +72,9 @@ kura_syscall_entry:
     movq %gs:8, %rsp
     xorq %rbp, %rbp
     call kura_syscall
+    /* RAX != 0：fast path（ビッグカーネルロックを取らずに済んだ）。同じスレッドへそのまま戻る */
+    testq %rax, %rax
+    jnz kura_resume_user
     jmp kura_return_to_user
 
 /* ---------------- 割込み・例外 ---------------- */
@@ -435,6 +438,7 @@ kernel_trap:
     .globl kura_return_to_user
 kura_return_to_user:
     call kura_prepare_return
+kura_resume_user:
     /* RAX = 次に動かすスレッドの TCB（仮想アドレス）。GS の現在の TCB も更新済み */
     movq %rax, %rsp
     cmpq $0, CTX_KIND(%rsp)

@@ -24,6 +24,9 @@ pub const SYS_DEBUG_HALT: u64 = 0xFF02
 pub const SYS_DEBUG_GETC: u64 = 0xFF03
 /// CMOS の RTC から読んだ UTC の UNIX 秒（RDX）。起動時に読み、以後は単調時計を足す
 pub const SYS_DEBUG_WALLCLOCK: u64 = 0xFF04
+/// ロックの統計の合計（RDX）。RDI：0 ビッグカーネルロックを取らずに済んだ syscall の回数、1 ロックを取った回数、
+/// 2 待たされた回数、3 待った TSC の刻み
+pub const SYS_DEBUG_LOCKSTAT: u64 = 0xFF05
 
 // ---------------- エラーコード（2.3） ----------------
 pub const OK: u64 = 0

@@ -5,6 +5,13 @@
 //!   FPU の内容をスレッドへ退避し、CR3 をカーネルの表に替えて TLB を消す。ページの unmap・VSpace の破棄
 //!   （TLB の無効化、shootdown）と、他のコアで実行中のスレッドを止める・移すときに使う
 //! ロックを待つコアは割込みを止めているので、同期の要求はロックを待つループの中で処理する（デッドロックしない）。
+//!
+//! 細かいロック：ビッグカーネルロックを取らない経路もある。
+//! - syscall の fast path（syscall.tsr）：時刻・コンソール・統計の syscall は、今のコアで動いているスレッドの
+//!   レジスタだけを読み書きし、カーネルの共有の状態に触れないので、ロックを取らずに同じスレッドへ戻る
+//!   （同期の要求が来ていれば使わない。来るのが後なら、要求した側は IPI でこのコアがロックを待つまで待つ）
+//! - コンソール（シリアルと CMOS の RTC）は専用のスピンロック（console.tsr）で守る
+//! ロックの順序：ビッグカーネルロック → コンソールのロック（コンソールのロックを持ったまま他のロックは待たない）。
 
 use kura_kernel.arch.cpu
 use kura_kernel.arch.apic
@@ -50,6 +57,66 @@ static mut BKL: Ticket = Ticket { next: 0, pad0: [0; 15], owner: 0, pad1: [0; 15
 /// ロックを持っているコア（調べるため。持っていなければ 64）
 static mut HOLDER: u64 = 64
 
+/// ロックの統計（コアごと。そのコアだけが書く）：ビッグカーネルロックを取った回数・待たされた回数・待った TSC の刻み、
+/// ビッグカーネルロックを取らずに済ませた syscall（fast path）の回数
+pub static mut BKL_ACQUIRES: [64]u64 = [0; 64]
+pub static mut BKL_CONTENDED: [64]u64 = [0; 64]
+pub static mut BKL_WAIT: [64]u64 = [0; 64]
+pub static mut FAST_SYSCALLS: [64]u64 = [0; 64]
+
+/// 統計の合計（which：0 fast path の syscall、1 ロックを取った回数、2 待たされた回数、3 待った刻み）
+pub fn stat(which: u64) -> u64 {
+    let mut sum: u64 = 0
+    let mut i: u64 = 0
+    while i < 64 {
+        // SAFETY: 他のコアが書いている欄を読むだけ（揃った 8 バイトの読み出しで、値は単調に増える）
+        unsafe {
+            sum += match which {
+                0 => load64(&FAST_SYSCALLS[i as usize] as *const u64)
+                1 => load64(&BKL_ACQUIRES[i as usize] as *const u64)
+                2 => load64(&BKL_CONTENDED[i as usize] as *const u64)
+                3 => load64(&BKL_WAIT[i as usize] as *const u64)
+                _ => 0
+            }
+        }
+        i += 1
+    }
+    sum
+}
+
+/// 小さなスピンロック（ビッグカーネルロックとは別のもの）。割込みを止めた区間でだけ取り、持ったまま他のロックを待たない
+pub fn spin_lock(p: *mut u32) {
+    // SAFETY: 1 コアの間はロックしない
+    if !unsafe { ON } { return }
+    loop {
+        // SAFETY: p は揃った 4 バイト。xchg は不可分（lock を含む）
+        let old = unsafe { asm("xchgl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", p, 1u32) as u32 }
+        if old == 0 { break }
+        while load32(p as *const u32) != 0 { cpu.pause() }
+    }
+    barrier()
+}
+
+pub fn spin_unlock(p: *mut u32) {
+    // SAFETY: 同上
+    if !unsafe { ON } { return }
+    barrier()
+    // SAFETY: 持っているコアだけが 0 に戻す（x86 では前の書込みの後に見える）
+    unsafe { std.intrinsics.volatile_store(p, 0u32) }
+}
+
+/// このコアへの同期の要求が来ているか（来ていれば fast path を使わず、ロックを取って答える）
+pub fn sync_pending(me: u64) -> bool {
+    // SAFETY: 読むだけ
+    unsafe { load64(&SYNC_REQ[(me & 63) as usize] as *const u64) } != 0
+}
+
+/// fast path の syscall を数える（このコアの欄）
+pub fn count_fast(me: u64) {
+    // SAFETY: このコアだけが書く
+    unsafe { FAST_SYSCALLS[(me & 63) as usize] += 1 }
+}
+
 /// このコアの番号（GS のコアごとの領域から読む）
 pub fn this_core() -> u64 {
     // SAFETY: 起動時に一度だけ書かれる
@@ -93,13 +160,24 @@ pub fn lock() {
     // SAFETY: BKL のアドレスを取るだけ
     let (np, op) = unsafe { (&mut BKL.next as *mut u32, &BKL.owner as *const u32) }
     let t = atomic_fetch_inc(np)
-    while load32(op) != t {
-        serve(me)
-        cpu.pause()
+    if load32(op) != t {
+        let t0 = cpu.rdtsc()
+        while load32(op) != t {
+            serve(me)
+            cpu.pause()
+        }
+        // SAFETY: このコアの欄
+        unsafe {
+            BKL_CONTENDED[me as usize] += 1
+            BKL_WAIT[me as usize] += cpu.rdtsc() - t0
+        }
     }
     barrier()
     // SAFETY: ロックの内側
-    unsafe { HOLDER = me }
+    unsafe {
+        HOLDER = me
+        BKL_ACQUIRES[me as usize] += 1
+    }
     serve(me)
 }
 

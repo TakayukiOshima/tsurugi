@@ -310,6 +310,13 @@ pub fn getc() -> Option[u8] {
     if r.rax == kura_abi.OK { Some(r.rdx as u8) } else { None }
 }
 
+/// カーネルのロックの統計（kura_abi.SYS_DEBUG_LOCKSTAT）
+pub fn lock_stat(which: u64) -> u64 {
+    let mut r = Regs.new(kura_abi.SYS_DEBUG_LOCKSTAT, which, 0)
+    syscall(&mut r)
+    r.rdx
+}
+
 /// RTC から読んだ UTC の UNIX 秒
 pub fn wallclock_secs() -> u64 {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_WALLCLOCK, 0, 0)

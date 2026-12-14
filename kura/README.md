@@ -124,6 +124,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤは静的な ELF・1 スレッドまで。io_uring・動的リンクがない） |
 | T-13 | 64 コア・2 NUMA ノード | 合格（`KURA_SMP=64 KURA_NUMA=2`。全 64 コアでスレッドが動く、他のコアで動くスレッドと並行に自分の仕事が進む、他のコアで動いているスレッドの停止・再開・移動、コアをまたぐ Call/ReplyRecv、別のコアが読んでいるページを unmap するとすぐにページフォールト（TLB shootdown））。`kura.py test` は既定で 4 コア・2 NUMA ノード |
+| T-14 | ビッグカーネルロックを取らない syscall | 合格（他の 3 コアで時刻の syscall を呼び続けるスレッドと同時に、このコアでも呼ぶ。すべて fast path を通り、100 ms で約 2.2〜2.7 万回の呼出しの間にロックを取ったのは約 200 回（タイマ・スケジューラの分）。fast path を止めて比べると、同じ条件で約 3,600 回・ロックの取得 3,775 回（うち待たされた 2,980 回）で、呼出しの数は約 6 倍。TCG のエミュレーションでの値） |
 
 カーネルの単体テスト（ホスト上）：アドレス解決・retype・Copy/Mint/Revoke/Delete・Call/Reply・タイムアウト・スケジューラと予算・Notification など 10 件が合格。
 
@@ -142,7 +143,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルはビッグカーネルロック（チケットロック）で守る。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped にノード番号を書く。コアごとに SchedControl を root に渡す |
+| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルはビッグカーネルロック（チケットロック）で守り、時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped にノード番号を書く。コアごとに SchedControl を root に渡す |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
@@ -375,7 +376,8 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
 - IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
-- カーネルはビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
+- カーネルの大部分（IPC・スケジューラ・ケイパビリティ・メモリ管理）はビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
+- ロックを取らないのは、今のコアで動いているスレッドのレジスタとコンソールにしか触れない syscall（`SYS_DEBUG_PUTC`・`TIME`・`GETC`・`WALLCLOCK`・`LOCKSTAT`）だけです。スケジューラを通らずに同じスレッドへ戻り、予算は次にロックを取って入ったときにまとめて消費します。そのコアへの同期の要求（TLB shootdown・停止・移動）が来ていれば使いません。デバイスのポーリング（`time_ns`）とコンソールの出力が他のコアの IPC と競らなくなります。ロックの統計は `SYS_DEBUG_LOCKSTAT`（`kura_libos.sys.lock_stat`）で読めます
 - root task と Tsumugi のサーバの最初のスレッドはコア 0 で動きます（policy でのコアの指定はまだありません）。std.thread のワーカーはコア 1 番から順に割り振ります
 - std.thread のワーカーは一度作ると消さず、次の仕事を待ちます（最大 `threads` 個。それより多く同時に spawn すると、待ち行列に入って空いたワーカーが順に動かします）。ワーカーのスタックは 256 KiB です
 - kura_rt のファイル・ソケット・標準入出力の表はロックで守っていないため、std.thread のスレッドの中では計算とメモリの確保・解放だけを行います（入出力は最初のスレッドから）
@@ -398,6 +400,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
+カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
 ディスクの鍵の回復の手段（回復用の鍵、Secure Boot の設定を変えたときの封印し直し）、
 Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。
