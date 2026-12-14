@@ -136,6 +136,12 @@ fn linux_test() {
     let tht = String.from_utf8_lossy(th.stdout.as_slice())
     println("RTSMOKE: linux {}", tht.trim())
     check("linux pthreads (clone, futex, mutex, condvar, TLS, join)", th.status == 0 && tht.contains("sum=900000 join=15 tids=1 timed=ok again=40 tls_main=7"))
+    let sg = std.process.Command.new("/bin/lxtest").arg("signals").current_dir("/lx").timeout_ms(60000).output().unwrap()
+    let sgt = String.from_utf8_lossy(sg.stdout.as_slice())
+    println("RTSMOKE: linux {} (status {})", sgt.trim(), sg.status)
+    check("linux signals (handlers, mask, SIGSEGV, timers, EINTR, pthread_cancel, sigaltstack)", sg.status == 0 && sgt.contains("user=1 mask=1 segv=1 alarm=1 eintr=1 cancel=1 altstack=1"))
+    let ab = std.process.Command.new("/bin/lxtest").arg("abort").current_dir("/lx").timeout_ms(30000).output().unwrap()
+    check("linux abort ends with SIGABRT", ab.status == 134 && String.from_utf8_lossy(ab.stdout.as_slice()).contains("aborting"))
     let f = std.process.Command.new("/bin/lxtest").arg("fault").current_dir("/lx").output().unwrap()
     check("linux fault is reported", f.status == 139)
     let mut k = 0

@@ -127,6 +127,13 @@ pub const L_TCB_BIND_NOTIFICATION: u64 = 0x26
 pub const L_TCB_SET_FS_BASE: u64 = 0x27
 /// スレッドの syscall の扱い（MR0：ABI_KURA か ABI_LINUX）
 pub const L_TCB_SET_ABI: u64 = 0x28
+/// 止めた（TS_INACTIVE の）スレッドの文脈をすべて読む・書く（Linux のシグナルの配送と rt_sigreturn に使う）。
+/// MR の並び（CONTEXT_WORDS 個）：0〜14 が汎用レジスタ（rax rbx rcx rdx rsi rdi rbp r8〜r15）、15 rip、16 rflags、17 rsp、
+/// 18〜81 が FPU・SSE の状態（fxsave の 512 バイト）。書くとき rip・rsp はユーザの正規のアドレスに限り、rflags と MXCSR は
+/// ユーザが変えてよいビットだけを使う
+pub const L_TCB_READ_CONTEXT: u64 = 0x29
+pub const L_TCB_WRITE_CONTEXT: u64 = 0x2A
+pub const CONTEXT_WORDS: u64 = 82
 pub const ABI_KURA: u64 = 0
 /// Linux の ABI：syscall 命令をカーネルは解釈せず、L_FAULT_LINUX_SYSCALL のフォールトとして fault_handler に送る
 pub const ABI_LINUX: u64 = 1

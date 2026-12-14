@@ -775,6 +775,7 @@ def main():
         if shutil.which("gcc"):
             ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out
             ok = ok and "RTSMOKE: PASS linux pthreads" in out
+            ok = ok and "RTSMOKE: PASS linux signals" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":

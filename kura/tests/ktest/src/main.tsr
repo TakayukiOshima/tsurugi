@@ -382,6 +382,32 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("\n")
     result("T-10", good, "20000 Call/ReplyRecv round trips correct")
 
+    // T-15：止めたスレッドの文脈をすべて読む・書く（Linux のシグナル）。動いているスレッドには断り、カーネルの番地・
+    // 変えてはいけないフラグ・MXCSR の予約ビットは書かせない
+    let ct = thread(fnaddr1(spinner), T2_STACK + 0x200000, SPIN_COUNTER_VA, 0, 100, 60)
+    let c1 = inv.tcb_read_context(ct)
+    let mut ok15 = match c1 { Some(c) => c[15] == fnaddr1(spinner) && c[17] == T2_STACK + 0x200000 - 8 && c[5] == SPIN_COUNTER_VA && c[21] & 0xFFFF == 0x1F80, None => false }
+    let mut cx = match c1 { Some(c) => c, None => [0u64; 82] }
+    cx[16] = 0xFFFF_FFFF
+    cx[21] = 0xFFFF_FFFF_FFFF_1F80
+    cx[1] = 0x1234_5678
+    let e_ok = inv.tcb_write_context(ct, &cx)
+    let c2 = inv.tcb_read_context(ct)
+    ok15 = ok15 && e_ok == kura_abi.OK && match c2 { Some(c) => c[16] == 0xED7 && c[21] == 0x1F80 && c[1] == 0x1234_5678, None => false }
+    let mut bad = cx
+    bad[15] = 0xFFFF_8000_0000_0000
+    let e_rip = inv.tcb_write_context(ct, &bad)
+    bad = cx
+    bad[17] = 0x0000_8000_0000_0000
+    let e_rsp = inv.tcb_write_context(ct, &bad)
+    ok15 = ok15 && e_rip == kura_abi.E_INVALID_ARGUMENT && e_rsp == kura_abi.E_INVALID_ARGUMENT
+    inv.tcb_resume(ct)
+    let e_run = match inv.tcb_read_context(ct) { Some(_) => kura_abi.OK, None => kura_abi.E_ILLEGAL_OPERATION }
+    let e_wrun = inv.tcb_write_context(ct, &cx)
+    inv.tcb_suspend(ct)
+    ok15 = ok15 && e_run == kura_abi.E_ILLEGAL_OPERATION && e_wrun == kura_abi.E_ILLEGAL_OPERATION
+    result("T-15", ok15, "read/write the full context of a stopped thread; refuse running threads, kernel addresses, privileged flags")
+
     smp_test()
 
     // SAFETY: 単一スレッド

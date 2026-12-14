@@ -13,7 +13,24 @@ use kura_kernel.object.untyped
 use kura_kernel.ipc.ipc
 use kura_kernel.sched.sched
 use kura_kernel.audit
+use kura_kernel.arch.smp
+use kura_kernel.arch.cpu
 use kura_abi
+
+/// 止めたスレッドの FPU の内容を TCB に書き出し、どのコアも持ち主でなくする（READ・WRITE_CONTEXT の前）
+fn flush_fpu(tp: u64) {
+    let me = smp.this_core()
+    let h = smp.fpu_holder(tp)
+    if h < 64 && h != me { smp.sync(h) }
+    // SAFETY: ビッグカーネルロックの内側。このコアでは呼出し元が動いているので、ここに tp の内容は通常ない
+    unsafe {
+        if smp.FPU_OWNER[me as usize] == tp {
+            cpu.fxsave(phys.va(tp + types.TCB_FPU_OFFSET))
+            tcb(tp).fpu_valid = 1
+            smp.FPU_OWNER[me as usize] = 0
+        }
+    }
+}
 
 /// 操作に必要な権限と、引数ワード数・追加ケイパビリティ数
 fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
@@ -35,6 +52,8 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FS_BASE) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_CONTEXT) => (kura_abi.R_READ, 0, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_CONTEXT) => (w, kura_abi.CONTEXT_WORDS, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_BIND) => (w, 1, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
@@ -240,6 +259,52 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             // ユーザの半分の正規のアドレスだけ（カーネルの半分を指させない）
             if a0 >= 0x0000_8000_0000_0000 { return kura_abi.E_INVALID_ARGUMENT }
             tcb(c.obj()).ctx[ipc.FS_BASE] = a0
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_CONTEXT) => {
+            let tg = c.obj()
+            if tcb(tg).state != kura_abi.TS_INACTIVE { return kura_abi.E_ILLEGAL_OPERATION }
+            flush_fpu(tg)
+            let mut k: u64 = 0
+            while k < 15 { ipc.set_mr(t, k, tcb(tg).ctx[k as usize]); k += 1 }
+            ipc.set_mr(t, 15, tcb(tg).ctx[ipc.RIP])
+            ipc.set_mr(t, 16, tcb(tg).ctx[ipc.RFLAGS])
+            ipc.set_mr(t, 17, tcb(tg).ctx[ipc.RSP])
+            let valid = tcb(tg).fpu_valid != 0
+            k = 0
+            while k < 64 {
+                // まだ FPU を使っていないスレッドは初期状態（FCW 0x37F、MXCSR 0x1F80）
+                let v = if valid { phys.rd64(tg + types.TCB_FPU_OFFSET + 8 * k) } else if k == 0 { 0x37F } else if k == 3 { 0x0000_FFFF_0000_1F80 } else { 0 }
+                ipc.set_mr(t, 18 + k, v)
+                k += 1
+            }
+            t.ctx[ipc.RSI] = kura_abi.tag(0, kura_abi.CONTEXT_WORDS, 0)
+            kura_abi.OK
+        }
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_CONTEXT) => {
+            let tg = c.obj()
+            if tcb(tg).state != kura_abi.TS_INACTIVE { return kura_abi.E_ILLEGAL_OPERATION }
+            let rip = ipc.mr(t, 15)
+            let rsp = ipc.mr(t, 17)
+            // ユーザの半分の正規のアドレスだけ（iretq で例外にしない・カーネルを指させない）
+            if rip >= 0x0000_8000_0000_0000 || rsp >= 0x0000_8000_0000_0000 { return kura_abi.E_INVALID_ARGUMENT }
+            flush_fpu(tg)
+            let mut k: u64 = 0
+            while k < 15 { tcb(tg).ctx[k as usize] = ipc.mr(t, k); k += 1 }
+            tcb(tg).ctx[ipc.RIP] = rip
+            tcb(tg).ctx[ipc.RSP] = rsp
+            // CF PF AF ZF SF DF OF だけを残し、割込みを有効にする（TF・IOPL などは立てさせない）
+            tcb(tg).ctx[ipc.RFLAGS] = (ipc.mr(t, 16) & 0xCD5) | 0x202
+            tcb(tg).ctx[ipc.KIND] = 1
+            k = 0
+            while k < 64 {
+                let mut v = ipc.mr(t, 18 + k)
+                // MXCSR（バイト 24〜27）の予約ビットは fxrstor の例外になるので落とす。MXCSR_MASK（28〜31）は読まれない
+                if k == 3 { v = v & 0xFFFF }
+                phys.wr64(tg + types.TCB_FPU_OFFSET + 8 * k, v)
+                k += 1
+            }
+            tcb(tg).fpu_valid = 1
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => {

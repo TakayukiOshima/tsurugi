@@ -495,7 +495,8 @@ impl Running {
             // Linux の子：待たせている syscall（ソケット・poll・nanosleep・futex）をもう一度試す。
             // futex だけを待つスレッドは、ほかのスレッドの syscall か期限でしか変わらないので、受け取りを待ってよい
             let mut busy = false
-            let mut wake_at = 0u64
+            // alarm（SIGALRM）の期限も起きる時刻に入れる
+            let mut wake_at = match &mut self.lx { Some(p) => p.tick(), None => 0 }
             let n = match &self.lx { Some(p) => p.th.len(), None => 0 }
             let mut i = 0usize
             while i < n {
@@ -553,6 +554,34 @@ impl Running {
                 match self.linux_syscall(t, mr) { Some(o) => return Some(o), None => {} }
                 continue
             }
+            if r.badge() & 0xff == BADGE_FAULT && self.lx.is_some() {
+                // Linux の子のフォールト：handler があれば SIGSEGV などとして届け、なければ終わる
+                let t = (r.badge() >> 8) as usize
+                let act = match &mut self.lx {
+                    Some(p) => if t < p.th.len() && p.th[t].alive {
+                        let _ = p.replies.pop()
+                        p.th[t].reply = rep
+                        Some(p.fault(t, r.label(), r.mr(0), r.mr(1), &mut self.proxy))
+                    } else { None },
+                    None => None,
+                }
+                match act {
+                    Some(kura_rt.linux.Act.Gone) => continue,
+                    Some(kura_rt.linux.Act.Exit(code)) => {
+                        io.puts("kura_rt: linux program killed by a fault (label ")
+                        io.hex(r.label())
+                        io.puts(", addr ")
+                        io.hex(r.mr(0))
+                        io.puts(", rip ")
+                        io.hex(r.mr(2))
+                        io.puts(")\n")
+                        let _ = inv.tcb_suspend(self.tcb)
+                        let (out, err) = match &mut self.lx { Some(p) => { p.suspend_all(); (std.mem.replace(&mut p.out, Vec.new()), std.mem.replace(&mut p.err, Vec.new())) }, None => (Vec.new(), Vec.new()) }
+                        return Some(self.finish(Outcome { status: code, out: out, err: err, timed_out: false }))
+                    }
+                    _ => {}
+                }
+            }
             if r.badge() & 0xff == BADGE_FAULT {
                 let _ = inv.tcb_suspend(self.tcb)
                 io.puts("kura_rt: child process faulted (label ")
@@ -582,7 +611,7 @@ impl Running {
 
     /// Linux の子の syscall を 1 つ行う：答えるか、待つ（pending に残す）か、終わる（結果を返す）
     fn linux_syscall(&mut self, t: usize, mr: [9]u64) -> Option[Outcome] {
-        let act = match &mut self.lx { Some(p) => { p.cur = t; p.syscall(mr, &mut self.proxy) }, None => return None }
+        let act = match &mut self.lx { Some(p) => p.run(t, mr, &mut self.proxy), None => return None }
         match act {
             kura_rt.linux.Act.Ret(v) => {
                 let rep = match &mut self.lx {
@@ -596,7 +625,8 @@ impl Running {
                 match &mut self.lx { Some(p) => p.th[t].pending = Some(mr), None => {} }
                 None
             }
-            kura_rt.linux.Act.Gone => None,
+            // スレッドが終わったか、シグナルの handler へ入った（返信はしない）
+            kura_rt.linux.Act.Gone => { match &mut self.lx { Some(p) => p.th[t].pending = None, None => {} }; None }
             kura_rt.linux.Act.Exit(code) => {
                 let _ = inv.tcb_suspend(self.tcb)
                 match &mut self.lx { Some(p) => p.suspend_all(), None => {} }

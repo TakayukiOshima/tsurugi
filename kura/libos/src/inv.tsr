@@ -48,6 +48,21 @@ pub fn tcb_write_registers_rax(tcb: u64, resume: bool, rip: u64, rsp: u64, rax: 
     sys.crate_ipcbuf_set(9, rax)
     sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 10, [if resume { 1 } else { 0 }, rip, rsp, 0]).err()
 }
+/// 止めたスレッドの文脈をすべて読む（kura_abi.L_TCB_READ_CONTEXT の並び）
+pub fn tcb_read_context(tcb: u64) -> Option[[82]u64] {
+    let r = sys.call(tcb, kura_abi.L_TCB_READ_CONTEXT, 0, [0, 0, 0, 0])
+    if r.err() != kura_abi.OK { return None }
+    let mut v = [0u64; 82]
+    let mut i = 0usize
+    while i < 82 { v[i] = r.mr(i as u64); i += 1 }
+    Some(v)
+}
+/// 止めたスレッドの文脈をすべて書く（動かすのは tcb_resume）
+pub fn tcb_write_context(tcb: u64, v: &[82]u64) -> u64 {
+    let mut i = 4usize
+    while i < 82 { sys.crate_ipcbuf_set(i as u64, v[i]); i += 1 }
+    sys.call(tcb, kura_abi.L_TCB_WRITE_CONTEXT, 82, [v[0], v[1], v[2], v[3]]).err()
+}
 /// スレッドの FS の基底（Linux の TLS。arch_prctl(ARCH_SET_FS) の代わり）
 pub fn tcb_set_fs_base(tcb: u64, base: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_FS_BASE, 1, [base, 0, 0, 0]).err() }
 /// スレッドの syscall の扱い（kura_abi.ABI_KURA か ABI_LINUX）

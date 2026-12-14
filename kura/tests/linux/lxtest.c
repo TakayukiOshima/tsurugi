@@ -2,12 +2,17 @@
 // 引数なし：引数・環境変数・標準入力・ファイル・ディレクトリ・メモリ・TLS・時刻・乱数を試し、終了コード 3 で終わる
 // tcp：ループバックの TCP（poll と非ブロッキングの送受信）。sleep：nanosleep。fault：NULL に書く
 // threads：pthread（clone・futex）。mutex・条件変数（期限つきも）・スレッドごとの TLS・malloc・join・gettid
+// signals：シグナル（kill・mask・FPU の保存・SIGSEGV からの siglongjmp・setitimer と pause・EINTR・pthread_cancel・sigaltstack）
+// abort：abort()（SIGABRT で終わる）
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,7 +186,112 @@ static int threads(void) {
     return sum == (long)WORKERS * ROUNDS + 40L * ROUNDS && joined == 15 && distinct && again == 40 && tls_counter == 7 ? 0 : 1;
 }
 
+static volatile sig_atomic_t got_usr1, got_usr2, got_alrm, usr1_code, usr2_code, usr1_pid, was_alt;
+static volatile double fpu_in_handler;
+static sigjmp_buf segv_env;
+static volatile void *segv_addr;
+static char altstack[65536];
+
+static void on_usr1(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    got_usr1++;
+    usr1_code = si->si_code;
+    usr1_pid = si->si_pid;
+    // handler の中で FPU・SSE を使う（割り込まれた側の値が壊れないこと）
+    volatile double x = 1.0;
+    for (int i = 0; i < 10; i++) x = x * 3.5 + sig;
+    fpu_in_handler = x;
+}
+static void on_usr2(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; got_usr2++; usr2_code = si->si_code; }
+static void on_alrm(int sig) { (void)sig; got_alrm++; }
+static void on_segv(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; segv_addr = si->si_addr; siglongjmp(segv_env, 1); }
+static void alt_handler(int sig) { (void)sig; char here; was_alt = &here >= altstack && &here < altstack + sizeof altstack; }
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    struct timespec ts = {5, 0};
+    long t0 = now_ms();
+    int r = nanosleep(&ts, NULL);
+    long dt = now_ms() - t0;
+    return (void *)(long)(r == -1 && errno == EINTR && dt < 3000 ? 1 : 0);
+}
+static void *cancelled(void *arg) {
+    (void)arg;
+    for (;;) { struct timespec ts = {5, 0}; nanosleep(&ts, NULL); }
+    return NULL;
+}
+
+static int signals(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_usr1;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_sigaction = on_usr2;
+    sigaction(SIGUSR2, &sa, NULL);
+    // kill：戻る前に handler が動く。FPU の値は保たれる
+    volatile double keep = 2.25;
+    double before = keep * 7.0;
+    kill(getpid(), SIGUSR1);
+    int user = got_usr1 == 1 && usr1_code == SI_USER && usr1_pid == getpid() && keep * 7.0 == before && fpu_in_handler > 1000.0;
+    // mask：止めている間は届かず、外すと届く（raise は tgkill）
+    sigset_t m, old;
+    sigemptyset(&m);
+    sigaddset(&m, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &m, &old);
+    raise(SIGUSR2);
+    sigset_t pend;
+    sigpending(&pend);
+    int held = got_usr2 == 0 && sigismember(&pend, SIGUSR2);
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    int mask = held && got_usr2 == 1 && usr2_code == SI_TKILL;
+    // SIGSEGV から siglongjmp で戻る
+    sa.sa_sigaction = on_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    int segv = 0;
+    if (sigsetjmp(segv_env, 1) == 0) { *(volatile int *)16 = 1; } else { segv = segv_addr == (void *)16; }
+    signal(SIGSEGV, SIG_DFL);
+    // setitimer と pause
+    signal(SIGALRM, on_alrm);
+    struct itimerval it = {{0, 0}, {0, 100000}};
+    long a0 = now_ms();
+    setitimer(ITIMER_REAL, &it, NULL);
+    int pr = pause();
+    long adt = now_ms() - a0;
+    int alarm_ok = pr == -1 && errno == EINTR && got_alrm == 1 && adt >= 90 && adt < 2000;
+    // 待っている nanosleep を別のスレッドから中断する（SA_RESTART なし）
+    pthread_t t;
+    pthread_create(&t, NULL, sleeper, NULL);
+    struct timespec ts = {0, 100000000};
+    nanosleep(&ts, NULL);
+    pthread_kill(t, SIGUSR1);
+    void *r;
+    pthread_join(t, &r);
+    int eintr = (long)r == 1 && got_usr1 == 2;
+    // pthread_cancel（取り消し点の nanosleep で止まっているスレッド）
+    pthread_create(&t, NULL, cancelled, NULL);
+    nanosleep(&ts, NULL);
+    pthread_cancel(t);
+    pthread_join(t, &r);
+    int cancel = r == PTHREAD_CANCELED;
+    // sigaltstack と SA_ONSTACK
+    stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
+    sigaltstack(&ss, NULL);
+    struct sigaction sb;
+    memset(&sb, 0, sizeof sb);
+    sb.sa_handler = alt_handler;
+    sb.sa_flags = SA_ONSTACK;
+    sigaction(SIGWINCH, &sb, NULL);
+    raise(SIGWINCH);
+    int alt = was_alt == 1;
+    printf("signals: user=%d mask=%d segv=%d alarm=%d eintr=%d cancel=%d altstack=%d\n", user, mask, segv, alarm_ok, eintr, cancel, alt);
+    return user && mask && segv && alarm_ok && eintr && cancel && alt ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "signals") == 0) return signals();
+    if (argc > 1 && strcmp(argv[1], "abort") == 0) { printf("aborting\n"); fflush(stdout); abort(); }
     if (argc > 1 && strcmp(argv[1], "threads") == 0) return threads();
     if (argc > 1 && strcmp(argv[1], "tcp") == 0) return tcp();
     if (argc > 1 && strcmp(argv[1], "sleep") == 0) {

@@ -19,7 +19,7 @@
 //! フォールトの印（badge）にスレッドの番号を入れる（親はどのスレッドの syscall かをそれで知る）。futex は親が待ち行列を持ち、
 //! WAIT は値を確かめてから返信を遅らせ、WAKE が起こす。スレッドの exit は CLONE_CHILD_CLEARTID の欄を 0 にして起こし、
 //! 最後のスレッドの exit か exit_group でプロセスが終わる。終わったスレッドの TCB などは次の clone で使い直す。
-//! シグナルの配送・fork/exec・io_uring はまだない（-ENOSYS）。
+//! シグナルは syscall の区切りで届ける（下の「シグナル」）。fork/exec・io_uring はまだない（-ENOSYS）。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -59,6 +59,28 @@ const ESPIPE: i64 = 29
 const ERANGE: i64 = 34
 const ENOSYS: i64 = 38
 const ETIMEDOUT: i64 = 110
+const ESRCH: i64 = 3
+const EINTR: i64 = 4
+
+// シグナル
+const SIGILL: u64 = 4
+const SIGFPE: u64 = 8
+const SIGKILL: u64 = 9
+const SIGSEGV: u64 = 11
+const SIGALRM: u64 = 14
+const SIGSTOP: u64 = 19
+/// 止められない・扱いを替えられないもの（SIGKILL・SIGSTOP）
+const UNBLOCKABLE: u64 = (1u64 << 8) | (1u64 << 18)
+/// 既定で無視するもの（SIGCHLD・SIGCONT・SIGURG・SIGWINCH と、ジョブ制御がないので止めるもの SIGSTOP・SIGTSTP・SIGTTIN・SIGTTOU）
+const DEFAULT_IGNORE: u64 = (1u64 << 16) | (1u64 << 17) | (1u64 << 22) | (1u64 << 27) | (1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21)
+const SA_RESTART: u64 = 0x10000000
+const SA_NODEFER: u64 = 0x40000000
+const SA_RESETHAND: u64 = 0x80000000
+const SA_ONSTACK: u64 = 0x08000000
+const SA_RESTORER: u64 = 0x04000000
+const SI_USER: i64 = 0
+const SI_KERNEL: i64 = 0x80
+const SI_TKILL: i64 = -6
 const ENOTEMPTY: i64 = 39
 const ENOTSOCK: i64 = 88
 const EAFNOSUPPORT: i64 = 97
@@ -126,6 +148,13 @@ pub struct Thr {
     /// CLONE_CHILD_CLEARTID・set_tid_address の欄（終わるとき 0 にして起こす）
     clear_tid: u64
     pub alive: bool
+    /// シグナル：止めているもの・このスレッド宛てに届いて待っているもの（ビット = 番号 - 1）、
+    /// rt_sigsuspend の間の元の mask、代わりのスタック（sigaltstack）
+    mask: u64
+    spend: u64
+    susp: Option[u64]
+    ss_sp: u64
+    ss_size: u64
 }
 
 impl Thr {
@@ -134,7 +163,8 @@ impl Thr {
 }
 
 fn thr(tid: u64, tcb: u64) -> Thr {
-    Thr { tid: tid, tcb: tcb, reply: 0, pending: None, deadline: 0, fs_base: 0, fwait: 0, fbits: 0, fwoken: false, clear_tid: 0, alive: true }
+    Thr { tid: tid, tcb: tcb, reply: 0, pending: None, deadline: 0, fs_base: 0, fwait: 0, fbits: 0, fwoken: false, clear_tid: 0, alive: true,
+        mask: 0, spend: 0, susp: None, ss_sp: 0, ss_size: 0 }
 }
 
 /// スレッドを作るのに要るもの（spawn.tsr が渡す）：子の CSpace・IPC バッファ（すべてのスレッドで同じ Frame）、
@@ -181,6 +211,12 @@ pub struct Proc {
     /// 空いている Reply（親が受け取りに使う。スレッドが待つあいだはそのスレッドが持つ）
     pub replies: Vec[u64]
     pub kit: Option[Kit]
+    /// シグナルの扱い（番号ごとに handler・flags・restorer・mask）と、プロセス宛てに届いて待っているもの
+    sa: Vec[[4]u64]
+    ppend: u64
+    /// alarm・setitimer(ITIMER_REAL) の期限と間隔（0 は無し）
+    alarm_at: u64
+    alarm_every: u64
     told: Vec[u64]
     exe: String
     pub count: u64
@@ -211,8 +247,9 @@ impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
         let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
-            free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, next_tid: TID + 1, replies: Vec.new(), kit: None, told: Vec.new(), exe: String.from(exe), count: 0 }
+            free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, next_tid: TID + 1, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         p.th.push(thr(TID, tcb))
+        while p.sa.len() < 65 { p.sa.push([0u64; 4]) }
         p.fds.push(f_new(K_STDIN))
         p.fds.push(f_new(K_STDOUT))
         p.fds.push(f_new(K_STDERR))
@@ -975,6 +1012,8 @@ impl Proc {
         self.next_tid += 1
         let mut t = thr(tid, tcb)
         t.fs_base = fs
+        // シグナルの mask は作ったスレッドのものを受け継ぐ
+        t.mask = self.th[self.cur].mask
         t.clear_tid = if flags & 0x200000 != 0 { ctid } else { 0 }
         self.th[i] = t
         if inv.tcb_write_registers_rax(tcb, true, rip, stack, 0) != kura_abi.OK { self.th[i].alive = false; return -EAGAIN }
@@ -1068,6 +1107,301 @@ impl Proc {
         }
     }
 
+    // ---------------- シグナル ----------------
+    //
+    // 届けるのは syscall の区切り：syscall が終わったとき（返す値を rax に置いて handler へ）と、待っている syscall を
+    // 中断するとき（EINTR か、SA_RESTART なら syscall をやり直す位置で）。ユーザのコードを実行中のスレッドへは、次の
+    // syscall のときに届く。handler へ入るには、スレッドを止めて文脈をすべて読み（kura_abi.L_TCB_READ_CONTEXT）、
+    // Linux と同じ形の rt_sigframe（ucontext・siginfo・fxsave の内容）をスタックに積んで、handler から始まる文脈を書く。
+    // rt_sigreturn はその ucontext から文脈を戻す。フォールト（ページ・一般保護・不正命令・0 除算）も、handler があれば
+    // SIGSEGV・SIGILL・SIGFPE として届ける
+
+    fn sys_sigaction(&mut self, sig: u64, act: u64, old: u64, size: u64) -> i64 {
+        if size != 8 || sig == 0 || sig > 64 { return -EINVAL }
+        let i = sig as usize
+        if old != 0 {
+            let o = self.sa[i]
+            let mut b = Vec.new()
+            for w in o.iter() { b.extend_from_slice(&le64(*w)) }
+            if !self.wr(old, b.as_slice()) { return -EFAULT }
+        }
+        if act != 0 {
+            if sig == SIGKILL || sig == SIGSTOP { return -EINVAL }
+            let h = match self.rd64(act) { Some(x) => x, None => return -EFAULT }
+            let f = self.rd64(act + 8).unwrap_or(0)
+            let r = self.rd64(act + 16).unwrap_or(0)
+            let m = self.rd64(act + 24).unwrap_or(0) & !UNBLOCKABLE
+            self.sa[i] = [h, f, r, m]
+            // 無視にしたものは、待っている分も捨てる
+            if self.ignored(sig) {
+                let b = 1u64 << (sig - 1)
+                self.ppend &= !b
+                for t in self.th.iter_mut() { t.spend &= !b }
+            }
+        }
+        0
+    }
+
+    fn sys_sigprocmask(&mut self, how: u64, set: u64, old: u64, size: u64) -> i64 {
+        if size != 8 { return -EINVAL }
+        let c = self.cur
+        let cur = self.th[c].mask
+        if set != 0 {
+            let m = match self.rd64(set) { Some(m) => m, None => return -EFAULT }
+            let n = match how { 0 => cur | m, 1 => cur & !m, 2 => m, _ => return -EINVAL }
+            self.th[c].mask = n & !UNBLOCKABLE
+        }
+        if old != 0 && !self.wr64(old, cur) { return -EFAULT }
+        0
+    }
+
+    fn sys_sigaltstack(&mut self, ss: u64, old: u64, rsp: u64) -> i64 {
+        let c = self.cur
+        let on = self.th[c].ss_size != 0 && rsp > self.th[c].ss_sp && rsp <= self.th[c].ss_sp + self.th[c].ss_size
+        if old != 0 {
+            let fl: u64 = if self.th[c].ss_size == 0 { 2 } else if on { 1 } else { 0 }
+            if !(self.wr64(old, self.th[c].ss_sp) && self.wr64(old + 8, fl) && self.wr64(old + 16, self.th[c].ss_size)) { return -EFAULT }
+        }
+        if ss != 0 {
+            if on { return -EPERM }
+            let sp = match self.rd64(ss) { Some(x) => x, None => return -EFAULT }
+            let fl = self.rd64(ss + 8).unwrap_or(0) & 0xFFFF_FFFF
+            let size = self.rd64(ss + 16).unwrap_or(0)
+            if fl & 2 != 0 { self.th[c].ss_sp = 0; self.th[c].ss_size = 0; return 0 }
+            if fl != 0 { return -EINVAL }
+            if size < 2048 { return -ENOMEM }
+            self.th[c].ss_sp = sp
+            self.th[c].ss_size = size
+        }
+        0
+    }
+
+    fn ignored(&self, sig: u64) -> bool {
+        let h = self.sa[sig as usize][0]
+        h == 1 || (h == 0 && DEFAULT_IGNORE & (1u64 << (sig - 1)) != 0)
+    }
+
+    /// シグナルを送る（tid が 0 ならプロセス宛て）。無視するものは捨てる
+    fn raise(&mut self, sig: u64, tid: u64) {
+        if sig == SIGKILL { self.ppend |= 1u64 << (sig - 1); return }
+        if self.ignored(sig) { return }
+        let b = 1u64 << (sig - 1)
+        if tid == 0 { self.ppend |= b; return }
+        for t in self.th.iter_mut() { if t.alive && t.tid == tid { t.spend |= b } }
+    }
+
+    fn sys_kill(&mut self, pid: i64, sig: u64) -> i64 {
+        if sig > 64 { return -EINVAL }
+        if pid != TID as i64 && pid != 0 && pid != -1 { return -ESRCH }
+        if sig != 0 { self.raise(sig, 0) }
+        0
+    }
+
+    fn sys_tkill(&mut self, tid: u64, sig: u64) -> i64 {
+        if sig > 64 { return -EINVAL }
+        let mut found = false
+        for t in self.th.iter() { if t.alive && t.tid == tid { found = true } }
+        if !found { return -ESRCH }
+        if sig != 0 { self.raise(sig, tid) }
+        0
+    }
+
+    /// 時間で起きること（alarm）：期限を過ぎていれば SIGALRM を送る。次の期限（0 は無し）を返す
+    pub fn tick(&mut self) -> u64 {
+        if self.alarm_at != 0 {
+            let now = sys.time_ns()
+            if now >= self.alarm_at {
+                self.raise(SIGALRM, 0)
+                self.alarm_at = if self.alarm_every != 0 { now + self.alarm_every } else { 0 }
+            }
+        }
+        self.alarm_at
+    }
+
+    /// スレッド c に届けられるシグナルの番号（0 は無し）。取り出さない。thread 宛てを先に、低い番号から
+    fn next_sig(&self, c: usize) -> (u64, bool) {
+        let m = !self.th[c].mask | UNBLOCKABLE
+        let t = self.th[c].spend & m
+        if t != 0 { return (lowest(t), true) }
+        let p = self.ppend & m
+        if p != 0 { return (lowest(p), false) }
+        (0, false)
+    }
+
+    fn take_sig(&mut self, c: usize, sig: u64, thread: bool) {
+        let b = 1u64 << (sig - 1)
+        if thread { self.th[c].spend &= !b } else { self.ppend &= !b }
+    }
+
+    /// syscall を 1 つ行い（スレッド c）、そのあと届けるシグナルがあれば届ける。待っている syscall は、届けるシグナルが
+    /// あれば中断する
+    pub fn run(&mut self, c: usize, mr: [9]u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        self.cur = c
+        if self.th[c].pending.is_some() || self.th[c].susp.is_some() {
+            // 無視するものを捨て、残りがあれば中断する
+            loop {
+                let (sig, th) = self.next_sig(c)
+                if sig == 0 { break }
+                if self.sa[sig as usize][0] == 0 && sig != SIGKILL && self.ignored(sig) { self.take_sig(c, sig, th); continue }
+                self.take_sig(c, sig, th)
+                self.th[c].fwait = 0
+                self.th[c].fwoken = false
+                self.th[c].deadline = 0
+                let restart = self.sa[sig as usize][1] & SA_RESTART != 0 && self.th[c].susp.is_none() && restartable(mr)
+                return self.deliver(c, sig, th, mr, -EINTR, restart, proxy)
+            }
+        }
+        let a = self.syscall(mr, proxy)
+        match a {
+            Act.Ret(v) => {
+                loop {
+                    let (sig, th) = self.next_sig(c)
+                    if sig == 0 { return Act.Ret(v) }
+                    self.take_sig(c, sig, th)
+                    if sig != SIGKILL && self.ignored(sig) { continue }
+                    return self.deliver(c, sig, th, mr, v, false, proxy)
+                }
+            }
+            x => x,
+        }
+    }
+
+    /// シグナル sig をスレッド c に届ける：既定の動作（終わる）か handler へ。v は syscall が返す値、restart なら
+    /// syscall をやり直す位置から（rip を syscall 命令に戻し、rax を番号に戻す）
+    fn deliver(&mut self, c: usize, sig: u64, thread: bool, mr: [9]u64, v: i64, restart: bool, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        let h = self.sa[sig as usize][0]
+        if sig == SIGKILL || h == 0 || h == 1 {
+            self.close_all(proxy)
+            return Act.Exit(128 + sig as i32)
+        }
+        let tcb = self.th[c].tcb
+        self.stop(c)
+        let mut ctx = match inv.tcb_read_context(tcb) { Some(x) => x, None => { self.close_all(proxy); return Act.Exit(128 + sig as i32) } }
+        if restart { ctx[15] = mr[7] - 2; ctx[0] = mr[0] } else { ctx[0] = v as u64 }
+        // syscall 命令のあとの rcx・r11（Linux と同じく rip と rflags）
+        ctx[2] = ctx[15]
+        ctx[10] = ctx[16]
+        let code = if thread { SI_TKILL } else { SI_USER }
+        if self.enter_handler(c, sig, &mut ctx, code, 0) { Act.Gone } else { self.close_all(proxy); Act.Exit(128 + SIGSEGV as i32) }
+    }
+
+    /// 返信を待たせているスレッド c を止める（Reply の結び付きが外れるので空きに戻す）
+    fn stop(&mut self, c: usize) {
+        let _ = inv.tcb_suspend(self.th[c].tcb)
+        let r = self.th[c].reply
+        if r != 0 { self.replies.push(r); self.th[c].reply = 0 }
+        self.th[c].pending = None
+    }
+
+    /// 止めたスレッド c を、文脈 ctx から handler へ入らせる（rt_sigframe を積む）。積めなければ false
+    fn enter_handler(&mut self, c: usize, sig: u64, ctx: &mut [82]u64, code: i64, addr: u64) -> bool {
+        let a = self.sa[sig as usize]
+        // glibc は SA_RESTORER（__restore_rt）を必ず付ける。なければ戻れない
+        if a[2] == 0 || a[1] & SA_RESTORER == 0 { return false }
+        let old_mask = match self.th[c].susp { Some(m) => m, None => self.th[c].mask }
+        self.th[c].susp = None
+        let rsp = ctx[17]
+        let (ss_sp, ss_size) = (self.th[c].ss_sp, self.th[c].ss_size)
+        let on_alt = ss_size != 0 && rsp > ss_sp && rsp <= ss_sp + ss_size
+        let top = if a[1] & SA_ONSTACK != 0 && ss_size != 0 && !on_alt { ss_sp + ss_size } else { rsp - 128 }
+        let fp = (top - 512) & !63
+        let frame = ((fp - 440) & !15) - 8
+        let uc = frame + 8
+        let info = uc + 304
+        let mut b: Vec[u8] = Vec.new()
+        b.extend_from_slice(&le64(a[2]))
+        // ucontext：uc_flags・uc_link・uc_stack
+        b.extend_from_slice(&le64(0))
+        b.extend_from_slice(&le64(0))
+        b.extend_from_slice(&le64(ss_sp))
+        b.extend_from_slice(&le64(if ss_size == 0 { 2 } else if on_alt { 1 } else { 0 }))
+        b.extend_from_slice(&le64(ss_size))
+        // sigcontext：r8〜r15、rdi rsi rbp rbx rdx rax rcx rsp rip eflags、cs・gs・fs・ss、err trapno oldmask cr2 fpstate、予約 8
+        let order = [7usize, 8, 9, 10, 11, 12, 13, 14, 5, 4, 6, 1, 3, 0, 2, 17, 15, 16]
+        for i in order.iter() { b.extend_from_slice(&le64(ctx[*i])) }
+        b.extend_from_slice(&le64(0x33 | (0x2Bu64 << 48)))
+        b.extend_from_slice(&le64(0))
+        b.extend_from_slice(&le64(if sig == SIGSEGV { 14 } else { 0 }))
+        b.extend_from_slice(&le64(old_mask))
+        b.extend_from_slice(&le64(addr))
+        b.extend_from_slice(&le64(fp))
+        let mut k = 0
+        while k < 8 { b.extend_from_slice(&le64(0)); k += 1 }
+        b.extend_from_slice(&le64(old_mask))
+        // siginfo（128 バイト）：signo errno code、pid uid（kill・tkill）か addr（フォールト）
+        let mut si = [0u8; 128]
+        let put32 = |s: &mut [128]u8, off: usize, v: u32| { let mut j = 0usize; while j < 4 { s[off + j] = (v >> (8 * j)) as u8; j += 1 } }
+        put32(&mut si, 0, sig as u32)
+        put32(&mut si, 8, code as u32)
+        if code == SI_USER || code == SI_TKILL { put32(&mut si, 16, TID as u32); put32(&mut si, 20, 1000) } else {
+            let mut j = 0usize
+            while j < 8 { si[16 + j] = (addr >> (8 * j)) as u8; j += 1 }
+        }
+        b.extend_from_slice(&si)
+        let mut f: Vec[u8] = Vec.new()
+        k = 18
+        while k < 82 { f.extend_from_slice(&le64(ctx[k])); k += 1 }
+        if !self.ok(frame, b.len() as u64) || !self.ok(fp, 512) { return false }
+        if !self.wr(frame, b.as_slice()) || !self.wr(fp, f.as_slice()) { return false }
+        // handler の中で止めるもの
+        let mut m = self.th[c].mask | a[3]
+        if a[1] & SA_NODEFER == 0 { m |= 1u64 << (sig - 1) }
+        self.th[c].mask = m & !UNBLOCKABLE
+        if a[1] & SA_RESETHAND != 0 { self.sa[sig as usize] = [0u64; 4] }
+        // handler(sig, &info, &uc)。FPU は初期状態、DF は 0
+        ctx[15] = a[0]
+        ctx[17] = frame
+        ctx[5] = sig
+        ctx[4] = info
+        ctx[3] = uc
+        ctx[0] = 0
+        ctx[16] = ctx[16] & !0x400
+        k = 18
+        while k < 82 { ctx[k] = 0; k += 1 }
+        ctx[18] = 0x37F
+        ctx[21] = 0x0000_FFFF_0000_1F80
+        let tcb = self.th[c].tcb
+        inv.tcb_write_context(tcb, ctx) == kura_abi.OK && inv.tcb_resume(tcb) == kura_abi.OK
+    }
+
+    /// rt_sigreturn：handler から戻る。rsp は ucontext を指す（handler の ret で restorer の番地を取ったあと）
+    fn sigreturn(&mut self, uc: u64) -> Act {
+        let c = self.cur
+        let g = match self.rd(uc + 40, 256) { Some(v) => v, None => return Act.Exit(128 + SIGSEGV as i32) }
+        let w = |i: usize| -> u64 { let mut x = 0u64; let mut k = 0usize; while k < 8 { x |= (g[i * 8 + k] as u64) << (8 * k); k += 1 }; x }
+        let mask = self.rd64(uc + 296).unwrap_or(0)
+        let mut ctx = [0u64; 82]
+        let order = [7usize, 8, 9, 10, 11, 12, 13, 14, 5, 4, 6, 1, 3, 0, 2, 17, 15, 16]
+        let mut i = 0usize
+        while i < 18 { ctx[order[i]] = w(i); i += 1 }
+        let fp = w(23)
+        if fp != 0 {
+            let f = match self.rd(fp, 512) { Some(v) => v, None => return Act.Exit(128 + SIGSEGV as i32) }
+            let mut k = 0usize
+            while k < 64 { let mut x = 0u64; let mut j = 0usize; while j < 8 { x |= (f[k * 8 + j] as u64) << (8 * j); j += 1 }; ctx[18 + k] = x; k += 1 }
+        } else { ctx[18] = 0x37F; ctx[21] = 0x0000_FFFF_0000_1F80 }
+        self.th[c].mask = mask & !UNBLOCKABLE
+        let tcb = self.th[c].tcb
+        self.stop(c)
+        if inv.tcb_write_context(tcb, &ctx) != kura_abi.OK || inv.tcb_resume(tcb) != kura_abi.OK { return Act.Exit(128 + SIGSEGV as i32) }
+        Act.Gone
+    }
+
+    /// スレッド c のフォールト（label、addr、err）：handler があれば SIGSEGV・SIGILL・SIGFPE として届ける（Gone）。
+    /// 止めている・無視している・handler がないなら、そのシグナルで終わる（Exit）
+    pub fn fault(&mut self, c: usize, label: u64, addr: u64, err: u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        self.cur = c
+        let (sig, code) = if label == kura_abi.L_FAULT_INVALID_OP { (SIGILL, 2i64) } else if label == kura_abi.L_FAULT_DIVIDE { (SIGFPE, 1i64) }
+            else if label == kura_abi.L_FAULT_PAGE { (SIGSEGV, if err & 1 != 0 { 2i64 } else { 1i64 }) } else { (SIGSEGV, SI_KERNEL) }
+        let h = self.sa[sig as usize][0]
+        let blocked = self.th[c].mask & (1u64 << (sig - 1)) != 0
+        if h == 0 || h == 1 || blocked { self.close_all(proxy); return Act.Exit(128 + sig as i32) }
+        let tcb = self.th[c].tcb
+        self.stop(c)
+        let mut ctx = match inv.tcb_read_context(tcb) { Some(x) => x, None => { self.close_all(proxy); return Act.Exit(128 + sig as i32) } }
+        if self.enter_handler(c, sig, &mut ctx, code, if label == kura_abi.L_FAULT_PAGE { addr } else { 0 }) { Act.Gone } else { self.close_all(proxy); Act.Exit(128 + sig as i32) }
+    }
+
     // ---------------- syscall ----------------
 
     fn tell_unsupported(&mut self, nr: u64) {
@@ -1139,9 +1473,52 @@ impl Proc {
             11 => Act.Ret(self.sys_munmap(a0, a1)),
             12 => Act.Ret(self.sys_brk(a0)),
             25 => Act.Ret(-ENOMEM),
-            13 => { if a2 != 0 { let _ = self.wr(a2, &[0u8; 32]) }; Act.Ret(0) }
-            14 => { if a2 != 0 && a3 <= 128 { let z = Vec.from_slice(&[0u8; 128]); let _ = self.wr(a2, &z.as_slice()[0..a3 as usize]) }; Act.Ret(0) }
-            131 => Act.Ret(0),
+            13 => Act.Ret(self.sys_sigaction(a0, a1, a2, a3)),
+            14 => Act.Ret(self.sys_sigprocmask(a0, a1, a2, a3)),
+            15 => self.sigreturn(mr[8]),
+            127 => { let c = self.cur; let v = (self.th[c].spend | self.ppend) & self.th[c].mask; Act.Ret(if self.wr64(a0, v) { 0 } else { -EFAULT }) }
+            130 | 34 => {
+                // rt_sigsuspend・pause：mask を替えてシグナルを待つ（届けば EINTR。元の mask は handler から戻るときに戻る）
+                let c = self.cur
+                if self.th[c].susp.is_none() {
+                    let m = if nr == 34 { self.th[c].mask } else { match self.rd64(a0) { Some(m) => m, None => return Act.Ret(-EFAULT) } }
+                    self.th[c].susp = Some(self.th[c].mask)
+                    self.th[c].mask = m & !UNBLOCKABLE
+                }
+                Act.Block
+            }
+            131 => Act.Ret(self.sys_sigaltstack(a0, a1, mr[8])),
+            62 => Act.Ret(self.sys_kill(a0 as i64, a1)),
+            200 => Act.Ret(self.sys_tkill(a0, a1)),
+            234 => { if a0 != TID { return Act.Ret(-ESRCH) }; Act.Ret(self.sys_tkill(a1, a2)) }
+            37 => {
+                let now = sys.time_ns()
+                let left = if self.alarm_at > now { (self.alarm_at - now + 999999999) / 1000000000 } else { 0 }
+                self.alarm_at = if a0 == 0 { 0 } else { now + a0 * 1000000000 }
+                self.alarm_every = 0
+                Act.Ret(left as i64)
+            }
+            38 | 36 => {
+                // setitimer・getitimer：ITIMER_REAL（SIGALRM）だけ
+                if a0 != 0 { return Act.Ret(-EINVAL) }
+                let now = sys.time_ns()
+                let old = if nr == 36 { a1 } else { a2 }
+                if old != 0 {
+                    let left = if self.alarm_at > now { self.alarm_at - now } else { 0 }
+                    let iv = self.alarm_every
+                    let ok = self.wr64(old, iv / 1000000000) && self.wr64(old + 8, (iv % 1000000000) / 1000) && self.wr64(old + 16, left / 1000000000) && self.wr64(old + 24, (left % 1000000000) / 1000)
+                    if !ok { return Act.Ret(-EFAULT) }
+                }
+                if nr == 38 && a1 != 0 {
+                    let v = match self.rd(a1, 32) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+                    let g = |i: usize| -> u64 { let mut x = 0u64; let mut k = 0usize; while k < 8 { x |= (v[i * 8 + k] as u64) << (8 * k); k += 1 }; x }
+                    let every = g(0) * 1000000000 + g(1) * 1000
+                    let first = g(2) * 1000000000 + g(3) * 1000
+                    self.alarm_at = if first == 0 { 0 } else { now + first }
+                    self.alarm_every = every
+                }
+                Act.Ret(0)
+            }
             16 => {
                 // ioctl：端末ではない。FIONBIO だけ
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
@@ -1464,6 +1841,18 @@ impl Proc {
         let f = &self.fds[i]
         let b = if f.kind == K_FILE { self.stat_buf(f.path.as_str(), K_FILE, f.data.len() as u64) } else if f.kind == K_DIR { self.stat_buf(f.path.as_str(), K_DIR, 4096) } else { self.stat_buf("", f.kind, 0) }
         if self.wr(buf, b.as_slice()) { 0 } else { -EFAULT }
+    }
+}
+
+/// 立っている一番下のビットの番号 + 1（シグナルの番号）
+fn lowest(x: u64) -> u64 { let mut i = 0u64; while i < 64 && x & (1u64 << i) == 0 { i += 1 }; i + 1 }
+
+/// SA_RESTART でやり直す syscall（待っている途中で中断したとき）。期限つきの待ち・poll・nanosleep は EINTR
+fn restartable(mr: [9]u64) -> bool {
+    match mr[0] {
+        0 | 1 | 17 | 18 | 19 | 20 | 42 | 43 | 44 | 45 | 46 | 47 | 288 => true,
+        202 => { let op = mr[2] & 0x7f; (op == 0 || op == 9) && mr[4] == 0 }
+        _ => false,
     }
 }
 
