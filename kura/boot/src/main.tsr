@@ -5,6 +5,8 @@
 //!   3. カーネルと initrd を TPM の PCR 9 に計測する（計測ブート。EFI_TCG2_PROTOCOL）
 //!   4. カーネルを乱数で選んだ位置に置いて再配置し（KASLR、SR-04）、物理メモリの写像の位置も乱数で決める（詳細設計書 6.4）
 //!   5. W^X のページテーブルを作り、ブートサービスを終えてカーネルへ移る
+//! このローダ自身は UEFI Secure Boot でファームウェアが検証する（db に登録した鍵で署名する。`tools/kura.py` の KURA_SECUREBOOT）。
+//! Secure Boot が有効（SecureBoot = 1 かつ SetupMode = 0）なら Handoff.boot_flags の BOOT_SECURE を立てて Kura に知らせる
 //! TPM がなければ A 面だけを使い、古い版の拒否は MIN_IMAGE_VERSION との比較で代える。
 
 use kura_boot.efi
@@ -250,6 +252,17 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     // ---- 2. 面の選択と署名の検証 ----
     let t = tpm.open(&e)
     let mut flags: u64 = 0
+    // UEFI Secure Boot：有効なら、ここまで来たこのローダは db の鍵での署名をファームウェアが確かめている
+    let sb = e.global_u8("SecureBoot").unwrap_or(0)
+    let setup = e.global_u8("SetupMode").unwrap_or(1)
+    if sb == 1u8 && setup == 0u8 {
+        flags |= boot.BOOT_SECURE
+        serial.puts("KURA-BOOT: UEFI Secure Boot: on (this loader was verified by the firmware)\n")
+    } else if setup == 1u8 {
+        serial.puts("KURA-BOOT: UEFI Secure Boot: off (setup mode, no platform key)\n")
+    } else {
+        serial.puts("KURA-BOOT: UEFI Secure Boot: off\n")
+    }
     let mut bst = BootState.fresh(0)
     let mut min = MIN_IMAGE_VERSION
     let mut have_state = false

@@ -5,7 +5,7 @@ version = 1
 name = "kura_abi"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/servers/drv/../../abi"
-sha256 = "10d203d42347cfeb078f8f807bf196a2b327dd4c167d25c4222e3e558370cdd9"
+sha256 = "dbf80d4a1764f66f2242e211f43e0f1a2dcc5669c10b8e8adf47df68cbd8575d"
 dependencies = []
 
 [[package]]

@@ -20,6 +20,11 @@ fn slot_name(s: u64) -> &'static str { if s == 0 { "A" } else { "B" } }
 fn tpm_test() {
     let (slot, version, flags) = kura_rt.tpm.booted()
     println("RTSMOKE: boot slot {} version {} flags {}", slot_name(slot), version, flags)
+    // UEFI Secure Boot（ローダが boot_flags の BOOT_SECURE = 16 で知らせる）。kura.py secureboot が期待する値を渡す
+    match std.env.var("RTSMOKE_EXPECT_SECURE") {
+        Some(v) => check("secure boot reported to Kura", (flags & 16 != 0) == (v.as_str() == "1")),
+        None => {}
+    }
     if !kura_rt.tpm.present() { println("RTSMOKE: tpm none"); return }
     let pcr = kura_rt.tpm.pcr(9)
     check("tpm: PCR 9 holds the measurement of the kernel and initrd", match &pcr { Some(v) => *v != [0u8; 32], None => false })

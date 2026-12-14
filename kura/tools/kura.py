@@ -8,9 +8,12 @@
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
   python3 kura/tools/kura.py ab               # TPM（swtpm）：A 面・B 面の更新、巻き戻しの拒否、確認されない更新からの復帰、計測ブート
+  python3 kura/tools/kura.py secureboot       # UEFI Secure Boot：署名したローダは起動し、署名のない・別の鍵の・改ざんしたローダは拒否される
   python3 kura/tools/kura.py --profile tsumugi run   # Tsumugi（P2P 分散 AI OS）を起動する
 
 署名鍵（開発用）は kura/keys/dev_ed25519.pem に作る（リポジトリには入れない）。公開鍵はブートローダに埋め込む。
+KURA_SECUREBOOT=1 なら UEFI Secure Boot で起動する：開発用の PK・KEK・db（RSA 2048、kura/keys/secureboot/）を作って OVMF の
+変数に登録し（virt-fw-vars、pip の virt-firmware）、ローダを db の鍵で署名する（sbsign、sbsigntool）。
 """
 import hashlib, os, struct, subprocess, sys, shutil, time
 
@@ -71,8 +74,8 @@ def linux_test_bins():
 DISKS = {"smoke": 64, "tsumugi": 256}
 
 
-def sh(cmd, cwd=None):
-    r = subprocess.run(cmd, cwd=cwd)
+def sh(cmd, cwd=None, quiet=False):
+    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL if quiet else None, stderr=subprocess.DEVNULL if quiet else None)
     if r.returncode != 0:
         sys.exit("command failed: " + " ".join(cmd))
 
@@ -166,6 +169,9 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
     shutil.copy(loader, os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"))
+    if secure_boot():
+        sb_tools()
+        sign_loader(os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"))
     shutil.copy(kernel, os.path.join(d, "kernel.elf"))
     open(os.path.join(d, "initrd.img"), "wb").write(initrd)
     open(os.path.join(d, "boot.sig"), "wb").write(sig)
@@ -173,6 +179,45 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
     return kimg, initrd
 
 
+
+
+SB_DIR = os.path.join(KURA, "keys", "secureboot")
+# 登録する証明書の所有者の GUID（開発用の固定値）
+SB_OWNER = "215f3002-3dd7-5c74-ab09-f09c2fea9a3a"
+
+
+def secure_boot():
+    return os.environ.get("KURA_SECUREBOOT") == "1"
+
+
+def sb_key(name, d=SB_DIR):
+    """Secure Boot の開発用の鍵と証明書（なければ作る）：(鍵, 証明書)"""
+    os.makedirs(d, exist_ok=True)
+    key, crt = os.path.join(d, name + ".key"), os.path.join(d, name + ".crt")
+    if not os.path.exists(key):
+        sh(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "36500",
+            "-subj", "/CN=Kura development %s/" % name, "-keyout", key, "-out", crt])
+    return key, crt
+
+
+def sb_tools():
+    missing = [t for t in ("sbsign", "virt-fw-vars", "openssl") if not shutil.which(t)]
+    if missing:
+        sys.exit("kura: Secure Boot needs %s (apt install sbsigntool; pip install virt-firmware)" % ", ".join(missing))
+
+
+def sign_loader(path, name="db", d=SB_DIR):
+    """UEFI のローダ（PE）を Authenticode で署名する"""
+    key, crt = sb_key(name, d)
+    sh(["sbsign", "--key", key, "--cert", crt, "--output", path + ".signed", path])
+    os.replace(path + ".signed", path)
+
+
+def sb_vars(out):
+    """PK・KEK・db を登録し、Secure Boot を有効にした OVMF の変数（毎回作り直す）"""
+    certs = [sb_key(n)[1] for n in ("PK", "KEK", "db")]
+    sh(["virt-fw-vars", "--input", "/usr/share/OVMF/OVMF_VARS_4M.fd", "--output", out, "--set-pk", SB_OWNER, certs[0],
+        "--add-kek", SB_OWNER, certs[1], "--add-db", SB_OWNER, certs[2], "--secure-boot"], quiet=True)
 
 
 def iommu_args():
@@ -203,12 +248,21 @@ def smp_args(mem):
 
 def qemu_cmd(extra=()):
     vars_fd = os.path.join(BUILD, "OVMF_VARS.fd")
-    shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
+    code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+    machine = ["-machine", "q35"]
+    if secure_boot():
+        # Secure Boot の OVMF は SMM で変数を守る（OS から db などを書き換えられない）
+        sb_tools()
+        sb_vars(vars_fd)
+        code = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+        machine = ["-machine", "q35,smm=on", "-global", "driver=cfi.pflash01,property=secure,value=on"]
+    else:
+        shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_fd)
     _, _, mem, net = PROFILES[PROFILE]
     if net:
         extra = list(net) + list(extra)
-    cmd = ["qemu-system-x86_64", "-machine", "q35", "-cpu", os.environ.get("KURA_CPU", "max")] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
-           "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+    cmd = ["qemu-system-x86_64"] + machine + ["-cpu", os.environ.get("KURA_CPU", "max")] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
+           "-drive", "if=pflash,format=raw,readonly=on,file=" + code,
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
@@ -314,6 +368,55 @@ def qemu_env(env):
 
 def pcr_extend(pcr, data):
     return hashlib.sha256(pcr + hashlib.sha256(data).digest()).digest()
+
+
+def secureboot_test():
+    """UEFI Secure Boot（FR-01）：db の鍵で署名したローダだけをファームウェアが起動する"""
+    global PROFILE
+    sb_tools()
+    os.environ["KURA_SECUREBOOT"] = "1"
+    PROFILE = "smoke"
+    # ほかの試験の TPM・ディスクを使わない
+    os.environ.setdefault("KURA_TPM", os.path.join(BUILD, "sb-tpm"))
+    os.environ.setdefault("KURA_DISK", os.path.join(BUILD, "sb-disk.img"))
+    shutil.rmtree(os.environ["KURA_TPM"], ignore_errors=True)
+    if os.path.exists(os.environ["KURA_DISK"]):
+        os.remove(os.environ["KURA_DISK"])
+    loader = os.path.join(BUILD, "esp", "EFI", "BOOT", "BOOTX64.EFI")
+    t = int(os.environ.get("KURA_TIMEOUT", "300"))
+    ok = True
+    # 1. 署名したローダ：起動し、Secure Boot が有効なことを Kura（boot_flags）まで伝える
+    build(env=["RTSMOKE_BOOT_ONLY=1", "RTSMOKE_EXPECT_SECURE=1"])
+    rc, out = qemu(timeout=t)
+    good = "KURA-BOOT: UEFI Secure Boot: on" in out and "RTSMOKE: PASS secure boot reported to Kura" in out and "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
+    print("\nkura: secureboot signed loader", "ok" if good else "FAILED")
+    ok = ok and good
+    original = open(loader, "rb").read()
+    # 2〜4. 署名のないローダ・db にない鍵で署名したローダ・署名の後で 1 バイト書き換えたローダは、ファームウェアが実行しない
+    unsigned = os.path.join(BUILD, "esp-unsigned.efi")
+    shutil.copy(os.path.join(KURA, "boot", "target", "release", "kura_boot.efi"), unsigned)
+    other = os.path.join(BUILD, "esp-other.efi")
+    shutil.copy(unsigned, other)
+    sign_loader(other, "other", os.path.join(BUILD, "sb-other"))
+    tampered = bytearray(original)
+    tampered[0x500] ^= 0x01
+    for name, data in (("unsigned", open(unsigned, "rb").read()), ("wrong key", open(other, "rb").read()), ("tampered", bytes(tampered))):
+        open(loader, "wb").write(data)
+        rc, out = qemu(timeout=int(os.environ.get("KURA_SB_DENY_TIMEOUT", "60")))
+        # OVMF は検証に失敗したイメージを読み込まず「Access Denied」と記録する（ローダの最初の行も出ない）
+        good = "KURA-BOOT" not in out and "Access Denied" in out
+        print("\nkura: secureboot %s loader %s" % (name, "refused" if good else "NOT REFUSED"))
+        ok = ok and good
+    open(loader, "wb").write(original)
+    # 5. Secure Boot なし（既定）の起動では、Kura は無効と知る
+    os.environ["KURA_SECUREBOOT"] = "0"
+    build(env=["RTSMOKE_BOOT_ONLY=1", "RTSMOKE_EXPECT_SECURE=0"])
+    rc, out = qemu(timeout=t)
+    good = "KURA-BOOT: UEFI Secure Boot: off" in out and "RTSMOKE: PASS secure boot reported to Kura" in out and "RTSMOKE: DONE" in out
+    print("\nkura: secureboot disabled", "ok" if good else "FAILED")
+    ok = ok and good
+    print("\nkura: secure boot test", "PASSED" if ok else "FAILED")
+    return ok
 
 
 def ab_test():
@@ -456,6 +559,8 @@ def main():
         sys.exit(0 if ok else 1)
     elif cmd == "ab":
         sys.exit(0 if ab_test() else 1)
+    elif cmd == "secureboot":
+        sys.exit(0 if secureboot_test() else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
         rc, out = qemu(timeout=120)

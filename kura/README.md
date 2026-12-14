@@ -13,7 +13,7 @@ UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W
 
 ## ビルドと実行
 
-必要なもの：Rust（Tsurugi コンパイラのビルド）、clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。
+必要なもの：Rust（Tsurugi コンパイラのビルド）、clang・ld.lld・lld-link（LLVM 16 以降）、qemu-system-x86_64、OVMF、Python 3 と `cryptography`（署名）。Secure Boot の試験には `sbsign`（sbsigntool）と `virt-fw-vars`（pip の virt-firmware）。
 
 ```bash
 cargo build --release
@@ -29,6 +29,10 @@ python3 kura/tools/kura.py test
 
 ```bash
 python3 kura/tools/kura.py test-unsigned
+```
+
+```bash
+python3 kura/tools/kura.py secureboot
 ```
 
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
@@ -51,6 +55,16 @@ Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動
   - 古い版（A 版 1）の拒否と B 面での起動
   - 確認されない版 3 を 3 回試した後で B 面に戻ること
   - カウンターが版 2 のままであること
+
+**UEFI Secure Boot**（`python3 kura/tools/kura.py secureboot`。`sbsigntool` と `virt-firmware`（pip）が必要）：
+
+- `KURA_SECUREBOOT=1` を付けると、Secure Boot を有効にした OVMF（`OVMF_CODE_4M.secboot.fd`、SMM で変数を守る）で起動します。
+  開発用の PK・KEK・db（RSA 2048 の自己署名証明書）を初回に `kura/keys/secureboot/` に作って OVMF の変数に登録し、ローダ（`BOOTX64.EFI`）を db の鍵で署名します（Authenticode、`sbsign`）。
+- ファームウェアがローダの署名を検証し、ローダがカーネルと initrd の Ed25519 署名を検証するので、電源を入れてからの全体が署名で守られます。
+- ローダは UEFI の変数 `SecureBoot`・`SetupMode` を読み、有効なら起動ログに出して `boot_flags` の `BOOT_SECURE` を立てます（`kura_rt.tpm.booted()` で読める）。
+  ファームウェアは Secure Boot の設定を PCR 7 に計測します（UEFI の仕様。Kura の封印はまだ PCR に結び付けていない）。
+- `secureboot` は 5 回起動して確かめます：署名したローダは起動して Kura が有効と知る、署名のない・db にない鍵で署名した・署名の後で 1 バイト書き換えたローダは
+  ファームウェアが「Access Denied」で読み込まない、Secure Boot なしの起動では Kura が無効と知る。
 
 単体テスト：各パッケージのディレクトリで `../target/release/tsr test`（例：`kura/kernel`、`kura/crypto`、`kura/abi`）。
 形式検証：`python3 kura/verify/z3/check.py`、TLA+ は `kura/verify/README.md` を参照。
@@ -87,7 +101,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
-| T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`） |
+| T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`）。ローダ自身も、署名のない・登録していない鍵の・改ざんしたものはファームウェアが実行しない（`secureboot`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
@@ -103,7 +117,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 
 | 要件 | 状態 | 内容 |
 |---|---|---|
-| FR-01 | △ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 で計測ブート（PCR 9）と A/B 面の切り替え。UEFI Secure Boot でのローダ自身の検証は未対応 |
+| FR-01 | ○ | UEFI から起動し、署名検証済みの root task に全ケイパビリティを渡す。TPM 2.0 で計測ブート（PCR 9）と A/B 面の切り替え。UEFI Secure Boot でファームウェアがローダの署名（Authenticode、db の鍵）を検証し、ローダは Secure Boot の状態を Kura に伝える（`secureboot`） |
 | FR-02 | ○ | アドレス空間・スレッドの生成・破棄・一時停止。生成には Untyped が必要 |
 | FR-03 | ○ | 256 段の優先度付きプリエンプティブ、コアごとの実行キュー（ビットマップで定数時間）。スレッドは `TCB.SetAffinity` で決めたコアで動き、動いている最中にも移せる |
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
@@ -356,4 +370,4 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
 ディスクの鍵の封印を PCR と署名した方針に結び付けること、ESP への更新の書込み、
-Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、UEFI Secure Boot、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。

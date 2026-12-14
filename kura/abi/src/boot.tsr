@@ -6,11 +6,13 @@ pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
 pub const HANDOFF_VERSION: u64 = 1
 pub const MAX_MEM_REGIONS: usize = 128
 
-/// Handoff.boot_flags：TPM がある・カーネルと initrd を PCR に計測した・試しの面で起動した（確認待ち）・元の面に戻った
+/// Handoff.boot_flags：TPM がある・カーネルと initrd を PCR に計測した・試しの面で起動した（確認待ち）・元の面に戻った・
+/// UEFI Secure Boot が有効（ローダをファームウェアが検証した）
 pub const BOOT_TPM: u64 = 1
 pub const BOOT_MEASURED: u64 = 2
 pub const BOOT_TRIAL: u64 = 4
 pub const BOOT_FELL_BACK: u64 = 8
+pub const BOOT_SECURE: u64 = 16
 
 /// 物理メモリ領域の種別
 pub const MEM_USABLE: u64 = 1

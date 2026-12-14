@@ -118,6 +118,25 @@ impl Efi {
 
     pub fn exit_boot_services(&self, key: u64) -> bool { call2(self.bsf(BS_EXIT_BOOT_SERVICES), self.image, key) == EFI_SUCCESS }
 
+    /// EFI_GLOBAL_VARIABLE の 1 バイトの変数（SecureBoot・SetupMode）を読む（ランタイムサービスの GetVariable）。なければ None
+    pub fn global_u8(&self, name: &str) -> Option[u8] {
+        let mut wname: [32]u16 = [0; 32]
+        let b = name.as_bytes()
+        if b.len() >= 32 { return None }
+        let mut i = 0usize
+        while i < b.len() { wname[i] = b[i] as u16; i += 1 }
+        let mut g: [16]u8 = [0; 16]
+        let gp = &mut g as *mut [16]u8 as u64
+        guid(gp, 0x8BE4DF61, 0x93CA, 0x11d2, [0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C])
+        let rt = rd(self.st + 88)
+        let mut attr: u32 = 0
+        let mut size: u64 = 1
+        let mut data: [8]u8 = [0; 8]
+        let r = call5(rd(rt + 72), &mut wname as *mut [32]u16 as u64, gp, &mut attr as *mut u32 as u64, &mut size as *mut u64 as u64, &mut data as *mut [8]u8 as u64)
+        if r != EFI_SUCCESS || size != 1 { return None }
+        Some(data[0])
+    }
+
     /// 構成表から GUID の表を探す（ACPI の RSDP など）
     pub fn config_table(&self, g: u64) -> u64 {
         let n = rd(self.st + 104)
