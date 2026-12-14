@@ -69,6 +69,11 @@ pub const L_RESOLVE: u64 = 24
 
 /// 子に許す外部通信の宛先（KURA_NET）。any ならどこへでも。名前は、子が引いたときに分かったアドレスを ips に足す
 pub struct NetAllow { pub any: bool, pub ips: Vec[([16]u8, u16)], pub names: Vec[(String, u16)] }
+
+/// 宛先の許可の写し（Linux の子が起こす子プロセスに受け継がせる）
+pub fn clone_net(n: &Option[NetAllow]) -> Option[NetAllow] {
+    match n { Some(a) => Some(NetAllow { any: a.any, ips: a.ips.clone(), names: a.names.clone() }), None => None }
+}
 /// 子の識別番号（ServerInfo.id）
 static mut SEQ: u64 = 1000
 /// 区画の数（0 ならまだ分けていない）と大きさ（ビット数）、使用中か
@@ -277,7 +282,7 @@ impl Builder {
 pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits) -> Option[Running] {
     if !available() || busy() { return None }
     let img = fs.read(path)?
-    if kura_rt.linux.is_linux_elf(img.as_slice()) { return start_linux(path, img.as_slice(), args, env, cwd, stdin, timeout_ms, net, lim) }
+    if kura_rt.linux.is_linux_elf(img.as_slice()) { return start_linux(path, img.as_slice(), args, env, cwd, stdin, timeout_ms, net, lim, None) }
     let el = elf.parse(img.as_slice())?
     let me = server.info()
     let prio = child_priority(me.priority, lim.low_priority)
@@ -410,7 +415,13 @@ fn shares(cwd: &str, env: &Vec[String]) -> (Vec[String], Vec[String]) {
 }
 
 /// Linux の静的な ELF を子プロセスとして起動する（linux.tsr）。syscall は親がフォールトとして受けて代わりに行う
-fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits) -> Option[Running] {
+/// Linux の子が execve で起こす子プロセス（fd の表・サンドボックス・番号を受け継ぐ。区画が空いていなければ None）
+pub fn start_linux_child(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, inh: kura_rt.linux.Inherit, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits) -> Option[Running] {
+    if !available() || busy() { return None }
+    start_linux(path, img, args, env, cwd, &[], timeout_ms, net, lim, Some(inh))
+}
+
+fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, timeout_ms: u64, net: Option[NetAllow], lim: std.process.Limits, inh: Option[kura_rt.linux.Inherit]) -> Option[Running] {
     let me = server.info()
     let prio = child_priority(me.priority, lim.low_priority)
     let part = take_part()?
@@ -425,7 +436,8 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
     let reply = b.make(kura_abi.OBJ_REPLY, 0)
     if !b.ok { b.abort(); return None }
     b.map(ipcbuf, vs, LINUX_IPCBUF_VA, kura_abi.MAP_RW)
-    let (share, ro) = shares(cwd, env)
+    // 読み書きできる範囲：子プロセスは親と同じ（環境変数で広げさせない）
+    let (share, ro) = match &inh { Some(h) => (h.rw.clone(), h.ro.clone()), None => shares(cwd, env) }
     // 区画のうち、ELF・スタック・ページ表の残りをヒープ（brk と mmap）に使う
     // SAFETY: 単一スレッド
     let total = (1u64 << unsafe { PART_BITS }) / 2097152
@@ -434,7 +446,7 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
     if lim.memory_mib > 0 && lim.memory_mib / 2 < heap { heap = if lim.memory_mib / 2 < 1 { 1 } else { lim.memory_mib / 2 } }
     let mirror = PARENT_LINUX_VA + part * 0x0000_0200_0000_0000
     let exe = fs.resolve(path)
-    let (mut p, entry, sp) = match kura_rt.linux.Proc.load(b, vs, tcb, mirror, img, args, env, fs.resolve(cwd).as_str(), stdin, share.clone(), ro, heap, exe.as_str()) {
+    let (mut p, entry, sp) = match kura_rt.linux.Proc.load(b, vs, tcb, mirror, img, args, env, fs.resolve(cwd).as_str(), stdin, share.clone(), ro, heap, exe.as_str(), inh) {
         Ok(x) => x,
         Err(mut b) => { b.abort(); return None }
     }
@@ -451,7 +463,11 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
         budget_ns: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, period_ns: me.period_us * 1000, cores: me.cores }, reply)
     if inv.tcb_write_registers5(tcb, true, entry, sp, 0, 0) != kura_abi.OK { p.b.abort(); return None }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
-    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: sys.time_ns(), limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: 0, done: false, killed: false,
+    let t0 = sys.time_ns()
+    p.net = clone_net(&net)
+    p.lim = lim
+    p.end_ns = t0 + limit
+    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: t0, limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: 0, done: false, killed: false,
         part: part, slots: Vec.new(), region_va: 0, lx: Some(p) })
 }
 
@@ -494,6 +510,16 @@ impl Running {
             if now >= self.start + self.limit { return Some(self.finish(Outcome { status: 124, out: Vec.new(), err: Vec.new(), timed_out: true })) }
             // Linux の子：待たせている syscall（ソケット・poll・nanosleep・futex）をもう一度試す。
             // futex だけを待つスレッドは、ほかのスレッドの syscall か期限でしか変わらないので、受け取りを待ってよい
+            // Linux の子が起こした子プロセスを進める（execve で替わった先が終わったら、このプロセスも終わる）
+            let (exec_done, kids_busy) = match &mut self.lx { Some(p) => p.poll_kids(), None => (None, false) }
+            match exec_done {
+                Some(code) => {
+                    let _ = inv.tcb_suspend(self.tcb)
+                    let (out, err) = match &mut self.lx { Some(p) => { p.suspend_all(); (std.mem.replace(&mut p.out, Vec.new()), std.mem.replace(&mut p.err, Vec.new())) }, None => (Vec.new(), Vec.new()) }
+                    return Some(self.finish(Outcome { status: code, out: out, err: err, timed_out: false }))
+                }
+                None => {}
+            }
             let mut busy = false
             // alarm（SIGALRM）の期限も起きる時刻に入れる
             let mut wake_at = match &mut self.lx { Some(p) => p.tick(), None => 0 }
@@ -524,6 +550,8 @@ impl Running {
             let cap = if end > now { end - now } else { 0 }
             let mut wait = if left < cap { left } else { cap }
             if busy { wait = 0 }
+            // 子プロセスがあれば、その syscall にも答えるため長く待たない
+            if kids_busy && wait > 200000 { wait = 200000 }
             if wake_at != 0 { let w = if wake_at > now { wake_at - now } else { 0 }; if w < wait { wait = w } }
             let r = if rep == 0 { sys.Regs.new(0, 0, 0) } else if wait == 0 { sys.nbrecv(self.ep, rep) } else { sys.recv_timeout(self.ep, rep, wait) }
             if rep == 0 || r.err() != kura_abi.OK {
@@ -601,6 +629,12 @@ impl Running {
         }
     }
 
+    /// シグナルを送る（Linux の子だけ。Kura の子には SIGKILL 相当の kill だけ）
+    pub fn signal(&mut self, sig: u64) {
+        if self.done { return }
+        match &mut self.lx { Some(p) => p.signal(sig), None => if sig == 9 || sig == 15 { self.kill() } }
+    }
+
     /// 強制終了する（結果は次の poll で、終了コード 137）
     pub fn kill(&mut self) {
         if self.done { return }
@@ -643,6 +677,7 @@ impl Running {
         match lx {
             Some(mut p) => {
                 p.suspend_all()
+                p.kill_kids()
                 p.close_all(&mut self.proxy)
                 for s in p.b.slots.iter() { self.slots.push(*s) }
             }

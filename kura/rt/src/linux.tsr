@@ -19,7 +19,12 @@
 //! フォールトの印（badge）にスレッドの番号を入れる（親はどのスレッドの syscall かをそれで知る）。futex は親が待ち行列を持ち、
 //! WAIT は値を確かめてから返信を遅らせ、WAKE が起こす。スレッドの exit は CLONE_CHILD_CLEARTID の欄を 0 にして起こし、
 //! 最後のスレッドの exit か exit_group でプロセスが終わる。終わったスレッドの TCB などは次の clone で使い直す。
-//! シグナルは syscall の区切りで届ける（下の「シグナル」）。fork/exec・io_uring はまだない（-ENOSYS）。
+//! シグナルは syscall の区切りで届ける（下の「シグナル」）。
+//! 子プロセス：clone(CLONE_VM | CLONE_VFORK)・vfork の子は、execve まで親の空間で動くスレッドとして扱い（fd の表・
+//! シグナルの扱い・作業ディレクトリは自分の写しを持つ）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・
+//! system・popen はこの形）。子は親と同じサンドボックス（読み書きできるディレクトリ・宛先・資源の制限）を受け継ぐ。
+//! パイプはプロセスをまたいで使え、wait4 で子の終わりを待つ。ふつうのプロセスの execve は、新しいプロセスを起こして
+//! それが終わるのを待ち、同じ終了コードで終わる。fork（空間の複製）・io_uring はまだない（-ENOSYS）。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -61,6 +66,10 @@ const ENOSYS: i64 = 38
 const ETIMEDOUT: i64 = 110
 const ESRCH: i64 = 3
 const EINTR: i64 = 4
+const ECHILD: i64 = 10
+const ENOEXEC: i64 = 8
+const EPIPE: i64 = 32
+const E2BIG: i64 = 7
 
 // シグナル
 const SIGILL: u64 = 4
@@ -68,6 +77,8 @@ const SIGFPE: u64 = 8
 const SIGKILL: u64 = 9
 const SIGSEGV: u64 = 11
 const SIGALRM: u64 = 14
+const SIGPIPE: u64 = 13
+const SIGCHLD: u64 = 17
 const SIGSTOP: u64 = 19
 /// 止められない・扱いを替えられないもの（SIGKILL・SIGSTOP）
 const UNBLOCKABLE: u64 = (1u64 << 8) | (1u64 << 18)
@@ -100,6 +111,9 @@ const K_SOCK: u8 = 6
 const K_EPOLL: u8 = 7
 const K_NULL: u8 = 8
 const K_RANDOM: u8 = 9
+const K_PIPE: u8 = 10
+/// パイプにためる上限
+const PIPE_MAX: usize = 65536
 
 /// 開いたもの（ファイル・ディレクトリ・ソケットなど）
 struct F {
@@ -117,15 +131,72 @@ struct F {
     ents: Vec[(String, bool)]
     /// epoll：(fd, events, data)
     ep: Vec[(i32, u32, u64)]
+    /// execve で閉じる（O_CLOEXEC・FD_CLOEXEC）
+    cloexec: bool
 }
 
 fn f_new(kind: u8) -> F {
-    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new() }
+    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new(), cloexec: false }
 }
 
 fn f_copy(f: &F) -> F {
-    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone() }
+    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone(), cloexec: f.cloexec }
 }
+
+// ---------------- パイプ（プロセスをまたぐ。親のランタイムの中に 1 つの表） ----------------
+
+struct Pipe { buf: Vec[u8], readers: u64, writers: u64 }
+struct Pipes { v: Vec[Pipe] }
+static mut PIPES: u64 = 0
+/// プロセスとスレッドの番号（トップのプロセスは TID）
+static mut NEXT_ID: u64 = 101
+
+fn pipes() -> &'static mut Pipes {
+    // SAFETY: 単一スレッド（親のランタイムの syscall の処理は 1 つのスレッドで行う）。初回に作る
+    unsafe {
+        if PIPES == 0 { PIPES = std.boxed.Box.into_raw(std.boxed.Box.new(Pipes { v: Vec.new() })) as u64 }
+        &mut *(PIPES as *mut Pipes)
+    }
+}
+
+fn new_id() -> u64 {
+    // SAFETY: 同上
+    unsafe { let v = NEXT_ID; NEXT_ID += 1; v }
+}
+
+/// パイプの端の数を増やす・減らす（fd の複製・受け継ぎ・close）
+fn pipe_ref(f: &F, d: i64) {
+    if f.kind != K_PIPE || f.pfd < 0 { return }
+    let ps = pipes()
+    let i = f.pfd as usize
+    if i >= ps.v.len() { return }
+    let p = &mut ps.v[i]
+    if f.write { p.writers = (p.writers as i64 + d) as u64 } else { p.readers = (p.readers as i64 + d) as u64 }
+    if p.readers == 0 && p.writers == 0 { p.buf = Vec.new() }
+}
+
+/// fd の写し（パイプなら端を数える）。dup したものは FD_CLOEXEC を持たない
+fn f_dup(f: &F, cloexec: bool) -> F {
+    let mut g = f_copy(f)
+    g.cloexec = cloexec
+    pipe_ref(&g, 1)
+    g
+}
+
+/// 新しいプロセスに渡すもの（execve）：fd の表、サンドボックス（読み書きできるディレクトリ・読むだけのファイル）、番号
+pub struct Inherit {
+    fds: Vec[F]
+    pub rw: Vec[String]
+    pub ro: Vec[String]
+    pub pid: u64
+    pub ppid: u64
+}
+
+/// 子プロセス（execve で起こしたもの、または execve の前に終わった vfork の子）
+struct Kid { pid: u64, run: Option[kura_rt.spawn.Running], status: Option[i32] }
+
+/// vfork の子のスレッドが execve まで持つ自分の写し
+struct Vfk { fds: Vec[F], sa: Vec[[4]u64], cwd: String }
 
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
 /// （Gone：このスレッドが終わった。返信しない）
@@ -155,6 +226,11 @@ pub struct Thr {
     susp: Option[u64]
     ss_sp: u64
     ss_size: u64
+    /// vfork の子なら自分の写し。vfork の親なら待っている子の番号（0 は無し）
+    vfk: Option[Vfk]
+    vwait: u64
+    /// vfork の親が止まっている間の文脈（子が execve するか終わったら、rax = 子の番号にして戻す）
+    vctx: Option[[82]u64]
 }
 
 impl Thr {
@@ -164,7 +240,7 @@ impl Thr {
 
 fn thr(tid: u64, tcb: u64) -> Thr {
     Thr { tid: tid, tcb: tcb, reply: 0, pending: None, deadline: 0, fs_base: 0, fwait: 0, fbits: 0, fwoken: false, clear_tid: 0, alive: true,
-        mask: 0, spend: 0, susp: None, ss_sp: 0, ss_size: 0 }
+        mask: 0, spend: 0, susp: None, ss_sp: 0, ss_size: 0, vfk: None, vwait: 0, vctx: None }
 }
 
 /// スレッドを作るのに要るもの（spawn.tsr が渡す）：子の CSpace・IPC バッファ（すべてのスレッドで同じ Frame）、
@@ -207,7 +283,6 @@ pub struct Proc {
     /// スレッドと、いま syscall を行っているスレッド
     pub th: Vec[Thr]
     pub cur: usize
-    next_tid: u64
     /// 空いている Reply（親が受け取りに使う。スレッドが待つあいだはそのスレッドが持つ）
     pub replies: Vec[u64]
     pub kit: Option[Kit]
@@ -217,6 +292,15 @@ pub struct Proc {
     /// alarm・setitimer(ITIMER_REAL) の期限と間隔（0 は無し）
     alarm_at: u64
     alarm_every: u64
+    /// プロセスの番号と親の番号、子プロセス、execve で替わった先（0 は無し）
+    pub pid: u64
+    ppid: u64
+    kids: Vec[Kid]
+    execd: u64
+    /// 子プロセスに受け継がせる制限（spawn.tsr が設定する）：宛先・資源・終わりの時刻
+    pub net: Option[kura_rt.spawn.NetAllow]
+    pub lim: std.process.Limits
+    pub end_ns: u64
     told: Vec[u64]
     exe: String
     pub count: u64
@@ -245,14 +329,20 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
-    pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
+    pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
         let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
-            free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, next_tid: TID + 1, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
-        p.th.push(thr(TID, tcb))
+            free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
+        match inh {
+            // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
+            Some(h) => { p.fds = h.fds; p.pid = h.pid; p.ppid = h.ppid }
+            None => {
+                p.fds.push(f_new(K_STDIN))
+                p.fds.push(f_new(K_STDOUT))
+                p.fds.push(f_new(K_STDERR))
+            }
+        }
+        p.th.push(thr(p.pid, tcb))
         while p.sa.len() < 65 { p.sa.push([0u64; 4]) }
-        p.fds.push(f_new(K_STDIN))
-        p.fds.push(f_new(K_STDOUT))
-        p.fds.push(f_new(K_STDERR))
         match p.load_elf(img, args, env) {
             Some((entry, sp)) => Ok((p, entry, sp)),
             None => Err(p.b),
@@ -637,6 +727,7 @@ impl Proc {
         f.append = flags & 0x400 != 0
         f.dirty = !exists || trunc
         f.nonblock = flags & 0x800 != 0
+        f.cloexec = flags & 0x80000 != 0
         let r = self.alloc_fd(f, 0)
         if r >= 0 && !exists { fs.put(p.as_str(), &[]) }
         r
@@ -671,6 +762,7 @@ impl Proc {
                 while j < proxy.fds.len() { if proxy.fds[j] == pfd { let _ = proxy.fds.remove(j) } else { j += 1 } }
             }
         }
+        if self.fds[i].kind == K_PIPE { pipe_ref(&self.fds[i], -1) }
         self.fds[i] = f_new(K_FREE)
         0
     }
@@ -679,7 +771,7 @@ impl Proc {
         let mut b = Vec.new()
         let mut h = 1469598103934665603u64
         for c in path.as_bytes().iter() { h = (h ^ (*c as u64)).wrapping_mul(1099511628211) }
-        let mode: u64 = if kind == K_DIR { 0o040755 } else if kind == K_FILE { 0o100755 } else if kind == K_SOCK { 0o140777 } else { 0o020666 }
+        let mode: u64 = if kind == K_DIR { 0o040755 } else if kind == K_FILE { 0o100755 } else if kind == K_SOCK { 0o140777 } else if kind == K_PIPE { 0o010600 } else { 0o020666 }
         let now = kura_rt.sys.realtime_ns()
         b.extend_from_slice(&le64(1))
         b.extend_from_slice(&le64(h))
@@ -737,6 +829,17 @@ impl Proc {
             return Act.Ret(n as i64)
         }
         if k == K_SOCK { return self.sock_recv(i, buf, len, 0, 0) }
+        if k == K_PIPE {
+            if self.fds[i].write { return Act.Ret(-EBADF) }
+            let nb = self.fds[i].nonblock
+            let p = &mut pipes().v[self.fds[i].pfd as usize]
+            if p.buf.is_empty() { return if p.writers == 0 { Act.Ret(0) } else if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
+            let n = if (p.buf.len() as u64) < len { p.buf.len() } else { len as usize }
+            let part = Vec.from_slice(&p.buf.as_slice()[0..n])
+            p.buf = Vec.from_slice(&p.buf.as_slice()[n..p.buf.len()])
+            let _ = self.wr(buf, part.as_slice())
+            return Act.Ret(n as i64)
+        }
         Act.Ret(-EINVAL)
     }
 
@@ -769,6 +872,17 @@ impl Proc {
             return Act.Ret(len as i64)
         }
         if k == K_SOCK { return self.sock_send(i, data.as_slice(), None) }
+        if k == K_PIPE {
+            if !self.fds[i].write { return Act.Ret(-EBADF) }
+            let nb = self.fds[i].nonblock
+            let p = &mut pipes().v[self.fds[i].pfd as usize]
+            if p.readers == 0 { let t = self.th[self.cur].tid; self.raise(SIGPIPE, t); return Act.Ret(-EPIPE) }
+            let room = PIPE_MAX - p.buf.len()
+            if room == 0 { return if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
+            let n = if data.len() < room { data.len() } else { room }
+            p.buf.extend_from_slice(&data.as_slice()[0..n])
+            return Act.Ret(n as i64)
+        }
         Act.Ret(-EBADF)
     }
 
@@ -904,6 +1018,11 @@ impl Proc {
             return (p[6] as u32) & (events | 24)
         }
         if f.kind == K_EPOLL { return 0 }
+        if f.kind == K_PIPE {
+            let p = &pipes().v[f.pfd as usize]
+            if f.write { return (if p.buf.len() < PIPE_MAX { events & 4 } else { 0 }) | (if p.readers == 0 { 8 } else { 0 }) }
+            return (if !p.buf.is_empty() { events & 1 } else { 0 }) | (if p.writers == 0 { 16 } else { 0 })
+        }
         // ファイル・標準入出力はいつでも
         events & 5
     }
@@ -998,18 +1117,23 @@ impl Proc {
 
     /// clone：スレッド（CLONE_VM | CLONE_THREAD）だけ。子は syscall の次の命令から、新しいスタックで rax = 0 として動く
     /// （glibc の clone.S は、関数と引数を新しいスタックに積んでおき、子がそこから取り出す）
-    fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64) -> i64 {
+    fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64, rsp: u64) -> Act {
+        let vm_vfork = 0x100u64 | 0x4000
+        if flags & 0x10000 == 0 && flags & vm_vfork == vm_vfork { return self.vfork(if stack == 0 { rsp } else { stack }, rip) }
+        Act.Ret(self.clone_thread(flags, stack, ptid, ctid, tls, rip))
+    }
+
+    fn clone_thread(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64) -> i64 {
         let vm_thread = 0x100u64 | 0x10000
         if flags & vm_thread != vm_thread { return -ENOSYS }
         if stack == 0 || stack >= GUEST_LIMIT || (flags & 0x80000 != 0 && tls >= GUEST_LIMIT) { return -EINVAL }
         let i = match self.new_thread() { Some(i) => i, None => return -EAGAIN }
-        let tid = self.next_tid
+        let tid = new_id()
         let fs = if flags & 0x80000 != 0 { tls } else { self.th[self.cur].fs_base }
         if flags & 0x100000 != 0 && !self.wr32(ptid, tid as u32) { return -EFAULT }
         if flags & 0x1000000 != 0 && !self.wr32(ctid, tid as u32) { return -EFAULT }
         let tcb = self.th[i].tcb
         if inv.tcb_set_fs_base(tcb, fs) != kura_abi.OK { return -EAGAIN }
-        self.next_tid += 1
         let mut t = thr(tid, tcb)
         t.fs_base = fs
         // シグナルの mask は作ったスレッドのものを受け継ぐ
@@ -1035,6 +1159,265 @@ impl Proc {
         t.alive = false
         self.th[c] = t
         Act.Gone
+    }
+
+    // ---------------- 子プロセス ----------------
+
+    /// vfork・clone(CLONE_VM | CLONE_VFORK)：子のスレッドを作り（同じ空間・同じ TLS・親と同じレジスタで、rax = 0 で
+    /// syscall の次から。glibc の vfork は戻り先を rdi に置いておく）、親は止めて、子が execve するか終わったら戻す。
+    /// 子の番号はこのとき決め、execve で起こすプロセスの番号になる
+    fn vfork(&mut self, stack: u64, rip: u64) -> Act {
+        let c = self.cur
+        if stack == 0 || stack >= GUEST_LIMIT { return Act.Ret(-EINVAL) }
+        let i = match self.new_thread() { Some(i) => i, None => return Act.Ret(-EAGAIN) }
+        let pid = new_id()
+        let tcb = self.th[i].tcb
+        let fs = self.th[c].fs_base
+        if inv.tcb_set_fs_base(tcb, fs) != kura_abi.OK { return Act.Ret(-EAGAIN) }
+        let ptcb = self.th[c].tcb
+        self.stop(c)
+        let mut pctx = match inv.tcb_read_context(ptcb) { Some(x) => x, None => { let _ = inv.tcb_resume(ptcb); return Act.Ret(-EAGAIN) } }
+        // syscall 命令のあとの rcx・r11
+        pctx[2] = rip
+        pctx[10] = pctx[16]
+        pctx[15] = rip
+        let mut cctx = pctx
+        cctx[0] = 0
+        cctx[17] = stack
+        // fd の表の写し（ソケット・epoll は親のものなので渡さない）
+        let mut fds = Vec.new()
+        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
+        let mut t = thr(pid, tcb)
+        t.fs_base = fs
+        t.mask = self.th[c].mask
+        t.vfk = Some(Vfk { fds: fds, sa: self.sa.clone(), cwd: self.cwd.clone() })
+        self.th[i] = t
+        self.th[c].vwait = pid
+        self.th[c].vctx = Some(pctx)
+        if inv.tcb_write_context(tcb, &cctx) != kura_abi.OK || inv.tcb_resume(tcb) != kura_abi.OK {
+            // 子を起こせない：子の写しを捨てて、親に EAGAIN を返す
+            self.cur = i
+            self.swap_vfk(i)
+            self.end_vfork_child(i)
+            self.cur = c
+            return Act.Gone
+        }
+        Act.Gone
+    }
+
+    /// vfork の親を戻す（rax = v）
+    fn resume_vfork_parent(&mut self, pid: u64, v: i64) {
+        let mut k = 0usize
+        while k < self.th.len() {
+            if self.th[k].alive && self.th[k].vwait == pid {
+                self.th[k].vwait = 0
+                match self.th[k].vctx.take() {
+                    Some(mut ctx) => {
+                        ctx[0] = v as u64
+                        let t = self.th[k].tcb
+                        let _ = inv.tcb_write_context(t, &ctx)
+                        let _ = inv.tcb_resume(t)
+                    }
+                    None => {}
+                }
+            }
+            k += 1
+        }
+    }
+
+    /// いまの fd の表を閉じる（パイプの端を数え直し、ファイルを書き出す。ソケットは持っていない vfork の子の表だけに使う）
+    fn drop_fds(&mut self) {
+        let mut i = 0usize
+        while i < self.fds.len() {
+            self.flush(i)
+            if self.fds[i].kind == K_PIPE { pipe_ref(&self.fds[i], -1) }
+            self.fds[i] = f_new(K_FREE)
+            i += 1
+        }
+    }
+
+    /// vfork の子のスレッドを終える（親が待つのをやめる）。表は子の写しを捨てて親のものに戻す
+    fn end_vfork_child(&mut self, c: usize) {
+        self.drop_fds()
+        self.swap_vfk(c)
+        self.th[c].vfk = None
+        let pid = self.th[c].tid
+        let mut ok = false
+        for k in self.kids.iter() { if k.pid == pid { ok = true } }
+        self.resume_vfork_parent(pid, if ok { pid as i64 } else { -EAGAIN })
+        let _ = inv.tcb_suspend(self.th[c].tcb)
+        let r = self.th[c].reply
+        if r != 0 { self.replies.push(r) }
+        let tcb = self.th[c].tcb
+        let mut t = thr(0, tcb)
+        t.alive = false
+        self.th[c] = t
+    }
+
+    /// vfork の子が execve の前に終わった（posix_spawn の失敗など）：終了コードを子プロセスとして残す
+    fn vfork_exit(&mut self, code: i32) -> Act {
+        let c = self.cur
+        let pid = self.th[c].tid
+        self.kids.push(Kid { pid: pid, run: None, status: Some(code) })
+        self.end_vfork_child(c)
+        self.raise(SIGCHLD, 0)
+        Act.Gone
+    }
+
+    /// 文字列の並び（argv・envp。NULL で終わる）
+    fn cstrs(&self, a: u64) -> Option[Vec[String]] {
+        let mut v = Vec.new()
+        if a == 0 { return Some(v) }
+        let mut k = 0u64
+        loop {
+            if k > 4096 { return None }
+            let p = self.rd64(a + 8 * k)?
+            if p == 0 { return Some(v) }
+            v.push(self.cstr(p)?)
+            k += 1
+        }
+    }
+
+    /// execve：別の区画に新しいプロセスを起こす。vfork の子ならそのスレッドが新しいプロセスになり（親が待つのをやめる）、
+    /// ふつうのプロセスなら、このプロセスは新しいプロセスが終わるのを待って同じ終了コードで終わる
+    fn sys_execve(&mut self, pa: u64, av: u64, ev: u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        let c = self.cur
+        let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
+        let args = match self.cstrs(av) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+        let env = match self.cstrs(ev) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+        if args.len() > 1024 || env.len() > 1024 { return Act.Ret(-E2BIG) }
+        let path = match self.path_at((-100i64) as u64, s.as_str()) { Some(p) => p, None => return Act.Ret(-ENOENT) }
+        // 実行できるのは、読めるファイルと /bin の下（システムのプログラム）だけ
+        if !(self.may_read(path.as_str()) || path.starts_with("/bin/")) { return Act.Ret(-EACCES) }
+        let img = match fs.read(path.as_str()) { Some(d) => d, None => return Act.Ret(if fs.is_dir(path.as_str()) { -EACCES } else { -ENOENT }) }
+        if !is_linux_elf(img.as_slice()) { return Act.Ret(-ENOEXEC) }
+        let vf = self.th[c].vfk.is_some()
+        let pid = if vf { self.th[c].tid } else { new_id() }
+        // 受け継ぐ fd（FD_CLOEXEC のもの・ソケット・epoll は閉じる）
+        let mut fds = Vec.new()
+        for f in self.fds.iter() { fds.push(if f.cloexec || f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, false) }) }
+        let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: if vf { self.pid } else { self.ppid } }
+        let now = sys.time_ns()
+        let left_ms = if self.end_ns > now { (self.end_ns - now) / 1000000 } else { 1 }
+        let net = kura_rt.spawn.clone_net(&self.net)
+        let cwd = self.cwd.clone()
+        match kura_rt.spawn.start_linux_child(path.as_str(), img.as_slice(), &args, &env, cwd.as_str(), inh, if left_ms == 0 { 1 } else { left_ms }, net, self.lim) {
+            Some(r) => {
+                self.kids.push(Kid { pid: pid, run: Some(r), status: None })
+                if vf { self.end_vfork_child(c); return Act.Gone }
+                // ふつうのプロセス：ほかのスレッドを止め、fd を閉じて、替わった先が終わるのを待つ
+                let mut k = 0usize
+                while k < self.th.len() { if k != c && self.th[k].alive { let _ = inv.tcb_suspend(self.th[k].tcb); self.th[k].alive = false }; k += 1 }
+                self.close_all(proxy)
+                self.execd = pid
+                Act.Block
+            }
+            // 受け継がせた端を数え直す（起こせなかった）
+            None => Act.Ret(-EAGAIN),
+        }
+    }
+
+    /// wait4：子プロセスの終わりを待つ（pid が -1・0 ならどれでも）。WNOHANG（1）なら待たない
+    fn sys_wait4(&mut self, pid: i64, wstatus: u64, opt: u64) -> Act {
+        let mut found = false
+        let mut k = 0usize
+        while k < self.kids.len() {
+            let m = pid <= 0 || self.kids[k].pid == pid as u64
+            if m {
+                found = true
+                match self.kids[k].status {
+                    Some(code) => {
+                        let kp = self.kids[k].pid
+                        if wstatus != 0 && !self.wr32(wstatus, ((code as u32) & 255) << 8) { return Act.Ret(-EFAULT) }
+                        let _ = self.kids.remove(k)
+                        return Act.Ret(kp as i64)
+                    }
+                    None => {}
+                }
+            }
+            k += 1
+        }
+        // 待っている vfork の子もまだ終わっていない子として数える
+        for t in self.th.iter() { if t.alive && t.vfk.is_some() && (pid <= 0 || t.tid == pid as u64) { found = true } }
+        if !found { return Act.Ret(-ECHILD) }
+        if opt & 1 != 0 { return Act.Ret(0) }
+        Act.Block
+    }
+
+    fn sys_pipe(&mut self, a: u64, flags: u64) -> i64 {
+        if flags & !(0x800u64 | 0x80000 | 0x4000) != 0 { return -EINVAL }
+        if !self.ok(a, 8) { return -EFAULT }
+        let ps = pipes()
+        // 両端とも閉じたパイプの欄を使い直す
+        let mut id = ps.v.len()
+        let mut k = 0usize
+        while k < ps.v.len() { if ps.v[k].readers == 0 && ps.v[k].writers == 0 { id = k; break }; k += 1 }
+        if id == ps.v.len() { ps.v.push(Pipe { buf: Vec.new(), readers: 0, writers: 0 }) }
+        ps.v[id].readers = 1
+        ps.v[id].writers = 1
+        let mut r = f_new(K_PIPE)
+        r.pfd = id as i32
+        r.nonblock = flags & 0x800 != 0
+        r.cloexec = flags & 0x80000 != 0
+        let mut w = f_copy(&r)
+        w.write = true
+        let fr = self.alloc_fd(r, 0)
+        if fr < 0 { let p = &mut pipes().v[id]; p.readers = 0; p.writers = 0; return fr }
+        let fw = self.alloc_fd(w, 0)
+        if fw < 0 { self.fds[fr as usize] = f_new(K_FREE); let p = &mut pipes().v[id]; p.readers = 0; p.writers = 0; return fw }
+        let _ = self.wr32(a, fr as u32)
+        let _ = self.wr32(a + 4, fw as u32)
+        0
+    }
+
+    /// 子プロセスへのシグナル（kill）
+    fn kill_kid(&mut self, pid: i64, sig: u64) -> i64 {
+        for k in self.kids.iter_mut() {
+            if k.pid as i64 == pid {
+                if sig != 0 { match &mut k.run { Some(r) => r.signal(sig), None => {} } }
+                return 0
+            }
+        }
+        -ESRCH
+    }
+
+    /// 外からのシグナル（親の kill）
+    pub fn signal(&mut self, sig: u64) { if sig >= 1 && sig <= 64 { self.raise(sig, 0) } }
+
+    /// 子プロセスを進める（親の poll から毎回呼ぶ）。終わった子の出力を自分の出力に足し、SIGCHLD を送る。
+    /// execve で替わった先が終わったなら、その終了コードを返す（このプロセスもそれで終わる）。動いている子があるか
+    pub fn poll_kids(&mut self) -> (Option[i32], bool) {
+        let mut busy = false
+        let mut done: Option[i32] = None
+        let mut k = 0usize
+        while k < self.kids.len() {
+            let o = match &mut self.kids[k].run { Some(r) => r.poll(0), None => { k += 1; continue } }
+            match o {
+                Some(o) => {
+                    self.kids[k].run = None
+                    self.kids[k].status = Some(o.status)
+                    let room = if self.out.len() < OUT_MAX { OUT_MAX - self.out.len() } else { 0 }
+                    self.out.extend_from_slice(&o.out.as_slice()[0..if o.out.len() < room { o.out.len() } else { room }])
+                    let room2 = if self.err.len() < OUT_MAX { OUT_MAX - self.err.len() } else { 0 }
+                    self.err.extend_from_slice(&o.err.as_slice()[0..if o.err.len() < room2 { o.err.len() } else { room2 }])
+                    if self.execd != 0 && self.kids[k].pid == self.execd { done = Some(o.status) } else { self.raise(SIGCHLD, 0) }
+                }
+                None => busy = true,
+            }
+            k += 1
+        }
+        (done, busy)
+    }
+
+    /// 終わるとき：動いている子プロセスを止めて片付ける
+    pub fn kill_kids(&mut self) {
+        for k in self.kids.iter_mut() {
+            match &mut k.run {
+                Some(r) => { r.kill(); let _ = r.poll(0) }
+                None => {}
+            }
+            k.run = None
+        }
     }
 
     /// futex の番地 a で待つスレッドを n まで起こす（ビットが重なるものだけ）
@@ -1192,7 +1575,7 @@ impl Proc {
 
     fn sys_kill(&mut self, pid: i64, sig: u64) -> i64 {
         if sig > 64 { return -EINVAL }
-        if pid != TID as i64 && pid != 0 && pid != -1 { return -ESRCH }
+        if pid != self.pid as i64 && pid != 0 && pid != -1 { return self.kill_kid(pid, sig) }
         if sig != 0 { self.raise(sig, 0) }
         0
     }
@@ -1236,6 +1619,25 @@ impl Proc {
     /// syscall を 1 つ行い（スレッド c）、そのあと届けるシグナルがあれば届ける。待っている syscall は、届けるシグナルが
     /// あれば中断する
     pub fn run(&mut self, c: usize, mr: [9]u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        // execve で替わったプロセス：替わった先が終わるまで（poll_kids）何もしない
+        if self.execd != 0 { return Act.Block }
+        // vfork の子は、execve まで自分の fd の表・シグナルの扱い・作業ディレクトリを使う
+        let vf = self.th[c].vfk.is_some()
+        if vf { self.swap_vfk(c) }
+        let a = self.run_one(c, mr, proxy)
+        if vf && self.th[c].vfk.is_some() { self.swap_vfk(c) }
+        a
+    }
+
+    fn swap_vfk(&mut self, c: usize) {
+        let mut v = match self.th[c].vfk.take() { Some(v) => v, None => return }
+        std.mem.swap(&mut self.fds, &mut v.fds)
+        std.mem.swap(&mut self.sa, &mut v.sa)
+        std.mem.swap(&mut self.cwd, &mut v.cwd)
+        self.th[c].vfk = Some(v)
+    }
+
+    fn run_one(&mut self, c: usize, mr: [9]u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
         self.cur = c
         if self.th[c].pending.is_some() || self.th[c].susp.is_some() {
             // 無視するものを捨て、残りがあれば中断する
@@ -1333,7 +1735,7 @@ impl Proc {
         let put32 = |s: &mut [128]u8, off: usize, v: u32| { let mut j = 0usize; while j < 4 { s[off + j] = (v >> (8 * j)) as u8; j += 1 } }
         put32(&mut si, 0, sig as u32)
         put32(&mut si, 8, code as u32)
-        if code == SI_USER || code == SI_TKILL { put32(&mut si, 16, TID as u32); put32(&mut si, 20, 1000) } else {
+        if code == SI_USER || code == SI_TKILL { put32(&mut si, 16, self.pid as u32); put32(&mut si, 20, 1000) } else {
             let mut j = 0usize
             while j < 8 { si[16 + j] = (addr >> (8 * j)) as u8; j += 1 }
         }
@@ -1490,7 +1892,7 @@ impl Proc {
             131 => Act.Ret(self.sys_sigaltstack(a0, a1, mr[8])),
             62 => Act.Ret(self.sys_kill(a0 as i64, a1)),
             200 => Act.Ret(self.sys_tkill(a0, a1)),
-            234 => { if a0 != TID { return Act.Ret(-ESRCH) }; Act.Ret(self.sys_tkill(a1, a2)) }
+            234 => { if a0 != self.pid { return Act.Ret(-ESRCH) }; Act.Ret(self.sys_tkill(a1, a2)) }
             37 => {
                 let now = sys.time_ns()
                 let left = if self.alarm_at > now { (self.alarm_at - now + 999999999) / 1000000000 } else { 0 }
@@ -1534,10 +1936,10 @@ impl Proc {
             24 => Act.Ret(0),
             32 | 33 | 292 => {
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
-                let f = f_copy(&self.fds[i])
-                if nr == 32 { return Act.Ret(self.alloc_fd(f, 0)) }
+                if nr == 32 { let f = f_dup(&self.fds[i], false); return Act.Ret(self.alloc_fd(f, 0)) }
                 if a1 == a0 { return Act.Ret(if nr == 292 { -EINVAL } else { a1 as i64 }) }
                 if a1 as usize >= MAX_FDS { return Act.Ret(-EBADF) }
+                let f = f_dup(&self.fds[i], nr == 292 && a2 & 0x80000 != 0)
                 if self.fdi(a1).is_some() { let _ = self.sys_close(a1, proxy) }
                 while self.fds.len() <= a1 as usize { self.fds.push(f_new(K_FREE)) }
                 self.fds[a1 as usize] = f
@@ -1556,16 +1958,27 @@ impl Proc {
                 }
                 if now >= self.th[c].deadline { self.th[c].deadline = 0; Act.Ret(0) } else { Act.Block }
             }
-            39 => Act.Ret(TID as i64),
+            39 => Act.Ret(self.pid as i64),
             186 => Act.Ret(self.th[self.cur].tid as i64),
-            56 => Act.Ret(self.sys_clone(a0, a1, a2, a3, a4, mr[7])),
+            56 => self.sys_clone(a0, a1, a2, a3, a4, mr[7], mr[8]),
+            58 => self.sys_clone(0x100 | 0x4000, 0, 0, 0, 0, mr[7], mr[8]),
+            57 => Act.Ret(-ENOSYS),
+            59 => self.sys_execve(a0, a1, a2, proxy),
+            61 => self.sys_wait4(a0 as i64, a1, a2),
+            22 | 293 => Act.Ret(self.sys_pipe(a0, if nr == 22 { 0 } else { a1 })),
+            109 | 112 | 121 | 124 => Act.Ret(if nr == 112 { self.pid as i64 } else { 0 }),
             // clone3：glibc は ENOSYS なら clone を使う
             435 => Act.Ret(-ENOSYS),
-            110 => Act.Ret(1),
+            110 => Act.Ret(self.ppid as i64),
             102 | 104 | 107 | 108 => Act.Ret(1000),
             95 => Act.Ret(0o022),
-            60 => self.thread_exit((a0 & 255) as i32, proxy),
-            231 => { self.close_all(proxy); Act.Exit((a0 & 255) as i32) }
+            60 | 231 => {
+                // vfork の子の _exit は、その子（プロセスになる前のもの）だけが終わる
+                if self.th[self.cur].vfk.is_some() { return self.vfork_exit((a0 & 255) as i32) }
+                if nr == 60 { return self.thread_exit((a0 & 255) as i32, proxy) }
+                self.close_all(proxy)
+                Act.Exit((a0 & 255) as i32)
+            }
             63 => {
                 let mut b = Vec.new()
                 for s in ["Linux", "kura", "6.1.0-kura", "#1 Kura", "x86_64", "(none)"].iter() {
@@ -1578,8 +1991,9 @@ impl Proc {
             72 => {
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 match a1 {
-                    0 | 1030 => { let f = f_copy(&self.fds[i]); Act.Ret(self.alloc_fd(f, a2 as usize)) }
-                    1 | 2 => Act.Ret(0),
+                    0 | 1030 => { let f = f_dup(&self.fds[i], a1 == 1030); Act.Ret(self.alloc_fd(f, a2 as usize)) }
+                    1 => Act.Ret(if self.fds[i].cloexec { 1 } else { 0 }),
+                    2 => { self.fds[i].cloexec = a2 & 1 != 0; Act.Ret(0) }
                     3 => Act.Ret(2 | (if self.fds[i].nonblock { 0x800 } else { 0 }) | (if self.fds[i].append { 0x400 } else { 0 })),
                     4 => { self.fds[i].nonblock = a2 & 0x800 != 0; Act.Ret(0) }
                     _ => Act.Ret(-EINVAL),
@@ -1669,7 +2083,7 @@ impl Proc {
             97 | 302 => {
                 // getrlimit・prlimit64（自分だけ）。スタック 8 MiB、ファイル 256、ほかは無制限
                 let (res, old) = if nr == 97 { (a0, a1) } else { (a1, a3) }
-                if nr == 302 && a0 != 0 && a0 != TID { return Act.Ret(-EPERM) }
+                if nr == 302 && a0 != 0 && a0 != self.pid { return Act.Ret(-EPERM) }
                 if old != 0 {
                     let v: u64 = if res == 3 { 8388608 } else if res == 7 { MAX_FDS as u64 } else { 0xFFFF_FFFF_FFFF_FFFF }
                     if !(self.wr64(old, v) && self.wr64(old + 8, v)) { return Act.Ret(-EFAULT) }

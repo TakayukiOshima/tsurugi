@@ -150,7 +150,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
 | FR-23 | ○ | TCP/IP スタックはアプリのサーバの中（kura_rt）：IPv4・IPv6（近隣探索・SLAAC・DAD・RDNSS）、UDP、TCP（NewReno・SACK・窓のスケール）、DNS。デバイスサーバはフレームの出し入れ、net サーバは待受権の管理 |
 | FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
-| FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。pthread も動く：clone（CLONE_VM \| CLONE_THREAD）でスレッドごとに TCB・SchedContext・Reply を作ってコアに割り振り、futex（WAIT/WAKE・BITSET・REQUEUE、期限つき）は親が待ち行列を持つ。CLONE_CHILD_CLEARTID・set_tid_address・gettid もあり、終わったスレッドの欄は使い直す（1 プロセス 32 スレッドまで）。シグナルも届く：rt_sigaction・rt_sigprocmask・kill・tgkill・sigaltstack・rt_sigsuspend・alarm・setitimer。syscall の区切りでスレッドを止め、文脈をすべて読んで（カーネルの `L_TCB_READ_CONTEXT`）Linux と同じ形の rt_sigframe を積み、rt_sigreturn で戻す。待っている syscall は EINTR か SA_RESTART でやり直し、フォールトは handler があれば SIGSEGV・SIGILL・SIGFPE になる（pthread_cancel・abort・siglongjmp も動く）。fork/exec・動的リンク・io_uring はない |
+| FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。pthread も動く：clone（CLONE_VM \| CLONE_THREAD）でスレッドごとに TCB・SchedContext・Reply を作ってコアに割り振り、futex（WAIT/WAKE・BITSET・REQUEUE、期限つき）は親が待ち行列を持つ。CLONE_CHILD_CLEARTID・set_tid_address・gettid もあり、終わったスレッドの欄は使い直す（1 プロセス 32 スレッドまで）。シグナルも届く：rt_sigaction・rt_sigprocmask・kill・tgkill・sigaltstack・rt_sigsuspend・alarm・setitimer。syscall の区切りでスレッドを止め、文脈をすべて読んで（カーネルの `L_TCB_READ_CONTEXT`）Linux と同じ形の rt_sigframe を積み、rt_sigreturn で戻す。待っている syscall は EINTR か SA_RESTART でやり直し、フォールトは handler があれば SIGSEGV・SIGILL・SIGFPE になる（pthread_cancel・abort・siglongjmp も動く）。子プロセスも起こせる：clone(CLONE_VM \| CLONE_VFORK)・vfork の子は execve まで親の空間で動くスレッドとして扱い（fd の表・シグナルの扱いは自分の写し）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・system・popen の形）。子は親と同じサンドボックスを受け継ぎ、パイプ（pipe・pipe2）はプロセスをまたいで使え、wait4・kill・FD_CLOEXEC もある。ふつうのプロセスの execve は、新しいプロセスが終わるのを待って同じ終了コードで終わる。fork（空間の複製）・動的リンク・io_uring はない |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
@@ -361,7 +361,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ### 制限
 
-- Linux のプログラムのスレッド（pthread）は 1 プロセス 32 本までです。シグナルは syscall の区切りで届くので、syscall をせずに計算し続けているスレッドへは次の syscall まで届きません（SIGKILL も同じ）。キューに積むリアルタイムシグナル（同じ番号を複数回）・SIGSTOP による停止・プロセスを越えるシグナルはありません。fork・execve・動的リンク・io_uring・/proc の大半がありません。メモリの権限は区別せず（mprotect は PROT_NONE で取った範囲を裏付けるだけ）、PROT_NONE の見張りのページに触れても止まりません。
+- Linux のプログラムのスレッド（pthread）は 1 プロセス 32 本までです。シグナルは syscall の区切りで届くので、syscall をせずに計算し続けているスレッドへは次の syscall まで届きません（SIGKILL も同じ）。キューに積むリアルタイムシグナル（同じ番号を複数回）・SIGSTOP による停止・プロセスを越えるシグナルはありません。fork（空間を複製するもの。vfork・posix_spawn の形は動く）・動的リンク・io_uring・/proc の大半がありません。同時に動かせるプロセスは区画の数（spawn_mib に応じて 1〜4）までで、子プロセスもそれを使います（空きがなければ execve が EAGAIN）。子の終わりは wait4 では終了コードとして返り、シグナルで終わったかは区別しません。execve できるのは読めるファイルと /bin の下の Linux の ELF だけです（#! のスクリプトは ENOEXEC）。メモリの権限は区別せず（mprotect は PROT_NONE で取った範囲を裏付けるだけ）、PROT_NONE の見張りのページに触れても止まりません。
   mprotect は何もしません（ページの権限は ELF の LOAD のまま、ヒープ・mmap は読み書きのみで実行できない）。ファイルは開いたときに中身を読み込み、書き戻すのは close・fsync・終了のときです
 - 子プロセスは同時に最大 4 つです（区画が空くまで Busy。Tsumugi は順番待ちにする）。親は子のソケットの操作を poll の中で代わりに行うので、1 つの子を長く待つ poll の間はほかの子の通信が進みません。名前の解決は /etc/hosts（RAM のファイルシステムにあれば）を先に見ます。検索ドメインはありません
 - IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。使う前に重複アドレス検出（DAD）をします（RFC 4862。待つ 1 秒の間もアドレスは使い、重複と分かったら使わない。リンクローカルの重複は記録に残すだけ）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、KURA_DNS の指定がなければ先に問い合わせます（最後に 10.0.2.3）。DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
@@ -403,4 +403,4 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
 ディスクの鍵の回復の手段（回復用の鍵、Secure Boot の設定を変えたときの封印し直し）、
-Linux 互換レイヤの残り（fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。
+Linux 互換レイヤの残り（fork・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。

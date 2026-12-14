@@ -4,6 +4,8 @@
 // threads：pthread（clone・futex）。mutex・条件変数（期限つきも）・スレッドごとの TLS・malloc・join・gettid
 // signals：シグナル（kill・mask・FPU の保存・SIGSEGV からの siglongjmp・setitimer と pause・EINTR・pthread_cancel・sigaltstack）
 // abort：abort()（SIGABRT で終わる）
+// spawn：子プロセス（posix_spawn とパイプ・標準入出力のつなぎ替え・ENOENT・vfork・FD_CLOEXEC・kill と waitpid）
+// exec：execve で自分を別のプログラム（child-exit 9）に替える
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +13,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <stdio.h>
@@ -289,7 +293,117 @@ static int signals(void) {
     return user && mask && segv && alarm_ok && eintr && cancel && alt ? 0 : 1;
 }
 
+extern char **environ;
+
+static pid_t spawn_args(char **av, posix_spawn_file_actions_t *fa, int *err) {
+    pid_t pid = -1;
+    *err = posix_spawn(&pid, av[0], fa, NULL, av, environ);
+    return pid;
+}
+
+static int exit_code(int st) { return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1; }
+
+static int spawn_test(void) {
+    int err;
+    // 子の標準出力をパイプで受ける
+    int out[2];
+    pipe(out);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+    posix_spawn_file_actions_addclose(&fa, out[0]);
+    posix_spawn_file_actions_addclose(&fa, out[1]);
+    char *a1[] = {"/bin/lxtest", "child-out", "X", NULL};
+    pid_t p1 = spawn_args(a1, &fa, &err);
+    posix_spawn_file_actions_destroy(&fa);
+    close(out[1]);
+    char buf[256] = {0};
+    size_t got = 0;
+    ssize_t n;
+    while ((n = read(out[0], buf + got, sizeof buf - 1 - got)) > 0) got += n;
+    close(out[0]);
+    int st;
+    pid_t w1 = waitpid(p1, &st, 0);
+    char want[128];
+    snprintf(want, sizeof want, "child-out pid=%d ppid=%d arg=X\n", p1, getpid());
+    int piped = err == 0 && w1 == p1 && exit_code(st) == 7 && strcmp(buf, want) == 0;
+    if (!piped) printf("piped: err=%d w=%d st=%d buf=%s want=%s", err, w1, exit_code(st), buf, want);
+    // 子の標準入力にパイプで渡す（子の出力は親の標準出力へ）
+    int in[2];
+    pipe(in);
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+    posix_spawn_file_actions_addclose(&fa, in[0]);
+    posix_spawn_file_actions_addclose(&fa, in[1]);
+    char *a2[] = {"/bin/lxtest", "child-in", NULL};
+    fflush(stdout);
+    pid_t p2 = spawn_args(a2, &fa, &err);
+    posix_spawn_file_actions_destroy(&fa);
+    close(in[0]);
+    write(in[1], "abc", 3);
+    close(in[1]);
+    pid_t w2 = waitpid(p2, &st, 0);
+    int stdin_ok = err == 0 && w2 == p2 && exit_code(st) == 0;
+    // ないプログラム
+    char *a3[] = {"/bin/nope", NULL};
+    spawn_args(a3, NULL, &err);
+    int enoent = err == ENOENT;
+    // vfork と _exit
+    pid_t v = vfork();
+    if (v == 0) _exit(5);
+    pid_t w4 = waitpid(v, &st, 0);
+    int vf = v > 0 && w4 == v && exit_code(st) == 5;
+    // FD_CLOEXEC の fd は子に渡らない
+    int ce[2];
+    pipe2(ce, O_CLOEXEC);
+    char fdno[16];
+    snprintf(fdno, sizeof fdno, "%d", ce[1]);
+    char *a5[] = {"/bin/lxtest", "child-fd", fdno, NULL};
+    pid_t p5 = spawn_args(a5, NULL, &err);
+    waitpid(p5, &st, 0);
+    int cloexec = err == 0 && exit_code(st) == 0;
+    close(ce[0]); close(ce[1]);
+    // kill と waitpid
+    char *a6[] = {"/bin/lxtest", "child-wait", NULL};
+    pid_t p6 = spawn_args(a6, NULL, &err);
+    struct timespec ts = {0, 100000000};
+    nanosleep(&ts, NULL);
+    int nohang = waitpid(p6, &st, WNOHANG) == 0;
+    kill(p6, SIGTERM);
+    waitpid(p6, &st, 0);
+    int killed = nohang && exit_code(st) == 143;
+    int none = waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD;
+    printf("spawn: piped=%d stdin=%d enoent=%d vfork=%d cloexec=%d kill=%d echild=%d\n", piped, stdin_ok, enoent, vf, cloexec, killed, none);
+    return piped && stdin_ok && enoent && vf && cloexec && killed && none ? 0 : 1;
+}
+
+static int child(int argc, char **argv) {
+    if (strcmp(argv[1], "child-out") == 0) { printf("child-out pid=%d ppid=%d arg=%s\n", getpid(), getppid(), argc > 2 ? argv[2] : "-"); return 7; }
+    if (strcmp(argv[1], "child-in") == 0) {
+        char b[64] = {0};
+        size_t got = 0;
+        ssize_t n;
+        while ((n = read(0, b + got, sizeof b - 1 - got)) > 0) got += n;
+        printf("child-in got=%s\n", b);
+        return strcmp(b, "abc") == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "child-fd") == 0) return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF ? 0 : 1;
+    if (strcmp(argv[1], "child-wait") == 0) { for (;;) { struct timespec ts = {0, 50000000}; nanosleep(&ts, NULL); } }
+    if (strcmp(argv[1], "child-exit") == 0) { printf("exec'd pid=%d\n", getpid()); return atoi(argv[2]); }
+    return 99;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strncmp(argv[1], "child-", 6) == 0) return child(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "spawn") == 0) return spawn_test();
+    if (argc > 1 && strcmp(argv[1], "exec") == 0) {
+        printf("before exec\n");
+        fflush(stdout);
+        char *av[] = {"/bin/lxtest", "child-exit", "9", NULL};
+        execve(av[0], av, environ);
+        printf("execve failed errno=%d\n", errno);
+        return 1;
+    }
     if (argc > 1 && strcmp(argv[1], "signals") == 0) return signals();
     if (argc > 1 && strcmp(argv[1], "abort") == 0) { printf("aborting\n"); fflush(stdout); abort(); }
     if (argc > 1 && strcmp(argv[1], "threads") == 0) return threads();
