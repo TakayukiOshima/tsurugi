@@ -24,7 +24,9 @@
 //! シグナルの扱い・作業ディレクトリは自分の写しを持つ）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・
 //! system・popen はこの形）。子は親と同じサンドボックス（読み書きできるディレクトリ・宛先・資源の制限）を受け継ぐ。
 //! パイプはプロセスをまたいで使え、wait4 で子の終わりを待つ。ふつうのプロセスの execve は、新しいプロセスを起こして
-//! それが終わるのを待ち、同じ終了コードで終わる。fork（空間の複製）・io_uring はまだない（-ENOSYS）。
+//! それが終わるのを待ち、同じ終了コードで終わる（区画が空いていなければ、自分の区画を譲ってから起こす）。
+//! fork は別の区画に空間をまるごと写した子を作る（写した Frame の中身を親の窓から子の窓へ写し、呼んだスレッドの文脈を
+//! rax = 0 で子に入れる）。MAP_SHARED の無名の写像も写しになる（共有しない）。io_uring はまだない（-ENOSYS）。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -198,6 +200,26 @@ struct Kid { pid: u64, run: Option[kura_rt.spawn.Running], status: Option[i32] }
 /// vfork の子のスレッドが execve まで持つ自分の写し
 struct Vfk { fds: Vec[F], sa: Vec[[4]u64], cwd: String }
 
+/// fork の子に写すもの：親の空間（写した Frame の並びと、親の空間での窓）、ヒープの状態、シグナルの扱い、
+/// 呼んだスレッドの文脈（rax = 0）・FS base・mask、CLONE_CHILD_SETTID・CLONE_CHILD_CLEARTID の欄
+pub struct ForkSrc {
+    maps: Vec[(u64, u64, u64)]
+    mirror: u64
+    brk_start: u64
+    brk: u64
+    brk_mapped: u64
+    mmap_next: u64
+    mmap_end: u64
+    free: Vec[(u64, u64)]
+    frames_left: u64
+    sa: Vec[[4]u64]
+    mask: u64
+    pub fs: u64
+    pub ctx: [82]u64
+    settid: u64
+    clear_tid: u64
+}
+
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
 /// （Gone：このスレッドが終わった。返信しない）
 pub enum Act { Ret(i64), Block, Exit(i32), Gone }
@@ -264,6 +286,10 @@ pub struct Proc {
     mirror: u64
     /// 写したゲストの範囲 [始め, 終わり)
     ranges: Vec[(u64, u64)]
+    /// 写した Frame（番地、大きさのビット数、権限）。fork で子に写す
+    maps: Vec[(u64, u64, u64)]
+    /// execve で自分の区画を次のプログラムに譲った（スレッド・Endpoint などはもうない）
+    pub released: bool
     frames_left: u64
     brk_start: u64
     brk: u64
@@ -329,8 +355,8 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
-    pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
-        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+    pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit], fork: Option[ForkSrc]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
             // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
@@ -343,6 +369,10 @@ impl Proc {
         }
         p.th.push(thr(p.pid, tcb))
         while p.sa.len() < 65 { p.sa.push([0u64; 4]) }
+        match fork {
+            Some(s) => return if p.fork_from(&s) { Ok((p, 0, 0)) } else { Err(p.b) },
+            None => {}
+        }
         match p.load_elf(img, args, env) {
             Some((entry, sp)) => Ok((p, entry, sp)),
             None => Err(p.b),
@@ -388,6 +418,7 @@ impl Proc {
             self.b.map(f, self.vs, pg.0, perm)
             if !self.mirror_map(f, pg.0) { return None }
             self.add_range(pg.0, pg.0 + 4096)
+            self.maps.push((pg.0, 12, perm))
         }
         if !self.b.ok { return None }
         // ファイルの中身を写す（bss は Frame が 0 なので何もしない）
@@ -412,12 +443,41 @@ impl Proc {
             let f = self.b.make(kura_abi.OBJ_FRAME, 21)
             self.b.map(f, self.vs, va, kura_abi.MAP_RW)
             if !self.mirror_map(f, va) { return None }
+            self.maps.push((va, 21, kura_abi.MAP_RW))
             k += 1
         }
         self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
         if !self.b.ok { return None }
         let sp = self.build_stack(args, env, el.entry + bias, phdr_va, el.phnum)?
         Some((el.entry + bias, sp))
+    }
+
+    /// fork の子：親の Frame と同じ番地・権限に Frame を作り、中身を写す（親の空間の窓から自分の窓へ）
+    fn fork_from(&mut self, s: &ForkSrc) -> bool {
+        for m in s.maps.iter() {
+            let (va, bits, perm) = *m
+            let f = self.b.make(kura_abi.OBJ_FRAME, bits)
+            self.b.map(f, self.vs, va, perm)
+            if !self.b.ok || !self.mirror_map(f, va) { return false }
+            let n = 1u64 << bits
+            // SAFETY: どちらも写した Frame の窓（親の窓は親の区画が生きているあいだ写っている）
+            unsafe { std.intrinsics.copy_nonoverlapping((s.mirror + va) as *const u8, (self.mirror + va) as *mut u8, n as usize) }
+            self.add_range(va, va + n)
+            self.maps.push(*m)
+        }
+        self.brk_start = s.brk_start
+        self.brk = s.brk
+        self.brk_mapped = s.brk_mapped
+        self.mmap_next = s.mmap_next
+        self.mmap_end = s.mmap_end
+        self.free = s.free.clone()
+        self.frames_left = s.frames_left
+        self.sa = s.sa.clone()
+        self.th[0].fs_base = s.fs
+        self.th[0].mask = s.mask
+        self.th[0].clear_tid = s.clear_tid
+        if s.settid != 0 { let _ = self.wr32(s.settid, self.pid as u32) }
+        true
     }
 
     /// 子の Frame を親の空間にも写す
@@ -540,6 +600,7 @@ impl Proc {
                 if !self.b.ok || !self.mirror_map(f, blk) { self.b.ok = true; return false }
                 self.frames_left -= 1
                 self.add_range(blk, blk + BLOCK)
+                self.maps.push((blk, 21, kura_abi.MAP_RW))
             }
             blk += BLOCK
         }
@@ -1082,7 +1143,7 @@ impl Proc {
     pub fn alive(&self) -> usize { let mut n = 0usize; for t in self.th.iter() { if t.alive { n += 1 } }; n }
 
     /// すべてのスレッドを止める（終わるとき）
-    pub fn suspend_all(&mut self) { for t in self.th.iter() { let _ = inv.tcb_suspend(t.tcb) } }
+    pub fn suspend_all(&mut self) { if self.released { return }; for t in self.th.iter() { let _ = inv.tcb_suspend(t.tcb) } }
 
     /// 新しいスレッドの欄：終わったスレッドの TCB などを使い直すか、区画から作る
     fn new_thread(&mut self) -> Option[usize] {
@@ -1120,6 +1181,8 @@ impl Proc {
     fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64, rsp: u64) -> Act {
         let vm_vfork = 0x100u64 | 0x4000
         if flags & 0x10000 == 0 && flags & vm_vfork == vm_vfork { return self.vfork(if stack == 0 { rsp } else { stack }, rip) }
+        // CLONE_VM のない clone は fork（CLONE_THREAD・CLONE_VFORK だけ、CLONE_VM なしでは扱わない）
+        if flags & 0x100 == 0 && flags & (0x10000u64 | 0x4000) == 0 { return self.fork(flags, stack, ptid, ctid, tls, rip) }
         Act.Ret(self.clone_thread(flags, stack, ptid, ctid, tls, rip))
     }
 
@@ -1202,6 +1265,50 @@ impl Proc {
             self.cur = c
             return Act.Gone
         }
+        Act.Gone
+    }
+
+    /// fork：別の区画に、空間をまるごと写した子プロセスを作る。子は呼んだスレッドだけの写しで、同じ文脈の rax = 0 から動く。
+    /// fd の表（ソケット・epoll は除く）・シグナルの扱い・mask・作業ディレクトリ・サンドボックスを受け継ぐ。
+    /// 親は止めて文脈を読み、子を作ってから rax = 子の番号（作れなければ -EAGAIN）で戻す
+    fn fork(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64) -> Act {
+        let c = self.cur
+        if self.th[c].vfk.is_some() || (flags & 0x80000 != 0 && tls >= GUEST_LIMIT) || stack >= GUEST_LIMIT { return Act.Ret(-EINVAL) }
+        if !kura_rt.spawn.available() || kura_rt.spawn.busy() { return Act.Ret(-EAGAIN) }
+        let ptcb = self.th[c].tcb
+        self.stop(c)
+        let mut ctx = match inv.tcb_read_context(ptcb) { Some(x) => x, None => { let _ = inv.tcb_resume(ptcb); return Act.Ret(-EAGAIN) } }
+        // syscall 命令のあとの rcx・r11
+        ctx[2] = rip
+        ctx[10] = ctx[16]
+        ctx[15] = rip
+        let mut cctx = ctx
+        cctx[0] = 0
+        if stack != 0 { cctx[17] = stack }
+        let pid = new_id()
+        let mut fds = Vec.new()
+        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
+        let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: self.pid }
+        let src = ForkSrc { maps: self.maps.clone(), mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
+            mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
+            mask: self.th[c].mask, fs: if flags & 0x80000 != 0 { tls } else { self.th[c].fs_base }, ctx: cctx,
+            settid: if flags & 0x1000000 != 0 { ctid } else { 0 }, clear_tid: if flags & 0x200000 != 0 { ctid } else { 0 } }
+        let now = sys.time_ns()
+        let left_ms = if self.end_ns > now { (self.end_ns - now) / 1000000 } else { 1 }
+        let net = kura_rt.spawn.clone_net(&self.net)
+        let cwd = self.cwd.clone()
+        let exe = self.exe.clone()
+        let rest = Vec.from_slice(&self.stdin.as_slice()[self.stdin_pos..self.stdin.len()])
+        let v = match kura_rt.spawn.start_linux_fork(exe.as_str(), cwd.as_str(), rest.as_slice(), inh, src, if left_ms == 0 { 1 } else { left_ms }, net, self.lim) {
+            Some(r) => {
+                self.kids.push(Kid { pid: pid, run: Some(r), status: None })
+                if flags & 0x100000 != 0 { let _ = self.wr32(ptid, pid as u32) }
+                pid as i64
+            }
+            None => -EAGAIN,
+        }
+        ctx[0] = v as u64
+        if inv.tcb_write_context(ptcb, &ctx) != kura_abi.OK || inv.tcb_resume(ptcb) != kura_abi.OK { return Act.Exit(128 + SIGSEGV as i32) }
         Act.Gone
     }
 
@@ -1301,6 +1408,20 @@ impl Proc {
         let left_ms = if self.end_ns > now { (self.end_ns - now) / 1000000 } else { 1 }
         let net = kura_rt.spawn.clone_net(&self.net)
         let cwd = self.cwd.clone()
+        // ふつうのプロセスで区画が空いていなければ、自分の区画を譲る（fork の子の execve など）。
+        // このあとは戻れないので、起こせなければ 127 で終わる
+        if !vf && kura_rt.spawn.available() && kura_rt.spawn.busy() {
+            let mut k = 0usize
+            while k < self.th.len() { if self.th[k].alive { let _ = inv.tcb_suspend(self.th[k].tcb); self.th[k].alive = false }; k += 1 }
+            self.close_all(proxy)
+            kura_rt.spawn.release(&mut self.b)
+            self.released = true
+            self.execd = pid
+            match kura_rt.spawn.start_linux_child(path.as_str(), img.as_slice(), &args, &env, cwd.as_str(), inh, if left_ms == 0 { 1 } else { left_ms }, net, self.lim) {
+                Some(r) => { self.kids.push(Kid { pid: pid, run: Some(r), status: None }); return Act.Gone }
+                None => return Act.Exit(127),
+            }
+        }
         match kura_rt.spawn.start_linux_child(path.as_str(), img.as_slice(), &args, &env, cwd.as_str(), inh, if left_ms == 0 { 1 } else { left_ms }, net, self.lim) {
             Some(r) => {
                 self.kids.push(Kid { pid: pid, run: Some(r), status: None })
@@ -1382,7 +1503,11 @@ impl Proc {
     }
 
     /// 外からのシグナル（親の kill）
-    pub fn signal(&mut self, sig: u64) { if sig >= 1 && sig <= 64 { self.raise(sig, 0) } }
+    /// execve で替わったなら、替わった先に送る
+    pub fn signal(&mut self, sig: u64) {
+        if self.execd != 0 { let e = self.execd as i64; let _ = self.kill_kid(e, sig); return }
+        if sig >= 1 && sig <= 64 { self.raise(sig, 0) }
+    }
 
     /// 子プロセスを進める（親の poll から毎回呼ぶ）。終わった子の出力を自分の出力に足し、SIGCHLD を送る。
     /// execve で替わった先が終わったなら、その終了コードを返す（このプロセスもそれで終わる）。動いている子があるか
@@ -1962,7 +2087,7 @@ impl Proc {
             186 => Act.Ret(self.th[self.cur].tid as i64),
             56 => self.sys_clone(a0, a1, a2, a3, a4, mr[7], mr[8]),
             58 => self.sys_clone(0x100 | 0x4000, 0, 0, 0, 0, mr[7], mr[8]),
-            57 => Act.Ret(-ENOSYS),
+            57 => self.fork(17, 0, 0, 0, 0, mr[7]),
             59 => self.sys_execve(a0, a1, a2, proxy),
             61 => self.sys_wait4(a0 as i64, a1, a2),
             22 | 293 => Act.Ret(self.sys_pipe(a0, if nr == 22 { 0 } else { a1 })),

@@ -6,6 +6,7 @@
 // abort：abort()（SIGABRT で終わる）
 // spawn：子プロセス（posix_spawn とパイプ・標準入出力のつなぎ替え・ENOENT・vfork・FD_CLOEXEC・kill と waitpid）
 // exec：execve で自分を別のプログラム（child-exit 9）に替える
+// fork：fork（空間の写し：大域変数・ヒープ・スタック。子が書いても親は変わらない）とパイプ・waitpid、fork のあとの execve
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -377,6 +378,58 @@ static int spawn_test(void) {
     return piped && stdin_ok && enoent && vf && cloexec && killed && none ? 0 : 1;
 }
 
+static int fork_global = 42;
+
+static int fork_test(void) {
+    size_t big = 1 << 20;
+    char *heap = malloc(big);
+    memset(heap, 'h', big);
+    volatile int local = 7;
+    int p[2];
+    pipe(p);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c < 0) { printf("fork failed errno=%d\n", errno); return 1; }
+    if (c == 0) {
+        close(p[0]);
+        int ok = fork_global == 42 && local == 7 && heap[0] == 'h' && heap[big - 1] == 'h' && getppid() > 0 && getpid() != getppid();
+        fork_global = 1;
+        local = 1;
+        heap[0] = 'x';
+        char m[64];
+        int n = snprintf(m, sizeof m, "child ok=%d pid=%d", ok, getpid());
+        write(p[1], m, n);
+        close(p[1]);
+        printf("forked child prints\n");
+        exit(ok ? 11 : 12);
+    }
+    close(p[1]);
+    char buf[128] = {0};
+    size_t got = 0;
+    ssize_t n;
+    while ((n = read(p[0], buf + got, sizeof buf - 1 - got)) > 0) got += n;
+    close(p[0]);
+    int st;
+    pid_t w = waitpid(c, &st, 0);
+    char want[64];
+    snprintf(want, sizeof want, "child ok=1 pid=%d", c);
+    int copy = w == c && exit_code(st) == 11 && strcmp(buf, want) == 0;
+    if (!copy) printf("copy: w=%d c=%d st=%d buf=%s\n", w, c, exit_code(st), buf);
+    int isolated = fork_global == 42 && local == 7 && heap[0] == 'h';
+    // fork のあとの execve（区画が空いていなければ、子は自分の区画を次のプログラムに譲る）
+    fflush(stdout);
+    pid_t e = fork();
+    if (e == 0) {
+        char *av[] = {"/bin/lxtest", "child-exit", "6", NULL};
+        execve(av[0], av, environ);
+        _exit(127);
+    }
+    int exec_ok = e > 0 && waitpid(e, &st, 0) == e && exit_code(st) == 6;
+    if (!exec_ok) printf("exec: e=%d st=%d\n", e, exit_code(st));
+    printf("fork: copy=%d isolated=%d exec=%d\n", copy, isolated, exec_ok);
+    return copy && isolated && exec_ok ? 0 : 1;
+}
+
 static int child(int argc, char **argv) {
     if (strcmp(argv[1], "child-out") == 0) { printf("child-out pid=%d ppid=%d arg=%s\n", getpid(), getppid(), argc > 2 ? argv[2] : "-"); return 7; }
     if (strcmp(argv[1], "child-in") == 0) {
@@ -396,6 +449,7 @@ static int child(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc > 1 && strncmp(argv[1], "child-", 6) == 0) return child(argc, argv);
     if (argc > 1 && strcmp(argv[1], "spawn") == 0) return spawn_test();
+    if (argc > 1 && strcmp(argv[1], "fork") == 0) return fork_test();
     if (argc > 1 && strcmp(argv[1], "exec") == 0) {
         printf("before exec\n");
         fflush(stdout);
