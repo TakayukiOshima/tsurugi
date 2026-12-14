@@ -1,0 +1,98 @@
+// backends: native
+// インタプリタはスレッドを1つずつ協調的に実行するので、動いているタスクの取消し（§7.13）を試せない
+use std.task.{TaskGroup, CancelToken, Supervisor, Strategy, SupervisorEvent}
+use std.sync.{Arc, Mutex}
+use std.atomic.{AtomicU64, Ordering}
+
+fn square_all(n: u64) -> Result[Vec[u64], String] {
+    let mut g: TaskGroup[u64, String] = TaskGroup.new()
+    for i in 0..n {
+        g.spawn(move |_tok| Ok(i * i))
+    }
+    g.wait()
+}
+
+fn main() {
+    // すべて Ok：起動した順に値が並ぶ
+    println("{:?}", square_all(6))
+
+    // 1つが失敗すると、残りは取消しの合図を受けて止まり、最初のエラーが返る
+    let stopped = Arc.new(AtomicU64.new(0))
+    let mut g: TaskGroup[u64, String] = TaskGroup.new()
+    for i in 0..3 {
+        let stopped = stopped.clone()
+        g.spawn(move |tok| {
+            // 取り消されるまで待つ（最大 10 秒）
+            if tok.sleep_ms(10000) { return Ok(i) }
+            stopped.fetch_add(1, Ordering.SeqCst)
+            Err(String.from("cancelled"))
+        })
+    }
+    g.spawn(|_| Err(String.from("disk full")))
+    println("{:?} stopped={}", g.wait(), stopped.load(Ordering.SeqCst))
+
+    // 親の合図を取り消すと、子の合図も取り消される
+    let parent = CancelToken.new()
+    let child = parent.child()
+    let other = parent.child()
+    other.cancel()
+    println("{} {} {}", parent.is_cancelled(), child.is_cancelled(), other.is_cancelled())
+    parent.cancel()
+    println("{} {}", child.is_cancelled(), child.check().is_err())
+
+    // drop したグループも、タスクの終了を待ってから消える
+    let done = Arc.new(AtomicU64.new(0))
+    {
+        let mut g: TaskGroup[(), String] = TaskGroup.new()
+        let d = done.clone()
+        g.spawn(move |tok| {
+            tok.sleep_ms(10000)
+            d.fetch_add(1, Ordering.SeqCst)
+            Ok(())
+        })
+    }
+    println("done={}", done.load(Ordering.SeqCst))
+
+    // Supervisor：Err を返した子を再起動する
+    let attempts = Arc.new(AtomicU64.new(0))
+    let mut sup: Supervisor[String] = Supervisor.new(Strategy.OneForOne, 5, 60000)
+    let a = attempts.clone()
+    sup.child("flaky", move |_tok| {
+        let n = a.fetch_add(1, Ordering.SeqCst)
+        if n < 3 { Err(format("attempt {} failed", n)) } else { Ok(()) }
+    })
+    sup.child("steady", |_tok| Ok(()))
+    let log = Arc.new(Mutex.new(Vec.new()))
+    let l2 = log.clone()
+    let r = sup.run(move |ev| {
+        let line = match ev {
+            SupervisorEvent.Restarted { child, error } => format("restart {}: {}", child, error)
+            SupervisorEvent.Exited { child } => format("exit {}", child)
+        }
+        l2.lock().push(line)
+    })
+    let mut lines = log.lock().clone()
+    lines.sort()
+    for l in lines.iter() { println("{}", l) }
+    println("{:?} attempts={}", r.is_ok(), attempts.load(Ordering.SeqCst))
+
+    // 上限を超えて失敗すると諦める
+    let mut sup: Supervisor[String] = Supervisor.new(Strategy.OneForAll, 2, 60000)
+    sup.child("broken", |_tok| Err(String.from("boom")))
+    sup.child("worker", |tok| { tok.sleep_ms(10000); Ok(()) })
+    match sup.run(|_| {}) {
+        Ok(()) => println("ok?")
+        Err(g) => println("gave up on {} after {} restarts: {}", g.child, g.restarts, g.error)
+    }
+
+    // token() を取り消すと子が止まり、run は Ok を返す
+    let mut sup: Supervisor[String] = Supervisor.new(Strategy.OneForOne, 2, 60000)
+    let stop = sup.token()
+    sup.child("loop", |tok| {
+        while !tok.is_cancelled() { tok.sleep_ms(5) }
+        Ok(())
+    })
+    let t = std.thread.spawn(move || { std.thread.sleep_ms(20); stop.cancel() })
+    println("{:?}", sup.run(|_| {}).is_ok())
+    t.join()
+}

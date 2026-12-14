@@ -1061,7 +1061,7 @@ impl<'t> Lowerer<'t> {
                 return id;
             }
             A::Await(_) => {
-                self.err(Diagnostic::error("E2019", "typeck-async-unsupported").span(span));
+                self.err(Diagnostic::error("E2019", "typeck-await-outside-async").span(span));
                 ExprKind::Error
             }
             A::Assign { lhs, op, rhs } => {

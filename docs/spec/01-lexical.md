@@ -48,7 +48,7 @@ Self     struct   trait    true     type     unsafe   use      while
 ### 1.4.2 予約語
 `macro`、`yield`、`try`、`virtual` は将来の拡張のために予約されている。識別子として使うとエラー（E0006）。`r#` を付ければ識別子として使える。
 
-> **[v0.1 実装]** `async`・`await` は構文として解析されるが、型検査で E2019（未対応）となる。
+> **[v1.0 実装]** `async`・`await` は §7.13 の非同期処理に使う。`.await` を `async` の外に書くと E2019 となる。
 
 ## 1.5 リテラル
 

@@ -90,6 +90,11 @@ pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> Join
 }
 
 impl[T] JoinHandle[T] {
+    /// スレッドが終わったか（待たずに確かめる）
+    pub fn is_finished(&self) -> bool {
+        // SAFETY: slot は参照数を持っているので有効
+        unsafe { (*self.slot).done.load(Ordering.Acquire) == 1 }
+    }
     /// スレッドの終了を待ち、戻り値を返す
     pub fn join(self) -> T {
         let h = self.handle

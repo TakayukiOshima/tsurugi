@@ -1,0 +1,414 @@
+//! 非同期処理と構造化並行性（§7.13、L-C・L-E-06）
+//!
+//! - `Future[T]`：まだ実行していない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。
+//!   `.await`（または `wait()`）で、待っているスレッドの上で実行して値を得る
+//! - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ
+//! - `join(a, b)`・`join_all(fs)`：複数の Future を並行に実行して、すべての値を待つ Future を作る
+//! - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる
+//! - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。
+//!   1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す
+//! - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する
+//!
+//! v0.1 の実行器は「タスクごとに1つの OS スレッド」で、Future は状態機械に変換しない。
+//! `.await` は Future を現在のスレッドで最後まで実行する（並行に動かすには `spawn`・`join` を使う）。
+//! パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
+
+use std.atomic.{AtomicU32, Ordering}
+use std.sync.{Arc, Mutex, channel, Sender, Receiver}
+use std.thread.JoinHandle
+
+// ---- Future ----
+
+/// まだ実行していない計算。値を得るには `.await`・`wait()` で実行する。何もせずに drop すると計算は実行されない
+pub struct Future[T] {
+    run: Box[dyn FnOnce() -> T + Send]
+}
+
+impl[T] Future[T] {
+    /// f を実行する Future を作る（f はまだ実行しない）
+    pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T] {
+        Future { run: Box.new(f) }
+    }
+    /// Future を現在のスレッドで実行し、値を返す（`.await` と同じ）
+    pub fn wait(self) -> T {
+        let f = self.run
+        f()
+    }
+}
+
+impl[T: 'static] Future[T] {
+    /// 値を g で変換する Future を作る
+    pub fn map[U: 'static, G: FnOnce(T) -> U + Send + 'static](self, g: G) -> Future[U] {
+        let f = self.run
+        Future.new(move || g(f()))
+    }
+}
+
+impl[T: Send + 'static] Future[T] {
+    /// すでに値が決まっている Future を作る
+    pub fn ready(v: T) -> Future[T] {
+        Future.new(move || v)
+    }
+}
+
+/// `.await` で待てるもの。`Future[T]`・`Task[T]` が実装する
+pub trait Awaitable {
+    type Output
+    /// 値が得られるまで待つ
+    fn wait_output(self) -> Self.Output
+}
+
+impl[T] Awaitable for Future[T] {
+    type Output = T
+    fn wait_output(self) -> T { self.wait() }
+}
+
+/// `e.await` の実体（処理系が `async` の中の `e.await` をこの呼出しに置き換える）
+pub fn await_value[A: Awaitable](a: A) -> A.Output {
+    a.wait_output()
+}
+
+/// Future を現在のスレッドで実行し、値を返す（同期的な関数から `async fn` を呼ぶとき）
+pub fn block_on[T](f: Future[T]) -> T {
+    f.wait()
+}
+
+// ---- Task ----
+
+/// `spawn` で実行を始めた Future。`.await`・`join()` で終了を待って値を受け取る。
+/// 待たずに drop すると、タスクは切り離されて動き続ける
+pub struct Task[T] {
+    handle: JoinHandle[T]
+}
+
+/// Future を新しいスレッドで今すぐ実行し始める
+@track_caller
+pub fn spawn[T: Send + 'static](f: Future[T]) -> Task[T] {
+    Task { handle: std.thread.spawn(move || f.wait()) }
+}
+
+impl[T] Task[T] {
+    /// タスクの終了を待ち、値を返す
+    pub fn join(self) -> T { self.handle.join() }
+    /// タスクが終わったか（待たずに確かめる）
+    pub fn is_finished(&self) -> bool { self.handle.is_finished() }
+}
+
+impl[T] Awaitable for Task[T] {
+    type Output = T
+    fn wait_output(self) -> T { self.join() }
+}
+
+/// 2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つスレッドで実行する）
+pub fn join[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)] {
+    Future.new(move || {
+        let t = spawn(a)
+        let vb = b.wait()
+        (t.join(), vb)
+    })
+}
+
+/// Future をすべて並行に実行し、値を元の順に並べた Vec を返す Future を作る
+pub fn join_all[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]] {
+    Future.new(move || {
+        let mut ts: Vec[Task[T]] = Vec.new()
+        for f in fs { ts.push(spawn(f)) }
+        let mut out = Vec.new()
+        for t in ts { out.push(t.join()) }
+        out
+    })
+}
+
+// ---- 取消し ----
+
+/// 協調的な取消しの合図。複製したものは同じ合図を共有する。`child()` で作った子は、親が取り消されると
+/// 取り消された状態になる（子を取り消しても親は取り消されない）。タスクは `is_cancelled()` を見て自分で止まる
+@derive(Clone)
+pub struct CancelToken {
+    /// 自分と祖先の合図（最後が自分）
+    flags: Vec[Arc[AtomicU32]]
+}
+
+/// 取り消されたことを表すエラー（`CancelToken.check` が返す）
+@derive(Debug, Clone, Copy, Eq)
+pub struct Cancelled {}
+
+impl std.fmt.Display for Cancelled {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("cancelled") }
+}
+
+impl CancelToken {
+    pub fn new() -> CancelToken {
+        let mut flags = Vec.new()
+        flags.push(Arc.new(AtomicU32.new(0)))
+        CancelToken { flags: flags }
+    }
+    /// 子の合図を作る
+    pub fn child(&self) -> CancelToken {
+        let mut flags = self.flags.clone()
+        flags.push(Arc.new(AtomicU32.new(0)))
+        CancelToken { flags: flags }
+    }
+    /// 取り消す（この合図とその子孫）
+    pub fn cancel(&self) {
+        let n = self.flags.len()
+        self.flags[n - 1].store(1, Ordering.Release)
+    }
+    /// 自分か祖先が取り消されたか
+    pub fn is_cancelled(&self) -> bool {
+        for f in self.flags.iter() {
+            if f.load(Ordering.Acquire) != 0 { return true }
+        }
+        false
+    }
+    /// 取り消されていれば Err(Cancelled)。`token.check()?` と書ける
+    pub fn check(&self) -> Result[(), Cancelled] {
+        if self.is_cancelled() { Err(Cancelled {}) } else { Ok(()) }
+    }
+    /// 最大 ms ミリ秒眠る。取り消されたら早めに戻り、false を返す（眠り切ったら true）
+    pub fn sleep_ms(&self, ms: u64) -> bool {
+        let start = std.time.Instant.now()
+        loop {
+            if self.is_cancelled() { return false }
+            let done = start.elapsed_ms()
+            if done >= ms { return true }
+            let step = if ms - done < 2 { ms - done } else { 2 }
+            std.thread.sleep_ms(step)
+        }
+    }
+}
+
+impl Default for CancelToken {
+    fn default() -> CancelToken { CancelToken.new() }
+}
+
+impl std.fmt.Debug for CancelToken {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str(if self.is_cancelled() { "CancelToken(cancelled)" } else { "CancelToken(active)" })
+    }
+}
+
+// ---- TaskGroup ----
+
+/// 構造化並行性のためのタスクの集まり。`spawn` で起動したタスクは、`wait` が戻る（または drop される）までに必ず終わる。
+/// どれかが Err を返すと、グループの CancelToken を取り消して残りに止まるよう合図し、すべての終了を待ってから
+/// 最初の Err を返す。すべて Ok なら値を起動した順に並べて返す
+pub struct TaskGroup[T, E] {
+    token: CancelToken
+    tx: Option[Sender[(usize, Result[T, E])]]
+    rx: Receiver[(usize, Result[T, E])]
+    handles: Vec[JoinHandle[()]]
+}
+
+impl[T: Send + 'static, E: Send + 'static] TaskGroup[T, E] {
+    pub fn new() -> TaskGroup[T, E] {
+        TaskGroup.with_token(CancelToken.new())
+    }
+    /// 親の合図の子を使うグループを作る（親を取り消すとグループのタスクも取り消される）
+    pub fn with_token(parent: CancelToken) -> TaskGroup[T, E] {
+        let (tx, rx) = channel()
+        TaskGroup { token: parent.child(), tx: Some(tx), rx: rx, handles: Vec.new() }
+    }
+    /// グループの取消しの合図
+    pub fn token(&self) -> CancelToken { self.token.clone() }
+    /// グループのすべてのタスクに取消しを合図する
+    pub fn cancel(&self) { self.token.cancel() }
+    /// 起動したタスクの数
+    pub fn len(&self) -> usize { self.handles.len() }
+    /// f(合図) を新しいスレッドで実行する
+    @track_caller
+    pub fn spawn[F: FnOnce(CancelToken) -> Result[T, E] + Send + 'static](&mut self, f: F) {
+        let i = self.handles.len()
+        let tok = self.token.clone()
+        let tx = match &self.tx { Some(tx) => tx.clone(), None => panic("TaskGroup.spawn after wait") }
+        self.handles.push(std.thread.spawn(move || {
+            let r = f(tok)
+            // 受け手（グループ）は wait か drop まで生きているので、送れないことはない
+            let _ = tx.send((i, r))
+        }))
+    }
+    /// Future を新しいスレッドで実行する（取消しの合図を受け取らないタスク）
+    @track_caller
+    pub fn spawn_future(&mut self, f: Future[Result[T, E]]) {
+        self.spawn(move |_| f.wait())
+    }
+    /// すべてのタスクの終了を待つ。すべて Ok なら値を起動した順に返し、そうでなければ最初に終わった Err を返す
+    pub fn wait(mut self) -> Result[Vec[T], E] {
+        let n = self.handles.len()
+        std.mem.drop(std.mem.replace(&mut self.tx, None))
+        let mut slots: Vec[Option[T]] = Vec.new()
+        for _ in 0..n { slots.push(None) }
+        let mut first: Option[E] = None
+        for _ in 0..n {
+            let (i, r) = match self.rx.recv() { Ok(m) => m, Err(_) => break }
+            match r {
+                Ok(v) => slots[i] = Some(v)
+                Err(e) => if first.is_none() {
+                    self.token.cancel()
+                    first = Some(e)
+                }
+            }
+        }
+        for h in std.mem.replace(&mut self.handles, Vec.new()) { h.join() }
+        if let Some(e) = first { return Err(e) }
+        let mut out = Vec.new()
+        for s in slots {
+            match s { Some(v) => out.push(v), None => panic("a task in the group finished without a result") }
+        }
+        Ok(out)
+    }
+}
+
+impl[T, E] Drop for TaskGroup[T, E] {
+    fn drop(&mut self) {
+        // wait しなかった：残りのタスクに取消しを合図し、終了を待つ（タスクはグループより長く生き残らない）
+        if self.handles.is_empty() { return }
+        self.token.cancel()
+        std.mem.drop(std.mem.replace(&mut self.tx, None))
+        for h in std.mem.replace(&mut self.handles, Vec.new()) { h.join() }
+    }
+}
+
+// ---- Supervisor ----
+
+/// 子が失敗したときに何を再起動するか
+@derive(Debug, Clone, Copy, Eq)
+pub enum Strategy {
+    /// 失敗した子だけを再起動する
+    OneForOne
+    /// すべての子を止めて、すべて再起動する
+    OneForAll
+}
+
+/// 再起動の上限を超えたので監督をやめた
+@derive(Debug)
+pub struct GaveUp[E] {
+    /// 最後に失敗した子の名前
+    pub child: String
+    /// その子が返したエラー
+    pub error: E
+    /// それまでに行った再起動の回数
+    pub restarts: usize
+}
+
+/// 監督の記録（`Supervisor.run` が通知する）
+@derive(Debug)
+pub enum SupervisorEvent[E] {
+    /// 子が Err を返したので再起動した
+    Restarted { child: String, error: E }
+    /// 子が Ok で終わった（再起動しない）
+    Exited { child: String }
+}
+
+/// スレッド単位の監督（L-E-06）。子は `Fn(CancelToken) -> Result[(), E]` で、Err を返したら再起動する。
+/// `window_ms` ミリ秒の間に再起動が `max_restarts` 回を超えたら、すべての子を止めて `GaveUp` を返す。
+/// すべての子が Ok で終わるか、`token()` を取り消して子がすべて止まると `run` は Ok を返す
+pub struct Supervisor[E] {
+    strategy: Strategy
+    max_restarts: usize
+    window_ms: u64
+    token: CancelToken
+    names: Vec[String]
+    runs: Vec[Arc[Box[dyn Fn(CancelToken) -> Result[(), E] + Send + Share]]]
+}
+
+/// 監督する子1つの実行状態
+struct Running {
+    /// 何回目の起動か（止めた世代からの報告を無視するため）
+    gen: u64
+    token: CancelToken
+    handle: Option[JoinHandle[()]]
+    live: bool
+}
+
+impl[E: Send + 'static] Supervisor[E] {
+    pub fn new(strategy: Strategy, max_restarts: usize, window_ms: u64) -> Supervisor[E] {
+        Supervisor { strategy: strategy, max_restarts: max_restarts, window_ms: window_ms, token: CancelToken.new(), names: Vec.new(), runs: Vec.new() }
+    }
+    /// 監督する子を加える
+    pub fn child[F: Fn(CancelToken) -> Result[(), E] + Send + Share + 'static](&mut self, name: &str, f: F) {
+        self.names.push(String.from(name))
+        let b: Box[dyn Fn(CancelToken) -> Result[(), E] + Send + Share] = Box.new(f)
+        self.runs.push(Arc.new(b))
+    }
+    /// 監督全体の取消しの合図。取り消すと子に止まるよう合図する
+    pub fn token(&self) -> CancelToken { self.token.clone() }
+
+    fn start(&self, i: usize, gen: u64, tx: &Sender[(usize, u64, Result[(), E])]) -> Running {
+        let tok = self.token.child()
+        let t2 = tok.clone()
+        let f = self.runs[i].clone()
+        let tx = tx.clone()
+        let h = std.thread.spawn(move || {
+            let g: &Box[dyn Fn(CancelToken) -> Result[(), E] + Send + Share] = &*f
+            let r = g(t2)
+            let _ = tx.send((i, gen, r))
+        })
+        Running { gen: gen, token: tok, handle: Some(h), live: true }
+    }
+
+    /// 子をすべて起動して監督する。失敗・再起動のたびに on_event を呼ぶ
+    pub fn run[F: FnMut(SupervisorEvent[E])](self, mut on_event: F) -> Result[(), GaveUp[E]] {
+        let (tx, rx) = channel[(usize, u64, Result[(), E])]()
+        let mut kids: Vec[Running] = Vec.new()
+        let mut gen = 0u64
+        for i in 0..self.runs.len() {
+            gen += 1
+            kids.push(self.start(i, gen, &tx))
+        }
+        let clock = std.time.Instant.now()
+        let mut failures: Vec[u64] = Vec.new()
+        let mut restarts = 0usize
+        loop {
+            let mut any = false
+            for k in kids.iter() { if k.live { any = true } }
+            if !any { return Ok(()) }
+            let (i, g, r) = match rx.recv() { Ok(m) => m, Err(_) => return Ok(()) }
+            if kids[i].gen != g { continue }
+            kids[i].live = false
+            if let Some(h) = std.mem.replace(&mut kids[i].handle, None) { h.join() }
+            let e = match r {
+                Ok(()) => {
+                    on_event(SupervisorEvent.Exited { child: self.names[i].clone() })
+                    continue
+                }
+                Err(e) => e
+            }
+            if self.token.is_cancelled() {
+                // 止めるよう合図した後の失敗は再起動しない
+                continue
+            }
+            let now = clock.elapsed_ms()
+            failures.push(now)
+            let window = self.window_ms
+            failures.retain(|t| now - *t <= window)
+            if failures.len() > self.max_restarts {
+                self.token.cancel()
+                for k in kids.iter_mut() {
+                    if let Some(h) = std.mem.replace(&mut k.handle, None) { h.join() }
+                }
+                return Err(GaveUp { child: self.names[i].clone(), error: e, restarts: restarts })
+            }
+            restarts += 1
+            on_event(SupervisorEvent.Restarted { child: self.names[i].clone(), error: e })
+            match self.strategy {
+                Strategy.OneForOne => {
+                    gen += 1
+                    kids[i] = self.start(i, gen, &tx)
+                }
+                Strategy.OneForAll => {
+                    // 動いている子をすべて止めてから、全員を起動し直す
+                    for k in kids.iter_mut() {
+                        k.token.cancel()
+                        if let Some(h) = std.mem.replace(&mut k.handle, None) { h.join() }
+                        k.live = false
+                    }
+                    for j in 0..kids.len() {
+                        gen += 1
+                        kids[j] = self.start(j, gen, &tx)
+                    }
+                }
+            }
+        }
+    }
+}

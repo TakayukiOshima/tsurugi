@@ -1,0 +1,22 @@
+error[E2019]: v0.1 の `async fn` は借用を引数に取れません（戻り値の Future は `'static` でなければならないため）。`String`・`Vec[T]`・`Arc[T]` などの所有する値を渡してください
+ --> async_errors.tsr:3:20
+  |
+3 | async fn len_of(s: &str) -> usize { s.len() }
+  |                    ^^^^ 
+  |
+
+error[E2019]: `.await` は `async fn` の本体か `async { … }` の中でしか書けません
+ --> async_errors.tsr:6:16
+  |
+6 |     let h = || one().await
+  |                ^^^^^^^^^^^ 
+  |
+
+error[E2019]: `.await` は `async fn` の本体か `async { … }` の中でしか書けません
+  --> async_errors.tsr:10:14
+   |
+10 |     let _x = one().await
+   |              ^^^^^^^^^^^ 
+   |
+
+3 件のエラーのためコンパイルを中止しました

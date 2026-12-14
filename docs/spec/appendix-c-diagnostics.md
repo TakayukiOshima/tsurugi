@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：148 コード、167 種類のメッセージ。
+収録数：148 コード、168 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -76,7 +76,8 @@
 | E2017 | 添字には式を1つだけ書いてください | expected a single index expression |  |
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
-| E2019 | `async` / `await` は v0.1 では未対応です | `async`/`await` is not supported yet in v0.1 |  |
+| E2019 | v0.1 の `async fn` は借用を引数に取れません（戻り値の Future は `'static` でなければならないため）。`String`・`Vec[T]`・`Arc[T]` などの所有する値を渡してください | an `async fn` cannot take borrowed parameters in v0.1 (the returned Future must be `'static`); pass owned values such as `String`, `Vec[T]` or `Arc[T]` |  |
+| E2019 | `.await` は `async fn` の本体か `async { … }` の中でしか書けません | `.await` can only be used inside an `async fn` or an `async { … }` block |  |
 | E2019 | `dyn` のライフタイム境界は `'static` 以外は未対応です | a lifetime bound other than `'static` is not supported on `dyn` yet |  |
 | E2019 | `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |

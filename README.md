@@ -157,8 +157,8 @@ cargo test --release
 |---|---|
 | 型システム L-T-01〜07 | 実装済み（静的型・推論、null なし、ADT と網羅性検査、単相化ジェネリクスとトレイト・関連型、不変既定、暗黙変換なし、comptime と `type_info`）。L-T-08 は 1.0 以降 |
 | メモリ L-M-01〜08 | 実装済み（所有権・drop フラグ、NLL 借用検査、ライフタイム省略と非公開関数の推論、範囲検査、未初期化検出、オーバーフロー検出（既定 trap）、unsafe 境界、`Rc`・`Weak`、`Cell`・`RefCell` による内部可変性、スレッド間の共有所有 `Arc`）。L-M-09 のアロケータ差し替え（`Allocator` トレイト）は未実装 |
-| 並行性 L-C-01〜05 | 一部実装（OS スレッド `std.thread`、自動トレイト `Send`・`Share` によるデータ競合の静的な排除、`Arc`・`Mutex`・`Condvar`・チャネル、局所変数を借用するスコープ付きスレッド `std.thread.scope`（入れ子可）、§7.12）。構造化並行性・async は未実装 |
-| エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor は未実装 |
+| 並行性 L-C-01〜05 | 一部実装（OS スレッド `std.thread`、自動トレイト `Send`・`Share` によるデータ競合の静的な排除、`Arc`・`Mutex`・`Condvar`・チャネル、局所変数を借用するスコープ付きスレッド `std.thread.scope`（入れ子可）、§7.12。`async fn`・`async { … }`・`.await` と `std.task` の `spawn`・`join`・`join_all`、取消し `CancelToken`、構造化並行性 `TaskGroup`、§7.13）。実行器はタスクごとの OS スレッドで、状態機械への変換と借用を引数に取る `async fn` は未実装 |
+| エラー L-E-01〜05 | 実装済み（Result と `?`・From 変換、Result の無視はエラー、abort、`context`、パニックフック、`@track_caller`）。L-E-06 Supervisor はプロセス単位（`std.process.Supervisor`）とスレッド単位（`std.task.Supervisor`、OneForOne・OneForAll、§7.13.7）で実装済み |
 | 構文・モジュール L-S-01〜06 | 実装済み（文脈自由・改行規則、ファイル＝モジュール、循環インポート禁止、C FFI 双方向・bindgen、マクロなし、edition 欄）。FFI の構造体の値渡しは未対応 |
 | ツール T-01〜10 | T-01〜06・08・09 は実装済み（LLVM＋Cranelift、統合コマンド、署名・ロックファイル付きパッケージ管理、LSP、フォーマッタ、テスト）。T-07 は LLVM デバッグビルドで `-g` のみ（Tsurugi の変数の DWARF は未出力）。T-10 は MIR インタプリタの UB 検出のみ。プロパティベーステスト・ドキュメント内テストは未実装 |
 | 安全性 N-S-01〜06 | N-S-02（差分テスト・反例集）、N-S-03（`tsr audit`、std の unsafe 205 箇所すべてに SAFETY 根拠）、N-S-04（Ed25519 署名・SHA-256、上書き不可、署名者変更の拒否）は実装。N-S-01 の Lean 4 による形式証明は未着手（フェーズ0 の G1）。N-S-05 再現可能ビルドは未検証 |

@@ -1536,7 +1536,7 @@ SipHash-1-3
 - `fn process(&mut self, m: u64)`
 - `pub fn write_u8(&mut self, b: u8)`
 - `pub fn write(&mut self, bytes: &[]u8)`
-- `pub fn write_u64(&mut self, v: u64)`
+- `pub fn write_u64(&mut self, v: u64)` — 8 バイト（リトルエンディアン）を書く。端数があれば、それとつないだ 8 バイトを処理して残りを端数にする
 - `pub fn finish(&self) -> u64`
 
 ```tsurugi
@@ -2498,6 +2498,7 @@ pub struct Vec[T]
 - `pub fn from_slice(s: &[]T) -> Vec[T]`
 - `pub fn resize(&mut self, n: usize, value: T)` — 長さを n にする。短くするときは末尾を drop し、長くするときは value の複製を末尾に足す（最後の1つには value そのものを移す）
 - `pub fn repeat_value(value: T, n: usize) -> Vec[T]`
+- `fn fill_to(&mut self, n: usize, value: T)` — 長さ len から n（len < n <= cap）までを value の複製で埋める（最後の1つには value そのものを移す）。 要素ごとの容量の確認をしないので、Copy の型は LLVM が memset・ループのベクトル化にまとめる
 
 **`impl[T: std.cmp.Eq] Vec[T]`**
 
@@ -4342,6 +4343,7 @@ pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> Join
 
 **`impl[T] JoinHandle[T]`**
 
+- `pub fn is_finished(&self) -> bool` — スレッドが終わったか（待たずに確かめる）
 - `pub fn join(self) -> T` — スレッドの終了を待ち、戻り値を返す
 
 **`impl[T] Drop for JoinHandle[T]`**
@@ -5029,5 +5031,165 @@ pub fn f32_to_bits(x: f32) -> u32
 ```tsurugi
 pub fn f32_from_bits(b: u32) -> f32
 ```
+
+## `std.task`
+
+非同期処理と構造化並行性（§7.13、L-C・L-E-06）  - `Future[T]`：まだ実行していない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。 `.await`（または `wait()`）で、待っているスレッドの上で実行して値を得る - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ - `join(a, b)`・`join_all(fs)`：複数の Future を並行に実行して、すべての値を待つ Future を作る - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。 1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する  v0.1 の実行器は「タスクごとに1つの OS スレッド」で、Future は状態機械に変換しない。 `.await` は Future を現在のスレッドで最後まで実行する（並行に動かすには `spawn`・`join` を使う）。 パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
+
+```tsurugi
+pub struct Future[T]
+```
+まだ実行していない計算。値を得るには `.await`・`wait()` で実行する。何もせずに drop すると計算は実行されない
+
+**`impl[T] Future[T]`**
+
+- `pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T]` — f を実行する Future を作る（f はまだ実行しない）
+- `pub fn wait(self) -> T` — Future を現在のスレッドで実行し、値を返す（`.await` と同じ）
+
+**`impl[T: 'static] Future[T]`**
+
+- `pub fn map[U: 'static, G: FnOnce(T) -> U + Send + 'static](self, g: G) -> Future[U]` — 値を g で変換する Future を作る
+
+**`impl[T: Send + 'static] Future[T]`**
+
+- `pub fn ready(v: T) -> Future[T]` — すでに値が決まっている Future を作る
+
+```tsurugi
+pub trait Awaitable
+```
+`.await` で待てるもの。`Future[T]`・`Task[T]` が実装する
+
+- `type Output`
+- `fn wait_output(self) -> Self.Output` — 値が得られるまで待つ
+
+**`impl[T] Awaitable for Future[T]`**
+
+- `type Output = T`
+- `fn wait_output(self) -> T`
+
+```tsurugi
+pub fn await_value[A: Awaitable](a: A) -> A.Output
+```
+`e.await` の実体（処理系が `async` の中の `e.await` をこの呼出しに置き換える）
+
+```tsurugi
+pub fn block_on[T](f: Future[T]) -> T
+```
+Future を現在のスレッドで実行し、値を返す（同期的な関数から `async fn` を呼ぶとき）
+
+```tsurugi
+pub struct Task[T]
+```
+`spawn` で実行を始めた Future。`.await`・`join()` で終了を待って値を受け取る。 待たずに drop すると、タスクは切り離されて動き続ける
+
+```tsurugi
+@track_caller
+pub fn spawn[T: Send + 'static](f: Future[T]) -> Task[T]
+```
+Future を新しいスレッドで今すぐ実行し始める
+
+**`impl[T] Task[T]`**
+
+- `pub fn join(self) -> T` — タスクの終了を待ち、値を返す
+- `pub fn is_finished(&self) -> bool` — タスクが終わったか（待たずに確かめる）
+
+**`impl[T] Awaitable for Task[T]`**
+
+- `type Output = T`
+- `fn wait_output(self) -> T`
+
+```tsurugi
+pub fn join[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)]
+```
+2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つスレッドで実行する）
+
+```tsurugi
+pub fn join_all[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]]
+```
+Future をすべて並行に実行し、値を元の順に並べた Vec を返す Future を作る
+
+```tsurugi
+@derive(Clone)
+pub struct CancelToken
+```
+協調的な取消しの合図。複製したものは同じ合図を共有する。`child()` で作った子は、親が取り消されると 取り消された状態になる（子を取り消しても親は取り消されない）。タスクは `is_cancelled()` を見て自分で止まる
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct Cancelled
+```
+取り消されたことを表すエラー（`CancelToken.check` が返す）
+
+**`impl std.fmt.Display for Cancelled`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl CancelToken`**
+
+- `pub fn new() -> CancelToken`
+- `pub fn child(&self) -> CancelToken` — 子の合図を作る
+- `pub fn cancel(&self)` — 取り消す（この合図とその子孫）
+- `pub fn is_cancelled(&self) -> bool` — 自分か祖先が取り消されたか
+- `pub fn check(&self) -> Result[(), Cancelled]` — 取り消されていれば Err(Cancelled)。`token.check()?` と書ける
+- `pub fn sleep_ms(&self, ms: u64) -> bool` — 最大 ms ミリ秒眠る。取り消されたら早めに戻り、false を返す（眠り切ったら true）
+
+**`impl Default for CancelToken`**
+
+- `fn default() -> CancelToken`
+
+**`impl std.fmt.Debug for CancelToken`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub struct TaskGroup[T, E]
+```
+構造化並行性のためのタスクの集まり。`spawn` で起動したタスクは、`wait` が戻る（または drop される）までに必ず終わる。 どれかが Err を返すと、グループの CancelToken を取り消して残りに止まるよう合図し、すべての終了を待ってから 最初の Err を返す。すべて Ok なら値を起動した順に並べて返す
+
+**`impl[T: Send + 'static, E: Send + 'static] TaskGroup[T, E]`**
+
+- `pub fn new() -> TaskGroup[T, E]`
+- `pub fn with_token(parent: CancelToken) -> TaskGroup[T, E]` — 親の合図の子を使うグループを作る（親を取り消すとグループのタスクも取り消される）
+- `pub fn token(&self) -> CancelToken` — グループの取消しの合図
+- `pub fn cancel(&self)` — グループのすべてのタスクに取消しを合図する
+- `pub fn len(&self) -> usize` — 起動したタスクの数
+- `@track_caller pub fn spawn[F: FnOnce(CancelToken) -> Result[T, E] + Send + 'static](&mut self, f: F)` — f(合図) を新しいスレッドで実行する
+- `@track_caller pub fn spawn_future(&mut self, f: Future[Result[T, E]])` — Future を新しいスレッドで実行する（取消しの合図を受け取らないタスク）
+- `pub fn wait(mut self) -> Result[Vec[T], E]` — すべてのタスクの終了を待つ。すべて Ok なら値を起動した順に返し、そうでなければ最初に終わった Err を返す
+
+**`impl[T, E] Drop for TaskGroup[T, E]`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum Strategy
+```
+子が失敗したときに何を再起動するか
+
+```tsurugi
+@derive(Debug)
+pub struct GaveUp[E]
+```
+再起動の上限を超えたので監督をやめた
+
+```tsurugi
+@derive(Debug)
+pub enum SupervisorEvent[E]
+```
+監督の記録（`Supervisor.run` が通知する）
+
+```tsurugi
+pub struct Supervisor[E]
+```
+スレッド単位の監督（L-E-06）。子は `Fn(CancelToken) -> Result[(), E]` で、Err を返したら再起動する。 `window_ms` ミリ秒の間に再起動が `max_restarts` 回を超えたら、すべての子を止めて `GaveUp` を返す。 すべての子が Ok で終わるか、`token()` を取り消して子がすべて止まると `run` は Ok を返す
+
+**`impl[E: Send + 'static] Supervisor[E]`**
+
+- `pub fn new(strategy: Strategy, max_restarts: usize, window_ms: u64) -> Supervisor[E]`
+- `pub fn child[F: Fn(CancelToken) -> Result[(), E] + Send + Share + 'static](&mut self, name: &str, f: F)` — 監督する子を加える
+- `pub fn token(&self) -> CancelToken` — 監督全体の取消しの合図。取り消すと子に止まるよう合図する
+- `fn start(&self, i: usize, gen: u64, tx: &Sender[(usize, u64, Result[(), E])]) -> Running`
+- `pub fn run[F: FnMut(SupervisorEvent[E])](self, mut on_event: F) -> Result[(), GaveUp[E]]` — 子をすべて起動して監督する。失敗・再起動のたびに on_event を呼ぶ
 
 

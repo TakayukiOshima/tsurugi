@@ -445,3 +445,69 @@ fn main() {
 ```
 
 > **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。`RwLock`・容量に上限のあるチャネルは未実装である。
+
+## 7.13 非同期処理と構造化並行性
+
+`async fn`・`async { … }`・`.await` は、まだ実行していない計算 `std.task.Future[T]` を作り、待つための構文である。標準ライブラリの `std.task` は、Future を並行に実行する `spawn`・`join`・`join_all`、協調的な取消し `CancelToken`、構造化並行性の `TaskGroup`、スレッド単位の監督 `Supervisor`（要件 L-E-06）を提供する。
+
+**条項 7.13.1（async fn）**：`async fn f(引数) -> R { 本体 }` は、`fn f(引数) -> std.task.Future[R]` と同じ型を持つ。`f(…)` を呼んでも本体は実行されず、本体を実行する Future が返る。本体は引数を値で捕捉する（`move`）。本体の中の `return`・`?` は Future の値を決める（`R` が `Result` なら `?` が使える）。
+
+1. Future は `'static` で `Send` である（§7.12）。そのため引数は `Send` で、借用を含められない。引数の型に参照を書くこと、`&self`・`&mut self` を取ることは E2019 である。所有する値（`String`・`Vec[T]`・`Arc[T]` など）か `self` を渡す。
+2. `async fn main()` は本体をその場で待って実行する（`main` の戻り値の型は変わらない）。
+3. トレイトのメソッドにも `async` を付けられ、戻り値の型が `Future[R]` になる。
+
+**条項 7.13.2（async ブロック）**：`async { … }`・`async move { … }` は、ブロックを実行する `Future[T]`（`T` はブロックの型）を作る式である。ブロックは捕捉する変数を常に値で捕捉する（`move` は書いても書かなくても同じ）。
+
+**条項 7.13.3（.await）**：`e.await` は、`e` が `std.task.Awaitable` を実装するとき（`Future[T]`・`Task[T]`）、その値（`Awaitable.Output`）が得られるまで待つ。`.await` は `async fn` の本体と `async` ブロックの中にだけ書ける。それ以外の場所、および `async` の中に書いたクロージャの本体に書くことは E2019 である。同期的な関数から Future を待つには `std.task.block_on(f)` または `f.wait()` を使う。
+
+**条項 7.13.4（並行な実行）**：
+
+1. `std.task.spawn(f)` は Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す（`T: Send + 'static`）。`.await`・`join()` で終了を待ち、`is_finished()` で待たずに確かめる。待たずに drop したタスクは切り離されて動き続ける。
+2. `join(a, b)` は2つの Future を並行に実行して `(A, B)` を返す Future、`join_all(fs)` は Vec の Future をすべて並行に実行して値を元の順に並べた Vec を返す Future である。
+3. `Future.ready(v)` は値が決まっている Future、`f.map(g)` は値を変換する Future を作る。
+
+**条項 7.13.5（取消し）**：`std.task.CancelToken` は協調的な取消しの合図である。複製は同じ合図を共有する。`t.child()` で作った子は、親が取り消されると取り消された状態になるが、子を取り消しても親は取り消されない。タスクは `is_cancelled()`・`check()`（取り消されていれば `Err(Cancelled)`）を見て自分で止まる。`sleep_ms(ms)` は取り消されると早めに戻って false を返す。動いているタスクを外から強制的に止める手段はない。
+
+**条項 7.13.6（TaskGroup）**：`std.task.TaskGroup[T, E]` は構造化並行性のためのタスクの集まりで、起動したタスクはグループより長く生き残らない。
+
+1. `g.spawn(f)` は `f(合図)` を新しいスレッドで実行する（`f: FnOnce(CancelToken) -> Result[T, E] + Send + 'static`）。`spawn_future(fut)` は Future を実行する。
+2. `g.wait()` はすべてのタスクの終了を待つ。すべて `Ok` なら値を**起動した順**に並べて `Ok(Vec[T])` を返す。どれかが `Err` を返すと、その時点でグループの合図を取り消して残りのタスクに止まるよう知らせ、すべての終了を待ってから、最初に届いた `Err` を返す。
+3. `wait` せずにグループを drop すると、合図を取り消してすべてのタスクの終了を待つ。
+4. `TaskGroup.with_token(親)` は親の合図の子を使うので、親を取り消すとグループのタスクも取り消される（入れ子の構造化並行性）。
+
+**条項 7.13.7（Supervisor）**：`std.task.Supervisor[E]` はスレッド単位の監督である（L-E-06。プロセス単位の監督は `std.process.Supervisor`、§9.7）。
+
+1. `Supervisor.new(strategy, max_restarts, window_ms)` で作り、`s.child(名前, f)` で子を加える（`f: Fn(CancelToken) -> Result[(), E] + Send + Share + 'static`）。`s.run(on_event)` は子をそれぞれのスレッドで起動して監督し、出来事（`SupervisorEvent.Restarted { child, error }`・`Exited { child }`）ごとに `on_event` を呼ぶ。
+2. 子が `Ok(())` で戻ると、その子は終わる（再起動しない）。`Err(e)` で戻ると再起動する。`Strategy.OneForOne` はその子だけを、`Strategy.OneForAll` はほかの子に取消しを合図して終了を待ってから、すべての子を起動し直す。
+3. 直近 `window_ms` ミリ秒の失敗が `max_restarts` 回を超えたら、すべての子に取消しを合図して終了を待ち、`Err(GaveUp { child, error, restarts })` を返す。
+4. すべての子が終わると `Ok(())` を返す。`s.token()` を取り消すと子に止まるよう合図し、子がすべて戻った時点で `Ok(())` を返す（合図の後の失敗は再起動しない）。
+5. パニックはプロセス全体を終える（§9.5）ので、監督の対象は `Err` で戻った子だけである。
+
+```tsurugi
+use std.task.{TaskGroup, join}
+
+async fn fetch(id: u64) -> Result[u64, String] {
+    if id == 0 { return Err(String.from("no such id")) }
+    Ok(id * 10)
+}
+
+async fn both(a: u64, b: u64) -> Result[u64, String] {
+    let (x, y) = join(fetch(a), fetch(b)).await
+    Ok(x? + y?)
+}
+
+fn main() {
+    assert(std.task.block_on(both(1, 2)) == Ok(30))
+    let mut g: TaskGroup[u64, String] = TaskGroup.new()
+    for i in 1..4u64 {
+        g.spawn(move |tok| {
+            tok.check().map_err(|_| String.from("cancelled"))?
+            Ok(i * i)
+        })
+    }
+    let v = g.wait().unwrap()
+    assert(v.len() == 3 && v[2] == 9)
+}
+```
+
+> **[v1.0 実装]** 実行器は「タスクごとに1つの OS スレッド」で、`async fn` は状態機械に変換しない（構文解析の段階で、本体を `move` クロージャとして持つ `Future.new(…)` に置き換え、`e.await` を `std.task.await_value(e)` に置き換える）。`.await` は Future を待っているスレッドの上で最後まで実行し、並行に動かすのは `spawn`・`join`・`TaskGroup` である。このため、借用を引数に取る `async fn`、`Send` でない値を捕捉する Future、1つのスレッドの上で多数のタスクを切り替える実行は未実装である。MIR インタプリタはスレッドを協調的に実行するので、動いているタスクの取消しや Supervisor の監督は機械語のバックエンドでだけ意図どおりに動く。

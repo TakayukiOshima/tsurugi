@@ -94,7 +94,7 @@ pub fn significant(tokens: &[Token], text: &str) -> (Vec<Token>, HashMap<usize, 
 pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false };
     let f = p.file();
     for e in p.errors {
         diags.emit(e);
@@ -106,7 +106,7 @@ pub fn parse_file(text: &str, file: u32, diags: &Diags) -> File {
 pub fn parse_expr_str(text: &str, file: u32, diags: &Diags) -> Expr {
     let toks = lex(text, file, diags);
     let (toks, docs) = significant(&toks, text);
-    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false };
+    let mut p = Parser { toks, docs, text, pos: 0, errors: vec![], file, no_struct: false, in_cond: false, in_async: false };
     let e = p.expr().unwrap_or(Expr { kind: ExprKind::Error, span: Span::new(file, 0, 0) });
     for d in p.errors {
         diags.emit(d);
@@ -124,6 +124,8 @@ struct Parser<'a> {
     no_struct: bool,
     /// if・while の条件を読んでいる（`let p = e` を式として読む）
     in_cond: bool,
+    /// `async fn` の本体・`async { … }` の中を読んでいる（`.await` を待つ呼出しに置き換える。§7.13）
+    in_async: bool,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -547,6 +549,51 @@ impl<'a> Parser<'a> {
         self.path_ty()
     }
 
+    /// 型が参照（ライフタイム付きのものを含む）を書いているか
+    fn type_has_ref(t: &Type) -> bool {
+        match &t.kind {
+            TypeKind::Ref { .. } => true,
+            TypeKind::Path(p) => p.segments.iter().any(|s| {
+                s.args.as_ref().map_or(false, |a| {
+                    a.iter().any(|g| match g {
+                        GenericArg::Type(t) | GenericArg::Binding(_, t) => Self::type_has_ref(t),
+                        GenericArg::Lifetime(l) => l.name != "static" && l.name != "'static",
+                        GenericArg::Const(_) => false,
+                    })
+                })
+            }),
+            TypeKind::Array { elem, .. } => Self::type_has_ref(elem),
+            TypeKind::Slice(e) => Self::type_has_ref(e),
+            TypeKind::Tuple(ts) => ts.iter().any(Self::type_has_ref),
+            _ => false,
+        }
+    }
+    /// `std.a.b` のような式（脱糖で使う）
+    fn std_path_expr(names: &[&str], sp: Span) -> Expr {
+        let mut e = Expr { kind: ExprKind::Name(Ident { name: names[0].to_string(), span: sp }), span: sp };
+        for n in &names[1..] {
+            e = Expr { kind: ExprKind::Field(Box::new(e), Ident { name: n.to_string(), span: sp }), span: sp };
+        }
+        e
+    }
+    fn call_std(names: &[&str], args: Vec<Expr>, sp: Span) -> Expr {
+        Expr { kind: ExprKind::Call(Box::new(Self::std_path_expr(names, sp)), args), span: sp }
+    }
+    fn std_type(names: &[&str], args: Vec<GenericArg>, sp: Span) -> Type {
+        let n = names.len();
+        let segments = names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| PathSegment { ident: Ident { name: s.to_string(), span: sp }, args: if i + 1 == n { Some(args.clone()) } else { None } })
+            .collect();
+        Type { kind: TypeKind::Path(Path { segments, span: sp }), span: sp }
+    }
+    /// `std.task.Future.new(move || -> R { 本体 })`
+    fn future_of(body: Expr, ret: Option<Type>, sp: Span) -> Expr {
+        let c = Expr { kind: ExprKind::Closure { params: vec![], ret, body: Box::new(body), is_move: true }, span: sp };
+        Self::call_std(&["std", "task", "Future", "new"], vec![c], sp)
+    }
+
     fn fn_decl(&mut self, is_unsafe: bool, is_async: bool, abi: Option<String>) -> PResult<FnDecl> {
         let lo = self.span();
         self.expect(K::KwFn)?;
@@ -607,7 +654,44 @@ impl<'a> Parser<'a> {
         self.expect(K::RParen)?;
         let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
         self.where_clause(&mut generics)?;
-        let body = if self.at(K::LBrace) { Some(self.block()?) } else { None };
+        let saved_async = std::mem::replace(&mut self.in_async, is_async);
+        let body = if self.at(K::LBrace) { Some(self.block()) } else { None };
+        self.in_async = saved_async;
+        let mut body = match body {
+            Some(b) => Some(b?),
+            None => None,
+        };
+        let mut ret = ret;
+        let mut borrowed = false;
+        if is_async && name.name != "main" {
+            // 本体は 'static な Future になるので、引数は借用を含められない（含むときは脱糖せず、この誤りだけを報告する）
+            if let Some(sp) = self_param.as_ref().filter(|p| matches!(p.kind, SelfKind::Ref | SelfKind::RefMut)).map(|p| p.span) {
+                self.error_at(sp, "E2019", "typeck-async-borrowed-param", &[]);
+                borrowed = true;
+            }
+            for p in &params {
+                if Self::type_has_ref(&p.ty) {
+                    self.error_at(p.ty.span, "E2019", "typeck-async-borrowed-param", &[]);
+                    borrowed = true;
+                }
+            }
+        }
+        if is_async && !borrowed {
+            // `async fn f(…) -> R { 本体 }` を `fn f(…) -> std.task.Future[R] { std.task.Future.new(move || -> R { 本体 }) }`
+            // に置き換える。`async fn main` は本体を待って実行する（戻り値の型は変えない）
+            let sp = name.span;
+            let r = ret.clone().unwrap_or(Type { kind: TypeKind::Tuple(vec![]), span: sp });
+            let is_main = name.name == "main";
+            if !is_main {
+                ret = Some(Self::std_type(&["std", "task", "Future"], vec![GenericArg::Type(r.clone())], sp));
+            }
+            body = body.map(|b| {
+                let bsp = b.span;
+                let fut = Self::future_of(Expr { kind: ExprKind::Block(b), span: bsp }, Some(r), bsp);
+                let tail = if is_main { Self::call_std(&["std", "task", "block_on"], vec![fut], bsp) } else { fut };
+                Block { stmts: vec![], tail: Some(Box::new(tail)), span: bsp }
+            });
+        }
         Ok(FnDecl {
             name,
             generics,
@@ -1242,6 +1326,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Item(self.item()?))
             }
             K::KwUnsafe if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),
+            K::KwAsync if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),
             _ => {
                 let e = self.expr()?;
                 let k = self.peek();
@@ -1575,7 +1660,13 @@ impl<'a> Parser<'a> {
                         }
                         K::KwAwait => {
                             self.bump();
-                            e = Expr { kind: ExprKind::Await(Box::new(e)), span: lo.to(self.prev_span()) };
+                            let sp = lo.to(self.prev_span());
+                            // async の中の `e.await` は `std.task.await_value(e)`。外なら下流で E2019 とする
+                            e = if self.in_async {
+                                Self::call_std(&["std", "task", "await_value"], vec![e], sp)
+                            } else {
+                                Expr { kind: ExprKind::Await(Box::new(e)), span: sp }
+                            };
                         }
                         _ => {
                             self.expected("field or method name");
@@ -1802,6 +1893,20 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::Unsafe(self.block()?)
             }
+            K::KwAsync => {
+                // `async { … }`・`async move { … }`：本体を実行する Future（常に値で捕捉する。§7.13）
+                self.bump();
+                if self.at(K::Ident) && self.text_of(self.tok()) == "move" {
+                    self.bump();
+                }
+                let saved = std::mem::replace(&mut self.in_async, true);
+                let b = self.block();
+                self.in_async = saved;
+                let b = b?;
+                let bsp = b.span;
+                let sp = lo.to(self.prev_span());
+                return Ok(Self::future_of(Expr { kind: ExprKind::Block(b), span: bsp }, None, sp));
+            }
             K::KwComptime => {
                 self.bump();
                 ExprKind::Comptime(self.block()?)
@@ -1898,6 +2003,8 @@ impl<'a> Parser<'a> {
                     self.expect(K::Pipe)?;
                 }
                 let ret = if self.eat(K::Arrow) { Some(self.ty()?) } else { None };
+                // クロージャの本体は async の外（`.await` は書けない）
+                let saved_async = std::mem::replace(&mut self.in_async, false);
                 let body = if ret.is_some() {
                     let b = self.block()?;
                     let sp = b.span;
@@ -1917,6 +2024,7 @@ impl<'a> Parser<'a> {
                         None => e,
                     }
                 };
+                self.in_async = saved_async;
                 ExprKind::Closure { params, ret, body: Box::new(body), is_move: false }
             }
             _ => {

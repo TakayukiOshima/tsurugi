@@ -10,7 +10,7 @@
 |---|---|---|
 | core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
-| std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `sys`、および出力の組込み関数 |
+| std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
 
 1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
 2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
@@ -172,6 +172,9 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `std.sync.Arc[T]`・`std.sync.Weak[T]` | スレッド間で共有できる参照カウント（参照数をアトミックに数える、§7.12.5） |
 | `std.sync.Mutex[T]`・`Condvar` | 排他ロックと条件変数（§7.12.6）。`lock()` が `MutexGuard` を返す |
 | `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
+| `std.task.Future[T]`・`Task[T]` | `async fn`・`async { … }` が作る未実行の計算と、`spawn` で実行を始めたタスク。`join`・`join_all`・`block_on`（§7.13） |
+| `std.task.CancelToken`・`TaskGroup[T, E]` | 協調的な取消しの合図と、構造化並行性のタスクの集まり（§7.13.5・§7.13.6） |
+| `std.task.Supervisor[E]` | スレッド単位の監督。Err で戻った子を再起動する（L-E-06、§7.13.7） |
 
 共通の操作：
 1. どのコレクションも（`BinaryHeap` の `Eq` を除き）`new()`・`len()`・`is_empty()`・`clear()`・`retain(f)`・`extend(items)`・`from_iter(items)`（`items: IntoIterator`）を持ち、`Default`・`Clone`（要素が `Clone` のとき）・`Eq`・`Debug` を実装する。`Debug` は表を `{k: v, …}`、集合を `{a, …}`、`VecDeque` を `[a, …]` と書く。

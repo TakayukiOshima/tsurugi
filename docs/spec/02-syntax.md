@@ -18,7 +18,7 @@ File        = { Sep } { Item { Sep } } EOF ;
 Item        = { Attr [ NL ] } [ "pub" ] ItemBody ;
 ItemBody    = FnDef
             | "unsafe" FnDef                               (* unsafe fn *)
-            | "async" FnDef                                (* v0.1 では型検査でエラー *)
+            | "async" FnDef                                (* §7.13.1 *)
             | "extern" [ StrLit ] FnDef                    (* C から呼べる関数を定義 *)
             | "extern" [ StrLit ] "{" { Sep } { ExternFn { Sep } } "}"
             | StructDef | EnumDef | TraitDef | ImplDef
@@ -136,7 +136,7 @@ Postfix     = Primary { PostfixOp } ;
 PostfixOp   = "." Ident [ GenericArgs ] "(" [ Args ] ")"   (* メソッド呼出し *)
             | "." Ident                                  (* フィールド *)
             | "." IntLit | "." FloatLit                  (* タプルのフィールド番号 *)
-            | "." "await"                                (* v0.1 では E2019 *)
+            | "." "await"                                (* async の中だけ。§7.13 *)
             | "(" [ Args ] ")"                           (* 呼出し *)
             | "[" IndexArg { "," IndexArg } [ "," ] "]"  (* 添字 または 型引数 *)
             | "?"
@@ -150,6 +150,7 @@ Primary     = Literal | Ident | "self" | "Self"
             | "(" ")" | "(" Expr ")" | "(" Expr "," [ Args ] ")"
             | "[" [ Args ] "]" | "[" Expr ";" Expr "]"   (* 配列・繰り返し配列 *)
             | Block | "unsafe" Block | "comptime" Block
+            | "async" [ "move" ] Block                   (* §7.13.2 *)
             | IfExpr
             | "match" ExprNoStruct "{" { FieldSep } { MatchArm } "}"
             | [ Label ":" ] LoopExpr

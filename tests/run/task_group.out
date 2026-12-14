@@ -1,0 +1,14 @@
+Ok([0, 1, 4, 9, 16, 25])
+Err("disk full") stopped=3
+false false true
+true true
+done=1
+exit flaky
+exit steady
+restart flaky: attempt 0 failed
+restart flaky: attempt 1 failed
+restart flaky: attempt 2 failed
+true attempts=4
+gave up on broken after 2 restarts: boom
+true
+[exit 0]

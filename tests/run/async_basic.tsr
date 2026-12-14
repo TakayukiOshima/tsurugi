@@ -1,0 +1,43 @@
+use std.task.{Future, spawn, join, join_all}
+
+async fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+async fn parse(s: String) -> Result[i64, String] {
+    let n: i64 = match s.parse() { Ok(n) => n, Err(_) => return Err(format("bad number: {}", s)) }
+    Ok(n * 2)
+}
+
+async fn total(xs: Vec[i64]) -> i64 {
+    let mut t = 0
+    for x in xs {
+        t = add(t, x).await
+    }
+    t
+}
+
+async fn twice() -> Result[i64, String] {
+    let a = parse(String.from("21")).await?
+    let b = parse(String.from("x")).await?
+    Ok(a + b)
+}
+
+fn main() {
+    // async fn は呼んだだけでは実行されない
+    let f = add(1, 2)
+    println("{}", std.task.block_on(f))
+    println("{}", total(Vec.from_slice(&[1i64, 2, 3, 4])).wait())
+    println("{:?}", twice().wait())
+    // async ブロックと spawn・join
+    let name = String.from("tsurugi")
+    let g = async move { name.len() as i64 }
+    let t = spawn(g)
+    println("{}", t.join())
+    let (a, b) = join(add(10, 20), async { 5 }).wait()
+    println("{} {}", a, b)
+    let mut fs = Vec.new()
+    for i in 0..5 { fs.push(add(i, i)) }
+    println("{:?}", join_all(fs).wait())
+    println("{}", Future.ready(7).map(|x| x * 6).wait())
+}
