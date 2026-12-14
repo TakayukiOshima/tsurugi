@@ -6,6 +6,7 @@
   python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
+  python3 kura/tools/kura.py esp              # OS の更新を ESP に書く：A 面の Kura が B 面に版 2 を書き、次の起動で B 面が動く
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
   python3 kura/tools/kura.py ab               # TPM（swtpm）：A 面・B 面の更新、巻き戻しの拒否、確認されない更新からの復帰、計測ブート
   python3 kura/tools/kura.py secureboot       # UEFI Secure Boot：署名したローダは起動し、署名のない・別の鍵の・改ざんしたローダは拒否される
@@ -15,7 +16,7 @@
 KURA_SECUREBOOT=1 なら UEFI Secure Boot で起動する：開発用の PK・KEK・db（RSA 2048、kura/keys/secureboot/）を作って OVMF の
 変数に登録し（virt-fw-vars、pip の virt-firmware）、ローダを db の鍵で署名する（sbsign、sbsigntool）。
 """
-import hashlib, os, struct, subprocess, sys, shutil, time
+import hashlib, os, struct, subprocess, sys, shutil, time, uuid, zlib
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -70,8 +71,13 @@ def linux_test_bins():
             sh(["gcc", "-static", "-O2", "-o", dst, src])
         out.append(("rootfs/bin/" + n, dst))
     return out
-# 永続ディスク（virtio-blk）を付ける構成と大きさ（MiB）。build/<構成>-disk.img に作り、作り直さない（KURA_DISK で別のファイル）
+# 起動ディスク（virtio-blk、GPT）を付ける構成と、Kura の記録の区画の大きさ（MiB、KURA_DISK_MIB で変える）。
+# build/<構成>-disk.img に作り、配置が変わらなければ作り直さない（KURA_DISK で別のファイル）。区画 1 は ESP（FAT32、ESP_MIB）で、
+# 起動のたびに build/esp の中身で書き直す（SYNC_ESP = False なら、Kura が ESP に書いたものを残す）。ディスクのない構成は
+# QEMU の fat:rw（build/esp をそのまま見せる）から起動する
 DISKS = {"smoke": 64, "tsumugi": 256}
+ESP_MIB = {"smoke": 64, "tsumugi": 128}
+SYNC_ESP = True
 
 
 def sh(cmd, cwd=None, quiet=False):
@@ -264,13 +270,15 @@ def qemu_cmd(extra=()):
     cmd = ["qemu-system-x86_64"] + machine + ["-cpu", os.environ.get("KURA_CPU", "max")] + iommu_args() + ["-m", str(mem)] + smp_args(mem) + ["-nographic", "-no-reboot",
            "-drive", "if=pflash,format=raw,readonly=on,file=" + code,
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
-           "-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp"),
            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "mon:stdio"] + (["-net", "none"] if not net else []) + list(extra)
     if os.environ.get("KURA_QEMU_EXTRA"):
         cmd += os.environ["KURA_QEMU_EXTRA"].split()
     img = disk_image()
     if img:
-        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0," + VIRTIO]
+        # OVMF は virtio-blk の ESP から \EFI\BOOT\BOOTX64.EFI を起動する
+        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0,bootindex=0," + VIRTIO]
+    else:
+        cmd += ["-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp")]
     global TPM_PROC
     TPM_PROC, targs = start_tpm()
     cmd += targs
@@ -279,16 +287,159 @@ def qemu_cmd(extra=()):
     return cmd
 
 
+GPT_ESP = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+GPT_STORE = uuid.UUID("6B757261-7374-6F72-6500-000000000001")  # kura_rt/part.tsr の STORE_TYPE
+
+
+def disk_layout():
+    """(ESP の先頭 LBA, セクタ数, 記録の先頭 LBA, セクタ数, ディスクのセクタ数)。区画は 1 MiB 境界に置く"""
+    esp = ESP_MIB[PROFILE] * 2048
+    store = int(os.environ.get("KURA_DISK_MIB", DISKS[PROFILE])) * 2048
+    return 2048, esp, 2048 + esp, store, 2048 + esp + store + 2048
+
+
+def write_gpt(f, total, parts):
+    """保護 MBR・GPT（先頭と末尾）を書く。parts：[(種類, 名前, 先頭の LBA, セクタ数)]"""
+    ents = bytearray(128 * 128)
+    for i, (ty, name, first, count) in enumerate(parts):
+        uid = uuid.uuid5(GPT_STORE, "%s-%d" % (name, i))
+        ents[i * 128:(i + 1) * 128] = ty.bytes_le + uid.bytes_le + struct.pack("<QQQ", first, first + count - 1, 0) + name.encode("utf-16-le").ljust(72, b"\0")
+    ecrc = zlib.crc32(bytes(ents))
+    disk = uuid.uuid5(GPT_STORE, "disk")
+
+    def header(cur, other, elba):
+        h = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x10000, 92, 0, 0, cur, other, 34, total - 34, disk.bytes_le, elba, 128, 128, ecrc)
+        return (h[:16] + struct.pack("<I", zlib.crc32(h)) + h[20:]).ljust(512, b"\0")
+    mbr = bytearray(512)
+    mbr[446:462] = bytes([0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF]) + struct.pack("<II", 1, min(total - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xaa"
+    for lba, data in ((0, bytes(mbr)), (1, header(1, total - 1, 2)), (2, bytes(ents)), (total - 33, bytes(ents)), (total - 1, header(total - 1, 1, total - 33))):
+        f.seek(lba * 512)
+        f.write(data)
+
+
+def fat_name(n):
+    """8.3 の名前（11 バイト）と、小文字の印（kura_rt/fat.tsr の short_name と同じ）"""
+    base, _, ext = n.rpartition(".") if "." in n else (n, "", "")
+    assert 0 < len(base) <= 8 and len(ext) <= 3, "ESP: not an 8.3 name: " + n
+    flags = 0
+    for part, bit in ((base, 0x08), (ext, 0x10)):
+        assert part == part.lower() or part == part.upper(), "ESP: mixed-case name: " + n
+        if part != part.upper():
+            flags |= bit
+    return (base.upper().ljust(8) + ext.upper().ljust(3)).encode("ascii"), flags
+
+
+def fat32_image(src, sectors, hidden):
+    """ディレクトリ src の中身を入れた FAT32（クラスタ 1 セクタ、kura_rt/fat.tsr の mkfs と同じ形）"""
+    reserved, fs = 32, 1
+    while True:
+        need = ((sectors - reserved - 2 * fs + 2) * 4 + 511) // 512
+        if need <= fs:
+            break
+        fs = need
+    clusters = sectors - reserved - 2 * fs
+    assert clusters >= 65525, "ESP too small for FAT32"
+    data_start = reserved + 2 * fs
+    img = bytearray(sectors * 512)
+    fat = [0] * (clusters + 2)
+    fat[0], fat[1] = 0x0FFFFFF8, 0x0FFFFFFF
+    nxt = [2]
+
+    def alloc(n):
+        n = max(n, 1)
+        first = nxt[0]
+        assert first + n <= clusters + 2, "ESP is full"
+        for c in range(first, first + n - 1):
+            fat[c] = c + 1
+        fat[first + n - 1] = 0x0FFFFFFF
+        nxt[0] += n
+        return first
+
+    def at(c):
+        return (data_start + c - 2) * 512
+
+    def entry(name, flags, attr, cluster, size):
+        date = (40 << 9) | (1 << 5) | 1  # 2020-01-01（再現できるイメージ）
+        return name + struct.pack("<BBBHHHHHHHI", attr, flags, 0, 0, date, date, cluster >> 16, 0, date, cluster & 0xFFFF, size)
+
+    def put_dir(path, first, parent):
+        ents = []
+        if parent is not None:
+            ents += [entry(b".          ", 0, 0x10, first, 0), entry(b"..         ", 0, 0x10, parent, 0)]
+        for n in sorted(os.listdir(path)):
+            p = os.path.join(path, n)
+            sn, fl = fat_name(n)
+            if os.path.isdir(p):
+                c = alloc(((len(os.listdir(p)) + 2) * 32 + 511) // 512)
+                put_dir(p, c, 0 if parent is None else first)
+                ents.append(entry(sn, fl, 0x10, c, 0))
+            else:
+                data = open(p, "rb").read()
+                c = alloc((len(data) + 511) // 512) if data else 0
+                if data:
+                    img[at(c):at(c) + len(data)] = data
+                ents.append(entry(sn, fl, 0x20, c, len(data)))
+        raw = b"".join(ents)
+        img[at(first):at(first) + len(raw)] = raw
+
+    root = alloc((max(len(os.listdir(src)), 1) * 32 + 511) // 512)
+    assert root == 2
+    put_dir(src, root, None)
+    bs = bytearray(512)
+    bs[0:11] = b"\xebX\x90KURA    "
+    struct.pack_into("<HBHBHHBHHHII", bs, 11, 512, 1, reserved, 2, 0, 0, 0xF8, 0, 32, 64, hidden, sectors)
+    struct.pack_into("<IHHIHH", bs, 36, fs, 0, 0, 2, 1, 6)
+    bs[64], bs[66] = 0x80, 0x29
+    struct.pack_into("<I", bs, 67, 0x4B555241)
+    bs[71:90] = b"NO NAME    FAT32   "
+    bs[510:512] = b"\x55\xaa"
+    info = bytearray(512)
+    struct.pack_into("<I", info, 0, 0x41615252)
+    struct.pack_into("<III", info, 484, 0x61417272, clusters + 2 - nxt[0], nxt[0])
+    struct.pack_into("<I", info, 508, 0xAA550000)
+    for lba, d in ((0, bs), (1, info), (6, bs), (7, info)):
+        img[lba * 512:(lba + 1) * 512] = d
+    raw = struct.pack("<%dI" % len(fat), *fat)
+    for k in range(2):
+        o = (reserved + k * fs) * 512
+        img[o:o + len(raw)] = raw
+    return bytes(img)
+
+
 def disk_image():
-    """永続ディスクのイメージ。なければ 0 で埋めて作る（Kura が最初の起動で初期化する）"""
+    """起動ディスクのイメージ（GPT：ESP と Kura の記録の区画）。配置が違えば 0 から作り直す（記録は Kura が最初の起動で初期化する）"""
     if PROFILE not in DISKS:
         return None
     img = os.environ.get("KURA_DISK") or os.path.join(BUILD, PROFILE + "-disk.img")
-    if not os.path.exists(img):
+    esp_first, esp_n, store_first, store_n, total = disk_layout()
+    ok = os.path.exists(img) and os.path.getsize(img) == total * 512
+    if ok:
+        with open(img, "rb") as f:
+            f.seek(512)
+            h = f.read(512)
+            f.seek(1024)
+            e = f.read(256)
+        ok = h[:8] == b"EFI PART" and e[:16] == GPT_ESP.bytes_le and struct.unpack_from("<QQ", e, 32) == (esp_first, esp_first + esp_n - 1) \
+            and e[128:144] == GPT_STORE.bytes_le and struct.unpack_from("<QQ", e, 160) == (store_first, store_first + store_n - 1)
+    if not ok:
         os.makedirs(os.path.dirname(os.path.abspath(img)), exist_ok=True)
         with open(img, "wb") as f:
-            f.truncate(int(os.environ.get("KURA_DISK_MIB", DISKS[PROFILE])) * 1048576)
+            f.truncate(total * 512)
+            write_gpt(f, total, [(GPT_ESP, "EFI system partition", esp_first, esp_n), (GPT_STORE, "Kura store", store_first, store_n)])
+    if SYNC_ESP or not ok:
+        with open(img, "r+b") as f:
+            f.seek(esp_first * 512)
+            f.write(fat32_image(os.path.join(BUILD, "esp"), esp_n, esp_first))
     return img
+
+
+def esp_partition(img):
+    """ディスクのイメージから ESP の区画を取り出す（fsck.fat で確かめる）"""
+    esp_first, esp_n, _, _, _ = disk_layout()
+    with open(img, "rb") as f:
+        f.seek(esp_first * 512)
+        return f.read(esp_n * 512)
 
 
 def tpm_dir():
@@ -466,6 +617,66 @@ def ab_test():
     return ok
 
 
+def esp_test():
+    """OS の更新を ESP に書く：A 面（版 1）で動く Kura が、ESP の /stage に置いた版 2 を ESP の B 面に書いて試すよう印を付け、
+    作り直さずに起動し直すと、ブートローダが B 面を試し、確認されると B がいつもの面になる"""
+    global PROFILE, SYNC_ESP
+    PROFILE = "smoke"
+    os.environ["KURA_DISK"] = os.path.join(BUILD, "esp-disk.img")
+    os.environ["KURA_DISK_MIB"] = "8"
+    os.environ["KURA_TPM"] = os.path.join(BUILD, "esp-tpm")
+    if os.path.exists(os.environ["KURA_DISK"]):
+        os.remove(os.environ["KURA_DISK"])
+    if not tpm_dir():
+        print("kura: swtpm is not installed; ESP update test skipped")
+        return False
+    reset_tpm()
+    only = "RTSMOKE_BOOT_ONLY=1"
+    results = []
+    # 更新（版 2）を作り、ダウンロードした更新を模して ESP の stage に置く（B 面は空）
+    build(version=2, slot="b", env=[only, "RTSMOKE_ESP=2"])
+    d = os.path.join(BUILD, "esp", "kura", "b")
+    update = [(n, open(os.path.join(d, n), "rb").read()) for n in ("kernel.elf", "initrd.img", "boot.sig")]
+    build(version=1, slot="a", env=[only, "RTSMOKE_ESP=1"])
+    assert not os.path.exists(d)
+    os.makedirs(os.path.join(BUILD, "esp", "stage"))
+    for n, data in update:
+        open(os.path.join(BUILD, "esp", "stage", n), "wb").write(data)
+
+    def boot(n, wants, avoid=("RTSMOKE: FAIL",)):
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        miss = [w for w in wants if w not in out] + [a for a in avoid if a in out]
+        print("\nkura: ESP update boot %d %s%s" % (n, "ok" if not miss else "FAILED", "" if not miss else " " + repr(miss)), flush=True)
+        results.append(not miss)
+        return out
+
+    SYNC_ESP = True
+    boot(1, ["KURA-BOOT: slot A: signature OK", "RTSMOKE: PASS esp: the update was written to slot B and reads back",
+             "RTSMOKE: PASS esp: trial slot B requested", "RTSMOKE: esp update staged", "RTSMOKE: DONE"])
+    # ここからは ESP を書き直さない（Kura が書いたものだけで B 面が起動する）
+    SYNC_ESP = False
+    try:
+        boot(2, ["trying slot B (attempt 1 of 3)", "slot B: signature OK (Ed25519), image version 2",
+                 "RTSMOKE: PASS esp: running the update from slot B", "boot confirmed active B minimum version 2", "RTSMOKE: DONE"])
+        boot(3, ["slot B: signature OK", "boot slot B version 2", "RTSMOKE: PASS esp: running the update from slot B"], avoid=("RTSMOKE: FAIL", "trying slot"))
+    finally:
+        SYNC_ESP = True
+    # Kura が書いた FAT32 を fsck.fat で確かめる（あれば）
+    if shutil.which("fsck.fat"):
+        part = os.path.join(BUILD, "esp-part.img")
+        open(part, "wb").write(esp_partition(os.environ["KURA_DISK"]))
+        r = subprocess.run(["fsck.fat", "-n", part], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(r.stdout)
+        # 空きの数は「不明」にしてあるので、その注意だけは問題にしない
+        bad = [l for l in r.stdout.splitlines()[1:] if l.strip() and "clusters" not in l and "Free cluster summary" not in l and "uninitialized" not in l]
+        print("kura: fsck.fat on the ESP", "clean" if r.returncode == 0 and not bad else "FAILED %r" % bad)
+        results.append(r.returncode == 0 and not bad)
+        os.remove(part)
+    ok = all(results)
+    print("\nkura: ESP update test", "PASSED" if ok else "FAILED", results)
+    return ok
+
+
 def main():
     global PROFILE
     args = sys.argv[1:]
@@ -559,6 +770,8 @@ def main():
         sys.exit(0 if ok else 1)
     elif cmd == "ab":
         sys.exit(0 if ab_test() else 1)
+    elif cmd == "esp":
+        sys.exit(0 if esp_test() else 1)
     elif cmd == "secureboot":
         sys.exit(0 if secureboot_test() else 1)
     elif cmd == "test-unsigned":

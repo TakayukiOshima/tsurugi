@@ -115,9 +115,63 @@ pub fn update_manifest(signer: &Identity, version: u64, chunks: &Vec[Hash], secu
     signer.sign_record(UPDATE_TAG, m.build())
 }
 
-/// システム領域の A 面・B 面と起動管理（Kura の起動切り替えと TPM のカウンターを代替するファイル）
+/// システム領域の A 面・B 面と起動管理。
+/// Kura の上（/sys/kura/boot/state がある）では、更新を起動ディスクの ESP の使っていない面（/esp/kura/<a|b>/）に書き、
+/// /sys/kura/boot/trial で次の起動から試させる（試す回数・元の面への復帰・TPM の単調増加カウンターはブートローダと kura_rt が扱う）。
+/// Linux 版の試作では、面の中身・試す面・カウンターをファイルで代替する
 pub struct Slots {
     dir: String
+    /// Kura の起動ディスクを使うときの根（Kura では ""、試験では仮の木）。None ならファイルで代替する
+    kura: Option[String]
+}
+
+/// Kura の起動イメージの束（更新のチャンクをつないだもの）："KURAUPD1"、続いて kernel.elf・initrd.img・boot.sig を
+/// それぞれ 8 バイト（リトルエンディアン）の長さと中身で
+pub const KURA_BUNDLE_MAGIC: &str = "KURAUPD1"
+pub const KURA_FILES: [3]&str = ["kernel.elf", "initrd.img", "boot.sig"]
+/// boot.sig の先頭（"KURASIG1"、版、SHA-256(kernel)、SHA-256(initrd)、Ed25519 の署名）
+const KURA_SIG_LEN: usize = 144
+
+pub fn kura_bundle(kernel: &[]u8, initrd: &[]u8, sig: &[]u8) -> Vec[u8] {
+    let mut out = Vec.from_slice(KURA_BUNDLE_MAGIC.as_bytes())
+    for f in [kernel, initrd, sig].iter() {
+        let n = f.len() as u64
+        let mut k = 0u64
+        while k < 8 { out.push((n >> (k * 8)) as u8); k += 1 }
+        out.extend_from_slice(*f)
+    }
+    out
+}
+
+fn le64(b: &[]u8, o: usize) -> u64 { let mut v = 0u64; let mut k = 0usize; while k < 8 { v |= (b[o + k] as u64) << (k * 8); k += 1 }; v }
+
+/// 束を 3 つのファイルに分け、boot.sig が中身と版に合うことを確かめる（署名そのものはブートローダが確かめる）
+pub fn parse_kura_bundle(b: &[]u8, version: u64) -> Result[Vec[Vec[u8]], Error] {
+    if b.len() < 8 || &b[0..8] != KURA_BUNDLE_MAGIC.as_bytes() { return Err(upd("not-a-kura-image")) }
+    let mut out: Vec[Vec[u8]] = Vec.new()
+    let mut o = 8usize
+    while out.len() < 3 {
+        if o + 8 > b.len() { return Err(upd("kura-image-truncated")) }
+        let n = le64(b, o)
+        o += 8
+        if n > (b.len() - o) as u64 { return Err(upd("kura-image-truncated")) }
+        out.push(Vec.from_slice(&b[o..o + n as usize]))
+        o += n as usize
+    }
+    if o != b.len() { return Err(upd("kura-image-trailing-bytes")) }
+    let sig = &out[2]
+    if sig.len() != KURA_SIG_LEN || le64(sig.as_slice(), 0) != 0x314749534152554B { return Err(upd("kura-image-bad-sig")) }
+    if le64(sig.as_slice(), 8) != version { return Err(upd("kura-image-version-mismatch")) }
+    if crypto.sha256(out[0].as_slice()).as_slice() != &sig[16..48] || crypto.sha256(out[1].as_slice()).as_slice() != &sig[48..80] { return Err(upd("kura-image-hash-mismatch")) }
+    Ok(out)
+}
+
+/// /sys/kura/boot/state の値（"key=value" の行）
+fn kv(text: &str, key: &str) -> Option[String] {
+    for l in text.lines() {
+        match l.find("=") { Some(i) => if l.slice(0, i) == key { return Some(String.from(l.slice(i + 1, l.len()))) }, None => {} }
+    }
+    None
 }
 
 @derive(Clone, Debug)
@@ -132,8 +186,29 @@ pub struct SlotState {
 }
 
 impl Slots {
-    pub fn open(dir: &str) -> Slots { let _ = std.fs.create_dir_all(dir); Slots { dir: String.from(dir) } }
+    /// Kura の上なら起動ディスクを、そうでなければ dir のファイルを使う
+    pub fn open(dir: &str) -> Slots {
+        let kura = if std.fs.exists("/sys/kura/boot/state") { Some(String.new()) } else { None }
+        Slots.open_at(dir, kura)
+    }
+    /// kura：Kura の起動ディスクの根（試験では /sys/kura/boot/state と /esp を真似た木）
+    pub fn open_at(dir: &str, kura: Option[String]) -> Slots { let _ = std.fs.create_dir_all(dir); Slots { dir: String.from(dir), kura: kura } }
+    pub fn on_kura(&self) -> bool { self.kura.is_some() }
+    /// Kura が知らせる起動の状態：(いま動いている面, その版, 試しの起動か)
+    pub fn kura_boot(&self) -> Option[(u8, u64, bool)] {
+        let r = self.kura.as_ref()?
+        let t = std.fs.read_to_string(format("{}/sys/kura/boot/state", r).as_str()).ok()?
+        let slot = if kv(t.as_str(), "slot")?.as_str() == "b" { 1u8 } else { 0u8 }
+        let v = kv(t.as_str(), "version").unwrap_or(String.from("0")).parse[u64]().unwrap_or(0)
+        Some((slot, v, kv(t.as_str(), "trial").unwrap_or(String.new()).as_str() == "1"))
+    }
     pub fn state(&self) -> SlotState {
+        let mut s = self.file_state()
+        // Kura では、いつもの面はいま動いている面（試しの面のときも、元の面への復帰はブートローダが行う）
+        match self.kura_boot() { Some((slot, v, _)) => { s.active = slot; s.versions[slot as usize] = v; if v > s.counter { s.counter = v } }, None => {} }
+        s
+    }
+    fn file_state(&self) -> SlotState {
         match std.fs.read(format("{}/slots.cbor", self.dir).as_str()) {
             Ok(b) => match Cbor.decode(b.as_slice()) {
                 Ok(c) => SlotState { active: c.uint(0).unwrap_or(0) as u8, versions: [c.uint(1).unwrap_or(0), c.uint(2).unwrap_or(0)], trial: c.uint(3).unwrap_or(255) as u8,
@@ -166,7 +241,24 @@ impl Slots {
             image.extend_from_slice(chunks[i].as_slice())
             i += 1
         }
-        write_atomic(format("{}/slot{}.img", self.dir, target).as_str(), image.as_slice())?
+        match &self.kura {
+            Some(r) => {
+                // 使っていない面に kernel.elf・initrd.img・boot.sig を書き、次の起動から試させる（いま動いている面は kura_rt が書かせない）
+                let files = parse_kura_bundle(image.as_slice(), version)?
+                let name = if target == 1u8 { "b" } else { "a" }
+                let d = format("{}/esp/kura/{}", r, name)
+                if std.fs.create_dir_all(d.as_str()).is_err() { return Err(upd("esp-not-writable")) }
+                let mut k = 0usize
+                while k < 3 {
+                    let p = format("{}/{}", d, KURA_FILES[k])
+                    if std.fs.write_bytes(p.as_str(), files[k].as_slice()).is_err() { return Err(upd("esp-write-failed")) }
+                    match std.fs.read(p.as_str()) { Ok(b) => if b != files[k] { return Err(upd("esp-verify-failed")) }, Err(_) => return Err(upd("esp-verify-failed")) }
+                    k += 1
+                }
+                if std.fs.write(format("{}/sys/kura/boot/trial", r).as_str(), name).is_err() { return Err(upd("trial-not-set")) }
+            }
+            None => write_atomic(format("{}/slot{}.img", self.dir, target).as_str(), image.as_slice())?,
+        }
         s.versions[target as usize] = version
         s.trial = target
         s.failures = 0
@@ -174,8 +266,9 @@ impl Slots {
         Ok(target)
     }
 
-    /// 起動管理：試す面があればそこで起動する。3 回続けて失敗していたら元の面に戻す
+    /// 起動管理：試す面があればそこで起動する。3 回続けて失敗していたら元の面に戻す（Kura ではブートローダが決めた、いま動いている面）
     pub fn boot_slot(&self) -> u8 {
+        match self.kura_boot() { Some((slot, _, _)) => return slot, None => {} }
         let mut s = self.state()
         if s.trial != 255u8 {
             if s.failures >= 3 { s.trial = 255; s.failures = 0; self.save(&s); return s.active }
@@ -189,6 +282,8 @@ impl Slots {
     /// 新しい面で「カーネルと中核の起動」と「5 分以内の P2P 参加」ができたら正式に採用し、カウンターを進める
     pub fn confirm(&self) {
         let mut s = self.state()
+        // Kura では TPM への記録は kura_rt（KURA_CONFIRM_BOOT=1）が行う。ここでは版の控えだけを進める
+        if self.on_kura() { s.trial = 255; s.failures = 0; self.save(&s); return }
         if s.trial == 255u8 { return }
         s.active = s.trial
         s.trial = 255
@@ -225,6 +320,60 @@ pub fn effective_params(trust: &TrustRoot, cfg: &SignedRecord, cert: &SignedReco
     p.queue_max = b.uint(7).unwrap_or(256) as usize
     p.verify_rate_pct = b.uint(8).unwrap_or(5)
     Ok(p)
+}
+
+@test
+fn kura_slots_write_the_inactive_esp_slot() {
+    assert(crypto.init())
+    let root = Identity.generate()
+    let k = Identity.generate()
+    let trust = TrustRoot { root_pub: root.public(), next_root_hash: [0u8; 32], revoked: Vec.new(), revocation_version: 0 }
+    let cert = issue_cert(&root, &k.public(), P_OS_UPDATE, 0, 99999999999999, 1)
+    // Kura の /sys/kura/boot と /esp を真似た木（B 面で版 1 が動いている）
+    let fake = format("/tmp/tsumugi-kura-{}", crypto.random_u64())
+    let _ = std.fs.create_dir_all(format("{}/sys/kura/boot", fake).as_str())
+    let _ = std.fs.create_dir_all(format("{}/esp/kura/b", fake).as_str())
+    std.fs.write(format("{}/sys/kura/boot/state", fake).as_str(), "slot=b\nversion=1\nsecure=1\ntrial=0\nesp=1\n").unwrap()
+    let slots = Slots.open_at(format("{}/st", fake).as_str(), Some(fake.clone()))
+    assert(slots.on_kura() && slots.boot_slot() == 1u8 && slots.state().active == 1u8 && slots.state().counter == 1)
+    let kernel = Vec.from_slice(b"\x7fELF kernel v2")
+    let initrd = Vec.from_slice(b"KURAINRD initrd v2")
+    let mk_sig = |v: u64, kh: Hash, ih: Hash| -> Vec[u8] {
+        let mut s: Vec[u8] = Vec.new()
+        let mut x = 0x314749534152554Bu64
+        let mut i = 0; while i < 8 { s.push(x as u8); x = x >> 8; i += 1 }
+        let mut y = v
+        i = 0; while i < 8 { s.push(y as u8); y = y >> 8; i += 1 }
+        s.extend_from_slice(&kh); s.extend_from_slice(&ih)
+        s.resize(144, 7u8)
+        s
+    }
+    let sig = mk_sig(2, crypto.sha256(kernel.as_slice()), crypto.sha256(initrd.as_slice()))
+    let bundle = kura_bundle(kernel.as_slice(), initrd.as_slice(), sig.as_slice())
+    // 束をチャンクに分けて配る
+    let chunks = Vec.from_slice(&[Vec.from_slice(&bundle.as_slice()[0..20]), Vec.from_slice(&bundle.as_slice()[20..bundle.len()])])
+    let ids = Vec.from_slice(&[crypto.sha256(chunks[0].as_slice()), crypto.sha256(chunks[1].as_slice())])
+    // boot.sig の版がマニフェストと違えば書かない
+    assert(slots.stage(&trust, &update_manifest(&k, 3, &ids, false), &cert, &chunks, 1000).unwrap_err().code.as_str() == "kura-image-version-mismatch")
+    assert(slots.stage(&trust, &update_manifest(&k, 2, &ids, false), &cert, &chunks, 1000).unwrap() == 0u8)
+    // 使っていない A 面に書かれ、A を試すよう Kura に頼んだ
+    assert(std.fs.read(format("{}/esp/kura/a/kernel.elf", fake).as_str()).unwrap() == kernel)
+    assert(std.fs.read(format("{}/esp/kura/a/initrd.img", fake).as_str()).unwrap() == initrd)
+    assert(std.fs.read(format("{}/esp/kura/a/boot.sig", fake).as_str()).unwrap() == sig)
+    assert(std.fs.read_to_string(format("{}/sys/kura/boot/trial", fake).as_str()).unwrap().as_str() == "a")
+    assert(!std.fs.exists(format("{}/st/slot0.img", fake).as_str()))
+    // 中身と boot.sig のハッシュが合わない束・壊れた束
+    let bad = kura_bundle(b"evil", initrd.as_slice(), sig.as_slice())
+    assert(parse_kura_bundle(bad.as_slice(), 2).unwrap_err().code.as_str() == "kura-image-hash-mismatch")
+    assert(parse_kura_bundle(&bundle.as_slice()[0..bundle.len() - 1], 2).is_err())
+    assert(parse_kura_bundle(b"not an image", 2).is_err())
+    // 次の起動で A 面（版 2）が動く：版の控えが進み、古い版は入れられない
+    std.fs.write(format("{}/sys/kura/boot/state", fake).as_str(), "slot=a\nversion=2\ntrial=1\n").unwrap()
+    assert(slots.boot_slot() == 0u8)
+    slots.confirm()
+    assert(slots.state().active == 0u8 && slots.state().counter == 2)
+    assert(slots.stage(&trust, &update_manifest(&k, 2, &ids, false), &cert, &chunks, 1000).unwrap_err().code.as_str() == "version-rollback")
+    let _ = std.fs.remove_dir_all(fake.as_str())
 }
 
 @test

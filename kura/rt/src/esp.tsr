@@ -1,0 +1,134 @@
+//! 起動ディスクの ESP（GPT の区画、FAT32）を /esp として読み書きする。OS の更新は、新しいイメージ（kernel.elf・
+//! initrd.img・boot.sig）を /esp/kura/<もう一方の面>/ に書き、/sys/kura/boot/trial に面の名前を書いて入れる
+//! （次の起動でブートローダがその面を試し、確認されればいつもの面になる。docs: README の「A/B 更新」）。
+//!
+//! 守り：ブートローダ（/esp/EFI の下）と、いま動いている面（/esp/kura/<いまの面>）には書かない。
+//! 書いたものは blk.flush でディスクまで届けてから成功を返す。
+
+use kura_libos.io
+use kura_rt.blk
+use kura_rt.fat
+use kura_rt.part
+
+/// ESP の区画（blk の上の、先頭 base からの count セクタ）
+pub struct Part {
+    base: u64
+    count: u64
+}
+
+impl fat.Sectors for Part {
+    fn rd(&mut self, lba: u64, count: u64) -> Option[Vec[u8]] {
+        if lba + count > self.count { return None }
+        blk.read(self.base + lba, count)
+    }
+    fn wr(&mut self, lba: u64, data: &[]u8) -> bool {
+        if lba + (data.len() / 512) as u64 > self.count { return false }
+        blk.write(self.base + lba, data)
+    }
+}
+
+static mut FAT: u64 = 0
+static mut TRIED: bool = false
+
+fn mounted() -> Option[&'static mut fat.Fat[Part]] {
+    // SAFETY: 単一スレッド（ファイルの操作は main のスレッドだけ）。FAT は一度だけ設定する
+    unsafe {
+        if !TRIED {
+            TRIED = true
+            match part.locate(&part.ESP_TYPE) {
+                (_, Some((base, count))) => match fat.Fat.mount(Part { base: base, count: count }) {
+                    Some(f) => { FAT = std.boxed.Box.into_raw(std.boxed.Box.new(f)) as u64 }
+                    None => io.puts("kura_rt: the ESP partition is not FAT32; /esp is not available\n"),
+                },
+                _ => {}
+            }
+        }
+        if FAT == 0 { None } else { Some(&mut *(FAT as *mut fat.Fat[Part])) }
+    }
+}
+
+/// ESP があるか（起動ディスクが GPT で、ESP が FAT32）
+pub fn present() -> bool { mounted().is_some() }
+
+/// /esp の下のパスなら、ESP の中のパス（"/esp" 自身は "/"）
+pub fn inner(p: &str) -> Option[String] {
+    if p == "/esp" { return Some(String.from("/")) }
+    if p.starts_with("/esp/") { return Some(String.from(p.slice(4, p.len()))) }
+    None
+}
+
+fn lower(s: &str) -> String {
+    let mut o: Vec[u8] = Vec.new()
+    for b in s.as_bytes().iter() { if *b >= 65u8 && *b <= 90u8 { o.push(*b + 32u8) } else { o.push(*b) } }
+    String.from_utf8_lossy(o.as_slice())
+}
+
+/// 書いてよい場所か（ESP の中のパス）。ブートローダの下と、いま動いている面の下は書かない
+pub fn writable(inner: &str) -> bool {
+    let ps = lower(inner)
+    let p = ps.as_str()
+    if p == "/" || p == "/efi" || p.starts_with("/efi/") { return false }
+    let (slot, _, _) = kura_rt.tpm.booted()
+    let cur = if slot == 1 { "/kura/b" } else { "/kura/a" }
+    !(p == cur || p.starts_with(format("{}/", cur).as_str()))
+}
+
+pub fn read(inner: &str) -> Option[Vec[u8]] { mounted()?.read_file(inner) }
+
+/// 0 = なし、1 = ファイル、2 = ディレクトリ
+pub fn kind(inner: &str) -> i32 {
+    match mounted() {
+        Some(f) => match f.lookup(inner) { Some(e) => if e.dir { 2 } else { 1 }, None => 0 },
+        None => 0,
+    }
+}
+
+pub fn list(inner: &str) -> Option[Vec[(String, bool)]] { mounted()?.list(inner) }
+
+pub fn write(inner: &str, data: &[]u8) -> bool {
+    if !writable(inner) { return false }
+    match mounted() { Some(f) => f.write_file(inner, data) && blk.flush(), None => false }
+}
+
+pub fn mkdir(inner: &str) -> bool {
+    if inner != "/" && !writable(inner) { return kind(inner) == 2 }
+    match mounted() { Some(f) => f.mkdir_p(inner) && blk.flush(), None => false }
+}
+
+pub fn remove(inner: &str) -> bool {
+    if !writable(inner) { return false }
+    match mounted() { Some(f) => f.remove(inner) && blk.flush(), None => false }
+}
+
+pub fn free_bytes() -> u64 { match mounted() { Some(f) => f.free_bytes(), None => 0 } }
+
+// ---------------- /sys/kura/boot：起動の状態と、次に試す面 ----------------
+
+/// /sys/kura/boot/state の中身（"key=value" の行）
+pub fn state_text() -> String {
+    let (slot, version, flags) = kura_rt.tpm.booted()
+    let mut s = format("slot={}\nversion={}\nsecure={}\ntrial={}\nmeasured={}\nesp={}\n",
+        if slot == 1 { "b" } else { "a" }, version,
+        if flags & kura_abi.boot.BOOT_SECURE != 0 { 1 } else { 0 },
+        if flags & kura_abi.boot.BOOT_TRIAL != 0 { 1 } else { 0 },
+        if flags & kura_abi.boot.BOOT_MEASURED != 0 { 1 } else { 0 },
+        if present() { 1 } else { 0 })
+    if present() { s.push_str(format("esp_free={}\n", free_bytes()).as_str()) }
+    s
+}
+
+/// /sys/kura/boot/trial に書かれたもの（"a" か "b"）で、次の起動から試す面を決める
+pub fn set_trial(data: &[]u8) -> bool {
+    let t = String.from_utf8_lossy(data)
+    let v = lower(t.trim())
+    let slot = if v.as_str() == "a" { 0u8 } else if v.as_str() == "b" { 1u8 } else { return false }
+    kura_rt.tpm.set_trial(slot)
+}
+
+@test
+fn esp_paths() {
+    assert(inner("/esp") == Some(String.from("/")))
+    assert(inner("/esp/kura/b/kernel.elf") == Some(String.from("/kura/b/kernel.elf")))
+    assert(inner("/espx").is_none())
+    assert(inner("/tmp/esp").is_none())
+}

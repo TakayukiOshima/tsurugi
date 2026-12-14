@@ -227,11 +227,40 @@ extern "C" fn tsr_read_file(path: *const u8, path_len: usize, out_len: *mut usiz
     let p = path_of(path, path_len)
     // 近隣表（Linux と同じ形。ネットワークを持つサーバだけが中身を持ち、子プロセスでは空）
     if p.as_str() == "/proc/net/arp" { return out_bytes(kura_rt.netclient.arp_text().as_bytes(), out_len) }
+    if p.as_str() == SYS_BOOT_STATE { return out_bytes(kura_rt.esp.state_text().as_bytes(), out_len) }
+    match kura_rt.esp.inner(p.as_str()) {
+        Some(i) => return match kura_rt.esp.read(i.as_str()) { Some(d) => out_bytes(d.as_slice(), out_len), None => 0 as *mut u8 },
+        None => {}
+    }
     match fs().files.get(&p) { Some(d) => out_bytes(d.as_slice(), out_len), None => 0 as *mut u8 }
+}
+
+// ---------------- 仮想のファイル：/esp（起動ディスクの ESP、esp.tsr）と /sys/kura/boot ----------------
+
+const SYS_BOOT: &str = "/sys/kura/boot"
+const SYS_BOOT_STATE: &str = "/sys/kura/boot/state"
+const SYS_BOOT_TRIAL: &str = "/sys/kura/boot/trial"
+
+/// 仮想のパスの種別（0 = 仮想でない、1 = ファイル、2 = ディレクトリ、-1 = 仮想の場所だが無い）
+fn virt_kind(p: &str) -> i32 {
+    if p == SYS_BOOT || p == "/sys/kura" || p == "/sys" { return 2 }
+    if p == SYS_BOOT_STATE || p == SYS_BOOT_TRIAL { return 1 }
+    match kura_rt.esp.inner(p) {
+        Some(i) => { let k = kura_rt.esp.kind(i.as_str()); if k == 0 { -1 } else { k } }
+        None => 0,
+    }
 }
 
 fn write_file(path: *const u8, path_len: usize, data: *const u8, len: usize) -> i32 {
     let p = path_of(path, path_len)
+    // SAFETY: data は len バイト
+    let bytes = unsafe { std.intrinsics.slice_from_raw_parts(data, len) }
+    if p.as_str() == SYS_BOOT_TRIAL { return if kura_rt.esp.set_trial(bytes) { 0 } else { -1 } }
+    if p.as_str() == SYS_BOOT_STATE { return -1 }
+    match kura_rt.esp.inner(p.as_str()) {
+        Some(i) => return if kura_rt.esp.write(i.as_str(), bytes) { 0 } else { -1 },
+        None => {}
+    }
     if !fs().dirs.contains(&parent(p.as_str())) { return -1 }
     // SAFETY: data は len バイト
     let d = Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts(data, len) })
@@ -248,12 +277,15 @@ extern "C" fn tsr_write_file_private(path: *const u8, path_len: usize, data: *co
 @export
 extern "C" fn tsr_path_kind(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
+    let v = virt_kind(p.as_str())
+    if v != 0 { return if v < 0 { 0 } else { v } }
     if fs().dirs.contains(&p) { 2 } else if fs().files.contains_key(&p) { 1 } else { 0 }
 }
 
 @export
 extern "C" fn tsr_create_dir_all(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
+    match kura_rt.esp.inner(p.as_str()) { Some(i) => return if kura_rt.esp.mkdir(i.as_str()) { 0 } else { -1 }, None => {} }
     if fs().files.contains_key(&p) { return -1 }
     mkdirs(p.as_str())
     log(store.OP_MKDIR, p.as_str(), &[])
@@ -263,6 +295,7 @@ extern "C" fn tsr_create_dir_all(path: *const u8, path_len: usize) -> i32 {
 @export
 extern "C" fn tsr_remove_file(path: *const u8, path_len: usize) -> i32 {
     let p = path_of(path, path_len)
+    match kura_rt.esp.inner(p.as_str()) { Some(i) => return if kura_rt.esp.remove(i.as_str()) { 0 } else { -1 }, None => {} }
     match fs().files.remove(&p) { Some(_) => { log(store.OP_DEL, p.as_str(), &[]); 0 }, None => -1 }
 }
 
@@ -287,6 +320,17 @@ extern "C" fn tsr_rename_file(from: *const u8, from_len: usize, to: *const u8, t
 @export
 extern "C" fn tsr_read_dir(path: *const u8, path_len: usize, out_len: *mut usize) -> *mut u8 {
     let p = path_of(path, path_len)
+    let mut virt: Option[Vec[(String, bool)]] = None
+    if p.as_str() == SYS_BOOT { virt = Some(Vec.from_slice(&[(String.from("state"), false), (String.from("trial"), false)])) }
+    match kura_rt.esp.inner(p.as_str()) { Some(i) => { match kura_rt.esp.list(i.as_str()) { Some(l) => { virt = Some(l) }, None => return 0 as *mut u8 } }, None => {} }
+    match virt {
+        Some(l) => {
+            let mut out = Vec[u8].new()
+            for (n, d) in l.iter() { out.push(if *d { 100u8 } else { 102u8 }); out.extend_from_slice(n.as_bytes()); out.push(0u8) }
+            return out_bytes(out.as_slice(), out_len)
+        }
+        None => {}
+    }
     if !fs().dirs.contains(&p) { return 0 as *mut u8 }
     let prefix = if p.as_str() == "/" { String.from("/") } else { format("{}/", p) }
     let mut out = Vec[u8].new()

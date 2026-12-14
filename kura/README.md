@@ -35,10 +35,16 @@ python3 kura/tools/kura.py test-unsigned
 python3 kura/tools/kura.py secureboot
 ```
 
+```bash
+python3 kura/tools/kura.py esp
+```
+
 `build` は全パッケージをビルドし、initrd（サーバの ELF・policy.toml・/srv/www）を作り、カーネルと initrd のハッシュに開発用の鍵で
 Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動ディスクを作ります（A 面 `\kura\a\` に置く）。開発用の鍵は初回に `kura/keys/` に作られ、
 公開鍵はブートローダに埋め込まれます（鍵はリポジトリに入れません）。`swtpm` があれば QEMU に TPM 2.0（TIS）を付けます（状態は `kura/build/<構成>-tpm`。
 `KURA_TPM` で別の場所、`KURA_TPM=0` で付けない）。
+ディスクを持つ構成（`smoke`・`tsumugi`）は、`build/esp` の中身を GPT の起動ディスク（virtio-blk、`kura/build/<構成>-disk.img`）の区画 1（ESP、FAT32、64 MiB・128 MiB）に書いて、
+そこから起動します。区画 2 が Kura の記録（`DISKS` の大きさ、`KURA_DISK_MIB` で変える）です。ほかの構成は QEMU の `fat:rw` で `build/esp` をそのまま見せます。
 
 **TPM・A/B 面・計測ブート**（`python3 kura/tools/kura.py ab`）：
 
@@ -65,6 +71,16 @@ Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動
   ファームウェアは Secure Boot の設定を PCR 7 に計測します（UEFI の仕様。Kura の封印はまだ PCR に結び付けていない）。
 - `secureboot` は 5 回起動して確かめます：署名したローダは起動して Kura が有効と知る、署名のない・db にない鍵で署名した・署名の後で 1 バイト書き換えたローダは
   ファームウェアが「Access Denied」で読み込まない、Secure Boot なしの起動では Kura が無効と知る。
+
+**OS の更新を ESP に書く**（`python3 kura/tools/kura.py esp`）：
+
+- kura_rt は起動ディスクの GPT（`rt/src/part.tsr`）から ESP を探し、FAT32（`rt/src/fat.tsr`、8.3 の名前、大文字・小文字を区別しない）として `/esp` に見せます（`rt/src/esp.tsr`）。
+  書込みは新しいクラスタに中身を書いてから項目を書き換え、古いクラスタを最後に空きに戻すので、途中で止まっても古い中身か新しい中身のどちらかが残ります。FAT は 2 つとも書き、書いた後で flush します。
+- ブートローダ（`/esp/EFI`）と、いま動いている面（`/esp/kura/<いまの面>`）には書けません。
+- `/sys/kura/boot/state` は起動の状態（`slot`・`version`・`secure`・`trial`・`measured`・`esp`・`esp_free`）を読めるファイルで、`/sys/kura/boot/trial` に `a` か `b` を書くと次の起動からその面を試します（`tpm.set_trial`）。
+- Tsumugi の `core.update.Slots` は Kura の上ではこれを使い、署名を確かめた更新（`KURAUPD1` の束：kernel.elf・initrd.img・boot.sig。boot.sig の版とハッシュが合うこと）を使っていない面に書いて試させます。
+- `esp` は新しい TPM とディスクで 3 回起動します：A 面（版 1）の Kura が ESP の `stage` に置いた版 2（ダウンロードした更新を模す）を B 面に書いて読み直し、`stage` を消して B を試すよう頼む →
+  ESP を書き直さずに起動すると、ブートローダが B 面（版 2）を試し、確認されて B がいつもの面になる → もう一度起動しても B 面。最後に Kura が書いた ESP を `fsck.fat -n` で確かめます。
 
 単体テスト：各パッケージのディレクトリで `../target/release/tsr test`（例：`kura/kernel`、`kura/crypto`、`kura/abi`）。
 形式検証：`python3 kura/verify/z3/check.py`、TLA+ は `kura/verify/README.md` を参照。
@@ -130,7 +146,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe はない |
-| FR-23 | × | TCP/IP スタック（net サーバは待受権の管理のみ） |
+| FR-23 | ○ | TCP/IP スタックはアプリのサーバの中（kura_rt）：IPv4・IPv6（近隣探索・SLAAC・DAD・RDNSS）、UDP、TCP（NewReno・SACK・窓のスケール）、DNS。デバイスサーバはフレームの出し入れ、net サーバは待受権の管理 |
 | FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
 | FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。スレッド（clone）・シグナルの配送・fork/exec・動的リンク・io_uring はない |
 | FR-26 | △ | RDRAND による乱数（鍵管理サーバ）。NTP はない |
@@ -151,7 +167,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
 | LR-08、LR-10〜LR-12 | × | 非同期ランタイム、AArch64・RISC-V、再現可能ビルドの検証、検証用 IR の出力 |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
-| NR-03 | △ | 単体テスト・QEMU の結合テスト。ファジングと CI はない |
+| NR-03 | ○ | 単体テスト・QEMU の結合テスト・ネットワークの解析器のファジング（`tsr test fuzz`）・CI（`.github/workflows/ci.yml`） |
 
 性能要件（PR-01〜PR-10）は、この環境に KVM がなく実機・クラウドで測れないため未評価です。
 
@@ -216,6 +232,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
 | `rt/src/blk.tsr` | virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
 | `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する |
+| `rt/src/part.tsr`・`rt/src/fat.tsr`・`rt/src/esp.tsr` | 起動ディスクの GPT（ESP と、種類 `6B757261-7374-6F72-6500-000000000001` の Kura の記録の区画。GPT がなければディスク全体を記録に使う）、FAT32 の読み書き（8.3 の名前。`mkfs` も）、ESP を `/esp` に見せることと `/sys/kura/boot` |
 | `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |
 | `rt/src/tcp.tsr`・`rt/src/tcpcc.tsr` | TCP（IPv4・IPv6）：能動・受動のオープン、順序の違うセグメントの保持と組み立て、FIN・RST。輻輳制御は RFC 5681・6582（NewReno：初めの窓 10 セグメント、スロースタート・輻輳回避、重複 ACK 3 つで高速再送と高速回復、部分 ACK で次の欠けを再送）と SACK（RFC 2018。両方が申し出たとき、回復中は SACK で分かった欠けを順に再送）。再送時間は RTT から（RFC 6298、200 ミリ秒〜4 秒。時間切れでは窓を 1 セグメントにして送り直し、2 倍ずつ、8 回で諦める）。窓のスケール（RFC 7323）と相手の MSS を使う。MSS 1400、送受信のバッファは 256 KiB ずつ。TIME_WAIT は置かない。127.0.0.0/8 と自分のアドレスへは中で折り返す |
 | `rt/src/dns.tsr` | 名前の解決（DNS の A・AAAA レコード、UDP、問い合わせ先 1 つなら 3 回・複数なら 2 回ずつ再送、TTL（最大 5 分）のあいだ覚える。両方を引くときは IPv6 を先に）。問い合わせ先は `KURA_DNS`（`a.b.c.d:port` か `[v6]:port`）、指定がなければルータ広告の DNS サーバ（RDNSS）、最後に QEMU の 10.0.2.3:53 の順。`getaddrinfo`・`freeaddrinfo` として使える |
@@ -338,7 +355,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - ディスクの鍵の封印は PCR に結び付けていません（更新のたびに封印し直さずに済むよう。結び付けるには署名した方針（PolicyAuthorize）が要ります）。
   記録の種類と長さは暗号化しません。ログイン情報は環境変数で渡し、ログインの画面はまだありません
 - 所有者・lockout の階層の認証は空のままです（TPM のレジスタを写せるのはデバイスを扱うサーバだけ、というケイパビリティで守る）。
-  Tsumugi は試すたびに起動を記録するだけで、更新したイメージを ESP に書く処理（UEFI の FAT）はまだありません（試験では `kura.py` が面に置く）
+  ESP の FAT32 は 8.3 の名前だけを作り（長い名前の項目は読むときに飛ばす）、FAT 全体をメモリに読み込みます。更新の取得（P2P の配布）から ESP への書込みまでを通した試験は、まだ Tsumugi の単体テスト（仮の `/sys`・`/esp`）と `kura.py esp` に分かれています
 - ディスクへの書込みは 1 つずつ同期して行い、flush するまではホストのキャッシュにあります（flush の前に電源が切れると、最後の数件の変更は失われることがあります）
 - コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
 - デバイスサーバは 1 つ、利用者も 1 つです。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
@@ -368,6 +385,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IBRS・STIBP、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
-ディスクの鍵の封印を PCR と署名した方針に結び付けること、ESP への更新の書込み、
-Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、ファジングと CI、実機での性能測定。
+カーネルの細かいロック（今はビッグカーネルロック）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
+ディスクの鍵の封印を PCR と署名した方針に結び付けること、
+Linux 互換レイヤの残り（スレッド・シグナル・fork/exec・動的リンク・io_uring、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。

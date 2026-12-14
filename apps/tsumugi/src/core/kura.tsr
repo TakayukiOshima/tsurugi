@@ -6,7 +6,7 @@
 //! | ケーパビリティの作成・譲渡・失効 | アプリのプロセスに渡す環境変数と作業ディレクトリ、ネットワーク名前空間（shell.apps） |
 //! | サンドボックスごとの CPU・メモリ・帯域の上限 | std.process.Limits：CPU は親が子のプロセスグループを止めて・再開して割合に収め、メモリは RLIMIT_DATA、優先度は nice（帯域は Kura だけ） |
 //! | TPM：鍵の封印と解除、単調増加カウンター | 0600 のマスター鍵ファイル（p2p_core.platform.KeyStore）、カウンターはファイル（core.update.Slots） |
-//! | A 面・B 面の起動切り替えと起動失敗回数 | core.update.Slots（ファイル） |
+//! | A 面・B 面の起動切り替えと起動失敗回数 | core.update.Slots（ファイル）。Kura の上では起動ディスクの ESP の使っていない面に書き、/sys/kura/boot/trial で試させる（ブートローダと TPM が扱う） |
 //! | UDP ソケットと LAN 内の自動検出 | p2p_core.platform（POSIX ソケット、ブロードキャスト） |
 //! | 中核だけが描画できる画面領域と入力の合成の禁止 | 端末で確認コードを入力させる（ui.cli の core_confirm） |
 //! | AVX2・AVX-512、将来は GPU | 推論エンジンはスカラーの CPU 実装（ベクトル命令は Tsurugi のコンパイラの最適化に任せる） |

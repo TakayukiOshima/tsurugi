@@ -138,8 +138,47 @@ fn linux_test() {
     while k < 3 { check("repeated linux programs", std.process.Command.new("/bin/lxtest").arg("sleep").current_dir("/lx").output().unwrap().status == 0); k += 1 }
 }
 
+/// OS の更新を ESP に書く（kura.py esp）。RTSMOKE_ESP=1：A 面で動き、/esp/stage（ダウンロードした更新を模す）の版 2 を
+/// /esp/kura/b に書いて B を試すよう印を付け、/esp/stage を消す。
+/// RTSMOKE_ESP=2：B 面で動いていることと、書き込みの守り（いまの面とブートローダ）を確かめる
+fn esp_test(stage: &str) {
+    let st = std.fs.read_to_string("/sys/kura/boot/state").unwrap_or(String.new())
+    println("RTSMOKE: boot state file {}", st.replace("\n", " "))
+    check("esp: the boot disk's ESP is mounted at /esp", st.contains("esp=1") && std.fs.is_dir("/esp/EFI/BOOT") && std.fs.exists("/esp/EFI/BOOT/BOOTX64.EFI"))
+    let names: Vec[String] = match std.fs.read_dir("/esp/kura") { Ok(v) => v.iter().map(|e| e.name.clone()).collect(), Err(_) => Vec.new() }
+    println("RTSMOKE: /esp/kura holds {}", names.len())
+    check("esp: the boot loader is write-protected", std.fs.write("/esp/EFI/BOOT/x.txt", "x").is_err() && std.fs.remove_file("/esp/EFI/BOOT/BOOTX64.EFI").is_err())
+    if stage == "1" {
+        check("esp: running from slot A", st.contains("slot=a"))
+        check("esp: the running slot is write-protected", std.fs.write_bytes("/esp/kura/a/kernel.elf", b"x").is_err())
+        let mut ok = true
+        let _ = std.fs.create_dir_all("/esp/kura/b")
+        for f in ["kernel.elf", "initrd.img", "boot.sig"].iter() {
+            let src = std.fs.read(format("/esp/stage/{}", f).as_str()).unwrap_or(Vec.new())
+            let dst = format("/esp/kura/b/{}", f)
+            let w = !src.is_empty() && std.fs.write_bytes(dst.as_str(), src.as_slice()).is_ok()
+            let back = std.fs.read(dst.as_str()).unwrap_or(Vec.new())
+            println("RTSMOKE: esp wrote {} ({} bytes)", dst, src.len())
+            ok = ok && w && back == src
+        }
+        check("esp: the update was written to slot B and reads back", ok)
+        let mut gone = true
+        for f in ["kernel.elf", "initrd.img", "boot.sig"].iter() { gone = gone && std.fs.remove_file(format("/esp/stage/{}", f).as_str()).is_ok() }
+        check("esp: the staged update is removed", gone && std.fs.remove_file("/esp/stage").is_ok() && !std.fs.exists("/esp/stage"))
+        check("esp: trial slot B requested", std.fs.write("/sys/kura/boot/trial", "b").is_ok())
+        check("esp: a bad trial slot is refused", std.fs.write("/sys/kura/boot/trial", "c").is_err())
+        println("RTSMOKE: esp update staged")
+    } else {
+        check("esp: running the update from slot B", st.contains("slot=b") && st.contains("version=2"))
+        check("esp: the running slot B is write-protected", std.fs.write_bytes("/esp/kura/b/kernel.elf", b"x").is_err())
+        check("esp: slot A is still there", std.fs.exists("/esp/kura/a/kernel.elf") && std.fs.exists("/esp/kura/a/boot.sig"))
+        check("esp: the staged update was removed on the previous boot", !std.fs.exists("/esp/stage"))
+    }
+}
+
 fn main() {
     tpm_test()
+    match std.env.var("RTSMOKE_ESP") { Some(v) => esp_test(v.as_str()), None => {} }
     if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }
     let args = std.env.args()
     check("args from initrd", args.len() >= 2 && args[1].as_str() == "--smoke")

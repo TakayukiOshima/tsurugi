@@ -179,6 +179,15 @@ pub fn split_payload(p: &[]u8) -> Option[(String, Vec[u8])] {
 
 // ---------------- ディスク ----------------
 
+/// 記録に使う区画の先頭（GPT の Kura の区画。GPT のないディスクでは 0）
+static mut BASE: u64 = 0
+fn base() -> u64 {
+    // SAFETY: load で 1 回だけ書く。単一スレッド
+    unsafe { BASE }
+}
+fn dread(lba: u64, count: u64) -> Option[Vec[u8]] { blk.read(base() + lba, count) }
+fn dwrite(lba: u64, data: &[]u8) -> bool { blk.write(base() + lba, data) }
+
 struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool, key: [32]u8 }
 
 static mut STORE: u64 = 0
@@ -197,12 +206,12 @@ pub fn excluded(p: &str) -> bool { p == "/tmp" || p.starts_with("/tmp/") }
 
 fn write_sb(gen: u64, active: u64, area_sectors: u64) -> bool {
     let sb = encode_sb(gen, active, area_sectors)
-    blk.write(0, sb.as_slice()) && blk.flush() && blk.write(1, sb.as_slice()) && blk.flush()
+    dwrite(0, sb.as_slice()) && blk.flush() && dwrite(1, sb.as_slice()) && blk.flush()
 }
 
 fn write_key_block(kind: u64, blob: &[]u8, key: &[32]u8) -> bool {
     let b = match encode_key_block(kind, blob, key) { Some(b) => b, None => return false }
-    blk.write(KEY_SECTOR, b.as_slice()) && blk.flush() && blk.write(KEY_SECTOR + 1, b.as_slice()) && blk.flush()
+    dwrite(KEY_SECTOR, b.as_slice()) && blk.flush() && dwrite(KEY_SECTOR + 1, b.as_slice()) && blk.flush()
 }
 
 fn login() -> [32]u8 { login_auth(std.env.var("KURA_LOGIN").unwrap_or(String.new()).as_str()) }
@@ -223,8 +232,8 @@ fn new_key() -> Option[[32]u8] {
 
 /// 置いてある鍵の欄からディスクの鍵を取り出す（取り出せなければ理由を出して None）
 fn open_key() -> Option[[32]u8] {
-    let a = blk.read(KEY_SECTOR, 1).unwrap_or(Vec.new())
-    let b = blk.read(KEY_SECTOR + 1, 1).unwrap_or(Vec.new())
+    let a = dread(KEY_SECTOR, 1).unwrap_or(Vec.new())
+    let b = dread(KEY_SECTOR + 1, 1).unwrap_or(Vec.new())
     let (kind, blob, chk) = match decode_key_block(a.as_slice()) { Some(x) => x, None => match decode_key_block(b.as_slice()) { Some(x) => x, None => { io.puts("kura_rt: the disk key block is damaged\n"); return None } } }
     let mut key = [0u8; 32]
     if kind == KEY_PLAIN {
@@ -254,11 +263,14 @@ fn open_key() -> Option[[32]u8] {
 /// 起動のとき：ディスクがあれば記録を読み直して fs に当てる（なければ RAM だけで動く）
 pub fn load() {
     if !blk.present() { return }
-    let total = blk.sectors()
+    // GPT の起動ディスクなら Kura の区画だけを使う（ESP には触れない）
+    let (base, total) = match kura_rt.part.store_range() { Some(x) => x, None => { io.puts("kura_rt: the disk has no Kura store partition; running from RAM only\n"); return } }
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { BASE = base }
     if total < 8192 { io.puts("kura_rt: disk too small for persistence (need 4 MiB)\n"); return }
     let area_sectors = (total - AREA0) / 2
-    let a = blk.read(0, 1).unwrap_or(Vec.new())
-    let b = blk.read(1, 1).unwrap_or(Vec.new())
+    let a = dread(0, 1).unwrap_or(Vec.new())
+    let b = dread(1, 1).unwrap_or(Vec.new())
     let mut best: Option[(u64, u64, u64, bool)] = None
     for x in [decode_sb(a.as_slice()), decode_sb(b.as_slice())].iter() {
         match x { Some(sb) => { if sb.2 == area_sectors && (best.is_none() || sb.0 > best.unwrap().0) { best = Some(*sb) } }, None => {} }
@@ -302,12 +314,12 @@ pub fn load() {
         }
         if read_off >= area_sectors * 512 { break }
         let chunk = { let left = area_sectors - read_off / 512; if left > 2048 { 2048 } else { left } }
-        match blk.read(start + read_off / 512, chunk) { Some(d) => buf.extend_from_slice(d.as_slice()), None => break }
+        match dread(start + read_off / 512, chunk) { Some(d) => buf.extend_from_slice(d.as_slice()), None => break }
         read_off += chunk * 512
     }
     s.end = base
     let tail_start = (base / 512) * 512
-    s.tail = match blk.read(start + tail_start / 512, 1) { Some(d) => Vec.from_slice(&d.as_slice()[0..(base - tail_start) as usize]), None => Vec.new() }
+    s.tail = match dread(start + tail_start / 512, 1) { Some(d) => Vec.from_slice(&d.as_slice()[0..(base - tail_start) as usize]), None => Vec.new() }
     s.replaying = false
     if !enc {
         compact()
@@ -347,7 +359,7 @@ pub fn append(op: u8, p: &[]u8) {
     let keep = (new_end % 512) as usize
     let tail = Vec.from_slice(&data.as_slice()[data.len() - keep..data.len()])
     while data.len() % 512 != 0 { data.push(0u8) }
-    if !blk.write(area_start(s, s.active) + first, data.as_slice()) { s.broken = true; io.puts("kura_rt: disk write failed; persistence stopped\n"); return }
+    if !dwrite(area_start(s, s.active) + first, data.as_slice()) { s.broken = true; io.puts("kura_rt: disk write failed; persistence stopped\n"); return }
     s.end = new_end
     s.tail = tail
     s.unsynced += 1
@@ -377,7 +389,7 @@ pub fn compact() {
         // 1 MiB ずつ書く
         if out.len() >= 1048576 {
             let full = (out.len() / 512) * 512
-            if !blk.write(start + written / 512, &out.as_slice()[0..full]) { ok = false; break }
+            if !dwrite(start + written / 512, &out.as_slice()[0..full]) { ok = false; break }
             written += full as u64
             out.drain_front(full)
         }
@@ -390,7 +402,7 @@ pub fn compact() {
     while out.len() % 512 != 0 { out.push(0u8) }
     // 古い記録が続きに見えないよう、次のセクタを空にしておく
     out.extend_from_slice(Vec.repeat_value(0u8, 512).as_slice())
-    if (!out.is_empty() && !blk.write(start + written / 512, out.as_slice())) || !blk.flush() || !write_sb(gen, other, s.area_sectors) {
+    if (!out.is_empty() && !dwrite(start + written / 512, out.as_slice())) || !blk.flush() || !write_sb(gen, other, s.area_sectors) {
         s.broken = true
         io.puts("kura_rt: disk write failed; persistence stopped\n")
         return

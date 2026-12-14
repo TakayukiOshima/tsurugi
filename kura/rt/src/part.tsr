@@ -1,0 +1,79 @@
+//! GPT の区画（UEFI の起動ディスク）。区画 1 が ESP（FAT32、ブートローダと A 面・B 面のイメージ）、
+//! Kura の記録（store.tsr）は種類 STORE_TYPE の区画に置く。GPT がなければディスク全体を記録に使う（前の形）
+
+use kura_rt.blk
+
+/// ESP の種類（C12A7328-F81F-11D2-BA4B-00A0C93EC93B）
+pub const ESP_TYPE: [16]u8 = [0x28u8, 0x73u8, 0x2Au8, 0xC1u8, 0x1Fu8, 0xF8u8, 0xD2u8, 0x11u8, 0xBAu8, 0x4Bu8, 0x00u8, 0xA0u8, 0xC9u8, 0x3Eu8, 0xC9u8, 0x3Bu8]
+/// Kura の記録の種類（6B757261-7374-6F72-6500-000000000001、"kurastore"）
+pub const STORE_TYPE: [16]u8 = [0x61u8, 0x72u8, 0x75u8, 0x6Bu8, 0x74u8, 0x73u8, 0x72u8, 0x6Fu8, 0x65u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+
+fn le32(b: &[]u8, o: usize) -> u64 { (b[o] as u64) | ((b[o + 1] as u64) << 8) | ((b[o + 2] as u64) << 16) | ((b[o + 3] as u64) << 24) }
+fn le64(b: &[]u8, o: usize) -> u64 { le32(b, o) | (le32(b, o + 4) << 32) }
+
+/// GPT のヘッダ（LBA 1）から (区画の表の LBA, 項目の数, 項目の大きさ)。GPT でなければ None
+pub fn header(h: &[]u8) -> Option[(u64, u64, u64)] {
+    if h.len() < 92 || &h[0..8] != "EFI PART".as_bytes() { return None }
+    let lba = le64(h, 72)
+    let n = le32(h, 80)
+    let size = le32(h, 84)
+    if size < 128 || size > 512 || n == 0 || n > 1024 { return None }
+    Some((lba, n, size))
+}
+
+/// 区画の表から、種類 ty の最初の区画：(先頭の LBA, セクタの数)
+pub fn find(entries: &[]u8, n: u64, size: u64, ty: &[16]u8) -> Option[(u64, u64)] {
+    let mut i = 0u64
+    while i < n {
+        let o = (i * size) as usize
+        if o + 128 > entries.len() { return None }
+        if &entries[o..o + 16] == ty.as_slice() {
+            let first = le64(entries, o + 32)
+            let last = le64(entries, o + 40)
+            if last >= first { return Some((first, last - first + 1)) }
+        }
+        i += 1
+    }
+    None
+}
+
+/// ディスクの区画 ty。GPT がなければ None（gpt は GPT があったか）
+pub fn locate(ty: &[16]u8) -> (bool, Option[(u64, u64)]) {
+    if !blk.present() { return (false, None) }
+    let h = match blk.read(1, 1) { Some(h) => h, None => return (false, None) }
+    let (lba, n, size) = match header(h.as_slice()) { Some(x) => x, None => return (false, None) }
+    let secs = (n * size + 511) / 512
+    let e = match blk.read(lba, secs) { Some(e) => e, None => return (true, None) }
+    match find(e.as_slice(), n, size, ty) {
+        Some((s, c)) => if s + c <= blk.sectors() { (true, Some((s, c))) } else { (true, None) },
+        None => (true, None),
+    }
+}
+
+/// 記録に使う範囲：GPT があれば STORE_TYPE の区画（なければ使わない）、なければディスク全体
+pub fn store_range() -> Option[(u64, u64)] {
+    match locate(&STORE_TYPE) {
+        (true, r) => r,
+        (false, _) => if blk.present() { Some((0, blk.sectors())) } else { None },
+    }
+}
+
+@test
+fn gpt_entries() {
+    let mut h = Vec.from_slice("EFI PART".as_bytes())
+    h.resize(512, 0u8)
+    h[72] = 2u8; h[80] = 128u8; h[84] = 128u8
+    assert(header(h.as_slice()) == Some((2u64, 128u64, 128u64)))
+    let mut e: Vec[u8] = Vec.new()
+    e.resize(128 * 128, 0u8)
+    let mut i = 0usize
+    while i < 16 { e[i] = ESP_TYPE[i]; e[128 + i] = STORE_TYPE[i]; i += 1 }
+    e[32] = 0x00u8; e[33] = 0x08u8            // 2048
+    e[40] = 0xFFu8; e[41] = 0x87u8; e[42] = 0x01u8  // 0x187FF
+    e[128 + 32] = 0x00u8; e[128 + 33] = 0x88u8; e[128 + 34] = 0x01u8
+    e[128 + 40] = 0xFFu8; e[128 + 41] = 0xFFu8; e[128 + 42] = 0x01u8
+    assert(find(e.as_slice(), 128, 128, &ESP_TYPE) == Some((2048u64, 0x187FFu64 - 2048 + 1)))
+    assert(find(e.as_slice(), 128, 128, &STORE_TYPE) == Some((0x18800u64, 0x1FFFFu64 - 0x18800 + 1)))
+    let none = [9u8; 16]
+    assert(find(e.as_slice(), 128, 128, &none).is_none())
+}
