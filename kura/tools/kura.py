@@ -795,7 +795,6 @@ def main():
                 open(os.path.join(BUILD, "persist-boot1.log"), "w").write(out)
             good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and ("RTSMOKE: persist boot %d" % boot) in out
             good = good and (boot == 1 or "persistent store loaded" in out) and "persistence stopped" not in out
-            import re
             m = re.findall(r"generation (\d+)", out)
             gens.append(int(m[-1]) if m else 0)
             print("\nkura: persist boot %d %s (generation %d)" % (boot, "ok" if good else "FAILED", gens[-1]))
