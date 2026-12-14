@@ -106,6 +106,53 @@ def key():
     return k
 
 
+PCR_KEY = os.path.join(KURA, "keys", "pcr_rsa.pem")
+
+
+def pcr_key():
+    """PCR の方針を承認する鍵（RSA 2048。TPM2_VerifySignature が扱える形）。公開鍵の法は initrd の pcrkey.pub に入れる"""
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives import serialization
+    if not os.path.exists(PCR_KEY):
+        os.makedirs(os.path.dirname(PCR_KEY), exist_ok=True)
+        k = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        with open(PCR_KEY, "wb") as f:
+            f.write(k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        os.chmod(PCR_KEY, 0o600)
+    with open(PCR_KEY, "rb") as f:
+        return serialization.load_pem_private_key(f.read(), None)
+
+
+def pcr_selection(n):
+    b = bytearray([0, 0, 0, 1, 0, 0x0B, 3, 0, 0, 0])
+    b[7 + n // 8] |= 1 << (n % 8)
+    return bytes(b)
+
+
+def approved_policy(pcr9):
+    """承認する方針の値：PolicyPCR(PCR 9) → PolicyPassword（kura_abi.tpm.approved_policy と同じ）"""
+    h = lambda b: hashlib.sha256(b).digest()
+    d = h(b"\0" * 32 + struct.pack(">I", 0x17F) + pcr_selection(9) + h(pcr9))
+    return h(d + struct.pack(">I", 0x16B))
+
+
+def pcr_approval(kimg, initrd):
+    """ESP の pcr.sig："KURAPCR1"・承認した方針・その署名（RSASSA-PKCS1-v1_5、SHA-256）。
+    KURA_PCR_SIG=other なら別のイメージ向けの承認、forged なら別の鍵の署名、none なら付けない（試験用）"""
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives import hashes
+    pcr9 = pcr_extend(pcr_extend(b"\0" * 32, kimg), initrd)
+    if os.environ.get("KURA_PCR_SIG") == "other":
+        pcr9 = pcr_extend(pcr9, b"another image")
+    ap = approved_policy(pcr9)
+    signer = pcr_key()
+    if os.environ.get("KURA_PCR_SIG") == "forged":
+        # 正しいイメージの方針を、承認の鍵ではない鍵で署名する
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        signer = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return b"KURAPCR1" + ap + signer.sign(ap, padding.PKCS1v15(), hashes.SHA256())
+
+
 def build_pkg(d, release=True):
     sh([TSR, "build"] + (["--release"] if release else []), cwd=os.path.join(KURA, d))
     prof = "release" if release else "debug"
@@ -151,6 +198,7 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
         files.append((name, open(binary, "rb").read()))
     if PROFILE == "smoke":
         extra = list(extra) + linux_test_bins()
+    files.append(("pcrkey.pub", pcr_key().public_key().public_numbers().n.to_bytes(256, "big")))
     for name, p in extra:
         data = open(os.path.join(KURA, p), "rb").read()
         if env and name.endswith(".env"):
@@ -161,6 +209,7 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
     signed = struct.pack("<QQ", 0x314749534152554B, IMAGE_VERSION if version is None else version) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
     sig = signed + k.sign(signed)
     assert len(sig) == 144
+    approval = pcr_approval(kimg, initrd)
     if tamper:
         # 署名した後で root task のイメージを1バイト書き換える（未署名の root task を模す）
         b = bytearray(initrd)
@@ -181,6 +230,8 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
     shutil.copy(kernel, os.path.join(d, "kernel.elf"))
     open(os.path.join(d, "initrd.img"), "wb").write(initrd)
     open(os.path.join(d, "boot.sig"), "wb").write(sig)
+    if os.environ.get("KURA_PCR_SIG") != "none":
+        open(os.path.join(d, "pcr.sig"), "wb").write(approval)
     print("kura: image ready in slot %s: kernel %d bytes, initrd %d bytes (%d files), version %d" % (slot.upper(), len(kimg), len(initrd), len(files), IMAGE_VERSION if version is None else version))
     return kimg, initrd
 
@@ -636,7 +687,7 @@ def esp_test():
     # 更新（版 2）を作り、ダウンロードした更新を模して ESP の stage に置く（B 面は空）
     build(version=2, slot="b", env=[only, "RTSMOKE_ESP=2"])
     d = os.path.join(BUILD, "esp", "kura", "b")
-    update = [(n, open(os.path.join(d, n), "rb").read()) for n in ("kernel.elf", "initrd.img", "boot.sig")]
+    update = [(n, open(os.path.join(d, n), "rb").read()) for n in ("kernel.elf", "initrd.img", "boot.sig", "pcr.sig")]
     build(version=1, slot="a", env=[only, "RTSMOKE_ESP=1"])
     assert not os.path.exists(d)
     os.makedirs(os.path.join(BUILD, "esp", "stage"))
@@ -736,6 +787,8 @@ def main():
         gens = []
         for boot in (1, 2, 3):
             rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+            if boot == 1:
+                open(os.path.join(BUILD, "persist-boot1.log"), "w").write(out)
             good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and ("RTSMOKE: persist boot %d" % boot) in out
             good = good and (boot == 1 or "persistent store loaded" in out) and "persistence stopped" not in out
             import re
@@ -752,6 +805,38 @@ def main():
         print("\nkura: plaintext on disk:", plain if plain else "none")
         ok = ok and not plain
         if tpm_dir():
+            # ディスクの鍵は PCR 7（Secure Boot の設定）と、ビルドの鍵が署名した PCR 9（イメージ）の承認に結び付けてある
+            first = open(os.path.join(BUILD, "persist-boot1.log")).read() if os.path.exists(os.path.join(BUILD, "persist-boot1.log")) else ""
+            good = "sealed by the TPM to the measured boot (PCR 7 and the signed PCR 9 approval)" in first
+            print("\nkura: persist disk key bound to the PCR policy %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
+            locked = "persistent store locked"
+            # 別のイメージ（initrd が違う = PCR 9 が違う）でも、そのイメージの承認があれば封印し直さずに使える
+            rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "RTSMOKE_NOTE=another approved image"])
+            good = "persistent store loaded" in out and locked not in out and "is now sealed" not in out
+            print("\nkura: persist another approved image %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
+            # 承認のないイメージ・別のイメージ向けの承認では TPM が鍵を出さない
+            for name, how, want in (("without an approval", "none", "has no valid PCR approval"), ("with another image's approval", "other", "not approved by the PCR policy"),
+                                    ("with an approval signed by another key", "forged", "not approved by the PCR policy")):
+                os.environ["KURA_PCR_SIG"] = how
+                try:
+                    rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+                finally:
+                    del os.environ["KURA_PCR_SIG"]
+                good = want in out and locked in out
+                print("\nkura: persist image %s refused %s" % (name, "ok" if good else "FAILED"))
+                ok = ok and good
+            # Secure Boot を有効にする（PCR 7 が変わる）と、同じイメージでも鍵は出ない
+            if shutil.which("sbsign") and shutil.which("virt-fw-vars"):
+                os.environ["KURA_SECUREBOOT"] = "1"
+                try:
+                    rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+                finally:
+                    os.environ["KURA_SECUREBOOT"] = "0"
+                good = "UEFI Secure Boot: on" in out and "not approved by the PCR policy" in out and locked in out
+                print("\nkura: persist with changed Secure Boot settings (PCR 7) refused %s" % ("ok" if good else "FAILED"))
+                ok = ok and good
             # 違うログイン情報では TPM が鍵を出さず、ディスクに触れない。正しいログインに戻せば続きから使える
             rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "KURA_LOGIN=intruder"])
             good = "the TPM refused the login" in out and "persistent store locked" in out

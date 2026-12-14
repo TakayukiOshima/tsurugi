@@ -28,10 +28,18 @@ pub const CC_UNSEAL: u32 = 0x15E
 pub const CC_FLUSH: u32 = 0x165
 pub const CC_NV_READ_PUBLIC: u32 = 0x169
 pub const CC_PCR_READ: u32 = 0x17E
+pub const CC_POLICY_AUTHORIZE: u32 = 0x16A
+pub const CC_POLICY_AUTH_VALUE: u32 = 0x16B
+pub const CC_LOAD_EXTERNAL: u32 = 0x167
+pub const CC_START_AUTH_SESSION: u32 = 0x176
+pub const CC_VERIFY_SIGNATURE: u32 = 0x177
+pub const CC_POLICY_PCR: u32 = 0x17F
+pub const CC_POLICY_PASSWORD: u32 = 0x18C
 
 pub const RH_OWNER: u32 = 0x4000_0001
 pub const RH_LOCKOUT: u32 = 0x4000_000A
 pub const RS_PW: u32 = 0x4000_0009
+pub const RH_NULL: u32 = 0x4000_0007
 
 pub const RC_SUCCESS: u32 = 0
 /// TPM2_Startup をもう受けている
@@ -84,6 +92,16 @@ impl Cmd {
         self.u8(0)
         self.b2(pw)
     }
+    /// 方針のセッション 1 つの認証の欄。PolicyPassword を使ったので、hmac の欄に auth をそのまま入れる
+    pub fn policy_auth(&mut self, session: u32, pw: &[]u8) {
+        self.u32((9 + pw.len()) as u32)
+        self.u32(session)
+        self.u16(0)
+        self.u8(0)
+        self.b2(pw)
+    }
+    /// SHA-256 の PCR の選択（TPML_PCR_SELECTION、1 つ）
+    pub fn pcr_select(&mut self, pcr: u32) { self.bytes(&pcr_selection(pcr)) }
     /// 長さを書いて、送るバイト列を返す
     pub fn done(&mut self) -> &[]u8 {
         let n = self.n as u32
@@ -290,6 +308,158 @@ pub fn pcr_value(resp: &[]u8) -> Option[usize] {
     let i = 10 + 4 + 10 + 4
     if be32(resp, i - 4) != 1 || be16(resp, i) != 32 || i + 2 + 32 > resp.len() { return None }
     Some(i + 2)
+}
+
+// ---------------- 方針（PCR と署名した方針の承認、PolicyAuthorize） ----------------
+//
+// ディスクの鍵を封印したオブジェクトの方針（authPolicy）は
+//   PolicyAuthorize(承認する鍵の名前, policyRef 空) → PolicyPCR(PCR 7 = 封印したときの値)
+// 承認する鍵（RSA 2048、ビルドの鍵。公開鍵は署名した initrd の pcrkey.pub）が署名するのは、イメージごとの
+//   PolicyPCR(PCR 9 = そのイメージのカーネルと initrd の計測値) → PolicyPassword（利用者のログイン情報）
+// の値。イメージを更新しても封印し直さずに済み（新しいイメージの承認を一緒に配る）、Secure Boot の設定（PCR 7）が変われば鍵は出ない
+
+/// TPML_PCR_SELECTION（SHA-256、PCR 1 つ）
+pub fn pcr_selection(pcr: u32) -> [10]u8 {
+    let mut b = [0u8, 0u8, 0u8, 1u8, 0u8, 0x0Bu8, 3u8, 0u8, 0u8, 0u8]
+    if pcr < 24 { b[7 + (pcr / 8) as usize] = (1u32 << (pcr % 8)) as u8 }
+    b
+}
+
+/// RSA 2048 の公開鍵（署名の検証用、指数 65537）を所有者の階層に読み込む
+pub fn load_external_rsa(modulus: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_LOAD_EXTERNAL)
+    c.u16(0)
+    c.u16((22 + modulus.len()) as u16)
+    c.u16(0x0001)
+    c.u16(0x000B)
+    // sign | userWithAuth
+    c.u32(0x0004_0040)
+    c.u16(0)
+    // symmetric NULL・scheme NULL・鍵の長さ・指数（0 は 65537）
+    c.u16(0x0010)
+    c.u16(0x0010)
+    c.u16((modulus.len() * 8) as u16)
+    c.u32(0)
+    c.b2(modulus)
+    c.u32(RH_OWNER)
+    c
+}
+
+/// LoadExternal の応答：(ハンドル, 名前の始まり, 名前の長さ)
+pub fn loaded_external(resp: &[]u8) -> Option[(u32, usize, usize)] {
+    if rc(resp) != RC_SUCCESS || resp.len() < 16 { return None }
+    let (s, n, _) = tpm2b(resp, 14)?
+    Some((be32(resp, 10), s, n))
+}
+
+/// 署名（RSASSA-PKCS1-v1_5、SHA-256）を確かめて、TPMT_TK_VERIFIED を受け取る
+pub fn verify_signature(key: u32, digest: &[]u8, sig: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_VERIFY_SIGNATURE)
+    c.u32(key)
+    c.b2(digest)
+    c.u16(0x0014)
+    c.u16(0x000B)
+    c.b2(sig)
+    c
+}
+
+/// VerifySignature の応答の TPMT_TK_VERIFIED（tag・hierarchy・digest）の範囲
+pub fn ticket(resp: &[]u8) -> Option[(usize, usize)] {
+    if rc(resp) != RC_SUCCESS { return None }
+    let (_, _, e) = tpm2b(resp, 16)?
+    Some((10, e - 10))
+}
+
+/// 方針のセッションを始める（塩もバインドもなし、パラメータの暗号化なし）
+pub fn start_policy_session(nonce: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_START_AUTH_SESSION)
+    c.u32(RH_NULL)
+    c.u32(RH_NULL)
+    c.b2(nonce)
+    c.u16(0)
+    c.u8(0x01)
+    c.u16(0x0010)
+    c.u16(0x000B)
+    c
+}
+
+/// PCR の値をいまの値で方針に加える（pcrDigest は空：TPM がいまの値を使う）
+pub fn policy_pcr(session: u32, pcr: u32) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_POLICY_PCR)
+    c.u32(session)
+    c.u16(0)
+    c.pcr_select(pcr)
+    c
+}
+
+pub fn policy_password(session: u32) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_POLICY_PASSWORD)
+    c.u32(session)
+    c
+}
+
+/// いまの方針の値が approved で、その承認（ticket）が鍵 key_name のものなら、方針の値を「この鍵が承認したもの」に置き換える
+pub fn policy_authorize(session: u32, approved: &[]u8, key_name: &[]u8, ticket: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_NO_SESSIONS, CC_POLICY_AUTHORIZE)
+    c.u32(session)
+    c.b2(approved)
+    c.u16(0)
+    c.b2(key_name)
+    c.bytes(ticket)
+    c
+}
+
+/// 方針の値を進める：H(いまの値 || cc || data)。PolicyAuthorize はさらに H(・ || policyRef) する（ここでは呼ぶ側）
+pub fn policy_step(digest: &[32]u8, cc: u32, data: &[]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
+    let mut v: Vec[u8] = Vec.from_slice(digest)
+    v.push((cc >> 24) as u8); v.push((cc >> 16) as u8); v.push((cc >> 8) as u8); v.push(cc as u8)
+    v.extend_from_slice(data)
+    sha(v.as_slice())
+}
+
+/// 封印したオブジェクトの方針：PolicyAuthorize(key_name) → PolicyPCR(PCR 7 = pcr7)
+pub fn sealed_policy(key_name: &[]u8, pcr7: &[32]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
+    let d = policy_step(&[0u8; 32], CC_POLICY_AUTHORIZE, key_name, sha)
+    let d = sha(&d)
+    let mut sel = Vec.from_slice(&pcr_selection(7))
+    sel.extend_from_slice(&sha(pcr7))
+    policy_step(&d, CC_POLICY_PCR, sel.as_slice(), sha)
+}
+
+/// 承認する方針（イメージごと）：PolicyPCR(PCR 9 = pcr9) → PolicyPassword
+pub fn approved_policy(pcr9: &[32]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
+    let mut sel = Vec.from_slice(&pcr_selection(9))
+    sel.extend_from_slice(&sha(pcr9))
+    let d = policy_step(&[0u8; 32], CC_POLICY_PCR, sel.as_slice(), sha)
+    policy_step(&d, CC_POLICY_AUTH_VALUE, &[], sha)
+}
+
+/// 方針で守る封印（userWithAuth なし：方針のセッションでしか取り出せない。間違えた auth は辞書攻撃対策が数える）
+pub fn create_sealed_policy(parent: u32, auth: &[]u8, data: &[]u8, policy: &[32]u8) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_CREATE)
+    c.u32(parent)
+    c.pw(&[])
+    c.u16((4 + auth.len() + data.len()) as u16)
+    c.b2(auth)
+    c.b2(data)
+    c.u16(46)
+    c.u16(0x0008)
+    c.u16(0x000B)
+    // fixedTPM | fixedParent
+    c.u32(0x0000_0012)
+    c.b2(policy)
+    c.u16(0x0010)
+    c.u16(0)
+    c.u16(0)
+    c.u32(0)
+    c
+}
+
+pub fn unseal_policy(item: u32, session: u32, auth: &[]u8) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_UNSEAL)
+    c.u32(item)
+    c.policy_auth(session, auth)
+    c
 }
 
 // ---------------- 起動の状態（NV_BOOT） ----------------

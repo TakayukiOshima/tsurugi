@@ -9,6 +9,7 @@ use kura_libos.{io, sys, server}
 use kura_abi
 use kura_abi.tpm
 use kura_abi.tpm.{BootState, NO_SLOT}
+use kura_crypto
 
 const ACCESS: u64 = 0x00
 const STS: u64 = 0x18
@@ -197,6 +198,105 @@ pub enum UnsealError {
     WrongAuth
     /// 間違いが続いて、TPM の辞書攻撃対策で締め出されている
     Locked
+    /// いまの起動（PCR 7 の Secure Boot の設定・PCR 9 のイメージ）が方針で許されていない
+    NotApproved
+}
+
+// ---------------- PCR と署名した承認に結び付けた封印（PolicyAuthorize） ----------------
+
+/// イメージの承認（ESP の \kura\<面>\pcr.sig）と、承認する鍵（署名した initrd の pcrkey.pub）
+pub struct Approval {
+    /// RSA 2048 の公開鍵の法（256 バイト、指数 65537）
+    pub modulus: Vec[u8]
+    /// 承認した方針の値（PolicyPCR(PCR 9) → PolicyPassword）
+    pub approved: [32]u8
+    /// approved の RSASSA-PKCS1-v1_5（SHA-256）署名
+    pub sig: Vec[u8]
+}
+
+pub const PCR_SIG_MAGIC: &str = "KURAPCR1"
+
+impl Approval {
+    /// pcr.sig（"KURAPCR1"・承認した方針の値 32 バイト・署名 256 バイト）と pcrkey.pub から
+    pub fn parse(modulus: &[]u8, file: &[]u8) -> Option[Approval] {
+        if modulus.len() != 256 || file.len() != 8 + 32 + 256 || &file[0..8] != PCR_SIG_MAGIC.as_bytes() { return None }
+        let mut a = [0u8; 32]
+        let mut i = 0usize
+        while i < 32 { a[i] = file[8 + i]; i += 1 }
+        Some(Approval { modulus: Vec.from_slice(modulus), approved: a, sig: Vec.from_slice(&file[40..296]) })
+    }
+}
+
+fn sha(b: &[]u8) -> [32]u8 { kura_crypto.sha256.hash(b) }
+
+/// 承認する鍵を読み込む：(ハンドル, 名前)
+fn load_key(modulus: &[]u8) -> Option[(u32, Vec[u8])] {
+    let r = run(&mut tpm.load_external_rsa(modulus))?
+    let (h, s, n) = tpm.loaded_external(r.as_slice())?
+    Some((h, Vec.from_slice(&r.as_slice()[s..s + n])))
+}
+
+/// data を、PCR 7（いまの値）と承認する鍵の承認（PCR 9 とログイン情報）に結び付けて封印する
+pub fn seal_policy(auth: &[32]u8, data: &[]u8, modulus: &[]u8) -> Option[Vec[u8]] {
+    let lr = run(&mut tpm.load_external_rsa(modulus))
+    set_rc(code(&lr))
+    let (k, name) = match &lr { Some(r) => match tpm.loaded_external(r.as_slice()) { Some((h, s, n)) => (h, Vec.from_slice(&r.as_slice()[s..s + n])), None => { io.puts("kura_rt: TPM LoadExternal failed\n"); return None } }, None => return None }
+    flush(k)
+    let pcr7 = pcr(7)?
+    let policy = tpm.sealed_policy(name.as_slice(), &pcr7, sha)
+    let p = primary()?
+    let r = run(&mut tpm.create_sealed_policy(p, auth, data, &policy))
+    set_rc(code(&r))
+    flush(p)
+    let r = r?
+    let (s, n) = tpm.created_blobs(r.as_slice())?
+    Some(Vec.from_slice(&r.as_slice()[s..s + n]))
+}
+
+fn set_rc(rc: u32) {
+    // SAFETY: 単一スレッド
+    unsafe { LAST_RC = rc }
+}
+
+/// 方針の失敗（TPM_RC_POLICY_FAIL・TPM_RC_VALUE・TPM_RC_SIGNATURE など、方針のコマンドや承認の署名を受け付けなかった）
+fn policy_refused(rc: u32) -> bool { rc & 0x80 != 0 && (rc & 0x3F == 0x1D || rc & 0x3F == 0x04 || rc & 0x3F == 0x18 || rc & 0x3F == 0x1B) }
+
+/// seal_policy で封印したものを取り出す：方針のセッションで PCR 9 → ログイン情報 → 承認の確認 → PCR 7 を満たしてから Unseal
+pub fn unseal_policy(blob: &[]u8, auth: &[32]u8, a: &Approval) -> Result[Vec[u8], UnsealError] {
+    let p = match primary() { Some(p) => p, None => return Err(UnsealError.Unavailable) }
+    let lr = run(&mut tpm.load(p, blob))
+    set_rc(code(&lr))
+    flush(p)
+    let item = match &lr { Some(v) => match tpm.handle(v.as_slice()) { Some(h) => h, None => return Err(UnsealError.Unavailable) }, None => return Err(UnsealError.Unavailable) }
+    let (k, name) = match load_key(a.modulus.as_slice()) { Some(x) => x, None => { flush(item); return Err(UnsealError.Unavailable) } }
+    // 承認の署名を TPM に確かめさせる（policyRef は空なので、署名したのは H(approved)）
+    let vr = run(&mut tpm.verify_signature(k, &sha(&a.approved), a.sig.as_slice()))
+    flush(k)
+    set_rc(code(&vr))
+    let v = match vr { Some(v) => v, None => { flush(item); return Err(UnsealError.Unavailable) } }
+    let (ts, tn) = match tpm.ticket(v.as_slice()) { Some(x) => x, None => { flush(item); return Err(UnsealError.NotApproved) } }
+    let ticket = Vec.from_slice(&v.as_slice()[ts..ts + tn])
+    let nonce = sha(b"kura policy session")
+    let sr = run(&mut tpm.start_policy_session(&nonce[0..16]))
+    let sess = match &sr { Some(r) => match tpm.handle(r.as_slice()) { Some(h) => h, None => { flush(item); return Err(UnsealError.Unavailable) } }, None => { flush(item); return Err(UnsealError.Unavailable) } }
+    let steps = [code(&run(&mut tpm.policy_pcr(sess, 9))), code(&run(&mut tpm.policy_password(sess))),
+        code(&run(&mut tpm.policy_authorize(sess, &a.approved, name.as_slice(), ticket.as_slice()))), code(&run(&mut tpm.policy_pcr(sess, 7)))]
+    for rc in steps.iter() {
+        if *rc != 0 { set_rc(*rc); flush(sess); flush(item); return Err(if policy_refused(*rc) { UnsealError.NotApproved } else { UnsealError.Unavailable }) }
+    }
+    let r = run(&mut tpm.unseal_policy(item, sess, auth))
+    let rc = code(&r)
+    set_rc(rc)
+    if rc != 0 { flush(sess) }
+    flush(item)
+    if rc == tpm.RC_LOCKOUT { return Err(UnsealError.Locked) }
+    if tpm.is_auth_fail(rc) { return Err(UnsealError.WrongAuth) }
+    if policy_refused(rc) { return Err(UnsealError.NotApproved) }
+    let v = match r { Some(v) => v, None => return Err(UnsealError.Unavailable) }
+    match tpm.tpm2b(v.as_slice(), tpm.params(v.as_slice(), 0)) {
+        Some((s, n, _)) => { if rc == 0 { Ok(Vec.from_slice(&v.as_slice()[s..s + n])) } else { Err(UnsealError.Unavailable) } }
+        None => Err(UnsealError.Unavailable),
+    }
 }
 
 pub fn unseal(blob: &[]u8, auth: &[32]u8) -> Result[Vec[u8], UnsealError] {
@@ -304,4 +404,28 @@ pub fn confirm() -> Option[(u8, u64)] {
         }
     }
     Some((st.active, st.min_version(c)))
+}
+
+@test
+fn policy_digests_match_the_build() {
+    // kura.py（Python）で計算した値：PCR 9 = 0x11 × 32、PCR 7 = 0x22 × 32、鍵の名前 = 000B || 0x33 × 32
+    let ap = tpm.approved_policy(&[0x11u8; 32], sha)
+    let mut name: Vec[u8] = Vec.from_slice(&[0x00u8, 0x0Bu8])
+    name.extend_from_slice(&[0x33u8; 32])
+    let sp = tpm.sealed_policy(name.as_slice(), &[0x22u8; 32], sha)
+    let mut h = String.new()
+    for b in ap.iter() { h.push_str(format("{:02x}", *b).as_str()) }
+    h.push_str(" ")
+    for b in sp.iter() { h.push_str(format("{:02x}", *b).as_str()) }
+    assert(h.as_str() == "59f9253244cfb58e138dab900b227717686b3774ec8057d30be081dca68f4c91 da0c522c11b6494e2845a2d492ff492e588e9ad2b5e49cc2de1f36b571126382")
+}
+
+@test
+fn load_external_layout() {
+    // ヘッダ 10・inPrivate 2・inPublic の長さ 2・TPMT_PUBLIC（22 + 法）・hierarchy 4
+    let m = [0xABu8; 256]
+    let mut c = tpm.load_external_rsa(&m)
+    let b = c.done()
+    assert(b.len() == 10 + 2 + 2 + 278 + 4)
+    assert(((b[12] as usize) << 8) + (b[13] as usize) == 278)
 }

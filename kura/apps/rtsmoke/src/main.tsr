@@ -153,7 +153,7 @@ fn esp_test(stage: &str) {
         check("esp: the running slot is write-protected", std.fs.write_bytes("/esp/kura/a/kernel.elf", b"x").is_err())
         let mut ok = true
         let _ = std.fs.create_dir_all("/esp/kura/b")
-        for f in ["kernel.elf", "initrd.img", "boot.sig"].iter() {
+        for f in ["kernel.elf", "initrd.img", "boot.sig", "pcr.sig"].iter() {
             let src = std.fs.read(format("/esp/stage/{}", f).as_str()).unwrap_or(Vec.new())
             let dst = format("/esp/kura/b/{}", f)
             let w = !src.is_empty() && std.fs.write_bytes(dst.as_str(), src.as_slice()).is_ok()
@@ -163,7 +163,7 @@ fn esp_test(stage: &str) {
         }
         check("esp: the update was written to slot B and reads back", ok)
         let mut gone = true
-        for f in ["kernel.elf", "initrd.img", "boot.sig"].iter() { gone = gone && std.fs.remove_file(format("/esp/stage/{}", f).as_str()).is_ok() }
+        for f in ["kernel.elf", "initrd.img", "boot.sig", "pcr.sig"].iter() { gone = gone && std.fs.remove_file(format("/esp/stage/{}", f).as_str()).is_ok() }
         check("esp: the staged update is removed", gone && std.fs.remove_file("/esp/stage").is_ok() && !std.fs.exists("/esp/stage"))
         check("esp: trial slot B requested", std.fs.write("/sys/kura/boot/trial", "b").is_ok())
         check("esp: a bad trial slot is refused", std.fs.write("/sys/kura/boot/trial", "c").is_err())

@@ -24,6 +24,8 @@ const KEY_MAGIC: u64 = 0x3159454B4152554B
 const KEY_SECTOR: u64 = 2
 const KEY_SEALED: u64 = 1
 const KEY_PLAIN: u64 = 2
+/// PCR 7 と、ビルドの鍵が署名した PCR 9 の承認に結び付けた封印（tpm.seal_policy）
+const KEY_POLICY: u64 = 3
 const NONCE: usize = 24
 const TAG: usize = 16
 const REC_MAGIC: u32 = 0x4345524B
@@ -145,7 +147,7 @@ pub fn decode_key_block(b: &[]u8) -> Option[(u64, Vec[u8], [32]u8)] {
     if b.len() < 512 || get64(b, 0) != KEY_MAGIC { return None }
     let kind = get64(b, 8)
     let n = get64(b, 16) as usize
-    if n > 400 || (kind != KEY_SEALED && kind != KEY_PLAIN) { return None }
+    if n > 400 || (kind != KEY_SEALED && kind != KEY_PLAIN && kind != KEY_POLICY) { return None }
     let end = 24 + n + 32
     if check8(&b[0..end]) != get64(b, end) { return None }
     let mut chk = [0u8; 32]
@@ -216,10 +218,47 @@ fn write_key_block(kind: u64, blob: &[]u8, key: &[32]u8) -> bool {
 
 fn login() -> [32]u8 { login_auth(std.env.var("KURA_LOGIN").unwrap_or(String.new()).as_str()) }
 
+/// いまのイメージの承認（initrd の pcrkey.pub と、ESP の \\kura\\<いまの面>\\pcr.sig）
+fn approval() -> Option[kura_rt.tpm.Approval] {
+    let m = kura_rt.sys.initrd_file("pcrkey.pub")?
+    let (slot, _, _) = kura_rt.tpm.booted()
+    let f = kura_rt.esp.read(format("/kura/{}/pcr.sig", if slot == 1 { "b" } else { "a" }).as_str())?
+    kura_rt.tpm.Approval.parse(m, f.as_slice())
+}
+
+/// key を PCR の方針で封印して置く。取り出せることを確かめてから書く（確かめられなければ false）
+fn seal_to_policy(key: &[32]u8, a: &kura_rt.tpm.Approval) -> bool {
+    let blob = match kura_rt.tpm.seal_policy(&login(), key, a.modulus.as_slice()) {
+        Some(b) => b,
+        None => { io.puts(format("kura_rt: the TPM could not seal the disk key to the PCR policy (TPM code 0x{:x})\n", kura_rt.tpm.last_rc()).as_str()); return false }
+    }
+    match kura_rt.tpm.unseal_policy(blob.as_slice(), &login(), a) {
+        Ok(k) => if k.as_slice() != key.as_slice() { return false },
+        Err(_) => { io.puts(format("kura_rt: the PCR policy could not be satisfied on this boot (TPM code 0x{:x})\n", kura_rt.tpm.last_rc()).as_str()); return false }
+    }
+    write_key_block(KEY_POLICY, blob.as_slice(), key)
+}
+
+fn unseal_error(e: kura_rt.tpm.UnsealError) {
+    match e {
+        kura_rt.tpm.UnsealError.WrongAuth => io.puts("kura_rt: the TPM refused the login (KURA_LOGIN)\n"),
+        kura_rt.tpm.UnsealError.Locked => io.puts("kura_rt: the TPM is locked out after wrong logins\n"),
+        kura_rt.tpm.UnsealError.NotApproved => io.puts(format("kura_rt: the TPM refused: this boot is not approved by the PCR policy (Secure Boot settings in PCR 7 or an image without a valid approval for PCR 9), TPM code 0x{:x}\n", kura_rt.tpm.last_rc()).as_str()),
+        kura_rt.tpm.UnsealError.Unavailable => io.puts(format("kura_rt: the TPM could not unseal the disk key (a different TPM?), TPM code 0x{:x}\n", kura_rt.tpm.last_rc()).as_str()),
+    }
+}
+
 /// 新しいディスクの鍵を作って置く
 fn new_key() -> Option[[32]u8] {
     let key = random32()
     if kura_rt.tpm.present() {
+        match approval() {
+            Some(a) => if seal_to_policy(&key, &a) {
+                io.puts("kura_rt: new disk key sealed by the TPM to the measured boot (PCR 7 and the signed PCR 9 approval)\n")
+                return Some(key)
+            },
+            None => io.puts("kura_rt: warning: this image has no PCR approval (pcr.sig); the disk key is sealed to the login only\n"),
+        }
         let blob = match kura_rt.tpm.seal(&login(), &key) { Some(b) => b, None => { io.puts("kura_rt: TPM could not seal the disk key\n"); return None } }
         if !write_key_block(KEY_SEALED, blob.as_slice(), &key) { return None }
         io.puts("kura_rt: new disk key sealed by the TPM\n")
@@ -236,25 +275,32 @@ fn open_key() -> Option[[32]u8] {
     let b = dread(KEY_SECTOR + 1, 1).unwrap_or(Vec.new())
     let (kind, blob, chk) = match decode_key_block(a.as_slice()) { Some(x) => x, None => match decode_key_block(b.as_slice()) { Some(x) => x, None => { io.puts("kura_rt: the disk key block is damaged\n"); return None } } }
     let mut key = [0u8; 32]
-    if kind == KEY_PLAIN {
+    let got = if kind == KEY_PLAIN {
         if blob.len() != 32 { return None }
-        let mut i = 0usize
-        while i < 32 { key[i] = blob[i]; i += 1 }
+        Ok(blob.clone())
     } else {
         if !kura_rt.tpm.present() { io.puts("kura_rt: the disk key is sealed by a TPM that is not present\n"); return None }
-        match kura_rt.tpm.unseal(blob.as_slice(), &login()) {
-            Ok(k) => { if k.len() != 32 { return None }; let mut i = 0usize; while i < 32 { key[i] = k[i]; i += 1 } }
-            Err(kura_rt.tpm.UnsealError.WrongAuth) => { io.puts("kura_rt: the TPM refused the login (KURA_LOGIN)\n"); return None }
-            Err(kura_rt.tpm.UnsealError.Locked) => { io.puts("kura_rt: the TPM is locked out after wrong logins\n"); return None }
-            Err(kura_rt.tpm.UnsealError.Unavailable) => { io.puts(format("kura_rt: the TPM could not unseal the disk key (a different TPM?), TPM code 0x{:x}\n", kura_rt.tpm.last_rc()).as_str()); return None }
-        }
+        if kind == KEY_POLICY {
+            match approval() {
+                Some(ap) => kura_rt.tpm.unseal_policy(blob.as_slice(), &login(), &ap),
+                None => { io.puts("kura_rt: this image has no valid PCR approval (pcr.sig on the ESP); the disk key stays sealed\n"); return None }
+            }
+        } else { kura_rt.tpm.unseal(blob.as_slice(), &login()) }
+    }
+    match got {
+        Ok(k) => { if k.len() != 32 { return None }; let mut i = 0usize; while i < 32 { key[i] = k[i]; i += 1 } }
+        Err(e) => { unseal_error(e); return None }
     }
     if key_check(&key) != chk { io.puts("kura_rt: the disk key does not match the disk\n"); return None }
-    // TPM がなかったときに作った鍵は、TPM があれば封印し直す
-    if kind == KEY_PLAIN && kura_rt.tpm.present() {
-        match kura_rt.tpm.seal(&login(), &key) {
-            Some(bl) => { if write_key_block(KEY_SEALED, bl.as_slice(), &key) { io.puts("kura_rt: disk key is now sealed by the TPM\n") } }
-            None => {}
+    // TPM がなかったときに作った鍵・ログイン情報だけで封印した鍵は、承認があれば PCR の方針で封印し直す
+    if kind != KEY_POLICY && kura_rt.tpm.present() {
+        let moved = match approval() { Some(ap) => seal_to_policy(&key, &ap), None => false }
+        if moved { io.puts("kura_rt: disk key is now sealed to the measured boot (PCR 7 and the signed PCR 9 approval)\n") }
+        else if kind == KEY_PLAIN {
+            match kura_rt.tpm.seal(&login(), &key) {
+                Some(bl) => { if write_key_block(KEY_SEALED, bl.as_slice(), &key) { io.puts("kura_rt: disk key is now sealed by the TPM\n") } }
+                None => {}
+            }
         }
     }
     Some(key)
