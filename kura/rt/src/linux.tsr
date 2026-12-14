@@ -15,7 +15,11 @@
 //! ディレクトリの下だけ、読むだけなのは環境変数で渡したファイル（Kura の子プロセスと同じ規則）。/dev/null・/dev/urandom もある。
 //! ソケットは親のソケット（sock.tsr）を使い、外部通信の宛先は KURA_NET で許したものだけ（spawn.kura_rt.spawn.NetProxy と同じ検査）。
 //! 待つ syscall（ソケットの read・accept、poll・epoll_wait・nanosleep）は返信を遅らせて、親が繰り返し試す。
-//! スレッド（clone）・シグナルの配送・fork/exec・io_uring はまだない（-ENOSYS）。
+//! スレッド：clone（CLONE_VM | CLONE_THREAD）でスレッドを足す。スレッドごとに TCB・SchedContext・Reply を区画から作り、
+//! フォールトの印（badge）にスレッドの番号を入れる（親はどのスレッドの syscall かをそれで知る）。futex は親が待ち行列を持ち、
+//! WAIT は値を確かめてから返信を遅らせ、WAKE が起こす。スレッドの exit は CLONE_CHILD_CLEARTID の欄を 0 にして起こし、
+//! 最後のスレッドの exit か exit_group でプロセスが終わる。終わったスレッドの TCB などは次の clone で使い直す。
+//! シグナルの配送・fork/exec・io_uring はまだない（-ENOSYS）。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -34,6 +38,8 @@ const BLOCK: u64 = 2097152
 const OUT_MAX: usize = 4194304
 const MAX_FDS: usize = 256
 pub const TID: u64 = 100
+/// 1 つのプロセスのスレッドの上限
+pub const MAX_THREADS: usize = 32
 
 // errno
 const EPERM: i64 = 1
@@ -52,6 +58,7 @@ const ENOTTY: i64 = 25
 const ESPIPE: i64 = 29
 const ERANGE: i64 = 34
 const ENOSYS: i64 = 38
+const ETIMEDOUT: i64 = 110
 const ENOTEMPTY: i64 = 39
 const ENOTSOCK: i64 = 88
 const EAFNOSUPPORT: i64 = 97
@@ -99,13 +106,55 @@ fn f_copy(f: &F) -> F {
 }
 
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
-pub enum Act { Ret(i64), Block, Exit(i32) }
+/// （Gone：このスレッドが終わった。返信しない）
+pub enum Act { Ret(i64), Block, Exit(i32), Gone }
 
-/// Linux のプロセス（1 スレッド）
+/// Linux のスレッド（0 番が最初のスレッド。TID はプロセスの番号と同じ）
+pub struct Thr {
+    pub tid: u64
+    pub tcb: u64
+    /// syscall を待たせているあいだ、返信に使う Reply（0 は無し）
+    pub reply: u64
+    /// 待っている syscall と期限（0 は期限なし）
+    pub pending: Option[[9]u64]
+    deadline: u64
+    fs_base: u64
+    /// futex で待っている番地（0 は待っていない）・ビット・起こされたか
+    pub fwait: u64
+    fbits: u32
+    fwoken: bool
+    /// CLONE_CHILD_CLEARTID・set_tid_address の欄（終わるとき 0 にして起こす）
+    clear_tid: u64
+    pub alive: bool
+}
+
+impl Thr {
+    /// 待っている syscall の期限（0 は期限なし）
+    pub fn deadline_ns(&self) -> u64 { self.deadline }
+}
+
+fn thr(tid: u64, tcb: u64) -> Thr {
+    Thr { tid: tid, tcb: tcb, reply: 0, pending: None, deadline: 0, fs_base: 0, fwait: 0, fbits: 0, fwoken: false, clear_tid: 0, alive: true }
+}
+
+/// スレッドを作るのに要るもの（spawn.tsr が渡す）：子の CSpace・IPC バッファ（すべてのスレッドで同じ Frame）、
+/// フォールトを受ける Endpoint とフォールトの印の基（| 番号 << 8）、優先度、CPU の割当て、コアの数
+pub struct Kit {
+    pub cn: u64
+    pub ipcbuf: u64
+    pub ipcbuf_va: u64
+    pub ep: u64
+    pub badge: u64
+    pub prio: u64
+    pub budget_ns: u64
+    pub period_ns: u64
+    pub cores: u64
+}
+
+/// Linux のプロセス
 pub struct Proc {
     pub b: kura_rt.spawn.Builder
     vs: u64
-    tcb: u64
     mirror: u64
     /// 写したゲストの範囲 [始め, 終わり)
     ranges: Vec[(u64, u64)]
@@ -117,7 +166,6 @@ pub struct Proc {
     mmap_end: u64
     /// munmap した範囲（使い直す）
     free: Vec[(u64, u64)]
-    fs_base: u64
     fds: Vec[F]
     cwd: String
     rw: Vec[String]
@@ -126,9 +174,13 @@ pub struct Proc {
     stdin_pos: usize
     pub out: Vec[u8]
     pub err: Vec[u8]
-    /// 待っている syscall と期限（0 は期限なし）
-    pub pending: Option[[9]u64]
-    deadline: u64
+    /// スレッドと、いま syscall を行っているスレッド
+    pub th: Vec[Thr]
+    pub cur: usize
+    next_tid: u64
+    /// 空いている Reply（親が受け取りに使う。スレッドが待つあいだはそのスレッドが持つ）
+    pub replies: Vec[u64]
+    pub kit: Option[Kit]
     told: Vec[u64]
     exe: String
     pub count: u64
@@ -158,8 +210,9 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
-        let mut p = Proc { b: b, vs: vs, tcb: tcb, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
-            free: Vec.new(), fs_base: 0, fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), pending: None, deadline: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+            free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, next_tid: TID + 1, replies: Vec.new(), kit: None, told: Vec.new(), exe: String.from(exe), count: 0 }
+        p.th.push(thr(TID, tcb))
         p.fds.push(f_new(K_STDIN))
         p.fds.push(f_new(K_STDOUT))
         p.fds.push(f_new(K_STDERR))
@@ -386,33 +439,53 @@ impl Proc {
         self.brk as i64
     }
 
-    fn sys_mmap(&mut self, addr: u64, len: u64, flags: u64, fd: i64, off: u64) -> i64 {
+    /// [a, a + n) のうち、裏付けのあるブロックの部分だけを 0 にする
+    fn zero_backed(&self, a: u64, n: u64) {
+        let e = a + n
+        let mut x = a
+        while x < e {
+            let blk_end = (x & !(BLOCK - 1)) + BLOCK
+            let y = if blk_end < e { blk_end } else { e }
+            if self.ok(x, y - x) { self.zero(x, y - x) }
+            x = y
+        }
+    }
+
+    /// mmap の領域の中で予約した範囲か
+    fn reserved(&self, a: u64, n: u64) -> bool { a >= MMAP_BASE && a + n <= self.mmap_next }
+
+    /// PROT_NONE の無名の写像は範囲を取るだけで裏付けない（glibc のスレッドのスタックと malloc の arena は、
+    /// 大きく取って mprotect で使う分だけを開ける）。mprotect で読み書きを許したときに裏付ける
+    fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
         if len == 0 || len > GUEST_LIMIT { return -EINVAL }
         let n = align_up(len, 4096)
         let anon = flags & 0x20 != 0
         let fixed = flags & 0x10 != 0
+        let lazy = anon && prot == 0
         let mut at = 0u64
         if fixed {
             // 自分で前に取った範囲の上に重ねるときだけ（0 にして返す）
-            if addr & 4095 != 0 || !self.ok(addr, n) { return -ENOMEM }
+            if addr & 4095 != 0 { return -EINVAL }
+            if !self.ok(addr, n) && !(self.reserved(addr, n) && (lazy || self.back(addr, addr + n))) { return -ENOMEM }
             at = addr
-            self.zero(at, n)
+            self.zero_backed(at, n)
         } else {
             // munmap した範囲を先に使う
             let mut k = 0usize
             while k < self.free.len() {
                 let (a, e) = self.free[k]
                 if e - a >= n {
+                    if !lazy && !self.back(a, a + n) { return -ENOMEM }
                     at = a
                     if e - a == n { let _ = self.free.remove(k) } else { self.free[k] = (a + n, e) }
-                    self.zero(at, n)
+                    self.zero_backed(at, n)
                     break
                 }
                 k += 1
             }
             if at == 0 {
                 if self.mmap_next + n > self.mmap_end { return -ENOMEM }
-                if !self.back(self.mmap_next, self.mmap_next + n) { return -ENOMEM }
+                if !lazy && !self.back(self.mmap_next, self.mmap_next + n) { return -ENOMEM }
                 at = self.mmap_next
                 self.mmap_next += n
             }
@@ -429,6 +502,15 @@ impl Proc {
             }
         }
         at as i64
+    }
+
+    /// mprotect：読み書きを許す範囲がまだ裏付けのない予約なら裏付ける（権限そのものは変えない。すべて RW）
+    fn sys_mprotect(&mut self, a: u64, len: u64, prot: u64) -> i64 {
+        if a & 4095 != 0 { return -EINVAL }
+        let n = align_up(len, 4096)
+        if prot & 3 == 0 || n == 0 || self.ok(a, n) { return 0 }
+        if !self.reserved(a, n) { return -ENOMEM }
+        if self.back(a, a + n) { 0 } else { -ENOMEM }
     }
 
     fn sys_munmap(&mut self, a: u64, len: u64) -> i64 {
@@ -807,10 +889,11 @@ impl Proc {
 
     /// 何か用意できていれば返し、なければ期限まで待つ（timeout_ms < 0 は限りなく）
     fn wait_or(&mut self, count: i64, timeout_ms: i64) -> Act {
-        if count > 0 || timeout_ms == 0 { self.deadline = 0; return Act.Ret(count) }
+        let c = self.cur
+        if count > 0 || timeout_ms == 0 { self.th[c].deadline = 0; return Act.Ret(count) }
         let now = sys.time_ns()
-        if self.deadline == 0 && timeout_ms > 0 { self.deadline = now + timeout_ms as u64 * 1000000 }
-        if self.deadline != 0 && now >= self.deadline { self.deadline = 0; return Act.Ret(0) }
+        if self.th[c].deadline == 0 && timeout_ms > 0 { self.th[c].deadline = now + timeout_ms as u64 * 1000000 }
+        if self.th[c].deadline != 0 && now >= self.th[c].deadline { self.th[c].deadline = 0; return Act.Ret(0) }
         Act.Block
     }
 
@@ -832,6 +915,157 @@ impl Proc {
             }
         }
         self.wait_or(n as i64, timeout_ms)
+    }
+
+    // ---------------- スレッド ----------------
+
+    /// スレッドを作るのに要るもの（spawn.tsr が最初に渡す）と、最初の Reply
+    pub fn set_kit(&mut self, kit: Kit, reply: u64) { self.kit = Some(kit); self.replies.push(reply) }
+
+    /// 生きているスレッドの数
+    pub fn alive(&self) -> usize { let mut n = 0usize; for t in self.th.iter() { if t.alive { n += 1 } }; n }
+
+    /// すべてのスレッドを止める（終わるとき）
+    pub fn suspend_all(&mut self) { for t in self.th.iter() { let _ = inv.tcb_suspend(t.tcb) } }
+
+    /// 新しいスレッドの欄：終わったスレッドの TCB などを使い直すか、区画から作る
+    fn new_thread(&mut self) -> Option[usize] {
+        let mut i = 1usize
+        while i < self.th.len() { if !self.th[i].alive { return Some(i) }; i += 1 }
+        if self.th.len() >= MAX_THREADS { return None }
+        let kit = match &self.kit { Some(k) => Kit { cn: k.cn, ipcbuf: k.ipcbuf, ipcbuf_va: k.ipcbuf_va, ep: k.ep, badge: k.badge, prio: k.prio, budget_ns: k.budget_ns, period_ns: k.period_ns, cores: k.cores }, None => return None }
+        let i = self.th.len()
+        let was = self.b.ok
+        let tcb = self.b.make(kura_abi.OBJ_TCB, 0)
+        let sc = self.b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
+        let reply = self.b.make(kura_abi.OBJ_REPLY, 0)
+        let fault = self.b.take()
+        let mut ok = self.b.ok
+        if ok { ok = inv.mint(server.S_CNODE, fault, server.S_CNODE, kit.ep, kura_abi.R_WRITE, kit.badge | ((i as u64) << 8)) == kura_abi.OK }
+        if ok { ok = inv.tcb_configure(tcb, fault, kit.ipcbuf_va, kit.cn, self.vs, kit.ipcbuf) == kura_abi.OK }
+        if ok { ok = inv.tcb_set_priority(tcb, server.S_TCB, kit.prio, kit.prio) == kura_abi.OK }
+        if ok { ok = inv.tcb_set_abi(tcb, kura_abi.ABI_LINUX) == kura_abi.OK }
+        if ok { ok = inv.sc_configure(sc, server.S_SCHED_CONTROL, kit.budget_ns, kit.period_ns) == kura_abi.OK }
+        if ok { ok = inv.sc_bind(sc, tcb) == kura_abi.OK }
+        // 最初のスレッドのコア（0）から順に割り振る
+        if ok && kit.cores > 1 { ok = inv.tcb_set_affinity(tcb, i as u64 % kit.cores) == kura_abi.OK }
+        // 作れなかった分は区画の片付けで消える。割当ての失敗はほかの割当て（mmap など）に持ち越さない
+        self.b.ok = was
+        if !ok { return None }
+        let mut t = thr(0, tcb)
+        t.alive = false
+        self.th.push(t)
+        self.replies.push(reply)
+        Some(i)
+    }
+
+    /// clone：スレッド（CLONE_VM | CLONE_THREAD）だけ。子は syscall の次の命令から、新しいスタックで rax = 0 として動く
+    /// （glibc の clone.S は、関数と引数を新しいスタックに積んでおき、子がそこから取り出す）
+    fn sys_clone(&mut self, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64, rip: u64) -> i64 {
+        let vm_thread = 0x100u64 | 0x10000
+        if flags & vm_thread != vm_thread { return -ENOSYS }
+        if stack == 0 || stack >= GUEST_LIMIT || (flags & 0x80000 != 0 && tls >= GUEST_LIMIT) { return -EINVAL }
+        let i = match self.new_thread() { Some(i) => i, None => return -EAGAIN }
+        let tid = self.next_tid
+        let fs = if flags & 0x80000 != 0 { tls } else { self.th[self.cur].fs_base }
+        if flags & 0x100000 != 0 && !self.wr32(ptid, tid as u32) { return -EFAULT }
+        if flags & 0x1000000 != 0 && !self.wr32(ctid, tid as u32) { return -EFAULT }
+        let tcb = self.th[i].tcb
+        if inv.tcb_set_fs_base(tcb, fs) != kura_abi.OK { return -EAGAIN }
+        self.next_tid += 1
+        let mut t = thr(tid, tcb)
+        t.fs_base = fs
+        t.clear_tid = if flags & 0x200000 != 0 { ctid } else { 0 }
+        self.th[i] = t
+        if inv.tcb_write_registers_rax(tcb, true, rip, stack, 0) != kura_abi.OK { self.th[i].alive = false; return -EAGAIN }
+        tid as i64
+    }
+
+    /// exit：このスレッドだけが終わる（最後のスレッドならプロセスが終わる）
+    fn thread_exit(&mut self, code: i32, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        if self.alive() <= 1 { self.close_all(proxy); return Act.Exit(code) }
+        let c = self.cur
+        let ct = self.th[c].clear_tid
+        if ct != 0 && self.wr32(ct, 0) { let _ = self.futex_wake(ct, 1, 0xFFFF_FFFF) }
+        // 止めると、待たせていた Reply の結び付きが外れて使い直せる
+        let _ = inv.tcb_suspend(self.th[c].tcb)
+        let r = self.th[c].reply
+        if r != 0 { self.replies.push(r) }
+        let tcb = self.th[c].tcb
+        let mut t = thr(0, tcb)
+        t.alive = false
+        self.th[c] = t
+        Act.Gone
+    }
+
+    /// futex の番地 a で待つスレッドを n まで起こす（ビットが重なるものだけ）
+    fn futex_wake(&mut self, a: u64, n: u64, bits: u32) -> i64 {
+        let mut k = 0u64
+        for t in self.th.iter_mut() {
+            if k >= n { break }
+            if t.alive && t.fwait == a && !t.fwoken && t.fbits & bits != 0 { t.fwoken = true; k += 1 }
+        }
+        k as i64
+    }
+
+    /// futex：WAIT（0）・WAIT_BITSET（9）・WAKE（1）・WAKE_BITSET（10）・REQUEUE（3）・CMP_REQUEUE（4）。
+    /// FUTEX_PRIVATE_FLAG と FUTEX_CLOCK_REALTIME の印を外して扱う（このプロセスの中だけ）
+    fn sys_futex(&mut self, a: u64, opf: u64, val: u64, tmo: u64, a2: u64, val3: u64) -> Act {
+        let op = opf & 0x7f
+        let c = self.cur
+        match op {
+            0 | 9 => {
+                if self.th[c].fwait != 0 {
+                    // 待っている最中（親がもう一度試す）
+                    if self.th[c].fwoken { self.th[c].fwait = 0; self.th[c].fwoken = false; self.th[c].deadline = 0; return Act.Ret(0) }
+                    if self.th[c].deadline != 0 && sys.time_ns() >= self.th[c].deadline { self.th[c].fwait = 0; self.th[c].deadline = 0; return Act.Ret(-ETIMEDOUT) }
+                    return Act.Block
+                }
+                let bits: u32 = if op == 9 { val3 as u32 } else { 0xFFFF_FFFF }
+                if bits == 0 || a & 3 != 0 { return Act.Ret(-EINVAL) }
+                let v = match self.rd32(a) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+                if v != val as u32 { return Act.Ret(-EAGAIN) }
+                let now = sys.time_ns()
+                let mut dl = 0u64
+                if tmo != 0 {
+                    let s = match self.rd64(tmo) { Some(x) => x, None => return Act.Ret(-EFAULT) }
+                    let ns = self.rd64(tmo + 8).unwrap_or(0)
+                    let t = s * 1000000000 + ns
+                    if op == 0 { dl = now + t } else {
+                        // WAIT_BITSET の期限は絶対時刻（FUTEX_CLOCK_REALTIME なら実時間）
+                        let base = if opf & 256 != 0 { kura_rt.sys.realtime_ns() } else { now }
+                        if t <= base { return Act.Ret(-ETIMEDOUT) }
+                        dl = now + (t - base)
+                    }
+                    if dl == 0 { dl = 1 }
+                }
+                self.th[c].fwait = a
+                self.th[c].fbits = bits
+                self.th[c].fwoken = false
+                self.th[c].deadline = dl
+                Act.Block
+            }
+            1 | 10 => {
+                let bits: u32 = if op == 10 { val3 as u32 } else { 0xFFFF_FFFF }
+                if bits == 0 { return Act.Ret(-EINVAL) }
+                Act.Ret(self.futex_wake(a, val, bits))
+            }
+            3 | 4 => {
+                if op == 4 {
+                    let v = match self.rd32(a) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+                    if v != val3 as u32 { return Act.Ret(-EAGAIN) }
+                }
+                let woke = self.futex_wake(a, val, 0xFFFF_FFFF)
+                // 残りを a2 の待ち行列に移す（tmo は移す数）
+                let mut moved = 0u64
+                for t in self.th.iter_mut() {
+                    if moved >= tmo { break }
+                    if t.alive && t.fwait == a && !t.fwoken { t.fwait = a2; moved += 1 }
+                }
+                Act.Ret(woke + if op == 4 { moved as i64 } else { 0 })
+            }
+            _ => Act.Ret(-ENOSYS),
+        }
     }
 
     // ---------------- syscall ----------------
@@ -870,6 +1104,7 @@ impl Proc {
                         Act.Ret(n) => { if n < 0 { return if total > 0 { Act.Ret(total) } else { Act.Ret(n) } }; total += n; if (n as u64) < x.1 { break } }
                         Act.Block => return if total > 0 { Act.Ret(total) } else { Act.Block },
                         Act.Exit(c) => return Act.Exit(c),
+                        Act.Gone => return Act.Gone,
                     }
                 }
                 Act.Ret(total)
@@ -898,8 +1133,9 @@ impl Proc {
                 self.fds[i].pos = np as u64
                 Act.Ret(np)
             }
-            9 => Act.Ret(self.sys_mmap(a0, a1, a3, a4 as i64, mr[6])),
-            10 | 28 => Act.Ret(0),
+            9 => Act.Ret(self.sys_mmap(a0, a1, a2, a3, a4 as i64, mr[6])),
+            10 => Act.Ret(self.sys_mprotect(a0, a1, a2)),
+            28 => Act.Ret(0),
             11 => Act.Ret(self.sys_munmap(a0, a1)),
             12 => Act.Ret(self.sys_brk(a0)),
             25 => Act.Ret(-ENOMEM),
@@ -934,19 +1170,25 @@ impl Proc {
                 // nanosleep・clock_nanosleep（TIMER_ABSTIME は使わない前提）
                 let ts = if nr == 35 { a0 } else { a2 }
                 let now = sys.time_ns()
-                if self.deadline == 0 {
+                let c = self.cur
+                if self.th[c].deadline == 0 {
                     let s = match self.rd64(ts) { Some(x) => x, None => return Act.Ret(-EFAULT) }
                     let ns = self.rd64(ts + 8).unwrap_or(0)
                     if nr == 230 && a1 & 1 != 0 { return Act.Ret(-EINVAL) }
-                    self.deadline = now + s * 1000000000 + ns
+                    self.th[c].deadline = now + s * 1000000000 + ns
                 }
-                if now >= self.deadline { self.deadline = 0; Act.Ret(0) } else { Act.Block }
+                if now >= self.th[c].deadline { self.th[c].deadline = 0; Act.Ret(0) } else { Act.Block }
             }
-            39 | 186 => Act.Ret(TID as i64),
+            39 => Act.Ret(TID as i64),
+            186 => Act.Ret(self.th[self.cur].tid as i64),
+            56 => Act.Ret(self.sys_clone(a0, a1, a2, a3, a4, mr[7])),
+            // clone3：glibc は ENOSYS なら clone を使う
+            435 => Act.Ret(-ENOSYS),
             110 => Act.Ret(1),
             102 | 104 | 107 | 108 => Act.Ret(1000),
             95 => Act.Ret(0o022),
-            60 | 231 => { self.close_all(proxy); Act.Exit((a0 & 255) as i32) }
+            60 => self.thread_exit((a0 & 255) as i32, proxy),
+            231 => { self.close_all(proxy); Act.Exit((a0 & 255) as i32) }
             63 => {
                 let mut b = Vec.new()
                 for s in ["Linux", "kura", "6.1.0-kura", "#1 Kura", "x86_64", "(none)"].iter() {
@@ -1061,20 +1303,17 @@ impl Proc {
                 // arch_prctl：ARCH_SET_FS（TLS）と ARCH_GET_FS
                 if a0 == 0x1002 {
                     if a1 >= GUEST_LIMIT { return Act.Ret(-EPERM) }
-                    if inv.tcb_set_fs_base(self.tcb, a1) != kura_abi.OK { return Act.Ret(-EPERM) }
-                    self.fs_base = a1
+                    let c = self.cur
+                    if inv.tcb_set_fs_base(self.th[c].tcb, a1) != kura_abi.OK { return Act.Ret(-EPERM) }
+                    self.th[c].fs_base = a1
                     return Act.Ret(0)
                 }
-                if a0 == 0x1003 { return Act.Ret(if self.wr64(a1, self.fs_base) { 0 } else { -EFAULT }) }
+                if a0 == 0x1003 { return Act.Ret(if self.wr64(a1, self.th[self.cur].fs_base) { 0 } else { -EFAULT }) }
                 Act.Ret(-EINVAL)
             }
-            202 => {
-                // futex（スレッドは 1 つ）：WAIT は値が違えば EAGAIN、同じなら起こす相手がいないので EAGAIN
-                let op = a1 & 0x7f
-                if op == 1 { Act.Ret(0) } else { Act.Ret(-EAGAIN) }
-            }
+            202 => self.sys_futex(a0, a1, a2, a3, a4, mr[6]),
             217 => Act.Ret(self.sys_getdents(a0, a1, a2)),
-            218 => Act.Ret(TID as i64),
+            218 => { let c = self.cur; self.th[c].clear_tid = a0; Act.Ret(self.th[c].tid as i64) }
             273 => Act.Ret(0),
             // rseq：glibc は ENOSYS なら使わない
             334 => Act.Ret(-ENOSYS),

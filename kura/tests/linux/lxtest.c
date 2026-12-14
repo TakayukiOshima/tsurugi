@@ -1,17 +1,20 @@
 // Linux 互換レイヤ（FR-25）の試験用プログラム。gcc -static -O2 でビルドし、Kura の子プロセスとして動かす。
 // 引数なし：引数・環境変数・標準入力・ファイル・ディレクトリ・メモリ・TLS・時刻・乱数を試し、終了コード 3 で終わる
 // tcp：ループバックの TCP（poll と非ブロッキングの送受信）。sleep：nanosleep。fault：NULL に書く
+// threads：pthread（clone・futex）。mutex・条件変数（期限つきも）・スレッドごとの TLS・malloc・join・gettid
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -107,7 +110,79 @@ static int tcp(void) {
     return same ? 0 : 1;
 }
 
+#define WORKERS 5
+#define ROUNDS 20000
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static long sum;
+static int started, go;
+static long tids[WORKERS];
+
+static void *worker(void *arg) {
+    long id = (long)arg;
+    tls_counter = (int)id * 100;
+    tids[id] = syscall(SYS_gettid);
+    // 全員がそろうまで条件変数で待つ（最後の 1 つが起こす）
+    pthread_mutex_lock(&mu);
+    started++;
+    if (started == WORKERS) { go = 1; pthread_cond_broadcast(&cv); }
+    while (!go) pthread_cond_wait(&cv, &mu);
+    pthread_mutex_unlock(&mu);
+    char *buf = malloc(4096 + id);
+    for (int i = 0; i < ROUNDS; i++) {
+        pthread_mutex_lock(&mu);
+        sum++;
+        pthread_mutex_unlock(&mu);
+        if (i % 1000 == 0) sched_yield();
+    }
+    memset(buf, (int)id, 4096);
+    int ok = tls_counter == (int)id * 100 && buf[4095] == (char)id;
+    free(buf);
+    return (void *)(long)(ok ? id + 1 : 0);
+}
+
+static int threads(void) {
+    long t0 = now_ms();
+    pthread_t th[WORKERS];
+    for (long i = 0; i < WORKERS; i++) {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        // 0 番は既定のスタック（8 MiB）、ほかは 256 KiB
+        if (i > 0) pthread_attr_setstacksize(&a, 256 * 1024);
+        if (pthread_create(&th[i], &a, worker, (void *)i) != 0) { printf("create-failed %ld errno=%d\n", i, errno); return 1; }
+        pthread_attr_destroy(&a);
+    }
+    long joined = 0;
+    for (int i = 0; i < WORKERS; i++) { void *r; pthread_join(th[i], &r); joined += (long)r; }
+    int distinct = 1;
+    for (int i = 0; i < WORKERS; i++) {
+        if (tids[i] <= 0 || tids[i] == getpid()) distinct = 0;
+        for (int j = 0; j < i; j++) if (tids[i] == tids[j]) distinct = 0;
+    }
+    // 起こす相手のいない期限つきの待ち
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_nsec += 50000000;
+    if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+    long w0 = now_ms();
+    pthread_mutex_lock(&mu);
+    int tr = pthread_cond_timedwait(&cv, &mu, &dl);
+    pthread_mutex_unlock(&mu);
+    long waited = now_ms() - w0;
+    // 終わったスレッドの欄を使い直す：作って join を繰り返す
+    int again = 0;
+    for (int k = 0; k < 40; k++) {
+        pthread_t t;
+        go = 1; started = 0;
+        if (pthread_create(&t, NULL, worker, (void *)0) == 0) { void *r; pthread_join(t, &r); if ((long)r == 1) again++; }
+    }
+    printf("threads=%d sum=%ld join=%ld tids=%d timed=%s again=%d tls_main=%d ms=%ld\n", WORKERS, sum, joined, distinct,
+           tr == ETIMEDOUT && waited >= 40 ? "ok" : "bad", again, tls_counter, now_ms() - t0);
+    return sum == (long)WORKERS * ROUNDS + 40L * ROUNDS && joined == 15 && distinct && again == 40 && tls_counter == 7 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "threads") == 0) return threads();
     if (argc > 1 && strcmp(argv[1], "tcp") == 0) return tcp();
     if (argc > 1 && strcmp(argv[1], "sleep") == 0) {
         long t0 = now_ms();

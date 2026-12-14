@@ -132,6 +132,10 @@ fn linux_test() {
     check("linux tcp with poll and non-blocking sockets", t.status == 0 && tt.contains("tcp=ok bytes=200000"))
     let n = std.process.Command.new("/bin/lxtest").arg("tcp").current_dir("/lx").output().unwrap()
     check("linux without KURA_NET has no network", n.status == 1 && String.from_utf8_lossy(n.stdout.as_slice()).contains("listen-failed errno=13"))
+    let th = std.process.Command.new("/bin/lxtest").arg("threads").current_dir("/lx").timeout_ms(60000).output().unwrap()
+    let tht = String.from_utf8_lossy(th.stdout.as_slice())
+    println("RTSMOKE: linux {}", tht.trim())
+    check("linux pthreads (clone, futex, mutex, condvar, TLS, join)", th.status == 0 && tht.contains("sum=900000 join=15 tids=1 timed=ok again=40 tls_main=7"))
     let f = std.process.Command.new("/bin/lxtest").arg("fault").current_dir("/lx").output().unwrap()
     check("linux fault is reported", f.status == 139)
     let mut k = 0

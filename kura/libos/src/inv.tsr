@@ -40,6 +40,14 @@ pub fn tcb_write_registers5(tcb: u64, resume: bool, rip: u64, rsp: u64, rdi: u64
     sys.crate_ipcbuf_set(4, rsi)
     sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 5, [if resume { 1 } else { 0 }, rip, rsp, rdi]).err()
 }
+/// 実行の位置・スタックと rax を設定する（ほかの汎用レジスタは 0。Linux の clone の子：rax = 0 で syscall の次から）。
+/// MR の順は rip・rsp・rdi・rsi・rdx・rcx・r8・r9・rax（カーネルの REG_ORDER）
+pub fn tcb_write_registers_rax(tcb: u64, resume: bool, rip: u64, rsp: u64, rax: u64) -> u64 {
+    let mut i = 4u64
+    while i < 9 { sys.crate_ipcbuf_set(i, 0); i += 1 }
+    sys.crate_ipcbuf_set(9, rax)
+    sys.call(tcb, kura_abi.L_TCB_WRITE_REGISTERS, 10, [if resume { 1 } else { 0 }, rip, rsp, 0]).err()
+}
 /// スレッドの FS の基底（Linux の TLS。arch_prctl(ARCH_SET_FS) の代わり）
 pub fn tcb_set_fs_base(tcb: u64, base: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_FS_BASE, 1, [base, 0, 0, 0]).err() }
 /// スレッドの syscall の扱い（kura_abi.ABI_KURA か ABI_LINUX）
