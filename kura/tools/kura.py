@@ -745,8 +745,9 @@ def main():
             ok = ok and good
         # 2 回目・3 回目の起動では、前の起動で切り替えた後の領域から読んでいる
         ok = ok and gens[1] > gens[0] and gens[2] > gens[1]
-        # ディスクには平文が残らない（記録の中身は TPM で封印した鍵で暗号化される）
-        raw = open(img, "rb").read()
+        # 記録の区画には平文が残らない（記録の中身は TPM で封印した鍵で暗号化される。ESP の initrd には試験の文字列がそのまま入っている）
+        _, _, store_first, store_n, _ = disk_layout()
+        raw = open(img, "rb").read()[store_first * 512:(store_first + store_n) * 512]
         plain = [w for w in (b"Kura persisted", b"/data/persist", b"fd 3 ok") if w in raw]
         print("\nkura: plaintext on disk:", plain if plain else "none")
         ok = ok and not plain
