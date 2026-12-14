@@ -21,8 +21,12 @@
 #include <pthread.h>
 #include <sched.h>
 #if defined(__linux__)
-#include <linux/futex.h>
 #include <sys/syscall.h>
+/* musl はカーネルのヘッダを持たないので、futex の定数はここで定義する（値は Linux の ABI） */
+#ifndef FUTEX_WAIT_PRIVATE
+#define FUTEX_WAIT_PRIVATE 128
+#define FUTEX_WAKE_PRIVATE 129
+#endif
 #endif
 extern char **environ;
 #if defined(__GLIBC__)
@@ -820,8 +824,14 @@ uint64_t tsr_thread_spawn(const uint8_t *f, uint8_t *arg) {
     if (!s) tsr_alloc_failed(sizeof *s);
     s->f = (void (*)(uint8_t *))f;
     s->arg = arg;
+    /* スタックは 8 MiB に揃える（glibc の既定。musl の既定は 128 KiB と小さく、深い再帰で溢れる） */
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 8u << 20);
     pthread_t t;
-    if (pthread_create(&t, NULL, tsr_thread_entry, s) != 0) {
+    int r = pthread_create(&t, &a, tsr_thread_entry, s);
+    pthread_attr_destroy(&a);
+    if (r != 0) {
         free(s);
         return 0;
     }

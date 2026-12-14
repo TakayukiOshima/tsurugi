@@ -149,6 +149,8 @@ dependencies = []
 | `tsr build --release` | `target/release/<名前>` | LLVM（`clang -O2`） |
 | `tsr build --static` | 静的リンクした実行ファイル | 同上 |
 
+> **[v0.1 実装]** `--static` は、musl（`musl-gcc`。環境変数 `TSR_MUSL_GCC` で別のものを指定できる）があれば musl で静的リンクする（N-P-07。glibc の静的リンクの約 1/9 の大きさ）。マニフェストの `[native]` の `link` でシステムのライブラリをリンクするときは、それらが glibc 向けなので glibc で静的リンクする。環境変数 `TSR_LIBC=glibc` で常に glibc に、`TSR_LIBC=musl` で常に musl にする（musl がなければエラー）。
+
 ライブラリのパッケージは、依存する側のビルドの中でソースからコンパイルする（コンパイル済みのライブラリの形式は定めない）。
 
 ## 12.7 edition（版）

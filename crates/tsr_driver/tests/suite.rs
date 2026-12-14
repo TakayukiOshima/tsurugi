@@ -120,6 +120,43 @@ fn differential() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// 静的リンク（N-P-07）：musl があれば `--static` は musl でリンクし、同じプログラムが同じ出力になる。
+/// 小さなプログラムは 300 KB 以内（glibc の静的リンクでは約 1 MB）
+#[test]
+fn static_musl() {
+    let found = Command::new("musl-gcc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    if !found {
+        eprintln!("musl-gcc not found: static_musl skipped");
+        return;
+    }
+    let mut failures = vec![];
+    for f in files("run") {
+        let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
+        let out = tsr().current_dir(f.parent().unwrap()).arg("run").arg("--backend=llvm").arg("--static").arg(f.file_name().unwrap()).output().unwrap();
+        let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
+        if got != want {
+            failures.push(format!("{} --static:\n--- want\n{}--- got\n{}", f.display(), want, got));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let dir = std::env::temp_dir().join(format!("tsr-static-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    std::fs::write(dir.join("src/main.tsr"), "fn main() {\n    let mut v = Vec[u64].new()\n    for i in 0..10 { v.push(i * i) }\n    println(\"sum {}\", v.iter().sum[u64]())\n}\n").unwrap();
+    let o = tsr().arg("build").arg("--release").arg("--static").current_dir(&dir).output().unwrap();
+    assert!(o.status.success(), "static build failed:\n{}", output_text(&o));
+    let exe = dir.join("target/release/small");
+    let size = std::fs::metadata(&exe).unwrap().len();
+    let run = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "sum 285\n");
+    let elf = std::fs::read(&exe).unwrap();
+    // PT_INTERP（動的リンカ）がない：完全な静的リンク
+    assert!(!elf.windows(16).any(|w| w == b"/lib64/ld-linux-"), "not statically linked");
+    assert!(size <= 300 * 1024, "static binary is {} bytes (N-P-07: 300 KB)", size);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// std = "core"（フリースタンディング）：ヒープを使うとコンパイル時に拒否され（LR-07）、
 /// 使わなければ @panic_handler を入口とともにベアメタル向けにリンクできる（LR-01、LR-03）
 #[test]

@@ -24,6 +24,47 @@ pub fn find_clang() -> String {
     "clang".to_string()
 }
 
+/// 静的リンクに使う C ライブラリ（N-P-07）。
+/// `--static` で、ネイティブのライブラリをリンクしないときは musl（`musl-gcc`、`TSR_MUSL_GCC` で指定）があれば使う。
+/// glibc の静的リンクより 1 桁小さい。`TSR_LIBC=glibc` で glibc に、`TSR_LIBC=musl` で musl に固定する
+/// （musl がなければエラー）。システムのライブラリ（`-l`）は glibc 向けに作られているので、そのときは glibc を使う
+pub fn static_libc(libs: &[String]) -> Result<Option<String>, String> {
+    let want = std::env::var("TSR_LIBC").unwrap_or_default();
+    if want == "glibc" {
+        return Ok(None);
+    }
+    let cc = std::env::var("TSR_MUSL_GCC").unwrap_or_else(|_| "musl-gcc".to_string());
+    let found = Command::new(&cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    if want == "musl" {
+        if !found {
+            return Err(format!("TSR_LIBC=musl but `{}` was not found (install musl-tools or set TSR_MUSL_GCC)", cc));
+        }
+        return Ok(Some(cc));
+    }
+    if found && libs.is_empty() {
+        Ok(Some(cc))
+    } else {
+        Ok(None)
+    }
+}
+
+/// musl で静的リンクする：オブジェクトとランタイム（musl のヘッダで翻訳する）を musl-gcc でリンクする
+fn link_musl(cc: &str, obj: &Path, rt: &Path, out: &Path, release: bool, libs: &[String], search: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new(cc);
+    cmd.arg("-static").arg(if release { "-O2" } else { "-O0" }).arg("-w");
+    if !release {
+        cmd.arg("-g");
+    }
+    cmd.arg(obj).arg(rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
+    for s in search {
+        cmd.arg(format!("-L{}", s));
+    }
+    for l in libs {
+        cmd.arg(format!("-l{}", l));
+    }
+    run(cmd, cc)
+}
+
 pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(), String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let ll_path = work.join("main.ll");
@@ -34,6 +75,19 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     let rt = work.join("tsr_rt.c");
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
     let clang = find_clang();
+    if opts.static_link {
+        if let Some(cc) = static_libc(&opts.link_libs)? {
+            let obj = work.join("main.o");
+            let mut cmd = Command::new(&clang);
+            cmd.arg(if opts.release { "-O2" } else { "-O0" });
+            if !opts.release {
+                cmd.arg("-g");
+            }
+            cmd.arg("-w").arg("-Wno-override-module").arg("-c").arg(&ll_path).arg("-o").arg(&obj);
+            run(cmd, &clang)?;
+            return link_musl(&cc, &obj, &rt, out, opts.release, &opts.link_libs, &opts.link_search);
+        }
+    }
     let mut cmd = Command::new(&clang);
     cmd.arg(if opts.release { "-O2" } else { "-O0" });
     if !opts.release {
@@ -60,6 +114,11 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
 pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search: &[String], static_link: bool) -> Result<(), String> {
     let rt = work.join("tsr_rt.c");
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
+    if static_link {
+        if let Some(cc) = static_libc(libs)? {
+            return link_musl(&cc, obj, &rt, out, false, libs, search);
+        }
+    }
     let clang = find_clang();
     let mut cmd = Command::new(&clang);
     cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");

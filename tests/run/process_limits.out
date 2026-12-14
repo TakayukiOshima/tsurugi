@@ -7,3 +7,4 @@ big alloc refused true
 cpu unlimited busy true
 cpu capped (output) true
 cpu capped (start) true
+[exit 0]
