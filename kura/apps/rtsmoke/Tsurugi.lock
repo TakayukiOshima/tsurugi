@@ -26,7 +26,7 @@ dependencies = ["kura_abi"]
 name = "kura_rt"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtsmoke/../../rt"
-sha256 = "206b5f1d198c25f755fac6999e327eec1e046ae73b3bbf096197e6bc3051bcd2"
+sha256 = "2c950aaaf34a83966b0e7ecdda09ea9b13d95717c59c58caa3f96c2488d3eaad"
 dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]
