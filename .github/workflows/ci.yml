@@ -16,11 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: 依存パッケージ
-        run: sudo apt-get update && sudo apt-get install -y clang lld libsodium-dev python3
+        run: sudo apt-get update && sudo apt-get install -y clang lld libsodium-dev python3 musl-tools
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: コンパイラ（tsr）を作る
         run: cargo build --release
+      - name: 静的リンク（musl。tests/run のすべてが同じ出力になり、300 KB 以内、N-P-07）
+        run: cargo test --release --test suite static_musl
       - name: p2p-core の試験
         working-directory: packages/p2p-core
         run: ../../target/release/tsr test
