@@ -708,7 +708,9 @@ def esp_test():
     SYNC_ESP = False
     try:
         boot(2, ["trying slot B (attempt 1 of 3)", "slot B: signature OK (Ed25519), image version 2",
-                 "RTSMOKE: PASS esp: running the update from slot B", "boot confirmed active B minimum version 2", "RTSMOKE: DONE"])
+                 "RTSMOKE: PASS esp: running the update from slot B", "boot confirmed active B minimum version 2", "RTSMOKE: DONE",
+                 # 更新したイメージは PCR 9 が違うが、一緒に書いた承認（pcr.sig）で封印し直さずにディスクの鍵が出る
+                 "persistent store loaded"], avoid=("RTSMOKE: FAIL", "persistent store locked", "is now sealed"))
         boot(3, ["slot B: signature OK", "boot slot B version 2", "RTSMOKE: PASS esp: running the update from slot B"], avoid=("RTSMOKE: FAIL", "trying slot"))
     finally:
         SYNC_ESP = True
