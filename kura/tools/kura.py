@@ -16,7 +16,7 @@
 KURA_SECUREBOOT=1 なら UEFI Secure Boot で起動する：開発用の PK・KEK・db（RSA 2048、kura/keys/secureboot/）を作って OVMF の
 変数に登録し（virt-fw-vars、pip の virt-firmware）、ローダを db の鍵で署名する（sbsign、sbsigntool）。
 """
-import hashlib, os, struct, subprocess, sys, shutil, time, uuid, zlib
+import hashlib, os, re, struct, subprocess, sys, shutil, time, uuid, zlib
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -750,7 +750,9 @@ def main():
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
         # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
-        ok = "KTEST: ALL PASSED" in out and "KPTI self-check passed" in out
+        # 他のコアのカーネルが出す監査ログの行は、ユーザ空間の出力の行の途中に割り込みうるので除いてから判定する
+        plain = re.sub(r"audit: #\d+[^\n]*\n", "", out)
+        ok = "KTEST: ALL PASSED" in plain and "KPTI self-check passed" in out
         # 投機実行への対策（SR-06）の一覧が出ていること（CPU が持つものは各コアで設定して読み直している）
         if "kura: speculation controls:" not in out:
             print("kura: expected the speculation controls line")
