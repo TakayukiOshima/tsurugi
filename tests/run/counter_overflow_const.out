@@ -1,0 +1,5 @@
+big 18446744073709551614
+big 18446744073709551615
+panic at counter_overflow_const.tsr:6:9: attempt to add with overflow
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

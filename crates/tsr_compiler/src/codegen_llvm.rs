@@ -455,12 +455,16 @@ struct FnCx<'g, 'a> {
     locals: Vec<String>,
     local_tys: Vec<Ty>,
     sret: bool,
+    /// 検査を省ける加算の一時変数（mir::counter_checks）と、いま生成中の代入がそれか
+    no_overflow: std::collections::HashSet<Local>,
+    unchecked: bool,
 }
 
 impl<'g, 'a> FnCx<'g, 'a> {
     fn new(g: &'g mut LlvmGen<'a>, inst: Instance, body: Rc<Body>) -> Self {
         let local_tys = body.locals.iter().map(|l| mono_ty(g.tcx, &l.ty, &inst.substs)).collect();
-        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false }
+        let no_overflow = if g.tcx.opts.overflow_checks { crate::mir::counter_checks(&body) } else { Default::default() };
+        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false, no_overflow, unchecked: false }
     }
     fn tcx(&self) -> &'a Tcx {
         self.g.tcx
@@ -868,7 +872,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
     fn stmt(&mut self, st: &Statement) {
         if let StmtKind::Assign(p, rv) = &st.kind {
             let dst = self.place(p);
+            self.unchecked = p.proj.is_empty() && matches!(rv, Rvalue::CheckedBinOp(..)) && self.no_overflow.contains(&p.local);
             self.rvalue(rv, &dst);
+            self.unchecked = false;
         }
     }
 
@@ -947,6 +953,17 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     _ => if signed { "smul" } else { "umul" },
                 };
                 let ity = p.llvm();
+                if self.unchecked {
+                    // 溢れ得ない加算（mir::counter_checks）：nuw/nsw を付けた普通の加算にし、溢れの印は 0
+                    let v0 = self.tmp();
+                    self.emit(&format!("{} = add {} {} {}, {}", v0, if signed { "nsw" } else { "nuw" }, ity, x, y));
+                    let dl = self.layout(&dst.ty);
+                    let p0 = self.gep(&dst.ptr, dl.fields[0]);
+                    self.store(p, &v0, &p0);
+                    let p1 = self.gep(&dst.ptr, dl.fields[1]);
+                    self.store(Prim::I8, "0", &p1);
+                    return;
+                }
                 let decl = format!("declare {{{}, i1}} @llvm.{}.with.overflow.{}({}, {})", ity, name, ity, ity, ity);
                 self.g.declare(&decl);
                 let r = self.tmp();

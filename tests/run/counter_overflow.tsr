@@ -1,0 +1,31 @@
+// 数えるだけの変数の加算は検査を省く（溢れ得ない）が、そうでない変数は従来どおり溢れを検出する
+fn bump(mut x: u64) -> u64 {
+    // 引数は外から来る値なので、検査を省かない
+    x += 1
+    x
+}
+
+fn main() {
+    // 0 から 1 ずつ増えるだけ：検査を省く（結果は同じ）
+    let mut count = 0u64
+    let mut i = 0usize
+    while i < 1000 {
+        if i % 3 == 0 { count += 1 }
+        i += 1
+    }
+    println("count {}", count)
+    // &count（共有参照）を取っても対象のまま
+    let r = &count
+    println("ref {}", *r)
+    // 大きな定数から始まる変数は対象外：溢れればパニックする
+    let mut big = 18446744073709551614u64
+    big += 1
+    println("big {}", big)
+    println("bump {}", bump(5))
+    let mut m = 0u64
+    let p = &mut m
+    *p = 18446744073709551615
+    // &mut を取られた変数も対象外
+    m += 1
+    println("unreachable {}", m)
+}

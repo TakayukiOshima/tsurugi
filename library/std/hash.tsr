@@ -72,19 +72,36 @@ impl Hasher {
     }
 
     pub fn write(&mut self, bytes: &[]u8) {
+        let n = bytes.len()
         let mut i = 0usize
-        while i < bytes.len() {
+        // 端数を 8 バイトにそろえてから、8 バイトずつ（リトルエンディアン）処理する。1 バイトずつ書いたときと同じ値になる
+        while i < n && self.ntail != 0 {
+            self.write_u8(bytes[i])
+            i += 1
+        }
+        while i + 8 <= n {
+            let m = (bytes[i] as u64) | ((bytes[i + 1] as u64) << 8u32) | ((bytes[i + 2] as u64) << 16u32) | ((bytes[i + 3] as u64) << 24u32) | ((bytes[i + 4] as u64) << 32u32) | ((bytes[i + 5] as u64) << 40u32) | ((bytes[i + 6] as u64) << 48u32) | ((bytes[i + 7] as u64) << 56u32)
+            self.process(m)
+            self.length += 8
+            i += 8
+        }
+        while i < n {
             self.write_u8(bytes[i])
             i += 1
         }
     }
 
+    /// 8 バイト（リトルエンディアン）を書く。端数があれば、それとつないだ 8 バイトを処理して残りを端数にする
     pub fn write_u64(&mut self, v: u64) {
-        let mut i = 0u32
-        while i < 8 {
-            self.write_u8(((v >> (8u32 * i)) & 255) as u8)
-            i += 1
+        self.length += 8
+        if self.ntail == 0 {
+            self.process(v)
+            return
         }
+        let sh = 8u32 * self.ntail
+        let m = self.tail | (v << sh)
+        self.process(m)
+        self.tail = v >> (64u32 - sh)
     }
 
     pub fn finish(&self) -> u64 {

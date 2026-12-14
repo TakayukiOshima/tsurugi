@@ -451,3 +451,91 @@ impl Body {
         s
     }
 }
+
+/// 溢れ得ない加算の検査（N-P-02）：値を返す CheckedBinOp の一時変数のうち、検査を省けるもの。
+///
+/// 対象は「数えるだけの変数」：64 ビットの整数の局所変数で、引数でなく、`&mut` や生ポインタを取られず（参照・ポインタで
+/// 書き換えられない）、代入が「2^32 以下の定数」か「自分に 1 を足した値」だけのもの。そのような変数 x の
+/// `x + 1` は溢れない：x は 2^32 から 1 ずつしか増えず、2^63 に届くには 2^63 − 2^32 回（約 9.2×10^18 回）の
+/// 加算が要る。1 回に 1 ナノ秒でも約 290 年かかるので、実際に動くプログラムでは起こらない。
+/// 検査を消すことで、LLVM がループのベクトル化などの最適化をできるようになる（数える変数は条件付きで増えるため、
+/// LLVM 自身には上限が分からない）
+pub fn counter_checks(body: &Body) -> std::collections::HashSet<Local> {
+    use std::collections::{HashMap, HashSet};
+    let n = body.locals.len();
+    let is64 = |l: Local| matches!(body.locals[l as usize].ty.kind(), TyKind::Int(i) if i.bits() == 64);
+    let small = |o: &Operand| matches!(o, Operand::Const(Constant { kind: ConstKind::Int(v), .. }) if *v <= (1u128 << 32));
+    let one = |o: &Operand| matches!(o, Operand::Const(Constant { kind: ConstKind::Int(1), .. }));
+    let plain = |o: &Operand| match o {
+        Operand::Copy(p) | Operand::Move(p) if p.proj.is_empty() => Some(p.local),
+        _ => None,
+    };
+    let mut bad = vec![false; n];
+    for a in body.args() {
+        bad[a as usize] = true;
+    }
+    // 一時変数 → 1 を足す元の変数（定義が 1 つだけのもの）
+    let mut inc: HashMap<Local, Local> = HashMap::new();
+    let mut defs = vec![0u32; n];
+    // 変数 ← 一時変数の結果（x = t.0）
+    let mut from_temp: Vec<(Local, Local)> = vec![];
+    let mut note_place = |p: &Place, bad: &mut Vec<bool>| {
+        bad[p.local as usize] = true;
+    };
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(p, rv) = &st.kind else { continue };
+            // 共有参照（&x）からは書き換えられない（整数に内部可変性はない）。&mut x と生ポインタは除く
+            match rv {
+                Rvalue::Ref(BorrowKind::Shared, _) => {}
+                Rvalue::Ref(_, q) | Rvalue::AddrOf(_, q) => note_place(q, &mut bad),
+                _ => {}
+            }
+            if !p.proj.is_empty() {
+                // 構造体などの一部への書込み。数える変数は整数なので、ここに来るのは別の変数
+                if p.proj.iter().any(|x| matches!(x, Proj::Deref)) {
+                    continue;
+                }
+                bad[p.local as usize] = true;
+                continue;
+            }
+            let l = p.local;
+            defs[l as usize] += 1;
+            match rv {
+                Rvalue::Use(o) if small(o) => {}
+                Rvalue::Use(Operand::Copy(q) | Operand::Move(q)) if q.proj.len() == 1 && matches!(q.proj[0], Proj::Field(0, _)) => {
+                    from_temp.push((l, q.local));
+                }
+                Rvalue::CheckedBinOp(BinOp::Add, a, c) => {
+                    let src = if one(c) { plain(a) } else if one(a) { plain(c) } else { None };
+                    match src {
+                        Some(x) => {
+                            inc.insert(l, x);
+                        }
+                        None => bad[l as usize] = true,
+                    }
+                }
+                _ => bad[l as usize] = true,
+            }
+        }
+        if let Some(t) = &b.term {
+            if let TermKind::Call { dest, .. } = &t.kind {
+                bad[dest.local as usize] = true;
+            }
+        }
+    }
+    // x = t.0 は、t が x に 1 を足した一時変数のときだけ許す
+    for (x, t) in from_temp {
+        match inc.get(&t) {
+            Some(src) if *src == x && defs[t as usize] == 1 => {}
+            _ => bad[x as usize] = true,
+        }
+    }
+    let mut out = HashSet::new();
+    for (t, x) in inc {
+        if defs[t as usize] == 1 && !bad[x as usize] && is64(x) && !bad[t as usize] {
+            out.insert(t);
+        }
+    }
+    out
+}

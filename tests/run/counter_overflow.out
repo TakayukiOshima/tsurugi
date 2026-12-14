@@ -1,0 +1,7 @@
+count 334
+ref 334
+big 18446744073709551615
+bump 6
+panic at counter_overflow.tsr:29:5: attempt to add with overflow
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

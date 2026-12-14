@@ -317,10 +317,19 @@ impl[T] Vec[T] {
 
 impl[T: std.clone.Clone] Vec[T] {
     pub fn extend_from_slice(&mut self, s: &[]T) {
-        self.reserve(s.len())
-        for x in s.iter() {
-            self.push(x.clone())
+        let n = s.len()
+        self.reserve(n)
+        // 容量を先に確保したので、要素ごとの容量の確認をせずに書く（Copy の型は LLVM が memcpy にまとめる）
+        let base = self.len
+        let mut i = 0usize
+        while i < n {
+            unsafe {
+                // SAFETY: reserve により base + n <= cap。パニックは abort なので、途中まで書いた要素の長さを気にしなくてよい
+                std.intrinsics.ptr_write(self.ptr.add(base + i), s[i].clone())
+            }
+            i += 1
         }
+        self.len = base + n
     }
     pub fn from_slice(s: &[]T) -> Vec[T] {
         let mut v = Vec.new()
@@ -334,17 +343,32 @@ impl[T: std.clone.Clone] Vec[T] {
             return
         }
         self.reserve(n - self.len)
-        while self.len + 1 < n { self.push(value.clone()) }
-        self.push(value)
+        self.fill_to(n, value)
     }
     pub fn repeat_value(value: T, n: usize) -> Vec[T] {
         let mut v = Vec.with_capacity(n)
-        let mut i = 0usize
-        while i < n {
-            v.push(value.clone())
+        if n == 0 { return v }
+        v.fill_to(n, value)
+        v
+    }
+    /// 長さ len から n（len < n <= cap）までを value の複製で埋める（最後の1つには value そのものを移す）。
+    /// 要素ごとの容量の確認をしないので、Copy の型は LLVM が memset・ループのベクトル化にまとめる
+    fn fill_to(&mut self, n: usize, value: T) {
+        let base = self.len
+        let p = self.ptr
+        let mut i = base
+        while i + 1 < n {
+            unsafe {
+                // SAFETY: 呼び出し側が n <= cap を保証する
+                std.intrinsics.ptr_write(p.add(i), value.clone())
+            }
             i += 1
         }
-        v
+        unsafe {
+            // SAFETY: 同上（n > base なので n - 1 は未初期化の位置）
+            std.intrinsics.ptr_write(p.add(n - 1), value)
+        }
+        self.len = n
     }
 }
 
