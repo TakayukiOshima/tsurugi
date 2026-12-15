@@ -1,0 +1,90 @@
+//! デバイスサーバ（devd）を 2 つのサーバで分け合う試験（tools/kura.py multi）。同じイメージを ua（利用者 0）と
+//! ub（利用者 1）の 2 つのサーバとして動かし、役割は環境変数 KURA_MULTI_ROLE で決める。
+//!
+//! - ua：ディスクが見えること。UDP 7100 で ub からの "hello" に "hi" と答える
+//! - ub：ディスクも TPM も見えないこと。ua と UDP でやり取りできること（デバイスサーバの中の切り替え）、
+//!   ua の MAC が自分と違うこと、ゲートウェイ（QEMU）の MAC が分かること（自分の MAC 宛てのフレームが外から届く）。
+//!   送り元の MAC を偽ったフレームも 1 つ送る（デバイスサーバが捨てて記録する。tools/kura.py が確かめる）
+
+use p2p_core.platform.{SocketAddr, UdpSocket, neighbor_mac}
+
+const PRIMARY: [4]u8 = [10u8, 0u8, 2u8, 15u8]
+const GATEWAY: [4]u8 = [10u8, 0u8, 2u8, 2u8]
+
+fn say(ok: bool, what: &str) { println("MULTI: {} {}", if ok { "PASS" } else { "FAIL" }, what) }
+
+fn idle() -> ! {
+    let u = UdpSocket.bind(SocketAddr.any(7199)).unwrap()
+    loop { let _ = u.wait(1000) }
+}
+
+fn primary() -> ! {
+    say(kura_rt.blk.sectors() > 0, "client 0 has the disk")
+    let u = UdpSocket.bind(SocketAddr.any(7100)).unwrap()
+    println("MULTI: client 0 ready")
+    let mut got = false
+    loop {
+        let mut b = Vec.new()
+        match u.try_recv(&mut b) {
+            Some(from) => {
+                if b == Vec.from_slice(b"hello") {
+                    let _ = u.send_to(b"hi", &from)
+                    if !got { got = true; println("MULTI: client 0 answered client 1") }
+                }
+            }
+            None => { let _ = u.wait(100) }
+        }
+    }
+}
+
+fn peer() -> ! {
+    say(kura_rt.blk.sectors() == 0, "client 1 sees no disk")
+    say(!kura_rt.tpm.present(), "client 1 sees no TPM")
+    let me = kura_rt.netclient.mac()
+    // 送り元の MAC を偽った同報（実験用の EtherType 0x88B5）
+    let mut f = [0u8; 60]
+    let mut k = 0usize
+    while k < 6 { f[k] = 0xFFu8; f[6 + k] = me[k]; k += 1 }
+    f[11] = f[11] ^ 1u8
+    f[12] = 0x88u8
+    f[13] = 0xB5u8
+    kura_rt.netclient.send_raw(&f)
+    // client 0 と UDP でやり取りする（client 0 が用意できるまで繰り返す）
+    let s = UdpSocket.bind(SocketAddr.any(7101)).unwrap()
+    let to = SocketAddr.new(PRIMARY, 7100)
+    let end = std.time.unix_ms() + 60000
+    let mut ok = false
+    while !ok && std.time.unix_ms() < end {
+        let _ = s.send_to(b"hello", &to)
+        let t = std.time.unix_ms() + 500
+        while !ok && std.time.unix_ms() < t {
+            let mut b = Vec.new()
+            match s.try_recv(&mut b) { Some(from) => if from.ip == PRIMARY && b == Vec.from_slice(b"hi") { ok = true }, None => { let _ = s.wait(50) } }
+        }
+    }
+    say(ok, "client 1 exchanged UDP with client 0 through the device server")
+    let mine = kura_rt.netclient.fmt_mac(&me)
+    match neighbor_mac(PRIMARY) {
+        Some(m) => { println("MULTI: client 0 mac {}, client 1 mac {}", m, mine); say(m != mine, "clients have different MAC addresses") }
+        None => say(false, "client 1 knows client 0's MAC address")
+    }
+    // ゲートウェイへ送り、ARP の返事（自分の MAC 宛て）が外から届くこと
+    let gw = SocketAddr.new(GATEWAY, 9)
+    let end2 = std.time.unix_ms() + 30000
+    let mut gmac: Option[String] = None
+    while gmac.is_none() && std.time.unix_ms() < end2 {
+        let _ = s.send_to(b"ping", &gw)
+        let _ = s.wait(200)
+        gmac = neighbor_mac(GATEWAY)
+    }
+    say(gmac.is_some(), "client 1 resolved the gateway (frames to its own MAC arrive from outside)")
+    println("MULTI: DONE")
+    idle()
+}
+
+fn main() {
+    match std.env.var("KURA_MULTI_ROLE") {
+        Some(r) => if r.as_str() == "peer" { peer() } else { primary() },
+        None => primary(),
+    }
+}

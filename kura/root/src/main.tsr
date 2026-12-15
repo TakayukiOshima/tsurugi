@@ -26,16 +26,13 @@ fn slot_service(i: u64) -> u64 { 3940 + i }
 /// サーバ i の子プロセス用 Untyped（spawn_mib）
 fn slot_spawn(i: u64) -> u64 { 3960 + i }
 /// デバイスサーバと利用者の連絡に使うもの（root が持ち続け、どちらが再起動しても同じものを渡す）：
-/// 共有する領域（2 MiB）、デバイスサーバの Notification、利用者の Notification、割込みの IRQHandler、
-/// 割込みを知らせる複製（badge 1）
-const SLOT_DRV_SHARED: u64 = 3972
+/// デバイスサーバの Notification、割込みの IRQHandler、割込みを知らせる複製（badge 1）、
+/// 利用者 c ごとの共有する領域（2 MiB）と Notification
 const SLOT_DRV_NTFN: u64 = 3973
-const SLOT_CLIENT_NTFN: u64 = 3974
 const SLOT_DRV_IRQ: u64 = 3975
 const SLOT_DRV_IRQ_NTFN: u64 = 3976
-/// デバイスサーバへの合図の badge（1 は割込み）と、利用者からの要求の badge
-const BADGE_KICK: u64 = 2
-const BADGE_CLIENT: u64 = 0x2000
+fn slot_drv_shared(c: u64) -> u64 { 3980 + c }
+fn slot_client_ntfn(c: u64) -> u64 { 3984 + c }
 /// root の CNode（2^15 欄）：0〜3899 は起動時のケイパビリティ（initrd の 4 KiB ページを含む）、3900〜3999 は root のもの、
 /// 4096 からサーバごとの範囲（12 個まで）
 /// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバにも足りるよう 2048）
@@ -303,6 +300,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.child_region_len = 0
     info.drv_role = if p.driver { server.ROLE_DRIVER } else if driver_of(&p, ps, n).is_some() { server.ROLE_CLIENT } else { server.ROLE_NONE }
     info.drv_shared_va = if info.drv_role != server.ROLE_NONE { server.DRV_SHARED_VA } else { 0 }
+    info.drv_clients = if p.driver { drv_client_count(ps, n) } else { 0 }
+    info.drv_client = match client_index(ps, n, i) { Some(c) => c, None => 0 }
     info.irq_vector = if p.driver { server.DRV_VECTOR } else { 0 }
     info.cores = bi().core_count as u64
     info.threads = p.threads
@@ -336,11 +335,24 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
             f += 1
         }
     }
-    if p.driver || driver_of(&p, ps, n).is_some() {
-        // デバイスサーバと利用者の共有する領域
-        let d = b.take()
-        check(inv.copy(ROOT_CN, d, ROOT_CN, SLOT_DRV_SHARED, kura_abi.R_ALL), "copy shared region")
-        b.map(d, server.DRV_SHARED_VA, kura_abi.MAP_RW)
+    if p.driver {
+        // デバイスサーバ：利用者ごとの共有する領域を並べて写す
+        let mut c: u64 = 0
+        while c < drv_client_count(ps, n) {
+            let d = b.take()
+            check(inv.copy(ROOT_CN, d, ROOT_CN, slot_drv_shared(c), kura_abi.R_ALL), "copy shared region")
+            b.map(d, server.DRV_SHARED_VA + c * server.DRV_SHARED_LEN, kura_abi.MAP_RW)
+            c += 1
+        }
+    }
+    match client_index(ps, n, i) {
+        Some(c) => {
+            // 利用者：自分の共有する領域だけを写す（ほかの利用者の受信・送信は見えない）
+            let d = b.take()
+            check(inv.copy(ROOT_CN, d, ROOT_CN, slot_drv_shared(c), kura_abi.R_ALL), "copy shared region")
+            b.map(d, server.DRV_SHARED_VA, kura_abi.MAP_RW)
+        }
+        None => {}
     }
     if p.audit_ring {
         let d = b.take()
@@ -400,18 +412,24 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         check(inv.copy(cn, server.S_IO_SPACE, ROOT_CN, kura_abi.SLOT_IO_SPACE, kura_abi.R_ALL), "copy io space (test)")
     }
     if p.driver {
-        // デバイスサーバ：自分の Notification（割込み badge 1・利用者の合図 badge 2）、利用者への合図、IRQHandler
+        // デバイスサーバ：自分の Notification（割込み badge 1・利用者 c の合図 badge 2 << c）、利用者への合図、IRQHandler
         check(inv.copy(cn, server.S_DRV_NTFN, ROOT_CN, SLOT_DRV_NTFN, kura_abi.R_ALL), "copy driver notification")
-        check(inv.mint(cn, server.S_DRV_PEER, ROOT_CN, SLOT_CLIENT_NTFN, kura_abi.R_WRITE, 1), "mint client signal")
+        let mut c: u64 = 0
+        while c < drv_client_count(ps, n) {
+            check(inv.mint(cn, server.S_DRV_PEERS + c, ROOT_CN, slot_client_ntfn(c), kura_abi.R_WRITE, 1), "mint client signal")
+            if c == 0 { check(inv.mint(cn, server.S_DRV_PEER, ROOT_CN, slot_client_ntfn(0), kura_abi.R_WRITE, 1), "mint client signal") }
+            c += 1
+        }
         check(inv.copy(cn, server.S_IRQ_HANDLER, ROOT_CN, SLOT_DRV_IRQ, kura_abi.R_ALL), "copy irq handler")
         // Endpoint で要求を待つ間も、割込みと合図で起きられるように結び付ける
         check(inv.tcb_bind_notification(tcb, SLOT_DRV_NTFN), "bind driver notification")
     }
     match driver_of(&p, ps, n) {
         Some(t) => {
-            check(inv.copy(cn, server.S_DRV_NTFN, ROOT_CN, SLOT_CLIENT_NTFN, kura_abi.R_ALL), "copy client notification")
-            check(inv.mint(cn, server.S_DRV_PEER, ROOT_CN, SLOT_DRV_NTFN, kura_abi.R_WRITE, BADGE_KICK), "mint driver kick")
-            check(inv.mint(cn, server.S_DRV_EP, ROOT_CN, slot_service(t), kura_abi.R_WRITE, BADGE_CLIENT + i), "mint driver endpoint")
+            let c = match client_index(ps, n, i) { Some(c) => c, None => 0 }
+            check(inv.copy(cn, server.S_DRV_NTFN, ROOT_CN, slot_client_ntfn(c), kura_abi.R_ALL), "copy client notification")
+            check(inv.mint(cn, server.S_DRV_PEER, ROOT_CN, SLOT_DRV_NTFN, kura_abi.R_WRITE, 2u64 << c), "mint driver kick")
+            check(inv.mint(cn, server.S_DRV_EP, ROOT_CN, slot_service(t), kura_abi.R_WRITE, server.DRV_BADGE_CLIENT + c), "mint driver endpoint")
         }
         None => {}
     }
@@ -474,6 +492,23 @@ fn destroy(i: u64, devices: bool) {
     }
 }
 
+/// デバイスサーバの利用者の数（kind = "driver" の caps を持つサーバ。server.MAX_DRV_CLIENTS まで）
+fn drv_client_count(ps: &[12]Server, n: usize) -> u64 {
+    let mut k: usize = 0
+    let mut c: u64 = 0
+    while k < n { if driver_of(&ps[k], ps, n).is_some() { c += 1 }; k += 1 }
+    c
+}
+
+/// サーバ i がデバイスサーバの利用者なら、その番号（ポリシーに書いた順）
+fn client_index(ps: &[12]Server, n: usize, i: u64) -> Option[u64] {
+    if driver_of(&ps[i as usize], ps, n).is_none() { return None }
+    let mut k: u64 = 0
+    let mut c: u64 = 0
+    while k < i { if driver_of(&ps[k as usize], ps, n).is_some() { c += 1 }; k += 1 }
+    Some(c)
+}
+
 /// kind = "driver" の caps の宛先（デバイスサーバの番号）
 fn driver_of(p: &Server, ps: &[12]Server, n: usize) -> Option[u64] {
     let mut k = 0
@@ -528,9 +563,14 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     i = 0
     while i < n as u64 { if ps[i as usize].driver { has_driver = true }; i += 1 }
     if has_driver {
-        check(alloc_general(kura_abi.OBJ_FRAME, 21, SLOT_DRV_SHARED), "driver shared region")
+        if drv_client_count(&ps, n) > server.MAX_DRV_CLIENTS { panic("too many clients of the device server (policy)") }
         check(alloc_general(kura_abi.OBJ_NOTIFICATION, 0, SLOT_DRV_NTFN), "driver notification")
-        check(alloc_general(kura_abi.OBJ_NOTIFICATION, 0, SLOT_CLIENT_NTFN), "client notification")
+        let mut c: u64 = 0
+        while c < drv_client_count(&ps, n) {
+            check(alloc_general(kura_abi.OBJ_FRAME, 21, slot_drv_shared(c)), "driver shared region")
+            check(alloc_general(kura_abi.OBJ_NOTIFICATION, 0, slot_client_ntfn(c)), "client notification")
+            c += 1
+        }
         check(inv.irq_get(kura_abi.SLOT_IRQ_CONTROL, server.DRV_VECTOR, ROOT_CN, SLOT_DRV_IRQ), "irq get")
         check(inv.mint(ROOT_CN, SLOT_DRV_IRQ_NTFN, ROOT_CN, SLOT_DRV_NTFN, kura_abi.R_WRITE, 1), "mint irq notification")
         check(inv.irq_set_notification(SLOT_DRV_IRQ, SLOT_DRV_IRQ_NTFN), "irq set notification")

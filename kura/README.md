@@ -195,6 +195,14 @@ python3 kura/tests/net6/run.py
 python3 kura/tools/kura.py persist
 ```
 
+```bash
+python3 kura/tools/kura.py multi
+```
+
+`multi` はデバイスサーバ（`devd`）を 2 つのサーバ（`ua`・`ub`、同じ `apps/rtmulti`）で分け合う構成で、MAC アドレスが利用者ごとに分かれること、
+利用者どうしの UDP がデバイスサーバの中で切り替わること、2 つ目の利用者にもゲートウェイからのフレームが届くこと、ディスクと TPM が最初の利用者にしか見えないこと、
+送り元の MAC を偽ったフレームをデバイスサーバが捨てることを確かめます。
+
 **永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
 Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
 `smoke` ではサーバが policy.toml の `devices = true` で virtio-blk を直接使い、`tsumugi` ではデバイスサーバ（`devd`）経由で使います。Tsumugi のノードの鍵・入れたアプリ・アプリのデータは再起動後も残ります。
@@ -242,7 +250,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | 層 | 内容 |
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。TPM 2.0（`rt/src/tpm.tsr`：TIS のドライバ、鍵の封印と解除、起動の記録、PCR）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
-| `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者とは root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と 2 つの Notification でやり取りする。落ちても root が作り直し、リングの続きから動く |
+| `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者（4 つまで）とは、利用者ごとに root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と Notification でやり取りする。利用者ごとに MAC アドレスを分け（利用者 0 は virtio-net のもの）、受信したフレームを宛先の MAC で配り（同報は全員）、利用者どうしのフレームは中で切り替え、送り元の MAC を偽ったフレームは捨てる。利用者が 2 つ以上なら、受信リングがいっぱいの利用者の分は捨てる（ほかの利用者を止めない）。ディスクと TPM は利用者 0 だけ。落ちても root が作り直し、リングの続きから動く |
 | `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP（IPv4 の同報の送受信と、ARP 表を `/proc/net/arp` の形式で読む `arp_text` を含む）。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。ルータ広告の接頭辞と DNS サーバ（RDNSS）を使い、アドレスは重複アドレス検出（DAD）をしてから確定する。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
 | `rt/src/blk.tsr` | ディスクのドライバ。NVMe（PCI のクラス 01:08:02）：管理用の待ち行列で Identify（コントローラ・名前空間 1）をして I/O の待ち行列（1 組、64 個）を作り、Read・Write・Flush を PRP（2 ページを超えるときは PRP の表）で出して完了の位相を見て待つ（ポーリング。1 回の大きさは MDTS まで、512 バイトのブロックの名前空間だけ）。virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
@@ -257,6 +265,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `rt/src/sock.tsr` | POSIX のソケット（AF_INET・AF_INET6、SOCK_DGRAM・SOCK_STREAM。AF_INET6 のソケットは IPv4 にも使える）：socket・bind・listen・accept・connect（非ブロッキングも）・send・recv・sendto・recvfrom・shutdown・getsockname・getpeername・fcntl（O_NONBLOCK）・poll（POLLIN・POLLOUT） |
 | `crypto/` | Ed25519（署名・検証）・X25519・ChaCha20-Poly1305・XChaCha20-Poly1305・BLAKE2b・SHA-256/512・HMAC。libsodium のテストベクタと一致 |
 | `apps/tsumugi` | `apps/tsumugi/src` をそのままビルドする Kura 用のパッケージ（`[package] src` でソースの場所を指す） |
+| `apps/rtmulti`・`profiles/multi/` | デバイスサーバを 2 つのサーバで分け合う試験（`tools/kura.py multi`） |
 | `profiles/tsumugi/` | policy.toml（デバイスサーバ `devd` と、それを `kind = "driver"` で使う `tsumugi`。`heap_mib`・`stack_mib`）、引数・環境変数、台本 |
 
 カーネルと root task に足したもの：
@@ -279,7 +288,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）・IOSpace（`S_IO_SPACE`）を渡す。持てるのは 1 サーバだけ。kura_rt は DMA の領域（2 MiB）を IOVA = 物理アドレスで IOSpace に登録し、virtio の ACCESS_PLATFORM を受け入れる |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
-| policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（1 つまで）。root は起動時に共有の領域（2 MiB）・2 つの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）を作って持ち続け、両方の同じアドレス（`DRV_SHARED_VA`）に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者への合図・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2）・ディスクの要求の Endpoint を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`） |
+| policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（`MAX_DRV_CLIENTS` = 4 つまで。ポリシーに書いた順に 0 から番号が付く）。root は起動時にデバイスサーバの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）と、利用者ごとの共有の領域（2 MiB）・Notification を作って持ち続ける。利用者 c には自分の領域を `DRV_SHARED_VA` に、デバイスサーバには全員の領域を `DRV_SHARED_VA + c × 2 MiB` に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者 c への合図（`S_DRV_PEERS + c`）・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2 << c）・ディスクの要求の Endpoint（badge `DRV_BADGE_CLIENT + c`）を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`）。起動情報には利用者の数（`drv_clients`）と自分の番号（`drv_client`）が入る |
 | デバイスを持つサーバの再起動 | 移して渡したデバイス Untyped を、消す前にサーバの CNode から root に戻して revoke する（切り出し位置が戻り、作り直したサーバがまたデバイスを写せる）。以前は再起動するとデバイスを失っていた |
 | `sys.wait_timeout` | タイムアウト付きの Notification の待ち（カーネルは SYS_RECV の R13 をそのまま使う） |
 
@@ -373,7 +382,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
   ESP の FAT32 は 8.3 の名前だけを作り（長い名前の項目は読むときに飛ばす）、FAT 全体をメモリに読み込みます。更新の取得（P2P の配布）から ESP への書込みまでを通した試験は、まだ Tsumugi の単体テスト（仮の `/sys`・`/esp`）と `kura.py esp` に分かれています
 - ディスクへの書込みは 1 つずつ同期して行い、flush するまではホストのキャッシュにあります（flush の前に電源が切れると、最後の数件の変更は失われることがあります）
 - コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
-- デバイスサーバは 1 つ、利用者も 1 つです。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
+- デバイスサーバは 1 つ、利用者は 4 つまでです。ディスクと TPM は最初の利用者だけが使え、ほかの利用者はネットワークだけです（ディスクを区画で分けて渡すことはしていません）。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
 - `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
 - IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
@@ -401,6 +410,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、複数の利用者を持つデバイスサーバ、
+カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、
 ディスクの鍵の回復の手段（回復用の鍵、Secure Boot の設定を変えたときの封印し直し）、
 Linux 互換レイヤの残り（io_uring の SQPOLL・登録、fork のコピーオンライト、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。

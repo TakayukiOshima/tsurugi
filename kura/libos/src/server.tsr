@@ -26,6 +26,12 @@ pub const S_DRV_NTFN: u64 = 12
 pub const S_DRV_PEER: u64 = 13
 /// 利用者だけ：デバイスサーバの Endpoint（ディスクの読み書きの要求）
 pub const S_DRV_EP: u64 = 14
+/// デバイスサーバだけ：利用者 c（0 から）への合図は S_DRV_PEERS + c（S_DRV_PEER は利用者 0 と同じもの）
+pub const S_DRV_PEERS: u64 = 48
+/// デバイスサーバ 1 つが受け持てる利用者の数
+pub const MAX_DRV_CLIENTS: u64 = 4
+/// 利用者 c の要求（S_DRV_EP への Call）の badge は DRV_BADGE_CLIENT + c。デバイスサーバへの合図の badge は 2 << c（1 は割込み）
+pub const DRV_BADGE_CLIENT: u64 = 0x2000
 /// デバイスサーバだけ：割込みの IRQHandler（root が Notification に結び付け済み）
 pub const S_IRQ_HANDLER: u64 = 15
 /// devices = true のサーバ：デバイス Untyped の先頭のスロット
@@ -42,7 +48,7 @@ pub const SERVER_CNODE_BITS: u64 = 12
 pub const INFO_VA: u64 = 0x0000_7FFF_1000_1000
 /// initrd を読取専用で写す位置（ファイルサーバなど）
 pub const INITRD_VA: u64 = 0x0000_7FFE_0000_0000
-/// デバイスサーバと利用者が共有する領域（2 MiB）を写す位置
+/// デバイスサーバと利用者が共有する領域（利用者ごとに 2 MiB）を写す位置
 pub const DRV_SHARED_VA: u64 = 0x0000_7FFC_0000_0000
 pub const DRV_SHARED_LEN: u64 = 2097152
 /// デバイスサーバの割込みのベクタ（MSI-X。DRV_VECTOR から利用者の数だけでなく、デバイスごとに 1 つ）
@@ -98,6 +104,10 @@ pub struct ServerInfo {
     pub image_version: u64
     pub boot_slot: u64
     pub boot_flags: u64
+    /// デバイスサーバだけ：利用者の数（利用者 c の共有の領域は DRV_SHARED_VA + c × DRV_SHARED_LEN）
+    pub drv_clients: u64
+    /// 利用者だけ：自分の番号（ポリシーに書いた順。0 の利用者だけがディスクと TPM を使える）
+    pub drv_client: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

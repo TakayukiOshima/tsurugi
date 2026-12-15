@@ -1,0 +1,15 @@
+# デバイスサーバ（devd）を 2 つのサーバで分け合う試験（tools/kura.py multi）
+[package]
+name = "rtmulti"
+version = "0.1.0"
+edition = "2031"
+license = "MIT"
+
+[target]
+kind = "freestanding"
+linker-script = "../../libos/user.ld"
+entry = "_start"
+
+[dependencies]
+kura_rt = { path = "../../rt" }
+p2p-core = { path = "../../../packages/p2p-core" }

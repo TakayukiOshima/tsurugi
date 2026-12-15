@@ -266,7 +266,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
         i += 1
     }
     if ndev > 1 { return Err(0) }
-    // デバイスサーバは devices を持つこと。kind = "driver" の宛先はデバイスサーバで、利用者は 1 つだけ
+    // デバイスサーバは devices を持つこと。kind = "driver" の宛先はデバイスサーバで、利用者は MAX_DRV_CLIENTS まで
     let mut nclient = 0
     i = 0
     while i < n {
@@ -285,7 +285,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
         }
         i += 1
     }
-    if nclient > 1 { return Err(0) }
+    if nclient > kura_libos.server.MAX_DRV_CLIENTS { return Err(0) }
     Ok(n)
 }
 

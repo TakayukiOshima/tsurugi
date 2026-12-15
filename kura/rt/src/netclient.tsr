@@ -486,6 +486,9 @@ fn kick(q: u16) {
 
 // ---------------- 送信 ----------------
 
+/// イーサネットのフレームをそのまま送る（試験用：デバイスサーバが送り元の MAC を確かめることを見る）
+pub fn send_raw(frame: &[]u8) { if kura_rt.netif.present() { send_frame(frame) } }
+
 fn send_frame(frame: &[]u8) {
     let n = nic()
     if n.shared != 0 {

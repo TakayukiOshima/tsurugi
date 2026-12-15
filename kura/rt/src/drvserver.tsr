@@ -1,5 +1,12 @@
 //! デバイスサーバ（policy で driver = true。apps/devd）の本体：virtio-net と virtio-blk を扱い、利用者（kind = "driver" の
-//! caps を持つサーバ）と共有の領域（drvshm.tsr）でやり取りする。
+//! caps を持つサーバ。server.MAX_DRV_CLIENTS まで）と、利用者ごとの共有の領域（drvshm.tsr）でやり取りする。
+//!
+//! - 利用者ごとに MAC アドレスを分ける（利用者 0 は virtio-net のもの、ほかは決まった規則で作るローカルなもの）。
+//!   受信したフレームは宛先の MAC の利用者へ、同報・マルチキャストは全員へ配る（virtio-net は既定で全部を受け取る）。
+//!   利用者の送ったフレームは、宛先がほかの利用者ならその場で配り（ローカルな切り替え）、同報はほかの利用者にも配る。
+//!   送り元の MAC が自分のものでないフレームは捨てる（ほかの利用者のふりをさせない）。
+//!   利用者が 2 つ以上なら、受信リングがいっぱいの利用者の分は捨てる（1 つの利用者が止まっても、ほかは止めない）。
+//! - ディスクと TPM は利用者 0 だけが使える（ほかの利用者にはディスクの大きさ 0・TPM なしと見せ、要求も断る）。
 //!
 //! - 受信：virtio-net が MSI-X の割込み（ベクタ server.info().irq_vector）を出すと、カーネルが自分の Notification を
 //!   badge 1 で鳴らす。Notification は自分のスレッドに結び付けてあるため、Endpoint で要求を待っている間でも起きる。
@@ -60,33 +67,178 @@ fn drop_it(f: &[]u8) -> bool {
     }
 }
 
-/// 受信を移して利用者を起こし、送信を移す
-fn service(sh: u64) {
-    let mut moved = false
-    let mut returned = false
-    while !drvshm.rx_full(sh) {
-        match netclient.device_recv() {
-            Some(f) => {
-                returned = true
-                if !drop_it(f.as_slice()) && drvshm.push_rx(sh, f.as_slice()) { moved = true }
-                // SAFETY: 単一スレッド
-                unsafe { FRAMES += 1 }
+// ---------------- 利用者 ----------------
+
+/// 利用者の数と MAC アドレス（利用者 c は MACS[6c..6c+6]）
+static mut NCLIENTS: u64 = 1
+static mut MACS: [24]u8 = [0u8; 24]
+/// 受信リングがいっぱいで捨てた数・送り元の MAC が違って捨てた数
+static mut RX_DROPS: u64 = 0
+static mut SPOOFED: u64 = 0
+
+/// 利用者 c の共有の領域
+pub fn region(c: u64) -> u64 { server.DRV_SHARED_VA + c * server.DRV_SHARED_LEN }
+
+fn nclients() -> u64 {
+    // SAFETY: 単一スレッド
+    unsafe { NCLIENTS }
+}
+
+/// 利用者 c の MAC アドレス：0 は virtio-net のもの。ほかはローカル管理のビットを立て、4 バイト目を変える
+pub fn client_mac(base: &[6]u8, c: u64) -> [6]u8 {
+    let mut m = *base
+    if c != 0 {
+        m[0] = (m[0] | 2u8) & 0xFEu8
+        m[3] = m[3] ^ ((0xA0u64 + c) as u8)
+    }
+    m
+}
+
+fn mac_of(c: u64) -> [6]u8 {
+    let mut m = [0u8; 6]
+    let mut k = 0usize
+    // SAFETY: 単一スレッド
+    while k < 6 { m[k] = unsafe { MACS[(c * 6) as usize + k] }; k += 1 }
+    m
+}
+
+fn same_mac(f: &[]u8, at: usize, m: &[6]u8) -> bool {
+    let mut k = 0usize
+    while k < 6 { if f[at + k] != m[k] { return false }; k += 1 }
+    true
+}
+
+/// フレームを受け取る利用者（ビットの集まり）。同報・マルチキャストは全員、ユニキャストは MAC の一致する利用者
+pub fn receivers(f: &[]u8, n: u64, macs: &[]u8) -> u64 {
+    if f.len() < 14 { return 0 }
+    let all = (1u64 << n) - 1
+    if f[0] & 1u8 != 0u8 { return all }
+    let mut c: u64 = 0
+    while c < n {
+        let mut hit = true
+        let mut k = 0usize
+        while k < 6 { if f[k] != macs[(c * 6) as usize + k] { hit = false }; k += 1 }
+        if hit { return 1u64 << c }
+        c += 1
+    }
+    0
+}
+
+fn macs_slice() -> &'static [24]u8 {
+    // SAFETY: 起動時に書いたあとは読むだけ
+    unsafe { &MACS }
+}
+
+/// 利用者 c の受信リングに置く。いっぱいなら捨てる
+fn deliver(c: u64, f: &[]u8, moved: &mut u64) {
+    if drvshm.push_rx(region(c), f) { *moved |= 1u64 << c } else {
+        // SAFETY: 単一スレッド
+        unsafe {
+            RX_DROPS += 1
+            if RX_DROPS == 1 || RX_DROPS % 1000 == 0 {
+                io.puts("devd: receive ring of client ")
+                io.dec(c)
+                io.puts(" full, dropped ")
+                io.dec(RX_DROPS)
+                io.puts(" frames\n")
             }
-            None => break,
+        }
+    }
+}
+
+/// 受信を移して利用者を起こし、送信を移す
+fn service() {
+    let n = nclients()
+    let mut moved: u64 = 0
+    let mut returned = false
+    if n == 1 {
+        // 利用者が 1 つ：受信リングが空くまで virtio のバッファを返さずに待つ（取りこぼさない）
+        let sh = region(0)
+        while !drvshm.rx_full(sh) {
+            match netclient.device_recv() {
+                Some(f) => {
+                    returned = true
+                    if !drop_it(f.as_slice()) && drvshm.push_rx(sh, f.as_slice()) { moved = 1 }
+                    // SAFETY: 単一スレッド
+                    unsafe { FRAMES += 1 }
+                }
+                None => break,
+            }
+        }
+    } else {
+        // 一度に移す数に上限を置き、送信の側も回す
+        let mut budget = 256
+        while budget > 0 {
+            match netclient.device_recv() {
+                Some(f) => {
+                    returned = true
+                    if !drop_it(f.as_slice()) {
+                        let to = receivers(f.as_slice(), n, macs_slice())
+                        let mut c: u64 = 0
+                        while c < n { if to & (1u64 << c) != 0 { deliver(c, f.as_slice(), &mut moved) }; c += 1 }
+                    }
+                    // SAFETY: 単一スレッド
+                    unsafe { FRAMES += 1 }
+                }
+                None => break,
+            }
+            budget -= 1
         }
     }
     if returned { netclient.device_rx_done() }
-    if moved { let _ = sys.signal(server.S_DRV_PEER) }
-    maybe_crash(sh)
-    while drvshm.tx_pending(sh) && netclient.device_tx_room() {
-        match drvshm.pop_tx(sh) { Some(f) => { if !drop_it(f.as_slice()) { let _ = netclient.device_send(f.as_slice()) } }, None => break }
+    maybe_crash(region(0))
+    // 送信：利用者を順に回り、1 回に 32 枚まで（1 つの利用者が送信を独り占めしない）
+    let mut more = true
+    while more {
+        more = false
+        let mut c: u64 = 0
+        while c < n {
+            let sh = region(c)
+            let mine = mac_of(c)
+            let mut k = 0
+            while k < 32 && drvshm.tx_pending(sh) && netclient.device_tx_room() {
+                match drvshm.pop_tx(sh) {
+                    Some(f) => {
+                        if f.len() >= 14 && !same_mac(f.as_slice(), 6, &mine) {
+                            // SAFETY: 単一スレッド
+                            unsafe {
+                                SPOOFED += 1
+                                if SPOOFED == 1 || SPOOFED % 1000 == 0 {
+                                    io.puts("devd: dropped a frame from client ")
+                                    io.dec(c)
+                                    io.puts(" with another source MAC (")
+                                    io.dec(SPOOFED)
+                                    io.puts(" so far)\n")
+                                }
+                            }
+                        } else if !drop_it(f.as_slice()) {
+                            let to = if n > 1 { receivers(f.as_slice(), n, macs_slice()) & !(1u64 << c) } else { 0 }
+                            let mut d: u64 = 0
+                            while d < n { if to & (1u64 << d) != 0 { deliver(d, f.as_slice(), &mut moved) }; d += 1 }
+                            // ほかの利用者宛てのユニキャストは外へ出さない
+                            let local = f.len() >= 14 && f[0] & 1u8 == 0u8 && to != 0
+                            if !local { let _ = netclient.device_send(f.as_slice()) }
+                        }
+                    }
+                    None => break,
+                }
+                k += 1
+            }
+            if drvshm.tx_pending(sh) && netclient.device_tx_room() { more = true }
+            c += 1
+        }
     }
+    let mut c: u64 = 0
+    while c < n { if moved & (1u64 << c) != 0 { let _ = sys.signal(server.S_DRV_PEERS + c) }; c += 1 }
 }
 
 /// デバイスを用意して、要求と割込みを待ち続ける
 pub fn run() -> i32 {
     let info = server.info()
     let sh = info.drv_shared_va
+    let n = if info.drv_clients == 0 { 1 } else { info.drv_clients }
+    // SAFETY: 起動時
+    unsafe { NCLIENTS = n }
     if info.drv_role != server.ROLE_DRIVER || sh == 0 {
         io.puts("devd: not configured as a device server (policy: driver = true)\n")
         return 1
@@ -117,7 +269,16 @@ pub fn run() -> i32 {
     blk.init_device()
     let tpm = kura_rt.tpm.init_device()
     let mac = if net { netclient.mac_raw() } else { [0u8; 6] }
-    drvshm.publish(sh, &mac, blk.sectors(), blk.flushes(), tpm)
+    let mut c: u64 = 0
+    while c < n {
+        let m = client_mac(&mac, c)
+        let mut k = 0usize
+        // SAFETY: 起動時
+        while k < 6 { unsafe { MACS[(c * 6) as usize + k] = m[k] }; k += 1 }
+        // ディスクと TPM は利用者 0 だけ
+        if c == 0 { drvshm.publish(region(c), &m, blk.sectors(), blk.flushes(), tpm) } else { drvshm.publish(region(c), &m, 0, false, false) }
+        c += 1
+    }
     if net {
         io.puts("devd: virtio-net up, mac ")
         io.puts(netclient.fmt_mac(&mac).as_str())
@@ -126,17 +287,30 @@ pub fn run() -> i32 {
             io.puts(format("{:x}", info.irq_vector).as_str())
             io.puts(")\n")
         } else { io.puts(" (polling)\n") }
+        if n > 1 {
+            io.puts("devd: serving ")
+            io.dec(n)
+            io.puts(" clients (")
+            c = 0
+            while c < n {
+                if c > 0 { io.puts(", ") }
+                io.puts(netclient.fmt_mac(&client_mac(&mac, c)).as_str())
+                c += 1
+            }
+            io.puts(")\n")
+        }
     }
     // 利用者が先に待っていれば起こす
-    let _ = sys.signal(server.S_DRV_PEER)
+    c = 0
+    while c < n { let _ = sys.signal(server.S_DRV_PEERS + c); c += 1 }
     let tick: u64 = if netclient.device_irq() { 100_000_000 } else { 1_000_000 }
     let mut seen_irq = false
     let mut r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
     loop {
         if r.err() == kura_abi.OK && r.label() != 0 {
-            // ディスクと TPM の要求（Call）
-            let res = if r.label() == drvshm.TPM_CMD { kura_rt.tpm.serve(sh, r.rdx) } else { blk.serve(sh, r.label(), r.rdx, r.r8) }
-            if net { service(sh) }
+            // ディスクと TPM の要求（Call）。利用者 0 のものだけ受ける
+            let res = if r.badge() != server.DRV_BADGE_CLIENT { kura_abi.E_PERMISSION_DENIED } else if r.label() == drvshm.TPM_CMD { kura_rt.tpm.serve(sh, r.rdx) } else { blk.serve(sh, r.label(), r.rdx, r.r8) }
+            if net { service() }
             let _ = sys.reply(server.S_REPLY, 0, 1, [res, 0, 0, 0])
             r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
             continue
@@ -146,7 +320,28 @@ pub fn run() -> i32 {
             seen_irq = true
             io.puts("devd: first interrupt from virtio-net\n")
         }
-        if net { service(sh) }
+        if net { service() }
         r = sys.recv_timeout(server.S_SERVICE, server.S_REPLY, tick)
     }
+}
+
+@test
+fn frames_go_to_the_client_with_their_mac() {
+    let base = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x56u8]
+    let mut macs = [0u8; 24]
+    let mut c: u64 = 0
+    while c < 3 { let m = client_mac(&base, c); let mut k = 0usize; while k < 6 { macs[(c * 6) as usize + k] = m[k]; k += 1 }; c += 1 }
+    assert(client_mac(&base, 0)[3] == 0x12u8 && client_mac(&base, 1)[3] != 0x12u8 && client_mac(&base, 1)[3] != client_mac(&base, 2)[3])
+    assert(client_mac(&base, 2)[0] & 3u8 == 2u8)
+    let mut f = [0u8; 60]
+    let m1 = client_mac(&base, 1)
+    let mut k = 0usize
+    while k < 6 { f[k] = m1[k]; k += 1 }
+    assert(receivers(&f, 3, &macs) == 2)
+    f[0] = 0xFFu8
+    assert(receivers(&f, 3, &macs) == 7)
+    f[0] = 0x02u8
+    f[5] = 0x99u8
+    assert(receivers(&f, 3, &macs) == 0)
+    assert(receivers(&[0u8; 10], 3, &macs) == 0)
 }

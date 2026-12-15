@@ -1,0 +1,51 @@
+# デバイスサーバ（devd）を 2 つのサーバで分け合う試験（tools/kura.py multi）。ua が利用者 0（ディスクと TPM も使う）、
+# ub が利用者 1（ネットワークだけ。MAC アドレスは devd が分ける）
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []
+
+[[server]]
+name = "devd"
+image = "devd.elf"
+priority = 190
+budget_us = 2000
+period_us = 10000
+memory_mib = 32
+heap_mib = 4
+stack_mib = 2
+initrd = true
+devices = true
+driver = true
+restart = "always"
+caps = []
+
+[[server]]
+name = "ua"
+image = "rtmulti.elf"
+priority = 100
+budget_us = 4000
+period_us = 10000
+memory_mib = 64
+heap_mib = 32
+stack_mib = 4
+initrd = true
+caps = [{ to = "devd", kind = "driver" }]
+
+[[server]]
+name = "ub"
+image = "rtmulti.elf"
+priority = 100
+budget_us = 4000
+period_us = 10000
+memory_mib = 64
+heap_mib = 32
+stack_mib = 4
+initrd = true
+caps = [{ to = "devd", kind = "driver" }]

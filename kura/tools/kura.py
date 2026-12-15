@@ -45,6 +45,10 @@ PROFILES = {
                 ["-netdev", "user,id=n0,hostfwd=udp::47100-:47100", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
     # IPv6 の試験（tests/net6/run.py が 2 台を仮想の Ethernet でつないで起動する）
     "net6": (BASE + [("rtnet6.elf", "apps/rtnet6")], [("policy.toml", "profiles/net6/policy.toml"), ("rtnet6.env", "profiles/net6/rtnet6.env")], 512, []),
+    # デバイスサーバを 2 つのサーバ（ua・ub、同じ rtmulti.elf）で分け合う（tools/kura.py multi）
+    "multi": (BASE + [("devd.elf", "apps/devd"), ("rtmulti.elf", "apps/rtmulti")],
+              [("policy.toml", "profiles/multi/policy.toml"), ("ua.env", "profiles/multi/ua.env"), ("ub.env", "profiles/multi/ub.env")], 512,
+              ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
     "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke"), ("rootfs/bin/rtchild", "apps/rtchild")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
                ("rootfs/etc/hello.txt", "profiles/smoke/hello.txt"), ("rootfs/etc/delete-me.txt", "profiles/smoke/hello.txt"),
@@ -86,8 +90,8 @@ def linux_test_bins():
 # build/<構成>-disk.img に作り、配置が変わらなければ作り直さない（KURA_DISK で別のファイル）。区画 1 は ESP（FAT32、ESP_MIB）で、
 # 起動のたびに build/esp の中身で書き直す（SYNC_ESP = False なら、Kura が ESP に書いたものを残す）。ディスクのない構成は
 # QEMU の fat:rw（build/esp をそのまま見せる）から起動する
-DISKS = {"smoke": 64, "tsumugi": 256}
-ESP_MIB = {"smoke": 64, "tsumugi": 128}
+DISKS = {"smoke": 64, "tsumugi": 256, "multi": 16}
+ESP_MIB = {"smoke": 64, "tsumugi": 128, "multi": 64}
 SYNC_ESP = True
 
 
@@ -543,7 +547,8 @@ def reset_tpm():
 TPM_PROC = None
 
 
-def qemu(timeout=120, extra=()):
+def qemu(timeout=120, extra=(), until=None):
+    """QEMU を動かし、終わる（until の文字列が出たら止める）まで待って (終了コード, 出力) を返す"""
     cmd = qemu_cmd(extra)
     tp = TPM_PROC
     start = time.time()
@@ -565,6 +570,11 @@ def qemu(timeout=120, extra=()):
             out += b
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
+            if until and until.encode() in out:
+                # 出力の残りを少し待ってから止める
+                time.sleep(1)
+                p.kill()
+                break
     finally:
         p.wait()
         timer.cancel()
@@ -801,6 +811,17 @@ def main():
             ok = ok and "RTSMOKE: PASS linux io_uring" in out
             ok = ok and "RTSMOKE: PASS linux dynamically linked program" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "multi":
+        # デバイスサーバの利用者が 2 つ：MAC の振り分け・中での切り替え・ディスクと TPM は利用者 0 だけ・送り元の偽装を捨てる
+        PROFILE = "multi"
+        build()
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "300")), until="MULTI: DONE")
+        out = re.sub(r"audit: #\d+[^\n]*\n", "", out)
+        ok = "MULTI: DONE" in out and "MULTI: FAIL" not in out and out.count("MULTI: PASS") >= 6
+        ok = ok and "devd: serving 2 clients" in out and "client 0 has the disk" in out
+        ok = ok and "devd: dropped a frame from client 1 with another source MAC" in out
+        print("\nkura: device server with two clients", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":
         # 永続ストレージ：新しい小さなディスクで 3 回起動する。毎回、前の起動で書いたものを確かめ、領域の切り替えも起こす
