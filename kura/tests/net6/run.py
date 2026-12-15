@@ -60,7 +60,7 @@ def main():
             x.dump()
         if m.group(1) != "PASS" or ms.group(1) != "true":
             sys.exit("kura: IPv6 test FAILED")
-        print("kura: IPv6 test PASSED (neighbor discovery, UDP, TCP 200 KB with loss and SACK, link-local, DAD, RA prefix and RDNSS, LAN broadcast discovery and ARP MAC between two Kura VMs)", flush=True)
+        print("kura: IPv6 test PASSED (neighbor discovery, UDP, TCP 200 KB with loss and SACK, timestamps and delayed ACK, link-local, DAD, RA prefix and RDNSS, LAN broadcast discovery and ARP MAC between two Kura VMs)", flush=True)
     finally:
         for x in (a, b):
             if x:

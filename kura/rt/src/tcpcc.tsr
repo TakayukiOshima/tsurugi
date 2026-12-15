@@ -17,6 +17,9 @@ pub const RTO_MAX: u64 = 4000000000
 const CLOCK_G: u64 = 1000000
 
 fn lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
+
+/// PAWS（RFC 7323 5.3）：タイムスタンプ val が覚えている recent より古いか（32 ビットで回る値として比べる）
+pub fn paws_old(val: u32, recent: u32) -> bool { lt(val, recent) }
 fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
 
 /// 確認応答を受けたあとにすること
@@ -84,7 +87,9 @@ impl Cong {
             return AckAction.RetransmitFirst
         }
         if self.cwnd < self.ssthresh {
-            self.cwnd += if acked < self.mss { acked } else { self.mss }
+            // スロースタート：確認されたバイト数だけ、1 つの ACK で 2 セグメントまで広げる（RFC 3465 の L = 2。
+            // 相手が遅延 ACK で 2 セグメントごとに確認しても、窓は 1 往復で 2 倍になる）
+            self.cwnd += if acked < 2 * self.mss { acked } else { 2 * self.mss }
         } else {
             let inc = self.mss * self.mss / self.cwnd
             self.cwnd += if inc == 0 { 1 } else { inc }
@@ -422,4 +427,11 @@ fn scoreboard_finds_holes_in_order() {
     let mut w = Scoreboard.new(base)
     w.update(base, base.wrapping_add(5000), &[(base.wrapping_add(2000), base.wrapping_add(3000))])
     assert(w.next_hole(base, 1000) == Some((base, 1000usize)))
+}
+
+@test
+fn paws_compares_wrapping_timestamps() {
+    assert(paws_old(99u32, 100u32) && !paws_old(100u32, 100u32) && !paws_old(101u32, 100u32))
+    // 2^32 を回った後の値は新しい
+    assert(!paws_old(5u32, 4294967290u32) && paws_old(4294967290u32, 5u32))
 }

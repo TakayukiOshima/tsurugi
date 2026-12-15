@@ -128,6 +128,23 @@ fn tcp_lossy(global: [16]u8, big: &Vec[u8], sack: bool) -> (bool, u64, String) {
     (ok, std.time.unix_ms() - t0, format("(dropped {}, sack connections {}, sack retransmits {} later holes {}, fast retransmits {}, timeouts {})", dr, sc, sr, sh, fr, to))
 }
 
+/// 失われるもののない TCP で big を送って返してもらい、タイムスタンプと遅延 ACK を確かめる：(正しく返ったか, 時間, 統計の文, 合格か)
+fn tcp_clean(global: [16]u8, big: &Vec[u8]) -> (bool, u64, String, bool) {
+    kura_rt.tcp.reset_stats()
+    let t0 = std.time.unix_ms()
+    let mut ok = false
+    match TcpStream.connect(&Addr.V6(SocketAddr6.new(global, 7001)), 5000) {
+        Some(c) => if c.write_all(big.as_slice()) { c.shutdown_write(); ok = c.read_to_end(60000).unwrap_or(Vec.new()) == *big },
+        None => {}
+    }
+    let ms = std.time.unix_ms() - t0
+    let (tc, tr, pw, din, acks, dl) = kura_rt.tcp.ts_stats()
+    let (_, _, _, _, to, _) = kura_rt.tcp.stats()
+    // タイムスタンプを使い、RTT を測り、PAWS で何も捨てず、ACK だけのセグメントは受け取ったデータのセグメントより十分少ない
+    let pass = ok && tc >= 1 && tr >= 10 && pw == 0 && din >= 100 && acks * 10 < din * 7
+    (ok, ms, format("(timestamps {} rtt samples {} paws drops {}, data segments in {} pure acks out {} by delayed-ack timer {}, timeouts {})", tc, tr, pw, din, acks, dl, to), pass)
+}
+
 fn client(peer_mac: [6]u8) {
     let global = eui([254u8, 192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
     let link = eui([254u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], peer_mac)
@@ -147,6 +164,8 @@ fn client(peer_mac: [6]u8) {
     let (sc, _, sh, _, _, dr) = kura_rt.tcp.stats()
     // SACK を使い、1 つの回復の中で先頭以外の欠けも送り直した
     let ok_sack = ok_plain && sc >= 1 && sh >= 1 && dr >= 10
+    let (ok_clean, ms_clean, st_clean, ok_ts) = tcp_clean(global, &big)
+    println("NET6: tcp without loss {} ms {} ok={}", ms_clean, st_clean, ok_clean)
     let ok_lan = lan_client(peer_mac)
     // DAD：相手のアドレスを付けようとすると重複と分かり、元のアドレスに戻る
     let mine = kura_rt.netclient.ipv6_address()
@@ -165,8 +184,8 @@ fn client(peer_mac: [6]u8) {
     let ds = kura_rt.dns.servers()
     let ok_ra = kura_rt.netclient.ipv6_address() == want && kura_rt.netclient.dad_state(&want) == 0u8 && ds.len() >= 2 && ds[0] == (dns, 53u16)
     println("NET6: ra ip6 {} rdnss {} first-dns {}", kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()), kura_rt.netclient.dns_servers().contains(&dns), if ds.is_empty() { String.from("-") } else { kura_rt.ip.fmt(&ds[0].0) })
-    println("NET6: udp={} link-local={} tcp(200000)={} sack={} lan+mac={} dad={} ra+rdnss={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_lan, ok_dad, ok_ra)
-    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_lan && ok_dad && ok_ra { "PASS" } else { "FAIL" })
+    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack={} lan+mac={} dad={} ra+rdnss={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra { "PASS" } else { "FAIL" })
 }
 
 fn main() {
