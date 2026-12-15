@@ -194,3 +194,41 @@ pub fn virtio(device_id: u16) -> Option[Virtio] {
     }
     Some(Virtio { common: va0 + caps[1].1, notify: va0 + caps[2].1, mult: mult, devcfg: va0 + caps[4].1, cfg: cfg, msix_cap: b.devs[i].msix_cap, msix_table: b.devs[i].msix_table })
 }
+
+/// クラスで見つけた PCI のデバイス（BAR0 を写したもの）
+pub struct PciDev { pub cfg: u64, pub bar: u64 }
+
+/// クラスコード（クラス << 16 | サブクラス << 8 | プログラミングインターフェース）のデバイスの BAR0 の先頭 pages ページを写す。
+/// まだ使っていない最初のもの。BAR0 は 32 ビットの窓のいちばん上（これまでに写したものより後ろ）に置き直す
+/// （デバイスのページは小さい順にしか写せないため）
+pub fn by_class(class: u32, pages: u64) -> Option[PciDev] {
+    if !dev.available() { return None }
+    let b = bus()
+    let mut idx: Option[usize] = None
+    let mut i = 0usize
+    while i < b.devs.len() { if !b.devs[i].used && r32(b.devs[i].cfg + 8) >> 8 == class { idx = Some(i); break }; i += 1 }
+    let i = idx?
+    b.devs[i].used = true
+    let cfg = b.devs[i].cfg
+    let v = r32(cfg + 0x10)
+    if v & 1u32 != 0u32 { return None }
+    let is64 = (v >> 1) & 3u32 == 2u32
+    let cmd = r16(cfg + 4)
+    w16(cfg + 4, cmd & !6u16)
+    let size = bar_size(cfg, 0x10)
+    if size == 0 { w16(cfg + 4, cmd); return None }
+    let base = (b.max_end + size - 1) & !(size - 1)
+    b.max_end = base + size
+    w32(cfg + 0x10, base as u32)
+    if is64 { w32(cfg + 0x14, 0u32) }
+    // メモリ空間とバスマスタを有効にし、INTx は使わない（ポーリング）
+    w16(cfg + 4, cmd | 6u16 | 1024u16)
+    let n = if pages * 4096 > size { size / 4096 } else { pages }
+    let mut va0 = 0u64
+    let mut j = 0u64
+    while j < n {
+        match dev.map_device_page(base + j * 4096) { Some((va, _)) => { if j == 0 { va0 = va } }, None => { io.puts("kura_rt: cannot map PCI BAR\n"); return None } }
+        j += 1
+    }
+    Some(PciDev { cfg: cfg, bar: va0 })
+}

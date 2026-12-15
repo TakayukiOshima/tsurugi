@@ -337,8 +337,12 @@ def qemu_cmd(extra=()):
         cmd += os.environ["KURA_QEMU_EXTRA"].split()
     img = disk_image()
     if img:
-        # OVMF は virtio-blk の ESP から \EFI\BOOT\BOOTX64.EFI を起動する
-        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img, "-device", "virtio-blk-pci,drive=d0,bootindex=0," + VIRTIO]
+        # OVMF は virtio-blk（KURA_DISK_IF=nvme なら NVMe）の ESP から \EFI\BOOT\BOOTX64.EFI を起動する
+        cmd += ["-drive", "file=%s,format=raw,if=none,id=d0" % img]
+        if os.environ.get("KURA_DISK_IF") == "nvme":
+            cmd += ["-device", "nvme,serial=kura0,drive=d0,bootindex=0"]
+        else:
+            cmd += ["-device", "virtio-blk-pci,drive=d0,bootindex=0," + VIRTIO]
     else:
         cmd += ["-drive", "format=raw,file=fat:rw:" + os.path.join(BUILD, "esp")]
     global TPM_PROC
@@ -781,6 +785,9 @@ def main():
         # 監査サーバの行がシリアルで RTSMOKE の行の途中に割り込むことがあるので、取り除いてから確かめる
         out = re.sub(r"audit: #\d+[^\n]*\n", "", out)
         ok = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
+        # NVMe で起動したなら、ディスクは NVMe のドライバが扱ったこと
+        if os.environ.get("KURA_DISK_IF") == "nvme":
+            ok = ok and "kura_rt: NVMe up" in out
         # IOMMU（既定で付ける）があれば、否定側の試験（登録していないページへの DMA が止まる）も行われたこと
         if iommu_args():
             ok = ok and "RTSMOKE: PASS iommu blocks device DMA" in out

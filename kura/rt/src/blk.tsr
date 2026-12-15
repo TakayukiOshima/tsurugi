@@ -1,5 +1,8 @@
-//! virtio-blk（PCI、virtio 1.0 の modern）のドライバ。1 本の待ち行列で、要求は 1 つずつ同期して処理する（ポーリング）。
-//! 読み書きは 512 バイトのセクタ単位。VIRTIO_BLK_F_FLUSH があれば flush でホストのディスクまで書かせる。
+//! ディスクのドライバ：virtio-blk（PCI、virtio 1.0 の modern）か、なければ NVMe（PCI のクラス 01:08:02、NVMe 1.x）。
+//! どちらも 1 本の待ち行列で、要求は 1 つずつ同期して処理する（ポーリング）。読み書きは 512 バイトのセクタ単位。
+//! virtio-blk は VIRTIO_BLK_F_FLUSH、NVMe は揮発性の書込みキャッシュ（Identify の VWC）があれば flush でディスクまで書かせる。
+//! NVMe：管理用の待ち行列で Identify（コントローラと名前空間 1）をして、I/O の完了・提出の待ち行列（1 番）を作る。
+//! データは DMA の領域の後ろ半分に置き、PRP（2 ページを超えるときは PRP の表）で指す。1 回の大きさは MDTS まで
 //! policy で caps に kind = "driver" を持つサーバでは、ディスクはデバイスサーバ（apps/devd）が扱い、ここからは
 //! Call（drvshm.BLK_*）で頼む。データは共有の領域（drvshm.tsr）を通す
 
@@ -14,7 +17,20 @@ const T_IN: u32 = 0
 const T_OUT: u32 = 1
 const T_FLUSH: u32 = 4
 
-struct Disk { shared: u64, common: u64, notify: u64, va: u64, pa: u64, sectors: u64, flush: bool, avail: u16, used: u16 }
+/// nv：NVMe の BAR0（0 なら virtio-blk）。db：ドアベルの間隔。sqt・cqh・ph：待ち行列（0 は管理用、1 は I/O）の提出の末尾・
+/// 完了の先頭・位相。max_io：1 回の要求の大きさの上限
+struct Disk { shared: u64, common: u64, notify: u64, va: u64, pa: u64, sectors: u64, flush: bool, avail: u16, used: u16,
+    nv: u64, db: u64, sqt: [2]u32, cqh: [2]u32, ph: [2]u32, cid: u16, max_io: usize }
+
+// NVMe の DMA の領域の配置（後ろ半分の MAX_IO からがデータ）
+const NV_ASQ: u64 = 0
+const NV_ACQ: u64 = 4096
+const NV_SQ: u64 = 8192
+const NV_CQ: u64 = 12288
+const NV_ID: u64 = 16384
+const NV_PRP: u64 = 20480
+/// 待ち行列の長さ（提出 64 × 64 バイト、完了 64 × 16 バイト）
+const NV_Q: u32 = 64
 
 static mut DISK: u64 = 0
 
@@ -36,7 +52,8 @@ pub fn init() {
         let sh = info.drv_shared_va
         if !kura_rt.drvshm.ready(sh) || kura_rt.drvshm.disk_sectors(sh) == 0 { return }
         let sectors = kura_rt.drvshm.disk_sectors(sh)
-        let d = Disk { shared: sh, common: 0, notify: 0, va: 0, pa: 0, sectors: sectors, flush: kura_rt.drvshm.disk_flush(sh), avail: 0, used: 0 }
+        let d = Disk { shared: sh, common: 0, notify: 0, va: 0, pa: 0, sectors: sectors, flush: kura_rt.drvshm.disk_flush(sh), avail: 0, used: 0,
+            nv: 0, db: 0, sqt: [0u32; 2], cqh: [0u32; 2], ph: [1u32; 2], cid: 0, max_io: MAX_IO }
         // SAFETY: 起動時に 1 回だけ
         unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
         io.puts("kura_rt: disk via device server, ")
@@ -48,9 +65,9 @@ pub fn init() {
     init_device()
 }
 
-/// virtio-blk を用意する（デバイスサーバと、devices = true のサーバ）
+/// virtio-blk か NVMe を用意する（デバイスサーバと、devices = true のサーバ）
 pub fn init_device() {
-    let v = match kura_rt.pci.virtio(4162u16) { Some(v) => v, None => return }
+    let v = match kura_rt.pci.virtio(4162u16) { Some(v) => v, None => { init_nvme(); return } }
     let common = v.common
     let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for virtio-blk\n"); return } }
     // 初期化（virtio 1.0 の 3.1.1）：VERSION_1 と、あれば FLUSH
@@ -80,12 +97,123 @@ pub fn init_device() {
     w16(common + 28, 1u16)
     w8(common + 20, 15u8)
     let sectors = r64(v.devcfg)
-    let d = Disk { shared: 0, common: common, notify: v.notify + off * (v.mult as u64), va: dva, pa: dpa, sectors: sectors, flush: flush, avail: 0, used: 0 }
+    let d = Disk { shared: 0, common: common, notify: v.notify + off * (v.mult as u64), va: dva, pa: dpa, sectors: sectors, flush: flush, avail: 0, used: 0,
+        nv: 0, db: 0, sqt: [0u32; 2], cqh: [0u32; 2], ph: [1u32; 2], cid: 0, max_io: MAX_IO }
     // SAFETY: 起動時に 1 回だけ
     unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
     io.puts("kura_rt: virtio-blk up, ")
     io.dec(sectors / 2048)
     io.puts(" MiB\n")
+}
+
+/// NVMe のコントローラを用意する
+fn init_nvme() {
+    let p = match kura_rt.pci.by_class(0x010802u32, 4) { Some(p) => p, None => return }
+    let bar = p.bar
+    let cap = r64(bar)
+    let mqes = (cap & 0xFFFF) as u32 + 1
+    let q = if mqes < NV_Q { mqes } else { NV_Q }
+    let db = 4u64 << ((cap >> 32) & 0xF)
+    // CAP.TO は 500 ms 単位
+    let to_ns = (((cap >> 24) & 0xFF) + 1) * 500000000
+    let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for NVMe\n"); return } }
+    // 止める（CC.EN = 0 で CSTS.RDY が 0 になるまで）
+    w32(bar + 0x14, 0u32)
+    if !nv_wait(bar, 0u32, to_ns) { io.puts("kura_rt: NVMe does not stop\n"); return }
+    let mut k = 0u64
+    while k < NV_PRP + 4096 { w32(dva + k, 0u32); k += 4 }
+    w32(bar + 0x24, ((q - 1) << 16) | (q - 1))
+    w64(bar + 0x28, dpa + NV_ASQ)
+    w64(bar + 0x30, dpa + NV_ACQ)
+    // 有効にする：NVM コマンドセット、4 KiB のページ、提出 64 バイト（2^6）・完了 16 バイト（2^4）
+    w32(bar + 0x14, 1u32 | (6u32 << 16) | (4u32 << 20))
+    if !nv_wait(bar, 1u32, to_ns) { io.puts("kura_rt: NVMe does not become ready\n"); return }
+    let mut d = Disk { shared: 0, common: 0, notify: 0, va: dva, pa: dpa, sectors: 0, flush: false, avail: 0, used: 0,
+        nv: bar, db: db, sqt: [0u32; 2], cqh: [0u32; 2], ph: [1u32; 2], cid: 0, max_io: MAX_IO }
+    // Identify：コントローラ（CNS 1）。MDTS（77）と VWC（525）
+    if !nv_cmd(&mut d, 0, [0x06u32, 0, 0, 0, 0, 0, (dpa + NV_ID) as u32, ((dpa + NV_ID) >> 32) as u32, 0, 0, 1, 0, 0, 0, 0, 0]) { io.puts("kura_rt: NVMe identify failed\n"); return }
+    let mdts = r8(dva + NV_ID + 77) as u64
+    d.flush = r8(dva + NV_ID + 525) & 1u8 != 0u8
+    if mdts != 0 && mdts < 9 && (4096usize << mdts) < MAX_IO { d.max_io = 4096usize << mdts }
+    // Identify：名前空間 1（CNS 0）。NSZE（0）と LBA の形式（FLBAS の LBAF の LBADS）
+    if !nv_cmd(&mut d, 0, [0x06u32, 1, 0, 0, 0, 0, (dpa + NV_ID) as u32, ((dpa + NV_ID) >> 32) as u32, 0, 0, 0, 0, 0, 0, 0, 0]) { io.puts("kura_rt: NVMe namespace 1 not found\n"); return }
+    let nsze = r64(dva + NV_ID)
+    let flbas = (r8(dva + NV_ID + 26) & 15u8) as u64
+    let lbads = (r32(dva + NV_ID + 128 + 4 * flbas) >> 16) & 255u32
+    if lbads != 9u32 { io.puts("kura_rt: NVMe namespace must use 512-byte blocks\n"); return }
+    // I/O の完了の待ち行列（1 番、連続、割込みなし）と提出の待ち行列（1 番、完了は 1 番へ）を作る
+    if !nv_cmd(&mut d, 0, [0x05u32, 0, 0, 0, 0, 0, (dpa + NV_CQ) as u32, ((dpa + NV_CQ) >> 32) as u32, 0, 0, ((q - 1) << 16) | 1, 1, 0, 0, 0, 0]) { io.puts("kura_rt: NVMe cannot create the completion queue\n"); return }
+    if !nv_cmd(&mut d, 0, [0x01u32, 0, 0, 0, 0, 0, (dpa + NV_SQ) as u32, ((dpa + NV_SQ) >> 32) as u32, 0, 0, ((q - 1) << 16) | 1, (1u32 << 16) | 1, 0, 0, 0, 0]) { io.puts("kura_rt: NVMe cannot create the submission queue\n"); return }
+    d.sectors = nsze
+    io.puts("kura_rt: NVMe up, ")
+    io.dec(nsze / 2048)
+    io.puts(" MiB\n")
+    // SAFETY: 起動時に 1 回だけ
+    unsafe { DISK = std.boxed.Box.into_raw(std.boxed.Box.new(d)) as u64 }
+}
+
+/// CSTS.RDY が rdy になるのを待つ（CSTS.CFS なら失敗）
+fn nv_wait(bar: u64, rdy: u32, to_ns: u64) -> bool {
+    let start = sys.time_ns()
+    loop {
+        let s = r32(bar + 0x1C)
+        if s & 2u32 != 0u32 { return false }
+        if s & 1u32 == rdy { return true }
+        if sys.time_ns() > start + to_ns { return false }
+    }
+}
+
+/// NVMe のコマンドを待ち行列 q（0 は管理用、1 は I/O）に出して、完了を待つ。状態 0 なら成功
+fn nv_cmd(d: &mut Disk, q: usize, c: [16]u32) -> bool {
+    let (sq, cq) = if q == 0 { (d.va + NV_ASQ, d.va + NV_ACQ) } else { (d.va + NV_SQ, d.va + NV_CQ) }
+    d.cid = d.cid.wrapping_add(1)
+    let e = sq + 64 * d.sqt[q] as u64
+    let mut k = 0u64
+    while k < 16 { w32(e + 4 * k, if k == 0 { c[0] | ((d.cid as u32) << 16) } else { c[k as usize] }); k += 1 }
+    d.sqt[q] = (d.sqt[q] + 1) % NV_Q
+    w32(d.nv + 0x1000 + (2 * q as u64) * d.db, d.sqt[q])
+    let ce = cq + 16 * d.cqh[q] as u64
+    let start = sys.time_ns()
+    while (r32(ce + 12) >> 16) & 1u32 != d.ph[q] {
+        if sys.time_ns() > start + 30000000000 { io.puts("kura_rt: NVMe timeout\n"); return false }
+    }
+    let status = (r32(ce + 12) >> 17) & 0x7FFFu32
+    d.cqh[q] += 1
+    if d.cqh[q] == NV_Q { d.cqh[q] = 0; d.ph[q] = d.ph[q] ^ 1u32 }
+    w32(d.nv + 0x1000 + (2 * q as u64 + 1) * d.db, d.cqh[q])
+    status == 0u32
+}
+
+/// NVMe の読み書き（opc 2 = Read、1 = Write）：データは物理アドレス data（4 KiB 境界）から len バイト
+fn nv_rw(d: &mut Disk, opc: u32, sector: u64, data: u64, len: u64) -> bool {
+    let pages = (len + 4095) / 4096
+    let prp2 = if pages <= 1 { 0 } else if pages == 2 { data + 4096 } else {
+        let mut i = 1u64
+        while i < pages { w64(d.va + NV_PRP + 8 * (i - 1), data + 4096 * i); i += 1 }
+        d.pa + NV_PRP
+    }
+    let nlb = (len / 512 - 1) as u32
+    nv_cmd(d, 1, [opc, 1, 0, 0, 0, 0, data as u32, (data >> 32) as u32, prp2 as u32, (prp2 >> 32) as u32, sector as u32, (sector >> 32) as u32, nlb, 0, 0, 0])
+}
+
+/// DMA の領域の後ろ半分の len バイトを読み書きする（どちらのドライバでも。NVMe は max_io ずつ）
+fn xfer(d: &mut Disk, write: bool, sector: u64, len: usize) -> bool {
+    if d.nv == 0 { return request(d, if write { T_OUT } else { T_IN }, sector, len, write) }
+    let mut off = 0usize
+    while off < len {
+        let n = if len - off > d.max_io { d.max_io } else { len - off }
+        let data = d.pa + (MAX_IO + off) as u64
+        if !nv_rw(d, if write { 1u32 } else { 2u32 }, sector + (off / 512) as u64, data, n as u64) { return false }
+        off += n
+    }
+    true
+}
+
+/// ディスクの書込みキャッシュを書き出す
+fn dev_flush(d: &mut Disk) -> bool {
+    if !d.flush { return true }
+    if d.nv != 0 { return nv_cmd(d, 1, [0u32, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    request(d, T_FLUSH, 0, 0, false)
 }
 
 /// 要求を 1 つ出して終わるのを待つ（ヘッダ・データ・状態の 3 つの記述子）。状態 0 なら成功
@@ -136,6 +264,15 @@ pub fn iommu_probe() -> Option[(bool, u8)] {
     let (va, pa) = kura_rt.dev.unregistered_page()?
     let mut i = 0u64
     while i < 512 { w8(va + i, 90u8); i += 1 }
+    if d.nv != 0 {
+        // NVMe：PRP1 だけが登録していないページを指す Read
+        // （QEMU は DMA が止められても完了を成功として返すことがあるので、結果はページの中身で判断する）
+        let _ = nv_rw(d, 2u32, 0, pa, 512)
+        let mut same = true
+        i = 0
+        while i < 512 { if r8(va + i) != 90u8 { same = false }; i += 1 }
+        return Some((same && differs, r8(d.nv + 0x1C)))
+    }
     let hdr = d.va + 4096
     w32(hdr, T_IN)
     w32(hdr + 4, 0u32)
@@ -175,16 +312,16 @@ pub fn serve(sh: u64, label: u64, sector: u64, count: u64) -> u64 {
     if len > kura_rt.drvshm.BLK_MAX as u64 || sector + count > d.sectors || sector + count < sector { return kura_abi.E_RANGE }
     let stage = sh + kura_rt.drvshm.BLK_DATA
     let ok = if label == kura_rt.drvshm.BLK_READ {
-        let r = request(d, T_IN, sector, len as usize, false)
+        let r = xfer(d, false, sector, len as usize)
         // SAFETY: どちらも len バイト以上ある（DMA の後ろ半分と共有の領域）
         if r { unsafe { std.intrinsics.copy_nonoverlapping((d.va + MAX_IO as u64) as *const u8, stage as *mut u8, len as usize) } }
         r
     } else if label == kura_rt.drvshm.BLK_WRITE {
         // SAFETY: 同上
         unsafe { std.intrinsics.copy_nonoverlapping(stage as *const u8, (d.va + MAX_IO as u64) as *mut u8, len as usize) }
-        request(d, T_OUT, sector, len as usize, true)
+        xfer(d, true, sector, len as usize)
     } else if label == kura_rt.drvshm.BLK_FLUSH {
-        if d.flush { request(d, T_FLUSH, 0, 0, false) } else { true }
+        dev_flush(d)
     } else { return kura_abi.E_ILLEGAL_OPERATION }
     if ok { kura_abi.OK } else { kura_abi.E_FAILED_LOOKUP }
 }
@@ -209,7 +346,7 @@ pub fn read(sector: u64, count: u64) -> Option[Vec[u8]] {
     let mut done = 0u64
     while done < count {
         let n = { let left = count - done; let m = (MAX_IO / 512) as u64; if left > m { m } else { left } }
-        if !request(d, T_IN, sector + done, (n * 512) as usize, false) { return None }
+        if !xfer(d, false, sector + done, (n * 512) as usize) { return None }
         let base = d.va + MAX_IO as u64
         // SAFETY: DMA の領域に n セクタ書かれた
         unsafe { out.extend_from_slice(std.intrinsics.slice_from_raw_parts(base as *const u8, (n * 512) as usize)) }
@@ -238,7 +375,7 @@ pub fn write(sector: u64, data: &[]u8) -> bool {
         let n = if data.len() - off > MAX_IO { MAX_IO } else { data.len() - off }
         // SAFETY: DMA の領域の後ろ半分は MAX_IO バイト
         unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr().add(off), (d.va + MAX_IO as u64) as *mut u8, n) }
-        if !request(d, T_OUT, sector + (off / 512) as u64, n, true) { return false }
+        if !xfer(d, true, sector + (off / 512) as u64, n) { return false }
         off += n
     }
     true
@@ -249,5 +386,5 @@ pub fn flush() -> bool {
     let d = match disk() { Some(d) => d, None => return false }
     if !d.flush { return true }
     if d.shared != 0 { return remote(kura_rt.drvshm.BLK_FLUSH, 0, 0) }
-    request(d, T_FLUSH, 0, 0, false)
+    dev_flush(d)
 }
