@@ -6,8 +6,12 @@
 // abort：abort()（SIGABRT で終わる）
 // spawn：子プロセス（posix_spawn とパイプ・標準入出力のつなぎ替え・ENOENT・vfork・FD_CLOEXEC・kill と waitpid）
 // exec：execve で自分を別のプログラム（child-exit 9）に替える
+// uring：io_uring（NOP・リンクした WRITE と READ・待つ READ・TIMEOUT・ASYNC_CANCEL・CLOSE、syscall を直接使う）
 // fork：fork（空間の写し：大域変数・ヒープ・スタック。子が書いても親は変わらない）とパイプ・waitpid、fork のあとの execve
 #include <dirent.h>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -378,6 +382,123 @@ static int spawn_test(void) {
     return piped && stdin_ok && enoent && vf && cloexec && killed && none ? 0 : 1;
 }
 
+struct uring {
+    int fd;
+    unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
+    struct io_uring_sqe *sqes;
+    struct io_uring_cqe *cqes;
+};
+
+static int uring_init(struct uring *u, unsigned entries) {
+    struct io_uring_params p;
+    memset(&p, 0, sizeof p);
+    u->fd = syscall(__NR_io_uring_setup, entries, &p);
+    if (u->fd < 0) return -1;
+    size_t sz = p.sq_off.array + p.sq_entries * 4;
+    size_t csz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    if (csz > sz) sz = csz;
+    char *r = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQ_RING);
+    char *q = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, IORING_OFF_SQES);
+    if (r == MAP_FAILED || q == MAP_FAILED || !(p.features & IORING_FEAT_SINGLE_MMAP)) return -1;
+    u->sq_head = (unsigned *)(r + p.sq_off.head);
+    u->sq_tail = (unsigned *)(r + p.sq_off.tail);
+    u->sq_mask = (unsigned *)(r + p.sq_off.ring_mask);
+    u->sq_array = (unsigned *)(r + p.sq_off.array);
+    u->cq_head = (unsigned *)(r + p.cq_off.head);
+    u->cq_tail = (unsigned *)(r + p.cq_off.tail);
+    u->cq_mask = (unsigned *)(r + p.cq_off.ring_mask);
+    u->cqes = (struct io_uring_cqe *)(r + p.cq_off.cqes);
+    u->sqes = (struct io_uring_sqe *)q;
+    return 0;
+}
+
+static struct io_uring_sqe *uring_sqe(struct uring *u) {
+    unsigned t = *u->sq_tail;
+    unsigned i = t & *u->sq_mask;
+    struct io_uring_sqe *e = &u->sqes[i];
+    memset(e, 0, sizeof *e);
+    u->sq_array[i] = i;
+    __atomic_store_n(u->sq_tail, t + 1, __ATOMIC_RELEASE);
+    return e;
+}
+
+static int uring_enter(struct uring *u, unsigned submit, unsigned wait) {
+    return syscall(__NR_io_uring_enter, u->fd, submit, wait, wait ? IORING_ENTER_GETEVENTS : 0, NULL, 0);
+}
+
+// 完了を 1 つ取る（なければ 0）
+static int uring_cqe(struct uring *u, unsigned long long *ud, int *res) {
+    unsigned h = *u->cq_head;
+    if (h == __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE)) return 0;
+    struct io_uring_cqe *c = &u->cqes[h & *u->cq_mask];
+    *ud = c->user_data;
+    *res = c->res;
+    __atomic_store_n(u->cq_head, h + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int uring_test(void) {
+    struct uring u;
+    if (uring_init(&u, 8) < 0) { printf("uring: setup failed errno=%d\n", errno); return 1; }
+    unsigned long long ud;
+    int res;
+    // NOP
+    struct io_uring_sqe *e = uring_sqe(&u);
+    e->opcode = IORING_OP_NOP;
+    e->user_data = 1;
+    int sub = uring_enter(&u, 1, 1);
+    int nop = sub == 1 && uring_cqe(&u, &ud, &res) && ud == 1 && res == 0;
+    // リンクした WRITE と READ（同じファイル、位置 0）
+    int f = open("uring.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char rb[32] = {0};
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_WRITE; e->fd = f; e->addr = (unsigned long)"hello uring"; e->len = 11; e->off = 0;
+    e->flags = IOSQE_IO_LINK; e->user_data = 2;
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ; e->fd = f; e->addr = (unsigned long)rb; e->len = sizeof rb - 1; e->off = 0; e->user_data = 3;
+    uring_enter(&u, 2, 2);
+    int got2 = 0, got3 = 0;
+    while (uring_cqe(&u, &ud, &res)) { if (ud == 2 && res == 11) got2 = 1; if (ud == 3 && res == 11) got3 = 1; }
+    int link = got2 && got3 && strcmp(rb, "hello uring") == 0;
+    // パイプの READ は書かれるまで待つ（完了はあとで届く）
+    int pp[2];
+    pipe(pp);
+    char pb[16] = {0};
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ; e->fd = pp[0]; e->addr = (unsigned long)pb; e->len = sizeof pb - 1; e->off = -1; e->user_data = 4;
+    uring_enter(&u, 1, 0);
+    int early = uring_cqe(&u, &ud, &res);
+    write(pp[1], "ping", 4);
+    uring_enter(&u, 0, 1);
+    int pipe_ok = !early && uring_cqe(&u, &ud, &res) && ud == 4 && res == 4 && strcmp(pb, "ping") == 0;
+    // TIMEOUT（50 ms で -ETIME）
+    struct __kernel_timespec ts = {0, 50000000};
+    long t0 = now_ms();
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_TIMEOUT; e->addr = (unsigned long)&ts; e->len = 1; e->user_data = 5;
+    uring_enter(&u, 1, 1);
+    long dt = now_ms() - t0;
+    int timeout = uring_cqe(&u, &ud, &res) && ud == 5 && res == -ETIME && dt >= 40;
+    // 待っている POLL_ADD を ASYNC_CANCEL で取り消す
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_POLL_ADD; e->fd = pp[0]; e->poll32_events = POLLIN; e->user_data = 6;
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_ASYNC_CANCEL; e->addr = 6; e->user_data = 7;
+    uring_enter(&u, 2, 2);
+    int c6 = 0, c7 = 0;
+    while (uring_cqe(&u, &ud, &res)) { if (ud == 6 && res == -ECANCELED) c6 = 1; if (ud == 7 && res == 0) c7 = 1; }
+    int cancel = c6 && c7;
+    // CLOSE
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_CLOSE; e->fd = f; e->user_data = 8;
+    uring_enter(&u, 1, 1);
+    int close_ok = uring_cqe(&u, &ud, &res) && ud == 8 && res == 0 && fcntl(f, F_GETFD) == -1 && errno == EBADF;
+    close(u.fd);
+    unlink("uring.txt");
+    printf("uring: nop=%d link=%d pipe=%d timeout=%d cancel=%d close=%d\n", nop, link, pipe_ok, timeout, cancel, close_ok);
+    return nop && link && pipe_ok && timeout && cancel && close_ok ? 0 : 1;
+}
+
 static int fork_global = 42;
 
 static int fork_test(void) {
@@ -450,6 +571,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strncmp(argv[1], "child-", 6) == 0) return child(argc, argv);
     if (argc > 1 && strcmp(argv[1], "spawn") == 0) return spawn_test();
     if (argc > 1 && strcmp(argv[1], "fork") == 0) return fork_test();
+    if (argc > 1 && strcmp(argv[1], "uring") == 0) return uring_test();
     if (argc > 1 && strcmp(argv[1], "exec") == 0) {
         printf("before exec\n");
         fflush(stdout);

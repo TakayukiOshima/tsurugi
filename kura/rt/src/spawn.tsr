@@ -555,6 +555,8 @@ impl Running {
                 continue
             }
             let mut busy = false
+            // io_uring の待っている操作を進める（完了は非同期に CQ に入る）
+            let ur_busy = match &mut self.lx { Some(p) => p.poll_urings(&mut self.proxy), None => false }
             // alarm（SIGALRM）の期限も起きる時刻に入れる
             let mut wake_at = match &mut self.lx { Some(p) => p.tick(), None => 0 }
             let n = match &self.lx { Some(p) => p.th.len(), None => 0 }
@@ -585,7 +587,7 @@ impl Running {
             let mut wait = if left < cap { left } else { cap }
             if busy { wait = 0 }
             // 子プロセスがあれば、その syscall にも答えるため長く待たない
-            if kids_busy && wait > 200000 { wait = 200000 }
+            if (kids_busy || ur_busy) && wait > 200000 { wait = 200000 }
             if wake_at != 0 { let w = if wake_at > now { wake_at - now } else { 0 }; if w < wait { wait = w } }
             let r = if rep == 0 { sys.Regs.new(0, 0, 0) } else if wait == 0 { sys.nbrecv(self.ep, rep) } else { sys.recv_timeout(self.ep, rep, wait) }
             if rep == 0 || r.err() != kura_abi.OK {

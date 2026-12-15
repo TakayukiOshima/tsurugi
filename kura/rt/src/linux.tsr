@@ -27,6 +27,7 @@
 //! それが終わるのを待ち、同じ終了コードで終わる（区画が空いていなければ、自分の区画を譲ってから起こす）。
 //! fork は別の区画に空間をまるごと写した子を作る（写した Frame の中身を親の窓から子の窓へ写し、呼んだスレッドの文脈を
 //! rax = 0 で子に入れる）。MAP_SHARED の無名の写像も写しになる（共有しない）。io_uring はまだない（-ENOSYS）。
+//! io_uring：io_uring_setup・io_uring_enter（SQPOLL なし）。操作はふだんの syscall の処理で行い、待つものは親が試し直す。
 //! 動的リンク：PT_INTERP の ld.so をライブラリの領域（LIB_BASE から）に読み込んでそこから始め（AT_BASE・AT_ENTRY）、
 //! ld.so が写す共有ライブラリ（ELF のファイルの mmap・実行できる mmap・領域の中への MAP_FIXED）は 4 KiB のページごとに
 //! 権限を持つ（mprotect で変わる。W^X）。書けないページは親の窓を持たず、syscall が読むための中身の写しを持つ。
@@ -122,6 +123,17 @@ const K_EPOLL: u8 = 7
 const K_NULL: u8 = 8
 const K_RANDOM: u8 = 9
 const K_PIPE: u8 = 10
+/// io_uring（pfd は Proc.urs の番号）
+const K_URING: u8 = 11
+const ETIME: i64 = 62
+const ECANCELED: i64 = 125
+/// io_uring のリングの配置（io_uring_params の sq_off・cq_off で知らせる。SQ と CQ は 1 つの写像）
+const UR_SQ_HEAD: u64 = 0
+const UR_SQ_TAIL: u64 = 4
+const UR_CQ_HEAD: u64 = 32
+const UR_CQ_TAIL: u64 = 36
+const UR_CQ_OVERFLOW: u64 = 48
+const UR_SQ_ARRAY: u64 = 64
 /// パイプにためる上限
 const PIPE_MAX: usize = 65536
 
@@ -237,6 +249,13 @@ pub struct ForkSrc {
     lib_next: u64
 }
 
+/// io_uring の待っている操作（SQE から読んだもの）。chain は IOSQE_IO_LINK でつないだ組（0 は無し）
+@derive(Clone, Copy)
+struct UrOp { ud: u64, op: u8, flags: u8, fd: i32, off: u64, addr: u64, len: u32, rw: u32, chain: u64, deadline: u64, count: u64, base: u64 }
+
+/// io_uring のインスタンス：リング（ゲストの無名の写像）と SQE の配列、待っている操作、CQ に入りきらなかった完了
+struct Ur { ring: u64, sqes: u64, ents: u32, cents: u32, cqes: u64, ops: Vec[UrOp], over: Vec[(u64, i32)], done: u64, next_chain: u64, open_chain: u64, live: bool }
+
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
 /// （Gone：このスレッドが終わった。返信しない）
 pub enum Act { Ret(i64), Block, Exit(i32), Gone }
@@ -270,6 +289,10 @@ pub struct Thr {
     vwait: u64
     /// vfork の親が止まっている間の文脈（子が execve するか終わったら、rax = 子の番号にして戻す）
     vctx: Option[[82]u64]
+    /// io_uring_enter で待っているとき：その fd・出した数・期限（IORING_ENTER_EXT_ARG）
+    ur_fd: i64
+    ur_n: i64
+    ur_dl: u64
 }
 
 impl Thr {
@@ -279,7 +302,7 @@ impl Thr {
 
 fn thr(tid: u64, tcb: u64) -> Thr {
     Thr { tid: tid, tcb: tcb, reply: 0, pending: None, deadline: 0, fs_base: 0, fwait: 0, fbits: 0, fwoken: false, clear_tid: 0, alive: true,
-        mask: 0, spend: 0, susp: None, ss_sp: 0, ss_size: 0, vfk: None, vwait: 0, vctx: None }
+        mask: 0, spend: 0, susp: None, ss_sp: 0, ss_size: 0, vfk: None, vwait: 0, vctx: None, ur_fd: -1, ur_n: 0, ur_dl: 0 }
 }
 
 /// スレッドを作るのに要るもの（spawn.tsr が渡す）：子の CSpace・IPC バッファ（すべてのスレッドで同じ Frame）、
@@ -307,6 +330,8 @@ pub struct Proc {
     maps: Vec[(u64, u64, u64)]
     /// execve で自分の区画を次のプログラムに譲った（スレッド・Endpoint などはもうない）
     pub released: bool
+    /// io_uring
+    urs: Vec[Ur]
     /// ライブラリの領域のページと、次に割り当てる番地
     pages: Vec[Pg]
     lib_next: u64
@@ -390,7 +415,7 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit], fork: Option[ForkSrc]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
-        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
             // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
@@ -906,6 +931,13 @@ impl Proc {
         let anon = flags & 0x20 != 0
         let fixed = flags & 0x10 != 0
         let lazy = anon && prot == 0
+        // io_uring のリングと SQE（setup で取った範囲をそのまま返す）
+        if !anon && fd >= 0 && (fd as usize) < self.fds.len() && self.fds[fd as usize].kind == K_URING {
+            let u = &self.urs[self.fds[fd as usize].pfd as usize]
+            if off == 0 || off == 0x8000000 { return if n <= align_up(u.cqes + 16 * u.cents as u64, 4096) { u.ring as i64 } else { -EINVAL } }
+            if off == 0x10000000 { return if n <= align_up(64 * u.ents as u64, 4096) { u.sqes as i64 } else { -EINVAL } }
+            return -EINVAL
+        }
         // ライブラリの領域（4 KiB のページごとの権限）：その中への MAP_FIXED、実行できる写像、ELF のファイルの写像（ld.so）
         let elf_file = !anon && fd >= 0 && (fd as usize) < self.fds.len() && self.fds[fd as usize].kind == K_FILE && self.fds[fd as usize].data.len() >= 4 && self.fds[fd as usize].data[0] == 0x7fu8 && self.fds[fd as usize].data[1] == 0x45u8 && self.fds[fd as usize].data[2] == 0x4cu8 && self.fds[fd as usize].data[3] == 0x46u8
         if (fixed && addr >= LIB_BASE && addr < LIB_END) || (!fixed && (prot & 4 != 0 || elf_file)) {
@@ -1105,6 +1137,14 @@ impl Proc {
             }
         }
         if self.fds[i].kind == K_PIPE { pipe_ref(&self.fds[i], -1) }
+        if self.fds[i].kind == K_URING {
+            // dup した fd がほかになければ、待っている操作を捨てる
+            let u = self.fds[i].pfd
+            let mut others = false
+            let mut k = 0usize
+            while k < self.fds.len() { if k != i && self.fds[k].kind == K_URING && self.fds[k].pfd == u { others = true }; k += 1 }
+            if !others { self.urs[u as usize].live = false; self.urs[u as usize].ops = Vec.new() }
+        }
         self.fds[i] = f_new(K_FREE)
         0
     }
@@ -1360,6 +1400,12 @@ impl Proc {
             return (p[6] as u32) & (events | 24)
         }
         if f.kind == K_EPOLL { return 0 }
+        if f.kind == K_URING {
+            let u = &self.urs[f.pfd as usize]
+            let h = self.rd32(u.ring + UR_CQ_HEAD).unwrap_or(0)
+            let t = self.rd32(u.ring + UR_CQ_TAIL).unwrap_or(0)
+            return if h != t { events & 1 } else { 0 }
+        }
         if f.kind == K_PIPE {
             let p = &pipes().v[f.pfd as usize]
             if f.write { return (if p.buf.len() < PIPE_MAX { events & 4 } else { 0 }) | (if p.readers == 0 { 8 } else { 0 }) }
@@ -1530,7 +1576,7 @@ impl Proc {
         cctx[17] = stack
         // fd の表の写し（ソケット・epoll は親のものなので渡さない）
         let mut fds = Vec.new()
-        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
+        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
         let mut t = thr(pid, tcb)
         t.fs_base = fs
         t.mask = self.th[c].mask
@@ -1568,7 +1614,7 @@ impl Proc {
         if stack != 0 { cctx[17] = stack }
         let pid = new_id()
         let mut fds = Vec.new()
-        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
+        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
         let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: self.pid }
         let src = ForkSrc { maps: self.maps.clone(), mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
             mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
@@ -1691,7 +1737,7 @@ impl Proc {
         let pid = if vf { self.th[c].tid } else { new_id() }
         // 受け継ぐ fd（FD_CLOEXEC のもの・ソケット・epoll は閉じる）
         let mut fds = Vec.new()
-        for f in self.fds.iter() { fds.push(if f.cloexec || f.kind == K_SOCK || f.kind == K_EPOLL { f_new(K_FREE) } else { f_dup(f, false) }) }
+        for f in self.fds.iter() { fds.push(if f.cloexec || f.kind == K_SOCK || f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, false) }) }
         let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: if vf { self.pid } else { self.ppid } }
         let now = sys.time_ns()
         let left_ms = if self.end_ns > now { (self.end_ns - now) / 1000000 } else { 1 }
@@ -1789,6 +1835,272 @@ impl Proc {
             }
         }
         -ESRCH
+    }
+
+    // ---------------- io_uring ----------------
+    // SQPOLL はなく、io_uring_enter で SQE を受け取る。操作はふだんの syscall の処理で行い、待つもの（パイプ・ソケット・
+    // POLL_ADD・TIMEOUT）は待たせておいて、次の io_uring_enter と親の poll のたびに試し直す（完了は非同期に CQ に入る）。
+    // 対応する操作：NOP・READ・WRITE・READV・WRITEV・FSYNC・OPENAT・CLOSE・SEND・RECV・ACCEPT・CONNECT・POLL_ADD・
+    // POLL_REMOVE・TIMEOUT・TIMEOUT_REMOVE・ASYNC_CANCEL。IOSQE_IO_LINK・IOSQE_IO_HARDLINK の順序と取消しも守る
+
+    fn ur_setup(&mut self, entries: u64, pa: u64) -> i64 {
+        let flags = match self.rd32(pa + 8) { Some(v) => v as u64, None => return -EFAULT }
+        // SQPOLL・IOPOLL・ATTACH_WQ・R_DISABLED・SQE128・CQE32・NO_MMAP はない
+        if flags & (1u64 | 2 | 32 | 64 | 1024 | 2048 | 16384) != 0 { return -EINVAL }
+        if entries == 0 || (entries > 4096 && flags & 16 == 0) { return -EINVAL }
+        let mut e = 1u64
+        while e < entries && e < 4096 { e *= 2 }
+        let mut ce = 2 * e
+        if flags & 8 != 0 {
+            let want = self.rd32(pa + 4).unwrap_or(0) as u64
+            if want == 0 || (want > 8192 && flags & 16 == 0) { return -EINVAL }
+            ce = 1
+            while ce < want && ce < 8192 { ce *= 2 }
+            if ce < e { ce = e }
+        }
+        let cqes = align_up(UR_SQ_ARRAY + 4 * e, 64)
+        let size = cqes + 16 * ce
+        let ring = self.sys_mmap(0, size, 3, 0x22, -1, 0)
+        if ring < 0 { return ring }
+        let sq = self.sys_mmap(0, 64 * e, 3, 0x22, -1, 0)
+        if sq < 0 { return sq }
+        let r = ring as u64
+        self.zero(r, size)
+        let _ = self.wr32(r + 8, (e - 1) as u32)
+        let _ = self.wr32(r + 12, e as u32)
+        let _ = self.wr32(r + 40, (ce - 1) as u32)
+        let _ = self.wr32(r + 44, ce as u32)
+        // io_uring_params：数・features（SINGLE_MMAP・NODROP・SUBMIT_STABLE・RW_CUR_POS）・sq_off・cq_off
+        let mut p = Vec.new()
+        for v in [e as u32, ce as u32, flags as u32, 0u32, 0u32, 1u32 | 2 | 4 | 8, 0u32, 0u32, 0u32, 0u32].iter() { p.extend_from_slice(&le32(*v)) }
+        for v in [0u32, 4, 8, 12, 16, 20, UR_SQ_ARRAY as u32, 0, 0, 0].iter() { p.extend_from_slice(&le32(*v)) }
+        for v in [32u32, 36, 40, 44, 48, cqes as u32, 52, 0, 0, 0].iter() { p.extend_from_slice(&le32(*v)) }
+        if !self.wr(pa, p.as_slice()) { return -EFAULT }
+        let id = self.urs.len()
+        self.urs.push(Ur { ring: r, sqes: sq as u64, ents: e as u32, cents: ce as u32, cqes: cqes, ops: Vec.new(), over: Vec.new(), done: 0, next_chain: 1, open_chain: 0, live: true })
+        let mut f = f_new(K_URING)
+        f.pfd = id as i32
+        f.cloexec = true
+        let fd = self.alloc_fd(f, 0)
+        if fd < 0 { self.urs[id].live = false }
+        fd
+    }
+
+    fn ur_of(&self, fd: u64) -> Option[usize] {
+        let i = self.fdi(fd)?
+        if self.fds[i].kind != K_URING { return None }
+        Some(self.fds[i].pfd as usize)
+    }
+
+    /// io_uring_enter：SQE を受け取り、行えるものを行い、GETEVENTS なら CQ に min_complete 個たまるまで待つ
+    fn ur_enter(&mut self, fd: u64, to_submit: u64, min_complete: u64, flags: u64, arg: u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        let c = self.cur
+        let u = match self.ur_of(fd) { Some(u) => u, None => return Act.Ret(-EBADF) }
+        let retry = self.th[c].pending.is_some() && self.th[c].ur_fd == fd as i64
+        if !retry {
+            let n = self.ur_submit(u, to_submit)
+            self.th[c].ur_fd = fd as i64
+            self.th[c].ur_n = n
+            self.th[c].ur_dl = 0
+            // IORING_ENTER_EXT_ARG：io_uring_getevents_arg の期限（__kernel_timespec、相対）
+            if flags & 8 != 0 && arg != 0 {
+                let tsp = self.rd64(arg + 16).unwrap_or(0)
+                if tsp != 0 {
+                    let sec = self.rd64(tsp).unwrap_or(0)
+                    let nsec = self.rd64(tsp + 8).unwrap_or(0)
+                    self.th[c].ur_dl = sys.time_ns() + sec * 1000000000 + nsec
+                }
+            }
+        }
+        self.ur_run(u, proxy)
+        let n = self.th[c].ur_n
+        if flags & 1 != 0 && min_complete > 0 && self.ur_ready(u) < min_complete && !self.urs[u].ops.is_empty() {
+            let dl = self.th[c].ur_dl
+            if dl == 0 || sys.time_ns() < dl { return Act.Block }
+            self.th[c].ur_fd = -1
+            return Act.Ret(if n > 0 { n } else { -ETIME })
+        }
+        self.th[c].ur_fd = -1
+        Act.Ret(n)
+    }
+
+    /// CQ にたまっている数
+    fn ur_ready(&self, u: usize) -> u64 {
+        let r = self.urs[u].ring
+        let h = self.rd32(r + UR_CQ_HEAD).unwrap_or(0)
+        let t = self.rd32(r + UR_CQ_TAIL).unwrap_or(0)
+        t.wrapping_sub(h) as u64
+    }
+
+    /// SQ から n 個まで受け取る（受け取った数）
+    fn ur_submit(&mut self, u: usize, n: u64) -> i64 {
+        let r = self.urs[u].ring
+        let mask = self.urs[u].ents - 1
+        let mut head = self.rd32(r + UR_SQ_HEAD).unwrap_or(0)
+        let tail = self.rd32(r + UR_SQ_TAIL).unwrap_or(0)
+        let mut k = 0u64
+        while k < n && head != tail {
+            let idx = self.rd32(r + UR_SQ_ARRAY + 4 * (head & mask) as u64).unwrap_or(0xFFFF_FFFF)
+            head = head.wrapping_add(1)
+            k += 1
+            if idx >= self.urs[u].ents { let d = self.rd32(r + 20).unwrap_or(0); let _ = self.wr32(r + 20, d + 1); continue }
+            let q = match self.rd(self.urs[u].sqes + 64 * idx as u64, 64) { Some(q) => q, None => continue }
+            let g64 = |o: usize| -> u64 { let mut v = 0u64; let mut j = 0usize; while j < 8 { v = v | ((q[o + j] as u64) << (8 * j as u64)); j += 1 }; v }
+            let g32 = |o: usize| -> u32 { (q[o] as u32) | ((q[o + 1] as u32) << 8) | ((q[o + 2] as u32) << 16) | ((q[o + 3] as u32) << 24) }
+            let mut op = UrOp { ud: g64(32), op: q[0], flags: q[1], fd: g32(4) as i32, off: g64(8), addr: g64(16), len: g32(24), rw: g32(28), chain: 0, deadline: 0, count: 0, base: 0 }
+            let link = op.flags & (4u8 | 8) != 0
+            let mut ch = self.urs[u].open_chain
+            if ch == 0 && link { ch = self.urs[u].next_chain; self.urs[u].next_chain += 1 }
+            op.chain = ch
+            self.urs[u].open_chain = if link { ch } else { 0 }
+            if op.op == 11u8 {
+                // TIMEOUT：addr の __kernel_timespec（rw の 1 は絶対時刻）。off 個の完了でも終わる
+                let sec = self.rd64(op.addr).unwrap_or(0)
+                let nsec = self.rd64(op.addr + 8).unwrap_or(0)
+                let t = sec * 1000000000 + nsec
+                op.deadline = if op.rw & 1 != 0 { t } else { sys.time_ns() + t }
+                op.count = op.off
+                op.base = self.urs[u].done
+            }
+            self.urs[u].ops.push(op)
+        }
+        let _ = self.wr32(r + UR_SQ_HEAD, head)
+        k as i64
+    }
+
+    /// CQ に完了を入れる（いっぱいなら取っておき、空いたら順に入れる）
+    fn ur_post(&mut self, u: usize, ud: u64, res: i32) {
+        self.urs[u].over.push((ud, res))
+        self.ur_flush(u)
+    }
+
+    fn ur_flush(&mut self, u: usize) {
+        let r = self.urs[u].ring
+        while !self.urs[u].over.is_empty() {
+            let h = self.rd32(r + UR_CQ_HEAD).unwrap_or(0)
+            let t = self.rd32(r + UR_CQ_TAIL).unwrap_or(0)
+            if t.wrapping_sub(h) >= self.urs[u].cents { return }
+            let (ud, res) = self.urs[u].over.remove(0)
+            let at = r + self.urs[u].cqes + 16 * (t & (self.urs[u].cents - 1)) as u64
+            let _ = self.wr64(at, ud)
+            let _ = self.wr32(at + 8, res as u32)
+            let _ = self.wr32(at + 12, 0)
+            let _ = self.wr32(r + UR_CQ_TAIL, t.wrapping_add(1))
+            self.urs[u].done += 1
+        }
+    }
+
+    /// 待っている操作を行えるだけ行う（同じ組では前のものが終わってから）
+    fn ur_run(&mut self, u: usize, proxy: &mut kura_rt.spawn.NetProxy) {
+        self.ur_flush(u)
+        let mut rounds = 0
+        loop {
+            let mut progressed = false
+            let mut k = 0usize
+            while k < self.urs[u].ops.len() {
+                let ch = self.urs[u].ops[k].chain
+                let mut first = true
+                if ch != 0 { let mut j = 0usize; while j < k { if self.urs[u].ops[j].chain == ch { first = false; break }; j += 1 } }
+                if !first { k += 1; continue }
+                let op = self.urs[u].ops[k]
+                let res = if op.op == 7u8 || op.op == 12u8 || op.op == 14u8 { Some(self.ur_cancel(u, k, op.addr)) } else { self.ur_do(u, &op, proxy) }
+                match res {
+                    Some(v) => {
+                        // 取消しで並びが変わっているかもしれないので、この操作を探して外す
+                        let mut j = 0usize
+                        while j < self.urs[u].ops.len() { if self.urs[u].ops[j].ud == op.ud && self.urs[u].ops[j].op == op.op && self.urs[u].ops[j].chain == op.chain { let _ = self.urs[u].ops.remove(j); break }; j += 1 }
+                        self.ur_post(u, op.ud, v)
+                        // IOSQE_IO_LINK（HARDLINK でない）の組は、失敗したら残りを取り消す
+                        if v < 0 && ch != 0 && op.flags & 8 == 0 { self.ur_drop_chain(u, ch) }
+                        progressed = true
+                    }
+                    None => k += 1,
+                }
+            }
+            rounds += 1
+            if !progressed || rounds > 64 { break }
+        }
+    }
+
+    fn ur_drop_chain(&mut self, u: usize, ch: u64) {
+        let mut j = 0usize
+        while j < self.urs[u].ops.len() {
+            if self.urs[u].ops[j].chain == ch { let o = self.urs[u].ops.remove(j); self.ur_post(u, o.ud, -ECANCELED as i32) } else { j += 1 }
+        }
+    }
+
+    /// ASYNC_CANCEL・POLL_REMOVE・TIMEOUT_REMOVE：user_data が target の操作を取り消す
+    fn ur_cancel(&mut self, u: usize, me: usize, target: u64) -> i32 {
+        let mut j = 0usize
+        while j < self.urs[u].ops.len() {
+            if j != me && self.urs[u].ops[j].ud == target {
+                let o = self.urs[u].ops.remove(j)
+                self.ur_post(u, o.ud, -ECANCELED as i32)
+                return 0
+            }
+            j += 1
+        }
+        -ENOENT as i32
+    }
+
+    /// 1 つの操作を行う：Some(結果)、待つなら None
+    fn ur_do(&mut self, u: usize, op: &UrOp, proxy: &mut kura_rt.spawn.NetProxy) -> Option[i32] {
+        let fd = op.fd as i64 as u64
+        let cur = 0xFFFF_FFFF_FFFF_FFFFu64
+        let seekable = op.fd >= 0 && (op.fd as usize) < self.fds.len() && self.fds[op.fd as usize].kind == K_FILE
+        let mr: [9]u64 = match op.op {
+            0u8 => return Some(0),
+            22u8 => if op.off == cur || !seekable { [0, fd, op.addr, op.len as u64, 0, 0, 0, 0, 0] } else { [17, fd, op.addr, op.len as u64, op.off, 0, 0, 0, 0] },
+            23u8 => if op.off == cur || !seekable { [1, fd, op.addr, op.len as u64, 0, 0, 0, 0, 0] } else { [18, fd, op.addr, op.len as u64, op.off, 0, 0, 0, 0] },
+            1u8 | 2u8 => {
+                let nr = if op.op == 1u8 { 19u64 } else { 20u64 }
+                if op.off == cur || !seekable { [nr, fd, op.addr, op.len as u64, 0, 0, 0, 0, 0] } else {
+                    // 位置を指定した readv・writev：位置を動かして行い、元に戻す
+                    let i = op.fd as usize
+                    let save = self.fds[i].pos
+                    self.fds[i].pos = op.off
+                    let a = self.syscall([nr, fd, op.addr, op.len as u64, 0, 0, 0, 0, 0], proxy)
+                    if op.fd as usize >= self.fds.len() { return Some(-EBADF as i32) }
+                    self.fds[i].pos = save
+                    return match a { Act.Ret(v) => Some(v as i32), _ => Some(-EINVAL as i32) }
+                }
+            }
+            3u8 => [74, fd, 0, 0, 0, 0, 0, 0, 0],
+            18u8 => [257, fd, op.addr, op.rw as u64, op.len as u64, 0, 0, 0, 0],
+            19u8 => [3, fd, 0, 0, 0, 0, 0, 0, 0],
+            26u8 => [44, fd, op.addr, op.len as u64, op.rw as u64, 0, 0, 0, 0],
+            27u8 => [45, fd, op.addr, op.len as u64, op.rw as u64, 0, 0, 0, 0],
+            13u8 => [288, fd, op.addr, op.off, op.rw as u64, 0, 0, 0, 0],
+            16u8 => [42, fd, op.addr, op.off, 0, 0, 0, 0, 0],
+            6u8 => {
+                let r = self.ready(op.fd, (op.rw & 0xFFFF) | 24)
+                return if r != 0 { Some(r as i32) } else { None }
+            }
+            11u8 => {
+                if op.count > 0 && self.urs[u].done - op.base >= op.count { return Some(0) }
+                return if sys.time_ns() >= op.deadline { Some(-ETIME as i32) } else { None }
+            }
+            _ => return Some(-EINVAL as i32),
+        }
+        match self.syscall(mr, proxy) {
+            Act.Ret(v) => if v == -EAGAIN { None } else { Some(v as i32) },
+            Act.Block => None,
+            _ => Some(-EINTR as i32),
+        }
+    }
+
+    /// 親の poll から：待っている io_uring の操作を進める。待っているものが残っているか
+    pub fn poll_urings(&mut self, proxy: &mut kura_rt.spawn.NetProxy) -> bool {
+        let mut busy = false
+        let mut u = 0usize
+        while u < self.urs.len() {
+            if self.urs[u].live && (!self.urs[u].ops.is_empty() || !self.urs[u].over.is_empty()) {
+                self.ur_run(u, proxy)
+                if !self.urs[u].ops.is_empty() { busy = true }
+            }
+            u += 1
+        }
+        busy
     }
 
     /// 外からのシグナル（親の kill）
@@ -2383,6 +2695,9 @@ impl Proc {
             109 | 112 | 121 | 124 => Act.Ret(if nr == 112 { self.pid as i64 } else { 0 }),
             // clone3：glibc は ENOSYS なら clone を使う
             435 => Act.Ret(-ENOSYS),
+            425 => Act.Ret(self.ur_setup(a0, a1)),
+            426 => self.ur_enter(a0, a1, a2, a3, a4, proxy),
+            427 => Act.Ret(-EINVAL),
             110 => Act.Ret(self.ppid as i64),
             102 | 104 | 107 | 108 => Act.Ret(1000),
             95 => Act.Ret(0o022),
