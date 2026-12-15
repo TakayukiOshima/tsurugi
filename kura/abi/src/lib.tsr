@@ -267,6 +267,9 @@ pub struct BootInfo {
     pub image_version: u64
     pub boot_slot: u64
     pub boot_flags: u64
+    /// コア c の NUMA ノード（ACPI の SRAT から。なければ 0）と、ノードの数
+    pub core_numa: [64]u8
+    pub numa_nodes: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

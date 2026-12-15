@@ -789,6 +789,11 @@ def main():
         if int(os.environ["KURA_SMP"]) > 1 and want not in out:
             print("kura: expected '%s'" % want)
             ok = False
+        # NUMA：ポリシーで core = 3 の drv は、ノード 1 のコアで動き、メモリもノード 1 から取る
+        numa_want = "root: drv on core 3 (NUMA node 1), memory from node 1"
+        if os.environ["KURA_SMP"] == "4" and os.environ["KURA_NUMA"] == "2" and numa_want not in out:
+            print("kura: expected '%s'" % numa_want)
+            ok = False
         print("\nkura: integration test", "PASSED" if ok else "FAILED", "(qemu exit %d)" % rc)
         sys.exit(0 if ok else 1)
     elif cmd == "smoke":

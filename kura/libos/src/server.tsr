@@ -108,6 +108,9 @@ pub struct ServerInfo {
     pub drv_clients: u64
     /// 利用者だけ：自分の番号（ポリシーに書いた順。0 の利用者だけがディスクと TPM を使える）
     pub drv_client: u64
+    /// 最初のスレッドが動くコア（policy の core）と、そのコアと同じ NUMA ノードのコアの集合（ビット c がコア c）
+    pub core: u64
+    pub node_cores: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

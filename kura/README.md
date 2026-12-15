@@ -145,7 +145,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルはビッグカーネルロック（チケットロック）で守り、時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped にノード番号を書く。コアごとに SchedControl を root に渡す |
+| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルはビッグカーネルロック（チケットロック）で守り、時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped と各コアにノード番号を書く。コアごとに SchedControl を root に渡す。root はポリシーの `core` のコアでサーバを動かし、サーバのメモリ（`memory_mib`・`spawn_mib`）をそのコアの NUMA ノードから先に切り出す（足りなければほかのノードから）。kura_rt のスレッドは最初のスレッドと同じノードのコアから、子プロセスは親と同じコアに置く（`kura.py test` で drv をノード 1 のコア 3 に置いて確かめる） |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk・NVMe のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe は virtio-blk がないときに使う（`KURA_DISK_IF=nvme` で QEMU のディスクを NVMe にする） |
@@ -397,7 +397,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - root task と Tsumugi のサーバの最初のスレッドはコア 0 で動きます（policy でのコアの指定はまだありません）。std.thread のワーカーはコア 1 番から順に割り振ります
 - std.thread のワーカーは一度作ると消さず、次の仕事を待ちます（最大 `threads` 個。それより多く同時に spawn すると、待ち行列に入って空いたワーカーが順に動かします）。ワーカーのスタックは 256 KiB です
 - kura_rt のファイル・ソケット・標準入出力の表はロックで守っていないため、std.thread のスレッドの中では計算とメモリの確保・解放だけを行います（入出力は最初のスレッドから）
-- NUMA のノード番号は BootInfo の Untyped に書くだけで、root はまだノードを見てメモリを選びません
+- NUMA の配置はポリシーの `core` で決める静的なもので、負荷を見てサーバやメモリをノード間で動かすことはしません。サーバの中の DMA 用の領域やカーネルのオブジェクトもサーバのメモリから作るので同じノードになりますが、root 自身のもの（共有する領域など）はノードを選びません
 - KPTI のトランポリン（入口のコード・GDT・TSS・IDT・コアごとの領域）の位置はユーザ実行中も TLB に載るため、カーネルの位置（KASLR）の手がかりになります（Linux の cpu_entry_area と同じ）。PCID は TCG にないため、PCID を使う経路は QEMU では試せていません
 
 ## 詳細設計書との違い
@@ -416,6 +416,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、
+カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、負荷を見た NUMA の配置の調整、
 ディスクの鍵の回復の手段（回復用の鍵、Secure Boot の設定を変えたときの封印し直し）、
 Linux 互換レイヤの残り（io_uring の SQPOLL・登録、fork のコピーオンライト、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。

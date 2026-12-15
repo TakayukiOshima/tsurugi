@@ -378,7 +378,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
         heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
-        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags, drv_clients: 0, drv_client: 0 }
+        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags, drv_clients: 0, drv_client: 0, core: me.core, node_cores: me.node_cores }
     // SAFETY: 単一スレッド
     info.id = unsafe { SEQ += 1; SEQ }
     let nm = "app".as_bytes()
@@ -397,6 +397,8 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { b.ok = false }
+    // 子プロセスは親と同じコア（同じ NUMA ノード）で動かす
+    if me.core != 0 && inv.tcb_set_affinity(tcb, me.core) != kura_abi.OK { b.ok = false }
     if !b.ok { b.abort(); return None }
     if inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0) != kura_abi.OK { b.abort(); return None }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
@@ -480,6 +482,7 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
     let sc = p.b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { p.b.ok = false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { p.b.ok = false }
+    if me.core != 0 && inv.tcb_set_affinity(tcb, me.core) != kura_abi.OK { p.b.ok = false }
     if !p.b.ok { p.b.abort(); return None }
     p.set_kit(kura_rt.linux.Kit { cn: cn_g, ipcbuf: ipcbuf, ipcbuf_va: LINUX_IPCBUF_VA, ep: ep, badge: BADGE_FAULT, prio: prio,
         budget_ns: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, period_ns: me.period_us * 1000, cores: me.cores }, reply)

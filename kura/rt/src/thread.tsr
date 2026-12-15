@@ -227,13 +227,34 @@ fn create_worker(k: u64) -> bool {
     if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { return false }
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { return false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { return false }
-    // 最初のスレッドが動くコア（0）を避けて、1 番から順に割り振る
-    let core = if me.cores > 1 { 1 + (k - 1) % (me.cores - 1) } else { 0 }
+    let core = worker_core(me.cores, me.core, me.node_cores, k)
     if inv.tcb_set_affinity(tcb, core) != kura_abi.OK { return false }
     let entry: extern "C" fn(u64) -> ! = worker_main
     // SAFETY: 関数のアドレスを取るだけ
     let rip = unsafe { intrinsics.transmute[extern "C" fn(u64) -> !, u64](entry) }
     inv.tcb_write_registers5(tcb, true, rip, top - 8, k, 0) == kura_abi.OK
+}
+
+/// ワーカー k（1 から）のコア：最初のスレッドのコアを避けて、同じ NUMA ノードのコアから順に割り振る
+/// （同じノードにほかのコアがなければ、ほかのノードのコアも使う。コアが 1 つならそのコア）
+pub fn worker_core(cores: u64, first: u64, node_cores: u64, k: u64) -> u64 {
+    let n = if cores > 64 { 64 } else { cores }
+    let mut near: u64 = 0
+    let mut c: u64 = 0
+    while c < n { if c != first && node_cores & (1u64 << c) != 0 { near += 1 }; c += 1 }
+    let want_near = near > 0
+    let count = if want_near { near } else if n > 1 { n - 1 } else { 0 }
+    if count == 0 { return first }
+    let mut idx = (k - 1) % count
+    c = 0
+    while c < n {
+        if c != first && (!want_near || node_cores & (1u64 << c) != 0) {
+            if idx == 0 { return c }
+            idx -= 1
+        }
+        c += 1
+    }
+    first
 }
 
 /// 仕事 f(arg) を始める。戻り値は識別子（0 なら作れなかった）
@@ -340,4 +361,15 @@ extern "C" fn tsr_sleep_ns(ns: u64) {
 fn my_ntfn_if_threads() -> Option[u64] {
     if limit() == 0 { return None }
     match my_ntfn() { Some((n, _)) => Some(n), None => None }
+}
+
+@test
+fn workers_stay_on_the_first_threads_numa_node() {
+    // 4 コア・2 ノード（0,1 がノード 0、2,3 がノード 1）
+    assert(worker_core(4, 0, 0b0011, 1) == 1 && worker_core(4, 0, 0b0011, 2) == 1)
+    assert(worker_core(4, 2, 0b1100, 1) == 3 && worker_core(4, 3, 0b1100, 2) == 2)
+    // ノードの情報がなければ、最初のスレッドのコアを除いて順に
+    assert(worker_core(4, 0, 0, 1) == 1 && worker_core(4, 0, 0, 2) == 2 && worker_core(4, 0, 0, 3) == 3 && worker_core(4, 0, 0, 4) == 1)
+    // ノードに 1 コアしかなければほかのノードも使う。コアが 1 つならそのコア
+    assert(worker_core(2, 1, 0b10, 1) == 0 && worker_core(1, 0, 0b1, 3) == 0)
 }

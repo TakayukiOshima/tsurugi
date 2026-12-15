@@ -20,6 +20,8 @@ priority = 200
 budget_us = 2000
 period_us = 10000
 memory_mib = 2
+# NUMA：2 ノードの構成（kura.py test）ではノード 1 のコアで動かし、メモリもノード 1 から取る（コアがなければ 0 番）
+core = 3
 restart = "always"
 caps = []
 

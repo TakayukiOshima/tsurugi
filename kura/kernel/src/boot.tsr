@@ -424,6 +424,9 @@ pub fn init(h: &Handoff) {
     bi.image_version = h.image_version
     bi.boot_slot = h.boot_slot
     bi.boot_flags = h.boot_flags
+    let mut nc: u64 = 0
+    while nc < smp.count() && nc < 64 { bi.core_numa[nc as usize] = unsafe { smp.NUMA_NODE[nc as usize] } as u8; nc += 1 }
+    bi.numa_nodes = unsafe { smp.NUMA_NODES }
     // IOMMU（VT-d）：DMAR 表があれば DMA リマッピングを有効にし、root に IOSpace を渡す（デバイスサーバへ配る）
     let dmar = find_table(h.rsdp_phys, 0x5241_4D44)   // "DMAR"
     let drhd = iommu.drhd_base(dmar)
