@@ -112,7 +112,7 @@ pub fn init_device(vector: u64) -> bool {
     let notify = v.notify
     let mult = v.mult
     let devcfg = v.devcfg
-    let (dva, dpa) = match dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return false } }
+    let (dva, dpa) = match dev.dma_region_for(v.rid) { Some(x) => x, None => { io.puts("kura_rt: no DMA memory\n"); return false } }
     // 初期化（virtio 1.0 の 3.1.1）
     w8(common + 20, 0u8)
     w8(common + 20, 1u8)
@@ -127,6 +127,8 @@ pub fn init_device(vector: u64) -> bool {
     w8(common + 20, 11u8)
     if r8(common + 20) & 8u8 == 0u8 { io.puts("kura_rt: virtio-net rejected features\n"); return false }
     let msix = vector != 0 && kura_rt.pci.enable_msix(&v, vector)
+    // SAFETY: 起動時に 1 回だけ
+    if msix { unsafe { MSIX = (v.cfg, v.msix_cap, v.msix_table, v.rid) } }
     // 設定の変化は知らせない（0xFFFF）。受信・送信の待ち行列は MSI-X の入口 0
     if msix { w16(common + 16, 65535u16) }
     let mut irq = msix
@@ -179,6 +181,34 @@ pub fn init_device(vector: u64) -> bool {
 }
 
 static mut IRQ: bool = false
+
+/// MSI-X を使ったときの（設定空間, capability の位置, 表, リクエスタ ID）
+static mut MSIX: (u64, u64, u64, u64) = (0, 0, 0, 0)
+
+/// virtio-net のリクエスタ ID（MSI-X を使っていなければ None）
+pub fn msix_rid() -> Option[u64] {
+    // SAFETY: 起動後は読むだけ
+    let m = unsafe { MSIX }
+    if m.2 == 0 { None } else { Some(m.3) }
+}
+
+/// 試験用：virtio-net の MSI-X の入口 0 にメッセージを書き直す
+pub fn msix_write(addr: u64, data: u64) {
+    // SAFETY: 同上
+    let m = unsafe { MSIX }
+    if m.2 == 0 { return }
+    let v = kura_rt.pci.Virtio { common: 0, notify: 0, mult: 0u32, devcfg: 0, cfg: m.0, msix_cap: m.1, msix_table: m.2, rid: m.3 }
+    kura_rt.pci.write_msix(&v, addr, data)
+}
+
+/// 試験用：virtio-net の DMA の領域の最後の 4 KiB（使っていない。仮想アドレス, 物理アドレス）。
+/// IOMMU のデバイスごとのドメインでは、ほかのデバイス（ディスク）はここへ DMA できないはず
+pub fn device_dma_page() -> Option[(u64, u64)] {
+    if !kura_rt.netif.present() { return None }
+    let n = nic()
+    if n.shared != 0 || n.pa == 0 { return None }
+    Some((n.va + 0x1F_F000, n.pa + 0x1F_F000))
+}
 
 /// init_device で MSI-X の割込みを使えるようになったか
 pub fn device_irq() -> bool {

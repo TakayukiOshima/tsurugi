@@ -2,9 +2,17 @@
 //! IOSpace に登録した Frame だけに限る。デバイスを扱うサーバ（devd など）が壊れたり乗っ取られたりしても、
 //! デバイスに DMA を命じてカーネルや他のプロセスのメモリを読み書きすることはできない。
 //!
-//! 構成：ACPI の DMAR 表の最初の DRHD（INCLUDE_PCI_ALL）を使う。ルート表の全バスが 1 つのコンテキスト表を指し、
-//! 全デバイスがドメイン 1（第 2 段のページ表 1 組）に入る。デバイスを扱えるサーバは 1 つだけなので（root のポリシー）、
-//! ドメインも 1 つで足りる。表に載っていないアドレスへの DMA は IOMMU が止める（トランスレーション・フォールト）。
+//! 構成：ACPI の DMAR 表の最初の DRHD（INCLUDE_PCI_ALL）を使う。初めは全バスが 1 つのコンテキスト表を指し、
+//! 全デバイスが既定のドメイン（ドメイン ID 1、第 2 段のページ表 1 組）に入る。デバイス用の IOSpace（device_domain、
+//! L_IO_DEVICE で作る）を作ると、そのデバイス（リクエスタ ID）は自分だけのドメイン（ページ表）に移り、そのデバイスの
+//! IOSpace に写した Frame にしか DMA できなくなる（ほかのデバイスのバッファには届かない）。そのバスのコンテキスト表は
+//! 既定のものを写して分ける。表に載っていないアドレスへの DMA は IOMMU が止める（トランスレーション・フォールト）。
+//!
+//! 割込みの再割当て（ECAP の IR と QI があるとき）：無効化は待ち行列（Queued Invalidation）で行い、割込みの再割当て表
+//! （256 項目、項目の番号 = ベクタ）を有効にする。互換形式の割込み（MSI のアドレスにベクタを直接書くもの）は通さない
+//! （CFI を立てない。ただし QEMU 8.2 の intel-iommu は CFI を実装しておらず、互換形式をそのまま通す）。デバイスの MSI のメッセージはカーネルが作る（msi_message、L_IRQ_MSI）：項目にベクタ・宛先（BSP）と
+//! 送り元のリクエスタ ID を書き、ほかのデバイスからのその番号の割込みは止める（SVT = 01）。これで、デバイスを扱う
+//! サーバが MSI の表やデバイスの DMA を使って、カーネルの割込み（IPI・タイマ）や他のデバイスのベクタを起こすことはできない。
 //! ページ表は 4 KiB のページだけを使い、カーネルの静的な領域（POOL）から作る。Frame を IOSpace に写すと、その
 //! Frame のケイパビリティの w1 に「IOVA | IO_ASID」を記録し、ケイパビリティを消す・Unmap すると表からも外す。
 
@@ -18,7 +26,9 @@ pub const IO_ASID: u64 = 4095
 const R: u64 = 1
 const W: u64 = 2
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
-const POOL_PAGES: u64 = 128
+const POOL_PAGES: u64 = 256
+/// ドメインの数の上限（0 番が既定のドメイン）
+pub const MAX_DOMAINS: u64 = 16
 
 // レジスタ（VT-d 仕様 10.4）
 const REG_CAP: u64 = 0x08
@@ -28,23 +38,43 @@ const REG_GSTS: u64 = 0x1C
 const REG_RTADDR: u64 = 0x20
 const REG_CCMD: u64 = 0x28
 const REG_FSTS: u64 = 0x34
+const REG_IQT: u64 = 0x88
+const REG_IQA: u64 = 0x90
+const REG_IRTA: u64 = 0xB8
 const GCMD_TE: u64 = 1 << 31
 const GCMD_SRTP: u64 = 1 << 30
 const GCMD_WBF: u64 = 1 << 27
+const GCMD_QIE: u64 = 1 << 26
+const GCMD_IRE: u64 = 1 << 25
+const GCMD_SIRTP: u64 = 1 << 24
 
 pub static mut BASE: u64 = 0
 /// IOVA の上限（2^39 または 2^48）
 pub static mut IOVA_LIMIT: u64 = 0
 static mut IOTLB_REG: u64 = 0
 static mut RWBF: bool = false
-/// 4 段の表の最上位（3 段の IOMMU では、その 0 番が指す表をハードウェアに渡す）
-static mut TOP: u64 = 0
+/// ドメインごとの 4 段の表の最上位（3 段の IOMMU では、その 0 番が指す表をハードウェアに渡す）と、
+/// 持ち主のデバイス（リクエスタ ID + 1。0 番の既定のドメインは 0）
+static mut DOM_TOP: [16]u64 = [0; 16]
+static mut DOM_RID: [16]u64 = [0; 16]
+static mut NDOM: u64 = 0
+static mut FOUR: bool = false
+static mut ROOT_PA: u64 = 0
+static mut CTX_DEFAULT: u64 = 0
+/// バスごとのコンテキスト表（既定のものか、デバイスのドメインのために分けたもの）
+static mut BUS_CTX: [256]u64 = [0; 256]
+/// 待ち行列での無効化（QI）：待ち行列（4 KiB、256 項目）・次に書く位置・完了を書かせる場所
+static mut QI_PA: u64 = 0
+static mut QI_TAIL: u64 = 0
+static mut QI_STATUS: u64 = 0
+/// 割込みの再割当て表（0 なら再割当てなし）
+static mut IRT_PA: u64 = 0
 static mut POOL_PA: u64 = 0
 static mut POOL_USED: u64 = 0
 static mut FAULTS_SEEN: u64 = 0
 
 @align(4096)
-static mut POOL: [524288]u8 = [0; 524288]
+static mut POOL: [1048576]u8 = [0; 1048576]
 
 fn mmio_rd32(off: u64) -> u64 {
     // SAFETY: BASE は DMAR 表の DRHD のレジスタ（物理メモリの写像の、キャッシュしない 3〜4 GiB の範囲）
@@ -116,8 +146,52 @@ fn gcmd(bit: u64) {
     while mmio_rd32(REG_GSTS) & bit == 0 && n < 100_000_000 { n += 1 }
 }
 
+fn coherent() -> bool { mmio_rd64(REG_ECAP) & 1 == 1 }
+
+/// 待ち行列に記述子を 1 つ置く
+fn qi_submit(lo: u64, hi: u64) {
+    // SAFETY: ビッグカーネルロックの内側（起動時は単一コア）
+    unsafe {
+        let pa = QI_PA + QI_TAIL * 16
+        phys.wr64(pa, lo)
+        phys.wr64(pa + 8, hi)
+        QI_TAIL = (QI_TAIL + 1) % 256
+        // SAFETY: キャッシュの書き戻し（IOMMU がキャッシュと一貫しないとき）
+        if !coherent() { asm("wbinvd", "~{memory}") }
+        mmio_wr64(REG_IQT, QI_TAIL << 4)
+    }
+}
+
+/// それまでの記述子が終わるのを待つ（Invalidation Wait：終わったら状態の場所に 1 を書かせる）
+fn qi_wait() {
+    // SAFETY: 同上
+    let st = unsafe { QI_STATUS }
+    phys.wr64(st, 0)
+    qi_submit(0x5 | (1u64 << 5) | (1u64 << 32), st)
+    let mut n: u64 = 0
+    while phys.rd64(st) & 0xFFFF_FFFF != 1 && n < 100_000_000 { n += 1 }
+}
+
+fn qi_on() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { QI_PA != 0 }
+}
+
+/// 割込みの再割当てが有効か
+pub fn ir_enabled() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { IRT_PA != 0 }
+}
+
 /// コンテキストキャッシュと IOTLB を全部無効にする
 fn invalidate_all() {
+    if qi_on() {
+        // 待ち行列を使い始めたら、レジスタでの無効化は使えない（VT-d 仕様 6.5.2）
+        qi_submit(0x11, 0)
+        qi_submit(0xD2, 0)
+        qi_wait()
+        return
+    }
     // SAFETY: 起動後は読むだけ
     let (iotlb, rwbf) = unsafe { (IOTLB_REG, RWBF) }
     if rwbf {
@@ -146,7 +220,7 @@ pub fn init(base: u64, kvirt: u64, kphys: u64) -> bool {
     // SAFETY: 起動処理（単一コア・割込み禁止）の中で一度だけ書く
     unsafe {
         BASE = base
-        POOL_PA = (&POOL as *const [524288]u8 as u64) - kvirt + kphys
+        POOL_PA = (&POOL as *const [1048576]u8 as u64) - kvirt + kphys
         POOL_USED = 0
     }
     let cap = mmio_rd64(REG_CAP)
@@ -187,7 +261,14 @@ pub fn init(base: u64, kvirt: u64, kphys: u64) -> bool {
     }
     // SAFETY: 同上
     unsafe {
-        TOP = top
+        DOM_TOP[0] = top
+        DOM_RID[0] = 0
+        NDOM = 1
+        FOUR = four
+        ROOT_PA = root
+        CTX_DEFAULT = ctx
+        let mut k = 0usize
+        while k < 256 { BUS_CTX[k] = ctx; k += 1 }
         IOVA_LIMIT = if four { 1u64 << 48 } else { 1u64 << 39 }
         IOTLB_REG = ((ecap >> 8) & 0x3FF) * 16 + 8
         RWBF = (cap >> 4) & 1 == 1
@@ -202,15 +283,112 @@ pub fn init(base: u64, kvirt: u64, kphys: u64) -> bool {
         unsafe { BASE = 0 }
         return false
     }
+    init_ir(ecap)
     true
+}
+
+/// 割込みの再割当てを有効にする（ECAP の QI・IR があるとき）。失敗しても DMA のリマッピングはそのまま
+fn init_ir(ecap: u64) {
+    if ecap & 2 == 0 || ecap & 8 == 0 { return }
+    let q = take()
+    let st = take()
+    let irt = take()
+    if q == 0 || st == 0 || irt == 0 { return }
+    // 待ち行列：128 ビットの記述子 256 個（IQA の QS = 0）
+    mmio_wr64(REG_IQT, 0)
+    mmio_wr64(REG_IQA, q)
+    // SAFETY: 起動処理の中
+    unsafe { QI_STATUS = st; QI_TAIL = 0 }
+    gcmd(GCMD_QIE)
+    if mmio_rd32(REG_GSTS) & GCMD_QIE == 0 {
+        console.puts("kura: warning: IOMMU did not enable queued invalidation\n")
+        return
+    }
+    // SAFETY: 同上
+    unsafe { QI_PA = q }
+    // 再割当て表：256 項目（S = 7）、xAPIC の宛先（EIME = 0）
+    if !coherent() {
+        // SAFETY: キャッシュの書き戻し
+        unsafe { asm("wbinvd", "~{memory}") }
+    }
+    mmio_wr64(REG_IRTA, irt | 7)
+    gcmd(GCMD_SIRTP)
+    qi_submit(0x4, 0)
+    qi_wait()
+    gcmd(GCMD_IRE)
+    if mmio_rd32(REG_GSTS) & GCMD_IRE == 0 {
+        console.puts("kura: warning: IOMMU did not enable interrupt remapping\n")
+        return
+    }
+    // SAFETY: 同上
+    unsafe { IRT_PA = irt }
+}
+
+/// デバイス（リクエスタ ID rid）の MSI のメッセージ（アドレス, データ）。宛先は BSP の Local APIC（apic）。
+/// 再割当てが有効なら、表の項目 vector に「rid からの割込みだけを vector にする」と書き、再割当て形式のメッセージを返す
+pub fn msi_message(rid: u64, vector: u64, apic: u64) -> (u64, u64) {
+    if !ir_enabled() { return (0xFEE0_0000 | ((apic & 255) << 12), vector) }
+    // SAFETY: 起動後は読むだけ
+    let e = unsafe { IRT_PA } + (vector & 255) * 16
+    // 一度外してから書き直す（書きかけの項目を使わせない）
+    phys.wr64(e, 0)
+    qi_submit(0x4, 0)
+    qi_wait()
+    // SID = rid、SQ = 0（全ビットを比べる）、SVT = 01（SID を確かめる）
+    phys.wr64(e + 8, (rid & 0xFFFF) | (1u64 << 18))
+    // P、物理の宛先・エッジ・固定、ベクタ、宛先（xAPIC の ID は 47:40）
+    phys.wr64(e, 1 | ((vector & 255) << 16) | ((apic & 255) << 40))
+    qi_submit(0x4, 0)
+    qi_wait()
+    // 再割当て形式：ハンドル（= 項目の番号）を 19:5 と 2 に、ビット 4 = 1、SHV = 0
+    (0xFEE0_0000 | ((vector & 0x7FFF) << 5) | (1u64 << 4) | (((vector >> 15) & 1) << 2), 0)
+}
+
+/// デバイス（リクエスタ ID rid = バス << 8 | デバイス << 3 | 機能）だけのドメイン。なければ作る（作れなければ None）
+pub fn device_domain(rid: u64) -> Option[u64] {
+    if !enabled() || rid > 0xFFFF { return None }
+    // SAFETY: ビッグカーネルロックの内側
+    unsafe {
+        let mut k: u64 = 1
+        while k < NDOM { if DOM_RID[k as usize] == rid + 1 { return Some(k) }; k += 1 }
+        if NDOM >= MAX_DOMAINS || pool_left() < 8 { return None }
+        let bus = (rid >> 8) as usize
+        let devfn = rid & 255
+        if BUS_CTX[bus] == CTX_DEFAULT {
+            // このバスのコンテキスト表を既定のものから写して分ける
+            let n = take()
+            let mut o: u64 = 0
+            while o < 4096 { phys.wr64(n + o, phys.rd64(CTX_DEFAULT + o)); o += 8 }
+            phys.wr64(ROOT_PA + (bus as u64) * 16, n | 1)
+            BUS_CTX[bus] = n
+        }
+        let ctx = BUS_CTX[bus]
+        let top = take()
+        let l3 = take()
+        phys.wr64(top, l3 | R | W)
+        let hw = if FOUR { top } else { l3 }
+        let aw: u64 = if FOUR { 2 } else { 1 }
+        k = NDOM
+        NDOM += 1
+        DOM_TOP[k as usize] = top
+        DOM_RID[k as usize] = rid + 1
+        // 使っている項目を書き換えるので、一度外して無効化してから書く（ドメイン ID = 番号 + 1）
+        phys.wr64(ctx + devfn * 16, 0)
+        flush()
+        phys.wr64(ctx + devfn * 16 + 8, aw | ((k + 1) << 8))
+        phys.wr64(ctx + devfn * 16, hw | 1)
+        flush()
+        Some(k)
+    }
 }
 
 fn idx(va: u64, level: u64) -> u64 { (va >> (12 + 9 * (level - 1))) & 511 }
 
-/// iova の 4 KiB のエントリの物理アドレス。create なら途中の表を作る（作れなければ 0）
-fn leaf(iova: u64, create: bool) -> u64 {
+/// ドメイン dom の iova の 4 KiB のエントリの物理アドレス。create なら途中の表を作る（作れなければ 0）
+fn leaf(dom: u64, iova: u64, create: bool) -> u64 {
     // SAFETY: 起動後は読むだけ
-    let mut table = unsafe { TOP }
+    let mut table = unsafe { DOM_TOP[(dom & 15) as usize] }
+    if table == 0 { return 0 }
     let mut level: u64 = 4
     while level > 1 {
         let ep = table + idx(iova, level) * 8
@@ -232,8 +410,8 @@ fn leaf(iova: u64, create: bool) -> u64 {
 /// 途中の表が足りるか（最悪で 1 段につき 1 枚、2 MiB ごとに PT が 1 枚）
 fn tables_needed(iova: u64, size: u64) -> u64 { 3 + (size + 0x1F_FFFF) / 0x20_0000 + if iova & 0x1F_FFFF != 0 { 1 } else { 0 } }
 
-/// IOSpace の MapDMA：Frame（frame_pa、大きさ size）を iova に写す。write なら書込みも許す
-pub fn map(frame_pa: u64, size: u64, iova: u64, write: bool) -> u64 {
+/// IOSpace の MapDMA：Frame（frame_pa、大きさ size）をドメイン dom の iova に写す。write なら書込みも許す
+pub fn map(dom: u64, frame_pa: u64, size: u64, iova: u64, write: bool) -> u64 {
     if !enabled() { return kura_abi.E_ILLEGAL_OPERATION }
     // SAFETY: 起動後は読むだけ
     let limit = unsafe { IOVA_LIMIT }
@@ -243,14 +421,14 @@ pub fn map(frame_pa: u64, size: u64, iova: u64, write: bool) -> u64 {
     // 先に全部が空いていることを確かめる（4.2：検査をすべて通ってから状態を変える）
     let mut off: u64 = 0
     while off < size {
-        let ep = leaf(iova + off, false)
+        let ep = leaf(dom, iova + off, false)
         if ep != 0 && phys.rd64(ep) & (R | W) != 0 { return kura_abi.E_DELETE_FIRST }
         off += 4096
     }
     off = 0
     let fl = if write { R | W } else { R }
     while off < size {
-        let ep = leaf(iova + off, true)
+        let ep = leaf(dom, iova + off, true)
         if ep == 0 { return kura_abi.E_NOT_ENOUGH_MEMORY }
         phys.wr64(ep, (frame_pa + off) | fl)
         off += 4096
@@ -259,23 +437,30 @@ pub fn map(frame_pa: u64, size: u64, iova: u64, write: bool) -> u64 {
     kura_abi.OK
 }
 
-/// Frame（frame_pa、大きさ size）を iova から外す。別の Frame に置き換わっていれば触らない
+/// Frame（frame_pa、大きさ size）を iova から外す（どのドメインに写したかは記録しないので、全ドメインを見る）。
+/// 別の Frame に置き換わっていれば触らない
 pub fn unmap(frame_pa: u64, size: u64, iova: u64) {
     if !enabled() { return }
-    let mut off: u64 = 0
-    while off < size {
-        let ep = leaf(iova + off, false)
-        if ep != 0 && phys.rd64(ep) & ADDR_MASK == frame_pa + off { phys.wr64(ep, 0) }
-        off += 4096
+    // SAFETY: 起動後は読むだけ（NDOM は増えるだけ）
+    let nd = unsafe { NDOM }
+    let mut dom: u64 = 0
+    while dom < nd {
+        let mut off: u64 = 0
+        while off < size {
+            let ep = leaf(dom, iova + off, false)
+            if ep != 0 && phys.rd64(ep) & ADDR_MASK == frame_pa + off { phys.wr64(ep, 0) }
+            off += 4096
+        }
+        dom += 1
     }
     flush()
 }
 
-/// iova の 1 ページを外す（UnmapDMA）
-pub fn unmap_page(iova: u64) -> u64 {
+/// ドメイン dom の iova の 1 ページを外す（UnmapDMA）
+pub fn unmap_page(dom: u64, iova: u64) -> u64 {
     if !enabled() { return kura_abi.E_ILLEGAL_OPERATION }
     if iova & 4095 != 0 { return kura_abi.E_ALIGNMENT }
-    let ep = leaf(iova, false)
+    let ep = leaf(dom, iova, false)
     if ep != 0 { phys.wr64(ep, 0) }
     flush()
     kura_abi.OK
@@ -283,9 +468,7 @@ pub fn unmap_page(iova: u64) -> u64 {
 
 fn flush() {
     if enabled() {
-        // SAFETY: 起動後は読むだけ
-        let coherent = mmio_rd64(REG_ECAP) & 1 == 1
-        if !coherent {
+        if !coherent() {
             // SAFETY: キャッシュの書き戻し
             unsafe { asm("wbinvd", "~{memory}") }
         }

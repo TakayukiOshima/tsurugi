@@ -69,7 +69,7 @@ pub fn init() {
 pub fn init_device() {
     let v = match kura_rt.pci.virtio(4162u16) { Some(v) => v, None => { init_nvme(); return } }
     let common = v.common
-    let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for virtio-blk\n"); return } }
+    let (dva, dpa) = match kura_rt.dev.dma_region_for(v.rid) { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for virtio-blk\n"); return } }
     // 初期化（virtio 1.0 の 3.1.1）：VERSION_1 と、あれば FLUSH
     w8(common + 20, 0u8)
     w8(common + 20, 1u8)
@@ -116,7 +116,7 @@ fn init_nvme() {
     let db = 4u64 << ((cap >> 32) & 0xF)
     // CAP.TO は 500 ms 単位
     let to_ns = (((cap >> 24) & 0xFF) + 1) * 500000000
-    let (dva, dpa) = match kura_rt.dev.dma_region() { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for NVMe\n"); return } }
+    let (dva, dpa) = match kura_rt.dev.dma_region_for(p.rid) { Some(x) => x, None => { io.puts("kura_rt: no DMA memory for NVMe\n"); return } }
     // 止める（CC.EN = 0 で CSTS.RDY が 0 になるまで）
     w32(bar + 0x14, 0u32)
     if !nv_wait(bar, 0u32, to_ns) { io.puts("kura_rt: NVMe does not stop\n"); return }
@@ -253,15 +253,19 @@ fn request(d: &mut Disk, ty: u32, sector: u64, len: usize, write: bool) -> bool 
 /// 試験用（rtsmoke）：IOMMU に登録していないページへ virtio-blk に 1 セクタ読ませ、IOMMU が DMA を止めることを確かめる。
 /// 対照として同じセクタを登録済みの DMA の領域へ読み、その中身が目印（0x5A の並び）と違うことも確かめる
 /// （DMA が通っていればページが書き換わるはず）。デバイスによっては止められた後に使えなくなるので、最後に 1 回だけ呼ぶ。
-/// IOMMU がない・ディスクがない（またはデバイスサーバ経由）なら None。止められれば Some((true, デバイスの状態))
-pub fn iommu_probe() -> Option[(bool, u8)] {
+/// IOMMU がない・ディスクがない（またはデバイスサーバ経由）なら None。止められれば Some((true, デバイスの状態, 宛先))。
+/// 宛先は、デバイスごとのドメインがあり virtio-net を同じサーバで使っていれば、virtio-net の DMA の領域（virtio-net の
+/// ドメインにだけ登録したページ。届けばドメインが分かれていない）で true、そうでなければ登録していないページで false
+pub fn iommu_probe() -> Option[(bool, u8, bool)] {
     if !kura_rt.dev.iommu_active() { return None }
     let d = disk()?
     if d.shared != 0 { return None }
     let control = read(0, 1)?
     let mut differs = false
     for b in control.iter() { if *b != 90u8 { differs = true } }
-    let (va, pa) = kura_rt.dev.unregistered_page()?
+    let other = if kura_rt.dev.per_device_domains() { kura_rt.netclient.device_dma_page() } else { None }
+    let (va, pa) = match other { Some(x) => x, None => kura_rt.dev.unregistered_page()? }
+    let to_other = other.is_some()
     let mut i = 0u64
     while i < 512 { w8(va + i, 90u8); i += 1 }
     if d.nv != 0 {
@@ -271,7 +275,7 @@ pub fn iommu_probe() -> Option[(bool, u8)] {
         let mut same = true
         i = 0
         while i < 512 { if r8(va + i) != 90u8 { same = false }; i += 1 }
-        return Some((same && differs, r8(d.nv + 0x1C)))
+        return Some((same && differs, r8(d.nv + 0x1C), to_other))
     }
     let hdr = d.va + 4096
     w32(hdr, T_IN)
@@ -296,7 +300,7 @@ pub fn iommu_probe() -> Option[(bool, u8)] {
     let mut same = true
     i = 0
     while i < 512 { if r8(va + i) != 90u8 { same = false }; i += 1 }
-    Some((same && differs, r8(d.common + 20)))
+    Some((same && differs, r8(d.common + 20), to_other))
 }
 
 /// デバイスサーバに頼む（データは共有の領域の BLK_DATA から）

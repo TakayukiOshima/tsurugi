@@ -302,6 +302,39 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts("\n")
     result("IOMMU", ok12 && ok12b, "IOMMU: DMA only to registered frames, one mapping per capability, removed on delete")
 
+    // デバイスごとのドメイン：既定の IOSpace からデバイス（バス 1 のリクエスタ ID 0x1F0）の IOSpace を作る。
+    // ドメインが違えば同じ IOVA に別々に写せ、同じデバイスの IOSpace は同じドメインを指し、消せばどのドメインからも外れる。
+    // デバイスの IOSpace からは、さらにデバイスの IOSpace を作れない
+    let dv = slot()
+    let e1 = inv.io_device(iosp, 0x1F0, CN, dv)
+    let e2 = inv.io_device(dv, 0x1F0, CN, slot())
+    let cc = slot()
+    let _ = inv.copy(CN, cc, CN, iof, kura_abi.R_ALL)
+    let cd = slot()
+    let _ = inv.copy(CN, cd, CN, iof, kura_abi.R_ALL)
+    let ce = slot()
+    let _ = inv.copy(CN, ce, CN, iof, kura_abi.R_ALL)
+    let n1 = inv.io_map_dma(dv, cc, iopa, kura_abi.MAP_RW)
+    let n2 = inv.io_map_dma(dv, cd, iopa, kura_abi.MAP_RW)
+    let n3 = inv.io_map_dma(iosp, ce, iopa, kura_abi.MAP_RW)
+    let dv2 = slot()
+    let e3 = inv.io_device(iosp, 0x1F0, CN, dv2)
+    let n4 = inv.io_map_dma(dv2, cd, iopa, kura_abi.MAP_RW)
+    let _ = inv.delete(CN, cc)
+    let n5 = inv.io_map_dma(dv2, cd, iopa, kura_abi.MAP_RW)
+    let ok13 = e1 == kura_abi.OK && e2 == kura_abi.E_ILLEGAL_OPERATION && e3 == kura_abi.OK
+    let ok13b = n1 == kura_abi.OK && n2 == kura_abi.E_DELETE_FIRST && n3 == kura_abi.OK && n4 == kura_abi.E_DELETE_FIRST && n5 == kura_abi.OK
+    io.puts("KTEST: IOMMU device domain ")
+    io.puts(kura_abi.error_name(e1))
+    io.puts(", same iova in its domain ")
+    io.puts(kura_abi.error_name(n2))
+    io.puts(", same iova in the default domain ")
+    io.puts(kura_abi.error_name(n3))
+    io.puts(", after delete ")
+    io.puts(kura_abi.error_name(n5))
+    io.puts("\n")
+    result("IOMMU-DOM", ok13 && ok13b, "IOMMU: per-device domains are separate page tables; a device IOSpace cannot make another")
+
     // T-08：予算 1 ms / 周期 10 ms のスレッドが（より高い優先度で）無限ループしても、他のスレッドは動き続ける
     let base = busy_ns(100_000_000)
     let cf = new_obj(kura_abi.OBJ_FRAME, 12)

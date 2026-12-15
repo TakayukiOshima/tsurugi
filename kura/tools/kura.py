@@ -47,7 +47,8 @@ PROFILES = {
     "net6": (BASE + [("rtnet6.elf", "apps/rtnet6")], [("policy.toml", "profiles/net6/policy.toml"), ("rtnet6.env", "profiles/net6/rtnet6.env")], 512, []),
     # デバイスサーバを 2 つのサーバ（ua・ub、同じ rtmulti.elf）で分け合う（tools/kura.py multi）
     "multi": (BASE + [("devd.elf", "apps/devd"), ("rtmulti.elf", "apps/rtmulti")],
-              [("policy.toml", "profiles/multi/policy.toml"), ("ua.env", "profiles/multi/ua.env"), ("ub.env", "profiles/multi/ub.env")], 512,
+              [("policy.toml", "profiles/multi/policy.toml"), ("ua.env", "profiles/multi/ua.env"), ("ub.env", "profiles/multi/ub.env"),
+               ("devd.env", "profiles/multi/devd.env")], 512,
               ["-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
     "smoke": (BASE + [("rtsmoke.elf", "apps/rtsmoke"), ("rootfs/bin/rtchild", "apps/rtchild")],
               [("policy.toml", "profiles/smoke/policy.toml"), ("rtsmoke.args", "profiles/smoke/rtsmoke.args"), ("rtsmoke.env", "profiles/smoke/rtsmoke.env"),
@@ -296,7 +297,9 @@ def iommu_args():
     """IOMMU（VT-d）。他の PCI デバイスより先に指定する。KURA_IOMMU=0 で付けない（比較のため）"""
     if os.environ.get("KURA_IOMMU", "1") == "0":
         return []
-    return ["-device", "intel-iommu,intremap=off,aw-bits=" + os.environ.get("KURA_IOMMU_AW", "48")]
+    # 割込みの再割当て（intremap=on）も付ける（KURA_INTREMAP=0 で付けない）
+    ir = "on" if os.environ.get("KURA_INTREMAP", "1") != "0" else "off"
+    return ["-device", "intel-iommu,intremap=%s,aw-bits=%s" % (ir, os.environ.get("KURA_IOMMU_AW", "48"))]
 
 
 def smp_args(mem):
@@ -821,6 +824,12 @@ def main():
         ok = "MULTI: DONE" in out and "MULTI: FAIL" not in out and out.count("MULTI: PASS") >= 6
         ok = ok and "devd: serving 2 clients" in out and "client 0 has the disk" in out
         ok = ok and "devd: dropped a frame from client 1 with another source MAC" in out
+        # 割込みの再割当て（IOMMU があるとき）：devd の MSI-X が再割当てを通り、送り元の違う割込みと互換形式の割込みが止まること
+        if iommu_args() and os.environ.get("KURA_INTREMAP", "1") != "0":
+            ok = ok and "VT-d interrupt remapping on" in out and "devd: MSI-X goes through VT-d interrupt remapping" in out
+            ok = ok and "devd: PASS interrupt remapping blocks an MSI whose source is not the registered device" in out
+            ok = ok and "devd: INFO compatibility-format MSI" in out
+            ok = ok and "devd: first interrupt from virtio-net" in out
         print("\nkura: device server with two clients", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":

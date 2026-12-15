@@ -146,6 +146,66 @@ fn deliver(c: u64, f: &[]u8, moved: &mut u64) {
     }
 }
 
+/// 試験用（環境変数 KURA_DEVD_IR_PROBE）：割込みの再割当てが、virtio-net の割込みのうち
+/// (1) ほかのデバイスのものとして登録したベクタ（送り元のリクエスタ ID が違う）を止めることを確かめる。
+/// (2) 互換形式のメッセージは、仕様（CFI を立てない）では止まるが、QEMU 8.2 の intel-iommu は CFI を実装せず通すので、
+/// 結果を表示するだけにする（INFO）。
+/// MSI-X の入口をそれぞれに書き換え、ゲートウェイへ ARP を送って返事（受信）を起こし、フレームは届くのに割込みが
+/// 来ないことを見る。最後に正しいメッセージに戻す
+fn ir_probe(vector: u64) {
+    let rid = match netclient.msix_rid() { Some(r) => r, None => { io.puts("devd: interrupt remapping probe skipped (no MSI-X)\n"); return } }
+    if !kura_rt.pci.msix_remapped() { io.puts("devd: interrupt remapping probe skipped (not remapped)\n"); return }
+    // (1) このベクタを別のデバイス（リクエスタ ID + 8）のものとして登録する
+    let (a1, d1) = match kura_libos.inv.irq_msi(server.S_IRQ_HANDLER, rid + 8) { Some(m) => m, None => return }
+    netclient.msix_write(a1, d1)
+    let r1 = ir_try()
+    report_probe("interrupt remapping blocks an MSI whose source is not the registered device", r1)
+    // 正しい項目に戻す
+    let (a, d) = match kura_libos.inv.irq_msi(server.S_IRQ_HANDLER, rid) { Some(m) => m, None => return }
+    // (2) 互換形式（ベクタを直接書く。宛先は BSP）
+    netclient.msix_write(0xFEE0_0000, vector)
+    let r2 = ir_try()
+    io.puts(if r2.0 && !r2.1 { "devd: INFO compatibility-format MSI blocked\n" } else if r2.1 { "devd: INFO compatibility-format MSI delivered (the IOMMU does not enforce CFI)\n" } else { "devd: INFO compatibility-format MSI probe inconclusive (no frame)\n" })
+    netclient.msix_write(a, d)
+}
+
+/// (フレームが届いたか, 割込みが来たか)
+fn ir_try() -> (bool, bool) {
+    // 溜まっている合図を捨て、受信済みのフレームを返す
+    loop {
+        let (e, _) = sys.wait_timeout(server.S_DRV_NTFN, 1000)
+        if e != kura_abi.OK { break }
+    }
+    while netclient.device_recv().is_some() {}
+    netclient.device_rx_done()
+    // ゲートウェイ（10.0.2.2）への ARP の問い合わせを同報する
+    let mac = netclient.mac_raw()
+    let mut f = [0u8; 60]
+    let mut k = 0usize
+    while k < 6 { f[k] = 0xFFu8; f[6 + k] = mac[k]; f[22 + k] = mac[k]; k += 1 }
+    f[12] = 8u8; f[13] = 6u8
+    f[15] = 1u8; f[16] = 8u8; f[18] = 6u8; f[19] = 4u8; f[21] = 1u8
+    f[28] = 10u8; f[29] = 0u8; f[30] = 2u8; f[31] = 15u8
+    f[38] = 10u8; f[39] = 0u8; f[40] = 2u8; f[41] = 2u8
+    let _ = netclient.device_send(&f)
+    let end = sys.time_ns() + 1_000_000_000
+    let mut irq = false
+    while sys.time_ns() < end && !irq {
+        let (e, b) = sys.wait_timeout(server.S_DRV_NTFN, 50_000_000)
+        if e == kura_abi.OK && b & 1 != 0 { irq = true }
+        if !netclient.device_rx_empty() && sys.time_ns() + 600_000_000 > end { break }
+    }
+    (!netclient.device_rx_empty(), irq)
+}
+
+fn report_probe(what: &str, r: (bool, bool)) {
+    let ok = r.0 && !r.1
+    io.puts(if ok { "devd: PASS " } else { "devd: FAIL " })
+    io.puts(what)
+    io.puts(if r.0 { " (frame arrived" } else { " (no frame" })
+    io.puts(if r.1 { ", interrupt delivered)\n" } else { ", no interrupt)\n" })
+}
+
 /// 受信を移して利用者を起こし、送信を移す
 fn service() {
     let n = nclients()
@@ -287,6 +347,8 @@ pub fn run() -> i32 {
             io.puts(format("{:x}", info.irq_vector).as_str())
             io.puts(")\n")
         } else { io.puts(" (polling)\n") }
+        if kura_rt.pci.msix_remapped() { io.puts("devd: MSI-X goes through VT-d interrupt remapping (source checked)\n") }
+        if net && std.env.var("KURA_DEVD_IR_PROBE").is_some() { ir_probe(info.irq_vector) }
         if n > 1 {
             io.puts("devd: serving ")
             io.dec(n)

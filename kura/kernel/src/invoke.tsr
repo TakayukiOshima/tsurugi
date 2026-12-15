@@ -64,11 +64,19 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_IRQ_CONTROL, kura_abi.L_IRQ_GET) => (w, 2, 1)
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_SET_NOTIFICATION) => (w, 0, 1)
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => (w, 0, 0)
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_MSI) => (w, 1, 0)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_DEVICE) => (w, 2, 1)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => (w, 2, 1)
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => (w, 1, 0)
         _ => return None
     })
 }
+
+/// デバイスの IOSpace の印（w1）
+const IO_DEV: u64 = 1u64 << 63
+
+/// IOSpace のケイパビリティのドメイン（既定の IOSpace は 0）
+fn io_domain(c: &Cap) -> u64 { if c.w1 & IO_DEV != 0 { (c.w1 >> 16) & 15 } else { 0 } }
 
 /// 追加ケイパビリティ i 個目の種別の期待値（0 は任意）
 fn extra_type(typ: u64, label: u64, i: u64) -> u64 {
@@ -86,6 +94,7 @@ fn extra_type(typ: u64, label: u64, i: u64) -> u64 {
         (kura_abi.OBJ_PAGE_TABLE, _, _) => kura_abi.OBJ_VSPACE
         (kura_abi.OBJ_IRQ_CONTROL, _, _) => kura_abi.OBJ_CNODE
         (kura_abi.OBJ_IRQ_HANDLER, _, _) => kura_abi.OBJ_NOTIFICATION
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_DEVICE, _) => kura_abi.OBJ_CNODE
         (kura_abi.OBJ_IO_SPACE, _, _) => kura_abi.OBJ_FRAME
         _ => 0
     }
@@ -388,17 +397,39 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             kura_abi.OK
         }
         (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_ACK) => kura_abi.OK
+        (kura_abi.OBJ_IRQ_HANDLER, kura_abi.L_IRQ_MSI) => {
+            if a0 > 0xFFFF { return kura_abi.E_RANGE }
+            // SAFETY: 起動後は読むだけ（BSP の Local APIC の ID）
+            let apic = unsafe { kura_kernel.arch.smp.APIC_ID[0] }
+            let (addr, data) = iommu.msi_message(a0, c.w1 & 255, apic)
+            ipc.set_mr(t, 0, addr)
+            ipc.set_mr(t, 1, data)
+            t.ctx[ipc.RSI] = kura_abi.tag(0, 2, 0)
+            kura_abi.OK
+        }
+        // 既定の IOSpace（w1 = 0）から、デバイスだけのドメインの IOSpace（w1 = IO_DEV | ドメイン << 16 | リクエスタ ID）を作る
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_DEVICE) => {
+            if c.w1 != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+            if a0 > 0xFFFF { return kura_abi.E_RANGE }
+            let cn = cte(extra[0]).cap.dup()
+            let dst = match cspace.index(&cn, a1) { Ok(s) => s, Err(e) => return e }
+            if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
+            let dom = match iommu.device_domain(a0) { Some(d) => d, None => return if iommu.enabled() { kura_abi.E_NOT_ENOUGH_MEMORY } else { kura_abi.E_ILLEGAL_OPERATION } }
+            cte(dst).cap = Cap.new(kura_abi.OBJ_IO_SPACE, c.rights(), 0, 0, IO_DEV | (dom << 16) | a0)
+            cdt.insert_child(slot, dst)
+            kura_abi.OK
+        }
         // IOMMU（VT-d）：Frame をデバイスの DMA の範囲に写す（MR0 = IOVA、MR1 = MAP_R / MAP_RW）。IOMMU がなければ拒否する
         (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_MAP_DMA) => {
             let f = cte(extra[0]).cap.dup()
             if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
             if a1 != kura_abi.MAP_R && a1 != kura_abi.MAP_RW { return kura_abi.E_INVALID_ARGUMENT }
             if a1 == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
-            let e = iommu.map(f.obj(), 1u64 << f.size_bits(), a0, a1 == kura_abi.MAP_RW)
+            let e = iommu.map(io_domain(&c), f.obj(), 1u64 << f.size_bits(), a0, a1 == kura_abi.MAP_RW)
             if e == kura_abi.OK { cte(extra[0]).cap.w1 = (a0 & !0xFFF) | iommu.IO_ASID }
             e
         }
-        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => iommu.unmap_page(a0)
+        (kura_abi.OBJ_IO_SPACE, kura_abi.L_IO_UNMAP_DMA) => iommu.unmap_page(io_domain(&c), a0)
         _ => kura_abi.E_ILLEGAL_OPERATION
     }
 }

@@ -122,6 +122,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
 | IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
+| IOMMU-DOM | デバイスごとのドメイン | 合格（既定の IOSpace からデバイスの IOSpace を作れる。デバイスの IOSpace からは作れない（IllegalOperation）。同じ IOVA に、そのデバイスのドメインと既定のドメインへ別々に登録できる。同じデバイスの IOSpace は同じドメイン。Frame を消すとどのドメインからも外れる） |
 | T-12 | io_uring を使う nginx | 未実施（Linux 互換レイヤは動的リンク・io_uring まで動くが、nginx そのものでの実測はまだ） |
 | T-13 | 64 コア・2 NUMA ノード | 合格（`KURA_SMP=64 KURA_NUMA=2`。全 64 コアでスレッドが動く、他のコアで動くスレッドと並行に自分の仕事が進む、他のコアで動いているスレッドの停止・再開・移動、コアをまたぐ Call/ReplyRecv、別のコアが読んでいるページを unmap するとすぐにページフォールト（TLB shootdown））。`kura.py test` は既定で 4 コア・2 NUMA ノード |
 | T-14 | ビッグカーネルロックを取らない syscall | 合格（他の 3 コアで時刻の syscall を呼び続けるスレッドと同時に、このコアでも呼ぶ。すべて fast path を通り、100 ms で約 2.2〜2.7 万回の呼出しの間にロックを取ったのは約 200 回（タイマ・スケジューラの分）。fast path を止めて比べると、同じ条件で約 3,600 回・ロックの取得 3,775 回（うち待たされた 2,980 回）で、呼出しの数は約 6 倍。TCG のエミュレーションでの値） |
@@ -155,7 +156,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-27 | △ | 監査ログの収集のみ |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
-| SR-03 | ○ | IOMMU（Intel VT-d の DMA リマッピング）。デバイスが DMA できるのは IOSpace に登録した Frame だけ（ktest の IOMMU、smoke の否定側の試験） |
+| SR-03 | ○ | IOMMU（Intel VT-d の DMA リマッピング）。デバイスが DMA できるのは IOSpace に登録した Frame だけで、デバイスごとにドメイン（ページ表）を分ける（kura_rt はデバイスごとの IOSpace に DMA の領域を登録する。ディスクはネットワークカードのバッファに DMA できない）。割込みの再割当て：デバイスの MSI のメッセージはカーネルが作り、表の項目ごとに送り元のデバイスを確かめる（ktest の IOMMU・IOMMU-DOM、smoke と multi の否定側の試験） |
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要。この環境の QEMU 8.2 は shstk/ibt を持たず確かめられない） |
 | SR-06 | ○ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。SPEC_CTRL の IBRS（拡張版があればそれ、なければ常に有効）・STIBP・SSBD（SSB_NO なら書かない）を各コアで設定して読み直す。コアで動かすアドレス空間が変わるたびに IBPB と RSB の埋め直し。割込みの入口の swapgs の後と、カーネル内の割込みの入口に lfence。利用者が決める添字（CNode のスロット・ASID・割込みのベクタ）は範囲の検査のあと分岐なしで補正する（`kernel/src/arch/spec.tsr`）。この環境の QEMU（TCG）は SPEC_CTRL を持たないため、MSR を書く経路はホストの単体テストで判定だけを確かめ、起動ログに一覧を出す（`KURA_CPU` で QEMU の CPU を変えられる） |
@@ -201,7 +202,9 @@ python3 kura/tools/kura.py multi
 
 `multi` はデバイスサーバ（`devd`）を 2 つのサーバ（`ua`・`ub`、同じ `apps/rtmulti`）で分け合う構成で、MAC アドレスが利用者ごとに分かれること、
 利用者どうしの UDP がデバイスサーバの中で切り替わること、2 つ目の利用者にもゲートウェイからのフレームが届くこと、ディスクと TPM が最初の利用者にしか見えないこと、
-送り元の MAC を偽ったフレームをデバイスサーバが捨てることを確かめます。
+送り元の MAC を偽ったフレームをデバイスサーバが捨てることを確かめます。IOMMU があれば、devd の MSI-X が割込みの再割当てを通ることと、
+ベクタを別のデバイスのものとして登録し直すと virtio-net の割込みが止まる（フレームは届くのに割込みが来ない）ことも確かめます（`devd.env` の `KURA_DEVD_IR_PROBE`）。
+`smoke` の IOMMU の否定側の試験は、ディスクに virtio-net の DMA の領域へ読み込ませ、デバイスごとのドメインで止まることを確かめます。
 
 **永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
 Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
@@ -275,7 +278,9 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `SYS_DEBUG_GETC`（0xFF03）・`SYS_DEBUG_WALLCLOCK`（0xFF04） | シリアル（COM1）からの 1 文字の読取り、RTC の UNIX 時刻 |
 | `Untyped.RetypeAt`（0x02） | デバイス Untyped の指定位置から Frame を切り出す（PCI の設定空間・BAR を写すため） |
 | `Frame.GetAddress`（0x44） | Frame の物理アドレス（DMA の宛先をデバイスに教えるため） |
-| `IOSpace.MapDMA`（0x60）・`UnmapDMA`（0x61） | Frame をデバイスの DMA の範囲（IOVA）に写す・外す。Frame のケイパビリティ 1 つにつき 1 か所で、写している間は CPU 用に写せず、Unmap・Delete・Revoke で IOMMU の表からも外れる。IOMMU がなければ IllegalOperation |
+| `IOSpace.MapDMA`（0x60）・`UnmapDMA`（0x61） | Frame をデバイスの DMA の範囲（IOVA）に写す・外す。Frame のケイパビリティ 1 つにつき 1 か所で、写している間は CPU 用に写せず、Unmap・Delete・Revoke で IOMMU の表からも外れる（どのドメインからも）。IOMMU がなければ IllegalOperation |
+| `IOSpace.Device`（0x62） | 既定の IOSpace から、デバイス（MR0 = リクエスタ ID）だけのドメインの IOSpace を作る（MR1 = 宛先のスロット、追加の CNode）。そのデバイスは自分のドメインの IOSpace に写した Frame にしか DMA できなくなる。同じデバイスなら同じドメイン（16 個まで）。デバイスの IOSpace からは作れない |
+| `IRQHandler.Msi`（0x53） | デバイス（MR0 = リクエスタ ID）がこのベクタの割込みを出すための MSI のメッセージ（返事の MR0 = アドレス、MR1 = データ）。割込みの再割当てがあれば、カーネルが表の項目（ベクタ・宛先・送り元のリクエスタ ID の確認）を書き、再割当て形式のメッセージを返す。なければ互換形式 |
 | VSpace の大きさ | 4 KiB から 8 KiB に（KPTI：後ろの 4 KiB がユーザ実行中の最上位表） |
 | `TCB.SetAffinity` | 動いている最中・待ちの最中のスレッドも移せる（他のコアで動いていれば IPI で止めてから移す）。補充とタイムアウトの待ち行列も新しいコアに移す |
 | BootInfo の `core_count`・SchedControl | 起動したコアの数と、コアごとの SchedControl（`w1` がコア番号） |
@@ -384,8 +389,9 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - コンソールはデバッグ用の syscall です。IP から上（TCP/IP）は Tsumugi のサーバの中（kura_rt）で動き、デバイスサーバが扱うのはフレームとディスクのブロックだけです
 - デバイスサーバは 1 つ、利用者は 4 つまでです。ディスクと TPM は最初の利用者だけが使え、ほかの利用者はネットワークだけです（ディスクを区画で分けて渡すことはしていません）。割込みは virtio-net の受信・送信だけで、virtio-blk は要求ごとに完了を見に行きます（ポーリング）
 - `devices = true` で直接扱う構成（`smoke`・`net6`）は、割込みを使わずポーリングで待ちます
-- IOMMU は最初の DMA リマッピング装置（DRHD）だけを使い、全デバイスを 1 つのドメインに入れます（デバイスを扱えるサーバが 1 つのため）。割込みの再割当て（IR）は使いません。IOMMU のページ表はカーネルの静的な領域（512 KiB）から作り、解放しません
-- 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表を試せます
+- IOMMU は最初の DMA リマッピング装置（DRHD）だけを使います。デバイスごとのドメインは 16 個までで、作ったドメインとページ表はカーネルの静的な領域（1 MiB）から作り、解放しません（デバイスサーバが作り直されても同じドメインを使います）。kura_rt はバス 0 のデバイスだけを扱います
+- 割込みの再割当ては、ECAP に QI と IR がある IOMMU で使います（無効化はすべて待ち行列で行います）。表は 256 項目で項目の番号がベクタ、宛先は BSP だけ、xAPIC の形式です（x2APIC・EIM は使いません）。互換形式の割込みは通さない設定（CFI を立てない）ですが、QEMU 8.2 の intel-iommu は CFI を実装しておらず互換形式を通すため、`multi` の試験では結果を表示するだけにしています
+- 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio、`intremap=on`）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表、`KURA_INTREMAP=0` で割込みの再割当てなしを試せます
 - カーネルの大部分（IPC・スケジューラ・ケイパビリティ・メモリ管理）はビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
 - ロックを取らないのは、今のコアで動いているスレッドのレジスタとコンソールにしか触れない syscall（`SYS_DEBUG_PUTC`・`TIME`・`GETC`・`WALLCLOCK`・`LOCKSTAT`）だけです。スケジューラを通らずに同じスレッドへ戻り、予算は次にロックを取って入ったときにまとめて消費します。そのコアへの同期の要求（TLB shootdown・停止・移動）が来ていれば使いません。デバイスのポーリング（`time_ns`）とコンソールの出力が他のコアの IPC と競らなくなります。ロックの統計は `SYS_DEBUG_LOCKSTAT`（`kura_libos.sys.lock_stat`）で読めます
 - root task と Tsumugi のサーバの最初のスレッドはコア 0 で動きます（policy でのコアの指定はまだありません）。std.thread のワーカーはコア 1 番から順に割り振ります
@@ -410,6 +416,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、IOMMU の割込みの再割当てとデバイスごとのドメイン、
+カーネルの細かいロックの残り（IPC・Notification・スケジューラをコアごとのロックへ。今は syscall の fast path とコンソールだけ）、NUMA を考えたメモリの割当てとサーバのコアへの配置、
 ディスクの鍵の回復の手段（回復用の鍵、Secure Boot の設定を変えたときの封印し直し）、
 Linux 互換レイヤの残り（io_uring の SQPOLL・登録、fork のコピーオンライト、nginx の実測による syscall の確定）、本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。

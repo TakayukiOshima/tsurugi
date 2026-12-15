@@ -148,8 +148,13 @@ pub const L_PT_UNMAP: u64 = 0x43
 pub const L_IRQ_GET: u64 = 0x50
 pub const L_IRQ_SET_NOTIFICATION: u64 = 0x51
 pub const L_IRQ_ACK: u64 = 0x52
+/// デバイス（MR0 = リクエスタ ID）がこのベクタの割込みを出すための MSI のメッセージ（返事の MR0 = アドレス、MR1 = データ）。
+/// 割込みの再割当てが有効なら、カーネルが再割当て表の項目を書き、そのデバイスからの割込みだけを通す
+pub const L_IRQ_MSI: u64 = 0x53
 pub const L_IO_MAP_DMA: u64 = 0x60
 pub const L_IO_UNMAP_DMA: u64 = 0x61
+/// 既定の IOSpace から、デバイス（MR0 = リクエスタ ID）だけのドメインの IOSpace を作る（MR1 = 宛先のスロット、追加の CNode）
+pub const L_IO_DEVICE: u64 = 0x62
 
 /// Frame Map の権限（6.3）
 pub const MAP_R: u64 = 0

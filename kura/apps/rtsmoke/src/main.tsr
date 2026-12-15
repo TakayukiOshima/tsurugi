@@ -374,9 +374,15 @@ fn main() {
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
-        Some((ok, st)) => {
-            println("RTSMOKE: iommu probe: disk read into an unregistered page, device status {:#x}", st as u64)
-            check("iommu blocks device DMA to an unregistered page", ok)
+        Some((ok, st, other)) => {
+            if other {
+                // デバイスごとのドメイン：virtio-net のドメインにだけ登録したページへのディスクの DMA
+                println("RTSMOKE: iommu probe: disk read into the network card's DMA buffer, device status {:#x}", st as u64)
+                check("iommu blocks device DMA to another device's buffer (per-device domains)", ok)
+            } else {
+                println("RTSMOKE: iommu probe: disk read into an unregistered page, device status {:#x}", st as u64)
+                check("iommu blocks device DMA to an unregistered page", ok)
+            }
         }
         None => println("RTSMOKE: iommu probe skipped (no IOMMU or no local disk)")
     }

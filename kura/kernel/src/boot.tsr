@@ -428,7 +428,8 @@ pub fn init(h: &Handoff) {
     let dmar = find_table(h.rsdp_phys, 0x5241_4D44)   // "DMAR"
     let drhd = iommu.drhd_base(dmar)
     if iommu.init(drhd, h.kernel_virt, h.kernel_phys) {
-        console.puts("kura: IOMMU (VT-d) DMA remapping on\n")
+        console.puts("kura: IOMMU (VT-d) DMA remapping on (per-device domains)\n")
+        if iommu.ir_enabled() { console.puts("kura: VT-d interrupt remapping on (source-checked entries; compatibility format not allowed)\n") }
     } else {
         console.puts("kura: IOMMU not found: device DMA is not restricted\n")
     }

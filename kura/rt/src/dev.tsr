@@ -77,8 +77,15 @@ pub fn reserve_dma(n: usize) {
     }
 }
 
-/// DMA 用の 2 MiB（仮想アドレス, 物理アドレス）
-pub fn dma_region() -> Option[(u64, u64)] {
+/// DMA 用の 2 MiB（仮想アドレス, 物理アドレス）。既定のドメイン（デバイスごとのドメインを持たないデバイス）に登録する
+pub fn dma_region() -> Option[(u64, u64)] { dma_region_for(NO_DEVICE) }
+
+/// dma_region_for に渡す「どのデバイスでもない」（既定の IOSpace に登録する）
+pub const NO_DEVICE: u64 = 0x1_0000
+
+/// デバイス（リクエスタ ID rid）だけが DMA できる 2 MiB（仮想アドレス, 物理アドレス）。IOMMU があれば、そのデバイスの
+/// ドメインの IOSpace に登録する（ほかのデバイスはこの範囲に DMA できない）
+pub fn dma_region_for(rid: u64) -> Option[(u64, u64)] {
     // SAFETY: 単一スレッド
     let pooled = unsafe { if DMA_POOL_N > 0 { DMA_POOL_N -= 1; Some(DMA_POOL[DMA_POOL_N]) } else { None } }
     let slot = match pooled {
@@ -92,7 +99,7 @@ pub fn dma_region() -> Option[(u64, u64)] {
     let pa = inv.frame_address(slot)?
     // IOMMU があれば、この 2 MiB だけをデバイスの DMA の範囲として登録する（IOVA = 物理アドレス）。
     // ケイパビリティ 1 つにつき写せるのは 1 か所なので、複製を IOSpace に写す
-    if !register_dma(slot, pa) { return None }
+    if !register_dma_for(rid, slot, pa) { return None }
     // ドライバごとに別の 2 MiB（virtio-net と virtio-blk）
     // SAFETY: 単一スレッド
     let va = unsafe { let v = NEXT_DMA; NEXT_DMA += 0x20_0000; v }
@@ -119,11 +126,40 @@ pub fn iommu_active() -> bool {
     unsafe { IOMMU == 1 }
 }
 
-/// Frame（slot、物理アドレス pa）をデバイスの DMA の範囲に登録する。IOMMU がない（E_ILLEGAL_OPERATION）なら何もしない
-pub fn register_dma(slot: u64, pa: u64) -> bool {
+/// デバイスごとの IOSpace（リクエスタ ID, スロット）
+static mut IO_DEV: [8](u64, u64) = [(0, 0); 8]
+static mut IO_DEV_N: usize = 0
+
+/// デバイス rid の IOSpace（初めてなら既定の IOSpace から作る。作れなければ既定の IOSpace）
+pub fn io_space_for(rid: u64) -> u64 {
+    if rid == NO_DEVICE { return server.S_IO_SPACE }
+    // SAFETY: 単一スレッド（デバイスの用意は起動時）
+    unsafe {
+        let mut i = 0usize
+        while i < IO_DEV_N { if IO_DEV[i].0 == rid { return IO_DEV[i].1 }; i += 1 }
+        if IO_DEV_N >= 8 { return server.S_IO_SPACE }
+        let slot = take_slot()
+        if inv.io_device(server.S_IO_SPACE, rid, server.S_CNODE, slot) != kura_abi.OK { return server.S_IO_SPACE }
+        IO_DEV[IO_DEV_N] = (rid, slot)
+        IO_DEV_N += 1
+        slot
+    }
+}
+
+/// デバイスごとのドメインを使っているか（io_space_for で 1 つでも作れたか）
+pub fn per_device_domains() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { IO_DEV_N > 0 }
+}
+
+/// Frame（slot、物理アドレス pa）をデバイスの DMA の範囲（既定のドメイン）に登録する。IOMMU がない（E_ILLEGAL_OPERATION）なら何もしない
+pub fn register_dma(slot: u64, pa: u64) -> bool { register_dma_for(NO_DEVICE, slot, pa) }
+
+/// Frame（slot、物理アドレス pa）をデバイス rid の DMA の範囲に登録する（IOVA = 物理アドレス）
+pub fn register_dma_for(rid: u64, slot: u64, pa: u64) -> bool {
     let io = take_slot()
     if inv.copy(server.S_CNODE, io, server.S_CNODE, slot, kura_abi.R_ALL) != kura_abi.OK { return false }
-    let e = inv.io_map_dma(server.S_IO_SPACE, io, pa, kura_abi.MAP_RW)
+    let e = inv.io_map_dma(io_space_for(rid), io, pa, kura_abi.MAP_RW)
     if e == kura_abi.OK {
         // SAFETY: 単一スレッド
         unsafe { IOMMU = 1 }
