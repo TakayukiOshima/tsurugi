@@ -213,6 +213,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     // ---- オブジェクト ----
     // 大きく揃える必要のあるもの（8 MiB の DMA 用 Untyped）を最初に切り出す。後にすると、ウォーターマークを
     // 8 MiB の境界まで進める分（最大 8 MiB）が無駄になり、ヒープの大きいサーバでは最後の小さなオブジェクトが入らなくなる
+    // CNode のスロットは slot_base(i)（destroy がそこからデバイス Untyped を戻す）。切り出しは DMA 用 Untyped の後
+    let cn = b.take()
     let needs_dma = p.devices || p.spawn_mib > 0 || (p.threads > 0 && !p.test_privileges)
     let dma_u = if needs_dma {
         let u = b.take()
@@ -220,7 +222,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         u
     } else { 0 }
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
-    let cn = b.make(kura_abi.OBJ_CNODE, server.SERVER_CNODE_BITS)
+    check(inv.retype(b.ut, kura_abi.OBJ_CNODE, server.SERVER_CNODE_BITS, ROOT_CN, cn, 1), "retype for a server")
     let cn_g = b.take()
     // ガード（64 - 8 ビット）付きの CNode ケイパビリティ（CPtr = スロット番号）
     check(inv.mint(ROOT_CN, cn_g, ROOT_CN, cn, kura_abi.R_ALL, ((64 - server.SERVER_CNODE_BITS) << 58)), "mint cnode guard")
