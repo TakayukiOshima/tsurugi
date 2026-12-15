@@ -62,6 +62,9 @@ struct Nic {
     prev6: [16]u8
     /// ルータ広告で知った DNS サーバ（RDNSS）と期限
     rdnss: Vec[([16]u8, u64)]
+    /// IP の断片の組み立てと、送る断片の識別子（IPv4 は下位 16 ビット）
+    reasm: kura_rt.frag.Reasm
+    ip_id: u32
 }
 
 static mut NIC: u64 = 0
@@ -157,7 +160,7 @@ pub fn init_device(vector: u64) -> bool {
     let n = Nic { shared: 0, common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
-        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new() }
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -227,7 +230,7 @@ fn init_remote() {
     let n = Nic { shared: sh, common: 0, notify: 0, notify_mult: 0u32, devcfg: 0, rx_notify_off: 0u16, tx_notify_off: 0u16, va: 0, pa: 0,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: kura_rt.drvshm.mac(sh), ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
-        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new() }
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     start_stack("network via device server")
@@ -593,10 +596,11 @@ fn checksum(b: &[]u8) -> u16 {
     !(s as u16)
 }
 
-fn ip_packet(dst: &[4]u8, proto: u8, payload: &[]u8) -> Vec[u8] {
+/// IPv4 のパケット（flags_off：DF 0x4000・MF 0x2000 と、8 バイト単位の位置）
+fn ip_packet(dst: &[4]u8, proto: u8, payload: &[]u8, id: u16, flags_off: u16) -> Vec[u8] {
     let n = nic()
     let total = 20 + payload.len()
-    let mut h = Vec.from_slice(&[69u8, 0u8, (total >> 8) as u8, (total & 255) as u8, 0u8, 0u8, 64u8, 0u8, 64u8, proto, 0u8, 0u8])
+    let mut h = Vec.from_slice(&[69u8, 0u8, (total >> 8) as u8, (total & 255) as u8, (id >> 8) as u8, id as u8, (flags_off >> 8) as u8, flags_off as u8, 64u8, proto, 0u8, 0u8])
     h.extend_from_slice(&n.ip)
     h.extend_from_slice(dst)
     let c = checksum(h.as_slice())
@@ -655,14 +659,13 @@ pub fn send(src_port: u16, dst: [16]u8, port: u16, data: &[]u8) -> bool {
     u.push(0u8)
     u.push(0u8)
     u.extend_from_slice(data)
-    if !ip.is_v4(&dst) {
-        // IPv6 の UDP は検査和が必須
-        let src = source6(&dst)
-        let mut c = ip.l4_csum(&src, &dst, 17u8, u.as_slice())
-        if c == 0u16 { c = 65535u16 }
-        u[6] = (c >> 8) as u8
-        u[7] = c as u8
-    }
+    if ul > kura_rt.frag.MAX_LEN - 48 { return false }
+    // 検査和（IPv6 は必須。IPv4 も断片にした大きなデータグラムを確かめられるように付ける）
+    let src = if ip.is_v4(&dst) { ip.v4(nic().ip) } else { source6(&dst) }
+    let mut c = ip.l4_csum(&src, &dst, 17u8, u.as_slice())
+    if c == 0u16 { c = 65535u16 }
+    u[6] = (c >> 8) as u8
+    u[7] = c as u8
     send_ip(dst, 17u8, u.as_slice())
 }
 
@@ -674,15 +677,38 @@ pub fn send_ip(dst: [16]u8, proto: u8, payload: &[]u8) -> bool {
     if !kura_rt.netif.present() { return false }
     if !ip.is_v4(&dst) { send6(dst, proto, payload, 64u8); return true }
     let d4 = ip.to_v4(&dst)
-    let pkt = ip_packet(&d4, proto, payload)
+    // MTU（1500）を超えるものは断片にする（DF を立てない。断片は 8 バイト単位）
+    if 20 + payload.len() > MTU {
+        let id = next_ip_id()
+        for (off, n, more) in kura_rt.frag.split(payload.len(), MTU - 20).iter() {
+            let fo = ((*off / 8) as u16) | if *more { 0x2000u16 } else { 0u16 }
+            send4(&d4, ip_packet(&d4, proto, &payload[*off..*off + *n], id as u16, fo))
+        }
+        return true
+    }
+    send4(&d4, ip_packet(&d4, proto, payload, 0u16, 0x4000u16))
+    true
+}
+
+/// リンクの MTU と、IPv6 で断片にするときの大きさ（IPv6 の最小の MTU。経路の MTU を調べないため）
+const MTU: usize = 1500
+const MTU6_FRAG: usize = 1280
+
+fn first_ip_id() -> u32 { kura_rt.store.rdrand() as u32 }
+fn next_ip_id() -> u32 {
+    let n = nic()
+    n.ip_id = n.ip_id.wrapping_add(1)
+    n.ip_id
+}
+
+fn send4(d4: &[4]u8, pkt: Vec[u8]) {
     // 同報は ARP を使わず、Ethernet の同報で送る
-    if is_broadcast4(&d4) { let f = eth(&[255u8; 6], 2048u16, pkt.as_slice()); send_frame(f.as_slice()); return true }
-    let hop = next_hop(&d4)
+    if is_broadcast4(d4) { let f = eth(&[255u8; 6], 2048u16, pkt.as_slice()); send_frame(f.as_slice()); return }
+    let hop = next_hop(d4)
     match mac_of(&hop) {
         Some(m) => { let f = eth(&m, 2048u16, pkt.as_slice()); send_frame(f.as_slice()) }
-        None => { if nic().pending.len() < 64 { nic().pending.push((hop, pkt)) }; arp_request(hop) }
+        None => { if nic().pending.len() < 128 { nic().pending.push((hop, pkt)) }; arp_request(hop) }
     }
-    true
 }
 
 // ---------------- IPv6 ----------------
@@ -721,11 +747,22 @@ fn icmp6(src: &[16]u8, dst: &[16]u8, body: &mut Vec[u8]) {
 
 fn send6(dst: [16]u8, nh: u8, payload: &[]u8, hop: u8) {
     let src = source6(&dst)
-    let pkt = ip6_packet(&src, &dst, nh, hop, payload)
-    let nhop = next_hop6(&dst)
+    if 40 + payload.len() <= MTU { send6_pkt(&dst, ip6_packet(&src, &dst, nh, hop, payload)); return }
+    // MTU を超えるものは断片ヘッダ（44）を付けて 1280 バイト以下に分ける（RFC 8200 4.5）
+    let id = next_ip_id()
+    for (off, n, more) in kura_rt.frag.split(payload.len(), MTU6_FRAG - 48).iter() {
+        let fo = (*off as u16) | if *more { 1u16 } else { 0u16 }
+        let mut f = Vec.from_slice(&[nh, 0u8, (fo >> 8) as u8, fo as u8, (id >> 24) as u8, (id >> 16) as u8, (id >> 8) as u8, id as u8])
+        f.extend_from_slice(&payload[*off..*off + *n])
+        send6_pkt(&dst, ip6_packet(&src, &dst, 44u8, hop, f.as_slice()))
+    }
+}
+
+fn send6_pkt(dst: &[16]u8, pkt: Vec[u8]) {
+    let nhop = next_hop6(dst)
     match mac_of6(&nhop) {
         Some(m) => { let f = eth(&m, 34525u16, pkt.as_slice()); send_frame(f.as_slice()) }
-        None => { if nic().pending6.len() < 64 { nic().pending6.push((nhop, pkt)) }; neighbor_solicit(nhop) }
+        None => { if nic().pending6.len() < 128 { nic().pending6.push((nhop, pkt)) }; neighbor_solicit(nhop) }
     }
 }
 
@@ -780,10 +817,37 @@ fn handle6(p: &[]u8) {
     let mine = dst == n.ip6 || dst == n.ll6
     let mcast = ip.is_multicast6(&dst)
     if !mine && !mcast { return }
-    let body = &p[40..40 + plen]
+    // 拡張ヘッダを飛ばし、断片なら組み立てる
+    let (up, at, fr) = match kura_rt.frag.ext6(nh, &p[40..40 + plen]) { Some(x) => x, None => return }
+    match fr {
+        None => deliver6(&src, &dst, up, &p[40 + at..40 + plen], p[7], mine, false),
+        Some((off, more, id)) => {
+            let now = sys.time_ns()
+            match nic().reasm.add(src, dst, id, up, off, more, &p[40 + at..40 + plen], now) {
+                kura_rt.frag.Frag.Done(v) => {
+                    // 組み立てた部分の拡張ヘッダ（断片ヘッダの後ろ）。断片の中の断片は捨てる
+                    match kura_rt.frag.ext6(up, v.as_slice()) {
+                        Some((u2, at2, None)) => deliver6(&src, &dst, u2, &v.as_slice()[at2..v.len()], p[7], mine, true),
+                        _ => {}
+                    }
+                }
+                kura_rt.frag.Frag.Pending => {}
+            }
+        }
+    }
+}
+
+/// IPv6 の上位のプロトコル（ICMPv6・TCP・UDP）に渡す
+fn deliver6(src_r: &[16]u8, dst_r: &[16]u8, nh: u8, body: &[]u8, hop: u8, mine: bool, fragmented: bool) {
+    let src = *src_r
+    let dst = *dst_r
+    let n = nic()
+    let mut i = 0usize
     if nh == 58u8 {
         if body.len() < 4 || ip.l4_csum(&src, &dst, 58u8, body) != 0u16 { return }
         let ty = body[0]
+        // 近隣探索のメッセージは断片にしてはならない（RFC 6980）
+        if fragmented && ty >= 133u8 && ty <= 137u8 { return }
         if ty == 135u8 && body.len() >= 24 {
             // 近隣要請：自分のアドレスなら近隣広告（NA）で答える
             let mut t = [0u8; 16]
@@ -810,7 +874,7 @@ fn handle6(p: &[]u8) {
             // 検出中のアドレスの近隣広告：ほかの台が使っている
             if tentative(&t) { dad_failed(t); return }
             match ll_option(&body[24..body.len()], 2u8) { Some(m) => learn6(t, m), None => {} }
-        } else if ty == 134u8 && p[7] == 255u8 {
+        } else if ty == 134u8 && hop == 255u8 {
             router_advert(&src, body)
         } else if ty == 128u8 && mine {
             // エコー要求：同じ中身で答える
@@ -865,21 +929,41 @@ fn handle(f: &[]u8) {
     if ty != 2048u16 || p.len() < 20 { return }
     let ihl = ((p[0] & 15u8) as usize) * 4
     let total = ((p[2] as usize) << 8) | (p[3] as usize)
-    if (p[9] != 17u8 && p[9] != 6u8) || total > p.len() || ihl < 20 || total < ihl + 8 { return }
+    if p[0] >> 4 != 4u8 || ihl < 20 || total > p.len() || total < ihl || checksum(&p[0..ihl]) != 0u16 { return }
+    let proto = p[9]
+    if proto != 17u8 && proto != 6u8 { return }
     let dst = [p[16], p[17], p[18], p[19]]
     // 自分宛てと同報（同報は UDP だけ）
     let bcast = is_broadcast4(&dst)
-    if dst != nic().ip && !(bcast && p[9] == 17u8) { return }
+    if dst != nic().ip && !(bcast && proto == 17u8) { return }
     let src = [p[12], p[13], p[14], p[15]]
-    if p[9] == 6u8 {
-        if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((ip.v4(src), ip.v4(dst), Vec.from_slice(&p[ihl..total]))) }
+    let fl = ((p[6] as usize) << 8) | (p[7] as usize)
+    let more = fl & 0x2000 != 0
+    let off = (fl & 0x1FFF) * 8
+    if !more && off == 0 { deliver4(src, dst, proto, &p[ihl..total]); return }
+    // 断片：揃ったら上位に渡す（識別子は 16 ビット）
+    let id = ((p[4] as u32) << 8) | (p[5] as u32)
+    let now = sys.time_ns()
+    match nic().reasm.add(ip.v4(src), ip.v4(dst), id, proto, off, more, &p[ihl..total], now) {
+        kura_rt.frag.Frag.Done(v) => deliver4(src, dst, proto, v.as_slice()),
+        kura_rt.frag.Frag.Pending => {}
+    }
+}
+
+/// IPv4 の上位のプロトコル（TCP・UDP）に渡す
+fn deliver4(src: [4]u8, dst: [4]u8, proto: u8, u: &[]u8) {
+    if proto == 6u8 {
+        if u.len() >= 20 && nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((ip.v4(src), ip.v4(dst), Vec.from_slice(u))) }
         return
     }
-    let u = &p[ihl..total]
+    if u.len() < 8 { return }
     let sport = ((u[0] as u16) << 8) | (u[1] as u16)
     let dport = ((u[2] as u16) << 8) | (u[3] as u16)
-    if !nic().ports.contains(&dport) { return }
-    if nic().inbox.len() < 1024 { nic().inbox.push((dport, ip.v4(src), sport, Vec.from_slice(&u[8..u.len()]))) }
+    let ul = ((u[4] as usize) << 8) | (u[5] as usize)
+    if ul < 8 || ul > u.len() || !nic().ports.contains(&dport) { return }
+    // 検査和（0 なら付いていない）
+    if (u[6] != 0u8 || u[7] != 0u8) && ip.l4_csum(&ip.v4(src), &ip.v4(dst), 17u8, &u[0..ul]) != 0u16 { return }
+    if nic().inbox.len() < 1024 { nic().inbox.push((dport, ip.v4(src), sport, Vec.from_slice(&u[8..ul]))) }
 }
 
 /// virtio-net の受信の待ち行列から 1 つ取り出す（バッファはすぐに返す。返したら device_rx_done で知らせる）

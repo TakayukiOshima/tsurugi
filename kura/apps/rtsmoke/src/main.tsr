@@ -371,6 +371,7 @@ fn main() {
     check("child bandwidth limit", free.contains("bw=ok") && capped.contains("bw=ok") && field(&capped, "ms=") >= 1200 && field(&free, "ms=") < field(&capped, "ms="))
     concurrent_children()
     threads()
+    udp_fragments()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
@@ -392,6 +393,30 @@ fn main() {
 
 /// std.thread：ワーカー（追加の TCB）で動く。スコープ付きスレッド・Arc と Mutex・スレッドの中のメモリ確保・
 /// 別のコアで同時に動いていること（待ち合わせを回って待つ）・sleep を確かめる
+/// MTU を超える UDP（6000 バイト）をホストの折返し（tools/kura.py の udp_echo。10.0.2.2:47123）へ送り、同じものが返ること：
+/// 送る側は Kura が断片にし、返りは QEMU（slirp）が断片にしたものを Kura が組み立てる
+fn udp_fragments() {
+    let fd = kura_rt.sock.p_socket(2, false)
+    let mut data: Vec[u8] = Vec.new()
+    let mut k = 0usize
+    while k < 6000 { data.push(((k * 13 + 5) % 256) as u8); k += 1 }
+    let to = kura_rt.ip.v4([10u8, 0u8, 2u8, 2u8])
+    let mut buf: Vec[u8] = Vec.repeat_value(0u8, 65536)
+    let mut ok = false
+    let mut tries = 0
+    while !ok && tries < 10 {
+        let _ = kura_rt.sock.p_sendto(fd, data.as_ptr(), data.len(), to, 47123)
+        let t = std.time.unix_ms() + 1000
+        while !ok && std.time.unix_ms() < t {
+            let (r, _, _) = kura_rt.sock.p_recvfrom(fd, buf.as_mut_ptr(), buf.len())
+            if r >= 0 { ok = r as usize == data.len() && &buf.as_slice()[0..data.len()] == data.as_slice() } else { kura_rt.netclient.wait(10_000_000) }
+        }
+        tries += 1
+    }
+    let _ = kura_rt.sock.p_close(fd)
+    check("udp over ipv4 fragmented and reassembled with the host", ok)
+}
+
 fn threads() {
     let n = std.thread.available_parallelism()
     println("RTSMOKE: threads: {} cpus (policy threads = {})", n, server_threads())

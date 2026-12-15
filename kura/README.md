@@ -202,9 +202,10 @@ python3 kura/tools/kura.py multi
 
 `multi` はデバイスサーバ（`devd`）を 2 つのサーバ（`ua`・`ub`、同じ `apps/rtmulti`）で分け合う構成で、MAC アドレスが利用者ごとに分かれること、
 利用者どうしの UDP がデバイスサーバの中で切り替わること、2 つ目の利用者にもゲートウェイからのフレームが届くこと、ディスクと TPM が最初の利用者にしか見えないこと、
-送り元の MAC を偽ったフレームをデバイスサーバが捨てることを確かめます。IOMMU があれば、devd の MSI-X が割込みの再割当てを通ることと、
+送り元の MAC を偽ったフレームをデバイスサーバが捨てること、MTU を超える UDP（6000 バイト）が IPv4・IPv6 とも断片にされて組み立て直されることを確かめます。IOMMU があれば、devd の MSI-X が割込みの再割当てを通ることと、
 ベクタを別のデバイスのものとして登録し直すと virtio-net の割込みが止まる（フレームは届くのに割込みが来ない）ことも確かめます（`devd.env` の `KURA_DEVD_IR_PROBE`）。
 `smoke` の IOMMU の否定側の試験は、ディスクに virtio-net の DMA の領域へ読み込ませ、デバイスごとのドメインで止まることを確かめます。
+`smoke` は、ホストの UDP の折返し（`tools/kura.py` が 127.0.0.1:47123 で動かす）と 6000 バイトのデータグラムを往復させ、QEMU（slirp）の IPv4 の断片化・再構成とも相互に動くことを確かめます。
 
 **永続ストレージ**：`smoke` と `tsumugi` の構成では、QEMU に virtio-blk のディスク（`kura/build/<構成>-disk.img`。初めて使うときに 0 で埋めて作り、
 Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で別のファイル、`KURA_DISK_MIB` で作るときの大きさ）を付けます。消せば最初の状態から起動します。
@@ -254,7 +255,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 |---|---|
 | `rt/`（kura_rt） | `std="full"` の Tsurugi プログラムを Kura で動かすランタイム。malloc/free（2 MiB の Frame を並べたヒープ）、シリアルの入出力、時計（起動からの ns と RTC）、initrd の `rootfs/` から作る RAM のファイルシステム（virtio-blk のディスクがあれば変更を記録して再起動後も残す）、引数と環境変数（`<名前>.args`・`<名前>.env`）、libm、POSIX 風の UDP ソケット、libsodium 互換の暗号（`kura/crypto` の純 Tsurugi 実装）。TPM 2.0（`rt/src/tpm.tsr`：TIS のドライバ、鍵の封印と解除、起動の記録、PCR）。std.thread（`rt/src/thread.tsr`）：policy の `threads` のサーバでは、追加のスレッド（ワーカー。TCB・SchedContext・Notification・IPC バッファを持ち、コア 1 番から順に割り振る）で std.thread の関数を動かす。futex は待つスレッドの Notification の表、ヒープは spin lock で守る。CPU の数は `threads + 1` とコアの数の小さい方を答える（`threads` がなければ 1） |
 | `apps/devd`・`rt/src/drvserver.tsr` | デバイスサーバ（policy の `driver = true`）。virtio-net を MSI-X の割込み（ベクタ 0x40）で、virtio-blk を利用者の Call で扱う。利用者（4 つまで）とは、利用者ごとに root が渡す 2 MiB の共有の領域（`rt/src/drvshm.tsr`：受信・送信のリング 256 枠ずつとディスクのデータ）と Notification でやり取りする。利用者ごとに MAC アドレスを分け（利用者 0 は virtio-net のもの）、受信したフレームを宛先の MAC で配り（同報は全員）、利用者どうしのフレームは中で切り替え、送り元の MAC を偽ったフレームは捨てる。利用者が 2 つ以上なら、受信リングがいっぱいの利用者の分は捨てる（ほかの利用者を止めない）。ディスクと TPM は利用者 0 だけ。落ちても root が作り直し、リングの続きから動く |
-| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP（IPv4 の同報の送受信と、ARP 表を `/proc/net/arp` の形式で読む `arp_text` を含む）。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。ルータ広告の接頭辞と DNS サーバ（RDNSS）を使い、アドレスは重複アドレス検出（DAD）をしてから確定する。拡張ヘッダは扱わない。ECAM は ACPI の MCFG から探す |
+| `rt/src/netclient.tsr` | virtio-net（modern、PCI 0x1AF4:0x1041）のドライバと、Ethernet・ARP・IPv4・IPv6・UDP（IPv4 の同報の送受信と、ARP 表を `/proc/net/arp` の形式で読む `arp_text` を含む）。フレームの出し入れは、デバイスサーバ経由（共有のリング。届くと Notification で起こされる）か、`devices = true` のときは直接（ポーリング）。IPv6 は近隣探索（NS・NA）と ICMPv6 のエコーに答え、アドレスは接頭辞（`KURA_PREFIX6`、既定 fec0::/64）＋ MAC の EUI-64 とリンクローカル（`KURA_IP6`・`KURA_GATEWAY6` で変えられる）。ルータ広告の接頭辞と DNS サーバ（RDNSS）を使い、アドレスは重複アドレス検出（DAD）をしてから確定する。IP の断片化と再構成（`rt/src/frag.tsr`。IPv4 は MTU 1500、IPv6 は断片ヘッダを付けて 1280 バイト以下に分ける）と、IPv6 の拡張ヘッダ（Hop-by-Hop・宛先オプション・終点の経路ヘッダ・断片ヘッダ）を扱う。IPv4 のヘッダと UDP の検査和を確かめる。ECAM は ACPI の MCFG から探す |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
 | `rt/src/blk.tsr` | ディスクのドライバ。NVMe（PCI のクラス 01:08:02）：管理用の待ち行列で Identify（コントローラ・名前空間 1）をして I/O の待ち行列（1 組、64 個）を作り、Read・Write・Flush を PRP（2 ページを超えるときは PRP の表）で出して完了の位相を見て待つ（ポーリング。1 回の大きさは MDTS まで、512 バイトのブロックの名前空間だけ）。virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
 | `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する |
@@ -378,7 +379,8 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - Linux のプログラムのスレッド（pthread）は 1 プロセス 32 本までです。シグナルは syscall の区切りで届くので、syscall をせずに計算し続けているスレッドへは次の syscall まで届きません（SIGKILL も同じ）。キューに積むリアルタイムシグナル（同じ番号を複数回）・SIGSTOP による停止・プロセスを越えるシグナルはありません。/proc の大半がありません。io_uring は SQPOLL・IOPOLL・登録したバッファや fd（io_uring_register）・SQE128/CQE32 がなく、操作は親が順に行います（並列にはならない）。共有ライブラリのページは 1 枚ごとに CSpace の欄を使い（書けるページは 2 つ）、munmap しても区画のメモリはプロセスが終わるまで戻りません（dlopen・dlclose を繰り返すと減る）。fork は空間を写すので、親が使っている分だけ時間とメモリがかかり（コピーオンライトではない）、MAP_SHARED の無名の写像も親子で共有されません。fork の子には呼んだスレッドだけが写り、ソケット・epoll の fd は渡りません。同時に動かせるプロセスは区画の数（spawn_mib に応じて 1〜4）までで、子プロセスもそれを使います（空きがなければ fork・vfork の子の execve が EAGAIN。ふつうのプロセスの execve は自分の区画を譲るので動く）。子の終わりは wait4 では終了コードとして返り、シグナルで終わったかは区別しません。execve できるのは読めるファイルと /bin の下の Linux の ELF だけです（#! のスクリプトは ENOEXEC）。メモリの権限は区別せず（mprotect は PROT_NONE で取った範囲を裏付けるだけ）、PROT_NONE の見張りのページに触れても止まりません。
   mprotect は何もしません（ページの権限は ELF の LOAD のまま、ヒープ・mmap は読み書きのみで実行できない）。ファイルは開いたときに中身を読み込み、書き戻すのは close・fsync・終了のときです
 - 子プロセスは同時に最大 4 つです（区画が空くまで Busy。Tsumugi は順番待ちにする）。親は子のソケットの操作を poll の中で代わりに行うので、1 つの子を長く待つ poll の間はほかの子の通信が進みません。名前の解決は /etc/hosts（RAM のファイルシステムにあれば）を先に見ます。検索ドメインはありません
-- IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。使う前に重複アドレス検出（DAD）をします（RFC 4862。待つ 1 秒の間もアドレスは使い、重複と分かったら使わない。リンクローカルの重複は記録に残すだけ）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、KURA_DNS の指定がなければ先に問い合わせます（最後に 10.0.2.3）。DHCPv6 は使いません。拡張ヘッダと断片化（IPv4・IPv6 とも）は扱いません
+- IPv6 のアドレスはルータ広告（SLAAC：/64 の接頭辞＋EUI-64、ゲートウェイは広告の送り元）で決め、届くまでは既定の接頭辞（KURA_PREFIX6）を使います。使う前に重複アドレス検出（DAD）をします（RFC 4862。待つ 1 秒の間もアドレスは使い、重複と分かったら使わない。リンクローカルの重複は記録に残すだけ）。ルータ広告の DNS サーバ（RDNSS、RFC 8106）を覚え、KURA_DNS の指定がなければ先に問い合わせます（最後に 10.0.2.3）。DHCPv6 は使いません。
+- IP の断片（IPv4・IPv6）は組み立て直します。重なる断片が届いたらそのデータグラムを捨て（RFC 5722）、30 秒で揃わなければ捨てます。同時に組み立てるのは 16 個・合わせて 256 KiB までです。送るときは IPv4 はリンクの MTU（1500）で、IPv6 は 1280 バイト以下に分けます。経路の MTU は調べません（ICMP の Packet Too Big・Fragmentation Needed は使わず、TCP は MSS 1400 で DF を立てて送ります）。IPv6 の拡張ヘッダの選択肢は読まずに飛ばし、中継を求める経路ヘッダ・2 つ目の Hop-by-Hop・断片にされた近隣探索は捨てます
 - TCP の SACK（RFC 2018）は、回復中に届いた ACK 1 つにつき SACK で分かった欠けを 1 つ送り直す、RFC 6675 を簡略にした形です（相手が SACK を申し出なければ NewReno で、部分 ACK ごとに 1 つずつ送り直します）。2 台の Kura の試験（セグメントの 1/6 を捨てて 200 KB）では、SACK なしの 2.3 秒・時間切れ 7 回に対し、SACK ありは 1.2 秒・時間切れ 2 回でした。タイムスタンプ・遅延 ACK・ペーシングはありません
 - ファイルシステムは RAM の上にあり、ディスクには変更の記録を書きます（全体がメモリに収まる大きさまで）
 - ディスクの鍵が出ない起動（Secure Boot の設定を変えた・承認のないイメージ）から戻す手段（回復用の鍵、PCR 7 の新しい値での封印し直し）はまだありません。
@@ -394,7 +396,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio、`intremap=on`）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表、`KURA_INTREMAP=0` で割込みの再割当てなしを試せます
 - カーネルの大部分（IPC・スケジューラ・ケイパビリティ・メモリ管理）はビッグカーネルロックで 1 度に 1 コアしか動きません（ユーザ空間は全コアで並行に動きます）。アイドルのコアはロックを外して `hlt` で待ちます
 - ロックを取らないのは、今のコアで動いているスレッドのレジスタとコンソールにしか触れない syscall（`SYS_DEBUG_PUTC`・`TIME`・`GETC`・`WALLCLOCK`・`LOCKSTAT`）だけです。スケジューラを通らずに同じスレッドへ戻り、予算は次にロックを取って入ったときにまとめて消費します。そのコアへの同期の要求（TLB shootdown・停止・移動）が来ていれば使いません。デバイスのポーリング（`time_ns`）とコンソールの出力が他のコアの IPC と競らなくなります。ロックの統計は `SYS_DEBUG_LOCKSTAT`（`kura_libos.sys.lock_stat`）で読めます
-- root task と Tsumugi のサーバの最初のスレッドはコア 0 で動きます（policy でのコアの指定はまだありません）。std.thread のワーカーはコア 1 番から順に割り振ります
+- root task はコア 0 で動きます。サーバの最初のスレッドは policy の `core`（既定 0）で動き、std.thread のワーカーは同じ NUMA ノードのほかのコアから順に割り振ります
 - std.thread のワーカーは一度作ると消さず、次の仕事を待ちます（最大 `threads` 個。それより多く同時に spawn すると、待ち行列に入って空いたワーカーが順に動かします）。ワーカーのスタックは 256 KiB です
 - kura_rt のファイル・ソケット・標準入出力の表はロックで守っていないため、std.thread のスレッドの中では計算とメモリの確保・解放だけを行います（入出力は最初のスレッドから）
 - NUMA の配置はポリシーの `core` で決める静的なもので、負荷を見てサーバやメモリをノード間で動かすことはしません。サーバの中の DMA 用の領域やカーネルのオブジェクトもサーバのメモリから作るので同じノードになりますが、root 自身のもの（共有する領域など）はノードを選びません

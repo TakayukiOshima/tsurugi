@@ -16,7 +16,7 @@
 KURA_SECUREBOOT=1 なら UEFI Secure Boot で起動する：開発用の PK・KEK・db（RSA 2048、kura/keys/secureboot/）を作って OVMF の
 変数に登録し（virt-fw-vars、pip の virt-firmware）、ローダを db の鍵で署名する（sbsign、sbsigntool）。
 """
-import hashlib, os, re, struct, subprocess, sys, shutil, time, uuid, zlib
+import hashlib, os, re, socket, struct, subprocess, sys, shutil, time, uuid, zlib
 
 KURA = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT = os.path.dirname(KURA)
@@ -550,8 +550,35 @@ def reset_tpm():
 TPM_PROC = None
 
 
+UDP_ECHO_PORT = 47123
+_udp_echo = None
+
+
+def udp_echo():
+    """ホストの UDP の折返し（127.0.0.1:47123）。smoke は 10.0.2.2:47123 へ MTU を超えるデータグラムを送り、
+    QEMU のユーザーモードネットワーク（slirp）の IPv4 の断片化・再構成と相互に動くことを確かめる"""
+    global _udp_echo
+    if _udp_echo is not None:
+        return
+    import threading
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", UDP_ECHO_PORT))
+    except OSError:
+        _udp_echo = False
+        return
+    _udp_echo = s
+    def run():
+        while True:
+            d, a = s.recvfrom(65535)
+            s.sendto(d, a)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def qemu(timeout=120, extra=(), until=None):
     """QEMU を動かし、終わる（until の文字列が出たら止める）まで待って (終了コード, 出力) を返す"""
+    if PROFILE == "smoke":
+        udp_echo()
     cmd = qemu_cmd(extra)
     tp = TPM_PROC
     start = time.time()
@@ -809,6 +836,7 @@ def main():
         # IOMMU（既定で付ける）があれば、否定側の試験（登録していないページへの DMA が止まる）も行われたこと
         if iommu_args():
             ok = ok and "RTSMOKE: PASS iommu blocks device DMA" in out
+        ok = ok and "RTSMOKE: PASS udp over ipv4 fragmented and reassembled with the host" in out
         # Linux 互換レイヤ：gcc があれば Linux の ELF を動かしたこと
         if shutil.which("gcc"):
             ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out
@@ -826,9 +854,10 @@ def main():
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "300")), until="MULTI: DONE")
         out = re.sub(r"audit: #\d+[^\n]*\n", "", out)
-        ok = "MULTI: DONE" in out and "MULTI: FAIL" not in out and out.count("MULTI: PASS") >= 6
+        ok = "MULTI: DONE" in out and "MULTI: FAIL" not in out and out.count("MULTI: PASS") >= 8
         ok = ok and "devd: serving 2 clients" in out and "client 0 has the disk" in out
         ok = ok and "devd: dropped a frame from client 1 with another source MAC" in out
+        ok = ok and "over IPv4 is fragmented and reassembled" in out and "over IPv6 is fragmented and reassembled" in out
         # 割込みの再割当て（IOMMU があるとき）：devd の MSI-X が再割当てを通り、送り元の違う割込みと互換形式の割込みが止まること
         if iommu_args() and os.environ.get("KURA_INTREMAP", "1") != "0":
             ok = ok and "VT-d interrupt remapping on" in out and "devd: MSI-X goes through VT-d interrupt remapping" in out

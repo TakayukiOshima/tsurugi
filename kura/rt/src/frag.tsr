@@ -1,0 +1,245 @@
+//! IP の断片化と再構成（IPv4：RFC 791・RFC 815、IPv6：RFC 8200 4.5）。
+//!
+//! - 再構成：送り元・宛先・識別子・プロトコル（IPv6 は次ヘッダ）ごとに断片を集め、最後の断片で長さが決まり、
+//!   隙間がなくなったところで 1 つのデータグラムにする。重なる断片が届いたら、そのデータグラムをまとめて捨てる
+//!   （RFC 5722。重なりで中身を書き換える攻撃を防ぐ）。30 秒で揃わなければ捨てる。同時に組み立てるのは 16 個まで、
+//!   断片として持つのは合わせて 256 KiB まで（超えたら古いものから捨てる）、1 つのデータグラムは 65535 バイトまで
+//! - 断片化：IP のヘッダを除いて max バイト（8 の倍数）ずつに分ける
+
+/// 揃うのを待つ時間
+pub const TIMEOUT_NS: u64 = 30_000_000_000
+pub const MAX_DATAGRAMS: usize = 16
+pub const MAX_BYTES: usize = 262144
+pub const MAX_LEN: usize = 65535
+
+struct Partial {
+    src: [16]u8
+    dst: [16]u8
+    id: u32
+    proto: u8
+    /// 最初の断片が届いた時刻
+    born: u64
+    /// 最後の断片（more = 0）で決まる全体の長さ（決まるまでは 0）
+    total: usize
+    /// 届いた断片（位置, 中身）
+    parts: Vec[(usize, Vec[u8])]
+    bytes: usize
+}
+
+pub struct Reasm {
+    list: Vec[Partial]
+    /// 重なり・期限切れ・大きすぎで捨てたデータグラムの数
+    pub dropped: u64
+}
+
+/// 断片の結果
+pub enum Frag {
+    /// まだ揃わない（または捨てた）
+    Pending,
+    /// 揃った：データグラム（IP のヘッダを除いた中身）
+    Done(Vec[u8]),
+}
+
+impl Reasm {
+    pub fn new() -> Reasm { Reasm { list: Vec.new(), dropped: 0 } }
+
+    /// 組み立て中のデータグラムの数と、持っているバイト数
+    pub fn pending(&self) -> (usize, usize) {
+        let mut b = 0usize
+        for p in self.list.iter() { b += p.bytes }
+        (self.list.len(), b)
+    }
+
+    /// 期限を過ぎたものを捨てる
+    pub fn expire(&mut self, now: u64) {
+        let mut i = 0usize
+        while i < self.list.len() {
+            if now >= self.list[i].born + TIMEOUT_NS { let _ = self.list.remove(i); self.dropped += 1 } else { i += 1 }
+        }
+    }
+
+    /// 断片を 1 つ加える。off はデータグラムの中の位置（バイト）、more は続きの断片があるか
+    pub fn add(&mut self, src: [16]u8, dst: [16]u8, id: u32, proto: u8, off: usize, more: bool, data: &[]u8, now: u64) -> Frag {
+        self.expire(now)
+        let end = off + data.len()
+        // 最後でない断片は 8 の倍数の長さ。全体は 65535 まで。空の断片は最後のものだけ
+        if end > MAX_LEN || (more && (data.len() == 0 || data.len() % 8 != 0)) { self.dropped += 1; return Frag.Pending }
+        let mut k = self.find(&src, &dst, id, proto)
+        if k.is_none() {
+            if self.list.len() >= MAX_DATAGRAMS { let _ = self.list.remove(0); self.dropped += 1 }
+            self.list.push(Partial { src: src, dst: dst, id: id, proto: proto, born: now, total: 0, parts: Vec.new(), bytes: 0 })
+            k = Some(self.list.len() - 1)
+        }
+        let i = k.unwrap()
+        let bad = {
+            let p = &self.list[i]
+            let mut b = false
+            // 長さが決まっていれば、それを超える断片・食い違う最後の断片は不正
+            if p.total != 0 && (end > p.total || (!more && end != p.total)) { b = true }
+            if !more && end < max_end(p) { b = true }
+            // 重なり（同じ断片の重複も含む）
+            for q in p.parts.iter() { if off < q.0 + q.1.len() && q.0 < end { b = true } }
+            b
+        }
+        if bad { let _ = self.list.remove(i); self.dropped += 1; return Frag.Pending }
+        {
+            let p = &mut self.list[i]
+            if !more { p.total = end }
+            p.parts.push((off, Vec.from_slice(data)))
+            p.bytes += data.len()
+        }
+        // 持ちすぎなら古いものから捨てる（今のものは最後に残す）
+        while self.pending().1 > MAX_BYTES && self.list.len() > 1 {
+            let j = if self.list[0].id == id && self.list[0].src == src && self.list[0].proto == proto && self.list[0].dst == dst { 1 } else { 0 }
+            let _ = self.list.remove(j)
+            self.dropped += 1
+        }
+        let i = match self.find(&src, &dst, id, proto) { Some(x) => x, None => return Frag.Pending }
+        if self.pending().1 > MAX_BYTES { let _ = self.list.remove(i); self.dropped += 1; return Frag.Pending }
+        let total = self.list[i].total
+        if total == 0 || self.list[i].bytes != total { return Frag.Pending }
+        // 重なりがなく、合計が全体の長さに等しいので隙間もない
+        let p = self.list.remove(i)
+        let mut out: Vec[u8] = Vec.repeat_value(0u8, total)
+        for q in p.parts.iter() {
+            let mut j = 0usize
+            while j < q.1.len() { out[q.0 + j] = q.1[j]; j += 1 }
+        }
+        Frag.Done(out)
+    }
+
+    fn find(&self, src: &[16]u8, dst: &[16]u8, id: u32, proto: u8) -> Option[usize] {
+        let mut i = 0usize
+        while i < self.list.len() {
+            let p = &self.list[i]
+            if p.id == id && p.proto == proto && p.src == *src && p.dst == *dst { return Some(i) }
+            i += 1
+        }
+        None
+    }
+}
+
+fn max_end(p: &Partial) -> usize {
+    let mut m = 0usize
+    for q in p.parts.iter() { if q.0 + q.1.len() > m { m = q.0 + q.1.len() } }
+    m
+}
+
+/// len バイトを、max バイト（8 の倍数に切り下げる）以下の断片に分ける：(位置, 長さ, 続きがあるか)
+pub fn split(len: usize, max: usize) -> Vec[(usize, usize, bool)] {
+    let step = max & !7usize
+    let mut out = Vec.new()
+    if step == 0 { return out }
+    let mut off = 0usize
+    while off < len {
+        let n = if len - off > step { step } else { len - off }
+        out.push((off, n, off + n < len))
+        off += n
+    }
+    out
+}
+
+/// IPv6 の拡張ヘッダを読み進める。戻り値：(上位のプロトコル, その中身の位置, 断片ヘッダ（位置, 続きがあるか, 識別子）)。
+/// 断片ヘッダがあればそこで止め、断片ヘッダの次ヘッダと、断片にされた部分の位置を返す。
+/// 中継のための経路ヘッダ（残りの区間が 0 でない）・知らないヘッダ・壊れたヘッダは None（捨てる）
+pub fn ext6(first: u8, p: &[]u8) -> Option[(u8, usize, Option[(usize, bool, u32)])] {
+    let mut nh = first
+    let mut i = 0usize
+    let mut n = 0usize
+    loop {
+        // Hop-by-Hop（先頭だけ）・宛先オプション：選択肢は読まずに飛ばす（知らない選択肢の扱いは上位 2 ビットで決まるが、
+        // ここで使う選択肢は Pad1・PadN だけなので、飛ばすものとして扱う）
+        if (nh == 0u8 && n == 0) || nh == 60u8 {
+            if i + 2 > p.len() { return None }
+            let l = (p[i + 1] as usize + 1) * 8
+            if i + l > p.len() { return None }
+            nh = p[i]
+            i += l
+        } else if nh == 43u8 {
+            // 経路ヘッダ：残りの区間（segments left）が 0 なら自分が終点
+            if i + 4 > p.len() { return None }
+            let l = (p[i + 1] as usize + 1) * 8
+            if i + l > p.len() || p[i + 3] != 0u8 { return None }
+            nh = p[i]
+            i += l
+        } else if nh == 44u8 {
+            // 断片ヘッダ（8 バイト）：ここから後ろ（断片にされた部分）は、組み立ててから読み直す
+            if i + 8 > p.len() { return None }
+            let fo = (((p[i + 2] as usize) << 8) | (p[i + 3] as usize)) & !7usize
+            let more = p[i + 3] & 1u8 != 0u8
+            let id = ((p[i + 4] as u32) << 24) | ((p[i + 5] as u32) << 16) | ((p[i + 6] as u32) << 8) | (p[i + 7] as u32)
+            return Some((p[i], i + 8, Some((fo, more, id))))
+        } else if nh == 0u8 || nh == 59u8 {
+            // 2 つめの Hop-by-Hop・次のヘッダなし
+            return None
+        } else {
+            return Some((nh, i, None))
+        }
+        n += 1
+        if n > 8 { return None }
+    }
+}
+
+@test
+fn fragments_reassemble_in_any_order() {
+    let mut r = Reasm.new()
+    let s = [1u8; 16]
+    let d = [2u8; 16]
+    let mut data: Vec[u8] = Vec.new()
+    let mut k = 0usize
+    while k < 3000 { data.push((k % 251) as u8); k += 1 }
+    let parts = split(3000, 1283)
+    assert(parts.len() == 3 && parts[0] == (0usize, 1280usize, true) && parts[2] == (2560usize, 440usize, false))
+    // 最後・最初・真ん中の順に届く
+    let order = [2usize, 0usize, 1usize]
+    let mut got: Option[Vec[u8]] = None
+    for o in order.iter() {
+        let (off, n, more) = parts[*o]
+        match r.add(s, d, 7u32, 17u8, off, more, &data.as_slice()[off..off + n], 1000) { Frag.Done(v) => got = Some(v), Frag.Pending => {} }
+    }
+    assert(got == Some(data.clone()) && r.pending().0 == 0)
+    // 別の識別子・別の送り元は混ざらない
+    assert(match r.add(s, d, 8u32, 17u8, 0, true, &data.as_slice()[0..8], 2000) { Frag.Pending => true, _ => false })
+    assert(match r.add(d, s, 8u32, 17u8, 8, false, &data.as_slice()[8..16], 2000) { Frag.Pending => true, _ => false })
+    assert(r.pending().0 == 2)
+}
+
+@test
+fn overlapping_or_inconsistent_fragments_drop_the_datagram() {
+    let mut r = Reasm.new()
+    let s = [1u8; 16]
+    let d = [2u8; 16]
+    let z = [0u8; 64]
+    let _ = r.add(s, d, 1u32, 17u8, 0, true, &z[0..16], 0)
+    // 重なる断片（8〜24）：まとめて捨てる。その後の残りでは揃わない
+    let _ = r.add(s, d, 1u32, 17u8, 8, true, &z[0..16], 0)
+    assert(r.pending().0 == 0 && r.dropped == 1)
+    assert(match r.add(s, d, 1u32, 17u8, 16, false, &z[0..8], 0) { Frag.Pending => true, _ => false })
+    // 最後の断片より後ろの断片、8 の倍数でない途中の断片、65535 を超える断片
+    let _ = r.add(s, d, 2u32, 17u8, 16, false, &z[0..8], 0)
+    let _ = r.add(s, d, 2u32, 17u8, 24, true, &z[0..8], 0)
+    assert(r.dropped == 2)
+    let _ = r.add(s, d, 3u32, 17u8, 0, true, &z[0..12], 0)
+    let _ = r.add(s, d, 4u32, 17u8, 65528, false, &z[0..16], 0)
+    assert(r.dropped == 4)
+    // 期限切れ
+    let _ = r.add(s, d, 5u32, 17u8, 0, true, &z[0..8], 0)
+    let _ = r.add(s, d, 6u32, 17u8, 0, true, &z[0..8], TIMEOUT_NS + 1)
+    assert(r.pending().0 == 1)
+}
+
+@test
+fn ipv6_extension_headers() {
+    // Hop-by-Hop（8 バイト）→ 宛先オプション（16 バイト）→ 断片（位置 1280、続きあり、識別子 0x01020304）→ UDP
+    let mut p: Vec[u8] = Vec.from_slice(&[60u8, 0u8, 1u8, 4u8, 0u8, 0u8, 0u8, 0u8])
+    p.extend_from_slice(&[44u8, 1u8, 1u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    p.extend_from_slice(&[17u8, 0u8, 5u8, 1u8, 1u8, 2u8, 3u8, 4u8])
+    p.extend_from_slice(&[9u8; 8])
+    assert(ext6(0u8, p.as_slice()) == Some((17u8, 32usize, Some((1280usize, true, 0x01020304u32)))))
+    // 中継を求める経路ヘッダ（残り 1）・2 つめの Hop-by-Hop・途中で切れたヘッダは捨てる
+    assert(ext6(43u8, &[17u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]).is_none())
+    assert(ext6(43u8, &[17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == Some((17u8, 8usize, None)))
+    assert(ext6(60u8, &[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).is_none())
+    assert(ext6(60u8, &[17u8, 1u8, 0u8]).is_none())
+    assert(ext6(6u8, &[]) == Some((6u8, 0usize, None)))
+}

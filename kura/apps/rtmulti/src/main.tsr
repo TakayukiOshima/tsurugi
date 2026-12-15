@@ -5,11 +5,66 @@
 //! - ub：ディスクも TPM も見えないこと。ua と UDP でやり取りできること（デバイスサーバの中の切り替え）、
 //!   ua の MAC が自分と違うこと、ゲートウェイ（QEMU）の MAC が分かること（自分の MAC 宛てのフレームが外から届く）。
 //!   送り元の MAC を偽ったフレームも 1 つ送る（デバイスサーバが捨てて記録する。tools/kura.py が確かめる）
+//! - MTU を超える UDP（6000 バイト）を IPv4（7102）と IPv6（7103）で送り、ua が同じものを返す（IP の断片化と再構成）
 
 use p2p_core.platform.{SocketAddr, UdpSocket, neighbor_mac}
 
 const PRIMARY: [4]u8 = [10u8, 0u8, 2u8, 15u8]
 const GATEWAY: [4]u8 = [10u8, 0u8, 2u8, 2u8]
+
+const BIG: usize = 6000
+const UA6: &str = "fec0::15"
+
+fn big_payload() -> Vec[u8] {
+    let mut b: Vec[u8] = Vec.new()
+    let mut k = 0usize
+    while k < BIG { b.push(((k * 7 + k / 251) % 256) as u8); k += 1 }
+    b
+}
+
+/// 大きな UDP の折返し用のソケット（ua）
+fn echo_socket(v6: bool, port: u16) -> i32 {
+    let fd = kura_rt.sock.p_socket(2, v6)
+    if fd < 0 || kura_rt.sock.p_bind(fd, port) != 0 { println("MULTI: FAIL echo socket {}", port) }
+    fd
+}
+
+/// 届いたものをそのまま返す。返した数
+fn echo(fd: i32, buf: &mut Vec[u8]) -> u64 {
+    let mut n = 0
+    loop {
+        let (r, from, port) = kura_rt.sock.p_recvfrom(fd, buf.as_mut_ptr(), buf.len())
+        if r < 0 { return n }
+        let _ = kura_rt.sock.p_sendto(fd, buf.as_ptr(), r as usize, from, port)
+        n += 1
+    }
+}
+
+/// ub：BIG バイトを送り、同じものが返ること
+fn big_exchange(v6: bool) -> bool {
+    let fd = kura_rt.sock.p_socket(2, v6)
+    if fd < 0 { return false }
+    let to = if v6 { kura_rt.ip.parse(UA6).unwrap() } else { kura_rt.ip.v4(PRIMARY) }
+    let port: u16 = if v6 { 7103 } else { 7102 }
+    let data = big_payload()
+    let mut buf: Vec[u8] = Vec.repeat_value(0u8, 65536)
+    let end = std.time.unix_ms() + 30000
+    while std.time.unix_ms() < end {
+        let _ = kura_rt.sock.p_sendto(fd, data.as_ptr(), data.len(), to, port)
+        let t = std.time.unix_ms() + 1000
+        while std.time.unix_ms() < t {
+            let (r, from, _) = kura_rt.sock.p_recvfrom(fd, buf.as_mut_ptr(), buf.len())
+            if r >= 0 {
+                let ok = from == to && r as usize == BIG && &buf.as_slice()[0..BIG] == data.as_slice()
+                let _ = kura_rt.sock.p_close(fd)
+                return ok
+            }
+            kura_rt.netclient.wait(20_000_000)
+        }
+    }
+    let _ = kura_rt.sock.p_close(fd)
+    false
+}
 
 fn say(ok: bool, what: &str) { println("MULTI: {} {}", if ok { "PASS" } else { "FAIL" }, what) }
 
@@ -21,9 +76,14 @@ fn idle() -> ! {
 fn primary() -> ! {
     say(kura_rt.blk.sectors() > 0, "client 0 has the disk")
     let u = UdpSocket.bind(SocketAddr.any(7100)).unwrap()
+    let e4 = echo_socket(false, 7102)
+    let e6 = echo_socket(true, 7103)
+    let mut buf: Vec[u8] = Vec.repeat_value(0u8, 65536)
     println("MULTI: client 0 ready")
     let mut got = false
     loop {
+        let _ = echo(e4, &mut buf)
+        let _ = echo(e6, &mut buf)
         let mut b = Vec.new()
         match u.try_recv(&mut b) {
             Some(from) => {
@@ -32,7 +92,7 @@ fn primary() -> ! {
                     if !got { got = true; println("MULTI: client 0 answered client 1") }
                 }
             }
-            None => { let _ = u.wait(100) }
+            None => { let _ = u.wait(20) }
         }
     }
 }
@@ -63,6 +123,8 @@ fn peer() -> ! {
         }
     }
     say(ok, "client 1 exchanged UDP with client 0 through the device server")
+    say(big_exchange(false), "a 6000-byte UDP datagram over IPv4 is fragmented and reassembled both ways")
+    say(big_exchange(true), "a 6000-byte UDP datagram over IPv6 is fragmented and reassembled both ways")
     let mine = kura_rt.netclient.fmt_mac(&me)
     match neighbor_mac(PRIMARY) {
         Some(m) => { println("MULTI: client 0 mac {}, client 1 mac {}", m, mine); say(m != mine, "clients have different MAC addresses") }

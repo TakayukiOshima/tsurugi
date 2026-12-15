@@ -65,7 +65,7 @@ pub fn decode_sb(b: &[]u8) -> Option[(u64, u64, u64, bool)] {
     Some((get64(b, 8), active, get64(b, 24), get64(b, 0) == SB_MAGIC_ENC))
 }
 
-fn rdrand() -> u64 {
+pub fn rdrand() -> u64 {
     // SAFETY: RDRAND（x86-64。キャリーが立つまで再試行する）
     unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
 }
