@@ -778,6 +778,8 @@ def main():
         PROFILE = "smoke"
         build()
         rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        # 監査サーバの行がシリアルで RTSMOKE の行の途中に割り込むことがあるので、取り除いてから確かめる
+        out = re.sub(r"audit: #\d+[^\n]*\n", "", out)
         ok = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out
         # IOMMU（既定で付ける）があれば、否定側の試験（登録していないページへの DMA が止まる）も行われたこと
         if iommu_args():
