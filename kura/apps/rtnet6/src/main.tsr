@@ -125,12 +125,13 @@ fn tcp_lossy(global: [16]u8, big: &Vec[u8], sack: bool) -> (bool, u64, String) {
     kura_rt.tcp.set_test_drop(0)
     kura_rt.tcp.set_sack(true)
     let (sc, sr, sh, fr, to, dr) = kura_rt.tcp.stats()
-    (ok, std.time.unix_ms() - t0, format("(dropped {}, sack connections {}, sack retransmits {} later holes {}, fast retransmits {}, timeouts {})", dr, sc, sr, sh, fr, to))
+    (ok, std.time.unix_ms() - t0, format("(dropped {}, sack connections {}, sack retransmits {} later holes {}, fast retransmits {}, timeouts {}, pacing waits {})", dr, sc, sr, sh, fr, to, kura_rt.tcp.pace_waits()))
 }
 
 /// 失われるもののない TCP で big を送って返してもらい、タイムスタンプと遅延 ACK を確かめる：(正しく返ったか, 時間, 統計の文, 合格か)
-fn tcp_clean(global: [16]u8, big: &Vec[u8]) -> (bool, u64, String, bool) {
+fn tcp_clean(global: [16]u8, big: &Vec[u8], pacing: bool) -> (bool, u64, String, bool) {
     kura_rt.tcp.reset_stats()
+    kura_rt.tcp.set_pacing(pacing)
     let t0 = std.time.unix_ms()
     let mut ok = false
     match TcpStream.connect(&Addr.V6(SocketAddr6.new(global, 7001)), 5000) {
@@ -138,11 +139,14 @@ fn tcp_clean(global: [16]u8, big: &Vec[u8]) -> (bool, u64, String, bool) {
         None => {}
     }
     let ms = std.time.unix_ms() - t0
+    kura_rt.tcp.set_pacing(true)
+    let waits = kura_rt.tcp.pace_waits()
     let (tc, tr, pw, din, acks, dl) = kura_rt.tcp.ts_stats()
     let (_, _, _, _, to, _) = kura_rt.tcp.stats()
     // タイムスタンプを使い、RTT を測り、PAWS で何も捨てず、ACK だけのセグメントは受け取ったデータのセグメントより十分少ない
-    let pass = ok && tc >= 1 && tr >= 10 && pw == 0 && din >= 100 && acks * 10 < din * 7
-    (ok, ms, format("(timestamps {} rtt samples {} paws drops {}, data segments in {} pure acks out {} by delayed-ack timer {}, timeouts {})", tc, tr, pw, din, acks, dl, to), pass)
+    // ペーシングを止めれば、送るのを待つことはない（損失のない転送では輻輳窓が先に効くので、待つとは限らない）
+    let pass = ok && tc >= 1 && tr >= 10 && pw == 0 && din >= 100 && acks * 10 < din * 7 && (pacing || waits == 0)
+    (ok, ms, format("(pacing {} waits {}, timestamps {} rtt samples {} paws drops {}, data segments in {} pure acks out {} by delayed-ack timer {}, timeouts {})", pacing, waits, tc, tr, pw, din, acks, dl, to), pass)
 }
 
 fn client(peer_mac: [6]u8) {
@@ -164,8 +168,13 @@ fn client(peer_mac: [6]u8) {
     let (sc, _, sh, _, _, dr) = kura_rt.tcp.stats()
     // SACK を使い、1 つの回復の中で先頭以外の欠けも送り直した
     let ok_sack = ok_plain && sc >= 1 && sh >= 1 && dr >= 10
-    let (ok_clean, ms_clean, st_clean, ok_ts) = tcp_clean(global, &big)
+    // ペーシング：損失から回復した後は、輻輳窓 ÷ RTT の速さで散らして送り、送るのを待ったことがある
+    let ok_pace = kura_rt.tcp.pace_waits() > 0
+    let (ok_np, ms_np, st_np, ok_ts_np) = tcp_clean(global, &big, false)
+    println("NET6: tcp without loss, no pacing {} ms {} ok={}", ms_np, st_np, ok_np)
+    let (ok_clean, ms_clean, st_clean, ok_ts_p) = tcp_clean(global, &big, true)
     println("NET6: tcp without loss {} ms {} ok={}", ms_clean, st_clean, ok_clean)
+    let ok_ts = ok_ts_np && ok_ts_p && ok_pace
     let ok_lan = lan_client(peer_mac)
     // DAD：相手のアドレスを付けようとすると重複と分かり、元のアドレスに戻る
     let mine = kura_rt.netclient.ipv6_address()
@@ -184,7 +193,7 @@ fn client(peer_mac: [6]u8) {
     let ds = kura_rt.dns.servers()
     let ok_ra = kura_rt.netclient.ipv6_address() == want && kura_rt.netclient.dad_state(&want) == 0u8 && ds.len() >= 2 && ds[0] == (dns, 53u16)
     println("NET6: ra ip6 {} rdnss {} first-dns {}", kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()), kura_rt.netclient.dns_servers().contains(&dns), if ds.is_empty() { String.from("-") } else { kura_rt.ip.fmt(&ds[0].0) })
-    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack={} lan+mac={} dad={} ra+rdnss={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra)
+    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra)
     println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra { "PASS" } else { "FAIL" })
 }
 

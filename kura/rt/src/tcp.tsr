@@ -8,7 +8,9 @@
 //! （再送したセグメントでも測れる）。古い値のセグメントは PAWS で捨てる）。遅延 ACK（RFC 1122・5681 4.2：順序どおりのデータは
 //! 2 セグメントごとか 40 ms 後に確認し、データを送るときに乗せる。順序の違うもの・欠けを埋めたもの・FIN・小さなセグメントと、
 //! 接続の始めと順序の違うものの後の 16 セグメントはすぐに確認する）。スロースタートは 1 つの ACK で 2 セグメントまで広げる（RFC 3465）。
-//! 受信の窓の更新は、窓が 2 セグメント以上かつ受信の列の半分以下から広がったときだけ送る（RFC 1122 の SWS の回避）。ペーシングはない。
+//! 受信の窓の更新は、窓が 2 セグメント以上かつ受信の列の半分以下から広がったときだけ送る（RFC 1122 の SWS の回避）。
+//! ペーシング（RTT を測った後、新しいデータを輻輳窓 ÷ RTT の 2 倍（スロースタート）・1.2 倍（輻輳回避）の速さに散らして送る。
+//! 1 セグメント先まで前倒しし、遅れは 1 ms までためる。送り直しと折り返しの接続は散らさない）。
 //! IPv4 と IPv6 の両方（アドレスは 16 バイト、IPv4 は ::ffff:a.b.c.d）。
 //! ループバック（127.0.0.0/8・::1）と自分のアドレスへの送信は、この中で折り返す（ネットワークがなくても使える）。
 //! ソケットの番号（fd）との対応は sock.tsr が持つ。ここでは接続を id で扱う
@@ -16,7 +18,7 @@
 use kura_libos.sys
 use kura_rt.netif
 use kura_rt.ip
-use kura_rt.tcpcc.{Cong, Reasm, AckAction, Scoreboard}
+use kura_rt.tcpcc.{Cong, Reasm, AckAction, Scoreboard, Pacer}
 
 const MSS: usize = 1400
 pub const SNDBUF: usize = 262144
@@ -100,6 +102,11 @@ struct Tcb {
     last_wnd: usize
     /// すぐに確認する残りのセグメントの数（接続の始めと、順序の違うものが届いた後。相手のスロースタートと回復を遅らせない）
     quick_acks: u32
+    /// ペーシング：次に送ってよい時刻と、それを待って止めているか
+    pacer: Pacer
+    pace_wait: bool
+    /// 送り直した後で、まだ送った時刻から RTT を測れていない
+    rexmitted: bool
 }
 
 struct Stack { tcbs: Vec[Tcb], next_id: i32, lo: Vec[([16]u8, [16]u8, Vec[u8])] }
@@ -136,7 +143,7 @@ fn new_tcb(state: u8) -> Tcb {
         sendq: Vec.new(), recvq: Vec.new(), fin_wanted: false, fin_sent: false, fin_seq: 0, peer_fin: false, err: false, rto: kura_rt.tcpcc.RTO_INIT, deadline: 0,
         retries: 0, listener: -1, backlog: Vec.new(), released: false, dual: false, snd_max: iss, fin_ever: false, mss: MSS, snd_scale: 0, rcv_scale: 0,
         cong: Cong.new(MSS, iss), rtt_seq: 0, rtt_time: 0, reasm: Reasm.new(), sack_ok: false, sb: Scoreboard.new(iss),
-        ts_ok: false, ts_recent: 0, ts_recent_at: 0, last_ack_sent: 0, ack_pending: false, delack_at: 0, last_wnd: RCVBUF, quick_acks: QUICK_ACKS }
+        ts_ok: false, ts_recent: 0, ts_recent_at: 0, last_ack_sent: 0, ack_pending: false, delack_at: 0, last_wnd: RCVBUF, quick_acks: QUICK_ACKS, pacer: Pacer.new(), pace_wait: false, rexmitted: false }
 }
 
 // ---------------- 送信 ----------------
@@ -303,6 +310,7 @@ fn apply_syn(t: &mut Tcb, mss: usize, ws: u8, sack: bool, ts: Option[(u32, u32)]
 /// 確認されていない先頭（1 セグメント分、または FIN）を送り直す（高速再送・部分 ACK）
 fn retransmit_first(t: &mut Tcb) {
     t.rtt_time = 0
+    t.rexmitted = true
     let n = if t.sendq.len() < t.mss { t.sendq.len() } else { t.mss }
     if n > 0 {
         let chunk = Vec.from_slice(&t.sendq.as_slice()[0..n])
@@ -325,6 +333,7 @@ fn retransmit_hole(t: &mut Tcb) -> bool {
     let n = if len < t.sendq.len() - off { len } else { t.sendq.len() - off }
     let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
     t.rtt_time = 0
+    t.rexmitted = true
     emit(t, ACK | PSH, seq, chunk.as_slice())
     t.sb.sent(seq, n)
     // SAFETY: 単一スレッド
@@ -359,6 +368,15 @@ fn ts_enabled() -> bool {
     // SAFETY: 読むだけ
     unsafe { TS_ENABLED }
 }
+static mut PACING_ENABLED: bool = true
+pub fn set_pacing(on: bool) {
+    // SAFETY: 単一スレッド
+    unsafe { PACING_ENABLED = on }
+}
+fn pacing_enabled() -> bool {
+    // SAFETY: 読むだけ
+    unsafe { PACING_ENABLED }
+}
 fn delack_enabled() -> bool {
     // SAFETY: 読むだけ
     unsafe { DELACK_ENABLED }
@@ -371,16 +389,22 @@ const PAWS_IDLE_NS: u64 = 24 * 86400 * 1000000000
 
 pub fn reset_stats() {
     // SAFETY: 単一スレッド
-    unsafe { STATS = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0, ts_conns: 0, ts_rtts: 0, paws: 0, data_in: 0, acks: 0, delacks: 0 } }
+    unsafe { STATS = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0, ts_conns: 0, ts_rtts: 0, paws: 0, data_in: 0, acks: 0, delacks: 0, pace_waits: 0 } }
 }
 
 /// 統計（試験用）：SACK を使う接続、SACK による再送（うち先頭以外の欠け）、高速再送、時間切れ、捨てたもの、
-/// タイムスタンプを使う接続・タイムスタンプで測った RTT・PAWS で捨てたもの、受け取ったデータのセグメント・送った ACK だけのセグメント・
+/// タイムスタンプを使う接続・正しく返ってきたタイムスタンプ（RTT を測れる ACK）・PAWS で捨てたもの、受け取ったデータのセグメント・送った ACK だけのセグメント・
 /// そのうち遅延 ACK の期限で送ったもの
 pub struct Stats { pub sack_conns: u64, pub sack_rexmits: u64, pub sack_holes: u64, pub fast_rexmits: u64, pub timeouts: u64, pub dropped: u64,
-    pub ts_conns: u64, pub ts_rtts: u64, pub paws: u64, pub data_in: u64, pub acks: u64, pub delacks: u64 }
+    pub ts_conns: u64, pub ts_rtts: u64, pub paws: u64, pub data_in: u64, pub acks: u64, pub delacks: u64, pub pace_waits: u64 }
 
-static mut STATS: Stats = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0, ts_conns: 0, ts_rtts: 0, paws: 0, data_in: 0, acks: 0, delacks: 0 }
+static mut STATS: Stats = Stats { sack_conns: 0, sack_rexmits: 0, sack_holes: 0, fast_rexmits: 0, timeouts: 0, dropped: 0, ts_conns: 0, ts_rtts: 0, paws: 0, data_in: 0, acks: 0, delacks: 0, pace_waits: 0 }
+
+/// ペーシングで送るのを待った回数
+pub fn pace_waits() -> u64 {
+    // SAFETY: 読むだけ（単一スレッド）
+    unsafe { STATS.pace_waits }
+}
 
 /// タイムスタンプと遅延 ACK の統計：(使う接続, 測った RTT, PAWS で捨てた, 受け取ったデータのセグメント, ACK だけのセグメント, 期限で送った ACK)
 pub fn ts_stats() -> (u64, u64, u64, u64, u64, u64) {
@@ -420,6 +444,8 @@ fn output(t: &mut Tcb) {
     // 送れる量：相手の窓と輻輳窓の小さいほう
     let pw = t.snd_wnd as usize
     let wnd = if pw < t.cong.cwnd { pw } else { t.cong.cwnd }
+    let pace = pacing_enabled() && t.cong.has_rtt && !netif.is_local(&t.rip)
+    t.pace_wait = false
     loop {
         if t.fin_sent { break }
         let off = t.snd_nxt.wrapping_sub(t.snd_una) as usize
@@ -428,6 +454,17 @@ fn output(t: &mut Tcb) {
         let mut n = t.sendq.len() - off
         if n > t.mss { n = t.mss }
         if n > wnd - off { n = wnd - off }
+        // ペーシング：送ってよい時刻まで待つ（tick がまた output を呼ぶ）
+        let now = if pace { sys.time_ns() } else { 0 }
+        let iv = if pace { Pacer.interval(n, t.cong.cwnd, t.cong.srtt, t.cong.cwnd < t.cong.ssthresh) } else { 0 }
+        if pace && !t.pacer.ready(now, iv) {
+            t.pace_wait = true
+            // SAFETY: 単一スレッド
+            unsafe { STATS.pace_waits += 1 }
+            arm(t)
+            break
+        }
+        if pace { t.pacer.sent(now, iv) }
         let chunk = Vec.from_slice(&t.sendq.as_slice()[off..off + n])
         let fresh = t.snd_nxt == t.snd_max
         if !(fresh && test_drop()) { { let sq = t.snd_nxt; emit(t, ACK | PSH, sq, chunk.as_slice()) } }
@@ -590,19 +627,22 @@ fn input(src: [16]u8, dst: [16]u8, seg: &[]u8) {
         t.snd_una = ack
         // 時間切れで戻した snd_nxt より先まで確認された（相手が順序の違うものを取っておいた）
         if lt(t.snd_nxt, ack) { t.snd_nxt = ack }
-        // RTT：タイムスタンプがあれば返ってきた値から（再送したセグメントでも測れる）、なければ再送していないセグメントだけ
+        // RTT：再送していないセグメントは送った時刻から（ns 単位）。タイムスタンプがあれば、送り直して送った時刻で測れないとき
+        // （Karn のアルゴリズム）と、4 ms 以上の経路では返ってきた値からも測る（1 ms 単位なので、短い経路では使わない）
+        let now_ns = sys.time_ns()
+        let ns_sample: Option[u64] = if t.rtt_time != 0 && le(t.rtt_seq, ack) { Some(now_ns - t.rtt_time) } else { None }
+        let mut ts_sample: Option[u64] = None
         if t.ts_ok && tsecr != 0u32 {
             let r = ts_now().wrapping_sub(tsecr)
             if r < 60000u32 {
-                t.cong.on_rtt((r as u64) * 1000000)
                 // SAFETY: 単一スレッド
                 unsafe { STATS.ts_rtts += 1 }
+                if ns_sample.is_none() && ((t.rexmitted && t.rtt_time == 0) || r >= 4u32) { ts_sample = Some((if r == 0u32 { 1u64 } else { r as u64 }) * 1000000) }
             }
-            t.rtt_time = 0
-        } else if t.rtt_time != 0 && le(t.rtt_seq, ack) {
-            let r = sys.time_ns() - t.rtt_time
-            t.cong.on_rtt(r)
-            t.rtt_time = 0
+        }
+        match ns_sample {
+            Some(x) => { t.cong.on_rtt(x); t.rtt_time = 0; t.rexmitted = false }
+            None => match ts_sample { Some(x) => t.cong.on_rtt(x), None => {} },
         }
         t.retries = 0
         t.rto = t.cong.rto()
@@ -687,6 +727,7 @@ pub fn tick() {
     let mut i = 0usize
     while i < s.tcbs.len() {
         let t = &mut s.tcbs[i]
+        if t.pace_wait && now >= t.pacer.next { output(t) }
         if t.delack_at != 0 && now >= t.delack_at {
             // SAFETY: 単一スレッド
             unsafe { STATS.delacks += 1 }
@@ -714,6 +755,7 @@ pub fn tick() {
                     // SAFETY: 単一スレッド
                     unsafe { STATS.timeouts += 1 }
                     t.rtt_time = 0
+                    t.rexmitted = true
                     t.snd_nxt = t.snd_una
                     if t.fin_sent && le(t.snd_una, t.fin_seq) { t.fin_sent = false }
                     let w = t.snd_wnd

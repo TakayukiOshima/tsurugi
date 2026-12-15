@@ -22,6 +22,32 @@ fn lt(a: u32, b: u32) -> bool { (a.wrapping_sub(b) as i32) < 0 }
 pub fn paws_old(val: u32, recent: u32) -> bool { lt(val, recent) }
 fn le(a: u32, b: u32) -> bool { a == b || lt(a, b) }
 
+/// ペーシング：送ってよい時刻を 1 セグメント先まで見て、遅れた分は 1 ms までためておける（時計の細かさ。
+/// それより長く送らなかった分は捨てる）
+pub const PACE_CREDIT_NS: u64 = 1000000
+
+pub struct Pacer {
+    /// 次に送ってよい時刻
+    pub next: u64
+}
+
+impl Pacer {
+    pub fn new() -> Pacer { Pacer { next: 0 } }
+    /// n バイトを送る間隔：輻輳窓を 1 往復で送る速さの、スロースタートでは 2 倍、輻輳回避では 1.2 倍（Linux と同じ）
+    pub fn interval(n: usize, cwnd: usize, srtt: u64, slow_start: bool) -> u64 {
+        if cwnd == 0 || srtt == 0 { return 0 }
+        (n as u64) * srtt * 10 / ((cwnd as u64) * (if slow_start { 20u64 } else { 12u64 }))
+    }
+    /// 今送ってよいか（seg_iv は送ろうとするセグメントの間隔。1 つ先までは前倒しで送る）
+    pub fn ready(&self, now: u64, seg_iv: u64) -> bool { self.next <= now + seg_iv }
+    /// 送った
+    pub fn sent(&mut self, now: u64, iv: u64) {
+        let floor = if now > PACE_CREDIT_NS { now - PACE_CREDIT_NS } else { 0 }
+        let base = if self.next < floor { floor } else { self.next }
+        self.next = base + iv
+    }
+}
+
 /// 確認応答を受けたあとにすること
 pub enum AckAction { Nothing, RetransmitFirst }
 
@@ -434,4 +460,23 @@ fn paws_compares_wrapping_timestamps() {
     assert(paws_old(99u32, 100u32) && !paws_old(100u32, 100u32) && !paws_old(101u32, 100u32))
     // 2^32 を回った後の値は新しい
     assert(!paws_old(5u32, 4294967290u32) && paws_old(4294967290u32, 5u32))
+}
+
+@test
+fn pacing_spreads_a_window_over_the_rtt() {
+    // 輻輳窓 14000 バイト（10 セグメント）・RTT 10 ms：輻輳回避では 1 セグメント 1400 バイトを 10/1.2 ≒ 0.83 ms ごと
+    let iv = Pacer.interval(1400, 14000, 10000000, false)
+    assert(iv == 833333 && Pacer.interval(1400, 14000, 10000000, true) == 500000 && Pacer.interval(1400, 14000, 0, false) == 0)
+    let mut p = Pacer.new()
+    let t0 = 100000000u64
+    // 最初の 2 つ（ためておいた 1 ms 分と 1 つ先）はすぐに、その後は間隔ごと
+    let mut sent = 0
+    while p.ready(t0, iv) { p.sent(t0, iv); sent += 1 }
+    assert(sent == 3)
+    assert(!p.ready(t0 + 100000, iv) && p.ready(t0 + iv, iv))
+    // 長く送らなかった分は 1 ms までしかためない
+    let late = t0 + 50000000
+    let mut burst = 0
+    while p.ready(late, iv) { p.sent(late, iv); burst += 1 }
+    assert(burst == 3)
 }
