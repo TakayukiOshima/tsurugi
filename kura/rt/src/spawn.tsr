@@ -245,6 +245,13 @@ impl Builder {
         if inv.retype(SLOT_PART + self.part, typ, bits, server.S_CNODE, s, 1) != kura_abi.OK { self.ok = false }
         s
     }
+    /// 作ったものを 1 つ消して欄を返す
+    pub fn drop_slot(&mut self, s: u64) {
+        let _ = inv.delete(server.S_CNODE, s)
+        free_slot(s)
+        let mut i = 0usize
+        while i < self.slots.len() { if self.slots[i] == s { let _ = self.slots.remove(i); break }; i += 1 }
+    }
     /// 途中でやめる：作ったものを消して欄と区画を返す
     pub fn abort(&mut self) { cleanup(self.part, &self.slots) }
     /// 子の空間に写す（途中の表は子プロセス用の Untyped から作る）
@@ -453,7 +460,8 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
     // 区画のうち、ELF・スタック・ページ表の残りをヒープ（brk と mmap）に使う
     // SAFETY: 単一スレッド
     let total = (1u64 << unsafe { PART_BITS }) / 2097152
-    let fixed = 4 + 3 + img.len() as u64 / 2097152
+    // 動的リンクのプログラムは共有ライブラリ（4 KiB のページ）の分も残す
+    let fixed = 4 + 3 + img.len() as u64 / 2097152 + if kura_rt.linux.has_interp(img) { 12 } else { 0 }
     let mut heap = if total > fixed + 1 { total - fixed } else { 1 }
     if lim.memory_mib > 0 && lim.memory_mib / 2 < heap { heap = if lim.memory_mib / 2 < 1 { 1 } else { lim.memory_mib / 2 } }
     let mirror = PARENT_LINUX_VA + part * 0x0000_0200_0000_0000

@@ -17,29 +17,30 @@ const ROOT_CN: u64 = kura_abi.SLOT_CNODE
 const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
 const AUDIT_RING_SLOT: u64 = 7
 /// root task 自身の Endpoint（フォールトとサーバからの要求を受ける）と Reply
-const SLOT_ROOT_EP: u64 = 900
-const SLOT_ROOT_REPLY: u64 = 901
-const SLOT_SCRATCH: u64 = 902
+const SLOT_ROOT_EP: u64 = 3900
+const SLOT_ROOT_REPLY: u64 = 3901
+const SLOT_SCRATCH: u64 = 3902
 /// サーバ i の Untyped（予算）とサービス Endpoint
-fn slot_untyped(i: u64) -> u64 { 920 + i }
-fn slot_service(i: u64) -> u64 { 940 + i }
+fn slot_untyped(i: u64) -> u64 { 3920 + i }
+fn slot_service(i: u64) -> u64 { 3940 + i }
 /// サーバ i の子プロセス用 Untyped（spawn_mib）
-fn slot_spawn(i: u64) -> u64 { 960 + i }
+fn slot_spawn(i: u64) -> u64 { 3960 + i }
 /// デバイスサーバと利用者の連絡に使うもの（root が持ち続け、どちらが再起動しても同じものを渡す）：
 /// 共有する領域（2 MiB）、デバイスサーバの Notification、利用者の Notification、割込みの IRQHandler、
 /// 割込みを知らせる複製（badge 1）
-const SLOT_DRV_SHARED: u64 = 972
-const SLOT_DRV_NTFN: u64 = 973
-const SLOT_CLIENT_NTFN: u64 = 974
-const SLOT_DRV_IRQ: u64 = 975
-const SLOT_DRV_IRQ_NTFN: u64 = 976
+const SLOT_DRV_SHARED: u64 = 3972
+const SLOT_DRV_NTFN: u64 = 3973
+const SLOT_CLIENT_NTFN: u64 = 3974
+const SLOT_DRV_IRQ: u64 = 3975
+const SLOT_DRV_IRQ_NTFN: u64 = 3976
 /// デバイスサーバへの合図の badge（1 は割込み）と、利用者からの要求の badge
 const BADGE_KICK: u64 = 2
 const BADGE_CLIENT: u64 = 0x2000
-/// サーバ i のオブジェクトを置くスロットの範囲（256 個ずつ）
+/// root の CNode（2^15 欄）：0〜3899 は起動時のケイパビリティ（initrd の 4 KiB ページを含む）、3900〜3999 は root のもの、
+/// 4096 からサーバごとの範囲（12 個まで）
 /// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバにも足りるよう 2048）
 const SERVER_SLOTS: u64 = 2048
-fn slot_base(i: u64) -> u64 { 1024 + SERVER_SLOTS * i }
+fn slot_base(i: u64) -> u64 { 4096 + SERVER_SLOTS * i }
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
 const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 const STACK_PAGES: u64 = 16
@@ -143,7 +144,7 @@ impl Builder {
             // root の空間に一時用の表を作る（初回のみ）
             let mut k = 0
             while e == kura_abi.E_FAILED_LOOKUP && k < 3 {
-                let pt = 903 + k
+                let pt = 3903 + k
                 check(alloc_general(kura_abi.OBJ_PAGE_TABLE, 0, pt), "scratch page table")
                 inv.pt_map(pt, ROOT_VS, SCRATCH_VA)
                 e = inv.frame_map(SLOT_SCRATCH, ROOT_VS, SCRATCH_VA, kura_abi.MAP_RW)
@@ -490,7 +491,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     io.puts(" untyped regions, ")
     io.dec(b.core_count as u64)
     io.puts(" core)\n")
-    if b.empty_start > 900 { panic("too many boot capabilities") }
+    if b.empty_start > 3900 { panic("too many boot capabilities") }
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
     let (poff, plen) = match boot.initrd_find(img, "policy.toml") { Some(x) => x, None => panic("policy.toml not found in initrd") }

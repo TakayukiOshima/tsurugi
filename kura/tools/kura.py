@@ -56,6 +56,8 @@ PROFILES = {
 PROFILE = "test"
 # Linux 互換レイヤ（FR-25）の試験用の Linux の静的な ELF（tests/linux/*.c を gcc -static でビルドする。gcc がなければ入れない）
 LINUX_TESTS = ["lxtest"]
+# 動的リンクの Linux のプログラムが使う ld.so と共有ライブラリ（x86-64 の Debian・Ubuntu の配置）
+LINUX_LIBS = ["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libm.so.6"]
 
 
 def linux_test_bins():
@@ -70,6 +72,15 @@ def linux_test_bins():
         if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
             sh(["gcc", "-static", "-O2", "-o", dst, src])
         out.append(("rootfs/bin/" + n, dst))
+    # 動的リンクの試験（ld.so と共有ライブラリは、ビルドした計算機のものを rootfs の同じ場所に置く）
+    src = os.path.join(KURA, "tests", "linux", "lxdyn.c")
+    dst = os.path.join(BUILD, "linux-lxdyn")
+    if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
+        sh(["gcc", "-O2", "-o", dst, src])
+    out.append(("rootfs/bin/lxdyn", dst))
+    for lib in LINUX_LIBS:
+        if os.path.exists(lib):
+            out.append(("rootfs" + lib, os.path.realpath(lib)))
     return out
 # 起動ディスク（virtio-blk、GPT）を付ける構成と、Kura の記録の区画の大きさ（MiB、KURA_DISK_MIB で変える）。
 # build/<構成>-disk.img に作り、配置が変わらなければ作り直さない（KURA_DISK で別のファイル）。区画 1 は ESP（FAT32、ESP_MIB）で、
@@ -778,6 +789,7 @@ def main():
             ok = ok and "RTSMOKE: PASS linux signals" in out
             ok = ok and "RTSMOKE: PASS linux child processes" in out
             ok = ok and "RTSMOKE: PASS linux fork copies the address space" in out
+            ok = ok and "RTSMOKE: PASS linux dynamically linked program" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "persist":

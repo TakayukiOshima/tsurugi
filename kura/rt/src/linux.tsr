@@ -27,6 +27,10 @@
 //! それが終わるのを待ち、同じ終了コードで終わる（区画が空いていなければ、自分の区画を譲ってから起こす）。
 //! fork は別の区画に空間をまるごと写した子を作る（写した Frame の中身を親の窓から子の窓へ写し、呼んだスレッドの文脈を
 //! rax = 0 で子に入れる）。MAP_SHARED の無名の写像も写しになる（共有しない）。io_uring はまだない（-ENOSYS）。
+//! 動的リンク：PT_INTERP の ld.so をライブラリの領域（LIB_BASE から）に読み込んでそこから始め（AT_BASE・AT_ENTRY）、
+//! ld.so が写す共有ライブラリ（ELF のファイルの mmap・実行できる mmap・領域の中への MAP_FIXED）は 4 KiB のページごとに
+//! 権限を持つ（mprotect で変わる。W^X）。書けないページは親の窓を持たず、syscall が読むための中身の写しを持つ。
+//! /lib・/lib64・/usr/lib は読むだけで誰でも開ける。
 
 use kura_libos.{inv, server, sys, io}
 use kura_abi
@@ -40,6 +44,10 @@ pub const STACK_TOP: u64 = 0x0000_00FF_FFE0_0000
 const STACK_FRAMES: u64 = 4
 pub const MMAP_BASE: u64 = 0x0000_0080_0000_0000
 pub const PIE_BASE: u64 = 0x0000_0055_5555_0000
+/// ライブラリの領域（動的リンカ ld.so と、ld.so が写す共有ライブラリ）。4 KiB のページごとに権限を持つ。
+/// brk はここより下まで
+pub const LIB_BASE: u64 = 0x0000_0060_0000_0000
+const LIB_END: u64 = MMAP_BASE
 const BLOCK: u64 = 2097152
 /// 標準出力・標準エラー出力をためる上限
 const OUT_MAX: usize = 4194304
@@ -200,6 +208,12 @@ struct Kid { pid: u64, run: Option[kura_rt.spawn.Running], status: Option[i32] }
 /// vfork の子のスレッドが execve まで持つ自分の写し
 struct Vfk { fds: Vec[F], sa: Vec[[4]u64], cwd: String }
 
+/// ライブラリの領域の 4 KiB のページ：Frame・親の空間の窓（書けるページだけ。0 は無し）・権限（0 は PROT_NONE）・
+/// 窓のないページの中身の写し（syscall が読むため。読むだけのページはゲストからも書けないので写しは古くならない）
+struct Pg { va: u64, frame: u64, mslot: u64, perm: u64, shadow: Vec[u8] }
+/// Pg.perm の PROT_NONE（kura_abi.MAP_R は 0 なので別の値）
+const PG_NONE: u64 = 0xFF
+
 /// fork の子に写すもの：親の空間（写した Frame の並びと、親の空間での窓）、ヒープの状態、シグナルの扱い、
 /// 呼んだスレッドの文脈（rax = 0）・FS base・mask、CLONE_CHILD_SETTID・CLONE_CHILD_CLEARTID の欄
 pub struct ForkSrc {
@@ -218,6 +232,9 @@ pub struct ForkSrc {
     pub ctx: [82]u64
     settid: u64
     clear_tid: u64
+    /// ライブラリの領域のページ（番地、権限、中身）と、次に割り当てる番地
+    pages: Vec[(u64, u64, Vec[u8])]
+    lib_next: u64
 }
 
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
@@ -290,6 +307,9 @@ pub struct Proc {
     maps: Vec[(u64, u64, u64)]
     /// execve で自分の区画を次のプログラムに譲った（スレッド・Endpoint などはもうない）
     pub released: bool
+    /// ライブラリの領域のページと、次に割り当てる番地
+    pages: Vec[Pg]
+    lib_next: u64
     frames_left: u64
     brk_start: u64
     brk: u64
@@ -339,6 +359,20 @@ fn rdrand() -> u64 {
     unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
 }
 
+/// システムのライブラリ（ld.so が読む。読むだけで、書けない）
+fn sys_lib(p: &str) -> bool { p.starts_with("/lib/") || p.starts_with("/lib64/") || p.starts_with("/usr/lib/") }
+
+/// 動的リンクのプログラムか（PT_INTERP を持つ）
+pub fn has_interp(img: &[]u8) -> bool {
+    let el = match elf.parse(img) { Some(e) => e, None => return false }
+    let mut i = 0u64
+    while i < el.phnum {
+        match elf.phdr(img, &el, i) { Some(p) => if p.kind == 3u32 { return true }, None => return false }
+        i += 1
+    }
+    false
+}
+
 /// Linux の ELF か：Kura の ELF は LOAD だけを持つ。Linux のリンカは GNU_STACK・NOTE・TLS・INTERP なども出す
 pub fn is_linux_elf(img: &[]u8) -> bool {
     let el = match elf.parse(img) { Some(e) => e, None => return false }
@@ -356,7 +390,7 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit], fork: Option[ForkSrc]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
-        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
             // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
@@ -383,19 +417,71 @@ impl Proc {
         let el = elf.parse(img)?
         let et = (img[16] as u16) | ((img[17] as u16) << 8)
         let bias = if et == 3u16 { PIE_BASE } else { 0 }
+        let (phdr_va, max_end, interp) = self.load_image(img, bias, 0x10000, LIB_BASE)?
+        // 動的リンクのプログラム：PT_INTERP の動的リンカ（ld.so）をライブラリの領域の先頭に読み込み、そこから始める。
+        // ld.so は補助ベクタ（AT_PHDR・AT_ENTRY・AT_BASE）からプログラムを見つけ、共有ライブラリを mmap で写す
+        let mut start = el.entry + bias
+        let mut ibase = 0u64
+        match interp {
+            Some(path) => {
+                if !(sys_lib(path.as_str()) || self.may_read(path.as_str())) { return None }
+                let iimg = match fs.read(path.as_str()) {
+                    Some(d) => d,
+                    None => { io.puts("kura_rt: linux: the dynamic linker is missing: "); io.puts(path.as_str()); io.puts("\n"); return None }
+                }
+                let iel = elf.parse(iimg.as_slice())?
+                ibase = LIB_BASE
+                let (_, iend, inner) = self.load_image(iimg.as_slice(), ibase, LIB_BASE, LIB_END)?
+                if inner.is_some() { return None }
+                start = iel.entry + ibase
+                self.lib_next = align_up(iend, 4096) + 0x10000
+            }
+            None => {}
+        }
+        self.brk_start = align_up(max_end, BLOCK)
+        self.brk = self.brk_start
+        self.brk_mapped = self.brk_start
+        // スタック
+        let mut k = 0u64
+        while k < STACK_FRAMES {
+            let va = STACK_TOP - (k + 1) * BLOCK
+            let f = self.b.make(kura_abi.OBJ_FRAME, 21)
+            self.b.map(f, self.vs, va, kura_abi.MAP_RW)
+            if !self.mirror_map(f, va) { return None }
+            self.maps.push((va, 21, kura_abi.MAP_RW))
+            k += 1
+        }
+        self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
+        if !self.b.ok { return None }
+        let sp = self.build_stack(args, env, el.entry + bias, phdr_va, el.phnum, ibase)?
+        Some((start, sp))
+    }
+
+    /// ELF の LOAD を [lo_min, hi_max) の中に bias だけずらして 4 KiB のページで写す（ページごとの権限、W^X）。
+    /// (プログラムヘッダの番地、終わりの番地、PT_INTERP のパス)
+    fn load_image(&mut self, img: &[]u8, bias: u64, lo_min: u64, hi_max: u64) -> Option[(u64, u64, Option[String])] {
+        let el = elf.parse(img)?
         // ページごとの権限（R = 4、W = 2、X = 1 の和）
         let mut pages: Vec[(u64, u32)] = Vec.new()
         let mut phdr_va = 0u64
         let mut max_end = 0u64
+        let mut interp: Option[String] = None
         let mut i = 0u64
         while i < el.phnum {
             let ph = elf.phdr(img, &el, i)?
-            if ph.kind == 3u32 { io.puts("kura_rt: linux: dynamically linked programs are not supported\n"); return None }
+            if ph.kind == 3u32 {
+                let s = ph.offset as usize
+                let n = ph.filesz as usize
+                if n == 0 || n > 4096 || s + n > img.len() { return None }
+                let mut e = s
+                while e < s + n && img[e] != 0u8 { e += 1 }
+                interp = Some(String.from_utf8_lossy(&img[s..e]))
+            }
             if ph.kind == 6u32 { phdr_va = ph.vaddr + bias }
             if ph.kind == elf.PT_LOAD && ph.memsz > 0 {
                 let lo = (ph.vaddr + bias) & !4095
                 let hi = align_up(ph.vaddr + bias + ph.memsz, 4096)
-                if lo < 0x10000 || hi > MMAP_BASE { return None }
+                if lo < lo_min || hi > hi_max { return None }
                 if hi > max_end { max_end = hi }
                 if phdr_va == 0 && el.phoff >= ph.offset && el.phoff < ph.offset + ph.filesz { phdr_va = ph.vaddr + bias + (el.phoff - ph.offset) }
                 let mut va = lo
@@ -428,28 +514,13 @@ impl Proc {
             if ph.kind == elf.PT_LOAD && ph.filesz > 0 {
                 let s = ph.offset as usize
                 let n = ph.filesz as usize
+                if s + n > img.len() { return None }
                 // SAFETY: 写した範囲（上で add_range したページ）への書込み
                 unsafe { std.intrinsics.copy_nonoverlapping(img[s..s + n].as_ptr(), (self.mirror + ph.vaddr + bias) as *mut u8, n) }
             }
             i += 1
         }
-        self.brk_start = align_up(max_end, BLOCK)
-        self.brk = self.brk_start
-        self.brk_mapped = self.brk_start
-        // スタック
-        let mut k = 0u64
-        while k < STACK_FRAMES {
-            let va = STACK_TOP - (k + 1) * BLOCK
-            let f = self.b.make(kura_abi.OBJ_FRAME, 21)
-            self.b.map(f, self.vs, va, kura_abi.MAP_RW)
-            if !self.mirror_map(f, va) { return None }
-            self.maps.push((va, 21, kura_abi.MAP_RW))
-            k += 1
-        }
-        self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
-        if !self.b.ok { return None }
-        let sp = self.build_stack(args, env, el.entry + bias, phdr_va, el.phnum)?
-        Some((el.entry + bias, sp))
+        Some((phdr_va, max_end, interp))
     }
 
     /// fork の子：親の Frame と同じ番地・権限に Frame を作り、中身を写す（親の空間の窓から自分の窓へ）
@@ -473,6 +544,8 @@ impl Proc {
         self.free = s.free.clone()
         self.frames_left = s.frames_left
         self.sa = s.sa.clone()
+        self.lib_next = s.lib_next
+        for pg in s.pages.iter() { if !self.pg_new(pg.0, pg.1, pg.2.as_slice()) { return false } }
         self.th[0].fs_base = s.fs
         self.th[0].mask = s.mask
         self.th[0].clear_tid = s.clear_tid
@@ -481,10 +554,171 @@ impl Proc {
     }
 
     /// 子の Frame を親の空間にも写す
-    fn mirror_map(&mut self, frame: u64, va: u64) -> bool {
+    fn mirror_map(&mut self, frame: u64, va: u64) -> bool { self.mirror_slot(frame, va) != 0 }
+
+    /// 同上。窓に使った欄を返す（0 は失敗）
+    fn mirror_slot(&mut self, frame: u64, va: u64) -> u64 {
         let c = self.b.take()
-        if inv.copy(server.S_CNODE, c, server.S_CNODE, frame, kura_abi.R_ALL) != kura_abi.OK { return false }
-        dev.map_at(c, self.mirror + va, kura_abi.MAP_RW)
+        if !self.b.ok { return 0 }
+        if inv.copy(server.S_CNODE, c, server.S_CNODE, frame, kura_abi.R_ALL) != kura_abi.OK { return 0 }
+        if dev.map_at(c, self.mirror + va, kura_abi.MAP_RW) { c } else { 0 }
+    }
+
+    /// [a, e) を写した範囲から外す（窓を外したページ）
+    fn remove_range(&mut self, a: u64, e: u64) {
+        let mut out: Vec[(u64, u64)] = Vec.new()
+        for r in self.ranges.iter() {
+            if r.1 <= a || r.0 >= e { out.push(*r); continue }
+            if r.0 < a { out.push((r.0, a)) }
+            if r.1 > e { out.push((e, r.1)) }
+        }
+        self.ranges = out
+    }
+
+    // ---------------- ライブラリの領域（4 KiB のページ） ----------------
+
+    fn pg_find(&self, va: u64) -> Option[usize] {
+        let mut k = 0usize
+        while k < self.pages.len() { if self.pages[k].va == va { return Some(k) }; k += 1 }
+        None
+    }
+
+    /// PROT の権限を写す権限に（0 は PROT_NONE。書けて実行できるものは W^X で None）
+    fn pg_perm(prot: u64) -> Option[u64] {
+        let w = prot & 2 != 0
+        let x = prot & 4 != 0
+        if w && x { return None }
+        if x { Some(kura_abi.MAP_RX) } else if w { Some(kura_abi.MAP_RW) } else if prot & 1 != 0 { Some(kura_abi.MAP_R) } else { Some(PG_NONE) }
+    }
+
+    /// ページを作る：Frame に data（4096 バイト）を入れて perm で写す。書けるページは窓を持ち、ほかは写しを持つ
+    fn pg_new(&mut self, va: u64, perm: u64, data: &[]u8) -> bool {
+        let f = self.b.make(kura_abi.OBJ_FRAME, 12)
+        if !self.b.ok { self.b.ok = true; return false }
+        if perm != PG_NONE {
+            self.b.map(f, self.vs, va, perm)
+            if !self.b.ok { self.b.ok = true; self.b.drop_slot(f); return false }
+        }
+        let mut pg = Pg { va: va, frame: f, mslot: 0, perm: perm, shadow: Vec.new() }
+        if perm == kura_abi.MAP_RW {
+            let m = self.mirror_slot(f, va)
+            if m == 0 { self.b.ok = true; self.b.drop_slot(f); return false }
+            pg.mslot = m
+            // SAFETY: いま写した 4 KiB の窓
+            unsafe { std.intrinsics.copy_nonoverlapping(data.as_ptr(), (self.mirror + va) as *mut u8, 4096) }
+            self.add_range(va, va + 4096)
+        } else {
+            let mut zero = true
+            for b in data.iter() { if *b != 0u8 { zero = false; break } }
+            if !zero {
+                self.b.fill(f, data, 0)
+                if !self.b.ok { self.b.ok = true; self.b.drop_slot(f); return false }
+            }
+            pg.shadow = Vec.from_slice(data)
+        }
+        self.pages.push(pg)
+        true
+    }
+
+    /// ページを外して消す
+    fn pg_drop(&mut self, k: usize) {
+        let pg = self.pages.remove(k)
+        if pg.perm != PG_NONE { let _ = inv.frame_unmap(pg.frame) }
+        if pg.mslot != 0 {
+            self.remove_range(pg.va, pg.va + 4096)
+            let _ = inv.frame_unmap(pg.mslot)
+            self.b.drop_slot(pg.mslot)
+        }
+        self.b.drop_slot(pg.frame)
+    }
+
+    /// ページの権限を変える（書けるようになれば窓を作り、書けなくなれば中身を写して窓を外す）
+    fn pg_set(&mut self, k: usize, perm: u64) -> bool {
+        let old = self.pages[k].perm
+        if old == perm { return true }
+        let f = self.pages[k].frame
+        let va = self.pages[k].va
+        if old != PG_NONE { let _ = inv.frame_unmap(f) }
+        if perm != PG_NONE {
+            self.b.map(f, self.vs, va, perm)
+            if !self.b.ok { self.b.ok = true; self.pages[k].perm = 0; return false }
+        }
+        self.pages[k].perm = perm
+        if perm == kura_abi.MAP_RW && self.pages[k].mslot == 0 {
+            let m = self.mirror_slot(f, va)
+            if m == 0 { self.b.ok = true; return false }
+            self.pages[k].mslot = m
+            self.pages[k].shadow = Vec.new()
+            self.add_range(va, va + 4096)
+        } else if perm != kura_abi.MAP_RW && self.pages[k].mslot != 0 {
+            let m = self.pages[k].mslot
+            // SAFETY: まだ写っている窓
+            self.pages[k].shadow = Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + va) as *const u8, 4096) })
+            self.remove_range(va, va + 4096)
+            let _ = inv.frame_unmap(m)
+            self.b.drop_slot(m)
+            self.pages[k].mslot = 0
+        }
+        true
+    }
+
+    /// ページの中身（窓か写しから）
+    fn pg_content(&self, k: usize) -> Vec[u8] {
+        let pg = &self.pages[k]
+        // SAFETY: 窓のあるページ
+        if pg.mslot != 0 { Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + pg.va) as *const u8, 4096) }) } else { pg.shadow.clone() }
+    }
+
+    /// ライブラリの領域の mmap：[at, at + n) のページを作り直す（file は (中身, 位置)。ファイルの終わりより先は 0）
+    fn lib_mmap(&mut self, at: u64, n: u64, prot: u64, file: Option[(Vec[u8], u64)]) -> i64 {
+        let perm = match Proc.pg_perm(prot) { Some(p) => p, None => return -EACCES }
+        let mut va = at
+        while va < at + n {
+            match self.pg_find(va) { Some(k) => self.pg_drop(k), None => {} }
+            if perm != PG_NONE {
+                let mut data = [0u8; 4096]
+                match &file {
+                    Some((d, off)) => {
+                        let o = *off + (va - at)
+                        if o < d.len() as u64 {
+                            let m = if d.len() as u64 - o < 4096 { d.len() as u64 - o } else { 4096 }
+                            let mut j = 0usize
+                            while j < m as usize { data[j] = d[o as usize + j]; j += 1 }
+                        }
+                    }
+                    None => {}
+                }
+                if !self.pg_new(va, perm, &data) { return -ENOMEM }
+            }
+            va += 4096
+        }
+        at as i64
+    }
+
+    /// ライブラリの領域の mprotect（ld.so が読み込んだページは窓のある RW のままにする）
+    fn lib_mprotect(&mut self, a: u64, n: u64, prot: u64) -> i64 {
+        let perm = match Proc.pg_perm(prot) { Some(p) => p, None => return -EACCES }
+        let mut va = a
+        while va < a + n {
+            match self.pg_find(va) {
+                Some(k) => if !self.pg_set(k, perm) { return -ENOMEM },
+                None => if perm != PG_NONE && !self.ok(va, 4096) && va < self.lib_next {
+                    // PROT_NONE で取った範囲を開ける
+                    let zero = [0u8; 4096]
+                    if !self.pg_new(va, perm, &zero) { return -ENOMEM }
+                },
+            }
+            va += 4096
+        }
+        0
+    }
+
+    fn lib_munmap(&mut self, a: u64, n: u64) {
+        let mut va = a
+        while va < a + n {
+            match self.pg_find(va) { Some(k) => self.pg_drop(k), None => {} }
+            va += 4096
+        }
     }
 
     fn add_range(&mut self, a: u64, e: u64) {
@@ -509,10 +743,31 @@ impl Proc {
 
     fn rd(&self, a: u64, n: u64) -> Option[Vec[u8]] {
         if n == 0 { return Some(Vec.new()) }
-        if !self.ok(a, n) { return None }
+        if !self.ok(a, n) { return self.rd_pages(a, n) }
         // SAFETY: ok で写した範囲と確かめた
         Some(Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + a) as *const u8, n as usize) }))
     }
+    /// ライブラリの領域の読むだけのページ（窓がないので写しから）を含む読出し
+    fn rd_pages(&self, a: u64, n: u64) -> Option[Vec[u8]] {
+        if a < LIB_BASE || n > LIB_END || a + n > LIB_END { return None }
+        let mut out = Vec.new()
+        let mut x = a
+        while x < a + n {
+            let pva = x & !4095
+            let e = if pva + 4096 < a + n { pva + 4096 } else { a + n }
+            if self.ok(x, e - x) {
+                // SAFETY: 写した範囲
+                out.extend_from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + x) as *const u8, (e - x) as usize) })
+            } else {
+                let k = self.pg_find(pva)?
+                if self.pages[k].perm == PG_NONE || self.pages[k].shadow.len() != 4096 { return None }
+                out.extend_from_slice(&self.pages[k].shadow.as_slice()[(x - pva) as usize..(e - pva) as usize])
+            }
+            x = e
+        }
+        Some(out)
+    }
+
     fn wr(&self, a: u64, d: &[]u8) -> bool {
         if d.is_empty() { return true }
         if !self.ok(a, d.len() as u64) { return false }
@@ -536,9 +791,10 @@ impl Proc {
         let mut out = Vec.new()
         let mut p = a
         while out.len() < 4096 {
-            if !self.ok(p, 1) { return None }
-            // SAFETY: 同上
-            let c = unsafe { *((self.mirror + p) as *const u8) }
+            let c = if self.ok(p, 1) {
+                // SAFETY: 同上
+                unsafe { *((self.mirror + p) as *const u8) }
+            } else { self.rd_pages(p, 1)?[0] }
             if c == 0u8 { return Some(String.from_utf8_lossy(out.as_slice())) }
             out.push(c)
             p += 1
@@ -547,7 +803,7 @@ impl Proc {
     }
 
     /// Linux と同じ形の最初のスタック：argc、argv、NULL、envp、NULL、補助ベクタ、そして文字列
-    fn build_stack(&mut self, args: &Vec[String], env: &Vec[String], entry: u64, phdr: u64, phnum: u64) -> Option[u64] {
+    fn build_stack(&mut self, args: &Vec[String], env: &Vec[String], entry: u64, phdr: u64, phnum: u64, base: u64) -> Option[u64] {
         let mut sp = STACK_TOP - 64
         let exe = self.exe.clone()
         let execfn = self.push_str(&mut sp, exe.as_bytes())
@@ -563,7 +819,7 @@ impl Proc {
         rb.extend_from_slice(&le64(rdrand()))
         rb.extend_from_slice(&le64(rdrand()))
         let _ = self.wr(random, rb.as_slice())
-        let aux: Vec[(u64, u64)] = Vec.from_slice(&[(3, phdr), (4, 56), (5, phnum), (6, 4096), (7, 0), (8, 0), (9, entry), (11, 1000), (12, 1000), (13, 1000), (14, 1000),
+        let aux: Vec[(u64, u64)] = Vec.from_slice(&[(3, phdr), (4, 56), (5, phnum), (6, 4096), (7, base), (8, 0), (9, entry), (11, 1000), (12, 1000), (13, 1000), (14, 1000),
             (15, platform), (16, 0), (17, 100), (23, 0), (25, random), (26, 0), (31, execfn), (0, 0)])
         let words = 1 + argv.len() + 1 + envp.len() + 1 + aux.len() * 2
         sp -= (words * 8) as u64
@@ -616,7 +872,7 @@ impl Proc {
     }
 
     fn sys_brk(&mut self, want: u64) -> i64 {
-        if want < self.brk_start || want >= MMAP_BASE { return self.brk as i64 }
+        if want < self.brk_start || want >= LIB_BASE { return self.brk as i64 }
         if want > self.brk {
             if !self.back(self.brk, want) { return self.brk as i64 }
         } else {
@@ -650,6 +906,29 @@ impl Proc {
         let anon = flags & 0x20 != 0
         let fixed = flags & 0x10 != 0
         let lazy = anon && prot == 0
+        // ライブラリの領域（4 KiB のページごとの権限）：その中への MAP_FIXED、実行できる写像、ELF のファイルの写像（ld.so）
+        let elf_file = !anon && fd >= 0 && (fd as usize) < self.fds.len() && self.fds[fd as usize].kind == K_FILE && self.fds[fd as usize].data.len() >= 4 && self.fds[fd as usize].data[0] == 0x7fu8 && self.fds[fd as usize].data[1] == 0x45u8 && self.fds[fd as usize].data[2] == 0x4cu8 && self.fds[fd as usize].data[3] == 0x46u8
+        if (fixed && addr >= LIB_BASE && addr < LIB_END) || (!fixed && (prot & 4 != 0 || elf_file)) {
+            let at = if fixed {
+                if addr & 4095 != 0 { return -EINVAL }
+                if addr + n > self.lib_next { return -ENOMEM }
+                addr
+            } else {
+                if self.lib_next + n > LIB_END { return -ENOMEM }
+                let a = self.lib_next
+                self.lib_next = a + n + 0x10000
+                a
+            }
+            let file = if anon { None } else {
+                let i = fd as usize
+                if fd < 0 || i >= self.fds.len() || self.fds[i].kind != K_FILE { return -EBADF }
+                let d = &self.fds[i].data
+                let lo = if off < d.len() as u64 { off } else { d.len() as u64 }
+                let hi = if lo + n < d.len() as u64 { lo + n } else { d.len() as u64 }
+                Some((Vec.from_slice(&d.as_slice()[lo as usize..hi as usize]), 0u64))
+            }
+            return self.lib_mmap(at, n, prot, file)
+        }
         let mut at = 0u64
         if fixed {
             // 自分で前に取った範囲の上に重ねるときだけ（0 にして返す）
@@ -696,6 +975,7 @@ impl Proc {
     fn sys_mprotect(&mut self, a: u64, len: u64, prot: u64) -> i64 {
         if a & 4095 != 0 { return -EINVAL }
         let n = align_up(len, 4096)
+        if a >= LIB_BASE && a < LIB_END && n <= LIB_END - a { return self.lib_mprotect(a, n, prot) }
         if prot & 3 == 0 || n == 0 || self.ok(a, n) { return 0 }
         if !self.reserved(a, n) { return -ENOMEM }
         if self.back(a, a + n) { 0 } else { -ENOMEM }
@@ -704,6 +984,7 @@ impl Proc {
     fn sys_munmap(&mut self, a: u64, len: u64) -> i64 {
         if a & 4095 != 0 { return -EINVAL }
         let n = align_up(len, 4096)
+        if a >= LIB_BASE && a < LIB_END && n <= LIB_END - a { self.lib_munmap(a, n); return 0 }
         // mmap の領域の中だけを使い直す（ELF・スタックは外さない）
         if a >= MMAP_BASE && a + n <= self.mmap_next {
             let mut merged = false
@@ -743,7 +1024,7 @@ impl Proc {
         for d in dirs.iter() { if p == d.as_str() || p.starts_with(format("{}/", d).as_str()) || d.as_str() == "/" { return true } }
         false
     }
-    fn may_read(&self, p: &str) -> bool { Proc.under(p, &self.rw) || self.ro.contains(&String.from(p)) || p == "/" }
+    fn may_read(&self, p: &str) -> bool { Proc.under(p, &self.rw) || self.ro.contains(&String.from(p)) || p == "/" || sys_lib(p) }
     fn may_write(&self, p: &str) -> bool { Proc.under(p, &self.rw) }
 
     fn entries(p: &str) -> Vec[(String, bool)] {
@@ -1292,7 +1573,8 @@ impl Proc {
         let src = ForkSrc { maps: self.maps.clone(), mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
             mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
             mask: self.th[c].mask, fs: if flags & 0x80000 != 0 { tls } else { self.th[c].fs_base }, ctx: cctx,
-            settid: if flags & 0x1000000 != 0 { ctid } else { 0 }, clear_tid: if flags & 0x200000 != 0 { ctid } else { 0 } }
+            settid: if flags & 0x1000000 != 0 { ctid } else { 0 }, clear_tid: if flags & 0x200000 != 0 { ctid } else { 0 },
+            pages: self.fork_pages(), lib_next: self.lib_next }
         let now = sys.time_ns()
         let left_ms = if self.end_ns > now { (self.end_ns - now) / 1000000 } else { 1 }
         let net = kura_rt.spawn.clone_net(&self.net)
@@ -1310,6 +1592,13 @@ impl Proc {
         ctx[0] = v as u64
         if inv.tcb_write_context(ptcb, &ctx) != kura_abi.OK || inv.tcb_resume(ptcb) != kura_abi.OK { return Act.Exit(128 + SIGSEGV as i32) }
         Act.Gone
+    }
+
+    fn fork_pages(&self) -> Vec[(u64, u64, Vec[u8])] {
+        let mut v = Vec.new()
+        let mut k = 0usize
+        while k < self.pages.len() { v.push((self.pages[k].va, self.pages[k].perm, self.pg_content(k))); k += 1 }
+        v
     }
 
     /// vfork の親を戻す（rax = v）
