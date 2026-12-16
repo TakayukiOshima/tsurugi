@@ -56,7 +56,8 @@ pub static mut CORE_COUNT: u64 = 1
 pub static mut TSC_HZ: u64 = 1_000_000_000
 
 pub fn core(i: u64) -> &'static mut Core {
-    // SAFETY: カーネル全体のロック（ビッグカーネルロック、基本設計書 6.3）の内側でのみ呼ばれる。i は 64 未満
+    // SAFETY: カーネルのロックの内側でのみ呼ばれる。共有で持つ間、実行キュー・補充待ち・タイムアウトの欄はそのコアのロック（smp.sched_lock）で守り、
+    // current・last_entry・統計などはそのコア自身だけが書く。i は 64 未満
     unsafe { &mut CORES[(i as usize) & 63] }
 }
 
@@ -77,10 +78,20 @@ pub fn ticks_to_ns(t: u64) -> u64 {
 
 pub fn is_queued(t: &Tcb) -> bool { t.in_ready != 0 }
 
-/// 実行可能キューの末尾に入れる
+/// 実行可能キューの末尾に入れる（そのコアのロックを取る）
 pub fn enqueue(tp: u64) {
+    let ci = tcb(tp).affinity as u64
+    let k = smp.sched_lock(ci)
+    let added = enqueue_nl(tp)
+    smp.sched_unlock(ci, k)
+    // 別のコアのキューなら、そのコアに選び直させる
+    if added { smp.kick(ci) }
+}
+
+/// 実行可能キューの末尾に入れる（そのコアのロックを持って呼ぶ）。入れたら true
+pub fn enqueue_nl(tp: u64) -> bool {
     let t = tcb(tp)
-    if t.in_ready != 0 { return }
+    if t.in_ready != 0 { return false }
     let c = core(t.affinity as u64)
     let p = t.priority as usize
     t.sched_next = 0
@@ -93,11 +104,10 @@ pub fn enqueue(tp: u64) {
     c.ready_tail[p] = tp
     c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
     t.in_ready = 1
-    // 別のコアのキューなら、そのコアに選び直させる
-    smp.kick(t.affinity as u64)
+    true
 }
 
-/// 実行可能キューの先頭に入れる（割込みで止められたスレッドを元の順番に戻す）
+/// 実行可能キューの先頭に入れる（割込みで止められたスレッドを元の順番に戻す。そのコアのロックを持って呼ぶ）
 pub fn enqueue_front(tp: u64) {
     let t = tcb(tp)
     if t.in_ready != 0 { return }
@@ -115,7 +125,15 @@ pub fn enqueue_front(tp: u64) {
     t.in_ready = 1
 }
 
+/// 実行可能キューから外す（そのコアのロックを取る）
 pub fn dequeue(tp: u64) {
+    let ci = tcb(tp).affinity as u64
+    let k = smp.sched_lock(ci)
+    dequeue_nl(tp)
+    smp.sched_unlock(ci, k)
+}
+
+pub fn dequeue_nl(tp: u64) {
     let t = tcb(tp)
     if t.in_ready == 0 { return }
     let c = core(t.affinity as u64)
@@ -155,12 +173,12 @@ pub fn highest_priority(ci: u64) -> Option[u64] {
     None
 }
 
-/// 次に動かすスレッドを選んでキューから外す（なければ 0 = アイドル）
+/// 次に動かすスレッドを選んでキューから外す（なければ 0 = アイドル。そのコアのロックを持って呼ぶ）
 pub fn pick_next(ci: u64) -> u64 {
     match highest_priority(ci) {
         Some(p) => {
             let tp = core(ci).ready_head[p as usize]
-            dequeue(tp)
+            dequeue_nl(tp)
             tp
         }
         None => 0
@@ -237,10 +255,19 @@ pub fn sc_charge(scp: u64, used: u64) {
     }
 }
 
-/// 補充待ちキューに入れる（補充時刻の早い順）
+/// 補充待ちキューに入れる（補充時刻の早い順。そのコアのロックを取る）
 pub fn release_insert(ci: u64, scp: u64) {
+    let k = smp.sched_lock(ci)
+    let first = release_insert_nl(ci, scp)
+    smp.sched_unlock(ci, k)
+    // 別のコアのタイマを掛け直させる
+    if first { smp.kick(ci) }
+}
+
+/// 補充待ちキューに入れる（そのコアのロックを持って呼ぶ）。先頭に入れたら true
+pub fn release_insert_nl(ci: u64, scp: u64) -> bool {
     let s = sched_context(scp)
-    if s.in_release != 0 { return }
+    if s.in_release != 0 { return false }
     s.release_at = sc_next_release(scp)
     // どのコアの補充待ちに入っているか（release_remove が同じコアから外す）
     s.core = ci
@@ -254,11 +281,16 @@ pub fn release_insert(ci: u64, scp: u64) {
     s.release_next = cur
     if prev == 0 { c.release_head = scp } else { sched_context(prev).release_next = scp }
     s.in_release = 1
-    // 別のコアのタイマを掛け直させる
-    if prev == 0 { smp.kick(ci) }
+    prev == 0
 }
 
 pub fn release_remove(ci: u64, scp: u64) {
+    let k = smp.sched_lock(ci)
+    release_remove_nl(ci, scp)
+    smp.sched_unlock(ci, k)
+}
+
+fn release_remove_nl(ci: u64, scp: u64) {
     let s = sched_context(scp)
     if s.in_release == 0 { return }
     let c = core(ci)
@@ -275,18 +307,22 @@ pub fn release_remove(ci: u64, scp: u64) {
     s.in_release = 0
 }
 
-/// 補充時刻が来た SchedContext のスレッドを実行可能に戻す
+/// 補充時刻が来た SchedContext のスレッドを実行可能に戻す（1 つずつ、このコアのロックの内側で外し、外で実行キューへ入れる）
 pub fn release_due(ci: u64, now: u64) {
     let c = core(ci)
-    while c.release_head != 0 && sched_context(c.release_head).release_at <= now {
+    loop {
+        let k = smp.sched_lock(ci)
+        if c.release_head == 0 || sched_context(c.release_head).release_at > now { smp.sched_unlock(ci, k); return }
         let scp = c.release_head
         c.release_head = sched_context(scp).release_next
         let s = sched_context(scp)
         s.release_next = 0
         s.in_release = 0
-        if s.tcb != 0 {
-            let t = tcb(s.tcb)
-            if t.state == kura_abi.TS_READY && t.sched_context == scp { enqueue(s.tcb) }
+        let tp = s.tcb
+        smp.sched_unlock(ci, k)
+        if tp != 0 {
+            let t = tcb(tp)
+            if t.state == kura_abi.TS_READY && t.sched_context == scp { enqueue(tp) }
         }
     }
 }
@@ -311,10 +347,18 @@ pub fn make_ready(tp: u64, now: u64) {
 
 // ---------------- タイムアウトの待ち行列（詳細設計書 5.5） ----------------
 
-/// 期限の早い順に入れる（線形探索）
+/// 期限の早い順に入れる（線形探索。そのコアのロックを取る）
 pub fn timeout_insert(tp: u64) {
+    let ci = tcb(tp).affinity as u64
+    let k = smp.sched_lock(ci)
+    let first = timeout_insert_nl(tp)
+    smp.sched_unlock(ci, k)
+    if first { smp.kick(ci) }
+}
+
+fn timeout_insert_nl(tp: u64) -> bool {
     let t = tcb(tp)
-    if t.in_timeout != 0 || t.timeout_at == 0 { return }
+    if t.in_timeout != 0 || t.timeout_at == 0 { return false }
     let c = core(t.affinity as u64)
     let mut prev: u64 = 0
     let mut cur = c.timeout_head
@@ -327,10 +371,18 @@ pub fn timeout_insert(tp: u64) {
     if cur != 0 { tcb(cur).timeout_prev = tp }
     if prev == 0 { c.timeout_head = tp } else { tcb(prev).timeout_next = tp }
     t.in_timeout = 1
-    if prev == 0 { smp.kick(t.affinity as u64) }
+    prev == 0
 }
 
+/// タイムアウトの待ち行列から外す（そのコアのロックを取る）
 pub fn timeout_remove(tp: u64) {
+    let ci = tcb(tp).affinity as u64
+    let k = smp.sched_lock(ci)
+    timeout_remove_nl(tp)
+    smp.sched_unlock(ci, k)
+}
+
+fn timeout_remove_nl(tp: u64) {
     let t = tcb(tp)
     if t.in_timeout == 0 { t.timeout_at = 0; return }
     let c = core(t.affinity as u64)
@@ -342,13 +394,13 @@ pub fn timeout_remove(tp: u64) {
     t.timeout_at = 0
 }
 
-/// 期限切れの先頭（なければ 0）
+/// 期限切れの先頭（なければ 0。そのコアのロックを持って呼ぶ）
 pub fn timeout_due(ci: u64, now: u64) -> u64 {
     let h = core(ci).timeout_head
     if h != 0 && tcb(h).timeout_at <= now { h } else { 0 }
 }
 
-/// 次にタイマを鳴らす時刻：現在のスレッドの予算が尽きる時刻、補充時刻、タイムアウトの期限のうち最も早いもの（7.3）
+/// 次にタイマを鳴らす時刻（そのコアのロックを持って呼ぶ）：現在のスレッドの予算が尽きる時刻、補充時刻、タイムアウトの期限のうち最も早いもの（7.3）
 pub fn next_deadline(ci: u64, now: u64) -> u64 {
     let c = core(ci)
     let mut d: u64 = 0xFFFF_FFFF_FFFF_FFFF

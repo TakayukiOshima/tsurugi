@@ -3,13 +3,19 @@
 //! リング：0 書込み位置（件数）、8 以降に 32 バイトの記録（種別、スレッド ID、値1、値2）を 127 件
 
 use kura_kernel.mm.phys
+use kura_kernel.arch.smp
 
 pub static mut RING: u64 = 0
+/// 追記のロック（カーネルのロックを共有で持つ複数のコアが同時に記録することがある）
+static mut LOCK: u32 = 0
 
 pub fn record(kind: u64, thread: u64, a: u64, b: u64) {
     // SAFETY: 起動時に一度だけ設定される
     let r = unsafe { RING }
     if r == 0 { return }
+    // SAFETY: LOCK のアドレスを取るだけ
+    let lp = unsafe { &mut LOCK as *mut u32 }
+    smp.spin_lock(lp)
     let n = phys.rd64(r)
     let e = r + 8 + (n % 127) * 32
     phys.wr64(e, kind)
@@ -17,4 +23,5 @@ pub fn record(kind: u64, thread: u64, a: u64, b: u64) {
     phys.wr64(e + 16, a)
     phys.wr64(e + 24, b)
     phys.wr64(r, n + 1)
+    smp.spin_unlock(lp)
 }

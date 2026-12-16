@@ -1,5 +1,12 @@
 //! IPC（詳細設計書 5章）：Endpoint の同期メッセージ、Reply による返信、Notification、タイムアウト、フォールトの通知。
 //! 送信と受信のどちらが先に来ても、後から来た側が相手を待ち行列から取り出して転送を完了させる。
+//!
+//! ロック：syscall・割込みからは `*_op` の関数を呼ぶ。カーネルのロックを共有で持つ間、関わるオブジェクト（Endpoint・Notification・
+//! Reply）のロックを取ってから中の関数（send・recv・signal・wait・do_reply）を呼ぶ。待っているスレッドの TCB（状態・待ち行列のつなぎ・
+//! 文脈）は、待っているオブジェクトのロックで守る。結び付いた Notification を持つスレッドが Endpoint で待つのは、その Notification の
+//! ロックも持っている間だけなので、signal は Notification のロックを持てば、そのスレッドが新たに待ち始めないことが分かる。
+//! ケイパビリティを受け渡す転送と、貸した SchedContext を別のコアのスレッドから取り戻す操作は、排他に持ち直してから行う
+//! （`*_op` が false を返す。そのときは何も変えていない）。
 
 use kura_kernel.mm.phys
 use kura_kernel.object.types
@@ -7,6 +14,7 @@ use kura_kernel.object.types.{Cap, Tcb, tcb, cte, reply, sched_context}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.sched.sched
+use kura_kernel.arch.smp
 use kura_abi
 
 // context の添字（entry.S と同じ）
@@ -250,9 +258,8 @@ pub fn send(sp: u64, ep: u64, badge: u64, flags: u8, blocking: bool, now: u64) {
         } else {
             s.ctx[RAX] = kura_abi.OK
         }
-        r.reply = r.reply
         sched.make_ready(rp, now)
-        sched.core(r.affinity as u64).ipc_count += 1
+        sched.core(smp.this_core()).ipc_count += 1
         return
     }
     if !blocking {
@@ -300,7 +307,7 @@ pub fn recv(rp: u64, ep: u64, rpl: u64, blocking: bool, now: u64) {
             s.ctx[RAX] = kura_abi.OK
             sched.make_ready(sp, now)
         }
-        sched.core(r.affinity as u64).ipc_count += 1
+        sched.core(smp.this_core()).ipc_count += 1
         return
     }
     if !blocking {
@@ -426,14 +433,28 @@ pub fn cancel_ipc(tp: u64) {
     t.has_fault = 0
 }
 
-/// 期限切れのスレッドを Timeout で起こす（検証項目 ipc_timeout）
-pub fn expire_timeouts(ci: u64, now: u64) {
+/// 期限切れのスレッドを Timeout で起こす（検証項目 ipc_timeout）。このコアの待ち行列の先頭を見て、待っているオブジェクトの
+/// ロックを取ってから確かめ直す。貸した SchedContext を取り戻す返信待ちの取消しは排他が要るので、共有なら false を返す
+pub fn expire_timeouts(ci: u64, now: u64) -> bool {
+    let mut guard = 0
     loop {
+        guard += 1
+        if guard > 256 { return true }
+        let k = smp.sched_lock(ci)
         let tp = sched.timeout_due(ci, now)
-        if tp == 0 { break }
-        cancel_ipc(tp)
-        tcb(tp).ctx[RAX] = kura_abi.E_TIMEOUT
-        sched.make_ready(tp, now)
+        let (obj, st) = if tp != 0 { (tcb(tp).blocked_on, tcb(tp).state) } else { (0, 0) }
+        smp.sched_unlock(ci, k)
+        if tp == 0 { return true }
+        let l = smp.obj_lock(obj, 0, 0)
+        let t = tcb(tp)
+        if st == kura_abi.TS_BLOCKED_REPLY && obj != 0 && reply(obj).donated_sc != 0 && !smp.exclusive() { smp.obj_unlock(&l); return false }
+        let still = t.in_timeout != 0 && t.timeout_at != 0 && t.timeout_at <= now && t.blocked_on == obj && t.state == st
+        if still {
+            cancel_ipc(tp)
+            t.ctx[RAX] = kura_abi.E_TIMEOUT
+            sched.make_ready(tp, now)
+        }
+        smp.obj_unlock(&l)
     }
 }
 
@@ -463,5 +484,73 @@ pub fn send_fault(tp: u64, label: u64, a: u64, b: u64, c: u64, now: u64) {
     let ep = h.obj()
     let badge = h.w1
     t.timeout_at = 0
-    send(tp, ep, badge, types.IPC_FAULT | types.IPC_CALL, true, now)
+    send_op(tp, ep, badge, types.IPC_FAULT | types.IPC_CALL, true, now)
+}
+
+// ---------------- ロックを取る入口 ----------------
+
+/// Endpoint の先頭で受信を待っているスレッドの Reply（いなければ 0。ロックの外で読む見込みの値）
+fn waiting_reply(ep: u64) -> u64 {
+    let w = phys.rd64(ep)
+    if w & 3 == types.EP_RECV && (w & !3) != 0 { tcb(w & !3).reply } else { 0 }
+}
+
+/// Send / NBSend / Call（ケイパビリティを渡すものは排他で呼ぶ）。Call なら、受け取る側の Reply のロックも取る
+pub fn send_op(sp: u64, ep: u64, badge: u64, flags: u8, blocking: bool, now: u64) {
+    let call = flags & (types.IPC_CALL | types.IPC_FAULT) != 0
+    loop {
+        let hint = if call { waiting_reply(ep) } else { 0 }
+        let l = smp.obj_lock(ep, hint, 0)
+        // ロックの内側で確かめ直す（先頭が替わっていれば取り直す）
+        if call && !smp.obj_locked(&l, waiting_reply(ep)) { smp.obj_unlock(&l); continue }
+        send(sp, ep, badge, flags, blocking, now)
+        smp.obj_unlock(&l)
+        return
+    }
+}
+
+/// Recv / NBRecv。Endpoint・自分の Reply・結び付いた Notification のロックを取る。
+/// 待っている送信側がケイパビリティを渡すなら、共有では行わずに false を返す
+pub fn recv_op(rp: u64, ep: u64, rpl: u64, blocking: bool, now: u64) -> bool {
+    let l = smp.obj_lock(ep, rpl, tcb(rp).bound_notification)
+    if !smp.exclusive() && q_state(ep) == types.EP_SEND {
+        let s = tcb(q_head(ep))
+        if s.has_fault == 0 && kura_abi.tag_extra_caps(s.ctx[RSI]) > 0 && s.ipc_flags & types.IPC_GRANT != 0 { smp.obj_unlock(&l); return false }
+    }
+    recv(rp, ep, rpl, blocking, now)
+    smp.obj_unlock(&l)
+    true
+}
+
+/// Reply。貸した SchedContext が今は返信する側以外（さらに貸した先）にあるなら、共有では行わずに None を返す
+pub fn reply_op(sp: u64, rplp: u64, now: u64) -> Option[u64] {
+    let l = smp.obj_lock(rplp, 0, 0)
+    let sc = reply(rplp).donated_sc
+    if !smp.exclusive() && sc != 0 && sched_context(sc).tcb != sp { smp.obj_unlock(&l); return None }
+    let r = do_reply(sp, rplp, now)
+    smp.obj_unlock(&l)
+    Some(r)
+}
+
+/// signal。結び付いたスレッドが Endpoint で受信を待っていれば、その Endpoint のロックも取る
+pub fn signal_op(np: u64, badge: u64, now: u64) {
+    loop {
+        let bt = types.notification(np).bound_tcb
+        let hint = if bt != 0 && tcb(bt).state == kura_abi.TS_BLOCKED_RECV { tcb(bt).blocked_on } else { 0 }
+        let l = smp.obj_lock(np, hint, 0)
+        if q_state(np) != types.NTFN_WAITING && bt != 0 && tcb(bt).state == kura_abi.TS_BLOCKED_RECV && !smp.obj_locked(&l, tcb(bt).blocked_on) {
+            smp.obj_unlock(&l)
+            continue
+        }
+        signal(np, badge, now)
+        smp.obj_unlock(&l)
+        return
+    }
+}
+
+/// wait（Notification で待つ）
+pub fn wait_op(tp: u64, np: u64, blocking: bool) {
+    let l = smp.obj_lock(np, 0, 0)
+    wait(tp, np, blocking)
+    smp.obj_unlock(&l)
 }

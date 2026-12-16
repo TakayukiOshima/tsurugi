@@ -44,7 +44,11 @@ pub static mut KERNEL_PML4: u64 = 0
 /// 同期の要求（要求する側が 1 を書き、受けたコアが 0 に戻す）
 static mut SYNC_REQ: [64]u64 = [0; 64]
 
-/// ビッグカーネルロック（チケットロック）。next と owner を別のキャッシュラインに置く
+/// カーネルのロック（読み書きロック）。オブジェクトの管理（ケイパビリティの操作・Untyped・VSpace・TCB の設定などの呼出し、
+/// IPC でのケイパビリティの受け渡し）は排他（exclusive）で取り、カーネル全体を一つのコアだけが動かす。
+/// IPC・Notification・割込み・スケジューリングは共有（shared）で取り、複数のコアが同時に動く。共有の間は、
+/// 待ち行列などを細かいロックで守る：Endpoint・Notification・Reply はオブジェクトごと（番地から選ぶ 256 個の表、obj_lock）、
+/// 実行キュー・補充待ち・タイムアウトの待ち行列はコアごと（sched_lock）。取る順は オブジェクト（表の番号の小さい順）→ コア
 @repr(C)
 struct Ticket {
     next: u32
@@ -54,17 +58,44 @@ struct Ticket {
 }
 @align(64)
 static mut BKL: Ticket = Ticket { next: 0, pad0: [0; 15], owner: 0, pad1: [0; 15] }
-/// ロックを持っているコア（調べるため。持っていなければ 64）
+/// 排他で取ろうとしている・持っているコアがあれば 1（共有で新しく入るのを止める）と、共有で持っているコアの数
+@repr(C)
+struct RwWords {
+    writer: u32
+    pad0: [15]u32
+    readers: u32
+    pad1: [15]u32
+}
+@align(64)
+static mut RW: RwWords = RwWords { writer: 0, pad0: [0; 15], readers: 0, pad1: [0; 15] }
+/// 排他で持っているコア（調べるため。持っていなければ 64）
 static mut HOLDER: u64 = 64
+/// コアごとの持ち方（0 持っていない、1 共有、2 排他）
+static mut MODE: [64]u8 = [0; 64]
 
-/// ロックの統計（コアごと。そのコアだけが書く）：ビッグカーネルロックを取った回数・待たされた回数・待った TSC の刻み、
-/// ビッグカーネルロックを取らずに済ませた syscall（fast path）の回数
+/// 細かいロック（1 つが 1 キャッシュライン）
+@repr(C)
+@derive(Clone, Copy)
+struct LockLine {
+    v: u32
+    pad: [15]u32
+}
+@align(64)
+static mut OBJ_LOCKS: [256]LockLine = [LockLine { v: 0, pad: [0; 15] }; 256]
+@align(64)
+static mut SCHED_LOCKS: [64]LockLine = [LockLine { v: 0, pad: [0; 15] }; 64]
+
+/// ロックの統計（コアごと。そのコアだけが書く）：カーネルのロックを取った回数（共有・排他）・待たされた回数・待った TSC の刻み、
+/// ロックを取らずに済ませた syscall（fast path）の回数、排他で取った回数、細かいロックで待たされた回数
 pub static mut BKL_ACQUIRES: [64]u64 = [0; 64]
 pub static mut BKL_CONTENDED: [64]u64 = [0; 64]
 pub static mut BKL_WAIT: [64]u64 = [0; 64]
 pub static mut FAST_SYSCALLS: [64]u64 = [0; 64]
+pub static mut EXCL_ACQUIRES: [64]u64 = [0; 64]
+pub static mut FINE_CONTENDED: [64]u64 = [0; 64]
 
-/// 統計の合計（which：0 fast path の syscall、1 ロックを取った回数、2 待たされた回数、3 待った刻み）
+/// 統計の合計（which：0 fast path の syscall、1 カーネルのロックを取った回数、2 待たされた回数、3 待った刻み、4 排他で取った回数、
+/// 5 細かいロック（オブジェクト・実行キュー）で待たされた回数）
 pub fn stat(which: u64) -> u64 {
     let mut sum: u64 = 0
     let mut i: u64 = 0
@@ -76,6 +107,8 @@ pub fn stat(which: u64) -> u64 {
                 1 => load64(&BKL_ACQUIRES[i as usize] as *const u64)
                 2 => load64(&BKL_CONTENDED[i as usize] as *const u64)
                 3 => load64(&BKL_WAIT[i as usize] as *const u64)
+                4 => load64(&EXCL_ACQUIRES[i as usize] as *const u64)
+                5 => load64(&FINE_CONTENDED[i as usize] as *const u64)
                 _ => 0
             }
         }
@@ -88,13 +121,17 @@ pub fn stat(which: u64) -> u64 {
 pub fn spin_lock(p: *mut u32) {
     // SAFETY: 1 コアの間はロックしない
     if !unsafe { ON } { return }
+    let mut waited = false
     loop {
         // SAFETY: p は揃った 4 バイト。xchg は不可分（lock を含む）
         let old = unsafe { asm("xchgl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", p, 1u32) as u32 }
         if old == 0 { break }
+        waited = true
         while load32(p as *const u32) != 0 { cpu.pause() }
     }
     barrier()
+    // SAFETY: このコアの欄
+    if waited { unsafe { FINE_CONTENDED[(this_core() & 63) as usize] += 1 } }
 }
 
 pub fn spin_unlock(p: *mut u32) {
@@ -131,8 +168,13 @@ pub fn count() -> u64 {
 }
 
 fn atomic_fetch_inc(p: *mut u32) -> u32 {
-    // SAFETY: p は BKL の欄。lock xadd で 1 を足し、前の値を返す
+    // SAFETY: p はロックの欄。lock xadd で 1 を足し、前の値を返す
     unsafe { asm("lock xaddl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", p, 1u32) as u32 }
+}
+
+fn atomic_fetch_dec(p: *mut u32) {
+    // SAFETY: 同上。0xFFFFFFFF を足して 1 を引く
+    let _ = unsafe { asm("lock xaddl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", p, 0xFFFFFFFFu32) as u32 }
 }
 
 fn load32(p: *const u32) -> u32 {
@@ -152,51 +194,184 @@ fn barrier() {
     unsafe { asm("", "~{memory}") }
 }
 
-/// ビッグカーネルロックを取る。待つ間も、このコアへの同期の要求には答える
+/// カーネルのロックを排他で取る。待つ間も、このコアへの同期の要求には答える
 pub fn lock() {
     // SAFETY: 1 コアの間（起動中）も同じように取る
     if !unsafe { ON } { return }
     let me = this_core()
-    // SAFETY: BKL のアドレスを取るだけ
-    let (np, op) = unsafe { (&mut BKL.next as *mut u32, &BKL.owner as *const u32) }
+    // SAFETY: BKL・RW のアドレスを取るだけ
+    let (np, op, wp, rp) = unsafe { (&mut BKL.next as *mut u32, &BKL.owner as *const u32, &mut RW.writer as *mut u32, &RW.readers as *const u32) }
+    let t0 = cpu.rdtsc()
+    let mut waited = false
+    // 排他で取るコアどうしはチケットの順
     let t = atomic_fetch_inc(np)
-    if load32(op) != t {
-        let t0 = cpu.rdtsc()
-        while load32(op) != t {
-            serve(me)
-            cpu.pause()
-        }
-        // SAFETY: このコアの欄
-        unsafe {
+    while load32(op) != t { waited = true; serve(me); cpu.pause() }
+    // 共有で新しく入るのを止め（xchg は不可分で、後の読み出しより前に見える）、共有で持っているコアが出るのを待つ
+    // SAFETY: wp は揃った 4 バイト
+    let _ = unsafe { asm("xchgl %eax, (%rdi)", "={eax},{rdi},{eax},~{memory}", wp, 1u32) as u32 }
+    while load32(rp) != 0 { waited = true; serve(me); cpu.pause() }
+    barrier()
+    // SAFETY: このコアの欄
+    unsafe {
+        if waited {
             BKL_CONTENDED[me as usize] += 1
             BKL_WAIT[me as usize] += cpu.rdtsc() - t0
         }
+        HOLDER = me
+        MODE[me as usize] = 2
+        BKL_ACQUIRES[me as usize] += 1
+        EXCL_ACQUIRES[me as usize] += 1
+    }
+    serve(me)
+}
+
+/// カーネルのロックを共有で取る（IPC・Notification・割込み・スケジューリング）。排他で取ろうとしているコアがあれば先に通す
+pub fn lock_shared() {
+    // SAFETY: 同上
+    if !unsafe { ON } { return }
+    let me = this_core()
+    // SAFETY: RW のアドレスを取るだけ
+    let (wp, rp) = unsafe { (&RW.writer as *const u32, &mut RW.readers as *mut u32) }
+    let t0 = cpu.rdtsc()
+    let mut waited = false
+    loop {
+        while load32(wp) != 0 { waited = true; serve(me); cpu.pause() }
+        let _ = atomic_fetch_inc(rp)
+        // lock xadd の後で読む（排他のコアが writer を立てたなら、出て譲る）
+        if load32(wp) == 0 { break }
+        atomic_fetch_dec(rp)
+        waited = true
     }
     barrier()
-    // SAFETY: ロックの内側
+    // SAFETY: このコアの欄
     unsafe {
-        HOLDER = me
+        if waited {
+            BKL_CONTENDED[me as usize] += 1
+            BKL_WAIT[me as usize] += cpu.rdtsc() - t0
+        }
+        MODE[me as usize] = 1
         BKL_ACQUIRES[me as usize] += 1
     }
     serve(me)
 }
 
+/// 持っているロック（共有か排他）を放す
 pub fn unlock() {
     // SAFETY: 同上
     if !unsafe { ON } { return }
+    let me = this_core()
     barrier()
-    // SAFETY: ロックの内側。owner を 1 進めて次のチケットに渡す（揃った 4 バイトの書込みは不可分）
+    // SAFETY: ロックの内側。このコアの持ち方に合わせて放す
     unsafe {
+        let m = MODE[me as usize]
+        MODE[me as usize] = 0
+        if m == 1 {
+            atomic_fetch_dec(&mut RW.readers as *mut u32)
+            return
+        }
         HOLDER = 64
+        std.intrinsics.volatile_store(&mut RW.writer as *mut u32, 0u32)
+        // owner を 1 進めて次のチケットに渡す（揃った 4 バイトの書込みは不可分）
         let op = &mut BKL.owner as *mut u32
         std.intrinsics.volatile_store(op, std.intrinsics.volatile_load(op as *const u32) + 1)
     }
 }
 
+/// 共有で持っているロックを排他に替える（何も変えていない区切りで呼ぶ。替える間に他のコアが動く）
+pub fn upgrade() {
+    if exclusive() { return }
+    unlock()
+    lock()
+}
+
 /// ロックを持っているか（不変条件の確認用）
 pub fn held() -> bool {
     // SAFETY: 読むだけ
-    !unsafe { ON } || unsafe { HOLDER } == this_core()
+    !unsafe { ON } || unsafe { MODE[(this_core() & 63) as usize] } != 0
+}
+
+/// 排他で持っているか（起動中の 1 コアの間も排他とみなす）。排他なら細かいロックは要らない
+pub fn exclusive() -> bool {
+    // SAFETY: 読むだけ
+    !unsafe { ON } || unsafe { MODE[(this_core() & 63) as usize] } == 2
+}
+
+// ---------------- 細かいロック ----------------
+
+/// オブジェクト（Endpoint・Notification・Reply の物理アドレス）のロックの番号
+pub fn obj_index(pa: u64) -> u64 { ((pa >> 4).wrapping_mul(0x9E3779B97F4A7C15)) >> 56 }
+
+/// 取ったオブジェクトのロック（番号の小さい順、重なりなし）
+@derive(Clone, Copy)
+pub struct ObjLocks {
+    pub idx: [3]u64
+    pub n: u64
+}
+
+/// オブジェクトのロックを取る（0 の番地は飛ばす。排他で持っていれば取らない）。デッドロックしないように番号の小さい順に取る
+pub fn obj_lock(a: u64, b: u64, c: u64) -> ObjLocks {
+    let mut l = ObjLocks { idx: [0; 3], n: 0 }
+    if exclusive() { return l }
+    let cand = [a, b, c]
+    let mut k = 0usize
+    while k < 3 {
+        if cand[k] != 0 {
+            let i = obj_index(cand[k])
+            let mut dup = false
+            let mut j = 0u64
+            while j < l.n { if l.idx[j as usize] == i { dup = true }; j += 1 }
+            if !dup { l.idx[l.n as usize] = i; l.n += 1 }
+        }
+        k += 1
+    }
+    // 小さい順に並べる（3 つまで）
+    let mut x = 0u64
+    while x < l.n {
+        let mut y = x + 1
+        while y < l.n {
+            if l.idx[y as usize] < l.idx[x as usize] { let t = l.idx[x as usize]; l.idx[x as usize] = l.idx[y as usize]; l.idx[y as usize] = t }
+            y += 1
+        }
+        x += 1
+    }
+    let mut q = 0u64
+    while q < l.n {
+        // SAFETY: 番号は 256 未満
+        spin_lock(unsafe { &mut OBJ_LOCKS[(l.idx[q as usize] & 255) as usize].v as *mut u32 })
+        q += 1
+    }
+    l
+}
+
+/// obj_lock で取ったものが addr のロックを含むか
+pub fn obj_locked(l: &ObjLocks, addr: u64) -> bool {
+    if exclusive() || addr == 0 { return true }
+    let i = obj_index(addr)
+    let mut j = 0u64
+    while j < l.n { if l.idx[j as usize] == i { return true }; j += 1 }
+    false
+}
+
+pub fn obj_unlock(l: &ObjLocks) {
+    let mut q = l.n
+    while q > 0 {
+        q -= 1
+        // SAFETY: 同上
+        spin_unlock(unsafe { &mut OBJ_LOCKS[(l.idx[q as usize] & 255) as usize].v as *mut u32 })
+    }
+}
+
+/// コアの実行キュー・補充待ち・タイムアウトの待ち行列のロック（排他で持っていれば取らない）。返り値は sched_unlock に渡す
+pub fn sched_lock(core: u64) -> bool {
+    if exclusive() { return false }
+    // SAFETY: core は 64 未満に丸める
+    spin_lock(unsafe { &mut SCHED_LOCKS[(core & 63) as usize].v as *mut u32 })
+    true
+}
+
+pub fn sched_unlock(core: u64, taken: bool) {
+    // SAFETY: 同上
+    if taken { spin_unlock(unsafe { &mut SCHED_LOCKS[(core & 63) as usize].v as *mut u32 }) }
 }
 
 /// 同期の要求に答える：FPU の内容を持ち主の TCB に退避し、カーネルの表に切り替えて TLB を消す
