@@ -287,7 +287,8 @@ def scenario_peerinfo(tmp):
 
 # ノード評価：短いエポックで、計測・委員の合意・スコアの確定まで回す
 RANK_ENV = {"TSUMUGI_RANK_EPOCH_MS": "8000", "TSUMUGI_RANK_MIN_AGE_MS": "0", "TSUMUGI_RANK_EXCHANGE_MS": "600",
-            "TSUMUGI_RANK_GIVE_UP_MS": "7000", "TSUMUGI_RANK_ANSWER_MS": "3000", "TSUMUGI_RANK_MEM_BYTES": "4194304"}
+            "TSUMUGI_RANK_GIVE_UP_MS": "7000", "TSUMUGI_RANK_ANSWER_MS": "3000", "TSUMUGI_RANK_MEM_BYTES": "4194304",
+            "TSUMUGI_JOIN_PUBLISH_DELAY_MS": "0"}
 
 
 def wait_rank(node, pattern, timeout):

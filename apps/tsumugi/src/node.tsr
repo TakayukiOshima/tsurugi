@@ -97,6 +97,8 @@ pub struct Node {
     delegated: Vec[(Hash, String, u64)]
     /// 参加時刻の記録を DHT に登録した（以後は 1 時間ごとに再登録される）
     join_published: bool
+    /// 初めてほかのノードとつながった時刻（参加時刻の記録はその 1 分後に登録する）
+    first_conn_ms: u64
     /// 参加時刻の記録を引いている検索（検索の番号, 相手）
     join_lookups: Vec[(u64, NodeId)]
     /// 手動の呼出し（/call）で動いているもの（呼出し番号, 表示）。結果はメインループが受け取って表示する
@@ -174,6 +176,9 @@ fn rpc_env(kind: u64, id: u64, payload: &[]u8) -> Vec[u8] {
     m.encode()
 }
 
+/// 初めてつながってから参加時刻の記録を登録するまでの時間（既定 1 分。試験用に TSUMUGI_JOIN_PUBLISH_DELAY_MS で変える）
+fn join_publish_delay() -> u64 { match std.env.var("TSUMUGI_JOIN_PUBLISH_DELAY_MS") { Some(v) => v.trim().parse[u64]().unwrap_or(60000), None => 60000 } }
+
 impl Node {
     /// ノードを開く（鍵がなければ作る）。consent がなければ P2P には参加しない（PEER-05）
     pub fn open(home: &str, port: u16, tc: Toolchain, backend: Backend) -> Result[Node, Error] {
@@ -202,7 +207,7 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
-            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, join_lookups: Vec.new() }
+            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, first_conn_ms: 0, join_lookups: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
@@ -301,8 +306,10 @@ impl Node {
         let conns = self.ep.connected_peers()
         let outs = self.sched.step(now, &conns)
         self.send_rank(outs)
-        // 参加時刻の記録を DHT に登録し（つながってから 1 回。再登録は DHT が 1 時間ごとに行う）、ほかのノードの記録を引く
-        if !self.join_published && !conns.is_empty() {
+        // 参加時刻の記録を DHT に登録し（初めてつながってから 1 分後に 1 回。起動直後の接続・同期の処理と重ならないように。
+        // 再登録は DHT が 1 時間ごとに行う）、ほかのノードの記録を引く
+        if self.first_conn_ms == 0 && !conns.is_empty() { self.first_conn_ms = now }
+        if !self.join_published && !conns.is_empty() && self.first_conn_ms != 0 && now >= self.first_conn_ms + join_publish_delay() {
             self.join_published = true
             let r = sched.join_record(&self.id, self.joined_ms)
             let _ = self.ep.dht_put(&sched.join_key(&self.id.node_id), r)
