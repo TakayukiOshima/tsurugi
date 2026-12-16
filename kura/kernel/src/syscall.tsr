@@ -138,18 +138,26 @@ fn syscall_slow() {
     smp.lock_shared()
     let ci = this_core()
     let now = enter(ci)
+    let tp = sched.core(ci).current
+    if tp == 0 { return }
+    let num = tcb(tp).ctx[ipc.RAX]
     loop {
-        if syscall_body(ci, now) { return }
-        smp.upgrade()
+        if syscall_body(ci, now, tp, num) { return }
+        if !upgrade_for(ci, tp) { return }
     }
 }
 
-/// syscall の本体。排他が要るのに共有で持っていれば、何も変えずに false を返す
-fn syscall_body(ci: u64, now: u64) -> bool {
-    let tp = sched.core(ci).current
-    if tp == 0 { return true }
+/// 共有から排他に持ち直す。持ち直す間に別のコアがこのスレッドを止めた（このコアで動くスレッドでなくなった）なら false を返し、
+/// その syscall は行わない（スレッドには Preempted が返る。止められた後は TCB に触れない：破棄されているかもしれない）
+fn upgrade_for(ci: u64, tp: u64) -> bool {
+    tcb(tp).ctx[ipc.RAX] = kura_abi.E_PREEMPTED
+    smp.upgrade()
+    sched.core(ci).current == tp
+}
+
+/// syscall の本体（num は syscall の番号）。排他が要るのに共有で持っていれば、何も変えずに false を返す
+fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
     let t = tcb(tp)
-    let num = t.ctx[ipc.RAX]
     // Linux の ABI のスレッド：syscall はすべて fault_handler（Linux 互換のサーバ）が代わりに行う
     if t.abi == kura_abi.ABI_LINUX {
         t.timeout_at = 0
@@ -238,8 +246,7 @@ fn syscall_body(ci: u64, now: u64) -> bool {
             }
             // 返信は済んだので、受信だけを排他でやり直す
             if !do_recv(tp, true, now) {
-                smp.upgrade()
-                let _ = do_recv(tp, true, now)
+                if upgrade_for(ci, tp) { let _ = do_recv(tp, true, now) }
             }
         }
         kura_abi.SYS_YIELD => {
