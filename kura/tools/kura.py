@@ -929,6 +929,8 @@ def main():
                 open(os.path.join(BUILD, "persist-boot1.log"), "w").write(out)
             good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and ("RTSMOKE: persist boot %d" % boot) in out
             good = good and (boot == 1 or "persistent store loaded" in out) and "persistence stopped" not in out
+            # 回復キーは鍵を作ったときに 1 度だけ出る
+            good = good and (("recovery key for the persistent store" in out) == (boot == 1))
             m = re.findall(r"generation (\d+)", out)
             gens.append(int(m[-1]) if m else 0)
             print("\nkura: persist boot %d %s (generation %d)" % (boot, "ok" if good else "FAILED", gens[-1]))
@@ -964,16 +966,45 @@ def main():
                 good = want in out and locked in out
                 print("\nkura: persist image %s refused %s" % (name, "ok" if good else "FAILED"))
                 ok = ok and good
-            # Secure Boot を有効にする（PCR 7 が変わる）と、同じイメージでも鍵は出ない
+            # 回復キー（最初の起動で 1 度だけ出たもの）
+            m = re.search(r"recovery key for the persistent store \(write it down; it is shown only once\): ([0-9A-F-]+)", first)
+            rk = m.group(1) if m else ""
+            print("\nkura: persist recovery key shown on the first boot %s" % ("ok" if len(rk) == 39 else "FAILED"))
+            ok = ok and len(rk) == 39
+            wrong_rk = "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF"
+            recovered = "disk key recovered with the recovery key"
+            resealed = "recovered disk key sealed by the TPM to the measured boot"
+
+            def recover(name):
+                # 回復キーで開け、いまの起動に封印し直す。次の起動では回復キーなしで開く
+                rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "KURA_RECOVERY_KEY=" + rk])
+                good = recovered in out and resealed in out and "persistent store loaded" in out and locked not in out
+                rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+                good = good and "persistent store loaded" in out and locked not in out and recovered not in out
+                print("\nkura: persist %s recovered with the recovery key and resealed %s" % (name, "ok" if good else "FAILED"))
+                return good
+
+            # Secure Boot を有効にする（PCR 7 が変わる）と、同じイメージでも鍵は出ない。違う回復キーでも開かない。
+            # 正しい回復キーなら開いて新しい設定に封印し直し、Secure Boot を元に戻すと（PCR 7 がまた変わる）もう一度回復キーが要る
             if shutil.which("sbsign") and shutil.which("virt-fw-vars"):
                 os.environ["KURA_SECUREBOOT"] = "1"
                 try:
                     rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+                    good = "UEFI Secure Boot: on" in out and "not approved by the PCR policy" in out and locked in out and "set KURA_RECOVERY_KEY" in out
+                    print("\nkura: persist with changed Secure Boot settings (PCR 7) refused %s" % ("ok" if good else "FAILED"))
+                    ok = ok and good
+                    rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "KURA_RECOVERY_KEY=" + wrong_rk])
+                    good = "the recovery key is wrong" in out and locked in out
+                    print("\nkura: persist wrong recovery key refused %s" % ("ok" if good else "FAILED"))
+                    ok = ok and good
+                    ok = recover("with changed Secure Boot settings") and ok
                 finally:
                     os.environ["KURA_SECUREBOOT"] = "0"
-                good = "UEFI Secure Boot: on" in out and "not approved by the PCR policy" in out and locked in out
-                print("\nkura: persist with changed Secure Boot settings (PCR 7) refused %s" % ("ok" if good else "FAILED"))
+                rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
+                good = "not approved by the PCR policy" in out and locked in out
+                print("\nkura: persist with Secure Boot settings changed back refused %s" % ("ok" if good else "FAILED"))
                 ok = ok and good
+                ok = recover("with Secure Boot settings changed back") and ok
             # 違うログイン情報では TPM が鍵を出さず、ディスクに触れない。正しいログインに戻せば続きから使える
             rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1", "KURA_LOGIN=intruder"])
             good = "the TPM refused the login" in out and "persistent store locked" in out
@@ -988,6 +1019,12 @@ def main():
             rc, out = qemu_env(["RTSMOKE_BOOT_ONLY=1"])
             good = "could not unseal the disk key" in out and "persistent store locked" in out
             print("\nkura: persist with another TPM %s" % ("ok" if good else "FAILED"))
+            ok = ok and good
+            # TPM を取り替えたときも、回復キーで開いて新しい TPM に封印し直せる。書いたものは残っている
+            ok = recover("with another TPM") and ok
+            rc, out = qemu_env(None)
+            good = "RTSMOKE: DONE" in out and "RTSMOKE: FAIL" not in out and "RTSMOKE: persist boot 5" in out
+            print("\nkura: persist boot 5 on the new TPM %s" % ("ok" if good else "FAILED"))
             ok = ok and good
         print("\nkura: persistent storage test", "PASSED" if ok else "FAILED", gens)
         sys.exit(0 if ok else 1)

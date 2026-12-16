@@ -12,6 +12,12 @@
 //! 封印したもの（TPM の外では読めない）をセクタ 2 と 3 に置く。取り出すには同じ TPM と、利用者のログイン情報
 //! （環境変数 KURA_LOGIN。なければ空）から作った userAuth が要る。TPM がなければ鍵をそのまま置く（警告を出す。
 //! 後で TPM が付けば封印し直す）。暗号化する前の形（superblock の印が SB_MAGIC）のディスクは、読んだ後で暗号化した形に書き直す
+//!
+//! 回復キー：ディスクの鍵を、回復キー（128 ビットの乱数。4 桁の 16 進 × 8 組で表す）から作った鍵で XChaCha20-Poly1305 により包み、
+//! セクタ 4 と 5 に置く。回復キーは鍵の欄を作ったとき（古いディスクでは、初めて開けたとき）に 1 度だけ画面に出す
+//! （KURA_RECOVERY_KEY があればそれを使い、画面には出さない）。Secure Boot の設定やイメージが変わった・TPM を取り替えた・
+//! ログイン情報を忘れたなどで封印が解けないとき、KURA_RECOVERY_KEY に回復キーを与えて起動すると、鍵を取り出し、
+//! いまの起動（PCR 7・承認・いまのログイン情報・いまの TPM）に封印し直す。次の起動からは回復キーが要らない
 
 use kura_libos.io
 use kura_rt.blk
@@ -26,6 +32,9 @@ const KEY_SEALED: u64 = 1
 const KEY_PLAIN: u64 = 2
 /// PCR 7 と、ビルドの鍵が署名した PCR 9 の承認に結び付けた封印（tpm.seal_policy）
 const KEY_POLICY: u64 = 3
+/// 回復キーで包んだディスクの鍵（セクタ 4・5。TPM を使わない）
+const KEY_RECOVERY: u64 = 4
+const RECOVERY_SECTOR: u64 = 4
 const NONCE: usize = 24
 const TAG: usize = 16
 const REC_MAGIC: u32 = 0x4345524B
@@ -147,7 +156,7 @@ pub fn decode_key_block(b: &[]u8) -> Option[(u64, Vec[u8], [32]u8)] {
     if b.len() < 512 || get64(b, 0) != KEY_MAGIC { return None }
     let kind = get64(b, 8)
     let n = get64(b, 16) as usize
-    if n > 400 || (kind != KEY_SEALED && kind != KEY_PLAIN && kind != KEY_POLICY) { return None }
+    if n > 400 || (kind != KEY_SEALED && kind != KEY_PLAIN && kind != KEY_POLICY && kind != KEY_RECOVERY) { return None }
     let end = 24 + n + 32
     if check8(&b[0..end]) != get64(b, end) { return None }
     let mut chk = [0u8; 32]
@@ -181,6 +190,63 @@ pub fn split_payload(p: &[]u8) -> Option[(String, Vec[u8])] {
 
 // ---------------- ディスク ----------------
 
+/// 回復キー（16 バイトの乱数）を「4 桁の 16 進 × 8 組」で表す
+pub fn format_recovery_key(rk: &[16]u8) -> String {
+    let digits = b"0123456789ABCDEF"
+    let mut s = String.new()
+    let mut i = 0usize
+    while i < 16 {
+        if i > 0 && i % 2 == 0 { s.push('-') }
+        s.push(digits[(rk[i] >> 4) as usize] as char)
+        s.push(digits[(rk[i] & 15) as usize] as char)
+        i += 1
+    }
+    s
+}
+
+/// 回復キーを読む（区切りの「-」と空白は無視し、大文字・小文字を区別しない）。16 進 32 桁でなければ None
+pub fn parse_recovery_key(s: &str) -> Option[[16]u8] {
+    let mut rk = [0u8; 16]
+    let mut n = 0usize
+    for cr in s.bytes() {
+        let c = *cr
+        if c == b'-' || c == b' ' { continue }
+        let v = if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else if c >= b'A' && c <= b'F' { c - b'A' + 10 } else { return None }
+        if n >= 32 { return None }
+        rk[n / 2] = (rk[n / 2] << 4) | v
+        n += 1
+    }
+    if n != 32 { return None }
+    Some(rk)
+}
+
+/// 回復キーと salt から、ディスクの鍵を包む鍵を作る（回復キーは 128 ビットの乱数なので、遅い KDF は要らない）
+fn recovery_kek(rk: &[16]u8, salt: &[]u8) -> [32]u8 {
+    let mut m = Vec.from_slice(b"kura recovery key\0")
+    m.extend_from_slice(salt)
+    sha256.hmac(rk, m.as_slice())
+}
+
+/// ディスクの鍵を回復キーで包む：salt（16）‖ nonce（24）‖ 暗号文（32）‖ タグ（16）
+pub fn wrap_recovery(rk: &[16]u8, key: &[32]u8, salt: &[16]u8, nonce: &[24]u8) -> Vec[u8] {
+    let kek = recovery_kek(rk, salt)
+    let mut v = Vec.from_slice(salt)
+    v.extend_from_slice(nonce)
+    let mut out = [0u8; 48]
+    chacha.xaead_encrypt(&kek, nonce, b"kura recovery", key, &mut out)
+    v.extend_from_slice(&out)
+    v
+}
+
+/// 回復キーで包んだものを開く。回復キーが違う・壊れていれば None
+pub fn unwrap_recovery(rk: &[16]u8, blob: &[]u8) -> Option[[32]u8] {
+    if blob.len() != 88 { return None }
+    let kek = recovery_kek(rk, &blob[0..16])
+    let mut key = [0u8; 32]
+    if !chacha.xaead_decrypt(&kek, &blob[16..40], b"kura recovery", &blob[40..88], &mut key) { return None }
+    Some(key)
+}
+
 /// 記録に使う区画の先頭（GPT の Kura の区画。GPT のないディスクでは 0）
 static mut BASE: u64 = 0
 fn base() -> u64 {
@@ -213,7 +279,17 @@ fn write_sb(gen: u64, active: u64, area_sectors: u64) -> bool {
 
 fn write_key_block(kind: u64, blob: &[]u8, key: &[32]u8) -> bool {
     let b = match encode_key_block(kind, blob, key) { Some(b) => b, None => return false }
-    dwrite(KEY_SECTOR, b.as_slice()) && blk.flush() && dwrite(KEY_SECTOR + 1, b.as_slice()) && blk.flush()
+    let at = if kind == KEY_RECOVERY { RECOVERY_SECTOR } else { KEY_SECTOR }
+    dwrite(at, b.as_slice()) && blk.flush() && dwrite(at + 1, b.as_slice()) && blk.flush()
+}
+
+/// sector と次のセクタに置いた鍵の欄（正しい方）
+fn read_key_block(sector: u64) -> Option[(u64, Vec[u8], [32]u8)] {
+    let a = dread(sector, 1).unwrap_or(Vec.new())
+    match decode_key_block(a.as_slice()) {
+        Some(x) => Some(x),
+        None => { let b = dread(sector + 1, 1).unwrap_or(Vec.new()); decode_key_block(b.as_slice()) }
+    }
 }
 
 fn login() -> [32]u8 { login_auth(std.env.var("KURA_LOGIN").unwrap_or(String.new()).as_str()) }
@@ -248,50 +324,105 @@ fn unseal_error(e: kura_rt.tpm.UnsealError) {
     }
 }
 
-/// 新しいディスクの鍵を作って置く
-fn new_key() -> Option[[32]u8] {
-    let key = random32()
+/// key を、いまの起動で使える一番強い形で置く（PCR の方針 → ログインだけ → TPM がなければそのまま）。what は知らせに使う
+fn store_key(key: &[32]u8, what: &str) -> bool {
     if kura_rt.tpm.present() {
         match approval() {
-            Some(a) => if seal_to_policy(&key, &a) {
-                io.puts("kura_rt: new disk key sealed by the TPM to the measured boot (PCR 7 and the signed PCR 9 approval)\n")
-                return Some(key)
+            Some(a) => if seal_to_policy(key, &a) {
+                io.puts(format("kura_rt: {} sealed by the TPM to the measured boot (PCR 7 and the signed PCR 9 approval)\n", what).as_str())
+                return true
             },
             None => io.puts("kura_rt: warning: this image has no PCR approval (pcr.sig); the disk key is sealed to the login only\n"),
         }
-        let blob = match kura_rt.tpm.seal(&login(), &key) { Some(b) => b, None => { io.puts("kura_rt: TPM could not seal the disk key\n"); return None } }
-        if !write_key_block(KEY_SEALED, blob.as_slice(), &key) { return None }
-        io.puts("kura_rt: new disk key sealed by the TPM\n")
+        let blob = match kura_rt.tpm.seal(&login(), key) { Some(b) => b, None => { io.puts("kura_rt: TPM could not seal the disk key\n"); return false } }
+        if !write_key_block(KEY_SEALED, blob.as_slice(), key) { return false }
+        io.puts(format("kura_rt: {} sealed by the TPM\n", what).as_str())
     } else {
-        if !write_key_block(KEY_PLAIN, &key, &key) { return None }
+        if !write_key_block(KEY_PLAIN, key, key) { return false }
         io.puts("kura_rt: warning: no TPM; the disk key is stored unsealed\n")
     }
+    true
+}
+
+/// 新しいディスクの鍵を作って置く
+fn new_key() -> Option[[32]u8] {
+    let key = random32()
+    if !store_key(&key, "new disk key") { return None }
     Some(key)
 }
 
-/// 置いてある鍵の欄からディスクの鍵を取り出す（取り出せなければ理由を出して None）
+/// 回復キーの欄（セクタ 4・5）がこの鍵のものでなければ作る。回復キーは KURA_RECOVERY_KEY があればそれを、なければ乱数を使い、
+/// 作ったときに 1 度だけ画面に出す（控えておく。TPM・Secure Boot の設定・イメージが変わって封印が解けなくなったときに要る）
+fn ensure_recovery(key: &[32]u8) {
+    match read_key_block(RECOVERY_SECTOR) {
+        Some((kind, _, chk)) => if kind == KEY_RECOVERY && chk == key_check(key) { return },
+        None => {}
+    }
+    let given = std.env.var("KURA_RECOVERY_KEY").and_then(|s| parse_recovery_key(s.as_str()))
+    let rk = match given {
+        Some(r) => r,
+        None => { let r = random32(); let mut k = [0u8; 16]; let mut i = 0usize; while i < 16 { k[i] = r[i]; i += 1 }; k }
+    }
+    let rnd = random32()
+    let rnd2 = random32()
+    let mut salt = [0u8; 16]
+    let mut nonce = [0u8; 24]
+    let mut i = 0usize
+    while i < 16 { salt[i] = rnd[i]; i += 1 }
+    i = 0
+    while i < 24 { nonce[i] = rnd2[i]; i += 1 }
+    let blob = wrap_recovery(&rk, key, &salt, &nonce)
+    if !write_key_block(KEY_RECOVERY, blob.as_slice(), key) { io.puts("kura_rt: warning: could not write the recovery key block\n"); return }
+    if given.is_some() { io.puts("kura_rt: the disk key can also be unlocked with the recovery key given in KURA_RECOVERY_KEY\n") }
+    else { io.puts(format("kura_rt: recovery key for the persistent store (write it down; it is shown only once): {}\n", format_recovery_key(&rk)).as_str()) }
+}
+
+/// 封印が解けないとき：KURA_RECOVERY_KEY の回復キーでディスクの鍵を取り出し、いまの起動に封印し直す。
+/// chk は鍵の欄の確認の値（鍵の欄が読めれば、それとも合うことを確かめる）
+fn recover(chk: Option[[32]u8]) -> Option[[32]u8] {
+    let s = match std.env.var("KURA_RECOVERY_KEY") { Some(s) => s, None => { io.puts("kura_rt: set KURA_RECOVERY_KEY to unlock the persistent store with its recovery key\n"); return None } }
+    let rk = match parse_recovery_key(s.as_str()) { Some(r) => r, None => { io.puts("kura_rt: KURA_RECOVERY_KEY is not a recovery key (32 hexadecimal digits)\n"); return None } }
+    let (kind, blob, rchk) = match read_key_block(RECOVERY_SECTOR) { Some(x) => x, None => { io.puts("kura_rt: the disk has no recovery key block\n"); return None } }
+    if kind != KEY_RECOVERY { io.puts("kura_rt: the recovery key block is damaged\n"); return None }
+    let key = match unwrap_recovery(&rk, blob.as_slice()) { Some(k) => k, None => { io.puts("kura_rt: the recovery key is wrong\n"); return None } }
+    if key_check(&key) != rchk || (chk.is_some() && chk.unwrap() != rchk) { io.puts("kura_rt: the recovery key block does not match the disk\n"); return None }
+    io.puts("kura_rt: disk key recovered with the recovery key\n")
+    if !store_key(&key, "recovered disk key") { io.puts("kura_rt: warning: could not reseal the recovered disk key; the recovery key will be needed again\n") }
+    Some(key)
+}
+
+/// 置いてある鍵の欄からディスクの鍵を取り出す（取り出せなければ理由を出し、回復キーを試す。それもだめなら None）
 fn open_key() -> Option[[32]u8] {
-    let a = dread(KEY_SECTOR, 1).unwrap_or(Vec.new())
-    let b = dread(KEY_SECTOR + 1, 1).unwrap_or(Vec.new())
-    let (kind, blob, chk) = match decode_key_block(a.as_slice()) { Some(x) => x, None => match decode_key_block(b.as_slice()) { Some(x) => x, None => { io.puts("kura_rt: the disk key block is damaged\n"); return None } } }
+    let key = open_sealed()?
+    ensure_recovery(&key)
+    Some(key)
+}
+
+fn open_sealed() -> Option[[32]u8] {
+    let (kind, blob, chk) = match read_key_block(KEY_SECTOR) { Some(x) => x, None => { io.puts("kura_rt: the disk key block is damaged\n"); return recover(None) } }
+    if kind == KEY_RECOVERY { io.puts("kura_rt: the disk key block is damaged\n"); return recover(None) }
     let mut key = [0u8; 32]
     let got = if kind == KEY_PLAIN {
-        if blob.len() != 32 { return None }
+        if blob.len() != 32 { return recover(Some(chk)) }
         Ok(blob.clone())
     } else {
-        if !kura_rt.tpm.present() { io.puts("kura_rt: the disk key is sealed by a TPM that is not present\n"); return None }
+        if !kura_rt.tpm.present() { io.puts("kura_rt: the disk key is sealed by a TPM that is not present\n"); return recover(Some(chk)) }
         if kind == KEY_POLICY {
             match approval() {
                 Some(ap) => kura_rt.tpm.unseal_policy(blob.as_slice(), &login(), &ap),
-                None => { io.puts("kura_rt: this image has no valid PCR approval (pcr.sig on the ESP); the disk key stays sealed\n"); return None }
+                None => { io.puts("kura_rt: this image has no valid PCR approval (pcr.sig on the ESP); the disk key stays sealed\n"); return recover(Some(chk)) }
             }
         } else { kura_rt.tpm.unseal(blob.as_slice(), &login()) }
     }
     match got {
-        Ok(k) => { if k.len() != 32 { return None }; let mut i = 0usize; while i < 32 { key[i] = k[i]; i += 1 } }
-        Err(e) => { unseal_error(e); return None }
+        Ok(k) => { if k.len() != 32 { return recover(Some(chk)) }; let mut i = 0usize; while i < 32 { key[i] = k[i]; i += 1 } }
+        Err(e) => {
+            // ログインを忘れたときも回復キーで開ける（封印し直すときは、いまのログイン情報を使う）
+            unseal_error(e)
+            return recover(Some(chk))
+        }
     }
-    if key_check(&key) != chk { io.puts("kura_rt: the disk key does not match the disk\n"); return None }
+    if key_check(&key) != chk { io.puts("kura_rt: the disk key does not match the disk\n"); return recover(Some(chk)) }
     // TPM がなかったときに作った鍵・ログイン情報だけで封印した鍵は、承認があれば PCR の方針で封印し直す
     if kind != KEY_POLICY && kura_rt.tpm.present() {
         let moved = match approval() { Some(ap) => seal_to_policy(&key, &ap), None => false }
@@ -327,12 +458,13 @@ pub fn load() {
                 match open_key() { Some(k) => (sb.0, sb.1, true, k), None => { io.puts("kura_rt: persistent store locked; running from RAM only (disk left untouched)\n"); return } }
             } else {
                 // 暗号化する前の形：鍵を作り、読み終えたら暗号化した形に書き直す
-                match new_key() { Some(k) => (sb.0, sb.1, false, k), None => { io.puts("kura_rt: cannot prepare the disk key\n"); return } }
+                match new_key() { Some(k) => { ensure_recovery(&k); (sb.0, sb.1, false, k) }, None => { io.puts("kura_rt: cannot prepare the disk key\n"); return } }
             }
         }
         None => {
             // 新しいディスク：鍵を作ってから初期化する
             let k = match new_key() { Some(k) => k, None => { io.puts("kura_rt: cannot format disk\n"); return } }
+            ensure_recovery(&k)
             if !write_sb(1, 0, area_sectors) { io.puts("kura_rt: cannot format disk\n"); return }
             io.puts("kura_rt: formatted persistent store (encrypted)\n")
             (1, 0, true, k)
@@ -505,5 +637,24 @@ fn formats() {
     bad_kb[25] ^= 1u8
     assert(decode_key_block(bad_kb.as_slice()).is_none())
     assert(login_auth("a") != login_auth("b"))
+    // 回復キー：表し方と読み方、包んだ鍵は正しい回復キーでだけ開く
+    let rk = [0xABu8, 0x01u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 0xFFu8]
+    let txt = format_recovery_key(&rk)
+    assert(txt == String.from("AB01-0203-0405-0607-0809-0A0B-0C0D-0EFF"))
+    assert(parse_recovery_key(txt.as_str()).unwrap() == rk)
+    assert(parse_recovery_key("ab01 0203 0405 0607 0809 0a0b 0c0d 0eff").unwrap() == rk)
+    assert(parse_recovery_key("AB01-0203").is_none() && parse_recovery_key("XB01-0203-0405-0607-0809-0A0B-0C0D-0EFF").is_none())
+    assert(parse_recovery_key("AB01-0203-0405-0607-0809-0A0B-0C0D-0EFF0").is_none())
+    let w = wrap_recovery(&rk, &k, &[3u8; 16], &[4u8; 24])
+    assert(w.len() == 88 && unwrap_recovery(&rk, w.as_slice()).unwrap() == k)
+    let mut rk2 = rk
+    rk2[15] ^= 1u8
+    assert(unwrap_recovery(&rk2, w.as_slice()).is_none())
+    let mut bad_w = w.clone()
+    bad_w[3] ^= 1u8
+    assert(unwrap_recovery(&rk, bad_w.as_slice()).is_none())
+    let rb = encode_key_block(KEY_RECOVERY, w.as_slice(), &k).unwrap()
+    let (rkind, rblob, rchk) = decode_key_block(rb.as_slice()).unwrap()
+    assert(rkind == KEY_RECOVERY && rblob.len() == 88 && rchk == key_check(&k))
     assert(excluded("/tmp/x") && !excluded("/tmpx") && !excluded("/tsumugi/core/keys"))
 }
