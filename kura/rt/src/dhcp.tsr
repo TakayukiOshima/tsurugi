@@ -1,0 +1,278 @@
+//! DHCP のメッセージ（作ると読む）。状態（いつ送るか、届いたものをどう使うか）は netclient.tsr。
+//!
+//! - DHCPv4（RFC 2131・2132）：DISCOVER → OFFER → REQUEST → ACK。サブネットマスク・ルータ・DNS サーバ・リース時間・
+//!   更新の時刻（T1）を使う。応答は同報で返してもらう（BROADCAST フラグ。アドレスが決まる前でも受け取れる）
+//! - DHCPv6（RFC 8415）：ルータ広告の M フラグならアドレス（IA_NA）を Solicit → Advertise → Request → Reply（Rapid Commit
+//!   があれば Solicit → Reply）で、O フラグなら DNS サーバ（option 23）だけを Information-Request → Reply で受け取る。
+//!   クライアントの識別子は DUID-LL（MAC アドレス）
+//! - 試験用に、DHCPv6 のサーバの応答も作れる（serve6）
+
+// ---------------- DHCPv4 ----------------
+
+pub const DISCOVER: u8 = 1
+pub const OFFER: u8 = 2
+pub const REQUEST: u8 = 3
+pub const ACK: u8 = 5
+pub const NAK: u8 = 6
+
+const MAGIC: [4]u8 = [99u8, 130u8, 83u8, 99u8]
+
+fn push32(v: &mut Vec[u8], x: u32) { v.push((x >> 24) as u8); v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8) }
+fn rd32(b: &[]u8, i: usize) -> u32 { ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32) }
+fn rd16(b: &[]u8, i: usize) -> u16 { ((b[i] as u16) << 8) | (b[i + 1] as u16) }
+
+/// DHCPv4 のメッセージ。ciaddr は更新（RENEWING）のときの今のアドレス、requested・server は REQUEST（SELECTING）のとき
+pub fn message4(typ: u8, xid: u32, mac: &[6]u8, ciaddr: [4]u8, requested: Option[[4]u8], server: Option[[4]u8]) -> Vec[u8] {
+    let mut m: Vec[u8] = Vec.from_slice(&[1u8, 1u8, 6u8, 0u8])
+    push32(&mut m, xid)
+    // secs・flags（アドレスが決まる前は BROADCAST）
+    let bcast = ciaddr == [0u8; 4]
+    m.extend_from_slice(&[0u8, 0u8, if bcast { 128u8 } else { 0u8 }, 0u8])
+    m.extend_from_slice(&ciaddr)
+    m.extend_from_slice(&[0u8; 12])
+    m.extend_from_slice(mac)
+    m.extend_from_slice(&[0u8; 10])
+    m.extend_from_slice(&[0u8; 192])
+    m.extend_from_slice(&MAGIC)
+    m.extend_from_slice(&[53u8, 1u8, typ])
+    m.extend_from_slice(&[61u8, 7u8, 1u8])
+    m.extend_from_slice(mac)
+    match requested { Some(a) => { m.extend_from_slice(&[50u8, 4u8]); m.extend_from_slice(&a) }, None => {} }
+    match server { Some(a) => { m.extend_from_slice(&[54u8, 4u8]); m.extend_from_slice(&a) }, None => {} }
+    // 欲しい選択肢：サブネットマスク・ルータ・DNS・リース時間・T1・T2
+    m.extend_from_slice(&[55u8, 6u8, 1u8, 3u8, 6u8, 51u8, 58u8, 59u8])
+    m.push(255u8)
+    while m.len() < 300 { m.push(0u8) }
+    m
+}
+
+/// サーバからの DHCPv4 の応答
+@derive(Clone)
+pub struct Lease4 {
+    pub typ: u8
+    pub addr: [4]u8
+    pub server: [4]u8
+    pub mask: [4]u8
+    pub router: [4]u8
+    pub dns: Vec[[4]u8]
+    /// リース時間と更新の時刻（秒。T1 がなければリース時間の半分）
+    pub lease: u32
+    pub t1: u32
+}
+
+fn addr4(b: &[]u8, i: usize) -> [4]u8 { [b[i], b[i + 1], b[i + 2], b[i + 3]] }
+
+/// 自分（xid・MAC）宛ての DHCPv4 の応答を読む
+pub fn parse4(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Lease4] {
+    if m.len() < 240 || m[0] != 2u8 || rd32(m, 4) != xid || m[236] != MAGIC[0] || m[237] != MAGIC[1] || m[238] != MAGIC[2] || m[239] != MAGIC[3] { return None }
+    let mut k = 0usize
+    while k < 6 { if m[28 + k] != mac[k] { return None }; k += 1 }
+    let mut l = Lease4 { typ: 0u8, addr: addr4(m, 16), server: [0u8; 4], mask: [255u8, 255u8, 255u8, 0u8], router: [0u8; 4], dns: Vec.new(), lease: 0u32, t1: 0u32 }
+    let mut i = 240usize
+    while i < m.len() {
+        let c = m[i]
+        if c == 255u8 { break }
+        if c == 0u8 { i += 1; continue }
+        if i + 2 > m.len() { return None }
+        let n = m[i + 1] as usize
+        if i + 2 + n > m.len() { return None }
+        let v = i + 2
+        if c == 53u8 && n == 1 { l.typ = m[v] }
+        if c == 1u8 && n == 4 { l.mask = addr4(m, v) }
+        if c == 3u8 && n >= 4 { l.router = addr4(m, v) }
+        if c == 54u8 && n == 4 { l.server = addr4(m, v) }
+        if c == 51u8 && n == 4 { l.lease = rd32(m, v) }
+        if c == 58u8 && n == 4 { l.t1 = rd32(m, v) }
+        if c == 6u8 && n % 4 == 0 { let mut j = 0usize; while j < n && l.dns.len() < 4 { l.dns.push(addr4(m, v + j)); j += 4 } }
+        i = v + n
+    }
+    if l.typ == 0u8 { return None }
+    if l.t1 == 0u32 || l.t1 > l.lease { l.t1 = l.lease / 2 }
+    Some(l)
+}
+
+// ---------------- DHCPv6 ----------------
+
+pub const SOLICIT: u8 = 1
+pub const ADVERTISE: u8 = 2
+pub const REQUEST6: u8 = 3
+pub const REPLY: u8 = 7
+pub const INFO_REQUEST: u8 = 11
+
+/// すべての DHCPv6 のサーバとリレー（ff02::1:2）
+pub const ALL_SERVERS: [16]u8 = [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8]
+
+fn opt6(m: &mut Vec[u8], code: u16, body: &[]u8) {
+    m.push((code >> 8) as u8); m.push(code as u8)
+    m.push((body.len() >> 8) as u8); m.push(body.len() as u8)
+    m.extend_from_slice(body)
+}
+
+/// DUID-LL（種類 3、ハードウェア 1 = Ethernet、MAC アドレス）
+pub fn duid(mac: &[6]u8) -> Vec[u8] { let mut d = Vec.from_slice(&[0u8, 3u8, 0u8, 1u8]); d.extend_from_slice(mac); d }
+
+/// DHCPv6 のクライアントのメッセージ。stateful なら IA_NA（iaid）を付け、Request なら server_id と欲しいアドレスも付ける
+pub fn message6(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, addr: Option[[16]u8]) -> Vec[u8] {
+    let mut m: Vec[u8] = Vec.from_slice(&[typ, (xid >> 16) as u8, (xid >> 8) as u8, xid as u8])
+    opt6(&mut m, 1u16, duid(mac).as_slice())
+    if !server_id.is_empty() { opt6(&mut m, 2u16, server_id) }
+    if typ != INFO_REQUEST {
+        let mut ia: Vec[u8] = Vec.new()
+        push32(&mut ia, iaid)
+        ia.extend_from_slice(&[0u8; 8])
+        match addr {
+            Some(a) => { let mut b = Vec.from_slice(&a); b.extend_from_slice(&[0u8; 8]); opt6(&mut ia, 5u16, b.as_slice()) }
+            None => {}
+        }
+        opt6(&mut m, 3u16, ia.as_slice())
+    }
+    // 欲しい選択肢：DNS サーバ（23）。経過時間（8）は 0。Solicit は Rapid Commit（14）も申し出る
+    opt6(&mut m, 6u16, &[0u8, 23u8])
+    opt6(&mut m, 8u16, &[0u8, 0u8])
+    if typ == SOLICIT { opt6(&mut m, 14u16, &[]) }
+    m
+}
+
+/// サーバからの DHCPv6 の応答
+@derive(Clone)
+pub struct Reply6 {
+    pub typ: u8
+    pub server_id: Vec[u8]
+    /// IA_NA で渡されたアドレスと有効期間（秒）
+    pub addr: Option[([16]u8, u32)]
+    pub dns: Vec[[16]u8]
+    pub rapid: bool
+    /// IA_NA の中の状態の符号（0 = 成功。2 = NoAddrsAvail など）
+    pub status: u16
+}
+
+fn addr16(b: &[]u8, i: usize) -> [16]u8 { let mut a = [0u8; 16]; let mut k = 0usize; while k < 16 { a[k] = b[i + k]; k += 1 }; a }
+
+/// 自分（xid・MAC）宛ての DHCPv6 の応答（Advertise・Reply）を読む
+pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
+    if m.len() < 4 || (m[0] != ADVERTISE && m[0] != REPLY) { return None }
+    if ((m[1] as u32) << 16 | (m[2] as u32) << 8 | (m[3] as u32)) != (xid & 0xFFFFFFu32) { return None }
+    let mut r = Reply6 { typ: m[0], server_id: Vec.new(), addr: None, dns: Vec.new(), rapid: false, status: 0u16 }
+    let mut client_ok = false
+    let mut i = 4usize
+    while i + 4 <= m.len() {
+        let code = rd16(m, i)
+        let n = rd16(m, i + 2) as usize
+        let v = i + 4
+        if v + n > m.len() { return None }
+        if code == 1u16 { client_ok = &m[v..v + n] == duid(mac).as_slice() }
+        if code == 2u16 { r.server_id = Vec.from_slice(&m[v..v + n]) }
+        if code == 14u16 { r.rapid = true }
+        if code == 23u16 && n % 16 == 0 { let mut j = 0usize; while j < n && r.dns.len() < 4 { r.dns.push(addr16(m, v + j)); j += 16 } }
+        if code == 3u16 && n >= 12 {
+            // IA_NA の中：IAADDR（5）と状態（13）
+            let mut k = v + 12
+            while k + 4 <= v + n {
+                let c2 = rd16(m, k)
+                let n2 = rd16(m, k + 2) as usize
+                if k + 4 + n2 > v + n { return None }
+                if c2 == 5u16 && n2 >= 24 { r.addr = Some((addr16(m, k + 4), rd32(m, k + 24))) }
+                if c2 == 13u16 && n2 >= 2 { r.status = rd16(m, k + 4) }
+                k += 4 + n2
+            }
+        }
+        i = v + n
+    }
+    if !client_ok || r.server_id.is_empty() { return None }
+    Some(r)
+}
+
+/// 試験用の DHCPv6 のサーバ：クライアントのメッセージ q に答える（Solicit に Rapid Commit があれば Reply、なければ Advertise。
+/// Request には Reply、Information-Request には DNS だけの Reply）。addr はクライアントに渡すアドレス
+pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8) -> Option[Vec[u8]] {
+    if q.len() < 4 { return None }
+    let typ = q[0]
+    if typ != SOLICIT && typ != REQUEST6 && typ != INFO_REQUEST { return None }
+    let mut client: Vec[u8] = Vec.new()
+    let mut iaid: Option[u32] = None
+    let mut rapid = false
+    let mut i = 4usize
+    while i + 4 <= q.len() {
+        let code = rd16(q, i)
+        let n = rd16(q, i + 2) as usize
+        if i + 4 + n > q.len() { return None }
+        if code == 1u16 { client = Vec.from_slice(&q[i + 4..i + 4 + n]) }
+        if code == 3u16 && n >= 4 { iaid = Some(rd32(q, i + 4)) }
+        if code == 14u16 { rapid = true }
+        i += 4 + n
+    }
+    if client.is_empty() { return None }
+    let out_typ = if typ == SOLICIT && !rapid { ADVERTISE } else { REPLY }
+    let mut m: Vec[u8] = Vec.from_slice(&[out_typ, q[1], q[2], q[3]])
+    opt6(&mut m, 1u16, client.as_slice())
+    opt6(&mut m, 2u16, duid(server_mac).as_slice())
+    if typ == SOLICIT && rapid { opt6(&mut m, 14u16, &[]) }
+    match iaid {
+        Some(id) => if typ != INFO_REQUEST {
+            let mut ia: Vec[u8] = Vec.new()
+            push32(&mut ia, id)
+            push32(&mut ia, 1800u32)
+            push32(&mut ia, 2880u32)
+            let mut b = Vec.from_slice(&addr)
+            push32(&mut b, 3600u32)
+            push32(&mut b, 7200u32)
+            opt6(&mut ia, 5u16, b.as_slice())
+            opt6(&mut m, 3u16, ia.as_slice())
+        },
+        None => {}
+    }
+    let mut d: Vec[u8] = Vec.new()
+    for a in dns.iter() { d.extend_from_slice(a) }
+    if !d.is_empty() { opt6(&mut m, 23u16, d.as_slice()) }
+    Some(m)
+}
+
+@test
+fn dhcpv4_messages() {
+    let mac = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x56u8]
+    let d = message4(DISCOVER, 0x01020304u32, &mac, [0u8; 4], None, None)
+    assert(d.len() == 300 && d[0] == 1u8 && d[10] == 128u8 && d[28] == 0x52u8 && d[240] == 53u8 && d[242] == DISCOVER)
+    // サーバの ACK（QEMU の slirp と同じ形：マスク・ルータ・DNS・リース 86400 秒）
+    let mut a: Vec[u8] = Vec.from_slice(&[2u8, 1u8, 6u8, 0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8])
+    a.extend_from_slice(&[0u8; 4])
+    a.extend_from_slice(&[10u8, 0u8, 2u8, 15u8])
+    a.extend_from_slice(&[0u8; 8])
+    a.extend_from_slice(&mac)
+    a.extend_from_slice(&[0u8; 202])
+    a.extend_from_slice(&MAGIC)
+    a.extend_from_slice(&[53u8, 1u8, ACK, 54u8, 4u8, 10u8, 0u8, 2u8, 2u8, 51u8, 4u8, 0u8, 1u8, 81u8, 128u8, 1u8, 4u8, 255u8, 255u8, 255u8, 0u8])
+    a.extend_from_slice(&[3u8, 4u8, 10u8, 0u8, 2u8, 2u8, 6u8, 4u8, 10u8, 0u8, 2u8, 3u8, 0u8, 255u8])
+    let l = parse4(a.as_slice(), 0x01020304u32, &mac).unwrap()
+    assert(l.typ == ACK && l.addr == [10u8, 0u8, 2u8, 15u8] && l.server == [10u8, 0u8, 2u8, 2u8] && l.router == [10u8, 0u8, 2u8, 2u8])
+    assert(l.mask == [255u8, 255u8, 255u8, 0u8] && l.dns.len() == 1 && l.dns[0] == [10u8, 0u8, 2u8, 3u8] && l.lease == 86400u32 && l.t1 == 43200u32)
+    // 別の xid・別の MAC・壊れた選択肢は読まない
+    assert(parse4(a.as_slice(), 5u32, &mac).is_none())
+    assert(parse4(a.as_slice(), 0x01020304u32, &[0u8; 6]).is_none())
+    let mut bad = a.clone()
+    let n = bad.len()
+    bad[n - 1] = 6u8
+    bad.push(40u8)
+    assert(parse4(bad.as_slice(), 0x01020304u32, &mac).is_none())
+}
+
+@test
+fn dhcpv6_exchange_with_the_test_server() {
+    let mac = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x58u8]
+    let smac = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x57u8]
+    let addr = [0xfdu8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    let dns = [0xfdu8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x53u8]
+    // Solicit（Rapid Commit）→ Reply
+    let s = message6(SOLICIT, 0x123456u32, &mac, 7u32, &[], None)
+    let r = parse6(serve6(s.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123456u32, &mac).unwrap()
+    assert(r.typ == REPLY && r.rapid && r.addr == Some((addr, 7200u32)) && r.dns.len() == 1 && r.dns[0] == dns && r.server_id == duid(&smac) && r.status == 0u16)
+    // Request → Reply、Information-Request → DNS だけの Reply
+    let q = message6(REQUEST6, 0x123457u32, &mac, 7u32, r.server_id.as_slice(), Some(addr))
+    let r2 = parse6(serve6(q.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123457u32, &mac).unwrap()
+    assert(r2.typ == REPLY && r2.addr == Some((addr, 7200u32)))
+    let ir = message6(INFO_REQUEST, 0x123458u32, &mac, 0u32, &[], None)
+    let r3 = parse6(serve6(ir.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123458u32, &mac).unwrap()
+    assert(r3.typ == REPLY && r3.addr.is_none() && r3.dns.len() == 1)
+    // 別の xid・別のクライアントの応答は読まない
+    let rep = serve6(s.as_slice(), &smac, addr, &[dns]).unwrap()
+    assert(parse6(rep.as_slice(), 0x999999u32, &mac).is_none() && parse6(rep.as_slice(), 0x123456u32, &smac).is_none())
+}

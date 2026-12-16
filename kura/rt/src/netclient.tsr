@@ -65,7 +65,35 @@ struct Nic {
     /// IP の断片の組み立てと、送る断片の識別子（IPv4 は下位 16 ビット）
     reasm: kura_rt.frag.Reasm
     ip_id: u32
+    /// IPv4 のサブネットマスク（DHCP で決まる。既定は /24）
+    mask: [4]u8
+    /// DHCP：届いた応答（v4・v6）、v4 のリース（サーバ・更新の時刻・期限・次に更新を送る時刻・xid）と DNS サーバ
+    dhcp_in: Vec[Vec[u8]]
+    d6_in: Vec[Vec[u8]]
+    lease_server: [4]u8
+    t1_at: u64
+    lease_end: u64
+    renew_next: u64
+    xid4: u32
+    dns4: Vec[[4]u8]
+    /// DHCPv6 の状態（D6_*）、xid、次に送る時刻と回数、サーバの識別子、受け取ったアドレスと DNS サーバ
+    d6: u8
+    d6_xid: u32
+    d6_next: u64
+    d6_tries: u32
+    d6_server: Vec[u8]
+    d6_addr: [16]u8
+    d6_dns: Vec[[16]u8]
 }
+
+/// DHCPv6 の状態：何もしない・Solicit を送った・Request を送った・アドレスを受け取った・Information-Request を送った・DNS を受け取った・諦めた
+const D6_IDLE: u8 = 0
+const D6_SOLICIT: u8 = 1
+const D6_REQUEST: u8 = 2
+const D6_BOUND: u8 = 3
+const D6_INFO: u8 = 4
+const D6_INFO_DONE: u8 = 5
+const D6_GAVE_UP: u8 = 6
 
 static mut NIC: u64 = 0
 
@@ -160,7 +188,9 @@ pub fn init_device(vector: u64) -> bool {
     let n = Nic { shared: 0, common: common, notify: notify, notify_mult: mult, devcfg: devcfg, rx_notify_off: offs[0], tx_notify_off: offs[1], va: dva, pa: dpa,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: mac, ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
-        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id() }
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
+        mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, lease_end: 0, renew_next: 0, xid4: 0u32, dns4: Vec.new(),
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -230,7 +260,9 @@ fn init_remote() {
     let n = Nic { shared: sh, common: 0, notify: 0, notify_mult: 0u32, devcfg: 0, rx_notify_off: 0u16, tx_notify_off: 0u16, va: 0, pa: 0,
         rx_last: 0, tx_idx: 0, tx_last: 0, mac: kura_rt.drvshm.mac(sh), ip: [0u8; 4], gw: [0u8; 4], arp: Vec.new(), pending: Vec.new(), ports: Vec.new(), inbox: Vec.new(), tcp_inbox: Vec.new(),
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
-        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id() }
+        tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
+        mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, lease_end: 0, renew_next: 0, xid4: 0u32, dns4: Vec.new(),
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     start_stack("network via device server")
@@ -239,7 +271,9 @@ fn init_remote() {
 /// アドレスを決めて IP から上を動かす
 fn start_stack(what: &str) {
     let mac = nic().mac
-    let ip4 = env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8])
+    // KURA_IP がなければ（または "dhcp" なら）DHCP で決める
+    let use_dhcp = match std.env.var("KURA_IP") { Some(v) => v.as_str() == "dhcp", None => true }
+    let ip4 = if use_dhcp { [0u8; 4] } else { env_ip("KURA_IP", [10u8, 0u8, 2u8, 15u8]) }
     let gw = env_ip("KURA_GATEWAY", [10u8, 0u8, 2u8, 2u8])
     let gw6 = env_ip6("KURA_GATEWAY6", "fec0::2")
     // リンクローカル：fe80::（MAC の EUI-64）。グローバル：接頭辞（/64）＋ EUI-64
@@ -269,10 +303,215 @@ fn start_stack(what: &str) {
     // 重複アドレス検出
     dad_start(ll6)
     dad_start(ip6)
+    if use_dhcp && !dhcp4_acquire() {
+        // 答えがなければ既定のアドレス（QEMU のユーザーモードネットワークと同じ）
+        let n = nic()
+        n.ip = [10u8, 0u8, 2u8, 15u8]
+        kura_rt.netif.configure(n.ip, n.ip6, n.ll6)
+        io.puts("kura_rt: dhcp: no answer, using 10.0.2.15\n")
+    }
     // ゲートウェイの MAC を先に調べる
+    let gw = nic().gw
     arp_request(gw)
     neighbor_solicit(gw6)
     router_solicit()
+}
+
+// ---------------- DHCP ----------------
+
+fn fmt4(a: &[4]u8) -> String { format("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
+
+fn send_dhcp4(typ: u8, ciaddr: [4]u8, requested: Option[[4]u8], server: Option[[4]u8], to: [4]u8) {
+    let n = nic()
+    let m = kura_rt.dhcp.message4(typ, n.xid4, &n.mac, ciaddr, requested, server)
+    let _ = send(68u16, ip.v4(to), 67u16, m.as_slice())
+}
+
+/// 届いた DHCPv4 の応答のうち、自分宛てで種類が typ のもの
+fn take_dhcp4(typ: u8) -> Option[kura_rt.dhcp.Lease4] {
+    let n = nic()
+    let msgs = std.mem.replace(&mut n.dhcp_in, Vec.new())
+    let mut got: Option[kura_rt.dhcp.Lease4] = None
+    for m in msgs.iter() {
+        match kura_rt.dhcp.parse4(m.as_slice(), n.xid4, &n.mac) {
+            Some(l) => if got.is_none() && (l.typ == typ || l.typ == kura_rt.dhcp.NAK) { got = Some(l) },
+            None => {}
+        }
+    }
+    got
+}
+
+/// リースを使う（アドレス・マスク・ゲートウェイ・DNS と、更新の時刻）
+fn apply_lease(l: &kura_rt.dhcp.Lease4, renewed: bool) {
+    let n = nic()
+    let now = sys.time_ns()
+    n.ip = l.addr
+    n.mask = l.mask
+    if l.router != [0u8; 4] { n.gw = l.router }
+    n.dns4 = l.dns.clone()
+    n.lease_server = l.server
+    let lease = if l.lease == 0u32 { 3600u64 } else { l.lease as u64 }
+    n.lease_end = now + lease * 1000000000
+    n.t1_at = now + (l.t1 as u64) * 1000000000
+    n.renew_next = n.t1_at
+    kura_rt.netif.configure(n.ip, n.ip6, n.ll6)
+    io.puts(if renewed { "kura_rt: dhcp lease renewed " } else { "kura_rt: dhcp lease " })
+    io.puts(fmt4(&n.ip).as_str())
+    io.puts(" mask ")
+    io.puts(fmt4(&n.mask).as_str())
+    io.puts(" router ")
+    io.puts(fmt4(&n.gw).as_str())
+    for d in n.dns4.iter() { io.puts(" dns "); io.puts(fmt4(d).as_str()) }
+    io.puts(" lease ")
+    io.dec(lease)
+    io.puts("s from ")
+    io.puts(fmt4(&n.lease_server).as_str())
+    io.puts("\n")
+}
+
+/// 起動時に DHCPv4 でアドレスを受け取る（DISCOVER・REQUEST をそれぞれ最大 4 回、1・2・3・4 秒待つ）。受け取れたら true
+fn dhcp4_acquire() -> bool {
+    let n = nic()
+    n.xid4 = kura_rt.store.rdrand() as u32
+    let bc = [255u8; 4]
+    let mut offer: Option[kura_rt.dhcp.Lease4] = None
+    let mut k = 1u64
+    while offer.is_none() && k <= 4 {
+        send_dhcp4(kura_rt.dhcp.DISCOVER, [0u8; 4], None, None, bc)
+        offer = wait_dhcp4(kura_rt.dhcp.OFFER, k * 1000000000)
+        k += 1
+    }
+    let o = match offer { Some(o) => o, None => return false }
+    if o.typ != kura_rt.dhcp.OFFER || o.server == [0u8; 4] { return false }
+    k = 1
+    while k <= 4 {
+        send_dhcp4(kura_rt.dhcp.REQUEST, [0u8; 4], Some(o.addr), Some(o.server), bc)
+        match wait_dhcp4(kura_rt.dhcp.ACK, k * 1000000000) {
+            Some(a) => {
+                if a.typ != kura_rt.dhcp.ACK { io.puts("kura_rt: dhcp: request refused (NAK)\n"); return false }
+                apply_lease(&a, false)
+                return true
+            }
+            None => {}
+        }
+        k += 1
+    }
+    false
+}
+
+fn wait_dhcp4(typ: u8, ns: u64) -> Option[kura_rt.dhcp.Lease4] {
+    let end = sys.time_ns() + ns
+    while sys.time_ns() < end {
+        let _ = pump()
+        match take_dhcp4(typ) { Some(l) => return Some(l), None => {} }
+        if nic().shared != 0 { let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, 10000000) } else { sys.yield_now() }
+    }
+    None
+}
+
+/// リースの更新（T1 を過ぎたらサーバへ直接 REQUEST を送る。答えがなければ 1 分ごと、期限を過ぎてもアドレスは使い続ける）
+fn dhcp4_tick() {
+    let n = nic()
+    if n.lease_end == 0 { return }
+    match take_dhcp4(kura_rt.dhcp.ACK) {
+        Some(a) => if a.typ == kura_rt.dhcp.ACK && a.addr == n.ip { apply_lease(&a, true) } else { io.puts("kura_rt: dhcp: renewal refused\n"); n.renew_next = sys.time_ns() + 60000000000 },
+        None => {}
+    }
+    let now = sys.time_ns()
+    if now >= n.t1_at && now >= n.renew_next {
+        n.renew_next = now + 60000000000
+        n.xid4 = n.xid4.wrapping_add(1)
+        let me = n.ip
+        let srv = n.lease_server
+        send_dhcp4(kura_rt.dhcp.REQUEST, me, None, None, srv)
+    }
+}
+
+/// 試験用：リースの更新をすぐに始める
+pub fn dhcp_renew_now() { if kura_rt.netif.present() { let n = nic(); if n.lease_end != 0 { n.t1_at = 0; n.renew_next = 0 } } }
+
+/// DHCPv4 のリース：(アドレス, マスク, ルータ, DNS サーバ)。リースがなければ None
+pub fn dhcp_lease() -> Option[([4]u8, [4]u8, [4]u8, Vec[[4]u8])] {
+    if !kura_rt.netif.present() { return None }
+    let n = nic()
+    if n.lease_end == 0 { None } else { Some((n.ip, n.mask, n.gw, n.dns4.clone())) }
+}
+
+/// DHCPv6 を始める（ルータ広告の M フラグならアドレスを、O フラグなら DNS サーバだけを受け取る）
+fn dhcp6_start(stateful: bool) {
+    let n = nic()
+    if stateful { if n.d6 == D6_SOLICIT || n.d6 == D6_REQUEST || n.d6 == D6_BOUND { return } }
+    else { if n.d6 != D6_IDLE && n.d6 != D6_GAVE_UP { return } }
+    n.d6 = if stateful { D6_SOLICIT } else { D6_INFO }
+    n.d6_xid = (kura_rt.store.rdrand() as u32) & 0xFFFFFFu32
+    n.d6_tries = 0u32
+    n.d6_next = 0
+    n.d6_server = Vec.new()
+}
+
+fn send_dhcp6() {
+    let n = nic()
+    let typ = if n.d6 == D6_SOLICIT { kura_rt.dhcp.SOLICIT } else if n.d6 == D6_REQUEST { kura_rt.dhcp.REQUEST6 } else { kura_rt.dhcp.INFO_REQUEST }
+    let want = if n.d6 == D6_REQUEST { Some(n.d6_addr) } else { None }
+    // IAID は MAC の下位 4 バイト
+    let iaid = ((n.mac[2] as u32) << 24) | ((n.mac[3] as u32) << 16) | ((n.mac[4] as u32) << 8) | (n.mac[5] as u32)
+    let m = kura_rt.dhcp.message6(typ, n.d6_xid, &n.mac, iaid, n.d6_server.as_slice(), want)
+    let _ = send(546u16, kura_rt.dhcp.ALL_SERVERS, 547u16, m.as_slice())
+}
+
+fn dhcp6_tick() {
+    let n = nic()
+    if n.d6 == D6_IDLE || n.d6 == D6_BOUND || n.d6 == D6_INFO_DONE || n.d6 == D6_GAVE_UP { n.d6_in.clear(); return }
+    let msgs = std.mem.replace(&mut n.d6_in, Vec.new())
+    for m in msgs.iter() {
+        let r = match kura_rt.dhcp.parse6(m.as_slice(), n.d6_xid, &n.mac) { Some(r) => r, None => continue }
+        if r.status != 0u16 { continue }
+        if n.d6 == D6_SOLICIT && r.typ == kura_rt.dhcp.ADVERTISE && r.addr.is_some() {
+            // Advertise：そのサーバに Request を送る
+            n.d6_server = r.server_id.clone()
+            n.d6_addr = r.addr.unwrap().0
+            n.d6 = D6_REQUEST
+            n.d6_xid = (n.d6_xid + 1u32) & 0xFFFFFFu32
+            n.d6_tries = 0u32
+            n.d6_next = 0
+            break
+        }
+        if r.typ == kura_rt.dhcp.REPLY && (n.d6 == D6_REQUEST || (n.d6 == D6_SOLICIT && r.rapid)) && r.addr.is_some() {
+            let a = r.addr.unwrap().0
+            n.d6 = D6_BOUND
+            n.d6_addr = a
+            n.d6_dns = r.dns.clone()
+            if !unsafe { IP6_FIXED } && a != n.ip6 && !n.dup.contains(&a) { n.prev6 = n.ip6; n.ip6 = a; kura_rt.netif.set_ip6(a); dad_start(a) }
+            io.puts("kura_rt: dhcpv6 address ")
+            io.puts(ip.fmt(&a).as_str())
+            for d in n.d6_dns.iter() { io.puts(" dns "); io.puts(ip.fmt(d).as_str()) }
+            io.puts("\n")
+            return
+        }
+        if r.typ == kura_rt.dhcp.REPLY && n.d6 == D6_INFO {
+            n.d6 = D6_INFO_DONE
+            n.d6_dns = r.dns.clone()
+            io.puts("kura_rt: dhcpv6 information")
+            for d in n.d6_dns.iter() { io.puts(" dns "); io.puts(ip.fmt(d).as_str()) }
+            io.puts("\n")
+            return
+        }
+    }
+    // 送り直し（1・2・4・8・16 秒。5 回で諦める）
+    let now = sys.time_ns()
+    if now >= n.d6_next {
+        if n.d6_tries >= 5u32 { n.d6 = D6_GAVE_UP; io.puts("kura_rt: dhcpv6: no answer\n"); return }
+        send_dhcp6()
+        n.d6_next = now + (1000000000u64 << (n.d6_tries as u64))
+        n.d6_tries += 1u32
+    }
+}
+
+/// DHCPv6 の状態：(受け取ったアドレス（なければ ::）, DNS サーバ)
+pub fn dhcp6_state() -> ([16]u8, Vec[[16]u8]) {
+    if !kura_rt.netif.present() { return ([0u8; 16], Vec.new()) }
+    let n = nic()
+    (if n.d6 == D6_BOUND { n.d6_addr } else { [0u8; 16] }, n.d6_dns.clone())
 }
 
 const DAD_NS: u64 = 1000000000
@@ -402,6 +641,9 @@ pub fn dns_servers() -> Vec[[16]u8] {
     if !kura_rt.netif.present() { return out }
     let now = sys.time_ns()
     for e in nic().rdnss.iter() { if e.1 > now { out.push(e.0) } }
+    // DHCPv6・DHCPv4 で受け取った DNS サーバ
+    for a in nic().d6_dns.iter() { if !out.contains(a) { out.push(*a) } }
+    for a in nic().dns4.iter() { let m = ip.v4(*a); if !out.contains(&m) { out.push(m) } }
     out
 }
 
@@ -448,6 +690,8 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
     let opts = &body[16..body.len()]
     match ll_option(opts, 1u8) { Some(m) => learn6(*src, m), None => {} }
     let lifetime = ((body[6] as u16) << 8) | (body[7] as u16)
+    // M フラグ：アドレスを DHCPv6 で。O フラグ：DNS などを DHCPv6 で（RFC 4861 4.2）
+    if body[5] & 128u8 != 0u8 { dhcp6_start(true) } else if body[5] & 64u8 != 0u8 { dhcp6_start(false) }
     let mut changed = false
     // DNS サーバ（寿命 0 は取り消し。寿命 0xFFFFFFFF は無期限）
     let now = sys.time_ns()
@@ -473,7 +717,7 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
                 let mut a = n.ll6
                 let mut k = 0usize
                 while k < 8 { a[k] = p[k]; k += 1 }
-                if a != n.ip6 && !n.dup.contains(&a) { n.prev6 = [0u8; 16]; n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true; dad_start(a) }
+                if a != n.ip6 && !n.dup.contains(&a) && n.d6 != D6_BOUND { n.prev6 = [0u8; 16]; n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true; dad_start(a) }
             }
             None => {}
         }
@@ -612,7 +856,9 @@ fn ip_packet(dst: &[4]u8, proto: u8, payload: &[]u8, id: u16, flags_off: u16) ->
 
 fn next_hop(dst: &[4]u8) -> [4]u8 {
     let n = nic()
-    if dst[0] == n.ip[0] && dst[1] == n.ip[1] && dst[2] == n.ip[2] { *dst } else { n.gw }
+    let mut k = 0usize
+    while k < 4 { if (dst[k] & n.mask[k]) != (n.ip[k] & n.mask[k]) { return n.gw }; k += 1 }
+    *dst
 }
 
 fn mac_of(ip: &[4]u8) -> Option[[6]u8] {
@@ -623,7 +869,11 @@ fn mac_of(ip: &[4]u8) -> Option[[6]u8] {
 /// 同報の宛先か（255.255.255.255 と、自分の /24 の .255）
 pub fn is_broadcast4(dst: &[4]u8) -> bool {
     let n = nic()
-    (dst[0] == 255u8 && dst[1] == 255u8 && dst[2] == 255u8 && dst[3] == 255u8) || (dst[0] == n.ip[0] && dst[1] == n.ip[1] && dst[2] == n.ip[2] && dst[3] == 255u8)
+    if dst[0] == 255u8 && dst[1] == 255u8 && dst[2] == 255u8 && dst[3] == 255u8 { return true }
+    // 自分のサブネットの同報（ホスト部がすべて 1）
+    let mut k = 0usize
+    while k < 4 { if (dst[k] & n.mask[k]) != (n.ip[k] & n.mask[k]) || (dst[k] | n.mask[k]) != 255u8 { return false }; k += 1 }
+    n.mask != [255u8; 4]
 }
 
 /// 近隣表（ARP で分かった IPv4 のアドレスと MAC）。ネットワークを持つサーバ（中核）だけが読める
@@ -897,7 +1147,10 @@ fn deliver6(src_r: &[16]u8, dst_r: &[16]u8, nh: u8, body: &[]u8, hop: u8, mine: 
         let sport = ((body[0] as u16) << 8) | (body[1] as u16)
         let dport = ((body[2] as u16) << 8) | (body[3] as u16)
         let ul = ((body[4] as usize) << 8) | (body[5] as usize)
-        if ul < 8 || ul > body.len() || !nic().ports.contains(&dport) { return }
+        if ul < 8 || ul > body.len() { return }
+        // DHCPv6 のサーバからの応答（サーバのポート 547 から）
+        if dport == 546u16 && sport == 547u16 { if nic().d6_in.len() < 16 { nic().d6_in.push(Vec.from_slice(&body[8..ul])) }; return }
+        if !nic().ports.contains(&dport) { return }
         if nic().inbox.len() < 1024 { nic().inbox.push((dport, src, sport, Vec.from_slice(&body[8..ul]))) }
     }
 }
@@ -933,6 +1186,15 @@ fn handle(f: &[]u8) {
     let proto = p[9]
     if proto != 17u8 && proto != 6u8 { return }
     let dst = [p[16], p[17], p[18], p[19]]
+    // DHCPv4 のサーバからの応答（ポート 67 から 68 へ）：アドレスが決まる前でも、宛先によらず受け取る
+    if proto == 17u8 && (((p[6] as usize) << 8) | (p[7] as usize)) & 0x3FFF == 0 && total >= ihl + 8 {
+        let u = &p[ihl..total]
+        let ul = ((u[4] as usize) << 8) | (u[5] as usize)
+        if ((u[0] as u16) << 8 | (u[1] as u16)) == 67u16 && ((u[2] as u16) << 8 | (u[3] as u16)) == 68u16 && ul >= 8 && ul <= u.len() {
+            if nic().dhcp_in.len() < 16 { nic().dhcp_in.push(Vec.from_slice(&u[8..ul])) }
+            return
+        }
+    }
     // 自分宛てと同報（同報は UDP だけ）
     let bcast = is_broadcast4(&dst)
     if dst != nic().ip && !(bcast && proto == 17u8) { return }
@@ -1007,6 +1269,8 @@ pub fn device_tx_room() -> bool {
 fn pump() -> bool {
     if !kura_rt.netif.present() { return false }
     dad_tick()
+    dhcp4_tick()
+    dhcp6_tick()
     let n = nic()
     let mut any = false
     if n.shared != 0 {
