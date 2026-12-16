@@ -107,7 +107,7 @@ extern "C" fn reader(shared: u64, status: u64) {
     loop { wr(status, rd(shared)) }
 }
 
-/// T-14：時刻の syscall を呼び続けて、呼んだ回数を数えるスレッド（ビッグカーネルロックを取らない fast path の試験）
+/// T-14：時刻の syscall を呼び続けて、呼んだ回数を数えるスレッド（カーネルのロックを取らない fast path の試験）
 extern "C" fn time_caller(counter: u64) {
     loop {
         let _ = sys.time_ns()
@@ -713,7 +713,7 @@ fn parallel_ipc_test(n: u64) {
     result("T-16", ok, "IPC and notifications on several cores run under the shared kernel lock with per-object and per-core locks")
 }
 
-/// T-14（細かいロック）：時刻・コンソール・統計の syscall はビッグカーネルロックを取らない（fast path）。
+/// T-14（細かいロック）：時刻・コンソール・統計の syscall はカーネルのロックを取らない（fast path）。
 /// 他のコア（最大 3 つ）で時刻の syscall を呼び続けるスレッドを動かしても、ロックを取る回数は呼んだ回数よりずっと少なく、
 /// このコアの時刻の syscall も同じように進む
 fn lock_test(n: u64) {
@@ -759,12 +759,12 @@ fn lock_test(n: u64) {
     io.dec(others)
     io.puts("; fast path ")
     io.dec(fast)
-    io.puts(", big kernel lock taken ")
+    io.puts(", kernel lock taken ")
     io.dec(acq)
     io.puts(" times (contended ")
     io.dec(cont)
     io.puts(")\n")
     // このコアの速さは QEMU（TCG）がホストの CPU をどれだけ使えるかで変わるので、表示だけにする
     let ok = others > 0 && mine > 0 && fast >= calls && acq * 10 < calls
-    result("T-14", ok, "time syscalls on several cores at once use the fast path without the big kernel lock")
+    result("T-14", ok, "time syscalls on several cores at once use the fast path without the kernel lock")
 }
