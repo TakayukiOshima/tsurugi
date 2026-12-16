@@ -111,7 +111,8 @@ pub enum Event {
     AddressChanged { peer: NodeId, addr: SocketAddr }
     Message { peer: NodeId, ch: u8, stream: u32, data: Vec[u8] }
     /// DHT の検索・登録が終わった（kind 0=FIND_NODE、1=FIND_VALUE、2=STORE）
-    DhtDone { tag: u64, kind: u8, key: [32]u8, records: Vec[SignedRecord], nodes: Vec[NodeEntry], stored: usize }
+    /// seen：FIND_VALUE で、応答したノード（と自分）が記録を最初に受け取った時刻（署名者, 時刻）
+    DhtDone { tag: u64, kind: u8, key: [32]u8, records: Vec[SignedRecord], nodes: Vec[NodeEntry], stored: usize, seen: Vec[(NodeId, u64)] }
     /// 他ノードのために中継した量（貢献の記録に使う）
     Relayed { from: NodeId, to: NodeId, bytes: u64 }
     /// 時刻のずれ（接続中のピアとの差の中央値）が閾値を超えた・戻った
@@ -778,8 +779,10 @@ impl Endpoint {
         } else if t == dht.M_FIND_VALUE {
             let target = match c.key32(2) { Some(x) => x, None => return }
             let nodes = self.routing.closest(&target, dht.K)
-            let recs = self.records.get(&target, now)
-            let _ = self.send(from, transport.CH_DHT, 0, dht.values_reply(req, nodes.as_slice(), recs.as_slice()).as_slice())
+            let mut recs = Vec.new()
+            let mut seen = Vec.new()
+            for x in self.records.get_seen(&target, now).into_iter() { recs.push(x.0); seen.push(x.1) }
+            let _ = self.send(from, transport.CH_DHT, 0, dht.values_reply_seen(req, nodes.as_slice(), recs.as_slice(), seen.as_slice()).as_slice())
         } else if t == dht.M_STORE {
             let key = match c.key32(2) { Some(x) => x, None => return }
             let ok = match c.get(5) {
@@ -796,15 +799,19 @@ impl Endpoint {
             let mut nodes = Vec.new()
             for nd in dht.decode_nodes(c.get(3)).iter() { if nd.id != self.id.node_id { nodes.push(*nd) } }
             let mut recs = Vec.new()
-            for r in dht.decode_records(c.get(4)).into_iter() {
+            let all_seen = dht.decode_seen(c.get(5))
+            let mut seen = Vec.new()
+            for (i, r) in dht.decode_records(c.get(4)).into_iter().enumerate() {
                 // 受け取った記録も検証してから使う
                 let ok = match self.lookups.get(&rpc.lookup) { Some(l) => match dht.body_key(&r) { Some(k) => k == l.target && r.verify_any().is_ok() && (self.cfg.validator)(&k, &r), None => false }, None => false }
-                if ok { recs.push(r) }
+                if ok { recs.push(r); if i < all_seen.len() { seen.push(all_seen[i]) } }
             }
+            // 時刻が一部の記録にしかなければ（壊れた応答）使わない
+            if seen.len() != recs.len() { seen.clear() }
             match self.lookups.get_mut(&rpc.lookup) {
                 Some(l) => {
                     if t == dht.M_STORED { if c.boolean(6).unwrap_or(false) { l.stored_at += 1 } }
-                    else { l.on_response(from, nodes.as_slice(), recs.as_slice()) }
+                    else { l.on_response_seen(from, nodes.as_slice(), recs.as_slice(), seen.as_slice()) }
                 }
                 None => {}
             }
@@ -884,16 +891,17 @@ impl Endpoint {
                                 let msg = dht.store_request(req, &l.target, r)
                                 let _ = self.send(&t.id, transport.CH_DHT, 0, msg.as_slice())
                             }
-                            self.events.push(Event.DhtDone { tag: l.id, kind: 2, key: l.target, records: Vec.new(), nodes: targets.clone(), stored: targets.len() })
+                            self.events.push(Event.DhtDone { tag: l.id, kind: 2, key: l.target, records: Vec.new(), nodes: targets.clone(), stored: targets.len(), seen: Vec.new() })
                         }
                         None => {}
                     }
                 } else {
                     let mut recs = l.records.clone()
-                    if l.kind == 1u8 { for r in self.records.get(&l.target, now).iter() { recs.push(r.clone()) } }
+                    let mut seen = l.seen.clone()
+                    if l.kind == 1u8 { for x in self.records.get_seen(&l.target, now).iter() { recs.push(x.0.clone()); seen.push((x.0.signer, x.1)) } }
                     let nodes = l.closest_answered(dht.K)
                     self.on_lookup_done(l.id, l.target, &recs)
-                    self.events.push(Event.DhtDone { tag: l.id, kind: l.kind, key: l.target, records: recs, nodes: nodes, stored: 0 })
+                    self.events.push(Event.DhtDone { tag: l.id, kind: l.kind, key: l.target, records: recs, nodes: nodes, stored: 0, seen: seen })
                 }
             }
         }

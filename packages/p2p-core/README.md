@@ -10,7 +10,7 @@
 | `identity` | 鍵ペア、NodeId（公開鍵の SHA-256）、用途タグ付きの署名と `SignedRecord` |
 | `noise` | Noise_XX_25519_ChaChaPoly_BLAKE2s。独立に書いた参照実装と 1 バイト単位で一致することを試験で確認 |
 | `transport` | UDP 上の信頼性付き転送（最大 1,200 B、再送、再生の検出、CUBIC 相当）、チャネルの優先度と最低保証帯域、メッセージの区切り |
-| `dht` | Kademlia（k=20、α=3、/24 あたり 2 台、署名付き記録とキーの結び付け、24 時間の有効期限） |
+| `dht` | Kademlia（k=20、α=3、/24 あたり 2 台、署名付き記録とキーの結び付け、24 時間の有効期限。保管ノードは署名者ごとに記録を最初に受け取った時刻を覚え（置き換え・再登録の後も保つ）、FIND_VALUE の応答に載せる） |
 | `endpoint` | ハンドシェイクと身元情報の検証、接続 ID による移動への追従、生存確認（30 秒×3 回）、時刻差の推定、DHT の RPC、ホールパンチング、中継（1 MB/s、中継量の記録）、LAN 内の自動検出 |
 | `tls` | TLS 1.3 のクライアント（RFC 8446、Tsurugi で記述。ALPN も）：X25519、TLS_CHACHA20_POLY1305_SHA256・TLS_AES_128_GCM_SHA256、相手の署名は Ed25519・ECDSA P-256・RSA-PSS、証明書（X.509）の連鎖・有効期間・名前（subjectAltName）の確認。AES-GCM・SHA-384/512・RSA（PKCS#1 v1.5・PSS）・P-256 も Tsurugi で書いた。信頼する CA は `TSUMUGI_TLS_CA` の PEM か OS の束。再開・0-RTT・クライアント証明書・HelloRetryRequest は扱わない。`tests/tls_interop.py` が OpenSSL のサーバと相互接続して確かめる |
 | `quic`・`qpack` | QUIC v1（RFC 9000・9001・9002）のクライアントと HTTP/3（RFC 9114）、QPACK（RFC 9204：静的表とリテラル、動的表は使わない）。パケットの保護（AES-128-GCM とヘッダの保護）、CRYPTO 枠の TLS 1.3（ALPN h3、転送の約束と接続 ID の確認）、ACK、損失の検出（パケットの数と時間の基準、RFC 9002）と再送、PTO、NewReno の輻輳制御（RTT の推定・スロースタート・輻輳回避・回復期間）、ストリームの組み立て、送受信の流量制御、Retry、PATH_CHALLENGE。`Request.http3()` で使うほか、TCP の応答の Alt-Svc（RFC 7838、同じ名前の h3）で HTTP/3 が使えると分かったオリジンには次から HTTP/3 で送り、届かなければ忘れて TCP に戻す（`.no_alt_svc()` で使わない）。1 つの接続で 1 つの要求、鍵の更新・接続の移動・0-RTT・ペーシングはしない。`tests/h3_interop.py` が Python の aioquic と相互接続して確かめる（データグラムの 3% を両方向で捨てる中継を通した上り 400 KB・下り 1 MB も） |

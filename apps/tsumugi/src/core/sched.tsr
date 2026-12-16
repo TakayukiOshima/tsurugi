@@ -10,6 +10,12 @@
 //! 5. 確定：同じ内容に 4 人以上の署名がそろったスコア記録を広め、各ノードは最新の記録を保持する（順位帯の判定に使う）
 //! 委員の計算は前のエポックまでに確定した記録だけを使い、時刻にはエポックの終わりを使う（委員どうしで同じ結果になる）。
 //!
+//! 参加時刻の照合：各ノードは参加時刻を署名した記録（JOIN_TAG）を DHT のキー SHA-256("tsumugi/joined" ‖ ID) に登録する。
+//! DHT の保管ノードはその記録を最初に受け取った時刻を覚えていて検索に答えるので、ほかのノードはその中央値（から伝わる時間の
+//! 余裕 JOIN_GRACE_MS を引いたもの）より前の参加時刻を認めない（申告を遡らせて仮スコアの期間・観測者や委員になれるまでの
+//! 期間を逃れられないように）。記録が見つからなければ、そのノードの告知を最初に受け取った時刻より前を認めない。
+//! 照合が終わるまでは申告どおりに扱う。
+//!
 //! 貢献量：推論を引き受けたノード（提供元）は要求元が署名した受領証を、提供元と要求元それぞれの（対象, エポック）の委員に送る。
 //! 委員は突き合わせで受領証も交換し、対象が提供した・利用した CU の合計をスコア記録に書く。各ノードは確定した記録から
 //! エポックごとの提供・利用の量を帳簿に記し、残高（提供 − 利用。上限は直近 30 日の提供量）を公平な待ち行列の貢献枠に使う。
@@ -50,6 +56,54 @@ const MAX_N: u64 = 128
 /// 対象ごとに保持するスコア記録の数
 const KEEP_SCORES: usize = 3
 
+/// 参加時刻を署名した DHT の記録の用途タグ
+pub const JOIN_TAG: &str = "tsumugi/joined/v1"
+/// 記録が DHT に広まるまでの余裕（保管ノードが最初に受け取った時刻から引く）
+pub const JOIN_GRACE_MS: u64 = 600000
+/// 記録が見つからなかったノードを調べ直すまでの時間
+const JOIN_RECHECK_MS: u64 = 3600000
+/// 参加時刻を覚えておくノードの数の上限
+const MAX_JOINS: usize = 4096
+
+/// 参加時刻の記録の DHT のキー
+pub fn join_key(id: &NodeId) -> [32]u8 { crypto.sha256_parts(&[b"tsumugi/joined", id.as_slice()]) }
+
+/// 参加時刻の記録（DHT に登録する）
+pub fn join_record(me: &Identity, joined_ms: u64) -> SignedRecord {
+    let mut m = MapB.new()
+    p2p_core.dht.bind_key(&mut m, &join_key(&me.node_id))
+    m.u(1, joined_ms)
+    me.sign_record(JOIN_TAG, m.build())
+}
+
+/// DHT に登録できる参加時刻の記録か（自分のキーに、参加時刻を入れたもの）
+pub fn valid_join(key: &[32]u8, r: &SignedRecord) -> bool { join_key(&r.signer) == *key && r.body.uint(1).is_some() }
+
+/// 参加時刻の照合の結果
+@derive(Clone, Copy, Debug)
+pub struct JoinCheck {
+    pub id: NodeId
+    /// 認めた参加時刻（未確認のときは 0）
+    pub joined_ms: u64
+    /// 0：未確認、1：DHT の記録で確かめた、2：記録が見つからない
+    pub state: u8
+    /// 調べた時刻（0：まだ調べていない、u64.MAX：調べている最中）
+    pub checked: u64
+    /// 告知を最初に受け取った時刻
+    pub heard: u64
+}
+
+/// DHT の保管ノードが答えた、記録を最初に受け取った時刻から、認める参加時刻を決める。
+/// claimed は記録に署名された参加時刻、seen は保管ノードごとの時刻（中央値を使う。偶数なら遅いほう）
+pub fn effective_join(claimed: u64, seen: &[]u64) -> u64 {
+    if seen.is_empty() { return claimed }
+    let mut v = Vec.from_slice(seen)
+    v.sort()
+    let m = v[v.len() / 2]
+    let floor = if m > JOIN_GRACE_MS { m - JOIN_GRACE_MS } else { 0 }
+    if claimed > floor { claimed } else { floor }
+}
+
 /// 時間の設定（試験では短くする。環境変数 TSUMUGI_RANK_* で変えられる）
 @derive(Clone, Copy, Debug)
 pub struct Config {
@@ -68,12 +122,14 @@ pub struct Config {
     pub mem_work: u32
     /// 試験用：速度の課題をごまかす
     pub cheat: bool
+    /// 参加時刻を DHT の記録と照合する（照合しなければ告知の申告をそのまま使う）
+    pub verify_join: bool
 }
 
 impl Config {
     pub fn defaults() -> Config {
         Config { epoch_ms: 3600000, min_age_ms: 7 * 86400000, exchange_ms: consensus.EXCHANGE_DELAY_MS, give_up_ms: consensus.GIVE_UP_MS, answer_ms: 10000,
-            speed_n: 64, mem_bytes: 16777216, mem_work: 16, cheat: false }
+            speed_n: 64, mem_bytes: 16777216, mem_work: 16, cheat: false, verify_join: true }
     }
     pub fn from_env() -> Config {
         let mut c = Config.defaults()
@@ -85,6 +141,7 @@ impl Config {
         match num("TSUMUGI_RANK_ANSWER_MS") { Some(v) => c.answer_ms = v, None => {} }
         match num("TSUMUGI_RANK_MEM_BYTES") { Some(v) => c.mem_bytes = v, None => {} }
         c.cheat = std.env.var("TSUMUGI_RANK_CHEAT").is_some()
+        match std.env.var("TSUMUGI_RANK_VERIFY_JOIN") { Some(v) => c.verify_join = v.as_str() != "0", None => {} }
         c
     }
 }
@@ -154,6 +211,8 @@ pub struct Sched {
     pub ledger: rank.Ledger
     /// 保存すべき変更があった
     pub dirty: bool
+    /// ほかのノードの参加時刻の照合
+    pub joins: Vec[JoinCheck]
 }
 
 /// 委員の仕事の対象が提供した・利用した CU（その（対象, エポック）の受領証から。同じ集合なら委員どうしで同じ値）
@@ -207,7 +266,7 @@ fn offset(me: &NodeId, target: &NodeId, epoch: u64, span: u64) -> u64 {
 impl Sched {
     pub fn new(me: Identity, joined_ms: u64, cfg: Config) -> Sched {
         Sched { me: me, cfg: cfg, params: NetParams.defaults(), joined_ms: joined_ms, known: Vec.new(), presence_epoch: 0, probes: Vec.new(), next_nonce: 1,
-            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), ledger: rank.Ledger.new(), dirty: false }
+            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), ledger: rank.Ledger.new(), dirty: false, joins: Vec.new() }
     }
 
     pub fn epoch(&self, now: u64) -> u64 { now / self.cfg.epoch_ms }
@@ -218,8 +277,90 @@ impl Sched {
     /// （ID, 参加時刻）の一覧。at の時点で参加から min_age 以上のものだけ
     fn candidates(&self, at: u64) -> Vec[(NodeId, u64)] {
         let mut v = Vec.new()
-        for k in self.known.iter() { if k.joined_ms + self.cfg.min_age_ms <= at { v.push((k.id, 0u64)) } }
+        for k in self.known.iter() { if self.joined_of(k) + self.cfg.min_age_ms <= at { v.push((k.id, 0u64)) } }
         v
+    }
+
+    /// 認める参加時刻：照合したもの。DHT に記録がなければ告知を最初に受け取った時刻より前を認めない。
+    /// 照合が終わるまで（告知から数秒）は申告どおり（ノードごとに受け取った時刻が違い、観測者・委員の選出が食い違わないように）
+    fn joined_of(&self, k: &Known) -> u64 {
+        if !self.cfg.verify_join || k.id == self.me.node_id { return k.joined_ms }
+        for j in self.joins.iter() {
+            if j.id == k.id {
+                if j.state == 1u8 { return j.joined_ms }
+                if j.state == 2u8 { return if k.joined_ms > j.heard { k.joined_ms } else { j.heard } }
+                return k.joined_ms
+            }
+        }
+        // 告知を受け取っていない（記録だけ届いた）ノードは、参加したばかりとみなす
+        u64.MAX / 2
+    }
+
+    /// 照合した参加時刻（照合していなければ None）
+    pub fn verified_join(&self, id: &NodeId) -> Option[u64] {
+        for j in self.joins.iter() { if j.id == *id && j.state == 1u8 { return Some(j.joined_ms) } }
+        None
+    }
+
+    /// DHT で参加時刻の記録を調べるべきノード（調べている最中の印を付ける）。ノードは検索を始め、終わったら on_join_lookup を呼ぶ
+    pub fn join_checks(&mut self, now: u64) -> Vec[NodeId] {
+        let mut out = Vec.new()
+        if !self.cfg.verify_join { return out }
+        let mut i = 0usize
+        while i < self.joins.len() {
+            let j = self.joins[i]
+            let due = j.checked == 0 || (j.state == 2u8 && j.checked != u64.MAX && now >= j.checked + JOIN_RECHECK_MS)
+            if due && j.state != 1u8 { self.joins[i].checked = u64.MAX; out.push(j.id) }
+            i += 1
+        }
+        out
+    }
+
+    /// 検索が終わった（検索に失敗したときは records が空）。seen は（署名者, 保管ノードが最初に受け取った時刻）
+    pub fn on_join_lookup(&mut self, id: &NodeId, records: &[]SignedRecord, seen: &[](NodeId, u64), now: u64) {
+        let mut claimed: Option[u64] = None
+        for r in records.iter() {
+            if r.signer == *id && r.verify(JOIN_TAG).is_ok() && valid_join(&join_key(id), r) {
+                let c = r.body.uint(1).unwrap_or(0)
+                // 同じ署名者の記録が複数あれば（置き換えの途中）遅いほう
+                claimed = Some(match claimed { Some(x) => if x > c { x } else { c }, None => c })
+            }
+        }
+        let mut times = Vec.new()
+        for s in seen.iter() { if s.0 == *id { times.push(s.1) } }
+        let mut i = 0usize
+        while i < self.joins.len() {
+            if self.joins[i].id == *id {
+                self.joins[i].checked = now
+                match claimed {
+                    Some(c) => {
+                        // 保管ノードの時刻がない（自分しか持っていない）ときは、告知を最初に受け取った時刻より前を認めない
+                        let eff = if times.is_empty() { if c > self.joins[i].heard { c } else { self.joins[i].heard } } else { effective_join(c, times.as_slice()) }
+                        self.joins[i].state = 1u8
+                        self.joins[i].joined_ms = eff
+                        if eff > c + JOIN_GRACE_MS {
+                            self.log.push(format("[rank] {} の参加時刻の申告（{}）は DHT の記録が最初に届いた時刻より前なので、{} を使います（保管ノード {} 台）", short(id), c, eff, times.len()))
+                        }
+                    }
+                    None => { self.joins[i].state = 2u8 }
+                }
+                return
+            }
+            i += 1
+        }
+    }
+
+    /// 告知を受け取ったノードを照合の一覧に加える
+    fn heard_of(&mut self, id: &NodeId, now: u64) {
+        if *id == self.me.node_id { return }
+        for j in self.joins.iter() { if j.id == *id { return } }
+        if self.joins.len() >= MAX_JOINS {
+            // 確かめていない・古いものから捨てる
+            let mut k = 0usize
+            while k < self.joins.len() { if self.joins[k].state != 1u8 { let _ = self.joins.remove(k); break }; k += 1 }
+            if self.joins.len() >= MAX_JOINS { let _ = self.joins.remove(0) }
+        }
+        self.joins.push(JoinCheck { id: *id, joined_ms: 0, state: 0u8, checked: 0, heard: now })
     }
 
     /// 対象 T のエポック e の観測者（エポックの始まりの時点の候補から）
@@ -449,7 +590,7 @@ impl Sched {
 
     /// 対象の過去の状態（エポック e より前に確定した最新の記録）と、パーセンタイルの標本（各ノードの e より前の最新の記録）
     fn history(&self, target: &NodeId, epoch: u64) -> (History, Vec[Metrics]) {
-        let joined = match self.known_of(target) { Some(k) => k.joined_ms, None => 0 }
+        let joined = match self.known_of(target) { Some(k) => self.joined_of(&k), None => 0 }
         let mut hist = History { metrics: Metrics.zero(), passed: 0, total: 0, last_fraud: None, joined_ms: joined }
         let mut sample = Vec.new()
         let mut seen: Vec[NodeId] = Vec.new()
@@ -508,6 +649,7 @@ impl Sched {
             let joined = r.body.uint(0).unwrap_or(u64.MAX)
             // 古すぎる・未来の告知、未来の参加時刻は受け付けない
             if pe + 2 < e || pe > e + 1 || joined > now + 60000 { return out }
+            self.heard_of(&r.signer, now)
             if self.learn(Known { id: r.signer, joined_ms: joined, mem_bytes: r.body.uint(2).unwrap_or(0), epoch: pe }) {
                 // 新しい告知は、送ってきたノード以外に中継する
                 for p in connected.iter() { if *p != *from && *p != r.signer { out.push(Out { to: *p, data: Vec.from_slice(data) }) } }
@@ -711,6 +853,8 @@ struct Sim {
     queue: Vec[(u64, NodeId, NodeId, Vec[u8])]
     /// 応答しないノード
     down: Vec[NodeId]
+    /// 仮想の DHT：参加時刻の記録と、保管ノードがそれを最初に受け取った時刻
+    dht: Vec[(SignedRecord, u64)]
 }
 
 impl Sim {
@@ -723,7 +867,7 @@ impl Sim {
             nodes.push(Sched.new(Identity.generate(), 0, c))
             i += 1
         }
-        Sim { nodes: nodes, queue: Vec.new(), down: Vec.new() }
+        Sim { nodes: nodes, queue: Vec.new(), down: Vec.new(), dht: Vec.new() }
     }
     fn ids(&self) -> Vec[NodeId] { let mut v = Vec.new(); for n in self.nodes.iter() { v.push(n.me.node_id) }; v }
     fn index(&self, id: &NodeId) -> usize { let mut i = 0usize; while i < self.nodes.len() { if self.nodes[i].me.node_id == *id { return i }; i += 1 }; 0 }
@@ -739,6 +883,13 @@ impl Sim {
             while i < self.nodes.len() {
                 let id = self.nodes[i].me.node_id
                 if !self.down.contains(&id) { let others = { let mut v = Vec.new(); for x in ids.iter() { if *x != id { v.push(*x) } }; v }; let o = self.nodes[i].step(now, &others); self.send(&id, o, now) }
+                // 参加時刻の照合：仮想の DHT を引く（保管ノード 3 台が同じ時刻を答える）
+                for who in self.nodes[i].join_checks(now).iter() {
+                    let mut recs = Vec.new()
+                    let mut seen = Vec.new()
+                    for d in self.dht.iter() { if d.0.signer == *who { recs.push(d.0.clone()); seen.push((*who, d.1)); seen.push((*who, d.1)); seen.push((*who, d.1)) } }
+                    self.nodes[i].on_join_lookup(who, recs.as_slice(), seen.as_slice(), now)
+                }
                 i += 1
             }
             let mut k = 0usize
@@ -767,7 +918,52 @@ fn fast() -> Config {
     c.speed_n = 16
     c.mem_bytes = 1048576
     c.mem_work = 4
+    c.verify_join = false
     c
+}
+
+@test
+fn join_times_are_checked_against_the_first_dht_record() {
+    assert(crypto.init())
+    let day = 86400000u64
+    let base = 100000000 * 10000u64
+    let mut cfg = fast()
+    cfg.verify_join = true
+    cfg.min_age_ms = 3 * day
+    let mut sim = Sim.new(8, cfg, 0)
+    let ids = sim.ids()
+    // 全員が 30 日前の参加を申告する。0〜5 の記録は 30 日前から DHT にある。7 は記録を今登録した（申告を遡らせた）。6 は記録を登録していない
+    let mut i = 0usize
+    while i < 8 {
+        sim.nodes[i].joined_ms = base - 30 * day
+        let r = join_record(&sim.nodes[i].me, base - 30 * day)
+        assert(valid_join(&join_key(&ids[i]), &r) && !valid_join(&join_key(&ids[0]), &join_record(&sim.nodes[1].me, 1)))
+        if i < 6 { sim.dht.push((r, base - 30 * day)) } else if i == 7 { sim.dht.push((r, base)) }
+        i += 1
+    }
+    sim.run(base, base + 14000, 50)
+    let n = &sim.nodes[0]
+    assert(n.verified_join(&ids[3]) == Some(base - 30 * day))
+    // 遡らせた申告は、DHT に記録が届いた時刻（から余裕を引いたもの）に直す
+    assert(n.verified_join(&ids[7]) == Some(base - JOIN_GRACE_MS))
+    assert(n.verified_join(&ids[6]).is_none())
+    let mut logged = false
+    for l in n.log.iter() { if l.contains("参加時刻の申告") { logged = true } }
+    assert(logged)
+    // 参加から 3 日たっていない 6・7 は観測者・委員にならない。ほかの対象の記録は残りの 5 人の委員で確定する
+    let e = base / 10000
+    let c = n.committee(&ids[1], e)
+    assert(c.len() == 5 && !c.contains(&ids[6]) && !c.contains(&ids[7]))
+    assert(n.latest(&ids[1]).unwrap().verify(&c))
+    // 7 は仮スコアの上限を受ける
+    let liar = n.latest(&ids[7]).unwrap()
+    assert(liar.agg.score_f64() <= 0.5 + 0.000001)
+    // 照合しなければ申告どおり（6・7 も委員になれる）
+    let mut plain = fast()
+    plain.min_age_ms = 3 * day
+    let mut x = Sched.new(Identity.generate(), base - 30 * day, plain)
+    for k in sim.nodes[0].known.iter() { let _ = x.learn(*k) }
+    assert(x.committee(&ids[1], e).len() == 7)
 }
 
 @test

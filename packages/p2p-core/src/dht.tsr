@@ -183,6 +183,8 @@ pub struct Stored {
     pub key: [32]u8
     pub record: SignedRecord
     pub expires: u64
+    /// この署名者の記録をこのキーで最初に受け取った時刻（置き換え・再登録の後も保つ。検索の応答で返す）
+    pub first_seen: u64
 }
 
 /// 記録の検証規則（種類ごとの規則は利用側が書く）。署名・キーの結び付き・大きさは DHT が先に確かめる
@@ -219,22 +221,30 @@ impl RecordStore {
         let mut i = 0usize
         while i < v.len() {
             if v[i].record.signer == r.signer {
-                v[i] = Stored { key: *key, record: r, expires: now + RECORD_TTL_MS }
+                let fs = v[i].first_seen
+                v[i] = Stored { key: *key, record: r, expires: now + RECORD_TTL_MS, first_seen: fs }
                 return true
             }
             i += 1
         }
         if v.len() >= MAX_RECORDS_PER_KEY { return false }
         if self.count >= MAX_STORED { return false }
-        v.push(Stored { key: *key, record: r, expires: now + RECORD_TTL_MS })
+        v.push(Stored { key: *key, record: r, expires: now + RECORD_TTL_MS, first_seen: now })
         self.count += 1
         true
     }
 
     pub fn get(&self, key: &[32]u8, now: u64) -> Vec[SignedRecord] {
         let mut out = Vec.new()
+        for x in self.get_seen(key, now).into_iter() { out.push(x.0) }
+        out
+    }
+
+    /// 記録と、それを最初に受け取った時刻
+    pub fn get_seen(&self, key: &[32]u8, now: u64) -> Vec[(SignedRecord, u64)] {
+        let mut out = Vec.new()
         match self.map.get(key) {
-            Some(v) => { for s in v.iter() { if s.expires > now { out.push(s.record.clone()) } } }
+            Some(v) => { for s in v.iter() { if s.expires > now { out.push((s.record.clone(), s.first_seen)) } } }
             None => {}
         }
         out
@@ -279,6 +289,8 @@ pub struct Lookup {
     pub kind: u8
     pub cands: Vec[Cand]
     pub records: Vec[SignedRecord]
+    /// 応答したノードが記録を最初に受け取った時刻（署名者ごと、応答ごとに 1 つ）
+    pub seen: Vec[(NodeId, u64)]
     pub to_store: Option[SignedRecord]
     pub stored_at: usize
     pub done: bool
@@ -287,7 +299,7 @@ pub struct Lookup {
 
 impl Lookup {
     pub fn new(id: u64, target: [32]u8, kind: u8, seeds: &[]NodeEntry, now: u64) -> Lookup {
-        let mut l = Lookup { id: id, target: target, kind: kind, cands: Vec.new(), records: Vec.new(), to_store: None, stored_at: 0, done: false, started: now }
+        let mut l = Lookup { id: id, target: target, kind: kind, cands: Vec.new(), records: Vec.new(), seen: Vec.new(), to_store: None, stored_at: 0, done: false, started: now }
         l.add_nodes(seeds)
         l
     }
@@ -361,6 +373,20 @@ impl Lookup {
             if !dup { self.records.push(r.clone()) }
         }
         self.add_nodes(nodes)
+    }
+
+    /// 応答の記録と、応答したノードがそれを最初に受け取った時刻（seen は records と同じ順。足りなければ時刻なし）
+    pub fn on_response_seen(&mut self, from: &NodeId, nodes: &[]NodeEntry, records: &[]SignedRecord, seen: &[]u64) {
+        let mut i = 0usize
+        while i < records.len() && i < seen.len() {
+            // 1 つの応答からは署名者ごとに 1 つだけ数える
+            let mut dup = false
+            let mut j = 0usize
+            while j < i { if records[j].signer == records[i].signer { dup = true }; j += 1 }
+            if !dup && self.seen.len() < MAX_LOOKUP_RECORDS { self.seen.push((records[i].signer, seen[i])) }
+            i += 1
+        }
+        self.on_response(from, nodes, records)
     }
 
     pub fn on_failure(&mut self, from: &NodeId) {
@@ -444,15 +470,34 @@ pub fn nodes_reply(req: u64, nodes: &[]NodeEntry) -> Vec[u8] {
     m.encode()
 }
 
-pub fn values_reply(req: u64, nodes: &[]NodeEntry, records: &[]SignedRecord) -> Vec[u8] {
+pub fn values_reply(req: u64, nodes: &[]NodeEntry, records: &[]SignedRecord) -> Vec[u8] { values_reply_seen(req, nodes, records, &[]) }
+
+/// FIND_VALUE の応答。seen（記録と同じ順）があれば、それぞれを最初に受け取った時刻も載せる
+pub fn values_reply_seen(req: u64, nodes: &[]NodeEntry, records: &[]SignedRecord, seen: &[]u64) -> Vec[u8] {
     let mut m = MapB.new()
     m.u(0, M_VALUES)
     m.u(1, req)
     m.put(3, encode_nodes(nodes))
     let mut a = Vec.new()
-    for r in records.iter() { if a.len() >= MAX_RECORDS_PER_REPLY { break }; a.push(r.to_cbor()) }
+    let mut f = Vec.new()
+    for (i, r) in records.iter().enumerate() {
+        if a.len() >= MAX_RECORDS_PER_REPLY { break }
+        a.push(r.to_cbor())
+        if i < seen.len() { f.push(Cbor.Uint(seen[i])) }
+    }
     m.put(4, Cbor.Array(a))
+    if !seen.is_empty() { m.put(5, Cbor.Array(f)) }
     m.encode()
+}
+
+/// 応答の記録を最初に受け取った時刻（記録と同じ順。数でない・記録の数を超えるものは読まない）
+pub fn decode_seen(c: Option[&Cbor]) -> Vec[u64] {
+    let mut out = Vec.new()
+    match c {
+        Some(Cbor.Array(a)) => { for x in a.iter() { if out.len() >= MAX_RECORDS_PER_REPLY { break }; match x { Cbor.Uint(v) => out.push(*v), _ => return Vec.new() } } }
+        _ => {}
+    }
+    out
 }
 
 pub fn stored_reply(req: u64, ok: bool) -> Vec[u8] {
@@ -536,14 +581,16 @@ fn record_store_validates_and_replaces() {
     let mut m3 = MapB.new()
     bind_key(&mut m3, &key)
     m3.u(1, 6)
-    assert(s.put(&key, me.sign_record("tsumugi/t/v1", m3.build()), 0, only_small))
+    assert(s.put(&key, me.sign_record("tsumugi/t/v1", m3.build()), 50, only_small))
     assert(s.get(&key, 1).len() == 1 && s.get(&key, 1)[0].body.uint(1).unwrap() == 6)
+    // 最初に受け取った時刻は置き換えても変わらない
+    assert(s.get_seen(&key, 1)[0].1 == 0)
     // 改ざんされた記録
     let mut bad = r1.clone()
     bad.sig[0] = bad.sig[0] ^ 1u8
     assert(!s.put(&key, bad, 0, accept_all))
-    s.expire(RECORD_TTL_MS + 1)
-    assert(s.len() == 0 && s.get(&key, RECORD_TTL_MS + 1).is_empty())
+    s.expire(RECORD_TTL_MS + 51)
+    assert(s.len() == 0 && s.get(&key, RECORD_TTL_MS + 51).is_empty())
 }
 
 @test
@@ -611,7 +658,7 @@ fn fuzz_dht_decode() {
     m.t(1, "v")
     let r = me.sign_record("tsumugi/t/v1", m.build())
     let nodes = Vec.from_slice(&[NodeEntry { id: nid(1), addr: SocketAddr.parse("203.0.113.9:4000").unwrap(), last_seen: 0 }, NodeEntry { id: nid(2), addr: SocketAddr.parse("198.51.100.1:1").unwrap(), last_seen: 0 }])
-    let seeds = p2p_core.fuzz.seeds(&[values_reply(7, nodes.as_slice(), &[r.clone(), r.clone()]), nodes_reply(8, nodes.as_slice()), store_request(9, &key, &r), request(M_FIND_NODE, 1, &key)])
+    let seeds = p2p_core.fuzz.seeds(&[values_reply(7, nodes.as_slice(), &[r.clone(), r.clone()]), values_reply_seen(10, nodes.as_slice(), &[r.clone()], &[12345]), nodes_reply(8, nodes.as_slice()), store_request(9, &key, &r), request(M_FIND_NODE, 1, &key)])
     p2p_core.fuzz.run("dht-decode", &seeds, 2048, |inp: &[]u8| {
         match Cbor.decode(inp) {
             Ok(c) => {
@@ -621,7 +668,10 @@ fn fuzz_dht_decode() {
                 let rs = decode_records(c.get(4))
                 assert(rs.len() <= MAX_RECORDS_PER_REPLY)
                 let mut l = Lookup.new(1, key, 1, nodes.as_slice(), 0)
-                l.on_response(&nid(1), ns.as_slice(), rs.as_slice())
+                let seen = decode_seen(c.get(5))
+                assert(seen.len() <= MAX_RECORDS_PER_REPLY)
+                l.on_response_seen(&nid(1), ns.as_slice(), rs.as_slice(), seen.as_slice())
+                assert(l.seen.len() <= rs.len())
                 let _ = l.next_queries(10)
                 let mut st = RecordStore.new()
                 match c.get(5) { Some(rc) => match SignedRecord.from_cbor(rc) { Ok(x) => { let _ = st.put(&key, x, 0, accept_all) }, Err(_) => {} }, None => {} }

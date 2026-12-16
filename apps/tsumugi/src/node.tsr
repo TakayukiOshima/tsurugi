@@ -95,6 +95,10 @@ pub struct Node {
     pub spawn_ok: bool
     /// 委譲を受けて作った作業用リポジトリ（貸出 ID, 場所, 作った時刻）。頼んだノードが結果を取り寄せ終わるまで残す
     delegated: Vec[(Hash, String, u64)]
+    /// 参加時刻の記録を DHT に登録した（以後は 1 時間ごとに再登録される）
+    join_published: bool
+    /// 参加時刻の記録を引いている検索（検索の番号, 相手）
+    join_lookups: Vec[(u64, NodeId)]
     /// 手動の呼出し（/call）で動いているもの（呼出し番号, 表示）。結果はメインループが受け取って表示する
     pub calls: Vec[(u64, String)]
     /// ノード評価の定期処理（計測・集計の合意）
@@ -184,7 +188,9 @@ impl Node {
                 i
             }
         }
-        let joined = match std.fs.read_to_string(format("{}/core/joined", home).as_str()) { Ok(s) => s.trim().parse[u64]().unwrap_or(0), Err(_) => 0 }
+        let mut joined = match std.fs.read_to_string(format("{}/core/joined", home).as_str()) { Ok(s) => s.trim().parse[u64]().unwrap_or(0), Err(_) => 0 }
+        // 試験用：参加時刻を偽って申告する（ほかのノードが DHT の記録と照合して直すことを確かめる）
+        match std.env.var("TSUMUGI_TEST_CLAIM_JOINED_MS") { Some(v) => match v.trim().parse[u64]() { Ok(x) => joined = x, Err(_) => {} }, None => {} }
         let mut cfg = Config.new("tsumugi", SocketAddr.any(port))
         cfg.validator = dist.validate
         // LAN 内の自動検出（UDP の同報、既定 47800）：P2P に参加する同意があるときだけ。TSUMUGI_LAN_PORT で変える（0 で使わない）
@@ -196,7 +202,7 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
-            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new() }
+            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, join_lookups: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
@@ -295,6 +301,16 @@ impl Node {
         let conns = self.ep.connected_peers()
         let outs = self.sched.step(now, &conns)
         self.send_rank(outs)
+        // 参加時刻の記録を DHT に登録し（つながってから 1 回。再登録は DHT が 1 時間ごとに行う）、ほかのノードの記録を引く
+        if !self.join_published && !conns.is_empty() {
+            self.join_published = true
+            let r = sched.join_record(&self.id, self.joined_ms)
+            let _ = self.ep.dht_put(&sched.join_key(&self.id.node_id), r)
+        }
+        for who in self.sched.join_checks(now).into_iter() {
+            let tag = self.ep.dht_find_value(&sched.join_key(&who))
+            self.join_lookups.push((tag, who))
+        }
         self.rank_flush()
     }
 
@@ -315,6 +331,15 @@ impl Node {
             }
             None => v.push(format("[rank] 自分: まだスコアがありません（帯 D。今のエポック {}、候補 {} 台）", e, self.sched.known.len())),
         }
+        // 参加時刻の照合（DHT の最初の記録）
+        let mut ok = 0usize
+        let mut missing = 0usize
+        let mut fixed = 0usize
+        for j in self.sched.joins.iter() {
+            if j.state == 1u8 { ok += 1; match self.sched.known.iter().find(|k| k.id == j.id) { Some(k) => if j.joined_ms > k.joined_ms + sched.JOIN_GRACE_MS { fixed += 1 }, None => {} } }
+            else if j.state == 2u8 { missing += 1 }
+        }
+        v.push(format("[rank] 参加時刻の照合: 確認 {} 台（申告を直した {} 台）、記録なし {} 台", ok, fixed, missing))
         for r in self.sched.latest_scores().iter() {
             if r.agg.target == self.id.node_id { continue }
             v.push(format("[rank] {} スコア {:.3} 帯 {} 信頼係数 {:.2}（エポック {}）", short(&r.agg.target), r.agg.score_f64(), rank.band_name(self.sched.band_of(&r.agg.target)), (r.agg.trust as f64) / 1000000.0, r.agg.epoch))
@@ -932,6 +957,18 @@ impl Node {
             Event.ClockSkew { offset_ms, exceeded } => if exceeded { self.say(format("[warn] 時計が {} 秒ずれています。時計を合わせてください", offset_ms / 1000)) },
             Event.Relayed { bytes, .. } => { let _ = bytes }
             Event.LanPeer { id, addr } => self.say(format("[lan] 同じ LAN に {} を見つけました（{}）", short(&id), addr.to_string())),
+            Event.DhtDone { tag, records, seen, .. } => {
+                let mut i = 0usize
+                while i < self.join_lookups.len() {
+                    if self.join_lookups[i].0 == tag {
+                        let (_, who) = self.join_lookups.remove(i)
+                        self.sched.on_join_lookup(&who, records.as_slice(), seen.as_slice(), std.time.unix_ms())
+                        self.rank_flush()
+                        break
+                    }
+                    i += 1
+                }
+            }
             _ => {}
         }
     }

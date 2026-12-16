@@ -312,12 +312,18 @@ def scenario_rank(tmp):
             env = dict(RANK_ENV)
             if name == "f":
                 env["TSUMUGI_RANK_CHEAT"] = "1"
+            if name == "e":
+                # 参加時刻を 30 日遡らせて申告する（ほかのノードは DHT の最初の記録と照合して直す）
+                env["TSUMUGI_TEST_CLAIM_JOINED_MS"] = str(int(time.time() * 1000) - 30 * 86400000)
             peers = ["127.0.0.1:%d" % n.port for n in nodes]
             nodes.append(Node(name, os.path.join(tmp, name), sc, peers=peers, extra_env=env))
         a, f = nodes[0], nodes[-1]
         # 各ノードに、委員の署名がそろった自分のスコアが届く
         for n in nodes[:5]:
             wait_rank(n, r"\[rank\] 自分: スコア [0-9.]+ 帯 [ABCD] 信頼係数 1\.00 稼働 1\.00 .*委員 [45] 人の署名", 60)
+        # 参加時刻：e の申告は DHT の記録が最初に届いた時刻より前なので直し、ほかは申告どおり
+        wait_rank(a, r"\[rank\] 参加時刻の照合: 確認 [45] 台（申告を直した 1 台）、記録なし 0 台", 30)
+        assert any(re.search(r"\[rank\] %s\w* の参加時刻の申告" % nodes[4].id[:12], l) for l in a.lines), "e の参加時刻を直した記録がない"
         # ごまかしたノードは速度の記録が不合格になり、信頼係数が下がる
         wait_rank(a, r"\[rank\] %s\w* スコア [0-9.]+ 帯 [ABCD] 信頼係数 0\.\d+" % f.id[:12], 30)
         # スコア記録は保存され、再起動後も残る
