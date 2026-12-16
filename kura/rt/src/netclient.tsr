@@ -355,6 +355,7 @@ fn apply_lease(l: &kura_rt.dhcp.Lease4, renewed: bool) {
     n.t1_at = now + (l.t1 as u64) * 1000000000
     n.renew_next = n.t1_at
     kura_rt.netif.configure(n.ip, n.ip6, n.ll6)
+    if renewed { unsafe { DHCP_RENEWALS += 1 } }
     io.puts(if renewed { "kura_rt: dhcp lease renewed " } else { "kura_rt: dhcp lease " })
     io.puts(fmt4(&n.ip).as_str())
     io.puts(" mask ")
@@ -426,6 +427,11 @@ fn dhcp4_tick() {
         send_dhcp4(kura_rt.dhcp.REQUEST, me, None, None, srv)
     }
 }
+
+static mut DHCP_RENEWALS: u64 = 0
+
+/// DHCPv4 のリースを更新した回数
+pub fn dhcp_renewals() -> u64 { unsafe { DHCP_RENEWALS } }
 
 /// 試験用：リースの更新をすぐに始める
 pub fn dhcp_renew_now() { if kura_rt.netif.present() { let n = nic(); if n.lease_end != 0 { n.t1_at = 0; n.renew_next = 0 } } }
@@ -588,6 +594,8 @@ pub fn set_ipv6(a: [16]u8) {
 
 /// 今の IPv6 のグローバルのアドレス
 pub fn ipv6_address() -> [16]u8 { if kura_rt.netif.present() { nic().ip6 } else { [0u8; 16] } }
+/// リンクローカルのアドレス
+pub fn link_local() -> [16]u8 { if kura_rt.netif.present() { nic().ll6 } else { [0u8; 16] } }
 
 /// ルータ広告の RDNSS の選択肢（type 25）から、DNS サーバのアドレスと寿命（秒）を読む
 pub fn ra_rdnss(opts: &[]u8) -> Vec[([16]u8, u32)] {
@@ -614,16 +622,26 @@ pub fn ra_rdnss(opts: &[]u8) -> Vec[([16]u8, u32)] {
 
 /// 試験用：ルータ広告（RA）を全ノード（ff02::1）に送る。/64 の接頭辞（A フラグ）と DNS サーバ（RDNSS、寿命 dns_life 秒）を
 /// 載せる。ルータの寿命は 0（ゲートウェイにはならない）
-pub fn advertise(prefix: [8]u8, dns: &[][16]u8, dns_life: u32) {
+pub fn advertise(prefix: [8]u8, dns: &[][16]u8, dns_life: u32) { send_ra(0u8, Some(prefix), dns, dns_life) }
+
+/// 試験用：M・O フラグ付きのルータ広告（接頭辞なし）。受け取った側は DHCPv6 でアドレスと DNS サーバを求める
+pub fn advertise_dhcp6() { send_ra(128u8 | 64u8, None, &[], 0u32) }
+
+fn send_ra(flags: u8, prefix: Option[[8]u8], dns: &[][16]u8, dns_life: u32) {
     if !kura_rt.netif.present() { return }
     let n = nic()
     let dst = [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
-    let mut b = Vec.from_slice(&[134u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let mut b = Vec.from_slice(&[134u8, 0u8, 0u8, 0u8, 64u8, flags, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
     b.extend_from_slice(&[1u8, 1u8])
     b.extend_from_slice(&n.mac)
-    b.extend_from_slice(&[3u8, 4u8, 64u8, 192u8, 0u8, 0u8, 14u8, 16u8, 0u8, 0u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8])
-    b.extend_from_slice(&prefix)
-    b.extend_from_slice(&[0u8; 8])
+    match prefix {
+        Some(pf) => {
+            b.extend_from_slice(&[3u8, 4u8, 64u8, 192u8, 0u8, 0u8, 14u8, 16u8, 0u8, 0u8, 7u8, 8u8, 0u8, 0u8, 0u8, 0u8])
+            b.extend_from_slice(&pf)
+            b.extend_from_slice(&[0u8; 8])
+        }
+        None => {}
+    }
     if !dns.is_empty() {
         b.extend_from_slice(&[25u8, (1 + 2 * dns.len()) as u8, 0u8, 0u8, (dns_life >> 24) as u8, (dns_life >> 16) as u8, (dns_life >> 8) as u8, dns_life as u8])
         for d in dns.iter() { b.extend_from_slice(d) }
@@ -975,7 +993,8 @@ fn ip6_packet(src: &[16]u8, dst: &[16]u8, nh: u8, hop: u8, payload: &[]u8) -> Ve
 /// 同じリンク（/64 の接頭辞が同じか、リンクローカル）ならそのまま、ほかはゲートウェイへ
 fn next_hop6(dst: &[16]u8) -> [16]u8 {
     let n = nic()
-    if ip.is_link_local(dst) { return *dst }
+    // リンクローカルとマルチキャスト（ff02::1:2 など）はリンク上へ直接
+    if ip.is_link_local(dst) || ip.is_multicast6(dst) { return *dst }
     let mut i = 0usize
     while i < 8 { if dst[i] != n.ip6[i] { return n.gw6 }; i += 1 }
     *dst
@@ -1137,8 +1156,11 @@ fn deliver6(src_r: &[16]u8, dst_r: &[16]u8, nh: u8, body: &[]u8, hop: u8, mine: 
         }
         return
     }
-    if !mine { return }
+    // UDP は全ノード（ff02::1）と DHCP のサーバ・リレー（ff02::1:2）宛ても受け取る
+    let group = dst == [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8] || dst == kura_rt.dhcp.ALL_SERVERS
+    if !mine && !(nh == 17u8 && group) { return }
     if nh == 6u8 {
+        if !mine { return }
         if nic().tcp_inbox.len() < 1024 { nic().tcp_inbox.push((src, dst, Vec.from_slice(body))) }
         return
     }

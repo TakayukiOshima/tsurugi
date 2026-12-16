@@ -837,6 +837,9 @@ def main():
         if iommu_args():
             ok = ok and "RTSMOKE: PASS iommu blocks device DMA" in out
         ok = ok and "RTSMOKE: PASS udp over ipv4 fragmented and reassembled with the host" in out
+        # DHCPv4：QEMU のユーザーモードネットワークの DHCP サーバからリースを受け取り、更新した
+        ok = ok and "RTSMOKE: PASS dhcp lease 10.0.2.15/24 router 10.0.2.2 dns 10.0.2.3 from the host" in out
+        ok = ok and "RTSMOKE: PASS dhcp lease renewed" in out
         # Linux 互換レイヤ：gcc があれば Linux の ELF を動かしたこと
         if shutil.which("gcc"):
             ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out

@@ -372,6 +372,7 @@ fn main() {
     concurrent_children()
     threads()
     udp_fragments()
+    dhcp()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
@@ -395,6 +396,26 @@ fn main() {
 /// 別のコアで同時に動いていること（待ち合わせを回って待つ）・sleep を確かめる
 /// MTU を超える UDP（6000 バイト）をホストの折返し（tools/kura.py の udp_echo。10.0.2.2:47123）へ送り、同じものが返ること：
 /// 送る側は Kura が断片にし、返りは QEMU（slirp）が断片にしたものを Kura が組み立てる
+/// DHCPv4：起動時に QEMU（slirp）の DHCP サーバから受け取ったリースと、その更新（サーバへ直接 REQUEST）
+fn dhcp() {
+    let ok1 = lease_ok()
+    check("dhcp lease 10.0.2.15/24 router 10.0.2.2 dns 10.0.2.3 from the host", ok1)
+    // DNS の問い合わせ先に DHCP で受け取ったものが入っている
+    check("dns servers include the dhcp one", kura_rt.netclient.dns_servers().contains(&kura_rt.ip.v4([10u8, 0u8, 2u8, 3u8])))
+    let before = kura_rt.netclient.dhcp_renewals()
+    kura_rt.netclient.dhcp_renew_now()
+    let t = std.time.unix_ms() + 5000
+    while kura_rt.netclient.dhcp_renewals() == before && std.time.unix_ms() < t { kura_rt.netclient.wait(10_000_000) }
+    check("dhcp lease renewed", kura_rt.netclient.dhcp_renewals() > before && lease_ok())
+}
+
+fn lease_ok() -> bool {
+    match kura_rt.netclient.dhcp_lease() {
+        Some((a, m, r, d)) => a == [10u8, 0u8, 2u8, 15u8] && m == [255u8, 255u8, 255u8, 0u8] && r == [10u8, 0u8, 2u8, 2u8] && d.len() == 1 && d[0] == [10u8, 0u8, 2u8, 3u8],
+        None => false
+    }
+}
+
 fn udp_fragments() {
     let fd = kura_rt.sock.p_socket(2, false)
     let mut data: Vec[u8] = Vec.new()
