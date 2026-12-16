@@ -32,6 +32,10 @@ python3 kura/tools/kura.py test-unsigned
 ```
 
 ```bash
+python3 kura/tools/kura.py verity
+```
+
+```bash
 python3 kura/tools/kura.py secureboot
 ```
 
@@ -161,8 +165,8 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-04 | ○ | W^X（カーネル・ユーザとも、検証項目 map_wx）、SMEP / SMAP、KASLR（カーネルの位置と物理メモリの写像の位置を乱数で決める） |
 | SR-05 | × | CET（言語側のコード生成オプションが必要。この環境の QEMU 8.2 は shstk/ibt を持たず確かめられない） |
 | SR-06 | ○ | KPTI（ユーザ実行中のページ表にはトランポリンしか写さない。PCID があれば使う）、ユーザへ戻る前の verw（CPU バッファの消去）。SPEC_CTRL の IBRS（拡張版があればそれ、なければ常に有効）・STIBP・SSBD（SSB_NO なら書かない）を各コアで設定して読み直す。コアで動かすアドレス空間が変わるたびに IBPB と RSB の埋め直し。割込みの入口の swapgs の後と、カーネル内の割込みの入口に lfence。利用者が決める添字（CNode のスロット・ASID・割込みのベクタ）は範囲の検査のあと分岐なしで補正する（`kernel/src/arch/spec.tsr`）。この環境の QEMU（TCG）は SPEC_CTRL を持たないため、MSR を書く経路はホストの単体テストで判定だけを確かめ、起動ログに一覧を出す（`KURA_CPU` で QEMU の CPU を変えられる） |
-| SR-07 | ○ | ローダでカーネルと initrd の SHA-256 と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
-| SR-08 | △ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。dm-verity 相当のハッシュ木はなく、initrd 全体のハッシュ |
+| SR-07 | ○ | ローダでカーネルの SHA-256・initrd のハッシュ木の根と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
+| SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は dm-verity 相当のハッシュ木を持つ（4 KiB のブロックの SHA-256 を 128 個ずつ段に重ね、署名は木の根に付ける。`crypto/src/verity.tsr`）。ローダはヘッダと root task（カーネルが暗号なしで使う部分）だけを確かめ、残りは使う側が読むたびに根からの経路ごと確かめる：root task はポリシーとサーバのイメージ（起動・再起動のたび、合わなければそのサーバを起動しない）、ファイルサーバは開く・読む範囲（合わなければ `IntegrityError`）、kura_rt は `rootfs/`・引数・環境変数・PCR の鍵。起動した後に書き換えられたブロックも次に読むときに見つかる（`kura.py verity`：署名の後でファイルを 1 バイト変えた initrd は起動するが、そのファイルだけが読めない） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | △ | retype 時のゼロクリア（T-04）。秘密鍵用の専用領域はない（鍵は鍵管理サーバのメモリ内のみ） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |

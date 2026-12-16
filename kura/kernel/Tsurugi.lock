@@ -5,5 +5,5 @@ version = 1
 name = "kura_abi"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/kernel/../abi"
-sha256 = "f7e9b51688955443efbbaa0f379100591cea6d2c6fa6cd86a29054821409e812"
+sha256 = "3790c5ba0a6c9876b5978780d00327058c31e0cddf3c73760d705c1fe671c927"
 dependencies = []

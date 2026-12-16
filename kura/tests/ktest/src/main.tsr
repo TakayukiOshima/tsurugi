@@ -282,7 +282,7 @@ extern "C" fn _start(info: u64) -> ! {
     // 署名の後で www/verity.txt を書き換えた initrd（kura.py verity）では IntegrityError になり、中身を渡さない
     let (ev, fdv) = fs_open("/srv/www/verity.txt")
     let vok = if ev == kura_abi.OK {
-        let rv = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fdv, 5000, 0, 16])
+        let rv = sys.call(CAP_FS, kura_abi.FS_READ, 4, [fdv, 4995, 0, 16])
         let _ = sys.call(CAP_FS, kura_abi.FS_CLOSE, 1, [fdv, 0, 0, 0])
         rv.mr(0) == kura_abi.OK && rv.mr(1) == 16 && sys.get_byte(0) == 75
     } else { ev == kura_abi.E_INTEGRITY }

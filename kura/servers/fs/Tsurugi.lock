@@ -12,7 +12,7 @@ dependencies = []
 name = "kura_crypto"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/servers/fs/../../crypto"
-sha256 = "73135bc394f7422b2159ba5087d6c38dc393cdcf9031ea0346d58a8297de3b99"
+sha256 = "2c5b4ed0d4d0d924dbf142bc2a4a3c10f6cfef9abb1e1c47dbffcbb96e5ac1f5"
 dependencies = []
 
 [[package]]
