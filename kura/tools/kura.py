@@ -878,7 +878,9 @@ def main():
         ok = ok and "RTSMOKE: PASS dhcp lease renewed" in out
         # NTP：ホストの NTP サーバに起動時に合わせ、ずれたサーバを測り、偽の応答を捨て、子が補正を引き継いだ
         ok = ok and "RTSMOKE: PASS ntp clock synced with the host at boot" in out
+        ok = ok and "RTSMOKE: PASS ntp measures a server 100 s ahead (not applied)" in out
         ok = ok and "RTSMOKE: PASS ntp rejects a reply with the wrong origin timestamp" in out
+        ok = ok and "RTSMOKE: PASS ntp clock offset inherited by child processes" in out
         # Linux 互換レイヤ：gcc があれば Linux の ELF を動かしたこと
         if shutil.which("gcc"):
             ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out

@@ -242,15 +242,15 @@ fn client(peer_mac: [6]u8) {
     let r3 = udp_request(&la, b"dhcp6")
     let ok_dhcp6 = got6 == want6 && kura_rt.netclient.ipv6_address() == want6 && d6dns.contains(&dns6) && kura_rt.netclient.dns_servers().contains(&dns6) && r3 == Some(Vec.from_slice(b"echo:dhcp6"))
     println("NET6: dhcpv6 ip6 {} dns {} echo {}", kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()), d6dns.contains(&dns6), r3.is_some())
-    // NTP：DHCPv6 で知ったサーバ（相手のリンクローカル、UDP 123）に IPv6 で問い合わせ、5 秒進んだ時刻に合わせる
-    let before = kura_rt.sys.realtime_ns()
-    let mono0 = kura_rt.sys.monotonic_ns()
+    // NTP：DHCPv6 で知ったサーバ（相手のリンクローカル、UDP 123）に IPv6 で問い合わせ、5 秒進んだ時刻に合わせる。
+    // 2 台の RTC は秒の単位なので、当てた補正は 5 秒前後になり、合わせた後に問い合わせ直すとほとんどずれない
     let t4 = std.time.unix_ms()
     while kura_rt.netclient.ntp_status().0 == 0 && std.time.unix_ms() - t4 < 15000 { kura_rt.netclient.wait(50_000_000) }
     let (syncs, from, off, delay, stratum) = kura_rt.netclient.ntp_status()
-    let gained = (kura_rt.sys.realtime_ns() as i64) - (before as i64) - ((kura_rt.sys.monotonic_ns() - mono0) as i64)
-    let ok_ntp = syncs >= 1 && from == (link, 123u16) && off > 4500000000 && off < 5500000000 && gained > 4500000000 && gained < 5500000000 && stratum == 2u8 && delay >= 0
-    println("NET6: ntp syncs {} from [{}]:{} offset {} ms delay {} us stratum {} clock moved {} ms", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum, gained / 1000000)
+    let applied = kura_rt.sys.clock_offset()
+    let resid = match kura_rt.netclient.ntp_query(link, 123u16, 3000000000) { Ok(x) => x.offset_ns, Err(_) => 1000000000000 }
+    let ok_ntp = syncs >= 1 && from == (link, 123u16) && off == applied && applied > 3000000000 && applied < 7000000000 && resid > -500000000 && resid < 500000000 && stratum == 2u8 && delay >= 0
+    println("NET6: ntp syncs {} from [{}]:{} offset {} ms delay {} us stratum {} applied {} ms after-sync {} us", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum, applied / 1000000, resid / 1000)
     println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={} dhcpv6={} ntp={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra, ok_dhcp6, ok_ntp)
     println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra && ok_dhcp6 && ok_ntp { "PASS" } else { "FAIL" })
 }

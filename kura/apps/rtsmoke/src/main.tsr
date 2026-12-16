@@ -417,8 +417,11 @@ fn ntp() {
     let (syncs, from, off, delay, stratum) = kura_rt.netclient.ntp_status()
     println("RTSMOKE: ntp syncs {} from {}:{} offset {} ms delay {} us stratum {}", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum)
     let host = kura_rt.ip.v4([10u8, 0u8, 2u8, 2u8])
-    // RTC は秒の単位なので、ずれは 1 秒未満のはず
-    check("ntp clock synced with the host at boot", syncs >= 1 && from == (host, 47124u16) && off > -1500000000 && off < 1500000000 && stratum == 1u8 && delay >= 0 && delay < 1000000000)
+    // 起動時のずれ（RTC は秒の単位で、エミュレータの時計は遅れることもある）を補正した後は、問い合わせ直してもほとんどずれない
+    let again = kura_rt.netclient.ntp_query(host, 47124u16, 3000000000)
+    let resid = match &again { Ok(s) => s.offset_ns, Err(_) => 1000000000000 }
+    println("RTSMOKE: ntp after sync offset {} us", resid / 1000)
+    check("ntp clock synced with the host at boot", syncs >= 1 && from == (host, 47124u16) && off > -30000000000 && off < 30000000000 && stratum == 1u8 && delay >= 0 && delay < 1000000000 && resid > -500000000 && resid < 500000000)
     let before = kura_rt.sys.clock_offset()
     match kura_rt.netclient.ntp_query(host, 47125u16, 3000000000) {
         Ok(s) => { println("RTSMOKE: ntp skewed server offset {} ms", s.offset_ns / 1000000); check("ntp measures a server 100 s ahead (not applied)", s.offset_ns > 99000000000 && s.offset_ns < 101000000000 && kura_rt.sys.clock_offset() == before) }
