@@ -29,6 +29,8 @@ const CAP_AUDIT_Q: u64 = server.S_POLICY_CAPS + 5
 /// /tmp（書込み領域）の読み書きの権と、読むだけの権
 const CAP_TMP: u64 = server.S_POLICY_CAPS + 6
 const CAP_TMP_RO: u64 = server.S_POLICY_CAPS + 7
+/// 監査ログを読める権（badge に AUDIT_BADGE_READ）
+const CAP_AUDIT_RD: u64 = server.S_POLICY_CAPS + 8
 
 static mut NEXT: u64 = server.S_FREE
 /// T-12 で CPU 用に写そうとする位置（写せないことを確かめる）
@@ -362,6 +364,49 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(kura_abi.error_name(egone))
     io.puts("\n")
     result("FR-24", wrote && ro_read && denied && limits, "writable /tmp in the file server, /srv/www stays read-only")
+
+    // FR-27：監査ログの読出し。読出しの権のない badge は PermissionDenied（その拒否も記録される）、権があれば
+    // 記録と直前の鎖が返り、鎖を計算し直すと合う（最初の記録の直前の鎖は boot id から決まる）
+    let pd0 = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    let dr = sys.call(CAP_AUDIT_Q, kura_abi.AUDIT_READ, 2, [1, 8, 0, 0])
+    let pd1 = audit_count(kura_abi.AUD_PERMISSION_DENIED)
+    let ar = sys.call(CAP_AUDIT_RD, kura_abi.AUDIT_READ, 2, [1, 8, 0, 0])
+    let cnt = ar.mr(1)
+    let mut buf: [432]u8 = [0; 432]
+    let mut bi2: u64 = 0
+    while bi2 < 48 + 8 * 48 && bi2 < 432 { buf[bi2 as usize] = sys.get_byte(bi2); bi2 += 1 }
+    let mut seed: [16]u8 = [0; 16]
+    let tag = "KURAAUD1".as_bytes()
+    let mut si: usize = 0
+    while si < 8 { seed[si] = tag[si]; seed[8 + si] = buf[si]; si += 1 }
+    let mut chain = kura_crypto.sha256.hash(&seed)
+    let mut prev_ok = ar.mr(2) == 1
+    si = 0
+    while si < 32 { if buf[16 + si] != chain[si] { prev_ok = false }; si += 1 }
+    let mut ci: u64 = 0
+    let mut seq_ok = true
+    while ci < cnt {
+        let at = (48 + ci * 48) as usize
+        let mut rec: [80]u8 = [0; 80]
+        si = 0
+        while si < 32 { rec[si] = chain[si]; si += 1 }
+        si = 0
+        while si < 48 { rec[32 + si] = buf[at + si]; si += 1 }
+        if buf[at] as u64 != ci + 1 { seq_ok = false }
+        chain = kura_crypto.sha256.hash(&rec)
+        ci += 1
+    }
+    io.puts("KTEST: FR-27 audit read: without the read right ")
+    io.puts(kura_abi.error_name(dr.mr(0)))
+    io.puts(", with it ")
+    io.puts(kura_abi.error_name(ar.mr(0)))
+    io.puts(", records ")
+    io.dec(cnt)
+    io.puts(" of ")
+    io.dec(ar.mr(3))
+    io.puts("\n")
+    result("FR-27", dr.mr(0) == kura_abi.E_PERMISSION_DENIED && pd1 > pd0 && ar.mr(0) == kura_abi.OK && cnt == 8 && prev_ok && seq_ok,
+        "audit log read with the read right only, hash chain recomputed")
 
     // 鍵管理：鍵を外に出さずに処理だけを代行する
     let n = sys.put_bytes("hello".as_bytes())

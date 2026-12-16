@@ -75,4 +75,6 @@ caps = [
   # 書込み領域 /tmp（ディレクトリ 2）：読み書きの権と、読むだけの権（FR-24 の試験）
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3002 },
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1002 },
+  # 監査ログの読出しの権（FR-27。badge の 1 << 20）
+  { to = "audit", kind = "endpoint", rights = "W", badge = 0x100062 },
 ]

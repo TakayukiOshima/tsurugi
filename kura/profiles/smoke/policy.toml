@@ -13,6 +13,8 @@ caps = []
 [[server]]
 name = "rtsmoke"
 image = "rtsmoke.elf"
+# 監査ログを読める（FR-27、kura_rt.audit）
+audit_read = true
 priority = 100
 budget_us = 9000
 period_us = 10000

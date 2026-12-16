@@ -5,7 +5,7 @@ version = 1
 name = "kura_abi"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/rt/../abi"
-sha256 = "3790c5ba0a6c9876b5978780d00327058c31e0cddf3c73760d705c1fe671c927"
+sha256 = "a3956572afc548d4ac2ebc982b7de767d6d7eb9388255f4450c9bb3f16006976"
 dependencies = []
 
 [[package]]

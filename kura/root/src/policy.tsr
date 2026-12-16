@@ -29,6 +29,8 @@ pub struct Server {
     pub restart_always: bool
     pub initrd: bool
     pub audit_ring: bool
+    /// 監査ログを読める（S_AUDIT の badge に AUDIT_BADGE_READ を付ける、FR-27）
+    pub audit_read: bool
     pub test_privileges: bool
     /// デバイスを直接扱うサーバ（自分の VSpace、DMA 用の Untyped、デバイス Untyped を渡す）
     pub devices: bool
@@ -49,7 +51,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, heap_mib: 0, stack_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, test_privileges: false, devices: false, driver: false, spawn_mib: 0, threads: 0,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, audit_read: false, test_privileges: false, devices: false, driver: false, spawn_mib: 0, threads: 0,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
 }
@@ -234,6 +236,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 if eq(k, "passive") { s.passive = x }
                 else if eq(k, "initrd") { s.initrd = x }
                 else if eq(k, "audit_ring") { s.audit_ring = x }
+                else if eq(k, "audit_read") { s.audit_read = x }
                 else if eq(k, "test_privileges") { s.test_privileges = x }
                 else if eq(k, "devices") { s.devices = x }
                 else if eq(k, "driver") { s.driver = x }

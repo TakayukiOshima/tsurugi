@@ -408,7 +408,11 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     check(inv.copy(cn, server.S_SERVICE, ROOT_CN, slot_service(i), kura_abi.R_READ), "copy service endpoint")
     check(inv.move_cap(cn, server.S_REPLY, ROOT_CN, reply), "move reply")
     match find_server(ps, n, "audit".as_bytes()) {
-        Some(a) => if a != i { check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, i + 1), "mint audit cap") }
+        Some(a) => if a != i {
+            // badge はサーバの番号 + 1。audit_read のサーバには監査ログの読出しの権も付ける（FR-27）
+            let rd = if p.audit_read { kura_abi.AUDIT_BADGE_READ } else { 0 }
+            check(inv.mint(cn, server.S_AUDIT, ROOT_CN, slot_service(a), kura_abi.R_WRITE, (i + 1) | rd), "mint audit cap")
+        }
         None => {}
     }
     if needs_dma {

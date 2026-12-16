@@ -374,6 +374,7 @@ fn main() {
     udp_fragments()
     dhcp()
     ntp()
+    audit_test()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
@@ -576,6 +577,45 @@ fn pattern(seed: u64, n: usize) -> Vec[u8] {
     v
 }
 
+/// 監査ログ（FR-27）：policy の audit_read で読み出し、鎖を確かめ、ファイルに書き出す。書き換えたファイルは確かめで見つかる
+fn audit_test() {
+    let b = kura_rt.audit.read(1)
+    let (n, total) = match &b { Ok(b) => (b.records.len() as u64, b.total), Err(_) => (0, 0) }
+    println("RTSMOKE: audit records {} of {} (verified)", n, total)
+    check("audit: read the log from the audit server and verify its hash chain", n > 0 && total >= n)
+    let t = std.fs.read_to_string("/sys/kura/audit/log").unwrap_or(String.new())
+    let v = kura_rt.audit.verify_text(t.as_str())
+    check("audit: /sys/kura/audit/log verifies", match &v { Ok(v) => v.records > 0 && v.boots == 1, Err(_) => false })
+    let _ = std.fs.create_dir_all("/tmp")
+    let _ = std.fs.remove_file("/tmp/audit.log")
+    let n1 = kura_rt.audit.export("/tmp/audit.log").unwrap_or(0)
+    // 新しい記録を作る（このサーバからの事象）
+    kura_libos.sys.nbsend(kura_libos.server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_UNSUPPORTED_SYSCALL, 0x5a, 1, 0])
+    let mut n2 = 0u64
+    let mut tries = 0
+    while n2 == 0 && tries < 50 { n2 = kura_rt.audit.export("/tmp/audit.log").unwrap_or(0); tries += 1 }
+    let text = std.fs.read_to_string("/tmp/audit.log").unwrap_or(String.new())
+    let vv = kura_rt.audit.verify_text(text.as_str())
+    println("RTSMOKE: audit export {} then {} records", n1, n2)
+    check("audit: export appends only the new records", n1 > 0 && n2 > 0 && match &vv { Ok(v) => v.records == n1 + n2 && v.boots == 1, Err(_) => false }
+        && text.contains(" 6 90 1 "))
+    // 2 行目（最初の記録か P 行の次）の時刻を 1 桁変える → その行で合わない
+    let lines: Vec[&str] = text.split("\n").collect()
+    let mut bad = String.new()
+    let mut changed = 0u64
+    for (k, l) in lines.iter().enumerate() {
+        if changed == 0 && l.starts_with("R ") {
+            let f: Vec[&str] = l.split(" ").collect()
+            let mut m = Vec[String].new()
+            for (j, x) in f.iter().enumerate() { m.push(if j == 2 { format("{}1", x) } else { String.from(*x) }) }
+            bad.push_str(m.join(" ").as_str())
+            changed = k as u64 + 1
+        } else { bad.push_str(*l) }
+        if k + 1 < lines.len() { bad.push_str("\n") }
+    }
+    check("audit: a changed record is found", changed > 0 && kura_rt.audit.verify_text(bad.as_str()).err() == Some(changed))
+}
+
 /// 永続ストレージ（virtio-blk）：起動の回数を数え、前の起動で書いたものが残っていることを確かめてから、この起動の分を書く。
 /// 大きなファイルを何度も書き直すので、ディスクが小さいと（tools/kura.py persist）途中で領域の切り替えが起きる
 fn persist() {
@@ -594,6 +634,8 @@ fn persist() {
         check("persist: moved out of /tmp", std.fs.read_to_string("/data/persist/from-tmp.txt").unwrap_or(String.new()) == format("t{}", prev))
         check("persist: initrd file overwritten", std.fs.read_to_string("/etc/hello.txt").unwrap_or(String.new()) == format("Kura persisted {}", prev))
         check("persist: initrd file removed", !std.fs.exists("/etc/delete-me.txt"))
+        let a = std.fs.read_to_string("/data/persist/audit.log").unwrap_or(String.new())
+        check("persist: audit log exported by every boot", match kura_rt.audit.verify_text(a.as_str()) { Ok(v) => v.boots == prev && v.records > 0, Err(_) => false })
     }
     let mut ok = std.fs.create_dir_all(d).is_ok()
     // 書き直し（最後のものだけが残る）
@@ -612,6 +654,8 @@ fn persist() {
     ok = ok && std.fs.write("/tmp/t.txt", format("t{}", boot).as_str()).is_ok() && std.fs.rename("/tmp/t.txt", "/data/persist/from-tmp.txt").is_ok()
     ok = ok && std.fs.write("/etc/hello.txt", format("Kura persisted {}", boot).as_str()).is_ok()
     if boot == 1 { ok = ok && std.fs.remove_file("/etc/delete-me.txt").is_ok() }
+    // 監査ログを永続ストアに書き足す（FR-27。起動ごとに B 行から）
+    ok = ok && kura_rt.audit.export("/data/persist/audit.log").is_ok()
     ok = ok && std.fs.write("/data/persist/boot", format("{}", boot).as_str()).is_ok()
     kura_rt.store.sync()
     check("persist: writes", ok)

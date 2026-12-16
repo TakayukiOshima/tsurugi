@@ -1,0 +1,328 @@
+//! 監査ログの読出し・書出し・検証（FR-27）。
+//!
+//! 監査サーバ（servers/audit）は記録をハッシュ鎖でつなぎ、直近の記録を保持する。policy で `audit_read = true` のサーバは
+//! それを読み出せる（`read`）。読むたびに鎖を計算し直し、合わなければ IntegrityError にする。
+//! `export` は新しい記録を永続ストアのファイルに行として書き足し（電源を切っても残る）、`verify_text` はそのファイルを
+//! 鎖ごと確かめる。`/sys/kura/audit/log` を読むと、今保持している記録が同じ形式で得られる。
+//!
+//! 形式（1 行 1 項目）：
+//!   B <boot id 16 桁> <起動時の UNIX 秒>         起動ごとの鎖の始まり（anchor = SHA-256("KURAAUD1" ‖ boot id)）
+//!   P <鎖 64 桁>                                 これより前の記録が書き出す前に失われた（保持の数を超えた）。次の記録の直前の鎖
+//!   R <seq> <ns> <送り元> <種別> <a> <b> <鎖 64 桁> <種別の名前>
+
+use kura_libos.{sys, server}
+use kura_abi
+use kura_crypto.sha256
+
+pub struct Record {
+    pub seq: u64
+    pub time_ns: u64
+    pub src: u64
+    pub kind: u64
+    pub a: u64
+    pub b: u64
+    pub chain: [32]u8
+}
+
+/// 読み出した記録。prev は最初の記録の直前の鎖（first が 1 なら anchor）
+pub struct Batch {
+    pub boot_id: u64
+    pub boot_wall: u64
+    pub prev: [32]u8
+    pub first: u64
+    pub total: u64
+    pub records: Vec[Record]
+}
+
+pub fn kind_name(k: u64) -> &'static str {
+    match k {
+        kura_abi.AUD_PERMISSION_DENIED => "PermissionDenied",
+        kura_abi.AUD_CAP_GRANT => "CapGrant",
+        kura_abi.AUD_CAP_REVOKE => "CapRevoke",
+        kura_abi.AUD_PROCESS_START => "ProcessStart",
+        kura_abi.AUD_PROCESS_FAULT => "ProcessFault",
+        kura_abi.AUD_UNSUPPORTED_SYSCALL => "UnsupportedSyscall",
+        kura_abi.AUD_WX_REMAP => "WxRemap",
+        _ => "Other",
+    }
+}
+
+fn put64(b: &mut Vec[u8], v: u64) {
+    let mut i: u64 = 0
+    while i < 8 { b.push((v >> (8 * i)) as u8); i += 1 }
+}
+
+/// 起動ごとの鎖の始まり
+pub fn anchor(boot_id: u64) -> [32]u8 {
+    let mut s = Vec[u8].new()
+    s.extend_from_slice("KURAAUD1".as_bytes())
+    put64(&mut s, boot_id)
+    sha256.hash(s.as_slice())
+}
+
+/// 直前の鎖と記録から次の鎖
+pub fn next_chain(prev: &[32]u8, seq: u64, time_ns: u64, src: u64, kind: u64, a: u64, b: u64) -> [32]u8 {
+    let mut s = Vec[u8].new()
+    s.extend_from_slice(prev)
+    for w in [seq, time_ns, src, kind, a, b].iter() { put64(&mut s, *w) }
+    sha256.hash(s.as_slice())
+}
+
+fn le64(b: &[]u8, at: usize) -> u64 {
+    let mut v: u64 = 0
+    let mut i: usize = 0
+    while i < 8 { v = v | ((b[at + i] as u64) << (8 * i as u64)); i += 1 }
+    v
+}
+
+/// 監査サーバから from 番以降を読む（読める分すべて）。鎖が合わなければ Err(E_INTEGRITY)、権がなければ Err(E_PERMISSION_DENIED)
+pub fn read(from: u64) -> Result[Batch, u64] {
+    let mut out = Batch { boot_id: 0, boot_wall: 0, prev: [0; 32], first: 0, total: 0, records: Vec.new() }
+    let mut next = if from == 0 { 1 } else { from }
+    let mut chain: [32]u8 = [0; 32]
+    let mut started = false
+    loop {
+        let r = sys.call(server.S_AUDIT, kura_abi.AUDIT_READ, 2, [next, 64, 0, 0])
+        if r.err() != kura_abi.OK { return Err(r.err()) }
+        if r.mr(0) != kura_abi.OK { return Err(r.mr(0)) }
+        let cnt = r.mr(1)
+        let first = r.mr(2)
+        let nb = 48 + cnt * 48
+        let mut b = Vec[u8].new()
+        let mut i: u64 = 0
+        while i < nb { b.push(sys.get_byte(i)); i += 1 }
+        let mut prev: [32]u8 = [0; 32]
+        let mut k: usize = 0
+        while k < 32 { prev[k] = b[16 + k]; k += 1 }
+        if !started {
+            out.boot_id = le64(b.as_slice(), 0)
+            out.boot_wall = le64(b.as_slice(), 8)
+            out.first = first
+            out.prev = prev
+            chain = prev
+            // 最初の記録が 1 番なら、直前の鎖は boot id から決まる
+            if first == 1 && prev != anchor(out.boot_id) { return Err(kura_abi.E_INTEGRITY) }
+            started = true
+        } else if first != next || prev != chain {
+            // 読む間に古い記録が保持の数を超えて消えた
+            return Err(kura_abi.E_INTEGRITY)
+        }
+        out.total = r.mr(3)
+        let mut j: u64 = 0
+        while j < cnt {
+            let at = (48 + j * 48) as usize
+            let rec = Record {
+                seq: le64(b.as_slice(), at), time_ns: le64(b.as_slice(), at + 8), src: le64(b.as_slice(), at + 16),
+                kind: le64(b.as_slice(), at + 24), a: le64(b.as_slice(), at + 32), b: le64(b.as_slice(), at + 40), chain: [0; 32],
+            }
+            if rec.seq != first + j { return Err(kura_abi.E_INTEGRITY) }
+            chain = next_chain(&chain, rec.seq, rec.time_ns, rec.src, rec.kind, rec.a, rec.b)
+            let mut rr = rec
+            rr.chain = chain
+            out.records.push(rr)
+            j += 1
+        }
+        if cnt == 0 || first + cnt > out.total { break }
+        next = first + cnt
+    }
+    Ok(out)
+}
+
+fn hex(b: &[]u8) -> String {
+    let d = "0123456789abcdef".as_bytes()
+    let mut s = String.new()
+    for x in b.iter() { s.push(d[(*x >> 4) as usize] as char); s.push(d[(*x & 15) as usize] as char) }
+    s
+}
+
+fn unhex(s: &str) -> Option[Vec[u8]] {
+    let b = s.as_bytes()
+    if b.len() % 2 != 0 { return None }
+    let mut out = Vec[u8].new()
+    let mut i: usize = 0
+    while i < b.len() {
+        let mut v: u8 = 0
+        for c in [b[i], b[i + 1]].iter() {
+            let n = if *c >= 48 && *c <= 57 { *c - 48 } else if *c >= 97 && *c <= 102 { *c - 87 } else { return None }
+            v = v * 16 + n
+        }
+        out.push(v)
+        i += 2
+    }
+    Some(out)
+}
+
+fn chain_of(s: &str) -> Option[[32]u8] {
+    let v = match unhex(s) { Some(v) => v, None => return None }
+    if v.len() != 32 { return None }
+    let mut c: [32]u8 = [0; 32]
+    let mut i: usize = 0
+    while i < 32 { c[i] = v[i]; i += 1 }
+    Some(c)
+}
+
+pub fn boot_line(boot_id: u64, wall: u64) -> String {
+    let mut id = Vec[u8].new()
+    let mut i: u64 = 0
+    while i < 8 { id.push((boot_id >> (56 - 8 * i)) as u8); i += 1 }
+    format("B {} {}\n", hex(id.as_slice()), wall)
+}
+
+pub fn record_line(r: &Record) -> String {
+    format("R {} {} {} {} {} {} {} {}\n", r.seq, r.time_ns, r.src, r.kind, r.a, r.b, hex(&r.chain), kind_name(r.kind))
+}
+
+/// 読み出した記録を書出しの形式にする（B 行から。最初が 1 番でなければ P 行を付ける）
+pub fn text_of(b: &Batch) -> String {
+    let mut s = boot_line(b.boot_id, b.boot_wall)
+    if b.first != 1 { s.push_str(format("P {}\n", hex(&b.prev)).as_str()) }
+    for r in b.records.iter() { s.push_str(record_line(r).as_str()) }
+    s
+}
+
+/// 今保持している記録（/sys/kura/audit/log の中身）
+pub fn text() -> Option[String] {
+    match read(1) { Ok(b) => Some(text_of(&b)), Err(_) => None }
+}
+
+/// 確かめた結果：記録の数、起動の数（B 行）、失われた所の数（P 行）
+pub struct Verified {
+    pub records: u64
+    pub boots: u64
+    pub gaps: u64
+    /// 最後の B 行の boot id と、最後の記録の番号・鎖
+    pub boot_id: u64
+    pub last_seq: u64
+    pub last_chain: [32]u8
+}
+
+/// 書き出した監査ログを鎖ごと確かめる。合わなければ Err(行番号（1 から）)
+pub fn verify_text(t: &str) -> Result[Verified, u64] {
+    let mut v = Verified { records: 0, boots: 0, gaps: 0, boot_id: 0, last_seq: 0, last_chain: [0; 32] }
+    let mut chain: [32]u8 = [0; 32]
+    // 次に来るはずの番号（0 は P 行の後で、どれでもよい）
+    let mut expect: u64 = 0
+    let mut in_boot = false
+    let mut ln: u64 = 0
+    for line in t.split("\n") {
+        ln += 1
+        if line.len() == 0 { continue }
+        let f: Vec[&str] = line.split(" ").collect()
+        if f[0] == "B" {
+            if f.len() != 3 { return Err(ln) }
+            let id = match unhex(f[1]) { Some(x) => x, None => return Err(ln) }
+            if id.len() != 8 { return Err(ln) }
+            let mut bid: u64 = 0
+            for x in id.iter() { bid = (bid << 8) | *x as u64 }
+            v.boot_id = bid
+            v.boots += 1
+            chain = anchor(bid)
+            expect = 1
+            in_boot = true
+        } else if f[0] == "P" {
+            if !in_boot || f.len() != 2 { return Err(ln) }
+            chain = match chain_of(f[1]) { Some(c) => c, None => return Err(ln) }
+            expect = 0
+            v.gaps += 1
+        } else if f[0] == "R" {
+            if !in_boot || f.len() < 8 { return Err(ln) }
+            let mut w: [6]u64 = [0; 6]
+            let mut i: usize = 0
+            while i < 6 { w[i] = match f[1 + i].parse[u64]() { Ok(x) => x, Err(_) => return Err(ln) }; i += 1 }
+            if expect != 0 && w[0] != expect { return Err(ln) }
+            let c = next_chain(&chain, w[0], w[1], w[2], w[3], w[4], w[5])
+            let given = match chain_of(f[7]) { Some(x) => x, None => return Err(ln) }
+            if c != given { return Err(ln) }
+            chain = c
+            expect = w[0] + 1
+            v.records += 1
+            v.last_seq = w[0]
+            v.last_chain = c
+        } else { return Err(ln) }
+    }
+    Ok(v)
+}
+
+/// 新しい記録を path のファイルに書き足す（なければ作る）。書き足した記録の数。
+/// ファイルがすでに確かめられないもの・同じ起動の続きが鎖でつながらないものは Err
+pub fn export(path: &str) -> Result[u64, String] {
+    let old = std.fs.read_to_string(path).unwrap_or(String.new())
+    let v = match verify_text(old.as_str()) { Ok(v) => v, Err(l) => return Err(format("{}: line {} does not verify", path, l)) }
+    // 同じ起動の続きかを boot id で決める（読むのは 1 件だけ）
+    let probe = match read_from_probe() { Ok(x) => x, Err(e) => return Err(format("audit read: {}", kura_abi.error_name(e))) }
+    let same = v.boots > 0 && v.boot_id == probe
+    let from = if same { v.last_seq + 1 } else { 1 }
+    let b = match read(from) { Ok(b) => b, Err(e) => return Err(format("audit read: {}", kura_abi.error_name(e))) }
+    let mut add = String.new()
+    if !same { add.push_str(boot_line(b.boot_id, b.boot_wall).as_str()) }
+    if b.first != from || (!same && b.first != 1) {
+        add.push_str(format("P {}\n", hex(&b.prev)).as_str())
+    } else if same && v.last_seq > 0 && b.prev != v.last_chain {
+        return Err(String.from("the audit log does not continue the exported chain"))
+    }
+    for r in b.records.iter() { add.push_str(record_line(r).as_str()) }
+    if add.len() == 0 { return Ok(0) }
+    let mut all = old
+    all.push_str(add.as_str())
+    match std.fs.write(path, all.as_str()) {
+        Ok(_) => Ok(b.records.len() as u64),
+        Err(_) => Err(format("{}: cannot write", path)),
+    }
+}
+
+/// 今の起動の boot id（記録を読まずに得る）
+fn read_from_probe() -> Result[u64, u64] {
+    let r = sys.call(server.S_AUDIT, kura_abi.AUDIT_READ, 2, [0xFFFF_FFFF_FFFF, 0, 0, 0])
+    if r.err() != kura_abi.OK { return Err(r.err()) }
+    if r.mr(0) != kura_abi.OK { return Err(r.mr(0)) }
+    let mut b: [8]u8 = [0; 8]
+    let mut i: u64 = 0
+    while i < 8 { b[i as usize] = sys.get_byte(i); i += 1 }
+    Ok(le64(&b, 0))
+}
+
+fn test_record(prev: &[32]u8, seq: u64, kind: u64) -> Record {
+    let c = next_chain(prev, seq, 1000 * seq, 7, kind, seq * 3, 0)
+    Record { seq: seq, time_ns: 1000 * seq, src: 7, kind: kind, a: seq * 3, b: 0, chain: c }
+}
+
+@test
+fn audit_text_round_trip() {
+    let id: u64 = 0x0123_4567_89ab_cdef
+    let mut prev = anchor(id)
+    let mut t = boot_line(id, 1_800_000_000)
+    let mut i: u64 = 1
+    while i <= 5 { let r = test_record(&prev, i, i % 7); prev = r.chain; t.push_str(record_line(&r).as_str()); i += 1 }
+    // 次の起動（P 行から：最初の 10 件は失われた）
+    let id2: u64 = 42
+    let start = next_chain(&anchor(id2), 10, 1, 1, 1, 1, 1)
+    t.push_str(boot_line(id2, 1_800_000_100).as_str())
+    t.push_str(format("P {}\n", hex(&start)).as_str())
+    let r11 = test_record(&start, 11, 1)
+    t.push_str(record_line(&r11).as_str())
+    let v = verify_text(t.as_str()).unwrap()
+    assert(v.records == 6 && v.boots == 2 && v.gaps == 1 && v.boot_id == 42 && v.last_seq == 11 && v.last_chain == r11.chain)
+}
+
+@test
+fn audit_text_detects_changes() {
+    let id: u64 = 99
+    let mut prev = anchor(id)
+    let mut t = boot_line(id, 0)
+    let mut i: u64 = 1
+    while i <= 4 { let r = test_record(&prev, i, 1); prev = r.chain; t.push_str(record_line(&r).as_str()); i += 1 }
+    assert(verify_text(t.as_str()).is_ok())
+    // 記録の中身を変える（a を 6 から 7 に）→ その行で合わない
+    let changed = t.replace("R 2 2000 7 1 6 0", "R 2 2000 7 1 7 0")
+    assert(changed != t && verify_text(changed.as_str()).err() == Some(3))
+    // 行を消す → 番号が飛ぶ
+    let lines: Vec[&str] = t.split("\n").collect()
+    let mut dropped = String.new()
+    for (k, l) in lines.iter().enumerate() { if k != 2 && l.len() > 0 { dropped.push_str(*l); dropped.push_str("\n") } }
+    assert(verify_text(dropped.as_str()).err() == Some(3))
+    // 別の boot id の B 行に差し替える → 最初の記録で合わない
+    let other = t.replace(boot_line(id, 0).as_str(), boot_line(100, 0).as_str())
+    assert(verify_text(other.as_str()).err() == Some(2))
+    // B 行のない記録は受け付けない
+    assert(verify_text(lines[1]).is_err())
+}

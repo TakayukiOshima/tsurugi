@@ -302,6 +302,12 @@ pub const KEYS_RANDOM: u64 = 0x301
 pub const AUDIT_EVENT: u64 = 0x400
 /// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
 pub const AUDIT_QUERY: u64 = 0x401
+/// 監査ログの読出し（FR-27）：MR0 = 最初の番号、MR1 = 最大件数。返り値 MR0 = 結果、MR1 = 件数、MR2 = 最初の番号、
+/// MR3 = 記録の総数。バイト列は boot id・起動時の UNIX 秒・最初の記録の直前の鎖（32）・記録 48 バイトずつ。
+/// badge に AUDIT_BADGE_READ がなければ PermissionDenied
+pub const AUDIT_READ: u64 = 0x402
+/// 監査サーバの badge：読出しの権（policy の audit_read = true か、caps の badge に付ける）
+pub const AUDIT_BADGE_READ: u64 = 1 << 20
 /// 試験用ドライバ（servers/drv）：応答と、意図的な異常終了
 pub const DRV_PING: u64 = 0x700
 pub const DRV_CRASH: u64 = 0x701
