@@ -7,7 +7,7 @@
 UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
-                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www）  ├ net（待受権の管理）
+                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www・書込み領域 /tmp）  ├ net（待受権の管理）
                   ├ keys（鍵の代行処理・乱数）     ├ drv（再起動の試験用）    └ ktest（結合テスト）
 ```
 
@@ -120,6 +120,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-05 | ドライバの強制終了 | 合格（root task が 約 3 ms で再起動、通信再開まで 約 8〜13 ms。NR-01 の 1 秒以内） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
+| FR-24 | 書込み領域 /tmp | 合格（作る・ページをまたいで書く・穴は 0・読み直す・消すと FailedLookup。読むだけの権では作れず書けない（PermissionDenied）、/srv/www は書くために開けない（IllegalOperation）、/tmp の権で /srv/www へは出られない、1 ファイル 256 KiB を超えると NotEnoughMemory） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`）。ローダ自身も、署名のない・登録していない鍵の・改ざんしたものはファームウェアが実行しない（`secureboot`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
@@ -155,7 +156,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk・NVMe のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe は virtio-blk がないときに使う（`KURA_DISK_IF=nvme` で QEMU のディスクを NVMe にする） |
 | FR-23 | ○ | TCP/IP スタックはアプリのサーバの中（kura_rt）：IPv4・IPv6（近隣探索・SLAAC・DAD・RDNSS・DHCPv4・DHCPv6）、UDP、TCP（NewReno・SACK・窓のスケール・タイムスタンプ・遅延 ACK・ペーシング）、IP の断片化と再構成、DNS。デバイスサーバはフレームの出し入れ、net サーバは待受権の管理 |
-| FR-24 | △ | 改ざん検知付きの読取専用ルート FS（署名済み initrd）。書込み領域・tmpfs はない |
+| FR-24 | ○ | 改ざん検知付きの読取専用ルート FS（署名済み initrd の /srv/www）と、メモリ上の書込み領域（tmpfs の /tmp）。どちらもファイルサーバ（`servers/fs`）が公開し、ディレクトリと権限は Endpoint の badge で渡す（下位 12 ビットがディレクトリ番号：1 = /srv/www、2 = /tmp。ビット 12 が読取、ビット 13 が書込）。/tmp はフラットな名前空間で、開くときのフラグ（`FS_O_CREATE`・`FS_O_TRUNC`・`FS_O_WRITE`）・`FS_WRITE`（途中の穴は 0）・`FS_UNLINK` があり、作る・書く・消すには書込権が要る（ない badge は PermissionDenied で監査に記録）。容量はサーバのメモリの 256 KiB（4 KiB のページ 64 個、ファイル 16 個、1 ファイル 256 KiB まで、超えると NotEnoughMemory）。/srv/www は書くために開けない（IllegalOperation）。/tmp の中身はファイルサーバの再起動・電源断で消える（残すデータは kura_rt の暗号化ストア、FR-19 相当） |
 | FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。pthread も動く：clone（CLONE_VM \| CLONE_THREAD）でスレッドごとに TCB・SchedContext・Reply を作ってコアに割り振り、futex（WAIT/WAKE・BITSET・REQUEUE、期限つき）は親が待ち行列を持つ。CLONE_CHILD_CLEARTID・set_tid_address・gettid もあり、終わったスレッドの欄は使い直す（1 プロセス 32 スレッドまで）。シグナルも届く：rt_sigaction・rt_sigprocmask・kill・tgkill・sigaltstack・rt_sigsuspend・alarm・setitimer。syscall の区切りでスレッドを止め、文脈をすべて読んで（カーネルの `L_TCB_READ_CONTEXT`）Linux と同じ形の rt_sigframe を積み、rt_sigreturn で戻す。待っている syscall は EINTR か SA_RESTART でやり直し、フォールトは handler があれば SIGSEGV・SIGILL・SIGFPE になる（pthread_cancel・abort・siglongjmp も動く）。子プロセスも起こせる：clone(CLONE_VM \| CLONE_VFORK)・vfork の子は execve まで親の空間で動くスレッドとして扱い（fd の表・シグナルの扱いは自分の写し）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・system・popen の形）。子は親と同じサンドボックスを受け継ぎ、パイプ（pipe・pipe2）はプロセスをまたいで使え、wait4・kill・FD_CLOEXEC もある。ふつうのプロセスの execve は、新しいプロセスが終わるのを待って同じ終了コードで終わる（区画が空いていなければ自分の区画を譲る）。fork もある：空いている区画に、親が写した Frame（ELF のページは同じ権限、スタック・ヒープ・mmap の 2 MiB ブロック）を同じ番地に作って中身を写し、呼んだスレッドの文脈を rax = 0 にして子を起こす（fd の表・シグナルの扱い・mask・CLONE_CHILD_SETTID/CLEARTID を受け継ぐ）。fork のあとの execve・waitpid も動く。動的リンクのプログラムも動く：PT_INTERP の ld.so をライブラリの領域に読み込んで始め、ld.so が mmap で写す共有ライブラリ（libc.so.6 など、dlopen も）は 4 KiB のページごとに権限（R・RW・RX、PROT_NONE、mprotect で変わる、W^X）を持つ。/lib・/lib64・/usr/lib は読むだけで開ける（kura.py は ld.so・libc.so.6・libm.so.6 を rootfs に置く）。io_uring もある：io_uring_setup がリングと SQE をゲストの無名の写像に取り（FEAT_SINGLE_MMAP）、io_uring_enter で SQE を受け取って、ふだんの syscall の処理で行う（NOP・READ・WRITE・READV・WRITEV・FSYNC・OPENAT・CLOSE・SEND・RECV・ACCEPT・CONNECT・POLL_ADD・POLL_REMOVE・TIMEOUT・TIMEOUT_REMOVE・ASYNC_CANCEL、IOSQE_IO_LINK・HARDLINK）。待つ操作は親が poll のたびに試し直し、完了は非同期に CQ に入る。GETEVENTS・EXT_ARG の期限・CQ があふれたときの取り置きもある |
 | FR-26 | ○ | RDRAND による乱数（鍵管理サーバ）。時刻は起動時に CMOS RTC から読み、SNTP（RFC 4330）で合わせる（kura_rt。サーバは `KURA_NTP` か DHCPv4・DHCPv6 で受け取ったもの、起動時と 1024 秒ごと。補正は子プロセスが引き継ぐ） |
 | FR-27 | △ | 監査ログの収集のみ |

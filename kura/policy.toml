@@ -72,4 +72,7 @@ caps = [
   { to = "drv",   kind = "endpoint", rights = "W", badge = 0 },
   { to = "root",  kind = "endpoint", rights = "W" },
   { to = "audit", kind = "endpoint", rights = "W", badge = 99 },
+  # 書込み領域 /tmp（ディレクトリ 2）：読み書きの権と、読むだけの権（FR-24 の試験）
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x3002 },
+  { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1002 },
 ]
