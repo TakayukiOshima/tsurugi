@@ -44,7 +44,7 @@ extern "C" fn kura_main(handoff: u64) {
     // FPU の初期状態を作っておく（新しいスレッドに渡す）
     // SAFETY: CR0/CR4 の設定後に fninit して退避するだけ
     gdt.init_core(0)
-    // ここからコアごとの領域（GS）が使える。起動処理はビッグカーネルロックを持って行い、AP はその後でスケジューラに入る
+    // ここからコアごとの領域（GS）が使える。起動処理はカーネルのロックを排他で持って行い、AP はその後でスケジューラに入る
     // SAFETY: 起動処理の中で一度だけ書く
     unsafe { smp.ON = true }
     smp.lock()

@@ -310,7 +310,7 @@ pub fn getc() -> Option[u8] {
     if r.rax == kura_abi.OK { Some(r.rdx as u8) } else { None }
 }
 
-/// カーネルのロックの統計（kura_abi.SYS_DEBUG_LOCKSTAT）
+/// カーネルのロックの統計（kura_abi.SYS_DEBUG_LOCKSTAT）。which：0 fast path の syscall、1 カーネルのロックを取った回数、2 待った回数、3 待った TSC の刻み、4 排他で取った回数、5 細かいロックで待った回数
 pub fn lock_stat(which: u64) -> u64 {
     let mut r = Regs.new(kura_abi.SYS_DEBUG_LOCKSTAT, which, 0)
     syscall(&mut r)

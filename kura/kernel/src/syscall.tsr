@@ -72,7 +72,7 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
     rp
 }
 
-/// ビッグカーネルロックを取らずに処理できる syscall か（fast path、smp.tsr の冒頭）
+/// カーネルのロックを取らずに処理できる syscall か（fast path、smp.tsr の冒頭）
 fn is_fast(num: u64) -> bool {
     num == kura_abi.SYS_DEBUG_PUTC || num == kura_abi.SYS_DEBUG_TIME || num == kura_abi.SYS_DEBUG_GETC ||
         num == kura_abi.SYS_DEBUG_WALLCLOCK || num == kura_abi.SYS_DEBUG_LOCKSTAT
@@ -112,7 +112,7 @@ fn fast_call(t: &mut types.Tcb, num: u64, now: u64) {
 
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）。
 /// fast path で済んだときは同じスレッドの TCB（仮想アドレス）を返し、entry.S はスケジューラを通さずそのまま戻る
-/// （ビッグカーネルロックは取っていない）。0 を返したときは kura_prepare_return を通る（ロックを持っている）
+/// （カーネルのロックは取っていない）。0 を返したときは kura_prepare_return を通る（ロックを持っている）
 @export
 extern "C" fn kura_syscall() -> u64 {
     let ci = this_core()

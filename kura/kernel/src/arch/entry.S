@@ -72,7 +72,7 @@ kura_syscall_entry:
     movq %gs:8, %rsp
     xorq %rbp, %rbp
     call kura_syscall
-    /* RAX != 0：fast path（ビッグカーネルロックを取らずに済んだ）。同じスレッドへそのまま戻る */
+    /* RAX != 0：fast path（カーネルのロックを取らずに済んだ）。同じスレッドへそのまま戻る */
     testq %rax, %rax
     jnz kura_resume_user
     jmp kura_return_to_user

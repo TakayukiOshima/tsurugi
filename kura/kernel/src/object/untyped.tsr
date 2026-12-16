@@ -115,7 +115,7 @@ fn retype_from(untyped_slot: u64, t: u64, size_bits: u64, dst_cnode: &Cap, dst_i
     i = 0
     while i < count {
         let pa = base + start + i * (1u64 << obj_bits)
-        // SAFETY: ビッグカーネルロックの内側
+        // SAFETY: カーネルのロックを排他で持つ内側
         let id = unsafe {
             NEXT_TCB_ID += 1
             NEXT_TCB_ID

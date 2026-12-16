@@ -22,7 +22,7 @@ fn flush_fpu(tp: u64) {
     let me = smp.this_core()
     let h = smp.fpu_holder(tp)
     if h < 64 && h != me { smp.sync(h) }
-    // SAFETY: ビッグカーネルロックの内側。このコアでは呼出し元が動いているので、ここに tp の内容は通常ない
+    // SAFETY: カーネルのロックを排他で持つ内側。このコアでは呼出し元が動いているので、ここに tp の内容は通常ない
     unsafe {
         if smp.FPU_OWNER[me as usize] == tp {
             cpu.fxsave(phys.va(tp + types.TCB_FPU_OFFSET))
@@ -378,7 +378,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             let cn = cte(extra[0]).cap.dup()
             let dst = match cspace.index(&cn, a1) { Ok(s) => s, Err(e) => return e }
             if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
-            // SAFETY: ビッグカーネルロックの内側
+            // SAFETY: カーネルのロックを排他で持つ内側
             if unsafe { cnode.IRQ_ISSUED[a0 as usize] } != 0 { return kura_abi.E_ILLEGAL_OPERATION }
             cte(dst).cap = Cap.new(kura_abi.OBJ_IRQ_HANDLER, kura_abi.R_ALL, 0, 0, a0)
             cdt.insert_child(slot, dst)

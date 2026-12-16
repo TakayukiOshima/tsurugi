@@ -3,7 +3,7 @@
 use kura_kernel.arch.cpu
 use kura_kernel.arch.smp
 
-/// コンソールのロック（ビッグカーネルロックを持たない syscall の fast path からも使うので、別に守る）。
+/// コンソールのロック（カーネルのロックを持たない syscall の fast path と、ロックを共有で持つ複数のコア からも使うので、別に守る）。
 /// 1 文字・1 回の読み出しの単位で取る（行の途中で他のコアの出力が混ざるのは、これまでと同じ）
 @align(64)
 static mut LOCK: u32 = 0

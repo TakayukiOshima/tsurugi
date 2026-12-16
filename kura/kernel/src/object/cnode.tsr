@@ -25,7 +25,7 @@ pub const REVOKE_BATCH: u64 = 1024
 pub static mut NOW: u64 = 0
 
 fn now() -> u64 {
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックを排他で持つ内側
     unsafe { NOW }
 }
 
@@ -67,7 +67,7 @@ pub fn stop_remote(tp: u64) {
 fn forget_fpu(tp: u64) {
     let mut i: u64 = 0
     while i < 64 {
-        // SAFETY: ビッグカーネルロックの内側
+        // SAFETY: カーネルのロックを排他で持つ内側
         unsafe { if smp.FPU_OWNER[i as usize] == tp { smp.FPU_OWNER[i as usize] = 0 } }
         i += 1
     }
@@ -103,7 +103,7 @@ fn finalize(slot: u64) {
             n.bound_tcb = 0
             let mut i: usize = 0
             while i < 256 {
-                // SAFETY: ビッグカーネルロックの内側
+                // SAFETY: カーネルのロックを排他で持つ内側
                 unsafe { if IRQ_NTFN[i] == obj { IRQ_NTFN[i] = 0 } }
                 i += 1
             }
@@ -163,7 +163,7 @@ pub fn delete_leaf(slot: u64) {
     if typ == kura_abi.OBJ_PAGE_TABLE { vspace.unmap_table(slot) }
     if typ == kura_abi.OBJ_IRQ_HANDLER {
         let v = (cte(slot).cap.w1 & 255) as usize
-        // SAFETY: ビッグカーネルロックの内側
+        // SAFETY: カーネルのロックを排他で持つ内側
         unsafe {
             IRQ_NTFN[v] = 0
             IRQ_ISSUED[v] = 0

@@ -24,7 +24,7 @@ pub static mut KERNEL_PML4: u64 = 0
 pub static mut ON_HW: bool = false
 /// 現在 CR3 に載っている VSpace（コアごと、smp.CURRENT_VSPACE）
 pub fn current() -> u64 {
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: このコアの欄（カーネルのロックの内側）
     unsafe { smp.CURRENT_VSPACE[smp.this_core() as usize] }
 }
 
@@ -49,7 +49,7 @@ pub fn asid_alloc(vs: u64) -> u64 {
     // 4095（iommu.IO_ASID）は IOSpace に写した Frame の印に使うので割り当てない
     let mut i: usize = 1
     while i < iommu.IO_ASID as usize {
-        // SAFETY: ビッグカーネルロックの内側
+        // SAFETY: カーネルのロックを排他で持つ内側
         unsafe {
             if ASIDS[i] == 0 {
                 ASIDS[i] = vs
@@ -102,7 +102,7 @@ fn next(table: u64, va: u64, level: u64) -> u64 {
 /// va の TLB を無効化する（この VSpace を CR3 に載せているコアだけ。他の VSpace は CR3 の切替えで消える）。
 /// 他のコアには同期の IPI を送り、カーネルに入って TLB を消し終えるまで待つ（shootdown）
 pub fn flush(pml4: u64, va: u64) {
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックを排他で持つ内側
     unsafe {
         if ON_HW && current() == pml4 {
             cpu.invlpg(va)

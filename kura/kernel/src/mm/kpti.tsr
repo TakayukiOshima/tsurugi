@@ -137,13 +137,13 @@ pub fn mirror(pml4_entry: u64, value: u64) {
 
 /// ユーザの TLB（PCID 1）を次の復帰で消すよう印を付ける
 pub fn note_flush() {
-    // SAFETY: ビッグカーネルロックの内側（コアごとの欄）
+    // SAFETY: カーネルのロックの内側（コアごとの欄）
     unsafe { smp.USER_FLUSH[smp.this_core() as usize] = true }
 }
 
 /// ユーザへ戻るときに CR3 へ書く値（KPTI が無効ならカーネル用の表そのもの）
 pub fn user_cr3(pml4: u64) -> u64 {
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックの内側（TRAMP_PML4・PCID は起動時に書かれ、USER_FLUSH はこのコアの欄）
     unsafe {
         if TRAMP_PML4 == 0 { return pml4 }
         if !PCID { return pml4 + 4096 }

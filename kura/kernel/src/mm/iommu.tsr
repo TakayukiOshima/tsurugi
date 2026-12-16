@@ -96,7 +96,7 @@ pub fn enabled() -> bool {
 }
 
 fn take() -> u64 {
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックを排他で持つ内側
     unsafe {
         if POOL_USED >= POOL_PAGES { return 0 }
         let pa = POOL_PA + POOL_USED * 4096
@@ -150,7 +150,7 @@ fn coherent() -> bool { mmio_rd64(REG_ECAP) & 1 == 1 }
 
 /// 待ち行列に記述子を 1 つ置く
 fn qi_submit(lo: u64, hi: u64) {
-    // SAFETY: ビッグカーネルロックの内側（起動時は単一コア）
+    // SAFETY: カーネルのロックを排他で持つ内側（起動時は単一コア）
     unsafe {
         let pa = QI_PA + QI_TAIL * 16
         phys.wr64(pa, lo)
@@ -347,7 +347,7 @@ pub fn msi_message(rid: u64, vector: u64, apic: u64) -> (u64, u64) {
 /// デバイス（リクエスタ ID rid = バス << 8 | デバイス << 3 | 機能）だけのドメイン。なければ作る（作れなければ None）
 pub fn device_domain(rid: u64) -> Option[u64] {
     if !enabled() || rid > 0xFFFF { return None }
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックを排他で持つ内側
     unsafe {
         let mut k: u64 = 1
         while k < NDOM { if DOM_RID[k as usize] == rid + 1 { return Some(k) }; k += 1 }
@@ -495,7 +495,7 @@ pub fn take_faults() -> u64 {
     }
     // FSTS の PFO・PPF などを消す
     mmio_wr32(REG_FSTS, mmio_rd32(REG_FSTS) & 0x7F)
-    // SAFETY: ビッグカーネルロックの内側
+    // SAFETY: カーネルのロックを排他で持つ内側
     unsafe {
         FAULTS_SEEN += n
         FAULTS_SEEN
