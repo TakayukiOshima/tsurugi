@@ -407,10 +407,11 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
 }
 
 /// 共有するもの：作業ディレクトリと、環境変数で渡したディレクトリ（読み書き）、環境変数で渡したファイル（読むだけ）
-/// 子に時計の補正を引き継ぐ（親が NTP で合わせていれば）
+/// 子に時計を引き継ぐ：補正を除いた UTC の基準（親と同じ時刻を見る）と、NTP で合わせた補正
 fn with_clock(env: &Vec[String]) -> Vec[String] {
     let mut e = env.clone()
     let off = kura_rt.sys.clock_offset()
+    if !e.iter().any(|x| x.starts_with("KURA_CLOCK_BASE_NS=")) { e.push(format("KURA_CLOCK_BASE_NS={}", kura_rt.sys.clock_base() - off)) }
     if off != 0 && !e.iter().any(|x| x.starts_with("KURA_CLOCK_OFFSET_NS=")) { e.push(format("KURA_CLOCK_OFFSET_NS={}", off)) }
     e
 }

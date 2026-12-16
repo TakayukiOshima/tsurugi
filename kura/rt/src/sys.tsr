@@ -76,6 +76,12 @@ static mut BOOT_UNIX: u64 = 0
 static mut BOOT_NS: u64 = 0
 // NTP で合わせた補正（ナノ秒。RTC の時刻に足す）。子プロセスは親の値を引き継ぐ
 static mut OFFSET_NS: i64 = 0
+// 子プロセス：親の「UTC − 単調な時計」（親と同じ時刻を見るため。RTC は秒の単位なので読み直すと親とずれる）
+static mut BASE_NS: i64 = 0
+static mut BASE_SET: bool = false
+
+/// UTC − 単調な時計（ナノ秒）。子プロセスに渡す
+pub fn clock_base() -> i64 { (tsr_clock_realtime_ns() as i64) - (sys.time_ns() as i64) }
 
 /// 時計の補正を設定する（NTP の結果を当てる）
 pub fn set_clock_offset(ns: i64) {
@@ -106,7 +112,10 @@ pub fn realtime_ns() -> u64 { tsr_clock_realtime_ns() }
 @export
 extern "C" fn tsr_clock_realtime_ns() -> u64 {
     // SAFETY: 起動時に書いた値を読むだけ
-    unsafe { ((BOOT_UNIX * 1000000000 + (sys.time_ns() - BOOT_NS)) as i64 + OFFSET_NS) as u64 }
+    unsafe {
+        if BASE_SET { return ((sys.time_ns() as i64) + BASE_NS + OFFSET_NS) as u64 }
+        ((BOOT_UNIX * 1000000000 + (sys.time_ns() - BOOT_NS)) as i64 + OFFSET_NS) as u64
+    }
 }
 
 // ---------------- 終了・パニック ----------------
@@ -208,6 +217,8 @@ pub fn init_child() {
         if e.starts_with("KURA_NET=") { net = true }
         // 親が NTP で合わせた時計の補正を引き継ぐ
         if e.starts_with("KURA_CLOCK_OFFSET_NS=") { match e.slice(21, e.len()).parse[i64]() { Ok(v) => set_clock_offset(v), Err(_) => {} } }
+        // 親の UTC の基準（補正を除いたもの）
+        if e.starts_with("KURA_CLOCK_BASE_NS=") { match e.slice(19, e.len()).parse[i64]() { Ok(v) => unsafe { BASE_NS = v; BASE_SET = true }, Err(_) => {} } }
     }
     // SAFETY: 起動時に 1 回だけ
     unsafe {
