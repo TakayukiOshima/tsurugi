@@ -7,7 +7,7 @@
 UEFI ─▶ boot（Tsurugi の UEFI アプリ：Ed25519 署名検証・KASLR・W^X のページテーブル）
         └▶ kernel（特権モード：ケイパビリティ・IPC・スケジューラ・メモリ管理・割込み転送）
              └▶ root task ─ policy.toml に従って配布・起動・監視・再起動
-                  ├ audit（ハッシュ鎖の監査ログ）  ├ fs（読取専用 /srv/www・書込み領域 /tmp）  ├ net（待受権の管理）
+                  ├ audit（ハッシュ鎖の監査ログ・読出し）  ├ fs（読取専用 /srv/www・書込み領域 /tmp）  ├ net（待受権の管理）
                   ├ keys（鍵の代行処理・乱数）     ├ drv（再起動の試験用）    └ ktest（結合テスト）
 ```
 
@@ -119,6 +119,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-04 | 子を持つ Untyped の revoke と再 retype | 合格（Delete は RevokeFirst、再 retype した Frame はすべて 0） |
 | T-05 | ドライバの強制終了 | 合格（root task が 約 3 ms で再起動、通信再開まで 約 8〜13 ms。NR-01 の 1 秒以内） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
+| FR-27 | 監査ログの読出し | 合格（読出しの権のない badge は PermissionDenied で、その拒否も記録される。権があれば 8 件と直前の鎖が返り、boot id から鎖を計算し直すと合う） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | FR-24 | 書込み領域 /tmp | 合格（作る・ページをまたいで書く・穴は 0・読み直す・消すと FailedLookup。読むだけの権では作れず書けない（PermissionDenied）、/srv/www は書くために開けない（IllegalOperation）、/tmp の権で /srv/www へは出られない、1 ファイル 256 KiB を超えると NotEnoughMemory） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
@@ -159,7 +160,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-24 | ○ | 改ざん検知付きの読取専用ルート FS（署名済み initrd の /srv/www）と、メモリ上の書込み領域（tmpfs の /tmp）。どちらもファイルサーバ（`servers/fs`）が公開し、ディレクトリと権限は Endpoint の badge で渡す（下位 12 ビットがディレクトリ番号：1 = /srv/www、2 = /tmp。ビット 12 が読取、ビット 13 が書込）。/tmp はフラットな名前空間で、開くときのフラグ（`FS_O_CREATE`・`FS_O_TRUNC`・`FS_O_WRITE`）・`FS_WRITE`（途中の穴は 0）・`FS_UNLINK` があり、作る・書く・消すには書込権が要る（ない badge は PermissionDenied で監査に記録）。容量はサーバのメモリの 256 KiB（4 KiB のページ 64 個、ファイル 16 個、1 ファイル 256 KiB まで、超えると NotEnoughMemory）。/srv/www は書くために開けない（IllegalOperation）。/tmp の中身はファイルサーバの再起動・電源断で消える（残すデータは kura_rt の暗号化ストア、FR-19 相当） |
 | FR-25 | △ | Linux 互換レイヤ：Linux の静的な ELF（x86-64、glibc の `gcc -static` で確認）を子プロセスとして動かす。Linux の ABI にしたスレッドの syscall をカーネルがフォールトとして親に送り、親（`kura/rt/src/linux.tsr`）が約 90 個の syscall を代わりに行う（ファイル・ディレクトリ・brk・mmap・TLS・時刻・乱数・ソケット・poll・epoll など）。pthread も動く：clone（CLONE_VM \| CLONE_THREAD）でスレッドごとに TCB・SchedContext・Reply を作ってコアに割り振り、futex（WAIT/WAKE・BITSET・REQUEUE、期限つき）は親が待ち行列を持つ。CLONE_CHILD_CLEARTID・set_tid_address・gettid もあり、終わったスレッドの欄は使い直す（1 プロセス 32 スレッドまで）。シグナルも届く：rt_sigaction・rt_sigprocmask・kill・tgkill・sigaltstack・rt_sigsuspend・alarm・setitimer。syscall の区切りでスレッドを止め、文脈をすべて読んで（カーネルの `L_TCB_READ_CONTEXT`）Linux と同じ形の rt_sigframe を積み、rt_sigreturn で戻す。待っている syscall は EINTR か SA_RESTART でやり直し、フォールトは handler があれば SIGSEGV・SIGILL・SIGFPE になる（pthread_cancel・abort・siglongjmp も動く）。子プロセスも起こせる：clone(CLONE_VM \| CLONE_VFORK)・vfork の子は execve まで親の空間で動くスレッドとして扱い（fd の表・シグナルの扱いは自分の写し）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・system・popen の形）。子は親と同じサンドボックスを受け継ぎ、パイプ（pipe・pipe2）はプロセスをまたいで使え、wait4・kill・FD_CLOEXEC もある。ふつうのプロセスの execve は、新しいプロセスが終わるのを待って同じ終了コードで終わる（区画が空いていなければ自分の区画を譲る）。fork もある：空いている区画に、親が写した Frame（ELF のページは同じ権限、スタック・ヒープ・mmap の 2 MiB ブロック）を同じ番地に作って中身を写し、呼んだスレッドの文脈を rax = 0 にして子を起こす（fd の表・シグナルの扱い・mask・CLONE_CHILD_SETTID/CLEARTID を受け継ぐ）。fork のあとの execve・waitpid も動く。動的リンクのプログラムも動く：PT_INTERP の ld.so をライブラリの領域に読み込んで始め、ld.so が mmap で写す共有ライブラリ（libc.so.6 など、dlopen も）は 4 KiB のページごとに権限（R・RW・RX、PROT_NONE、mprotect で変わる、W^X）を持つ。/lib・/lib64・/usr/lib は読むだけで開ける（kura.py は ld.so・libc.so.6・libm.so.6 を rootfs に置く）。io_uring もある：io_uring_setup がリングと SQE をゲストの無名の写像に取り（FEAT_SINGLE_MMAP）、io_uring_enter で SQE を受け取って、ふだんの syscall の処理で行う（NOP・READ・WRITE・READV・WRITEV・FSYNC・OPENAT・CLOSE・SEND・RECV・ACCEPT・CONNECT・POLL_ADD・POLL_REMOVE・TIMEOUT・TIMEOUT_REMOVE・ASYNC_CANCEL、IOSQE_IO_LINK・HARDLINK）。待つ操作は親が poll のたびに試し直し、完了は非同期に CQ に入る。GETEVENTS・EXT_ARG の期限・CQ があふれたときの取り置きもある |
 | FR-26 | ○ | RDRAND による乱数（鍵管理サーバ）。時刻は起動時に CMOS RTC から読み、SNTP（RFC 4330）で合わせる（kura_rt。サーバは `KURA_NTP` か DHCPv4・DHCPv6 で受け取ったもの、起動時と 1024 秒ごと。補正は子プロセスが引き継ぐ） |
-| FR-27 | △ | 監査ログの収集のみ |
+| FR-27 | ○ | 監査ログの収集・保持・読出し・書出し・検証。監査サーバ（`servers/audit`）は記録（番号・起動からの時刻・送り元・種別・引数 2 つ）をハッシュ鎖でつなぎ（鎖の始まりは起動ごとの乱数の boot id から決める）、直近の 1,023 件を保持する。読み出し（`AUDIT_READ`）は badge に読出しの権（`AUDIT_BADGE_READ`）のある者だけができ（policy の `audit_read = true`、または caps の badge）、権のない読み出しは PermissionDenied として記録する。読む側（`kura_rt.audit`）は鎖を計算し直して確かめ、合わなければ IntegrityError にする。`/sys/kura/audit/log` で今保持している記録を行の形式で読め、`kura_rt.audit.export` は新しい記録だけを永続ストア（暗号化された記録の区画）のファイルに書き足す。書き出したファイルは `kura_rt.audit.verify_text` で起動ごとに鎖を確かめられ、書き換え・削除・差し替えた行が分かる。保持の数を超えて書き出す前に消えた記録は、その位置に `P` 行（直前の鎖）が入る（失われたことが分かる。中身は戻らない） |
 | SR-01 | ○ | 全資源をケイパビリティでのみ操作。複製・権限縮小・失効（CDT による revoke） |
 | SR-02 | ○ | 各サーバは別アドレス空間・別 CSpace。ドライバの異常終了は他に波及しない（T-05） |
 | SR-03 | ○ | IOMMU（Intel VT-d の DMA リマッピング）。デバイスが DMA できるのは IOSpace に登録した Frame だけで、デバイスごとにドメイン（ページ表）を分ける（kura_rt はデバイスごとの IOSpace に DMA の領域を登録する。ディスクはネットワークカードのバッファに DMA できない）。割込みの再割当て：デバイスの MSI のメッセージはカーネルが作り、表の項目ごとに送り元のデバイスを確かめる（ktest の IOMMU・IOMMU-DOM、smoke と multi の否定側の試験） |
@@ -214,6 +215,7 @@ python3 kura/tools/kura.py multi
 ベクタを別のデバイスのものとして登録し直すと virtio-net の割込みが止まる（フレームは届くのに割込みが来ない）ことも確かめます（`devd.env` の `KURA_DEVD_IR_PROBE`）。
 `smoke` の IOMMU の否定側の試験は、ディスクに virtio-net の DMA の領域へ読み込ませ、デバイスごとのドメインで止まることを確かめます。
 `smoke` は、ホストの UDP の折返し（`tools/kura.py` が 127.0.0.1:47123 で動かす）と 6000 バイトのデータグラムを往復させ、QEMU（slirp）の IPv4 の断片化・再構成とも相互に動くことを確かめます。
+`smoke` は監査ログ（FR-27）を `kura_rt.audit` で読んで鎖を確かめ、`/sys/kura/audit/log` も確かめ、`/tmp` に 2 回書き出して 2 回目は新しい記録だけが足されること、時刻を 1 桁変えた行が見つかることを確かめます。永続ストアの `/data/persist/audit.log` には起動ごとに書き足し、次の起動でそれまでの起動の分がすべて確かめられることも確かめます（`persist` でも同じ）。
 `smoke` は、QEMU（slirp）の DHCP サーバから DHCPv4 でリース（10.0.2.15/24、ルータ 10.0.2.2、DNS 10.0.2.3）を受け取り、サーバへ直接の REQUEST で更新できることも確かめます。
 NTP（SNTP）は、`kura.py` がホストに立てる NTP サーバ（127.0.0.1:47124〜47126、ゲストからは 10.0.2.2）で確かめます：起動時に 47124（`KURA_NTP`）に合わせ、問い合わせ直すとずれが 0.5 秒未満になること、100 秒進んだ 47125 のずれを測れること（時計には当てない）、起点時刻を問い合わせと違う値にした 47126 の偽の応答を受け付けないこと、時計の補正を子プロセスが引き継ぐこと。
 
@@ -281,6 +283,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | `rt/src/ntp.tsr` | SNTP（RFC 4330）の問い合わせと応答の解釈：送信時刻の欄に乱数を入れ、応答の起点時刻が一致するものだけを受け付ける。版・モード・階層（0 は KoD）・未同期の LI・往復の遅れ（4 秒まで）を確かめ、ずれ ((T2 − T1) + (T3 − T4)) / 2 を求める。2036 年の桁あふれも扱う。試験用のサーバの応答（`serve`）も含む |
 | `rt/src/pci.tsr` | PCI のバス 0 の走査（ECAM は ACPI の MCFG から）と virtio（modern）の capability の解析。4 GiB 未満にない BAR を写せる場所に置き直す。MSI-X の表を写して入口 0 にベクタを設定する。virtio-net と virtio-blk が使う |
 | `rt/src/blk.tsr` | ディスクのドライバ。NVMe（PCI のクラス 01:08:02）：管理用の待ち行列で Identify（コントローラ・名前空間 1）をして I/O の待ち行列（1 組、64 個）を作り、Read・Write・Flush を PRP（2 ページを超えるときは PRP の表）で出して完了の位相を見て待つ（ポーリング。1 回の大きさは MDTS まで、512 バイトのブロックの名前空間だけ）。virtio-blk（modern、PCI 0x1AF4:0x1042）のドライバ。512 バイトのセクタ単位の読み書き（1 回の要求で 1 MiB まで。それより大きいものは分ける）と flush（`VIRTIO_BLK_F_FLUSH` があるとき）。1 本の待ち行列で同期して処理する（ポーリング）。デバイスサーバ経由のときは Call で頼み、データは共有の領域で受け渡す（1 回 512 KiB まで） |
+| `rt/src/audit.tsr` | 監査ログ（FR-27）：監査サーバからの読出しと鎖の確かめ、行の形式（`B` 起動・`P` 失われた所・`R` 記録）への書出し（新しい記録だけを書き足す）と、書き出したファイルの確かめ。`/sys/kura/audit/log` |
 | `rt/src/store.tsr` | 永続化。RAM のファイルシステムの変更（置く・消す・ディレクトリを作る・ディレクトリごと消す・名前の変更）を、ディスクに追記の記録（世代と SHA-256 の検査和付き）として書き、起動のときに initrd の `rootfs/` の上に読み直す。領域が 2 つあり、いっぱいになったら、いまの中身（initrd と違うものだけ。消した initrd のファイルも）をもう一方に書いて flush してから superblock（2 つ）を書き換える。書いている途中で止まっても、最後の不完全な記録が捨てられるだけ。`/tmp` の下は残さない。flush は 32 件ごと・ファイルの sync・切り替えのとき。開いたファイルへの書込みは sync か close のときに記録する。ディスクの鍵は TPM の封印（セクタ 2・3）と回復キーで包んだもの（セクタ 4・5）の 2 通りで置き、封印が解けないときは回復キーで開いていまの起動に封印し直す |
 | `rt/src/part.tsr`・`rt/src/fat.tsr`・`rt/src/esp.tsr` | 起動ディスクの GPT（ESP と、種類 `6B757261-7374-6F72-6500-000000000001` の Kura の記録の区画。GPT がなければディスク全体を記録に使う）、FAT32 の読み書き（8.3 の名前。`mkfs` も）、ESP を `/esp` に見せることと `/sys/kura/boot` |
 | `rt/src/ip.tsr` | アドレスを IPv4・IPv6 とも 16 バイトで扱う（IPv4 は ::ffff:a.b.c.d）。文字列との変換、UDP・TCP・ICMPv6 の検査和 |

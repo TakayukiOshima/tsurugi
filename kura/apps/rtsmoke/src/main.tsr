@@ -634,8 +634,15 @@ fn persist() {
         check("persist: moved out of /tmp", std.fs.read_to_string("/data/persist/from-tmp.txt").unwrap_or(String.new()) == format("t{}", prev))
         check("persist: initrd file overwritten", std.fs.read_to_string("/etc/hello.txt").unwrap_or(String.new()) == format("Kura persisted {}", prev))
         check("persist: initrd file removed", !std.fs.exists("/etc/delete-me.txt"))
+        // 書き出しを始めた起動（前からあるディスクでは途中から）以降、起動ごとに B 行が 1 つ
         let a = std.fs.read_to_string("/data/persist/audit.log").unwrap_or(String.new())
-        check("persist: audit log exported by every boot", match kura_rt.audit.verify_text(a.as_str()) { Ok(v) => v.boots == prev && v.records > 0, Err(_) => false })
+        let since = std.fs.read_to_string("/data/persist/audit.since").unwrap_or(String.from("0")).trim().parse[u64]().unwrap_or(0)
+        match kura_rt.audit.verify_text(a.as_str()) {
+            Ok(v) => println("RTSMOKE: persist audit log since boot {}: {} boots, {} records, {} gaps, {} bytes", since, v.boots, v.records, v.gaps, a.len()),
+            Err(l) => println("RTSMOKE: persist audit log since boot {}: line {} does not verify ({} bytes)", since, l, a.len()),
+        }
+        check("persist: audit log exported by every boot", since > 0 && since <= prev
+            && match kura_rt.audit.verify_text(a.as_str()) { Ok(v) => v.boots == prev - since + 1 && v.records > 0, Err(_) => false })
     }
     let mut ok = std.fs.create_dir_all(d).is_ok()
     // 書き直し（最後のものだけが残る）
@@ -655,6 +662,11 @@ fn persist() {
     ok = ok && std.fs.write("/etc/hello.txt", format("Kura persisted {}", boot).as_str()).is_ok()
     if boot == 1 { ok = ok && std.fs.remove_file("/etc/delete-me.txt").is_ok() }
     // 監査ログを永続ストアに書き足す（FR-27。起動ごとに B 行から）
+    // 書き出しを始める起動を記録する（記録がなければ、残っている書出しは捨ててこの起動から）
+    if !std.fs.exists("/data/persist/audit.since") {
+        let _ = std.fs.remove_file("/data/persist/audit.log")
+        ok = ok && std.fs.write("/data/persist/audit.since", format("{}", boot).as_str()).is_ok()
+    }
     ok = ok && kura_rt.audit.export("/data/persist/audit.log").is_ok()
     ok = ok && std.fs.write("/data/persist/boot", format("{}", boot).as_str()).is_ok()
     kura_rt.store.sync()
