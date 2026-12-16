@@ -1,0 +1,7 @@
+// 再帰の和の速い版（N-P-01）：足し算のほかの検査（ここでは引き算の溢れ）に当たったときも、元の関数と同じパニックになる
+fn half(n: u64) -> u64 { if n == 0 { 0 } else { half(n - 2) + 1 } }
+
+fn main() {
+    println("half {}", half(10))
+    println("half {}", half(3))
+}

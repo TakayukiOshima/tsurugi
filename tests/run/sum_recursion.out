@@ -1,0 +1,11 @@
+fib 832040
+tri 500500
+two 1048576
+fib_let 75025
+big 18446744073709551615
+count8 255
+noisy base
+noisy 3
+panic at sum_recursion.tsr:19:50: attempt to add with overflow
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

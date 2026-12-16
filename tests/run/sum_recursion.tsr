@@ -1,0 +1,37 @@
+// 再帰の和の速い版（N-P-01）：自分を呼んだ結果を足して返すだけの関数は、検査を外した速い版で計算し、
+// 溢れたら検査のある元の関数で計算し直す。結果とパニック（内容・位置）は元の関数と同じ
+fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn tri(n: u64) -> u64 { if n == 0 { 0 } else { n + tri(n - 1) } }
+
+fn two(n: u32) -> u64 { if n == 0 { 1 } else { two(n - 1) + two(n - 1) } }
+
+fn fib_let(n: u64) -> u64 {
+    if n < 2 { return n }
+    let a = fib_let(n - 1)
+    let b = fib_let(n - 2)
+    a + b
+}
+
+// 戻り値の型の最大値ちょうど（溢れていない）
+fn big(n: u64) -> u64 { if n == 0 { 18446744073709551614 } else { big(n - 1) + 1 } }
+
+fn count8(n: u32) -> u8 { if n == 0 { 0 } else { count8(n - 1) + 1 } }
+
+// 対象外（外への作用がある）
+fn noisy(n: u64) -> u64 {
+    if n == 0 { println("noisy base"); return 0 }
+    noisy(n - 1) + 1
+}
+
+fn main() {
+    println("fib {}", fib(30))
+    println("tri {}", tri(1000))
+    println("two {}", two(20))
+    println("fib_let {}", fib_let(25))
+    println("big {}", big(1))
+    println("count8 {}", count8(255))
+    println("noisy {}", noisy(3))
+    // u8 で 256 回足す：溢れる。パニックの位置は count8 の足し算
+    println("count8 {}", count8(256))
+}

@@ -539,3 +539,454 @@ pub fn counter_checks(body: &Body) -> std::collections::HashSet<Local> {
     }
     out
 }
+
+/// 再帰の和の速い版（N-P-01）：`fn f(n) -> u64 { if n < 2 { n } else { f(n - 1) + f(n - 2) } }` のように、
+/// 自分を呼んだ結果を足して返すだけの関数では、足し算の溢れの検査（溢れたら止める分岐）があると、LLVM が C で行う
+/// 「再帰呼出しの片方を累積のループに変える」変形ができない。そこで、検査をしない「速い版」を作る。
+///
+/// 速い版は、足し算が溢れても止めず、*flag = true にして続ける（呼出し元に戻らない分岐なので、末尾呼出しの形を壊さない）。
+/// さらに累積の引数 acc を足し、`return x + f(…)` の形の呼出しを `return f(…, acc + x, flag)`（末尾呼出し）に変え、
+/// ほかの戻り口では acc を足して返す。LLVM はこの末尾呼出しをループにする。
+/// ほかの検査（引き算の溢れ・0 での割り算など）に当たったときは、止まらずに *flag = true にして戻る（「やり直しの印」）。
+/// 呼び出す側（元の名前の関数）は、flag が立たなければ速い版の結果を返し、立てば元の関数（検査あり）を最初から実行し直す。
+///
+/// 正しさ：
+/// - flag が立たなければ、速い版のどの足し算も溢れていないので、結果は本当の和で、型に収まる。戻り値は符号なしの整数なので
+///   足す値はどれも 0 以上で、元の関数の途中の和（足す順番が違っても）はどれも本当の和以下だから、元の関数も溢れない。
+/// - flag が立てば、元の関数を実行し直す（溢れたか、ほかの検査に当たったかは、元の関数が決める）。
+/// - 対象は、局所変数がすべて整数・bool・char・それらの組で、参照もポインタも持たず、自分以外を呼ばず、
+///   書込みが局所変数だけの関数（外への作用がない）。広い値は、足し算・代入・戻り値にしか使えない
+///   （比べたり、引数に渡したりしない）ので、速い版の制御の流れは元の関数と同じ（やり直しの印で早く戻ることを除く）。
+///   そのため、やり直しは元の関数をそのまま実行したのと同じ結果（値・パニックの内容と位置）になる。
+/// - 違いが出るのは、元の関数が溢れで止まった後の、元では実行されない残りの計算が終わらない場合だけ
+///   （速い版がその計算を続けてしまう）。
+///
+/// 対象でなければ None。tys は単相化した局所変数の型、is_self は呼出し先が自分自身か
+pub fn fast_sum_body(body: &Body, tys: &[Ty], is_self: &dyn Fn(&Operand) -> bool, flag_arg: bool) -> Option<FastSum> {
+    use std::collections::HashSet;
+    if body.kind != BodyKind::Fn || body.caller_loc.is_some() || tys.len() != body.locals.len() {
+        return None;
+    }
+    let ret_t = &tys[0];
+    match ret_t.kind() {
+        TyKind::Int(i) if !i.signed() && i.bits() <= 64 => {}
+        _ => return None,
+    }
+    let scalar = |t: &Ty| matches!(t.kind(), TyKind::Int(_) | TyKind::Bool | TyKind::Char);
+    for (i, t) in tys.iter().enumerate() {
+        let ok = match t.kind() {
+            TyKind::Tuple(v) => v.iter().all(|x| scalar(x)) || v.is_empty(),
+            _ => scalar(t),
+        };
+        if !ok {
+            return None;
+        }
+        if i >= 1 && i <= body.arg_count && !scalar(t) {
+            return None;
+        }
+    }
+    fn plain(o: &Operand) -> Option<&Place> {
+        match o {
+            Operand::Copy(p) | Operand::Move(p) => Some(p),
+            _ => None,
+        }
+    }
+    // 外への作用がないこと
+    let ok_operand = |o: &Operand| match o {
+        Operand::Copy(p) | Operand::Move(p) => p.proj.iter().all(|x| matches!(x, Proj::Field(..))),
+        Operand::Const(c) => matches!(c.kind, ConstKind::Int(_) | ConstKind::Bool(_) | ConstKind::Char(_) | ConstKind::Unit),
+    };
+    let mut self_calls = 0;
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(p, rv) = &st.kind else { continue };
+            if !p.proj.is_empty() {
+                return None;
+            }
+            let ops: Vec<&Operand> = match rv {
+                Rvalue::Use(a) | Rvalue::UnOp(_, a) | Rvalue::Cast(CastKind::Misc, a, _) => vec![a],
+                Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => vec![a, c],
+                _ => return None,
+            };
+            if !ops.iter().all(|o| ok_operand(o)) {
+                return None;
+            }
+        }
+        match &b.term().kind {
+            TermKind::Goto(_) | TermKind::Return | TermKind::Unreachable => {}
+            TermKind::SwitchInt { discr, .. } => {
+                if !ok_operand(discr) {
+                    return None;
+                }
+            }
+            TermKind::Assert { cond, .. } => {
+                if !ok_operand(cond) {
+                    return None;
+                }
+            }
+            TermKind::Call { func, args, dest, target } => {
+                if !is_self(func) || !dest.proj.is_empty() || target.is_none() || !args.iter().all(|o| ok_operand(o)) {
+                    return None;
+                }
+                self_calls += 1;
+            }
+            TermKind::Drop { .. } => return None,
+        }
+    }
+    if self_calls == 0 {
+        return None;
+    }
+    // 広い値：戻り値・自分の呼出しの結果（w）と、それを足す検査付きの足し算の一時変数（wt。値は .0）
+    let n = body.locals.len();
+    let mut w = vec![false; n];
+    let mut wt = vec![false; n];
+    w[RETURN_PLACE as usize] = true;
+    for b in &body.blocks {
+        if let TermKind::Call { dest, .. } = &b.term().kind {
+            w[dest.local as usize] = true;
+        }
+    }
+    let wide = |o: &Operand, w: &[bool], wt: &[bool]| match plain(o) {
+        Some(p) => (w[p.local as usize] && p.proj.is_empty()) || (wt[p.local as usize] && p.proj.len() == 1 && matches!(p.proj[0], Proj::Field(0, _))),
+        None => false,
+    };
+    loop {
+        let mut changed = false;
+        for b in &body.blocks {
+            for st in &b.stmts {
+                let StmtKind::Assign(p, rv) = &st.kind else { continue };
+                let l = p.local as usize;
+                match rv {
+                    Rvalue::Use(o) if wide(o, &w, &wt) && !w[l] => {
+                        w[l] = true;
+                        changed = true;
+                    }
+                    Rvalue::CheckedBinOp(BinOp::Add, a, c) if (wide(a, &w, &wt) || wide(c, &w, &wt)) && !wt[l] => {
+                        wt[l] = true;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mentions = |o: &Operand, w: &[bool], wt: &[bool]| match plain(o) {
+        Some(p) => w[p.local as usize] || wt[p.local as usize],
+        None => false,
+    };
+    // 広い値の使い方を確かめる
+    let mut adds = 0;
+    for b in &body.blocks {
+        for st in &b.stmts {
+            let StmtKind::Assign(p, rv) = &st.kind else { continue };
+            let l = p.local as usize;
+            if w[l] && wt[l] {
+                return None;
+            }
+            if w[l] {
+                // 広い値の変数には、広い値か、戻り値の型の値だけを入れる
+                let Rvalue::Use(o) = rv else { return None };
+                if !wide(o, &w, &wt) && (mentions(o, &w, &wt) || !same_ty(o, ret_t, tys)) {
+                    return None;
+                }
+            } else if wt[l] {
+                let Rvalue::CheckedBinOp(BinOp::Add, a, c) = rv else { return None };
+                for o in [a, c] {
+                    if !wide(o, &w, &wt) && (mentions(o, &w, &wt) || !same_ty(o, ret_t, tys)) {
+                        return None;
+                    }
+                }
+                adds += 1;
+            } else {
+                let ops: Vec<&Operand> = match rv {
+                    Rvalue::Use(a) | Rvalue::UnOp(_, a) | Rvalue::Cast(_, a, _) => vec![a],
+                    Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => vec![a, c],
+                    _ => vec![],
+                };
+                if ops.iter().any(|o| mentions(o, &w, &wt)) {
+                    return None;
+                }
+            }
+        }
+        match &b.term().kind {
+            TermKind::SwitchInt { discr, .. } => {
+                if mentions(discr, &w, &wt) {
+                    return None;
+                }
+            }
+            TermKind::Call { args, .. } => {
+                if args.iter().any(|o| mentions(o, &w, &wt)) {
+                    return None;
+                }
+            }
+            TermKind::Assert { cond, msg, .. } => {
+                if mentions(cond, &w, &wt) {
+                    // 広い足し算の溢れの印だけを見る検査（速い版では消す）
+                    let p = plain(cond).unwrap();
+                    let is_flag = wt[p.local as usize] && p.proj.len() == 1 && matches!(p.proj[0], Proj::Field(1, _));
+                    if !is_flag || !matches!(msg, AssertMsg::Overflow(BinOp::Add)) {
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if adds == 0 {
+        return None;
+    }
+    // 速い版を作る。引数を足す：acc（累積の和）と、flag_arg なら flag（溢れたことを書く場所）。
+    // flag_arg でなければ flag はただの局所変数で、コード生成がスレッドごとの印の場所を入れる（FastSum::flag）。
+    // 足し算は溢れても止めず、溢れたら *flag = true にして続ける
+    let mut fb = body.clone();
+    let acc = (body.arg_count + 1) as Local;
+    let added: Local = if flag_arg { 2 } else { 1 };
+    let flag = if flag_arg { acc + 1 } else { (body.locals.len() + 1) as Local };
+    let sh = |l: Local| if l >= acc { l + added } else { l };
+    renumber(&mut fb, &sh);
+    let boolt = Ty::bool();
+    let flagt = Ty::new(TyKind::Ptr(Mutbl::Mut, boolt.clone()));
+    let span = body.span;
+    let decl = |t: &Ty| LocalDecl { ty: t.clone(), mutable: true, name: None, span, is_user: false };
+    fb.locals.insert(acc as usize, decl(ret_t));
+    if flag_arg {
+        fb.locals.insert(flag as usize, decl(&flagt));
+        fb.arg_count += 2;
+    } else {
+        fb.locals.push(decl(&flagt));
+        fb.arg_count += 1;
+    }
+    let wt_sh: HashSet<Local> = (0..n).filter(|l| wt[*l]).map(|l| sh(l as Local)).collect();
+    let copy = |l: Local| Operand::Copy(Place::local(l));
+    let is_flag = |o: &Operand| plain(o).filter(|p| wt_sh.contains(&p.local)).map(|p| p.local);
+    // 局所変数の使われ方（末尾の呼出しの結果と、それを足した一時変数は、その 1 か所でしか使わないこと）
+    let nl = fb.locals.len();
+    let mut uses = vec![0u32; nl];
+    let mut defs = vec![0u32; nl];
+    for b in &fb.blocks {
+        for st in &b.stmts {
+            if let StmtKind::Assign(p, rv) = &st.kind {
+                defs[p.local as usize] += 1;
+                let ops: Vec<&Operand> = match rv {
+                    Rvalue::Use(a) | Rvalue::UnOp(_, a) | Rvalue::Cast(_, a, _) => vec![a],
+                    Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => vec![a, c],
+                    _ => vec![],
+                };
+                for o in ops {
+                    if let Some(p) = plain(o) {
+                        uses[p.local as usize] += 1;
+                    }
+                }
+            }
+        }
+        match &b.term().kind {
+            TermKind::SwitchInt { discr: o, .. } => {
+                if let Some(p) = plain(o) {
+                    uses[p.local as usize] += 1;
+                }
+            }
+            TermKind::Call { args, dest, .. } => {
+                defs[dest.local as usize] += 1;
+                for o in args {
+                    if let Some(p) = plain(o) {
+                        uses[p.local as usize] += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // 末尾の呼出し：呼んだ後が「t = d + x（または x + d）; 溢れの検査; _0 = t.0; 戻る」だけのもの
+    // （StorageLive/Dead・Goto・広い足し算の検査は飛ばす）
+    let is_plain = |o: &Operand, l: Local| matches!(plain(o), Some(p) if p.local == l && p.proj.is_empty());
+    let mut tails: Vec<(usize, Operand)> = vec![];
+    for (bi, b) in fb.blocks.iter().enumerate() {
+        let TermKind::Call { dest, target: Some(mut cur), .. } = &b.term().kind else { continue };
+        let d = dest.local;
+        if d == RETURN_PLACE || uses[d as usize] != 1 || defs[d as usize] != 1 {
+            continue;
+        }
+        let mut seq: Vec<(Local, &Rvalue)> = vec![];
+        let mut steps = 0;
+        let ok = loop {
+            steps += 1;
+            if steps > 16 || cur as usize >= fb.blocks.len() {
+                break false;
+            }
+            let blk = &fb.blocks[cur as usize];
+            for st in &blk.stmts {
+                if let StmtKind::Assign(p, rv) = &st.kind {
+                    seq.push((p.local, rv));
+                }
+            }
+            match &blk.term().kind {
+                TermKind::Return => break true,
+                TermKind::Goto(nx) => cur = *nx,
+                TermKind::Assert { cond, target, .. } if is_flag(cond).is_some() => cur = *target,
+                _ => break false,
+            }
+        };
+        if !ok || seq.len() != 2 || seq[1].0 != RETURN_PLACE {
+            continue;
+        }
+        let t = seq[0].0;
+        if !wt_sh.contains(&t) || defs[t as usize] != 1 {
+            continue;
+        }
+        let Rvalue::CheckedBinOp(BinOp::Add, a, c) = seq[0].1 else { continue };
+        let Rvalue::Use(Operand::Copy(r) | Operand::Move(r)) = seq[1].1 else { continue };
+        if r.local != t || r.proj.len() != 1 || !matches!(r.proj[0], Proj::Field(0, _)) {
+            continue;
+        }
+        let x = if is_plain(a, d) { c.clone() } else if is_plain(c, d) { a.clone() } else { continue };
+        if plain(&x).map(|p| p.local == d || p.local == t).unwrap_or(false) {
+            continue;
+        }
+        tails.push((bi, x));
+    }
+    if tails.is_empty() {
+        return None;
+    }
+    let term = |k: TermKind| Some(Terminator { kind: k, span });
+    let blk = |stmts: Vec<Statement>, k: TermKind| BlockData { stmts, term: term(k), is_unsafe: false };
+    let set_true = Statement { kind: StmtKind::Assign(Place::local(flag).deref(), Rvalue::Use(Operand::bool(true))), span };
+    let tup = Ty::new(TyKind::Tuple(vec![ret_t.clone(), boolt.clone()]));
+    let zero = Operand::int(0, ret_t.clone());
+    let ret_acc = fb.blocks.len() as BB;
+    let ret_raw = ret_acc + 1;
+    let bail = ret_acc + 2;
+    let mut extra: Vec<BlockData> = vec![];
+    let mut new_block = |extra: &mut Vec<BlockData>, b: BlockData| -> BB {
+        extra.push(b);
+        ret_acc + 3 + extra.len() as BB - 1
+    };
+    let tail_blocks: HashSet<usize> = tails.iter().map(|x| x.0).collect();
+    for bi in 0..fb.blocks.len() {
+        let b = &mut fb.blocks[bi];
+        let Some(t) = b.term.as_mut() else { continue };
+        match &mut t.kind {
+            // 広い足し算の検査：溢れたら *flag = true にして続ける。ほかの検査はやり直しの印へ
+            TermKind::Assert { cond, expected, target, .. } => {
+                let target = *target;
+                t.kind = match is_flag(cond) {
+                    Some(_) => {
+                        let set = new_block(&mut extra, blk(vec![set_true.clone()], TermKind::Goto(target)));
+                        TermKind::SwitchInt { discr: cond.clone(), targets: vec![(0, target)], otherwise: set }
+                    }
+                    None => TermKind::SwitchInt { discr: cond.clone(), targets: vec![(*expected as u128, target)], otherwise: bail },
+                };
+            }
+            TermKind::Return => t.kind = TermKind::Goto(ret_acc),
+            TermKind::Call { args, dest, target, .. } => {
+                if tail_blocks.contains(&bi) {
+                    // acc2 = acc + x（溢れたら *flag = true）。続きで、acc2 を渡して呼んだ結果をそのまま返す
+                    let x = tails.iter().find(|y| y.0 == bi).unwrap().1.clone();
+                    let a2 = fb.locals.len() as Local;
+                    fb.locals.push(decl(&tup));
+                    let mut args2 = args.clone();
+                    args2.push(Operand::Copy(Place::local(a2).field(0, ret_t.clone())));
+                    if flag_arg {
+                        args2.push(copy(flag));
+                    }
+                    let call = Terminator { kind: TermKind::Call { func: match &t.kind { TermKind::Call { func, .. } => func.clone(), _ => unreachable!() }, args: args2, dest: Place::local(RETURN_PLACE), target: Some(ret_raw) }, span: t.span };
+                    let cont = new_block(&mut extra, BlockData { stmts: vec![], term: Some(call), is_unsafe: false });
+                    let set = new_block(&mut extra, blk(vec![set_true.clone()], TermKind::Goto(cont)));
+                    b.stmts.push(Statement { kind: StmtKind::Assign(Place::local(a2), Rvalue::CheckedBinOp(BinOp::Add, copy(acc), x)), span });
+                    b.term = term(TermKind::SwitchInt { discr: Operand::Copy(Place::local(a2).field(1, boolt.clone())), targets: vec![(0, cont)], otherwise: set });
+                } else {
+                    args.push(zero.clone());
+                    if flag_arg {
+                        args.push(copy(flag));
+                    }
+                    let _ = (dest, target);
+                }
+            }
+            _ => {}
+        }
+    }
+    let r = fb.locals.len() as Local;
+    fb.locals.push(decl(&tup));
+    // ret_acc：_0 = acc + _0（溢れたら *flag = true）
+    fb.blocks.push(blk(
+        vec![
+            Statement { kind: StmtKind::Assign(Place::local(r), Rvalue::CheckedBinOp(BinOp::Add, copy(acc), copy(RETURN_PLACE))), span },
+            Statement { kind: StmtKind::Assign(Place::local(RETURN_PLACE), Rvalue::Use(Operand::Copy(Place::local(r).field(0, ret_t.clone())))), span },
+        ],
+        TermKind::SwitchInt { discr: Operand::Copy(Place::local(r).field(1, boolt.clone())), targets: vec![(0, ret_raw)], otherwise: bail },
+    ));
+    fb.blocks.push(blk(vec![], TermKind::Return));
+    // やり直しの印
+    fb.blocks.push(blk(vec![set_true], TermKind::Return));
+    let mut cold: HashSet<BB> = (0..extra.len() as BB).map(|i| ret_acc + 3 + i).filter(|b| !extra[(*b - ret_acc - 3) as usize].stmts.is_empty()).collect();
+    cold.insert(bail);
+    fb.blocks.extend(extra);
+    Some(FastSum { body: fb, cold, flag: if flag_arg { None } else { Some(flag) } })
+}
+
+/// 再帰の和の速い版の本体（引数は元の引数・acc・（flag_arg なら）flag）と、めったに通らないブロック（*flag = true にする所）。
+/// flag は、flag が引数でないときの局所変数（コード生成が入口でスレッドごとの印の場所を入れる）
+pub struct FastSum {
+    pub body: Body,
+    pub cold: std::collections::HashSet<BB>,
+    pub flag: Option<Local>,
+}
+
+fn renumber_place(p: &Place, f: &dyn Fn(Local) -> Local) -> Place {
+    Place { local: f(p.local), proj: p.proj.clone() }
+}
+
+fn renumber_operand(o: &Operand, f: &dyn Fn(Local) -> Local) -> Operand {
+    match o {
+        Operand::Copy(p) => Operand::Copy(renumber_place(p, f)),
+        Operand::Move(p) => Operand::Move(renumber_place(p, f)),
+        c => c.clone(),
+    }
+}
+
+/// 局所変数の番号を付け替える（fast_sum_body が扱う形の本体だけ：射影は Field だけ）
+fn renumber(b: &mut Body, f: &dyn Fn(Local) -> Local) {
+    for blk in b.blocks.iter_mut() {
+        for st in blk.stmts.iter_mut() {
+            match &mut st.kind {
+                StmtKind::Assign(p, rv) => {
+                    *p = renumber_place(p, f);
+                    match rv {
+                        Rvalue::Use(a) | Rvalue::UnOp(_, a) | Rvalue::Cast(_, a, _) => *a = renumber_operand(a, f),
+                        Rvalue::BinOp(_, a, c) | Rvalue::CheckedBinOp(_, a, c) => {
+                            *a = renumber_operand(a, f);
+                            *c = renumber_operand(c, f);
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => *l = f(*l),
+                StmtKind::Nop => {}
+            }
+        }
+        if let Some(t) = blk.term.as_mut() {
+            match &mut t.kind {
+                TermKind::SwitchInt { discr, .. } => *discr = renumber_operand(discr, f),
+                TermKind::Assert { cond, .. } => *cond = renumber_operand(cond, f),
+                TermKind::Call { func, args, dest, .. } => {
+                    *func = renumber_operand(func, f);
+                    for a in args.iter_mut() {
+                        *a = renumber_operand(a, f);
+                    }
+                    *dest = renumber_place(dest, f);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// o の型が t か（局所変数は tys、定数は自分の型）
+fn same_ty(o: &Operand, t: &Ty, tys: &[Ty]) -> bool {
+    match o {
+        Operand::Copy(p) | Operand::Move(p) => p.proj.is_empty() && &tys[p.local as usize] == t,
+        Operand::Const(c) => &c.ty == t,
+    }
+}

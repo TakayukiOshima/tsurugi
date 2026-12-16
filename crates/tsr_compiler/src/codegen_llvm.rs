@@ -280,10 +280,88 @@ impl<'a> LlvmGen<'a> {
             return;
         }
         let Some(body) = self.tcx.instance_mir(inst) else { return };
+        if self.tcx.opts.overflow_checks && sym.ends_with('"') {
+            if let Some(fast) = self.fast_sum(inst, &body) {
+                self.gen_fast_sum(inst, &sym, body, fast);
+                return;
+            }
+        }
         let mut fx = FnCx::new(self, inst.clone(), body);
         fx.gen();
         let code = fx.finish();
         self.fns.push_str(&code);
+    }
+
+    /// 再帰の和の速い版（mir::fast_sum_body）を作れるか
+    fn fast_sum(&self, inst: &Instance, body: &Body) -> Option<crate::mir::FastSum> {
+        let tys: Vec<Ty> = body.locals.iter().map(|l| mono_ty(self.tcx, &l.ty, &inst.substs)).collect();
+        let tcx = self.tcx;
+        let is_self = |o: &Operand| -> bool {
+            let Operand::Const(c) = o else { return false };
+            if !matches!(c.kind, ConstKind::FnDef(..)) {
+                return false;
+            }
+            match mono_ty(tcx, &c.ty, &inst.substs).kind() {
+                TyKind::FnDef(d, s) => &tcx.resolve_instance(*d, s) == inst,
+                _ => false,
+            }
+        };
+        crate::mir::fast_sum_body(body, &tys, &is_self, self.bare())
+    }
+
+    /// 元の名前の関数は「速い版を acc = 0・flag = 自分の局所変数 で呼び、flag が立たなければ結果を返し、
+    /// 立てば検査ありの版を実行し直す」。速い版・検査ありの版は、自分を呼ぶ所をそれぞれ自分の版に向ける
+    fn gen_fast_sum(&mut self, inst: &Instance, sym: &str, body: Rc<Body>, fast: crate::mir::FastSum) {
+        let base = &sym[..sym.len() - 1];
+        let slow_sym = format!("{}.checked\"", base);
+        let fast_sym = format!("{}.fast\"", base);
+        let arg_tys: Vec<Ty> = body.args().map(|a| mono_ty(self.tcx, &body.locals[a as usize].ty, &inst.substs)).collect();
+        let ret_ty = mono_ty(self.tcx, &body.locals[0].ty, &inst.substs);
+        let (ret_llvm, _) = self.abi_ret(&ret_ty);
+        let cold = fast.cold;
+        // 溢れの印：ふつうはスレッドごとの大域変数（速い版の引数を減らす）。freestanding（Kura）では呼出しごとの局所変数を渡す
+        let tls = fast.flag;
+        if tls.is_some() {
+            self.declare("@tsr.sum_flag = internal thread_local global i8 0");
+        }
+        for (b, s) in [(body.clone(), slow_sym.clone()), (Rc::new(fast.body), fast_sym.clone())] {
+            let is_fast = b.blocks.len() > body.blocks.len();
+            let mut fx = FnCx::new(self, inst.clone(), b);
+            fx.sym_override = Some(s.clone());
+            fx.self_sym = Some((sym.to_string(), s));
+            if is_fast {
+                fx.cold = cold.clone();
+                fx.tls_flag = tls;
+            }
+            fx.gen();
+            let code = fx.finish();
+            self.fns.push_str(&code);
+        }
+        let mut params = vec![];
+        for (i, t) in arg_tys.iter().enumerate() {
+            if let Some(ty) = self.abi_param(t) {
+                params.push(format!("{} %a{}", ty, i + 1));
+            }
+        }
+        let linkage = if let InstKind::Item(d) = &inst.kind {
+            if self.tcx.def(*d).has_attr("export") { "" } else { "internal " }
+        } else {
+            "internal "
+        };
+        let a = params.join(", ");
+        let mut fa = params.clone();
+        fa.push(format!("{} 0", ret_llvm));
+        let flag_ptr = if tls.is_some() {
+            "@tsr.sum_flag"
+        } else {
+            fa.push("ptr %flag".into());
+            "%flag"
+        };
+        let _ = write!(
+            self.fns,
+            "define {}{} {}({}) unnamed_addr #0 {{\nentry:\n  %flag = alloca i8, align 1\n  store i8 0, ptr {}\n  %r = call {} {}({})\n  %f = load i8, ptr {}\n  %ok = icmp eq i8 %f, 0\n  br i1 %ok, label %fast, label %slow\nfast:\n  ret {} %r\nslow:\n  %s = call {} {}({})\n  ret {} %s\n}}\n\n",
+            linkage, ret_llvm, sym, a, flag_ptr, ret_llvm, fast_sym, fa.join(", "), flag_ptr, ret_llvm, ret_llvm, slow_sym, a, ret_llvm
+        );
     }
 
     pub fn gen_drop_glue(&mut self, t: &Ty) {
@@ -458,13 +536,21 @@ struct FnCx<'g, 'a> {
     /// 検査を省ける加算の一時変数（mir::counter_checks）と、いま生成中の代入がそれか
     no_overflow: std::collections::HashSet<Local>,
     unchecked: bool,
+    /// 別の名前で生成する（再帰の和の速い版・検査ありの版）
+    sym_override: Option<String>,
+    /// 自分を呼ぶ所の呼出し先を差し替える（元の名前, 差し替え先）
+    self_sym: Option<(String, String)>,
+    /// めったに通らないブロック（分岐の重みを付ける）
+    cold: HashSet<BB>,
+    /// 入口でスレッドごとの溢れの印（@tsr.sum_flag）の場所を入れる局所変数（再帰の和の速い版）
+    tls_flag: Option<Local>,
 }
 
 impl<'g, 'a> FnCx<'g, 'a> {
     fn new(g: &'g mut LlvmGen<'a>, inst: Instance, body: Rc<Body>) -> Self {
         let local_tys = body.locals.iter().map(|l| mono_ty(g.tcx, &l.ty, &inst.substs)).collect();
         let no_overflow = if g.tcx.opts.overflow_checks { crate::mir::counter_checks(&body) } else { Default::default() };
-        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false, no_overflow, unchecked: false }
+        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false, no_overflow, unchecked: false, sym_override: None, self_sym: None, cold: HashSet::new(), tls_flag: None }
     }
     fn tcx(&self) -> &'a Tcx {
         self.g.tcx
@@ -570,6 +656,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 }
             }
         }
+        if let Some(l) = self.tls_flag {
+            let ptr = self.locals[l as usize].clone();
+            self.store(Prim::Ptr, "@tsr.sum_flag", &ptr);
+        }
         let linkage = if let InstKind::Item(d) = &self.inst.kind {
             if self.tcx().def(*d).has_attr("export") {
                 ""
@@ -579,7 +669,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
         } else {
             "internal "
         };
-        let sym = self.g.fn_sym(&self.inst);
+        let (sym, linkage) = match &self.sym_override {
+            Some(s) => (s.clone(), "internal "),
+            None => (self.g.fn_sym(&self.inst), linkage),
+        };
         let header = format!("define {}{} {}({}) unnamed_addr #0 {{\n", linkage, ret_llvm, sym, params.join(", "));
         self.code.push_str("  br label %bb0\n");
         for (bi, blk) in body.blocks.iter().enumerate() {
@@ -1363,6 +1456,13 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let p = self.layout(&dt).scalar.unwrap_or(Prim::I32);
                 let v = self.operand(discr);
                 let x = self.to_scalar(&v, p);
+                if targets.len() == 1 && self.cold.contains(otherwise) {
+                    // めったに通らない方へは重みを付けた br にする
+                    let c = self.tmp();
+                    self.emit(&format!("{} = icmp eq {} {}, {}", c, p.llvm(), x, int_lit(targets[0].0, prim_bits(p))));
+                    self.emit(&format!("br i1 {}, label %bb{}, label %bb{}, !prof !0", c, targets[0].1, otherwise));
+                    return;
+                }
                 let mut cases = String::new();
                 for (val, b) in targets {
                     let _ = write!(cases, " {} {}, label %bb{}", p.llvm(), int_lit(*val, prim_bits(p)), b);
@@ -1560,7 +1660,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
                         sym
                     }
                 } else {
-                    sym
+                    match &self.self_sym {
+                        Some((from, to)) if *from == sym => to.clone(),
+                        _ => sym,
+                    }
                 }
             }
             Err(ptr) => ptr.clone(),

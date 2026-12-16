@@ -1,0 +1,4 @@
+half 5
+panic at sum_recursion_sub.tsr:2:54: attempt to subtract with overflow
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
