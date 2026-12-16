@@ -13,3 +13,4 @@ entry = "_start"
 [dependencies]
 kura_abi = { path = "../abi" }
 kura_libos = { path = "../libos" }
+kura_crypto = { path = "../crypto" }

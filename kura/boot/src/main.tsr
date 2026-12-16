@@ -20,6 +20,7 @@ use kura_abi.boot.{Handoff, MemRegion, le64}
 use kura_abi.elf
 use kura_crypto.sha256
 use kura_crypto.ed25519
+use kura_crypto.verity
 use std.intrinsics
 
 /// これより古い版のイメージは起動しない（巻き戻し攻撃の防止）
@@ -185,12 +186,13 @@ fn reason(e: u64) -> &'static str {
         E_SIG => "signature of boot.sig is invalid",
         E_ROLLBACK => "image version is older than the minimum (rollback)",
         E_KERNEL_HASH => "kernel image hash does not match the signature",
-        _ => "initrd (root task and servers) hash does not match the signature",
+        _ => "initrd (header or root task) does not match the signed hash tree",
     }
 }
 
-/// 署名を検証する（SR-07）。カーネルと initrd のハッシュが署名済みの値と一致し、版が min 以上であること
-fn verify(k: &[]u8, i: &[]u8, sig: &[]u8, min: u64) -> Result[u64, u64] {
+/// 署名を検証する（SR-07）。カーネルのハッシュと initrd のハッシュ木の根（SR-08）が署名済みの値と一致し、版が min 以上であること。
+/// initrd で今確かめるのは、カーネルが暗号なしで使うヘッダと root.elf だけ。残りは使うサーバが読むときに根から確かめる
+fn verify(k: &[]u8, i: &[]u8, sig: &[]u8, min: u64) -> Result[(u64, [32]u8), u64] {
     if sig.len() != boot.SIG_TOTAL_LEN || le64(sig, 0) != boot.SIG_MAGIC { return Err(E_SIG_FORMAT) }
     let mut s: [64]u8 = [0; 64]
     let mut n = 0
@@ -199,18 +201,21 @@ fn verify(k: &[]u8, i: &[]u8, sig: &[]u8, min: u64) -> Result[u64, u64] {
     let version = le64(sig, 8)
     if version < min { return Err(E_ROLLBACK) }
     let kh = sha256.hash(k)
-    let ih = sha256.hash(i)
+    let mut root: [32]u8 = [0; 32]
     n = 0
     while n < 32 {
         if kh[n] != sig[16 + n] { return Err(E_KERNEL_HASH) }
-        if ih[n] != sig[48 + n] { return Err(E_INITRD_HASH) }
+        root[n] = sig[48 + n]
         n += 1
     }
-    Ok(version)
+    if !verity.verify_header(i, &root) { return Err(E_INITRD_HASH) }
+    let (off, len) = match boot.initrd_find(i, "root.elf") { Some(x) => x, None => return Err(E_INITRD_HASH) }
+    if !verity.verify_range(i, &root, off, len) { return Err(E_INITRD_HASH) }
+    Ok((version, root))
 }
 
 /// 面（0 = A、1 = B）を読み込んで検証する：(カーネル, その長さ, initrd, その長さ, 版)
-fn load_slot(e: &Efi, root: u64, slot: u8, min: u64) -> Result[(u64, u64, u64, u64, u64), u64] {
+fn load_slot(e: &Efi, root: u64, slot: u8, min: u64) -> Result[(u64, u64, u64, u64, (u64, [32]u8)), u64] {
     let d = if slot == 0 { "\\kura\\a\\" } else { "\\kura\\b\\" }
     let (kaddr, klen) = match read_file(e, root, d, "kernel.elf") { Some(x) => x, None => return Err(E_MISSING) }
     let (iaddr, ilen) = match read_file(e, root, d, "initrd.img") { Some(x) => x, None => return Err(E_MISSING) }
@@ -310,7 +315,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
         }
         match &t { Some(tp) => { if !tp.save(&bst) { refuse("cannot write the boot state to the TPM") } }, None => {} }
     }
-    let (kaddr, klen, iaddr, ilen, version) = match load_slot(&e, root, chosen, min) {
+    let (kaddr, klen, iaddr, ilen, (version, iroot)) = match load_slot(&e, root, chosen, min) {
         Ok(x) => x,
         Err(why) => {
             serial.puts("KURA-BOOT: slot ")
@@ -337,7 +342,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     serial.puts(slot_name(chosen))
     serial.puts(": signature OK (Ed25519), image version ")
     serial.dec(version)
-    serial.puts("\n")
+    serial.puts(", initrd hash tree root signed (header and root task checked)\n")
 
     // ---- 3. 計測ブート ----
     match &t {
@@ -478,6 +483,7 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.random_seed = random()
     h.verified = 3
     h.image_version = version
+    h.initrd_root = iroot
     h.boot_slot = chosen as u64
     h.boot_flags = flags
     efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])

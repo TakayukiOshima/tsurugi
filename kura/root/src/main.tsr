@@ -12,6 +12,7 @@ use kura_abi
 use kura_abi.BootInfo
 use kura_abi.boot
 use kura_abi.elf
+use kura_crypto.verity
 
 const ROOT_CN: u64 = kura_abi.SLOT_CNODE
 const ROOT_VS: u64 = kura_abi.SLOT_VSPACE
@@ -74,6 +75,11 @@ fn initrd() -> &'static []u8 {
     let b = bi()
     // SAFETY: カーネルが initrd を読取専用でマップしている
     unsafe { std.intrinsics.slice_from_raw_parts(b.initrd_vaddr as *const u8, b.initrd_len as usize) }
+}
+
+/// initrd の [off, off + len) をハッシュ木の根（ブートローダが署名を確かめた値）から確かめる（SR-08）
+fn intact(off: usize, len: usize) -> bool {
+    verity.verify_range(initrd(), &bi().initrd_root, off, len)
 }
 
 // ---------------- メモリの割当て ----------------
@@ -207,8 +213,8 @@ fn find_server(ps: &[12]Server, n: usize, name: &[]u8) -> Option[u64] {
     None
 }
 
-/// サーバ i を起動する（初回・再起動の両方）
-fn spawn(ps: &[12]Server, n: usize, i: u64) {
+/// サーバ i を起動する（初回・再起動の両方）。イメージが initrd のハッシュ木に合わなければ起動しない（false）
+fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     let p = ps[i as usize]
     let img_name = p.image
     let img = initrd()
@@ -232,6 +238,13 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
         k += 1
     }
     let (off, len) = match found { Some(x) => x, None => panic("server image not found in initrd") }
+    // 読むたびに確かめる（起動した後に書き換えられたイメージで再起動しない）
+    if !intact(off, len) {
+        io.puts("root: ")
+        io.put_bytes(p.name)
+        io.puts(": image does not match the initrd hash tree; not started\n")
+        return false
+    }
     let elfimg = &img[off..off + len]
     let el = match elf.parse(elfimg) { Some(x) => x, None => panic("server image is not an ELF") }
     let mut b = Builder { id: i, ut: slot_untyped(i), next: slot_base(i), vs: 0 }
@@ -338,6 +351,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     info.image_version = bi().image_version
     info.boot_slot = bi().boot_slot
     info.boot_flags = bi().boot_flags
+    info.initrd_root = bi().initrd_root
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
@@ -498,6 +512,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) {
     if core != 0 { check(inv.tcb_set_affinity(tcb, core), "set affinity") }
     check(inv.sc_bind(sc, tcb), "sc bind")
     check(inv.tcb_write_registers5(tcb, true, el.entry, STACK_TOP - 8, server.INFO_VA, 0), "start thread")
+    true
 }
 
 /// サーバ i を止めて、そのオブジェクトをすべて消す（Untyped の revoke でメモリも戻る）
@@ -570,7 +585,9 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     if b.empty_start > 3900 { panic("too many boot capabilities") }
     // ポリシー（initrd 内、ブートローダが署名を検証済み）
     let img = initrd()
+    if !verity.verify_header(img, &b.initrd_root) { panic("initrd header does not match the hash tree") }
     let (poff, plen) = match boot.initrd_find(img, "policy.toml") { Some(x) => x, None => panic("policy.toml not found in initrd") }
+    if !intact(poff, plen) { panic("policy.toml does not match the initrd hash tree") }
     let mut ps: [12]Server = [policy.empty_server(); 12]
     let n = match policy.parse(&img[poff..poff + plen], &mut ps) {
         Ok(n) => n
@@ -637,10 +654,11 @@ extern "C" fn _start(bootinfo: u64) -> ! {
     // 依存順（ポリシーに書いた順）に起動する
     i = 0
     while i < n as u64 {
-        spawn(&ps, n, i)
-        io.puts("root: started ")
-        io.put_bytes(ps[i as usize].name)
-        io.puts("\n")
+        if spawn(&ps, n, i) {
+            io.puts("root: started ")
+            io.put_bytes(ps[i as usize].name)
+            io.puts("\n")
+        }
         i += 1
     }
     // 監視：フォールトを受けたら再起動する。サーバからの要求（状態の問い合わせ・終了の通知）にも答える
@@ -663,7 +681,7 @@ extern "C" fn _start(bootinfo: u64) -> ! {
             if p.restart_always {
                 let t0 = sys.time_ns()
                 destroy(id, p.devices)
-                spawn(&ps, n, id)
+                let _ = spawn(&ps, n, id)
                 restarts[id as usize] += 1
                 io.puts("root: restarted ")
                 io.put_bytes(p.name)

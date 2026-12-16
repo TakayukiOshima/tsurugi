@@ -111,6 +111,8 @@ pub struct ServerInfo {
     /// 最初のスレッドが動くコア（policy の core）と、そのコアと同じ NUMA ノードのコアの集合（ビット c がコア c）
     pub core: u64
     pub node_cores: u64
+    /// initrd のハッシュ木の根（initrd を写したサーバだけ。読むときに kura_crypto.verity で確かめる、SR-08）
+    pub initrd_root: [32]u8
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

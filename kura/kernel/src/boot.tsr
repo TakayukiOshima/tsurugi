@@ -424,6 +424,7 @@ pub fn init(h: &Handoff) {
     bi.image_version = h.image_version
     bi.boot_slot = h.boot_slot
     bi.boot_flags = h.boot_flags
+    bi.initrd_root = h.initrd_root
     let mut nc: u64 = 0
     while nc < smp.count() && nc < 64 { bi.core_numa[nc as usize] = unsafe { smp.NUMA_NODE[nc as usize] } as u8; nc += 1 }
     bi.numa_nodes = unsafe { smp.NUMA_NODES }

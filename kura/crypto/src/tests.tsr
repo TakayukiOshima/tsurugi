@@ -173,3 +173,78 @@ fn blake2b_matches_libsodium() {
     he.finish(&mut out32)
     assert(eqh(&out32, "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"))
 }
+
+// ---------------- initrd のハッシュ木（verity） ----------------
+
+use kura_crypto.verity
+
+/// 130 ブロックのデータ（段 0 が 2 ページ、段 1 が 1 ページ）
+static mut VIMG: [544768]u8 = [0; 544768]
+
+fn vimg() -> &'static mut [544768]u8 {
+    // SAFETY: 試験は 1 つのスレッドで順に動く
+    unsafe { &mut VIMG }
+}
+
+fn vsetup() -> [32]u8 {
+    let img = vimg()
+    let mut i = 0
+    while i < 130 * 4096 { img[i] = (i * 7 + i / 4096) as u8; i += 1 }
+    // ヘッダ：magic、件数 0、データのブロック数 130
+    img[8] = 0; img[9] = 0; img[10] = 0; img[11] = 0
+    img[12] = 130; img[13] = 0; img[14] = 0; img[15] = 0
+    match verity.build(img) { Some(r) => r, None => panic("build") }
+}
+
+@test
+fn verity_shape() {
+    let a = verity.shape(1).unwrap()
+    assert(a.levels == 1 && verity.total_blocks(&a) == 2)
+    let b = verity.shape(130).unwrap()
+    assert(b.levels == 2 && b.pages[0] == 2 && b.pages[1] == 1 && verity.total_blocks(&b) == 133)
+    let c = verity.shape(128).unwrap()
+    assert(c.levels == 1 && verity.total_blocks(&c) == 129)
+    assert(verity.shape(0).is_none())
+}
+
+@test
+fn verity_detects_changes() {
+    let root = vsetup()
+    let img = vimg()
+    // tools/kura.py の verity_tree と同じ根
+    let want = hex("97c1e6a37c891ab8cf9d1f894a8a1b18ff28d26cd99d74837374c5dfd3c787f2")
+    assert(eq(&root, &want[0..32]))
+    assert(verity.verify_range(img, &root, 0, 130 * 4096))
+    assert(verity.verify_header(img, &root))
+    // 別の根では通らない
+    let mut other = root
+    other[0] ^= 1
+    assert(!verity.verify_range(img, &root_copy(&other), 0, 1))
+    // データの 129 番目のブロックを変えると、そのブロックだけが通らない
+    img[129 * 4096 + 5] ^= 0x10
+    assert(!verity.verify_range(img, &root, 129 * 4096, 1))
+    assert(!verity.verify_range(img, &root, 100 * 4096, 40 * 4096))
+    assert(verity.verify_range(img, &root, 0, 128 * 4096))
+    img[129 * 4096 + 5] ^= 0x10
+    assert(verity.verify_range(img, &root, 129 * 4096, 1))
+    // 段 0 のページを変えると、そのページの下のブロックが通らない
+    img[130 * 4096 + 3] ^= 1
+    assert(!verity.verify_range(img, &root, 0, 1))
+    assert(verity.verify_range(img, &root, 128 * 4096, 4096))
+    img[130 * 4096 + 3] ^= 1
+    // 最上段を変えると、どこも通らない
+    img[132 * 4096 + 40] ^= 1
+    assert(!verity.verify_range(img, &root, 128 * 4096, 4096))
+    assert(!verity.verify_header(img, &root))
+    img[132 * 4096 + 40] ^= 1
+    // ヘッダのブロック数を変えると形が合わない
+    img[12] = 129
+    assert(!verity.verify_range(img, &root, 4096, 1))
+    img[12] = 130
+    // 範囲の外
+    assert(!verity.verify_range(img, &root, 130 * 4096, 1))
+    assert(!verity.verify_range(img, &root, 4096, 130 * 4096))
+    assert(verity.verify_range(img, &root, 130 * 4096, 0))
+}
+
+fn root_copy(r: &[32]u8) -> [32]u8 { *r }

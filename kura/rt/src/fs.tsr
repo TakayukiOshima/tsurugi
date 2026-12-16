@@ -4,6 +4,7 @@
 use kura_libos.server
 use kura_rt.store
 use kura_abi.boot
+use kura_rt.sys as rsys
 
 struct Fs {
     files: HashMap[String, Vec[u8]]
@@ -99,10 +100,7 @@ pub fn snapshot() -> Vec[(u8, Vec[u8])] {
 
 fn initrd_files() -> Vec[(String, Vec[u8])] {
     let mut v = Vec.new()
-    let n = server.info().initrd_len
-    if n == 0 { return v }
-    // SAFETY: initrd が INITRD_VA に写されている
-    let img = unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+    let img = match rsys.verified_initrd() { Some(i) => i, None => return v }
     let cnt = boot.initrd_count(img)
     let mut k = 0usize
     while k < cnt {
@@ -110,7 +108,7 @@ fn initrd_files() -> Vec[(String, Vec[u8])] {
             Some((nl, off, len)) => {
                 let e = 16 + k * 64
                 let name = String.from_utf8_lossy(&img[e..e + nl])
-                if name.starts_with("rootfs/") { v.push((norm(name.slice(6, name.len())), Vec.from_slice(&img[off..off + len]))) }
+                if name.starts_with("rootfs/") && rsys.initrd_intact(img, off, len, name.as_str()) { v.push((norm(name.slice(6, name.len())), Vec.from_slice(&img[off..off + len]))) }
             }
             None => {}
         }
@@ -184,10 +182,7 @@ pub fn init() {
     let f = Fs { files: HashMap.new(), dirs: Vec.from_slice(&[String.from("/")]), open: Vec.new(), next_fd: 100, cwd: String.from("/"), dirty: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { FS = std.boxed.Box.into_raw(std.boxed.Box.new(f)) as u64 }
-    let n = server.info().initrd_len
-    if n == 0 { return }
-    // SAFETY: initrd が INITRD_VA に写されている
-    let img = unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+    let img = match rsys.verified_initrd() { Some(i) => i, None => return }
     let cnt = boot.initrd_count(img)
     let mut k = 0usize
     while k < cnt {
@@ -195,7 +190,7 @@ pub fn init() {
             Some((nl, off, len)) => {
                 let e = 16 + k * 64
                 let name = String.from_utf8_lossy(&img[e..e + nl])
-                if name.starts_with("rootfs/") {
+                if name.starts_with("rootfs/") && rsys.initrd_intact(img, off, len, name.as_str()) {
                     let p = norm(name.slice(6, name.len()))
                     mkdirs(parent(p.as_str()).as_str())
                     let _ = fs().files.insert(p, Vec.from_slice(&img[off..off + len]))

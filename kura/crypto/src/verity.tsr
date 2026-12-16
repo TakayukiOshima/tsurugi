@@ -1,0 +1,164 @@
+//! initrd のハッシュ木（SR-08、dm-verity 相当）。
+//!
+//! initrd.img はデータの領域（4 KiB のブロック D 個）の後ろにハッシュ木を置く。D は initrd のヘッダの 12 バイト目（u32）。
+//! - 段 0：データの各ブロックの SHA-256 を 4 KiB のページに 128 個ずつ並べる（余りは 0）
+//! - 段 k+1：段 k の各ページの SHA-256 を同じように並べる。1 ページになった段が最上段
+//! - 根 = SHA-256("KURAVRT1" ‖ D（u64、リトルエンディアン）‖ 最上段のページ)
+//!
+//! 段は下から順に置く（段 0 のページ、段 1 のページ、…、最上段）。boot.sig は initrd 全体のハッシュの代わりに根に署名する。
+//! ブートローダは署名と、カーネルが暗号なしで使う部分（ヘッダと root.elf）だけを確かめ、残りのブロックは使うサーバが読むときに
+//! 根からの経路ごと確かめる（root task はサーバのイメージとポリシー、ファイルサーバは開くファイル、kura_rt は rootfs/ と引数）。
+//! 確かめた後に書き換えられたブロックも、次に読むときに見つかる。
+
+use kura_crypto.sha256
+
+pub const BLOCK: usize = 4096
+pub const PER_PAGE: usize = 128
+pub const MAX_LEVELS: usize = 8
+pub const ROOT_TAG: &str = "KURAVRT1"
+
+/// 木の形：データのブロック数、段の数、各段の先頭のブロック番号とページ数
+@derive(Clone, Copy)
+pub struct Layout {
+    pub blocks: usize
+    pub levels: usize
+    pub start: [8]usize
+    pub pages: [8]usize
+}
+
+fn le32(b: &[]u8, off: usize) -> usize {
+    (b[off] as usize) | ((b[off + 1] as usize) << 8) | ((b[off + 2] as usize) << 16) | ((b[off + 3] as usize) << 24)
+}
+
+/// データのブロック数が blocks のときの木の形（イメージの全体の大きさ total とは別に求める）
+pub fn shape(blocks: usize) -> Option[Layout] {
+    if blocks == 0 { return None }
+    let mut l = Layout { blocks: blocks, levels: 0, start: [0; 8], pages: [0; 8] }
+    let mut n = blocks
+    let mut at = blocks
+    loop {
+        if l.levels == MAX_LEVELS { return None }
+        let p = (n + PER_PAGE - 1) / PER_PAGE
+        l.start[l.levels] = at
+        l.pages[l.levels] = p
+        l.levels += 1
+        at += p
+        if p == 1 { break }
+        n = p
+    }
+    Some(l)
+}
+
+/// イメージ全体のブロック数（データと木）
+pub fn total_blocks(l: &Layout) -> usize {
+    l.start[l.levels - 1] + 1
+}
+
+/// イメージの形を読む。大きさが 4 KiB の倍数で、ヘッダの D と木の大きさがちょうど合うこと
+pub fn layout(img: &[]u8) -> Option[Layout] {
+    if img.len() < BLOCK || img.len() % BLOCK != 0 { return None }
+    let l = match shape(le32(img, 12)) { Some(l) => l, None => return None }
+    if total_blocks(&l) * BLOCK != img.len() { return None }
+    Some(l)
+}
+
+fn page_hash(img: &[]u8, blk: usize) -> [32]u8 {
+    sha256.hash(&img[blk * BLOCK..(blk + 1) * BLOCK])
+}
+
+fn entry_is(img: &[]u8, page_blk: usize, idx: usize, h: &[32]u8) -> bool {
+    let o = page_blk * BLOCK + idx * 32
+    let mut d: u8 = 0
+    let mut i = 0
+    while i < 32 { d |= img[o + i] ^ h[i]; i += 1 }
+    d == 0
+}
+
+/// 最上段のページから根を求める
+pub fn root_of(img: &[]u8, l: &Layout) -> [32]u8 {
+    let mut s = sha256.Sha256.new()
+    s.update(ROOT_TAG.as_bytes())
+    let mut d: [8]u8 = [0; 8]
+    let mut i = 0
+    while i < 8 { d[i] = (l.blocks >> (8 * i)) as u8; i += 1 }
+    s.update(&d)
+    let top = l.start[l.levels - 1]
+    s.update(&img[top * BLOCK..(top + 1) * BLOCK])
+    s.finish()
+}
+
+fn same(a: &[32]u8, b: &[32]u8) -> bool {
+    let mut d: u8 = 0
+    let mut i = 0
+    while i < 32 { d |= a[i] ^ b[i]; i += 1 }
+    d == 0
+}
+
+/// 段 level の idx 番目のページを、根までの経路で確かめる
+fn check_path(img: &[]u8, l: &Layout, root: &[32]u8, level: usize, idx: usize) -> bool {
+    let mut lv = level
+    let mut i = idx
+    while lv + 1 < l.levels {
+        let h = page_hash(img, l.start[lv] + i)
+        if !entry_is(img, l.start[lv + 1] + i / PER_PAGE, i % PER_PAGE, &h) { return false }
+        lv += 1
+        i = i / PER_PAGE
+    }
+    i == 0 && same(&root_of(img, l), root)
+}
+
+/// データの [off, off + len) を含むブロックを確かめる（根が root の木で）
+pub fn verify_range(img: &[]u8, root: &[32]u8, off: usize, len: usize) -> bool {
+    let l = match layout(img) { Some(l) => l, None => return false }
+    let data = l.blocks * BLOCK
+    if off > data || len > data - off { return false }
+    if len == 0 { return check_path(img, &l, root, l.levels - 1, 0) }
+    let b0 = off / BLOCK
+    let b1 = (off + len - 1) / BLOCK
+    let mut have = false
+    let mut last = 0
+    let mut b = b0
+    while b <= b1 {
+        let p = b / PER_PAGE
+        if !have || p != last {
+            if !check_path(img, &l, root, 0, p) { return false }
+            have = true
+            last = p
+        }
+        let h = page_hash(img, b)
+        if !entry_is(img, l.start[0] + p, b % PER_PAGE, &h) { return false }
+        b += 1
+    }
+    true
+}
+
+/// initrd のヘッダ（16 バイトとエントリの表）を確かめる
+pub fn verify_header(img: &[]u8, root: &[32]u8) -> bool {
+    if !verify_range(img, root, 0, 16) { return false }
+    let n = le32(img, 8)
+    if n > img.len() / 64 { return false }
+    verify_range(img, root, 0, 16 + 64 * n)
+}
+
+/// データの後ろに木を書いて根を返す（img はデータ blocks 個と木の大きさちょうど。試験とイメージの作成用）
+pub fn build(img: &mut []u8) -> Option[[32]u8] {
+    if img.len() < BLOCK { return None }
+    let l = match shape(le32(img, 12)) { Some(l) => l, None => return None }
+    if total_blocks(&l) * BLOCK != img.len() { return None }
+    let mut k = l.blocks * BLOCK
+    while k < img.len() { img[k] = 0; k += 1 }
+    let mut lv = 0
+    while lv < l.levels {
+        let (src, n) = if lv == 0 { (0, l.blocks) } else { (l.start[lv - 1], l.pages[lv - 1]) }
+        let mut i = 0
+        while i < n {
+            let h = page_hash(img, src + i)
+            let o = (l.start[lv] + i / PER_PAGE) * BLOCK + (i % PER_PAGE) * 32
+            let mut j = 0
+            while j < 32 { img[o + j] = h[j]; j += 1 }
+            i += 1
+        }
+        lv += 1
+    }
+    Some(root_of(img, &l))
+}

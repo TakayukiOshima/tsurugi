@@ -1,10 +1,13 @@
 //! ファイルサーバ（基本設計書 7.3、FR-24 の読取専用ルート FS）：initrd の www/ 以下を /srv/www として公開する。
 //! ディレクトリは Endpoint の badge で表し（下位12ビット：公開ディレクトリ番号、ビット12：読取、ビット13：書込、9.1）、
 //! パスを正規化した結果が badge の公開ディレクトリの外に出れば PermissionDenied を返す（T-07）。
+//! 開くときはヘッダとファイル全体を、読むときは読む範囲のブロックを initrd のハッシュ木の根から確かめ、合わなければ
+//! IntegrityError を返す（SR-08、dm-verity と同じく読むたびに確かめる）。
 
 use kura_libos.{io, sys, server, rt}
 use kura_abi
 use kura_abi.boot
+use kura_crypto.verity
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
@@ -24,6 +27,17 @@ fn initrd() -> &'static []u8 {
     let n = server.info().initrd_len
     // SAFETY: root task が initrd を読取専用でマップしている
     unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
+}
+
+/// initrd の [off, off + len) がハッシュ木に合うか
+fn intact(off: usize, len: usize) -> bool {
+    verity.verify_range(initrd(), &server.info().initrd_root, off, len)
+}
+
+fn report(off: usize) {
+    io.puts("fs: integrity error at initrd offset ")
+    io.dec(off as u64)
+    io.puts(" (does not match the signed hash tree)\n")
 }
 
 /// パスを正規化する（"." と ".." と重複した "/" を処理）。ルートより上に出たら None。結果は out[0..n]
@@ -78,7 +92,9 @@ fn open(badge: u64, path: &[]u8, files: &mut [32]File) -> (u64, u64) {
     while j < rest.len() { name[k] = rest[j]; k += 1; j += 1 }
     // SAFETY: name[0..k] は ASCII（パスのバイト列）
     let nm = unsafe { std.intrinsics.str_from_utf8_unchecked(&name[0..k]) }
+    if !verity.verify_header(initrd(), &server.info().initrd_root) { report(0); return (kura_abi.E_INTEGRITY, 0) }
     let (off, len) = match boot.initrd_find(initrd(), nm) { Some(x) => x, None => return (kura_abi.E_FAILED_LOOKUP, 0) }
+    if !intact(off, len) { report(off); return (kura_abi.E_INTEGRITY, 0) }
     let mut fd = 0
     while fd < 32 {
         if !files[fd].used {
@@ -119,10 +135,12 @@ extern "C" fn _start(info: u64) -> ! {
                     let avail = if pos < f.len { f.len - pos } else { 0 }
                     let mut n = if (avail as u64) < want { avail as u64 } else { want }
                     if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
-                    let img = initrd()
-                    sys.put_bytes(&img[f.off + pos..f.off + pos + n as usize])
-                    len = sys.words_for(n)
-                    [kura_abi.OK, n, 0, 0]
+                    if !intact(f.off + pos, n as usize) { report(f.off + pos); [kura_abi.E_INTEGRITY, 0, 0, 0] } else {
+                        let img = initrd()
+                        sys.put_bytes(&img[f.off + pos..f.off + pos + n as usize])
+                        len = sys.words_for(n)
+                        [kura_abi.OK, n, 0, 0]
+                    }
                 }
             }
             kura_abi.FS_WRITE => {

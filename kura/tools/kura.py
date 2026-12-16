@@ -5,6 +5,7 @@
   python3 kura/tools/kura.py run              # QEMU（OVMF）で起動し、シリアル出力を表示する
   python3 kura/tools/kura.py test             # 結合テスト（ktest）を QEMU で実行し、結果を判定する
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
+  python3 kura/tools/kura.py verity           # initrd のファイルを署名の後で書き換え、読むときにハッシュ木で見つかることを確かめる（SR-08）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
   python3 kura/tools/kura.py esp              # OS の更新を ESP に書く：A 面の Kura が B 面に版 2 を書き、次の起動で B 面が動く
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
@@ -27,7 +28,7 @@ IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
             ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
-EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html")]  # (initrd 内の名前, ファイル)
+EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("www/verity.txt", "rootfs/www/verity.txt")]  # (initrd 内の名前, ファイル)
 BASE = [p for p in PROGRAMS if p[0] != "ktest.elf"]
 # virtio の PCI デバイスの指定。iommu_platform=on で、デバイスの DMA も IOMMU（intel-iommu）を通す
 VIRTIO = "disable-legacy=on,iommu_platform=on"
@@ -175,8 +176,22 @@ def build_pkg(d, release=True):
     return os.path.join(KURA, d, "target", prof)
 
 
+def verity_tree(data):
+    """データ（4 KiB の倍数）の後ろに置くハッシュ木と根（SR-08、kura/crypto/src/verity.tsr と同じ形）"""
+    h = lambda b: hashlib.sha256(b).digest()
+    blocks = len(data) // 4096
+    hashes = [h(data[i * 4096:(i + 1) * 4096]) for i in range(blocks)]
+    tree = b""
+    while True:
+        pages = [b"".join(hashes[i:i + 128]).ljust(4096, b"\0") for i in range(0, len(hashes), 128)]
+        tree += b"".join(pages)
+        if len(pages) == 1:
+            return tree, h(b"KURAVRT1" + struct.pack("<Q", blocks) + pages[0])
+        hashes = [h(p) for p in pages]
+
+
 def mkinitrd(files):
-    """files: [(名前, 内容)]。各ファイルを 4 KiB 境界に置く"""
+    """files: [(名前, 内容)]。各ファイルを 4 KiB 境界に置き、後ろにハッシュ木を足す。(イメージ, 木の根, {名前: (先頭, 長さ)})"""
     n = len(files)
     hdr = 16 + 64 * n
     off = (hdr + 4095) & ~4095
@@ -188,16 +203,19 @@ def mkinitrd(files):
         blobs.append((off, data))
         off = (off + len(data) + 4095) & ~4095
     out = bytearray(off)
-    out[0:16] = struct.pack("<QII", 0x44524E494152554B, n, 0)
+    out[0:16] = struct.pack("<QII", 0x44524E494152554B, n, off // 4096)
     for i, e in enumerate(entries):
         out[16 + 64 * i:16 + 64 * (i + 1)] = e
     for o, d in blobs:
         out[o:o + len(d)] = d
-    return bytes(out)
+    tree, root = verity_tree(bytes(out))
+    where = {name: (o, len(d)) for (name, d), (o, _) in zip(files, blobs)}
+    return bytes(out) + tree, root, where
 
 
-def build(tamper=False, version=None, slot="a", env=None, fresh=True):
+def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_file=None):
     """起動イメージを作り、ESP の面（slot = "a" か "b"、\\kura\\<slot>\\）に置く。fresh なら ESP を作り直す（もう一方の面は消える）。
+    tamper_file：署名した後でそのファイルの中身を 1 バイト書き換える（ハッシュ木の試験、SR-08）
     env：プロファイルの *.env に足す行（A/B の試験で面ごとに振る舞いを変える）"""
     programs, extra, _, _ = PROFILES[PROFILE]
     if env is None and os.environ.get("KURA_ENV"):
@@ -220,9 +238,9 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
         if env and name.endswith(".env"):
             data = data.rstrip(b"\n") + b"\n" + "".join(l + "\n" for l in env).encode()
         files.append((name, data))
-    initrd = mkinitrd(files)
+    initrd, root, where = mkinitrd(files)
     kimg = open(kernel, "rb").read()
-    signed = struct.pack("<QQ", 0x314749534152554B, IMAGE_VERSION if version is None else version) + hashlib.sha256(kimg).digest() + hashlib.sha256(initrd).digest()
+    signed = struct.pack("<QQ", 0x314749534152554B, IMAGE_VERSION if version is None else version) + hashlib.sha256(kimg).digest() + root
     sig = signed + k.sign(signed)
     assert len(sig) == 144
     approval = pcr_approval(kimg, initrd)
@@ -231,6 +249,11 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True):
         b = bytearray(initrd)
         b[-1] ^= 0xFF
         b[4096 + 100] ^= 0x01
+        initrd = bytes(b)
+    if tamper_file:
+        b = bytearray(initrd)
+        o, n = where[tamper_file]
+        b[o + n // 2] ^= 0x01
         initrd = bytes(b)
     esp = os.path.join(BUILD, "esp")
     if fresh:
@@ -843,7 +866,7 @@ def main():
         # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
         # 他のコアのカーネルが出す監査ログの行は、ユーザ空間の出力の行の途中に割り込みうるので除いてから判定する
         plain = re.sub(r"audit: #\d+[^\n]*\n", "", out)
-        ok = "KTEST: ALL PASSED" in plain and "KPTI self-check passed" in out
+        ok = "KTEST: ALL PASSED" in plain and "KPTI self-check passed" in out and "KTEST: SR-08 verity.txt: Ok" in plain
         # 投機実行への対策（SR-06）の一覧が出ていること（CPU が持つものは各コアで設定して読み直している）
         if "kura: speculation controls:" not in out:
             print("kura: expected the speculation controls line")
@@ -1034,6 +1057,18 @@ def main():
         sys.exit(0 if esp_test() else 1)
     elif cmd == "secureboot":
         sys.exit(0 if secureboot_test() else 1)
+    elif cmd == "verity":
+        # SR-08：署名の後で initrd のファイルを 1 バイト書き換える。ローダはヘッダと root task しか確かめないので起動し、
+        # ファイルサーバがそのファイルを開くときに見つけて IntegrityError を返す（ほかのファイル・サーバはそのまま動く）
+        os.environ.setdefault("KURA_SMP", "4")
+        os.environ.setdefault("KURA_NUMA", "2")
+        build(tamper_file="www/verity.txt")
+        rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "600")))
+        plain = re.sub(r"audit: #\d+[^\n]*\n", "", out)
+        ok = ("KTEST: ALL PASSED" in plain and "KTEST: SR-08 verity.txt: IntegrityError" in plain
+              and "fs: integrity error" in plain and "initrd hash tree root signed" in out)
+        print("\nkura: SR-08 (tampered initrd file is refused when read)", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
     elif cmd == "test-unsigned":
         build(tamper=True)
         rc, out = qemu(timeout=120)

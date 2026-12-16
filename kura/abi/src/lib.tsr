@@ -43,6 +43,8 @@ pub const E_REVOKE_FIRST: u64 = 10
 pub const E_NOT_ENOUGH_MEMORY: u64 = 11
 pub const E_PREEMPTED: u64 = 12
 pub const E_TIMEOUT: u64 = 13
+/// 読もうとした内容がハッシュ木に合わない（initrd の改ざん、SR-08）
+pub const E_INTEGRITY: u64 = 14
 
 /// エラーコードの名前（ログ・テスト用）
 pub fn error_name(e: u64) -> &'static str {
@@ -61,6 +63,7 @@ pub fn error_name(e: u64) -> &'static str {
         11 => "NotEnoughMemory"
         12 => "Preempted"
         13 => "Timeout"
+        14 => "IntegrityError"
         _ => "Unknown"
     }
 }
@@ -270,6 +273,8 @@ pub struct BootInfo {
     /// コア c の NUMA ノード（ACPI の SRAT から。なければ 0）と、ノードの数
     pub core_numa: [64]u8
     pub numa_nodes: u64
+    /// initrd のハッシュ木の根（ブートローダが署名を確かめた値、SR-08）
+    pub initrd_root: [32]u8
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

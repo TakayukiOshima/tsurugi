@@ -5,12 +5,19 @@ version = 1
 name = "kura_abi"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/root/../abi"
-sha256 = "f7e9b51688955443efbbaa0f379100591cea6d2c6fa6cd86a29054821409e812"
+sha256 = "511ca630938f892953cfb51d597f66b27bd7a61a3936a7159ab93fc4e9c777c1"
+dependencies = []
+
+[[package]]
+name = "kura_crypto"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/root/../crypto"
+sha256 = "73135bc394f7422b2159ba5087d6c38dc393cdcf9031ea0346d58a8297de3b99"
 dependencies = []
 
 [[package]]
 name = "kura_libos"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/root/../libos"
-sha256 = "e183592c4b16776828c222b08c172a825fe5874268dc5dbc85275e7ef699003e"
+sha256 = "1f8df6e8b95b0c4f0ed3f2b0bfece25fb6f35054959bd766128117450e886ea1"
 dependencies = ["kura_abi"]

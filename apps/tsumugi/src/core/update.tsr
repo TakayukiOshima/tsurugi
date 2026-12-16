@@ -130,8 +130,50 @@ pub struct Slots {
 /// それぞれ 8 バイト（リトルエンディアン）の長さと中身で
 pub const KURA_BUNDLE_MAGIC: &str = "KURAUPD1"
 pub const KURA_FILES: [4]&str = ["kernel.elf", "initrd.img", "boot.sig", "pcr.sig"]
-/// boot.sig の先頭（"KURASIG1"、版、SHA-256(kernel)、SHA-256(initrd)、Ed25519 の署名）
+/// boot.sig の先頭（"KURASIG1"、版、SHA-256(kernel)、initrd のハッシュ木の根、Ed25519 の署名）
 const KURA_SIG_LEN: usize = 144
+
+/// Kura の initrd のハッシュ木（SR-08、tsurugi の kura/crypto/src/verity.tsr と同じ形）：データ（4 KiB のブロック、
+/// 数はヘッダの 12 バイト目）の各ブロックの SHA-256 を 4 KiB のページに 128 個ずつ並べ、1 ページになるまで段を重ねる。
+/// 根 = SHA-256("KURAVRT1" ‖ ブロック数（u64）‖ 最上段のページ)。(木, 根)
+fn kura_verity_tree(data: &[]u8) -> (Vec[u8], Hash) {
+    let blocks = data.len() / 4096
+    let mut hashes: Vec[Hash] = Vec.new()
+    let mut i = 0usize
+    while i < blocks { hashes.push(crypto.sha256(&data[i * 4096..(i + 1) * 4096])); i += 1 }
+    let mut tree: Vec[u8] = Vec.new()
+    loop {
+        let start = tree.len()
+        let mut next: Vec[Hash] = Vec.new()
+        let mut p = 0usize
+        while p < hashes.len() {
+            let at = tree.len()
+            let mut k = p
+            while k < hashes.len() && k < p + 128 { tree.extend_from_slice(&hashes[k]); k += 1 }
+            tree.resize(at + 4096, 0u8)
+            next.push(crypto.sha256(&tree.as_slice()[at..at + 4096]))
+            p += 128
+        }
+        if next.len() == 1 {
+            let mut r: Vec[u8] = Vec.from_slice(b"KURAVRT1")
+            let mut b = blocks as u64
+            let mut j = 0; while j < 8 { r.push(b as u8); b = b >> 8; j += 1 }
+            r.extend_from_slice(&tree.as_slice()[start..start + 4096])
+            return (tree, crypto.sha256(r.as_slice()))
+        }
+        hashes = next
+    }
+}
+
+/// initrd.img の後ろの木が中身から作り直したものと同じなら、その根
+pub fn kura_initrd_root(img: &[]u8) -> Option[Hash] {
+    if img.len() < 8192 || img.len() % 4096 != 0 { return None }
+    let blocks = (img[12] as usize) | ((img[13] as usize) << 8) | ((img[14] as usize) << 16) | ((img[15] as usize) << 24)
+    if blocks == 0 || blocks >= img.len() / 4096 { return None }
+    let (tree, root) = kura_verity_tree(&img[0..blocks * 4096])
+    if blocks * 4096 + tree.len() != img.len() || &img[blocks * 4096..img.len()] != tree.as_slice() { return None }
+    Some(root)
+}
 
 pub fn kura_bundle(kernel: &[]u8, initrd: &[]u8, sig: &[]u8, pcr: &[]u8) -> Vec[u8] {
     let mut out = Vec.from_slice(KURA_BUNDLE_MAGIC.as_bytes())
@@ -168,7 +210,13 @@ pub fn parse_kura_bundle(b: &[]u8, version: u64) -> Result[Vec[Vec[u8]], Error] 
     let sig = &out[2]
     if sig.len() != KURA_SIG_LEN || le64(sig.as_slice(), 0) != 0x314749534152554B { return Err(upd("kura-image-bad-sig")) }
     if le64(sig.as_slice(), 8) != version { return Err(upd("kura-image-version-mismatch")) }
-    if crypto.sha256(out[0].as_slice()).as_slice() != &sig[16..48] || crypto.sha256(out[1].as_slice()).as_slice() != &sig[48..80] { return Err(upd("kura-image-hash-mismatch")) }
+    if crypto.sha256(out[0].as_slice()).as_slice() != &sig[16..48] { return Err(upd("kura-image-hash-mismatch")) }
+    // initrd はハッシュ木ごと確かめる（Kura のローダは根の署名とヘッダ・root task だけを確かめ、残りは読むときに確かめるので、
+    // 書く前に全体が木に合うことを見ておく）
+    match kura_initrd_root(out[1].as_slice()) {
+        Some(r) => if r.as_slice() != &sig[48..80] { return Err(upd("kura-image-hash-mismatch")) }
+        None => return Err(upd("kura-image-bad-initrd"))
+    }
     // pcr.sig："KURAPCR1"・承認した方針（32）・RSA 2048 の署名（256）。署名は TPM が確かめる
     if out.len() == 4 && (out[3].len() != 296 || &out[3].as_slice()[0..8] != "KURAPCR1".as_bytes()) { return Err(upd("kura-image-bad-pcr-approval")) }
     Ok(out)
@@ -330,6 +378,31 @@ pub fn effective_params(trust: &TrustRoot, cfg: &SignedRecord, cert: &SignedReco
     Ok(p)
 }
 
+/// ヘッダのブロックと中身のブロックの 2 つに、ハッシュ木を足した initrd（試験用）
+fn test_initrd(payload: &[]u8) -> Vec[u8] {
+    let mut d: Vec[u8] = Vec.from_slice(b"KURAINRD")
+    d.resize(8192, 0u8)
+    d[12] = 2u8
+    let mut i = 0usize
+    while i < payload.len() { d[4096 + i] = payload[i]; i += 1 }
+    let (tree, _) = kura_verity_tree(d.as_slice())
+    d.extend_from_slice(tree.as_slice())
+    d
+}
+
+@test
+fn kura_initrd_hash_tree() {
+    let img = test_initrd(b"initrd v2")
+    // tsurugi の kura/tools/kura.py（verity_tree）と同じ根
+    assert(hex(&kura_initrd_root(img.as_slice()).unwrap()).as_str() == "7a3a06e4a18d404d8ea8a1b2e2798e3a44171407b912f6abe40fd852a98c2942")
+    let mut bad = img.clone()
+    bad[4100] = bad[4100] ^ 1u8
+    assert(kura_initrd_root(bad.as_slice()).is_none())
+    let mut short = img.clone()
+    short.truncate(8192)
+    assert(kura_initrd_root(short.as_slice()).is_none())
+}
+
 @test
 fn kura_slots_write_the_inactive_esp_slot() {
     assert(crypto.init())
@@ -345,7 +418,7 @@ fn kura_slots_write_the_inactive_esp_slot() {
     let slots = Slots.open_at(format("{}/st", fake).as_str(), Some(fake.clone()))
     assert(slots.on_kura() && slots.boot_slot() == 1u8 && slots.state().active == 1u8 && slots.state().counter == 1)
     let kernel = Vec.from_slice(b"\x7fELF kernel v2")
-    let initrd = Vec.from_slice(b"KURAINRD initrd v2")
+    let initrd = test_initrd(b"initrd v2")
     let mk_sig = |v: u64, kh: Hash, ih: Hash| -> Vec[u8] {
         let mut s: Vec[u8] = Vec.new()
         let mut x = 0x314749534152554Bu64
@@ -356,7 +429,7 @@ fn kura_slots_write_the_inactive_esp_slot() {
         s.resize(144, 7u8)
         s
     }
-    let sig = mk_sig(2, crypto.sha256(kernel.as_slice()), crypto.sha256(initrd.as_slice()))
+    let sig = mk_sig(2, crypto.sha256(kernel.as_slice()), kura_initrd_root(initrd.as_slice()).unwrap())
     let mut pcr = Vec.from_slice(b"KURAPCR1")
     pcr.resize(296, 5u8)
     let bundle = kura_bundle(kernel.as_slice(), initrd.as_slice(), sig.as_slice(), pcr.as_slice())

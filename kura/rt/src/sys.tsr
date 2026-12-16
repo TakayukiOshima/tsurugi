@@ -2,6 +2,7 @@
 
 use kura_libos.{sys, server}
 use kura_abi.boot
+use kura_crypto.verity
 
 // ---------------- 出力・入力 ----------------
 
@@ -180,10 +181,33 @@ fn initrd() -> &'static []u8 {
     unsafe { std.intrinsics.slice_from_raw_parts(server.INITRD_VA as *const u8, n as usize) }
 }
 
-pub fn initrd_file(name: &str) -> Option[&'static []u8] {
+/// initrd（ヘッダがハッシュ木に合うときだけ、SR-08）
+pub fn verified_initrd() -> Option[&'static []u8] {
     if server.info().initrd_len == 0 { return None }
     let img = initrd()
-    match boot.initrd_find(img, name) { Some((o, l)) => Some(&img[o..o + l]), None => None }
+    if !verity.verify_header(img, &server.info().initrd_root) {
+        kura_libos.io.puts("kura_rt: initrd header does not match the signed hash tree\n")
+        return None
+    }
+    Some(img)
+}
+
+/// initrd の [off, off + len) がハッシュ木に合うか。合わなければ名前を出す
+pub fn initrd_intact(img: &[]u8, off: usize, len: usize, name: &str) -> bool {
+    if verity.verify_range(img, &server.info().initrd_root, off, len) { return true }
+    kura_libos.io.puts("kura_rt: ")
+    kura_libos.io.puts(name)
+    kura_libos.io.puts(" in the initrd does not match the signed hash tree; ignored\n")
+    false
+}
+
+/// initrd のファイル（ハッシュ木で確かめたもの）
+pub fn initrd_file(name: &str) -> Option[&'static []u8] {
+    let img = match verified_initrd() { Some(i) => i, None => return None }
+    match boot.initrd_find(img, name) {
+        Some((o, l)) => if initrd_intact(img, o, l, name) { Some(&img[o..o + l]) } else { None }
+        None => None
+    }
 }
 
 fn lines_of(b: &[]u8) -> Vec[String] {
