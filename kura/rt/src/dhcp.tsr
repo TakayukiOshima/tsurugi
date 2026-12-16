@@ -40,7 +40,7 @@ pub fn message4(typ: u8, xid: u32, mac: &[6]u8, ciaddr: [4]u8, requested: Option
     match requested { Some(a) => { m.extend_from_slice(&[50u8, 4u8]); m.extend_from_slice(&a) }, None => {} }
     match server { Some(a) => { m.extend_from_slice(&[54u8, 4u8]); m.extend_from_slice(&a) }, None => {} }
     // 欲しい選択肢：サブネットマスク・ルータ・DNS・リース時間・T1・T2
-    m.extend_from_slice(&[55u8, 6u8, 1u8, 3u8, 6u8, 51u8, 58u8, 59u8])
+    m.extend_from_slice(&[55u8, 7u8, 1u8, 3u8, 6u8, 42u8, 51u8, 58u8, 59u8])
     m.push(255u8)
     while m.len() < 300 { m.push(0u8) }
     m
@@ -55,6 +55,8 @@ pub struct Lease4 {
     pub mask: [4]u8
     pub router: [4]u8
     pub dns: Vec[[4]u8]
+    /// NTP サーバ（選択肢 42）
+    pub ntp: Vec[[4]u8]
     /// リース時間と更新の時刻（秒。T1 がなければリース時間の半分）
     pub lease: u32
     pub t1: u32
@@ -67,7 +69,7 @@ pub fn parse4(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Lease4] {
     if m.len() < 240 || m[0] != 2u8 || rd32(m, 4) != xid || m[236] != MAGIC[0] || m[237] != MAGIC[1] || m[238] != MAGIC[2] || m[239] != MAGIC[3] { return None }
     let mut k = 0usize
     while k < 6 { if m[28 + k] != mac[k] { return None }; k += 1 }
-    let mut l = Lease4 { typ: 0u8, addr: addr4(m, 16), server: [0u8; 4], mask: [255u8, 255u8, 255u8, 0u8], router: [0u8; 4], dns: Vec.new(), lease: 0u32, t1: 0u32 }
+    let mut l = Lease4 { typ: 0u8, addr: addr4(m, 16), server: [0u8; 4], mask: [255u8, 255u8, 255u8, 0u8], router: [0u8; 4], dns: Vec.new(), ntp: Vec.new(), lease: 0u32, t1: 0u32 }
     let mut i = 240usize
     while i < m.len() {
         let c = m[i]
@@ -84,6 +86,8 @@ pub fn parse4(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Lease4] {
         if c == 51u8 && n == 4 { l.lease = rd32(m, v) }
         if c == 58u8 && n == 4 { l.t1 = rd32(m, v) }
         if c == 6u8 && n % 4 == 0 { let mut j = 0usize; while j < n && l.dns.len() < 4 { l.dns.push(addr4(m, v + j)); j += 4 } }
+        // NTP サーバ（RFC 2132 8.3）
+        if c == 42u8 && n % 4 == 0 { let mut j = 0usize; while j < n && l.ntp.len() < 4 { l.ntp.push(addr4(m, v + j)); j += 4 } }
         i = v + n
     }
     if l.typ == 0u8 { return None }
@@ -126,8 +130,8 @@ pub fn message6(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, add
         }
         opt6(&mut m, 3u16, ia.as_slice())
     }
-    // 欲しい選択肢：DNS サーバ（23）。経過時間（8）は 0。Solicit は Rapid Commit（14）も申し出る
-    opt6(&mut m, 6u16, &[0u8, 23u8])
+    // 欲しい選択肢：DNS サーバ（23）と SNTP サーバ（31、RFC 4075）。経過時間（8）は 0。Solicit は Rapid Commit（14）も申し出る
+    opt6(&mut m, 6u16, &[0u8, 23u8, 0u8, 31u8])
     opt6(&mut m, 8u16, &[0u8, 0u8])
     if typ == SOLICIT { opt6(&mut m, 14u16, &[]) }
     m
@@ -141,6 +145,8 @@ pub struct Reply6 {
     /// IA_NA で渡されたアドレスと有効期間（秒）
     pub addr: Option[([16]u8, u32)]
     pub dns: Vec[[16]u8]
+    /// SNTP サーバ（選択肢 31）
+    pub ntp: Vec[[16]u8]
     pub rapid: bool
     /// IA_NA の中の状態の符号（0 = 成功。2 = NoAddrsAvail など）
     pub status: u16
@@ -152,7 +158,7 @@ fn addr16(b: &[]u8, i: usize) -> [16]u8 { let mut a = [0u8; 16]; let mut k = 0us
 pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
     if m.len() < 4 || (m[0] != ADVERTISE && m[0] != REPLY) { return None }
     if ((m[1] as u32) << 16 | (m[2] as u32) << 8 | (m[3] as u32)) != (xid & 0xFFFFFFu32) { return None }
-    let mut r = Reply6 { typ: m[0], server_id: Vec.new(), addr: None, dns: Vec.new(), rapid: false, status: 0u16 }
+    let mut r = Reply6 { typ: m[0], server_id: Vec.new(), addr: None, dns: Vec.new(), ntp: Vec.new(), rapid: false, status: 0u16 }
     let mut client_ok = false
     let mut i = 4usize
     while i + 4 <= m.len() {
@@ -164,6 +170,7 @@ pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
         if code == 2u16 { r.server_id = Vec.from_slice(&m[v..v + n]) }
         if code == 14u16 { r.rapid = true }
         if code == 23u16 && n % 16 == 0 { let mut j = 0usize; while j < n && r.dns.len() < 4 { r.dns.push(addr16(m, v + j)); j += 16 } }
+        if code == 31u16 && n % 16 == 0 { let mut j = 0usize; while j < n && r.ntp.len() < 4 { r.ntp.push(addr16(m, v + j)); j += 16 } }
         if code == 3u16 && n >= 12 {
             // IA_NA の中：IAADDR（5）と状態（13）
             let mut k = v + 12
@@ -184,7 +191,7 @@ pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
 
 /// 試験用の DHCPv6 のサーバ：クライアントのメッセージ q に答える（Solicit に Rapid Commit があれば Reply、なければ Advertise。
 /// Request には Reply、Information-Request には DNS だけの Reply）。addr はクライアントに渡すアドレス
-pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8) -> Option[Vec[u8]] {
+pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8, ntp: &[][16]u8) -> Option[Vec[u8]] {
     if q.len() < 4 { return None }
     let typ = q[0]
     if typ != SOLICIT && typ != REQUEST6 && typ != INFO_REQUEST { return None }
@@ -224,6 +231,9 @@ pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8) -> Opt
     let mut d: Vec[u8] = Vec.new()
     for a in dns.iter() { d.extend_from_slice(a) }
     if !d.is_empty() { opt6(&mut m, 23u16, d.as_slice()) }
+    let mut t: Vec[u8] = Vec.new()
+    for a in ntp.iter() { t.extend_from_slice(a) }
+    if !t.is_empty() { opt6(&mut m, 31u16, t.as_slice()) }
     Some(m)
 }
 
@@ -241,10 +251,10 @@ fn dhcpv4_messages() {
     a.extend_from_slice(&[0u8; 202])
     a.extend_from_slice(&MAGIC)
     a.extend_from_slice(&[53u8, 1u8, ACK, 54u8, 4u8, 10u8, 0u8, 2u8, 2u8, 51u8, 4u8, 0u8, 1u8, 81u8, 128u8, 1u8, 4u8, 255u8, 255u8, 255u8, 0u8])
-    a.extend_from_slice(&[3u8, 4u8, 10u8, 0u8, 2u8, 2u8, 6u8, 4u8, 10u8, 0u8, 2u8, 3u8, 0u8, 255u8])
+    a.extend_from_slice(&[3u8, 4u8, 10u8, 0u8, 2u8, 2u8, 6u8, 4u8, 10u8, 0u8, 2u8, 3u8, 42u8, 4u8, 10u8, 0u8, 2u8, 4u8, 0u8, 255u8])
     let l = parse4(a.as_slice(), 0x01020304u32, &mac).unwrap()
     assert(l.typ == ACK && l.addr == [10u8, 0u8, 2u8, 15u8] && l.server == [10u8, 0u8, 2u8, 2u8] && l.router == [10u8, 0u8, 2u8, 2u8])
-    assert(l.mask == [255u8, 255u8, 255u8, 0u8] && l.dns.len() == 1 && l.dns[0] == [10u8, 0u8, 2u8, 3u8] && l.lease == 86400u32 && l.t1 == 43200u32)
+    assert(l.mask == [255u8, 255u8, 255u8, 0u8] && l.dns.len() == 1 && l.dns[0] == [10u8, 0u8, 2u8, 3u8] && l.lease == 86400u32 && l.t1 == 43200u32 && l.ntp.len() == 1 && l.ntp[0] == [10u8, 0u8, 2u8, 4u8])
     // 別の xid・別の MAC・壊れた選択肢は読まない
     assert(parse4(a.as_slice(), 5u32, &mac).is_none())
     assert(parse4(a.as_slice(), 0x01020304u32, &[0u8; 6]).is_none())
@@ -263,16 +273,16 @@ fn dhcpv6_exchange_with_the_test_server() {
     let dns = [0xfdu8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x53u8]
     // Solicit（Rapid Commit）→ Reply
     let s = message6(SOLICIT, 0x123456u32, &mac, 7u32, &[], None)
-    let r = parse6(serve6(s.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123456u32, &mac).unwrap()
+    let r = parse6(serve6(s.as_slice(), &smac, addr, &[dns], &[dns]).unwrap().as_slice(), 0x123456u32, &mac).unwrap()
     assert(r.typ == REPLY && r.rapid && r.addr == Some((addr, 7200u32)) && r.dns.len() == 1 && r.dns[0] == dns && r.server_id == duid(&smac) && r.status == 0u16)
     // Request → Reply、Information-Request → DNS だけの Reply
     let q = message6(REQUEST6, 0x123457u32, &mac, 7u32, r.server_id.as_slice(), Some(addr))
-    let r2 = parse6(serve6(q.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123457u32, &mac).unwrap()
+    let r2 = parse6(serve6(q.as_slice(), &smac, addr, &[dns], &[dns]).unwrap().as_slice(), 0x123457u32, &mac).unwrap()
     assert(r2.typ == REPLY && r2.addr == Some((addr, 7200u32)))
     let ir = message6(INFO_REQUEST, 0x123458u32, &mac, 0u32, &[], None)
-    let r3 = parse6(serve6(ir.as_slice(), &smac, addr, &[dns]).unwrap().as_slice(), 0x123458u32, &mac).unwrap()
-    assert(r3.typ == REPLY && r3.addr.is_none() && r3.dns.len() == 1)
+    let r3 = parse6(serve6(ir.as_slice(), &smac, addr, &[dns], &[dns]).unwrap().as_slice(), 0x123458u32, &mac).unwrap()
+    assert(r3.typ == REPLY && r3.addr.is_none() && r3.dns.len() == 1 && r3.ntp.len() == 1 && r3.ntp[0] == dns)
     // 別の xid・別のクライアントの応答は読まない
-    let rep = serve6(s.as_slice(), &smac, addr, &[dns]).unwrap()
+    let rep = serve6(s.as_slice(), &smac, addr, &[dns], &[dns]).unwrap()
     assert(parse6(rep.as_slice(), 0x999999u32, &mac).is_none() && parse6(rep.as_slice(), 0x123456u32, &smac).is_none())
 }

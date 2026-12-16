@@ -4,11 +4,13 @@
 //! 近隣表（/proc/net/arp）から相手の MAC アドレスが分かることも確かめる。
 //! TCP はクライアントが初めて送るセグメントを 7 つに 1 つ捨てて送り、SACK で欠けを埋めることを確かめる。
 //! 最後に、相手と同じアドレスを付けようとして重複アドレス検出（DAD）で断られることと、
-//! サーバが送るルータ広告（接頭辞と RDNSS）でアドレスと DNS サーバが決まることを確かめる
+//! サーバが送るルータ広告（接頭辞と RDNSS）でアドレスと DNS サーバが決まることを確かめる。
+//! さらに DHCPv6 で受け取った NTP のサーバに IPv6 で問い合わせ、時計を合わせることを確かめる
 
 use p2p_core.platform.{Addr, SocketAddr, SocketAddr6, UdpSocket, TcpListener, TcpStream, LanDiscovery, neighbor_mac}
 
 const LAN_PORT: u16 = 47800
+const NTP_AHEAD_NS: u64 = 5000000000
 
 fn mac_str(m: [6]u8) -> String { kura_rt.netclient.fmt_mac(&m) }
 
@@ -23,6 +25,8 @@ fn server() {
     let u4 = UdpSocket.bind(SocketAddr.any(7002)).unwrap()
     // 試験用の DHCPv6 サーバ（ff02::1:2 のポート 547）
     let d6 = UdpSocket.bind_addr(Addr.V6(SocketAddr6.any(547))).unwrap()
+    // 試験用の NTP サーバ（UDP 123）：自分の時計より 5 秒進んだ時刻を答える（クライアントが補正を当てることを確かめる）
+    let nt = UdpSocket.bind_addr(Addr.V6(SocketAddr6.any(123))).unwrap()
     println("NET6: server ready")
     loop {
         // 同報の告知に同報で答える（相手のアドレスは知らない）
@@ -48,11 +52,19 @@ fn server() {
                 let mut give = kura_rt.ip.parse("fd00:2::").unwrap()
                 let mut k = 8usize
                 while k < 16 { give[k] = ll[k]; k += 1 }
-                match kura_rt.dhcp.serve6(q.as_slice(), &kura_rt.netclient.mac(), give, &[kura_rt.ip.parse("fd00:2::53").unwrap()]) {
+                match kura_rt.dhcp.serve6(q.as_slice(), &kura_rt.netclient.mac(), give, &[kura_rt.ip.parse("fd00:2::53").unwrap()], &[kura_rt.netclient.link_local()]) {
                     Some(r) => { let _ = d6.send_to_addr(r.as_slice(), &from); println("NET6: dhcpv6 type {} from {}", q[0], from.to_string()) }
                     None => {}
                 }
             }
+            None => {}
+        }
+        let mut nq = Vec.new()
+        match nt.try_recv_addr(&mut nq) {
+            Some(from) => match kura_rt.ntp.serve(nq.as_slice(), kura_rt.sys.realtime_ns() + NTP_AHEAD_NS) {
+                Some(r) => { let _ = nt.send_to_addr(&r, &from); println("NET6: ntp request from {}", from.to_string()) }
+                None => {}
+            },
             None => {}
         }
         let mut buf = Vec.new()
@@ -230,8 +242,17 @@ fn client(peer_mac: [6]u8) {
     let r3 = udp_request(&la, b"dhcp6")
     let ok_dhcp6 = got6 == want6 && kura_rt.netclient.ipv6_address() == want6 && d6dns.contains(&dns6) && kura_rt.netclient.dns_servers().contains(&dns6) && r3 == Some(Vec.from_slice(b"echo:dhcp6"))
     println("NET6: dhcpv6 ip6 {} dns {} echo {}", kura_rt.ip.fmt(&kura_rt.netclient.ipv6_address()), d6dns.contains(&dns6), r3.is_some())
-    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={} dhcpv6={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra, ok_dhcp6)
-    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra && ok_dhcp6 { "PASS" } else { "FAIL" })
+    // NTP：DHCPv6 で知ったサーバ（相手のリンクローカル、UDP 123）に IPv6 で問い合わせ、5 秒進んだ時刻に合わせる
+    let before = kura_rt.sys.realtime_ns()
+    let mono0 = kura_rt.sys.monotonic_ns()
+    let t4 = std.time.unix_ms()
+    while kura_rt.netclient.ntp_status().0 == 0 && std.time.unix_ms() - t4 < 15000 { kura_rt.netclient.wait(50_000_000) }
+    let (syncs, from, off, delay, stratum) = kura_rt.netclient.ntp_status()
+    let gained = (kura_rt.sys.realtime_ns() as i64) - (before as i64) - ((kura_rt.sys.monotonic_ns() - mono0) as i64)
+    let ok_ntp = syncs >= 1 && from == (link, 123u16) && off > 4500000000 && off < 5500000000 && gained > 4500000000 && gained < 5500000000 && stratum == 2u8 && delay >= 0
+    println("NET6: ntp syncs {} from [{}]:{} offset {} ms delay {} us stratum {} clock moved {} ms", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum, gained / 1000000)
+    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={} dhcpv6={} ntp={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra, ok_dhcp6, ok_ntp)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra && ok_dhcp6 && ok_ntp { "PASS" } else { "FAIL" })
 }
 
 fn main() {

@@ -105,6 +105,8 @@ fn main() {
     let args = std.env.args()
     if args.len() > 1 && args[1].as_str() == "panic" { panic("child panics on purpose") }
     if args.len() > 1 && args[1].as_str() == "loop" { loop {} }
+    // 時計：親から引き継いだ補正と、いまの UTC（ミリ秒）
+    if args.len() > 1 && args[1].as_str() == "clock" { println("offset={} unix-ms={}", kura_rt.sys.clock_offset(), std.time.unix_ms()); return }
     if args.len() > 3 && args[1].as_str() == "sleep" {
         // 同時に動く子の試験：しばらく待ってから、作業ディレクトリに印を書いて終わる
         std.thread.sleep_ms(args[2].parse[u64]().unwrap_or(1000))

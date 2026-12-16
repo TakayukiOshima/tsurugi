@@ -84,6 +84,10 @@ struct Nic {
     d6_server: Vec[u8]
     d6_addr: [16]u8
     d6_dns: Vec[[16]u8]
+    /// NTP：DHCPv4（選択肢 42）・DHCPv6（選択肢 31）で受け取ったサーバ、届いた応答（送り元・ポート・中身）
+    ntp4: Vec[[4]u8]
+    ntp6: Vec[[16]u8]
+    ntp_in: Vec[([16]u8, u16, Vec[u8])]
 }
 
 /// DHCPv6 の状態：何もしない・Solicit を送った・Request を送った・アドレスを受け取った・Information-Request を送った・DNS を受け取った・諦めた
@@ -190,7 +194,8 @@ pub fn init_device(vector: u64) -> bool {
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
         tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
         mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, lease_end: 0, renew_next: 0, xid4: 0u32, dns4: Vec.new(),
-        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new() }
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(),
+        ntp4: Vec.new(), ntp6: Vec.new(), ntp_in: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     // 受信バッファを全部渡す
@@ -262,7 +267,8 @@ fn init_remote() {
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
         tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
         mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, lease_end: 0, renew_next: 0, xid4: 0u32, dns4: Vec.new(),
-        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new() }
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(),
+        ntp4: Vec.new(), ntp6: Vec.new(), ntp_in: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
     start_stack("network via device server")
@@ -315,6 +321,8 @@ fn start_stack(what: &str) {
     arp_request(gw)
     neighbor_solicit(gw6)
     router_solicit()
+    // 時計を NTP のサーバに合わせる（サーバを知っていれば、ここで最初の 1 回を待つ）
+    ntp_initial()
 }
 
 // ---------------- DHCP ----------------
@@ -349,6 +357,7 @@ fn apply_lease(l: &kura_rt.dhcp.Lease4, renewed: bool) {
     n.mask = l.mask
     if l.router != [0u8; 4] { n.gw = l.router }
     n.dns4 = l.dns.clone()
+    n.ntp4 = l.ntp.clone()
     n.lease_server = l.server
     let lease = if l.lease == 0u32 { 3600u64 } else { l.lease as u64 }
     n.lease_end = now + lease * 1000000000
@@ -363,6 +372,7 @@ fn apply_lease(l: &kura_rt.dhcp.Lease4, renewed: bool) {
     io.puts(" router ")
     io.puts(fmt4(&n.gw).as_str())
     for d in n.dns4.iter() { io.puts(" dns "); io.puts(fmt4(d).as_str()) }
+    for d in n.ntp4.iter() { io.puts(" ntp "); io.puts(fmt4(d).as_str()) }
     io.puts(" lease ")
     io.dec(lease)
     io.puts("s from ")
@@ -487,18 +497,22 @@ fn dhcp6_tick() {
             n.d6 = D6_BOUND
             n.d6_addr = a
             n.d6_dns = r.dns.clone()
+            n.ntp6 = r.ntp.clone()
             if !unsafe { IP6_FIXED } && a != n.ip6 && !n.dup.contains(&a) { n.prev6 = n.ip6; n.ip6 = a; kura_rt.netif.set_ip6(a); dad_start(a) }
             io.puts("kura_rt: dhcpv6 address ")
             io.puts(ip.fmt(&a).as_str())
             for d in n.d6_dns.iter() { io.puts(" dns "); io.puts(ip.fmt(d).as_str()) }
+            for d in n.ntp6.iter() { io.puts(" ntp "); io.puts(ip.fmt(d).as_str()) }
             io.puts("\n")
             return
         }
         if r.typ == kura_rt.dhcp.REPLY && n.d6 == D6_INFO {
             n.d6 = D6_INFO_DONE
             n.d6_dns = r.dns.clone()
+            n.ntp6 = r.ntp.clone()
             io.puts("kura_rt: dhcpv6 information")
             for d in n.d6_dns.iter() { io.puts(" dns "); io.puts(ip.fmt(d).as_str()) }
+            for d in n.ntp6.iter() { io.puts(" ntp "); io.puts(ip.fmt(d).as_str()) }
             io.puts("\n")
             return
         }
@@ -518,6 +532,200 @@ pub fn dhcp6_state() -> ([16]u8, Vec[[16]u8]) {
     if !kura_rt.netif.present() { return ([0u8; 16], Vec.new()) }
     let n = nic()
     (if n.d6 == D6_BOUND { n.d6_addr } else { [0u8; 16] }, n.d6_dns.clone())
+}
+
+// ---------------- NTP（SNTP、RFC 4330） ----------------
+//
+// サーバは KURA_NTP（「アドレス[:ポート]」をカンマで区切る）、なければ DHCPv4（選択肢 42）・DHCPv6（選択肢 31）で
+// 受け取ったもの。起動時に最初の 1 回を待ち（1 台につき 1 秒を 3 回まで）、その後は KURA_NTP_INTERVAL_S（既定 1024 秒）ごとに
+// 問い合わせ直す。結果は時計の補正（kura_rt.sys.set_clock_offset）として当てる（ずらすのは UTC だけで、単調な時計は変えない）。
+
+/// NTP の状態：送った問い合わせ（nonce が 0 なら送っていない）、送った時刻、待つ期限、サーバの番号、失敗の回数、次に送る時刻
+static mut NTP_PORT: u16 = 0
+static mut NTP_NONCE: u64 = 0
+static mut NTP_T1: u64 = 0
+static mut NTP_DEADLINE: u64 = 0
+static mut NTP_DST: ([16]u8, u16) = ([0u8; 16], 0u16)
+static mut NTP_SRV: usize = 0
+static mut NTP_FAILS: u32 = 0
+static mut NTP_NEXT: u64 = 0
+/// ntp_query が応答を待っているあいだは、定期の問い合わせを止める
+static mut NTP_MANUAL: bool = false
+/// 合わせた回数と最後の結果（サーバ・ポート・ずれ・遅れ・階層）
+static mut NTP_SYNCS: u64 = 0
+static mut NTP_LAST: ([16]u8, u16, i64, i64, u8) = ([0u8; 16], 0u16, 0i64, 0i64, 0u8)
+
+const NTP_TIMEOUT_NS: u64 = 1000000000
+const NTP_RETRY_NS: u64 = 60000000000
+
+/// 問い合わせを送るポート（起動時に乱数で決める。応答はこのポートに届いたものだけを見る）
+fn ntp_port() -> u16 {
+    // SAFETY: 最初の呼び出しで 1 回だけ決める（受信の処理と同じスレッド）
+    unsafe {
+        if NTP_PORT == 0 { NTP_PORT = 49152u16 + ((kura_rt.store.rdrand() % 16000) as u16) }
+        NTP_PORT
+    }
+}
+
+/// 問い合わせる NTP のサーバ（KURA_NTP、なければ DHCP で受け取ったもの）
+pub fn ntp_servers() -> Vec[([16]u8, u16)] {
+    let mut out: Vec[([16]u8, u16)] = Vec.new()
+    match std.env.var("KURA_NTP") {
+        Some(v) => {
+            for part in v.as_str().split(",") {
+                match ip.parse_with_port(part) { Some(a) => out.push((a.0, if a.1 == 0u16 { kura_rt.ntp.PORT } else { a.1 })), None => {} }
+            }
+            return out
+        }
+        None => {}
+    }
+    if !kura_rt.netif.present() { return out }
+    for a in nic().ntp4.iter() { out.push((ip.v4(*a), kura_rt.ntp.PORT)) }
+    for a in nic().ntp6.iter() { out.push((*a, kura_rt.ntp.PORT)) }
+    out
+}
+
+fn ntp_interval_ns() -> u64 {
+    let s = match std.env.var("KURA_NTP_INTERVAL_S") { Some(v) => v.as_str().parse[u64]().unwrap_or(1024), None => 1024 }
+    (if s < 16 { 16 } else { s }) * 1000000000
+}
+
+fn ntp_nonce() -> u64 {
+    let mut x = kura_rt.store.rdrand()
+    if x == 0 { x = 1 }
+    x
+}
+
+fn ntp_send(dst: ([16]u8, u16), nonce: u64) -> u64 {
+    let q = kura_rt.ntp.request(nonce)
+    let t1 = kura_rt.sys.realtime_ns()
+    let _ = send(ntp_port(), dst.0, dst.1, &q)
+    t1
+}
+
+/// 結果を時計に当てる
+fn ntp_apply(dst: ([16]u8, u16), s: kura_rt.ntp.Sample) {
+    kura_rt.sys.set_clock_offset(kura_rt.sys.clock_offset() + s.offset_ns)
+    // SAFETY: 受信の処理と同じスレッド
+    unsafe { NTP_SYNCS += 1; NTP_LAST = (dst.0, dst.1, s.offset_ns, s.delay_ns, s.stratum) }
+    io.puts("kura_rt: ntp: clock adjusted by ")
+    io.puts(fmt_ms(s.offset_ns).as_str())
+    io.puts(" ms from ")
+    io.puts(fmt_hostport(dst).as_str())
+    io.puts(" (delay ")
+    io.puts(fmt_ms(s.delay_ns).as_str())
+    io.puts(" ms, stratum ")
+    io.dec(s.stratum as u64)
+    io.puts(")\n")
+}
+
+fn fmt_ms(ns: i64) -> String {
+    let a = if ns < 0 { -ns } else { ns }
+    format("{}{}.{}", if ns < 0 { "-" } else { "" }, a / 1000000, (a % 1000000) / 100000)
+}
+
+fn fmt_hostport(d: ([16]u8, u16)) -> String {
+    if ip.is_v4(&d.0) { format("{}:{}", ip.fmt(&d.0), d.1) } else { format("[{}]:{}", ip.fmt(&d.0), d.1) }
+}
+
+/// 届いた応答のうち、待っている問い合わせへの答え。合わないもの（偽の応答・古い応答）は捨てて記録する
+fn ntp_take(dst: ([16]u8, u16), nonce: u64, t1: u64) -> Option[Result[kura_rt.ntp.Sample, String]] {
+    let msgs = std.mem.replace(&mut nic().ntp_in, Vec.new())
+    let t4 = kura_rt.sys.realtime_ns()
+    let mut got: Option[Result[kura_rt.ntp.Sample, String]] = None
+    for m in msgs.iter() {
+        if got.is_some() { break }
+        if m.0 != dst.0 || m.1 != dst.1 { continue }
+        match kura_rt.ntp.parse(m.2.as_slice(), nonce, t1, t4) {
+            Ok(s) => got = Some(Ok(s)),
+            Err(e) => {
+                io.puts("kura_rt: ntp: ignored reply from ")
+                io.puts(fmt_hostport(dst).as_str())
+                io.puts(": ")
+                io.puts(e)
+                io.puts("\n")
+                // 時刻を答えないという応答（KoD・同期していないサーバ）は、待つのをやめる
+                if !e.starts_with("origin") { got = Some(Err(String.from(e))) }
+            }
+        }
+    }
+    got
+}
+
+/// 定期の問い合わせ（受信の処理から呼ぶ。待たない）
+fn ntp_tick() {
+    // SAFETY: 受信の処理と同じスレッド
+    unsafe {
+        if NTP_MANUAL { return }
+        let now = sys.time_ns()
+        if NTP_NONCE != 0 {
+            match ntp_take(NTP_DST, NTP_NONCE, NTP_T1) {
+                Some(Ok(s)) => { ntp_apply(NTP_DST, s); NTP_NONCE = 0; NTP_FAILS = 0u32; NTP_NEXT = now + ntp_interval_ns(); return }
+                Some(Err(_)) => NTP_DEADLINE = 0,
+                None => {}
+            }
+            if now < NTP_DEADLINE { return }
+            // 答えがない：次のサーバへ。全部に 3 回ずつ断られたら 1 分待つ
+            NTP_NONCE = 0
+            NTP_FAILS += 1u32
+            NTP_SRV += 1
+            let k = ntp_servers().len() as u32
+            if NTP_FAILS >= 3u32 * (if k == 0u32 { 1u32 } else { k }) {
+                NTP_FAILS = 0u32
+                NTP_NEXT = now + NTP_RETRY_NS
+                io.puts("kura_rt: ntp: no answer, retrying in 60 s\n")
+            }
+            return
+        }
+        if now < NTP_NEXT { return }
+        let ss = ntp_servers()
+        if ss.is_empty() { NTP_NEXT = now + NTP_TIMEOUT_NS; return }
+        let d = ss[NTP_SRV % ss.len()]
+        NTP_DST = d
+        NTP_NONCE = ntp_nonce()
+        NTP_T1 = ntp_send(d, NTP_NONCE)
+        NTP_DEADLINE = now + NTP_TIMEOUT_NS
+    }
+}
+
+/// 起動時：サーバを知っていれば、最初の 1 回が終わる（合うか、全部が答えない）まで待つ
+fn ntp_initial() {
+    let k = ntp_servers().len()
+    if k == 0 { return }
+    let end = sys.time_ns() + (k as u64) * 3 * NTP_TIMEOUT_NS + 500000000
+    while sys.time_ns() < end && unsafe { NTP_SYNCS } == 0 && unsafe { NTP_NEXT } <= sys.time_ns() + NTP_TIMEOUT_NS {
+        let _ = pump()
+        if nic().shared != 0 { let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, 10000000) } else { sys.yield_now() }
+    }
+}
+
+/// NTP の状態：(合わせた回数, 最後のサーバ, ずれ（ns）, 遅れ（ns）, 階層)
+pub fn ntp_status() -> (u64, ([16]u8, u16), i64, i64, u8) {
+    // SAFETY: 読むだけ
+    unsafe { (NTP_SYNCS, (NTP_LAST.0, NTP_LAST.1), NTP_LAST.2, NTP_LAST.3, NTP_LAST.4) }
+}
+
+/// すぐに問い合わせ直す（次の受信の処理で送る）
+pub fn ntp_sync_now() { unsafe { if NTP_NONCE == 0 { NTP_NEXT = 0 } } }
+
+/// 1 台のサーバに問い合わせて、結果を返す（時計には当てない）。timeout_ns まで待つ
+pub fn ntp_query(server: [16]u8, port: u16, timeout_ns: u64) -> Result[kura_rt.ntp.Sample, String] {
+    if !kura_rt.netif.present() { return Err(String.from("no network")) }
+    // SAFETY: 受信の処理と同じスレッド
+    unsafe { NTP_MANUAL = true }
+    let dst = (server, port)
+    let nonce = ntp_nonce()
+    nic().ntp_in.clear()
+    let t1 = ntp_send(dst, nonce)
+    let end = sys.time_ns() + timeout_ns
+    let mut r: Result[kura_rt.ntp.Sample, String] = Err(String.from("timeout"))
+    while sys.time_ns() < end {
+        let _ = pump()
+        match ntp_take(dst, nonce, t1) { Some(x) => { r = x; break }, None => {} }
+        if nic().shared != 0 { let _ = sys.wait_timeout(kura_libos.server.S_DRV_NTFN, 10000000) } else { sys.yield_now() }
+    }
+    unsafe { NTP_MANUAL = false; NTP_NONCE = 0 }
+    r
 }
 
 const DAD_NS: u64 = 1000000000
@@ -1172,6 +1380,8 @@ fn deliver6(src_r: &[16]u8, dst_r: &[16]u8, nh: u8, body: &[]u8, hop: u8, mine: 
         if ul < 8 || ul > body.len() { return }
         // DHCPv6 のサーバからの応答（サーバのポート 547 から）
         if dport == 546u16 && sport == 547u16 { if nic().d6_in.len() < 16 { nic().d6_in.push(Vec.from_slice(&body[8..ul])) }; return }
+        // NTP の応答（問い合わせを送ったポートへ）
+        if mine && dport == ntp_port() { if nic().ntp_in.len() < 16 { nic().ntp_in.push((src, sport, Vec.from_slice(&body[8..ul]))) }; return }
         if !nic().ports.contains(&dport) { return }
         if nic().inbox.len() < 1024 { nic().inbox.push((dport, src, sport, Vec.from_slice(&body[8..ul]))) }
     }
@@ -1244,9 +1454,11 @@ fn deliver4(src: [4]u8, dst: [4]u8, proto: u8, u: &[]u8) {
     let sport = ((u[0] as u16) << 8) | (u[1] as u16)
     let dport = ((u[2] as u16) << 8) | (u[3] as u16)
     let ul = ((u[4] as usize) << 8) | (u[5] as usize)
-    if ul < 8 || ul > u.len() || !nic().ports.contains(&dport) { return }
+    let to_ntp = dport == ntp_port() && dst == nic().ip
+    if ul < 8 || ul > u.len() || (!to_ntp && !nic().ports.contains(&dport)) { return }
     // 検査和（0 なら付いていない）
     if (u[6] != 0u8 || u[7] != 0u8) && ip.l4_csum(&ip.v4(src), &ip.v4(dst), 17u8, &u[0..ul]) != 0u16 { return }
+    if to_ntp { if nic().ntp_in.len() < 16 { nic().ntp_in.push((ip.v4(src), sport, Vec.from_slice(&u[8..ul]))) }; return }
     if nic().inbox.len() < 1024 { nic().inbox.push((dport, ip.v4(src), sport, Vec.from_slice(&u[8..ul]))) }
 }
 
@@ -1293,6 +1505,7 @@ fn pump() -> bool {
     dad_tick()
     dhcp4_tick()
     dhcp6_tick()
+    ntp_tick()
     let n = nic()
     let mut any = false
     if n.shared != 0 {

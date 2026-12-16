@@ -373,6 +373,7 @@ fn main() {
     threads()
     udp_fragments()
     dhcp()
+    ntp()
     persist()
     // IOMMU（VT-d）：登録していないページへのデバイスの DMA は届かない（ディスクはこの後使えなくなるので最後に行う）
     match kura_rt.blk.iommu_probe() {
@@ -407,6 +408,35 @@ fn dhcp() {
     let t = std.time.unix_ms() + 5000
     while kura_rt.netclient.dhcp_renewals() == before && std.time.unix_ms() < t { kura_rt.netclient.wait(10_000_000) }
     check("dhcp lease renewed", kura_rt.netclient.dhcp_renewals() > before && lease_ok())
+}
+
+/// NTP（SNTP）：起動時にホストの NTP サーバ（tools/kura.py の ntp_servers。10.0.2.2:47124、KURA_NTP）に合わせたこと、
+/// 100 秒進んだサーバ（47125）のずれを測れること、問い合わせと違う起点時刻の応答（47126、偽の応答）を受け付けないこと、
+/// 補正を子プロセスが引き継ぐこと
+fn ntp() {
+    let (syncs, from, off, delay, stratum) = kura_rt.netclient.ntp_status()
+    println("RTSMOKE: ntp syncs {} from {}:{} offset {} ms delay {} us stratum {}", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum)
+    let host = kura_rt.ip.v4([10u8, 0u8, 2u8, 2u8])
+    // RTC は秒の単位なので、ずれは 1 秒未満のはず
+    check("ntp clock synced with the host at boot", syncs >= 1 && from == (host, 47124u16) && off > -1500000000 && off < 1500000000 && stratum == 1u8 && delay >= 0 && delay < 1000000000)
+    let before = kura_rt.sys.clock_offset()
+    match kura_rt.netclient.ntp_query(host, 47125u16, 3000000000) {
+        Ok(s) => { println("RTSMOKE: ntp skewed server offset {} ms", s.offset_ns / 1000000); check("ntp measures a server 100 s ahead (not applied)", s.offset_ns > 99000000000 && s.offset_ns < 101000000000 && kura_rt.sys.clock_offset() == before) }
+        Err(e) => { println("RTSMOKE: ntp skewed server: {}", e); check("ntp measures a server 100 s ahead (not applied)", false) }
+    }
+    match kura_rt.netclient.ntp_query(host, 47126u16, 2000000000) {
+        Ok(_) => check("ntp rejects a reply with the wrong origin timestamp", false),
+        Err(e) => { println("RTSMOKE: ntp spoofed reply: {}", e); check("ntp rejects a reply with the wrong origin timestamp", e.as_str() == "timeout") }
+    }
+    // 子プロセスは補正を引き継ぐ（1 時間ずらして確かめ、元に戻す）
+    kura_rt.sys.set_clock_offset(before + 3600000000000)
+    let parent_ms = std.time.unix_ms()
+    let o = std.process.Command.new("/bin/rtchild").arg("clock").current_dir("/work").output()
+    kura_rt.sys.set_clock_offset(before)
+    let out = match o { Ok(x) => String.from_utf8_lossy(x.stdout.as_slice()), Err(_) => String.from("") }
+    let child_ms = match out.find("unix-ms=") { Some(i) => out.slice(i + 8, out.len()).trim().parse[u64]().unwrap_or(0), None => 0 }
+    println("RTSMOKE: ntp child {} (parent {} ms)", out.trim(), parent_ms)
+    check("ntp clock offset inherited by child processes", out.contains(format("offset={}", before + 3600000000000).as_str()) && child_ms >= parent_ms && child_ms < parent_ms + 60000)
 }
 
 fn lease_ok() -> bool {

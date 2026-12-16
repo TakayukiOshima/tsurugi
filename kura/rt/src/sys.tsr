@@ -74,6 +74,20 @@ pub fn read_stdin(buf: *mut u8, n: usize) -> isize {
 
 static mut BOOT_UNIX: u64 = 0
 static mut BOOT_NS: u64 = 0
+// NTP で合わせた補正（ナノ秒。RTC の時刻に足す）。子プロセスは親の値を引き継ぐ
+static mut OFFSET_NS: i64 = 0
+
+/// 時計の補正を設定する（NTP の結果を当てる）
+pub fn set_clock_offset(ns: i64) {
+    // SAFETY: 単一の値の書き込み（読む側は古い値か新しい値のどちらかを見る）
+    unsafe { OFFSET_NS = ns }
+}
+
+/// いまの時計の補正（ナノ秒）
+pub fn clock_offset() -> i64 {
+    // SAFETY: 読むだけ
+    unsafe { OFFSET_NS }
+}
 
 pub fn init_clock() {
     // SAFETY: 起動時に 1 回だけ
@@ -83,13 +97,16 @@ pub fn init_clock() {
 @export
 extern "C" fn tsr_clock_ns() -> u64 { sys.time_ns() }
 
+/// 起動からのナノ秒（単調。NTP の補正では動かない）
+pub fn monotonic_ns() -> u64 { sys.time_ns() }
+
 /// いまの UTC（1970 年からのナノ秒）
 pub fn realtime_ns() -> u64 { tsr_clock_realtime_ns() }
 
 @export
 extern "C" fn tsr_clock_realtime_ns() -> u64 {
     // SAFETY: 起動時に書いた値を読むだけ
-    unsafe { BOOT_UNIX * 1000000000 + (sys.time_ns() - BOOT_NS) }
+    unsafe { ((BOOT_UNIX * 1000000000 + (sys.time_ns() - BOOT_NS)) as i64 + OFFSET_NS) as u64 }
 }
 
 // ---------------- 終了・パニック ----------------
@@ -187,7 +204,11 @@ pub fn init_child() {
     let inp = match kura_rt.spawn.read_input() { Some(x) => x, None => kura_libos.rt.die("bad child input") }
     // 外部通信を許された子（KURA_NET）は、ソケットの操作を親に頼む（親が宛先を検査する）
     let mut net = false
-    for e in inp.env.iter() { if e.starts_with("KURA_NET=") { net = true } }
+    for e in inp.env.iter() {
+        if e.starts_with("KURA_NET=") { net = true }
+        // 親が NTP で合わせた時計の補正を引き継ぐ
+        if e.starts_with("KURA_CLOCK_OFFSET_NS=") { match e.slice(21, e.len()).parse[i64]() { Ok(v) => set_clock_offset(v), Err(_) => {} } }
+    }
     // SAFETY: 起動時に 1 回だけ
     unsafe {
         ARGS = std.boxed.Box.into_raw(std.boxed.Box.new(inp.args)) as u64

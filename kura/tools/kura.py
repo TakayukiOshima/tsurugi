@@ -575,10 +575,46 @@ def udp_echo():
     threading.Thread(target=run, daemon=True).start()
 
 
+NTP_PORTS = {47124: ("ok", 0.0), 47125: ("ok", 100.0), 47126: ("spoof", 0.0)}
+_ntp = None
+
+
+def ntp_servers():
+    """ホストの NTP（SNTP）サーバ。smoke は起動時に 10.0.2.2:47124（KURA_NTP）に時計を合わせ、
+    47125（100 秒進んでいる）のずれを測り、47126（起点時刻を問い合わせと違う値にした偽の応答）を受け付けないことを確かめる"""
+    global _ntp
+    if _ntp is not None:
+        return
+    import struct
+    import threading
+    _ntp = []
+    def ts(t):
+        t += 2208988800
+        return struct.pack("!II", int(t) & 0xFFFFFFFF, int((t - int(t)) * 4294967296) & 0xFFFFFFFF)
+    for port, (kind, skew) in NTP_PORTS.items():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        _ntp.append(s)
+        def run(s=s, kind=kind, skew=skew):
+            while True:
+                d, a = s.recvfrom(1024)
+                if len(d) < 48 or d[0] & 7 != 3:
+                    continue
+                t2 = time.time() + skew
+                origin = d[40:48] if kind == "ok" else bytes(b ^ 0x5A for b in d[40:48])
+                r = bytes([0x24, 1, d[2], 0xEC]) + b"\0" * 8 + b"LOCL" + ts(t2) + origin + ts(t2) + ts(time.time() + skew)
+                s.sendto(r, a)
+        threading.Thread(target=run, daemon=True).start()
+
+
 def qemu(timeout=120, extra=(), until=None):
     """QEMU を動かし、終わる（until の文字列が出たら止める）まで待って (終了コード, 出力) を返す"""
     if PROFILE == "smoke":
         udp_echo()
+        ntp_servers()
     cmd = qemu_cmd(extra)
     tp = TPM_PROC
     start = time.time()
@@ -840,6 +876,9 @@ def main():
         # DHCPv4：QEMU のユーザーモードネットワークの DHCP サーバからリースを受け取り、更新した
         ok = ok and "RTSMOKE: PASS dhcp lease 10.0.2.15/24 router 10.0.2.2 dns 10.0.2.3 from the host" in out
         ok = ok and "RTSMOKE: PASS dhcp lease renewed" in out
+        # NTP：ホストの NTP サーバに起動時に合わせ、ずれたサーバを測り、偽の応答を捨て、子が補正を引き継いだ
+        ok = ok and "RTSMOKE: PASS ntp clock synced with the host at boot" in out
+        ok = ok and "RTSMOKE: PASS ntp rejects a reply with the wrong origin timestamp" in out
         # Linux 互換レイヤ：gcc があれば Linux の ELF を動かしたこと
         if shutil.which("gcc"):
             ok = ok and "RTSMOKE: PASS linux tcp with poll and non-blocking sockets" in out

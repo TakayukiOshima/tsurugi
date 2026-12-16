@@ -1,0 +1,131 @@
+//! SNTP（RFC 4330、NTPv4 の RFC 5905 のクライアント側の一部）：時刻の問い合わせと応答の解釈、試験用のサーバの応答。
+//!
+//! 問い合わせの送信時刻の欄には乱数（nonce）を入れ、応答の起点時刻がそれと一致するものだけを受け付ける
+//! （送信時刻を知らない第三者の偽の応答を受け付けない）。送った時刻 T1 と受け取った時刻 T4 は手元で覚え、
+//! サーバの受信時刻 T2・送信時刻 T3 と合わせて、時刻のずれ ((T2 − T1) + (T3 − T4)) / 2 と往復の遅れ
+//! (T4 − T1) − (T3 − T2) を求める。時刻はすべて 1970 年からのナノ秒で扱う。
+
+/// 1900 年（NTP の起点）から 1970 年までの秒数
+pub const NTP_UNIX_DELTA: u64 = 2208988800
+pub const PORT: u16 = 123
+/// 受け付ける往復の遅れの上限
+pub const MAX_DELAY_NS: i64 = 4000000000
+
+/// 1 回の問い合わせの結果
+@derive(Clone, Copy, Debug)
+pub struct Sample {
+    /// 時刻のずれ（サーバの時刻 − 手元の時刻）
+    pub offset_ns: i64
+    /// 往復の遅れ
+    pub delay_ns: i64
+    pub stratum: u8
+}
+
+fn rd32(b: &[]u8, i: usize) -> u64 { ((b[i] as u64) << 24) | ((b[i + 1] as u64) << 16) | ((b[i + 2] as u64) << 8) | (b[i + 3] as u64) }
+fn rd64(b: &[]u8, i: usize) -> u64 { (rd32(b, i) << 32) | rd32(b, i + 4) }
+fn wr64(b: &mut [48]u8, i: usize, v: u64) { let mut k = 0usize; while k < 8 { b[i + k] = (v >> (56 - 8 * k)) as u8; k += 1 } }
+
+/// NTP の時刻（32.32 の固定小数点）を 1970 年からのナノ秒に。2036 年の桁あふれ（時代 1）は、上位のビットが立っていない値を
+/// 2036 年以降とみなして扱う（1968〜2104 年の範囲）
+pub fn to_unix_ns(t: u64) -> u64 {
+    let secs = t >> 32
+    let frac = t & 0xFFFFFFFF
+    let s = if secs >= 0x80000000 { secs - NTP_UNIX_DELTA } else { secs + 4294967296 - NTP_UNIX_DELTA }
+    s * 1000000000 + ((frac * 1000000000) >> 32)
+}
+
+/// 1970 年からのナノ秒を NTP の時刻に
+pub fn from_unix_ns(ns: u64) -> u64 {
+    let secs = (ns / 1000000000 + NTP_UNIX_DELTA) & 0xFFFFFFFF
+    let frac = ((ns % 1000000000) << 32) / 1000000000
+    (secs << 32) | frac
+}
+
+/// 問い合わせ（LI 0、版 4、クライアント（3））。送信時刻の欄に nonce を入れる
+pub fn request(nonce: u64) -> [48]u8 {
+    let mut b = [0u8; 48]
+    b[0] = 0x23u8
+    wr64(&mut b, 40, nonce)
+    b
+}
+
+/// 応答を確かめて時刻のずれを求める。t1：問い合わせを送った時刻、t4：応答を受け取った時刻（手元の時計、1970 年からの ns）
+pub fn parse(m: &[]u8, nonce: u64, t1: u64, t4: u64) -> Result[Sample, &'static str] {
+    if m.len() < 48 { return Err("short") }
+    let li = m[0] >> 6
+    let vn = (m[0] >> 3) & 7u8
+    let mode = m[0] & 7u8
+    if mode != 4u8 { return Err("not a server reply") }
+    if vn < 3u8 || vn > 4u8 { return Err("version") }
+    if rd64(m, 24) != nonce { return Err("origin timestamp does not match") }
+    let stratum = m[1]
+    // 層 0 は Kiss-o'-Death（RATE・DENY などの符号が参照 ID に入る）
+    if stratum == 0u8 { return Err("kiss-o'-death") }
+    if stratum > 15u8 { return Err("stratum") }
+    if li == 3u8 { return Err("server clock not synchronized") }
+    let t2r = rd64(m, 32)
+    let t3r = rd64(m, 40)
+    if t3r == 0 || t2r == 0 { return Err("zero timestamp") }
+    let t2 = to_unix_ns(t2r) as i64
+    let t3 = to_unix_ns(t3r) as i64
+    let a = t1 as i64
+    let d = t4 as i64
+    let offset = ((t2 - a) + (t3 - d)) / 2
+    let delay = (d - a) - (t3 - t2)
+    if delay < 0 - 1000000 || delay > MAX_DELAY_NS { return Err("delay") }
+    Ok(Sample { offset_ns: offset, delay_ns: if delay < 0 { 0 } else { delay }, stratum: stratum })
+}
+
+/// 試験用のサーバの応答（層 2、参照 ID "KURA"）。now：サーバの時刻（1970 年からの ns）。問い合わせでなければ None
+pub fn serve(q: &[]u8, now: u64) -> Option[[48]u8] {
+    if q.len() < 48 || q[0] & 7u8 != 3u8 { return None }
+    let vn = (q[0] >> 3) & 7u8
+    let mut b = [0u8; 48]
+    b[0] = (vn << 3) | 4u8
+    b[1] = 2u8
+    b[2] = q[2]
+    b[3] = 0xECu8
+    b[12] = 75u8; b[13] = 85u8; b[14] = 82u8; b[15] = 65u8
+    let t = from_unix_ns(now)
+    wr64(&mut b, 16, t)
+    wr64(&mut b, 24, rd64(q, 40))
+    wr64(&mut b, 32, t)
+    wr64(&mut b, 40, t)
+    Some(b)
+}
+
+@test
+fn sntp_offset_and_checks() {
+    // 時刻の変換（小数部も）と、2036 年の桁あふれの後
+    let now = 1765000000123456789u64
+    let back = to_unix_ns(from_unix_ns(now))
+    assert(back <= now && now - back < 2)
+    let y2040 = 2208988800u64 * 1000000000 + 300000000000000000u64
+    let b2 = to_unix_ns(from_unix_ns(y2040))
+    assert(b2 <= y2040 && y2040 - b2 < 2)
+    // サーバの時計が 5 秒進んでいて、片道 10 ms
+    let nonce = 0x1122334455667788u64
+    let q = request(nonce)
+    assert(q[0] == 0x23u8)
+    let t1 = now
+    let r = serve(q.as_slice(), t1 + 10000000 + 5000000000).unwrap()
+    let s = parse(r.as_slice(), nonce, t1, t1 + 20000000).unwrap()
+    assert(s.offset_ns > 4999999000 && s.offset_ns < 5000001000)
+    assert(s.delay_ns > 19999000 && s.delay_ns < 20001000 && s.stratum == 2u8)
+    // 遅れている場合
+    let r2 = serve(q.as_slice(), t1 - 3000000000).unwrap()
+    let s2 = parse(r2.as_slice(), nonce, t1, t1).unwrap()
+    assert(s2.offset_ns < -2999999000 && s2.offset_ns > -3000001000)
+    // 起点時刻の合わない応答（偽の応答）、Kiss-o'-Death、同期していないサーバ、クライアントへの問い合わせ、短いもの
+    assert(parse(r.as_slice(), nonce + 1, t1, t1 + 20000000).is_err())
+    let mut kod = r
+    kod[1] = 0u8
+    assert(parse(kod.as_slice(), nonce, t1, t1 + 20000000).is_err())
+    let mut unsync = r
+    unsync[0] = unsync[0] | 0xC0u8
+    assert(parse(unsync.as_slice(), nonce, t1, t1 + 20000000).is_err())
+    assert(parse(q.as_slice(), nonce, t1, t1).is_err() && parse(&r[0..40], nonce, t1, t1).is_err())
+    assert(serve(r.as_slice(), now).is_none())
+    // 往復が長すぎるものは使わない
+    assert(parse(r.as_slice(), nonce, t1, t1 + 9000000000).is_err())
+}
