@@ -12,7 +12,7 @@
 //! スレッドの中では計算とメモリの確保・解放を行う。ファイル・ソケット・標準入出力は最初のスレッドから使う
 //! （それらの表はロックで守っていない）。
 
-use kura_libos.{inv, server, sys}
+use kura_libos.{inv, server, sys, load}
 use kura_abi
 use std.intrinsics
 
@@ -61,6 +61,14 @@ static mut JOBS: [64]Job = [Job { gen: 0, state: 0, f: 0, arg: 0, seq: 0 }; 64]
 static mut SEQ: u64 = 0
 static mut WORKERS: [16]Worker = [Worker { tcb: 0, ntfn: 0, signal: 0, job: 0, idle: false }; 16]
 static mut NWORKERS: u64 = 0
+/// ワーカーの今のコアと、負荷を見て移した回数
+static mut WORKER_CORE: [16]u64 = [0; 16]
+static mut WORKER_MOVES: u64 = 0
+/// コアの負荷の標本（kura_libos.load.Sampler を Box で持つ。0 なら未作成）と、最後に読んだ時刻
+static mut LOAD: u64 = 0
+static mut LOAD_AT: u64 = 0
+/// 負荷を読み直す間隔
+const LOAD_EVERY_NS: u64 = 20_000_000
 static mut WAITERS: [64]Waiter = [Waiter { addr: 0, signal: 0 }; 64]
 /// 最初のスレッドの Notification（futex で待つときに作る）と、合図用の複製
 static mut MAIN_NTFN: u64 = 0
@@ -205,6 +213,70 @@ fn take_queued() -> u64 {
     best
 }
 
+/// 負荷を見てワーカーを移した回数
+pub fn worker_moves() -> u64 { unsafe { WORKER_MOVES } }
+
+/// コアの負荷の標本（ロックの中で呼ぶ）。前に読んでから LOAD_EVERY_NS 経っていれば読み直す
+fn load_sample() -> &'static mut load.Sampler {
+    // SAFETY: ロックの中でだけ触る。一度作ったら消さない
+    unsafe {
+        if LOAD == 0 { LOAD = Box.into_raw(Box.new(load.Sampler.new(server.info().cores))) as u64 }
+        let s = &mut *(LOAD as *mut load.Sampler)
+        let now = sys.time_ns()
+        if LOAD_AT == 0 || now - LOAD_AT >= LOAD_EVERY_NS { s.sample(); LOAD_AT = now }
+        s
+    }
+}
+
+/// 最初のスレッドと同じ NUMA ノードの、最初のスレッドのコアを除いたコアの集合（なければ最初のコア以外のすべて）
+fn near_cores() -> u64 {
+    let me = server.info()
+    let n = if me.cores > 64 { 64 } else { me.cores }
+    let all = if n >= 64 { !0u64 } else { (1u64 << n) - 1 }
+    let mine = 1u64 << me.core
+    let near = me.node_cores & all & !mine
+    if near != 0 { near } else { all & !mine }
+}
+
+/// 新しいワーカー k のコア：負荷が分かっていれば、同じノードのコアのうち、ほかのワーカーのいないいちばん空いたコア。
+/// 分からなければ（または、すべてにワーカーがいれば）worker_core の順（ロックの外で呼ぶ）
+fn new_worker_core(k: u64) -> u64 {
+    let me = server.info()
+    lock(lk())
+    let s = load_sample()
+    // SAFETY: ロックの中
+    let mut used: u64 = 0
+    let mut i = 0u64
+    while i + 1 < k && i < 16 { used |= 1u64 << unsafe { WORKER_CORE[i as usize] }; i += 1 }
+    let pick = if s.ready { load.least_loaded(&s.busy, &s.run, s.n, near_cores(), used) } else { None }
+    unlock(lk())
+    match pick { Some(c) => c, None => worker_core(me.cores, me.core, me.node_cores, k) }
+}
+
+/// 空いていたワーカー w（1 から）に仕事を渡すとき、そのコアでほかのスレッドが CPU を使い続けていれば、空いたコアへ移す
+/// （同じノードを先に）。移す先のコア（移さなければ 64）を返す（ロックの中で呼ぶ）
+fn rebalance_worker(w: u64) -> u64 {
+    let s = load_sample()
+    if !s.ready { return 64 }
+    // SAFETY: ロックの中
+    let cur = unsafe { WORKER_CORE[(w - 1) as usize] }
+    // ワーカーは待っていたので、実行可能なスレッドはほかのもの
+    if cur >= 64 || s.busy[cur as usize] < load.HIGH || s.run[cur as usize] == 0 { return 64 }
+    let me = server.info()
+    let mut avoid: u64 = (1u64 << cur) | (1u64 << me.core)
+    let mut i = 0u64
+    // SAFETY: 同上
+    while i < unsafe { NWORKERS } && i < 16 { if i + 1 != w && !unsafe { WORKERS[i as usize].idle } { avoid |= 1u64 << unsafe { WORKER_CORE[i as usize] } }; i += 1 }
+    match load.target(&s.busy, &s.run, s.n, me.node_cores, avoid) {
+        Some((c, _)) => {
+            // 移した先は混んでいるとみなす（次の標本まで、同じコアへ続けて移さない）
+            s.busy[c as usize] = 1000
+            c
+        }
+        None => 64
+    }
+}
+
 /// ワーカー k（1 から）を作って動かす。失敗したら false
 fn create_worker(k: u64) -> bool {
     let me = server.info()
@@ -227,8 +299,10 @@ fn create_worker(k: u64) -> bool {
     if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { return false }
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { return false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { return false }
-    let core = worker_core(me.cores, me.core, me.node_cores, k)
+    let core = new_worker_core(k)
     if inv.tcb_set_affinity(tcb, core) != kura_abi.OK { return false }
+    // SAFETY: ワーカー k の欄は、まだ誰も使っていない
+    unsafe { WORKER_CORE[(k - 1) as usize] = core }
     let entry: extern "C" fn(u64) -> ! = worker_main
     // SAFETY: 関数のアドレスを取るだけ
     let rip = unsafe { intrinsics.transmute[extern "C" fn(u64) -> !, u64](entry) }
@@ -289,10 +363,16 @@ pub fn spawn(f: *const u8, arg: *mut u8) -> u64 {
         }
         w
     }
+    let move_to = if target > 0 { rebalance_worker(target) } else { 64 }
     // SAFETY: 同上
     let grow = unsafe { if target == 0 && NWORKERS < max { NWORKERS += 1; NWORKERS } else { 0 } }
     unlock(lk())
     if target > 0 {
+        // 待っているワーカーは動いていないので、合図の前に移せば移した先で動き出す
+        // SAFETY: tcb はワーカーの TCB。WORKER_CORE はこのワーカーに仕事を渡した者だけが書く
+        if move_to < 64 && inv.tcb_set_affinity(unsafe { WORKERS[(target - 1) as usize].tcb }, move_to) == kura_abi.OK {
+            unsafe { WORKER_CORE[(target - 1) as usize] = move_to; WORKER_MOVES += 1 }
+        }
         // SAFETY: signal はワーカーの Notification への合図用の複製
         let _ = sys.signal(unsafe { WORKERS[(target - 1) as usize].signal })
     } else if grow > 0 {

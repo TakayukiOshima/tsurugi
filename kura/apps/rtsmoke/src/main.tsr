@@ -578,7 +578,7 @@ fn threads() {
         for h in hs { acc2 ^= h.join() }
     })
     let par_ms = std.time.unix_ms() - t1
-    println("RTSMOKE: threads: {} jobs sequential {} ms, in threads {} ms", jobs, seq_ms, par_ms)
+    println("RTSMOKE: threads: {} jobs sequential {} ms, in threads {} ms (workers moved by load {})", jobs, seq_ms, par_ms, kura_rt.thread.worker_moves())
     check("threads: same result in threads", acc == acc2)
     // Arc と Mutex：4 つのスレッドが 1 つの数を 1000 回ずつ増やす
     let c = std.sync.Arc.new(std.sync.Mutex.new(0u64))

@@ -153,7 +153,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
-| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルは読み書きロックで守る：オブジェクトの管理（呼出し）とケイパビリティの受け渡しは排他、IPC・Notification・割込み・スケジューリングは共有で、共有の間は Endpoint・Notification・Reply ごとのロックとコアごとの実行キューのロックで守る（`kernel/src/arch/smp.tsr`）。時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped と各コアにノード番号を書く。コアごとに SchedControl を root に渡す。root はポリシーの `core` のコアでサーバを動かし、サーバのメモリ（`memory_mib`・`spawn_mib`）をそのコアの NUMA ノードから先に切り出す（足りなければほかのノードから）。kura_rt のスレッドは最初のスレッドと同じノードのコアから、子プロセスは親と同じコアに置く（`kura.py test` で drv をノード 1 のコア 3 に置いて確かめる） |
+| FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルは読み書きロックで守る：オブジェクトの管理（呼出し）とケイパビリティの受け渡しは排他、IPC・Notification・割込み・スケジューリングは共有で、共有の間は Endpoint・Notification・Reply ごとのロックとコアごとの実行キューのロックで守る（`kernel/src/arch/smp.tsr`）。時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped と各コアにノード番号を書く。コアごとに SchedControl を root に渡す。root はポリシーの `core` のコアでサーバを動かし、サーバのメモリ（`memory_mib`・`spawn_mib`）をそのコアの NUMA ノードから先に切り出す（足りなければほかのノードから）。kura_rt のスレッドは最初のスレッドと同じノードのコアから、子プロセスは親と同じコアに置く（`kura.py test` で drv をノード 1 のコア 3 に置いて確かめる）。負荷を見た配置もある：カーネルはコアごとにアイドルの時間（今続いているアイドルも含む）と実行可能なスレッドの数を数え、ロックを取らない統計の syscall で読める（`STAT_CORE_IDLE`・`STAT_CORE_RUNNABLE`）。`kura_libos.load` は 2 回読んだ差から各コアの使用率を求め、混んだコア（使用率 75% 以上で待っているスレッドがある）から空いたコア（25% 以下で待っているスレッドがない）への移し先を、同じ NUMA ノードを先に選ぶ。root は policy に `balance = true` を書いたサーバを 100 ms ごとに見直し、混んだコアにいれば 1 つずつ移す（移した後は 300 ms 測ってから次を決める）。kura_rt は std.thread のワーカーを、作るときは同じノードのいちばん空いたコアに置き、待っていたワーカーに仕事を渡すときにそのコアをほかのスレッドが使い続けていれば空いたコアへ移す（`kura.py balance`：同じコアに置いた 3 つの計算し続けるサーバが、同じノードのコア 0、埋まればノード 1 へ移って 3 つのコアに分かれ、balance なしと比べて計算量の合計が 2.4 倍） |
 | FR-11 | ○ | シリアルコンソール、カーネルのパニック・例外時のレジスタ出力、デバッグ用 syscall（無効化可） |
 | FR-21 | △ | ELF のロード、フォールトの検知と再起動 |
 | FR-22 | △ | virtio-net・virtio-blk・NVMe のドライバ（ユーザ空間。デバイスサーバ `apps/devd`、または `devices = true` のサーバの中）。NVMe は virtio-blk がないときに使う（`KURA_DISK_IF=nvme` で QEMU のディスクを NVMe にする） |
@@ -316,6 +316,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | デバイス Untyped の範囲 | 4 GiB 未満の RAM の上端から 0xFEC0_0000 まで（固定値をやめた） |
 | policy の `heap_mib`・`stack_mib` | ヒープ（`HEAP_VA` に 2 MiB の Frame を並べる）とスタックの大きさ |
 | policy の `spawn_mib` | 子プロセス用の Untyped（root が持つ親から同じ大きさの子を作って `S_SPAWN_UNTYPED` に移す）と、自分の TCB・SchedControl・VSpace を渡す |
+| policy の `balance` | `true` なら root が負荷を見て最初のスレッドのコアを変える（`kura_libos.load`。メモリは `core` のノードのまま）。何も渡さない |
 | policy の `threads` | std.thread で使える追加のスレッドの数（0〜16）。自分の TCB（優先度の権限）・SchedControl・VSpace・8 MiB の Untyped（スレッドの TCB・SchedContext・Notification・IPC バッファを作る）と、root へのフォールトの Endpoint（`S_THREAD_FAULT`。最初のスレッドと同じ badge なので、どのスレッドが落ちてもサーバを再起動する）を渡す。ServerInfo の `cores`・`threads` に書く。スレッド k の IPC バッファは `ipc_buffer_va(k)` で、libos はスタックの位置から今のスレッドを見分けて使い分ける |
 | 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
@@ -428,10 +429,10 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 - 試験は QEMU の intel-iommu（`iommu_platform=on` の virtio、`intremap=on`）で行っています。`KURA_IOMMU=0` で IOMMU なし、`KURA_IOMMU_AW=39` で 3 段の表、`KURA_INTREMAP=0` で割込みの再割当てなしを試せます
 - IPC・Notification・割込み・スケジューリングは複数のコアで同時に動きますが、オブジェクトの管理（ケイパビリティの操作・Untyped・VSpace・TCB・SchedContext・IRQ などの呼出し）と、IPC でのケイパビリティの受け渡しは排他で、その間は 1 つのコアしかカーネルを動かしません。共有で始めて排他が要ると分かった syscall は、何も変えていない区切りでロックを放して排他で取り直すので、その間に他のコアの操作が先に入ることがあります（その間にスレッドが止められたら、その syscall は行わず Preempted を返します）。貸した SchedContext がさらに別のスレッドに貸されている返信と、貸した SchedContext のある返信待ちのタイムアウトも排他で行います。細かいロックはスピンロックで、オブジェクトのロックは番地から選ぶ 256 個の表なので、別のオブジェクトが同じロックを使うことがあります（正しさは変わらず、待つことがあるだけです）。メモリ管理（VSpace の写像）を並行にすることはしていません。アイドルのコアはロックを外して `hlt` で待ちます
 - ロックを取らないのは、今のコアで動いているスレッドのレジスタとコンソールにしか触れない syscall（`SYS_DEBUG_PUTC`・`TIME`・`GETC`・`WALLCLOCK`・`LOCKSTAT`）だけです。スケジューラを通らずに同じスレッドへ戻り、予算は次にロックを取って入ったときにまとめて消費します。そのコアへの同期の要求（TLB shootdown・停止・移動）が来ていれば使いません。デバイスのポーリング（`time_ns`）とコンソールの出力が他のコアの IPC と競らなくなります。ロックの統計は `SYS_DEBUG_LOCKSTAT`（`kura_libos.sys.lock_stat`。0 fast path、1 取った回数、2 待った回数、3 待った刻み、4 排他で取った回数、5 細かいロックで待った回数）で読めます
-- root task はコア 0 で動きます。サーバの最初のスレッドは policy の `core`（既定 0）で動き、std.thread のワーカーは同じ NUMA ノードのほかのコアから順に割り振ります
+- root task はコア 0 で動きます。サーバの最初のスレッドは policy の `core`（既定 0）で動き（`balance = true` なら root が負荷を見て移す）、std.thread のワーカーは同じ NUMA ノードのほかのコアのうち空いたものから割り振ります（負荷がまだ分からなければ順に）
 - std.thread のワーカーは一度作ると消さず、次の仕事を待ちます（最大 `threads` 個。それより多く同時に spawn すると、待ち行列に入って空いたワーカーが順に動かします）。ワーカーのスタックは 256 KiB です
 - kura_rt のファイル・ソケット・標準入出力の表はロックで守っていないため、std.thread のスレッドの中では計算とメモリの確保・解放だけを行います（入出力は最初のスレッドから）
-- NUMA の配置はポリシーの `core` で決める静的なもので、負荷を見てサーバやメモリをノード間で動かすことはしません。サーバの中の DMA 用の領域やカーネルのオブジェクトもサーバのメモリから作るので同じノードになりますが、root 自身のもの（共有する領域など）はノードを選びません
+- 負荷を見た配置で動かすのはスレッドだけで、メモリはノード間で動かしません（ほかのノードへ移したサーバは、遠いメモリを使って動く）。root が見直すのはサーバの最初のスレッドだけで（ワーカーは kura_rt が見る）、移した後もサーバの起動情報の `core` は policy の値のままです。コアごとの負荷は誰でも読めます（数 ns ずれうる、ロックを取らない読み出し）。kura_rt のワーカーを移す処理は単体テストと `smoke` の動作だけで確かめ、移す場面そのものの結合テストはまだありません。サーバの中の DMA 用の領域やカーネルのオブジェクトもサーバのメモリから作るので同じノードになりますが、root 自身のもの（共有する領域など）はノードを選びません
 - KPTI のトランポリン（入口のコード・GDT・TSS・IDT・コアごとの領域）の位置はユーザ実行中も TLB に載るため、カーネルの位置（KASLR）の手がかりになります（Linux の cpu_entry_area と同じ）。PCID は TCG にないため、PCID を使う経路は QEMU では試せていません
 
 ## 詳細設計書との違い
@@ -450,5 +451,5 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-負荷を見た NUMA の配置の調整、回復キーの取り替えと起動時の入力画面、
+回復キーの取り替えと起動時の入力画面、
 本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。
