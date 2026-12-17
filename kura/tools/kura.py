@@ -912,6 +912,7 @@ def main():
             ok = ok and "RTSMOKE: PASS linux child processes" in out
             ok = ok and "RTSMOKE: PASS linux fork copies the address space" in out
             ok = ok and "RTSMOKE: PASS linux io_uring" in out
+            ok = ok and "RTSMOKE: PASS linux io_uring register" in out
             ok = ok and "RTSMOKE: PASS linux dynamically linked program" in out
         # SR-10：ディスクの鍵を秘密の Frame に置いた
         ok = ok and "kura_rt: disk key kept in the secret area" in out

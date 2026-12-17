@@ -27,7 +27,8 @@
 //! それが終わるのを待ち、同じ終了コードで終わる（区画が空いていなければ、自分の区画を譲ってから起こす）。
 //! fork は別の区画に空間をまるごと写した子を作る（写した Frame の中身を親の窓から子の窓へ写し、呼んだスレッドの文脈を
 //! rax = 0 で子に入れる）。MAP_SHARED の無名の写像も写しになる（共有しない）。io_uring はまだない（-ENOSYS）。
-//! io_uring：io_uring_setup・io_uring_enter（SQPOLL なし）。操作はふだんの syscall の処理で行い、待つものは親が試し直す。
+//! io_uring：io_uring_setup・io_uring_enter・io_uring_register（固定バッファ・固定ファイル・PROBE）。SQPOLL は親が SQ を見て受け取る。
+//! 操作はふだんの syscall の処理で行い、待つものは親が試し直す。
 //! 動的リンク：PT_INTERP の ld.so をライブラリの領域（LIB_BASE から）に読み込んでそこから始め（AT_BASE・AT_ENTRY）、
 //! ld.so が写す共有ライブラリ（ELF のファイルの mmap・実行できる mmap・領域の中への MAP_FIXED）は 4 KiB のページごとに
 //! 権限を持つ（mprotect で変わる。W^X）。書けないページは親の窓を持たず、syscall が読むための中身の写しを持つ。
@@ -134,6 +135,20 @@ const UR_CQ_HEAD: u64 = 32
 const UR_CQ_TAIL: u64 = 36
 const UR_CQ_OVERFLOW: u64 = 48
 const UR_SQ_ARRAY: u64 = 64
+/// SQ の flags（sq_off.flags）：IORING_SQ_NEED_WAKEUP
+const UR_SQ_FLAGS: u64 = 16
+/// 対応している操作の番号の最大（REGISTER_PROBE の last_op）
+const UR_LAST_OP: u8 = 27
+const ENXIO: i64 = 6
+const EBUSY: i64 = 16
+
+/// 対応している io_uring の操作（REGISTER_PROBE）
+fn ur_supported(op: u8) -> bool {
+    match op {
+        0u8 | 1u8 | 2u8 | 3u8 | 4u8 | 5u8 | 6u8 | 7u8 | 11u8 | 12u8 | 13u8 | 14u8 | 16u8 | 18u8 | 19u8 | 22u8 | 23u8 | 26u8 | 27u8 => true,
+        _ => false,
+    }
+}
 /// パイプにためる上限
 const PIPE_MAX: usize = 65536
 
@@ -251,10 +266,13 @@ pub struct ForkSrc {
 
 /// io_uring の待っている操作（SQE から読んだもの）。chain は IOSQE_IO_LINK でつないだ組（0 は無し）
 @derive(Clone, Copy)
-struct UrOp { ud: u64, op: u8, flags: u8, fd: i32, off: u64, addr: u64, len: u32, rw: u32, chain: u64, deadline: u64, count: u64, base: u64 }
+struct UrOp { ud: u64, op: u8, flags: u8, fd: i32, off: u64, addr: u64, len: u32, rw: u32, chain: u64, deadline: u64, count: u64, base: u64, buf: u16 }
 
 /// io_uring のインスタンス：リング（ゲストの無名の写像）と SQE の配列、待っている操作、CQ に入りきらなかった完了
-struct Ur { ring: u64, sqes: u64, ents: u32, cents: u32, cqes: u64, ops: Vec[UrOp], over: Vec[(u64, i32)], done: u64, next_chain: u64, open_chain: u64, live: bool }
+/// bufs・files は io_uring_register で登録したもの（files の -1 は空き）。sqpoll は SQ を親が見て受け取る形（SQPOLL）で、
+/// idle_ns の間 SQE が来なければ IORING_SQ_NEED_WAKEUP を立てて止まる（io_uring_enter の SQ_WAKEUP でまた動く）
+struct Ur { ring: u64, sqes: u64, ents: u32, cents: u32, cqes: u64, ops: Vec[UrOp], over: Vec[(u64, i32)], done: u64, next_chain: u64, open_chain: u64, live: bool,
+    bufs: Vec[(u64, u64)], has_bufs: bool, files: Vec[i32], has_files: bool, sqpoll: bool, idle_ns: u64, last_sq: u64, asleep: bool }
 
 /// syscall の結果：返す値、待つ（あとでもう一度試す）、終わる
 /// （Gone：このスレッドが終わった。返信しない）
@@ -1838,15 +1856,17 @@ impl Proc {
     }
 
     // ---------------- io_uring ----------------
-    // SQPOLL はなく、io_uring_enter で SQE を受け取る。操作はふだんの syscall の処理で行い、待つもの（パイプ・ソケット・
+    // io_uring_enter で SQE を受け取る（SQPOLL なら親の poll が SQ を見て受け取る）。操作はふだんの syscall の処理で行い、待つもの（パイプ・ソケット・
     // POLL_ADD・TIMEOUT）は待たせておいて、次の io_uring_enter と親の poll のたびに試し直す（完了は非同期に CQ に入る）。
-    // 対応する操作：NOP・READ・WRITE・READV・WRITEV・FSYNC・OPENAT・CLOSE・SEND・RECV・ACCEPT・CONNECT・POLL_ADD・
+    // 対応する操作：NOP・READ・WRITE・READ_FIXED・WRITE_FIXED・READV・WRITEV・FSYNC・OPENAT・CLOSE・SEND・RECV・ACCEPT・CONNECT・POLL_ADD・
     // POLL_REMOVE・TIMEOUT・TIMEOUT_REMOVE・ASYNC_CANCEL。IOSQE_IO_LINK・IOSQE_IO_HARDLINK の順序と取消しも守る
 
     fn ur_setup(&mut self, entries: u64, pa: u64) -> i64 {
         let flags = match self.rd32(pa + 8) { Some(v) => v as u64, None => return -EFAULT }
-        // SQPOLL・IOPOLL・ATTACH_WQ・R_DISABLED・SQE128・CQE32・NO_MMAP はない
-        if flags & (1u64 | 2 | 32 | 64 | 1024 | 2048 | 16384) != 0 { return -EINVAL }
+        // IOPOLL・ATTACH_WQ・R_DISABLED・SQE128・CQE32・NO_MMAP はない（SQPOLL は親が SQ を見て受け取る）
+        if flags & (1u64 | 32 | 64 | 1024 | 2048 | 16384) != 0 { return -EINVAL }
+        // SQPOLL の sq_thread_idle（ミリ秒、0 なら 1 秒）
+        let idle_ms = if flags & 2 != 0 { match self.rd32(pa + 16) { Some(v) => if v == 0 { 1000u64 } else { v as u64 }, None => return -EFAULT } } else { 0 }
         if entries == 0 || (entries > 4096 && flags & 16 == 0) { return -EINVAL }
         let mut e = 1u64
         while e < entries && e < 4096 { e *= 2 }
@@ -1870,20 +1890,102 @@ impl Proc {
         let _ = self.wr32(r + 12, e as u32)
         let _ = self.wr32(r + 40, (ce - 1) as u32)
         let _ = self.wr32(r + 44, ce as u32)
-        // io_uring_params：数・features（SINGLE_MMAP・NODROP・SUBMIT_STABLE・RW_CUR_POS）・sq_off・cq_off
+        // io_uring_params：数・sq_thread_idle・features（SINGLE_MMAP・NODROP・SUBMIT_STABLE・RW_CUR_POS・SQPOLL_NONFIXED・EXT_ARG）・sq_off・cq_off
         let mut p = Vec.new()
-        for v in [e as u32, ce as u32, flags as u32, 0u32, 0u32, 1u32 | 2 | 4 | 8, 0u32, 0u32, 0u32, 0u32].iter() { p.extend_from_slice(&le32(*v)) }
+        for v in [e as u32, ce as u32, flags as u32, 0u32, idle_ms as u32, 1u32 | 2 | 4 | 8 | 128 | 256, 0u32, 0u32, 0u32, 0u32].iter() { p.extend_from_slice(&le32(*v)) }
         for v in [0u32, 4, 8, 12, 16, 20, UR_SQ_ARRAY as u32, 0, 0, 0].iter() { p.extend_from_slice(&le32(*v)) }
         for v in [32u32, 36, 40, 44, 48, cqes as u32, 52, 0, 0, 0].iter() { p.extend_from_slice(&le32(*v)) }
         if !self.wr(pa, p.as_slice()) { return -EFAULT }
         let id = self.urs.len()
-        self.urs.push(Ur { ring: r, sqes: sq as u64, ents: e as u32, cents: ce as u32, cqes: cqes, ops: Vec.new(), over: Vec.new(), done: 0, next_chain: 1, open_chain: 0, live: true })
+        self.urs.push(Ur { ring: r, sqes: sq as u64, ents: e as u32, cents: ce as u32, cqes: cqes, ops: Vec.new(), over: Vec.new(), done: 0, next_chain: 1, open_chain: 0, live: true,
+            bufs: Vec.new(), has_bufs: false, files: Vec.new(), has_files: false, sqpoll: flags & 2 != 0, idle_ns: idle_ms * 1000000, last_sq: sys.time_ns(), asleep: false })
         let mut f = f_new(K_URING)
         f.pfd = id as i32
         f.cloexec = true
         let fd = self.alloc_fd(f, 0)
         if fd < 0 { self.urs[id].live = false }
         fd
+    }
+
+    /// io_uring_register：BUFFERS・FILES（と UNREGISTER）・FILES_UPDATE・PROBE。EVENTFD などはない（-EINVAL）
+    fn ur_register(&mut self, fd: u64, opcode: u64, arg: u64, nr: u64) -> i64 {
+        let u = match self.ur_of(fd) { Some(u) => u, None => return -EBADF }
+        match opcode {
+            0 => {
+                // REGISTER_BUFFERS：iovec の並び（1024 個まで、1 つ 1 GiB まで、すべて写っていること）
+                if self.urs[u].has_bufs { return -EBUSY }
+                if nr == 0 || nr > 1024 { return -EINVAL }
+                let mut v = Vec.new()
+                let mut i = 0u64
+                while i < nr {
+                    let a = match self.rd64(arg + 16 * i) { Some(x) => x, None => return -EFAULT }
+                    let l = match self.rd64(arg + 16 * i + 8) { Some(x) => x, None => return -EFAULT }
+                    if l == 0 || l > (1u64 << 30) { return -EFAULT }
+                    if a == 0 || self.rd(a, 1).is_none() || self.rd(a + l - 1, 1).is_none() { return -EFAULT }
+                    v.push((a, l))
+                    i += 1
+                }
+                self.urs[u].bufs = v
+                self.urs[u].has_bufs = true
+                0
+            }
+            1 => { if !self.urs[u].has_bufs { return -ENXIO }; self.urs[u].bufs = Vec.new(); self.urs[u].has_bufs = false; 0 }
+            2 => {
+                // REGISTER_FILES：fd の並び（-1 は空き）。使うときに表の番号から fd を引く
+                if self.urs[u].has_files { return -EBUSY }
+                if nr == 0 || nr > 32768 { return -EINVAL }
+                let mut v = Vec.new()
+                let mut i = 0u64
+                while i < nr {
+                    let f = match self.rd32(arg + 4 * i) { Some(x) => x as i32, None => return -EFAULT }
+                    if f >= 0 && self.fdi(f as u64).is_none() { return -EBADF }
+                    v.push(if f < 0 { -1 } else { f })
+                    i += 1
+                }
+                self.urs[u].files = v
+                self.urs[u].has_files = true
+                0
+            }
+            3 => { if !self.urs[u].has_files { return -ENXIO }; self.urs[u].files = Vec.new(); self.urs[u].has_files = false; 0 }
+            6 => {
+                // REGISTER_FILES_UPDATE：io_uring_files_update { offset, resv, fds }。-1 は空ける、-2 は飛ばす。変えた数を返す
+                if !self.urs[u].has_files { return -ENXIO }
+                let off = match self.rd32(arg) { Some(x) => x as u64, None => return -EFAULT }
+                let fp = match self.rd64(arg + 8) { Some(x) => x, None => return -EFAULT }
+                if off + nr > self.urs[u].files.len() as u64 { return -EINVAL }
+                let mut done = 0i64
+                let mut i = 0u64
+                while i < nr {
+                    let f = match self.rd32(fp + 4 * i) { Some(x) => x as i32, None => return if done > 0 { done } else { -EFAULT } }
+                    if f != -2 {
+                        if f >= 0 && self.fdi(f as u64).is_none() { return if done > 0 { done } else { -EBADF } }
+                        self.urs[u].files[(off + i) as usize] = if f < 0 { -1 } else { f }
+                    }
+                    done += 1
+                    i += 1
+                }
+                done
+            }
+            8 => {
+                // REGISTER_PROBE：io_uring_probe（16 バイト）と io_uring_probe_op（8 バイト）を nr 個
+                if nr > 256 { return -EINVAL }
+                let mut b = Vec.new()
+                b.push(UR_LAST_OP)
+                b.push(if nr > (UR_LAST_OP as u64 + 1) { UR_LAST_OP + 1 } else { nr as u8 })
+                while b.len() < 16 { b.push(0u8) }
+                let mut i = 0u64
+                while i < nr {
+                    b.push(i as u8)
+                    b.push(0u8)
+                    b.push(if i <= 255 && ur_supported(i as u8) { 1u8 } else { 0u8 })
+                    while b.len() % 8 != 0 { b.push(0u8) }
+                    i += 1
+                }
+                if !self.wr(arg, b.as_slice()) { return -EFAULT }
+                0
+            }
+            _ => -EINVAL,
+        }
     }
 
     fn ur_of(&self, fd: u64) -> Option[usize] {
@@ -1898,7 +2000,8 @@ impl Proc {
         let u = match self.ur_of(fd) { Some(u) => u, None => return Act.Ret(-EBADF) }
         let retry = self.th[c].pending.is_some() && self.th[c].ur_fd == fd as i64
         if !retry {
-            let n = self.ur_submit(u, to_submit)
+            // SQPOLL：SQE は親が受け取る。ここでも残りを受け取り（SQ_WAKEUP なら起こす）、出した数は to_submit を返す
+            let n = if self.urs[u].sqpoll { self.ur_wake(u); let _ = self.ur_submit(u, self.urs[u].ents as u64); to_submit as i64 } else { self.ur_submit(u, to_submit) }
             self.th[c].ur_fd = fd as i64
             self.th[c].ur_n = n
             self.th[c].ur_dl = 0
@@ -1947,7 +2050,8 @@ impl Proc {
             let q = match self.rd(self.urs[u].sqes + 64 * idx as u64, 64) { Some(q) => q, None => continue }
             let g64 = |o: usize| -> u64 { let mut v = 0u64; let mut j = 0usize; while j < 8 { v = v | ((q[o + j] as u64) << (8 * j as u64)); j += 1 }; v }
             let g32 = |o: usize| -> u32 { (q[o] as u32) | ((q[o + 1] as u32) << 8) | ((q[o + 2] as u32) << 16) | ((q[o + 3] as u32) << 24) }
-            let mut op = UrOp { ud: g64(32), op: q[0], flags: q[1], fd: g32(4) as i32, off: g64(8), addr: g64(16), len: g32(24), rw: g32(28), chain: 0, deadline: 0, count: 0, base: 0 }
+            let mut op = UrOp { ud: g64(32), op: q[0], flags: q[1], fd: g32(4) as i32, off: g64(8), addr: g64(16), len: g32(24), rw: g32(28), chain: 0, deadline: 0, count: 0, base: 0,
+                buf: (q[40] as u16) | ((q[41] as u16) << 8) }
             let link = op.flags & (4u8 | 8) != 0
             let mut ch = self.urs[u].open_chain
             if ch == 0 && link { ch = self.urs[u].next_chain; self.urs[u].next_chain += 1 }
@@ -2044,7 +2148,21 @@ impl Proc {
     }
 
     /// 1 つの操作を行う：Some(結果)、待つなら None
-    fn ur_do(&mut self, u: usize, op: &UrOp, proxy: &mut kura_rt.spawn.NetProxy) -> Option[i32] {
+    fn ur_do(&mut self, u: usize, op0: &UrOp, proxy: &mut kura_rt.spawn.NetProxy) -> Option[i32] {
+        let mut o = *op0
+        // IOSQE_FIXED_FILE：fd は登録したファイルの表の番号
+        if o.flags & 1 != 0 {
+            if o.fd < 0 || o.fd as usize >= self.urs[u].files.len() || self.urs[u].files[o.fd as usize] < 0 { return Some(-EBADF as i32) }
+            o.fd = self.urs[u].files[o.fd as usize]
+        }
+        // READ_FIXED・WRITE_FIXED：登録したバッファ buf の中だけを使う（あとはふつうの READ・WRITE と同じ）
+        if o.op == 4u8 || o.op == 5u8 {
+            if o.buf as usize >= self.urs[u].bufs.len() { return Some(-EFAULT as i32) }
+            let (ba, bl) = self.urs[u].bufs[o.buf as usize]
+            if o.addr < ba || o.addr + o.len as u64 > ba + bl { return Some(-EFAULT as i32) }
+            o.op = if o.op == 4u8 { 22u8 } else { 23u8 }
+        }
+        let op = &o
         let fd = op.fd as i64 as u64
         let cur = 0xFFFF_FFFF_FFFF_FFFFu64
         let seekable = op.fd >= 0 && (op.fd as usize) < self.fds.len() && self.fds[op.fd as usize].kind == K_FILE
@@ -2089,11 +2207,40 @@ impl Proc {
         }
     }
 
-    /// 親の poll から：待っている io_uring の操作を進める。待っているものが残っているか
+    /// SQPOLL：止まっていたら動かす（IORING_SQ_NEED_WAKEUP を下ろす）
+    fn ur_wake(&mut self, u: usize) {
+        let r = self.urs[u].ring
+        let f = self.rd32(r + UR_SQ_FLAGS).unwrap_or(0)
+        let _ = self.wr32(r + UR_SQ_FLAGS, f & !1u32)
+        self.urs[u].asleep = false
+        self.urs[u].last_sq = sys.time_ns()
+    }
+
+    /// SQPOLL：SQ を見て新しい SQE を受け取る（Linux のカーネルの SQ のスレッドの代わり）。
+    /// idle_ns の間なにも来なければ IORING_SQ_NEED_WAKEUP を立てて止まる。動いているか
+    fn ur_sqpoll(&mut self, u: usize) -> bool {
+        if self.urs[u].asleep { return false }
+        let n = self.ur_submit(u, self.urs[u].ents as u64)
+        let now = sys.time_ns()
+        if n > 0 { self.urs[u].last_sq = now; return true }
+        if now - self.urs[u].last_sq >= self.urs[u].idle_ns {
+            let r = self.urs[u].ring
+            let f = self.rd32(r + UR_SQ_FLAGS).unwrap_or(0)
+            let _ = self.wr32(r + UR_SQ_FLAGS, f | 1)
+            self.urs[u].asleep = true
+            // 立てた後に来た SQE を取りこぼさない（Linux と同じく、立ててからもう一度見る）
+            if self.ur_submit(u, self.urs[u].ents as u64) > 0 { self.ur_wake(u); return true }
+            return false
+        }
+        true
+    }
+
+    /// 親の poll から：待っている io_uring の操作を進める（SQPOLL なら SQ も見る）。待っているものが残っているか
     pub fn poll_urings(&mut self, proxy: &mut kura_rt.spawn.NetProxy) -> bool {
         let mut busy = false
         let mut u = 0usize
         while u < self.urs.len() {
+            if self.urs[u].live && self.urs[u].sqpoll && self.ur_sqpoll(u) { busy = true }
             if self.urs[u].live && (!self.urs[u].ops.is_empty() || !self.urs[u].over.is_empty()) {
                 self.ur_run(u, proxy)
                 if !self.urs[u].ops.is_empty() { busy = true }
@@ -2697,7 +2844,7 @@ impl Proc {
             435 => Act.Ret(-ENOSYS),
             425 => Act.Ret(self.ur_setup(a0, a1)),
             426 => self.ur_enter(a0, a1, a2, a3, a4, proxy),
-            427 => Act.Ret(-EINVAL),
+            427 => Act.Ret(self.ur_register(a0, a1, a2, a3)),
             110 => Act.Ret(self.ppid as i64),
             102 | 104 | 107 | 108 => Act.Ret(1000),
             95 => Act.Ret(0o022),

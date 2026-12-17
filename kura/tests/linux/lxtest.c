@@ -7,6 +7,7 @@
 // spawn：子プロセス（posix_spawn とパイプ・標準入出力のつなぎ替え・ENOENT・vfork・FD_CLOEXEC・kill と waitpid）
 // exec：execve で自分を別のプログラム（child-exit 9）に替える
 // uring：io_uring（NOP・リンクした WRITE と READ・待つ READ・TIMEOUT・ASYNC_CANCEL・CLOSE、syscall を直接使う）
+// uring2：io_uring_register（PROBE・固定バッファ・固定ファイル・FILES_UPDATE・UNREGISTER）と SQPOLL（NEED_WAKEUP・SQ_WAKEUP）
 // fork：fork（空間の写し：大域変数・ヒープ・スタック。子が書いても親は変わらない）とパイプ・waitpid、fork のあとの execve
 #include <dirent.h>
 #include <linux/io_uring.h>
@@ -384,14 +385,20 @@ static int spawn_test(void) {
 
 struct uring {
     int fd;
-    unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
+    unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask, *sq_flags;
     struct io_uring_sqe *sqes;
     struct io_uring_cqe *cqes;
 };
 
+static int uring_init_p(struct uring *u, unsigned entries, struct io_uring_params *pp);
 static int uring_init(struct uring *u, unsigned entries) {
     struct io_uring_params p;
     memset(&p, 0, sizeof p);
+    return uring_init_p(u, entries, &p);
+}
+
+static int uring_init_p(struct uring *u, unsigned entries, struct io_uring_params *pp) {
+    struct io_uring_params p = *pp;
     u->fd = syscall(__NR_io_uring_setup, entries, &p);
     if (u->fd < 0) return -1;
     size_t sz = p.sq_off.array + p.sq_entries * 4;
@@ -404,6 +411,8 @@ static int uring_init(struct uring *u, unsigned entries) {
     u->sq_tail = (unsigned *)(r + p.sq_off.tail);
     u->sq_mask = (unsigned *)(r + p.sq_off.ring_mask);
     u->sq_array = (unsigned *)(r + p.sq_off.array);
+    u->sq_flags = (unsigned *)(r + p.sq_off.flags);
+    *pp = p;
     u->cq_head = (unsigned *)(r + p.cq_off.head);
     u->cq_tail = (unsigned *)(r + p.cq_off.tail);
     u->cq_mask = (unsigned *)(r + p.cq_off.ring_mask);
@@ -420,6 +429,19 @@ static struct io_uring_sqe *uring_sqe(struct uring *u) {
     u->sq_array[i] = i;
     __atomic_store_n(u->sq_tail, t + 1, __ATOMIC_RELEASE);
     return e;
+}
+
+// SQPOLL 用：中身を書いてから tail を進める（カーネル側のスレッドがすぐ読むため）
+static struct io_uring_sqe *uring_sqe_hold(struct uring *u) {
+    unsigned i = *u->sq_tail & *u->sq_mask;
+    struct io_uring_sqe *e = &u->sqes[i];
+    memset(e, 0, sizeof *e);
+    u->sq_array[i] = i;
+    return e;
+}
+
+static void uring_publish(struct uring *u) {
+    __atomic_store_n(u->sq_tail, *u->sq_tail + 1, __ATOMIC_RELEASE);
 }
 
 static int uring_enter(struct uring *u, unsigned submit, unsigned wait) {
@@ -499,6 +521,97 @@ static int uring_test(void) {
     return nop && link && pipe_ok && timeout && cancel && close_ok ? 0 : 1;
 }
 
+static long uring_reg(struct uring *u, unsigned op, void *arg, unsigned nr) {
+    return syscall(__NR_io_uring_register, u->fd, op, arg, nr);
+}
+
+// uring2：io_uring_register（PROBE・固定バッファ・固定ファイル・FILES_UPDATE・UNREGISTER）と SQPOLL
+static int uring2_test(void) {
+    struct uring u;
+    if (uring_init(&u, 8) < 0) { printf("uring2: setup failed errno=%d\n", errno); return 1; }
+    unsigned long long ud;
+    int res;
+    // PROBE：READ_FIXED・WRITE が使える
+    struct io_uring_probe *pr = calloc(1, sizeof *pr + 256 * sizeof(struct io_uring_probe_op));
+    long rp = uring_reg(&u, IORING_REGISTER_PROBE, pr, 256);
+    int probe = rp == 0 && pr->last_op >= IORING_OP_WRITE_FIXED && (pr->ops[IORING_OP_READ_FIXED].flags & IO_URING_OP_SUPPORTED)
+        && (pr->ops[IORING_OP_WRITE].flags & IO_URING_OP_SUPPORTED);
+    // 固定バッファ（2 つ）。2 回目は EBUSY
+    static char b0[4096], b1[4096];
+    struct iovec iv[2] = {{b0, sizeof b0}, {b1, sizeof b1}};
+    long r1 = uring_reg(&u, IORING_REGISTER_BUFFERS, iv, 2);
+    long r2 = uring_reg(&u, IORING_REGISTER_BUFFERS, iv, 2);
+    int bufs = r1 == 0 && r2 == -1 && errno == EBUSY;
+    // 固定ファイル（0 番は空き、1 番がファイル）
+    int f = open("uring2.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fds[2] = {-1, f};
+    int files = uring_reg(&u, IORING_REGISTER_FILES, fds, 2) == 0;
+    // WRITE_FIXED → READ_FIXED（リンク、固定ファイル 1 番）
+    strcpy(b0, "fixed buffer");
+    struct io_uring_sqe *e = uring_sqe(&u);
+    e->opcode = IORING_OP_WRITE_FIXED; e->fd = 1; e->flags = IOSQE_FIXED_FILE | IOSQE_IO_LINK; e->addr = (unsigned long)b0; e->len = 12; e->off = 0; e->buf_index = 0; e->user_data = 1;
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ_FIXED; e->fd = 1; e->flags = IOSQE_FIXED_FILE; e->addr = (unsigned long)b1; e->len = 12; e->off = 0; e->buf_index = 1; e->user_data = 2;
+    uring_enter(&u, 2, 2);
+    int w = 0, rr = 0;
+    while (uring_cqe(&u, &ud, &res)) { if (ud == 1 && res == 12) w = 1; if (ud == 2 && res == 12) rr = 1; }
+    int fixed = w && rr && memcmp(b1, "fixed buffer", 12) == 0;
+    // 登録したバッファの外 → EFAULT、空きの固定ファイル → EBADF
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ_FIXED; e->fd = 1; e->flags = IOSQE_FIXED_FILE; e->addr = (unsigned long)(b0 + 4090); e->len = 12; e->off = 0; e->buf_index = 0; e->user_data = 3;
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ; e->fd = 0; e->flags = IOSQE_FIXED_FILE; e->addr = (unsigned long)b1; e->len = 12; e->off = 0; e->user_data = 4;
+    uring_enter(&u, 2, 2);
+    int efault = 0, ebadf = 0;
+    while (uring_cqe(&u, &ud, &res)) { if (ud == 3 && res == -EFAULT) efault = 1; if (ud == 4 && res == -EBADF) ebadf = 1; }
+    // FILES_UPDATE で 0 番にもファイルを入れて読む
+    struct io_uring_files_update up;
+    memset(&up, 0, sizeof up);
+    up.offset = 0;
+    up.fds = (unsigned long)&f;
+    long nu = uring_reg(&u, IORING_REGISTER_FILES_UPDATE, &up, 1);
+    memset(b1, 0, 16);
+    e = uring_sqe(&u);
+    e->opcode = IORING_OP_READ; e->fd = 0; e->flags = IOSQE_FIXED_FILE; e->addr = (unsigned long)b1; e->len = 12; e->off = 0; e->user_data = 5;
+    uring_enter(&u, 1, 1);
+    int update = nu == 1 && uring_cqe(&u, &ud, &res) && ud == 5 && res == 12 && memcmp(b1, "fixed buffer", 12) == 0;
+    // UNREGISTER（2 回目は ENXIO）
+    int unreg = uring_reg(&u, IORING_UNREGISTER_BUFFERS, NULL, 0) == 0 && uring_reg(&u, IORING_UNREGISTER_BUFFERS, NULL, 0) == -1 && errno == ENXIO
+        && uring_reg(&u, IORING_UNREGISTER_FILES, NULL, 0) == 0;
+    close(u.fd);
+    // SQPOLL：io_uring_enter を呼ばずに SQE が受け取られ、完了が届く。50 ms 何もしなければ NEED_WAKEUP が立ち、SQ_WAKEUP で動く
+    struct uring s;
+    struct io_uring_params p;
+    memset(&p, 0, sizeof p);
+    p.flags = IORING_SETUP_SQPOLL;
+    p.sq_thread_idle = 50;
+    int sqpoll = 0, wakeup = 0;
+    if (uring_init_p(&s, 8, &p) == 0) {
+        e = uring_sqe_hold(&s);
+        e->opcode = IORING_OP_WRITE; e->fd = f; e->addr = (unsigned long)"sqpoll"; e->len = 6; e->off = 20; e->user_data = 10;
+        uring_publish(&s);
+        long t0 = now_ms();
+        int got = 0;
+        while (!got && now_ms() - t0 < 3000) { if (uring_cqe(&s, &ud, &res)) got = ud == 10 && res == 6; }
+        char cb[8] = {0};
+        sqpoll = got && pread(f, cb, 6, 20) == 6 && memcmp(cb, "sqpoll", 6) == 0;
+        t0 = now_ms();
+        while (!(__atomic_load_n(s.sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) && now_ms() - t0 < 3000) usleep(10000);
+        int slept = (__atomic_load_n(s.sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) != 0;
+        e = uring_sqe_hold(&s);
+        e->opcode = IORING_OP_NOP; e->user_data = 11;
+        uring_publish(&s);
+        int n = syscall(__NR_io_uring_enter, s.fd, 1, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_SQ_WAKEUP, NULL, 0);
+        wakeup = slept && n == 1 && uring_cqe(&s, &ud, &res) && ud == 11 && res == 0 && !(*s.sq_flags & IORING_SQ_NEED_WAKEUP);
+        close(s.fd);
+    }
+    close(f);
+    unlink("uring2.txt");
+    printf("uring2: probe=%d bufs=%d files=%d fixed=%d efault=%d ebadf=%d update=%d unreg=%d sqpoll=%d wakeup=%d\n",
+        probe, bufs, files, fixed, efault, ebadf, update, unreg, sqpoll, wakeup);
+    return probe && bufs && files && fixed && efault && ebadf && update && unreg && sqpoll && wakeup ? 0 : 1;
+}
+
 static int fork_global = 42;
 
 static int fork_test(void) {
@@ -572,6 +685,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "spawn") == 0) return spawn_test();
     if (argc > 1 && strcmp(argv[1], "fork") == 0) return fork_test();
     if (argc > 1 && strcmp(argv[1], "uring") == 0) return uring_test();
+    if (argc > 1 && strcmp(argv[1], "uring2") == 0) return uring2_test();
     if (argc > 1 && strcmp(argv[1], "exec") == 0) {
         printf("before exec\n");
         fflush(stdout);
