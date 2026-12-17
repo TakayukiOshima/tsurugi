@@ -53,6 +53,43 @@ pub fn manifest_of(home: &str, idhex: &str) -> Option[(ModelManifest, SignedReco
     Some((m, r))
 }
 
+// ---------------- 分散推論だけに使うモデル（層を持たない） ----------------
+
+/// 分散推論の要求元として使うモデル：マニフェストと、埋め込み・出力側・トークナイザのチャンクだけを持つ（層は他のノードが計算する）。
+/// AI シェルのモデルの一覧には入れない
+pub fn save_remote(home: &str, r: &SignedRecord) -> Result[Hash, Error] {
+    if r.verify(MANIFEST_TAG).is_err() { return Err(tsumugi.common.err.sig("model-manifest-signature")) }
+    let m = ModelManifest.from_body(&r.body)?
+    m.check()?
+    let id = m.model_id()
+    let _ = std.fs.create_dir_all(models_dir(home).as_str())
+    write_atomic(format("{}/{}.remote", models_dir(home), hex(&id)).as_str(), r.encode().as_slice())?
+    Ok(id)
+}
+
+/// 分散推論だけに使うモデルの一覧
+pub fn remote_models(home: &str) -> Vec[(ModelManifest, SignedRecord)] {
+    let mut out = Vec.new()
+    match std.fs.read_dir(models_dir(home).as_str()) {
+        Ok(es) => for e in es.iter() {
+            if e.is_dir || !e.name.ends_with(".remote") { continue }
+            let raw = match std.fs.read(format("{}/{}", models_dir(home), e.name).as_str()) { Ok(b) => b, Err(_) => continue }
+            let r = match SignedRecord.decode(raw.as_slice()) { Ok(r) => r, Err(_) => continue }
+            if r.verify(MANIFEST_TAG).is_err() { continue }
+            match ModelManifest.from_body(&r.body) { Ok(m) => if m.check().is_ok() { out.push((m, r)) }, Err(_) => {} }
+        },
+        Err(_) => {}
+    }
+    out
+}
+
+/// すべての層のチャンクを持っているか（分散推論の層を引き受けられるか）
+pub fn has_layers(home: &str, m: &ModelManifest) -> bool {
+    let store = chunk_store(home)
+    for h in m.layer_chunks.iter() { if !store.has(h) { return false } }
+    true
+}
+
 // ---------------- 複数のモデルの使い分け（要件 AI-09） ----------------
 
 /// 用途：AI シェルの操作計画（短い応答を速く）

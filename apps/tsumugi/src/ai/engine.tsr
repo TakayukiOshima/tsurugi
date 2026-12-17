@@ -726,6 +726,20 @@ impl Stage {
         Ok(h)
     }
 
+    /// 持っている区間の一部 [lo, hi) の層だけに通す（分散推論で、経路が区間の一部だけを頼むとき）。
+    /// 1 つのセッションでは同じ部分を使い続けること（位置は区間全体で 1 つ）
+    pub fn forward_range(&self, s: &mut Session, lo: usize, hi: usize, xs: &Vec[Vec[f32]]) -> Result[Vec[Vec[f32]], Error] {
+        if lo < self.start || hi > self.end || lo >= hi { return Err(ai("range-mismatch")) }
+        for x in xs.iter() { if x.len() != self.cfg.hidden { return Err(ai("bad-activation-shape")) } }
+        if s.pos + xs.len() > s.max_ctx { return Err(ai("context-full")) }
+        if xs.is_empty() { return Ok(Vec.new()) }
+        let mut h = xs.clone()
+        let mut li = lo - self.start
+        while li < hi - self.start { h = self.layer_forward(li, s, &h); li += 1 }
+        s.pos += xs.len()
+        Ok(h)
+    }
+
     /// 切り替え時：それまでの入力を再計算して途中状態を作り直す（詳細設計書 5.2 の recompute）
     pub fn recompute(&self, s: &mut Session, history: &Vec[Vec[f32]]) -> Result[(), Error] {
         let _ = self.forward_batch(s, history)?

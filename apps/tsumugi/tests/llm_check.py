@@ -4,7 +4,8 @@
 1. 小さな Qwen3-MoE（密な層・MoE の層・別の出力行列を含む乱数の重み）を作って取り込み、
    各段の上位 5 個のロジットを numpy の基準実装（同じ 4 ビット量子化・同じ所で bf16 に丸める）と比べる
 2. トークン化を Hugging Face の tokenizers と比べる（tokenizers があるとき）
-3. 2 台のノードで、つながっているノードからモデルを取り寄せる（信頼していない署名者は断り、モデル ID の指定で受け入れる）
+3. 2 台のノードで、つながっているノードからモデルを取り寄せる（信頼していない署名者は断り、モデル ID の指定で受け入れる）。
+   3 台で分散推論：2 台が層を自分から分け合って引き受け、埋め込み・出力側だけを持つ 1 台が経路を組んで続きを作る
 4. 実際のモデル（TSUMUGI_QWEN_DIR。例：Qwen3-0.6B）があれば、取り込んで貪欲法の生成を基準実装と比べる
 
 必要なもの：numpy（1）、tokenizers（2・3）。無ければその部分を飛ばす。
@@ -207,8 +208,10 @@ def traced(home, prompt, n):
 
 class Node:
     """tsumugi run を動かし、標準入力に命令を送って出力の行を待つ"""
-    def __init__(self, home, args):
-        self.p = subprocess.Popen([TSUMUGI, "run", "--home", home] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    def __init__(self, home, args, env=None):
+        e = dict(os.environ)
+        e.update(env or {})
+        self.p = subprocess.Popen([TSUMUGI, "run", "--home", home] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=e)
         self.q = queue.Queue()
         self.lines = []
         threading.Thread(target=self._read, daemon=True).start()
@@ -289,6 +292,58 @@ def distribution(tmp, model_dir):
     gb, _ = tsumugi("model", "generate", "分散", "--max", "4", "--home", b)
     return ga == gb
 
+def distributed(tmp, model_dir):
+    """分散推論：A と B が層を 2 つずつまで自分から引き受け（全 3 層を分け合う）、埋め込み・出力側だけを持つ C が
+    2 台を経路にして続きを作る。結果は 1 台で全部を計算したときと同じ。計算した A・B は C の受領証を受け取る"""
+    a, b, c = (os.path.join(tmp, "dist-" + x) for x in "abc")
+    for h in (a, b, c):
+        tsumugi("init", "--home", h, "--consent")
+    out, _ = tsumugi("model", "import", model_dir, "--license", "MIT", "--home", a)
+    model_id = re.search(r"model=([0-9a-f]{64})", out).group(1)
+    want, _ = tsumugi("model", "generate", "分散推論で続きを", "--max", "6", "--home", a)
+    want = want[:-1].replace("\n", "\\n") if want.endswith("\n") else want
+    env = {"TSUMUGI_STAGE_LAYERS": "2"}
+    na = Node(a, ["--port", "0", "--model", "none"], env)
+    nodes = [na]
+    try:
+        m = na.expect(r"\[ready\] id=([0-9a-f]+) port=(\d+)")
+        aid, port = m.group(1), m.group(2)
+        ra = na.expect(r"\[ai\] 分散推論の層 (\d+)〜(\d+) を引き受けます", 60)
+        nb = Node(b, ["--port", "0", "--peer", "127.0.0.1:" + port, "--model", "none"], env)
+        nodes.append(nb)
+        nb.expect(r"\[conn\] " + aid)
+        nb.send("/model fetch %s %s" % (aid[:8], model_id))
+        nb.expect(r"\[ok\] .*取り寄せました", 120)
+        rb = nb.expect(r"\[ai\] 分散推論の層 (\d+)〜(\d+) を引き受けます", 60)
+        cover = set(range(int(ra.group(1)), int(ra.group(2)))) | set(range(int(rb.group(1)), int(rb.group(2))))
+        if cover != {0, 1, 2}:
+            raise RuntimeError("A（%s〜%s）と B（%s〜%s）で全 3 層を覆っていません" % (ra.group(1), ra.group(2), rb.group(1), rb.group(2)))
+        print("PASS A は層 %s〜%s、B は層 %s〜%s を自分から引き受けた（保持の少ない層を選ぶ）" % (ra.group(1), ra.group(2), rb.group(1), rb.group(2)))
+        nc = Node(c, ["--port", "0", "--peer", "127.0.0.1:" + port, "--model", "none"], {"TSUMUGI_STAGE": "0"})
+        nodes.append(nc)
+        nc.expect(r"\[conn\] " + aid)
+        nc.send("/model fetch %s %s ends" % (aid[:8], model_id))
+        nc.expect(r"\[ok\] .*埋め込み・出力側", 120)
+        nc.send("/model dist 6 分散推論で続きを")
+        route = nc.expect(r"\[dist\] 経路: (.*)", 120).group(1)
+        got = nc.expect(r"\[(?:gen|err)\] (.*)", 300).group(0)
+        if got != "[gen] " + want:
+            raise RuntimeError("分散推論の生成が 1 台のときと違います: %r / %r" % (got, "[gen] " + want))
+        done = nc.expect(r"\[dist\] (\d+) 台に計算してもらいました.*受領証 (\d+) 件", 60)
+        if int(done.group(1)) != 2 or int(done.group(2)) != 2:
+            raise RuntimeError("計算した台数・受領証が違います: " + done.group(0))
+        print("PASS 埋め込み・出力側だけを持つノードが、2 台の経路（%s）で 1 台のときと同じ続きを作った（受領証 2 件）" % route)
+        for n in (na, nb):
+            n.send("/model stage")
+            t = int(n.expect(r"計算したトークン (\d+)", 30).group(1))
+            if t == 0:
+                raise RuntimeError("層を引き受けたノードが計算していません")
+        print("PASS 層を引き受けた 2 台がそれぞれ計算した")
+        return True
+    finally:
+        for n in nodes:
+            n.close()
+
 CASES = [
     "Hello, world!", "The quick brown fox jumps over the lazy dog.", "日本の首都は東京です。今日はいい天気ですね！",
     "def fibonacci(n):\n    if n < 2:\n        return n\n    return fibonacci(n-1) + fibonacci(n-2)",
@@ -352,6 +407,13 @@ def main():
             print(e)
             ok = False
         print(("PASS" if ok else "FAIL") + " つながっているノードからモデルを取り寄せる（署名・モデル ID・チャンクのハッシュを確かめる）")
+        fails += 0 if ok else 1
+        try:
+            ok = distributed(tmp, md)
+        except RuntimeError as e:
+            print(e)
+            ok = False
+        print(("PASS" if ok else "FAIL") + " 分散推論：ノードが層を自分から引き受け、要求元は埋め込み・出力側だけで続きを作る")
         fails += 0 if ok else 1
 
         # 4. 実際のモデル

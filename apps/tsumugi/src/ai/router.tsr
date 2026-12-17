@@ -199,7 +199,8 @@ impl StageServer {
         let t = c.uint(0).unwrap_or(0)
         if t != T_FORWARD && t != T_RECOMPUTE && t != T_VERIFY { return 1 }
         let tokens = match c.array(6) { Some(a) => a.len() as u64, None => 0 }
-        let layers = (self.stage.end - self.stage.start) as u64
+        let (a, b) = (c.uint(3).unwrap_or(0), c.uint(4).unwrap_or(0))
+        let layers = if b > a && b - a <= (self.stage.end - self.stage.start) as u64 { b - a } else { (self.stage.end - self.stage.start) as u64 }
         rank.infer_cu(layers, if tokens == 0 { 1 } else { tokens }, self.stage.cfg.active_params_per_layer())
     }
     pub fn load(&self) -> f64 { (self.sessions.len() as f64) / (self.max_sessions as f64) }
@@ -214,11 +215,8 @@ impl StageServer {
     pub fn sessions_len(&self) -> usize { self.sessions.len() }
 
     fn run(&mut self, idx: usize, start: usize, end: usize, x: &Vec[f32]) -> Result[Vec[f32], Error] {
-        if start != self.stage.start || end != self.stage.end {
-            // 持っている区間の一部だけを計算する場合は、その層だけの一時的なステージを使う（区間の一致を要求して単純にする）
-            return Err(ai("range-mismatch"))
-        }
-        let mut y = self.stage.forward(&mut self.sessions[idx].2, x)?
+        // 持っている区間の一部だけを頼まれることもある（経路で、前のステージと重なる層を除いた残り）
+        let mut y = self.stage.forward_range(&mut self.sessions[idx].2, start, end, &Vec.from_slice(&[x.clone()]))?.remove(0)
         self.served_tokens += 1
         if self.tamper && !y.is_empty() { y[0] = y[0] + 1.0f32 }
         Ok(y)
@@ -274,7 +272,7 @@ impl StageServer {
             let mut s = self.stage.open_session(4096)
             let mut out = Vec.new()
             for x in d.data.iter() {
-                match self.stage.forward(&mut s, x) { Ok(y) => out = y, Err(_) => return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
+                match self.stage.forward_range(&mut s, d.start, d.end, &Vec.from_slice(&[x.clone()])) { Ok(mut y) => out = y.remove(0), Err(_) => return msg(T_ERROR, d.session, d.step, 0, 0, &self.model, &Vec.new()) }
             }
             if self.tamper && !out.is_empty() { out[0] = out[0] + 1.0f32 }
             return msg(T_RESULT, d.session, d.step, d.start, d.end, &self.model, &Vec.from_slice(&[out]))
@@ -790,4 +788,37 @@ fn serve_queue_orders_by_contribution_minimum_and_band() {
     let mut srv = server
     let p = small.pop().unwrap()
     assert(msg_type(srv.handle(&p.from, p.req.as_slice()).as_slice()) == T_RESULT)
+}
+
+@test
+fn overlapping_ranges_compute_only_the_rest() {
+    assert(crypto.init())
+    let cfg = Config.tiny()
+    let (ends, layers) = engine.random_model(&cfg, b"tiny-qwen-moe")
+    let model = crypto.sha256(b"tiny")
+    // 2 台が自分から引き受けた区間が重なる：[0,3) と [1,4)。経路は [0,3) → [3,4)（2 台目は区間の一部だけを計算する）
+    let a = crypto.sha256(b"a")
+    let b = crypto.sha256(b"b")
+    let mut servers = Vec.new()
+    servers.push(StageServer.new(model, Stage.new(cfg, 0, Vec.from_slice(&layers[0..3])), 8))
+    servers.push(StageServer.new(model, Stage.new(cfg, 1, Vec.from_slice(&layers[1..4])), 8))
+    let holders = Vec.from_slice(&[Holder { id: a, start: 0, end: 3, rtt_ms: 10.0, load: 0.0, score: 0.5 }, Holder { id: b, start: 1, end: 4, rtt_ms: 10.0, load: 0.0, score: 0.5 }])
+    let mut net = SimNet { ids: Vec.from_slice(&[a, b]), servers: servers, down: Vec.new(), me: crypto.sha256(b"me") }
+    let mut r = Requester.new(model, cfg, ends.clone())
+    r.verify_pct = 0
+    assert(r.route_with(&holders))
+    assert(r.route.len() == 2 && r.route[1].start == 3 && r.route[1].end == 4)
+    let prompt = Vec.from_slice(&[72usize, 101usize, 108usize])
+    let got = r.generate(&mut net, &prompt, 4, &holders).unwrap()
+    // 基準：自ノードで全層を計算
+    let full = Stage.new(cfg, 0, layers.clone())
+    let mut fs = full.open_session(64)
+    let mut last = Vec.new()
+    for t in prompt.iter() { last = full.forward(&mut fs, &ends.embed_token(*t)).unwrap() }
+    let mut expect = Vec.new()
+    while expect.len() < 4 { let tok = engine.argmax(&ends.logits(last.as_slice())); expect.push(tok); last = full.forward(&mut fs, &ends.embed_token(tok)).unwrap() }
+    assert(got == expect)
+    // 持っていない層は断る
+    let mut s2 = net.servers[1].stage.open_session(8)
+    assert(net.servers[1].stage.forward_range(&mut s2, 0, 2, &Vec.from_slice(&[ends.embed_token(1)])).is_err())
 }

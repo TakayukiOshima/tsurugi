@@ -206,12 +206,53 @@ pub fn choose_range(holders: &Vec[u64], fit: usize, me: &NodeId) -> (usize, usiz
     (best[pick], best[pick] + w)
 }
 
-/// 入れ替えるべきか：今の区間の保持ノード数がすべて 6 以上で、他に 3 未満の層がある場合だけ
+/// 入れ替えるべきか：今の区間の保持ノード数（自分を除く）がすべて 6 以上で、他に 3 未満の層がある場合。
+/// または、誰も持っていない層があり、今の区間はすべて他のノードも持っている場合（同時に同じ区間を選んだときに分かれる）
 pub fn should_switch(holders: &Vec[u64], cur: (usize, usize)) -> bool {
+    if cur.1 > holders.len() || cur.0 >= cur.1 { return true }
+    let gap = holders.contains(&0u64)
+    let mut covered = true
     let mut i = cur.0
+    while i < cur.1 { if holders[i] == 0 { covered = false }; i += 1 }
+    if gap && covered { return true }
+    i = cur.0
     while i < cur.1 { if holders[i] < SWITCH_HOLDERS { return false }; i += 1 }
     for h in holders.iter() { if *h < MIN_HOLDERS { return true } }
     false
+}
+
+/// 層の担当者の記録を読む：(モデル, 区間の始め, 終わり, 同時セッション数の上限, 登録した時刻 ms)
+pub fn parse_holder(r: &SignedRecord) -> Option[(Hash, usize, usize, u64, u64)] {
+    if r.tag.as_str() != LAYER_HOLDER_TAG { return None }
+    let b = &r.body
+    let model = b.key32(0)?
+    let start = b.uint(1)? as usize
+    let end = b.uint(2)? as usize
+    if start >= end || end > MAX_LAYERS { return None }
+    Some((model, start, end, b.uint(3).unwrap_or(1), b.uint(5).unwrap_or(0)))
+}
+
+/// DHT に置ける担当者の記録か：キーが区間のどれかの層のキー
+pub fn valid_holder(key: &[32]u8, r: &SignedRecord) -> bool {
+    let (model, start, end, _, _) = match parse_holder(r) { Some(x) => x, None => return false }
+    let mut l = start
+    while l < end { if layer_key(&model, l as u64) == *key { return true }; l += 1 }
+    false
+}
+
+/// 担当者の記録から、層ごとの保持ノード数（me を除く、age_ms より古い記録は数えない）
+pub fn holder_counts(recs: &Vec[SignedRecord], model: &Hash, layers: usize, me: &NodeId, now: u64, age_ms: u64) -> Vec[u64] {
+    let mut c = Vec.repeat_value(0u64, layers)
+    let mut seen: Vec[(NodeId, usize, usize)] = Vec.new()
+    for r in recs.iter() {
+        if r.signer == *me { continue }
+        let (m, s, e, _, ts) = match parse_holder(r) { Some(x) => x, None => continue }
+        if m != *model || ts + age_ms < now || seen.contains(&(r.signer, s, e)) { continue }
+        seen.push((r.signer, s, e))
+        let mut l = s
+        while l < e && l < layers { c[l] += 1; l += 1 }
+    }
+    c
 }
 
 @test
@@ -253,4 +294,29 @@ fn layer_assignment_fills_gaps() {
     assert(!should_switch(&Vec.repeat_value(6u64, 8), (0, 3)))
     // メモリに全層が収まる
     assert(choose_range(&h, 20, &me) == (0, 8))
+    // 2 台が同時に同じ区間を選んだ：誰も持っていない層があれば、重なっている方が移る
+    let h2 = Vec.from_slice(&[1u64, 1u64, 0u64, 0u64])
+    assert(should_switch(&h2, (0, 2)) && choose_range(&h2, 2, &me) == (2, 4))
+    assert(!should_switch(&Vec.from_slice(&[0u64, 0u64, 1u64, 1u64]), (0, 2)))
+}
+
+@test
+fn holder_records_and_counts() {
+    assert(crypto.init())
+    let a = Identity.generate()
+    let b = Identity.generate()
+    let model = [7u8; 32]
+    let now = 1000000u64
+    let ra = holder_record(&a, &model, 0, 0, 2, 8, "")
+    let rb = holder_record(&b, &model, 3, 2, 4, 8, "")
+    assert(parse_holder(&ra).unwrap().1 == 0 && parse_holder(&rb).unwrap().2 == 4)
+    // キーは区間の中の層のものだけ
+    assert(valid_holder(&layer_key(&model, 0), &ra) && valid_holder(&layer_key(&model, 1), &ra) && !valid_holder(&layer_key(&model, 2), &ra))
+    let recs = Vec.from_slice(&[ra.clone(), ra.clone(), rb.clone()])
+    let ts = parse_holder(&ra).unwrap().4
+    // 同じノードの同じ区間は 1 回、自分の記録は数えない、古い記録も数えない
+    assert(holder_counts(&recs, &model, 4, &[0u8; 32], ts, 60000) == Vec.from_slice(&[1u64, 1u64, 1u64, 1u64]))
+    assert(holder_counts(&recs, &model, 4, &a.node_id, ts, 60000) == Vec.from_slice(&[0u64, 0u64, 1u64, 1u64]))
+    assert(holder_counts(&recs, &model, 4, &[0u8; 32], ts + 120000, 60000) == Vec.repeat_value(0u64, 4))
+    assert(holder_counts(&recs, &[8u8; 32], 4, &[0u8; 32], now, 60000) == Vec.repeat_value(0u64, 4))
 }

@@ -114,6 +114,7 @@ pub fn validate(key: &[32]u8, r: &SignedRecord) -> bool {
         return ok_reason && r.body.text(3).unwrap_or(String.new()).len() <= 280 && match r.body.key32(0) { Some(a) => review_key(&a) == *key, None => false }
     }
     if t == tsumugi.core.sched.JOIN_TAG { return tsumugi.core.sched.valid_join(key, r) }
+    if t == tsumugi.ai.model.LAYER_HOLDER_TAG { return tsumugi.ai.model.valid_holder(key, r) }
     true
 }
 

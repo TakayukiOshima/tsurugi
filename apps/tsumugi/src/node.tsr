@@ -80,6 +80,11 @@ pub struct Node {
     pub merge: Option[(String, MergeCard)]
     pub install: Option[PendingInstall]
     pub stage_server: Option[StageServer]
+    /// 分散推論の層を自分から引き受けるか（TSUMUGI_STAGE=0 で止める）、次に見直す時刻、引き受けている (モデル, 始め, 終わり)、見直しの最中か
+    pub stage_on: bool
+    stage_next_ms: u64
+    pub stage_range: Option[(Hash, usize, usize)]
+    stage_busy: bool
     /// テンソル並列の受け持ち（LAN 内の他ノードに頼まれたとき、同じモデルを読み込む）
     pub tp_server: Option[tensor.TpServer]
     /// 他ノードからの計算の要求（公平な待ち行列の順に tick で処理する）
@@ -207,7 +212,7 @@ impl Node {
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
         let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
-            stage_server: None, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, first_conn_ms: 0, join_lookups: Vec.new() }
+            stage_server: None, stage_on: match std.env.var("TSUMUGI_STAGE") { Some(v) => v.as_str() != "0", None => true }, stage_next_ms: std.time.unix_ms() + 2000 + crypto.random_below(3000), stage_range: None, stage_busy: false, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, first_conn_ms: 0, join_lookups: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
         n.load_apps()
@@ -615,14 +620,18 @@ impl Node {
 
     /// つながっているノードのローカル小型モデルを取り寄せて、自分のローカル小型モデルにする（LLM-06）。
     /// pin を指定しなければ、署名者が配布用の鍵（core/model-keys）のものだけを受け入れる
-    pub fn fetch_model(&mut self, from: &NodeId, pin: Option[Hash]) -> Result[String, Error] {
+    pub fn fetch_model(&mut self, from: &NodeId, pin: Option[Hash]) -> Result[String, Error] { self.fetch_model_part(from, pin, false) }
+
+    /// モデルを取り寄せる。ends_only なら埋め込み・出力側とトークナイザだけ（分散推論の要求元として使う。層は他のノードが計算する）
+    pub fn fetch_model_part(&mut self, from: &NodeId, pin: Option[Hash], ends_only: bool) -> Result[String, Error] {
         let resp = match self.call(from, &share.get_model(), 30000) { Some(b) => b, None => return Err(tsumugi.common.err.dist("model:timeout")) }
         let c = match Cbor.decode(resp.as_slice()) { Ok(c) => c, Err(_) => return Err(tsumugi.common.err.dist("model:malformed")) }
         if c.uint(0) != Some(share.D_MODEL) { return Err(tsumugi.common.err.dist(format("model:{}", c.text(1).unwrap_or(String.from("refused"))).as_str())) }
         let rec = match c.get(1) { Some(x) => match SignedRecord.from_cbor(x) { Ok(r) => r, Err(_) => return Err(tsumugi.common.err.sig("model-manifest")) }, None => return Err(tsumugi.common.err.dist("model:malformed")) }
         let m = share.accept(&rec, &share.trusted_keys(self.home.as_str()), pin)?
         let store = local.chunk_store(self.home.as_str())
-        let chunks = share.chunks_of(&m)
+        let mut chunks = share.chunks_of(&m)
+        if ends_only { chunks.retain(|h| *h == m.ends_chunk || *h == m.tokenizer_chunk) }
         let mut fetched = 0u64
         let t0 = std.time.unix_ms()
         for (i, h) in chunks.iter().enumerate() {
@@ -647,7 +656,13 @@ impl Node {
             fetched += data.len() as u64
             self.say(format("[model] チャンク {}/{} を受け取りました", i + 1, chunks.len()))
         }
+        if ends_only {
+            let id = local.save_remote(self.home.as_str(), &rec)?
+            return Ok(format("{} {} の埋め込み・出力側を {} から取り寄せました（分散推論用、model={}、{} バイト）", m.name, m.version, short(from), tsumugi.common.err.short(&id), fetched))
+        }
         let id = local.install(self.home.as_str(), &rec)?
+        // 層を引き受けられるか、すぐに見直す
+        self.stage_next_ms = 0
         // AI シェルがモデルなしで動いていたら、取り寄せたモデルに切り替える
         match &self.backend { Backend.Unavailable => match local.Models.load(self.home.as_str()) { Ok(l) => self.backend = Backend.Llm(l), Err(_) => {} }, _ => {} }
         Ok(format("{} {} を {} から取り寄せました（model={}、{} バイト、{} 秒、ライセンス {}）", m.name, m.version, short(from), tsumugi.common.err.short(&id), fetched, (std.time.unix_ms() - t0) / 1000, m.license))
@@ -1103,6 +1118,7 @@ impl Node {
         let note = match &mut self.backend { Backend.Llm(m) => m.list[0].tp_note.take(), _ => None }
         match note { Some(n) => self.say(format("[ai] テンソル並列で組んだノードが答えないため、自分だけで計算し直しました（{}）", n)), None => {} }
         if !self.in_pump { self.serve_deferred() }
+        if !self.in_pump && !self.stage_busy && now >= self.stage_next_ms { self.stage_busy = true; self.stage_tick(now); self.stage_busy = false }
     }
 
     /// テンソル並列の受け持ち用に、保存してあるモデルの層を読み込む
@@ -1155,6 +1171,139 @@ impl Node {
     }
 
     /// AI シェルのモデルでそのまま続きを生成する（動作確認用）
+    /// 層の担当者の記録を DHT から集める（層ごとのキーをまとめて引く）
+    fn layer_records(&mut self, model: &Hash, layers: usize) -> Vec[SignedRecord] {
+        let mut tags = Vec.new()
+        let mut l = 0usize
+        while l < layers { tags.push(self.ep.dht_find_value(&tsumugi.ai.model.layer_key(model, l as u64))); l += 1 }
+        let mut out = Vec.new()
+        // 自分の記録も手元にあれば加える（DHT の検索は自分の記録を返さないことがある）
+        let start = std.time.unix_ms()
+        while !tags.is_empty() && std.time.unix_ms() < start + 5000 {
+            for e in self.ep.poll(20).into_iter() {
+                match &e {
+                    Event.DhtDone { tag: t, records, .. } => if tags.contains(t) { tags.retain(|x| *x != *t); for r in records.iter() { out.push(r.clone()) }; continue },
+                    _ => {}
+                }
+                self.handle(e)
+            }
+        }
+        out
+    }
+
+    /// 分散推論の層を自分から引き受ける（STAGE_EVERY_MS ごとに見直す）。すべての層を持つモデルのうち最初のものについて、
+    /// DHT の担当者の記録から層ごとの保持ノード数を数え、メモリに収まる幅で、保持の少ない区間を選んで読み込み、担当者として登録する
+    fn stage_tick(&mut self, now: u64) {
+        self.stage_next_ms = now + STAGE_EVERY_MS
+        if !self.stage_on || !self.consent || self.local_only || !self.limits.providing_now(now) { return }
+        let mut pick: Option[tsumugi.ai.model.ModelManifest] = None
+        for (m, _) in local.installed(self.home.as_str()).into_iter() { if pick.is_none() && local.has_layers(self.home.as_str(), &m) { pick = Some(m) } }
+        let m = match pick { Some(m) => m, None => return }
+        let model = m.model_id()
+        let layers = m.cfg.layers
+        let recs = self.layer_records(&model, layers)
+        let counts = tsumugi.ai.model.holder_counts(&recs, &model, layers, &self.id.node_id, std.time.unix_ms(), 3 * STAGE_EVERY_MS)
+        // メモリに収まる層の数（4 ビット量子化：1 パラメータ 0.5 バイト＋尺度）。TSUMUGI_STAGE_LAYERS で決められる
+        let per_layer = m.cfg.active_params_per_layer() * 5 / 8 + 1
+        let fit = match std.env.var("TSUMUGI_STAGE_LAYERS") { Some(v) => v.trim().parse[usize]().unwrap_or(layers), None => self.limits.layers_that_fit(per_layer) }
+        if fit == 0 { return }
+        let cur = match self.stage_range { Some(r) => if r.0 == model { Some((r.1, r.2)) } else { None }, None => None }
+        let want = match cur {
+            Some(c) => if tsumugi.ai.model.should_switch(&counts, c) { tsumugi.ai.model.choose_range(&counts, fit, &self.id.node_id) } else { c },
+            None => tsumugi.ai.model.choose_range(&counts, fit, &self.id.node_id),
+        }
+        if want.0 >= want.1 { return }
+        if cur != Some(want) {
+            let ls = match tsumugi.ai.model.load_layers(&m, &local.chunk_store(self.home.as_str()), want.0, want.1) {
+                Ok(l) => l,
+                Err(e) => { self.say(format("[warn] 分散推論の層を読み込めません: {}", e)); return }
+            }
+            self.stage_server = Some(StageServer.new(model, tsumugi.ai.engine.Stage.new(m.cfg, want.0, ls), STAGE_SESSIONS))
+            self.stage_range = Some((model, want.0, want.1))
+            let mut held = String.new()
+            for c in counts.iter() { held.push_str(format("{}", c).as_str()) }
+            self.say(format("[ai] 分散推論の層 {}〜{} を引き受けます（{} {}、全 {} 層、他のノードの保持数 {}）", want.0, want.1, m.name, m.version, layers, held))
+        }
+        // 担当者として登録する（区間の各層のキー。登録の時刻が新しいものだけ数えられる）
+        let mut l = want.0
+        while l < want.1 {
+            let r = tsumugi.ai.model.holder_record(&self.id, &model, l as u64, want.0 as u64, want.1 as u64, STAGE_SESSIONS as u64, "")
+            let _ = self.ep.dht_put(&tsumugi.ai.model.layer_key(&model, l as u64), r)
+            l += 1
+        }
+    }
+
+    /// 引き受けている分散推論の層の説明
+    pub fn stage_status(&self) -> String {
+        match self.stage_range {
+            Some(r) => format("[model] 分散推論の層 {}〜{} を引き受けています（model={}、計算したトークン {}、セッション {}）", r.1, r.2, tsumugi.common.err.short(&r.0),
+                match &self.stage_server { Some(s) => s.served_tokens, None => 0 }, match &self.stage_server { Some(s) => s.sessions_len(), None => 0 }),
+            None => format("[model] 分散推論の層は引き受けていません（{}）", if self.stage_on { "自動" } else { "止めています" }),
+        }
+    }
+
+    /// 分散推論で続きを作る：層を引き受けているノード（DHT の担当者の記録）で経路を組み、埋め込みと出力側だけを自分で計算する。
+    /// 入力の文章は他のノードに渡さない（途中の計算値だけを送る）。終わったら計算してもらったノードに受領証を渡す
+    pub fn dist_gen(&mut self, max_new: usize, prompt: &str) -> String {
+        let home = self.home.clone()
+        let mut models = local.remote_models(home.as_str())
+        match local.active(home.as_str()) { Some(x) => models.push(x), None => {} }
+        let (m, _) = match models.into_iter().next() { Some(x) => x, None => return String.from("[err] 分散推論に使うモデルがありません（/model fetch <ノード> <モデル ID> ends で取り寄せる）") }
+        let model = m.model_id()
+        let store = local.chunk_store(home.as_str())
+        let mut tok = match store.get(&m.tokenizer_chunk) { Ok(b) => match tsumugi.ai.tokenizer.Tokenizer.decode_chunk(b.as_slice()) { Ok(t) => t, Err(e) => return format("[err] {}", e) }, Err(e) => return format("[err] {}", e) }
+        let ends = match tsumugi.ai.model.load_ends(&m, &store) { Ok(e) => e, Err(e) => return format("[err] {}", e) }
+        let mut eos = Vec.new()
+        for t in ["<|im_end|>", "<|endoftext|>"].iter() { match tok.special(*t) { Some(id) => eos.push(id), None => {} } }
+        // 経路の候補：新しい担当者の記録（自分は除く）
+        let recs = self.layer_records(&model, m.cfg.layers)
+        let now = std.time.unix_ms()
+        let mut holders: Vec[router.Holder] = Vec.new()
+        for r in recs.iter() {
+            if r.signer == self.id.node_id { continue }
+            let (rm, s, e, _, ts) = match tsumugi.ai.model.parse_holder(r) { Some(x) => x, None => continue }
+            if rm != model || ts + 3 * STAGE_EVERY_MS < now { continue }
+            let mut dup = false
+            for h in holders.iter() { if h.id == r.signer && h.start == s && h.end == e { dup = true } }
+            if dup { continue }
+            holders.push(router.Holder { id: r.signer, start: s, end: e, rtt_ms: self.ep.peer_rtt(&r.signer).unwrap_or(50.0), load: 0.0, score: 0.5 })
+        }
+        let mut rq = router.Requester.new(model, m.cfg, ends)
+        rq.timeout_ms = 30000
+        if !rq.route_with(&holders) { return format("[err] 分散推論の経路を組めません（層を引き受けているノード {} 件で全 {} 層を覆えません）", holders.len(), m.cfg.layers) }
+        let mut desc = String.new()
+        for h in rq.route.iter() { if !desc.is_empty() { desc.push_str(" → ") }; desc.push_str(format("{}({}〜{})", short(&h.node.id), h.start, h.end).as_str()) }
+        self.say(format("[dist] 経路: {}", desc))
+        self.begin("分散推論")
+        let ids = tok.encode(prompt, true)
+        let mut out: Vec[u32] = Vec.new()
+        let mut err: Option[Error] = None
+        let mut last = Vec.new()
+        for t in ids.iter() {
+            match rq.forward_token(self, &ends_embed(&rq, *t), &holders) { Ok(y) => last = y, Err(e) => { err = Some(e); break } }
+        }
+        while err.is_none() && out.len() < max_new && !last.is_empty() {
+            let t = tsumugi.ai.engine.argmax(&rq.ends.logits(last.as_slice())) as u32
+            if eos.contains(&t) { break }
+            out.push(t)
+            match rq.forward_token(self, &ends_embed(&rq, t), &holders) { Ok(y) => last = y, Err(e) => { err = Some(e) } }
+        }
+        self.end()
+        // 受領証（計算量はノードごとの層数 × トークン数）を渡し、セッションを閉じる
+        let epoch = self.sched.epoch(std.time.unix_ms())
+        let me = self.id.clone()
+        let mut sent = 0usize
+        for (node, r) in rq.receipts(&me, epoch).into_iter() {
+            match self.call(&node, &router.receipt_msg(rq.session, &model, &r), 3000) { Some(resp) => if router.msg_type(resp.as_slice()) == router.T_RESULT { sent += 1 }, None => {} }
+        }
+        rq.close(self)
+        self.say(format("[dist] {} 台に計算してもらいました（切替 {} 回、検証 {} 回、受領証 {} 件）", rq.served.len(), rq.switches, rq.verifications, sent))
+        match err {
+            Some(e) => format("[err] 分散推論: {}", e),
+            None => format("[gen] {}{}", prompt, tok.decode(out.as_slice())).replace("\n", "\\n"),
+        }
+    }
+
     pub fn gen_text(&mut self, max_new: usize, prompt: &str) -> String {
         let mut be = self.take_backend()
         self.begin("文章の生成")
@@ -1178,9 +1327,10 @@ impl Node {
         let (conns, rt, recs) = self.ep.stats()
         let provisional = std.time.unix_ms() < self.joined_ms + 7 * 86400000
         let days_left = if provisional { (self.joined_ms + 7 * 86400000 - std.time.unix_ms()) / 86400000 + 1 } else { 0 }
-        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} tp={} busy={}",
+        format("[status] id={} addr={} peers={} dht_nodes={} dht_records={} apps={} published={} consent={} local_only={} dev_mode={} provisional_days_left={} balance_cu={} band={} model={} tp={} stage={} busy={}",
             short(&self.id.node_id), self.ep.public_addr().to_string(), conns, rt, recs, self.rt.apps.len(), self.pubs.len(), self.consent, self.local_only, self.dev_mode,
             days_left, self.sched.balance(&self.id.node_id, std.time.unix_ms()), rank.band_name(self.sched.band_of(&self.id.node_id)), self.model_name(), match &self.backend { Backend.Llm(m) => m.list[0].tp_peers().len() + 1, _ => 1 },
+            match self.stage_range { Some(r) => format("{}-{}", r.1, r.2), None => String.from("-") },
             if self.busy.is_empty() { String.from("-") } else { self.busy[self.busy.len() - 1].clone() })
     }
 }
@@ -1224,6 +1374,12 @@ fn index_has(idx: &Index, id: &Hash) -> bool {
     for a in idx.apps.iter() { if a.app == *id { return true } }
     false
 }
+
+/// 分散推論の層を見直す間隔と、引き受けた層で同時に受けるセッションの数
+const STAGE_EVERY_MS: u64 = 60000
+const STAGE_SESSIONS: usize = 8
+
+fn ends_embed(rq: &router.Requester, t: u32) -> Vec[f32] { rq.ends.embed_token(t as usize) }
 
 /// 他ノードへの同期的な要求（配布と推論で使う）。待つ間も他の出来事を処理する
 impl Link for Node {
