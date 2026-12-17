@@ -206,7 +206,8 @@ def nginx_test():
             t5 = time.time()
             while b"RTSMOKE: DONE" not in out and time.time() - t5 < 60:
                 time.sleep(0.5)
-            txt = out.decode("utf-8", "replace")
+            # 監査の行がコンソールの途中に割り込むことがあるので、取り除いてから探す
+            txt = re.sub(r"audit: #\d+[^\n]*\n?", "", out.decode("utf-8", "replace"))
             check("SIGQUIT stops the master and the worker", "RTSMOKE: nginx exited with status 0" in txt and "RTSMOKE: nginx processes left 0" in txt)
         p.kill()
         p.wait()

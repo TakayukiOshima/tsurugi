@@ -789,7 +789,8 @@ pub fn bind(id: i32, port: u16) -> bool {
 }
 
 pub fn listen(id: i32, dual: bool) -> bool {
-    match tcb(id) { Some(t) => { if t.state != CLOSED || t.lport == 0u16 { return false }; t.state = LISTEN; t.dual = dual; true }, None => false }
+    // すでに待受け中なら成功（Linux と同じく、backlog を変えるための listen のくり返しを許す）
+    match tcb(id) { Some(t) => { if t.state == LISTEN { return true }; if t.state != CLOSED || t.lport == 0u16 { return false }; t.state = LISTEN; t.dual = dual; true }, None => false }
 }
 
 /// 待受けに届いた接続を 1 つ取り出す（待たない）
