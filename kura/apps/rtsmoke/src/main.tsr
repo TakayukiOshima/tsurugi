@@ -228,16 +228,25 @@ fn nginx_mode() {
         && std.fs.write("/lx/ngx/html/index.html", "<h1>nginx on Kura</h1>\n").is_ok()
         && std.fs.write_bytes("/lx/ngx/html/big.bin", big.as_slice()).is_ok()
     check("nginx files in /lx/ngx", ok && conf.contains("worker_processes"))
-    let mut p = match std.process.Command.new("/bin/nginx").args(&["-p", "/lx/ngx/", "-c", "nginx.conf", "-e", "stderr"]).env("KURA_NET", "*").current_dir("/lx/ngx").timeout_ms(1800000).start() {
-        Ok(p) => p,
-        Err(_) => { check("nginx starts", false); println("RTSMOKE: DONE"); return }
+    let args = Vec.from_slice(&[String.from("/bin/nginx"), String.from("-p"), String.from("/lx/ngx/"), String.from("-c"), String.from("nginx.conf"), String.from("-e"), String.from("stderr")])
+    let net = Some(kura_rt.spawn.NetAllow { any: true, ips: Vec.new(), names: Vec.new() })
+    let mut env: Vec[String] = Vec.new()
+    if std.env.var("RTSMOKE_NGINX_TRACE").unwrap_or(String.new()).as_str() == "1" { env.push(String.from("KURA_LX_TRACE=1")) }
+    let mut r = match kura_rt.spawn.start("/bin/nginx", &args, &env, "/lx/ngx", &[], 1800000, net, std.process.Limits.none()) {
+        Some(r) => r,
+        None => { check("nginx starts", false); println("RTSMOKE: DONE"); return }
     }
+    // ホストが 8081 に接続したら、マスタに SIGQUIT を送って終わらせる（ワーカへはチャネルで伝わる）
+    let stop = TcpListener.bind(SocketAddr.any(8081).to_addr())
     let mut told = false
+    let mut quit_at = 0u64
     loop {
-        match p.poll(50) {
+        match r.poll(50000000) {
             Some(o) => {
                 println("RTSMOKE: nginx exited with status {}", o.status)
-                println("RTSMOKE: nginx stderr: {}", String.from_utf8_lossy(o.stderr.as_slice()).replace("\n", " | "))
+                for line in String.from_utf8_lossy(o.err.as_slice()).split("\n") { if !line.is_empty() { println("RTSMOKE: nginx: {}", line) } }
+                println("RTSMOKE: nginx processes left {}", kura_rt.spawn.running())
+                if quit_at != 0 { println("RTSMOKE: nginx stopped {} ms after SIGQUIT", (std.time.unix_ms() - quit_at)) }
                 println("RTSMOKE: DONE")
                 return
             }
@@ -246,6 +255,9 @@ fn nginx_mode() {
         if !told && kura_rt.spawn.running() >= 2 {
             println("RTSMOKE: nginx running with {} processes", kura_rt.spawn.running())
             told = true
+        }
+        if quit_at == 0 {
+            match &stop { Some(l) => match l.accept(0) { Some(_) => { println("RTSMOKE: nginx SIGQUIT"); r.signal(3); quit_at = std.time.unix_ms() }, None => {} }, None => {} }
         }
     }
 }

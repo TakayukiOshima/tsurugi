@@ -62,7 +62,7 @@ PROFILES = {
     # nginx（T-12）：Linux の nginx（静的リンク）をマスタとワーカで動かし、ホストから QEMU の転送（127.0.0.1:18080 → 8080）で要求する
     "nginx": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
               [("policy.toml", "profiles/nginx/policy.toml"), ("rtsmoke.env", "profiles/nginx/rtsmoke.env"), ("rootfs/etc/nginx.conf", "profiles/nginx/nginx.conf")], 1024,
-              ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
+              ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:18081-:8081", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
 }
 PROFILE = "test"
 # Linux 互換レイヤ（FR-25）の試験用の Linux の静的な ELF（tests/linux/*.c を gcc -static でビルドする。gcc がなければ入れない）
@@ -172,7 +172,7 @@ def nginx_test():
         for x in ths:
             x.join()
         rps4 = 400 / (time.time() - t2)
-        check("4 concurrent connections x 100 requests", not errs)
+        check("4 concurrent connections x 100 requests%s" % ("" if not errs else " (%s)" % errs[:3]), not errs)
         # 接続ごとに 1 要求（accept の繰り返し）
         t3 = time.time()
         ok = True
@@ -197,6 +197,17 @@ def nginx_test():
     except Exception as e:
         check("requests (%s)" % e, False)
     finally:
+        # 止める：rtsmoke の 8081 に接続すると、マスタに SIGQUIT を送る（ワーカへはチャネルで伝わり、両方が終わる）
+        if p.poll() is None and b"RTSMOKE: nginx running" in out:
+            try:
+                socket.create_connection(("127.0.0.1", 18081), timeout=10).close()
+            except Exception:
+                pass
+            t5 = time.time()
+            while b"RTSMOKE: DONE" not in out and time.time() - t5 < 60:
+                time.sleep(0.5)
+            txt = out.decode("utf-8", "replace")
+            check("SIGQUIT stops the master and the worker", "RTSMOKE: nginx exited with status 0" in txt and "RTSMOKE: nginx processes left 0" in txt)
         p.kill()
         p.wait()
         t.join(timeout=5)

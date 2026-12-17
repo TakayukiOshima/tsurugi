@@ -228,6 +228,9 @@ fn pipe_ref(f: &F, d: i64) {
 // 親のソケット（kura_rt.sock の fd）は、それを持つプロセスの数を数える（表にないものは 1）。fork で子にも渡し、
 // どのプロセスも閉じたところで親のソケットを閉じる
 
+/// syscall を 1 行ずつシリアルに出す（環境変数 KURA_LX_TRACE=1 で起こしたプロセスから。fork・execve の子にも続く）
+static mut LX_TRACE: bool = false
+
 struct SockRefs { v: Vec[(i32, u64)] }
 static mut SOCK_REFS: u64 = 0
 
@@ -578,6 +581,10 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit], fork: Option[ForkSrc]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
+        for e in env.iter() {
+            // SAFETY: 単一スレッド
+            if e.as_str() == "KURA_LX_TRACE=1" { unsafe { LX_TRACE = true } }
+        }
         let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), cow_ro: 0, released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
@@ -845,6 +852,9 @@ impl Proc {
         while k < self.maps.len() { let m = &self.maps[k]; if a >= m.va && a < m.va + (1u64 << m.bits) { return Some(k) }; k += 1 }
         None
     }
+
+    /// 自分のスレッドを動かせるコアの数（0 は分からない）
+    fn kit_cores(&self) -> u64 { match &self.kit { Some(k) => k.cores, None => 0 } }
 
     /// 持っているソケット（親の fd）。fork の子を起こしたとき、その子が代わりに使うソケットとして登録する
     pub fn sock_pfds(&self) -> Vec[i32] {
@@ -1431,7 +1441,15 @@ impl Proc {
             if !others { self.urs[u as usize].live = false; self.urs[u as usize].ops = Vec.new() }
         }
         self.fds[i] = f_new(K_FREE)
+        self.epoll_forget(i as i32)
         0
+    }
+
+    /// 閉じた fd を epoll の監視から外す（Linux は閉じた fd を epoll から自動で外す。番号を使い直したとき EEXIST にしない）
+    fn epoll_forget(&mut self, fd: i32) {
+        for f in self.fds.iter_mut() {
+            if f.kind == K_EPOLL { f.ep.retain(|e| e.0 != fd) }
+        }
     }
 
     fn stat_buf(&self, path: &str, kind: u8, size: u64) -> Vec[u8] {
@@ -2186,6 +2204,7 @@ impl Proc {
         let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
         if self.fds[i].kind == K_PIPE { pipe_ref(&self.fds[i], -1) }
         self.fds[i] = f_new(K_FREE)
+        self.epoll_forget(i as i32)
         0
     }
 
@@ -2945,6 +2964,25 @@ impl Proc {
         if vf { self.swap_vfk(c) }
         let a = self.run_one(c, mr, proxy)
         if vf && self.th[c].vfk.is_some() { self.swap_vfk(c) }
+        // SAFETY: 単一スレッド
+        if unsafe { LX_TRACE } {
+            io.puts("lx ")
+            io.dec(self.pid)
+            io.puts(" ")
+            io.dec(mr[0])
+            io.puts("(")
+            io.hex(mr[1])
+            io.puts(", ")
+            io.hex(mr[2])
+            io.puts(", ")
+            io.hex(mr[3])
+            match a {
+                Act.Ret(v) => { io.puts(") = "); if v < 0 { io.puts("-"); io.dec((-v) as u64) } else { io.dec(v as u64) }; io.puts("\n") }
+                Act.Block => io.puts(") blocks\n"),
+                Act.Gone => io.puts(") gone\n"),
+                Act.Exit(x) => { io.puts(") exit "); io.dec(x as u64); io.puts("\n") }
+            }
+        }
         a
     }
 
@@ -3227,7 +3265,8 @@ impl Proc {
                 Act.Block
             }
             131 => Act.Ret(self.sys_sigaltstack(a0, a1, mr[8])),
-            62 => Act.Ret(self.sys_kill(a0 as i64, a1)),
+            // pid は int（上位 32 ビットは使わない。glibc は -1 を 0xffffffff で渡す）
+            62 => Act.Ret(self.sys_kill(a0 as i32 as i64, a1)),
             200 => Act.Ret(self.sys_tkill(a0, a1)),
             234 => { if a0 != self.pid { return Act.Ret(-ESRCH) }; Act.Ret(self.sys_tkill(a1, a2)) }
             37 => {
@@ -3303,7 +3342,7 @@ impl Proc {
             58 => self.sys_clone(0x100 | 0x4000, 0, 0, 0, 0, mr[7], mr[8]),
             57 => self.fork(17, 0, 0, 0, 0, mr[7]),
             59 => self.sys_execve(a0, a1, a2, proxy),
-            61 => self.sys_wait4(a0 as i64, a1, a2),
+            61 => self.sys_wait4(a0 as i32 as i64, a1, a2),
             22 | 293 => Act.Ret(self.sys_pipe(a0, if nr == 22 { 0 } else { a1 })),
             109 | 112 | 121 | 124 => Act.Ret(if nr == 112 { self.pid as i64 } else { 0 }),
             // clone3：glibc は ENOSYS なら clone を使う
@@ -3498,6 +3537,17 @@ impl Proc {
                 f.cloexec = fl & 0x80000 != 0
                 Act.Ret(self.alloc_fd(f, 0))
             }
+            204 => {
+                // sched_getaffinity：使えるコア（自分の予算を使うコアの数だけ下から立てる）
+                if a1 < 8 { return Act.Ret(-EINVAL) }
+                let n = if self.kit_cores() == 0 { 1 } else if self.kit_cores() > 64 { 64 } else { self.kit_cores() }
+                let m = if n >= 64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << n) - 1 }
+                let mut b = Vec.from_slice(&le64(m))
+                while (b.len() as u64) < a1 && b.len() < 128 { b.push(0u8) }
+                if !self.wr(a2, b.as_slice()) { return Act.Ret(-EFAULT) }
+                Act.Ret(b.len() as i64)
+            }
+            203 => Act.Ret(0),
             157 => {
                 // prctl：PR_GET_DUMPABLE（3）・PR_SET_DUMPABLE（4）・PR_SET_KEEPCAPS（8）・PR_SET_NAME（15）・PR_GET_NAME（16）
                 match a0 {
