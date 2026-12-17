@@ -677,6 +677,13 @@ impl Running {
         }
     }
 
+    /// 区画 part の Frame を分け合っているもの（コピーオンライト）を自分の区画に写す。写せなければ止める
+    pub fn cow_unshare(&mut self, part: u64) {
+        if self.done { return }
+        let ok = match &mut self.lx { Some(p) => p.cow_unshare(part), None => true }
+        if !ok { io.puts("kura_rt: linux: out of memory while unsharing pages; killing the child\n"); self.kill() }
+    }
+
     /// execve で区画を次のプログラムに譲ったか（そのあと TCB・Endpoint などの欄は使わない）
     fn released(&self) -> bool { match &self.lx { Some(p) => p.released, None => false } }
 

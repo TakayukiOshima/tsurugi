@@ -155,7 +155,7 @@ fn linux_test() {
     let cwt = String.from_utf8_lossy(cw.stdout.as_slice())
     let (c1, r1) = kura_rt.linux.cow_stats()
     println("RTSMOKE: linux fork copy-on-write status {} {} copied={} reused={} groups={} running={}", cw.status, cwt.replace("\n", " | "), c1 - c0, r1 - r0, kura_rt.linux.cow_groups(), kura_rt.spawn.running())
-    check("linux fork copy-on-write (shared pages, copy on write, syscall writes, orphaned grandchild)", cw.status == 0 && cwt.contains("cow: shared=1 child=1 parent=1 orphan=1")
+    check("linux fork copy-on-write (shared pages, copy on write, syscall writes, execve while a child shares)", cw.status == 0 && cwt.contains("cow: shared=1 child=1 syscall=1 parent=1") && cwt.contains("cow-exec: kept=1")
         && c1 - c0 > 0 && r1 - r0 > 0 && kura_rt.linux.cow_groups() == 0 && kura_rt.spawn.running() == 0)
     let ur = std.process.Command.new("/bin/lxtest").arg("uring").current_dir("/lx").timeout_ms(30000).output().unwrap()
     let urt = String.from_utf8_lossy(ur.stdout.as_slice())

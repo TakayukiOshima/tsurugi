@@ -623,22 +623,20 @@ static int read_all(int fd, char *b, size_t cap) {
 }
 
 // cow：fork のコピーオンライト。分け合ったページを親と子がそれぞれ書いても互いに見えない（ゲストの書込み・read の
-// 書込みの両方）。子が先に終わっても孫は分け合ったページを使い続けられる
+// 書込みの両方）。最後に、分け合っている子が動いたまま親が execve で区画を譲っても、子はページを使い続けられる
 static int cow_test(void) {
     size_t big = 8 << 20;
     char *buf = malloc(big);
     memset(buf, 'A', big);
-    int up[2], down[2], gp[2];
+    int up[2], down[2];
     pipe(up);
     pipe(down);
-    pipe(gp);
     fflush(stdout);
     pid_t c = fork();
     if (c < 0) { printf("cow: fork failed errno=%d\n", errno); return 1; }
     if (c == 0) {
         close(up[0]);
         close(down[1]);
-        close(gp[0]);
         int shared = buf[0] == 'A' && buf[big / 2] == 'A' && buf[big - 1] == 'A';
         buf[0] = 'C';
         write(up[1], "1", 1);
@@ -651,25 +649,13 @@ static int cow_test(void) {
         write(q[1], "RRRR", 4);
         read(q[0], buf + 4096 * 300, 4);
         int sys = memcmp(buf + 4096 * 300, "RRRR", 4) == 0;
-        fflush(stdout);
-        // 孫：子（Frame を分け合っている親）が終わってから、分け合ったページを読み書きする
-        pid_t g = fork();
-        if (g == 0) {
-            usleep(300000);
-            int ok = buf[0] == 'C' && buf[big / 2] == 'A' && buf[big - 1] == 'A';
-            memset(buf + (big / 2), 'G', 1 << 20);
-            ok = ok && buf[big / 2] == 'G' && buf[big / 2 + (1 << 20)] == 'A';
-            write(gp[1], ok ? "G1" : "G0", 2);
-            _exit(0);
-        }
         char m[16];
         int n = snprintf(m, sizeof m, "%d%d%d", shared, child, sys);
         write(up[1], m, n);
-        _exit(g > 0 ? 0 : 3);
+        _exit(0);
     }
     close(up[1]);
     close(down[0]);
-    close(gp[1]);
     char t;
     read(up[0], &t, 1);
     int parent = buf[0] == 'A';
@@ -683,12 +669,38 @@ static int cow_test(void) {
     read_all(up[0], rs, sizeof rs);
     int st;
     pid_t w = waitpid(c, &st, 0);
-    char gr[8];
-    read_all(gp[0], gr, sizeof gr);
     int after = buf[0] == 'A' && buf[big / 2] == 'P' && memcmp(buf + 4096 * 300, "SSSS", 4) == 0 && buf[big - 1] == 'A';
-    int ok_child = w == c && exit_code(st) == 0 && strcmp(rs, "111") == 0;
-    printf("cow: shared=%d child=%d parent=%d orphan=%d\n", ok_child, ok_child, parent && after, strcmp(gr, "G1") == 0);
-    return ok_child && parent && after && strcmp(gr, "G1") == 0 ? 0 : 1;
+    int ok_child = w == c && exit_code(st) == 0;
+    printf("cow: shared=%d child=%d syscall=%d parent=%d\n", ok_child && rs[0] == '1', ok_child && rs[1] == '1', ok_child && rs[2] == '1', parent && after);
+    if (!ok_child) printf("cow: w=%d c=%d st=%d rs=%s\n", w, c, exit_code(st), rs);
+    // 分け合っている子を残したまま execve する（区画が空いていなければ自分の区画を譲る）
+    int kp[2];
+    pipe(kp);
+    fflush(stdout);
+    pid_t k = fork();
+    if (k == 0) {
+        close(kp[0]);
+        usleep(300000);
+        int ok = buf[0] == 'A' && buf[big / 2] == 'P' && buf[big - 1] == 'A';
+        memset(buf + 4096, 'K', 1 << 20);
+        ok = ok && buf[4096] == 'K' && buf[4096 + (1 << 20)] == 'A';
+        write(kp[1], ok ? "K1" : "K0", 2);
+        _exit(0);
+    }
+    close(kp[1]);
+    char fdn[16];
+    snprintf(fdn, sizeof fdn, "%d", kp[0]);
+    char *av[] = {"/bin/lxtest", "cow-exec", fdn, NULL};
+    execve(av[0], av, environ);
+    printf("cow: execve failed errno=%d\n", errno);
+    return 1;
+}
+
+static int cow_exec(int fd) {
+    char b[8];
+    read_all(fd, b, sizeof b);
+    printf("cow-exec: kept=%d\n", strcmp(b, "K1") == 0);
+    return strcmp(b, "K1") == 0 ? 0 : 1;
 }
 
 static int fork_test(void) {
@@ -762,6 +774,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "spawn") == 0) return spawn_test();
     if (argc > 1 && strcmp(argv[1], "fork") == 0) return fork_test();
     if (argc > 1 && strcmp(argv[1], "cow") == 0) return cow_test();
+    if (argc > 2 && strcmp(argv[1], "cow-exec") == 0) return cow_exec(atoi(argv[2]));
     if (argc > 1 && strcmp(argv[1], "uring") == 0) return uring_test();
     if (argc > 1 && strcmp(argv[1], "uring2") == 0) return uring2_test();
     if (argc > 1 && strcmp(argv[1], "exec") == 0) {

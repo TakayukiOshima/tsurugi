@@ -251,8 +251,9 @@ struct Mp { va: u64, bits: u64, perm: u64, frame: u64, win: u64, cow: u64, ro: b
 // 使っているプロセスの数）、親の書ける写像を読むだけに写し直し、子には元の Frame の複製を読むだけで写す。どちらかが
 // 書くとページフォールトになり、親（このランタイム）がそのプロセスの区画から Frame を作って中身を写し、書けるように写して
 // 組から抜ける（組に 1 つしか残っていなければ、写さずに書けるようにする）。親が代わりにゲストのメモリに書くとき（read の
-// 結果など）も先に同じことをする。Frame は作った区画のものなので、子より先に親が終わったら、親の区画は分け合っている
-// Frame だけを残して片付けを待たせ、最後のプロセスが組から抜けたところで区画を空きに戻す。
+// 結果など）も先に同じことをする。Frame は作った区画のものなので、execve で区画を譲るときは、その区画の Frame を
+// 分け合っている子孫のプロセスにそれぞれの区画へ写させてから譲る（親が終わるときは子孫を先に終わらせる）。それでも
+// 使われている Frame が残っていれば、区画はそれだけを残して片付けを待ち、最後のプロセスが組から抜けたところで空きに戻る。
 
 struct Grp { frame: u64, part: u64, members: u64, used: bool }
 struct CowTab { g: Vec[Grp], z: Vec[(u64, Vec[u64])] }
@@ -705,15 +706,18 @@ impl Proc {
     }
 
     /// 写した Frame の k 番目を、自分だけが書けるものにする（コピーオンライトの写し）。区画に Frame を作れなければ false
-    fn cow_break(&mut self, k: usize) -> bool {
+    fn cow_break(&mut self, k: usize) -> bool { self.cow_copy(k, false) }
+
+    /// 同上。force なら組に自分しかいなくても写す（Frame を作った区画がなくなるとき）
+    fn cow_copy(&mut self, k: usize, force: bool) -> bool {
         let m = &self.maps[k]
-        let (va, bits, g, frame, win) = (m.va, m.bits, m.cow, m.frame, m.win)
+        let (va, bits, perm, g, frame, win, was_ro) = (m.va, m.bits, m.perm, m.cow, m.frame, m.win, m.ro)
         let orig = cow_grp(g).frame
-        if cow_grp(g).members == 1 {
+        if cow_grp(g).members == 1 && !force {
             // 組に自分しかいない：写さずに書けるように写し直す
             let _ = inv.frame_unmap(frame)
             self.b.map(frame, self.vs, va, kura_abi.MAP_RW)
-            if !self.b.ok { self.b.ok = true; return false }
+            if !self.b.ok { self.b.ok = true; io.puts("kura_rt: linux: cow: cannot remap\n"); return false }
             self.maps[k].ro = false
             self.cow_ro -= 1
             if frame == orig { self.maps[k].cow = 0; cow_leave_grp(g) }
@@ -723,11 +727,12 @@ impl Proc {
         }
         let n = 1u64 << bits
         let f = self.b.make(kura_abi.OBJ_FRAME, bits)
-        if !self.b.ok { self.b.ok = true; self.b.drop_slot(f); return false }
-        // 新しい Frame の窓を作業用の番地（窓の領域のうちゲストの上限より上）に写して中身を写す
+        if !self.b.ok { self.b.ok = true; self.b.drop_slot(f); io.puts("kura_rt: linux: cow: no frame\n"); return false }
+        // 新しい Frame の窓を作業用の番地（窓の領域のうちゲストの上限より上。2 MiB と 4 KiB で別の場所）に写して中身を写す
         let w = self.b.take()
-        let scratch = self.mirror + GUEST_LIMIT
+        let scratch = self.mirror + GUEST_LIMIT + if bits == 21 { 0x4000_0000u64 } else { 0 }
         if !self.b.ok || inv.copy(server.S_CNODE, w, server.S_CNODE, f, kura_abi.R_ALL) != kura_abi.OK || !dev.map_at(w, scratch, kura_abi.MAP_RW) {
+            io.puts("kura_rt: linux: cow: no scratch window\n")
             self.b.ok = true
             self.b.drop_slot(w)
             self.b.drop_slot(f)
@@ -739,18 +744,35 @@ impl Proc {
         // 窓を新しい Frame に替える
         let _ = inv.frame_unmap(win)
         self.b.drop_slot(win)
-        if !dev.map_at(w, self.mirror + va, kura_abi.MAP_RW) { return false }
+        if !dev.map_at(w, self.mirror + va, kura_abi.MAP_RW) { io.puts("kura_rt: linux: cow: no window\n"); return false }
         // 子の空間の写像を替える（元のケイパビリティは区画の片付けまで残す）
         let _ = inv.frame_unmap(frame)
         if frame != orig { self.b.drop_slot(frame) }
-        self.b.map(f, self.vs, va, kura_abi.MAP_RW)
-        if !self.b.ok { self.b.ok = true; return false }
-        self.maps[k] = Mp { va: va, bits: bits, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false }
-        self.cow_ro -= 1
+        self.b.map(f, self.vs, va, perm)
+        if !self.b.ok { self.b.ok = true; io.puts("kura_rt: linux: cow: cannot map\n"); return false }
+        self.maps[k] = Mp { va: va, bits: bits, perm: perm, frame: f, win: w, cow: 0, ro: false }
+        if was_ro { self.cow_ro -= 1 }
         cow_leave_grp(g)
         // SAFETY: 単一スレッド
         unsafe { COW_COPIES += 1 }
         true
+    }
+
+    /// 区画 part（execve で譲る）の Frame を分け合っているものを、自分と子孫のプロセスの区画に写す
+    pub fn cow_unshare(&mut self, part: u64) -> bool {
+        let mut ok = true
+        let mut k = 0usize
+        while k < self.maps.len() {
+            let g = self.maps[k].cow
+            if g != 0 && cow_grp(g).part == part && self.maps[k].frame != cow_grp(g).frame {
+                if !self.cow_copy(k, true) { ok = false }
+            }
+            k += 1
+        }
+        for kid in self.kids.iter_mut() {
+            match &mut kid.run { Some(r) => r.cow_unshare(part), None => {} }
+        }
+        ok
     }
 
     /// [a, a + n) に親が書く前に、コピーオンライトで書けなくしているものを自分だけのものにする
@@ -1971,6 +1993,9 @@ impl Proc {
             let mut k = 0usize
             while k < self.th.len() { if self.th[k].alive { let _ = inv.tcb_suspend(self.th[k].tcb); self.th[k].alive = false }; k += 1 }
             self.close_all(proxy)
+            // 区画を譲る前に、子孫と分け合っている Frame をそれぞれの区画に写す
+            let part = self.b.part
+            for kid in self.kids.iter_mut() { match &mut kid.run { Some(r) => r.cow_unshare(part), None => {} } }
             self.cow_leave()
             kura_rt.spawn.release(&mut self.b)
             self.released = true
