@@ -1,19 +1,23 @@
 //! DHCP のメッセージ（作ると読む）。状態（いつ送るか、届いたものをどう使うか）は netclient.tsr。
 //!
 //! - DHCPv4（RFC 2131・2132）：DISCOVER → OFFER → REQUEST → ACK。サブネットマスク・ルータ・DNS サーバ・リース時間・
-//!   更新の時刻（T1）を使う。応答は同報で返してもらう（BROADCAST フラグ。アドレスが決まる前でも受け取れる）
+//!   更新・再束縛の時刻（T1・T2）を使う。応答は同報で返してもらう（BROADCAST フラグ。アドレスが決まる前でも受け取れる）。
+//!   DECLINE（ARP で重複が分かったとき）・RELEASE・INFORM も作る
 //! - DHCPv6（RFC 8415）：ルータ広告の M フラグならアドレス（IA_NA）を Solicit → Advertise → Request → Reply（Rapid Commit
 //!   があれば Solicit → Reply）で、O フラグなら DNS サーバ（option 23）だけを Information-Request → Reply で受け取る。
 //!   クライアントの識別子は DUID-LL（MAC アドレス）
-//! - 試験用に、DHCPv6 のサーバの応答も作れる（serve6）
+//! - 試験用に、DHCPv6 のサーバの応答（serve6）と DHCPv4 のサーバの応答（parse_client4・reply4）も作れる
 
 // ---------------- DHCPv4 ----------------
 
 pub const DISCOVER: u8 = 1
 pub const OFFER: u8 = 2
 pub const REQUEST: u8 = 3
+pub const DECLINE: u8 = 4
 pub const ACK: u8 = 5
 pub const NAK: u8 = 6
+pub const RELEASE: u8 = 7
+pub const INFORM: u8 = 8
 
 const MAGIC: [4]u8 = [99u8, 130u8, 83u8, 99u8]
 
@@ -57,9 +61,10 @@ pub struct Lease4 {
     pub dns: Vec[[4]u8]
     /// NTP サーバ（選択肢 42）
     pub ntp: Vec[[4]u8]
-    /// リース時間と更新の時刻（秒。T1 がなければリース時間の半分）
+    /// リース時間と更新・再束縛の時刻（秒。T1 がなければリース時間の半分、T2 がなければ 7/8。0xFFFFFFFF は無期限）
     pub lease: u32
     pub t1: u32
+    pub t2: u32
 }
 
 fn addr4(b: &[]u8, i: usize) -> [4]u8 { [b[i], b[i + 1], b[i + 2], b[i + 3]] }
@@ -69,7 +74,7 @@ pub fn parse4(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Lease4] {
     if m.len() < 240 || m[0] != 2u8 || rd32(m, 4) != xid || m[236] != MAGIC[0] || m[237] != MAGIC[1] || m[238] != MAGIC[2] || m[239] != MAGIC[3] { return None }
     let mut k = 0usize
     while k < 6 { if m[28 + k] != mac[k] { return None }; k += 1 }
-    let mut l = Lease4 { typ: 0u8, addr: addr4(m, 16), server: [0u8; 4], mask: [255u8, 255u8, 255u8, 0u8], router: [0u8; 4], dns: Vec.new(), ntp: Vec.new(), lease: 0u32, t1: 0u32 }
+    let mut l = Lease4 { typ: 0u8, addr: addr4(m, 16), server: [0u8; 4], mask: [255u8, 255u8, 255u8, 0u8], router: [0u8; 4], dns: Vec.new(), ntp: Vec.new(), lease: 0u32, t1: 0u32, t2: 0u32 }
     let mut i = 240usize
     while i < m.len() {
         let c = m[i]
@@ -85,14 +90,76 @@ pub fn parse4(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Lease4] {
         if c == 54u8 && n == 4 { l.server = addr4(m, v) }
         if c == 51u8 && n == 4 { l.lease = rd32(m, v) }
         if c == 58u8 && n == 4 { l.t1 = rd32(m, v) }
+        if c == 59u8 && n == 4 { l.t2 = rd32(m, v) }
         if c == 6u8 && n % 4 == 0 { let mut j = 0usize; while j < n && l.dns.len() < 4 { l.dns.push(addr4(m, v + j)); j += 4 } }
         // NTP サーバ（RFC 2132 8.3）
         if c == 42u8 && n % 4 == 0 { let mut j = 0usize; while j < n && l.ntp.len() < 4 { l.ntp.push(addr4(m, v + j)); j += 4 } }
         i = v + n
     }
     if l.typ == 0u8 { return None }
-    if l.t1 == 0u32 || l.t1 > l.lease { l.t1 = l.lease / 2 }
+    if l.t2 == 0u32 || l.t2 > l.lease { l.t2 = l.lease / 8 * 7 }
+    if l.t1 == 0u32 || l.t1 > l.t2 { l.t1 = if l.lease / 2 > l.t2 { l.t2 } else { l.lease / 2 } }
     Some(l)
+}
+
+/// クライアントからの DHCPv4 のメッセージ（試験用のサーバが読む）
+pub struct Client4 {
+    pub typ: u8
+    pub xid: u32
+    pub mac: [6]u8
+    pub ciaddr: [4]u8
+    /// 欲しいアドレス（選択肢 50）とサーバの識別子（選択肢 54）。なければ 0.0.0.0
+    pub requested: [4]u8
+    pub server: [4]u8
+}
+
+/// クライアントのメッセージを読む（試験用のサーバ）
+pub fn parse_client4(m: &[]u8) -> Option[Client4] {
+    if m.len() < 240 || m[0] != 1u8 || m[236] != MAGIC[0] || m[237] != MAGIC[1] || m[238] != MAGIC[2] || m[239] != MAGIC[3] { return None }
+    let mut c4 = Client4 { typ: 0u8, xid: rd32(m, 4), mac: [m[28], m[29], m[30], m[31], m[32], m[33]], ciaddr: addr4(m, 12), requested: [0u8; 4], server: [0u8; 4] }
+    let mut i = 240usize
+    while i < m.len() {
+        let c = m[i]
+        if c == 255u8 { break }
+        if c == 0u8 { i += 1; continue }
+        if i + 2 > m.len() { return None }
+        let n = m[i + 1] as usize
+        if i + 2 + n > m.len() { return None }
+        let v = i + 2
+        if c == 53u8 && n == 1 { c4.typ = m[v] }
+        if c == 50u8 && n == 4 { c4.requested = addr4(m, v) }
+        if c == 54u8 && n == 4 { c4.server = addr4(m, v) }
+        i = v + n
+    }
+    if c4.typ == 0u8 { None } else { Some(c4) }
+}
+
+/// サーバの応答（試験用のサーバが作る）。lease が 0 なら時間の選択肢を付けない（INFORM への ACK と NAK）
+pub fn reply4(typ: u8, xid: u32, mac: &[6]u8, yiaddr: [4]u8, server: [4]u8, mask: [4]u8, router: [4]u8, dns: &[][4]u8, lease: u32, t1: u32, t2: u32) -> Vec[u8] {
+    let mut m: Vec[u8] = Vec.from_slice(&[2u8, 1u8, 6u8, 0u8])
+    push32(&mut m, xid)
+    m.extend_from_slice(&[0u8; 8])
+    m.extend_from_slice(&yiaddr)
+    m.extend_from_slice(&server)
+    m.extend_from_slice(&[0u8; 4])
+    m.extend_from_slice(mac)
+    m.extend_from_slice(&[0u8; 202])
+    m.extend_from_slice(&MAGIC)
+    m.extend_from_slice(&[53u8, 1u8, typ, 54u8, 4u8])
+    m.extend_from_slice(&server)
+    if typ != NAK {
+        m.extend_from_slice(&[1u8, 4u8]); m.extend_from_slice(&mask)
+        if router != [0u8; 4] { m.extend_from_slice(&[3u8, 4u8]); m.extend_from_slice(&router) }
+        if !dns.is_empty() { m.push(6u8); m.push((dns.len() * 4) as u8); for d in dns.iter() { m.extend_from_slice(d) } }
+        if lease != 0u32 {
+            m.extend_from_slice(&[51u8, 4u8]); push32(&mut m, lease)
+            m.extend_from_slice(&[58u8, 4u8]); push32(&mut m, t1)
+            m.extend_from_slice(&[59u8, 4u8]); push32(&mut m, t2)
+        }
+    }
+    m.push(255u8)
+    while m.len() < 300 { m.push(0u8) }
+    m
 }
 
 // ---------------- DHCPv6 ----------------
@@ -253,6 +320,7 @@ fn dhcpv4_messages() {
     a.extend_from_slice(&[53u8, 1u8, ACK, 54u8, 4u8, 10u8, 0u8, 2u8, 2u8, 51u8, 4u8, 0u8, 1u8, 81u8, 128u8, 1u8, 4u8, 255u8, 255u8, 255u8, 0u8])
     a.extend_from_slice(&[3u8, 4u8, 10u8, 0u8, 2u8, 2u8, 6u8, 4u8, 10u8, 0u8, 2u8, 3u8, 42u8, 4u8, 10u8, 0u8, 2u8, 4u8, 0u8, 255u8])
     let l = parse4(a.as_slice(), 0x01020304u32, &mac).unwrap()
+    assert(l.t2 == 75600u32)
     assert(l.typ == ACK && l.addr == [10u8, 0u8, 2u8, 15u8] && l.server == [10u8, 0u8, 2u8, 2u8] && l.router == [10u8, 0u8, 2u8, 2u8])
     assert(l.mask == [255u8, 255u8, 255u8, 0u8] && l.dns.len() == 1 && l.dns[0] == [10u8, 0u8, 2u8, 3u8] && l.lease == 86400u32 && l.t1 == 43200u32 && l.ntp.len() == 1 && l.ntp[0] == [10u8, 0u8, 2u8, 4u8])
     // 別の xid・別の MAC・壊れた選択肢は読まない
@@ -263,6 +331,30 @@ fn dhcpv4_messages() {
     bad[n - 1] = 6u8
     bad.push(40u8)
     assert(parse4(bad.as_slice(), 0x01020304u32, &mac).is_none())
+}
+
+@test
+fn dhcpv4_with_the_test_server() {
+    let mac = [0x52u8, 0x54u8, 0u8, 0x12u8, 0x34u8, 0x58u8]
+    let srv = [10u8, 0u8, 2u8, 87u8]
+    let me = [10u8, 0u8, 2u8, 100u8]
+    // DECLINE（欲しいアドレスとサーバ）・RELEASE・INFORM（今のアドレス）をサーバが読める
+    let d = parse_client4(message4(DECLINE, 9u32, &mac, [0u8; 4], Some(me), Some(srv)).as_slice()).unwrap()
+    assert(d.typ == DECLINE && d.xid == 9u32 && d.mac == mac && d.requested == me && d.server == srv && d.ciaddr == [0u8; 4])
+    let r = parse_client4(message4(RELEASE, 10u32, &mac, me, None, Some(srv)).as_slice()).unwrap()
+    assert(r.typ == RELEASE && r.ciaddr == me && r.server == srv && r.requested == [0u8; 4])
+    let i = message4(INFORM, 11u32, &mac, me, None, None)
+    assert(i[10] == 0u8 && parse_client4(i.as_slice()).unwrap().typ == INFORM)
+    // 応答：T1・T2 を付けた ACK、時間のない ACK（INFORM）、NAK
+    let a = parse4(reply4(ACK, 12u32, &mac, me, srv, [255u8, 255u8, 255u8, 0u8], srv, &[[10u8, 0u8, 2u8, 53u8]], 8u32, 2u32, 4u32).as_slice(), 12u32, &mac).unwrap()
+    assert(a.typ == ACK && a.addr == me && a.server == srv && a.router == srv && a.dns.len() == 1 && a.lease == 8u32 && a.t1 == 2u32 && a.t2 == 4u32)
+    let f = parse4(reply4(ACK, 13u32, &mac, [0u8; 4], srv, [255u8, 255u8, 255u8, 0u8], [0u8; 4], &[[10u8, 0u8, 2u8, 53u8]], 0u32, 0u32, 0u32).as_slice(), 13u32, &mac).unwrap()
+    assert(f.lease == 0u32 && f.dns[0] == [10u8, 0u8, 2u8, 53u8] && f.router == [0u8; 4])
+    let n = parse4(reply4(NAK, 14u32, &mac, [0u8; 4], srv, [0u8; 4], [0u8; 4], &[], 0u32, 0u32, 0u32).as_slice(), 14u32, &mac).unwrap()
+    assert(n.typ == NAK && n.dns.is_empty())
+    // T1・T2 がおかしければ直す（T1 ≤ T2 ≤ リース）
+    let w = parse4(reply4(ACK, 15u32, &mac, me, srv, [255u8, 255u8, 255u8, 0u8], [0u8; 4], &[], 100u32, 90u32, 200u32).as_slice(), 15u32, &mac).unwrap()
+    assert(w.t2 == 84u32 && w.t1 == 50u32)
 }
 
 @test
