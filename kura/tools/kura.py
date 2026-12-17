@@ -7,6 +7,7 @@
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 kura/tools/kura.py verity           # initrd のファイルを署名の後で書き換え、読むときにハッシュ木で見つかることを確かめる（SR-08）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
+  python3 kura/tools/kura.py balance          # 同じコアに置いた CPU を使い続けるサーバを、root が負荷を見て空いたコアへ移す（NUMA ノードを考える）
   python3 kura/tools/kura.py nginx            # Linux の nginx（静的リンク、マスタとワーカ）を動かし、ホストから HTTP で確かめて測る（T-12）
   python3 kura/tools/kura.py esp              # OS の更新を ESP に書く：A 面の Kura が B 面に版 2 を書き、次の起動で B 面が動く
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
@@ -28,9 +29,10 @@ KEY = os.path.join(KURA, "keys", "dev_ed25519.pem")
 IMAGE_VERSION = 1
 # initrd に入れるもの：(initrd 内の名前, パッケージのディレクトリ)
 PROGRAMS = [("root.elf", "root"), ("audit.elf", "servers/audit"), ("drv.elf", "servers/drv"), ("fs.elf", "servers/fs"),
-            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest")]
+            ("net.elf", "servers/net"), ("keys.elf", "servers/keys"), ("ktest.elf", "tests/ktest"),
+            ("hog.elf", "tests/hog")]
 EXTRA = [("policy.toml", "policy.toml"), ("www/index.html", "rootfs/www/index.html"), ("www/verity.txt", "rootfs/www/verity.txt")]  # (initrd 内の名前, ファイル)
-BASE = [p for p in PROGRAMS if p[0] != "ktest.elf"]
+BASE = [p for p in PROGRAMS if p[0] not in ("ktest.elf", "hog.elf")]
 # virtio の PCI デバイスの指定。iommu_platform=on で、デバイスの DMA も IOMMU（intel-iommu）を通す
 VIRTIO = "disable-legacy=on,iommu_platform=on"
 # 構成（--profile）：(initrd に入れるプログラム, その他のファイル [(名前, パス)], メモリ（MiB）, QEMU への追加の指定)
@@ -60,6 +62,8 @@ PROFILES = {
               # IPv6 の接頭辞はルータ広告（RA）で届く（既定の fec0:: と違うものにして、RA で決まったことを確かめる）
               ["-netdev", "user,id=n0,ipv6-prefix=fd00:6b75:7261::,ipv6-prefixlen=64", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
     # nginx（T-12）：Linux の nginx（静的リンク）をマスタとワーカで動かし、ホストから QEMU の転送（127.0.0.1:18080 → 8080）で要求する
+    # 負荷を見た配置の試験（balance_test が policy.toml を作る）
+    "balance": (BASE + [("hog.elf", "tests/hog")], [("policy.toml", "profiles/balance/policy.toml")], 512, None),
     "nginx": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
               [("policy.toml", "profiles/nginx/policy.toml"), ("rtsmoke.env", "profiles/nginx/rtsmoke.env"), ("rootfs/etc/nginx.conf", "profiles/nginx/nginx.conf")], 1024,
               ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:18081-:8081", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
@@ -73,6 +77,70 @@ LINUX_LIBS = ["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/libc.so.6", 
 
 # nginx（T-12）：GitHub の公式の鏡から取り、静的にリンクしてビルドする（rewrite・gzip・PCRE なし）
 NGINX_TAG = "release-1.27.5"
+
+
+HOG = """
+[[server]]
+name = "%s"
+image = "hog.elf"
+priority = 10
+budget_us = 10000
+period_us = 10000
+memory_mib = 2
+core = 1
+balance = %s
+caps = []
+"""
+
+
+def balance_run(on):
+    """コア 1 に 3 つの hog を置いて起動し、3 つが計算を終えるまで待つ。(移した記録, hog ごとの計算量, 出力) を返す"""
+    pol = os.path.join(BUILD, "balance-policy.toml")
+    with open(os.path.join(KURA, "profiles", "balance", "policy.toml")) as f:
+        text = f.read()
+    for k in (1, 2, 3):
+        text += HOG % ("hog%d" % k, "true" if on else "false")
+    with open(pol, "w") as f:
+        f.write(text)
+    progs, _, mem, net = PROFILES["balance"]
+    PROFILES["balance"] = (progs, [("policy.toml", pol)], mem, net)
+    build()
+    rc, out = qemu(timeout=int(os.environ.get("KURA_TIMEOUT", "300")), until=lambda o: len(re.findall(rb"spun for \d+ ms \(\d+ rounds", o)) >= 3)
+    plain = re.sub(r"audit: #\d+[^\n]*\n?", "", out)
+    moves = re.findall(r"root: balance: (hog\d) moved from core (\d+) \(busy (\d+)%, (\d+) runnable\) to core (\d+) \(NUMA node (\d+)", plain)
+    rounds = {k: int(v) for k, v in re.findall(r"(hog\d): spun for \d+ ms \((\d+) rounds", plain)}
+    return moves, rounds, plain
+
+
+def balance_test():
+    """負荷を見た配置（policy の balance）：4 コア・2 NUMA ノードで、CPU を 4 秒使い続ける 3 つのサーバを同じコア 1 に置く。
+    root は混んだコアの hog を空いたコアへ移す（同じノードのコア 0 を先に、埋まればノード 1 へ）。
+    balance = false と比べて、3 つの計算量の合計が増えることも確かめる"""
+    os.environ["KURA_SMP"] = "4"
+    os.environ["KURA_NUMA"] = "2"
+    results = []
+    def check(name, cond):
+        results.append((name, cond))
+        print("kura: balance %s %s" % ("PASS" if cond else "FAIL", name), flush=True)
+    moves, rounds, plain = balance_run(True)
+    where = {"hog1": 1, "hog2": 1, "hog3": 1}
+    for name, frm, busy, run, to, node in moves:
+        where[name] = int(to)
+        print("kura: balance: %s core %s (busy %s%%, %s runnable) -> core %s (node %s)" % (name, frm, busy, run, to, node))
+    check("all 3 hogs finished", len(rounds) == 3)
+    check("the 3 hogs end up on 3 different cores %s" % sorted(where.values()), len(set(where.values())) == 3)
+    check("the first move stays on NUMA node 0 (core 0)", len(moves) >= 1 and moves[0][4] == "0")
+    check("a later move goes to NUMA node 1 once node 0 is busy", any(m[5] == "1" for m in moves[1:]))
+    check("no more than 4 moves", len(moves) <= 4)
+    base_moves, base, _ = balance_run(False)
+    check("without balance the hogs stay on core 1", len(base) == 3 and not base_moves)
+    on, off = sum(rounds.values()), sum(base.values())
+    print("kura: balance measured: rounds per hog with balance %s (total %d), without %s (total %d), %.2fx" %
+          (rounds, on, base, off, on / off if off else 0), flush=True)
+    check("balancing increases the total work at least 1.5x", off > 0 and on >= 1.5 * off)
+    ok = all(c for _, c in results)
+    print("\nkura: balance test", "PASSED" if ok else "FAILED")
+    return ok
 
 
 def nginx_bin():
@@ -814,7 +882,7 @@ def qemu(timeout=120, extra=(), until=None):
             out += b
             sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
             sys.stdout.flush()
-            if until and until.encode() in out:
+            if until and (until(out) if callable(until) else until.encode() in out):
                 # 出力の残りを少し待ってから止める
                 time.sleep(1)
                 p.kill()
@@ -1219,6 +1287,9 @@ def main():
         sys.exit(0 if ok else 1)
     elif cmd == "ab":
         sys.exit(0 if ab_test() else 1)
+    elif cmd == "balance":
+        PROFILE = "balance"
+        sys.exit(0 if balance_test() else 1)
     elif cmd == "esp":
         sys.exit(0 if esp_test() else 1)
     elif cmd == "secureboot":

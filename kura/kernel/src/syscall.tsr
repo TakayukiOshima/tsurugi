@@ -103,11 +103,34 @@ fn fast_call(t: &mut types.Tcb, num: u64, now: u64) {
             t.ctx[ipc.RAX] = kura_abi.OK
         }
         kura_abi.SYS_DEBUG_LOCKSTAT => {
-            t.ctx[ipc.RDX] = smp.stat(t.ctx[ipc.RDI])
+            t.ctx[ipc.RDX] = core_stat(t.ctx[ipc.RDI])
             t.ctx[ipc.RAX] = kura_abi.OK
         }
         _ => t.ctx[ipc.RAX] = kura_abi.E_INVALID_ARGUMENT
     }
+}
+
+/// SYS_DEBUG_LOCKSTAT の値。0〜5 はロックの統計（全コアの合計）、STAT_CORE_* はコアごとの負荷（コアの番号を足す）。
+/// ロックを取らずに読む（他のコアが書いている欄で、数 ns ずれることがある）
+fn core_stat(which: u64) -> u64 {
+    if which == kura_abi.STAT_TSC { return cpu.rdtsc() }
+    if which == kura_abi.STAT_TSC_HZ { return unsafe { sched.TSC_HZ } }
+    let base = which & !63u64
+    let c = which & 63
+    // SAFETY: 起動時に一度だけ書かれる
+    if (base == kura_abi.STAT_CORE_IDLE || base == kura_abi.STAT_CORE_RUNNABLE) && c >= unsafe { sched.CORE_COUNT } { return 0 }
+    if base == kura_abi.STAT_CORE_IDLE {
+        let k = sched.core(c)
+        let since = k.idle_since
+        let now = cpu.rdtsc()
+        // いま続いているアイドルも足す
+        return k.idle_ticks + if since != 0 && now > since { now - since } else { 0 }
+    }
+    if base == kura_abi.STAT_CORE_RUNNABLE {
+        let k = sched.core(c)
+        return k.nready + if k.current != 0 { 1 } else { 0 }
+    }
+    smp.stat(which)
 }
 
 /// syscall の処理（entry.S から呼ばれる。レジスタは現在の TCB に保存済み）。
@@ -473,10 +496,12 @@ extern "C" fn kura_prepare_return() -> u64 {
                 apic.set_deadline(sched.next_deadline(ci, now))
                 smp.sched_unlock(ci, k)
                 let t0 = cpu.rdtsc()
+                sched.core(ci).idle_since = t0
                 smp.unlock()
                 // SAFETY: entry.S の kura_idle_wait は sti; hlt; cli だけを行う
                 unsafe { kura_idle_wait() }
                 smp.lock_shared()
+                sched.core(ci).idle_since = 0
                 sched.core(ci).idle_ticks += cpu.rdtsc() - t0
                 continue
             }

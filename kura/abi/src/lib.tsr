@@ -27,6 +27,12 @@ pub const SYS_DEBUG_WALLCLOCK: u64 = 0xFF04
 /// ロックの統計の合計（RDX）。RDI：0 ビッグカーネルロックを取らずに済んだ syscall の回数、1 ロックを取った回数、
 /// 2 待たされた回数、3 待った TSC の刻み
 pub const SYS_DEBUG_LOCKSTAT: u64 = 0xFF05
+/// SYS_DEBUG_LOCKSTAT の引数：コア c のアイドルの TSC の刻みの累計（STAT_CORE_IDLE + c）、
+/// コア c の実行可能なスレッドの数（実行中を含む。STAT_CORE_RUNNABLE + c）、今の TSC と TSC の周波数
+pub const STAT_CORE_IDLE: u64 = 0x100
+pub const STAT_CORE_RUNNABLE: u64 = 0x140
+pub const STAT_TSC: u64 = 0x180
+pub const STAT_TSC_HZ: u64 = 0x181
 
 // ---------------- エラーコード（2.3） ----------------
 pub const OK: u64 = 0

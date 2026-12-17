@@ -1,0 +1,152 @@
+//! コアの負荷を見た配置（NUMA）。カーネルが数えるコアごとのアイドルの時間と実行可能なスレッドの数
+//! （SYS_DEBUG_LOCKSTAT の STAT_CORE_*）を 2 回読んだ差から、その間の各コアの使用率（千分率）を求め、
+//! 混んでいるコアから空いているコアへスレッドを移す先を選ぶ。
+//!
+//! 選び方（`target`）：使用率が LOW 以下で実行可能なスレッドが 1 つ以下のコアのうち、同じ NUMA ノードのものを先に、
+//! その中で使用率の低い順（同じなら番号の小さい順）。同じノードに空いたコアがなければ、ほかのノードのコアを選ぶ
+//! （メモリは元のノードに残るので、遠いメモリを使ってでも待たずに動けるほうを取る）。
+//! 混んでいる（`overloaded`）とは、使用率が HIGH 以上で、実行可能なスレッドが 2 つ以上（誰かが待っている）こと。
+
+use kura_abi
+use kura_libos.sys
+
+/// 混んでいるとみなす使用率（千分率）
+pub const HIGH: u64 = 750
+/// 空いているとみなす使用率（千分率）
+pub const LOW: u64 = 250
+
+/// 負荷の標本：前に読んだ値と、前回からの各コアの使用率・実行可能なスレッドの数
+pub struct Sampler {
+    pub n: u64
+    pub tsc: u64
+    pub idle: [64]u64
+    /// 前回からの使用率（千分率）。最初の sample までは 0
+    pub busy: [64]u64
+    /// 読んだときの実行可能なスレッドの数（実行中を含む）
+    pub run: [64]u64
+    /// 2 回以上読んで、busy が意味を持つ
+    pub ready: bool
+}
+
+impl Sampler {
+    pub fn new(cores: u64) -> Sampler {
+        Sampler { n: if cores > 64 { 64 } else { cores }, tsc: 0, idle: [0; 64], busy: [0; 64], run: [0; 64], ready: false }
+    }
+
+    /// 各コアの値を読み、前回からの使用率を求める
+    pub fn sample(&mut self) {
+        let now = sys.lock_stat(kura_abi.STAT_TSC)
+        let dt = if self.tsc != 0 && now > self.tsc { now - self.tsc } else { 0 }
+        let mut c: u64 = 0
+        while c < self.n {
+            let idle = sys.lock_stat(kura_abi.STAT_CORE_IDLE + c)
+            self.run[c as usize] = sys.lock_stat(kura_abi.STAT_CORE_RUNNABLE + c)
+            if dt > 0 {
+                let di = if idle > self.idle[c as usize] { idle - self.idle[c as usize] } else { 0 }
+                self.busy[c as usize] = busy_permille(dt, di)
+            }
+            self.idle[c as usize] = idle
+            c += 1
+        }
+        if dt > 0 { self.ready = true }
+        self.tsc = now
+    }
+}
+
+/// 経過 dt のうちアイドルが idle だったときの使用率（千分率）
+pub fn busy_permille(dt: u64, idle: u64) -> u64 {
+    if dt == 0 { return 0 }
+    let i = if idle > dt { dt } else { idle }
+    // 掛け算のあふれを避ける（dt は TSC の刻みで、数秒でも 2^40 を超えうる）
+    let b = dt - i
+    if b > 0xFFFF_FFFF_FFFF { (b / (dt / 1000 + 1)).min(1000) } else { (b * 1000 / dt).min(1000) }
+}
+
+/// コア c は混んでいる（使用率が HIGH 以上で、待っているスレッドがある）
+pub fn overloaded(busy: &[64]u64, run: &[64]u64, c: u64) -> bool {
+    c < 64 && busy[c as usize] >= HIGH && run[c as usize] >= 2
+}
+
+/// コア c は空いている
+pub fn idle_core(busy: &[64]u64, run: &[64]u64, c: u64) -> bool {
+    c < 64 && busy[c as usize] <= LOW && run[c as usize] <= 1
+}
+
+/// 移す先のコア（なければ None）と、それがほかのノードか。n はコアの数、near は同じ NUMA ノードのコアの集合、
+/// avoid は選ばないコアの集合（今いるコアなど）
+pub fn target(busy: &[64]u64, run: &[64]u64, n: u64, near: u64, avoid: u64) -> Option[(u64, bool)] {
+    let m = if n > 64 { 64 } else { n }
+    let mut pass: u64 = 0
+    while pass < 2 {
+        let mut best: u64 = 64
+        let mut c: u64 = 0
+        while c < m {
+            let bit = 1u64 << c
+            let in_near = near & bit != 0
+            if avoid & bit == 0 && (if pass == 0 { in_near } else { !in_near }) && idle_core(busy, run, c) {
+                if best == 64 || busy[c as usize] < busy[best as usize] { best = c }
+            }
+            c += 1
+        }
+        if best != 64 { return Some((best, pass == 1)) }
+        pass += 1
+    }
+    None
+}
+
+/// コアの集合 near のうち、いちばん空いているコア（使用率と待っているスレッドの数の合計が小さい順、avoid は除く。なければ None）
+pub fn least_loaded(busy: &[64]u64, run: &[64]u64, n: u64, near: u64, avoid: u64) -> Option[u64] {
+    let m = if n > 64 { 64 } else { n }
+    let mut best: u64 = 64
+    let mut best_load: u64 = 0
+    let mut c: u64 = 0
+    while c < m {
+        let bit = 1u64 << c
+        if near & bit != 0 && avoid & bit == 0 {
+            let l = busy[c as usize] + 1000 * run[c as usize]
+            if best == 64 || l < best_load { best = c; best_load = l }
+        }
+        c += 1
+    }
+    if best == 64 { None } else { Some(best) }
+}
+
+@test
+fn busy_is_the_share_of_time_not_idle() {
+    assert(busy_permille(1000, 250) == 750 && busy_permille(1000, 0) == 1000 && busy_permille(1000, 2000) == 0 && busy_permille(0, 0) == 0)
+    // 大きな値でもあふれない
+    assert(busy_permille(1u64 << 50, 1u64 << 49) == 499 || busy_permille(1u64 << 50, 1u64 << 49) == 500)
+}
+
+@test
+fn target_prefers_an_idle_core_on_the_same_node() {
+    // 4 コア・2 ノード（0,1 / 2,3）。コア 1 が混んでいる
+    let mut busy: [64]u64 = [0; 64]
+    let mut run: [64]u64 = [0; 64]
+    busy[0] = 100; run[0] = 1
+    busy[1] = 1000; run[1] = 3
+    busy[2] = 50; busy[3] = 0
+    assert(overloaded(&busy, &run, 1) && !overloaded(&busy, &run, 0))
+    match target(&busy, &run, 4, 0b0011, 0b0010) { Some((c, far)) => assert(c == 0 && !far), None => assert(false) }
+    // 同じノードが埋まっていれば、ほかのノードのいちばん空いたコア
+    busy[0] = 900
+    match target(&busy, &run, 4, 0b0011, 0b0010) { Some((c, far)) => assert(c == 3 && far), None => assert(false) }
+    // 待っているスレッドが 2 つあるコアは空いていない
+    run[3] = 2
+    match target(&busy, &run, 4, 0b0011, 0b0010) { Some((c, far)) => assert(c == 2 && far), None => assert(false) }
+    busy[2] = 800; busy[3] = 800
+    assert(target(&busy, &run, 4, 0b0011, 0b0010).is_none())
+    // 使用率が高くても、待っているスレッドがなければ混んではいない
+    run[1] = 1
+    assert(!overloaded(&busy, &run, 1))
+}
+
+@test
+fn least_loaded_counts_waiting_threads() {
+    let mut busy: [64]u64 = [0; 64]
+    let mut run: [64]u64 = [0; 64]
+    busy[1] = 300; busy[2] = 100; run[2] = 1; busy[3] = 900
+    assert(least_loaded(&busy, &run, 4, 0b1110, 0) == Some(1))
+    assert(least_loaded(&busy, &run, 4, 0b1100, 0) == Some(3))
+    assert(least_loaded(&busy, &run, 4, 0b0001, 0b0001).is_none())
+}

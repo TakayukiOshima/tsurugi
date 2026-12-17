@@ -1,0 +1,12 @@
+# 負荷を見た配置（policy の balance）の試験（tools/kura.py balance）。kura.py がこの後ろに、CPU を 4 秒使い続ける
+# hog1〜hog3 を（コア 1、balance = true か false で）足して起動する。4 コア・2 NUMA ノード（コア 0・1 がノード 0）
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []

@@ -27,6 +27,10 @@ pub struct Core {
     pub ipc_count: u64
     pub fault_count: u64
     pub idle_ticks: u64
+    /// アイドルで待ち始めた TSC（待っていなければ 0）。負荷の計測で、今続いているアイドルも数えるため
+    pub idle_since: u64
+    /// 実行可能キューに入っているスレッドの数（実行中のものは含まない）
+    pub nready: u64
     /// 予約（FPU の持ち主は smp.FPU_OWNER）
     pub fpu_owner: u64
     /// このコアの FS ベースの MSR に書いてある値
@@ -46,6 +50,8 @@ pub static mut CORES: [64]Core = [Core {
     ipc_count: 0,
     fault_count: 0,
     idle_ticks: 0,
+    idle_since: 0,
+    nready: 0,
     fpu_owner: 0,
     fs_base: 0,
 }; 64]
@@ -104,6 +110,7 @@ pub fn enqueue_nl(tp: u64) -> bool {
     c.ready_tail[p] = tp
     c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
     t.in_ready = 1
+    c.nready += 1
     true
 }
 
@@ -123,6 +130,7 @@ pub fn enqueue_front(tp: u64) {
     c.ready_head[p] = tp
     c.ready_bitmap[p >> 6] |= 1u64 << ((p & 63) as u64)
     t.in_ready = 1
+    c.nready += 1
 }
 
 /// 実行可能キューから外す（そのコアのロックを取る）
@@ -146,6 +154,7 @@ pub fn dequeue_nl(tp: u64) {
     t.sched_next = 0
     t.sched_prev = 0
     t.in_ready = 0
+    if c.nready > 0 { c.nready -= 1 }
 }
 
 fn clz64(x: u64) -> u64 {

@@ -1,0 +1,33 @@
+//! 負荷を見た配置（policy の balance）の試験用のサーバ：決まった時間だけ CPU を使い続け、その後は止まる。
+//! 同じコアに置いた複数の hog を、root が空いているコアへ（同じ NUMA ノードを先に）移すことを確かめる
+
+use kura_libos.{io, sys, server, inv, rt}
+
+@panic_handler
+fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+/// CPU を使い続ける時間
+const SPIN_NS: u64 = 4_000_000_000
+
+@export
+extern "C" fn _start(info: u64) -> ! {
+    let t0 = sys.time_ns()
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15
+    let mut rounds: u64 = 0
+    while sys.time_ns() - t0 < SPIN_NS {
+        // 計算だけを続ける（syscall は時刻を読む fast path だけ）
+        let mut k = 0
+        while k < 10000 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; k += 1 }
+        rounds += 1
+    }
+    io.put_bytes(rt.name())
+    io.puts(": spun for ")
+    io.dec((sys.time_ns() - t0) / 1000000)
+    io.puts(" ms (")
+    io.dec(rounds)
+    io.puts(" rounds, ")
+    io.hex(x & 0xF)
+    io.puts(")\n")
+    let _ = inv.tcb_suspend(server.S_TCB)
+    loop { sys.yield_now() }
+}

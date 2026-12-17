@@ -1,0 +1,9 @@
+# このファイルは tsr が自動生成する。手で編集しないこと。
+version = 1
+
+[[package]]
+name = "kura_abi"
+version = "0.1.0"
+source = "path+/home/user/tsurugi/kura/libos/../abi"
+sha256 = "f0c6eb9c7dbb3e0c276f40f84ef6f0993328aa123cbec44bd4c59813350a83a5"
+dependencies = []
