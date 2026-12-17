@@ -31,7 +31,7 @@ extern "C" {
     fn kura_ap_main_addr() -> u64
 }
 
-pub const ROOT_CNODE_BITS: u64 = 15
+pub const ROOT_CNODE_BITS: u64 = 16
 pub const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
 pub const STACK_PAGES: u64 = 16
 pub const IPC_BUFFER_VA: u64 = 0x0000_7FFF_1000_0000
@@ -382,7 +382,7 @@ pub fn init(h: &Handoff) {
     cte(bs).cap = untyped.untyped_cap(ut_base, ut_bits, false)
     cdt.init_root(bs)
 
-    // ---- root の CNode（4096 スロット）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
+    // ---- root の CNode（65536 スロット。サーバごとに 4096）。ガードで 64 ビットの CPtr がそのままスロット番号になる ----
     let r = untyped.retype(bs, kura_abi.OBJ_CNODE, ROOT_CNODE_BITS, &boot_cn, 1, 1)
     if r != kura_abi.OK { panic("cannot create the root CNode") }
     let cn_slot_boot = cspace.slot_pa(&boot_cn, 1)

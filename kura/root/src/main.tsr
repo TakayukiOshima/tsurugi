@@ -35,10 +35,10 @@ const SLOT_DRV_IRQ: u64 = 3975
 const SLOT_DRV_IRQ_NTFN: u64 = 3976
 fn slot_drv_shared(c: u64) -> u64 { 3980 + c }
 fn slot_client_ntfn(c: u64) -> u64 { 3984 + c }
-/// root の CNode（2^15 欄）：0〜3899 は起動時のケイパビリティ（initrd の 4 KiB ページを含む）、3900〜3999 は root のもの、
+/// root の CNode（2^16 欄）：0〜3899 は起動時のケイパビリティ（initrd の 4 KiB ページを含む）、3900〜3999 は root のもの、
 /// 4096 からサーバごとの範囲（12 個まで）
-/// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバにも足りるよう 2048）
-const SERVER_SLOTS: u64 = 2048
+/// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバ（nginx を動かす rtsmoke は 2000 ページを超える）にも足りるよう 4096）
+const SERVER_SLOTS: u64 = 4096
 fn slot_base(i: u64) -> u64 { 4096 + SERVER_SLOTS * i }
 const SCRATCH_VA: u64 = 0x0000_5000_0000_0000
 const STACK_TOP: u64 = 0x0000_7FFF_0000_0000
