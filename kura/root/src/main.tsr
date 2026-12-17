@@ -296,6 +296,13 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         }
         ph_i += 1
     }
+    // ---- 秘密の領域（SR-10）：鍵を置くページ。複製できない秘密の Frame を作って写す（サーバを消すと 0 で埋まる） ----
+    let mut sp: u64 = 0
+    while sp < p.secret_pages {
+        let f = b.make(kura_abi.OBJ_SECRET_FRAME, 12)
+        b.map(f, kura_libos.secret.SECRET_VA + sp * 4096, kura_abi.MAP_RW)
+        sp += 1
+    }
     // ---- スタック・IPC バッファ・起動情報 ----
     let mut s: u64 = 0
     if p.stack_mib > 0 {
@@ -352,6 +359,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     info.boot_slot = bi().boot_slot
     info.boot_flags = bi().boot_flags
     info.initrd_root = bi().initrd_root
+    info.secret_pages = p.secret_pages
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {

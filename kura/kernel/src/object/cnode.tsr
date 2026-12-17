@@ -160,6 +160,11 @@ pub fn delete_leaf(slot: u64) {
     let typ = cte(slot).cap.typ()
     if typ == kura_abi.OBJ_NULL { return }
     if typ == kura_abi.OBJ_FRAME { vspace.unmap_frame(slot) }
+    if typ == kura_abi.OBJ_SECRET_FRAME {
+        // 写像を外して（TLB も消える）から、すぐに中身を 0 で埋める（次の retype を待たない、SR-10）
+        vspace.unmap_frame(slot)
+        phys.zero(cte(slot).cap.obj(), 4096)
+    }
     if typ == kura_abi.OBJ_PAGE_TABLE { vspace.unmap_table(slot) }
     if typ == kura_abi.OBJ_IRQ_HANDLER {
         let v = (cte(slot).cap.w1 & 255) as usize
@@ -206,7 +211,8 @@ pub fn copy(src: u64, dst: u64, rights: u64, badge: Option[u64]) -> u64 {
     if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
     // Untyped（ウォーターマークを共有できない）・Reply（1回限り）・IRQControl は複製できない
     let t = s.typ()
-    if t == kura_abi.OBJ_UNTYPED || t == kura_abi.OBJ_REPLY || t == kura_abi.OBJ_IRQ_CONTROL {
+    // 秘密の Frame（SR-10）も複製できない（写せるのは持ち主の 1 か所だけ）
+    if t == kura_abi.OBJ_UNTYPED || t == kura_abi.OBJ_REPLY || t == kura_abi.OBJ_IRQ_CONTROL || t == kura_abi.OBJ_SECRET_FRAME {
         return kura_abi.E_ILLEGAL_OPERATION
     }
     let mut c = s.derive(rights, badge)

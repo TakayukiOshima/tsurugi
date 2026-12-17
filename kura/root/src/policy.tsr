@@ -31,6 +31,8 @@ pub struct Server {
     pub audit_ring: bool
     /// 監査ログを読める（S_AUDIT の badge に AUDIT_BADGE_READ を付ける、FR-27）
     pub audit_read: bool
+    /// 秘密の Frame（SR-10）の数。kura_libos.secret.SECRET_VA から読み書きで写す（16 まで）
+    pub secret_pages: u64
     pub test_privileges: bool
     /// デバイスを直接扱うサーバ（自分の VSpace、DMA 用の Untyped、デバイス Untyped を渡す）
     pub devices: bool
@@ -51,7 +53,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, heap_mib: 0, stack_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, audit_read: false, test_privileges: false, devices: false, driver: false, spawn_mib: 0, threads: 0,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, audit_read: false, secret_pages: 0, test_privileges: false, devices: false, driver: false, spawn_mib: 0, threads: 0,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
 }
@@ -229,6 +231,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "heap_mib") { if x % 2 != 0 || x > 1024 { return Err(p.line) }; s.heap_mib = x }
                 else if eq(k, "spawn_mib") { if x > 1024 { return Err(p.line) }; s.spawn_mib = x }
                 else if eq(k, "threads") { if x > 16 { return Err(p.line) }; s.threads = x }
+                else if eq(k, "secret_pages") { if x > 16 { return Err(p.line) }; s.secret_pages = x }
                 else if eq(k, "stack_mib") { if x % 2 != 0 || x > 64 { return Err(p.line) }; s.stack_mib = x }
                 else { return Err(p.line) }
             }

@@ -1,7 +1,9 @@
 //! 鍵管理サーバ（基本設計書 7.3、SR-09、SR-10、FR-26）：鍵素材を外へ出さず、処理を代行して結果だけを返す。
 //! 乱数はハードウェア乱数源（RDRAND）から得る。この試作版の「署名」は鍵ごとの HMAC-SHA256（公開鍵署名は今後の版）。
+//! 鍵は秘密の領域（SR-10、policy の secret_pages。kura_libos.secret）に置く：カーネルはこのページを複製・受け渡し・DMA・
+//! 実行に使わせず、このサーバが消えるとすぐ 0 で埋める。
 
-use kura_libos.{io, sys, server, rt}
+use kura_libos.{io, sys, server, rt, secret}
 use kura_crypto.sha256
 use kura_abi
 
@@ -15,8 +17,10 @@ fn rdrand() -> u64 {
 
 @export
 extern "C" fn _start(info: u64) -> ! {
-    // 鍵（4 本）はこのサーバのメモリ内にのみ置く
-    let mut keys: [4][32]u8 = [[0; 32]; 4]
+    // 鍵（4 本、128 バイト）は秘密の領域にだけ置く
+    let p = match secret.alloc(128) { Some(p) => p, None => rt.die("keys: no secret area (policy secret_pages)") }
+    // SAFETY: p は秘密の領域の 128 バイト（このサーバだけが写している）
+    let keys = unsafe { &mut *(p as *mut [4][32]u8) }
     let mut k = 0
     while k < 4 {
         let mut i = 0
@@ -28,7 +32,7 @@ extern "C" fn _start(info: u64) -> ! {
         }
         k += 1
     }
-    io.puts("keys: started (4 keys generated from RDRAND)\n")
+    io.puts("keys: started (4 keys generated from RDRAND, kept in the secret area)\n")
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()

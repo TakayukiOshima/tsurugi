@@ -177,7 +177,7 @@ pub fn transfer(sp: u64, rp: u64, badge: u64) {
             (Ok(src), Ok(cn)) => {
                 match cspace.index(&cte(cn).cap, ridx) {
                     Ok(dst) => {
-                        if cte(dst).cap.is_null() && cte(src).cap.typ() != kura_abi.OBJ_UNTYPED {
+                        if cte(dst).cap.is_null() && cte(src).cap.typ() != kura_abi.OBJ_UNTYPED && cte(src).cap.typ() != kura_abi.OBJ_SECRET_FRAME {
                             let c = cte(src).cap.derive(kura_abi.R_ALL, None)
                             cte(dst).cap = c
                             if cdt.insert_child(src, dst) { sent_caps = 1 } else { cte(dst).cap = Cap.null() }

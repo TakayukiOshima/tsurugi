@@ -120,6 +120,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | T-05 | ドライバの強制終了 | 合格（root task が 約 3 ms で再起動、通信再開まで 約 8〜13 ms。NR-01 の 1 秒以内） |
 | T-06 | badge 443 で 80 番ポートを待受 | 合格（PermissionDenied、443 は可） |
 | FR-27 | 監査ログの読出し | 合格（読出しの権のない badge は PermissionDenied で、その拒否も記録される。権があれば 8 件と直前の鎖が返り、boot id から鎖を計算し直すと合う） |
+| SR-10 | 秘密の Frame | 合格（写して読み書きできる。Copy・Mint・物理アドレスの取得は IllegalOperation、IOSpace への登録・IPC バッファは InvalidCapability、RX の写像は IllegalOperation、2 MiB は作れない。消すと写像が外れ、同じ番地に別の Frame を写せる。消したときの 0 埋めはカーネルの単体試験） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | FR-24 | 書込み領域 /tmp | 合格（作る・ページをまたいで書く・穴は 0・読み直す・消すと FailedLookup。読むだけの権では作れず書けない（PermissionDenied）、/srv/www は書くために開けない（IllegalOperation）、/tmp の権で /srv/www へは出られない、1 ファイル 256 KiB を超えると NotEnoughMemory） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
@@ -170,7 +171,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-07 | ○ | ローダでカーネルの SHA-256・initrd のハッシュ木の根と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
 | SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は dm-verity 相当のハッシュ木を持つ（4 KiB のブロックの SHA-256 を 128 個ずつ段に重ね、署名は木の根に付ける。`crypto/src/verity.tsr`）。ローダはヘッダと root task（カーネルが暗号なしで使う部分）だけを確かめ、残りは使う側が読むたびに根からの経路ごと確かめる：root task はポリシーとサーバのイメージ（起動・再起動のたび、合わなければそのサーバを起動しない）、ファイルサーバは開く・読む範囲（合わなければ `IntegrityError`）、kura_rt は `rootfs/`・引数・環境変数・PCR の鍵。起動した後に書き換えられたブロックも次に読むときに見つかる（`kura.py verity`：署名の後でファイルを 1 バイト変えた initrd は起動するが、そのファイルだけが読めない） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
-| SR-10 | △ | retype 時のゼロクリア（T-04）。秘密鍵用の専用領域はない（鍵は鍵管理サーバのメモリ内のみ） |
+| SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
 | SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |

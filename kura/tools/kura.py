@@ -866,7 +866,7 @@ def main():
         # KPTI の自己検査（ユーザ用の表にカーネルが写っていない）もカーネルの起動ログで確かめる
         # 他のコアのカーネルが出す監査ログの行は、ユーザ空間の出力の行の途中に割り込みうるので除いてから判定する
         plain = re.sub(r"audit: #\d+[^\n]*\n", "", out)
-        ok = "KTEST: ALL PASSED" in plain and "KPTI self-check passed" in out and "KTEST: SR-08 verity.txt: Ok" in plain and "KTEST: FR-24 PASS" in plain and "KTEST: FR-27 PASS" in plain
+        ok = "KTEST: ALL PASSED" in plain and "KPTI self-check passed" in out and "KTEST: SR-08 verity.txt: Ok" in plain and "KTEST: FR-24 PASS" in plain and "KTEST: FR-27 PASS" in plain and "KTEST: SR-10 PASS" in plain and "kept in the secret area" in plain
         # 投機実行への対策（SR-06）の一覧が出ていること（CPU が持つものは各コアで設定して読み直している）
         if "kura: speculation controls:" not in out:
             print("kura: expected the speculation controls line")
@@ -913,6 +913,8 @@ def main():
             ok = ok and "RTSMOKE: PASS linux fork copies the address space" in out
             ok = ok and "RTSMOKE: PASS linux io_uring" in out
             ok = ok and "RTSMOKE: PASS linux dynamically linked program" in out
+        # SR-10：ディスクの鍵を秘密の Frame に置いた
+        ok = ok and "kura_rt: disk key kept in the secret area" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "multi":

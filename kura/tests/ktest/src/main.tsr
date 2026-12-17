@@ -408,6 +408,42 @@ extern "C" fn _start(info: u64) -> ! {
     result("FR-27", dr.mr(0) == kura_abi.E_PERMISSION_DENIED && pd1 > pd0 && ar.mr(0) == kura_abi.OK && cnt == 8 && prev_ok && seq_ok,
         "audit log read with the read right only, hash chain recomputed")
 
+    // SR-10：秘密の Frame。写して読み書きできるが、複製（Copy・Mint）・物理アドレスの取得・DMA（IOSpace）・IPC バッファ・
+    // 実行の形での写像はできない。消すと写像も外れる（中身は消すときに 0 で埋まる：カーネルの単体試験）
+    let sf = new_obj(kura_abi.OBJ_SECRET_FRAME, 12)
+    let sva: u64 = 0x0000_6100_0000_0000
+    let sm = map(sf, sva, kura_abi.MAP_RW)
+    wr(sva, 0x5EC2_E7)
+    let srw = sm == kura_abi.OK && rd(sva) == 0x5EC2_E7
+    let s2 = slot()
+    let scopy = inv.copy(CN, s2, CN, sf, kura_abi.R_READ)
+    let smint = inv.mint(CN, s2, CN, sf, kura_abi.R_READ, 7)
+    let saddr = sys.call(sf, kura_abi.L_FRAME_GET_ADDRESS, 0, [0; 4]).err()
+    let sdma = inv.io_map_dma(server.S_IO_SPACE, sf, 0x7000_0000, kura_abi.MAP_RW)
+    let sx = new_obj(kura_abi.OBJ_SECRET_FRAME, 12)
+    let srx = map(sx, sva + 0x10_0000, kura_abi.MAP_RX)
+    let stcb = new_obj(kura_abi.OBJ_TCB, 0)
+    let sipc = inv.tcb_configure(stcb, 0, sva + 0x20_0000, CN, VS, sx)
+    let s21 = inv.retype(UT, kura_abi.OBJ_SECRET_FRAME, 21, CN, slot(), 1)
+    // 消すと写像が外れる：同じ番地に普通の Frame を写せる（残っていれば DeleteFirst）
+    let sdel = inv.delete(CN, sf)
+    let nf = new_obj(kura_abi.OBJ_FRAME, 12)
+    let sre = map(nf, sva, kura_abi.MAP_RW)
+    io.puts("KTEST: SR-10 secret frame: copy ")
+    io.puts(kura_abi.error_name(scopy))
+    io.puts(", physical address ")
+    io.puts(kura_abi.error_name(saddr))
+    io.puts(", DMA ")
+    io.puts(kura_abi.error_name(sdma))
+    io.puts(", RX ")
+    io.puts(kura_abi.error_name(srx))
+    io.puts(", IPC buffer ")
+    io.puts(kura_abi.error_name(sipc))
+    io.puts("\n")
+    result("SR-10", (srw && scopy == kura_abi.E_ILLEGAL_OPERATION && smint == kura_abi.E_ILLEGAL_OPERATION && saddr == kura_abi.E_ILLEGAL_OPERATION
+        && sdma == kura_abi.E_INVALID_CAPABILITY && srx == kura_abi.E_ILLEGAL_OPERATION && sipc == kura_abi.E_INVALID_CAPABILITY
+        && s21 == kura_abi.E_INVALID_ARGUMENT && sdel == kura_abi.OK && sre == kura_abi.OK), "secret frame: mapped once, never copied, shared, DMA'd or executed")
+
     // 鍵管理：鍵を外に出さずに処理だけを代行する
     let n = sys.put_bytes("hello".as_bytes())
     let sg = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n), [0, n, 0, 0])

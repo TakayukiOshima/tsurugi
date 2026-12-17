@@ -84,6 +84,9 @@ pub const OBJ_IRQ_CONTROL: u64 = 11
 pub const OBJ_IRQ_HANDLER: u64 = 12
 pub const OBJ_IO_SPACE: u64 = 13
 pub const OBJ_SCHED_CONTROL: u64 = 14
+/// 秘密の Frame（SR-10、4 KiB）：鍵を置くためのページ。Frame と同じく Map・Unmap できるが、複製（Copy・Mint）・IPC での
+/// 受け渡し・物理アドレスの取得・DMA（IOSpace）・IPC バッファ・実行（RX）での写像はできない。消すとすぐ 0 で埋める
+pub const OBJ_SECRET_FRAME: u64 = 15
 
 /// retype で作るオブジェクトの大きさ（2の指数）。CNode・Untyped・Frame は呼出し側が指定する
 pub fn object_size_bits(t: u64, size_bits: u64) -> u64 {
@@ -98,6 +101,7 @@ pub fn object_size_bits(t: u64, size_bits: u64) -> u64 {
         OBJ_VSPACE => 13
         OBJ_PAGE_TABLE => 12
         OBJ_FRAME => size_bits
+        OBJ_SECRET_FRAME => 12
         _ => 0
     }
 }

@@ -31,6 +31,8 @@ caps = []
 [[server]]
 name = "tsumugi"
 image = "tsumugi.elf"
+# ディスクの鍵を秘密の Frame に置く（SR-10）
+secret_pages = 1
 priority = 100
 budget_us = 9000
 period_us = 10000

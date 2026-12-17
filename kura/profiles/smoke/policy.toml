@@ -13,6 +13,8 @@ caps = []
 [[server]]
 name = "rtsmoke"
 image = "rtsmoke.elf"
+# ディスクの鍵を秘密の Frame に置く（SR-10）
+secret_pages = 1
 # 監査ログを読める（FR-27、kura_rt.audit）
 audit_read = true
 priority = 100

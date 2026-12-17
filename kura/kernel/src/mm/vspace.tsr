@@ -129,6 +129,8 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
     if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
     if perm > kura_abi.MAP_RX { return kura_abi.E_INVALID_ARGUMENT }
+    // 秘密の Frame は実行できる形では写さない（SR-10）
+    if perm == kura_abi.MAP_RX && f.typ() == kura_abi.OBJ_SECRET_FRAME { return kura_abi.E_ILLEGAL_OPERATION }
     if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
     if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
     if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }

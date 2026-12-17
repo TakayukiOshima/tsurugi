@@ -113,6 +113,8 @@ pub struct ServerInfo {
     pub node_cores: u64
     /// initrd のハッシュ木の根（initrd を写したサーバだけ。読むときに kura_crypto.verity で確かめる、SR-08）
     pub initrd_root: [32]u8
+    /// policy の secret_pages：kura_libos.secret.SECRET_VA から写した秘密の Frame の数（SR-10）
+    pub secret_pages: u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

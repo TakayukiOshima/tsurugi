@@ -49,6 +49,8 @@ caps = []
 [[server]]
 name = "keys"
 image = "keys.elf"
+# 鍵は秘密の Frame に置く（SR-10）
+secret_pages = 1
 priority = 140
 budget_us = 2000
 period_us = 10000

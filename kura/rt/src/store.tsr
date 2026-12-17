@@ -256,7 +256,7 @@ fn base() -> u64 {
 fn dread(lba: u64, count: u64) -> Option[Vec[u8]] { blk.read(base() + lba, count) }
 fn dwrite(lba: u64, data: &[]u8) -> bool { blk.write(base() + lba, data) }
 
-struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool, key: [32]u8 }
+struct Store { gen: u64, active: u64, area_sectors: u64, end: u64, tail: Vec[u8], unsynced: u32, replaying: bool, broken: bool, key: &'static [32]u8 }
 
 static mut STORE: u64 = 0
 
@@ -470,7 +470,15 @@ pub fn load() {
             (1, 0, true, k)
         }
     }
-    let s = Store { gen: gen, active: active, area_sectors: area_sectors, end: 0, tail: Vec.new(), unsynced: 0, replaying: true, broken: false, key: key }
+    // ディスクの鍵は秘密の領域（SR-10、policy の secret_pages）に置き、手元の写しは消す。領域がなければヒープに置く
+    let mut key = key
+    let kept: &'static [32]u8 = match kura_libos.secret.keep32(&key) {
+        Some(k) => { io.puts("kura_rt: disk key kept in the secret area\n"); k }
+        // SAFETY: into_raw の指す先は解放しない（ストアの間ずっと使う）
+        None => unsafe { &*std.boxed.Box.into_raw(std.boxed.Box.new(key)) },
+    }
+    kura_libos.secret.wipe(&mut key)
+    let s = Store { gen: gen, active: active, area_sectors: area_sectors, end: 0, tail: Vec.new(), unsynced: 0, replaying: true, broken: false, key: kept }
     // SAFETY: 起動時に 1 回だけ
     unsafe { STORE = std.boxed.Box.into_raw(std.boxed.Box.new(s)) as u64 }
     let s = st().unwrap()
@@ -484,7 +492,7 @@ pub fn load() {
         let mut progressed = true
         while progressed {
             progressed = false
-            match decode_record(buf.as_slice(), 0, gen, if enc { Some(&s.key) } else { None }) {
+            match decode_record(buf.as_slice(), 0, gen, if enc { Some(s.key) } else { None }) {
                 Ok(Some((op, p, next))) => { apply(op, p.as_slice()); n += 1; base += next as u64; buf.drain_front(next); progressed = true }
                 Ok(None) => {}
                 Err(()) => { read_off = area_sectors * 512 }
@@ -524,7 +532,7 @@ fn apply(op: u8, p: &[]u8) {
 pub fn append(op: u8, p: &[]u8) {
     let s = match st() { Some(s) => s, None => return }
     if s.replaying || s.broken { return }
-    let rec = encode_record(s.gen, op, p, Some(&s.key), &random32())
+    let rec = encode_record(s.gen, op, p, Some(s.key), &random32())
     if s.end + rec.len() as u64 > s.area_sectors * 512 {
         // いまの fs の中身はこの記録を当てた後のものなので、切り替えればこの記録は要らない
         compact()
@@ -561,7 +569,7 @@ pub fn compact() {
     let recs = kura_rt.fs.snapshot()
     let mut i = 0usize
     while i < recs.len() && ok {
-        let r = encode_record(gen, recs[i].0, recs[i].1.as_slice(), Some(&s.key), &random32())
+        let r = encode_record(gen, recs[i].0, recs[i].1.as_slice(), Some(s.key), &random32())
         if written + out.len() as u64 + r.len() as u64 > limit { ok = false; break }
         out.extend_from_slice(r.as_slice())
         // 1 MiB ずつ書く

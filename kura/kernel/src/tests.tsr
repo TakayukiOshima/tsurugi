@@ -191,3 +191,24 @@ fn notification_signal_and_wait() {
     ipc.signal(n, 2, 0)
     assert(tcb(a).state == kura_abi.TS_READY && tcb(a).ctx[ipc.RDI] == 2)
 }
+
+@test
+fn secret_frame_is_not_copied_and_is_zeroed_on_delete() {
+    let cn = setup()
+    // 秘密の Frame は 4 KiB だけ、実行の権を持たない
+    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 21, &cn, 1, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 12, &cn, 1, 1) == kura_abi.OK)
+    let c = cte(s(1)).cap.dup()
+    assert(c.typ() == kura_abi.OBJ_SECRET_FRAME && c.size_bits() == 12 && !c.has(kura_abi.R_EXECUTE) && c.has(kura_abi.R_WRITE))
+    // Copy・Mint はできない。Move はできる（持ち主は 1 か所のまま）
+    assert(cnode.copy(s(1), s(2), kura_abi.R_ALL, None) == kura_abi.E_ILLEGAL_OPERATION)
+    assert(cnode.copy(s(1), s(2), kura_abi.R_READ, Some(5)) == kura_abi.E_ILLEGAL_OPERATION)
+    assert(cnode.move_cap(s(1), s(3)) == kura_abi.OK && cte(s(1)).cap.is_null())
+    // 鍵を書いたことにして消すと、次の retype を待たずに 0 になる
+    let pa = cte(s(3)).cap.obj()
+    phys.wr64(pa, 0x5EC2E7)
+    phys.wr64(pa + 4088, 0x5EC2E7)
+    assert(cnode.delete(s(3)) == kura_abi.OK)
+    assert(phys.rd64(pa) == 0 && phys.rd64(pa + 4088) == 0 && cte(s(3)).cap.is_null())
+    assert(cdt.check_list(s(0)))
+}
