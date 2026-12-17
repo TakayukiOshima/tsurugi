@@ -25,8 +25,8 @@
 //! system・popen はこの形）。子は親と同じサンドボックス（読み書きできるディレクトリ・宛先・資源の制限）を受け継ぐ。
 //! パイプはプロセスをまたいで使え、wait4 で子の終わりを待つ。ふつうのプロセスの execve は、新しいプロセスを起こして
 //! それが終わるのを待ち、同じ終了コードで終わる（区画が空いていなければ、自分の区画を譲ってから起こす）。
-//! fork は別の区画に空間をまるごと写した子を作る（写した Frame の中身を親の窓から子の窓へ写し、呼んだスレッドの文脈を
-//! rax = 0 で子に入れる）。MAP_SHARED の無名の写像も写しになる（共有しない）。io_uring はまだない（-ENOSYS）。
+//! fork は別の区画に子を作り、呼んだスレッドの文脈を rax = 0 で子に入れる。空間はコピーオンライトで分ける（下の「fork の
+//! コピーオンライト」）。MAP_SHARED の無名の写像も写しになる（共有しない）。
 //! io_uring：io_uring_setup・io_uring_enter・io_uring_register（固定バッファ・固定ファイル・PROBE）。SQPOLL は親が SQ を見て受け取る。
 //! 操作はふだんの syscall の処理で行い、待つものは親が試し直す。
 //! 動的リンク：PT_INTERP の ld.so をライブラリの領域（LIB_BASE から）に読み込んでそこから始め（AT_BASE・AT_ENTRY）、
@@ -241,10 +241,102 @@ struct Pg { va: u64, frame: u64, mslot: u64, perm: u64, shadow: Vec[u8] }
 /// Pg.perm の PROT_NONE（kura_abi.MAP_R は 0 なので別の値）
 const PG_NONE: u64 = 0xFF
 
+/// 写した Frame：番地、大きさのビット数、権限、空間に写したケイパビリティの欄、親の窓の欄、
+/// コピーオンライトの組（0 は自分だけのもの）、組のために書けなくしているか
+struct Mp { va: u64, bits: u64, perm: u64, frame: u64, win: u64, cow: u64, ro: bool }
+
+// ---------------- fork のコピーオンライト ----------------
+//
+// fork のとき、親の Frame は写さずに子と分け合う。Frame ごとに「組」を作り（Frame を作った区画と元のケイパビリティの欄、
+// 使っているプロセスの数）、親の書ける写像を読むだけに写し直し、子には元の Frame の複製を読むだけで写す。どちらかが
+// 書くとページフォールトになり、親（このランタイム）がそのプロセスの区画から Frame を作って中身を写し、書けるように写して
+// 組から抜ける（組に 1 つしか残っていなければ、写さずに書けるようにする）。親が代わりにゲストのメモリに書くとき（read の
+// 結果など）も先に同じことをする。Frame は作った区画のものなので、子より先に親が終わったら、親の区画は分け合っている
+// Frame だけを残して片付けを待たせ、最後のプロセスが組から抜けたところで区画を空きに戻す。
+
+struct Grp { frame: u64, part: u64, members: u64, used: bool }
+struct CowTab { g: Vec[Grp], z: Vec[(u64, Vec[u64])] }
+
+static mut COW_TAB: u64 = 0
+
+fn cow_tab() -> &'static mut CowTab {
+    // SAFETY: 単一スレッド（子プロセスを扱うのは poll を呼ぶスレッドだけ）。最初に 1 回だけ作る
+    unsafe {
+        if COW_TAB == 0 { COW_TAB = std.boxed.Box.into_raw(std.boxed.Box.new(CowTab { g: Vec.new(), z: Vec.new() })) as u64 }
+        &mut *(COW_TAB as *mut CowTab)
+    }
+}
+
+/// 新しい組（番号は 1 から）
+fn cow_new(frame: u64, part: u64) -> u64 {
+    let t = cow_tab()
+    let mut i = 0usize
+    while i < t.g.len() {
+        if !t.g[i].used { t.g[i] = Grp { frame: frame, part: part, members: 1, used: true }; return i as u64 + 1 }
+        i += 1
+    }
+    t.g.push(Grp { frame: frame, part: part, members: 1, used: true })
+    t.g.len() as u64
+}
+
+fn cow_grp(g: u64) -> &'static mut Grp { &mut cow_tab().g[(g - 1) as usize] }
+
+/// 組から抜ける。誰もいなくなった組の区画が片付けを待っていて、ほかに使っている組がなければ片付ける
+fn cow_leave_grp(g: u64) {
+    let gr = cow_grp(g)
+    if gr.members > 0 { gr.members -= 1 }
+    if gr.members > 0 { return }
+    gr.used = false
+    let part = gr.part
+    if cow_live(part) { return }
+    let t = cow_tab()
+    let mut k = 0usize
+    while k < t.z.len() {
+        if t.z[k].0 == part {
+            let (_, keep) = t.z.remove(k)
+            kura_rt.spawn.finish_held(part, &keep)
+            return
+        }
+        k += 1
+    }
+}
+
+/// 区画 part の Frame をまだ誰かが使っているか
+fn cow_live(part: u64) -> bool {
+    for gr in cow_tab().g.iter() { if gr.used && gr.part == part && gr.members > 0 { return true } }
+    false
+}
+
+/// 区画を片付ける前に呼ぶ：まだ使われている Frame（元のケイパビリティの欄）。空でなければ、区画はそれだけ残して待たせる
+pub fn cow_keep(part: u64) -> Vec[u64] {
+    let mut v = Vec.new()
+    for gr in cow_tab().g.iter() { if gr.used && gr.part == part && gr.members > 0 { v.push(gr.frame) } }
+    v
+}
+
+/// 片付けを待たせた区画を覚える
+pub fn cow_hold(part: u64, keep: Vec[u64]) { cow_tab().z.push((part, keep)) }
+
+/// 分け合っている組の数（テスト・報告用）
+pub fn cow_groups() -> u64 {
+    let mut n = 0u64
+    for gr in cow_tab().g.iter() { if gr.used { n += 1 } }
+    n
+}
+
+/// コピーオンライトで写した回数（Frame を作って写したもの、写さずに書けるようにしたもの）
+static mut COW_COPIES: u64 = 0
+static mut COW_REUSES: u64 = 0
+pub fn cow_stats() -> (u64, u64) {
+    // SAFETY: 単一スレッド
+    unsafe { (COW_COPIES, COW_REUSES) }
+}
+
 /// fork の子に写すもの：親の空間（写した Frame の並びと、親の空間での窓）、ヒープの状態、シグナルの扱い、
 /// 呼んだスレッドの文脈（rax = 0）・FS base・mask、CLONE_CHILD_SETTID・CLONE_CHILD_CLEARTID の欄
 pub struct ForkSrc {
-    maps: Vec[(u64, u64, u64)]
+    /// 番地、大きさのビット数、権限、組
+    maps: Vec[(u64, u64, u64, u64)]
     mirror: u64
     brk_start: u64
     brk: u64
@@ -344,8 +436,10 @@ pub struct Proc {
     mirror: u64
     /// 写したゲストの範囲 [始め, 終わり)
     ranges: Vec[(u64, u64)]
-    /// 写した Frame（番地、大きさのビット数、権限）。fork で子に写す
-    maps: Vec[(u64, u64, u64)]
+    /// 写した Frame。fork で子と分け合う
+    maps: Vec[Mp]
+    /// コピーオンライトで書けなくしている写像の数（0 ならゲストに書く前に調べなくてよい）
+    cow_ro: u64
     /// execve で自分の区画を次のプログラムに譲った（スレッド・Endpoint などはもうない）
     pub released: bool
     /// io_uring
@@ -433,7 +527,7 @@ pub fn is_linux_elf(img: &[]u8) -> bool {
 impl Proc {
     /// ELF を読み込んでスタックを作る。(Proc, 入口, スタックの位置)。b は子の区画の割当て（子の VSpace は vs）
     pub fn load(b: kura_rt.spawn.Builder, vs: u64, tcb: u64, mirror: u64, img: &[]u8, args: &Vec[String], env: &Vec[String], cwd: &str, stdin: &[]u8, rw: Vec[String], ro: Vec[String], heap_frames: u64, exe: &str, inh: Option[Inherit], fork: Option[ForkSrc]) -> Result[(Proc, u64, u64), kura_rt.spawn.Builder] {
-        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), cow_ro: 0, released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
             // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
@@ -490,8 +584,9 @@ impl Proc {
             let va = STACK_TOP - (k + 1) * BLOCK
             let f = self.b.make(kura_abi.OBJ_FRAME, 21)
             self.b.map(f, self.vs, va, kura_abi.MAP_RW)
-            if !self.mirror_map(f, va) { return None }
-            self.maps.push((va, 21, kura_abi.MAP_RW))
+            let w = self.mirror_slot(f, va)
+            if w == 0 { return None }
+            self.maps.push(Mp { va: va, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false })
             k += 1
         }
         self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
@@ -545,9 +640,10 @@ impl Proc {
             let perm = if x { kura_abi.MAP_RX } else if w { kura_abi.MAP_RW } else { kura_abi.MAP_R }
             let f = self.b.make(kura_abi.OBJ_FRAME, 12)
             self.b.map(f, self.vs, pg.0, perm)
-            if !self.mirror_map(f, pg.0) { return None }
+            let w = self.mirror_slot(f, pg.0)
+            if w == 0 { return None }
             self.add_range(pg.0, pg.0 + 4096)
-            self.maps.push((pg.0, 12, perm))
+            self.maps.push(Mp { va: pg.0, bits: 12, perm: perm, frame: f, win: w, cow: 0, ro: false })
         }
         if !self.b.ok { return None }
         // ファイルの中身を写す（bss は Frame が 0 なので何もしない）
@@ -566,18 +662,22 @@ impl Proc {
         Some((phdr_va, max_end, interp))
     }
 
-    /// fork の子：親の Frame と同じ番地・権限に Frame を作り、中身を写す（親の空間の窓から自分の窓へ）
+    /// fork の子：親の Frame（組の元のケイパビリティ）の複製を同じ番地に写す。書ける写像は読むだけにして、
+    /// 書いたときに写す（コピーオンライト）
     fn fork_from(&mut self, s: &ForkSrc) -> bool {
         for m in s.maps.iter() {
-            let (va, bits, perm) = *m
-            let f = self.b.make(kura_abi.OBJ_FRAME, bits)
-            self.b.map(f, self.vs, va, perm)
-            if !self.b.ok || !self.mirror_map(f, va) { return false }
-            let n = 1u64 << bits
-            // SAFETY: どちらも写した Frame の窓（親の窓は親の区画が生きているあいだ写っている）
-            unsafe { std.intrinsics.copy_nonoverlapping((s.mirror + va) as *const u8, (self.mirror + va) as *mut u8, n as usize) }
-            self.add_range(va, va + n)
-            self.maps.push(*m)
+            let (va, bits, perm, g) = *m
+            let orig = cow_grp(g).frame
+            let c = self.b.take()
+            if !self.b.ok || inv.copy(server.S_CNODE, c, server.S_CNODE, orig, kura_abi.R_ALL) != kura_abi.OK { self.cow_leave(); return false }
+            let rw = perm == kura_abi.MAP_RW
+            self.b.map(c, self.vs, va, if rw { kura_abi.MAP_R } else { perm })
+            let w = if self.b.ok { self.mirror_slot(orig, va) } else { 0 }
+            if w == 0 { let _ = inv.delete(server.S_CNODE, c); self.cow_leave(); return false }
+            cow_grp(g).members += 1
+            if rw { self.cow_ro += 1 }
+            self.add_range(va, va + (1u64 << bits))
+            self.maps.push(Mp { va: va, bits: bits, perm: perm, frame: c, win: w, cow: g, ro: rw })
         }
         self.brk_start = s.brk_start
         self.brk = s.brk
@@ -596,15 +696,101 @@ impl Proc {
         true
     }
 
-    /// 子の Frame を親の空間にも写す
-    fn mirror_map(&mut self, frame: u64, va: u64) -> bool { self.mirror_slot(frame, va) != 0 }
-
     /// 同上。窓に使った欄を返す（0 は失敗）
     fn mirror_slot(&mut self, frame: u64, va: u64) -> u64 {
         let c = self.b.take()
         if !self.b.ok { return 0 }
         if inv.copy(server.S_CNODE, c, server.S_CNODE, frame, kura_abi.R_ALL) != kura_abi.OK { return 0 }
         if dev.map_at(c, self.mirror + va, kura_abi.MAP_RW) { c } else { 0 }
+    }
+
+    /// 写した Frame の k 番目を、自分だけが書けるものにする（コピーオンライトの写し）。区画に Frame を作れなければ false
+    fn cow_break(&mut self, k: usize) -> bool {
+        let m = &self.maps[k]
+        let (va, bits, g, frame, win) = (m.va, m.bits, m.cow, m.frame, m.win)
+        let orig = cow_grp(g).frame
+        if cow_grp(g).members == 1 {
+            // 組に自分しかいない：写さずに書けるように写し直す
+            let _ = inv.frame_unmap(frame)
+            self.b.map(frame, self.vs, va, kura_abi.MAP_RW)
+            if !self.b.ok { self.b.ok = true; return false }
+            self.maps[k].ro = false
+            self.cow_ro -= 1
+            if frame == orig { self.maps[k].cow = 0; cow_leave_grp(g) }
+            // SAFETY: 単一スレッド
+            unsafe { COW_REUSES += 1 }
+            return true
+        }
+        let n = 1u64 << bits
+        let f = self.b.make(kura_abi.OBJ_FRAME, bits)
+        if !self.b.ok { self.b.ok = true; self.b.drop_slot(f); return false }
+        // 新しい Frame の窓を作業用の番地（窓の領域のうちゲストの上限より上）に写して中身を写す
+        let w = self.b.take()
+        let scratch = self.mirror + GUEST_LIMIT
+        if !self.b.ok || inv.copy(server.S_CNODE, w, server.S_CNODE, f, kura_abi.R_ALL) != kura_abi.OK || !dev.map_at(w, scratch, kura_abi.MAP_RW) {
+            self.b.ok = true
+            self.b.drop_slot(w)
+            self.b.drop_slot(f)
+            return false
+        }
+        // SAFETY: どちらも写した窓（いまの窓は分け合っている Frame、作業用の窓は新しい Frame）
+        unsafe { std.intrinsics.copy_nonoverlapping((self.mirror + va) as *const u8, scratch as *mut u8, n as usize) }
+        let _ = inv.frame_unmap(w)
+        // 窓を新しい Frame に替える
+        let _ = inv.frame_unmap(win)
+        self.b.drop_slot(win)
+        if !dev.map_at(w, self.mirror + va, kura_abi.MAP_RW) { return false }
+        // 子の空間の写像を替える（元のケイパビリティは区画の片付けまで残す）
+        let _ = inv.frame_unmap(frame)
+        if frame != orig { self.b.drop_slot(frame) }
+        self.b.map(f, self.vs, va, kura_abi.MAP_RW)
+        if !self.b.ok { self.b.ok = true; return false }
+        self.maps[k] = Mp { va: va, bits: bits, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false }
+        self.cow_ro -= 1
+        cow_leave_grp(g)
+        // SAFETY: 単一スレッド
+        unsafe { COW_COPIES += 1 }
+        true
+    }
+
+    /// [a, a + n) に親が書く前に、コピーオンライトで書けなくしているものを自分だけのものにする
+    fn own(&mut self, a: u64, n: u64) -> bool {
+        if self.cow_ro == 0 || n == 0 { return true }
+        let mut k = 0usize
+        while k < self.maps.len() {
+            let m = &self.maps[k]
+            if m.ro && m.va < a + n && a < m.va + (1u64 << m.bits) {
+                if !self.cow_break(k) { return false }
+            }
+            k += 1
+        }
+        true
+    }
+
+    /// 番地 a を含む写した Frame
+    fn map_of(&self, a: u64) -> Option[usize] {
+        let mut k = 0usize
+        while k < self.maps.len() { let m = &self.maps[k]; if a >= m.va && a < m.va + (1u64 << m.bits) { return Some(k) }; k += 1 }
+        None
+    }
+
+    /// 終わる・execve で区画を譲る前に：分け合っている組から抜ける（自分の複製は消す。元のケイパビリティは区画の片付けで）
+    pub fn cow_leave(&mut self) {
+        let mut k = 0usize
+        while k < self.maps.len() {
+            let g = self.maps[k].cow
+            if g != 0 {
+                let frame = self.maps[k].frame
+                let _ = inv.frame_unmap(frame)
+                let _ = inv.frame_unmap(self.maps[k].win)
+                let _ = inv.delete(server.S_CNODE, self.maps[k].win)
+                if frame != cow_grp(g).frame { let _ = inv.delete(server.S_CNODE, frame) }
+                self.maps[k].cow = 0
+                if self.maps[k].ro { self.maps[k].ro = false; self.cow_ro -= 1 }
+                cow_leave_grp(g)
+            }
+            k += 1
+        }
     }
 
     /// [a, e) を写した範囲から外す（窓を外したページ）
@@ -811,9 +997,10 @@ impl Proc {
         Some(out)
     }
 
-    fn wr(&self, a: u64, d: &[]u8) -> bool {
+    fn wr(&mut self, a: u64, d: &[]u8) -> bool {
         if d.is_empty() { return true }
         if !self.ok(a, d.len() as u64) { return false }
+        if !self.own(a, d.len() as u64) { return false }
         // SAFETY: 同上
         unsafe { std.intrinsics.copy_nonoverlapping(d.as_ptr(), (self.mirror + a) as *mut u8, d.len()) }
         true
@@ -826,8 +1013,8 @@ impl Proc {
         while k < 8 { v = v | ((b[k] as u64) << (8 * k as u64)); k += 1 }
         Some(v)
     }
-    fn wr64(&self, a: u64, v: u64) -> bool { self.wr(a, &le64(v)) }
-    fn wr32(&self, a: u64, v: u32) -> bool { self.wr(a, &[v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]) }
+    fn wr64(&mut self, a: u64, v: u64) -> bool { self.wr(a, &le64(v)) }
+    fn wr32(&mut self, a: u64, v: u32) -> bool { self.wr(a, &[v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]) }
     fn rd32(&self, a: u64) -> Option[u32] { let v = self.rd(a, 4)?; Some((v[0] as u32) | ((v[1] as u32) << 8) | ((v[2] as u32) << 16) | ((v[3] as u32) << 24)) }
     /// NUL で終わる文字列（最大 4096 バイト）
     fn cstr(&self, a: u64) -> Option[String] {
@@ -878,7 +1065,7 @@ impl Proc {
         Some(sp)
     }
 
-    fn push_str(&self, sp: &mut u64, s: &[]u8) -> u64 {
+    fn push_str(&mut self, sp: &mut u64, s: &[]u8) -> u64 {
         *sp -= (s.len() + 1) as u64
         let a = *sp
         let _ = self.wr(a, s)
@@ -896,18 +1083,19 @@ impl Proc {
                 if self.frames_left == 0 { return false }
                 let f = self.b.make(kura_abi.OBJ_FRAME, 21)
                 self.b.map(f, self.vs, blk, kura_abi.MAP_RW)
-                if !self.b.ok || !self.mirror_map(f, blk) { self.b.ok = true; return false }
+                let w = if self.b.ok { self.mirror_slot(f, blk) } else { 0 }
+                if w == 0 { self.b.ok = true; return false }
                 self.frames_left -= 1
                 self.add_range(blk, blk + BLOCK)
-                self.maps.push((blk, 21, kura_abi.MAP_RW))
+                self.maps.push(Mp { va: blk, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false })
             }
             blk += BLOCK
         }
         true
     }
 
-    fn zero(&self, a: u64, n: u64) {
-        if n == 0 || !self.ok(a, n) { return }
+    fn zero(&mut self, a: u64, n: u64) {
+        if n == 0 || !self.ok(a, n) || !self.own(a, n) { return }
         // SAFETY: 写した範囲
         let d = unsafe { std.intrinsics.slice_from_raw_parts_mut((self.mirror + a) as *mut u8, n as usize) }
         let mut k = 0usize
@@ -927,7 +1115,7 @@ impl Proc {
     }
 
     /// [a, a + n) のうち、裏付けのあるブロックの部分だけを 0 にする
-    fn zero_backed(&self, a: u64, n: u64) {
+    fn zero_backed(&mut self, a: u64, n: u64) {
         let e = a + n
         let mut x = a
         while x < e {
@@ -1340,7 +1528,7 @@ impl Proc {
     }
 
     /// struct sockaddr を書く（lenp の大きさまで、lenp に本当の大きさ）
-    fn put_sockaddr(&self, a: u64, lenp: u64, ip: [16]u8, port: u16, v6: bool) {
+    fn put_sockaddr(&mut self, a: u64, lenp: u64, ip: [16]u8, port: u16, v6: bool) {
         if a == 0 || lenp == 0 { return }
         let mut b = Vec.new()
         if v6 {
@@ -1634,7 +1822,23 @@ impl Proc {
         let mut fds = Vec.new()
         for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
         let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: self.pid }
-        let src = ForkSrc { maps: self.maps.clone(), mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
+        // 写した Frame を子と分け合う：組を作り、書ける写像は読むだけに写し直す
+        let mut shared = Vec.new()
+        let mut k = 0usize
+        while k < self.maps.len() {
+            if self.maps[k].cow == 0 { self.maps[k].cow = cow_new(self.maps[k].frame, self.b.part) }
+            if self.maps[k].perm == kura_abi.MAP_RW && !self.maps[k].ro {
+                let _ = inv.frame_unmap(self.maps[k].frame)
+                self.b.map(self.maps[k].frame, self.vs, self.maps[k].va, kura_abi.MAP_R)
+                if !self.b.ok { self.b.ok = true; let _ = inv.tcb_resume(ptcb); return Act.Exit(128 + SIGSEGV as i32) }
+                self.maps[k].ro = true
+                self.cow_ro += 1
+            }
+            let m = &self.maps[k]
+            shared.push((m.va, m.bits, m.perm, m.cow))
+            k += 1
+        }
+        let src = ForkSrc { maps: shared, mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
             mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
             mask: self.th[c].mask, fs: if flags & 0x80000 != 0 { tls } else { self.th[c].fs_base }, ctx: cctx,
             settid: if flags & 0x1000000 != 0 { ctid } else { 0 }, clear_tid: if flags & 0x200000 != 0 { ctid } else { 0 },
@@ -1767,6 +1971,7 @@ impl Proc {
             let mut k = 0usize
             while k < self.th.len() { if self.th[k].alive { let _ = inv.tcb_suspend(self.th[k].tcb); self.th[k].alive = false }; k += 1 }
             self.close_all(proxy)
+            self.cow_leave()
             kura_rt.spawn.release(&mut self.b)
             self.released = true
             self.execd = pid
@@ -2416,7 +2621,8 @@ impl Proc {
         let on = self.th[c].ss_size != 0 && rsp > self.th[c].ss_sp && rsp <= self.th[c].ss_sp + self.th[c].ss_size
         if old != 0 {
             let fl: u64 = if self.th[c].ss_size == 0 { 2 } else if on { 1 } else { 0 }
-            if !(self.wr64(old, self.th[c].ss_sp) && self.wr64(old + 8, fl) && self.wr64(old + 16, self.th[c].ss_size)) { return -EFAULT }
+            let (ssp, ssz) = (self.th[c].ss_sp, self.th[c].ss_size)
+            if !(self.wr64(old, ssp) && self.wr64(old + 8, fl) && self.wr64(old + 16, ssz)) { return -EFAULT }
         }
         if ss != 0 {
             if on { return -EPERM }
@@ -2666,6 +2872,24 @@ impl Proc {
     /// 止めている・無視している・handler がないなら、そのシグナルで終わる（Exit）
     pub fn fault(&mut self, c: usize, label: u64, addr: u64, err: u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
         self.cur = c
+        // コピーオンライト：書けなくしている写像への書込みなら写して、同じ命令からやり直す。
+        // ほかのスレッドが先に写した（いまは書ける）ときもそのままやり直す
+        if label == kura_abi.L_FAULT_PAGE && err & 2 != 0 {
+            match self.map_of(addr) {
+                Some(k) => if self.maps[k].perm == kura_abi.MAP_RW {
+                    if self.maps[k].ro && !self.cow_break(k) {
+                        io.puts("kura_rt: linux: out of memory for a copy-on-write page\n")
+                        self.close_all(proxy)
+                        return Act.Exit(128 + 9)
+                    }
+                    let tcb = self.th[c].tcb
+                    self.stop(c)
+                    if inv.tcb_resume(tcb) != kura_abi.OK { self.close_all(proxy); return Act.Exit(128 + SIGSEGV as i32) }
+                    return Act.Gone
+                },
+                None => {}
+            }
+        }
         let (sig, code) = if label == kura_abi.L_FAULT_INVALID_OP { (SIGILL, 2i64) } else if label == kura_abi.L_FAULT_DIVIDE { (SIGFPE, 1i64) }
             else if label == kura_abi.L_FAULT_PAGE { (SIGSEGV, if err & 1 != 0 { 2i64 } else { 1i64 }) } else { (SIGSEGV, SI_KERNEL) }
         let h = self.sa[sig as usize][0]
@@ -2975,7 +3199,7 @@ impl Proc {
                     self.th[c].fs_base = a1
                     return Act.Ret(0)
                 }
-                if a0 == 0x1003 { return Act.Ret(if self.wr64(a1, self.th[self.cur].fs_base) { 0 } else { -EFAULT }) }
+                if a0 == 0x1003 { let fsb = self.th[self.cur].fs_base; return Act.Ret(if self.wr64(a1, fsb) { 0 } else { -EFAULT }) }
                 Act.Ret(-EINVAL)
             }
             202 => self.sys_futex(a0, a1, a2, a3, a4, mr[6]),
@@ -3126,7 +3350,7 @@ impl Proc {
         }
     }
 
-    fn fstat(&self, fd: u64, buf: u64) -> i64 {
+    fn fstat(&mut self, fd: u64, buf: u64) -> i64 {
         let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
         let f = &self.fds[i]
         let b = if f.kind == K_FILE { self.stat_buf(f.path.as_str(), K_FILE, f.data.len() as u64) } else if f.kind == K_DIR { self.stat_buf(f.path.as_str(), K_DIR, 4096) } else { self.stat_buf("", f.kind, 0) }
