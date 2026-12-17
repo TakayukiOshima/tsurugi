@@ -4,6 +4,12 @@
 //! Linux 版の試作では、Kura のケーパビリティの代わりに次で隔離する：環境変数を空にして必要なものだけ渡す、作業ディレクトリを
 //! アプリ専用領域にする、外部通信の権限がなければネットワーク名前空間を分ける（unshare が使える場合）、時間の上限。
 //! 承認済みの権限に対応するものだけを渡す（利用者ファイルの場所、通知口など）。
+//!
+//! ホットリロード（EDIT-07）：改修を反映・切り戻ししたとき、アプリを止めずに新しい版へ切り替える。ビルドした実行ファイルは版ごとに
+//! `bin/<アプリ>/` へ移して置き（ビルドし直しても、動いている呼出しの実行ファイルは書き換わらない）、動いている呼出しは前の版のまま終え、
+//! 順番待ちのものとこれからの呼出しは新しい版で動かす（呼出しの準備は起動するときに行う）。データの場所はそのまま引き継ぐ。
+//! 新しい版に操作 `on_reload(from: String)` があれば、前の版の呼出しが終わってから、ほかの呼出しより先に 1 回だけ呼ぶ（データの移行など）。
+//! 前の版の実行ファイルは、それを使う呼出しがなくなったら消す。
 
 use p2p_core.cbor.Cbor
 use tsumugi.common.err.{Error, io}
@@ -17,6 +23,8 @@ pub const MAX_RUNNING: usize = 8
 pub const CRASH_WINDOW_MS: u64 = 600000
 pub const CRASH_LIMIT: usize = 3
 pub const RECENT_UPDATE_MS: u64 = 86400000
+/// 版を切り替えたときに新しい版で 1 回だけ呼ぶ操作（あれば）
+pub const RELOAD_OP: &str = "on_reload"
 
 @derive(Clone, Debug)
 pub struct Installed {
@@ -68,20 +76,53 @@ pub struct Runtime {
     queue: Vec[Job]
     running: Vec[Running]
     finished: Vec[(u64, Result[Value, Error])]
+    /// 版ごとの実行ファイルを置く場所（空ならビルドした場所のまま使う）
+    pub bin_dir: String
+    /// 版の切り替えの記録（UI シェルが表示する）
+    pub reload_log: Vec[String]
+    /// 直前の install の切り替え
+    pub last_swap: Swap
 }
 
-/// 起動を待っている呼出し
+/// 起動を待っている呼出し（準備は起動するときに行うので、待っている間に版が替われば新しい版で動く）
 struct Job {
     id: u64
     app: String
-    cmd: std.process.Command
-    notify: bool
+    op: String
+    args: Vec[(String, Value)]
+    /// 版の切り替えで呼ぶ on_reload（結果は reload_log に書く）
+    reload: bool
 }
 
 /// 動いている呼出し
 struct Running {
     job: Job
     proc: std.process.Process
+    /// 起動したときの実行ファイル（前の版のものなら、終わってから消す）
+    exe: String
+    notify: bool
+}
+
+/// 版の切り替え（Runtime.install の結果）
+@derive(Clone, Debug)
+pub struct Swap {
+    /// 前の版があった
+    pub replaced: bool
+    /// 前の版のまま動いている呼出しの数
+    pub running_old: usize
+    /// 新しい版の on_reload を呼ぶ
+    pub reload_hook: bool
+}
+
+impl Swap {
+    /// 反映のメッセージに添える説明
+    pub fn describe(&self) -> String {
+        if !self.replaced { return String.new() }
+        let mut s = String.from("アプリを止めずに新しい版へ切り替えました")
+        if self.running_old > 0 { s.push_str(format("（動いている呼出し {} 件は前の版のまま終えます）", self.running_old).as_str()) }
+        if self.reload_hook { s.push_str("。新しい版の on_reload でデータを引き継ぎます") }
+        s
+    }
 }
 
 /// アプリに渡す CA の束：環境変数 TSUMUGI_TLS_CA、なければ OS の束
@@ -103,7 +144,8 @@ impl Runtime {
         // ネットワーク名前空間が使えるか（使えない環境では時間と環境の制限だけになる）
         let c = std.process.Command.new("unshare").args(&["-rn", "true"]).timeout_ms(2000)
         let ok = match c.output() { Ok(o) => o.success(), Err(_) => false }
-        Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok, next_id: 0, queue: Vec.new(), running: Vec.new(), finished: Vec.new() }
+        Runtime { apps: Vec.new(), crashes: Vec.new(), notices: Vec.new(), use_netns: ok, next_id: 0, queue: Vec.new(), running: Vec.new(), finished: Vec.new(),
+            bin_dir: String.new(), reload_log: Vec.new(), last_swap: Swap { replaced: false, running_old: 0, reload_hook: false } }
     }
 
     pub fn get(&self, name: &str) -> Option[&Installed] {
@@ -114,10 +156,68 @@ impl Runtime {
         for a in self.apps.iter_mut() { if a.name.as_str() == name { return Some(a) } }
         None
     }
-    pub fn install(&mut self, app: Installed) {
+    /// アプリを入れる。同じ名前のアプリがあれば、止めずに新しい版へ切り替える（ホットリロード、EDIT-07）
+    pub fn install(&mut self, app: Installed) -> Swap {
+        let mut app = app
+        app.exe = self.keep_version(app.name.as_str(), app.exe.as_str())
+        let mut old: Option[Installed] = None
         let mut i = 0usize
-        while i < self.apps.len() { if self.apps[i].name == app.name { let _ = self.apps.remove(i); break }; i += 1 }
+        while i < self.apps.len() { if self.apps[i].name == app.name { old = Some(self.apps.remove(i)); break }; i += 1 }
+        let name = app.name.clone()
+        let hook = app.manifest.op(RELOAD_OP).is_some()
+        let mut swap = Swap { replaced: false, running_old: 0, reload_hook: false }
+        match &old {
+            Some(o) => if o.exe != app.exe {
+                swap.replaced = true
+                for r in self.running.iter() { if r.job.app == name { swap.running_old += 1 } }
+                if hook {
+                    // 前の版の呼出しが終わってから、順番待ちのものより先に動く（同じアプリの呼出しは 1 つずつ）
+                    self.next_id += 1
+                    let from = format("{}", o.manifest.version)
+                    self.queue.insert(0, Job { id: self.next_id, app: name.clone(), op: String.from(RELOAD_OP), args: Vec.from_slice(&[(String.from("from"), Value.Text(from))]), reload: true })
+                    swap.reload_hook = true
+                }
+                self.reload_log.push(format("{}: v{} から v{} へ切り替えました（止めずに）", name, o.manifest.version, app.manifest.version))
+            },
+            None => {}
+        }
         self.apps.push(app)
+        self.gc_versions(name.as_str())
+        self.pump()
+        self.last_swap = swap.clone()
+        swap
+    }
+
+    /// ビルドした実行ファイルを版ごとの場所（bin_dir/<アプリ>/<時刻>）へ移す。移せなければ元の場所のまま
+    fn keep_version(&self, name: &str, exe: &str) -> String {
+        if self.bin_dir.is_empty() || exe.is_empty() { return String.from(exe) }
+        let dir = format("{}/{}", self.bin_dir, name)
+        if exe.starts_with(format("{}/", dir).as_str()) || !std.fs.exists(exe) { return String.from(exe) }
+        if std.fs.create_dir_all(dir.as_str()).is_err() { return String.from(exe) }
+        let mut n = std.time.unix_ms()
+        while std.fs.exists(format("{}/{}", dir, n).as_str()) { n += 1 }
+        let to = format("{}/{}", dir, n)
+        match std.fs.rename(exe, to.as_str()) { Ok(_) => to, Err(_) => String.from(exe) }
+    }
+
+    /// 使われなくなった前の版の実行ファイルを消す（いまの版と、動いている呼出しのものは残す）
+    fn gc_versions(&self, name: &str) {
+        if self.bin_dir.is_empty() { return }
+        let dir = format("{}/{}", self.bin_dir, name)
+        let cur = match self.get(name) { Some(a) => a.exe.clone(), None => String.new() }
+        let list = match std.fs.read_dir(dir.as_str()) { Ok(l) => l, Err(_) => return }
+        for e in list.iter() {
+            let p = format("{}/{}", dir, e.name)
+            if p == cur { continue }
+            let mut used = false
+            for r in self.running.iter() { if r.exe == p { used = true } }
+            if !used { let _ = std.fs.remove_file(p.as_str()) }
+        }
+    }
+
+    /// 前の版の実行ファイルがいくつ残っているか（試験用）
+    pub fn kept_versions(&self, name: &str) -> usize {
+        match std.fs.read_dir(format("{}/{}", self.bin_dir, name).as_str()) { Ok(l) => l.len(), Err(_) => 0 }
     }
     pub fn registry(&self) -> perm.Registry {
         let mut r = perm.Registry.new()
@@ -138,10 +238,11 @@ impl Runtime {
     /// 同じアプリの呼出しは順に 1 つずつ（データ領域を共有するため）、同時に動かすのは MAX_RUNNING まで。
     /// それを超える分や、OS が今は起動できない場合（Kura は子プロセス用のメモリに応じて同時に最大 4 つ）は順番待ちにする
     pub fn start(&mut self, app: &str, op: &str, args: &Vec[(String, Value)]) -> Result[u64, Error] {
-        let c = self.prepare(app, op, args)?
+        // ここで確かめておく（起動するときにもう一度準備する）
+        let _ = self.prepare(app, op, args)?
         self.next_id += 1
         let id = self.next_id
-        self.queue.push(Job { id, app: String.from(app), cmd: c, notify: self.get(app).map(|a| a.manifest.has_perm("notify")).unwrap_or(false) })
+        self.queue.push(Job { id, app: String.from(app), op: String.from(op), args: args.clone(), reload: false })
         self.pump()
         Ok(id)
     }
@@ -180,11 +281,19 @@ impl Runtime {
             let mut same = false
             for r in self.running.iter() { if r.job.app == self.queue[i].app { same = true } }
             if same { i += 1; continue }
-            match self.queue[i].cmd.start() {
-                Ok(p) => { let job = self.queue.remove(i); self.running.push(Running { job, proc: p }) }
+            // いまの版で準備する（待っている間に版が替わっていれば新しい版）
+            let (cmd, exe, notify) = {
+                let j = &self.queue[i]
+                match self.prepare(j.app.as_str(), j.op.as_str(), &j.args) {
+                    Ok(c) => { let a = self.get(j.app.as_str()).unwrap(); (c, a.exe.clone(), a.manifest.has_perm("notify")) }
+                    Err(e) => { let job = self.queue.remove(i); self.done(&job, Err(e)); continue }
+                }
+            }
+            match cmd.start() {
+                Ok(p) => { let job = self.queue.remove(i); self.running.push(Running { job, proc: p, exe: exe, notify: notify }) }
                 // OS が今は起動できない：今動いているものが終わってから
                 Err(std.process.StartError.Busy) => return,
-                Err(_) => { let job = self.queue.remove(i); self.finished.push((job.id, Err(io("cannot-start-app")))) }
+                Err(_) => { let job = self.queue.remove(i); self.done(&job, Err(io("cannot-start-app"))) }
             }
         }
     }
@@ -199,7 +308,15 @@ impl Runtime {
         let mut wait = wait_ms
         while i < self.running.len() {
             match self.running[i].proc.poll(wait) {
-                Some(out) => { let r = self.running.remove(i); let res = self.finish(&r.job, &out); self.finished.push((r.job.id, res)); any = true }
+                Some(out) => {
+                    let r = self.running.remove(i)
+                    let res = self.finish(&r.job, r.notify, &out)
+                    self.done(&r.job, res)
+                    // 前の版の実行ファイルは、使う呼出しがなくなったら消す
+                    let cur = match self.get(r.job.app.as_str()) { Some(a) => a.exe.clone(), None => String.new() }
+                    if r.exe != cur { self.gc_versions(r.job.app.as_str()) }
+                    any = true
+                }
                 None => i += 1,
             }
             wait = 0
@@ -221,7 +338,17 @@ impl Runtime {
     pub fn busy(&self) -> bool { !self.running.is_empty() || !self.queue.is_empty() }
     pub fn running_count(&self) -> usize { self.running.len() }
 
-    fn finish(&mut self, job: &Job, out: &std.process.Output) -> Result[Value, Error] {
+    /// 終わった呼出しの結果を置く（on_reload の結果は reload_log に書く）
+    fn done(&mut self, job: &Job, res: Result[Value, Error]) {
+        if job.reload {
+            match res {
+                Ok(v) => self.reload_log.push(format("{}: on_reload → {}", job.app, v.show())),
+                Err(e) => self.reload_log.push(format("{}: on_reload が失敗しました（{}）", job.app, e)),
+            }
+        } else { self.finished.push((job.id, res)) }
+    }
+
+    fn finish(&mut self, job: &Job, notify: bool, out: &std.process.Output) -> Result[Value, Error] {
         let text = String.from_utf8_lossy(out.stdout.as_slice())
         let mut result: Option[Result[Value, Error]] = None
         for line in text.lines() {
@@ -230,7 +357,7 @@ impl Runtime {
                 result = Some(Ok(v))
             } else if line.starts_with("TSUMUGI-ERROR ") {
                 result = Some(Err(Error.new(tsumugi.common.err.Class.Perm, line.slice(14, line.len()))))
-            } else if line.starts_with("TSUMUGI-NOTIFY ") && job.notify {
+            } else if line.starts_with("TSUMUGI-NOTIFY ") && notify {
                 self.notices.push((job.app.clone(), String.from(line.slice(15, line.len()))))
             }
         }
@@ -358,4 +485,76 @@ fn dispatch_code_generation() {
     assert(result_ok_type("Result[Vec[String],AppError]").as_str() == "Vec[String]")
     let v = from_cbor(&to_cbor(&Value.List(Vec.from_slice(&[Value.Int(-3), Value.Text(String.from("x"))]))))
     assert(v.show().as_str() == "[-3, \"x\"]")
+}
+
+/// 試験用のアプリ（シェルスクリプト）：TSUMUGI_OP が on_reload なら引数をデータの場所に書き、ほかは少し待ってから版の文字列を返す
+fn script_app(path: &str, ver: &str, wait: &str) {
+    // 版の文字列（"v1" など 2 文字）の CBOR は 0x62 ‖ 2 バイト
+    let hex = p2p_core.crypto.hex(Cbor.Text(String.from(ver)).encode().as_slice())
+    let body = format("#!/bin/sh\nif [ \"$TSUMUGI_OP\" = on_reload ]; then echo \"$TSUMUGI_ARGS\" >> \"$TSUMUGI_DATA/reloads\"; ls \"$TSUMUGI_DATA\" > /dev/null; echo TSUMUGI-RESULT {}; exit 0; fi\nsleep {}\necho \"{}\" >> \"$TSUMUGI_DATA/calls\"\necho TSUMUGI-RESULT {}\n", hex, wait, ver, hex)
+    std.fs.write(path, body.as_str()).unwrap()
+    let _ = std.process.Command.new("chmod").args(&["755", path]).output()
+}
+
+fn test_manifest(ver: &str, reload: bool) -> Manifest {
+    let mut m = Manifest { name: String.from("t"), version: String.from(ver), license: String.from("MIT"), description: String.new(),
+        package: String.from("t"), permissions: Vec.new(), operations: Vec.new(), uses: Vec.new(), unsafe_blocks: 0 }
+    m.operations.push(tsumugi.core.perm.OpDecl { name: String.from("get"), desc: String.new(), risk: String.from("normal"), undo: None, params: Vec.new(), returns: String.from("Result[String,String]") })
+    if reload {
+        m.operations.push(tsumugi.core.perm.OpDecl { name: String.from(RELOAD_OP), desc: String.new(), risk: String.from("normal"), undo: None,
+            params: Vec.from_slice(&[(String.from("from"), String.from("String"))]), returns: String.from("Result[String,String]") })
+    }
+    m
+}
+
+@test
+fn hot_reload_keeps_running_calls_on_the_old_version() {
+    let home = format("/tmp/tsumugi-hot-{}", std.time.unix_ms())
+    let _ = std.fs.create_dir_all(format("{}/build", home).as_str())
+    let mut rt = Runtime.new()
+    rt.use_netns = false
+    rt.bin_dir = format("{}/bin", home)
+    let exe = format("{}/build/t", home)
+    let data = format("{}/data/t", home)
+    // 版 1 を入れる：実行ファイルは bin/t/ へ移る
+    script_app(exe.as_str(), "v1", "1")
+    let s1 = rt.install(Installed { name: String.from("t"), repo_dir: String.new(), exe: exe.clone(), manifest: test_manifest("1", false), data_dir: data.clone(),
+        granted: Vec.new(), user_dir: String.new(), updated_ms: 0, stopped: false })
+    assert(!s1.replaced && !std.fs.exists(exe.as_str()) && rt.get("t").unwrap().exe.starts_with(format("{}/bin/t/", home).as_str()))
+    // 呼出し a は版 1 で動き始め、b は順番待ち（同じアプリの呼出しは 1 つずつ）
+    let a = rt.start("t", "get", &Vec.new()).unwrap()
+    let b = rt.start("t", "get", &Vec.new()).unwrap()
+    assert(rt.running_count() == 1)
+    // 同じ場所にビルドし直した版 2（on_reload あり）を入れる：止めずに切り替わる
+    script_app(exe.as_str(), "v2", "0")
+    let s2 = rt.install(Installed { name: String.from("t"), repo_dir: String.new(), exe: exe.clone(), manifest: test_manifest("2", true), data_dir: data.clone(),
+        granted: Vec.new(), user_dir: String.new(), updated_ms: 0, stopped: false })
+    assert(s2.replaced && s2.running_old == 1 && s2.reload_hook && s2.describe().contains("止めずに"))
+    // 前の版の実行ファイルは a が動いている間は残る
+    assert(rt.kept_versions("t") == 2)
+    let c = rt.start("t", "get", &Vec.new()).unwrap()
+    let mut ra: Option[Result[Value, Error]] = None
+    let mut rb: Option[Result[Value, Error]] = None
+    let mut rc: Option[Result[Value, Error]] = None
+    let t0 = std.time.unix_ms()
+    while (ra.is_none() || rb.is_none() || rc.is_none()) && std.time.unix_ms() < t0 + 20000 {
+        rt.poll(50)
+        if ra.is_none() { ra = rt.take(a) }
+        if rb.is_none() { rb = rt.take(b) }
+        if rc.is_none() { rc = rt.take(c) }
+    }
+    // a は前の版、待っていた b と後から来た c は新しい版
+    assert(ra.unwrap().unwrap().show().as_str() == "\"v1\"")
+    assert(rb.unwrap().unwrap().show().as_str() == "\"v2\"")
+    assert(rc.unwrap().unwrap().show().as_str() == "\"v2\"")
+    // on_reload は a が終わってから、b より先に 1 回だけ（データの場所はそのまま）
+    let calls = std.fs.read_to_string(format("{}/calls", data).as_str()).unwrap()
+    assert(calls.as_str() == "v1\nv2\nv2\n")
+    let reloads = std.fs.read_to_string(format("{}/reloads", data).as_str()).unwrap()
+    assert(reloads.lines().count() == 1)
+    let log = tsumugi.common.err.join(&rt.reload_log, "\n")
+    assert(log.contains("v1 から v2 へ切り替えました") && log.contains("on_reload →"))
+    // 前の版の実行ファイルは使われなくなったので消えている
+    assert(rt.kept_versions("t") == 1)
+    let _ = std.fs.remove_dir_all(home.as_str())
 }

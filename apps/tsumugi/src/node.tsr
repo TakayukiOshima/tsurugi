@@ -215,6 +215,8 @@ impl Node {
             stage_server: None, stage_on: match std.env.var("TSUMUGI_STAGE") { Some(v) => v.as_str() != "0", None => true }, stage_next_ms: std.time.unix_ms() + 2000 + crypto.random_below(3000), stage_range: None, stage_busy: false, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, first_conn_ms: 0, join_lookups: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
         n.spawn_ok = !n.tc_ok && tsumugi.core.kura.can_spawn()
+        // 版ごとの実行ファイルの置き場（ホットリロード、EDIT-07）
+        n.rt.bin_dir = format("{}/bin", home)
         n.load_apps()
         match std.fs.read(n.scores_file().as_str()) { Ok(b) => n.sched.load_scores(b.as_slice()), Err(_) => {} }
         Ok(n)
@@ -491,7 +493,7 @@ impl Node {
                 let head = r.head().unwrap()
                 let _ = self.build_and_install(name.as_str(), &r, &head)?
                 self.grant_added(name.as_str(), &card)
-                Ok(format("{} を反映しました（切り戻し用のタグ {}）", card.work_id, tag))
+                Ok(format("{} を反映しました（切り戻し用のタグ {}）{}", card.work_id, tag, swap_note(&self.rt.last_swap)))
             }
             Applied.Conflict(mc) => {
                 let mut mc = mc
@@ -559,14 +561,14 @@ impl Node {
         let head = r.head().unwrap()
         let _ = self.build_and_install(name.as_str(), &r, &head)?
         self.grant_added(name.as_str(), &mc.change)
-        Ok(format("{} を反映しました（{}で衝突を解消、切り戻し用のタグ {}）", mc.change.work_id, if choice == "ai" { "AI の解消案" } else if choice == "main" { "現在の版を優先" } else { "この変更を優先" }, tag))
+        Ok(format("{} を反映しました（{}で衝突を解消、切り戻し用のタグ {}）{}", mc.change.work_id, if choice == "ai" { "AI の解消案" } else if choice == "main" { "現在の版を優先" } else { "この変更を優先" }, tag, swap_note(&self.rt.last_swap)))
     }
 
     pub fn rollback_app(&mut self, name: &str) -> Result[String, Error] {
         let r = Repo.open(self.repo_dir(name).as_str())?
         let h = pipeline.rollback(&r, &self.id)?
         let _ = self.build_and_install(name, &r, &h)?
-        Ok(format("{} を直前の版に戻しました", name))
+        Ok(format("{} を直前の版に戻しました{}", name, swap_note(&self.rt.last_swap)))
     }
 
     // ---------------- ビルドと改修の委譲 ----------------
@@ -1114,6 +1116,7 @@ impl Node {
         let _ = self.peers.purge_expired(now)
         if self.ranking() { self.rank_tick() }
         for n in std.mem.replace(&mut self.rt.notices, Vec.new()).into_iter() { self.say(format("[notify] {}: {}", n.0, n.1)) }
+        for l in std.mem.replace(&mut self.rt.reload_log, Vec.new()).into_iter() { self.say(format("[reload] {}", l)) }
         // テンソル並列で組んだノードが答えず、自分だけで計算し直したとき
         let note = match &mut self.backend { Backend.Llm(m) => m.list[0].tp_note.take(), _ => None }
         match note { Some(n) => self.say(format("[ai] テンソル並列で組んだノードが答えないため、自分だけで計算し直しました（{}）", n)), None => {} }
@@ -1422,3 +1425,6 @@ pub fn last_lines(s: &str, n: usize) -> String {
     while i < v.len() { out.push_str(v[i]); out.push('\n'); i += 1 }
     out
 }
+
+/// 反映・切り戻しのメッセージに添える、版の切り替えの説明（EDIT-07）
+fn swap_note(s: &tsumugi.shell.apps.Swap) -> String { if s.replaced { format("。{}", s.describe()) } else { String.new() } }

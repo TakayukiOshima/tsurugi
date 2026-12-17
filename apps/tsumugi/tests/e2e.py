@@ -154,7 +154,9 @@ def scenario_edit(tmp):
         a.expect(r"\[card\] │ M src/main.tsr")
         a.expect(r"\[card\] │ テスト: 成功")
         a.ask("/diff", r"\[diff\] \+pub fn count_notes\(\) -> u64 \{")
-        a.ask("/apply", r"\[ok\] .* を反映しました（切り戻し用のタグ pre-", 600)
+        # ホットリロード（EDIT-07）：止めずに新しい版へ切り替わる
+        a.ask("/apply", r"\[ok\] .* を反映しました（切り戻し用のタグ pre-.*アプリを止めずに新しい版へ切り替えました", 600)
+        a.expect(r"\[reload\] memo: v.* から v.* へ切り替えました（止めずに）")
         a.ask("/call memo.add_note(text=\"x\")", r"\[ok\] .* => 1")
         a.ask("/call memo.count_notes()", r"\[ok\] memo\.count_notes\(\) => 1")
         a.ask("/history memo", r"\[log\] \w+ AI AI: メモの件数を返す操作を足して 「メモの件数を返す操作を足して」")
@@ -164,7 +166,7 @@ def scenario_edit(tmp):
             ("__merge__", "=== FILE src/main.tsr\n" + main + LAST_EXTRA + "=== END"),
         ])
         a.ask("/edit memo 最後のメモを返す操作を足して", r"\[card\] ┌ 変更確認 .*（1 回目で成功=true）", 600)
-        a.ask("/rollback memo", r"\[ok\] memo を直前の版に戻しました", 600)
+        a.ask("/rollback memo", r"\[ok\] memo を直前の版に戻しました。アプリを止めずに新しい版へ切り替えました", 600)
         a.ask("/call memo.count_notes()", r"\[err\] R1: memo に操作 count_notes はありません")
         a.ask("/apply", r"\[err\] VCS:merge-conflict", 600)
         a.expect(r"\[card\] ┌ 衝突の確認")
