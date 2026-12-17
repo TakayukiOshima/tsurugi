@@ -7,6 +7,7 @@
   python3 kura/tools/kura.py test-unsigned    # 改ざんした initrd で起動し、ブートローダが拒否することを確かめる（T-09）
   python3 kura/tools/kura.py verity           # initrd のファイルを署名の後で書き換え、読むときにハッシュ木で見つかることを確かめる（SR-08）
   python3 kura/tools/kura.py smoke            # kura_rt（標準ライブラリのランタイム）と p2p-core の動作確認
+  python3 kura/tools/kura.py nginx            # Linux の nginx（静的リンク、マスタとワーカ）を動かし、ホストから HTTP で確かめて測る（T-12）
   python3 kura/tools/kura.py esp              # OS の更新を ESP に書く：A 面の Kura が B 面に版 2 を書き、次の起動で B 面が動く
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
   python3 kura/tools/kura.py ab               # TPM（swtpm）：A 面・B 面の更新、巻き戻しの拒否、確認されない更新からの復帰、計測ブート
@@ -58,12 +59,152 @@ PROFILES = {
               # virtio-net と virtio-blk を両方付ける（DMA の領域と子プロセスのページ表が同じ Untyped から取れることも確かめる）
               # IPv6 の接頭辞はルータ広告（RA）で届く（既定の fec0:: と違うものにして、RA で決まったことを確かめる）
               ["-netdev", "user,id=n0,ipv6-prefix=fd00:6b75:7261::,ipv6-prefixlen=64", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
+    # nginx（T-12）：Linux の nginx（静的リンク）をマスタとワーカで動かし、ホストから QEMU の転送（127.0.0.1:18080 → 8080）で要求する
+    "nginx": (BASE + [("rtsmoke.elf", "apps/rtsmoke")],
+              [("policy.toml", "profiles/nginx/policy.toml"), ("rtsmoke.env", "profiles/nginx/rtsmoke.env"), ("rootfs/etc/nginx.conf", "profiles/nginx/nginx.conf")], 1024,
+              ["-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:18080-:8080", "-device", "virtio-net-pci,netdev=n0," + VIRTIO]),
 }
 PROFILE = "test"
 # Linux 互換レイヤ（FR-25）の試験用の Linux の静的な ELF（tests/linux/*.c を gcc -static でビルドする。gcc がなければ入れない）
 LINUX_TESTS = ["lxtest"]
 # 動的リンクの Linux のプログラムが使う ld.so と共有ライブラリ（x86-64 の Debian・Ubuntu の配置）
 LINUX_LIBS = ["/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/libc.so.6", "/lib/x86_64-linux-gnu/libm.so.6"]
+
+
+# nginx（T-12）：GitHub の公式の鏡から取り、静的にリンクしてビルドする（rewrite・gzip・PCRE なし）
+NGINX_TAG = "release-1.27.5"
+
+
+def nginx_bin():
+    dst = os.path.join(BUILD, "nginx-" + NGINX_TAG)
+    if os.path.exists(dst):
+        return dst
+    src = os.path.join(BUILD, "nginx-src")
+    if not os.path.exists(os.path.join(src, "auto", "configure")):
+        shutil.rmtree(src, ignore_errors=True)
+        sh(["git", "clone", "-q", "--depth", "1", "-b", NGINX_TAG, "https://github.com/nginx/nginx", src])
+    sh(["./auto/configure", "--prefix=/lx/ngx", "--without-http_rewrite_module", "--without-http_gzip_module", "--without-pcre",
+        "--with-cc-opt=-O2 -static", "--with-ld-opt=-static"], cwd=src, quiet=True)
+    sh(["make", "-j8"], cwd=src, quiet=True)
+    shutil.copy(os.path.join(src, "objs", "nginx"), dst)
+    return dst
+
+
+def nginx_test():
+    """nginx（T-12）を Kura で動かし、ホストから HTTP/1.1 で確かめて測る。(合否, 出力)"""
+    import http.client
+    import threading
+    p = subprocess.Popen(qemu_cmd(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    out = bytearray()
+
+    def reader():
+        while True:
+            b = p.stdout.read1(4096)
+            if not b:
+                break
+            out.extend(b)
+            sys.stdout.write(b.decode("utf-8", "replace").replace("\x1b", ""))
+            sys.stdout.flush()
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    results = []
+
+    def check(name, ok):
+        results.append(ok)
+        print("\nkura: nginx %s %s" % ("PASS" if ok else "FAIL", name), flush=True)
+
+    def get(conn, path, method="GET"):
+        conn.request(method, path)
+        r = conn.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    big = bytes(((i * 7 + 3) & 255) for i in range(1048576))
+    page = b"<h1>nginx on Kura</h1>\n"
+    try:
+        t0 = time.time()
+        while b"RTSMOKE: nginx running" not in out and time.time() - t0 < 300 and p.poll() is None:
+            time.sleep(0.5)
+        check("master and worker processes started", b"RTSMOKE: nginx running with 2 processes" in out)
+        c = None
+        for _ in range(60):
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=20)
+                st, hd, body = get(c, "/index.html")
+                break
+            except Exception:
+                c = None
+                time.sleep(1)
+        if c is None:
+            check("first request", False)
+            return False, out.decode("utf-8", "replace")
+        check("GET /index.html", st == 200 and body == page and hd.get("Server", "").startswith("nginx"))
+        st, hd, body = get(c, "/big.bin")
+        check("GET /big.bin (1 MiB, sendfile)", st == 200 and body == big)
+        st, hd, body = get(c, "/big.bin", "HEAD")
+        check("HEAD /big.bin", st == 200 and hd.get("Content-Length") == "1048576" and body == b"")
+        st, _, _ = get(c, "/missing")
+        check("GET /missing is 404", st == 404)
+        # 1 つの接続で続けて要求する（keep-alive）
+        n = 300
+        t1 = time.time()
+        ok = True
+        for _ in range(n):
+            st, _, body = get(c, "/index.html")
+            ok = ok and st == 200 and body == page
+        rps1 = n / (time.time() - t1)
+        check("%d keep-alive requests" % n, ok)
+        # 4 つの接続で並行に
+        errs = []
+
+        def worker(k):
+            try:
+                cc = http.client.HTTPConnection("127.0.0.1", 18080, timeout=30)
+                for _ in range(100):
+                    s2, _, b2 = get(cc, "/index.html")
+                    if s2 != 200 or b2 != page:
+                        errs.append(k)
+                cc.close()
+            except Exception as e:
+                errs.append(str(e))
+        t2 = time.time()
+        ths = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+        for x in ths:
+            x.start()
+        for x in ths:
+            x.join()
+        rps4 = 400 / (time.time() - t2)
+        check("4 concurrent connections x 100 requests", not errs)
+        # 接続ごとに 1 要求（accept の繰り返し）
+        t3 = time.time()
+        ok = True
+        for _ in range(50):
+            cc = http.client.HTTPConnection("127.0.0.1", 18080, timeout=20)
+            s3, _, _ = get(cc, "/index.html")
+            ok = ok and s3 == 200
+            cc.close()
+        per = (time.time() - t3) / 50 * 1000
+        check("50 new connections", ok)
+        # 大きなファイルの転送
+        t4 = time.time()
+        ok = True
+        for _ in range(8):
+            s4, _, b4 = get(c, "/big.bin")
+            ok = ok and s4 == 200 and b4 == big
+        mbs = 8 * 1.048576 / (time.time() - t4)
+        check("8 x 1 MiB transfers", ok)
+        c.close()
+        print("\nkura: nginx T-12 measured: keep-alive %.0f req/s, 4 connections %.0f req/s, new connection %.1f ms each, 1 MiB transfers %.1f MB/s" %
+              (rps1, rps4, per, mbs), flush=True)
+    except Exception as e:
+        check("requests (%s)" % e, False)
+    finally:
+        p.kill()
+        p.wait()
+        t.join(timeout=5)
+    text = re.sub(r"audit: #\d+[^\n]*\n", "", out.decode("utf-8", "replace"))
+    unsupported = "kura_rt: linux: unsupported syscall" in text
+    if unsupported:
+        print("kura: nginx used an unsupported syscall")
+    return bool(results) and all(results) and not unsupported, text
 
 
 def linux_test_bins():
@@ -232,6 +373,8 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_fil
         files.append((name, open(binary, "rb").read()))
     if PROFILE == "smoke":
         extra = list(extra) + linux_test_bins()
+    if PROFILE == "nginx":
+        files.append(("rootfs/bin/nginx", open(nginx_bin(), "rb").read()))
     files.append(("pcrkey.pub", pcr_key().public_key().public_numbers().n.to_bytes(256, "big")))
     for name, p in extra:
         data = open(os.path.join(KURA, p), "rb").read()
@@ -918,6 +1061,13 @@ def main():
         # SR-10：ディスクの鍵を秘密の Frame に置いた
         ok = ok and "kura_rt: disk key kept in the secret area" in out
         print("\nkura: kura_rt smoke test", "PASSED" if ok else "FAILED")
+        sys.exit(0 if ok else 1)
+    elif cmd == "nginx":
+        # T-12：Linux の nginx（マスタとワーカ、epoll・sendfile・socketpair・eventfd）をホストから要求して測る
+        PROFILE = "nginx"
+        build()
+        ok, _ = nginx_test()
+        print("\nkura: nginx test", "PASSED" if ok else "FAILED")
         sys.exit(0 if ok else 1)
     elif cmd == "multi":
         # デバイスサーバの利用者が 2 つ：MAC の振り分け・中での切り替え・ディスクと TPM は利用者 0 だけ・送り元の偽装を捨てる

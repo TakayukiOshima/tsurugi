@@ -106,6 +106,8 @@ const SI_KERNEL: i64 = 0x80
 const SI_TKILL: i64 = -6
 const ENOTEMPTY: i64 = 39
 const ENOTSOCK: i64 = 88
+const EMSGSIZE: i64 = 90
+const EOPNOTSUPP: i64 = 95
 const EAFNOSUPPORT: i64 = 97
 const EADDRINUSE: i64 = 98
 const ECONNRESET: i64 = 104
@@ -126,6 +128,8 @@ const K_RANDOM: u8 = 9
 const K_PIPE: u8 = 10
 /// io_uring（pfd は Proc.urs の番号）
 const K_URING: u8 = 11
+/// eventfd（数は F.pos）
+const K_EVENTFD: u8 = 12
 const ETIME: i64 = 62
 const ECANCELED: i64 = 125
 /// io_uring のリングの配置（io_uring_params の sq_off・cq_off で知らせる。SQ と CQ は 1 つの写像）
@@ -170,14 +174,16 @@ struct F {
     ep: Vec[(i32, u32, u64)]
     /// execve で閉じる（O_CLOEXEC・FD_CLOEXEC）
     cloexec: bool
+    /// socketpair の端：書くほうのパイプ（読むほうは pfd。-1 はふつうのパイプ）
+    pw: i32
 }
 
 fn f_new(kind: u8) -> F {
-    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new(), cloexec: false }
+    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new(), cloexec: false, pw: -1 }
 }
 
 fn f_copy(f: &F) -> F {
-    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone(), cloexec: f.cloexec }
+    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone(), cloexec: f.cloexec, pw: f.pw }
 }
 
 // ---------------- パイプ（プロセスをまたぐ。親のランタイムの中に 1 つの表） ----------------
@@ -210,6 +216,50 @@ fn pipe_ref(f: &F, d: i64) {
     let p = &mut ps.v[i]
     if f.write { p.writers = (p.writers as i64 + d) as u64 } else { p.readers = (p.readers as i64 + d) as u64 }
     if p.readers == 0 && p.writers == 0 { p.buf = Vec.new() }
+    if f.pw >= 0 && (f.pw as usize) < ps.v.len() {
+        let q = &mut ps.v[f.pw as usize]
+        q.writers = (q.writers as i64 + d) as u64
+        if q.readers == 0 && q.writers == 0 { q.buf = Vec.new() }
+    }
+}
+
+// ---------------- プロセスをまたぐソケット（fork で受け継いだもの） ----------------
+//
+// 親のソケット（kura_rt.sock の fd）は、それを持つプロセスの数を数える（表にないものは 1）。fork で子にも渡し、
+// どのプロセスも閉じたところで親のソケットを閉じる
+
+struct SockRefs { v: Vec[(i32, u64)] }
+static mut SOCK_REFS: u64 = 0
+
+fn sock_refs() -> &'static mut SockRefs {
+    // SAFETY: 単一スレッド。初回に作る
+    unsafe {
+        if SOCK_REFS == 0 { SOCK_REFS = std.boxed.Box.into_raw(std.boxed.Box.new(SockRefs { v: Vec.new() })) as u64 }
+        &mut *(SOCK_REFS as *mut SockRefs)
+    }
+}
+
+/// もう 1 つのプロセスが pfd を持つ
+fn sock_hold(pfd: i32) {
+    let t = sock_refs()
+    for e in t.v.iter_mut() { if e.0 == pfd { e.1 += 1; return } }
+    t.v.push((pfd, 2))
+}
+
+/// プロセスが pfd を手放す。どのプロセスも持たなくなったら true（親のソケットを閉じる）
+pub fn sock_release(pfd: i32) -> bool {
+    let t = sock_refs()
+    let mut k = 0usize
+    while k < t.v.len() {
+        if t.v[k].0 == pfd {
+            t.v[k].1 -= 1
+            if t.v[k].1 > 1 { return false }
+            let _ = t.v.remove(k)
+            return false
+        }
+        k += 1
+    }
+    true
 }
 
 /// fd の写し（パイプなら端を数える）。dup したものは FD_CLOEXEC を持たない
@@ -796,6 +846,13 @@ impl Proc {
         None
     }
 
+    /// 持っているソケット（親の fd）。fork の子を起こしたとき、その子が代わりに使うソケットとして登録する
+    pub fn sock_pfds(&self) -> Vec[i32] {
+        let mut v: Vec[i32] = Vec.new()
+        for f in self.fds.iter() { if f.kind == K_SOCK && !v.contains(&f.pfd) { v.push(f.pfd) } }
+        v
+    }
+
     /// 終わる・execve で区画を譲る前に：分け合っている組から抜ける（自分の複製は消す。元のケイパビリティは区画の片付けで）
     pub fn cow_leave(&mut self) {
         let mut k = 0usize
@@ -1359,7 +1416,7 @@ impl Proc {
             let mut k = 0usize
             while k < self.fds.len() { if k != i && self.fds[k].kind == K_SOCK && self.fds[k].pfd == pfd { others = true }; k += 1 }
             if !others {
-                let _ = kura_rt.sock.p_close(pfd)
+                if sock_release(pfd) { let _ = kura_rt.sock.p_close(pfd) }
                 let mut j = 0usize
                 while j < proxy.fds.len() { if proxy.fds[j] == pfd { let _ = proxy.fds.remove(j) } else { j += 1 } }
             }
@@ -1439,6 +1496,16 @@ impl Proc {
             return Act.Ret(n as i64)
         }
         if k == K_SOCK { return self.sock_recv(i, buf, len, 0, 0) }
+        if k == K_EVENTFD {
+            if len < 8 { return Act.Ret(-EINVAL) }
+            let c = self.fds[i].pos
+            if c == 0 { return if self.fds[i].nonblock { Act.Ret(-EAGAIN) } else { Act.Block } }
+            // EFD_SEMAPHORE（append に覚える）なら 1 ずつ
+            let v = if self.fds[i].append { 1 } else { c }
+            self.fds[i].pos = c - v
+            if !self.wr(buf, &le64(v)) { return Act.Ret(-EFAULT) }
+            return Act.Ret(8)
+        }
         if k == K_PIPE {
             if self.fds[i].write { return Act.Ret(-EBADF) }
             let nb = self.fds[i].nonblock
@@ -1456,12 +1523,18 @@ impl Proc {
     fn sys_write(&mut self, fd: u64, buf: u64, len: u64, at: Option[u64]) -> Act {
         let i = match self.fdi(fd) { Some(i) => i, None => return Act.Ret(-EBADF) }
         let data = match self.rd(buf, len) { Some(d) => d, None => return Act.Ret(-EFAULT) }
+        self.write_data(i, data.as_slice(), at)
+    }
+
+    /// fd の i 番目に data を書く（write・writev・sendmsg）
+    fn write_data(&mut self, i: usize, data: &[]u8, at: Option[u64]) -> Act {
+        let len = data.len() as u64
         let k = self.fds[i].kind
         if k == K_STDOUT || k == K_STDERR {
             let o = if k == K_STDOUT { &mut self.out } else { &mut self.err }
             let room = if o.len() < OUT_MAX { OUT_MAX - o.len() } else { 0 }
             let n = if data.len() < room { data.len() } else { room }
-            o.extend_from_slice(&data.as_slice()[0..n])
+            o.extend_from_slice(&data[0..n])
             return Act.Ret(len as i64)
         }
         if k == K_NULL || k == K_RANDOM { return Act.Ret(len as i64) }
@@ -1481,16 +1554,25 @@ impl Proc {
             f.dirty = true
             return Act.Ret(len as i64)
         }
-        if k == K_SOCK { return self.sock_send(i, data.as_slice(), None) }
+        if k == K_SOCK { return self.sock_send(i, data, None) }
+        if k == K_EVENTFD {
+            if len < 8 { return Act.Ret(-EINVAL) }
+            let mut v = 0u64
+            let mut j = 0usize
+            while j < 8 { v |= (data[j] as u64) << (8 * j); j += 1 }
+            if v == 0xFFFF_FFFF_FFFF_FFFF { return Act.Ret(-EINVAL) }
+            self.fds[i].pos += v
+            return Act.Ret(8)
+        }
         if k == K_PIPE {
-            if !self.fds[i].write { return Act.Ret(-EBADF) }
+            let pi = if self.fds[i].write { self.fds[i].pfd } else if self.fds[i].pw >= 0 { self.fds[i].pw } else { return Act.Ret(-EBADF) }
             let nb = self.fds[i].nonblock
-            let p = &mut pipes().v[self.fds[i].pfd as usize]
+            let p = &mut pipes().v[pi as usize]
             if p.readers == 0 { let t = self.th[self.cur].tid; self.raise(SIGPIPE, t); return Act.Ret(-EPIPE) }
             let room = PIPE_MAX - p.buf.len()
             if room == 0 { return if nb { Act.Ret(-EAGAIN) } else { Act.Block } }
             let n = if data.len() < room { data.len() } else { room }
-            p.buf.extend_from_slice(&data.as_slice()[0..n])
+            p.buf.extend_from_slice(&data[0..n])
             return Act.Ret(n as i64)
         }
         Act.Ret(-EBADF)
@@ -1633,6 +1715,14 @@ impl Proc {
             let h = self.rd32(u.ring + UR_CQ_HEAD).unwrap_or(0)
             let t = self.rd32(u.ring + UR_CQ_TAIL).unwrap_or(0)
             return if h != t { events & 1 } else { 0 }
+        }
+        if f.kind == K_EVENTFD { return (if f.pos > 0 { events & 1 } else { 0 }) | (events & 4) }
+        if f.kind == K_PIPE && f.pw >= 0 {
+            // socketpair の端：読むパイプと書くパイプ
+            let p = &pipes().v[f.pfd as usize]
+            let q = &pipes().v[f.pw as usize]
+            let hup = if p.writers == 0 { 16 | (events & 0x2000) } else { 0 }
+            return (if !p.buf.is_empty() { events & 1 } else { 0 }) | (if q.buf.len() < PIPE_MAX { events & 4 } else { 0 }) | hup
         }
         if f.kind == K_PIPE {
             let p = &pipes().v[f.pfd as usize]
@@ -1842,7 +1932,12 @@ impl Proc {
         if stack != 0 { cctx[17] = stack }
         let pid = new_id()
         let mut fds = Vec.new()
-        for f in self.fds.iter() { fds.push(if f.kind == K_SOCK || f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, f.cloexec) }) }
+        // ソケットも受け継ぐ（親のソケットを持つプロセスを数える）。epoll・io_uring は受け継がない
+        let mut held: Vec[i32] = Vec.new()
+        for f in self.fds.iter() {
+            if f.kind == K_SOCK && !held.contains(&f.pfd) { held.push(f.pfd); sock_hold(f.pfd) }
+            fds.push(if f.kind == K_EPOLL || f.kind == K_URING { f_new(K_FREE) } else { f_dup(f, f.cloexec) })
+        }
         let inh = Inherit { fds: fds, rw: self.rw.clone(), ro: self.ro.clone(), pid: pid, ppid: self.pid }
         // 写した Frame を子と分け合う：組を作り、書ける写像は読むだけに写し直す
         let mut shared = Vec.new()
@@ -1877,7 +1972,7 @@ impl Proc {
                 if flags & 0x100000 != 0 { let _ = self.wr32(ptid, pid as u32) }
                 pid as i64
             }
-            None => -EAGAIN,
+            None => { for h in held.iter() { let _ = sock_release(*h) }; -EAGAIN },
         }
         ctx[0] = v as u64
         if inv.tcb_write_context(ptcb, &ctx) != kura_abi.OK || inv.tcb_resume(ptcb) != kura_abi.OK { return Act.Exit(128 + SIGSEGV as i32) }
@@ -2046,6 +2141,126 @@ impl Proc {
         if !found { return Act.Ret(-ECHILD) }
         if opt & 1 != 0 { return Act.Ret(0) }
         Act.Block
+    }
+
+    /// パイプを 1 本作る（両端 1 つずつ）
+    fn new_pipe() -> usize {
+        let ps = pipes()
+        let mut id = ps.v.len()
+        let mut k = 0usize
+        while k < ps.v.len() { if ps.v[k].readers == 0 && ps.v[k].writers == 0 { id = k; break }; k += 1 }
+        if id == ps.v.len() { ps.v.push(Pipe { buf: Vec.new(), readers: 0, writers: 0 }) }
+        ps.v[id].readers = 1
+        ps.v[id].writers = 1
+        id
+    }
+
+    /// socketpair(AF_UNIX, SOCK_STREAM)：向きごとにパイプを 1 本ずつ使う（fd 0 は a を読んで b に書き、fd 1 は逆）。
+    /// SCM_RIGHTS で fd は渡せない
+    fn sys_socketpair(&mut self, domain: u64, ty: u64, sv: u64) -> i64 {
+        if domain != 1 { return -EAFNOSUPPORT }
+        if ty & 15 != 1 { return -EOPNOTSUPP }
+        if ty & !(15u64 | 0x800 | 0x80000) != 0 { return -EINVAL }
+        if !self.ok(sv, 8) { return -EFAULT }
+        let a = Proc.new_pipe()
+        let b = Proc.new_pipe()
+        let mut x = f_new(K_PIPE)
+        x.pfd = a as i32
+        x.pw = b as i32
+        x.nonblock = ty & 0x800 != 0
+        x.cloexec = ty & 0x80000 != 0
+        let mut y = f_copy(&x)
+        y.pfd = b as i32
+        y.pw = a as i32
+        let fx = self.alloc_fd(x, 0)
+        if fx < 0 { let ps = pipes(); ps.v[a].readers = 0; ps.v[a].writers = 0; ps.v[b].readers = 0; ps.v[b].writers = 0; return fx }
+        let fy = self.alloc_fd(y, 0)
+        if fy < 0 { let _ = self.sys_close_plain(fx as u64); let ps = pipes(); ps.v[b].readers = 0; ps.v[a].writers = 0; return fy }
+        let _ = self.wr32(sv, fx as u32)
+        let _ = self.wr32(sv + 4, fy as u32)
+        0
+    }
+
+    /// パイプ・ファイルの fd を閉じる（ソケットを持たないもの）
+    fn sys_close_plain(&mut self, fd: u64) -> i64 {
+        let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
+        if self.fds[i].kind == K_PIPE { pipe_ref(&self.fds[i], -1) }
+        self.fds[i] = f_new(K_FREE)
+        0
+    }
+
+    /// sendmsg：iovec をまとめて書く。宛先（UDP）があれば sendto と同じ。制御データ（SCM_RIGHTS など）は扱わない
+    fn sys_sendmsg(&mut self, fd: u64, msg: u64, flags: u64, proxy: &mut kura_rt.spawn.NetProxy) -> Act {
+        let i = match self.fdi(fd) { Some(i) => i, None => return Act.Ret(-EBADF) }
+        if !self.ok(msg, 56) { return Act.Ret(-EFAULT) }
+        let name = self.rd64(msg).unwrap_or(0)
+        let namelen = self.rd32(msg + 8).unwrap_or(0) as u64
+        let iov = self.rd64(msg + 16).unwrap_or(0)
+        let iovlen = self.rd64(msg + 24).unwrap_or(0)
+        let clen = self.rd64(msg + 40).unwrap_or(0)
+        if clen > 0 { return Act.Ret(-EOPNOTSUPP) }
+        if iovlen > 1024 { return Act.Ret(-EMSGSIZE) }
+        let v = match self.iov(iov, iovlen) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+        let mut data = Vec.new()
+        for x in v.iter() {
+            match self.rd(x.0, x.1) { Some(d) => data.extend_from_slice(d.as_slice()), None => return Act.Ret(-EFAULT) }
+            if data.len() > 4194304 { return Act.Ret(-EMSGSIZE) }
+        }
+        let k = self.fds[i].kind
+        if k == K_SOCK {
+            if name != 0 && !self.fds[i].stream {
+                let to = match self.sockaddr(name, namelen) { Some(x) => x, None => return Act.Ret(-EINVAL) }
+                if !proxy.may_send(to.0, to.1, false) { return Act.Ret(-EACCES) }
+                return self.sock_send(i, data.as_slice(), Some(to))
+            }
+            let nb = self.dontwait(i, flags)
+            let r = self.sock_send(i, data.as_slice(), None)
+            self.fds[i].nonblock = nb
+            return r
+        }
+        if k != K_PIPE || self.fds[i].pw < 0 { return Act.Ret(-ENOTSOCK) }
+        let nb = self.dontwait(i, flags)
+        let r = self.write_data(i, data.as_slice(), None)
+        self.fds[i].nonblock = nb
+        r
+    }
+
+    /// recvmsg：最初の空でない iovec に受け取る。送り元（UDP）は msg_name に。制御データは 0 バイト
+    fn sys_recvmsg(&mut self, fd: u64, msg: u64, flags: u64) -> Act {
+        let i = match self.fdi(fd) { Some(i) => i, None => return Act.Ret(-EBADF) }
+        if !self.ok(msg, 56) { return Act.Ret(-EFAULT) }
+        let name = self.rd64(msg).unwrap_or(0)
+        let iov = self.rd64(msg + 16).unwrap_or(0)
+        let iovlen = self.rd64(msg + 24).unwrap_or(0)
+        if iovlen > 1024 { return Act.Ret(-EMSGSIZE) }
+        let v = match self.iov(iov, iovlen) { Some(v) => v, None => return Act.Ret(-EFAULT) }
+        let mut buf = 0u64
+        let mut len = 0u64
+        for x in v.iter() { if x.1 > 0 { buf = x.0; len = x.1; break } }
+        let k = self.fds[i].kind
+        if k != K_SOCK && !(k == K_PIPE && self.fds[i].pw >= 0) { return Act.Ret(-ENOTSOCK) }
+        let nb = self.dontwait(i, flags)
+        let res = if k == K_SOCK {
+            self.sock_recv(i, buf, len, name, if name != 0 { msg + 8 } else { 0 })
+        } else {
+            if name != 0 { let _ = self.wr32(msg + 8, 0) }
+            self.sys_read(fd, buf, len, None)
+        }
+        self.fds[i].nonblock = nb
+        match res {
+            Act.Ret(n) => {
+                if n >= 0 { let _ = self.wr64(msg + 40, 0); let _ = self.wr32(msg + 48, 0) }
+                Act.Ret(n)
+            }
+            x => x,
+        }
+    }
+
+    /// MSG_DONTWAIT（0x40）なら、その呼出しだけ待たないものにする。もとの値を返す（呼んだあとに戻す）
+    fn dontwait(&mut self, i: usize, flags: u64) -> bool {
+        let nb = self.fds[i].nonblock
+        if flags & 0x40 != 0 { self.fds[i].nonblock = true }
+        nb
     }
 
     fn sys_pipe(&mut self, a: u64, flags: u64) -> i64 {
@@ -3047,6 +3262,8 @@ impl Proc {
                 // ioctl：端末ではない。FIONBIO だけ
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 if a1 == 0x5421 { let v = self.rd32(a2).unwrap_or(0); self.fds[i].nonblock = v != 0; return Act.Ret(0) }
+                // FIOASYNC：SIGIO は送らないが受け付ける（nginx はマスタとワーカの間のチャネルに付ける）
+                if a1 == 0x5452 { return Act.Ret(0) }
                 Act.Ret(-ENOTTY)
             }
             21 | 269 => {
@@ -3121,6 +3338,9 @@ impl Proc {
                     2 => { self.fds[i].cloexec = a2 & 1 != 0; Act.Ret(0) }
                     3 => Act.Ret(2 | (if self.fds[i].nonblock { 0x800 } else { 0 }) | (if self.fds[i].append { 0x400 } else { 0 })),
                     4 => { self.fds[i].nonblock = a2 & 0x800 != 0; Act.Ret(0) }
+                    // F_SETOWN・F_GETOWN（SIGIO は送らない）
+                    8 => Act.Ret(0),
+                    9 => Act.Ret(0),
                     _ => Act.Ret(-EINVAL),
                 }
             }
@@ -3264,6 +3484,29 @@ impl Proc {
             }
             232 => self.sys_epoll_wait(a0, a1, a2, a3 as i64 as i32 as i64),
             281 => self.sys_epoll_wait(a0, a1, a2, a3 as i64 as i32 as i64),
+            53 => Act.Ret(self.sys_socketpair(a0, a1, a3)),
+            46 => self.sys_sendmsg(a0, a1, a2, proxy),
+            47 => self.sys_recvmsg(a0, a1, a2),
+            284 | 290 => {
+                // eventfd・eventfd2（EFD_SEMAPHORE = 1、EFD_NONBLOCK、EFD_CLOEXEC）
+                let fl = if nr == 284 { 0 } else { a1 }
+                if fl & !(1u64 | 0x800 | 0x80000) != 0 { return Act.Ret(-EINVAL) }
+                let mut f = f_new(K_EVENTFD)
+                f.pos = a0 & 0xFFFF_FFFF
+                f.append = fl & 1 != 0
+                f.nonblock = fl & 0x800 != 0
+                f.cloexec = fl & 0x80000 != 0
+                Act.Ret(self.alloc_fd(f, 0))
+            }
+            157 => {
+                // prctl：PR_GET_DUMPABLE（3）・PR_SET_DUMPABLE（4）・PR_SET_KEEPCAPS（8）・PR_SET_NAME（15）・PR_GET_NAME（16）
+                match a0 {
+                    3 => Act.Ret(1),
+                    4 | 8 | 15 => Act.Ret(0),
+                    16 => Act.Ret(if self.wr(a1, b"linux\0") { 0 } else { -EFAULT }),
+                    _ => Act.Ret(-EINVAL),
+                }
+            }
             41 => {
                 // socket
                 if proxy.allow.is_none() { return Act.Ret(-EACCES) }

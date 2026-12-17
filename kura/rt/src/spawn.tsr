@@ -503,10 +503,12 @@ fn start_linux(path: &str, img: &[]u8, args: &Vec[String], env: &Vec[String], cw
     }
     let limit = if timeout_ms == 0 { 600000u64 } else { timeout_ms } * 1000000
     let t0 = sys.time_ns()
+    // fork で受け継いだソケット：この子が代わりに使うものとして登録する（閉じるのはどのプロセスも手放したとき）
+    let held = p.sock_pfds()
     p.net = clone_net(&net)
     p.lim = lim
     p.end_ns = t0 + limit
-    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: t0, limit: limit, proxy: NetProxy { allow: net, fds: Vec.new(), up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: 0, done: false, killed: false,
+    Some(Running { tcb: tcb, ep: ep, reply: reply, share: share, start: t0, limit: limit, proxy: NetProxy { allow: net, fds: held, up: Bucket.new(lim.net_kbps), down: Bucket.new(lim.net_kbps) }, region_len: 0, done: false, killed: false,
         part: part, slots: Vec.new(), region_va: 0, lx: Some(p) })
 }
 
@@ -749,7 +751,8 @@ impl Running {
             }
             None => {}
         }
-        for fd in self.proxy.fds.iter() { let _ = kura_rt.sock.p_close(*fd) }
+        // fork で分け合ったソケットは、どのプロセスも手放したときに閉じる
+        for fd in self.proxy.fds.iter() { if kura_rt.linux.sock_release(*fd) { let _ = kura_rt.sock.p_close(*fd) } }
         self.proxy.fds = Vec.new()
         // 区画を譲ったなら、区画はもう替わった先のもの（片付けは済んでいる）
         if !rel { cleanup(self.part, &self.slots) }

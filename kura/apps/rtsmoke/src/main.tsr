@@ -216,7 +216,42 @@ fn esp_test(stage: &str) {
     }
 }
 
+/// nginx（T-12、kura.py nginx）：/lx/ngx に設定と公開するファイルを置き、Linux の nginx（マスタとワーカ）を子プロセスとして
+/// 動かす。ホストが QEMU の転送（tcp 18080 → 8080）で HTTP の要求を送って確かめ、測る
+fn nginx_mode() {
+    let conf = std.fs.read_to_string("/etc/nginx.conf").unwrap_or(String.new())
+    let mut big = Vec.new()
+    let mut i = 0u64
+    while i < 1048576 { big.push(((i * 7 + 3) & 255) as u8); i += 1 }
+    let ok = std.fs.create_dir_all("/lx/ngx/logs").is_ok() && std.fs.create_dir_all("/lx/ngx/html").is_ok()
+        && std.fs.write("/lx/ngx/nginx.conf", conf.as_str()).is_ok()
+        && std.fs.write("/lx/ngx/html/index.html", "<h1>nginx on Kura</h1>\n").is_ok()
+        && std.fs.write_bytes("/lx/ngx/html/big.bin", big.as_slice()).is_ok()
+    check("nginx files in /lx/ngx", ok && conf.contains("worker_processes"))
+    let mut p = match std.process.Command.new("/bin/nginx").args(&["-p", "/lx/ngx/", "-c", "nginx.conf", "-e", "stderr"]).env("KURA_NET", "*").current_dir("/lx/ngx").timeout_ms(1800000).start() {
+        Ok(p) => p,
+        Err(_) => { check("nginx starts", false); println("RTSMOKE: DONE"); return }
+    }
+    let mut told = false
+    loop {
+        match p.poll(50) {
+            Some(o) => {
+                println("RTSMOKE: nginx exited with status {}", o.status)
+                println("RTSMOKE: nginx stderr: {}", String.from_utf8_lossy(o.stderr.as_slice()).replace("\n", " | "))
+                println("RTSMOKE: DONE")
+                return
+            }
+            None => {}
+        }
+        if !told && kura_rt.spawn.running() >= 2 {
+            println("RTSMOKE: nginx running with {} processes", kura_rt.spawn.running())
+            told = true
+        }
+    }
+}
+
 fn main() {
+    if std.env.var("RTSMOKE_NGINX").unwrap_or(String.new()).as_str() == "1" { nginx_mode(); return }
     tpm_test()
     match std.env.var("RTSMOKE_ESP") { Some(v) => esp_test(v.as_str()), None => {} }
     if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }

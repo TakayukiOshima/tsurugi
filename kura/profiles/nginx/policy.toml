@@ -1,0 +1,33 @@
+# nginx（T-12、tools/kura.py nginx）：rtsmoke が Linux の nginx（マスタとワーカ）を子プロセスとして動かす
+[[server]]
+name = "audit"
+image = "audit.elf"
+priority = 140
+budget_us = 2000
+period_us = 10000
+memory_mib = 2
+restart = "always"
+audit_ring = true
+caps = []
+
+[[server]]
+name = "rtsmoke"
+image = "rtsmoke.elf"
+# ディスクの鍵を秘密の Frame に置く（SR-10）
+secret_pages = 1
+# 監査ログを読める（FR-27、kura_rt.audit）
+audit_read = true
+priority = 100
+budget_us = 9000
+period_us = 10000
+memory_mib = 128
+heap_mib = 96
+stack_mib = 8
+# 子プロセス（nginx のマスタとワーカ）を作る：2 つの区画
+spawn_mib = 128
+# std.thread の追加のスレッド
+threads = 3
+initrd = true
+# virtio-net を使う（ディスクはない）
+devices = true
+caps = []
