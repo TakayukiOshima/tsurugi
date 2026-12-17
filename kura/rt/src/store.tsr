@@ -351,18 +351,8 @@ fn new_key() -> Option[[32]u8] {
     Some(key)
 }
 
-/// 回復キーの欄（セクタ 4・5）がこの鍵のものでなければ作る。回復キーは KURA_RECOVERY_KEY があればそれを、なければ乱数を使い、
-/// 作ったときに 1 度だけ画面に出す（控えておく。TPM・Secure Boot の設定・イメージが変わって封印が解けなくなったときに要る）
-fn ensure_recovery(key: &[32]u8) {
-    match read_key_block(RECOVERY_SECTOR) {
-        Some((kind, _, chk)) => if kind == KEY_RECOVERY && chk == key_check(key) { return },
-        None => {}
-    }
-    let given = std.env.var("KURA_RECOVERY_KEY").and_then(|s| parse_recovery_key(s.as_str()))
-    let rk = match given {
-        Some(r) => r,
-        None => { let r = random32(); let mut k = [0u8; 16]; let mut i = 0usize; while i < 16 { k[i] = r[i]; i += 1 }; k }
-    }
+/// 回復キーの欄（セクタ 4・5）を rk で包んだ key で書き直す（前の回復キーの欄は上書きされ、前の回復キーでは開かなくなる）
+fn write_recovery(rk: &[16]u8, key: &[32]u8) -> bool {
     let rnd = random32()
     let rnd2 = random32()
     let mut salt = [0u8; 16]
@@ -371,21 +361,149 @@ fn ensure_recovery(key: &[32]u8) {
     while i < 16 { salt[i] = rnd[i]; i += 1 }
     i = 0
     while i < 24 { nonce[i] = rnd2[i]; i += 1 }
-    let blob = wrap_recovery(&rk, key, &salt, &nonce)
-    if !write_key_block(KEY_RECOVERY, blob.as_slice(), key) { io.puts("kura_rt: warning: could not write the recovery key block\n"); return }
+    let blob = wrap_recovery(rk, key, &salt, &nonce)
+    write_key_block(KEY_RECOVERY, blob.as_slice(), key)
+}
+
+/// 新しい回復キー（16 バイトの乱数）
+fn random_recovery_key() -> [16]u8 {
+    let r = random32()
+    let mut k = [0u8; 16]
+    let mut i = 0usize
+    while i < 16 { k[i] = r[i]; i += 1 }
+    k
+}
+
+/// 回復キーの欄（セクタ 4・5）がこの鍵のものでなければ作る。回復キーは KURA_RECOVERY_KEY があればそれを、なければ乱数を使い、
+/// 作ったときに 1 度だけ画面に出す（控えておく。TPM・Secure Boot の設定・イメージが変わって封印が解けなくなったときに要る）
+fn ensure_recovery(key: &[32]u8) {
+    match read_key_block(RECOVERY_SECTOR) {
+        Some((kind, _, chk)) => if kind == KEY_RECOVERY && chk == key_check(key) { return },
+        None => {}
+    }
+    let given = std.env.var("KURA_RECOVERY_KEY").and_then(|s| parse_recovery_key(s.as_str()))
+    let rk = match given { Some(r) => r, None => random_recovery_key() }
+    if !write_recovery(&rk, key) { io.puts("kura_rt: warning: could not write the recovery key block\n"); return }
     if given.is_some() { io.puts("kura_rt: the disk key can also be unlocked with the recovery key given in KURA_RECOVERY_KEY\n") }
     else { io.puts(format("kura_rt: recovery key for the persistent store (write it down; it is shown only once): {}\n", format_recovery_key(&rk)).as_str()) }
 }
 
-/// 封印が解けないとき：KURA_RECOVERY_KEY の回復キーでディスクの鍵を取り出し、いまの起動に封印し直す。
-/// chk は鍵の欄の確認の値（鍵の欄が読めれば、それとも合うことを確かめる）
+/// 回復キーの取り替え：新しい回復キー（given がなければ乱数）でディスクの鍵を包み直し、回復キーの欄を書き直す。
+/// 前の回復キーではもう開かない。ストアが開いていなければ None。返り値は新しい回復キー（4 桁の 16 進 × 8 組）
+pub fn rotate_recovery(given: Option[[16]u8]) -> Option[String] {
+    let s = st()?
+    if s.broken { return None }
+    let rk = match given { Some(r) => r, None => random_recovery_key() }
+    if !write_recovery(&rk, s.key) { io.puts("kura_rt: could not write the new recovery key block\n"); return None }
+    // 書けたことを読み直して確かめる
+    let ok = match read_key_block(RECOVERY_SECTOR) {
+        Some((kind, blob, chk)) => kind == KEY_RECOVERY && chk == key_check(s.key) && unwrap_recovery(&rk, blob.as_slice()).is_some(),
+        None => false,
+    }
+    if !ok { io.puts("kura_rt: the new recovery key block does not read back\n"); return None }
+    io.puts("kura_rt: recovery key rotated (the previous recovery key no longer unlocks the persistent store)\n")
+    Some(format_recovery_key(&rk))
+}
+
+/// /sys/kura/store/recovery に "rotate"（か "rotate <回復キー>"）を書くと取り替え、新しい回復キーは次に読んだとき 1 度だけ返す
+static mut PENDING_RK: u64 = 0
+
+pub fn recovery_command(data: &[]u8) -> bool {
+    let t = String.from_utf8_lossy(data)
+    let mut w = t.trim().split_whitespace()
+    let cmd = match w.next() { Some(c) => String.from(c), None => return false }
+    if cmd.as_str() != "rotate" { return false }
+    let given = match w.next() { Some(k) => match parse_recovery_key(k) { Some(r) => Some(r), None => return false }, None => None }
+    match rotate_recovery(given) {
+        Some(k) => {
+            // SAFETY: 単一スレッド。前に置いたものは捨てる
+            unsafe {
+                if PENDING_RK != 0 { let _ = std.boxed.Box.from_raw(PENDING_RK as *mut String) }
+                PENDING_RK = std.boxed.Box.into_raw(std.boxed.Box.new(k)) as u64
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// /sys/kura/store/recovery の中身：store=1|0、取り替えた直後なら key=<新しい回復キー>（読むと消える）
+pub fn recovery_text() -> String {
+    let mut out = format("store={}\n", if enabled() { 1 } else { 0 })
+    // SAFETY: 単一スレッド
+    unsafe {
+        if PENDING_RK != 0 {
+            let k = std.boxed.Box.from_raw(PENDING_RK as *mut String)
+            PENDING_RK = 0
+            out.push_str(format("key={}\n", *k).as_str())
+        }
+    }
+    out
+}
+
+/// 回復キーで包んだ欄からディスクの鍵を取り出す（chk は鍵の欄の確認の値）。だめなら理由
+fn open_with_recovery(rk: &[16]u8, chk: Option[[32]u8]) -> Result[[32]u8, &'static str] {
+    let (kind, blob, rchk) = match read_key_block(RECOVERY_SECTOR) { Some(x) => x, None => return Err("the disk has no recovery key block") }
+    if kind != KEY_RECOVERY { return Err("the recovery key block is damaged") }
+    let key = match unwrap_recovery(rk, blob.as_slice()) { Some(k) => k, None => return Err("the recovery key is wrong") }
+    if key_check(&key) != rchk || (chk.is_some() && chk.unwrap() != rchk) { return Err("the recovery key block does not match the disk") }
+    Ok(key)
+}
+
+/// 起動時の入力画面：コンソールで回復キーを尋ねる（打った文字は * で見せる。空の行で飛ばす。3 回まで）。
+/// wait_s 秒なにも打たれなければ飛ばす
+fn prompt_recovery(chk: Option[[32]u8], wait_s: u64) -> Option[[32]u8] {
+    let mut tries = 0
+    while tries < 3 {
+        io.puts(format("kura_rt: enter the recovery key for the persistent store (XXXX-XXXX-...; an empty line skips; waiting {} s): ", wait_s).as_str())
+        let mut line = String.new()
+        let mut deadline = kura_libos.sys.time_ns() + wait_s * 1_000_000_000
+        let mut done = false
+        while !done {
+            match kura_libos.sys.getc() {
+                Some(c) => {
+                    deadline = kura_libos.sys.time_ns() + wait_s * 1_000_000_000
+                    if c == 13u8 || c == 10u8 { kura_libos.sys.putc(13u8); kura_libos.sys.putc(10u8); done = true }
+                    else if c == 8u8 || c == 127u8 {
+                        if line.len() > 0 { let _ = line.pop(); kura_libos.sys.putc(8u8); kura_libos.sys.putc(32u8); kura_libos.sys.putc(8u8) }
+                    } else if c >= 32u8 && c < 127u8 && line.len() < 64 { line.push(c as char); kura_libos.sys.putc(42u8) }
+                }
+                None => {
+                    if kura_libos.sys.time_ns() >= deadline { io.puts("\nkura_rt: no recovery key entered\n"); return None }
+                    kura_libos.sys.yield_now()
+                }
+            }
+        }
+        let t = String.from(line.trim())
+        if t.len() == 0 { io.puts("kura_rt: recovery key skipped\n"); return None }
+        match parse_recovery_key(t.as_str()) {
+            Some(rk) => match open_with_recovery(&rk, chk) {
+                Ok(k) => { io.puts("kura_rt: recovery key accepted at the prompt\n"); return Some(k) }
+                Err(e) => { io.puts(format("kura_rt: {}\n", e).as_str()) }
+            },
+            None => io.puts("kura_rt: that is not a recovery key (32 hexadecimal digits)\n"),
+        }
+        tries += 1
+    }
+    None
+}
+
+/// 封印が解けないとき：KURA_RECOVERY_KEY の回復キー（なければ起動時の入力画面で尋ねる。KURA_RECOVERY_WAIT 秒、既定 60、0 なら尋ねない）で
+/// ディスクの鍵を取り出し、いまの起動に封印し直す。chk は鍵の欄の確認の値（鍵の欄が読めれば、それとも合うことを確かめる）
 fn recover(chk: Option[[32]u8]) -> Option[[32]u8] {
-    let s = match std.env.var("KURA_RECOVERY_KEY") { Some(s) => s, None => { io.puts("kura_rt: set KURA_RECOVERY_KEY to unlock the persistent store with its recovery key\n"); return None } }
-    let rk = match parse_recovery_key(s.as_str()) { Some(r) => r, None => { io.puts("kura_rt: KURA_RECOVERY_KEY is not a recovery key (32 hexadecimal digits)\n"); return None } }
-    let (kind, blob, rchk) = match read_key_block(RECOVERY_SECTOR) { Some(x) => x, None => { io.puts("kura_rt: the disk has no recovery key block\n"); return None } }
-    if kind != KEY_RECOVERY { io.puts("kura_rt: the recovery key block is damaged\n"); return None }
-    let key = match unwrap_recovery(&rk, blob.as_slice()) { Some(k) => k, None => { io.puts("kura_rt: the recovery key is wrong\n"); return None } }
-    if key_check(&key) != rchk || (chk.is_some() && chk.unwrap() != rchk) { io.puts("kura_rt: the recovery key block does not match the disk\n"); return None }
+    let key = match std.env.var("KURA_RECOVERY_KEY") {
+        Some(s) => {
+            let rk = match parse_recovery_key(s.as_str()) { Some(r) => r, None => { io.puts("kura_rt: KURA_RECOVERY_KEY is not a recovery key (32 hexadecimal digits)\n"); return None } }
+            match open_with_recovery(&rk, chk) { Ok(k) => k, Err(e) => { io.puts(format("kura_rt: {}\n", e).as_str()); return None } }
+        }
+        None => {
+            io.puts("kura_rt: set KURA_RECOVERY_KEY or type the recovery key to unlock the persistent store\n")
+            let wait = std.env.var("KURA_RECOVERY_WAIT").and_then(|s| s.trim().parse[u64]().ok()).unwrap_or(60)
+            if wait == 0 { return None }
+            match read_key_block(RECOVERY_SECTOR) { Some(_) => {}, None => { io.puts("kura_rt: the disk has no recovery key block\n"); return None } }
+            prompt_recovery(chk, wait)?
+        }
+    }
     io.puts("kura_rt: disk key recovered with the recovery key\n")
     if !store_key(&key, "recovered disk key") { io.puts("kura_rt: warning: could not reseal the recovered disk key; the recovery key will be needed again\n") }
     Some(key)

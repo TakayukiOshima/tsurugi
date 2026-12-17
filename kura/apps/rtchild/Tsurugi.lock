@@ -26,7 +26,7 @@ dependencies = ["kura_abi"]
 name = "kura_rt"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/apps/rtchild/../../rt"
-sha256 = "78675dcaf0e1fcbb2949fa747087a9302db7f47624d7f6ce42e987d3abc75cc9"
+sha256 = "b629ec2ff4c61ea388943fbd3f49217bb804acb482a30838a92cc9a0d082bcbd"
 dependencies = ["kura_abi", "kura_crypto", "kura_libos"]
 
 [[package]]

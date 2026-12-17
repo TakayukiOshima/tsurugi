@@ -266,6 +266,17 @@ fn main() {
     if std.env.var("RTSMOKE_NGINX").unwrap_or(String.new()).as_str() == "1" { nginx_mode(); return }
     tpm_test()
     match std.env.var("RTSMOKE_ESP") { Some(v) => esp_test(v.as_str()), None => {} }
+    // 回復キーの取り替え（/sys/kura/store/recovery に "rotate" を書き、新しい回復キーを 1 度だけ読む）
+    if std.env.var("RTSMOKE_ROTATE_RECOVERY").unwrap_or(String.new()).as_str() == "1" {
+        let w = std.fs.write("/sys/kura/store/recovery", "rotate").is_ok()
+        let t = std.fs.read_to_string("/sys/kura/store/recovery").unwrap_or(String.new())
+        let again = std.fs.read_to_string("/sys/kura/store/recovery").unwrap_or(String.new())
+        let mut key = String.new()
+        for l in t.lines() { match l.strip_prefix("key=") { Some(k) => { key = String.from(k) }, None => {} } }
+        check("recovery key rotated through /sys/kura/store/recovery", w && t.contains("store=1") && key.len() == 39 && !again.contains("key="))
+        check("a bad rotate request is refused", std.fs.write("/sys/kura/store/recovery", "rotate nonsense").is_err())
+        println("RTSMOKE: new recovery key {}", key)
+    }
     if std.env.var("RTSMOKE_BOOT_ONLY").unwrap_or(String.new()).as_str() == "1" { println("RTSMOKE: DONE"); return }
     let args = std.env.args()
     check("args from initrd", args.len() >= 2 && args[1].as_str() == "--smoke")

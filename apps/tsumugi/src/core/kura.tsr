@@ -46,6 +46,35 @@ impl ResourceLimits {
 /// できれば、アプリのビルドを頼むときに Kura 用の ELF も作ってもらい、操作の呼出しはその ELF を子プロセスとして動かす
 pub fn can_spawn() -> bool { match std.env.var("KURA_SPAWN") { Some(v) => v.as_str() == "1", None => false } }
 
+/// Kura の永続ストアの回復キー（kura_rt の /sys/kura/store/recovery）：書くと取り替え、読むと新しい回復キーを 1 度だけ返す
+pub const STORE_RECOVERY: &str = "/sys/kura/store/recovery"
+
+/// /sys/kura/store/recovery の中身から新しい回復キー（key= の行、4 桁の 16 進 × 8 組）を取り出す
+pub fn recovery_key_from(text: &str) -> Option[String] {
+    for l in text.lines() {
+        let t = l.trim()
+        match t.strip_prefix("key=") {
+            Some(k) => if k.len() == 39 && k.split('-').count() == 8 { return Some(String.from(k)) },
+            None => {}
+        }
+    }
+    None
+}
+
+/// 永続ストアを開いているか（store=1）
+pub fn store_open(text: &str) -> bool { text.lines().any(|l| l.trim() == "store=1") }
+
+/// 回復キーを取り替える（root は試験用の根。ふだんは ""）。前の回復キーではもう開かない。返り値は新しい回復キー
+pub fn rotate_recovery_key(root: &str) -> Result[String, String] {
+    let path = format("{}{}", root, STORE_RECOVERY)
+    if !std.fs.exists(path.as_str()) { return Err(String.from("not-on-kura")) }
+    let before = std.fs.read_to_string(path.as_str()).unwrap_or(String.new())
+    if !store_open(before.as_str()) { return Err(String.from("store-not-open")) }
+    if std.fs.write(path.as_str(), "rotate").is_err() { return Err(String.from("rotate-failed")) }
+    let t = std.fs.read_to_string(path.as_str()).unwrap_or(String.new())
+    match recovery_key_from(t.as_str()) { Some(k) => Ok(k), None => Err(String.from("no-new-key")) }
+}
+
 /// 利用者が操作中は他ノード向けの計算の優先度を下げる（基本設計書 4.7）。最後の操作からの経過で判断する
 pub fn user_active(last_input_ms: u64, now_ms: u64) -> bool { last_input_ms > 0 && now_ms < last_input_ms + 5000 }
 
@@ -71,6 +100,15 @@ impl ResourceLimits {
 pub fn confirmation_code() -> String {
     let n = crypto.random_below(900000) + 100000
     format("{}", n)
+}
+
+@test
+fn recovery_key_reply() {
+    assert(recovery_key_from("store=1\nkey=AB01-0203-0405-0607-0809-0A0B-0C0D-0EFF\n") == Some(String.from("AB01-0203-0405-0607-0809-0A0B-0C0D-0EFF")))
+    assert(recovery_key_from("store=1\n").is_none() && recovery_key_from("key=AB01-0203\n").is_none())
+    assert(store_open("store=1\n") && !store_open("store=0\n"))
+    // Kura でない（/sys/kura/store/recovery がない）ときは取り替えない
+    assert(rotate_recovery_key("/nonexistent-root").unwrap_err().as_str() == "not-on-kura")
 }
 
 @test
