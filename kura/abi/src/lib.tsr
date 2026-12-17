@@ -307,8 +307,15 @@ pub const FS_UNLINK: u64 = 0x205
 pub const FS_O_CREATE: u64 = 1
 pub const FS_O_TRUNC: u64 = 2
 pub const FS_O_WRITE: u64 = 4
+/// 鍵管理の署名（Ed25519、RFC 8032）：badge = 鍵の番号、MR1 = データの長さ（512 まで）、データは IPC バッファ。
+/// 返り値 MR0 = 結果、MR1 = 64、署名 64 バイトは IPC バッファ
 pub const KEYS_SIGN: u64 = 0x300
+/// 乱数（RDRAND）：MR0 = バイト数（256 まで）
 pub const KEYS_RANDOM: u64 = 0x301
+/// 署名鍵の公開鍵：badge = 鍵の番号。返り値 MR1 = 32、公開鍵は IPC バッファ
+pub const KEYS_PUBLIC: u64 = 0x302
+/// 鍵ごとの HMAC-SHA256（署名とは別の鍵）：KEYS_SIGN と同じ受け渡しで、MR1 = 32
+pub const KEYS_MAC: u64 = 0x303
 pub const AUDIT_EVENT: u64 = 0x400
 /// 監査サーバへの問い合わせ：種別 MR0 の件数と、ハッシュ鎖の先頭 8 バイト
 pub const AUDIT_QUERY: u64 = 0x401

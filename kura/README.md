@@ -96,7 +96,7 @@ Ed25519 署名した `boot.sig` を付けて `kura/build/esp` に UEFI の起動
 | `abi/` | syscall 番号・エラーコード・ラベル・BootInfo・initrd と署名の形式・ELF 読み取り・TPM 2.0 のコマンドと起動の状態の形（カーネル・ブートローダ・ユーザ空間で共有、LR-09） | 865 |
 | `kernel/` | カーネル本体（標準ライブラリなし・ヒープなし）。`arch/entry.S` は入口と割込みスタブ | 3,428（うちテスト 250）＋ asm 769 |
 | `boot/` | UEFI ブートローダ（A/B 面の選択、TPM のカウンターとの比較、計測ブート） | 812 |
-| `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 検証（カーネルには入れない、SR-09） | 735 |
+| `crypto/` | SHA-256・SHA-512・HMAC・Ed25519 署名と検証（カーネルには入れない、SR-09） | 735 |
 | `libos/` | ユーザ空間ランタイム（syscall・invocation・IPC バッファ・出力） | 455 |
 | `root/` | root task（ポリシーの読込み・サーバの構築・監視・再起動） | 659 |
 | `servers/` | audit・fs・net・keys・drv | 413 |
@@ -171,7 +171,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-07 | ○ | ローダでカーネルの SHA-256・initrd のハッシュ木の根と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
 | SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は dm-verity 相当のハッシュ木を持つ（4 KiB のブロックの SHA-256 を 128 個ずつ段に重ね、署名は木の根に付ける。`crypto/src/verity.tsr`）。ローダはヘッダと root task（カーネルが暗号なしで使う部分）だけを確かめ、残りは使う側が読むたびに根からの経路ごと確かめる：root task はポリシーとサーバのイメージ（起動・再起動のたび、合わなければそのサーバを起動しない）、ファイルサーバは開く・読む範囲（合わなければ `IntegrityError`）、kura_rt は `rootfs/`・引数・環境変数・PCR の鍵。起動した後に書き換えられたブロックも次に読むときに見つかる（`kura.py verity`：署名の後でファイルを 1 バイト変えた initrd は起動するが、そのファイルだけが読めない） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
-| SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
+| SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
 | SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
@@ -446,7 +446,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 | NBRecv で相手がいない | 即復帰 | Timeout を返して即復帰 | 戻り値で区別するため |
 | 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
 | サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト） | 試作版の簡略化 |
-| 鍵管理の Sign | 署名 | 鍵ごとの HMAC-SHA256 | 公開鍵署名の実装は今後 |
+| 鍵管理の Sign | 署名 | 鍵ごとの Ed25519（RFC 8032）。公開鍵は KEYS_PUBLIC で渡し、HMAC-SHA256 は別の鍵で KEYS_MAC として残す | 鍵は起動ごとに RDRAND から作る（永続化は今後） |
 | fastpath | Call / ReplyRecv | Call のみ（ReplyRecv は通常経路） | 試作版の簡略化 |
 
 ## 今後の作業

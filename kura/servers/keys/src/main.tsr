@@ -1,38 +1,67 @@
 //! 鍵管理サーバ（基本設計書 7.3、SR-09、SR-10、FR-26）：鍵素材を外へ出さず、処理を代行して結果だけを返す。
-//! 乱数はハードウェア乱数源（RDRAND）から得る。この試作版の「署名」は鍵ごとの HMAC-SHA256（公開鍵署名は今後の版）。
+//! 乱数はハードウェア乱数源（RDRAND）から得る。署名は鍵ごとの Ed25519（RFC 8032）で、公開鍵は KEYS_PUBLIC で渡す。
+//! 署名とは別の鍵で HMAC-SHA256（KEYS_MAC）も代行する。
 //! 鍵は秘密の領域（SR-10、policy の secret_pages。kura_libos.secret）に置く：カーネルはこのページを複製・受け渡し・DMA・
 //! 実行に使わせず、このサーバが消えるとすぐ 0 で埋める。
 
 use kura_libos.{io, sys, server, rt, secret}
-use kura_crypto.sha256
+use kura_crypto.{sha256, ed25519}
 use kura_abi
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
+
+const NKEYS: u64 = 4
 
 fn rdrand() -> u64 {
     // SAFETY: RDRAND（QEMU の -cpu max・実機の x86-64 で利用可能）。キャリーが立つまで再試行する
     unsafe { asm("1:\n rdrand %rax\n jnc 1b", "={rax}") }
 }
 
+fn fill(b: &mut [32]u8) {
+    let mut i = 0
+    while i < 4 {
+        let v = rdrand()
+        let mut j = 0
+        while j < 8 { b[i * 8 + j] = (v >> (8 * j as u64)) as u8; j += 1 }
+        i += 1
+    }
+}
+
+/// 秘密の領域の中身：署名の秘密鍵（種 ‖ 公開鍵）4 本と、HMAC の鍵 4 本
+struct Keys {
+    sign: [4][64]u8,
+    mac: [4][32]u8,
+}
+
+/// IPC バッファから MR1 バイト（512 まで）を読む
+fn read_data(r: &sys.Regs, d: &mut [512]u8) -> usize {
+    let mut n = r.mr(1)
+    if n > 512 { n = 512 }
+    let mut i: u64 = 0
+    while i < n { d[i as usize] = sys.get_byte(i); i += 1 }
+    n as usize
+}
+
 @export
 extern "C" fn _start(info: u64) -> ! {
-    // 鍵（4 本、128 バイト）は秘密の領域にだけ置く
-    let p = match secret.alloc(128) { Some(p) => p, None => rt.die("keys: no secret area (policy secret_pages)") }
-    // SAFETY: p は秘密の領域の 128 バイト（このサーバだけが写している）
-    let keys = unsafe { &mut *(p as *mut [4][32]u8) }
+    // 鍵は秘密の領域にだけ置く
+    let p = match secret.alloc(384) { Some(p) => p, None => rt.die("keys: no secret area (policy secret_pages)") }
+    // SAFETY: p は秘密の領域の 384 バイト（このサーバだけが写している）
+    let keys = unsafe { &mut *(p as *mut Keys) }
     let mut k = 0
     while k < 4 {
-        let mut i = 0
-        while i < 4 {
-            let v = rdrand()
-            let mut j = 0
-            while j < 8 { keys[k][i * 8 + j] = (v >> (8 * j as u64)) as u8; j += 1 }
-            i += 1
-        }
+        let mut seed: [32]u8 = [0; 32]
+        fill(&mut seed)
+        let (_, mut sk) = ed25519.keypair_from_seed(&seed)
+        keys.sign[k] = sk
+        fill(&mut keys.mac[k])
+        // 手元（スタック）の写しを消す
+        secret.wipe(&mut seed)
+        secret.wipe(&mut sk)
         k += 1
     }
-    io.puts("keys: started (4 keys generated from RDRAND, kept in the secret area)\n")
+    io.puts("keys: started (4 Ed25519 signing keys and 4 MAC keys from RDRAND, kept in the secret area)\n")
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
@@ -56,14 +85,32 @@ extern "C" fn _start(info: u64) -> ! {
                 [kura_abi.OK, n, 0, 0]
             }
             kura_abi.KEYS_SIGN => {
-                // badge = 使用を許可された鍵の番号（9.1）。MR1 = データの長さ、データは IPC バッファ
-                if badge >= 4 { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
-                    let mut n = r.mr(1)
-                    if n > 512 { n = 512 }
+                // badge = 使用を許可された鍵の番号（9.1）
+                if badge >= NKEYS { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
                     let mut d: [512]u8 = [0; 512]
-                    let mut i: u64 = 0
-                    while i < n { d[i as usize] = sys.get_byte(i); i += 1 }
-                    let mac = sha256.hmac(&keys[badge as usize], &d[0..n as usize])
+                    let n = read_data(&r, &mut d)
+                    let sig = ed25519.sign(&keys.sign[badge as usize], &d[0..n])
+                    sys.put_bytes(&sig)
+                    len = sys.words_for(64)
+                    [kura_abi.OK, 64, 0, 0]
+                }
+            }
+            kura_abi.KEYS_PUBLIC => {
+                if badge >= NKEYS { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let sk = &keys.sign[badge as usize]
+                    let mut pk: [32]u8 = [0; 32]
+                    let mut i = 0
+                    while i < 32 { pk[i] = sk[32 + i]; i += 1 }
+                    sys.put_bytes(&pk)
+                    len = sys.words_for(32)
+                    [kura_abi.OK, 32, 0, 0]
+                }
+            }
+            kura_abi.KEYS_MAC => {
+                if badge >= NKEYS { [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] } else {
+                    let mut d: [512]u8 = [0; 512]
+                    let n = read_data(&r, &mut d)
+                    let mac = sha256.hmac(&keys.mac[badge as usize], &d[0..n])
                     sys.put_bytes(&mac)
                     len = sys.words_for(32)
                     [kura_abi.OK, 32, 0, 0]

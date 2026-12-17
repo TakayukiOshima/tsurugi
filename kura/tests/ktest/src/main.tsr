@@ -445,10 +445,37 @@ extern "C" fn _start(info: u64) -> ! {
         && s21 == kura_abi.E_INVALID_ARGUMENT && sdel == kura_abi.OK && sre == kura_abi.OK), "secret frame: mapped once, never copied, shared, DMA'd or executed")
 
     // 鍵管理：鍵を外に出さずに処理だけを代行する
-    let n = sys.put_bytes("hello".as_bytes())
+    // 署名は Ed25519：公開鍵を受け取り、こちらで検証する（書き換えたデータ・別の鍵の公開鍵では通らない）
+    let msg = "hello, kura".as_bytes()
+    let n = sys.put_bytes(msg)
     let sg = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n), [0, n, 0, 0])
+    let mut sig: [64]u8 = [0; 64]
+    let mut i: u64 = 0
+    while i < 64 { sig[i as usize] = sys.get_byte(i); i += 1 }
+    let pq = sys.call(CAP_KEYS, kura_abi.KEYS_PUBLIC, 1, [0, 0, 0, 0])
+    let mut pk: [32]u8 = [0; 32]
+    i = 0
+    while i < 32 { pk[i as usize] = sys.get_byte(i); i += 1 }
+    let good = kura_crypto.ed25519.verify(&pk, msg, &sig)
+    let tampered = kura_crypto.ed25519.verify(&pk, "hello, kurb".as_bytes(), &sig)
+    // 同じデータをもう一度署名すると同じ署名（RFC 8032 は決定的）
+    let n2 = sys.put_bytes(msg)
+    let sg2 = sys.call(CAP_KEYS, kura_abi.KEYS_SIGN, sys.words_for(n2), [0, n2, 0, 0])
+    let mut same = sg2.mr(0) == kura_abi.OK
+    i = 0
+    while i < 64 { if sys.get_byte(i) != sig[i as usize] { same = false }; i += 1 }
+    let n3 = sys.put_bytes(msg)
+    let mc = sys.call(CAP_KEYS, kura_abi.KEYS_MAC, sys.words_for(n3), [0, n3, 0, 0])
     let rn = sys.call(CAP_KEYS, kura_abi.KEYS_RANDOM, 1, [16, 0, 0, 0])
-    result("KEYS", sg.mr(0) == kura_abi.OK && sg.mr(1) == 32 && rn.mr(0) == kura_abi.OK, "HMAC by key server, RDRAND")
+    io.puts("KTEST: KEYS public key ")
+    io.hex_bytes(&pk[0..8])
+    io.puts("..., signature verifies ")
+    io.puts(if good { "yes" } else { "no" })
+    io.puts(", tampered data verifies ")
+    io.puts(if tampered { "yes" } else { "no" })
+    io.puts("\n")
+    result("KEYS", sg.mr(0) == kura_abi.OK && sg.mr(1) == 64 && pq.mr(0) == kura_abi.OK && pq.mr(1) == 32 && good && !tampered && same
+        && mc.mr(0) == kura_abi.OK && mc.mr(1) == 32 && rn.mr(0) == kura_abi.OK, "Ed25519 signature by key server verifies with its public key, HMAC, RDRAND")
 
     // T-11：送信者のいない Endpoint に 10 ms のタイムアウトで Recv → 約 10 ms 後に Timeout
     let ep2 = new_obj(kura_abi.OBJ_ENDPOINT, 0)
