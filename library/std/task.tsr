@@ -1,46 +1,211 @@
 //! 非同期処理と構造化並行性（§7.13、L-C・L-E-06）
 //!
-//! - `Future[T]`：まだ実行していない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。
-//!   `.await`（または `wait()`）で、待っているスレッドの上で実行して値を得る
+//! - `Future[T]`：まだ終わっていない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。
+//!   `poll` で少しずつ進め、値が出たら `Some` を返す。`.await`（`async` の中）は、待つ Future が
+//!   まだ終わっていなければ自分も中断して呼出し元に制御を返し、次の poll で続きから再開する
+//! - `async` の本体は処理系が状態機械に変換する（中断点をまたぐ局所変数はヒープ上のフレームに置く）。
+//!   そのため 1つのスレッドの上で多数のタスクを切り替えて実行できる（`run_all`・`join_local`・`Executor`）
+//! - `sleep(ms)`・`yield_now()`：スレッドを止めずに待つ Future
 //! - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ
-//! - `join(a, b)`・`join_all(fs)`：複数の Future を並行に実行して、すべての値を待つ Future を作る
+//! - `join(a, b)`・`join_all(fs)`：複数の Future を別々のスレッドで並行に実行して、すべての値を待つ Future を作る
 //! - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる
 //! - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。
 //!   1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す
 //! - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する
 //!
-//! v0.1 の実行器は「タスクごとに1つの OS スレッド」で、Future は状態機械に変換しない。
-//! `.await` は Future を現在のスレッドで最後まで実行する（並行に動かすには `spawn`・`join` を使う）。
+//! `.await` で中断できるのは `async` の本体の中だけである。同期的な関数から待つ `wait()`・`block_on` は、
+//! 終わるまで現在のスレッドで poll を繰り返す（待つものがなければ短く眠る）。
 //! パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
 
 use std.atomic.{AtomicU32, Ordering}
 use std.sync.{Arc, Mutex, channel, Sender, Receiver}
 use std.thread.JoinHandle
 
+// ---- Context・状態機械との取り決め ----
+
+/// 1回の poll の文脈。処理系が生成する状態機械（coroutine.rs）はフィールドを番号で読み書きするので、
+/// 順序を変えないこと：0 = 中断したか、1 = フレームのアドレスを置く場所
+@lang("coroutine_context")
+pub struct Context {
+    pending: bool
+    frame: *mut usize
+    /// 待っているタイマーのうち最も早い期限（`std.time.Instant` の起点からのミリ秒。0 = なし）
+    wake_at: u64
+}
+
+impl Context {
+    fn new(frame: *mut usize) -> Context {
+        Context { pending: false, frame: frame, wake_at: 0 }
+    }
+    /// 期限 at（ミリ秒）に起こしてほしいと伝える
+    fn wake_at_ms(&mut self, at: u64) {
+        if self.wake_at == 0 || at < self.wake_at { self.wake_at = at }
+    }
+}
+
+/// `async` の本体を FnOnce にするための目印（処理系が本体の先頭で消費する）
+pub struct Once {}
+
+impl Once {
+    pub fn consume(self) {}
+}
+
+/// 中断点。`async` の本体の中の呼出しは処理系が「状態を保存して Pending で戻る」に置き換える
+@lang("coroutine_suspend")
+pub fn suspend(cx: *mut Context) {
+    panic("std.task.suspend called outside an async body")
+}
+
+/// 状態機械のフレームを確保する（処理系が最初の poll で呼ぶ）
+@lang("coroutine_frame_alloc")
+pub fn frame_alloc[F]() -> *mut F {
+    let n = std.intrinsics.size_of[F]()
+    let size = if n == 0 { 1 } else { n }
+    unsafe {
+        // SAFETY: 確保失敗は停止する。中身は状態機械が初期化する
+        let p = std.sys.malloc(size)
+        if p.is_null() { std.sys.tsr_alloc_failed(size) }
+        p as *mut F
+    }
+}
+
+fn frame_free(addr: usize) {
+    // SAFETY: addr は frame_alloc が返したアドレスで、まだ解放していない
+    if addr != 0 { unsafe { std.sys.free(addr as *mut u8) } }
+}
+
+fn now_ms() -> u64 {
+    // SAFETY: 単調時計を読むだけ
+    unsafe { std.sys.tsr_clock_ns() } / 1000000
+}
+
 // ---- Future ----
 
-/// まだ実行していない計算。値を得るには `.await`・`wait()` で実行する。何もせずに drop すると計算は実行されない
+/// まだ終わっていない計算。`poll` で進め、値が出たら Some を返す。
+/// 何もせずに drop すると計算は実行されない（途中で drop すると、中断点をまたいで持っていた値は解放されない）
 pub struct Future[T] {
-    run: Box[dyn FnOnce() -> T + Send]
+    body: Box[dyn FnMut(*mut Context) -> Option[T] + Send]
+    /// 状態機械のフレームのアドレス（0 = まだない）
+    frame: usize
+}
+
+/// `Future.coroutine` の本体を保持する（一度も poll しないで drop したときだけ本体を drop する）
+struct CoroCell[F] {
+    f: std.mem.ManuallyDrop[F]
+    started: bool
+}
+
+impl[F] Drop for CoroCell[F] {
+    fn drop(&mut self) {
+        // SAFETY: 一度も呼んでいなければ本体はまだここにある
+        if !self.started { unsafe { std.mem.ManuallyDrop.drop(&mut self.f) } }
+    }
 }
 
 impl[T] Future[T] {
-    /// f を実行する Future を作る（f はまだ実行しない）
-    pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T] {
-        Future { run: Box.new(f) }
+    /// 1歩進める。終わっていれば Some(値)。cx は呼出し元の Context（null なら最上位）
+    pub fn poll(&mut self, cx: *mut Context) -> Option[T] {
+        let mut sub = Context.new(&mut self.frame as *mut usize)
+        let r = {
+            let b: &mut Box[dyn FnMut(*mut Context) -> Option[T] + Send] = &mut self.body
+            b(&mut sub as *mut Context)
+        }
+        if r.is_some() {
+            frame_free(self.frame)
+            self.frame = 0
+        } else if sub.wake_at != 0 && !(cx as usize == 0) {
+            // SAFETY: cx は呼出し元の生きている Context
+            unsafe { (*cx).wake_at_ms(sub.wake_at) }
+        }
+        r
     }
-    /// Future を現在のスレッドで実行し、値を返す（`.await` と同じ）
-    pub fn wait(self) -> T {
-        let f = self.run
-        f()
+    /// Future を現在のスレッドで最後まで実行し、値を返す（`block_on` と同じ）
+    pub fn wait(mut self) -> T {
+        let mut idle = 0u64
+        let mut dummy = 0usize
+        loop {
+            let mut top = Context.new(&mut dummy as *mut usize)
+            match self.poll(&mut top as *mut Context) {
+                Some(v) => return v
+                None => {}
+            }
+            idle = park(top.wake_at, idle)
+        }
     }
 }
 
+impl[T] Drop for Future[T] {
+    fn drop(&mut self) {
+        frame_free(self.frame)
+        self.frame = 0
+    }
+}
+
+/// 何も進まなかったときに少し待つ。期限があればそこまで（最大 10ms）、なければ回数に応じて 0〜2ms 眠る
+fn park(wake_at: u64, idle: u64) -> u64 {
+    if wake_at != 0 {
+        let now = now_ms()
+        if wake_at > now {
+            let d = wake_at - now
+            std.thread.sleep_ms(if d > 10 { 10 } else { d })
+        }
+        return 0
+    }
+    if idle < 16 {
+        std.thread.yield_now()
+    } else {
+        std.thread.sleep_ms(if idle < 64 { 1 } else { 2 })
+    }
+    idle + 1
+}
+
 impl[T: 'static] Future[T] {
+    /// f を実行する Future を作る（f はまだ実行しない。最初の poll で最後まで実行する）
+    pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T] {
+        let mut slot = Some(f)
+        Future.poll_fn(move |_cx: *mut Context| -> Option[T] {
+            match slot.take() {
+                Some(g) => Some(g())
+                None => panic("Future polled after completion")
+            }
+        })
+    }
+    /// poll のたびに f を呼ぶ Future を作る。f が None を返すと「まだ」（Pending）
+    pub fn poll_fn[F: FnMut(*mut Context) -> Option[T] + Send + 'static](f: F) -> Future[T] {
+        Future { body: Box.new(f), frame: 0 }
+    }
+    /// 状態機械に変換した `async` の本体から Future を作る（処理系が生成する呼出し。§7.13）。
+    /// 本体は中断すると Context の pending を立てて戻る。そのときの戻り値は意味を持たないので捨てる
+    pub fn coroutine[F: FnOnce(*mut Context) -> T + Send + 'static](f: F) -> Future[T] {
+        let mut cell = CoroCell { f: std.mem.ManuallyDrop.new(f), started: false }
+        Future.poll_fn(move |cx: *mut Context| -> Option[T] {
+            // SAFETY: 本体は最初の呼出しで環境をフレームへ移し、以後は環境を読まない（coroutine.rs）。
+            // そのため同じ環境のビット列で何度呼んでもよい
+            let g = unsafe { std.mem.ManuallyDrop.take(&mut cell.f) }
+            cell.started = true
+            let v = g(cx)
+            // SAFETY: cx は poll が渡した、生きている Context を指す
+            if unsafe { (*cx).pending } {
+                std.mem.forget(v)
+                None
+            } else {
+                Some(v)
+            }
+        })
+    }
     /// 値を g で変換する Future を作る
     pub fn map[U: 'static, G: FnOnce(T) -> U + Send + 'static](self, g: G) -> Future[U] {
-        let f = self.run
-        Future.new(move || g(f()))
+        let mut f = self
+        let mut g = Some(g)
+        Future.poll_fn(move |cx: *mut Context| -> Option[U] {
+            match f.poll(cx) {
+                Some(v) => match g.take() {
+                    Some(h) => Some(h(v))
+                    None => panic("Future polled after completion")
+                }
+                None => None
+            }
+        })
     }
 }
 
@@ -54,23 +219,169 @@ impl[T: Send + 'static] Future[T] {
 /// `.await` で待てるもの。`Future[T]`・`Task[T]` が実装する
 pub trait Awaitable {
     type Output
-    /// 値が得られるまで待つ
-    fn wait_output(self) -> Self.Output
+    /// 待つための Future に変える
+    fn into_future(self) -> Future[Self.Output]
 }
 
 impl[T] Awaitable for Future[T] {
     type Output = T
-    fn wait_output(self) -> T { self.wait() }
+    fn into_future(self) -> Future[T] { self }
 }
 
-/// `e.await` の実体（処理系が `async` の中の `e.await` をこの呼出しに置き換える）
+/// `e.await` の脱糖が使う（処理系が生成する呼出し）
+pub fn into_future[A: Awaitable](a: A) -> Future[A.Output] {
+    a.into_future()
+}
+
+/// `e.await` の脱糖が使う：値を置く場所
+pub fn empty_slot[T]() -> Option[T] { None }
+
+/// `e.await` の脱糖が使う：1歩進め、まだ終わっていなければ true（中断して待つ）
+pub fn poll_into[T](f: &mut Future[T], cx: *mut Context, out: &mut Option[T]) -> bool {
+    match f.poll(cx) {
+        Some(v) => {
+            *out = Some(v)
+            false
+        }
+        None => true
+    }
+}
+
+/// `e.await` の脱糖が使う：値を取り出す
+pub fn take_slot[T](out: Option[T]) -> T {
+    match out {
+        Some(v) => v
+        None => panic("awaited value missing")
+    }
+}
+
+/// 値が得られるまで待つ（同期的な関数から。`a.into_future().wait()` と同じ）
 pub fn await_value[A: Awaitable](a: A) -> A.Output {
-    a.wait_output()
+    a.into_future().wait()
 }
 
 /// Future を現在のスレッドで実行し、値を返す（同期的な関数から `async fn` を呼ぶとき）
 pub fn block_on[T](f: Future[T]) -> T {
     f.wait()
+}
+
+/// ms ミリ秒後に終わる Future（スレッドを止めない。`async` の中で `.await` すると、その間ほかのタスクが動く）
+pub fn sleep(ms: u64) -> Future[()] {
+    let mut until = 0u64
+    Future.poll_fn(move |cx: *mut Context| -> Option[()] {
+        let now = now_ms()
+        if until == 0 { until = now + ms }
+        if now >= until { return Some(()) }
+        // SAFETY: cx は poll が渡した、生きている Context を指す
+        unsafe { (*cx).wake_at_ms(until) }
+        None
+    })
+}
+
+/// 1回だけ中断して、ほかのタスクに順番を譲る Future
+pub fn yield_now() -> Future[()] {
+    let mut yielded = false
+    Future.poll_fn(move |_cx: *mut Context| -> Option[()] {
+        if yielded { return Some(()) }
+        yielded = true
+        None
+    })
+}
+
+// ---- 1つのスレッドの上での並行実行 ----
+
+/// 2つの Future を現在のスレッドの上で交互に進め、両方の値を待つ Future を作る（スレッドを作らない）
+pub fn join_local[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)] {
+    let mut fa = a
+    let mut fb = b
+    let mut va: Option[A] = None
+    let mut vb: Option[B] = None
+    Future.poll_fn(move |cx: *mut Context| -> Option[(A, B)] {
+        if va.is_none() { va = fa.poll(cx) }
+        if vb.is_none() { vb = fb.poll(cx) }
+        if va.is_some() && vb.is_some() {
+            return Some((va.take().unwrap(), vb.take().unwrap()))
+        }
+        None
+    })
+}
+
+/// Future をすべて現在のスレッドの上で交互に進め、値を元の順に並べた Vec を返す Future を作る（スレッドを作らない）
+pub fn join_all_local[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]] {
+    let mut fs = fs
+    let mut outs: Vec[Option[T]] = Vec.new()
+    for _ in 0..fs.len() { outs.push(None) }
+    Future.poll_fn(move |cx: *mut Context| -> Option[Vec[T]] {
+        let mut left = 0usize
+        for i in 0..fs.len() {
+            if outs[i].is_none() {
+                outs[i] = fs[i].poll(cx)
+                if outs[i].is_none() { left += 1 }
+            }
+        }
+        if left > 0 { return None }
+        let mut v = Vec.new()
+        for o in outs.iter_mut() { v.push(o.take().unwrap()) }
+        Some(v)
+    })
+}
+
+/// Future をすべて現在のスレッドの上で実行し、値を元の順に返す（`join_all_local(fs).wait()`）
+pub fn run_all[T: Send + 'static](fs: Vec[Future[T]]) -> Vec[T] {
+    join_all_local(fs).wait()
+}
+
+/// 1つのスレッドの上で多数のタスクを切り替えて実行する実行器。
+/// `spawn` で加えたタスクを `run` が順に poll し、`.await` で中断したタスクは後で続きから再開する
+pub struct Executor {
+    tasks: Vec[Option[Future[()]]]
+    polls: u64
+}
+
+impl Executor {
+    pub fn new() -> Executor { Executor { tasks: Vec.new(), polls: 0 } }
+    /// タスクを加える（`run` まで実行しない）
+    pub fn spawn(&mut self, f: Future[()]) { self.tasks.push(Some(f)) }
+    /// まだ終わっていないタスクの数
+    pub fn pending(&self) -> usize {
+        let mut n = 0usize
+        for t in self.tasks.iter() { if t.is_some() { n += 1 } }
+        n
+    }
+    /// これまでに行った poll の回数
+    pub fn polls(&self) -> u64 { self.polls }
+    /// すべてのタスクを1回ずつ poll する。まだ終わっていないタスクがあれば true
+    pub fn run_once(&mut self) -> bool {
+        let mut dummy = 0usize
+        let mut top = Context.new(&mut dummy as *mut usize)
+        self.run_with(&mut top as *mut Context)
+    }
+    fn run_with(&mut self, top: *mut Context) -> bool {
+        let mut left = false
+        for i in 0..self.tasks.len() {
+            let done = match &mut self.tasks[i] {
+                Some(f) => {
+                    self.polls += 1
+                    f.poll(top).is_some()
+                }
+                None => false
+            }
+            if done { self.tasks[i] = None }
+            if self.tasks[i].is_some() { left = true }
+        }
+        left
+    }
+    /// すべてのタスクが終わるまで実行する
+    pub fn run(&mut self) {
+        let mut idle = 0u64
+        let mut dummy = 0usize
+        loop {
+            let mut top = Context.new(&mut dummy as *mut usize)
+            if !self.run_with(&mut top as *mut Context) { break }
+            idle = park(top.wake_at, idle)
+        }
+        self.tasks.clear()
+    }
 }
 
 // ---- Task ----
@@ -94,28 +405,53 @@ impl[T] Task[T] {
     pub fn is_finished(&self) -> bool { self.handle.is_finished() }
 }
 
-impl[T] Awaitable for Task[T] {
+impl[T: Send + 'static] Awaitable for Task[T] {
     type Output = T
-    fn wait_output(self) -> T { self.join() }
+    /// 終わるまで Pending を返し続ける Future（待つ側のスレッドを止めない）
+    fn into_future(self) -> Future[T] {
+        let mut t = Some(self)
+        Future.poll_fn(move |_cx: *mut Context| -> Option[T] {
+            let fin = match &t { Some(x) => x.is_finished(), None => panic("Future polled after completion") }
+            if !fin { return None }
+            Some(t.take().unwrap().join())
+        })
+    }
 }
 
-/// 2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つスレッドで実行する）
+/// 2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つ側で poll する）
 pub fn join[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)] {
-    Future.new(move || {
-        let t = spawn(a)
-        let vb = b.wait()
-        (t.join(), vb)
+    let mut fa = Some(a)
+    let mut t: Option[Future[A]] = None
+    let mut fb = b
+    let mut va: Option[A] = None
+    let mut vb: Option[B] = None
+    Future.poll_fn(move |cx: *mut Context| -> Option[(A, B)] {
+        if let Some(f) = fa.take() { t = Some(spawn(f).into_future()) }
+        if va.is_none() {
+            if let Some(f) = &mut t { va = f.poll(cx) }
+        }
+        if vb.is_none() { vb = fb.poll(cx) }
+        if va.is_some() && vb.is_some() {
+            return Some((va.take().unwrap(), vb.take().unwrap()))
+        }
+        None
     })
 }
 
-/// Future をすべて並行に実行し、値を元の順に並べた Vec を返す Future を作る
+/// Future をすべて別々のスレッドで並行に実行し、値を元の順に並べた Vec を返す Future を作る
 pub fn join_all[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]] {
-    Future.new(move || {
-        let mut ts: Vec[Task[T]] = Vec.new()
-        for f in fs { ts.push(spawn(f)) }
-        let mut out = Vec.new()
-        for t in ts { out.push(t.join()) }
-        out
+    let mut pending = Some(fs)
+    let mut inner: Option[Future[Vec[T]]] = None
+    Future.poll_fn(move |cx: *mut Context| -> Option[Vec[T]] {
+        if let Some(fs) = pending.take() {
+            let mut ts: Vec[Future[T]] = Vec.new()
+            for f in fs { ts.push(spawn(f).into_future()) }
+            inner = Some(join_all_local(ts))
+        }
+        match &mut inner {
+            Some(f) => f.poll(cx)
+            None => panic("Future polled after completion")
+        }
     })
 }
 

@@ -1,0 +1,8 @@
+error[E2019]: `r` (type `Rc[usize]`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]`
+ --> async_not_send.tsr:7:9
+  |
+7 |     let r = Rc.new(5usize)
+  |         ^ 
+  |
+
+aborting due to 1 previous error(s)

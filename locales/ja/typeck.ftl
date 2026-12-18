@@ -132,3 +132,4 @@ typeck-len-param-unknown = comptime 引数 { $names } の値を推論できま�
 typeck-len-no-solution = `{ $eq }` を満たす comptime 引数 { $names } の値はありません
 typeck-len-declared-here = 期待する長さはここで宣言されています
 typeck-async-borrowed-param = v0.1 の `async fn` は借用を引数に取れません（戻り値の Future は `'static` でなければならないため）。`String`・`Vec[T]`・`Arc[T]` などの所有する値を渡してください
+typeck-async-not-send-across-await = `{ $name }`（型 `{ $ty }`）は Send ではありませんが、`.await` をまたいで生きています。Future は Send でなければならないので、`.await` の前に drop するか、`Arc[T]` などの Send な型を使ってください

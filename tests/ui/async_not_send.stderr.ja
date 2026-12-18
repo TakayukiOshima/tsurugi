@@ -1,0 +1,8 @@
+error[E2019]: `r`（型 `Rc[usize]`）は Send ではありませんが、`.await` をまたいで生きています。Future は Send でなければならないので、`.await` の前に drop するか、`Arc[T]` などの Send な型を使ってください
+ --> async_not_send.tsr:7:9
+  |
+7 |     let r = Rc.new(5usize)
+  |         ^ 
+  |
+
+1 件のエラーのためコンパイルを中止しました

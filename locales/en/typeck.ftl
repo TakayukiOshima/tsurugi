@@ -132,3 +132,4 @@ typeck-len-param-unknown = cannot infer the value of comptime parameter(s) { $na
 typeck-len-no-solution = no value of comptime parameter(s) { $names } satisfies `{ $eq }`
 typeck-len-declared-here = the expected length is declared here
 typeck-async-borrowed-param = an `async fn` cannot take borrowed parameters in v0.1 (the returned Future must be `'static`); pass owned values such as `String`, `Vec[T]` or `Arc[T]`
+typeck-async-not-send-across-await = `{ $name }` (type `{ $ty }`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]`

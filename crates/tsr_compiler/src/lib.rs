@@ -1,6 +1,7 @@
 //! Tsurugi コンパイラ本体：名前解決 → 型検査 → MIR → 借用検査 → 単相化 → コード生成
 pub mod appmanifest;
 pub mod collect;
+pub mod coroutine;
 pub mod ctx;
 pub mod derive;
 pub mod dynobj;
@@ -33,6 +34,9 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
     if !tcx.diags.has_errors() {
         mir_build::build_all(&mut tcx);
         borrowck::borrowck_all(&mut tcx);
+    }
+    if !tcx.diags.has_errors() {
+        coroutine::transform_all(&mut tcx);
     }
     if !tcx.diags.has_errors() {
         eval_consts(&tcx);

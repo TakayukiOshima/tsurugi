@@ -176,8 +176,10 @@ struct PlaceRef {
     variant: Option<u32>,
 }
 
-const FN_PTR_BASE: u64 = 0x7000_0000_0000;
-const VTABLE_BASE: u64 = 0x7800_0000_0000;
+// 整数にしたポインタは ((割当て番号 + 1) << 32) | オフセット。割当て番号は実行中に増え続ける
+// （局所変数の領域も割り当てる）ので、関数ポインタ・vtable の番号はそれより十分上に置く
+const FN_PTR_BASE: u64 = 0x7000_0000_0000_0000;
+const VTABLE_BASE: u64 = 0x7800_0000_0000_0000;
 
 impl<'a> Interp<'a> {
     pub fn new(tcx: &'a Tcx, lcx: &'a LayoutCx, mode: Mode) -> Self {

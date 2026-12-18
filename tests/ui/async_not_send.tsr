@@ -1,0 +1,20 @@
+// expect: error E2019
+// §7.13 中断点（.await）をまたいで Send でない値を持つと、Future を他のスレッドへ送れないので誤り
+use std.rc.Rc
+use std.task.yield_now
+
+async fn hold() -> usize {
+    let r = Rc.new(5usize)
+    yield_now().await
+    *r
+}
+
+async fn fine() -> usize {
+    let n = { let r = Rc.new(5usize); *r }
+    yield_now().await
+    n
+}
+
+fn main() {
+    println("{} {}", hold().wait(), fine().wait())
+}

@@ -458,13 +458,14 @@ fn main() {
 
 **条項 7.13.2（async ブロック）**：`async { … }`・`async move { … }` は、ブロックを実行する `Future[T]`（`T` はブロックの型）を作る式である。ブロックは捕捉する変数を常に値で捕捉する（`move` は書いても書かなくても同じ）。
 
-**条項 7.13.3（.await）**：`e.await` は、`e` が `std.task.Awaitable` を実装するとき（`Future[T]`・`Task[T]`）、その値（`Awaitable.Output`）が得られるまで待つ。`.await` は `async fn` の本体と `async` ブロックの中にだけ書ける。それ以外の場所、および `async` の中に書いたクロージャの本体に書くことは E2019 である。同期的な関数から Future を待つには `std.task.block_on(f)` または `f.wait()` を使う。
+**条項 7.13.3（.await）**：`e.await` は、`e` が `std.task.Awaitable` を実装するとき（`Future[T]`・`Task[T]`）、その値（`Awaitable.Output`）が得られるまで待つ。待つ Future がまだ終わっていなければ、`async` の本体は中断して呼出し元に制御を返し、次に poll されたときに続きから再開する（スレッドを止めない）。中断点をまたいで生きている局所変数の型は `Send` でなければならない（E2019）。`.await` は `async fn` の本体と `async` ブロックの中にだけ書ける。それ以外の場所、および `async` の中に書いたクロージャの本体に書くことは E2019 である。同期的な関数から Future を待つには `std.task.block_on(f)` または `f.wait()` を使う。
 
 **条項 7.13.4（並行な実行）**：
 
 1. `std.task.spawn(f)` は Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す（`T: Send + 'static`）。`.await`・`join()` で終了を待ち、`is_finished()` で待たずに確かめる。待たずに drop したタスクは切り離されて動き続ける。
 2. `join(a, b)` は2つの Future を並行に実行して `(A, B)` を返す Future、`join_all(fs)` は Vec の Future をすべて並行に実行して値を元の順に並べた Vec を返す Future である。
-3. `Future.ready(v)` は値が決まっている Future、`f.map(g)` は値を変換する Future を作る。
+3. `Future.ready(v)` は値が決まっている Future、`f.map(g)` は値を変換する Future を作る。`Future.poll_fn(f)` は poll のたびに `f(cx)` を呼び、`None` なら未完了とする Future を作る。`f.poll(cx)` は1歩進め、終わっていれば `Some(値)` を返す。
+4. 1つのスレッドの上での並行実行：`join_local(a, b)`・`join_all_local(fs)` は Future を待つ側のスレッドの上で交互に poll する。`run_all(fs)` はそれを最後まで実行する。`Executor` は `spawn` で加えた多数のタスクを `run` で1つのスレッドの上で切り替えて実行する。`sleep(ms)`・`yield_now()` はスレッドを止めずに待つ Future である。
 
 **条項 7.13.5（取消し）**：`std.task.CancelToken` は協調的な取消しの合図である。複製は同じ合図を共有する。`t.child()` で作った子は、親が取り消されると取り消された状態になるが、子を取り消しても親は取り消されない。タスクは `is_cancelled()`・`check()`（取り消されていれば `Err(Cancelled)`）を見て自分で止まる。`sleep_ms(ms)` は取り消されると早めに戻って false を返す。動いているタスクを外から強制的に止める手段はない。
 
@@ -510,4 +511,4 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** 実行器は「タスクごとに1つの OS スレッド」で、`async fn` は状態機械に変換しない（構文解析の段階で、本体を `move` クロージャとして持つ `Future.new(…)` に置き換え、`e.await` を `std.task.await_value(e)` に置き換える）。`.await` は Future を待っているスレッドの上で最後まで実行し、並行に動かすのは `spawn`・`join`・`TaskGroup` である。このため、借用を引数に取る `async fn`、`Send` でない値を捕捉する Future、1つのスレッドの上で多数のタスクを切り替える実行は未実装である。MIR インタプリタはスレッドを協調的に実行するので、動いているタスクの取消しや Supervisor の監督は機械語のバックエンドでだけ意図どおりに動く。
+> **[v1.0 実装]** `async` の本体は状態機械に変換する。構文解析は本体を、`*mut std.task.Context` を引数に取る `move` クロージャとして持つ `std.task.Future.coroutine(…)` に置き換え、`e.await` を「`std.task.poll_into` で1歩進め、まだなら `std.task.suspend` を呼ぶループ」に置き換える。借用検査の後、`suspend` を呼ぶクロージャ本体を再開可能な関数に書き換える（`crates/tsr_compiler/src/coroutine.rs`）：Context 以外の局所変数をヒープ上のフレーム（`(状態, 局所変数…)`）に置き、`suspend` を「状態を保存して pending を立てて戻る」に、入口を「状態で分岐して続きへ飛ぶ」にする。これにより、1つのスレッドの上で多数のタスクを切り替えて実行できる（`join_local`・`join_all_local`・`run_all`・`Executor`、スレッドを止めない `sleep`・`yield_now`）。中断点をまたいで生きている局所変数の型は Send でなければならない（E2019）。未実装：借用を引数に取る `async fn`（E2019）、中断中の Future を drop したときのフレーム内の値の解放（フレームの領域だけを解放する）、待っているものが進んだら起こす仕組み（waker。待つ側は短く眠って poll し直す。タイマーは期限まで眠る）。

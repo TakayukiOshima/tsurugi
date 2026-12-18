@@ -1,0 +1,125 @@
+use std.task.{Future, Executor, yield_now, sleep, join_local, join_all_local, run_all, spawn}
+use std.sync.{Arc, Mutex}
+
+fn log(l: &Arc[Mutex[Vec[String]]], s: String) {
+    l.lock().push(s)
+}
+
+// 中断点をまたいで局所変数（String・Vec・ループ変数・借用）を持つ
+async fn worker(name: String, n: u32, l: Arc[Mutex[Vec[String]]]) -> u32 {
+    let mut acc: Vec[u32] = Vec.new()
+    let mut i = 0u32
+    while i < n {
+        let tag = format("{}{}", name, i)
+        yield_now().await
+        log(&l, tag)
+        acc.push(i * 10)
+        i += 1
+    }
+    let r = &acc
+    yield_now().await
+    let mut s = 0u32
+    for x in r.iter() { s += *x }
+    s
+}
+
+async fn nested(l: Arc[Mutex[Vec[String]]]) -> u32 {
+    let a = worker(String.from("x"), 2, l.clone()).await
+    let b: u32 = async { 5u32 }.await
+    let v = [1u32, 2, 3]
+    let k = 1usize
+    yield_now().await
+    a + b + v[k]
+}
+
+async fn early(x: i64) -> Result[i64, String] {
+    yield_now().await
+    if x < 0 { return Err(String.from("neg")) }
+    let y: i64 = parse(x).await?
+    Ok(y + 1)
+}
+
+async fn parse(x: i64) -> Result[i64, String] {
+    yield_now().await
+    if x == 7 { Err(String.from("seven")) } else { Ok(x * 2) }
+}
+
+async fn sleeper(ms: u64) -> u64 {
+    sleep(ms).await
+    sleep(ms).await
+    ms
+}
+
+// ジェネリックな async fn・入れ子の async ブロック・中断点をまたぐ早期 return
+async fn gen[T: Clone + Send + 'static](x: T, n: usize) -> Vec[T] {
+    let mut v = Vec.new()
+    for _ in 0..n {
+        yield_now().await
+        let inner = async { yield_now().await; 1usize }
+        let k: usize = inner.await
+        for _ in 0..k { v.push(x.clone()) }
+    }
+    v
+}
+
+async fn early_ret(n: u32) -> Result[u32, String] {
+    let mut s = String.from("x")
+    for i in 0..n {
+        yield_now().await
+        s.push_str("y")
+        if i == 3 { return Err(s) }
+    }
+    Ok(n)
+}
+
+fn main() {
+    // 1つのスレッドの上で2つのタスクが .await ごとに交互に進む
+    let l = Arc.new(Mutex.new(Vec.new()))
+    let (a, b) = join_local(worker(String.from("a"), 3, l.clone()), worker(String.from("b"), 3, l.clone())).wait()
+    println("{} {}", a, b)
+    println("{:?}", *l.lock())
+
+    // Executor：多数のタスクを1スレッドで切り替える
+    let l2 = Arc.new(Mutex.new(Vec.new()))
+    let total = Arc.new(Mutex.new(0u32))
+    let mut ex = Executor.new()
+    for i in 0..100u32 {
+        let l3 = l2.clone()
+        let t = total.clone()
+        ex.spawn(async move {
+            let v = worker(format("t{}-", i), 2, l3).await
+            *t.lock() += v
+        })
+    }
+    println("pending {}", ex.pending())
+    ex.run()
+    println("total {} logs {} pending {}", *total.lock(), l2.lock().len(), ex.pending())
+    println("polls>=300 {}", ex.polls() >= 300)
+
+    println("{}", nested(Arc.new(Mutex.new(Vec.new()))).wait())
+    println("{:?} {:?} {:?}", early(3).wait(), early(-1).wait(), early(7).wait())
+    let empty: Vec[Future[i64]] = Vec.new()
+    println("{}", run_all(empty).len())
+
+    // sleep はスレッドを止めない：3つの 50ms×2 の待ちが並行に進む（順に待てば 300ms）
+    let t0 = std.time.Instant.now()
+    let v = join_all_local(Vec.from([sleeper(50), sleeper(50), sleeper(50)])).wait()
+    let el = t0.elapsed_ms()
+    println("{:?} concurrent {}", v, el >= 90 && el < 270)
+
+    // スレッドで動くタスクを .await してもスレッドを止めない
+    let l4 = Arc.new(Mutex.new(Vec.new()))
+    let l5 = l4.clone()
+    let t = spawn(async move { 41u32 })
+    let r = join_local(async move { t.await + 1 }, worker(String.from("w"), 2, l5)).wait()
+    println("{:?}", r)
+
+    // 一度も poll しないで drop しても、捕捉した値は解放される
+    let s = String.from("dropped")
+    let f = async move { s.len() }
+    std.mem.drop(f)
+    println("{:?} {:?}", gen(String.from("ab"), 3).wait(), early_ret(2).wait())
+    let gs: Vec[Future[Vec[u8]]] = Vec.from([gen(1u8, 2), gen(2u8, 3)])
+    println("{:?} {:?}", join_all_local(gs).wait(), early_ret(9).wait())
+    println("ok")
+}

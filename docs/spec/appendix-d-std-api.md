@@ -5034,20 +5034,60 @@ pub fn f32_from_bits(b: u32) -> f32
 
 ## `std.task`
 
-非同期処理と構造化並行性（§7.13、L-C・L-E-06）  - `Future[T]`：まだ実行していない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。 `.await`（または `wait()`）で、待っているスレッドの上で実行して値を得る - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ - `join(a, b)`・`join_all(fs)`：複数の Future を並行に実行して、すべての値を待つ Future を作る - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。 1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する  v0.1 の実行器は「タスクごとに1つの OS スレッド」で、Future は状態機械に変換しない。 `.await` は Future を現在のスレッドで最後まで実行する（並行に動かすには `spawn`・`join` を使う）。 パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
+非同期処理と構造化並行性（§7.13、L-C・L-E-06）  - `Future[T]`：まだ終わっていない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。 `poll` で少しずつ進め、値が出たら `Some` を返す。`.await`（`async` の中）は、待つ Future が まだ終わっていなければ自分も中断して呼出し元に制御を返し、次の poll で続きから再開する - `async` の本体は処理系が状態機械に変換する（中断点をまたぐ局所変数はヒープ上のフレームに置く）。 そのため 1つのスレッドの上で多数のタスクを切り替えて実行できる（`run_all`・`join_local`・`Executor`） - `sleep(ms)`・`yield_now()`：スレッドを止めずに待つ Future - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ - `join(a, b)`・`join_all(fs)`：複数の Future を別々のスレッドで並行に実行して、すべての値を待つ Future を作る - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。 1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する  `.await` で中断できるのは `async` の本体の中だけである。同期的な関数から待つ `wait()`・`block_on` は、 終わるまで現在のスレッドで poll を繰り返す（待つものがなければ短く眠る）。 パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
+
+```tsurugi
+pub struct Context
+```
+1回の poll の文脈。処理系が生成する状態機械（coroutine.rs）はフィールドを番号で読み書きするので、 順序を変えないこと：0 = 中断したか、1 = フレームのアドレスを置く場所
+
+**`impl Context`**
+
+- `fn new(frame: *mut usize) -> Context`
+- `fn wake_at_ms(&mut self, at: u64)` — 期限 at（ミリ秒）に起こしてほしいと伝える
+
+```tsurugi
+pub struct Once
+```
+`async` の本体を FnOnce にするための目印（処理系が本体の先頭で消費する）
+
+**`impl Once`**
+
+- `pub fn consume(self)`
+
+```tsurugi
+pub fn suspend(cx: *mut Context)
+```
+中断点。`async` の本体の中の呼出しは処理系が「状態を保存して Pending で戻る」に置き換える
+
+```tsurugi
+pub fn frame_alloc[F]() -> *mut F
+```
+状態機械のフレームを確保する（処理系が最初の poll で呼ぶ）
 
 ```tsurugi
 pub struct Future[T]
 ```
-まだ実行していない計算。値を得るには `.await`・`wait()` で実行する。何もせずに drop すると計算は実行されない
+まだ終わっていない計算。`poll` で進め、値が出たら Some を返す。 何もせずに drop すると計算は実行されない（途中で drop すると、中断点をまたいで持っていた値は解放されない）
+
+**`impl[F] Drop for CoroCell[F]`**
+
+- `fn drop(&mut self)`
 
 **`impl[T] Future[T]`**
 
-- `pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T]` — f を実行する Future を作る（f はまだ実行しない）
-- `pub fn wait(self) -> T` — Future を現在のスレッドで実行し、値を返す（`.await` と同じ）
+- `pub fn poll(&mut self, cx: *mut Context) -> Option[T]` — 1歩進める。終わっていれば Some(値)。cx は呼出し元の Context（null なら最上位）
+- `pub fn wait(mut self) -> T` — Future を現在のスレッドで最後まで実行し、値を返す（`block_on` と同じ）
+
+**`impl[T] Drop for Future[T]`**
+
+- `fn drop(&mut self)`
 
 **`impl[T: 'static] Future[T]`**
 
+- `pub fn new[F: FnOnce() -> T + Send + 'static](f: F) -> Future[T]` — f を実行する Future を作る（f はまだ実行しない。最初の poll で最後まで実行する）
+- `pub fn poll_fn[F: FnMut(*mut Context) -> Option[T] + Send + 'static](f: F) -> Future[T]` — poll のたびに f を呼ぶ Future を作る。f が None を返すと「まだ」（Pending）
+- `pub fn coroutine[F: FnOnce(*mut Context) -> T + Send + 'static](f: F) -> Future[T]` — 状態機械に変換した `async` の本体から Future を作る（処理系が生成する呼出し。§7.13）。 本体は中断すると Context の pending を立てて戻る。そのときの戻り値は意味を持たないので捨てる
 - `pub fn map[U: 'static, G: FnOnce(T) -> U + Send + 'static](self, g: G) -> Future[U]` — 値を g で変換する Future を作る
 
 **`impl[T: Send + 'static] Future[T]`**
@@ -5060,22 +5100,82 @@ pub trait Awaitable
 `.await` で待てるもの。`Future[T]`・`Task[T]` が実装する
 
 - `type Output`
-- `fn wait_output(self) -> Self.Output` — 値が得られるまで待つ
+- `fn into_future(self) -> Future[Self.Output]` — 待つための Future に変える
 
 **`impl[T] Awaitable for Future[T]`**
 
 - `type Output = T`
-- `fn wait_output(self) -> T`
+- `fn into_future(self) -> Future[T]`
+
+```tsurugi
+pub fn into_future[A: Awaitable](a: A) -> Future[A.Output]
+```
+`e.await` の脱糖が使う（処理系が生成する呼出し）
+
+```tsurugi
+pub fn empty_slot[T]() -> Option[T]
+```
+`e.await` の脱糖が使う：値を置く場所
+
+```tsurugi
+pub fn poll_into[T](f: &mut Future[T], cx: *mut Context, out: &mut Option[T]) -> bool
+```
+`e.await` の脱糖が使う：1歩進め、まだ終わっていなければ true（中断して待つ）
+
+```tsurugi
+pub fn take_slot[T](out: Option[T]) -> T
+```
+`e.await` の脱糖が使う：値を取り出す
 
 ```tsurugi
 pub fn await_value[A: Awaitable](a: A) -> A.Output
 ```
-`e.await` の実体（処理系が `async` の中の `e.await` をこの呼出しに置き換える）
+値が得られるまで待つ（同期的な関数から。`a.into_future().wait()` と同じ）
 
 ```tsurugi
 pub fn block_on[T](f: Future[T]) -> T
 ```
 Future を現在のスレッドで実行し、値を返す（同期的な関数から `async fn` を呼ぶとき）
+
+```tsurugi
+pub fn sleep(ms: u64) -> Future[()]
+```
+ms ミリ秒後に終わる Future（スレッドを止めない。`async` の中で `.await` すると、その間ほかのタスクが動く）
+
+```tsurugi
+pub fn yield_now() -> Future[()]
+```
+1回だけ中断して、ほかのタスクに順番を譲る Future
+
+```tsurugi
+pub fn join_local[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)]
+```
+2つの Future を現在のスレッドの上で交互に進め、両方の値を待つ Future を作る（スレッドを作らない）
+
+```tsurugi
+pub fn join_all_local[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]]
+```
+Future をすべて現在のスレッドの上で交互に進め、値を元の順に並べた Vec を返す Future を作る（スレッドを作らない）
+
+```tsurugi
+pub fn run_all[T: Send + 'static](fs: Vec[Future[T]]) -> Vec[T]
+```
+Future をすべて現在のスレッドの上で実行し、値を元の順に返す（`join_all_local(fs).wait()`）
+
+```tsurugi
+pub struct Executor
+```
+1つのスレッドの上で多数のタスクを切り替えて実行する実行器。 `spawn` で加えたタスクを `run` が順に poll し、`.await` で中断したタスクは後で続きから再開する
+
+**`impl Executor`**
+
+- `pub fn new() -> Executor`
+- `pub fn spawn(&mut self, f: Future[()])` — タスクを加える（`run` まで実行しない）
+- `pub fn pending(&self) -> usize` — まだ終わっていないタスクの数
+- `pub fn polls(&self) -> u64` — これまでに行った poll の回数
+- `pub fn run_once(&mut self) -> bool` — すべてのタスクを1回ずつ poll する。まだ終わっていないタスクがあれば true
+- `fn run_with(&mut self, top: *mut Context) -> bool`
+- `pub fn run(&mut self)` — すべてのタスクが終わるまで実行する
 
 ```tsurugi
 pub struct Task[T]
@@ -5093,20 +5193,20 @@ Future を新しいスレッドで今すぐ実行し始める
 - `pub fn join(self) -> T` — タスクの終了を待ち、値を返す
 - `pub fn is_finished(&self) -> bool` — タスクが終わったか（待たずに確かめる）
 
-**`impl[T] Awaitable for Task[T]`**
+**`impl[T: Send + 'static] Awaitable for Task[T]`**
 
 - `type Output = T`
-- `fn wait_output(self) -> T`
+- `fn into_future(self) -> Future[T]` — 終わるまで Pending を返し続ける Future（待つ側のスレッドを止めない）
 
 ```tsurugi
 pub fn join[A: Send + 'static, B: Send + 'static](a: Future[A], b: Future[B]) -> Future[(A, B)]
 ```
-2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つスレッドで実行する）
+2つの Future を並行に実行し、両方の値を待つ Future を作る（a は別のスレッド、b は待つ側で poll する）
 
 ```tsurugi
 pub fn join_all[T: Send + 'static](fs: Vec[Future[T]]) -> Future[Vec[T]]
 ```
-Future をすべて並行に実行し、値を元の順に並べた Vec を返す Future を作る
+Future をすべて別々のスレッドで並行に実行し、値を元の順に並べた Vec を返す Future を作る
 
 ```tsurugi
 @derive(Clone)
