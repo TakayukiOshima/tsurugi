@@ -1,0 +1,20 @@
+comptime vec: 50
+in use: 1033
+99 hello 42
+allocations so far > 0: true
+after vec/string/box: 0
+map 200 deque 100 sorted 1 rc 3 dyn 25
+after collections: 0
+threads: 4000
+after threads: 0
+async: 55
+after async: 0
+aligned 64: true in use 100
+aligned 4096: true
+arena used 48 gap 8
+arena full: true
+arena reset 0 peak 48
+buffer arena: false true
+counting allocs 1 live 128 peak 128 in place true
+counting frees 1 live 0
+at end: 0

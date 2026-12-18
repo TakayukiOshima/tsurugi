@@ -1,0 +1,8 @@
+error[E2075]: the type `Plain` of the `@global_allocator` static does not implement `Allocator`; a global allocator must implement `std.alloc.Allocator` and `Share`
+ --> global_allocator_trait.tsr:5:8
+  |
+5 | static A: Plain = Plain {}
+  |        ^ 
+  |
+
+aborting due to 1 previous error(s)

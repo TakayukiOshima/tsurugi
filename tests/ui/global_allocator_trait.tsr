@@ -1,0 +1,7 @@
+// @global_allocator の static の型は Allocator を実装しなければならない（E2075）
+struct Plain {}
+
+@global_allocator
+static A: Plain = Plain {}
+
+fn main() {}

@@ -1,0 +1,15 @@
+error[E2075]: `@global_allocator` can only be put on a `static` item
+ --> global_allocator_errors.tsr:8:4
+  |
+8 | fn f() {}
+  |    ^ 
+  |
+
+error[E2075]: only one `@global_allocator` may be defined in a program
+ --> global_allocator_errors.tsr:8:4
+  |
+8 | fn f() {}
+  |    ^ 
+  |
+
+aborting due to 2 previous error(s)

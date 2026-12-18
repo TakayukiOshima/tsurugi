@@ -8,7 +8,7 @@
 
 | 層 | 前提 | モジュール |
 |---|---|---|
-| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` |
+| core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` `alloc`（`Layout`・`Allocator`・`Arena.from_buffer`・`Counting`） |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
 | std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
 
@@ -240,6 +240,52 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 - `std.mem`：`swap(&mut a, &mut b)`、`replace(&mut dst, v)`、`take(&mut v)`（`Default` で置き換える）、`drop(v)`、`size_of`・`align_of`・`forget`、`ManuallyDrop[T]`。`ManuallyDrop.new(v)` で包んだ値は、スコープを抜けても、構造体のフィールドや配列の要素として親が drop されても、中身の drop が呼ばれない（`needs_drop[ManuallyDrop[T]]()` は偽）。中身は `Deref`・`DerefMut` で使い、`ManuallyDrop.into_inner(m)` で取り出す（以後は普通に drop される）。`unsafe fn ManuallyDrop.drop(&mut m)` は中身をその場で drop し、`unsafe fn ManuallyDrop.take(&mut m)` は中身を読み出して返す（どちらも、その後に同じ中身を使うと未定義動作）。`T` に応じて `Clone`・`Default`・`Eq`・`Debug` を実装する。
 - `std.ptr`：生ポインタのメソッド（`add`・`is_null`・`null`・`null_mut`）。
 - メモリ確保に失敗するとパニックする（`tsr_alloc_failed`）。
+
+### 13.8.1 アロケータ（std.alloc、L-M-09）
+
+- `Layout`：確保する領域の大きさと整列（2 の冪）。`Layout.new(size, align)`・`Layout.of[T]()`・`Layout.array[T](n)`。
+- `trait Allocator`：`fn allocate(&self, layout) -> *mut u8`（失敗すると null）と `unsafe fn deallocate(&self, p, layout)` を実装する。`unsafe fn reallocate(&self, p, old, new_size) -> *mut u8` は既定で「新しく確保して写し、古い領域を解放する」。`&self` を取るので、状態は `Cell` やアトミック型で持つ。
+- `System`：C の `malloc`・`realloc`・`free` を使う。整列が 16 を超える領域は余分に確保して揃える。
+- `Global`：プログラム全体のアロケータ（下の `@global_allocator`、なければ `System`）。`alloc_raw(size, align)`・`unsafe dealloc_raw(p, size, align)`・`unsafe realloc_raw(p, old_size, align, new_size)` も同じものを使う。
+- `Arena`：先頭から詰めて確保し、個々には解放しないバンプアロケータ。`Arena.new(cap)`（領域はグローバルアロケータから）または `unsafe Arena.from_buffer(p, len)`（呼出し側の領域。ヒープなしで使える）。`reset(&mut self)` で全体を捨てる（`&mut` を取るので、確保した領域への参照が残っていれば借用検査で拒否される）。最後に確保した領域の `deallocate`・`reallocate` はその場で縮める・伸ばす。`used`・`peak`・`capacity`。
+- `Counting[A]`：内側のアロケータに転送しながら、確保・解放の回数（`allocations`・`deallocations`）と使用中のバイト数（`live_bytes`・`peak_bytes`）をアトミックに数える。
+
+**条項 13.8.1（グローバルアロケータ）**：`@global_allocator` を付けた `static` を1つ置くと、標準ライブラリのヒープ確保（`Vec`・`String`・`Box`・`Rc`・`Arc`・`HashMap`・`VecDeque`・整列の作業領域・非同期関数のフレーム）はすべてその値の `Allocator` の実装を通る。
+
+1. 付けられるのは `static` だけで、プログラム（依存パッケージを含む）全体で1つだけ。型は `Allocator` と `Share` を実装しなければならない。違反は E2075。
+2. 解放（`deallocate`）には確保したときと同じ `Layout` が渡される。
+3. コンパイル時の評価（§10）は static を読めないので、`comptime` の中のヒープ確保は常に `System` を使う。
+4. アロケータの中で標準ライブラリのヒープ（`Vec` など）を使うと、同じアロケータを再帰的に呼ぶ。
+5. ランタイム（C）が確保して渡す領域（ファイルの内容・子プロセスの出力など）は `std.sys.free` で解放し、グローバルアロケータを通らない。
+
+```tsurugi
+use std.alloc.{Allocator, Layout, System}
+use std.atomic.{AtomicU64, Ordering}
+
+struct Tracking { bytes: AtomicU64 }
+
+impl Allocator for Tracking {
+    fn allocate(&self, layout: Layout) -> *mut u8 {
+        self.bytes.fetch_add(layout.size() as u64, Ordering.Relaxed)
+        System {}.allocate(layout)
+    }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        self.bytes.fetch_sub(layout.size() as u64, Ordering.Relaxed)
+        // SAFETY: p は allocate が System で確保した領域
+        unsafe { System {}.deallocate(p, layout) }
+    }
+}
+
+@global_allocator
+static TRACK: Tracking = Tracking { bytes: AtomicU64.new(0) }
+
+fn main() {
+    let v = Vec.from_slice(&[1u64, 2, 3])
+    println("{} bytes in use", TRACK.bytes.load(Ordering.Relaxed))   // 32 bytes in use
+}
+```
+
+> **[v1.0 実装]** コンパイラは借用検査の後に、`std.alloc` の3つの入口（lang 項目 `global_alloc`・`global_dealloc`・`global_realloc`）の MIR の中の既定のアロケータ（static `SYSTEM`・型 `System`）を利用者の static とその型に置き換える（`alloc_hook.rs`）。入口の本体は総称関数 `allocate_with[A: Allocator](&A, …)` を呼ぶだけなので、トレイトのメソッドは単相化のときに利用者の実装へ解決され、間接呼出しは残らない。コレクションの型引数としてのアロケータ（`Vec[T, A]` のような確保先の指定）は持たない。
 
 ## 13.8a アトミック型（std.atomic、core 層）
 

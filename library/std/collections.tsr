@@ -864,7 +864,7 @@ impl[T] VecDeque[T] {
             unsafe {
                 // SAFETY: cap が 0 のときは未確保のダミーポインタなので null を渡して新規確保する
                 let old = if old_cap == 0 { std.ptr.null_mut[u8]() } else { self.ptr as *mut u8 }
-                let p = std.sys.realloc(old, n * size)
+                let p = std.alloc.realloc_raw(old, old_cap * size, std.intrinsics.align_of[T](), n * size)
                 if p.is_null() { std.sys.tsr_alloc_failed(n * size) }
                 self.ptr = p as *mut T
             }
@@ -1171,11 +1171,11 @@ impl[T] VecDeque[T] {
                 unsafe {
                     // SAFETY: 新しい領域に head..cap（first 個）と 0..second を順に移し、古い領域を解放する。
                     // 要素はビット単位で移動するだけで、二重に解放されない
-                    let p = std.sys.realloc(std.ptr.null_mut[u8](), self.cap * size) as *mut T
+                    let p = std.alloc.alloc_raw(self.cap * size, std.intrinsics.align_of[T]()) as *mut T
                     if p.is_null() { std.sys.tsr_alloc_failed(self.cap * size) }
                     std.intrinsics.copy_nonoverlapping(self.ptr.add(self.head) as *const T, p, first)
                     std.intrinsics.copy_nonoverlapping(self.ptr as *const T, p.add(first), second)
-                    std.sys.free(self.ptr as *mut u8)
+                    std.alloc.dealloc_raw(self.ptr as *mut u8, self.cap * std.intrinsics.size_of[T](), std.intrinsics.align_of[T]())
                     self.ptr = p
                 }
             }
@@ -1226,8 +1226,8 @@ impl[T] std.ops.Drop for VecDeque[T] {
         }
         if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
             unsafe {
-                // SAFETY: cap > 0 で要素の大きさが 0 でなければ、ptr は realloc で確保した領域
-                std.sys.free(self.ptr as *mut u8)
+                // SAFETY: cap > 0 で要素の大きさが 0 でなければ、ptr は realloc_raw で確保した領域
+                std.alloc.dealloc_raw(self.ptr as *mut u8, self.cap * std.intrinsics.size_of[T](), std.intrinsics.align_of[T]())
             }
         }
     }

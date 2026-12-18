@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：148 コード、169 種類のメッセージ。
+収録数：149 コード、172 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -142,6 +142,9 @@
 | E2072 | 配列（`{ $ty }`）の長さが決まっていないので、配列のパターンで照合できません。型注釈で長さを与えてください | the length of the array (`{ $ty }`) must be known before it is matched with a slice pattern; add a type annotation |  |
 | E2073 | 配列の長さが一致しません：`{ $expected }` が必要ですが `{ $found }` です | mismatched array lengths: expected `{ $expected }`, found `{ $found }` |  |
 | E2074 | comptime 引数 { $name } が実装の対象の型 `{ $ty }` から決まりません | comptime parameter(s) { $name } are not determined by the implemented type `{ $ty }` |  |
+| E2075 | `@global_allocator` はプログラム全体で1つだけ定義できます | only one `@global_allocator` may be defined in a program |  |
+| E2075 | `@global_allocator` は `static` 項目にだけ付けられます | `@global_allocator` can only be put on a `static` item |  |
+| E2075 | `@global_allocator` の static の型 `{ $ty }` は `{ $trait }` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります | the type `{ $ty }` of the `@global_allocator` static does not implement `{ $trait }`; a global allocator must implement `std.alloc.Allocator` and `Share` |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

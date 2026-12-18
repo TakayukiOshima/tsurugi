@@ -27,7 +27,7 @@ pub struct Weak[T] {
 /// # Safety
 /// p は Box.into_raw で確保した RcBox で、強参照・弱参照がもう残っておらず、中身は drop 済みであること
 unsafe fn dealloc_box[T](p: *mut RcBox[T]) {
-    if std.intrinsics.size_of[RcBox[T]]() > 0 { std.sys.free(p as *mut u8) }
+    if std.intrinsics.size_of[RcBox[T]]() > 0 { std.alloc.dealloc_raw(p as *mut u8, std.intrinsics.size_of[RcBox[T]](), std.intrinsics.align_of[RcBox[T]]()) }
 }
 
 impl[T] Rc[T] {

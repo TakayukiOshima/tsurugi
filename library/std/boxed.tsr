@@ -13,7 +13,7 @@ impl[T] Box[T] {
             let p = if size == 0 {
                 std.ptr.dangling[T]()
             } else {
-                let raw = std.sys.malloc(size)
+                let raw = std.alloc.alloc_raw(size, std.intrinsics.align_of[T]())
                 if raw.is_null() { std.sys.tsr_alloc_failed(size) }
                 raw as *mut T
             }
@@ -41,7 +41,7 @@ impl[T] Box[T] {
         unsafe {
             // SAFETY: 値を取り出してから領域だけを解放し、Box の drop は行わない
             let v = std.intrinsics.ptr_read(self.ptr as *const T)
-            if std.intrinsics.size_of[T]() > 0 { std.sys.free(self.ptr as *mut u8) }
+            if std.intrinsics.size_of[T]() > 0 { std.alloc.dealloc_raw(self.ptr as *mut u8, std.intrinsics.size_of[T](), std.intrinsics.align_of[T]()) }
             std.intrinsics.forget(self)
             v
         }
@@ -55,7 +55,7 @@ impl[T] Box[T] {
 @lang("box_free_moved")
 pub unsafe fn box_free_moved[T](p: *mut T) {
     // SAFETY: 呼出し側（コンパイラが生成する呼出し口）が上の条件を保証する
-    if std.intrinsics.size_of[T]() > 0 { std.sys.free(p as *mut u8) }
+    if std.intrinsics.size_of[T]() > 0 { std.alloc.dealloc_raw(p as *mut u8, std.intrinsics.size_of[T](), std.intrinsics.align_of[T]()) }
 }
 
 impl[T] std.ops.Deref for Box[T] {
@@ -73,7 +73,8 @@ impl[T] std.ops.Drop for Box[T] {
             // SAFETY: ptr は new で確保した、初期化済みの値を指す
             std.intrinsics.drop_in_place(self.ptr)
             // T は dyn Trait でもよい：大きさは値から求める
-            if std.intrinsics.size_of_val(self.ptr as *const T) > 0 { std.sys.free(self.ptr as *mut u8) }
+            let sz = std.intrinsics.size_of_val(self.ptr as *const T)
+            if sz > 0 { std.alloc.dealloc_raw(self.ptr as *mut u8, sz, std.intrinsics.align_of_val(self.ptr as *const T)) }
         }
     }
 }

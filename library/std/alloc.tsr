@@ -1,0 +1,331 @@
+//! メモリの確保とアロケータの差し替え（L-M-09、§13.6）
+//!
+//! - `Layout`：確保する領域の大きさと整列
+//! - `Allocator`：アロケータのトレイト。`allocate`・`deallocate` を実装する（`reallocate` は既定の実装がある）
+//! - `System`：C の `malloc`・`realloc`・`free` を使う既定のアロケータ
+//! - `Global`：プログラム全体のアロケータ（`@global_allocator` で差し替えたもの。なければ `System`）
+//! - `Arena`：個々には解放せず、まとめて捨てるバンプアロケータ
+//! - `Counting[A]`：確保の回数と使用中のバイト数を数えるラッパ
+//!
+//! `@global_allocator static A: T = …`（`T: Allocator + Share`）と書くと、`Vec`・`String`・`Box`・`Rc`・`Arc`・
+//! `HashMap`・`VecDeque`・非同期のフレームなど、標準ライブラリのヒープ確保がすべて `A` を通る。
+//! グローバルアロケータの中で標準ライブラリのヒープ（`Vec` など）を使うと再帰になるので使わないこと。
+
+/// 確保する領域の大きさ（バイト）と整列（2 の冪）
+@derive(Clone, Copy, Eq, Debug)
+pub struct Layout {
+    size: usize
+    align: usize
+}
+
+impl Layout {
+    /// 整列が 2 の冪でなければパニックする
+    pub fn new(size: usize, align: usize) -> Layout {
+        if align == 0 || (align & (align - 1)) != 0 { panic("Layout.new: align must be a power of two") }
+        Layout { size: size, align: align }
+    }
+    /// 型 T の値 1 つ分
+    pub fn of[T]() -> Layout {
+        Layout { size: std.intrinsics.size_of[T](), align: std.intrinsics.align_of[T]() }
+    }
+    /// 型 T の値 n 個の配列。大きさが溢れるとパニックする
+    pub fn array[T](n: usize) -> Layout {
+        let s = std.intrinsics.size_of[T]()
+        if s != 0 && n > 18446744073709551615usize / s { panic("Layout.array: size overflow") }
+        Layout { size: s * n, align: std.intrinsics.align_of[T]() }
+    }
+    pub fn size(&self) -> usize { self.size }
+    pub fn align(&self) -> usize { self.align }
+}
+
+/// アロケータ。`allocate` は layout.size バイト・layout.align に整列した領域を返し、確保できなければ null を返す。
+/// layout.size は 0 より大きい（大きさ 0 の確保は呼出し側が避ける）。
+@lang("Allocator")
+pub trait Allocator {
+    fn allocate(&self, layout: Layout) -> *mut u8
+    /// # Safety
+    /// p は同じアロケータの allocate・reallocate が layout で返した領域で、まだ解放していないこと。
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout)
+    /// 領域の大きさを new_size に変える。中身は短いほうの長さまで保たれる。失敗すると null を返し、元の領域はそのまま。
+    ///
+    /// # Safety
+    /// p は同じアロケータが old で返した領域で、まだ解放していないこと。
+    unsafe fn reallocate(&self, p: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        let n = self.allocate(Layout { size: new_size, align: old.align })
+        if !n.is_null() {
+            let k = if old.size < new_size { old.size } else { new_size }
+            // SAFETY: 両方の領域は k バイト以上あり、別々の確保なので重ならない。p の条件は呼出し側が保証する
+            unsafe {
+                std.intrinsics.copy_nonoverlapping(p as *const u8, n, k)
+                self.deallocate(p, old)
+            }
+        }
+        n
+    }
+}
+
+/// C の malloc を使うアロケータ。整列が 16 を超える領域は余分に確保して揃える
+@lang("alloc_system")
+pub struct System {}
+
+const MALLOC_ALIGN: usize = 16
+
+impl Allocator for System {
+    fn allocate(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: malloc は任意の大きさで呼べる。整列を揃える場合は、元のポインタを揃えた位置の直前の 8 バイトに置く
+        unsafe {
+            if layout.align <= MALLOC_ALIGN { return std.sys.malloc(layout.size) }
+            let raw = std.sys.malloc(layout.size + layout.align)
+            if raw.is_null() { return raw }
+            let a = ((raw as usize) + layout.align) & !(layout.align - 1)
+            *((a - 8) as *mut usize) = raw as usize
+            a as *mut u8
+        }
+    }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: p は allocate が返した領域（呼出し側が保証する）
+        unsafe {
+            if layout.align <= MALLOC_ALIGN { std.sys.free(p) } else { std.sys.free(*(((p as usize) - 8) as *const usize) as *mut u8) }
+        }
+    }
+    unsafe fn reallocate(&self, p: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: 整列が malloc の既定以下なら realloc がそのまま使える。p の条件は呼出し側が保証する
+        unsafe {
+            if old.align <= MALLOC_ALIGN { return std.sys.realloc(p, new_size) }
+            let n = self.allocate(Layout { size: new_size, align: old.align })
+            if !n.is_null() {
+                std.intrinsics.copy_nonoverlapping(p as *const u8, n, if old.size < new_size { old.size } else { new_size })
+                self.deallocate(p, old)
+            }
+            n
+        }
+    }
+}
+
+unsafe impl std.marker.Send for System {}
+unsafe impl std.marker.Share for System {}
+
+/// プログラム全体のアロケータ（`@global_allocator` で差し替えたもの、なければ System）。
+/// 標準ライブラリのコレクションが使うのと同じ領域を確保する
+pub struct Global {}
+
+impl Allocator for Global {
+    fn allocate(&self, layout: Layout) -> *mut u8 { alloc_raw(layout.size, layout.align) }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+        unsafe { dealloc_raw(p, layout.size, layout.align) }
+    }
+    unsafe fn reallocate(&self, p: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+        unsafe { realloc_raw(p, old.size, old.align, new_size) }
+    }
+}
+
+unsafe impl std.marker.Send for Global {}
+unsafe impl std.marker.Share for Global {}
+
+// ---- グローバルアロケータの入口 ----
+// 利用者が @global_allocator を置くと、コンパイラは下の 3 つの関数の本体の SYSTEM を利用者の static に置き換える
+// （alloc_hook.rs）。標準ライブラリのヒープ確保はすべてこの 3 つを通る。コンパイル時の評価（§10）では常に malloc を使う。
+
+@lang("alloc_system_static")
+static SYSTEM: System = System {}
+
+fn allocate_with[A: Allocator](a: &A, size: usize, align: usize) -> *mut u8 { a.allocate(Layout { size: size, align: align }) }
+unsafe fn deallocate_with[A: Allocator](a: &A, p: *mut u8, size: usize, align: usize) {
+    // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+    unsafe { a.deallocate(p, Layout { size: size, align: align }) }
+}
+unsafe fn reallocate_with[A: Allocator](a: &A, p: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+    unsafe { a.reallocate(p, Layout { size: old_size, align: align }, new_size) }
+}
+
+/// グローバルアロケータで size バイト（align に整列）を確保する。失敗すると null を返す
+@lang("global_alloc")
+pub fn alloc_raw(size: usize, align: usize) -> *mut u8 {
+    // コンパイル時の評価では static を読めないので、利用者のアロケータを通さず malloc を使う
+    // SAFETY: malloc は任意の大きさで呼べる
+    if std.intrinsics.is_comptime() { return unsafe { std.sys.malloc(size) } }
+    allocate_with(&SYSTEM, size, align)
+}
+
+/// グローバルアロケータの領域を解放する
+///
+/// # Safety
+/// p は alloc_raw・realloc_raw が同じ大きさ・整列で返した領域で、まだ解放していないこと。
+@lang("global_dealloc")
+pub unsafe fn dealloc_raw(p: *mut u8, size: usize, align: usize) {
+    // SAFETY: 呼出し側の保証をそのまま引き継ぐ（コンパイル時の評価の領域は malloc で確保している）
+    if std.intrinsics.is_comptime() { unsafe { std.sys.free(p) }; return }
+    unsafe { deallocate_with(&SYSTEM, p, size, align) }
+}
+
+/// グローバルアロケータの領域の大きさを変える。p が null なら新しく確保する。失敗すると null を返す
+///
+/// # Safety
+/// p は null か、alloc_raw・realloc_raw が old_size・align で返した領域で、まだ解放していないこと。
+@lang("global_realloc")
+pub unsafe fn realloc_raw(p: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    // SAFETY: コンパイル時の評価の領域は malloc で確保している
+    if std.intrinsics.is_comptime() { return unsafe { std.sys.realloc(p, new_size) } }
+    if p.is_null() { return allocate_with(&SYSTEM, new_size, align) }
+    // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+    unsafe { reallocate_with(&SYSTEM, p, old_size, align, new_size) }
+}
+
+/// 確保に失敗したことを知らせて停止する
+pub fn handle_alloc_error(layout: Layout) -> ! {
+    // SAFETY: ランタイムの関数は大きさを表示して停止するだけ
+    unsafe { std.sys.tsr_alloc_failed(layout.size) }
+}
+
+// ---- バンプアロケータ ----
+
+/// 個々には解放せず、`reset` か drop でまとめて捨てるアロケータ（バンプアロケータ）。
+/// 確保は先頭から詰めていくだけなので速い。容量を超えると null を返す。`Cell` を使うので Share ではない
+pub struct Arena {
+    base: *mut u8
+    cap: usize
+    used: std.cell.Cell[usize]
+    peak: std.cell.Cell[usize]
+    owned: bool
+}
+
+impl Arena {
+    /// グローバルアロケータから cap バイトを確保して使う
+    pub fn new(cap: usize) -> Arena {
+        let c = if cap == 0 { 1usize } else { cap }
+        let p = alloc_raw(c, MALLOC_ALIGN)
+        if p.is_null() { handle_alloc_error(Layout { size: c, align: MALLOC_ALIGN }) }
+        Arena { base: p, cap: c, used: std.cell.Cell.new(0usize), peak: std.cell.Cell.new(0usize), owned: true }
+    }
+    /// 呼出し側が用意した領域を使う（ヒープを使わないので core 層でも使える）
+    ///
+    /// # Safety
+    /// base から len バイトは書込み可能で、Arena とそこから確保した領域を使い終わるまで有効なこと。
+    pub unsafe fn from_buffer(base: *mut u8, len: usize) -> Arena {
+        Arena { base: base, cap: len, used: std.cell.Cell.new(0usize), peak: std.cell.Cell.new(0usize), owned: false }
+    }
+    /// 使用中のバイト数（整列の詰め物を含む）
+    pub fn used(&self) -> usize { self.used.get() }
+    /// これまでの使用量の最大
+    pub fn peak(&self) -> usize { self.peak.get() }
+    pub fn capacity(&self) -> usize { self.cap }
+    /// 確保した領域をすべて捨てる。&mut self を取るので、確保した領域への参照が残っていないことは借用検査で保証される
+    pub fn reset(&mut self) { self.used.set(0) }
+}
+
+impl Allocator for Arena {
+    fn allocate(&self, layout: Layout) -> *mut u8 {
+        let start = self.base as usize + self.used.get()
+        let a = (start + layout.align - 1) & !(layout.align - 1)
+        let end = a - (self.base as usize) + layout.size
+        if end > self.cap { return std.ptr.null_mut[u8]() }
+        self.used.set(end)
+        if end > self.peak.get() { self.peak.set(end) }
+        a as *mut u8
+    }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        // 最後に確保した領域なら取り戻す（それ以外は reset まで残す）
+        if (p as usize) + layout.size == self.base as usize + self.used.get() {
+            self.used.set((p as usize) - (self.base as usize))
+        }
+    }
+    unsafe fn reallocate(&self, p: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        // 最後に確保した領域ならその場で伸び縮みさせる
+        if (p as usize) + old.size == self.base as usize + self.used.get() {
+            let end = (p as usize) - (self.base as usize) + new_size
+            if end > self.cap { return std.ptr.null_mut[u8]() }
+            self.used.set(end)
+            if end > self.peak.get() { self.peak.set(end) }
+            return p
+        }
+        let n = self.allocate(Layout { size: new_size, align: old.align })
+        if !n.is_null() {
+            // SAFETY: 新しい領域は古い領域の後ろにあり重ならない。p は old.size バイト以上ある（呼出し側の保証）
+            unsafe { std.intrinsics.copy_nonoverlapping(p as *const u8, n, if old.size < new_size { old.size } else { new_size }) }
+        }
+        n
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: owned なら base は new が alloc_raw(cap, 16) で確保した領域
+        if self.owned { unsafe { dealloc_raw(self.base, self.cap, MALLOC_ALIGN) } }
+    }
+}
+
+unsafe impl std.marker.Send for Arena {}
+
+// ---- 数えるラッパ ----
+
+/// 内側のアロケータへ転送しながら、確保・解放の回数と使用中のバイト数を数える。
+/// 数は不可分操作で更新するので、内側が Share なら `@global_allocator` にも使える
+pub struct Counting[A] {
+    inner: A
+    allocs: std.atomic.AtomicU64
+    frees: std.atomic.AtomicU64
+    live: std.atomic.AtomicU64
+    peak: std.atomic.AtomicU64
+}
+
+impl[A] Counting[A] {
+    pub fn new(inner: A) -> Counting[A] {
+        Counting {
+            inner: inner,
+            allocs: std.atomic.AtomicU64.new(0),
+            frees: std.atomic.AtomicU64.new(0),
+            live: std.atomic.AtomicU64.new(0),
+            peak: std.atomic.AtomicU64.new(0),
+        }
+    }
+    /// 確保（reallocate による新規確保を含む）の回数
+    pub fn allocations(&self) -> u64 { self.allocs.load(std.atomic.Ordering.Relaxed) }
+    /// 解放の回数
+    pub fn deallocations(&self) -> u64 { self.frees.load(std.atomic.Ordering.Relaxed) }
+    /// 使用中のバイト数
+    pub fn live_bytes(&self) -> u64 { self.live.load(std.atomic.Ordering.Relaxed) }
+    /// 使用中のバイト数の最大
+    pub fn peak_bytes(&self) -> u64 { self.peak.load(std.atomic.Ordering.Relaxed) }
+    pub fn inner(&self) -> &A { &self.inner }
+    fn grow(&self, n: u64) {
+        let now = self.live.fetch_add(n, std.atomic.Ordering.Relaxed) + n
+        let mut p = self.peak.load(std.atomic.Ordering.Relaxed)
+        while now > p {
+            match self.peak.compare_exchange(p, now, std.atomic.Ordering.Relaxed) {
+                Ok(_) => { return }
+                Err(x) => { p = x }
+            }
+        }
+    }
+}
+
+impl[A: Allocator] Allocator for Counting[A] {
+    fn allocate(&self, layout: Layout) -> *mut u8 {
+        let p = self.inner.allocate(layout)
+        if !p.is_null() {
+            self.allocs.fetch_add(1, std.atomic.Ordering.Relaxed)
+            self.grow(layout.size as u64)
+        }
+        p
+    }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+        unsafe { self.inner.deallocate(p, layout) }
+        self.frees.fetch_add(1, std.atomic.Ordering.Relaxed)
+        self.live.fetch_sub(layout.size as u64, std.atomic.Ordering.Relaxed)
+    }
+    unsafe fn reallocate(&self, p: *mut u8, old: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: 呼出し側の保証をそのまま引き継ぐ
+        let n = unsafe { self.inner.reallocate(p, old, new_size) }
+        if !n.is_null() {
+            if new_size >= old.size { self.grow((new_size - old.size) as u64) } else { self.live.fetch_sub((old.size - new_size) as u64, std.atomic.Ordering.Relaxed); }
+        }
+        n
+    }
+}
+
+unsafe impl[A: Send] std.marker.Send for Counting[A] {}
+unsafe impl[A: Share] std.marker.Share for Counting[A] {}

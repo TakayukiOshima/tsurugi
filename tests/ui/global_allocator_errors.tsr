@@ -1,0 +1,10 @@
+// @global_allocator の誤り（E2075）：static 以外に付けた、2つ以上ある
+struct Plain {}
+
+@global_allocator
+static A: std.alloc.System = std.alloc.System {}
+
+@global_allocator
+fn f() {}
+
+fn main() {}

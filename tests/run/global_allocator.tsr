@@ -1,0 +1,149 @@
+// @global_allocator（L-M-09）：標準ライブラリのヒープ確保がすべて利用者のアロケータを通り、
+// 確保と解放の大きさが一致すること（使用中のバイト数が元に戻ること）を確かめる
+use std.alloc.{Allocator, Arena, Counting, Global, Layout, System}
+use std.atomic.{AtomicU64, Ordering}
+use std.collections.{HashMap, VecDeque}
+use std.rc.Rc
+use std.sync.Arc
+
+struct Tracking {
+    count: AtomicU64
+    bytes: AtomicU64
+}
+
+impl Allocator for Tracking {
+    fn allocate(&self, layout: Layout) -> *mut u8 {
+        self.count.fetch_add(1, Ordering.Relaxed)
+        self.bytes.fetch_add(layout.size() as u64, Ordering.Relaxed)
+        System {}.allocate(layout)
+    }
+    unsafe fn deallocate(&self, p: *mut u8, layout: Layout) {
+        self.bytes.fetch_sub(layout.size() as u64, Ordering.Relaxed)
+        // SAFETY: p は allocate が System で確保した領域
+        unsafe { System {}.deallocate(p, layout) }
+    }
+}
+
+@global_allocator
+static TRACK: Tracking = Tracking { count: AtomicU64.new(0), bytes: AtomicU64.new(0) }
+
+fn live() -> u64 { TRACK.bytes.load(Ordering.Relaxed) }
+fn allocs() -> u64 { TRACK.count.load(Ordering.Relaxed) }
+
+trait Shape { fn area(&self) -> u64 }
+struct Sq { s: u64 }
+impl Shape for Sq { fn area(&self) -> u64 { self.s * self.s } }
+
+@derive(Clone, Copy)
+struct Wide { a: u64, b: u64 }
+
+const N: usize = comptime {
+    let mut v: Vec[u32] = Vec.new()
+    for i in 0..50u32 { v.push(i) }
+    v.len()
+}
+
+async fn add(a: u64, b: u64) -> u64 {
+    std.task.yield_now().await
+    a + b
+}
+
+fn main() {
+    println("comptime vec: {N}")
+    let base = live()
+    let a0 = allocs()
+    {
+        let mut v: Vec[u64] = Vec.new()
+        for i in 0..100 { v.push(i) }
+        let s = String.from("hello")
+        let bx = Box.new(42u32)
+        println("in use: {}", live() - base)
+        println("{} {} {}", v[99], s, *bx)
+    }
+    println("allocations so far > 0: {}", allocs() > a0)
+    println("after vec/string/box: {}", live() - base)
+    {
+        let mut m: HashMap[String, Vec[u64]] = HashMap.new()
+        for i in 0..200u64 { m.insert(format("k{i}"), Vec.from_slice(&[i, i * 2])) }
+        let mut d: VecDeque[u64] = VecDeque.new()
+        for i in 0..50 { d.push_back(i); d.push_front(i) }
+        d.make_contiguous()
+        let mut w: Vec[Wide] = Vec.new()
+        for i in 0..300u64 { w.push(Wide { a: 300 - i, b: i }) }
+        w.sort_by(|x, y| x.a.cmp(&y.a))
+        let r = Rc.new(Vec.from_slice(&[1u8, 2, 3]))
+        let r2 = r.clone()
+        let mut shapes: Vec[Box[dyn Shape]] = Vec.new()
+        shapes.push(Box.new(Sq { s: 3 }))
+        shapes.push(Box.new(Sq { s: 4 }))
+        let mut total = 0u64
+        for s in shapes.iter() { total += s.area() }
+        println("map {} deque {} sorted {} rc {} dyn {}", m.len(), d.len(), w[0].a, r2.len(), total)
+    }
+    println("after collections: {}", live() - base)
+    {
+        let shared = Arc.new(AtomicU64.new(0))
+        let mut hs: Vec[std.thread.JoinHandle[()]] = Vec.new()
+        for _ in 0..4 {
+            let c = shared.clone()
+            hs.push(std.thread.spawn(move || {
+                let mut v: Vec[u64] = Vec.new()
+                for i in 0..1000 { v.push(i) }
+                c.fetch_add(v.len() as u64, Ordering.Relaxed)
+            }))
+        }
+        for h in hs { h.join() }
+        println("threads: {}", shared.load(Ordering.Relaxed))
+    }
+    println("after threads: {}", live() - base)
+    {
+        let out = Arc.new(AtomicU64.new(0))
+        let mut ex = std.task.Executor.new()
+        for i in 0..10u64 {
+            let o = out.clone()
+            ex.spawn(async move { o.fetch_add(add(i, 1).await, Ordering.Relaxed); })
+        }
+        ex.run()
+        println("async: {}", out.load(Ordering.Relaxed))
+    }
+    println("after async: {}", live() - base)
+
+    // 整列の大きい確保（Global は TRACK を通る）
+    let g = Global {}
+    let l = Layout.new(100, 64)
+    let p = g.allocate(l)
+    println("aligned 64: {} in use {}", (p as usize) % 64 == 0, live() - base)
+    // SAFETY: p は g.allocate(l) の戻り値
+    unsafe { g.deallocate(p, l) }
+    let q = System {}.allocate(Layout.new(10, 4096))
+    println("aligned 4096: {}", (q as usize) % 4096 == 0)
+    // SAFETY: q は System の allocate の戻り値
+    unsafe { System {}.deallocate(q, Layout.new(10, 4096)) }
+
+    // アリーナ
+    let mut ar = Arena.new(1024)
+    let x = ar.allocate(Layout.of[u64]())
+    let y = ar.allocate(Layout.array[u32](10))
+    println("arena used {} gap {}", ar.used(), (y as usize) - (x as usize))
+    println("arena full: {}", ar.allocate(Layout.new(2000, 8)).is_null())
+    ar.reset()
+    println("arena reset {} peak {}", ar.used(), ar.peak())
+    let mut buf = [0u8; 64]
+    // SAFETY: buf は ar2 より長く生きる
+    let ar2 = unsafe { Arena.from_buffer(&mut buf as *mut [64]u8 as *mut u8, 64) }
+    let z = ar2.allocate(Layout.new(16, 16))
+    println("buffer arena: {} {}", z.is_null(), ar2.used() <= 31)
+
+    // 数えるラッパ
+    let cnt = Counting.new(Arena.new(256))
+    let c1 = cnt.allocate(Layout.new(64, 8))
+    // SAFETY: c1 は cnt が 64 バイトで確保した領域
+    let c2 = unsafe { cnt.reallocate(c1, Layout.new(64, 8), 128) }
+    println("counting allocs {} live {} peak {} in place {}", cnt.allocations(), cnt.live_bytes(), cnt.peak_bytes(), c1 == c2)
+    // SAFETY: c2 は 128 バイトの領域
+    unsafe { cnt.deallocate(c2, Layout.new(128, 8)) }
+    println("counting frees {} live {}", cnt.deallocations(), cnt.live_bytes())
+    std.mem.drop(ar)
+    std.mem.drop(cnt)
+    println("at end: {}", live() - base)
+}

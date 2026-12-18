@@ -133,3 +133,6 @@ typeck-len-no-solution = no value of comptime parameter(s) { $names } satisfies 
 typeck-len-declared-here = the expected length is declared here
 typeck-async-borrowed-param = an `async fn` cannot take borrowed parameters in v0.1 (the returned Future must be `'static`); pass owned values such as `String`, `Vec[T]` or `Arc[T]`
 typeck-async-not-send-across-await = `{ $name }` (type `{ $ty }`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]`
+typeck-global-allocator-not-static = `@global_allocator` can only be put on a `static` item
+typeck-global-allocator-multiple = only one `@global_allocator` may be defined in a program
+typeck-global-allocator-trait = the type `{ $ty }` of the `@global_allocator` static does not implement `{ $trait }`; a global allocator must implement `std.alloc.Allocator` and `Share`

@@ -35,7 +35,7 @@ impl[T] Vec[T] {
         unsafe {
             // SAFETY: cap が 0 のときは未確保のダミーポインタのため null を渡して新規確保する
             let old = if self.cap == 0 { std.ptr.null_mut[u8]() } else { self.ptr as *mut u8 }
-            let p = std.sys.realloc(old, new_cap * size)
+            let p = std.alloc.realloc_raw(old, self.cap * size, std.intrinsics.align_of[T](), new_cap * size)
             if p.is_null() { std.sys.tsr_alloc_failed(new_cap * size) }
             self.ptr = p as *mut T
         }
@@ -396,7 +396,7 @@ impl[T] std.ops.Drop for Vec[T] {
                 }
             }
             if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
-                std.sys.free(self.ptr as *mut u8)
+                std.alloc.dealloc_raw(self.ptr as *mut u8, self.cap * std.intrinsics.size_of[T](), std.intrinsics.align_of[T]())
             }
         }
     }
@@ -524,7 +524,7 @@ impl[T] std.ops.Drop for IntoIter[T] {
                 self.pos += 1
             }
             if self.cap > 0 && std.intrinsics.size_of[T]() > 0 {
-                std.sys.free(self.ptr as *mut u8)
+                std.alloc.dealloc_raw(self.ptr as *mut u8, self.cap * std.intrinsics.size_of[T](), std.intrinsics.align_of[T]())
             }
         }
     }

@@ -1,0 +1,15 @@
+error[E2075]: `@global_allocator` は `static` 項目にだけ付けられます
+ --> global_allocator_errors.tsr:8:4
+  |
+8 | fn f() {}
+  |    ^ 
+  |
+
+error[E2075]: `@global_allocator` はプログラム全体で1つだけ定義できます
+ --> global_allocator_errors.tsr:8:4
+  |
+8 | fn f() {}
+  |    ^ 
+  |
+
+2 件のエラーのためコンパイルを中止しました

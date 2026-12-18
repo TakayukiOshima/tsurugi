@@ -4826,6 +4826,110 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn is_ascii_hexdigit(self) -> bool`
 - `pub fn is_ascii_whitespace(self) -> bool` — ASCII の空白（空白・タブ・改行・改ページ・復帰）か
 
+## `std.alloc`
+
+メモリの確保とアロケータの差し替え（L-M-09、§13.6）  - `Layout`：確保する領域の大きさと整列 - `Allocator`：アロケータのトレイト。`allocate`・`deallocate` を実装する（`reallocate` は既定の実装がある） - `System`：C の `malloc`・`realloc`・`free` を使う既定のアロケータ - `Global`：プログラム全体のアロケータ（`@global_allocator` で差し替えたもの。なければ `System`） - `Arena`：個々には解放せず、まとめて捨てるバンプアロケータ - `Counting[A]`：確保の回数と使用中のバイト数を数えるラッパ  `@global_allocator static A: T = …`（`T: Allocator + Share`）と書くと、`Vec`・`String`・`Box`・`Rc`・`Arc`・ `HashMap`・`VecDeque`・非同期のフレームなど、標準ライブラリのヒープ確保がすべて `A` を通る。 グローバルアロケータの中で標準ライブラリのヒープ（`Vec` など）を使うと再帰になるので使わないこと。
+
+```tsurugi
+@derive(Clone, Copy, Eq, Debug)
+pub struct Layout
+```
+確保する領域の大きさ（バイト）と整列（2 の冪）
+
+**`impl Layout`**
+
+- `pub fn new(size: usize, align: usize) -> Layout` — 整列が 2 の冪でなければパニックする
+- `pub fn of[T]() -> Layout` — 型 T の値 1 つ分
+- `pub fn array[T](n: usize) -> Layout` — 型 T の値 n 個の配列。大きさが溢れるとパニックする
+- `pub fn size(&self) -> usize`
+- `pub fn align(&self) -> usize`
+
+```tsurugi
+pub trait Allocator
+```
+アロケータ。`allocate` は layout.size バイト・layout.align に整列した領域を返し、確保できなければ null を返す。 layout.size は 0 より大きい（大きさ 0 の確保は呼出し側が避ける）。
+
+- `fn allocate(&self, layout: Layout) -> *mut u8`
+
+```tsurugi
+pub struct System
+```
+C の malloc を使うアロケータ。整列が 16 を超える領域は余分に確保して揃える
+
+**`impl Allocator for System`**
+
+- `fn allocate(&self, layout: Layout) -> *mut u8`
+
+```tsurugi
+pub struct Global
+```
+プログラム全体のアロケータ（`@global_allocator` で差し替えたもの、なければ System）。 標準ライブラリのコレクションが使うのと同じ領域を確保する
+
+**`impl Allocator for Global`**
+
+- `fn allocate(&self, layout: Layout) -> *mut u8`
+
+```tsurugi
+pub fn alloc_raw(size: usize, align: usize) -> *mut u8
+```
+グローバルアロケータで size バイト（align に整列）を確保する。失敗すると null を返す
+
+```tsurugi
+pub unsafe fn dealloc_raw(p: *mut u8, size: usize, align: usize)
+```
+グローバルアロケータの領域を解放する  # Safety p は alloc_raw・realloc_raw が同じ大きさ・整列で返した領域で、まだ解放していないこと。
+
+```tsurugi
+pub unsafe fn realloc_raw(p: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8
+```
+グローバルアロケータの領域の大きさを変える。p が null なら新しく確保する。失敗すると null を返す  # Safety p は null か、alloc_raw・realloc_raw が old_size・align で返した領域で、まだ解放していないこと。
+
+```tsurugi
+pub fn handle_alloc_error(layout: Layout) -> !
+```
+確保に失敗したことを知らせて停止する
+
+```tsurugi
+pub struct Arena
+```
+個々には解放せず、`reset` か drop でまとめて捨てるアロケータ（バンプアロケータ）。 確保は先頭から詰めていくだけなので速い。容量を超えると null を返す。`Cell` を使うので Share ではない
+
+**`impl Arena`**
+
+- `pub fn new(cap: usize) -> Arena` — グローバルアロケータから cap バイトを確保して使う
+- `pub unsafe fn from_buffer(base: *mut u8, len: usize) -> Arena` — 呼出し側が用意した領域を使う（ヒープを使わないので core 層でも使える）  # Safety base から len バイトは書込み可能で、Arena とそこから確保した領域を使い終わるまで有効なこと。
+- `pub fn used(&self) -> usize` — 使用中のバイト数（整列の詰め物を含む）
+- `pub fn peak(&self) -> usize` — これまでの使用量の最大
+- `pub fn capacity(&self) -> usize`
+- `pub fn reset(&mut self)` — 確保した領域をすべて捨てる。&mut self を取るので、確保した領域への参照が残っていないことは借用検査で保証される
+
+**`impl Allocator for Arena`**
+
+- `fn allocate(&self, layout: Layout) -> *mut u8`
+
+**`impl Drop for Arena`**
+
+- `fn drop(&mut self)`
+
+```tsurugi
+pub struct Counting[A]
+```
+内側のアロケータへ転送しながら、確保・解放の回数と使用中のバイト数を数える。 数は不可分操作で更新するので、内側が Share なら `@global_allocator` にも使える
+
+**`impl[A] Counting[A]`**
+
+- `pub fn new(inner: A) -> Counting[A]`
+- `pub fn allocations(&self) -> u64` — 確保（reallocate による新規確保を含む）の回数
+- `pub fn deallocations(&self) -> u64` — 解放の回数
+- `pub fn live_bytes(&self) -> u64` — 使用中のバイト数
+- `pub fn peak_bytes(&self) -> u64` — 使用中のバイト数の最大
+- `pub fn inner(&self) -> &A`
+- `fn grow(&self, n: u64)`
+
+**`impl[A: Allocator] Allocator for Counting[A]`**
+
+- `fn allocate(&self, layout: Layout) -> *mut u8`
+
 ## `std.array`
 
 固定長配列 `[N]T` を作る関数と、配列のメソッド

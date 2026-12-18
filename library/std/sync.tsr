@@ -42,7 +42,7 @@ unsafe impl[T: Send + Share] Share for Weak[T] {}
 /// p は Box.into_raw で確保した ArcInner で、強参照・弱参照がもう残っておらず、中身は drop 済みであること
 unsafe fn dealloc_arc[T](p: *mut ArcInner[T]) {
     // SAFETY: p は Box.into_raw で確保した ArcInner で、他に参照はない。中身は drop 済みなので drop せずに解放する
-    if std.intrinsics.size_of[ArcInner[T]]() > 0 { std.sys.free(p as *mut u8) }
+    if std.intrinsics.size_of[ArcInner[T]]() > 0 { std.alloc.dealloc_raw(p as *mut u8, std.intrinsics.size_of[ArcInner[T]](), std.intrinsics.align_of[ArcInner[T]]()) }
 }
 
 impl[T] Arc[T] {

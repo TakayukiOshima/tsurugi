@@ -101,7 +101,7 @@ impl[T] []T {
         unsafe {
             // SAFETY: tmp は n 要素分の未初期化領域。要素はビット単位で移動するだけで複製・drop しない。
             // 各段の終わりに src と dst を入れ替え、最後に結果が self にない場合は self へ戻す
-            let tmp = std.sys.malloc(n * size) as *mut T
+            let tmp = std.alloc.alloc_raw(n * size, std.intrinsics.align_of[T]()) as *mut T
             if tmp.is_null() { std.sys.tsr_alloc_failed(n * size) }
             let base = std.intrinsics.slice_ptr_mut(self)
             let mut src = base
@@ -139,7 +139,7 @@ impl[T] []T {
             if src != base {
                 std.intrinsics.copy_nonoverlapping(src as *const T, base, n)
             }
-            std.sys.free(tmp as *mut u8)
+            std.alloc.dealloc_raw(tmp as *mut u8, n * size, std.intrinsics.align_of[T]())
         }
     }
 }

@@ -1,0 +1,8 @@
+error[E2075]: `@global_allocator` の static の型 `Plain` は `Allocator` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります
+ --> global_allocator_trait.tsr:5:8
+  |
+5 | static A: Plain = Plain {}
+  |        ^ 
+  |
+
+1 件のエラーのためコンパイルを中止しました

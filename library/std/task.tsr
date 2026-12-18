@@ -62,16 +62,18 @@ pub fn frame_alloc[F]() -> *mut F {
     let n = std.intrinsics.size_of[F]()
     let size = if n == 0 { 1 } else { n }
     unsafe {
-        // SAFETY: 確保失敗は停止する。中身は状態機械が初期化する
-        let p = std.sys.malloc(size)
-        if p.is_null() { std.sys.tsr_alloc_failed(size) }
-        p as *mut F
+        // SAFETY: 確保失敗は停止する。中身は状態機械が初期化する。
+        // 解放するときに大きさが分かるよう、先頭の 16 バイトに大きさを置き、その後ろをフレームにする
+        let p = std.alloc.alloc_raw(size + 16, 16)
+        if p.is_null() { std.sys.tsr_alloc_failed(size + 16) }
+        *(p as *mut usize) = size + 16
+        p.add(16) as *mut F
     }
 }
 
 fn frame_free(addr: usize) {
     // SAFETY: addr は frame_alloc が返したアドレスで、まだ解放していない
-    if addr != 0 { unsafe { std.sys.free(addr as *mut u8) } }
+    if addr != 0 { unsafe { let p = (addr - 16) as *mut u8; std.alloc.dealloc_raw(p, *(p as *const usize), 16) } }
 }
 
 fn now_ms() -> u64 {
