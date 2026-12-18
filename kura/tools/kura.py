@@ -458,8 +458,9 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_fil
     files.append(("pcrkey.pub", pcr_key().public_key().public_numbers().n.to_bytes(256, "big")))
     for name, p in extra:
         data = open(os.path.join(KURA, p), "rb").read()
-        if env and name.endswith(".env"):
-            data = data.rstrip(b"\n") + b"\n" + "".join(l + "\n" for l in env).encode()
+        if name.endswith(".env"):
+            # 試験は対話しない：封印が解けなくても回復キーの入力を待たない（env が先に値を書けばそれが優先する）
+            data = data.rstrip(b"\n") + b"\n" + "".join(l + "\n" for l in (env or []) + ["KURA_RECOVERY_WAIT=0"]).encode()
         files.append((name, data))
     initrd, root, where = mkinitrd(files)
     kimg = open(kernel, "rb").read()
