@@ -31,6 +31,8 @@ fn server() {
     // 試験用の DHCPv4 サーバ（UDP 67）。クライアントが IPv6 のリンクローカルで振る舞いを変える
     let d4 = UdpSocket.bind(SocketAddr.any(67)).unwrap()
     let mut dh = Dhcp4Server { mode: String.from("normal"), pool: 100u8 }
+    // DHCPv6 のサーバの振る舞い（normal・short・rebind・nobinding・silent・dup）
+    let mut d6mode = String.from("normal")
     println("NET6: server ready")
     loop {
         // 同報の告知に同報で答える（相手のアドレスは知らない）
@@ -56,9 +58,29 @@ fn server() {
                 let mut give = kura_rt.ip.parse("fd00:2::").unwrap()
                 let mut k = 8usize
                 while k < 16 { give[k] = ll[k]; k += 1 }
-                match kura_rt.dhcp.serve6(q.as_slice(), &kura_rt.netclient.mac(), give, &[kura_rt.ip.parse("fd00:2::53").unwrap()], &[kura_rt.netclient.link_local()]) {
-                    Some(r) => { let _ = d6.send_to_addr(r.as_slice(), &from); println("NET6: dhcpv6 type {} from {}", q[0], from.to_string()) }
-                    None => {}
+                let t = kura_rt.dhcp.client_type6(q.as_slice())
+                let short = kura_rt.dhcp.Times6 { t1: 2u32, t2: 4u32, preferred: 6u32, valid: 8u32 }
+                let tm = if d6mode.as_str() == "normal" { kura_rt.dhcp.TIMES6_DEFAULT } else { short }
+                let mut answer = true
+                let mut nob = false
+                if d6mode.as_str() == "silent" { answer = false }
+                if d6mode.as_str() == "rebind" {
+                    // 更新には答えず、再束縛に答える
+                    if t == kura_rt.dhcp.RENEW { answer = false; println("NET6: dhcpv6 ignored a renew") }
+                    if t == kura_rt.dhcp.REBIND { d6mode = String.from("short") }
+                }
+                if d6mode.as_str() == "nobinding" && t == kura_rt.dhcp.RENEW { nob = true; d6mode = String.from("short") }
+                if d6mode.as_str() == "dup" {
+                    // 自分のアドレスを渡す（クライアントの DAD が重複を見つけ、Decline を送ってくる）
+                    if t == kura_rt.dhcp.DECLINE6 { d6mode = String.from("short") } else { give = kura_rt.netclient.ipv6_address() }
+                }
+                if t == kura_rt.dhcp.RELEASE6 { println("NET6: dhcpv6 release from {}", from.to_string()) }
+                if t == kura_rt.dhcp.DECLINE6 { println("NET6: dhcpv6 decline from {}", from.to_string()) }
+                if answer {
+                    match kura_rt.dhcp.serve6t(q.as_slice(), &kura_rt.netclient.mac(), give, &[kura_rt.ip.parse("fd00:2::53").unwrap()], &[kura_rt.netclient.link_local()], tm, nob) {
+                        Some(r) => { let _ = d6.send_to_addr(r.as_slice(), &from); println("NET6: dhcpv6 type {} from {}{}", q[0], from.to_string(), if nob { " (no binding)" } else { "" }) }
+                        None => {}
+                    }
                 }
             }
             None => {}
@@ -77,6 +99,10 @@ fn server() {
         match u.try_recv_addr(&mut buf) {
             Some(from) => { let mut r = Vec.from_slice(b"echo:"); r.extend_from_slice(buf.as_slice()); let _ = u.send_to_addr(r.as_slice(), &from); println("NET6: udp from {}", from.to_string()) }
             None => {}
+        }
+        // DHCPv6 のサーバの振る舞いを変える
+        for m in ["normal", "short", "rebind", "nobinding", "silent", "dup"].iter() {
+            if buf == Vec.from_slice(format("dhcp6 {}", m).as_bytes()) { d6mode = String.from(*m); println("NET6: dhcp6 mode {}", d6mode) }
         }
         // DHCPv4 のサーバの振る舞いを変える
         for m in ["normal", "conflict", "rebind", "nak", "silent"].iter() {
@@ -167,6 +193,76 @@ fn show4(what: &str) {
 }
 
 /// DHCPv4：相手の試験用サーバで、ARP の重複確認と DECLINE、T2 の同報による再束縛、NAK からのやり直し、期限切れ、RELEASE と INFORM
+fn show6(what: &str) {
+    let (st, a, rn, rb, ex, rl, dc, rs) = kura_rt.netclient.dhcp6_status()
+    println("NET6: dhcp6 {}: state {} ip {} renewals {} rebinds {} expiries {} releases {} declines {} restarts {}", what, st, kura_rt.ip.fmt(&a), rn, rb, ex, rl, dc, rs)
+}
+
+/// DHCPv6 の束縛が来るのを待つ（アドレス want が使える状態になるまで）
+fn wait6(ms: u64, want: [16]u8) -> bool {
+    let end = std.time.unix_ms() + ms
+    while std.time.unix_ms() < end {
+        let (st, a, _, _, _, _, _, _) = kura_rt.netclient.dhcp6_status()
+        if st == kura_rt.netclient.D6_BOUND && a == want && kura_rt.netclient.ipv6_address() == want && kura_rt.netclient.dad_state(&want) == 0u8 { return true }
+        kura_rt.netclient.wait(50_000_000)
+    }
+    false
+}
+
+/// DHCPv6 の更新（RFC 8415 18.2.4）・再束縛（18.2.5）・束縛がないときのやり直し・期限切れ・重複したアドレスの Decline（18.2.8）・
+/// Release（18.2.7）。サーバ（相手）は T1 2 秒・T2 4 秒・有効 8 秒で渡す
+fn dhcp6_client(la: &Addr, want6: [16]u8) -> bool {
+    // 短い期間で受け取り直し、T1 で更新される
+    let _ = udp_request(la, b"dhcp6 short")
+    kura_rt.netclient.dhcp6_restart()
+    let bound = wait6(20000, want6)
+    let end = std.time.unix_ms() + 8000
+    while kura_rt.netclient.dhcp6_status().2 == 0 && std.time.unix_ms() < end { kura_rt.netclient.wait(50_000_000) }
+    let ok_renew = bound && kura_rt.netclient.dhcp6_status().2 >= 1 && kura_rt.netclient.dhcp6_status().1 == want6 && kura_rt.netclient.ipv6_address() == want6
+    show6("after renew")
+    // 更新に答えないと、T2 で再束縛する
+    let _ = udp_request(la, b"dhcp6 rebind")
+    let end2 = std.time.unix_ms() + 12000
+    while kura_rt.netclient.dhcp6_status().3 == 0 && std.time.unix_ms() < end2 { kura_rt.netclient.wait(50_000_000) }
+    let ok_rebind = kura_rt.netclient.dhcp6_status().3 >= 1 && kura_rt.netclient.dhcp6_status().1 == want6 && kura_rt.netclient.dhcp6_status().4 == 0
+    show6("after rebind")
+    // 更新に NoBinding が返ると、Solicit からやり直して受け取り直す
+    let r0 = kura_rt.netclient.dhcp6_status().7
+    let _ = udp_request(la, b"dhcp6 nobinding")
+    let end3 = std.time.unix_ms() + 12000
+    while kura_rt.netclient.dhcp6_status().7 == r0 && std.time.unix_ms() < end3 { kura_rt.netclient.wait(50_000_000) }
+    let ok_nobinding = kura_rt.netclient.dhcp6_status().7 == r0 + 1 && wait6(15000, want6)
+    show6("after no-binding")
+    // サーバが黙ると、有効期間（8 秒）で手放し、Solicit からやり直す。サーバが戻れば受け取り直す
+    let _ = udp_request(la, b"dhcp6 silent")
+    let end4 = std.time.unix_ms() + 15000
+    while kura_rt.netclient.dhcp6_status().4 == 0 && std.time.unix_ms() < end4 { kura_rt.netclient.wait(50_000_000) }
+    let dropped = kura_rt.netclient.dhcp6_status().4 == 1 && kura_rt.netclient.ipv6_address() != want6 && kura_rt.netclient.dhcp6_state().0 == [0u8; 16]
+    let _ = udp_request(la, b"dhcp6 short")
+    let ok_expiry = dropped && wait6(20000, want6)
+    show6("after expiry")
+    // 重複したアドレス：サーバが自分のアドレスを渡すと、DAD で見つけて Decline を送り、別のアドレス（いつものもの）を受け取る
+    let _ = udp_request(la, b"dhcp6 dup")
+    kura_rt.netclient.dhcp6_restart()
+    let end5 = std.time.unix_ms() + 15000
+    while kura_rt.netclient.dhcp6_status().6 == 0 && std.time.unix_ms() < end5 { kura_rt.netclient.wait(50_000_000) }
+    let ok_decline = kura_rt.netclient.dhcp6_status().6 == 1 && wait6(20000, want6)
+    show6("after decline")
+    // 返す：Release を送ってアドレスを手放し、Reply を受け取る
+    let _ = udp_request(la, b"dhcp6 normal")
+    kura_rt.netclient.dhcp6_release()
+    let gone = kura_rt.netclient.ipv6_address() != want6
+    let end6 = std.time.unix_ms() + 3000
+    while kura_rt.netclient.dhcp6_status().0 != 0u8 && std.time.unix_ms() < end6 { kura_rt.netclient.wait(50_000_000) }
+    let ok_release = gone && kura_rt.netclient.dhcp6_status().0 == 0u8 && kura_rt.netclient.dhcp6_status().5 == 1 && kura_rt.netclient.dhcp6_state().0 == [0u8; 16]
+    show6("after release")
+    // いつもの期間で受け取り直しておく
+    kura_rt.netclient.dhcp6_restart()
+    let again = wait6(20000, want6)
+    println("NET6: dhcp6 renew={} rebind={} no-binding={} expiry={} decline={} release={} again={}", ok_renew, ok_rebind, ok_nobinding, ok_expiry, ok_decline, ok_release, again)
+    ok_renew && ok_rebind && ok_nobinding && ok_expiry && ok_decline && ok_release && again
+}
+
 fn dhcp4_client(la: &Addr) -> bool {
     let a100 = [10u8, 0u8, 2u8, 100u8]
     let a101 = [10u8, 0u8, 2u8, 101u8]
@@ -367,8 +463,9 @@ fn client(peer_mac: [6]u8) {
     let ok_ntp = syncs >= 1 && from == (link, 123u16) && off == applied && applied > 3000000000 && applied < 7000000000 && resid > -500000000 && resid < 500000000 && stratum == 2u8 && delay >= 0
     println("NET6: ntp syncs {} from [{}]:{} offset {} ms delay {} us stratum {} applied {} ms after-sync {} us", syncs, kura_rt.ip.fmt(&from.0), from.1, off / 1000000, delay / 1000, stratum, applied / 1000000, resid / 1000)
     let ok_dhcp4 = dhcp4_client(&la)
-    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={} dhcpv6={} ntp={} dhcpv4={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra, ok_dhcp6, ok_ntp, ok_dhcp4)
-    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra && ok_dhcp6 && ok_ntp && ok_dhcp4 { "PASS" } else { "FAIL" })
+    let ok_dhcp6b = dhcp6_client(&la, want6)
+    println("NET6: udp={} link-local={} tcp(200000)={} sack={} timestamps+delayed-ack+pacing={} lan+mac={} dad={} ra+rdnss={} dhcpv6={} ntp={} dhcpv4={} dhcpv6-lease={}", ok_udp, ok_ll, ok_tcp, ok_sack, ok_ts, ok_lan, ok_dad, ok_ra, ok_dhcp6, ok_ntp, ok_dhcp4, ok_dhcp6b)
+    println("NET6: {}", if ok_udp && ok_ll && ok_tcp && ok_sack && ok_ts && ok_lan && ok_dad && ok_ra && ok_dhcp6 && ok_ntp && ok_dhcp4 && ok_dhcp6b { "PASS" } else { "FAIL" })
 }
 
 fn main() {

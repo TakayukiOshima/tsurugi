@@ -94,6 +94,11 @@ struct Nic {
     d6_server: Vec[u8]
     d6_addr: [16]u8
     d6_dns: Vec[[16]u8]
+    /// 束縛の時刻（受け取った時刻、ns）と T1・T2・有効期間の終わり（ns。0 なら期限なし）、更新・再束縛を始めた時刻
+    d6_t1_at: u64
+    d6_t2_at: u64
+    d6_end: u64
+    d6_began: u64
     /// NTP：DHCPv4（選択肢 42）・DHCPv6（選択肢 31）で受け取ったサーバ、届いた応答（送り元・ポート・中身）
     ntp4: Vec[[4]u8]
     ntp6: Vec[[16]u8]
@@ -104,10 +109,15 @@ struct Nic {
 const D6_IDLE: u8 = 0
 const D6_SOLICIT: u8 = 1
 const D6_REQUEST: u8 = 2
-const D6_BOUND: u8 = 3
+pub const D6_BOUND: u8 = 3
 const D6_INFO: u8 = 4
 const D6_INFO_DONE: u8 = 5
 const D6_GAVE_UP: u8 = 6
+/// 更新（Renew を受け取ったサーバへ）・再束縛（Rebind をどのサーバへも）・返した（Release）・重複を断っている（Decline）
+pub const D6_RENEWING: u8 = 7
+pub const D6_REBINDING: u8 = 8
+pub const D6_RELEASED: u8 = 9
+pub const D6_DECLINING: u8 = 10
 
 /// DHCPv4 の状態（RFC 2131 4.4）：使わない・DISCOVER を送った・REQUEST を送った・ARP で重複を確かめている・
 /// リースがある・サーバへ直接更新している（T1 から）・同報で再束縛している（T2 から）・INFORM を送った
@@ -215,7 +225,7 @@ pub fn init_device(vector: u64) -> bool {
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
         tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
         mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, t2_at: 0, lease_end: 0, xid4: 0u32, d4: D4_OFF, d4_boot: false, d4_next: 0, d4_tries: 0u32, d4_offer: None, d4_ack: None, d4_check_end: 0, d4_conflict: false, dns4: Vec.new(),
-        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(),
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(), d6_t1_at: 0, d6_t2_at: 0, d6_end: 0, d6_began: 0,
         ntp4: Vec.new(), ntp6: Vec.new(), ntp_in: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
@@ -288,7 +298,7 @@ fn init_remote() {
         ip6: [0u8; 16], ll6: [0u8; 16], gw6: [0u8; 16], ndp: Vec.new(), pending6: Vec.new(),
         tent: Vec.new(), dup: Vec.new(), prev6: [0u8; 16], rdnss: Vec.new(), reasm: kura_rt.frag.Reasm.new(), ip_id: first_ip_id(),
         mask: [255u8, 255u8, 255u8, 0u8], dhcp_in: Vec.new(), d6_in: Vec.new(), lease_server: [0u8; 4], t1_at: 0, t2_at: 0, lease_end: 0, xid4: 0u32, d4: D4_OFF, d4_boot: false, d4_next: 0, d4_tries: 0u32, d4_offer: None, d4_ack: None, d4_check_end: 0, d4_conflict: false, dns4: Vec.new(),
-        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(),
+        d6: D6_IDLE, d6_xid: 0u32, d6_next: 0, d6_tries: 0u32, d6_server: Vec.new(), d6_addr: [0u8; 16], d6_dns: Vec.new(), d6_t1_at: 0, d6_t2_at: 0, d6_end: 0, d6_began: 0,
         ntp4: Vec.new(), ntp6: Vec.new(), ntp_in: Vec.new() }
     // SAFETY: 起動時に 1 回だけ
     unsafe { NIC = std.boxed.Box.into_raw(std.boxed.Box.new(n)) as u64 }
@@ -658,7 +668,7 @@ pub fn dhcp_lease() -> Option[([4]u8, [4]u8, [4]u8, Vec[[4]u8])] {
 /// DHCPv6 を始める（ルータ広告の M フラグならアドレスを、O フラグなら DNS サーバだけを受け取る）
 fn dhcp6_start(stateful: bool) {
     let n = nic()
-    if stateful { if n.d6 == D6_SOLICIT || n.d6 == D6_REQUEST || n.d6 == D6_BOUND { return } }
+    if stateful { if n.d6 == D6_SOLICIT || n.d6 == D6_REQUEST || n.d6 == D6_BOUND || n.d6 == D6_RENEWING || n.d6 == D6_REBINDING || n.d6 == D6_DECLINING { return } }
     else { if n.d6 != D6_IDLE && n.d6 != D6_GAVE_UP { return } }
     n.d6 = if stateful { D6_SOLICIT } else { D6_INFO }
     n.d6_xid = (kura_rt.store.rdrand() as u32) & 0xFFFFFFu32
@@ -667,22 +677,148 @@ fn dhcp6_start(stateful: bool) {
     n.d6_server = Vec.new()
 }
 
+static mut D6_RENEWALS: u64 = 0
+static mut D6_REBINDS: u64 = 0
+static mut D6_EXPIRIES: u64 = 0
+static mut D6_RELEASES: u64 = 0
+static mut D6_DECLINES: u64 = 0
+static mut D6_RESTARTS: u64 = 0
+
+fn d6_iaid() -> u32 { let n = nic(); ((n.mac[2] as u32) << 24) | ((n.mac[3] as u32) << 16) | ((n.mac[4] as u32) << 8) | (n.mac[5] as u32) }
+
 fn send_dhcp6() {
     let n = nic()
-    let typ = if n.d6 == D6_SOLICIT { kura_rt.dhcp.SOLICIT } else if n.d6 == D6_REQUEST { kura_rt.dhcp.REQUEST6 } else { kura_rt.dhcp.INFO_REQUEST }
-    let want = if n.d6 == D6_REQUEST { Some(n.d6_addr) } else { None }
-    // IAID は MAC の下位 4 バイト
-    let iaid = ((n.mac[2] as u32) << 24) | ((n.mac[3] as u32) << 16) | ((n.mac[4] as u32) << 8) | (n.mac[5] as u32)
-    let m = kura_rt.dhcp.message6(typ, n.d6_xid, &n.mac, iaid, n.d6_server.as_slice(), want)
+    let typ = match n.d6 {
+        D6_SOLICIT => kura_rt.dhcp.SOLICIT,
+        D6_REQUEST => kura_rt.dhcp.REQUEST6,
+        D6_RENEWING => kura_rt.dhcp.RENEW,
+        D6_REBINDING => kura_rt.dhcp.REBIND,
+        D6_RELEASED => kura_rt.dhcp.RELEASE6,
+        D6_DECLINING => kura_rt.dhcp.DECLINE6,
+        _ => kura_rt.dhcp.INFO_REQUEST,
+    }
+    let want = if n.d6 == D6_SOLICIT || n.d6 == D6_INFO { None } else { Some(n.d6_addr) }
+    // 経過時間（1/100 秒、最大 0xFFFF）：更新・再束縛・返す・断るでは始めた時から
+    let el = if n.d6 == D6_RENEWING || n.d6 == D6_REBINDING || n.d6 == D6_RELEASED || n.d6 == D6_DECLINING { (sys.time_ns() - n.d6_began) / 10000000 } else { 0 }
+    let m = kura_rt.dhcp.message6e(typ, n.d6_xid, &n.mac, d6_iaid(), n.d6_server.as_slice(), want, if el > 0xFFFF { 0xFFFFu16 } else { el as u16 })
     let _ = send(546u16, kura_rt.dhcp.ALL_SERVERS, 547u16, m.as_slice())
+}
+
+/// 受け取ったアドレスを使い始める・期間を延ばす
+fn d6_bind(r: &kura_rt.dhcp.Reply6, now: u64) {
+    let n = nic()
+    let (a, valid) = r.addr.unwrap()
+    let (t1, t2) = r.timers()
+    n.d6 = D6_BOUND
+    n.d6_addr = a
+    if !r.dns.is_empty() { n.d6_dns = r.dns.clone() }
+    if !r.ntp.is_empty() { n.ntp6 = r.ntp.clone() }
+    if !r.server_id.is_empty() { n.d6_server = r.server_id.clone() }
+    // 0xFFFFFFFF は無期限（RFC 8415 7.7）
+    n.d6_t1_at = if t1 == 0xFFFFFFFFu32 { 0 } else { now + (t1 as u64) * 1000000000 }
+    n.d6_t2_at = if t2 == 0xFFFFFFFFu32 { 0 } else { now + (t2 as u64) * 1000000000 }
+    n.d6_end = if valid == 0xFFFFFFFFu32 { 0 } else { now + (valid as u64) * 1000000000 }
+    // 重複と分かっているアドレス：使わずに Decline を送る（RFC 8415 18.2.8）
+    if n.dup.contains(&a) {
+        io.puts("kura_rt: dhcpv6 address ")
+        io.puts(ip.fmt(&a).as_str())
+        io.puts(" is a known duplicate; declining\n")
+        unsafe { D6_DECLINES += 1 }
+        n.d6_t1_at = 0
+        n.d6_t2_at = 0
+        n.d6_end = 0
+        d6_begin(D6_DECLINING, now)
+        return
+    }
+    if !unsafe { IP6_FIXED } && a != n.ip6 { n.prev6 = n.ip6; n.ip6 = a; kura_rt.netif.set_ip6(a); dad_start(a) }
+}
+
+/// 受け取ったアドレスを手放す（使っていれば前のアドレスに戻す）
+fn d6_drop() {
+    let n = nic()
+    let a = n.d6_addr
+    if a == n.ip6 && !unsafe { IP6_FIXED } {
+        let back = if n.prev6 == a { [0u8; 16] } else { n.prev6 }
+        n.ip6 = back
+        kura_rt.netif.set_ip6(back)
+    }
+    n.d6_t1_at = 0
+    n.d6_t2_at = 0
+    n.d6_end = 0
+}
+
+/// 更新・再束縛・返す・断るを始める（xid を新しくし、すぐに送る）
+fn d6_begin(st: u8, now: u64) {
+    let n = nic()
+    n.d6 = st
+    n.d6_xid = (kura_rt.store.rdrand() as u32) & 0xFFFFFFu32
+    n.d6_tries = 0u32
+    n.d6_next = 0
+    n.d6_began = now
+}
+
+fn d6_restart(why: &str) {
+    let n = nic()
+    io.puts("kura_rt: dhcpv6: ")
+    io.puts(why)
+    io.puts("; soliciting again\n")
+    unsafe { D6_RESTARTS += 1 }
+    n.d6 = D6_IDLE
+    dhcp6_start(true)
 }
 
 fn dhcp6_tick() {
     let n = nic()
-    if n.d6 == D6_IDLE || n.d6 == D6_BOUND || n.d6 == D6_INFO_DONE || n.d6 == D6_GAVE_UP { n.d6_in.clear(); return }
+    let now = sys.time_ns()
+    if n.d6 == D6_IDLE || n.d6 == D6_INFO_DONE || n.d6 == D6_GAVE_UP { n.d6_in.clear(); return }
+    // 有効期間が切れたら手放して、初めから（RFC 8415 18.2.5）
+    if (n.d6 == D6_BOUND || n.d6 == D6_RENEWING || n.d6 == D6_REBINDING) && n.d6_end != 0 && now >= n.d6_end {
+        io.puts("kura_rt: dhcpv6 address ")
+        io.puts(ip.fmt(&n.d6_addr).as_str())
+        io.puts(" expired\n")
+        unsafe { D6_EXPIRIES += 1 }
+        d6_drop()
+        d6_restart("lease expired")
+        return
+    }
+    if n.d6 == D6_BOUND {
+        n.d6_in.clear()
+        // T2 を過ぎていれば再束縛、T1 を過ぎていれば更新
+        if n.d6_t2_at != 0 && now >= n.d6_t2_at { d6_begin(D6_REBINDING, now); io.puts("kura_rt: dhcpv6: rebinding\n") }
+        else if n.d6_t1_at != 0 && now >= n.d6_t1_at { d6_begin(D6_RENEWING, now); io.puts("kura_rt: dhcpv6: renewing\n") }
+        else { return }
+    }
+    // 更新の途中で T2 を過ぎたら、どのサーバへも再束縛
+    if n.d6 == D6_RENEWING && n.d6_t2_at != 0 && now >= n.d6_t2_at { d6_begin(D6_REBINDING, now); io.puts("kura_rt: dhcpv6: no reply to renew; rebinding\n") }
     let msgs = std.mem.replace(&mut n.d6_in, Vec.new())
     for m in msgs.iter() {
         let r = match kura_rt.dhcp.parse6(m.as_slice(), n.d6_xid, &n.mac) { Some(r) => r, None => continue }
+        if (n.d6 == D6_RELEASED || n.d6 == D6_DECLINING) && r.typ == kura_rt.dhcp.REPLY {
+            // 返した・断ったことをサーバが受け取った
+            io.puts(if n.d6 == D6_RELEASED { "kura_rt: dhcpv6: release acknowledged\n" } else { "kura_rt: dhcpv6: decline acknowledged\n" })
+            if n.d6 == D6_RELEASED { n.d6 = D6_IDLE; n.d6_in.clear(); return }
+            d6_restart("declined a duplicate address")
+            return
+        }
+        if (n.d6 == D6_RENEWING || n.d6 == D6_REBINDING) && r.typ == kura_rt.dhcp.REPLY {
+            // 束縛がない：初めから（RFC 8415 18.2.10.1）
+            if r.status == kura_rt.dhcp.ST_NO_BINDING { d6_drop(); d6_restart("server has no binding"); return }
+            if r.status != 0u16 { continue }
+            match r.addr {
+                Some(x) => {
+                    if x.0 != n.d6_addr || x.1 == 0u32 { d6_drop(); d6_restart("address withdrawn"); return }
+                    let was = n.d6
+                    d6_bind(&r, now)
+                    if n.d6 != D6_BOUND { return }
+                    unsafe { if was == D6_RENEWING { D6_RENEWALS += 1 } else { D6_REBINDS += 1 } }
+                    io.puts(if was == D6_RENEWING { "kura_rt: dhcpv6 renewed " } else { "kura_rt: dhcpv6 rebound " })
+                    io.puts(ip.fmt(&n.d6_addr).as_str())
+                    io.puts("\n")
+                    return
+                }
+                None => continue,
+            }
+        }
         if r.status != 0u16 { continue }
         if n.d6 == D6_SOLICIT && r.typ == kura_rt.dhcp.ADVERTISE && r.addr.is_some() {
             // Advertise：そのサーバに Request を送る
@@ -695,14 +831,10 @@ fn dhcp6_tick() {
             break
         }
         if r.typ == kura_rt.dhcp.REPLY && (n.d6 == D6_REQUEST || (n.d6 == D6_SOLICIT && r.rapid)) && r.addr.is_some() {
-            let a = r.addr.unwrap().0
-            n.d6 = D6_BOUND
-            n.d6_addr = a
-            n.d6_dns = r.dns.clone()
-            n.ntp6 = r.ntp.clone()
-            if !unsafe { IP6_FIXED } && a != n.ip6 && !n.dup.contains(&a) { n.prev6 = n.ip6; n.ip6 = a; kura_rt.netif.set_ip6(a); dad_start(a) }
+            d6_bind(&r, now)
+            if n.d6 != D6_BOUND { return }
             io.puts("kura_rt: dhcpv6 address ")
-            io.puts(ip.fmt(&a).as_str())
+            io.puts(ip.fmt(&n.d6_addr).as_str())
             for d in n.d6_dns.iter() { io.puts(" dns "); io.puts(ip.fmt(d).as_str()) }
             for d in n.ntp6.iter() { io.puts(" ntp "); io.puts(ip.fmt(d).as_str()) }
             io.puts("\n")
@@ -719,21 +851,78 @@ fn dhcp6_tick() {
             return
         }
     }
-    // 送り直し（1・2・4・8・16 秒。5 回で諦める）
-    let now = sys.time_ns()
-    if now >= n.d6_next {
-        if n.d6_tries >= 5u32 { n.d6 = D6_GAVE_UP; io.puts("kura_rt: dhcpv6: no answer\n"); return }
+    if now < n.d6_next { return }
+    if n.d6 == D6_RENEWING || n.d6 == D6_REBINDING {
+        // 1・2・4 … 秒（最大 600 秒、RFC 8415 の REN_MAX_RT・REB_MAX_RT）。次の T2・有効期間の終わりを越えて待たない
+        send_dhcp6()
+        let mut wait = 1000000000u64 << (if n.d6_tries > 9u32 { 9u64 } else { n.d6_tries as u64 })
+        let limit = if n.d6 == D6_RENEWING { n.d6_t2_at } else { n.d6_end }
+        if limit != 0 && limit > now && now + wait > limit { wait = limit - now }
+        n.d6_next = now + wait
+        n.d6_tries += 1u32
+        return
+    }
+    if n.d6 == D6_RELEASED || n.d6 == D6_DECLINING {
+        // 1・2・4・8 秒で 4 回（REL_MAX_RC・DEC_MAX_RC は 4）。答えがなくても終える
+        if n.d6_tries >= 4u32 {
+            if n.d6 == D6_RELEASED { io.puts("kura_rt: dhcpv6: no reply to release\n"); n.d6 = D6_IDLE } else { d6_restart("no reply to decline") }
+            return
+        }
         send_dhcp6()
         n.d6_next = now + (1000000000u64 << (n.d6_tries as u64))
         n.d6_tries += 1u32
+        return
     }
+    // 送り直し（1・2・4・8・16 秒。5 回で諦める）
+    if n.d6_tries >= 5u32 { n.d6 = D6_GAVE_UP; io.puts("kura_rt: dhcpv6: no answer\n"); return }
+    send_dhcp6()
+    n.d6_next = now + (1000000000u64 << (n.d6_tries as u64))
+    n.d6_tries += 1u32
 }
 
 /// DHCPv6 の状態：(受け取ったアドレス（なければ ::）, DNS サーバ)
 pub fn dhcp6_state() -> ([16]u8, Vec[[16]u8]) {
     if !kura_rt.netif.present() { return ([0u8; 16], Vec.new()) }
     let n = nic()
-    (if n.d6 == D6_BOUND { n.d6_addr } else { [0u8; 16] }, n.d6_dns.clone())
+    (if n.d6 == D6_BOUND || n.d6 == D6_RENEWING || n.d6 == D6_REBINDING { n.d6_addr } else { [0u8; 16] }, n.d6_dns.clone())
+}
+
+/// DHCPv6 の詳しい状態：(状態 D6_*, アドレス, 更新, 再束縛, 期限切れ, 返した, 断った, やり直しの回数)
+pub fn dhcp6_status() -> (u8, [16]u8, u64, u64, u64, u64, u64, u64) {
+    if !kura_rt.netif.present() { return (D6_IDLE, [0u8; 16], 0, 0, 0, 0, 0, 0) }
+    let n = nic()
+    unsafe { (n.d6, n.d6_addr, D6_RENEWALS, D6_REBINDS, D6_EXPIRIES, D6_RELEASES, D6_DECLINES, D6_RESTARTS) }
+}
+
+/// DHCPv6 のアドレスを返す（Release を受け取ったサーバへ。アドレスはすぐ手放し、Reply は 4 回まで待つ）
+pub fn dhcp6_release() {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    if n.d6 != D6_BOUND && n.d6 != D6_RENEWING && n.d6 != D6_REBINDING { return }
+    io.puts("kura_rt: dhcpv6: releasing ")
+    io.puts(ip.fmt(&n.d6_addr).as_str())
+    io.puts("\n")
+    unsafe { D6_RELEASES += 1 }
+    d6_drop()
+    d6_begin(D6_RELEASED, sys.time_ns())
+}
+
+/// DHCPv6 でアドレスを受け取り直す（今のアドレスは返さずに手放す。Solicit から）
+pub fn dhcp6_restart() {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    if n.d6 == D6_BOUND || n.d6 == D6_RENEWING || n.d6 == D6_REBINDING { d6_drop() }
+    n.d6 = D6_IDLE
+    dhcp6_start(true)
+}
+
+/// 試験用：更新（rebind なら再束縛）をすぐに始める
+pub fn dhcp6_renew_now(rebind: bool) {
+    if !kura_rt.netif.present() { return }
+    let n = nic()
+    if n.d6 != D6_BOUND { return }
+    let now = sys.time_ns()
+    if rebind { n.d6_t2_at = now } else { n.d6_t1_at = now }
 }
 
 // ---------------- NTP（SNTP、RFC 4330） ----------------
@@ -958,6 +1147,14 @@ fn dad_failed(a: [16]u8) {
     while i < n.tent.len() { if n.tent[i].0 == a { let _ = n.tent.remove(i) } else { i += 1 } }
     if n.dup.contains(&a) { return }
     n.dup.push(a)
+    // DHCPv6 で受け取ったアドレスが重複していた：サーバに Decline を送り、別のアドレスを求める（RFC 8415 18.2.8）
+    if a == n.d6_addr && (n.d6 == D6_BOUND || n.d6 == D6_RENEWING || n.d6 == D6_REBINDING) {
+        unsafe { D6_DECLINES += 1 }
+        n.d6_t1_at = 0
+        n.d6_t2_at = 0
+        n.d6_end = 0
+        d6_begin(D6_DECLINING, sys.time_ns())
+    }
     io.puts("kura_rt: ipv6 duplicate address ")
     io.puts(ip.fmt(&a).as_str())
     if a == n.ip6 {
@@ -1145,7 +1342,7 @@ fn router_advert(src: &[16]u8, body: &[]u8) {
                 let mut a = n.ll6
                 let mut k = 0usize
                 while k < 8 { a[k] = p[k]; k += 1 }
-                if a != n.ip6 && !n.dup.contains(&a) && n.d6 != D6_BOUND { n.prev6 = [0u8; 16]; n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true; dad_start(a) }
+                if a != n.ip6 && !n.dup.contains(&a) && n.d6 != D6_BOUND && n.d6 != D6_RENEWING && n.d6 != D6_REBINDING { n.prev6 = [0u8; 16]; n.ip6 = a; kura_rt.netif.set_ip6(a); changed = true; dad_start(a) }
             }
             None => {}
         }

@@ -167,8 +167,17 @@ pub fn reply4(typ: u8, xid: u32, mac: &[6]u8, yiaddr: [4]u8, server: [4]u8, mask
 pub const SOLICIT: u8 = 1
 pub const ADVERTISE: u8 = 2
 pub const REQUEST6: u8 = 3
+/// 更新（RFC 8415 18.2.4。T1 で、受け取ったサーバへ）・再束縛（18.2.5。T2 で、どのサーバへも）
+pub const RENEW: u8 = 5
+pub const REBIND: u8 = 6
 pub const REPLY: u8 = 7
+/// 返す（18.2.7）・重複していたので断る（18.2.8）
+pub const RELEASE6: u8 = 8
+pub const DECLINE6: u8 = 9
 pub const INFO_REQUEST: u8 = 11
+/// 状態の符号（21.13）：成功・束縛がない（Renew・Rebind に）
+pub const ST_SUCCESS: u16 = 0
+pub const ST_NO_BINDING: u16 = 3
 
 /// すべての DHCPv6 のサーバとリレー（ff02::1:2）
 pub const ALL_SERVERS: [16]u8 = [255u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8]
@@ -182,11 +191,14 @@ fn opt6(m: &mut Vec[u8], code: u16, body: &[]u8) {
 /// DUID-LL（種類 3、ハードウェア 1 = Ethernet、MAC アドレス）
 pub fn duid(mac: &[6]u8) -> Vec[u8] { let mut d = Vec.from_slice(&[0u8, 3u8, 0u8, 1u8]); d.extend_from_slice(mac); d }
 
-/// DHCPv6 のクライアントのメッセージ。stateful なら IA_NA（iaid）を付け、Request なら server_id と欲しいアドレスも付ける
-pub fn message6(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, addr: Option[[16]u8]) -> Vec[u8] {
+/// DHCPv6 のクライアントのメッセージ。stateful なら IA_NA（iaid）を付け、Request・Renew・Release・Decline なら server_id と
+/// アドレスも付ける（Rebind はサーバを選ばないので server_id を付けない）。elapsed_cs は経過時間（1/100 秒）
+pub fn message6(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, addr: Option[[16]u8]) -> Vec[u8] { message6e(typ, xid, mac, iaid, server_id, addr, 0u16) }
+
+pub fn message6e(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, addr: Option[[16]u8], elapsed_cs: u16) -> Vec[u8] {
     let mut m: Vec[u8] = Vec.from_slice(&[typ, (xid >> 16) as u8, (xid >> 8) as u8, xid as u8])
     opt6(&mut m, 1u16, duid(mac).as_slice())
-    if !server_id.is_empty() { opt6(&mut m, 2u16, server_id) }
+    if !server_id.is_empty() && typ != REBIND && typ != SOLICIT { opt6(&mut m, 2u16, server_id) }
     if typ != INFO_REQUEST {
         let mut ia: Vec[u8] = Vec.new()
         push32(&mut ia, iaid)
@@ -198,8 +210,8 @@ pub fn message6(typ: u8, xid: u32, mac: &[6]u8, iaid: u32, server_id: &[]u8, add
         opt6(&mut m, 3u16, ia.as_slice())
     }
     // 欲しい選択肢：DNS サーバ（23）と SNTP サーバ（31、RFC 4075）。経過時間（8）は 0。Solicit は Rapid Commit（14）も申し出る
-    opt6(&mut m, 6u16, &[0u8, 23u8, 0u8, 31u8])
-    opt6(&mut m, 8u16, &[0u8, 0u8])
+    if typ != RELEASE6 && typ != DECLINE6 { opt6(&mut m, 6u16, &[0u8, 23u8, 0u8, 31u8]) }
+    opt6(&mut m, 8u16, &[(elapsed_cs >> 8) as u8, elapsed_cs as u8])
     if typ == SOLICIT { opt6(&mut m, 14u16, &[]) }
     m
 }
@@ -211,12 +223,28 @@ pub struct Reply6 {
     pub server_id: Vec[u8]
     /// IA_NA で渡されたアドレスと有効期間（秒）
     pub addr: Option[([16]u8, u32)]
+    /// IA_NA の T1・T2 と、アドレスの推奨期間（秒）
+    pub t1: u32
+    pub t2: u32
+    pub preferred: u32
     pub dns: Vec[[16]u8]
     /// SNTP サーバ（選択肢 31）
     pub ntp: Vec[[16]u8]
     pub rapid: bool
-    /// IA_NA の中の状態の符号（0 = 成功。2 = NoAddrsAvail など）
+    /// IA_NA の中の状態の符号（0 = 成功。2 = NoAddrsAvail、3 = NoBinding など）
     pub status: u16
+    /// メッセージ全体の状態の符号（Release・Decline への Reply）
+    pub top_status: u16
+}
+
+impl Reply6 {
+    /// 更新・再束縛の時刻（秒）：T1・T2 が 0 ならサーバに任されたので、推奨期間の 0.5・0.8 倍（RFC 8415 21.4）
+    pub fn timers(&self) -> (u32, u32) {
+        let p = if self.preferred == 0u32 || self.preferred == 0xFFFFFFFFu32 { match self.addr { Some(a) => a.1, None => 0u32 } } else { self.preferred }
+        let t1 = if self.t1 == 0u32 { p / 2u32 } else { self.t1 }
+        let t2 = if self.t2 == 0u32 || self.t2 < t1 { if p / 5u32 * 4u32 > t1 { p / 5u32 * 4u32 } else { t1 } } else { self.t2 }
+        (t1, t2)
+    }
 }
 
 fn addr16(b: &[]u8, i: usize) -> [16]u8 { let mut a = [0u8; 16]; let mut k = 0usize; while k < 16 { a[k] = b[i + k]; k += 1 }; a }
@@ -225,7 +253,7 @@ fn addr16(b: &[]u8, i: usize) -> [16]u8 { let mut a = [0u8; 16]; let mut k = 0us
 pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
     if m.len() < 4 || (m[0] != ADVERTISE && m[0] != REPLY) { return None }
     if ((m[1] as u32) << 16 | (m[2] as u32) << 8 | (m[3] as u32)) != (xid & 0xFFFFFFu32) { return None }
-    let mut r = Reply6 { typ: m[0], server_id: Vec.new(), addr: None, dns: Vec.new(), ntp: Vec.new(), rapid: false, status: 0u16 }
+    let mut r = Reply6 { typ: m[0], server_id: Vec.new(), addr: None, t1: 0u32, t2: 0u32, preferred: 0u32, dns: Vec.new(), ntp: Vec.new(), rapid: false, status: 0u16, top_status: 0u16 }
     let mut client_ok = false
     let mut i = 4usize
     while i + 4 <= m.len() {
@@ -236,16 +264,19 @@ pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
         if code == 1u16 { client_ok = &m[v..v + n] == duid(mac).as_slice() }
         if code == 2u16 { r.server_id = Vec.from_slice(&m[v..v + n]) }
         if code == 14u16 { r.rapid = true }
+        if code == 13u16 && n >= 2 { r.top_status = rd16(m, v) }
         if code == 23u16 && n % 16 == 0 { let mut j = 0usize; while j < n && r.dns.len() < 4 { r.dns.push(addr16(m, v + j)); j += 16 } }
         if code == 31u16 && n % 16 == 0 { let mut j = 0usize; while j < n && r.ntp.len() < 4 { r.ntp.push(addr16(m, v + j)); j += 16 } }
         if code == 3u16 && n >= 12 {
-            // IA_NA の中：IAADDR（5）と状態（13）
+            // IA_NA：IAID・T1・T2、中に IAADDR（5）と状態（13）
+            r.t1 = rd32(m, v + 4)
+            r.t2 = rd32(m, v + 8)
             let mut k = v + 12
             while k + 4 <= v + n {
                 let c2 = rd16(m, k)
                 let n2 = rd16(m, k + 2) as usize
                 if k + 4 + n2 > v + n { return None }
-                if c2 == 5u16 && n2 >= 24 { r.addr = Some((addr16(m, k + 4), rd32(m, k + 24))) }
+                if c2 == 5u16 && n2 >= 24 { r.addr = Some((addr16(m, k + 4), rd32(m, k + 24))); r.preferred = rd32(m, k + 20) }
                 if c2 == 13u16 && n2 >= 2 { r.status = rd16(m, k + 4) }
                 k += 4 + n2
             }
@@ -256,12 +287,25 @@ pub fn parse6(m: &[]u8, xid: u32, mac: &[6]u8) -> Option[Reply6] {
     Some(r)
 }
 
+/// 試験用の DHCPv6 のサーバの期間（秒）：T1・T2・推奨・有効
+@derive(Clone, Copy)
+pub struct Times6 { pub t1: u32, pub t2: u32, pub preferred: u32, pub valid: u32 }
+
+pub const TIMES6_DEFAULT: Times6 = Times6 { t1: 1800u32, t2: 2880u32, preferred: 3600u32, valid: 7200u32 }
+
 /// 試験用の DHCPv6 のサーバ：クライアントのメッセージ q に答える（Solicit に Rapid Commit があれば Reply、なければ Advertise。
 /// Request には Reply、Information-Request には DNS だけの Reply）。addr はクライアントに渡すアドレス
-pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8, ntp: &[][16]u8) -> Option[Vec[u8]] {
+pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8, ntp: &[][16]u8) -> Option[Vec[u8]] { serve6t(q, server_mac, addr, dns, ntp, TIMES6_DEFAULT, false) }
+
+/// クライアントのメッセージの種類（試験用のサーバが振る舞いを変えるため）
+pub fn client_type6(q: &[]u8) -> u8 { if q.len() < 4 { 0u8 } else { q[0] } }
+
+/// serve6 に期間を渡せるもの。Renew・Rebind には同じアドレスで Reply（no_binding なら IA_NA に NoBinding）、
+/// Release・Decline には成功の Reply を返す
+pub fn serve6t(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8, ntp: &[][16]u8, tm: Times6, no_binding: bool) -> Option[Vec[u8]] {
     if q.len() < 4 { return None }
     let typ = q[0]
-    if typ != SOLICIT && typ != REQUEST6 && typ != INFO_REQUEST { return None }
+    if typ != SOLICIT && typ != REQUEST6 && typ != INFO_REQUEST && typ != RENEW && typ != REBIND && typ != RELEASE6 && typ != DECLINE6 { return None }
     let mut client: Vec[u8] = Vec.new()
     let mut iaid: Option[u32] = None
     let mut rapid = false
@@ -281,16 +325,27 @@ pub fn serve6(q: &[]u8, server_mac: &[6]u8, addr: [16]u8, dns: &[][16]u8, ntp: &
     opt6(&mut m, 1u16, client.as_slice())
     opt6(&mut m, 2u16, duid(server_mac).as_slice())
     if typ == SOLICIT && rapid { opt6(&mut m, 14u16, &[]) }
+    if typ == RELEASE6 || typ == DECLINE6 {
+        // 成功（21.13）。DNS などは付けない
+        opt6(&mut m, 13u16, &[0u8, 0u8])
+        return Some(m)
+    }
     match iaid {
         Some(id) => if typ != INFO_REQUEST {
             let mut ia: Vec[u8] = Vec.new()
             push32(&mut ia, id)
-            push32(&mut ia, 1800u32)
-            push32(&mut ia, 2880u32)
-            let mut b = Vec.from_slice(&addr)
-            push32(&mut b, 3600u32)
-            push32(&mut b, 7200u32)
-            opt6(&mut ia, 5u16, b.as_slice())
+            if no_binding && (typ == RENEW || typ == REBIND) {
+                push32(&mut ia, 0u32)
+                push32(&mut ia, 0u32)
+                opt6(&mut ia, 13u16, &[0u8, ST_NO_BINDING as u8])
+            } else {
+                push32(&mut ia, tm.t1)
+                push32(&mut ia, tm.t2)
+                let mut b = Vec.from_slice(&addr)
+                push32(&mut b, tm.preferred)
+                push32(&mut b, tm.valid)
+                opt6(&mut ia, 5u16, b.as_slice())
+            }
             opt6(&mut m, 3u16, ia.as_slice())
         },
         None => {}
@@ -374,6 +429,24 @@ fn dhcpv6_exchange_with_the_test_server() {
     let ir = message6(INFO_REQUEST, 0x123458u32, &mac, 0u32, &[], None)
     let r3 = parse6(serve6(ir.as_slice(), &smac, addr, &[dns], &[dns]).unwrap().as_slice(), 0x123458u32, &mac).unwrap()
     assert(r3.typ == REPLY && r3.addr.is_none() && r3.dns.len() == 1 && r3.ntp.len() == 1 && r3.ntp[0] == dns)
+    assert(r.t1 == 1800u32 && r.t2 == 2880u32 && r.preferred == 3600u32 && r.timers() == (1800u32, 2880u32))
+    // Renew（サーバの識別子あり）・Rebind（なし）→ 同じアドレスの Reply。束縛がなければ NoBinding
+    let tm = Times6 { t1: 2u32, t2: 4u32, preferred: 6u32, valid: 8u32 }
+    let rn = message6e(RENEW, 0x200000u32, &mac, 7u32, r.server_id.as_slice(), Some(addr), 100u16)
+    let rr = parse6(serve6t(rn.as_slice(), &smac, addr, &[dns], &[], tm, false).unwrap().as_slice(), 0x200000u32, &mac).unwrap()
+    assert(rr.typ == REPLY && rr.addr == Some((addr, 8u32)) && rr.timers() == (2u32, 4u32) && rr.status == ST_SUCCESS)
+    let rb = message6(REBIND, 0x200001u32, &mac, 7u32, r.server_id.as_slice(), Some(addr))
+    // Rebind はサーバの識別子を付けない（Renew より短い）
+    assert(client_type6(rb.as_slice()) == REBIND && rb.len() + 4 + duid(&smac).len() == rn.len())
+    let rbr = parse6(serve6t(rb.as_slice(), &smac, addr, &[dns], &[], tm, true).unwrap().as_slice(), 0x200001u32, &mac).unwrap()
+    assert(rbr.typ == REPLY && rbr.addr.is_none() && rbr.status == ST_NO_BINDING)
+    // Release・Decline → 成功の Reply（アドレスは渡さない）
+    let rl = message6(RELEASE6, 0x200002u32, &mac, 7u32, r.server_id.as_slice(), Some(addr))
+    let rlr = parse6(serve6t(rl.as_slice(), &smac, addr, &[dns], &[], tm, false).unwrap().as_slice(), 0x200002u32, &mac).unwrap()
+    assert(rlr.typ == REPLY && rlr.addr.is_none() && rlr.top_status == ST_SUCCESS && rlr.dns.is_empty())
+    // T1・T2 が 0 なら推奨期間の 0.5・0.8 倍
+    let z = Reply6 { typ: REPLY, server_id: Vec.new(), addr: Some((addr, 100u32)), t1: 0u32, t2: 0u32, preferred: 50u32, dns: Vec.new(), ntp: Vec.new(), rapid: false, status: 0u16, top_status: 0u16 }
+    assert(z.timers() == (25u32, 40u32))
     // 別の xid・別のクライアントの応答は読まない
     let rep = serve6(s.as_slice(), &smac, addr, &[dns], &[dns]).unwrap()
     assert(parse6(rep.as_slice(), 0x999999u32, &mac).is_none() && parse6(rep.as_slice(), 0x123456u32, &smac).is_none())
