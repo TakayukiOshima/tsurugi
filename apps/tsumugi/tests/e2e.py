@@ -9,6 +9,7 @@
   peerinfo ピア情報の保存（同意したノードだけ P2P に参加する）
   rank     ノード評価（計測・集計委員の合意・スコアの確定）
   busy     ビルドの間もノードが止まらない（新しいノードとの接続、状態を見る命令、後に回した指示）
+  voice    音声入力（CHAT-07）：WAV を文字にして AI シェルの指示にする（Whisper のモデルがあるときだけ）
   lan      LAN 内の自動検出：--peer なしで、UDP の同報で互いを見つけて接続する（ほかのシナリオでは使わない）
 
 使い方: python3 tests/e2e.py [シナリオ名 ...]
@@ -400,7 +401,45 @@ def scenario_lan(tmp):
         b.close()
 
 
-SCENARIOS = {"lan": scenario_lan, "busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank}
+def scenario_voice(tmp):
+    """音声入力（CHAT-07）：WAV の音声を文字にして AI シェルの指示にする。
+    Whisper のモデル（TSUMUGI_WHISPER_DIR）と英語の音声（TSUMUGI_VOICE_WAV、"He hoped there would be stew…"）が要る。
+    なければ飛ばす"""
+    model = os.environ.get("TSUMUGI_WHISPER_DIR")
+    wav = os.environ.get("TSUMUGI_VOICE_WAV")
+    if not model or not wav or not os.path.exists(wav):
+        print("skip voice (TSUMUGI_WHISPER_DIR / TSUMUGI_VOICE_WAV not set)")
+        return
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("stew", 'CALL memo.add_note(text="シチューの材料を買う")')])
+    home = os.path.join(tmp, "a")
+    a = Node("alice", home, sc)
+    try:
+        # モデルを取り込む前は使えない
+        a.ask("/voice %s" % wav, r"\[err\] 音声認識モデルがありません")
+        r = subprocess.run([EXE, "voice", "import", model, "--home", home], capture_output=True, text=True)
+        assert r.returncode == 0 and "[voice] 音声認識モデルを取り込みました" in r.stdout, r.stdout + r.stderr
+        a.ask("/new memo memo メモ", r"\[ok\] メモ（memo）を作成しました", 300)
+        # 音声 → 文字 → AI シェル → 操作
+        a.ask("/voice %s en" % wav, r"\[voice\] 「He hoped there would be stew for dinner", 300)
+        a.expect(r'\[ok\] memo\.add_note\(text="シチューの材料を買う"\) => 1', 120)
+        # WAV でないファイル
+        bad = os.path.join(tmp, "bad.wav")
+        with open(bad, "w") as f:
+            f.write("not a wav")
+        a.ask("/voice %s" % bad, r"\[err\] .*voice-not-wav")
+    finally:
+        a.close()
+    # コマンドから直接（スレッドの数によらず同じ文字になる）
+    outs = []
+    for n in ("1", "4"):
+        r = subprocess.run([EXE, "voice", "transcribe", wav, "--home", home], capture_output=True, text=True, env=dict(os.environ, TSUMUGI_THREADS=n))
+        assert r.returncode == 0, r.stderr
+        outs.append(r.stdout)
+    assert outs[0] == outs[1] and outs[0].startswith("[voice] He hoped there would be stew for dinner"), outs
+
+
+SCENARIOS = {"lan": scenario_lan, "busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank, "voice": scenario_voice}
 
 
 def main():

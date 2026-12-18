@@ -1,0 +1,1185 @@
+//! 音声入力（CHAT-07）：音声を文字にして AI シェルに渡す。
+//!
+//! 音声認識は Whisper（エンコーダ・デコーダの Transformer）をこのノードの上だけで動かす（音声を外へ送らない）。
+//! Hugging Face の形式（config.json・model.safetensors・tokenizer.json）の重みを読み、
+//! 32 ビット浮動小数点のまま計算する（小さなモデルでは 4 ビットに量子化すると認識が崩れるため）。
+//!
+//! 処理の流れ：
+//! 1. WAV（PCM 8・16・24・32 ビット、32 ビット浮動小数点、多チャンネル）を読み、モノラル・16 kHz にする
+//! 2. 30 秒ごとに区切り、対数メルスペクトログラム（80 帯域、窓 400、間隔 160、Slaney 型のメルフィルタ）を作る
+//! 3. エンコーダ（畳み込み 2 段・位置埋め込み・自己注意の層）で音の特徴にする
+//! 4. デコーダが <|startoftranscript|> <|言語|> <|transcribe|> <|notimestamps|> に続くトークンを
+//!    1 つずつ選ぶ（貪欲法。言語は指定がなければ最初の予測から決める）。自己注意のキーと値は保存して使い回す
+//!
+//! 行列の計算は複数のスレッドに分ける（TSUMUGI_THREADS）。
+
+use tsumugi.common.err.{Error, ai}
+use tsumugi.common.json.Json
+use tsumugi.ai.import.Weights
+use tsumugi.ai.engine.threads
+use tsumugi.ai.tokenizer
+use tsumugi.core.rank.Prng
+
+pub const SAMPLE_RATE: usize = 16000
+pub const N_FFT: usize = 400
+pub const HOP: usize = 160
+/// 1 区切り（30 秒）のサンプル数とフレーム数
+pub const CHUNK: usize = 480000
+pub const FRAMES: usize = 3000
+/// 1 区切りで出すトークンの上限（Whisper の文脈の半分）
+pub const MAX_TOKENS: usize = 224
+
+// ---------------- WAV ----------------
+
+fn le16(b: &[]u8, i: usize) -> u32 { (b[i] as u32) | ((b[i + 1] as u32) << 8) }
+fn le32(b: &[]u8, i: usize) -> u32 { le16(b, i) | (le16(b, i + 2) << 16) }
+
+/// WAV を読み、モノラル・16 kHz の値（-1〜1）にする
+pub fn read_wav(b: &[]u8) -> Result[Vec[f32], Error] {
+    if b.len() < 12 || b[0] != 82u8 || b[1] != 73u8 || b[2] != 70u8 || b[3] != 70u8 || b[8] != 87u8 || b[9] != 65u8 || b[10] != 86u8 || b[11] != 69u8 { return Err(ai("voice-not-wav")) }
+    let mut i = 12usize
+    let mut tag = 0u32
+    let mut channels = 0usize
+    let mut rate = 0usize
+    let mut bits = 0usize
+    let mut data: Option[(usize, usize)] = None
+    while i + 8 <= b.len() {
+        let id = le32(b, i)
+        let size = le32(b, i + 4) as usize
+        let body = i + 8
+        let end = if size > b.len() - body { b.len() } else { body + size }
+        if id == 544501094u32 {
+            // "fmt "
+            if end - body < 16 { return Err(ai("voice-bad-wav")) }
+            tag = le16(b, body)
+            channels = le16(b, body + 2) as usize
+            rate = le32(b, body + 4) as usize
+            bits = le16(b, body + 14) as usize
+            // WAVE_FORMAT_EXTENSIBLE：本当の形式は SubFormat の先頭 2 バイト
+            if tag == 65534u32 && end - body >= 26 { tag = le16(b, body + 24) }
+        } else if id == 1635017060u32 {
+            // "data"（大きさが壊れていたらファイルの最後まで）
+            data = Some((body, end))
+        }
+        i = body + size + (size & 1)
+    }
+    let (lo, hi) = match data { Some(d) => d, None => return Err(ai("voice-no-data")) }
+    if channels == 0 || channels > 16 || rate < 1000 || rate > 384000 { return Err(ai("voice-bad-wav")) }
+    let width = bits / 8
+    let ok = (tag == 1u32 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (tag == 3u32 && bits == 32)
+    if !ok || width == 0 { return Err(ai(format("voice-unsupported-wav:{}:{}", tag, bits).as_str())) }
+    let frame = width * channels
+    let n = (hi - lo) / frame
+    let mut mono = Vec.with_capacity(n)
+    let mut f = 0usize
+    while f < n {
+        let mut acc = 0.0f32
+        let mut c = 0usize
+        while c < channels {
+            let p = lo + f * frame + c * width
+            let v = if tag == 3u32 { f32.from_bits(le32(b, p)) }
+                else if bits == 8 { ((b[p] as i32) - 128) as f32 / 128.0f32 }
+                else if bits == 16 { ((le16(b, p) as i32) << 16 >> 16) as f32 / 32768.0f32 }
+                else if bits == 24 { (((le16(b, p) | ((b[p + 2] as u32) << 16)) << 8) as i32 >> 8) as f32 / 8388608.0f32 }
+                else { (le32(b, p) as i32) as f32 / 2147483648.0f32 }
+            acc = acc + v
+            c += 1
+        }
+        mono.push(acc / channels as f32)
+        f += 1
+    }
+    Ok(resample(&mono, rate, SAMPLE_RATE))
+}
+
+/// 標本化周波数を変える。下げるときは、先に新しい周波数の半分より上を落とす（窓付き sinc の低域通過）
+pub fn resample(x: &Vec[f32], from: usize, to: usize) -> Vec[f32] {
+    if from == to || x.is_empty() { return x.clone() }
+    let ratio = from as f64 / to as f64
+    let n = ((x.len() as f64) / ratio) as usize
+    let cutoff = if ratio > 1.0 { 1.0 / ratio } else { 1.0 }
+    // 片側 16 標本（元の周波数で）× 倍率の窓
+    let half = if ratio > 1.0 { (16.0 * ratio) as i64 } else { 16i64 }
+    let mut out = Vec.with_capacity(n)
+    let mut j = 0usize
+    while j < n {
+        let t = j as f64 * ratio
+        let c = t.floor() as i64
+        let mut acc = 0.0f64
+        let mut wsum = 0.0f64
+        let mut k = c - half + 1
+        while k <= c + half {
+            if k >= 0 && (k as usize) < x.len() {
+                let d = t - k as f64
+                let a = d * cutoff
+                let sinc = if a.abs() < 0.000000001 { 1.0 } else { (std.math.PI * a).sin() / (std.math.PI * a) }
+                // Hann 窓
+                let w = 0.5 + 0.5 * (std.math.PI * d / (half as f64 + 1.0)).cos()
+                acc = acc + x[k as usize] as f64 * sinc * w
+                wsum = wsum + sinc * w
+            }
+            k += 1
+        }
+        out.push(if wsum.abs() > 0.000000001 { (acc / wsum) as f32 } else { 0.0f32 })
+        j += 1
+    }
+    out
+}
+
+// ---------------- 対数メルスペクトログラム ----------------
+
+fn hz_to_mel(f: f64) -> f64 { if f >= 1000.0 { 15.0 + (f / 1000.0).ln() / (6.4f64.ln() / 27.0) } else { f / (200.0 / 3.0) } }
+fn mel_to_hz(m: f64) -> f64 { if m >= 15.0 { 1000.0 * ((6.4f64.ln() / 27.0) * (m - 15.0)).exp() } else { (200.0 / 3.0) * m } }
+
+/// Slaney 型のメルフィルタ（n_mels × 201、librosa の既定と同じ）
+pub fn mel_filters(n_mels: usize) -> Vec[f64] {
+    let bins = N_FFT / 2 + 1
+    let mut pts = Vec.with_capacity(n_mels + 2)
+    let top = hz_to_mel(8000.0)
+    let mut i = 0usize
+    while i < n_mels + 2 { pts.push(mel_to_hz(top * i as f64 / (n_mels + 1) as f64)); i += 1 }
+    let mut w = Vec.repeat_value(0.0f64, n_mels * bins)
+    let mut m = 0usize
+    while m < n_mels {
+        let enorm = 2.0 / (pts[m + 2] - pts[m])
+        let mut k = 0usize
+        while k < bins {
+            let f = (SAMPLE_RATE as f64 / 2.0) * k as f64 / (bins - 1) as f64
+            let lower = (f - pts[m]) / (pts[m + 1] - pts[m])
+            let upper = (pts[m + 2] - f) / (pts[m + 2] - pts[m + 1])
+            let v = if lower < upper { lower } else { upper }
+            if v > 0.0 { w[m * bins + k] = v * enorm }
+            k += 1
+        }
+        m += 1
+    }
+    w
+}
+
+/// 30 秒分（足りなければ 0 を足す）の対数メルスペクトログラム：[帯域][フレーム]（n_mels × 3000）
+pub fn log_mel(samples: &[]f32, n_mels: usize) -> Vec[f32] {
+    let bins = N_FFT / 2 + 1
+    let n = if samples.len() > CHUNK { CHUNK } else { samples.len() }
+    // 両端を鏡像で 200 標本ずつ伸ばす
+    let total = CHUNK + N_FFT
+    let mut xp = Vec.repeat_value(0.0f64, total)
+    let mut i = 0usize
+    while i < total {
+        let s = i as i64 - (N_FFT / 2) as i64
+        let r = if s < 0 { -s } else if s >= CHUNK as i64 { 2 * (CHUNK as i64 - 1) - s } else { s }
+        xp[i] = if (r as usize) < n { samples[r as usize] as f64 } else { 0.0 }
+        i += 1
+    }
+    let mut win = Vec.with_capacity(N_FFT)
+    i = 0
+    while i < N_FFT { win.push(0.5 - 0.5 * (2.0 * std.math.PI * i as f64 / N_FFT as f64).cos()); i += 1 }
+    // 実数の DFT の表（201 × 400）
+    let mut ct = Vec.with_capacity(bins * N_FFT)
+    let mut st = Vec.with_capacity(bins * N_FFT)
+    let mut k = 0usize
+    while k < bins {
+        let mut t = 0usize
+        while t < N_FFT {
+            let a = 2.0 * std.math.PI * ((k * t) % N_FFT) as f64 / N_FFT as f64
+            ct.push(a.cos())
+            st.push(a.sin())
+            t += 1
+        }
+        k += 1
+    }
+    let filt = mel_filters(n_mels)
+    let xr = &xp
+    let wr = &win
+    let cr = &ct
+    let sr = &st
+    let fr = &filt
+    // フレームごとに独立なので、フレームを分けてスレッドで計算する（結果は [フレーム][帯域]）
+    let per_frame = |lo: usize, hi: usize| -> Vec[f32] {
+        let mut out = Vec.with_capacity((hi - lo) * n_mels)
+        let mut fbuf = Vec.repeat_value(0.0f64, N_FFT)
+        let mut power = Vec.repeat_value(0.0f64, bins)
+        let mut f = lo
+        while f < hi {
+            let base = f * HOP
+            let mut t = 0usize
+            while t < N_FFT { fbuf[t] = xr[base + t] * wr[t]; t += 1 }
+            let mut k = 0usize
+            while k < bins {
+                let mut re = 0.0f64
+                let mut im = 0.0f64
+                let row = k * N_FFT
+                t = 0
+                while t < N_FFT { re = re + fbuf[t] * cr[row + t]; im = im + fbuf[t] * sr[row + t]; t += 1 }
+                power[k] = re * re + im * im
+                k += 1
+            }
+            let mut m = 0usize
+            while m < n_mels {
+                let mut acc = 0.0f64
+                k = 0
+                while k < bins { acc = acc + fr[m * bins + k] * power[k]; k += 1 }
+                let v = if acc < 0.0000000001 { 0.0000000001 } else { acc }
+                out.push((v.ln() / 10.0f64.ln()) as f32)
+                m += 1
+            }
+            f += 1
+        }
+        out
+    }
+    let by_frame = par_chunks(FRAMES, &per_frame)
+    // [帯域][フレーム] に並べ替え、最大値から 8 下で切り、(x + 4) / 4
+    let mut mx = -1000.0f32
+    for v in by_frame.iter() { if *v > mx { mx = *v } }
+    let floor = mx - 8.0f32
+    let mut mel = Vec.repeat_value(0.0f32, n_mels * FRAMES)
+    let mut f = 0usize
+    while f < FRAMES {
+        let mut m = 0usize
+        while m < n_mels {
+            let v = by_frame[f * n_mels + m]
+            mel[m * FRAMES + f] = ((if v < floor { floor } else { v }) + 4.0f32) / 4.0f32
+            m += 1
+        }
+        f += 1
+    }
+    mel
+}
+
+// ---------------- 並列化と基本の演算 ----------------
+
+/// 0..total を区間に分け、各区間の結果をつなげる（区間の分け方によらず結果は同じ）
+fn par_chunks[F: Fn(usize, usize) -> Vec[f32] + Share](total: usize, f: &F) -> Vec[f32] {
+    let n = threads()
+    if n <= 1 || total < 2 { return f(0, total) }
+    let n = if n > total { total } else { n }
+    let parts = std.thread.scope(|sc| {
+        let mut hs = Vec.new()
+        let mut k = 0usize
+        while k + 1 < n {
+            let lo = total * k / n
+            let hi = total * (k + 1) / n
+            hs.push(sc.spawn(move || f(lo, hi)))
+            k += 1
+        }
+        let last = f(total * (n - 1) / n, total)
+        let mut all = Vec.new()
+        for h in hs.into_iter() { all.push(h.join()) }
+        all.push(last)
+        all
+    })
+    let mut out = Vec.new()
+    for p in parts.iter() { out.extend_from_slice(p.as_slice()) }
+    out
+}
+
+/// 重みの 1 行と、続いて並ぶ 4 つの入力（x の xo、xo + n、xo + 2n、xo + 3n から）の内積
+fn dot4(w: &[]f32, wo: usize, x: &[]f32, xo: usize, n: usize) -> (f32, f32, f32, f32) {
+    // 範囲は最初に 1 回だけ確かめる（内側のループで添字ごとに確かめないので、ベクトル化される）
+    assert(wo + n <= w.len() && xo + 4 * n <= x.len(), "dot4 out of range")
+    let mut a0 = 0.0f32; let mut a1 = 0.0f32; let mut b0 = 0.0f32; let mut b1 = 0.0f32
+    let mut c0 = 0.0f32; let mut c1 = 0.0f32; let mut d0 = 0.0f32; let mut d1 = 0.0f32
+    // SAFETY: 上の assert で w[wo..wo + n] と x[xo..xo + 4n] が範囲内であることを確かめた。読むのは i < n の添字だけ
+    unsafe {
+        let wp = w.as_ptr().add(wo)
+        let p0 = x.as_ptr().add(xo)
+        let p1 = p0.add(n)
+        let p2 = p1.add(n)
+        let p3 = p2.add(n)
+        let mut i = 0usize
+        while i + 2 <= n {
+            let w0 = *wp.add(i)
+            let w1 = *wp.add(i + 1)
+            a0 = a0 + w0 * *p0.add(i); a1 = a1 + w1 * *p0.add(i + 1)
+            b0 = b0 + w0 * *p1.add(i); b1 = b1 + w1 * *p1.add(i + 1)
+            c0 = c0 + w0 * *p2.add(i); c1 = c1 + w1 * *p2.add(i + 1)
+            d0 = d0 + w0 * *p3.add(i); d1 = d1 + w1 * *p3.add(i + 1)
+            i += 2
+        }
+        if i < n { let w0 = *wp.add(i); a0 = a0 + w0 * *p0.add(i); b0 = b0 + w0 * *p1.add(i); c0 = c0 + w0 * *p2.add(i); d0 = d0 + w0 * *p3.add(i) }
+    }
+    (a0 + a1, b0 + b1, c0 + c1, d0 + d1)
+}
+
+/// e^x（f32。2^n に分けて残りを 7 次の多項式で近似する。相対誤差は 2e-7 程度）
+pub fn exp_f32(x: f32) -> f32 {
+    if x < -87.0f32 { return 0.0f32 }
+    if x > 88.0f32 { return f32.from_bits(2139095040u32) }
+    let n = (x * 1.442695f32 + if x >= 0.0f32 { 0.5f32 } else { -0.5f32 }) as i32
+    let nf = n as f32
+    // ln 2 を上位・下位に分けて、x - n ln2 を精度よく求める
+    let r = (x - nf * 0.693145752f32) - nf * 0.0000014286068f32
+    let p = 1.0f32 + r * (1.0f32 + r * (0.5f32 + r * (0.16666667f32 + r * (0.041666668f32 + r * (0.008333334f32 + r * (0.0013888889f32 + r * 0.0001984127f32))))))
+    p * f32.from_bits(((n + 127) as u32) << 23)
+}
+
+/// 長さ n の内積（範囲は最初に確かめる）
+fn dot_u(a: &[]f32, ao: usize, b: &[]f32, bo: usize, n: usize) -> f32 {
+    assert(ao + n <= a.len() && bo + n <= b.len(), "dot out of range")
+    let mut s0 = 0.0f32; let mut s1 = 0.0f32; let mut s2 = 0.0f32; let mut s3 = 0.0f32
+    // SAFETY: 上の assert で a[ao..ao + n] と b[bo..bo + n] が範囲内であることを確かめた
+    unsafe {
+        let pa = a.as_ptr().add(ao)
+        let pb = b.as_ptr().add(bo)
+        let mut i = 0usize
+        while i + 4 <= n {
+            s0 = s0 + *pa.add(i) * *pb.add(i); s1 = s1 + *pa.add(i + 1) * *pb.add(i + 1)
+            s2 = s2 + *pa.add(i + 2) * *pb.add(i + 2); s3 = s3 + *pa.add(i + 3) * *pb.add(i + 3)
+            i += 4
+        }
+        while i < n { s0 = s0 + *pa.add(i) * *pb.add(i); i += 1 }
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+/// out[oo..oo + n] += p · v[vo..vo + n]（範囲は最初に確かめる）
+fn axpy(out: &mut Vec[f32], oo: usize, p: f32, v: &[]f32, vo: usize, n: usize) {
+    assert(oo + n <= out.len() && vo + n <= v.len(), "axpy out of range")
+    // SAFETY: 上の assert で out[oo..oo + n] と v[vo..vo + n] が範囲内であることを確かめた。out と v は別の領域
+    unsafe {
+        let po = out.as_mut_ptr().add(oo)
+        let pv = v.as_ptr().add(vo)
+        let mut i = 0usize
+        while i < n { *po.add(i) = *po.add(i) + p * *pv.add(i); i += 1 }
+    }
+}
+
+/// 誤差関数（相対誤差 1.2e-7 以下。Numerical Recipes の erfc の近似）
+pub fn erf(x: f64) -> f64 {
+    let z = x.abs()
+    let t = 1.0 / (1.0 + 0.5 * z)
+    let r = t * (-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))))).exp()
+    if x >= 0.0 { 1.0 - r } else { r - 1.0 }
+}
+
+fn gelu(v: &mut Vec[f32]) {
+    let mut i = 0usize
+    while i < v.len() { let x = v[i] as f64; v[i] = (0.5 * x * (1.0 + erf(x / 1.4142135623730951))) as f32; i += 1 }
+}
+
+/// 全結合（重みは rows × cols、行優先）
+pub struct Dense {
+    pub rows: usize
+    pub cols: usize
+    pub w: Vec[f32]
+    pub b: Vec[f32]
+}
+
+impl Dense {
+    fn load(ws: &Weights, name: &str, rows: usize, cols: usize, bias: bool) -> Result[Dense, Error] {
+        let (shape, w) = ws.read(format("{}.weight", name).as_str())?
+        let mut count = 1usize
+        for d in shape.iter() { count = count * *d }
+        if shape.is_empty() || shape[0] != rows || count != rows * cols { return Err(ai(format("voice-shape:{}", name).as_str())) }
+        let b = if bias { let (bs, b) = ws.read(format("{}.bias", name).as_str())?; if bs.len() != 1 || bs[0] != rows { return Err(ai(format("voice-shape:{}", name).as_str())) }; b } else { Vec.new() }
+        Ok(Dense { rows: rows, cols: cols, w: w, b: b })
+    }
+
+    /// 出力の行 r0..r1 について、入力 t0..t1 を掛ける（結果は [t][r - r0]）
+    fn block(&self, x: &[]f32, t0: usize, t1: usize, r0: usize, r1: usize) -> Vec[f32] {
+        let w = self.w.as_slice()
+        let c = self.cols
+        let nr = r1 - r0
+        let mut out = Vec.repeat_value(0.0f32, (t1 - t0) * nr)
+        let has_b = !self.b.is_empty()
+        let mut t = t0
+        // 4 つの入力をまとめて、重みの 1 行を読むたびに 4 つの内積を進める
+        while t + 4 <= t1 {
+            let mut r = r0
+            while r < r1 {
+                let (s0, s1, s2, s3) = dot4(w, r * c, x, t * c, c)
+                let bb = if has_b { self.b[r] } else { 0.0f32 }
+                let o = (t - t0) * nr + (r - r0)
+                out[o] = s0 + bb
+                out[o + nr] = s1 + bb
+                out[o + 2 * nr] = s2 + bb
+                out[o + 3 * nr] = s3 + bb
+                r += 1
+            }
+            t += 4
+        }
+        while t < t1 {
+            let mut r = r0
+            while r < r1 {
+                let mut s = dot_u(w, r * c, x, t * c, c)
+                if has_b { s = s + self.b[r] }
+                out[(t - t0) * nr + (r - r0)] = s
+                r += 1
+            }
+            t += 1
+        }
+        out
+    }
+
+    /// y = x·Wᵀ + b（x は t × cols、結果は t × rows）。入力が多ければ入力を、少なければ出力の行を分けてスレッドで計算する
+    pub fn apply(&self, x: &Vec[f32], t: usize) -> Vec[f32] {
+        let xs = x.as_slice()
+        if t >= threads() * 2 {
+            // 4 つずつの組の境目をスレッドの数によらず同じにする（結果がスレッドの数で変わらないように）
+            par_chunks((t + 3) / 4, &|lo: usize, hi: usize| self.block(xs, lo * 4, if hi * 4 < t { hi * 4 } else { t }, 0, self.rows))
+        } else {
+            // 出力の行で分けると、結果は [区間][t][行] になるので並べ直す
+            let n = threads()
+            let rows = self.rows
+            if t * rows * self.cols < 262144 || n <= 1 { return self.block(xs, 0, t, 0, rows) }
+            let parts = std.thread.scope(|sc| {
+                let mut hs = Vec.new()
+                let mut k = 0usize
+                while k + 1 < n {
+                    let lo = rows * k / n
+                    let hi = rows * (k + 1) / n
+                    hs.push(sc.spawn(move || self.block(xs, 0, t, lo, hi)))
+                    k += 1
+                }
+                let last = self.block(xs, 0, t, rows * (n - 1) / n, rows)
+                let mut all = Vec.new()
+                for h in hs.into_iter() { all.push(h.join()) }
+                all.push(last)
+                all
+            })
+            let mut out = Vec.repeat_value(0.0f32, t * rows)
+            let mut k = 0usize
+            while k < n {
+                let lo = rows * k / n
+                let hi = rows * (k + 1) / n
+                let mut tt = 0usize
+                while tt < t {
+                    let mut r = lo
+                    while r < hi { out[tt * rows + r] = parts[k][tt * (hi - lo) + (r - lo)]; r += 1 }
+                    tt += 1
+                }
+                k += 1
+            }
+            out
+        }
+    }
+}
+
+struct Norm {
+    w: Vec[f32]
+    b: Vec[f32]
+}
+
+impl Norm {
+    fn load(ws: &Weights, name: &str, d: usize) -> Result[Norm, Error] {
+        let w = ws.vector(format("{}.weight", name).as_str(), d)?
+        let b = ws.vector(format("{}.bias", name).as_str(), d)?
+        Ok(Norm { w: w, b: b })
+    }
+
+    /// 各行（長さ d）の LayerNorm（eps 1e-5）
+    fn apply(&self, x: &Vec[f32], t: usize) -> Vec[f32] {
+        let d = self.w.len()
+        let mut out = Vec.repeat_value(0.0f32, t * d)
+        let mut r = 0usize
+        while r < t {
+            let mut mean = 0.0f64
+            let mut i = 0usize
+            while i < d { mean = mean + x[r * d + i] as f64; i += 1 }
+            mean = mean / d as f64
+            let mut var = 0.0f64
+            i = 0
+            while i < d { let e = x[r * d + i] as f64 - mean; var = var + e * e; i += 1 }
+            let inv = 1.0 / (var / d as f64 + 0.00001).sqrt()
+            i = 0
+            while i < d { out[r * d + i] = (((x[r * d + i] as f64 - mean) * inv) as f32) * self.w[i] + self.b[i]; i += 1 }
+            r += 1
+        }
+        out
+    }
+}
+
+fn add_into(x: &mut Vec[f32], y: &Vec[f32]) { let mut i = 0usize; while i < x.len() { x[i] = x[i] + y[i]; i += 1 } }
+
+/// 多頭注意。q は tq × d、k・v は tk × d。causal なら問い i はキー 0..=(offset + i) だけを見る
+fn attend(q: &Vec[f32], k: &Vec[f32], v: &Vec[f32], tq: usize, tk: usize, d: usize, heads: usize, causal: bool, offset: usize) -> Vec[f32] {
+    let hd = d / heads
+    let scale = 1.0f32 / (hd as f32).sqrt()
+    let qs = q.as_slice()
+    let ks = k.as_slice()
+    let vs = v.as_slice()
+    let rows = |lo: usize, hi: usize| -> Vec[f32] {
+        let mut out = Vec.repeat_value(0.0f32, (hi - lo) * d)
+        let mut sc = Vec.repeat_value(0.0f32, tk)
+        let mut i = lo
+        while i < hi {
+            let lim = if causal { if offset + i + 1 < tk { offset + i + 1 } else { tk } } else { tk }
+            let mut h = 0usize
+            while h < heads {
+                let ho = h * hd
+                let mut mx = -1.0e30f32
+                let mut j = 0usize
+                while j < lim { let s = dot_u(qs, i * d + ho, ks, j * d + ho, hd) * scale; sc[j] = s; if s > mx { mx = s }; j += 1 }
+                let mut sum = 0.0f32
+                j = 0
+                while j < lim { let e = exp_f32(sc[j] - mx); sc[j] = e; sum = sum + e; j += 1 }
+                let inv = 1.0f32 / sum
+                let ob = (i - lo) * d + ho
+                j = 0
+                while j < lim { axpy(&mut out, ob, sc[j] * inv, vs, j * d + ho, hd); j += 1 }
+                h += 1
+            }
+            i += 1
+        }
+        out
+    }
+    if tq >= 8 { par_chunks(tq, &rows) } else { rows(0, tq) }
+}
+
+// ---------------- モデル ----------------
+
+/// Whisper の形（config.json から）
+@derive(Clone, Debug)
+pub struct VoiceConfig {
+    pub d_model: usize
+    pub enc_layers: usize
+    pub dec_layers: usize
+    pub enc_heads: usize
+    pub dec_heads: usize
+    pub ffn: usize
+    pub n_mels: usize
+    pub vocab: usize
+    pub max_source: usize
+    pub max_target: usize
+    pub suppress: Vec[u32]
+    pub begin_suppress: Vec[u32]
+}
+
+fn ints(j: &Json, k: &str) -> Vec[u32] {
+    let mut v = Vec.new()
+    match j.get(k) { Some(Json.Arr(a)) => for x in a.iter() { match x.as_i64() { Some(n) => if n >= 0 { v.push(n as u32) }, None => {} } }, _ => {} }
+    v
+}
+
+impl VoiceConfig {
+    pub fn from_json(j: &Json) -> Result[VoiceConfig, Error] {
+        if j.str_of("model_type").unwrap_or(String.new()).as_str() != "whisper" { return Err(ai("voice-not-whisper")) }
+        let g = |k: &str| -> usize { j.int_of(k).unwrap_or(0) as usize }
+        let c = VoiceConfig {
+            d_model: g("d_model"), enc_layers: g("encoder_layers"), dec_layers: g("decoder_layers"), enc_heads: g("encoder_attention_heads"), dec_heads: g("decoder_attention_heads"),
+            ffn: g("encoder_ffn_dim"), n_mels: g("num_mel_bins"), vocab: g("vocab_size"), max_source: g("max_source_positions"), max_target: g("max_target_positions"),
+            suppress: ints(j, "suppress_tokens"), begin_suppress: ints(j, "begin_suppress_tokens"),
+        }
+        let dims = c.d_model > 0 && c.d_model <= 4096 && c.enc_heads > 0 && c.dec_heads > 0 && c.d_model % c.enc_heads == 0 && c.d_model % c.dec_heads == 0
+        let layers = c.enc_layers > 0 && c.enc_layers <= 64 && c.dec_layers > 0 && c.dec_layers <= 64 && c.ffn > 0 && c.ffn <= 65536
+        let rest = c.n_mels > 0 && c.n_mels <= 256 && c.vocab > 1000 && c.vocab <= 1000000 && c.max_source * 2 == FRAMES && c.max_target >= 8 && c.max_target <= 4096
+        let sane = dims && layers && rest && (j.int_of("decoder_ffn_dim").unwrap_or(0) as usize) == c.ffn
+        if !sane { return Err(ai("voice-bad-config")) }
+        Ok(c)
+    }
+}
+
+struct EncLayer {
+    ln1: Norm
+    q: Dense
+    k: Dense
+    v: Dense
+    o: Dense
+    ln2: Norm
+    fc1: Dense
+    fc2: Dense
+}
+
+struct DecLayer {
+    ln1: Norm
+    q: Dense
+    k: Dense
+    v: Dense
+    o: Dense
+    lnx: Norm
+    xq: Dense
+    xk: Dense
+    xv: Dense
+    xo: Dense
+    ln2: Norm
+    fc1: Dense
+    fc2: Dense
+}
+
+/// トークンの綴り（デコード用）と特別なトークン
+pub struct Vocab {
+    pieces: Vec[Vec[u8]]
+    specials: HashMap[String, u32]
+}
+
+impl Vocab {
+    pub fn from_hf_json(text: &str) -> Result[Vocab, Error] {
+        let j = match tsumugi.common.json.parse(text) { Ok(j) => j, Err(e) => return Err(ai(format("tokenizer-json:{}", e).as_str())) }
+        let mut inv = HashMap[u32, u8].new()
+        let mut b = 0u32
+        while b < 256 { let _ = inv.insert(tokenizer.byte_to_cp(b), b as u8); b += 1 }
+        let vocab_obj = match j.get("model") { Some(m) => match m.get("vocab") { Some(v) => match v.as_obj() { Some(o) => o, None => return Err(ai("tokenizer-bad-vocab")) }, None => return Err(ai("tokenizer-no-vocab")) }, None => return Err(ai("tokenizer-no-model")) }
+        let mut pieces: Vec[Vec[u8]] = Vec.new()
+        let mut specials = HashMap.new()
+        let mut set = |pieces: &mut Vec[Vec[u8]], id: usize, bytes: Vec[u8]| { while pieces.len() <= id { pieces.push(Vec.new()) }; pieces[id] = bytes }
+        for p in vocab_obj.iter() {
+            let id = p.1.as_i64().unwrap_or(-1)
+            if id < 0 || id > 2000000 { return Err(ai("tokenizer-bad-vocab")) }
+            match tokenizer.decode_bytelevel(p.0.as_str(), &inv) { Some(bytes) => set(&mut pieces, id as usize, bytes), None => return Err(ai("tokenizer-not-bytelevel")) }
+        }
+        match j.get("added_tokens") { Some(Json.Arr(a)) => for t in a.iter() {
+            let id = t.int_of("id").unwrap_or(-1)
+            let content = t.str_of("content").unwrap_or(String.new())
+            if id < 0 || id > 2000000 || content.is_empty() { continue }
+            set(&mut pieces, id as usize, Vec.from_slice(content.as_bytes()))
+            let _ = specials.insert(content, id as u32)
+        }, _ => {} }
+        Ok(Vocab { pieces: pieces, specials: specials })
+    }
+
+    pub fn special(&self, s: &str) -> Option[u32] { match self.specials.get(&String.from(s)) { Some(x) => Some(*x), None => None } }
+
+    pub fn decode(&self, ids: &[]u32) -> String {
+        let mut b = Vec.new()
+        for i in ids.iter() { if (*i as usize) < self.pieces.len() { b.extend_from_slice(self.pieces[*i as usize].as_slice()) } }
+        String.from_utf8_lossy(b.as_slice())
+    }
+
+    /// 言語の名前（<|ja|> の ja）
+    pub fn piece_text(&self, id: u32) -> String { if (id as usize) < self.pieces.len() { String.from_utf8_lossy(self.pieces[id as usize].as_slice()) } else { String.new() } }
+}
+
+pub struct Whisper {
+    pub cfg: VoiceConfig
+    conv1: Dense
+    conv2: Dense
+    enc_pos: Vec[f32]
+    enc: Vec[EncLayer]
+    enc_ln: Norm
+    tok: Dense
+    dec_pos: Vec[f32]
+    dec: Vec[DecLayer]
+    dec_ln: Norm
+    pub vocab: Vocab
+    sot: u32
+    eot: u32
+    transcribe: u32
+    no_ts: u32
+    langs: Vec[u32]
+}
+
+/// 認識の結果
+@derive(Clone, Debug)
+pub struct Transcript {
+    pub text: String
+    pub language: String
+    pub tokens: Vec[u32]
+}
+
+/// デコーダの状態（自己注意のキー・値と、エンコーダの出力から作ったキー・値）
+struct DecState {
+    sk: Vec[Vec[f32]]
+    sv: Vec[Vec[f32]]
+    xk: Vec[Vec[f32]]
+    xv: Vec[Vec[f32]]
+    len: usize
+}
+
+impl Whisper {
+    /// Hugging Face の形式のディレクトリから読む
+    pub fn load(dir: &str) -> Result[Whisper, Error] {
+        let cj = match std.fs.read_to_string(format("{}/config.json", dir).as_str()) { Ok(t) => match tsumugi.common.json.parse(t.as_str()) { Ok(j) => j, Err(e) => return Err(ai(format("voice-config:{}", e).as_str())) }, Err(_) => return Err(ai("voice-no-config")) }
+        let cfg = VoiceConfig.from_json(&cj)?
+        let tt = match std.fs.read_to_string(format("{}/tokenizer.json", dir).as_str()) { Ok(t) => t, Err(_) => return Err(ai("voice-no-tokenizer")) }
+        let vocab = Vocab.from_hf_json(tt.as_str())?
+        let ws = Weights.open(dir)?
+        let d = cfg.d_model
+        let f = cfg.ffn
+        let conv1 = Dense.load(&ws, "model.encoder.conv1", d, cfg.n_mels * 3, true)?
+        let conv2 = Dense.load(&ws, "model.encoder.conv2", d, d * 3, true)?
+        let (ps, enc_pos) = ws.read("model.encoder.embed_positions.weight")?
+        if ps.len() != 2 || ps[0] != cfg.max_source || ps[1] != d { return Err(ai("voice-shape:encoder-positions")) }
+        let mut enc = Vec.new()
+        let mut l = 0usize
+        while l < cfg.enc_layers {
+            let p = format("model.encoder.layers.{}", l)
+            let n = |s: &str| -> String { format("{}.{}", p, s) }
+            enc.push(EncLayer {
+                ln1: Norm.load(&ws, n("self_attn_layer_norm").as_str(), d)?, q: Dense.load(&ws, n("self_attn.q_proj").as_str(), d, d, true)?, k: Dense.load(&ws, n("self_attn.k_proj").as_str(), d, d, false)?,
+                v: Dense.load(&ws, n("self_attn.v_proj").as_str(), d, d, true)?, o: Dense.load(&ws, n("self_attn.out_proj").as_str(), d, d, true)?, ln2: Norm.load(&ws, n("final_layer_norm").as_str(), d)?,
+                fc1: Dense.load(&ws, n("fc1").as_str(), f, d, true)?, fc2: Dense.load(&ws, n("fc2").as_str(), d, f, true)?,
+            })
+            l += 1
+        }
+        let enc_ln = Norm.load(&ws, "model.encoder.layer_norm", d)?
+        let tok = Dense.load(&ws, "model.decoder.embed_tokens", cfg.vocab, d, false)?
+        let (qs, dec_pos) = ws.read("model.decoder.embed_positions.weight")?
+        if qs.len() != 2 || qs[0] != cfg.max_target || qs[1] != d { return Err(ai("voice-shape:decoder-positions")) }
+        let mut dec = Vec.new()
+        l = 0
+        while l < cfg.dec_layers {
+            let p = format("model.decoder.layers.{}", l)
+            let n = |s: &str| -> String { format("{}.{}", p, s) }
+            dec.push(DecLayer {
+                ln1: Norm.load(&ws, n("self_attn_layer_norm").as_str(), d)?, q: Dense.load(&ws, n("self_attn.q_proj").as_str(), d, d, true)?, k: Dense.load(&ws, n("self_attn.k_proj").as_str(), d, d, false)?,
+                v: Dense.load(&ws, n("self_attn.v_proj").as_str(), d, d, true)?, o: Dense.load(&ws, n("self_attn.out_proj").as_str(), d, d, true)?,
+                lnx: Norm.load(&ws, n("encoder_attn_layer_norm").as_str(), d)?, xq: Dense.load(&ws, n("encoder_attn.q_proj").as_str(), d, d, true)?, xk: Dense.load(&ws, n("encoder_attn.k_proj").as_str(), d, d, false)?,
+                xv: Dense.load(&ws, n("encoder_attn.v_proj").as_str(), d, d, true)?, xo: Dense.load(&ws, n("encoder_attn.out_proj").as_str(), d, d, true)?,
+                ln2: Norm.load(&ws, n("final_layer_norm").as_str(), d)?, fc1: Dense.load(&ws, n("fc1").as_str(), f, d, true)?, fc2: Dense.load(&ws, n("fc2").as_str(), d, f, true)?,
+            })
+            l += 1
+        }
+        let dec_ln = Norm.load(&ws, "model.decoder.layer_norm", d)?
+        let need = |s: &str| -> Result[u32, Error] { match vocab.special(s) { Some(x) => Ok(x), None => Err(ai(format("voice-no-token:{}", s).as_str())) } }
+        let sot = need("<|startoftranscript|>")?
+        let eot = need("<|endoftext|>")?
+        let transcribe = need("<|transcribe|>")?
+        let no_ts = need("<|notimestamps|>")?
+        let translate = need("<|translate|>")?
+        // 言語のトークンは <|startoftranscript|> と <|translate|> の間にある
+        let mut langs = Vec.new()
+        let mut t = sot + 1
+        while t < translate { langs.push(t); t += 1 }
+        if langs.is_empty() { return Err(ai("voice-no-languages")) }
+        if (eot as usize) >= cfg.vocab || (no_ts as usize) >= cfg.vocab { return Err(ai("voice-bad-vocab")) }
+        Ok(Whisper { cfg: cfg, conv1: conv1, conv2: conv2, enc_pos: enc_pos, enc: enc, enc_ln: enc_ln, tok: tok, dec_pos: dec_pos, dec: dec, dec_ln: dec_ln, vocab: vocab, sot: sot, eot: eot, transcribe: transcribe, no_ts: no_ts, langs: langs })
+    }
+
+    /// 言語のトークン（"ja" → <|ja|>）
+    pub fn language_token(&self, code: &str) -> Option[u32] { self.vocab.special(format("<|{}|>", code).as_str()) }
+
+    /// エンコーダ：メル（n_mels × 3000）→ 1500 × d
+    pub fn encode(&self, mel: &Vec[f32]) -> Vec[f32] {
+        let d = self.cfg.d_model
+        let nm = self.cfg.n_mels
+        // 畳み込み 1（幅 3、詰め物 1）：入力を [時刻][帯域 × 3] に並べて全結合で計算する
+        let mut x1 = Vec.repeat_value(0.0f32, FRAMES * nm * 3)
+        let mut t = 0usize
+        while t < FRAMES {
+            let mut c = 0usize
+            while c < nm {
+                let mut k = 0usize
+                while k < 3 {
+                    let s = t as i64 + k as i64 - 1
+                    if s >= 0 && (s as usize) < FRAMES { x1[t * nm * 3 + c * 3 + k] = mel[c * FRAMES + s as usize] }
+                    k += 1
+                }
+                c += 1
+            }
+            t += 1
+        }
+        let mut h1 = self.conv1.apply(&x1, FRAMES)
+        gelu(&mut h1)
+        // 畳み込み 2（幅 3、間隔 2、詰め物 1）
+        let tn = self.cfg.max_source
+        let mut x2 = Vec.repeat_value(0.0f32, tn * d * 3)
+        t = 0
+        while t < tn {
+            let mut c = 0usize
+            while c < d {
+                let mut k = 0usize
+                while k < 3 {
+                    let s = (2 * t) as i64 + k as i64 - 1
+                    if s >= 0 && (s as usize) < FRAMES { x2[t * d * 3 + c * 3 + k] = h1[(s as usize) * d + c] }
+                    k += 1
+                }
+                c += 1
+            }
+            t += 1
+        }
+        let mut x = self.conv2.apply(&x2, tn)
+        gelu(&mut x)
+        add_into(&mut x, &self.enc_pos)
+        for l in self.enc.iter() {
+            let h = l.ln1.apply(&x, tn)
+            let q = l.q.apply(&h, tn)
+            let k = l.k.apply(&h, tn)
+            let v = l.v.apply(&h, tn)
+            let a = attend(&q, &k, &v, tn, tn, d, self.cfg.enc_heads, false, 0)
+            add_into(&mut x, &l.o.apply(&a, tn))
+            let h = l.ln2.apply(&x, tn)
+            let mut f = l.fc1.apply(&h, tn)
+            gelu(&mut f)
+            add_into(&mut x, &l.fc2.apply(&f, tn))
+        }
+        self.enc_ln.apply(&x, tn)
+    }
+
+    fn start(&self, enc: &Vec[f32]) -> DecState {
+        let tn = self.cfg.max_source
+        let mut st = DecState { sk: Vec.new(), sv: Vec.new(), xk: Vec.new(), xv: Vec.new(), len: 0 }
+        for l in self.dec.iter() {
+            st.sk.push(Vec.new())
+            st.sv.push(Vec.new())
+            st.xk.push(l.xk.apply(enc, tn))
+            st.xv.push(l.xv.apply(enc, tn))
+        }
+        st
+    }
+
+    /// トークンを続けて入れ、最後のトークンの次の予測（語彙の数のロジット）を返す
+    fn step(&self, st: &mut DecState, toks: &[]u32) -> Result[Vec[f32], Error] {
+        let d = self.cfg.d_model
+        let n = toks.len()
+        if n == 0 || st.len + n > self.cfg.max_target { return Err(ai("voice-too-long")) }
+        let mut x = Vec.repeat_value(0.0f32, n * d)
+        let mut i = 0usize
+        while i < n {
+            let id = toks[i] as usize
+            if id >= self.cfg.vocab { return Err(ai("voice-bad-token")) }
+            let mut c = 0usize
+            while c < d { x[i * d + c] = self.tok.w[id * d + c] + self.dec_pos[(st.len + i) * d + c]; c += 1 }
+            i += 1
+        }
+        let tn = self.cfg.max_source
+        let mut li = 0usize
+        for l in self.dec.iter() {
+            let h = l.ln1.apply(&x, n)
+            let q = l.q.apply(&h, n)
+            st.sk[li].extend_from_slice(l.k.apply(&h, n).as_slice())
+            st.sv[li].extend_from_slice(l.v.apply(&h, n).as_slice())
+            let total = st.len + n
+            let a = attend(&q, &st.sk[li], &st.sv[li], n, total, d, self.cfg.dec_heads, true, st.len)
+            add_into(&mut x, &l.o.apply(&a, n))
+            let h = l.lnx.apply(&x, n)
+            let q = l.xq.apply(&h, n)
+            let a = attend(&q, &st.xk[li], &st.xv[li], n, tn, d, self.cfg.dec_heads, false, 0)
+            add_into(&mut x, &l.xo.apply(&a, n))
+            let h = l.ln2.apply(&x, n)
+            let mut f = l.fc1.apply(&h, n)
+            gelu(&mut f)
+            add_into(&mut x, &l.fc2.apply(&f, n))
+            li += 1
+        }
+        st.len = st.len + n
+        let last = Vec.from_slice(&x[(n - 1) * d..n * d])
+        let h = self.dec_ln.apply(&last, 1)
+        Ok(self.tok.apply(&h, 1))
+    }
+
+    /// 30 秒以内の音声を文字にする。lang が None なら言語を推定する
+    pub fn transcribe_chunk(&self, samples: &[]f32, lang: Option[u32]) -> Result[(Vec[u32], u32), Error] {
+        let mel = log_mel(samples, self.cfg.n_mels)
+        let enc = self.encode(&mel)
+        let mut st = self.start(&enc)
+        let lang_tok = match lang {
+            Some(l) => { let _ = self.step(&mut st, &[self.sot])?; l }
+            None => {
+                let lg = self.step(&mut st, &[self.sot])?
+                let mut best = self.langs[0]
+                for t in self.langs.iter() { if lg[*t as usize] > lg[best as usize] { best = *t } }
+                best
+            }
+        }
+        let mut lg = self.step(&mut st, &[lang_tok, self.transcribe, self.no_ts])?
+        let mut out = Vec.new()
+        let mut first = true
+        while out.len() < MAX_TOKENS && st.len < self.cfg.max_target {
+            for s in self.cfg.suppress.iter() { if (*s as usize) < lg.len() { lg[*s as usize] = -1.0e30f32 } }
+            if first { for s in self.cfg.begin_suppress.iter() { if (*s as usize) < lg.len() { lg[*s as usize] = -1.0e30f32 } } }
+            // 文字起こしでは時刻や別の特別なトークンを出さない（<|endoftext|> だけを許す）
+            let mut i = self.sot as usize
+            while i < lg.len() { lg[i] = -1.0e30f32; i += 1 }
+            let mut best = 0usize
+            i = 1
+            while i < lg.len() { if lg[i] > lg[best] { best = i }; i += 1 }
+            if best as u32 == self.eot { break }
+            out.push(best as u32)
+            // 同じトークンの列の繰り返しが続いたら打ち切る（無音で起きやすい）
+            if repeats(&out) { break }
+            first = false
+            if st.len + 1 > self.cfg.max_target { break }
+            lg = self.step(&mut st, &[best as u32])?
+        }
+        Ok((out, lang_tok))
+    }
+
+    /// 音声（16 kHz）をすべて文字にする（30 秒ごとに区切る）
+    pub fn transcribe(&self, samples: &Vec[f32], lang: Option[&str]) -> Result[Transcript, Error] {
+        let fixed = match lang { Some(c) => match self.language_token(c) { Some(t) => Some(t), None => return Err(ai(format("voice-unknown-language:{}", c).as_str())) }, None => None }
+        let mut tokens = Vec.new()
+        let mut text = String.new()
+        let mut language = String.new()
+        let mut pos = 0usize
+        let mut chosen = fixed
+        loop {
+            let end = if pos + CHUNK < samples.len() { pos + CHUNK } else { samples.len() }
+            let piece = &samples[pos..end]
+            if piece.len() >= SAMPLE_RATE / 10 && !silent(piece) {
+                let (ids, l) = self.transcribe_chunk(piece, chosen)?
+                // 最初の区切りで決めた言語を続ける
+                chosen = Some(l)
+                language = self.vocab.piece_text(l).replace("<|", "").replace("|>", "")
+                let t = self.vocab.decode(ids.as_slice())
+                let t = t.trim()
+                if !t.is_empty() { if !text.is_empty() { text.push(' ') }; text.push_str(t) }
+                tokens.extend_from_slice(ids.as_slice())
+            }
+            if end >= samples.len() { break }
+            pos = end
+        }
+        Ok(Transcript { text: text, language: language, tokens: tokens })
+    }
+}
+
+/// ほとんど無音か（最大振幅が 0.001 未満）
+fn silent(x: &[]f32) -> bool {
+    for v in x.iter() { if v.abs() >= 0.001f32 { return false } }
+    true
+}
+
+/// 末尾で、長さ 1〜8 の同じ並びが 4 回以上続いているか
+fn repeats(v: &Vec[u32]) -> bool {
+    let n = v.len()
+    let mut w = 1usize
+    while w <= 8 {
+        if n >= w * 4 {
+            let mut same = true
+            let mut i = 0usize
+            while i < w * 3 && same { if v[n - 1 - i] != v[n - 1 - i - w] { same = false }; i += 1 }
+            if same { return true }
+        }
+        w += 1
+    }
+    false
+}
+
+// ---------------- ノードの音声モデル ----------------
+
+pub fn voice_dir(home: &str) -> String { format("{}/voice", home) }
+
+/// 取り込んだ音声認識モデルがあるか
+pub fn available(home: &str) -> bool { std.fs.exists(format("{}/config.json", voice_dir(home)).as_str()) }
+
+/// Hugging Face の形式の Whisper を取り込む（読めることを確かめてから、必要なファイルだけを複写する）
+pub fn import(dir: &str, home: &str) -> Result[VoiceConfig, Error] {
+    let m = Whisper.load(dir)?
+    let out = voice_dir(home)
+    let tmp = format("{}.tmp", out)
+    let _ = std.fs.remove_dir_all(tmp.as_str())
+    if std.fs.create_dir_all(tmp.as_str()).is_err() { return Err(ai("voice-write")) }
+    for f in ["config.json", "tokenizer.json", "model.safetensors"].iter() {
+        let b = match std.fs.read(format("{}/{}", dir, f).as_str()) { Ok(b) => b, Err(_) => return Err(ai(format("voice-read:{}", f).as_str())) }
+        if std.fs.write_bytes(format("{}/{}", tmp, f).as_str(), b.as_slice()).is_err() { return Err(ai("voice-write")) }
+    }
+    let _ = std.fs.remove_dir_all(out.as_str())
+    if std.fs.rename(tmp.as_str(), out.as_str()).is_err() { return Err(ai("voice-write")) }
+    Ok(m.cfg)
+}
+
+/// マイクから録音する（Linux の arecord。TSUMUGI_RECORD で別のコマンドを指定でき、{secs}・{out} を置き換える）
+pub fn record(secs: u64, out: &str) -> Result[(), Error] {
+    let template = std.env.var("TSUMUGI_RECORD").unwrap_or(String.from("arecord -q -d {secs} -f S16_LE -r 16000 -c 1 -t wav {out}"))
+    let line = template.replace("{secs}", format("{}", secs).as_str()).replace("{out}", out)
+    let parts: Vec[&str] = line.split(" ").filter(|s| !s.is_empty()).collect()
+    if parts.is_empty() { return Err(ai("voice-no-recorder")) }
+    let mut c = std.process.Command.new(parts[0])
+    let mut i = 1usize
+    while i < parts.len() { c = c.arg(parts[i]); i += 1 }
+    match c.timeout_ms(secs * 1000 + 10000).output() {
+        Ok(o) => if o.success() && std.fs.exists(out) { Ok(()) } else { Err(ai("voice-record-failed")) },
+        Err(_) => Err(ai("voice-no-recorder")),
+    }
+}
+
+// ---------------- 試験 ----------------
+
+fn wav16(samples: &Vec[i16], rate: u32, channels: u16) -> Vec[u8] {
+    let mut b = Vec.new()
+    let data = (samples.len() * 2) as u32
+    let put = |b: &mut Vec[u8], v: u32, n: usize| { let mut i = 0usize; while i < n { b.push(((v >> (8 * i as u32)) & 255u32) as u8); i += 1 } }
+    b.extend_from_slice("RIFF".as_bytes()); put(&mut b, 36 + data, 4); b.extend_from_slice("WAVE".as_bytes())
+    b.extend_from_slice("fmt ".as_bytes()); put(&mut b, 16, 4); put(&mut b, 1, 2); put(&mut b, channels as u32, 2); put(&mut b, rate, 4)
+    put(&mut b, rate * channels as u32 * 2, 4); put(&mut b, channels as u32 * 2, 2); put(&mut b, 16, 2)
+    b.extend_from_slice("data".as_bytes()); put(&mut b, data, 4)
+    for s in samples.iter() { put(&mut b, (*s as i32 as u32) & 65535u32, 2) }
+    b
+}
+
+@test
+fn reads_wav_and_resamples() {
+    // ステレオの 2 チャンネルは平均する
+    let mut s = Vec.new()
+    let mut i = 0usize
+    while i < 1600 { s.push(16384i16); s.push(-16384i16 / 2); i += 1 }
+    let x = read_wav(wav16(&s, 16000, 2).as_slice()).unwrap()
+    assert(x.len() == 1600, "len")
+    assert((x[10] - 0.125f32).abs() < 0.0001f32, "mix")
+    // 48 kHz の 1 kHz の正弦波は 16 kHz にしても 1 kHz のまま（振幅も保つ）
+    let mut s = Vec.new()
+    i = 0
+    while i < 4800 { s.push(((2.0 * std.math.PI * 1000.0 * i as f64 / 48000.0).sin() * 16000.0) as i16); i += 1 }
+    let y = read_wav(wav16(&s, 48000, 1).as_slice()).unwrap()
+    assert(y.len() == 1600, "resampled length")
+    let mut err = 0.0f64
+    let mut k = 100usize
+    while k < 1500 { let want = (2.0 * std.math.PI * 1000.0 * k as f64 / 16000.0).sin() * 16000.0 / 32768.0; err = err.max((y[k] as f64 - want).abs()); k += 1 }
+    assert(err < 0.01, "resample error")
+    // 壊れた入力
+    assert(read_wav("RIFF0000WAVE".as_bytes()).is_err(), "no data")
+    assert(read_wav(&[1u8, 2u8]).is_err(), "short")
+}
+
+@test
+fn mel_filters_match_librosa_shape() {
+    let w = mel_filters(80)
+    // 各フィルタは三角形で、帯域の面積は Slaney の正規化で 2 / (帯域の幅) の高さ
+    let bins = 201usize
+    let mut m = 0usize
+    while m < 80 {
+        let mut nz = 0usize
+        let mut k = 0usize
+        while k < bins { if w[m * bins + k] > 0.0 { nz += 1 }; k += 1 }
+        assert(nz >= 1, "filter has support")
+        m += 1
+    }
+    // 参照（librosa.filters.mel(sr=16000, n_fft=400, n_mels=80) の [0][1] と [79][200]）
+    assert((w[1] - 0.02486259).abs() < 0.000001, "w01")
+    assert(w[79 * bins + 200] == 0.0, "top")
+}
+
+@test
+fn erf_and_gelu() {
+    assert((erf(0.5) - 0.5204998778).abs() < 0.0000002, "erf .5")
+    assert((erf(-1.5) + 0.9661051465).abs() < 0.0000002, "erf -1.5")
+    assert(erf(0.0).abs() < 0.0000002, "erf 0")
+    let mut v = Vec.from_slice(&[1.0f32, -2.0f32])
+    gelu(&mut v)
+    assert((v[0] - 0.8413447f32).abs() < 0.00001f32 && (v[1] + 0.04550026f32).abs() < 0.00001f32, "gelu")
+}
+
+@test
+fn log_mel_of_a_tone_peaks_in_the_right_band() {
+    let mut s = Vec.new()
+    let mut i = 0usize
+    while i < 16000 { s.push(((2.0 * std.math.PI * 440.0 * i as f64 / 16000.0).sin() * 0.5) as f32); i += 1 }
+    let mel = log_mel(s.as_slice(), 80)
+    // 1 秒目の中ほどのフレームで最も強い帯域は 440 Hz を含む帯域
+    let f = 50usize
+    let mut best = 0usize
+    let mut m = 0usize
+    while m < 80 { if mel[m * FRAMES + f] > mel[best * FRAMES + f] { best = m }; m += 1 }
+    let lo = mel_to_hz(hz_to_mel(8000.0) * best as f64 / 81.0)
+    let hi = mel_to_hz(hz_to_mel(8000.0) * (best + 2) as f64 / 81.0)
+    assert(lo <= 440.0 && 440.0 <= hi, "band..")
+    // 無音の部分は最大値から 8 下（(x + 4) / 4 で 2 下がる）で切られる
+    let mut mx = -100.0f32
+    for v in mel.iter() { if *v > mx { mx = *v } }
+    assert((mel[0 * FRAMES + 2500] - (mx - 2.0f32)).abs() < 0.0001f32, "floor")
+}
+
+@test
+fn dense_threads_give_the_same_result() {
+    let mut w = Vec.new()
+    let mut i = 0usize
+    while i < 700 * 384 { w.push(((i * 7919) % 1000) as f32 / 1000.0f32 - 0.5f32); i += 1 }
+    let mut b = Vec.new()
+    i = 0
+    while i < 700 { b.push(i as f32 / 700.0f32); i += 1 }
+    let dn = Dense { rows: 700, cols: 384, w: w, b: b }
+    let mut x = Vec.new()
+    i = 0
+    while i < 3 * 384 { x.push(((i * 31) % 97) as f32 / 97.0f32); i += 1 }
+    let y = dn.apply(&x, 3)
+    let z = dn.block(x.as_slice(), 0, 3, 0, 700)
+    assert(y == z, "row split equals single")
+    let mut many = Vec.new()
+    i = 0
+    while i < 40 { many.extend_from_slice(x.as_slice()); i += 1 }
+    let ym = dn.apply(&many, 120)
+    assert(ym == dn.block(many.as_slice(), 0, 120, 0, 700), "time split equals single")
+}
+
+@test
+fn fast_exp_is_accurate() {
+    let mut x = -80.0f32
+    while x < 80.0f32 {
+        let want = (x as f64).exp()
+        let got = exp_f32(x) as f64
+        assert(((got - want) / want).abs() < 0.0000005, "exp_f32 relative error")
+        x = x + 0.37f32
+    }
+    assert(exp_f32(-100.0f32) == 0.0f32, "underflow")
+    assert(exp_f32(0.0f32) == 1.0f32, "exp 0")
+}
+
+@test
+fn repeated_tokens_stop_decoding() {
+    assert(repeats(&Vec.from_slice(&[5u32, 7u32, 5u32, 7u32, 5u32, 7u32, 5u32, 7u32])), "pair x4")
+    assert(!repeats(&Vec.from_slice(&[1u32, 2u32, 3u32, 4u32, 5u32])), "no repeat")
+}
+
+fn rand_dense(g: &mut Prng, rows: usize, cols: usize, bias: bool) -> Dense {
+    let mut w = Vec.with_capacity(rows * cols)
+    let scale = 1.0f32 / (cols as f32).sqrt()
+    let mut i = 0usize
+    while i < rows * cols { w.push(((g.next() % 2001u64) as f32 / 1000.0f32 - 1.0f32) * scale); i += 1 }
+    let mut b = Vec.new()
+    if bias { i = 0; while i < rows { b.push(((g.next() % 201u64) as f32 / 1000.0f32) - 0.1f32); i += 1 } }
+    Dense { rows: rows, cols: cols, w: w, b: b }
+}
+
+fn ones(d: usize) -> Norm { Norm { w: Vec.repeat_value(1.0f32, d), b: Vec.repeat_value(0.0f32, d) } }
+
+/// 小さな乱数の Whisper（語彙 1200：0..1100 が文字、1100 から特別なトークン）
+fn tiny_model() -> Whisper {
+    let mut g = Prng.new("voice-test".as_bytes())
+    let d = 32usize
+    let f = 64usize
+    let nm = 8usize
+    let vocab = 1200usize
+    let cfg = VoiceConfig { d_model: d, enc_layers: 1, dec_layers: 2, enc_heads: 2, dec_heads: 4, ffn: f, n_mels: nm, vocab: vocab, max_source: FRAMES / 2, max_target: 64, suppress: Vec.from_slice(&[3u32]), begin_suppress: Vec.from_slice(&[220u32]) }
+    let mut enc = Vec.new()
+    enc.push(EncLayer { ln1: ones(d), q: rand_dense(&mut g, d, d, true), k: rand_dense(&mut g, d, d, false), v: rand_dense(&mut g, d, d, true), o: rand_dense(&mut g, d, d, true), ln2: ones(d), fc1: rand_dense(&mut g, f, d, true), fc2: rand_dense(&mut g, d, f, true) })
+    let mut dec = Vec.new()
+    let mut l = 0usize
+    while l < 2 {
+        dec.push(DecLayer { ln1: ones(d), q: rand_dense(&mut g, d, d, true), k: rand_dense(&mut g, d, d, false), v: rand_dense(&mut g, d, d, true), o: rand_dense(&mut g, d, d, true),
+            lnx: ones(d), xq: rand_dense(&mut g, d, d, true), xk: rand_dense(&mut g, d, d, false), xv: rand_dense(&mut g, d, d, true), xo: rand_dense(&mut g, d, d, true),
+            ln2: ones(d), fc1: rand_dense(&mut g, f, d, true), fc2: rand_dense(&mut g, d, f, true) })
+        l += 1
+    }
+    let mut pieces = Vec.new()
+    let mut i = 0usize
+    while i < vocab { pieces.push(Vec.from_slice(&[(97 + (i % 26)) as u8])); i += 1 }
+    let mut specials = HashMap.new()
+    let names = ["<|endoftext|>", "<|startoftranscript|>", "<|en|>", "<|ja|>", "<|translate|>", "<|transcribe|>", "<|notimestamps|>"]
+    let mut k = 0usize
+    while k < names.len() { pieces[1100 + k] = Vec.from_slice(names[k].as_bytes()); let _ = specials.insert(String.from(names[k]), (1100 + k) as u32); k += 1 }
+    let pos_e = rand_dense(&mut g, FRAMES / 2, d, false).w
+    let pos_d = rand_dense(&mut g, 64, d, false).w
+    Whisper { cfg: cfg, conv1: rand_dense(&mut g, d, nm * 3, true), conv2: rand_dense(&mut g, d, d * 3, true), enc_pos: pos_e, enc: enc, enc_ln: ones(d), tok: rand_dense(&mut g, vocab, d, false), dec_pos: pos_d, dec: dec, dec_ln: ones(d),
+        vocab: Vocab { pieces: pieces, specials: specials }, sot: 1101u32, eot: 1100u32, transcribe: 1105u32, no_ts: 1106u32, langs: Vec.from_slice(&[1102u32, 1103u32]) }
+}
+
+@test
+fn cached_decoding_equals_batched_decoding() {
+    let m = tiny_model()
+    let mut mel = Vec.new()
+    let mut i = 0usize
+    while i < 8 * FRAMES { mel.push(((i * 37) % 101) as f32 / 101.0f32 - 0.5f32); i += 1 }
+    let enc = m.encode(&mel)
+    assert(enc.len() == (FRAMES / 2) * 32, "encoder output shape")
+    // 5 トークンを一度に入れたときと、1 つずつ入れたときの最後の予測は同じ
+    let toks = [1101u32, 1102u32, 1105u32, 1106u32, 42u32]
+    let mut a = m.start(&enc)
+    let all = m.step(&mut a, &toks).unwrap()
+    let mut b = m.start(&enc)
+    let mut last = Vec.new()
+    for t in toks.iter() { last = m.step(&mut b, &[*t]).unwrap() }
+    assert(all.len() == 1200, "logits")
+    let mut err = 0.0f32
+    i = 0
+    while i < all.len() { let e = (all[i] - last[i]).abs(); if e > err { err = e }; i += 1 }
+    assert(err < 0.0001f32, "cached decoding differs from batched decoding")
+    // 範囲外のトークンと、文脈の上限
+    assert(m.step(&mut b, &[5000u32]).is_err(), "bad token")
+    let long = Vec.repeat_value(7u32, 64)
+    assert(m.step(&mut b, long.as_slice()).is_err(), "too long")
+}
+
+@test
+fn transcribe_terminates_and_skips_silence() {
+    let m = tiny_model()
+    // 無音は文字にしない
+    let quiet = Vec.repeat_value(0.0f32, 16000)
+    let t = m.transcribe(&quiet, None).unwrap()
+    assert(t.text.is_empty() && t.tokens.is_empty(), "silence")
+    // 音があれば上限までに止まり、出すのは文字のトークンだけ（言語は指定どおり）
+    let mut s = Vec.new()
+    let mut i = 0usize
+    while i < 8000 { s.push(((2.0 * std.math.PI * 300.0 * i as f64 / 16000.0).sin() * 0.3) as f32); i += 1 }
+    let t = m.transcribe(&s, Some("ja")).unwrap()
+    assert(t.language.as_str() == "ja", "language")
+    assert(t.tokens.len() <= MAX_TOKENS, "bounded")
+    for x in t.tokens.iter() { assert(*x < 1100u32 && *x != 3u32, "only text tokens, suppressed tokens never chosen") }
+    assert(m.transcribe(&s, Some("xx")).is_err(), "unknown language")
+}

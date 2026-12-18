@@ -33,7 +33,7 @@ const NONE: u32 = 4294967295
 // ---------------- バイト単位の変換（GPT-2 の bytes_to_unicode） ----------------
 
 /// バイト → 表示用の文字（符号点）
-fn byte_to_cp(b: u32) -> u32 {
+pub fn byte_to_cp(b: u32) -> u32 {
     if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) { return b }
     // 表示できないバイトは 256 から順に割り当てる
     let mut n = 0u32
@@ -46,7 +46,7 @@ fn byte_to_cp(b: u32) -> u32 {
 }
 
 /// 表示用の文字の列（トークンの綴り）→ バイト列。変換表にない文字があれば None
-fn decode_bytelevel(s: &str, inv: &HashMap[u32, u8]) -> Option[Vec[u8]] {
+pub fn decode_bytelevel(s: &str, inv: &HashMap[u32, u8]) -> Option[Vec[u8]] {
     let mut out = Vec.new()
     for c in s.chars() {
         match inv.get(&(c as u32)) { Some(b) => out.push(*b), None => return None }

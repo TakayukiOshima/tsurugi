@@ -22,12 +22,13 @@ use tsumugi.common.err.hex
 use tsumugi.ai.local
 use tsumugi.ai.local.LocalLlm
 use tsumugi.ai.tokenizer.Tokenizer
+use tsumugi.ai.voice
 
-const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model use <モデル ID の先頭> [--task plan|code] --home <dir>   既定のモデル・用途ごとに使うモデル\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] [--task plan|code] --home <dir>"
+const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model use <モデル ID の先頭> [--task plan|code] --home <dir>   既定のモデル・用途ごとに使うモデル\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] [--task plan|code] --home <dir>\n  tsumugi voice import <Hugging Face の Whisper のディレクトリ> --home <dir>   音声認識モデルを取り込む\n  tsumugi voice transcribe <WAV ファイル> [--lang ja] [--model <dir>] --home <dir>   音声を文字にする\n  tsumugi voice record [--secs N] [--lang ja] --home <dir>   マイクから録音して文字にする"
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /recovery [rotate]                            Kura の永続ストアの回復キー（rotate：取り替え。確認コードが必要）\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID] [ends]  つながっているノードからモデルを取り寄せる（ends：埋め込み・出力側だけ、分散推論用）\n  /model list  /model use <モデル ID の先頭> [plan|code]  保存してあるモデルと、既定・用途ごとに使うモデル\n  /model tp [on|off]                            LAN 内の同じモデルを持つノードとのテンソル並列\n  /model gen <最大のトークン数> <文>               AI シェルのモデルで続きを生成する（動作確認用）\n  /model dist <最大のトークン数> <文>              層を引き受けているノードで分散推論をして続きを生成する\n  /model stage [on|off]                         分散推論の層の引き受け（既定は自動）\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /recovery [rotate]                            Kura の永続ストアの回復キー（rotate：取り替え。確認コードが必要）\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID] [ends]  つながっているノードからモデルを取り寄せる（ends：埋め込み・出力側だけ、分散推論用）\n  /model list  /model use <モデル ID の先頭> [plan|code]  保存してあるモデルと、既定・用途ごとに使うモデル\n  /model tp [on|off]                            LAN 内の同じモデルを持つノードとのテンソル並列\n  /model gen <最大のトークン数> <文>               AI シェルのモデルで続きを生成する（動作確認用）\n  /model dist <最大のトークン数> <文>              層を引き受けているノードで分散推論をして続きを生成する\n  /model stage [on|off]                         分散推論の層の引き受け（既定は自動）\n  /voice [WAV ファイル] [言語]                   音声で指示する（ファイルがなければマイクから 5 秒録音。承認・取り消しは打ち込む）\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -103,6 +104,7 @@ fn main() {
     if cmd.as_str() == "init" { init(&args, home.as_str()); return }
     if cmd.as_str() == "run" { run(&args, home.as_str()); return }
     if cmd.as_str() == "model" { model_cmd(&args, home.as_str()); return }
+    if cmd.as_str() == "voice" { voice_cmd(&args, home.as_str()); return }
     eprintln("{}", USAGE)
     std.process.exit(2)
 }
@@ -198,6 +200,58 @@ fn model_cmd(args: &Vec[String], home: &str) {
     }
     eprintln("{}", USAGE)
     std.process.exit(2)
+}
+
+/// 音声入力（CHAT-07）：音声認識モデルの取込みと、WAV ファイル・マイクの音声の文字起こし
+fn voice_cmd(args: &Vec[String], home: &str) {
+    let sub = if args.len() >= 3 { args[2].clone() } else { String.new() }
+    if sub.as_str() == "import" && args.len() >= 4 {
+        match voice.import(args[3].as_str(), home) {
+            Ok(c) => println("[voice] 音声認識モデルを取り込みました（Whisper、幅 {}、エンコーダ {} 層・デコーダ {} 層、語彙 {}）", c.d_model, c.enc_layers, c.dec_layers, c.vocab),
+            Err(e) => { eprintln("[err] {}", e); std.process.exit(1) }
+        }
+        return
+    }
+    if (sub.as_str() == "transcribe" && args.len() >= 4) || sub.as_str() == "record" {
+        let dir = arg_value(args, "--model").unwrap_or(voice.voice_dir(home))
+        let lang = arg_value(args, "--lang")
+        let path = if sub.as_str() == "record" {
+            let _ = std.fs.create_dir_all(home)
+            let p = format("{}/voice-input.wav", home)
+            let secs = arg_value(args, "--secs").unwrap_or(String.from("5")).parse[u64]().unwrap_or(5)
+            println("[voice] {} 秒録音します…", secs)
+            match voice.record(secs, p.as_str()) { Ok(()) => {}, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }
+            p
+        } else { args[3].clone() }
+        let t0 = std.time.unix_ms()
+        let m = match voice.Whisper.load(dir.as_str()) { Ok(m) => m, Err(e) => { eprintln("[err] {}（tsumugi voice import で取り込めます）", e); std.process.exit(1) } }
+        let t1 = std.time.unix_ms()
+        let samples = match std.fs.read(path.as_str()) { Ok(b) => match voice.read_wav(b.as_slice()) { Ok(s) => s, Err(e) => { eprintln("[err] {}", e); std.process.exit(1) } }, Err(_) => { eprintln("[err] voice-read:{}", path); std.process.exit(1) } }
+        match m.transcribe(&samples, match &lang { Some(l) => Some(l.as_str()), None => None }) {
+            Ok(t) => {
+                println("[voice] {}", t.text)
+                eprintln("[voice] 言語 {}、音声 {} ms、読込み {} ms、認識 {} ms（スレッド {}）", t.language, samples.len() * 1000 / voice.SAMPLE_RATE, t1 - t0, std.time.unix_ms() - t1, tsumugi.ai.engine.threads())
+            }
+            Err(e) => { eprintln("[err] {}", e); std.process.exit(1) }
+        }
+        return
+    }
+    eprintln("{}", USAGE)
+    std.process.exit(2)
+}
+
+/// /voice：音声を文字にする（モデルは最初の 1 回だけ読む）
+fn voice_text(n: &mut Node, path: &str, lang: Option[&str]) -> Result[String, String] {
+    if n.voice.is_none() {
+        if !voice.available(n.home.as_str()) { return Err(String.from("音声認識モデルがありません（tsumugi voice import で取り込めます）")) }
+        match voice.Whisper.load(voice.voice_dir(n.home.as_str()).as_str()) { Ok(m) => n.voice = Some(m), Err(e) => return Err(format("{}", e)) }
+    }
+    let bytes = match std.fs.read(path) { Ok(b) => b, Err(_) => return Err(format("音声ファイルを読めません: {}", path)) }
+    let samples = match voice.read_wav(bytes.as_slice()) { Ok(s) => s, Err(e) => return Err(format("{}", e)) }
+    n.begin("音声認識")
+    let r = match &n.voice { Some(m) => m.transcribe(&samples, lang), None => Err(tsumugi.common.err.ai("voice-no-model")) }
+    n.end()
+    match r { Ok(t) => Ok(t.text), Err(e) => Err(format("{}", e)) }
 }
 
 /// 試験用：\n・\t・\\ を戻す
@@ -436,6 +490,24 @@ fn command(n: &mut Node, line: &str) {
     }
     else if c == "/approve" { let o = n.shell.approve(&mut n.rt); show_outcome(o) }
     else if c == "/cancel" { n.shell.cancel(); n.install = None; println("[ok] 中止しました") }
+    else if c == "/voice" {
+        // 音声の指示は、文字にしてからチャットと同じに扱う。承認（/approve）などの手動操作は音声では行わない
+        let path = if parts.len() >= 2 { String.from(parts[1]) } else {
+            let p = format("{}/voice-input.wav", n.home)
+            println("[voice] 5 秒録音します…")
+            match voice.record(5, p.as_str()) { Ok(()) => p, Err(e) => { println("[err] {}", e); return } }
+        }
+        let lang = if parts.len() >= 3 { Some(parts[2]) } else { None }
+        match voice_text(n, path.as_str(), lang) {
+            Ok(t) => {
+                let t = String.from(t.trim())
+                if t.is_empty() { println("[voice] 聞き取れませんでした") }
+                else if t.starts_with("/") { println("[voice] 「{}」", t); println("[err] 音声では手動操作（/ で始まる操作）はできません") }
+                else { println("[voice] 「{}」", t); command(n, t.as_str()) }
+            }
+            Err(e) => println("[err] {}", e),
+        }
+    }
     else if c == "/undo" { match n.shell.start_undo(&mut n.rt) { Ok(()) => {}, Err(e) => println("[err] {}", e) } }
     else if c == "/edit" && parts.len() >= 3 {
         match n.edit_app(parts[1], tail(&parts, 2).as_str()) { Ok(card) => { for l in card.lines() { println("[card] {}", l) } }, Err(e) => println("[err] {}", e) }

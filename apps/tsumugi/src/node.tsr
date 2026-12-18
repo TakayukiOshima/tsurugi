@@ -124,6 +124,8 @@ pub struct Node {
     pub stdin_on: bool
     pub inbox: Vec[String]
     pub stdin_eof: bool
+    /// 音声認識のモデル（CHAT-07。最初の /voice で読む）
+    pub voice: Option[tsumugi.ai.voice.Whisper]
     partial: Vec[u8]
     /// inbox のうち「後で実行します」と知らせた行の数
     announced: usize
@@ -210,7 +212,7 @@ impl Node {
         let peers = PeerStore.open(format("{}/core", home).as_str(), ks.derive("peers"))
         let oplog = OpLog.open(format("{}/user/oplog.sealed", home).as_str(), ks.derive("oplog"))
         let consent = std.fs.exists(format("{}/core/consent", home).as_str())
-        let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
+        let mut n = Node { calls: Vec.new(), sched: Sched.new(id.clone(), joined, sched.Config.from_env()), outbox: Vec.new(), busy: Vec.new(), in_pump: false, last_pump_ms: 0, deferred: Vec.new(), backend_label: String.new(), stdin_on: false, inbox: Vec.new(), stdin_eof: false, voice: None, partial: Vec.new(), announced: 0, quick: None, home: String.from(home), id: id, ep: ep, ks: ks, peers: peers, rt: Runtime.new(), shell: Shell.new(oplog), backend: backend, index: Index.new(),
             pubs: Vec.new(), tc: tc, limits: ResourceLimits.defaults(), last_input_ms: 0, consent: consent, dev_mode: false, local_only: false, card: None, merge: None, install: None,
             stage_server: None, stage_on: match std.env.var("TSUMUGI_STAGE") { Some(v) => v.as_str() != "0", None => true }, stage_next_ms: std.time.unix_ms() + 2000 + crypto.random_below(3000), stage_range: None, stage_busy: false, tp_server: None, serveq: router.ServeQueue.new(rank.NetParams.defaults()), joined_ms: joined, next_rpc: 1, responses: Vec.new(), log: Vec.new(), reviews: Vec.new(), tc_ok: false, spawn_ok: false, delegated: Vec.new(), join_published: false, first_conn_ms: 0, join_lookups: Vec.new() }
         n.tc_ok = pipeline.toolchain_available(&n.tc)
