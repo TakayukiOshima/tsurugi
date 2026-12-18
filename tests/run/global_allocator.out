@@ -18,3 +18,4 @@ buffer arena: false true
 counting allocs 1 live 128 peak 128 in place true
 counting frees 1 live 0
 at end: 0
+[exit 0]
