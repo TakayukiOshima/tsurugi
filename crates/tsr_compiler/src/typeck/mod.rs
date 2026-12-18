@@ -2556,7 +2556,12 @@ impl<'a> FnCtxt<'a> {
                 lt
             }
             _ => {
-                let lt0 = self.check_expr_with(a, expect.clone());
+                let mut lt0 = self.check_expr_with(a, expect.clone());
+                if matches!(self.shallow(&lt0).kind(), TyKind::Infer(InferTy::Var(_))) {
+                    // 左辺の型がまだ決まっていない（関連型の具体化を待つ。`a.await + b` など）：保留中の義務を解いてみる
+                    self.select_where_possible();
+                    lt0 = self.resolve(&lt0);
+                }
                 let lt = self.auto_deref_prim(a, &lt0);
                 let ls = self.shallow(&lt);
                 if matches!(ls.kind(), TyKind::Adt(..) | TyKind::Param(..)) {
@@ -2586,6 +2591,9 @@ impl<'a> FnCtxt<'a> {
                     };
                 }
                 let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
+                if matches!(self.shallow(&rt0).kind(), TyKind::Infer(InferTy::Var(_))) {
+                    self.select_where_possible();
+                }
                 let rt = self.auto_deref_prim(b, &rt0);
                 self.demand_eq(self.span(b), &lt, &rt);
                 self.check_builtin_arith(e, op, &lt, span);

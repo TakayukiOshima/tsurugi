@@ -173,6 +173,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 | `std.sync.Mutex[T]`・`Condvar` | 排他ロックと条件変数（§7.12.6）。`lock()` が `MutexGuard` を返す |
 | `std.sync.Sender[T]`・`Receiver[T]` | `std.sync.channel()` が作る、複数の送り手から1つの受け手への通路（§7.12.7） |
 | `std.task.Future[T]`・`Task[T]` | `async fn`・`async { … }` が作る未実行の計算と、`spawn` で実行を始めたタスク。`join`・`join_all`・`block_on`（§7.13） |
+| `std.task.Borrowed['a, T]`・`Waker` | 借用を引数に取る `async fn` の Future（借用した値より長く生きられない）と、待っているものが進んだときにタスクを起こす値（`waker(cx)`・`wake()`）（§7.13） |
 | `std.task.CancelToken`・`TaskGroup[T, E]` | 協調的な取消しの合図と、構造化並行性のタスクの集まり（§7.13.5・§7.13.6） |
 | `std.task.Supervisor[E]` | スレッド単位の監督。Err で戻った子を再起動する（L-E-06、§7.13.7） |
 

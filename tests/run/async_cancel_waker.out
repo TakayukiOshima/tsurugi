@@ -1,0 +1,28 @@
+["drop moved"]
+["drop b", "drop a"]
+["drop inner", "drop outer"]
+["drop temp"]
+true ["drop cond"]
+true []
+false []
+false ["drop cond"]
+never polled: 0
+Some(7) ["drop fin"]
+after done []
+["drop fin"]
+["drop inner"]
+block_on 99 polls<=3 true
+order [0, 1, 2, 3] all 5 polls<=16 true
+task 42 polls<=3 true
+arith 23
+4
+banana
+[3, 3]
+14
+4
+16 kei=16
+(3, "a")
+in executor 3
+[]
+ok
+[exit 0]

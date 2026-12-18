@@ -878,6 +878,17 @@ void tsr_futex_wait(uint32_t *addr, uint32_t expected) {
 #endif
 }
 
+/* *addr == expected の間、起こされるか ns ナノ秒たつまで眠る（起こされずに戻ることもある） */
+void tsr_futex_wait_ns(uint32_t *addr, uint32_t expected, uint64_t ns) {
+#if defined(__linux__)
+    struct timespec ts = {(time_t)(ns / 1000000000u), (long)(ns % 1000000000u)};
+    syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+#else
+    (void)ns;
+    if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) == expected) sched_yield();
+#endif
+}
+
 /* addr で眠っているスレッドを最大 n 個起こす */
 void tsr_futex_wake(uint32_t *addr, uint32_t n) {
 #if defined(__linux__)

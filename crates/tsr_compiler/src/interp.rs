@@ -1494,6 +1494,18 @@ impl<'a> Interp<'a> {
                 Bytes::default()
             }
             "tsr_futex_wake" => Bytes::default(),
+            "tsr_futex_wait_ns" => {
+                // 時間切れがあるので、ほかに動けるスレッドがなくても行き詰まりではない
+                let p = args[0].ptr(0);
+                let expected = args[1].to_u128() as u32;
+                let cur = self.read_scalar(p, 4, span)?.to_u128() as u32;
+                if cur == expected {
+                    if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
+                        self.run_thread(i, span)?;
+                    }
+                }
+                Bytes::default()
+            }
             "tsr_sleep_ns" | "tsr_thread_yield" => {
                 if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
                     self.run_thread(i, span)?;

@@ -1,8 +1,8 @@
-error[E2019]: v0.1 の `async fn` は借用を引数に取れません（戻り値の Future は `'static` でなければならないため）。`String`・`Vec[T]`・`Arc[T]` などの所有する値を渡してください
- --> async_errors.tsr:3:20
+error[E2019]: 借用を引数に取る `async fn` に書ける名前付きのライフタイムは1つまでです。戻り値の `std.task.Borrowed` はすべての借用と同じだけ生きるので、同じライフタイムにするか、省略してください
+ --> async_errors.tsr:3:41
   |
-3 | async fn len_of(s: &str) -> usize { s.len() }
-  |                    ^^^^ 
+3 | async fn len_of['a, 'b](s: &'a str, t: &'b str) -> usize { s.len() + t.len() }
+  |                                         ^^ 
   |
 
 error[E2019]: `.await` は `async fn` の本体か `async { … }` の中でしか書けません

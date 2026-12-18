@@ -76,7 +76,7 @@
 | E2017 | 添字には式を1つだけ書いてください | expected a single index expression |  |
 | E2017 | `{ $ty }` を `{ $idx }` で添字アクセスできません | cannot index `{ $ty }` with `{ $idx }` |  |
 | E2018 | ループの外で `break` / `continue` は使えません | `break`/`continue` outside of a loop |  |
-| E2019 | v0.1 の `async fn` は借用を引数に取れません（戻り値の Future は `'static` でなければならないため）。`String`・`Vec[T]`・`Arc[T]` などの所有する値を渡してください | an `async fn` cannot take borrowed parameters in v0.1 (the returned Future must be `'static`); pass owned values such as `String`, `Vec[T]` or `Arc[T]` |  |
+| E2019 | 借用を引数に取る `async fn` に書ける名前付きのライフタイムは1つまでです。戻り値の `std.task.Borrowed` はすべての借用と同じだけ生きるので、同じライフタイムにするか、省略してください | an `async fn` that borrows can use at most one named lifetime; the returned `std.task.Borrowed` lives as long as all the borrowed arguments, so give them the same lifetime or leave it out |  |
 | E2019 | `{ $name }`（型 `{ $ty }`）は Send ではありませんが、`.await` をまたいで生きています。Future は Send でなければならないので、`.await` の前に drop するか、`Arc[T]` などの Send な型を使ってください | `{ $name }` (type `{ $ty }`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]` |  |
 | E2019 | `.await` は `async fn` の本体か `async { … }` の中でしか書けません | `.await` can only be used inside an `async fn` or an `async { … }` block |  |
 | E2019 | `dyn` のライフタイム境界は `'static` 以外は未対応です | a lifetime bound other than `'static` is not supported on `dyn` yet |  |

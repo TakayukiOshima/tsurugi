@@ -1,0 +1,11 @@
+// expect: error E3003
+// §7.13.1 借用を引数に取る async fn の Future は、'static を求めるスレッドへは渡せない
+async fn count(s: &str) -> usize {
+    std.task.yield_now().await
+    s.len()
+}
+fn main() {
+    let s = String.from("abc")
+    let t = std.task.spawn(std.task.into_future(count(&s)))
+    let _ = t.join()
+}

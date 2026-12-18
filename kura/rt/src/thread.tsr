@@ -136,6 +136,29 @@ pub fn futex_wait(addr: *mut u32, expected: u32) {
     let _ = sys.wait(ntfn)
 }
 
+/// futex_wait と同じだが、ns ナノ秒たったら起こされなくても戻る（時間切れのときは表から自分を外す）
+pub fn futex_wait_ns(addr: *mut u32, expected: u32, ns: u64) {
+    if limit() == 0 { return }
+    let (ntfn, signal) = match my_ntfn() { Some(x) => x, None => { sys.yield_now(); return } }
+    let mut slot = 0usize
+    lock(lk())
+    // SAFETY: addr は呼出し側の有効な u32。表はロックの中で触る
+    unsafe {
+        if intrinsics.atomic_load[u32, 4](addr as *const u32) != expected { unlock(lk()); return }
+        while slot < MAX_WAITERS as usize && WAITERS[slot].addr != 0 { slot += 1 }
+        if slot == MAX_WAITERS as usize { unlock(lk()); sys.yield_now(); return }
+        WAITERS[slot] = Waiter { addr: addr as u64, signal: signal }
+    }
+    unlock(lk())
+    let _ = sys.wait_timeout(ntfn, ns)
+    lock(lk())
+    // SAFETY: 表はロックの中で触る。まだ自分の記録が残っていれば（時間切れ）外す
+    unsafe {
+        if WAITERS[slot].addr == addr as u64 && WAITERS[slot].signal == signal { WAITERS[slot].addr = 0 }
+    }
+    unlock(lk())
+}
+
 /// addr で待っているスレッドを最大 n 個起こす
 pub fn futex_wake(addr: *mut u32, n: u32) {
     if limit() == 0 { return }
@@ -421,6 +444,8 @@ extern "C" fn tsr_thread_join(h: u64) -> i32 { join(h) }
 extern "C" fn tsr_futex_wait(addr: *mut u32, expected: u32) { futex_wait(addr, expected) }
 @export
 extern "C" fn tsr_futex_wake(addr: *mut u32, n: u32) { futex_wake(addr, n) }
+@export
+extern "C" fn tsr_futex_wait_ns(addr: *mut u32, expected: u32, ns: u64) { futex_wait_ns(addr, expected, ns) }
 @export
 extern "C" fn tsr_thread_yield() { sys.yield_now() }
 @export

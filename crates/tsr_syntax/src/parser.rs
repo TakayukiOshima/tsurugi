@@ -568,6 +568,59 @@ impl<'a> Parser<'a> {
             _ => false,
         }
     }
+    /// 型に書いた名前付きのライフタイムを集める（関数型・Fn 系の中は除く）
+    fn named_lifetimes(t: &Type, out: &mut Vec<Ident>) {
+        match &t.kind {
+            TypeKind::Ref { lifetime, inner, .. } => {
+                if let Some(l) = lifetime {
+                    out.push(l.clone());
+                }
+                Self::named_lifetimes(inner, out);
+            }
+            TypeKind::Path(p) if !Self::is_fn_sugar(p) => {
+                for s in &p.segments {
+                    for g in s.args.iter().flatten() {
+                        match g {
+                            GenericArg::Type(t) | GenericArg::Binding(_, t) => Self::named_lifetimes(t, out),
+                            GenericArg::Lifetime(l) => out.push(l.clone()),
+                            GenericArg::Const(_) => {}
+                        }
+                    }
+                }
+            }
+            TypeKind::Array { elem, .. } => Self::named_lifetimes(elem, out),
+            TypeKind::Slice(e) => Self::named_lifetimes(e, out),
+            TypeKind::Tuple(ts) => ts.iter().for_each(|t| Self::named_lifetimes(t, out)),
+            _ => {}
+        }
+    }
+    /// 型の中の省略した参照のライフタイムを lt にする（関数型・Fn 系の中は除く）
+    fn fill_lifetimes(t: &mut Type, lt: &Ident) {
+        match &mut t.kind {
+            TypeKind::Ref { lifetime, inner, .. } => {
+                if lifetime.is_none() {
+                    *lifetime = Some(lt.clone());
+                }
+                Self::fill_lifetimes(inner, lt);
+            }
+            TypeKind::Path(p) if !Self::is_fn_sugar(p) => {
+                for s in p.segments.iter_mut() {
+                    for g in s.args.iter_mut().flatten() {
+                        if let GenericArg::Type(t) | GenericArg::Binding(_, t) = g {
+                            Self::fill_lifetimes(t, lt);
+                        }
+                    }
+                }
+            }
+            TypeKind::Array { elem, .. } => Self::fill_lifetimes(elem, lt),
+            TypeKind::Slice(e) => Self::fill_lifetimes(e, lt),
+            TypeKind::Tuple(ts) => ts.iter_mut().for_each(|t| Self::fill_lifetimes(t, lt)),
+            _ => {}
+        }
+    }
+    fn is_fn_sugar(p: &Path) -> bool {
+        p.segments.last().map_or(false, |s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce"))
+    }
     /// `std.a.b` のような式（脱糖で使う）
     fn std_path_expr(names: &[&str], sp: Span) -> Expr {
         let mut e = Expr { kind: ExprKind::Name(Ident { name: names[0].to_string(), span: sp }), span: sp };
@@ -600,11 +653,18 @@ impl<'a> Parser<'a> {
     fn mut_ref(e: Expr, sp: Span) -> Expr {
         Expr { kind: ExprKind::Ref { mutable: true, inner: Box::new(e) }, span: sp }
     }
+    fn shared_ref(e: Expr, sp: Span) -> Expr {
+        Expr { kind: ExprKind::Ref { mutable: false, inner: Box::new(e) }, span: sp }
+    }
     /// `async` の本体（§7.13）：
     /// `std.task.Future.coroutine({ let __once = std.task.Once {}; move |__cx: *mut std.task.Context| -> R { std.task.Once.consume(__once); 本体 } })`。
     /// 本体は状態機械に変換される（`.await` で中断し、次の poll で続きから再開する。coroutine.rs）。
     /// `__once` を本体の中で消費して、クロージャを常に FnOnce（環境を値で受け取る）にする
     fn future_of(body: Expr, ret: Option<Type>, sp: Span) -> Expr {
+        Self::future_with(body, ret, "coroutine", sp)
+    }
+    /// future_of と同じだが、Future を作る関数（`coroutine`・`coroutine_borrowed`）を選ぶ
+    fn future_with(body: Expr, ret: Option<Type>, ctor: &str, sp: Span) -> Expr {
         let once_lit = Expr { kind: ExprKind::StructLit { path: Box::new(Self::std_path_expr(&["std", "task", "Once"], sp)), fields: vec![], base: None }, span: sp };
         let consume = Self::call_std(&["std", "task", "Once", "consume"], vec![Self::name_expr("__once", sp)], sp);
         let inner = Block { stmts: vec![Stmt::Expr { expr: consume, semi: true }], tail: Some(Box::new(body)), span: sp };
@@ -613,22 +673,34 @@ impl<'a> Parser<'a> {
         let c = Expr { kind: ExprKind::Closure { params: vec![param], ret, body: Box::new(Expr { kind: ExprKind::Block(inner), span: sp }), is_move: true }, span: sp };
         let once_let = Stmt::Let { pat: Self::ident_pat("__once", false, sp), ty: None, init: Some(once_lit), els: None, span: sp };
         let blk = Expr { kind: ExprKind::Block(Block { stmts: vec![once_let], tail: Some(Box::new(c)), span: sp }), span: sp };
-        Self::call_std(&["std", "task", "Future", "coroutine"], vec![blk], sp)
+        Self::call_std(&["std", "task", "Future", ctor], vec![blk], sp)
     }
     /// async の中の `e.await`：
-    /// `{ let mut __aw = std.task.into_future(e); let mut __out = std.task.empty_slot();
-    ///    while std.task.poll_into(&mut __aw, __cx, &mut __out) { std.task.suspend(__cx) }; std.task.take_slot(__out) }`。
-    /// `std.task.suspend` の呼出しが中断点になる（coroutine.rs が状態機械に変換する）
+    /// `{ let mut __aw = std.task.awaiting(e); let mut __out = std.task.slot_for(&__aw);
+    ///    while std.task.poll_into(&mut __aw, __cx, &mut __out) {
+    ///        std.task.suspend(__cx); if std.task.cancelled(__cx) { return std.task.abandon() } }
+    ///    std.task.take_slot(__out) }`。
+    /// `std.task.suspend` の呼出しが中断点になる（coroutine.rs が状態機械に変換する）。中断中の Future を drop すると、
+    /// 本体は取消しの印を付けて再開され、`return` で抜ける。そのとき生きている局所変数は普通の return と同じに drop される
     fn await_of(e: Expr, sp: Span) -> Expr {
-        let s1 = Self::let_stmt("__aw", Self::call_std(&["std", "task", "into_future"], vec![e], sp), sp);
-        let s2 = Self::let_stmt("__out", Self::call_std(&["std", "task", "empty_slot"], vec![], sp), sp);
+        let s1 = Self::let_stmt("__aw", Self::call_std(&["std", "task", "awaiting"], vec![e], sp), sp);
+        let s2 = Self::let_stmt("__out", Self::call_std(&["std", "task", "slot_for"], vec![Self::shared_ref(Self::name_expr("__aw", sp), sp)], sp), sp);
         let cond = Self::call_std(
             &["std", "task", "poll_into"],
             vec![Self::mut_ref(Self::name_expr("__aw", sp), sp), Self::name_expr("__cx", sp), Self::mut_ref(Self::name_expr("__out", sp), sp)],
             sp,
         );
         let susp = Self::call_std(&["std", "task", "suspend"], vec![Self::name_expr("__cx", sp)], sp);
-        let body = Block { stmts: vec![Stmt::Expr { expr: susp, semi: true }], tail: None, span: sp };
+        let quit = Expr { kind: ExprKind::Return(Some(Box::new(Self::call_std(&["std", "task", "abandon"], vec![], sp)))), span: sp };
+        let check = Expr {
+            kind: ExprKind::If {
+                cond: Box::new(Self::call_std(&["std", "task", "cancelled"], vec![Self::name_expr("__cx", sp)], sp)),
+                then: Block { stmts: vec![Stmt::Expr { expr: quit, semi: true }], tail: None, span: sp },
+                els: None,
+            },
+            span: sp,
+        };
+        let body = Block { stmts: vec![Stmt::Expr { expr: susp, semi: true }, Stmt::Expr { expr: check, semi: true }], tail: None, span: sp };
         let wl = Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span: sp };
         let tail = Self::call_std(&["std", "task", "take_slot"], vec![Self::name_expr("__out", sp)], sp);
         Expr { kind: ExprKind::Block(Block { stmts: vec![s1, s2, Stmt::Expr { expr: wl, semi: true }], tail: Some(Box::new(tail)), span: sp }), span: sp }
@@ -702,32 +774,76 @@ impl<'a> Parser<'a> {
             None => None,
         };
         let mut ret = ret;
-        let mut borrowed = false;
+        let mut generics = generics;
+        let mut self_param = self_param;
+        let mut params = params;
+        // 借用を引数に取る async fn：寿命 'lt を1つ決め、省略した参照をすべて 'lt にして、
+        // `Borrowed['lt, R]` を返す（本体は引数の借用を捕捉する Future。借用した値より長く生きられない）
+        let mut borrowed_lt: Option<Ident> = None;
+        let mut bad = false;
         if is_async && name.name != "main" {
-            // 本体は 'static な Future になるので、引数は借用を含められない（含むときは脱糖せず、この誤りだけを報告する）
-            if let Some(sp) = self_param.as_ref().filter(|p| matches!(p.kind, SelfKind::Ref | SelfKind::RefMut)).map(|p| p.span) {
-                self.error_at(sp, "E2019", "typeck-async-borrowed-param", &[]);
-                borrowed = true;
-            }
-            for p in &params {
-                if Self::type_has_ref(&p.ty) {
-                    self.error_at(p.ty.span, "E2019", "typeck-async-borrowed-param", &[]);
-                    borrowed = true;
+            let self_ref = self_param.as_ref().map_or(false, |p| matches!(p.kind, SelfKind::Ref | SelfKind::RefMut));
+            if self_ref || params.iter().any(|p| Self::type_has_ref(&p.ty)) {
+                let mut named: Vec<Ident> = vec![];
+                if let Some(l) = self_param.as_ref().and_then(|p| p.lifetime.clone()) {
+                    named.push(l);
+                }
+                for p in &params {
+                    Self::named_lifetimes(&p.ty, &mut named);
+                }
+                if let Some(r) = &ret {
+                    Self::named_lifetimes(r, &mut named);
+                }
+                named.retain(|l| l.name != "static");
+                let mut distinct: Vec<Ident> = vec![];
+                for l in named {
+                    if !distinct.iter().any(|d| d.name == l.name) {
+                        distinct.push(l);
+                    }
+                }
+                if distinct.len() > 1 {
+                    self.error_at(distinct[1].span, "E2019", "typeck-async-many-lifetimes", &[]);
+                    bad = true;
+                } else {
+                    let lt = match distinct.pop() {
+                        Some(l) => l,
+                        None => {
+                            let l = Ident { name: "__fut".into(), span: name.span };
+                            generics.params.insert(0, GenericParam { name: l.clone(), kind: GenericParamKind::Lifetime });
+                            l
+                        }
+                    };
+                    if let Some(p) = self_param.as_mut() {
+                        if matches!(p.kind, SelfKind::Ref | SelfKind::RefMut) && p.lifetime.is_none() {
+                            p.lifetime = Some(lt.clone());
+                        }
+                    }
+                    for p in params.iter_mut() {
+                        Self::fill_lifetimes(&mut p.ty, &lt);
+                    }
+                    if let Some(r) = ret.as_mut() {
+                        Self::fill_lifetimes(r, &lt);
+                    }
+                    borrowed_lt = Some(lt);
                 }
             }
         }
-        if is_async && !borrowed {
+        if is_async && !bad {
             // `async fn f(…) -> R { 本体 }` を `fn f(…) -> std.task.Future[R] { std.task.Future.coroutine(…本体…) }`（future_of）
             // に置き換える。`async fn main` は本体を待って実行する（戻り値の型は変えない）
             let sp = name.span;
             let r = ret.clone().unwrap_or(Type { kind: TypeKind::Tuple(vec![]), span: sp });
             let is_main = name.name == "main";
             if !is_main {
-                ret = Some(Self::std_type(&["std", "task", "Future"], vec![GenericArg::Type(r.clone())], sp));
+                ret = Some(match &borrowed_lt {
+                    Some(lt) => Self::std_type(&["std", "task", "Borrowed"], vec![GenericArg::Lifetime(lt.clone()), GenericArg::Type(r.clone())], sp),
+                    None => Self::std_type(&["std", "task", "Future"], vec![GenericArg::Type(r.clone())], sp),
+                });
             }
+            let ctor = if borrowed_lt.is_some() { "coroutine_borrowed" } else { "coroutine" };
             body = body.map(|b| {
                 let bsp = b.span;
-                let fut = Self::future_of(Expr { kind: ExprKind::Block(b), span: bsp }, Some(r), bsp);
+                let fut = Self::future_with(Expr { kind: ExprKind::Block(b), span: bsp }, Some(r), ctor, bsp);
                 let tail = if is_main { Self::call_std(&["std", "task", "block_on"], vec![fut], bsp) } else { fut };
                 Block { stmts: vec![], tail: Some(Box::new(tail)), span: bsp }
             });

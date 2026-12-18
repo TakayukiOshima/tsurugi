@@ -1,0 +1,313 @@
+use std.task.{Future, Executor, Context, Task, waker, yield_now, sleep, spawn, block_on, join_local}
+use std.sync.{Arc, Mutex}
+use std.atomic.{AtomicU32, Ordering}
+
+type Log = Arc[Mutex[Vec[String]]]
+
+fn new_log() -> Log { Arc.new(Mutex.new(Vec.new())) }
+
+fn take(l: &Log) -> Vec[String] {
+    let mut g = l.lock()
+    std.mem.replace(&mut *g, Vec.new())
+}
+
+struct Noisy {
+    name: String
+    log: Log
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        let s = format("drop {}", self.name)
+        self.log.lock().push(s)
+    }
+}
+
+fn noisy(name: &str, log: &Log) -> Noisy { Noisy { name: String.from(name), log: log.clone() } }
+
+/// 永遠に終わらない Future
+fn forever() -> Future[u32] {
+    Future.poll_fn(move |_cx: *mut Context| -> Option[u32] { None })
+}
+
+fn consume(n: Noisy, v: u32) -> u32 { std.mem.drop(n); v }
+
+// ---- 中断中の drop ----
+
+async fn holder(log: Log) -> u32 {
+    let a = noisy("a", &log)
+    let b = noisy("b", &log)
+    let moved = noisy("moved", &log)
+    std.mem.drop(moved)
+    let v = forever().await
+    let _keep = (&a, &b)
+    v
+}
+
+async fn inner(log: Log) -> u32 {
+    let _i = noisy("inner", &log)
+    forever().await
+}
+
+async fn outer(log: Log) -> u32 {
+    let _o = noisy("outer", &log)
+    let x = inner(log.clone()).await
+    x + 1
+}
+
+async fn in_expr(log: Log) -> u32 {
+    // 式の途中（引数を評価し終えた一時的な値）で中断する
+    consume(noisy("temp", &log), forever().await)
+}
+
+async fn branchy(log: Log, first: bool) -> u32 {
+    let n = noisy("cond", &log)
+    if first {
+        std.mem.drop(n)
+        forever().await
+    } else {
+        forever().await
+    }
+}
+
+async fn finishes(log: Log) -> u32 {
+    let _f = noisy("fin", &log)
+    yield_now().await
+    7
+}
+
+fn poll_once[T](f: &mut Future[T]) -> Option[T] {
+    f.poll(std.ptr.null_mut())
+}
+
+fn cancel_tests() {
+    let log = new_log()
+    let mut f = holder(log.clone())
+    assert(poll_once(&mut f).is_none(), "holder pending")
+    println("{:?}", take(&log))
+    std.mem.drop(f)
+    println("{:?}", take(&log))
+
+    let mut f = outer(log.clone())
+    assert(poll_once(&mut f).is_none(), "outer pending")
+    std.mem.drop(f)
+    println("{:?}", take(&log))
+
+    let mut f = in_expr(log.clone())
+    assert(poll_once(&mut f).is_none(), "in_expr pending")
+    std.mem.drop(f)
+    println("{:?}", take(&log))
+
+    for first in [true, false] {
+        let mut f = branchy(log.clone(), first)
+        assert(poll_once(&mut f).is_none(), "branchy pending")
+        println("{} {:?}", first, take(&log))
+        std.mem.drop(f)
+        println("{} {:?}", first, take(&log))
+    }
+
+    // 一度も poll しないで drop：捕捉した値だけが drop される
+    let f = outer(log.clone())
+    std.mem.drop(f)
+    let n = log.lock().len()
+    println("never polled: {}", n)
+
+    // 最後まで実行してから drop：二重に drop しない
+    let mut f = finishes(log.clone())
+    assert(poll_once(&mut f).is_none(), "finishes pending")
+    let v = poll_once(&mut f)
+    println("{:?} {:?}", v, take(&log))
+    std.mem.drop(f)
+    println("after done {:?}", take(&log))
+
+    // Executor の中で、join_local で片方だけ終わってから全体を drop
+    let mut ex = Executor.new()
+    let l2 = log.clone()
+    ex.spawn(async move {
+        let (_a, _b) = join_local(finishes(l2.clone()), inner(l2.clone())).await
+    })
+    ex.run_once()
+    ex.run_once()
+    println("{:?}", take(&log))
+    std.mem.drop(ex)
+    println("{:?}", take(&log))
+}
+
+// ---- Waker ----
+
+/// 別のスレッドが ms 後に起こす Future。poll された回数を数える
+fn woken_after(ms: u64, polls: Arc[AtomicU32]) -> Future[u32] {
+    let mut started = false
+    let done = Arc.new(AtomicU32.new(0))
+    Future.poll_fn(move |cx: *mut Context| -> Option[u32] {
+        polls.fetch_add(1, Ordering.Relaxed)
+        if done.load(Ordering.Acquire) == 1 { return Some(99) }
+        if !started {
+            started = true
+            let w = waker(cx)
+            let d = done.clone()
+            std.thread.spawn(move || {
+                std.thread.sleep_ms(ms)
+                d.store(1, Ordering.Release)
+                match w { Some(w) => w.wake(), None => {} }
+            })
+        }
+        None
+    })
+}
+
+fn waker_tests() {
+    // block_on：起こされるまで眠る（poll は 2〜3 回）
+    let polls = Arc.new(AtomicU32.new(0))
+    let v = block_on(woken_after(60, polls.clone()))
+    let n = polls.load(Ordering.Relaxed)
+    println("block_on {} polls<=3 {}", v, n <= 3)
+
+    // Executor：タスクごとに起こす。眠っているタスクは poll し直さない
+    let mut ex = Executor.new()
+    let hits = Arc.new(Mutex.new(Vec.new()))
+    for i in 0..4u64 {
+        let h = hits.clone()
+        let p = Arc.new(AtomicU32.new(0))
+        ex.spawn(async move {
+            let v = woken_after(20 + i * 20, p).await
+            h.lock().push((i, v))
+        })
+    }
+    let h = hits.clone()
+    ex.spawn(async move {
+        sleep(30).await
+        sleep(30).await
+        h.lock().push((9, 0))
+    })
+    ex.run()
+    // 起こされる順は時刻しだい（インタプリタはスレッドを1つずつ実行する）なので、並べ替えて比べる
+    let mut order: Vec[u64] = hits.lock().iter().map(|p| p.0).filter(|i| *i < 9).collect()
+    order.sort()
+    let all = hits.lock().len()
+    println("order {:?} all {} polls<=16 {}", order, all, ex.polls() <= 16)
+
+    // spawn した Task を待つ：終わったときに起こされる
+    let mut ex = Executor.new()
+    let out = Arc.new(Mutex.new(0u64))
+    let o = out.clone()
+    ex.spawn(async move {
+        let t: Task[u64] = spawn(Future.new(|| { std.thread.sleep_ms(80); 41u64 }))
+        let v = t.await
+        *o.lock() = v + 1
+    })
+    ex.run()
+    println("task {} polls<=3 {}", *out.lock(), ex.polls() <= 3)
+
+    // Waker のない poll（cx が null）でも、起こす手段のないものは poll し直せば進む
+    let mut y = yield_now()
+    assert(y.poll(std.ptr.null_mut()).is_none(), "yield pending")
+    assert(y.poll(std.ptr.null_mut()).is_some(), "yield done")
+}
+
+// ---- 借用を引数に取る async fn ----
+
+async fn count(s: &str, c: char) -> usize {
+    let mut n = 0usize
+    for ch in s.chars() {
+        yield_now().await
+        if ch == c { n += 1 }
+    }
+    n
+}
+
+async fn first_word(s: &str) -> &str {
+    yield_now().await
+    match s.split_once(" ") {
+        Some((w, _)) => w
+        None => s
+    }
+}
+
+async fn push_twice(v: &mut Vec[u32], x: u32) {
+    v.push(x)
+    yield_now().await
+    v.push(x)
+}
+
+async fn named['a](a: &'a str, b: &str) -> usize {
+    yield_now().await
+    a.len() + b.len()
+}
+
+struct Account {
+    owner: String
+    items: Vec[u64]
+}
+
+impl Account {
+    async fn total(&self) -> u64 {
+        let mut t = 0u64
+        for x in self.items.iter() {
+            yield_now().await
+            t += *x
+        }
+        t
+    }
+    async fn add(&mut self, x: u64) -> usize {
+        yield_now().await
+        self.items.push(x)
+        self.items.len()
+    }
+    async fn summary(&self) -> String {
+        let t = self.total().await
+        format("{}={}", self.owner, t)
+    }
+}
+
+async fn uses_borrows(text: String) -> (usize, String) {
+    let n = count(&text, 'a').await
+    let w = first_word(&text).await
+    (n, String.from(w))
+}
+
+// `.await` の値をそのまま演算子に使う（型は待つものの関連型から決まる）
+async fn arith(text: String) -> usize {
+    let a = count(&text, 'a').await
+    a + count(&text, 'n').await * 10
+}
+
+fn borrow_tests() {
+    println("arith {}", block_on(arith(String.from("banana"))))
+    let s = String.from("banana bread")
+    println("{}", block_on(count(&s, 'a')))
+    println("{}", first_word(&s).wait())
+    let mut v: Vec[u32] = Vec.new()
+    block_on(push_twice(&mut v, 3))
+    println("{:?}", v)
+    println("{}", block_on(named(&s, "xy")))
+    let mut acc = Account { owner: String.from("kei"), items: Vec.from([1u64, 2, 3]) }
+    println("{}", block_on(acc.add(10)))
+    println("{} {}", block_on(acc.total()), block_on(acc.summary()))
+    println("{:?}", block_on(uses_borrows(String.from("a cat ran"))))
+    // Executor・spawn には 'static な Future だけを渡せるので、所有する値を受け取る async ブロックで包む
+    let mut ex = Executor.new()
+    let shared = Arc.new(Mutex.new(0usize))
+    let sh = shared.clone()
+    ex.spawn(async move {
+        let t = String.from("aaa bbb")
+        let n = count(&t, 'b').await
+        *sh.lock() = n
+    })
+    ex.run()
+    println("in executor {}", *shared.lock())
+    // 途中で drop した借用の Future
+    let log = new_log()
+    let held = noisy("borrowed", &log)
+    let mut f = count(&held.name, 'r')
+    assert(f.poll(std.ptr.null_mut()).is_none(), "count pending")
+    std.mem.drop(f)
+    println("{:?}", take(&log))
+}
+
+fn main() {
+    cancel_tests()
+    waker_tests()
+    borrow_tests()
+    println("ok")
+}

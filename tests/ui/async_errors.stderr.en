@@ -1,8 +1,8 @@
-error[E2019]: an `async fn` cannot take borrowed parameters in v0.1 (the returned Future must be `'static`); pass owned values such as `String`, `Vec[T]` or `Arc[T]`
- --> async_errors.tsr:3:20
+error[E2019]: an `async fn` that borrows can use at most one named lifetime; the returned `std.task.Borrowed` lives as long as all the borrowed arguments, so give them the same lifetime or leave it out
+ --> async_errors.tsr:3:41
   |
-3 | async fn len_of(s: &str) -> usize { s.len() }
-  |                    ^^^^ 
+3 | async fn len_of['a, 'b](s: &'a str, t: &'b str) -> usize { s.len() + t.len() }
+  |                                         ^^ 
   |
 
 error[E2019]: `.await` can only be used inside an `async fn` or an `async { … }` block

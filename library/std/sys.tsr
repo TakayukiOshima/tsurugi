@@ -47,6 +47,7 @@ extern "C" {
     pub fn tsr_thread_join(h: u64) -> i32
     pub fn tsr_futex_wait(addr: *mut u32, expected: u32)
     pub fn tsr_futex_wake(addr: *mut u32, n: u32)
+    pub fn tsr_futex_wait_ns(addr: *mut u32, expected: u32, ns: u64)
     pub fn tsr_sleep_ns(ns: u64)
     pub fn tsr_thread_yield()
     pub fn tsr_cpu_count() -> u64

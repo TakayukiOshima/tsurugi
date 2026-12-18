@@ -452,20 +452,44 @@ fn main() {
 
 **条項 7.13.1（async fn）**：`async fn f(引数) -> R { 本体 }` は、`fn f(引数) -> std.task.Future[R]` と同じ型を持つ。`f(…)` を呼んでも本体は実行されず、本体を実行する Future が返る。本体は引数を値で捕捉する（`move`）。本体の中の `return`・`?` は Future の値を決める（`R` が `Result` なら `?` が使える）。
 
-1. Future は `'static` で `Send` である（§7.12）。そのため引数は `Send` で、借用を含められない。引数の型に参照を書くこと、`&self`・`&mut self` を取ることは E2019 である。所有する値（`String`・`Vec[T]`・`Arc[T]` など）か `self` を渡す。
+1. 引数が借用を含まなければ、Future は `'static` で `Send` である（§7.12）。そのため引数は `Send` である。
+1. 引数が借用を含む（引数の型に参照を書く、`&self`・`&mut self` を取る）とき、戻り値の型は `std.task.Borrowed['a, R]` になる。`'a` は引数の借用の寿命で、省略した参照はすべて `'a` とみなす（名前付きのライフタイムを書くなら1つまで。2つ以上は E2019）。この Future は借用した値より長く生きられず（E3003）、`'static` を求める `spawn`・`join`・`Executor` には渡せない。`.await`・`block_on`・`wait()` で待つ。捕捉する借用は `Send` でなければならない（`&T` なら `T: Share`）。
+
+```tsurugi
+async fn count(s: &str, c: char) -> usize {
+    let mut n = 0usize
+    for ch in s.chars() {
+        std.task.yield_now().await
+        if ch == c { n += 1 }
+    }
+    n
+}
+
+async fn both(text: String) -> usize {
+    count(&text, 'a').await + count(&text, 'n').await
+}
+
+fn main() {
+    let s = String.from("banana")
+    assert(std.task.block_on(count(&s, 'a')) == 3)
+    assert(std.task.block_on(both(s)) == 5)
+}
+```
+
 2. `async fn main()` は本体をその場で待って実行する（`main` の戻り値の型は変わらない）。
 3. トレイトのメソッドにも `async` を付けられ、戻り値の型が `Future[R]` になる。
 
 **条項 7.13.2（async ブロック）**：`async { … }`・`async move { … }` は、ブロックを実行する `Future[T]`（`T` はブロックの型）を作る式である。ブロックは捕捉する変数を常に値で捕捉する（`move` は書いても書かなくても同じ）。
 
-**条項 7.13.3（.await）**：`e.await` は、`e` が `std.task.Awaitable` を実装するとき（`Future[T]`・`Task[T]`）、その値（`Awaitable.Output`）が得られるまで待つ。待つ Future がまだ終わっていなければ、`async` の本体は中断して呼出し元に制御を返し、次に poll されたときに続きから再開する（スレッドを止めない）。中断点をまたいで生きている局所変数の型は `Send` でなければならない（E2019）。`.await` は `async fn` の本体と `async` ブロックの中にだけ書ける。それ以外の場所、および `async` の中に書いたクロージャの本体に書くことは E2019 である。同期的な関数から Future を待つには `std.task.block_on(f)` または `f.wait()` を使う。
+**条項 7.13.3（.await）**：`e.await` は、`e` が `std.task.Awaitable` を実装するとき（`Future[T]`・`Task[T]`）、その値（`Awaitable.Output`）が得られるまで待つ。待つ Future がまだ終わっていなければ、`async` の本体は中断して呼出し元に制御を返し、次に poll されたときに続きから再開する（スレッドを止めない）。中断点をまたいで生きている局所変数の型は `Send` でなければならない（E2019）。中断している Future を drop すると、中断点で生きていた局所変数（待っていた Future を含む）は、その場で `return` したときと同じ順に drop される（待っていた Future も同じく中断点から片付けられる）。`.await` は `async fn` の本体と `async` ブロックの中にだけ書ける。それ以外の場所、および `async` の中に書いたクロージャの本体に書くことは E2019 である。同期的な関数から Future を待つには `std.task.block_on(f)` または `f.wait()` を使う。
 
 **条項 7.13.4（並行な実行）**：
 
 1. `std.task.spawn(f)` は Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す（`T: Send + 'static`）。`.await`・`join()` で終了を待ち、`is_finished()` で待たずに確かめる。待たずに drop したタスクは切り離されて動き続ける。
 2. `join(a, b)` は2つの Future を並行に実行して `(A, B)` を返す Future、`join_all(fs)` は Vec の Future をすべて並行に実行して値を元の順に並べた Vec を返す Future である。
 3. `Future.ready(v)` は値が決まっている Future、`f.map(g)` は値を変換する Future を作る。`Future.poll_fn(f)` は poll のたびに `f(cx)` を呼び、`None` なら未完了とする Future を作る。`f.poll(cx)` は1歩進め、終わっていれば `Some(値)` を返す。
-4. 1つのスレッドの上での並行実行：`join_local(a, b)`・`join_all_local(fs)` は Future を待つ側のスレッドの上で交互に poll する。`run_all(fs)` はそれを最後まで実行する。`Executor` は `spawn` で加えた多数のタスクを `run` で1つのスレッドの上で切り替えて実行する。`sleep(ms)`・`yield_now()` はスレッドを止めずに待つ Future である。
+4. 起こす仕組み：poll の中で `std.task.waker(cx)` を呼ぶと、そのタスクを起こす `Waker` が得られる（そのとき待っているものが進んだら `wake()` を呼ぶと約束したことになる。`Waker` は複製して他のスレッドへ送れる）。`block_on`・`wait()`・`Executor.run` は、未完了のものがすべて `Waker` を受け取ったか期限（`sleep`）を持つなら、起こされるか期限が来るまで眠る。そうでないもの（`yield_now`、`waker` を呼ばない `poll_fn`）があれば、短く眠って poll し直す。`Task[T]` を待つと、タスクが終わったときに起こされる。
+5. 1つのスレッドの上での並行実行：`join_local(a, b)`・`join_all_local(fs)` は Future を待つ側のスレッドの上で交互に poll する。`run_all(fs)` はそれを最後まで実行する。`Executor` は `spawn` で加えた多数のタスクを `run` で1つのスレッドの上で切り替えて実行する。`sleep(ms)`・`yield_now()` はスレッドを止めずに待つ Future である。
 
 **条項 7.13.5（取消し）**：`std.task.CancelToken` は協調的な取消しの合図である。複製は同じ合図を共有する。`t.child()` で作った子は、親が取り消されると取り消された状態になるが、子を取り消しても親は取り消されない。タスクは `is_cancelled()`・`check()`（取り消されていれば `Err(Cancelled)`）を見て自分で止まる。`sleep_ms(ms)` は取り消されると早めに戻って false を返す。動いているタスクを外から強制的に止める手段はない。
 
@@ -511,4 +535,4 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** `async` の本体は状態機械に変換する。構文解析は本体を、`*mut std.task.Context` を引数に取る `move` クロージャとして持つ `std.task.Future.coroutine(…)` に置き換え、`e.await` を「`std.task.poll_into` で1歩進め、まだなら `std.task.suspend` を呼ぶループ」に置き換える。借用検査の後、`suspend` を呼ぶクロージャ本体を再開可能な関数に書き換える（`crates/tsr_compiler/src/coroutine.rs`）：Context 以外の局所変数をヒープ上のフレーム（`(状態, 局所変数…)`）に置き、`suspend` を「状態を保存して pending を立てて戻る」に、入口を「状態で分岐して続きへ飛ぶ」にする。これにより、1つのスレッドの上で多数のタスクを切り替えて実行できる（`join_local`・`join_all_local`・`run_all`・`Executor`、スレッドを止めない `sleep`・`yield_now`）。中断点をまたいで生きている局所変数の型は Send でなければならない（E2019）。未実装：借用を引数に取る `async fn`（E2019）、中断中の Future を drop したときのフレーム内の値の解放（フレームの領域だけを解放する）、待っているものが進んだら起こす仕組み（waker。待つ側は短く眠って poll し直す。タイマーは期限まで眠る）。
+> **[v1.0 実装]** `async` の本体は状態機械に変換する。構文解析は本体を、`*mut std.task.Context` を引数に取る `move` クロージャとして持つ `std.task.Future.coroutine(…)`（借用を引数に取る `async fn` では `coroutine_borrowed`）に置き換え、`e.await` を「`std.task.poll_into` で1歩進め、まだなら `std.task.suspend` を呼び、再開したのが取消しのためなら `return` で抜けるループ」に置き換える。借用検査の後、`suspend` を呼ぶクロージャ本体を再開可能な関数に書き換える（`crates/tsr_compiler/src/coroutine.rs`）：Context 以外の局所変数をヒープ上のフレーム（`(状態, 局所変数…)`）に置き、`suspend` を「状態を保存して pending を立てて戻る」に、入口を「状態で分岐して続きへ飛ぶ」にする。これにより、1つのスレッドの上で多数のタスクを切り替えて実行できる（`join_local`・`join_all_local`・`run_all`・`Executor`、スレッドを止めない `sleep`・`yield_now`）。中断中の Future の drop は、Context に取消しの印を付けて本体を1回呼ぶ：本体は中断点から再開して `return` するので、生きている値の drop は変換前の本体の drop の展開（drop フラグを含む）がそのまま行う。`Borrowed['a, R]` は `'static` でない本体を持つ Future を寿命 `'a` で包んだもので、借用検査が寿命を確かめる。`Waker` は待ち手（`block_on` の1回、または `Executor`）ごとの番号付きの印で、`wake()` は起こすタスクの番号を記録して futex で待ち手を起こす。`Executor` はタスクごとに `Waker` を渡し、起こされたタスク・期限の来たタスク・起こす手段を持たないタスクだけを poll し直す。待ち手は期限まで futex で眠る（`tsr_futex_wait_ns`。Kura では Notification の時間切れ付きの待ち）。

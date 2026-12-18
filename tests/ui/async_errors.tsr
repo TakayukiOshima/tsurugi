@@ -1,6 +1,6 @@
 // expect: error E2019
-// §7.13 `.await` は async の中でしか書けない。async fn は借用を引数に取れない
-async fn len_of(s: &str) -> usize { s.len() }
+// §7.13 `.await` は async の中でしか書けない。借用を引数に取る async fn の名前付きのライフタイムは1つまで
+async fn len_of['a, 'b](s: &'a str, t: &'b str) -> usize { s.len() + t.len() }
 async fn one() -> i32 { 1 }
 async fn g() -> i32 {
     let h = || one().await
