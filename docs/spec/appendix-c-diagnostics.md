@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：149 コード、172 種類のメッセージ。
+収録数：150 コード、174 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -145,6 +145,8 @@
 | E2075 | `@global_allocator` はプログラム全体で1つだけ定義できます | only one `@global_allocator` may be defined in a program |  |
 | E2075 | `@global_allocator` は `static` 項目にだけ付けられます | `@global_allocator` can only be put on a `static` item |  |
 | E2075 | `@global_allocator` の static の型 `{ $ty }` は `{ $trait }` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります | the type `{ $ty }` of the `@global_allocator` static does not implement `{ $trait }`; a global allocator must implement `std.alloc.Allocator` and `Share` |  |
+| E2076 | `@property` は関数にだけ付けられます | `@property` can only be put on a function |  |
+| E2076 | プロパティ `{ $name }` は、総称でも async でもない、引数が1〜4個（型は `std.testing.Arbitrary` を実装する）の関数でなければなりません | the property `{ $name }` must be a non-generic, non-async function with 1 to 4 parameters whose types implement `std.testing.Arbitrary` |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

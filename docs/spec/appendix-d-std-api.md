@@ -1364,6 +1364,10 @@ pub fn finish(f: Formatter) -> String
 
 - `fn fmt(&self, f: &mut Formatter) -> Result`
 
+**`impl[A: Debug, B: Debug, C: Debug, D: Debug] Debug for (A, B, C, D)`**
+
+- `fn fmt(&self, f: &mut Formatter) -> Result`
+
 **`impl[T: Debug] Debug for []T`**
 
 - `fn fmt(&self, f: &mut Formatter) -> Result`
@@ -5395,5 +5399,186 @@ pub struct Supervisor[E]
 - `pub fn token(&self) -> CancelToken` — 監督全体の取消しの合図。取り消すと子に止まるよう合図する
 - `fn start(&self, i: usize, gen: u64, tx: &Sender[(usize, u64, Result[(), E])]) -> Running`
 - `pub fn run[F: FnMut(SupervisorEvent[E])](self, mut on_event: F) -> Result[(), GaveUp[E]]` — 子をすべて起動して監督する。失敗・再起動のたびに on_event を呼ぶ
+
+## `std.testing`
+
+プロパティベーステスト（T-09、§15.5.2）  `@property` を付けた関数は、引数をランダムに作って何度も（既定 100 回）呼ばれるテストになる。 戻り値は `bool`・`()`・`Result[T, E]` のどれか（`Testable`）。偽・`Err`・パニックを失敗とみなし、 失敗した入力を縮めて（`Arbitrary.shrink`）最小の反例を表示する。  ```tsurugi use std.testing.Gen let mut g = Gen.new(7) let x = g.below(10) assert(x < 10) ```  - `Gen`：乱数（SplitMix64）と大きさの目安。シードが同じなら同じ値の列を作る - `Arbitrary`：値の作り方（`arbitrary`）と縮め方（`shrink`）。整数・bool・char・f64・String・Vec・Option・組に実装済み - `forall_with`：作り方・縮め方を関数で渡す汎用の検査  各ケースは子プロセス（fork）で実行するので、プロパティの中のパニック（`assert_eq` など）も失敗として扱い、縮められる。 環境変数 `TSR_PROPTEST_SEED` でシードを、`TSR_PROPTEST_CASES` でケース数を変えられる。シードの既定はテスト名から決まる（再現可能）。
+
+```tsurugi
+pub struct Gen
+```
+乱数の生成器（SplitMix64）と、作る値の大きさの目安（ケースが進むほど大きくなる）
+
+**`impl Gen`**
+
+- `pub fn new(seed: u64) -> Gen`
+- `pub fn with_size(seed: u64, size: usize) -> Gen`
+- `pub fn size(&self) -> usize` — 大きさの目安（コレクションの長さ・整数の絶対値の上限に使う）
+- `pub fn set_size(&mut self, s: usize)`
+- `pub fn next_u64(&mut self) -> u64`
+- `pub fn below(&mut self, n: u64) -> u64` — 0 以上 n 未満（n が 0 なら 0）
+- `pub fn range_i64(&mut self, lo: i64, hi: i64) -> i64` — lo 以上 hi 以下
+- `pub fn bool(&mut self) -> bool`
+- `pub fn one_in(&mut self, n: u64) -> bool` — 1/n の確率で真
+- `pub fn choose[T: Clone](&mut self, items: &[]T) -> T` — 要素を1つ選ぶ（空ならパニック）
+- `pub fn gen_u64(&mut self) -> u64` — 符号なしの整数：小さい値・境界の値・全範囲を混ぜる
+- `pub fn gen_i64(&mut self) -> i64` — 符号付きの整数：0 の周り・境界の値・全範囲を混ぜる
+
+```tsurugi
+pub trait Arbitrary
+```
+ランダムに作れて、縮められる型
+
+- `fn arbitrary(g: &mut Gen) -> Self`
+- `fn shrink(&self) -> Vec[Self]` — 自分より「小さい」候補（反例を縮めるのに使う）。小さいものから順に返す
+
+**`impl Arbitrary for u64`**
+
+- `fn arbitrary(g: &mut Gen) -> u64`
+- `fn shrink(&self) -> Vec[u64]`
+
+**`impl Arbitrary for u32`**
+
+- `fn arbitrary(g: &mut Gen) -> u32`
+- `fn shrink(&self) -> Vec[u32]`
+
+**`impl Arbitrary for u16`**
+
+- `fn arbitrary(g: &mut Gen) -> u16`
+- `fn shrink(&self) -> Vec[u16]`
+
+**`impl Arbitrary for u8`**
+
+- `fn arbitrary(g: &mut Gen) -> u8`
+- `fn shrink(&self) -> Vec[u8]`
+
+**`impl Arbitrary for usize`**
+
+- `fn arbitrary(g: &mut Gen) -> usize`
+- `fn shrink(&self) -> Vec[usize]`
+
+**`impl Arbitrary for i64`**
+
+- `fn arbitrary(g: &mut Gen) -> i64`
+- `fn shrink(&self) -> Vec[i64]`
+
+**`impl Arbitrary for i32`**
+
+- `fn arbitrary(g: &mut Gen) -> i32`
+- `fn shrink(&self) -> Vec[i32]`
+
+**`impl Arbitrary for i16`**
+
+- `fn arbitrary(g: &mut Gen) -> i16`
+- `fn shrink(&self) -> Vec[i16]`
+
+**`impl Arbitrary for i8`**
+
+- `fn arbitrary(g: &mut Gen) -> i8`
+- `fn shrink(&self) -> Vec[i8]`
+
+**`impl Arbitrary for isize`**
+
+- `fn arbitrary(g: &mut Gen) -> isize`
+- `fn shrink(&self) -> Vec[isize]`
+
+**`impl Arbitrary for bool`**
+
+- `fn arbitrary(g: &mut Gen) -> bool`
+- `fn shrink(&self) -> Vec[bool]`
+
+**`impl Arbitrary for char`**
+
+- `fn arbitrary(g: &mut Gen) -> char` — 多くは ASCII の印字可能文字、ときどき制御文字・非 ASCII（2〜4 バイトの UTF-8）
+- `fn shrink(&self) -> Vec[char]`
+
+**`impl Arbitrary for f64`**
+
+- `fn arbitrary(g: &mut Gen) -> f64` — 有限の値（0・±1・小さい整数・広い範囲の値を混ぜる）。NaN・無限大は作らない
+- `fn shrink(&self) -> Vec[f64]`
+
+**`impl Arbitrary for ()`**
+
+- `fn arbitrary(g: &mut Gen) -> ()`
+
+**`impl[T: Arbitrary + Clone] Arbitrary for Vec[T]`**
+
+- `fn arbitrary(g: &mut Gen) -> Vec[T]` — 長さは 0〜size
+- `fn shrink(&self) -> Vec[Vec[T]]` — 空・前半・後半・1要素ずつ除いたもの・要素を縮めたもの
+
+**`impl Arbitrary for String`**
+
+- `fn arbitrary(g: &mut Gen) -> String`
+- `fn shrink(&self) -> Vec[String]`
+
+**`impl[T: Arbitrary + Clone] Arbitrary for Option[T]`**
+
+- `fn arbitrary(g: &mut Gen) -> Option[T]`
+- `fn shrink(&self) -> Vec[Option[T]]`
+
+**`impl[A: Arbitrary + Clone, B: Arbitrary + Clone] Arbitrary for (A, B)`**
+
+- `fn arbitrary(g: &mut Gen) -> (A, B)`
+- `fn shrink(&self) -> Vec[(A, B)]`
+
+**`impl[A: Arbitrary + Clone, B: Arbitrary + Clone, C: Arbitrary + Clone] Arbitrary for (A, B, C)`**
+
+- `fn arbitrary(g: &mut Gen) -> (A, B, C)`
+- `fn shrink(&self) -> Vec[(A, B, C)]`
+
+**`impl[A: Arbitrary + Clone, B: Arbitrary + Clone, C: Arbitrary + Clone, D: Arbitrary + Clone] Arbitrary for (A, B, C, D)`**
+
+- `fn arbitrary(g: &mut Gen) -> (A, B, C, D)`
+- `fn shrink(&self) -> Vec[(A, B, C, D)]`
+
+```tsurugi
+pub trait Testable
+```
+プロパティの戻り値。偽・Err を失敗とみなす
+
+- `fn passed(self) -> bool`
+
+**`impl Testable for bool`**
+
+- `fn passed(self) -> bool`
+
+**`impl Testable for ()`**
+
+- `fn passed(self) -> bool`
+
+**`impl[T, E] Testable for Result[T, E]`**
+
+- `fn passed(self) -> bool`
+
+```tsurugi
+pub const DEFAULT_CASES: u32 = 100
+```
+ケース数の既定値
+
+```tsurugi
+pub fn forall_with[T: std.fmt.Debug + Clone](
+```
+作り方・縮め方を関数で渡す汎用の検査。cases 回（環境変数 TSR_PROPTEST_CASES が優先）値を作ってプロパティを調べ、 失敗すれば反例を縮めて表示し、最小の反例でもう一度（このプロセスで）実行してパニックする
+
+```tsurugi
+pub fn forall[T: Arbitrary + std.fmt.Debug + Clone](name: &str, cases: u32, prop: &dyn Fn(T) -> bool)
+```
+Arbitrary の型について検査する（`@property` の展開先）
+
+```tsurugi
+pub fn forall1[A: Arbitrary + std.fmt.Debug + Clone, R: Testable](f: fn(A) -> R, name: &str, cases: u32)
+```
+
+```tsurugi
+pub fn forall2[A: Arbitrary + std.fmt.Debug + Clone, B: Arbitrary + std.fmt.Debug + Clone, R: Testable](f: fn(A, B) -> R, name: &str, cases: u32)
+```
+
+```tsurugi
+pub fn forall3[A: Arbitrary + std.fmt.Debug + Clone, B: Arbitrary + std.fmt.Debug + Clone, C: Arbitrary + std.fmt.Debug + Clone, R: Testable](
+```
+
+```tsurugi
+pub fn forall4[
+```
 
 

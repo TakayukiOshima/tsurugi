@@ -136,3 +136,5 @@ typeck-async-not-send-across-await = `{ $name }`（型 `{ $ty }`）は Send で�
 typeck-global-allocator-not-static = `@global_allocator` は `static` 項目にだけ付けられます
 typeck-global-allocator-multiple = `@global_allocator` はプログラム全体で1つだけ定義できます
 typeck-global-allocator-trait = `@global_allocator` の static の型 `{ $ty }` は `{ $trait }` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります
+typeck-property-bad-item = `@property` は関数にだけ付けられます
+typeck-property-bad-signature = プロパティ `{ $name }` は、総称でも async でもない、引数が1〜4個（型は `std.testing.Arbitrary` を実装する）の関数でなければなりません

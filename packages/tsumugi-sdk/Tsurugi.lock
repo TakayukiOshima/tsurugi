@@ -3,7 +3,7 @@ version = 1
 
 [[package]]
 name = "p2p-core"
-version = "1.0.0"
+version = "2.0.0"
 source = "path+/home/user/tsurugi/packages/tsumugi-sdk/../p2p-core"
-sha256 = "ec24f01092b3d135653df8e650b35d6f07c978686c8c0638b1cc7b1588af07ea"
+sha256 = "ba949850aa754c48cd6b3286f46b261ebd9a9b5d5f4528da539269e1c46912ee"
 dependencies = []

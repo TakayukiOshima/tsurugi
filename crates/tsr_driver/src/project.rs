@@ -133,6 +133,30 @@ pub struct Loaded {
 }
 
 /// プロジェクト（または単一ファイル）を読み込む
+/// ドキュメント内テスト（tsr test のみ）：根のパッケージの src のファイルのコードブロックを子モジュールとして加える
+fn add_doc_tests(sm: &mut SourceMap, pkg: &mut SourcePackage, diags: &tsr_diag::Diags) {
+    let mut extra = vec![];
+    for (mp, fid, _) in &pkg.files {
+        if mp.first().map(|s| s == "tests").unwrap_or(false) {
+            continue;
+        }
+        let (text, path, loc) = {
+            let f = sm.file(*fid);
+            (f.text.clone(), f.path.clone(), f.loc_path.clone())
+        };
+        let use_path = std::iter::once(pkg.name.clone()).chain(mp.iter().cloned()).collect::<Vec<_>>().join(".");
+        for dt in crate::doctest::extract(&text) {
+            let src = crate::doctest::render(&dt, &use_path);
+            let nfid = sm.add_as(path.clone(), loc.clone(), src, false);
+            let ast = tsr_syntax::parse_file(&sm.file(nfid).text.clone(), nfid, diags);
+            let mut nmp = mp.clone();
+            nmp.push(format!("__doctest_{}", dt.line));
+            extra.push((nmp, nfid, ast));
+        }
+    }
+    pkg.files.extend(extra);
+}
+
 pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> Result<Loaded, String> {
     let mut sm = SourceMap::default();
     let pre = tsr_diag::Diags::default();
@@ -143,7 +167,11 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
             let name = p.file_stem().unwrap().to_string_lossy().replace('-', "_");
             let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
             let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
-            pkgs.push(SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] });
+            let mut sp = SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] };
+            if extra_test_files {
+                add_doc_tests(&mut sm, &mut sp, &pre);
+            }
+            pkgs.push(sp);
         }
         return Ok(Loaded { sm, pkgs, manifest: None, pre_diags: pre });
     }
@@ -258,6 +286,9 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
             mp.extend(module_path_of(&rel));
             root.files.push((mp, fid, ast));
         }
+    }
+    if extra_test_files {
+        add_doc_tests(&mut sm, &mut root, &pre);
     }
     pkgs.push(root);
     Ok(Loaded { sm, pkgs, manifest: Some(m), pre_diags: pre })
@@ -724,6 +755,20 @@ fn cmd_new(cmd: &str, f: &Flags) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `pkg.m.__doctest_12.doctest_add` → `pkg.m.add (doc, line 12)`
+fn display_test_name(p: &str) -> String {
+    if let Some(i) = p.find(".__doctest_").or_else(|| if p.starts_with("__doctest_") { Some(0) } else { None }) {
+        let (head, rest) = p.split_at(i);
+        let rest = rest.trim_start_matches('.').trim_start_matches("__doctest_");
+        if let Some((line, f)) = rest.split_once('.') {
+            let item = f.strip_prefix("doctest_").unwrap_or(f);
+            let sep = if head.is_empty() { "" } else { "." };
+            return format!("{}{}{} (doc, line {})", head, sep, item, line);
+        }
+    }
+    p.to_string()
+}
+
 fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
     let bench = cmd == "bench";
     let release = f.release || bench;
@@ -756,7 +801,8 @@ fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
     let mut failed = vec![];
     let start = std::time::Instant::now();
     for d in &tests {
-        let tname = tcx.def_path(*d);
+        let tname = display_test_name(&tcx.def_path(*d));
+        let expect_panic = tcx.def(*d).has_attr("should_panic");
         if !filter.is_empty() && !tname.contains(&filter) {
             continue;
         }
@@ -769,7 +815,14 @@ fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
             let out = std::process::Command::new(&exe).env("TSR_TEST_INDEX", idx.to_string()).output();
             match out {
                 Ok(o) => {
-                    if !o.status.success() {
+                    if expect_panic {
+                        // @should_panic：パニック（異常終了）すれば成功
+                        if o.status.success() {
+                            ok = false;
+                            output = "test did not panic as expected (@should_panic)".into();
+                            break;
+                        }
+                    } else if !o.status.success() {
                         ok = false;
                         output = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
                         break;

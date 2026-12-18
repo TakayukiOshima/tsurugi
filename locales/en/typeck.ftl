@@ -136,3 +136,5 @@ typeck-async-not-send-across-await = `{ $name }` (type `{ $ty }`) is not `Send` 
 typeck-global-allocator-not-static = `@global_allocator` can only be put on a `static` item
 typeck-global-allocator-multiple = only one `@global_allocator` may be defined in a program
 typeck-global-allocator-trait = the type `{ $ty }` of the `@global_allocator` static does not implement `{ $trait }`; a global allocator must implement `std.alloc.Allocator` and `Share`
+typeck-property-bad-item = `@property` can only be put on a function
+typeck-property-bad-signature = the property `{ $name }` must be a non-generic, non-async function with 1 to 4 parameters whose types implement `std.testing.Arbitrary`

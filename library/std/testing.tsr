@@ -1,0 +1,438 @@
+//! プロパティベーステスト（T-09、§15.5.2）
+//!
+//! `@property` を付けた関数は、引数をランダムに作って何度も（既定 100 回）呼ばれるテストになる。
+//! 戻り値は `bool`・`()`・`Result[T, E]` のどれか（`Testable`）。偽・`Err`・パニックを失敗とみなし、
+//! 失敗した入力を縮めて（`Arbitrary.shrink`）最小の反例を表示する。
+//!
+//! ```tsurugi
+//! use std.testing.Gen
+//! let mut g = Gen.new(7)
+//! let x = g.below(10)
+//! assert(x < 10)
+//! ```
+//!
+//! - `Gen`：乱数（SplitMix64）と大きさの目安。シードが同じなら同じ値の列を作る
+//! - `Arbitrary`：値の作り方（`arbitrary`）と縮め方（`shrink`）。整数・bool・char・f64・String・Vec・Option・組に実装済み
+//! - `forall_with`：作り方・縮め方を関数で渡す汎用の検査
+//!
+//! 各ケースは子プロセス（fork）で実行するので、プロパティの中のパニック（`assert_eq` など）も失敗として扱い、縮められる。
+//! 環境変数 `TSR_PROPTEST_SEED` でシードを、`TSR_PROPTEST_CASES` でケース数を変えられる。シードの既定はテスト名から決まる（再現可能）。
+
+/// 乱数の生成器（SplitMix64）と、作る値の大きさの目安（ケースが進むほど大きくなる）
+pub struct Gen {
+    state: u64
+    size: usize
+}
+
+impl Gen {
+    pub fn new(seed: u64) -> Gen { Gen { state: seed, size: 100 } }
+    pub fn with_size(seed: u64, size: usize) -> Gen { Gen { state: seed, size: size } }
+    /// 大きさの目安（コレクションの長さ・整数の絶対値の上限に使う）
+    pub fn size(&self) -> usize { self.size }
+    pub fn set_size(&mut self, s: usize) { self.size = s }
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E3779B97F4A7C15)
+        let mut z = self.state
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+        z ^ (z >> 31)
+    }
+    /// 0 以上 n 未満（n が 0 なら 0）
+    pub fn below(&mut self, n: u64) -> u64 { if n == 0 { 0 } else { self.next_u64() % n } }
+    /// lo 以上 hi 以下
+    pub fn range_i64(&mut self, lo: i64, hi: i64) -> i64 {
+        if hi <= lo { return lo }
+        let span = (hi as u64).wrapping_sub(lo as u64)
+        if span == 18446744073709551615 { return self.next_u64() as i64 }
+        (lo as u64).wrapping_add(self.below(span + 1)) as i64
+    }
+    pub fn bool(&mut self) -> bool { (self.next_u64() & 1) == 1 }
+    /// 1/n の確率で真
+    pub fn one_in(&mut self, n: u64) -> bool { self.below(n) == 0 }
+    /// 要素を1つ選ぶ（空ならパニック）
+    pub fn choose[T: Clone](&mut self, items: &[]T) -> T {
+        if items.len() == 0 { panic("Gen.choose: empty slice") }
+        items[self.below(items.len() as u64) as usize].clone()
+    }
+    /// 符号なしの整数：小さい値・境界の値・全範囲を混ぜる
+    pub fn gen_u64(&mut self) -> u64 {
+        let k = self.below(10)
+        if k == 0 { return self.choose(&[0u64, 1, 2, 255, 256, 65535, 4294967295, 18446744073709551615]) }
+        if k == 1 { return self.next_u64() }
+        self.below(self.size as u64 * 4 + 1)
+    }
+    /// 符号付きの整数：0 の周り・境界の値・全範囲を混ぜる
+    pub fn gen_i64(&mut self) -> i64 {
+        let k = self.below(10)
+        if k == 0 { return self.choose(&[0i64, 1, -1, 127, -128, 2147483647, -2147483648, 9223372036854775807, -9223372036854775807 - 1]) }
+        if k == 1 { return self.next_u64() as i64 }
+        let m = self.size as i64 * 4
+        self.range_i64(-m, m)
+    }
+}
+
+/// ランダムに作れて、縮められる型
+pub trait Arbitrary {
+    fn arbitrary(g: &mut Gen) -> Self
+    /// 自分より「小さい」候補（反例を縮めるのに使う）。小さいものから順に返す
+    fn shrink(&self) -> Vec[Self] { Vec.new() }
+}
+
+/// 整数を 0 に近づける候補
+fn shrink_u64(x: u64) -> Vec[u64] {
+    let mut v: Vec[u64] = Vec.new()
+    if x == 0 { return v }
+    v.push(0)
+    let mut d = x / 2
+    while d > 0 {
+        let c = x - d
+        if c != 0 && (v.len() == 0 || v[v.len() - 1] != c) { v.push(c) }
+        d = d / 2
+    }
+    v
+}
+
+fn shrink_i64(x: i64) -> Vec[i64] {
+    let mut v: Vec[i64] = Vec.new()
+    if x == 0 { return v }
+    v.push(0)
+    if x < 0 && x > -9223372036854775807 - 1 { v.push(-x) }
+    let mut d = x / 2
+    while d != 0 {
+        let c = x - d
+        if c != 0 { v.push(c) }
+        d = d / 2
+    }
+    v
+}
+
+impl Arbitrary for u64 {
+    fn arbitrary(g: &mut Gen) -> u64 { g.gen_u64() }
+    fn shrink(&self) -> Vec[u64] { shrink_u64(*self) }
+}
+impl Arbitrary for u32 {
+    fn arbitrary(g: &mut Gen) -> u32 { g.gen_u64() as u32 }
+    fn shrink(&self) -> Vec[u32] { shrink_u64(*self as u64).iter().map(|x| *x as u32).collect() }
+}
+impl Arbitrary for u16 {
+    fn arbitrary(g: &mut Gen) -> u16 { g.gen_u64() as u16 }
+    fn shrink(&self) -> Vec[u16] { shrink_u64(*self as u64).iter().map(|x| *x as u16).collect() }
+}
+impl Arbitrary for u8 {
+    fn arbitrary(g: &mut Gen) -> u8 { g.gen_u64() as u8 }
+    fn shrink(&self) -> Vec[u8] { shrink_u64(*self as u64).iter().map(|x| *x as u8).collect() }
+}
+impl Arbitrary for usize {
+    fn arbitrary(g: &mut Gen) -> usize { g.gen_u64() as usize }
+    fn shrink(&self) -> Vec[usize] { shrink_u64(*self as u64).iter().map(|x| *x as usize).collect() }
+}
+impl Arbitrary for i64 {
+    fn arbitrary(g: &mut Gen) -> i64 { g.gen_i64() }
+    fn shrink(&self) -> Vec[i64] { shrink_i64(*self) }
+}
+impl Arbitrary for i32 {
+    fn arbitrary(g: &mut Gen) -> i32 { g.gen_i64() as i32 }
+    fn shrink(&self) -> Vec[i32] { shrink_i64(*self as i64).iter().map(|x| *x as i32).collect() }
+}
+impl Arbitrary for i16 {
+    fn arbitrary(g: &mut Gen) -> i16 { g.gen_i64() as i16 }
+    fn shrink(&self) -> Vec[i16] { shrink_i64(*self as i64).iter().map(|x| *x as i16).collect() }
+}
+impl Arbitrary for i8 {
+    fn arbitrary(g: &mut Gen) -> i8 { g.gen_i64() as i8 }
+    fn shrink(&self) -> Vec[i8] { shrink_i64(*self as i64).iter().map(|x| *x as i8).collect() }
+}
+impl Arbitrary for isize {
+    fn arbitrary(g: &mut Gen) -> isize { g.gen_i64() as isize }
+    fn shrink(&self) -> Vec[isize] { shrink_i64(*self as i64).iter().map(|x| *x as isize).collect() }
+}
+impl Arbitrary for bool {
+    fn arbitrary(g: &mut Gen) -> bool { g.bool() }
+    fn shrink(&self) -> Vec[bool] {
+        let mut v: Vec[bool] = Vec.new()
+        if *self { v.push(false) }
+        v
+    }
+}
+impl Arbitrary for char {
+    /// 多くは ASCII の印字可能文字、ときどき制御文字・非 ASCII（2〜4 バイトの UTF-8）
+    fn arbitrary(g: &mut Gen) -> char {
+        let k = g.below(10)
+        let c = if k < 7 { 32 + g.below(95) } else if k == 7 { g.below(32) } else if k == 8 { g.choose(&[0xE9u64, 0x3042, 0x5200, 0x1F600, 0x10FFFF]) } else { 0x80 + g.below(0xD800 - 0x80) }
+        match char.from_u32(c as u32) {
+            Some(ch) => ch,
+            None => 'a',
+        }
+    }
+    fn shrink(&self) -> Vec[char] {
+        let mut v: Vec[char] = Vec.new()
+        if *self != 'a' {
+            v.push('a')
+            let n = *self as u32
+            if n > 32 && n < 127 && *self != 'a' {
+                if n > 97 { v.push('b') }
+            }
+        }
+        v
+    }
+}
+impl Arbitrary for f64 {
+    /// 有限の値（0・±1・小さい整数・広い範囲の値を混ぜる）。NaN・無限大は作らない
+    fn arbitrary(g: &mut Gen) -> f64 {
+        let k = g.below(6)
+        if k == 0 { return g.choose(&[0.0f64, 1.0, -1.0, 0.5, -0.5, 1e-300, 1e300]) }
+        if k == 1 { return (g.gen_i64() % 1000) as f64 }
+        let m = (g.next_u64() >> 11) as f64 / 9007199254740992.0
+        let s = if g.bool() { 1.0 } else { -1.0 }
+        s * m * (g.size() as f64 + 1.0) * 10.0
+    }
+    fn shrink(&self) -> Vec[f64] {
+        let mut v: Vec[f64] = Vec.new()
+        if *self != 0.0 {
+            v.push(0.0)
+            let t = (*self as i64) as f64
+            if t != *self { v.push(t) }
+            if *self < 0.0 { v.push(-*self) }
+        }
+        v
+    }
+}
+impl Arbitrary for () {
+    fn arbitrary(g: &mut Gen) -> () { () }
+}
+
+impl[T: Arbitrary + Clone] Arbitrary for Vec[T] {
+    /// 長さは 0〜size
+    fn arbitrary(g: &mut Gen) -> Vec[T] {
+        let n = g.below(g.size() as u64 + 1) as usize
+        let mut v: Vec[T] = Vec.with_capacity(n)
+        for _ in 0..n { v.push(T.arbitrary(g)) }
+        v
+    }
+    /// 空・前半・後半・1要素ずつ除いたもの・要素を縮めたもの
+    fn shrink(&self) -> Vec[Vec[T]] {
+        let mut out: Vec[Vec[T]] = Vec.new()
+        let n = self.len()
+        if n == 0 { return out }
+        out.push(Vec.new())
+        if n > 1 {
+            out.push(Vec.from_slice(&self[0..n / 2]))
+            out.push(Vec.from_slice(&self[n / 2..n]))
+        }
+        let lim = if n < 32 { n } else { 32 }
+        for i in 0..lim {
+            let mut c: Vec[T] = Vec.with_capacity(n - 1)
+            for j in 0..n { if j != i { c.push(self[j].clone()) } }
+            out.push(c)
+        }
+        for i in 0..lim {
+            for s in self[i].shrink() {
+                let mut c = self.clone()
+                c[i] = s
+                out.push(c)
+            }
+        }
+        out
+    }
+}
+
+impl Arbitrary for String {
+    fn arbitrary(g: &mut Gen) -> String {
+        let n = g.below(g.size() as u64 + 1) as usize
+        let mut s = String.new()
+        for _ in 0..n { s.push(char.arbitrary(g)) }
+        s
+    }
+    fn shrink(&self) -> Vec[String] {
+        let cs: Vec[char] = self.chars().collect()
+        let mut out: Vec[String] = Vec.new()
+        for c in cs.shrink() {
+            let mut s = String.new()
+            for ch in c.iter() { s.push(*ch) }
+            out.push(s)
+        }
+        out
+    }
+}
+
+impl[T: Arbitrary + Clone] Arbitrary for Option[T] {
+    fn arbitrary(g: &mut Gen) -> Option[T] { if g.one_in(5) { None } else { Some(T.arbitrary(g)) } }
+    fn shrink(&self) -> Vec[Option[T]] {
+        let mut out: Vec[Option[T]] = Vec.new()
+        match self {
+            Some(x) => {
+                out.push(None)
+                for s in x.shrink() { out.push(Some(s)) }
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+impl[A: Arbitrary + Clone, B: Arbitrary + Clone] Arbitrary for (A, B) {
+    fn arbitrary(g: &mut Gen) -> (A, B) {
+        let a = A.arbitrary(g)
+        (a, B.arbitrary(g))
+    }
+    fn shrink(&self) -> Vec[(A, B)] {
+        let mut out: Vec[(A, B)] = Vec.new()
+        for a in self.0.shrink() { out.push((a, self.1.clone())) }
+        for b in self.1.shrink() { out.push((self.0.clone(), b)) }
+        out
+    }
+}
+
+impl[A: Arbitrary + Clone, B: Arbitrary + Clone, C: Arbitrary + Clone] Arbitrary for (A, B, C) {
+    fn arbitrary(g: &mut Gen) -> (A, B, C) {
+        let a = A.arbitrary(g)
+        let b = B.arbitrary(g)
+        (a, b, C.arbitrary(g))
+    }
+    fn shrink(&self) -> Vec[(A, B, C)] {
+        let mut out: Vec[(A, B, C)] = Vec.new()
+        for a in self.0.shrink() { out.push((a, self.1.clone(), self.2.clone())) }
+        for b in self.1.shrink() { out.push((self.0.clone(), b, self.2.clone())) }
+        for c in self.2.shrink() { out.push((self.0.clone(), self.1.clone(), c)) }
+        out
+    }
+}
+
+impl[A: Arbitrary + Clone, B: Arbitrary + Clone, C: Arbitrary + Clone, D: Arbitrary + Clone] Arbitrary for (A, B, C, D) {
+    fn arbitrary(g: &mut Gen) -> (A, B, C, D) {
+        let a = A.arbitrary(g)
+        let b = B.arbitrary(g)
+        let c = C.arbitrary(g)
+        (a, b, c, D.arbitrary(g))
+    }
+    fn shrink(&self) -> Vec[(A, B, C, D)] {
+        let mut out: Vec[(A, B, C, D)] = Vec.new()
+        for a in self.0.shrink() { out.push((a, self.1.clone(), self.2.clone(), self.3.clone())) }
+        for b in self.1.shrink() { out.push((self.0.clone(), b, self.2.clone(), self.3.clone())) }
+        for c in self.2.shrink() { out.push((self.0.clone(), self.1.clone(), c, self.3.clone())) }
+        for d in self.3.shrink() { out.push((self.0.clone(), self.1.clone(), self.2.clone(), d)) }
+        out
+    }
+}
+
+/// プロパティの戻り値。偽・Err を失敗とみなす
+pub trait Testable {
+    fn passed(self) -> bool
+}
+impl Testable for bool {
+    fn passed(self) -> bool { self }
+}
+impl Testable for () {
+    fn passed(self) -> bool { true }
+}
+impl[T, E] Testable for Result[T, E] {
+    fn passed(self) -> bool { self.is_ok() }
+}
+
+/// ケース数の既定値
+pub const DEFAULT_CASES: u32 = 100
+/// 縮める試行の上限
+const MAX_SHRINKS: u32 = 2000
+
+fn env_u64(name: &str) -> Option[u64] {
+    match std.env.var(name) {
+        Some(s) => s.trim().parse[u64]().ok(),
+        None => None,
+    }
+}
+
+/// FNV-1a（テスト名からシードを決める）
+fn name_seed(name: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64
+    for b in name.as_bytes().iter() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+/// 1ケースを子プロセスで実行し、失敗したら真（fork できなければこのプロセスで実行する）
+fn case_fails[T: Clone](prop: &dyn Fn(T) -> bool, v: &T) -> bool {
+    // SAFETY: 子は値の写しでプロパティを1回だけ呼び、後始末をせずに終了する。親は子を待つだけ
+    let pid = unsafe { std.sys.tsr_fork_quiet() }
+    if pid == 0 {
+        let ok = prop(v.clone())
+        unsafe { std.sys.tsr_exit_now(if ok { 0 } else { 1 }) }
+    }
+    if pid < 0 { return !prop(v.clone()) }
+    unsafe { std.sys.tsr_wait_status(pid) } != 0
+}
+
+/// 作り方・縮め方を関数で渡す汎用の検査。cases 回（環境変数 TSR_PROPTEST_CASES が優先）値を作ってプロパティを調べ、
+/// 失敗すれば反例を縮めて表示し、最小の反例でもう一度（このプロセスで）実行してパニックする
+pub fn forall_with[T: std.fmt.Debug + Clone](
+    name: &str,
+    cases: u32,
+    generate: &dyn Fn(&mut Gen) -> T,
+    shrink: &dyn Fn(&T) -> Vec[T],
+    prop: &dyn Fn(T) -> bool,
+) {
+    let n = match env_u64("TSR_PROPTEST_CASES") { Some(c) => c as u32, None => if cases == 0 { DEFAULT_CASES } else { cases } }
+    let seed = match env_u64("TSR_PROPTEST_SEED") { Some(s) => s, None => name_seed(name) }
+    let mut g = Gen.new(seed)
+    let mut i = 0u32
+    while i < n {
+        g.set_size(1 + (i as usize) * 99 / (if n > 1 { n as usize - 1 } else { 1 }))
+        let v = generate(&mut g)
+        if case_fails(prop, &v) {
+            // 縮める：失敗する候補が見つかる限り、最初のものへ移る
+            let mut cur = v
+            let mut steps = 0u32
+            let mut tries = 0u32
+            let mut progress = true
+            while progress && tries < MAX_SHRINKS {
+                progress = false
+                for c in shrink(&cur) {
+                    tries += 1
+                    if case_fails(prop, &c) {
+                        cur = c
+                        steps += 1
+                        progress = true
+                        break
+                    }
+                    if tries >= MAX_SHRINKS { break }
+                }
+            }
+            eprintln("property `{}` failed at case {} of {} (seed {})", name, i + 1, n, seed)
+            eprintln("minimal counterexample ({} shrinks): {:?}", steps, cur)
+            eprintln("rerun with TSR_PROPTEST_SEED={}", seed)
+            if prop(cur.clone()) {
+                panic("property failed in a child process but passed when rerun (it may depend on outside state)")
+            }
+            panic("property returned false or Err")
+        }
+        i += 1
+    }
+}
+
+/// Arbitrary の型について検査する（`@property` の展開先）
+pub fn forall[T: Arbitrary + std.fmt.Debug + Clone](name: &str, cases: u32, prop: &dyn Fn(T) -> bool) {
+    forall_with(name, cases, &|g: &mut Gen| T.arbitrary(g), &|v: &T| v.shrink(), prop)
+}
+
+pub fn forall1[A: Arbitrary + std.fmt.Debug + Clone, R: Testable](f: fn(A) -> R, name: &str, cases: u32) {
+    forall(name, cases, &|a: A| f(a).passed())
+}
+pub fn forall2[A: Arbitrary + std.fmt.Debug + Clone, B: Arbitrary + std.fmt.Debug + Clone, R: Testable](f: fn(A, B) -> R, name: &str, cases: u32) {
+    forall(name, cases, &|t: (A, B)| f(t.0, t.1).passed())
+}
+pub fn forall3[A: Arbitrary + std.fmt.Debug + Clone, B: Arbitrary + std.fmt.Debug + Clone, C: Arbitrary + std.fmt.Debug + Clone, R: Testable](
+    f: fn(A, B, C) -> R,
+    name: &str,
+    cases: u32,
+) {
+    forall(name, cases, &|t: (A, B, C)| f(t.0, t.1, t.2).passed())
+}
+pub fn forall4[
+    A: Arbitrary + std.fmt.Debug + Clone,
+    B: Arbitrary + std.fmt.Debug + Clone,
+    C: Arbitrary + std.fmt.Debug + Clone,
+    D: Arbitrary + std.fmt.Debug + Clone,
+    R: Testable,
+](f: fn(A, B, C, D) -> R, name: &str, cases: u32) {
+    forall(name, cases, &|t: (A, B, C, D)| f(t.0, t.1, t.2, t.3).passed())
+}

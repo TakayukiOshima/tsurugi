@@ -3,6 +3,7 @@ pub mod appmanifest;
 pub mod collect;
 pub mod alloc_hook;
 pub mod coroutine;
+pub mod testgen;
 pub mod debuginfo;
 pub mod ctx;
 pub mod derive;

@@ -57,10 +57,37 @@ void tsr_write(int32_t fd, const uint8_t *p, size_t len) {
     }
 }
 
+/* プロパティテストの子プロセス（tsr_fork_quiet）では、パニックをコアダンプなしの終了にする */
+static int g_quiet_child;
+
 __attribute__((noreturn)) void tsr_abort(void) {
     fflush(stdout);
+    if (g_quiet_child) _exit(101);
     abort();
 }
+
+int64_t tsr_fork_quiet(void) {
+    fflush(NULL);
+    pid_t p = fork();
+    if (p == 0) {
+        g_quiet_child = 1;
+        int fd = open("/dev/null", O_WRONLY);
+        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+    }
+    return (int64_t)p;
+}
+
+int32_t tsr_wait_status(int64_t pid) {
+    int st;
+    while (waitpid((pid_t)pid, &st, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(st)) return WEXITSTATUS(st);
+    if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+    return -1;
+}
+
+__attribute__((noreturn)) void tsr_exit_now(int32_t code) { _exit(code); }
 
 __attribute__((noreturn)) void tsr_exit(int32_t code) {
     exit(code);

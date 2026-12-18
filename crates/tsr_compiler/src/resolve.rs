@@ -24,6 +24,7 @@ pub enum Ns {
 
 impl Tcx {
     pub fn load_packages(&mut self, pkgs: Vec<SourcePackage>) {
+        let npkgs = pkgs.len();
         for (pi, pkg) in pkgs.into_iter().enumerate() {
             let pi = pi as u32;
             let mut files = pkg.files;
@@ -36,7 +37,8 @@ impl Tcx {
                 self.roots.insert("core".into(), root);
                 self.roots.insert("alloc".into(), root);
             }
-            for (path, file, ast) in files {
+            let is_root_pkg = pi as usize + 1 == npkgs;
+            for (path, file, mut ast) in files {
                 // モジュール階層を作る（ファイルの配置がそのまま階層になる）
                 let mut m = root;
                 for (i, seg) in path.iter().enumerate() {
@@ -58,7 +60,20 @@ impl Tcx {
                 if let Some(md) = self.mods.get_mut(&m) {
                     md.file = file;
                 }
+                // @property（テストのビルドの根のパッケージだけ）：元の関数を改名し、@test の呼出し口を生成する
+                let props = if self.opts.test_mode && is_root_pkg {
+                    let mut mp = vec![pkg.name.clone()];
+                    mp.extend(path.iter().cloned());
+                    crate::testgen::expand_properties(self, &mut ast.items, &mp.join("."))
+                } else {
+                    String::new()
+                };
                 self.collect_items(m, &ast.items, pi);
+                if !props.is_empty() {
+                    let fid = self.sm.add_as(format!("<property:{}>", self.sm.file(file).path), format!("<property:{}>", self.sm.file(file).loc_path), props.clone(), false);
+                    let past = tsr_syntax::parse_file(&props, fid, &self.diags);
+                    self.collect_items(m, &past.items, pi);
+                }
                 // @derive の展開（生成コードは通常の型検査・借用検査を通る）
                 let generated = derive::expand_derives(self, &ast.items, file);
                 if !generated.is_empty() {

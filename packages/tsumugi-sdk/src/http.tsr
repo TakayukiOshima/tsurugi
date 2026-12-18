@@ -2,7 +2,7 @@
 //! 前の応答の Alt-Svc で HTTP/3 が使えると分かったサーバには、次から HTTP/3 で送る。`Response.version` で分かる）。転送は 5 回までたどる（https から http へは移らない）。
 //! 宛先の名前は `@permission(net(host = "…"))` に書いたものだけ（Kura では転送先も親が検査する）
 //!
-//! ```
+//! ```no_run
 //! let r = tsumugi_sdk.http.get("https://example.com/")?
 //! println("{} {}", r.status, r.text())
 //! ```

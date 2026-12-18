@@ -317,3 +317,47 @@ fn debuginfo() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// tsr test：プロパティベーステスト（@property、反例の縮小）・ドキュメント内テスト・@should_panic（T-09）
+#[test]
+fn testing() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/testing");
+    for backend in ["--backend=fast", "--backend=llvm"] {
+        let dir = std::env::temp_dir().join(format!("tsr-testing-{}-{}", std::process::id(), &backend[10..]));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::copy(src.join("Tsurugi.toml"), dir.join("Tsurugi.toml")).unwrap();
+        std::fs::copy(src.join("src/lib.tsr"), dir.join("src/lib.tsr")).unwrap();
+        let o = tsr().arg("test").arg(backend).current_dir(&dir).env_remove("TSR_PROPTEST_SEED").env_remove("TSR_PROPTEST_CASES").output().unwrap();
+        let text = output_text(&o);
+        assert_eq!(o.status.code(), Some(101), "{}:\n{}", backend, text);
+        for want in [
+            "running 13 test(s)",
+            "test testing_demo.panics_ok ... ok",
+            "test testing_demo.does_not_panic ... FAILED",
+            "test did not panic as expected (@should_panic)",
+            "test testing_demo.add_commutes ... ok",
+            "test testing_demo.sorted_is_sorted ... ok",
+            "test testing_demo.rev_rev ... ok",
+            "test testing_demo.below_fifty ... FAILED",
+            "minimal counterexample (2 shrinks): 50\n",
+            "test testing_demo.short_vec ... FAILED",
+            "): [0, 0, 0]\n",
+            "assertion failed: v.len() < 3",
+            "test testing_demo.module (doc, line 4) ... ok",
+            "test testing_demo.add (doc, line 10) ... ok",
+            "test testing_demo.add (doc, line 17) ... ok",
+            "test testing_demo.twice (doc, line 27) ... ok",
+            "test testing_demo.twice (doc, line 34) ... ok",
+            "test testing_demo.bump (doc, line 55) ... ok",
+            "test result: FAILED. 10 passed; 3 failed",
+        ] {
+            assert!(text.contains(want), "{}: output lacks `{}`:\n{}", backend, want, text);
+        }
+        // シードを変えても同じ最小の反例に縮む
+        let o = tsr().arg("test").arg(backend).arg("below_fifty").current_dir(&dir).env("TSR_PROPTEST_SEED", "12345").output().unwrap();
+        let text = output_text(&o);
+        assert!(text.contains("(seed 12345)") && text.contains("): 50\n"), "{}:\n{}", backend, text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,6 +1,6 @@
 //! WebSocket（net 権限）：ws と wss（TLS 1.3、証明書を確かめる）。宛先の名前は `@permission(net(host = "…"))` に書いたものだけ
 //!
-//! ```
+//! ```no_run
 //! let mut ws = tsumugi_sdk.websocket.connect("wss://example.com/chat")?
 //! ws.send_text("こんにちは")
 //! match ws.recv(10000) { tsumugi_sdk.websocket.WsEvent.Text(t) => println("{}", t), _ => {} }

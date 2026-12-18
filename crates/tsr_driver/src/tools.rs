@@ -120,7 +120,7 @@ pub fn doc(f: &Flags) -> ExitCode {
         let entry = by_pkg.entry(pkg.name.clone()).or_default().entry(module).or_default();
         let _ = writeln!(entry, "### `{}`\n\n```tsurugi\n{}\n```\n", tcx.def_name(d), sig);
         if !def.doc.is_empty() {
-            let _ = writeln!(entry, "{}\n", def.doc.trim());
+            let _ = writeln!(entry, "{}\n", crate::doctest::strip_hidden(def.doc.trim()).trim_end());
         }
     }
     let out_dir = match &m {

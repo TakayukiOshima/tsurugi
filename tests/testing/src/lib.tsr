@@ -1,0 +1,102 @@
+// tsr test のプロパティベーステスト・ドキュメント内テスト・@should_panic の試験（suite.rs の testing）
+//! 小さな計算のライブラリ
+//!
+//! ```
+//! assert_eq(testing_demo.add(1, 1), 2)
+//! ```
+
+/// 2つの数を足す
+///
+/// ```tsurugi
+/// let x = add(2, 3)
+/// assert_eq(x, 5)
+/// ```
+///
+/// 隠した準備の行と、項目を含む例：
+///
+/// ```
+/// # let base = 10
+/// struct Pair { a: i32, b: i32 }
+/// fn sum(p: Pair) -> i32 { add(p.a, p.b) }
+/// assert_eq(sum(Pair { a: base, b: 2 }), 12)
+/// ```
+pub fn add(a: i32, b: i32) -> i32 { a.wrapping_add(b) }
+
+/// main を持つ例
+///
+/// ```
+/// fn main() {
+///     println("{}", twice(4))
+///     assert_eq(twice(4), 8)
+/// }
+/// ```
+///
+/// ```should_panic
+/// checked_div(1, 0)
+/// ```
+///
+/// ```no_run
+/// loop {}
+/// ```
+///
+/// ```text
+/// これはコードではない
+/// ```
+///
+/// ```ignore
+/// does_not_compile(
+/// ```
+pub fn twice(x: i32) -> i32 { x * 2 }
+
+/// 0 で割るとパニックする
+pub fn checked_div(a: i32, b: i32) -> i32 { if b == 0 { panic("division by zero") } else { a / b } }
+
+impl Counter {
+    /// ```
+    /// let mut c = Counter.new()
+    /// c.bump()
+    /// assert_eq(c.get(), 1)
+    /// ```
+    pub fn bump(&mut self) { self.n += 1 }
+}
+
+pub struct Counter { n: i32 }
+impl Counter {
+    pub fn new() -> Counter { Counter { n: 0 } }
+    pub fn get(&self) -> i32 { self.n }
+}
+
+@property
+fn add_commutes(a: i32, b: i32) -> bool { add(a, b) == add(b, a) }
+
+@property(cases = 300)
+fn sorted_is_sorted(v: Vec[i64]) -> Result[(), String] {
+    let mut s = v.clone()
+    s.sort()
+    for i in 1..s.len() { if s[i - 1] > s[i] { return Err(format("not sorted at {i}")) } }
+    Ok(())
+}
+
+@property
+fn rev_rev(v: Vec[String], o: Option[char], t: (u8, bool), x: f64) -> bool {
+    let mut r = v.clone()
+    r.reverse()
+    r.reverse()
+    r == v && x == x
+}
+
+// わざと失敗するプロパティ（最小の反例は 50）
+@property
+fn below_fifty(a: u32) -> bool { a < 50 }
+
+// パニックするプロパティも縮める（最小の反例は長さ 3）
+@property
+fn short_vec(v: Vec[u16]) { assert(v.len() < 3) }
+
+@test
+@should_panic
+fn panics_ok() { checked_div(1, 0) }
+
+@test
+@should_panic
+fn does_not_panic() { assert_eq(add(1, 2), 3) }
