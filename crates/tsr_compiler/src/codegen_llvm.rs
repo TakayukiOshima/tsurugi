@@ -43,6 +43,8 @@ pub struct LlvmGen<'a> {
     glue_needed: HashSet<Ty>,
     defined: HashSet<String>,
     vtables: HashMap<(Ty, Ty), String>,
+    /// DWARF デバッグ情報（デバッグビルドのみ。debuginfo.rs）
+    dbg: Option<crate::debuginfo::DebugInfo>,
 }
 
 fn llvm_bytes(b: &[u8]) -> String {
@@ -97,6 +99,11 @@ impl<'a> LlvmGen<'a> {
             glue_needed: HashSet::new(),
             vtables: HashMap::new(),
             defined: HashSet::new(),
+            dbg: if !tcx.opts.release && !tcx.opts.target_triple.contains("windows") && std::env::var("TSR_DEBUGINFO").map(|v| v != "0").unwrap_or(true) {
+                Some(Default::default())
+            } else {
+                None
+            },
         }
     }
 
@@ -506,6 +513,9 @@ impl<'a> LlvmGen<'a> {
         out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
         out.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
+        if self.dbg.is_some() {
+            out.push_str("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n");
+        }
         if !self.bare() {
             out.push_str("declare void @tsr_panic_bounds(i64, i64, ptr, i64) noreturn nounwind cold\n");
             out.push_str("declare void @tsr_panic_msg(ptr, i64, ptr, i64) noreturn nounwind cold\n");
@@ -518,6 +528,9 @@ impl<'a> LlvmGen<'a> {
             out.push_str("\nattributes #0 = { nounwind \"no-stack-arg-probe\" }\n");
         } else {
             out.push_str("\nattributes #0 = { nounwind }\n");
+        }
+        if let Some(d) = &self.dbg {
+            out.push_str(&d.finish());
         }
         out
     }
@@ -544,13 +557,19 @@ struct FnCx<'g, 'a> {
     cold: HashSet<BB>,
     /// 入口でスレッドごとの溢れの印（@tsr.sum_flag）の場所を入れる局所変数（再帰の和の速い版）
     tls_flag: Option<Local>,
+    /// デバッグ情報：DISubprogram、元のファイル番号と DIFile、いまの位置、位置の重複を避ける表
+    dbg_sp: Option<u32>,
+    dbg_src: u32,
+    dbg_file: u32,
+    dbg_loc: Option<u32>,
+    dbg_locs: HashMap<(u32, u32), u32>,
 }
 
 impl<'g, 'a> FnCx<'g, 'a> {
     fn new(g: &'g mut LlvmGen<'a>, inst: Instance, body: Rc<Body>) -> Self {
         let local_tys = body.locals.iter().map(|l| mono_ty(g.tcx, &l.ty, &inst.substs)).collect();
         let no_overflow = if g.tcx.opts.overflow_checks { crate::mir::counter_checks(&body) } else { Default::default() };
-        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false, no_overflow, unchecked: false, sym_override: None, self_sym: None, cold: HashSet::new(), tls_flag: None }
+        FnCx { g, inst, body, code: String::new(), allocas: String::new(), n: 0, locals: vec![], local_tys, sret: false, no_overflow, unchecked: false, sym_override: None, self_sym: None, cold: HashSet::new(), tls_flag: None, dbg_sp: None, dbg_src: 0, dbg_file: 0, dbg_loc: None, dbg_locs: HashMap::new() }
     }
     fn tcx(&self) -> &'a Tcx {
         self.g.tcx
@@ -562,7 +581,84 @@ impl<'g, 'a> FnCx<'g, 'a> {
     fn emit(&mut self, s: &str) {
         self.code.push_str("  ");
         self.code.push_str(s);
+        if let Some(l) = self.dbg_loc {
+            let _ = write!(self.code, ", !dbg !{}", l);
+        }
         self.code.push('\n');
+    }
+    /// 行・列の DILocation（同じ関数の中では同じ位置を使い回す）
+    fn dbg_location(&mut self, line: u32, col: u32) -> Option<u32> {
+        let sp = self.dbg_sp?;
+        if let Some(&l) = self.dbg_locs.get(&(line, col)) {
+            return Some(l);
+        }
+        let l = self.g.dbg.as_mut()?.location(line, col, sp);
+        self.dbg_locs.insert((line, col), l);
+        Some(l)
+    }
+    /// これから生成する命令の位置（関数と同じファイルの位置だけを使う）
+    fn set_loc(&mut self, span: tsr_diag::Span) {
+        if self.dbg_sp.is_none() || span.is_dummy() || span.file != self.dbg_src {
+            return;
+        }
+        let (l, c) = self.tcx().sm.file(span.file).line_col(span.lo);
+        if let Some(x) = self.dbg_location(l as u32, c as u32) {
+            self.dbg_loc = Some(x);
+        }
+    }
+    /// 関数の DISubprogram を作り、入口の位置を決める
+    fn dbg_begin(&mut self) {
+        if self.g.dbg.is_none() || self.body.span.is_dummy() {
+            return;
+        }
+        let tcx = self.tcx();
+        let span = self.body.span;
+        let (line, col) = tcx.sm.file(span.file).line_col(span.lo);
+        let sym = match &self.sym_override {
+            Some(s) => s.clone(),
+            None => self.g.fn_sym(&self.inst),
+        };
+        let linkage = sym.trim_start_matches('@').trim_matches('"').to_string();
+        let name = match &self.inst.kind {
+            InstKind::Item(d) if self.body.kind == crate::mir::BodyKind::Fn => tcx.def(*d).name.clone(),
+            _ => linkage.clone(),
+        };
+        let g = &mut *self.g;
+        let d = g.dbg.as_mut().unwrap();
+        let file = d.file(tcx, span.file);
+        let sp = d.subprogram(&name, file, line as u32);
+        self.dbg_sp = Some(sp);
+        self.dbg_src = span.file;
+        self.dbg_file = file;
+        self.dbg_loc = self.dbg_location(line as u32, col as u32);
+    }
+    /// 利用者が書いた変数・引数の DILocalVariable と llvm.dbg.declare
+    fn dbg_declare_locals(&mut self) {
+        let Some(sp) = self.dbg_sp else { return };
+        let body = self.body.clone();
+        for (i, ld) in body.locals.iter().enumerate() {
+            let Some(name) = &ld.name else { continue };
+            if !ld.is_user || ld.span.is_dummy() || ld.span.file != self.dbg_src || name.starts_with("__") {
+                continue;
+            }
+            let t = self.local_tys[i].clone();
+            if self.layout(&t).is_zst() {
+                continue;
+            }
+            let (line, col) = self.tcx().sm.file(ld.span.file).line_col(ld.span.lo);
+            let arg = if i >= 1 && i <= body.arg_count { Some(i as u32) } else { None };
+            let tcx = self.tcx();
+            let file = self.dbg_file;
+            let var = {
+                let g = &mut *self.g;
+                let d = g.dbg.as_mut().unwrap();
+                let ty = d.ty(tcx, &g.lcx, &t);
+                d.variable(name, arg, sp, file, line as u32, ty)
+            };
+            let Some(loc) = self.dbg_location(line as u32, col as u32) else { continue };
+            let ptr = self.locals[i].clone();
+            let _ = writeln!(self.code, "  call void @llvm.dbg.declare(metadata ptr {}, metadata !{}, metadata !DIExpression()), !dbg !{}", ptr, var, loc);
+        }
     }
     fn layout(&self, t: &Ty) -> Rc<Layout> {
         self.g.layout(t)
@@ -646,6 +742,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 self.locals.push(p);
             }
         }
+        self.dbg_begin();
+        self.dbg_declare_locals();
+        // 引数の保存は前置き（prologue）に含める：位置を付けないので、関数の入口で止めると引数は保存済み
+        let entry_loc = self.dbg_loc.take();
         for (a, ty) in arg_inits {
             if let Some(ty) = ty {
                 let t = self.local_tys[a].clone();
@@ -660,6 +760,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             let ptr = self.locals[l as usize].clone();
             self.store(Prim::Ptr, "@tsr.sum_flag", &ptr);
         }
+        self.dbg_loc = entry_loc;
         let linkage = if let InstKind::Item(d) = &self.inst.kind {
             if self.tcx().def(*d).has_attr("export") {
                 ""
@@ -673,13 +774,16 @@ impl<'g, 'a> FnCx<'g, 'a> {
             Some(s) => (s.clone(), "internal "),
             None => (self.g.fn_sym(&self.inst), linkage),
         };
-        let header = format!("define {}{} {}({}) unnamed_addr #0 {{\n", linkage, ret_llvm, sym, params.join(", "));
+        let dbg_attr = self.dbg_sp.map(|s| format!(" !dbg !{}", s)).unwrap_or_default();
+        let header = format!("define {}{} {}({}) unnamed_addr #0{} {{\n", linkage, ret_llvm, sym, params.join(", "), dbg_attr);
         self.code.push_str("  br label %bb0\n");
         for (bi, blk) in body.blocks.iter().enumerate() {
             let _ = writeln!(self.code, "bb{}:", bi);
             for st in &blk.stmts {
+                self.set_loc(st.span);
                 self.stmt(st);
             }
+            self.set_loc(blk.term().span);
             self.term(blk.term());
         }
         let full = format!("{}entry:\n{}{}}}\n\n", header, std::mem::take(&mut self.allocas), std::mem::take(&mut self.code));

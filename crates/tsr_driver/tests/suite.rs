@@ -257,3 +257,63 @@ fn release_build_is_deterministic() {
     assert!(irs[0] == irs[1] && irs[1] == irs[2], "LLVM IR differs between identical release builds");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// デバッグ情報（T-07）：LLVM のデバッグビルドを gdb で動かし、行に止めて変数・引数・型を読めることを確かめる。
+/// gdb がなければ飛ばす
+#[test]
+fn debuginfo() {
+    if Command::new("gdb").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("gdb not found; debuginfo test skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("tsr-dbg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/debuginfo/main.tsr");
+    std::fs::copy(&src, dir.join("main.tsr")).unwrap();
+    let o = tsr().arg("build").arg("--backend=llvm").arg("main.tsr").current_dir(&dir).output().unwrap();
+    assert!(o.status.success(), "build failed:\n{}", output_text(&o));
+    let cmds = [
+        "break main.tsr:28",
+        "break area",
+        "break opt",
+        "run",
+        "info args",
+        "print *s",
+        "continue",
+        "info locals",
+        "print p.x + p.y",
+        "continue",
+        "info args",
+        "continue",
+        "info args",
+        "bt",
+    ];
+    let mut g = Command::new("gdb");
+    g.arg("-q").arg("-batch").arg("-nx");
+    for c in cmds {
+        g.arg("-ex").arg(c);
+    }
+    let out = g.arg("./main").current_dir(&dir).output().unwrap();
+    let text = output_text(&out);
+    for want in [
+        "area (s=",
+        "scale=2",
+        "Shape.Rect{w: 5, h: 6}",
+        "p = Point {x: 3, y: -4}",
+        "name = \"tsurugi\"",
+        "arr = [1, 2, 3, 4]",
+        "t = (7, true, 122 'z')",
+        "v = Vec[u32] {ptr: ",
+        "$2 = -1",
+        "o = Option[&Point].Some(",
+        "r = Result[u32, String].Err(String {vec: Vec[u8] {",
+        "w = Wrap (9, -1)",
+        "o = Option[&Point].None",
+        "r = Result[u32, String].Ok(1)",
+        "in more () at main.tsr:",
+    ] {
+        assert!(text.contains(want), "gdb output lacks `{}`:\n{}", want, text);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

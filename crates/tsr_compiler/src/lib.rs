@@ -2,6 +2,7 @@
 pub mod appmanifest;
 pub mod collect;
 pub mod coroutine;
+pub mod debuginfo;
 pub mod ctx;
 pub mod derive;
 pub mod dynobj;

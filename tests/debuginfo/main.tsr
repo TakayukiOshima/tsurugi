@@ -1,0 +1,45 @@
+// T-07：LLVM のデバッグビルドの DWARF を gdb で確かめる（crates/tsr_driver/tests/suite.rs の debuginfo）
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Shape {
+    Circle(f64)
+    Rect { w: u32, h: u32 }
+}
+
+fn area(s: &Shape, scale: f64) -> f64 {
+    let base = match s {
+        Shape.Circle(r) => 3.0 * *r * *r
+        Shape.Rect { w, h } => (*w * *h) as f64
+    }
+    base * scale
+}
+
+fn main() {
+    let p = Point { x: 3, y: -4 }
+    let name = "tsurugi"
+    let v: Vec[u32] = Vec.from([10u32, 20, 30])
+    let arr = [1u8, 2, 3, 4]
+    let t = (7u16, true, 'z')
+    let s = Shape.Rect { w: 5, h: 6 }
+    let a = area(&s, 2.0)
+    println("{} {} {} {} {} {}", p.x + p.y, name, v.len(), arr[2], t.0, a)
+    more()
+}
+
+struct Wrap(u32, i8)
+
+fn opt(o: Option[&Point], r: Result[u32, String], w: Wrap) -> u32 {
+    let n = match o { Some(p) => p.x as u32, None => 0 }
+    n + w.0
+}
+
+fn more() {
+    let p = Point { x: 1, y: 2 }
+    let r: Result[u32, String] = Err(String.from("bad"))
+    let k = opt(Some(&p), r, Wrap(9, -1))
+    let none = opt(None, Ok(1), Wrap(2, 3))
+    println("{} {}", k, none)
+}
