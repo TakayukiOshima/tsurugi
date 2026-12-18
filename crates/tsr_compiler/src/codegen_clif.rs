@@ -13,7 +13,6 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{self, types, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind, TrapCode, Type, Value};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
@@ -41,6 +40,13 @@ enum V {
 }
 
 #[derive(Clone)]
+struct Pending {
+    fid: FuncId,
+    func: ir::Function,
+    what: String,
+}
+
+#[derive(Clone)]
 struct PRef {
     ptr: Value,
     meta: Option<Value>,
@@ -57,7 +63,9 @@ pub struct ClifGen<'a> {
     const_datas: HashMap<*const ConstAlloc, DataId>,
     static_datas: HashMap<DefId, DataId>,
     vtables: HashMap<(Ty, Ty), DataId>,
-    ndata: u32,
+    data_names: HashSet<String>,
+    isa: cranelift_codegen::isa::OwnedTargetIsa,
+    pending: Vec<Pending>,
     defined: HashSet<String>,
     glue_needed: Vec<Ty>,
     glue_done: HashSet<Ty>,
@@ -75,7 +83,7 @@ impl<'a> ClifGen<'a> {
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))
             .map_err(|e| e.to_string())?;
-        let ob = ObjectBuilder::new(isa, "tsurugi", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
+        let ob = ObjectBuilder::new(isa.clone(), "tsurugi", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
         Ok(ClifGen {
             tcx,
             lcx: LayoutCx::default(),
@@ -85,13 +93,32 @@ impl<'a> ClifGen<'a> {
             const_datas: HashMap::new(),
             static_datas: HashMap::new(),
             vtables: HashMap::new(),
-            ndata: 0,
+            data_names: HashSet::new(),
+            isa,
+            pending: vec![],
             defined: HashSet::new(),
             glue_needed: vec![],
             glue_done: HashSet::new(),
             errors: vec![],
             fctx: FunctionBuilderContext::new(),
         })
+    }
+
+    /// データの名前を内容から決める（増分コンパイル：関係のない変更で名前がずれて、関数の IR が変わらないように）
+    fn stable_name(&mut self, prefix: &str, content: &[u8]) -> String {
+        let h = crate::incr::hash_hex(content);
+        let mut name = format!("{}.{}", prefix, &h[..16]);
+        let mut n = 1;
+        while !self.data_names.insert(name.clone()) {
+            name = format!("{}.{}.{}", prefix, &h[..16], n);
+            n += 1;
+        }
+        name
+    }
+
+    /// 生成した関数をコンパイル待ちに置く（実際のコンパイルは compile_pending で、キャッシュと並列化を使う）
+    fn define(&mut self, fid: FuncId, func: ir::Function, what: String) {
+        self.pending.push(Pending { fid, func, what });
     }
 
     fn layout(&self, t: &Ty) -> Rc<Layout> {
@@ -218,8 +245,7 @@ impl<'a> ClifGen<'a> {
         if let Some(d) = self.datas.get(b) {
             return *d;
         }
-        let name = format!(".tsr.str.{}", self.ndata);
-        self.ndata += 1;
+        let name = self.stable_name(".tsr.str", b);
         let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
         let mut desc = DataDescription::new();
         desc.define(b.to_vec().into_boxed_slice());
@@ -233,8 +259,7 @@ impl<'a> ClifGen<'a> {
         if let Some(d) = self.const_datas.get(&key) {
             return *d;
         }
-        let name = format!(".tsr.const.{}", self.ndata);
-        self.ndata += 1;
+        let name = self.stable_name(".tsr.const", &a.bytes);
         let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
         self.const_datas.insert(key, id);
         let mut desc = DataDescription::new();
@@ -259,8 +284,8 @@ impl<'a> ClifGen<'a> {
         if let Some(d) = self.vtables.get(&key) {
             return *d;
         }
-        let name = format!(".tsr.vtable.{}", self.ndata);
-        self.ndata += 1;
+        let vkey = format!("{}|{}", self.tcx.ty_str(concrete), self.tcx.ty_str(dyn_ty));
+        let name = self.stable_name(".tsr.vtable", vkey.as_bytes());
         let id = self.module.declare_data(&name, Linkage::Local, false, false).unwrap();
         self.vtables.insert(key, id);
         let methods = self.tcx.vtable_methods(concrete, dyn_ty);
@@ -332,10 +357,7 @@ impl<'a> ClifGen<'a> {
             fx.b.finalize(cfg);
         }
         self.fctx = fctx;
-        let mut ctx = Context::for_function(func);
-        if let Err(e) = self.module.define_function(fid, &mut ctx) {
-            self.errors.push(format!("cranelift: failed to compile `{}`: {:?}", name, e));
-        }
+        self.define(fid, func, format!("`{}`", name));
     }
 
     fn gen_glue(&mut self, t: &Ty) {
@@ -421,10 +443,7 @@ impl<'a> ClifGen<'a> {
             b.finalize(cfg);
         }
         self.fctx = fctx;
-        let mut ctx = Context::for_function(func);
-        if let Err(e) = self.module.define_function(fid, &mut ctx) {
-            self.errors.push(format!("cranelift: drop glue: {:?}", e));
-        }
+        self.define(fid, func, "drop glue".to_string());
     }
 
     /// tsr_main とパニック処理の入口
@@ -519,10 +538,7 @@ impl<'a> ClifGen<'a> {
             let cfg = self.module.target_config();
             b.finalize(cfg);
         }
-        let mut ctx = Context::for_function(func);
-        if let Err(e) = self.module.define_function(fid, &mut ctx) {
-            self.errors.push(format!("cranelift: entry: {:?}", e));
-        }
+        self.define(fid, func, "entry".to_string());
         // tsr_rt_panic(msg, len, loc, loclen)
         if let Some(p) = self.tcx.lang("panic_impl") {
             let pi = Instance::item(p, empty_substs());
@@ -554,12 +570,95 @@ impl<'a> ClifGen<'a> {
                 let cfg = self.module.target_config();
                 b.finalize(cfg);
             }
-            let mut ctx = Context::for_function(func);
-            if let Err(e) = self.module.define_function(fid, &mut ctx) {
-                self.errors.push(format!("cranelift: panic entry: {:?}", e));
-            }
+            self.define(fid, func, "panic entry".to_string());
         }
         self.fctx = fctx;
+    }
+
+    /// 待ちの関数をコンパイルしてモジュールに置く（§15.4.1）。
+    /// キャッシュに同じ IR の機械語があれば使い回し、残りは複数のスレッドで並列にコンパイルする。
+    /// モジュールへは元の順番で置くので、使い回しても並列にしても同じオブジェクトファイルになる
+    fn compile_pending(&mut self, mut cache: Option<&mut crate::incr::CodeCache>) {
+        let pending = std::mem::take(&mut self.pending);
+        let n = pending.len();
+        let keys: Vec<Option<[u8; 32]>> = match cache.as_deref_mut() {
+            Some(c) => {
+                c.set_salt(format!("tsr {} incr1 {} {} {:?}", env!("CARGO_PKG_VERSION"), self.isa.triple(), self.isa.flags(), self.isa.isa_flags().iter().map(|v| v.to_string()).collect::<Vec<_>>()));
+                // 鍵（IR の表示と SHA-256）も関数ごとに独立なので、スレッドに分けて求める
+                let decls = self.module.declarations();
+                let c: &crate::incr::CodeCache = c;
+                let threads = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).min(n.div_ceil(64)).max(1);
+                let chunk = n.div_ceil(threads).max(1);
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = pending.chunks(chunk).map(|ps| sc.spawn(move || ps.iter().map(|p| Some(c.key(decls, &p.func))).collect::<Vec<_>>())).collect();
+                    hs.into_iter().flat_map(|h| h.join().expect("key thread panicked")).collect()
+                })
+            }
+            None => vec![None; n],
+        };
+        let mut results: Vec<Option<Result<crate::incr::Compiled, String>>> = (0..n).map(|_| None).collect();
+        if let Some(c) = cache.as_deref_mut() {
+            let decls = self.module.declarations();
+            for i in 0..n {
+                if let Some(k) = &keys[i] {
+                    if let Some(hit) = c.lookup(k, &pending[i].func, pending[i].fid, decls) {
+                        results[i] = Some(Ok(hit));
+                    }
+                }
+            }
+        }
+        let todo: Vec<usize> = (0..n).filter(|i| results[*i].is_none()).collect();
+        let jobs = std::env::var("TSR_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|j| *j > 0).unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1));
+        let jobs = jobs.min(todo.len().div_ceil(16)).max(1);
+        let isa = &*self.isa;
+        let compile_one = |p: &Pending| -> Result<crate::incr::Compiled, String> {
+            let mut ctx = cranelift_codegen::Context::for_function(p.func.clone());
+            let mut cp = cranelift_codegen::control::ControlPlane::default();
+            if let Err(e) = ctx.compile(isa, &mut cp) {
+                return Err(format!("cranelift: failed to compile {}: {:?}", p.what, e.inner));
+            }
+            let code = ctx.compiled_code().expect("compiled");
+            let relocs = code.buffer.relocs().iter().map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, p.fid)).collect();
+            Ok(crate::incr::Compiled { align: code.buffer.min_alignment as u64, bytes: code.buffer.data().to_vec(), relocs })
+        };
+        let compiled: Vec<(usize, Result<crate::incr::Compiled, String>)> = if jobs <= 1 {
+            todo.iter().map(|&i| (i, compile_one(&pending[i]))).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let parts: Vec<Vec<(usize, Result<crate::incr::Compiled, String>)>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..jobs)
+                    .map(|_| {
+                        sc.spawn(|| {
+                            let mut out = vec![];
+                            loop {
+                                let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&i) = todo.get(t) else { break };
+                                out.push((i, compile_one(&pending[i])));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().expect("codegen thread panicked")).collect()
+            });
+            parts.into_iter().flatten().collect()
+        };
+        for (i, r) in compiled {
+            if let (Some(c), Ok(code), Some(k)) = (cache.as_deref_mut(), &r, &keys[i]) {
+                c.insert(*k, code, pending[i].fid, self.module.declarations());
+            }
+            results[i] = Some(r);
+        }
+        for (p, r) in pending.iter().zip(results) {
+            match r.expect("every pending function is compiled or reused") {
+                Ok(c) => {
+                    if let Err(e) = self.module.define_function_bytes(p.fid, c.align, &c.bytes, &c.relocs) {
+                        self.errors.push(format!("cranelift: failed to define {}: {:?}", p.what, e));
+                    }
+                }
+                Err(e) => self.errors.push(e),
+            }
+        }
     }
 
     fn finish_glues(&mut self) {
@@ -1863,7 +1962,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
 }
 
 /// オブジェクトファイルを生成する
-pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind) -> Result<Vec<u8>, String> {
+/// `cache` を渡すと、前回のビルドと IR が同じ関数はコンパイルせずに機械語を使い回す（増分コンパイル）
+pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind, cache: Option<&mut crate::incr::CodeCache>) -> Result<Vec<u8>, String> {
     let mut g = ClifGen::new(tcx)?;
     let mut roots = vec![];
     let mut main = None;
@@ -1903,6 +2003,7 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind) -> Result<Vec<u8>, String>
     }
     g.gen_entry(main.as_ref(), report.as_ref(), &tests);
     g.finish_glues();
+    g.compile_pending(cache);
     if !g.errors.is_empty() || tcx.diags.has_errors() {
         return Err(g.errors.join("\n"));
     }

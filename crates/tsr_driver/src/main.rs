@@ -1,6 +1,7 @@
 //! tsr コマンド（基本設計書 11.1）
 mod build;
 mod doctest;
+mod fingerprint;
 mod fast;
 mod fmt_cmd;
 mod lsp;

@@ -439,9 +439,15 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
     let (link_libs, link_search) = m.map(|m| (m.native_link.clone(), m.native_search.clone())).unwrap_or_default();
     if backend == "fast" {
         // 高速バックエンド（Cranelift）：デバッグビルドの既定
-        match crate::fast::build(tcx, kind, &exe, &work, &link_libs, &link_search, f.static_link) {
-            Ok(()) => {
+        // 増分コンパイル（§15.4.1）：プロジェクトのビルドでは関数ごとの機械語を target/<profile>/incremental に残す
+        let incremental = m.is_some() && std::env::var("TSR_INCREMENTAL").map(|v| v != "0").unwrap_or(true);
+        let cache = incremental.then(|| work.join("incremental").join(if matches!(kind, tsr_compiler::BuildKind::Test) { "clif-test.bin" } else { "clif-bin.bin" }));
+        match crate::fast::build(tcx, kind, &exe, &work, &link_libs, &link_search, f.static_link, cache.as_deref()) {
+            Ok(stats) => {
                 if f.timings {
+                    if !stats.is_empty() {
+                        info(&format!("incremental: {}", stats));
+                    }
                     info(&format!("codegen+link (cranelift): {:?}", start.elapsed()));
                 }
                 return Ok(exe);
@@ -507,6 +513,29 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
         }
         "build" | "run" => {
             let started = std::time::Instant::now();
+            // 増分コンパイル（§15.4.1）：入力が前回と同じなら、ビルドを丸ごと省く
+            let fp_args: Vec<String> = rest.iter().take_while(|a| a.as_str() != "--").filter(|a| a.as_str() != "--timings").cloned().collect();
+            let fp_pkg = if f.files.is_empty() && !f.interp && f.emit_ll.is_none() {
+                std::env::current_dir().ok().and_then(|c| manifest::find_manifest(&c)).and_then(|d| manifest::load_manifest(&d).ok())
+            } else {
+                None
+            };
+            if let Some(pm) = &fp_pkg {
+                if let Some(exe) = crate::fingerprint::up_to_date(&target_dir(Some(pm), f.release), &pm.name, &fp_args) {
+                    if f.timings {
+                        info("incremental: inputs unchanged, build skipped");
+                    }
+                    if cmd == "build" {
+                        info(&t("driver-built", &[("path", exe.display().to_string())]));
+                        return ExitCode::SUCCESS;
+                    }
+                    return match std::process::Command::new(&exe).args(&f.prog_args).status() {
+                        Ok(s) => exit_of(s),
+                        Err(e) => fail(&e.to_string()),
+                    };
+                }
+                crate::fingerprint::clear(&target_dir(Some(pm), f.release), &pm.name);
+            }
             let (tcx, m) = match analyze(&f.files, f.release, false, f.accept_signer) {
                 Ok(x) => x,
                 Err(e) => return fail(&e),
@@ -514,12 +543,19 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             if f.timings {
                 info(&format!("frontend+borrowck: {:?}", started.elapsed()));
             }
+            let fp_inputs = fp_pkg.as_ref().zip(m.as_ref()).map(|(_, m)| {
+                let files: Vec<String> = tcx.sm.files.iter().map(|sf| sf.path.clone()).collect();
+                let root = m.dir.canonicalize().unwrap_or(m.dir.clone());
+                crate::fingerprint::Inputs { pkg_dirs: crate::fingerprint::package_dirs(&files, &root), native_dirs: m.native_search.iter().map(|d| m.dir.join(d)).collect() }
+            });
             // アプリのマニフェスト属性（@app・@permission・@operation）の検査
             let (app, mds) = if tcx.diags.error_count() == 0 { tsr_compiler::appmanifest::extract(&tcx) } else { (None, vec![]) };
             for d in mds {
                 tcx.diags.emit(d);
             }
-            if report_and_abort(&tcx, false) {
+            let (nerr, nwarn) = render_diags(&tcx.sm, tcx.diags.take(), false);
+            if nerr > 0 {
+                eprintln!("{}", t("diag-aborting", &[("count", nerr.to_string())]));
                 return ExitCode::from(1);
             }
             if let (Some(app), Some(m)) = (&app, m.as_ref()) {
@@ -554,6 +590,12 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             };
             if f.timings {
                 info(&format!("total: {:?}", started.elapsed()));
+            }
+            if let (Some(inp), Some(m)) = (&fp_inputs, m.as_ref()) {
+                if nwarn == 0 {
+                    let compiled: Vec<(&str, &str)> = tcx.sm.files.iter().map(|sf| (sf.path.as_str(), sf.text.as_str())).collect();
+                    crate::fingerprint::record(&target_dir(Some(m), f.release), &m.name, &fp_args, inp, &exe, &compiled);
+                }
             }
             if cmd == "build" {
                 if m.is_none() {

@@ -361,3 +361,86 @@ fn testing() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// 増分コンパイル（§15.4.1）：関数ごとの機械語の再利用、入力が同じときのビルドの省略、
+/// 使い回しても初めからビルドしたものとビット単位で同じ実行ファイルになること
+#[test]
+fn incremental() {
+    let dir = std::env::temp_dir().join(format!("tsr-incremental-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"incr_demo\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    let main = |greet: &str, extra: bool| {
+        let mut s = String::from("use incr_demo.shapes.{Shape, area}\n\nfn greeting() -> String {\n");
+        s.push_str(&format!("    String.from(\"{}\")\n}}\n\n", greet));
+        s.push_str("fn main() {\n    let v = [Shape.Square(3), Shape.Rect(2, 5)]\n    let mut total = 0\n    for s in v {\n        total += area(&s)\n    }\n");
+        s.push_str("    println(\"{} {}\", greeting(), total)\n");
+        if extra {
+            s.push_str("    println(\"extra\")\n");
+        }
+        s.push_str("}\n");
+        s
+    };
+    std::fs::write(dir.join("src/main.tsr"), main("hello", false)).unwrap();
+    std::fs::write(dir.join("src/shapes.tsr"), "pub enum Shape {\n    Square(i64),\n    Rect(i64, i64),\n}\n\npub fn area(s: &Shape) -> i64 {\n    match s {\n        Shape.Square(a) => a * a,\n        Shape.Rect(w, h) => w * h,\n    }\n}\n").unwrap();
+    let build = || {
+        let o = tsr().arg("build").arg("--timings").current_dir(&dir).env_remove("TSR_INCREMENTAL").output().unwrap();
+        let text = output_text(&o);
+        assert!(o.status.success(), "{}", text);
+        text
+    };
+    let stat = |text: &str| -> (usize, usize) {
+        let line = text.lines().find(|l| l.starts_with("incremental: ") && l.contains("reused")).unwrap_or_else(|| panic!("no incremental line:\n{}", text));
+        let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        (nums[0], nums[1])
+    };
+    let exe = dir.join("target/debug/incr_demo");
+    let run = || String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+    let sha = |p: &Path| std::fs::read(p).unwrap();
+    // 1 回目：すべてコンパイルする
+    let t1 = build();
+    let (r1, c1) = stat(&t1);
+    assert_eq!(r1, 0, "{}", t1);
+    assert!(c1 > 10, "{}", t1);
+    assert_eq!(run(), "hello 19\n");
+    // 2 回目：入力が同じなのでビルドを省く
+    let t2 = build();
+    assert!(t2.contains("incremental: inputs unchanged, build skipped"), "{}", t2);
+    // 1 つの関数の文字列を変える：その関数だけをコンパイルし直す
+    std::fs::write(dir.join("src/main.tsr"), main("bonjour", false)).unwrap();
+    let t3 = build();
+    let (r3, c3) = stat(&t3);
+    assert!(c3 >= 1 && c3 <= 2, "{}", t3);
+    assert_eq!(r3 + c3, c1, "{}", t3);
+    assert_eq!(run(), "bonjour 19\n");
+    let incr_bin = sha(&exe);
+    // 初めからビルドしたものと同じ
+    std::fs::remove_dir_all(dir.join("target")).unwrap();
+    let t4 = build();
+    assert_eq!(stat(&t4).0, 0, "{}", t4);
+    assert_eq!(sha(&exe), incr_bin, "incremental build differs from a clean build");
+    // 列挙型の形を変える：使う関数がコンパイルし直され、結果も正しい
+    std::fs::write(dir.join("src/shapes.tsr"), "pub enum Shape {\n    Square(i64),\n    Rect(i64, i64),\n    Unit,\n}\n\npub fn area(s: &Shape) -> i64 {\n    match s {\n        Shape.Square(a) => a * a + 1,\n        Shape.Rect(w, h) => w * h,\n        Shape.Unit => 1,\n    }\n}\n").unwrap();
+    std::fs::write(dir.join("src/main.tsr"), main("bonjour", true)).unwrap();
+    let t5 = build();
+    let (r5, c5) = stat(&t5);
+    assert!(r5 > 0 && c5 >= 2, "{}", t5);
+    assert_eq!(run(), "bonjour 20\nextra\n");
+    // 壊れたキャッシュは捨ててビルドし直す
+    for f in std::fs::read_dir(dir.join("target/debug/incremental")).unwrap() {
+        let p = f.unwrap().path();
+        if p.extension().map(|e| e == "bin").unwrap_or(false) {
+            std::fs::write(&p, b"TSRINCR1\ngarbage").unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let t6 = build();
+    assert_eq!(stat(&t6).0, 0, "{}", t6);
+    assert_eq!(run(), "bonjour 20\nextra\n");
+    // TSR_INCREMENTAL=0 ではキャッシュも指紋も使わない
+    let o = tsr().arg("build").arg("--timings").current_dir(&dir).env("TSR_INCREMENTAL", "0").output().unwrap();
+    let text = output_text(&o);
+    assert!(o.status.success() && !text.contains("incremental:"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

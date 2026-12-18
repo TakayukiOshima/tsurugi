@@ -88,24 +88,20 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if opts.static_link {
         if let Some(cc) = static_libc(&opts.link_libs)? {
             let obj = work.join("main.o");
-            let mut cmd = Command::new(&clang);
-            cmd.arg(if opts.release { "-O2" } else { "-O0" });
-            if !opts.release {
-                cmd.arg("-g");
-            }
-            repro_flags(&mut cmd, work);
-            cmd.arg("-w").arg("-Wno-override-module").arg("-c").arg(&ll_path).arg("-o").arg(&obj);
-            run(cmd, &clang)?;
+            compile_ll_cached(&clang, &ll_path, ll, &obj, work, opts.release)?;
             return link_musl(&cc, &obj, &rt, out, opts.release, &opts.link_libs, &opts.link_search);
         }
     }
+    // 増分コンパイル（§15.4.1）：LLVM IR とフラグが前回と同じなら、IR からのオブジェクトを使い回す
+    let obj = work.join("main.o");
+    compile_ll_cached(&clang, &ll_path, ll, &obj, work, opts.release)?;
     let mut cmd = Command::new(&clang);
     cmd.arg(if opts.release { "-O2" } else { "-O0" });
     if !opts.release {
         cmd.arg("-g");
     }
     repro_flags(&mut cmd, work);
-    cmd.arg("-w").arg("-Wno-override-module").arg(&ll_path).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
+    cmd.arg("-w").arg(&obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if opts.static_link {
         cmd.arg("-static");
     }
@@ -118,6 +114,40 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     let o = cmd.output().map_err(|e| format!("failed to run `{}`: {} (set TSR_CLANG)", clang, e))?;
     if !o.status.success() {
         return Err(format!("LLVM/linker failed:\n{}", String::from_utf8_lossy(&o.stderr)));
+    }
+    Ok(())
+}
+
+/// LLVM IR をオブジェクトにする。IR・clang・フラグの SHA-256 が前回と同じでオブジェクトが残っていれば、clang を呼ばない
+fn compile_ll_cached(clang: &str, ll_path: &Path, ll: &str, obj: &Path, work: &Path, release: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tsr-llvm-obj-1\0");
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(clang.as_bytes());
+    h.update([release as u8]);
+    h.update(work.to_string_lossy().as_bytes());
+    if let Ok(cwd) = std::env::current_dir() {
+        h.update(cwd.to_string_lossy().as_bytes());
+    }
+    h.update(ll.as_bytes());
+    let key: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    let key_path = obj.with_extension("o.key");
+    let enabled = std::env::var("TSR_INCREMENTAL").map(|v| v != "0").unwrap_or(true);
+    if enabled && obj.exists() && std::fs::read_to_string(&key_path).map(|k| k == key).unwrap_or(false) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&key_path);
+    let mut cmd = Command::new(clang);
+    cmd.arg(if release { "-O2" } else { "-O0" });
+    if !release {
+        cmd.arg("-g");
+    }
+    repro_flags(&mut cmd, work);
+    cmd.arg("-w").arg("-Wno-override-module").arg("-c").arg(ll_path).arg("-o").arg(obj);
+    run(cmd, clang)?;
+    if enabled {
+        let _ = std::fs::write(&key_path, key);
     }
     Ok(())
 }
