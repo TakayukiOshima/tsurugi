@@ -521,6 +521,50 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "verify-ir" => {
+            // 検証用 IR（LR-12）：副作用のない関数を SMT-LIB2 の定義に写す
+            let mut out: Option<PathBuf> = None;
+            let mut pats = vec![];
+            let mut it = f.positional.iter();
+            while let Some(a) = it.next() {
+                if a == "-o" {
+                    out = it.next().map(PathBuf::from);
+                } else {
+                    pats.push(a.clone());
+                }
+            }
+            let (tcx, _) = match analyze(&f.files, f.release, false, f.accept_signer) {
+                Ok(x) => x,
+                Err(e) => return fail(&e),
+            };
+            if report_and_abort(&tcx, f.json) {
+                return ExitCode::from(1);
+            }
+            let (text, skipped, n) = tsr_compiler::verify_ir::emit(&tcx, &pats);
+            // 名前を指定した関数が写せなければ失敗にする
+            let named_fail = !pats.is_empty() && !skipped.is_empty();
+            for (p, e) in &skipped {
+                if !pats.is_empty() {
+                    eprintln!("error: {} cannot be translated: {}", p, e);
+                }
+            }
+            if !pats.is_empty() && n == 0 && skipped.is_empty() {
+                return fail(&format!("no function matches {}", pats.join(", ")));
+            }
+            match &out {
+                Some(o) => {
+                    if let Err(e) = std::fs::write(o, &text) {
+                        return fail(&e.to_string());
+                    }
+                    info(&format!("verify-ir: {} function(s) written to {}, {} not translated", n, o.display(), skipped.len()));
+                }
+                None => print!("{}", text),
+            }
+            if named_fail {
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
         "build" | "run" => {
             let started = std::time::Instant::now();
             // 増分コンパイル（§15.4.1）：入力が前回と同じなら、ビルドを丸ごと省く
@@ -758,6 +802,7 @@ commands:
   bench                run @bench functions in release mode
   fmt [--check]        format sources in the official style
   lint                 static analysis warnings
+  verify-ir [fn...] [-o out.smt2]   write pure functions as SMT-LIB2 definitions (verification IR)
   doc                  generate documentation into target/doc
   audit                list unsafe code and verify dependency signatures
   manifest [out.cbor]  check @app/@permission/@operation and print the app manifest (JSON), or write it as CBOR

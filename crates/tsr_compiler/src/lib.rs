@@ -26,6 +26,7 @@ pub mod cabi;
 pub mod resolve;
 pub mod ty;
 pub mod typeck;
+pub mod verify_ir;
 
 use ctx::{Options, Tcx};
 use tsr_diag::SourceMap;

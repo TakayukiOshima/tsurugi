@@ -548,3 +548,37 @@ fn ffi_struct_value() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// 検証用 IR（LR-12、`tsr verify-ir`）：tests/verify/*.tsr の出力をスナップショット（.smt2）と照合する（更新は TSR_BLESS=1）。
+/// 値の正しさ（実行結果と Z3 での評価の一致）は scripts/check_verify_ir.py が確かめる
+#[test]
+fn verify_ir() {
+    let mut failures = vec![];
+    for f in files("verify") {
+        let out = tsr().current_dir(f.parent().unwrap()).arg("verify-ir").arg(f.file_name().unwrap()).output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).into_owned();
+        let snap = f.with_extension("smt2");
+        let want = std::fs::read_to_string(&snap).unwrap_or_default();
+        if !out.status.success() {
+            failures.push(format!("{}: verify-ir failed:\n{}", f.display(), output_text(&out)));
+        } else if got != want {
+            if std::env::var("TSR_BLESS").is_ok() {
+                std::fs::write(&snap, &got).unwrap();
+            } else {
+                failures.push(format!("{}:\n--- want\n{}\n--- got\n{}", f.display(), want, got));
+            }
+        }
+    }
+    // 名前を挙げた関数が写せなければ失敗し、理由を示す
+    let dir = root().join("verify");
+    let out = tsr().current_dir(&dir).arg("verify-ir").arg("sample.tsr").arg("main").output().unwrap();
+    let text = output_text(&out);
+    if out.status.success() || !text.contains("sample.main cannot be translated: arrays and slices are not supported") {
+        failures.push(format!("verify-ir main should fail:\n{}", text));
+    }
+    let out = tsr().current_dir(&dir).arg("verify-ir").arg("sample.tsr").arg("no_such_fn").output().unwrap();
+    if out.status.success() {
+        failures.push("verify-ir no_such_fn should fail".into());
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

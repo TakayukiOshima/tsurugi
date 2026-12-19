@@ -13,24 +13,31 @@ pub fn cnode_w1(guard_len: u64, guard: u64) -> u64 { (guard_len << 58) | (guard 
 /// CNode の i 番目のスロットの物理アドレス
 pub fn slot_pa(cnode: &Cap, i: u64) -> u64 { cnode.obj() + i * 32 }
 
+/// 1 段の解決：node（CNode）で、cptr の未解決の上位 bits ビット（bits ≤ 64）からガードを照合してスロット番号を取り出す。
+/// 成功なら（スロット番号, 残りのビット数）。検証項目 cptr_resolve はこの関数を `tsr verify-ir` で写して証明する
+pub fn resolve_level(node: &Cap, cptr: u64, bits: u64) -> Result[(u64, u64), u64] {
+    if node.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_FAILED_LOOKUP) }
+    let radix = node.size_bits()
+    let gl = guard_len(node)
+    if radix == 0 || radix > 24 || gl + radix > bits { return Err(kura_abi.E_FAILED_LOOKUP) }
+    // ガードの照合
+    if gl > 0 {
+        let g = (cptr >> (bits - gl)) & ((1u64 << gl) - 1)
+        if g != (guard_val(node) & ((1u64 << gl) - 1)) { return Err(kura_abi.E_FAILED_LOOKUP) }
+    }
+    let rest = bits - gl
+    let idx = (cptr >> (rest - radix)) & ((1u64 << radix) - 1)
+    Ok((idx, rest - radix))
+}
+
 /// root（CNode ケイパビリティ）から cptr を解決し、スロットの物理アドレスを返す。失敗なら Err(FailedLookup)
 pub fn resolve(root: &Cap, cptr: u64) -> Result[u64, u64] {
     let mut node = root.dup()
     let mut bits: u64 = 64
     let mut level = 0
     while level < 2 {
-        if node.typ() != kura_abi.OBJ_CNODE { return Err(kura_abi.E_FAILED_LOOKUP) }
-        let radix = node.size_bits()
-        let gl = guard_len(&node)
-        if radix == 0 || radix > 24 || gl + radix > bits { return Err(kura_abi.E_FAILED_LOOKUP) }
-        // ガードの照合
-        if gl > 0 {
-            let g = (cptr >> (bits - gl)) & ((1u64 << gl) - 1)
-            if g != (guard_val(&node) & ((1u64 << gl) - 1)) { return Err(kura_abi.E_FAILED_LOOKUP) }
-        }
-        bits -= gl
-        let idx = (cptr >> (bits - radix)) & ((1u64 << radix) - 1)
-        bits -= radix
+        let (idx, rest) = resolve_level(&node, cptr, bits)?
+        bits = rest
         let s = slot_pa(&node, idx)
         if bits == 0 { return Ok(s) }
         let next = &cte(s).cap

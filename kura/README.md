@@ -173,12 +173,13 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
-| SR-12 | △ | Z3 で 12 性質、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
+| SR-12 | △ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
 | LR-08 | ○ | async/await と `std.task`（Future・Task・TaskGroup による構造化並行・CancelToken・Supervisor。スレッドの上で動く） |
 | LR-11 | ○ | 再現可能ビルド：`scripts/check_repro.py` が深さの違う 2 つのディレクトリ・別の TZ・LANG・SOURCE_DATE_EPOCH・umask で全パッケージを作り、成果物をビット単位で比べる（CI は `--quick`） |
-| LR-10、LR-12 | × | AArch64・RISC-V、検証用 IR の出力 |
+| LR-10 | × | AArch64・RISC-V |
+| LR-12 | ○ | 検証用 IR の出力：`tsr verify-ir` が副作用のない関数を SMT-LIB2 に写す。カーネルの plan・pte_flags・resolve_level・Cap.derive の検証（verify/z3）は、手で写した写しではなくソースから出力した定義を使う |
 | NR-01 | ○ | 異常終了から 約 3 ms で再起動（T-05） |
 | NR-03 | ○ | 単体テスト・QEMU の結合テスト・ネットワークの解析器のファジング（`tsr test fuzz`）・CI（`.github/workflows/ci.yml`） |
 

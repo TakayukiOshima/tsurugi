@@ -1,14 +1,53 @@
 #!/usr/bin/env python3
 """Kura の形式検証（Z3 による自動検証、詳細設計書 10.2）。
 
-Tsurugi のコードから検証用の表現を出力する機能（LR-12）ができるまでは、対象の関数を手作業でここへ写し、
+対象の関数のうち副作用のないものは、`tsr verify-ir`（LR-12、検証用 IR の出力）でカーネルのソースから
+SMT-LIB2 の定義に写し、ここで読み込んで性質を証明する（手で写した写しとソースのずれが起こらない）。
+メモリや配列を扱うため写せない関数（ipc の転送・CDT・スケジューラ）は、従来どおり手作業で写し、
 対応表（verify/README.md）で管理する。各項目は「どの入力でも性質が成り立つ」ことを、否定が充足不能（unsat）で示す。
 上限を置く項目は、その上限と理由を併記する。
 
-  python3 kura/verify/z3/check.py
+  python3 kura/verify/z3/check.py            （tsr は環境変数 TSR、既定は target/release/tsr）
 """
+import os
+import subprocess
 import sys
 from z3 import *
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+TSR = os.environ.get("TSR") or os.path.join(ROOT, "target", "release", "tsr")
+# verify-ir で写す関数（kura_kernel からのパス）
+IR_FNS = ["object.untyped.plan", "mm.vspace.pte_flags", "object.cspace.resolve_level", "object.types.Cap.derive"]
+
+
+def load_ir():
+    r = subprocess.run([TSR, "verify-ir"] + IR_FNS, cwd=os.path.join(ROOT, "kura", "kernel"), capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("tsr verify-ir failed:\n" + r.stderr)
+    return r.stdout
+
+
+IR = load_ir()
+
+
+def ir(name, *args):
+    """IR の定義 kura_kernel.<name> を args に適用した Z3 の式"""
+    ns = ["__a%d" % i for i in range(len(args))]
+    a = " ".join(ns)
+    app = "(kura_kernel.%s %s)" % (name, a) if args else "kura_kernel.%s" % name
+    return parse_smt2_string(IR + "(assert (= %s %s))" % (app, app), decls=dict(zip(ns, args)))[0].arg(0)
+
+
+def ir_enum(type_name, variant):
+    """IR の注記（`;   enum <型>: <変種> = <番号>, …`）から変種の番号"""
+    for line in IR.splitlines():
+        if line.startswith(";   enum %s: " % type_name):
+            for kv in line.split(": ", 1)[1].split(", "):
+                k, v = kv.split(" = ")
+                if k == variant:
+                    return BitVecVal(int(v), 32)
+    raise KeyError((type_name, variant))
+
 
 BV = lambda n, w=64: BitVec(n, w)
 results = []
@@ -26,34 +65,35 @@ def prove(name, prop, why=""):
 
 
 # ---------------------------------------------------------------------------
-# retype_bounds（object/untyped.tsr の plan）
-#   size = 1 << obj_bits; start = (wm + size - 1) & !(size - 1)
-#   失敗：obj_bits >= 48 || parent_bits >= 48 || count == 0 || count > 4096 || start > limit || size*count > limit - start
-# 性質：成功したら [start, start + size*count) が [0, limit) に収まり、既存の子（[0, wm)）と重ならない
+# retype_bounds / retype_no_panic（object/untyped.tsr の plan。IR から）
+# 性質：成功したら [start, start + size*count) が [0, limit) に収まり、既存の子（[0, wm)）と重ならず、整列している。
+# 前提（不変条件）のもとでは溢れ検査に掛からない（panic しない）
 # ---------------------------------------------------------------------------
 def retype_bounds():
-    wm, ob, pb, cnt = BV("wm"), BV("obj_bits"), BV("parent_bits"), BV("count")
+    pb, wm, ob, cnt = BV("parent_bits"), BV("wm"), BV("obj_bits"), BV("count")
+    args = (pb, wm, ob, cnt)
+    ok = ir("object.untyped.plan.tag", *args) == ir_enum("Result[u64, u64]", "Ok")
+    start = ir("object.untyped.plan.Ok.0", *args)
+    panics = ir("object.untyped.plan.panics", *args)
     size = 1 << ob
-    start = (wm + size - 1) & ~(size - 1)
     limit = 1 << pb
-    total = size * cnt
-    ok = And(ULT(ob, 48), ULT(pb, 48), cnt != 0, ULE(cnt, 4096), ULE(start, limit), ULE(total, limit - start))
-    # 前提：ウォーターマークは親の範囲内（不変条件）。オブジェクトは 2^4 以上
-    pre = And(ULE(wm, limit), UGE(ob, 4), ULT(pb, 48))
-    end = start + total
-    prove("retype_bounds", Implies(And(pre, ok), And(ULE(end, limit), UGE(start, wm), ULE(start, end), start & (size - 1) == 0)),
+    end = start + size * cnt
+    # 前提：ウォーターマークは親の範囲内（不変条件）。オブジェクトは 2^4 以上、親は 2^48 未満
+    pre = And(ULE(wm, limit), UGE(ob, 4), ULT(ob, 48), ULT(pb, 48))
+    prove("retype_bounds", Implies(And(pre, Not(panics), ok), And(ULE(end, limit), UGE(start, wm), ULE(start, end), start & (size - 1) == 0)),
           "carved range stays inside the parent, after the watermark, aligned")
+    prove("retype_no_panic", Implies(And(ULE(wm, limit), ULT(pb, 48)), Not(panics)), "plan never trips an overflow check")
 
 
 # ---------------------------------------------------------------------------
-# map_wx（mm/vspace.tsr の pte_flags と map_frame の権限検査）
-#   perm: 0=R → P|U|NX, 1=RW → P|U|W|NX, それ以外（2=RX）→ P|U。perm > 2 は InvalidArgument で拒否
+# map_wx（mm/vspace.tsr の pte_flags は IR から。map_frame の権限検査は手で写す）
+#   map_frame：perm > 2 は InvalidArgument、RX（2）は Execute 権、RW（1）は Write 権が要る
 # 性質：作られるエントリは W と X（NX が立っていない）を同時に持たない。RX は Execute 権なしでは作れない
 # ---------------------------------------------------------------------------
 def map_wx():
     perm, rights = BV("perm"), BV("rights")
-    P, W, U, NX = 1, 2, 4, 1 << 63
-    flags = If(perm == 0, BitVecVal(P | U | NX, 64), If(perm == 1, BitVecVal(P | U | W | NX, 64), BitVecVal(P | U, 64)))
+    W, NX = 2, 1 << 63
+    flags = ir("mm.vspace.pte_flags", perm)
     accepted = And(ULE(perm, 2), Implies(perm == 2, rights & 16 != 0), Implies(perm == 1, rights & 2 != 0))
     writable = flags & W != 0
     executable = flags & NX == 0
@@ -80,34 +120,40 @@ def ipc_copy_bounds():
 
 
 # ---------------------------------------------------------------------------
-# cptr_resolve（object/cspace.tsr の resolve、2 段まで）
-#   各段：radix = node.size_bits（1..24 でなければ失敗）、gl = guard_len、gl + radix > bits なら失敗。
-#   g = (cptr >> (bits - gl)) & mask(gl)、idx = (cptr >> (bits - gl - radix)) & mask(radix)
-# 性質：どの 64 ビット入力でもシフト量は 0..63 で、idx < 2^radix（CNode の範囲内）
+# cptr_resolve（object/cspace.tsr の resolve_level。IR から。resolve はこれを高々 2 回呼ぶ）
+# 性質：bits ≤ 64 ならどの node・cptr でも panic しない（シフト量は 64 未満、引き算は負にならない）。
+# 成功したら添字は CNode の範囲内（2^radix 未満、radix ≤ 24）で、残りのビット数は必ず減る
 # ---------------------------------------------------------------------------
 def cptr_resolve():
-    cptr, radix, gl, bits = BV("cptr"), BV("radix"), BV("gl"), BV("bits")
-    pre = And(ULE(bits, 64), UGE(radix, 1), ULE(radix, 24), ULE(gl, 63), ULE(gl + radix, bits))
-    sh_guard = bits - gl
-    bits2 = bits - gl
-    sh_idx = bits2 - radix
-    idx = LShR(cptr, sh_idx) & ((1 << radix) - 1)
-    prove("cptr_resolve_shift", Implies(And(pre, gl != 0), And(ULT(sh_guard, 64), ULE(sh_idx, 63))), "shift amounts never reach 64")
-    prove("cptr_resolve_index", Implies(pre, ULT(idx, 1 << radix)), "slot index is inside the CNode")
+    w0, w1, cptr, bits = BV("w0"), BV("w1"), BV("cptr"), BV("bits")
+    args = (w0, w1, cptr, bits)
+    ok = ir("object.cspace.resolve_level.tag", *args) == ir_enum("Result[(u64, u64), u64]", "Ok")
+    idx = ir("object.cspace.resolve_level.Ok.0.0", *args)
+    rest = ir("object.cspace.resolve_level.Ok.0.1", *args)
+    panics = ir("object.cspace.resolve_level.panics", *args)
+    radix = LShR(w0, 48) & 63
+    pre = ULE(bits, 64)
+    prove("cptr_resolve_shift", Implies(pre, Not(panics)), "no shift reaches 64 and no subtraction underflows")
+    prove("cptr_resolve_index", Implies(And(pre, ok), And(ULT(idx, 1 << radix), ULT(idx, 1 << 24))), "slot index is inside the CNode")
+    prove("cptr_resolve_progress", Implies(And(pre, ok), ULT(rest, bits)), "every level consumes at least one bit")
 
 
 # ---------------------------------------------------------------------------
-# cap_mint_rights（object/types.tsr の Cap.derive と cnode.copy）
-#   rights' = rights & mask（5 ビット）、badge' = (badgeable && w1 == 0 && Some(b)) ? b : w1
-# 性質：子の権限 ⊆ 親の権限。badge 付きの親からは badge を変えられない
+# cap_mint_rights（object/types.tsr の Cap.derive。IR から）
+# 性質：子の権限 ⊆ 親の権限。badge 付きの親からは badge を変えられない。型と対象は変わらない
 # ---------------------------------------------------------------------------
 def cap_mint_rights():
-    r, m, w1, b = BV("rights"), BV("mask"), BV("w1"), BV("badge")
-    badgeable, some = Bool("badgeable"), Bool("some")
-    r2 = (r & 31) & m
-    w1b = If(And(badgeable, w1 == 0, some), b, w1)
-    prove("cap_mint_rights", r2 & ~(r & 31) == 0, "derived rights are a subset of the parent's")
-    prove("cap_mint_badge", Implies(w1 != 0, w1b == w1), "a badged capability keeps its badge")
+    w0, w1, mask, tag, b = BV("w0"), BV("w1"), BV("mask"), BitVec("badge_tag", 32), BV("badge")
+    args = (w0, w1, mask, tag, b)
+    wf = ir("object.types.Cap.derive.wf", *args)
+    n0, n1 = ir("object.types.Cap.derive.w0", *args), ir("object.types.Cap.derive.w1", *args)
+    panics = ir("object.types.Cap.derive.panics", *args)
+    rights = lambda w: LShR(w, 54) & 31
+    prove("cap_mint_no_panic", Implies(wf, Not(panics)), "derive never panics")
+    prove("cap_mint_rights", Implies(wf, rights(n0) & ~rights(w0) == 0), "derived rights are a subset of the parent's")
+    prove("cap_mint_badge", Implies(And(wf, w1 != 0), n1 == w1), "a badged capability keeps its badge")
+    prove("cap_mint_object", Implies(wf, And(LShR(n0, 59) == LShR(w0, 59), n0 & 0xFFFFFFFFFFFF == w0 & 0xFFFFFFFFFFFF,
+                                             LShR(n0, 48) & 63 == LShR(w0, 48) & 63)), "type, size and object are unchanged")
 
 
 # ---------------------------------------------------------------------------

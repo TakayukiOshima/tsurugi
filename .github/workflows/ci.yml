@@ -27,6 +27,12 @@ jobs:
         run: |
           cargo test --release --test suite reproducible
           python3 scripts/check_repro.py --quick
+      - name: 検証用 IR（LR-12）と Kura の形式検証（Z3）
+        run: |
+          python3 -m pip install --user z3-solver
+          cargo test --release --test suite verify_ir
+          python3 scripts/check_verify_ir.py
+          python3 kura/verify/z3/check.py
       - name: p2p-core の試験
         working-directory: packages/p2p-core
         run: ../../target/release/tsr test

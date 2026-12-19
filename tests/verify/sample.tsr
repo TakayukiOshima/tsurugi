@@ -1,0 +1,145 @@
+// 検証用 IR（LR-12、tsr verify-ir）の試験。sample.smt2 は出力のスナップショット（TSR_BLESS=1 で更新）、
+// scripts/check_verify_ir.py は main の出力と、SMT の定義を Z3 で評価した値を突き合わせる。
+// main は「関数名 引数… = 結果…」を 1 行ずつ出す。引数と結果は展開した葉（`; params:`・`; results:`）の順に並べ、
+// 整数は 10 進、bool は 0/1、列挙型の tag は変種の名前、値を問わない葉は `_` と書く。
+
+const LIMIT: u64 = 1000
+
+pub fn mix(a: u64, b: u64) -> u64 {
+    let x = a.wrapping_mul(3) ^ (b >> 3)
+    (x << (b & 7)) | (a & 0xFF)
+}
+
+pub fn clamp_add(a: u32, b: u32) -> u32 {
+    if a > 0xFFFF_0000 || b > 0xFFFF { return 0xFFFF_FFFF }
+    a + b
+}
+
+pub fn sdiv(a: i32, b: i32) -> i32 {
+    if b == 0 { return -1 }
+    if a == -2147483648 && b == -1 { return a }
+    a / b + a % b
+}
+
+pub fn widen(x: i8, y: u8) -> i64 {
+    (x as i64) * 1000 + (y as i64) - ((x < 0) as i64)
+}
+
+pub fn narrow(x: u64) -> u8 {
+    (x as u8) ^ ((x >> 8) as u8)
+}
+
+pub fn cmp_signed(a: i16, b: i16) -> u32 {
+    let mut r: u32 = 0
+    if a < b { r = r | 1 }
+    if a <= b { r = r | 2 }
+    if (a as u16) < (b as u16) { r = r | 4 }
+    if a == b { r = r | 8 }
+    r
+}
+
+pub fn bounded_sum(n: u64) -> u64 {
+    // 上限の決まったループ（展開される）
+    let mut i: u64 = 0
+    let mut s: u64 = 0
+    while i < 8 {
+        if i < n { s = s + i * n }
+        i += 1
+    }
+    s
+}
+
+pub fn pick(o: Option[u32], d: u32) -> u32 {
+    match o {
+        Some(v) => if v > d { v - d } else { d - v }
+        None => d
+    }
+}
+
+pub fn checked(a: u64, b: u64) -> Option[u64] {
+    if b == 0 || a > LIMIT { return None }
+    Some(a % b)
+}
+
+pub struct Pair {
+    pub lo: u32
+    pub hi: u32
+}
+
+impl Pair {
+    pub fn width(&self) -> u32 { if self.hi > self.lo { self.hi - self.lo } else { 0 } }
+    pub fn shift(&self, k: u32) -> Pair { Pair { lo: self.lo.wrapping_add(k), hi: self.hi.wrapping_add(k) } }
+}
+
+pub fn span(p: &Pair, k: u32) -> u32 {
+    p.shift(k).width() + (k as u32 > 3) as u32
+}
+
+pub fn letter(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || c == '_'
+}
+
+// panics: trap_add 200 100
+// panics: bounded_sum 9223372036854775808
+/// 溢れると停止する（panics が真になる入力がある）
+pub fn trap_add(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn main() {
+    let us: [6]u64 = [0, 1, 7, 255, 1000, 0xFFFF_FFFF_FFFF_FFFF]
+    for a in us {
+        for b in us {
+            println("mix {} {} = {}", a, b, mix(a, b))
+            if b != 0 { match checked(a, b) { Some(v) => println("checked {} {} = Some {}", a, b, v), None => println("checked {} {} = None _", a, b) } }
+        }
+        println("narrow {} = {}", a, narrow(a))
+        println("bounded_sum {} = {}", a % 50, bounded_sum(a % 50))
+    }
+    let u32s: [5]u32 = [0, 1, 0xFFFF, 0xFFFF_0000, 0xFFFF_FFFF]
+    for a in u32s {
+        for b in u32s {
+            println("clamp_add {} {} = {}", a, b, clamp_add(a, b))
+            println("pick Some {} {} = {}", a, b, pick(Some(a), b))
+            let q = Pair { lo: a, hi: b }.shift(b % 5)
+            println("Pair.shift {} {} {} = {} {}", a, b, b % 5, q.lo, q.hi)
+            let p = Pair { lo: a, hi: b }
+            println("span {} {} {} = {}", a, b, a % 7, span(&p, a % 7))
+        }
+        println("pick None _ {} = {}", a, pick(None, a))
+    }
+    let is: [6]i32 = [0, 1, -1, 7, -2147483648, 2147483647]
+    for a in is {
+        for b in is {
+            println("sdiv {} {} = {}", a, b, sdiv(a, b))
+        }
+    }
+    let i8s: [4]i8 = [0, -1, 127, -128]
+    let u8s: [3]u8 = [0, 9, 255]
+    for x in i8s {
+        for y in u8s {
+            println("widen {} {} = {}", x, y, widen(x, y))
+        }
+        println("sign_name {} = {}", x, sign_name(x))
+    }
+    let i16s: [4]i16 = [0, -1, 300, -32768]
+    for a in i16s {
+        for b in i16s {
+            println("cmp_signed {} {} = {}", a, b, cmp_signed(a, b))
+        }
+    }
+    for c in ['a', 'z', '_', 'A', '0'] {
+        println("letter {} = {}", c as u32, letter(c) as u32)
+    }
+    println("trap_add 100 27 = {}", trap_add(100, 27))
+}
+
+/// 負の値での match（判別値は幅で切って比べる）
+pub fn sign_name(x: i8) -> u8 {
+    match x {
+        -1 => 1
+        -128 => 2
+        0 => 3
+        _ => 4
+    }
+}
