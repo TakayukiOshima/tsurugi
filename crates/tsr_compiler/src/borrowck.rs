@@ -2778,9 +2778,23 @@ enum DropPlan {
     Flag(usize),
 }
 
-pub fn borrowck_all(tcx: &mut Tcx) {
+pub fn borrowck_all(tcx: &mut Tcx, mut front: Option<&mut crate::frontcache::FrontCache>) {
     // 増分コンパイル（§15.4.1）：前回のビルドで誤りなしと分かっている本体は検査を省く（frontcache.rs）
     let mut cache = crate::frontcache::CheckCache::open(tcx, if tcx.opts.test_mode { "borrowck-test.bin" } else { "borrowck-bin.bin" });
+    // 型検査を省いた本体のうち、drop を展開した MIR だけを読み込んだもの：検査をやり直すなら MIR を作り直す
+    let pre_mir = |tcx: &Tcx, front: &Option<&mut crate::frontcache::FrontCache>, d: DefId, sub: Option<u32>, body: Rc<Body>| -> Rc<Body> {
+        if front.as_ref().map(|c| c.elaborated.contains(&(d, sub))).unwrap_or(false) {
+            Rc::new(crate::mir_build::rebuild(tcx, d, sub))
+        } else {
+            body
+        }
+    };
+    let key_of = |tcx: &Tcx, front: &Option<&mut crate::frontcache::FrontCache>, cache: &crate::frontcache::CheckCache, d: DefId, sub: Option<u32>, body: &Body| -> [u8; 32] {
+        match front.as_ref().and_then(|c| c.bck.get(&(d, sub))) {
+            Some((h, refs)) => cache.key_parts(tcx, h, refs),
+            None => cache.key(tcx, body),
+        }
+    };
     let mut ds: Vec<DefId> = tcx.mir.keys().copied().collect();
     ds.sort();
     for d in &ds {
@@ -2788,12 +2802,13 @@ pub fn borrowck_all(tcx: &mut Tcx) {
         let params = tcx.all_generic_params(*d);
         let infers = params.iter().any(|p| p.infer_from_body);
         // 関係を推論する本体は、推論の結果を残すため毎回検査する
-        let key = if infers { None } else { cache.as_ref().map(|c| c.key(tcx, &body)) };
+        let key = if infers { None } else { cache.as_ref().map(|c| key_of(tcx, &front, c, *d, None, &body)) };
         if let (Some(k), Some(c)) = (&key, cache.as_mut()) {
             if c.hit(k) {
                 continue;
             }
         }
+        let body = pre_mir(tcx, &front, *d, None, body);
         let before = tcx.diags.len();
         if let Some(v) = check_body_regions(tcx, &body, false) {
             if infers {
@@ -2810,12 +2825,13 @@ pub fn borrowck_all(tcx: &mut Tcx) {
     subs.sort();
     for k in &subs {
         let body = tcx.mir_sub[k].clone();
-        let key = cache.as_ref().map(|c| c.key(tcx, &body));
+        let key = cache.as_ref().map(|c| key_of(tcx, &front, c, k.0, Some(k.1), &body));
         if let (Some(key), Some(c)) = (&key, cache.as_mut()) {
             if c.hit(key) {
                 continue;
             }
         }
+        let body = pre_mir(tcx, &front, k.0, Some(k.1), body);
         let before = tcx.diags.len();
         check_body_regions(tcx, &body, false);
         if let (Some(key), Some(c)) = (key, cache.as_mut()) {
@@ -2835,11 +2851,30 @@ pub fn borrowck_all(tcx: &mut Tcx) {
         return;
     }
     for d in ds {
+        // 増分コンパイル：型検査を省いた本体は、前回展開したものを使う
+        if let Some(c) = front.as_deref_mut() {
+            if c.elaborated.contains(&(d, None)) {
+                continue;
+            }
+            if let Some(b) = c.elab.remove(&(d, None)) {
+                tcx.mir.insert(d, Rc::new(b));
+                continue;
+            }
+        }
         let mut b = (*tcx.mir[&d]).clone();
         elaborate_drops(tcx, &mut b);
         tcx.mir.insert(d, Rc::new(b));
     }
     for k in subs {
+        if let Some(c) = front.as_deref_mut() {
+            if c.elaborated.contains(&(k.0, Some(k.1))) {
+                continue;
+            }
+            if let Some(b) = c.elab.remove(&(k.0, Some(k.1))) {
+                tcx.mir_sub.insert(k, Rc::new(b));
+                continue;
+            }
+        }
         let mut b = (*tcx.mir_sub[&k]).clone();
         elaborate_drops(tcx, &mut b);
         tcx.mir_sub.insert(k, Rc::new(b));

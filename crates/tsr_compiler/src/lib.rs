@@ -49,13 +49,25 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
     ph("collect signatures");
     lower::lower_all(&mut tcx);
     ph("lower");
-    typeck::typeck_all(&mut tcx);
+    // 増分コンパイル（§15.4.1）：本体が前回と同じ関数は、型検査と MIR の構築を省く
+    let mut front = frontcache::FrontCache::open(&tcx);
+    typeck::typeck_all(&mut tcx, front.as_mut());
     ph("typeck");
     if !tcx.diags.has_errors() {
-        mir_build::build_all(&mut tcx);
+        mir_build::build_all(&mut tcx, front.as_mut());
         ph("build MIR");
-        borrowck::borrowck_all(&mut tcx);
+        borrowck::borrowck_all(&mut tcx, front.as_mut());
         ph("borrow check");
+    }
+    if let Some(c) = &mut front {
+        // 誤りがなければ今回作った本体を保存する。誤りがあっても、前回から使い回した本体は正しいので残す
+        if !tcx.diags.has_errors() {
+            c.finish(&tcx);
+        }
+        c.save();
+        if tm {
+            eprintln!("incremental: typeck+MIR {} reused, {} built", c.hits, c.misses);
+        }
     }
     if !tcx.diags.has_errors() {
         alloc_hook::apply(&mut tcx);

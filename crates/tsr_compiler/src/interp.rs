@@ -18,7 +18,7 @@ use tsr_syntax::ast::BinOp;
 
 // ---------------- 評価結果（コード生成に渡す定数） ----------------
 
-#[derive(Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
 pub struct ConstAlloc {
     pub bytes: Vec<u8>,
     /// (オフセット, 指す先, 指す先でのオフセット)
@@ -26,7 +26,7 @@ pub struct ConstAlloc {
     pub align: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct ConstValue {
     pub alloc: Rc<ConstAlloc>,
 }

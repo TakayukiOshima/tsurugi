@@ -50,18 +50,21 @@ impl CheckCache {
 
     /// 本体の鍵
     pub fn key(&self, tcx: &Tcx, body: &Body) -> [u8; 32] {
+        let (h, refs) = body_fingerprint(body);
+        self.key_parts(tcx, &h, &refs)
+    }
+
+    /// 本体の MIR の指紋と、本体が参照する関数（body_fingerprint）から作る鍵
+    pub fn key_parts(&self, tcx: &Tcx, body_hash: &[u8; 16], refs: &[DefId]) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(self.salt);
-        let mut hs = StableHasher::new();
-        hash_body(body, &mut hs);
-        h.update(hs.finish128());
+        h.update(body_hash);
         // 呼び出す非公開関数のうち、ライフタイム関係を本体から推論するもの（§7.5）の関係
-        let mut seen = HashSet::new();
-        for_each_fn_ref(body, &mut |d| {
-            if seen.insert(d) && tcx.all_generic_params(d).iter().any(|p| p.infer_from_body) {
+        for &d in refs {
+            if tcx.all_generic_params(d).iter().any(|p| p.infer_from_body) {
                 h.update(format!("infer {} {:?};", d.0, tcx.inferred_outlives_of(d)).as_bytes());
             }
-        });
+        }
         h.finalize().into()
     }
 
@@ -98,6 +101,20 @@ impl CheckCache {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+/// 本体の MIR の指紋（位置の情報は除く）と、本体が値として参照する関数（重複なし、現れた順）
+pub fn body_fingerprint(body: &Body) -> ([u8; 16], Vec<DefId>) {
+    let mut hs = StableHasher::new();
+    hash_body(body, &mut hs);
+    let mut seen = HashSet::new();
+    let mut refs = vec![];
+    for_each_fn_ref(body, &mut |d| {
+        if seen.insert(d) {
+            refs.push(d);
+        }
+    });
+    (hs.finish128(), refs)
 }
 
 /// 本体が値として参照する関数（呼出し・関数の値）
@@ -254,4 +271,283 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
         h.update(b"\x00");
     }
     h.finalize().into()
+}
+
+// ---------------- 型検査と MIR の構築 ----------------
+//
+// 関数本体の型検査の結果（TypeckResults とクロージャのシグネチャ）と、そこから作った MIR（本体・クロージャ・
+// comptime ブロック）を、次の鍵で保存しておき、同じ鍵の本体は次のビルドで型検査も MIR の構築も省く：
+//
+// - 本体の外の指紋（上の salt。定義の番号の振り方も含む）
+// - 定義の番号と、本体（`{ … }`）の文字列
+//
+// 本体の型検査は、本体の HIR（本体の文字列と本体の外から決まる）と本体の外のもの（シグネチャ・型の定義・
+// impl など）だけで決まり、ほかの関数の本体や型検査の結果を見ない（§15.4.1）。MIR の構築も同じ。
+// 本体の中の位置は本体の先頭からの相対値で保存するので（tsr_diag::span_reloc）、前の関数を編集して行が
+// ずれても使い回せる。本体の外を指す位置を含むもの（生成したコードなど）は、すべての入力が前回と同じとき
+// だけ使い回す。誤り・警告を出した本体、汚染された本体は保存しない。
+
+use crate::typeck::TypeckResults;
+use bincode::Options as _;
+
+const FRONT_MAGIC: &[u8] = b"TSRFRN2\n";
+
+/// 借用検査の鍵の材料：(None なら本体、Some(番号) ならクロージャ・comptime ブロック, MIR の指紋, 参照する関数)
+type BckInfo = (Option<u32>, [u8; 16], Vec<DefId>);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FrontEntry {
+    typeck: TypeckResults,
+    closure_sigs: Vec<(u32, crate::ty::ClosureSig)>,
+    /// 借用検査の前の MIR。ライフタイム関係を本体から推論する関数（§7.5）だけ持つ（呼び出す側の借用検査が
+    /// 本体を検査して関係を求めるため）。ほかの関数は、借用検査をやり直すときだけ型検査の結果から作り直す
+    pre: Option<(Body, Vec<(u32, Body)>)>,
+    /// 借用検査の後の、drop を展開した MIR（MIR と本体の外のものだけで決まる）
+    elab: Body,
+    elab_subs: Vec<(u32, Body)>,
+    bck: Vec<BckInfo>,
+}
+
+/// 前回のビルドから読み込んだ MIR（型検査を省いた本体の分）
+pub struct LoadedMir {
+    pub pre: Option<(Body, Vec<(u32, Body)>)>,
+    pub elab: Body,
+    pub elab_subs: Vec<(u32, Body)>,
+    pub bck: Vec<BckInfo>,
+}
+
+pub struct FrontCache {
+    path: PathBuf,
+    salt: [u8; 32],
+    data: Vec<u8>,
+    /// 鍵 → data の中の範囲
+    old: std::collections::HashMap<[u8; 32], (usize, usize)>,
+    /// 今回のビルドで使った鍵 → 保存する内容（前回のものはそのまま写す）
+    new: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    /// 型検査を省いた本体の MIR（MIR の構築で使う）
+    pub loaded: std::collections::HashMap<DefId, LoadedMir>,
+    /// 借用検査の前の MIR を tcx に置いた本体の、drop を展開した MIR：(本体, クロージャ・comptime ブロックの番号) → MIR
+    pub elab: std::collections::HashMap<(DefId, Option<u32>), Body>,
+    /// drop を展開した MIR を最初から tcx に置いた本体（借用検査をやり直すときは作り直す）
+    pub elaborated: HashSet<(DefId, Option<u32>)>,
+    /// 読み込んだ本体の借用検査の鍵の材料
+    pub bck: std::collections::HashMap<(DefId, Option<u32>), ([u8; 16], Vec<DefId>)>,
+    /// 今回型検査して誤りのなかった本体（MIR を作ったら保存する）：本体 → 鍵
+    pending: std::collections::HashMap<DefId, [u8; 32]>,
+    /// MIR を作った本体（drop を展開したら保存する）
+    staged: Vec<(DefId, [u8; 32], std::rc::Rc<TypeckResults>, Body, Vec<(u32, Body)>)>,
+    /// すべての入力ファイルの全文の指紋（本体の外を指す位置を含む項目を使い回すかどうか）
+    all_text: Option<[u8; 32]>,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+/// 可変長の整数で書く（大きさが半分ほどになる）
+fn bincode_opts() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_varint_encoding()
+}
+
+fn all_text_hash(tcx: &Tcx) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for sf in &tcx.sm.files {
+        h.update((sf.text.len() as u64).to_le_bytes());
+        h.update(sf.text.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// 型検査を使い回せる関数の範囲（本体が `{ … }` で書かれ、中に項目を持たない関数の、シグネチャと本体）
+fn body_range(tcx: &Tcx, d: DefId) -> Option<tsr_diag::Span> {
+    let DefAst::Fn(f) = &tcx.def(d).ast else { return None };
+    let sp = f.body.as_ref()?.span;
+    if tcx.block_mods.keys().any(|s| s.file == sp.file && s.lo >= sp.lo && s.hi <= sp.hi) {
+        return None;
+    }
+    let sf = tcx.sm.files.get(sp.file as usize)?;
+    let t = sf.text.as_bytes();
+    let (lo, hi) = (sp.lo as usize, sp.hi as usize);
+    if !(lo < hi && hi <= t.len() && t[lo] == b'{' && t[hi - 1] == b'}') || f.span.file != sp.file {
+        return None;
+    }
+    // 引数の位置などはシグネチャを指すので、関数の項目全体を基準にする
+    Some(tsr_diag::Span { file: sp.file, lo: sp.lo.min(f.span.lo), hi: sp.hi.max(f.span.hi) })
+}
+
+impl FrontCache {
+    pub fn open(tcx: &Tcx) -> Option<FrontCache> {
+        let dir = tcx.opts.incr_dir.as_ref()?;
+        let path = dir.join(if tcx.opts.test_mode { "front-test.bin" } else { "front-bin.bin" });
+        let salt = salt(tcx);
+        let mut old = std::collections::HashMap::new();
+        let mut data = vec![];
+        if let Ok(d) = std::fs::read(&path) {
+            let h = FRONT_MAGIC.len() + 32;
+            if d.len() >= h && &d[..FRONT_MAGIC.len()] == FRONT_MAGIC && d[FRONT_MAGIC.len()..h] == salt {
+                let mut at = h;
+                while at + 36 <= d.len() {
+                    let key: [u8; 32] = d[at..at + 32].try_into().unwrap();
+                    let len = u32::from_le_bytes(d[at + 32..at + 36].try_into().unwrap()) as usize;
+                    at += 36;
+                    if at + len > d.len() {
+                        break;
+                    }
+                    old.insert(key, (at, len));
+                    at += len;
+                }
+                data = d;
+            }
+        }
+        Some(FrontCache {
+            path,
+            salt,
+            data,
+            old,
+            new: Default::default(),
+            loaded: Default::default(),
+            pending: Default::default(),
+            elab: Default::default(),
+            elaborated: Default::default(),
+            bck: Default::default(),
+            staged: vec![],
+            all_text: None,
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    fn key(&self, tcx: &Tcx, d: DefId, sp: tsr_diag::Span) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(FRONT_MAGIC);
+        h.update(self.salt);
+        h.update(d.0.to_le_bytes());
+        h.update(sp.file.to_le_bytes());
+        h.update(&tcx.sm.files[sp.file as usize].text.as_bytes()[sp.lo as usize..sp.hi as usize]);
+        h.finalize().into()
+    }
+
+    fn all_text(&mut self, tcx: &Tcx) -> [u8; 32] {
+        *self.all_text.get_or_insert_with(|| all_text_hash(tcx))
+    }
+
+    /// 前回の型検査の結果があれば読み込む（MIR は self.loaded に置く）。クロージャのシグネチャは tcx に登録する
+    pub fn load(&mut self, tcx: &Tcx, d: DefId) -> Option<TypeckResults> {
+        let sp = body_range(tcx, d)?;
+        let key = self.key(tcx, d, sp);
+        let Some(&(at, len)) = self.old.get(&key) else {
+            self.misses += 1;
+            self.pending.insert(d, key);
+            return None;
+        };
+        let raw = &self.data[at..at + len];
+        let (pinned, body) = match raw.first() {
+            Some(0) => (None, &raw[1..]),
+            Some(1) if raw.len() >= 33 => (Some(<[u8; 32]>::try_from(&raw[1..33]).unwrap()), &raw[33..]),
+            _ => (None, &[][..]),
+        };
+        if let Some(p) = pinned {
+            let now = *self.all_text.get_or_insert_with(|| all_text_hash(tcx));
+            if p != now {
+                self.misses += 1;
+                self.pending.insert(d, key);
+                return None;
+            }
+        }
+        let (e, _) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || crate::ty::ty_table::scope(|| bincode_opts().deserialize::<FrontEntry>(body)));
+        let Ok(e) = e else {
+            self.misses += 1;
+            self.pending.insert(d, key);
+            return None;
+        };
+        self.hits += 1;
+        // 次回も使えるように、そのまま写す
+        let raw = raw.to_vec();
+        self.new.insert(key, raw);
+        {
+            let mut cs = tcx.closure_sigs.borrow_mut();
+            for (c, s) in e.closure_sigs {
+                cs.insert((d, c), s);
+            }
+        }
+        self.loaded.insert(d, LoadedMir { pre: e.pre, elab: e.elab, elab_subs: e.elab_subs, bck: e.bck });
+        Some(e.typeck)
+    }
+
+    /// 型検査で誤り・警告を出した本体：保存しない
+    pub fn forget(&mut self, d: DefId) {
+        self.pending.remove(&d);
+    }
+
+    /// MIR を作った本体を覚えておく（drop を展開した後で finish が保存する）
+    pub fn stage(&mut self, d: DefId, typeck: std::rc::Rc<TypeckResults>, mir: &Body, subs: &[(u32, Body)]) {
+        if let Some(key) = self.pending.remove(&d) {
+            self.staged.push((d, key, typeck, mir.clone(), subs.to_vec()));
+        }
+    }
+
+    /// 借用検査と drop の展開が誤りなく終わったら呼ぶ：覚えておいた本体を、展開した MIR とともに保存する
+    pub fn finish(&mut self, tcx: &Tcx) {
+        #[derive(serde::Serialize)]
+        struct EntryRef<'a> {
+            typeck: &'a TypeckResults,
+            closure_sigs: &'a [(u32, crate::ty::ClosureSig)],
+            pre: Option<(&'a Body, &'a [(u32, Body)])>,
+            elab: &'a Body,
+            elab_subs: &'a [(u32, Body)],
+            bck: &'a [BckInfo],
+        }
+        for (d, key, typeck, mir, subs) in std::mem::take(&mut self.staged) {
+            let Some(sp) = body_range(tcx, d) else { continue };
+            let Some(elab) = tcx.mir.get(&d) else { continue };
+            let Some(elab_subs) = subs.iter().map(|(k, _)| tcx.mir_sub.get(&(d, *k)).map(|b| (*k, (**b).clone()))).collect::<Option<Vec<_>>>() else { continue };
+            let closure_sigs: Vec<(u32, crate::ty::ClosureSig)> = {
+                let cs = tcx.closure_sigs.borrow();
+                let mut v: Vec<(u32, crate::ty::ClosureSig)> = cs.iter().filter(|((o, _), _)| *o == d).map(|((_, c), s)| (*c, s.clone())).collect();
+                v.sort_by_key(|x| x.0);
+                v
+            };
+            let mut bck = vec![];
+            let (h, r) = body_fingerprint(&mir);
+            bck.push((None, h, r));
+            for (k, b) in &subs {
+                let (h, r) = body_fingerprint(b);
+                bck.push((Some(*k), h, r));
+            }
+            let infers = tcx.all_generic_params(d).iter().any(|p| p.infer_from_body);
+            let e = EntryRef { typeck: &typeck, closure_sigs: &closure_sigs, pre: infers.then_some((&mir, &subs[..])), elab, elab_subs: &elab_subs, bck: &bck };
+            let (bytes, abs) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || {
+                // bincode::serialize は大きさを数える段階で型の表を埋めてしまうので、1 回で書く serialize_into を使う
+                let mut v = vec![];
+                crate::ty::ty_table::scope(|| bincode_opts().serialize_into(&mut v, &e)).map(|_| v)
+            });
+            let Ok(bytes) = bytes else { continue };
+            let mut raw = Vec::with_capacity(bytes.len() + 33);
+            if abs {
+                raw.push(1);
+                let p = self.all_text(tcx);
+                raw.extend_from_slice(&p);
+            } else {
+                raw.push(0);
+            }
+            raw.extend_from_slice(&bytes);
+            self.new.insert(key, raw);
+        }
+    }
+
+    pub fn save(&self) {
+        if let Some(d) = self.path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let mut data = FRONT_MAGIC.to_vec();
+        data.extend_from_slice(&self.salt);
+        for (k, v) in &self.new {
+            data.extend_from_slice(k);
+            data.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            data.extend_from_slice(v);
+        }
+        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }

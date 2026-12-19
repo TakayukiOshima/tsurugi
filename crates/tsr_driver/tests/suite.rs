@@ -449,7 +449,13 @@ fn incremental() {
         text
     };
     let stat = |text: &str| -> (usize, usize) {
-        let line = text.lines().find(|l| l.starts_with("incremental: ") && l.contains("reused") && !l.contains("borrow check")).unwrap_or_else(|| panic!("no incremental line:\n{}", text));
+        let line = text.lines().find(|l| l.starts_with("incremental: ") && l.contains("reused") && !l.contains("borrow check") && !l.contains("typeck+MIR")).unwrap_or_else(|| panic!("no incremental line:\n{}", text));
+        let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        (nums[0], nums[1])
+    };
+    // 型検査と MIR の構築の使い回し（§15.4.1）：(使い回した数, 型検査した数)
+    let front = |text: &str| -> (usize, usize) {
+        let line = text.lines().find(|l| l.starts_with("incremental: typeck+MIR")).unwrap_or_else(|| panic!("no typeck+MIR line:\n{}", text));
         let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
         (nums[0], nums[1])
     };
@@ -460,6 +466,8 @@ fn incremental() {
     let t1 = build();
     let (r1, c1) = stat(&t1);
     assert_eq!(r1, 0, "{}", t1);
+    let (fr1, fb1) = front(&t1);
+    assert!(fr1 == 0 && fb1 > 10, "{}", t1);
     assert!(c1 > 10, "{}", t1);
     assert_eq!(run(), "hello 19\n");
     // 2 回目：入力が同じなのでビルドを省く
@@ -470,6 +478,8 @@ fn incremental() {
     let t3 = build();
     let (r3, c3) = stat(&t3);
     assert!(c3 >= 1 && c3 <= 2, "{}", t3);
+    // 型検査し直すのは本体を変えた greeting だけ
+    assert_eq!(front(&t3), (fb1 - 1, 1), "{}", t3);
     assert_eq!(r3 + c3, c1, "{}", t3);
     assert_eq!(run(), "bonjour 19\n");
     let incr_bin = sha(&exe);
@@ -484,6 +494,8 @@ fn incremental() {
     let t5 = build();
     let (r5, c5) = stat(&t5);
     assert!(r5 > 0 && c5 >= 2, "{}", t5);
+    // 列挙型（本体の外）が変わったので、すべて型検査し直す
+    assert_eq!(front(&t5).0, 0, "{}", t5);
     assert_eq!(run(), "bonjour 20\nextra\n");
     // 壊れたキャッシュは捨ててビルドし直す
     for f in std::fs::read_dir(dir.join("target/debug/incremental")).unwrap() {
@@ -571,6 +583,27 @@ fn incremental_borrowck() {
     let (s7, t7) = build();
     assert!(s7, "{}", t7);
     assert_eq!(stat(&t7).0, 0, "{}", t7);
+    // 本体からライフタイム関係を推論する非公開関数（§7.5）の本体だけを変える：main は型検査も MIR の構築も
+    // 使い回すが、呼び出し先の関係が変わったので借用検査はやり直し、エラーを見つける（§15.4.1）
+    let pick = |from: &str| format!("fn pick(a: &Vec[i64], b: &Vec[i64]) -> &i64 {{\n    {}.get(0).unwrap()\n}}\n\nfn main() {{\n    let x = Vec.from([1, 2, 3])\n    let mut y = Vec.from([4, 5])\n    let r = pick(&x, &y)\n    y.push(6)\n    println(\"{{}} {{}}\", r, y.len())\n}}\n", from);
+    let front = |text: &str| -> (usize, usize) {
+        let line = text.lines().find(|l| l.starts_with("incremental: typeck+MIR")).unwrap_or_else(|| panic!("no typeck+MIR line:\n{}", text));
+        let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        (nums[0], nums[1])
+    };
+    std::fs::write(dir.join("src/main.tsr"), pick("a")).unwrap();
+    let (s8, t8) = build();
+    assert!(s8, "{}", t8);
+    assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), "1 3\n");
+    std::fs::write(dir.join("src/main.tsr"), pick("b")).unwrap();
+    let (s9, t9) = build();
+    assert!(!s9 && t9.contains("E3002"), "{}", t9);
+    assert_eq!(front(&t9).1, 1, "{}", t9);
+    std::fs::write(dir.join("src/main.tsr"), pick("x").replace("x.get(0)", "a.get(1)")).unwrap();
+    let (s10, t10) = build();
+    assert!(s10, "{}", t10);
+    assert_eq!(front(&t10).1, 1, "{}", t10);
+    assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), "2 3\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

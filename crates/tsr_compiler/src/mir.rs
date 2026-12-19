@@ -12,7 +12,7 @@ pub type Local = u32;
 pub type BB = u32;
 pub const RETURN_PLACE: Local = 0;
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct LocalDecl {
     pub ty: Ty,
     pub mutable: bool,
@@ -22,7 +22,7 @@ pub struct LocalDecl {
     pub is_user: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub enum Proj {
     Field(u32, Ty),
     Deref,
@@ -37,7 +37,7 @@ pub enum Proj {
     Downcast(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub struct Place {
     pub local: Local,
     pub proj: Rc<[Proj]>,
@@ -66,7 +66,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum ConstKind {
     /// 整数（ビット列。符号付きも2の補数で格納）
     Int(u128),
@@ -134,13 +134,13 @@ pub fn resolve_param_const(substs: &Substs, i: u32, ty: &Ty) -> ConstKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub struct Constant {
     pub kind: ConstKind,
     pub ty: Ty,
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub enum Operand {
     Copy(Place),
     Move(Place),
@@ -165,7 +165,7 @@ impl Operand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BorrowKind {
     Shared,
     Mut,
@@ -173,13 +173,13 @@ pub enum BorrowKind {
     TwoPhase,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Neg,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CastKind {
     /// 数値・ポインタ間の変換
     Misc,
@@ -190,14 +190,14 @@ pub enum CastKind {
     RefToPtr,
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub enum AggKind {
     Tuple,
     Array(Ty),
     Adt(DefId, u32, Substs),
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub enum Rvalue {
     Use(Operand),
     Ref(BorrowKind, Place),
@@ -218,7 +218,7 @@ pub enum Rvalue {
     VtableLoad(Operand, u32),
 }
 
-#[derive(Clone, Debug, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Hash)]
 pub enum StmtKind {
     Assign(Place, Rvalue),
     StorageLive(Local),
@@ -226,13 +226,13 @@ pub enum StmtKind {
     Nop,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Statement {
     pub kind: StmtKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Hash)]
 pub enum AssertMsg {
     Bounds { len: Operand, index: Operand },
     Overflow(BinOp),
@@ -241,7 +241,7 @@ pub enum AssertMsg {
     RemZero,
 }
 
-#[derive(Clone, Debug, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Hash)]
 pub enum TermKind {
     Goto(BB),
     SwitchInt { discr: Operand, targets: Vec<(u128, BB)>, otherwise: BB },
@@ -252,7 +252,7 @@ pub enum TermKind {
     Unreachable,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Terminator {
     pub kind: TermKind,
     pub span: Span,
@@ -289,7 +289,7 @@ impl Terminator {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct BlockData {
     pub stmts: Vec<Statement>,
     pub term: Option<Terminator>,
@@ -303,12 +303,12 @@ impl BlockData {
 }
 
 /// 2段階借用の情報：借用を作った位置と、それが使われる位置（呼出し）
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TwoPhaseInfo {
     pub temp: Local,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Body {
     pub owner: DefId,
     pub locals: Vec<LocalDecl>,
@@ -323,7 +323,7 @@ pub struct Body {
     pub caller_loc: Option<Local>,
 }
 
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Hash)]
 pub enum BodyKind {
     Fn,
     Const,

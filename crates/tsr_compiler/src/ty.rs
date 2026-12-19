@@ -7,10 +7,10 @@ use std::rc::Rc;
 pub const AUTO_SEND: u8 = 1;
 pub const AUTO_SHARE: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntTy {
     I8,
     I16,
@@ -98,19 +98,19 @@ impl IntTy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatTy {
     F32,
     F64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Mutbl {
     Not,
     Mut,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Region {
     Erased,
     Static,
@@ -120,7 +120,7 @@ pub enum Region {
     Var(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Const {
     Val(u64),
     Param(u32, Rc<str>),
@@ -131,7 +131,7 @@ pub enum Const {
     Op(ConstOp, Rc<Const>, Rc<Const>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConstOp {
     Add,
     /// 引き算は 0 で止まる（`N - k` は N < k なら 0）
@@ -547,7 +547,7 @@ impl fmt::Display for ConstDisplay<'_> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GenericArg {
     Ty(Ty),
     Region(Region),
@@ -569,21 +569,21 @@ pub fn empty_substs() -> Substs {
     Rc::from(Vec::new())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InferTy {
     Var(u32),
     Int(u32),
     Float(u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FnPtrSig {
     pub inputs: Vec<Ty>,
     pub output: Ty,
     pub abi_c: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKind {
     Bool,
     Char,
@@ -615,8 +615,89 @@ pub enum TyKind {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Ty(pub Rc<TyKind>);
 
+/// 増分コンパイルのキャッシュでの型の保存（frontcache.rs）。[`ty_table::scope`] の中では、同じ型を
+/// 2 回目からは番号で書き、読むときも同じ Rc を共有する（型検査の結果には同じ型が何度も現れるため）
+pub mod ty_table {
+    use super::{Ty, TyKind};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct Table {
+        on: bool,
+        written: HashMap<Ty, u32>,
+        /// 書いた型の数
+        keep: Vec<Ty>,
+        read: Vec<Ty>,
+    }
+
+    thread_local! {
+        static T: RefCell<Table> = RefCell::new(Table::default());
+    }
+
+    pub fn scope<R>(f: impl FnOnce() -> R) -> R {
+        let old = T.with(|t| std::mem::replace(&mut *t.borrow_mut(), Table { on: true, ..Default::default() }));
+        let r = f();
+        T.with(|t| *t.borrow_mut() = old);
+        r
+    }
+
+    #[derive(serde::Serialize)]
+    enum ReprRef<'a> {
+        New(&'a TyKind),
+        Ref(u32),
+    }
+
+    #[derive(serde::Deserialize)]
+    enum Repr {
+        New(TyKind),
+        Ref(u32),
+    }
+
+    impl serde::Serialize for Ty {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let (on, seen) = T.with(|t| {
+                let t = t.borrow();
+                (t.on, if t.on { t.written.get(self).copied() } else { None })
+            });
+            if let Some(i) = seen {
+                return ReprRef::Ref(i).serialize(s);
+            }
+            // 子の型を先に書く（読む側も子を先に作る）ので、番号は書き終えてから振る
+            let r = ReprRef::New(&self.0).serialize(s)?;
+            if on {
+                T.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let i = t.keep.len() as u32;
+                    t.written.insert(self.clone(), i);
+                    t.keep.push(self.clone());
+                });
+            }
+            Ok(r)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Ty {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Ty, D::Error> {
+            match Repr::deserialize(d)? {
+                Repr::New(k) => {
+                    let t = Ty(std::rc::Rc::new(k));
+                    T.with(|tb| {
+                        let mut tb = tb.borrow_mut();
+                        if tb.on {
+                            tb.read.push(t.clone());
+                        }
+                    });
+                    Ok(t)
+                }
+                Repr::Ref(i) => T.with(|tb| tb.borrow().read.get(i as usize).cloned()).ok_or_else(|| serde::de::Error::custom("bad type index")),
+            }
+        }
+    }
+}
+
 /// クロージャの呼出し方（捕捉した変数の使い方から決まる）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ClosureKind {
     /// 共有参照を通して呼べる
     Fn,
@@ -641,7 +722,7 @@ impl ClosureKind {
 }
 
 /// 型検査が決めたクロージャのシグネチャ（定義元のジェネリクスで書かれる）
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct ClosureSig {
     pub inputs: Vec<Ty>,
     pub output: Ty,

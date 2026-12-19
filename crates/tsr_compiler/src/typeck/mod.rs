@@ -14,7 +14,7 @@ use traits::{ParamEnv, SelectResult};
 use tsr_diag::{Diagnostic, Span};
 use tsr_syntax::ast::{BinOp, Lit, UnOp};
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Adjust {
     NeverToAny,
     /// 参照外し：None は組込み、Some は Deref トレイト（メソッド・代入・参照外し後の型）
@@ -28,13 +28,13 @@ pub enum Adjust {
     ReifyFnPtr(Ty),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingMode {
     ByValue,
     ByRef(Mutbl),
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct ForInfo {
     pub into_iter: Option<(DefId, Substs)>,
     pub next: (DefId, Substs),
@@ -42,7 +42,7 @@ pub struct ForInfo {
     pub item_ty: Ty,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TryInfo {
     pub is_option: bool,
     /// エラー型の変換（From.from）
@@ -51,14 +51,14 @@ pub struct TryInfo {
     pub err_ty: Ty,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum FmtPiece {
     Lit(String),
     Arg(FmtHole),
 }
 
 /// 幅・精度：なし、定数、usize の引数（位置）
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum FmtCount {
     None,
     Lit(usize),
@@ -66,7 +66,7 @@ pub enum FmtCount {
 }
 
 /// 書式文字列の穴（§13.3）
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FmtHole {
     /// 書式化する引数の位置
     pub index: usize,
@@ -95,7 +95,7 @@ pub const FMT_MINUS: u32 = 512;
 pub const FMT_DEBUG_LOWER_HEX: u32 = 1024;
 pub const FMT_DEBUG_UPPER_HEX: u32 = 2048;
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FmtInfo {
     pub pieces: Vec<FmtPiece>,
     /// 書式化関数（assert_eq の Eq.eq・Debug.fmt と、各穴の Display.fmt・Debug.fmt など）
@@ -104,20 +104,20 @@ pub struct FmtInfo {
     pub first_arg: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum OpKind {
     Builtin,
     /// 演算子トレイトのメソッド呼出し（Add.add など）。by_ref は引数を参照で渡すか
     Overloaded { method: DefId, substs: Substs, by_ref: bool, negate: bool },
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct IndexOverload {
     pub index: (DefId, Substs),
     pub index_mut: Option<(DefId, Substs)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct ClosureInfo {
     pub inputs: Vec<Ty>,
     pub output: Ty,
@@ -129,7 +129,7 @@ pub struct ClosureInfo {
 }
 
 /// 外側の変数の捕捉の仕方
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
     /// 共有参照 `&x` を環境に入れる
     ByRef,
@@ -141,7 +141,7 @@ pub enum CaptureMode {
     Reborrow,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Capture {
     pub local: LocalId,
     pub mode: CaptureMode,
@@ -150,7 +150,7 @@ pub struct Capture {
 }
 
 /// クロージャ・Fn 境界を持つ値の呼出しで、呼び出す値をどう渡すか
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallMode {
     /// `&f` を渡す（Fn）
     Ref,
@@ -160,14 +160,14 @@ pub enum CallMode {
     Value,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub struct ClosureCall {
     /// 呼び出す値に至るまでに外す参照の数（`f: &F` なら 1）
     pub derefs: u32,
     pub mode: CallMode,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct TypeckResults {
     pub owner: Option<DefId>,
     pub expr_tys: Vec<Ty>,
@@ -291,7 +291,7 @@ pub struct FnCtxt<'a> {
     closure_floor: Option<LocalId>,
 }
 
-pub fn typeck_all(tcx: &mut Tcx) {
+pub fn typeck_all(tcx: &mut Tcx, mut cache: Option<&mut crate::frontcache::FrontCache>) {
     // 型注釈のない const を先に検査して型を確定する
     let mut consts: Vec<DefId> = tcx.hir.keys().copied().filter(|d| matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     consts.sort();
@@ -326,7 +326,20 @@ pub fn typeck_all(tcx: &mut Tcx) {
     let mut ds: Vec<DefId> = tcx.hir.keys().copied().filter(|d| !matches!(tcx.def(*d).kind, DefKind::Const | DefKind::Static)).collect();
     ds.sort();
     for d in ds {
+        // 増分コンパイル（§15.4.1）：本体が前回と同じなら、前回の結果を使う（frontcache.rs）
+        if let Some(c) = cache.as_deref_mut() {
+            if let Some(r) = c.load(tcx, d) {
+                tcx.typeck.insert(d, Rc::new(r));
+                continue;
+            }
+        }
+        let before = tcx.diags.len();
         let r = typeck_body(tcx, d);
+        if let Some(c) = cache.as_deref_mut() {
+            if r.tainted || tcx.diags.len() != before {
+                c.forget(d);
+            }
+        }
         tcx.typeck.insert(d, Rc::new(r));
     }
 }

@@ -123,30 +123,68 @@ impl Tcx {
     }
 }
 
-pub fn build_all(tcx: &mut Tcx) {
+pub fn build_all(tcx: &mut Tcx, mut cache: Option<&mut crate::frontcache::FrontCache>) {
     let mut ds: Vec<DefId> = tcx.typeck.keys().copied().collect();
     ds.sort();
     let mut out = vec![];
     let mut subs = vec![];
     for d in ds {
+        // 増分コンパイル：型検査を省いた本体は、前回の MIR を使う
+        if let Some(c) = cache.as_deref_mut() {
+            if let Some(l) = c.loaded.remove(&d) {
+                for (k, h, r) in l.bck {
+                    c.bck.insert((d, k), (h, r));
+                }
+                match l.pre {
+                    // 借用検査の前の MIR を置き、drop を展開した MIR は借用検査の後で使う
+                    Some((m, ss)) => {
+                        out.push((d, m));
+                        for (k, b) in ss {
+                            subs.push(((d, k), b));
+                        }
+                        c.elab.insert((d, None), l.elab);
+                        for (k, b) in l.elab_subs {
+                            c.elab.insert((d, Some(k)), b);
+                        }
+                    }
+                    // drop を展開した MIR を置く（借用検査をやり直すときは rebuild で作り直す）
+                    None => {
+                        out.push((d, l.elab));
+                        c.elaborated.insert((d, None));
+                        for (k, b) in l.elab_subs {
+                            subs.push(((d, k), b));
+                            c.elaborated.insert((d, Some(k)));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let tr = tcx.typeck[&d].clone();
         if tr.tainted {
             continue;
         }
         let hir = tcx.hir[&d].clone();
         let b = build_body(tcx, d, &hir, &tr, BodyKind::Fn);
-        out.push((d, b));
+        let mut mine = vec![];
         for &c in &hir.closures {
             let cb = build_body(tcx, d, &hir, &tr, BodyKind::Closure(c));
-            subs.push(((d, c), cb));
+            mine.push((c, cb));
         }
         // comptime ブロック
         for (i, e) in hir.exprs.iter().enumerate() {
             if let ExprKind::Comptime(x, _) = e.kind {
                 let _ = x;
                 let cb = build_body(tcx, d, &hir, &tr, BodyKind::Comptime(i as u32));
-                subs.push(((d, i as u32), cb));
+                mine.push((i as u32, cb));
             }
+        }
+        if let Some(c) = cache.as_deref_mut() {
+            c.stage(d, tr.clone(), &b, &mine);
+        }
+        out.push((d, b));
+        for (k, cb) in mine {
+            subs.push(((d, k), cb));
         }
     }
     for (d, b) in out {
@@ -155,6 +193,19 @@ pub fn build_all(tcx: &mut Tcx) {
     for (k, b) in subs {
         tcx.mir_sub.insert(k, Rc::new(b));
     }
+}
+
+/// 型検査の結果から、借用検査の前の MIR を作り直す（増分コンパイルで、drop を展開した MIR だけを読み込んだ本体の
+/// 借用検査をやり直すとき）。sub は None なら本体、Some(番号) ならクロージャ・comptime ブロック
+pub fn rebuild(tcx: &Tcx, d: DefId, sub: Option<u32>) -> Body {
+    let hir = tcx.hir[&d].clone();
+    let tr = tcx.typeck[&d].clone();
+    let kind = match sub {
+        None => BodyKind::Fn,
+        Some(k) if hir.closures.contains(&k) => BodyKind::Closure(k),
+        Some(k) => BodyKind::Comptime(k),
+    };
+    build_body(tcx, d, &hir, &tr, kind)
 }
 
 pub fn build_body(tcx: &Tcx, d: DefId, hir: &hir::Body, tr: &TypeckResults, kind: BodyKind) -> Body {

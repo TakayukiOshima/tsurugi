@@ -205,3 +205,72 @@ impl Diags {
         self.len() == 0
     }
 }
+
+/// 増分コンパイルのキャッシュ（tsr_compiler の frontcache）での位置の保存。
+///
+/// 関数本体の中の位置は本体の先頭からの相対値で保存し、読み込むときに今回の本体の位置に付け替える。
+/// こうすると、前にある関数を編集して本体の位置がずれても、キャッシュを使い回せる。本体の外を指す位置は
+/// そのまま保存し、[`span_reloc::absolute_used`] で分かるようにする（呼び出し側は位置が変わらないときだけ使い回す）
+pub mod span_reloc {
+    use super::Span;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    struct Base {
+        file: u32,
+        lo: u32,
+        hi: u32,
+    }
+
+    thread_local! {
+        static BASE: Cell<Option<Base>> = const { Cell::new(None) };
+        static ABS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 本体の範囲（file の lo..hi）を基準にして f を実行する。f の中で本体の外を指す位置を保存したら true も返す
+    pub fn with_base<R>(file: u32, lo: u32, hi: u32, f: impl FnOnce() -> R) -> (R, bool) {
+        let old = BASE.with(|b| b.replace(Some(Base { file, lo, hi })));
+        let old_abs = ABS.with(|a| a.replace(false));
+        let r = f();
+        let abs = ABS.with(|a| a.replace(old_abs));
+        BASE.with(|b| b.set(old));
+        (r, abs)
+    }
+
+    pub(super) fn encode(s: &Span) -> (u8, u32, u32, u32) {
+        if *s == Span::DUMMY {
+            return (0, 0, 0, 0);
+        }
+        if let Some(b) = BASE.with(|b| b.get()) {
+            if s.file == b.file && s.lo >= b.lo && s.hi <= b.hi && s.lo <= s.hi {
+                return (1, 0, s.lo - b.lo, s.hi - b.lo);
+            }
+        }
+        ABS.with(|a| a.set(true));
+        (2, s.file, s.lo, s.hi)
+    }
+
+    pub(super) fn decode(t: (u8, u32, u32, u32)) -> Span {
+        match t.0 {
+            0 => Span::DUMMY,
+            1 => {
+                let b = BASE.with(|b| b.get()).unwrap_or(Base { file: u32::MAX, lo: 0, hi: 0 });
+                Span { file: b.file, lo: b.lo + t.2, hi: b.lo + t.3 }
+            }
+            _ => Span { file: t.1, lo: t.2, hi: t.3 },
+        }
+    }
+}
+
+impl serde::Serialize for Span {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&span_reloc::encode(self), s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Span {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Span, D::Error> {
+        let t: (u8, u32, u32, u32) = serde::Deserialize::deserialize(d)?;
+        Ok(span_reloc::decode(t))
+    }
+}

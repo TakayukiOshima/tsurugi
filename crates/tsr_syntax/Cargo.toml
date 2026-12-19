@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 tsr_diag = { path = "../tsr_diag" }
+serde = { version = "1", features = ["derive"] }
