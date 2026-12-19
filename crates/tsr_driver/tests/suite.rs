@@ -390,7 +390,7 @@ fn incremental() {
         text
     };
     let stat = |text: &str| -> (usize, usize) {
-        let line = text.lines().find(|l| l.starts_with("incremental: ") && l.contains("reused")).unwrap_or_else(|| panic!("no incremental line:\n{}", text));
+        let line = text.lines().find(|l| l.starts_with("incremental: ") && l.contains("reused") && !l.contains("borrow check")).unwrap_or_else(|| panic!("no incremental line:\n{}", text));
         let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
         (nums[0], nums[1])
     };
@@ -442,5 +442,70 @@ fn incremental() {
     let o = tsr().arg("build").arg("--timings").current_dir(&dir).env("TSR_INCREMENTAL", "0").output().unwrap();
     let text = output_text(&o);
     assert!(o.status.success() && !text.contains("incremental:"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_borrowck() {
+    let dir = std::env::temp_dir().join(format!("tsr-incr-bck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"bck_demo\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    let lib = |sig: &str| format!("pub fn first(v: &Vec[i64]{}) -> &i64 {{\n    v.get(0).unwrap()\n}}\n\npub fn twice(x: i64) -> i64 {{\n    x * 2\n}}\n", sig);
+    let main = |body: &str| format!("use bck_demo.util.{{first, twice}}\n\nfn main() {{\n{}}}\n", body);
+    let ok = "    let mut v = Vec.from([1, 2, 3])\n    let f = *first(&v)\n    v.push(twice(f))\n    println(\"{} {}\", v.len(), f)\n";
+    let bad_borrow = "    let mut v = Vec.from([1, 2, 3])\n    let f = first(&v)\n    v.push(twice(1))\n    println(\"{} {}\", v.len(), f)\n";
+    let bad_mut = "    let v = Vec.from([1, 2, 3])\n    let f = *first(&v)\n    v.push(twice(f))\n    println(\"{} {}\", v.len(), f)\n";
+    std::fs::write(dir.join("src/util.tsr"), lib("")).unwrap();
+    std::fs::write(dir.join("src/main.tsr"), main(ok)).unwrap();
+    let build = || {
+        let o = tsr().arg("build").arg("--timings").current_dir(&dir).env_remove("TSR_INCREMENTAL").output().unwrap();
+        (o.status.success(), output_text(&o))
+    };
+    let stat = |text: &str| -> (usize, usize) {
+        let line = text.lines().find(|l| l.starts_with("incremental: borrow check")).unwrap_or_else(|| panic!("no borrow check line:\n{}", text));
+        let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        (nums[0], nums[1])
+    };
+    // 1 回目：すべて検査する
+    let (s1, t1) = build();
+    assert!(s1, "{}", t1);
+    let (r1, c1) = stat(&t1);
+    assert_eq!(r1, 0, "{}", t1);
+    assert!(c1 > 2, "{}", t1);
+    // 本体に借用エラーを入れる：キャッシュがあってもエラーになる
+    std::fs::write(dir.join("src/main.tsr"), main(bad_borrow)).unwrap();
+    let (s2, t2) = build();
+    assert!(!s2 && t2.contains("E3"), "{}", t2);
+    let (r2, c2) = stat(&t2);
+    assert!(r2 > 0 && c2 >= 1, "{}", t2);
+    // もう一度ビルドしても同じエラー（エラーになった結果は覚えない）
+    let (s3, t3) = build();
+    assert!(!s3 && t3.contains("E3"), "{}", t3);
+    // mut を外す：これもエラー
+    std::fs::write(dir.join("src/main.tsr"), main(bad_mut)).unwrap();
+    let (s4, t4) = build();
+    assert!(!s4, "{}", t4);
+    // 直す：main だけを検査し直す
+    std::fs::write(dir.join("src/main.tsr"), main(ok)).unwrap();
+    let (s5, t5) = build();
+    assert!(s5, "{}", t5);
+    let (r5, c5) = stat(&t5);
+    assert!(r5 > 0 && c5 >= 1 && c5 < c1, "{}", t5);
+    let exe = dir.join("target/debug/bck_demo");
+    assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), "4 1\n");
+    // 関数の形（本体の外）を変える：すべて検査し直す
+    std::fs::write(dir.join("src/util.tsr"), lib("") + "\npub fn three() -> i64 {\n    3\n}\n").unwrap();
+    let (s6, t6) = build();
+    assert!(s6, "{}", t6);
+    assert_eq!(stat(&t6).0, 0, "{}", t6);
+    // 壊れたキャッシュは捨てる
+    for e in ["borrowck-bin.bin"] {
+        std::fs::write(dir.join("target/debug/incremental").join(e), b"TSRBCK1\ngarbage").unwrap();
+    }
+    std::fs::write(dir.join("src/main.tsr"), main(&ok.replace("println", "println(\"x\")\n    println"))).unwrap();
+    let (s7, t7) = build();
+    assert!(s7, "{}", t7);
+    assert_eq!(stat(&t7).0, 0, "{}", t7);
     let _ = std::fs::remove_dir_all(&dir);
 }

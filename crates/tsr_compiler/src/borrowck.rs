@@ -2391,6 +2391,14 @@ enum Access {
 /// 開いた Drop は次の周回で再び解析され、ムーブ済みのものは取り除かれる。変更があれば true
 fn open_partial_drops(tcx: &Tcx, body: &mut Body) -> bool {
     let mut md = MoveData::new(body);
+    // 開く候補（部分を持つ場所の Drop）がなければ、データフロー解析をせずに終わる
+    let candidate = body.blocks.iter().any(|blk| match &blk.term {
+        Some(Terminator { kind: TermKind::Drop { place, .. }, .. }) => md.path_of(place, false).map_or(false, |mp| !md.paths[mp].children.is_empty()),
+        _ => false,
+    });
+    if !candidate {
+        return false;
+    }
     let entry = init_dataflow(body, &mut md);
     let env = tcx.param_env(body.owner);
     let mut opened: Vec<(BB, Place, BB, Span)> = vec![];
@@ -2673,21 +2681,57 @@ enum DropPlan {
 }
 
 pub fn borrowck_all(tcx: &mut Tcx) {
+    // 増分コンパイル（§15.4.1）：前回のビルドで誤りなしと分かっている本体は検査を省く（frontcache.rs）
+    let mut cache = crate::frontcache::CheckCache::open(tcx, if tcx.opts.test_mode { "borrowck-test.bin" } else { "borrowck-bin.bin" });
     let mut ds: Vec<DefId> = tcx.mir.keys().copied().collect();
     ds.sort();
     for d in &ds {
         let body = tcx.mir[d].clone();
+        let params = tcx.all_generic_params(*d);
+        let infers = params.iter().any(|p| p.infer_from_body);
+        // 関係を推論する本体は、推論の結果を残すため毎回検査する
+        let key = if infers { None } else { cache.as_ref().map(|c| c.key(tcx, &body)) };
+        if let (Some(k), Some(c)) = (&key, cache.as_mut()) {
+            if c.hit(k) {
+                continue;
+            }
+        }
+        let before = tcx.diags.len();
         if let Some(v) = check_body_regions(tcx, &body, false) {
-            let params = tcx.all_generic_params(*d);
-            if params.iter().any(|p| p.infer_from_body) {
+            if infers {
                 tcx.inferred_outlives.borrow_mut().insert(*d, v);
             }
         }
+        if let (Some(k), Some(c)) = (key, cache.as_mut()) {
+            if tcx.diags.len() == before {
+                c.insert(k);
+            }
+        }
     }
-    let subs: Vec<(DefId, u32)> = tcx.mir_sub.keys().copied().collect();
+    let mut subs: Vec<(DefId, u32)> = tcx.mir_sub.keys().copied().collect();
+    subs.sort();
     for k in &subs {
         let body = tcx.mir_sub[k].clone();
+        let key = cache.as_ref().map(|c| c.key(tcx, &body));
+        if let (Some(key), Some(c)) = (&key, cache.as_mut()) {
+            if c.hit(key) {
+                continue;
+            }
+        }
+        let before = tcx.diags.len();
         check_body_regions(tcx, &body, false);
+        if let (Some(key), Some(c)) = (key, cache.as_mut()) {
+            if tcx.diags.len() == before {
+                c.insert(key);
+            }
+        }
+    }
+    if let Some(c) = &cache {
+        // 誤りがあっても、誤りのなかった本体の鍵は正しいので残す
+        c.save();
+        if tcx.opts.timings {
+            eprintln!("incremental: borrow check {} reused, {} checked", c.hits, c.misses);
+        }
     }
     if tcx.diags.has_errors() {
         return;

@@ -3,6 +3,7 @@ pub mod appmanifest;
 pub mod collect;
 pub mod alloc_hook;
 pub mod incr;
+pub mod frontcache;
 pub mod coroutine;
 pub mod testgen;
 pub mod debuginfo;
@@ -30,14 +31,29 @@ use tsr_diag::SourceMap;
 
 /// フロントエンド（名前解決〜型検査）を実行する
 pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) -> Tcx {
+    // --timings：段階ごとの時間
+    let tm = opts.timings;
+    let mut t0 = std::time::Instant::now();
+    let mut ph = |name: &str| {
+        if tm {
+            eprintln!("  {}: {:?}", name, t0.elapsed());
+        }
+        t0 = std::time::Instant::now();
+    };
     let mut tcx = Tcx::new(sm, opts);
     tcx.load_packages(pkgs);
+    ph("load");
     tcx.collect_signatures();
+    ph("collect signatures");
     lower::lower_all(&mut tcx);
+    ph("lower");
     typeck::typeck_all(&mut tcx);
+    ph("typeck");
     if !tcx.diags.has_errors() {
         mir_build::build_all(&mut tcx);
+        ph("build MIR");
         borrowck::borrowck_all(&mut tcx);
+        ph("borrow check");
     }
     if !tcx.diags.has_errors() {
         alloc_hook::apply(&mut tcx);
@@ -48,6 +64,7 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
     if !tcx.diags.has_errors() {
         eval_consts(&tcx);
     }
+    ph("coroutines, consts");
     tcx
 }
 

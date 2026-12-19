@@ -22,7 +22,7 @@ pub struct LocalDecl {
     pub is_user: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Proj {
     Field(u32, Ty),
     Deref,
@@ -37,7 +37,7 @@ pub enum Proj {
     Downcast(u32),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Place {
     pub local: Local,
     pub proj: Rc<[Proj]>,
@@ -94,6 +94,34 @@ pub enum ConstKind {
 }
 
 /// 値引数の定数を、具体的な代入のもとでの値（整数・bool・char）に置き換える
+impl std::hash::Hash for ConstKind {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match self {
+            ConstKind::Int(v) => v.hash(h),
+            ConstKind::Float(v) => v.to_bits().hash(h),
+            ConstKind::Bool(b) => b.hash(h),
+            ConstKind::Char(c) => c.hash(h),
+            ConstKind::Str(s) => s.hash(h),
+            ConstKind::ByteStr(b) => b.hash(h),
+            ConstKind::FnDef(d, s) | ConstKind::Item(d, s) => {
+                d.hash(h);
+                s.hash(h)
+            }
+            ConstKind::Comptime(d, i, s) | ConstKind::Closure(d, i, s) => {
+                d.hash(h);
+                i.hash(h);
+                s.hash(h)
+            }
+            // コンパイル時に評価した値（まれ）：表示した文字列で代える
+            ConstKind::Value(v) => format!("{:?}", v).hash(h),
+            ConstKind::Param(i) => i.hash(h),
+            ConstKind::StaticAddr(d) => d.hash(h),
+            ConstKind::Unit | ConstKind::Zst => {}
+        }
+    }
+}
+
 pub fn resolve_param_const(substs: &Substs, i: u32, ty: &Ty) -> ConstKind {
     let v = match substs.get(i as usize) {
         Some(GenericArg::Const(Const::Val(v))) => *v,
@@ -106,13 +134,13 @@ pub fn resolve_param_const(substs: &Substs, i: u32, ty: &Ty) -> ConstKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Constant {
     pub kind: ConstKind,
     pub ty: Ty,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Operand {
     Copy(Place),
     Move(Place),
@@ -145,13 +173,13 @@ pub enum BorrowKind {
     TwoPhase,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Neg,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CastKind {
     /// 数値・ポインタ間の変換
     Misc,
@@ -162,14 +190,14 @@ pub enum CastKind {
     RefToPtr,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum AggKind {
     Tuple,
     Array(Ty),
     Adt(DefId, u32, Substs),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Rvalue {
     Use(Operand),
     Ref(BorrowKind, Place),
@@ -190,7 +218,7 @@ pub enum Rvalue {
     VtableLoad(Operand, u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub enum StmtKind {
     Assign(Place, Rvalue),
     StorageLive(Local),
@@ -204,7 +232,7 @@ pub struct Statement {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub enum AssertMsg {
     Bounds { len: Operand, index: Operand },
     Overflow(BinOp),
@@ -213,7 +241,7 @@ pub enum AssertMsg {
     RemZero,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub enum TermKind {
     Goto(BB),
     SwitchInt { discr: Operand, targets: Vec<(u128, BB)>, otherwise: BB },
@@ -295,7 +323,7 @@ pub struct Body {
     pub caller_loc: Option<Local>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum BodyKind {
     Fn,
     Const,

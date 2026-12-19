@@ -389,8 +389,18 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
 
 /// 名前解決〜借用検査まで
 pub fn analyze(files: &[PathBuf], release: bool, test: bool, accept_signer: bool) -> Result<(Tcx, Option<Manifest>), String> {
+    analyze_with(files, release, test, accept_signer, false)
+}
+
+/// analyze と同じ。timings なら段階ごとの時間を表示する
+pub fn analyze_with(files: &[PathBuf], release: bool, test: bool, accept_signer: bool, timings: bool) -> Result<(Tcx, Option<Manifest>), String> {
     let l = load(files, accept_signer, test)?;
-    let opts = options_for(l.manifest.as_ref(), release, test);
+    let mut opts = options_for(l.manifest.as_ref(), release, test);
+    opts.timings = timings;
+    // 増分コンパイル（§15.4.1）：プロジェクトでは、フロントエンドの結果も target/<profile>/incremental に覚える
+    if l.manifest.is_some() && std::env::var("TSR_INCREMENTAL").map(|v| v != "0").unwrap_or(true) {
+        opts.incr_dir = Some(target_dir(l.manifest.as_ref(), release).join("incremental"));
+    }
     let tcx = tsr_compiler::analyze(l.sm, opts, l.pkgs);
     for d in l.pre_diags.take() {
         tcx.diags.emit(d);
@@ -536,7 +546,7 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
                 }
                 crate::fingerprint::clear(&target_dir(Some(pm), f.release), &pm.name);
             }
-            let (tcx, m) = match analyze(&f.files, f.release, false, f.accept_signer) {
+            let (tcx, m) = match analyze_with(&f.files, f.release, false, f.accept_signer, f.timings) {
                 Ok(x) => x,
                 Err(e) => return fail(&e),
             };

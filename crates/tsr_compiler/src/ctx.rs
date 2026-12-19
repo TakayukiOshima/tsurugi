@@ -339,6 +339,10 @@ pub struct Options {
     pub core_only: bool,
     /// 出力の対象（"x86_64-unknown-none-elf" など）。空なら Linux x86_64
     pub target_triple: String,
+    /// 増分コンパイルのキャッシュを置くディレクトリ（§15.4.1。None ならフロントエンドの結果を覚えない）
+    pub incr_dir: Option<std::path::PathBuf>,
+    /// 段階ごとの時間を表示する（`--timings`）
+    pub timings: bool,
 }
 
 pub struct Tcx {
