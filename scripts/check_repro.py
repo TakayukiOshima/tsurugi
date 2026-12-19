@@ -94,7 +94,8 @@ def packages(tree, quick):
     # ライブラリだけのパッケージ（src/lib.tsr があり src/main.tsr がない）は、依存する側のビルドで検査される
     def is_lib(p):
         return os.path.exists(os.path.join(tree, p, "src", "lib.tsr")) and not os.path.exists(os.path.join(tree, p, "src", "main.tsr"))
-    return [p for p in pkgs if not is_lib(p)]
+    # tests/ffi のパッケージは、suite の試験が先に作る C のライブラリ（c/）をリンクするので、単独ではビルドできない
+    return [p for p in pkgs if not is_lib(p) and not p.startswith("tests/ffi/")]
 
 
 def build_all(tree, i, tsr, quick, log):
@@ -125,6 +126,10 @@ def build_all(tree, i, tsr, quick, log):
                 continue
             tgt = os.path.join(d, "target", name)
             for rel, h in digest_dir(tgt).items():
+                # 増分コンパイルの記録（指紋・キャッシュ）は、ビルドしたディレクトリとファイルの更新時刻を含むので比べない
+                # （§15.4.1。成果物は使い回しても同じになる）
+                if rel.split(os.sep)[0] == "incremental" or rel.endswith(".key") or os.sep + "thinlto-cache" + os.sep in os.sep + rel:
+                    continue
                 res["%s/target/%s/%s" % (pkg, name, rel)] = h
     return res
 

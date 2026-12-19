@@ -369,7 +369,8 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
 }
 
 /// Intel CET（IBT・シャドースタック）向けのコード生成を LLVM のモジュールフラグで指定する。
-/// clang の -fcf-protection は C から IR を作るときにしか効かないため、IR に直接書く
+/// clang の -fcf-protection は C から IR を作るときにしか効かないため、IR に直接書く。
+/// デバッグ情報がすでに `!llvm.module.flags` を持っていればそこへ足し、メタデータの番号は使われていないものにする
 pub fn with_cf_protection(ll: &str, mode: &str) -> String {
     let (branch, ret) = match mode {
         "branch" => (true, false),
@@ -377,21 +378,48 @@ pub fn with_cf_protection(ll: &str, mode: &str) -> String {
         "full" => (true, true),
         _ => return ll.to_string(),
     };
-    let mut flags = vec![];
-    let mut s = ll.to_string();
-    if !s.ends_with('\n') {
-        s.push('\n');
+    let mut next = 90001u64;
+    for line in ll.lines() {
+        if let Some(rest) = line.strip_prefix('!') {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && rest[digits.len()..].trim_start().starts_with('=') {
+                if let Ok(n) = digits.parse::<u64>() {
+                    next = next.max(n + 1);
+                }
+            }
+        }
     }
+    let mut nodes = vec![];
     if branch {
-        s.push_str("!90001 = !{i32 8, !\"cf-protection-branch\", i32 1}\n");
-        flags.push("!90001");
+        nodes.push((next, "!{i32 8, !\"cf-protection-branch\", i32 1}"));
+        next += 1;
     }
     if ret {
-        s.push_str("!90002 = !{i32 8, !\"cf-protection-return\", i32 1}\n");
-        flags.push("!90002");
+        nodes.push((next, "!{i32 8, !\"cf-protection-return\", i32 1}"));
     }
-    s.push_str(&format!("!llvm.module.flags = !{{{}}}\n", flags.join(", ")));
-    s
+    let refs: Vec<String> = nodes.iter().map(|(n, _)| format!("!{}", n)).collect();
+    let mut out = String::with_capacity(ll.len() + 256);
+    let mut merged = false;
+    for line in ll.lines() {
+        if !merged {
+            if let Some(inner) = line.strip_prefix("!llvm.module.flags = !{").and_then(|r| r.strip_suffix('}')) {
+                let mut all: Vec<String> = inner.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                all.extend(refs.iter().cloned());
+                out.push_str(&format!("!llvm.module.flags = !{{{}}}\n", all.join(", ")));
+                merged = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    for (n, body) in &nodes {
+        out.push_str(&format!("!{} = {}\n", n, body));
+    }
+    if !merged {
+        out.push_str(&format!("!llvm.module.flags = !{{{}}}\n", refs.join(", ")));
+    }
+    out
 }
 
 /// ベアメタル向けのビルド：LLVM IR とアセンブリをオブジェクトにし、リンカスクリプトでリンクする（LR-01、LR-03）
@@ -478,5 +506,10 @@ mod cf_tests {
         assert!(f.contains("cf-protection-branch") && f.contains("cf-protection-return") && f.contains("!llvm.module.flags = !{!90001, !90002}"));
         let b = with_cf_protection("x\n", "branch");
         assert!(b.contains("cf-protection-branch") && !b.contains("cf-protection-return"));
+        // デバッグ情報の module.flags に足し、使われている番号を避ける
+        let d = with_cf_protection("x\n!llvm.module.flags = !{!95000, !95001}\n!95000 = !{i32 7, !\"Dwarf Version\", i32 4}\n!95001 = !{i32 2, !\"Debug Info Version\", i32 3}\n", "full");
+        assert_eq!(d.matches("!llvm.module.flags").count(), 1);
+        assert!(d.contains("!llvm.module.flags = !{!95000, !95001, !95002, !95003}"), "{}", d);
+        assert!(d.contains("!95002 = !{i32 8, !\"cf-protection-branch\", i32 1}") && d.contains("!95003 = !{i32 8, !\"cf-protection-return\", i32 1}"));
     }
 }
