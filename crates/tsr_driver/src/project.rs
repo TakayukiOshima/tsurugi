@@ -42,7 +42,7 @@ pub fn load_std(sm: &mut SourceMap, diags: &tsr_diag::Diags) -> SourcePackage {
         let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, diags);
         files.push((modpath, fid, ast));
     }
-    SourcePackage { name: "std".into(), is_std: true, is_user: false, files }
+    SourcePackage { name: "std".into(), is_std: true, is_user: false, layer: Default::default(), files }
 }
 
 pub fn collect_tsr(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -112,7 +112,7 @@ fn is_tty() -> bool {
     unsafe { isatty(2) == 1 }
 }
 
-fn read_package_dir(sm: &mut SourceMap, name: &str, src_dir: &Path, diags: &tsr_diag::Diags, is_user: bool) -> SourcePackage {
+fn read_package_dir(sm: &mut SourceMap, name: &str, src_dir: &Path, diags: &tsr_diag::Diags, is_user: bool, layer: &str) -> SourcePackage {
     let mut v = vec![];
     collect_tsr(src_dir, src_dir, &mut v);
     let mut files = vec![];
@@ -122,7 +122,7 @@ fn read_package_dir(sm: &mut SourceMap, name: &str, src_dir: &Path, diags: &tsr_
         let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, diags);
         files.push((module_path_of(&rel), fid, ast));
     }
-    SourcePackage { name: name.replace('-', "_"), is_std: false, is_user, files }
+    SourcePackage { name: name.replace('-', "_"), is_std: false, is_user, layer: tsr_compiler::ctx::StdLayer::parse(layer).unwrap_or_default(), files }
 }
 
 pub struct Loaded {
@@ -167,7 +167,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
             let name = p.file_stem().unwrap().to_string_lossy().replace('-', "_");
             let fid = sm.add(p.to_string_lossy().into_owned(), text, false);
             let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
-            let mut sp = SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] };
+            let mut sp = SourcePackage { name, is_std: false, is_user: true, layer: Default::default(), files: vec![(vec![], fid, ast)] };
             if extra_test_files {
                 add_doc_tests(&mut sm, &mut sp, &pre);
             }
@@ -181,15 +181,27 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
     // 依存（深さ優先、名前で重複除去）
     let lock = manifest::read_lock(&dir);
     let mut new_lock: Vec<LockEntry> = vec![];
-    let mut loaded: HashMap<String, ()> = HashMap::new();
+    // 読み込んだ依存 → その package.std
+    let mut loaded: HashMap<String, String> = HashMap::new();
     let mut dep_pkgs = vec![];
+    /// 標準ライブラリの層（§12.2）：パッケージは、自分より上の層（core ＜ alloc ＜ full）のパッケージに依存できない
+    fn check_layer(m: &Manifest, dep: &str, dep_layer: &str) -> Result<(), String> {
+        let rank = |s: &str| tsr_compiler::ctx::StdLayer::parse(s).unwrap_or_default();
+        if rank(dep_layer) > rank(&m.std_layer) {
+            return Err(t(
+                "driver-std-layer-dep",
+                &[("package", m.name.clone()), ("layer", m.std_layer.clone()), ("dep", dep.to_string()), ("dep_layer", dep_layer.to_string())],
+            ));
+        }
+        Ok(())
+    }
     fn load_deps(
         m: &Manifest,
         sm: &mut SourceMap,
         pre: &tsr_diag::Diags,
         lock: &[LockEntry],
         new_lock: &mut Vec<LockEntry>,
-        loaded: &mut HashMap<String, ()>,
+        loaded: &mut HashMap<String, String>,
         out: &mut Vec<SourcePackage>,
         accept_signer: bool,
         depth: u32,
@@ -199,10 +211,10 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
             return Err("dependency graph is too deep (cycle?)".into());
         }
         for d in &m.deps {
-            if loaded.contains_key(&d.name) {
+            if let Some(layer) = loaded.get(&d.name) {
+                check_layer(m, &d.name, layer)?;
                 continue;
             }
-            loaded.insert(d.name.clone(), ());
             let (dir, entry) = match &d.source {
                 DepSource::Path(p) => {
                     let dm = manifest::load_manifest(p)?;
@@ -237,6 +249,8 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
                 }
             };
             let dm = manifest::load_manifest(&dir)?;
+            check_layer(m, &d.name, &dm.std_layer)?;
+            loaded.insert(d.name.clone(), dm.std_layer.clone());
             // 依存パッケージが宣言したネイティブライブラリも最終リンクに加える（検索パスは依存側のディレクトリ基準）
             for l in &dm.native_link {
                 if !natives.0.contains(l) {
@@ -250,7 +264,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
                 }
             }
             load_deps(&dm, sm, pre, lock, new_lock, loaded, out, accept_signer, depth + 1, natives)?;
-            out.push(read_package_dir(sm, &d.name, &dm.src_dir, pre, true));
+            out.push(read_package_dir(sm, &d.name, &dm.src_dir, pre, true, &dm.std_layer));
             new_lock.push(entry);
         }
         Ok(())
@@ -273,7 +287,7 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
         new_lock.sort_by(|a, b| a.name.cmp(&b.name));
         let _ = manifest::write_lock(&dir, &new_lock);
     }
-    let mut root = read_package_dir(&mut sm, &m.name, &m.src_dir, &pre, true);
+    let mut root = read_package_dir(&mut sm, &m.name, &m.src_dir, &pre, true, &m.std_layer);
     if extra_test_files {
         // 結合テスト（tests/ 以下）はパッケージ内のモジュール tests.<名前> として加える
         let mut v = vec![];

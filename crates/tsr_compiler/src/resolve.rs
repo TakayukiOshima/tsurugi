@@ -12,6 +12,8 @@ pub struct SourcePackage {
     pub name: String,
     pub is_std: bool,
     pub is_user: bool,
+    /// マニフェストの `package.std`（§12.2）
+    pub layer: crate::ctx::StdLayer,
     /// (モジュールパス, ファイルID, 構文木)
     pub files: Vec<(Vec<String>, u32, ast::File)>,
 }
@@ -31,7 +33,7 @@ impl Tcx {
             files.sort_by_key(|(p, _, _)| p.len());
             let root_file = files.iter().find(|(p, _, _)| p.is_empty()).map(|f| f.1).unwrap_or(u32::MAX);
             let root = self.new_module(None, pkg.name.clone(), vec![pkg.name.clone()], pi, root_file, Span::DUMMY);
-            self.packages.push(Package { name: pkg.name.clone(), root, is_std: pkg.is_std, is_user: pkg.is_user });
+            self.packages.push(Package { name: pkg.name.clone(), root, is_std: pkg.is_std, is_user: pkg.is_user, layer: pkg.layer });
             self.roots.insert(pkg.name.clone(), root);
             if pkg.is_std {
                 self.roots.insert("core".into(), root);

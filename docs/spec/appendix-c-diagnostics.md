@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：150 コード、174 種類のメッセージ。
+収録数：151 コード、175 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -203,6 +203,7 @@
 | E5006 | `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません） | `asm` operands must be integers, bool or raw pointers (found `{ $ty }`) | ✓ |
 | E5010 | `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07） | `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07) | ✓ |
 | E5011 | `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です | a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`) | ✓ |
+| E5012 | `std = "alloc"` のパッケージでは、OS を使う `{ $name }`（{ $module }）は使えません（§12.2） | `{ $name }` ({ $module }) uses the operating system and is not available in a `std = "alloc"` package (§12.2) | ✓ |
 
 ## コンパイラ内部エラー（E9xxx）
 

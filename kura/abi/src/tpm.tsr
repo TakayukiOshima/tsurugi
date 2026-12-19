@@ -410,27 +410,42 @@ pub fn policy_authorize(session: u32, approved: &[]u8, key_name: &[]u8, ticket: 
 }
 
 /// 方針の値を進める：H(いまの値 || cc || data)。PolicyAuthorize はさらに H(・ || policyRef) する（ここでは呼ぶ側）
+/// data は 128 バイトまで（TPM の名前・PCR の選択と値。ヒープを使わない：std = "core"）
 pub fn policy_step(digest: &[32]u8, cc: u32, data: &[]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
-    let mut v: Vec[u8] = Vec.from_slice(digest)
-    v.push((cc >> 24) as u8); v.push((cc >> 16) as u8); v.push((cc >> 8) as u8); v.push(cc as u8)
-    v.extend_from_slice(data)
-    sha(v.as_slice())
+    let mut b = [0u8; 164]
+    if data.len() > 128 { panic("policy_step: data too long") }
+    let mut i = 0
+    while i < 32 { b[i] = digest[i]; i += 1 }
+    b[32] = (cc >> 24) as u8; b[33] = (cc >> 16) as u8; b[34] = (cc >> 8) as u8; b[35] = cc as u8
+    i = 0
+    while i < data.len() { b[36 + i] = data[i]; i += 1 }
+    sha(&b[0..36 + data.len()])
+}
+
+/// PCR の選択（10 バイト）とその値の SHA-256（PolicyPCR の data）
+fn pcr_policy_data(pcr: u32, value: &[32]u8, sha: fn(&[]u8) -> [32]u8) -> [42]u8 {
+    let mut sel = [0u8; 42]
+    let p = pcr_selection(pcr)
+    let h = sha(value)
+    let mut i = 0
+    while i < 10 { sel[i] = p[i]; i += 1 }
+    i = 0
+    while i < 32 { sel[10 + i] = h[i]; i += 1 }
+    sel
 }
 
 /// 封印したオブジェクトの方針：PolicyAuthorize(key_name) → PolicyPCR(PCR 7 = pcr7)
 pub fn sealed_policy(key_name: &[]u8, pcr7: &[32]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
     let d = policy_step(&[0u8; 32], CC_POLICY_AUTHORIZE, key_name, sha)
     let d = sha(&d)
-    let mut sel = Vec.from_slice(&pcr_selection(7))
-    sel.extend_from_slice(&sha(pcr7))
-    policy_step(&d, CC_POLICY_PCR, sel.as_slice(), sha)
+    let sel = pcr_policy_data(7, pcr7, sha)
+    policy_step(&d, CC_POLICY_PCR, &sel, sha)
 }
 
 /// 承認する方針（イメージごと）：PolicyPCR(PCR 9 = pcr9) → PolicyPassword
 pub fn approved_policy(pcr9: &[32]u8, sha: fn(&[]u8) -> [32]u8) -> [32]u8 {
-    let mut sel = Vec.from_slice(&pcr_selection(9))
-    sel.extend_from_slice(&sha(pcr9))
-    let d = policy_step(&[0u8; 32], CC_POLICY_PCR, sel.as_slice(), sha)
+    let sel = pcr_policy_data(9, pcr9, sha)
+    let d = policy_step(&[0u8; 32], CC_POLICY_PCR, &sel, sha)
     policy_step(&d, CC_POLICY_AUTH_VALUE, &[], sha)
 }
 

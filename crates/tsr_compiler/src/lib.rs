@@ -29,6 +29,7 @@ pub mod typeck;
 pub mod verify_ir;
 
 use ctx::{Options, Tcx};
+use std::rc::Rc;
 use tsr_diag::SourceMap;
 
 /// フロントエンド（名前解決〜型検査）を実行する
@@ -70,6 +71,9 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
         }
     }
     if !tcx.diags.has_errors() {
+        check_package_layers(&tcx);
+    }
+    if !tcx.diags.has_errors() {
         alloc_hook::apply(&mut tcx);
     }
     if !tcx.diags.has_errors() {
@@ -89,36 +93,179 @@ pub enum BuildKind {
     Freestanding,
 }
 
-/// alloc・std 層のモジュール（std = "core" では使えない。LR-07）
-const HEAP_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "fs", "process", "env", "sys", "time", "io", "panic", "thread", "sync", "task"];
+/// alloc 層のモジュール（ヒープを使う。std = "core" では使えない。§13.1、LR-07）
+const ALLOC_MODULES: &[&str] = &["vec", "string", "boxed", "rc", "collections", "error"];
+/// std 層のモジュール（OS を使う。std = "core"・"alloc" では使えない。§13.1）
+const OS_MODULES: &[&str] = &["fs", "process", "env", "sys", "time", "io", "panic", "thread", "sync", "task"];
 
-fn heap_module_of(tcx: &Tcx, d: ty::DefId) -> Option<String> {
+/// 標準ライブラリの項目が属する層（core 層なら None）と、そのモジュールの名前
+pub fn std_layer_of(tcx: &Tcx, d: ty::DefId) -> Option<(ctx::StdLayer, String)> {
     let def = tcx.def(d);
     let path = &tcx.mods.get(&def.module)?.path;
     if path.first().map(|s| s.as_str()) != Some("std") {
         return None;
     }
-    if let Some(m) = path.get(1) {
-        if HEAP_MODULES.contains(&m.as_str()) {
-            return Some(format!("std.{}", m));
-        }
+    // パニックの入口は、core 層では @panic_handler に置き換わる
+    if tcx.is_lang(d, "panic_impl") {
+        return None;
+    }
+    // 出力は OS を使う
+    if tcx.is_lang(d, "fmt_print") {
+        return Some((ctx::StdLayer::Full, "std.fmt".into()));
     }
     // 書式化は String に書き込むためヒープを使う
-    for l in ["fmt_new", "fmt_finish", "fmt_print", "panic_fmt"] {
+    for l in ["fmt_new", "fmt_finish", "panic_fmt"] {
         if tcx.is_lang(d, l) {
-            return Some("std.fmt".into());
+            return Some((ctx::StdLayer::Alloc, "std.fmt".into()));
         }
+    }
+    let m = path.get(1)?;
+    // ヒープの確保（C の malloc など）は alloc 層（OS のない環境ではランタイムのパッケージが用意する。§12.2a）
+    if m == "sys" && ["malloc", "free", "realloc", "calloc", "tsr_alloc_failed"].contains(&def.name.as_str()) {
+        return Some((ctx::StdLayer::Alloc, "std.sys".into()));
+    }
+    if ALLOC_MODULES.contains(&m.as_str()) {
+        return Some((ctx::StdLayer::Alloc, format!("std.{}", m)));
+    }
+    if OS_MODULES.contains(&m.as_str()) {
+        return Some((ctx::StdLayer::Full, format!("std.{}", m)));
     }
     None
 }
 
-/// core 層の検査：ヒープ（alloc 層）や OS（std 層）を使う関数の呼出しをコンパイル時に拒否する（LR-07、FR-06）
+/// alloc・std 層の項目なら、そのモジュールの名前（std = "core" では使えない。LR-07）
+fn heap_module_of(tcx: &Tcx, d: ty::DefId) -> Option<String> {
+    std_layer_of(tcx, d).map(|x| x.1)
+}
+
+/// 層の違反の診断（core のパッケージなら E5010、alloc のパッケージなら E5012）
+fn layer_error(layer: ctx::StdLayer, name: String, module: &str, span: tsr_diag::Span) -> tsr_diag::Diagnostic {
+    let d = if layer == ctx::StdLayer::Core {
+        tsr_diag::Diagnostic::error("E5010", "typeck-core-heap-use")
+    } else {
+        tsr_diag::Diagnostic::error("E5012", "typeck-alloc-os-use")
+    };
+    d.arg("name", name).arg("module", module).span(span)
+}
+
+/// パッケージごとの層の検査（§12.2 `package.std`）：`std = "core"`・`"alloc"` のパッケージの関数の本体が、
+/// 上の層の標準ライブラリの関数を直接呼ぶ（値として参照する）こと、公開する関数のシグネチャと型のフィールドが
+/// 上の層の型を使うことを拒否する。ジェネリクスの型引数を通した呼出し（利用者の型のトレイト実装など）は
+/// 呼び出す側の層で決まるので、ここでは見ない。実行ファイルでは、さらに単相化の後に推移的に調べる
+/// （check_core_layer）。テスト（tsr test）はホストで動かすので検査しない（§11.6c）
+pub fn check_package_layers(tcx: &Tcx) {
+    use mir::{BodyKind, ConstKind, Operand, Rvalue, StmtKind, TermKind};
+    if tcx.opts.test_mode {
+        return;
+    }
+    let layer_of_def = |d: ty::DefId| -> Option<ctx::StdLayer> {
+        let p = tcx.packages.get(tcx.def(d).package as usize)?;
+        (!p.is_std && p.layer < ctx::StdLayer::Full).then_some(p.layer)
+    };
+    let mut reported = std::collections::HashSet::new();
+    let mut check = |owner: ty::DefId, target: ty::DefId, name: &dyn Fn() -> String, span: tsr_diag::Span| {
+        let Some(l) = layer_of_def(owner) else { return };
+        if let Some((tl, m)) = std_layer_of(tcx, target) {
+            if tl > l && reported.insert((owner, target)) {
+                tcx.diags.emit(layer_error(l, name(), &m, span));
+            }
+        }
+    };
+    // 関数の本体
+    let mut bodies: Vec<(ty::DefId, Rc<mir::Body>)> = tcx.mir.iter().map(|(d, b)| (*d, b.clone())).collect();
+    bodies.extend(tcx.mir_sub.iter().map(|((d, _), b)| (*d, b.clone())));
+    bodies.sort_by_key(|(d, b)| (*d, b.span.lo));
+    for (owner, body) in bodies {
+        if layer_of_def(owner).is_none() || matches!(body.kind, BodyKind::Comptime(_)) {
+            continue;
+        }
+        // const・static の初期化式はコンパイル時に評価する
+        if matches!(tcx.def(owner).kind, ctx::DefKind::Const | ctx::DefKind::Static) {
+            continue;
+        }
+        let mut op = |o: &Operand, span: tsr_diag::Span| {
+            if let Operand::Const(c) = o {
+                if let ConstKind::FnDef(d, _) = &c.kind {
+                    check(owner, *d, &|| tcx.def_path(*d), span);
+                }
+            }
+        };
+        for b in &body.blocks {
+            for st in &b.stmts {
+                if let StmtKind::Assign(_, rv) = &st.kind {
+                    match rv {
+                        Rvalue::Use(o) | Rvalue::UnOp(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Repeat(o, _) => op(o, st.span),
+                        Rvalue::Aggregate(_, os) => os.iter().for_each(|o| op(o, st.span)),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(t) = &b.term {
+                if let TermKind::Call { func, args, .. } = &t.kind {
+                    op(func, t.span);
+                    args.iter().for_each(|o| op(o, t.span));
+                }
+            }
+        }
+    }
+    // シグネチャと型のフィールド
+    let uses = |t: &ty::Ty, out: &mut Vec<ty::DefId>| {
+        t.walk(&mut |t| {
+            if let ty::TyKind::Adt(a, _) = t.kind() {
+                out.push(*a);
+            }
+        })
+    };
+    for i in 0..tcx.defs.len() as u32 {
+        let d = ty::DefId(i);
+        if layer_of_def(d).is_none() {
+            continue;
+        }
+        let def = tcx.def(d);
+        let mut adts = vec![];
+        match def.kind {
+            ctx::DefKind::Fn | ctx::DefKind::AssocFn if matches!(def.ast, ctx::DefAst::Fn(_)) => {
+                let sig = tcx.fn_sig(d);
+                for t in sig.inputs.iter().chain(std::iter::once(&sig.output)) {
+                    uses(t, &mut adts);
+                }
+            }
+            ctx::DefKind::Struct | ctx::DefKind::Enum if tcx.adts.contains_key(&d) => {
+                for v in &tcx.adt(d).variants {
+                    for f in &v.fields {
+                        uses(&f.ty, &mut adts);
+                    }
+                }
+            }
+            _ => continue,
+        }
+        for a in adts {
+            check(d, a, &|| tcx.def_path(a), def.span);
+        }
+    }
+}
+
+/// 実行ファイルの層の検査：`std = "core"`（ヒープも OS も使わない）・`"alloc"`（OS を使わない）の実行ファイルで、
+/// 上の層の関数の呼出しをコンパイル時に拒否する（LR-07、FR-06、§12.2）。単相化した後の呼出しを推移的に調べるので、
+/// 依存パッケージやトレイトの実装を通した呼出しも見つかる。上の層の関数の中の呼出しは、その関数の呼出しを
+/// 報告するので重ねて報告しない
 pub fn check_core_layer(tcx: &Tcx, items: &mono::MonoItems) {
+    check_root_layer(tcx, items, ctx::StdLayer::Core)
+}
+
+pub fn check_root_layer(tcx: &Tcx, items: &mono::MonoItems, layer: ctx::StdLayer) {
     use mir::{ConstKind, Operand, TermKind};
+    // 呼び出す側の層。標準ライブラリのパニックの入口（OS の上ではメッセージを出力する）は std 層とみなす
+    let module_layer = |d: ty::DefId| -> ctx::StdLayer {
+        if tcx.is_lang(d, "panic_impl") && tcx.packages.get(tcx.def(d).package as usize).map(|p| p.is_std).unwrap_or(false) {
+            return ctx::StdLayer::Full;
+        }
+        std_layer_of(tcx, d).map(|x| x.0).unwrap_or(ctx::StdLayer::Core)
+    };
     let mut reported = std::collections::HashSet::new();
     for inst in &items.fns {
         let mono::InstKind::Item(caller) = inst.kind else { continue };
-        if heap_module_of(tcx, caller).is_some() {
+        if module_layer(caller) > layer {
             continue;
         }
         let Some(body) = tcx.instance_mir(inst) else { continue };
@@ -126,18 +273,18 @@ pub fn check_core_layer(tcx: &Tcx, items: &mono::MonoItems) {
             let Some(t) = &b.term else { continue };
             let TermKind::Call { func: Operand::Const(c), .. } = &t.kind else { continue };
             let ConstKind::FnDef(d, _) = &c.kind else { continue };
-            if let Some(m) = heap_module_of(tcx, *d) {
-                if reported.insert((caller, *d)) {
-                    tcx.diags.emit(
-                        tsr_diag::Diagnostic::error("E5010", "typeck-core-heap-use")
-                            .arg("name", tcx.def_path(*d))
-                            .arg("module", m)
-                            .span(t.span),
-                    );
+            if let Some((l, m)) = std_layer_of(tcx, *d) {
+                if l > layer && reported.insert((caller, *d)) {
+                    tcx.diags.emit(layer_error(layer, tcx.def_path(*d), &m, t.span));
                 }
             }
         }
     }
+}
+
+/// 根のパッケージの `package.std`
+pub fn root_layer(tcx: &Tcx) -> ctx::StdLayer {
+    tcx.packages.iter().rev().find(|p| p.is_user).map(|p| p.layer).unwrap_or_default()
 }
 
 /// 実行ファイルの入口（利用者パッケージのルートの main）
@@ -173,6 +320,12 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
                 }
             }
             let items = mono::collect(tcx, roots);
+            if root_layer(tcx) < ctx::StdLayer::Full {
+                check_root_layer(tcx, &items, root_layer(tcx));
+                if tcx.diags.has_errors() {
+                    return Err(vec![]);
+                }
+            }
             for f in &items.fns {
                 gen.gen_instance(f);
             }
@@ -212,6 +365,8 @@ pub fn emit_llvm(tcx: &Tcx, kind: BuildKind) -> Result<String, Vec<String>> {
             let items = mono::collect(tcx, roots);
             if tcx.opts.core_only {
                 check_core_layer(tcx, &items);
+            } else if root_layer(tcx) < ctx::StdLayer::Full {
+                check_root_layer(tcx, &items, root_layer(tcx));
             }
             if tcx.diags.has_errors() {
                 return Err(vec![]);

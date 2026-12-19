@@ -25,3 +25,4 @@ manifest-invalid = invalid app manifest attribute: { $detail }
 manifest-risky-normal = operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval`
 driver-manifest-written = wrote the manifest to { $path }
 driver-no-app = this package has no `@app` attribute
+driver-std-layer-dep = package `{ $package }` (`std = "{ $layer }"`) cannot depend on `{ $dep }`, which uses the higher layer `std = "{ $dep_layer }"` (§12.2; core < alloc < full)

@@ -5,5 +5,5 @@ version = 1
 name = "kura_abi"
 version = "0.1.0"
 source = "path+/home/user/tsurugi/kura/libos/../abi"
-sha256 = "f0c6eb9c7dbb3e0c276f40f84ef6f0993328aa123cbec44bd4c59813350a83a5"
+sha256 = "0f473e7ffac1372464fe67550096939a804dbefc2e073dcc67d250c43e380ecf"
 dependencies = []

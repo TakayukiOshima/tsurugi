@@ -227,6 +227,10 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
         )
         .as_bytes(),
     );
+    // パッケージの層（§12.2。MIR の構築が使う）
+    for p in &tcx.packages {
+        h.update(format!("pkg {} {};", p.name, p.layer.name()).as_bytes());
+    }
     // 定義の表（DefId の振り方）：ブロックの中の項目（§3.1）を足すと番号がずれる
     let mut dh = std::collections::hash_map::DefaultHasher::new();
     for def in &tcx.defs {

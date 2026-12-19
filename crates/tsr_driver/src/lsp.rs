@@ -69,14 +69,14 @@ fn analyze(path: &Path, docs: &HashMap<PathBuf, String>) -> Analysis {
                 let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
                 files.push((crate::project::module_path_of(&rel), fid, ast));
             }
-            pkgs.push(SourcePackage { name: m.name.replace('-', "_"), is_std: false, is_user: true, files });
+            pkgs.push(SourcePackage { name: m.name.replace('-', "_"), is_std: false, is_user: true, layer: tsr_compiler::ctx::StdLayer::parse(&m.std_layer).unwrap_or_default(), files });
         }
         None => {
             let text = read(path);
             let fid = sm.add(path.to_string_lossy().into_owned(), text, false);
             let ast = tsr_syntax::parse_file(&sm.file(fid).text.clone(), fid, &pre);
             let name = path.file_stem().map(|s| s.to_string_lossy().replace('-', "_")).unwrap_or("main".into());
-            pkgs.push(SourcePackage { name, is_std: false, is_user: true, files: vec![(vec![], fid, ast)] });
+            pkgs.push(SourcePackage { name, is_std: false, is_user: true, layer: Default::default(), files: vec![(vec![], fid, ast)] });
         }
     }
     let tcx = tsr_compiler::analyze(sm, Options { overflow_checks: true, ..Default::default() }, pkgs);

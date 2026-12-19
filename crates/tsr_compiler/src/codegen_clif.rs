@@ -2130,6 +2130,13 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind, cache: Option<&mut crate::
         }
     }
     let items = crate::mono::collect(tcx, roots);
+    // `std = "alloc"` の実行ファイル：OS を使う関数の呼出しを拒否する（§12.2）
+    if main.is_some() && crate::root_layer(tcx) < crate::ctx::StdLayer::Full {
+        crate::check_root_layer(tcx, &items, crate::root_layer(tcx));
+        if tcx.diags.has_errors() {
+            return Err(String::new());
+        }
+    }
     for f in &items.fns {
         g.gen_instance(f);
     }

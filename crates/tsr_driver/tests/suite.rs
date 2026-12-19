@@ -286,6 +286,85 @@ fn core_layer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// パッケージの層（§12.2 `package.std`）：core ＜ alloc ＜ full。上の層の標準ライブラリの関数の呼出しと
+/// シグネチャの型は、ライブラリのパッケージでも拒否し（core は E5010、alloc は E5012）、上の層のパッケージへの
+/// 依存も拒否する。std = "alloc" の実行ファイルはヒープを使えるが OS は使えない
+#[test]
+fn std_layers() {
+    let dir = std::env::temp_dir().join(format!("tsr-layers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for p in ["corelib", "alloclib", "app", "aapp"] {
+        std::fs::create_dir_all(dir.join(p).join("src")).unwrap();
+    }
+    let toml = |name: &str, std: &str, deps: &str| format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2031\"\nstd = \"{}\"\n\n[dependencies]\n{}", name, std, deps);
+    let w = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    w("corelib/Tsurugi.toml", &toml("corelib", "core", ""));
+    let core_ok = "pub fn sum(xs: &[]u64) -> u64 {\n    let mut t: u64 = 0\n    for x in xs { t += *x }\n    if t > 1000000 { panic(\"too big: {}\", t) }\n    t\n}\n";
+    w("corelib/src/lib.tsr", core_ok);
+    w("alloclib/Tsurugi.toml", &toml("alloclib", "alloc", "corelib = { path = \"../corelib\" }\n"));
+    let alloc_ok = "use corelib.sum\n\npub fn squares(n: u64) -> Vec[u64] {\n    let mut v = Vec.new()\n    for i in 0..n { v.push(i * i) }\n    v\n}\n\npub fn total(n: u64) -> u64 {\n    let v = squares(n)\n    sum(v.as_slice())\n}\n\npub fn show(n: u64) -> String {\n    format(\"<{}>\", n)\n}\n";
+    w("alloclib/src/lib.tsr", alloc_ok);
+    w("app/Tsurugi.toml", &toml("app", "full", "alloclib = { path = \"../alloclib\" }\n"));
+    w("app/src/main.tsr", "use alloclib.{total, show}\n\nfn main() {\n    println(\"{} {}\", total(5), show(7))\n}\n");
+    let build = |p: &str| {
+        let o = tsr().arg("build").current_dir(dir.join(p)).output().unwrap();
+        (o.status.success(), output_text(&o))
+    };
+    let (ok, text) = build("app");
+    assert!(ok, "{}", text);
+    let out = Command::new(dir.join("app/target/debug/app")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "30 <7>\n");
+    // core のライブラリがヒープを使う（本体・シグネチャ）
+    w("corelib/src/lib.tsr", &format!("{}\npub fn bad() -> usize {{\n    let mut v = Vec[u64].new()\n    v.push(1)\n    v.len()\n}}\n", core_ok));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("E5010") && text.contains("Vec[T].new"), "{}", text);
+    w("corelib/src/lib.tsr", &format!("{}\npub fn keep(v: &Vec[u64]) -> u64 {{\n    0\n}}\n", core_ok));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("E5010") && text.contains("std.vec.Vec"), "{}", text);
+    w("corelib/src/lib.tsr", core_ok);
+    // alloc のライブラリが OS を使う（出力・ファイル）
+    w("alloclib/src/lib.tsr", &format!("{}\npub fn hi() {{\n    println(\"hi\")\n}}\n", alloc_ok));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("E5012") && text.contains("std.fmt"), "{}", text);
+    w("alloclib/src/lib.tsr", &format!("{}\npub fn rd() -> bool {{\n    std.fs.read_to_string(\"x\").is_ok()\n}}\n", alloc_ok));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("E5012") && text.contains("std.fs"), "{}", text);
+    w("alloclib/src/lib.tsr", alloc_ok);
+    // 上の層への依存
+    w("corelib/Tsurugi.toml", &toml("corelib", "core", "alloclib = { path = \"../alloclib\" }\n"));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("cannot depend on `alloclib`"), "{}", text);
+    w("corelib/Tsurugi.toml", &toml("corelib", "core", ""));
+    // 知らない層
+    w("alloclib/Tsurugi.toml", &toml("alloclib", "heap", "corelib = { path = \"../corelib\" }\n"));
+    let (ok, text) = build("app");
+    assert!(!ok && text.contains("unknown package.std `heap`"), "{}", text);
+    w("alloclib/Tsurugi.toml", &toml("alloclib", "alloc", "corelib = { path = \"../corelib\" }\n"));
+    // std = "alloc" の実行ファイル：ヒープ・書式化・コレクションは使え、出力は使えない
+    w("aapp/Tsurugi.toml", &toml("aapp", "alloc", "alloclib = { path = \"../alloclib\" }\n"));
+    let amain = "use alloclib.{squares, total, show}\n\nfn main() {\n    let v: Vec[u64] = squares(4).iter().map(|x| x + 1).collect()\n    let mut m = HashMap.new()\n    m.insert(show(1), total(3))\n    assert(v.len() == 4 && m.len() == 1)\n}\n";
+    w("aapp/src/main.tsr", amain);
+    for rel in [false, true] {
+        let mut c = tsr();
+        c.arg("build").current_dir(dir.join("aapp"));
+        if rel {
+            c.arg("--release");
+        }
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", output_text(&o));
+        let exe = dir.join(if rel { "aapp/target/release/aapp" } else { "aapp/target/debug/aapp" });
+        assert!(Command::new(exe).status().unwrap().success());
+    }
+    w("aapp/src/main.tsr", &amain.replace("    assert(", "    println(\"{}\", v.len())\n    assert("));
+    let (ok, text) = build("aapp");
+    assert!(!ok && text.contains("E5012"), "{}", text);
+    // tsr test はホストで動かすので検査しない（§11.6c）
+    w("corelib/src/lib.tsr", &format!("{}\n@test\nfn uses_vec() {{\n    let v = Vec.from([1u64, 2])\n    assert_eq(sum(v.as_slice()), 3)\n}}\n", core_ok));
+    let o = tsr().arg("test").current_dir(dir.join("corelib")).output().unwrap();
+    assert!(o.status.success(), "{}", output_text(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 再現可能ビルド：同じソースを 2 回 --release でビルドすると、LLVM IR が 1 バイトも違わない。
 /// 解放処理（drop glue）を集める表が HashSet で、出力の順がプロセスごとに変わっていた（dyn の vtable が多いと現れる）
 #[test]

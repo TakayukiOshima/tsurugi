@@ -2220,9 +2220,14 @@ impl<'a> Builder<'a> {
         self.call(pf, vec![m, l], Place::local(t), true, span);
     }
 
-    /// フリースタンディングでは書式化（ヒープを使う Formatter）を使えないため、書式文字列をそのまま停止理由にする
+    /// フリースタンディングと `std = "core"` のパッケージ（§12.2）では書式化（ヒープを使う Formatter）を使えないため、
+    /// 書式文字列をそのまま停止理由にする
     fn bare_panic(&mut self, kind: Builtin, args: &[ExprId], span: Span) -> bool {
-        if !self.tcx.opts.freestanding || self.tcx.opts.test_mode {
+        if self.tcx.opts.test_mode {
+            return false;
+        }
+        let core_pkg = self.tcx.packages.get(self.tcx.def(self.owner).package as usize).map(|p| !p.is_std && p.layer == StdLayer::Core).unwrap_or(false);
+        if !self.tcx.opts.freestanding && !core_pkg {
             return false;
         }
         let first = match kind {

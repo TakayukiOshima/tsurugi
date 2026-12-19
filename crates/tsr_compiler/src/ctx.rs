@@ -133,11 +133,42 @@ pub struct ModData {
     pub block: bool,
 }
 
+/// 標準ライブラリの層（§12.2 `package.std`、§13.1）。core ＜ alloc ＜ full
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StdLayer {
+    /// OS とヒープを使わない
+    Core,
+    /// ヒープを使うが OS を使わない
+    Alloc,
+    #[default]
+    Full,
+}
+
+impl StdLayer {
+    pub fn parse(s: &str) -> Option<StdLayer> {
+        match s {
+            "core" => Some(StdLayer::Core),
+            "alloc" => Some(StdLayer::Alloc),
+            "full" => Some(StdLayer::Full),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            StdLayer::Core => "core",
+            StdLayer::Alloc => "alloc",
+            StdLayer::Full => "full",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Package {
     pub name: String,
     pub root: DefId,
     pub is_std: bool,
+    /// マニフェストの `package.std`
+    pub layer: StdLayer,
     /// 循環インポートの検査やunsafe監査の対象か
     pub is_user: bool,
 }

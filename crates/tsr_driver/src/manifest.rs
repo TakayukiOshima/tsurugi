@@ -355,13 +355,17 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
         }
         None => None,
     };
+    let std_layer = get("std").unwrap_or_else(|| "full".into());
+    if !["core", "alloc", "full"].contains(&std_layer.as_str()) {
+        return Err(format!("{}: unknown package.std `{}` (core, alloc or full)", path.display(), std_layer));
+    }
     Ok(Manifest {
         dir: dir.to_path_buf(),
         name,
         version,
         edition,
         license: get("license"),
-        std_layer: get("std").unwrap_or_else(|| "full".into()),
+        std_layer,
         crate_type: get("crate-type"),
         deps,
         profiles,

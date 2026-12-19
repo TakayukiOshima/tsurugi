@@ -25,3 +25,4 @@ manifest-invalid = アプリのマニフェスト属性が正しくありませ�
 manifest-risky-normal = 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください
 driver-manifest-written = マニフェストを { $path } に出力しました
 driver-no-app = このパッケージには `@app` 属性がありません
+driver-std-layer-dep = `std = "{ $layer }"` のパッケージ `{ $package }` は、上の層の `std = "{ $dep_layer }"` のパッケージ `{ $dep }` に依存できません（§12.2。層は core ＜ alloc ＜ full）

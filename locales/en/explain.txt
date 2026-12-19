@@ -131,6 +131,11 @@ Inline assembly operands must fit in a register (integers, bool, raw pointers). 
 A `std = "core"` package (a kernel or bare-metal program) has no heap and no operating system. The alloc / std layers (Vec, String,
 Box, Rc, HashMap, formatting, files) are rejected at compile time (LR-07). Use fixed-size arrays or memory provided by the caller.
 
+## E5012
+A `std = "alloc"` package has a heap but no operating system. Vec, String, Box, Rc, HashMap and `format` are allowed, but the
+std layer (`println`, files, processes, environment, time, threads) is rejected at compile time (§12.2.1). Let a `full` caller pass
+output or file access in as functions or traits.
+
 ## E5011
 A `std = "core"` executable decides what a panic does. Define one `@panic_handler fn(msg: &str, loc: &str) -> !`
 (it stops; there is no unwinding, LR-06).
