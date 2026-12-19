@@ -393,6 +393,8 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let fault = b.take()
     if inv.mint(server.S_CNODE, fault, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
     if inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
+    // 制御フロー保護（SR-05）：アプリのイメージが IBT に対応していれば有効にする
+    if elf.x86_features(img.as_slice(), &el) & elf.X86_FEATURE_IBT != 0 && inv.tcb_set_cet(tcb, kura_abi.CET_IBT) != kura_abi.OK { b.ok = false }
     if inv.tcb_set_priority(tcb, server.S_TCB, prio, prio) != kura_abi.OK { b.ok = false }
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }

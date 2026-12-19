@@ -11,6 +11,8 @@ kind = "kernel"
 linker-script = "kernel.ld"
 asm = ["src/arch/entry.S"]
 entry = "_start"
+# 制御フロー保護（SR-05）：間接分岐の行き先に endbr64 を置く（IBT）
+cf-protection = "branch"
 
 [dependencies]
 kura_abi = { path = "../abi" }

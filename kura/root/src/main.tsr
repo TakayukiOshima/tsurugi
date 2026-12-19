@@ -582,6 +582,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         check(inv.copy(cn, server.S_THREAD_FAULT, ROOT_CN, fault, kura_abi.R_WRITE), "copy fault ep (threads)")
     }
     check(inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, b.vs, ipcbuf), "tcb configure")
+    // 制御フロー保護（SR-05）：イメージが IBT に対応していれば有効にする（サーバの中で作るスレッドも受け継ぐ）
+    if elf.x86_features(elfimg, &el) & elf.X86_FEATURE_IBT != 0 { check(inv.tcb_set_cet(tcb, kura_abi.CET_IBT), "set cet") }
     check(inv.tcb_set_priority(tcb, kura_abi.SLOT_TCB, p.priority, if p.test_privileges { 254 } else { p.priority }), "set priority")
     // policy の core のコアで動かす（メモリはそのコアの NUMA ノードから切り出してある）
     let core = core_of(&p)

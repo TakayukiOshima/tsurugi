@@ -445,12 +445,22 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_fil
     kernel = os.path.join(build_pkg("kernel"), "kura_kernel")
     loader = os.path.join(build_pkg("boot"), "kura_boot.efi")
     files = []
+    elves = [kernel]
     for name, d in programs:
         out = build_pkg(d)
         binary = os.path.join(out, "kura_" + os.path.basename(d))
         if not os.path.exists(binary):
             binary = os.path.join(out, os.path.basename(d))
+        elves.append(binary)
         files.append((name, open(binary, "rb").read()))
+    # 制御フロー保護（SR-05）：カーネルと Kura のプログラムの間接分岐の行き先がすべて endbr64 で始まること
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ibtcheck
+    bad = [p for p in elves if ibtcheck.check(p, quiet=True)]
+    for p in bad:
+        ibtcheck.check(p)
+    if bad:
+        raise SystemExit("kura: IBT check failed (SR-05)")
     if PROFILE == "smoke":
         extra = list(extra) + linux_test_bins()
     if PROFILE == "nginx":
@@ -1108,6 +1118,10 @@ def main():
         # 投機実行への対策（SR-06）の一覧が出ていること（CPU が持つものは各コアで設定して読み直している）
         if "kura: speculation controls:" not in out:
             print("kura: expected the speculation controls line")
+            ok = False
+        # 制御フロー保護（SR-05）の状態の行と、TCB の CET の設定の試験
+        if "kura: CET:" not in out or "KTEST: SR-05 PASS" not in plain:
+            print("kura: expected the CET line and KTEST SR-05")
             ok = False
         want = "kura: %s cores online, NUMA nodes: %s" % (os.environ["KURA_SMP"], os.environ["KURA_NUMA"])
         if int(os.environ["KURA_SMP"]) > 1 and want not in out:

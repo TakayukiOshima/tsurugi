@@ -663,6 +663,12 @@ extern "C" fn _start(info: u64) -> ! {
     ok15 = ok15 && e_run == kura_abi.E_ILLEGAL_OPERATION && e_wrun == kura_abi.E_ILLEGAL_OPERATION
     result("T-15", ok15, "read/write the full context of a stopped thread; refuse running threads, kernel addresses, privileged flags")
 
+    // SR-05：制御フロー保護（IBT）を立てられる。知らないビットは断る（CPU が CET を持たなければ OK で何もしない）
+    let c_ok = inv.tcb_set_cet(ct, kura_abi.CET_IBT)
+    let c_again = inv.tcb_set_cet(ct, 0)
+    let c_bad = inv.tcb_set_cet(ct, 2)
+    result("SR-05", c_ok == kura_abi.OK && c_again == kura_abi.OK && c_bad == kura_abi.E_INVALID_ARGUMENT, "set IBT on a thread; unknown CET bits are refused")
+
     smp_test()
 
     // SAFETY: 単一スレッド

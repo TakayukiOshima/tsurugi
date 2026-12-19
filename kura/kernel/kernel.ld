@@ -6,6 +6,7 @@ PHDRS {
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
     dynamic PT_DYNAMIC FLAGS(4);
+    property 0x6474e553 FLAGS(4);
 }
 SECTIONS {
     . = 0;
@@ -21,6 +22,8 @@ SECTIONS {
     } :text
     . = ALIGN(4096);
     .rodata : ALIGN(4096) { *(.rodata .rodata.*) } :rodata
+    /* 制御フロー保護（SR-05）の性質（IBT）。tools/ibtcheck.py が確かめる */
+    .note.gnu.property : { *(.note.gnu.property) } :rodata :property
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
     .dynsym : { *(.dynsym) } :rodata
     .dynstr : { *(.dynstr) } :rodata
@@ -32,5 +35,5 @@ SECTIONS {
     .bss : ALIGN(4096) { *(.bss .bss.*) *(COMMON) } :data
     . = ALIGN(4096);
     __kernel_end = .;
-    /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame*) *(.interp) }
+    /DISCARD/ : { *(.comment) *(.note .note.gnu.build-id .note.GNU-stack) *(.eh_frame*) *(.interp) }
 }

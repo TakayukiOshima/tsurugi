@@ -26,6 +26,7 @@
     .section .text.entry, "ax"
     .globl _start
 _start:
+    endbr64
     /* ブートローダから：RDI = Handoff の仮想アドレス。ブート用スタックへ切り替える */
     leaq boot_stack_top(%rip), %rsp
     xorq %rbp, %rbp
@@ -42,6 +43,8 @@ kura_user_ds:
 /* ---------------- syscall ---------------- */
     .globl kura_syscall_entry
 kura_syscall_entry:
+    /* IBT（SR-05）：syscall・割込み・例外の入口は endbr64 で始める（CET が有効なら、CPU は入口で endbr64 を待つ） */
+    endbr64
     swapgs
     movq %rsp, %gs:24
     movq %cr3, %rsp
@@ -80,12 +83,14 @@ kura_syscall_entry:
 /* ---------------- 割込み・例外 ---------------- */
 .macro ISR_NOERR n
 isr\n:
+    endbr64
     pushq $0
     pushq $\n
     jmp isr_common
 .endm
 .macro ISR_ERR n
 isr\n:
+    endbr64
     pushq $\n
     jmp isr_common
 .endm
@@ -929,3 +934,18 @@ kura_ap_offsets:
 kura_ap_main_addr:
     leaq kura_ap_main(%rip), %rax
     ret
+
+/* IBT（SR-05）：このファイルも間接分岐の行き先を endbr64 で始めていることを示す（.note.gnu.property の
+ * GNU_PROPERTY_X86_FEATURE_1_AND。リンカはすべての入力が持つビットだけを出力に残す） */
+#ifdef __CET__
+    .section .note.gnu.property, "a"
+    .p2align 3
+    .long 4
+    .long 16
+    .long 5
+    .asciz "GNU"
+    .long 0xc0000002
+    .long 4
+    .long 1
+    .long 0
+#endif

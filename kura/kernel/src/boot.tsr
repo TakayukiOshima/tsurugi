@@ -575,6 +575,8 @@ pub fn init(h: &Handoff) {
     t.ctx[ipc.RDI] = BOOTINFO_VA
     t.ctx[ipc.RFLAGS] = 0x202
     t.ctx[ipc.KIND] = 1
+    // 制御フロー保護（SR-05）：root task のイメージが IBT に対応していれば有効にする
+    if elf.x86_features(relf, &e) & elf.X86_FEATURE_IBT != 0 { t.ctx[ipc.U_CET] = kura_kernel.arch.cet.user_bits(kura_abi.CET_IBT) }
     let now = kura_kernel.arch.cpu.rdtsc()
     // root task は CPU を占有できる（予算 = 周期 10 ms）
     sched.sc_configure(scp, sched.ns_to_ticks(10_000_000), sched.ns_to_ticks(10_000_000), now)

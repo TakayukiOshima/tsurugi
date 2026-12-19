@@ -13,6 +13,7 @@ use kura_kernel.arch.cpu
 use kura_kernel.arch.apic
 use kura_kernel.arch.gdt
 use kura_kernel.arch.smp
+use kura_kernel.arch.cet
 use kura_kernel.invoke
 use kura_kernel.audit
 use kura_kernel.console
@@ -418,7 +419,10 @@ fn switch_fpu(ci: u64, next: u64) {
     // SAFETY: このコアの欄（ロックの内側）
     let owner = unsafe { smp.FPU_OWNER[ci as usize] }
     if owner == next { return }
-    if owner != 0 { cpu.fxsave(phys.va(owner + types.TCB_FPU_OFFSET)) }
+    if owner != 0 {
+        cpu.fxsave(phys.va(owner + types.TCB_FPU_OFFSET))
+        save_cet(owner)
+    }
     let t = tcb(next)
     if t.fpu_valid == 0 {
         // SAFETY: CLEAN_FPU は起動時に書いた 512 バイトの領域
@@ -427,8 +431,15 @@ fn switch_fpu(ci: u64, next: u64) {
         t.fpu_valid = 1
     }
     cpu.fxrstor(phys.va(next + types.TCB_FPU_OFFSET))
+    // スレッドの制御フロー保護（SR-05）。FPU の状態と同じく、コアで動かすスレッドが変わるときに入れ替える
+    if cet.available() { cpu.wrmsr(cet.MSR_U_CET, t.ctx[ipc.U_CET]) }
     // SAFETY: 同上
     unsafe { smp.FPU_OWNER[ci as usize] = next }
+}
+
+/// コアの IA32_U_CET を持ち主のスレッドへ保存する（割込みで止まったときの追跡の状態も残す）
+pub fn save_cet(owner: u64) {
+    if cet.available() { tcb(owner).ctx[ipc.U_CET] = cpu.rdmsr(cet.MSR_U_CET) }
 }
 
 /// アイドルになる前に FPU の内容を持ち主へ退避する
@@ -438,6 +449,7 @@ fn save_fpu(ci: u64) {
         let owner = smp.FPU_OWNER[ci as usize]
         if owner != 0 {
             cpu.fxsave(phys.va(owner + types.TCB_FPU_OFFSET))
+            save_cet(owner)
             smp.FPU_OWNER[ci as usize] = 0
         }
     }

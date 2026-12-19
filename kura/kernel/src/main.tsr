@@ -56,6 +56,7 @@ extern "C" fn kura_main(handoff: u64) {
     console.puts(if smep { "kura: SMEP on" } else { "kura: SMEP off" })
     console.puts(if smap { ", SMAP on\n" } else { ", SMAP off\n" })
     kura_kernel.arch.spec.report()
+    kura_kernel.arch.cet.report()
     apic.init()
     console.puts(if apic.deadline_mode() { "kura: APIC timer: TSC-deadline\n" } else { "kura: APIC timer: one-shot\n" })
     boot.init(h)

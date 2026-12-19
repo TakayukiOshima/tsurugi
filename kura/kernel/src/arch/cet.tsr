@@ -1,0 +1,115 @@
+//! 制御フロー保護（Intel CET の IBT、SR-05）。
+//!
+//! - カーネル：CPU が IBT を持てば、各コアで CR4.CET と IA32_S_CET.ENDBR_EN を立てる。カーネルは cf-protection = "branch"
+//!   でビルドし（間接分岐の行き先になりうる関数の入口に endbr64）、割込み・例外・syscall の入口（entry.S）も endbr64 で始まる。
+//!   switch の飛び先の表を使う間接 jmp は notrack なので NO_TRACK_EN も立てる（表は読むだけの領域にある）
+//! - ユーザ：スレッドごとの IA32_U_CET（TCB の context の U_CET の欄）。L_TCB_SET_CET で立て、外せない。読み込む側
+//!   （root task・kura_rt の spawn）は ELF の .note.gnu.property に IBT があるイメージにだけ立てる。同じ VSpace のスレッドは
+//!   TCB_CONFIGURE で呼出し元の設定を受け継ぐ。コアで動かすスレッドが変わるとき、FPU の状態と一緒に MSR を入れ替える
+//!   （IA32_U_CET には、割込みで止まったときの追跡の状態（TRACKER・SUPPRESS）も入るため、読んで保存する）
+//! - シャドースタック（SHSTK）はまだ使わない
+//!
+//! この環境の QEMU（TCG）は CET を持たないため、MSR を書く経路はホストの単体テストで値だけを確かめ、起動ログに状態を出す。
+//! 間接分岐の行き先がすべて endbr64 で始まることは、ビルドした ELF を tools/ibtcheck.py で調べて確かめる。
+
+use kura_kernel.console
+use kura_kernel.arch.cpu
+use kura_abi
+
+pub const MSR_U_CET: u64 = 0x6A0
+pub const MSR_S_CET: u64 = 0x6A2
+/// IA32_U_CET・IA32_S_CET のビット
+pub const CET_SH_STK_EN: u64 = 1
+pub const CET_ENDBR_EN: u64 = 4
+pub const CET_NO_TRACK_EN: u64 = 16
+/// TCB_CONFIGURE で受け継ぐビット（追跡の状態は受け継がない）
+pub const CET_ENABLE_MASK: u64 = CET_SH_STK_EN | CET_ENDBR_EN | CET_NO_TRACK_EN
+const CR4_CET: u64 = 1 << 23
+const CR0_WP: u64 = 1 << 16
+
+pub struct Features {
+    pub ibt: bool
+    pub shstk: bool
+}
+
+static mut FEAT: Features = Features { ibt: false, shstk: false }
+static mut DETECTED: bool = false
+/// 各コアに書く IA32_S_CET の値（0 なら CET を使わない）
+static mut S_CET: u64 = 0
+
+/// CPUID の葉 7 の ECX（ビット 7：CET_SS）と EDX（ビット 20：CET_IBT）から決める
+pub fn features_from(c7: u64, d7: u64) -> Features {
+    Features { ibt: (d7 >> 20) & 1 == 1, shstk: (c7 >> 7) & 1 == 1 }
+}
+
+/// カーネルの IA32_S_CET の値
+pub fn s_cet_for(f: &Features) -> u64 {
+    if f.ibt { CET_ENDBR_EN | CET_NO_TRACK_EN } else { 0 }
+}
+
+/// L_TCB_SET_CET の MR0（kura_abi.CET_IBT など）から、スレッドの IA32_U_CET に立てるビット。CPU が持たない機能は 0
+pub fn u_cet_for(f: &Features, flags: u64) -> u64 {
+    if flags & kura_abi.CET_IBT != 0 && f.ibt { CET_ENDBR_EN | CET_NO_TRACK_EN } else { 0 }
+}
+
+/// コアの起動処理で呼ぶ（CR0.WP を立てた後）
+pub fn init_core() {
+    // SAFETY: 最初のコアの起動処理（単一コア）で一度だけ調べ、AP はその値を読むだけ
+    unsafe {
+        if !DETECTED {
+            let (_, _, c7, d7) = cpu.cpuid(7, 0)
+            FEAT = features_from(c7, d7)
+            S_CET = s_cet_for(&FEAT)
+            DETECTED = true
+        }
+        if S_CET != 0 {
+            // CR4.CET は CR0.WP が立っているときだけ立てられる
+            if cpu.read_cr0() & CR0_WP == 0 { panic("CET needs CR0.WP") }
+            cpu.write_cr4(cpu.read_cr4() | CR4_CET)
+            cpu.wrmsr(MSR_U_CET, 0)
+            cpu.wrmsr(MSR_S_CET, S_CET)
+            if cpu.rdmsr(MSR_S_CET) & S_CET != S_CET { panic("IA32_S_CET not applied") }
+        }
+    }
+}
+
+/// ユーザの IBT を使えるか（IA32_U_CET を読み書きしてよいか）
+pub fn available() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { S_CET != 0 }
+}
+
+/// スレッドの L_TCB_SET_CET の値から IA32_U_CET のビット
+pub fn user_bits(flags: u64) -> u64 {
+    // SAFETY: 起動後は読むだけ
+    unsafe { u_cet_for(&FEAT, flags) }
+}
+
+/// 起動ログに状態を出す
+pub fn report() {
+    // SAFETY: 起動後は読むだけ
+    let f = unsafe { &FEAT }
+    console.puts("kura: CET:")
+    console.puts(if f.ibt { " IBT(kernel+user)" } else { " IBT(n/a)" })
+    console.puts(if f.shstk { " SHSTK(not used)\n" } else { " SHSTK(n/a)\n" })
+}
+
+// ---------------- 試験（ホスト上） ----------------
+
+@test
+fn cet_features_and_msr_values() {
+    // 何もない CPU（QEMU の TCG）：何も書かない
+    let none = features_from(0, 0)
+    assert(!none.ibt && !none.shstk && s_cet_for(&none) == 0 && u_cet_for(&none, kura_abi.CET_IBT) == 0)
+    // IBT（葉 7 の EDX のビット 20）とシャドースタック（ECX のビット 7）
+    let f = features_from(1u64 << 7, 1u64 << 20)
+    assert(f.ibt && f.shstk)
+    assert(s_cet_for(&f) == CET_ENDBR_EN | CET_NO_TRACK_EN)
+    assert(u_cet_for(&f, kura_abi.CET_IBT) == CET_ENDBR_EN | CET_NO_TRACK_EN)
+    assert(u_cet_for(&f, 0) == 0)
+    // シャドースタックだけの CPU では IBT のビットを立てない
+    let s = features_from(1u64 << 7, 0)
+    assert(s_cet_for(&s) == 0 && u_cet_for(&s, kura_abi.CET_IBT) == 0)
+    // 受け継ぐビットは有効化のビットだけ（TRACKER（ビット 11）・SUPPRESS（ビット 10）は落とす）
+    assert((CET_ENDBR_EN | (1u64 << 11) | (1u64 << 10)) & CET_ENABLE_MASK == CET_ENDBR_EN)
+}

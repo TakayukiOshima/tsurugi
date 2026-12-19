@@ -2,7 +2,7 @@
 //!
 //! 指紋は、tsr 本体（場所・大きさ・更新時刻。標準ライブラリとランタイムは本体に埋め込まれている）、
 //! コマンドの引数、`TSR_` で始まる環境変数と `PATH`、パッケージ（ルートと依存）のディレクトリにある
-//! `.tsr`・`Tsurugi.toml`・`Tsurugi.lock` すべての名前と内容、リンクするネイティブライブラリの
+//! `.tsr`・`Tsurugi.toml`・`Tsurugi.lock` と、`[target]` のビルドが使うアセンブリ・リンカスクリプト・C（`.S`・`.s`・`.ld`・`.c`・`.h`）すべての名前と内容、リンクするネイティブライブラリの
 //! 検索ディレクトリのファイルの大きさと更新時刻から作る SHA-256。前回の成果物（大きさ・更新時刻）が
 //! そのまま残っていて指紋が同じなら、構文解析から先をすべて省く。
 //! 警告が出たビルドは指紋を残さない（次のビルドでも警告を表示するため）。
@@ -10,7 +10,7 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const VERSION: &str = "tsr-fingerprint-1";
+const VERSION: &str = "tsr-fingerprint-2";
 
 pub struct Inputs {
     /// パッケージのディレクトリ（ルートと依存）
@@ -45,10 +45,15 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             }
             walk(&p, out);
-        } else if name.ends_with(".tsr") || name == "Tsurugi.toml" || name == "Tsurugi.lock" {
+        } else if name.ends_with(".tsr") || name == "Tsurugi.toml" || name == "Tsurugi.lock" || is_native_source(&name) {
             out.push(p);
         }
     }
+}
+
+/// `[target]` のビルドの入力（asm・linker-script）と、ネイティブのコードになりうるファイル
+fn is_native_source(name: &str) -> bool {
+    [".S", ".s", ".ld", ".c", ".h"].iter().any(|e| name.ends_with(e))
 }
 
 fn digest(args: &[String], inp: &Inputs) -> String {

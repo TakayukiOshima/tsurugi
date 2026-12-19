@@ -147,6 +147,11 @@ pub const L_TCB_SET_ABI: u64 = 0x28
 pub const L_TCB_READ_CONTEXT: u64 = 0x29
 pub const L_TCB_WRITE_CONTEXT: u64 = 0x2A
 pub const CONTEXT_WORDS: u64 = 82
+/// スレッドの制御フロー保護（Intel CET、SR-05）。MR0 のビット（CET_IBT）を立てる。外すことはできない（一度立てたビットは残る）。
+/// CPU が持たない機能のビットは無視する（OK を返す）。同じ VSpace のスレッドを TCB_CONFIGURE すると、呼出し元の設定を受け継ぐ
+pub const L_TCB_SET_CET: u64 = 0x2B
+/// 間接分岐の追跡（IBT）：間接 call・jmp の行き先は endbr64 でなければならない（違えば #CP）
+pub const CET_IBT: u64 = 1
 pub const ABI_KURA: u64 = 0
 /// Linux の ABI：syscall 命令をカーネルは解釈せず、L_FAULT_LINUX_SYSCALL のフォールトとして fault_handler に送る
 pub const ABI_LINUX: u64 = 1

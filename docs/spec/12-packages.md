@@ -83,7 +83,7 @@ cf-protection = "full"          # Intel CET：none（既定）| branch | return 
 `branch` は間接分岐の行き先になりうる関数の入口などに `endbr64` を置き（IBT）、`return` はシャドースタックに対応した生成物とする。
 `full` はその両方。LLVM のモジュールフラグ（`cf-protection-branch`・`cf-protection-return`）として IR に書き、生成物には
 `.note.gnu.property` の IBT・SHSTK が付く。`asm` のファイルは `-fcf-protection` 付きでアセンブルされ（`__CET__` が定義される）、
-入口の `endbr64` と `.note.gnu.property` はアセンブリ側で書く。
+入口の `endbr64` と `.note.gnu.property` はアセンブリ側で書く。リンカはすべての入力が持つ性質だけを出力に残すので、性質の注記のないオブジェクトが1つでもあれば出力にも付かない。リンカスクリプトで `.note.*` を捨てるときも `.note.gnu.property` は残し、PT_GNU_PROPERTY（`0x6474e553`）のプログラムヘッダに置く（読み込む側がこれを見て IBT を有効にする。例：`kura/libos/user.ld`）。
 | kind | 出力 | 主な指定 |
 |---|---|---|
 | `kernel` | x86-64 ELF、位置独立（ブートローダが再配置する） | red zone なし、汎用レジスタのみ（SSE を使わない） |

@@ -6,6 +6,7 @@ license = "MIT"
 
 [target]
 kind = "freestanding"
+cf-protection = "branch"  # 制御フロー保護（SR-05、IBT）
 linker-script = "../../libos/user.ld"
 entry = "_start"
 

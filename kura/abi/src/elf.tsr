@@ -5,6 +5,11 @@ use kura_abi.boot.{le64, le32, le16}
 
 pub const PT_LOAD: u32 = 1
 pub const PT_DYNAMIC: u32 = 2
+/// .note.gnu.property を指すプログラムヘッダ
+pub const PT_GNU_PROPERTY: u32 = 0x6474_e553
+/// GNU_PROPERTY_X86_FEATURE_1_AND のビット：IBT（間接分岐の追跡）・SHSTK（シャドースタック）
+pub const X86_FEATURE_IBT: u32 = 1
+pub const X86_FEATURE_SHSTK: u32 = 2
 pub const PF_X: u32 = 1
 pub const PF_W: u32 = 2
 pub const PF_R: u32 = 4
@@ -58,4 +63,68 @@ pub fn phdr(img: &[]u8, e: &Elf, i: u64) -> Option[Phdr] {
     if p.filesz > p.memsz { return None }
     if p.vaddr > 0xFFFF_FFFF_FFFF_FFFF - p.memsz { return None }
     Some(p)
+}
+
+/// .note.gnu.property（PT_GNU_PROPERTY）の GNU_PROPERTY_X86_FEATURE_1_AND の値。なければ 0。
+/// リンカはすべての入力が持つ機能だけを残すので、ビットが立っていればイメージ全体がその保護に対応している
+pub fn x86_features(img: &[]u8, e: &Elf) -> u32 {
+    let mut i = 0u64
+    while i < e.phnum {
+        match phdr(img, e, i) {
+            Some(p) => if p.kind == PT_GNU_PROPERTY { return property_x86(img, p.offset as usize, p.filesz as usize) }
+            None => {}
+        }
+        i += 1
+    }
+    0
+}
+
+/// 注記の並び（namesz・descsz・type・"GNU\0"・desc）を読む。desc は (pr_type、pr_datasz、データ、8 バイト境界まで詰める) の並び
+fn property_x86(img: &[]u8, off: usize, len: usize) -> u32 {
+    let end = off + len
+    let mut o = off
+    while o + 16 <= end {
+        let namesz = le32(img, o) as usize
+        let descsz = le32(img, o + 4) as usize
+        let typ = le32(img, o + 8)
+        let name = o + 12
+        let desc = name + ((namesz + 3) & !3)
+        if namesz > len || descsz > len || desc + descsz > end { return 0 }
+        if typ == 5 && namesz == 4 && img[name] == 0x47 && img[name + 1] == 0x4e && img[name + 2] == 0x55 && img[name + 3] == 0 {
+            let mut q = desc
+            while q + 8 <= desc + descsz {
+                let pt = le32(img, q)
+                let sz = le32(img, q + 4) as usize
+                if sz > descsz { return 0 }
+                if pt == 0xc000_0002 && sz >= 4 && q + 12 <= desc + descsz { return le32(img, q + 8) }
+                q += 8 + ((sz + 7) & !7)
+            }
+        }
+        o = desc + ((descsz + 7) & !7)
+    }
+    0
+}
+
+@test
+fn gnu_property_x86_features() {
+    // ELF ヘッダ（64）+ プログラムヘッダ 1 個（56）+ 注記（32）
+    let mut img = [0u8; 152]
+    img[0] = 0x7f; img[1] = 0x45; img[2] = 0x4c; img[3] = 0x46; img[4] = 2; img[5] = 1; img[16] = 2; img[18] = 62
+    img[32] = 64; img[54] = 56; img[56] = 1
+    let ph = 64
+    img[ph] = 0x53; img[ph + 1] = 0xe5; img[ph + 2] = 0x74; img[ph + 3] = 0x64
+    img[ph + 8] = 120; img[ph + 32] = 32; img[ph + 40] = 32
+    let n = 120
+    img[n] = 4; img[n + 4] = 16; img[n + 8] = 5
+    img[n + 12] = 0x47; img[n + 13] = 0x4e; img[n + 14] = 0x55
+    img[n + 16] = 2; img[n + 17] = 0; img[n + 18] = 0; img[n + 19] = 0xc0; img[n + 20] = 4
+    img[n + 24] = 3
+    let e = parse(&img).unwrap()
+    assert(x86_features(&img, &e) == X86_FEATURE_IBT | X86_FEATURE_SHSTK)
+    // 別の種類の性質だけなら 0
+    img[n + 19] = 0xc1
+    assert(x86_features(&img, &e) == 0)
+    // 壊れた大きさは読まない
+    img[n + 19] = 0xc0; img[n + 4] = 200
+    assert(x86_features(&img, &e) == 0)
 }

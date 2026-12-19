@@ -32,6 +32,8 @@ pub const RFLAGS: usize = 16
 pub const RSP: usize = 17
 pub const FS_BASE: usize = 18
 pub const KIND: usize = 20
+/// スレッドの IA32_U_CET（制御フロー保護、SR-05。arch.cet）
+pub const U_CET: usize = 21
 
 pub fn set_result(tp: u64, err: u64) { tcb(tp).ctx[RAX] = err }
 
