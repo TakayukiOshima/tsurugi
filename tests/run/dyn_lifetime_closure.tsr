@@ -1,0 +1,14 @@
+fn keep(f: Box[dyn Fn() -> i32 + Send]) -> i32 { f() }
+fn local['a](f: Box[dyn Fn() -> i32 + 'a]) -> i32 {
+    let g = move || f() + 1
+    g()
+}
+fn main() {
+    let x = 5
+    let b: Box[dyn Fn() -> i32 + Send] = Box.new(move || x)
+    let h = std.thread.spawn(move || keep(b))
+    println("{}", h.join())
+    let y = 7
+    let r = &y
+    println("{}", local(Box.new(move || *r)))
+}

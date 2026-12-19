@@ -310,8 +310,9 @@ fn main() {
 1. `T` → `dyn Trait + 'a` の型強制（`&`・`&mut`・`Box`・生ポインタのどれを通しても）では、`T` に含まれるライフタイムはすべて `'a` より長く生きなければならない。
 2. ライフタイム境界を省略したときの既定：`&'a dyn Trait`・`&'a mut dyn Trait` では `'a`、それ以外（`Box[dyn Trait]`・生ポインタ・`Vec[Box[dyn Trait]]` の中など）では `'static`。したがって `Box[dyn Trait]` は `'static` のトレイトオブジェクトであり、局所変数を借用する値は入れられない。借用する値を入れるには `Box[dyn Trait + 'a]` と書く。
 3. 関数本体の中の型注釈（`let b: Box[dyn Trait] = …`）で省略したライフタイム境界は、参照のライフタイムと同じく推論する。関数のシグネチャ・構造体のフィールドでは 2. の既定を使う。
-4. `dyn Trait + 'a` は `'a` について共変である：`Box[dyn Trait + 'static]` を `Box[dyn Trait + 'a]` の場所に置ける。逆はできない（E3003）。
-5. `impl` の対象の型に書いた `dyn Trait`（`impl Fn(A) for Box[dyn Fn(A)]` など）は、どのライフタイム境界のトレイトオブジェクトにも当てはまる。
+4. `dyn Trait + 'a` は `'a` について共変である：`Box[dyn Trait + 'static]` を `Box[dyn Trait + 'a]` の場所に置ける。逆はできない（E3003）。`&mut` の直下でも縮められる（`&'r mut (dyn Trait + 'a)` を `&'r mut (dyn Trait + 'b)`、`'a: 'b` として渡せる。大きさの決まらない値は `&mut` を通して置き換えられないため）が、`&mut Box[dyn Trait + 'a]` の中では不変である。
+5. クロージャが捕捉した値の型の中のトレイトオブジェクトのライフタイム境界への要求（`'static` の場所へ渡すなど）は、クロージャを作る場所で、捕捉した値の型に課す。
+6. `impl` の対象の型に書いた `dyn Trait`（`impl Fn(A) for Box[dyn Fn(A)]` など）は、どのライフタイム境界のトレイトオブジェクトにも当てはまる。
 
 ```tsurugi
 trait Named { fn name(&self) -> String }

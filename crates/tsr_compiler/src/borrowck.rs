@@ -525,6 +525,33 @@ pub struct Checker<'a> {
 
 thread_local! {
     static IN_PROGRESS: std::cell::RefCell<HashSet<DefId>> = std::cell::RefCell::new(HashSet::new());
+    /// クロージャ（本体の所有者, 式）の、捕捉した値の型に現れるトレイトオブジェクトのライフタイムのうち、
+    /// 本体が 'static を要求するもの：(捕捉の番号, その型の中で何番目の dyn か)（§8.10.5）
+    static CLOSURE_DYN_STATIC: std::cell::RefCell<HashMap<(DefId, u32), Vec<(usize, usize)>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// 型に現れるトレイトオブジェクトのライフタイム境界（先行順）
+fn dyn_regions(t: &Ty) -> Vec<Region> {
+    let mut v = vec![];
+    t.walk(&mut |x| {
+        if let TyKind::Dyn(.., r) = x.kind() {
+            v.push(*r);
+        }
+    });
+    v
+}
+
+/// クロージャの本体が、捕捉した値の型の中のトレイトオブジェクトに要求する 'static（親で課す）
+fn closure_dyn_static(tcx: &Tcx, key: (DefId, u32)) -> Vec<(usize, usize)> {
+    if let Some(v) = CLOSURE_DYN_STATIC.with(|m| m.borrow().get(&key).cloned()) {
+        return v;
+    }
+    // まだ検査していなければ、診断を出さずに検査して求める
+    if let Some(b) = tcx.mir_sub.get(&key).cloned() {
+        CLOSURE_DYN_STATIC.with(|m| m.borrow_mut().insert(key, vec![]));
+        run_checker(tcx, &b, true);
+    }
+    CLOSURE_DYN_STATIC.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default()
 }
 
 impl<'a> Checker<'a> {
@@ -574,6 +601,15 @@ impl<'a> Checker<'a> {
                 self.outlives(*ra, *rb);
                 if invariant {
                     self.outlives(*rb, *ra);
+                }
+                // `&'r mut (dyn Tr + 'a)` から `&'r mut (dyn Tr + 'b)`（'a: 'b）へは縮められる：
+                // 大きさの決まらない dyn の値は &mut を通して置き換えられない（§8.10.5）
+                if let (false, Mutbl::Mut, TyKind::Dyn(_, sa, _, da), TyKind::Dyn(_, sb, _, db)) = (invariant, m, ta.kind(), tb.kind()) {
+                    if *da != Region::Erased && *db != Region::Erased {
+                        self.outlives(*da, *db);
+                    }
+                    self.relate_substs(sa, sb, true, depth + 1);
+                    return;
                 }
                 self.relate(ta, tb, invariant || *m == Mutbl::Mut, depth + 1);
             }
@@ -881,6 +917,18 @@ impl<'a> Checker<'a> {
                 }
             }
             Rvalue::Aggregate(AggKind::Tuple, ops) => {
+                // クロージャの本体が、捕捉した値の中のトレイトオブジェクトに 'static を要求する（§8.10.5）
+                if let (TyKind::Closure(d, e, _), Some(ups)) = (dest_ty.kind(), dest_ty.closure_upvars()) {
+                    if ups.iter().any(|u| !dyn_regions(u).is_empty()) {
+                        for (i, k) in closure_dyn_static(self.tcx, (*d, *e)) {
+                            if let Some(Region::Var(x)) = ups.get(i).and_then(|u| dyn_regions(u).get(k).copied()) {
+                                self.static_bound.insert(x);
+                                self.dyn_static.insert(x);
+                                self.outlives(Region::Var(x), Region::Static);
+                            }
+                        }
+                    }
+                }
                 // クロージャの環境はタプルと同じに扱う
                 let dest_ty = &dest_ty.closure_env_tuple().unwrap_or_else(|| dest_ty.clone());
                 if let TyKind::Tuple(ts) = dest_ty.kind() {
@@ -1323,6 +1371,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     let mut closure_rels: Vec<(u32, u32)> = vec![];
     let mut env_region: Option<u32> = None;
     let mut scope_envs: HashSet<u32> = HashSet::new();
+    let mut env_dyn: HashMap<u32, (usize, usize)> = HashMap::new();
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
@@ -1450,6 +1499,21 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                 }
             }
         }
+        // 捕捉した値の型の中のトレイトオブジェクトのライフタイム（普遍領域）→ (捕捉の番号, 何番目の dyn か)
+        if has_env {
+            if let Some(ups) = ins.first().and_then(|t| match t.kind() {
+                TyKind::Ref(_, _, inner) => inner.closure_upvars(),
+                _ => t.closure_upvars(),
+            }) {
+                for (i, u) in ups.iter().enumerate() {
+                    for (k, r) in dyn_regions(u).into_iter().enumerate() {
+                        if let Region::Var(x) = r {
+                            env_dyn.insert(x, (i, k));
+                        }
+                    }
+                }
+            }
+        }
         let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
         for o in &out_rs {
             for i in &in_rs {
@@ -1529,6 +1593,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         }
     }
     let mut inferred = vec![];
+    let mut dyn_req: Vec<(usize, usize)> = vec![];
     for u in 1..nu {
         for v in ends[u].iter() {
             if v == u {
@@ -1543,6 +1608,15 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
             if declared.contains(&(u as u32, v as u32)) {
                 continue;
+            }
+            // 捕捉した値の中のトレイトオブジェクトへの 'static の要求は、クロージャを作る側で課す（§8.10.5）
+            if v == 0 {
+                if let Some(p) = env_dyn.get(&(u as u32)) {
+                    if !dyn_req.contains(p) {
+                        dyn_req.push(*p);
+                    }
+                    continue;
+                }
             }
             // 一度だけ呼ばれるクロージャで環境そのものの領域が問題になるのは、値で捕捉した変数を借用したとき（E3021 で報告する）
             if !quiet && scope_envs.contains(&(v as u32)) && !(ck.scope_closure && env_region == Some(u as u32)) {
@@ -1573,6 +1647,9 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                 ck.err(d, "E3020");
             }
         }
+    }
+    if let BodyKind::Closure(e) = body.kind {
+        CLOSURE_DYN_STATIC.with(|m| m.borrow_mut().insert((owner, e), dyn_req));
     }
     if !quiet {
         for e in ck.errors.drain(..) {

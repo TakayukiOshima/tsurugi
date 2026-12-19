@@ -1,0 +1,7 @@
+// expect: error E3020
+// §8.10.5 クロージャが値で捕捉した dyn Tr + 'a を 'static を要求する場所へ渡せない
+fn keep(f: Box[dyn Fn() -> i32 + Send]) -> i32 { f() }
+fn bad['a](f: Box[dyn Fn() -> i32 + Send + 'a]) {
+    let h = std.thread.spawn(move || keep(f))
+}
+fn main() {}
