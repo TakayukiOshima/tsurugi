@@ -57,15 +57,22 @@ fn repro_flags(cmd: &mut Command, work: &Path) {
     }
 }
 
-/// musl で静的リンクする：オブジェクトとランタイム（musl のヘッダで翻訳する）を musl-gcc でリンクする
-fn link_musl(cc: &str, obj: &Path, rt: &Path, out: &Path, release: bool, libs: &[String], search: &[String]) -> Result<(), String> {
+/// musl で静的リンクする：オブジェクトとランタイム（musl のヘッダで翻訳する）を musl-gcc でリンクする。
+/// 分割したときは ThinLTO のビットコードを lld がまとめて最適化する（gcc のドライバからでも lld が LTO を行う）
+fn link_musl(cc: &str, objs: &[PathBuf], rt: &Path, out: &Path, release: bool, libs: &[String], search: &[String], lto: &[String]) -> Result<(), String> {
     let mut cmd = Command::new(cc);
     cmd.arg("-static").arg(if release { "-O2" } else { "-O0" }).arg("-w");
     repro_flags(&mut cmd, rt.parent().unwrap_or(Path::new(".")));
     if !release {
         cmd.arg("-g");
     }
-    cmd.arg(obj).arg(rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
+    cmd.args(lto);
+    if !lto.is_empty() {
+        // musl-gcc の specs は -static でも -dynamic-linker を渡す。GNU ld はそれを無視するが、lld は
+        // PT_INTERP を書いてしまい、静的な実行ファイルが musl の動的ローダから起動されて落ちる
+        cmd.arg("-Wl,--no-dynamic-linker");
+    }
+    cmd.args(objs).arg(rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     for s in search {
         cmd.arg(format!("-L{}", s));
     }
@@ -85,23 +92,28 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     let rt = work.join("tsr_rt.c");
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
     let clang = find_clang();
-    if opts.static_link {
-        if let Some(cc) = static_libc(&opts.link_libs)? {
+    // 大きなプログラムのリリースビルド（§15.4.2）：モジュールを分けて並列に最適化し、ThinLTO で関数をまたいだ最適化を保つ。
+    // そうでなければ 1 つのモジュールのまま、IR とフラグが前回と同じならオブジェクトを使い回す（§15.4.1）
+    let (objs, lto) = match split_plan(&clang, ll, opts.release) {
+        Some(plan) => (compile_units(&clang, &plan, ll, work)?, plan.link_flags(work)),
+        None => {
             let obj = work.join("main.o");
             compile_ll_cached(&clang, &ll_path, ll, &obj, work, opts.release)?;
-            return link_musl(&cc, &obj, &rt, out, opts.release, &opts.link_libs, &opts.link_search);
+            (vec![obj], vec![])
+        }
+    };
+    if opts.static_link {
+        if let Some(cc) = static_libc(&opts.link_libs)? {
+            return link_musl(&cc, &objs, &rt, out, opts.release, &opts.link_libs, &opts.link_search, &lto);
         }
     }
-    // 増分コンパイル（§15.4.1）：LLVM IR とフラグが前回と同じなら、IR からのオブジェクトを使い回す
-    let obj = work.join("main.o");
-    compile_ll_cached(&clang, &ll_path, ll, &obj, work, opts.release)?;
     let mut cmd = Command::new(&clang);
     cmd.arg(if opts.release { "-O2" } else { "-O0" });
     if !opts.release {
         cmd.arg("-g");
     }
     repro_flags(&mut cmd, work);
-    cmd.arg("-w").arg(&obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
+    cmd.arg("-w").args(&lto).args(&objs).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if opts.static_link {
         cmd.arg("-static");
     }
@@ -114,6 +126,181 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     let o = cmd.output().map_err(|e| format!("failed to run `{}`: {} (set TSR_CLANG)", clang, e))?;
     if !o.status.success() {
         return Err(format!("LLVM/linker failed:\n{}", String::from_utf8_lossy(&o.stderr)));
+    }
+    Ok(())
+}
+
+/// 1 つの分割単位に入れる LLVM IR（テキスト）の目安。単位の数は IR の大きさだけで決め、CPU の数によらない
+/// （同じ入力からは、どの計算機でも同じ実行ファイルになる。N-S-05）
+const UNIT_BYTES: usize = 4 << 20;
+/// 分割単位の上限
+const MAX_UNITS: usize = 16;
+
+/// リリースビルドでモジュールを分けるときの道具と単位の数
+pub struct SplitPlan {
+    pub units: usize,
+    pub jobs: usize,
+    split: String,
+    cpu: Option<String>,
+}
+
+impl SplitPlan {
+    /// リンク時に lld が ThinLTO で各単位を最適化してから機械語にする（-O2 相当）。
+    /// 結果の機械語は単位ごとにキャッシュし、取り込んだ関数を含めて同じなら使い回す
+    fn link_flags(&self, work: &Path) -> Vec<String> {
+        let mut v = vec!["-fuse-ld=lld".to_string(), "-Wl,--lto-O2".to_string(), format!("-Wl,--thinlto-jobs={}", self.jobs)];
+        // IR の関数には CPU の指定がないので、clang が 1 つのモジュールを翻訳するときと同じ CPU を LTO にも渡す
+        if let Some(c) = &self.cpu {
+            v.push(format!("-Wl,--plugin-opt=mcpu={}", c));
+        }
+        if incremental_enabled() {
+            v.push(format!("-Wl,--thinlto-cache-dir={}", work.join("thinlto-cache").display()));
+            v.push("-Wl,--thinlto-cache-policy=cache_size_bytes=1g:prune_after=168h".to_string());
+        }
+        v
+    }
+}
+
+fn incremental_enabled() -> bool {
+    std::env::var("TSR_INCREMENTAL").map(|v| v != "0").unwrap_or(true)
+}
+
+/// 並列に動かすジョブの数（`TSR_JOBS`、既定は CPU の数）。出力には影響しない
+pub fn jobs() -> usize {
+    std::env::var("TSR_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|j| *j > 0).unwrap_or_else(|| std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1))
+}
+
+/// 分割の数：`TSR_CODEGEN_UNITS` があればそれ（1 で分割しない）、なければ IR 4 MiB ごとに 1 つ（最大 16）
+pub fn codegen_units(ll_len: usize) -> usize {
+    match std::env::var("TSR_CODEGEN_UNITS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, 256),
+        None => ll_len.div_ceil(UNIT_BYTES).clamp(1, MAX_UNITS),
+    }
+}
+
+/// clang と同じ版の道具を探す（clang-18 なら llvm-split-18 を先に試す）
+fn find_tool(clang: &str, env: &str, name: &str) -> Option<String> {
+    if let Ok(t) = std::env::var(env) {
+        return Some(t);
+    }
+    let mut cands = vec![];
+    if let Some(ver) = clang.rsplit_once('-').map(|(_, v)| v).filter(|v| v.chars().all(|c| c.is_ascii_digit())) {
+        cands.push(format!("{}-{}", name, ver));
+    }
+    cands.push(name.to_string());
+    for v in ["18", "17", "16"] {
+        cands.push(format!("{}-{}", name, v));
+    }
+    cands.into_iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
+}
+
+/// 分割するかどうか。llvm-split か PATH の ld.lld がなければ分割しない（1 つのモジュールで最適化する）
+fn split_plan(clang: &str, ll: &str, release: bool) -> Option<SplitPlan> {
+    if !release {
+        return None;
+    }
+    let units = codegen_units(ll.len());
+    if units < 2 {
+        return None;
+    }
+    let split = find_tool(clang, "TSR_LLVM_SPLIT", "llvm-split")?;
+    // リンクは -fuse-ld=lld で行う（clang と gcc のドライバは PATH の ld.lld を使う）
+    if !Command::new("ld.lld").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return None;
+    }
+    Some(SplitPlan { units, jobs: jobs(), split, cpu: default_cpu(clang) })
+}
+
+/// clang が IR を翻訳するときに使う CPU（`-target-cpu`）
+fn default_cpu(clang: &str) -> Option<String> {
+    let o = Command::new(clang).args(["-###", "-x", "ir", "-c", "/dev/null", "-o", "/dev/null"]).output().ok()?;
+    let text = String::from_utf8_lossy(&o.stderr);
+    let mut it = text.split_whitespace().map(|w| w.trim_matches('"'));
+    while let Some(w) = it.next() {
+        if w == "-target-cpu" {
+            return it.next().map(|c| c.to_string());
+        }
+    }
+    None
+}
+
+fn hex_key(h: sha2::Sha256) -> String {
+    use sha2::Digest;
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// IR を llvm-split で units 個のモジュールに分け、それぞれを ThinLTO 用のビットコードに並列で最適化する。
+/// 分割後のモジュールが前回と同じなら、その単位は clang を呼ばない。道具は作業ディレクトリの中で相対パスで呼ぶ
+/// （モジュール名に絶対パスが入らないようにする。N-S-05）
+fn compile_units(clang: &str, plan: &SplitPlan, ll: &str, work: &Path) -> Result<Vec<PathBuf>, String> {
+    use sha2::{Digest, Sha256};
+    let dir = work.join("cgu");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let objs: Vec<PathBuf> = (0..plan.units).map(|i| dir.join(format!("part{}.o", i))).collect();
+    let mut h = Sha256::new();
+    h.update(b"tsr-llvm-cgu-1\0");
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(clang.as_bytes());
+    h.update(plan.split.as_bytes());
+    h.update(plan.units.to_le_bytes());
+    h.update(ll.as_bytes());
+    let key = hex_key(h);
+    let key_path = dir.join("split.key");
+    let incr = incremental_enabled();
+    if incr && objs.iter().all(|o| o.exists()) && std::fs::read_to_string(&key_path).map(|k| k == key).unwrap_or(false) {
+        return Ok(objs);
+    }
+    let _ = std::fs::remove_file(&key_path);
+    let mut cmd = Command::new(&plan.split);
+    cmd.current_dir(work).arg("-j").arg(plan.units.to_string()).arg("-o").arg("cgu/part").arg("main.ll");
+    run(cmd, &plan.split)?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let errors = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..plan.jobs.min(plan.units) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= plan.units {
+                    break;
+                }
+                if let Err(e) = compile_unit(clang, &dir, i, incr) {
+                    errors.lock().unwrap().push((i, e));
+                }
+            });
+        }
+    });
+    let mut errors = errors.into_inner().unwrap();
+    if let Some((_, e)) = { errors.sort_by_key(|x| x.0); errors.into_iter().next() } {
+        return Err(e);
+    }
+    if incr {
+        let _ = std::fs::write(&key_path, key);
+    }
+    Ok(objs)
+}
+
+/// 分割した 1 つの単位を -O2 で最適化し、ThinLTO の要約付きのビットコードにする
+fn compile_unit(clang: &str, dir: &Path, i: usize, incr: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let part = format!("part{}", i);
+    let obj = dir.join(format!("{}.o", part));
+    let key_path = dir.join(format!("{}.o.key", part));
+    let bc = std::fs::read(dir.join(&part)).map_err(|e| format!("{}: {}", part, e))?;
+    let mut h = Sha256::new();
+    h.update(b"tsr-llvm-cgu-obj-1\0");
+    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(clang.as_bytes());
+    h.update(&bc);
+    let key = hex_key(h);
+    if incr && obj.exists() && std::fs::read_to_string(&key_path).map(|k| k == key).unwrap_or(false) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&key_path);
+    let mut cmd = Command::new(clang);
+    cmd.current_dir(dir).arg("-O2").arg("-flto=thin").arg("-w").arg("-Wno-override-module").arg("-x").arg("ir").arg("-c").arg(&part).arg("-o").arg(format!("{}.o", part));
+    run(cmd, clang)?;
+    if incr {
+        let _ = std::fs::write(&key_path, key);
     }
     Ok(())
 }
@@ -131,9 +318,9 @@ fn compile_ll_cached(clang: &str, ll_path: &Path, ll: &str, obj: &Path, work: &P
         h.update(cwd.to_string_lossy().as_bytes());
     }
     h.update(ll.as_bytes());
-    let key: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    let key = hex_key(h);
     let key_path = obj.with_extension("o.key");
-    let enabled = std::env::var("TSR_INCREMENTAL").map(|v| v != "0").unwrap_or(true);
+    let enabled = incremental_enabled();
     if enabled && obj.exists() && std::fs::read_to_string(&key_path).map(|k| k == key).unwrap_or(false) {
         return Ok(());
     }
@@ -158,7 +345,7 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
     if static_link {
         if let Some(cc) = static_libc(libs)? {
-            return link_musl(&cc, obj, &rt, out, false, libs, search);
+            return link_musl(&cc, &[obj.to_path_buf()], &rt, out, false, libs, search, &[]);
         }
     }
     let clang = find_clang();

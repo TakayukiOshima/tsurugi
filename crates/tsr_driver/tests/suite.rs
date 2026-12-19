@@ -160,6 +160,65 @@ fn reproducible() {
     assert!(failures.is_empty(), "builds differ between directories: {}", failures.join(", "));
 }
 
+/// リリースビルドの分割（§15.4.2）：`TSR_CODEGEN_UNITS` でモジュールを分けて並列に最適化し、ThinLTO でリンクしても、
+/// 1 つのモジュールのときと同じ出力になり、ディレクトリとスレッドの数（`TSR_JOBS`）によらず実行ファイルがビット単位で一致する。
+/// 変更のない単位は次のビルドで最適化し直さない。llvm-split か ld.lld がなければ飛ばす
+#[test]
+fn release_codegen_units() {
+    let have = |t: &str| ["", "-18", "-17", "-16"].iter().any(|v| Command::new(format!("{}{}", t, v)).arg("--version").output().map(|o| o.status.success()).unwrap_or(false));
+    if !have("llvm-split") || Command::new("ld.lld").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("llvm-split or ld.lld not found; release_codegen_units skipped");
+        return;
+    }
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/run/task_group.tsr")).unwrap();
+    let base = std::env::temp_dir().join(format!("tsr-cgu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dirs = [base.join("one"), base.join("a"), base.join("bb/ccc/dddd")];
+    for d in &dirs {
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("Tsurugi.toml"), "[package]\nname = \"cgu\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+        std::fs::write(d.join("src/main.tsr"), &src).unwrap();
+    }
+    let mut modes: Vec<Vec<&str>> = vec![vec!["--release"]];
+    if Command::new("musl-gcc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        modes.push(vec!["--release", "--static"]);
+    }
+    for m in &modes {
+        let build = |d: &Path, units: &str, jobs: &str| {
+            let o = tsr().arg("build").args(m).env("TSR_CODEGEN_UNITS", units).env("TSR_JOBS", jobs).current_dir(d).output().unwrap();
+            assert!(o.status.success(), "build {:?} (units {}) failed:\n{}", m, units, output_text(&o));
+            d.join("target/release/cgu")
+        };
+        let run = |exe: &Path| {
+            let o = Command::new(exe).output().unwrap();
+            assert!(o.status.success(), "{:?} failed: {}", exe, output_text(&o));
+            o.stdout
+        };
+        let single = run(&build(&dirs[0], "1", "4"));
+        assert!(!dirs[0].join("target/release/llvm/cgu").exists(), "a single unit must not be split");
+        let a = build(&dirs[1], "4", "1");
+        let b = build(&dirs[2], "4", "3");
+        for i in 0..4 {
+            assert!(dirs[1].join(format!("target/release/llvm/cgu/part{}.o", i)).exists(), "unit {} missing", i);
+        }
+        assert_eq!(run(&a), single, "{:?}: split build prints something else", m);
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(), "{:?}: split builds differ between directories or job counts", m);
+        // 何も変えずに作り直すと、各単位のビットコードは使い回す（更新時刻が変わらない）
+        let stamp = |i: usize| std::fs::metadata(dirs[1].join(format!("target/release/llvm/cgu/part{}.o", i))).unwrap().modified().unwrap();
+        let before: Vec<_> = (0..4).map(stamp).collect();
+        let _ = std::fs::remove_file(dirs[1].join("target/release/llvm/cgu/split.key"));
+        let _ = std::fs::remove_dir_all(dirs[1].join("target/release/incremental"));
+        let _ = build(&dirs[1], "4", "2");
+        let after: Vec<_> = (0..4).map(stamp).collect();
+        assert_eq!(before, after, "unchanged units were optimized again");
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
+        for d in &dirs {
+            let _ = std::fs::remove_dir_all(d.join("target"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// 静的リンク（N-P-07）：musl があれば `--static` は musl でリンクし、同じプログラムが同じ出力になる。
 /// 小さなプログラムは 300 KB 以内（glibc の静的リンクでは約 1 MB）
 #[test]
