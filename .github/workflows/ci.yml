@@ -67,3 +67,16 @@ jobs:
         run: ../../target/release/tsr test fuzz
       - working-directory: apps/tsumugi
         run: ../../target/release/tsr test fuzz
+
+  # AArch64 の Linux 向け（LR-10）：クロスコンパイルして qemu-user で動かす
+  aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm qemu-user libc6-dev-arm64-cross libgcc-13-dev-arm64-cross
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: tests/run and FFI on aarch64 (debug and release)
+        run: cargo test --release --test suite -- aarch64_target ffi_struct_value
+

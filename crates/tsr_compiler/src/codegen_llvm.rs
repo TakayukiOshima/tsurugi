@@ -292,6 +292,7 @@ impl<'a> LlvmGen<'a> {
                     ps.push(format!("ptr byval([{} x i8]) align {}", l.size, l.align.max(8)));
                 }
                 ArgAbi::Indirect => ps.push("ptr".to_string()),
+                ArgAbi::Block(p, n) => ps.push(ArgAbi::block_llvm(*p, *n).0),
             }
         }
         ps
@@ -301,6 +302,7 @@ impl<'a> LlvmGen<'a> {
         match &abi.ret {
             ArgAbi::Scalar(p) => (p.llvm().to_string(), None),
             ArgAbi::Regs(rs) => (creg_agg(rs), None),
+            ArgAbi::Block(p, n) => (ArgAbi::block_llvm(*p, *n).0, None),
             ArgAbi::Memory => {
                 let l = self.layout(output);
                 ("void".into(), Some(format!("ptr sret([{} x i8]) align {}", l.size, l.align)))
@@ -532,7 +534,9 @@ impl<'a> LlvmGen<'a> {
         }
         let mut out = String::new();
         out.push_str("; Tsurugi が生成した LLVM IR\n");
-        let triple = if self.tcx.opts.target_triple.is_empty() || self.tcx.opts.test_mode { "x86_64-pc-linux-gnu" } else { self.tcx.opts.target_triple.as_str() };
+        // テストはベアメタルの対象でも Linux で動かす（AArch64 などの Linux 向けはその対象のまま）
+        let tt = self.tcx.opts.target_triple.as_str();
+        let triple = if tt.is_empty() || (self.tcx.opts.test_mode && !tt.contains("linux")) { "x86_64-pc-linux-gnu" } else { tt };
         let _ = writeln!(out, "target triple = \"{}\"\n", triple);
         out.push_str(&self.globals);
         out.push('\n');
@@ -761,6 +765,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
         let mut arg_inits: Vec<(usize, Option<String>)> = vec![];
         // レジスタで受け取る構造体：(局所変数, 8 バイトごとの型)
         let mut reg_args: Vec<(usize, Vec<Reg>)> = vec![];
+        // 配列の型で受け取る構造体（AArch64）：(局所変数, LLVM の型)
+        let mut block_args: Vec<(usize, String)> = vec![];
         for a in body.args() {
             let t = self.local_tys[a as usize].clone();
             if let Some(abi) = &cabi {
@@ -776,6 +782,13 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     ArgAbi::Memory => {
                         let l = self.layout(&t);
                         params.push(format!("ptr byval([{} x i8]) align {} %a{}", l.size, l.align.max(8), a));
+                        arg_inits.push((a as usize, None));
+                        continue;
+                    }
+                    ArgAbi::Block(p, n) => {
+                        let ty = ArgAbi::block_llvm(*p, *n).0;
+                        params.push(format!("{} %a{}", ty, a));
+                        block_args.push((a as usize, ty));
                         arg_inits.push((a as usize, None));
                         continue;
                     }
@@ -808,7 +821,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
         for (i, t) in self.local_tys.clone().iter().enumerate() {
             let l = self.layout(t);
             let is_arg = i >= 1 && i <= body.arg_count;
-            let in_regs = reg_args.iter().any(|(a, _)| *a == i) || (i == 0 && matches!(cabi.as_ref().map(|a| &a.ret), Some(ArgAbi::Regs(_))));
+            let in_regs = reg_args.iter().any(|(a, _)| *a == i)
+                || block_args.iter().any(|(a, _)| *a == i)
+                || (i == 0 && matches!(cabi.as_ref().map(|a| &a.ret), Some(ArgAbi::Regs(_) | ArgAbi::Block(..))));
             if i == 0 && sret {
                 self.locals.push("%ret".into());
             } else if in_regs {
@@ -832,6 +847,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let q = self.gep(&ptr, 8 * k as u64);
                 self.store(creg_prim(*r), &format!("%a{}.{}", a, k), &q);
             }
+        }
+        for (a, ty) in block_args {
+            let ptr = self.locals[a].clone();
+            self.emit(&format!("store {} %a{}, ptr {}", ty, a, ptr));
         }
         for (a, ty) in arg_inits {
             if let Some(ty) = ty {
@@ -1692,6 +1711,12 @@ impl<'g, 'a> FnCx<'g, 'a> {
                         }
                         self.emit(&format!("ret {} {}", agg, cur));
                     }
+                } else if let Some(ArgAbi::Block(p, n)) = self.cabi.as_ref().map(|a| a.ret.clone()) {
+                    let ptr = self.locals[0].clone();
+                    let ty = ArgAbi::block_llvm(p, n).0;
+                    let v = self.tmp();
+                    self.emit(&format!("{} = load {}, ptr {}", v, ty, ptr));
+                    self.emit(&format!("ret {} {}", ty, v));
                 } else if self.sret {
                     self.emit("ret void");
                 } else {
@@ -1900,6 +1925,29 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     argv.push(format!("ptr byval([{} x i8]) align {} {}", l.size, l.align.max(8), src));
                     continue;
                 }
+                Some(ArgAbi::Block(p, n)) => {
+                    // 配列の大きさの領域に写してから読む（構造体の大きさが 8 の倍数でないとき）
+                    let (ty, bytes) = ArgAbi::block_llvm(*p, *n);
+                    let t = self.operand_ty(a);
+                    let l = self.layout(&t);
+                    let (_, src) = self.pass_arg(a).unwrap();
+                    let tmp = self.alloca(bytes.max(l.size), l.align.max(8));
+                    self.memcpy(&tmp, &src, l.size);
+                    let v = self.tmp();
+                    self.emit(&format!("{} = load {}, ptr {}", v, ty, tmp));
+                    argv.push(format!("{} {}", ty, v));
+                    continue;
+                }
+                Some(ArgAbi::Indirect) => {
+                    // 呼ばれた側が書き換えてよい複製へのポインタを渡す
+                    let t = self.operand_ty(a);
+                    let l = self.layout(&t);
+                    let (_, src) = self.pass_arg(a).unwrap();
+                    let tmp = self.alloca(l.size, l.align.max(8));
+                    self.memcpy(&tmp, &src, l.size);
+                    argv.push(format!("ptr {}", tmp));
+                    continue;
+                }
                 _ => {}
             }
             if let Some((ty, v)) = self.pass_arg(a) {
@@ -1967,6 +2015,14 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     self.store(creg_prim(*rg), &v, &q);
                 }
             }
+            self.memcpy(&dst.ptr, &tmp, l.size);
+        } else if let Some(ArgAbi::Block(p, n)) = cabi.as_ref().map(|c| &c.ret) {
+            let (ty, bytes) = ArgAbi::block_llvm(*p, *n);
+            let r = self.tmp();
+            self.emit(&format!("{} = call {}({})", r, call_target, argv.join(", ")));
+            let l = self.layout(&ret_ty);
+            let tmp = self.alloca(bytes.max(l.size), l.align.max(8));
+            self.emit(&format!("store {} {}, ptr {}", ty, r, tmp));
             self.memcpy(&dst.ptr, &tmp, l.size);
         } else if call_ret != "void" && !sret {
             let r = self.tmp();

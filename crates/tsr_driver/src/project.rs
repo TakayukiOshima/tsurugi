@@ -349,6 +349,14 @@ fn parse_flags(rest: &[String]) -> Flags {
                 f.emit_ll = rest.get(i + 1).map(PathBuf::from);
                 i += 1;
             }
+            // 出力の対象（LR-10）。以降の処理は TSR_TARGET で受け取る（指紋にも入る）
+            "--target" => {
+                if let Some(t) = rest.get(i + 1) {
+                    std::env::set_var("TSR_TARGET", t);
+                }
+                i += 1;
+            }
+            x if x.starts_with("--target=") => std::env::set_var("TSR_TARGET", &x["--target=".len()..]),
             x if x.starts_with("--backend=") => f.backend = x["--backend=".len()..].to_string(),
             x if x.ends_with(".tsr") => f.files.push(PathBuf::from(x)),
             x => f.positional.push(x.to_string()),
@@ -377,6 +385,9 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
         if let Some(t) = &m.target {
             o.target_triple = t.triple().to_string();
         }
+    }
+    if o.target_triple.is_empty() {
+        o.target_triple = crate::target::current().compiler_triple();
     }
     if std::env::var("TSR_OVERFLOW").as_deref() == Ok("wrap") {
         o.overflow_checks = false;
@@ -420,8 +431,12 @@ fn report_and_abort(tcx: &Tcx, json: bool) -> bool {
 }
 
 fn target_dir(m: Option<&Manifest>, release: bool) -> PathBuf {
+    let profile = if release { "release" } else { "debug" };
+    let t = crate::target::current();
     match m {
-        Some(m) => m.dir.join("target").join(if release { "release" } else { "debug" }),
+        // クロスコンパイルの出力は対象ごとに分ける（target/aarch64-unknown-linux-gnu/debug など）
+        Some(m) if t.is_cross() => m.dir.join("target").join(t.triple).join(profile),
+        Some(m) => m.dir.join("target").join(profile),
         None => std::env::temp_dir().join(format!("tsr-{}", std::process::id())),
     }
 }
@@ -445,7 +460,18 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
             return Ok(out);
         }
     }
-    let backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
+    let target = crate::target::current();
+    if m.and_then(|m| m.target.as_ref()).is_some() && std::env::var("TSR_TARGET").map(|v| !v.is_empty()).unwrap_or(false) {
+        return Err("--target cannot be used with a package that has a [target] section".into());
+    }
+    let mut backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
+    // 高速バックエンド（Cranelift）は x86_64 だけを出力する。ほかのアーキテクチャはデバッグビルドも LLVM で作る
+    if target.arch != "x86_64" {
+        if f.backend == "fast" {
+            return Err(format!("--backend=fast does not support {} (use the LLVM backend)", target.arch));
+        }
+        backend = "llvm";
+    }
     let (link_libs, link_search) = m.map(|m| (m.native_link.clone(), m.native_search.clone())).unwrap_or_default();
     if backend == "fast" {
         // 高速バックエンド（Cranelift）：デバッグビルドの既定
@@ -494,6 +520,9 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
     };
     let rest: Vec<String> = args[1..].to_vec();
     let f = parse_flags(&rest);
+    if let Err(e) = crate::target::selected() {
+        return fail(&e);
+    }
     match cmd.as_str() {
         "new" | "init" => cmd_new(&cmd, &f),
         "check" => {
@@ -583,7 +612,7 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
                         info(&t("driver-built", &[("path", exe.display().to_string())]));
                         return ExitCode::SUCCESS;
                     }
-                    return match std::process::Command::new(&exe).args(&f.prog_args).status() {
+                    return match crate::target::current().command(&exe).args(&f.prog_args).status() {
                         Ok(s) => exit_of(s),
                         Err(e) => fail(&e.to_string()),
                     };
@@ -662,7 +691,7 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
                 }
                 return ExitCode::SUCCESS;
             }
-            let st = std::process::Command::new(&exe).args(&f.prog_args).status();
+            let st = crate::target::current().command(&exe).args(&f.prog_args).status();
             if m.is_none() {
                 let _ = std::fs::remove_file(&exe);
             }
@@ -813,7 +842,7 @@ commands:
   explain <code>       explain an error code (e.g. tsr explain E3002)
   lsp                  start the language server (stdio)
 
-options: --backend=llvm|fast  --emit-llvm <file>  --emit-mir  --static  --timings
+options: --backend=llvm|fast  --target=x86_64|aarch64  --emit-llvm <file>  --emit-mir  --static  --timings
 environment: TSR_LANG=ja|en  TSR_BACKTRACE=1  TSR_REGISTRY=<dir>";
 
 pub fn fail(msg: &str) -> ExitCode {
@@ -909,7 +938,7 @@ fn cmd_test(cmd: &str, f: &Flags) -> ExitCode {
         let mut ok = true;
         let mut output = String::new();
         for _ in 0..iters {
-            let out = std::process::Command::new(&exe).env("TSR_TEST_INDEX", idx.to_string()).output();
+            let out = crate::target::current().command(&exe).env("TSR_TEST_INDEX", idx.to_string()).output();
             match out {
                 Ok(o) => {
                     if expect_panic {

@@ -1,4 +1,5 @@
 // 子プロセスの起動と、異常終了したときの再起動（L-E-06）
+// qemu: skip（qemu-user は子プロセスのメモリの上限と、posix_spawn の exec の失敗を伝えない）
 use std.process.{Command, Supervisor, SupervisorEvent, ExitStatus}
 
 fn main() {

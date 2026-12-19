@@ -5,6 +5,10 @@
 //! 戻り値も 16 バイト以下は RAX・RDX・XMM0・XMM1 で返し、それより大きいものは呼出し側の領域に書く（sret）。
 //! レジスタ（汎用 6 本・XMM 8 本）が足りない構造体は、丸ごとスタックに置く。
 //! Windows x64（UEFI アプリ）：1・2・4・8 バイトの構造体は整数レジスタ 1 本、それ以外は複製へのポインタで渡す。
+//! AArch64（AAPCS64、Linux）：同じ浮動小数点型 1〜4 個からなる構造体（HFA）は浮動小数点レジスタ、それ以外の
+//! 16 バイト以下の構造体は汎用レジスタ（16 バイト境界のものは偶数番から）で渡し、より大きいものは複製へのポインタで
+//! 渡す。戻り値も同じ分け方で、16 バイトを超えるものは x8 で渡された領域に書く。LLVM IR では clang と同じく
+//! `[n x i64]`・`[n x float]` などの配列の型で表し、レジスタが足りないときにスタックへ回すのは LLVM が行う。
 
 use crate::ctx::Tcx;
 use crate::layout::{LayoutCx, Prim, Variants};
@@ -29,8 +33,10 @@ pub enum ArgAbi {
     Regs(Vec<Reg>),
     /// 引数：スタックに値で置く（byval）。戻り値：呼出し側の領域へのポインタを隠れた第1引数で渡す（sret）
     Memory,
-    /// 引数：複製へのポインタを渡す（Windows x64）
+    /// 引数：複製へのポインタを渡す（Windows x64、AArch64 の 16 バイトを超える構造体）
     Indirect,
+    /// 同じ型の要素 n 個の配列として渡す（AArch64：`[n x i64]`・`[n x double]` など）
+    Block(Prim, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +53,38 @@ impl FnAbi {
 
 fn is_windows(tcx: &Tcx) -> bool {
     tcx.opts.target_triple.contains("windows")
+}
+
+/// 出力の対象が AArch64 か
+pub fn is_aarch64(tcx: &Tcx) -> bool {
+    tcx.opts.target_triple.starts_with("aarch64")
+}
+
+/// AAPCS64 の構造体の分類
+fn classify_aarch64(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> ArgAbi {
+    let l = lcx.of(tcx, t);
+    let mut ls = vec![];
+    if leaves(tcx, lcx, t, 0, &mut ls) && !ls.is_empty() && ls.len() <= 4 {
+        // HFA：同じ浮動小数点型が隙間なく並ぶ（列挙型の判別子などがあれば HFA ではない）
+        let p = ls[0].1;
+        if matches!(p, Prim::F32 | Prim::F64) && ls.iter().enumerate().all(|(i, (off, q))| *q == p && *off == i as u64 * p.size()) && l.size == ls.len() as u64 * p.size() {
+            return ArgAbi::Block(p, ls.len() as u8);
+        }
+    }
+    if l.size > 16 {
+        return ArgAbi::Indirect;
+    }
+    if l.align >= 16 {
+        return ArgAbi::Block(Prim::I128, 1);
+    }
+    ArgAbi::Block(Prim::I64, l.size.div_ceil(8) as u8)
+}
+
+impl ArgAbi {
+    /// Block の LLVM の型と、読み書きに使う領域の大きさ
+    pub fn block_llvm(p: Prim, n: u8) -> (String, u64) {
+        (format!("[{} x {}]", n, p.llvm()), n as u64 * p.size())
+    }
 }
 
 /// 型の中のスカラーをオフセットとともに並べる。扱えない型（動的な大きさなど）なら false
@@ -108,6 +146,9 @@ fn classify_aggregate(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> ArgAbi {
     if is_windows(tcx) {
         return if matches!(l.size, 1 | 2 | 4 | 8) { ArgAbi::Regs(vec![Reg::Int]) } else { ArgAbi::Indirect };
     }
+    if is_aarch64(tcx) {
+        return classify_aarch64(tcx, lcx, t);
+    }
     if l.size > 16 {
         return ArgAbi::Memory;
     }
@@ -151,7 +192,8 @@ pub fn fn_abi(tcx: &Tcx, lcx: &LayoutCx, inputs: &[Ty], output: &Ty) -> FnAbi {
     }
     let mut gpr: i32 = if ret == ArgAbi::Memory { 5 } else { 6 };
     let mut sse: i32 = 8;
-    let win = is_windows(tcx);
+    // Windows x64 と AArch64 はレジスタが足りないときの扱いを LLVM に任せる
+    let win = is_windows(tcx) || is_aarch64(tcx);
     let args = inputs
         .iter()
         .map(|t| {

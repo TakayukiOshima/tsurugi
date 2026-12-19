@@ -33,6 +33,13 @@ pub fn static_libc(libs: &[String]) -> Result<Option<String>, String> {
     if want == "glibc" {
         return Ok(None);
     }
+    // musl-gcc は tsr 自身のアーキテクチャ向けなので、クロスコンパイルでは対象の glibc（libc.a）で静的リンクする
+    if crate::target::current().is_cross() {
+        if want == "musl" {
+            return Err("TSR_LIBC=musl is not supported when cross-compiling (--target)".into());
+        }
+        return Ok(None);
+    }
     let cc = std::env::var("TSR_MUSL_GCC").unwrap_or_else(|_| "musl-gcc".to_string());
     let found = Command::new(&cc).arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
     if want == "musl" {
@@ -108,6 +115,12 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
         }
     }
     let mut cmd = Command::new(&clang);
+    let target = crate::target::current();
+    cmd.args(target.clang_args());
+    if target.is_cross() && lto.is_empty() {
+        // tsr 自身のアーキテクチャ向けの ld は対象のオブジェクトを読めない
+        cmd.arg("-fuse-ld=lld");
+    }
     cmd.arg(if opts.release { "-O2" } else { "-O0" });
     if !opts.release {
         cmd.arg("-g");
@@ -213,7 +226,7 @@ fn split_plan(clang: &str, ll: &str, release: bool) -> Option<SplitPlan> {
 
 /// clang が IR を翻訳するときに使う CPU（`-target-cpu`）
 fn default_cpu(clang: &str) -> Option<String> {
-    let o = Command::new(clang).args(["-###", "-x", "ir", "-c", "/dev/null", "-o", "/dev/null"]).output().ok()?;
+    let o = Command::new(clang).args(crate::target::current().clang_args()).args(["-###", "-x", "ir", "-c", "/dev/null", "-o", "/dev/null"]).output().ok()?;
     let text = String::from_utf8_lossy(&o.stderr);
     let mut it = text.split_whitespace().map(|w| w.trim_matches('"'));
     while let Some(w) = it.next() {
@@ -290,6 +303,7 @@ fn compile_unit(clang: &str, dir: &Path, i: usize, incr: bool) -> Result<(), Str
     h.update(b"tsr-llvm-cgu-obj-1\0");
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(clang.as_bytes());
+    h.update(crate::target::current().clang_args().concat().as_bytes());
     h.update(&bc);
     let key = hex_key(h);
     if incr && obj.exists() && std::fs::read_to_string(&key_path).map(|k| k == key).unwrap_or(false) {
@@ -297,7 +311,7 @@ fn compile_unit(clang: &str, dir: &Path, i: usize, incr: bool) -> Result<(), Str
     }
     let _ = std::fs::remove_file(&key_path);
     let mut cmd = Command::new(clang);
-    cmd.current_dir(dir).arg("-O2").arg("-flto=thin").arg("-w").arg("-Wno-override-module").arg("-x").arg("ir").arg("-c").arg(&part).arg("-o").arg(format!("{}.o", part));
+    cmd.current_dir(dir).args(crate::target::current().clang_args()).arg("-O2").arg("-flto=thin").arg("-w").arg("-Wno-override-module").arg("-x").arg("ir").arg("-c").arg(&part).arg("-o").arg(format!("{}.o", part));
     run(cmd, clang)?;
     if incr {
         let _ = std::fs::write(&key_path, key);
@@ -312,6 +326,7 @@ fn compile_ll_cached(clang: &str, ll_path: &Path, ll: &str, obj: &Path, work: &P
     h.update(b"tsr-llvm-obj-1\0");
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(clang.as_bytes());
+    h.update(crate::target::current().clang_args().concat().as_bytes());
     h.update([release as u8]);
     h.update(work.to_string_lossy().as_bytes());
     if let Ok(cwd) = std::env::current_dir() {
@@ -326,6 +341,7 @@ fn compile_ll_cached(clang: &str, ll_path: &Path, ll: &str, obj: &Path, work: &P
     }
     let _ = std::fs::remove_file(&key_path);
     let mut cmd = Command::new(clang);
+    cmd.args(crate::target::current().clang_args());
     cmd.arg(if release { "-O2" } else { "-O0" });
     if !release {
         cmd.arg("-g");

@@ -1,5 +1,6 @@
 // backends: native
 // 子プロセスの資源の上限（std.process.Limits）：メモリ（RLIMIT_DATA）、優先度（nice 10）、CPU 時間の割合（親が止め動かす）
+// qemu: skip（qemu-user は子プロセスのメモリの上限と、posix_spawn の exec の失敗を伝えない）
 use std.process.{Command, Limits}
 
 fn text(c: Command) -> String {

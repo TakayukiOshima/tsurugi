@@ -27,6 +27,16 @@ cd apps/tsumugi && ../../target/release/tsr build
 python3 tests/e2e.py
 ```
 
+AArch64（ARM64）の Linux 向けにも、同じソースのままクロスコンパイルできます（Tsurugi の `--target`、[§15.3](../../docs/spec/15-implementation.md)）。対象の C ライブラリと libsodium（`libc6-dev-arm64-cross`、`libsodium-dev:arm64`）、lld、qemu-user が要ります。`tsr test --target=aarch64` は試験を qemu-user で動かします（96 件すべてが x86_64 と同じ結果）。
+
+```bash
+../../target/release/tsr build --release --target=aarch64
+```
+
+```bash
+../../target/release/tsr test --target=aarch64
+```
+
 | 試験 | 内容 |
 |---|---|
 | `tsr test`（32 件） | 各モジュールの単体試験と、雛形アプリを実際に `tsr` でビルドして操作する結合試験（`tests/pipeline_e2e.tsr`） |

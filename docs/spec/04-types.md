@@ -35,7 +35,7 @@ Tsurugi は静的型付けの言語である。すべての式の型はコンパ
 2. `usize` は配列の長さ・添字・メモリ上の大きさに使う。
 3. 算術演算のオーバーフローは既定でパニックする（§7.10）。明示的な演算メソッド `wrapping_*`・`checked_*`・`saturating_*`・`overflowing_*` を持つ（[付録D](appendix-d-std-api.md) の `std.prim`）。
 
-> **[v0.1 実装]** 対応する対象は Linux x86_64 だけで、`isize`/`usize` は 64 ビットである。
+> **[v0.1 実装]** 対応する対象は Linux の x86_64 と AArch64（§15.3）で、どちらも `isize`/`usize` は 64 ビットである。
 
 ## 4.3 浮動小数点型
 

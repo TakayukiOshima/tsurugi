@@ -1,4 +1,4 @@
-// C の関数と構造体を値で受け渡す（x86-64 System V、§11.5.3）
+// C の関数と構造体を値で受け渡す（x86-64 System V・AArch64 AAPCS64、§11.5.3）
 @repr(C)
 struct I2 { a: i32, b: i32 }
 @repr(C)
@@ -19,6 +19,12 @@ struct Big { a: i64, b: i64, c: i64, d: f64 }
 struct Small { a: u8, b: u16 }
 @repr(C)
 struct FI { f: f32, i: i32 }
+@repr(C)
+struct D4 { a: f64, b: f64, c: f64, d: f64 }
+@repr(C)
+struct F4 { a: f32, b: f32, c: f32, d: f32 }
+@repr(C)
+struct I3 { a: i32, b: i32, c: i32 }
 
 extern "C" {
     fn i2_swap(v: I2) -> I2
@@ -39,11 +45,17 @@ extern "C" {
     fn call_big(cb: extern "C" fn(Big, D2) -> Big, b: Big) -> Big
     fn call_f2(cb: extern "C" fn(F2) -> F2, v: F2) -> F2
     fn use_export() -> f64
+    fn d4_rev(v: D4) -> D4
+    fn f4_add(x: F4, y: F4) -> F4
+    fn i3_rot(v: I3) -> I3
+    fn gpr_spill7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, p: P, h: i64) -> i64
+    fn call_d4(cb: extern "C" fn(D4, F4) -> D4, v: D4) -> D4
 }
 
 extern "C" fn m_cb(m: M, k: i64) -> M { M { i: m.i + k, d: m.d * k as f64 } }
 extern "C" fn big_cb(b: Big, v: D2) -> Big { Big { a: b.a + 1, b: b.b + 2, c: b.c + 3, d: b.d + v.x + v.y } }
 extern "C" fn f2_cb(v: F2) -> F2 { F2 { x: v.y, y: v.x } }
+extern "C" fn d4_cb(v: D4, f: F4) -> D4 { D4 { a: v.a * f.a as f64, b: v.b * f.b as f64, c: v.c * f.c as f64, d: v.d * f.d as f64 } }
 
 @export
 extern "C" fn tsr_scale(v: D2, k: f64) -> D2 { D2 { x: v.x * k, y: v.y * k } }
@@ -86,6 +98,15 @@ fn main() {
         let cf = call_f2(f2_cb, F2 { x: 1.0, y: 2.0 })
         println("cb_f2 {} {}", cf.x, cf.y)
         println("export {}", use_export())
+        let d4 = d4_rev(D4 { a: 1.0, b: 2.0, c: 3.0, d: 4.5 })
+        println("d4 {} {} {} {}", d4.a, d4.b, d4.c, d4.d)
+        let f4 = f4_add(F4 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 }, F4 { a: 0.5, b: 0.25, c: -1.0, d: 10.0 })
+        println("f4 {} {} {} {}", f4.a, f4.b, f4.c, f4.d)
+        let i3 = i3_rot(I3 { a: 1, b: 2, c: 3 })
+        println("i3 {} {} {}", i3.a, i3.b, i3.c)
+        println("gpr7 {}", gpr_spill7(1, 2, 3, 4, 5, 6, 7, P { a: 8, b: 9 }, 10))
+        let cd = call_d4(d4_cb, D4 { a: 1.0, b: 1.5, c: 2.0, d: 2.5 })
+        println("cb_d4 {} {} {} {}", cd.a, cd.b, cd.c, cd.d)
     }
     let fp: extern "C" fn((i32, f64), [3]u8) -> (f64, i32) = tup
     let (x, y) = fp((4, 0.5), [1, 2, 3])

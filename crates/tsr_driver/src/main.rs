@@ -8,6 +8,7 @@ mod lsp;
 mod manifest;
 mod project;
 mod registry;
+mod target;
 mod tools;
 
 use std::process::ExitCode;

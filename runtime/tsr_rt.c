@@ -928,3 +928,25 @@ int64_t tsr_test_index(void) {
     const char *e = getenv("TSR_TEST_INDEX");
     return e ? atoll(e) : -1;
 }
+
+#if !defined(__x86_64__)
+/* 128 ビットの検査付き乗算（LLVM の llvm.smul.with.overflow.i128）。x86_64 は libgcc にあるが、AArch64 の
+ * libgcc にはないので用意する（LR-10）。オーバーフローしたときも、折り返した積を返す */
+__int128 __muloti4(__int128 a, __int128 b, int *overflow) {
+    const unsigned __int128 min = (unsigned __int128)1 << 127;
+    unsigned __int128 ua = a < 0 ? -(unsigned __int128)a : (unsigned __int128)a;
+    unsigned __int128 ub = b < 0 ? -(unsigned __int128)b : (unsigned __int128)b;
+    unsigned __int128 wrapped = (unsigned __int128)a * (unsigned __int128)b;
+    int neg = (a < 0) != (b < 0);
+    *overflow = 0;
+    if (ua != 0 && ub > (~(unsigned __int128)0) / ua) {
+        *overflow = 1;
+    } else {
+        unsigned __int128 m = ua * ub;
+        if (neg ? m > min : m >= min) {
+            *overflow = 1;
+        }
+    }
+    return (__int128)wrapped;
+}
+#endif

@@ -604,6 +604,23 @@ fn ffi_struct_value() {
             failures.push(format!("{:?}:\n--- want\n{}--- got\n{}", m, want, got));
         }
     }
+    // AArch64（AAPCS64）：C のライブラリも AArch64 向けに作り直し、qemu-user で動かす
+    if aarch64_available() {
+        let o = Command::new(&clang).args(["--target=aarch64-linux-gnu", "-O2", "-c", "c/ffitest.c", "-o", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "clang (aarch64) failed:\n{}", output_text(&o));
+        let _ = std::fs::remove_file(dir.join("c/libffitest.a"));
+        let o = Command::new("ar").args(["rcs", "c/libffitest.a", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "ar failed:\n{}", output_text(&o));
+        for m in [vec!["--target=aarch64"], vec!["--target=aarch64", "--release"]] {
+            let o = tsr().arg("run").args(&m).current_dir(&dir).output().unwrap();
+            let got = output_text(&o);
+            if !o.status.success() || got != want {
+                failures.push(format!("{:?}:\n--- want\n{}--- got\n{}", m, want, got));
+            }
+        }
+    } else {
+        eprintln!("qemu-aarch64, the aarch64 sysroot or ld.lld not found: aarch64 part of ffi_struct_value skipped");
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -640,4 +657,46 @@ fn verify_ir() {
         failures.push("verify-ir no_such_fn should fail".into());
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// AArch64 へのクロスコンパイルを試せるか（qemu-user、/usr/aarch64-linux-gnu の C ライブラリ、ld.lld）
+fn aarch64_available() -> bool {
+    let ok = |c: &str, a: &str| Command::new(c).arg(a).output().map(|o| o.status.success()).unwrap_or(false);
+    std::env::consts::ARCH == "x86_64" && ok("qemu-aarch64", "--version") && ok("ld.lld", "--version") && Path::new("/usr/aarch64-linux-gnu/lib").is_dir()
+}
+
+/// AArch64 の Linux 向け（LR-10）：tests/run のプログラムを `--target=aarch64` のデバッグ・リリースでビルドし、
+/// qemu-user で動かして x86_64 と同じ出力（.out）になることを確かめる。`// qemu: skip` の試験は除く
+#[test]
+fn aarch64_target() {
+    if !aarch64_available() {
+        eprintln!("qemu-aarch64, the aarch64 sysroot or ld.lld not found: aarch64_target skipped");
+        return;
+    }
+    let fs: Vec<PathBuf> = files("run").into_iter().filter(|f| header(&std::fs::read_to_string(f).unwrap_or_default(), "qemu").is_none()).collect();
+    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = fs.get(i) else { break };
+                let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
+                for mode in [None, Some("--release")] {
+                    let mut c = tsr();
+                    c.current_dir(f.parent().unwrap()).arg("run").arg("--target=aarch64").args(mode).arg(f.file_name().unwrap());
+                    let out = c.output().unwrap();
+                    // qemu-user は対象がシグナルで終わると自分の行を書く（終了状態は同じ）
+                    let text: String = output_text(&out).lines().filter(|l| !l.starts_with("qemu: uncaught target signal")).map(|l| format!("{}\n", l)).collect();
+                    let got = format!("{}[exit {}]\n", text, out.status.code().unwrap_or(134));
+                    if got != want {
+                        failures.lock().unwrap().push(format!("{} {:?}:\n--- want\n{}--- got\n{}", f.display(), mode, want, got));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
 }

@@ -33,3 +33,13 @@ F2 call_f2(F2 (*cb)(F2), F2 v) { return cb(v); }
 /* Tsurugi が公開する関数を呼ぶ */
 D2 tsr_scale(D2 v, double k);
 double use_export(void) { D2 v = { 2.0, 3.0 }; D2 r = tsr_scale(v, 4.0); return r.x + r.y; }
+/* AArch64（AAPCS64）で扱いの分かれる形：4 要素の HFA（32 バイトでもレジスタ）、12 バイトの構造体、
+ * 汎用レジスタが 1 本だけ残るときの 16 バイトの構造体（全体がスタックへ） */
+typedef struct { double a, b, c, d; } D4;
+typedef struct { float a, b, c, d; } F4;
+typedef struct { int32_t a, b, c; } I3;
+D4 d4_rev(D4 v) { D4 r = { v.d, v.c, v.b, v.a }; return r; }
+F4 f4_add(F4 x, F4 y) { F4 r = { x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d }; return r; }
+I3 i3_rot(I3 v) { I3 r = { v.b, v.c, v.a }; return r; }
+int64_t gpr_spill7(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, P p, int64_t h) { return a + b + c + d + e + f + g + p.a * 100 + p.b * 1000 + h * 10000; }
+D4 call_d4(D4 (*cb)(D4, F4), D4 v) { F4 f = { 1, 2, 3, 4 }; return cb(v, f); }

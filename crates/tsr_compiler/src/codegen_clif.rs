@@ -219,6 +219,8 @@ impl<'a> ClifGen<'a> {
                     sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructArgument(size as u32)));
                 }
                 ArgAbi::Indirect => sig.params.push(AbiParam::new(types::I64)),
+                // AArch64 向けは LLVM で生成する（project::build_exe）
+                ArgAbi::Block(..) => unreachable!("the fast backend does not target AArch64"),
             }
         }
         match &abi.ret {
