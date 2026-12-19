@@ -28,6 +28,7 @@ use tsumugi.core.rank
 use tsumugi.core.rank.{Metrics, NetParams}
 use tsumugi.core.consensus
 use tsumugi.core.consensus.{Aggregate, History, Member, ScoreRecord}
+use tsumugi.core.contrib
 
 /// ノードがスケジューラのメッセージを送る通信路（CH_CONSENSUS の中のストリーム）
 pub const RANK_STREAM: u32 = 10
@@ -213,6 +214,8 @@ pub struct Sched {
     pub dirty: bool
     /// ほかのノードの参加時刻の照合
     pub joins: Vec[JoinCheck]
+    /// 自分の確定したスコア記録の履歴（外部の報酬システムへの書き出し用、RANK-12）
+    pub contrib: contrib.ContribLog
 }
 
 /// 委員の仕事の対象が提供した・利用した CU（その（対象, エポック）の受領証から。同じ集合なら委員どうしで同じ値）
@@ -266,7 +269,7 @@ fn offset(me: &NodeId, target: &NodeId, epoch: u64, span: u64) -> u64 {
 impl Sched {
     pub fn new(me: Identity, joined_ms: u64, cfg: Config) -> Sched {
         Sched { me: me, cfg: cfg, params: NetParams.defaults(), joined_ms: joined_ms, known: Vec.new(), presence_epoch: 0, probes: Vec.new(), next_nonce: 1,
-            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), ledger: rank.Ledger.new(), dirty: false, joins: Vec.new() }
+            measured: Vec.new(), plan: Vec.new(), plan_epoch: 0, plan_dirty: false, jobs: Vec.new(), scores: Vec.new(), load: Vec.new(), mem: None, log: Vec.new(), ledger: rank.Ledger.new(), dirty: false, joins: Vec.new(), contrib: contrib.ContribLog.new() }
     }
 
     pub fn epoch(&self, now: u64) -> u64 { now / self.cfg.epoch_ms }
@@ -628,6 +631,8 @@ impl Sched {
         // 貢献量を帳簿に記す（30 日より前のものは捨てる）
         self.ledger.set_epoch(&r.agg.target, r.agg.epoch, r.agg.provided_cu, r.agg.used_cu)
         self.ledger.prune(r.agg.epoch)
+        // 自分の記録は、外部への書き出しのために 90 日分残す（RANK-12）
+        if r.agg.target == self.me.node_id { let _ = self.contrib.add(r) }
         let mut n = 0usize
         let target = r.agg.target
         self.scores.retain(|x| if x.agg.target == target { n += 1; n <= KEEP_SCORES } else { true })
@@ -821,19 +826,21 @@ impl Sched {
 
     // ---------------- 保存 ----------------
 
-    /// 保存する形：{0: スコア記録の配列, 1: 帳簿}（以前の形のスコア記録の配列も読める）
+    /// 保存する形：{0: スコア記録の配列, 1: 帳簿, 2: 自分のスコア記録の履歴}（以前の形のスコア記録の配列も読める）
     pub fn encode_scores(&self) -> Vec[u8] {
         let mut a = Vec.new()
         for r in self.scores.iter() { a.push(r.encode()) }
         let mut m = MapB.new()
         m.put(0, Cbor.Array(a))
         m.put(1, self.ledger.encode())
+        m.put(2, self.contrib.encode())
         m.encode()
     }
 
     pub fn load_scores(&mut self, b: &[]u8) {
         match Cbor.decode(b) {
             Ok(c) => {
+                match c.get(2) { Some(h) => self.contrib = contrib.ContribLog.decode(h), None => {} }
                 let recs = match c.as_array() { Some(a) => Some(a), None => c.array(0) }
                 match recs { Some(a) => for x in a.iter() { match ScoreRecord.decode(x) { Some(r) => { let _ = self.store(&r) }, None => {} } }, None => {} }
                 // 帳簿は保存したものを正とする（3 件より前の記録の分も残っている）

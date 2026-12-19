@@ -1,0 +1,291 @@
+//! 貢献量の記録を外部の報酬システムへ渡す接点（M05、要件 RANK-12、詳細設計書 9.5）。
+//!
+//! Tsumugi の中には金銭的な報酬の仕組みを置かない。各ノードは自分の確定したスコア記録（委員 4 人以上の署名付き。
+//! エポックごとの提供・利用の量を含む）を履歴として残し、`/rank export` で自分の署名を付けた書き出しファイルにする。
+//! 外部の報酬システムはファイルだけで検証でき（Tsumugi を動かす必要はない。参照実装は tools/contrib_verify.py）、
+//! 報酬を出すかどうか・その額は、本 OS の外で後から決める。報酬の受取先は、ノードの鍵で署名した申告
+//! （`/rank claim <外部システムでの識別子>`）を書き出しに含めて結び付ける。
+//! 実際に報酬を連携する前に、資金決済法・税務の専門家に確認すること（要件の条件）。
+//!
+//! 書き出しの形（CBOR）：SignedRecord（タグ EXPORT_TAG、署名者 = 対象のノード）で、本体は
+//!   {0: ノード ID, 1: 最初のエポック, 2: 最後のエポック, 3: エポックの長さ（ミリ秒）, 4: 作成時刻（ミリ秒）,
+//!    5: スコア記録の配列（エポックの昇順。consensus.ScoreRecord の符号化）, 6: 受取先の申告（任意。SignedRecord）}
+//! 申告は SignedRecord（タグ CLAIM_TAG）で、本体は {0: 識別子（文字列）, 1: 作成時刻（ミリ秒）}。
+
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.identity.{Identity, NodeId, SignedRecord, node_id_of, verify_tagged}
+use tsumugi.core.consensus
+use tsumugi.core.consensus.{Aggregate, ScoreRecord}
+use p2p_core.crypto
+
+pub const EXPORT_TAG: &str = "tsumugi/contrib-export/v1"
+pub const CLAIM_TAG: &str = "tsumugi/reward-claim/v1"
+/// 残す履歴の件数（1 時間のエポックで 90 日）
+pub const KEEP: usize = 2160
+/// 受取先の識別子の長さの上限（バイト）
+pub const MAX_ACCOUNT: usize = 128
+
+/// 自分の確定したスコア記録の履歴（エポックの昇順。同じエポックは 1 件）
+pub struct ContribLog {
+    pub recs: Vec[ScoreRecord]
+}
+
+impl ContribLog {
+    pub fn new() -> ContribLog { ContribLog { recs: Vec.new() } }
+
+    /// 記録を加える（同じエポックがあれば加えない）。古いものから捨てて KEEP 件に保つ
+    pub fn add(&mut self, r: &ScoreRecord) -> bool {
+        let mut i = self.recs.len()
+        while i > 0 && self.recs[i - 1].agg.epoch > r.agg.epoch { i -= 1 }
+        if i > 0 && self.recs[i - 1].agg.epoch == r.agg.epoch { return false }
+        self.recs.insert(i, r.clone())
+        if self.recs.len() > KEEP { let n = self.recs.len() - KEEP; self.recs.drain_front(n) }
+        true
+    }
+
+    /// エポックが [from, to] の記録
+    pub fn range(&self, from: u64, to: u64) -> Vec[ScoreRecord] {
+        let mut v = Vec.new()
+        for r in self.recs.iter() { if r.agg.epoch >= from && r.agg.epoch <= to { v.push(r.clone()) } }
+        v
+    }
+
+    pub fn encode(&self) -> Cbor {
+        let mut a = Vec.new()
+        for r in self.recs.iter() { a.push(r.encode()) }
+        Cbor.Array(a)
+    }
+
+    pub fn decode(c: &Cbor) -> ContribLog {
+        let mut log = ContribLog.new()
+        match c.as_array() {
+            Some(a) => for x in a.iter() { match ScoreRecord.decode(x) { Some(r) => { let _ = log.add(&r) }, None => {} } },
+            None => {}
+        }
+        log
+    }
+}
+
+/// 受取先の識別子として使える文字列か（空でなく、MAX_ACCOUNT バイト以内で、制御文字を含まない）
+pub fn valid_account(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_ACCOUNT { return false }
+    for ch in s.chars() { if (ch as u32) < 32 || ch as u32 == 127 { return false } }
+    true
+}
+
+/// 受取先の申告を作る
+pub fn claim(me: &Identity, account: &str, now: u64) -> Result[SignedRecord, String] {
+    if !valid_account(account) { return Err(format("識別子は 1〜{} バイトで、制御文字を含まないものにしてください", MAX_ACCOUNT)) }
+    let mut m = MapB.new()
+    m.t(0, account)
+    m.u(1, now)
+    Ok(me.sign_record(CLAIM_TAG, m.build()))
+}
+
+/// 申告を検証して識別子を返す
+pub fn claim_account(r: &SignedRecord) -> Option[String] {
+    if r.verify(CLAIM_TAG).is_err() { return None }
+    let a = r.body.text(0)?
+    if !valid_account(a.as_str()) { return None }
+    Some(a)
+}
+
+/// 書き出しを作る（records は自分のスコア記録）
+pub fn export(me: &Identity, records: &Vec[ScoreRecord], from: u64, to: u64, epoch_ms: u64, claim: Option[&SignedRecord], now: u64) -> SignedRecord {
+    let mut m = MapB.new()
+    m.b(0, &me.node_id)
+    m.u(1, from)
+    m.u(2, to)
+    m.u(3, epoch_ms)
+    m.u(4, now)
+    let mut a = Vec.new()
+    for r in records.iter() { a.push(r.encode()) }
+    m.put(5, Cbor.Array(a))
+    match claim { Some(c) => m.put(6, c.to_cbor()), None => {} }
+    me.sign_record(EXPORT_TAG, m.build())
+}
+
+/// 検証した書き出しの中身
+pub struct Summary {
+    pub node: NodeId
+    pub from: u64
+    pub to: u64
+    pub epoch_ms: u64
+    pub created_ms: u64
+    /// (エポック, スコア ×1e6, 提供 CU, 利用 CU, 署名した委員の数)
+    pub epochs: Vec[(u64, u64, u64, u64, usize)]
+    pub provided: u64
+    pub used: u64
+    pub account: Option[String]
+    /// 記録に署名した委員（重複なし）。外部のシステムは、これらが実在するノードかを別に確かめられる
+    pub signers: Vec[NodeId]
+}
+
+/// スコア記録の、対象以外の異なる署名者で正しい署名の数と、その署名者
+fn record_signers(r: &ScoreRecord) -> Vec[NodeId] {
+    let body = r.agg.body().encode()
+    let mut v: Vec[NodeId] = Vec.new()
+    for s in r.sigs.iter() {
+        let id = node_id_of(&s.0)
+        if id == r.agg.target || v.contains(&id) { continue }
+        if verify_tagged(&s.0, consensus.SCORE_TAG, body.as_slice(), &s.1) { v.push(id) }
+    }
+    v
+}
+
+/// 書き出しを検証する：書き出しの署名、各記録が書き出したノード自身のもので、範囲内・昇順・重複なしで、
+/// 対象以外の委員 THRESHOLD 人以上の正しい署名があること、申告があれば同じノードの正しい署名であること。
+/// 委員がそのエポックの正しい委員だったかは、候補の一覧がないと確かめられない（Summary.signers を返す）
+pub fn verify(b: &[]u8) -> Result[Summary, String] {
+    let rec = SignedRecord.decode(b).map_err(|_| String.from("書き出しの形が正しくありません"))?
+    if rec.verify(EXPORT_TAG).is_err() { return Err(String.from("書き出しの署名が正しくありません")) }
+    let c = &rec.body
+    let node = c.key32(0).ok_or(String.from("ノード ID がありません"))?
+    if node != rec.signer { return Err(String.from("書き出したノードと署名者が違います")) }
+    let from = c.uint(1).ok_or(String.from("最初のエポックがありません"))?
+    let to = c.uint(2).ok_or(String.from("最後のエポックがありません"))?
+    if from > to { return Err(String.from("エポックの範囲が正しくありません")) }
+    let mut s = Summary { node: node, from: from, to: to, epoch_ms: c.uint(3).unwrap_or(0), created_ms: c.uint(4).unwrap_or(0),
+        epochs: Vec.new(), provided: 0, used: 0, account: None, signers: Vec.new() }
+    let recs = c.array(5).ok_or(String.from("記録の配列がありません"))?
+    let mut last: Option[u64] = None
+    for x in recs.iter() {
+        let r = ScoreRecord.decode(x).ok_or(String.from("スコア記録の形が正しくありません"))?
+        let e = r.agg.epoch
+        if r.agg.target != node { return Err(format("エポック {} の記録はほかのノードのものです", e)) }
+        if e < from || e > to { return Err(format("エポック {} の記録は範囲の外です", e)) }
+        match last { Some(l) => if e <= l { return Err(format("エポック {} の記録の順序が正しくないか、重複しています", e)) }, None => {} }
+        last = Some(e)
+        let signers = record_signers(&r)
+        if signers.len() < consensus.THRESHOLD { return Err(format("エポック {} の記録の委員の署名が {} 人分しかありません（{} 人以上が必要）", e, signers.len(), consensus.THRESHOLD)) }
+        for id in signers.iter() { if !s.signers.contains(id) { s.signers.push(*id) } }
+        s.provided = s.provided.saturating_add(r.agg.provided_cu)
+        s.used = s.used.saturating_add(r.agg.used_cu)
+        s.epochs.push((e, r.agg.score, r.agg.provided_cu, r.agg.used_cu, signers.len()))
+    }
+    match c.get(6) {
+        Some(cl) => {
+            let r = SignedRecord.from_cbor(cl).map_err(|_| String.from("受取先の申告の形が正しくありません"))?
+            if r.signer != node { return Err(String.from("受取先の申告がほかのノードの署名です")) }
+            s.account = Some(claim_account(&r).ok_or(String.from("受取先の申告の署名が正しくありません"))?)
+        }
+        None => {}
+    }
+    Ok(s)
+}
+
+// ---------------- 試験 ----------------
+
+fn ident(n: u8) -> Identity { Identity.from_seed(&crypto.to_key(&[n; 32])) }
+
+/// target のエポック e のスコア記録に、committee のうち先頭 k 人が署名したもの
+fn signed(target: &Identity, e: u64, committee: &Vec[Identity], k: usize, provided: u64) -> ScoreRecord {
+    let agg = Aggregate { target: target.node_id, epoch: e, metrics: [1, 2, 3, 4], trust: 1000000, score: 500000 + e, provided_cu: provided, used_cu: 3, passed: 1, total: 1 }
+    let body = agg.body().encode()
+    let mut sigs = Vec.new()
+    let mut i = 0usize
+    while i < k { sigs.push((committee[i].public(), committee[i].sign_tagged(consensus.SCORE_TAG, body.as_slice()))); i += 1 }
+    ScoreRecord { agg: agg, sigs: sigs }
+}
+
+fn committee() -> Vec[Identity] {
+    let mut v = Vec.new()
+    let mut i = 10u8
+    while i < 17u8 { v.push(ident(i)); i += 1u8 }
+    v
+}
+
+@test
+fn log_keeps_epochs_sorted_and_unique() {
+    assert(crypto.init())
+    let me = ident(1)
+    let cm = committee()
+    let mut log = ContribLog.new()
+    assert(log.add(&signed(&me, 5, &cm, 4, 10)))
+    assert(log.add(&signed(&me, 3, &cm, 4, 10)))
+    assert(log.add(&signed(&me, 9, &cm, 4, 10)))
+    assert(!log.add(&signed(&me, 5, &cm, 5, 99)))
+    let es: Vec[u64] = log.recs.iter().map(|r| r.agg.epoch).collect()
+    assert(es == Vec.from_slice(&[3u64, 5u64, 9u64]))
+    assert(log.range(4, 9).len() == 2)
+    let back = ContribLog.decode(&log.encode())
+    assert(back.recs.len() == 3 && back.recs[1].agg.provided_cu == 10)
+    let mut i = 0u64
+    while i < (KEEP as u64) + 5 { let _ = log.add(&signed(&me, 100 + i, &cm, 0, 1)); i += 1 }
+    assert(log.recs.len() == KEEP && log.recs[0].agg.epoch == 105 && log.recs[KEEP - 1].agg.epoch == 100 + (KEEP as u64) + 4)
+}
+
+@test
+fn export_round_trips_and_sums_contributions() {
+    assert(crypto.init())
+    let me = ident(1)
+    let cm = committee()
+    let recs = Vec.from_slice(&[signed(&me, 3, &cm, 4, 10), signed(&me, 4, &cm, 5, 20)])
+    let cl = claim(&me, "acct:example-42", 7).unwrap()
+    let x = export(&me, &recs, 3, 4, 3600000, Some(&cl), 99)
+    let s = verify(x.encode().as_slice()).unwrap()
+    assert(s.node == me.node_id && s.from == 3 && s.to == 4 && s.epoch_ms == 3600000 && s.created_ms == 99)
+    assert(s.provided == 30 && s.used == 6 && s.epochs.len() == 2 && s.epochs[1].4 == 5)
+    assert(s.account == Some(String.from("acct:example-42")))
+    assert(s.signers.len() == 5)
+    // 申告なし・記録なしでも書き出せる
+    let empty = export(&me, &Vec.new(), 0, 0, 3600000, None, 1)
+    let e = verify(empty.encode().as_slice()).unwrap()
+    assert(e.epochs.is_empty() && e.account.is_none())
+}
+
+@test
+fn verify_rejects_forged_or_foreign_records() {
+    assert(crypto.init())
+    let me = ident(1)
+    let other = ident(2)
+    let cm = committee()
+    let ok = signed(&me, 3, &cm, 4, 10)
+    // 署名の後で提供量を書き換えた記録
+    let mut forged = ok.clone()
+    forged.agg.provided_cu = 1000000
+    assert(verify(export(&me, &Vec.from_slice(&[forged]), 3, 3, 1, None, 1).encode().as_slice()).is_err())
+    // 委員の署名が 3 人分
+    assert(verify(export(&me, &Vec.from_slice(&[signed(&me, 3, &cm, 3, 10)]), 3, 3, 1, None, 1).encode().as_slice()).is_err())
+    // 同じ委員の署名を重ねても数えない・対象自身の署名は数えない
+    let mut dup = signed(&me, 3, &cm, 3, 10)
+    let first = dup.sigs[0]
+    dup.sigs.push(first)
+    let body = dup.agg.body().encode()
+    dup.sigs.push((me.public(), me.sign_tagged(consensus.SCORE_TAG, body.as_slice())))
+    assert(verify(export(&me, &Vec.from_slice(&[dup]), 3, 3, 1, None, 1).encode().as_slice()).is_err())
+    // ほかのノードの記録を自分の書き出しに入れる
+    assert(verify(export(&me, &Vec.from_slice(&[signed(&other, 3, &cm, 4, 10)]), 3, 3, 1, None, 1).encode().as_slice()).is_err())
+    // 範囲の外・順序の誤り・重複
+    assert(verify(export(&me, &Vec.from_slice(&[ok.clone()]), 4, 5, 1, None, 1).encode().as_slice()).is_err())
+    let two = Vec.from_slice(&[signed(&me, 4, &cm, 4, 1), ok.clone()])
+    assert(verify(export(&me, &two, 3, 4, 1, None, 1).encode().as_slice()).is_err())
+    // ほかのノードが署名した申告
+    let cl = claim(&other, "acct:thief", 1).unwrap()
+    assert(verify(export(&me, &Vec.from_slice(&[ok.clone()]), 3, 3, 1, Some(&cl), 1).encode().as_slice()).is_err())
+    // 書き出しの本体を書き換える（署名が合わない）
+    let mut x = export(&me, &Vec.from_slice(&[ok.clone()]), 3, 3, 1, None, 1)
+    let mut m = MapB.new()
+    m.b(0, &me.node_id); m.u(1, 3); m.u(2, 3); m.u(3, 1); m.u(4, 2)
+    m.put(5, x.body.get(5).unwrap().clone())
+    x.body = m.build()
+    assert(verify(x.encode().as_slice()).is_err())
+    // ほかのノードが、自分の名前で書き出しを作る（署名者と本体のノード ID が違う）
+    let mut y = MapB.new()
+    y.b(0, &me.node_id); y.u(1, 3); y.u(2, 3); y.u(3, 1); y.u(4, 2)
+    y.put(5, Cbor.Array(Vec.from_slice(&[ok.encode()])))
+    assert(verify(other.sign_record(EXPORT_TAG, y.build()).encode().as_slice()).is_err())
+    // 壊れた入力
+    assert(verify(&[1u8, 2u8, 3u8]).is_err())
+    assert(verify(&[]).is_err())
+}
+
+@test
+fn account_identifiers_are_validated() {
+    assert(valid_account("acct:example-42") && valid_account("名前 付き"))
+    assert(!valid_account("") && !valid_account("a\nb") && !valid_account("x\u{7f}"))
+    let mut long = String.new()
+    let mut i = 0usize
+    while i <= MAX_ACCOUNT { long.push('a'); i += 1 }
+    assert(!valid_account(long.as_str()))
+}

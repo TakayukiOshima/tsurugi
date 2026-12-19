@@ -24,11 +24,11 @@ use tsumugi.ai.local.LocalLlm
 use tsumugi.ai.tokenizer.Tokenizer
 use tsumugi.ai.voice
 
-const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model use <モデル ID の先頭> [--task plan|code] --home <dir>   既定のモデル・用途ごとに使うモデル\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] [--task plan|code] --home <dir>\n  tsumugi voice import <Hugging Face の Whisper のディレクトリ> --home <dir>   音声認識モデルを取り込む\n  tsumugi voice transcribe <WAV ファイル> [--lang ja] [--model <dir>] --home <dir>   音声を文字にする\n  tsumugi voice record [--secs N] [--lang ja] --home <dir>   マイクから録音して文字にする"
+const USAGE: &str = "使い方:\n  tsumugi init|run --home <dir> [--port N] [--peer ip:port] [--script file] [--model local|tiny|none]\n  tsumugi model import <Hugging Face のモデルのディレクトリ> --license Apache-2.0|MIT [--name 名前] [--version 版] --home <dir>\n  tsumugi model list|info --home <dir>\n  tsumugi model use <モデル ID の先頭> [--task plan|code] --home <dir>   既定のモデル・用途ごとに使うモデル\n  tsumugi model tokenize --home <dir>        （標準入力の各行をトークン ID にする）\n  tsumugi model generate <文> [--max N] [--chat] [--task plan|code] --home <dir>\n  tsumugi voice import <Hugging Face の Whisper のディレクトリ> --home <dir>   音声認識モデルを取り込む\n  tsumugi voice transcribe <WAV ファイル> [--lang ja] [--model <dir>] --home <dir>   音声を文字にする\n  tsumugi voice record [--secs N] [--lang ja] --home <dir>   マイクから録音して文字にする\n  tsumugi contrib verify <書き出しのファイル> [--json]   /rank export の書き出しを検証する（外部の報酬システム向け）"
 
 const CONSENT_TEXT: &str = "Tsumugi は再接続の高速化と不正ノードの識別のため、接続したピアの IP アドレス（直近 3 件）と MAC アドレスを、ノード ID・接続日時と対にして保存します。\nあなたのノードの同じ情報も、接続先のノードに保存されます。保存期間は最終接続から 30 日（不正が確認されたノードは 90 日、LAN 外から申告された MAC は 7 日）で、設定で 1〜90 日の範囲で短くできます。\n記録は暗号化して保存し、アプリや AI シェルからは読めません。同意しない場合、P2P には参加せずローカルだけで使えます。"
 
-const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /recovery [rotate]                            Kura の永続ストアの回復キー（rotate：取り替え。確認コードが必要）\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID] [ends]  つながっているノードからモデルを取り寄せる（ends：埋め込み・出力側だけ、分散推論用）\n  /model list  /model use <モデル ID の先頭> [plan|code]  保存してあるモデルと、既定・用途ごとに使うモデル\n  /model tp [on|off]                            LAN 内の同じモデルを持つノードとのテンソル並列\n  /model gen <最大のトークン数> <文>               AI シェルのモデルで続きを生成する（動作確認用）\n  /model dist <最大のトークン数> <文>              層を引き受けているノードで分散推論をして続きを生成する\n  /model stage [on|off]                         分散推論の層の引き受け（既定は自動）\n  /voice [WAV ファイル] [言語]                   音声で指示する（ファイルがなければマイクから 5 秒録音。承認・取り消しは打ち込む）\n  /quit"
+const HELP: &str = "チャット：/ で始まらない入力は AI シェルへの指示になります\n手動操作：\n  /status /peers /apps /invite /connect <ip:port>\n  /rank                                         ノード評価（スコア・順位帯）の表示\n  /rank export [日数]                            自分の確定したスコア記録（提供・利用の量）を、外部の報酬システムが検証できる形で書き出す\n  /rank claim [<外部のシステムでの識別子>|clear]   書き出しに含める受取先の申告（ノードの鍵で署名）\n  /new <memo|kakeibo> <パッケージ名> <表示名>   雛形からアプリを作る\n  /call <アプリ>.<操作>(引数=値, …)             操作 API を直接呼ぶ（検査規則は同じ）\n  /approve /cancel /undo                        計画の承認・中止・元に戻す\n  /edit <アプリ> <指示>  /diff /apply /discard /rollback <アプリ> /history <アプリ>\n  /resolve ai|main|change  /mergediff                  反映で衝突したときの解消（AI の解消案・現在の版・この変更）\n  /import <git のディレクトリ> <パッケージ名>      Git（SHA-1 形式）のリポジトリを履歴ごと取り込む\n  /publish <アプリ> [public|private|peers <ID の先頭>,…]  /search <語>  /install <パッケージ>  /approve-install\n  /review <アプリ> <1-5> [コメント]  /report <アプリ> <理由>\n  /grant <アプリ> <権限>  /devmode on|off  /local on|off   （中核の操作：確認コードが必要）\n  /peerinfo [count|clear|retention <日>|delete-request]\n  /recovery [rotate]                            Kura の永続ストアの回復キー（rotate：取り替え。確認コードが必要）\n  /model                                        ローカル小型モデルの表示\n  /model bench                                  推論の行列計算の速さ（1 スレッドと複数のスレッド）\n  /model fetch <ノード ID の先頭> [モデル ID] [ends]  つながっているノードからモデルを取り寄せる（ends：埋め込み・出力側だけ、分散推論用）\n  /model list  /model use <モデル ID の先頭> [plan|code]  保存してあるモデルと、既定・用途ごとに使うモデル\n  /model tp [on|off]                            LAN 内の同じモデルを持つノードとのテンソル並列\n  /model gen <最大のトークン数> <文>               AI シェルのモデルで続きを生成する（動作確認用）\n  /model dist <最大のトークン数> <文>              層を引き受けているノードで分散推論をして続きを生成する\n  /model stage [on|off]                         分散推論の層の引き受け（既定は自動）\n  /voice [WAV ファイル] [言語]                   音声で指示する（ファイルがなければマイクから 5 秒録音。承認・取り消しは打ち込む）\n  /quit"
 
 fn arg_value(args: &Vec[String], key: &str) -> Option[String] {
     let mut i = 0usize
@@ -105,6 +105,7 @@ fn main() {
     if cmd.as_str() == "run" { run(&args, home.as_str()); return }
     if cmd.as_str() == "model" { model_cmd(&args, home.as_str()); return }
     if cmd.as_str() == "voice" { voice_cmd(&args, home.as_str()); return }
+    if cmd.as_str() == "contrib" { contrib_cmd(&args); return }
     eprintln("{}", USAGE)
     std.process.exit(2)
 }
@@ -123,6 +124,40 @@ fn node_identity(home: &str) -> p2p_core.identity.Identity {
         Some(seed) => p2p_core.identity.Identity.from_seed(&crypto.to_key(seed.as_slice())),
         None => { eprintln("[err] ノードがありません。先に tsumugi init --home {} を実行してください", home); std.process.exit(1) }
     }
+}
+
+/// JSON の文字列（識別子は制御文字を含まないので、" と \\ だけを逃がす）
+fn json_str(s: &str) -> String {
+    let mut o = String.from("\"")
+    for ch in s.chars() { if ch == '"' || ch == '\\' { o.push('\\') }; o.push(ch) }
+    o.push('"')
+    o
+}
+
+/// 貢献量の書き出しの検証（RANK-12）：tsumugi contrib verify <ファイル> [--json]。ノードを動かさずに使える
+fn contrib_cmd(args: &Vec[String]) {
+    if args.len() < 4 || args[2].as_str() != "verify" { eprintln("使い方: tsumugi contrib verify <書き出しのファイル> [--json]"); std.process.exit(2) }
+    let b = match std.fs.read(args[3].as_str()) { Ok(b) => b, Err(e) => { eprintln("[err] {}: {}", args[3], e); std.process.exit(1) } }
+    let s = match tsumugi.core.contrib.verify(b.as_slice()) { Ok(s) => s, Err(e) => { println("[contrib] 検証できません: {}", e); std.process.exit(1) } }
+    let json = args.iter().any(|a| a.as_str() == "--json")
+    if json {
+        let mut o = String.new()
+        o.push_str(format("{{\"node\":\"{}\",\"from_epoch\":{},\"to_epoch\":{},\"epoch_ms\":{},\"created_ms\":{},\"provided_cu\":{},\"used_cu\":{},\"account\":{},\"epochs\":[",
+            hex(&s.node), s.from, s.to, s.epoch_ms, s.created_ms, s.provided, s.used,
+            match &s.account { Some(a) => json_str(a.as_str()), None => String.from("null") }).as_str())
+        for (i, e) in s.epochs.iter().enumerate() {
+            if i > 0 { o.push(',') }
+            o.push_str(format("{{\"epoch\":{},\"score\":{},\"provided_cu\":{},\"used_cu\":{},\"signatures\":{}}}", e.0, e.1, e.2, e.3, e.4).as_str())
+        }
+        o.push_str("],\"signers\":[")
+        for (i, id) in s.signers.iter().enumerate() { if i > 0 { o.push(',') }; o.push_str(format("\"{}\"", hex(id)).as_str()) }
+        o.push_str("]}")
+        println("{}", o)
+        return
+    }
+    println("[contrib] 検証しました: ノード {}、エポック {}〜{}（1 エポック {} 秒）、記録 {} 件、提供 {} CU、利用 {} CU、受取先 {}、署名した委員 {} 台",
+        hex(&s.node), s.from, s.to, s.epoch_ms / 1000, s.epochs.len(), s.provided, s.used,
+        match &s.account { Some(a) => a.clone(), None => String.from("なし") }, s.signers.len())
 }
 
 /// モデルの取込み・確認（M08）
@@ -450,6 +485,13 @@ fn command(n: &mut Node, line: &str) {
     let tail = |p: &Vec[&str], k: usize| -> String { let mut s = String.new(); let mut i = k; while i < p.len() { if i > k { s.push(' ') }; s.push_str(p[i]); i += 1 }; s }
     if c == "/help" { println("{}", HELP) }
     else if c == "/status" { println("{}", n.status()) }
+    else if c == "/rank" && parts.len() >= 2 && parts[1] == "export" {
+        let days = if parts.len() >= 3 { match parts[2].parse[u64]() { Ok(d) => Some(d), Err(_) => { println("[err] 日数が読めません: {}", parts[2]); return } } } else { None }
+        match n.rank_export(days) { Ok(m) => println("{}", m), Err(e) => println("[err] {}", e) }
+    }
+    else if c == "/rank" && parts.len() >= 2 && parts[1] == "claim" {
+        match n.rank_claim(tail(&parts, 2).as_str()) { Ok(m) => println("{}", m), Err(e) => println("[err] {}", e) }
+    }
     else if c == "/rank" { for l in n.rank_report().iter() { println("{}", l) } }
     else if c == "/peers" { for p in n.ep.connected_peers().iter() { println("[peer] {} {} rtt={}ms", short(p), match n.ep.peer_addr(p) { Some(a) => a.to_string(), None => String.new() }, n.ep.peer_rtt(p).unwrap_or(0.0) as u64) } }
     else if c == "/invite" {

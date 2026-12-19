@@ -21,6 +21,8 @@ use tsumugi.vcs.object.{TreeEntry, Commit, AuthorKind}
 use tsumugi.core.perm.Manifest
 use tsumugi.core.consensus.{Aggregate, ScoreRecord}
 use tsumugi.core.sched
+use tsumugi.core.contrib
+use tsumugi.core.consensus
 use tsumugi.dist.dist
 use tsumugi.shell.apps
 use tsumugi.shell.ai
@@ -307,6 +309,40 @@ fn fuzz_score_records() {
             Ok(c) => {
                 let _ = Aggregate.from_body(&c)
                 match ScoreRecord.decode(&c) { Some(r) => { let _ = r.verify(&Vec.from_slice(&[[9u8; 32]])) }, None => {} }
+            },
+            Err(_) => {}
+        }
+    })
+}
+
+@test
+fn fuzz_contrib_export() {
+    // 外部の報酬システムへ渡す貢献量の書き出し：壊れたファイルを読んでも異常終了せず、通った結果も条件を満たす
+    assert(crypto.init())
+    let me = Identity.from_seed(&[21u8; 32])
+    let mut cm = Vec.new()
+    let mut i = 30u8
+    while i < 35u8 { cm.push(Identity.from_seed(&[i; 32])); i += 1u8 }
+    let mut recs = Vec.new()
+    let mut e = 7u64
+    while e < 9u64 {
+        let agg = Aggregate { target: me.node_id, epoch: e, metrics: [1, 2, 3, 4], trust: 1000000, score: 500000, provided_cu: 10 * e, used_cu: 3, passed: 1, total: 1 }
+        let body = agg.body().encode()
+        let mut sigs = Vec.new()
+        for c in cm.iter() { sigs.push((c.public(), c.sign_tagged(consensus.SCORE_TAG, body.as_slice()))) }
+        recs.push(ScoreRecord { agg: agg, sigs: sigs })
+        e += 1
+    }
+    let cl = contrib.claim(&me, "acct:fuzz-1", 5).unwrap()
+    let full = contrib.export(&me, &recs, 7, 8, 3600000, Some(&cl), 9)
+    let empty = contrib.export(&me, &Vec.new(), 0, 0, 3600000, None, 1)
+    assert(contrib.verify(full.encode().as_slice()).is_ok())
+    let seeds = fuzz.seeds(&[full.encode(), empty.encode(), cl.encode()])
+    fuzz.run("contrib-export", &seeds, 1024, |b: &[]u8| {
+        match contrib.verify(b) {
+            Ok(s) => {
+                assert(s.from <= s.to)
+                for x in s.epochs.iter() { assert(x.0 >= s.from && x.0 <= s.to && x.4 >= consensus.THRESHOLD) }
             },
             Err(_) => {}
         }

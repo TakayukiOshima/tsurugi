@@ -21,6 +21,7 @@ use tsumugi.core.kura.ResourceLimits
 use tsumugi.core.rank
 use tsumugi.core.sched
 use tsumugi.core.sched.Sched
+use tsumugi.core.contrib
 use tsumugi.shell.apps.{Runtime, Installed}
 use tsumugi.shell.ai.{Shell, Backend, OpLog}
 use tsumugi.dev.pipeline
@@ -356,11 +357,66 @@ impl Node {
             else if j.state == 2u8 { missing += 1 }
         }
         v.push(format("[rank] 参加時刻の照合: 確認 {} 台（申告を直した {} 台）、記録なし {} 台", ok, fixed, missing))
+        v.push(format("[rank] 書き出せる記録: {} 件（/rank export）、受取先の申告: {}", self.sched.contrib.recs.len(),
+            match self.reward_claim() { Some(r) => contrib.claim_account(&r).unwrap_or(String.new()), None => String.from("なし") }))
         for r in self.sched.latest_scores().iter() {
             if r.agg.target == self.id.node_id { continue }
             v.push(format("[rank] {} スコア {:.3} 帯 {} 信頼係数 {:.2}（エポック {}）", short(&r.agg.target), r.agg.score_f64(), rank.band_name(self.sched.band_of(&r.agg.target)), (r.agg.trust as f64) / 1000000.0, r.agg.epoch))
         }
         v
+    }
+
+    // ---------------- 貢献量の書き出し（RANK-12） ----------------
+
+    fn claim_file(&self) -> String { format("{}/core/reward-claim.cbor", self.home) }
+
+    /// 保存してある受取先の申告（検証できるものだけ）
+    pub fn reward_claim(&self) -> Option[SignedRecord] {
+        let b = std.fs.read(self.claim_file().as_str()).ok()?
+        let r = SignedRecord.decode(b.as_slice()).ok()?
+        if r.signer != self.id.node_id || contrib.claim_account(&r).is_none() { return None }
+        Some(r)
+    }
+
+    /// /rank claim [<識別子>|clear]：外部の報酬システムでの受取先の識別子を、ノードの鍵で署名して申告する
+    pub fn rank_claim(&mut self, arg: &str) -> Result[String, String] {
+        if arg.is_empty() {
+            return Ok(match self.reward_claim() {
+                Some(r) => format("[rank] 受取先の申告: {}", contrib.claim_account(&r).unwrap_or(String.new())),
+                None => String.from("[rank] 受取先の申告はありません（/rank claim <外部のシステムでの識別子>）"),
+            })
+        }
+        if arg == "clear" {
+            let _ = std.fs.remove_file(self.claim_file().as_str())
+            return Ok(String.from("[rank] 受取先の申告を消しました"))
+        }
+        let r = contrib.claim(&self.id, arg, std.time.unix_ms())?
+        std.fs.write_bytes(self.claim_file().as_str(), r.encode().as_slice()).map_err(|e| format("{}", e))?
+        Ok(format("[rank] 受取先の申告を署名して保存しました: {}（書き出しに含めます）", arg))
+    }
+
+    /// /rank export [日数]：自分の確定したスコア記録（委員の署名付き）を、外部の報酬システムが検証できる形で書き出す。
+    /// 日数を省くと残っている全て（最大 90 日）
+    pub fn rank_export(&mut self, days: Option[u64]) -> Result[String, String] {
+        let now = std.time.unix_ms()
+        let ep_ms = self.sched.cfg.epoch_ms
+        let cur = self.sched.epoch(now)
+        let from = match days {
+            Some(d) => { let n = (if d > 36500 { 36500 } else { d }) * 86400000 / ep_ms; if cur > n { cur - n } else { 0 } }
+            None => match self.sched.contrib.recs.first() { Some(r) => r.agg.epoch, None => cur },
+        }
+        let recs = self.sched.contrib.range(from, cur)
+        let claim = self.reward_claim()
+        let x = contrib.export(&self.id, &recs, from, cur, ep_ms, claim.as_ref(), now)
+        let dir = format("{}/core/contrib", self.home)
+        let _ = std.fs.create_dir_all(dir.as_str())
+        let path = format("{}/export-{}-{}.cbor", dir, from, cur)
+        std.fs.write_bytes(path.as_str(), x.encode().as_slice()).map_err(|e| format("{}", e))?
+        let mut p = 0u64
+        let mut u = 0u64
+        for r in recs.iter() { p = p.saturating_add(r.agg.provided_cu); u = u.saturating_add(r.agg.used_cu) }
+        Ok(format("[rank] 書き出しました: {}（エポック {}〜{}、記録 {} 件、提供 {} CU、利用 {} CU、受取先 {}）", path, from, cur, recs.len(), p, u,
+            match &claim { Some(c) => contrib.claim_account(c).unwrap_or(String.new()), None => String.from("なし") }))
     }
 
     pub fn give_consent(&mut self) {

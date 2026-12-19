@@ -15,7 +15,7 @@
 使い方: python3 tests/e2e.py [シナリオ名 ...]
 必要なもの: リポジトリのルートで cargo build --release、apps/tsumugi で ../../target/release/tsr build
 """
-import os, re, subprocess, sys, tempfile, threading, time, queue, shutil
+import json, os, re, subprocess, sys, tempfile, threading, time, queue, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
@@ -330,14 +330,40 @@ def scenario_rank(tmp):
         assert any(re.search(r"\[rank\] %s\w* の参加時刻の申告" % nodes[4].id[:12], l) for l in a.lines), "e の参加時刻を直した記録がない"
         # ごまかしたノードは速度の記録が不合格になり、信頼係数が下がる
         wait_rank(a, r"\[rank\] %s\w* スコア [0-9.]+ 帯 [ABCD] 信頼係数 0\.\d+" % f.id[:12], 30)
-        # スコア記録は保存され、再起動後も残る
+        # 外部の報酬システムへの書き出し（RANK-12）：受取先を署名して申告し、委員の署名付きの記録を書き出す
+        a.ask("/rank claim acct:alice-1", r"\[rank\] 受取先の申告を署名して保存しました: acct:alice-1")
+        a.ask("/rank claim a\x7fb", r"\[err\] 識別子は")
+        path = a.ask("/rank export", r"\[rank\] 書き出しました: (\S+)（エポック \d+〜\d+、記録 [1-9]\d* 件、.*受取先 acct:alice-1）").group(1)
+        check_contrib_export(path, a.id, "acct:alice-1")
+        # スコア記録は保存され、再起動後も残る（書き出せる記録の履歴と申告も）
         a.close()
         nodes[0] = Node("a", os.path.join(tmp, "a"), sc, extra_env=RANK_ENV)
         nodes[0].ask("/rank", r"\[rank\] 自分: スコア [0-9.]+ 帯")
+        nodes[0].expect(r"\[rank\] 書き出せる記録: [1-9]\d* 件（/rank export）、受取先の申告: acct:alice-1", 10)
         nodes[0].ask("/status", r"\[status\] .* band=[ABCD] ")
     finally:
         for n in nodes:
             n.close()
+
+
+def check_contrib_export(path, node_id, account):
+    """書き出しを tsumugi contrib verify と、独立に書いた参照検証器（tools/contrib_verify.py）の両方で検証し、結果が一致すること。
+    1 バイトでも書き換えれば両方とも拒否すること"""
+    ours = subprocess.run([EXE, "contrib", "verify", path, "--json"], capture_output=True, text=True)
+    assert ours.returncode == 0, ours.stdout + ours.stderr
+    ref = subprocess.run([sys.executable, os.path.join(APP, "tools", "contrib_verify.py"), path], capture_output=True, text=True)
+    assert ref.returncode == 0, ref.stdout + ref.stderr
+    a, b = json.loads(ours.stdout), json.loads(ref.stdout)
+    assert a == b, "verifiers disagree:\n%s\n%s" % (a, b)
+    assert a["node"].startswith(node_id) and a["account"] == account and len(a["epochs"]) >= 1, a
+    assert all(e["signatures"] >= 4 for e in a["epochs"]) and len(a["signers"]) >= 4, a
+    data = open(path, "rb").read()
+    for at in (len(data) // 3, len(data) // 2, len(data) - 10):
+        bad = path + ".bad"
+        with open(bad, "wb") as f:
+            f.write(data[:at] + bytes([data[at] ^ 1]) + data[at + 1:])
+        assert subprocess.run([EXE, "contrib", "verify", bad], capture_output=True).returncode != 0, "tampered export accepted at %d" % at
+        assert subprocess.run([sys.executable, os.path.join(APP, "tools", "contrib_verify.py"), bad], capture_output=True).returncode != 0, "reference verifier accepted tampering at %d" % at
 
 
 def drain(n):
