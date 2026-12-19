@@ -1,0 +1,7 @@
+// expect: ok
+// §3.1 - 関数本体のブロックの中の項目
+fn main() {
+    struct P { x: i64 }
+    fn get(p: &P) -> i64 { p.x }
+    assert(get(&P { x: 2 }) == 2)
+}

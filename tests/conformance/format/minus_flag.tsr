@@ -1,3 +1,3 @@
-// expect: error E2061
-// §13.3 - フラグは使えない
-fn main() { println("{:-5}", 1) }
+// expect: ok
+// §13.3 - `-` フラグは書けるが、標準の実装では意味を持たない
+fn main() { assert(format("{:-5}", 1).as_str() == "    1") }

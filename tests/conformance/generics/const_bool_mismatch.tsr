@@ -1,0 +1,4 @@
+// expect: error E2001
+// §8.1 - リテラルの種類が値引数の型と合わない
+fn f[comptime B: bool]() -> bool { B }
+fn main() { let _ = f[1]() }

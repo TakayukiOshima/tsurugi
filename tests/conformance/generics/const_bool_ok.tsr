@@ -1,0 +1,4 @@
+// expect: ok
+// §8.1 - bool・char の値引数
+fn sel[comptime B: bool, comptime C: char]() -> char { if B { C } else { '-' } }
+fn main() { assert(sel[true, 'y']() == 'y' && sel[false, 'y']() == '-') }

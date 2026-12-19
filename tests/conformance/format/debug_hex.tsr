@@ -1,0 +1,6 @@
+// expect: ok
+// §13.3 - {:x?} は Debug の中の整数を16進で書く
+fn main() {
+    let s = format("{:x?} {n:X?}", [10, 255], n = Some(171))
+    assert(s.as_str() == "[a, ff] Some(AB)")
+}

@@ -1,0 +1,3 @@
+// expect: error E2061
+// §13.3 - 同じ名前の引数を2回書けない
+fn main() { println("{a}", a = 1, a = 2) }
