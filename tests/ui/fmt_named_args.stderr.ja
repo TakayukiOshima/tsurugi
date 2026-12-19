@@ -1,0 +1,44 @@
+error[E2061]: 書式文字列が正しくありません: positional arguments must come before named arguments
+ --> fmt_named_args.tsr:5:31
+  |
+5 |     println("{a}", a = total, 1)
+  |                               ^ 
+  |
+
+error[E2062]: 引数 0 が書式文字列で使われていません
+ --> fmt_named_args.tsr:5:31
+  |
+5 |     println("{a}", a = total, 1)
+  |                               ^ 
+  |
+
+error[E2061]: 書式文字列が正しくありません: duplicate argument named `a`
+ --> fmt_named_args.tsr:6:27
+  |
+6 |     println("{a}", a = 1, a = 2)
+  |                           ^^^^^ 
+  |
+
+error[E2062]: 引数 1 が書式文字列で使われていません
+ --> fmt_named_args.tsr:7:31
+  |
+7 |     println("{a}", a = 1, b = 2)
+  |                               ^ 
+  |
+
+warning[W0001]: 変数 `v` は使われていません
+ --> fmt_named_args.tsr:8:9
+  |
+8 |     let v = show(x = total)
+  |         ^ 
+  |
+  = 修正案: 意図的であれば名前の先頭に `_` を付けてください: `_v`
+
+error[E2077]: 名前付きの引数（`名前 = 値`）は `println`・`format` などの書式文字列の組込み関数でのみ使えます
+ --> fmt_named_args.tsr:8:18
+  |
+8 |     let v = show(x = total)
+  |                  ^^^^^^^^^ 
+  |
+
+5 件のエラーのためコンパイルを中止しました

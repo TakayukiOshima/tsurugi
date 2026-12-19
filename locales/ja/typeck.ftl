@@ -54,6 +54,7 @@ typeck-fmt-invalid = 書式文字列が正しくありません: { $detail }
 typeck-fmt-arg-count = 書式文字列のプレースホルダは { $holes } 個ですが、引数は { $args } 個です
 typeck-fmt-arg-index = 引数 { $index } を参照していますが、引数は { $args } 個です（位置は 0 から数えます）
 typeck-fmt-arg-unused = 引数 { $index } が書式文字列で使われていません
+typeck-named-arg = 名前付きの引数（`名前 = 値`）は `println`・`format` などの書式文字列の組込み関数でのみ使えます
 typeck-derive-bad-item = `@derive` は構造体と列挙型にのみ付けられます
 typeck-derive-unknown = `{ $name }` は derive できません（対応: { $list }）
 typeck-int-lit-range = リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています

@@ -1692,7 +1692,17 @@ impl<'a> Parser<'a> {
         self.no_struct = false;
         let mut args = vec![];
         while !self.at(K::RParen) {
-            args.push(self.expr()?);
+            // 名前付きの引数 `名前 = 式`（書式文字列の組込み関数だけが受け付ける。§13.3）
+            if matches!(self.peek(), K::Ident | K::RawIdent) && self.peek_n(1) == K::Eq {
+                let name = self.ident()?;
+                self.expect(K::Eq)?;
+                let rhs = self.expr()?;
+                let span = name.span.to(rhs.span);
+                let lhs = Expr { kind: ExprKind::Name(name.clone()), span: name.span };
+                args.push(Expr { kind: ExprKind::Assign { lhs: Box::new(lhs), op: None, rhs: Box::new(rhs) }, span });
+            } else {
+                args.push(self.expr()?);
+            }
             if !self.eat(K::Comma) {
                 break;
             }

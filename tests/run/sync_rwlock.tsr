@@ -1,0 +1,58 @@
+use std.sync.{Arc, RwLock, sync_channel, TrySendError, Mutex}
+use std.thread
+
+fn main() {
+    // RwLock: writers from several threads, then readers
+    let l = Arc.new(RwLock.new(0))
+    let mut hs = Vec.new()
+    for i in 0..4 {
+        let l2 = l.clone()
+        hs.push(thread.spawn(move || {
+            for _ in 0..1000 {
+                let mut g = l2.write()
+                *g += 1
+            }
+            let r = l2.read()
+            *r >= 1000
+        }))
+    }
+    for h in hs { assert(h.join(), "reader saw value") }
+    println("rw total {}", *l.read())
+    {
+        let r1 = l.read()
+        let r2 = l.try_read()
+        println("two readers {} {}", *r1, r2.is_some())
+        println("write while read {}", l.try_write().is_some())
+    }
+    {
+        let w = l.write()
+        println("read while write {}", l.try_read().is_some())
+        println("{:?}", l)
+        std.mem.drop(w)
+    }
+    println("{:?}", l)
+    let mut own = RwLock.new(String.from("a"))
+    own.get_mut().push_str("b")
+    println("{}", own.into_inner())
+
+    // bounded channel
+    let (tx, rx) = sync_channel(2)
+    tx.send(1).unwrap()
+    tx.send(2).unwrap()
+    match tx.try_send(3) {
+        Err(TrySendError.Full(v)) => println("full {}", v)
+        _ => println("not full?")
+    }
+    println("{} {}", rx.recv().unwrap(), rx.try_recv().unwrap())
+    tx.send(4).unwrap()
+    println("{}", rx.recv().unwrap())
+
+    // disconnected
+    let (tx, rx) = sync_channel[i64](1)
+    std.mem.drop(rx)
+    println("send after drop {}", tx.send(5).is_err())
+    match tx.try_send(6) {
+        Err(TrySendError.Disconnected(v)) => println("disconnected {}", v)
+        _ => println("unexpected")
+    }
+}

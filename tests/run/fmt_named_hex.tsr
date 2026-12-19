@@ -1,0 +1,16 @@
+@derive(Debug)
+struct P { x: i32, y: u8 }
+
+fn main() {
+    let name = "pi"
+    println("{greet}, {name}! {} {n:>w$}", 1, greet = "hello", n = 42, w = 5)
+    println("{a} {a:?} {0}", 7, a = "s")
+    println("{:x?} {:X?}", Vec.from([10, 255, -1]), P { x: 255, y: 16 })
+    println("{:#x?}", P { x: 255, y: 16 })
+    println("{:#X?}", (1u8, 2u64))
+    println("[{:-5}] [{:-}]", 3, -3)
+    println("{v:>8x?}|", v = 255)
+    let s = format("{x}+{y}={z}", x = 1, y = 2, z = 1 + 2)
+    assert(s.as_str() == "1+2=3", "named")
+    assert_eq(format("{:x?}", [0u8; 2]), String.from("[0, 0]"))
+}

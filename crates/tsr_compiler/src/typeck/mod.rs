@@ -91,6 +91,9 @@ pub const FMT_HAS_PREC: u32 = 16;
 pub const FMT_ALIGN_SHIFT: u32 = 5;
 pub const FMT_NUMERIC: u32 = 128;
 pub const FMT_PRETTY: u32 = 256;
+pub const FMT_MINUS: u32 = 512;
+pub const FMT_DEBUG_LOWER_HEX: u32 = 1024;
+pub const FMT_DEBUG_UPPER_HEX: u32 = 2048;
 
 #[derive(Clone, Debug)]
 pub struct FmtInfo {
@@ -3617,6 +3620,14 @@ impl<'a> FnCtxt<'a> {
                 }
                 if spec.zero {
                     flags |= FMT_ZERO;
+                }
+                if spec.minus {
+                    flags |= FMT_MINUS;
+                }
+                match spec.debug_hex {
+                    1 => flags |= FMT_DEBUG_LOWER_HEX,
+                    2 => flags |= FMT_DEBUG_UPPER_HEX,
+                    _ => {}
                 }
                 *p = FmtPiece::Arg(FmtHole { index, func, plain: spec.is_plain(), fill: spec.fill, flags, width, precision });
             }

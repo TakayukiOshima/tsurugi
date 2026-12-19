@@ -1,0 +1,44 @@
+error[E2061]: invalid format string: positional arguments must come before named arguments
+ --> fmt_named_args.tsr:5:31
+  |
+5 |     println("{a}", a = total, 1)
+  |                               ^ 
+  |
+
+error[E2062]: argument 0 is never used in the format string
+ --> fmt_named_args.tsr:5:31
+  |
+5 |     println("{a}", a = total, 1)
+  |                               ^ 
+  |
+
+error[E2061]: invalid format string: duplicate argument named `a`
+ --> fmt_named_args.tsr:6:27
+  |
+6 |     println("{a}", a = 1, a = 2)
+  |                           ^^^^^ 
+  |
+
+error[E2062]: argument 1 is never used in the format string
+ --> fmt_named_args.tsr:7:31
+  |
+7 |     println("{a}", a = 1, b = 2)
+  |                               ^ 
+  |
+
+warning[W0001]: unused variable: `v`
+ --> fmt_named_args.tsr:8:9
+  |
+8 |     let v = show(x = total)
+  |         ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_v`
+
+error[E2077]: named arguments (`name = value`) are only allowed in format builtins such as `println` and `format`
+ --> fmt_named_args.tsr:8:18
+  |
+8 |     let v = show(x = total)
+  |                  ^^^^^^^^^ 
+  |
+
+aborting due to 5 previous error(s)

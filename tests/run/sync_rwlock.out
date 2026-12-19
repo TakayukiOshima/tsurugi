@@ -1,0 +1,13 @@
+rw total 4000
+two readers 4000 true
+write while read false
+read while write false
+RwLock { data: <locked> }
+RwLock { data: 4000 }
+ab
+full 3
+1 2
+4
+send after drop true
+disconnected 6
+[exit 0]

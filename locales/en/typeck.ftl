@@ -54,6 +54,7 @@ typeck-fmt-invalid = invalid format string: { $detail }
 typeck-fmt-arg-count = format string has { $holes } placeholder(s) but { $args } argument(s) were given
 typeck-fmt-arg-index = invalid reference to argument { $index } (there are { $args } argument(s); positions start at 0)
 typeck-fmt-arg-unused = argument { $index } is never used in the format string
+typeck-named-arg = named arguments (`name = value`) are only allowed in format builtins such as `println` and `format`
 typeck-derive-bad-item = `@derive` can only be applied to structs and enums
 typeck-derive-unknown = cannot derive `{ $name }` (supported: { $list })
 typeck-int-lit-range = literal `{ $value }` out of range for `{ $ty }` ({ $min }..={ $max })

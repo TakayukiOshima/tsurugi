@@ -3,11 +3,11 @@
 //! ```text
 //! 穴     := '{' [引数] [':' 指定] '}'
 //! 引数   := 整数 | 識別子
-//! 指定   := [[埋め文字] 揃え] ['+'] ['#'] ['0'] [幅] ['.' 精度] [種類]
+//! 指定   := [[埋め文字] 揃え] ['+' | '-'] ['#'] ['0'] [幅] ['.' 精度] [種類]
 //! 揃え   := '<' | '^' | '>'
 //! 幅     := 整数 | 整数 '$' | 識別子 '$'
 //! 精度   := 整数 | 整数 '$' | 識別子 '$' | '*'
-//! 種類   := '' | '?' | 'x' | 'X' | 'b' | 'o' | 'e' | 'E'
+//! 種類   := '' | '?' | 'x?' | 'X?' | 'x' | 'X' | 'b' | 'o' | 'e' | 'E'
 //! ```
 //!
 //! 名前で参照する引数（`{x}`・`{:w$}`）は名前解決（lower.rs）で位置引数に書き換え、
@@ -82,6 +82,8 @@ pub struct Spec {
     pub fill: char,
     pub align: u8,
     pub plus: bool,
+    /// `-` フラグ（標準の実装は使わない。Formatter.sign_minus で読める）
+    pub minus: bool,
     pub alternate: bool,
     pub zero: bool,
     pub width: Count,
@@ -89,6 +91,8 @@ pub struct Spec {
     /// 精度が `*`（次の位置引数から取る）
     pub precision_star: bool,
     pub tr: FmtTrait,
+    /// `x?`（1）・`X?`（2）：Debug の中の整数を16進で書く。0 はなし
+    pub debug_hex: u8,
 }
 
 impl Spec {
@@ -96,6 +100,8 @@ impl Spec {
     pub fn is_plain(&self) -> bool {
         self.align == ALIGN_NONE
             && !self.plus
+            && !self.minus
+            && self.debug_hex == 0
             && !self.alternate
             && !self.zero
             && self.width == Count::None
@@ -183,12 +189,14 @@ fn parse_spec(p: &mut P) -> Result<Spec, String> {
         fill: ' ',
         align: ALIGN_NONE,
         plus: false,
+        minus: false,
         alternate: false,
         zero: false,
         width: Count::None,
         precision: Count::None,
         precision_star: false,
         tr: FmtTrait::Display,
+        debug_hex: 0,
     };
     let align_of = |c: Option<char>| match c {
         Some('<') => Some(ALIGN_LEFT),
@@ -211,9 +219,8 @@ fn parse_spec(p: &mut P) -> Result<Spec, String> {
     }
     if p.eat('+') {
         sp.plus = true;
-    }
-    if p.peek() == Some('-') {
-        return Err("the `-` flag is not supported".into());
+    } else if p.eat('-') {
+        sp.minus = true;
     }
     if p.eat('#') {
         sp.alternate = true;
@@ -244,7 +251,14 @@ fn parse_spec(p: &mut P) -> Result<Spec, String> {
         "o" => FmtTrait::Octal,
         "e" => FmtTrait::LowerExp,
         "E" => FmtTrait::UpperExp,
-        "x?" | "X?" => return Err("`x?`/`X?` (hexadecimal Debug) is not supported".into()),
+        "x?" => {
+            sp.debug_hex = 1;
+            FmtTrait::Debug
+        }
+        "X?" => {
+            sp.debug_hex = 2;
+            FmtTrait::Debug
+        }
         other => return Err(format!("unknown format type `{}`", other)),
     };
     p.i = p.s.len();
@@ -352,6 +366,9 @@ pub fn render(pieces: &[Piece]) -> String {
                 if spec.plus {
                     sp.push('+');
                 }
+                if spec.minus {
+                    sp.push('-');
+                }
                 if spec.alternate {
                     sp.push('#');
                 }
@@ -364,6 +381,11 @@ pub fn render(pieces: &[Piece]) -> String {
                 } else if spec.precision != Count::None {
                     sp.push('.');
                     sp.push_str(&render_count(&spec.precision));
+                }
+                match spec.debug_hex {
+                    1 => sp.push('x'),
+                    2 => sp.push('X'),
+                    _ => {}
                 }
                 sp.push_str(spec.tr.suffix());
                 if !sp.is_empty() {
@@ -379,10 +401,17 @@ pub fn render(pieces: &[Piece]) -> String {
 
 /// 名前で参照する引数を、explicit 個の明示的な引数のあとに追加する位置引数に書き換える。
 /// 戻り値は（書き換えた書式文字列, 追加する引数の名前の列）。名前の参照がなければ None
-pub fn rewrite_named(s: &str, explicit: usize) -> Option<(String, Vec<String>)> {
+pub fn rewrite_named(s: &str, explicit: usize, named: &[String]) -> Option<(String, Vec<String>)> {
     let mut pieces = parse(s).ok()?;
     let mut names: Vec<String> = vec![];
+    let mut changed = false;
+    // 名前付きの引数（`x = 式`）は位置引数の後ろ、explicit 個の最後の named.len() 個に並んでいる
+    let first_named = explicit - named.len();
     let mut index_of = |n: &str, names: &mut Vec<String>| -> usize {
+        changed = true;
+        if let Some(k) = named.iter().position(|x| x == n) {
+            return first_named + k;
+        }
         let k = match names.iter().position(|x| x == n) {
             Some(k) => k,
             None => {
@@ -404,7 +433,7 @@ pub fn rewrite_named(s: &str, explicit: usize) -> Option<(String, Vec<String>)> 
             }
         }
     }
-    if names.is_empty() {
+    if !changed {
         return None;
     }
     Some((render(&pieces), names))
@@ -416,7 +445,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for s in ["a{}b", "{:?}", "{0:>8}", "{:*^10.3}", "{:+#010x}", "{1:.*}", "{:w$.p$e}", "{{x}}", "{:<5}", "{:08.2}", "{:#?}", "{:0$}"] {
+        for s in ["a{}b", "{:?}", "{0:>8}", "{:*^10.3}", "{:+#010x}", "{1:.*}", "{:w$.p$e}", "{{x}}", "{:<5}", "{:08.2}", "{:#?}", "{:0$}", "{:x?}", "{:#X?}", "{:-5}", "{:>-8.2x?}"] {
             let p = parse(s).unwrap();
             assert_eq!(render(&p), s, "{}", s);
         }
@@ -424,10 +453,16 @@ mod tests {
 
     #[test]
     fn named() {
-        let (s, n) = rewrite_named("{x} {y:>w$} {x:?}", 1).unwrap();
+        let (s, n) = rewrite_named("{x} {y:>w$} {x:?}", 1, &[]).unwrap();
         assert_eq!(s, "{1} {2:>3$} {1:?}");
         assert_eq!(n, vec!["x", "y", "w"]);
-        assert!(rewrite_named("{} {0}", 2).is_none());
+        assert!(rewrite_named("{} {0}", 2, &[]).is_none());
+        // 名前付きの引数 a（位置 1）と、スコープの変数 b
+        let (s, n) = rewrite_named("{} {a} {b} {a:?}", 2, &["a".to_string()]).unwrap();
+        assert_eq!(s, "{} {1} {2} {1:?}");
+        assert_eq!(n, vec!["b"]);
+        let (s, n) = rewrite_named("{a}", 1, &["a".to_string()]).unwrap();
+        assert_eq!((s.as_str(), n.len()), ("{0}", 0));
     }
 
     #[test]
@@ -435,7 +470,7 @@ mod tests {
         assert!(parse("{").is_err());
         assert!(parse("}").is_err());
         assert!(parse("{:q}").is_err());
-        assert!(parse("{:-5}").is_err());
+        assert!(parse("{:+-5}").is_err());
         assert!(parse("{x y}").is_err());
     }
 }

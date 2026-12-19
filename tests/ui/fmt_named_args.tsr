@@ -1,0 +1,9 @@
+fn show(x: i32) -> i32 { x }
+
+fn main() {
+    let total = 3
+    println("{a}", a = total, 1)
+    println("{a}", a = 1, a = 2)
+    println("{a}", a = 1, b = 2)
+    let v = show(x = total)
+}

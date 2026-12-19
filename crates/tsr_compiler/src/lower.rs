@@ -707,7 +707,7 @@ impl<'t> Lowerer<'t> {
     // ---------------- expressions ----------------
 
     /// 書式文字列の中で名前で参照した変数（`{x}`・`{:w$}`）を、位置引数として後ろに追加する（§13.3）
-    fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>) {
+    fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>, named: &[String]) {
         let pos = match b {
             Builtin::Assert => 1,
             Builtin::AssertEq => 2,
@@ -719,12 +719,23 @@ impl<'t> Lowerer<'t> {
             ExprKind::Lit(ast::Lit::Str(s)) => (s.clone(), self.body.exprs[fe as usize].span),
             _ => return,
         };
-        let Some((new_fmt, names)) = crate::fmtspec::rewrite_named(&lit, args.len() - pos - 1) else { return };
+        let Some((new_fmt, names)) = crate::fmtspec::rewrite_named(&lit, args.len() - pos - 1, named) else { return };
         self.body.exprs[fe as usize].kind = ExprKind::Lit(ast::Lit::Str(new_fmt));
         for n in names {
             let ne = ast::Expr { kind: ast::ExprKind::Name(ast::Ident { name: n, span: lspan }), span: lspan };
             let id = self.lower_expr(&ne);
             args.push(id);
+        }
+    }
+
+    /// 関数・メソッドの引数。名前付きの引数（`x = 式`）は書式文字列の組込み関数でしか使えない
+    fn lower_arg(&mut self, a: &ast::Expr) -> ExprId {
+        match named_arg(a) {
+            Some((_, rhs)) => {
+                self.err(Diagnostic::error("E2077", "typeck-named-arg").span(a.span));
+                self.lower_expr(rhs)
+            }
+            None => self.lower_expr(a),
         }
     }
 
@@ -819,14 +830,41 @@ impl<'t> Lowerer<'t> {
                         && self.tcx.lookup_scope(self.scope.module, &id.name, Ns::Value).is_none()
                     {
                         if let Some(b) = Builtin::from_name(&id.name) {
-                            let mut args: Vec<ExprId> = args.iter().map(|a| self.lower_expr(a)).collect();
-                            self.capture_fmt_names(b, &mut args);
+                            // 名前付きの引数（`x = 式`）は位置引数の後ろに並べる（§13.3）
+                            let takes_fmt = !matches!(b, Builtin::SizeOf | Builtin::TypeName | Builtin::Asm);
+                            let mut pos_args = vec![];
+                            let mut named: Vec<String> = vec![];
+                            let mut named_exprs = vec![];
+                            for a in args {
+                                match named_arg(a) {
+                                    Some((n, rhs)) if takes_fmt => {
+                                        if named.contains(&n.name) {
+                                            self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", format!("duplicate argument named `{}`", n.name)).span(a.span));
+                                        } else {
+                                            named.push(n.name.clone());
+                                            named_exprs.push(rhs);
+                                        }
+                                    }
+                                    Some((_, rhs)) => {
+                                        self.err(Diagnostic::error("E2077", "typeck-named-arg").span(a.span));
+                                        pos_args.push(rhs);
+                                    }
+                                    None => {
+                                        if !named.is_empty() {
+                                            self.err(Diagnostic::error("E2061", "typeck-fmt-invalid").arg("detail", "positional arguments must come before named arguments").span(a.span));
+                                        }
+                                        pos_args.push(a);
+                                    }
+                                }
+                            }
+                            let mut args: Vec<ExprId> = pos_args.iter().chain(named_exprs.iter()).map(|a| self.lower_expr(a)).collect();
+                            self.capture_fmt_names(b, &mut args, &named);
                             return self.add(ExprKind::Builtin { kind: b, args }, span);
                         }
                     }
                 }
                 let c = self.lower_expr(callee);
-                let args = args.iter().map(|a| self.lower_expr(a)).collect();
+                let args = args.iter().map(|a| self.lower_arg(a)).collect();
                 ExprKind::Call(c, args)
             }
             A::MethodCall { recv, name, generics, args } => {
@@ -841,12 +879,12 @@ impl<'t> Lowerer<'t> {
                         (t, _) => self.target_to_expr(t, field.span),
                     };
                     let c = self.add(callee_kind, field.span);
-                    let args = args.iter().map(|a| self.lower_expr(a)).collect();
+                    let args = args.iter().map(|a| self.lower_arg(a)).collect();
                     ExprKind::Call(c, args)
                 } else {
                     let r = self.lower_expr(recv);
                     let g = generics.as_ref().map(|g| self.lower_generic_args(g));
-                    let args = args.iter().map(|a| self.lower_expr(a)).collect();
+                    let args = args.iter().map(|a| self.lower_arg(a)).collect();
                     ExprKind::MethodCall { recv: r, name: name.clone(), generic_args: g, args }
                 }
             }
@@ -1154,5 +1192,16 @@ fn is_let_chain(e: &ast::Expr) -> bool {
         ast::ExprKind::Binary(ast::BinOp::And, a, b) => is_let_chain(a) || is_let_chain(b),
         ast::ExprKind::Let { .. } => true,
         _ => false,
+    }
+}
+
+/// 呼出しの引数に書かれた `名前 = 式`（構文解析が引数の位置でだけ作る）
+fn named_arg(a: &ast::Expr) -> Option<(&ast::Ident, &ast::Expr)> {
+    match &a.kind {
+        ast::ExprKind::Assign { lhs, op: None, rhs } => match &lhs.kind {
+            ast::ExprKind::Name(n) => Some((n, rhs)),
+            _ => None,
+        },
+        _ => None,
     }
 }

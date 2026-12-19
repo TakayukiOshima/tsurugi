@@ -16,7 +16,9 @@ impl std.fmt.Display for i8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
 impl std.fmt.Debug for i8 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) } else { std.fmt.fmt_i64(*self as i64, f) }
+    }
 }
 impl std.clone.Clone for i8 {
     fn clone(&self) -> i8 { *self }
@@ -200,7 +202,9 @@ impl std.fmt.Display for i16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
 impl std.fmt.Debug for i16 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) } else { std.fmt.fmt_i64(*self as i64, f) }
+    }
 }
 impl std.clone.Clone for i16 {
     fn clone(&self) -> i16 { *self }
@@ -384,7 +388,9 @@ impl std.fmt.Display for i32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
 impl std.fmt.Debug for i32 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) } else { std.fmt.fmt_i64(*self as i64, f) }
+    }
 }
 impl std.clone.Clone for i32 {
     fn clone(&self) -> i32 { *self }
@@ -568,7 +574,9 @@ impl std.fmt.Display for i64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
 impl std.fmt.Debug for i64 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) } else { std.fmt.fmt_i64(*self as i64, f) }
+    }
 }
 impl std.clone.Clone for i64 {
     fn clone(&self) -> i64 { *self }
@@ -752,7 +760,9 @@ impl std.fmt.Display for i128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
 }
 impl std.fmt.Debug for i128 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i128(*self, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) } else { std.fmt.fmt_i128(*self, f) }
+    }
 }
 impl std.clone.Clone for i128 {
     fn clone(&self) -> i128 { *self }
@@ -936,7 +946,9 @@ impl std.fmt.Display for isize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
 }
 impl std.fmt.Debug for isize {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_i64(*self as i64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) } else { std.fmt.fmt_i64(*self as i64, f) }
+    }
 }
 impl std.clone.Clone for isize {
     fn clone(&self) -> isize { *self }
@@ -1120,7 +1132,9 @@ impl std.fmt.Display for u8 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
 impl std.fmt.Debug for u8 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u8 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u8 as u128, 16, true, f) } else { std.fmt.fmt_u64(*self as u64, f) }
+    }
 }
 impl std.clone.Clone for u8 {
     fn clone(&self) -> u8 { *self }
@@ -1303,7 +1317,9 @@ impl std.fmt.Display for u16 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
 impl std.fmt.Debug for u16 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u16 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u16 as u128, 16, true, f) } else { std.fmt.fmt_u64(*self as u64, f) }
+    }
 }
 impl std.clone.Clone for u16 {
     fn clone(&self) -> u16 { *self }
@@ -1486,7 +1502,9 @@ impl std.fmt.Display for u32 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
 impl std.fmt.Debug for u32 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u32 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u32 as u128, 16, true, f) } else { std.fmt.fmt_u64(*self as u64, f) }
+    }
 }
 impl std.clone.Clone for u32 {
     fn clone(&self) -> u32 { *self }
@@ -1669,7 +1687,9 @@ impl std.fmt.Display for u64 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
 impl std.fmt.Debug for u64 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u64 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u64 as u128, 16, true, f) } else { std.fmt.fmt_u64(*self as u64, f) }
+    }
 }
 impl std.clone.Clone for u64 {
     fn clone(&self) -> u64 { *self }
@@ -1852,7 +1872,9 @@ impl std.fmt.Display for u128 {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
 }
 impl std.fmt.Debug for u128 {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u128(*self, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as u128 as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as u128 as u128, 16, true, f) } else { std.fmt.fmt_u128(*self, f) }
+    }
 }
 impl std.clone.Clone for u128 {
     fn clone(&self) -> u128 { *self }
@@ -2035,7 +2057,9 @@ impl std.fmt.Display for usize {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
 }
 impl std.fmt.Debug for usize {
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.fmt_u64(*self as u64, f) }
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        if f.debug_lower_hex() { std.fmt.fmt_radix(*self as usize as u128, 16, false, f) } else if f.debug_upper_hex() { std.fmt.fmt_radix(*self as usize as u128, 16, true, f) } else { std.fmt.fmt_u64(*self as u64, f) }
+    }
 }
 impl std.clone.Clone for usize {
     fn clone(&self) -> usize { *self }

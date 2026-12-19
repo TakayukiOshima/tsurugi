@@ -1,0 +1,4 @@
+got [1, 2, 3, 4, 5, 6, 7]
+rendezvous: no receiver
+rendezvous 55 55
+[exit 0]

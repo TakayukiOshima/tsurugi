@@ -51,7 +51,9 @@ for t, (lo, hi) in INTS.items():
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ {fmt} }}
 }}
 impl std.fmt.Debug for {t} {{
-    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ {fmt} }}
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{
+        if f.debug_lower_hex() {{ std.fmt.fmt_radix(*self as {ut} as u128, 16, false, f) }} else if f.debug_upper_hex() {{ std.fmt.fmt_radix(*self as {ut} as u128, 16, true, f) }} else {{ {fmt} }}
+    }}
 }}
 impl std.clone.Clone for {t} {{
     fn clone(&self) -> {t} {{ *self }}

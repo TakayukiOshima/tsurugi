@@ -24,6 +24,9 @@ const FLAG_HAS_PREC: u32 = 16
 const ALIGN_SHIFT: u32 = 5
 const FLAG_NUMERIC: u32 = 128
 const FLAG_PRETTY: u32 = 256
+const FLAG_MINUS: u32 = 512
+const FLAG_DEBUG_LOWER_HEX: u32 = 1024
+const FLAG_DEBUG_UPPER_HEX: u32 = 2048
 
 /// 揃え（`{:<}`・`{:^}`・`{:>}`）
 @derive(Debug, Clone, Copy, Eq)
@@ -74,6 +77,12 @@ impl Formatter {
     pub fn alternate(&self) -> bool { self.flags & FLAG_ALT != 0 }
     /// `0` フラグ：符号・接頭辞の後ろを 0 で埋める
     pub fn sign_aware_zero_pad(&self) -> bool { self.flags & FLAG_ZERO != 0 }
+    /// `-` フラグ。標準の実装は使わない（書式の実装が独自に使える）
+    pub fn sign_minus(&self) -> bool { self.flags & FLAG_MINUS != 0 }
+    /// `{:x?}`：Debug の中の整数を小文字の16進で書く
+    pub fn debug_lower_hex(&self) -> bool { self.flags & FLAG_DEBUG_LOWER_HEX != 0 }
+    /// `{:X?}`：Debug の中の整数を大文字の16進で書く
+    pub fn debug_upper_hex(&self) -> bool { self.flags & FLAG_DEBUG_UPPER_HEX != 0 }
 
     /// 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
     pub fn pad(&mut self, s: &str) -> Result {

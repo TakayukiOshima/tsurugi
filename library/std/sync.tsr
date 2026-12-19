@@ -3,7 +3,8 @@
 //! - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照
 //! - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる
 //! - `Condvar`：条件が成り立つまで Mutex を手放して待つ
-//! - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）
+//! - `RwLock[T]`：複数の読み手か1つの書き手に中身へのアクセスを与えるロック
+//! - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）。`sync_channel(n)` は容量に上限のある通路（`SyncSender`）
 
 use std.atomic.{AtomicU32, AtomicU64, Ordering, fence}
 use std.cell.UnsafeCell
@@ -345,6 +346,157 @@ impl Default for Condvar {
     fn default() -> Condvar { Condvar.new() }
 }
 
+// ---- RwLock ----
+
+/// 状態の上位2ビット：書き手がロック中・書き手が待っている。残りは読み手の数
+const RW_WRITER: u32 = 2147483648
+const RW_WAITING: u32 = 1073741824
+const RW_READERS: u32 = 1073741823
+
+/// 複数の読み手か、1つの書き手に中身へのアクセスを与えるロック。
+/// 書き手が待っている間は新しい読み手を入れないので、読み手が絶えなくても書き手は飢えない。
+/// 同じスレッドで読みロックを持ったまま書きロックを取ると、永久に待つ（デッドロック）
+pub struct RwLock[T] {
+    state: AtomicU32
+    value: UnsafeCell[T]
+}
+
+// SAFETY: 読み手は複数のスレッドから &T を得るので、共有には T: Share も要る
+unsafe impl[T: Send] Send for RwLock[T] {}
+unsafe impl[T: Send + Share] Share for RwLock[T] {}
+
+/// `RwLock.read` が返す読みロックの保持
+pub struct RwLockReadGuard['a, T] {
+    l: &'a RwLock[T]
+}
+
+/// `RwLock.write` が返す書きロックの保持
+pub struct RwLockWriteGuard['a, T] {
+    l: &'a RwLock[T]
+}
+
+unsafe impl['a, T: Share] Send for RwLockReadGuard['a, T] {}
+unsafe impl['a, T: Share] Share for RwLockReadGuard['a, T] {}
+unsafe impl['a, T: Send] Send for RwLockWriteGuard['a, T] {}
+unsafe impl['a, T: Share] Share for RwLockWriteGuard['a, T] {}
+
+impl[T] RwLock[T] {
+    pub fn new(v: T) -> RwLock[T] { RwLock { state: AtomicU32.new(0), value: UnsafeCell.new(v) } }
+
+    /// 読みロックを取る。書き手が持っているか待っていれば、外れるまで待つ
+    pub fn read['a](&'a self) -> RwLockReadGuard['a, T] {
+        loop {
+            let s = self.state.load(Ordering.Relaxed)
+            if s & (RW_WRITER | RW_WAITING) == 0 && s & RW_READERS != RW_READERS {
+                if self.state.compare_exchange(s, s + 1, Ordering.Acquire).is_ok() {
+                    return RwLockReadGuard { l: self }
+                }
+            } else {
+                // SAFETY: state は self が生きている間有効な u32
+                unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), s) }
+            }
+        }
+    }
+
+    /// 読みロックが取れれば取る
+    pub fn try_read['a](&'a self) -> Option[RwLockReadGuard['a, T]] {
+        let s = self.state.load(Ordering.Relaxed)
+        if s & (RW_WRITER | RW_WAITING) == 0 && s & RW_READERS != RW_READERS && self.state.compare_exchange(s, s + 1, Ordering.Acquire).is_ok() {
+            return Some(RwLockReadGuard { l: self })
+        }
+        None
+    }
+
+    /// 書きロックを取る。読み手か書き手がいれば、いなくなるまで待つ
+    pub fn write['a](&'a self) -> RwLockWriteGuard['a, T] {
+        loop {
+            let s = self.state.load(Ordering.Relaxed)
+            if s & !RW_WAITING == 0 {
+                // 待っていた他の書き手は、外したときにすべて起こされているので、待ちの印は消してよい
+                if self.state.compare_exchange(s, RW_WRITER, Ordering.Acquire).is_ok() {
+                    return RwLockWriteGuard { l: self }
+                }
+            } else if s & RW_WAITING == 0 {
+                let _ = self.state.compare_exchange(s, s | RW_WAITING, Ordering.Relaxed)
+            } else {
+                // SAFETY: 同上
+                unsafe { std.sys.tsr_futex_wait(self.state.as_ptr(), s) }
+            }
+        }
+    }
+
+    /// 書きロックが取れれば取る
+    pub fn try_write['a](&'a self) -> Option[RwLockWriteGuard['a, T]] {
+        match self.state.compare_exchange(0, RW_WRITER, Ordering.Acquire) {
+            Ok(_) => Some(RwLockWriteGuard { l: self })
+            Err(_) => None
+        }
+    }
+
+    fn read_unlock(&self) {
+        let s = self.state.fetch_sub(1, Ordering.Release)
+        if s & RW_READERS == 1 && s & RW_WAITING != 0 {
+            // SAFETY: 同上
+            unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 4294967295) }
+        }
+    }
+
+    fn write_unlock(&self) {
+        self.state.swap(0, Ordering.Release)
+        // 書き手が持っている間に待ち始めた読み手は待ちの印を立てないので、いつもすべてを起こす
+        // SAFETY: 同上
+        unsafe { std.sys.tsr_futex_wake(self.state.as_ptr(), 4294967295) }
+    }
+
+    /// `&mut self` は一意なので、ロックせずに可変参照を返せる
+    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }
+    pub fn into_inner(self) -> T { self.value.into_inner() }
+}
+
+impl[T: Default] Default for RwLock[T] {
+    fn default() -> RwLock[T] { RwLock.new(Default.default()) }
+}
+
+impl[T: std.fmt.Debug] std.fmt.Debug for RwLock[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self.try_read() {
+            Some(g) => {
+                f.write_str("RwLock { data: ")?
+                std.fmt.Debug.fmt(&*g, f)?
+                f.write_str(" }")
+            }
+            None => f.write_str("RwLock { data: <locked> }")
+        }
+    }
+}
+
+impl['a, T] std.ops.Deref for RwLockReadGuard['a, T] {
+    type Target = T
+    // SAFETY: 読みロックの間は書き手がいない
+    fn deref(&self) -> &T { unsafe { &*self.l.value.get() } }
+}
+impl['a, T] Drop for RwLockReadGuard['a, T] {
+    fn drop(&mut self) { self.l.read_unlock() }
+}
+impl['a, T] std.ops.Deref for RwLockWriteGuard['a, T] {
+    type Target = T
+    // SAFETY: 書きロックの間はこのスレッドだけが中身に触れる
+    fn deref(&self) -> &T { unsafe { &*self.l.value.get() } }
+}
+impl['a, T] std.ops.DerefMut for RwLockWriteGuard['a, T] {
+    // SAFETY: 同上
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.l.value.get() } }
+}
+impl['a, T] Drop for RwLockWriteGuard['a, T] {
+    fn drop(&mut self) { self.l.write_unlock() }
+}
+impl['a, T: std.fmt.Debug] std.fmt.Debug for RwLockReadGuard['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&**self, f) }
+}
+impl['a, T: std.fmt.Debug] std.fmt.Debug for RwLockWriteGuard['a, T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { std.fmt.Debug.fmt(&**self, f) }
+}
+
 // ---- channel ----
 
 /// 送られて、まだ受け取られていない値（2つのスタックで作る待ち行列）
@@ -355,11 +507,18 @@ struct Queue[T] {
     back: Vec[T]
     senders: usize
     receiver_alive: bool
+    /// 容量（`channel` は上限なし、`sync_channel(0)` は 0：受け手が待っているときだけ渡す）
+    cap: usize
+    /// recv で待っている受け手の数
+    recv_waiting: usize
 }
 
 struct Chan[T] {
     q: Mutex[Queue[T]]
+    /// 値が来た・送り手がいなくなった
     ready: Condvar
+    /// 空きができた・受け手が待ち始めた・受け手がいなくなった（`SyncSender` が待つ）
+    space: Condvar
 }
 
 /// 値を送る側。複製して複数のスレッドから送れる。すべての Sender が drop されると、受け手の `recv` は Err を返す
@@ -370,6 +529,37 @@ pub struct Sender[T] {
 /// 値を受け取る側
 pub struct Receiver[T] {
     chan: Arc[Chan[T]]
+}
+
+/// 容量に上限のある通路の送り手（`sync_channel`）。容量がいっぱいなら `send` は空くまで待つ。
+/// 複製して複数のスレッドから送れる
+pub struct SyncSender[T] {
+    chan: Arc[Chan[T]]
+}
+
+/// `SyncSender.try_send` が送れなかった理由。送ろうとした値を返す
+pub enum TrySendError[T] {
+    /// 容量がいっぱい（容量 0 なら、待っている受け手がいない）
+    Full(T)
+    /// 受け手が drop されている
+    Disconnected(T)
+}
+
+impl[T] std.fmt.Debug for TrySendError[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            TrySendError.Full(_) => f.write_str("Full(..)")
+            TrySendError.Disconnected(_) => f.write_str("Disconnected(..)")
+        }
+    }
+}
+impl[T] std.fmt.Display for TrySendError[T] {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            TrySendError.Full(_) => f.write_str("sending on a full channel")
+            TrySendError.Disconnected(_) => f.write_str("sending on a closed channel")
+        }
+    }
 }
 
 /// 受け手が drop されていて送れなかった。送ろうとした値を返す
@@ -402,9 +592,64 @@ impl std.fmt.Display for RecvError {
 
 /// 送り手と受け手の組を作る。送った値は送った順に受け取られる（送り手ごと）。容量の上限はない
 pub fn channel[T]() -> (Sender[T], Receiver[T]) {
-    let q = Queue { front: Vec.new(), back: Vec.new(), senders: 1, receiver_alive: true }
-    let chan = Arc.new(Chan { q: Mutex.new(q), ready: Condvar.new() })
+    let chan = new_chan(usize.MAX)
     (Sender { chan: chan.clone() }, Receiver { chan: chan })
+}
+
+/// 容量 cap の通路を作る。受け取られていない値が cap 個あると、`send` は受け手が取り出すまで待つ。
+/// cap が 0 なら、受け手が `recv` で待っているときにだけ値を渡す（待ち合わせ）
+pub fn sync_channel[T](cap: usize) -> (SyncSender[T], Receiver[T]) {
+    let chan = new_chan(cap)
+    (SyncSender { chan: chan.clone() }, Receiver { chan: chan })
+}
+
+fn new_chan[T](cap: usize) -> Arc[Chan[T]] {
+    let q = Queue { front: Vec.new(), back: Vec.new(), senders: 1, receiver_alive: true, cap: cap, recv_waiting: 0 }
+    Arc.new(Chan { q: Mutex.new(q), ready: Condvar.new(), space: Condvar.new() })
+}
+
+impl[T] SyncSender[T] {
+    /// 値を送る。容量がいっぱいなら空くまで待つ。受け手が drop されていれば Err で値を返す
+    pub fn send(&self, v: T) -> Result[(), SendError[T]] {
+        let mut q = self.chan.q.lock()
+        loop {
+            if !q.receiver_alive { return Err(SendError { value: v }) }
+            if q.has_room() { break }
+            q = self.chan.space.wait(q)
+        }
+        q.back.push(v)
+        std.mem.drop(q)
+        self.chan.ready.notify_one()
+        Ok(())
+    }
+
+    /// 待たずに送る。容量がいっぱいか受け手がいなければ Err で値を返す
+    pub fn try_send(&self, v: T) -> Result[(), TrySendError[T]] {
+        let mut q = self.chan.q.lock()
+        if !q.receiver_alive { return Err(TrySendError.Disconnected(v)) }
+        if !q.has_room() { return Err(TrySendError.Full(v)) }
+        q.back.push(v)
+        std.mem.drop(q)
+        self.chan.ready.notify_one()
+        Ok(())
+    }
+}
+
+impl[T] Clone for SyncSender[T] {
+    fn clone(&self) -> SyncSender[T] {
+        self.chan.q.lock().senders += 1
+        SyncSender { chan: self.chan.clone() }
+    }
+}
+
+impl[T] Drop for SyncSender[T] {
+    fn drop(&mut self) {
+        let mut q = self.chan.q.lock()
+        q.senders -= 1
+        let last = q.senders == 0
+        std.mem.drop(q)
+        if last { self.chan.ready.notify_all() }
+    }
 }
 
 impl[T] Sender[T] {
@@ -437,6 +682,13 @@ impl[T] Drop for Sender[T] {
 }
 
 impl[T] Queue[T] {
+    fn len(&self) -> usize { self.front.len() + self.back.len() }
+
+    /// もう1つ値を置けるか（容量 0 なら、待っている受け手の数より少なければ置ける）
+    fn has_room(&self) -> bool {
+        if self.cap == 0 { self.len() < self.recv_waiting } else { self.len() < self.cap }
+    }
+
     fn pop(&mut self) -> Option[T] {
         if self.front.is_empty() {
             while let Some(v) = self.back.pop() { self.front.push(v) }
@@ -449,9 +701,25 @@ impl[T] Receiver[T] {
     /// 値が来るまで待って受け取る。すべての送り手が drop されていて、残っている値もなければ Err
     pub fn recv(&self) -> Result[T, RecvError] {
         let mut q = self.chan.q.lock()
+        let bounded = q.cap != usize.MAX
+        let mut waiting = false
         loop {
-            if let Some(v) = q.pop() { return Ok(v) }
-            if q.senders == 0 { return Err(RecvError {}) }
+            if let Some(v) = q.pop() {
+                if waiting { q.recv_waiting -= 1 }
+                std.mem.drop(q)
+                if bounded { self.chan.space.notify_all() }
+                return Ok(v)
+            }
+            if q.senders == 0 {
+                if waiting { q.recv_waiting -= 1 }
+                return Err(RecvError {})
+            }
+            if !waiting && bounded {
+                // 容量 0 の送り手は、待っている受け手がいるときだけ値を置く
+                waiting = true
+                q.recv_waiting += 1
+                if q.cap == 0 { self.chan.space.notify_all() }
+            }
             q = self.chan.ready.wait(q)
         }
     }
@@ -459,7 +727,12 @@ impl[T] Receiver[T] {
     pub fn try_recv(&self) -> Result[T, TryRecvError] {
         let mut q = self.chan.q.lock()
         match q.pop() {
-            Some(v) => Ok(v)
+            Some(v) => {
+                let bounded = q.cap != usize.MAX
+                std.mem.drop(q)
+                if bounded { self.chan.space.notify_all() }
+                Ok(v)
+            }
             None => if q.senders == 0 { Err(TryRecvError.Disconnected) } else { Err(TryRecvError.Empty) }
         }
     }
@@ -474,6 +747,9 @@ impl[T] Drop for Receiver[T] {
         // 受け取られなかった値はここで drop する
         q.front.clear()
         q.back.clear()
+        std.mem.drop(q)
+        // 空きを待っている送り手に、受け手がいなくなったことを知らせる
+        self.chan.space.notify_all()
     }
 }
 

@@ -1,0 +1,14 @@
+hello, pi! 1    42
+s "s" 7
+[a, ff, ffffffff] P { x: FF, y: 10 }
+P {
+    x: 0xff,
+    y: 0x10,
+}
+(
+    0x1,
+    0x2,
+)
+[    3] [-3]
+      ff|
+[exit 0]

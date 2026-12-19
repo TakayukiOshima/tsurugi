@@ -1,0 +1,35 @@
+// backends: native
+// The interpreter runs threads one at a time, so a sender blocked on a full channel cannot be resumed there
+use std.sync.{sync_channel, TrySendError}
+use std.thread
+
+fn main() {
+    let (tx, rx) = sync_channel(2)
+    tx.send(1).unwrap()
+    tx.send(2).unwrap()
+    let tx2 = tx.clone()
+    let h = thread.spawn(move || {
+        for i in 3..8 { tx2.send(i).unwrap() }
+    })
+    std.mem.drop(tx)
+    let mut got = Vec.new()
+    for v in rx { got.push(v) }
+    h.join()
+    println("got {:?}", got)
+
+    // rendezvous
+    let (tx, rx) = sync_channel(0)
+    match tx.try_send(1) {
+        Err(TrySendError.Full(_)) => println("rendezvous: no receiver")
+        _ => println("unexpected")
+    }
+    let h = thread.spawn(move || {
+        let mut sum = 0
+        for i in 1..=10 { tx.send(i).unwrap(); sum += i }
+        sum
+    })
+    let mut total = 0
+    for v in rx { total += v }
+    println("rendezvous {} {}", total, h.join())
+
+}
