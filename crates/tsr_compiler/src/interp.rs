@@ -334,6 +334,10 @@ impl<'a> Interp<'a> {
             let p = self.fn_ptr(m);
             v.push(ptr_bytes(p));
         }
+        for sup in self.tcx.vtable_supers(concrete, dyn_ty) {
+            let id = self.vtable(concrete, &sup);
+            v.push(Bytes::from_u128(id as u128, 8));
+        }
         self.vtables.push(v);
         self.vtable_ids.insert(key, self.vtables.len() - 1);
         VTABLE_BASE + (self.vtables.len() - 1) as u64
@@ -1132,6 +1136,15 @@ impl<'a> Interp<'a> {
         let tl = self.layout(to);
         match kind {
             CastKind::Unsize => {
+                // dyn Sub → dyn Super：vtable を上位トレイトの欄から読んだものに替える
+                if let Some(slot) = self.tcx.dyn_upcast_slot(&from, to) {
+                    let meta = u64::from_le_bytes(v.data[8..16].try_into().unwrap());
+                    let entry = meta.checked_sub(VTABLE_BASE).and_then(|i| self.vtables.get(i as usize)).and_then(|t| t.get(slot as usize)).cloned();
+                    let Some(e) = entry else { return self.err("use of an invalid trait object (bad vtable pointer)", span) };
+                    let mut out = v.clone();
+                    out.data[8..16].copy_from_slice(&e.data[0..8]);
+                    return Ok(out);
+                }
                 if let Some((concrete, dyn_ty)) = self.tcx.dyn_unsize_pointees(&from, to) {
                     let vt = self.vtable(&concrete, &dyn_ty);
                     return Ok(self.fat(v.ptr(0), vt));

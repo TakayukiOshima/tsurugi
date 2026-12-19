@@ -97,6 +97,10 @@ pub fn doc(f: &Flags) -> ExitCode {
         if matches!(def.kind, DefKind::Mod | DefKind::Impl | DefKind::Variant | DefKind::AssocTy) {
             continue;
         }
+        // 関数本体の中の項目（§3.1）は文書にしない
+        if tcx.mods.get(&def.module).map(|m| m.block).unwrap_or(false) {
+            continue;
+        }
         if def.name.starts_with('_') || (!def.span.is_dummy() && tcx.sm.file(def.span.file).path.starts_with("<derive")) {
             continue;
         }

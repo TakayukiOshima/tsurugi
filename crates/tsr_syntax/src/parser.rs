@@ -1224,7 +1224,8 @@ impl<'a> Parser<'a> {
             let t = self.bump();
             return Ok(GenericArg::Lifetime(Ident { name: self.text_of(t)[1..].to_string(), span: t.span }));
         }
-        if matches!(self.peek(), K::Int | K::LBrace | K::Minus) {
+        // 値引数：整数・`bool`・`char` のリテラル、`{ 式 }`（§8.1）
+        if matches!(self.peek(), K::Int | K::LBrace | K::Minus | K::KwTrue | K::KwFalse | K::Char) {
             let e = self.unary()?;
             return Ok(GenericArg::Const(e));
         }

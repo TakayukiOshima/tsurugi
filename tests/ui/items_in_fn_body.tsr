@@ -1,0 +1,14 @@
+fn outer[T](t: T) -> i32 {
+    let local = 3
+    fn inner() -> i32 { local }
+    fn gen(x: T) -> i32 { 1 }
+    inner()
+}
+
+fn main() {
+    {
+        fn hidden() {}
+    }
+    hidden()
+    println("{}", outer(1))
+}

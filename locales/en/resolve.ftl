@@ -23,7 +23,6 @@ resolve-not-a-struct = expected a struct or a struct-like enum variant
 resolve-type-as-value = expected a value, found type `{ $name }`
 resolve-module-as-value = expected a value, found module `{ $name }`
 resolve-trait-as-value = expected a value, found trait `{ $name }`
-resolve-nested-item = items nested inside function bodies are not supported in v0.1; move this item to module level
 resolve-private = `{ $name }` is private
 resolve-private-field = field `{ $name }` of `{ $ty }` is private
 internal-missing-lang = internal error: the standard library does not define `{ $name }`

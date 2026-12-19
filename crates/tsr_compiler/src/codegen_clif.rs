@@ -291,7 +291,8 @@ impl<'a> ClifGen<'a> {
         let methods = self.tcx.vtable_methods(concrete, dyn_ty);
         let l = self.layout(concrete);
         let n = crate::dynobj::VT_METHODS as usize + methods.len();
-        let mut bytes = vec![0u8; n * 8];
+        let supers = self.tcx.vtable_supers(concrete, dyn_ty);
+        let mut bytes = vec![0u8; (n + supers.len()) * 8];
         bytes[8..16].copy_from_slice(&l.size.to_le_bytes());
         bytes[16..24].copy_from_slice(&l.align.max(1).to_le_bytes());
         let mut desc = DataDescription::new();
@@ -304,6 +305,11 @@ impl<'a> ClifGen<'a> {
             let f = self.inst_func(m);
             let fr = self.module.declare_func_in_data(f, &mut desc);
             desc.write_function_addr(((crate::dynobj::VT_METHODS as usize + i) * 8) as u32, fr);
+        }
+        for (k, sup) in supers.iter().enumerate() {
+            let sd = self.vtable_data(concrete, sup);
+            let gv = self.module.declare_data_in_data(sd, &mut desc);
+            desc.write_data_addr(((n + k) * 8) as u32, gv, 0);
         }
         self.module.define_data(id, &desc).unwrap();
         id
@@ -1317,6 +1323,17 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         let v = self.operand(o);
         match kind {
             CastKind::Unsize => {
+                // dyn Sub → dyn Super：vtable を上位トレイトの欄から読んだものに替える
+                if let Some(slot) = self.tcx().dyn_upcast_slot(&from, to) {
+                    if let V::Mem(p) = v {
+                        let data = self.load(Prim::Ptr, p, 0);
+                        let vt = self.load(Prim::Ptr, p, 8);
+                        let nvt = self.load(Prim::Ptr, vt, (slot * 8) as i32);
+                        self.store(data, dst.ptr, 0);
+                        self.store(nvt, dst.ptr, 8);
+                    }
+                    return;
+                }
                 let ptr = self.scalar(v, Prim::Ptr);
                 // トレイトオブジェクトへ：vtable のアドレスを付ける
                 if let Some((concrete, dyn_ty)) = self.tcx().dyn_unsize_pointees(&from, to) {

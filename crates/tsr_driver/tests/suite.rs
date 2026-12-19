@@ -494,6 +494,11 @@ fn incremental_borrowck() {
     assert!(r5 > 0 && c5 >= 1 && c5 < c1, "{}", t5);
     let exe = dir.join("target/debug/bck_demo");
     assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), "4 1\n");
+    // 本体の中に項目を足す：定義の番号がずれるので、すべて検査し直す
+    std::fs::write(dir.join("src/main.tsr"), main(&format!("    fn local_one() -> i64 {{ 1 }}\n{}    println(\"{{}}\", local_one())\n", ok))).unwrap();
+    let (s5b, t5b) = build();
+    assert!(s5b, "{}", t5b);
+    assert_eq!(stat(&t5b).0, 0, "{}", t5b);
     // 関数の形（本体の外）を変える：すべて検査し直す
     std::fs::write(dir.join("src/util.tsr"), lib("") + "\npub fn three() -> i64 {\n    3\n}\n").unwrap();
     let (s6, t6) = build();

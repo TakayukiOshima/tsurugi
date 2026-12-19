@@ -1,0 +1,57 @@
+use std.fmt.Display
+
+const SCALE: i64 = 10
+
+fn helper() -> i64 { 1 }
+
+fn main() {
+    let x = 5
+    @derive(Debug, Clone)
+    struct Point { x: i64, y: i64 }
+
+    impl Point {
+        fn sum(&self) -> i64 { self.x + self.y + helper() }
+    }
+
+    fn twice(p: Point) -> Point { Point { x: p.x * 2, y: p.y * SCALE } }
+
+    enum Shape { Dot, Line(i64) }
+
+    trait Describe { fn describe(&self) -> String }
+    impl Describe for Shape {
+        fn describe(&self) -> String {
+            match self {
+                Shape.Dot => String.from("dot")
+                Shape.Line(n) => format("line {}", n)
+            }
+        }
+    }
+
+    const LIMIT: usize = 3
+    let p = twice(Point { x, y: 2 })
+    println("{:?} {}", p, p.sum())
+    println("{} {}", Shape.Dot.describe(), Shape.Line(LIMIT as i64).describe())
+    let v: Vec[Point] = Vec.from([p.clone(), p])
+    println("{}", v.len())
+    {
+        // shadow in an inner block
+        fn helper() -> i64 { 100 }
+        println("inner {}", helper())
+    }
+    println("outer {}", helper())
+    for i in 0..2 {
+        fn sq(n: i64) -> i64 { n * n }
+        println("sq {}", sq(i + 2))
+    }
+    let f = |a: i64| {
+        fn inc(n: i64) -> i64 { n + 1 }
+        inc(a)
+    }
+    println("closure {}", f(41))
+    println("generic {}", show(3))
+}
+
+fn show[T: Display](t: T) -> String {
+    fn wrap(s: String) -> String { format("<{}>", s) }
+    wrap(format("{}", t))
+}

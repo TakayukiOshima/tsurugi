@@ -116,7 +116,7 @@ FieldPat    = Ident ":" Pattern | [ "mut" ] Ident ;
 Block       = "{" { Sep } { Stmt } [ Expr ] { Sep } "}" ;
 Stmt        = "let" Pattern [ ":" Type ] [ "=" Expr ] StmtEnd
             | "let" Pattern [ ":" Type ] "=" Expr "else" Block StmtEnd   (* let … else、§6.1 *)
-            | Item                                     (* v0.1 では E1010 *)
+            | Item                                     (* ブロックの中の項目（§3.1） *)
             | Expr AssignOp Expr StmtEnd
             | Expr StmtEnd ;
 StmtEnd     = ";" | NL | (* 直後が "}" *) ;

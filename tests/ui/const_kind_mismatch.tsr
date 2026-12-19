@@ -1,0 +1,9 @@
+struct Flag[comptime B: bool] {}
+struct M[comptime N: usize] {}
+fn pick[comptime C: char]() -> char { C }
+
+fn main() {
+    let d = M[true] {}
+    let e = pick[5]()
+    let f = Flag['y'] {}
+}

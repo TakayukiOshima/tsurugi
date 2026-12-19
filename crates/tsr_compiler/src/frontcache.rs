@@ -210,12 +210,23 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
         )
         .as_bytes(),
     );
-    // ファイルごとの関数本体の範囲（`{` で始まり `}` で終わるものだけ。生成した項目の位置は除かない）
+    // 定義の表（DefId の振り方）：ブロックの中の項目（§3.1）を足すと番号がずれる
+    let mut dh = std::collections::hash_map::DefaultHasher::new();
+    for def in &tcx.defs {
+        std::hash::Hash::hash(&(def.kind as u8, &def.name, def.module.0, def.parent.map(|p| p.0)), &mut dh);
+    }
+    h.update(format!("defs {} {};", tcx.defs.len(), std::hash::Hasher::finish(&dh)).as_bytes());
+    // ファイルごとの関数本体の範囲（`{` で始まり `}` で終わるものだけ。生成した項目の位置は除かない）。
+    // 中に項目を書いた本体は除かない（項目のシグネチャが本体の外の情報になるため）
+    let block_spans: Vec<tsr_diag::Span> = tcx.block_mods.keys().copied().collect();
     let mut ranges: Vec<Vec<(usize, usize)>> = vec![vec![]; tcx.sm.files.len()];
     for def in &tcx.defs {
         if let DefAst::Fn(f) = &def.ast {
             if let Some(b) = &f.body {
                 let sp = b.span;
+                if block_spans.iter().any(|s| s.file == sp.file && s.lo >= sp.lo && s.hi <= sp.hi) {
+                    continue;
+                }
                 let Some(sf) = tcx.sm.files.get(sp.file as usize) else { continue };
                 let (lo, hi) = (sp.lo as usize, sp.hi as usize);
                 let t = sf.text.as_bytes();

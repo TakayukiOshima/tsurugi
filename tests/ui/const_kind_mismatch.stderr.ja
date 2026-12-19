@@ -1,0 +1,46 @@
+warning[W0001]: 変数 `d` は使われていません
+ --> const_kind_mismatch.tsr:6:9
+  |
+6 |     let d = M[true] {}
+  |         ^ 
+  |
+  = 修正案: 意図的であれば名前の先頭に `_` を付けてください: `_d`
+
+error[E2001]: 型が一致しません: `usize` が必要ですが `bool` です
+ --> const_kind_mismatch.tsr:6:15
+  |
+6 |     let d = M[true] {}
+  |               ^^^^ 
+  |
+
+warning[W0001]: 変数 `e` は使われていません
+ --> const_kind_mismatch.tsr:7:9
+  |
+7 |     let e = pick[5]()
+  |         ^ 
+  |
+  = 修正案: 意図的であれば名前の先頭に `_` を付けてください: `_e`
+
+error[E2001]: 型が一致しません: `char` が必要ですが `{integer}` です
+ --> const_kind_mismatch.tsr:7:13
+  |
+7 |     let e = pick[5]()
+  |             ^^^^^^^ 
+  |
+
+warning[W0001]: 変数 `f` は使われていません
+ --> const_kind_mismatch.tsr:8:9
+  |
+8 |     let f = Flag['y'] {}
+  |         ^ 
+  |
+  = 修正案: 意図的であれば名前の先頭に `_` を付けてください: `_f`
+
+error[E2001]: 型が一致しません: `bool` が必要ですが `char` です
+ --> const_kind_mismatch.tsr:8:18
+  |
+8 |     let f = Flag['y'] {}
+  |                  ^^^ 
+  |
+
+3 件のエラーのためコンパイルを中止しました

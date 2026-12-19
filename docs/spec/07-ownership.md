@@ -337,6 +337,7 @@ fn main() {
 1. `m.lock()` はロックを取り（他のスレッドが持っていれば待ち）、`MutexGuard['a, T]` を返す。ガードは `Deref`・`DerefMut` を実装し、drop されるとロックが外れる。ガードは `Mutex` より長く生存できない（E3003）。`try_lock()` は待たずに `Option` を返す。
 2. 同じスレッドで2回ロックするとデッドロックする。ロック中のパニックはプロセスを終えるため、ロックの「毒」状態はない。
 3. `std.sync.Condvar` は、条件が成り立つまでロックを手放して待つ。`cv.wait(guard)` はロックを外して通知を待ち、取り直したガードを返す（通知がなくても戻りうる）。`cv.wait_while(guard, f)` は `f(&mut 中身)` が true の間待つ。`notify_one()`・`notify_all()` で起こす。
+4. `std.sync.RwLock[T]` は、複数の読み手か1つの書き手にアクセスを与えるロックで、`T: Send` なら `Send`、`T: Send + Share` なら `Share` である。`l.read()` は `RwLockReadGuard`（`Deref`）を、`l.write()` は `RwLockWriteGuard`（`Deref`・`DerefMut`）を返し、`try_read()`・`try_write()` は待たずに `Option` を返す。書き手が待っている間は新しい読み手を入れない（書き手は飢えない）。読みロックを持ったまま同じスレッドで書きロックを取るとデッドロックする。`get_mut()`・`into_inner()` はロックせずに中身を返す。
 
 **条項 7.12.7（チャネル）**：`std.sync.channel[T]()` は送り手 `Sender[T]` と受け手 `Receiver[T]` の組を返す。`Sender` は複製でき、複数のスレッドから送れる。
 
@@ -344,6 +345,7 @@ fn main() {
 2. `rx.recv()` は値が来るまで待って受け取る。すべての送り手が drop され、残りの値もなければ `Err(RecvError)` を返す。`try_recv()` は待たずに `Result[T, TryRecvError]` を返す。
 3. 1つの送り手が送った値は送った順に受け取られる。`for v in rx`・`rx.iter()` は、すべての送り手が drop されるまで値を順に返す。
 4. 仕事（クロージャ）を別のスレッドへ送るには `Box[dyn FnOnce() + Send]`（§8.10.6）を値として送る。`+ Send` がなければ Box は `Send` でなく、チャネルを別のスレッドへ渡せない（E2020）。
+5. 容量に上限のあるチャネル：`std.sync.sync_channel[T](n)` は `SyncSender[T]` と `Receiver[T]` の組を返す。受け取られていない値が n 個あると、`tx.send(v)` は受け手が取り出すまで待つ。`tx.try_send(v)` は待たずに、いっぱいなら `Err(TrySendError.Full(v))`、受け手がいなければ `Err(TrySendError.Disconnected(v))` を返す。n が 0 なら、受け手が `recv` で待っているときにだけ値を渡す（待ち合わせ）。受け手が drop されると、待っている送り手は `Err(SendError { value })` で戻る。
 
 ```tsurugi
 use std.sync.{Arc, Mutex, channel}
@@ -444,7 +446,7 @@ fn main() {
 }
 ```
 
-> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。`RwLock`・容量に上限のあるチャネルは未実装である。
+> **[v1.0 実装]** スレッドは OS のスレッド（pthread）で、`Mutex`・`Condvar` は Linux の futex で待つ（他の OS では譲りながら待つ）。MIR インタプリタ（`tsr run --interp`、コンパイル時実行）はスレッドを**協調的に**動かす：`spawn` したスレッドは、`join`・待機・`sleep`・`yield_now` のときに1つずつ最後まで実行される。そのため、2つのスレッドが互いを待ち合う処理（ランデブー）はインタプリタではデッドロックとして報告される。コンパイル時実行（§10）ではスレッドを作れない。容量に上限のあるチャネルで、送り手がいっぱいのチャネルを待つ処理もインタプリタではデッドロックとして報告される。
 
 ## 7.13 非同期処理と構造化並行性
 

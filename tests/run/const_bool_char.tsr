@@ -1,0 +1,37 @@
+struct Flag[comptime B: bool] {}
+impl[comptime B: bool] Flag[B] {
+    fn on(&self) -> bool { B }
+    fn label(&self) -> &str { if B { "on" } else { "off" } }
+}
+impl Flag[true] {
+    fn only_on(&self) -> i32 { 1 }
+}
+
+struct Sep[comptime C: char] {}
+impl[comptime C: char] Sep[C] {
+    fn join(&self, a: &str, b: &str) -> String { format("{}{}{}", a, C, b) }
+}
+
+fn pick[comptime C: char]() -> char { C }
+fn neg[comptime B: bool]() -> bool { !B }
+fn count[comptime B: bool](xs: &[]i32) -> usize {
+    let mut n = 0usize
+    for x in xs {
+        if (*x > 0) == B { n += 1 }
+    }
+    n
+}
+
+fn main() {
+    let f = Flag[true] {}
+    let g: Flag[false] = Flag {}
+    println("{} {} {} {}", f.on(), g.on(), f.label(), g.label())
+    println("{}", f.only_on())
+    println("{} {}", pick['x'](), pick['é']() as u32)
+    println("{} {}", neg[true](), neg[false]())
+    let v = [1, -2, 3, -4, 5]
+    println("{} {}", count[true](&v), count[false](&v))
+    let s = Sep[':'] {}
+    let t: Sep['/'] = Sep {}
+    println("{} {}", s.join("a", "b"), t.join("x", "y"))
+}

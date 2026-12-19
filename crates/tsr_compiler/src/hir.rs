@@ -53,7 +53,8 @@ pub struct Expr {
 #[derive(Clone, Debug)]
 pub enum GenericArgHir {
     Ty(Ty),
-    Const(u64),
+    /// 値と、書かれたリテラルの種類（"{integer}"・"bool"・"char"。定数の名前などは None）
+    Const(u64, Option<&'static str>),
 }
 
 #[derive(Clone, Debug)]

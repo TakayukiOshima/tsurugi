@@ -1,0 +1,10 @@
+Point { x: 10, y: 20 } 31
+dot line 3
+2
+inner 100
+outer 1
+sq 4
+sq 9
+closure 42
+generic <3>
+[exit 0]

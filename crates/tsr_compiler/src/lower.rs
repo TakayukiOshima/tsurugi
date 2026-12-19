@@ -203,7 +203,7 @@ impl<'t> Lowerer<'t> {
                         if !is_ty {
                             let e = ast::Expr { kind: ast::ExprKind::Name(p.segments[0].ident.clone()), span: t.span };
                             if let Const::Val(v) = self.tcx.lower_const_expr(&self.scope, &e) {
-                                return Some(GenericArgHir::Const(v));
+                                return Some(GenericArgHir::Const(v, None));
                             }
                         }
                     }
@@ -211,7 +211,15 @@ impl<'t> Lowerer<'t> {
                 Some(GenericArgHir::Ty(self.lower_ty(t)))
             }
             ast::GenericArg::Const(e) => match self.tcx.lower_const_expr(&self.scope, e) {
-                Const::Val(v) => Some(GenericArgHir::Const(v)),
+                Const::Val(v) => Some(GenericArgHir::Const(
+                    v,
+                    match &e.kind {
+                        ast::ExprKind::Lit(ast::Lit::Bool(_)) => Some("bool"),
+                        ast::ExprKind::Lit(ast::Lit::Char(_)) => Some("char"),
+                        ast::ExprKind::Lit(ast::Lit::Int(..)) | ast::ExprKind::Unary(ast::UnOp::Neg, _) => Some("{integer}"),
+                        _ => None,
+                    },
+                )),
                 _ => None,
             },
             ast::GenericArg::Lifetime(_) => None,
@@ -363,9 +371,10 @@ impl<'t> Lowerer<'t> {
                             };
                             substs.push(GenericArg::Ty(t));
                         }
-                        GenericParamKind::Const(_) => {
+                        GenericParamKind::Const(pty) => {
                             let c = match given.next() {
-                                Some(ast::GenericArg::Const(e)) => self.tcx.lower_const_expr(&self.scope, &e),
+                                Some(ast::GenericArg::Const(e)) if self.tcx.const_lit_fits(pty, &e) => self.tcx.lower_const_expr(&self.scope, &e),
+                                Some(ast::GenericArg::Const(_)) => Const::Error,
                                 _ => Const::Infer(u32::MAX),
                             };
                             substs.push(GenericArg::Const(c));
@@ -626,6 +635,11 @@ impl<'t> Lowerer<'t> {
     // ---------------- blocks & statements ----------------
 
     fn lower_block(&mut self, b: &ast::Block, unsafe_: bool) -> ExprId {
+        // 項目を含むブロックでは、その項目を置いたモジュールで名前を探す（§3.1）
+        let saved_module = self.scope.module;
+        if let Some(bm) = self.tcx.block_mods.get(&b.span) {
+            self.scope.module = *bm;
+        }
         self.scopes.push(vec![]);
         let mut stmts = vec![];
         for s in &b.stmts {
@@ -691,13 +705,13 @@ impl<'t> Lowerer<'t> {
                     let e = self.add(k, *span);
                     stmts.push(Stmt::Expr { expr: e, semi: true });
                 }
-                ast::Stmt::Item(it) => {
-                    self.err(Diagnostic::error("E1010", "resolve-nested-item").span(it.span));
-                }
+                // 項目は名前解決でブロックのモジュールに置いた（§3.1）
+                ast::Stmt::Item(_) => {}
             }
         }
         let tail = b.tail.as_ref().map(|e| self.lower_expr(e));
         self.scopes.pop();
+        self.scope.module = saved_module;
         if unsafe_ {
             self.tcx.unsafe_sites.borrow_mut().push((self.body.owner, b.span));
         }

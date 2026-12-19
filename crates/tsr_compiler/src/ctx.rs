@@ -129,6 +129,8 @@ pub struct ModData {
     pub file: u32,
     /// 利用者のモジュールが use で参照するモジュール（循環検出用）
     pub use_deps: Vec<(DefId, Span)>,
+    /// 関数本体のブロックに書いた項目の置き場（§3.1）。見つからない名前は親のスコープで探す
+    pub block: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +353,8 @@ pub struct Tcx {
     pub opts: Options,
     pub defs: Vec<Def>,
     pub mods: HashMap<DefId, ModData>,
+    /// 項目を含むブロック（の範囲）→ その項目を置いたブロックのモジュール
+    pub block_mods: HashMap<Span, DefId>,
     pub enum_ns: HashMap<DefId, HashMap<String, DefId>>,
     pub packages: Vec<Package>,
     pub roots: HashMap<String, DefId>,
@@ -396,6 +400,7 @@ impl Tcx {
             opts,
             defs: vec![],
             mods: HashMap::new(),
+            block_mods: HashMap::new(),
             enum_ns: HashMap::new(),
             packages: vec![],
             roots: HashMap::new(),
@@ -585,6 +590,14 @@ impl Tcx {
         self.packages.get(p as usize).map(|p| p.is_user).unwrap_or(false)
     }
     pub fn module_is_descendant(&self, m: DefId, ancestor: DefId) -> bool {
+        // ブロックの項目（§3.1）の非公開は、囲む（ブロックでない）モジュールの中から見える
+        let mut ancestor = ancestor;
+        while let Some(md) = self.mods.get(&ancestor) {
+            match md.parent {
+                Some(p) if md.block => ancestor = p,
+                _ => break,
+            }
+        }
         let mut cur = Some(m);
         while let Some(c) = cur {
             if c == ancestor {

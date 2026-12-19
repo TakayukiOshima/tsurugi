@@ -1012,7 +1012,7 @@ impl<'a> FnCtxt<'a> {
                 }
                 // &T → &dyn Tr（T: Tr）
                 if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
-                    if self.dyn_drop_autos(&a_s, &b_s) {
+                    if self.dyn_drop_autos(&a_s, &b_s) || self.dyn_upcast(&a_s, &b_s) {
                         if ms != mt {
                             self.add_adjust(e, Adjust::Deref(None));
                             self.add_adjust(e, Adjust::Borrow(*mt));
@@ -1060,7 +1060,7 @@ impl<'a> FnCtxt<'a> {
                 let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
                 let (a_s, b_s) = (self.shallow(a), self.shallow(b));
                 if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
-                    if self.dyn_drop_autos(&a_s, &b_s) {
+                    if self.dyn_drop_autos(&a_s, &b_s) || self.dyn_upcast(&a_s, &b_s) {
                         self.add_adjust(e, Adjust::DynUnsize(t.clone()));
                         return;
                     }
@@ -1602,8 +1602,20 @@ impl<'a> FnCtxt<'a> {
                     }
                     _ => GenericArg::Ty(self.inf.new_var()),
                 },
-                GenericParamKind::Const(_) => match it.next() {
-                    Some(hir::GenericArgHir::Const(v)) => GenericArg::Const(Const::Val(*v)),
+                GenericParamKind::Const(pty) => match it.next() {
+                    Some(hir::GenericArgHir::Const(v, lit)) => {
+                        // リテラルの種類と値引数の型（整数・bool・char）を照らし合わせる（§8.1）
+                        let ok = match lit {
+                            Some("bool") => matches!(pty.kind(), TyKind::Bool),
+                            Some("char") => matches!(pty.kind(), TyKind::Char),
+                            Some(_) => matches!(pty.kind(), TyKind::Int(_)),
+                            None => true,
+                        };
+                        if !ok {
+                            self.err(Diagnostic::error("E2001", "typeck-mismatch").arg("expected", self.tcx.ty_str(pty)).arg("found", lit.unwrap_or("_")).span(span));
+                        }
+                        GenericArg::Const(Const::Val(*v))
+                    }
                     _ => GenericArg::Const(self.inf.new_named_const_var(&p.name, self.tcx.def_name(d))),
                 },
             });
@@ -3050,6 +3062,29 @@ impl<'a> FnCtxt<'a> {
         }
         self.inf = probe;
         true
+    }
+
+    /// `dyn Sub` → `dyn Super`（上位トレイトへの変換。§8.10.2）。自動トレイトは減らすだけ。
+    /// 成り立てば上位トレイトの引数を単一化して true
+    fn dyn_upcast(&mut self, a: &Ty, b: &Ty) -> bool {
+        let (TyKind::Dyn(da, sa, aa), TyKind::Dyn(db, sb, ab)) = (a.kind(), b.kind()) else { return false };
+        if da == db || aa & ab != *ab || self.tcx.fn_trait_kind(*da).is_some() {
+            return false;
+        }
+        let mut all = vec![];
+        self.tcx.elaborate(&self.tcx.dyn_trait_ref(a, *da, sa), &mut all, 0);
+        for t in all.into_iter().skip(1) {
+            if t.def != *db {
+                continue;
+            }
+            let ts: Substs = t.substs.iter().skip(1).cloned().collect::<Vec<_>>().into();
+            let mut probe = self.inf.clone();
+            if probe.unify_substs(&ts, sb).is_ok() {
+                self.inf = probe;
+                return true;
+            }
+        }
+        false
     }
 
     /// クロージャ型の代入：定義元のジェネリクス（領域は消去）の後に環境のタプルを加える

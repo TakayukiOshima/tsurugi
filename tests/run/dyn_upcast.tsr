@@ -1,0 +1,54 @@
+trait Named {
+    fn name(&self) -> String
+}
+trait Greeter: Named {
+    fn greet(&self) -> String { format("hello, {}", self.name()) }
+}
+trait Loud: Greeter + std.fmt.Debug {
+    fn shout(&self) -> String { self.greet().to_uppercase() }
+}
+
+trait Holder[T] { fn get(&self) -> T }
+trait Both[T]: Holder[T] + Named {}
+
+@derive(Debug)
+struct Cat { n: i64 }
+impl Named for Cat { fn name(&self) -> String { format("cat{}", self.n) } }
+impl Greeter for Cat {}
+impl Loud for Cat {}
+impl Holder[i64] for Cat { fn get(&self) -> i64 { self.n } }
+impl Both[i64] for Cat {}
+
+struct Noisy { s: String }
+impl Drop for Noisy { fn drop(&mut self) { println("drop {}", self.s) } }
+impl Named for Noisy { fn name(&self) -> String { self.s.clone() } }
+impl Greeter for Noisy {}
+
+fn show(n: &dyn Named) -> String { n.name() }
+fn take(b: Box[dyn Named]) -> String { b.name() }
+
+fn main() {
+    let c = Cat { n: 7 }
+    let l: &dyn Loud = &c
+    println("{}", l.shout())
+    let g: &dyn Greeter = l
+    println("{}", g.greet())
+    let n: &dyn Named = g
+    println("{}", n.name())
+    println("{}", show(l))
+    let d: &dyn std.fmt.Debug = l
+    println("{:?}", d)
+    let b: &dyn Both[i64] = &c
+    let h: &dyn Holder[i64] = b
+    println("{} {}", h.get(), show(b))
+
+    let boxed: Box[dyn Greeter + Send] = Box.new(Noisy { s: String.from("box") })
+    let up: Box[dyn Named + Send] = boxed
+    println("{}", take(up))
+    let mut v: Vec[Box[dyn Greeter]] = Vec.new()
+    v.push(Box.new(Cat { n: 1 }))
+    v.push(Box.new(Noisy { s: String.from("v") }))
+    let names: Vec[Box[dyn Named]] = v.into_iter().map(|g| { let x: Box[dyn Named] = g; x }).collect()
+    for x in &names { println("{}", x.name()) }
+    println("end")
+}

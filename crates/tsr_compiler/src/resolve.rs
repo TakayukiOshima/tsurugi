@@ -164,6 +164,7 @@ impl Tcx {
                     if item.has_attr("test") || item.has_attr("bench") {
                         self.test_fns.push(d);
                     }
+                    self.collect_body_items(m, f, pkg);
                 }
                 ItemKind::Struct(s) => {
                     let d = self.mk_def(DefKind::Struct, &s.name, None, m, item, DefAst::Struct(s.clone()), pkg);
@@ -206,6 +207,7 @@ impl Tcx {
                                 let fd = self.mk_def(DefKind::AssocFn, &f.name, Some(d), m, ti, DefAst::Fn(f.clone()), pkg);
                                 self.defs[fd.0 as usize].is_pub = true;
                                 data.methods.push((f.name.name.clone(), fd));
+                                self.collect_body_items(m, f, pkg);
                             }
                             ItemKind::TypeAlias(a) => {
                                 let ad = self.mk_def(DefKind::AssocTy, &a.name, Some(d), m, ti, DefAst::TypeAlias(a.clone()), pkg);
@@ -233,6 +235,7 @@ impl Tcx {
                                 if ii.has_attr("test") {
                                     self.test_fns.push(fd);
                                 }
+                                self.collect_body_items(m, f, pkg);
                             }
                             ItemKind::TypeAlias(a) => {
                                 let ad = self.mk_def(DefKind::AssocTy, &a.name, Some(d), m, ii, DefAst::TypeAlias(a.clone()), pkg);
@@ -285,6 +288,160 @@ impl Tcx {
         }
     }
 
+    // ---------------- items in fn bodies (§3.1) ----------------
+
+    /// 関数本体のブロックに書いた項目を、ブロックごとの無名のモジュールに置く。
+    /// そのモジュールは囲むスコープ（関数のモジュールか外側のブロック）の子で、
+    /// 見つからない名前は囲むスコープで探す。外側の関数の局所変数・ジェネリクス引数は見えない
+    fn collect_body_items(&mut self, m: DefId, f: &ast::FnDecl, pkg: u32) {
+        if let Some(b) = &f.body {
+            self.walk_block_items(m, &f.name.name, b, pkg);
+        }
+    }
+
+    fn walk_block_items(&mut self, cur: DefId, fname: &str, b: &ast::Block, pkg: u32) {
+        let items: Vec<ast::Item> = b
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                ast::Stmt::Item(it) => Some(it.clone()),
+                _ => None,
+            })
+            .collect();
+        let inner = if items.is_empty() {
+            cur
+        } else {
+            let (mut path, file) = (self.mods[&cur].path.clone(), self.mods[&cur].file);
+            if !self.mods[&cur].block {
+                path.push(fname.to_string());
+            }
+            let bm = self.new_module(Some(cur), fname.to_string(), path, pkg, file, b.span);
+            self.mods.get_mut(&bm).unwrap().block = true;
+            self.block_mods.insert(b.span, bm);
+            self.collect_items(bm, &items, pkg);
+            let generated = derive::expand_derives(self, &items, file);
+            if !generated.is_empty() {
+                let fid = self.sm.add_as(format!("<derive:{}>", self.sm.file(file).path), format!("<derive:{}>", self.sm.file(file).loc_path), generated.clone(), true);
+                let gast = tsr_syntax::parse_file(&generated, fid, &self.diags);
+                self.collect_items(bm, &gast.items, pkg);
+            }
+            bm
+        };
+        for s in &b.stmts {
+            match s {
+                ast::Stmt::Let { init, els, .. } => {
+                    if let Some(e) = init {
+                        self.walk_expr_items(inner, fname, e, pkg);
+                    }
+                    if let Some(eb) = els {
+                        self.walk_block_items(inner, fname, eb, pkg);
+                    }
+                }
+                ast::Stmt::Expr { expr, .. } => self.walk_expr_items(inner, fname, expr, pkg),
+                ast::Stmt::Assign { lhs, rhs, .. } => {
+                    self.walk_expr_items(inner, fname, lhs, pkg);
+                    self.walk_expr_items(inner, fname, rhs, pkg);
+                }
+                // 項目の本体は collect_items が（項目の関数として）たどる
+                ast::Stmt::Item(_) => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.walk_expr_items(inner, fname, t, pkg);
+        }
+    }
+
+    fn walk_expr_items(&mut self, cur: DefId, fname: &str, e: &ast::Expr, pkg: u32) {
+        use ast::ExprKind as A;
+        let mut go = |s: &mut Self, x: &ast::Expr| s.walk_expr_items(cur, fname, x, pkg);
+        match &e.kind {
+            A::Lit(_) | A::Name(_) | A::SelfValue | A::SelfType | A::Continue(_) | A::TypeExpr(_) | A::Error => {}
+            A::Field(x, _) | A::TupleField(x, _, _) | A::Unary(_, x) | A::Ref { inner: x, .. } | A::Cast(x, _) | A::Labeled(_, x) | A::Try(x) | A::Await(x) => go(self, x),
+            A::IndexOrGeneric(x, args) => {
+                go(self, x);
+                for a in args {
+                    if let Some(ae) = &a.as_expr {
+                        go(self, ae);
+                    }
+                }
+            }
+            A::Call(c, args) => {
+                go(self, c);
+                for a in args {
+                    go(self, a);
+                }
+            }
+            A::MethodCall { recv, args, .. } => {
+                go(self, recv);
+                for a in args {
+                    go(self, a);
+                }
+            }
+            A::Binary(_, a, b) | A::ArrayRepeat(a, b) => {
+                go(self, a);
+                go(self, b);
+            }
+            A::Assign { lhs, rhs, .. } => {
+                go(self, lhs);
+                go(self, rhs);
+            }
+            A::If { cond, then, els } => {
+                go(self, cond);
+                self.walk_block_items(cur, fname, then, pkg);
+                if let Some(x) = els {
+                    self.walk_expr_items(cur, fname, x, pkg);
+                }
+            }
+            A::IfLet { scrut, then, els, .. } => {
+                go(self, scrut);
+                self.walk_block_items(cur, fname, then, pkg);
+                if let Some(x) = els {
+                    self.walk_expr_items(cur, fname, x, pkg);
+                }
+            }
+            A::WhileLet { scrut, body, .. } | A::For { iter: scrut, body, .. } | A::While { cond: scrut, body } => {
+                go(self, scrut);
+                self.walk_block_items(cur, fname, body, pkg);
+            }
+            A::Let { scrut, .. } => go(self, scrut),
+            A::Match { scrut, arms } => {
+                go(self, scrut);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        go(self, g);
+                    }
+                    go(self, &a.body);
+                }
+            }
+            A::Loop(b) | A::Block(b) | A::Unsafe(b) | A::Comptime(b) => self.walk_block_items(cur, fname, b, pkg),
+            A::Break(_, x) | A::Return(x) => {
+                if let Some(x) = x {
+                    go(self, x);
+                }
+            }
+            A::StructLit { path, fields, base } => {
+                go(self, path);
+                for (_, f) in fields {
+                    go(self, f);
+                }
+                if let Some(b) = base {
+                    go(self, b);
+                }
+            }
+            A::Tuple(xs) | A::Array(xs) => {
+                for x in xs {
+                    go(self, x);
+                }
+            }
+            A::Range { lo, hi, .. } => {
+                for x in [lo, hi].into_iter().flatten() {
+                    go(self, x);
+                }
+            }
+            A::Closure { body, .. } => go(self, body),
+        }
+    }
+
     // ---------------- lookup ----------------
 
     /// 名前がモジュール m から見えるか（非公開は定義モジュールとその子孫から見える）
@@ -326,6 +483,14 @@ impl Tcx {
     pub fn lookup_scope(&self, m: DefId, name: &str, ns: Ns) -> Option<Res> {
         if let Some(r) = self.lookup_in_module(m, name, ns, m) {
             return Some(r);
+        }
+        // ブロックの項目のモジュール：囲むスコープで探す
+        if let Some(md) = self.mods.get(&m) {
+            if md.block {
+                if let Some(p) = md.parent {
+                    return self.lookup_scope(p, name, ns);
+                }
+            }
         }
         if let Some(p) = self.prelude {
             if let Some(b) = self.lookup_direct(p, name, ns) {

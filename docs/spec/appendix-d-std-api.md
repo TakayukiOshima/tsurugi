@@ -1288,6 +1288,9 @@ pub enum Alignment
 - `pub fn sign_plus(&self) -> bool` — `+` フラグ：0 以上の数にも符号を付ける
 - `pub fn alternate(&self) -> bool` — `#` フラグ：別の形式（`0x` などの接頭辞、整形した Debug）
 - `pub fn sign_aware_zero_pad(&self) -> bool` — `0` フラグ：符号・接頭辞の後ろを 0 で埋める
+- `pub fn sign_minus(&self) -> bool` — `-` フラグ。標準の実装は使わない（書式の実装が独自に使える）
+- `pub fn debug_lower_hex(&self) -> bool` — `{:x?}`：Debug の中の整数を小文字の16進で書く
+- `pub fn debug_upper_hex(&self) -> bool` — `{:X?}`：Debug の中の整数を大文字の16進で書く
 - `pub fn pad(&mut self, s: &str) -> Result` — 文字列を書く。精度が指定されていれば、その文字数で切り詰める（幅は穴全体に対して処理系が埋める）
 - `pub fn begin_arg(&mut self, fill: char, flags: u32, width: usize, precision: usize) -> usize` — 穴の書式化の開始：指定を設定し、出力の開始位置を返す
 - `pub fn end_arg(&mut self, start: usize)` — 穴の書式化の終了：`{:#?}` の整形と、幅に合わせた埋め・揃えを行い、指定を消す
@@ -4404,7 +4407,7 @@ pub fn scope['env, T, F: FnOnce(&'env Scope['env]) -> T](f: F) -> T
 
 ## `std.sync`
 
-スレッド間の共有と同期（§7.12）  - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照 - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる - `Condvar`：条件が成り立つまで Mutex を手放して待つ - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）
+スレッド間の共有と同期（§7.12）  - `Arc[T]`：スレッド間で共有できる参照カウント（参照数をアトミックに数える `Rc`）。`Weak[T]` はその弱参照 - `Mutex[T]`：中身への排他的なアクセスを与えるロック。`lock()` が返す `MutexGuard` が生きている間だけ中身に触れられる - `Condvar`：条件が成り立つまで Mutex を手放して待つ - `RwLock[T]`：複数の読み手か1つの書き手に中身へのアクセスを与えるロック - `channel()`：複数の送り手から1つの受け手へ値を送る通路（`Sender`・`Receiver`）。`sync_channel(n)` は容量に上限のある通路（`SyncSender`）
 
 ```tsurugi
 pub struct Arc[T]
@@ -4544,6 +4547,71 @@ pub struct Condvar
 - `fn default() -> Condvar`
 
 ```tsurugi
+pub struct RwLock[T]
+```
+複数の読み手か、1つの書き手に中身へのアクセスを与えるロック。 書き手が待っている間は新しい読み手を入れないので、読み手が絶えなくても書き手は飢えない。 同じスレッドで読みロックを持ったまま書きロックを取ると、永久に待つ（デッドロック）
+
+```tsurugi
+pub struct RwLockReadGuard['a, T]
+```
+`RwLock.read` が返す読みロックの保持
+
+```tsurugi
+pub struct RwLockWriteGuard['a, T]
+```
+`RwLock.write` が返す書きロックの保持
+
+**`impl[T] RwLock[T]`**
+
+- `pub fn new(v: T) -> RwLock[T]`
+- `pub fn read['a](&'a self) -> RwLockReadGuard['a, T]` — 読みロックを取る。書き手が持っているか待っていれば、外れるまで待つ
+- `pub fn try_read['a](&'a self) -> Option[RwLockReadGuard['a, T]]` — 読みロックが取れれば取る
+- `pub fn write['a](&'a self) -> RwLockWriteGuard['a, T]` — 書きロックを取る。読み手か書き手がいれば、いなくなるまで待つ
+- `pub fn try_write['a](&'a self) -> Option[RwLockWriteGuard['a, T]]` — 書きロックが取れれば取る
+- `fn read_unlock(&self)`
+- `fn write_unlock(&self)`
+- `pub fn get_mut(&mut self) -> &mut T` — `&mut self` は一意なので、ロックせずに可変参照を返せる
+- `pub fn into_inner(self) -> T`
+
+**`impl[T: Default] Default for RwLock[T]`**
+
+- `fn default() -> RwLock[T]`
+
+**`impl[T: std.fmt.Debug] std.fmt.Debug for RwLock[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T] std.ops.Deref for RwLockReadGuard['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] Drop for RwLockReadGuard['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T] std.ops.Deref for RwLockWriteGuard['a, T]`**
+
+- `type Target = T`
+- `fn deref(&self) -> &T`
+
+**`impl['a, T] std.ops.DerefMut for RwLockWriteGuard['a, T]`**
+
+- `fn deref_mut(&mut self) -> &mut T`
+
+**`impl['a, T] Drop for RwLockWriteGuard['a, T]`**
+
+- `fn drop(&mut self)`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for RwLockReadGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl['a, T: std.fmt.Debug] std.fmt.Debug for RwLockWriteGuard['a, T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
 pub struct Sender[T]
 ```
 値を送る側。複製して複数のスレッドから送れる。すべての Sender が drop されると、受け手の `recv` は Err を返す
@@ -4552,6 +4620,24 @@ pub struct Sender[T]
 pub struct Receiver[T]
 ```
 値を受け取る側
+
+```tsurugi
+pub struct SyncSender[T]
+```
+容量に上限のある通路の送り手（`sync_channel`）。容量がいっぱいなら `send` は空くまで待つ。 複製して複数のスレッドから送れる
+
+```tsurugi
+pub enum TrySendError[T]
+```
+`SyncSender.try_send` が送れなかった理由。送ろうとした値を返す
+
+**`impl[T] std.fmt.Debug for TrySendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T] std.fmt.Display for TrySendError[T]`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
 pub struct SendError[T]
@@ -4587,6 +4673,24 @@ pub fn channel[T]() -> (Sender[T], Receiver[T])
 ```
 送り手と受け手の組を作る。送った値は送った順に受け取られる（送り手ごと）。容量の上限はない
 
+```tsurugi
+pub fn sync_channel[T](cap: usize) -> (SyncSender[T], Receiver[T])
+```
+容量 cap の通路を作る。受け取られていない値が cap 個あると、`send` は受け手が取り出すまで待つ。 cap が 0 なら、受け手が `recv` で待っているときにだけ値を渡す（待ち合わせ）
+
+**`impl[T] SyncSender[T]`**
+
+- `pub fn send(&self, v: T) -> Result[(), SendError[T]]` — 値を送る。容量がいっぱいなら空くまで待つ。受け手が drop されていれば Err で値を返す
+- `pub fn try_send(&self, v: T) -> Result[(), TrySendError[T]]` — 待たずに送る。容量がいっぱいか受け手がいなければ Err で値を返す
+
+**`impl[T] Clone for SyncSender[T]`**
+
+- `fn clone(&self) -> SyncSender[T]`
+
+**`impl[T] Drop for SyncSender[T]`**
+
+- `fn drop(&mut self)`
+
 **`impl[T] Sender[T]`**
 
 - `pub fn send(&self, v: T) -> Result[(), SendError[T]]` — 値を送る。受け手が drop されていれば Err で値を返す
@@ -4601,6 +4705,8 @@ pub fn channel[T]() -> (Sender[T], Receiver[T])
 
 **`impl[T] Queue[T]`**
 
+- `fn len(&self) -> usize`
+- `fn has_room(&self) -> bool` — もう1つ値を置けるか（容量 0 なら、待っている受け手の数より少なければ置ける）
 - `fn pop(&mut self) -> Option[T]`
 
 **`impl[T] Receiver[T]`**

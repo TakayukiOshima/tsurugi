@@ -23,7 +23,6 @@ resolve-not-a-struct = 構造体、または構造体形式の列挙型バリア
 resolve-type-as-value = 値が必要ですが、型 `{ $name }` が書かれています
 resolve-module-as-value = 値が必要ですが、モジュール `{ $name }` が書かれています
 resolve-trait-as-value = 値が必要ですが、トレイト `{ $name }` が書かれています
-resolve-nested-item = 関数本体の中の定義は v0.1 では未対応です。モジュールの最上位に移してください
 resolve-private = `{ $name }` は非公開です
 resolve-private-field = `{ $ty }` のフィールド `{ $name }` は非公開です
 internal-missing-lang = 内部エラー: 標準ライブラリに `{ $name }` が定義されていません

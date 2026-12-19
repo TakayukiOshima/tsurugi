@@ -40,7 +40,6 @@
 | E1007 | 型 `{ $name }` がこのスコープに見つかりません | cannot find type `{ $name }` in this scope |  |
 | E1008 | `{ $name }` は型ではありません | `{ $name }` is not a type |  |
 | E1009 | トレイト `{ $name }` がこのスコープに見つかりません | cannot find trait `{ $name }` in this scope |  |
-| E1010 | 関数本体の中の定義は v0.1 では未対応です。モジュールの最上位に移してください | items nested inside function bodies are not supported in v0.1; move this item to module level |  |
 | E1011 | モジュール `{ $module }` に `{ $name }` がありません | cannot find `{ $name }` in module `{ $module }` |  |
 | E1012 | `{ $name }` がこのスコープに見つかりません | cannot find `{ $name }` in this scope |  |
 | E1013 | 値 `{ $name }` がこのスコープに見つかりません | cannot find value `{ $name }` in this scope |  |
@@ -147,6 +146,7 @@
 | E2075 | `@global_allocator` の static の型 `{ $ty }` は `{ $trait }` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります | the type `{ $ty }` of the `@global_allocator` static does not implement `{ $trait }`; a global allocator must implement `std.alloc.Allocator` and `Share` |  |
 | E2076 | `@property` は関数にだけ付けられます | `@property` can only be put on a function |  |
 | E2076 | プロパティ `{ $name }` は、総称でも async でもない、引数が1〜4個（型は `std.testing.Arbitrary` を実装する）の関数でなければなりません | the property `{ $name }` must be a non-generic, non-async function with 1 to 4 parameters whose types implement `std.testing.Arbitrary` |  |
+| E2077 | 名前付きの引数（`名前 = 値`）は `println`・`format` などの書式文字列の組込み関数でのみ使えます | named arguments (`name = value`) are only allowed in format builtins such as `println` and `format` |  |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

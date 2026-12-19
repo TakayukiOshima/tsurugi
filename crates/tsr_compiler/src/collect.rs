@@ -205,6 +205,23 @@ impl Tcx {
         }
     }
 
+    /// 値引数のリテラルの種類と値引数の型（整数・bool・char）を照らし合わせる（§8.1）。合わなければ E2001
+    pub fn const_lit_fits(&self, pty: &Ty, e: &ast::Expr) -> bool {
+        let lit = match &e.kind {
+            ast::ExprKind::Lit(ast::Lit::Bool(_)) => Some(("bool", matches!(pty.kind(), TyKind::Bool))),
+            ast::ExprKind::Lit(ast::Lit::Char(_)) => Some(("char", matches!(pty.kind(), TyKind::Char))),
+            ast::ExprKind::Lit(ast::Lit::Int(..)) | ast::ExprKind::Unary(ast::UnOp::Neg, _) => Some(("{integer}", matches!(pty.kind(), TyKind::Int(_)))),
+            _ => None,
+        };
+        match lit {
+            Some((found, false)) => {
+                self.emit(Diagnostic::error("E2001", "typeck-mismatch").arg("expected", self.ty_str(pty)).arg("found", found).span(e.span));
+                false
+            }
+            _ => true,
+        }
+    }
+
     pub fn lower_const_expr(&self, scope: &TyScope, e: &ast::Expr) -> Const {
         match self.fold_const_usize(scope, e, 0) {
             Some(v) => Const::Val(v),
@@ -247,6 +264,9 @@ impl Tcx {
         }
         match &e.kind {
             ast::ExprKind::Lit(ast::Lit::Int(v, _)) => u64::try_from(*v).ok(),
+            // bool・char の値引数は 0/1・符号位置で表す（§8.1）
+            ast::ExprKind::Lit(ast::Lit::Bool(b)) => Some(*b as u64),
+            ast::ExprKind::Lit(ast::Lit::Char(c)) => Some(*c as u64),
             ast::ExprKind::Binary(op, a, b) => {
                 let a = self.fold_const_usize(scope, a, depth + 1)?;
                 let b = self.fold_const_usize(scope, b, depth + 1)?;
@@ -355,9 +375,15 @@ impl Tcx {
                     };
                     out.push(GenericArg::Ty(t));
                 }
-                GenericParamKind::Const(_) => {
+                GenericParamKind::Const(pty) => {
                     let c = match others.next() {
-                        Some(ast::GenericArg::Const(e)) => self.lower_const_expr(scope, e),
+                        Some(ast::GenericArg::Const(e)) => {
+                            if self.const_lit_fits(pty, e) {
+                                self.lower_const_expr(scope, e)
+                            } else {
+                                Const::Error
+                            }
+                        }
                         Some(ast::GenericArg::Type(t)) => {
                             // 名前だけの型は const 引数の名前かもしれない
                             if let ast::TypeKind::Path(p) = &t.kind {

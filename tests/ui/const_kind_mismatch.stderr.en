@@ -1,0 +1,46 @@
+warning[W0001]: unused variable: `d`
+ --> const_kind_mismatch.tsr:6:9
+  |
+6 |     let d = M[true] {}
+  |         ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_d`
+
+error[E2001]: mismatched types: expected `usize`, found `bool`
+ --> const_kind_mismatch.tsr:6:15
+  |
+6 |     let d = M[true] {}
+  |               ^^^^ 
+  |
+
+warning[W0001]: unused variable: `e`
+ --> const_kind_mismatch.tsr:7:9
+  |
+7 |     let e = pick[5]()
+  |         ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_e`
+
+error[E2001]: mismatched types: expected `char`, found `{integer}`
+ --> const_kind_mismatch.tsr:7:13
+  |
+7 |     let e = pick[5]()
+  |             ^^^^^^^ 
+  |
+
+warning[W0001]: unused variable: `f`
+ --> const_kind_mismatch.tsr:8:9
+  |
+8 |     let f = Flag['y'] {}
+  |         ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_f`
+
+error[E2001]: mismatched types: expected `bool`, found `char`
+ --> const_kind_mismatch.tsr:8:18
+  |
+8 |     let f = Flag['y'] {}
+  |                  ^^^ 
+  |
+
+aborting due to 3 previous error(s)

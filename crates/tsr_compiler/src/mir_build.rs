@@ -574,8 +574,8 @@ impl<'a> Builder<'a> {
                 }
                 Adjust::DynUnsize(nt) => {
                     let op = self.val_to_operand(v, &ty, span);
-                    // dyn → dyn（自動トレイトを減らすだけ）は表現が同じ
-                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() {
+                    // dyn → dyn（自動トレイトを減らすだけ）は表現が同じ。上位トレイトへの変換は vtable を替える
+                    v = if self.tcx.dyn_unsize_pointees(&ty, &nt).is_some() || self.tcx.is_dyn_upcast(&ty, &nt) {
                         Val::Rv(Rvalue::Cast(CastKind::Unsize, op, nt.clone()))
                     } else {
                         Val::Rv(Rvalue::Use(op))

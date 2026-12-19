@@ -175,6 +175,11 @@ impl<'a> LlvmGen<'a> {
             tys.push("ptr".into());
             vals.push(format!("ptr {}", self.fn_sym(&m)));
         }
+        for sup in self.tcx.vtable_supers(concrete, dyn_ty) {
+            let g = self.vtable_global(concrete, &sup);
+            tys.push("ptr".into());
+            vals.push(format!("ptr {}", g));
+        }
         let _ = writeln!(self.globals, "{} = private unnamed_addr constant <{{ {} }}> <{{ {} }}>, align 8", name, tys.join(", "), vals.join(", "));
         name
     }
@@ -1366,6 +1371,20 @@ impl<'g, 'a> FnCx<'g, 'a> {
         let v = self.operand(o);
         match kind {
             CastKind::Unsize => {
+                // dyn Sub → dyn Super：vtable を上位トレイトの欄から読んだものに替える
+                if let Some(slot) = self.tcx().dyn_upcast_slot(&from, to) {
+                    if let V::Mem(p) = &v {
+                        let data = self.load(Prim::Ptr, p);
+                        let q = self.gep(p, 8);
+                        let vt = self.load(Prim::Ptr, &q);
+                        let e = self.gep(&vt, slot as u64 * 8);
+                        let nvt = self.load(Prim::Ptr, &e);
+                        self.store(Prim::Ptr, &data, &dst.ptr);
+                        let mp = self.gep(&dst.ptr, 8);
+                        self.store(Prim::Ptr, &nvt, &mp);
+                    }
+                    return;
+                }
                 let ptr = self.to_scalar(&v, Prim::Ptr);
                 // トレイトオブジェクトへ：vtable のアドレスを付ける
                 if let Some((concrete, dyn_ty)) = self.tcx().dyn_unsize_pointees(&from, to) {

@@ -1,0 +1,46 @@
+warning[W0001]: unused variable: `t`
+ --> items_in_fn_body.tsr:1:13
+  |
+1 | fn outer[T](t: T) -> i32 {
+  |             ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_t`
+
+warning[W0001]: unused variable: `local`
+ --> items_in_fn_body.tsr:2:9
+  |
+2 |     let local = 3
+  |         ^^^^^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_local`
+
+error[E1013]: cannot find value `local` in this scope
+ --> items_in_fn_body.tsr:3:25
+  |
+3 |     fn inner() -> i32 { local }
+  |                         ^^^^^ not found in this scope
+  |
+
+warning[W0001]: unused variable: `x`
+ --> items_in_fn_body.tsr:4:12
+  |
+4 |     fn gen(x: T) -> i32 { 1 }
+  |            ^ 
+  |
+  = help: if this is intentional, prefix it with an underscore: `_x`
+
+error[E1007]: cannot find type `T` in this scope
+ --> items_in_fn_body.tsr:4:15
+  |
+4 |     fn gen(x: T) -> i32 { 1 }
+  |               ^ not found in this scope
+  |
+
+error[E1013]: cannot find value `hidden` in this scope
+  --> items_in_fn_body.tsr:12:5
+   |
+12 |     hidden()
+   |     ^^^^^^ not found in this scope
+   |
+
+aborting due to 3 previous error(s)
