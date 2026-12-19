@@ -78,7 +78,7 @@
 | E2019 | 借用を引数に取る `async fn` に書ける名前付きのライフタイムは1つまでです。戻り値の `std.task.Borrowed` はすべての借用と同じだけ生きるので、同じライフタイムにするか、省略してください | an `async fn` that borrows can use at most one named lifetime; the returned `std.task.Borrowed` lives as long as all the borrowed arguments, so give them the same lifetime or leave it out |  |
 | E2019 | `{ $name }`（型 `{ $ty }`）は Send ではありませんが、`.await` をまたいで生きています。Future は Send でなければならないので、`.await` の前に drop するか、`Arc[T]` などの Send な型を使ってください | `{ $name }` (type `{ $ty }`) is not `Send` but is alive across an `.await`; the Future must be `Send`, so drop it before the `.await` or use a `Send` type such as `Arc[T]` |  |
 | E2019 | `.await` は `async fn` の本体か `async { … }` の中でしか書けません | `.await` can only be used inside an `async fn` or an `async { … }` block |  |
-| E2019 | `dyn` のライフタイム境界は `'static` 以外は未対応です | a lifetime bound other than `'static` is not supported on `dyn` yet |  |
+| E2019 | トレイトオブジェクトのライフタイム境界は1つだけです | a trait object can have only one lifetime bound |  |
 | E2019 | `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます） | `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits) |  |
 | E2020 | `{ $ty }` はトレイト `{ $trait }` を実装していません | the trait `{ $trait }` is not implemented for `{ $ty }` | ✓ |
 | E2021 | `{ $ty }` は関数ではないため呼び出せません | `{ $ty }` is not a function and cannot be called |  |

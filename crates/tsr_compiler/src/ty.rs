@@ -605,8 +605,9 @@ pub enum TyKind {
     Param(u32, Rc<str>),
     /// <Self as Trait>.Name ：トレイト DefId、トレイト引数（[0]は Self）、関連型 DefId
     Projection(DefId, Substs, DefId),
-    /// トレイトオブジェクト：主トレイト、その引数（Self を除く）、追加の自動トレイト（AUTO_SEND・AUTO_SHARE のビット集合）
-    Dyn(DefId, Substs, u8),
+    /// トレイトオブジェクト：主トレイト、その引数（Self を除く）、追加の自動トレイト（AUTO_SEND・AUTO_SHARE のビット集合）、
+    /// 具体型に含まれる参照の生存期間の下限（`dyn Tr + 'a`。省略時は `&'a dyn Tr` なら 'a、それ以外は 'static。§8.10.5）
+    Dyn(DefId, Substs, u8, Region),
     Infer(InferTy),
     Error,
 }
@@ -772,7 +773,7 @@ impl Ty {
         match self.kind() {
             TyKind::Tuple(v) => v.iter().for_each(|t| t.walk(f)),
             TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
-            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
+            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) => {
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
                         t.walk(f)
@@ -820,7 +821,7 @@ pub trait TyFolder {
             TyKind::FnDef(d, s) => TyKind::FnDef(*d, self.fold_substs(s)),
             TyKind::Closure(d, i, s) => TyKind::Closure(*d, *i, self.fold_substs(s)),
             TyKind::Projection(tr, s, a) => TyKind::Projection(*tr, self.fold_substs(s), *a),
-            TyKind::Dyn(d, s, a) => TyKind::Dyn(*d, self.fold_substs(s), *a),
+            TyKind::Dyn(d, s, a, r) => TyKind::Dyn(*d, self.fold_substs(s), *a, self.fold_region(*r)),
             TyKind::FnPtr(sig) => TyKind::FnPtr(Rc::new(FnPtrSig {
                 inputs: sig.inputs.iter().map(|x| self.fold_ty(x)).collect(),
                 output: self.fold_ty(&sig.output),
@@ -1080,7 +1081,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             }
             write!(f, ".{}", names(*a))
         }
-        TyKind::Dyn(d, s, a) => {
+        TyKind::Dyn(d, s, a, ..) => {
             let name = names(*d);
             write!(f, "dyn {}", name)?;
             // Fn・FnMut・FnOnce は糖衣構文 `Fn(A, B) -> R` で書く

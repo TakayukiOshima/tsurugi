@@ -1,0 +1,36 @@
+// dyn Tr + 'a：借用を持つ値をトレイトオブジェクトにする（§8.10）
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+
+fn make['a](s: &'a str) -> Box[dyn Named + 'a] { Box.new(Holder { s: s }) }
+
+struct Filter['a] { pred: Box[dyn Fn(i64) -> bool + 'a] }
+impl['a] Filter['a] {
+    fn apply(&self, v: &Vec[i64]) -> Vec[i64] {
+        let mut out = Vec.new()
+        for x in v { if (self.pred)(*x) { out.push(*x) } }
+        out
+    }
+}
+
+fn names(v: &Vec[Box[dyn Named + '_]]) -> String {
+    let mut s = String.new()
+    for n in v { s.push_str(n.name().as_str()) }
+    s
+}
+
+fn main() {
+    let a = "alpha".to_string()
+    let b = "beta".to_string()
+    let mut v: Vec[Box[dyn Named + '_]] = Vec.new()
+    v.push(make(a.as_str()))
+    v.push(Box.new(Holder { s: b.as_str() }))
+    println("{}", names(&v))
+    let limit = 3
+    let f = Filter { pred: Box.new(|x| x > limit) }
+    println("{:?}", f.apply(&Vec.from([1, 5, 2, 7])))
+    let s: Box[dyn Named + 'static] = Box.new(Holder { s: "static" })
+    let t: Box[dyn Named + '_] = s
+    println("{}", t.name())
+}

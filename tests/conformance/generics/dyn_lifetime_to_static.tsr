@@ -1,0 +1,11 @@
+// expect: error E3003
+// §8.10.5 dyn Tr + 'a を 'static の Box[dyn Tr] の場所に置けない
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn make['a](s: &'a str) -> Box[dyn Named + 'a] { Box.new(Holder { s: s }) }
+fn keep(b: Box[dyn Named]) -> String { b.name() }
+fn main() {
+    let a = "alpha".to_string()
+    println("{}", keep(make(a.as_str())))
+}

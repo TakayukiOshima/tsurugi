@@ -106,7 +106,7 @@ typeck-binding-not-allowed = associated type binding `{ $name } = …` is only a
 typeck-duplicate-binding = associated type `{ $name }` is bound more than once
 typeck-assoc-binding-mismatch = `{ $assoc }` of `{ $ty }` is `{ $found }`, but the bound requires `{ $expected }`
 typeck-dyn-multiple = `dyn` with more than one trait other than `Send` and `Share` is not supported; use a single trait (it may have supertraits)
-typeck-dyn-lifetime = a lifetime bound other than `'static` is not supported on `dyn` yet
+typeck-dyn-lifetime = a trait object can have only one lifetime bound
 typeck-not-object-safe = the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`)
 typeck-not-object-safe.assoc-type = it has the associated type `{ $name }`
 typeck-not-object-safe.no-self = the method `{ $name }` has no `self` receiver; trait objects need `&self` or `&mut self`

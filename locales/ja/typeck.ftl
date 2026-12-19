@@ -106,7 +106,7 @@ typeck-binding-not-allowed = 関連型の束縛 `{ $name } = …` は境界の�
 typeck-duplicate-binding = 関連型 `{ $name }` を2回以上束縛しています
 typeck-assoc-binding-mismatch = `{ $ty }` の `{ $assoc }` は `{ $found }` ですが、境界は `{ $expected }` を要求しています
 typeck-dyn-multiple = `Send`・`Share` 以外のトレイトを2つ以上持つ `dyn` は未対応です。トレイトを1つにしてください（上位トレイトは持てます）
-typeck-dyn-lifetime = `dyn` のライフタイム境界は `'static` 以外は未対応です
+typeck-dyn-lifetime = トレイトオブジェクトのライフタイム境界は1つだけです
 typeck-not-object-safe = トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません
 typeck-not-object-safe.assoc-type = 関連型 `{ $name }` を持つためです
 typeck-not-object-safe.no-self = メソッド `{ $name }` に `self` の受け手がないためです。トレイトオブジェクトには `&self` か `&mut self` が必要です

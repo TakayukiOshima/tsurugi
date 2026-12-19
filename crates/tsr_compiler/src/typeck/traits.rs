@@ -234,7 +234,7 @@ impl Tcx {
                 }
                 true
             }
-            TyKind::Dyn(d, ds, autos) => {
+            TyKind::Dyn(d, ds, autos, ..) => {
                 let mut sup = vec![];
                 self.elaborate(&self.dyn_trait_ref(&t, *d, ds), &mut sup, 0);
                 let bit = if self.is_lang(tr, "Send") { AUTO_SEND } else { AUTO_SHARE };
@@ -362,7 +362,7 @@ impl Tcx {
             }
         }
         // dyn Trait
-        if let TyKind::Dyn(d, ds, _) = self_ty.kind() {
+        if let TyKind::Dyn(d, ds, _, ..) = self_ty.kind() {
             let mut all = vec![];
             self.elaborate(&self.dyn_trait_ref(&self_ty, *d, ds), &mut all, 0);
             for t in &all {
@@ -549,7 +549,7 @@ impl Tcx {
                 }
             }
             // dyn Fn…（§8.10.6）
-            TyKind::Dyn(d, ds, _) => {
+            TyKind::Dyn(d, ds, _, ..) => {
                 let k = self.fn_trait_kind(*d)?;
                 let (i, o) = self.dyn_fn_sig(ds);
                 Some((i, o, k))

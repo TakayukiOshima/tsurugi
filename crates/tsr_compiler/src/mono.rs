@@ -270,7 +270,7 @@ impl Tcx {
             let mut new_args: Vec<Operand> = vec![];
             let new_func = match t.kind() {
                 // dyn Fn…：vtable の呼出し口を、データへのポインタを第1引数にして呼ぶ
-                TyKind::Dyn(tr, ds, _) if self.fn_trait_kind(*tr).is_some() => {
+                TyKind::Dyn(tr, ds, _, ..) if self.fn_trait_kind(*tr).is_some() => {
                     let recv = match (&box_once, &last_ref) {
                         (Some(p), _) => Operand::Copy(p.clone()),
                         (None, Some(r)) => Operand::Copy(r.clone()),

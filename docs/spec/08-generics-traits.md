@@ -257,7 +257,7 @@ fn main() {
 
 1. `dyn Trait` は unsized（§4.14）であり、ポインタの後ろにのみ置ける：`&dyn Trait`・`&mut dyn Trait`・`Box[dyn Trait]`・`*const dyn Trait`・`*mut dyn Trait`。総称型の引数にもなる（`Vec[Box[dyn Trait]]`、`Option[&dyn Trait]`）。
 2. `Trait` は型引数を持ってよい（`dyn Visitor[i64]`）。`dyn` の後に書ける主トレイトは1つだけである（`dyn A + B` は E2019）。上位トレイトのメソッドも呼べるので、複数のトレイトが必要なら、それらを上位トレイトに持つトレイトを定義する。
-3. 主トレイトに加えて、自動トレイト `Send`・`Share`（§7.12）と、ライフタイム `'static` を `+` でつないで書ける：`dyn Trait + Send`、`dyn Fn() + Send + Share`、`dyn Trait + 'static`。`'static` は既定の扱い（条項 8.10.5）と同じで意味を変えない。`'static` 以外のライフタイムは書けない（E2019）。自動トレイトだけの `dyn Send` も書け、このとき主トレイトは `Send` である。
+3. 主トレイトに加えて、自動トレイト `Send`・`Share`（§7.12）と、ライフタイム境界を1つ `+` でつないで書ける：`dyn Trait + Send`、`dyn Fn() + Send + Share`、`dyn Trait + 'static`、`dyn Trait + 'a`、`dyn Trait + '_`。ライフタイム境界は、具体型に含まれる参照の生存期間の下限である（条項 8.10.5）。ライフタイム境界を2つ以上書くと E2019。自動トレイトだけの `dyn Send` も書け、このとき主トレイトは `Send` である。
 4. `dyn Trait + Send` は `Trait` と `Send` を実装する型として扱う（`Share` も同様）。自動トレイトの順序は意味を持たない（`dyn T + Send + Share` と `dyn T + Share + Send` は同じ型）。自動トレイトの集合が異なる `dyn` は異なる型である。
 5. `dyn Trait` へのポインタは（データへのポインタ, vtable へのポインタ）の組（16 バイト）で表す。vtable は具体型とトレイトの組ごとに1つ、静的に作られ、次の 8 バイトの項目を持つ：具体型の解放処理、大きさ、整列、メソッド（トレイトと上位トレイトのメソッドを宣言順に並べたもの）、上位トレイトごとの同じ具体型の vtable へのポインタ（upcasting に使う）。
 
@@ -305,10 +305,27 @@ fn main() {
 2. `dyn Trait` は `Trait` と上位トレイトを実装する型として扱われるので、`T: Trait` を要求する総称関数の `&T` の引数に `&dyn Trait` を渡せる（`T = dyn Trait`）。
 3. `Box[dyn Trait]` を drop すると、vtable の解放処理で具体型を drop（§7.3）してから領域を解放する。
 
-**条項 8.10.5（ライフタイム）**：トレイトオブジェクトは具体型を忘れるため、具体型に含まれる参照の生存期間を次のように固定する。満たさなければ E3003・E3004 などの借用検査のエラーになる。
+**条項 8.10.5（ライフタイム）**：トレイトオブジェクトは具体型を忘れるため、具体型に含まれる参照の生存期間の下限をライフタイム境界として型に持つ。満たさなければ E3003・E3004 などの借用検査のエラーになる。
 
-1. `&'a T` → `&'a dyn Trait`（`&'a mut` も同じ）では、`T` に含まれるライフタイムはすべて `'a` より長く生きなければならない。
-2. `Box[T]` → `Box[dyn Trait]` と生ポインタでは、`T` に含まれるライフタイムはすべて `'static` でなければならない（`Box[dyn Trait]` は `'static` のトレイトオブジェクトである）。
+1. `T` → `dyn Trait + 'a` の型強制（`&`・`&mut`・`Box`・生ポインタのどれを通しても）では、`T` に含まれるライフタイムはすべて `'a` より長く生きなければならない。
+2. ライフタイム境界を省略したときの既定：`&'a dyn Trait`・`&'a mut dyn Trait` では `'a`、それ以外（`Box[dyn Trait]`・生ポインタ・`Vec[Box[dyn Trait]]` の中など）では `'static`。したがって `Box[dyn Trait]` は `'static` のトレイトオブジェクトであり、局所変数を借用する値は入れられない。借用する値を入れるには `Box[dyn Trait + 'a]` と書く。
+3. 関数本体の中の型注釈（`let b: Box[dyn Trait] = …`）で省略したライフタイム境界は、参照のライフタイムと同じく推論する。関数のシグネチャ・構造体のフィールドでは 2. の既定を使う。
+4. `dyn Trait + 'a` は `'a` について共変である：`Box[dyn Trait + 'static]` を `Box[dyn Trait + 'a]` の場所に置ける。逆はできない（E3003）。
+5. `impl` の対象の型に書いた `dyn Trait`（`impl Fn(A) for Box[dyn Fn(A)]` など）は、どのライフタイム境界のトレイトオブジェクトにも当てはまる。
+
+```tsurugi
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+// 引数の借用を持ったトレイトオブジェクトを返す
+fn make['a](s: &'a str) -> Box[dyn Named + 'a] { Box.new(Holder { s: s }) }
+fn main() {
+    let a = "alpha".to_string()
+    let mut v: Vec[Box[dyn Named + '_]] = Vec.new()
+    v.push(make(a.as_str()))
+    assert(v[0].name().as_str() == "alpha", "name")
+}
+```
 
 ```tsurugi
 // error: E3003
@@ -350,10 +367,9 @@ fn main() {
 3. `Box[dyn Fn…]` は中身と同じ関数のトレイトを実装する。したがって `F: Fn(i64) -> i64` を要求する総称関数に `&dyn Fn(i64) -> i64` や `Box[dyn Fn(i64) -> i64]` を渡せる。`Box[dyn Fn…]`・`Box[dyn FnMut…]` を値で呼ぶ（`FnOnce` として使う）と、呼出しの後で Box を解放する。
 4. 推論：クロージャの引数・戻り値の型を書かないとき、期待される型が `dyn Fn(A…) -> R` を含めば（`&dyn Fn…`、`Box.new(…)` の結果が `Box[dyn Fn…]` として期待される場合など）、そこから推論する（§5.11）。
 5. 引数・戻り値の型の中で省略した参照（`dyn Fn(&str) -> usize`）は、関数ポインタ型（§4.11）と同じく、呼出しごとに決まる生存期間を表す。構造体のフィールドにもライフタイム引数なしで書ける。
-6. ライフタイム：条項 8.10.5 がそのまま適用される。`Box[dyn Fn…]` は `'static` なので、局所変数を参照で捕捉したクロージャは入れられない（E3003。`move` で値として捕捉する）。`&'a dyn Fn…` には、捕捉した参照が `'a` より長く生きるクロージャを入れられる。
+6. ライフタイム：条項 8.10.5 がそのまま適用される。`Box[dyn Fn…]` は `'static` なので、局所変数を参照で捕捉したクロージャは入れられない（E3003。`move` で値として捕捉するか、`Box[dyn Fn… + 'a]` と書く）。`&'a dyn Fn…` には、捕捉した参照が `'a` より長く生きるクロージャを入れられる。
 7. 表現：vtable のメソッドの位置（条項 8.10.1）には、メソッドの代わりに呼出し口を1つ置く。呼出し口は（データへのポインタ, 引数…）を受け取り、具体型の値を呼ぶ。`dyn FnOnce` の呼出し口は、値を取り出して Box の領域を解放してから呼ぶ。
 
-> **[v1.3 実装]** `dyn Trait + 'a`（`'static` 以外のライフタイム境界）は未対応である。
 
 ## 8.11 型推論とトレイトの解決
 

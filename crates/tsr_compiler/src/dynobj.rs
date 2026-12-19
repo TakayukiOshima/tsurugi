@@ -52,14 +52,14 @@ impl Tcx {
 
     /// dyn 型のメソッドの vtable での位置
     pub fn vtable_index(&self, dyn_ty: &Ty, method: DefId) -> Option<u32> {
-        let TyKind::Dyn(tr, s, _) = dyn_ty.kind() else { return None };
+        let TyKind::Dyn(tr, s, _, ..) = dyn_ty.kind() else { return None };
         self.dyn_methods(dyn_ty, *tr, s).iter().position(|(m, _)| *m == method).map(|i| i as u32 + VT_METHODS)
     }
 
     /// vtable の末尾に並べる上位トレイトの dyn 型（自身を除く、展開順）。Self は self_ty。
     /// 関数のトレイト（dyn Fn…）は呼出し口だけを持つので、上位トレイトの欄を持たない
     pub fn vtable_supers(&self, self_ty: &Ty, dyn_ty: &Ty) -> Vec<Ty> {
-        let TyKind::Dyn(tr, s, _) = dyn_ty.kind() else { return vec![] };
+        let TyKind::Dyn(tr, s, _, ..) = dyn_ty.kind() else { return vec![] };
         if self.fn_trait_kind(*tr).is_some() {
             return vec![];
         }
@@ -68,20 +68,20 @@ impl Tcx {
         all.into_iter()
             .skip(1)
             .filter(|t| self.traits.contains_key(&t.def) && !self.is_lang(t.def, "Send") && !self.is_lang(t.def, "Share"))
-            .map(|t| Ty::new(TyKind::Dyn(t.def, erase_regions_substs(&t.substs.iter().skip(1).cloned().collect::<Vec<_>>().into()), 0)))
+            .map(|t| Ty::new(TyKind::Dyn(t.def, erase_regions_substs(&t.substs.iter().skip(1).cloned().collect::<Vec<_>>().into()), 0, Region::Erased)))
             .collect()
     }
 
     /// `&dyn Sub` → `&dyn Super`（ポインタ・Box も同じ）の、元の vtable の中の上位トレイトの欄の位置
     pub fn dyn_upcast_slot(&self, from: &Ty, to: &Ty) -> Option<u32> {
         let (a, b) = (self.ptr_pointee(from)?, self.ptr_pointee(to)?);
-        let (TyKind::Dyn(ta, sa, _), TyKind::Dyn(tb, sb, _)) = (a.kind(), b.kind()) else { return None };
+        let (TyKind::Dyn(ta, sa, _, ..), TyKind::Dyn(tb, sb, _, ..)) = (a.kind(), b.kind()) else { return None };
         if ta == tb {
             return None;
         }
         let want = erase_regions_substs(sb);
         let k = self.vtable_supers(&a, &a).iter().position(|t| match t.kind() {
-            TyKind::Dyn(d, s, _) => d == tb && *s == want,
+            TyKind::Dyn(d, s, _, ..) => d == tb && *s == want,
             _ => false,
         })?;
         Some(VT_METHODS + self.dyn_methods(&a, *ta, sa).len() as u32 + k as u32)
@@ -109,7 +109,7 @@ impl Tcx {
 
     /// 具体型 concrete を dyn_ty として使うときの vtable のメソッド（具体的な呼出し先）
     pub fn vtable_methods(&self, concrete: &Ty, dyn_ty: &Ty) -> Vec<Instance> {
-        let TyKind::Dyn(tr, s, _) = dyn_ty.kind() else { return vec![] };
+        let TyKind::Dyn(tr, s, _, ..) = dyn_ty.kind() else { return vec![] };
         // dyn Fn…：メソッドの代わりに呼出し口を1つ置く
         if self.fn_trait_kind(*tr).is_some() {
             return vec![Instance { kind: InstKind::FnShim(concrete.clone(), dyn_ty.clone()), substs: empty_substs() }];
@@ -139,7 +139,7 @@ impl Tcx {
     ///
     /// 具体型の値の呼出しは、単相化のクロージャ呼出しの展開（mono.rs）に任せる
     pub fn fn_shim_body(&self, concrete: &Ty, dyn_ty: &Ty) -> Body {
-        let TyKind::Dyn(tr, ds, _) = dyn_ty.kind() else { unreachable!() };
+        let TyKind::Dyn(tr, ds, _, ..) = dyn_ty.kind() else { unreachable!() };
         let once = self.fn_trait_kind(*tr) == Some(ClosureKind::FnOnce);
         let (inputs, output) = self.dyn_fn_sig(ds);
         let span = Span::DUMMY;

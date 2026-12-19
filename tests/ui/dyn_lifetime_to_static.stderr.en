@@ -1,0 +1,12 @@
+error[E3003]: `a` does not live long enough
+ --> dyn_lifetime_to_static.tsr:8:29
+  |
+6 | fn main() {
+  |           - `a` is dropped here while still borrowed
+...
+8 |     println("{}", keep(make(a.as_str())))
+  |                             ^ borrowed value does not live long enough
+  |
+  = note: `Box[dyn …]` can only hold values that do not borrow local data (it is `'static`); write `Box[dyn Trait + 'a]` to allow borrows that live for `'a`, or for a closure, capture by value with `move`
+
+aborting due to 1 previous error(s)

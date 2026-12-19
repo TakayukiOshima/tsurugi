@@ -1,5 +1,12 @@
-// expect: error E2019
-// §8.10.1 dyn のライフタイム境界は 'static だけを書ける
-trait T {}
-fn f['a](_x: &(dyn T + 'a)) {}
-fn main() {}
+// expect: ok
+// §8.10.1 dyn にライフタイム境界 'a を書ける：具体型の中の参照は 'a より長く生きればよい
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn make['a](s: &'a str) -> Box[dyn Named + 'a] { Box.new(Holder { s: s }) }
+fn show['a](x: &(dyn Named + 'a)) -> String { x.name() }
+fn main() {
+    let a = "alpha".to_string()
+    let b = make(a.as_str())
+    assert(show(&*b).as_str() == "alpha", "name")
+}

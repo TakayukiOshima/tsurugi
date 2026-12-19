@@ -1,0 +1,5 @@
+// expect: error E2019
+// §8.10.1 dyn のライフタイム境界は1つだけ書ける
+trait T {}
+fn f['a, 'b](_x: &(dyn T + 'a + 'b)) {}
+fn main() {}

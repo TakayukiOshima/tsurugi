@@ -219,7 +219,7 @@ impl InferTables {
                 }
                 self.unify(x, y)
             }
-            (Dyn(d1, s1, a1), Dyn(d2, s2, a2)) => {
+            (Dyn(d1, s1, a1, ..), Dyn(d2, s2, a2, ..)) => {
                 if d1 != d2 || a1 != a2 {
                     return Err(UnifyError::Mismatch);
                 }

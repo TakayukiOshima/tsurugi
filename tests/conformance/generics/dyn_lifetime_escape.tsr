@@ -1,0 +1,10 @@
+// expect: error E3003
+// §8.10.5 dyn Tr + 'a には 'a より短く生きる局所変数への参照を入れられない
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn make['a](s: &'a str) -> Box[dyn Named + 'a] {
+    let local = s.to_string()
+    Box.new(Holder { s: local.as_str() })
+}
+fn main() { println("{}", make("x").name()) }

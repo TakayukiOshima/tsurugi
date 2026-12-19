@@ -1,0 +1,13 @@
+// expect: error E3003
+// §8.10.5 Box[dyn Tr + '_] の値は、借用した局所変数より長く使えない
+trait Named { fn name(&self) -> String }
+struct Holder['a] { s: &'a str }
+impl['a] Named for Holder['a] { fn name(&self) -> String { self.s.to_string() } }
+fn main() {
+    let b: Box[dyn Named + '_]
+    {
+        let a = "alpha".to_string()
+        b = Box.new(Holder { s: a.as_str() })
+    }
+    println("{}", b.name())
+}

@@ -1011,7 +1011,7 @@ impl<'a> FnCtxt<'a> {
                     return;
                 }
                 // &T → &dyn Tr（T: Tr）
-                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                if let TyKind::Dyn(tr, ds, autos, ..) = b_s.kind() {
                     if self.dyn_drop_autos(&a_s, &b_s) || self.dyn_upcast(&a_s, &b_s) {
                         if ms != mt {
                             self.add_adjust(e, Adjust::Deref(None));
@@ -1059,7 +1059,7 @@ impl<'a> FnCtxt<'a> {
             (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db && Some(*da) == self.tcx.lang("Box") => {
                 let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(b))) = (sa.first(), sb.first()) else { return };
                 let (a_s, b_s) = (self.shallow(a), self.shallow(b));
-                if let TyKind::Dyn(tr, ds, autos) = b_s.kind() {
+                if let TyKind::Dyn(tr, ds, autos, ..) = b_s.kind() {
                     if self.dyn_drop_autos(&a_s, &b_s) || self.dyn_upcast(&a_s, &b_s) {
                         self.add_adjust(e, Adjust::DynUnsize(t.clone()));
                         return;
@@ -2077,7 +2077,7 @@ impl<'a> FnCtxt<'a> {
             }
         }
         // 2. トレイトオブジェクト：トレイトと上位トレイトのメソッド
-        if let TyKind::Dyn(tr, ds, _) = s.kind() {
+        if let TyKind::Dyn(tr, ds, _, ..) = s.kind() {
             for (m, ts) in self.tcx.dyn_methods(s, *tr, ds) {
                 if self.tcx.def(m).name == name && ok_kind(self.tcx, m) {
                     return Some((m, ts));
@@ -2972,7 +2972,7 @@ impl<'a> FnCtxt<'a> {
                 }
                 TyKind::Infer(InferTy::Var(_)) => self.deduce_closure_sig(&t, params.len()),
                 // dyn Fn(A) -> R（&dyn Fn・Box[dyn Fn] の中身として期待される）
-                TyKind::Dyn(d, ds, _) if self.tcx.fn_trait_kind(*d).is_some() => {
+                TyKind::Dyn(d, ds, _, ..) if self.tcx.fn_trait_kind(*d).is_some() => {
                     let (ins, o) = self.tcx.dyn_fn_sig(ds);
                     (ins.len() == params.len()).then_some((ins, o))
                 }
@@ -3052,7 +3052,7 @@ impl<'a> FnCtxt<'a> {
 
     /// `dyn Tr + Send` → `dyn Tr`：自動トレイトを減らす変換（表現は変わらない）。成り立てば型を単一化して true
     fn dyn_drop_autos(&mut self, a: &Ty, b: &Ty) -> bool {
-        let (TyKind::Dyn(da, sa, aa), TyKind::Dyn(db, sb, ab)) = (a.kind(), b.kind()) else { return false };
+        let (TyKind::Dyn(da, sa, aa, ..), TyKind::Dyn(db, sb, ab, ..)) = (a.kind(), b.kind()) else { return false };
         if da != db || aa == ab || aa & ab != *ab {
             return false;
         }
@@ -3067,7 +3067,7 @@ impl<'a> FnCtxt<'a> {
     /// `dyn Sub` → `dyn Super`（上位トレイトへの変換。§8.10.2）。自動トレイトは減らすだけ。
     /// 成り立てば上位トレイトの引数を単一化して true
     fn dyn_upcast(&mut self, a: &Ty, b: &Ty) -> bool {
-        let (TyKind::Dyn(da, sa, aa), TyKind::Dyn(db, sb, ab)) = (a.kind(), b.kind()) else { return false };
+        let (TyKind::Dyn(da, sa, aa, ..), TyKind::Dyn(db, sb, ab, ..)) = (a.kind(), b.kind()) else { return false };
         if da == db || aa & ab != *ab || self.tcx.fn_trait_kind(*da).is_some() {
             return false;
         }

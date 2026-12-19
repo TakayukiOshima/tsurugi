@@ -596,7 +596,21 @@ impl<'a> Checker<'a> {
             }
             (TyKind::FnDef(_, sa), TyKind::FnDef(_, sb)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Closure(_, _, sa), TyKind::Closure(_, _, sb)) => self.relate_substs(sa, sb, invariant, depth),
-            (TyKind::Dyn(_, sa, _), TyKind::Dyn(_, sb, _)) => self.relate_substs(sa, sb, invariant, depth),
+            (TyKind::Dyn(_, sa, _, ra), TyKind::Dyn(_, sb, _, rb)) => {
+                // `dyn Tr + 'a` は 'a について共変（&mut の中では不変）。impl ヘッダの `dyn Tr`（Erased）はどの生存期間とも合う
+                if *ra != Region::Erased && *rb != Region::Erased {
+                    // `Box[dyn Tr]`（'static）の場所に置いた：生存期間不足（E3003）を報告し、E3004 は重ねない
+                    if let (Region::Var(x), Region::Static) = (ra, rb) {
+                        self.static_bound.insert(*x);
+                        self.dyn_static.insert(*x);
+                    }
+                    self.outlives(*ra, *rb);
+                    if invariant {
+                        self.outlives(*rb, *ra);
+                    }
+                }
+                self.relate_substs(sa, sb, invariant, depth)
+            }
             (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
             (TyKind::Tuple(x), TyKind::Tuple(y)) => {
                 for (p, q) in x.iter().zip(y.iter()) {
@@ -801,11 +815,11 @@ impl<'a> Checker<'a> {
             Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
                 let t = self.operand_ty_r(o);
                 self.relate(&t, dest_ty, false, 0);
-                // トレイトオブジェクトは具体型を忘れるため、具体型の中の参照の生存期間を固定する（§8.10）：
-                // &'a dyn Tr・&'a mut dyn Tr では 'a より長く、Box[dyn Tr]・生ポインタでは 'static
-                if let Some((src, _)) = self.tcx.dyn_unsize_pointees(&t, dest_ty) {
-                    let bound = match dest_ty.kind() {
-                        TyKind::Ref(r, _, _) => *r,
+                // トレイトオブジェクトは具体型を忘れるため、具体型の中の参照の生存期間を固定する（§8.10.5）：
+                // `dyn Tr + 'a` の 'a より長く（省略時は &'a dyn Tr なら 'a、Box[dyn Tr]・生ポインタでは 'static）
+                if let Some((src, dst)) = self.tcx.dyn_unsize_pointees(&t, dest_ty) {
+                    let bound = match dst.kind() {
+                        TyKind::Dyn(.., r) => *r,
                         _ => Region::Static,
                     };
                     let mut rs = vec![];
@@ -1201,7 +1215,10 @@ impl Tcx {
             }
             TyKind::Ptr(_, x) | TyKind::Array(x, _) | TyKind::Slice(x) => self.mark_invariant(x, inv, out),
             TyKind::Tuple(v) => v.iter().for_each(|x| self.mark_invariant(x, inv, out)),
-            TyKind::Dyn(_, s, _) => {
+            TyKind::Dyn(_, s, _, r) => {
+                if inv {
+                    mark_r(r, out);
+                }
                 for a in s.iter() {
                     match a {
                         GenericArg::Ty(t) => self.mark_invariant(t, inv, out),
@@ -1310,7 +1327,11 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
             struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
             impl TyFolder for U<'_, '_> {
-                fn fold_region(&mut self, _r: Region) -> Region {
+                fn fold_region(&mut self, r: Region) -> Region {
+                    // 'static はそのまま（`Box[dyn Tr]` の既定の 'static など）
+                    if r == Region::Static {
+                        return r;
+                    }
                     let v = self.0.rcx.nvars;
                     self.0.rcx.nvars += 1;
                     self.0.universal_params.push(None);

@@ -117,8 +117,14 @@ impl Tcx {
         match &t.kind {
             T::Ref { lifetime, mutable, inner } => {
                 let r = self.lower_region(scope, lifetime, t.span, elided);
-                let inner = self.lower_ty(scope, inner, elided, holes);
-                Ty::new(TyKind::Ref(r, if *mutable { Mutbl::Mut } else { Mutbl::Not }, inner))
+                let mut inner_ty = self.lower_ty(scope, inner, elided, holes);
+                // `&'a dyn Tr`：ライフタイムを省略したトレイトオブジェクトは参照と同じ生存期間（§8.10.5）
+                if let (ast::TypeKind::Dyn(bounds), TyKind::Dyn(d, s, a, _)) = (&inner.kind, inner_ty.kind()) {
+                    if !bounds.iter().any(|b| b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\'')) {
+                        inner_ty = Ty::new(TyKind::Dyn(*d, s.clone(), *a, r));
+                    }
+                }
+                Ty::new(TyKind::Ref(r, if *mutable { Mutbl::Mut } else { Mutbl::Not }, inner_ty))
             }
             T::Ptr { mutable, inner } => {
                 Ty::new(TyKind::Ptr(if *mutable { Mutbl::Mut } else { Mutbl::Not }, self.lower_ty(scope, inner, elided, holes)))
@@ -151,11 +157,20 @@ impl Tcx {
                 let mut principal: Option<TraitRef> = None;
                 let mut autos = 0u8;
                 let mut auto_principal = None;
+                // 省略時は 'static（参照の中なら、参照の生存期間に置き換える）。関数本体の中の型注釈などライフタイムを
+                // 推論する位置（Elided::Erased）では、参照と同じく推論する
+                let mut region = if matches!(elided, Elided::Erased) { Region::Erased } else { Region::Static };
+                let mut lifetimes = 0;
                 for b in bounds {
                     if b.segments.len() == 1 && b.segments[0].ident.name.starts_with('\'') {
-                        if b.segments[0].ident.name != "'static" {
+                        lifetimes += 1;
+                        if lifetimes > 1 {
                             self.emit(Diagnostic::error("E2019", "typeck-dyn-lifetime").span(b.span));
+                            continue;
                         }
+                        let mut id = b.segments[0].ident.clone();
+                        id.name = id.name.trim_start_matches('\'').into();
+                        region = self.lower_region(scope, &Some(id), b.span, elided);
                         continue;
                     }
                     // `dyn Fn(&str) -> usize` の中の省略した参照は、関数ポインタ型と同じく消去する
@@ -199,7 +214,7 @@ impl Tcx {
                     }
                 }
                 // Self を除いたトレイトの引数
-                Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into(), autos))
+                Ty::new(TyKind::Dyn(tr.def, tr.substs[1..].to_vec().into(), autos, region))
             }
             T::Path(p) => self.lower_path_ty(scope, p, elided, holes, t.span),
         }
@@ -763,6 +778,9 @@ impl Tcx {
             let trait_ref = ast.trait_.as_ref().and_then(|tp| {
                 self.lower_trait_path(&scope, tp, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid)
             });
+            // impl ヘッダのトレイトオブジェクト（`impl Fn for Box[dyn Fn…]` など）は、どの生存期間のものにも当てはまる
+            let self_ty = dyn_any_lifetime(&self_ty);
+            let trait_ref = trait_ref.map(|t| TraitRef { def: t.def, substs: DynAny.fold_substs(&t.substs) });
             let imp = self.impls.get_mut(&d).unwrap();
             imp.self_ty = self_ty;
             imp.trait_ref = trait_ref;
@@ -1311,7 +1329,7 @@ impl Tcx {
             for t in &tys {
                 t.walk(&mut |x| match x.kind() {
                     TyKind::Array(_, c) => consts.push(c.clone()),
-                    TyKind::Adt(_, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
+                    TyKind::Adt(_, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) => {
                         for g in s.iter() {
                             if let GenericArg::Const(c) = g {
                                 consts.push(c.clone());
@@ -1484,7 +1502,7 @@ pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
             out.push(*r);
             collect_regions(i, out);
         }
-        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _) => {
+        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) => {
             for a in s.iter() {
                 match a {
                     GenericArg::Ty(t) => collect_regions(t, out),
@@ -1492,11 +1510,29 @@ pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
                     _ => {}
                 }
             }
+            if let TyKind::Dyn(.., r) = t.kind() {
+                out.push(*r);
+            }
         }
         TyKind::Tuple(v) => v.iter().for_each(|t| collect_regions(t, out)),
         TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ptr(_, t) => collect_regions(t, out),
         _ => {}
     }
+}
+
+/// トレイトオブジェクトの 'static（省略時の既定）を「どの生存期間でもよい」（Erased）にする
+struct DynAny;
+impl TyFolder for DynAny {
+    fn fold_ty(&mut self, t: &Ty) -> Ty {
+        let t = self.super_fold_ty(t);
+        match t.kind() {
+            TyKind::Dyn(d, s, a, Region::Static) => Ty::new(TyKind::Dyn(*d, s.clone(), *a, Region::Erased)),
+            _ => t,
+        }
+    }
+}
+fn dyn_any_lifetime(t: &Ty) -> Ty {
+    DynAny.fold_ty(t)
 }
 
 /// 型の構文が `Self` そのものか
