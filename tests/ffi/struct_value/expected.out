@@ -1,0 +1,20 @@
+i2 20 10
+p 11 22
+m 42 6
+m2 7.5 8
+f2 4.5 -6
+f3 0 0 1
+d2 -2 1
+big 10 11 12 5
+big_sum 38
+big2 3 6 9 13.5
+small 255 1001
+fi 2.5 9
+gpr 87615
+sse 20328
+cb_m 8 7.5
+cb_big 2 4 6 4
+cb_f2 2 1
+export 20
+tup 1.5 7
+scale 2 -2

@@ -1,0 +1,42 @@
+// backends: native
+// 構造体・タプルを C の関数に値で渡し、値で受け取る（x86-64 System V、§11.5.3）
+@repr(C)
+struct DivT { quot: i32, rem: i32 }
+@repr(C)
+struct LDivT { quot: i64, rem: i64 }
+@repr(C)
+struct Complex { re: f64, im: f64 }
+@repr(C)
+struct ComplexF { re: f32, im: f32 }
+@repr(C)
+struct InAddr { s_addr: u32 }
+
+extern "C" {
+    fn div(a: i32, b: i32) -> DivT
+    fn ldiv(a: i64, b: i64) -> LDivT
+    fn cabs(z: Complex) -> f64
+    fn csqrt(z: Complex) -> Complex
+    fn cabsf(z: ComplexF) -> f32
+    fn conjf(z: ComplexF) -> ComplexF
+    fn inet_ntoa(a: InAddr) -> *const u8
+    fn strlen(s: *const u8) -> usize
+}
+
+fn main() {
+    // SAFETY: どれも引数を値で受け取るだけ
+    unsafe {
+        let d = div(17, 5)
+        println("{} {}", d.quot, d.rem)
+        let l = ldiv(-100000000000, 7)
+        println("{} {}", l.quot, l.rem)
+        println("{}", cabs(Complex { re: 3.0, im: 4.0 }))
+        let r = csqrt(Complex { re: -4.0, im: 0.0 })
+        println("{} {}", r.re, r.im)
+        println("{}", cabsf(ComplexF { re: 6.0, im: 8.0 }))
+        let c = conjf(ComplexF { re: 1.5, im: 2.5 })
+        println("{} {}", c.re, c.im)
+        let p = inet_ntoa(InAddr { s_addr: 0x0100007f })
+        let s = String.from_utf8_lossy(std.intrinsics.slice_from_raw_parts(p, strlen(p)))
+        println("{}", s)
+    }
+}

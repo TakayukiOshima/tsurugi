@@ -22,6 +22,7 @@ pub mod lint;
 pub mod mir;
 pub mod mir_build;
 pub mod borrowck;
+pub mod cabi;
 pub mod resolve;
 pub mod ty;
 pub mod typeck;

@@ -2,6 +2,7 @@
 //! MIR のブロックをそのまま Cranelift のブロックに対応させ、最適化は行わない。
 //! データレイアウトと呼出規約は LLVM バックエンドと共有する（差分テストの前提）。
 
+use crate::cabi::{ArgAbi, FnAbi, Reg};
 use crate::ctx::*;
 use crate::interp::ConstAlloc;
 use crate::layout::{Layout, LayoutCx, Prim, Variants};
@@ -19,6 +20,14 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use tsr_syntax::ast::BinOp;
+
+/// C の呼出し規約の 8 バイト分のレジスタの型
+fn creg(r: Reg) -> Type {
+    match r {
+        Reg::Int => types::I64,
+        Reg::Sse => types::F64,
+    }
+}
 
 fn clif_ty(p: Prim) -> Type {
     match p {
@@ -148,6 +157,9 @@ impl<'a> ClifGen<'a> {
 
     /// 引数・戻り値の型から関数のシグネチャを作る（LLVM バックエンドと同じ規約）
     fn make_sig(&self, inputs: &[Ty], output: &Ty, c_abi: bool) -> (Signature, bool) {
+        if c_abi {
+            return self.make_c_sig(inputs, output);
+        }
         let mut sig = self.module.make_signature();
         let ol = self.layout(output);
         let sret = !output.is_never() && !ol.is_zst() && ol.scalar.is_none();
@@ -182,10 +194,56 @@ impl<'a> ClifGen<'a> {
         (sig, sret)
     }
 
+    /// C の呼出し規約のシグネチャ（構造体の値渡しは cabi の分類に従う）
+    fn make_c_sig(&self, inputs: &[Ty], output: &Ty) -> (Signature, bool) {
+        let abi = crate::cabi::fn_abi(self.tcx, &self.lcx, inputs, output);
+        let mut sig = self.module.make_signature();
+        let sret = abi.sret();
+        if sret {
+            sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructReturn));
+        }
+        for (t, a) in inputs.iter().zip(&abi.args) {
+            match a {
+                ArgAbi::Ignore => {}
+                ArgAbi::Scalar(p) => {
+                    let mut a = AbiParam::new(clif_ty(*p));
+                    if matches!(p, Prim::I8 | Prim::I16) {
+                        let signed = matches!(t.kind(), TyKind::Int(i) if i.signed());
+                        a = if signed { a.sext() } else { a.uext() };
+                    }
+                    sig.params.push(a)
+                }
+                ArgAbi::Regs(rs) => sig.params.extend(rs.iter().map(|r| AbiParam::new(creg(*r)))),
+                ArgAbi::Memory => {
+                    let size = self.layout(t).size.div_ceil(8) * 8;
+                    sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructArgument(size as u32)));
+                }
+                ArgAbi::Indirect => sig.params.push(AbiParam::new(types::I64)),
+            }
+        }
+        match &abi.ret {
+            ArgAbi::Scalar(p) => {
+                let mut a = AbiParam::new(clif_ty(*p));
+                if matches!(p, Prim::I8 | Prim::I16) {
+                    a = a.uext();
+                }
+                sig.returns.push(a);
+            }
+            ArgAbi::Regs(rs) => sig.returns.extend(rs.iter().map(|r| AbiParam::new(creg(*r)))),
+            _ => {}
+        }
+        (sig, sret)
+    }
+
+    /// 関数の実体が C の呼出し規約か（`extern "C"` の宣言と、本体のある `extern "C" fn`）
+    fn inst_is_c(&self, inst: &Instance) -> bool {
+        matches!(&inst.kind, InstKind::Item(d) if crate::cabi::item_is_c(self.tcx, *d))
+    }
+
     fn inst_sig(&self, inst: &Instance) -> (Signature, bool) {
         if let Some(body) = self.tcx.instance_mir(inst) {
             let tys: Vec<Ty> = body.locals.iter().take(body.arg_count + 1).map(|l| mono_ty(self.tcx, &l.ty, &inst.substs)).collect();
-            return self.make_sig(&tys[1..], &tys[0], false);
+            return self.make_sig(&tys[1..], &tys[0], self.inst_is_c(inst));
         }
         if let InstKind::Item(d) = &inst.kind {
             if let Some(s) = self.tcx.fn_sigs.get(d) {
@@ -356,7 +414,7 @@ impl<'a> ClifGen<'a> {
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
         {
             let b = FunctionBuilder::new(&mut func, &mut fctx);
-            let mut fx = FnCx { g: self, b, inst: inst.clone(), body: body.clone(), locals: vec![], local_tys: vec![], blocks: vec![], sret: None, frefs: HashMap::new() };
+            let mut fx = FnCx { g: self, b, inst: inst.clone(), body: body.clone(), locals: vec![], local_tys: vec![], blocks: vec![], sret: None, frefs: HashMap::new(), cabi: None };
             fx.gen(sret);
             let cfg = fx.g.module.target_config();
             fx.b.seal_all_blocks();
@@ -687,6 +745,8 @@ struct FnCx<'g, 'a, 'f> {
     blocks: Vec<Block>,
     sret: Option<Value>,
     frefs: HashMap<FuncId, ir::FuncRef>,
+    /// C の呼出し規約で定義する関数（`extern "C" fn`）の引数・戻り値の渡し方
+    cabi: Option<FnAbi>,
 }
 
 impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
@@ -763,12 +823,33 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             self.sret = Some(params[0]);
             pi = 1;
         }
+        if self.g.inst_is_c(&self.inst) {
+            let tys = self.local_tys.clone();
+            self.cabi = Some(crate::cabi::fn_abi(self.tcx(), &self.g.lcx, &tys[1..=body.arg_count], &tys[0]));
+        }
+        let cabi = self.cabi.clone();
         for (i, t) in self.local_tys.clone().iter().enumerate() {
             let l = self.layout(t);
             let is_arg = i >= 1 && i <= body.arg_count;
+            let regs = cabi.as_ref().and_then(|a| match if i == 0 { &a.ret } else { a.args.get(i - 1)? } {
+                ArgAbi::Regs(rs) => Some(rs.len()),
+                _ => None,
+            });
             if i == 0 && sret {
                 let p = self.sret.unwrap();
                 self.locals.push(p);
+            } else if is_arg && regs.is_some() {
+                // レジスタで受け取った構造体を 8 バイトずつ領域に書く
+                let s = self.slot(l.size.max(16), l.align.max(8));
+                for k in 0..regs.unwrap() {
+                    let pv = params[pi];
+                    pi += 1;
+                    self.store(pv, s, 8 * k as i32);
+                }
+                self.locals.push(s);
+            } else if i == 0 && regs.is_some() {
+                let s = self.slot(l.size.max(16), l.align.max(8));
+                self.locals.push(s);
             } else if is_arg && !l.is_zst() && !t.is_never() {
                 let pv = params[pi];
                 pi += 1;
@@ -1546,7 +1627,11 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 sw.emit(&mut self.b, x, ob);
             }
             TermKind::Return => {
-                if self.sret.is_some() {
+                if let Some(ArgAbi::Regs(rs)) = self.cabi.as_ref().map(|a| a.ret.clone()) {
+                    let p = self.locals[0];
+                    let vs: Vec<Value> = rs.iter().enumerate().map(|(k, r)| self.b.ins().load(creg(*r), MemFlagsData::new(), p, 8 * k as i32)).collect();
+                    self.b.ins().return_(&vs);
+                } else if self.sret.is_some() {
                     self.b.ins().return_(&[]);
                 } else {
                     let rt = self.local_tys[0].clone();
@@ -1651,6 +1736,25 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         }
     }
 
+    /// 引数を並べる。C の呼出し規約では、レジスタで渡す構造体を 16 バイトの領域に写して 8 バイトずつ読む
+    fn push_args(&mut self, args: &[Operand], cabi: Option<&FnAbi>, c_abi: bool, argv: &mut Vec<Value>) {
+        for (i, a) in args.iter().enumerate() {
+            if let Some(ArgAbi::Regs(rs)) = cabi.map(|c| &c.args[i]) {
+                let t = self.operand_ty(a);
+                let l = self.layout(&t);
+                let src = self.pass_arg(a, c_abi).unwrap();
+                let tmp = self.slot(16, l.align.max(8));
+                self.memcpy(tmp, src, l.size);
+                for (k, r) in rs.iter().enumerate() {
+                    let v = self.b.ins().load(creg(*r), MemFlagsData::new(), tmp, 8 * k as i32);
+                    argv.push(v);
+                }
+            } else if let Some(v) = self.pass_arg(a, c_abi) {
+                argv.push(v);
+            }
+        }
+    }
+
     fn call(&mut self, func: &Operand, args: &[Operand], dest: &Place, target: Option<BB>) {
         let fty = self.operand_ty(func);
         let dst = self.place(dest);
@@ -1662,7 +1766,22 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         };
         let ret_ty = if callee_never { Ty::new(TyKind::Never) } else { dst.ty.clone() };
         let rl = self.layout(&ret_ty);
-        let sret = !ret_ty.is_never() && !rl.is_zst() && rl.scalar.is_none();
+        // C の呼出し規約：実引数の型で分類する（可変長引数の部分も同じ規則）
+        let is_c = match fty.kind() {
+            TyKind::FnDef(d, _) => crate::cabi::item_is_c(self.tcx(), *d) && !self.tcx().fn_sig(*d).is_intrinsic,
+            TyKind::FnPtr(s) => s.abi_c,
+            _ => false,
+        };
+        let cabi = if is_c {
+            let tys: Vec<Ty> = args.iter().map(|a| self.operand_ty(a)).collect();
+            Some(crate::cabi::fn_abi(self.tcx(), &self.g.lcx, &tys, &ret_ty))
+        } else {
+            None
+        };
+        let sret = match &cabi {
+            Some(a) => a.sret(),
+            None => !ret_ty.is_never() && !rl.is_zst() && rl.scalar.is_none(),
+        };
         let overlaps = args.iter().any(|a| a.place().map(|p| p.local == dest.local).unwrap_or(false));
         let call_inst = match fty.kind() {
             TyKind::FnDef(d, s) => {
@@ -1682,23 +1801,16 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 } else {
                     None
                 };
-                for a in args {
-                    if let Some(v) = self.pass_arg(a, c_abi) {
-                        argv.push(v);
-                    }
-                }
+                self.push_args(args, cabi.as_ref(), c_abi, &mut argv);
                 let f = self.g.inst_func(&inst);
                 let fr = self.fref(f);
                 let variadic = matches!(&inst.kind, InstKind::Item(d) if self.tcx().fn_sigs.get(d).map(|s| s.variadic).unwrap_or(false));
                 let c = if variadic {
-                    // 可変長引数：実際の引数に合わせたシグネチャで間接呼出し
-                    let mut sig = self.g.module.make_signature();
-                    for a in &argv {
-                        let ty = self.b.func.dfg.value_type(*a);
-                        sig.params.push(AbiParam::new(ty));
-                    }
-                    let (orig, _) = self.g.inst_sig(&inst);
-                    sig.returns = orig.returns.clone();
+                    // 可変長引数：実際の引数の型に合わせたシグネチャで間接呼出し
+                    let tys: Vec<Ty> = args.iter().map(|a| self.operand_ty(a)).collect();
+                    let InstKind::Item(d) = &inst.kind else { unreachable!() };
+                    let out = self.mono(&self.tcx().fn_sig(*d).output);
+                    let (sig, _) = self.g.make_sig(&tys, &out, true);
                     let sr = self.b.import_signature(sig);
                     let fp = self.b.ins().func_addr(types::I64, fr);
                     self.b.ins().call_indirect(sr, fp, &argv)
@@ -1714,7 +1826,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     TyKind::FnPtr(s) => (s.inputs.clone(), s.output.clone()),
                     _ => (vec![], Ty::unit()),
                 };
-                let (sig, _) = self.g.make_sig(&ins, &out, false);
+                let (sig, _) = self.g.make_sig(&ins, &out, is_c);
                 let mut argv = vec![];
                 let sret_ptr = if sret {
                     let p = if overlaps { self.slot(rl.size, rl.align) } else { dst.ptr };
@@ -1723,17 +1835,21 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 } else {
                     None
                 };
-                for a in args {
-                    if let Some(v) = self.pass_arg(a, false) {
-                        argv.push(v);
-                    }
-                }
+                self.push_args(args, cabi.as_ref(), is_c, &mut argv);
                 let sr = self.b.import_signature(sig);
                 (self.b.ins().call_indirect(sr, fp, &argv), sret_ptr)
             }
         };
         let (c, sret_ptr) = call_inst;
-        if !sret && !ret_ty.is_never() && !rl.is_zst() {
+        if let Some(ArgAbi::Regs(_)) = cabi.as_ref().map(|a| &a.ret) {
+            // レジスタで返った構造体を 8 バイトずつ書き、大きさの分だけ写す
+            let rs: Vec<Value> = self.b.inst_results(c).to_vec();
+            let tmp = self.slot(16, rl.align.max(8));
+            for (k, r) in rs.into_iter().enumerate() {
+                self.store(r, tmp, 8 * k as i32);
+            }
+            self.memcpy(dst.ptr, tmp, rl.size);
+        } else if !sret && !ret_ty.is_never() && !rl.is_zst() {
             let r = self.b.inst_results(c).first().copied();
             if let Some(r) = r {
                 self.store(r, dst.ptr, 0);

@@ -1,0 +1,95 @@
+// C の関数と構造体を値で受け渡す（x86-64 System V、§11.5.3）
+@repr(C)
+struct I2 { a: i32, b: i32 }
+@repr(C)
+struct P { a: i64, b: i64 }
+@repr(C)
+struct M { i: i64, d: f64 }
+@repr(C)
+struct M2 { d: f64, i: i32 }
+@repr(C)
+struct F2 { x: f32, y: f32 }
+@repr(C)
+struct F3 { x: f32, y: f32, z: f32 }
+@repr(C)
+struct D2 { x: f64, y: f64 }
+@repr(C)
+struct Big { a: i64, b: i64, c: i64, d: f64 }
+@repr(C)
+struct Small { a: u8, b: u16 }
+@repr(C)
+struct FI { f: f32, i: i32 }
+
+extern "C" {
+    fn i2_swap(v: I2) -> I2
+    fn p_add(x: P, y: P) -> P
+    fn m_mix(m: M, k: f64) -> M
+    fn m2_mix(m: M2) -> M2
+    fn f2_scale(v: F2, k: f32) -> F2
+    fn f3_cross(a: F3, b: F3) -> F3
+    fn d2_rot(v: D2) -> D2
+    fn big_make(s: i64) -> Big
+    fn big_sum(b: Big) -> i64
+    fn big_twice(b: Big, k: i32) -> Big
+    fn small_inc(s: Small) -> Small
+    fn fi_mix(v: FI) -> FI
+    fn gpr_spill(a: i64, b: i64, c: i64, d: i64, e: i64, p: P, f: i64) -> i64
+    fn sse_spill(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, v: D2, h: f64) -> f64
+    fn call_m(cb: extern "C" fn(M, i64) -> M, m: M) -> M
+    fn call_big(cb: extern "C" fn(Big, D2) -> Big, b: Big) -> Big
+    fn call_f2(cb: extern "C" fn(F2) -> F2, v: F2) -> F2
+    fn use_export() -> f64
+}
+
+extern "C" fn m_cb(m: M, k: i64) -> M { M { i: m.i + k, d: m.d * k as f64 } }
+extern "C" fn big_cb(b: Big, v: D2) -> Big { Big { a: b.a + 1, b: b.b + 2, c: b.c + 3, d: b.d + v.x + v.y } }
+extern "C" fn f2_cb(v: F2) -> F2 { F2 { x: v.y, y: v.x } }
+
+@export
+extern "C" fn tsr_scale(v: D2, k: f64) -> D2 { D2 { x: v.x * k, y: v.y * k } }
+
+// Tsurugi どうしでも C の呼出し規約で受け渡す（タプル・配列を含む）
+extern "C" fn tup(t: (i32, f64), a: [3]u8) -> (f64, i32) { (t.1 + a[0] as f64, t.0 + a[2] as i32) }
+
+fn main() {
+    // SAFETY: どれも引数を値で受け取って値を返すだけ
+    unsafe {
+        let v = i2_swap(I2 { a: 1, b: 2 })
+        println("i2 {} {}", v.a, v.b)
+        let p = p_add(P { a: 1, b: 2 }, P { a: 10, b: 20 })
+        println("p {} {}", p.a, p.b)
+        let m = m_mix(M { i: 21, d: 1.5 }, 4.0)
+        println("m {} {}", m.i, m.d)
+        let m2 = m2_mix(M2 { d: 0.5, i: 7 })
+        println("m2 {} {}", m2.d, m2.i)
+        let f = f2_scale(F2 { x: 1.5, y: -2.0 }, 3.0)
+        println("f2 {} {}", f.x, f.y)
+        let c = f3_cross(F3 { x: 1.0, y: 0.0, z: 0.0 }, F3 { x: 0.0, y: 1.0, z: 0.0 })
+        println("f3 {} {} {}", c.x, c.y, c.z)
+        let r = d2_rot(D2 { x: 1.0, y: 2.0 })
+        println("d2 {} {}", r.x, r.y)
+        let b = big_make(10)
+        println("big {} {} {} {}", b.a, b.b, b.c, b.d)
+        println("big_sum {}", big_sum(b))
+        let b2 = big_twice(Big { a: 1, b: 2, c: 3, d: 4.5 }, 3)
+        println("big2 {} {} {} {}", b2.a, b2.b, b2.c, b2.d)
+        let s = small_inc(Small { a: 254, b: 1 })
+        println("small {} {}", s.a, s.b)
+        let fi = fi_mix(FI { f: 1.25, i: 10 })
+        println("fi {} {}", fi.f, fi.i)
+        println("gpr {}", gpr_spill(1, 2, 3, 4, 5, P { a: 6, b: 7 }, 8))
+        println("sse {}", sse_spill(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, D2 { x: 0.5, y: 0.25 }, 2.0))
+        let cm = call_m(m_cb, M { i: 5, d: 2.5 })
+        println("cb_m {} {}", cm.i, cm.d)
+        let cb = call_big(big_cb, Big { a: 1, b: 2, c: 3, d: 0.0 })
+        println("cb_big {} {} {} {}", cb.a, cb.b, cb.c, cb.d)
+        let cf = call_f2(f2_cb, F2 { x: 1.0, y: 2.0 })
+        println("cb_f2 {} {}", cf.x, cf.y)
+        println("export {}", use_export())
+    }
+    let fp: extern "C" fn((i32, f64), [3]u8) -> (f64, i32) = tup
+    let (x, y) = fp((4, 0.5), [1, 2, 3])
+    println("tup {} {}", x, y)
+    let d = tsr_scale(D2 { x: 1.0, y: -1.0 }, 2.0)
+    println("scale {} {}", d.x, d.y)
+}

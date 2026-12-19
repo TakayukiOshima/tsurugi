@@ -514,3 +514,37 @@ fn incremental_borrowck() {
     assert_eq!(stat(&t7).0, 0, "{}", t7);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// C の関数と構造体を値で受け渡す（§11.5.3）：tests/ffi/struct_value の C を clang で静的ライブラリにし、
+/// 両方のバックエンドで C の関数の呼出し・C からの呼び返し・公開した関数の呼出しを照合する
+#[test]
+fn ffi_struct_value() {
+    let clang = std::env::var("TSR_CLANG").unwrap_or_else(|_| "clang".into());
+    if !Command::new(&clang).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        eprintln!("clang not found: ffi_struct_value skipped");
+        return;
+    }
+    let src = root().join("ffi/struct_value");
+    let dir = std::env::temp_dir().join(format!("tsr-ffi-struct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("c")).unwrap();
+    for f in ["Tsurugi.toml", "src/main.tsr", "c/ffitest.c"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let o = Command::new(&clang).args(["-O2", "-c", "c/ffitest.c", "-o", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+    assert!(o.status.success(), "clang failed:\n{}", output_text(&o));
+    let o = Command::new("ar").args(["rcs", "c/libffitest.a", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+    assert!(o.status.success(), "ar failed:\n{}", output_text(&o));
+    let want = std::fs::read_to_string(src.join("expected.out")).unwrap();
+    let mut failures = vec![];
+    for m in [vec!["--backend=fast"], vec!["--backend=llvm"], vec!["--backend=llvm", "--release"]] {
+        let o = tsr().arg("run").args(&m).current_dir(&dir).output().unwrap();
+        let got = output_text(&o);
+        if !o.status.success() || got != want {
+            failures.push(format!("{:?}:\n--- want\n{}--- got\n{}", m, want, got));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
