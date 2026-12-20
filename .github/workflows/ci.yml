@@ -80,3 +80,16 @@ jobs:
       - name: tests/run and FFI on aarch64 (debug and release)
         run: cargo test --release --test suite -- aarch64_target ffi_struct_value
 
+  proofs:
+    # 形式証明：Lean 4（N-S-01、Tsurugi の所有権コア計算体系の記憶安全性）と Coq（SR-12、Kura の CDT・fastpath）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Coq と Lean 4
+        run: |
+          sudo apt-get update && sudo apt-get install -y coq
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.24.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: 証明の検査（sorry・Admitted・独自の公理がないこと）
+        run: python3 scripts/check_proofs.py --require

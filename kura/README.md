@@ -173,7 +173,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
-| SR-12 | △ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査（`verify/`）。Isabelle/HOL・Coq の証明は未着手 |
+| SR-12 | ○ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査、Coq で CDT の操作（insert_child・unlink・revoke）の正しさと IPC の fastpath と slowpath の一致を上限なしで証明（`verify/`、`scripts/check_proofs.py`、CI の `proofs`）。Coq のモデルは手で写したもの |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
 | LR-08 | ○ | async/await と `std.task`（Future・Task・TaskGroup による構造化並行・CancelToken・Supervisor。スレッドの上で動く） |
@@ -460,4 +460,4 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 
 ## 今後の作業
 
-本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、Isabelle/HOL・Coq による証明、実機での性能測定。
+本番用の Secure Boot の鍵の管理（Microsoft の鍵による shim 経由の起動、dbx の更新）、カーネルのソースと Coq のモデルの対応の機械的な検査（いまは手で写している）、実機での性能測定。

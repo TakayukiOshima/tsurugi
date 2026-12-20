@@ -22,7 +22,7 @@ IR から証明する項目は、カーネルの該当箇所に誤りを入れ�
 （`plan` の整列を外す → retype_bounds、`derive` の `&` を `|` にする → cap_mint_rights）。
 
 上限の理由：cdt_insert_remove は各操作が隣接する高々 3 要素だけを書き換えるため、8 要素で全ての隣接パターンを含みます。
-上限なしの証明は Isabelle/HOL または Coq で行う予定です（未着手）。
+上限なしの証明は下の Coq で行っています（cdt_insert_remove・revoke_complete を任意の大きさの木で）。
 
 ## TLA+（モデル検査）
 
@@ -35,7 +35,15 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 KuraCap
 | `tla/KuraCap.tla` | Mint・Delete・Revoke を任意の順で：権限が増えない、親は生きている、Revoke 後に子孫なし | 8,779 状態、違反なし |
 | `tla/KuraIpcTimeout.tla` | 期限切れのスレッドだけが Timeout で起き、待ち行列とタイムアウト待ちの両方から外れる | 2,474 状態、違反なし |
 
-## 未着手
+## Coq（上限なしの証明）：`python3 scripts/check_proofs.py`
 
-fastpath_equiv（fastpath と slowpath の結果の一致）の Isabelle/HOL・Coq による証明。現在の実装は fastpath でも通常経路と同じ
-`ipc.send` を呼び、実行キューの出し入れだけを省くため、両者の状態の差は「実行キューに入って直ちに出る」ことだけです。
+`coq/` の証明は Coq 8.18 で通り、`check_proofs.py` が Admitted・独自の公理がないこと（`Print Assumptions` が
+「Closed under the global context」）も確かめます（CI の `proofs`）。モデルは上の Z3 の「手」と同じく手で写したもので、
+対応するコードを変えたら記述も更新してください。
+
+| ファイル | 対象（kura/kernel/src） | 性質 |
+|---|---|---|
+| `coq/Cdt.v` | `object/cdt.tsr`・`object/cnode.tsr` の `revoke` | CDT を深さ優先順の（CTE, 深さ）の列として、任意の長さで：insert_child・unlink（子なし）・revoke が正しい形（先頭の深さ 0、各深さは直前 + 1 以下）を保つ。insert_child の後に親は子を持つ。revoke の後に対象は子を持たず、取り除くのは子孫（直後の深さが大きい連なり）だけで、前後の CTE は残る。revoke は二度しても同じ。子孫の子孫は子孫 |
+| `coq/Fastpath.v` | `syscall.tsr` の SYS_CALL の fastpath（`fastpath_target` と直後の切り替え）・`sched/sched.tsr` の `enqueue_nl`・`pick_next` | fastpath_equiv：両方の道は同じ `ipc.send_op` を呼ぶため、違い得るのは実行キューと次に走るスレッドだけ。受信側より優先度が高いか等しいスレッドが待っていなければ二つの道の結果は完全に一致し、そうでなくても fastpath の選択はスケジューラの不変条件（走るスレッドの優先度 ≥ 待っているすべての優先度）を満たし、走るスレッドの優先度と「走る＋待つ」スレッドの集まりは slowpath と同じ |
+
+Isabelle/HOL は使っていません（同じ性質を Coq で証明しています）。
