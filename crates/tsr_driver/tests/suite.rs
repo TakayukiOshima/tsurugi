@@ -912,6 +912,60 @@ fn verify_ir() {
 }
 
 /// AArch64 へのクロスコンパイルを試せるか（qemu-user、/usr/aarch64-linux-gnu の C ライブラリ、ld.lld）
+fn windows_available() -> bool {
+    let ok = |c: &str, a: &str| Command::new(c).arg(a).output().map(|o| o.status.success()).unwrap_or(false);
+    std::env::consts::ARCH == "x86_64" && ok("wine", "--version") && ok("ld.lld", "--version") && Path::new("/usr/x86_64-w64-mingw32/lib").is_dir()
+}
+
+/// Windows 向け（LR-10）：tests/run のプログラムを `--target=windows` のデバッグ・リリースでビルドし（mingw-w64 と lld で PE、
+/// ランタイムは Win32 版）、wine で動かして Linux と同じ出力（.out）になることを確かめる。`// windows: skip` の試験は除く。
+/// Windows だけの試験（tests/windows：子プロセス・ファイル・UTF-8 のパス）と、fork のないプロパティテストの縮小も確かめる
+#[test]
+fn windows_target() {
+    if !windows_available() {
+        eprintln!("wine, the mingw-w64 sysroot or ld.lld not found: windows_target skipped");
+        return;
+    }
+    // wine の設定（~/.wine）を最初に 1 回だけ作る（並べて起動すると作成が競合する）
+    let _ = Command::new("wine").args(["cmd", "/c", "exit"]).env_remove("TMPDIR").env("WINEDEBUG", "-all").output();
+    let mut fs: Vec<PathBuf> = files("run").into_iter().filter(|f| header(&std::fs::read_to_string(f).unwrap_or_default(), "windows").is_none()).collect();
+    fs.extend(files("windows"));
+    let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(f) = fs.get(i) else { break };
+                let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
+                for mode in [None, Some("--release")] {
+                    let mut c = tsr();
+                    c.current_dir(f.parent().unwrap()).arg("run").arg("--target=windows").args(mode).arg(f.file_name().unwrap());
+                    let out = c.output().unwrap();
+                    let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
+                    if got != want {
+                        failures.lock().unwrap().push(format!("{} {:?}:\n--- want\n{}--- got\n{}", f.display(), mode, want, got));
+                    }
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
+    // プロパティテスト：fork がないので、テストの実行ファイルを子として動かして反例を縮める（Linux と同じ最小の反例）
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/testing");
+    let out = tsr().current_dir(&dir).arg("test").arg("--target=windows").output().unwrap();
+    let text = output_text(&out);
+    assert!(text.contains("minimal counterexample (3 shrinks): [0, 0, 0]"), "{}", text);
+    assert!(text.contains("minimal counterexample (2 shrinks): 50"), "{}", text);
+    assert!(text.contains("10 passed; 3 failed"), "{}", text);
+    // 高速バックエンド（Cranelift）は Windows の COFF を出さない
+    let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/windows/fs.tsr");
+    let out = tsr().arg("run").arg("--target=windows").arg("--backend=fast").arg(&f).output().unwrap();
+    assert!(!out.status.success() && output_text(&out).contains("does not support x86_64-pc-windows-gnu"), "{}", output_text(&out));
+}
+
 fn aarch64_available() -> bool {
     let ok = |c: &str, a: &str| Command::new(c).arg(a).output().map(|o| o.status.success()).unwrap_or(false);
     std::env::consts::ARCH == "x86_64" && ok("qemu-aarch64", "--version") && ok("ld.lld", "--version") && Path::new("/usr/aarch64-linux-gnu/lib").is_dir()

@@ -1,4 +1,5 @@
 // backends: native
+// windows: skip（glibc の関数（inet_ntoa など）を直接呼ぶ）
 // 構造体・タプルを C の関数に値で渡し、値で受け取る（x86-64 System V、§11.5.3）
 @repr(C)
 struct DivT { quot: i32, rem: i32 }

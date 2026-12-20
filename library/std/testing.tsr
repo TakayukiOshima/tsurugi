@@ -16,6 +16,8 @@
 //! - `forall_with`：作り方・縮め方を関数で渡す汎用の検査
 //!
 //! 各ケースは子プロセス（fork）で実行するので、プロパティの中のパニック（`assert_eq` など）も失敗として扱い、縮められる。
+//! fork のない環境（Windows）では、同じテストの実行ファイルを子として起動し、子はシードから同じ値を作り直して調べる
+//! （環境変数 `TSR_PROPTEST_NOFORK` を設定すると Linux でもこの方式になる）。
 //! 環境変数 `TSR_PROPTEST_SEED` でシードを、`TSR_PROPTEST_CASES` でケース数を変えられる。シードの既定はテスト名から決まる（再現可能）。
 
 /// 乱数の生成器（SplitMix64）と、作る値の大きさの目安（ケースが進むほど大きくなる）
@@ -350,16 +352,144 @@ fn name_seed(name: &str) -> u64 {
     h
 }
 
-/// 1ケースを子プロセスで実行し、失敗したら真（fork できなければこのプロセスで実行する）
-fn case_fails[T: Clone](prop: &dyn Fn(T) -> bool, v: &T) -> bool {
+/// 1ケースを子プロセス（fork）で実行し、失敗したら Some(true)。fork できなければ（Windows）None
+fn fork_case[T: Clone](prop: &dyn Fn(T) -> bool, v: &T) -> Option[bool] {
+    if std.env.var("TSR_PROPTEST_NOFORK").is_some() { return None }
     // SAFETY: 子は値の写しでプロパティを1回だけ呼び、後始末をせずに終了する。親は子を待つだけ
     let pid = unsafe { std.sys.tsr_fork_quiet() }
     if pid == 0 {
         let ok = prop(v.clone())
         unsafe { std.sys.tsr_exit_now(if ok { 0 } else { 1 }) }
     }
-    if pid < 0 { return !prop(v.clone()) }
-    unsafe { std.sys.tsr_wait_status(pid) } != 0
+    if pid < 0 { return None }
+    Some(unsafe { std.sys.tsr_wait_status(pid) } != 0)
+}
+
+/// i 番目（0 から）のケースの大きさの目安。ケースが進むほど大きくなる
+fn case_size(i: u32, n: u32) -> usize { 1 + (i as usize) * 99 / (if n > 1 { n as usize - 1 } else { 1 }) }
+
+/// fork のない環境での子プロセスへの指示（`<名前>\t<ケース番号>\t<縮めた道筋>`、ケース番号が `scan` なら全ケースを調べる）
+const REPLAY_ENV: &str = "TSR_PROPTEST_REPLAY"
+const CASE_MARK: &str = "tsr-proptest-case "
+
+/// シードから i 番目のケースの値を作り直し、縮め方の候補の番号の列（道筋）をたどる。たどれなければ None
+fn replay_value[T](seed: u64, n: u32, i: u32, path: &[]usize, generate: &dyn Fn(&mut Gen) -> T, shrink: &dyn Fn(&T) -> Vec[T]) -> Option[T] {
+    let mut g = Gen.new(seed)
+    let mut j = 0u32
+    let mut v = None
+    while j <= i {
+        g.set_size(case_size(j, n))
+        v = Some(generate(&mut g))
+        j += 1
+    }
+    let mut cur = v?
+    for k in path.iter() {
+        let mut cs = shrink(&cur)
+        if *k >= cs.len() { return None }
+        cur = cs.swap_remove(*k)
+    }
+    Some(cur)
+}
+
+fn path_text(path: &[]usize) -> String {
+    let mut s = String.new()
+    for (j, k) in path.iter().enumerate() {
+        if j > 0 { s.push_str(",") }
+        s.push_str(&format("{}", k))
+    }
+    s
+}
+
+/// 同じテストの実行ファイルを、REPLAY_ENV の指示つきで子として動かす（TSR_TEST_INDEX などは受け継ぐ）
+fn run_replay(name: &str, what: &str) -> std.process.Output {
+    let args = std.env.args()
+    let exe = if args.is_empty() { String.new() } else { args[0].clone() }
+    match std.process.Command.new(exe.as_str()).env(REPLAY_ENV, format("{}\t{}", name, what).as_str()).output() {
+        Ok(o) => o,
+        Err(_) => panic("property test: could not start the test executable again (no fork on this platform)"),
+    }
+}
+
+/// 子プロセスとしての役目（REPLAY_ENV があるとき）。対象の性質でなければ何もしない
+fn replay_child[T](spec: &str, name: &str, seed: u64, n: u32, generate: &dyn Fn(&mut Gen) -> T, shrink: &dyn Fn(&T) -> Vec[T], prop: &dyn Fn(T) -> bool) {
+    let parts: Vec[&str] = spec.split("\t").collect()
+    if parts.len() < 2 || parts[0] != name { return }
+    if parts[1] == "scan" {
+        let mut g = Gen.new(seed)
+        let mut i = 0u32
+        while i < n {
+            g.set_size(case_size(i, n))
+            let v = generate(&mut g)
+            println("{}{}", CASE_MARK, i)
+            if !prop(v) { unsafe { std.sys.tsr_exit_now(1) } }
+            i += 1
+        }
+        unsafe { std.sys.tsr_exit_now(0) }
+    }
+    let i: u32 = parts[1].parse().unwrap_or(0)
+    let mut path = Vec.new()
+    if parts.len() > 2 && !parts[2].is_empty() {
+        for k in parts[2].split(",") {
+            let x: usize = k.parse().unwrap_or(0)
+            path.push(x)
+        }
+    }
+    let ok = match replay_value(seed, n, i, path.as_slice(), generate, shrink) { Some(v) => prop(v), None => true }
+    unsafe { std.sys.tsr_exit_now(if ok { 0 } else { 1 }) }
+}
+
+/// 反例を表示し、最小の反例でもう一度（このプロセスで）実行してパニックする
+fn report_failure[T: std.fmt.Debug + Clone](name: &str, i: u32, n: u32, seed: u64, steps: u32, cur: T, prop: &dyn Fn(T) -> bool) -> ! {
+    eprintln("property `{}` failed at case {} of {} (seed {})", name, i + 1, n, seed)
+    eprintln("minimal counterexample ({} shrinks): {:?}", steps, cur)
+    eprintln("rerun with TSR_PROPTEST_SEED={}", seed)
+    if prop(cur.clone()) {
+        panic("property failed in a child process but passed when rerun (it may depend on outside state)")
+    }
+    panic("property returned false or Err")
+}
+
+/// fork のない環境（Windows）での検査：全ケースを 1 つの子プロセスで調べ、失敗したケースを
+/// 候補ごとの子プロセスで縮める。子はシードから同じ値を作り直す（作り方・縮め方は決定的であること）
+fn forall_spawned[T: std.fmt.Debug + Clone](name: &str, n: u32, seed: u64, generate: &dyn Fn(&mut Gen) -> T, shrink: &dyn Fn(&T) -> Vec[T], prop: &dyn Fn(T) -> bool) {
+    let o = run_replay(name, "scan")
+    if o.status == 0 && !o.timed_out { return }
+    let text = String.from_utf8_lossy(o.stdout.as_slice())
+    let mut failed: Option[u32] = None
+    for l in text.lines() {
+        let l = l.trim_end()
+        if l.starts_with(CASE_MARK) {
+            let ws: Vec[&str] = l.split(" ").collect()
+            failed = ws[ws.len() - 1].parse().ok()
+        }
+    }
+    let i = match failed {
+        Some(i) => i,
+        None => panic("property `{}`: the test executable failed before running a case (exit {})", name, o.status),
+    }
+    let mut cur = match replay_value(seed, n, i, &[], generate, shrink) { Some(v) => v, None => panic("property: could not regenerate the failing case") }
+    let mut path: Vec[usize] = Vec.new()
+    let mut steps = 0u32
+    let mut tries = 0u32
+    let mut progress = true
+    while progress && tries < MAX_SHRINKS {
+        progress = false
+        let mut k = 0usize
+        for c in shrink(&cur) {
+            tries += 1
+            path.push(k)
+            if run_replay(name, format("{}\t{}", i, path_text(path.as_slice())).as_str()).status != 0 {
+                cur = c
+                steps += 1
+                progress = true
+                break
+            }
+            path.pop()
+            k += 1
+            if tries >= MAX_SHRINKS { break }
+        }
+    }
+    report_failure(name, i, n, seed, steps, cur, prop)
 }
 
 /// 作り方・縮め方を関数で渡す汎用の検査。cases 回（環境変数 TSR_PROPTEST_CASES が優先）値を作ってプロパティを調べ、
@@ -373,37 +503,40 @@ pub fn forall_with[T: std.fmt.Debug + Clone](
 ) {
     let n = match env_u64("TSR_PROPTEST_CASES") { Some(c) => c as u32, None => if cases == 0 { DEFAULT_CASES } else { cases } }
     let seed = match env_u64("TSR_PROPTEST_SEED") { Some(s) => s, None => name_seed(name) }
+    if let Some(spec) = std.env.var(REPLAY_ENV) {
+        // fork のない環境で、親のテストから動かされた子。ほかの性質は調べない
+        replay_child(spec.as_str(), name, seed, n, generate, shrink, prop)
+        return
+    }
     let mut g = Gen.new(seed)
     let mut i = 0u32
     while i < n {
-        g.set_size(1 + (i as usize) * 99 / (if n > 1 { n as usize - 1 } else { 1 }))
+        g.set_size(case_size(i, n))
         let v = generate(&mut g)
-        if case_fails(prop, &v) {
-            // 縮める：失敗する候補が見つかる限り、最初のものへ移る
-            let mut cur = v
-            let mut steps = 0u32
-            let mut tries = 0u32
-            let mut progress = true
-            while progress && tries < MAX_SHRINKS {
-                progress = false
-                for c in shrink(&cur) {
-                    tries += 1
-                    if case_fails(prop, &c) {
-                        cur = c
-                        steps += 1
-                        progress = true
-                        break
+        match fork_case(prop, &v) {
+            None => return forall_spawned(name, n, seed, generate, shrink, prop),
+            Some(false) => {}
+            Some(true) => {
+                // 縮める：失敗する候補が見つかる限り、最初のものへ移る
+                let mut cur = v
+                let mut steps = 0u32
+                let mut tries = 0u32
+                let mut progress = true
+                while progress && tries < MAX_SHRINKS {
+                    progress = false
+                    for c in shrink(&cur) {
+                        tries += 1
+                        if fork_case(prop, &c) == Some(true) {
+                            cur = c
+                            steps += 1
+                            progress = true
+                            break
+                        }
+                        if tries >= MAX_SHRINKS { break }
                     }
-                    if tries >= MAX_SHRINKS { break }
                 }
+                report_failure(name, i, n, seed, steps, cur, prop)
             }
-            eprintln("property `{}` failed at case {} of {} (seed {})", name, i + 1, n, seed)
-            eprintln("minimal counterexample ({} shrinks): {:?}", steps, cur)
-            eprintln("rerun with TSR_PROPTEST_SEED={}", seed)
-            if prop(cur.clone()) {
-                panic("property failed in a child process but passed when rerun (it may depend on outside state)")
-            }
-            panic("property returned false or Err")
         }
         i += 1
     }

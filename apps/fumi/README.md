@@ -178,7 +178,7 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 
 ### Windows 版（未実装の部分）
 
-Windows に固有の部分は、**Tsurugi が Windows を対象にコンパイルできない**（Linux x86_64 だけ。コンパイル時の対象 OS の選択もない）ため、まだ作れません。
+Tsurugi は Windows の x86_64 を対象にコンパイルできるようになりました（`tsr build --target=windows`、言語仕様 §15.3.1。標準ライブラリのファイル・子プロセス・スレッドは Win32 で動く）。ただし Windows に固有の層（下の表）はまだ実装していません。Tsurugi にはコンパイル時の対象 OS の選択（`cfg`）がないため、Windows 版の層は OS ごとの `[native]` の C のコードか、実行時の判定で切り替えることになります。
 OS に依らない部分（コア・API・画面・更新の検証）は共通で、次を Windows 版の層として置き換える設計です。
 
 | 部分 | Windows 版 | Linux 版（実装済み） |

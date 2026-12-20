@@ -461,7 +461,7 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
     let start = std::time::Instant::now();
     let work = target_dir(m, f.release);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let exe = work.join(name);
+    let exe = work.join(crate::target::current().exe_name(name));
     if let (Some(m), tsr_compiler::BuildKind::Bin) = (m, &kind) {
         if let Some(t) = &m.target {
             let ll = tsr_compiler::emit_llvm(tcx, tsr_compiler::BuildKind::Freestanding).map_err(|errs| {
@@ -482,9 +482,9 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
     }
     let mut backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
     // 高速バックエンド（Cranelift）は x86_64 だけを出力する。ほかのアーキテクチャはデバッグビルドも LLVM で作る
-    if target.arch != "x86_64" {
+    if target.arch != "x86_64" || target.is_windows() {
         if f.backend == "fast" {
-            return Err(format!("--backend=fast does not support {} (use the LLVM backend)", target.arch));
+            return Err(format!("--backend=fast does not support {} (use the LLVM backend)", target.triple));
         }
         backend = "llvm";
     }
@@ -864,7 +864,7 @@ commands:
   explain <code>       explain an error code (e.g. tsr explain E3002)
   lsp                  start the language server (stdio)
 
-options: --backend=llvm|fast  --target=x86_64|aarch64  --emit-llvm <file>  --emit-mir  --static  --timings
+options: --backend=llvm|fast  --target=x86_64|aarch64|windows  --emit-llvm <file>  --emit-mir  --static  --timings
 environment: TSR_LANG=ja|en  TSR_BACKTRACE=1  TSR_REGISTRY=<dir>";
 
 pub fn fail(msg: &str) -> ExitCode {

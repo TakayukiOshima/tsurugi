@@ -1,4 +1,5 @@
 // backends: native
+// windows: skip（printf の %p の書式が C ライブラリで違う（mingw は 0x を付けない））
 // 可変長引数の C 関数に関数項目を渡すと、関数ポインタとして渡る（C の関数から関数ポインタへの変換）
 extern "C" {
     fn snprintf(buf: *mut u8, n: usize, fmt: *const u8, ...) -> i32

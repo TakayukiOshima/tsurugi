@@ -1,0 +1,28 @@
+// Windows の子プロセス（CreateProcessW・ジョブオブジェクト）：出力・終了コード・標準入力・環境変数・時間切れ・強制終了
+use std.process.{Command, ExitStatus}
+
+fn text(v: &Vec[u8]) -> String { String.from_utf8_lossy(v.as_slice()).replace("\r\n", "\n") }
+
+fn main() {
+    let o = Command.new("cmd").args(&["/c", "echo hello & echo err 1>&2 & exit 4"]).output().unwrap()
+    println("{} {:?} {:?}", o.status, text(&o.stdout), text(&o.stderr))
+    let o = Command.new("cmd").args(&["/c", "echo %TSR_W%"]).env("TSR_W", "a b").output().unwrap()
+    println("env {:?}", text(&o.stdout))
+    let o = Command.new("findstr").arg("a").stdin(b"b\r\nab\r\n").output().unwrap()
+    println("stdin {:?}", text(&o.stdout).trim())
+    let o = Command.new("cmd").args(&["/c", "cd"]).current_dir("C:/windows").output().unwrap()
+    println("cwd {:?}", text(&o.stdout))
+    let t = std.time.Instant.now()
+    let mut p = Command.new("ping").args(&["-n", "30", "127.0.0.1"]).timeout_ms(300).start().unwrap()
+    let op = p.wait()
+    println("timeout {} {}", op.timed_out, t.elapsed_ms() < 10000)
+    let mut k = Command.new("ping").args(&["-n", "30", "127.0.0.1"]).start().unwrap()
+    k.kill()
+    println("killed {}", k.wait().status)
+    let mut m = Command.new("no-such-program-xyz").start().unwrap()
+    println("missing {}", m.wait().status)
+    let mut c = Command.new("cmd").args(&["/c", "exit 7"]).spawn().unwrap()
+    println("spawn {:?}", c.wait())
+    let mut c = Command.new("ping").args(&["-n", "30", "127.0.0.1"]).spawn().unwrap()
+    println("spawn kill {} {}", c.kill(), c.wait().map(|s| !s.success()).unwrap_or(false))
+}

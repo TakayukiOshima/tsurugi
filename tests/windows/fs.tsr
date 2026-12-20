@@ -1,0 +1,38 @@
+// Windows のファイルとディレクトリ（CreateFileW・FindFirstFileW）、UTF-8 のパス、引数、環境変数、スレッド
+use std.fs
+use std.sync.{Arc, Mutex}
+
+fn main() {
+    let root = "tsr-win-fs-tmp"
+    let _ = fs.remove_dir_all(root)
+    fs.create_dir_all("tsr-win-fs-tmp/a/b").unwrap()
+    println("is_dir {}", fs.is_dir("tsr-win-fs-tmp/a/b"))
+    fs.write("tsr-win-fs-tmp/a/日本語.txt", "こんにちは\n").unwrap()
+    println("read {:?}", fs.read_to_string("tsr-win-fs-tmp/a/日本語.txt").unwrap())
+    fs.rename("tsr-win-fs-tmp/a/日本語.txt", "tsr-win-fs-tmp/a/c.txt").unwrap()
+    fs.rename("tsr-win-fs-tmp/a/c.txt", "tsr-win-fs-tmp/a/c.txt").unwrap()
+    let mut names: Vec[String] = fs.read_dir("tsr-win-fs-tmp/a").unwrap().iter().map(|e| format("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect()
+    names.sort()
+    println("dir {:?}", names)
+    {
+        // Windows では開いているファイルを含むディレクトリは消せないので、消す前に閉じる
+        let f = fs.File.open_rw("tsr-win-fs-tmp/a/c.txt").unwrap()
+        f.write_at(3, b"XYZ").unwrap()
+        println("len {} {:?}", f.len().unwrap(), String.from_utf8_lossy(f.read_at(0, 9).unwrap().as_slice()))
+    }
+    println("missing {}", fs.read_to_string("tsr-win-fs-tmp/none").is_err())
+    // 区切りは Linux と同じ `/` で返す
+    let cwd = fs.current_dir().unwrap()
+    println("cwd {}", !cwd.contains("\\") && cwd.contains(":/"))
+    fs.remove_dir_all(root).unwrap()
+    println("removed {}", !fs.exists(root))
+    println("env {:?}", std.env.var("TSR_WIN_UNSET_VAR"))
+    let n = Arc.new(Mutex.new(0))
+    let mut hs = Vec.new()
+    for _ in 0..8 {
+        let n = n.clone()
+        hs.push(std.thread.spawn(move || { for _ in 0..1000 { *n.lock() += 1 } }))
+    }
+    for h in hs { h.join() }
+    println("threads {}", *n.lock())
+}

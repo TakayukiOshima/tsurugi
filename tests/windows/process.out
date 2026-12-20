@@ -1,0 +1,10 @@
+4 "hello \n" "err  \n"
+env "a b\n"
+stdin "ab"
+cwd "C:\\windows\n"
+timeout true true
+killed 137
+missing 127
+spawn Some(Code(7))
+spawn kill true true
+[exit 0]

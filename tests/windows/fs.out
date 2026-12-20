@@ -1,0 +1,10 @@
+is_dir true
+read "こんにちは\n"
+dir ["b/", "c.txt"]
+len 16 "こXYZに"
+missing true
+cwd true
+removed true
+env None
+threads 8000
+[exit 0]

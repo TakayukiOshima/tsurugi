@@ -1,4 +1,5 @@
 // backends: native
+// windows: skip（sh・sleep を子として動かす。Windows の子プロセスは tests/windows/process.tsr で確かめる）
 // 待たない子プロセス：起動してすぐ戻り、終わるまでのあいだに他のことができる。複数を同時に動かせる
 use std.process.{Command, StartError}
 

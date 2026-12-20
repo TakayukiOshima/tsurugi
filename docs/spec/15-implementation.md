@@ -48,7 +48,7 @@ fn main() {
 
 ## 15.3 対象プラットフォーム
 
-> **[v0.1 実装]** Linux の x86_64 と AArch64（LR-10）に対応する。リンカとして clang（LLVM 16 以降）を使い、C のランタイム（`runtime/tsr_rt.c`）と libc・libm をリンクする。
+> **[v0.1 実装]** Linux の x86_64・AArch64 と Windows の x86_64（LR-10）に対応する。リンカとして clang（LLVM 16 以降）を使い、C のランタイム（Linux は `runtime/tsr_rt.c`、Windows は `runtime/tsr_rt_win.c`）と C ライブラリをリンクする。
 
 対象は `--target=<対象>`（`tsr build`・`run`・`test`・`bench`）か環境変数 `TSR_TARGET` で選ぶ。指定がなければ `tsr` 自身のアーキテクチャになる。
 
@@ -56,8 +56,9 @@ fn main() {
 |---|---|---|
 | Linux x86_64 | `x86_64`、`x86_64-linux-gnu`、`x86_64-unknown-linux-gnu` | `x86_64-pc-linux-gnu` |
 | Linux AArch64 | `aarch64`、`arm64`、`aarch64-linux-gnu`、`aarch64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` |
+| Windows x86_64 | `windows`、`win64`、`x86_64-windows`、`x86_64-w64-mingw32`、`x86_64-pc-windows-gnu` | `x86_64-pc-windows-gnu` |
 
-`tsr` 自身と違うアーキテクチャを選ぶと（クロスコンパイル）、次のようにする。
+`tsr` 自身と違うアーキテクチャか OS を選ぶと（クロスコンパイル）、次のようにする。
 
 1. clang に `--target=<GNU の三つ組>`（`aarch64-linux-gnu` など）を渡し、`ld.lld` でリンクする。対象の C ライブラリ（Debian・Ubuntu では `libc6-dev-arm64-cross`）と、`[native] link` のライブラリの対象向けの版（`libsodium-dev:arm64` など）が要る。
 2. 出力は `target/<LLVM の三つ組>/<debug|release>/` に置く。指紋・キャッシュも対象ごとに分かれる。
@@ -67,6 +68,18 @@ fn main() {
 AArch64 では、デバッグビルドも LLVM で作る（高速バックエンドの Cranelift は x86_64 だけを出力する。`--backend=fast` はエラー）。リリースビルドの分割と ThinLTO（§15.4.2）は x86_64 と同じ。データの配置（§15.1）は x86_64 と同じで、`isize`・`usize` は 64 ビット、`i128` は 16 バイト境界に置く。`extern "C"` の構造体の受け渡しは AAPCS64 に従う（§11.5.3）。AArch64 の libgcc にない 128 ビットの検査付き乗算（`__muloti4`）は C のランタイムが持つ。
 
 テストスイートの `aarch64_target` は、`tests/run` のプログラムを AArch64 のデバッグ・リリースでビルドして qemu-user で動かし、x86_64 と同じ出力になることを確かめる（qemu-user が子プロセスのメモリの上限と `posix_spawn` の exec の失敗を伝えないため、それを調べる 2 件は `// qemu: skip` で除く）。`ffi_struct_value` は C の構造体の受け渡しを AArch64 でも確かめる。
+
+### 15.3.1 Windows
+
+Windows 向け（`--target=windows`）は Linux 上でクロスコンパイルする。mingw-w64 の C ライブラリ（Debian・Ubuntu では `mingw-w64`）と `ld.lld` で PE の実行ファイル（`<名前>.exe`）を作り、mingw-w64 の実行時ライブラリは静的にリンクする（Windows に標準で入っている DLL：kernel32・shell32・synchronization などだけに依存する）。
+
+1. 標準ライブラリが OS に触れるのは `std.sys` の `extern "C"` の関数だけなので、Windows では C のランタイムを Win32 版（`runtime/tsr_rt_win.c`）に差し替え、標準ライブラリはそのまま使う。引数（`CommandLineToArgvW`）・パス・環境変数は UTF-16 と UTF-8 を変換し、パスの区切りは `/` も `\` も受け付ける（`current_dir` は `/` で返す）。ファイルは `CreateFileW`、ディレクトリは `FindFirstFileW`、スレッドは `CreateThread`（8 MiB）、futex は `WaitOnAddress`、時計は `QueryPerformanceCounter`・`GetSystemTimePreciseAsFileTime` を使う。
+2. 子プロセス（`std.process`）は `CreateProcessW` で作り、ジョブオブジェクトに入れる。時間切れ・強制終了はジョブごと止め（終了コード 137）、資源の上限（`Limits`）はジョブの CPU 率・メモリの上限・優先度で表す。見つからないプログラムは Linux と同じく終了コード 127 で終わったものとして返す。コマンド行は MSVC の規則で引用する。
+3. `fork` がないので、プロパティテスト（§15.5.2）は同じテストの実行ファイルを子として起動してケースを調べ、子はシードから同じ値を作り直す（環境変数 `TSR_PROPTEST_REPLAY`）。パニックした反例も Linux と同じく縮められる。
+4. `tsr run`・`tsr test` は wine で動かす（`TSR_RUNNER` で別のコマンドを指定できる）。`TMPDIR` を外し（Ubuntu の wine は設定されていると起動に失敗する）、ロケールがなければ `LANG=C.UTF-8` にする（wine が UTF-8 のファイル名を変換できるように）。
+5. デバッグビルドも LLVM で作る（Cranelift は Windows の COFF を出さない。`--backend=fast` はエラー）。リリースビルドは分割と ThinLTO をせず 1 つのモジュールで最適化する。`--static` は意味を持たない（常に静的）。デバッグ情報は出さない（§15.8）。`extern "C"` の構造体の受け渡しは Windows x64 の呼出し規約に従う（§11.5.3）。C の `long` は Windows では 32 ビットなので（Linux は 64 ビット）、`extern` の宣言では `i32` にする。
+
+テストスイートの `windows_target` は、`tests/run` のプログラムを Windows のデバッグ・リリースでビルドして wine で動かし、Linux と同じ出力になることを確かめる（`sh` を子として動かすもの、glibc の関数を直接呼ぶものなど 5 件は `// windows: skip` で除く）。Windows だけの試験（`tests/windows`：子プロセス・ジョブオブジェクト・UTF-8 のパス・開いているファイル）と、fork のないプロパティテストの縮小も確かめる。
 
 ## 15.4 コンパイラの構成
 
@@ -322,7 +335,7 @@ fn main() {}
 | `TSR_JOBS` | 並列にコンパイルするスレッドの数（Cranelift の関数、LLVM の分割単位と ThinLTO。既定は CPU の数。§15.4.1、§15.4.2）。成果物には影響しない |
 | `TSR_CODEGEN_UNITS` | リリースビルドで LLVM IR を分ける数（既定は IR 4 MiB ごとに 1 つ、最大 16。`1` で分割しない。§15.4.2） |
 | `TSR_LLVM_SPLIT` | 使う `llvm-split` のパス（§15.4.2） |
-| `TSR_TARGET` | 出力の対象（`x86_64`・`aarch64` など。`--target` と同じ。§15.3） |
+| `TSR_TARGET` | 出力の対象（`x86_64`・`aarch64`・`windows` など。`--target` と同じ。§15.3） |
 | `TSR_RUNNER` | クロスコンパイルした実行ファイルを `tsr run`・`tsr test` で動かすコマンド（空白区切り。既定は `qemu-<アーキテクチャ>`。§15.3） |
 | `TSR_DEBUGINFO` | `0` なら、デバッグ情報を出さない（§15.4.3） |
 | `TSR_DEBUG_BCK` | 借用検査の内部状態を表示する（コンパイラの開発用） |
@@ -367,6 +380,6 @@ fib(42) では C（0.85〜0.93 秒）と同じ速さ（0.87〜0.88 秒）。印�
 
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
-| Linux の x86_64・AArch64 以外の対象 | §15.3 | RISC-V などはなし。AArch64 は Linux のユーザ空間だけで（Kura は x86_64）、デバッグビルドも LLVM で作る |
+| Linux の x86_64・AArch64、Windows の x86_64 以外の対象 | §15.3 | RISC-V・macOS・Windows の AArch64 などはなし。AArch64 は Linux のユーザ空間だけで（Kura は x86_64）、AArch64・Windows はデバッグビルドも LLVM で作る。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
 | Windows・UEFI 向けのデバッグ情報 | §15.4.3 | DWARF は Linux・macOS 向けだけ。PE/COFF の CodeView・PDB は出力しない |
 | フロントエンドの増分化（クエリ単位の再計算） | §15.4.1 | 型検査・MIR の構築・借用検査・コード生成は関数単位で再利用するが、構文解析・名前解決・HIR への変換は毎回行い、本体の外（型・シグネチャ・コメントなど）を変えるとすべてを作り直す |

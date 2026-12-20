@@ -29,6 +29,9 @@ fn main() {
     let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/tsr_rt.c").canonicalize().unwrap();
     println!("cargo:rerun-if-changed={}", rt.display());
     code.push_str(&format!("pub static RUNTIME_C: &str = include_str!({:?});\n", rt.to_string_lossy()));
+    let rtw = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/tsr_rt_win.c").canonicalize().unwrap();
+    println!("cargo:rerun-if-changed={}", rtw.display());
+    code.push_str(&format!("pub static RUNTIME_WIN_C: &str = include_str!({:?});\n", rtw.to_string_lossy()));
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("embedded.rs");
     fs::write(out, code).unwrap();
 }

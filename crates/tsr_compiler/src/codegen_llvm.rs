@@ -534,9 +534,10 @@ impl<'a> LlvmGen<'a> {
         }
         let mut out = String::new();
         out.push_str("; Tsurugi が生成した LLVM IR\n");
-        // テストはベアメタルの対象でも Linux で動かす（AArch64 などの Linux 向けはその対象のまま）
+        // テストはベアメタルの対象でも Linux で動かす（AArch64 などの Linux 向けと Windows 向けはその対象のまま）
         let tt = self.tcx.opts.target_triple.as_str();
-        let triple = if tt.is_empty() || (self.tcx.opts.test_mode && !tt.contains("linux")) { "x86_64-pc-linux-gnu" } else { tt };
+        let hosted = tt.contains("linux") || tt.contains("windows-gnu");
+        let triple = if tt.is_empty() || (self.tcx.opts.test_mode && !hosted) { "x86_64-pc-linux-gnu" } else { tt };
         let _ = writeln!(out, "target triple = \"{}\"\n", triple);
         out.push_str(&self.globals);
         out.push('\n');

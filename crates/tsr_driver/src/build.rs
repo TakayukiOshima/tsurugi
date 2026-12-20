@@ -96,12 +96,13 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
     if let Some(p) = &opts.emit_ll {
         std::fs::write(p, ll).map_err(|e| e.to_string())?;
     }
+    let target = crate::target::current();
     let rt = work.join("tsr_rt.c");
-    std::fs::write(&rt, embedded::RUNTIME_C).map_err(|e| e.to_string())?;
+    std::fs::write(&rt, if target.is_windows() { embedded::RUNTIME_WIN_C } else { embedded::RUNTIME_C }).map_err(|e| e.to_string())?;
     let clang = find_clang();
     // 大きなプログラムのリリースビルド（§15.4.2）：モジュールを分けて並列に最適化し、ThinLTO で関数をまたいだ最適化を保つ。
     // そうでなければ 1 つのモジュールのまま、IR とフラグが前回と同じならオブジェクトを使い回す（§15.4.1）
-    let (objs, lto) = match split_plan(&clang, ll, opts.release) {
+    let (objs, lto) = match split_plan(&clang, ll, opts.release).filter(|_| !target.is_windows()) {
         Some(plan) => (compile_units(&clang, &plan, ll, work)?, plan.link_flags(work)),
         None => {
             let obj = work.join("main.o");
@@ -109,13 +110,12 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
             (vec![obj], vec![])
         }
     };
-    if opts.static_link {
+    if opts.static_link && !target.is_windows() {
         if let Some(cc) = static_libc(&opts.link_libs)? {
             return link_musl(&cc, &objs, &rt, out, opts.release, &opts.link_libs, &opts.link_search, &lto);
         }
     }
     let mut cmd = Command::new(&clang);
-    let target = crate::target::current();
     cmd.args(target.clang_args());
     if target.is_cross() && lto.is_empty() {
         // tsr 自身のアーキテクチャ向けの ld は対象のオブジェクトを読めない
@@ -126,9 +126,15 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
         cmd.arg("-g");
     }
     repro_flags(&mut cmd, work);
-    cmd.arg("-w").args(&lto).args(&objs).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
-    if opts.static_link {
-        cmd.arg("-static");
+    cmd.arg("-w").args(&lto).args(&objs).arg(&rt).arg("-o").arg(out);
+    if target.is_windows() {
+        // mingw-w64 の実行時ライブラリは静的にリンクし、Windows に標準で入っている DLL だけに依存させる
+        cmd.arg("-static").arg("-lshell32").arg("-lsynchronization");
+    } else {
+        cmd.arg("-lm").arg("-pthread");
+        if opts.static_link {
+            cmd.arg("-static");
+        }
     }
     for s in &opts.link_search {
         cmd.arg(format!("-L{}", s));
