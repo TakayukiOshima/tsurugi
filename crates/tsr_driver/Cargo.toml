@@ -17,3 +17,4 @@ serde_json = "1"
 sha2 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 tsr_fmt = { path = "../tsr_fmt" }
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }

@@ -231,16 +231,17 @@ pub fn load(files: &[PathBuf], accept_signer: bool, extra_test_files: bool) -> R
                         },
                     )
                 }
-                DepSource::Registry { version_req, .. } => {
+                DepSource::Registry { version_req, registry: reg_name } => {
                     let le = lock.iter().find(|l| l.name == d.name);
-                    let r = registry::resolve(&d.name, version_req, le.map(|l| (l.version.as_str(), l.sha256.as_str(), l.signer.as_deref())), accept_signer)?;
+                    let reg = registry::select(reg_name.as_deref())?;
+                    let r = registry::resolve(&reg, &d.name, version_req, le.map(|l| (l.version.as_str(), l.sha256.as_str(), l.signer.as_deref())), accept_signer)?;
                     let dm = manifest::load_manifest(&r.dir)?;
                     (
                         r.dir.clone(),
                         LockEntry {
                             name: d.name.clone(),
                             version: r.version,
-                            source: format!("registry+{}", registry::registry_dir().display()),
+                            source: reg.source(),
                             sha256: r.sha256,
                             signer: Some(r.signer),
                             dependencies: dm.deps.iter().map(|x| x.name.clone()).collect(),
@@ -792,13 +793,19 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
         },
         "publish" => cmd_publish(&f),
         "yank" => {
-            let (Some(n), Some(v)) = (f.positional.first(), f.positional.get(1)) else { return fail("usage: tsr yank <name> <version>") };
-            match registry::yank(n, v) {
+            let args: Vec<&String> = f.positional.iter().filter(|a| !a.starts_with("--")).collect();
+            let (Some(n), Some(v)) = (args.first(), args.get(1)) else { return fail("usage: tsr yank <name> <version> [--registry=<name>]") };
+            let reg = match registry::select(registry_flag(&f)) {
+                Ok(r) => r,
+                Err(e) => return fail(&e),
+            };
+            match registry::yank(&reg, n, v) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
         }
         "add" => cmd_add(&f),
+        "registry" => cmd_registry(&f),
         "update" => match analyze(&[], false, false, f.accept_signer) {
             Ok(_) => {
                 info(&t("driver-updated", &[]));
@@ -1031,12 +1038,40 @@ fn cmd_publish(f: &Flags) -> ExitCode {
     if report_and_abort(&tcx, false) {
         return ExitCode::from(1);
     }
-    match registry::publish(&dir, &m.name, &m.version) {
+    let reg = match registry::select(registry_flag(f)) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    match registry::publish(&reg, &dir, &m.name, &m.version) {
         Ok(sha) => {
             info(&t("driver-published", &[("name", m.name), ("version", m.version), ("sha", sha)]));
             ExitCode::SUCCESS
         }
         Err(e) => fail(&e),
+    }
+}
+
+/// `--registry=<名前>`
+fn registry_flag(f: &Flags) -> Option<&str> {
+    f.positional.iter().find_map(|a| a.strip_prefix("--registry="))
+}
+
+/// `tsr registry serve [--dir=<dir>] [--addr=<host:port>]`
+fn cmd_registry(f: &Flags) -> ExitCode {
+    let opt = |k: &str| f.positional.iter().find_map(|a| a.strip_prefix(k).map(|s| s.to_string()));
+    match f.positional.first().map(|s| s.as_str()) {
+        Some("serve") => {
+            let dir = opt("--dir=").map(PathBuf::from).unwrap_or_else(|| match registry::select(None) {
+                Ok(registry::Registry::Local(p)) => p,
+                _ => registry::home().join(".tsurugi/registry"),
+            });
+            let addr = opt("--addr=").unwrap_or_else(|| "127.0.0.1:7870".into());
+            match registry::serve(dir, &addr) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            }
+        }
+        _ => fail("usage: tsr registry serve [--dir=<dir>] [--addr=<host:port>]"),
     }
 }
 
@@ -1051,12 +1086,21 @@ fn cmd_add(f: &Flags) -> ExitCode {
             let (n, v) = match spec.split_once('@') {
                 Some((n, v)) => (n.to_string(), v.to_string()),
                 None => {
-                    let idx = registry::read_index(spec);
-                    let v = idx.iter().filter(|e| !e.yanked).map(|e| e.version.clone()).last().unwrap_or("*".into());
-                    (spec.clone(), v)
+                    let reg = match registry::select(registry_flag(f)) {
+                        Ok(r) => r,
+                        Err(e) => return fail(&e),
+                    };
+                    match registry::latest(&reg, spec) {
+                        Ok(Some(v)) => (spec.clone(), v),
+                        Ok(None) => return fail(&format!("package `{}` not found in the registry", spec)),
+                        Err(e) => return fail(&e),
+                    }
                 }
             };
-            (n.clone(), format!("{} = \"{}\"", n, v))
+            match registry_flag(f) {
+                Some(r) => (n.clone(), format!("{} = {{ version = \"{}\", registry = \"{}\" }}", n, v, r)),
+                None => (n.clone(), format!("{} = \"{}\"", n, v)),
+            }
         }
     };
     let mp = dir.join("Tsurugi.toml");

@@ -181,7 +181,8 @@ LLVM の最適化は 1 つのモジュールでは 1 スレッドでしか動か
 | `tsr verify-ir [関数…] [-o ファイル]` | 副作用のない関数を SMT-LIB2 の定義（検証用 IR）として出力する（§15.5.4） |
 | `tsr bindgen <header.h>` | C のヘッダから `extern "C"` 宣言と `@repr(C)` 構造体を生成する |
 | `tsr add <名前>[@要件]`、`tsr update [--accept-signer]` | 依存関係を追加・更新する |
-| `tsr login`、`tsr publish`、`tsr yank <名前> <版>` | 署名用の鍵の作成、公開、取り下げ |
+| `tsr login`、`tsr publish`、`tsr yank <名前> <版>` | 署名用の鍵の作成、公開、取り下げ（`--registry=<名前>` で名前つきのレジストリ） |
+| `tsr registry serve [--dir=<ディレクトリ>] [--addr=<ホスト:ポート>]` | ディレクトリのレジストリを HTTP で公開する（§12.5.1） |
 | `tsr explain <コード>` | 診断コードの長い説明（§14.5） |
 | `tsr demangle <記号>` | 名前修飾を戻す |
 | `tsr lsp` | 言語サーバー（診断・型の表示・定義へのジャンプ・整形） |
@@ -294,7 +295,10 @@ fn main() {}
 | `TSR_BACKTRACE` | `1` なら、パニック時に呼出し履歴を表示する（§9.5） |
 | `TSR_OVERFLOW` | `wrap` なら、整数オーバーフローの検査を無効にする（§7.10） |
 | `TSR_COMPTIME_MAX_STEPS` | コンパイル時評価の命令数の上限（§10.3） |
-| `TSR_REGISTRY` | レジストリのディレクトリ（§12.5） |
+| `TSR_REGISTRY` | 既定のレジストリ（ディレクトリか `http://`・`https://` の URL。§12.5.1） |
+| `TSR_REGISTRY_<名前>` | 名前つきのレジストリ（名前は大文字、`-` は `_`） |
+| `TSR_CONFIG` | 設定ファイル（既定 `~/.tsurugi/config.toml`） |
+| `TSR_CACHE` | ネットワーク越しに取得したパッケージのキャッシュ（既定 `~/.tsurugi/cache`） |
 | `TSR_SIGNING_KEY` | 署名に使う秘密鍵のファイル |
 | `TSR_CLANG` | 使う clang のパス |
 | `TSR_LIBRARY` | 標準ライブラリのソースのディレクトリ（標準ライブラリの開発用。既定はコンパイラに埋め込んだもの） |
@@ -348,7 +352,6 @@ fib(42) では C（0.85〜0.93 秒）と同じ速さ（0.87〜0.88 秒）。印�
 
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
-| ネットワーク越しのレジストリ | §12.5 | ローカルのディレクトリ |
 | Linux の x86_64・AArch64 以外の対象 | §15.3 | RISC-V などはなし。AArch64 は Linux のユーザ空間だけで（Kura は x86_64）、デバッグビルドも LLVM で作る |
 | Tsurugi の変数の DWARF デバッグ情報 | — | LLVM のデバッグビルド（`--backend=llvm`）のみ。Cranelift・リリースビルド・Windows 向けは出力しない |
 | 特殊化 | §8.6 | なし |

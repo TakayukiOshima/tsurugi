@@ -367,6 +367,129 @@ fn std_layers() {
 
 /// 再現可能ビルド：同じソースを 2 回 --release でビルドすると、LLVM IR が 1 バイトも違わない。
 /// 解放処理（drop glue）を集める表が HashSet で、出力の順がプロセスごとに変わっていた（dyn の vtable が多いと現れる）
+/// `tsr registry serve` を止める
+struct Server(std::process::Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn registries() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("tsr-registry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for p in ["lib/src", "app/src", "home"] {
+        std::fs::create_dir_all(dir.join(p)).unwrap();
+    }
+    let w = |p: &str, s: &str| std::fs::write(dir.join(p), s).unwrap();
+    let cfg = dir.join("config.toml");
+    let env = |c: &mut Command, key: &str| {
+        c.env("HOME", dir.join("home"))
+            .env("TSR_CONFIG", &cfg)
+            .env("TSR_CACHE", dir.join("cache"))
+            .env("TSR_SIGNING_KEY", dir.join(key))
+            .env_remove("TSR_REGISTRY")
+            .env_remove("TSR_REGISTRY_INTERNAL");
+    };
+    let run = |args: &[&str], cwd: &str, key: &str| {
+        let mut c = tsr();
+        env(&mut c, key);
+        let o = c.args(args).current_dir(dir.join(cwd)).output().unwrap();
+        (o.status.success(), output_text(&o))
+    };
+    let serve = |name: &str| {
+        let mut c = tsr();
+        env(&mut c, "owner.key");
+        let mut ch = c
+            .args(["registry", "serve", &format!("--dir={}", dir.join(name).display()), "--addr=127.0.0.1:0"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(ch.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let url = line.trim().rsplit(' ').next().unwrap().to_string();
+        assert!(url.starts_with("http://127.0.0.1:"), "{}", line);
+        (Server(ch), url)
+    };
+    let lib = |v: &str, body: &str| {
+        w("lib/Tsurugi.toml", &format!("[package]\nname = \"netlib\"\nversion = \"{}\"\nedition = \"2031\"\nlicense = \"MIT\"\n", v));
+        w("lib/src/lib.tsr", body);
+    };
+    assert!(run(&["login"], ".", "owner.key").0 && run(&["login"], ".", "other.key").0);
+
+    // ディレクトリのレジストリ（既定）
+    w("config.toml", &format!("[registry]\ndefault = \"{}\"\n", dir.join("local").display()));
+    lib("0.1.0", "pub fn get() -> i64 { 1 }\n");
+    let (ok, text) = run(&["publish"], "lib", "owner.key");
+    assert!(ok, "{}", text);
+    w("app/Tsurugi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2031\"\n");
+    w("app/src/main.tsr", "use netlib\n\nfn main() {\n    println(\"v{}\", netlib.get())\n}\n");
+    let (ok, text) = run(&["add", "netlib"], "app", "owner.key");
+    assert!(ok && text.contains("netlib = \"0.1.0\""), "{}", text);
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(ok && text.contains("v1"), "{}", text);
+    let (ok, text) = run(&["yank", "netlib", "0.1.0"], ".", "other.key");
+    assert!(!ok && text.contains("only the owner"), "{}", text);
+
+    // ネットワーク越しのレジストリ（名前つき）
+    let (srv, url) = serve("srv");
+    w("config.toml", &format!("[registries]\ninternal = \"{}\"\n", url));
+    for (v, n) in [("1.0.0", 10), ("1.1.0", 11)] {
+        lib(v, &format!("pub fn get() -> i64 {{ {} }}\n", n));
+        let (ok, text) = run(&["publish", "--registry=internal"], "lib", "owner.key");
+        assert!(ok && text.contains(&format!("published netlib {}", v)), "{}", text);
+    }
+    let (ok, text) = run(&["publish", "--registry=internal"], "lib", "owner.key");
+    assert!(!ok && text.contains("immutable"), "{}", text);
+    lib("1.2.0", "pub fn get() -> i64 { 12 }\n");
+    let (ok, text) = run(&["publish", "--registry=internal"], "lib", "other.key");
+    assert!(!ok && text.contains("signing key differs"), "{}", text);
+    let (ok, text) = run(&["yank", "netlib", "1.1.0", "--registry=internal"], ".", "owner.key");
+    assert!(ok, "{}", text);
+    w("app/Tsurugi.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2031\"\n\n[dependencies]\nnetlib = { version = \"1\", registry = \"internal\" }\n");
+    let _ = std::fs::remove_file(dir.join("app/Tsurugi.lock"));
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(ok && text.contains("v10"), "取り下げた 1.1.0 は選ばない: {}", text);
+    let lock = std::fs::read_to_string(dir.join("app/Tsurugi.lock")).unwrap();
+    assert!(lock.contains(&format!("source = \"registry+{}\"", url)) && lock.contains("version = \"1.0.0\""), "{}", lock);
+    let unknown = run(&["add", "netlib", "--registry=nowhere"], "app", "owner.key");
+    assert!(!unknown.0 && unknown.1.contains("unknown registry `nowhere`"), "{}", unknown.1);
+    // サーバ上の内容が書き換えられたら取得を拒む
+    let f = dir.join("srv/pkgs/netlib/1.0.0/src/lib.tsr");
+    let orig = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, "pub fn get() -> i64 { 666 }\n").unwrap();
+    let _ = std::fs::remove_dir_all(dir.join("cache"));
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(!ok && text.contains("integrity check failed"), "{}", text);
+    std::fs::write(&f, orig).unwrap();
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(ok && text.contains("v10"), "{}", text);
+    // ロックファイルと一致するキャッシュがあれば、サーバなしでビルドできる
+    drop(srv);
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(ok && text.contains("v10"), "{}", text);
+    let _ = std::fs::remove_dir_all(dir.join("cache"));
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(!ok && text.contains("cannot reach registry"), "{}", text);
+    // 別の鍵で署名された同名のパッケージ（別のレジストリ）に切り替えると、署名者の変更として止まる
+    let (_srv2, url2) = serve("srv2");
+    w("config.toml", &format!("[registries]\ninternal = \"{}\"\n", url2));
+    lib("1.0.0", "pub fn get() -> i64 { 10 }\n");
+    let (ok, text) = run(&["publish", "--registry=internal"], "lib", "other.key");
+    assert!(ok, "{}", text);
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(!ok && text.contains("signer of `netlib` changed"), "{}", text);
+    let (ok, text) = run(&["update", "--accept-signer"], "app", "owner.key");
+    assert!(ok, "{}", text);
+    let (ok, text) = run(&["run"], "app", "owner.key");
+    assert!(ok && text.contains("v10"), "{}", text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn release_build_is_deterministic() {
     let dir = std::env::temp_dir().join(format!("tsr-repro-{}", std::process::id()));
