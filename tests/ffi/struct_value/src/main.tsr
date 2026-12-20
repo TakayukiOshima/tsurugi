@@ -50,11 +50,15 @@ extern "C" {
     fn i3_rot(v: I3) -> I3
     fn gpr_spill7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, p: P, h: i64) -> i64
     fn call_d4(cb: extern "C" fn(D4, F4) -> D4, v: D4) -> D4
+    fn u32_is_max(x: u32) -> i32
+    fn fpr_last(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, v: FI, w: D2) -> f64
+    fn call_m2(cb: extern "C" fn(M2, FI) -> M2, m: M2) -> M2
 }
 
 extern "C" fn m_cb(m: M, k: i64) -> M { M { i: m.i + k, d: m.d * k as f64 } }
 extern "C" fn big_cb(b: Big, v: D2) -> Big { Big { a: b.a + 1, b: b.b + 2, c: b.c + 3, d: b.d + v.x + v.y } }
 extern "C" fn f2_cb(v: F2) -> F2 { F2 { x: v.y, y: v.x } }
+extern "C" fn m2_cb(m: M2, f: FI) -> M2 { M2 { d: m.d * f.f as f64, i: m.i + f.i } }
 extern "C" fn d4_cb(v: D4, f: F4) -> D4 { D4 { a: v.a * f.a as f64, b: v.b * f.b as f64, c: v.c * f.c as f64, d: v.d * f.d as f64 } }
 
 @export
@@ -107,6 +111,12 @@ fn main() {
         println("gpr7 {}", gpr_spill7(1, 2, 3, 4, 5, 6, 7, P { a: 8, b: 9 }, 10))
         let cd = call_d4(d4_cb, D4 { a: 1.0, b: 1.5, c: 2.0, d: 2.5 })
         println("cb_d4 {} {} {} {}", cd.a, cd.b, cd.c, cd.d)
+        // 上位 32 ビットが 0 の 64 ビット値から切り詰めた u32（RISC-V では渡すときに符号拡張が要る）
+        let wide = 0xFFFF_FFFFu64 * (std.env.args().len() as u64)
+        println("u32 {}", u32_is_max(wide as u32))
+        println("fpr {}", fpr_last(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, FI { f: 1.5, i: 2 }, D2 { x: 0.5, y: 0.25 }))
+        let c2 = call_m2(m2_cb, M2 { d: 2.0, i: 3 })
+        println("cb_m2 {} {}", c2.d, c2.i)
     }
     let fp: extern "C" fn((i32, f64), [3]u8) -> (f64, i32) = tup
     let (x, y) = fp((4, 0.5), [1, 2, 3])

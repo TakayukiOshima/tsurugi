@@ -314,7 +314,8 @@ impl DebugInfo {
     }
 
     /// モジュールの末尾に置くメタデータ
-    pub fn finish(&self) -> String {
+    /// extra は追加するモジュールのフラグ（RISC-V の target-abi など）。デバッグ情報がなければ空を返す
+    pub fn finish(&self, extra: &[String]) -> String {
         let mut s = String::new();
         if self.cu.is_none() {
             return s;
@@ -323,8 +324,10 @@ impl DebugInfo {
         let base = BASE + nodes.len() as u32;
         nodes.push("!{i32 7, !\"Dwarf Version\", i32 4}".into());
         nodes.push("!{i32 2, !\"Debug Info Version\", i32 3}".into());
+        nodes.extend(extra.iter().cloned());
         let _ = writeln!(s, "\n!llvm.dbg.cu = !{{!{}}}", self.cu.unwrap());
-        let _ = writeln!(s, "!llvm.module.flags = !{{!{}, !{}}}", base, base + 1);
+        let flags: Vec<String> = (0..2 + extra.len() as u32).map(|i| format!("!{}", base + i)).collect();
+        let _ = writeln!(s, "!llvm.module.flags = !{{{}}}", flags.join(", "));
         for (i, n) in nodes.iter().enumerate() {
             let _ = writeln!(s, "!{} = {}", BASE + i as u32, n);
         }

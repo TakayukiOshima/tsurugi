@@ -41,14 +41,14 @@ fn main() {
 ## 15.2 呼出し規約と記号
 
 1. Tsurugi の関数どうしの呼出し規約は処理系が決める。参照実装では、スカラー（整数・浮動小数点・ポインタ）は値で、ファットポインタは2つのスカラーとして、その他の値はアドレスで渡す。
-2. `extern "C"` の関数は対象プラットフォームの C の呼出し規約（Linux x86_64 では System V AMD64 ABI、Linux AArch64 では AAPCS64）に従う。
+2. `extern "C"` の関数は対象プラットフォームの C の呼出し規約（Linux x86_64 では System V AMD64 ABI、Linux AArch64 では AAPCS64、Linux RISC-V では LP64D、Windows x64 では Microsoft x64）に従う。
 3. 記号名は `_T<モジュールのパス>.<名前>$d<定義番号>$h<型引数のハッシュ>` の形に名前修飾する（例：`_Tmain.parse_port$d812$h3fa1…`）。単相化した型引数の組合せごとにハッシュが異なる。`tsr demangle <記号>` で元の名前に戻せる。
 4. `@export` の関数と `extern` で宣言した関数は名前修飾をしない。
 5. プログラムの入口は C のランタイムの `main` で、引数を保存してから Tsurugi の `main` を呼ぶ。
 
 ## 15.3 対象プラットフォーム
 
-> **[v0.1 実装]** Linux の x86_64・AArch64 と Windows の x86_64（LR-10）に対応する。リンカとして clang（LLVM 16 以降）を使い、C のランタイム（Linux は `runtime/tsr_rt.c`、Windows は `runtime/tsr_rt_win.c`）と C ライブラリをリンクする。
+> **[v0.1 実装]** Linux の x86_64・AArch64・RISC-V（RV64GC）と Windows の x86_64（LR-10）に対応する。リンカとして clang（LLVM 16 以降）を使い、C のランタイム（Linux は `runtime/tsr_rt.c`、Windows は `runtime/tsr_rt_win.c`）と C ライブラリをリンクする。
 
 対象は `--target=<対象>`（`tsr build`・`run`・`test`・`bench`）か環境変数 `TSR_TARGET` で選ぶ。指定がなければ `tsr` 自身のアーキテクチャになる。
 
@@ -56,18 +56,21 @@ fn main() {
 |---|---|---|
 | Linux x86_64 | `x86_64`、`x86_64-linux-gnu`、`x86_64-unknown-linux-gnu` | `x86_64-pc-linux-gnu` |
 | Linux AArch64 | `aarch64`、`arm64`、`aarch64-linux-gnu`、`aarch64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` |
+| Linux RISC-V（RV64GC） | `riscv64`、`riscv`、`rv64`、`rv64gc`、`riscv64-linux-gnu`、`riscv64-unknown-linux-gnu` | `riscv64-unknown-linux-gnu` |
 | Windows x86_64 | `windows`、`win64`、`x86_64-windows`、`x86_64-w64-mingw32`、`x86_64-pc-windows-gnu` | `x86_64-pc-windows-gnu` |
 
 `tsr` 自身と違うアーキテクチャか OS を選ぶと（クロスコンパイル）、次のようにする。
 
-1. clang に `--target=<GNU の三つ組>`（`aarch64-linux-gnu` など）を渡し、`ld.lld` でリンクする。対象の C ライブラリ（Debian・Ubuntu では `libc6-dev-arm64-cross`）と、`[native] link` のライブラリの対象向けの版（`libsodium-dev:arm64` など）が要る。
+1. clang に `--target=<GNU の三つ組>`（`aarch64-linux-gnu` など）を渡し、`ld.lld` でリンクする。対象の C ライブラリ（Debian・Ubuntu では `libc6-dev-arm64-cross`・`libc6-dev-riscv64-cross`）と、`[native] link` のライブラリの対象向けの版（`libsodium-dev:arm64`・`libsodium-dev:riscv64` など）が要る。
 2. 出力は `target/<LLVM の三つ組>/<debug|release>/` に置く。指紋・キャッシュも対象ごとに分かれる。
 3. `tsr run`・`tsr test` は、実行ファイルを qemu-user（`qemu-aarch64` など。`TSR_RUNNER` で別のコマンドを指定できる）で動かす。`/usr/<GNU の三つ組>` があれば `QEMU_LD_PREFIX` に設定する。動かすプログラムには `TSR_TARGET` を渡さない。
 4. `--static` は対象の glibc（`libc.a`）で静的リンクする（musl-gcc は `tsr` 自身のアーキテクチャ向けなので使わない）。
 
 AArch64 では、デバッグビルドも LLVM で作る（高速バックエンドの Cranelift は x86_64 だけを出力する。`--backend=fast` はエラー）。リリースビルドの分割と ThinLTO（§15.4.2）は x86_64 と同じ。データの配置（§15.1）は x86_64 と同じで、`isize`・`usize` は 64 ビット、`i128` は 16 バイト境界に置く。`extern "C"` の構造体の受け渡しは AAPCS64 に従う（§11.5.3）。AArch64 の libgcc にない 128 ビットの検査付き乗算（`__muloti4`）は C のランタイムが持つ。
 
-テストスイートの `aarch64_target` は、`tests/run` のプログラムを AArch64 のデバッグ・リリースでビルドして qemu-user で動かし、x86_64 と同じ出力になることを確かめる（qemu-user が子プロセスのメモリの上限と `posix_spawn` の exec の失敗を伝えないため、それを調べる 2 件は `// qemu: skip` で除く）。`ffi_struct_value` は C の構造体の受け渡しを AArch64 でも確かめる。
+RISC-V（RV64GC、浮動小数点の呼出し規約は LP64D）も AArch64 と同じく、デバッグビルドも LLVM で作り、qemu-user（`qemu-riscv64`）で動かす。IR には clang と同じく ABI（モジュールのフラグ `target-abi` = `lp64d`）と CPU の拡張（関数の属性 `target-features` = `+m,+a,+f,+d,+c,+zicsr,+zifencei`）を書くので、分割したリリースビルドを ThinLTO でまとめるときもハードウェア浮動小数点の ABI のオブジェクトになる。`extern "C"` の構造体の受け渡しと整数の拡張は §11.5.3 に従う。
+
+テストスイートの `aarch64_target`・`riscv64_target` は、`tests/run` のプログラムをそれぞれの対象のデバッグ・リリースでビルドして qemu-user で動かし、x86_64 と同じ出力になることを確かめる（qemu-user が子プロセスのメモリの上限と `posix_spawn` の exec の失敗を伝えないため、それを調べる 2 件は `// qemu: skip` で除く）。`ffi_struct_value` は C の構造体の受け渡しを AArch64・RISC-V でも確かめる（RISC-V では浮動小数点レジスタが足りなくなる場合と、`u32` の符号拡張を含む）。
 
 ### 15.3.1 Windows
 
@@ -335,7 +338,7 @@ fn main() {}
 | `TSR_JOBS` | 並列にコンパイルするスレッドの数（Cranelift の関数、LLVM の分割単位と ThinLTO。既定は CPU の数。§15.4.1、§15.4.2）。成果物には影響しない |
 | `TSR_CODEGEN_UNITS` | リリースビルドで LLVM IR を分ける数（既定は IR 4 MiB ごとに 1 つ、最大 16。`1` で分割しない。§15.4.2） |
 | `TSR_LLVM_SPLIT` | 使う `llvm-split` のパス（§15.4.2） |
-| `TSR_TARGET` | 出力の対象（`x86_64`・`aarch64`・`windows` など。`--target` と同じ。§15.3） |
+| `TSR_TARGET` | 出力の対象（`x86_64`・`aarch64`・`riscv64`・`windows` など。`--target` と同じ。§15.3） |
 | `TSR_RUNNER` | クロスコンパイルした実行ファイルを `tsr run`・`tsr test` で動かすコマンド（空白区切り。既定は `qemu-<アーキテクチャ>`。§15.3） |
 | `TSR_DEBUGINFO` | `0` なら、デバッグ情報を出さない（§15.4.3） |
 | `TSR_DEBUG_BCK` | 借用検査の内部状態を表示する（コンパイラの開発用） |
@@ -380,6 +383,6 @@ fib(42) では C（0.85〜0.93 秒）と同じ速さ（0.87〜0.88 秒）。印�
 
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
-| Linux の x86_64・AArch64、Windows の x86_64 以外の対象 | §15.3 | RISC-V・macOS・Windows の AArch64 などはなし。AArch64 は Linux のユーザ空間だけで（Kura は x86_64）、AArch64・Windows はデバッグビルドも LLVM で作る。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
+| Linux の x86_64・AArch64・RISC-V、Windows の x86_64 以外の対象 | §15.3 | RV32・macOS・Windows の AArch64 などはなし。AArch64・RISC-V は Linux のユーザ空間だけで（Kura は x86_64）、AArch64・RISC-V・Windows はデバッグビルドも LLVM で作る。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
 | Windows・UEFI 向けのデバッグ情報 | §15.4.3 | DWARF は Linux・macOS 向けだけ。PE/COFF の CodeView・PDB は出力しない |
 | フロントエンドの増分化（クエリ単位の再計算） | §15.4.1 | 型検査・MIR の構築・借用検査・コード生成は関数単位で再利用するが、構文解析・名前解決・HIR への変換は毎回行い、本体の外（型・シグネチャ・コメントなど）を変えるとすべてを作り直す |

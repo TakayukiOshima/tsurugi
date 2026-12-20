@@ -864,7 +864,7 @@ commands:
   explain <code>       explain an error code (e.g. tsr explain E3002)
   lsp                  start the language server (stdio)
 
-options: --backend=llvm|fast  --target=x86_64|aarch64|windows  --emit-llvm <file>  --emit-mir  --static  --timings
+options: --backend=llvm|fast  --target=x86_64|aarch64|riscv64|windows  --emit-llvm <file>  --emit-mir  --static  --timings
 environment: TSR_LANG=ja|en  TSR_BACKTRACE=1  TSR_REGISTRY=<dir>";
 
 pub fn fail(msg: &str) -> ExitCode {

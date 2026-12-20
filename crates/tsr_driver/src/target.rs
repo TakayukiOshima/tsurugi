@@ -1,6 +1,6 @@
 //! 出力の対象のアーキテクチャ（LR-10、言語仕様 §15.3）。
 //!
-//! `--target=<対象>`（または環境変数 `TSR_TARGET`）で Linux の x86_64・AArch64 と Windows の x86_64 を選ぶ。指定がなければ `tsr` 自身の
+//! `--target=<対象>`（または環境変数 `TSR_TARGET`）で Linux の x86_64・AArch64・RISC-V（RV64）と Windows の x86_64 を選ぶ。指定がなければ `tsr` 自身の
 //! アーキテクチャ。対象が `tsr` と違うとき（クロスコンパイル）は clang に `--target` を渡し、lld でリンクし、
 //! 出力を `target/<三つ組>/<プロファイル>` に置く。`tsr run`・`tsr test` は qemu-user（`qemu-aarch64` など、
 //! `TSR_RUNNER` で指定）で実行する。Windows 向けは mingw-w64 の C ライブラリと lld で PE を作り、
@@ -21,10 +21,11 @@ pub struct Target {
     pub os: &'static str,
 }
 
-pub const TARGETS: [Target; 3] = [
+pub const TARGETS: [Target; 4] = [
     Target { arch: "x86_64", triple: "x86_64-unknown-linux-gnu", gnu: "x86_64-linux-gnu", os: "linux" },
     Target { arch: "aarch64", triple: "aarch64-unknown-linux-gnu", gnu: "aarch64-linux-gnu", os: "linux" },
     Target { arch: "x86_64", triple: "x86_64-pc-windows-gnu", gnu: "x86_64-w64-mingw32", os: "windows" },
+    Target { arch: "riscv64", triple: "riscv64-unknown-linux-gnu", gnu: "riscv64-linux-gnu", os: "linux" },
 ];
 
 /// `tsr` 自身のアーキテクチャ
@@ -36,14 +37,15 @@ pub fn parse(s: &str) -> Result<&'static Target, String> {
     let alias = match s {
         "arm64" => "aarch64",
         "amd64" | "x64" => "x86_64",
+        "riscv" | "rv64" | "rv64gc" | "riscv64gc" => "riscv64",
         "windows" | "win64" | "x86_64-windows" | "x86_64-w64-windows-gnu" | "x86_64-windows-gnu" => "x86_64-pc-windows-gnu",
         x => x,
     };
     if let Some(t) = TARGETS.iter().find(|t| (t.os == "linux" && t.arch == alias) || t.triple == alias || t.gnu == alias) {
         return Ok(t);
     }
-    if s.starts_with("riscv") {
-        return Err(format!("target `{}` is not supported yet (supported: x86_64, aarch64, windows)", s));
+    if s.starts_with("riscv32") || s.starts_with("rv32") {
+        return Err(format!("target `{}` is not supported yet (supported: x86_64, aarch64, riscv64, windows)", s));
     }
     Err(format!("unknown target `{}` (supported: {})", s, TARGETS.iter().map(|t| t.triple).collect::<Vec<_>>().join(", ")))
 }
@@ -145,7 +147,10 @@ mod tests {
         assert_eq!(parse("arm64").unwrap().arch, "aarch64");
         assert_eq!(parse("aarch64-linux-gnu").unwrap().arch, "aarch64");
         assert_eq!(parse("x86_64-unknown-linux-gnu").unwrap().arch, "x86_64");
-        assert!(parse("riscv64").unwrap_err().contains("not supported yet"));
+        assert!(parse("riscv32").unwrap_err().contains("not supported yet"));
+        assert_eq!(parse("riscv64").unwrap().triple, "riscv64-unknown-linux-gnu");
+        assert_eq!(parse("rv64gc").unwrap().arch, "riscv64");
+        assert_eq!(parse("riscv64-linux-gnu").unwrap().compiler_triple(), "riscv64-unknown-linux-gnu");
         assert!(parse("mips").is_err());
         assert_eq!(parse("x86_64").unwrap().compiler_triple(), "");
         assert_eq!(parse("aarch64").unwrap().compiler_triple(), "aarch64-unknown-linux-gnu");

@@ -873,6 +873,28 @@ fn ffi_struct_value() {
     } else {
         eprintln!("qemu-aarch64, the aarch64 sysroot or ld.lld not found: aarch64 part of ffi_struct_value skipped");
     }
+    // RISC-V（LP64D）：浮動小数点レジスタで渡す構造体、32 ビットの整数の符号拡張。分割したリリースビルド（ThinLTO）も
+    if riscv64_available() {
+        let o = Command::new(&clang).args(["--target=riscv64-linux-gnu", "-O2", "-c", "c/ffitest.c", "-o", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "clang (riscv64) failed:\n{}", output_text(&o));
+        let _ = std::fs::remove_file(dir.join("c/libffitest.a"));
+        let o = Command::new("ar").args(["rcs", "c/libffitest.a", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "ar failed:\n{}", output_text(&o));
+        for (m, units) in [(vec!["--target=riscv64"], "0"), (vec!["--target=riscv64", "--release"], "0"), (vec!["--target=riscv64", "--release"], "4")] {
+            let mut c = tsr();
+            c.arg("run").args(&m).current_dir(&dir);
+            if units != "0" {
+                c.env("TSR_CODEGEN_UNITS", units);
+            }
+            let o = c.output().unwrap();
+            let got = output_text(&o);
+            if !o.status.success() || got != want {
+                failures.push(format!("{:?} (units {}):\n--- want\n{}--- got\n{}", m, units, want, got));
+            }
+        }
+    } else {
+        eprintln!("qemu-riscv64, the riscv64 sysroot or ld.lld not found: riscv64 part of ffi_struct_value skipped");
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -966,19 +988,22 @@ fn windows_target() {
     assert!(!out.status.success() && output_text(&out).contains("does not support x86_64-pc-windows-gnu"), "{}", output_text(&out));
 }
 
-fn aarch64_available() -> bool {
+fn qemu_available(arch: &str, gnu: &str) -> bool {
     let ok = |c: &str, a: &str| Command::new(c).arg(a).output().map(|o| o.status.success()).unwrap_or(false);
-    std::env::consts::ARCH == "x86_64" && ok("qemu-aarch64", "--version") && ok("ld.lld", "--version") && Path::new("/usr/aarch64-linux-gnu/lib").is_dir()
+    std::env::consts::ARCH == "x86_64" && ok(&format!("qemu-{}", arch), "--version") && ok("ld.lld", "--version") && Path::new(&format!("/usr/{}/lib", gnu)).is_dir()
 }
 
-/// AArch64 の Linux 向け（LR-10）：tests/run のプログラムを `--target=aarch64` のデバッグ・リリースでビルドし、
-/// qemu-user で動かして x86_64 と同じ出力（.out）になることを確かめる。`// qemu: skip` の試験は除く
-#[test]
-fn aarch64_target() {
-    if !aarch64_available() {
-        eprintln!("qemu-aarch64, the aarch64 sysroot or ld.lld not found: aarch64_target skipped");
-        return;
-    }
+fn aarch64_available() -> bool {
+    qemu_available("aarch64", "aarch64-linux-gnu")
+}
+
+fn riscv64_available() -> bool {
+    qemu_available("riscv64", "riscv64-linux-gnu")
+}
+
+/// tests/run のプログラムを `--target=<arch>` のデバッグ・リリースでビルドし、qemu-user で動かして x86_64 と同じ出力（.out）に
+/// なることを確かめる。`// qemu: skip` の試験は除く
+fn qemu_target(arch: &str) {
     let fs: Vec<PathBuf> = files("run").into_iter().filter(|f| header(&std::fs::read_to_string(f).unwrap_or_default(), "qemu").is_none()).collect();
     let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8);
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -991,7 +1016,7 @@ fn aarch64_target() {
                 let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
                 for mode in [None, Some("--release")] {
                     let mut c = tsr();
-                    c.current_dir(f.parent().unwrap()).arg("run").arg("--target=aarch64").args(mode).arg(f.file_name().unwrap());
+                    c.current_dir(f.parent().unwrap()).arg("run").arg(format!("--target={}", arch)).args(mode).arg(f.file_name().unwrap());
                     let out = c.output().unwrap();
                     // qemu-user は対象がシグナルで終わると自分の行を書く（終了状態は同じ）
                     let text: String = output_text(&out).lines().filter(|l| !l.starts_with("qemu: uncaught target signal")).map(|l| format!("{}\n", l)).collect();
@@ -1005,4 +1030,30 @@ fn aarch64_target() {
     });
     let failures = failures.into_inner().unwrap();
     assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// AArch64 の Linux 向け（LR-10）：tests/run のプログラムを qemu-user で動かして x86_64 と同じ出力になることを確かめる
+#[test]
+fn aarch64_target() {
+    if !aarch64_available() {
+        eprintln!("qemu-aarch64, the aarch64 sysroot or ld.lld not found: aarch64_target skipped");
+        return;
+    }
+    qemu_target("aarch64");
+}
+
+/// RISC-V（RV64GC、LP64D）の Linux 向け（LR-10）：tests/run のプログラムを qemu-user で動かして x86_64 と同じ出力になることと、
+/// 分割したリリースビルド（ThinLTO）が浮動小数点の ABI をそろえることを確かめる
+#[test]
+fn riscv64_target() {
+    if !riscv64_available() {
+        eprintln!("qemu-riscv64, the riscv64 sysroot or ld.lld not found: riscv64_target skipped");
+        return;
+    }
+    qemu_target("riscv64");
+    let f = root().join("run/closures.tsr");
+    let f = if f.exists() { f } else { files("run").remove(0) };
+    let want = std::fs::read_to_string(f.with_extension("out")).unwrap();
+    let out = tsr().current_dir(f.parent().unwrap()).env("TSR_CODEGEN_UNITS", "4").args(["run", "--target=riscv64", "--release"]).arg(f.file_name().unwrap()).output().unwrap();
+    assert_eq!(format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134)), want);
 }

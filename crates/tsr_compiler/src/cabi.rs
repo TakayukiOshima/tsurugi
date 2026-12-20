@@ -9,6 +9,12 @@
 //! 16 バイト以下の構造体は汎用レジスタ（16 バイト境界のものは偶数番から）で渡し、より大きいものは複製へのポインタで
 //! 渡す。戻り値も同じ分け方で、16 バイトを超えるものは x8 で渡された領域に書く。LLVM IR では clang と同じく
 //! `[n x i64]`・`[n x float]` などの配列の型で表し、レジスタが足りないときにスタックへ回すのは LLVM が行う。
+//! RISC-V（RV64 の LP64D、Linux）：入れ子と配列をほどいて 1〜2 個のスカラーになり、浮動小数点を含む構造体
+//! （浮動小数点 1〜2 個、または浮動小数点 1 個と整数 1 個）は、浮動小数点レジスタ（と汎用レジスタ）が残っていれば
+//! それで渡す（LLVM IR では clang と同じく `{ double, i32 }` などの構造体の型）。それ以外の 16 バイト以下の構造体は
+//! 汎用レジスタ（`[n x i64]`、16 バイト境界のものは `i128`）、より大きいものは複製へのポインタで渡す。戻り値も同じで、
+//! 16 バイトを超えるものは a0 で渡された領域に書く。32 ビット以下の整数は 64 ビットに広げて渡す（`i32` は符号の有無に
+//! よらず符号拡張）。
 
 use crate::ctx::Tcx;
 use crate::layout::{LayoutCx, Prim, Variants};
@@ -37,6 +43,9 @@ pub enum ArgAbi {
     Indirect,
     /// 同じ型の要素 n 個の配列として渡す（AArch64：`[n x i64]`・`[n x double]` など）
     Block(Prim, u8),
+    /// ほどいたスカラー 1〜2 個の構造体として渡す（RISC-V：`double`・`{ float, float }`・`{ double, i32 }` など）。
+    /// 各スカラーは LLVM の自然な配置の位置にある（確かめてから選ぶ）
+    Flat(Vec<Prim>),
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +62,84 @@ impl FnAbi {
 
 fn is_windows(tcx: &Tcx) -> bool {
     tcx.opts.target_triple.contains("windows")
+}
+
+/// 出力の対象が RISC-V（RV64）か
+pub fn is_riscv(tcx: &Tcx) -> bool {
+    tcx.opts.target_triple.starts_with("riscv64")
+}
+
+/// RISC-V の浮動小数点の呼出し規約で渡せる構造体なら、ほどいたスカラーの並び（LLVM の自然な配置と一致するもの）
+fn riscv_flat(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> Option<Vec<Prim>> {
+    let mut ls = vec![];
+    if !leaves(tcx, lcx, t, 0, &mut ls) || ls.is_empty() || ls.len() > 2 {
+        return None;
+    }
+    let fp = |p: Prim| matches!(p, Prim::F32 | Prim::F64);
+    let int = |p: Prim| matches!(p, Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64);
+    let ok = match ls.as_slice() {
+        [(_, a)] => fp(*a),
+        [(_, a), (_, b)] => (fp(*a) && (fp(*b) || int(*b))) || (int(*a) && fp(*b)),
+        _ => false,
+    };
+    if !ok || ls[0].0 != 0 {
+        return None;
+    }
+    if let [(_, a), (off, b)] = ls.as_slice() {
+        if *off != a.size().div_ceil(b.size()) * b.size() {
+            return None;
+        }
+    }
+    Some(ls.into_iter().map(|(_, p)| p).collect())
+}
+
+/// RISC-V の分類。gpr・fpr は残りの引数レジスタの数で、使った分を減らす
+fn classify_riscv(tcx: &Tcx, lcx: &LayoutCx, t: &Ty, gpr: &mut i32, fpr: &mut i32) -> ArgAbi {
+    let l = lcx.of(tcx, t);
+    if l.is_zst() || t.is_never() {
+        return ArgAbi::Ignore;
+    }
+    if let Some(p) = l.scalar {
+        match p {
+            Prim::F32 | Prim::F64 if *fpr > 0 => *fpr -= 1,
+            Prim::I128 => *gpr -= 2,
+            _ => *gpr -= 1,
+        }
+        return ArgAbi::Scalar(p);
+    }
+    if let Some(ps) = riscv_flat(tcx, lcx, t) {
+        let nf = ps.iter().filter(|p| matches!(p, Prim::F32 | Prim::F64)).count() as i32;
+        let ni = ps.len() as i32 - nf;
+        if nf <= *fpr && ni <= *gpr {
+            *fpr -= nf;
+            *gpr -= ni;
+            return ArgAbi::Flat(ps);
+        }
+    }
+    if l.size > 16 {
+        *gpr -= 1;
+        return ArgAbi::Indirect;
+    }
+    if l.align >= 16 {
+        *gpr -= 2;
+        return ArgAbi::Block(Prim::I128, 1);
+    }
+    let n = l.size.div_ceil(8) as u8;
+    *gpr -= n as i32;
+    ArgAbi::Block(Prim::I64, n)
+}
+
+/// C の関数との受け渡しで整数を 64 ビットに広げる属性（RISC-V だけ。`i32` は符号の有無によらず符号拡張）
+pub fn ext_attr(tcx: &Tcx, t: &Ty) -> &'static str {
+    if !is_riscv(tcx) {
+        return "";
+    }
+    match t.kind() {
+        TyKind::Bool => "zeroext",
+        TyKind::Int(IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::U32) | TyKind::Char => "signext",
+        TyKind::Int(IntTy::U8 | IntTy::U16) => "zeroext",
+        _ => "",
+    }
 }
 
 /// 出力の対象が AArch64 か
@@ -84,6 +171,30 @@ impl ArgAbi {
     /// Block の LLVM の型と、読み書きに使う領域の大きさ
     pub fn block_llvm(p: Prim, n: u8) -> (String, u64) {
         (format!("[{} x {}]", n, p.llvm()), n as u64 * p.size())
+    }
+    /// メモリから 1 回で読み書きする型で渡すもの（Block・Flat）の LLVM の型と大きさ
+    pub fn mem_llvm(&self) -> Option<(String, u64)> {
+        match self {
+            ArgAbi::Block(p, n) => Some(Self::block_llvm(*p, *n)),
+            ArgAbi::Flat(ps) => Some(flat_llvm(ps)),
+            _ => None,
+        }
+    }
+}
+
+/// Flat の LLVM の型と大きさ（1 個ならそのスカラーの型）
+fn flat_llvm(ps: &[Prim]) -> (String, u64) {
+    match ps {
+        [p] => (p.llvm().to_string(), p.size()),
+        _ => {
+            let mut size = 0u64;
+            let mut align = 1u64;
+            for p in ps {
+                size = size.div_ceil(p.size()) * p.size() + p.size();
+                align = align.max(p.size());
+            }
+            (format!("{{ {} }}", ps.iter().map(|p| p.llvm()).collect::<Vec<_>>().join(", ")), size.div_ceil(align) * align)
+        }
     }
 }
 
@@ -186,6 +297,19 @@ pub fn classify(tcx: &Tcx, lcx: &LayoutCx, t: &Ty) -> ArgAbi {
 
 /// C の関数の引数・戻り値の渡し方。System V ではレジスタの残りに入らない構造体をスタックに回す
 pub fn fn_abi(tcx: &Tcx, lcx: &LayoutCx, inputs: &[Ty], output: &Ty) -> FnAbi {
+    if is_riscv(tcx) {
+        // 戻り値は fa0・fa1 と a0・a1。大きなものは a0 で領域を受け取るので、引数の汎用レジスタが 1 本減る
+        let (mut rg, mut rf) = (2, 2);
+        let mut ret = classify_riscv(tcx, lcx, output, &mut rg, &mut rf);
+        let mut gpr = 8;
+        if ret == ArgAbi::Indirect {
+            ret = ArgAbi::Memory;
+            gpr -= 1;
+        }
+        let mut fpr = 8;
+        let args = inputs.iter().map(|t| classify_riscv(tcx, lcx, t, &mut gpr, &mut fpr)).collect();
+        return FnAbi { ret, args };
+    }
     let mut ret = classify(tcx, lcx, output);
     if ret == ArgAbi::Indirect {
         ret = ArgAbi::Memory;

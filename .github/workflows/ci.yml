@@ -68,17 +68,20 @@ jobs:
       - working-directory: apps/tsumugi
         run: ../../target/release/tsr test fuzz
 
-  # AArch64 の Linux 向け（LR-10）：クロスコンパイルして qemu-user で動かす
-  aarch64:
+  # クロスコンパイルの対象（LR-10）：AArch64・RISC-V の Linux 向けは qemu-user、Windows 向けは wine で動かす
+  cross:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm qemu-user libc6-dev-arm64-cross libgcc-13-dev-arm64-cross
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm qemu-user libc6-dev-arm64-cross libgcc-13-dev-arm64-cross \
+            libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross mingw-w64 wine wine64
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - name: tests/run and FFI on aarch64 (debug and release)
-        run: cargo test --release --test suite -- aarch64_target ffi_struct_value
+      - name: tests/run and FFI on aarch64 and riscv64 (debug and release), Windows under wine
+        run: cargo test --release --test suite -- aarch64_target riscv64_target windows_target ffi_struct_value
 
   proofs:
     # 形式証明：Lean 4（N-S-01、Tsurugi の所有権コア計算体系の記憶安全性）と Coq（SR-12、Kura の CDT・fastpath）

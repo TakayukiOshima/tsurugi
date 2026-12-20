@@ -285,14 +285,17 @@ impl<'a> LlvmGen<'a> {
         for (t, a) in inputs.iter().zip(&abi.args) {
             match a {
                 ArgAbi::Ignore => {}
-                ArgAbi::Scalar(p) => ps.push(p.llvm().to_string()),
+                ArgAbi::Scalar(p) => {
+                    let ext = crate::cabi::ext_attr(self.tcx, t);
+                    ps.push(if ext.is_empty() { p.llvm().to_string() } else { format!("{} {}", p.llvm(), ext) })
+                }
                 ArgAbi::Regs(rs) => ps.extend(rs.iter().map(|r| creg(*r).to_string())),
                 ArgAbi::Memory => {
                     let l = self.layout(t);
                     ps.push(format!("ptr byval([{} x i8]) align {}", l.size, l.align.max(8)));
                 }
                 ArgAbi::Indirect => ps.push("ptr".to_string()),
-                ArgAbi::Block(p, n) => ps.push(ArgAbi::block_llvm(*p, *n).0),
+                ArgAbi::Block(..) | ArgAbi::Flat(_) => ps.push(a.mem_llvm().unwrap().0),
             }
         }
         ps
@@ -302,7 +305,7 @@ impl<'a> LlvmGen<'a> {
         match &abi.ret {
             ArgAbi::Scalar(p) => (p.llvm().to_string(), None),
             ArgAbi::Regs(rs) => (creg_agg(rs), None),
-            ArgAbi::Block(p, n) => (ArgAbi::block_llvm(*p, *n).0, None),
+            ArgAbi::Block(..) | ArgAbi::Flat(_) => (abi.ret.mem_llvm().unwrap().0, None),
             ArgAbi::Memory => {
                 let l = self.layout(output);
                 ("void".into(), Some(format!("ptr sret([{} x i8]) align {}", l.size, l.align)))
@@ -571,13 +574,26 @@ impl<'a> LlvmGen<'a> {
         out.push_str(&self.fns);
         out.push_str(entry);
         // UEFI（Windows 形式）では __chkstk を持たないため、スタックの探査呼出しを出さない
+        // RISC-V：浮動小数点の呼出し規約（lp64d）と CPU の拡張（RV64GC）を IR に書く。clang がファイルごとに翻訳するときも、
+        // 分割したリリースビルドを ThinLTO でまとめるときも、同じ ABI のオブジェクトになる
+        let riscv = triple.starts_with("riscv64");
+        let mut flags: Vec<String> = vec![];
         if triple.contains("windows") {
             out.push_str("\nattributes #0 = { nounwind \"no-stack-arg-probe\" }\n");
+        } else if riscv {
+            out.push_str("\nattributes #0 = { nounwind \"target-cpu\"=\"generic-rv64\" \"target-features\"=\"+64bit,+a,+c,+d,+f,+m,+relax,+zicsr,+zifencei\" }\n");
+            flags.push("!{i32 1, !\"target-abi\", !\"lp64d\"}".to_string());
         } else {
             out.push_str("\nattributes #0 = { nounwind }\n");
         }
-        if let Some(d) = &self.dbg {
-            out.push_str(&d.finish());
+        let dbg = self.dbg.as_ref().map(|d| d.finish(&flags)).unwrap_or_default();
+        if !dbg.is_empty() {
+            out.push_str(&dbg);
+        } else if !flags.is_empty() {
+            let _ = writeln!(out, "\n!llvm.module.flags = !{{{}}}", (0..flags.len()).map(|i| format!("!{}", 900000 + i)).collect::<Vec<_>>().join(", "));
+            for (i, f) in flags.iter().enumerate() {
+                let _ = writeln!(out, "!{} = {}", 900000 + i, f);
+            }
         }
         out
     }
@@ -786,8 +802,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
                         arg_inits.push((a as usize, None));
                         continue;
                     }
-                    ArgAbi::Block(p, n) => {
-                        let ty = ArgAbi::block_llvm(*p, *n).0;
+                    ab @ (ArgAbi::Block(..) | ArgAbi::Flat(_)) => {
+                        let ty = ab.mem_llvm().unwrap().0;
                         params.push(format!("{} %a{}", ty, a));
                         block_args.push((a as usize, ty));
                         arg_inits.push((a as usize, None));
@@ -824,7 +840,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
             let is_arg = i >= 1 && i <= body.arg_count;
             let in_regs = reg_args.iter().any(|(a, _)| *a == i)
                 || block_args.iter().any(|(a, _)| *a == i)
-                || (i == 0 && matches!(cabi.as_ref().map(|a| &a.ret), Some(ArgAbi::Regs(_) | ArgAbi::Block(..))));
+                || (i == 0 && matches!(cabi.as_ref().map(|a| &a.ret), Some(ArgAbi::Regs(_) | ArgAbi::Block(..) | ArgAbi::Flat(_))));
             if i == 0 && sret {
                 self.locals.push("%ret".into());
             } else if in_regs {
@@ -882,6 +898,13 @@ impl<'g, 'a> FnCx<'g, 'a> {
             None => (self.g.fn_sym(&self.inst), linkage),
         };
         let dbg_attr = self.dbg_sp.map(|s| format!(" !dbg !{}", s)).unwrap_or_default();
+        // C の呼出し規約の関数が返す狭い整数は、呼んだ C の側が広がっていると見なせるようにする（RISC-V）
+        let ret_ext = if self.cabi.as_ref().map(|c| matches!(c.ret, ArgAbi::Scalar(_))).unwrap_or(false) {
+            crate::cabi::ext_attr(self.tcx(), &ret_ty)
+        } else {
+            ""
+        };
+        let ret_llvm = if ret_ext.is_empty() { ret_llvm } else { format!("{} {}", ret_ext, ret_llvm) };
         let header = format!("define {}{} {}({}) unnamed_addr #0{} {{\n", linkage, ret_llvm, sym, params.join(", "), dbg_attr);
         self.code.push_str("  br label %bb0\n");
         for (bi, blk) in body.blocks.iter().enumerate() {
@@ -1712,9 +1735,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
                         }
                         self.emit(&format!("ret {} {}", agg, cur));
                     }
-                } else if let Some(ArgAbi::Block(p, n)) = self.cabi.as_ref().map(|a| a.ret.clone()) {
+                } else if let Some((ty, _)) = self.cabi.as_ref().and_then(|a| a.ret.mem_llvm()) {
                     let ptr = self.locals[0].clone();
-                    let ty = ArgAbi::block_llvm(p, n).0;
                     let v = self.tmp();
                     self.emit(&format!("{} = load {}, ptr {}", v, ty, ptr));
                     self.emit(&format!("ret {} {}", ty, v));
@@ -1926,9 +1948,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     argv.push(format!("ptr byval([{} x i8]) align {} {}", l.size, l.align.max(8), src));
                     continue;
                 }
-                Some(ArgAbi::Block(p, n)) => {
-                    // 配列の大きさの領域に写してから読む（構造体の大きさが 8 の倍数でないとき）
-                    let (ty, bytes) = ArgAbi::block_llvm(*p, *n);
+                Some(ab @ (ArgAbi::Block(..) | ArgAbi::Flat(_))) => {
+                    // 配列（構造体）の型の大きさの領域に写してから読む（構造体の大きさが 8 の倍数でないとき）
+                    let (ty, bytes) = ab.mem_llvm().unwrap();
                     let t = self.operand_ty(a);
                     let l = self.layout(&t);
                     let (_, src) = self.pass_arg(a).unwrap();
@@ -1952,8 +1974,11 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 _ => {}
             }
             if let Some((ty, v)) = self.pass_arg(a) {
+                let ext = if is_c { crate::cabi::ext_attr(self.tcx(), &self.operand_ty(a)) } else { "" };
                 if is_c && ty == "i8" && matches!(self.operand_ty(a).kind(), TyKind::Bool) {
                     argv.push(format!("i8 zeroext {}", v));
+                } else if !ext.is_empty() {
+                    argv.push(format!("{} {} {}", ty, ext, v));
                 } else {
                     argv.push(format!("{} {}", ty, v));
                 }
@@ -1976,7 +2001,9 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     }
                     let noret = if sig.output.is_never() { " noreturn" } else { "" };
                     let va = if sig.variadic { if ps.is_empty() { "..." } else { ", ..." } } else { "" };
-                    let decl = format!("declare {} {}({}{}) nounwind{}", r, sym, ps.join(", "), va, noret);
+                    let ext = if matches!(abi.ret, ArgAbi::Scalar(_)) { crate::cabi::ext_attr(self.tcx(), &out) } else { "" };
+                    let rd = if ext.is_empty() { r.clone() } else { format!("{} {}", ext, r) };
+                    let decl = format!("declare {} {}({}{}) nounwind{}", rd, sym, ps.join(", "), va, noret);
                     self.g.declare(&decl);
                     if sig.variadic {
                         // 関数の型には属性を書けないので型だけを並べる
@@ -2017,8 +2044,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 }
             }
             self.memcpy(&dst.ptr, &tmp, l.size);
-        } else if let Some(ArgAbi::Block(p, n)) = cabi.as_ref().map(|c| &c.ret) {
-            let (ty, bytes) = ArgAbi::block_llvm(*p, *n);
+        } else if let Some((ty, bytes)) = cabi.as_ref().and_then(|c| c.ret.mem_llvm()) {
             let r = self.tmp();
             self.emit(&format!("{} = call {}({})", r, call_target, argv.join(", ")));
             let l = self.layout(&ret_ty);

@@ -43,3 +43,8 @@ F4 f4_add(F4 x, F4 y) { F4 r = { x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d }; r
 I3 i3_rot(I3 v) { I3 r = { v.b, v.c, v.a }; return r; }
 int64_t gpr_spill7(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, P p, int64_t h) { return a + b + c + d + e + f + g + p.a * 100 + p.b * 1000 + h * 10000; }
 D4 call_d4(D4 (*cb)(D4, F4), D4 v) { F4 f = { 1, 2, 3, 4 }; return cb(v, f); }
+/* RISC-V（LP64D）：32 ビットの整数は符号の有無によらず符号拡張して渡す。浮動小数点レジスタが残り 1 本のとき、
+ * FI（float と int）はそれと汎用レジスタで渡し、続く D2 は汎用レジスタ 2 本で渡す */
+int32_t u32_is_max(uint32_t x) { return x == 0xFFFFFFFFu; }
+double fpr_last(double a, double b, double c, double d, double e, double f, double g, FI v, D2 w) { return a + b + c + d + e + f + g + v.f * 100 + v.i * 1000 + w.x * 10000 + w.y * 100000; }
+M2 call_m2(M2 (*cb)(M2, FI), M2 m) { FI f = { 0.5f, 7 }; return cb(m, f); }
