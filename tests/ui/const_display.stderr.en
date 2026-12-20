@@ -1,0 +1,43 @@
+error[E2001]: mismatched types: expected `Wrap[Flag[true]]`, found `Wrap[Flag[false]]`
+ --> const_display.tsr:9:32
+  |
+9 |     let _a: Wrap[Flag[true]] = Wrap { t: Flag[false] {} }
+  |                                ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Wrap[Flag[true]]`
+  |
+
+error[E2001]: mismatched types: expected `Sep[':', 3]`, found `Sep[';', 3]`
+  --> const_display.tsr:10:27
+   |
+10 |     let _b: Sep[':', 3] = Sep[';', 3] {}
+   |                           ^^^^^^^^^^^^^^ expected `Sep[':', 3]`
+   |
+
+error[E2001]: mismatched types: expected `i32`, found `Flag[true]`
+  --> const_display.tsr:11:19
+   |
+11 |     let _c: i32 = Flag[true] {}.me()
+   |                   ^^^^^^^^^^^^^^^^^^ expected `i32`
+   |
+
+error[E2001]: mismatched types: expected `i32`, found `Sep['\'', 0]`
+  --> const_display.tsr:12:19
+   |
+12 |     let _d: i32 = Sep['\'', 0] {}
+   |                   ^^^^^^^^^^^^^^^ expected `i32`
+   |
+
+error[E2001]: mismatched types: expected `i32`, found `Sep['é', 7]`
+  --> const_display.tsr:13:19
+   |
+13 |     let _e: i32 = Sep['é', 7] {}
+   |                   ^^^^^^^^^^^^^^ expected `i32`
+   |
+
+error[E2001]: mismatched types: expected `i32`, found `Sep['\n', 1]`
+  --> const_display.tsr:14:19
+   |
+14 |     let _f: i32 = Sep['\n', 1] {}
+   |                   ^^^^^^^^^^^^^^^ expected `i32`
+   |
+
+aborting due to 6 previous error(s)

@@ -34,4 +34,6 @@ fn main() {
     let s = Sep[':'] {}
     let t: Sep['/'] = Sep {}
     println("{} {}", s.join("a", "b"), t.join("x", "y"))
+    // 型名の値引数は、その型のリテラルとして書く
+    println("{} {}", std.intrinsics.type_name[Flag[false]](), std.intrinsics.type_name[Sep['\'']]())
 }

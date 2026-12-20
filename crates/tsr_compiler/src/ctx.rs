@@ -548,7 +548,24 @@ impl Tcx {
     }
     pub fn ty_str(&self, t: &Ty) -> String {
         let f = |d: DefId| self.def_name(d);
-        format!("{}", TyDisplay { ty: t, names: &f })
+        let lits = |d: DefId, i: usize, v: u64| self.const_param_ty(d, i).and_then(|ty| crate::ty::const_lit(&ty, v));
+        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits })
+    }
+
+    /// 定義 d の引数リストの i 番目（親の引数を含む）が値引数なら、その型
+    pub fn const_param_ty(&self, d: DefId, i: usize) -> Option<Ty> {
+        let mut cur = Some(d);
+        while let Some(c) = cur {
+            let g = self.generics.get(&c)?;
+            if let Some(p) = g.params.iter().find(|p| p.index as usize == i) {
+                return match &p.kind {
+                    GenericParamKind::Const(ty) => Some(ty.clone()),
+                    _ => None,
+                };
+            }
+            cur = g.parent;
+        }
+        None
     }
 
     pub fn generics_of(&self, d: DefId) -> &Generics {

@@ -1,0 +1,15 @@
+struct Flag[comptime B: bool] {}
+struct Sep[comptime C: char, comptime N: usize] {}
+struct Wrap[T] { t: T }
+impl[comptime B: bool] Flag[B] {
+    fn me(self) -> Flag[B] { self }
+}
+
+fn main() {
+    let _a: Wrap[Flag[true]] = Wrap { t: Flag[false] {} }
+    let _b: Sep[':', 3] = Sep[';', 3] {}
+    let _c: i32 = Flag[true] {}.me()
+    let _d: i32 = Sep['\'', 0] {}
+    let _e: i32 = Sep['é', 7] {}
+    let _f: i32 = Sep['\n', 1] {}
+}

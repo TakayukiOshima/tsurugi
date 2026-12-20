@@ -982,27 +982,54 @@ pub fn erase_regions_substs(s: &Substs) -> Substs {
 pub struct TyDisplay<'a> {
     pub ty: &'a Ty,
     pub names: &'a dyn Fn(DefId) -> String,
+    /// 定義 d の i 番目の値引数が `bool`・`char` なら、値 v をその型のリテラルとして書いたもの（`true`・`'a'`）。
+    /// None なら数として書く
+    pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
+}
+
+/// 表示に使う名前の表
+pub struct Show<'a> {
+    pub name: &'a dyn Fn(DefId) -> String,
+    pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
 }
 
 impl fmt::Display for TyDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self.ty, self.names)
+        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits })
     }
 }
 
-fn write_substs(f: &mut fmt::Formatter<'_>, s: &[GenericArg], names: &dyn Fn(DefId) -> String) -> fmt::Result {
-    let shown: Vec<&GenericArg> = s.iter().filter(|a| !matches!(a, GenericArg::Region(Region::Erased))).collect();
+/// `bool`・`char` の値引数の値を、その型のリテラルとして書く
+pub fn const_lit(ty: &Ty, v: u64) -> Option<String> {
+    match ty.kind() {
+        TyKind::Bool => Some(if v == 0 { "false".into() } else { "true".into() }),
+        TyKind::Char => {
+            let c = char::from_u32(v as u32)?;
+            // 表示できる文字はそのまま、制御文字と `'`・`\` はエスケープする（`"` はそのまま）
+            Some(if c == '"' { "'\"'".into() } else { format!("'{}'", c.escape_debug()) })
+        }
+        _ => None,
+    }
+}
+
+fn write_substs(f: &mut fmt::Formatter<'_>, owner: DefId, s: &[GenericArg], names: &Show<'_>) -> fmt::Result {
+    let shown: Vec<(usize, &GenericArg)> =
+        s.iter().enumerate().filter(|(_, a)| !matches!(a, GenericArg::Region(Region::Erased))).collect();
     if shown.is_empty() {
         return Ok(());
     }
     write!(f, "[")?;
-    for (i, a) in shown.iter().enumerate() {
-        if i > 0 {
+    for (k, (i, a)) in shown.iter().enumerate() {
+        if k > 0 {
             write!(f, ", ")?;
         }
         match a {
             GenericArg::Ty(t) => write_ty(f, t, names)?,
             GenericArg::Region(r) => write!(f, "{}", region_name(*r))?,
+            GenericArg::Const(Const::Val(v)) => match (names.lits)(owner, *i, *v) {
+                Some(l) => write!(f, "{}", l)?,
+                None => write!(f, "{}", v)?,
+            },
             GenericArg::Const(c) => write_const(f, c)?,
         }
     }
@@ -1068,7 +1095,7 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
     }
 }
 
-pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> String) -> fmt::Result {
+pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Result {
     match t.kind() {
         TyKind::Bool => write!(f, "bool"),
         TyKind::Char => write!(f, "char"),
@@ -1117,15 +1144,15 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             write_ty(f, t, names)
         }
         TyKind::Adt(d, s) => {
-            write!(f, "{}", names(*d))?;
-            write_substs(f, s, names)
+            write!(f, "{}", (names.name)(*d))?;
+            write_substs(f, *d, s, names)
         }
         TyKind::FnDef(d, s) => {
-            let n = names(*d);
+            let n = (names.name)(*d);
             write!(f, "fn {}", n)?;
             // 内部表現（Debug、記号名の生成に使う）では代入も区別する
             if n.starts_with('#') {
-                write_substs(f, s, names)?;
+                write_substs(f, *d, s, names)?;
             }
             Ok(())
         }
@@ -1145,11 +1172,11 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             Ok(())
         }
         TyKind::Closure(d, e, s) => {
-            let n = names(*d);
+            let n = (names.name)(*d);
             if n.starts_with('#') {
                 // 内部表現：定義元・式番号・代入（捕捉した変数の型を含む）で区別する
                 write!(f, "{{closure{}:{}", n, e)?;
-                write_substs(f, s, names)?;
+                write_substs(f, *d, s, names)?;
                 write!(f, "}}")
             } else {
                 write!(f, "{{closure}}")
@@ -1160,10 +1187,10 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
             if let Some(GenericArg::Ty(st)) = s.first() {
                 write_ty(f, st, names)?;
             }
-            write!(f, ".{}", names(*a))
+            write!(f, ".{}", (names.name)(*a))
         }
         TyKind::Dyn(d, s, a, ..) => {
-            let name = names(*d);
+            let name = (names.name)(*d);
             write!(f, "dyn {}", name)?;
             // Fn・FnMut・FnOnce は糖衣構文 `Fn(A, B) -> R` で書く
             match (name.as_str(), s.first(), s.get(1)) {
@@ -1182,7 +1209,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
                         write_ty(f, ret, names)?;
                     }
                 }
-                _ => write_substs(f, s, names)?,
+                _ => write_substs(f, *d, s, names)?,
             }
             if a & AUTO_SEND != 0 {
                 write!(f, " + Send")?;
@@ -1201,6 +1228,6 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &dyn Fn(DefId) -> Str
 
 impl fmt::Debug for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self, &|d| format!("#{}", d.0))
+        write_ty(f, self, &Show { name: &|d| format!("#{}", d.0), lits: &|_, _, _| None })
     }
 }
