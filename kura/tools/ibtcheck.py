@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IBT（Intel CET の間接分岐の追跡、SR-05）の静的な検査。
+"""IBT（Intel CET の間接分岐の追跡）とシャドースタック（SHSTK）の静的な検査（SR-05）。
 
 CET が有効な CPU では、間接 call・jmp（notrack を除く）と割込み・syscall の行き先が endbr64 でなければ #CP になる。
 この環境の QEMU（TCG）は CET を持たないため、ビルドした ELF を調べて、行き先になりうるアドレスがすべて endbr64 で
@@ -14,7 +14,14 @@ CET が有効な CPU では、間接 call・jmp（notrack を除く）と割込�
   5. コードの中で作るアドレス（`lea sym(%rip)`、位置独立でないコードの即値 `mov $sym`）のうち、関数（STT_FUNC）の先頭を指すもの
   6. notrack の付かない間接 jmp・call の数（参考に表示する。行き先は 3〜5 で調べる）
 
-使い方：ibtcheck.py ELF...（違反があれば終了コード 1）
+シャドースタックを使うプログラム（Kura のユーザのプログラム。`--shstk`）では、さらに：
+  7. .note.gnu.property に SHSTK があること（リンカはすべての入力が持つビットだけを残すので、対応していない
+     オブジェクト・アセンブリが混ざると消える）
+  8. シャドースタックと食い違う書き方がないこと：戻り先を積んで ret で飛ぶ（push の直後の ret）、
+     シャドースタックを直接操作する命令（incssp・rstorssp・saveprevssp・wrss・setssbsy・clrssbsy。ユーザには
+     WRSS を許していないので、使えば #CP・#GP になる）
+
+使い方：ibtcheck.py [--shstk] ELF...（違反があれば終了コード 1）
         ibtcheck.py --selftest（clang で小さなプログラムを作って、検査が違反を見つけることを確かめる）
 """
 import os
@@ -34,6 +41,8 @@ SHT_RELA = 4
 R_X86_64_RELATIVE = 8
 GNU_PROPERTY_X86_FEATURE_1_AND = 0xC0000002
 FEATURE_IBT = 1
+FEATURE_SHSTK = 2
+SHSTK_OPS = ("incssp", "rstorssp", "saveprevssp", "wrss", "wruss", "setssbsy", "clrssbsy")
 
 
 class Elf:
@@ -179,15 +188,38 @@ def tracked_indirect_branches(lines):
     return n
 
 
-def check(path, quiet=False):
+def shstk_errors(lines):
+    """シャドースタックと食い違う命令の並び（8）"""
+    errors = []
+    prev = ""
+    for l in lines:
+        m = re.match(r"^\s*[0-9a-f]+:\s+(\S.*)$", l)
+        ins = m.group(1).strip() if m else ""
+        # notrack・bnd などの前置きを飛ばした命令の名前
+        words = [w for w in ins.split() if w not in ("notrack", "bnd", "lock", "rep", "repz", "repnz")]
+        op = words[0] if words else ""
+        if op.rstrip("qd") in SHSTK_OPS or op in SHSTK_OPS:
+            errors.append("shadow-stack instruction: %s" % l.strip())
+        if op in ("ret", "retq") and prev.startswith("push"):
+            errors.append("ret used as a jump after push: %s" % l.strip())
+        if ins:
+            prev = op
+    return errors
+
+
+def check(path, quiet=False, shstk=False):
     data = open(path, "rb").read()
     e = Elf(data)
     errors = []
     if not e.x86_features() & FEATURE_IBT:
         errors.append("no IBT in .note.gnu.property (PT_GNU_PROPERTY)")
+    if shstk and not e.x86_features() & FEATURE_SHSTK:
+        errors.append("no SHSTK in .note.gnu.property (PT_GNU_PROPERTY)")
     syms = e.symbols()
     funcs = {val for _n, val, typ in syms if typ == 2}
     lines = objdump_lines(path)
+    if shstk:
+        errors += shstk_errors(lines)
     targets = [(e.entry, "entry point")] + e.relative_targets() + e.data_pointer_targets(syms) + lea_targets(lines, funcs) + immediate_targets(lines, funcs)
     seen = set()
     for addr, why in targets:
@@ -202,7 +234,7 @@ def check(path, quiet=False):
             errors.append("0x%x does not start with endbr64 (%s)" % (addr, why))
     if not quiet:
         status = "ok" if not errors else "FAILED"
-        print("ibtcheck: %s: %s (%d indirect-branch targets, %d tracked indirect jmp/call)" % (os.path.basename(path), status, len(seen), tracked_indirect_branches(lines)))
+        print("ibtcheck: %s: %s (%d indirect-branch targets, %d tracked indirect jmp/call%s)" % (os.path.basename(path), status, len(seen), tracked_indirect_branches(lines), ", shadow stack" if shstk else ""))
         for x in errors[:20]:
             print("  " + x)
         if len(errors) > 20:
@@ -248,6 +280,27 @@ stub:
     .long 0
 """
 
+# シャドースタックと食い違う書き方：戻り先を積んで ret で飛ぶ（SHSTK の性質の注記は付けてある）
+SELFTEST_PUSHRET = r"""
+    .text
+    .globl jumper
+    .type jumper, @function
+jumper:
+    endbr64
+    pushq %rdi
+    ret
+    .section .note.gnu.property, "a"
+    .p2align 3
+    .long 4
+    .long 16
+    .long 5
+    .asciz "GNU"
+    .long 0xc0000002
+    .long 4
+    .long 3
+    .long 0
+"""
+
 
 def selftest():
     with tempfile.TemporaryDirectory() as d:
@@ -272,6 +325,19 @@ def selftest():
         link(mixed, ["-fcf-protection=branch"], [s])
         errs = check(mixed)
         assert any("pointer to stub" in x for x in errs) and not any("note.gnu.property" in x for x in errs), errs
+        # シャドースタック：full で作れば通る。branch だけなら注記に SHSTK がない
+        full = os.path.join(d, "full")
+        link(full, ["-fcf-protection=full"])
+        assert check(full, shstk=True) == [], "full build should pass the shadow-stack check"
+        errs = check(good, shstk=True)
+        assert any("no SHSTK" in x for x in errs), errs
+        # push の直後の ret（戻り先を積んで飛ぶ）は見つける
+        s2 = os.path.join(d, "pushret.s")
+        open(s2, "w").write(SELFTEST_PUSHRET)
+        pr = os.path.join(d, "pushret")
+        link(pr, ["-fcf-protection=full"], [s2])
+        errs = check(pr, shstk=True)
+        assert any("ret used as a jump" in x for x in errs) and not any("no SHSTK" in x for x in errs), errs
     print("ibtcheck: selftest passed")
 
 
@@ -283,9 +349,10 @@ def main():
     if not args:
         print(__doc__)
         sys.exit(2)
+    shstk = "--shstk" in args
     bad = 0
-    for p in args:
-        if check(p):
+    for p in [a for a in args if a != "--shstk"]:
+        if check(p, shstk=shstk):
             bad += 1
     sys.exit(1 if bad else 0)
 

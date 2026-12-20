@@ -453,14 +453,15 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_fil
             binary = os.path.join(out, os.path.basename(d))
         elves.append(binary)
         files.append((name, open(binary, "rb").read()))
-    # 制御フロー保護（SR-05）：カーネルと Kura のプログラムの間接分岐の行き先がすべて endbr64 で始まること
+    # 制御フロー保護（SR-05）：カーネルと Kura のプログラムの間接分岐の行き先がすべて endbr64 で始まること。
+    # Kura のプログラム（カーネル以外）はシャドースタックにも対応していること
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import ibtcheck
-    bad = [p for p in elves if ibtcheck.check(p, quiet=True)]
+    bad = [p for p in elves if ibtcheck.check(p, quiet=True, shstk=p != kernel)]
     for p in bad:
-        ibtcheck.check(p)
+        ibtcheck.check(p, shstk=p != kernel)
     if bad:
-        raise SystemExit("kura: IBT check failed (SR-05)")
+        raise SystemExit("kura: CET check failed (SR-05)")
     if PROFILE == "smoke":
         extra = list(extra) + linux_test_bins()
     if PROFILE == "nginx":

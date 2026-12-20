@@ -12,6 +12,7 @@ use kura_abi
 pub const PTE_P: u64 = 1
 pub const PTE_W: u64 = 2
 pub const PTE_U: u64 = 4
+pub const PTE_D: u64 = 64
 pub const PTE_PS: u64 = 128
 pub const PTE_NX: u64 = 1 << 63
 pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
@@ -118,6 +119,9 @@ pub fn pte_flags(perm: u64) -> u64 {
     match perm {
         kura_abi.MAP_R => PTE_P | PTE_U | PTE_NX
         kura_abi.MAP_RW => PTE_P | PTE_U | PTE_W | PTE_NX
+        // シャドースタック（SR-05）：R/W = 0 で Dirty = 1 の組合せを、CR4.CET の CPU はシャドースタックのページとして扱う
+        // （普通の書込みはページフォールト、call・ret だけが読み書きする）。CET のない CPU では読むだけのページになる
+        kura_abi.MAP_SHSTK => PTE_P | PTE_U | PTE_D | PTE_NX
         _ => PTE_P | PTE_U
     }
 }
@@ -128,7 +132,9 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     let size: u64 = 1u64 << f.size_bits()
     if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
     if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
-    if perm > kura_abi.MAP_RX { return kura_abi.E_INVALID_ARGUMENT }
+    if perm > kura_abi.MAP_SHSTK { return kura_abi.E_INVALID_ARGUMENT }
+    // シャドースタックは CPU が書くので、書込みの権利が要る。秘密の Frame は写さない
+    if perm == kura_abi.MAP_SHSTK && (f.typ() == kura_abi.OBJ_SECRET_FRAME || !f.has(kura_abi.R_WRITE)) { return kura_abi.E_PERMISSION_DENIED }
     // 秘密の Frame は実行できる形では写さない（SR-10）
     if perm == kura_abi.MAP_RX && f.typ() == kura_abi.OBJ_SECRET_FRAME { return kura_abi.E_ILLEGAL_OPERATION }
     if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
@@ -265,4 +271,15 @@ pub fn translate(pml4: u64, va: u64) -> Option[u64] {
     let e1 = phys.rd64((e2 & ADDR_MASK) + idx(va, 1) * 8)
     if e1 & PTE_P == 0 { return None }
     Some((e1 & ADDR_MASK) + (va & 0xFFF))
+}
+
+// ---------------- 試験（ホスト上） ----------------
+
+@test
+fn shadow_stack_pte() {
+    // シャドースタックのページ：R/W = 0・Dirty = 1・実行不可・ユーザ
+    let s = pte_flags(kura_abi.MAP_SHSTK)
+    assert(s & PTE_W == 0 && s & PTE_D != 0 && s & PTE_NX != 0 && s & PTE_U != 0 && s & PTE_P != 0)
+    // ほかの写し方は Dirty を立てない（読むだけのページがシャドースタックに見えないように）
+    assert(pte_flags(kura_abi.MAP_R) & PTE_D == 0 && pte_flags(kura_abi.MAP_RW) & PTE_D == 0 && pte_flags(kura_abi.MAP_RX) & PTE_D == 0)
 }

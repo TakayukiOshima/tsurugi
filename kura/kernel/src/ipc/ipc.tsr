@@ -34,6 +34,8 @@ pub const FS_BASE: usize = 18
 pub const KIND: usize = 20
 /// スレッドの IA32_U_CET（制御フロー保護、SR-05。arch.cet）
 pub const U_CET: usize = 21
+/// スレッドのシャドースタックの位置 IA32_PL3_SSP（SR-05。arch.cet）
+pub const PL3_SSP: usize = 22
 
 pub fn set_result(tp: u64, err: u64) { tcb(tp).ctx[RAX] = err }
 

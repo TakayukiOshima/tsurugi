@@ -242,9 +242,9 @@ extern "C" fn _start(info: u64) -> ! {
     let f = new_obj(kura_abi.OBJ_FRAME, 12)
     let e1 = map(f, 0x0000_6000_0000_0000, kura_abi.MAP_RW)
     let e2 = map(f, 0x0000_6000_0001_0000, kura_abi.MAP_RX)
-    // W と X を同時に要求する値はそもそも存在しない（権限は R / RW / RX のみ）：3 は InvalidArgument
+    // W と X を同時に要求する値はそもそも存在しない（権限は R / RW / RX とシャドースタック（3）のみ）：4 は InvalidArgument
     let f2 = new_obj(kura_abi.OBJ_FRAME, 12)
-    let e3 = map(f2, 0x0000_6000_0002_0000, 3)
+    let e3 = map(f2, 0x0000_6000_0002_0000, 4)
     result("T-03", e1 == kura_abi.OK && e2 == kura_abi.E_ILLEGAL_OPERATION && e3 == kura_abi.E_INVALID_ARGUMENT, kura_abi.error_name(e2))
 
     // T-04：子を持つ Untyped を revoke し、同じ範囲を再 retype → 内容がすべて 0
@@ -664,10 +664,34 @@ extern "C" fn _start(info: u64) -> ! {
     result("T-15", ok15, "read/write the full context of a stopped thread; refuse running threads, kernel addresses, privileged flags")
 
     // SR-05：制御フロー保護（IBT）を立てられる。知らないビットは断る（CPU が CET を持たなければ OK で何もしない）
-    let c_ok = inv.tcb_set_cet(ct, kura_abi.CET_IBT)
-    let c_again = inv.tcb_set_cet(ct, 0)
-    let c_bad = inv.tcb_set_cet(ct, 2)
+    let c_ok = inv.tcb_set_cet(ct, kura_abi.CET_IBT, 0)
+    let c_again = inv.tcb_set_cet(ct, 0, 0)
+    let c_bad = inv.tcb_set_cet(ct, 4, 0)
     result("SR-05", c_ok == kura_abi.OK && c_again == kura_abi.OK && c_bad == kura_abi.E_INVALID_ARGUMENT, "set IBT on a thread; unknown CET bits are refused")
+
+    // SR-05：シャドースタック。MAP_SHSTK で写したページは読めるが、普通の書込みの権利のない Frame・秘密の Frame は写せない。
+    // 初めの SSP は 8 バイト境界のユーザのアドレスに限り、CPU が持てば一度だけ立てられる（付け替えは断る）
+    let shva: u64 = 0x0000_6180_0040_0000
+    let shf = new_obj(kura_abi.OBJ_FRAME, 12)
+    let sh_map = map(shf, shva - 4096, kura_abi.MAP_SHSTK)
+    let sh_read = sh_map == kura_abi.OK && rd(shva - 8) == 0
+    let shro = slot()
+    let shf2 = new_obj(kura_abi.OBJ_FRAME, 12)
+    inv.copy(CN, shro, CN, shf2, kura_abi.R_READ)
+    let sh_ro = map(shro, shva - 0x10_0000, kura_abi.MAP_SHSTK)
+    let shs = new_obj(kura_abi.OBJ_SECRET_FRAME, 12)
+    let sh_secret = map(shs, shva - 0x20_0000, kura_abi.MAP_SHSTK)
+    let sh_perm = map(shf2, shva - 0x30_0000, 4)
+    let ss_zero = inv.tcb_set_cet(ct, kura_abi.CET_SHSTK, 0)
+    let ss_odd = inv.tcb_set_cet(ct, kura_abi.CET_SHSTK, shva - 4)
+    let ss_kernel = inv.tcb_set_cet(ct, kura_abi.CET_SHSTK, 0xFFFF_8000_0000_0000)
+    let ss_ok = inv.tcb_set_cet(ct, kura_abi.CET_SHSTK, shva)
+    let ss_again = inv.tcb_set_cet(ct, kura_abi.CET_SHSTK, shva - 64)
+    let has = server.info().cet_cpu & kura_abi.CET_SHSTK != 0
+    let ok_sh = sh_read && sh_ro == kura_abi.E_PERMISSION_DENIED && sh_secret == kura_abi.E_PERMISSION_DENIED && sh_perm == kura_abi.E_INVALID_ARGUMENT &&
+        ss_zero == kura_abi.E_INVALID_ARGUMENT && ss_odd == kura_abi.E_INVALID_ARGUMENT && ss_kernel == kura_abi.E_INVALID_ARGUMENT &&
+        ss_ok == kura_abi.OK && ss_again == (if has { kura_abi.E_ILLEGAL_OPERATION } else { kura_abi.OK })
+    result("SR-05", ok_sh, "shadow-stack mappings need a writable non-secret frame; the initial SSP is checked and cannot be moved")
 
     smp_test()
 

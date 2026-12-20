@@ -7,10 +7,17 @@
 //!   （root task・kura_rt の spawn）は ELF の .note.gnu.property に IBT があるイメージにだけ立てる。同じ VSpace のスレッドは
 //!   TCB_CONFIGURE で呼出し元の設定を受け継ぐ。コアで動かすスレッドが変わるとき、FPU の状態と一緒に MSR を入れ替える
 //!   （IA32_U_CET には、割込みで止まったときの追跡の状態（TRACKER・SUPPRESS）も入るため、読んで保存する）
-//! - シャドースタック（SHSTK）はまだ使わない
+//! - ユーザのシャドースタック（SHSTK）：スレッドごとに IA32_U_CET の SH_STK_EN と、シャドースタックの位置 IA32_PL3_SSP
+//!   （TCB の context の PL3_SSP の欄）を持つ。L_TCB_SET_CET の CET_SHSTK で、読み込む側が MAP_SHSTK で写した領域の上端を
+//!   初めの SSP として渡す（付け替えはできない）。syscall・割込みで入ると CPU がユーザの SSP を IA32_PL3_SSP に置き、
+//!   sysret・iret で戻すので、カーネルはコアで動かすスレッドが変わるときに IA32_U_CET と一緒に入れ替えるだけでよい。
+//!   シャドースタックのページは PTE の R/W = 0・Dirty = 1 で写す（mm.vspace）。TCB_CONFIGURE では受け継がない
+//!   （同じ VSpace の追加のスレッドは、kura_rt が自分のシャドースタックを写して立てる）
+//! - カーネル自身のシャドースタック（IA32_S_CET の SH_STK_EN、IA32_PL0_SSP）は使わない（CR4.CET はユーザの SHSTK のために立てる）
 //!
 //! この環境の QEMU（TCG）は CET を持たないため、MSR を書く経路はホストの単体テストで値だけを確かめ、起動ログに状態を出す。
-//! 間接分岐の行き先がすべて endbr64 で始まることは、ビルドした ELF を tools/ibtcheck.py で調べて確かめる。
+//! 間接分岐の行き先がすべて endbr64 で始まること、Kura のプログラムがシャドースタックに対応していることは、
+//! ビルドした ELF を tools/ibtcheck.py で調べて確かめる。
 
 use kura_kernel.console
 use kura_kernel.arch.cpu
@@ -18,12 +25,14 @@ use kura_abi
 
 pub const MSR_U_CET: u64 = 0x6A0
 pub const MSR_S_CET: u64 = 0x6A2
+/// ユーザ（CPL 3）のシャドースタックのポインタ
+pub const MSR_PL3_SSP: u64 = 0x6A7
 /// IA32_U_CET・IA32_S_CET のビット
 pub const CET_SH_STK_EN: u64 = 1
 pub const CET_ENDBR_EN: u64 = 4
 pub const CET_NO_TRACK_EN: u64 = 16
-/// TCB_CONFIGURE で受け継ぐビット（追跡の状態は受け継がない）
-pub const CET_ENABLE_MASK: u64 = CET_SH_STK_EN | CET_ENDBR_EN | CET_NO_TRACK_EN
+/// TCB_CONFIGURE で受け継ぐビット（IBT の有効化だけ。追跡の状態とシャドースタックは受け継がない）
+pub const CET_ENABLE_MASK: u64 = CET_ENDBR_EN | CET_NO_TRACK_EN
 const CR4_CET: u64 = 1 << 23
 const CR0_WP: u64 = 1 << 16
 
@@ -34,8 +43,10 @@ pub struct Features {
 
 static mut FEAT: Features = Features { ibt: false, shstk: false }
 static mut DETECTED: bool = false
-/// 各コアに書く IA32_S_CET の値（0 なら CET を使わない）
+/// 各コアに書く IA32_S_CET の値
 static mut S_CET: u64 = 0
+/// CR4.CET を立てる（IBT かシャドースタックを持つ CPU）
+static mut ON: bool = false
 
 /// CPUID の葉 7 の ECX（ビット 7：CET_SS）と EDX（ビット 20：CET_IBT）から決める
 pub fn features_from(c7: u64, d7: u64) -> Features {
@@ -47,9 +58,22 @@ pub fn s_cet_for(f: &Features) -> u64 {
     if f.ibt { CET_ENDBR_EN | CET_NO_TRACK_EN } else { 0 }
 }
 
-/// L_TCB_SET_CET の MR0（kura_abi.CET_IBT など）から、スレッドの IA32_U_CET に立てるビット。CPU が持たない機能は 0
+/// L_TCB_SET_CET の MR0（kura_abi.CET_IBT・CET_SHSTK）から、スレッドの IA32_U_CET に立てるビット。CPU が持たない機能は 0
 pub fn u_cet_for(f: &Features, flags: u64) -> u64 {
-    if flags & kura_abi.CET_IBT != 0 && f.ibt { CET_ENDBR_EN | CET_NO_TRACK_EN } else { 0 }
+    let mut v = 0u64
+    if flags & kura_abi.CET_IBT != 0 && f.ibt { v |= CET_ENDBR_EN | CET_NO_TRACK_EN }
+    if flags & kura_abi.CET_SHSTK != 0 && f.shstk { v |= CET_SH_STK_EN }
+    v
+}
+
+/// CPU が持ち、ユーザのスレッドに使える機能（BootInfo.cet）
+pub fn abi_bits(f: &Features) -> u64 {
+    (if f.ibt { kura_abi.CET_IBT } else { 0 }) | (if f.shstk { kura_abi.CET_SHSTK } else { 0 })
+}
+
+/// 初めの SSP として受け付ける値：8 バイト境界で、ユーザの範囲（上端なので USER_MAX + 1 まで）
+pub fn valid_ssp(ssp: u64) -> bool {
+    ssp & 7 == 0 && ssp > kura_abi.USER_MIN && ssp <= kura_abi.USER_MAX + 1
 }
 
 /// コアの起動処理で呼ぶ（CR0.WP を立てた後）
@@ -60,23 +84,37 @@ pub fn init_core() {
             let (_, _, c7, d7) = cpu.cpuid(7, 0)
             FEAT = features_from(c7, d7)
             S_CET = s_cet_for(&FEAT)
+            ON = FEAT.ibt || FEAT.shstk
             DETECTED = true
         }
-        if S_CET != 0 {
+        if ON {
             // CR4.CET は CR0.WP が立っているときだけ立てられる
             if cpu.read_cr0() & CR0_WP == 0 { panic("CET needs CR0.WP") }
             cpu.write_cr4(cpu.read_cr4() | CR4_CET)
             cpu.wrmsr(MSR_U_CET, 0)
             cpu.wrmsr(MSR_S_CET, S_CET)
             if cpu.rdmsr(MSR_S_CET) & S_CET != S_CET { panic("IA32_S_CET not applied") }
+            if FEAT.shstk { cpu.wrmsr(MSR_PL3_SSP, 0) }
         }
     }
 }
 
-/// ユーザの IBT を使えるか（IA32_U_CET を読み書きしてよいか）
+/// ユーザの CET を使えるか（IA32_U_CET を読み書きしてよいか）
 pub fn available() -> bool {
     // SAFETY: 起動後は読むだけ
-    unsafe { S_CET != 0 }
+    unsafe { ON }
+}
+
+/// ユーザのシャドースタックを使えるか（IA32_PL3_SSP を読み書きしてよいか）
+pub fn shstk() -> bool {
+    // SAFETY: 起動後は読むだけ
+    unsafe { ON && FEAT.shstk }
+}
+
+/// BootInfo.cet の値
+pub fn abi_features() -> u64 {
+    // SAFETY: 起動後は読むだけ
+    unsafe { abi_bits(&FEAT) }
 }
 
 /// スレッドの L_TCB_SET_CET の値から IA32_U_CET のビット
@@ -91,7 +129,7 @@ pub fn report() {
     let f = unsafe { &FEAT }
     console.puts("kura: CET:")
     console.puts(if f.ibt { " IBT(kernel+user)" } else { " IBT(n/a)" })
-    console.puts(if f.shstk { " SHSTK(not used)\n" } else { " SHSTK(n/a)\n" })
+    console.puts(if f.shstk { " SHSTK(user)\n" } else { " SHSTK(n/a)\n" })
 }
 
 // ---------------- 試験（ホスト上） ----------------
@@ -110,6 +148,27 @@ fn cet_features_and_msr_values() {
     // シャドースタックだけの CPU では IBT のビットを立てない
     let s = features_from(1u64 << 7, 0)
     assert(s_cet_for(&s) == 0 && u_cet_for(&s, kura_abi.CET_IBT) == 0)
-    // 受け継ぐビットは有効化のビットだけ（TRACKER（ビット 11）・SUPPRESS（ビット 10）は落とす）
+    // 受け継ぐビットは IBT の有効化のビットだけ（TRACKER（ビット 11）・SUPPRESS（ビット 10）・SH_STK_EN は落とす）
     assert((CET_ENDBR_EN | (1u64 << 11) | (1u64 << 10)) & CET_ENABLE_MASK == CET_ENDBR_EN)
+    assert((CET_SH_STK_EN | CET_ENDBR_EN | CET_NO_TRACK_EN) & CET_ENABLE_MASK == CET_ENDBR_EN | CET_NO_TRACK_EN)
+}
+
+@test
+fn cet_shadow_stack_values() {
+    let f = features_from(1u64 << 7, 1u64 << 20)
+    // シャドースタック：IA32_U_CET の SH_STK_EN（ビット 0）。IBT と合わせて立てられる
+    assert(u_cet_for(&f, kura_abi.CET_SHSTK) == CET_SH_STK_EN)
+    assert(u_cet_for(&f, kura_abi.CET_IBT | kura_abi.CET_SHSTK) == CET_SH_STK_EN | CET_ENDBR_EN | CET_NO_TRACK_EN)
+    // カーネルのシャドースタックは使わない（IA32_S_CET には IBT のビットだけ）
+    assert(s_cet_for(&f) & CET_SH_STK_EN == 0)
+    // IBT だけの CPU ではシャドースタックのビットを立てない
+    let i = features_from(0, 1u64 << 20)
+    assert(u_cet_for(&i, kura_abi.CET_SHSTK) == 0 && abi_bits(&i) == kura_abi.CET_IBT)
+    assert(abi_bits(&f) == kura_abi.CET_IBT | kura_abi.CET_SHSTK && abi_bits(&features_from(0, 0)) == 0)
+    // 初めの SSP：8 バイト境界のユーザのアドレス（上端そのものも可）
+    assert(valid_ssp(kura_abi.SHSTK_TOP) && valid_ssp(kura_abi.shstk_top(3)) && valid_ssp(kura_abi.USER_MAX + 1))
+    assert(!valid_ssp(kura_abi.SHSTK_TOP + 4) && !valid_ssp(0) && !valid_ssp(kura_abi.USER_MIN) && !valid_ssp(0xFFFF_8000_0000_0000))
+    // シャドースタックの大きさ：スタックの半分（ページ単位、最低 1 ページ）
+    assert(kura_abi.shstk_len(65536) == 32768 && kura_abi.shstk_len(4096) == 4096 && kura_abi.shstk_len(262144 - 64) == 131072)
+    assert(kura_abi.shstk_top(1) == kura_abi.SHSTK_TOP - 0x100_0000)
 }

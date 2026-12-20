@@ -425,6 +425,7 @@ pub fn init(h: &Handoff) {
     bi.boot_slot = h.boot_slot
     bi.boot_flags = h.boot_flags
     bi.initrd_root = h.initrd_root
+    bi.cet = kura_kernel.arch.cet.abi_features()
     let mut nc: u64 = 0
     while nc < smp.count() && nc < 64 { bi.core_numa[nc as usize] = unsafe { smp.NUMA_NODE[nc as usize] } as u8; nc += 1 }
     bi.numa_nodes = unsafe { smp.NUMA_NODES }
@@ -503,6 +504,18 @@ pub fn init(h: &Handoff) {
     }
     cx.map(cx.slot(kura_abi.SLOT_IPC_BUFFER), IPC_BUFFER_VA, kura_abi.MAP_RW)
     cx.map(cx.slot(kura_abi.SLOT_BOOTINFO), BOOTINFO_VA, kura_abi.MAP_R)
+    // シャドースタック（SR-05）：イメージが対応し、CPU が持てば、スタックの半分の大きさを SHSTK_TOP の下に写す
+    let feat = elf.x86_features(relf, &e)
+    let shstk = feat & elf.X86_FEATURE_SHSTK != 0 && kura_kernel.arch.cet.shstk()
+    if shstk {
+        k = 0
+        while k < kura_abi.shstk_len(STACK_PAGES * 4096) / 4096 {
+            let s = cx.take()
+            cx.make(kura_abi.OBJ_FRAME, 12, s)
+            cx.map(cx.slot(s), kura_abi.SHSTK_TOP - (k + 1) * 4096, kura_abi.MAP_SHSTK)
+            k += 1
+        }
+    }
 
     // ---- initrd を読取専用の Frame として渡し、root の空間にもマップする ----
     bi.initrd_frames_start = cx.next
@@ -575,8 +588,12 @@ pub fn init(h: &Handoff) {
     t.ctx[ipc.RDI] = BOOTINFO_VA
     t.ctx[ipc.RFLAGS] = 0x202
     t.ctx[ipc.KIND] = 1
-    // 制御フロー保護（SR-05）：root task のイメージが IBT に対応していれば有効にする
-    if elf.x86_features(relf, &e) & elf.X86_FEATURE_IBT != 0 { t.ctx[ipc.U_CET] = kura_kernel.arch.cet.user_bits(kura_abi.CET_IBT) }
+    // 制御フロー保護（SR-05）：root task のイメージが IBT・シャドースタックに対応していれば有効にする
+    if feat & elf.X86_FEATURE_IBT != 0 { t.ctx[ipc.U_CET] = kura_kernel.arch.cet.user_bits(kura_abi.CET_IBT) }
+    if shstk {
+        t.ctx[ipc.U_CET] |= kura_kernel.arch.cet.user_bits(kura_abi.CET_SHSTK)
+        t.ctx[ipc.PL3_SSP] = kura_abi.SHSTK_TOP
+    }
     let now = kura_kernel.arch.cpu.rdtsc()
     // root task は CPU を占有できる（予算 = 周期 10 ms）
     sched.sc_configure(scp, sched.ns_to_ticks(10_000_000), sched.ns_to_ticks(10_000_000), now)

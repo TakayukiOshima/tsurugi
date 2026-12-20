@@ -18,6 +18,9 @@ use std.intrinsics
 
 /// ワーカーのスタックの大きさ（ヒープの区分 2^18 に収まる大きさ）
 const STACK_LEN: u64 = 262144 - 64
+/// ワーカーのシャドースタック（SR-05）の大きさ：スタックの 4 分の 1（戻り先 8 バイトに対し、関数の枠が 32 バイト以上なら足りる。
+/// 溢れれば写していないページに当たってフォールトになる）。4 KiB の Frame を並べるので、ワーカーごとに 16 個のスロットを使う
+pub const SHADOW_LEN: u64 = 65536
 const MAX_JOBS: u64 = 64
 const MAX_WAITERS: u64 = 64
 
@@ -319,6 +322,9 @@ fn create_worker(k: u64) -> bool {
     unsafe { WORKERS[(k - 1) as usize] = Worker { tcb: tcb, ntfn: ntfn, signal: signal, job: 0, idle: false } }
     sys.register_thread(k, stack, top)
     if inv.tcb_configure(tcb, server.S_THREAD_FAULT, sys.ipc_buffer_va(k), server.S_CNODE, server.S_VSPACE, ipc) != kura_abi.OK { return false }
+    // 制御フロー保護（SR-05）：IBT は TCB_CONFIGURE で最初のスレッドから受け継ぐ。シャドースタックを使うプロセスなら、
+    // ワーカーごとに別のシャドースタックを kura_abi.shstk_top(k) の下に写して立てる
+    if me.cet & kura_abi.CET_SHSTK != 0 && !shadow_stack(k, tcb) { return false }
     if inv.tcb_set_priority(tcb, server.S_TCB, me.priority, me.priority) != kura_abi.OK { return false }
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, me.budget_us * 1000, me.period_us * 1000) != kura_abi.OK { return false }
     if inv.sc_bind(sc, tcb) != kura_abi.OK { return false }
@@ -330,6 +336,19 @@ fn create_worker(k: u64) -> bool {
     // SAFETY: 関数のアドレスを取るだけ
     let rip = unsafe { intrinsics.transmute[extern "C" fn(u64) -> !, u64](entry) }
     inv.tcb_write_registers5(tcb, true, rip, top - 8, k, 0) == kura_abi.OK
+}
+
+/// ワーカー k のシャドースタックを写し、TCB に立てる
+fn shadow_stack(k: u64, tcb: u64) -> bool {
+    let top = kura_abi.shstk_top(k)
+    let mut p = 0u64
+    while p < SHADOW_LEN / 4096 {
+        let f = kura_rt.dev.take_slot()
+        if inv.retype(server.S_UNTYPED, kura_abi.OBJ_FRAME, 12, server.S_CNODE, f, 1) != kura_abi.OK { return false }
+        if !kura_rt.dev.map_at(f, top - (p + 1) * 4096, kura_abi.MAP_SHSTK) { return false }
+        p += 1
+    }
+    inv.tcb_set_cet(tcb, kura_abi.CET_SHSTK, top) == kura_abi.OK
 }
 
 /// ワーカー k（1 から）のコア：最初のスレッドのコアを避けて、同じ NUMA ノードのコアから順に割り振る

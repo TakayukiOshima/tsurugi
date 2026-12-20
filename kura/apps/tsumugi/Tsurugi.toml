@@ -9,7 +9,7 @@ src = "../../../apps/tsumugi/src"
 
 [target]
 kind = "freestanding"
-cf-protection = "branch"  # 制御フロー保護（SR-05、IBT）
+cf-protection = "full"  # 制御フロー保護（SR-05、IBT とシャドースタック）
 linker-script = "../../libos/user.ld"
 entry = "_start"
 

@@ -67,8 +67,9 @@ pub fn tcb_write_context(tcb: u64, v: &[82]u64) -> u64 {
 pub fn tcb_set_fs_base(tcb: u64, base: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_FS_BASE, 1, [base, 0, 0, 0]).err() }
 /// スレッドの syscall の扱い（kura_abi.ABI_KURA か ABI_LINUX）
 pub fn tcb_set_abi(tcb: u64, abi: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_ABI, 1, [abi, 0, 0, 0]).err() }
-/// 制御フロー保護（kura_abi.CET_IBT）を有効にする（SR-05）。外せない
-pub fn tcb_set_cet(tcb: u64, flags: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_CET, 1, [flags, 0, 0, 0]).err() }
+/// 制御フロー保護（kura_abi.CET_IBT・CET_SHSTK）を有効にする（SR-05）。外せない。
+/// CET_SHSTK では ssp にシャドースタック（MAP_SHSTK で写した領域）の上端を渡す
+pub fn tcb_set_cet(tcb: u64, flags: u64, ssp: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_CET, 2, [flags, ssp, 0, 0]).err() }
 /// スレッドを動かすコアを決める（コアの数以上なら Range）
 pub fn tcb_set_affinity(tcb: u64, core: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_SET_AFFINITY, 1, [core, 0, 0, 0]).err() }
 pub fn tcb_resume(tcb: u64) -> u64 { sys.call(tcb, kura_abi.L_TCB_RESUME_SUSPEND, 1, [0, 0, 0, 0]).err() }

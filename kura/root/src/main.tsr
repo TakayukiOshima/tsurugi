@@ -213,6 +213,24 @@ impl Builder {
         check(inv.retype(self.ut, typ, bits, ROOT_CN, s, 1), "retype for a server")
         s
     }
+    /// シャドースタック（SR-05）を kura_abi.SHSTK_TOP の下に写す（大きさはスタックの半分）。
+    /// サーバのメモリ（memory_mib）が足りなければ写さずに false（シャドースタックなしで動かす）
+    fn shadow_stack(&mut self, stack_len: u64) -> bool {
+        let len = kura_abi.shstk_len(stack_len)
+        let (bits, page) = if stack_len >= 2097152 { (21u64, 2097152u64) } else { (12u64, 4096u64) }
+        let n = (len + page - 1) / page
+        let mut k = 0u64
+        while k < n {
+            let s = self.take()
+            if inv.retype(self.ut, kura_abi.OBJ_FRAME, bits, ROOT_CN, s, 1) != kura_abi.OK {
+                io.puts("root: not enough memory for a shadow stack; running without it\n")
+                return false
+            }
+            self.map(s, kura_abi.SHSTK_TOP - (k + 1) * page, kura_abi.MAP_SHSTK)
+            k += 1
+        }
+        true
+    }
     /// Frame をサーバの空間にマップする（途中の表がなければ作る）
     fn map(&mut self, frame: u64, va: u64, perm: u64) {
         let mut tries = 0
@@ -392,6 +410,12 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         h += 1
     }
     b.map(ipcbuf, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
+    // 制御フロー保護（SR-05）：イメージが対応し、CPU が持つ機能だけを立てる
+    let feat = elf.x86_features(elfimg, &el)
+    let mut cet = 0u64
+    if feat & elf.X86_FEATURE_IBT != 0 && bi().cet & kura_abi.CET_IBT != 0 { cet |= kura_abi.CET_IBT }
+    let stack_len = if p.stack_mib > 0 { p.stack_mib * 1048576 } else { STACK_PAGES * 4096 }
+    if feat & elf.X86_FEATURE_SHSTK != 0 && bi().cet & kura_abi.CET_SHSTK != 0 && b.shadow_stack(stack_len) { cet |= kura_abi.CET_SHSTK }
     // SAFETY: INFO_PAGE は root だけが使う一時領域
     let info = unsafe { &mut *(&mut INFO_PAGE as *mut [4096]u8 as *mut ServerInfo) }
     info.magic = server.INFO_MAGIC
@@ -425,6 +449,8 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     info.boot_flags = bi().boot_flags
     info.initrd_root = bi().initrd_root
     info.secret_pages = p.secret_pages
+    info.cet_cpu = bi().cet
+    info.cet = cet
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
@@ -582,8 +608,10 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         check(inv.copy(cn, server.S_THREAD_FAULT, ROOT_CN, fault, kura_abi.R_WRITE), "copy fault ep (threads)")
     }
     check(inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, b.vs, ipcbuf), "tcb configure")
-    // 制御フロー保護（SR-05）：イメージが IBT に対応していれば有効にする（サーバの中で作るスレッドも受け継ぐ）
-    if elf.x86_features(elfimg, &el) & elf.X86_FEATURE_IBT != 0 { check(inv.tcb_set_cet(tcb, kura_abi.CET_IBT), "set cet") }
+    // 制御フロー保護（SR-05）：IBT はサーバの中で作るスレッドも受け継ぐ。シャドースタックは最初のスレッドの分
+    // （追加のスレッドの分は kura_rt.thread が写す）
+    if cet & kura_abi.CET_IBT != 0 { check(inv.tcb_set_cet(tcb, kura_abi.CET_IBT, 0), "set cet") }
+    if cet & kura_abi.CET_SHSTK != 0 { check(inv.tcb_set_cet(tcb, kura_abi.CET_SHSTK, kura_abi.SHSTK_TOP), "set shadow stack") }
     check(inv.tcb_set_priority(tcb, kura_abi.SLOT_TCB, p.priority, if p.test_privileges { 254 } else { p.priority }), "set priority")
     // policy の core のコアで動かす（メモリはそのコアの NUMA ノードから切り出してある）
     let core = core_of(&p)

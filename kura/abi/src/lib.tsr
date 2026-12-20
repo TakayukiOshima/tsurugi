@@ -147,11 +147,22 @@ pub const L_TCB_SET_ABI: u64 = 0x28
 pub const L_TCB_READ_CONTEXT: u64 = 0x29
 pub const L_TCB_WRITE_CONTEXT: u64 = 0x2A
 pub const CONTEXT_WORDS: u64 = 82
-/// スレッドの制御フロー保護（Intel CET、SR-05）。MR0 のビット（CET_IBT）を立てる。外すことはできない（一度立てたビットは残る）。
-/// CPU が持たない機能のビットは無視する（OK を返す）。同じ VSpace のスレッドを TCB_CONFIGURE すると、呼出し元の設定を受け継ぐ
+/// スレッドの制御フロー保護（Intel CET、SR-05）。MR0 のビット（CET_IBT・CET_SHSTK）を立てる。外すことはできない（一度立てたビットは残る）。
+/// CET_SHSTK は MR1 にシャドースタックの初めの SSP（MAP_SHSTK で写した領域の上端。8 バイト境界）を渡す。
+/// 一度シャドースタックを使い始めたスレッドの SSP は付け替えられない（IllegalOperation）。
+/// CPU が持たない機能のビットは無視する（OK を返す。BootInfo.cet で分かる）。
+/// 同じ VSpace のスレッドを TCB_CONFIGURE すると、呼出し元の IBT を受け継ぐ（シャドースタックはスレッドごとに CET_SHSTK で立てる）
 pub const L_TCB_SET_CET: u64 = 0x2B
 /// 間接分岐の追跡（IBT）：間接 call・jmp の行き先は endbr64 でなければならない（違えば #CP）
 pub const CET_IBT: u64 = 1
+/// シャドースタック（SHSTK）：call が戻り先をシャドースタックにも積み、ret で食い違えば #CP
+pub const CET_SHSTK: u64 = 2
+/// 最初のスレッドのシャドースタックの上端（スタック STACK_TOP の 4 GiB 下。読み込む側が MAP_SHSTK で写す）
+pub const SHSTK_TOP: u64 = 0x0000_7FFE_0000_0000
+/// 追加のスレッド k（1 から）のシャドースタックの上端（16 MiB ごと。間は写さず、溢れはページフォールトになる）
+pub fn shstk_top(thread: u64) -> u64 { SHSTK_TOP - 0x100_0000 * thread }
+/// スタックの大きさ（バイト）に対するシャドースタックの大きさ：戻り先 8 バイトに対し、スタックの枠は 16 バイト以上なので半分で足りる
+pub fn shstk_len(stack_len: u64) -> u64 { let h = stack_len / 2; if h < 4096 { 4096 } else { (h + 4095) & !4095 } }
 pub const ABI_KURA: u64 = 0
 /// Linux の ABI：syscall 命令をカーネルは解釈せず、L_FAULT_LINUX_SYSCALL のフォールトとして fault_handler に送る
 pub const ABI_LINUX: u64 = 1
@@ -178,6 +189,9 @@ pub const L_IO_DEVICE: u64 = 0x62
 pub const MAP_R: u64 = 0
 pub const MAP_RW: u64 = 1
 pub const MAP_RX: u64 = 2
+/// シャドースタック（SR-05）：ユーザの mov では書けず、call・ret だけが読み書きする（PTE は R/W = 0・Dirty = 1・NX）。
+/// 書込みの権利を持つ（秘密でない）Frame だけ
+pub const MAP_SHSTK: u64 = 3
 
 // ---------------- フォールト（10.1）：fault_handler へ送るメッセージ ----------------
 pub const L_FAULT_PAGE: u64 = 0xF01
@@ -290,6 +304,8 @@ pub struct BootInfo {
     pub numa_nodes: u64
     /// initrd のハッシュ木の根（ブートローダが署名を確かめた値、SR-08）
     pub initrd_root: [32]u8
+    /// CPU が持ち、カーネルがユーザのスレッドに使える制御フロー保護（CET_IBT・CET_SHSTK、SR-05）
+    pub cet: u64
 }
 
 // ---------------- サーバ間プロトコル（9.2） ----------------

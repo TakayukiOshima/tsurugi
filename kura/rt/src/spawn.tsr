@@ -336,8 +336,18 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- スタック・ヒープ・IPC バッファ ----
     let mut k = 0u64
     while k < CHILD_STACK_FRAMES { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, STACK_TOP - (k + 1) * 2097152, kura_abi.MAP_RW); k += 1 }
+    // 制御フロー保護（SR-05）：アプリのイメージが対応し、CPU が持つ機能だけを立てる。
+    // シャドースタックはスタック（4 MiB）の半分の 2 MiB を SHSTK_TOP の下に写す
+    let feat = elf.x86_features(img.as_slice(), &el)
+    let mut cet = 0u64
+    if feat & elf.X86_FEATURE_IBT != 0 && me.cet_cpu & kura_abi.CET_IBT != 0 { cet |= kura_abi.CET_IBT }
+    if feat & elf.X86_FEATURE_SHSTK != 0 && me.cet_cpu & kura_abi.CET_SHSTK != 0 {
+        k = 0
+        while k < shadow_frames(me.cet_cpu) { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, kura_abi.SHSTK_TOP - (k + 1) * 2097152, kura_abi.MAP_SHSTK); k += 1 }
+        cet |= kura_abi.CET_SHSTK
+    }
     // SAFETY: 単一スレッド
-    let heap_frames = fit_heap(heap_frames_for(lim.memory_mib), unsafe { PART_BITS })
+    let heap_frames = fit_heap(heap_frames_for(lim.memory_mib), unsafe { PART_BITS }, me.cet_cpu)
     k = 0
     while k < heap_frames { let f = b.make(kura_abi.OBJ_FRAME, 21); b.map(f, vs, server.HEAP_VA + k * 2097152, kura_abi.MAP_RW); k += 1 }
     b.map(ipcbuf, vs, sys.IPC_BUFFER_VA, kura_abi.MAP_RW)
@@ -378,7 +388,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     // ---- 起動情報 ----
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
         heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
-        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags, drv_clients: 0, drv_client: 0, core: me.core, node_cores: me.node_cores, initrd_root: [0; 32], secret_pages: 0 }
+        priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags, drv_clients: 0, drv_client: 0, core: me.core, node_cores: me.node_cores, initrd_root: [0; 32], secret_pages: 0, cet_cpu: me.cet_cpu, cet: cet }
     // SAFETY: 単一スレッド
     info.id = unsafe { SEQ += 1; SEQ }
     let nm = "app".as_bytes()
@@ -393,8 +403,9 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let fault = b.take()
     if inv.mint(server.S_CNODE, fault, server.S_CNODE, ep, kura_abi.R_WRITE, BADGE_FAULT) != kura_abi.OK { b.ok = false }
     if inv.tcb_configure(tcb, fault, sys.IPC_BUFFER_VA, cn_g, vs, ipcbuf) != kura_abi.OK { b.ok = false }
-    // 制御フロー保護（SR-05）：アプリのイメージが IBT に対応していれば有効にする
-    if elf.x86_features(img.as_slice(), &el) & elf.X86_FEATURE_IBT != 0 && inv.tcb_set_cet(tcb, kura_abi.CET_IBT) != kura_abi.OK { b.ok = false }
+    // 制御フロー保護（SR-05）：IBT はアプリの中で作るスレッドも受け継ぐ。シャドースタックは最初のスレッドの分
+    if cet & kura_abi.CET_IBT != 0 && inv.tcb_set_cet(tcb, kura_abi.CET_IBT, 0) != kura_abi.OK { b.ok = false }
+    if cet & kura_abi.CET_SHSTK != 0 && inv.tcb_set_cet(tcb, kura_abi.CET_SHSTK, kura_abi.SHSTK_TOP) != kura_abi.OK { b.ok = false }
     if inv.tcb_set_priority(tcb, server.S_TCB, prio, prio) != kura_abi.OK { b.ok = false }
     let sc = b.make(kura_abi.OBJ_SCHED_CONTEXT, 0)
     if inv.sc_configure(sc, server.S_SCHED_CONTROL, child_budget_us(me.budget_us, me.period_us, lim.cpu_pct) * 1000, me.period_us * 1000) != kura_abi.OK { b.ok = false }
@@ -1056,10 +1067,15 @@ pub fn finish_held(part: u64, keep: &Vec[u64]) {
     unsafe { PART_BUSY[part as usize] = false }
 }
 
-/// 子のヒープの枚数を区画に収まるように減らす（スタック・共有領域・ELF とページ表の分を残す）
-pub fn fit_heap(frames: u64, part_bits: u64) -> u64 {
+/// 子のシャドースタックの 2 MiB の Frame の数（CPU がシャドースタックを持てば、スタックの半分）
+pub fn shadow_frames(cet_cpu: u64) -> u64 {
+    if cet_cpu & kura_abi.CET_SHSTK != 0 { (kura_abi.shstk_len(CHILD_STACK_FRAMES * 2097152) + 2097151) / 2097152 } else { 0 }
+}
+
+/// 子のヒープの枚数を区画に収まるように減らす（スタック・シャドースタック・共有領域・ELF とページ表の分を残す）
+pub fn fit_heap(frames: u64, part_bits: u64, cet_cpu: u64) -> u64 {
     let total = (1u64 << part_bits) / 2097152
-    let fixed = CHILD_STACK_FRAMES + REGION_FRAMES + 2
+    let fixed = CHILD_STACK_FRAMES + shadow_frames(cet_cpu) + REGION_FRAMES + 2
     let max = if total > fixed + 1 { total - fixed } else { 1 }
     if frames > max { max } else { frames }
 }
@@ -1119,3 +1135,15 @@ pub fn net_call(label: u64, mr: [4]u64) -> [4]u64 {
 
 /// 子：受け渡し用の領域
 pub fn mailbox() -> u64 { let i = server.info(); i.child_region_va + i.child_region_len - MAILBOX }
+
+// ---------------- 試験（ホスト上） ----------------
+
+@test
+fn child_shadow_stack_fits_in_the_partition() {
+    // CPU がシャドースタックを持たなければ写さない。持てばスタック（4 MiB）の半分の 2 MiB を 1 枚
+    assert(shadow_frames(0) == 0 && shadow_frames(kura_abi.CET_IBT) == 0)
+    assert(shadow_frames(kura_abi.CET_SHSTK) == 1)
+    // 区画（例：64 MiB = 32 枚）からスタック 2・共有領域 4・予備 2 と、シャドースタックの分を除いた枚数がヒープの上限
+    assert(fit_heap(100, 26, 0) == 32 - 8 && fit_heap(100, 26, kura_abi.CET_SHSTK) == 32 - 9)
+    assert(fit_heap(3, 26, kura_abi.CET_SHSTK) == 3)
+}

@@ -53,7 +53,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_BIND_NOTIFICATION) => (w, 0, 1)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_FS_BASE) => (w, 1, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => (w, 1, 0)
-        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => (w, 1, 0)
+        (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => (w, 2, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_READ_CONTEXT) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_WRITE_CONTEXT) => (w, kura_abi.CONTEXT_WORDS, 0)
         (kura_abi.OBJ_SCHED_CONTEXT, kura_abi.L_SC_CONFIGURE) => (w, 3, 1)
@@ -202,7 +202,8 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             if !cnode.install(extra[2], types.cte_pa(&tgt.ipc_buffer)) { return kura_abi.E_DELETE_FIRST }
             if fh != 0 { cnode.install(fh, types.cte_pa(&tgt.fault_handler)) }
             tgt.ipc_buffer_vaddr = a1
-            // 同じアドレス空間のスレッド（プロセスの中で作ったスレッド）は、呼出し元の制御フロー保護を受け継ぐ（SR-05）
+            // 同じアドレス空間のスレッド（プロセスの中で作ったスレッド）は、呼出し元の IBT を受け継ぐ（SR-05）。
+            // シャドースタックはスレッドごとに別の領域が要るので受け継がない（L_TCB_SET_CET の CET_SHSTK で立てる）
             if cte(extra[1]).cap.obj() == t.vspace_root.cap.obj() {
                 tgt.ctx[ipc.U_CET] |= t.ctx[ipc.U_CET] & kura_kernel.arch.cet.CET_ENABLE_MASK
             }
@@ -328,11 +329,18 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_CET) => {
             // 制御フロー保護（SR-05）：立てるだけで外せない。CPU が持たない機能は無視する
-            if a0 & !kura_abi.CET_IBT != 0 { return kura_abi.E_INVALID_ARGUMENT }
+            if a0 & !(kura_abi.CET_IBT | kura_abi.CET_SHSTK) != 0 { return kura_abi.E_INVALID_ARGUMENT }
             let tg = c.obj()
+            if a0 & kura_abi.CET_SHSTK != 0 && !kura_kernel.arch.cet.valid_ssp(a1) { return kura_abi.E_INVALID_ARGUMENT }
             // どこかのコアで動いている（MSR に値がある）なら、先に保存させてから書く
             flush_fpu(tg)
-            tcb(tg).ctx[ipc.U_CET] |= kura_kernel.arch.cet.user_bits(a0)
+            let bits = kura_kernel.arch.cet.user_bits(a0)
+            if bits & kura_kernel.arch.cet.CET_SH_STK_EN != 0 {
+                // シャドースタックの付け替えはできない（同じスタックの別の位置へ移して、古い戻り先を使わせないため）
+                if tcb(tg).ctx[ipc.U_CET] & kura_kernel.arch.cet.CET_SH_STK_EN != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+                tcb(tg).ctx[ipc.PL3_SSP] = a1
+            }
+            tcb(tg).ctx[ipc.U_CET] |= bits
             kura_abi.OK
         }
         (kura_abi.OBJ_TCB, kura_abi.L_TCB_SET_ABI) => {
