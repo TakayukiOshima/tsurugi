@@ -1,0 +1,7 @@
+// expect: ok
+// §8.6.1 ジェネリックな文脈では一般的な実装で型検査し、単相化で最も具体的な実装を選ぶ
+trait D { fn d(&self) -> i32 }
+impl[T] D for T { default fn d(&self) -> i32 { 1 } }
+impl D for i32 { fn d(&self) -> i32 { 2 } }
+fn g[T](t: &T) -> i32 { t.d() }
+fn main() { assert(g(&1i32) == 2 && g(&true) == 1) }

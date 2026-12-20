@@ -182,3 +182,25 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 正しい:
     let mut b = Box.new(Vec.new())
     b.push(1)
+
+## E2078
+特殊化する実装（より具体的な実装）が、親の実装で `default` でないメソッドを上書きしました。
+上書きを許すメソッドは、一般的な側の実装で `default fn` と書きます（§8.6.1）。
+
+誤り:
+    impl[T: Clone] Describe for T { fn describe(&self) -> i32 { 1 } }
+    impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
+正しい:
+    impl[T: Clone] Describe for T { default fn describe(&self) -> i32 { 1 } }
+    impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
+
+## E2079
+特殊化する実装では関連型・関連定数を定義できません。親の実装のものを継承します。
+ジェネリックな文脈で一般的な実装から決めた関連型が、単相化の後に変わらないようにするためです（§8.6.1）。
+
+## E2080
+特殊化する実装の対象に `'static`・同じライフタイムの繰返し・ライフタイムの境界があります。
+単相化ではライフタイムを消すため、ライフタイムだけで実装を選び分けることはできません（§8.6.1）。
+
+## E2081
+`default fn` はトレイトの実装の中にだけ書けます。固有の impl・トレイトの宣言・関数には書けません。

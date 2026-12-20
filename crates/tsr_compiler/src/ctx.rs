@@ -399,6 +399,8 @@ pub struct Tcx {
     pub impls: HashMap<DefId, ImplData>,
     pub trait_impls: HashMap<DefId, Vec<DefId>>,
     pub inherent_impls: HashMap<SimpleTy, Vec<DefId>>,
+    /// 特殊化：impl → それが特殊化する直近の impl（§8.6.1）
+    pub spec_parent: HashMap<DefId, DefId>,
     pub alias_tys: HashMap<DefId, Ty>,
     pub const_tys: HashMap<DefId, Ty>,
     pub hir: HashMap<DefId, Rc<crate::hir::Body>>,
@@ -445,6 +447,7 @@ impl Tcx {
             impls: HashMap::new(),
             trait_impls: HashMap::new(),
             inherent_impls: HashMap::new(),
+            spec_parent: HashMap::new(),
             alias_tys: HashMap::new(),
             const_tys: HashMap::new(),
             hir: HashMap::new(),

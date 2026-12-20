@@ -1,0 +1,6 @@
+// expect: error E2080
+// §8.6.1 ライフタイムで選び分ける特殊化は書けない
+trait D { fn d(&self) -> i32 }
+impl[T] D for T { default fn d(&self) -> i32 { 1 } }
+impl D for &'static str { fn d(&self) -> i32 { 2 } }
+fn main() {}

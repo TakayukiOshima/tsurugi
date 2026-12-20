@@ -1,0 +1,59 @@
+// 特殊化（§8.6.1）：より具体的な impl を優先し、default でない項目と関連型は親から継承する
+trait Describe {
+    fn describe(&self) -> String
+    fn kind(&self) -> i32
+    fn extra(&self) -> i32 { 100 }
+}
+
+impl[T: Clone] Describe for T {
+    default fn describe(&self) -> String { "generic".to_string() }
+    fn kind(&self) -> i32 { 1 }
+    default fn extra(&self) -> i32 { 7 }
+}
+
+impl Describe for i32 {
+    fn describe(&self) -> String { format("i32 {}", *self) }
+}
+
+impl[T: Clone] Describe for Vec[T] {
+    default fn describe(&self) -> String { format("vec of {}", self.len()) }
+    fn extra(&self) -> i32 { 9 }
+}
+
+impl Describe for Vec[u8] {
+    fn describe(&self) -> String { format("bytes {}", self.len()) }
+}
+
+trait Assoc {
+    type Out
+    fn get(&self) -> Self.Out
+}
+impl[T: Copy] Assoc for T {
+    type Out = T
+    default fn get(&self) -> T { *self }
+}
+impl Assoc for u8 {
+    fn get(&self) -> u8 { *self + 1 }
+}
+
+struct P { x: i32 }
+impl Clone for P { fn clone(&self) -> P { P { x: self.x } } }
+
+fn show[T: Describe](t: &T) -> String { format("{} k={} e={}", t.describe(), t.kind(), t.extra()) }
+fn twice[T: Assoc[Out = T]](t: &T) -> T { t.get() }
+fn via_generic[T: Clone](t: &T) -> String { show(t) }
+
+fn main() {
+    println("{}", show(&5i32))
+    println("{}", show(&"s".to_string()))
+    println("{}", show(&Vec.from_slice(&[1u16, 2, 3])))
+    println("{}", show(&Vec.from_slice(&[1u8, 2])))
+    println("{}", show(&P { x: 1 }))
+    println("{}", via_generic(&3i32))
+    println("{}", 5i32.describe())
+    let a: u8 = twice(&4u8)
+    let b: i64 = twice(&4i64)
+    println("{} {}", a, b)
+    let d: &dyn Describe = &7i32
+    println("{}", d.describe())
+}

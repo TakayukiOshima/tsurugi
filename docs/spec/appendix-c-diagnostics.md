@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：151 コード、175 種類のメッセージ。
+収録数：155 コード、179 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -147,6 +147,10 @@
 | E2076 | `@property` は関数にだけ付けられます | `@property` can only be put on a function |  |
 | E2076 | プロパティ `{ $name }` は、総称でも async でもない、引数が1〜4個（型は `std.testing.Arbitrary` を実装する）の関数でなければなりません | the property `{ $name }` must be a non-generic, non-async function with 1 to 4 parameters whose types implement `std.testing.Arbitrary` |  |
 | E2077 | 名前付きの引数（`名前 = 値`）は `println`・`format` などの書式文字列の組込み関数でのみ使えます | named arguments (`name = value`) are only allowed in format builtins such as `println` and `format` |  |
+| E2078 | `{ $name }` は親の実装で `default` ではないため、特殊化する実装で上書きできません（トレイト `{ $trait }`） | `{ $name }` is not `default` in the parent implementation, so a specializing implementation cannot override it (trait `{ $trait }`) | ✓ |
+| E2079 | 特殊化する実装では関連型・関連定数 `{ $name }` を定義できません（親の実装のものを継承します） | a specializing implementation cannot define the associated type or constant `{ $name }` (it is inherited from the parent implementation) | ✓ |
+| E2080 | 特殊化する実装は、ライフタイムで選び分けてはなりません | a specializing implementation must not be selected by lifetimes | ✓ |
+| E2081 | `default fn` はトレイトの実装の中にだけ書けます | `default fn` is only allowed inside a trait implementation | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

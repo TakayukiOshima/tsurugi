@@ -1,0 +1,5 @@
+// expect: error E2081
+// §8.6.1 default fn はトレイトの実装の中にだけ書ける
+struct S {}
+impl S { default fn f(&self) {} }
+fn main() {}

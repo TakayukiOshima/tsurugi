@@ -61,7 +61,12 @@ impl Tcx {
                 .into();
             let tref = TraitRef { def: tr, substs: trait_substs.clone() };
             let name = &self.def(d).name;
-            if let Some((imp, isubsts)) = self.resolve_impl(&tref) {
+            let found = self.resolve_impl(&tref).and_then(|(imp, isubsts)| {
+                // 特殊化した impl にないメソッドは、親の impl から継承する（§8.6.1）
+                let mut inf = crate::typeck::infer::InferTables::default();
+                self.inherit_item(&mut inf, imp, &isubsts, &|d| d.items.contains_key(name))
+            });
+            if let Some((imp, isubsts)) = found {
                 if let Some(m) = self.impls[&imp].items.get(name) {
                     // impl メソッドの代入：impl の引数 + メソッド自身の型引数
                     let own_trait: Vec<GenericArg> = substs[n_trait.min(substs.len())..]

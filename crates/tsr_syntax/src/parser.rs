@@ -349,6 +349,11 @@ impl<'a> Parser<'a> {
         let doc = self.docs.get(&start_pos).cloned().unwrap_or_default();
         let lo = self.span();
         let is_pub = self.eat(K::KwPub);
+        // `default fn`（特殊化できるメソッド。§8.6.1）：文脈依存のキーワードで、属性 `default` として表す
+        if self.at(K::Ident) && self.text_of(self.tok()) == "default" && matches!(self.peek_n(1), K::KwFn | K::KwUnsafe | K::KwAsync) {
+            let t = self.bump();
+            attrs.push(Attr { name: Ident { name: "default".into(), span: t.span }, args: vec![], span: t.span });
+        }
         let kind = match self.peek() {
             K::KwFn => ItemKind::Fn(Rc::new(self.fn_decl(false, false, None)?)),
             K::KwUnsafe if self.peek_n(1) == K::KwFn => {

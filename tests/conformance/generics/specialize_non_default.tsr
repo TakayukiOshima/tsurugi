@@ -1,0 +1,10 @@
+// expect: error E2078
+// §8.6.1 親の実装で default でないメソッドは上書きできない
+trait D { fn d(&self) -> i32
+    fn e(&self) -> i32 }
+impl[T: Clone] D for T {
+    default fn d(&self) -> i32 { 1 }
+    fn e(&self) -> i32 { 2 }
+}
+impl D for i32 { fn e(&self) -> i32 { 4 } }
+fn main() {}

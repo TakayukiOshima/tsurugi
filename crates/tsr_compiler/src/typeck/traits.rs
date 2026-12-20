@@ -494,6 +494,15 @@ impl Tcx {
                 cands.push((*imp, fresh, probe, ambiguous));
             }
         }
+        // 特殊化：他の候補の祖先である（より一般的な）候補を除く（§8.6.1）
+        let has_infer = tr.substs.iter().any(|g| match g {
+            GenericArg::Ty(t) => inf.resolve(t).has_infer(),
+            _ => false,
+        });
+        if cands.len() > 1 && !self.spec_parent.is_empty() && !has_infer {
+            let ids: Vec<DefId> = cands.iter().map(|c| c.0).collect();
+            cands.retain(|c| !ids.iter().any(|&o| o != c.0 && self.spec_ancestor(o, c.0)));
+        }
         match cands.len() {
             0 => SelectResult::NoImpl,
             1 => {
@@ -598,6 +607,8 @@ impl Tcx {
         let name = self.def(assoc).name.clone();
         match self.select(inf, env, &trf) {
             SelectResult::Ok(Selection::Impl(imp, isubsts)) => {
+                // 特殊化した impl は関連型を親の impl から継承する
+                let Some((imp, isubsts)) = self.inherit_item(inf, imp, &isubsts, &|d| d.assoc_tys.contains_key(&name)) else { return Err(()) };
                 let Some(t) = self.impls[&imp].assoc_tys.get(&name) else { return Err(()) };
                 // 選択では impl のライフタイム引数を消去するため、impl の宣言（`impl['a] … for &'a Vec[T]`）を
                 // 実際のトレイト参照と照合して、ライフタイム引数を取り戻す。借用検査が関連型の結果
@@ -673,6 +684,10 @@ impl Tcx {
             let mut probe = inf.clone();
             let fresh = self.fresh_substs_for(&mut probe, *imp);
             if probe.unify_substs(&subst_substs(&itr.substs, &fresh), &trf.substs).is_err() {
+                continue;
+            }
+            // 特殊化する impl は関連型を親から継承する（同じ型になる）ので数えない
+            if self.spec_parent.contains_key(imp) {
                 continue;
             }
             let Some(at) = id.assoc_tys.get(name) else { return None };
@@ -820,6 +835,35 @@ impl Tcx {
             return t.clone();
         }
         N { tcx: self, inf, env }.fold_ty(t)
+    }
+
+    /// 特殊化（§8.6.1）：impl `imp`（代入 `isubsts`）が `has` を満たさなければ、親の impl をたどって
+    /// 満たす impl とその代入を返す。親の代入は、子のトレイト参照に親の宣言を単一化して求める
+    pub fn inherit_item(&self, inf: &mut InferTables, imp: DefId, isubsts: &Substs, has: &dyn Fn(&ImplData) -> bool) -> Option<(DefId, Substs)> {
+        let mut cur = (imp, isubsts.clone());
+        for _ in 0..64 {
+            if has(&self.impls[&cur.0]) {
+                return Some(cur);
+            }
+            let p = *self.spec_parent.get(&cur.0)?;
+            let child = erase_regions_substs(&subst_substs(&self.impls[&cur.0].trait_ref.as_ref()?.substs, &cur.1));
+            let fresh = self.fresh_substs_for(inf, p);
+            let parent = erase_regions_substs(&subst_substs(&self.impls[&p].trait_ref.as_ref()?.substs, &fresh));
+            let n0 = inf.pending_consts.len();
+            inf.unify_substs(&parent, &child).ok()?;
+            let _ = inf.settle_consts_from(n0);
+            let fresh: Substs = fresh
+                .iter()
+                .map(|a| match a {
+                    GenericArg::Ty(t) => GenericArg::Ty(inf.resolve(t)),
+                    GenericArg::Const(c) => GenericArg::Const(inf.shallow_const(c)),
+                    x => x.clone(),
+                })
+                .collect::<Vec<_>>()
+                .into();
+            cur = (p, fresh);
+        }
+        None
     }
 
     /// 単相化時：具体型に対する impl を決める

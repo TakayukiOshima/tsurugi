@@ -160,3 +160,25 @@ Wrong:
 Right:
     let mut b = Box.new(Vec.new())
     b.push(1)
+
+## E2078
+A specializing (more specific) implementation overrides a method that is not `default` in the parent implementation.
+Mark the methods that may be overridden as `default fn` in the more general implementation (§8.6.1).
+
+Wrong:
+    impl[T: Clone] Describe for T { fn describe(&self) -> i32 { 1 } }
+    impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
+Right:
+    impl[T: Clone] Describe for T { default fn describe(&self) -> i32 { 1 } }
+    impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
+
+## E2079
+A specializing implementation cannot define associated types or constants; it inherits the parent's. This keeps an associated
+type chosen from the general implementation in generic code the same after monomorphization (§8.6.1).
+
+## E2080
+The type a specializing implementation applies to uses `'static`, repeats a lifetime or has a lifetime bound. Lifetimes are erased
+by monomorphization, so implementations cannot be told apart by lifetimes alone (§8.6.1).
+
+## E2081
+`default fn` is only allowed inside a trait implementation, not in an inherent impl, a trait declaration or a free function.

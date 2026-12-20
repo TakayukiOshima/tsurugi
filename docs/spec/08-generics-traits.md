@@ -175,7 +175,49 @@ impl Describe for i32 { fn describe(&self) -> i32 { 2 } }
 fn main() {}
 ```
 
-> **[v0.1 実装]** 特殊化（より具体的な実装を優先すること）はない。
+### 8.6.1 特殊化
+
+重なる2つの実装の一方が他方より**具体的**なら、重なりを許し、より具体的な実装を使う（特殊化）。
+
+1. 実装 B が実装 A を**特殊化する**とは、B の対象（`Trait[…] for 型`）が A の対象の具体化で（A の型引数に型を代入すると B の対象になる）、B の境界の下で A の境界が満たされ、かつ逆は成り立たないことをいう。`impl[T: Copy] … for T` は `impl[T: Clone] … for T` を特殊化する（`Copy` は `Clone` を上位トレイトに持つ）。
+2. 上書きできるのは、親の実装（B が特殊化する実装のうち最も具体的なもの）で `default fn` と書いたメソッドだけである（E2078）。親が定義していなければ、さらにその親をたどる。`default` の項目を1つも持たない実装は特殊化の親にならず、重なりは E2052 になる。
+3. 特殊化する実装が定義しない項目は、親の実装から継承する。関連型・関連定数は上書きできない（E2079）。これにより、ジェネリックな文脈で一般的な実装から決めた関連型が、単相化の後も変わらない。
+4. 呼出しは単相化のときに、具体的な型について最も具体的な実装へ解決する。ジェネリックな文脈（`fn g[T](t: &T)`）の型検査は一般的な実装で行うが、`g(&1i32)` の中の呼出しは `i32` の実装に解決される。推論変数を含むときは決めない。
+5. 単相化ではライフタイムを消すため、特殊化する実装の対象に `'static`・同じライフタイムの繰返しを書いたり、ライフタイムの境界を付けたりしてはならない（E2080）。
+6. 重なる実装はすべて、特殊化の関係で一列に並ばなければならない。どちらも他方より具体的でない重なりは、`default` があっても E2052 である。
+7. `Copy`・`Send`・`Share`・`Drop`・`Sized` の実装は特殊化できない。`default fn` はトレイトの実装の中にだけ書ける（E2081）。
+
+```tsurugi
+trait Describe {
+    fn describe(&self) -> String
+    fn kind(&self) -> i32
+}
+impl[T: Clone] Describe for T {
+    default fn describe(&self) -> String { "generic".to_string() }
+    fn kind(&self) -> i32 { 1 }
+}
+impl Describe for i32 {
+    fn describe(&self) -> String { format("i32 {}", *self) }   // kind は継承する
+}
+fn show[T: Describe](t: &T) -> String { t.describe() }
+fn main() {
+    assert(show(&5i32).as_str() == "i32 5" && show(&true).as_str() == "generic" && 5i32.kind() == 1)
+}
+```
+
+```tsurugi
+// error: E2078
+trait D {
+    fn d(&self) -> i32
+    fn e(&self) -> i32
+}
+impl[T: Clone] D for T {
+    fn d(&self) -> i32 { 1 }          // default ではない
+    default fn e(&self) -> i32 { 2 }
+}
+impl D for i32 { fn d(&self) -> i32 { 3 } }
+fn main() {}
+```
 
 ## 8.7 演算子とトレイト
 

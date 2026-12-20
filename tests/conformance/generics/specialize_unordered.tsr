@@ -1,0 +1,6 @@
+// expect: error E2052
+// §8.6.1 どちらも他方より具体的でない重なりは、default があっても誤り
+trait D { fn d(&self) -> i32 }
+impl[T] D for (T, i32) { default fn d(&self) -> i32 { 1 } }
+impl[T] D for (i32, T) { default fn d(&self) -> i32 { 2 } }
+fn main() {}

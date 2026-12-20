@@ -903,6 +903,7 @@ impl Tcx {
         for (tr, sp) in std::mem::take(&mut *self.dyn_checks.borrow_mut()) {
             self.check_object_safety(tr, sp);
         }
+        self.compute_specialization();
         self.check_impls();
         for (k, v) in self.lang.clone() {
             if k == "main" {
@@ -1268,7 +1269,161 @@ impl Tcx {
         true
     }
 
+    /// impl `b` が impl `a` を特殊化するか：`b` の対象（トレイト参照）が `a` の対象の具体化で、
+    /// `b` の境界の下で `a` の境界が満たされる（§8.6.1）
+    fn specializes(&self, b: DefId, a: DefId) -> bool {
+        use crate::typeck::infer::InferTables;
+        use crate::typeck::traits::SelectResult;
+        let (Some(ta), Some(tb)) = (&self.impls[&a].trait_ref, &self.impls[&b].trait_ref) else { return false };
+        if ta.def != tb.def {
+            return false;
+        }
+        let mut inf = InferTables::default();
+        let sa = self.fresh_substs_for(&mut inf, a);
+        let ra = crate::ty::erase_regions_substs(&subst_substs(&ta.substs, &sa));
+        let rb = crate::ty::erase_regions_substs(&tb.substs);
+        if inf.unify_substs(&ra, &rb).is_err() {
+            return false;
+        }
+        // 長さの式が b の引数から決まらなければ、具体化とは言えない
+        if !matches!(inf.settle_consts_from(0), Ok(false)) {
+            return false;
+        }
+        let env_b = self.param_env(b);
+        for p in self.param_env(a).preds {
+            let tr = TraitRef { def: p.def, substs: subst_substs(&p.substs, &sa) };
+            if !matches!(self.select(&mut inf, &env_b, &tr), SelectResult::Ok(_)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 重なる impl の組のうち、一方が他方を厳密に特殊化するものを記録する（直近の親を選ぶ）
+    pub(crate) fn compute_specialization(&mut self) {
+        let mut parent: HashMap<DefId, DefId> = HashMap::new();
+        let mut trs: Vec<&DefId> = self.trait_impls.keys().collect();
+        trs.sort();
+        for tr in trs {
+            // 組込みの意味を持つトレイトは特殊化できない
+            if ["Copy", "Send", "Share", "Drop", "Sized"].iter().any(|l| self.is_lang(*tr, l)) {
+                continue;
+            }
+            let mut imps = self.trait_impls[tr].clone();
+            imps.sort();
+            for &b in &imps {
+                // b が厳密に特殊化する impl のうち、最も具体的なもの
+                // 親は `default` の項目を持つ impl に限る（持たなければ特殊化の意図がないので、重なりの誤り）
+                let ups: Vec<DefId> = imps
+                    .iter()
+                    .copied()
+                    .filter(|&a| a != b && self.impls[&a].items.values().any(|m| self.def(*m).has_attr("default")))
+                    .filter(|&a| self.specializes(b, a) && !self.specializes(a, b))
+                    .collect();
+                let best = ups.iter().copied().find(|&a| ups.iter().all(|&o| o == a || self.specializes(a, o)));
+                if let Some(a) = best.or_else(|| ups.first().copied()) {
+                    parent.insert(b, a);
+                }
+            }
+        }
+        self.spec_parent = parent;
+    }
+
+    /// `b` の祖先（特殊化の親をたどったもの）に `a` があるか
+    pub fn spec_ancestor(&self, b: DefId, a: DefId) -> bool {
+        let mut cur = b;
+        for _ in 0..64 {
+            match self.spec_parent.get(&cur) {
+                Some(&p) if p == a => return true,
+                Some(&p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// 特殊化する impl の検査：上書きする項目は親で `default`、関連型・関連定数は上書きできない、
+    /// 対象がライフタイムに依存しない（§8.6.1）
+    fn check_specializing_impl(&self, imp: DefId) {
+        let id = &self.impls[&imp];
+        let tr = id.trait_ref.as_ref().unwrap();
+        for (name, it) in &id.items {
+            let it = *it;
+            if self.def(it).kind != DefKind::AssocFn {
+                self.emit(Diagnostic::error("E2079", "typeck-specialize-assoc-item").arg("name", name).span(self.def(it).span));
+                continue;
+            }
+            // 親から祖先へ、その名前を定義する最初の impl の項目が default でなければならない
+            let mut cur = self.spec_parent.get(&imp).copied();
+            let mut found = None;
+            while let Some(p) = cur {
+                if let Some(&pm) = self.impls[&p].items.get(name) {
+                    found = Some(pm);
+                    break;
+                }
+                cur = self.spec_parent.get(&p).copied();
+            }
+            if !found.map(|pm| self.def(pm).has_attr("default")).unwrap_or(false) {
+                let mut d = Diagnostic::error("E2078", "typeck-specialize-non-default")
+                    .arg("name", name)
+                    .arg("trait", self.def_name(tr.def))
+                    .span(self.def(it).span)
+                    .note("typeck-specialize-non-default.note");
+                if let Some(pm) = found {
+                    d = d.label(self.def(pm).span, "typeck-specialize-non-default.parent");
+                }
+                self.emit(d);
+            }
+        }
+        // 単相化では領域を消すため、ライフタイムで選び分ける特殊化は書けない
+        let mut seen = std::collections::HashSet::new();
+        let mut bad = false;
+        let mut check_region = |r: &Region| match r {
+            Region::Static => bad = true,
+            Region::Early(i) => {
+                if !seen.insert(*i) {
+                    bad = true
+                }
+            }
+            _ => {}
+        };
+        for g in tr.substs.iter() {
+            match g {
+                GenericArg::Region(r) => check_region(r),
+                GenericArg::Ty(t) => t.walk(&mut |x| match x.kind() {
+                    TyKind::Ref(r, ..) => check_region(r),
+                    TyKind::Adt(_, s) | TyKind::Projection(_, s, _) => {
+                        for a in s.iter() {
+                            if let GenericArg::Region(r) = a {
+                                check_region(r)
+                            }
+                        }
+                    }
+                    TyKind::Dyn(.., r) => check_region(r),
+                    _ => {}
+                }),
+                _ => {}
+            }
+        }
+        if self.all_predicates(imp).iter().any(|p| matches!(p, Predicate::Outlives(..) | Predicate::TypeOutlives(..))) {
+            bad = true;
+        }
+        if bad {
+            self.emit(Diagnostic::error("E2080", "typeck-specialize-lifetime").span(id.span).note("typeck-specialize-lifetime.note"));
+        }
+    }
+
     fn check_impls(&self) {
+        // `default fn` はトレイトの impl の中にだけ書ける
+        for (i, d) in self.defs.iter().enumerate() {
+            if matches!(d.kind, DefKind::Fn | DefKind::AssocFn) && d.has_attr("default") {
+                let in_trait_impl = d.parent.and_then(|p| self.impls.get(&p)).map(|x| x.trait_ref.is_some()).unwrap_or(false);
+                if !in_trait_impl {
+                    let _ = i;
+                    self.emit(Diagnostic::error("E2081", "typeck-default-outside-impl").span(d.span));
+                }
+            }
+        }
         // unsafe impl は unsafe trait（Send・Share など）の実装にだけ書き、unsafe trait の実装には必須（§11.1）
         let mut ids: Vec<&DefId> = self.impls.keys().collect();
         ids.sort();
@@ -1368,15 +1523,21 @@ impl Tcx {
         for (tr, imps) in &self.trait_impls {
             for (i, a) in imps.iter().enumerate() {
                 for b in &imps[i + 1..] {
+                    // 一方が他方を特殊化するなら重なってよい（§8.6.1）
+                    if self.spec_ancestor(*a, *b) || self.spec_ancestor(*b, *a) {
+                        continue;
+                    }
                     if self.impls_overlap(*a, *b) {
                         let ib = &self.impls[b];
-                        self.emit(
-                            Diagnostic::error("E2052", "typeck-overlapping-impls")
-                                .arg("trait", self.def_name(*tr))
-                                .arg("ty", self.ty_str(&ib.self_ty))
-                                .span(ib.span)
-                                .label(self.impls[a].span, "typeck-overlapping-impls.first"),
-                        );
+                        let mut d = Diagnostic::error("E2052", "typeck-overlapping-impls")
+                            .arg("trait", self.def_name(*tr))
+                            .arg("ty", self.ty_str(&ib.self_ty))
+                            .span(ib.span)
+                            .label(self.impls[a].span, "typeck-overlapping-impls.first");
+                        if self.specializes(*a, *b) != self.specializes(*b, *a) {
+                            d = d.note("typeck-overlapping-impls.specialize");
+                        }
+                        self.emit(d);
                     }
                 }
             }
@@ -1407,8 +1568,13 @@ impl Tcx {
                             .note("typeck-orphan-impl.note"),
                     );
                 }
+                let specializes = self.spec_parent.contains_key(imp);
+                if specializes {
+                    self.check_specializing_impl(*imp);
+                }
                 for (name, m) in &td.methods {
                     match id.items.get(name) {
+                        None if specializes => {}
                         Some(im) => self.check_method_compat(*im, *m, trait_ref, &id.self_ty),
                         None => {
                             let has_default = matches!(&self.def(*m).ast, DefAst::Fn(f) if f.body.is_some());
@@ -1424,7 +1590,7 @@ impl Tcx {
                     }
                 }
                 for (name, _) in &td.assoc_tys {
-                    if !id.assoc_tys.contains_key(name) {
+                    if !id.assoc_tys.contains_key(name) && !specializes {
                         self.emit(
                             Diagnostic::error("E2033", "typeck-missing-trait-item")
                                 .arg("name", name)

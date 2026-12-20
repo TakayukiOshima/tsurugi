@@ -1,0 +1,13 @@
+// expect: error E2079
+// §8.6.1 特殊化する実装は関連型を定義できない（親から継承する）
+trait D { type O
+    fn d(&self) -> i32 }
+impl[T: Clone] D for T {
+    type O = i32
+    default fn d(&self) -> i32 { 1 }
+}
+impl D for i32 {
+    type O = u8
+    fn d(&self) -> i32 { 3 }
+}
+fn main() {}
