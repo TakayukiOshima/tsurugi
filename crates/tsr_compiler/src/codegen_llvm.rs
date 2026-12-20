@@ -100,8 +100,8 @@ impl<'a> LlvmGen<'a> {
             glue_needed: HashSet::new(),
             vtables: HashMap::new(),
             defined: HashSet::new(),
-            dbg: if !tcx.opts.release && !tcx.opts.target_triple.contains("windows") && std::env::var("TSR_DEBUGINFO").map(|v| v != "0").unwrap_or(true) {
-                Some(Default::default())
+            dbg: if tcx.opts.debuginfo() {
+                Some({ let mut d = crate::debuginfo::DebugInfo::default(); d.optimized = tcx.opts.release; d })
             } else {
                 None
             },
@@ -2367,10 +2367,60 @@ pub fn entry_point(gen: &mut LlvmGen, main: &Instance, report_err: Option<&Insta
         );
     }
     s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
-    s
+    dbg_wrappers(gen, s, if let InstKind::Item(d) = &main.kind { Some(*d) } else { None })
 }
 
 /// フリースタンディング用の補助：パニックの入口と、LLVM が暗黙に呼ぶ mem* 関数（C ランタイムの代わり）
+/// 入口の関数（tsr_main・tsr_rt_panic）にデバッグ情報を付ける。デバッグ情報を持たない関数に利用者の関数が
+/// インライン展開されると、最適化したビルドでその行の情報が消えるため（§15.4.3）
+fn dbg_wrappers(gen: &mut LlvmGen, s: String, anchor: Option<DefId>) -> String {
+    if gen.dbg.is_none() {
+        return s;
+    }
+    let tcx = gen.tcx;
+    let span = match anchor {
+        Some(d) => tcx.def(d).span,
+        None => match tcx.test_fns.first() {
+            Some(d) => tcx.def(*d).span,
+            None => return s,
+        },
+    };
+    if span.is_dummy() {
+        return s;
+    }
+    let (line, _) = tcx.sm.file(span.file).line_col(span.lo);
+    let d = gen.dbg.as_mut().unwrap();
+    let file = d.file(tcx, span.file);
+    let mut out = String::with_capacity(s.len() + 256);
+    let mut loc: Option<u32> = None;
+    for l in s.lines() {
+        if l.starts_with("define ") && l.ends_with(" #0 {") {
+            let name = l.split('@').nth(1).and_then(|x| x.split('(').next()).unwrap_or("entry").to_string();
+            let sp = d.subprogram(&name, file, line as u32);
+            loc = Some(d.location(line as u32, 1, sp));
+            out.push_str(&l[..l.len() - 1]);
+            out.push_str(&format!("!dbg !{} {{\n", sp));
+            continue;
+        }
+        if l == "}" {
+            loc = None;
+        }
+        let t = l.trim_start();
+        let is_call = t.starts_with("call ") || (t.starts_with('%') && t.contains(" = call "));
+        match loc {
+            Some(x) if is_call => {
+                out.push_str(l);
+                out.push_str(&format!(", !dbg !{}\n", x));
+            }
+            _ => {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 /// フリースタンディングで main を持つプログラムの `i32 tsr_main()`（戻り値が () の main のみ）
 pub fn freestanding_main(gen: &mut LlvmGen, main: &Instance) -> String {
     let sym = gen.fn_sym(main);
@@ -2380,7 +2430,8 @@ pub fn freestanding_main(gen: &mut LlvmGen, main: &Instance) -> String {
         gen.errors.push("a freestanding `main` must return `()`".into());
         return String::new();
     }
-    format!("\ndefine i32 @tsr_main() #0 {{\nentry:\n  call void {}()\n  ret i32 0\n}}\n", sym)
+    let s = format!("\ndefine i32 @tsr_main() #0 {{\nentry:\n  call void {}()\n  ret i32 0\n}}\n", sym);
+    dbg_wrappers(gen, s, if let InstKind::Item(d) = &main.kind { Some(*d) } else { None })
 }
 
 pub fn freestanding_support(gen: &mut LlvmGen) -> String {
@@ -2507,7 +2558,7 @@ pub fn test_entry_point(gen: &mut LlvmGen, tests: &[Instance]) -> String {
         );
     }
     s.push_str("\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
-    s
+    dbg_wrappers(gen, s, None)
 }
 
 /// C の呼出し規約の 8 バイト分のレジスタの型

@@ -40,7 +40,7 @@ overflow = "trap"       # trap（既定）| wrap
 [profile.release]
 opt = 2                 # 最適化の段階
 overflow = "trap"
-debug = false           # デバッグ情報
+debug = false           # デバッグ情報（true で DWARF を出す。§15.4.3）
 
 [comptime]
 max_steps = 100000000   # コンパイル時評価の命令数の上限（§10.3）

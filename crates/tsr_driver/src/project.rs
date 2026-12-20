@@ -386,6 +386,7 @@ pub fn options_for(m: Option<&Manifest>, release: bool, test: bool) -> Options {
     if let Some(m) = m {
         let prof = m.profiles.get(if release { "release" } else { "debug" });
         if let Some(p) = prof {
+            o.debug_override = p.debug;
             if let Some(ov) = &p.overflow {
                 // 既定は trap（詳細設計書 1.1）。wrap を選んだ場合のみ検査を外す
                 o.overflow_checks = ov != "wrap";

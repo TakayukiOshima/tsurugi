@@ -53,6 +53,8 @@ struct Pending {
     fid: FuncId,
     func: ir::Function,
     what: String,
+    /// デバッグ情報を出す関数（情報は ClifGen.fn_dbg）
+    dbg: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +82,11 @@ pub struct ClifGen<'a> {
     glue_done: HashSet<Ty>,
     pub errors: Vec<String>,
     fctx: FunctionBuilderContext,
+    /// DWARF を出すか（§15.4.3）
+    debuginfo: bool,
+    /// デバッグ情報を持つ関数と、その機械語の情報（モジュールに置いた順）
+    dbg_funcs: Vec<(FuncId, u32, Rc<crate::dwarf_clif::FnDebug>, crate::incr::CodeDebug)>,
+    fn_dbg: HashMap<FuncId, Rc<crate::dwarf_clif::FnDebug>>,
 }
 
 impl<'a> ClifGen<'a> {
@@ -88,6 +95,11 @@ impl<'a> ClifGen<'a> {
         flags.set("opt_level", "none").map_err(|e| e.to_string())?;
         flags.set("is_pic", "true").map_err(|e| e.to_string())?;
         flags.set("enable_llvm_abi_extensions", "true").map_err(|e| e.to_string())?;
+        let debuginfo = tcx.opts.debuginfo();
+        if debuginfo {
+            // デバッガが変数をフレームポインタからの位置で探すので、どの関数でもフレームポインタを使う
+            flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
+        }
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))
@@ -110,6 +122,9 @@ impl<'a> ClifGen<'a> {
             glue_done: HashSet::new(),
             errors: vec![],
             fctx: FunctionBuilderContext::new(),
+            debuginfo,
+            dbg_funcs: vec![],
+            fn_dbg: HashMap::new(),
         })
     }
 
@@ -127,7 +142,7 @@ impl<'a> ClifGen<'a> {
 
     /// 生成した関数をコンパイル待ちに置く（実際のコンパイルは compile_pending で、キャッシュと並列化を使う）
     fn define(&mut self, fid: FuncId, func: ir::Function, what: String) {
-        self.pending.push(Pending { fid, func, what });
+        self.pending.push(Pending { fid, func, what, dbg: false });
     }
 
     fn layout(&self, t: &Ty) -> Rc<Layout> {
@@ -414,16 +429,25 @@ impl<'a> ClifGen<'a> {
         let (sig, sret) = self.inst_sig(inst);
         let mut func = ir::Function::with_name_signature(ir::UserFuncName::user(0, fid.as_u32()), sig);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
+        let dbg;
         {
             let b = FunctionBuilder::new(&mut func, &mut fctx);
-            let mut fx = FnCx { g: self, b, inst: inst.clone(), body: body.clone(), locals: vec![], local_tys: vec![], blocks: vec![], sret: None, frefs: HashMap::new(), cabi: None };
+            let mut fx = FnCx { g: self, b, inst: inst.clone(), body: body.clone(), locals: vec![], local_tys: vec![], blocks: vec![], sret: None, frefs: HashMap::new(), cabi: None, dbg: None };
             fx.gen(sret);
             let cfg = fx.g.module.target_config();
             fx.b.seal_all_blocks();
             fx.b.finalize(cfg);
+            dbg = fx.dbg.take().map(|mut d| {
+                d.linkage = name.clone();
+                Rc::new(d)
+            });
         }
         self.fctx = fctx;
         self.define(fid, func, format!("`{}`", name));
+        if let Some(d) = dbg {
+            self.pending.last_mut().unwrap().dbg = true;
+            self.fn_dbg.insert(fid, d);
+        }
     }
 
     fn gen_glue(&mut self, t: &Ty) {
@@ -685,7 +709,15 @@ impl<'a> ClifGen<'a> {
             }
             let code = ctx.compiled_code().expect("compiled");
             let relocs = code.buffer.relocs().iter().map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, p.fid)).collect();
-            Ok(crate::incr::Compiled { align: code.buffer.min_alignment as u64, bytes: code.buffer.data().to_vec(), relocs })
+            let mut dbg = crate::incr::CodeDebug::default();
+            if p.dbg {
+                if let Some(fl) = code.buffer.frame_layout() {
+                    dbg.fp_off = fl.frame_to_fp_offset;
+                    dbg.slots = fl.stackslots.values().map(|s| s.offset).collect();
+                }
+                dbg.srclocs = code.buffer.get_srclocs_sorted().iter().filter(|l| l.loc.is_abs() && !l.loc.as_abs().is_default()).map(|l| (l.start, l.end, l.loc.as_abs().bits())).collect();
+            }
+            Ok(crate::incr::Compiled { align: code.buffer.min_alignment as u64, bytes: code.buffer.data().to_vec(), relocs, dbg })
         };
         let compiled: Vec<(usize, Result<crate::incr::Compiled, String>)> = if jobs <= 1 {
             todo.iter().map(|&i| (i, compile_one(&pending[i]))).collect()
@@ -720,6 +752,8 @@ impl<'a> ClifGen<'a> {
                 Ok(c) => {
                     if let Err(e) = self.module.define_function_bytes(p.fid, c.align, &c.bytes, &c.relocs) {
                         self.errors.push(format!("cranelift: failed to define {}: {:?}", p.what, e));
+                    } else if let Some(d) = self.fn_dbg.remove(&p.fid) {
+                        self.dbg_funcs.push((p.fid, c.bytes.len() as u32, d, c.dbg));
                     }
                 }
                 Err(e) => self.errors.push(e),
@@ -749,6 +783,8 @@ struct FnCx<'g, 'a, 'f> {
     frefs: HashMap<FuncId, ir::FuncRef>,
     /// C の呼出し規約で定義する関数（`extern "C" fn`）の引数・戻り値の渡し方
     cabi: Option<FnAbi>,
+    /// デバッグ情報（行の表と変数のスロット）
+    dbg: Option<crate::dwarf_clif::FnDebug>,
 }
 
 impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
@@ -770,9 +806,31 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         r
     }
     fn slot(&mut self, size: u64, align: u64) -> Value {
+        self.slot_ss(size, align).0
+    }
+    fn slot_ss(&mut self, size: u64, align: u64) -> (Value, ir::StackSlot) {
         let shift = align.max(1).trailing_zeros() as u8;
         let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size.max(1) as u32, shift));
-        self.b.ins().stack_addr(types::I64, ss, 0)
+        (self.b.ins().stack_addr(types::I64, ss, 0), ss)
+    }
+    /// 文・終端の位置を、これから作る命令に付ける（位置は関数ごとの表の番号。行がずれても IR は変わらない）
+    fn set_loc(&mut self, span: tsr_diag::Span) {
+        let Some(d) = &mut self.dbg else { return };
+        if span.is_dummy() || span.file != d.file {
+            return;
+        }
+        let (l, c) = self.g.tcx.sm.file(span.file).line_col(span.lo);
+        let k = (l as u32, c as u32);
+        let n = match d.loc_ix.get(&k) {
+            Some(n) => *n,
+            None => {
+                d.locs.push(k);
+                let n = d.locs.len() as u32;
+                d.loc_ix.insert(k, n);
+                n
+            }
+        };
+        self.b.set_srcloc(ir::SourceLoc::new(n));
     }
     fn iconst(&mut self, p: Prim, v: u128) -> Value {
         let ty = clif_ty(p);
@@ -830,7 +888,19 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             self.cabi = Some(crate::cabi::fn_abi(self.tcx(), &self.g.lcx, &tys[1..=body.arg_count], &tys[0]));
         }
         let cabi = self.cabi.clone();
+        if self.g.debuginfo && !body.span.is_dummy() {
+            let tcx = self.tcx();
+            let (line, _) = tcx.sm.file(body.span.file).line_col(body.span.lo);
+            let name = match &self.inst.kind {
+                InstKind::Item(d) if body.kind == BodyKind::Fn => tcx.def(*d).name.clone(),
+                _ => String::new(),
+            };
+            self.dbg = Some(crate::dwarf_clif::FnDebug { name, linkage: String::new(), file: body.span.file, line: line as u32, locs: vec![], loc_ix: HashMap::new(), vars: vec![] });
+        }
+        // 変数ごとのスタックスロット（引数をポインタで受け取ったときは、そのポインタを置いたスロット）
+        let mut var_slots: Vec<Option<(ir::StackSlot, bool)>> = vec![];
         for (i, t) in self.local_tys.clone().iter().enumerate() {
+            var_slots.push(None);
             let l = self.layout(t);
             let is_arg = i >= 1 && i <= body.arg_count;
             let regs = cabi.as_ref().and_then(|a| match if i == 0 { &a.ret } else { a.args.get(i - 1)? } {
@@ -842,7 +912,8 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 self.locals.push(p);
             } else if is_arg && regs.is_some() {
                 // レジスタで受け取った構造体を 8 バイトずつ領域に書く
-                let s = self.slot(l.size.max(16), l.align.max(8));
+                let (s, ss) = self.slot_ss(l.size.max(16), l.align.max(8));
+                var_slots[i] = Some((ss, false));
                 for k in 0..regs.unwrap() {
                     let pv = params[pi];
                     pi += 1;
@@ -856,16 +927,43 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 let pv = params[pi];
                 pi += 1;
                 match l.scalar {
-                    None => self.locals.push(pv),
+                    None => {
+                        if self.dbg.is_some() {
+                            // デバッガのために、受け取ったポインタをスロットに置く
+                            let (s, ss) = self.slot_ss(8, 8);
+                            self.store(pv, s, 0);
+                            var_slots[i] = Some((ss, true));
+                        }
+                        self.locals.push(pv)
+                    }
                     Some(_) => {
-                        let s = self.slot(l.size, l.align);
+                        let (s, ss) = self.slot_ss(l.size, l.align);
+                        var_slots[i] = Some((ss, false));
                         self.store(pv, s, 0);
                         self.locals.push(s);
                     }
                 }
             } else {
-                let s = self.slot(l.size, l.align);
+                let (s, ss) = self.slot_ss(l.size, l.align);
+                var_slots[i] = Some((ss, false));
                 self.locals.push(s);
+            }
+        }
+        if let Some(d) = &mut self.dbg {
+            let tcx = self.g.tcx;
+            for (i, ld) in body.locals.iter().enumerate() {
+                let Some(name) = &ld.name else { continue };
+                if !ld.is_user || ld.span.is_dummy() || ld.span.file != d.file || name.starts_with("__") {
+                    continue;
+                }
+                let t = self.local_tys[i].clone();
+                let Some((ss, deref)) = var_slots[i] else { continue };
+                if self.g.layout(&t).is_zst() || t.is_never() {
+                    continue;
+                }
+                let (line, _) = tcx.sm.file(ld.span.file).line_col(ld.span.lo);
+                let arg = if i >= 1 && i <= body.arg_count { Some(i as u32) } else { None };
+                d.vars.push(crate::dwarf_clif::Var { name: name.clone(), ty: t, slot: ss.as_u32(), deref, arg, line: line as u32 });
             }
         }
         let b0 = self.blocks[0];
@@ -875,10 +973,12 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             self.b.switch_to_block(bb);
             for st in &blk.stmts {
                 if let StmtKind::Assign(p, rv) = &st.kind {
+                    self.set_loc(st.span);
                     let dst = self.place(p);
                     self.rvalue(rv, &dst);
                 }
             }
+            self.set_loc(blk.term().span);
             self.term(blk.term());
         }
     }
@@ -2149,6 +2249,12 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind, cache: Option<&mut crate::
     if !g.errors.is_empty() || tcx.diags.has_errors() {
         return Err(g.errors.join("\n"));
     }
-    let product = g.module.finish();
+    let dbg_funcs = std::mem::take(&mut g.dbg_funcs);
+    let lcx = std::mem::take(&mut g.lcx);
+    let mut product = g.module.finish();
+    if !dbg_funcs.is_empty() {
+        let funcs: Vec<_> = dbg_funcs.into_iter().map(|(fid, size, d, c)| (product.function_symbol(fid), size, d, c)).collect();
+        crate::dwarf_clif::emit(tcx, &lcx, &mut product.object, &funcs)?;
+    }
     product.emit().map_err(|e| e.to_string())
 }

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8] = b"TSRINCR1\n";
+const MAGIC: &[u8] = b"TSRINCR2\n";
 
 pub fn hash(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
@@ -48,6 +48,18 @@ struct Entry {
     align: u64,
     bytes: Vec<u8>,
     relocs: Vec<CReloc>,
+    dbg: CodeDebug,
+}
+
+/// デバッグ情報を作るための、機械語についての情報（§15.4.3）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodeDebug {
+    /// 枠の底からフレームポインタまでのバイト数
+    pub fp_off: u32,
+    /// スタックスロットごとの、枠の底からのバイト数（スロットの番号順）
+    pub slots: Vec<u32>,
+    /// (開始, 終了, 位置の番号)：機械語の範囲ごとの、関数の中の位置の番号（1 から。0 は位置なし）
+    pub srclocs: Vec<(u32, u32, u32)>,
 }
 
 /// コンパイル済みの関数（モジュールに渡す形）
@@ -55,6 +67,7 @@ pub struct Compiled {
     pub align: u64,
     pub bytes: Vec<u8>,
     pub relocs: Vec<ModuleReloc>,
+    pub dbg: CodeDebug,
 }
 
 const RELOCS: [Reloc; 8] = [Reloc::Abs4, Reloc::Abs8, Reloc::X86PCRel4, Reloc::X86CallPCRel4, Reloc::X86CallPLTRel4, Reloc::X86GOTPCRel4, Reloc::ElfX86_64TlsGd, Reloc::X86SecRel];
@@ -159,7 +172,7 @@ impl CodeCache {
         }
         self.new.insert(*key, e.clone());
         self.reused += 1;
-        Some(Compiled { align: e.align, bytes: e.bytes, relocs })
+        Some(Compiled { align: e.align, bytes: e.bytes, relocs, dbg: e.dbg })
     }
 
     /// コンパイルした関数を記録する（記号名にできない再配置を含むものは記録しない）
@@ -180,7 +193,7 @@ impl CodeCache {
             };
             relocs.push(CReloc { offset: r.offset, kind: kind as u8, target, addend: r.addend });
         }
-        self.new.insert(key, Entry { align: c.align, bytes: c.bytes.clone(), relocs });
+        self.new.insert(key, Entry { align: c.align, bytes: c.bytes.clone(), relocs, dbg: c.dbg.clone() });
     }
 
     /// 今回のビルドで使った関数だけを保存する（一時ファイルに書いてから置き換える）
@@ -257,6 +270,17 @@ fn encode(salt: &str, map: &HashMap<[u8; 32], Entry>) -> Vec<u8> {
                 }
             }
         }
+        put_u32(&mut o, e.dbg.fp_off);
+        put_u32(&mut o, e.dbg.slots.len() as u32);
+        for v in &e.dbg.slots {
+            put_u32(&mut o, *v);
+        }
+        put_u32(&mut o, e.dbg.srclocs.len() as u32);
+        for (a, b, l) in &e.dbg.srclocs {
+            put_u32(&mut o, *a);
+            put_u32(&mut o, *b);
+            put_u32(&mut o, *l);
+        }
     }
     o
 }
@@ -318,7 +342,18 @@ fn decode(data: &[u8]) -> Option<(String, HashMap<[u8; 32], Entry>)> {
             };
             relocs.push(CReloc { offset, kind, target, addend });
         }
-        map.insert(key, Entry { align, bytes, relocs });
+        let fp_off = r.u32()?;
+        let ns = r.u32()?;
+        let mut slots = Vec::new();
+        for _ in 0..ns {
+            slots.push(r.u32()?);
+        }
+        let nl = r.u32()?;
+        let mut srclocs = Vec::new();
+        for _ in 0..nl {
+            srclocs.push((r.u32()?, r.u32()?, r.u32()?));
+        }
+        map.insert(key, Entry { align, bytes, relocs, dbg: CodeDebug { fp_off, slots, srclocs } });
     }
     if r.i != data.len() {
         return None;
@@ -333,7 +368,7 @@ mod tests {
     #[test]
     fn roundtrip() {
         let mut m = HashMap::new();
-        m.insert([7u8; 32], Entry { align: 16, bytes: vec![1, 2, 3], relocs: vec![CReloc { offset: 4, kind: 3, target: Target::Func("f".into()), addend: -4 }, CReloc { offset: 9, kind: 1, target: Target::SelfOffset(40), addend: 0 }] });
+        m.insert([7u8; 32], Entry { align: 16, bytes: vec![1, 2, 3], relocs: vec![CReloc { offset: 4, kind: 3, target: Target::Func("f".into()), addend: -4 }, CReloc { offset: 9, kind: 1, target: Target::SelfOffset(40), addend: 0 }], dbg: CodeDebug { fp_off: 16, slots: vec![0, 8], srclocs: vec![(0, 4, 1)] } });
         let enc = encode("salt", &m);
         let (s, d) = decode(&enc).unwrap();
         assert_eq!(s, "salt");
@@ -341,6 +376,7 @@ mod tests {
         assert_eq!(e.bytes, vec![1, 2, 3]);
         assert_eq!(e.relocs[0].target, Target::Func("f".into()));
         assert_eq!(e.relocs[1].target, Target::SelfOffset(40));
+        assert_eq!(e.dbg.srclocs, vec![(0, 4, 1)]);
         assert!(decode(&enc[..enc.len() - 1]).is_none());
     }
 }

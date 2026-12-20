@@ -1,10 +1,11 @@
 //! DWARF デバッグ情報（T-07）：LLVM のデバッグ用メタデータを組み立てる。
 //!
-//! LLVM バックエンドのデバッグビルド（`--backend=llvm`、`--release` なし）で、
+//! LLVM バックエンドで（デバッグビルドと、`[profile.release] debug = true` のリリースビルド。§15.4.3）、
 //! 関数ごとの DISubprogram、命令ごとの行・列（DILocation）、利用者が書いた変数・引数の DILocalVariable と
 //! その型（整数・浮動小数点・bool・char、ポインタ・参照、`&str`・スライス・`&dyn` の太いポインタ、
 //! 構造体・タプル・配列・クロージャの環境、列挙型（バリアントごとの構造体を重ねた共用体と判別子））を出力する。
 //! gdb・lldb で行に止め、`info locals`・`print` で変数を見られる。
+//! Cranelift バックエンドは同じ情報を dwarf_clif.rs で DWARF に直接書く。
 //!
 //! 再現可能ビルド（N-S-05）のため、ファイル名は生成物に埋め込む名前（SourceFile.loc_path）、ディレクトリは "." とする。
 
@@ -24,6 +25,8 @@ pub struct DebugInfo {
     types: HashMap<Ty, u32>,
     cu: Option<u32>,
     sub_ty: Option<u32>,
+    /// リリースビルド（最適化あり）
+    pub optimized: bool,
 }
 
 fn esc(s: &str) -> String {
@@ -42,7 +45,7 @@ fn esc(s: &str) -> String {
 }
 
 /// タプル・タプル型のバリアントのフィールド（名前が数字）は `__0` のように書く（gdb・lldb がタプルとして表示する）
-fn field_name(n: &str) -> String {
+pub(crate) fn field_name(n: &str) -> String {
     if n.chars().all(|c| c.is_ascii_digit()) {
         format!("__{}", n)
     } else {
@@ -77,8 +80,8 @@ impl DebugInfo {
             return c;
         }
         let c = self.add(format!(
-            "distinct !DICompileUnit(language: DW_LANG_Rust, file: !{}, producer: \"tsurugi\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)",
-            file
+            "distinct !DICompileUnit(language: DW_LANG_Rust, file: !{}, producer: \"tsurugi\", isOptimized: {}, runtimeVersion: 0, emissionKind: FullDebug)",
+            file, self.optimized
         ));
         self.cu = Some(c);
         c

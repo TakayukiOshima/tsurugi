@@ -376,6 +376,17 @@ pub struct Options {
     pub incr_dir: Option<std::path::PathBuf>,
     /// 段階ごとの時間を表示する（`--timings`）
     pub timings: bool,
+    /// マニフェストの `[profile.*] debug`（None なら、デバッグビルドだけデバッグ情報を出す）
+    pub debug_override: Option<bool>,
+}
+
+impl Options {
+    /// DWARF のデバッグ情報を出すか（§15.4.3）。環境変数 TSR_DEBUGINFO=0 で止める。UEFI（PE/COFF）向けには出さない
+    pub fn debuginfo(&self) -> bool {
+        !self.target_triple.contains("windows")
+            && self.debug_override.unwrap_or(!self.release)
+            && std::env::var("TSR_DEBUGINFO").map(|v| v != "0").unwrap_or(true)
+    }
 }
 
 pub struct Tcx {

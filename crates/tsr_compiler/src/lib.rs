@@ -7,6 +7,7 @@ pub mod frontcache;
 pub mod coroutine;
 pub mod testgen;
 pub mod debuginfo;
+pub mod dwarf_clif;
 pub mod ctx;
 pub mod derive;
 pub mod dynobj;

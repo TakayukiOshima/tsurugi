@@ -519,7 +519,7 @@ fn release_build_is_deterministic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// デバッグ情報（T-07）：LLVM のデバッグビルドを gdb で動かし、行に止めて変数・引数・型を読めることを確かめる。
+/// デバッグ情報（T-07）：LLVM・Cranelift のデバッグビルドとリリースビルドを gdb で動かし、行に止めて変数・引数・型を読めることを確かめる。
 /// gdb がなければ飛ばす
 #[test]
 fn debuginfo() {
@@ -532,50 +532,67 @@ fn debuginfo() {
     std::fs::create_dir_all(&dir).unwrap();
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/debuginfo/main.tsr");
     std::fs::copy(&src, dir.join("main.tsr")).unwrap();
-    let o = tsr().arg("build").arg("--backend=llvm").arg("main.tsr").current_dir(&dir).output().unwrap();
-    assert!(o.status.success(), "build failed:\n{}", output_text(&o));
-    let cmds = [
-        "break main.tsr:28",
-        "break area",
-        "break opt",
-        "run",
-        "info args",
-        "print *s",
-        "continue",
-        "info locals",
-        "print p.x + p.y",
-        "continue",
-        "info args",
-        "continue",
-        "info args",
-        "bt",
-    ];
-    let mut g = Command::new("gdb");
-    g.arg("-q").arg("-batch").arg("-nx");
-    for c in cmds {
-        g.arg("-ex").arg(c);
+    // LLVM と Cranelift（既定の速いバックエンド）の両方で、同じ表示になること
+    for backend in ["--backend=llvm", "--backend=fast"] {
+        let o = tsr().arg("build").arg(backend).arg("main.tsr").current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "build failed:\n{}", output_text(&o));
+        let cmds = [
+            "break main.tsr:28",
+            "break area",
+            "break opt",
+            "run",
+            "info args",
+            "print *s",
+            "continue",
+            "info locals",
+            "print p.x + p.y",
+            "continue",
+            "info args",
+            "continue",
+            "info args",
+            "bt",
+        ];
+        let mut g = Command::new("gdb");
+        g.arg("-q").arg("-batch").arg("-nx");
+        for c in cmds {
+            g.arg("-ex").arg(c);
+        }
+        let out = g.arg("./main").current_dir(&dir).output().unwrap();
+        let text = output_text(&out);
+        for want in [
+            "area (s=",
+            "scale=2",
+            "Shape.Rect{w: 5, h: 6}",
+            "p = Point {x: 3, y: -4}",
+            "name = \"tsurugi\"",
+            "arr = [1, 2, 3, 4]",
+            "t = (7, true, 122 'z')",
+            "v = Vec[u32] {ptr: ",
+            "$2 = -1",
+            "o = Option[&Point].Some(",
+            "r = Result[u32, String].Err(String {vec: Vec[u8] {",
+            "w = Wrap (9, -1)",
+            "o = Option[&Point].None",
+            "r = Result[u32, String].Ok(1)",
+            "in more () at main.tsr:",
+        ] {
+            assert!(text.contains(want), "{}: gdb output lacks `{}`:\n{}", backend, want, text);
+        }
     }
-    let out = g.arg("./main").current_dir(&dir).output().unwrap();
+    // リリースビルド：`[profile.release] debug = true` で行と変数の情報を出す（最適化後も関数の中の行に止まる）
+    let rel = dir.join("rel");
+    std::fs::create_dir_all(rel.join("src")).unwrap();
+    std::fs::write(rel.join("Tsurugi.toml"), "[package]\nname = \"rel\"\nversion = \"0.1.0\"\nedition = \"2031\"\n\n[profile.release]\ndebug = true\n").unwrap();
+    std::fs::write(
+        rel.join("src/main.tsr"),
+        "struct P { x: i64, y: i64 }\nfn work(n: i64) -> i64 {\n    let p = P { x: n, y: n * 2 }\n    let mut acc = 0\n    for i in 0..p.y { acc += i * p.x }\n    acc\n}\nfn main() {\n    let v = work(std.env.args().len() as i64 + 40)\n    println(\"{}\", v)\n}\n",
+    )
+    .unwrap();
+    let o = tsr().arg("build").arg("--release").current_dir(&rel).output().unwrap();
+    assert!(o.status.success(), "release build failed:\n{}", output_text(&o));
+    let out = Command::new("gdb").args(["-q", "-batch", "-nx", "-ex", "break main.tsr:5", "-ex", "run", "-ex", "bt"]).arg("./target/release/rel").current_dir(&rel).output().unwrap();
     let text = output_text(&out);
-    for want in [
-        "area (s=",
-        "scale=2",
-        "Shape.Rect{w: 5, h: 6}",
-        "p = Point {x: 3, y: -4}",
-        "name = \"tsurugi\"",
-        "arr = [1, 2, 3, 4]",
-        "t = (7, true, 122 'z')",
-        "v = Vec[u32] {ptr: ",
-        "$2 = -1",
-        "o = Option[&Point].Some(",
-        "r = Result[u32, String].Err(String {vec: Vec[u8] {",
-        "w = Wrap (9, -1)",
-        "o = Option[&Point].None",
-        "r = Result[u32, String].Ok(1)",
-        "in more () at main.tsr:",
-    ] {
-        assert!(text.contains(want), "gdb output lacks `{}`:\n{}", want, text);
-    }
+    assert!(text.contains("Breakpoint 1, ") && text.contains("work (") && text.contains("main.tsr:5"), "release gdb output:\n{}", text);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -703,7 +720,7 @@ fn incremental() {
     for f in std::fs::read_dir(dir.join("target/debug/incremental")).unwrap() {
         let p = f.unwrap().path();
         if p.extension().map(|e| e == "bin").unwrap_or(false) {
-            std::fs::write(&p, b"TSRINCR1\ngarbage").unwrap();
+            std::fs::write(&p, b"TSRINCR2\ngarbage").unwrap();
         } else {
             std::fs::remove_file(&p).unwrap();
         }
