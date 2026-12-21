@@ -4,7 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.mm.kpti
 use kura_kernel.mm.iommu
-use kura_kernel.object.types.{Cap, cte}
+use kura_kernel.object.types.{Cap, CapView, cte}
 use kura_kernel.arch.cpu
 use kura_kernel.arch.smp
 use kura_abi
@@ -141,7 +141,7 @@ fn flush_range(pml4: u64, va: u64, n: u64) {
 
 /// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ。
 /// perm に MAP_SPLIT を足すと、2 MiB の Frame をその番地の PageTable の 4 KiB のエントリで写す（ページごとの権限）
-pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm_in: u64) -> u64 {
+pub fn map_frame(frame_slot: u64, vs: CapView, vaddr: u64, perm_in: u64) -> u64 {
     let split = perm_in & kura_abi.MAP_SPLIT != 0
     let perm = perm_in & !kura_abi.MAP_SPLIT
     let f = &cte(frame_slot).cap
@@ -157,7 +157,7 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm_in: u64) -> u64 {
     if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
     if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
     if f.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
-    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.word1() == 0 { return kura_abi.E_INVALID_CAPABILITY }
     let pml4 = vs.obj()
     let pdpt = next(pml4, vaddr, 4)
     if pdpt == 0 { return kura_abi.E_FAILED_LOOKUP }
@@ -173,8 +173,8 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm_in: u64) -> u64 {
         let fl = pte_flags(perm)
         i = 0
         while i < 512 { phys.wr64(pt + i * 8, (f.obj() + i * 4096) | fl); i += 1 }
-        let asid = vs.w1 & 0xFFF
-        cte(frame_slot).cap.w1 = (vaddr & !0xFFF) | asid
+        let asid = vs.word1() & 0xFFF
+        cte(frame_slot).cap.set_mapping(vaddr, asid)
         return kura_abi.OK
     }
     let (table, level) = if size == 0x20_0000 {
@@ -190,8 +190,8 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm_in: u64) -> u64 {
     if level == 2 { e |= PTE_PS }
     // 検査をすべて通ってから状態を変える（4.2）
     phys.wr64(ep, e)
-    let asid = vs.w1 & 0xFFF
-    cte(frame_slot).cap.w1 = (vaddr & !0xFFF) | asid
+    let asid = vs.word1() & 0xFFF
+    cte(frame_slot).cap.set_mapping(vaddr, asid)
     kura_abi.OK
 }
 
@@ -206,7 +206,7 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
     if asid == iommu.IO_ASID {
         // IOSpace（DMA）に写した Frame：IOMMU の表から外す
         iommu.unmap(pa, size, vaddr)
-        cte(frame_slot).cap.w1 = 0
+        cte(frame_slot).cap.set_mapping(0, 0)
         return kura_abi.OK
     }
     let pml4 = asid_lookup(asid)
@@ -235,7 +235,7 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
         }
         flush(pml4, vaddr)
     }
-    cte(frame_slot).cap.w1 = 0
+    cte(frame_slot).cap.set_mapping(0, 0)
     kura_abi.OK
 }
 
@@ -275,11 +275,11 @@ pub fn protect_frame(frame_slot: u64, first: u64, n: u64, perm: u64) -> u64 {
 }
 
 /// PageTable の Map：vaddr を覆う最初の欠けた段に、この表を入れる。cap の size_bits に段（3=PDPT、2=PD、1=PT）を記録する
-pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
+pub fn map_table(pt_slot: u64, vs: CapView, vaddr: u64) -> u64 {
     let p = &cte(pt_slot).cap
     if vaddr > kura_abi.USER_MAX { return kura_abi.E_RANGE }
     if p.mapped_asid() != 0 { return kura_abi.E_ILLEGAL_OPERATION }
-    if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 { return kura_abi.E_INVALID_CAPABILITY }
+    if vs.typ() != kura_abi.OBJ_VSPACE || vs.word1() == 0 { return kura_abi.E_INVALID_CAPABILITY }
     let mut table = vs.obj()
     let mut level: u64 = 4
     while level > 1 {
@@ -290,10 +290,10 @@ pub fn map_table(pt_slot: u64, vs: &Cap, vaddr: u64) -> u64 {
             phys.wr64(ep, tpa | PTE_P | PTE_W | PTE_U)
             // 最上位表のエントリはユーザ用の表（KPTI）にも同じものを書く
             if level == 4 { kpti.mirror(ep, tpa | PTE_P | PTE_W | PTE_U) }
-            let asid = vs.w1 & 0xFFF
+            let asid = vs.word1() & 0xFFF
             let c = &mut cte(pt_slot).cap
-            c.w0 = (c.w0 & !(63u64 << 48)) | ((level - 1) << 48)
-            c.w1 = (vaddr & !0xFFF) | asid
+            c.set_table_level(level - 1)
+            c.set_mapping(vaddr, asid)
             return kura_abi.OK
         }
         if e & PTE_PS != 0 { return kura_abi.E_DELETE_FIRST }
@@ -328,7 +328,7 @@ pub fn unmap_table(pt_slot: u64) -> u64 {
         flush(pml4, vaddr)
     }
     let c = &mut cte(pt_slot).cap
-    c.w1 = 0
+    c.set_mapping(0, 0)
     kura_abi.OK
 }
 

@@ -4,7 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.cnode
@@ -20,7 +20,7 @@ const CN_PA: u64 = 0x1000
 const UT_PA: u64 = 0x10_0000
 
 /// 試験用の環境：物理メモリの写像を ARENA に向け、64 スロットの CNode（スロット 0 に 1 MiB の Untyped）を作る
-fn setup() -> Cap {
+fn setup() -> CapView {
     // SAFETY: テストは1件ずつ別プロセスで動く
     unsafe {
         phys.PHYS_OFFSET = &ARENA as *const [4194304]u8 as u64
@@ -30,7 +30,7 @@ fn setup() -> Cap {
     let cn = Cap.new(kura_abi.OBJ_CNODE, kura_abi.R_ALL, 6, CN_PA, cspace.cnode_w1(58, 0))
     cte(CN_PA).cap = untyped.untyped_cap(UT_PA, 20, false)
     cdt.init_root(CN_PA)
-    cn
+    cn.view()
 }
 
 fn s(i: u64) -> u64 { CN_PA + 32 * i }
@@ -38,38 +38,38 @@ fn s(i: u64) -> u64 { CN_PA + 32 * i }
 @test
 fn cptr_resolution_with_guard() {
     let cn = setup()
-    assert(cspace.resolve(&cn, 5) == Ok(s(5)))
+    assert(cspace.resolve(cn, 5) == Ok(s(5)))
     // ガードが一致しない上位ビットは失敗
-    assert(cspace.resolve(&cn, (1u64 << 60) | 5) == Err(kura_abi.E_FAILED_LOOKUP))
-    assert(cspace.lookup(&cn, 7) == Err(kura_abi.E_FAILED_LOOKUP))
-    assert(cspace.lookup(&cn, 0) == Ok(s(0)))
+    assert(cspace.resolve(cn, (1u64 << 60) | 5) == Err(kura_abi.E_FAILED_LOOKUP))
+    assert(cspace.lookup(cn, 7) == Err(kura_abi.E_FAILED_LOOKUP))
+    assert(cspace.lookup(cn, 0) == Ok(s(0)))
 }
 
 @test
 fn retype_carves_inside_and_zero_fills() {
     let cn = setup()
     phys.wr64(UT_PA + 0x2000, 0xDEAD)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 4) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 4) == kura_abi.OK)
     assert(cte(s(1)).cap.obj() == UT_PA && cte(s(4)).cap.obj() == UT_PA + 48)
     // 2 回目は前の続き（4 KiB 境界にそろえる）
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, &cn, 5, 2) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 12, cn, 5, 2) == kura_abi.OK)
     assert(cte(s(5)).cap.obj() == UT_PA + 0x1000)
     assert(phys.rd64(UT_PA + 0x2000) == 0)
     // 宛先が空でなければ DeleteFirst、足りなければ NotEnoughMemory
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 1) == kura_abi.E_DELETE_FIRST)
-    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 21, &cn, 10, 1) == kura_abi.E_NOT_ENOUGH_MEMORY)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 1) == kura_abi.E_DELETE_FIRST)
+    assert(untyped.retype(s(0), kura_abi.OBJ_FRAME, 21, cn, 10, 1) == kura_abi.E_NOT_ENOUGH_MEMORY)
     assert(cdt.check_list(s(0)))
 }
 
 @test
 fn copy_mint_revoke_and_delete() {
     let cn = setup()
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 1, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 1, 1) == kura_abi.OK)
     assert(cnode.copy(s(1), s(2), kura_abi.R_WRITE, Some(77)) == kura_abi.OK)
-    assert(cte(s(2)).cap.rights() == kura_abi.R_WRITE && cte(s(2)).cap.w1 == 77)
+    assert(cte(s(2)).cap.rights() == kura_abi.R_WRITE && cte(s(2)).cap.word1() == 77)
     // badge 付きからは badge を変えられず、権限も増えない
     assert(cnode.copy(s(2), s(3), kura_abi.R_ALL, Some(5)) == kura_abi.OK)
-    assert(cte(s(3)).cap.w1 == 77 && cte(s(3)).cap.rights() == kura_abi.R_WRITE)
+    assert(cte(s(3)).cap.word1() == 77 && cte(s(3)).cap.rights() == kura_abi.R_WRITE)
     // 子孫のある CTE の Delete は RevokeFirst
     assert(cnode.delete(s(1)) == kura_abi.E_REVOKE_FIRST)
     assert(cnode.revoke(s(1), true) == kura_abi.OK)
@@ -77,13 +77,13 @@ fn copy_mint_revoke_and_delete() {
     assert(cnode.delete(s(1)) == kura_abi.OK)
     // Untyped の revoke でウォーターマークが戻り、同じ範囲を再利用できる
     assert(cnode.revoke(s(0), true) == kura_abi.OK)
-    assert(untyped.watermark(&cte(s(0)).cap) == 0)
+    assert(untyped.watermark(cte(s(0)).cap.view()) == 0)
     assert(cdt.check_list(s(0)))
     // Untyped と Reply は複製できない
     assert(cnode.copy(s(0), s(9), kura_abi.R_ALL, None) == kura_abi.E_ILLEGAL_OPERATION)
 }
 
-fn mk_thread(cn: &Cap, slot: u64, prio: u8) -> u64 {
+fn mk_thread(cn: CapView, slot: u64, prio: u8) -> u64 {
     assert(untyped.retype(s(0), kura_abi.OBJ_TCB, 0, cn, slot, 1) == kura_abi.OK)
     let tp = cte(s(slot)).cap.obj()
     let t = tcb(tp)
@@ -95,10 +95,10 @@ fn mk_thread(cn: &Cap, slot: u64, prio: u8) -> u64 {
 @test
 fn ipc_call_reply_and_badge() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 100)
-    let b = mk_thread(&cn, 2, 100)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
-    assert(untyped.retype(s(0), kura_abi.OBJ_REPLY, 0, &cn, 4, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 100)
+    let b = mk_thread(cn, 2, 100)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 3, 1) == kura_abi.OK)
+    assert(untyped.retype(s(0), kura_abi.OBJ_REPLY, 0, cn, 4, 1) == kura_abi.OK)
     let ep = cte(s(3)).cap.obj()
     let rp = cte(s(4)).cap.obj()
     // b が先に受信待ち
@@ -123,9 +123,9 @@ fn ipc_call_reply_and_badge() {
 @test
 fn ipc_timeout_expires_only_due_threads() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 10)
-    let b = mk_thread(&cn, 2, 10)
-    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, &cn, 3, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 10)
+    let b = mk_thread(cn, 2, 10)
+    assert(untyped.retype(s(0), kura_abi.OBJ_ENDPOINT, 0, cn, 3, 1) == kura_abi.OK)
     let ep = cte(s(3)).cap.obj()
     tcb(a).timeout_at = 100
     ipc.recv(a, ep, 0, true, 0)
@@ -144,9 +144,9 @@ fn ipc_timeout_expires_only_due_threads() {
 @test
 fn scheduler_picks_highest_and_enforces_budget() {
     let cn = setup()
-    let lo = mk_thread(&cn, 1, 10)
-    let hi = mk_thread(&cn, 2, 200)
-    assert(untyped.retype(s(0), kura_abi.OBJ_SCHED_CONTEXT, 0, &cn, 3, 2) == kura_abi.OK)
+    let lo = mk_thread(cn, 1, 10)
+    let hi = mk_thread(cn, 2, 200)
+    assert(untyped.retype(s(0), kura_abi.OBJ_SCHED_CONTEXT, 0, cn, 3, 2) == kura_abi.OK)
     let sc_lo = cte(s(3)).cap.obj()
     let sc_hi = cte(s(4)).cap.obj()
     sched.sc_configure(sc_lo, 10, 100, 0)
@@ -179,8 +179,8 @@ fn scheduler_picks_highest_and_enforces_budget() {
 @test
 fn notification_signal_and_wait() {
     let cn = setup()
-    let a = mk_thread(&cn, 1, 10)
-    assert(untyped.retype(s(0), kura_abi.OBJ_NOTIFICATION, 0, &cn, 2, 1) == kura_abi.OK)
+    let a = mk_thread(cn, 1, 10)
+    assert(untyped.retype(s(0), kura_abi.OBJ_NOTIFICATION, 0, cn, 2, 1) == kura_abi.OK)
     let n = cte(s(2)).cap.obj()
     ipc.signal(n, 4, 0)
     ipc.signal(n, 1, 0)
@@ -196,9 +196,9 @@ fn notification_signal_and_wait() {
 fn secret_frame_is_not_copied_and_is_zeroed_on_delete() {
     let cn = setup()
     // 秘密の Frame は 4 KiB だけ、実行の権を持たない
-    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 21, &cn, 1, 1) == kura_abi.E_INVALID_ARGUMENT)
-    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 12, &cn, 1, 1) == kura_abi.OK)
-    let c = cte(s(1)).cap.dup()
+    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 21, cn, 1, 1) == kura_abi.E_INVALID_ARGUMENT)
+    assert(untyped.retype(s(0), kura_abi.OBJ_SECRET_FRAME, 12, cn, 1, 1) == kura_abi.OK)
+    let c = cte(s(1)).cap.view()
     assert(c.typ() == kura_abi.OBJ_SECRET_FRAME && c.size_bits() == 12 && !c.has(kura_abi.R_EXECUTE) && c.has(kura_abi.R_WRITE))
     // Copy・Mint はできない。Move はできる（持ち主は 1 か所のまま）
     assert(cnode.copy(s(1), s(2), kura_abi.R_ALL, None) == kura_abi.E_ILLEGAL_OPERATION)
@@ -221,16 +221,16 @@ fn split_frame_pages_have_their_own_permissions() {
     while z < 0x9000 { phys.wr64(z, 0); z += 8 }
     let va: u64 = 0x4000_0000
     let asid = vspace.asid_alloc(0x4000)
-    let vs = Cap.new(kura_abi.OBJ_VSPACE, kura_abi.R_ALL, 0, 0x4000, asid)
+    let vs = Cap.new(kura_abi.OBJ_VSPACE, kura_abi.R_ALL, 0, 0x4000, asid).view()
     phys.wr64(0x4000 + ((va >> 39) & 511) * 8, 0x6000 | 7)
     phys.wr64(0x6000 + ((va >> 30) & 511) * 8, 0x7000 | 7)
     cte(s(10)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_ALL, 21, 0x20_0000, 0)
     cte(s(11)).cap = Cap.new(kura_abi.OBJ_PAGE_TABLE, kura_abi.R_ALL, 0, 0x8000, 0)
     // PageTable がなければ探せない。あれば 512 個の 4 KiB のエントリで写す
-    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.E_FAILED_LOOKUP)
-    assert(vspace.map_table(s(11), &vs, va) == kura_abi.OK)
-    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_SHSTK | kura_abi.MAP_SPLIT) == kura_abi.E_INVALID_ARGUMENT)
-    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.OK)
+    assert(vspace.map_frame(s(10), vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.E_FAILED_LOOKUP)
+    assert(vspace.map_table(s(11), vs, va) == kura_abi.OK)
+    assert(vspace.map_frame(s(10), vs, va, kura_abi.MAP_SHSTK | kura_abi.MAP_SPLIT) == kura_abi.E_INVALID_ARGUMENT)
+    assert(vspace.map_frame(s(10), vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.OK)
     assert(vspace.translate(0x4000, va + 5 * 4096 + 8) == Some(0x20_0000 + 5 * 4096 + 8))
     assert(vspace.translate(0x4000, va + 511 * 4096) == Some(0x20_0000 + 511 * 4096))
     // ページ 5・6 を触れないように、ページ 7 を実行できるように（書けない）する
@@ -247,17 +247,17 @@ fn split_frame_pages_have_their_own_permissions() {
     assert(vspace.protect_frame(s(10), 5, 1, kura_abi.MAP_RW) == kura_abi.OK)
     assert(vspace.translate(0x4000, va + 5 * 4096) == Some(0x20_0000 + 5 * 4096))
     // 実行の権利のない複製は RX にできない
-    cte(s(12)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ | kura_abi.R_WRITE, 21, 0x20_0000, cte(s(10)).cap.w1)
+    cte(s(12)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ | kura_abi.R_WRITE, 21, 0x20_0000, cte(s(10)).cap.word1())
     assert(vspace.protect_frame(s(12), 9, 1, kura_abi.MAP_RX) == kura_abi.E_PERMISSION_DENIED)
     // PageTable のある番地には 2 MiB のページとして写せない。Unmap で（触れないページも含め）エントリが空く
     cte(s(13)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_ALL, 21, 0x20_0000, 0)
-    assert(vspace.map_frame(s(13), &vs, va, kura_abi.MAP_RW) == kura_abi.E_DELETE_FIRST)
+    assert(vspace.map_frame(s(13), vs, va, kura_abi.MAP_RW) == kura_abi.E_DELETE_FIRST)
     assert(vspace.unmap_frame(s(10)) == kura_abi.OK)
     let mut i: u64 = 0
     while i < 512 { assert(phys.rd64(0x8000 + i * 8) == 0); i += 1 }
     assert(vspace.protect_frame(s(10), 0, 1, kura_abi.MAP_R) == kura_abi.E_ILLEGAL_OPERATION)
     // 写し直せる
-    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_R | kura_abi.MAP_SPLIT) == kura_abi.OK)
+    assert(vspace.map_frame(s(10), vs, va, kura_abi.MAP_R | kura_abi.MAP_SPLIT) == kura_abi.OK)
     assert(vspace.translate(0x4000, va) == Some(0x20_0000))
     vspace.asid_free(asid)
 }

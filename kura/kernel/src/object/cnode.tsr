@@ -4,7 +4,7 @@
 use kura_kernel.mm.phys
 use kura_kernel.mm.vspace
 use kura_kernel.object.types
-use kura_kernel.object.types.{Cap, cte, tcb}
+use kura_kernel.object.types.{Cap, CapView, cte, tcb}
 use kura_kernel.object.cdt
 use kura_kernel.object.cspace
 use kura_kernel.object.untyped
@@ -136,7 +136,7 @@ fn finalize(slot: u64) {
         kura_abi.OBJ_VSPACE => {
             // どのコアの CR3 にも残さない（破棄した表をたどらないように）
             vspace.forget(obj)
-            vspace.asid_free(cte(slot).cap.w1 & 0xFFF)
+            vspace.asid_free(cte(slot).cap.mapped_asid())
         }
         kura_abi.OBJ_CNODE => {
             let n: u64 = 1u64 << cte(slot).cap.size_bits()
@@ -173,7 +173,7 @@ pub fn delete_leaf(slot: u64) {
     }
     if typ == kura_abi.OBJ_PAGE_TABLE { vspace.unmap_table(slot) }
     if typ == kura_abi.OBJ_IRQ_HANDLER {
-        let v = (cte(slot).cap.w1 & 255) as usize
+        let v = (cte(slot).cap.word1() & 255) as usize
         // SAFETY: カーネルのロックを排他で持つ内側
         unsafe {
             IRQ_NTFN[v] = 0
@@ -206,7 +206,7 @@ pub fn revoke(slot: u64, preemptible: bool) -> u64 {
         if preemptible && n >= REVOKE_BATCH && cdt.has_children(slot) { return kura_abi.E_PREEMPTED }
     }
     let c = &mut cte(slot).cap
-    if c.typ() == kura_abi.OBJ_UNTYPED { c.w1 = c.w1 & untyped.DEVICE_BIT }
+    if c.typ() == kura_abi.OBJ_UNTYPED { c.set_watermark(0, untyped.DEVICE_BIT) }
     kura_abi.OK
 }
 
@@ -225,12 +225,12 @@ pub fn copy(src: u64, dst: u64, rights: u64, badge: Option[u64]) -> u64 {
     // CNode の Mint は badge の代わりにガード（63:58 長さ、57:0 値）を設定する
     if t == kura_abi.OBJ_CNODE {
         match badge {
-            Some(g) => if s.w1 == 0 { c.w1 = g }
+            Some(g) => if s.word1() == 0 { c.set_guard(g) }
             None => {}
         }
     }
     // マップ情報は複製しない（複製は未マップの Frame として扱う）
-    if t == kura_abi.OBJ_FRAME || t == kura_abi.OBJ_PAGE_TABLE { c.w1 = 0 }
+    if t == kura_abi.OBJ_FRAME || t == kura_abi.OBJ_PAGE_TABLE { c.set_mapping(0, 0) }
     cte(dst).cap = c
     if !cdt.insert_child(src, dst) {
         cte(dst).cap = Cap.null()
@@ -244,10 +244,9 @@ pub fn move_cap(src: u64, dst: u64) -> u64 {
     if cte(src).cap.is_null() { return kura_abi.E_FAILED_LOOKUP }
     if !cte(dst).cap.is_null() { return kura_abi.E_DELETE_FIRST }
     if src == dst { return kura_abi.OK }
-    let c = cte(src).cap.dup()
+    let c = cte(src).take()
     cte(dst).cap = c
     cdt.replace(src, dst)
-    cte(src).cap = Cap.null()
     kura_abi.OK
 }
 
@@ -266,4 +265,4 @@ pub fn install(src: u64, dst: u64) -> bool {
     true
 }
 
-pub fn get_index(cn: &Cap, i: u64) -> Result[u64, u64] { cspace.index(cn, i) }
+pub fn get_index(cn: CapView, i: u64) -> Result[u64, u64] { cspace.index(cn, i) }

@@ -33,6 +33,8 @@ jobs:
           cargo test --release --test suite verify_ir
           python3 scripts/check_verify_ir.py
           python3 kura/verify/z3/check.py
+      - name: ケイパビリティを types.tsr の外で作れない・複製できないこと（LR-05）
+        run: TSR=target/release/tsr python3 kura/verify/lr05/check.py
       - name: p2p-core の試験
         working-directory: packages/p2p-core
         run: ../../target/release/tsr test

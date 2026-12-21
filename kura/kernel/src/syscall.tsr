@@ -66,7 +66,7 @@ fn fastpath_target(ci: u64, tp: u64, ep: u64, now: u64) -> u64 {
         Some(p) => if (r.priority as u64) < p { return 0 }
         None => {}
     }
-    if r.vspace_root.cap.typ() != kura_abi.OBJ_VSPACE || r.vspace_root.cap.w1 == 0 { return 0 }
+    if r.vspace_root.cap.typ() != kura_abi.OBJ_VSPACE || r.vspace_root.cap.word1() == 0 { return 0 }
     // 受信側が自分の予算か、借りる予算を持つこと
     let sc = if r.sched_context != 0 { r.sched_context } else { t.sched_context }
     if sc == 0 || sched.sc_available(sc, now) == 0 { return 0 }
@@ -197,11 +197,11 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
     match num {
         kura_abi.SYS_SEND | kura_abi.SYS_NBSEND | kura_abi.SYS_CALL => {
             let cptr = t.ctx[ipc.RDI]
-            let slot = match cspace.lookup(&t.cspace_root.cap, cptr) {
+            let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
                 Ok(s) => s
                 Err(e) => { t.ctx[ipc.RAX] = e; return true }
             }
-            let c = cte(slot).cap.dup()
+            let c = cte(slot).cap.view()
             match c.typ() {
                 kura_abi.OBJ_ENDPOINT => {
                     if !c.has(kura_abi.R_WRITE) {
@@ -219,7 +219,7 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
                     if num == kura_abi.SYS_CALL {
                         flags |= types.IPC_CALL
                         let fast = fastpath_target(ci, tp, c.obj(), now)
-                        ipc.send_op(tp, c.obj(), c.w1, flags, true, now)
+                        ipc.send_op(tp, c.obj(), c.word1(), flags, true, now)
                         if fast != 0 {
                             // fastpath：スケジューラを通さず受信側へ直接切り替える（このコアのキューにいて、より高い優先度がないとき）
                             let k = smp.sched_lock(ci)
@@ -233,7 +233,7 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
                             smp.sched_unlock(ci, k)
                         }
                     } else {
-                        ipc.send_op(tp, c.obj(), c.w1, flags, num == kura_abi.SYS_SEND, now)
+                        ipc.send_op(tp, c.obj(), c.word1(), flags, num == kura_abi.SYS_SEND, now)
                     }
                 }
                 kura_abi.OBJ_NOTIFICATION => {
@@ -241,7 +241,7 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
                         t.ctx[ipc.RAX] = deny(tp, 0, cptr)
                         return true
                     }
-                    ipc.signal_op(c.obj(), if c.w1 == 0 { 1 } else { c.w1 }, now)
+                    ipc.signal_op(c.obj(), if c.word1() == 0 { 1 } else { c.word1() }, now)
                     t.ctx[ipc.RAX] = kura_abi.OK
                 }
                 _ => {
@@ -321,7 +321,7 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
 /// ReplyRecv で返信する相手（R12 の Reply ケイパビリティが指す呼出し元。なければ 0）
 fn reply_caller(tp: u64) -> u64 {
     let t = tcb(tp)
-    match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.R12]) {
+    match cspace.lookup(t.cspace_root.cap.view(), t.ctx[ipc.R12]) {
         Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { types.reply(cte(s).cap.obj()).caller } else { 0 }
         Err(_) => 0
     }
@@ -331,7 +331,7 @@ fn reply_caller(tp: u64) -> u64 {
 fn do_reply(tp: u64, now: u64) -> Option[u64] {
     let t = tcb(tp)
     let rc = t.ctx[ipc.R12]
-    let slot = match cspace.lookup(&t.cspace_root.cap, rc) {
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), rc) {
         Ok(s) => s
         Err(e) => return Some(e)
     }
@@ -343,11 +343,11 @@ fn do_reply(tp: u64, now: u64) -> Option[u64] {
 fn do_recv(tp: u64, blocking: bool, now: u64) -> bool {
     let t = tcb(tp)
     let cptr = t.ctx[ipc.RDI]
-    let slot = match cspace.lookup(&t.cspace_root.cap, cptr) {
+    let slot = match cspace.lookup(t.cspace_root.cap.view(), cptr) {
         Ok(s) => s
         Err(e) => { t.ctx[ipc.RAX] = e; return true }
     }
-    let c = cte(slot).cap.dup()
+    let c = cte(slot).cap.view()
     if !c.has(kura_abi.R_READ) {
         t.ctx[ipc.RAX] = deny(tp, 0, cptr)
         return true
@@ -356,7 +356,7 @@ fn do_recv(tp: u64, blocking: bool, now: u64) -> bool {
         kura_abi.OBJ_ENDPOINT => {
             let rc = t.ctx[ipc.R12]
             let rpl = if rc == 0 { 0 } else {
-                match cspace.lookup(&t.cspace_root.cap, rc) {
+                match cspace.lookup(t.cspace_root.cap.view(), rc) {
                     Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { cte(s).cap.obj() } else { t.ctx[ipc.RAX] = kura_abi.E_INVALID_CAPABILITY; return true }
                     Err(e) => { t.ctx[ipc.RAX] = e; return true }
                 }
@@ -550,8 +550,8 @@ extern "C" fn kura_prepare_return() -> u64 {
         smp.sched_unlock(ci, k)
         let tp = c.current
         let t = tcb(tp)
-        let vs = &t.vspace_root.cap
-        if vs.typ() != kura_abi.OBJ_VSPACE || vs.w1 == 0 {
+        let vs = t.vspace_root.cap.view()
+        if vs.typ() != kura_abi.OBJ_VSPACE || vs.word1() == 0 {
             // アドレス空間のないスレッドは動かせない
             t.state = kura_abi.TS_INACTIVE
             c.current = 0

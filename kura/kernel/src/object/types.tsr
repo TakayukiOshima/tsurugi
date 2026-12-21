@@ -1,5 +1,8 @@
 //! カーネルオブジェクトとケイパビリティの配置（詳細設計書 3章）。
-//! ケイパビリティ（Cap）は複製できない型として表す：Copy を実装せず、複製は derive() という明示的な操作だけで作る（LR-05）。
+//! ケイパビリティ（Cap）は複製できない型として表す（LR-05）：Copy を実装せず、欄は非公開で、このモジュールの外では
+//! 作る（`new`・`null`）・権限を縮めた子を作る（`derive`）・スロットから取り出す（`Cte` の `take`）・決まった欄を
+//! 書き換える（マップ先・ウォーターマーク・ガード）ことしかできない。カーネルの中で中身を読むときは `view()` で
+//! 読取専用の写し（`CapView`）を作る。`CapView` は Copy だが Cap に戻す方法がないので、スロットには置けない。
 
 use kura_kernel.mm.phys
 use kura_abi
@@ -7,8 +10,28 @@ use kura_abi
 /// ケイパビリティ（16 バイト）。word0：63:59 種別、58:54 権限、53:48 size_bits、47:0 オブジェクトの物理アドレス
 @repr(C)
 pub struct Cap {
-    pub w0: u64
-    pub w1: u64
+    w0: u64
+    w1: u64
+}
+
+/// ケイパビリティの読取専用の写し（スロットには置けない。権限の判断と、オブジェクトの番地を得るためだけに使う）
+@derive(Clone, Copy)
+pub struct CapView {
+    w0: u64
+    w1: u64
+}
+
+impl CapView {
+    pub fn typ(&self) -> u64 { self.w0 >> 59 }
+    pub fn rights(&self) -> u64 { (self.w0 >> 54) & 31 }
+    pub fn size_bits(&self) -> u64 { (self.w0 >> 48) & 63 }
+    pub fn obj(&self) -> u64 { self.w0 & 0xFFFF_FFFF_FFFF }
+    pub fn is_null(&self) -> bool { self.typ() == kura_abi.OBJ_NULL }
+    pub fn has(&self, r: u64) -> bool { self.rights() & r == r }
+    /// word1（badge・ガード・ウォーターマーク・マップ先など、種別ごとの意味）
+    pub fn word1(&self) -> u64 { self.w1 }
+    pub fn mapped_asid(&self) -> u64 { self.w1 & 0xFFF }
+    pub fn mapped_vaddr(&self) -> u64 { self.w1 & !0xFFF }
 }
 
 impl Cap {
@@ -16,12 +39,15 @@ impl Cap {
     pub fn new(typ: u64, rights: u64, size_bits: u64, obj: u64, w1: u64) -> Cap {
         Cap { w0: (typ << 59) | ((rights & 31) << 54) | ((size_bits & 63) << 48) | (obj & 0xFFFF_FFFF_FFFF), w1: w1 }
     }
+    /// 読取専用の写し
+    pub fn view(&self) -> CapView { CapView { w0: self.w0, w1: self.w1 } }
     pub fn typ(&self) -> u64 { self.w0 >> 59 }
     pub fn rights(&self) -> u64 { (self.w0 >> 54) & 31 }
     pub fn size_bits(&self) -> u64 { (self.w0 >> 48) & 63 }
     pub fn obj(&self) -> u64 { self.w0 & 0xFFFF_FFFF_FFFF }
     pub fn is_null(&self) -> bool { self.typ() == kura_abi.OBJ_NULL }
     pub fn has(&self, r: u64) -> bool { self.rights() & r == r }
+    pub fn word1(&self) -> u64 { self.w1 }
     /// 権限を rights_mask で縮め、必要なら badge を付けた子を作る。権限は決して増えない（SR-01、SR-12）。
     /// badge 付きの親からは badge を変えられない（検証項目 cap_mint_rights）
     pub fn derive(&self, rights_mask: u64, badge: Option[u64]) -> Cap {
@@ -33,11 +59,17 @@ impl Cap {
         }
         Cap.new(self.typ(), self.rights() & rights_mask, self.size_bits(), self.obj(), w1)
     }
-    /// 同じ内容の複製を作る（移動・カーネル内の受け渡し専用。CDT 上は別の操作で関係づける）
-    pub fn dup(&self) -> Cap { Cap { w0: self.w0, w1: self.w1 } }
     /// Frame・PageTable：マップ先（63:12 仮想アドレス、11:0 ASID）
     pub fn mapped_asid(&self) -> u64 { self.w1 & 0xFFF }
     pub fn mapped_vaddr(&self) -> u64 { self.w1 & !0xFFF }
+    /// Frame・PageTable・VSpace：マップ先（または ASID）を書く。0 でマップなし
+    pub fn set_mapping(&mut self, vaddr: u64, asid: u64) { self.w1 = (vaddr & !0xFFF) | (asid & 0xFFF) }
+    /// PageTable：マップした段（size_bits の欄に置く）
+    pub fn set_table_level(&mut self, level: u64) { self.w0 = (self.w0 & !(63u64 << 48)) | ((level & 63) << 48) }
+    /// Untyped：ウォーターマーク（device の印は残す）
+    pub fn set_watermark(&mut self, wm: u64, device_bit: u64) { self.w1 = (self.w1 & device_bit) | (wm & 0xFFFF_FFFF_FFFF) }
+    /// CNode：ガード（起動時に root の CNode に付ける）
+    pub fn set_guard(&mut self, g: u64) { if self.typ() == kura_abi.OBJ_CNODE { self.w1 = g } }
 }
 
 /// スロット（CTE、32 バイト）。prev / next は CDT 上の前後の CTE の物理アドレスで、下位 5 ビットずつに CDT 上の深さを持つ
@@ -51,6 +83,15 @@ pub struct Cte {
 pub fn cte(pa: u64) -> &'static mut Cte {
     // SAFETY: pa は CNode のスロット・TCB 内のスロット・カーネルの固定スロットのいずれかの先頭（32 バイト境界）
     unsafe { phys.at[Cte](pa) }
+}
+
+impl Cte {
+    /// 中身を取り出してスロットを空にする（移す。複製はしない）
+    pub fn take(&mut self) -> Cap {
+        let c = Cap { w0: self.cap.w0, w1: self.cap.w1 }
+        self.cap = Cap.null()
+        c
+    }
 }
 
 pub fn cte_pa(c: &Cte) -> u64 { phys.pa_of(c as *const Cte as u64) }
@@ -212,7 +253,7 @@ fn embedded_ctes_are_32_byte_aligned() {
 fn derive_never_adds_rights() {
     let c = Cap.new(kura_abi.OBJ_ENDPOINT, kura_abi.R_READ | kura_abi.R_WRITE, 0, 0x1000, 0)
     let d = c.derive(kura_abi.R_ALL, Some(7))
-    assert(d.rights() == kura_abi.R_READ | kura_abi.R_WRITE && d.w1 == 7)
+    assert(d.rights() == kura_abi.R_READ | kura_abi.R_WRITE && d.word1() == 7)
     let e = d.derive(kura_abi.R_WRITE, Some(9))
-    assert(e.rights() == kura_abi.R_WRITE && e.w1 == 7)
+    assert(e.rights() == kura_abi.R_WRITE && e.word1() == 7)
 }

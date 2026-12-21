@@ -42,6 +42,8 @@ R_X86_64_RELATIVE = 8
 GNU_PROPERTY_X86_FEATURE_1_AND = 0xC0000002
 FEATURE_IBT = 1
 FEATURE_SHSTK = 2
+# 位置独立な実行形式（PIE）では絶対アドレスは再配置（relative_targets）で作るので、命令の即値は関数のアドレスにならない
+ET_DYN = 3
 SHSTK_OPS = ("incssp", "rstorssp", "saveprevssp", "wrss", "wruss", "setssbsy", "clrssbsy")
 
 
@@ -50,6 +52,7 @@ class Elf:
         self.d = data
         if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
             raise ValueError("not an ELF64 little-endian file")
+        self.etype = struct.unpack_from("<H", data, 16)[0]
         (self.entry, phoff, shoff) = struct.unpack_from("<QQQ", data, 24)
         (phentsize, phnum, shentsize, shnum, shstrndx) = struct.unpack_from("<HHHHH", data, 54)
         self.phdrs = []
@@ -167,11 +170,14 @@ def lea_targets(lines, funcs):
 
 
 def immediate_targets(lines, funcs):
-    """位置独立でないコードは関数のアドレスを即値で作る（`mov $0x401230,%eax` など）"""
+    """位置独立でないコードは関数のアドレスを即値で作る（`mov $0x401230,%eax` など）。
+    アドレスを値として作れるのは mov・movabs・push の即値だけなので、ほかの命令（test・imul・and など）の即値は
+    たまたま関数の先頭と同じ値でも数えない（例：CR0 の WP ビット 0x10000、1 日の秒数 0x15180）"""
     out = []
     pat = re.compile(r"\$0x([0-9a-f]+)")
+    op = re.compile(r"^\s*[0-9a-f]+:\s+(mov[a-z]*|push[a-z]*)\s")
     for l in lines:
-        if "$0x" not in l:
+        if "$0x" not in l or not op.match(l):
             continue
         for m in pat.finditer(l):
             v = int(m.group(1), 16)
@@ -220,7 +226,7 @@ def check(path, quiet=False, shstk=False):
     lines = objdump_lines(path)
     if shstk:
         errors += shstk_errors(lines)
-    targets = [(e.entry, "entry point")] + e.relative_targets() + e.data_pointer_targets(syms) + lea_targets(lines, funcs) + immediate_targets(lines, funcs)
+    targets = [(e.entry, "entry point")] + e.relative_targets() + e.data_pointer_targets(syms) + lea_targets(lines, funcs) + (immediate_targets(lines, funcs) if e.etype != ET_DYN else [])
     seen = set()
     for addr, why in targets:
         if addr in seen:

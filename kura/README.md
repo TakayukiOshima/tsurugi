@@ -176,7 +176,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
 | SR-12 | ○ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査、Coq で CDT の操作（insert_child・unlink・revoke）の正しさと IPC の fastpath（Call と ReplyRecv）と slowpath の一致を上限なしで証明（`verify/`、`scripts/check_proofs.py`、CI の `proofs`）。Coq のモデルは手で写したもの |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
-| LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
+| LR-05 | ○ | Cap は Copy を持たない型で、欄は `object/types.tsr` の外から読み書きできない。派生は `derive()`（権限を縮める）だけで、カーネルの中で中身を読むときは読取専用の写し `CapView`（Cap に戻せず、スロットに置けない）、スロット間の移動は `Cte.take()`（元を空にする）を使う。書き換えはマップ先・ウォーターマーク・CNode のガード・ページ表の段のための決まった操作だけ。複製の `dup()` はない。違反（語から作る・語を書き換える・値で取り出して複製する・移したものを使う・`CapView` をスロットに置く）がコンパイルで止まることを `verify/lr05/check.py`（CI）で確かめる |
 | LR-08 | ○ | async/await と `std.task`（Future・Task・TaskGroup による構造化並行・CancelToken・Supervisor。スレッドの上で動く） |
 | LR-11 | ○ | 再現可能ビルド：`scripts/check_repro.py` が深さの違う 2 つのディレクトリ・別の TZ・LANG・SOURCE_DATE_EPOCH・umask で全パッケージを作り、成果物をビット単位で比べる（CI は `--quick`） |
 | LR-10 | × | AArch64・RISC-V |
