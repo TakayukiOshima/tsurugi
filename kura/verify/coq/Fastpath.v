@@ -202,3 +202,27 @@ Proof.
       * apply remove_first_perm. exact Hin_t.
   - fold s. split; [exact Hsinv |]. split; [exact Hsinv |]. split; [reflexivity | apply Permutation_refl].
 Qed.
+
+(* ReplyRecv の fastpath（kernel/src/syscall.tsr の SYS_REPLY_RECV）：
+   - どちらの道も同じ ipc.reply_op と受信（do_recv）を行う。reply_op は呼出し元 c を起こし、その優先度の
+     キューの末尾に入れる（sched.make_ready → enqueue_nl）。サーバが受信待ちに入れば current から外れる。
+   - slowpath：kura_prepare_return が pick_next で次に走るスレッドを選ぶ。
+   - fastpath：c の優先度がキューの最高優先度以上なら、c を取り出して直接 current にする。
+   サーバが受信待ちに入らない（メッセージが届いていた）ときは、どちらの道もサーバが走り続ける。
+   受信待ちに入ったときの形は Call の fastpath と同じ（キューの末尾に入れたスレッドを直接選ぶか、
+   スケジューラが選ぶか）なので、同じ定義と定理がそのまま当てはまる。 *)
+
+Definition replyrecv_slowpath (srv : thread) (q : list thread) (c : thread) : state := slowpath srv q c.
+Definition replyrecv_fastpath (srv : thread) (q : list thread) (c : thread) : state := fastpath srv q c.
+
+Theorem replyrecv_fastpath_equiv_strict : forall srv q c,
+  (forall t, In t q -> prio t < prio c) ->
+  replyrecv_fastpath srv q c = replyrecv_slowpath srv q c.
+Proof. intros srv q c H. unfold replyrecv_fastpath, replyrecv_slowpath. apply fastpath_equiv_strict. exact H. Qed.
+
+Theorem replyrecv_fastpath_equiv : forall srv q c,
+  let f := replyrecv_fastpath srv q c in
+  let s := replyrecv_slowpath srv q c in
+  sched_inv f /\ sched_inv s /\ prio (fst f) = prio (fst s)
+  /\ Permutation (fst f :: snd f) (fst s :: snd s).
+Proof. intros srv q c. unfold replyrecv_fastpath, replyrecv_slowpath. apply fastpath_equiv. Qed.

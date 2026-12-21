@@ -102,9 +102,12 @@ pub static mut BKL_WAIT: [64]u64 = [0; 64]
 pub static mut FAST_SYSCALLS: [64]u64 = [0; 64]
 pub static mut EXCL_ACQUIRES: [64]u64 = [0; 64]
 pub static mut FINE_CONTENDED: [64]u64 = [0; 64]
+/// IPC の fastpath（スケジューラを通さずに相手へ切り替えた回数）：Call と ReplyRecv
+pub static mut FAST_CALLS: [64]u64 = [0; 64]
+pub static mut FAST_REPLY_RECVS: [64]u64 = [0; 64]
 
 /// 統計の合計（which：0 fast path の syscall、1 カーネルのロックを取った回数、2 待たされた回数、3 待った刻み、4 排他で取った回数、
-/// 5 細かいロック（オブジェクト・実行キュー）で待たされた回数）
+/// 5 細かいロック（オブジェクト・実行キュー）で待たされた回数、6 Call の fastpath、7 ReplyRecv の fastpath）
 pub fn stat(which: u64) -> u64 {
     let mut sum: u64 = 0
     let mut i: u64 = 0
@@ -118,6 +121,8 @@ pub fn stat(which: u64) -> u64 {
                 3 => load64(&BKL_WAIT[i as usize] as *const u64)
                 4 => load64(&EXCL_ACQUIRES[i as usize] as *const u64)
                 5 => load64(&FINE_CONTENDED[i as usize] as *const u64)
+                6 => load64(&FAST_CALLS[i as usize] as *const u64)
+                7 => load64(&FAST_REPLY_RECVS[i as usize] as *const u64)
                 _ => 0
             }
         }
@@ -158,6 +163,14 @@ pub fn sync_pending(me: u64) -> bool {
 }
 
 /// fast path の syscall を数える（このコアの欄）
+/// IPC の fastpath を通った（reply_recv なら ReplyRecv、そうでなければ Call）
+pub fn count_ipc_fast(me: u64, reply_recv: bool) {
+    // SAFETY: このコアだけが書く
+    unsafe {
+        if reply_recv { FAST_REPLY_RECVS[(me & 63) as usize] += 1 } else { FAST_CALLS[(me & 63) as usize] += 1 }
+    }
+}
+
 pub fn count_fast(me: u64) {
     // SAFETY: このコアだけが書く
     unsafe { FAST_SYSCALLS[(me & 63) as usize] += 1 }

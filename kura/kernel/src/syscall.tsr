@@ -228,6 +228,7 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
                             if f.in_ready != 0 && f.affinity as u64 == ci && f.priority as u64 >= top {
                                 sched.dequeue_nl(fast)
                                 sched.core(ci).current = fast
+                                smp.count_ipc_fast(ci, false)
                             }
                             smp.sched_unlock(ci, k)
                         }
@@ -264,6 +265,8 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
             }
         }
         kura_abi.SYS_REPLY_RECV => {
+            // 返信する相手（fastpath で切り替える先の候補）
+            let caller = reply_caller(tp)
             match do_reply(tp, now) {
                 Some(_) => {}
                 None => return false
@@ -271,6 +274,19 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
             // 返信は済んだので、受信だけを排他でやり直す
             if !do_recv(tp, true, now) {
                 if upgrade_for(ci, tp) { let _ = do_recv(tp, true, now) }
+            }
+            // fastpath（5.3）：サーバが受信待ちに入り、返信で起きた呼出し元がこのコアのキューにいて、より高い優先度が
+            // 待っていなければ、スケジューラを通さず呼出し元へ直接切り替える（Call の fastpath と同じ形。verify/coq/Fastpath.v）
+            if caller != 0 && tcb(tp).state != kura_abi.TS_READY {
+                let k = smp.sched_lock(ci)
+                let f = tcb(caller)
+                let top = match sched.highest_priority(ci) { Some(p) => p, None => 0 }
+                if f.in_ready != 0 && f.state == kura_abi.TS_READY && f.affinity as u64 == ci && f.priority as u64 >= top {
+                    sched.dequeue_nl(caller)
+                    sched.core(ci).current = caller
+                    smp.count_ipc_fast(ci, true)
+                }
+                smp.sched_unlock(ci, k)
             }
         }
         kura_abi.SYS_YIELD => {
@@ -300,6 +316,15 @@ fn syscall_body(ci: u64, now: u64, tp: u64, num: u64) -> bool {
         }
     }
     true
+}
+
+/// ReplyRecv で返信する相手（R12 の Reply ケイパビリティが指す呼出し元。なければ 0）
+fn reply_caller(tp: u64) -> u64 {
+    let t = tcb(tp)
+    match cspace.lookup(&t.cspace_root.cap, t.ctx[ipc.R12]) {
+        Ok(s) => if cte(s).cap.typ() == kura_abi.OBJ_REPLY { types.reply(cte(s).cap.obj()).caller } else { 0 }
+        Err(_) => 0
+    }
 }
 
 /// Reply（None なら排他が要る。何も変えていない）

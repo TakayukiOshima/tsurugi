@@ -125,7 +125,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-24 | 書込み領域 /tmp | 合格（作る・ページをまたいで書く・穴は 0・読み直す・消すと FailedLookup。読むだけの権では作れず書けない（PermissionDenied）、/srv/www は書くために開けない（IllegalOperation）、/tmp の権で /srv/www へは出られない、1 ファイル 256 KiB を超えると NotEnoughMemory） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`）。ローダ自身も、署名のない・登録していない鍵の・改ざんしたものはファームウェアが実行しない（`secureboot`） |
-| T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しと fastpath を通る）。1 往復 約 5〜6.5 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
+| T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しを通り、Call と ReplyRecv の両方の fastpath を通る（`SYS_DEBUG_LOCKSTAT` の 6・7 で数え、9 割以上を求める。いまは 20,000 往復すべて））。1 往復 約 5〜14 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
 | T-11 | タイムアウト 10 ms の Recv | 合格（約 10.5 ms で Timeout） |
 | KPTI | 起動時の自己検査 | 合格（root の VSpace のユーザ用の表に、カーネル本体と物理メモリの写像がなく、トランポリンだけがある） |
 | IOMMU | IOSpace への Frame の登録 | 合格（登録できる。同じケイパビリティの二重登録は IllegalOperation、同じ IOVA は DeleteFirst、境界違反は Alignment、登録中は CPU 用に写せない、読取専用のケイパビリティで RW は PermissionDenied、消すと外れて同じ IOVA に登録し直せる） |
@@ -173,7 +173,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
 | SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
-| SR-12 | ○ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査、Coq で CDT の操作（insert_child・unlink・revoke）の正しさと IPC の fastpath と slowpath の一致を上限なしで証明（`verify/`、`scripts/check_proofs.py`、CI の `proofs`）。Coq のモデルは手で写したもの |
+| SR-12 | ○ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査、Coq で CDT の操作（insert_child・unlink・revoke）の正しさと IPC の fastpath（Call と ReplyRecv）と slowpath の一致を上限なしで証明（`verify/`、`scripts/check_proofs.py`、CI の `proofs`）。Coq のモデルは手で写したもの |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
 | LR-05 | △ | Cap は Copy を持たない型で、派生は `derive()` だけ。カーネル内の受け渡し用 `dup()` は残る |
 | LR-08 | ○ | async/await と `std.task`（Future・Task・TaskGroup による構造化並行・CancelToken・Supervisor。スレッドの上で動く） |
@@ -456,7 +456,6 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 | 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
 | サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト） | 試作版の簡略化 |
 | 鍵管理の Sign | 署名 | 鍵ごとの Ed25519（RFC 8032）。公開鍵は KEYS_PUBLIC で渡し、HMAC-SHA256 は別の鍵で KEYS_MAC として残す | 鍵は起動ごとに RDRAND から作る（永続化は今後） |
-| fastpath | Call / ReplyRecv | Call のみ（ReplyRecv は通常経路） | 試作版の簡略化 |
 
 ## 今後の作業
 

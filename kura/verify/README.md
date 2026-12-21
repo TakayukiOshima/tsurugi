@@ -44,6 +44,6 @@ java -cp tla2tools.jar tlc2.TLC -workers 4 KuraCap
 | ファイル | 対象（kura/kernel/src） | 性質 |
 |---|---|---|
 | `coq/Cdt.v` | `object/cdt.tsr`・`object/cnode.tsr` の `revoke` | CDT を深さ優先順の（CTE, 深さ）の列として、任意の長さで：insert_child・unlink（子なし）・revoke が正しい形（先頭の深さ 0、各深さは直前 + 1 以下）を保つ。insert_child の後に親は子を持つ。revoke の後に対象は子を持たず、取り除くのは子孫（直後の深さが大きい連なり）だけで、前後の CTE は残る。revoke は二度しても同じ。子孫の子孫は子孫 |
-| `coq/Fastpath.v` | `syscall.tsr` の SYS_CALL の fastpath（`fastpath_target` と直後の切り替え）・`sched/sched.tsr` の `enqueue_nl`・`pick_next` | fastpath_equiv：両方の道は同じ `ipc.send_op` を呼ぶため、違い得るのは実行キューと次に走るスレッドだけ。受信側より優先度が高いか等しいスレッドが待っていなければ二つの道の結果は完全に一致し、そうでなくても fastpath の選択はスケジューラの不変条件（走るスレッドの優先度 ≥ 待っているすべての優先度）を満たし、走るスレッドの優先度と「走る＋待つ」スレッドの集まりは slowpath と同じ |
+| `coq/Fastpath.v` | `syscall.tsr` の SYS_CALL の fastpath（`fastpath_target` と直後の切り替え）と SYS_REPLY_RECV の fastpath（返信で起きた呼出し元への切り替え）・`sched/sched.tsr` の `enqueue_nl`・`pick_next` | ReplyRecv も同じ形（キューの末尾に入れたスレッドを直接選ぶか、スケジューラが選ぶか）なので、replyrecv_fastpath_equiv・replyrecv_fastpath_equiv_strict が同じ性質を示す。fastpath_equiv：両方の道は同じ `ipc.send_op` を呼ぶため、違い得るのは実行キューと次に走るスレッドだけ。受信側より優先度が高いか等しいスレッドが待っていなければ二つの道の結果は完全に一致し、そうでなくても fastpath の選択はスケジューラの不変条件（走るスレッドの優先度 ≥ 待っているすべての優先度）を満たし、走るスレッドの優先度と「走る＋待つ」スレッドの集まりは slowpath と同じ |
 
 Isabelle/HOL は使っていません（同じ性質を Coq で証明しています）。

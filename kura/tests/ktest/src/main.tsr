@@ -603,6 +603,9 @@ extern "C" fn _start(info: u64) -> ! {
     let first = sys.call(ep3, 1, 2, [41, 0, 0, 0])
     let ub = sys.call_caps(sc2, kura_abi.L_SC_BIND, 1, [1, 0, 0, 0], &[et]).err()
     let rounds: u64 = 20000
+    // fastpath を通った回数（6 Call、7 ReplyRecv。全コアの合計）
+    let fc0 = sys.lock_stat(6)
+    let fr0 = sys.lock_stat(7)
     let c0 = sys.rdtsc()
     let mut k: u64 = 0
     let mut good = first.mr(0) == 42 && ub == kura_abi.OK
@@ -623,6 +626,8 @@ extern "C" fn _start(info: u64) -> ! {
         k += 1
     }
     let cyc = (sys.rdtsc() - c0) / rounds
+    let fcalls = sys.lock_stat(6) - fc0
+    let freplies = sys.lock_stat(7) - fr0
     io.puts("KTEST: T-10 first=")
     io.dec(first.mr(0))
     io.puts(" err=")
@@ -635,7 +640,15 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(" cycles")
     if cyc > 1000 { io.puts(" (PR-01 target 1000 cycles is for x86-64 hardware; this run is QEMU TCG emulation)") }
     io.puts("\n")
-    result("T-10", good, "20000 Call/ReplyRecv round trips correct")
+    io.puts("KTEST: T-10 fastpath: Call ")
+    io.dec(fcalls)
+    io.puts(", ReplyRecv ")
+    io.dec(freplies)
+    io.puts(" of ")
+    io.dec(rounds)
+    io.puts("\n")
+    // タイマの割込みなどで通常経路になる往復があるので、9 割以上を求める
+    result("T-10", good && fcalls * 10 >= rounds * 9 && freplies * 10 >= rounds * 9, "20000 Call/ReplyRecv round trips correct, both directions take the fastpath")
 
     // T-15：止めたスレッドの文脈をすべて読む・書く（Linux のシグナル）。動いているスレッドには断り、カーネルの番地・
     // 変えてはいけないフラグ・MXCSR の予約ビットは書かせない

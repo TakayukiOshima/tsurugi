@@ -25,6 +25,7 @@ COQ_THEOREMS = [
     ("Cdt", "revoke_complete"), ("Cdt", "revoke_removes_only_descendants"),
     ("Cdt", "revoke_idempotent"), ("Cdt", "descendants_closed"),
     ("Fastpath", "fastpath_equiv_strict"), ("Fastpath", "fastpath_equiv"),
+    ("Fastpath", "replyrecv_fastpath_equiv_strict"), ("Fastpath", "replyrecv_fastpath_equiv"),
 ]
 # Lean で許す公理（Lean の標準のもの。sorryAx は不可）
 LEAN_AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
