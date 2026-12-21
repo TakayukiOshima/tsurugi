@@ -10,6 +10,7 @@
   rank     ノード評価（計測・集計委員の合意・スコアの確定）
   busy     ビルドの間もノードが止まらない（新しいノードとの接続、状態を見る命令、後に回した指示）
   voice    音声入力（CHAT-07）：WAV を文字にして AI シェルの指示にする（Whisper のモデルがあるときだけ）
+  speech   音声出力（CHAT-07）：/say と応答の読み上げ（/speak on）。基準実装と同じ波形になる（VITS のモデルがあるときだけ）
   lan      LAN 内の自動検出：--peer なしで、UDP の同報で互いを見つけて接続する（ほかのシナリオでは使わない）
 
 使い方: python3 tests/e2e.py [シナリオ名 ...]
@@ -20,7 +21,8 @@ import json, os, re, subprocess, sys, tempfile, threading, time, queue, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 ROOT = os.path.dirname(os.path.dirname(APP))
-EXE = os.path.join(APP, "target", "debug", "tsumugi")
+# TSUMUGI_EXE でリリースビルドなどを指定できる（音声の合成・認識はデバッグビルドでは 10 倍ほど遅い）
+EXE = os.environ.get("TSUMUGI_EXE") or os.path.join(APP, "target", "debug", "tsumugi")
 TSR = os.path.join(ROOT, "target", "release", "tsr")
 SDK = os.path.join(ROOT, "packages")
 
@@ -465,7 +467,68 @@ def scenario_voice(tmp):
     assert outs[0] == outs[1] and outs[0].startswith("[voice] He hoped there would be stew for dinner"), outs
 
 
-SCENARIOS = {"lan": scenario_lan, "busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank, "voice": scenario_voice}
+
+def scenario_speech(tmp):
+    """音声出力（CHAT-07）：/say で文を読み上げ、/speak on で AI シェルの答えを読み上げる。
+    VITS のモデル（TSUMUGI_TTS_DIR。Hugging Face の facebook/mms-tts-eng など）が要る。なければ飛ばす。
+    numpy の基準実装（tests/speech_ref.py）と同じ波形になること、TSUMUGI_WHISPER_DIR があれば
+    Whisper で文字に戻して同じ文になることも確かめる"""
+    model = os.environ.get("TSUMUGI_TTS_DIR")
+    if not model or not os.path.exists(os.path.join(model, "config.json")):
+        print("skip speech (TSUMUGI_TTS_DIR not set)")
+        return
+    whisper = os.environ.get("TSUMUGI_WHISPER_DIR")
+    sc = os.path.join(tmp, "script.txt")
+    write_script(sc, [("weather", "SAY It will be sunny tomorrow.")])
+    home = os.path.join(tmp, "a")
+    played = os.path.join(tmp, "played.wav")
+    # 鳴らす代わりに複写する
+    a = Node("alice", home, sc, extra_env={"TSUMUGI_PLAY": "cp {out} %s" % played})
+    stew = "He hoped there would be stew for dinner."
+    try:
+        # モデルを取り込む前は使えない
+        a.ask("/say hello", r"\[err\] 音声合成モデルがありません")
+        a.ask("/speak on", r"\[err\] 音声合成モデルがありません")
+        r = subprocess.run([EXE, "speech", "import", model, "--home", home], capture_output=True, text=True)
+        assert r.returncode == 0 and "[speech] 音声合成モデルを取り込みました" in r.stdout, r.stdout + r.stderr
+        a.ask("/say %s" % stew, r"\[speech\] 「he hoped there would be stew for dinner」", 300)
+        deadline = time.time() + 30
+        while not os.path.exists(played) and time.time() < deadline:
+            time.sleep(0.2)
+        assert os.path.exists(played), "the player was not run"
+        ref = subprocess.run([sys.executable, os.path.join(HERE, "speech_ref.py"), model, stew, "tsumugi", "--compare", played], capture_output=True, text=True, timeout=600)
+        assert ref.returncode == 0 and ref.stdout.strip().endswith("ok"), ref.stdout + ref.stderr
+        stew_wav = os.path.join(tmp, "stew.wav")
+        shutil.copy(played, stew_wav)
+        os.remove(played)
+        # 応答の読み上げ
+        a.ask("/speak on", r"\[speech\] 応答の読み上げ: on")
+        a.ask("what is the weather tomorrow", r"\[chat\] It will be sunny tomorrow\.", 120)
+        a.expect(r"\[speech\] 「it will be sunny tomorrow」", 300)
+        deadline = time.time() + 30
+        while not os.path.exists(played) and time.time() < deadline:
+            time.sleep(0.2)
+        assert os.path.exists(played), "the answer was not spoken"
+        # 語彙にない文字（この英語のモデルでは日本語）だけの文
+        a.ask("/say こんにちは", r"\[err\] .*speech-nothing-to-say")
+        a.ask("/speak off", r"\[speech\] 応答の読み上げ: off")
+    finally:
+        a.close()
+    if whisper:
+        for wav, want in ((stew_wav, "He hoped there would be stew for dinner"), (played, "It will be sunny tomorrow")):
+            r = subprocess.run([EXE, "voice", "transcribe", wav, "--lang", "en", "--model", whisper, "--home", home], capture_output=True, text=True)
+            assert r.returncode == 0 and r.stdout.startswith("[voice] " + want), r.stdout + r.stderr
+    # コマンドから直接（スレッドの数によらず同じ波形になる。--speed で速さを変えられる）
+    outs = []
+    for n in ("1", "4"):
+        out = os.path.join(tmp, "say%s.wav" % n)
+        r = subprocess.run([EXE, "speech", "say", "Hello, world!", "--speed", "1.5", "--out", out, "--home", home], capture_output=True, text=True, env=dict(os.environ, TSUMUGI_THREADS=n))
+        assert r.returncode == 0 and "[speech] 「hello world」" in r.stdout, r.stdout + r.stderr
+        outs.append(open(out, "rb").read())
+    assert outs[0] == outs[1], "the waveform depends on the thread count"
+
+
+SCENARIOS = {"lan": scenario_lan, "busy": scenario_busy, "apps": scenario_apps, "edit": scenario_edit, "dist": scenario_dist, "core": scenario_core, "peerinfo": scenario_peerinfo, "rank": scenario_rank, "voice": scenario_voice, "speech": scenario_speech}
 
 
 def main():

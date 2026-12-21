@@ -247,7 +247,7 @@ pub fn log_mel(samples: &[]f32, n_mels: usize) -> Vec[f32] {
 // ---------------- 並列化と基本の演算 ----------------
 
 /// 0..total を区間に分け、各区間の結果をつなげる（区間の分け方によらず結果は同じ）
-fn par_chunks[F: Fn(usize, usize) -> Vec[f32] + Share](total: usize, f: &F) -> Vec[f32] {
+pub fn par_chunks[F: Fn(usize, usize) -> Vec[f32] + Share](total: usize, f: &F) -> Vec[f32] {
     let n = threads()
     if n <= 1 || total < 2 { return f(0, total) }
     let n = if n > total { total } else { n }
@@ -272,7 +272,7 @@ fn par_chunks[F: Fn(usize, usize) -> Vec[f32] + Share](total: usize, f: &F) -> V
 }
 
 /// 重みの 1 行と、続いて並ぶ 4 つの入力（x の xo、xo + n、xo + 2n、xo + 3n から）の内積
-fn dot4(w: &[]f32, wo: usize, x: &[]f32, xo: usize, n: usize) -> (f32, f32, f32, f32) {
+pub fn dot4(w: &[]f32, wo: usize, x: &[]f32, xo: usize, n: usize) -> (f32, f32, f32, f32) {
     // 範囲は最初に 1 回だけ確かめる（内側のループで添字ごとに確かめないので、ベクトル化される）
     assert(wo + n <= w.len() && xo + 4 * n <= x.len(), "dot4 out of range")
     let mut a0 = 0.0f32; let mut a1 = 0.0f32; let mut b0 = 0.0f32; let mut b1 = 0.0f32
@@ -312,7 +312,7 @@ pub fn exp_f32(x: f32) -> f32 {
 }
 
 /// 長さ n の内積（範囲は最初に確かめる）
-fn dot_u(a: &[]f32, ao: usize, b: &[]f32, bo: usize, n: usize) -> f32 {
+pub fn dot_u(a: &[]f32, ao: usize, b: &[]f32, bo: usize, n: usize) -> f32 {
     assert(ao + n <= a.len() && bo + n <= b.len(), "dot out of range")
     let mut s0 = 0.0f32; let mut s1 = 0.0f32; let mut s2 = 0.0f32; let mut s3 = 0.0f32
     // SAFETY: 上の assert で a[ao..ao + n] と b[bo..bo + n] が範囲内であることを確かめた
@@ -364,7 +364,7 @@ pub struct Dense {
 }
 
 impl Dense {
-    fn load(ws: &Weights, name: &str, rows: usize, cols: usize, bias: bool) -> Result[Dense, Error] {
+    pub fn load(ws: &Weights, name: &str, rows: usize, cols: usize, bias: bool) -> Result[Dense, Error] {
         let (shape, w) = ws.read(format("{}.weight", name).as_str())?
         let mut count = 1usize
         for d in shape.iter() { count = count * *d }
@@ -972,7 +972,7 @@ pub fn record(secs: u64, out: &str) -> Result[(), Error] {
 
 // ---------------- 試験 ----------------
 
-fn wav16(samples: &Vec[i16], rate: u32, channels: u16) -> Vec[u8] {
+pub fn wav16(samples: &Vec[i16], rate: u32, channels: u16) -> Vec[u8] {
     let mut b = Vec.new()
     let data = (samples.len() * 2) as u32
     let put = |b: &mut Vec[u8], v: u32, n: usize| { let mut i = 0usize; while i < n { b.push(((v >> (8 * i as u32)) & 255u32) as u8); i += 1 } }
