@@ -596,7 +596,7 @@ impl<'a> Tr<'a> {
             }
             ConstKind::Value(cv) => Self::const_bytes(cv, &ty),
             ConstKind::StaticAddr(d) => Err(format!("reads static {}", self.tcx.def_path(*d))),
-            ConstKind::Str(_) | ConstKind::ByteStr(_) => Err("string constants are not supported".into()),
+            ConstKind::Str(_) | ConstKind::ByteStr(_) | ConstKind::Loc(_) => Err("string constants are not supported".into()),
             ConstKind::Float(_) => Err("floating point is not supported".into()),
             ConstKind::Closure(..) => Err("closures are not supported".into()),
             ConstKind::Comptime(..) | ConstKind::Param(_) => Err("comptime values are not supported".into()),

@@ -716,6 +716,9 @@ impl<'a> Interp<'a> {
             let k = crate::mir::resolve_param_const(&f.substs, *i, &ty);
             return self.constant(f, &Constant { kind: k, ty }, span);
         }
+        if let ConstKind::Loc(sp) = &c.kind {
+            return self.constant(f, &Constant { kind: ConstKind::Str(self.tcx.loc_str(*sp).into()), ty }, span);
+        }
         let lay = self.layout(&ty);
         let n = lay.size as usize;
         Ok(match &c.kind {
@@ -737,7 +740,7 @@ impl<'a> Interp<'a> {
             }
             ConstKind::Bool(b) => Bytes::from_u128(*b as u128, 1),
             ConstKind::Char(ch) => Bytes::from_u128(*ch as u128, 4),
-            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) => Bytes::default(),
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) | ConstKind::Loc(_) => Bytes::default(),
             ConstKind::Str(s) => {
                 let a = self.static_str(s.as_bytes())?;
                 self.fat(Ptr { alloc: Some(a), off: 0 }, s.len() as u64)

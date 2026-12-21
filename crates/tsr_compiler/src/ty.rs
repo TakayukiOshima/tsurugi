@@ -7,8 +7,92 @@ use std::rc::Rc;
 pub const AUTO_SEND: u8 = 1;
 pub const AUTO_SHARE: u8 = 2;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);
+
+/// DefId を書き出すときの表（増分コンパイルのキャッシュ。§15.4.1）。表を使う間は、DefId をその本体で
+/// 現れた順の番号で書き、本体ごとに番号 → 定義の安定な番号の表を添える。読むときは、今回のビルドの
+/// DefId に付け直す。関数を足して DefId がずれても、キャッシュを使い回せる
+pub mod def_table {
+    use super::DefId;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    enum Mode {
+        Off,
+        Write(HashMap<DefId, u32>, Vec<DefId>),
+        Read(Vec<DefId>),
+    }
+
+    thread_local! {
+        static M: RefCell<Mode> = const { RefCell::new(Mode::Off) };
+    }
+
+    /// f の中で書いた DefId を、現れた順に返す
+    pub fn write_scope<R>(f: impl FnOnce() -> R) -> (R, Vec<DefId>) {
+        let old = M.with(|m| std::mem::replace(&mut *m.borrow_mut(), Mode::Write(HashMap::new(), vec![])));
+        let r = f();
+        let t = M.with(|m| match std::mem::replace(&mut *m.borrow_mut(), old) {
+            Mode::Write(_, v) => v,
+            _ => vec![],
+        });
+        (r, t)
+    }
+
+    /// 書いたときの表（番号 → 今回の DefId）で読む
+    pub fn read_scope<R>(table: Vec<DefId>, f: impl FnOnce() -> R) -> R {
+        let old = M.with(|m| std::mem::replace(&mut *m.borrow_mut(), Mode::Read(table)));
+        let r = f();
+        M.with(|m| *m.borrow_mut() = old);
+        r
+    }
+
+    impl serde::Serialize for DefId {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let v = M.with(|m| match &mut *m.borrow_mut() {
+                Mode::Write(map, v) => {
+                    let n = map.len() as u32;
+                    *map.entry(*self).or_insert_with(|| {
+                        v.push(*self);
+                        n
+                    })
+                }
+                _ => self.0,
+            });
+            s.serialize_u32(v)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for DefId {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<DefId, D::Error> {
+            let v = <u32 as serde::Deserialize>::deserialize(d)?;
+            M.with(|m| match &*m.borrow() {
+                Mode::Read(t) => t.get(v as usize).copied().ok_or_else(|| serde::de::Error::custom("bad def index")),
+                _ => Ok(DefId(v)),
+            })
+        }
+    }
+
+    thread_local! {
+        static NAMES: RefCell<Option<std::rc::Rc<Vec<[u8; 16]>>>> = const { RefCell::new(None) };
+    }
+
+    /// f の中では、型の Debug 表示が定義を安定な番号で表す（記号名のハッシュに使う）
+    pub fn with_stable_names<R>(ids: std::rc::Rc<Vec<[u8; 16]>>, f: impl FnOnce() -> R) -> R {
+        let old = NAMES.with(|n| n.borrow_mut().replace(ids));
+        let r = f();
+        NAMES.with(|n| *n.borrow_mut() = old);
+        r
+    }
+
+    /// 型の Debug 表示での定義の名前
+    pub fn debug_name(d: DefId) -> String {
+        NAMES.with(|n| match n.borrow().as_ref().and_then(|v| v.get(d.0 as usize)) {
+            Some(h) => format!("#{:016x}", u64::from_le_bytes(h[..8].try_into().unwrap())),
+            None => format!("#{}", d.0),
+        })
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntTy {
@@ -1228,6 +1312,6 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
 
 impl fmt::Debug for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self, &Show { name: &|d| format!("#{}", d.0), lits: &|_, _, _| None })
+        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None })
     }
 }

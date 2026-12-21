@@ -434,6 +434,10 @@ pub struct Tcx {
     pub sigs_done: std::cell::Cell<bool>,
     pub test_fns: Vec<DefId>,
     pub empty_generics: Generics,
+    /// 定義の安定な番号（stable_ids）
+    pub stable_ids: RefCell<Option<Rc<Vec<[u8; 16]>>>>,
+    /// 増分コンパイルの本体の外の指紋（frontcache）
+    pub outline: RefCell<Option<Rc<crate::frontcache::Outline>>>,
 }
 
 impl Tcx {
@@ -445,6 +449,8 @@ impl Tcx {
             defs: vec![],
             mods: HashMap::new(),
             block_mods: HashMap::new(),
+            stable_ids: RefCell::new(None),
+            outline: RefCell::new(None),
             enum_ns: HashMap::new(),
             packages: vec![],
             roots: HashMap::new(),
@@ -534,6 +540,74 @@ impl Tcx {
             format!("_T{}$s{}", self.def_path(d), d.0)
         }
     }
+    /// 定義の安定な番号（128 ビット）：DefId は定義を集めた順に振るので、前に関数を足すと後ろの番号がずれる。
+    /// 増分コンパイル（§15.4.1）と記号名は、代わりにこの番号を使う。材料は、モジュールならパッケージ名と
+    /// パス、ほかは親（impl・trait・enum。なければモジュール）の番号・種類・名前と、同じ親の中で種類と名前が
+    /// 同じ定義のうち何番目か
+    pub fn stable_ids(&self) -> Rc<Vec<[u8; 16]>> {
+        if let Some(v) = self.stable_ids.borrow().as_ref() {
+            if v.len() == self.defs.len() {
+                return v.clone();
+            }
+        }
+        use sha2::{Digest, Sha256};
+        let n = self.defs.len();
+        let scope = |i: usize| -> Option<usize> {
+            let def = &self.defs[i];
+            if def.kind == DefKind::Mod && self.mods.contains_key(&DefId(i as u32)) {
+                return None;
+            }
+            match def.parent {
+                Some(p) => Some(p.0 as usize),
+                None if def.module.0 as usize != i => Some(def.module.0 as usize),
+                None => None,
+            }
+        };
+        let mut nth = vec![0u32; n];
+        let mut seen: HashMap<(Option<usize>, u8, &str), u32> = HashMap::new();
+        for (i, def) in self.defs.iter().enumerate() {
+            let c = seen.entry((scope(i), def.kind as u8, def.name.as_str())).or_insert(0);
+            nth[i] = *c;
+            *c += 1;
+        }
+        let mut out: Vec<Option<[u8; 16]>> = vec![None; n];
+        fn go(tcx: &Tcx, i: usize, scope: &dyn Fn(usize) -> Option<usize>, nth: &[u32], out: &mut Vec<Option<[u8; 16]>>, depth: u32) -> [u8; 16] {
+            if let Some(h) = out[i] {
+                return h;
+            }
+            let def = &tcx.defs[i];
+            let mut h = Sha256::new();
+            match scope(i) {
+                Some(s) if depth < 64 && s < out.len() => h.update(go(tcx, s, scope, nth, out, depth + 1)),
+                _ => {
+                    let pkg = tcx.packages.get(def.package as usize).map(|p| p.name.as_str()).unwrap_or("");
+                    h.update(format!("root {} {:?};", pkg, tcx.mods.get(&DefId(i as u32)).map(|m| &m.path)).as_bytes());
+                }
+            }
+            h.update(format!("{} {} {}", def.kind as u8, def.name, nth[i]).as_bytes());
+            let d: [u8; 32] = h.finalize().into();
+            let r: [u8; 16] = d[..16].try_into().unwrap();
+            out[i] = Some(r);
+            r
+        }
+        for i in 0..n {
+            go(self, i, &scope, &nth, &mut out, 0);
+        }
+        let v = Rc::new(out.into_iter().map(|x| x.unwrap()).collect::<Vec<_>>());
+        *self.stable_ids.borrow_mut() = Some(v.clone());
+        v
+    }
+
+    /// 位置の文字列（`ファイル:行:列`。panic の位置などに使う）
+    pub fn loc_str(&self, span: Span) -> String {
+        if span.is_dummy() {
+            return "<unknown>".into();
+        }
+        let f = self.sm.file(span.file);
+        let (l, c) = f.line_col(span.lo);
+        format!("{}:{}:{}", f.loc_path, l, c)
+    }
+
     pub fn def_path(&self, d: DefId) -> String {
         let def = self.def(d);
         let m = &self.mods[&def.module];

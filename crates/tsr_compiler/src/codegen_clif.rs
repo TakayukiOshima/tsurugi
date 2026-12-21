@@ -1241,6 +1241,9 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             let k = crate::mir::resolve_param_const(&self.inst.substs, *i, &ty);
             return self.constant(&Constant { kind: k, ty });
         }
+        if let ConstKind::Loc(sp) = &c.kind {
+            return self.constant(&Constant { kind: ConstKind::Str(self.g.tcx.loc_str(*sp).into()), ty });
+        }
         let l = self.layout(&ty);
         match &c.kind {
             ConstKind::Int(v) => {
@@ -1261,7 +1264,7 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             }
             ConstKind::Bool(b) => V::Scalar(Prim::I8, self.iconst(Prim::I8, *b as u128)),
             ConstKind::Char(ch) => V::Scalar(Prim::I32, self.iconst(Prim::I32, *ch as u128)),
-            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) => V::Zst,
+            ConstKind::Unit | ConstKind::Zst | ConstKind::FnDef(..) | ConstKind::Param(_) | ConstKind::Loc(_) => V::Zst,
             ConstKind::Str(s) => {
                 let id = self.g.data_bytes(s.as_bytes());
                 let a = self.data_addr(id);

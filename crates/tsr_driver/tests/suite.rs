@@ -834,8 +834,8 @@ fn incremental_borrowck() {
     let (s5b, t5b) = build();
     assert!(s5b, "{}", t5b);
     assert_eq!(stat(&t5b).0, 0, "{}", t5b);
-    // 関数の形（本体の外）を変える：すべて検査し直す
-    std::fs::write(dir.join("src/util.tsr"), lib("") + "\npub fn three() -> i64 {\n    3\n}\n").unwrap();
+    // 型の定義（本体の外）を変える：すべて検査し直す
+    std::fs::write(dir.join("src/util.tsr"), lib("") + "\npub struct Three {\n    x: i64,\n}\n").unwrap();
     let (s6, t6) = build();
     assert!(s6, "{}", t6);
     assert_eq!(stat(&t6).0, 0, "{}", t6);
@@ -868,6 +868,84 @@ fn incremental_borrowck() {
     assert!(s10, "{}", t10);
     assert_eq!(front(&t10).1, 1, "{}", t10);
     assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), "2 3\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 自由関数を足す・シグネチャを変える・注釈を変える（§15.4.1）：ほかの本体の型検査・MIR を使い回し、
+/// 参照する本体だけを作り直す。結果は初めからビルドしたものとビット単位で同じ
+#[test]
+fn incremental_free_fns() {
+    let dir = std::env::temp_dir().join(format!("tsr-incr-free-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"free_demo\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    let util = |twice: &str, extra: &str| format!("// util\npub fn twice({}\n\npub fn helper() -> i64 {{\n    10\n}}\n\npub fn unrelated(x: i64) -> i64 {{\n    let v = [x, x + 1]\n    v[1]\n}}\n{}", twice, extra);
+    let ok_twice = "x: i64) -> i64 {\n    x * 2\n}";
+    let main = |local: &str| format!("use free_demo.util.*\n\n{}fn other() -> i64 {{\n    unrelated(4)\n}}\n\nfn main() {{\n    println(\"{{}} {{}} {{}}\", twice(3), helper(), other())\n}}\n", local);
+    std::fs::write(dir.join("src/util.tsr"), util(ok_twice, "")).unwrap();
+    std::fs::write(dir.join("src/main.tsr"), main("")).unwrap();
+    let build = || {
+        let o = tsr().arg("build").arg("--timings").current_dir(&dir).env_remove("TSR_INCREMENTAL").output().unwrap();
+        (o.status.success(), output_text(&o))
+    };
+    let front = |text: &str| -> (usize, usize) {
+        let line = text.lines().find(|l| l.starts_with("incremental: typeck+MIR")).unwrap_or_else(|| panic!("no typeck+MIR line:\n{}", text));
+        let nums: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        (nums[0], nums[1])
+    };
+    let exe = dir.join("target/debug/free_demo");
+    let run = || String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+    // 初めからビルドしたものと同じか（キャッシュを外してビルドし直して比べ、キャッシュを戻す）
+    let same_as_clean = || {
+        let inc = std::fs::read(&exe).unwrap();
+        let cache = dir.join("target/debug/incremental");
+        let keep = dir.join("incremental.keep");
+        std::fs::rename(&cache, &keep).unwrap();
+        let (ok, t) = build();
+        assert!(ok, "{}", t);
+        assert_eq!(std::fs::read(&exe).unwrap(), inc, "incremental build differs from a clean build");
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::fs::rename(&keep, &cache).unwrap();
+    };
+    let (ok, t1) = build();
+    assert!(ok, "{}", t1);
+    let (_, all) = front(&t1);
+    assert_eq!(run(), "6 10 5\n");
+    // 注釈と空行を変え、使わない関数を足す：足した関数だけを型検査する
+    std::fs::write(dir.join("src/util.tsr"), util(ok_twice, "\n\n/// new\npub fn three() -> i64 {\n    3\n}\n").replace("// util", "// utilities\n")).unwrap();
+    let (ok, t2) = build();
+    assert!(ok, "{}", t2);
+    assert_eq!(front(&t2), (all, 1), "{}", t2);
+    assert_eq!(run(), "6 10 5\n");
+    same_as_clean();
+    // 前に関数を足して行と定義の番号をずらす：足した関数だけを型検査し、panic の位置も正しい
+    std::fs::write(dir.join("src/util.tsr"), util(ok_twice, "").replace("// util\n", "// util\npub fn first() -> i64 {\n    1\n}\n\n")).unwrap();
+    let (ok, t3) = build();
+    assert!(ok, "{}", t3);
+    assert_eq!(front(&t3).1, 1, "{}", t3);
+    assert_eq!(run(), "6 10 5\n");
+    same_as_clean();
+    // シグネチャを変える：使う main だけを型検査し直し、新しい型で動く
+    std::fs::write(dir.join("src/util.tsr"), util("x: i32) -> i32 {\n    x * 2\n}", "")).unwrap();
+    let (ok, t4) = build();
+    assert!(ok, "{}", t4);
+    assert_eq!(front(&t4).1, 2, "{}", t4);
+    assert_eq!(run(), "6 10 5\n");
+    same_as_clean();
+    // 引数を増やす：呼ぶ側の誤りになる
+    std::fs::write(dir.join("src/util.tsr"), util("x: i64, y: i64) -> i64 {\n    x * y\n}", "")).unwrap();
+    let (ok, t5) = build();
+    assert!(!ok && t5.contains("error"), "{}", t5);
+    std::fs::write(dir.join("src/util.tsr"), util(ok_twice, "")).unwrap();
+    let (ok, t6) = build();
+    assert!(ok, "{}", t6);
+    assert_eq!(run(), "6 10 5\n");
+    // glob で取り込んだ名前を、同じモジュールの関数で隠す：名前解決をやり直すので main が新しい関数を呼ぶ
+    std::fs::write(dir.join("src/main.tsr"), main("fn helper() -> i64 {\n    20\n}\n\n")).unwrap();
+    let (ok, t7) = build();
+    assert!(ok, "{}", t7);
+    assert_eq!(run(), "6 20 5\n");
+    same_as_clean();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

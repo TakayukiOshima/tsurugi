@@ -344,6 +344,13 @@ impl Tcx {
     }
 
     pub fn instance_name(&self, inst: &Instance) -> String {
+        // 型引数のハッシュと定義の番号には安定な番号を使う（関数を足しても、ほかの関数の記号名が変わらない。
+        // 増分コンパイルで機械語を使い回せる。§15.4.1）
+        let ids = self.stable_ids();
+        crate::ty::def_table::with_stable_names(ids.clone(), || self.instance_name_in(inst, &ids))
+    }
+
+    fn instance_name_in(&self, inst: &Instance, ids: &[[u8; 16]]) -> String {
         let mut h: u64 = 0xcbf29ce484222325;
         let s = format!("{:?}", inst.substs);
         for b in s.bytes() {
@@ -353,7 +360,8 @@ impl Tcx {
         match &inst.kind {
             InstKind::Item(d) => {
                 let p = self.def_path(*d).replace(['<', '>', ' ', '[', ']', ',', '&', '(', ')', '"', '\\'], "_");
-                format!("_T{}$d{}$h{:x}", p, d.0, h)
+                let sid = ids.get(d.0 as usize).map(|x| u64::from_le_bytes(x[..8].try_into().unwrap())).unwrap_or(d.0 as u64);
+                format!("_T{}$d{:016x}$h{:x}", p, sid, h)
             }
             InstKind::Closure(d, e) => format!("_T{}$closure{}$h{:x}", self.def_path(*d).replace(['<', '>', ' '], "_"), e, h),
             InstKind::DropGlue(t) => {

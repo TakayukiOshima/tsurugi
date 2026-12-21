@@ -75,6 +75,9 @@ pub enum ConstKind {
     Char(char),
     Unit,
     Str(Rc<str>),
+    /// 位置の文字列（`ファイル:行:列`。#[track_caller] の呼出し元の位置）。位置のまま持ち、使うときに文字列に
+    /// する（増分コンパイルで本体の位置を付け直したときも正しい位置になる。§15.4.1）
+    Loc(Span),
     ByteStr(Rc<[u8]>),
     FnDef(DefId, Substs),
     /// const 定義の値（単相化時に評価する）
@@ -103,6 +106,8 @@ impl std::hash::Hash for ConstKind {
             ConstKind::Bool(b) => b.hash(h),
             ConstKind::Char(c) => c.hash(h),
             ConstKind::Str(s) => s.hash(h),
+            // 位置は指紋に入れない（借用検査の鍵。§15.4.1）
+            ConstKind::Loc(_) => {}
             ConstKind::ByteStr(b) => b.hash(h),
             ConstKind::FnDef(d, s) | ConstKind::Item(d, s) => {
                 d.hash(h);
@@ -443,6 +448,7 @@ impl fmt::Display for Operand {
                 ConstKind::Unit => write!(f, "const ()"),
                 ConstKind::StaticAddr(d) => write!(f, "const &static#{}", d.0),
                 ConstKind::Str(s) => write!(f, "const {:?}", s),
+                ConstKind::Loc(s) => write!(f, "const loc({:?})", s),
                 ConstKind::ByteStr(_) => write!(f, "const b\"..\""),
                 ConstKind::FnDef(d, _) => write!(f, "fn#{}", d.0),
                 ConstKind::Item(d, _) => write!(f, "const#{}", d.0),

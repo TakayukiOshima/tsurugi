@@ -429,14 +429,6 @@ impl<'a> Builder<'a> {
             }
         }
     }
-    fn loc_str(&self, span: Span) -> String {
-        if span.is_dummy() {
-            return "<unknown>".into();
-        }
-        let f = self.tcx.sm.file(span.file);
-        let (l, c) = f.line_col(span.lo);
-        format!("{}:{}:{}", f.loc_path, l, c)
-    }
     fn str_const(&self, s: &str) -> Operand {
         Operand::Const(Constant { kind: ConstKind::Str(s.into()), ty: Ty::str_ref() })
     }
@@ -449,10 +441,8 @@ impl<'a> Builder<'a> {
     fn loc_operand(&self, span: Span) -> Operand {
         match self.caller_loc {
             Some(l) => Operand::Copy(Place::local(l)),
-            None => {
-                let s = self.loc_str(span);
-                self.str_const(&s)
-            }
+            None if span.is_dummy() => self.str_const("<unknown>"),
+            None => Operand::Const(Constant { kind: ConstKind::Loc(span), ty: Ty::str_ref() }),
         }
     }
     fn call(&mut self, func: Operand, mut args: Vec<Operand>, dest: Place, diverges: bool, span: Span) {

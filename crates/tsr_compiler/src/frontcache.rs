@@ -5,8 +5,8 @@
 //! 誤りを報告するだけの検査である。そこで次の鍵で「誤りも警告もなかった」ことを覚えておき、同じ鍵の本体は
 //! 次のビルドで検査を省く：
 //!
-//! - 本体の外の指紋：コンパイラ自身・オプション・すべての入力ファイルの、関数本体（`{ … }`）を除いた文字列。
-//!   定義の番号（DefId）は本体の外の項目だけから決まるので、指紋が同じなら番号も同じになる
+//! - 本体の外の指紋：コンパイラ自身・オプション・すべての入力ファイルの、関数本体（`{ … }`）と自由関数を
+//!   除いた字句の列（空白・注釈は含めない）。定義は DefId ではなく安定な番号（Tcx::stable_ids）で表す
 //! - 本体の MIR（位置の情報は除く。結果に誤りがないときは位置を使わないので、行がずれても使い回せる）
 //! - 本体が呼ぶ、本体から関係を推論する関数の、推論された関係
 //!
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-const MAGIC: &[u8] = b"TSRBCK1\n";
+const MAGIC: &[u8] = b"TSRBCK2\n";
 
 pub struct CheckCache {
     path: PathBuf,
@@ -62,7 +62,8 @@ impl CheckCache {
         // 呼び出す非公開関数のうち、ライフタイム関係を本体から推論するもの（§7.5）の関係
         for &d in refs {
             if tcx.all_generic_params(d).iter().any(|p| p.infer_from_body) {
-                h.update(format!("infer {} {:?};", d.0, tcx.inferred_outlives_of(d)).as_bytes());
+                h.update(tcx.stable_ids()[d.0 as usize]);
+                h.update(format!("infer {:?};", tcx.inferred_outlives_of(d)).as_bytes());
             }
         }
         h.finalize().into()
@@ -209,8 +210,36 @@ impl std::hash::Hasher for StableHasher {
     }
 }
 
-/// 本体の外の指紋：コンパイラ・オプション・入力ファイル（関数本体を除く）
-fn salt(tcx: &Tcx) -> [u8; 32] {
+/// 本体の外の指紋に入れない、自由関数（impl・trait の外の関数）の属性。ほかの関数の型検査・MIR を変えない
+const FREE_FN_ATTRS: &[&str] = &["test", "bench", "inline", "cold"];
+
+/// 本体の外の指紋（salt）と、そこから除いた自由関数のシグネチャの指紋
+pub struct Outline {
+    salt: [u8; 32],
+    /// 自由関数 → その項目（属性・`pub`・シグネチャ。本体を除く）の字句の指紋
+    free_sigs: std::collections::HashMap<DefId, [u8; 16]>,
+}
+
+/// 本体の外の指紋に入れない自由関数：本体を `{ … }` で書き、本体の中に項目がなく、属性が FREE_FN_ATTRS
+/// だけのもの。こうした関数のシグネチャはほかの関数の本体からパスで参照されるだけなので、参照する本体の
+/// 鍵に入れれば足りる（FrontCache::key）
+fn is_free_fn(tcx: &Tcx, d: DefId) -> bool {
+    let def = tcx.def(d);
+    def.kind == crate::ctx::DefKind::Fn && def.parent.is_none() && def.attrs.iter().all(|a| FREE_FN_ATTRS.contains(&a.name.name.as_str())) && body_range(tcx, d).is_some()
+}
+
+fn outline(tcx: &Tcx) -> std::rc::Rc<Outline> {
+    if let Some(o) = tcx.outline.borrow().as_ref() {
+        return o.clone();
+    }
+    let o = std::rc::Rc::new(compute_outline(tcx));
+    *tcx.outline.borrow_mut() = Some(o.clone());
+    o
+}
+
+/// コンパイラ・オプション・入力ファイルの字句（関数本体と自由関数を除く。空白・注釈は含めない）
+fn compute_outline(tcx: &Tcx) -> Outline {
+    use tsr_syntax::token::K;
     let mut h = Sha256::new();
     h.update(MAGIC);
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -231,50 +260,117 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
     for p in &tcx.packages {
         h.update(format!("pkg {} {};", p.name, p.layer.name()).as_bytes());
     }
-    // 定義の表（DefId の振り方）：ブロックの中の項目（§3.1）を足すと番号がずれる
-    let mut dh = std::collections::hash_map::DefaultHasher::new();
-    for def in &tcx.defs {
-        std::hash::Hash::hash(&(def.kind as u8, &def.name, def.module.0, def.parent.map(|p| p.0)), &mut dh);
+    // ファイルごとの、関数本体の範囲（`{` で始まり `}` で終わり、中に項目を持たないもの）と自由関数の範囲
+    let nf = tcx.sm.files.len();
+    let mut bodies: Vec<Vec<(usize, usize)>> = vec![vec![]; nf];
+    let mut frees: Vec<Vec<(usize, usize, DefId)>> = vec![vec![]; nf];
+    for (i, def) in tcx.defs.iter().enumerate() {
+        let d = DefId(i as u32);
+        let DefAst::Fn(f) = &def.ast else { continue };
+        let Some(b) = &f.body else { continue };
+        if body_range(tcx, d).is_none() {
+            continue;
+        }
+        let file = b.span.file as usize;
+        if is_free_fn(tcx, d) {
+            let lo = def.attrs.iter().filter(|a| a.span.file as usize == file).map(|a| a.span.lo).min().unwrap_or(f.span.lo).min(f.span.lo);
+            frees[file].push((lo as usize, b.span.hi as usize, d));
+        }
+        bodies[file].push((b.span.lo as usize, b.span.hi as usize));
     }
-    h.update(format!("defs {} {};", tcx.defs.len(), std::hash::Hasher::finish(&dh)).as_bytes());
-    // ファイルごとの関数本体の範囲（`{` で始まり `}` で終わるものだけ。生成した項目の位置は除かない）。
-    // 中に項目を書いた本体は除かない（項目のシグネチャが本体の外の情報になるため）
-    let block_spans: Vec<tsr_diag::Span> = tcx.block_mods.keys().copied().collect();
-    let mut ranges: Vec<Vec<(usize, usize)>> = vec![vec![]; tcx.sm.files.len()];
-    for def in &tcx.defs {
-        if let DefAst::Fn(f) = &def.ast {
-            if let Some(b) = &f.body {
-                let sp = b.span;
-                if block_spans.iter().any(|s| s.file == sp.file && s.lo >= sp.lo && s.hi <= sp.hi) {
-                    continue;
-                }
-                let Some(sf) = tcx.sm.files.get(sp.file as usize) else { continue };
-                let (lo, hi) = (sp.lo as usize, sp.hi as usize);
-                let t = sf.text.as_bytes();
-                if lo < hi && hi <= t.len() && t[lo] == b'{' && t[hi - 1] == b'}' {
-                    ranges[sp.file as usize].push((lo, hi));
+    let mut free_sigs = std::collections::HashMap::new();
+    let diags = tsr_diag::Diags::default();
+    for (fi, sf) in tcx.sm.files.iter().enumerate() {
+        h.update(format!("file {} {};", sf.path, sf.is_library).as_bytes());
+        let toks = tsr_syntax::lexer::lex(&sf.text, fi as u32, &diags);
+        let text = sf.text.as_str();
+        let tt = |t: &tsr_syntax::token::Token| &text[t.span.lo as usize..t.span.hi as usize];
+        let bs = &mut bodies[fi];
+        bs.sort();
+        let fs = &mut frees[fi];
+        fs.sort();
+        // 自由関数の範囲を、前の `pub`・`unsafe`・`async`・`const`・`extern "C"` まで広げる
+        let real: Vec<usize> = (0..toks.len()).filter(|&j| !toks[j].kind.is_trivia()).collect();
+        for r in fs.iter_mut() {
+            let mut k = real.partition_point(|&j| (toks[j].span.lo as usize) < r.0);
+            while k > 0 {
+                let t = &toks[real[k - 1]];
+                if matches!(t.kind, K::KwPub | K::KwUnsafe | K::KwAsync | K::KwConst | K::KwExtern) || (t.kind == K::Str && k >= 2 && toks[real[k - 2]].kind == K::KwExtern) {
+                    k -= 1;
+                    r.0 = t.span.lo as usize;
+                } else {
+                    break;
                 }
             }
         }
-    }
-    for (i, sf) in tcx.sm.files.iter().enumerate() {
-        h.update(format!("file {} {};", sf.path, sf.is_library).as_bytes());
-        let rs = &mut ranges[i];
-        rs.sort();
-        let t = sf.text.as_bytes();
-        let mut at = 0usize;
-        for &(lo, hi) in rs.iter() {
-            if lo < at {
+        let (mut bi, mut fj) = (0usize, 0usize);
+        let mut last_nl = true;
+        let mut sig: Option<(DefId, usize, Sha256)> = None;
+        for t in toks.iter() {
+            if t.kind.is_trivia() || t.kind == K::Eof {
                 continue;
             }
-            h.update(&t[at..lo]);
-            h.update(b"{}");
-            at = hi;
+            let (lo, hi) = (t.span.lo as usize, t.span.hi as usize);
+            // 自由関数の項目：字句をその関数の指紋へ（本体は除く）
+            if let Some((d, end, sh)) = &mut sig {
+                if lo < *end {
+                    let in_body = bs.iter().any(|&(a, b)| a <= lo && hi <= b && b == *end);
+                    if !in_body {
+                        sh.update(tt(t).as_bytes());
+                        sh.update([0u8]);
+                    }
+                    continue;
+                }
+                let (d, _, sh) = sig.take().unwrap();
+                let r: [u8; 32] = sh.finalize().into();
+                free_sigs.insert(d, r[..16].try_into().unwrap());
+            }
+            while fj < fs.len() && fs[fj].1 <= lo {
+                fj += 1;
+            }
+            if fj < fs.len() && fs[fj].0 <= lo {
+                let (_, end, d) = fs[fj];
+                let mut sh = Sha256::new();
+                sh.update(format!("{};", tcx.def(d).is_pub).as_bytes());
+                sh.update(tt(t).as_bytes());
+                sh.update([0u8]);
+                sig = Some((d, end, sh));
+                continue;
+            }
+            // 関数本体は `{}` に置き換える
+            while bi < bs.len() && bs[bi].1 <= lo {
+                bi += 1;
+            }
+            if bi < bs.len() && bs[bi].0 <= lo {
+                if bs[bi].0 == lo {
+                    h.update(b"{}\x00");
+                    last_nl = false;
+                }
+                continue;
+            }
+            // 続く改行は 1 つにまとめる
+            if t.kind == K::Newline {
+                if last_nl {
+                    continue;
+                }
+                last_nl = true;
+            } else {
+                last_nl = false;
+            }
+            h.update(tt(t).as_bytes());
+            h.update([0u8]);
         }
-        h.update(&t[at..]);
-        h.update(b"\x00");
+        if let Some((d, _, sh)) = sig.take() {
+            let r: [u8; 32] = sh.finalize().into();
+            free_sigs.insert(d, r[..16].try_into().unwrap());
+        }
+        h.update(b"\x01");
     }
-    h.finalize().into()
+    Outline { salt: h.finalize().into(), free_sigs }
+}
+
+fn salt(tcx: &Tcx) -> [u8; 32] {
+    outline(tcx).salt
 }
 
 // ---------------- 型検査と MIR の構築 ----------------
@@ -282,8 +378,8 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
 // 関数本体の型検査の結果（TypeckResults とクロージャのシグネチャ）と、そこから作った MIR（本体・クロージャ・
 // comptime ブロック）を、次の鍵で保存しておき、同じ鍵の本体は次のビルドで型検査も MIR の構築も省く：
 //
-// - 本体の外の指紋（上の salt。定義の番号の振り方も含む）
-// - 定義の番号と、本体（`{ … }`）の文字列
+// - 本体の外の指紋（上の salt）
+// - 定義の安定な番号と、関数の項目の文字列と、本体が名前で参照する定義（自由関数ならシグネチャの指紋も）
 //
 // 本体の型検査は、本体の HIR（本体の文字列と本体の外から決まる）と本体の外のもの（シグネチャ・型の定義・
 // impl など）だけで決まり、ほかの関数の本体や型検査の結果を見ない（§15.4.1）。MIR の構築も同じ。
@@ -294,7 +390,7 @@ fn salt(tcx: &Tcx) -> [u8; 32] {
 use crate::typeck::TypeckResults;
 use bincode::Options as _;
 
-const FRONT_MAGIC: &[u8] = b"TSRFRN2\n";
+const FRONT_MAGIC: &[u8] = b"TSRFRN3\n";
 
 /// 借用検査の鍵の材料：(None なら本体、Some(番号) ならクロージャ・comptime ブロック, MIR の指紋, 参照する関数)
 type BckInfo = (Option<u32>, [u8; 16], Vec<DefId>);
@@ -342,6 +438,8 @@ pub struct FrontCache {
     staged: Vec<(DefId, [u8; 32], std::rc::Rc<TypeckResults>, Body, Vec<(u32, Body)>)>,
     /// すべての入力ファイルの全文の指紋（本体の外を指す位置を含む項目を使い回すかどうか）
     all_text: Option<[u8; 32]>,
+    /// 安定な番号 → 今回の DefId
+    by_stable: std::collections::HashMap<[u8; 16], DefId>,
     pub hits: usize,
     pub misses: usize,
 }
@@ -415,18 +513,50 @@ impl FrontCache {
             bck: Default::default(),
             staged: vec![],
             all_text: None,
+            by_stable: Default::default(),
             hits: 0,
             misses: 0,
         })
     }
 
+    /// 鍵：本体の外の指紋、関数の安定な番号、関数の項目の文字列、本体が名前で参照する定義（安定な番号と、
+    /// 自由関数ならそのシグネチャの指紋）。名前解決は毎回行うので、参照先が変われば鍵も変わる
     fn key(&self, tcx: &Tcx, d: DefId, sp: tsr_diag::Span) -> [u8; 32] {
+        let ids = tcx.stable_ids();
+        let ol = outline(tcx);
         let mut h = Sha256::new();
         h.update(FRONT_MAGIC);
         h.update(self.salt);
-        h.update(d.0.to_le_bytes());
+        h.update(ids[d.0 as usize]);
         h.update(sp.file.to_le_bytes());
         h.update(&tcx.sm.files[sp.file as usize].text.as_bytes()[sp.lo as usize..sp.hi as usize]);
+        if let Some(s) = ol.free_sigs.get(&d) {
+            h.update(b"self");
+            h.update(s);
+        }
+        if let Some(body) = tcx.hir.get(&d) {
+            use crate::hir::{ExprKind, PatKind};
+            let mut dep = |r: &crate::ctx::Res| {
+                if let crate::ctx::Res::Def(x) = r {
+                    h.update(ids[x.0 as usize]);
+                    if let Some(s) = ol.free_sigs.get(x) {
+                        h.update(s);
+                    }
+                }
+            };
+            for e in &body.exprs {
+                match &e.kind {
+                    ExprKind::Path { res, .. } | ExprKind::StructLit { res, .. } => dep(res),
+                    _ => {}
+                }
+            }
+            for p in &body.pats {
+                match &p.kind {
+                    PatKind::Struct { res, .. } | PatKind::TupleStruct { res, .. } | PatKind::Path(res) => dep(res),
+                    _ => {}
+                }
+            }
+        }
         h.finalize().into()
     }
 
@@ -457,7 +587,18 @@ impl FrontCache {
                 return None;
             }
         }
-        let (e, _) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || crate::ty::ty_table::scope(|| bincode_opts().deserialize::<FrontEntry>(body)));
+        // 定義の表（書いたときの番号 → 安定な番号）を今回の DefId に付け直す
+        if self.by_stable.is_empty() {
+            self.by_stable = tcx.stable_ids().iter().enumerate().map(|(i, h)| (*h, DefId(i as u32))).collect();
+        }
+        let Some((table, body)) = Self::read_def_table(&self.by_stable, body) else {
+            self.misses += 1;
+            self.pending.insert(d, key);
+            return None;
+        };
+        let (e, _) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || {
+            crate::ty::def_table::read_scope(table, || crate::ty::ty_table::scope(|| bincode_opts().deserialize::<FrontEntry>(body)))
+        });
         let Ok(e) = e else {
             self.misses += 1;
             self.pending.insert(d, key);
@@ -475,6 +616,17 @@ impl FrontCache {
         }
         self.loaded.insert(d, LoadedMir { pre: e.pre, elab: e.elab, elab_subs: e.elab_subs, bck: e.bck });
         Some(e.typeck)
+    }
+
+    fn read_def_table<'a>(by_stable: &std::collections::HashMap<[u8; 16], DefId>, raw: &'a [u8]) -> Option<(Vec<DefId>, &'a [u8])> {
+        let n = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+        let rest = raw.get(4..)?;
+        let tb = rest.get(..n.checked_mul(16)?)?;
+        let mut t = Vec::with_capacity(n);
+        for c in tb.chunks_exact(16) {
+            t.push(*by_stable.get(<&[u8; 16]>::try_from(c).ok()?)?);
+        }
+        Some((t, &rest[n * 16..]))
     }
 
     /// 型検査で誤り・警告を出した本体：保存しない
@@ -519,12 +671,18 @@ impl FrontCache {
             }
             let infers = tcx.all_generic_params(d).iter().any(|p| p.infer_from_body);
             let e = EntryRef { typeck: &typeck, closure_sigs: &closure_sigs, pre: infers.then_some((&mir, &subs[..])), elab, elab_subs: &elab_subs, bck: &bck };
-            let (bytes, abs) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || {
+            let ((bytes, table), abs) = tsr_diag::span_reloc::with_base(sp.file, sp.lo, sp.hi, || {
                 // bincode::serialize は大きさを数える段階で型の表を埋めてしまうので、1 回で書く serialize_into を使う
                 let mut v = vec![];
-                crate::ty::ty_table::scope(|| bincode_opts().serialize_into(&mut v, &e)).map(|_| v)
+                crate::ty::def_table::write_scope(|| crate::ty::ty_table::scope(|| bincode_opts().serialize_into(&mut v, &e)).map(|_| v))
             });
             let Ok(bytes) = bytes else { continue };
+            let ids = tcx.stable_ids();
+            let mut tb = Vec::with_capacity(4 + table.len() * 16);
+            tb.extend_from_slice(&(table.len() as u32).to_le_bytes());
+            for x in &table {
+                tb.extend_from_slice(&ids[x.0 as usize]);
+            }
             let mut raw = Vec::with_capacity(bytes.len() + 33);
             if abs {
                 raw.push(1);
@@ -533,6 +691,7 @@ impl FrontCache {
             } else {
                 raw.push(0);
             }
+            raw.extend_from_slice(&tb);
             raw.extend_from_slice(&bytes);
             self.new.insert(key, raw);
         }
