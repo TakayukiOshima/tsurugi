@@ -48,6 +48,12 @@ fn clear_embedded(pa: u64) {
 pub fn suspend(tp: u64) {
     let t = tcb(tp)
     stop_remote(tp)
+    // Linux の syscall のフォールトがまだ受け取られていない（送信の待ち）なら、syscall 命令の位置に戻す：
+    // 再開すると同じ syscall をやり直す（fault_handler が知らないうちに止めても syscall が失われない）
+    if t.state == kura_abi.TS_BLOCKED_SEND && t.has_fault != 0 && t.fault[0] == kura_abi.L_FAULT_LINUX_SYSCALL {
+        t.ctx[ipc.RIP] = t.fault[3] - 2
+        t.ctx[ipc.RAX] = t.fault[1]
+    }
     ipc.cancel_ipc(tp)
     sched.dequeue(tp)
     t.state = kura_abi.TS_INACTIVE

@@ -9,6 +9,8 @@
 // uring：io_uring（NOP・リンクした WRITE と READ・待つ READ・TIMEOUT・ASYNC_CANCEL・CLOSE、syscall を直接使う）
 // uring2：io_uring_register（PROBE・固定バッファ・固定ファイル・FILES_UPDATE・UNREGISTER）と SQPOLL（NEED_WAKEUP・SQ_WAKEUP）
 // fork：fork（空間の写し：大域変数・ヒープ・スタック。子が書いても親は変わらない）とパイプ・waitpid、fork のあとの execve
+// limits：syscall をしないスレッドへのシグナル（setitimer・pthread_kill・SIGTERM）、syscall を続けるスレッドへのシグナル
+// （syscall が失われない）、mprotect（見張りのページ・読むだけ・実行・munmap・fork）、100 本のスレッド、開いたファイルの共有
 #include <dirent.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
@@ -753,6 +755,198 @@ static int fork_test(void) {
     return copy && isolated && exec_ok ? 0 : 1;
 }
 
+
+// ---------------- limits ----------------
+
+static volatile sig_atomic_t spin_hits, spin_stop;
+static volatile long spin_tid, hit_tid;
+static void on_spin(int sig) { (void)sig; spin_hits++; hit_tid = syscall(SYS_gettid); spin_stop = 1; }
+static void *spinner(void *arg) {
+    (void)arg;
+    spin_tid = syscall(SYS_gettid);
+    // syscall をせずに回る（シグナルの handler が止める）
+    volatile unsigned long n = 0;
+    while (!spin_stop && n < 3000000000UL) n++;
+    return (void *)(long)(spin_stop ? 1 : 0);
+}
+static volatile sig_atomic_t busy_hits;
+static void on_busy(int sig) { (void)sig; busy_hits++; }
+static int busy_pipe[2];
+static volatile long busy_writes, busy_bad;
+static void *busy_writer(void *arg) {
+    (void)arg;
+    // syscall を続けるスレッド：割り込まれても write は 1 回ずつ（失われず、2 回にならない）
+    while (busy_hits < 20) {
+        if (write(busy_pipe[1], "x", 1) != 1) busy_bad++;
+        busy_writes++;
+        if (getpid() <= 0) busy_bad++;
+    }
+    return NULL;
+}
+static void *drain(void *arg) {
+    long *total = arg;
+    char b[4096];
+    ssize_t n;
+    while ((n = read(busy_pipe[0], b, sizeof b)) > 0) *total += n;
+    return NULL;
+}
+
+static sigjmp_buf lim_env;
+static volatile void *lim_addr;
+static volatile int lim_code;
+static void on_lim_segv(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; lim_addr = si->si_addr; lim_code = si->si_code; siglongjmp(lim_env, 1); }
+/// p に書いて（write）・読んで SIGSEGV になるか。なれば 1、番地 a で ACCERR なら 2
+static int faults(volatile char *p, int write) {
+    lim_addr = 0;
+    if (sigsetjmp(lim_env, 1) == 0) { if (write) *p = 1; else { volatile char c = *p; (void)c; } return 0; }
+    return lim_addr == (void *)p && lim_code == SEGV_ACCERR ? 2 : 1;
+}
+static int exec_faults(int (*f)(void), int *out) {
+    lim_addr = 0;
+    if (sigsetjmp(lim_env, 1) == 0) { *out = f(); return 0; }
+    return lim_addr == (void *)f ? 2 : 1;
+}
+
+static void *parked(void *arg) {
+    pthread_barrier_t *b = arg;
+    pthread_barrier_wait(b);
+    return (void *)1;
+}
+
+static int limits(void) {
+    // 1. syscall をせずに計算し続けるスレッドへの SIGALRM（setitimer）
+    signal(SIGALRM, on_alrm);
+    got_alrm = 0;
+    struct itimerval it = {{0, 0}, {0, 100000}};
+    setitimer(ITIMER_REAL, &it, NULL);
+    volatile unsigned long n = 0;
+    while (!got_alrm && n < 3000000000UL) n++;
+    int alarm = got_alrm == 1;
+    // 2. pthread_kill で計算中のスレッドに（handler はそのスレッドで動く）
+    signal(SIGUSR1, on_spin);
+    pthread_t t;
+    pthread_create(&t, NULL, spinner, NULL);
+    struct timespec ts = {0, 50000000};
+    while (!spin_tid) nanosleep(&ts, NULL);
+    nanosleep(&ts, NULL);
+    pthread_kill(t, SIGUSR1);
+    void *r;
+    pthread_join(t, &r);
+    int spin = (long)r == 1 && spin_hits == 1 && hit_tid == spin_tid;
+    // 3. syscall を続けるスレッドに 20 回：write が失われも重なりもしない
+    signal(SIGUSR2, on_busy);
+    pipe(busy_pipe);
+    long total = 0;
+    pthread_t w, d;
+    pthread_create(&d, NULL, drain, &total);
+    pthread_create(&w, NULL, busy_writer, NULL);
+    struct timespec tick = {0, 10000000};
+    while (busy_writes == 0) nanosleep(&tick, NULL);
+    for (int i = 0; i < 20; i++) { nanosleep(&tick, NULL); pthread_kill(w, SIGUSR2); }
+    pthread_join(w, NULL);
+    close(busy_pipe[1]);
+    pthread_join(d, NULL);
+    close(busy_pipe[0]);
+    int busy = busy_hits >= 20 && busy_bad == 0 && total == busy_writes && busy_writes > 20;
+    // 4. 計算し続ける子プロセスを SIGTERM で終わらせる
+    char *av[] = {"/bin/lxtest", "child-spin", NULL};
+    pid_t pid;
+    int term = 0;
+    if (posix_spawn(&pid, av[0], NULL, NULL, av, environ) == 0) {
+        nanosleep(&ts, NULL);
+        kill(pid, SIGTERM);
+        int st;
+        if (waitpid(pid, &st, 0) == pid) term = exit_code(st) == 128 + SIGTERM;
+    }
+    // 5. mprotect：見張りのページ・読むだけ・実行・munmap
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_lim_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    char *p = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(p, 7, 4 * 4096);
+    int guard = mprotect(p + 4096, 4096, PROT_NONE) == 0 && faults(p + 4096, 0) == 2 && faults(p + 4096, 1) == 2
+        && faults(p, 1) == 0 && faults(p + 8192, 1) == 0 && p[8192] == 1 && p[0] == 1;
+    int ro = mprotect(p + 8192, 4096, PROT_READ) == 0 && faults(p + 8192, 1) == 2 && faults(p + 8192, 0) == 0 && p[8193] == 7;
+    // 読むだけのページへ syscall が書けば EFAULT
+    int fd = open("/dev/urandom", O_RDONLY);
+    int efault = read(fd, p + 8192, 16) == -1 && errno == EFAULT && read(fd, p + 12288, 16) == 16;
+    close(fd);
+    // 書いた機械語（mov eax, 42; ret）は RX にするまで実行できず、RX にすると書けない
+    unsigned char *code = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    static const unsigned char ret42[] = {0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3};
+    memcpy(code, ret42, sizeof ret42);
+    int v = 0;
+    int nx = exec_faults((int (*)(void))code, &v) == 2;
+    int rx = mprotect(code, 4096, PROT_READ | PROT_EXEC) == 0 && exec_faults((int (*)(void))code, &v) == 0 && v == 42 && faults((char *)code, 1) == 2;
+    int wx = mprotect(code, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == EACCES;
+    // munmap した範囲には触れない
+    char *q = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    q[4096] = 3;
+    munmap(q + 4096, 4096);
+    int unmapped = faults(q + 4096, 0) != 0 && faults(q, 1) == 0 && faults(q + 8192, 1) == 0;
+    // fork の子も同じ権限（読むだけのページは書けず、見張りのページに触れない）。書けるページは写しになる
+    int forked = 0;
+    pid_t c = fork();
+    if (c == 0) _exit(faults(p + 8192, 1) == 2 && faults(p + 4096, 0) == 2 && faults(p, 1) == 0 && p[0] == 1 ? 0 : 1);
+    if (c > 0) { int st; waitpid(c, &st, 0); forked = exit_code(st) == 0 && faults(p + 4096, 0) == 2 && p[8192] == 1; }
+    signal(SIGSEGV, SIG_DFL);
+    // 6. 100 本のスレッドが同時にいる（64 KiB のスタック）
+    enum { MANY = 100 };
+    pthread_barrier_t bar;
+    pthread_barrier_init(&bar, NULL, MANY + 1);
+    pthread_t many[MANY];
+    int made = 0;
+    for (int i = 0; i < MANY; i++) {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 65536);
+        if (pthread_create(&many[i], &a, parked, &bar) == 0) made++;
+        pthread_attr_destroy(&a);
+    }
+    if (made == MANY) pthread_barrier_wait(&bar);
+    long back = 0;
+    for (int i = 0; i < made; i++) { void *rr; pthread_join(many[i], &rr); back += (long)rr; }
+    int threads100 = made == MANY && back == MANY;
+    // 7. 開いたファイル：ほかの fd からすぐ見え、消されても・名前が変わっても読み書きできる
+    int a = open("shared.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int b = open("shared.txt", O_RDONLY);
+    char buf[32] = {0};
+    write(a, "hello", 5);
+    int seen = pread(b, buf, sizeof buf, 0) == 5 && memcmp(buf, "hello", 5) == 0;
+    struct stat stt;
+    seen = seen && stat("shared.txt", &stt) == 0 && stt.st_size == 5;
+    rename("shared.txt", "renamed.txt");
+    write(a, "+more", 5);
+    int fr = open("renamed.txt", O_RDONLY);
+    memset(buf, 0, sizeof buf);
+    int renamed = read(fr, buf, sizeof buf) == 10 && memcmp(buf, "hello+more", 10) == 0;
+    close(fr);
+    unlink("renamed.txt");
+    write(a, "!", 1);
+    memset(buf, 0, sizeof buf);
+    int unlinked = pread(a, buf, sizeof buf, 0) == 11 && memcmp(buf, "hello+more!", 11) == 0 && access("renamed.txt", F_OK) == -1;
+    close(a);
+    close(b);
+    unlinked = unlinked && access("renamed.txt", F_OK) == -1;
+    int c1 = open("big.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    static char chunk[65536];
+    memset(chunk, 'z', sizeof chunk);
+    long wrote = 0;
+    for (int i = 0; i < 64; i++) wrote += write(c1, chunk, sizeof chunk);
+    int big = wrote == 64L * 65536 && fstat(c1, &stt) == 0 && stt.st_size == 64L * 65536 && ftruncate(c1, 100) == 0 && stat("big.bin", &stt) == 0 && stt.st_size == 100;
+    close(c1);
+    int t2 = open("big.bin", O_WRONLY | O_TRUNC);
+    big = big && stat("big.bin", &stt) == 0 && stt.st_size == 0;
+    close(t2);
+    unlink("big.bin");
+    printf("limits: alarm=%d spin=%d busy=%d term=%d guard=%d ro=%d efault=%d nx=%d rx=%d wx=%d unmapped=%d fork=%d threads100=%d seen=%d renamed=%d unlinked=%d big=%d\n",
+           alarm, spin, busy, term, guard, ro, efault, nx, rx, wx, unmapped, forked, threads100, seen, renamed, unlinked, big);
+    printf("limits-detail: writes=%ld hits=%d bad=%ld total=%ld\n", busy_writes, (int)busy_hits, busy_bad, total);
+    return alarm && spin && busy && term && guard && ro && efault && nx && rx && wx && unmapped && forked && threads100 && seen && renamed && unlinked && big ? 0 : 1;
+}
+
 static int child(int argc, char **argv) {
     if (strcmp(argv[1], "child-out") == 0) { printf("child-out pid=%d ppid=%d arg=%s\n", getpid(), getppid(), argc > 2 ? argv[2] : "-"); return 7; }
     if (strcmp(argv[1], "child-in") == 0) {
@@ -764,6 +958,7 @@ static int child(int argc, char **argv) {
         return strcmp(b, "abc") == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "child-fd") == 0) return fcntl(atoi(argv[2]), F_GETFD) == -1 && errno == EBADF ? 0 : 1;
+    if (strcmp(argv[1], "child-spin") == 0) { volatile unsigned long n = 0; for (;;) n++; }
     if (strcmp(argv[1], "child-wait") == 0) { for (;;) { struct timespec ts = {0, 50000000}; nanosleep(&ts, NULL); } }
     if (strcmp(argv[1], "child-exit") == 0) { printf("exec'd pid=%d\n", getpid()); return atoi(argv[2]); }
     return 99;
@@ -786,6 +981,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (argc > 1 && strcmp(argv[1], "signals") == 0) return signals();
+    if (argc > 1 && strcmp(argv[1], "limits") == 0) return limits();
     if (argc > 1 && strcmp(argv[1], "abort") == 0) { printf("aborting\n"); fflush(stdout); abort(); }
     if (argc > 1 && strcmp(argv[1], "threads") == 0) return threads();
     if (argc > 1 && strcmp(argv[1], "tcp") == 0) return tcp();

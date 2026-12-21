@@ -100,6 +100,8 @@ pub fn irq_msi(handler: u64, rid: u64) -> Option[(u64, u64)] {
     if r.err() == kura_abi.OK { Some((r.mr(0), r.mr(1))) } else { None }
 }
 pub fn frame_unmap(frame: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_UNMAP, 0, [0, 0, 0, 0]).err() }
+/// MAP_SPLIT で写した 2 MiB の Frame の、first から n 枚のページの権限を perm（MAP_R・MAP_RW・MAP_RX・MAP_NONE）にする
+pub fn frame_protect(frame: u64, first: u64, n: u64, perm: u64) -> u64 { sys.call(frame, kura_abi.L_FRAME_PROTECT, 3, [first, n, perm, 0]).err() }
 pub fn pt_map(pt: u64, vspace: u64, va: u64) -> u64 { sys.call_caps(pt, kura_abi.L_PT_MAP, 1, [va, 0, 0, 0], &[vspace]).err() }
 pub fn irq_get(irq_control: u64, vector: u64, cnode: u64, slot: u64) -> u64 {
     sys.call_caps(irq_control, kura_abi.L_IRQ_GET, 2, [vector, slot, 0, 0], &[cnode]).err()

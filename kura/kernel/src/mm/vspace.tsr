@@ -126,10 +126,27 @@ pub fn pte_flags(perm: u64) -> u64 {
     }
 }
 
-/// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ
-pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
+/// [va, va + n × 4 KiB) の TLB を無効化する（flush と同じく、他のコアは shootdown）
+fn flush_range(pml4: u64, va: u64, n: u64) {
+    // SAFETY: カーネルのロックを排他で持つ内側
+    unsafe {
+        if ON_HW && current() == pml4 {
+            let mut i: u64 = 0
+            while i < n { cpu.invlpg(va + i * 4096); i += 1 }
+            kpti.note_flush()
+        }
+        if ON_HW { smp.shootdown(pml4) }
+    }
+}
+
+/// Frame の Map（6.3）。frame_slot は Frame のスロット、vs は VSpace のケイパビリティ。
+/// perm に MAP_SPLIT を足すと、2 MiB の Frame をその番地の PageTable の 4 KiB のエントリで写す（ページごとの権限）
+pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm_in: u64) -> u64 {
+    let split = perm_in & kura_abi.MAP_SPLIT != 0
+    let perm = perm_in & !kura_abi.MAP_SPLIT
     let f = &cte(frame_slot).cap
     let size: u64 = 1u64 << f.size_bits()
+    if split && (size != 0x20_0000 || perm == kura_abi.MAP_SHSTK) { return kura_abi.E_INVALID_ARGUMENT }
     if vaddr & (size - 1) != 0 { return kura_abi.E_ALIGNMENT }
     if vaddr < kura_abi.USER_MIN || vaddr > kura_abi.USER_MAX - (size - 1) { return kura_abi.E_RANGE }
     if perm > kura_abi.MAP_SHSTK { return kura_abi.E_INVALID_ARGUMENT }
@@ -146,6 +163,20 @@ pub fn map_frame(frame_slot: u64, vs: &Cap, vaddr: u64, perm: u64) -> u64 {
     if pdpt == 0 { return kura_abi.E_FAILED_LOOKUP }
     let pd = next(pdpt, vaddr, 3)
     if pd == 0 { return kura_abi.E_FAILED_LOOKUP }
+    if split {
+        let pde = phys.rd64(pd + idx(vaddr, 2) * 8)
+        if pde & PTE_P == 0 { return kura_abi.E_FAILED_LOOKUP }
+        if pde & PTE_PS != 0 { return kura_abi.E_DELETE_FIRST }
+        let pt = pde & ADDR_MASK
+        let mut i: u64 = 0
+        while i < 512 { if phys.rd64(pt + i * 8) & PTE_P != 0 { return kura_abi.E_DELETE_FIRST }; i += 1 }
+        let fl = pte_flags(perm)
+        i = 0
+        while i < 512 { phys.wr64(pt + i * 8, (f.obj() + i * 4096) | fl); i += 1 }
+        let asid = vs.w1 & 0xFFF
+        cte(frame_slot).cap.w1 = (vaddr & !0xFFF) | asid
+        return kura_abi.OK
+    }
     let (table, level) = if size == 0x20_0000 {
         (pd, 2)
     } else {
@@ -187,6 +218,13 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
                 let ep = pd + idx(vaddr, 2) * 8
                 let e = phys.rd64(ep)
                 if e & PTE_PS != 0 && e & ADDR_MASK == pa { phys.wr64(ep, 0) }
+                else if e & PTE_P != 0 && e & PTE_PS == 0 {
+                    // MAP_SPLIT で写したもの：この Frame を指すエントリだけを消す（PageTable は残す）
+                    let pt = e & ADDR_MASK
+                    let mut i: u64 = 0
+                    while i < 512 { if phys.rd64(pt + i * 8) & ADDR_MASK == pa + i * 4096 { phys.wr64(pt + i * 8, 0) }; i += 1 }
+                    flush_range(pml4, vaddr, 512)
+                }
             } else {
                 let pt = next(pd, vaddr, 2)
                 if pt != 0 {
@@ -198,6 +236,41 @@ pub fn unmap_frame(frame_slot: u64) -> u64 {
         flush(pml4, vaddr)
     }
     cte(frame_slot).cap.w1 = 0
+    kura_abi.OK
+}
+
+/// L_FRAME_PROTECT：MAP_SPLIT で写した 2 MiB の Frame の [first, first + n) のページの権限を perm にする。
+/// MAP_NONE はエントリの P を 0 にする（物理アドレスは残し、この Frame のエントリと分かるようにする）。
+/// 権利の検査は Map と同じ（RW は書込み、RX は実行の権利）。W と X を同時に持つエントリは作らない
+pub fn protect_frame(frame_slot: u64, first: u64, n: u64, perm: u64) -> u64 {
+    let f = &cte(frame_slot).cap
+    if f.size_bits() != 21 { return kura_abi.E_INVALID_ARGUMENT }
+    if perm != kura_abi.MAP_R && perm != kura_abi.MAP_RW && perm != kura_abi.MAP_RX && perm != kura_abi.MAP_NONE { return kura_abi.E_INVALID_ARGUMENT }
+    if n == 0 || first >= 512 || n > 512 - first { return kura_abi.E_RANGE }
+    if perm == kura_abi.MAP_RX && !f.has(kura_abi.R_EXECUTE) { return kura_abi.E_PERMISSION_DENIED }
+    if perm == kura_abi.MAP_RW && !f.has(kura_abi.R_WRITE) { return kura_abi.E_PERMISSION_DENIED }
+    let asid = f.mapped_asid()
+    if asid == 0 || asid == iommu.IO_ASID { return kura_abi.E_ILLEGAL_OPERATION }
+    let vaddr = f.mapped_vaddr()
+    let pa = f.obj()
+    let pml4 = asid_lookup(asid)
+    if pml4 == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    let pdpt = next(pml4, vaddr, 4)
+    let pd = if pdpt != 0 { next(pdpt, vaddr, 3) } else { 0 }
+    if pd == 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    let pde = phys.rd64(pd + idx(vaddr, 2) * 8)
+    if pde & PTE_P == 0 || pde & PTE_PS != 0 { return kura_abi.E_ILLEGAL_OPERATION }
+    let pt = pde & ADDR_MASK
+    let fl = if perm == kura_abi.MAP_NONE { 0 } else { pte_flags(perm) }
+    let mut i = first
+    while i < first + n {
+        let q = pt + i * 8
+        let page = pa + i * 4096
+        // ほかの Frame が上書きしたエントリには触れない
+        if phys.rd64(q) & ADDR_MASK == page { phys.wr64(q, page | fl) }
+        i += 1
+    }
+    flush_range(pml4, vaddr + first * 4096, n)
     kura_abi.OK
 }
 

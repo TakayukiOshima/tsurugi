@@ -606,6 +606,16 @@ impl Running {
                 }
                 i += 1
             }
+            // syscall をせずに動いているスレッドへのシグナル：止めて handler へ入らせる（既定の動作なら終わる）
+            let pre = match &mut self.lx { Some(p) => p.preempt(&mut self.proxy), None => None }
+            match pre {
+                Some(code) => {
+                    let _ = inv.tcb_suspend(self.tcb)
+                    let (out, err) = match &mut self.lx { Some(p) => { p.suspend_all(); (std.mem.replace(&mut p.out, Vec.new()), std.mem.replace(&mut p.err, Vec.new())) }, None => (Vec.new(), Vec.new()) }
+                    return Some(self.finish(Outcome { status: code, out: out, err: err, timed_out: false }))
+                }
+                None => {}
+            }
             // 受け取りに使う Reply（Linux の子は空いているもの。すべてのスレッドが待っているなら受け取るものはない）
             let rep = match &self.lx { Some(p) => match p.replies.last() { Some(r) => *r, None => 0 }, None => self.reply }
             let now = sys.time_ns()

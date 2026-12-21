@@ -212,3 +212,52 @@ fn secret_frame_is_not_copied_and_is_zeroed_on_delete() {
     assert(phys.rd64(pa) == 0 && phys.rd64(pa + 4088) == 0 && cte(s(3)).cap.is_null())
     assert(cdt.check_list(s(0)))
 }
+
+@test
+fn split_frame_pages_have_their_own_permissions() {
+    let _ = setup()
+    // 表：PML4 0x4000・PDPT 0x6000・PD 0x7000、PageTable 0x8000、2 MiB の Frame 0x20_0000
+    let mut z: u64 = 0x4000
+    while z < 0x9000 { phys.wr64(z, 0); z += 8 }
+    let va: u64 = 0x4000_0000
+    let asid = vspace.asid_alloc(0x4000)
+    let vs = Cap.new(kura_abi.OBJ_VSPACE, kura_abi.R_ALL, 0, 0x4000, asid)
+    phys.wr64(0x4000 + ((va >> 39) & 511) * 8, 0x6000 | 7)
+    phys.wr64(0x6000 + ((va >> 30) & 511) * 8, 0x7000 | 7)
+    cte(s(10)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_ALL, 21, 0x20_0000, 0)
+    cte(s(11)).cap = Cap.new(kura_abi.OBJ_PAGE_TABLE, kura_abi.R_ALL, 0, 0x8000, 0)
+    // PageTable がなければ探せない。あれば 512 個の 4 KiB のエントリで写す
+    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.E_FAILED_LOOKUP)
+    assert(vspace.map_table(s(11), &vs, va) == kura_abi.OK)
+    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_SHSTK | kura_abi.MAP_SPLIT) == kura_abi.E_INVALID_ARGUMENT)
+    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_RW | kura_abi.MAP_SPLIT) == kura_abi.OK)
+    assert(vspace.translate(0x4000, va + 5 * 4096 + 8) == Some(0x20_0000 + 5 * 4096 + 8))
+    assert(vspace.translate(0x4000, va + 511 * 4096) == Some(0x20_0000 + 511 * 4096))
+    // ページ 5・6 を触れないように、ページ 7 を実行できるように（書けない）する
+    assert(vspace.protect_frame(s(10), 5, 2, kura_abi.MAP_NONE) == kura_abi.OK)
+    assert(vspace.protect_frame(s(10), 7, 1, kura_abi.MAP_RX) == kura_abi.OK)
+    assert(vspace.translate(0x4000, va + 5 * 4096) == None && vspace.translate(0x4000, va + 6 * 4096) == None)
+    let e7 = phys.rd64(0x8000 + 7 * 8)
+    assert(e7 & vspace.PTE_P != 0 && e7 & vspace.PTE_W == 0 && e7 & vspace.PTE_NX == 0)
+    let e8 = phys.rd64(0x8000 + 8 * 8)
+    assert(e8 & vspace.PTE_W != 0 && e8 & vspace.PTE_NX != 0)
+    // 範囲の外・シャドースタックは断る。戻せば読み書きできる
+    assert(vspace.protect_frame(s(10), 511, 2, kura_abi.MAP_R) == kura_abi.E_RANGE)
+    assert(vspace.protect_frame(s(10), 0, 1, kura_abi.MAP_SHSTK) == kura_abi.E_INVALID_ARGUMENT)
+    assert(vspace.protect_frame(s(10), 5, 1, kura_abi.MAP_RW) == kura_abi.OK)
+    assert(vspace.translate(0x4000, va + 5 * 4096) == Some(0x20_0000 + 5 * 4096))
+    // 実行の権利のない複製は RX にできない
+    cte(s(12)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_READ | kura_abi.R_WRITE, 21, 0x20_0000, cte(s(10)).cap.w1)
+    assert(vspace.protect_frame(s(12), 9, 1, kura_abi.MAP_RX) == kura_abi.E_PERMISSION_DENIED)
+    // PageTable のある番地には 2 MiB のページとして写せない。Unmap で（触れないページも含め）エントリが空く
+    cte(s(13)).cap = Cap.new(kura_abi.OBJ_FRAME, kura_abi.R_ALL, 21, 0x20_0000, 0)
+    assert(vspace.map_frame(s(13), &vs, va, kura_abi.MAP_RW) == kura_abi.E_DELETE_FIRST)
+    assert(vspace.unmap_frame(s(10)) == kura_abi.OK)
+    let mut i: u64 = 0
+    while i < 512 { assert(phys.rd64(0x8000 + i * 8) == 0); i += 1 }
+    assert(vspace.protect_frame(s(10), 0, 1, kura_abi.MAP_R) == kura_abi.E_ILLEGAL_OPERATION)
+    // 写し直せる
+    assert(vspace.map_frame(s(10), &vs, va, kura_abi.MAP_R | kura_abi.MAP_SPLIT) == kura_abi.OK)
+    assert(vspace.translate(0x4000, va) == Some(0x20_0000))
+    vspace.asid_free(asid)
+}

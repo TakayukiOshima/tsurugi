@@ -61,6 +61,33 @@ pub fn put(p: &str, data: &[]u8) {
     raw_put(n.as_str(), data)
     log_put(n.as_str())
 }
+/// 正規化した絶対パス p のファイルがあるか（中身は写さない）
+pub fn exists(p: &str) -> bool { fs().files.get(&String.from(p)).is_some() }
+/// 同上の大きさ（なければ None）
+pub fn size_of(p: &str) -> Option[u64] { match fs().files.get(&String.from(p)) { Some(d) => Some(d.len() as u64), None => None } }
+/// 同上の [off, off + n) を読む（終わりより先は短くなる。なければ None）
+pub fn read_at(p: &str, off: u64, n: u64) -> Option[Vec[u8]] {
+    let d = fs().files.get(&String.from(p))?
+    let len = d.len() as u64
+    if off >= len { return Some(Vec.new()) }
+    let e = if len - off < n { len } else { off + n }
+    Some(Vec.from_slice(&d.as_slice()[off as usize..e as usize]))
+}
+/// 同上の off に data を書く（終わりより先なら 0 で埋めて伸ばす）。記録は sync で行う。なければ false
+pub fn write_at(p: &str, off: u64, data: &[]u8) -> bool {
+    let d = match fs().files.get_mut(&String.from(p)) { Some(d) => d, None => return false }
+    let end = off as usize + data.len()
+    if d.len() < end { d.resize(end, 0u8) }
+    let mut j = 0usize
+    while j < data.len() { d[off as usize + j] = data[j]; j += 1 }
+    true
+}
+/// 同上の大きさを n にする（伸ばした分は 0）。なければ false
+pub fn set_len(p: &str, n: u64) -> bool {
+    match fs().files.get_mut(&String.from(p)) { Some(d) => { d.resize(n as usize, 0u8); true }, None => false }
+}
+/// 同上の今の中身を記録する（write_at・set_len で変えたあと、close・fsync のとき）
+pub fn sync(p: &str) { log_put(p) }
 pub fn remove(p: &str) { let n = resolve(p); if fs().files.remove(&n).is_some() { log(store.OP_DEL, n.as_str(), &[]) } }
 
 // ---------------- 永続化（store.tsr）との間 ----------------

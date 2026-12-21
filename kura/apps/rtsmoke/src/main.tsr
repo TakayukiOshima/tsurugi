@@ -140,6 +140,13 @@ fn linux_test() {
     let sgt = String.from_utf8_lossy(sg.stdout.as_slice())
     println("RTSMOKE: linux {} (status {})", sgt.trim(), sg.status)
     check("linux signals (handlers, mask, SIGSEGV, timers, EINTR, pthread_cancel, sigaltstack)", sg.status == 0 && sgt.contains("user=1 mask=1 segv=1 alarm=1 eintr=1 cancel=1 altstack=1"))
+    let p0 = kura_rt.linux.preempts()
+    let lm = std.process.Command.new("/bin/lxtest").arg("limits").current_dir("/lx").timeout_ms(120000).output().unwrap()
+    let lmt = String.from_utf8_lossy(lm.stdout.as_slice())
+    println("RTSMOKE: linux {} (status {}, threads stopped for signals {})", lmt.trim().replace("\n", " | "), lm.status, kura_rt.linux.preempts() - p0)
+    check("linux limits (signals to running threads, mprotect, 100 threads, shared open files)", lm.status == 0
+        && lmt.contains("limits: alarm=1 spin=1 busy=1 term=1 guard=1 ro=1 efault=1 nx=1 rx=1 wx=1 unmapped=1 fork=1 threads100=1 seen=1 renamed=1 unlinked=1 big=1")
+        && kura_rt.linux.preempts() - p0 >= 3)
     let ab = std.process.Command.new("/bin/lxtest").arg("abort").current_dir("/lx").timeout_ms(30000).output().unwrap()
     check("linux abort ends with SIGABRT", ab.status == 134 && String.from_utf8_lossy(ab.stdout.as_slice()).contains("aborting"))
     let sp = std.process.Command.new("/bin/lxtest").arg("spawn").current_dir("/lx").timeout_ms(60000).output().unwrap()

@@ -6,12 +6,13 @@
 //!
 //! 子の空間（ゲストのアドレス、1 TiB 未満）：
 //! - ELF の LOAD（4 KiB の Frame。ページごとに R・RX・RW、W と X の両方は断る）。PIE は PIE_BASE に置く。動的リンクは断る
-//! - brk の領域（ELF の後ろの 2 MiB 境界から）と mmap の領域（MMAP_BASE から）：2 MiB の Frame を必要になったときに足す
+//! - brk の領域（ELF の後ろの 2 MiB 境界から）と mmap の領域（MMAP_BASE から）：2 MiB の Frame を必要になったときに足す。
+//!   mprotect・PROT_NONE・munmap で一部の権限を変えたブロックは 4 KiB のエントリで写し直す（下の「ページの権限」）
 //! - スタック（STACK_TOP の下 8 MiB）：引数・環境変数・補助ベクタ（AT_PHDR・AT_RANDOM など）を Linux と同じ形で置く
 //! 子のページはすべて親の空間にも写す（親の位置 = mirror + ゲストのアドレス）ので、親はそのまま読み書きできる。
 //! ゲストのアドレスは写した範囲の中かを必ず確かめる（外なら -EFAULT）。
 //!
-//! ファイルは親の RAM のファイルシステム（fs.tsr）を使う。読み書きできるのは作業ディレクトリと環境変数で渡した
+//! ファイルは親の RAM のファイルシステム（fs.tsr）を直接読み書きする（開くときに写さない。開いたまま消されたものだけ中身を持つ）。読み書きできるのは作業ディレクトリと環境変数で渡した
 //! ディレクトリの下だけ、読むだけなのは環境変数で渡したファイル（Kura の子プロセスと同じ規則）。/dev/null・/dev/urandom もある。
 //! ソケットは親のソケット（sock.tsr）を使い、外部通信の宛先は KURA_NET で許したものだけ（spawn.kura_rt.spawn.NetProxy と同じ検査）。
 //! 待つ syscall（ソケットの read・accept、poll・epoll_wait・nanosleep）は返信を遅らせて、親が繰り返し試す。
@@ -19,7 +20,7 @@
 //! フォールトの印（badge）にスレッドの番号を入れる（親はどのスレッドの syscall かをそれで知る）。futex は親が待ち行列を持ち、
 //! WAIT は値を確かめてから返信を遅らせ、WAKE が起こす。スレッドの exit は CLONE_CHILD_CLEARTID の欄を 0 にして起こし、
 //! 最後のスレッドの exit か exit_group でプロセスが終わる。終わったスレッドの TCB などは次の clone で使い直す。
-//! シグナルは syscall の区切りで届ける（下の「シグナル」）。
+//! シグナルは syscall の区切りで届け、syscall をせずに動いているスレッドへは止めて届ける（下の「シグナル」）。
 //! 子プロセス：clone(CLONE_VM | CLONE_VFORK)・vfork の子は、execve まで親の空間で動くスレッドとして扱い（fd の表・
 //! シグナルの扱い・作業ディレクトリは自分の写しを持つ）、execve で別の区画に新しい Linux のプロセスを起こす（posix_spawn・
 //! system・popen はこの形）。子は親と同じサンドボックス（読み書きできるディレクトリ・宛先・資源の制限）を受け継ぐ。
@@ -55,8 +56,9 @@ const BLOCK: u64 = 2097152
 const OUT_MAX: usize = 4194304
 const MAX_FDS: usize = 256
 pub const TID: u64 = 100
-/// 1 つのプロセスのスレッドの上限
-pub const MAX_THREADS: usize = 32
+/// 1 つのプロセスのスレッドの上限（スレッドごとに区画から TCB・SchedContext・Reply と、CSpace の欄を 4 つ使う。
+/// 区画か欄が足りなければ、上限の前でも clone は EAGAIN）
+pub const MAX_THREADS: usize = 256
 
 // errno
 const EPERM: i64 = 1
@@ -73,6 +75,7 @@ const EINVAL: i64 = 22
 const EMFILE: i64 = 24
 const ENOTTY: i64 = 25
 const ESPIPE: i64 = 29
+const EFBIG: i64 = 27
 const ERANGE: i64 = 34
 const ENOSYS: i64 = 38
 const ETIMEDOUT: i64 = 110
@@ -176,14 +179,17 @@ struct F {
     cloexec: bool
     /// socketpair の端：書くほうのパイプ（読むほうは pfd。-1 はふつうのパイプ）
     pw: i32
+    /// ファイル：開いたあとに消された（中身は data に持つ）。そうでなければ中身は RAM のファイルシステム（path）にあり、
+    /// 読み書きはそこへ直接行う（ほかの fd・プロセスからもすぐ見える）
+    detached: bool
 }
 
 fn f_new(kind: u8) -> F {
-    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new(), cloexec: false, pw: -1 }
+    F { kind: kind, path: String.new(), data: Vec.new(), pos: 0, write: false, append: false, dirty: false, nonblock: false, pfd: -1, stream: false, ents: Vec.new(), ep: Vec.new(), cloexec: false, pw: -1, detached: false }
 }
 
 fn f_copy(f: &F) -> F {
-    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone(), cloexec: f.cloexec, pw: f.pw }
+    F { kind: f.kind, path: f.path.clone(), data: f.data.clone(), pos: f.pos, write: f.write, append: f.append, dirty: f.dirty, nonblock: f.nonblock, pfd: f.pfd, stream: f.stream, ents: f.ents.clone(), ep: f.ep.clone(), cloexec: f.cloexec, pw: f.pw, detached: f.detached }
 }
 
 // ---------------- パイプ（プロセスをまたぐ。親のランタイムの中に 1 つの表） ----------------
@@ -294,9 +300,11 @@ struct Pg { va: u64, frame: u64, mslot: u64, perm: u64, shadow: Vec[u8] }
 /// Pg.perm の PROT_NONE（kura_abi.MAP_R は 0 なので別の値）
 const PG_NONE: u64 = 0xFF
 
-/// 写した Frame：番地、大きさのビット数、権限、空間に写したケイパビリティの欄、親の窓の欄、
-/// コピーオンライトの組（0 は自分だけのもの）、組のために書けなくしているか
-struct Mp { va: u64, bits: u64, perm: u64, frame: u64, win: u64, cow: u64, ro: bool }
+/// 写した Frame：番地、大きさのビット数、権限（4 KiB の Frame は PG_NONE もある）、空間に写したケイパビリティの欄、親の窓の欄、
+/// コピーオンライトの組（0 は自分だけのもの）、組のために書けなくしているか。
+/// split なら 2 MiB の Frame を 4 KiB のエントリで写し（kura_abi.MAP_SPLIT）、pp にページごとの権限を持つ（mprotect・
+/// PROT_NONE の見張りのページ・munmap した範囲）
+struct Mp { va: u64, bits: u64, perm: u64, frame: u64, win: u64, cow: u64, ro: bool, split: bool, pp: Vec[u8] }
 
 // ---------------- fork のコピーオンライト ----------------
 //
@@ -389,8 +397,8 @@ pub fn cow_stats() -> (u64, u64) {
 /// fork の子に写すもの：親の空間（写した Frame の並びと、親の空間での窓）、ヒープの状態、シグナルの扱い、
 /// 呼んだスレッドの文脈（rax = 0）・FS base・mask、CLONE_CHILD_SETTID・CLONE_CHILD_CLEARTID の欄
 pub struct ForkSrc {
-    /// 番地、大きさのビット数、権限、組
-    maps: Vec[(u64, u64, u64, u64)]
+    /// 番地、大きさのビット数、権限、組、ページごとの権限（分けていなければ空）
+    maps: Vec[(u64, u64, u64, u64, Vec[u8])]
     mirror: u64
     brk_start: u64
     brk: u64
@@ -398,6 +406,7 @@ pub struct ForkSrc {
     mmap_next: u64
     mmap_end: u64
     free: Vec[(u64, u64)]
+    lazy: Vec[(u64, u64)]
     frames_left: u64
     sa: Vec[[4]u64]
     mask: u64
@@ -494,6 +503,15 @@ pub struct Proc {
     maps: Vec[Mp]
     /// コピーオンライトで書けなくしている写像の数（0 ならゲストに書く前に調べなくてよい）
     cow_ro: u64
+    /// 権限を変えた写像（ページごとに分けた 2 MiB、PG_NONE の 4 KiB）の数（0 なら親が読み書きする前に権限を調べなくてよい）・
+    /// 分けた 2 MiB の数（PageTable 512 個ごとに 2 MiB の分を frames_left から取っておく）・
+    /// PROT_NONE で取って、まだ開けていない範囲（あとで裏付けたブロックでも触れないようにする）
+    guarded: u64
+    splits: u64
+    lazy: Vec[(u64, u64)]
+    /// 写し直しの間のフォールトをやり直したページと回数
+    retry_pg: u64
+    retry_n: u64
     /// execve で自分の区画を次のプログラムに譲った（スレッド・Endpoint などはもうない）
     pub released: bool
     /// io_uring
@@ -585,7 +603,7 @@ impl Proc {
             // SAFETY: 単一スレッド
             if e.as_str() == "KURA_LX_TRACE=1" { unsafe { LX_TRACE = true } }
         }
-        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), cow_ro: 0, released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
+        let mut p = Proc { b: b, vs: vs, mirror: mirror, ranges: Vec.new(), maps: Vec.new(), cow_ro: 0, guarded: 0, splits: 0, lazy: Vec.new(), retry_pg: 0, retry_n: 0, released: false, urs: Vec.new(), pages: Vec.new(), lib_next: LIB_BASE, frames_left: heap_frames, brk_start: 0, brk: 0, brk_mapped: 0, mmap_next: MMAP_BASE, mmap_end: STACK_TOP - STACK_FRAMES * BLOCK - BLOCK,
             free: Vec.new(), fds: Vec.new(), cwd: String.from(cwd), rw: rw, ro: ro, stdin: Vec.from_slice(stdin), stdin_pos: 0, out: Vec.new(), err: Vec.new(), th: Vec.new(), cur: 0, replies: Vec.new(), kit: None, sa: Vec.new(), ppend: 0, alarm_at: 0, alarm_every: 0, pid: TID, ppid: 1, kids: Vec.new(), execd: 0, net: None, lim: std.process.Limits.none(), end_ns: 0, told: Vec.new(), exe: String.from(exe), count: 0 }
         match inh {
             // execve で起こした子：親の fd の表（execve の時点のもの）と番号を受け継ぐ
@@ -644,7 +662,7 @@ impl Proc {
             self.b.map(f, self.vs, va, kura_abi.MAP_RW)
             let w = self.mirror_slot(f, va)
             if w == 0 { return None }
-            self.maps.push(Mp { va: va, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false })
+            self.maps.push(Mp { va: va, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false, split: false, pp: Vec.new() })
             k += 1
         }
         self.add_range(STACK_TOP - STACK_FRAMES * BLOCK, STACK_TOP)
@@ -701,7 +719,7 @@ impl Proc {
             let w = self.mirror_slot(f, pg.0)
             if w == 0 { return None }
             self.add_range(pg.0, pg.0 + 4096)
-            self.maps.push(Mp { va: pg.0, bits: 12, perm: perm, frame: f, win: w, cow: 0, ro: false })
+            self.maps.push(Mp { va: pg.0, bits: 12, perm: perm, frame: f, win: w, cow: 0, ro: false, split: false, pp: Vec.new() })
         }
         if !self.b.ok { return None }
         // ファイルの中身を写す（bss は Frame が 0 なので何もしない）
@@ -724,18 +742,25 @@ impl Proc {
     /// 書いたときに写す（コピーオンライト）
     fn fork_from(&mut self, s: &ForkSrc) -> bool {
         for m in s.maps.iter() {
-            let (va, bits, perm, g) = *m
+            let (va, bits, perm, g) = (m.0, m.1, m.2, m.3)
             let orig = cow_grp(g).frame
             let c = self.b.take()
             if !self.b.ok || inv.copy(server.S_CNODE, c, server.S_CNODE, orig, kura_abi.R_ALL) != kura_abi.OK { self.cow_leave(); return false }
-            let rw = perm == kura_abi.MAP_RW
-            self.b.map(c, self.vs, va, if rw { kura_abi.MAP_R } else { perm })
-            let w = if self.b.ok { self.mirror_slot(orig, va) } else { 0 }
-            if w == 0 { let _ = inv.delete(server.S_CNODE, c); self.cow_leave(); return false }
+            let pp = m.4.clone()
+            let split = !pp.is_empty()
+            let mut rw = perm == kura_abi.MAP_RW
+            if split { rw = false; for x in pp.iter() { if *x as u64 == kura_abi.MAP_RW { rw = true } } }
+            if split && self.splits % 512 == 0 { if self.frames_left == 0 { let _ = inv.delete(server.S_CNODE, c); self.cow_leave(); return false }; self.frames_left -= 1 }
+            if split { self.splits += 1 }
+            self.maps.push(Mp { va: va, bits: bits, perm: perm, frame: c, win: 0, cow: g, ro: rw, split: split, pp: pp })
+            let k = self.maps.len() - 1
+            if split || perm == PG_NONE { self.guarded += 1 }
+            let w = if self.mp_map(k, c) { self.mirror_slot(orig, va) } else { 0 }
+            if w == 0 { let _ = self.maps.pop(); let _ = inv.delete(server.S_CNODE, c); self.cow_leave(); return false }
+            self.maps[k].win = w
             cow_grp(g).members += 1
             if rw { self.cow_ro += 1 }
             self.add_range(va, va + (1u64 << bits))
-            self.maps.push(Mp { va: va, bits: bits, perm: perm, frame: c, win: w, cow: g, ro: rw })
         }
         self.brk_start = s.brk_start
         self.brk = s.brk
@@ -743,6 +768,7 @@ impl Proc {
         self.mmap_next = s.mmap_next
         self.mmap_end = s.mmap_end
         self.free = s.free.clone()
+        self.lazy = s.lazy.clone()
         self.frames_left = s.frames_left
         self.sa = s.sa.clone()
         self.lib_next = s.lib_next
@@ -768,14 +794,14 @@ impl Proc {
     /// 同上。force なら組に自分しかいなくても写す（Frame を作った区画がなくなるとき）
     fn cow_copy(&mut self, k: usize, force: bool) -> bool {
         let m = &self.maps[k]
-        let (va, bits, perm, g, frame, win, was_ro) = (m.va, m.bits, m.perm, m.cow, m.frame, m.win, m.ro)
+        let (va, bits, perm, g, frame, win, was_ro, split) = (m.va, m.bits, m.perm, m.cow, m.frame, m.win, m.ro, m.split)
+        let pp = m.pp.clone()
         let orig = cow_grp(g).frame
         if cow_grp(g).members == 1 && !force {
             // 組に自分しかいない：写さずに書けるように写し直す
             let _ = inv.frame_unmap(frame)
-            self.b.map(frame, self.vs, va, kura_abi.MAP_RW)
-            if !self.b.ok { self.b.ok = true; io.puts("kura_rt: linux: cow: cannot remap\n"); return false }
             self.maps[k].ro = false
+            if !self.mp_map(k, frame) { io.puts("kura_rt: linux: cow: cannot remap\n"); return false }
             self.cow_ro -= 1
             if frame == orig { self.maps[k].cow = 0; cow_leave_grp(g) }
             // SAFETY: 単一スレッド
@@ -805,9 +831,8 @@ impl Proc {
         // 子の空間の写像を替える（元のケイパビリティは区画の片付けまで残す）
         let _ = inv.frame_unmap(frame)
         if frame != orig { self.b.drop_slot(frame) }
-        self.b.map(f, self.vs, va, perm)
-        if !self.b.ok { self.b.ok = true; io.puts("kura_rt: linux: cow: cannot map\n"); return false }
-        self.maps[k] = Mp { va: va, bits: bits, perm: perm, frame: f, win: w, cow: 0, ro: false }
+        self.maps[k] = Mp { va: va, bits: bits, perm: perm, frame: f, win: w, cow: 0, ro: false, split: split, pp: pp }
+        if !self.mp_map(k, f) { io.puts("kura_rt: linux: cow: cannot map\n"); return false }
         if was_ro { self.cow_ro -= 1 }
         cow_leave_grp(g)
         // SAFETY: 単一スレッド
@@ -1062,6 +1087,7 @@ impl Proc {
     fn rd(&self, a: u64, n: u64) -> Option[Vec[u8]] {
         if n == 0 { return Some(Vec.new()) }
         if !self.ok(a, n) { return self.rd_pages(a, n) }
+        if !self.prot_ok(a, n, false) { return None }
         // SAFETY: ok で写した範囲と確かめた
         Some(Vec.from_slice(unsafe { std.intrinsics.slice_from_raw_parts((self.mirror + a) as *const u8, n as usize) }))
     }
@@ -1087,6 +1113,11 @@ impl Proc {
     }
 
     fn wr(&mut self, a: u64, d: &[]u8) -> bool {
+        if !self.prot_ok(a, d.len() as u64, true) { return false }
+        self.wr_raw(a, d)
+    }
+    /// ゲストの権限を見ずに書く（ファイルの写像の中身を入れるとき）
+    fn wr_raw(&mut self, a: u64, d: &[]u8) -> bool {
         if d.is_empty() { return true }
         if !self.ok(a, d.len() as u64) { return false }
         if !self.own(a, d.len() as u64) { return false }
@@ -1176,11 +1207,157 @@ impl Proc {
                 if w == 0 { self.b.ok = true; return false }
                 self.frames_left -= 1
                 self.add_range(blk, blk + BLOCK)
-                self.maps.push(Mp { va: blk, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false })
+                self.maps.push(Mp { va: blk, bits: 21, perm: kura_abi.MAP_RW, frame: f, win: w, cow: 0, ro: false, split: false, pp: Vec.new() })
+                // このブロックのうち PROT_NONE で取った（まだ開けていない）ページは触れないように
+                let mut none: Vec[(u64, u64)] = Vec.new()
+                for r in self.lazy.iter() {
+                    if r.1 <= blk || r.0 >= blk + BLOCK { continue }
+                    none.push((if r.0 > blk { r.0 } else { blk }, if r.1 < blk + BLOCK { r.1 } else { blk + BLOCK }))
+                }
+                for r in none.iter() { if !self.set_prot(r.0, r.1, PG_NONE) { return false } }
             }
             blk += BLOCK
         }
         true
+    }
+
+    // ---------------- ページの権限（mprotect） ----------------
+    //
+    // ELF の LOAD は 4 KiB の Frame ごと、brk・mmap・スタックは 2 MiB の Frame で写す。2 MiB の Frame の一部の権限を
+    // 変えるときは、その Frame を 4 KiB のエントリで写し直し（kura_abi.MAP_SPLIT、PageTable を 1 つ使う）、ページごとに
+    // kura_abi.L_FRAME_PROTECT で R・RW・RX・触れない（PG_NONE）にする。W と X の両方は断る（W^X）。
+    // 親の窓は変えない（親は syscall の引数を読み書きする前に、ゲストの権限を確かめる：書けないなら -EFAULT）
+
+    /// 写した Frame k のうち書けるページがあるか
+    fn mp_writable(&self, k: usize) -> bool {
+        let m = &self.maps[k]
+        if !m.split { return m.perm == kura_abi.MAP_RW }
+        for x in m.pp.iter() { if *x as u64 == kura_abi.MAP_RW { return true } }
+        false
+    }
+
+    /// 写した Frame k の、番地 a のページの権限
+    fn page_perm(&self, k: usize, a: u64) -> u64 {
+        let m = &self.maps[k]
+        if m.split { m.pp[((a - m.va) >> 12) as usize] as u64 } else { m.perm }
+    }
+
+    /// 写した Frame k（ケイパビリティ frame）を子の空間に写す。コピーオンライトで書けなくしているなら、書けるページを R で
+    fn mp_map(&mut self, k: usize, frame: u64) -> bool {
+        let (va, perm, split, ro) = (self.maps[k].va, self.maps[k].perm, self.maps[k].split, self.maps[k].ro)
+        let eff = |p: u64| -> u64 { if ro && p == kura_abi.MAP_RW { kura_abi.MAP_R } else { p } }
+        if !split {
+            if perm == PG_NONE { return true }
+            self.b.map(frame, self.vs, va, eff(perm))
+            if !self.b.ok { self.b.ok = true; return false }
+            return true
+        }
+        self.b.map(frame, self.vs, va, kura_abi.MAP_R | kura_abi.MAP_SPLIT)
+        if !self.b.ok { self.b.ok = true; return false }
+        let mut i = 0usize
+        while i < 512 {
+            let p = eff(self.maps[k].pp[i] as u64)
+            let mut j = i + 1
+            while j < 512 && eff(self.maps[k].pp[j] as u64) == p { j += 1 }
+            if p != kura_abi.MAP_R {
+                let q = if p == PG_NONE { kura_abi.MAP_NONE } else { p }
+                if inv.frame_protect(frame, i as u64, (j - i) as u64, q) != kura_abi.OK { return false }
+            }
+            i = j
+        }
+        true
+    }
+
+    /// 2 MiB の Frame k をページごとの権限で写し直す
+    fn split_map(&mut self, k: usize) -> bool {
+        // PageTable（4 KiB）の分：512 個ごとに 2 MiB を取っておく
+        if self.splits % 512 == 0 {
+            if self.frames_left == 0 { return false }
+            self.frames_left -= 1
+        }
+        self.splits += 1
+        let f = self.maps[k].frame
+        let _ = inv.frame_unmap(f)
+        let p = self.maps[k].perm as u8
+        self.maps[k].split = true
+        self.maps[k].pp = Vec.new()
+        let mut i = 0
+        while i < 512 { self.maps[k].pp.push(p); i += 1 }
+        self.guarded += 1
+        self.mp_map(k, f)
+    }
+
+    /// [a, e) の写したページの権限を perm（MAP_R・MAP_RW・MAP_RX・PG_NONE）にする。写していない部分は何もしない
+    fn set_prot(&mut self, a: u64, e: u64, perm: u64) -> bool {
+        // 写し直しの間のフォールトの数え直し
+        self.retry_n = 0
+        let mut k = 0usize
+        while k < self.maps.len() {
+            let va = self.maps[k].va
+            let end = va + (1u64 << self.maps[k].bits)
+            if end <= a || va >= e { k += 1; continue }
+            if self.maps[k].bits == 12 {
+                if self.maps[k].perm != perm {
+                    let f = self.maps[k].frame
+                    if self.maps[k].perm != PG_NONE { let _ = inv.frame_unmap(f) }
+                    if perm == PG_NONE { self.guarded += 1 } else if self.maps[k].perm == PG_NONE { self.guarded -= 1 }
+                    self.maps[k].perm = perm
+                    if !self.mp_map(k, f) { return false }
+                }
+                k += 1
+                continue
+            }
+            if !self.maps[k].split {
+                if self.maps[k].perm == perm { k += 1; continue }
+                if !self.split_map(k) { return false }
+            }
+            let lo = if a > va { a } else { va }
+            let hi = if e < end { e } else { end }
+            let i0 = (lo - va) >> 12
+            let i1 = (hi - va + 4095) >> 12
+            let mut i = i0
+            while i < i1 { self.maps[k].pp[i as usize] = perm as u8; i += 1 }
+            let p = if self.maps[k].ro && perm == kura_abi.MAP_RW { kura_abi.MAP_R } else { perm }
+            if inv.frame_protect(self.maps[k].frame, i0, i1 - i0, if p == PG_NONE { kura_abi.MAP_NONE } else { p }) != kura_abi.OK { return false }
+            k += 1
+        }
+        true
+    }
+
+    /// 親が [a, a + n) を読む（write なら書く）前に：ゲストの権限で読める（書ける）か
+    fn prot_ok(&self, a: u64, n: u64, write: bool) -> bool {
+        if self.guarded == 0 { return true }
+        for m in self.maps.iter() {
+            if !m.split && m.perm != PG_NONE { continue }
+            let end = m.va + (1u64 << m.bits)
+            if end <= a || m.va >= a + n { continue }
+            if !m.split { return false }
+            let lo = if a > m.va { a } else { m.va }
+            let hi = if a + n < end { a + n } else { end }
+            let mut i = (lo - m.va) >> 12
+            while i < (hi - m.va + 4095) >> 12 {
+                let p = m.pp[i as usize] as u64
+                if p == PG_NONE || (write && p != kura_abi.MAP_RW) { return false }
+                i += 1
+            }
+        }
+        true
+    }
+
+    /// PROT_NONE で取った範囲を覚える・開けた範囲を除く
+    fn lazy_add(&mut self, a: u64, e: u64) {
+        self.lazy_remove(a, e)
+        if self.lazy.len() < 4096 { self.lazy.push((a, e)) }
+    }
+    fn lazy_remove(&mut self, a: u64, e: u64) {
+        if self.lazy.is_empty() { return }
+        let mut out: Vec[(u64, u64)] = Vec.new()
+        for r in self.lazy.iter() {
+            if r.1 <= a || r.0 >= e { out.push(*r); continue }
+            if r.0 < a { out.push((r.0, a)) }
+            if r.1 > e { out.push((e, r.1)) }
+        }
+        self.lazy = out
     }
 
     fn zero(&mut self, a: u64, n: u64) {
@@ -1234,7 +1411,10 @@ impl Proc {
             return -EINVAL
         }
         // ライブラリの領域（4 KiB のページごとの権限）：その中への MAP_FIXED、実行できる写像、ELF のファイルの写像（ld.so）
-        let elf_file = !anon && fd >= 0 && (fd as usize) < self.fds.len() && self.fds[fd as usize].kind == K_FILE && self.fds[fd as usize].data.len() >= 4 && self.fds[fd as usize].data[0] == 0x7fu8 && self.fds[fd as usize].data[1] == 0x45u8 && self.fds[fd as usize].data[2] == 0x4cu8 && self.fds[fd as usize].data[3] == 0x46u8
+        let elf_file = !anon && fd >= 0 && (fd as usize) < self.fds.len() && self.fds[fd as usize].kind == K_FILE && {
+            let h = self.f_read(fd as usize, 0, 4)
+            h.len() == 4 && h[0] == 0x7fu8 && h[1] == 0x45u8 && h[2] == 0x4cu8 && h[3] == 0x46u8
+        }
         if (fixed && addr >= LIB_BASE && addr < LIB_END) || (!fixed && (prot & 4 != 0 || elf_file)) {
             let at = if fixed {
                 if addr & 4095 != 0 { return -EINVAL }
@@ -1249,13 +1429,12 @@ impl Proc {
             let file = if anon { None } else {
                 let i = fd as usize
                 if fd < 0 || i >= self.fds.len() || self.fds[i].kind != K_FILE { return -EBADF }
-                let d = &self.fds[i].data
-                let lo = if off < d.len() as u64 { off } else { d.len() as u64 }
-                let hi = if lo + n < d.len() as u64 { lo + n } else { d.len() as u64 }
-                Some((Vec.from_slice(&d.as_slice()[lo as usize..hi as usize]), 0u64))
+                Some((self.f_read(i, off, n), 0u64))
             }
             return self.lib_mmap(at, n, prot, file)
         }
+        // brk・mmap の領域の権限（PROT_NONE は触れない。W と X の両方は断る）
+        let perm = if prot & 7 == 0 { PG_NONE } else { match Proc.pg_perm(prot) { Some(p) => p, None => return -EACCES } }
         let mut at = 0u64
         if fixed {
             // 自分で前に取った範囲の上に重ねるときだけ（0 にして返す）
@@ -1288,32 +1467,43 @@ impl Proc {
             // ファイルの写像：中身を写す（書いても元のファイルは変わらない）
             let i = fd as usize
             if fd < 0 || i >= self.fds.len() || self.fds[i].kind != K_FILE { return -EBADF }
-            let d = &self.fds[i].data
-            if off < d.len() as u64 {
-                let m = if (d.len() as u64 - off) < len { d.len() as u64 - off } else { len }
-                let part = Vec.from_slice(&d.as_slice()[off as usize..(off + m) as usize])
-                let _ = self.wr(at, part.as_slice())
-            }
+            let part = self.f_read(i, off, len)
+            if !part.is_empty() { let _ = self.wr_raw(at, part.as_slice()) }
         }
+        if perm == PG_NONE { self.lazy_add(at, at + n) } else { self.lazy_remove(at, at + n) }
+        if !self.set_prot(at, at + n, perm) { return -ENOMEM }
         at as i64
     }
 
-    /// mprotect：読み書きを許す範囲がまだ裏付けのない予約なら裏付ける（権限そのものは変えない。すべて RW）
+    /// mprotect：ページの権限を変える（R・RW・RX・PROT_NONE。W と X の両方は EACCES）。開ける範囲がまだ裏付けのない
+    /// 予約（PROT_NONE で取った mmap）なら裏付ける
     fn sys_mprotect(&mut self, a: u64, len: u64, prot: u64) -> i64 {
         if a & 4095 != 0 { return -EINVAL }
         let n = align_up(len, 4096)
         if a >= LIB_BASE && a < LIB_END && n <= LIB_END - a { return self.lib_mprotect(a, n, prot) }
-        if prot & 3 == 0 || n == 0 || self.ok(a, n) { return 0 }
-        if !self.reserved(a, n) { return -ENOMEM }
-        if self.back(a, a + n) { 0 } else { -ENOMEM }
+        if n == 0 { return 0 }
+        if a >= GUEST_LIMIT || n > GUEST_LIMIT - a { return -ENOMEM }
+        let perm = if prot & 7 == 0 { PG_NONE } else { match Proc.pg_perm(prot) { Some(p) => p, None => return -EACCES } }
+        if perm == PG_NONE {
+            if self.reserved(a, n) { self.lazy_add(a, a + n) }
+        } else {
+            self.lazy_remove(a, a + n)
+            if !self.ok(a, n) {
+                if !self.reserved(a, n) { return -ENOMEM }
+                if !self.back(a, a + n) { return -ENOMEM }
+            }
+        }
+        if self.set_prot(a, a + n, perm) { 0 } else { -ENOMEM }
     }
 
     fn sys_munmap(&mut self, a: u64, len: u64) -> i64 {
         if a & 4095 != 0 { return -EINVAL }
         let n = align_up(len, 4096)
         if a >= LIB_BASE && a < LIB_END && n <= LIB_END - a { self.lib_munmap(a, n); return 0 }
-        // mmap の領域の中だけを使い直す（ELF・スタックは外さない）
+        // mmap の領域の中だけを使い直す（ELF・スタックは外さない）。外した範囲は、使い直すまで触れない
         if a >= MMAP_BASE && a + n <= self.mmap_next {
+            self.lazy_add(a, a + n)
+            let _ = self.set_prot(a, a + n, PG_NONE)
             let mut merged = false
             for r in self.free.iter_mut() { if r.1 == a { r.1 = a + n; merged = true; break }; if r.0 == a + n { r.0 = a; merged = true; break } }
             if !merged && self.free.len() < 1024 { self.free.push((a, a + n)) }
@@ -1379,8 +1569,8 @@ impl Proc {
             f.ents = Proc.entries(p.as_str())
             return self.alloc_fd(f, 0)
         }
-        if want_dir { return if fs.read(p.as_str()).is_some() { -ENOTDIR } else { -ENOENT } }
-        let exists = fs.read(p.as_str()).is_some()
+        if want_dir { return if fs.exists(p.as_str()) { -ENOTDIR } else { -ENOENT } }
+        let exists = fs.exists(p.as_str())
         if writing && !self.may_write(p.as_str()) { return if exists || !create { -EACCES } else { -EACCES } }
         if !writing && !self.may_read(p.as_str()) { return -ENOENT }
         if exists && create && excl { return -EEXIST }
@@ -1391,7 +1581,6 @@ impl Proc {
         }
         let mut f = f_new(K_FILE)
         f.path = p.clone()
-        f.data = if exists && !trunc { fs.read(p.as_str()).unwrap_or(Vec.new()) } else { Vec.new() }
         f.write = acc != 0
         f.append = flags & 0x400 != 0
         f.dirty = !exists || trunc
@@ -1399,14 +1588,68 @@ impl Proc {
         f.cloexec = flags & 0x80000 != 0
         let r = self.alloc_fd(f, 0)
         if r >= 0 && !exists { fs.put(p.as_str(), &[]) }
+        if r >= 0 && exists && trunc { let _ = fs.set_len(p.as_str(), 0) }
         r
     }
 
+    /// 書いたファイルを記録する（close・fsync・終わるとき）。消されたファイルは記録しない
     fn flush(&mut self, i: usize) {
         if self.fds[i].kind == K_FILE && self.fds[i].dirty {
-            let p = self.fds[i].path.clone()
-            fs.put(p.as_str(), self.fds[i].data.as_slice())
+            if !self.fds[i].detached { fs.sync(self.fds[i].path.as_str()) }
             self.fds[i].dirty = false
+        }
+    }
+
+    // ---------------- 開いたファイルの中身 ----------------
+
+    /// 開いたファイルがなくなっていたら（ほかから消された）、空の中身を持つものにする
+    fn f_check(&mut self, i: usize) {
+        if !self.fds[i].detached && !fs.exists(self.fds[i].path.as_str()) { self.fds[i].detached = true; self.fds[i].data = Vec.new() }
+    }
+    fn f_len(&self, i: usize) -> u64 {
+        if self.fds[i].detached { self.fds[i].data.len() as u64 } else { fs.size_of(self.fds[i].path.as_str()).unwrap_or(0) }
+    }
+    /// [pos, pos + n) を読む（終わりより先は短くなる）
+    fn f_read(&self, i: usize, pos: u64, n: u64) -> Vec[u8] {
+        let f = &self.fds[i]
+        if !f.detached { return fs.read_at(f.path.as_str(), pos, n).unwrap_or(Vec.new()) }
+        let dl = f.data.len() as u64
+        if pos >= dl { return Vec.new() }
+        let e = if dl - pos < n { dl } else { pos + n }
+        Vec.from_slice(&f.data.as_slice()[pos as usize..e as usize])
+    }
+    fn f_write(&mut self, i: usize, pos: u64, data: &[]u8) {
+        self.f_check(i)
+        let f = &mut self.fds[i]
+        f.dirty = true
+        if !f.detached { let _ = fs.write_at(f.path.as_str(), pos, data); return }
+        let end = pos as usize + data.len()
+        if f.data.len() < end { f.data.resize(end, 0u8) }
+        let mut j = 0usize
+        while j < data.len() { f.data[pos as usize + j] = data[j]; j += 1 }
+    }
+    fn f_trunc(&mut self, i: usize, n: u64) {
+        self.f_check(i)
+        let f = &mut self.fds[i]
+        f.dirty = true
+        if f.detached { f.data.resize(n as usize, 0u8) } else { let _ = fs.set_len(f.path.as_str(), n) }
+    }
+    /// p が消される・名前が変わる前に：このプロセスの開いた fd が中身を失わないようにする
+    fn f_unlinking(&mut self, p: &str) {
+        let mut k = 0usize
+        while k < self.fds.len() {
+            if self.fds[k].kind == K_FILE && !self.fds[k].detached && self.fds[k].path.as_str() == p {
+                self.fds[k].data = fs.read(p).unwrap_or(Vec.new())
+                self.fds[k].detached = true
+            }
+            k += 1
+        }
+    }
+    fn f_renamed(&mut self, from: &str, to: &str) {
+        let mut k = 0usize
+        while k < self.fds.len() {
+            if self.fds[k].kind == K_FILE && !self.fds[k].detached && self.fds[k].path.as_str() == from { self.fds[k].path = String.from(to) }
+            k += 1
         }
     }
 
@@ -1479,8 +1722,8 @@ impl Proc {
         if p == "/dev/null" || p == "/dev/urandom" { return Some(self.stat_buf(p, K_NULL, 0)) }
         if fs.is_dir(p) { if !self.may_read(p) && !Proc.under(p, &self.ro) { return None }; return Some(self.stat_buf(p, K_DIR, 4096)) }
         if !self.may_read(p) { return None }
-        let d = fs.read(p)?
-        Some(self.stat_buf(p, K_FILE, d.len() as u64))
+        let n = fs.size_of(p)?
+        Some(self.stat_buf(p, K_FILE, n))
     }
 
     fn sys_read(&mut self, fd: u64, buf: u64, len: u64, at: Option[u64]) -> Act {
@@ -1499,17 +1742,16 @@ impl Proc {
         if k == K_RANDOM {
             let mut v = Vec.new()
             while (v.len() as u64) < len { v.extend_from_slice(&le64(rdrand())) }
-            let _ = self.wr(buf, &v.as_slice()[0..len as usize])
+            if !self.wr(buf, &v.as_slice()[0..len as usize]) { return Act.Ret(-EFAULT) }
             return Act.Ret(len as i64)
         }
         if k == K_DIR { return Act.Ret(-EISDIR) }
         if k == K_FILE {
             let pos = match at { Some(o) => o, None => self.fds[i].pos }
-            let dl = self.fds[i].data.len() as u64
-            if pos >= dl { return Act.Ret(0) }
-            let n = if dl - pos < len { dl - pos } else { len }
-            let part = Vec.from_slice(&self.fds[i].data.as_slice()[pos as usize..(pos + n) as usize])
-            let _ = self.wr(buf, part.as_slice())
+            let part = self.f_read(i, pos, len)
+            let n = part.len() as u64
+            if n == 0 { return Act.Ret(0) }
+            if !self.wr(buf, part.as_slice()) { return Act.Ret(-EFAULT) }
             if at.is_none() { self.fds[i].pos = pos + n }
             return Act.Ret(n as i64)
         }
@@ -1558,18 +1800,10 @@ impl Proc {
         if k == K_NULL || k == K_RANDOM { return Act.Ret(len as i64) }
         if k == K_FILE {
             if !self.fds[i].write { return Act.Ret(-EBADF) }
-            let f = &mut self.fds[i]
-            let pos = match at { Some(o) => o, None => if f.append { f.data.len() as u64 } else { f.pos } }
+            let pos = match at { Some(o) => o, None => if self.fds[i].append { self.f_len(i) } else { self.fds[i].pos } }
             if pos + len > 256 * 1048576 { return Act.Ret(-ENOMEM) }
-            while (f.data.len() as u64) < pos { f.data.push(0u8) }
-            let mut j = 0usize
-            while j < data.len() {
-                let q = pos as usize + j
-                if q < f.data.len() { f.data[q] = data[j] } else { f.data.push(data[j]) }
-                j += 1
-            }
-            if at.is_none() { f.pos = pos + len }
-            f.dirty = true
+            self.f_write(i, pos, data)
+            if at.is_none() { self.fds[i].pos = pos + len }
             return Act.Ret(len as i64)
         }
         if k == K_SOCK { return self.sock_send(i, data, None) }
@@ -1962,19 +2196,19 @@ impl Proc {
         let mut k = 0usize
         while k < self.maps.len() {
             if self.maps[k].cow == 0 { self.maps[k].cow = cow_new(self.maps[k].frame, self.b.part) }
-            if self.maps[k].perm == kura_abi.MAP_RW && !self.maps[k].ro {
-                let _ = inv.frame_unmap(self.maps[k].frame)
-                self.b.map(self.maps[k].frame, self.vs, self.maps[k].va, kura_abi.MAP_R)
-                if !self.b.ok { self.b.ok = true; let _ = inv.tcb_resume(ptcb); return Act.Exit(128 + SIGSEGV as i32) }
+            if self.mp_writable(k) && !self.maps[k].ro {
+                let f = self.maps[k].frame
+                let _ = inv.frame_unmap(f)
                 self.maps[k].ro = true
                 self.cow_ro += 1
+                if !self.mp_map(k, f) { let _ = inv.tcb_resume(ptcb); return Act.Exit(128 + SIGSEGV as i32) }
             }
             let m = &self.maps[k]
-            shared.push((m.va, m.bits, m.perm, m.cow))
+            shared.push((m.va, m.bits, m.perm, m.cow, m.pp.clone()))
             k += 1
         }
         let src = ForkSrc { maps: shared, mirror: self.mirror, brk_start: self.brk_start, brk: self.brk, brk_mapped: self.brk_mapped,
-            mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
+            mmap_next: self.mmap_next, mmap_end: self.mmap_end, free: self.free.clone(), lazy: self.lazy.clone(), frames_left: self.frames_left, sa: self.sa.clone(),
             mask: self.th[c].mask, fs: if flags & 0x80000 != 0 { tls } else { self.th[c].fs_base }, ctx: cctx,
             settid: if flags & 0x1000000 != 0 { ctid } else { 0 }, clear_tid: if flags & 0x200000 != 0 { ctid } else { 0 },
             pages: self.fork_pages(), lib_next: self.lib_next }
@@ -2830,8 +3064,10 @@ impl Proc {
     // ---------------- シグナル ----------------
     //
     // 届けるのは syscall の区切り：syscall が終わったとき（返す値を rax に置いて handler へ）と、待っている syscall を
-    // 中断するとき（EINTR か、SA_RESTART なら syscall をやり直す位置で）。ユーザのコードを実行中のスレッドへは、次の
-    // syscall のときに届く。handler へ入るには、スレッドを止めて文脈をすべて読み（kura_abi.L_TCB_READ_CONTEXT）、
+    // 中断するとき（EINTR か、SA_RESTART なら syscall をやり直す位置で）。ユーザのコードを実行中のスレッド（syscall を
+    // 待たせていない）へは、親の poll のたびに preempt がスレッドを止めて届ける（計算し続けるスレッドにも SIGALRM・
+    // pthread_kill・SIGKILL が届く）。止めたときに送りかけていた syscall のフォールトは、カーネルが syscall 命令の位置に
+    // 戻すので（TCB の Suspend）、handler から戻るとその syscall をやり直す。handler へ入るには、スレッドを止めて文脈をすべて読み（kura_abi.L_TCB_READ_CONTEXT）、
     // Linux と同じ形の rt_sigframe（ucontext・siginfo・fxsave の内容）をスタックに積んで、handler から始まる文脈を書く。
     // rt_sigreturn はその ucontext から文脈を戻す。フォールト（ページ・一般保護・不正命令・0 除算）も、handler があれば
     // SIGSEGV・SIGILL・SIGFPE として届ける
@@ -3044,6 +3280,36 @@ impl Proc {
         if self.enter_handler(c, sig, &mut ctx, code, 0) { Act.Gone } else { self.close_all(proxy); Act.Exit(128 + SIGSEGV as i32) }
     }
 
+    /// 動いているスレッド（syscall を待たせていない）に届けるシグナルがあれば、止めて handler へ入らせる。
+    /// 既定の動作で終わるなら、その終了コードを返す（親の poll から毎回呼ぶ）
+    pub fn preempt(&mut self, proxy: &mut kura_rt.spawn.NetProxy) -> Option[i32] {
+        if self.execd != 0 || self.released { return None }
+        let mut any = self.ppend != 0
+        for t in self.th.iter() { if t.alive && t.spend != 0 { any = true } }
+        if !any { return None }
+        let mut c = 0usize
+        while c < self.th.len() {
+            let t = &self.th[c]
+            // syscall を待たせているスレッドは run が届ける。vfork の親子は execve まで待つ
+            if !t.alive || t.reply != 0 || t.pending.is_some() || t.vfk.is_some() || t.vwait != 0 || t.vctx.is_some() { c += 1; continue }
+            let (sig, th) = self.next_sig(c)
+            if sig == 0 { c += 1; continue }
+            self.take_sig(c, sig, th)
+            if sig != SIGKILL && self.ignored(sig) { continue }
+            let h = self.sa[sig as usize][0]
+            if sig == SIGKILL || h == 0 || h == 1 { self.close_all(proxy); return Some(128 + sig as i32) }
+            let tcb = self.th[c].tcb
+            let _ = inv.tcb_suspend(tcb)
+            let mut ctx = match inv.tcb_read_context(tcb) { Some(x) => x, None => { self.close_all(proxy); return Some(128 + sig as i32) } }
+            let code = if th { SI_TKILL } else { SI_USER }
+            if !self.enter_handler(c, sig, &mut ctx, code, 0) { self.close_all(proxy); return Some(128 + SIGSEGV as i32) }
+            // SAFETY: 単一スレッド
+            unsafe { PREEMPTS += 1 }
+            c += 1
+        }
+        None
+    }
+
     /// 返信を待たせているスレッド c を止める（Reply の結び付きが外れるので空きに戻す）
     fn stop(&mut self, c: usize) {
         let _ = inv.tcb_suspend(self.th[c].tcb)
@@ -3154,7 +3420,7 @@ impl Proc {
         // ほかのスレッドが先に写した（いまは書ける）ときもそのままやり直す
         if label == kura_abi.L_FAULT_PAGE && err & 2 != 0 {
             match self.map_of(addr) {
-                Some(k) => if self.maps[k].perm == kura_abi.MAP_RW {
+                Some(k) => if self.page_perm(k, addr) == kura_abi.MAP_RW {
                     if self.maps[k].ro && !self.cow_break(k) {
                         io.puts("kura_rt: linux: out of memory for a copy-on-write page\n")
                         self.close_all(proxy)
@@ -3168,8 +3434,28 @@ impl Proc {
                 None => {}
             }
         }
+        // 権限を変えるために写し直している間に、ほかのスレッドが触れたフォールト：いまは触れられるなら同じ命令からやり直す
+        // （同じページで続けば本当のフォールトとして扱う）
+        if label == kura_abi.L_FAULT_PAGE {
+            match self.map_of(addr) {
+                Some(k) => {
+                    let p = self.page_perm(k, addr)
+                    let fetch = err & 0x10 != 0
+                    let can = if err & 2 != 0 { p == kura_abi.MAP_RW && !self.maps[k].ro } else if fetch { p == kura_abi.MAP_RX } else { p != PG_NONE }
+                    let pg = addr & !4095
+                    if can && !(self.retry_pg == pg && self.retry_n >= 3) {
+                        if self.retry_pg == pg { self.retry_n += 1 } else { self.retry_pg = pg; self.retry_n = 1 }
+                        let tcb = self.th[c].tcb
+                        self.stop(c)
+                        if inv.tcb_resume(tcb) != kura_abi.OK { self.close_all(proxy); return Act.Exit(128 + SIGSEGV as i32) }
+                        return Act.Gone
+                    }
+                }
+                None => {}
+            }
+        }
         let (sig, code) = if label == kura_abi.L_FAULT_INVALID_OP { (SIGILL, 2i64) } else if label == kura_abi.L_FAULT_DIVIDE { (SIGFPE, 1i64) }
-            else if label == kura_abi.L_FAULT_PAGE { (SIGSEGV, if err & 1 != 0 { 2i64 } else { 1i64 }) } else { (SIGSEGV, SI_KERNEL) }
+            else if label == kura_abi.L_FAULT_PAGE { (SIGSEGV, if err & 1 != 0 || self.map_of(addr).is_some() { 2i64 } else { 1i64 }) } else { (SIGSEGV, SI_KERNEL) }
         let h = self.sa[sig as usize][0]
         let blocked = self.th[c].mask & (1u64 << (sig - 1)) != 0
         if h == 0 || h == 1 || blocked { self.close_all(proxy); return Act.Exit(128 + sig as i32) }
@@ -3238,7 +3524,7 @@ impl Proc {
             8 => {
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 if self.fds[i].kind != K_FILE && self.fds[i].kind != K_DIR { return Act.Ret(-ESPIPE) }
-                let base: i64 = if a2 == 0 { 0 } else if a2 == 1 { self.fds[i].pos as i64 } else if a2 == 2 { self.fds[i].data.len() as i64 } else { return Act.Ret(-EINVAL) }
+                let base: i64 = if a2 == 0 { 0 } else if a2 == 1 { self.fds[i].pos as i64 } else if a2 == 2 { self.f_len(i) as i64 } else { return Act.Ret(-EINVAL) }
                 let np = base + a1 as i64
                 if np < 0 { return Act.Ret(-EINVAL) }
                 self.fds[i].pos = np as u64
@@ -3387,8 +3673,8 @@ impl Proc {
             77 => {
                 let i = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 if self.fds[i].kind != K_FILE || !self.fds[i].write { return Act.Ret(-EINVAL) }
-                self.fds[i].data.resize(a1 as usize, 0u8)
-                self.fds[i].dirty = true
+                if a1 > 256 * 1048576 { return Act.Ret(-EFBIG) }
+                self.f_trunc(i, a1)
                 Act.Ret(0)
             }
             79 => {
@@ -3409,7 +3695,7 @@ impl Proc {
                 let s = match self.cstr(pa) { Some(s) => s, None => return Act.Ret(-EFAULT) }
                 let p = match self.path_at(d, s.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
                 if !self.may_write(p.as_str()) { return Act.Ret(-EACCES) }
-                if fs.is_dir(p.as_str()) || fs.read(p.as_str()).is_some() { return Act.Ret(-EEXIST) }
+                if fs.is_dir(p.as_str()) || fs.exists(p.as_str()) { return Act.Ret(-EEXIST) }
                 fs.mkdir_p(p.as_str())
                 Act.Ret(0)
             }
@@ -3425,7 +3711,8 @@ impl Proc {
                     return Act.Ret(0)
                 }
                 if fs.is_dir(p.as_str()) { return Act.Ret(-EISDIR) }
-                if fs.read(p.as_str()).is_none() { return Act.Ret(-ENOENT) }
+                if !fs.exists(p.as_str()) { return Act.Ret(-ENOENT) }
+                self.f_unlinking(p.as_str())
                 fs.remove(p.as_str())
                 Act.Ret(0)
             }
@@ -3437,8 +3724,12 @@ impl Proc {
                 let y = match self.path_at(d2, s2.as_str()) { Some(p) => p, None => return Act.Ret(-EBADF) }
                 if !self.may_write(x.as_str()) || !self.may_write(y.as_str()) { return Act.Ret(-EACCES) }
                 let data = match fs.read(x.as_str()) { Some(d) => d, None => return Act.Ret(-ENOENT) }
+                if x == y { return Act.Ret(0) }
+                // 上書きされるファイルを開いている fd は元の中身を持ち続け、改名したファイルの fd は新しい名前で読み書きする
+                self.f_unlinking(y.as_str())
                 fs.put(y.as_str(), data.as_slice())
                 fs.remove(x.as_str())
+                self.f_renamed(x.as_str(), y.as_str())
                 Act.Ret(0)
             }
             89 | 267 => {
@@ -3647,11 +3938,9 @@ impl Proc {
                 let src = match self.fdi(a1) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 if self.fds[src].kind != K_FILE { return Act.Ret(-EINVAL) }
                 let pos = if a2 != 0 { match self.rd64(a2) { Some(x) => x, None => return Act.Ret(-EFAULT) } } else { self.fds[src].pos }
-                let dl = self.fds[src].data.len() as u64
-                if pos >= dl { return Act.Ret(0) }
-                let n = if dl - pos < a3 { dl - pos } else { a3 }
-                let n = if n > 65536 { 65536 } else { n }
-                let chunk = Vec.from_slice(&self.fds[src].data.as_slice()[pos as usize..(pos + n) as usize])
+                let chunk = self.f_read(src, pos, if a3 > 65536 { 65536 } else { a3 })
+                let n = chunk.len() as u64
+                if n == 0 { return Act.Ret(0) }
                 let dst = match self.fdi(a0) { Some(i) => i, None => return Act.Ret(-EBADF) }
                 let res = if self.fds[dst].kind == K_SOCK { self.sock_send(dst, chunk.as_slice(), None) }
                     else if self.fds[dst].kind == K_STDOUT { self.out.extend_from_slice(chunk.as_slice()); Act.Ret(n as i64) }
@@ -3671,9 +3960,16 @@ impl Proc {
     fn fstat(&mut self, fd: u64, buf: u64) -> i64 {
         let i = match self.fdi(fd) { Some(i) => i, None => return -EBADF }
         let f = &self.fds[i]
-        let b = if f.kind == K_FILE { self.stat_buf(f.path.as_str(), K_FILE, f.data.len() as u64) } else if f.kind == K_DIR { self.stat_buf(f.path.as_str(), K_DIR, 4096) } else { self.stat_buf("", f.kind, 0) }
+        let b = if f.kind == K_FILE { self.stat_buf(f.path.as_str(), K_FILE, self.f_len(i)) } else if f.kind == K_DIR { self.stat_buf(f.path.as_str(), K_DIR, 4096) } else { self.stat_buf("", f.kind, 0) }
         if self.wr(buf, b.as_slice()) { 0 } else { -EFAULT }
     }
+}
+
+/// 動いているスレッドを止めて届けたシグナルの数（試験の記録）
+static mut PREEMPTS: u64 = 0
+pub fn preempts() -> u64 {
+    // SAFETY: 単一スレッド
+    unsafe { PREEMPTS }
 }
 
 /// 立っている一番下のビットの番号 + 1（シグナルの番号）

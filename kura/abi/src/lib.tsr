@@ -172,6 +172,8 @@ pub const L_FRAME_MAP: u64 = 0x40
 pub const L_FRAME_UNMAP: u64 = 0x41
 /// Frame の物理アドレス（MR0）。DMA の宛先をデバイスに教えるため
 pub const L_FRAME_GET_ADDRESS: u64 = 0x44
+/// MAP_SPLIT で写した 2 MiB の Frame のページの権限を変える（MR0 = 最初のページ、MR1 = ページの数、MR2 = MAP_R・MAP_RW・MAP_RX・MAP_NONE）
+pub const L_FRAME_PROTECT: u64 = 0x45
 pub const L_PT_MAP: u64 = 0x42
 pub const L_PT_UNMAP: u64 = 0x43
 pub const L_IRQ_GET: u64 = 0x50
@@ -192,6 +194,11 @@ pub const MAP_RX: u64 = 2
 /// シャドースタック（SR-05）：ユーザの mov では書けず、call・ret だけが読み書きする（PTE は R/W = 0・Dirty = 1・NX）。
 /// 書込みの権利を持つ（秘密でない）Frame だけ
 pub const MAP_SHSTK: u64 = 3
+/// L_FRAME_PROTECT の権限：触れない（エントリの P を 0 にする。Map には使えない）
+pub const MAP_NONE: u64 = 4
+/// Map の権限に足す印：2 MiB の Frame を、その番地にある PageTable の 512 個の 4 KiB のエントリで写す
+/// （PageTable のエントリがすべて空いていること。なければ E_FAILED_LOOKUP）。L_FRAME_PROTECT でページごとに権限を変えられる
+pub const MAP_SPLIT: u64 = 0x100
 
 // ---------------- フォールト（10.1）：fault_handler へ送るメッセージ ----------------
 pub const L_FAULT_PAGE: u64 = 0xF01

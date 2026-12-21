@@ -61,6 +61,7 @@ fn requirement(typ: u64, label: u64) -> Option[(u64, u64, u64)] {
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) => (kura_abi.R_READ, 0, 0)
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_GET_ADDRESS) => (kura_abi.R_READ, 0, 0)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_PROTECT) => (kura_abi.R_READ, 3, 0)
         // 秘密の Frame：Map と Unmap だけ（物理アドレスは教えない、SR-10）
         (kura_abi.OBJ_SECRET_FRAME, kura_abi.L_FRAME_MAP) => (kura_abi.R_READ, 2, 1)
         (kura_abi.OBJ_SECRET_FRAME, kura_abi.L_FRAME_UNMAP) => (kura_abi.R_READ, 0, 0)
@@ -393,6 +394,7 @@ pub fn invoke(tp: u64, slot: u64, now: u64) -> u64 {
             vspace.map_frame(slot, &vs, a0, a1)
         }
         (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_UNMAP) | (kura_abi.OBJ_SECRET_FRAME, kura_abi.L_FRAME_UNMAP) => vspace.unmap_frame(slot)
+        (kura_abi.OBJ_FRAME, kura_abi.L_FRAME_PROTECT) => vspace.protect_frame(slot, a0, a1, a2)
         (kura_abi.OBJ_PAGE_TABLE, kura_abi.L_PT_MAP) => {
             let vs = cte(extra[0]).cap.dup()
             vspace.map_table(slot, &vs, a0)
