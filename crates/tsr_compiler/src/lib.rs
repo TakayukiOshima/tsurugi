@@ -87,6 +87,7 @@ pub fn analyze(sm: SourceMap, opts: Options, pkgs: Vec<resolve::SourcePackage>) 
     tcx
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildKind {
     Bin,
     Test,

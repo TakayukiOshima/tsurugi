@@ -66,9 +66,9 @@ fn main() {
 3. `tsr run`・`tsr test` は、実行ファイルを qemu-user（`qemu-aarch64` など。`TSR_RUNNER` で別のコマンドを指定できる）で動かす。`/usr/<GNU の三つ組>` があれば `QEMU_LD_PREFIX` に設定する。動かすプログラムには `TSR_TARGET` を渡さない。
 4. `--static` は対象の glibc（`libc.a`）で静的リンクする（musl-gcc は `tsr` 自身のアーキテクチャ向けなので使わない）。
 
-AArch64 では、デバッグビルドも LLVM で作る（高速バックエンドの Cranelift は x86_64 だけを出力する。`--backend=fast` はエラー）。リリースビルドの分割と ThinLTO（§15.4.2）は x86_64 と同じ。データの配置（§15.1）は x86_64 と同じで、`isize`・`usize` は 64 ビット、`i128` は 16 バイト境界に置く。`extern "C"` の構造体の受け渡しは AAPCS64 に従う（§11.5.3）。AArch64 の libgcc にない 128 ビットの検査付き乗算（`__muloti4`）は C のランタイムが持つ。
+AArch64 でも、デバッグビルドの既定は高速バックエンドの Cranelift で、増分コンパイル（§15.4.1）と DWARF のデバッグ情報（§15.4.3。フレームポインタは x29）も x86_64 と同じ。AAPCS64 では、レジスタに入りきらない構造体は分けずに丸ごとスタックに置き、それ以降の同じ種類の引数もスタックに置くが、Cranelift は値を 1 個ずつ割り当てるので、残りのレジスタをダミーの引数で使い切ってから構造体の値を渡す。浮動小数点レジスタが足りないときの `f32` だけの構造体（スタックに詰めて置く）は Cranelift で表せないので、既定の選択ならその実行ファイルを LLVM で作り（`--backend=fast` を明示したときはエラー）、`tests/run/ffi_hfa_stack.tsr` で確かめる。リリースビルドの分割と ThinLTO（§15.4.2）は x86_64 と同じ。データの配置（§15.1）は x86_64 と同じで、`isize`・`usize` は 64 ビット、`i128` は 16 バイト境界に置く。`extern "C"` の構造体の受け渡しは AAPCS64 に従う（§11.5.3）。AArch64 の libgcc にない 128 ビットの検査付き乗算（`__muloti4`）は C のランタイムが持つ。
 
-RISC-V（RV64GC、浮動小数点の呼出し規約は LP64D）も AArch64 と同じく、デバッグビルドも LLVM で作り、qemu-user（`qemu-riscv64`）で動かす。IR には clang と同じく ABI（モジュールのフラグ `target-abi` = `lp64d`）と CPU の拡張（関数の属性 `target-features` = `+m,+a,+f,+d,+c,+zicsr,+zifencei`）を書くので、分割したリリースビルドを ThinLTO でまとめるときもハードウェア浮動小数点の ABI のオブジェクトになる。`extern "C"` の構造体の受け渡しと整数の拡張は §11.5.3 に従う。
+RISC-V（RV64GC、浮動小数点の呼出し規約は LP64D）は、デバッグビルドも LLVM で作り（Cranelift の RISC-V 向けは使わない）、qemu-user（`qemu-riscv64`）で動かす。IR には clang と同じく ABI（モジュールのフラグ `target-abi` = `lp64d`）と CPU の拡張（関数の属性 `target-features` = `+m,+a,+f,+d,+c,+zicsr,+zifencei`）を書くので、分割したリリースビルドを ThinLTO でまとめるときもハードウェア浮動小数点の ABI のオブジェクトになる。`extern "C"` の構造体の受け渡しと整数の拡張は §11.5.3 に従う。
 
 テストスイートの `aarch64_target`・`riscv64_target` は、`tests/run` のプログラムをそれぞれの対象のデバッグ・リリースでビルドして qemu-user で動かし、x86_64 と同じ出力になることを確かめる（qemu-user が子プロセスのメモリの上限と `posix_spawn` の exec の失敗を伝えないため、それを調べる 2 件は `// qemu: skip` で除く）。`ffi_struct_value` は C の構造体の受け渡しを AArch64・RISC-V でも確かめる（RISC-V では浮動小数点レジスタが足りなくなる場合と、`u32` の符号拡張を含む）。
 
@@ -383,6 +383,6 @@ fib(42) では C（0.85〜0.93 秒）と同じ速さ（0.87〜0.88 秒）。印�
 
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
-| Linux の x86_64・AArch64・RISC-V、Windows の x86_64 以外の対象 | §15.3 | RV32・macOS・Windows の AArch64 などはなし。AArch64・RISC-V は Linux のユーザ空間だけで（Kura は x86_64）、AArch64・RISC-V・Windows はデバッグビルドも LLVM で作る。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
+| Linux の x86_64・AArch64・RISC-V、Windows の x86_64 以外の対象 | §15.3 | RV32・macOS・Windows の AArch64 などはなし。AArch64・RISC-V は Linux のユーザ空間だけで（Kura は x86_64）、RISC-V・Windows はデバッグビルドも LLVM で作る（Cranelift は Linux の x86_64 と AArch64）。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
 | Windows・UEFI 向けのデバッグ情報 | §15.4.3 | DWARF は Linux・macOS 向けだけ。PE/COFF の CodeView・PDB は出力しない |
 | フロントエンドの増分化（クエリ単位の再計算） | §15.4.1 | 型検査・MIR の構築・借用検査・コード生成は関数単位で再利用するが、構文解析・名前解決・HIR への変換は毎回行い、本体の外（型・シグネチャ・コメントなど）を変えるとすべてを作り直す |

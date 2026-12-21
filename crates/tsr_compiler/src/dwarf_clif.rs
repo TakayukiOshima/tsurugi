@@ -7,7 +7,7 @@
 //!   コンパイル後に機械語の範囲ごとの番号を読み戻して行の表にする。番号は関数の中の順番なので、
 //!   関数の上の行がずれても IR は同じで、増分コンパイルのキャッシュをそのまま使える。
 //! - 変数：Cranelift のスタックスロットに置く。コンパイル後の枠の配置（枠の底からの位置と、フレームポインタの位置）から、
-//!   フレームポインタ（rbp）からの位置 `DW_OP_fbreg` を求める。ポインタで受け取った引数は、ポインタを置いたスロットから
+//!   フレームポインタ（x86-64 は rbp、AArch64 は x29）からの位置 `DW_OP_fbreg` を求める。ポインタで受け取った引数は、ポインタを置いたスロットから
 //!   `DW_OP_deref` で辿る。
 //!
 //! 再現可能ビルド（N-S-05）のため、ファイル名は SourceFile.loc_path、ディレクトリは "." とする。
@@ -334,7 +334,8 @@ pub fn emit(tcx: &Tcx, lcx: &LayoutCx, obj: &mut Object, funcs: &[(SymbolId, u32
             e.set(DW_AT_high_pc, AttributeValue::Udata(*size as u64));
             e.set(DW_AT_external, AttributeValue::Flag(true));
             let mut fb = Expression::new();
-            fb.op_breg(gimli::X86_64::RBP, 0);
+            // フレームポインタ：x86-64 は rbp、AArch64 は x29
+            fb.op_breg(if crate::cabi::is_aarch64(tcx) { gimli::AArch64::X29 } else { gimli::X86_64::RBP }, 0);
             e.set(DW_AT_frame_base, AttributeValue::Exprloc(fb));
         }
         for v in &d.vars {

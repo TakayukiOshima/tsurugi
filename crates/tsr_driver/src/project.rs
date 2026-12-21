@@ -481,8 +481,8 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
         return Err("--target cannot be used with a package that has a [target] section".into());
     }
     let mut backend = if f.backend.is_empty() { if f.release { "llvm" } else { "fast" } } else { f.backend.as_str() };
-    // 高速バックエンド（Cranelift）は x86_64 だけを出力する。ほかのアーキテクチャはデバッグビルドも LLVM で作る
-    if target.arch != "x86_64" || target.is_windows() {
+    // 高速バックエンド（Cranelift）は Linux の x86_64 と AArch64 を出力する。ほかの対象はデバッグビルドも LLVM で作る
+    if !(target.os == "linux" && matches!(target.arch, "x86_64" | "aarch64")) {
         if f.backend == "fast" {
             return Err(format!("--backend=fast does not support {} (use the LLVM backend)", target.triple));
         }
@@ -503,6 +503,12 @@ fn build_exe(tcx: &Tcx, m: Option<&Manifest>, f: &Flags, kind: tsr_compiler::Bui
                     info(&format!("codegen+link (cranelift): {:?}", start.elapsed()));
                 }
                 return Ok(exe);
+            }
+            // Cranelift で表せない C の呼出し規約の受け渡し（AArch64 の一部）：既定の選択なら LLVM で作り直す
+            Err(e) if e.contains(tsr_compiler::codegen_clif::UNSUPPORTED) && f.backend.is_empty() => {
+                if f.timings {
+                    info(&format!("cranelift: {}; using the LLVM backend", e));
+                }
             }
             Err(e) => {
                 render_diags(&tcx.sm, tcx.diags.take(), false);

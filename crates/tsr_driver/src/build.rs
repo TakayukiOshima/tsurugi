@@ -372,6 +372,12 @@ pub fn link_object(obj: &Path, out: &Path, work: &Path, libs: &[String], search:
     }
     let clang = find_clang();
     let mut cmd = Command::new(&clang);
+    let target = crate::target::current();
+    cmd.args(target.clang_args());
+    if target.is_cross() {
+        // tsr 自身のアーキテクチャ向けの ld は対象のオブジェクトを読めない
+        cmd.arg("-fuse-ld=lld");
+    }
     repro_flags(&mut cmd, work);
     cmd.arg("-O0").arg("-g").arg("-w").arg(obj).arg(&rt).arg("-o").arg(out).arg("-lm").arg("-pthread");
     if static_link {

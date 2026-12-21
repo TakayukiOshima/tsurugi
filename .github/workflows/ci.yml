@@ -76,12 +76,12 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm qemu-user libc6-dev-arm64-cross libgcc-13-dev-arm64-cross \
-            libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross mingw-w64 wine wine64
+            libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross mingw-w64 wine wine64 gdb gdb-multiarch
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - name: tests/run and FFI on aarch64 and riscv64 (debug and release), Windows under wine
-        run: cargo test --release --test suite -- aarch64_target riscv64_target windows_target ffi_struct_value
+      - name: tests/run and FFI on aarch64 (Cranelift and LLVM) and riscv64, Windows under wine, DWARF on aarch64
+        run: cargo test --release --test suite -- aarch64_target riscv64_target windows_target ffi_struct_value debuginfo
 
   proofs:
     # 形式証明：Lean 4（N-S-01、Tsurugi の所有権コア計算体系の記憶安全性）と Coq（SR-12、Kura の CDT・fastpath）

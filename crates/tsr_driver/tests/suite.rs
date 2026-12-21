@@ -579,6 +579,51 @@ fn debuginfo() {
             assert!(text.contains(want), "{}: gdb output lacks `{}`:\n{}", backend, want, text);
         }
     }
+    // AArch64（§15.3）：qemu-user の gdb サーバにつなぎ、x86_64 と同じ表示になること（gdb-multiarch がなければ飛ばす）
+    if aarch64_available() && Command::new("gdb-multiarch").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        for (k, backend) in ["--backend=fast", "--backend=llvm"].iter().enumerate() {
+            let o = tsr().arg("build").arg("--target=aarch64").arg(backend).arg("main.tsr").current_dir(&dir).output().unwrap();
+            assert!(o.status.success(), "aarch64 build failed:\n{}", output_text(&o));
+            let port = 20000 + (std::process::id() % 20000) as u16 + k as u16;
+            let mut q = Command::new("qemu-aarch64")
+                .args(["-g", &port.to_string(), "./main"])
+                .env("QEMU_LD_PREFIX", "/usr/aarch64-linux-gnu")
+                .current_dir(&dir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let mut g = Command::new("gdb-multiarch");
+            g.args(["-q", "-batch", "-nx", "-ex", "set sysroot /usr/aarch64-linux-gnu", "-ex", "file ./main", "-ex", &format!("target remote :{}", port)]);
+            for c in ["break main.tsr:28", "break area", "break opt", "continue", "info args", "print *s", "continue", "info locals", "print p.x + p.y", "continue", "info args", "continue", "info args", "bt", "kill"] {
+                g.arg("-ex").arg(c);
+            }
+            let out = g.current_dir(&dir).output().unwrap();
+            let _ = q.kill();
+            let _ = q.wait();
+            let text = output_text(&out);
+            for want in [
+                "area (s=",
+                "scale=2",
+                "Shape.Rect{w: 5, h: 6}",
+                "p = Point {x: 3, y: -4}",
+                "name = \"tsurugi\"",
+                "arr = [1, 2, 3, 4]",
+                "t = (7, true, 122 'z')",
+                "$2 = -1",
+                "o = Option[&Point].Some(",
+                "w = Wrap (9, -1)",
+                "o = Option[&Point].None",
+                "r = Result[u32, String].Ok(1)",
+                "in more () at main.tsr:",
+            ] {
+                assert!(text.contains(want), "aarch64 {}: gdb output lacks `{}`:\n{}", backend, want, text);
+            }
+        }
+    } else {
+        eprintln!("qemu-aarch64 or gdb-multiarch not found: aarch64 part of debuginfo skipped");
+    }
     // リリースビルド：`[profile.release] debug = true` で行と変数の情報を出す（最適化後も関数の中の行に止まる）
     let rel = dir.join("rel");
     std::fs::create_dir_all(rel.join("src")).unwrap();
@@ -863,7 +908,8 @@ fn ffi_struct_value() {
         let _ = std::fs::remove_file(dir.join("c/libffitest.a"));
         let o = Command::new("ar").args(["rcs", "c/libffitest.a", "c/ffitest.o"]).current_dir(&dir).output().unwrap();
         assert!(o.status.success(), "ar failed:\n{}", output_text(&o));
-        for m in [vec!["--target=aarch64"], vec!["--target=aarch64", "--release"]] {
+        // デバッグビルドの既定は Cranelift（§15.3）。LLVM のデバッグビルドとリリースビルドも
+        for m in [vec!["--target=aarch64"], vec!["--target=aarch64", "--backend=llvm"], vec!["--target=aarch64", "--release"]] {
             let o = tsr().arg("run").args(&m).current_dir(&dir).output().unwrap();
             let got = output_text(&o);
             if !o.status.success() || got != want {
@@ -1040,6 +1086,10 @@ fn aarch64_target() {
         return;
     }
     qemu_target("aarch64");
+    // Cranelift で表せない受け渡し（浮動小数点レジスタが足りないときの f32 の HFA）：明示すればエラー、既定なら LLVM で作る
+    let f = root().join("run/ffi_hfa_stack.tsr");
+    let out = tsr().current_dir(f.parent().unwrap()).args(["run", "--target=aarch64", "--backend=fast", "ffi_hfa_stack.tsr"]).output().unwrap();
+    assert!(!out.status.success() && output_text(&out).contains("not supported by the fast backend"), "{}", output_text(&out));
 }
 
 /// RISC-V（RV64GC、LP64D）の Linux 向け（LR-10）：tests/run のプログラムを qemu-user で動かして x86_64 と同じ出力になることと、

@@ -87,6 +87,29 @@ pub struct ClifGen<'a> {
     /// デバッグ情報を持つ関数と、その機械語の情報（モジュールに置いた順）
     dbg_funcs: Vec<(FuncId, u32, Rc<crate::dwarf_clif::FnDebug>, crate::incr::CodeDebug)>,
     fn_dbg: HashMap<FuncId, Rc<crate::dwarf_clif::FnDebug>>,
+    /// Cranelift で表せない C の呼出し規約の受け渡し（このときは LLVM でビルドし直す）
+    unsupported: std::cell::RefCell<Option<String>>,
+}
+
+/// 高速バックエンドで表せない受け渡しのエラーの印（ドライバは LLVM でビルドし直す）
+pub const UNSUPPORTED: &str = "not supported by the fast backend";
+
+/// C の呼出し規約の引数 1 個の Cranelift での受け渡し
+#[derive(Clone, Debug, Default)]
+struct CArg {
+    /// 前に置くダミーの引数（AArch64：構造体を丸ごとスタックに置くために残りのレジスタを使い切る）
+    pads: Vec<Type>,
+    /// 構造体をレジスタの値に分けて渡すときの (型, 構造体の中の位置)
+    parts: Option<Vec<(Type, i32)>>,
+}
+
+/// 構造体を分けて渡す値の並び（x86-64 の 8 バイトごとのレジスタ、AArch64 の同じ型の要素の配列）
+fn abi_parts(a: &ArgAbi) -> Option<Vec<(Type, i32)>> {
+    match a {
+        ArgAbi::Regs(rs) => Some(rs.iter().enumerate().map(|(k, r)| (creg(*r), 8 * k as i32)).collect()),
+        ArgAbi::Block(p, n) => Some((0..*n).map(|k| (clif_ty(*p), (p.size() * k as u64) as i32)).collect()),
+        _ => None,
+    }
 }
 
 impl<'a> ClifGen<'a> {
@@ -100,10 +123,13 @@ impl<'a> ClifGen<'a> {
             // デバッガが変数をフレームポインタからの位置で探すので、どの関数でもフレームポインタを使う
             flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
         }
-        let isa = cranelift_native::builder()
-            .map_err(|e| e.to_string())?
-            .finish(settings::Flags::new(flags))
-            .map_err(|e| e.to_string())?;
+        // 出力の対象（§15.3）：AArch64 の Linux 向けは AArch64 の ISA、それ以外は tsr 自身の ISA
+        let builder = if tcx.opts.target_triple.starts_with("aarch64") {
+            cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu").map_err(|e| e.to_string())?
+        } else {
+            cranelift_native::builder().map_err(|e| e.to_string())?
+        };
+        let isa = builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
         let ob = ObjectBuilder::new(isa.clone(), "tsurugi", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
         Ok(ClifGen {
             tcx,
@@ -125,6 +151,7 @@ impl<'a> ClifGen<'a> {
             debuginfo,
             dbg_funcs: vec![],
             fn_dbg: HashMap::new(),
+            unsupported: std::cell::RefCell::new(None),
         })
     }
 
@@ -209,6 +236,53 @@ impl<'a> ClifGen<'a> {
         (sig, sret)
     }
 
+    /// C の呼出し規約の引数ごとの受け渡し。AArch64（AAPCS64）では、レジスタに入りきらない構造体は分けずに丸ごと
+    /// スタックに置き、それ以降の同じ種類の引数もスタックに置く。Cranelift は値を 1 個ずつ割り当てるので、
+    /// 残りのレジスタをダミーの引数で使い切ってから構造体の値を渡す
+    fn c_args(&self, abi: &FnAbi) -> Vec<CArg> {
+        let aarch64 = crate::cabi::is_aarch64(self.tcx);
+        let (mut ngrn, mut nsrn) = (0usize, 0usize);
+        let mut out = vec![];
+        for a in &abi.args {
+            let mut c = CArg { pads: vec![], parts: abi_parts(a) };
+            if aarch64 {
+                match a {
+                    ArgAbi::Scalar(Prim::F32 | Prim::F64) => nsrn = (nsrn + 1).min(8),
+                    ArgAbi::Scalar(Prim::I128) | ArgAbi::Block(Prim::I128, _) => {
+                        ngrn += ngrn % 2;
+                        ngrn = if ngrn + 2 <= 8 { ngrn + 2 } else { 8 };
+                    }
+                    ArgAbi::Scalar(_) | ArgAbi::Indirect => ngrn = (ngrn + 1).min(8),
+                    ArgAbi::Block(p @ (Prim::F32 | Prim::F64), n) => {
+                        let n = *n as usize;
+                        if nsrn + n <= 8 {
+                            nsrn += n;
+                        } else {
+                            c.pads = vec![types::F64; 8 - nsrn];
+                            nsrn = 8;
+                            if *p == Prim::F32 {
+                                // スタック上では f32 が詰めて並ぶが、Cranelift は 1 個ずつ 8 バイトに置く
+                                *self.unsupported.borrow_mut() = Some(format!("an f32 aggregate passed on the stack to a C function is {}", UNSUPPORTED));
+                            }
+                        }
+                    }
+                    ArgAbi::Block(_, n) => {
+                        let n = *n as usize;
+                        if ngrn + n <= 8 {
+                            ngrn += n;
+                        } else {
+                            c.pads = vec![types::I64; 8 - ngrn];
+                            ngrn = 8;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(c);
+        }
+        out
+    }
+
     /// C の呼出し規約のシグネチャ（構造体の値渡しは cabi の分類に従う）
     fn make_c_sig(&self, inputs: &[Ty], output: &Ty) -> (Signature, bool) {
         let abi = crate::cabi::fn_abi(self.tcx, &self.lcx, inputs, output);
@@ -217,7 +291,13 @@ impl<'a> ClifGen<'a> {
         if sret {
             sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructReturn));
         }
-        for (t, a) in inputs.iter().zip(&abi.args) {
+        let cargs = self.c_args(&abi);
+        for ((t, a), ca) in inputs.iter().zip(&abi.args).zip(&cargs) {
+            sig.params.extend(ca.pads.iter().map(|t| AbiParam::new(*t)));
+            if let Some(ps) = &ca.parts {
+                sig.params.extend(ps.iter().map(|(t, _)| AbiParam::new(*t)));
+                continue;
+            }
             match a {
                 ArgAbi::Ignore => {}
                 ArgAbi::Scalar(p) => {
@@ -228,14 +308,14 @@ impl<'a> ClifGen<'a> {
                     }
                     sig.params.push(a)
                 }
-                ArgAbi::Regs(rs) => sig.params.extend(rs.iter().map(|r| AbiParam::new(creg(*r)))),
+                ArgAbi::Regs(_) | ArgAbi::Block(..) => unreachable!(),
                 ArgAbi::Memory => {
                     let size = self.layout(t).size.div_ceil(8) * 8;
                     sig.params.push(AbiParam::special(types::I64, ir::ArgumentPurpose::StructArgument(size as u32)));
                 }
                 ArgAbi::Indirect => sig.params.push(AbiParam::new(types::I64)),
-                // AArch64・RISC-V 向けは LLVM で生成する（project::build_exe）
-                ArgAbi::Block(..) | ArgAbi::Flat(_) => unreachable!("the fast backend does not target AArch64 or RISC-V"),
+                // RISC-V 向けは LLVM で生成する（project::build_exe）
+                ArgAbi::Flat(_) => unreachable!("the fast backend does not target RISC-V"),
             }
         }
         match &abi.ret {
@@ -246,7 +326,7 @@ impl<'a> ClifGen<'a> {
                 }
                 sig.returns.push(a);
             }
-            ArgAbi::Regs(rs) => sig.returns.extend(rs.iter().map(|r| AbiParam::new(creg(*r)))),
+            r @ (ArgAbi::Regs(_) | ArgAbi::Block(..)) => sig.returns.extend(abi_parts(r).unwrap().iter().map(|(t, _)| AbiParam::new(*t))),
             _ => {}
         }
         (sig, sret)
@@ -899,29 +979,33 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         }
         // 変数ごとのスタックスロット（引数をポインタで受け取ったときは、そのポインタを置いたスロット）
         let mut var_slots: Vec<Option<(ir::StackSlot, bool)>> = vec![];
+        let cargs = cabi.as_ref().map(|a| self.g.c_args(a)).unwrap_or_default();
         for (i, t) in self.local_tys.clone().iter().enumerate() {
             var_slots.push(None);
             let l = self.layout(t);
             let is_arg = i >= 1 && i <= body.arg_count;
-            let regs = cabi.as_ref().and_then(|a| match if i == 0 { &a.ret } else { a.args.get(i - 1)? } {
-                ArgAbi::Regs(rs) => Some(rs.len()),
-                _ => None,
-            });
+            let parts = cabi.as_ref().and_then(|a| if i == 0 { abi_parts(&a.ret) } else { cargs.get(i - 1)?.parts.clone() });
+            // 構造体の値を分けて置く領域の大きさ（AArch64 の f64 4 個は 32 バイト）
+            let extent = parts.as_ref().map(|ps| ps.iter().map(|(t, o)| *o as u64 + t.bytes() as u64).max().unwrap_or(0)).unwrap_or(0);
+            if is_arg {
+                // 丸ごとスタックに置く構造体の前のダミーの引数は読まない
+                pi += cargs.get(i - 1).map(|c| c.pads.len()).unwrap_or(0);
+            }
             if i == 0 && sret {
                 let p = self.sret.unwrap();
                 self.locals.push(p);
-            } else if is_arg && regs.is_some() {
-                // レジスタで受け取った構造体を 8 バイトずつ領域に書く
-                let (s, ss) = self.slot_ss(l.size.max(16), l.align.max(8));
+            } else if is_arg && parts.is_some() {
+                // レジスタで受け取った構造体を値ごとに領域に書く
+                let (s, ss) = self.slot_ss(l.size.max(extent).max(16), l.align.max(8));
                 var_slots[i] = Some((ss, false));
-                for k in 0..regs.unwrap() {
+                for (_, off) in parts.unwrap() {
                     let pv = params[pi];
                     pi += 1;
-                    self.store(pv, s, 8 * k as i32);
+                    self.store(pv, s, off);
                 }
                 self.locals.push(s);
-            } else if i == 0 && regs.is_some() {
-                let s = self.slot(l.size.max(16), l.align.max(8));
+            } else if i == 0 && parts.is_some() {
+                let s = self.slot(l.size.max(extent).max(16), l.align.max(8));
                 self.locals.push(s);
             } else if is_arg && !l.is_zst() && !t.is_never() {
                 let pv = params[pi];
@@ -1729,9 +1813,9 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 sw.emit(&mut self.b, x, ob);
             }
             TermKind::Return => {
-                if let Some(ArgAbi::Regs(rs)) = self.cabi.as_ref().map(|a| a.ret.clone()) {
+                if let Some(ps) = self.cabi.as_ref().and_then(|a| abi_parts(&a.ret)) {
                     let p = self.locals[0];
-                    let vs: Vec<Value> = rs.iter().enumerate().map(|(k, r)| self.b.ins().load(creg(*r), MemFlagsData::new(), p, 8 * k as i32)).collect();
+                    let vs: Vec<Value> = ps.iter().map(|(t, off)| self.b.ins().load(*t, MemFlagsData::new(), p, *off)).collect();
                     self.b.ins().return_(&vs);
                 } else if self.sret.is_some() {
                     self.b.ins().return_(&[]);
@@ -1840,17 +1924,33 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
 
     /// 引数を並べる。C の呼出し規約では、レジスタで渡す構造体を 16 バイトの領域に写して 8 バイトずつ読む
     fn push_args(&mut self, args: &[Operand], cabi: Option<&FnAbi>, c_abi: bool, argv: &mut Vec<Value>) {
+        let cargs = cabi.map(|c| self.g.c_args(c)).unwrap_or_default();
         for (i, a) in args.iter().enumerate() {
-            if let Some(ArgAbi::Regs(rs)) = cabi.map(|c| &c.args[i]) {
+            let ca = cargs.get(i).cloned().unwrap_or_default();
+            for t in &ca.pads {
+                // 残りのレジスタを使い切るダミーの値
+                let v = if *t == types::F64 { self.b.ins().f64const(0.0) } else { self.b.ins().iconst(types::I64, 0) };
+                argv.push(v);
+            }
+            if let Some(ps) = &ca.parts {
                 let t = self.operand_ty(a);
                 let l = self.layout(&t);
                 let src = self.pass_arg(a, c_abi).unwrap();
-                let tmp = self.slot(16, l.align.max(8));
+                let extent = ps.iter().map(|(t, o)| *o as u64 + t.bytes() as u64).max().unwrap_or(0);
+                let tmp = self.slot(l.size.max(extent).max(16), l.align.max(8));
                 self.memcpy(tmp, src, l.size);
-                for (k, r) in rs.iter().enumerate() {
-                    let v = self.b.ins().load(creg(*r), MemFlagsData::new(), tmp, 8 * k as i32);
+                for (ty, off) in ps {
+                    let v = self.b.ins().load(*ty, MemFlagsData::new(), tmp, *off);
                     argv.push(v);
                 }
+            } else if let Some(ArgAbi::Indirect) = cabi.map(|c| &c.args[i]) {
+                // 呼ばれた側が書き換えてよい複製へのポインタを渡す（AArch64 の 16 バイトを超える構造体）
+                let t = self.operand_ty(a);
+                let l = self.layout(&t);
+                let src = self.pass_arg(a, c_abi).unwrap();
+                let tmp = self.slot(l.size.max(1), l.align.max(8));
+                self.memcpy(tmp, src, l.size);
+                argv.push(tmp);
             } else if let Some(v) = self.pass_arg(a, c_abi) {
                 argv.push(v);
             }
@@ -1943,12 +2043,13 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
             }
         };
         let (c, sret_ptr) = call_inst;
-        if let Some(ArgAbi::Regs(_)) = cabi.as_ref().map(|a| &a.ret) {
-            // レジスタで返った構造体を 8 バイトずつ書き、大きさの分だけ写す
+        if let Some(ps) = cabi.as_ref().and_then(|a| abi_parts(&a.ret)) {
+            // レジスタで返った構造体を値ごとに書き、大きさの分だけ写す
             let rs: Vec<Value> = self.b.inst_results(c).to_vec();
-            let tmp = self.slot(16, rl.align.max(8));
-            for (k, r) in rs.into_iter().enumerate() {
-                self.store(r, tmp, 8 * k as i32);
+            let extent = ps.iter().map(|(t, o)| *o as u64 + t.bytes() as u64).max().unwrap_or(0);
+            let tmp = self.slot(rl.size.max(extent).max(16), rl.align.max(8));
+            for (r, (_, off)) in rs.into_iter().zip(ps) {
+                self.store(r, tmp, off);
             }
             self.memcpy(dst.ptr, tmp, rl.size);
         } else if !sret && !ret_ty.is_never() && !rl.is_zst() {
@@ -2246,6 +2347,9 @@ pub fn emit_object(tcx: &Tcx, kind: crate::BuildKind, cache: Option<&mut crate::
     g.gen_entry(main.as_ref(), report.as_ref(), &tests);
     g.finish_glues();
     g.compile_pending(cache);
+    if let Some(e) = g.unsupported.borrow().clone() {
+        return Err(e);
+    }
     if !g.errors.is_empty() || tcx.diags.has_errors() {
         return Err(g.errors.join("\n"));
     }

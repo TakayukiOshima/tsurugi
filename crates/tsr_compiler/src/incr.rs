@@ -70,7 +70,27 @@ pub struct Compiled {
     pub dbg: CodeDebug,
 }
 
-const RELOCS: [Reloc; 8] = [Reloc::Abs4, Reloc::Abs8, Reloc::X86PCRel4, Reloc::X86CallPCRel4, Reloc::X86CallPLTRel4, Reloc::X86GOTPCRel4, Reloc::ElfX86_64TlsGd, Reloc::X86SecRel];
+/// キャッシュに書く再配置の種類（番号で書くので、足すときは末尾に足す）
+const RELOCS: [Reloc; 17] = [
+    Reloc::Abs4,
+    Reloc::Abs8,
+    Reloc::X86PCRel4,
+    Reloc::X86CallPCRel4,
+    Reloc::X86CallPLTRel4,
+    Reloc::X86GOTPCRel4,
+    Reloc::ElfX86_64TlsGd,
+    Reloc::X86SecRel,
+    // AArch64（§15.3）
+    Reloc::Arm64Call,
+    Reloc::Aarch64AdrGotPage21,
+    Reloc::Aarch64Ld64GotLo12Nc,
+    Reloc::Aarch64AdrPrelPgHi21,
+    Reloc::Aarch64AddAbsLo12Nc,
+    Reloc::Aarch64TlsDescAdrPage21,
+    Reloc::Aarch64TlsDescLd64Lo12,
+    Reloc::Aarch64TlsDescAddLo12,
+    Reloc::Aarch64TlsDescCall,
+];
 
 /// 関数ごとの機械語のキャッシュ
 pub struct CodeCache {

@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 tsr_diag = { path = "../tsr_diag" }
 tsr_syntax = { path = "../tsr_syntax" }
-cranelift-codegen = "0.137"
+cranelift-codegen = { version = "0.137", features = ["arm64"] }
 cranelift-frontend = "0.137"
 cranelift-module = "0.137"
 cranelift-object = "0.137"

@@ -45,7 +45,7 @@ cargo build --release
 | コマンド | 内容 |
 |---|---|
 | `tsr new <名前> [--lib]` / `tsr init` | プロジェクト雛形の作成 |
-| `tsr build [--release]` / `tsr run` | ビルド・実行。既定（デバッグ）は Cranelift、`--release` は LLVM -O2 |
+| `tsr build [--release]` / `tsr run` | ビルド・実行。既定（デバッグ）は Cranelift（Linux の x86_64・AArch64。ほかの対象は LLVM）、`--release` は LLVM -O2 |
 | `tsr run --interp` | MIR インタプリタで実行し、未定義動作（範囲外・解放後使用・未初期化読み出し・二重解放）を検出 |
 | `tsr check [--json]` | 型検査・借用検査のみ |
 | `tsr test [filter]` / `tsr bench` | `@test` / `@bench` 関数を1件ずつ別プロセスで実行（パニックは abort のため） |
