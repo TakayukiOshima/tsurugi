@@ -11,6 +11,7 @@
   python3 kura/tools/kura.py nginx            # Linux の nginx（静的リンク、マスタとワーカ）を動かし、ホストから HTTP で確かめて測る（T-12）
   python3 kura/tools/kura.py esp              # OS の更新を ESP に書く：A 面の Kura が B 面に版 2 を書き、次の起動で B 面が動く
   python3 kura/tools/kura.py persist          # 永続ストレージ（virtio-blk、暗号化）：小さなディスクで起動を繰り返して確かめる
+  python3 kura/tools/kura.py keys             # 鍵管理サーバの永続鍵：TPM に封印した鍵の元から、起動をまたいで同じ鍵になる。承認のない起動では出ない
   python3 kura/tools/kura.py ab               # TPM（swtpm）：A 面・B 面の更新、巻き戻しの拒否、確認されない更新からの復帰、計測ブート
   python3 kura/tools/kura.py secureboot       # UEFI Secure Boot：署名したローダは起動し、署名のない・別の鍵の・改ざんしたローダは拒否される
   python3 kura/tools/kura.py --profile tsumugi run   # Tsumugi（P2P 分散 AI OS）を起動する
@@ -467,6 +468,9 @@ def build(tamper=False, version=None, slot="a", env=None, fresh=True, tamper_fil
     if PROFILE == "nginx":
         files.append(("rootfs/bin/nginx", open(nginx_bin(), "rb").read()))
     files.append(("pcrkey.pub", pcr_key().public_key().public_numbers().n.to_bytes(256, "big")))
+    if os.environ.get("KURA_INITRD_NOTE"):
+        # 試験用：initrd を変える（PCR 9 が変わる。承認はそのイメージ向けに作り直す）
+        files.append(("note.txt", os.environ["KURA_INITRD_NOTE"].encode()))
     for name, p in extra:
         data = open(os.path.join(KURA, p), "rb").read()
         if name.endswith(".env"):
@@ -935,6 +939,68 @@ def pcr_extend(pcr, data):
     return hashlib.sha256(pcr + hashlib.sha256(data).digest()).digest()
 
 
+def keys_test():
+    """鍵管理サーバの永続鍵：鍵の元は TPM に封印した永続オブジェクトにあり、承認された起動では毎回同じ鍵になる。
+    承認のない・別のイメージ向けの・別の鍵の承認、Secure Boot の設定が違う起動では TPM が出さず（起動ごとの鍵で動く）、封印したものは残る"""
+    os.environ["KURA_TPM"] = os.path.join(BUILD, "keys-tpm")
+    if not tpm_dir():
+        print("kura: swtpm is not installed; persistent keys test skipped")
+        return True
+    reset_tpm()
+    os.environ.setdefault("KURA_SMP", "2")
+    line = re.compile(r"KTEST: KEYS-PERSIST root ([^,]+), public key ([0-9a-f]{64})")
+    t = int(os.environ.get("KURA_TIMEOUT", "600"))
+
+    def boot(what, **env):
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            build()
+            rc, out = qemu(timeout=t, until=lambda o: b"KTEST: KEYS-PERSIST PASS" in o or b"KTEST: KEYS-PERSIST FAIL" in o)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        m = line.search(re.sub(r"audit: #\d+[^\n]*\n", "", out))
+        st, pk = (m.group(1), m.group(2)) if m else ("(no KEYS-PERSIST line)", "")
+        print("\nkura: keys %s: %s, public key %s" % (what, st, pk[:16]))
+        return st, pk
+
+    ok = True
+
+    def check(name, good):
+        nonlocal ok
+        print("kura: keys %s %s" % (name, "ok" if good else "FAILED"))
+        ok = ok and good
+
+    st, first = boot("first boot")
+    check("first boot creates and seals a new root", st == "created and sealed by the TPM" and first)
+    st, pk = boot("second boot")
+    check("second boot unseals the same keys", st == "unsealed by the TPM" and pk == first)
+    # 別のイメージ（initrd が違う = PCR 9 が違う）でも、そのイメージの承認があれば同じ鍵（OS を更新しても鍵は変わらない）
+    st, pk = boot("another approved image", KURA_INITRD_NOTE="another approved image")
+    check("another approved image unseals the same keys", st == "unsealed by the TPM" and pk == first)
+    for name, how, want in (("without an approval", "none", "no PCR approval"), ("with another image's approval", "other", "refused by the TPM policy"),
+                            ("with an approval signed by another key", "forged", "refused by the TPM policy")):
+        st, pk = boot("image " + name, KURA_PCR_SIG=how)
+        check("image %s gets per-boot keys only" % name, st == want and pk and pk != first)
+    if shutil.which("sbsign") and shutil.which("virt-fw-vars"):
+        # Secure Boot を有効にする（PCR 7 が変わる）と、同じイメージでも出ない
+        st, pk = boot("with Secure Boot on", KURA_SECUREBOOT="1")
+        check("changed Secure Boot settings (PCR 7) get per-boot keys only", st == "refused by the TPM policy" and pk and pk != first)
+    # 拒まれた起動の後も、封印したものは残っていて、承認された起動では同じ鍵に戻る
+    st, pk = boot("approved boot after the refused ones")
+    check("approved boot after the refused ones unseals the same keys", st == "unsealed by the TPM" and pk == first)
+    # 別の TPM（状態を消したもの）では前の鍵は出ない（新しい鍵の元を作る）
+    reset_tpm()
+    st, pk = boot("another TPM")
+    check("another TPM creates different keys", st == "created and sealed by the TPM" and pk and pk != first)
+    print("\nkura: persistent keys test", "PASSED" if ok else "FAILED")
+    return ok
+
+
 def secureboot_test():
     """UEFI Secure Boot（FR-01）：db の鍵で署名したローダだけをファームウェアが起動する"""
     global PROFILE
@@ -1354,6 +1420,8 @@ def main():
             ok = ok and good
         print("\nkura: persistent storage test", "PASSED" if ok else "FAILED", gens)
         sys.exit(0 if ok else 1)
+    elif cmd == "keys":
+        sys.exit(0 if keys_test() else 1)
     elif cmd == "ab":
         sys.exit(0 if ab_test() else 1)
     elif cmd == "balance":

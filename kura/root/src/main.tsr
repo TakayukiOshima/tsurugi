@@ -35,6 +35,18 @@ const SLOT_DRV_IRQ: u64 = 3975
 const SLOT_DRV_IRQ_NTFN: u64 = 3976
 fn slot_drv_shared(c: u64) -> u64 { 3980 + c }
 fn slot_client_ntfn(c: u64) -> u64 { 3984 + c }
+/// TPM（TIS のレジスタ 4 KiB）の Frame：policy の tpm = true のサーバがあるとき、起動時に 1 度だけデバイス Untyped から作り、
+/// 再起動しても同じものの複製を渡す
+const SLOT_TPM_FRAME: u64 = 3995
+/// tpm = true のサーバがある（devices のサーバには TPM のデバイス Untyped を渡さない）・TPM の Frame を作れた
+static mut TPM_SERVER: bool = false
+static mut TPM_FRAME: bool = false
+
+/// devices = true のサーバに渡すデバイス Untyped か（tpm = true のサーバがあれば TPM のものは除く）
+fn dev_given(d: &kura_abi.UntypedDesc) -> bool {
+    // SAFETY: root は 1 スレッド。起動時に決めて以後は読むだけ
+    d.is_device != 0 && !(unsafe { TPM_SERVER } && d.paddr == kura_abi.tpm.TIS_BASE)
+}
 /// root の CNode（2^16 欄）：0〜3899 は起動時のケイパビリティ（initrd の 4 KiB ページを含む）、3900〜3999 は root のもの、
 /// 4096 からサーバごとの範囲（12 個まで）
 /// サーバごとのスロットの範囲（ELF の 4 KiB ページごとに 1 つ使うため、大きなサーバ（nginx を動かす rtsmoke は 2000 ページを超える）にも足りるよう 4096）
@@ -428,6 +440,26 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     info.heap_va = if p.heap_mib > 0 { server.HEAP_VA } else { 0 }
     info.heap_len = p.heap_mib * 1048576
     info.dev_count = 0
+    info.tpm_va = 0
+    info.pcr_sig_len = 0
+    info.pcr_key_len = 0
+    if p.tpm {
+        // TPM のレジスタと、起動した面の承認（pcr.sig）・承認する鍵（initrd の pcrkey.pub）。中身は TPM が確かめる
+        // SAFETY: 起動時に決めて以後は読むだけ
+        if unsafe { TPM_FRAME } { info.tpm_va = server.TPM_VA }
+        info.pcr_sig_len = bi().pcr_sig_len
+        info.pcr_sig = bi().pcr_sig
+        match boot.initrd_find(initrd(), "pcrkey.pub") {
+            Some((off, len)) => {
+                if len == 256 && intact(off, len) {
+                    let mut k = 0usize
+                    while k < 256 { info.pcr_key[k] = initrd()[off + k]; k += 1 }
+                    info.pcr_key_len = 256
+                }
+            }
+            None => {}
+        }
+    }
     info.pcie_ecam = if p.devices { bi().pcie_ecam } else { 0 }
     info.priority = p.priority
     info.budget_us = p.budget_us
@@ -455,7 +487,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
             let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
-            if desc.is_device != 0 {
+            if dev_given(&desc) {
                 info.dev_paddr[info.dev_count as usize] = desc.paddr
                 info.dev_bits[info.dev_count as usize] = desc.size_bits as u64
                 info.dev_count += 1
@@ -496,6 +528,13 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
             b.map(d, server.DRV_SHARED_VA, kura_abi.MAP_RW)
         }
         None => {}
+    }
+    // SAFETY: 起動時に決めて以後は読むだけ
+    if p.tpm && unsafe { TPM_FRAME } {
+        // TPM のレジスタ（4 KiB）だけを写す（ほかのデバイス・DMA・IOSpace は渡さない）
+        let d = b.take()
+        check(inv.copy(ROOT_CN, d, ROOT_CN, SLOT_TPM_FRAME, kura_abi.R_ALL), "copy tpm frame")
+        b.map(d, server.TPM_VA, kura_abi.MAP_RW)
     }
     if p.audit_ring {
         let d = b.take()
@@ -540,7 +579,7 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && d < 16 {
             let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
-            if desc.is_device != 0 {
+            if dev_given(&desc) {
                 // Untyped は複製できない（ウォーターマークを共有しない）ので移す。devices を持てるサーバは 1 つだけ
                 check(inv.move_cap(cn, server.S_DEVICE_UNTYPED + d, ROOT_CN, k), "move device untyped")
                 d += 1
@@ -635,7 +674,7 @@ fn destroy(i: u64, devices: bool) {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && d < 16 {
             let desc = bi().untyped_desc[(k - bi().untyped_start) as usize]
-            if desc.is_device != 0 {
+            if dev_given(&desc) {
                 if inv.move_cap(ROOT_CN, k, slot_base(i), server.S_DEVICE_UNTYPED + d) == kura_abi.OK { let _ = inv.revoke(ROOT_CN, k) }
                 d += 1
             }
@@ -710,6 +749,24 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         }
     }
     check(alloc_general(kura_abi.OBJ_ENDPOINT, 0, SLOT_ROOT_EP), "root endpoint")
+    // TPM だけを持つサーバ（鍵管理）：TPM のデバイス Untyped から Frame を 1 つ作っておく
+    let mut t: usize = 0
+    while t < n {
+        if ps[t].tpm {
+            // SAFETY: root は 1 スレッド（起動時）
+            unsafe { TPM_SERVER = true }
+            let mut k = b.untyped_start
+            while k < b.untyped_end {
+                let d = b.untyped_desc[(k - b.untyped_start) as usize]
+                if d.is_device != 0 && d.paddr == kura_abi.tpm.TIS_BASE {
+                    // SAFETY: 同上
+                    if inv.retype(k, kura_abi.OBJ_FRAME, 12, ROOT_CN, SLOT_TPM_FRAME, 1) == kura_abi.OK { unsafe { TPM_FRAME = true } }
+                }
+                k += 1
+            }
+        }
+        t += 1
+    }
     check(alloc_general(kura_abi.OBJ_REPLY, 0, SLOT_ROOT_REPLY), "root reply")
     let mut restarts: [12]u64 = [0; 12]
     let mut i: u64 = 0

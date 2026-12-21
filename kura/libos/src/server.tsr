@@ -59,6 +59,8 @@ pub const ROLE_DRIVER: u64 = 1
 pub const ROLE_CLIENT: u64 = 2
 /// 監査リングを写す位置（監査サーバ）
 pub const AUDIT_RING_VA: u64 = 0x0000_7FFD_0000_0000
+/// TPM のレジスタを写す位置（policy の tpm = true のサーバ）
+pub const TPM_VA: u64 = 0x0000_7FFA_0000_0000
 /// ヒープを写す位置（2 MiB の Frame を並べる）
 pub const HEAP_VA: u64 = 0x0000_6000_0000_0000
 
@@ -119,6 +121,13 @@ pub struct ServerInfo {
     /// CET_SHSTK が立っていれば、追加のスレッドにも自分のシャドースタックを写して立てる（kura_rt.thread）
     pub cet_cpu: u64
     pub cet: u64
+    /// policy の tpm = true のサーバだけ：TPM（TIS、locality 0）のレジスタを写した位置（なければ 0）と、
+    /// 起動した面の承認（pcr.sig、なければ長さ 0）・承認する鍵（initrd の pcrkey.pub、RSA 2048 の法。なければ長さ 0）
+    pub tpm_va: u64
+    pub pcr_sig_len: u64
+    pub pcr_sig: [296]u8
+    pub pcr_key_len: u64
+    pub pcr_key: [256]u8
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

@@ -171,7 +171,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-07 | ○ | ローダでカーネルの SHA-256・initrd のハッシュ木の根と Ed25519 署名・版を検証（T-09）。版は TPM の単調増加カウンターと比べ、カーネルと initrd を PCR 9 に計測する |
 | SR-08 | ○ | 実行できるのは署名済み initrd のイメージだけ（Execute 権は root task が付ける）。initrd は dm-verity 相当のハッシュ木を持つ（4 KiB のブロックの SHA-256 を 128 個ずつ段に重ね、署名は木の根に付ける。`crypto/src/verity.tsr`）。ローダはヘッダと root task（カーネルが暗号なしで使う部分）だけを確かめ、残りは使う側が読むたびに根からの経路ごと確かめる：root task はポリシーとサーバのイメージ（起動・再起動のたび、合わなければそのサーバを起動しない）、ファイルサーバは開く・読む範囲（合わなければ `IntegrityError`）、kura_rt は `rootfs/`・引数・環境変数・PCR の鍵。起動した後に書き換えられたブロックも次に読むときに見つかる（`kura.py verity`：署名の後でファイルを 1 バイト変えた initrd は起動するが、そのファイルだけが読めない） |
 | SR-09 | ○ | カーネルに暗号はなく、`crypto/` をローダとユーザ空間サーバだけが使う |
-| SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
+| SR-10 | ○ | retype 時のゼロクリア（T-04）と、秘密鍵用の領域。カーネルの秘密の Frame（`OBJ_SECRET_FRAME`、4 KiB）は Map・Unmap できるが、複製（Copy・Mint）・IPC での受け渡し・物理アドレスの取得・DMA（IOSpace への登録）・IPC バッファ・実行（RX）での写像はできず（写せるのは持ち主の 1 か所だけ）、実行の権も持たない。消すとき（サーバの Untyped を revoke したときも）写像を外してすぐ 0 で埋め、次の retype を待たない。policy の `secret_pages` の数だけ root task が作ってサーバの `kura_libos.secret.SECRET_VA` に読み書きで写す（前後は写さない）。鍵管理サーバは鍵の元（TPM に封印したもの）と、そこから導いた Ed25519 の署名鍵 4 本と HMAC の鍵 4 本をここに置き、kura_rt は永続ストアのディスクの鍵をここに写して手元の写しを消す（領域がなければヒープ）。カーネルの物理メモリの写像からは外さない（KPTI でユーザからは見えない） |
 | SR-11 | ○ | 権限の拒否・付与・失効・フォールトをカーネルが記録し、監査サーバが SHA-256 のハッシュ鎖で追記 |
 | SR-12 | ○ | Z3 で 16 性質（うち 4 関数はソースから `tsr verify-ir` で出力した定義を使う）、TLA+ で 2 モデルを検査、Coq で CDT の操作（insert_child・unlink・revoke）の正しさと IPC の fastpath（Call と ReplyRecv）と slowpath の一致を上限なしで証明（`verify/`、`scripts/check_proofs.py`、CI の `proofs`）。Coq のモデルは手で写したもの |
 | LR-01〜LR-04、LR-06、LR-07 | ○ | Tsurugi に追加・修正した機能で満たす（下記） |
@@ -208,6 +208,10 @@ python3 kura/tools/kura.py persist
 ```
 
 ```bash
+python3 kura/tools/kura.py keys
+```
+
+```bash
 python3 kura/tools/kura.py multi
 ```
 
@@ -240,6 +244,19 @@ Kura が初期化する。ビルドし直しても消えない。`KURA_DISK` で
   承認のないイメージ・別のイメージ向けの承認・別の鍵で署名した承認・Secure Boot の設定が変わった起動では、TPM が鍵を出しません（記録は鍵が出るまでそのまま残る）。
 - 封印するときは、その場で取り出せることを確かめてから鍵の欄に書きます。ログイン情報だけで封印した前の形の鍵は、承認があれば次の起動で方針の封印に移します。
 - `persist` はこれらを確かめます：新しい鍵が方針で封印されること、別の承認されたイメージで使えること、承認なし・別のイメージ向け・別の鍵の承認と、Secure Boot を有効にした起動（`sbsign` と `virt-fw-vars` があるとき）で鍵が出ないこと。
+
+**鍵管理サーバの永続鍵**（`python3 kura/tools/kura.py keys`）：鍵管理サーバ（`servers/keys`）の署名鍵 4 本と HMAC の鍵 4 本は、起動をまたいで同じです。
+
+- 鍵はすべて鍵の元（32 バイト）から HMAC-SHA256 で導きます（`kura keys s <番号>` が Ed25519 の種、`kura keys m <番号>` が HMAC の鍵）。鍵の元と導いた鍵は秘密の Frame（SR-10）に置きます。
+- 鍵の元は TPM の中に置きます：初めての起動で RDRAND から作り、ディスクの鍵と同じ方針（PolicyAuthorize（承認の鍵）→ PolicyPCR（PCR 7））で封印したオブジェクトを
+  所有者の階層の永続ハンドル `0x81004B00`（`kura_abi.tpm.KEYS_HANDLE`、TPM2_EvictControl）に置きます。ディスクは使いません。
+- 次の起動からは方針のセッション（PCR 9 → PolicyPassword → 承認 → PCR 7）を満たして Unseal します。承認された新しいイメージ（A/B の更新）でも同じ鍵が出ます。
+  承認のない・別のイメージ向けの・別の鍵で署名した承認と、Secure Boot の設定が変わった起動では TPM が出さず、その起動だけの鍵（RDRAND）で動きます。封印したものは消さず、承認された起動で元の鍵に戻ります。
+- 鍵管理サーバに渡すのは policy の `tpm = true` で、TPM のレジスタ（4 KiB）だけです（ほかのデバイス・DMA・IOSpace は渡さない）。承認はブートローダが起動した面の
+  `pcr.sig` を読んで Handoff・BootInfo で渡し、root task が initrd の `pcrkey.pub` と一緒に ServerInfo に書きます（中身を確かめるのは TPM）。
+- 鍵の出どころは `KEYS_STATUS` で分かります（`KEYS_ST_CREATED`・`UNSEALED`・`REFUSED`・`NO_APPROVAL`・`EPHEMERAL`。鍵そのものは出さない）。
+- `keys` は新しい TPM で既定の構成（ktest）を起動し、1 回目で鍵の元が作られて封印されること、2 回目と別の承認されたイメージで同じ公開鍵になること、
+  承認なし・別のイメージ向け・別の鍵の承認と Secure Boot を有効にした起動では起動ごとの鍵になること、その後の承認された起動で元の鍵に戻ること、別の TPM では違う鍵になることを確かめます。
 
 **回復キー**：TPM の封印が解けなくなったとき（Secure Boot の設定を変えた・TPM を取り替えた・承認のないイメージ・ログイン情報を忘れた）のために、
 ディスクの鍵を回復キーでも包んで置きます（`rt/src/store.tsr`）。
@@ -329,6 +346,8 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | policy の `threads` | std.thread で使える追加のスレッドの数（0〜16）。自分の TCB（優先度の権限）・SchedControl・VSpace・8 MiB の Untyped（スレッドの TCB・SchedContext・Notification・IPC バッファを作る）と、root へのフォールトの Endpoint（`S_THREAD_FAULT`。最初のスレッドと同じ badge なので、どのスレッドが落ちてもサーバを再起動する）を渡す。ServerInfo の `cores`・`threads` に書く。スレッド k の IPC バッファは `ipc_buffer_va(k)` で、libos はスタックの位置から今のスレッドを見分けて使い分ける |
 | 同じ大きさの子 Untyped | Untyped から同じ大きさの Untyped を作れるようにした（親の revoke でまとめて回収するため） |
 | サーバの CNode | 8 ビットから 12 ビットに（子プロセスのオブジェクトを置くため） |
+| policy の `tpm` | TPM のレジスタ（TIS、4 KiB）の Frame だけを `TPM_VA` に写し、起動した面の承認（`pcr.sig`）と承認する鍵（`pcrkey.pub`）を ServerInfo に書く（鍵管理サーバ）。持てるのは 1 サーバだけで、`devices` とは一緒に持てない。このサーバがあれば `devices` のサーバには TPM のデバイス Untyped を渡さない。root は起動時に TPM の Frame を 1 つ作って持ち続け、再起動しても同じものを渡す |
+| Handoff・BootInfo の `pcr_sig` | ブートローダが起動した面の `pcr.sig`（296 バイト）を読んで渡す（Handoff の版 3、BootInfo の版 2） |
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）・IOSpace（`S_IO_SPACE`）を渡す。持てるのは 1 サーバだけ。kura_rt は DMA の領域（2 MiB）を IOVA = 物理アドレスで IOSpace に登録し、virtio の ACCESS_PLATFORM を受け入れる |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
 | policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（`MAX_DRV_CLIENTS` = 4 つまで。ポリシーに書いた順に 0 から番号が付く）。root は起動時にデバイスサーバの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）と、利用者ごとの共有の領域（2 MiB）・Notification を作って持ち続ける。利用者 c には自分の領域を `DRV_SHARED_VA` に、デバイスサーバには全員の領域を `DRV_SHARED_VA + c × 2 MiB` に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者 c への合図（`S_DRV_PEERS + c`）・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2 << c）・ディスクの要求の Endpoint（badge `DRV_BADGE_CLIENT + c`）を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`）。起動情報には利用者の数（`drv_clients`）と自分の番号（`drv_client`）が入る |
@@ -455,7 +474,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 | NBRecv で相手がいない | 即復帰 | Timeout を返して即復帰 | 戻り値で区別するため |
 | 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
 | サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト） | 試作版の簡略化 |
-| 鍵管理の Sign | 署名 | 鍵ごとの Ed25519（RFC 8032）。公開鍵は KEYS_PUBLIC で渡し、HMAC-SHA256 は別の鍵で KEYS_MAC として残す | 鍵は起動ごとに RDRAND から作る（永続化は今後） |
+| 鍵管理の Sign | 署名 | 鍵ごとの Ed25519（RFC 8032）。公開鍵は KEYS_PUBLIC で渡し、HMAC-SHA256 は別の鍵で KEYS_MAC として残す。鍵は TPM に封印した鍵の元から導き、起動をまたいで同じ | 承認された起動でだけ同じ鍵になる（そうでない起動は起動ごとの鍵） |
 
 ## 今後の作業
 

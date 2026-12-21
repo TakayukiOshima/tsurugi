@@ -425,6 +425,8 @@ pub fn init(h: &Handoff) {
     bi.boot_slot = h.boot_slot
     bi.boot_flags = h.boot_flags
     bi.initrd_root = h.initrd_root
+    bi.pcr_sig_len = if h.pcr_sig_len as usize == kura_abi.boot.PCR_SIG_LEN { h.pcr_sig_len } else { 0 }
+    bi.pcr_sig = h.pcr_sig
     bi.cet = kura_kernel.arch.cet.abi_features()
     let mut nc: u64 = 0
     while nc < smp.count() && nc < 64 { bi.core_numa[nc as usize] = unsafe { smp.NUMA_NODE[nc as usize] } as u8; nc += 1 }

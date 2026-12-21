@@ -477,6 +477,22 @@ extern "C" fn _start(info: u64) -> ! {
     result("KEYS", sg.mr(0) == kura_abi.OK && sg.mr(1) == 64 && pq.mr(0) == kura_abi.OK && pq.mr(1) == 32 && good && !tampered && same
         && mc.mr(0) == kura_abi.OK && mc.mr(1) == 32 && rn.mr(0) == kura_abi.OK, "Ed25519 signature by key server verifies with its public key, HMAC, RDRAND")
 
+    // 鍵の出どころ（TPM に封印した鍵の元からか、起動ごとか）。kura.py keys が起動をまたいで公開鍵を比べる
+    let st = sys.call(CAP_KEYS, kura_abi.KEYS_STATUS, 0, [0, 0, 0, 0])
+    let sname = match st.mr(1) {
+        kura_abi.KEYS_ST_CREATED => "created and sealed by the TPM",
+        kura_abi.KEYS_ST_UNSEALED => "unsealed by the TPM",
+        kura_abi.KEYS_ST_REFUSED => "refused by the TPM policy",
+        kura_abi.KEYS_ST_NO_APPROVAL => "no PCR approval",
+        _ => "per boot",
+    }
+    io.puts("KTEST: KEYS-PERSIST root ")
+    io.puts(sname)
+    io.puts(", public key ")
+    io.hex_bytes(&pk)
+    io.puts("\n")
+    result("KEYS-PERSIST", st.mr(0) == kura_abi.OK && st.mr(1) <= kura_abi.KEYS_ST_NO_APPROVAL, "key server reports where its keys come from")
+
     // T-11：送信者のいない Endpoint に 10 ms のタイムアウトで Recv → 約 10 ms 後に Timeout
     let ep2 = new_obj(kura_abi.OBJ_ENDPOINT, 0)
     let t1 = sys.time_ns()

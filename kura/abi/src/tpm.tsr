@@ -14,6 +14,7 @@ pub const TIS_BASE: u64 = 0xFED4_0000
 pub const ST_NO_SESSIONS: u16 = 0x8001
 pub const ST_SESSIONS: u16 = 0x8002
 
+pub const CC_EVICT_CONTROL: u32 = 0x120
 pub const CC_NV_DEFINE: u32 = 0x12A
 pub const CC_CREATE_PRIMARY: u32 = 0x131
 pub const CC_NV_INCREMENT: u32 = 0x134
@@ -34,6 +35,7 @@ pub const CC_LOAD_EXTERNAL: u32 = 0x167
 pub const CC_START_AUTH_SESSION: u32 = 0x176
 pub const CC_VERIFY_SIGNATURE: u32 = 0x177
 pub const CC_POLICY_PCR: u32 = 0x17F
+pub const CC_READ_PUBLIC: u32 = 0x173
 pub const CC_POLICY_PASSWORD: u32 = 0x18C
 
 pub const RH_OWNER: u32 = 0x4000_0001
@@ -53,6 +55,11 @@ pub const RC_LOCKOUT: u32 = 0x921
 pub fn should_retry(r: u32) -> bool { r == 0x922 || r == 0x908 || r == 0x90A }
 
 /// NV の場所（所有者の範囲 0x0150_0000〜）
+/// 鍵管理サーバの鍵の元を封印したオブジェクトを置く永続ハンドル（所有者の範囲 0x81000000〜）
+pub const KEYS_HANDLE: u32 = 0x8100_4B00
+/// TPM_RC_HANDLE（そのハンドルのオブジェクトがない。ReadPublic では 0x18B）
+pub fn is_no_handle(r: u32) -> bool { r & 0x80 != 0 && r & 0x3F == 0x0B }
+
 pub const NV_COUNTER: u32 = 0x0150_4B00
 pub const NV_BOOT: u32 = 0x0150_4B01
 /// TPMA_NV：OWNERWRITE | OWNERREAD | NO_DA、カウンターは TPM_NT_COUNTER
@@ -284,6 +291,19 @@ pub fn unseal(item: u32, auth: &[]u8) -> Cmd {
     let mut c = Cmd.new(ST_SESSIONS, CC_UNSEAL)
     c.u32(item)
     c.pw(auth)
+    c
+}
+
+/// オブジェクトの公開部分を読む（永続ハンドルにオブジェクトがあるかを確かめる）
+pub fn read_public(h: u32) -> Cmd { let mut c = Cmd.new(ST_NO_SESSIONS, CC_READ_PUBLIC); c.u32(h); c }
+
+/// 読み込んだオブジェクト object を所有者の階層の永続ハンドル persistent に置く（所有者の認証は空のパスワード）
+pub fn evict_control(object: u32, persistent: u32) -> Cmd {
+    let mut c = Cmd.new(ST_SESSIONS, CC_EVICT_CONTROL)
+    c.u32(RH_OWNER)
+    c.u32(object)
+    c.pw(&[])
+    c.u32(persistent)
     c
 }
 
@@ -544,4 +564,12 @@ fn commands_and_state() {
     let resp: [20]u8 = [0x80, 0x02, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0xAB, 0xCD, 0, 0]
     assert(rc(&resp) == 0 && nv_read_data(&resp) == Some((16usize, 2usize)))
     assert(is_auth_fail(0x98E) && !is_auth_fail(0))
+    // 鍵管理サーバの永続ハンドル：EvictControl（所有者の認証・オブジェクト・置く先）と、ハンドルがないときの結果コード
+    let mut ev = evict_control(0x8000_0001, KEYS_HANDLE)
+    let eb = ev.done()
+    assert(be32(eb, 6) == CC_EVICT_CONTROL && be32(eb, 10) == RH_OWNER && be32(eb, 14) == 0x8000_0001 && be32(eb, 22) == RS_PW && be32(eb, eb.len() - 4) == KEYS_HANDLE)
+    let mut rp = read_public(KEYS_HANDLE)
+    let rb = rp.done()
+    assert(be16(rb, 0) == 0x8001 && rb.len() == 14 && be32(rb, 6) == CC_READ_PUBLIC && be32(rb, 10) == KEYS_HANDLE)
+    assert(is_no_handle(0x18B) && is_no_handle(0x08B) && !is_no_handle(0x922) && !is_no_handle(0) && !is_no_handle(0x9A2))
 }

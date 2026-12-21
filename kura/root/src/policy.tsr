@@ -36,6 +36,8 @@ pub struct Server {
     pub test_privileges: bool
     /// デバイスを直接扱うサーバ（自分の VSpace、DMA 用の Untyped、デバイス Untyped を渡す）
     pub devices: bool
+    /// TPM（TIS のレジスタ 4 KiB）だけを渡す（鍵管理サーバ）。このサーバがあれば devices のサーバには TPM を渡さない
+    pub tpm: bool
     /// デバイスサーバ（割込みを受け、kind = "driver" の宛先になる）
     pub driver: bool
     /// 子プロセス（Tsumugi のアプリ）を作るための Untyped の大きさ（MiB、0 なら作れない）
@@ -55,7 +57,7 @@ pub fn empty_cap() -> CapSpec { CapSpec { to: "".as_bytes(), kind: "".as_bytes()
 pub fn empty_server() -> Server {
     Server {
         name: "".as_bytes(), image: "".as_bytes(), priority: 0, budget_us: 0, period_us: 0, memory_mib: 0, heap_mib: 0, stack_mib: 0, core: 0,
-        passive: false, restart_always: false, initrd: false, audit_ring: false, audit_read: false, secret_pages: 0, test_privileges: false, devices: false, driver: false, spawn_mib: 0, threads: 0, balance: false,
+        passive: false, restart_always: false, initrd: false, audit_ring: false, audit_read: false, secret_pages: 0, test_privileges: false, devices: false, tpm: false, driver: false, spawn_mib: 0, threads: 0, balance: false,
         caps: [empty_cap(); 16], ncaps: 0, seen: 0,
     }
 }
@@ -244,6 +246,7 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
                 else if eq(k, "audit_read") { s.audit_read = x }
                 else if eq(k, "test_privileges") { s.test_privileges = x }
                 else if eq(k, "devices") { s.devices = x }
+                else if eq(k, "tpm") { s.tpm = x }
                 else if eq(k, "driver") { s.driver = x }
                 else if eq(k, "balance") { s.balance = x }
                 else { return Err(p.line) }
@@ -269,12 +272,15 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
     // devices（デバイス Untyped を移す）を持てるのは 1 サーバだけ
     let mut i = 0
     let mut ndev = 0
+    let mut ntpm = 0
     while i < n {
         if out[i].seen != 127 { return Err(0) }
         if out[i].devices { ndev += 1 }
+        // tpm は TPM だけを渡す（devices と一緒には持てない）。持てるのは 1 サーバだけ
+        if out[i].tpm { ntpm += 1; if out[i].devices { return Err(0) } }
         i += 1
     }
-    if ndev > 1 { return Err(0) }
+    if ndev > 1 || ntpm > 1 { return Err(0) }
     // デバイスサーバは devices を持つこと。kind = "driver" の宛先はデバイスサーバで、利用者は MAX_DRV_CLIENTS まで
     let mut nclient = 0
     i = 0

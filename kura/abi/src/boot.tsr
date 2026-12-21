@@ -3,7 +3,9 @@
 
 /// Handoff.magic（"KURAHAND"）
 pub const HANDOFF_MAGIC: u64 = 0x444E_4148_4152_554B
-pub const HANDOFF_VERSION: u64 = 2
+pub const HANDOFF_VERSION: u64 = 3
+/// 起動した面の承認（ESP の \\kura\\<面>\\pcr.sig）の長さ："KURAPCR1"・承認した方針の値 32 バイト・RSA 2048 の署名 256 バイト
+pub const PCR_SIG_LEN: usize = 296
 pub const MAX_MEM_REGIONS: usize = 128
 
 /// Handoff.boot_flags：TPM がある・カーネルと initrd を PCR に計測した・試しの面で起動した（確認待ち）・元の面に戻った・
@@ -58,6 +60,9 @@ pub struct Handoff {
     pub boot_flags: u64
     /// initrd のハッシュ木の根（署名済み、SR-08。kura_crypto.verity）
     pub initrd_root: [32]u8
+    /// 起動した面の承認（pcr.sig。なければ長さ 0）。ローダは中身を確かめずに渡す（確かめるのは TPM）
+    pub pcr_sig_len: u64
+    pub pcr_sig: [296]u8
     pub mem_count: u64
     pub mem: [128]MemRegion
 }

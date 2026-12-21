@@ -3,10 +3,16 @@
 //! 署名とは別の鍵で HMAC-SHA256（KEYS_MAC）も代行する。
 //! 鍵は秘密の領域（SR-10、policy の secret_pages。kura_libos.secret）に置く：カーネルはこのページを複製・受け渡し・DMA・
 //! 実行に使わせず、このサーバが消えるとすぐ 0 で埋める。
+//!
+//! 永続鍵：policy の tpm = true なら、鍵の元（32 バイト）を TPM に封印して永続ハンドル（kura_abi.tpm.KEYS_HANDLE）に置き、
+//! 鍵はすべてそこから導く（HMAC-SHA256）。次の起動からは同じ鍵になる。封印の方針はディスクの鍵（kura_rt.store）と同じで、
+//! PCR 7（Secure Boot の設定）と、ビルドの鍵が署名した PCR 9（イメージ）の承認（ESP の pcr.sig）。承認されたイメージなら
+//! 更新した後も同じ鍵が出る。方針が鍵の元を出さない起動では起動ごとの鍵で動き、封印したものは消さない（承認された起動で戻る）
 
 use kura_libos.{io, sys, server, rt, secret}
 use kura_crypto.{sha256, ed25519}
 use kura_abi
+use kura_abi.tpm
 
 @panic_handler
 fn on_panic(msg: &str, loc: &str) -> ! { rt.die(msg) }
@@ -28,8 +34,9 @@ fn fill(b: &mut [32]u8) {
     }
 }
 
-/// 秘密の領域の中身：署名の秘密鍵（種 ‖ 公開鍵）4 本と、HMAC の鍵 4 本
+/// 秘密の領域の中身：鍵の元、署名の秘密鍵（種 ‖ 公開鍵）4 本と、HMAC の鍵 4 本
 struct Keys {
+    root: [32]u8,
     sign: [4][64]u8,
     mac: [4][32]u8,
 }
@@ -43,25 +50,295 @@ fn read_data(r: &sys.Regs, d: &mut [512]u8) -> usize {
     n as usize
 }
 
+// ---------------- TPM（TIS の FIFO、locality 0。root task が写したレジスタ） ----------------
+
+const ACCESS: u64 = 0x00
+const STS: u64 = 0x18
+const FIFO: u64 = 0x24
+const STS_VALID: u8 = 0x80
+const STS_READY: u8 = 0x40
+const STS_GO: u8 = 0x20
+const STS_AVAIL: u8 = 0x10
+
+/// 応答（ヒープを使わない：std = "core"）。封印を解いた鍵の元が入るので、使った後は消す
+static mut RESP: [4096]u8 = [0; 4096]
+static mut RESP_N: usize = 0
+static mut LAST_RC: u32 = 0
+
+fn r8(a: u64) -> u8 {
+    // SAFETY: a は root task が写した TPM のレジスタの中
+    unsafe { std.atomic.read_volatile(a as *const u8) }
+}
+
+fn w8(a: u64, v: u8) {
+    // SAFETY: 同上
+    unsafe { std.atomic.write_volatile(a as *mut u8, v) }
+}
+
+/// reg & mask == want になるまで待つ（ms はおおよそ：TSC を 1 GHz 以上として数える）
+fn wait(reg: u64, mask: u8, want: u8, ms: u64) -> bool {
+    let t0 = sys.rdtsc()
+    loop {
+        if r8(reg) & mask == want { return true }
+        if sys.rdtsc() - t0 > ms * 1_000_000 { return false }
+        sys.yield_now()
+    }
+}
+
+fn burst(base: u64) -> u64 { (r8(base + STS + 1) as u64) | ((r8(base + STS + 2) as u64) << 8) }
+
+fn tpm_open(base: u64) -> bool {
+    // 何もなければ 0xFF が読める
+    if r8(base + ACCESS) == 0xFFu8 { return false }
+    w8(base + ACCESS, 0x02u8)
+    wait(base + ACCESS, 0xA0u8, 0xA0u8, 1000)
+}
+
+/// コマンドを送り、応答を RESP に受け取る：応答の結果コード（応答がなければ 0xFFFF_FFFF）。
+/// TPM が「あとでもう一度」（TPM_RC_RETRY・YIELDED・TESTING）と答えたら 10 ms ほど置いて 20 回まで送り直す
+fn run(base: u64, c: &mut tpm.Cmd) -> u32 {
+    if c.overflow() { return 0xFFFF_FFFF }
+    let cmd = c.done()
+    let mut n = 0
+    loop {
+        let rc = transmit(base, cmd)
+        if !tpm.should_retry(rc) || n >= 20 {
+            // SAFETY: 単一スレッド
+            unsafe { if rc != 0 { LAST_RC = rc } }
+            return rc
+        }
+        n += 1
+        let t0 = sys.rdtsc()
+        while sys.rdtsc() - t0 < 10 * 1_000_000 { sys.yield_now() }
+    }
+}
+
+fn transmit(base: u64, cmd: &[]u8) -> u32 {
+    // SAFETY: 単一スレッド
+    unsafe { RESP_N = 0 }
+    w8(base + STS, STS_READY)
+    if !wait(base + STS, STS_READY, STS_READY, 1000) { return 0xFFFF_FFFF }
+    let mut i = 0usize
+    while i < cmd.len() {
+        if !wait_burst(base) { return 0xFFFF_FFFF }
+        let mut n = burst(base)
+        while n > 0 && i < cmd.len() { w8(base + FIFO, cmd[i]); i += 1; n -= 1 }
+    }
+    w8(base + STS, STS_GO)
+    // 主鍵の生成は時間がかかる
+    if !wait(base + STS, STS_VALID | STS_AVAIL, STS_VALID | STS_AVAIL, 60000) { w8(base + STS, STS_READY); return 0xFFFF_FFFF }
+    let mut n = 0usize
+    let mut want = 10usize
+    // SAFETY: 単一スレッド
+    let out = unsafe { &mut RESP }
+    while n < want && n < 4096 {
+        if r8(base + STS) & STS_AVAIL == 0u8 { break }
+        out[n] = r8(base + FIFO)
+        n += 1
+        if n == 6 { want = tpm.be32(&out[0..6], 2) as usize; if want < 10 || want > 4096 { break } }
+    }
+    w8(base + STS, STS_READY)
+    if n < 10 || n != want { return 0xFFFF_FFFF }
+    // SAFETY: 単一スレッド
+    unsafe { RESP_N = n }
+    tpm.rc(&out[0..n])
+}
+
+fn wait_burst(base: u64) -> bool {
+    let t0 = sys.rdtsc()
+    while burst(base) == 0 {
+        if sys.rdtsc() - t0 > 1000 * 1_000_000 { return false }
+        sys.yield_now()
+    }
+    true
+}
+
+fn resp() -> &'static []u8 {
+    // SAFETY: 単一スレッド。run の後に読む
+    unsafe { &RESP[0..RESP_N] }
+}
+
+fn wipe_resp() {
+    // SAFETY: 単一スレッド
+    unsafe { secret.wipe(&mut RESP); RESP_N = 0 }
+}
+
+fn flush(base: u64, h: u32) { let _ = run(base, &mut tpm.flush(h)) }
+
+fn sha(b: &[]u8) -> [32]u8 { sha256.hash(b) }
+
+/// 封印したオブジェクトの認証の値。方針（承認した PolicyPassword）が値を求めるので決まった値を使う（守るのは方針）
+fn auth() -> [32]u8 { sha(b"kura keys: sealed root") }
+
+/// 承認する鍵を読み込む：(ハンドル, 名前の始まり, 長さ)。名前は NAME に写す
+static mut NAME: [64]u8 = [0; 64]
+static mut NAME_N: usize = 0
+
+fn load_key(base: u64, modulus: &[]u8) -> Option[u32] {
+    if run(base, &mut tpm.load_external_rsa(modulus)) != 0 { return None }
+    let (h, s, n) = tpm.loaded_external(resp())?
+    if n > 64 { flush(base, h); return None }
+    let mut i = 0usize
+    // SAFETY: 単一スレッド
+    unsafe { while i < n { NAME[i] = resp()[s + i]; i += 1 }; NAME_N = n }
+    Some(h)
+}
+
+fn key_name() -> &'static []u8 {
+    // SAFETY: 単一スレッド。load_key の後に読む
+    unsafe { &NAME[0..NAME_N] }
+}
+
+/// 起動した面の承認：(承認した方針の値, 署名)
+fn approval(info: &server.ServerInfo) -> Option[([32]u8, &[]u8, &[]u8)] {
+    if info.pcr_sig_len as usize != kura_abi.boot.PCR_SIG_LEN || info.pcr_key_len != 256 { return None }
+    if &info.pcr_sig[0..8] != "KURAPCR1".as_bytes() { return None }
+    let mut a = [0u8; 32]
+    let mut i = 0usize
+    while i < 32 { a[i] = info.pcr_sig[8 + i]; i += 1 }
+    Some((a, &info.pcr_sig[40..296], &info.pcr_key[0..256]))
+}
+
+/// 鍵の元を新しく作って封印し、永続ハンドルに置く
+fn create(base: u64, root: &mut [32]u8, modulus: &[]u8) -> bool {
+    let k = match load_key(base, modulus) { Some(k) => k, None => return false }
+    flush(base, k)
+    if run(base, &mut tpm.pcr_read(7)) != 0 { return false }
+    let i = match tpm.pcr_value(resp()) { Some(i) => i, None => return false }
+    let mut pcr7 = [0u8; 32]
+    let mut j = 0usize
+    while j < 32 { pcr7[j] = resp()[i + j]; j += 1 }
+    let policy = tpm.sealed_policy(key_name(), &pcr7, sha)
+    if run(base, &mut tpm.create_primary()) != 0 { return false }
+    let p = match tpm.handle(resp()) { Some(h) => h, None => return false }
+    fill(root)
+    let a = auth()
+    let rc = run(base, &mut tpm.create_sealed_policy(p, &a, root, &policy))
+    if rc != 0 { flush(base, p); return false }
+    // 作ったもの（outPrivate と outPublic）を読み込み、永続ハンドルに置く。読み込んだ一時のオブジェクトは消す
+    let (s, n) = match tpm.created_blobs(resp()) { Some(x) => x, None => { flush(base, p); return false } }
+    let mut blobs = [0u8; 1024]
+    if n > 1024 { flush(base, p); return false }
+    j = 0
+    while j < n { blobs[j] = resp()[s + j]; j += 1 }
+    let lr = run(base, &mut tpm.load(p, &blobs[0..n]))
+    let loaded = if lr == 0 { tpm.handle(resp()) } else { None }
+    flush(base, p)
+    let item = match loaded { Some(h) => h, None => return false }
+    let er = run(base, &mut tpm.evict_control(item, tpm.KEYS_HANDLE))
+    flush(base, item)
+    er == 0
+}
+
+/// 封印した鍵の元を取り出す：Ok(()) か、方針が出さなかった（true）・ほかの失敗（false）
+fn unseal(base: u64, root: &mut [32]u8, approved: &[32]u8, sig: &[]u8, modulus: &[]u8) -> Result[(), bool] {
+    let k = match load_key(base, modulus) { Some(k) => k, None => return Err(false) }
+    // 承認の署名を TPM に確かめさせる（policyRef は空なので、署名したのは H(approved)）
+    let vr = run(base, &mut tpm.verify_signature(k, &sha(approved), sig))
+    // 応答（承認の ticket）を写してから鍵を消す（消す応答で RESP が上書きされる）
+    let mut ticket = [0u8; 128]
+    let mut tn = 0usize
+    if vr == 0 {
+        match tpm.ticket(resp()) {
+            Some((ts, n)) => { if n <= 128 { let mut j = 0usize; while j < n { ticket[j] = resp()[ts + j]; j += 1 }; tn = n } }
+            None => {}
+        }
+    }
+    flush(base, k)
+    if vr != 0 { return Err(refused(vr)) }
+    if tn == 0 { return Err(true) }
+    let mut j = 0usize
+    let nonce = sha(b"kura keys policy session")
+    if run(base, &mut tpm.start_policy_session(&nonce[0..16])) != 0 { return Err(false) }
+    let sess = match tpm.handle(resp()) { Some(h) => h, None => return Err(false) }
+    let steps = [run(base, &mut tpm.policy_pcr(sess, 9)), run(base, &mut tpm.policy_password(sess)),
+        run(base, &mut tpm.policy_authorize(sess, approved, key_name(), &ticket[0..tn])), run(base, &mut tpm.policy_pcr(sess, 7))]
+    for rc in steps.iter() {
+        if *rc != 0 { flush(base, sess); return Err(refused(*rc)) }
+    }
+    let a = auth()
+    let rc = run(base, &mut tpm.unseal_policy(tpm.KEYS_HANDLE, sess, &a))
+    if rc != 0 { flush(base, sess); return Err(refused(rc)) }
+    let ok = match tpm.tpm2b(resp(), tpm.params(resp(), 0)) {
+        Some((s, n, _)) => {
+            if n == 32 { j = 0; while j < 32 { root[j] = resp()[s + j]; j += 1 }; true } else { false }
+        }
+        None => false,
+    }
+    wipe_resp()
+    if ok { Ok(()) } else { Err(false) }
+}
+
+/// 方針の失敗（TPM_RC_POLICY_FAIL・TPM_RC_VALUE・TPM_RC_SIGNATURE など）
+fn refused(rc: u32) -> bool { rc != 0xFFFF_FFFF && rc & 0x80 != 0 && (rc & 0x3F == 0x1D || rc & 0x3F == 0x04 || rc & 0x3F == 0x18 || rc & 0x3F == 0x1B) }
+
+/// TPM の鍵の元を使う：KEYS_ST_*
+fn persistent_root(root: &mut [32]u8) -> u64 {
+    let info = server.info()
+    if info.tpm_va == 0 { return kura_abi.KEYS_ST_EPHEMERAL }
+    let base = info.tpm_va
+    if !tpm_open(base) { io.puts("keys: TPM locality 0 not granted\n"); return kura_abi.KEYS_ST_EPHEMERAL }
+    let (approved, sig, modulus) = match approval(info) {
+        Some(x) => x,
+        None => return kura_abi.KEYS_ST_NO_APPROVAL,
+    }
+    let pr = run(base, &mut tpm.read_public(tpm.KEYS_HANDLE))
+    if pr == 0 {
+        match unseal(base, root, &approved, sig, modulus) {
+            Ok(()) => kura_abi.KEYS_ST_UNSEALED,
+            Err(true) => kura_abi.KEYS_ST_REFUSED,
+            Err(false) => kura_abi.KEYS_ST_EPHEMERAL,
+        }
+    } else if tpm.is_no_handle(pr) {
+        if create(base, root, modulus) { kura_abi.KEYS_ST_CREATED } else { secret.wipe(root); kura_abi.KEYS_ST_EPHEMERAL }
+    } else {
+        kura_abi.KEYS_ST_EPHEMERAL
+    }
+}
+
+/// 鍵の元から用途ごとの鍵を導く：HMAC-SHA256(元, "kura keys <用途> <番号>")
+fn derive(root: &[32]u8, what: u8, k: u64) -> [32]u8 {
+    let mut label: [20]u8 = [0; 20]
+    let pre = b"kura keys "
+    let mut i = 0usize
+    while i < pre.len() { label[i] = pre[i]; i += 1 }
+    label[i] = what
+    label[i + 1] = 0x20u8
+    label[i + 2] = 0x30u8 + k as u8
+    sha256.hmac(root, &label[0..i + 3])
+}
+
 @export
 extern "C" fn _start(info: u64) -> ! {
     // 鍵は秘密の領域にだけ置く
-    let p = match secret.alloc(384) { Some(p) => p, None => rt.die("keys: no secret area (policy secret_pages)") }
-    // SAFETY: p は秘密の領域の 384 バイト（このサーバだけが写している）
+    let p = match secret.alloc(416) { Some(p) => p, None => rt.die("keys: no secret area (policy secret_pages)") }
+    // SAFETY: p は秘密の領域の 416 バイト（このサーバだけが写している）
     let keys = unsafe { &mut *(p as *mut Keys) }
+    let status = persistent_root(&mut keys.root)
+    if status != kura_abi.KEYS_ST_CREATED && status != kura_abi.KEYS_ST_UNSEALED { fill(&mut keys.root) }
     let mut k = 0
     while k < 4 {
-        let mut seed: [32]u8 = [0; 32]
-        fill(&mut seed)
+        let mut seed = derive(&keys.root, 0x73u8, k as u64)
         let (_, mut sk) = ed25519.keypair_from_seed(&seed)
         keys.sign[k] = sk
-        fill(&mut keys.mac[k])
+        keys.mac[k] = derive(&keys.root, 0x6Du8, k as u64)
         // 手元（スタック）の写しを消す
         secret.wipe(&mut seed)
         secret.wipe(&mut sk)
         k += 1
     }
-    io.puts("keys: started (4 Ed25519 signing keys and 4 MAC keys from RDRAND, kept in the secret area)\n")
+    match status {
+        kura_abi.KEYS_ST_CREATED => io.puts("keys: started (4 Ed25519 signing keys and 4 MAC keys from a new root sealed by the TPM to the measured boot (PCR 7 and the signed PCR 9 approval); kept in the secret area)\n"),
+        kura_abi.KEYS_ST_UNSEALED => io.puts("keys: started (4 Ed25519 signing keys and 4 MAC keys from the root unsealed by the TPM: same keys as the previous boot; kept in the secret area)\n"),
+        kura_abi.KEYS_ST_REFUSED => io.puts("keys: the TPM did not release the sealed root (this boot is not approved by the PCR policy); started with per-boot keys from RDRAND, kept in the secret area\n"),
+        kura_abi.KEYS_ST_NO_APPROVAL => io.puts("keys: this image has no PCR approval (pcr.sig); started with per-boot keys from RDRAND, kept in the secret area\n"),
+        _ => {
+            io.puts("keys: started (4 Ed25519 signing keys and 4 MAC keys from RDRAND, kept in the secret area)")
+            // SAFETY: 単一スレッド
+            if server.info().tpm_va != 0 { io.puts("; the TPM could not be used (last result "); io.hex(unsafe { LAST_RC } as u64); io.puts(")") }
+            io.puts("\n")
+        }
+    }
     let mut r = sys.recv(server.S_SERVICE, server.S_REPLY)
     loop {
         let badge = r.badge()
@@ -115,6 +392,11 @@ extern "C" fn _start(info: u64) -> ! {
                     len = sys.words_for(32)
                     [kura_abi.OK, 32, 0, 0]
                 }
+            }
+            // 鍵の出どころ（鍵そのものは出さない）
+            kura_abi.KEYS_STATUS => {
+                // SAFETY: 単一スレッド
+                [kura_abi.OK, status, unsafe { LAST_RC } as u64, 0]
             }
             _ => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0]
         }

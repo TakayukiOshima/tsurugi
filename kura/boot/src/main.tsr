@@ -486,6 +486,18 @@ extern "C" fn efi_main(image: u64, st: u64) -> u64 {
     h.initrd_root = iroot
     h.boot_slot = chosen as u64
     h.boot_flags = flags
+    // 起動した面の承認（pcr.sig）：中身は確かめずに渡す（TPM が署名と方針を確かめる。鍵管理サーバが鍵の封印に使う）
+    match read_file(&e, root, if chosen == 0 { "\\kura\\a\\" } else { "\\kura\\b\\" }, "pcr.sig") {
+        Some((pa, pl)) => {
+            if pl as usize == boot.PCR_SIG_LEN {
+                let src = bytes(pa, pl)
+                let mut k = 0usize
+                while k < boot.PCR_SIG_LEN { h.pcr_sig[k] = src[k]; k += 1 }
+                h.pcr_sig_len = pl
+            }
+        }
+        None => {}
+    }
     efi.guid(gp, 0x8868e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81])
     h.rsdp_phys = e.config_table(gp)
     let t0 = rdtsc()

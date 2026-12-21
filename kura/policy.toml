@@ -51,6 +51,8 @@ name = "keys"
 image = "keys.elf"
 # 鍵は秘密の Frame に置く（SR-10）
 secret_pages = 1
+# 鍵の元を TPM に封印して起動をまたいで同じ鍵を使う（TPM のレジスタ 4 KiB と、起動した面の承認だけを渡す）
+tpm = true
 priority = 140
 budget_us = 2000
 period_us = 10000
