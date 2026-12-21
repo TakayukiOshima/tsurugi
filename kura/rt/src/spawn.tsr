@@ -389,7 +389,7 @@ pub fn start(path: &str, args: &Vec[String], env: &Vec[String], cwd: &str, stdin
     let mut info = server.ServerInfo { magic: server.INFO_MAGIC, id: 0, name: [0; 32], policy_caps: 0, initrd_len: 0, has_audit_ring: 0, untyped_bits: 0, cap_tags: [0; 32],
         heap_va: server.HEAP_VA, heap_len: heap_frames * 2097152, dev_count: 0, dev_paddr: [0; 16], dev_bits: [0; 16], pcie_ecam: 0,
         priority: prio, budget_us: child_budget_us(me.budget_us, me.period_us, lim.cpu_pct), period_us: me.period_us, spawn_bits: 0, child_region_va: CHILD_REGION_VA, child_region_len: region_len, drv_role: 0, drv_shared_va: 0, irq_vector: 0, cores: me.cores, threads: 0, image_version: me.image_version, boot_slot: me.boot_slot, boot_flags: me.boot_flags, drv_clients: 0, drv_client: 0, core: me.core, node_cores: me.node_cores, initrd_root: [0; 32], secret_pages: 0, cet_cpu: me.cet_cpu, cet: cet,
-        tpm_va: 0, pcr_sig_len: 0, pcr_sig: [0; 296], pcr_key_len: 0, pcr_key: [0; 256] }
+        tpm_va: 0, pcr_sig_len: 0, pcr_sig: [0; 296], pcr_key_len: 0, pcr_key: [0; 256], ring_count: 0, ring_va: [0; 16] }
     // SAFETY: 単一スレッド
     info.id = unsafe { SEQ += 1; SEQ }
     let nm = "app".as_bytes()
