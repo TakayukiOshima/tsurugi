@@ -9,6 +9,7 @@ use kura_libos.inv
 use kura_libos.load
 use kura_libos.server
 use kura_libos.server.ServerInfo
+use kura_libos.ring
 use kura_abi
 use kura_abi.BootInfo
 use kura_abi.boot
@@ -35,6 +36,8 @@ const SLOT_DRV_IRQ: u64 = 3975
 const SLOT_DRV_IRQ_NTFN: u64 = 3976
 fn slot_drv_shared(c: u64) -> u64 { 3980 + c }
 fn slot_client_ntfn(c: u64) -> u64 { 3984 + c }
+/// 共有リング g（ポリシーに書いた順の通し番号）の 2 MiB の Frame
+fn slot_ring(g: u64) -> u64 { 3910 + g }
 /// TPM（TIS のレジスタ 4 KiB）の Frame：policy の tpm = true のサーバがあるとき、起動時に 1 度だけデバイス Untyped から作り、
 /// 再起動しても同じものの複製を渡す
 const SLOT_TPM_FRAME: u64 = 3995
@@ -483,6 +486,9 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
     info.secret_pages = p.secret_pages
     info.cet_cpu = bi().cet
     info.cet = cet
+    info.ring_count = rings_to(ps, n, i)
+    let mut rk = 0
+    while rk < 16 { info.ring_va[rk] = if rk < p.ncaps && eq(p.caps[rk].kind, "ring") { server.RING_VA + rk as u64 * ring.RING_LEN } else { 0 }; rk += 1 }
     if p.devices {
         let mut k = bi().untyped_start
         while k < bi().untyped_end && info.dev_count < 16 {
@@ -519,6 +525,31 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
             b.map(d, server.DRV_SHARED_VA + c * server.DRV_SHARED_LEN, kura_abi.MAP_RW)
             c += 1
         }
+    }
+    // 共有リング：宛先として受け持つものを SERVER_RING_VA から、利用者として持つものを caps の位置に写す
+    let mut g: u64 = 0
+    let mut j: u64 = 0
+    while j < n as u64 {
+        let q = &ps[j as usize]
+        let mut k = 0
+        while k < q.ncaps {
+            if eq(q.caps[k].kind, "ring") {
+                let to_me = q.caps[k].to.len() == p.name.len() && same_name(q.caps[k].to, p.name)
+                if to_me {
+                    let d = b.take()
+                    check(inv.copy(ROOT_CN, d, ROOT_CN, slot_ring(g), kura_abi.R_ALL), "copy ring")
+                    b.map(d, server.SERVER_RING_VA + ring_local(ps, n, j, k as u64) * ring.RING_LEN, kura_abi.MAP_RW)
+                }
+                if j == i {
+                    let d = b.take()
+                    check(inv.copy(ROOT_CN, d, ROOT_CN, slot_ring(g), kura_abi.R_ALL), "copy ring")
+                    b.map(d, server.RING_VA + k as u64 * ring.RING_LEN, kura_abi.MAP_RW)
+                }
+                g += 1
+            }
+            k += 1
+        }
+        j += 1
     }
     match client_index(ps, n, i) {
         Some(c) => {
@@ -632,6 +663,15 @@ fn spawn(ps: &[12]Server, n: usize, i: u64) -> bool {
                     None => panic("policy cap refers to an unknown server")
                 }
             }
+        } else if eq(cs.kind, "ring") {
+            // 共有リング：宛先の Endpoint（リングから来た印と、宛先の中のリングの番号を badge に足す）。領域は上で写した
+            match find_server(ps, n, cs.to) {
+                Some(t) => {
+                    let r = ring_local(ps, n, i, k2 as u64)
+                    check(inv.mint(cn, dst, ROOT_CN, slot_service(t), cs.rights, cs.badge | ring.RING_BADGE | (r << ring.RING_SHIFT)), "mint ring cap")
+                }
+                None => panic("policy cap refers to an unknown server")
+            }
         } else if eq(cs.kind, "driver") {
             // 上で S_DRV_* に置いた（ポリシーの caps の位置には何も置かない）
         } else {
@@ -688,6 +728,52 @@ fn destroy(i: u64, devices: bool) {
         inv.delete(ROOT_CN, s)
         s += 1
     }
+}
+
+fn same_name(a: &[]u8, b: &[]u8) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i = 0
+    while i < a.len() { if a[i] != b[i] { return false }; i += 1 }
+    true
+}
+
+/// サーバ i の caps の位置 k の共有リングが、宛先のサーバの中で何番目か（同じ宛先に向いたリングをポリシーの順に数える）
+fn ring_local(ps: &[12]Server, n: usize, i: u64, k: u64) -> u64 {
+    let to = ps[i as usize].caps[k as usize].to
+    let mut r: u64 = 0
+    let mut j: u64 = 0
+    while j < n as u64 {
+        let q = &ps[j as usize]
+        let mut kk: u64 = 0
+        while kk < q.ncaps as u64 {
+            if j == i && kk == k { return r }
+            if eq(q.caps[kk as usize].kind, "ring") && same_name(q.caps[kk as usize].to, to) { r += 1 }
+            kk += 1
+        }
+        j += 1
+    }
+    r
+}
+
+/// サーバ i が宛先として受け持つ共有リングの数
+fn rings_to(ps: &[12]Server, n: usize, i: u64) -> u64 {
+    let name = ps[i as usize].name
+    let mut r: u64 = 0
+    let mut j = 0
+    while j < n {
+        let mut k = 0
+        while k < ps[j].ncaps { if eq(ps[j].caps[k].kind, "ring") && same_name(ps[j].caps[k].to, name) { r += 1 }; k += 1 }
+        j += 1
+    }
+    r
+}
+
+/// 共有リングの数（全体）
+fn ring_total(ps: &[12]Server, n: usize) -> u64 {
+    let mut r: u64 = 0
+    let mut j = 0
+    while j < n { let mut k = 0; while k < ps[j].ncaps { if eq(ps[j].caps[k].kind, "ring") { r += 1 }; k += 1 }; j += 1 }
+    r
 }
 
 /// デバイスサーバの利用者の数（kind = "driver" の caps を持つサーバ。server.MAX_DRV_CLIENTS まで）
@@ -819,6 +905,9 @@ extern "C" fn _start(bootinfo: u64) -> ! {
         check(inv.mint(ROOT_CN, SLOT_DRV_IRQ_NTFN, ROOT_CN, SLOT_DRV_NTFN, kura_abi.R_WRITE, 1), "mint irq notification")
         check(inv.irq_set_notification(SLOT_DRV_IRQ, SLOT_DRV_IRQ_NTFN), "irq set notification")
     }
+    // 共有リング：2 MiB の Frame をリングごとに作る（サーバを作り直しても同じものを写す）
+    let mut g: u64 = 0
+    while g < ring_total(&ps, n) { check(alloc_general(kura_abi.OBJ_FRAME, 21, slot_ring(g)), "ring region"); g += 1 }
     // 依存順（ポリシーに書いた順）に起動する
     i = 0
     while i < n as u64 {

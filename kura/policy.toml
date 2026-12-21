@@ -81,4 +81,8 @@ caps = [
   { to = "fs",    kind = "endpoint", rights = "W", badge = 0x1002 },
   # 監査ログの読出しの権（FR-27。badge の 1 << 20）
   { to = "audit", kind = "endpoint", rights = "W", badge = 0x100062 },
+  # 共有リング（kura_libos.ring）：/tmp の読み書き・/tmp の読むだけ・/srv/www の読出し
+  { to = "fs",    kind = "ring", rights = "W", badge = 0x3002 },
+  { to = "fs",    kind = "ring", rights = "W", badge = 0x1002 },
+  { to = "fs",    kind = "ring", rights = "W", badge = 0x1001 },
 ]

@@ -61,6 +61,10 @@ pub const ROLE_CLIENT: u64 = 2
 pub const AUDIT_RING_VA: u64 = 0x0000_7FFD_0000_0000
 /// TPM のレジスタを写す位置（policy の tpm = true のサーバ）
 pub const TPM_VA: u64 = 0x0000_7FFA_0000_0000
+/// 共有リング（kura_libos.ring、policy の kind = "ring"）：利用者は RING_VA + 2 MiB × (caps の位置)、
+/// 宛先のサーバは SERVER_RING_VA + 2 MiB × (そのサーバに向いたリングの通し番号) に写す
+pub const RING_VA: u64 = 0x0000_7FF8_0000_0000
+pub const SERVER_RING_VA: u64 = 0x0000_7FF7_0000_0000
 /// ヒープを写す位置（2 MiB の Frame を並べる）
 pub const HEAP_VA: u64 = 0x0000_6000_0000_0000
 
@@ -128,6 +132,9 @@ pub struct ServerInfo {
     pub pcr_sig: [296]u8
     pub pcr_key_len: u64
     pub pcr_key: [256]u8
+    /// 共有リング：宛先として受け持つリングの数（SERVER_RING_VA から並ぶ）と、利用者として caps の位置 k に写したリングの位置（なければ 0）
+    pub ring_count: u64
+    pub ring_va: [16]u64
 }
 pub const INFO_MAGIC: u64 = 0x4F46_4E49_5652_4553
 

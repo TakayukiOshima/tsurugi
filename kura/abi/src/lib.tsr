@@ -334,6 +334,9 @@ pub const FS_STAT: u64 = 0x203
 pub const FS_CLOSE: u64 = 0x204
 /// 書込み領域（/tmp）の名前を消す。MR0 = パスの長さ、パスはバイト列
 pub const FS_UNLINK: u64 = 0x205
+/// 共有リング（kura_libos.ring）の要求を処理させる：MR0 = 新しく置いた要求の数。返り値 MR0 = 結果、MR1 = 完了を書いた数。
+/// ファイルサーバでは、リングの要求の op に FS_OPEN・FS_READ・FS_WRITE・FS_STAT・FS_CLOSE・FS_UNLINK を使う
+pub const RING_ENTER: u64 = 0x2F0
 /// FS_OPEN の MR1（フラグ）：なければ作る・長さを 0 にする・書くために開く（書込み領域だけ）
 pub const FS_O_CREATE: u64 = 1
 pub const FS_O_TRUNC: u64 = 2

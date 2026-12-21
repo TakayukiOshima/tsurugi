@@ -1,0 +1,164 @@
+//! サーバ間の共有リング（基本設計書の「サーバ間のデータは共有 Frame（リング）」）。
+//!
+//! policy の caps に `kind = "ring"` と書くと、root task が 2 MiB の Frame を 1 つ作り、利用者の
+//! `server.RING_VA + RING_LEN × (caps の位置)` と、宛先のサーバの `server.SERVER_RING_VA + RING_LEN × r`
+//! （r は宛先のサーバに向いたリングの通し番号）に写す。同じ caps の位置には宛先の Endpoint を置き、badge は
+//! policy の badge に `RING_BADGE`（リングから来た印）と `r << RING_SHIFT` を足したもの。
+//! サーバの再起動をまたいで同じ Frame を使う。
+//!
+//! 領域の形（io_uring に似た、要求と完了の 2 本のリング）：
+//!
+//! | 位置 | 中身 |
+//! |---|---|
+//! | 0x00 | sq_head（利用者が置いた要求の数） |
+//! | 0x08 | sq_tail（サーバが取った要求の数） |
+//! | 0x10 | cq_head（サーバが書いた完了の数） |
+//! | 0x18 | cq_tail（利用者が取った完了の数） |
+//! | 0x1000 | 要求（64 バイト × ENTRIES） |
+//! | 0x2000 | 完了（32 バイト × ENTRIES） |
+//! | 0x10000 | データ（DATA_LEN バイト。要求の buf はここからの位置） |
+//!
+//! 数は u64 で数え続け、位置は数 % ENTRIES。それぞれの欄は片方だけが書くのでロックは要らない（中身を書いてから
+//! 数を進める。x86 の書き込み順序のとおり。コンパイラと CPU の並べ替えは揮発性の読み書きと fence で止める）。
+//! 要求を置いたら、宛先の Endpoint へ `kura_abi.RING_ENTER` を Call する（`enter`）。サーバは完了を書く場所が
+//! あるあいだ要求を取って処理し、書いた数を返す。データは IPC バッファ（928 バイト）を通らず、1 回の要求で
+//! DATA_LEN まで運べる。
+//!
+//! サーバは利用者を信用しない：要求の欄は 1 度だけ読んで写し（`take`）、データの範囲は `span` で確かめる。
+//! 数がおかしければ（置いた数が取った数より ENTRIES 以上多いなど）要求がないものとして扱う。
+
+use kura_libos.sys
+use kura_abi
+
+pub const RING_LEN: u64 = 2097152
+pub const ENTRIES: u64 = 64
+const SQ: u64 = 0x1000
+const SQE: u64 = 64
+const CQ: u64 = 0x2000
+const CQE: u64 = 32
+pub const DATA: u64 = 0x10000
+pub const DATA_LEN: u64 = RING_LEN - DATA
+/// リングから来た Call の badge の印と、サーバの中のリングの番号の位置（番号は 0〜7）
+pub const RING_BADGE: u64 = 1 << 48
+pub const RING_SHIFT: u64 = 49
+pub const MAX_RINGS: u64 = 8
+
+fn ld(a: u64) -> u64 {
+    // SAFETY: 呼び出し側が a を共有の領域の中の 8 バイト境界に限る
+    unsafe { std.intrinsics.volatile_load(a as *const u64) }
+}
+fn st(a: u64, v: u64) {
+    // SAFETY: 同上
+    unsafe { std.intrinsics.volatile_store(a as *mut u64, v) }
+}
+fn fence() { std.atomic.fence(std.atomic.Ordering.SeqCst) }
+
+/// 要求
+@derive(Clone, Copy)
+pub struct Sqe {
+    pub op: u64
+    pub fd: u64
+    pub pos: u64
+    pub len: u64
+    /// データの位置（DATA からのオフセット）
+    pub buf: u64
+    /// 利用者が決める値（完了にそのまま返る）
+    pub user: u64
+    pub arg: u64
+}
+
+pub fn sqe(op: u64) -> Sqe { Sqe { op: op, fd: 0, pos: 0, len: 0, buf: 0, user: 0, arg: 0 } }
+
+/// 完了
+@derive(Clone, Copy)
+pub struct Cqe {
+    pub user: u64
+    /// kura_abi.OK かエラー
+    pub res: u64
+    pub val: u64
+}
+
+// ---------------- 利用者 ----------------
+
+/// 要求を置く（要求のリングがいっぱいなら false）
+pub fn submit(va: u64, e: &Sqe) -> bool {
+    let h = ld(va)
+    let t = ld(va + 8)
+    if h.wrapping_sub(t) >= ENTRIES { return false }
+    let s = va + SQ + (h % ENTRIES) * SQE
+    st(s, e.op); st(s + 8, e.fd); st(s + 16, e.pos); st(s + 24, e.len); st(s + 32, e.buf); st(s + 40, e.user); st(s + 48, e.arg)
+    fence()
+    st(va, h.wrapping_add(1))
+    true
+}
+
+/// 完了を 1 つ取る
+pub fn reap(va: u64) -> Option[Cqe] {
+    let h = ld(va + 16)
+    let t = ld(va + 24)
+    if h == t { return None }
+    fence()
+    let c = va + CQ + (t % ENTRIES) * CQE
+    let out = Cqe { user: ld(c), res: ld(c + 8), val: ld(c + 16) }
+    fence()
+    st(va + 24, t.wrapping_add(1))
+    Some(out)
+}
+
+/// まだサーバが取っていない要求の数
+pub fn pending(va: u64) -> u64 { ld(va).wrapping_sub(ld(va + 8)) }
+
+/// データの領域（利用者が読み書きする）
+pub fn data(va: u64, off: u64, len: u64) -> &'static mut []u8 {
+    let off = if off > DATA_LEN { DATA_LEN } else { off }
+    let len = if len > DATA_LEN - off { DATA_LEN - off } else { len }
+    // SAFETY: [DATA + off, DATA + off + len) は共有の領域の中（上で切り詰めた）
+    unsafe { std.intrinsics.slice_from_raw_parts_mut((va + DATA + off) as *mut u8, len as usize) }
+}
+
+/// サーバに要求を処理させる：(結果, 書かれた完了の数)
+pub fn enter(ep: u64, n: u64) -> (u64, u64) {
+    let r = sys.call(ep, kura_abi.RING_ENTER, 1, [n, 0, 0, 0])
+    if r.rax != kura_abi.OK { return (r.rax, 0) }
+    (r.mr(0), r.mr(1))
+}
+
+// ---------------- サーバ ----------------
+
+/// サーバの中のリング r の位置（badge がリングから来たものでなければ None）
+pub fn of_badge(badge: u64, base: u64, count: u64) -> Option[u64] {
+    if badge & RING_BADGE == 0 { return None }
+    let r = (badge >> RING_SHIFT) & (MAX_RINGS - 1)
+    if r >= count { return None }
+    Some(base + r * RING_LEN)
+}
+
+/// 要求を 1 つ取る（完了を書く場所がなければ取らない）。欄は 1 度だけ読んで写す
+pub fn take(va: u64) -> Option[Sqe] {
+    let h = ld(va)
+    let t = ld(va + 8)
+    if h == t || h.wrapping_sub(t) > ENTRIES { return None }
+    if ld(va + 16).wrapping_sub(ld(va + 24)) >= ENTRIES { return None }
+    fence()
+    let s = va + SQ + (t % ENTRIES) * SQE
+    let e = Sqe { op: ld(s), fd: ld(s + 8), pos: ld(s + 16), len: ld(s + 24), buf: ld(s + 32), user: ld(s + 40), arg: ld(s + 48) }
+    fence()
+    st(va + 8, t.wrapping_add(1))
+    Some(e)
+}
+
+/// 完了を書く（take が場所を確かめてある）
+pub fn complete(va: u64, user: u64, res: u64, val: u64) {
+    let h = ld(va + 16)
+    let c = va + CQ + (h % ENTRIES) * CQE
+    st(c, user); st(c + 8, res); st(c + 16, val)
+    fence()
+    st(va + 16, h.wrapping_add(1))
+}
+
+/// 要求の示すデータの範囲 [buf, buf + len)（データの領域を出れば None）
+pub fn span(va: u64, buf: u64, len: u64) -> Option[&'static mut []u8] {
+    if buf > DATA_LEN || len > DATA_LEN - buf { return None }
+    // SAFETY: 範囲は上で確かめた
+    Some(unsafe { std.intrinsics.slice_from_raw_parts_mut((va + DATA + buf) as *mut u8, len as usize) })
+}

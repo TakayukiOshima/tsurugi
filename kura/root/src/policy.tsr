@@ -301,6 +301,27 @@ pub fn parse(src: &'static []u8, out: &mut [12]Server) -> Result[usize, u64] {
         i += 1
     }
     if nclient > kura_libos.server.MAX_DRV_CLIENTS { return Err(0) }
+    // 共有リング（kind = "ring"）：宛先はほかのサーバ（root・自分は不可）で、全体で kura_libos.ring.MAX_RINGS 本まで
+    let mut nring: u64 = 0
+    i = 0
+    while i < n {
+        let mut k = 0
+        while k < out[i].ncaps {
+            let c = out[i].caps[k]
+            if eq(c.kind, "ring") {
+                nring += 1
+                if c.badge >= kura_libos.ring.RING_BADGE { return Err(0) }
+                if c.to.len() == out[i].name.len() && same(c.to, out[i].name) { return Err(0) }
+                let mut ok = false
+                let mut j = 0
+                while j < n { if j != i && out[j].name.len() == c.to.len() && same(out[j].name, c.to) { ok = true }; j += 1 }
+                if !ok { return Err(0) }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    if nring > kura_libos.ring.MAX_RINGS { return Err(0) }
     Ok(n)
 }
 

@@ -1,7 +1,7 @@
 //! 結合テスト（詳細設計書 10.3）。QEMU 上で root task がポリシーどおりに起動し、カーネルとサーバの振る舞いを確かめる。
 //! 結果は "KTEST: ..." の行でシリアルに出し、最後に "KTEST: ALL PASSED" を出して停止する（tools/kura.py test が判定する）。
 
-use kura_libos.{io, sys, inv, server, rt}
+use kura_libos.{io, sys, inv, server, rt, ring}
 use kura_abi
 use std.intrinsics
 
@@ -31,6 +31,10 @@ const CAP_TMP: u64 = server.S_POLICY_CAPS + 6
 const CAP_TMP_RO: u64 = server.S_POLICY_CAPS + 7
 /// 監査ログを読める権（badge に AUDIT_BADGE_READ）
 const CAP_AUDIT_RD: u64 = server.S_POLICY_CAPS + 8
+/// 共有リング（caps の 9〜11 番）：/tmp の読み書き・/tmp の読むだけ・/srv/www の読出し
+const RING_TMP: u64 = 9
+const RING_TMP_RO: u64 = 10
+const RING_WWW: u64 = 11
 
 static mut NEXT: u64 = server.S_FREE
 /// T-12 で CPU 用に写そうとする位置（写せないことを確かめる）
@@ -364,6 +368,8 @@ extern "C" fn _start(info: u64) -> ! {
     io.puts(kura_abi.error_name(egone))
     io.puts("\n")
     result("FR-24", wrote && ro_read && denied && limits, "writable /tmp in the file server, /srv/www stays read-only")
+
+    ring_test()
 
     // FR-27：監査ログの読出し。読出しの権のない badge は PermissionDenied（その拒否も記録される）、権があれば
     // 記録と直前の鎖が返り、鎖を計算し直すと合う（最初の記録の直前の鎖は boot id から決まる）
@@ -734,6 +740,122 @@ extern "C" fn _start(info: u64) -> ! {
     io.dec(fails)
     io.puts(")\n")
     sys.halt(1)
+}
+
+// ---------------- FR-07：サーバ間の共有リング ----------------
+
+fn ring_va(k: u64) -> u64 { server.RING_VA + k * ring.RING_LEN }
+fn ring_cap(k: u64) -> u64 { server.S_POLICY_CAPS + k }
+
+/// 要求を 1 つ置いて処理させ、完了を返す
+fn ring_one(k: u64, e: ring.Sqe) -> ring.Cqe {
+    let va = ring_va(k)
+    if !ring.submit(va, &e) { return ring.Cqe { user: 0, res: kura_abi.E_NOT_ENOUGH_MEMORY, val: 0 } }
+    let _ = ring.enter(ring_cap(k), 1)
+    match ring.reap(va) { Some(c) => c, None => ring.Cqe { user: 0, res: kura_abi.E_ILLEGAL_OPERATION, val: 0 } }
+}
+
+fn ring_path(k: u64, op: u64, path: &str, flags: u64) -> ring.Cqe {
+    let d = ring.data(ring_va(k), 0, path.len() as u64)
+    let b = path.as_bytes()
+    let mut i = 0
+    while i < b.len() { d[i] = b[i]; i += 1 }
+    let mut e = ring.sqe(op)
+    e.len = b.len() as u64
+    e.arg = flags
+    ring_one(k, e)
+}
+
+fn pat(i: usize) -> u8 { ((i * 7 + i / 251) % 256) as u8 }
+
+/// FR-07：policy の kind = "ring" で root task が 2 MiB の Frame を ktest と fs に写す。IPC バッファ（928 バイト）を
+/// 通らずに 200 KiB を 1 回の要求で書いて読み戻し、要求を 1 回の RING_ENTER でまとめて処理させる。
+/// 範囲外の buf は InvalidArgument、読むだけの badge の書込みは PermissionDenied、/srv/www も同じ経路で読める
+fn ring_test() {
+    let n: usize = 200 * 1024
+    let va = ring_va(RING_TMP)
+    let rinfo = server.info().ring_va[RING_TMP as usize] == va
+    let c_open = ring_path(RING_TMP, kura_abi.FS_OPEN, "/tmp/ring.bin", kura_abi.FS_O_CREATE | kura_abi.FS_O_WRITE)
+    let fd = c_open.val
+    // 書く 200 KiB は DATA の 4096 から、読み戻しは 1 MiB から
+    let src = ring.data(va, 4096, n as u64)
+    let mut i = 0
+    while i < n { src[i] = pat(i); i += 1 }
+    let mut w = ring.sqe(kura_abi.FS_WRITE)
+    w.fd = fd; w.len = n as u64; w.buf = 4096; w.user = 1
+    let mut rd = ring.sqe(kura_abi.FS_READ)
+    rd.fd = fd; rd.len = n as u64; rd.buf = 1048576; rd.user = 2
+    let mut stq = ring.sqe(kura_abi.FS_STAT)
+    stq.fd = fd; stq.user = 3
+    // 範囲外：DATA_LEN を越える buf
+    let mut bad = ring.sqe(kura_abi.FS_READ)
+    bad.fd = fd; bad.len = 8192; bad.buf = ring.DATA_LEN - 4096; bad.user = 4
+    let mut sub = ring.submit(va, &w) && ring.submit(va, &rd) && ring.submit(va, &stq) && ring.submit(va, &bad)
+    let (ee, done) = ring.enter(ring_cap(RING_TMP), 4)
+    let mut got: [5]ring.Cqe = [ring.Cqe { user: 0, res: 99, val: 0 }; 5]
+    let mut cnt = 0
+    loop {
+        match ring.reap(va) {
+            Some(c) => { if c.user < 5 { got[c.user as usize] = c }; cnt += 1 }
+            None => break,
+        }
+    }
+    let dst = ring.data(va, 1048576, n as u64)
+    let mut same = true
+    i = 0
+    while i < n { if dst[i] != pat(i) { same = false }; i += 1 }
+    let batch = sub && ee == kura_abi.OK && done == 4 && cnt == 4 && got[1].res == kura_abi.OK && got[1].val == n as u64 &&
+        got[2].res == kura_abi.OK && got[2].val == n as u64 && same && got[3].res == kura_abi.OK && got[3].val == n as u64 &&
+        got[4].res == kura_abi.E_INVALID_ARGUMENT
+    // IPC の経路でも同じ中身が読める
+    let (eo, fdi) = fs_open_at(CAP_TMP, "/tmp/ring.bin", 0)
+    let mut tail: [16]u8 = [0; 16]
+    i = 0
+    while i < 16 { tail[i] = pat(n - 16 + i); i += 1 }
+    let ipc_same = eo == kura_abi.OK && fs_read_is(CAP_TMP, fdi, (n - 16) as u64, &tail)
+    let _ = sys.call(CAP_TMP, kura_abi.FS_CLOSE, 1, [fdi, 0, 0, 0])
+    let mut cl = ring.sqe(kura_abi.FS_CLOSE)
+    cl.fd = fd
+    let c_close = ring_one(RING_TMP, cl)
+    // 読むだけの badge のリング：開いて読めるが、書けない・消せない
+    let r_open = ring_path(RING_TMP_RO, kura_abi.FS_OPEN, "/tmp/ring.bin", 0)
+    let mut r2 = ring.sqe(kura_abi.FS_READ)
+    r2.fd = r_open.val; r2.pos = 100; r2.len = 16
+    let r_read = ring_one(RING_TMP_RO, r2)
+    let rod = ring.data(ring_va(RING_TMP_RO), 0, 16)
+    let mut ro_same = r_read.res == kura_abi.OK && r_read.val == 16
+    i = 0
+    while i < 16 { if rod[i] != pat(100 + i) { ro_same = false }; i += 1 }
+    let mut w2 = ring.sqe(kura_abi.FS_WRITE)
+    w2.fd = r_open.val; w2.len = 4
+    let r_write = ring_one(RING_TMP_RO, w2)
+    let r_unlink = ring_path(RING_TMP_RO, kura_abi.FS_UNLINK, "/tmp/ring.bin", 0)
+    let r_create = ring_path(RING_TMP_RO, kura_abi.FS_OPEN, "/tmp/other", kura_abi.FS_O_CREATE)
+    // /srv/www をリングで読む（先頭は '<'）。/tmp を開こうとすると PermissionDenied
+    let wo = ring_path(RING_WWW, kura_abi.FS_OPEN, "/srv/www/index.html", 0)
+    let mut wr = ring.sqe(kura_abi.FS_READ)
+    wr.fd = wo.val; wr.len = 4096; wr.buf = 8192
+    let w_read = ring_one(RING_WWW, wr)
+    let wd = ring.data(ring_va(RING_WWW), 8192, 1)
+    let www = wo.res == kura_abi.OK && w_read.res == kura_abi.OK && w_read.val > 0 && wd[0] == 60
+    let w_tmp = ring_path(RING_WWW, kura_abi.FS_OPEN, "/tmp/ring.bin", 0)
+    // ふつうの Endpoint の badge で RING_ENTER しても処理されない（リングを持たない）
+    let plain = sys.call(CAP_TMP, kura_abi.RING_ENTER, 1, [1, 0, 0, 0]).mr(0)
+    // 後片付け
+    let u = ring_path(RING_TMP, kura_abi.FS_UNLINK, "/tmp/ring.bin", 0)
+    let perm = r_write.res == kura_abi.E_PERMISSION_DENIED && r_unlink.res == kura_abi.E_PERMISSION_DENIED &&
+        r_create.res == kura_abi.E_PERMISSION_DENIED && w_tmp.res == kura_abi.E_PERMISSION_DENIED && plain == kura_abi.E_ILLEGAL_OPERATION
+    io.puts("KTEST: FR-07 ring: batch ")
+    io.dec(done)
+    io.puts(" completions, ")
+    io.dec(n as u64)
+    io.puts(" bytes written and read back in one request each; out-of-range buf ")
+    io.puts(kura_abi.error_name(got[4].res))
+    io.puts(", read-only write ")
+    io.puts(kura_abi.error_name(r_write.res))
+    io.puts("\n")
+    result("FR-07", rinfo && c_open.res == kura_abi.OK && batch && ipc_same && c_close.res == kura_abi.OK && r_open.res == kura_abi.OK &&
+        ro_same && www && perm && u.res == kura_abi.OK, "shared-frame ring between servers: batched requests, 200 KiB per request, bounds and permissions checked")
 }
 
 // ---------------- T-13：マルチコア ----------------

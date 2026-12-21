@@ -123,6 +123,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | SR-10 | 秘密の Frame | 合格（写して読み書きできる。Copy・Mint・物理アドレスの取得は IllegalOperation、IOSpace への登録・IPC バッファは InvalidCapability、RX の写像は IllegalOperation、2 MiB は作れない。消すと写像が外れ、同じ番地に別の Frame を写せる。消したときの 0 埋めはカーネルの単体試験） |
 | T-07 | `../../etc` を含むパス | 合格（PermissionDenied。/srv/www/index.html は読める） |
 | FR-24 | 書込み領域 /tmp | 合格（作る・ページをまたいで書く・穴は 0・読み直す・消すと FailedLookup。読むだけの権では作れず書けない（PermissionDenied）、/srv/www は書くために開けない（IllegalOperation）、/tmp の権で /srv/www へは出られない、1 ファイル 256 KiB を超えると NotEnoughMemory） |
+| FR-07 | サーバ間の共有リング | 合格（policy の `kind = "ring"` で root が 2 MiB の Frame を ktest と fs に写す。要求 4 つを 1 回の `RING_ENTER` でまとめて処理し、200 KiB を 1 回の要求で /tmp に書いて読み戻す（IPC の経路で読んでも同じ）。DATA の外を指す buf は InvalidArgument、読むだけの badge のリングでの書込み・消す・作るは PermissionDenied、/srv/www のリングで /tmp は開けない、リングでない badge の `RING_ENTER` は IllegalOperation） |
 | T-08 | 予算 1 ms / 周期 10 ms の無限ループ（高優先度） | 合格（他スレッドの起床の遅れは最大 約 1 ms） |
 | T-09 | 署名されていない root task で起動 | 合格（ブートローダが REFUSED で停止、`test-unsigned`）。ローダ自身も、署名のない・登録していない鍵の・改ざんしたものはファームウェアが実行しない（`secureboot`） |
 | T-10 | Call / ReplyRecv の往復 | 合格（20,000 往復が正しい。パッシブサーバへの予算の貸出しを通り、Call と ReplyRecv の両方の fastpath を通る（`SYS_DEBUG_LOCKSTAT` の 6・7 で数え、9 割以上を求める。いまは 20,000 往復すべて））。1 往復 約 5〜14 万サイクルは TCG のエミュレーションでの値で、PR-01（実機で 1,000 サイクル以下）の判定には使えない |
@@ -150,7 +151,7 @@ QEMU 8（TCG、KVM なし）・OVMF・`-cpu max`・512 MiB で 3 回連続して
 | FR-04 | ○ | SchedContext の予算と周期（スポラディックサーバ、補充エントリ 8 個） |
 | FR-05 | ○ | 4 KiB / 2 MiB ページ、ページテーブル操作、Frame の受け渡しによる共有メモリ、ページフォールトの fault_handler への転送 |
 | FR-06 | ○ | カーネルは起動後に動的確保をしない（オブジェクトはすべて Untyped から retype）。言語側で `std = "core"` によりヒープを禁止 |
-| FR-07 | ○ | 同期 Call/Reply、非同期 Notification。共有リングは Frame の共有で構成できるが、サーバ間の大きなデータは現状 IPC バッファで運ぶ |
+| FR-07 | ○ | 同期 Call/Reply、非同期 Notification、サーバ間の共有リング（`libos/src/ring.tsr`。policy の caps の `kind = "ring"` で root が 2 MiB の Frame を両方に写し、io_uring に似た要求・完了の 2 本のリングとデータ領域（約 1.9 MiB）を置く。要求をまとめて置いて `kura_abi.RING_ENTER` を 1 回 Call する。ファイルサーバは FS_OPEN・FS_READ・FS_WRITE・FS_STAT・FS_CLOSE・FS_UNLINK をリングで受け、IPC バッファ（928 バイト）を通らずに大きなデータを運ぶ） |
 | FR-08 | ○ | 割込み → Notification の転送（IRQControl / IRQHandler、MSI 用ベクタ 0x30〜0xEF）。デバイスサーバ（`apps/devd`）が virtio-net の MSI-X をこれで受ける |
 | FR-09 | ○ | TSC デッドライン（なければワンショット）の APIC タイマ、ティックレス、タイムアウト付き IPC |
 | FR-10 | ○ | ACPI の MADT から AP を見つけて INIT-SIPI-SIPI で起動（最大 64 コア）。カーネルは読み書きロックで守る：オブジェクトの管理（呼出し）とケイパビリティの受け渡しは排他、IPC・Notification・割込み・スケジューリングは共有で、共有の間は Endpoint・Notification・Reply ごとのロックとコアごとの実行キューのロックで守る（`kernel/src/arch/smp.tsr`）。時刻・コンソール・統計の syscall はロックを取らない fast path で処理する（コンソールは専用のスピンロック）。IPI（ベクタ 0xF0）で他のコアに再スケジュールを促し、TLB の shootdown と、他のコアで動いているスレッドの停止・移動を行う。SRAT からコアとメモリの NUMA ノードを読み、BootInfo の Untyped と各コアにノード番号を書く。コアごとに SchedControl を root に渡す。root はポリシーの `core` のコアでサーバを動かし、サーバのメモリ（`memory_mib`・`spawn_mib`）をそのコアの NUMA ノードから先に切り出す（足りなければほかのノードから）。kura_rt のスレッドは最初のスレッドと同じノードのコアから、子プロセスは親と同じコアに置く（`kura.py test` で drv をノード 1 のコア 3 に置いて確かめる）。負荷を見た配置もある：カーネルはコアごとにアイドルの時間（今続いているアイドルも含む）と実行可能なスレッドの数を数え、ロックを取らない統計の syscall で読める（`STAT_CORE_IDLE`・`STAT_CORE_RUNNABLE`）。`kura_libos.load` は 2 回読んだ差から各コアの使用率を求め、混んだコア（使用率 75% 以上で待っているスレッドがある）から空いたコア（25% 以下で待っているスレッドがない）への移し先を、同じ NUMA ノードを先に選ぶ。root は policy に `balance = true` を書いたサーバを 100 ms ごとに見直し、混んだコアにいれば 1 つずつ移す（移した後は 300 ms 測ってから次を決める）。kura_rt は std.thread のワーカーを、作るときは同じノードのいちばん空いたコアに置き、待っていたワーカーに仕事を渡すときにそのコアをほかのスレッドが使い続けていれば空いたコアへ移す（`kura.py balance`：同じコアに置いた 3 つの計算し続けるサーバが、同じノードのコア 0、埋まればノード 1 へ移って 3 つのコアに分かれ、balance なしと比べて計算量の合計が 2.4 倍） |
@@ -353,6 +354,7 @@ HTTP と HTTPS で Web のページを取る（chunked、http から https へ�
 | policy の `devices` | 自分の VSpace・8 MiB の Untyped（DMA とページ表）・デバイス Untyped（`S_DEVICE_UNTYPED` から）・IOSpace（`S_IO_SPACE`）を渡す。持てるのは 1 サーバだけ。kura_rt は DMA の領域（2 MiB）を IOVA = 物理アドレスで IOSpace に登録し、virtio の ACCESS_PLATFORM を受け入れる |
 | root の CNode | 12 ビットから 15 ビットに（サーバごとのスロットを 2048 に） |
 | policy の `driver` と caps の `kind = "driver"` | デバイスサーバ（`devices = true` が要る。1 つまで）と利用者（`MAX_DRV_CLIENTS` = 4 つまで。ポリシーに書いた順に 0 から番号が付く）。root は起動時にデバイスサーバの Notification・IRQHandler（ベクタ 0x40。Notification を badge 1 で鳴らす）と、利用者ごとの共有の領域（2 MiB）・Notification を作って持ち続ける。利用者 c には自分の領域を `DRV_SHARED_VA` に、デバイスサーバには全員の領域を `DRV_SHARED_VA + c × 2 MiB` に写す。デバイスサーバには自分の Notification（スレッドに結び付ける）・利用者 c への合図（`S_DRV_PEERS + c`）・IRQHandler を、利用者には自分の Notification・デバイスサーバへの合図（badge 2 << c）・ディスクの要求の Endpoint（badge `DRV_BADGE_CLIENT + c`）を渡す（`S_DRV_NTFN`・`S_DRV_PEER`・`S_DRV_EP`・`S_IRQ_HANDLER`）。起動情報には利用者の数（`drv_clients`）と自分の番号（`drv_client`）が入る |
+| caps の `kind = "ring"` | サーバ間の共有リング（`libos/src/ring.tsr`）。root は起動時にリングごとに 2 MiB の Frame を作って持ち続け（サーバの再起動をまたいで同じもの）、利用者には caps の位置 k に合わせて `RING_VA + k × 2 MiB` に、宛先のサーバには自分に向いたリングの通し番号 r に合わせて `SERVER_RING_VA + r × 2 MiB` に写す。caps の位置には宛先の Endpoint を badge `policy の badge | RING_BADGE | r << RING_SHIFT` で置く（policy の badge は `RING_BADGE` より小さいこと。宛先は自分以外のサーバ。1 つのサーバに向くリングは 8 つまで）。起動情報には `ring_count`（自分に向いたリングの数）と `ring_va`（自分の caps の位置ごとの番地）が入る。サーバは要求の欄を 1 度だけ読んで写し、データの範囲を確かめる |
 | デバイスを持つサーバの再起動 | 移して渡したデバイス Untyped を、消す前にサーバの CNode から root に戻して revoke する（切り出し位置が戻り、作り直したサーバがまたデバイスを写せる）。以前は再起動するとデバイスを失っていた |
 | `sys.wait_timeout` | タイムアウト付きの Notification の待ち（カーネルは SYS_RECV の R13 をそのまま使う） |
 
@@ -480,7 +482,7 @@ nanosleep・ループバックの TCP（poll と非ブロッキングの送受�
 | ケイパビリティの転送 | 最大 3 | 1 通に 1 つ | 受信スロットの指定が1つのため |
 | NBRecv で相手がいない | 即復帰 | Timeout を返して即復帰 | 戻り値で区別するため |
 | 監査イベント | カーネルが発行 | カーネルは 1 ページのリングに書き、監査サーバが読む | カーネルからユーザ空間への IPC を作らない |
-| サーバ間のデータ | 共有 Frame（リング） | 小さなデータは IPC バッファ（最大 928 バイト） | 試作版の簡略化 |
+| サーバ間のデータ | 共有 Frame（リング） | 共有 Frame のリング（`kind = "ring"`）。使っているのはファイルサーバと ktest で、ほかのサーバの間（net・keys など）は小さなデータを IPC バッファ（最大 928 バイト）で運ぶ | 試作版の簡略化 |
 | 鍵管理の Sign | 署名 | 鍵ごとの Ed25519（RFC 8032）。公開鍵は KEYS_PUBLIC で渡し、HMAC-SHA256 は別の鍵で KEYS_MAC として残す。鍵は TPM に封印した鍵の元から導き、起動をまたいで同じ | 承認された起動でだけ同じ鍵になる（そうでない起動は起動ごとの鍵） |
 
 ## 今後の作業

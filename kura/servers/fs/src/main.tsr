@@ -7,7 +7,7 @@
 //! /tmp はこのサーバのメモリ（4 KiB のページ POOL_PAGES 個）に置き、作る・書く・消すには badge の書込権が要る。
 //! 中身はサーバの再起動や電源断で消える（永続化は kura_rt の暗号化ストア）。
 
-use kura_libos.{io, sys, server, rt}
+use kura_libos.{io, sys, server, rt, ring}
 use kura_abi
 use kura_abi.boot
 use kura_crypto.verity
@@ -119,22 +119,24 @@ impl Tmp {
         }
         None
     }
-    /// pos から書く（途中の穴は 0）。書けたバイト数、または領域が足りなければ None
-    fn write(&mut self, t: usize, pos: usize, n: usize) -> Option[usize] {
-        if pos + n > 64 * PAGE { return None }
+    /// pos から src を書く（途中の穴は 0）。書けたバイト数、または領域が足りなければ None
+    fn write(&mut self, t: usize, pos: usize, src: &[]u8) -> Option[usize] {
+        let n = src.len()
+        if pos > 64 * PAGE || n > 64 * PAGE - pos { return None }
         let mut i = 0
         while i < n {
             let at = pos + i
             let pg = match self.page_for(t, at / PAGE) { Some(x) => x, None => return None }
             // SAFETY: 同上
-            unsafe { POOL[pg * PAGE + at % PAGE] = sys.get_byte(i as u64) }
+            unsafe { POOL[pg * PAGE + at % PAGE] = src[i] }
             i += 1
         }
         if pos + n > self.files[t].len { self.files[t].len = pos + n }
         Some(n)
     }
     /// [pos, pos + n) を out に写す（割り当てていないページは 0）
-    fn read(&self, t: usize, pos: usize, out: &mut [928]u8, n: usize) {
+    fn read(&self, t: usize, pos: usize, out: &mut []u8) {
+        let n = out.len()
         let mut i = 0
         while i < n {
             let at = pos + i
@@ -287,6 +289,84 @@ fn unlink(badge: u64, path: &[]u8, files: &mut [32]File, tmp: &mut Tmp) -> u64 {
     kura_abi.OK
 }
 
+/// fd の pos から out の長さまで読む：(結果, 読んだバイト数)。/srv/www は読む範囲をハッシュ木で確かめる
+fn read_into(files: &[32]File, tmp: &Tmp, fd: u64, pos: u64, out: &mut []u8) -> (u64, u64) {
+    if fd >= MAX_FD as u64 || !files[fd as usize].used { return (kura_abi.E_INVALID_ARGUMENT, 0) }
+    let f = files[fd as usize]
+    let flen = if f.tmp { tmp.files[f.tfile].len } else { f.len }
+    let pos = if pos > flen as u64 { flen } else { pos as usize }
+    let avail = flen - pos
+    let n = if avail < out.len() { avail } else { out.len() }
+    if f.tmp { tmp.read(f.tfile, pos, &mut out[0..n]); return (kura_abi.OK, n as u64) }
+    if !intact(f.off + pos, n) { report(f.off + pos); return (kura_abi.E_INTEGRITY, 0) }
+    let img = initrd()
+    let mut i = 0
+    while i < n { out[i] = img[f.off + pos + i]; i += 1 }
+    (kura_abi.OK, n as u64)
+}
+
+/// fd の pos に src を書く：(結果, 書いたバイト数)
+fn write_from(badge: u64, files: &[32]File, tmp: &mut Tmp, fd: u64, pos: u64, src: &[]u8) -> (u64, u64) {
+    if badge & kura_abi.FS_BADGE_WRITE == 0 { deny(kura_abi.FS_WRITE, badge); return (kura_abi.E_PERMISSION_DENIED, 0) }
+    if fd >= MAX_FD as u64 || !files[fd as usize].used { return (kura_abi.E_INVALID_ARGUMENT, 0) }
+    if !files[fd as usize].tmp || !files[fd as usize].write { return (kura_abi.E_ILLEGAL_OPERATION, 0) }
+    if pos > (64 * PAGE) as u64 { return (kura_abi.E_NOT_ENOUGH_MEMORY, 0) }
+    match tmp.write(files[fd as usize].tfile, pos as usize, src) { Some(w) => (kura_abi.OK, w as u64), None => (kura_abi.E_NOT_ENOUGH_MEMORY, 0) }
+}
+
+fn stat(files: &[32]File, tmp: &Tmp, fd: u64) -> [4]u64 {
+    if fd >= MAX_FD as u64 || !files[fd as usize].used { return [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
+    let f = files[fd as usize]
+    if f.tmp { [kura_abi.OK, tmp.files[f.tfile].len as u64, tmp.free_pages() * PAGE as u64, 1] } else { [kura_abi.OK, f.len as u64, 0, 1] }
+}
+
+/// 共有リングの要求を処理する（完了を書く場所があるあいだ）。書いた完了の数を返す。
+/// 要求の op は FS_OPEN（buf・len にパス、arg にフラグ。完了の val は fd）・FS_READ（fd・pos から len バイトを buf へ）・
+/// FS_WRITE（buf の len バイトを fd・pos へ）・FS_STAT（val は長さ）・FS_CLOSE・FS_UNLINK（buf・len にパス）。
+/// 権限は Call の badge（policy の badge）で決まる
+fn serve_ring(va: u64, badge: u64, files: &mut [32]File, tmp: &mut Tmp) -> u64 {
+    let mut done: u64 = 0
+    loop {
+        let e = match ring.take(va) { Some(e) => e, None => break }
+        let (res, val) = match e.op {
+            kura_abi.FS_OPEN | kura_abi.FS_UNLINK => match ring.span(va, e.buf, e.len) {
+                None => (kura_abi.E_INVALID_ARGUMENT, 0),
+                Some(sp) => {
+                    if sp.len() > 256 { (kura_abi.E_INVALID_ARGUMENT, 0) } else {
+                        // パスは写してから使う（利用者が途中で書き換えても、確かめたものと使うものが同じになる）
+                        let mut p: [256]u8 = [0; 256]
+                        let mut k = 0
+                        while k < sp.len() { p[k] = sp[k]; k += 1 }
+                        if e.op == kura_abi.FS_OPEN {
+                            let (er, fd) = open(badge, &p[0..k], e.arg, files, tmp)
+                            if er == kura_abi.E_PERMISSION_DENIED { deny(kura_abi.FS_OPEN, badge) }
+                            (er, fd)
+                        } else {
+                            let er = unlink(badge, &p[0..k], files, tmp)
+                            if er == kura_abi.E_PERMISSION_DENIED { deny(kura_abi.FS_UNLINK, badge) }
+                            (er, 0)
+                        }
+                    }
+                }
+            },
+            kura_abi.FS_READ => match ring.span(va, e.buf, e.len) {
+                None => (kura_abi.E_INVALID_ARGUMENT, 0),
+                Some(sp) => read_into(files, tmp, e.fd, e.pos, sp),
+            },
+            kura_abi.FS_WRITE => match ring.span(va, e.buf, e.len) {
+                None => (kura_abi.E_INVALID_ARGUMENT, 0),
+                Some(sp) => write_from(badge, files, tmp, e.fd, e.pos, sp),
+            },
+            kura_abi.FS_STAT => { let o = stat(files, tmp, e.fd); (o[0], o[1]) }
+            kura_abi.FS_CLOSE => { if e.fd < MAX_FD as u64 { files[e.fd as usize].used = false }; (kura_abi.OK, 0) }
+            _ => (kura_abi.E_ILLEGAL_OPERATION, 0),
+        }
+        ring.complete(va, e.user, res, val)
+        done += 1
+    }
+    done
+}
+
 fn deny(label: u64, badge: u64) {
     sys.nbsend(server.S_AUDIT, kura_abi.AUDIT_EVENT, 3, [kura_abi.AUD_PERMISSION_DENIED, label, badge, 0])
 }
@@ -317,47 +397,26 @@ extern "C" fn _start(info: u64) -> ! {
                 [e, fd, 0, 0]
             }
             kura_abi.FS_READ => {
-                let fd = r.mr(0) as usize
-                let pos = r.mr(1) as usize
-                let want = r.mr(3)
-                if fd >= MAX_FD || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
-                    let f = files[fd]
-                    let flen = if f.tmp { tmp.files[f.tfile].len } else { f.len }
-                    let avail = if pos < flen { flen - pos } else { 0 }
-                    let mut n = if (avail as u64) < want { avail as u64 } else { want }
-                    if n > sys.BYTES_MAX { n = sys.BYTES_MAX }
-                    if f.tmp {
-                        tmp.read(f.tfile, pos, &mut buf, n as usize)
-                        sys.put_bytes(&buf[0..n as usize])
-                        len = sys.words_for(n)
-                        [kura_abi.OK, n, 0, 0]
-                    } else if !intact(f.off + pos, n as usize) { report(f.off + pos); [kura_abi.E_INTEGRITY, 0, 0, 0] } else {
-                        let img = initrd()
-                        sys.put_bytes(&img[f.off + pos..f.off + pos + n as usize])
-                        len = sys.words_for(n)
-                        [kura_abi.OK, n, 0, 0]
-                    }
-                }
+                let want = if r.mr(3) > sys.BYTES_MAX { sys.BYTES_MAX } else { r.mr(3) }
+                let (e, n) = read_into(&files, &tmp, r.mr(0), r.mr(1), &mut buf[0..want as usize])
+                if e == kura_abi.OK { sys.put_bytes(&buf[0..n as usize]); len = sys.words_for(n) }
+                [e, n, 0, 0]
             }
             kura_abi.FS_WRITE => {
-                let fd = r.mr(0) as usize
-                let pos = r.mr(1) as usize
                 let n = r.mr(3)
-                if badge & kura_abi.FS_BADGE_WRITE == 0 { deny(kura_abi.FS_WRITE, badge); [kura_abi.E_PERMISSION_DENIED, 0, 0, 0] }
-                else if fd >= MAX_FD || !files[fd].used || n > sys.BYTES_MAX { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] }
-                else if !files[fd].tmp || !files[fd].write { [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0] }
-                else {
-                    match tmp.write(files[fd].tfile, pos, n as usize) {
-                        Some(w) => [kura_abi.OK, w as u64, 0, 0],
-                        None => [kura_abi.E_NOT_ENOUGH_MEMORY, 0, 0, 0]
-                    }
+                if n > sys.BYTES_MAX { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
+                    let mut i: u64 = 0
+                    while i < n { buf[i as usize] = sys.get_byte(i); i += 1 }
+                    let (e, w) = write_from(badge, &files, &mut tmp, r.mr(0), r.mr(1), &buf[0..n as usize])
+                    [e, w, 0, 0]
                 }
             }
-            kura_abi.FS_STAT => {
-                let fd = r.mr(0) as usize
-                if fd >= MAX_FD || !files[fd].used { [kura_abi.E_INVALID_ARGUMENT, 0, 0, 0] } else {
-                    let f = files[fd]
-                    if f.tmp { [kura_abi.OK, tmp.files[f.tfile].len as u64, tmp.free_pages() * PAGE as u64, 1] } else { [kura_abi.OK, f.len as u64, 0, 1] }
+            kura_abi.FS_STAT => stat(&files, &tmp, r.mr(0)),
+            kura_abi.RING_ENTER => {
+                // 共有リング：badge がリングから来たもので、このサーバが受け持つリングのときだけ
+                match ring.of_badge(badge, server.SERVER_RING_VA, server.info().ring_count) {
+                    Some(va) => [kura_abi.OK, serve_ring(va, badge & !(ring.RING_BADGE | ((ring.MAX_RINGS - 1) << ring.RING_SHIFT)), &mut files, &mut tmp), 0, 0],
+                    None => [kura_abi.E_ILLEGAL_OPERATION, 0, 0, 0],
                 }
             }
             kura_abi.FS_CLOSE => {
