@@ -84,6 +84,13 @@ class Peer:
                 if self.proc.poll() is not None:
                     raise AssertionError(f"{self.name}: process exited ({self.proc.returncode})\n" + "\n".join(self.lines[-30:]))
 
+    def saw_line(self, pattern):
+        """これまでに出た行に pattern があるか（待たない）"""
+        while not self.q.empty():
+            self.lines.append(self.q.get())
+        rx = re.compile(pattern)
+        return any(rx.search(l) for l in self.lines)
+
     def ask(self, cmd, pattern, timeout=20):
         self.send(cmd)
         return self.wait(pattern, timeout)
@@ -270,6 +277,38 @@ def scenario_group_files(base):
         assert not any("乗っ取り" in l for l in c.lines + list(c.q.queue))
     finally:
         for p in (a, b, c): p.stop()
+
+
+def scenario_responsive(base):
+    """大きなファイルを送る準備（断片ハッシュ）の間も、受信と API が止まらない（準備は別のスレッド）"""
+    a = Peer("alice", base, {"FUMI_RPC_ANY_CLIENT": "1"}); b = Peer("bob", base)
+    a.init(); b.init(); a.start(); b.start()
+    try:
+        befriend(a, b)
+        big = os.path.join(base, "大きなファイル.bin")
+        with open(big, "wb") as f:
+            f.truncate(1900 * 1048576)
+            f.seek(1900 * 1048576 - 1); f.write(b"x")
+        sock = os.path.join(a.home, "fumi.sock")
+        t0 = time.time()
+        a.send("/send bob " + big)
+        a.wait(r"\[sent\] #\w+ \(file\)", 10)
+        b.send("/msg alice 準備中に届く")
+        a.wait(r"\[msg\] bob: 準備中に届く", 10)
+        got_msg = time.time() - t0
+        worst = 0.0
+        while not b.saw_line(r"\[file\] alice: 大きなファイル.bin") and time.time() - t0 < 120:
+            t1 = time.time()
+            rpc_try(sock, "system.ping", role="guard")
+            worst = max(worst, time.time() - t1)
+            time.sleep(0.05)
+        prepared = time.time() - t0
+        assert b.saw_line(r"\[file\] alice: 大きなファイル.bin"), "offer never arrived"
+        print(f"  prepare {prepared:.1f}s, message after {got_msg:.1f}s, worst ping {worst * 1000:.0f}ms")
+        assert got_msg < prepared, (got_msg, prepared)
+        assert worst < 0.5, worst
+    finally:
+        for p in (a, b): p.stop()
 
 
 def scenario_restore(base):
@@ -1046,7 +1085,7 @@ def scenario_msix(base):
     assert v.returncode != 0, "tampered package must fail verification"
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "group_files": scenario_group_files, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows, "windows_update": scenario_windows_update, "msix": scenario_msix}
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "group_files": scenario_group_files, "responsive": scenario_responsive, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows, "windows_update": scenario_windows_update, "msix": scenario_msix}
 
 def main():
     global BIN

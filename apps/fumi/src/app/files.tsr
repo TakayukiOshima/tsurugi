@@ -178,8 +178,45 @@ fn fmt_size(n: u64) -> String {
     if n >= 1048576 { format("{}.{}MB", n / 1048576, (n % 1048576) * 10 / 1048576) } else if n >= 1024 { format("{}KB", n / 1024) } else { format("{}B", n) }
 }
 
+/// 送る前の重い処理の結果（別のスレッドで作る）
+pub struct Prepared {
+    size: u64
+    leaves: Vec[Key]
+    thumb: Option[Vec[u8]]
+}
+
+/// 断片ハッシュと縮小画像を作る。イベントループの状態には触れない（別のスレッドで動く）
+fn prepare_file(path: String, want_thumb: bool) -> Result[Prepared, String] {
+    let f = std.fs.File.open(path.as_str()).map_err(io_err)?
+    let size = f.len().map_err(io_err)?
+    if size > MAX_SIZE { return Err(String.from("1件 2GB までです (max 2GB)")) }
+    let n = chunk_count(size)
+    let mut leaves = Vec.new()
+    let mut i = 0usize
+    while i < n {
+        let chunk = f.read_at((i * CHUNK) as u64, CHUNK).map_err(io_err)?
+        leaves.push(leaf(chunk.as_slice()))
+        i += 1
+    }
+    let thumb = if want_thumb && mime_of(basename(path.as_str()).as_str()).starts_with("image/") && size <= 52428800 {
+        match f.read_at(0, size as usize) { Ok(all) => fumi.base.image.thumbnail(all.as_slice()), Err(_) => None }
+    } else { None }
+    Ok(Prepared { size: size, leaves: leaves, thumb: thumb })
+}
+
+/// 送る準備中のファイル
+pub struct FileJob {
+    handle: Option[std.thread.JoinHandle[Result[Prepared, String]]]
+    to: FileTo
+    path: String
+    update: Option[String]
+    fid: Vec[u8]
+    seq: u64
+    sent_at: u64
+}
+
 /// ファイルの宛先
-enum FileTo {
+pub enum FileTo {
     Contact(Contact)
     Group(Vec[u8])
 }
@@ -187,6 +224,8 @@ enum FileTo {
 /// 送信中の転送
 pub struct Upload {
     pub file_id: Vec[u8]
+    /// 断片ハッシュの木（転送の初めに一度だけ作る）
+    levels: Vec[Vec[Key]]
     pub conn: u64
     pub missing: Vec[usize]
     pub inflight: usize
@@ -252,31 +291,57 @@ impl Node {
     pub fn offer_update_file(&mut self, c: &Contact, path: &str, version: &str) -> Result[Vec[u8], String] { self.offer_file_as(FileTo.Contact(c.clone()), path, Some(String.from(version))) }
 
     fn offer_file_as(&mut self, to: FileTo, path: &str, update: Option[String]) -> Result[Vec[u8], String] {
-        let f = std.fs.File.open(path).map_err(io_err)?
-        let size = f.len().map_err(io_err)?
+        // 開けるか・大きさは先に確かめる（誤りはすぐに返す）
+        let size = std.fs.File.open(path).map_err(io_err)?.len().map_err(io_err)?
         if size > MAX_SIZE { return Err(String.from("1件 2GB までです (max 2GB)")) }
-        let n = chunk_count(size)
-        let mut leaves = Vec.new()
-        let mut i = 0usize
-        while i < n {
-            let chunk = f.read_at((i * CHUNK) as u64, CHUNK).map_err(io_err)?
-            leaves.push(leaf(chunk.as_slice()))
-            i += 1
-        }
-        let levels = merkle_levels(leaves.as_slice())
-        let root = merkle_root(levels.as_slice())
-        let key = crypto.random_key()
-        let name = basename(path)
-        let mime = mime_of(name.as_str())
-        let mut m = MapB.new()
-        m.u(1, 0)
         // 宛先：連絡先は相手の鍵、グループは自分の鍵を files.peer に入れる（要求者の確かめ方が変わる）
-        let (conv, peer) = match &to { FileTo.Contact(c) => (self.ensure_conv(&c.id_key), c.id_key), FileTo.Group(g) => (g.clone(), self.me.id.public) }
+        let conv = match &to { FileTo.Contact(c) => self.ensure_conv(&c.id_key), FileTo.Group(g) => g.clone() }
         // 更新パッケージは会話の通番を使わない（受信側で欠落と見なされないように）
         let seq = if update.is_some() { 0 } else { self.next_seq(conv.as_slice()) }
-        let mut fo = MapB.new()
         let p0 = Payload.new(seq, msg.T_FILE_OFFER, Cbor.Null)
-        let fid = p0.id.clone()
+        let job = FileJob { handle: None, to: to, path: String.from(path), update: update, fid: p0.id.clone(), seq: seq, sent_at: p0.sent_at }
+        if job.update.is_some() {
+            // 更新パッケージは監視プロセスの手順の途中なので、その場で処理する
+            let prep = prepare_file(String.from(path), false)?
+            self.finish_offer(job, prep)?
+            return Ok(p0.id)
+        }
+        // 断片ハッシュ（最大 2GB を読む）と縮小画像は別のスレッドで作り、その間も受信・中継・API を止めない
+        let pth = String.from(path)
+        let mut job = job
+        job.handle = Some(std.thread.spawn(move || -> Result[Prepared, String] { prepare_file(pth, true) }))
+        self.file_jobs.push(job)
+        Ok(p0.id)
+    }
+
+    /// 送る準備が終わったものを送る（イベントループから毎回呼ぶ）
+    pub fn poll_file_jobs(&mut self) {
+        let mut i = 0usize
+        while i < self.file_jobs.len() {
+            let done = match &self.file_jobs[i].handle { Some(h) => h.is_finished(), None => true }
+            if !done { i += 1; continue }
+            let mut job = self.file_jobs.remove(i)
+            let r = match job.handle.take() { Some(h) => h.join(), None => Err(String.from("no job")) }
+            let name = basename(job.path.as_str())
+            match r {
+                Ok(prep) => match self.finish_offer(job, prep) { Ok(()) => {}, Err(e) => self.say(format("[error] {}: {}", name, e)) },
+                Err(e) => self.say(format("[error] {}: {}", name, e)),
+            }
+        }
+    }
+
+    /// 準備のできたファイルの申し出を記録して送る
+    fn finish_offer(&mut self, job: FileJob, prep: Prepared) -> Result[(), String] {
+        let size = prep.size
+        let n = prep.leaves.len()
+        let levels = merkle_levels(prep.leaves.as_slice())
+        let root = merkle_root(levels.as_slice())
+        let key = crypto.random_key()
+        let name = basename(job.path.as_str())
+        let mime = mime_of(name.as_str())
+        let (conv, peer) = match &job.to { FileTo.Contact(c) => (self.ensure_conv(&c.id_key), c.id_key), FileTo.Group(g) => (g.clone(), self.me.id.public) }
+        let fid = job.fid.clone()
+        let mut fo = MapB.new()
         fo.b(0, fid.as_slice())
         fo.t(1, name.as_str())
         fo.u(2, size)
@@ -284,29 +349,28 @@ impl Node {
         fo.b(4, &root)
         fo.b(5, &key)
         // 縮小画像は送信側が作る（基本設計書 10.4：64KB 以内の JPEG）
-        let thumb = if update.is_none() && mime.starts_with("image/") && size <= 52428800 {
-            match f.read_at(0, size as usize) { Ok(all) => fumi.base.image.thumbnail(all.as_slice()), Err(_) => None }
-        } else { None }
+        let thumb = if mime.starts_with("image/") { prep.thumb } else { None }
         match &thumb { Some(t) => fo.b(6, t.as_slice()), None => fo.put(6, Cbor.Null) }
-        match &update { Some(v) => fo.t(7, v.as_str()), None => {} }
-        let p = Payload { id: fid.clone(), seq: seq, sent_at: p0.sent_at, ty: msg.T_FILE_OFFER, data: fo.build() }
+        match &job.update { Some(v) => fo.t(7, v.as_str()), None => {} }
+        let p = Payload { id: fid.clone(), seq: job.seq, sent_at: job.sent_at, ty: msg.T_FILE_OFFER, data: fo.build() }
         let mut lb = Vec.new()
-        for l in leaves.iter() { lb.extend_from_slice(l) }
+        for l in prep.leaves.iter() { lb.extend_from_slice(l) }
         let bm = Vec.repeat_value(0u8, (n + 7) / 8)
         let _ = self.store.db.run_sql("INSERT INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, leaves, bitmap, local_path, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
             &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&peer), db.text(name.as_str()), db.int(size as i64), db.text(mime), db.blob(&root), db.blob(&key),
-              db.blob(lb.as_slice()), db.blob(bm.as_slice()), db.text(path), db.int(F_OFFERED), db.int(now() as i64)])
-        if update.is_none() {
+              db.blob(lb.as_slice()), db.blob(bm.as_slice()), db.text(job.path.as_str()), db.int(F_OFFERED), db.int(now() as i64)])
+        if job.update.is_none() {
             let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_FILE_OFFER as i64),
+                &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&self.me.id.public), db.int(job.seq as i64), db.int(msg.T_FILE_OFFER as i64),
                   db.text(format("[file] {} ({})", name, fmt_size(size)).as_str()), db.int(messaging.ST_SENDING), db.int(p.sent_at as i64)])
         }
-        let _ = m
-        match &to {
+        match &job.to {
             FileTo.Contact(c) => self.send_built(c, &p, false)?,
             FileTo.Group(g) => { let st = self.own_group(g.as_slice())?; self.send_group_built(g.as_slice(), &st, &p)? }
         }
-        Ok(fid)
+        // 画面には準備が終わった時点で会話に加える（files.offer はファイル ID をすぐに返す）
+        if job.update.is_none() { self.emit_message("message.received", fid.as_slice()) }
+        Ok(())
     }
 
     /// 申し出を受け取った（受信側、連絡先との会話）
@@ -415,7 +479,7 @@ impl Node {
         let mut missing = Vec.new()
         let mut i = 0usize
         while i < n { if !bit(bm.as_slice(), i) { missing.push(i) }; i += 1 }
-        let _ = self.uploads.insert(stream, Upload { file_id: fid, conn: conn, missing: missing, inflight: 0, done: false })
+        let _ = self.uploads.insert(stream, Upload { file_id: fid, levels: merkle_levels(f.leaves.as_slice()), conn: conn, missing: missing, inflight: 0, done: false })
         self.pump_upload(stream)
     }
 
@@ -439,9 +503,11 @@ impl Node {
         }
         let h = match std.fs.File.open(f.path.as_str()) { Ok(h) => h, Err(_) => return }
         let chunk = match h.read_at((idx * CHUNK) as u64, CHUNK) { Ok(c) => c, Err(_) => return }
-        let levels = merkle_levels(f.leaves.as_slice())
         let mut pr = Vec.new()
-        for x in proof(levels.as_slice(), idx).iter() { pr.push(Cbor.Bytes(Vec.from_slice(x))) }
+        match self.uploads.get(&stream) {
+            Some(u) => for x in proof(u.levels.as_slice(), idx).iter() { pr.push(Cbor.Bytes(Vec.from_slice(x))) },
+            None => return,
+        }
         let ct = crypto.seal(&chunk_key(&f.key, idx as u64), chunk.as_slice(), fid.as_slice())
         let mut m = MapB.new()
         m.u(0, idx as u64)
