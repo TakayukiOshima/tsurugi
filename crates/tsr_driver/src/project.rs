@@ -704,9 +704,15 @@ pub fn run_cli(args: Vec<String>) -> ExitCode {
             }
             if cmd == "build" {
                 if m.is_none() {
-                    let dest = PathBuf::from(&name);
+                    // 単一ファイル：実行ファイル（Windows 向けは .exe）と、あれば PDB（§15.4.3）を今のディレクトリに置く
+                    let dest = PathBuf::from(exe.file_name().map(|n| n.to_os_string()).unwrap_or(name.clone().into()));
                     let _ = std::fs::copy(&exe, &dest);
                     let _ = std::fs::remove_file(&exe);
+                    let pdb = exe.with_extension("pdb");
+                    if pdb.is_file() {
+                        let _ = std::fs::copy(&pdb, dest.with_extension("pdb"));
+                        let _ = std::fs::remove_file(&pdb);
+                    }
                     info(&t("driver-built", &[("path", dest.display().to_string())]));
                 } else {
                     info(&t("driver-built", &[("path", exe.display().to_string())]));

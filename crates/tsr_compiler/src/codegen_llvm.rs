@@ -101,7 +101,12 @@ impl<'a> LlvmGen<'a> {
             vtables: HashMap::new(),
             defined: HashSet::new(),
             dbg: if tcx.opts.debuginfo() {
-                Some({ let mut d = crate::debuginfo::DebugInfo::default(); d.optimized = tcx.opts.release; d })
+                Some({
+                    let mut d = crate::debuginfo::DebugInfo::default();
+                    d.optimized = tcx.opts.release;
+                    d.codeview = tcx.opts.target_triple.contains("windows");
+                    d
+                })
             } else {
                 None
             },
@@ -578,7 +583,11 @@ impl<'a> LlvmGen<'a> {
         // 分割したリリースビルドを ThinLTO でまとめるときも、同じ ABI のオブジェクトになる
         let riscv = triple.starts_with("riscv64");
         let mut flags: Vec<String> = vec![];
-        if triple.contains("windows") {
+        if triple.contains("windows-gnu") {
+            // Windows x64 はスタックを .pdata・.xdata の巻き戻し情報でたどる。情報のない関数は葉関数とみなされ、
+            // デバッガ（§15.4.3）の呼出し履歴が途切れるので、すべての関数に巻き戻し情報を付ける
+            out.push_str("\nattributes #0 = { nounwind uwtable \"no-stack-arg-probe\" }\n");
+        } else if triple.contains("windows") {
             out.push_str("\nattributes #0 = { nounwind \"no-stack-arg-probe\" }\n");
         } else if riscv {
             out.push_str("\nattributes #0 = { nounwind \"target-cpu\"=\"generic-rv64\" \"target-features\"=\"+64bit,+a,+c,+d,+f,+m,+relax,+zicsr,+zifencei\" }\n");
@@ -684,11 +693,13 @@ impl<'g, 'a> FnCx<'g, 'a> {
             None => self.g.fn_sym(&self.inst),
         };
         let linkage = sym.trim_start_matches('@').trim_matches('"').to_string();
+        let g = &mut *self.g;
         let name = match &self.inst.kind {
+            // CodeView（Windows）の関数名は修飾した名前（`a::Shape::fmt`）。デバッガは `::` で区切って探す
+            _ if g.dbg.as_ref().is_some_and(|d| d.codeview) => codeview_name(tcx, &self.inst, &linkage),
             InstKind::Item(d) if self.body.kind == crate::mir::BodyKind::Fn => tcx.def(*d).name.clone(),
             _ => linkage.clone(),
         };
-        let g = &mut *self.g;
         let d = g.dbg.as_mut().unwrap();
         let file = d.file(tcx, span.file);
         let sp = d.subprogram(&name, file, line as u32);
@@ -2610,5 +2621,18 @@ fn creg_agg(rs: &[Reg]) -> String {
         creg(rs[0]).to_string()
     } else {
         format!("{{ {} }}", rs.iter().map(|r| creg(*r)).collect::<Vec<_>>().join(", "))
+    }
+}
+
+/// CodeView（Windows）の関数名：`a::Shape::area`、型引数があれば `std::vec::Vec::push<i32>`、
+/// クロージャは `a::main::{closure#0}`。デバッガ（Visual Studio・WinDbg）は `::` で区切った名前で関数を探す
+fn codeview_name(tcx: &Tcx, inst: &crate::mono::Instance, linkage: &str) -> String {
+    let path = |d: DefId| tcx.def_path(d).replace('.', "::");
+    let args: Vec<String> = inst.substs.iter().filter_map(|a| match a { GenericArg::Ty(t) => Some(tcx.ty_str(t)), _ => None }).collect();
+    let targs = if args.is_empty() { String::new() } else { format!("<{}>", args.join(", ")) };
+    match &inst.kind {
+        InstKind::Item(d) => format!("{}{}", path(*d), targs),
+        InstKind::Closure(d, e) => format!("{}::{{closure#{}}}{}", path(*d), e, targs),
+        _ => linkage.to_string(),
     }
 }

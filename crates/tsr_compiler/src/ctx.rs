@@ -381,9 +381,9 @@ pub struct Options {
 }
 
 impl Options {
-    /// DWARF のデバッグ情報を出すか（§15.4.3）。環境変数 TSR_DEBUGINFO=0 で止める。UEFI（PE/COFF）向けには出さない
+    /// デバッグ情報を出すか（§15.4.3。Windows 向けは CodeView）。環境変数 TSR_DEBUGINFO=0 で止める。UEFI 向けには出さない
     pub fn debuginfo(&self) -> bool {
-        !self.target_triple.contains("windows")
+        !self.target_triple.contains("unknown-windows")
             && self.debug_override.unwrap_or(!self.release)
             && std::env::var("TSR_DEBUGINFO").map(|v| v != "0").unwrap_or(true)
     }

@@ -1,4 +1,4 @@
-//! DWARF デバッグ情報（T-07）：LLVM のデバッグ用メタデータを組み立てる。
+//! デバッグ情報（T-07）：LLVM のデバッグ用メタデータを組み立てる（Linux は DWARF、Windows は CodeView。§15.4.3）。
 //!
 //! LLVM バックエンドで（デバッグビルドと、`[profile.release] debug = true` のリリースビルド。§15.4.3）、
 //! 関数ごとの DISubprogram、命令ごとの行・列（DILocation）、利用者が書いた変数・引数の DILocalVariable と
@@ -27,6 +27,9 @@ pub struct DebugInfo {
     sub_ty: Option<u32>,
     /// リリースビルド（最適化あり）
     pub optimized: bool,
+    /// Windows 向け：DWARF の代わりに CodeView を出す（§15.4.3）。CodeView は DW_TAG_variant_part を表せないので、
+    /// 列挙型はバリアントを重ねた共用体と、判別子の列挙型のメンバー `variant` で表す
+    pub codeview: bool,
 }
 
 fn esc(s: &str) -> String {
@@ -131,6 +134,37 @@ impl DebugInfo {
         let el = members.iter().map(|m| format!("!{}", m)).collect::<Vec<_>>().join(", ");
         let e = self.add(format!("!{{{}}}", el));
         self.set(id, format!("!DICompositeType(tag: {}, name: \"{}\", size: {}, align: {}, elements: !{})", tag, esc(name), bits, align_bits.max(8), e));
+    }
+
+    /// CodeView 向けの列挙型：バリアントごとの構造体（どれも列挙型と同じ大きさで、フィールドは本来の位置）を
+    /// 重ねた共用体 `name`。判別子があれば、バリアントの名前を値に持つ列挙型 `name::Variant` のメンバー `variant`
+    /// を判別子の位置に置く（Visual Studio・WinDbg は `variant = Rect` のように今のバリアントを表示する）。
+    /// ヌルポインタ最適化の判別子はポインタそのものなので、ヌルのバリアントだけに名前を付ける
+    fn codeview_enum(&mut self, id: u32, name: &str, bits: u64, align_bits: u64, vnames: &[String], vstructs: &[u32], vars: &Variants) {
+        let mut ms = vec![];
+        for (vn, vs) in vnames.iter().zip(vstructs) {
+            ms.push(self.member(vn, *vs, bits, 0));
+        }
+        let disc: Option<(u64, u64, Vec<(usize, u64)>)> = match vars {
+            Variants::Tagged { tag, tag_offset, .. } => Some((tag.size() * 8, *tag_offset * 8, (0..vnames.len()).map(|v| (v, v as u64)).collect())),
+            Variants::NullPtr { null_variant, ptr_offset, .. } => Some((64, *ptr_offset * 8, vec![(*null_variant as usize, 0)])),
+            Variants::Single => None,
+        };
+        if let Some((dbits, doff, vals)) = disc {
+            let tb = self.basic(&format!("u{}", dbits), dbits, "DW_ATE_unsigned");
+            let es: Vec<String> = vals.iter().map(|(v, x)| format!("!{}", self.add(format!("!DIEnumerator(name: \"{}\", value: {}, isUnsigned: true)", esc(&vnames[*v]), x)))).collect();
+            let el = self.add(format!("!{{{}}}", es.join(", ")));
+            let et = self.add(format!(
+                "!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{}::Variant\", baseType: !{}, size: {}, align: {}, elements: !{})",
+                esc(name),
+                tb,
+                dbits,
+                dbits,
+                el
+            ));
+            ms.push(self.member("variant", et, dbits, doff));
+        }
+        self.composite(id, "DW_TAG_union_type", name, bits, align_bits, &ms);
     }
 
     fn pointer(&mut self, name: &str, base: u32) -> u32 {
@@ -277,6 +311,10 @@ impl DebugInfo {
                     }
                     Variants::Single => (None, vec![None; adt.variants.len()]),
                 };
+                if self.codeview {
+                    self.codeview_enum(id, &name, bits, l.align * 8, &adt.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(), &vstructs, &l.variants);
+                    return id;
+                }
                 let vp = self.reserve();
                 let mut vms = vec![];
                 for (vi, v) in adt.variants.iter().enumerate() {
@@ -322,7 +360,7 @@ impl DebugInfo {
         }
         let mut nodes = self.nodes.clone();
         let base = BASE + nodes.len() as u32;
-        nodes.push("!{i32 7, !\"Dwarf Version\", i32 4}".into());
+        nodes.push(if self.codeview { "!{i32 2, !\"CodeView\", i32 1}".into() } else { "!{i32 7, !\"Dwarf Version\", i32 4}".into() });
         nodes.push("!{i32 2, !\"Debug Info Version\", i32 3}".into());
         nodes.extend(extra.iter().cloned());
         let _ = writeln!(s, "\n!llvm.dbg.cu = !{{!{}}}", self.cu.unwrap());

@@ -80,7 +80,7 @@ Windows 向け（`--target=windows`）は Linux 上でクロスコンパイル�
 2. 子プロセス（`std.process`）は `CreateProcessW` で作り、ジョブオブジェクトに入れる。時間切れ・強制終了はジョブごと止め（終了コード 137）、資源の上限（`Limits`）はジョブの CPU 率・メモリの上限・優先度で表す。見つからないプログラムは Linux と同じく終了コード 127 で終わったものとして返す。コマンド行は MSVC の規則で引用する。
 3. `fork` がないので、プロパティテスト（§15.5.2）は同じテストの実行ファイルを子として起動してケースを調べ、子はシードから同じ値を作り直す（環境変数 `TSR_PROPTEST_REPLAY`）。パニックした反例も Linux と同じく縮められる。
 4. `tsr run`・`tsr test` は wine で動かす（`TSR_RUNNER` で別のコマンドを指定できる）。`TMPDIR` を外し（Ubuntu の wine は設定されていると起動に失敗する）、ロケールがなければ `LANG=C.UTF-8` にする（wine が UTF-8 のファイル名を変換できるように）。
-5. デバッグビルドも LLVM で作る（Cranelift は Windows の COFF を出さない。`--backend=fast` はエラー）。リリースビルドは分割と ThinLTO をせず 1 つのモジュールで最適化する。`--static` は意味を持たない（常に静的）。デバッグ情報は出さない（§15.8）。`extern "C"` の構造体の受け渡しは Windows x64 の呼出し規約に従う（§11.5.3）。C の `long` は Windows では 32 ビットなので（Linux は 64 ビット）、`extern` の宣言では `i32` にする。
+5. デバッグビルドも LLVM で作る（Cranelift は Windows の COFF を出さない。`--backend=fast` はエラー）。リリースビルドは分割と ThinLTO をせず 1 つのモジュールで最適化する。`--static` は意味を持たない（常に静的）。デバッグ情報は CodeView で、実行ファイルの隣に PDB を作る（§15.4.3）。`extern "C"` の構造体の受け渡しは Windows x64 の呼出し規約に従う（§11.5.3）。C の `long` は Windows では 32 ビットなので（Linux は 64 ビット）、`extern` の宣言では `i32` にする。
 
 テストスイートの `windows_target` は、`tests/run` のプログラムを Windows のデバッグ・リリースでビルドして wine で動かし、Linux と同じ出力になることを確かめる（`sh` を子として動かすもの、glibc の関数を直接呼ぶものなど 5 件は `// windows: skip` で除く）。Windows だけの試験（`tests/windows`：子プロセス・ジョブオブジェクト・UTF-8 のパス・開いているファイル）と、fork のないプロパティテストの縮小も確かめる。
 
@@ -202,7 +202,17 @@ Cranelift では、文の位置を関数の中の番号として命令に付け�
 
 リリースビルドは、既定ではデバッグ情報を出さない。マニフェストの `[profile.release] debug = true`（§12.1）で出す。最適化した後なので、インライン展開・レジスタへの割当てで見えない変数（`<optimized out>`）はあるが、行に止めて呼出し履歴を見られる。逆に `[profile.debug] debug = false` でデバッグビルドの情報を止められる。環境変数 `TSR_DEBUGINFO=0` は、どの設定でも止める。
 
-Windows・UEFI 向け（PE/COFF）には出さない（CodeView・PDB は未対応。§15.8）。
+Windows 向け（`--target=windows`）は、DWARF の代わりに CodeView を出し、リンカ（lld）が実行ファイルの隣に PDB（`<名前>.pdb`）を作る。Visual Studio・WinDbg・wine の winedbg で関数に止め、引数・局所変数・呼出し履歴を見られる。
+
+- 関数名は `::` で区切った修飾名（`main::area`、`std::fmt::Formatter::new`、型引数があれば `std::vec::Vec::push<i32>`、クロージャは `main::main::{closure#0}`）。デバッガは `break main::area` のように修飾名で探す
+- CodeView は判別子で選ぶ DWARF の `DW_TAG_variant_part` を表せないので、列挙型は、バリアントごとの構造体（フィールドは本来の位置）を重ねた共用体と、判別子の位置に置いた列挙型のメンバー `variant`（値の名前がバリアント名）で表す。winedbg は `{Circle={…}, Rect={w=0x5, h=0x6}, variant=Rect}` と表示する。ヌルポインタ最適化の列挙型（`Option[&T]`）の判別子はポインタそのものなので、`variant` はヌルのバリアント（`None`）のときだけ名前になる
+- Windows x64 はスタックを `.pdata`・`.xdata` の巻き戻し情報でたどるので、すべての関数に巻き戻し情報を付ける（デバッグ情報がなくても付ける。落ちたときの呼出し履歴にも使われる）
+- 実行ファイルのデバッグディレクトリには PDB のファイル名だけを書く（置き場所によらない）。PE の時刻欄と PDB の GUID は内容のハッシュ（`-Brepro`）で、コンパイラのコマンド行と作業ディレクトリのパスは CodeView に書かない。ソースファイルのパスは `tsr` を動かしたディレクトリからの絶対パスにする（デバッガがソースを見つけられる）ので、同じディレクトリでのビルドは同じ実行ファイル・PDB になる
+- 単一ファイルのビルド（`tsr build a.tsr --target=windows`）は、`a.exe` と `a.pdb` を今のディレクトリに置く
+
+UEFI 向け（`kind = "uefi"`）には出さない。
+
+テストスイートの `windows_debuginfo` は、`tests/debuginfo/main.tsr` を Windows 向けにビルドして、2 回のビルドで同じ実行ファイル・PDB になること、実行ファイルが `main.pdb` を指すことを確かめ、winedbg で `main::area`・`main::opt` に止めて、ソースの行・引数・局所変数・列挙型・呼出し履歴（`main::more`・`main::main`）を読む。
 
 ## 15.5 tsr コマンド
 
@@ -394,5 +404,5 @@ fib(42) では C（0.85〜0.93 秒）と同じ速さ（0.87〜0.88 秒）。印�
 | 機能 | 本書の節 | v0.1 での扱い |
 |---|---|---|
 | Linux の x86_64・AArch64・RISC-V、Windows の x86_64 以外の対象 | §15.3 | RV32・macOS・Windows の AArch64 などはなし。AArch64・RISC-V は Linux のユーザ空間だけで（Kura は x86_64）、RISC-V・Windows はデバッグビルドも LLVM で作る（Cranelift は Linux の x86_64 と AArch64）。Windows は Linux からのクロスコンパイルだけ（`tsr` 自身は Windows で動かない） |
-| Windows・UEFI 向けのデバッグ情報 | §15.4.3 | DWARF は Linux・macOS 向けだけ。PE/COFF の CodeView・PDB は出力しない |
+| UEFI 向けのデバッグ情報 | §15.4.3 | Windows 向けは CodeView・PDB を出すが、UEFI アプリ（`kind = "uefi"`）には出さない |
 | フロントエンドの増分化（クエリ単位の再計算） | §15.4.1 | 型検査・MIR の構築・借用検査・コード生成は関数単位で再利用し、注釈・空白の変更と自由関数の追加・シグネチャの変更では参照する本体だけを作り直すが、構文解析・名前解決・HIR への変換は毎回行い、型・impl・メソッドのシグネチャなどを変えるとすべてを作り直す |

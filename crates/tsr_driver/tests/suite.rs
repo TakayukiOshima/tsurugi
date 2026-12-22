@@ -1112,6 +1112,66 @@ fn windows_target() {
     assert!(!out.status.success() && output_text(&out).contains("does not support x86_64-pc-windows-gnu"), "{}", output_text(&out));
 }
 
+/// Windows 向けのデバッグ情報（§15.4.3）：デバッグビルドで CodeView を出し、リンカが PDB（main.pdb）にまとめることを、
+/// wine のデバッガ（winedbg。PDB を dbghelp で読む）で関数に止め、引数・局所変数・列挙型・呼出し履歴を読んで確かめる。
+/// 同じ入力から同じ実行ファイルと PDB になることも確かめる。winedbg がなければ飛ばす
+#[test]
+fn windows_debuginfo() {
+    if !windows_available() || Command::new("which").arg("winedbg").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("wine, winedbg, the mingw-w64 sysroot or ld.lld not found: windows_debuginfo skipped");
+        return;
+    }
+    let _ = Command::new("wine").args(["cmd", "/c", "exit"]).env_remove("TMPDIR").env("WINEDEBUG", "-all").output();
+    let dir = std::env::temp_dir().join(format!("tsr-wdbg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/debuginfo/main.tsr");
+    std::fs::copy(&src, dir.join("main.tsr")).unwrap();
+    let mut builds = vec![];
+    for _ in 0..2 {
+        let o = tsr().arg("build").arg("--target=windows").arg("main.tsr").current_dir(&dir).output().unwrap();
+        assert!(o.status.success(), "build failed:\n{}", output_text(&o));
+        builds.push((std::fs::read(dir.join("main.exe")).unwrap(), std::fs::read(dir.join("main.pdb")).expect("main.pdb not written")));
+    }
+    assert!(builds[0] == builds[1], "Windows debug builds are not reproducible");
+    // 実行ファイルのデバッグディレクトリ（RSDS）には PDB のファイル名だけを書く
+    let exe = &builds[0].0;
+    let rsds = exe.windows(4).position(|w| w == b"RSDS").expect("no CodeView debug directory");
+    assert!(exe[rsds + 24..].starts_with(b"main.pdb\0"), "PDB path in the executable is not `main.pdb`");
+    let cmds = "break main::area\nbreak main::opt\ncont\nnext\nnext\ninfo locals\nprint *s\ncont\nnext\nbt\nquit\n";
+    let mut child = Command::new("winedbg")
+        .arg(dir.join("main.exe"))
+        .current_dir(&dir)
+        .env_remove("TMPDIR")
+        .env("WINEDEBUG", "-all")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(cmds.as_bytes()).unwrap();
+    }
+    let text = output_text(&child.wait_with_output().unwrap());
+    for want in [
+        "main::area [",
+        "main.tsr:12",
+        "fn area(s: &Shape, scale: f64) -> f64 {",
+        "double scale=2.000000 (parameter",
+        "union Shape* s=",
+        "{Circle={__0=0.000000}, Rect={w=0x5, h=0x6}, variant=Rect}",
+        "main::opt [",
+        "(o={None={}, Some={__0=",
+        "main::more+",
+        "main::main+",
+    ] {
+        assert!(text.contains(want), "winedbg output lacks `{}`:\n{}", want, text);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn qemu_available(arch: &str, gnu: &str) -> bool {
     let ok = |c: &str, a: &str| Command::new(c).arg(a).output().map(|o| o.status.success()).unwrap_or(false);
     std::env::consts::ARCH == "x86_64" && ok(&format!("qemu-{}", arch), "--version") && ok("ld.lld", "--version") && Path::new(&format!("/usr/{}/lib", gnu)).is_dir()

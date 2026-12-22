@@ -115,6 +115,8 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
             return link_musl(&cc, &objs, &rt, out, opts.release, &opts.link_libs, &opts.link_search, &lto);
         }
     }
+    // Windows 向けのデバッグ情報（§15.4.3）：CodeView をリンカが PDB（<名前>.pdb）にまとめる
+    let pdb = target.is_windows() && ll.contains("!llvm.dbg.cu");
     let mut cmd = Command::new(&clang);
     cmd.args(target.clang_args());
     if target.is_cross() && lto.is_empty() {
@@ -126,10 +128,46 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
         cmd.arg("-g");
     }
     repro_flags(&mut cmd, work);
-    cmd.arg("-w").args(&lto).args(&objs).arg(&rt).arg("-o").arg(out);
+    if pdb {
+        // PDB にはリンカのコマンド行とオブジェクトのパスが入る。同じ入力から同じ PDB（と、その GUID を持つ実行ファイル）に
+        // なるよう（N-S-05）、ランタイムは決まった名前のオブジェクトに翻訳し、出力先のディレクトリで相対パスでリンクする。
+        // 実行ファイルには PDB のファイル名だけを書く（置き場所によらない。GUID は -Brepro で内容のハッシュから作る）
+        let rt_o = work.join("tsr_rt.o");
+        let mut c = Command::new(&clang);
+        c.args(target.clang_args()).arg(if opts.release { "-O2" } else { "-O0" }).arg("-g").arg("-gcodeview").arg("-gno-codeview-command-line");
+        c.arg("-object-file-name=/tsr-build/tsr_rt.o");
+        repro_flags(&mut c, work);
+        c.arg("-w").arg("-c").arg(&rt).arg("-o").arg(&rt_o);
+        run(c, &clang)?;
+        let base = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+        let base = base.canonicalize().unwrap_or(base);
+        let rel = |p: &Path| -> PathBuf {
+            let a = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|c| c.join(p)).unwrap_or(p.to_path_buf()) };
+            let a = a.parent().and_then(|d| d.canonicalize().ok()).map(|d| d.join(a.file_name().unwrap_or_default())).unwrap_or(a);
+            match a.strip_prefix(&base) {
+                Ok(r) => r.to_path_buf(),
+                Err(_) => a,
+            }
+        };
+        let name = rel(out);
+        cmd.current_dir(&base).arg("-gcodeview").arg("-w").args(&lto);
+        for o in &objs {
+            cmd.arg(rel(o));
+        }
+        cmd.arg(rel(&rt_o)).arg("-o").arg(&name);
+        cmd.arg(format!("-Wl,--pdb={}", name.with_extension("pdb").display())).arg("-Wl,-Xlink=-pdbaltpath:%_PDB%");
+        // リンカは PDB の中の相対パス（ソースファイルは tsr を動かしたディレクトリからの相対）を絶対パスにする。
+        // リンカを動かすディレクトリではなく tsr のディレクトリを前に付け、デバッガがソースを見つけられるようにする
+        // （PDB にはそのディレクトリの絶対パスが入る。同じ場所でのビルドなら同じ PDB・実行ファイルになる）
+        let src_dir = std::env::current_dir().map(|c| c.display().to_string()).unwrap_or("/tsr-build".into());
+        cmd.arg(format!("-Wl,-Xlink=-pdbsourcepath:{}", src_dir));
+    } else {
+        cmd.arg("-w").args(&lto).args(&objs).arg(&rt).arg("-o").arg(out);
+    }
     if target.is_windows() {
-        // mingw-w64 の実行時ライブラリは静的にリンクし、Windows に標準で入っている DLL だけに依存させる
-        cmd.arg("-static").arg("-lshell32").arg("-lsynchronization");
+        // mingw-w64 の実行時ライブラリは静的にリンクし、Windows に標準で入っている DLL だけに依存させる。
+        // PE の時刻欄には時刻の代わりに内容のハッシュを書く（同じ入力から同じ実行ファイル。N-S-05）
+        cmd.arg("-static").arg("-lshell32").arg("-lsynchronization").arg("-Wl,-Xlink=-Brepro");
     } else {
         cmd.arg("-lm").arg("-pthread");
         if opts.static_link {
@@ -137,7 +175,12 @@ pub fn compile(ll: &str, out: &Path, work: &Path, opts: &LinkOpts) -> Result<(),
         }
     }
     for s in &opts.link_search {
-        cmd.arg(format!("-L{}", s));
+        // PDB を作るときはリンカを出力先のディレクトリで動かすので、相対パスは今のディレクトリから絶対パスにする
+        let p = Path::new(s);
+        match std::env::current_dir() {
+            Ok(c) if pdb && p.is_relative() => cmd.arg(format!("-L{}", c.join(p).display())),
+            _ => cmd.arg(format!("-L{}", s)),
+        };
     }
     for l in &opts.link_libs {
         cmd.arg(format!("-l{}", l));
@@ -353,6 +396,11 @@ fn compile_ll_cached(clang: &str, ll_path: &Path, ll: &str, obj: &Path, work: &P
         cmd.arg("-g");
     }
     repro_flags(&mut cmd, work);
+    if crate::target::current().is_windows() {
+        // CodeView（§15.4.3）にコンパイラのコマンド行と作業ディレクトリのパスを書かない（N-S-05）
+        cmd.arg("-gcodeview").arg("-gno-codeview-command-line");
+        cmd.arg(format!("-object-file-name=/tsr-build/{}", obj.file_name().unwrap_or_default().to_string_lossy()));
+    }
     cmd.arg("-w").arg("-Wno-override-module").arg("-c").arg(ll_path).arg("-o").arg(obj);
     run(cmd, clang)?;
     if enabled {
