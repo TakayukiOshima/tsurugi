@@ -462,7 +462,9 @@ impl Dht {
         for p in late_pings.iter() { match self.probe_pings.remove(p) { Some((req, _)) => self.reply_probe(net, req, false), None => {} } }
         let mut late_probes = Vec.new()
         for e in self.probes.entries().iter() { if t - *e.1 > PROBE_TIMEOUT_MS { late_probes.push(*e.0) } }
-        for p in late_probes.iter() { let _ = self.probes.remove(p); self.probe_result(false) }
+        // 返事がないのは確認役に届かなかった（確認役が NAT の内側など）だけかもしれないので、到達できない証拠にしない。
+        // 確認役が折り返しに失敗したと答えたときだけ数える
+        for p in late_probes.iter() { let _ = self.probes.remove(p) }
         let mut timed = Vec.new()
         for e in self.inflight.entries().iter() { if t - e.1.sent_ms > REQUEST_TIMEOUT_MS { timed.push(*e.0) } }
         for s in timed.iter() {

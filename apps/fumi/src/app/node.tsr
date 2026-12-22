@@ -70,6 +70,10 @@ pub struct Node {
     pub last_minute: u64
     /// 送信済みの預け入れ（データのハッシュ → (msg_id, 宛先デバイス参照)）
     pub deposits: HashMap[Vec[u8], (Vec[u8], Vec[u8])]
+    /// 預け先の側：郵便受け ID → それを問い合わせた接続（接続中の受信者へ、新しい預かりをすぐに渡す）
+    pub mbox_watch: HashMap[Vec[u8], u64]
+    /// 中継でつながっている相手へ、直接の接続を試し直した時刻（秒）
+    last_upgrade: u64
     pub started: bool
     pub debug_on: bool
     pub lan: fumi.app.lan.Lan
@@ -100,7 +104,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false, net_changes: 0 }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), mbox_watch: HashMap.new(), last_upgrade: 0, started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false, net_changes: 0 }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
@@ -452,6 +456,22 @@ impl Node {
         self.routes.contains_key(dref)
     }
 
+    /// 中継でだけつながっている相手へ、15 秒ごとに直接の接続を試し直す（つながれば送信は直接を優先する）。
+    /// 中継を先に頼むので、相手が公開アドレスやポートの転送で直接届く場合もここで直接に移る
+    fn upgrade_relayed(&mut self) {
+        let t = now()
+        if t - self.last_upgrade < 15 { return }
+        self.last_upgrade = t
+        let keys = self.routes.keys()
+        let mut ks = Vec.new()
+        for k in keys.iter() { if !self.direct.contains_key(*k) { ks.push((*k).clone()) } }
+        for k in ks.iter() {
+            let c = match Contact.by_device_ref(&self.store, k.as_slice()) { Some(c) => c, None => continue }
+            if c.blocked || self.direct_denied(&c) { continue }
+            for a in c.addrs.iter() { let _ = self.net.connect(a.as_str(), false) }
+        }
+    }
+
     /// 相手への接続を始める（すでに試行中なら何もしない）
     pub fn dial(&mut self, peer: &Contact) {
         if self.paused { return }
@@ -479,11 +499,9 @@ impl Node {
             if self.reachable(k) { let _ = self.dials.remove(k); continue }
             let c = match Contact.get(&self.store, &peer) { Some(c) => c, None => { let _ = self.dials.remove(k); continue } }
             if stage == 0 && t - started >= 2000 {
-                // ② 穴あけ：双方と接続中の連絡先に仲介を頼む
+                // ② 穴あけ：双方と接続中の連絡先に仲介を頼む。③ 中継も同時に頼む：msquic は外向きの接続に待受けの UDP ポートを
+                // 使えないため、両方が NAT の内側だと穴あけはほとんど成功しない（tests/natlab.py の測定）。直接つながれば直接を優先する
                 self.request_punch(&c)
-                match self.dials.get_mut(k) { Some(d) => d.stage = 1, None => {} }
-            } else if stage == 1 && t - started >= 7000 {
-                // ③ 中継
                 self.request_relay(&c)
                 match self.dials.get_mut(k) { Some(d) => d.stage = 2, None => {} }
             } else if stage == 2 && t - started >= 12000 {
@@ -516,6 +534,7 @@ impl Node {
         self.portmap_tick()
         if t0_restore(self) { self.restore_tick() }
         self.advance_dials()
+        self.upgrade_relayed()
         self.process_outbox()
         self.dht_tick()
         let t = now()

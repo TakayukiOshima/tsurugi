@@ -108,6 +108,21 @@ impl Node {
             let mut m = MapB.new()
             m.b(0, hash.as_slice())
             let _ = self.net.send_frame(conn, msg.F_DEPOSIT_ACK, m.build())
+            // 受信者が接続中で、この郵便受けを問い合わせていたら、すぐに渡す（受け取りの確認で消す）
+            let watcher = match self.mbox_watch.get(&id) { Some(w) => Some(*w), None => None }
+            match watcher {
+                Some(w) => if self.net.conns.contains_key(&w) {
+                    self.debug(format("push deposit {} on {}", fumi.base.enc.hex(&id.as_slice()[0..4]), w))
+                    let mut e = MapB.new()
+                    e.b(0, id.as_slice())
+                    e.b(1, data.as_slice())
+                    e.u(2, now())
+                    let mut r = MapB.new()
+                    r.put(0, Cbor.Array(Vec.from_slice(&[e.build()])))
+                    let _ = self.net.send_frame(w, msg.F_FETCH_RESULT, r.build())
+                } else { let _ = self.mbox_watch.remove(&id) },
+                None => {}
+            }
         } else if ty == msg.F_DEPOSIT_ACK {
             let hash = match body.fixed(0, 32) { Some(h) => h, None => return }
             match self.deposits.get(&hash) {
@@ -122,6 +137,9 @@ impl Node {
         } else if ty == msg.F_FETCH {
             let ids = match body.array(0) { Some(a) => a, None => return }
             if ids.len() > MAX_FETCH_IDS { return }
+            // 問い合わせた ID を接続中だけ覚える（大きくなりすぎたら捨てて、次の問い合わせで覚え直す）
+            if self.mbox_watch.len() > 20000 { self.mbox_watch = HashMap.new() }
+            for i in ids.iter() { match i.as_bytes() { Some(b) => { let _ = self.mbox_watch.insert(b.clone(), conn) }, None => {} } }
             let mut out = Vec.new()
             let mut total = 0usize
             for i in ids.iter() {
