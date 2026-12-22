@@ -74,6 +74,8 @@ pub struct Node {
     pub mbox_watch: HashMap[Vec[u8], u64]
     /// 中継でつながっている相手へ、直接の接続を試し直した時刻（秒）
     last_upgrade: u64
+    /// 送る準備中のファイル（断片ハッシュ・縮小画像を別のスレッドで作っている）
+    pub file_jobs: Vec[fumi.app.files.FileJob]
     pub started: bool
     pub debug_on: bool
     pub lan: fumi.app.lan.Lan
@@ -104,7 +106,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), mbox_watch: HashMap.new(), last_upgrade: 0, started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false, net_changes: 0 }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), mbox_watch: HashMap.new(), last_upgrade: 0, file_jobs: Vec.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false, net_changes: 0 }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
@@ -174,8 +176,10 @@ impl Node {
 
     /// 1回分の処理。timeout_ms だけ待つ。標準入力が読めるようになったら true
     pub fn step(&mut self, timeout_ms: u32) -> bool {
-        let others = self.net.quic.poll(timeout_ms)
+        // 別のスレッドの仕事を待っている間は、終わりを早く拾えるように待ち時間を短くする
+        let others = self.net.quic.poll(if self.file_jobs.is_empty() || timeout_ms < 50 { timeout_ms } else { 50 })
         self.net.process()
+        if !self.file_jobs.is_empty() { self.poll_file_jobs() }
         let logs = std.mem.take(&mut self.net.log)
         if self.debug_on && std.env.var("FUMI_DEBUG_QUIC").is_some() { for l in logs { self.debug(l) } }
         let evs = std.mem.take(&mut self.net.events)
