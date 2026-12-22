@@ -39,8 +39,8 @@ pub fn notify(title: &str, body: &str) {
         }
         None => {}
     }
-    // Windows はトースト（ToastNotificationManager）。Linux はデスクトップの通知
-    let _ = std.process.Command.new("notify-send").arg("--app-name=Fumi").arg(title).arg(body).spawn()
+    // Linux はデスクトップの通知。Windows はトレイのアイコンの通知（Guard.notify）で、トレイがないときはここで何もしない
+    if std.target.OS != "windows" { let _ = std.process.Command.new("notify-send").arg("--app-name=Fumi").arg(title).arg(body).spawn() }
 }
 
 /// Linux の自動起動（XDG autostart）。Windows は MSIX の StartupTask 拡張で、設定画面と Windows の「スタートアップアプリ」から切り替える
@@ -66,9 +66,49 @@ struct Guard {
     started_at: u64
     last_connect_try: u64
     checking_disabled: bool
+    /// タスクトレイ（Windows、F-W-02）
+    tray: Option[fumi.base.tray.Tray]
+    paused: bool
 }
 
 impl Guard {
+    /// 通知（F-W-01）。Windows はトレイのアイコンの通知（トースト）、試験の記録と Linux は notify
+    fn notify(&mut self, title: &str, body: &str) {
+        if std.env.var("FUMI_NOTIFY_LOG").is_none() {
+            match &mut self.tray { Some(t) => if t.notify(title, body) { return }, None => {} }
+        }
+        notify(title, body)
+    }
+
+    /// 画面を開く（トレイの「開く」・通知を押したとき）
+    fn open_ui(&mut self) {
+        let _ = std.process.Command.new(self.exe.as_str()).arg("--home").arg(self.home.as_str()).arg("ui").arg("--no-guard").spawn()
+    }
+
+    /// トレイの操作
+    fn on_tray(&mut self, a: fumi.base.tray.TrayAction) -> bool {
+        match a {
+            fumi.base.tray.TrayAction.Open => self.open_ui(),
+            fumi.base.tray.TrayAction.TogglePause => {
+                let want = !self.paused
+                match self.call("system.pause", json.obj().with("paused", Json.Bool(want))) {
+                    Some(r) => {
+                        self.paused = r.bool_of("paused").unwrap_or(want)
+                        let p = self.paused
+                        match &mut self.tray { Some(t) => t.set_paused(p), None => {} }
+                    }
+                    None => {}
+                }
+            }
+            fumi.base.tray.TrayAction.Quit => {
+                self.shutdown_core()
+                match &mut self.tray { Some(t) => t.remove(), None => {} }
+                return false
+            }
+        }
+        true
+    }
+
     fn connect(&mut self) {
         if self.rpc.is_some() { return }
         let t = std.time.unix_ms()
@@ -93,13 +133,13 @@ impl Guard {
             if msg.bool_of("mine").unwrap_or(false) { return }
             let who = msg.str_of("sender_name").unwrap_or(String.from("Fumi"))
             let body = match msg.str_of("text") { Some(t) => t, None => String.from("新しいメッセージ (new message)") }
-            notify(who.as_str(), body.as_str())
+            self.notify(who.as_str(), body.as_str())
         } else if m.as_str() == "update.available" {
             let v = p.str_of("version").unwrap_or(String.new())
             let crit = p.bool_of("critical").unwrap_or(false)
-            notify("Fumi", format("新しい版 {} があります{}", v, if crit { "（重要：セキュリティ修正）" } else { "" }).as_str())
+            self.notify("Fumi", format("新しい版 {} があります{}", v, if crit { "（重要：セキュリティ修正）" } else { "" }).as_str())
         } else if m.as_str() == "contact.keyChanged" {
-            notify("Fumi", format("{} の鍵が変わりました。安全番号を確認してください", p.str_of("name").unwrap_or(String.new())).as_str())
+            self.notify("Fumi", format("{} の鍵が変わりました。安全番号を確認してください", p.str_of("name").unwrap_or(String.new())).as_str())
         } else if m.as_str() == "update.approved" {
             self.try_apply()
         }
@@ -173,7 +213,7 @@ impl Guard {
         if std.fs.write_bytes(new_path.as_str(), data.as_slice()).is_err() { println("[guard] cannot write {}", new_path); return }
         let _ = ipc.chmod_path(new_path.as_str(), 493u32)
         let _ = self.call("update.applied", json.obj())
-        notify("Fumi", format("版 {} に更新しています", version).as_str())
+        self.notify("Fumi", format("版 {} に更新しています", version).as_str())
         self.shutdown_core()
         let old = format("{}.old", self.exe)
         if std.fs.rename(self.exe.as_str(), old.as_str()).is_err() || std.fs.rename(new_path.as_str(), self.exe.as_str()).is_err() {
@@ -217,7 +257,9 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
     match arg_value(args, "--bind") { Some(b) => { cmd = cmd.arg("--bind").arg(b.as_str()) }, None => {} }
     match arg_value(args, "--port") { Some(p) => { cmd = cmd.arg("--port").arg(p.as_str()) }, None => {} }
     let mut g = Guard { home: String.from(home), exe: exe.clone(), sock: fumi.app.rpc.socket_path(home), sup: std.process.Supervisor.new(cmd, MAX_RESTARTS, WINDOW_MS),
-        rpc: None, locked: false, started_at: now(), last_connect_try: 0, checking_disabled: std.env.var("FUMI_NO_UPDATE_CHECK").is_some() }
+        rpc: None, locked: false, started_at: now(), last_connect_try: 0, checking_disabled: std.env.var("FUMI_NO_UPDATE_CHECK").is_some(),
+        tray: if std.env.var("FUMI_NO_TRAY").is_some() { None } else { fumi.base.tray.Tray.create("Fumi") }, paused: false }
+    if g.tray.is_some() { println("[guard] tray icon added") }
     g.sup.start().map_err(|e: std.error.Error| -> String { format("{}", e) })?
     println("[guard] core started (pid {})", g.sup.pid().unwrap_or(0))
     let mut last_check_try = 0u64
@@ -231,7 +273,7 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
                 g.drop_rpc()
             }
             std.process.SupervisorEvent.GaveUp(st) => {
-                notify("Fumi", "Fumi のコアが繰り返し停止したため、再起動をやめました。ログを確認してください")
+                g.notify("Fumi", "Fumi のコアが繰り返し停止したため、再起動をやめました。ログを確認してください")
                 return Err(format("core keeps failing ({:?}); gave up after {} restarts in 10 minutes", st, MAX_RESTARTS))
             }
         }
@@ -247,14 +289,27 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
         }
         if !g.locked && g.rpc.is_some() && !autostart_done {
             match g.call("system.config", json.obj()) {
-                Some(c) => { if std.target.OS != "windows" && std.env.var("FUMI_NO_AUTOSTART").is_none() { set_autostart(c.str_of("autostart").unwrap_or(String.from("on")).as_str() == "on", exe.as_str(), home) }; autostart_done = true }
+                Some(c) => {
+                    let on = c.str_of("autostart").unwrap_or(String.from("on")).as_str() == "on"
+                    if std.env.var("FUMI_NO_AUTOSTART").is_none() {
+                        if std.target.OS != "windows" { set_autostart(on, exe.as_str(), home) }
+                        // Windows：MSIX では StartupTask に任せ、MSIX でない配置では HKCU の Run キーに登録する
+                        else if !fumi.base.tray.packaged() { let _ = fumi.base.tray.set_run_key(on, format("\"{}\" --home \"{}\" guard", exe, home).as_str()) }
+                    }
+                    autostart_done = true
+                }
                 None => {}
             }
         }
+        // トレイの操作（窓のメッセージを処理するので、イベントを待つ時間を短くする）
+        let mut acts = Vec.new()
+        match &mut g.tray { Some(t) => acts = t.pump(), None => {} }
+        for a in acts.iter() { if !g.on_tray(*a) { println("[guard] quit from the tray"); return Ok(()) } }
+        let wait = if g.tray.is_some() { 100 } else { 1000 }
         // イベントを待つ
         let ev = match &mut g.rpc {
             Some(c) => {
-                let e = c.next_event(1000)
+                let e = c.next_event(wait)
                 if e.is_none() && c.conn.closed { None } else { e }
             }
             None => { let _ = ipc.wait_any(&[], 500); None }

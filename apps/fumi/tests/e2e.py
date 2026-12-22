@@ -798,7 +798,8 @@ class WinPeer:
 def scenario_windows(base):
     """Windows 版のコア（mingw-w64 で組み立て、wine で実行）と Linux 版の相互接続：名前付きパイプの JSON-RPC、
     DPAPI で包んだ DB の鍵（古い形式からの移行）、Windows Hello が使えないときの再認証、
-    招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、画面（窓・WebView2 と、使えないときの橋渡し）、正常終了"""
+    招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、画面（窓・WebView2 と、使えないときの橋渡し）、
+    監視プロセス（自動起動の登録・通知・一時停止と再開・終了）"""
     if shutil.which("wine") is None or not os.path.exists(WIN_EXE):
         print("skip windows: build with `tsr build --target=windows` (tools/build-winlibs.sh) and install wine")
         return
@@ -865,6 +866,31 @@ def scenario_windows(base):
             ui.kill()
             out = ui.communicate()[0]
         assert "WebView2" in out or "窓を作れません" in out, out
+        # 監視プロセス（fumi.exe guard）：コアの起動、自動起動の登録（MSIX でないので HKCU の Run キー）、通知、一時停止・再開、終了
+        a.stop()
+        notes = os.path.join(base, "win-notify.log")
+        genv = dict(a.env, FUMI_NOTIFY_LOG="Z:" + notes.replace("/", "\\"), FUMI_NO_UPDATE_CHECK="1")
+        subprocess.run(["wine", "reg", "delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Fumi", "/f"], env=a.env, capture_output=True)
+        g = subprocess.Popen(["wine", WIN_EXE, "--home", a.home, "guard", "--bind", "127.0.0.1"], env=genv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            wait_for(lambda: a.run("rpc", "system.ping", timeout=30).returncode == 0, 60, "core under the Windows guard")
+            q = wait_for(lambda: (lambda r: r.stdout if "guard" in r.stdout else None)(subprocess.run(["wine", "reg", "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "Fumi"], env=a.env, capture_output=True, text=True)), 30, "Run key")
+            assert "fumi.exe" in q and a.home in q, q
+            b.wait(r"\[conn\] winalice direct", 60)
+            b.send("/msg winalice 監視プロセスへの通知")
+            wait_for(lambda: os.path.exists(notes) and "linbob\t監視プロセスへの通知" in open(notes, encoding="utf-8").read(), 60, "notification from the Windows guard")
+            assert a.rpc("system.pause", {"paused": True})["paused"] is True
+            st = a.rpc("status.get")
+            assert st["paused"] and st["direct"] == 0, st
+            assert a.rpc("system.pause", {"paused": False})["paused"] is False
+            b.wait(r"\[conn\] winalice direct", 60)
+            a.rpc("system.shutdown")
+            g.wait(timeout=30)
+        finally:
+            if g.poll() is None:
+                g.kill()
+            gout = g.communicate()[0]
+        assert "core exited" in gout, gout
     finally:
         a.stop()
         b.stop()

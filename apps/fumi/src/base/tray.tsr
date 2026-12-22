@@ -1,0 +1,272 @@
+//! タスクトレイ・通知・自動起動（Windows 版の監視プロセス、要件 F-W-01〜03、基本設計書 13.1）。
+//!
+//! - タスクトレイ（F-W-02）：Shell_NotifyIconW。右クリックのメニューは「開く・一時停止（再開）・終了」、ダブルクリックで開く
+//! - 通知（F-W-01）：同じアイコンの吹出し（NIF_INFO）。Windows 10 以降はトースト通知として表示され、押すと画面を開く。
+//!   ToastNotificationManager と違ってアプリ ID（AUMID）の登録が要らないので、MSIX でない配置でも同じに動く
+//! - 自動起動（F-W-03）：MSIX では StartupTask（マニフェスト）。MSIX でない配置では HKCU の Run キーに監視プロセスを登録する
+//!
+//! Linux には相当するもの（トレイ）を作らない。通知は notify-send、自動起動は XDG autostart（fumi.app.guard）
+
+/// トレイのメニュー・通知の操作
+@derive(Debug, Clone, Copy, Eq)
+pub enum TrayAction {
+    Open
+    TogglePause
+    Quit
+}
+
+@cfg(not(windows))
+pub struct Tray {}
+
+@cfg(not(windows))
+impl Tray {
+    pub fn create(tip: &str) -> Option[Tray] { let _ = tip; None }
+    pub fn pump(&mut self) -> Vec[TrayAction] { Vec.new() }
+    pub fn notify(&mut self, title: &str, body: &str) -> bool { let _ = (title, body); false }
+    pub fn set_paused(&mut self, on: bool) { let _ = on }
+    pub fn remove(&mut self) {}
+}
+
+/// MSIX のパッケージの中で動いているか（自動起動を StartupTask に任せる）
+@cfg(not(windows))
+pub fn packaged() -> bool { false }
+
+/// HKCU の Run キーへの登録（Linux では何もしない）
+@cfg(not(windows))
+pub fn set_run_key(on: bool, command: &str) -> bool { let _ = (on, command); false }
+
+// ------------------------------------------------------------ Windows
+
+@cfg(windows)
+extern "C" {
+    fn Shell_NotifyIconW(msg: u32, data: *mut u8) -> i32
+    fn GetModuleHandleW(name: *const u16) -> *mut u8
+    fn RegisterClassExW(wc: *const u8) -> u16
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *mut u8, menu: *mut u8, inst: *mut u8, param: *mut u8) -> *mut u8
+    fn DefWindowProcW(hwnd: *mut u8, msg: u32, w: usize, l: isize) -> isize
+    fn DestroyWindow(hwnd: *mut u8) -> i32
+    fn PeekMessageW(msg: *mut u8, hwnd: *mut u8, min: u32, max: u32, remove: u32) -> i32
+    fn TranslateMessage(msg: *const u8) -> i32
+    fn DispatchMessageW(msg: *const u8) -> isize
+    fn LoadIconW(inst: *mut u8, name: usize) -> *mut u8
+    fn CreatePopupMenu() -> *mut u8
+    fn AppendMenuW(menu: *mut u8, flags: u32, id: usize, text: *const u16) -> i32
+    fn TrackPopupMenu(menu: *mut u8, flags: u32, x: i32, y: i32, reserved: i32, hwnd: *mut u8, rect: *const u8) -> i32
+    fn DestroyMenu(menu: *mut u8) -> i32
+    fn GetCursorPos(p: *mut u8) -> i32
+    fn SetForegroundWindow(hwnd: *mut u8) -> i32
+    fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> i32
+    fn RegCreateKeyExW(key: usize, sub: *const u16, reserved: u32, class: *mut u16, options: u32, sam: u32, sa: *mut u8, out: *mut usize, disposition: *mut u32) -> i32
+    fn RegSetValueExW(key: usize, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32
+    fn RegDeleteValueW(key: usize, name: *const u16) -> i32
+    fn RegCloseKey(key: usize) -> i32
+}
+
+/// トレイのアイコンからの知らせ（WM_APP + 1）
+@cfg(windows)
+const WM_TRAY: u32 = 32769
+@cfg(windows)
+const WM_LBUTTONDBLCLK: u32 = 515
+@cfg(windows)
+const WM_RBUTTONUP: u32 = 517
+@cfg(windows)
+const WM_CONTEXTMENU: u32 = 123
+@cfg(windows)
+const NIN_BALLOONUSERCLICK: u32 = 1029
+/// NOTIFYICONDATAW の大きさ（x64、Windows Vista 以降の形）
+@cfg(windows)
+const NID_SIZE: usize = 976
+@cfg(windows)
+const MENU_OPEN: usize = 1
+@cfg(windows)
+const MENU_PAUSE: usize = 2
+@cfg(windows)
+const MENU_QUIT: usize = 3
+
+@cfg(windows)
+extern "C" fn tray_proc(hwnd: *mut u8, msg: u32, w: usize, l: isize) -> isize {
+    // SAFETY: 既定の窓の手続きに任せる（トレイの知らせは pump がメッセージの待ち行列から直接読む）
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+@cfg(windows)
+pub struct Tray {
+    hwnd: *mut u8
+    paused: bool
+    tip: String
+}
+
+@cfg(windows)
+fn put_u32(b: &mut Vec[u8], off: usize, v: u32) {
+    let mut i = 0usize
+    while i < 4 { b[off + i] = ((v >> ((i as u32) * 8)) & 255u32) as u8; i += 1 }
+}
+@cfg(windows)
+fn put_u64(b: &mut Vec[u8], off: usize, v: u64) {
+    let mut i = 0usize
+    while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+}
+/// UTF-16 の文字列を max 文字（NUL を含む）までの欄に書く
+@cfg(windows)
+fn put_wstr(b: &mut Vec[u8], off: usize, s: &str, max: usize) {
+    let w = fumi.base.ipc.wide(s)
+    let mut i = 0usize
+    while i + 1 < max && i + 1 < w.len() {
+        b[off + i * 2] = (w[i] & 255u16) as u8
+        b[off + i * 2 + 1] = (w[i] >> 8) as u8
+        i += 1
+    }
+    b[off + i * 2] = 0u8
+    b[off + i * 2 + 1] = 0u8
+}
+
+@cfg(windows)
+impl Tray {
+    fn nid(&self, flags: u32) -> Vec[u8] {
+        // NOTIFYICONDATAW：cbSize@0、hWnd@8、uID@16、uFlags@20、uCallbackMessage@24、hIcon@32、szTip[128]@40、
+        // szInfo[256]@304、uTimeout@816、szInfoTitle[64]@820、dwInfoFlags@948
+        let mut b = Vec.repeat_value(0u8, NID_SIZE)
+        put_u32(&mut b, 0, NID_SIZE as u32)
+        put_u64(&mut b, 8, self.hwnd as usize as u64)
+        put_u32(&mut b, 16, 1)
+        put_u32(&mut b, 20, flags)
+        put_u32(&mut b, 24, WM_TRAY)
+        // SAFETY: IDI_APPLICATION（32512）の標準のアイコン
+        let icon = unsafe { LoadIconW(std.ptr.null_mut[u8](), 32512) }
+        put_u64(&mut b, 32, icon as usize as u64)
+        put_wstr(&mut b, 40, self.tip.as_str(), 128)
+        b
+    }
+
+    /// 隠れた窓とトレイのアイコンを作る。トレイがなければ None
+    pub fn create(tip: &str) -> Option[Tray] {
+        let class = fumi.base.ipc.wide("FumiTray")
+        let proc_: extern "C" fn(*mut u8, u32, usize, isize) -> isize = tray_proc
+        // SAFETY: WNDCLASSEXW（80 バイト）を登録し、表示しない窓を作る（トレイの知らせの宛先）。クラス名は登録後も参照されるので漏らす
+        let hwnd = unsafe {
+            let inst = GetModuleHandleW(std.ptr.null[u16]())
+            let mut wc = Vec.repeat_value(0u8, 80)
+            put_u32(&mut wc, 0, 80)
+            put_u64(&mut wc, 8, proc_ as usize as u64)
+            put_u64(&mut wc, 24, inst as usize as u64)
+            let leaked = Box.into_raw(Box.new(class))
+            put_u64(&mut wc, 64, (*leaked).as_ptr() as usize as u64)
+            let _ = RegisterClassExW(wc.as_ptr())
+            CreateWindowExW(0, (*leaked).as_ptr(), fumi.base.ipc.wide("Fumi").as_ptr(), 0, 0, 0, 0, 0,
+                std.ptr.null_mut[u8](), std.ptr.null_mut[u8](), inst, std.ptr.null_mut[u8]())
+        }
+        if hwnd.is_null() { return None }
+        let t = Tray { hwnd: hwnd, paused: false, tip: String.from(tip) }
+        // NIF_MESSAGE | NIF_ICON | NIF_TIP
+        let mut d = t.nid(7)
+        // SAFETY: d は NOTIFYICONDATAW。NIM_ADD（0）
+        let ok = unsafe { Shell_NotifyIconW(0, d.as_mut_ptr()) }
+        if ok == 0 {
+            // SAFETY: 自分の窓
+            unsafe { let _ = DestroyWindow(hwnd) }
+            return None
+        }
+        Some(t)
+    }
+
+    /// 窓のメッセージを処理し、利用者の操作を返す
+    pub fn pump(&mut self) -> Vec[TrayAction] {
+        let mut out = Vec.new()
+        let mut msg = [0u8; 48]
+        // SAFETY: MSG（48 バイト）。message@8、lParam@24。トレイの知らせは lParam の下位 16 ビットにマウスの操作が入る
+        unsafe {
+            while PeekMessageW(&mut msg as *mut u8, self.hwnd, 0, 0, 1) != 0 {
+                let m = (msg[8] as u32) | ((msg[9] as u32) << 8) | ((msg[10] as u32) << 16) | ((msg[11] as u32) << 24)
+                if m == WM_TRAY {
+                    let ev = (msg[24] as u32) | ((msg[25] as u32) << 8)
+                    if ev == WM_LBUTTONDBLCLK || ev == NIN_BALLOONUSERCLICK { out.push(TrayAction.Open) }
+                    else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU { match self.menu() { Some(a) => out.push(a), None => {} } }
+                    continue
+                }
+                let _ = TranslateMessage(&msg as *const u8)
+                let _ = DispatchMessageW(&msg as *const u8)
+            }
+        }
+        out
+    }
+
+    fn menu(&mut self) -> Option[TrayAction] {
+        // SAFETY: 右クリックのメニューを作って表示し、選ばれた項目を返す（TPM_RETURNCMD | TPM_NONOTIFY）。使い終えたら壊す
+        let cmd = unsafe {
+            let m = CreatePopupMenu()
+            if m.is_null() { return None }
+            let _ = AppendMenuW(m, 0, MENU_OPEN, fumi.base.ipc.wide("開く (Open)").as_ptr())
+            let _ = AppendMenuW(m, 0, MENU_PAUSE, fumi.base.ipc.wide(if self.paused { "再開 (Resume)" } else { "一時停止 (Pause)" }).as_ptr())
+            let _ = AppendMenuW(m, 0, MENU_QUIT, fumi.base.ipc.wide("終了 (Quit)").as_ptr())
+            let mut pt = [0u8; 8]
+            let _ = GetCursorPos(&mut pt as *mut u8)
+            let x = (pt[0] as i32) | ((pt[1] as i32) << 8) | ((pt[2] as i32) << 16) | ((pt[3] as i32) << 24)
+            let y = (pt[4] as i32) | ((pt[5] as i32) << 8) | ((pt[6] as i32) << 16) | ((pt[7] as i32) << 24)
+            let _ = SetForegroundWindow(self.hwnd)
+            let c = TrackPopupMenu(m, 384, x, y, 0, self.hwnd, std.ptr.null[u8]())
+            let _ = DestroyMenu(m)
+            c as usize
+        }
+        if cmd == MENU_OPEN { Some(TrayAction.Open) } else if cmd == MENU_PAUSE { Some(TrayAction.TogglePause) } else if cmd == MENU_QUIT { Some(TrayAction.Quit) } else { None }
+    }
+
+    /// 吹出しの通知（Windows 10 以降はトースト）。出せたら true
+    pub fn notify(&mut self, title: &str, body: &str) -> bool {
+        // NIF_INFO（0x10）、NIIF_INFO（1）
+        let mut d = self.nid(16)
+        put_wstr(&mut d, 304, body, 256)
+        put_wstr(&mut d, 820, title, 64)
+        put_u32(&mut d, 948, 1)
+        // SAFETY: d は NOTIFYICONDATAW。NIM_MODIFY（1）
+        unsafe { Shell_NotifyIconW(1, d.as_mut_ptr()) != 0 }
+    }
+
+    /// 一時停止の状態をアイコンの説明に出す
+    pub fn set_paused(&mut self, on: bool) {
+        self.paused = on
+        self.tip = String.from(if on { "Fumi（一時停止中 paused）" } else { "Fumi" })
+        let mut d = self.nid(4)
+        // SAFETY: d は NOTIFYICONDATAW。NIM_MODIFY（1）
+        unsafe { let _ = Shell_NotifyIconW(1, d.as_mut_ptr()) }
+    }
+
+    pub fn remove(&mut self) {
+        let mut d = self.nid(0)
+        // SAFETY: NIM_DELETE（2）と、自分の窓を壊す
+        unsafe {
+            let _ = Shell_NotifyIconW(2, d.as_mut_ptr())
+            let _ = DestroyWindow(self.hwnd)
+        }
+    }
+}
+
+@cfg(windows)
+pub fn packaged() -> bool {
+    let mut len = 0u32
+    // SAFETY: 長さだけを問い合わせる。パッケージの外なら APPMODEL_ERROR_NO_PACKAGE（15700）
+    let r = unsafe { GetCurrentPackageFullName(&mut len as *mut u32, std.ptr.null_mut[u16]()) }
+    r != 15700
+}
+
+/// HKCU\Software\Microsoft\Windows\CurrentVersion\Run の "Fumi" を登録・削除する（MSIX でない配置の自動起動）
+@cfg(windows)
+pub fn set_run_key(on: bool, command: &str) -> bool {
+    let sub = fumi.base.ipc.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    let name = fumi.base.ipc.wide("Fumi")
+    let mut key = 0usize
+    // SAFETY: HKEY_CURRENT_USER（0x80000001）の下のキーを開き（なければ作り）、値を書く・消す。開いたキーは閉じる。KEY_SET_VALUE（2）
+    unsafe {
+        if RegCreateKeyExW(2147483649usize, sub.as_ptr(), 0, std.ptr.null_mut[u16](), 0, 2, std.ptr.null_mut[u8](), &mut key as *mut usize, std.ptr.null_mut[u32]()) != 0 { return false }
+        let r = if on {
+            let v = fumi.base.ipc.wide(command)
+            // REG_SZ（1）。長さは NUL を含むバイト数
+            RegSetValueExW(key, name.as_ptr(), 0, 1, v.as_ptr() as *const u8, (v.len() * 2) as u32)
+        } else {
+            let e = RegDeleteValueW(key, name.as_ptr())
+            // 値がなければ（ERROR_FILE_NOT_FOUND）それでよい
+            if e == 2 { 0 } else { e }
+        }
+        let _ = RegCloseKey(key)
+        r == 0
+    }
+}

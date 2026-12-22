@@ -83,6 +83,8 @@ pub struct Node {
     /// ネットワークの変化の通知（F-W-06）と、まだ処理していない変化の時刻（ミリ秒、0 ならなし）
     pub netlink: i32
     pub net_changed_ms: u64
+    /// 一時停止中（タスクトレイの「一時停止」、F-W-02）：受信・中継・接続をしない
+    pub paused: bool
 }
 
 /// epoll の印：ネットワークの変化（netlink）
@@ -96,7 +98,7 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0 }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
@@ -237,7 +239,7 @@ impl Node {
     fn on_hello(&mut self, conn: u64, hello: Hello) {
         let peer_id = hello.binding.device_list.id_key
         let peer_dev = hello.binding.device_key
-        if peer_id == self.me.id.public { self.net.close(conn); return }
+        if peer_id == self.me.id.public || self.paused { self.net.close(conn); return }
         let outbound = match self.net.conns.get(&conn) { Some(c) => c.outbound, None => return }
         let purpose = match self.purposes.get(&conn) { Some(p) => p.clone(), None => Purpose.Normal }
         let contact = Contact.get(&self.store, &peer_id)
@@ -451,6 +453,7 @@ impl Node {
 
     /// 相手への接続を始める（すでに試行中なら何もしない）
     pub fn dial(&mut self, peer: &Contact) {
+        if self.paused { return }
         let dref = peer.device_ref()
         if self.reachable(&dref) || self.dials.contains_key(&dref) { return }
         let mut conns = Vec.new()
@@ -491,6 +494,7 @@ impl Node {
     // ------------------------------------------------------------ 定期処理
 
     fn tick(&mut self) {
+        if self.paused { self.net.tick(); return }
         if !self.started {
             // 起動時：連絡先へ接続し、預かりの回収と未送信の再送を行う（基本設計書 9.2 の 4）
             self.started = true
@@ -527,6 +531,21 @@ impl Node {
         if t / fumi.session.derive.DAY != self.last_daily {
             self.last_daily = t / fumi.session.derive.DAY
             self.daily()
+        }
+    }
+
+    /// 一時停止・再開（F-W-02）。止めるときは接続をすべて閉じる。再開すると起動時と同じく連絡先へ接続し直す
+    pub fn set_paused(&mut self, on: bool) {
+        if on == self.paused { return }
+        self.paused = on
+        if on {
+            let conns = self.net.authed_conns()
+            for c in conns.iter() { self.net.close(*c) }
+            self.dials.clear()
+            self.say(String.from("[net] 一時停止しました。受信・中継をしません (paused)"))
+        } else {
+            self.started = false
+            self.say(String.from("[net] 再開しました (resumed)"))
         }
     }
 
