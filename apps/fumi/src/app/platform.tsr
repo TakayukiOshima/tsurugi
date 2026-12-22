@@ -21,18 +21,28 @@ pub fn metered_network() -> bool {
 }
 
 /// 受信ファイルに「インターネットから取得」の印（Mark of the Web）を付ける（F-F-04、詳細設計書 10.3 の 4）。
-/// Windows では Zone.Identifier 代替データストリーム（ZoneId=3）を書く。フェーズB の Linux には相当する仕組みがないため何もしない
+/// Windows では Zone.Identifier 代替データストリーム（ZoneId=3）を書く
+@cfg(windows)
 pub fn mark_of_the_web(path: &str) {
-    if std.env.var("WINDIR").is_some() {
-        let _ = std.fs.write(format("{}:Zone.Identifier", path).as_str(), "[ZoneTransfer]\r\nZoneId=3\r\n")
-    }
+    let _ = std.fs.write(format("{}:Zone.Identifier", path).as_str(), "[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
-/// ファイルを既定のアプリで開く（files.open）。Windows は ShellExecuteW、Linux は xdg-open
+/// Linux には相当する仕組みがないため何もしない
+@cfg(not(windows))
+pub fn mark_of_the_web(path: &str) {
+    let _ = path
+}
+
+/// ファイルを既定のアプリで開く（files.open）。Windows はエクスプローラー（関連付けで開く）、Linux は xdg-open
 pub fn open_file(path: &str) -> Result[(), String] {
-    let opener = match std.env.var("FUMI_OPENER") { Some(o) => o, None => String.from("xdg-open") }
+    let opener = match std.env.var("FUMI_OPENER") { Some(o) => o, None => String.from(default_opener()) }
     match std.process.Command.new(opener.as_str()).arg(path).spawn() {
         Ok(_) => Ok(()),
         Err(e) => Err(format("4002 cannot open the file: {}", e)),
     }
 }
+
+@cfg(windows)
+fn default_opener() -> &'static str { "explorer.exe" }
+@cfg(not(windows))
+fn default_opener() -> &'static str { "xdg-open" }

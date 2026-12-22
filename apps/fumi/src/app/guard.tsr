@@ -247,7 +247,7 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
         }
         if !g.locked && g.rpc.is_some() && !autostart_done {
             match g.call("system.config", json.obj()) {
-                Some(c) => { if std.env.var("WINDIR").is_none() && std.env.var("FUMI_NO_AUTOSTART").is_none() { set_autostart(c.str_of("autostart").unwrap_or(String.from("on")).as_str() == "on", exe.as_str(), home) }; autostart_done = true }
+                Some(c) => { if std.target.OS != "windows" && std.env.var("FUMI_NO_AUTOSTART").is_none() { set_autostart(c.str_of("autostart").unwrap_or(String.from("on")).as_str() == "on", exe.as_str(), home) }; autostart_done = true }
                 None => {}
             }
         }

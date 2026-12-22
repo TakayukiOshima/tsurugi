@@ -40,7 +40,10 @@ impl Tcx {
                 self.roots.insert("alloc".into(), root);
             }
             let is_root_pkg = pi as usize + 1 == npkgs;
+            let cfg = crate::cfg::CfgEnv::from_opts(&self.opts);
             for (path, file, mut ast) in files {
+                // @cfg：対象に合わない項目を名前解決の前に取り除く（§3.9）
+                cfg.strip(&mut ast.items, &self.diags);
                 // モジュール階層を作る（ファイルの配置がそのまま階層になる）
                 let mut m = root;
                 for (i, seg) in path.iter().enumerate() {

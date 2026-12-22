@@ -1,0 +1,42 @@
+// 条件付きコンパイル @cfg（§3.12）：対象に合わない項目は名前解決の前に取り除かれ、同じ名前を対象ごとに定義できる
+@cfg(unix)
+fn greeting() -> &'static str { "unix" }
+@cfg(windows)
+fn greeting() -> &'static str { "windows" }
+
+// 偽の側の項目は型検査もされない（存在しない型を使っていても誤りにならない）
+@cfg(os = "plan9")
+fn never(x: NoSuchType) -> NoSuchType { x }
+
+@cfg(any(os = "linux", os = "windows"))
+struct Hosted {}
+
+impl Hosted {
+    @cfg(not(test))
+    fn mode(&self) -> &'static str { "build" }
+    @cfg(test)
+    fn mode(&self) -> &'static str { "test" }
+}
+
+@cfg(all(unix, not(windows)))
+extern "C" {
+    fn getpid() -> i32
+}
+@cfg(windows)
+extern "C" {
+    fn GetCurrentProcessId() -> u32
+}
+
+@cfg(unix)
+fn pid_ok() -> bool { unsafe { getpid() } > 0 }
+@cfg(windows)
+fn pid_ok() -> bool { unsafe { GetCurrentProcessId() } > 0 }
+
+fn main() {
+    // 2つの greeting のうち、対象に合う方だけが残る
+    let g = greeting()
+    println("{}", g == std.target.FAMILY)
+    println("{}", std.target.EXE_SUFFIX.len() == (if std.target.OS == "windows" { 4 } else { 0 }))
+    println("{}", Hosted {}.mode())
+    println("{}", pid_ok())
+}

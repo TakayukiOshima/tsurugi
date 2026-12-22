@@ -1,0 +1,29 @@
+error[E1022]: unknown `@cfg` key `platform` (expected `os`, `arch` or `family`)
+ --> cfg_errors.tsr:1:6
+  |
+1 | @cfg(platform = "windows")
+  |      ^^^^^^^^ 
+  |
+
+error[E1022]: the value in `@cfg` must be a string, as in `os = "windows"`
+ --> cfg_errors.tsr:4:11
+  |
+4 | @cfg(os = 1)
+  |           ^ 
+  |
+
+error[E1022]: `@cfg` takes exactly one predicate; combine several with `all(…)` or `any(…)`
+ --> cfg_errors.tsr:7:1
+  |
+7 | @cfg(unix, windows)
+  | ^^^^^^^^^^^^^^^^^^^ 
+  |
+
+error[E1022]: unknown `@cfg` operator `nope` (expected `not`, `all` or `any`)
+  --> cfg_errors.tsr:10:6
+   |
+10 | @cfg(nope(unix))
+   |      ^^^^ 
+   |
+
+aborting due to 4 previous error(s)

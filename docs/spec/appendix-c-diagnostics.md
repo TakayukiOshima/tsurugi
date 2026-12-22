@@ -51,6 +51,7 @@
 | E1019 | `{ $name }` は非公開です | `{ $name }` is private |  |
 | E1020 | `{ $ty }` のフィールド `{ $name }` は非公開です | field `{ $name }` of `{ $ty }` is private |  |
 | E1021 | 宣言されていないラベル `{ $name }` です | use of undeclared label `{ $name }` |  |
+| E1022 | `@cfg` のキー・述語・演算子・値の書き方が正しくありません（§3.12） | invalid `@cfg` key, predicate, operator or value |  |
 
 ## 型検査・トレイト（E2xxx）
 

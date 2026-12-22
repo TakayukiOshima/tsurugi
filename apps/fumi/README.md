@@ -178,7 +178,7 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 
 ### Windows 版（未実装の部分）
 
-Tsurugi は Windows の x86_64 を対象にコンパイルできるようになりました（`tsr build --target=windows`、言語仕様 §15.3.1。標準ライブラリのファイル・子プロセス・スレッドは Win32 で動く）。ただし Windows に固有の層（下の表）はまだ実装していません。Tsurugi にはコンパイル時の対象 OS の選択（`cfg`）がないため、Windows 版の層は OS ごとの `[native]` の C のコードか、実行時の判定で切り替えることになります。
+Tsurugi は Windows の x86_64 を対象にコンパイルできるようになりました（`tsr build --target=windows`、言語仕様 §15.3.1。標準ライブラリのファイル・子プロセス・スレッドは Win32 で動く）。ただし Windows に固有の層（下の表）はまだ実装していません。OS ごとの層は条件付きコンパイル `@cfg(windows)`・`@cfg(unix)`（言語仕様 §3.12）で切り替えます（パッケージの種類・Mark of the Web・ファイルを開くアプリは対応済み）。
 OS に依らない部分（コア・API・画面・更新の検証）は共通で、次を Windows 版の層として置き換える設計です。
 
 | 部分 | Windows 版 | Linux 版（実装済み） |
@@ -211,6 +211,7 @@ OS に依らない部分（コア・API・画面・更新の検証）は共通�
 Fumi を書く中で見つかった言語・標準ライブラリの不足と不具合は、要件定義書 10 章の方針どおりアプリ側で回避せず、Tsurugi 側で修正しました。
 
 - 構文：`extern "C" fn(…)` の関数ポインタ型
+- 条件付きコンパイル：`@cfg(windows)` などで対象の OS ごとに項目を切り替える（言語仕様 §3.12、`std.target`。`tests/run/cfg_target`）
 - 名前解決：定数の配列への添字 `TABLE[i]` を型引数と取り違えていた（`tests/run/const_array_index`）
 - 型検査：可変長引数（`...`）に渡した関数の名前が関数ポインタにならず、libcurl の書込み関数が渡らなかった（`tests/run/variadic_fn_pointer`）
 - 借用検査：部分的なムーブ、フィールドへの代入後の再利用、複数ブロックにまたがる二段階借用、入れ物の drop が要素の借用を延ばさない
@@ -218,5 +219,5 @@ Fumi を書く中で見つかった言語・標準ライブラリの不足と不
 - std：`std.process`（`Command`・`Child`・`Supervisor`、L-E-06 をプロセス単位で提供。`tests/run/process_supervisor`）、`str.replace`、
   HashMap の無限ループ、`std.fs`、`std.time.SystemTime`、`str.from_utf8`、`sort_by`、配列・タプル（4 要素まで）・Option の Clone/Eq/Ord/Hash/Copy ほか
 
-未解決のまま記録する課題：Windows を対象にしたコンパイル（コンパイル時の対象 OS の選択を含む）、スレッド・非同期（L-C）、値を捕捉するクロージャ、
-`String == &str` の比較、行頭の二項演算子（`&&` で始まる行）が書けない点、`関数名 as fn(…)` の明示的な変換（型注釈による変換はできる）。
+Tsurugi はその後スレッド・async・値を捕捉するクロージャにも対応しました（Fumi の単一スレッドのイベントループの置き換えは今後の課題）。
+未解決のまま記録する課題：`String == &str` の比較、行頭の二項演算子（`&&` で始まる行）が書けない点、`関数名 as fn(…)` の明示的な変換（型注釈による変換はできる）。

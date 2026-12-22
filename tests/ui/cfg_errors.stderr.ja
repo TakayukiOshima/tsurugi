@@ -1,0 +1,29 @@
+error[E1022]: `@cfg` のキー `platform` は使えません（`os`・`arch`・`family` のどれか）
+ --> cfg_errors.tsr:1:6
+  |
+1 | @cfg(platform = "windows")
+  |      ^^^^^^^^ 
+  |
+
+error[E1022]: `@cfg` の値は `os = "windows"` のように文字列で書きます
+ --> cfg_errors.tsr:4:11
+  |
+4 | @cfg(os = 1)
+  |           ^ 
+  |
+
+error[E1022]: `@cfg` には述語を1つだけ書きます。複数の条件は `all(…)` か `any(…)` でまとめます
+ --> cfg_errors.tsr:7:1
+  |
+7 | @cfg(unix, windows)
+  | ^^^^^^^^^^^^^^^^^^^ 
+  |
+
+error[E1022]: `@cfg` の演算子 `nope` は使えません（`not`・`all`・`any` のどれか）
+  --> cfg_errors.tsr:10:6
+   |
+10 | @cfg(nope(unix))
+   |      ^^^^ 
+   |
+
+4 件のエラーのためコンパイルを中止しました

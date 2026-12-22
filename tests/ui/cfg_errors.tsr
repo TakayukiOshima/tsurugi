@@ -1,0 +1,13 @@
+@cfg(platform = "windows")
+fn a() {}
+
+@cfg(os = 1)
+fn b() {}
+
+@cfg(unix, windows)
+fn c() {}
+
+@cfg(nope(unix))
+fn d() {}
+
+fn main() {}

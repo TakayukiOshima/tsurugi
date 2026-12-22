@@ -5246,6 +5246,66 @@ pub fn f32_to_bits(x: f32) -> u32
 pub fn f32_from_bits(b: u32) -> f32
 ```
 
+## `std.target`
+
+出力の対象の性質（§13.9、§3.12）。`@cfg` で対象ごとに1つだけが残る定数で、実行時の分岐にも使える。 定数なので、`if std.target.OS == "windows" { … }` の偽の側はコード生成で取り除かれる。
+
+```tsurugi
+pub const OS: &str = "linux"
+```
+OS：`"linux"`、`"windows"`、`"none"`（フリースタンディング）、`"uefi"`
+
+```tsurugi
+pub const OS: &str = "windows"
+```
+
+```tsurugi
+pub const OS: &str = "none"
+```
+
+```tsurugi
+pub const OS: &str = "uefi"
+```
+
+```tsurugi
+pub const OS: &str = "unknown"
+```
+
+```tsurugi
+pub const FAMILY: &str = "unix"
+```
+OS の系統：`"unix"`、`"windows"`、`"none"`
+
+```tsurugi
+pub const FAMILY: &str = "windows"
+```
+
+```tsurugi
+pub const FAMILY: &str = "none"
+```
+
+```tsurugi
+pub const ARCH: &str = "x86_64"
+```
+アーキテクチャ：`"x86_64"`、`"aarch64"`、`"riscv64"`
+
+```tsurugi
+pub const ARCH: &str = "aarch64"
+```
+
+```tsurugi
+pub const ARCH: &str = "riscv64"
+```
+
+```tsurugi
+pub const EXE_SUFFIX: &str = ".exe"
+```
+実行ファイルの名前の末尾（Windows は `".exe"`）
+
+```tsurugi
+pub const EXE_SUFFIX: &str = ""
+```
+
 ## `std.task`
 
 非同期処理と構造化並行性（§7.13、L-C・L-E-06）  - `Future[T]`：まだ終わっていない計算。`async fn` の戻り値と `async { … }` の値はこの型になる。 `poll` で少しずつ進め、値が出たら `Some` を返す。`.await`（`async` の中）は、待つ Future が まだ終わっていなければ自分も中断して呼出し元に制御を返し、次の poll で続きから再開する - `async` の本体は処理系が状態機械に変換する（中断点をまたぐ局所変数はヒープ上のフレームに置く）。 そのため 1つのスレッドの上で多数のタスクを切り替えて実行できる（`run_all`・`join_local`・`Executor`）。 中断中の Future を drop すると、中断点で生きていた局所変数（待っていた Future を含む）も drop される - `Waker`：待っているものが進んだときにタスクを起こす。`waker(cx)` で受け取り、別のスレッドからでも `wake()` を呼べる。待つ側（`block_on`・`Executor`）は、起こされるか期限が来るまで眠る - `Borrowed['a, T]`：借用を引数に取る `async fn` が返す Future。借用した値より長く生きられない - `sleep(ms)`・`yield_now()`：スレッドを止めずに待つ Future - `spawn(fut)`：Future を新しいスレッドで今すぐ実行し始め、`Task[T]` を返す。`.await`・`join()` で終了を待つ - `join(a, b)`・`join_all(fs)`：複数の Future を別々のスレッドで並行に実行して、すべての値を待つ Future を作る - `CancelToken`：協調的な取消しの合図。親を取り消すと子も取り消された状態になる - `TaskGroup[T, E]`：構造化並行性。起動したタスクはグループより長く生き残らない。 1つが Err を返すと残りに取消しを合図し、すべての終了を待ってから最初の Err を返す - `Supervisor[E]`：スレッド単位の監督（L-E-06）。子が Err を返したら、期間内の再起動回数の上限まで再起動する  `.await` で中断できるのは `async` の本体の中だけである。同期的な関数から待つ `wait()`・`block_on` は、 終わるまで現在のスレッドで poll を繰り返す（起こされるまで眠る。起こす手段のないものを待つときは短く眠る）。 パニックはプロセス全体を終えるので（§9.5）、監督・取消しの対象になるのは Err で戻ったタスクだけである。
@@ -5574,7 +5634,7 @@ pub struct Supervisor[E]
 
 ## `std.testing`
 
-プロパティベーステスト（T-09、§15.5.2）  `@property` を付けた関数は、引数をランダムに作って何度も（既定 100 回）呼ばれるテストになる。 戻り値は `bool`・`()`・`Result[T, E]` のどれか（`Testable`）。偽・`Err`・パニックを失敗とみなし、 失敗した入力を縮めて（`Arbitrary.shrink`）最小の反例を表示する。  ```tsurugi use std.testing.Gen let mut g = Gen.new(7) let x = g.below(10) assert(x < 10) ```  - `Gen`：乱数（SplitMix64）と大きさの目安。シードが同じなら同じ値の列を作る - `Arbitrary`：値の作り方（`arbitrary`）と縮め方（`shrink`）。整数・bool・char・f64・String・Vec・Option・組に実装済み - `forall_with`：作り方・縮め方を関数で渡す汎用の検査  各ケースは子プロセス（fork）で実行するので、プロパティの中のパニック（`assert_eq` など）も失敗として扱い、縮められる。 環境変数 `TSR_PROPTEST_SEED` でシードを、`TSR_PROPTEST_CASES` でケース数を変えられる。シードの既定はテスト名から決まる（再現可能）。
+プロパティベーステスト（T-09、§15.5.2）  `@property` を付けた関数は、引数をランダムに作って何度も（既定 100 回）呼ばれるテストになる。 戻り値は `bool`・`()`・`Result[T, E]` のどれか（`Testable`）。偽・`Err`・パニックを失敗とみなし、 失敗した入力を縮めて（`Arbitrary.shrink`）最小の反例を表示する。  ```tsurugi use std.testing.Gen let mut g = Gen.new(7) let x = g.below(10) assert(x < 10) ```  - `Gen`：乱数（SplitMix64）と大きさの目安。シードが同じなら同じ値の列を作る - `Arbitrary`：値の作り方（`arbitrary`）と縮め方（`shrink`）。整数・bool・char・f64・String・Vec・Option・組に実装済み - `forall_with`：作り方・縮め方を関数で渡す汎用の検査  各ケースは子プロセス（fork）で実行するので、プロパティの中のパニック（`assert_eq` など）も失敗として扱い、縮められる。 fork のない環境（Windows）では、同じテストの実行ファイルを子として起動し、子はシードから同じ値を作り直して調べる （環境変数 `TSR_PROPTEST_NOFORK` を設定すると Linux でもこの方式になる）。 環境変数 `TSR_PROPTEST_SEED` でシードを、`TSR_PROPTEST_CASES` でケース数を変えられる。シードの既定はテスト名から決まる（再現可能）。
 
 ```tsurugi
 pub struct Gen

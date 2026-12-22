@@ -1641,6 +1641,7 @@ impl<'a> Interp<'a> {
                 8,
             ),
             "tsr_getpid" => Bytes::from_u128(std::process::id() as u128, 8),
+            "getpid" => Bytes::from_u128(std::process::id() as u128, 4),
             "tsr_spawn" => {
                 let p = args[0].ptr(0);
                 let n = args[1].to_u128() as u64;

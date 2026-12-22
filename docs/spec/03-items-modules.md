@@ -32,7 +32,8 @@ fn main() {
 |---|---|---|
 | `@derive(T, …)` | 構造体・列挙型 | トレイトの実装を生成する（§8.8） |
 | `@repr(C)` | 構造体・列挙型 | C と同じデータ配置（§15.1） |
-| `@test` | 関数 | テスト関数（`tsr test`、§15.5） |
+| `@test` | 関数 | テスト関数（`tsr test`、§15.5）。`@cfg(test)` を伴い、`tsr test` 以外のビルドには含めない（§3.12） |
+| `@cfg(述語)` | 項目、impl・トレイト・extern ブロックの中の項目 | 条件付きコンパイル（§3.12） |
 | `@should_panic` | `@test` の関数 | パニックすれば成功とする（§15.5.1） |
 | `@property` / `@property(cases = N)` | 関数 | プロパティベーステスト（§15.5.2） |
 | `@bench` | 関数 | ベンチマーク関数（`tsr bench`） |
@@ -224,3 +225,39 @@ fn main() {
 ## 3.11 プログラムの開始点
 
 実行ファイルのルートモジュールには `main` 関数が必要である。`main` は引数を取らず、`()` または `Result[(), E]`（`E: Debug`）を返す（§9.6）。コマンドライン引数は `std.env.args()` で取得する。
+
+## 3.12 条件付きコンパイル（@cfg）
+
+`@cfg(述語)` を付けた項目は、述語が出力の対象（§15.3）について真のときだけプログラムに含まれる。偽の項目は構文解析の直後、名前解決の前に取り除くので、名前解決・型検査・借用検査・コード生成のどれにも現れない（存在しない型を使っていても誤りにならない）。同じ名前の項目を、条件が重ならないように対象ごとに定義できる。
+
+付けられる場所は、モジュールの項目（関数・構造体・列挙型・トレイト・impl・定数・static・型別名・use・extern ブロック）と、impl・トレイト・extern ブロックの中の項目である。
+
+| 述語 | 真になるとき |
+|---|---|
+| `os = "linux"`・`"windows"`・`"none"`・`"uefi"` | 対象の OS（`none` はフリースタンディング） |
+| `arch = "x86_64"`・`"aarch64"`・`"riscv64"` | 対象のアーキテクチャ |
+| `family = "unix"`・`"windows"`・`"none"` | OS の系統。`unix`・`windows` は `family = "unix"`・`family = "windows"` の短縮形 |
+| `test` | `tsr test` のビルド |
+| `not(p)`・`all(p, …)`・`any(p, …)` | 否定・すべて真（空なら真）・どれか真（空なら偽） |
+
+`@cfg` には述語を1つだけ書く（複数の条件は `all` か `any` でまとめる）。項目に `@cfg` を複数付けると、すべてが真のときだけ含める。知らないキー・述語・演算子、文字列でない値は E1022 とする。
+
+`@test`・`@bench`・`@property` の関数は `@cfg(test)` を伴う（`tsr test` 以外のビルドでは型検査もしない）。試験だけで使う補助は `@cfg(test)` を付けて書く。
+
+```tsurugi
+@cfg(unix)
+fn line_end() -> &'static str { "\n" }
+@cfg(windows)
+fn line_end() -> &'static str { "\r\n" }
+
+@cfg(windows)
+extern "C" {
+    fn GetCurrentProcessId() -> u32
+}
+
+fn main() {
+    assert(line_end().len() == if std.target.OS == "windows" { 2 } else { 1 })
+}
+```
+
+対象の性質は定数 `std.target.OS`・`FAMILY`・`ARCH`・`EXE_SUFFIX`（§13.9）でも参照できる。定数なので、`if std.target.OS == "windows" { … }` のように実行時の分岐で書いた場合も偽の側は最適化で取り除かれるが、両方の側が型検査を通る必要がある。対象ごとにしか存在しない関数・型を使うときは `@cfg` を使う。

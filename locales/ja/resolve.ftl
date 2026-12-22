@@ -29,3 +29,10 @@ internal-missing-lang = 内部エラー: 標準ライブラリに `{ $name }` �
 driver-cannot-read = `{ $path }` を読み込めません
 resolve-undeclared-label = 宣言されていないラベル `{ $name }` です
     .note = ラベルは囲んでいる `loop`・`while`・`for` に付けた名前です（例：`'outer: loop { ... break 'outer }`）。クロージャの中から外側のラベルは指せません
+resolve-cfg-key = `@cfg` のキー `{ $name }` は使えません（`os`・`arch`・`family` のどれか）
+resolve-cfg-value = `@cfg` の値は `os = "windows"` のように文字列で書きます
+resolve-cfg-predicate = `@cfg` の述語 `{ $name }` は使えません（`unix`・`windows`・`test`・`キー = "値"`・`not`・`all`・`any` のどれか）
+resolve-cfg-not = `@cfg` の `not` には述語を1つだけ書きます
+resolve-cfg-operator = `@cfg` の演算子 `{ $name }` は使えません（`not`・`all`・`any` のどれか）
+resolve-cfg-expected = `@cfg` には `os = "windows"` のような述語を書きます
+resolve-cfg-arity = `@cfg` には述語を1つだけ書きます。複数の条件は `all(…)` か `any(…)` でまとめます

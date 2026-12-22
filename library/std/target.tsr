@@ -1,0 +1,36 @@
+//! 出力の対象の性質（§13.9、§3.12）。`@cfg` で対象ごとに1つだけが残る定数で、実行時の分岐にも使える。
+//! 定数なので、`if std.target.OS == "windows" { … }` の偽の側はコード生成で取り除かれる。
+
+/// OS：`"linux"`、`"windows"`、`"none"`（フリースタンディング）、`"uefi"`
+@cfg(os = "linux")
+pub const OS: &str = "linux"
+@cfg(os = "windows")
+pub const OS: &str = "windows"
+@cfg(os = "none")
+pub const OS: &str = "none"
+@cfg(os = "uefi")
+pub const OS: &str = "uefi"
+@cfg(not(any(os = "linux", os = "windows", os = "none", os = "uefi")))
+pub const OS: &str = "unknown"
+
+/// OS の系統：`"unix"`、`"windows"`、`"none"`
+@cfg(family = "unix")
+pub const FAMILY: &str = "unix"
+@cfg(family = "windows")
+pub const FAMILY: &str = "windows"
+@cfg(family = "none")
+pub const FAMILY: &str = "none"
+
+/// アーキテクチャ：`"x86_64"`、`"aarch64"`、`"riscv64"`
+@cfg(arch = "x86_64")
+pub const ARCH: &str = "x86_64"
+@cfg(arch = "aarch64")
+pub const ARCH: &str = "aarch64"
+@cfg(arch = "riscv64")
+pub const ARCH: &str = "riscv64"
+
+/// 実行ファイルの名前の末尾（Windows は `".exe"`）
+@cfg(windows)
+pub const EXE_SUFFIX: &str = ".exe"
+@cfg(not(windows))
+pub const EXE_SUFFIX: &str = ""

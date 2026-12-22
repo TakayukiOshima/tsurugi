@@ -29,3 +29,10 @@ internal-missing-lang = internal error: the standard library does not define `{ 
 driver-cannot-read = cannot read `{ $path }`
 resolve-undeclared-label = use of undeclared label `{ $name }`
     .note = labels name an enclosing `loop`, `while` or `for` (for example `'outer: loop { ... break 'outer }`); a closure cannot refer to labels outside it
+resolve-cfg-key = unknown `@cfg` key `{ $name }` (expected `os`, `arch` or `family`)
+resolve-cfg-value = the value in `@cfg` must be a string, as in `os = "windows"`
+resolve-cfg-predicate = unknown `@cfg` predicate `{ $name }` (expected `unix`, `windows`, `test`, `key = "value"`, `not`, `all` or `any`)
+resolve-cfg-not = `not` in `@cfg` takes exactly one predicate
+resolve-cfg-operator = unknown `@cfg` operator `{ $name }` (expected `not`, `all` or `any`)
+resolve-cfg-expected = expected a `@cfg` predicate such as `os = "windows"`
+resolve-cfg-arity = `@cfg` takes exactly one predicate; combine several with `all(…)` or `any(…)`
