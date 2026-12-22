@@ -532,7 +532,7 @@ impl Node {
 
     pub fn status_json(&self) -> Json {
         let nat = match &self.portmap.external { Some(a) => json.obj().with("external", Json.Str(a.clone())).with("method", Json.Str(self.portmap.method.clone())), None => Json.Null }
-        json.obj().with("online", Json.Bool(true)).with("port", json.int(self.net.port as i64)).with("direct", json.int(self.direct.len() as i64))
+        json.obj().with("online", Json.Bool(!self.paused)).with("paused", Json.Bool(self.paused)).with("port", json.int(self.net.port as i64)).with("direct", json.int(self.direct.len() as i64))
             .with("relayed", json.int(self.routes.len() as i64)).with("relaying", json.int(self.relays.len() as i64))
             .with("dht_nodes", json.int(self.dht.node_count() as i64)).with("reachable", Json.Bool(self.dht.reachable))
             .with("relay_month_bytes", json.int(self.relay_month_bytes() as i64)).with("nat", nat)
@@ -604,6 +604,10 @@ impl Node {
             return Ok(json.obj().with("version", json.s(fumi.app.platform.VERSION)).with("pid", json.int(fumi.base.sys.pid() as i64)))
         }
         if m == "system.shutdown" { self.quit = true; return Ok(json.obj()) }
+        if m == "system.pause" {
+            match p.bool_of("paused") { Some(v) => self.set_paused(v), None => {} }
+            return Ok(json.obj().with("paused", Json.Bool(self.paused)))
+        }
         if m == "system.config" {
             return Ok(json.obj().with("autostart", Json.Str(self.store.setting("autostart"))).with("notify_preview", Json.Str(self.store.setting("notify.preview")))
                 .with("lang", Json.Str(self.store.setting("lang"))))

@@ -82,7 +82,7 @@ fumi --home ~/.fumi2 init --name alice --restore   # 復旧フレーズから同
 | 連絡先 | `contacts.list` `contacts.invite.create`（`qr_png`）`contacts.invite.accept` `contacts.safetyNumber`（`qr_png`）`contacts.setVerified` `contacts.block` `contacts.rename` `contacts.nearby` |
 | グループ | `groups.create` `groups.add` `groups.remove` `groups.leave` `groups.setAdmin` `groups.rename` `groups.list` |
 | 設定・安全 | `settings.get` `settings.set` `security.reauth` `security.showRecoveryPhrase`（60 秒・1回限りの再認証の印が要る）`security.setPassphrase` `security.unlock` `backup.export` `backup.import` `backup.contacts` `identity.recreate` `me.get` `status.get` |
-| 監視プロセス | `system.ping` `system.status` `system.config` `system.shutdown` `update.status` `update.offer` `update.checked` `update.manifest` `update.approve` `update.applied` |
+| 監視プロセス | `system.ping` `system.status` `system.config` `system.pause` `system.shutdown` `update.status` `update.offer` `update.checked` `update.manifest` `update.approve` `update.applied` |
 
 イベント（13.3）：`message.received` `message.status` `message.updated` `typing` `contact.keyChanged` `connection.status` `file.progress` `update.available`（と `update.approved`）。
 監視プロセスへは通知に使うものだけを送り、「通知に本文を出す」がオフなら本文を除きます。
@@ -171,14 +171,14 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 | ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`、Windows では DPAPI で包んだ `dbkey.bin`。どちらも任意のパスフレーズ（Argon2id）と組み合わせられる。再認証は Windows Hello・パスフレーズ・（どちらもなければ）画面での確認 |
 | 連絡先 F-C-01〜05 | 実装（招待と QR の表示・画像やカメラからの読取り、近くの端末からの追加、安全番号と QR、鍵の変化の警告、1 日の招待上限） |
 | 画面 F-U-01〜05 | 実装（会話一覧・会話・連絡先・グループ設定・アプリ設定・招待、ライト／ダーク（OS に追従）、日本語・英語、キーボード操作と ARIA、接続状態の表示） |
-| OS 連携 F-W-01〜06 | Linux 版で実装（Windows 版はコア・監視プロセスまで。下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイは Windows 版 |
+| OS 連携 F-W-01〜06 | 実装（Windows 版はネットワークの変化の検出を除く。下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイ（Windows）。一時停止は API の `system.pause` |
 | 更新 N-U-01〜07 | 実装（上記）。N-U-03 の MSIX のコード署名の検証と N-U-07 の winget は Windows 版（マニフェストの雛形は `packaging/`） |
 | エラー・ログ 14章 | 14.2 のエラーコードを API の応答に使う。ログは `<home>/logs/fumi.log`（10MB×5 世代、時刻・種類・コードだけ） |
 | セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験。N-S-08 は フェーズD |
 
 ### Windows 版
 
-**コア（`fumi.exe run`）・監視プロセス（`fumi.exe guard`）・画面（`fumi.exe ui`、WebView2）・`fumi.exe rpc` は Windows 向けに組み立てて動きます。**
+**コア（`fumi.exe run`）・監視プロセス（`fumi.exe guard`、タスクトレイ・通知・自動起動）・画面（`fumi.exe ui`、WebView2）・`fumi.exe rpc` は Windows 向けに組み立てて動きます。**
 Linux 上で mingw-w64 によりクロスコンパイルし、wine で Linux 版との相互接続（招待・QUIC の直接接続・E2E 暗号化メッセージ・到達確認・ファイル）を
 e2e の `windows` シナリオで確かめています。OS ごとの層は条件付きコンパイル `@cfg(windows)`・`@cfg(unix)`（Tsurugi 言語仕様 §3.12）で切り替えます。
 
@@ -198,7 +198,7 @@ python3 tests/e2e.py windows            # wine で Windows 版と Linux 版を�
 | パッケージの種類・Mark of the Web・ファイルを開く | `@cfg(windows)`（Zone.Identifier、エクスプローラー） | 実装 |
 | 画面の窓 | `fumi.exe ui`：Win32 の窓に WebView2 を埋め込み、`fumi ui` と同じ橋渡し（127.0.0.1・起動ごとの印・CSP）の画面を開く。開発者ツール・既定の右クリックメニュー・状態バーは切る。WebView2 の実行環境がない・窓を作れないときは既定のブラウザで開く | 実装（wine では窓の作成と WebView2Loader の読込み、実行環境がないときのブラウザへの切替えと橋渡しを確かめた。実機の WebView2 での表示は未確認） |
 | DB の鍵・再認証 | DPAPI（`dbkey.bin` を CryptProtectData で包む。古い形式は最初に読んだときに包み直す）、Windows Hello（WinRT の UserConsentVerifier を COM で呼ぶ。`security.reauth {windows_hello: true, hwnd?}`） | 実装（wine では DPAPI と「Hello が使えないときの代わりの確認」を確かめた。実機の Hello の確認画面は未確認） |
-| 通知・トレイ・自動起動 | トースト、Shell_NotifyIcon、MSIX の StartupTask | 未実装（監視プロセスはコアの起動・再起動・更新の確認まで動く） |
+| 通知・トレイ・自動起動 | タスクトレイ（Shell_NotifyIconW。右クリックで「開く・一時停止／再開・終了」、ダブルクリックで開く）、通知はトレイのアイコンの吹出し（Windows 10 以降はトースト。押すと画面を開く）、自動起動は MSIX では StartupTask、MSIX でない配置では HKCU の Run キー | 実装（wine ではトレイのアイコンの追加・Run キーの登録・通知・一時停止と再開・終了を確かめた。実機のトーストの見た目とメニューの操作は未確認） |
 | ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | 未実装 |
 | 更新の適用 | PackageManager.AddPackageAsync（MSIX のコード署名を検証） | 未実装 |
 | 標準入力のコマンド | — | Windows 版は `--headless` と同じ（操作は JSON-RPC） |
@@ -218,11 +218,12 @@ wine 9.0 は Windows のポート予約（`SIO_ACQUIRE_PORT_RESERVATION`）を�
 7. **HKDF**：libsodium 1.0.18 の HMAC から RFC 5869 どおりに組み立てています。
 8. **Windows の受信の DSCP**：msquic の大域の設定 `QUIC_PARAM_GLOBAL_DATAPATH_DSCP_RECV_ENABLED` を有効にして、ECN を `IP_RECVTOS`・`IPV6_RECVTCLASS` で受け取ります（`IP_ECN`・`IPV6_ECN` を持たない古い Windows と wine でも待ち受けられる）。
 9. **Windows の画面と中継**：設計では fumi-ui.exe が WebView2 の postMessage を名前付きパイプへ中継するとしていましたが、Linux 版と同じ橋渡し（127.0.0.1 の HTTP・起動ごとの印・Host の検査・CSP）を WebView2 に開かせ、画面のコードと中継を両 OS で 1 つにしました（`fumi.exe ui` が窓と橋渡しを 1 つのスレッドで動かす）。`WebViewTransport` は postMessage で中継する将来の形のために残しています。
-10. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
+10. **Windows の通知**：設計の ToastNotificationManager ではなく、タスクトレイのアイコンの吹出し（Shell_NotifyIconW の NIF_INFO）を使います。Windows 10 以降はトーストとして表示され、MSIX でない配置でもアプリ ID（AUMID）の登録が要りません。
+11. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
    取得は監視プロセスが行い、検証と記録はコアが行います（監視プロセスも適用前に検証し直します）。
-11. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
-12. **鍵の掛かったプロファイル**：DB の鍵の元は、Windows では DPAPI により利用者のログオンで、Linux では 0600 のファイルで守るので、通常は起動時に何も入力しません。パスフレーズを設定したプロファイルは、どちらの OS でもパスフレーズを画面から `security.unlock` で渡すまで DB を開きません（Windows Hello は起動時の解除ではなく、復旧フレーズの表示などの再認証に使います）。
-13. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
+12. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
+13. **鍵の掛かったプロファイル**：DB の鍵の元は、Windows では DPAPI により利用者のログオンで、Linux では 0600 のファイルで守るので、通常は起動時に何も入力しません。パスフレーズを設定したプロファイルは、どちらの OS でもパスフレーズを画面から `security.unlock` で渡すまで DB を開きません（Windows Hello は起動時の解除ではなく、復旧フレーズの表示などの再認証に使います）。
+14. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
 
 ## Tsurugi への還元
 
