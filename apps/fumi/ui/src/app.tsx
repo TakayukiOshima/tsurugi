@@ -559,7 +559,7 @@ function GroupInfo({ rpc, g, contacts, onChanged, onError }: { rpc: Transport; g
   );
 }
 
-function Reauth({ rpc, hasPass, onToken, onError }: { rpc: Transport; hasPass: boolean; onToken: (t: string) => void; onError: (e: any) => void }) {
+function Reauth({ rpc, hasPass, hello, onToken, onError }: { rpc: Transport; hasPass: boolean; hello?: boolean; onToken: (t: string) => void; onError: (e: any) => void }) {
   const [p, setP] = useState("");
   return (
     <form onSubmit={async (e) => {
@@ -567,8 +567,13 @@ function Reauth({ rpc, hasPass, onToken, onError }: { rpc: Transport; hasPass: b
       try { const r = await rpc.call("security.reauth", hasPass ? { passphrase: p } : { confirm: true }); onToken(r.reauth_token); } catch (x) { onError(x); }
     }}>
       <h3>{t("reauth-title")}</h3>
+      {hello && (
+        <button type="button" onClick={async () => {
+          try { const r = await rpc.call("security.reauth", { windows_hello: true }); onToken(r.reauth_token); } catch (x) { onError(x); }
+        }} data-testid="reauth-hello">{t("reauth-hello")}</button>
+      )}
       {hasPass && <input type="password" value={p} onInput={(e) => setP((e.target as HTMLInputElement).value)} data-testid="reauth-pass" />}
-      <button type="submit" data-testid="reauth-confirm">{t("reauth-confirm")}</button>
+      {(hasPass || !hello) && <button type="submit" data-testid="reauth-confirm">{t("reauth-confirm")}</button>}
     </form>
   );
 }
@@ -580,6 +585,7 @@ function Settings({ rpc, me, onError, onToast, openModal }: { rpc: Transport; me
   const [path, setPath] = useState("");
   const [bpass, setBpass] = useState("");
   const [hasPass, setHasPass] = useState<boolean>(!!me?.passphrase);
+  const hello = me?.windows_hello === "available";
   useEffect(() => {
     Promise.all([...SETTINGS.map(([k]) => k), "lang"].map((k) => rpc.call("settings.get", { key: k }))).then((rs) => {
       const v: Record<string, string> = {};
@@ -592,7 +598,7 @@ function Settings({ rpc, me, onError, onToast, openModal }: { rpc: Transport; me
     try { await rpc.call("settings.set", { key: k, value: v }); setVals({ ...vals, [k]: v }); if (k === "lang") { setLang(v); onToast(v); } } catch (e) { onError(e); }
   };
   function showPhrase() {
-    openModal(<Reauth rpc={rpc} hasPass={hasPass} onError={onError} onToken={async (tok) => {
+    openModal(<Reauth rpc={rpc} hasPass={hasPass} hello={hello} onError={onError} onToken={async (tok) => {
       try {
         const r = await rpc.call("security.showRecoveryPhrase", { reauth_token: tok });
         openModal(<div><p class="warn">{t("phrase-help")}</p><ol class="phrase" data-testid="phrase">{r.words.map((w: string) => <li>{w}</li>)}</ol></div>);
@@ -607,7 +613,7 @@ function Settings({ rpc, me, onError, onToast, openModal }: { rpc: Transport; me
       openModal(null);
       onToast("OK");
     } catch (e) {
-      if (e instanceof RpcError && e.code === 3003) openModal(<Reauth rpc={rpc} hasPass={hasPass} onError={onError} onToken={(tk) => setPassphrase(tk)} />);
+      if (e instanceof RpcError && e.code === 3003) openModal(<Reauth rpc={rpc} hasPass={hasPass} hello={hello} onError={onError} onToken={(tk) => setPassphrase(tk)} />);
       else onError(e);
     }
   }

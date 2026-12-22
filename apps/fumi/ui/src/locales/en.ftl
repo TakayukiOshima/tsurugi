@@ -69,6 +69,7 @@ passphrase-placeholder = 8 characters or more
 phrase-show = Show recovery phrase
 phrase-help = Used to restore your ID and contacts if you lose this device. Never show it to anyone.
 reauth-title = Confirm it's you
+reauth-hello = Confirm with Windows Hello
 reauth-confirm = Confirm
 backup = Backup
 backup-export = Export

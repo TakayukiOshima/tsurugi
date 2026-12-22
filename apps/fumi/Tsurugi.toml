@@ -18,5 +18,5 @@ link = [":libmsquic.so.2"]
 
 # Windows 版：tools/build-winlibs.sh が winlibs/ に置く静的ライブラリと msquic の取込みライブラリ
 [native.windows]
-link = ["msquic", "z", "ws2_32", "iphlpapi", "crypt32", "bcrypt", "advapi32", "secur32", "wldap32", "normaliz", "user32", "gdi32"]
+link = ["msquic", "z", "runtimeobject", "ws2_32", "iphlpapi", "crypt32", "bcrypt", "advapi32", "secur32", "wldap32", "normaliz", "user32", "gdi32"]
 search = ["winlibs/lib"]

@@ -797,17 +797,33 @@ class WinPeer:
 
 def scenario_windows(base):
     """Windows 版のコア（mingw-w64 で組み立て、wine で実行）と Linux 版の相互接続：名前付きパイプの JSON-RPC、
+    DPAPI で包んだ DB の鍵（古い形式からの移行）、Windows Hello が使えないときの再認証、
     招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、正常終了"""
     if shutil.which("wine") is None or not os.path.exists(WIN_EXE):
         print("skip windows: build with `tsr build --target=windows` (tools/build-winlibs.sh) and install wine")
         return
     subprocess.run(["wineserver", "-k"], capture_output=True)
     shutil.copy(os.path.join(ROOT, "winlibs", "bin", "msquic.dll"), os.path.dirname(WIN_EXE))
-    a = WinPeer("winalice", base); a.init(); a.start()
+    a = WinPeer("winalice", base)
+    # 古い版の dbkey.bin（包んでいない 32 バイト）は、最初に読んだときに DPAPI で包み直す
+    os.makedirs(a.unix_home)
+    with open(os.path.join(a.unix_home, "dbkey.bin"), "wb") as f:
+        f.write(os.urandom(32))
+    a.init()
+    raw = open(os.path.join(a.unix_home, "dbkey.bin"), "rb").read()
+    assert raw.startswith(b"FUMIDP1\0") and len(raw) > 100, raw[:16]
+    a.start()
     b = Peer("linbob", base, {"FUMI_DOWNLOADS": os.path.join(base, "dl")}); b.init(); b.start()
     try:
         me = a.rpc("me.get")
         assert me["name"] == "winalice", me
+        # Windows Hello（wine には生体認証の機器がない）：使えないときは確認で再認証する
+        assert me["windows_hello"] == "device_not_present", me
+        r = a.run("rpc", "security.reauth", json.dumps({"windows_hello": True}), timeout=60)
+        assert r.returncode != 0 and "3003" in r.stderr + r.stdout, r.stdout + r.stderr
+        tok = a.rpc("security.reauth", {"confirm": True})["reauth_token"]
+        words = a.rpc("security.showRecoveryPhrase", {"reauth_token": tok})["words"]
+        assert len(words) == 24
         inv = a.rpc("contacts.invite.create", {"expires_sec": 3600})
         b.send(f"/accept {inv['code']}")
         b.wait(r"\[conn\] winalice direct", 60)

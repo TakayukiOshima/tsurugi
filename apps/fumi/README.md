@@ -168,7 +168,7 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 | ピア発見 F-D-01〜05 | 実装（Kademlia と待ち合わせキー、mDNS（ID を載せない）、招待のアドレス・手入力・既知ピア表） |
 | 接続 F-N-01〜10 | 実装（QUIC＋証明書の紐付け、IPv4・IPv6 の直接接続、UPnP-IGD・PCP・NAT-PMP、穴あけの仲介、連絡先のための中継と上限・表示、電源・従量制による中継の制限） |
 | 預かり配送 F-O-01〜05 | 実装 |
-| ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`＋任意のパスフレーズ（Windows は DPAPI） |
+| ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`、Windows では DPAPI で包んだ `dbkey.bin`。どちらも任意のパスフレーズ（Argon2id）と組み合わせられる。再認証は Windows Hello・パスフレーズ・（どちらもなければ）画面での確認 |
 | 連絡先 F-C-01〜05 | 実装（招待と QR の表示・画像やカメラからの読取り、近くの端末からの追加、安全番号と QR、鍵の変化の警告、1 日の招待上限） |
 | 画面 F-U-01〜05 | 実装（会話一覧・会話・連絡先・グループ設定・アプリ設定・招待、ライト／ダーク（OS に追従）、日本語・英語、キーボード操作と ARIA、接続状態の表示） |
 | OS 連携 F-W-01〜06 | Linux 版で実装（Windows 版はコア・監視プロセスまで。下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイは Windows 版 |
@@ -197,7 +197,7 @@ python3 tests/e2e.py windows            # wine で Windows 版と Linux 版を�
 | 自分のアドレス | 外への経路で使うアドレス（UDP の connect と getsockname） | 実装 |
 | パッケージの種類・Mark of the Web・ファイルを開く | `@cfg(windows)`（Zone.Identifier、エクスプローラー） | 実装 |
 | 画面の窓 | fumi-ui.exe（WebView2。`ui/src/transport.ts` の `WebViewTransport` が postMessage で中継） | 未実装（WebView2 の COM の組込みが要る） |
-| DB の鍵・再認証 | DPAPI、Windows Hello（UserConsentVerifier） | 未実装（今は Linux と同じ 0600 相当の `dbkey.bin`＋パスフレーズ） |
+| DB の鍵・再認証 | DPAPI（`dbkey.bin` を CryptProtectData で包む。古い形式は最初に読んだときに包み直す）、Windows Hello（WinRT の UserConsentVerifier を COM で呼ぶ。`security.reauth {windows_hello: true, hwnd?}`） | 実装（wine では DPAPI と「Hello が使えないときの代わりの確認」を確かめた。実機の Hello の確認画面は未確認） |
 | 通知・トレイ・自動起動 | トースト、Shell_NotifyIcon、MSIX の StartupTask | 未実装（監視プロセスはコアの起動・再起動・更新の確認まで動く） |
 | ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | 未実装 |
 | 更新の適用 | PackageManager.AddPackageAsync（MSIX のコード署名を検証） | 未実装 |
@@ -220,7 +220,7 @@ wine 9.0 は Windows のポート予約（`SIO_ACQUIRE_PORT_RESERVATION`）を�
 9. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
    取得は監視プロセスが行い、検証と記録はコアが行います（監視プロセスも適用前に検証し直します）。
 10. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
-11. **鍵の掛かったプロファイル**：Windows では DPAPI と Windows Hello で起動時の解除を行いますが、Linux 版ではパスフレーズを画面から `security.unlock` で渡します。
+11. **鍵の掛かったプロファイル**：DB の鍵の元は、Windows では DPAPI により利用者のログオンで、Linux では 0600 のファイルで守るので、通常は起動時に何も入力しません。パスフレーズを設定したプロファイルは、どちらの OS でもパスフレーズを画面から `security.unlock` で渡すまで DB を開きません（Windows Hello は起動時の解除ではなく、復旧フレーズの表示などの再認証に使います）。
 12. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
 
 ## Tsurugi への還元
