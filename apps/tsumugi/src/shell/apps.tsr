@@ -17,7 +17,7 @@ use tsumugi.common.err.perm as deny
 use tsumugi.core.perm.{Manifest, Value}
 use tsumugi.core.perm
 
-pub const OP_TIMEOUT_MS: u64 = 10000
+pub const OP_TIMEOUT_MS: u64 = 120000
 /// 同時に動かすアプリの呼出しの数の上限
 pub const MAX_RUNNING: usize = 8
 pub const CRASH_WINDOW_MS: u64 = 600000

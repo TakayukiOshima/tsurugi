@@ -113,14 +113,17 @@ def tcp_server():
     s.listen(4)
 
     def serve(c):
+        t0 = time.time()
         data = b""
         while True:
             b = c.recv(65536)
             if not b:
                 break
             data += b
+        t1 = time.time()
         c.sendall(b"tcp:%d:" % len(data) + b"z" * 1000000)
         c.close()
+        print("DEBUG tcp_server: upload %d bytes %.1f s, download %.1f s" % (len(data), t1 - t0, time.time() - t1), flush=True)
 
     def loop():
         while True:
