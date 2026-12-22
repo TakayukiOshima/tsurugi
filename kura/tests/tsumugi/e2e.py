@@ -104,9 +104,6 @@ def udp_echo():
     return s.getsockname()[1]
 
 
-T_CMD = [0.0]
-
-
 def tcp_server():
     """ホストの TCP サーバ：相手が送り終えるまで読み、「tcp:受け取った長さ:」と 1 MB を返して閉じる"""
     import socket
@@ -116,21 +113,14 @@ def tcp_server():
     s.listen(4)
 
     def serve(c):
-        t0 = time.time()
         data = b""
         while True:
             b = c.recv(65536)
             if not b:
                 break
             data += b
-        t1 = time.time()
         c.sendall(b"tcp:%d:" % len(data) + b"z" * 1000000)
-        t2 = time.time()
-        c.shutdown(socket.SHUT_WR)
-        while c.recv(65536):
-            pass
         c.close()
-        print("DEBUG tcp_server: accept %.1f s after command, upload %d bytes %.1f s, sendall %.1f s, peer close %.1f s" % (t0 - T_CMD[0], len(data), t1 - t0, t2 - t1, time.time() - t2), flush=True)
 
     def loop():
         while True:
@@ -504,8 +494,10 @@ def main():
     devd_env = os.path.join(os.path.dirname(envf), "devd.env")
     with open(devd_env, "w") as f:
         f.write("KURA_DEVD_CRASH_AFTER=10\n")
-        # TCP のフレームを両方向で 3% 捨てる（TCP の輻輳制御・高速再送・順序の違うセグメントの保持の試験）
-        f.write("KURA_DEVD_DROP_TCP_PERMILLE=30\n")
+        # TCP のフレームを、Kura から送るものは 3%、受け取るものは 1% 捨てる（TCP の輻輳制御・高速再送・順序の違うセグメントの保持の試験）。
+        # 受け取る側の送り手は QEMU の user ネットワークの TCP（古い Reno：部分 ACK で送り直さない）で、1 つの窓に欠けが 2 つできるたびに
+        # 1 秒以上の再送タイマを待ち、送り直しも失われると倍々に延びる。3% では 1 MB の受け取りが 10 秒（アプリの操作の上限）を超えることがある
+        f.write("KURA_DEVD_DROP_TCP_PERMILLE=30\nKURA_DEVD_DROP_TCP_RX_PERMILLE=10\n")
     extra = extra + [("devd.env", devd_env)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -613,18 +605,15 @@ def main():
         code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
         vm.send(code, slow=True)
         vm.expect(r"\[ok\] 権限 net を付与しました", 60)
-        t_ping = time.time()
         vm.send('/call memo.ping(addr="echo.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*pong:ping", 120)
-        print("DEBUG ping op %.1f s" % (time.time() - t_ping), flush=True)
         vm.send('/call memo.ping(addr="other.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
         tport = tcp_server()
-        T_CMD[0] = time.time()
         vm.send('/call memo.fetch(addr="echo.tsumugi.test:%d")' % tport, slow=True)
         t_fetch = time.time()
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*1000011 bytes, head=tcp:400000", 300)
-        print("info TCP 400 KB up and 1 MB down from a Kura app with 3%% of TCP frames dropped: %.1f s" % (time.time() - t_fetch), flush=True)
+        print("info TCP 400 KB up and 1 MB down from a Kura app with 3%% of sent and 1%% of received TCP frames dropped: %.1f s" % (time.time() - t_fetch), flush=True)
         if not any("devd: test loss: dropped" in l for l in vm.lines):
             vm.expect(r"devd: test loss: dropped", 30)
         vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
@@ -684,7 +673,6 @@ def main():
         vm.p.wait()
         lin.close()
         lin = None
-        os.environ.pop("KURA_QEMU_EXTRA", None)  # DEBUG: keep the first capture
         vm = Proc("kura", kura.qemu_cmd())
         vm.expect(r"kura_rt: persistent store loaded \(\d+ records", 600)
         if tpm:
