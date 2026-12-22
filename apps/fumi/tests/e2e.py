@@ -798,12 +798,13 @@ class WinPeer:
 def scenario_windows(base):
     """Windows 版のコア（mingw-w64 で組み立て、wine で実行）と Linux 版の相互接続：名前付きパイプの JSON-RPC、
     DPAPI で包んだ DB の鍵（古い形式からの移行）、Windows Hello が使えないときの再認証、
-    招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、正常終了"""
+    招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、画面（窓・WebView2 と、使えないときの橋渡し）、正常終了"""
     if shutil.which("wine") is None or not os.path.exists(WIN_EXE):
         print("skip windows: build with `tsr build --target=windows` (tools/build-winlibs.sh) and install wine")
         return
     subprocess.run(["wineserver", "-k"], capture_output=True)
-    shutil.copy(os.path.join(ROOT, "winlibs", "bin", "msquic.dll"), os.path.dirname(WIN_EXE))
+    for dll in ("msquic.dll", "WebView2Loader.dll"):
+        shutil.copy(os.path.join(ROOT, "winlibs", "bin", dll), os.path.dirname(WIN_EXE))
     a = WinPeer("winalice", base)
     # 古い版の dbkey.bin（包んでいない 32 バイト）は、最初に読んだときに DPAPI で包み直す
     os.makedirs(a.unix_home)
@@ -843,6 +844,27 @@ def scenario_windows(base):
         b.wait(r"\[file\] from-windows\.txt を受信しました", 60)
         st = a.rpc("status.get")
         assert st["direct"] == 1, st
+        # 画面（fumi.exe ui）：窓と WebView2 を試し、使えなければ（wine には WebView2 の実行環境がない）ブラウザへ回す。
+        # どちらでも橋渡し（127.0.0.1・起動ごとの印）が Windows 版のコアの画面と API を出す
+        url_file = os.path.join(base, "win-ui-url")
+        uenv = dict(a.env, FUMI_UI_URL_FILE="Z:" + url_file.replace("/", "\\"), FUMI_UI_NO_BROWSER="1",
+                    FUMI_UI_DIR="Z:" + os.path.join(ROOT, "ui", "dist").replace("/", "\\"))
+        ui = subprocess.Popen(["wine", WIN_EXE, "--home", a.home, "ui", "--no-guard"], env=uenv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            url = wait_for(lambda: os.path.exists(url_file) and open(url_file).read().strip(), 60, "Windows UI url")
+            import urllib.request, urllib.parse
+            root = url.split("/?")[0]
+            tok = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["t"][0]
+            r = wait_for(lambda: urllib.request.urlopen(root + "/", timeout=5), 30, "Windows UI page")
+            assert "script-src 'self'" in r.headers.get("Content-Security-Policy", "") and b"app.js" in r.read()
+            req = urllib.request.Request(root + "/rpc", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "conversations.list", "params": {}}).encode(),
+                                         headers={"X-Fumi-Token": tok, "Content-Type": "application/json"})
+            convs = json.loads(urllib.request.urlopen(req, timeout=30).read())["result"]
+            assert convs and convs[0]["name"] == "linbob", convs
+        finally:
+            ui.kill()
+            out = ui.communicate()[0]
+        assert "WebView2" in out or "窓を作れません" in out, out
     finally:
         a.stop()
         b.stop()

@@ -2,7 +2,8 @@
 <!--
   Fumi の MSIX パッケージ（基本設計書 13章）。管理者権限を使わず、MSIX の機能で Windows と連携する。
     - 自動起動（F-W-03）：StartupTask（fumi.exe guard）。初回は有効、設定画面と Windows の「スタートアップアプリ」で切り替える
-    - 通知（F-W-01）：ToastNotificationActivation。通知を押すと fumi-ui.exe が該当の会話を開く
+    - 画面：fumi.exe ui（WebView2。WebView2Loader.dll を fumi.exe の隣に置く）
+    - 通知（F-W-01）：ToastNotificationActivation。通知を押すと fumi.exe ui が該当の会話を開く
     - ファイアウォール（F-W-05）：privateNetworkClientServer・internetClientServer の宣言
   {Version} と Publisher は組み立て時に置き換える。Tsurugi の Windows 対象（README「Windows 版」）が必要。
 -->
@@ -12,8 +13,9 @@
   xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap5 desktop com rescap">
+  IgnorableNamespaces="uap uap5 uap10 desktop com rescap">
   <Identity Name="Fumi.Messenger" Publisher="CN=Fumi Release" Version="{Version}.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Fumi</DisplayName>
@@ -28,11 +30,11 @@
     <Resource Language="en-US" />
   </Resources>
   <Applications>
-    <Application Id="Fumi" Executable="fumi-ui.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="Fumi" Executable="fumi.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="ui">
       <uap:VisualElements DisplayName="Fumi" Description="Pure P2P end-to-end encrypted messenger"
         BackgroundColor="transparent" Square150x150Logo="assets\Square150x150Logo.png" Square44x44Logo="assets\Square44x44Logo.png" />
       <Extensions>
-        <uap5:Extension Category="windows.startupTask" Executable="fumi.exe" EntryPoint="Windows.FullTrustApplication">
+        <uap5:Extension Category="windows.startupTask" Executable="fumi.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="guard">
           <uap5:StartupTask TaskId="FumiGuard" Enabled="true" DisplayName="Fumi" />
         </uap5:Extension>
         <desktop:Extension Category="windows.toastNotificationActivation">
@@ -40,7 +42,7 @@
         </desktop:Extension>
         <com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:ExeServer Executable="fumi-ui.exe" Arguments="--toast" DisplayName="Fumi toast activator">
+            <com:ExeServer Executable="fumi.exe" Arguments="ui --toast" DisplayName="Fumi toast activator">
               <com:Class Id="7B0B9F2E-0B7C-4C2C-9E3A-5F1A6D0F2B11" DisplayName="Fumi" />
             </com:ExeServer>
           </com:ComServer>

@@ -262,62 +262,87 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
     let url = format("http://127.0.0.1:{}/?t={}", l.port, token)
     println("[ui] {}", url)
     match std.env.var("FUMI_UI_URL_FILE") { Some(f) => { let _ = std.fs.write_private(f.as_str(), url.as_bytes()) }, None => {} }
-    if args.iter().any_is("--open") { let _ = std.process.Command.new("xdg-open").arg(url.as_str()).spawn() }
+    if args.iter().any_is("--open") { fumi.base.window.open_url(url.as_str()) }
     let mut https: Vec[Http] = Vec.new()
     let mut last_beat = std.time.unix_ms()
-    loop {
-        let _ = b.ensure_core()
-        let mut fds = Vec.new()
-        fds.push(l.fd)
-        match &b.core { Some(c) => fds.push(c.conn.fd), None => {} }
-        let mut pending_out = false
-        for h in https.iter() { fds.push(h.conn.fd); if !h.conn.outbuf.is_empty() { pending_out = true } }
-        let ready = ipc.wait_any(fds.as_slice(), if pending_out { 5 } else { 500 })
-        if ready.contains(&l.fd) {
-            loop { match l.accept() { Some(fd) => https.push(Http { conn: ipc.Conn.from_socket(fd), sse: false, upload: None, done: false }), None => break } }
-        }
-        // コアのイベントを SSE へ
-        let mut evs = Vec.new()
-        let mut core_closed = false
-        match &mut b.core {
-            Some(c) => {
-                if ready.contains(&c.conn.fd) { c.conn.fill() }
-                for e in std.mem.take(&mut c.events) { evs.push(e) }
+    // Windows：画面の窓（WebView2）。使えなければ既定のブラウザで開く
+    if std.target.OS == "windows" && !args.iter().any_is("--no-window") {
+        let data = format("{}/webview2", home)
+        match fumi.base.window.Window.open("Fumi", url.as_str(), data.as_str()) {
+            Some(mut w) => {
                 loop {
-                    match c.conn.next_line() {
-                        Some(line) => match json.parse(line.as_str()) { Ok(v) => if v.get("method").is_some() { evs.push(v) }, Err(_) => {} },
-                        None => break,
+                    if !w.pump() { return Ok(()) }
+                    if w.failed() {
+                        println("[ui] WebView2 を使えません。既定のブラウザで開きます (WebView2 runtime unavailable; opening the browser)")
+                        w.close()
+                        if std.env.var("FUMI_UI_NO_BROWSER").is_none() { fumi.base.window.open_url(url.as_str()) }
+                        break
                     }
+                    step(&mut b, &l, &mut https, &mut last_beat, if w.ready() { 10 } else { 5 })
                 }
-                core_closed = c.conn.closed
             }
-            None => {}
+            None => {
+                println("[ui] 窓を作れません。既定のブラウザで開きます (no window; opening the browser)")
+                if std.env.var("FUMI_UI_NO_BROWSER").is_none() { fumi.base.window.open_url(url.as_str()) }
+            }
         }
-        if core_closed {
-            b.drop_core()
-            evs.push(json.obj().with("jsonrpc", json.s("2.0")).with("method", json.s("bridge.coreDown")).with("params", json.obj()))
+    }
+    loop { step(&mut b, &l, &mut https, &mut last_beat, 500) }
+}
+
+/// 橋渡しを1回分進める（接続の受付・コアのイベントの転送・HTTP の要求の処理）。最大 wait_ms 待つ
+fn step(b: &mut Bridge, l: &TcpListener, https: &mut Vec[Http], last_beat: &mut u64, wait_ms: i32) {
+    let _ = b.ensure_core()
+    let mut fds = Vec.new()
+    fds.push(l.fd)
+    match &b.core { Some(c) => fds.push(c.conn.fd), None => {} }
+    let mut pending_out = false
+    for h in https.iter() { fds.push(h.conn.fd); if !h.conn.outbuf.is_empty() { pending_out = true } }
+    let ready = ipc.wait_any(fds.as_slice(), if pending_out { 5 } else { wait_ms })
+    if ready.contains(&l.fd) {
+        loop { match l.accept() { Some(fd) => https.push(Http { conn: ipc.Conn.from_socket(fd), sse: false, upload: None, done: false }), None => break } }
+    }
+    // コアのイベントを SSE へ
+    let mut evs = Vec.new()
+    let mut core_closed = false
+    match &mut b.core {
+        Some(c) => {
+            if ready.contains(&c.conn.fd) { c.conn.fill() }
+            for e in std.mem.take(&mut c.events) { evs.push(e) }
+            loop {
+                match c.conn.next_line() {
+                    Some(line) => match json.parse(line.as_str()) { Ok(v) => if v.get("method").is_some() { evs.push(v) }, Err(_) => {} },
+                    None => break,
+                }
+            }
+            core_closed = c.conn.closed
         }
-        let beat = std.time.unix_ms() - last_beat > 15000
-        if beat { last_beat = std.time.unix_ms() }
-        for h in https.iter_mut() {
-            if h.sse {
-                for e in evs.iter() { h.conn.outbuf.extend_from_slice(format("data: {}\n\n", e.encode()).as_bytes()) }
-                if beat { h.conn.outbuf.extend_from_slice(b": beat\n\n") }
-                if ready.contains(&h.conn.fd) { h.conn.fill() ; h.conn.inbuf.clear() }
-                h.conn.flush()
-                continue
-            }
-            if ready.contains(&h.conn.fd) && !h.done {
-                h.conn.fill_max(8388608)
-                if b.handle(h) { h.done = true }
-            }
+        None => {}
+    }
+    if core_closed {
+        b.drop_core()
+        evs.push(json.obj().with("jsonrpc", json.s("2.0")).with("method", json.s("bridge.coreDown")).with("params", json.obj()))
+    }
+    let beat = std.time.unix_ms() - *last_beat > 15000
+    if beat { *last_beat = std.time.unix_ms() }
+    for h in https.iter_mut() {
+        if h.sse {
+            for e in evs.iter() { h.conn.outbuf.extend_from_slice(format("data: {}\n\n", e.encode()).as_bytes()) }
+            if beat { h.conn.outbuf.extend_from_slice(b": beat\n\n") }
+            if ready.contains(&h.conn.fd) { h.conn.fill() ; h.conn.inbuf.clear() }
             h.conn.flush()
+            continue
         }
-        let mut i = 0usize
-        while i < https.len() {
-            // 応答を送り切ってから閉じる
-            if https[i].conn.closed || (https[i].done && https[i].conn.outbuf.is_empty()) { let mut h = https.remove(i); h.conn.close() } else { i += 1 }
+        if ready.contains(&h.conn.fd) && !h.done {
+            h.conn.fill_max(8388608)
+            if b.handle(h) { h.done = true }
         }
+        h.conn.flush()
+    }
+    let mut i = 0usize
+    while i < https.len() {
+        // 応答を送り切ってから閉じる
+        if https[i].conn.closed || (https[i].done && https[i].conn.outbuf.is_empty()) { let mut h = https.remove(i); h.conn.close() } else { i += 1 }
     }
 }
 
