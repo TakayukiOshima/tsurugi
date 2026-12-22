@@ -171,24 +171,40 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 | ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`＋任意のパスフレーズ（Windows は DPAPI） |
 | 連絡先 F-C-01〜05 | 実装（招待と QR の表示・画像やカメラからの読取り、近くの端末からの追加、安全番号と QR、鍵の変化の警告、1 日の招待上限） |
 | 画面 F-U-01〜05 | 実装（会話一覧・会話・連絡先・グループ設定・アプリ設定・招待、ライト／ダーク（OS に追従）、日本語・英語、キーボード操作と ARIA、接続状態の表示） |
-| OS 連携 F-W-01〜06 | Linux 版で実装：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイは Windows 版 |
+| OS 連携 F-W-01〜06 | Linux 版で実装（Windows 版はコア・監視プロセスまで。下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイは Windows 版 |
 | 更新 N-U-01〜07 | 実装（上記）。N-U-03 の MSIX のコード署名の検証と N-U-07 の winget は Windows 版（マニフェストの雛形は `packaging/`） |
 | エラー・ログ 14章 | 14.2 のエラーコードを API の応答に使う。ログは `<home>/logs/fumi.log`（10MB×5 世代、時刻・種類・コードだけ） |
 | セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験。N-S-08 は フェーズD |
 
-### Windows 版（未実装の部分）
+### Windows 版
 
-Tsurugi は Windows の x86_64 を対象にコンパイルできるようになりました（`tsr build --target=windows`、言語仕様 §15.3.1。標準ライブラリのファイル・子プロセス・スレッドは Win32 で動く）。ただし Windows に固有の層（下の表）はまだ実装していません。OS ごとの層は条件付きコンパイル `@cfg(windows)`・`@cfg(unix)`（言語仕様 §3.12）で切り替えます（パッケージの種類・Mark of the Web・ファイルを開くアプリは対応済み）。
-OS に依らない部分（コア・API・画面・更新の検証）は共通で、次を Windows 版の層として置き換える設計です。
+**コア（`fumi.exe run`）と監視プロセス（`fumi.exe guard`）・`fumi.exe rpc` は Windows 向けに組み立てて動きます。**
+Linux 上で mingw-w64 によりクロスコンパイルし、wine で Linux 版との相互接続（招待・QUIC の直接接続・E2E 暗号化メッセージ・到達確認・ファイル）を
+e2e の `windows` シナリオで確かめています。OS ごとの層は条件付きコンパイル `@cfg(windows)`・`@cfg(unix)`（Tsurugi 言語仕様 §3.12）で切り替えます。
 
-| 部分 | Windows 版 | Linux 版（実装済み） |
+```bash
+sudo apt-get install -y mingw-w64 cmake ninja-build autoconf automake libtool tcl wine64
+tools/build-winlibs.sh                  # C のライブラリを winlibs/ に（msquic は NuGet の公式パッケージ、他はソースから静的ライブラリ）
+$TSR build --target=windows             # target/x86_64-pc-windows-gnu/debug/fumi.exe（winlibs/bin/msquic.dll を隣に置く）
+python3 tests/e2e.py windows            # wine で Windows 版と Linux 版をつなぐ
+```
+
+| 部分 | Windows 版 | 状態 |
 |---|---|---|
-| 画面の窓 | fumi-ui.exe（WebView2。`ui/src/transport.ts` の `WebViewTransport` が postMessage で中継） | `fumi ui`（ブラウザ） |
-| プロセス間通信 | 名前付きパイプ `\\.\pipe\fumi-<SID>`（ACL、GetNamedPipeClientProcessId） | Unix ドメインソケット（0600、SO_PEERCRED） |
-| DB の鍵・再認証 | DPAPI、Windows Hello（UserConsentVerifier） | 0600 の `dbkey.bin`、パスフレーズまたは画面での確認 |
-| 通知・トレイ・自動起動 | トースト、Shell_NotifyIcon、MSIX の StartupTask | notify-send、—、XDG autostart |
-| ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | netlink |
-| 更新の適用 | PackageManager.AddPackageAsync（MSIX のコード署名を検証） | 実行ファイルの置き換え |
+| イベントループ | msquic の実行コンテキストの待ち行列を I/O 完了ポートにし、他のソケット・パイプは待たずに確かめる | 実装 |
+| プロセス間通信 | 名前付きパイプ（ACL は作成者と SYSTEM、リモートの接続は拒否、GetNamedPipeClientProcessId と QueryFullProcessImageNameW で接続元を確かめる） | 実装 |
+| ソケット（mDNS・ポート開放・`fumi ui`） | Winsock（WSAPoll、ioctlsocket） | 実装（Windows での mDNS・ポート開放の動作は未確認） |
+| 自分のアドレス | 外への経路で使うアドレス（UDP の connect と getsockname） | 実装 |
+| パッケージの種類・Mark of the Web・ファイルを開く | `@cfg(windows)`（Zone.Identifier、エクスプローラー） | 実装 |
+| 画面の窓 | fumi-ui.exe（WebView2。`ui/src/transport.ts` の `WebViewTransport` が postMessage で中継） | 未実装（WebView2 の COM の組込みが要る） |
+| DB の鍵・再認証 | DPAPI、Windows Hello（UserConsentVerifier） | 未実装（今は Linux と同じ 0600 相当の `dbkey.bin`＋パスフレーズ） |
+| 通知・トレイ・自動起動 | トースト、Shell_NotifyIcon、MSIX の StartupTask | 未実装（監視プロセスはコアの起動・再起動・更新の確認まで動く） |
+| ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | 未実装 |
+| 更新の適用 | PackageManager.AddPackageAsync（MSIX のコード署名を検証） | 未実装 |
+| 標準入力のコマンド | — | Windows 版は `--headless` と同じ（操作は JSON-RPC） |
+
+wine で試すときの注意（製品のコードには影響しない）：IPv6 のないカーネルでは wineserver にも `tests/tools/v4shim.c` を読み込ませる。
+wine 9.0 は Windows のポート予約（`SIO_ACQUIRE_PORT_RESERVATION`）を持たないため、wine では待受けのポートを指定せず（0）に動かす。
 
 ## 設計からの詳細化・差異（実装時の判断）
 
@@ -200,11 +216,12 @@ OS に依らない部分（コア・API・画面・更新の検証）は共通�
 5. **郵便受け ID**：受信者の ID 鍵を加えて向きを区別しています。
 6. **グループの Add 記録**：追加するメンバーの鍵一式を入れ、連絡先でないメンバー同士が1対1セッションを張れるようにしています。
 7. **HKDF**：libsodium 1.0.18 の HMAC から RFC 5869 どおりに組み立てています。
-8. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
+8. **Windows の受信の DSCP**：msquic の大域の設定 `QUIC_PARAM_GLOBAL_DATAPATH_DSCP_RECV_ENABLED` を有効にして、ECN を `IP_RECVTOS`・`IPV6_RECVTCLASS` で受け取ります（`IP_ECN`・`IPV6_ECN` を持たない古い Windows と wine でも待ち受けられる）。
+9. **GitHub への問い合わせは監視プロセス**：13.2 の表では検知・取得はコアの担当ですが、HTTPS の待ち時間でコアのイベントループを止めないよう、
    取得は監視プロセスが行い、検証と記録はコアが行います（監視プロセスも適用前に検証し直します）。
-9. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
-10. **鍵の掛かったプロファイル**：Windows では DPAPI と Windows Hello で起動時の解除を行いますが、Linux 版ではパスフレーズを画面から `security.unlock` で渡します。
-11. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
+10. **連絡先からの更新パッケージ**：ファイル転送（断片・マークル木・直接接続のみ）の仕組みで送り、会話には出しません。
+11. **鍵の掛かったプロファイル**：Windows では DPAPI と Windows Hello で起動時の解除を行いますが、Linux 版ではパスフレーズを画面から `security.unlock` で渡します。
+12. **リリース用公開鍵**：`src/app/update.tsr` の `RELEASE_KEYS` は配布前に置き換える仮の値です（どの署名も通りません）。試験では `FUMI_UPDATE_TRUST` で鍵を加えます。
 
 ## Tsurugi への還元
 
@@ -212,6 +229,7 @@ Fumi を書く中で見つかった言語・標準ライブラリの不足と不
 
 - 構文：`extern "C" fn(…)` の関数ポインタ型
 - 条件付きコンパイル：`@cfg(windows)` などで対象の OS ごとに項目を切り替える（言語仕様 §3.12、`std.target`。`tests/run/cfg_target`）
+- マニフェスト：`[native.<OS>]` で対象の OS ごとにリンクするライブラリを足す（言語仕様 §12.2。Fumi の msquic は Linux と Windows で名前が違う）
 - 名前解決：定数の配列への添字 `TABLE[i]` を型引数と取り違えていた（`tests/run/const_array_index`）
 - 型検査：可変長引数（`...`）に渡した関数の名前が関数ポインタにならず、libcurl の書込み関数が渡らなかった（`tests/run/variadic_fn_pointer`）
 - 借用検査：部分的なムーブ、フィールドへの代入後の再利用、複数ブロックにまたがる二段階借用、入れ物の drop が要素の借用を延ばさない

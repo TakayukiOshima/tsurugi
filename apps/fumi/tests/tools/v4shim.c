@@ -12,13 +12,22 @@
 static unsigned char fake[65536];
 #define REAL(name) static __typeof__(name) *real_##name; if (!real_##name) real_##name = dlsym(RTLD_NEXT, #name)
 
-static int is_fake(int fd) { return fd >= 0 && fd < 65536 && fake[fd]; }
+// 置き換えたソケットには SO_PRIORITY = 5 の印を付ける。wine の wineserver は fd を複製して使うため、
+// fd の番号だけでは置き換えたソケットか分からない（複製した fd でも同じソケットの印は見える）
+#define FAKE_MARK 5
+static int is_fake(int fd) {
+    if (fd < 0) return 0;
+    if (fd < 65536 && fake[fd]) return 1;
+    int v = 0; socklen_t l = sizeof v;
+    return getsockopt(fd, SOL_SOCKET, SO_PRIORITY, &v, &l) == 0 && v == FAKE_MARK;
+}
 
 int socket(int domain, int type, int protocol) {
     REAL(socket);
     if (domain == AF_INET6) {
         int fd = real_socket(AF_INET, type, protocol);
         if (fd >= 0 && fd < 65536) fake[fd] = 1;
+        if (fd >= 0) { int m = FAKE_MARK; setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &m, sizeof m); }
         return fd;
     }
     int fd = real_socket(domain, type, protocol);

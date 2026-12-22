@@ -158,13 +158,19 @@ fn new_ctx(shared: *mut Shared, id: u64, parent: u64) -> *mut u8 {
 }
 
 /// QUIC_ADDR（sockaddr_in / sockaddr_in6）を "a.b.c.d" とポートにする。v4 射影の IPv6 は IPv4 として扱う
+/// QUIC_ADDRESS_FAMILY_INET6（= AF_INET6。Linux は 10、Windows は 23）
+@cfg(windows)
+pub const AF_INET6: u16 = 23
+@cfg(not(windows))
+pub const AF_INET6: u16 = 10
+
 pub fn parse_addr(a: &[]u8) -> (String, u16) {
     let fam = (a[0] as u16) | ((a[1] as u16) << 8)
     let port = ((a[2] as u16) << 8) | (a[3] as u16)
     if fam == 2u16 {
         return (format("{}.{}.{}.{}", a[4], a[5], a[6], a[7]), port)
     }
-    if fam == 10u16 && a.len() >= 24 {
+    if fam == AF_INET6 && a.len() >= 24 {
         let ip = &a[8..24]
         let mut mapped = ip[10] == 255u8 && ip[11] == 255u8
         let mut i = 0usize
@@ -258,7 +264,7 @@ pub fn make_addr(ip: &str, port: u16) -> Option[[28]u8] {
     if ip == "0.0.0.0" || ip == "::" { return Some(a) }
     if ip.contains(":") {
         let v6 = parse_ipv6(ip)?
-        a[0] = 10u8
+        a[0] = AF_INET6 as u8
         let mut k = 0usize
         while k < 16 { a[8 + k] = v6[k]; k += 1 }
         return Some(a)
@@ -407,7 +413,11 @@ extern "C" fn stream_cb(stream: *mut u8, ctx: *mut u8, ev: *mut u8) -> u32 {
 }
 
 /// QUIC_SUCCEEDED：POSIX では (int)status <= 0（PENDING などを含む）
+/// QUIC_SUCCEEDED：Linux は 0 以下（errno の負値でない値）、Windows は HRESULT の 0 以上
+@cfg(not(windows))
 fn succeeded(st: u32) -> bool { (st as i32) <= 0 }
+@cfg(windows)
+fn succeeded(st: u32) -> bool { (st as i32) >= 0 }
 
 fn cstr(s: &str) -> Vec[u8] {
     let mut v = Vec.from_slice(s.as_bytes())
@@ -439,18 +449,31 @@ fn put_u64(b: &mut []u8, off: usize, v: u64) {
     while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
 }
 
+/// Windows：受信の DSCP（TOS）を有効にする（QUIC_PARAM_GLOBAL_DATAPATH_DSCP_RECV_ENABLED、ライブラリの初期化前だけ設定できる）。
+/// 有効にすると msquic は ECN を IP_RECVTOS・IPV6_RECVTCLASS で受け取り、IP_ECN・IPV6_ECN（古い Windows と wine にない）を使わない
+@cfg(windows)
+fn platform_params(table: *const ApiTable) {
+    let on = 1u8
+    // SAFETY: 大域の設定（handle は NULL）。値は BOOLEAN（1 バイト）
+    unsafe {
+        let f = (*table).set_param
+        let _ = f(std.ptr.null_mut[u8](), 2164260871u32, 1, &on as *const u8)
+    }
+}
+@cfg(not(windows))
+fn platform_params(table: *const ApiTable) { let _ = table }
+
 impl Quic {
     pub fn open(app_name: &str) -> Result[Quic, String] {
         let mut table = std.ptr.null[ApiTable]()
         // SAFETY: MsQuicOpenVersion は API 表へのポインタを書き込む。以後この表はプロセス終了まで有効
         let st = unsafe { MsQuicOpenVersion(2, &mut table as *mut *const ApiTable) }
         if !succeeded(st) || table.is_null() { return Err(format("MsQuicOpenVersion failed: {}", st)) }
+        platform_params(table)
         let epoll = fumi.base.sys.Epoll.new()
-        // QUIC_EXECUTION_CONFIG { IdealProcessor: u32, EventQ: *int }。EventQ は epoll の fd を指す
-        let epfd_box = Box.new(epoll.fd)
-        let epfd_ptr = Box.into_raw(epfd_box)
+        // QUIC_EXECUTION_CONFIG { IdealProcessor: u32, EventQ: *QUIC_EVENTQ }。EventQ は epoll の fd（Windows は I/O 完了ポート）を指す
         let mut ecfg = [0u8; 16]
-        put_u64(&mut ecfg, 8, epfd_ptr as usize as u64)
+        put_u64(&mut ecfg, 8, epoll.queue_ptr() as usize as u64)
         let mut exec = std.ptr.null_mut[u8]()
         let mut reg = std.ptr.null_mut[u8]()
         let name = cstr(app_name)
@@ -587,8 +610,8 @@ impl Quic {
             }
             let _ = self.handles.insert(id, Handle { h: c, kind: 1u8 })
             let start = (*self.table).connection_start
-            // QUIC_ADDRESS_FAMILY_INET = 2、INET6 = 10
-            let fam = if host.contains(":") { 10u16 } else { 2u16 }
+            // QUIC_ADDRESS_FAMILY_INET = 2、INET6 = AF_INET6
+            let fam = if host.contains(":") { AF_INET6 } else { 2u16 }
             let st = start(c, cfg, fam, name.as_ptr(), port)
             if !succeeded(st) {
                 // 失敗時も SHUTDOWN_COMPLETE が届き、そこでハンドルを閉じる
@@ -696,15 +719,17 @@ impl Quic {
         let ready = self.epoll.wait(&mut buf, 32, wait as i32)
         let mut other = Vec.new()
         for r in ready.iter() {
+            if r.data == 0 { continue }
             if r.data < 4096 {
                 other.push(r.data)
             } else {
-                // data は msquic の QUIC_SQE へのポインタ。その Completion（8 バイト目）に epoll_event を渡す
-                // SAFETY: msquic が登録した fd の data.ptr は QUIC_SQE を指す
+                // data は msquic の QUIC_SQE へのポインタ。その Completion（Linux は 8、Windows は 32 バイト目）に
+                // epoll_event（Windows は OVERLAPPED_ENTRY）を渡す
+                // SAFETY: msquic が登録した fd の data.ptr（Windows は lpOverlapped）は QUIC_SQE を指す
                 unsafe {
                     ERR_clear_error()
                     let sqe = r.data as usize as *mut u8
-                    let f = std.intrinsics.ptr_read((sqe as *const u8).add(8) as *const extern "C" fn(*mut u8))
+                    let f = std.intrinsics.ptr_read((sqe as *const u8).add(fumi.base.sys.SQE_COMPLETION_OFFSET) as *const extern "C" fn(*mut u8))
                     f(r.raw)
                 }
             }
@@ -864,5 +889,5 @@ fn ipv6_text() {
     assert(format_ipv6(&parse_ipv6("fe80:0:0:0:1:2:3:4").unwrap()).as_str() == "fe80::1:2:3:4")
     assert(parse_ipv6("1:2:3:4:5:6:7:8:9").is_none() && parse_ipv6("1::2::3").is_none() && parse_ipv6("g::1").is_none())
     let m = make_addr("2001:db8::1", 443).unwrap()
-    assert(m[0] == 10u8 && parse_addr(&m).0.as_str() == "2001:db8::1" && parse_addr(&m).1 == 443)
+    assert(m[0] == AF_INET6 as u8 && parse_addr(&m).0.as_str() == "2001:db8::1" && parse_addr(&m).1 == 443)
 }

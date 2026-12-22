@@ -372,8 +372,8 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
         comptime_max_steps: cti("max_steps").map(|x| x as u64),
         comptime_max_memory: cti("max_memory").map(|x| x as u64),
         comptime_max_depth: cti("max_depth").map(|x| x as u32),
-        native_link: native.and_then(|n| n.get("link")).map(|x| x.as_str_array()).unwrap_or_default(),
-        native_search: native.and_then(|n| n.get("search")).map(|x| x.as_str_array()).unwrap_or_default(),
+        native_link: native_list(native, "link"),
+        native_search: native_list(native, "search"),
         src_dir: dir.join(get("src").unwrap_or_else(|| "src".into())),
         target,
     })
@@ -429,4 +429,18 @@ pub fn write_lock(dir: &Path, entries: &[LockEntry]) -> std::io::Result<()> {
         std::fs::write(path, s)?;
     }
     Ok(())
+}
+
+/// `[native]` の link・search に、出力の対象の OS の `[native.<OS>]`（`linux`・`windows`・`none`・`uefi`）を続けたもの（§12.2）
+fn native_list(native: Option<&BTreeMap<String, TomlValue>>, key: &str) -> Vec<String> {
+    let mut v: Vec<String> = native.and_then(|n| n.get(key)).map(|x| x.as_str_array()).unwrap_or_default();
+    let os = crate::target::current().os;
+    if let Some(sub) = native.and_then(|n| n.get(os)).and_then(|x| x.as_table()) {
+        for x in sub.get(key).map(|x| x.as_str_array()).unwrap_or_default() {
+            if !v.contains(&x) {
+                v.push(x);
+            }
+        }
+    }
+    v
 }

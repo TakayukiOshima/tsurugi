@@ -11,4 +11,12 @@ p2p-core = { path = "../../packages/p2p-core" }
 [native]
 # libsodium（暗号）、SQLCipher（暗号化DB）、msquic（QUIC）、OpenSSL libcrypto（QUIC 証明書の生成・解析）、
 # libpng・TurboJPEG（縮小画像・QR）、libcurl（アップデートの確認・取得）
-link = ["sodium", "sqlcipher", ":libmsquic.so.2", "crypto", "png", "turbojpeg", "curl"]
+link = ["sodium", "sqlcipher", "crypto", "png", "turbojpeg", "curl"]
+
+[native.linux]
+link = [":libmsquic.so.2"]
+
+# Windows 版：tools/build-winlibs.sh が winlibs/ に置く静的ライブラリと msquic の取込みライブラリ
+[native.windows]
+link = ["msquic", "z", "ws2_32", "iphlpapi", "crypt32", "bcrypt", "advapi32", "secur32", "wldap32", "normaliz", "user32", "gdi32"]
+search = ["winlibs/lib"]

@@ -2,7 +2,10 @@
 //! Windows 版は名前付きパイプ \\.\pipe\fumi-<SID>（ACL で同じ利用者に限る）を使う。
 //! Linux 版は同じ役割を Unix ドメインソケット（権限 0600 のディレクトリ内）で果たし、
 //! 接続元の検査は SO_PEERCRED（利用者 ID とプロセス ID）と /proc/<pid>/exe で行う。
+//! Windows 版は非ブロッキングの名前付きパイプ（ACL は作成者と SYSTEM だけ、リモートの接続は拒否）で、
+//! 接続元は GetNamedPipeClientProcessId と QueryFullProcessImageNameW で確かめる。
 
+@cfg(unix)
 extern "C" {
     fn socket(domain: i32, ty: i32, proto: i32) -> i32
     fn bind(fd: i32, addr: *const u8, len: u32) -> i32
@@ -21,18 +24,28 @@ extern "C" {
     fn poll(fds: *mut u8, n: u64, timeout: i32) -> i32
 }
 
+@cfg(unix)
 const AF_UNIX: i32 = 1
+@cfg(unix)
 const SOCK_STREAM: i32 = 1
+@cfg(unix)
 const SOCK_NONBLOCK: i32 = 2048
+@cfg(unix)
 const SOCK_CLOEXEC: i32 = 524288
+@cfg(unix)
 const SOL_SOCKET: i32 = 1
+@cfg(unix)
 const SO_PEERCRED: i32 = 17
+@cfg(unix)
 const MSG_NOSIGNAL: i32 = 16384
+@cfg(unix)
 const EAGAIN: i32 = 11
+@cfg(unix)
 const EINTR: i32 = 4
 /// 1行の上限（ファイル名・本文を含む要求でも十分な大きさ）。超えた接続は切る
 pub const MAX_LINE: usize = 4194304
 
+@cfg(unix)
 fn errno() -> i32 {
     // SAFETY: スレッドごとの errno の位置を読むだけ
     unsafe { std.intrinsics.ptr_read(__errno_location() as *const i32) }
@@ -45,6 +58,7 @@ fn cstr(s: &str) -> Vec[u8] {
     v
 }
 
+@cfg(unix)
 fn sockaddr(path: &str) -> Option[[110]u8] {
     let p = path.as_bytes()
     if p.len() >= 108 { return None }
@@ -67,6 +81,7 @@ pub struct Listener {
     pub path: String
 }
 
+@cfg(unix)
 impl Listener {
     /// path に待ち受ける。前回の残りは消す。ソケットは所有者だけが読み書きできる
     pub fn bind(path: &str) -> Result[Listener, String] {
@@ -85,7 +100,7 @@ impl Listener {
     }
 
     /// 待っている接続を1つ受け取る
-    pub fn accept(&self) -> Option[Conn] {
+    pub fn accept(&mut self) -> Option[Conn] {
         // SAFETY: 接続元のアドレスは使わない
         let fd = unsafe { accept4(self.fd, std.ptr.null_mut[u8](), std.ptr.null_mut[u32](), SOCK_NONBLOCK | SOCK_CLOEXEC) }
         if fd < 0 { return None }
@@ -105,10 +120,53 @@ pub struct Conn {
     pub inbuf: Vec[u8]
     pub outbuf: Vec[u8]
     pub closed: bool
+    /// TCP のソケットか（Windows では名前付きパイプと読み書きの関数が違う）
+    pub sock: bool
 }
 
 impl Conn {
-    pub fn from_fd(fd: i32) -> Conn { Conn { fd: fd, inbuf: Vec.new(), outbuf: Vec.new(), closed: false } }
+    /// RPC の接続（Linux は Unix ドメインソケット、Windows は名前付きパイプ）
+    pub fn from_fd(fd: i32) -> Conn { Conn { fd: fd, inbuf: Vec.new(), outbuf: Vec.new(), closed: false, sock: false } }
+    /// TCP のソケット（画面の橋渡し `fumi ui`）
+    pub fn from_socket(fd: i32) -> Conn { Conn { fd: fd, inbuf: Vec.new(), outbuf: Vec.new(), closed: false, sock: true } }
+
+    /// 受け取った1行（改行を除く）。まだ揃っていなければ None
+    pub fn next_line(&mut self) -> Option[String] {
+        let mut i = 0usize
+        while i < self.inbuf.len() {
+            if self.inbuf[i] == 10u8 {
+                let line = String.from_utf8_lossy(&self.inbuf.as_slice()[0..i])
+                self.inbuf.drain_front(i + 1)
+                return Some(line)
+            }
+            i += 1
+        }
+        if self.inbuf.len() > MAX_LINE { self.closed = true }
+        None
+    }
+
+    /// 1行送る（送り切れない分は outbuf に残り、flush で続きを送る）
+    pub fn send_line(&mut self, line: &str) {
+        self.outbuf.extend_from_slice(line.as_bytes())
+        self.outbuf.push(10u8)
+        self.flush()
+    }
+
+    /// 1行を受け取るまで待つ（画面・監視プロセス側のブロッキング接続用）。timeout_ms を過ぎたら None
+    pub fn read_line_wait(&mut self, timeout_ms: i32) -> Option[String] {
+        loop {
+            match self.next_line() { Some(l) => return Some(l), None => {} }
+            if self.closed { return None }
+            if !self.wait_readable(timeout_ms) { return None }
+            self.fill()
+        }
+    }
+
+    pub fn wait_readable(&self, timeout_ms: i32) -> bool { wait_readable(self.fd, timeout_ms) }
+}
+
+@cfg(unix)
+impl Conn {
 
     /// path のソケットへ接続する（画面・監視プロセス側）
     pub fn connect(path: &str) -> Result[Conn, String] {
@@ -171,28 +229,6 @@ impl Conn {
         }
     }
 
-    /// 受け取った1行（改行を除く）。まだ揃っていなければ None
-    pub fn next_line(&mut self) -> Option[String] {
-        let mut i = 0usize
-        while i < self.inbuf.len() {
-            if self.inbuf[i] == 10u8 {
-                let line = String.from_utf8_lossy(&self.inbuf.as_slice()[0..i])
-                self.inbuf.drain_front(i + 1)
-                return Some(line)
-            }
-            i += 1
-        }
-        if self.inbuf.len() > MAX_LINE { self.closed = true }
-        None
-    }
-
-    /// 1行送る（送り切れない分は outbuf に残り、flush で続きを送る）
-    pub fn send_line(&mut self, line: &str) {
-        self.outbuf.extend_from_slice(line.as_bytes())
-        self.outbuf.push(10u8)
-        self.flush()
-    }
-
     pub fn flush(&mut self) {
         while !self.outbuf.is_empty() && !self.closed {
             // SAFETY: outbuf の範囲を送る。MSG_NOSIGNAL で SIGPIPE を避ける
@@ -207,18 +243,6 @@ impl Conn {
         }
     }
 
-    /// 1行を受け取るまで待つ（画面・監視プロセス側のブロッキング接続用）。timeout_ms を過ぎたら None
-    pub fn read_line_wait(&mut self, timeout_ms: i32) -> Option[String] {
-        loop {
-            match self.next_line() { Some(l) => return Some(l), None => {} }
-            if self.closed { return None }
-            if !self.wait_readable(timeout_ms) { return None }
-            self.fill()
-        }
-    }
-
-    pub fn wait_readable(&self, timeout_ms: i32) -> bool { wait_readable(self.fd, timeout_ms) }
-
     pub fn close(&mut self) {
         if self.fd >= 0 {
             // SAFETY: 自分の fd
@@ -229,6 +253,7 @@ impl Conn {
     }
 }
 
+@cfg(unix)
 /// fd が読めるようになるまで待つ（poll）
 pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
     // struct pollfd { int fd; short events; short revents; }、POLLIN = 1
@@ -240,6 +265,7 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
     unsafe { poll(&mut p as *mut u8, 1u64, timeout_ms) > 0 }
 }
 
+@cfg(unix)
 /// 複数の fd のうち読めるものを待つ。読める fd の一覧を返す
 pub fn wait_any(fds: &[]i32, timeout_ms: i32) -> Vec[i32] {
     let mut p = Vec.repeat_value(0u8, fds.len() * 8)
@@ -260,6 +286,7 @@ pub fn wait_any(fds: &[]i32, timeout_ms: i32) -> Vec[i32] {
     out
 }
 
+@cfg(unix)
 /// パスの権限を変える（更新した実行ファイルを 0755 にするなど）
 pub fn chmod_path(path: &str, mode: u32) -> bool {
     let c = cstr(path)
@@ -267,11 +294,13 @@ pub fn chmod_path(path: &str, mode: u32) -> bool {
     unsafe { chmod(c.as_ptr(), mode) == 0 }
 }
 
+@cfg(unix)
 pub fn my_uid() -> u32 {
     // SAFETY: 引数なし
     unsafe { getuid() }
 }
 
+@cfg(unix)
 /// プロセスの実行ファイルのパス（/proc/<pid>/exe）。pid 0 は自分
 pub fn exe_path(pid: i32) -> Option[String] {
     let p = if pid == 0 { String.from("/proc/self/exe") } else { format("/proc/{}/exe", pid) }
@@ -284,10 +313,358 @@ pub fn exe_path(pid: i32) -> Option[String] {
     Some(String.from_utf8_lossy(buf.as_slice()))
 }
 
-/// パスの親ディレクトリ
+/// パスの親ディレクトリ（`/` と `\\` のどちらの区切りも受け付ける）
 pub fn dir_of(p: &str) -> String {
     let b = p.as_bytes()
     let mut i = b.len()
-    while i > 0 { i -= 1; if b[i] == 47u8 { return String.from(p.slice(0, i)) } }
+    while i > 0 { i -= 1; if b[i] == 47u8 || b[i] == 92u8 { return String.from(p.slice(0, i)) } }
     String.from(".")
+}
+
+// ------------------------------------------------------------ Windows（名前付きパイプ）
+
+@cfg(windows)
+extern "C" {
+    fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max: u32, out_size: u32, in_size: u32, timeout: u32, sa: *mut u8) -> *mut u8
+    fn ConnectNamedPipe(h: *mut u8, ov: *mut u8) -> i32
+    fn DisconnectNamedPipe(h: *mut u8) -> i32
+    fn GetNamedPipeClientProcessId(h: *mut u8, pid: *mut u32) -> i32
+    fn PeekNamedPipe(h: *mut u8, buf: *mut u8, size: u32, read: *mut u32, avail: *mut u32, left: *mut u32) -> i32
+    fn ReadFile(h: *mut u8, buf: *mut u8, n: u32, read: *mut u32, ov: *mut u8) -> i32
+    fn WriteFile(h: *mut u8, buf: *const u8, n: u32, written: *mut u32, ov: *mut u8) -> i32
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut u8, disposition: u32, flags: u32, template: *mut u8) -> *mut u8
+    fn SetNamedPipeHandleState(h: *mut u8, mode: *mut u32, max: *mut u32, timeout: *mut u32) -> i32
+    fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32
+    fn CloseHandle(h: *mut u8) -> i32
+    fn GetLastError() -> u32
+    fn Sleep(ms: u32)
+    fn GetModuleFileNameW(module: *mut u8, buf: *mut u16, n: u32) -> u32
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut u8
+    fn QueryFullProcessImageNameW(h: *mut u8, flags: u32, buf: *mut u16, size: *mut u32) -> i32
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, revision: u32, sd: *mut *mut u8, size: *mut u32) -> i32
+    fn recv(s: u64, buf: *mut u8, n: i32, flags: i32) -> i32
+    fn send(s: u64, buf: *const u8, n: i32, flags: i32) -> i32
+    fn closesocket(s: u64) -> i32
+    fn WSAGetLastError() -> i32
+    fn WSAPoll(fds: *mut u8, n: u32, timeout: i32) -> i32
+}
+
+@cfg(windows)
+const ERROR_BROKEN_PIPE: u32 = 109
+@cfg(windows)
+const ERROR_PIPE_BUSY: u32 = 231
+@cfg(windows)
+const ERROR_NO_DATA: u32 = 232
+@cfg(windows)
+const ERROR_BAD_PIPE: u32 = 230
+@cfg(windows)
+const ERROR_PIPE_CONNECTED: u32 = 535
+@cfg(windows)
+const ERROR_PIPE_LISTENING: u32 = 536
+@cfg(windows)
+const WSAEWOULDBLOCK: i32 = 10035
+@cfg(windows)
+const WSAEINTR: i32 = 10004
+/// PIPE_ACCESS_DUPLEX
+@cfg(windows)
+const PIPE_OPEN: u32 = 3
+/// FILE_FLAG_FIRST_PIPE_INSTANCE
+@cfg(windows)
+const FIRST_INSTANCE: u32 = 524288
+/// PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS
+@cfg(windows)
+const PIPE_MODE: u32 = 9
+/// 接続を許すのは作成者（OW＝所有者）と SYSTEM だけ
+@cfg(windows)
+const PIPE_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)"
+
+@cfg(windows)
+fn handle(fd: i32) -> *mut u8 { (fd as i64) as usize as *mut u8 }
+@cfg(windows)
+fn fd_of(h: *mut u8) -> i32 { (h as usize as i64) as i32 }
+
+/// UTF-16（NUL 終端）
+@cfg(windows)
+pub fn wide(s: &str) -> Vec[u16] {
+    let mut v = Vec.new()
+    for ch in s.chars() {
+        let c = ch as u32
+        if c >= 65536u32 {
+            let x = c - 65536u32
+            v.push((55296u32 + (x >> 10)) as u16)
+            v.push((56320u32 + (x & 1023u32)) as u16)
+        } else { v.push(c as u16) }
+    }
+    v.push(0u16)
+    v
+}
+
+/// UTF-16 から UTF-8 へ
+@cfg(windows)
+pub fn from_wide(w: &[]u16) -> String {
+    let mut out = Vec.new()
+    let mut i = 0usize
+    while i < w.len() {
+        let mut c = w[i] as u32
+        if c >= 55296u32 && c < 56320u32 && i + 1 < w.len() {
+            let lo = w[i + 1] as u32
+            if lo >= 56320u32 && lo < 57344u32 { c = 65536u32 + ((c - 55296u32) << 10) + (lo - 56320u32); i += 1 }
+        }
+        if c < 128u32 { out.push(c as u8) }
+        else if c < 2048u32 { out.push((192u32 | (c >> 6)) as u8); out.push((128u32 | (c & 63u32)) as u8) }
+        else if c < 65536u32 { out.push((224u32 | (c >> 12)) as u8); out.push((128u32 | ((c >> 6) & 63u32)) as u8); out.push((128u32 | (c & 63u32)) as u8) }
+        else { out.push((240u32 | (c >> 18)) as u8); out.push((128u32 | ((c >> 12) & 63u32)) as u8); out.push((128u32 | ((c >> 6) & 63u32)) as u8); out.push((128u32 | (c & 63u32)) as u8) }
+        i += 1
+    }
+    String.from_utf8_lossy(out.as_slice())
+}
+
+/// 新しいパイプの口を作る（first なら、同じ名前の口が既にあれば失敗する）
+@cfg(windows)
+fn new_instance(name: &[]u16, first: bool) -> i32 {
+    let sddl = wide(PIPE_SDDL)
+    let mut sd = std.ptr.null_mut[u8]()
+    // SECURITY_ATTRIBUTES { nLength: u32; lpSecurityDescriptor: *; bInheritHandle: i32 }（24 バイト）
+    let mut sa = [0u8; 24]
+    sa[0] = 24u8
+    // SAFETY: sddl は NUL 終端。sd は LocalAlloc された記述子を受け取る（パイプを作る間だけ使い、プロセスの終わりまで残す）
+    unsafe {
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd as *mut *mut u8, std.ptr.null_mut[u32]()) != 0
+        let sap = if ok {
+            let p = sd as usize as u64
+            let mut k = 0usize
+            while k < 8 { sa[8 + k] = ((p >> ((k as u64) * 8)) & 255u64) as u8; k += 1 }
+            &mut sa as *mut u8
+        } else { std.ptr.null_mut[u8]() }
+        let h = CreateNamedPipeW(name.as_ptr(), PIPE_OPEN | if first { FIRST_INSTANCE } else { 0u32 }, PIPE_MODE, 255, 65536, 65536, 0, sap)
+        fd_of(h)
+    }
+}
+
+@cfg(windows)
+impl Listener {
+    /// 名前付きパイプ（\\.\pipe\…）で待ち受ける。同じ名前で待ち受けているプロセスがあれば失敗する
+    pub fn bind(path: &str) -> Result[Listener, String] {
+        let fd = new_instance(wide(path).as_slice(), true)
+        if fd == -1 {
+            // SAFETY: 引数なし
+            return Err(format("CreateNamedPipe {} failed ({})", path, unsafe { GetLastError() }))
+        }
+        Ok(Listener { fd: fd, path: String.from(path) })
+    }
+
+    /// 接続済みの口があれば受け取り、新しい口を作って待ち続ける
+    pub fn accept(&mut self) -> Option[Conn] {
+        let mut tries = 0
+        loop {
+            // SAFETY: fd は待受け中のパイプの口
+            let (r, e) = unsafe { (ConnectNamedPipe(handle(self.fd), std.ptr.null_mut[u8]()), GetLastError()) }
+            if r != 0 || e == ERROR_PIPE_CONNECTED {
+                let c = Conn.from_fd(self.fd)
+                self.fd = new_instance(wide(self.path.as_str()).as_slice(), false)
+                return Some(c)
+            }
+            // 接続してすぐ閉じた相手：口を空けて待ち直す
+            if e == ERROR_NO_DATA && tries == 0 {
+                // SAFETY: 同上
+                unsafe { let _ = DisconnectNamedPipe(handle(self.fd)) }
+                tries += 1
+                continue
+            }
+            return None
+        }
+    }
+
+    pub fn close(&self) {
+        // SAFETY: 自分の口
+        unsafe { let _ = CloseHandle(handle(self.fd)) }
+    }
+}
+
+@cfg(windows)
+impl Conn {
+    /// 名前付きパイプへ接続する（画面・監視プロセス側）
+    pub fn connect(path: &str) -> Result[Conn, String] {
+        let name = wide(path)
+        let mut tries = 0
+        loop {
+            // SAFETY: name は NUL 終端。GENERIC_READ | GENERIC_WRITE、OPEN_EXISTING
+            let (h, e) = unsafe { let h = CreateFileW(name.as_ptr(), 3221225472u32, 0, std.ptr.null_mut[u8](), 3, 0, std.ptr.null_mut[u8]()); (h, GetLastError()) }
+            let fd = fd_of(h)
+            if fd != -1 {
+                let mut mode = 1u32
+                // SAFETY: h は開いたパイプ。PIPE_READMODE_BYTE | PIPE_NOWAIT
+                unsafe { let _ = SetNamedPipeHandleState(h, &mut mode as *mut u32, std.ptr.null_mut[u32](), std.ptr.null_mut[u32]()) }
+                return Ok(Conn.from_fd(fd))
+            }
+            if e == ERROR_PIPE_BUSY && tries < 5 {
+                // SAFETY: name は NUL 終端
+                unsafe { let _ = WaitNamedPipeW(name.as_ptr(), 1000) }
+                tries += 1
+                continue
+            }
+            return Err(format("connect {} failed ({})", path, e))
+        }
+    }
+
+    /// 接続元のプロセス。同じ利用者であることはパイプの ACL で保証する（uid は使わない）
+    pub fn peer(&self) -> Option[PeerCred] {
+        let mut pid = 0u32
+        // SAFETY: fd はサーバー側のパイプの口
+        let ok = unsafe { GetNamedPipeClientProcessId(handle(self.fd), &mut pid as *mut u32) }
+        if ok == 0 { return None }
+        Some(PeerCred { pid: pid as i32, uid: 0 })
+    }
+
+    pub fn fill(&mut self) { self.fill_max(MAX_LINE * 2) }
+
+    /// 読めるだけ読む（1回に最大 max バイト）。相手が閉じたら closed になる
+    pub fn fill_max(&mut self, max: usize) {
+        let mut buf = Vec.repeat_value(0u8, 65536)
+        let mut got = 0usize
+        while got < max {
+            let n = if self.sock {
+                // SAFETY: buf は 65536 バイトの書込み可能な領域
+                let n = unsafe { recv(self.fd as u64, buf.as_mut_ptr(), 65536, 0) }
+                if n == 0 { self.closed = true; return }
+                if n < 0 {
+                    // SAFETY: 引数なし
+                    let e = unsafe { WSAGetLastError() }
+                    if e == WSAEINTR { continue }
+                    if e != WSAEWOULDBLOCK { self.closed = true }
+                    return
+                }
+                n as usize
+            } else {
+                let mut avail = 0u32
+                // SAFETY: fd はパイプの口
+                let ok = unsafe { PeekNamedPipe(handle(self.fd), std.ptr.null_mut[u8](), 0, std.ptr.null_mut[u32](), &mut avail as *mut u32, std.ptr.null_mut[u32]()) }
+                if ok == 0 { self.closed = true; return }
+                if avail == 0 { return }
+                let want = if avail > 65536u32 { 65536u32 } else { avail }
+                let mut n = 0u32
+                // SAFETY: buf は 65536 バイト
+                let r = unsafe { ReadFile(handle(self.fd), buf.as_mut_ptr(), want, &mut n as *mut u32, std.ptr.null_mut[u8]()) }
+                if r == 0 { self.closed = true; return }
+                n as usize
+            }
+            self.inbuf.extend_from_slice(&buf.as_slice()[0..n])
+            got += n
+            if !self.sock && self.inbuf.len() > MAX_LINE * 2 { self.closed = true; return }
+        }
+    }
+
+    pub fn flush(&mut self) {
+        while !self.outbuf.is_empty() && !self.closed {
+            let len = if self.outbuf.len() > 1048576 { 1048576 } else { self.outbuf.len() }
+            let n = if self.sock {
+                // SAFETY: outbuf の範囲を送る
+                let n = unsafe { send(self.fd as u64, self.outbuf.as_ptr(), len as i32, 0) }
+                if n < 0 {
+                    // SAFETY: 引数なし
+                    let e = unsafe { WSAGetLastError() }
+                    if e == WSAEINTR { continue }
+                    if e != WSAEWOULDBLOCK { self.closed = true }
+                    return
+                }
+                n as usize
+            } else {
+                let mut w = 0u32
+                // SAFETY: outbuf の範囲を書く。PIPE_NOWAIT なので、相手の受け口が一杯なら書けた分だけ返る
+                let ok = unsafe { WriteFile(handle(self.fd), self.outbuf.as_ptr(), len as u32, &mut w as *mut u32, std.ptr.null_mut[u8]()) }
+                if ok == 0 { self.closed = true; return }
+                w as usize
+            }
+            if n == 0 { return }
+            self.outbuf.drain_front(n)
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: 自分の口・ソケット
+            unsafe { if self.sock { let _ = closesocket(self.fd as u64) } else { let _ = CloseHandle(handle(self.fd)) } }
+            self.fd = -1
+        }
+        self.closed = true
+    }
+}
+
+/// 読めるか（パイプ：データがあるか相手が閉じた。待受けの口：接続が来た。ソケット：WSAPoll）
+@cfg(windows)
+pub fn ready(fd: i32) -> bool {
+    let mut avail = 0u32
+    // SAFETY: fd はパイプの口かソケット。パイプでなければ PeekNamedPipe は失敗する
+    unsafe {
+        if PeekNamedPipe(handle(fd), std.ptr.null_mut[u8](), 0, std.ptr.null_mut[u32](), &mut avail as *mut u32, std.ptr.null_mut[u32]()) != 0 { return avail > 0 }
+        let e = GetLastError()
+        if e == ERROR_BROKEN_PIPE { return true }
+        if e == ERROR_PIPE_LISTENING || e == ERROR_BAD_PIPE {
+            let r = ConnectNamedPipe(handle(fd), std.ptr.null_mut[u8]())
+            let e2 = GetLastError()
+            return r != 0 || e2 == ERROR_PIPE_CONNECTED || e2 == ERROR_NO_DATA
+        }
+        // ソケット：WSAPOLLFD { SOCKET; SHORT events = POLLRDNORM; SHORT revents }
+        let mut p = [0u8; 16]
+        let v = fd as u64
+        let mut k = 0usize
+        while k < 8 { p[k] = ((v >> ((k as u64) * 8)) & 255u64) as u8; k += 1 }
+        p[9] = 1u8
+        WSAPoll(&mut p as *mut u8, 1, 0) > 0 && (p[10] != 0u8 || p[11] != 0u8)
+    }
+}
+
+/// fd が読めるようになるまで待つ
+@cfg(windows)
+pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
+    let start = std.time.unix_ms()
+    loop {
+        if ready(fd) { return true }
+        if timeout_ms >= 0 && std.time.unix_ms() - start >= timeout_ms as u64 { return false }
+        // SAFETY: 引数は待つ時間だけ
+        unsafe { Sleep(5) }
+    }
+}
+
+/// 複数の fd のうち読めるものを待つ
+@cfg(windows)
+pub fn wait_any(fds: &[]i32, timeout_ms: i32) -> Vec[i32] {
+    let start = std.time.unix_ms()
+    loop {
+        let mut out = Vec.new()
+        for f in fds.iter() { if ready(*f) { out.push(*f) } }
+        if !out.is_empty() { return out }
+        if timeout_ms >= 0 && std.time.unix_ms() - start >= timeout_ms as u64 { return out }
+        // SAFETY: 同上
+        unsafe { Sleep(5) }
+    }
+}
+
+/// Windows は ACL で守るので権限の変更はしない（更新した実行ファイルはそのまま実行できる）
+@cfg(windows)
+pub fn chmod_path(path: &str, mode: u32) -> bool { let _ = (path, mode); true }
+
+/// Windows では利用者を ACL で区別するため使わない（常に 0）
+@cfg(windows)
+pub fn my_uid() -> u32 { 0 }
+
+/// プロセスの実行ファイルのパス。pid 0 は自分
+@cfg(windows)
+pub fn exe_path(pid: i32) -> Option[String] {
+    let mut buf = Vec.repeat_value(0u16, 4096)
+    // SAFETY: buf は 4096 文字。PROCESS_QUERY_LIMITED_INFORMATION（0x1000）で開いたハンドルは閉じる
+    unsafe {
+        if pid == 0 {
+            let n = GetModuleFileNameW(std.ptr.null_mut[u8](), buf.as_mut_ptr(), 4096)
+            if n == 0 { return None }
+            return Some(from_wide(&buf.as_slice()[0..n as usize]))
+        }
+        let h = OpenProcess(4096, 0, pid as u32)
+        if h.is_null() { return None }
+        let mut n = 4096u32
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n as *mut u32)
+        let _ = CloseHandle(h)
+        if ok == 0 { return None }
+        Some(from_wide(&buf.as_slice()[0..n as usize]))
+    }
 }
