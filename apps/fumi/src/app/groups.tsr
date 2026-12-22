@@ -12,6 +12,7 @@ use fumi.session.group
 use fumi.session.group.{GroupOp, GroupState, Op}
 use fumi.session.sender_keys.{Distribution, GroupBody, OwnSenderKey, PeerSenderKey}
 use fumi.app.node.{Node, now}
+use fumi.app.messaging.short_id
 use fumi.app.contacts.Contact
 use fumi.app.messaging
 
@@ -310,26 +311,39 @@ impl Node {
     /// グループへ送る（F-G-04）。送信者がメンバー全員へ直接送る
     pub fn send_group_text(&mut self, gid: &[]u8, text: &str) -> Result[Vec[u8], String] {
         if text.chars().count() > msg.MAX_TEXT_CHARS { return Err(String.from("1001 本文が長すぎます (text too long)")) }
-        let st = match self.group_state(gid) { Some(s) => s, None => return Err(String.from("no such group")) }
-        if !st.is_member(&self.me.id.public) { return Err(String.from("このグループのメンバーではありません (not a member)")) }
-        let mut k = match self.own_key(gid) { Some(k) => k, None => { self.rotate_sender_key(gid, &st); match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) } } }
-        // 100 通ごと、または 7 日ごとに作り直す（F-G-05）
-        if k.needs_rotation(now()) {
-            self.rotate_sender_key(gid, &st)
-            k = match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) }
-        }
+        let st = self.own_group(gid)?
         let seq = self.next_seq(gid)
         let mut m = MapB.new()
         m.t(0, text)
         let p = Payload.new(seq, msg.T_TEXT, m.build())
+        let n_members = self.member_contacts(&st).len() as i64
+        let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, recipients) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[db.blob(p.id.as_slice()), db.blob(gid), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_TEXT as i64), db.text(text),
+              db.int(messaging.ST_SENDING), db.int(p.sent_at as i64), db.int(n_members)])
+        self.send_group_built(gid, &st, &p)?
+        Ok(p.id)
+    }
+
+    /// 自分がメンバーであるグループの状態
+    pub fn own_group(&self, gid: &[]u8) -> Result[GroupState, String] {
+        let st = match self.group_state(gid) { Some(s) => s, None => return Err(String.from("no such group")) }
+        if !st.is_member(&self.me.id.public) { return Err(String.from("このグループのメンバーではありません (not a member)")) }
+        Ok(st)
+    }
+
+    /// 組み立てたペイロードを送信鍵で暗号化し、メンバー全員へ送る（本文・編集・取消し・ファイルの申し出で共通）
+    pub fn send_group_built(&mut self, gid: &[]u8, st: &GroupState, p: &Payload) -> Result[(), String] {
+        let mut k = match self.own_key(gid) { Some(k) => k, None => { self.rotate_sender_key(gid, st); match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) } } }
+        // 100 通ごと、または 7 日ごとに作り直す（F-G-05）
+        if k.needs_rotation(now()) {
+            self.rotate_sender_key(gid, st)
+            k = match self.own_key(gid) { Some(k) => k, None => return Err(String.from("no sender key")) }
+        }
         let gref = group.group_ref(gid)
         let body = k.encrypt(gref.as_slice(), &self.me.id.public, p.encode().as_slice())
         self.save_own_key(gid, &k)
         let env = Envelope { kind: msg.KIND_GROUP, to: gref, body: body.encode() }.encode()
-        let members = self.member_contacts(&st)
-        let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, recipients) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            &[db.blob(p.id.as_slice()), db.blob(gid), db.blob(&self.me.id.public), db.int(seq as i64), db.int(msg.T_TEXT as i64), db.text(text),
-              db.int(messaging.ST_SENDING), db.int(p.sent_at as i64), db.int(members.len() as i64)])
+        let members = self.member_contacts(st)
         let h = crypto.blake2b(32, env.as_slice(), b"")
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_msgs(group_id, hash, envelope, at) VALUES (?, ?, ?, ?)", &[db.blob(gid), db.blob(hash16(env.as_slice()).as_slice()), db.blob(env.as_slice()), db.int(now() as i64)])
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(h.as_slice()), db.Val.Null, db.blob(&self.me.id.public), db.int(now() as i64)])
@@ -340,7 +354,31 @@ impl Node {
                 &[db.blob(p.id.as_slice()), db.blob(dref.as_slice()), db.blob(&c.id_key), db.blob(env.as_slice()), db.int(messaging.ST_SENDING), db.int(t + 30), db.int(t)])
             if self.reachable(&dref) { let _ = self.deliver(&dref, env.as_slice(), p.id.as_slice(), false) } else { self.dial(c) }
         }
-        Ok(p.id)
+        Ok(())
+    }
+
+    /// グループの自分のメッセージを編集する（F-M-05）
+    pub fn edit_group_message(&mut self, gid: &[]u8, target: &[]u8, text: &str) -> Result[(), String] {
+        if text.chars().count() > msg.MAX_TEXT_CHARS { return Err(String.from("1001 本文が長すぎます (text too long)")) }
+        let st = self.own_group(gid)?
+        let n = self.store.db.run_sql("UPDATE messages SET body = ?, edited = 1 WHERE msg_id = ? AND sender = ? AND conv_id = ?", &[db.text(text), db.blob(target), db.blob(&self.me.id.public), db.blob(gid)]).unwrap_or(0)
+        if n == 0 { return Err(String.from("自分のメッセージではありません (not your message)")) }
+        let mut m = MapB.new()
+        m.b(0, target)
+        m.t(1, text)
+        self.send_group_built(gid, &st, &Payload.new(0, msg.T_EDIT, m.build()))
+    }
+
+    /// グループの自分のメッセージを取り消す（F-M-05。メンバーの端末への削除依頼）
+    pub fn delete_group_message(&mut self, gid: &[]u8, target: &[]u8) -> Result[(), String] {
+        let st = self.own_group(gid)?
+        let n = self.store.db.run_sql("UPDATE messages SET body = NULL, deleted = 1 WHERE msg_id = ? AND sender = ? AND conv_id = ?", &[db.blob(target), db.blob(&self.me.id.public), db.blob(gid)]).unwrap_or(0)
+        if n == 0 { return Err(String.from("自分のメッセージではありません (not your message)")) }
+        let mut m = MapB.new()
+        m.b(0, target)
+        self.send_group_built(gid, &st, &Payload.new(0, msg.T_DELETE, m.build()))?
+        self.say(String.from("[info] 取り消しはメンバーの端末への削除依頼です。完全な削除は保証されません (deletion is a request to the members)"))
+        Ok(())
     }
 
     pub fn on_group_envelope(&mut self, env: &Envelope, hash: &[]u8) {
@@ -371,7 +409,35 @@ impl Node {
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO seen(hash, msg_id, sender, at) VALUES (?, ?, ?, ?)", &[db.blob(hash), db.blob(p.id.as_slice()), db.blob(&c.id_key), db.int(now() as i64)])
         let _ = self.store.db.run_sql("INSERT OR IGNORE INTO group_msgs(group_id, hash, envelope, at) VALUES (?, ?, ?, ?)", &[db.blob(g.id.as_slice()), db.blob(hash16(raw.as_slice()).as_slice()), db.blob(raw.as_slice()), db.int(now() as i64)])
         let _ = self.store.db.commit()
-        if p.ty == msg.T_TEXT {
+        if p.ty == msg.T_EDIT || p.ty == msg.T_DELETE {
+            // 送り主が自分のメッセージだけを、このグループの中で書き換える
+            match p.data.bytes(0) {
+                Some(target) => {
+                    let n = if p.ty == msg.T_EDIT {
+                        match p.data.text(1) {
+                            Some(text) => if text.chars().count() > msg.MAX_TEXT_CHARS { 0 } else {
+                                self.store.db.run_sql("UPDATE messages SET body = ?, edited = 1 WHERE msg_id = ? AND sender = ? AND conv_id = ?",
+                                    &[db.text(text.as_str()), db.blob(target.as_slice()), db.blob(&c.id_key), db.blob(g.id.as_slice())]).unwrap_or(0)
+                            },
+                            None => 0,
+                        }
+                    } else {
+                        self.store.db.run_sql("UPDATE messages SET body = NULL, deleted = 1 WHERE msg_id = ? AND sender = ? AND conv_id = ?",
+                            &[db.blob(target.as_slice()), db.blob(&c.id_key), db.blob(g.id.as_slice())]).unwrap_or(0)
+                    }
+                    if n > 0 {
+                        let what = if p.ty == msg.T_EDIT { format("[gedit] {}/{} {}: {}", g.state.name, c.label(), short_id(target.as_slice()), p.data.text(1).unwrap_or(String.new())) }
+                                   else { format("[gdelete] {}/{} {}", g.state.name, c.label(), short_id(target.as_slice())) }
+                        self.say(what)
+                        self.emit_message("message.updated", target.as_slice())
+                    }
+                }
+                None => {}
+            }
+        } else if p.ty == msg.T_FILE_OFFER {
+            self.on_file_offer_in(&c, &p, g.id.as_slice())
+            return
+        } else if p.ty == msg.T_TEXT {
             let text = match p.data.text(0) { Some(t) => t, None => return }
             let n = self.store.db.run_sql("INSERT OR IGNORE INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[db.blob(p.id.as_slice()), db.blob(g.id.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_TEXT as i64), db.text(text.as_str()),

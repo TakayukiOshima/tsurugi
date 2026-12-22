@@ -219,6 +219,59 @@ def scenario_group(base):
         for p in (a, b, c, d): p.stop()
 
 
+def scenario_group_files(base):
+    """グループ：ファイルの送信（連絡先でないメンバーからも）、内容の一致、編集・取消し"""
+    import hashlib
+    dls = {n: os.path.join(base, "dl-" + n) for n in ("alice", "bob", "carol")}
+    a, b, c = (Peer(n, base, {"FUMI_DOWNLOADS": dls[n]}) for n in ("alice", "bob", "carol"))
+    for p in (a, b, c): p.init()
+    for p in (a, b, c): p.start()
+    try:
+        befriend(a, b)
+        befriend(a, c)
+        a.send("/group create team bob,carol")
+        a.wait(r"\[group\] team を作成しました")
+        b.wait(r"\[group\] team に参加しました", 30)
+        c.wait(r"\[group\] team に参加しました", 30)
+        time.sleep(2)
+        doc = os.path.join(base, "議事録.txt")
+        with open(doc, "wb") as f: f.write(os.urandom(700000))
+        a.send("/gsend team " + doc)
+        a.wait(r"\[sent\] #\w+ \(file\)")
+        for p in (b, c):
+            p.wait(r"\[file\] team/alice: 議事録.txt", 30)
+            p.wait(r"\[file\] 議事録.txt を受信しました", 60)
+        a.wait(r"\[file\] 議事録.txt が (bob|carol) に届きました", 30)
+        a.wait(r"\[file\] 議事録.txt が (bob|carol) に届きました", 30)
+        want = hashlib.sha256(open(doc, "rb").read()).hexdigest()
+        for n in ("bob", "carol"):
+            assert hashlib.sha256(open(os.path.join(dls[n], "議事録.txt"), "rb").read()).hexdigest() == want, n
+        # 連絡先でない bob から carol へ（グループの中だけで知っている相手に直接接続して受け取る）
+        pic = os.path.join(base, "photo.bin")
+        with open(pic, "wb") as f: f.write(os.urandom(200000))
+        b.send("/gsend team " + pic)
+        c.wait(r"\[file\] team/bob: photo.bin", 40)
+        c.wait(r"\[file\] photo.bin を受信しました", 60)
+        assert open(os.path.join(dls["carol"], "photo.bin"), "rb").read() == open(pic, "rb").read()
+        # 編集と取消し
+        a.send("/gmsg team 明日は 10 時から")
+        mid = re.search(r"#(\w+)", a.wait(r"\[sent\] #\w+$")).group(1)
+        b.wait(r"\[gmsg\] team/alice: 明日は 10 時から", 30)
+        a.send(f"/gedit team {mid} 明日は 11 時から")
+        b.wait(rf"\[gedit\] team/alice {mid}: 明日は 11 時から", 30)
+        c.wait(rf"\[gedit\] team/alice {mid}: 明日は 11 時から", 30)
+        a.send(f"/gdelete team {mid}")
+        b.wait(rf"\[gdelete\] team/alice {mid}", 30)
+        c.wait(rf"\[gdelete\] team/alice {mid}", 30)
+        # 他人のメッセージは編集できない
+        b.send(f"/gedit team {mid} 乗っ取り")
+        b.wait(r"\[error\] .*not your message", 10)
+        time.sleep(2)
+        assert not any("乗っ取り" in l for l in c.lines + list(c.q.queue))
+    finally:
+        for p in (a, b, c): p.stop()
+
+
 def scenario_restore(base):
     """復旧フレーズから同じ ID を復元できる"""
     a = Peer("alice", base)
@@ -993,7 +1046,7 @@ def scenario_msix(base):
     assert v.returncode != 0, "tampered package must fail verification"
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows, "windows_update": scenario_windows_update, "msix": scenario_msix}
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "group_files": scenario_group_files, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows, "windows_update": scenario_windows_update, "msix": scenario_msix}
 
 def main():
     global BIN

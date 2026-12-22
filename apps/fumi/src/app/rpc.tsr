@@ -500,13 +500,11 @@ impl Node {
     }
 
     /// 自分のメッセージの宛先（1対1だけ）
-    fn own_direct_message(&self, msg_id: &[]u8) -> Result[Contact, RpcError] {
+    /// 自分のメッセージの会話（連絡先またはグループ）
+    fn own_message(&self, msg_id: &[]u8) -> Result[Target, RpcError] {
         let r = match self.store.db.one("SELECT conv_id, sender FROM messages WHERE msg_id = ?", &[db.blob(msg_id)]) { Ok(Some(r)) => r, _ => return Err(fail(E_NOT_FOUND, "no such message")) }
         if r[1].blob().as_slice() != &self.me.id.public[0..32] { return Err(fail(E_STATE, "not your message")) }
-        match self.conv_target(r[0].blob().as_slice())? {
-            Target.Direct(c) => Ok(c),
-            Target.Group(_) => Err(fail(E_STATE, "editing group messages is not supported")),
-        }
+        self.conv_target(r[0].blob().as_slice())
     }
 
     fn need_contact(&self, p: &Json) -> Result[Contact, RpcError] {
@@ -644,15 +642,19 @@ impl Node {
         if m == "messages.edit" {
             let id = need_bytes(p, "msg_id")?
             let text = need_str(p, "text")?
-            let c = self.own_direct_message(id.as_slice())?
-            self.edit_message(&c, id.as_slice(), text.as_str()).map_err(from_err)?
+            match self.own_message(id.as_slice())? {
+                Target.Direct(c) => self.edit_message(&c, id.as_slice(), text.as_str()).map_err(from_err)?,
+                Target.Group(g) => self.edit_group_message(g.as_slice(), id.as_slice(), text.as_str()).map_err(from_err)?,
+            }
             self.emit_message("message.updated", id.as_slice())
             return Ok(json.obj())
         }
         if m == "messages.delete" {
             let id = need_bytes(p, "msg_id")?
-            let c = self.own_direct_message(id.as_slice())?
-            self.delete_message(&c, id.as_slice()).map_err(from_err)?
+            match self.own_message(id.as_slice())? {
+                Target.Direct(c) => self.delete_message(&c, id.as_slice()).map_err(from_err)?,
+                Target.Group(g) => self.delete_group_message(g.as_slice(), id.as_slice()).map_err(from_err)?,
+            }
             self.emit_message("message.updated", id.as_slice())
             return Ok(json.obj())
         }
@@ -686,7 +688,7 @@ impl Node {
             if !std.fs.exists(path.as_str()) { return Err(fail(E_FILE, "file not found")) }
             let id = match self.conv_target(conv.as_slice())? {
                 Target.Direct(c) => self.offer_file(&c, path.as_str()).map_err(from_err)?,
-                Target.Group(_) => return Err(fail(E_STATE, "files are sent to one contact at a time")),
+                Target.Group(g) => self.offer_group_file(g.as_slice(), path.as_str()).map_err(from_err)?,
             }
             return Ok(json.obj().with("file_id", json.b64(id.as_slice())))
         }
