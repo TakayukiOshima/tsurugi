@@ -403,13 +403,27 @@ def write_script(path, rules):
 AUDIT_TAIL = re.compile(r"audit: #\d+ \S+ \(kernel\) .*chain=[0-9a-f]+$")
 
 
+# 起動し直した後の VM も含めて集める
+CALL_TIMES = []
+
+
 class Proc:
     def __init__(self, name, cmd, env=None):
         self.name = name
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         self.q = queue.Queue()
         self.lines = []
+        # アプリの呼出し（/call）にかかった時間：(秒, 呼出し, 結果の行)。アプリの操作には 10 秒の上限があるので、上限との余裕を見るのに使う
+        self.call = None
         threading.Thread(target=self._reader, daemon=True).start()
+
+    def _note(self, text):
+        if self.call and (text.startswith("[ok] ") or text.startswith("[err] ")):
+            CALL_TIMES.append((time.time() - self.call[1], self.call[0], text[:100]))
+            self.call = None
+
+    def slowest_calls(self, n=5):
+        return "\n".join("info   %.1f s  %s -> %s" % c for c in sorted(CALL_TIMES, reverse=True)[:n])
 
     def _reader(self):
         buf = b""
@@ -432,10 +446,13 @@ class Proc:
                     else:
                         buf = carry.encode() + buf
                         continue
+                self._note(text)
                 self.q.put(text)
 
     def send(self, line, slow=False):
         data = (line + "\n").encode()
+        if line.startswith("/call "):
+            self.call = (line[6:], time.time())
         if slow:
             # シリアルの受信バッファ（16 バイト）があふれないよう少しずつ送る
             for i in range(0, len(data), 8):
@@ -683,8 +700,11 @@ def main():
         vm.send('/call note.add_note(text="y")', slow=True)
         vm.expect(r"\[ok\] note\.add_note\(.*\) => 2", 120)
         print("ok   persist: after a reboot on the same virtio-blk disk, the node keeps its id, installed apps and their data", flush=True)
+        print("info slowest app calls on Kura (the limit is 10 s):\n" + vm.slowest_calls(), flush=True)
         print("PASSED", flush=True)
     except BaseException:
+        if CALL_TIMES:
+            sys.stderr.write("slowest app calls on Kura (the limit is 10 s):\n%s\n" % vm.slowest_calls())
         vm.dump()
         if lin:
             lin.dump()
