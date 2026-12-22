@@ -4,7 +4,7 @@
 #
 #   tools/build-winlibs.sh            # 必要なもの：x86_64-w64-mingw32-gcc、cmake、make、autoconf・automake・libtool、perl、tclsh
 #
-# msquic は公式の NuGet パッケージ（OpenSSL 版。wine の Schannel は QUIC に対応しないため）から取る。
+# msquic（OpenSSL 版。wine の Schannel は QUIC に対応しないため）と WebView2Loader.dll は公式の NuGet パッケージから取る。
 # 他は既知の版のソースから静的ライブラリにする（libsodium、OpenSSL の libcrypto、SQLCipher、libcurl（Schannel）、zlib、libpng、libjpeg-turbo）。
 set -euo pipefail
 
@@ -17,6 +17,7 @@ mkdir -p "$OUT/lib" "$OUT/include" "$OUT/bin" "$WORK"
 cd "$WORK"
 
 MSQUIC_VERSION=2.6.5
+WEBVIEW2_VERSION=1.0.4402.50
 SODIUM_TAG=1.0.20-RELEASE
 OPENSSL_TAG=openssl-3.0.15
 SQLCIPHER_TAG=v4.6.1
@@ -48,6 +49,14 @@ if ! done_mark msquic; then
   cp msquic/build/native/lib/x64/msquic.lib "$OUT/lib/msquic.lib"
   cp msquic/build/native/bin/x64/msquic.dll "$OUT/bin/"
   mark msquic
+fi
+
+if ! done_mark webview2; then
+  # 画面の窓（WebView2）の読込み用 DLL。実行ファイルの隣に置く
+  curl -sSL -o webview2.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$WEBVIEW2_VERSION/microsoft.web.webview2.$WEBVIEW2_VERSION.nupkg"
+  rm -rf webview2 && mkdir webview2 && (cd webview2 && unzip -q ../webview2.nupkg)
+  cp webview2/runtimes/win-x64/native/WebView2Loader.dll "$OUT/bin/"
+  mark webview2
 fi
 
 if ! done_mark zlib; then

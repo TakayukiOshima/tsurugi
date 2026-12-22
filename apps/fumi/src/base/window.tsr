@@ -1,0 +1,294 @@
+//! 画面の窓（Windows 版、基本設計書 2章の fumi-ui）。Win32 の窓に WebView2 を埋め込み、`fumi ui` の橋渡し（127.0.0.1 と起動ごとの印）の
+//! 画面を表示する。WebView2 の非同期の完了は、COM の完了処理（ICoreWebView2Create…CompletedHandler）をここで作って受け取る。
+//! WebView2 の実行環境がない・窓を作れないときは失敗を返し、呼出し側は既定のブラウザで開く。
+//! Linux には窓を作らない（画面はブラウザで開く）。
+
+/// URL を既定のブラウザで開く（Windows は ShellExecuteW、Linux は xdg-open）
+@cfg(not(windows))
+pub fn open_url(url: &str) {
+    let _ = std.process.Command.new("xdg-open").arg(url).spawn()
+}
+
+/// Linux 版は窓を作らない
+@cfg(not(windows))
+pub struct Window {}
+
+@cfg(not(windows))
+impl Window {
+    pub fn open(title: &str, url: &str, data_dir: &str) -> Option[Window] { let _ = (title, url, data_dir); None }
+    pub fn pump(&mut self) -> bool { false }
+    pub fn ready(&self) -> bool { false }
+    pub fn failed(&self) -> bool { true }
+    pub fn close(&mut self) {}
+}
+
+// ------------------------------------------------------------ Windows
+
+@cfg(windows)
+extern "C" {
+    fn GetModuleHandleW(name: *const u16) -> *mut u8
+    fn RegisterClassExW(wc: *const u8) -> u16
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *mut u8, menu: *mut u8, inst: *mut u8, param: *mut u8) -> *mut u8
+    fn DefWindowProcW(hwnd: *mut u8, msg: u32, w: usize, l: isize) -> isize
+    fn ShowWindow(hwnd: *mut u8, cmd: i32) -> i32
+    fn UpdateWindow(hwnd: *mut u8) -> i32
+    fn DestroyWindow(hwnd: *mut u8) -> i32
+    fn PeekMessageW(msg: *mut u8, hwnd: *mut u8, min: u32, max: u32, remove: u32) -> i32
+    fn TranslateMessage(msg: *const u8) -> i32
+    fn DispatchMessageW(msg: *const u8) -> isize
+    fn PostQuitMessage(code: i32)
+    fn GetClientRect(hwnd: *mut u8, rect: *mut u8) -> i32
+    fn LoadCursorW(inst: *mut u8, name: usize) -> *mut u8
+    fn CoInitializeEx(reserved: *mut u8, flags: u32) -> i32
+    fn LoadLibraryW(name: *const u16) -> *mut u8
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8
+    fn ShellExecuteW(hwnd: *mut u8, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut u8
+}
+
+@cfg(windows)
+const WM_DESTROY: u32 = 2
+@cfg(windows)
+const WM_QUIT: u32 = 18
+/// WS_OVERLAPPEDWINDOW
+@cfg(windows)
+const WINDOW_STYLE: u32 = 13565952
+@cfg(windows)
+const E_NOINTERFACE: i32 = -2147467262
+
+@cfg(windows)
+pub fn open_url(url: &str) {
+    let op = fumi.base.ipc.wide("open")
+    let u = fumi.base.ipc.wide(url)
+    // SAFETY: 文字列は NUL 終端の UTF-16。SW_SHOWNORMAL（1）
+    unsafe { let _ = ShellExecuteW(std.ptr.null_mut[u8](), op.as_ptr(), u.as_ptr(), std.ptr.null[u16](), std.ptr.null[u16](), 1) }
+}
+
+/// 窓と WebView2 の状態（COM の完了処理から書き換える）
+@cfg(windows)
+struct WinState {
+    hwnd: *mut u8
+    url: Vec[u16]
+    controller: *mut u8
+    failed: bool
+    ready: bool
+    ctrl_handler: *mut u8
+}
+
+/// COM の完了処理の物。先頭は関数表（QueryInterface・AddRef・Release・Invoke）
+@repr(C)
+@cfg(windows)
+struct ComHandler {
+    vtbl: *const usize
+    refs: u32
+    state: *mut WinState
+}
+
+@cfg(windows)
+extern "C" fn h_query(this: *mut u8, iid: *const u8, out: *mut *mut u8) -> i32 {
+    let _ = iid
+    // SAFETY: WebView2 は自分が渡された完了処理（IUnknown か完了処理のインターフェース）を求める。どちらもこの物そのもの
+    unsafe {
+        if out.is_null() { return E_NOINTERFACE }
+        std.intrinsics.ptr_write(out, this)
+        let h = this as *mut ComHandler
+        (*h).refs += 1
+    }
+    0
+}
+
+@cfg(windows)
+extern "C" fn h_addref(this: *mut u8) -> u32 {
+    // SAFETY: this は ComHandler
+    unsafe { let h = this as *mut ComHandler; (*h).refs += 1; (*h).refs }
+}
+
+/// 参照が尽きても解放しない（窓の寿命のあいだに 2 つだけ作る）
+@cfg(windows)
+extern "C" fn h_release(this: *mut u8) -> u32 {
+    // SAFETY: this は ComHandler
+    unsafe { let h = this as *mut ComHandler; if (*h).refs > 0 { (*h).refs -= 1 }; (*h).refs }
+}
+
+/// 環境ができた：窓に WebView2 の制御を作る
+@cfg(windows)
+extern "C" fn env_done(this: *mut u8, hr: i32, env: *mut u8) -> i32 {
+    // SAFETY: this は ComHandler、env は ICoreWebView2Environment（hr が成功のとき）。
+    // CreateCoreWebView2Controller は関数表の 3 番目
+    unsafe {
+        let st = (*(this as *mut ComHandler)).state
+        if hr < 0 || env.is_null() { (*st).failed = true; return 0 }
+        let f = std.intrinsics.ptr_read(slot(env, 3) as *const extern "C" fn(*mut u8, *mut u8, *mut u8) -> i32)
+        let r = f(env, (*st).hwnd, (*st).ctrl_handler)
+        if r < 0 { (*st).failed = true }
+    }
+    0
+}
+
+/// 制御ができた：設定を絞り、橋渡しの画面を開く
+@cfg(windows)
+extern "C" fn ctrl_done(this: *mut u8, hr: i32, ctrl: *mut u8) -> i32 {
+    // SAFETY: this は ComHandler、ctrl は ICoreWebView2Controller（hr が成功のとき）。関数表の位置は WebView2.h の C の定義に合わせる：
+    // Controller：AddRef 1、put_Bounds 6、get_CoreWebView2 25。CoreWebView2：get_Settings 3、Navigate 5。
+    // Settings：put_IsStatusBarEnabled 10、put_AreDevToolsEnabled 12、put_AreDefaultContextMenusEnabled 14
+    unsafe {
+        let st = (*(this as *mut ComHandler)).state
+        if hr < 0 || ctrl.is_null() { (*st).failed = true; return 0 }
+        let addref = std.intrinsics.ptr_read(slot(ctrl, 1) as *const extern "C" fn(*mut u8) -> u32)
+        let _ = addref(ctrl)
+        (*st).controller = ctrl
+        let mut wv = std.ptr.null_mut[u8]()
+        let get_wv = std.intrinsics.ptr_read(slot(ctrl, 25) as *const extern "C" fn(*mut u8, *mut *mut u8) -> i32)
+        if get_wv(ctrl, &mut wv as *mut *mut u8) < 0 || wv.is_null() { (*st).failed = true; return 0 }
+        let mut settings = std.ptr.null_mut[u8]()
+        let get_settings = std.intrinsics.ptr_read(slot(wv, 3) as *const extern "C" fn(*mut u8, *mut *mut u8) -> i32)
+        if get_settings(wv, &mut settings as *mut *mut u8) >= 0 && !settings.is_null() {
+            let put_status = std.intrinsics.ptr_read(slot(settings, 10) as *const extern "C" fn(*mut u8, i32) -> i32)
+            let put_devtools = std.intrinsics.ptr_read(slot(settings, 12) as *const extern "C" fn(*mut u8, i32) -> i32)
+            let put_menus = std.intrinsics.ptr_read(slot(settings, 14) as *const extern "C" fn(*mut u8, i32) -> i32)
+            let _ = put_status(settings, 0)
+            let _ = put_devtools(settings, 0)
+            let _ = put_menus(settings, 0)
+        }
+        resize(st)
+        let nav = std.intrinsics.ptr_read(slot(wv, 5) as *const extern "C" fn(*mut u8, *const u16) -> i32)
+        if nav(wv, (*st).url.as_ptr()) < 0 { (*st).failed = true; return 0 }
+        (*st).ready = true
+    }
+    0
+}
+
+/// 制御の大きさを窓の内側に合わせる（put_Bounds の RECT は 16 バイトなので、Windows x64 では写しへのポインタで渡す）
+@cfg(windows)
+fn resize(st: *mut WinState) {
+    // SAFETY: st は Window が所有する状態。controller は ctrl_done で保持した ICoreWebView2Controller
+    unsafe {
+        if (*st).controller.is_null() { return }
+        let mut rect = [0u8; 16]
+        let _ = GetClientRect((*st).hwnd, &mut rect as *mut u8)
+        let put_bounds = std.intrinsics.ptr_read(slot((*st).controller, 6) as *const extern "C" fn(*mut u8, *const u8) -> i32)
+        let _ = put_bounds((*st).controller, &rect as *const u8)
+    }
+}
+
+@cfg(windows)
+fn slot(obj: *mut u8, idx: usize) -> *const usize {
+    // SAFETY: obj は COM の物で、先頭に関数表へのポインタを持つ。idx は呼出し元がインターフェースの定義に合わせる
+    unsafe { std.intrinsics.ptr_read(obj as *const *const usize).add(idx) }
+}
+
+@cfg(windows)
+fn new_handler(invoke: usize, st: *mut WinState) -> *mut u8 {
+    let q: extern "C" fn(*mut u8, *const u8, *mut *mut u8) -> i32 = h_query
+    let a: extern "C" fn(*mut u8) -> u32 = h_addref
+    let r: extern "C" fn(*mut u8) -> u32 = h_release
+    let vt = Box.into_raw(Box.new([q as usize, a as usize, r as usize, invoke]))
+    Box.into_raw(Box.new(ComHandler { vtbl: vt as *const usize, refs: 1, state: st })) as *mut u8
+}
+
+@cfg(windows)
+extern "C" fn wnd_proc(hwnd: *mut u8, msg: u32, w: usize, l: isize) -> isize {
+    // SAFETY: Win32 の窓の手続き。閉じたら終了の知らせを積み、他は既定の処理に任せる
+    unsafe {
+        if msg == WM_DESTROY { PostQuitMessage(0); return 0 }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+
+@cfg(windows)
+pub struct Window {
+    st: *mut WinState
+    closed: bool
+    last_size: [16]u8
+}
+
+@cfg(windows)
+impl Window {
+    /// 窓を作り、WebView2 の準備を始める（完了は pump の中で届く）。窓を作れなければ None
+    pub fn open(title: &str, url: &str, data_dir: &str) -> Option[Window] {
+        let class = fumi.base.ipc.wide("FumiWindow")
+        let t = fumi.base.ipc.wide(title)
+        let proc_: extern "C" fn(*mut u8, u32, usize, isize) -> isize = wnd_proc
+        // SAFETY: WNDCLASSEXW（80 バイト）を組み立てて登録し、窓を作る。文字列は窓の登録の間生きている（クラス名は登録後も参照されるので漏らす）
+        unsafe {
+            let _ = CoInitializeEx(std.ptr.null_mut[u8](), 2)
+            let inst = GetModuleHandleW(std.ptr.null[u16]())
+            let mut wc = [0u8; 80]
+            put32(&mut wc, 0, 80)
+            put64(&mut wc, 8, proc_ as usize as u64)
+            put64(&mut wc, 24, inst as usize as u64)
+            // IDC_ARROW（32512）
+            put64(&mut wc, 40, LoadCursorW(std.ptr.null_mut[u8](), 32512) as usize as u64)
+            // COLOR_WINDOW + 1
+            put64(&mut wc, 48, 6u64)
+            let leaked = Box.into_raw(Box.new(class))
+            put64(&mut wc, 64, (*leaked).as_ptr() as usize as u64)
+            let _ = RegisterClassExW(&wc as *const u8)
+            let hwnd = CreateWindowExW(0, (*leaked).as_ptr(), t.as_ptr(), WINDOW_STYLE, -2147483648, -2147483648, 1100, 760,
+                std.ptr.null_mut[u8](), std.ptr.null_mut[u8](), inst, std.ptr.null_mut[u8]())
+            if hwnd.is_null() { return None }
+            let _ = ShowWindow(hwnd, 1)
+            let _ = UpdateWindow(hwnd)
+            let st = Box.into_raw(Box.new(WinState { hwnd: hwnd, url: fumi.base.ipc.wide(url), controller: std.ptr.null_mut[u8](), failed: false, ready: false, ctrl_handler: std.ptr.null_mut[u8]() }))
+            let w = Window { st: st, closed: false, last_size: [0u8; 16] }
+            // WebView2Loader.dll を実行ファイルの隣から読み、環境を作る
+            let lib = LoadLibraryW(fumi.base.ipc.wide("WebView2Loader.dll").as_ptr())
+            if lib.is_null() { (*st).failed = true; return Some(w) }
+            let p = GetProcAddress(lib, b"CreateCoreWebView2EnvironmentWithOptions\0".as_ptr())
+            if p.is_null() { (*st).failed = true; return Some(w) }
+            let create = std.intrinsics.ptr_read(&p as *const *mut u8 as *const extern "C" fn(*const u16, *const u16, *mut u8, *mut u8) -> i32)
+            let ed: extern "C" fn(*mut u8, i32, *mut u8) -> i32 = env_done
+            let cd: extern "C" fn(*mut u8, i32, *mut u8) -> i32 = ctrl_done
+            (*st).ctrl_handler = new_handler(cd as usize, st)
+            let env_h = new_handler(ed as usize, st)
+            let dir = fumi.base.ipc.wide(data_dir)
+            if create(std.ptr.null[u16](), dir.as_ptr(), std.ptr.null_mut[u8](), env_h) < 0 { (*st).failed = true }
+            Some(w)
+        }
+    }
+
+    /// 窓のメッセージを処理する。窓が閉じたら false
+    pub fn pump(&mut self) -> bool {
+        if self.closed { return false }
+        let mut msg = [0u8; 48]
+        // SAFETY: MSG（48 バイト）を受け取り、窓の手続きへ渡す。message は 8 バイト目の u32
+        unsafe {
+            while PeekMessageW(&mut msg as *mut u8, std.ptr.null_mut[u8](), 0, 0, 1) != 0 {
+                let m = (msg[8] as u32) | ((msg[9] as u32) << 8) | ((msg[10] as u32) << 16) | ((msg[11] as u32) << 24)
+                if m == WM_QUIT { self.closed = true; return false }
+                let _ = TranslateMessage(&msg as *const u8)
+                let _ = DispatchMessageW(&msg as *const u8)
+            }
+            // 大きさが変わったら WebView2 を合わせる
+            let mut rect = [0u8; 16]
+            let _ = GetClientRect((*self.st).hwnd, &mut rect as *mut u8)
+            if rect != self.last_size { self.last_size = rect; resize(self.st) }
+        }
+        true
+    }
+
+    pub fn ready(&self) -> bool {
+        // SAFETY: st は自分が所有する状態
+        unsafe { (*self.st).ready }
+    }
+    pub fn failed(&self) -> bool {
+        // SAFETY: 同上
+        unsafe { (*self.st).failed }
+    }
+    pub fn close(&mut self) {
+        if self.closed { return }
+        // SAFETY: 自分の窓
+        unsafe { let _ = DestroyWindow((*self.st).hwnd) }
+        self.closed = true
+    }
+}
+
+@cfg(windows)
+fn put32(b: &mut [80]u8, off: usize, v: u32) {
+    let mut i = 0usize
+    while i < 4 { b[off + i] = ((v >> ((i as u32) * 8)) & 255u32) as u8; i += 1 }
+}
+@cfg(windows)
+fn put64(b: &mut [80]u8, off: usize, v: u64) {
+    let mut i = 0usize
+    while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+}
