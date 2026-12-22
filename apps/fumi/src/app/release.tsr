@@ -65,7 +65,7 @@ pub fn run(args: &[]String) -> Result[(), String] {
         let path = pos[j].as_str()
         let data = std.fs.read(path).map_err(|e: std.fs.IoError| -> String { format("{}", e) })?
         let name = basename(path)
-        let platform = if name.ends_with(".msix") || name.contains("windows") { "windows-x64" } else { "linux-x86_64" }
+        let platform = if name.ends_with(".msix") { "windows-x64-msix" } else if name.ends_with(".exe") || name.contains("windows") { "windows-x64" } else { "linux-x86_64" }
         let mut p = json.obj().with("platform", json.s(platform)).with("name", Json.Str(name.clone())).with("size", json.int(data.len() as i64))
             .with("blake2b", json.b64(crypto.blake2b(32, data.as_slice(), b"").as_slice()))
         if !url_base.is_empty() { p.set("url", Json.Str(format("{}/{}", url_base, name))) }

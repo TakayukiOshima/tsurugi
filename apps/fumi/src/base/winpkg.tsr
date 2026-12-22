@@ -1,0 +1,130 @@
+//! Windows 版の更新の適用（基本設計書 13.2 の手順 3・5、N-U-03・05）。
+//!
+//! - コード署名の検証：WinVerifyTrust（WINTRUST_ACTION_GENERIC_VERIFY_V2）。MSIX の署名と、その証明書が信頼できることを確かめる
+//! - 適用：Windows.Management.Deployment.PackageManager.AddPackageAsync（ForceApplicationShutdown）。
+//!   更新で止められた監視プロセスは、RegisterApplicationRestart で登録したコマンドで Windows が起動し直す
+//!
+//! Linux では使わない（失敗を返す）。
+
+@cfg(not(windows))
+pub fn verify_signature(path: &str) -> Result[(), String] { let _ = path; Err(String.from("code signatures are checked only on Windows")) }
+@cfg(not(windows))
+pub fn install(path: &str) -> Result[(), String] { let _ = path; Err(String.from("MSIX packages are installed only on Windows")) }
+@cfg(not(windows))
+pub fn register_restart(args: &str) { let _ = args }
+
+// ------------------------------------------------------------ Windows
+
+@cfg(windows)
+use fumi.base.winrt
+
+@cfg(windows)
+extern "C" {
+    fn WinVerifyTrust(hwnd: *mut u8, action: *const u8, data: *mut u8) -> i32
+    fn RegisterApplicationRestart(cmdline: *const u16, flags: u32) -> i32
+    fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: *mut *mut u16) -> u32
+}
+
+@cfg(windows)
+const WINTRUST_ACTION_GENERIC_VERIFY_V2: &str = "00aac56b-cd44-11d0-8cc2-00c04fc295ee"
+@cfg(windows)
+const IID_URI_FACTORY: &str = "44a9796f-723e-4fdf-a218-033e75b0c084"
+@cfg(windows)
+const IID_PACKAGE_MANAGER: &str = "9a7d4b65-5e8f-4fc7-a2e5-7f6925cb8b53"
+/// 適用を待つ最長の時間
+@cfg(windows)
+const INSTALL_TIMEOUT_MS: u64 = 600000
+
+@cfg(windows)
+fn put_u32(b: &mut Vec[u8], off: usize, v: u32) {
+    let mut i = 0usize
+    while i < 4 { b[off + i] = ((v >> ((i as u32) * 8)) & 255u32) as u8; i += 1 }
+}
+@cfg(windows)
+fn put_u64(b: &mut Vec[u8], off: usize, v: u64) {
+    let mut i = 0usize
+    while i < 8 { b[off + i] = ((v >> ((i as u64) * 8)) & 255u64) as u8; i += 1 }
+}
+
+/// 絶対パス（UTF-16、NUL 終端）
+@cfg(windows)
+fn full_path(path: &str) -> Vec[u16] {
+    let w = fumi.base.ipc.wide(path)
+    let mut buf = Vec.repeat_value(0u16, 4096)
+    // SAFETY: buf は 4096 文字
+    let n = unsafe { GetFullPathNameW(w.as_ptr(), 4096, buf.as_mut_ptr(), std.ptr.null_mut[*mut u16]()) }
+    if n == 0 || n >= 4096 { return w }
+    buf.truncate(n as usize)
+    buf.push(0u16)
+    buf
+}
+
+@cfg(windows)
+pub fn verify_signature(path: &str) -> Result[(), String] {
+    let file = full_path(path)
+    // WINTRUST_FILE_INFO：cbStruct@0、pcwszFilePath@8、hFile@16、pgKnownSubject@24（32 バイト）
+    let mut fi = Vec.repeat_value(0u8, 32)
+    put_u32(&mut fi, 0, 32)
+    put_u64(&mut fi, 8, file.as_ptr() as usize as u64)
+    // WINTRUST_DATA：cbStruct@0、dwUIChoice@24 = WTD_UI_NONE（2）、fdwRevocationChecks@28 = WTD_REVOKE_NONE（0）、
+    // dwUnionChoice@32 = WTD_CHOICE_FILE（1）、pFile@40、dwStateAction@48（1 = 検証、2 = 後始末）、hWVTStateData@56（88 バイト）
+    let mut wd = Vec.repeat_value(0u8, 88)
+    put_u32(&mut wd, 0, 88)
+    put_u32(&mut wd, 24, 2)
+    put_u32(&mut wd, 32, 1)
+    put_u64(&mut wd, 40, fi.as_ptr() as usize as u64)
+    put_u32(&mut wd, 48, 1)
+    let action = winrt.guid(WINTRUST_ACTION_GENERIC_VERIFY_V2)
+    // SAFETY: 構造体は上の配置で、file・fi は呼出しの間生きている。検証の後、同じ構造体で後始末（WTD_STATEACTION_CLOSE）をする
+    let r = unsafe {
+        let r = WinVerifyTrust(18446744073709551615usize as *mut u8, &action as *const u8, wd.as_mut_ptr())
+        put_u32(&mut wd, 48, 2)
+        let _ = WinVerifyTrust(18446744073709551615usize as *mut u8, &action as *const u8, wd.as_mut_ptr())
+        r
+    }
+    if r != 0 { return Err(format("the package's code signature is not trusted (0x{:x})", r as u32)) }
+    Ok(())
+}
+
+@cfg(windows)
+pub fn install(path: &str) -> Result[(), String] {
+    let fp = full_path(path)
+    let full = fumi.base.ipc.from_wide(&fp.as_slice()[0..fp.len() - 1])
+    // file:///C:/… の URI
+    let uri_text = format("file:///{}", full.replace("\\", "/"))
+    let uf = winrt.factory("Windows.Foundation.Uri", IID_URI_FACTORY)?
+    let h = winrt.hstring(uri_text.as_str())
+    let mut uri = std.ptr.null_mut[u8]()
+    // SAFETY: IUriRuntimeClassFactory.CreateUri（IInspectable の 6 つの後の 1 番目：6）
+    let hr = unsafe {
+        let f = std.intrinsics.ptr_read(winrt.slot(uf, 6) as *const extern "C" fn(*mut u8, *mut u8, *mut *mut u8) -> i32)
+        f(uf, h, &mut uri as *mut *mut u8)
+    }
+    winrt.drop_hstring(h)
+    winrt.release(uf)
+    if hr < 0 || uri.is_null() { return Err(format("CreateUri failed (0x{:x})", hr as u32)) }
+    let inst = match winrt.activate("Windows.Management.Deployment.PackageManager") { Ok(i) => i, Err(e) => { winrt.release(uri); return Err(e) } }
+    let pm = match winrt.query(inst, &winrt.guid(IID_PACKAGE_MANAGER)) { Some(p) => p, None => { winrt.release(inst); winrt.release(uri); return Err(String.from("no IPackageManager")) } }
+    winrt.release(inst)
+    let mut op = std.ptr.null_mut[u8]()
+    // SAFETY: IPackageManager.AddPackageAsync（6）：依存なし、DeploymentOptions.ForceApplicationShutdown（1）
+    let hr = unsafe {
+        let f = std.intrinsics.ptr_read(winrt.slot(pm, 6) as *const extern "C" fn(*mut u8, *mut u8, *mut u8, u32, *mut *mut u8) -> i32)
+        f(pm, uri, std.ptr.null_mut[u8](), 1, &mut op as *mut *mut u8)
+    }
+    winrt.release(pm)
+    winrt.release(uri)
+    if hr < 0 || op.is_null() { return Err(format("AddPackageAsync failed (0x{:x})", hr as u32)) }
+    let (status, err) = winrt.await_status(op, INSTALL_TIMEOUT_MS)
+    winrt.release(op)
+    if status != 1u32 { return Err(format("the package was not installed (status {}, 0x{:x})", status, err as u32)) }
+    Ok(())
+}
+
+/// 更新で止められたら、この引数で起動し直してもらう（RegisterApplicationRestart。実行ファイルの名前は含めない）
+@cfg(windows)
+pub fn register_restart(args: &str) {
+    let w = fumi.base.ipc.wide(args)
+    // SAFETY: w は NUL 終端。フラグ 0（どの理由の再起動も受ける）
+    unsafe { let _ = RegisterApplicationRestart(w.as_ptr(), 0) }
+}

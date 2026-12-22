@@ -33,9 +33,10 @@ pub const DEFAULT_SOURCE: &str = "https://api.github.com/repos/TakayukiOshima/ts
 /// パッケージの上限
 pub const MAX_PACKAGE: usize = 268435456
 
-/// このビルドのパッケージの種類（コンパイル時に対象で決まる）
+/// このビルドのパッケージの種類。Windows は MSIX で入れたもの（windows-x64-msix）と、
+/// 実行ファイルを置いただけのもの（windows-x64。Linux と同じく実行ファイルを置き換える）を分ける
 @cfg(windows)
-pub fn platform() -> &'static str { "windows-x64" }
+pub fn platform() -> &'static str { if fumi.base.tray.packaged() { "windows-x64-msix" } else { "windows-x64" } }
 @cfg(not(windows))
 pub fn platform() -> &'static str { "linux-x86_64" }
 
