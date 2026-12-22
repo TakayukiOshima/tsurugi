@@ -33,8 +33,11 @@ pub const DEFAULT_SOURCE: &str = "https://api.github.com/repos/TakayukiOshima/ts
 /// パッケージの上限
 pub const MAX_PACKAGE: usize = 268435456
 
-/// このビルドのパッケージの種類
-pub fn platform() -> &'static str { if std.env.var("WINDIR").is_some() { "windows-x64" } else { "linux-x86_64" } }
+/// このビルドのパッケージの種類（コンパイル時に対象で決まる）
+@cfg(windows)
+pub fn platform() -> &'static str { "windows-x64" }
+@cfg(not(windows))
+pub fn platform() -> &'static str { "linux-x86_64" }
 
 /// 版の比較（"1.2.3"）。数でない部分は 0 とみなす
 pub fn version_cmp(a: &str, b: &str) -> std.cmp.Ordering {

@@ -25,6 +25,7 @@
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
+| §3.12 | 条件付きコンパイル @cfg・std.target | run/cfg_target（Linux・Windows で別の項目が残る）、ui/cfg_errors、suite cfg_test_predicate |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |
 | §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |
 | §5.4.6 | 配列への可変な範囲添字 | run/array_range_index_mut、ownership/array_range_mut_ok、array_range_mut_requires_mut、array_range_mut_conflict、array_range_mut_closure_fnmut |

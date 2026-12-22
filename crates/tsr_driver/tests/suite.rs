@@ -641,6 +641,26 @@ fn debuginfo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// @cfg(test)：tsr test のビルドでだけ真になり、tsr build では偽になる（§3.12）
+#[test]
+fn cfg_test_predicate() {
+    let dir = std::env::temp_dir().join(format!("tsr-cfg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Tsurugi.toml"), "[package]\nname = \"cfg_demo\"\nversion = \"0.1.0\"\nedition = \"2031\"\n").unwrap();
+    std::fs::write(
+        dir.join("src/main.tsr"),
+        "@cfg(test)\nfn mode() -> &'static str { \"test\" }\n@cfg(not(test))\nfn mode() -> &'static str { \"build\" }\n\n// 試験のときだけある補助\n@cfg(test)\nfn helper() -> i32 { 41 }\n\nfn main() { println(\"{}\", mode()) }\n\n@test\nfn in_test_mode() {\n    assert(mode() == \"test\")\n    assert(helper() + 1 == 42)\n}\n",
+    )
+    .unwrap();
+    let o = tsr().arg("test").current_dir(&dir).output().unwrap();
+    let text = output_text(&o);
+    assert!(o.status.success() && text.contains("1 passed"), "{}", text);
+    let o = tsr().arg("run").current_dir(&dir).output().unwrap();
+    assert_eq!(output_text(&o).trim(), "build");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// tsr test：プロパティベーステスト（@property、反例の縮小）・ドキュメント内テスト・@should_panic（T-09）
 #[test]
 fn testing() {
