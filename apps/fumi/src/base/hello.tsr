@@ -26,13 +26,14 @@ pub fn result_name(v: i32) -> &'static str {
 // ------------------------------------------------------------ Windows
 
 @cfg(windows)
+use fumi.base.winrt
+@cfg(windows)
+use fumi.base.winrt.{guid, slot, release, hstring, await_enum}
+
+@cfg(windows)
 extern "C" {
-    fn RoInitialize(kind: u32) -> i32
-    fn RoGetActivationFactory(class_id: *mut u8, iid: *const u8, factory: *mut *mut u8) -> i32
-    fn WindowsCreateString(s: *const u16, len: u32, out: *mut *mut u8) -> i32
     fn WindowsDeleteString(s: *mut u8) -> i32
     fn GetForegroundWindow() -> *mut u8
-    fn Sleep(ms: u32)
 }
 
 @cfg(windows)
@@ -44,113 +45,13 @@ const IID_INTEROP: &str = "39e050c3-4e74-441a-8dc0-b81104df949c"
 /// IAsyncOperation<UserConsentVerificationResult>
 @cfg(windows)
 const IID_ASYNC_RESULT: &str = "fd596ffd-2318-558f-9dbe-d21df43764a5"
-@cfg(windows)
-const IID_ASYNC_INFO: &str = "00000036-0000-0000-c000-000000000046"
 /// 利用者が確認を終えるまで待つ最長の時間
 @cfg(windows)
 const VERIFY_TIMEOUT_MS: u64 = 120000
 
-/// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" を GUID の配置（Data1〜3 は小さい桁が先）にする
+/// このクラスの工場（IID は求めるインターフェース）
 @cfg(windows)
-fn guid(s: &str) -> [16]u8 {
-    let hex = s.replace("-", "")
-    let b = fumi.base.enc.unhex(hex.as_str()).unwrap_or(Vec.repeat_value(0u8, 16))
-    let mut g = [0u8; 16]
-    g[0] = b[3]; g[1] = b[2]; g[2] = b[1]; g[3] = b[0]
-    g[4] = b[5]; g[5] = b[4]
-    g[6] = b[7]; g[7] = b[6]
-    let mut i = 8usize
-    while i < 16 { g[i] = b[i]; i += 1 }
-    g
-}
-
-/// COM の関数表の idx 番目の欄の位置（呼出し側がその欄を関数ポインタとして読む）
-@cfg(windows)
-fn slot(obj: *mut u8, idx: usize) -> *const usize {
-    // SAFETY: obj は COM の物で、先頭に関数表へのポインタを持つ。idx はその表の範囲内（呼出し元がインターフェースの定義に合わせる）
-    unsafe {
-        let vt = std.intrinsics.ptr_read(obj as *const *const usize)
-        vt.add(idx)
-    }
-}
-
-@cfg(windows)
-fn release(obj: *mut u8) {
-    if obj.is_null() { return }
-    // SAFETY: IUnknown.Release（2 番目）
-    unsafe {
-        let f = std.intrinsics.ptr_read(slot(obj, 2) as *const extern "C" fn(*mut u8) -> u32)
-        let _ = f(obj)
-    }
-}
-
-@cfg(windows)
-fn query(obj: *mut u8, iid: &[16]u8) -> Option[*mut u8] {
-    let mut out = std.ptr.null_mut[u8]()
-    // SAFETY: IUnknown.QueryInterface（0 番目）
-    let hr = unsafe {
-        let f = std.intrinsics.ptr_read(slot(obj, 0) as *const extern "C" fn(*mut u8, *const u8, *mut *mut u8) -> i32)
-        f(obj, iid as *const u8, &mut out as *mut *mut u8)
-    }
-    if hr < 0 || out.is_null() { None } else { Some(out) }
-}
-
-/// HSTRING を作る（使い終えたら WindowsDeleteString）
-@cfg(windows)
-fn hstring(s: &str) -> *mut u8 {
-    let w = fumi.base.ipc.wide(s)
-    let mut h = std.ptr.null_mut[u8]()
-    // SAFETY: w は NUL 終端の UTF-16。長さは NUL を除く
-    unsafe { let _ = WindowsCreateString(w.as_ptr(), (w.len() - 1) as u32, &mut h as *mut *mut u8) }
-    h
-}
-
-@cfg(windows)
-fn factory(iid: &str) -> Result[*mut u8, String] {
-    let cls = hstring(CLASS)
-    let id = guid(iid)
-    let mut f = std.ptr.null_mut[u8]()
-    // SAFETY: COM の初期化（マルチスレッド、既に初期化済みでもよい）と、クラスの工場の取得。cls は使い終えて消す
-    let hr = unsafe {
-        let _ = RoInitialize(1)
-        let hr = RoGetActivationFactory(cls, &id as *const u8, &mut f as *mut *mut u8)
-        let _ = WindowsDeleteString(cls)
-        hr
-    }
-    if hr < 0 || f.is_null() { return Err(format("RoGetActivationFactory failed (0x{:x})", hr as u32)) }
-    Ok(f)
-}
-
-/// IAsyncOperation<列挙型> の完了を待ち、結果を返す
-@cfg(windows)
-fn await_enum(op: *mut u8, timeout_ms: u64) -> Result[i32, String] {
-    let info = match query(op, &guid(IID_ASYNC_INFO)) { Some(i) => i, None => { release(op); return Err(String.from("no IAsyncInfo")) } }
-    let start = std.time.unix_ms()
-    let mut status = 0u32
-    loop {
-        // SAFETY: IAsyncInfo.get_Status（IInspectable の 6 つの後の 2 番目：7）
-        let hr = unsafe {
-            let f = std.intrinsics.ptr_read(slot(info, 7) as *const extern "C" fn(*mut u8, *mut u32) -> i32)
-            f(info, &mut status as *mut u32)
-        }
-        if hr < 0 { break }
-        if status != 0u32 { break }
-        if std.time.unix_ms() - start > timeout_ms { break }
-        // SAFETY: 引数は待つ時間だけ
-        unsafe { Sleep(20) }
-    }
-    release(info)
-    if status != 1u32 { release(op); return Err(format("the operation did not complete (status {})", status)) }
-    let mut v = -1i32
-    // SAFETY: IAsyncOperation<T>.GetResults（IInspectable の 6 つと put_Completed・get_Completed の後：8）
-    let hr = unsafe {
-        let f = std.intrinsics.ptr_read(slot(op, 8) as *const extern "C" fn(*mut u8, *mut i32) -> i32)
-        f(op, &mut v as *mut i32)
-    }
-    release(op)
-    if hr < 0 { return Err(format("GetResults failed (0x{:x})", hr as u32)) }
-    Ok(v)
-}
+fn factory(iid: &str) -> Result[*mut u8, String] { winrt.factory(CLASS, iid) }
 
 @cfg(windows)
 pub fn availability() -> Result[i32, String] {

@@ -897,7 +897,88 @@ def scenario_windows(base):
         subprocess.run(["wineserver", "-k"], capture_output=True)
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows}
+def scenario_windows_update(base):
+    """Windows 版（MSIX でない配置）の更新：署名付きのリリース情報とパッケージを監視プロセスがコアへ渡し、
+    承認すると実行ファイルを置き換えて監視プロセスとコアを起動し直す（wine）"""
+    if shutil.which("wine") is None or not os.path.exists(WIN_EXE):
+        print("skip windows_update: needs wine and fumi.exe")
+        return
+    subprocess.run(["wineserver", "-k"], capture_output=True)
+    keyfile = os.path.join(base, "release.key")
+    pub = subprocess.run([BIN, "release", "keygen", keyfile], capture_output=True, text=True, timeout=30).stdout.strip()
+    rel = os.path.join(base, "release"); os.makedirs(rel)
+    pkg = os.path.join(rel, "fumi-windows-x64.exe")
+    shutil.copy(WIN_EXE, pkg)
+    out = subprocess.run([BIN, "release", "sign", keyfile, "0.2.0", pkg, "--notes", "windows update"], cwd=rel, capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout + out.stderr
+    inst = os.path.join(base, "install"); os.makedirs(inst)
+    exe = os.path.join(inst, "fumi.exe"); shutil.copy(WIN_EXE, exe)
+    for dll in ("msquic.dll", "WebView2Loader.dll"):
+        shutil.copy(os.path.join(ROOT, "winlibs", "bin", dll), inst)
+    a = WinPeer("winupd", base)
+    a.env.update({"FUMI_UPDATE_TRUST": pub, "FUMI_NO_UPDATE_CHECK": "1", "FUMI_NO_AUTOSTART": "1", "FUMI_NO_TRAY": "1"})
+    win_exe = "Z:" + exe.replace("/", "\\")
+    def wrun(*args, timeout=60):
+        return subprocess.run(["wine", exe, "--home", a.home, *args], env=a.env, capture_output=True, text=True, timeout=timeout)
+    assert wrun("init", "--name", "winupd").returncode == 0
+    g = subprocess.Popen(["wine", exe, "--home", a.home, "guard", "--bind", "127.0.0.1"], env=a.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        try:
+            pid1 = wait_for(lambda: (lambda r: json.loads(r.stdout)["pid"] if r.returncode == 0 else None)(wrun("rpc", "system.ping", timeout=20)), 90, "Windows core")
+        except AssertionError:
+            g.kill()
+            raise AssertionError("guard:\n" + g.communicate(timeout=10)[0])
+        b64 = lambda path: base64.urlsafe_b64encode(open(path, "rb").read()).decode().rstrip("=")
+        # 監視プロセスが GitHub から取ったパッケージを渡すのと同じ（コアは検証してから updates/ へ移す）
+        dl = os.path.join(base, "download.exe"); shutil.copy(pkg, dl)
+        r = wrun("rpc", "update.offer", json.dumps({"manifest": b64(os.path.join(rel, "fumi-release.json")), "sig": b64(os.path.join(rel, "fumi-release.json.sig")),
+                                                     "package_path": "Z:" + dl.replace("/", "\\")}))
+        assert r.returncode == 0 and json.loads(r.stdout)["accepted"], r.stdout + r.stderr
+        st = json.loads(wrun("rpc", "update.status").stdout)
+        assert st["platform"] == "windows-x64" and st["available"]["version"] == "0.2.0" and st["available"]["downloaded"], st
+        assert wrun("rpc", "update.approve", json.dumps({"version": "0.2.0"})).returncode == 0
+        wait_for(lambda: os.path.exists(exe + ".old"), 60, "executable replaced on Windows")
+        g.wait(timeout=60)
+        pid2 = wait_for(lambda: (lambda r: json.loads(r.stdout)["pid"] if r.returncode == 0 and json.loads(r.stdout)["pid"] != pid1 else None)(wrun("rpc", "system.ping")), 60, "new Windows core")
+        assert json.loads(wrun("rpc", "update.status").stdout)["available"] is None
+        assert open(exe, "rb").read() == open(pkg, "rb").read()
+        wrun("rpc", "system.shutdown")
+    finally:
+        if g.poll() is None:
+            g.kill()
+        time.sleep(3)
+        subprocess.run(["wineserver", "-k"], capture_output=True)
+
+
+def scenario_msix(base):
+    """MSIX：組み立て（AppxManifest・ブロックマップ・内容の型）、osslsigncode による署名と検証、改ざんの検出"""
+    if shutil.which("osslsigncode") is None or not os.path.exists(WIN_EXE):
+        print("skip msix: needs osslsigncode and fumi.exe")
+        return
+    key, cert = os.path.join(base, "key.pem"), os.path.join(base, "cert.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=Fumi Test",
+                    "-addext", "extendedKeyUsage=codeSigning"], capture_output=True, check=True)
+    out = os.path.join(base, "Fumi_0.2.0_x64.msix")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "make-msix.py"), "--version", "0.2.0", "--out", out, "--publisher", "CN=Fumi Test",
+                        "--sign-cert", cert, "--sign-key", key], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    import zipfile
+    with zipfile.ZipFile(out) as z:
+        names = z.namelist()
+        manifest = z.read("AppxManifest.xml").decode()
+    for n in ("fumi.exe", "msquic.dll", "WebView2Loader.dll", "ui/index.html", "AppxBlockMap.xml", "[Content_Types].xml", "AppxSignature.p7x"):
+        assert n in names, (n, names)
+    assert 'Version="0.2.0.0"' in manifest and 'Publisher="CN=Fumi Test"' in manifest and 'uap10:Parameters="guard"' in manifest
+    v = subprocess.run(["osslsigncode", "verify", "-in", out, "-CAfile", cert], capture_output=True, text=True)
+    assert v.returncode == 0 and "Succeeded" in v.stdout, v.stdout + v.stderr
+    bad = bytearray(open(out, "rb").read())
+    i = bad.find(b"This program cannot be run in DOS mode"); bad[i] ^= 1
+    open(out + ".bad", "wb").write(bad)
+    v = subprocess.run(["osslsigncode", "verify", "-in", out + ".bad", "-CAfile", cert], capture_output=True, text=True)
+    assert v.returncode != 0, "tampered package must fail verification"
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows, "windows_update": scenario_windows_update, "msix": scenario_msix}
 
 def main():
     global BIN

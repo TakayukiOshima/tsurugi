@@ -202,12 +202,25 @@ impl Guard {
             println("[guard] update verification failed; discarded")
             return
         }
-        if update.platform() == "windows-x64" {
-            // Windows：PackageManager.AddPackageAsync（ForceApplicationShutdown）で MSIX を更新し、MSIX のコード署名もここで検証される
-            println("[guard] MSIX の適用は Windows 版の監視プロセスが行います")
-            return
+        if update.platform() == "windows-x64-msix" {
+            // Windows（MSIX）：コード署名を確かめ（N-U-03 の ②）、コアを止めてから PackageManager.AddPackageAsync で更新する。
+            // 更新で止められた監視プロセスは、起動時に RegisterApplicationRestart で登録した引数で Windows が起動し直す
+            match fumi.base.winpkg.verify_signature(pkg.as_str()) {
+                Ok(()) => {}
+                Err(e) => { println("[guard] {}; discarded", e); return }
+            }
+            self.notify("Fumi", format("版 {} に更新しています", version).as_str())
+            self.shutdown_core()
+            match fumi.base.winpkg.install(pkg.as_str()) {
+                Ok(()) => { println("[guard] updated to {}", version); std.process.exit(0) }
+                Err(e) => {
+                    println("[guard] update failed: {}", e)
+                    let _ = self.sup.start()
+                    return
+                }
+            }
         }
-        // Linux：実行ファイルを置き換える。古い版は .old として残す
+        // Linux と、MSIX でない Windows：実行ファイルを置き換える。古い版は .old として残す（Windows でも動いている実行ファイルの名前は変えられる）
         let new_path = format("{}.new", self.exe)
         let data = match std.fs.read(pkg.as_str()) { Ok(d) => d, Err(_) => return }
         if std.fs.write_bytes(new_path.as_str(), data.as_slice()).is_err() { println("[guard] cannot write {}", new_path); return }
@@ -260,6 +273,8 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
         rpc: None, locked: false, started_at: now(), last_connect_try: 0, checking_disabled: std.env.var("FUMI_NO_UPDATE_CHECK").is_some(),
         tray: if std.env.var("FUMI_NO_TRAY").is_some() { None } else { fumi.base.tray.Tray.create("Fumi") }, paused: false }
     if g.tray.is_some() { println("[guard] tray icon added") }
+    // MSIX の更新（ForceApplicationShutdown）で止められたら、Windows に同じ引数で起動し直してもらう
+    if fumi.base.tray.packaged() { fumi.base.winpkg.register_restart(format("--home \"{}\" guard", home).as_str()) }
     g.sup.start().map_err(|e: std.error.Error| -> String { format("{}", e) })?
     println("[guard] core started (pid {})", g.sup.pid().unwrap_or(0))
     let mut last_check_try = 0u64
