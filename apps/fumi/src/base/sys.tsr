@@ -196,9 +196,20 @@ pub fn global_ipv6_addrs() -> Vec[String] {
 }
 
 @cfg(unix)
-/// ネットワークの変化（アドレス・リンクの増減）を知らせる netlink ソケット（F-W-06）。
+/// ネットワークの変化（アドレス・リンクの増減）を知らせる netlink ソケット（F-W-06）を作り、印 tag で待ち合わせに加える。
 /// Windows 版は NotifyIpInterfaceChange で同じ役割を果たす。作れなければ -1
-pub fn netlink_route() -> i32 {
+pub fn netlink_route(ep: &mut Epoll, tag: u64) -> i32 {
+    let fd = netlink_socket()
+    if fd >= 0 { let _ = ep.add(fd, tag) }
+    fd
+}
+
+/// 試験・診断用の模擬（Linux は netlink に書けないので何もしない）
+@cfg(unix)
+pub fn simulate_change(ep: &Epoll) -> bool { let _ = ep; false }
+
+@cfg(unix)
+fn netlink_socket() -> i32 {
     // sockaddr_nl：nl_family(u16)=AF_NETLINK、nl_pad、nl_pid(u32)=0、nl_groups(u32)
     // RTMGRP_LINK(1) | RTMGRP_IPV4_IFADDR(0x10) | RTMGRP_IPV6_IFADDR(0x100)
     let mut sa = [0u8; 12]
@@ -260,6 +271,8 @@ pub struct Epoll {
     pub port: *mut u8
     qbox: *mut *mut u8
     socks: Vec[(u64, u64)]
+    /// ネットワークの変化の知らせの宛先（netlink_route が作る）
+    change_ctx: *mut u8
 }
 
 @cfg(windows)
@@ -267,7 +280,7 @@ impl Epoll {
     pub fn new() -> Epoll {
         // SAFETY: INVALID_HANDLE_VALUE（-1）で新しい I/O 完了ポートを作る。同時に動かすスレッドは 1 つ
         let port = unsafe { CreateIoCompletionPort(18446744073709551615usize as *mut u8, std.ptr.null_mut[u8](), 0, 1) }
-        Epoll { port: port, qbox: Box.into_raw(Box.new(port)), socks: Vec.new() }
+        Epoll { port: port, qbox: Box.into_raw(Box.new(port)), socks: Vec.new(), change_ctx: std.ptr.null_mut[u8]() }
     }
     pub fn queue_ptr(&self) -> *mut u8 { self.qbox as *mut u8 }
     /// ソケットを読込み可能の監視に加える。data は Ready.data として返る（4096 未満であること）
@@ -395,8 +408,71 @@ pub fn global_ipv6_addrs() -> Vec[String] {
     out
 }
 
-/// Windows のネットワークの変化（NotifyIpInterfaceChange）は未対応。-1 を返し、監視しない
 @cfg(windows)
-pub fn netlink_route() -> i32 { -1 }
+extern "C" {
+    fn NotifyIpInterfaceChange(family: u16, cb: extern "C" fn(*mut u8, *mut u8, u32), ctx: *mut u8, initial: u8, handle: *mut *mut u8) -> u32
+    fn PowerRegisterSuspendResumeNotification(flags: u32, recipient: *const u8, handle: *mut *mut u8) -> u32
+    fn PostQueuedCompletionStatus(port: *mut u8, bytes: u32, key: usize, ov: *mut u8) -> i32
+}
+
+/// 変化の知らせの宛先（OS のスレッドから呼ばれるので、待ち合わせの I/O 完了ポートに印を積むだけにする）
 @cfg(windows)
-pub fn drain(fd: i32) -> bool { let _ = fd; false }
+struct ChangeCtx {
+    port: *mut u8
+    tag: u64
+}
+
+/// 変化があったことを待ち合わせに知らせる（OS の知らせと、試験用の模擬で使う）
+@cfg(windows)
+fn post_change(ctx: *mut u8) {
+    // SAFETY: ctx は watch_changes が作って手放さない ChangeCtx。lpOverlapped に印（4096 未満）を入れて積む
+    unsafe {
+        let c = ctx as *mut ChangeCtx
+        let _ = PostQueuedCompletionStatus((*c).port, 0, 0, (*c).tag as usize as *mut u8)
+    }
+}
+
+@cfg(windows)
+extern "C" fn ip_changed(ctx: *mut u8, row: *mut u8, kind: u32) { let _ = (row, kind); post_change(ctx) }
+
+/// スリープからの復帰（PBT_APMRESUMESUSPEND = 7、PBT_APMRESUMEAUTOMATIC = 18）
+@cfg(windows)
+extern "C" fn power_changed(ctx: *mut u8, kind: u32, setting: *mut u8) -> u32 {
+    let _ = setting
+    if kind == 7u32 || kind == 18u32 { post_change(ctx) }
+    0
+}
+
+/// ネットワークの変化（F-W-06）：NotifyIpInterfaceChange と、スリープからの復帰（PowerRegisterSuspendResumeNotification）。
+/// 知らせは印 tag として待ち合わせに届く。登録できれば 0（ソケットはない）、できなければ -1
+@cfg(windows)
+pub fn netlink_route(ep: &mut Epoll, tag: u64) -> i32 {
+    let ctx = Box.into_raw(Box.new(ChangeCtx { port: ep.port, tag: tag })) as *mut u8
+    ep.change_ctx = ctx
+    let mut h1 = std.ptr.null_mut[u8]()
+    let mut h2 = std.ptr.null_mut[u8]()
+    let cb: extern "C" fn(*mut u8, *mut u8, u32) = ip_changed
+    let pw: extern "C" fn(*mut u8, u32, *mut u8) -> u32 = power_changed
+    // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback; Context }。登録の間ずっと参照されるので手放さない
+    let params = Box.into_raw(Box.new([pw as usize, ctx as usize]))
+    // SAFETY: AF_UNSPEC（0）の全インターフェース、最初の知らせはなし。DEVICE_NOTIFY_CALLBACK（2）。ctx・params はプロセスの終わりまで生きている
+    let r = unsafe {
+        let r = NotifyIpInterfaceChange(0, cb, ctx, 0, &mut h1 as *mut *mut u8)
+        let _ = PowerRegisterSuspendResumeNotification(2, params as *const u8, &mut h2 as *mut *mut u8)
+        r
+    }
+    if r != 0 { return -1 }
+    0
+}
+
+/// Windows では知らせが届いたこと自体が変化（読むものはない）
+@cfg(windows)
+pub fn drain(fd: i32) -> bool { let _ = fd; true }
+
+/// 試験・診断用：OS の知らせと同じ経路（I/O 完了ポート）で変化を知らせる
+@cfg(windows)
+pub fn simulate_change(ep: &Epoll) -> bool {
+    if ep.change_ctx.is_null() { return false }
+    post_change(ep.change_ctx)
+    true
+}

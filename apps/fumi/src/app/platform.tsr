@@ -1,10 +1,12 @@
-//! OS の状態（F-N-08 の中継条件）。Windows 版は WinRT の PowerManager・NetworkInformation で判定する。
-//! フェーズB（Linux）では /sys の電源情報を読み、従量制の判定は設定 debug.metered で代替する。
+//! OS の状態（F-N-08 の中継条件）。Windows 版は GetSystemPowerStatus と WinRT の NetworkInformation（fumi.base.osstate）で判定する。
+//! Linux では /sys の電源情報を読み、従量制は判定できないので FUMI_METERED で指定する。
 
 /// アプリの版（更新の確認・VersionInfo で使う。13.2）
 pub const VERSION: &str = "0.1.0"
 
 pub fn on_ac_power() -> bool {
+    match std.env.var("FUMI_AC_POWER") { Some(v) => return v.as_str() == "1", None => {} }
+    match fumi.base.osstate.ac_power() { Some(b) => return b, None => {} }
     // AC アダプタの情報がなければ据え置き型とみなす
     let paths = ["/sys/class/power_supply/AC/online", "/sys/class/power_supply/ADP1/online", "/sys/class/power_supply/AC0/online"]
     for p in paths.iter() {
@@ -17,7 +19,8 @@ pub fn on_ac_power() -> bool {
 }
 
 pub fn metered_network() -> bool {
-    match std.env.var("FUMI_METERED") { Some(v) => v.as_str() == "1", None => false }
+    match std.env.var("FUMI_METERED") { Some(v) => return v.as_str() == "1", None => {} }
+    fumi.base.osstate.metered().unwrap_or(false)
 }
 
 /// 受信ファイルに「インターネットから取得」の印（Mark of the Web）を付ける（F-F-04、詳細設計書 10.3 の 4）。
