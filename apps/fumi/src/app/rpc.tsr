@@ -532,7 +532,7 @@ impl Node {
 
     pub fn status_json(&self) -> Json {
         let nat = match &self.portmap.external { Some(a) => json.obj().with("external", Json.Str(a.clone())).with("method", Json.Str(self.portmap.method.clone())), None => Json.Null }
-        json.obj().with("online", Json.Bool(!self.paused)).with("paused", Json.Bool(self.paused)).with("port", json.int(self.net.port as i64)).with("direct", json.int(self.direct.len() as i64))
+        json.obj().with("online", Json.Bool(!self.paused)).with("paused", Json.Bool(self.paused)).with("network_changes", json.int(self.net_changes as i64)).with("network_watch", Json.Bool(self.netlink >= 0)).with("ac_power", Json.Bool(fumi.app.platform.on_ac_power())).with("metered", Json.Bool(fumi.app.platform.metered_network())).with("port", json.int(self.net.port as i64)).with("direct", json.int(self.direct.len() as i64))
             .with("relayed", json.int(self.routes.len() as i64)).with("relaying", json.int(self.relays.len() as i64))
             .with("dht_nodes", json.int(self.dht.node_count() as i64)).with("reachable", Json.Bool(self.dht.reachable))
             .with("relay_month_bytes", json.int(self.relay_month_bytes() as i64)).with("nat", nat)
@@ -613,6 +613,12 @@ impl Node {
                 .with("lang", Json.Str(self.store.setting("lang"))))
         }
         if m == "system.status" || m == "status.get" { return Ok(self.status_json()) }
+        if m == "system.network_changed" {
+            // 試験・診断用：ネットワークの変化を OS の知らせと同じ経路（Windows は I/O 完了ポート）で起こす。経路がなければ直接
+            let via_os = fumi.base.sys.simulate_change(&self.net.quic.epoll)
+            if !via_os && self.net_changed_ms == 0 { self.net_changed_ms = self.net.now() }
+            return Ok(json.obj().with("via_os", Json.Bool(via_os)))
+        }
         if m.starts_with("update.") { return self.update_call(m, p) }
         if m == "me.get" {
             let mut addrs = json.arr()

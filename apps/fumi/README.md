@@ -171,7 +171,7 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 | ID・鍵 F-K-01〜07 | 実装（復旧フレーズからの導出と復元、ID の作り直しと連絡先への通知、デバイス鍵の分離）。F-K-02 の DB の鍵は Linux では 0600 の `dbkey.bin`、Windows では DPAPI で包んだ `dbkey.bin`。どちらも任意のパスフレーズ（Argon2id）と組み合わせられる。再認証は Windows Hello・パスフレーズ・（どちらもなければ）画面での確認 |
 | 連絡先 F-C-01〜05 | 実装（招待と QR の表示・画像やカメラからの読取り、近くの端末からの追加、安全番号と QR、鍵の変化の警告、1 日の招待上限） |
 | 画面 F-U-01〜05 | 実装（会話一覧・会話・連絡先・グループ設定・アプリ設定・招待、ライト／ダーク（OS に追従）、日本語・英語、キーボード操作と ARIA、接続状態の表示） |
-| OS 連携 F-W-01〜06 | 実装（Windows 版はネットワークの変化の検出を除く。下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイ（Windows）。一時停止は API の `system.pause` |
+| OS 連携 F-W-01〜06 | 実装（Windows 版は下の「Windows 版」）：通知（本文の表示の有無を設定可）、画面を閉じてもコアと監視プロセスが受信・預かり・中継を続ける、ログイン時の自動起動（既定オン）、ドラッグ＆ドロップと画像の貼付け、ファイアウォールの案内、netlink によるネットワーク変化の検出と再接続。タスクトレイ（Windows）。一時停止は API の `system.pause` |
 | 更新 N-U-01〜07 | 実装（上記）。N-U-03 の MSIX のコード署名は Windows 版の監視プロセスが WinVerifyTrust で確かめる。N-U-07 の winget はマニフェストの雛形（`packaging/winget`） |
 | エラー・ログ 14章 | 14.2 のエラーコードを API の応答に使う。ログは `<home>/logs/fumi.log`（10MB×5 世代、時刻・種類・コードだけ） |
 | セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験。N-S-08 は フェーズD |
@@ -200,7 +200,7 @@ tools/make-msix.py --version 0.2.0 --out Fumi_0.2.0_x64.msix --publisher "CN=…
 | 画面の窓 | `fumi.exe ui`：Win32 の窓に WebView2 を埋め込み、`fumi ui` と同じ橋渡し（127.0.0.1・起動ごとの印・CSP）の画面を開く。開発者ツール・既定の右クリックメニュー・状態バーは切る。WebView2 の実行環境がない・窓を作れないときは既定のブラウザで開く | 実装（wine では窓の作成と WebView2Loader の読込み、実行環境がないときのブラウザへの切替えと橋渡しを確かめた。実機の WebView2 での表示は未確認） |
 | DB の鍵・再認証 | DPAPI（`dbkey.bin` を CryptProtectData で包む。古い形式は最初に読んだときに包み直す）、Windows Hello（WinRT の UserConsentVerifier を COM で呼ぶ。`security.reauth {windows_hello: true, hwnd?}`） | 実装（wine では DPAPI と「Hello が使えないときの代わりの確認」を確かめた。実機の Hello の確認画面は未確認） |
 | 通知・トレイ・自動起動 | タスクトレイ（Shell_NotifyIconW。右クリックで「開く・一時停止／再開・終了」、ダブルクリックで開く）、通知はトレイのアイコンの吹出し（Windows 10 以降はトースト。押すと画面を開く）、自動起動は MSIX では StartupTask、MSIX でない配置では HKCU の Run キー | 実装（wine ではトレイのアイコンの追加・Run キーの登録・通知・一時停止と再開・終了を確かめた。実機のトーストの見た目とメニューの操作は未確認） |
-| ネットワークの変化 | NotifyIpInterfaceChange・電源の通知 | 未実装 |
+| ネットワークの変化・中継の条件 | NotifyIpInterfaceChange とスリープからの復帰（PowerRegisterSuspendResumeNotification）を I/O 完了ポートで受け、Linux の netlink と同じく接続し直す。中継の条件（F-N-08）の電源は GetSystemPowerStatus、従量制は WinRT の NetworkInformation の接続の費用 | 実装（wine で知らせの経路・電源・従量制の判定を確かめた。実機での Wi-Fi の切替え・スリープからの復帰は未確認） |
 | 更新の適用 | MSIX で入れたもの：WinVerifyTrust でコード署名を確かめ、コアを止めて PackageManager.AddPackageAsync（ForceApplicationShutdown）。止められた監視プロセスは RegisterApplicationRestart で起動し直す。MSIX でないもの：Linux と同じく実行ファイルを置き換える。パッケージの種類は `windows-x64-msix` と `windows-x64` | 実装（wine で MSIX でない配置の更新を一通り確かめ、MSIX は組み立て・署名・改ざんの検出を確かめた。実機での AddPackageAsync と WinVerifyTrust は未確認） |
 | 標準入力のコマンド | — | Windows 版は `--headless` と同じ（操作は JSON-RPC） |
 

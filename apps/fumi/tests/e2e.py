@@ -884,12 +884,27 @@ def scenario_windows(base):
             assert st["paused"] and st["direct"] == 0, st
             assert a.rpc("system.pause", {"paused": False})["paused"] is False
             b.wait(r"\[conn\] winalice direct", 60)
+            # ネットワークの変化（NotifyIpInterfaceChange と同じ I/O 完了ポートの経路）を処理する。電源・従量制の判定（F-N-08）
+            st = a.rpc("status.get")
+            assert st["network_watch"] and st["ac_power"] and not st["metered"], st
+            assert a.rpc("system.network_changed")["via_os"] is True
+            wait_for(lambda: a.rpc("status.get")["network_changes"] >= 1, 30, "network change on Windows")
+            # つながっている相手はそのまま（つながっていない連絡先だけ接続し直す）
+            assert a.rpc("status.get")["direct"] >= 1
             a.rpc("system.shutdown")
             g.wait(timeout=30)
+        except BaseException as e:
+            print(f"windows guard: {e!r}", flush=True)
+            raise
         finally:
             if g.poll() is None:
                 g.kill()
-            gout = g.communicate()[0]
+            try:
+                gout = g.communicate(timeout=30)[0]
+            except subprocess.TimeoutExpired:
+                # wine の監視プロセスを止めても、子のコアが出力をつかんだままのことがある
+                subprocess.run(["wineserver", "-k"], capture_output=True)
+                gout = g.communicate(timeout=30)[0]
         assert "core exited" in gout, gout
     finally:
         a.stop()

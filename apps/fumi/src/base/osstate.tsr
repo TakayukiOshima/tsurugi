@@ -1,0 +1,70 @@
+//! Windows の電源と回線の状態（F-N-08 の中継の条件、基本設計書 13.1）。
+//! 電源は GetSystemPowerStatus、従量制は WinRT の NetworkInformation の接続の費用（ConnectionCost）で判定する。
+//! 分からないときは None（呼び出し側が既定を決める）。Linux では使わない。
+
+@cfg(not(windows))
+pub fn ac_power() -> Option[bool] { None }
+@cfg(not(windows))
+pub fn metered() -> Option[bool] { None }
+
+@cfg(windows)
+use fumi.base.winrt
+
+@cfg(windows)
+extern "C" {
+    fn GetSystemPowerStatus(status: *mut u8) -> i32
+}
+
+@cfg(windows)
+const IID_NETWORK_INFORMATION_STATICS: &str = "5074f851-950d-4165-9c15-365619481eea"
+
+/// AC 電源につながっているか。電池のない機械は true
+@cfg(windows)
+pub fn ac_power() -> Option[bool] {
+    // SYSTEM_POWER_STATUS：ACLineStatus@0（0 = 電池、1 = AC、255 = 不明）、BatteryFlag@1（128 = 電池なし）。12 バイト
+    let mut st = [0u8; 12]
+    // SAFETY: st は SYSTEM_POWER_STATUS の大きさ
+    let ok = unsafe { GetSystemPowerStatus(&mut st as *mut u8) }
+    if ok == 0 { return None }
+    if st[1] == 128u8 { return Some(true) }
+    if st[0] == 0u8 { Some(false) } else if st[0] == 1u8 { Some(true) } else { None }
+}
+
+/// インターネットへの接続が従量制か（NetworkCostType が Fixed・Variable、ローミング中、上限を超えた）
+@cfg(windows)
+pub fn metered() -> Option[bool] {
+    let f = match winrt.factory("Windows.Networking.Connectivity.NetworkInformation", IID_NETWORK_INFORMATION_STATICS) { Ok(f) => f, Err(_) => return None }
+    let mut profile = std.ptr.null_mut[u8]()
+    // SAFETY: INetworkInformationStatics.GetInternetConnectionProfile（GetConnectionProfiles の次：7）
+    let hr = unsafe {
+        let g = std.intrinsics.ptr_read(winrt.slot(f, 7) as *const extern "C" fn(*mut u8, *mut *mut u8) -> i32)
+        g(f, &mut profile as *mut *mut u8)
+    }
+    winrt.release(f)
+    if hr < 0 || profile.is_null() { return None }
+    let mut cost = std.ptr.null_mut[u8]()
+    // SAFETY: IConnectionProfile.GetConnectionCost（ProfileName・GetNetworkConnectivityLevel・GetNetworkNames の次：9）
+    let hr = unsafe {
+        let g = std.intrinsics.ptr_read(winrt.slot(profile, 9) as *const extern "C" fn(*mut u8, *mut *mut u8) -> i32)
+        g(profile, &mut cost as *mut *mut u8)
+    }
+    winrt.release(profile)
+    if hr < 0 || cost.is_null() { return None }
+    let mut kind = 0i32
+    let mut roaming = 0u8
+    let mut over = 0u8
+    // SAFETY: IConnectionCost の get_NetworkCostType（6）・get_Roaming（7）・get_OverDataLimit（8）
+    let hr = unsafe {
+        let g = std.intrinsics.ptr_read(winrt.slot(cost, 6) as *const extern "C" fn(*mut u8, *mut i32) -> i32)
+        let hr = g(cost, &mut kind as *mut i32)
+        let r = std.intrinsics.ptr_read(winrt.slot(cost, 7) as *const extern "C" fn(*mut u8, *mut u8) -> i32)
+        let _ = r(cost, &mut roaming as *mut u8)
+        let o = std.intrinsics.ptr_read(winrt.slot(cost, 8) as *const extern "C" fn(*mut u8, *mut u8) -> i32)
+        let _ = o(cost, &mut over as *mut u8)
+        hr
+    }
+    winrt.release(cost)
+    if hr < 0 { return None }
+    // NetworkCostType：Unknown 0、Unrestricted 1、Fixed 2、Variable 3
+    Some(kind == 2 || kind == 3 || roaming != 0u8 || over != 0u8)
+}

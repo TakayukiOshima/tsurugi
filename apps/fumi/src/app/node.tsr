@@ -85,6 +85,8 @@ pub struct Node {
     pub net_changed_ms: u64
     /// 一時停止中（タスクトレイの「一時停止」、F-W-02）：受信・中継・接続をしない
     pub paused: bool
+    /// ネットワークの変化を処理した回数（status.get、診断用）
+    pub net_changes: u64
 }
 
 /// epoll の印：ネットワークの変化（netlink）
@@ -98,12 +100,11 @@ impl Node {
         let dht = Dht.new()
         let mut n = Node { home: String.from(home), store: store, me: me, net: net, dht: dht, out: Vec.new(), direct: HashMap.new(), routes: HashMap.new(),
             relays: HashMap.new(), purposes: HashMap.new(), dials: HashMap.new(), observed: Vec.new(), bind: String.from(bind), quit: false,
-            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false }
+            last_tick_ms: 0, last_hourly: 0, last_daily: 0, last_minute: 0, deposits: HashMap.new(), started: false, debug_on: std.env.var("FUMI_DEBUG").is_some(), lan: fumi.app.lan.Lan.off(), portmap: fumi.app.portmap.PortMap.none(), last_restore: 0, probed: false, uploads: HashMap.new(), downloads: HashMap.new(), rpc: fumi.app.rpc.Rpc.off(), netlink: -1, net_changed_ms: 0, paused: false, net_changes: 0 }
         n.dht.self_addr = format("{}:{}", bind, n.net.port)
         n.dht_bootstrap()
         n.lan_start()
-        n.netlink = fumi.base.sys.netlink_route()
-        if n.netlink >= 0 { let _ = n.net.quic.epoll.add(n.netlink, EPOLL_NETLINK) }
+        n.netlink = fumi.base.sys.netlink_route(&mut n.net.quic.epoll, EPOLL_NETLINK)
         Ok(n)
     }
 
@@ -551,6 +552,7 @@ impl Node {
 
     /// アドレスが変わった・回線が戻った（スリープ復帰を含む）：アドレスを公開し直し、つながっていない連絡先へ接続する
     pub fn on_network_change(&mut self) {
+        self.net_changes += 1
         self.debug(String.from("network changed"))
         self.say(String.from("[net] ネットワークの変化を検出しました。接続し直します (network changed; reconnecting)"))
         self.portmap.last = 0
