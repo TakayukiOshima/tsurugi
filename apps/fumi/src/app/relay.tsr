@@ -59,6 +59,7 @@ impl Node {
     pub fn request_relay(&mut self, c: &Contact) {
         let mut cands = self.helpers(msg.FEAT_RELAY, &c.id_key)
         if cands.is_empty() { cands = self.helpers(msg.FEAT_RELAY_ANYONE, &c.id_key) }
+        self.debug(format("relay request for {} via {} helpers", c.label(), cands.len()))
         for conn in cands.iter() {
             let mut m = MapB.new()
             m.b(0, c.device_ref().as_slice())
@@ -67,6 +68,7 @@ impl Node {
     }
 
     fn relay_reject(&mut self, conn: u64, rid: u64, target: &[]u8, why: u64) {
+        self.debug(format("relay reject on {} why={}", conn, why))
         let mut m = MapB.new()
         m.u(0, rid)
         m.u(1, why)
