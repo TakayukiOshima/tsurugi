@@ -403,13 +403,27 @@ def write_script(path, rules):
 AUDIT_TAIL = re.compile(r"audit: #\d+ \S+ \(kernel\) .*chain=[0-9a-f]+$")
 
 
+# 起動し直した後の VM も含めて集める
+CALL_TIMES = []
+
+
 class Proc:
     def __init__(self, name, cmd, env=None):
         self.name = name
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         self.q = queue.Queue()
         self.lines = []
+        # アプリの呼出し（/call）にかかった時間：(秒, 呼出し, 結果の行)。アプリの操作には 10 秒の上限があるので、上限との余裕を見るのに使う
+        self.call = None
         threading.Thread(target=self._reader, daemon=True).start()
+
+    def _note(self, text):
+        if self.call and (text.startswith("[ok] ") or text.startswith("[err] ")):
+            CALL_TIMES.append((time.time() - self.call[1], self.call[0], text[:100]))
+            self.call = None
+
+    def slowest_calls(self, n=5):
+        return "\n".join("info   %.1f s  %s -> %s" % c for c in sorted(CALL_TIMES, reverse=True)[:n])
 
     def _reader(self):
         buf = b""
@@ -432,10 +446,13 @@ class Proc:
                     else:
                         buf = carry.encode() + buf
                         continue
+                self._note(text)
                 self.q.put(text)
 
     def send(self, line, slow=False):
         data = (line + "\n").encode()
+        if line.startswith("/call "):
+            self.call = (line[6:], time.time())
         if slow:
             # シリアルの受信バッファ（16 バイト）があふれないよう少しずつ送る
             for i in range(0, len(data), 8):
@@ -494,8 +511,10 @@ def main():
     devd_env = os.path.join(os.path.dirname(envf), "devd.env")
     with open(devd_env, "w") as f:
         f.write("KURA_DEVD_CRASH_AFTER=10\n")
-        # TCP のフレームを両方向で 3% 捨てる（TCP の輻輳制御・高速再送・順序の違うセグメントの保持の試験）
-        f.write("KURA_DEVD_DROP_TCP_PERMILLE=30\n")
+        # TCP のフレームを、Kura から送るものは 3%、受け取るものは 1% 捨てる（TCP の輻輳制御・高速再送・順序の違うセグメントの保持の試験）。
+        # 受け取る側の送り手は QEMU の user ネットワークの TCP（古い Reno：部分 ACK で送り直さない）で、1 つの窓に欠けが 2 つできるたびに
+        # 1 秒以上の再送タイマを待ち、送り直しも失われると倍々に延びる。3% では 1 MB の受け取りが 10 秒（アプリの操作の上限）を超えることがある
+        f.write("KURA_DEVD_DROP_TCP_PERMILLE=30\nKURA_DEVD_DROP_TCP_RX_PERMILLE=10\n")
     extra = extra + [("devd.env", devd_env)]
     kura.PROFILES["tsumugi"] = (progs, [(n, envf if n == "tsumugi.env" else p) for n, p in extra], mem, qargs)
     kura.build()
@@ -611,7 +630,7 @@ def main():
         vm.send('/call memo.fetch(addr="echo.tsumugi.test:%d")' % tport, slow=True)
         t_fetch = time.time()
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*1000011 bytes, head=tcp:400000", 300)
-        print("info TCP 400 KB up and 1 MB down from a Kura app with 3%% of TCP frames dropped: %.1f s" % (time.time() - t_fetch), flush=True)
+        print("info TCP 400 KB up and 1 MB down from a Kura app with 3%% of sent and 1%% of received TCP frames dropped: %.1f s" % (time.time() - t_fetch), flush=True)
         if not any("devd: test loss: dropped" in l for l in vm.lines):
             vm.expect(r"devd: test loss: dropped", 30)
         vm.send('/call memo.fetch(addr="10.0.2.3:%d")' % tport, slow=True)
@@ -681,8 +700,11 @@ def main():
         vm.send('/call note.add_note(text="y")', slow=True)
         vm.expect(r"\[ok\] note\.add_note\(.*\) => 2", 120)
         print("ok   persist: after a reboot on the same virtio-blk disk, the node keeps its id, installed apps and their data", flush=True)
+        print("info slowest app calls on Kura (the limit is 10 s):\n" + vm.slowest_calls(), flush=True)
         print("PASSED", flush=True)
     except BaseException:
+        if CALL_TIMES:
+            sys.stderr.write("slowest app calls on Kura (the limit is 10 s):\n%s\n" % vm.slowest_calls())
         vm.dump()
         if lin:
             lin.dump()

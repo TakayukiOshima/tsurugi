@@ -35,8 +35,11 @@ fn maybe_crash(sh: u64) {
     unsafe { std.intrinsics.volatile_store(8 as *mut u64, 1) }
 }
 
-/// 試験用：環境変数 KURA_DEVD_DROP_TCP_PERMILLE（千分率）の割合で、TCP のフレームを両方向で捨てる（輻輳制御の試験）
+/// 試験用：環境変数 KURA_DEVD_DROP_TCP_PERMILLE（千分率）の割合で、TCP のフレームを両方向で捨てる（輻輳制御の試験）。
+/// 受け取る側だけ KURA_DEVD_DROP_TCP_RX_PERMILLE で変えられる。相手の TCP が古い Reno（QEMU の user ネットワークなど）だと、
+/// 1 つの窓に欠けが 2 つできるたびに再送タイマ（1 秒以上）を待つので、受け取る側の率を下げて試験の時間のぶれを抑える
 static mut DROP_PERMILLE: u64 = 0
+static mut DROP_RX_PERMILLE: u64 = 0
 static mut DROPPED: u64 = 0
 static mut RNG: u64 = 0x9E37_79B9_7F4A_7C15
 
@@ -49,14 +52,16 @@ pub fn is_tcp(f: &[]u8) -> bool {
     false
 }
 
-fn drop_it(f: &[]u8) -> bool {
+/// rx は外から受け取ったフレームか（偽なら利用者が送るフレーム）
+fn drop_it(f: &[]u8, rx: bool) -> bool {
     // SAFETY: 単一スレッド
     unsafe {
-        if DROP_PERMILLE == 0 || !is_tcp(f) { return false }
+        let permille = if rx { DROP_RX_PERMILLE } else { DROP_PERMILLE }
+        if permille == 0 || !is_tcp(f) { return false }
         RNG ^= RNG << 13
         RNG ^= RNG >> 7
         RNG ^= RNG << 17
-        if RNG % 1000 >= DROP_PERMILLE { return false }
+        if RNG % 1000 >= permille { return false }
         DROPPED += 1
         if DROPPED % 25 == 0 {
             io.puts("devd: test loss: dropped ")
@@ -218,7 +223,7 @@ fn service() {
             match netclient.device_recv() {
                 Some(f) => {
                     returned = true
-                    if !drop_it(f.as_slice()) && drvshm.push_rx(sh, f.as_slice()) { moved = 1 }
+                    if !drop_it(f.as_slice(), true) && drvshm.push_rx(sh, f.as_slice()) { moved = 1 }
                     // SAFETY: 単一スレッド
                     unsafe { FRAMES += 1 }
                 }
@@ -232,7 +237,7 @@ fn service() {
             match netclient.device_recv() {
                 Some(f) => {
                     returned = true
-                    if !drop_it(f.as_slice()) {
+                    if !drop_it(f.as_slice(), true) {
                         let to = receivers(f.as_slice(), n, macs_slice())
                         let mut c: u64 = 0
                         while c < n { if to & (1u64 << c) != 0 { deliver(c, f.as_slice(), &mut moved) }; c += 1 }
@@ -271,7 +276,7 @@ fn service() {
                                     io.puts(" so far)\n")
                                 }
                             }
-                        } else if !drop_it(f.as_slice()) {
+                        } else if !drop_it(f.as_slice(), false) {
                             let to = if n > 1 { receivers(f.as_slice(), n, macs_slice()) & !(1u64 << c) } else { 0 }
                             let mut d: u64 = 0
                             while d < n { if to & (1u64 << d) != 0 { deliver(d, f.as_slice(), &mut moved) }; d += 1 }
@@ -318,10 +323,21 @@ pub fn run() -> i32 {
         Some(v) => {
             let n = v.as_str().parse[u64]().unwrap_or(0)
             // SAFETY: 起動時
-            unsafe { DROP_PERMILLE = if n > 500 { 500 } else { n }; RNG ^= sys.rdtsc() | 1 }
+            unsafe { DROP_PERMILLE = if n > 500 { 500 } else { n }; DROP_RX_PERMILLE = DROP_PERMILLE; RNG ^= sys.rdtsc() | 1 }
             io.puts("devd: test mode, dropping ")
             io.puts(v.as_str())
             io.puts(" per mille of TCP frames\n")
+        }
+        None => {}
+    }
+    match std.env.var("KURA_DEVD_DROP_TCP_RX_PERMILLE") {
+        Some(v) => {
+            let n = v.as_str().parse[u64]().unwrap_or(0)
+            // SAFETY: 起動時
+            unsafe { DROP_RX_PERMILLE = if n > 500 { 500 } else { n }; RNG ^= sys.rdtsc() | 1 }
+            io.puts("devd: test mode, dropping ")
+            io.puts(v.as_str())
+            io.puts(" per mille of received TCP frames\n")
         }
         None => {}
     }
