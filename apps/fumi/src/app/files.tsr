@@ -178,6 +178,12 @@ fn fmt_size(n: u64) -> String {
     if n >= 1048576 { format("{}.{}MB", n / 1048576, (n % 1048576) * 10 / 1048576) } else if n >= 1024 { format("{}KB", n / 1024) } else { format("{}B", n) }
 }
 
+/// ファイルの宛先
+enum FileTo {
+    Contact(Contact)
+    Group(Vec[u8])
+}
+
 /// 送信中の転送
 pub struct Upload {
     pub file_id: Vec[u8]
@@ -197,6 +203,7 @@ pub struct Download {
 
 struct FileRow {
     id: Vec[u8]
+    conv: Vec[u8]
     peer: Key
     name: String
     size: u64
@@ -211,13 +218,13 @@ struct FileRow {
 
 impl Node {
     fn file_row(&self, id: &[]u8) -> Option[FileRow] {
-        let r = self.store.db.one("SELECT file_id, peer, name, size, merkle_root, file_key, leaves, bitmap, COALESCE(local_path, ''), direction, state FROM files WHERE file_id = ?", &[db.blob(id)]).ok()??
+        let r = self.store.db.one("SELECT file_id, peer, name, size, merkle_root, file_key, leaves, bitmap, COALESCE(local_path, ''), direction, state, conv_id FROM files WHERE file_id = ?", &[db.blob(id)]).ok()??
         let mut leaves = Vec.new()
         match r[6].opt_blob() {
             Some(b) => { let mut i = 0usize; while i + 32 <= b.len() { leaves.push(crypto.to_key(&b.as_slice()[i..i + 32])); i += 32 } }
             None => {}
         }
-        Some(FileRow { id: r[0].blob(), peer: crypto.key_from(r[1].blob().as_slice())?, name: r[2].text(), size: r[3].int() as u64, root: crypto.key_from(r[4].blob().as_slice())?,
+        Some(FileRow { id: r[0].blob(), conv: r[11].blob(), peer: crypto.key_from(r[1].blob().as_slice())?, name: r[2].text(), size: r[3].int() as u64, root: crypto.key_from(r[4].blob().as_slice())?,
             key: crypto.key_from(r[5].blob().as_slice())?, leaves: leaves, bitmap: r[7].blob(), path: r[8].text(), direction: r[9].int(), state: r[10].int() })
     }
 
@@ -232,12 +239,19 @@ impl Node {
     }
 
     /// ファイルを送る（F-F-01）。全体を一度読んで断片ハッシュの木を作り、申し出を送る
-    pub fn offer_file(&mut self, c: &Contact, path: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, None) }
+    pub fn offer_file(&mut self, c: &Contact, path: &str) -> Result[Vec[u8], String] { self.offer_file_as(FileTo.Contact(c.clone()), path, None) }
+
+    /// グループへファイルを送る。申し出はグループの送信鍵で全員へ送り、本体は各メンバーが送り主へ直接要求する。
+    /// 送り主は、要求した時点でグループのメンバーである相手にだけ送る
+    pub fn offer_group_file(&mut self, gid: &[]u8, path: &str) -> Result[Vec[u8], String] {
+        let _ = self.own_group(gid)?
+        self.offer_file_as(FileTo.Group(Vec.from_slice(gid)), path, None)
+    }
 
     /// 更新パッケージを連絡先へ送る（基本設計書 13.2 の手順 2。直接接続のときだけ）。メッセージとしては残さない
-    pub fn offer_update_file(&mut self, c: &Contact, path: &str, version: &str) -> Result[Vec[u8], String] { self.offer_file_as(c, path, Some(String.from(version))) }
+    pub fn offer_update_file(&mut self, c: &Contact, path: &str, version: &str) -> Result[Vec[u8], String] { self.offer_file_as(FileTo.Contact(c.clone()), path, Some(String.from(version))) }
 
-    fn offer_file_as(&mut self, c: &Contact, path: &str, update: Option[String]) -> Result[Vec[u8], String] {
+    fn offer_file_as(&mut self, to: FileTo, path: &str, update: Option[String]) -> Result[Vec[u8], String] {
         let f = std.fs.File.open(path).map_err(io_err)?
         let size = f.len().map_err(io_err)?
         if size > MAX_SIZE { return Err(String.from("1件 2GB までです (max 2GB)")) }
@@ -256,7 +270,8 @@ impl Node {
         let mime = mime_of(name.as_str())
         let mut m = MapB.new()
         m.u(1, 0)
-        let conv = self.ensure_conv(&c.id_key)
+        // 宛先：連絡先は相手の鍵、グループは自分の鍵を files.peer に入れる（要求者の確かめ方が変わる）
+        let (conv, peer) = match &to { FileTo.Contact(c) => (self.ensure_conv(&c.id_key), c.id_key), FileTo.Group(g) => (g.clone(), self.me.id.public) }
         // 更新パッケージは会話の通番を使わない（受信側で欠落と見なされないように）
         let seq = if update.is_some() { 0 } else { self.next_seq(conv.as_slice()) }
         let mut fo = MapB.new()
@@ -279,7 +294,7 @@ impl Node {
         for l in leaves.iter() { lb.extend_from_slice(l) }
         let bm = Vec.repeat_value(0u8, (n + 7) / 8)
         let _ = self.store.db.run_sql("INSERT INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, leaves, bitmap, local_path, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.text(name.as_str()), db.int(size as i64), db.text(mime), db.blob(&root), db.blob(&key),
+            &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&peer), db.text(name.as_str()), db.int(size as i64), db.text(mime), db.blob(&root), db.blob(&key),
               db.blob(lb.as_slice()), db.blob(bm.as_slice()), db.text(path), db.int(F_OFFERED), db.int(now() as i64)])
         if update.is_none() {
             let _ = self.store.db.run_sql("INSERT INTO messages(msg_id, conv_id, sender, seq, type, body, status, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -287,12 +302,21 @@ impl Node {
                   db.text(format("[file] {} ({})", name, fmt_size(size)).as_str()), db.int(messaging.ST_SENDING), db.int(p.sent_at as i64)])
         }
         let _ = m
-        self.send_built(c, &p, false)?
+        match &to {
+            FileTo.Contact(c) => self.send_built(c, &p, false)?,
+            FileTo.Group(g) => { let st = self.own_group(g.as_slice())?; self.send_group_built(g.as_slice(), &st, &p)? }
+        }
         Ok(fid)
     }
 
-    /// 申し出を受け取った（受信側）
+    /// 申し出を受け取った（受信側、連絡先との会話）
     pub fn on_file_offer(&mut self, c: &Contact, p: &Payload) {
+        let conv = self.ensure_conv(&c.id_key)
+        self.on_file_offer_in(c, p, conv.as_slice())
+    }
+
+    /// 申し出を受け取った（conv はその会話。グループならグループ ID）
+    pub fn on_file_offer_in(&mut self, c: &Contact, p: &Payload, conv: &[]u8) {
         self.send_receipt(c, Vec.from_slice(&[Cbor.Bytes(p.id.clone())]), 0)
         let d = &p.data
         let (fid, name, size, mime, root, key) = match (d.fixed(0, 16), d.text(1), d.uint(2), d.text(3), d.key32(4), d.key32(5)) {
@@ -300,6 +324,7 @@ impl Node {
             _ => return,
         }
         if size > MAX_SIZE || name.chars().count() > 255 || fid != p.id || mime.len() > 100 { return }
+        let conv = Vec.from_slice(conv)
         // 縮小画像は受信側で解析せず、大きさだけ確かめて保存する（画面がそのまま表示する）
         let thumb = match d.get(6) { Some(Cbor.Bytes(b)) => if b.len() <= fumi.base.image.MAX_THUMB { Some(b.clone()) } else { None }, _ => None }
         let safe = sanitize_name(name.as_str())
@@ -308,7 +333,9 @@ impl Node {
             Some(v) => if !self.on_update_file_offer(c, fid.as_slice(), v.as_str(), safe.as_str(), size) { return },
             None => {}
         }
-        let conv = self.ensure_conv(&c.id_key)
+        let group_conv = conv != self.ensure_conv(&c.id_key)
+        // 更新パッケージはグループからは受け取らない
+        if group_conv && update.is_some() { return }
         let n = chunk_count(size)
         let bm = Vec.repeat_value(0u8, (n + 7) / 8)
         let ins = self.store.db.run_sql("INSERT OR IGNORE INTO files(file_id, conv_id, peer, name, size, mime, merkle_root, file_key, bitmap, direction, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
@@ -323,7 +350,8 @@ impl Node {
             &[db.blob(fid.as_slice()), db.blob(conv.as_slice()), db.blob(&c.id_key), db.int(p.seq as i64), db.int(msg.T_FILE_OFFER as i64),
               db.text(format("[file] {} ({})", safe, fmt_size(size)).as_str()), db.int(messaging.ST_RECEIVED), db.int(p.sent_at as i64), db.int(now() as i64)])
         let th = match &thumb { Some(t) => format(" thumbnail={}B", t.len()), None => String.new() }
-        self.say(format("[file] {}: {} ({}) #{}{}", c.label(), safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4]), th))
+        let who = if group_conv { match self.group_state(conv.as_slice()) { Some(g) => format("{}/{}", g.name, c.label()), None => c.label() } } else { c.label() }
+        self.say(format("[file] {}: {} ({}) #{}{}", who, safe, fmt_size(size), fumi.base.enc.hex(&fid.as_slice()[0..4]), th))
         self.emit_message("message.received", fid.as_slice())
         if is_executable(safe.as_str()) { self.say(format("[warn] {} は実行形式です。開く前に送り主を確認してください (executable file)", safe)) }
         // 50MB 以上は承認を待つ（F-F-03）
@@ -370,7 +398,11 @@ impl Node {
         let f = match self.file_row(fid.as_slice()) { Some(f) => f, None => { self.net.file_close(stream); return } }
         // 要求者がその申し出の宛先であること
         let peer = match self.net.conns.get(&conn) { Some(cn) => match &cn.peer_hello { Some(h) => h.binding.device_list.id_key, None => return }, None => return }
-        if f.direction != 0 || f.peer != peer || f.state == F_FAILED { self.net.file_close(stream); return }
+        // 連絡先あてはその相手、グループあて（peer が自分）は今のメンバー
+        let allowed = if f.peer == self.me.id.public {
+            match self.group_state(f.conv.as_slice()) { Some(g) => g.is_member(&peer) && peer != self.me.id.public, None => false }
+        } else { f.peer == peer }
+        if f.direction != 0 || !allowed || f.state == F_FAILED { self.net.file_close(stream); return }
         // 元ファイルが変更・削除されていたら転送を失敗とする（10.2）
         let ok = match std.fs.File.open(f.path.as_str()) { Ok(h) => h.len().unwrap_or(0) == f.size, Err(_) => false }
         if !ok {
@@ -507,7 +539,10 @@ impl Node {
 
     pub fn on_file_done_receipt(&mut self, c: &Contact, fid: &[]u8) {
         match self.file_row(fid) {
-            Some(f) => if f.direction == 0 && f.peer == c.id_key && f.state != F_DONE {
+            Some(f) => if f.direction == 0 && f.peer == self.me.id.public {
+                // グループあて：メンバーごとに届いたことを知らせる（ほかのメンバーのために申し出は残す）
+                self.say(format("[file] {} が {} に届きました (received by member)", f.name, c.label()))
+            } else if f.direction == 0 && f.peer == c.id_key && f.state != F_DONE {
                 let _ = self.store.db.run_sql("UPDATE files SET state = ? WHERE file_id = ?", &[db.int(F_DONE), db.blob(fid)])
                 self.say(format("[file] {} が {} に届きました (received by peer)", f.name, c.label()))
             },

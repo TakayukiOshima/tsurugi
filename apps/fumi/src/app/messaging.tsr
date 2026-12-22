@@ -40,7 +40,7 @@ pub fn direct_ad(sender: &Key, recipient: &Key, to: &[]u8) -> Vec[u8] {
     v
 }
 
-fn short_id(id: &[]u8) -> String { fumi.base.enc.hex(&id[0..4]) }
+pub fn short_id(id: &[]u8) -> String { fumi.base.enc.hex(&id[0..4]) }
 
 impl Node {
     // ------------------------------------------------------------ セッション

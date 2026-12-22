@@ -34,6 +34,9 @@ pub const HELP: &str = "commands:
   /files                      転送の一覧
   /groups                     グループの一覧
   /gmsg <group> <text>        グループへ送る
+  /gsend <group> <path>       グループへファイルを送る
+  /gedit <group> <id> <text>  グループの自分のメッセージを編集する
+  /gdelete <group> <id>       グループの自分のメッセージを取り消す
   /status                     接続状態・DHT・中継量
   /set <key> <value> | /get <key>
   /peer <ip:port>             DHT の初期接続先を追加
@@ -224,6 +227,18 @@ impl Node {
                 Ok(id) => self.say(format("[sent] #{}", enc.hex(&id.as_slice()[0..4]))),
                 Err(e) => self.say(format("[error] {}", e)),
             }
+        } else if c == "/gsend" || c == "/gedit" || c == "/gdelete" {
+            let g = match self.find_group(word(l, 1).as_str()) { Some(g) => g, None => { self.say(String.from("[error] グループが見つかりません (no such group)")); return } }
+            if c == "/gsend" {
+                match self.offer_group_file(g.id.as_slice(), rest(l, 2).as_str()) {
+                    Ok(id) => self.say(format("[sent] #{} (file)", enc.hex(&id.as_slice()[0..4]))),
+                    Err(e) => self.say(format("[error] {}", e)),
+                }
+                return
+            }
+            let id = match self.msg_arg(word(l, 2).as_str()) { Some(x) => x, None => return }
+            let r = if c == "/gedit" { self.edit_group_message(g.id.as_slice(), id.as_slice(), rest(l, 3).as_str()) } else { self.delete_group_message(g.id.as_slice(), id.as_slice()) }
+            self.report(r)
         } else if c == "/status" {
             let direct = self.direct.len()
             let relayed = self.routes.len()

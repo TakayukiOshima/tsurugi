@@ -401,8 +401,8 @@ function Chat(props: { rpc: Transport; reload: () => void; conv: Conv; msgs: Msg
               {!m.deleted && (
                 <span class="msg-actions">
                   <button class="link" onClick={() => setReplyTo(m)}>{t("reply")}</button>
-                  {m.mine && conv.kind === "direct" && !m.file && <button class="link" onClick={() => { setEditing(m); setText(m.text ?? ""); }}>{t("edit")}</button>}
-                  {m.mine && conv.kind === "direct" && <button class="link" onClick={() => props.openModal(
+                  {m.mine && !m.file && <button class="link" onClick={() => { setEditing(m); setText(m.text ?? ""); }}>{t("edit")}</button>}
+                  {m.mine && <button class="link" onClick={() => props.openModal(
                     <div>
                       <p>{t("delete-note")}</p>
                       <button onClick={() => { props.openModal(null); rpc.call("messages.delete", { msg_id: m.msg_id }).catch(props.onError); }}>{t("delete")}</button>
@@ -422,7 +422,7 @@ function Chat(props: { rpc: Transport; reload: () => void; conv: Conv; msgs: Msg
         </div>
       )}
       <form class="composer" onSubmit={(e) => { e.preventDefault(); send(); }}>
-        <button type="button" class="small" onClick={() => fileInput.current?.click()} disabled={conv.kind !== "direct"}>{t("attach")}</button>
+        <button type="button" class="small" onClick={() => fileInput.current?.click()}>{t("attach")}</button>
         <input ref={fileInput} type="file" multiple hidden onChange={(e) => { const f = (e.target as HTMLInputElement).files; if (f) sendFiles(f); }} data-testid="file-input" />
         <textarea value={text} rows={2} placeholder={t("composer-placeholder")} onInput={(e) => onInput((e.target as HTMLTextAreaElement).value)}
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }}
