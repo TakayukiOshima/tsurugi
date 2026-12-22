@@ -274,7 +274,7 @@ pub fn run(home: &str, args: &[]String) -> Result[(), String] {
         for h in https.iter() { fds.push(h.conn.fd); if !h.conn.outbuf.is_empty() { pending_out = true } }
         let ready = ipc.wait_any(fds.as_slice(), if pending_out { 5 } else { 500 })
         if ready.contains(&l.fd) {
-            loop { match l.accept() { Some(fd) => https.push(Http { conn: ipc.Conn.from_fd(fd), sse: false, upload: None, done: false }), None => break } }
+            loop { match l.accept() { Some(fd) => https.push(Http { conn: ipc.Conn.from_socket(fd), sse: false, upload: None, done: false }), None => break } }
         }
         // コアのイベントを SSE へ
         let mut evs = Vec.new()

@@ -1,6 +1,8 @@
-//! OS とのやり取り（epoll・標準入力・ネットワークインターフェース）。
-//! フェーズB（詳細設計書 15章）は Linux で試験するため POSIX の API を使い、Windows 版は fumi.base.win で置き換える。
+//! OS とのやり取り（イベントの待ち合わせ・標準入力・ネットワークインターフェース）。
+//! Linux は epoll・getifaddrs・netlink、Windows は I/O 完了ポート（msquic の実行コンテキストの待ち行列）・WSAPoll を使う。
+//! 対象ごとの実装は @cfg(unix)・@cfg(windows) で切り替える（Tsurugi 言語仕様 §3.12）。
 
+@cfg(unix)
 extern "C" {
     fn epoll_create1(flags: i32) -> i32
     fn epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *mut u8) -> i32
@@ -15,16 +17,25 @@ extern "C" {
     fn bind(fd: i32, addr: *const u8, len: u32) -> i32
 }
 
+@cfg(unix)
 pub const EPOLLIN: u32 = 1
+@cfg(unix)
 const EPOLL_CTL_ADD: i32 = 1
 /// epoll_event は x86_64 では詰め込み配置（12 バイト）
+@cfg(unix)
 pub const EPOLL_EVENT_SIZE: usize = 12
+/// msquic の QUIC_SQE の中の完了処理（Completion）の位置。Linux は { int fd; 処理 }
+@cfg(unix)
+pub const SQE_COMPLETION_OFFSET: usize = 8
 
+@cfg(unix)
 pub struct Epoll {
     pub fd: i32
+    /// msquic の QUIC_EXECUTION_CONFIG.EventQ が指す値（epoll の fd）
+    qbox: *mut i32
 }
 
-/// epoll_wait が返した1件
+/// 待ち合わせで読めるようになったもの（Linux は epoll_event、Windows は OVERLAPPED_ENTRY か WSAPoll の結果）
 pub struct Ready {
     pub events: u32
     pub data: u64
@@ -32,10 +43,22 @@ pub struct Ready {
     pub raw: *mut u8
 }
 
+@cfg(unix)
 impl Epoll {
     pub fn new() -> Epoll {
         // SAFETY: 引数はフラグだけ
-        Epoll { fd: unsafe { epoll_create1(0) } }
+        let fd = unsafe { epoll_create1(0) }
+        Epoll { fd: fd, qbox: Box.into_raw(Box.new(fd)) }
+    }
+    /// msquic に渡す待ち行列（QUIC_EVENTQ*）
+    pub fn queue_ptr(&self) -> *mut u8 { self.qbox as *mut u8 }
+    /// 印 data の監視対象を fd に替える（Linux の待受けの fd は替わらないので何もしない）
+    pub fn set(&mut self, data: u64, fd: i32) { let _ = (data, fd) }
+    /// 監視をやめる（閉じた fd は epoll から自動で外れる）
+    pub fn remove(&mut self, fd: i32) {
+        let mut ev = [0u8; 12]
+        // SAFETY: EPOLL_CTL_DEL（2）。fd が既に閉じていれば失敗するだけ
+        unsafe { let _ = epoll_ctl(self.fd, 2, fd, &mut ev as *mut u8) }
     }
     /// fd を読込み可能の監視に加える。data は Ready.data として返る
     pub fn add(&self, fd: i32, data: u64) -> bool {
@@ -89,6 +112,7 @@ pub fn read_u64(b: &[]u8, off: usize) -> u64 {
     v
 }
 
+@cfg(unix)
 /// 標準入力を非ブロッキングにする
 pub fn stdin_nonblocking() {
     // SAFETY: fd 0 に対する F_GETFL(3) / F_SETFL(4)。O_NONBLOCK = 2048
@@ -98,6 +122,7 @@ pub fn stdin_nonblocking() {
     }
 }
 
+@cfg(unix)
 /// 標準入力から読めるだけ読む。終端なら None
 pub fn read_stdin() -> Option[Vec[u8]] {
     let mut buf = Vec.repeat_value(0u8, 4096)
@@ -109,11 +134,13 @@ pub fn read_stdin() -> Option[Vec[u8]] {
     Some(buf)
 }
 
+@cfg(unix)
 pub fn pid() -> i32 {
     // SAFETY: 引数なし
     unsafe { getpid() }
 }
 
+@cfg(unix)
 /// ループバック以外の IPv4 アドレス（招待・待ち合わせ記録に載せる候補）
 pub fn local_ipv4_addrs() -> Vec[String] {
     let mut out = Vec.new()
@@ -141,6 +168,7 @@ pub fn local_ipv4_addrs() -> Vec[String] {
     out
 }
 
+@cfg(unix)
 /// グローバルな IPv6 アドレス（F-N-02：直接到達できる場合は直接接続する）。リンクローカル・ループバックは除く
 pub fn global_ipv6_addrs() -> Vec[String] {
     let mut out = Vec.new()
@@ -167,6 +195,7 @@ pub fn global_ipv6_addrs() -> Vec[String] {
     out
 }
 
+@cfg(unix)
 /// ネットワークの変化（アドレス・リンクの増減）を知らせる netlink ソケット（F-W-06）。
 /// Windows 版は NotifyIpInterfaceChange で同じ役割を果たす。作れなければ -1
 pub fn netlink_route() -> i32 {
@@ -184,6 +213,7 @@ pub fn netlink_route() -> i32 {
     }
 }
 
+@cfg(unix)
 /// fd から読めるだけ読み捨てる（変化があったことだけを使う）。読めたら true
 pub fn drain(fd: i32) -> bool {
     let mut buf = Vec.repeat_value(0u8, 8192)
@@ -195,3 +225,178 @@ pub fn drain(fd: i32) -> bool {
         any = true
     }
 }
+
+/// ネットワークの初期化（Windows は WSAStartup。Linux では何もしない）
+@cfg(unix)
+pub fn net_init() {}
+
+// ------------------------------------------------------------ Windows
+
+@cfg(windows)
+extern "C" {
+    fn CreateIoCompletionPort(file: *mut u8, existing: *mut u8, key: usize, threads: u32) -> *mut u8
+    fn GetQueuedCompletionStatusEx(port: *mut u8, entries: *mut u8, count: u32, removed: *mut u32, ms: u32, alertable: i32) -> i32
+    fn WSAStartup(version: u16, data: *mut u8) -> i32
+    fn GetCurrentProcessId() -> u32
+    fn socket(domain: i32, ty: i32, proto: i32) -> u64
+    fn connect(s: u64, addr: *const u8, len: i32) -> i32
+    fn getsockname(s: u64, addr: *mut u8, len: *mut i32) -> i32
+    fn closesocket(s: u64) -> i32
+}
+
+/// Windows の QUIC_SQE は { OVERLAPPED（32 バイト）; 処理 }
+@cfg(windows)
+pub const SQE_COMPLETION_OFFSET: usize = 32
+/// OVERLAPPED_ENTRY の大きさ
+@cfg(windows)
+const ENTRY_SIZE: usize = 32
+/// msquic 以外のソケットがあるとき、I/O 完了ポートを待つ最長の時間（その後 WSAPoll で確かめる）
+@cfg(windows)
+const SOCKET_POLL_MS: u32 = 15
+
+/// Windows の待ち合わせ：msquic の I/O 完了ポートと、WSAPoll で見るソケット（RPC・mDNS など）
+@cfg(windows)
+pub struct Epoll {
+    pub port: *mut u8
+    qbox: *mut *mut u8
+    socks: Vec[(u64, u64)]
+}
+
+@cfg(windows)
+impl Epoll {
+    pub fn new() -> Epoll {
+        // SAFETY: INVALID_HANDLE_VALUE（-1）で新しい I/O 完了ポートを作る。同時に動かすスレッドは 1 つ
+        let port = unsafe { CreateIoCompletionPort(18446744073709551615usize as *mut u8, std.ptr.null_mut[u8](), 0, 1) }
+        Epoll { port: port, qbox: Box.into_raw(Box.new(port)), socks: Vec.new() }
+    }
+    pub fn queue_ptr(&self) -> *mut u8 { self.qbox as *mut u8 }
+    /// ソケットを読込み可能の監視に加える。data は Ready.data として返る（4096 未満であること）
+    pub fn add(&mut self, fd: i32, data: u64) -> bool {
+        if fd < 0 { return false }
+        self.socks.push((fd as u64, data))
+        true
+    }
+    /// 印 data の監視対象を fd に替える（名前付きパイプの待受けの口は接続ごとに替わる）
+    pub fn set(&mut self, data: u64, fd: i32) {
+        for e in self.socks.iter_mut() { if e.1 == data { e.0 = fd as u64; return } }
+        self.socks.push((fd as u64, data))
+    }
+    pub fn remove(&mut self, fd: i32) {
+        let mut i = 0usize
+        while i < self.socks.len() { if self.socks[i].0 == fd as u64 { let _ = self.socks.remove(i) } else { i += 1 } }
+    }
+    /// 読めるソケット・パイプ（待たずに確かめる）
+    fn poll_sockets(&self, timeout_ms: i32) -> Vec[Ready] {
+        let _ = timeout_ms
+        let mut out = Vec.new()
+        for e in self.socks.iter() {
+            if fumi.base.ipc.ready(e.0 as i32) { out.push(Ready { events: 1, data: e.1, raw: std.ptr.null_mut[u8]() }) }
+        }
+        out
+    }
+    /// 待つ。msquic の完了は data に QUIC_SQE の位置（OVERLAPPED のポインタ）を、raw に OVERLAPPED_ENTRY を入れる
+    pub fn wait(&self, buf: &mut Vec[u8], max: usize, timeout_ms: i32) -> Vec[Ready] {
+        let need = max * ENTRY_SIZE
+        if buf.len() < need {
+            let more = Vec.repeat_value(0u8, need - buf.len())
+            buf.extend_from_slice(more.as_slice())
+        }
+        // 先にソケットを見て、読めるものがあれば完了ポートは待たずに見るだけにする
+        let mut out = self.poll_sockets(0)
+        let wait = if !out.is_empty() { 0u32 } else if self.socks.is_empty() { timeout_ms as u32 } else if (timeout_ms as u32) < SOCKET_POLL_MS { timeout_ms as u32 } else { SOCKET_POLL_MS }
+        let mut n = 0u32
+        // SAFETY: buf は max 件分の OVERLAPPED_ENTRY を書き込める
+        let ok = unsafe { GetQueuedCompletionStatusEx(self.port, buf.as_mut_ptr(), max as u32, &mut n as *mut u32, wait, 0) }
+        if ok != 0 {
+            let mut i = 0usize
+            while i < n as usize {
+                let off = i * ENTRY_SIZE
+                // SAFETY: off は buf の範囲内（i < n <= max）
+                let raw = unsafe { buf.as_mut_ptr().add(off) }
+                // OVERLAPPED_ENTRY { lpCompletionKey; lpOverlapped; Internal; dwNumberOfBytesTransferred }
+                out.push(Ready { events: 1, data: read_u64(buf.as_slice(), off + 8), raw: raw })
+                i += 1
+            }
+        }
+        if out.is_empty() && !self.socks.is_empty() { out = self.poll_sockets(0) }
+        out
+    }
+}
+
+@cfg(windows)
+pub fn net_init() {
+    let mut data = [0u8; 408]
+    // SAFETY: WSADATA を書き込む領域（x64 で 408 バイト）。版 2.2
+    unsafe { let _ = WSAStartup(514u16, &mut data as *mut u8) }
+}
+
+/// Windows 版は標準入力からコマンドを読まない（画面・監視プロセスと JSON-RPC で話す。--headless と同じ）
+@cfg(windows)
+pub fn stdin_nonblocking() {}
+@cfg(windows)
+pub fn read_stdin() -> Option[Vec[u8]] { None }
+
+@cfg(windows)
+pub fn pid() -> i32 {
+    // SAFETY: 引数なし
+    unsafe { GetCurrentProcessId() as i32 }
+}
+
+/// 経路の先（送信はしない）へ UDP で「接続」して、その経路で使う自分のアドレスを得る
+@cfg(windows)
+fn route_addr(v6: bool) -> Option[[28]u8] {
+    let mut sa = [0u8; 28]
+    let len = if v6 { 28 } else { 16 }
+    if v6 {
+        // 2001:4860:4860::8888、AF_INET6 = 23
+        sa[0] = 23u8; sa[2] = 0u8; sa[3] = 53u8
+        sa[8] = 32u8; sa[9] = 1u8; sa[10] = 72u8; sa[11] = 96u8; sa[12] = 72u8; sa[13] = 96u8; sa[22] = 136u8; sa[23] = 136u8
+    } else {
+        // 8.8.8.8:53
+        sa[0] = 2u8; sa[3] = 53u8; sa[4] = 8u8; sa[5] = 8u8; sa[6] = 8u8; sa[7] = 8u8
+    }
+    // SAFETY: UDP ソケットはこの関数の中で作り、必ず閉じる。connect は経路を選ぶだけでパケットを送らない
+    unsafe {
+        let s = socket(if v6 { 23 } else { 2 }, 2, 17)
+        if s == 18446744073709551615u64 { return None }
+        if connect(s, &sa as *const u8, len) != 0 { let _ = closesocket(s); return None }
+        let mut out = [0u8; 28]
+        let mut l = 28i32
+        let r = getsockname(s, &mut out as *mut u8, &mut l as *mut i32)
+        let _ = closesocket(s)
+        if r != 0 { return None }
+        Some(out)
+    }
+}
+
+/// ループバック以外の IPv4 アドレス（Windows：外への経路で使うアドレス）
+@cfg(windows)
+pub fn local_ipv4_addrs() -> Vec[String] {
+    let mut out = Vec.new()
+    match route_addr(false) {
+        Some(a) => if a[4] != 0u8 && a[4] != 127u8 { out.push(format("{}.{}.{}.{}", a[4], a[5], a[6], a[7])) },
+        None => {}
+    }
+    out
+}
+
+/// グローバルな IPv6 アドレス（Windows：外への経路で使うアドレス）
+@cfg(windows)
+pub fn global_ipv6_addrs() -> Vec[String] {
+    let mut out = Vec.new()
+    match route_addr(true) {
+        Some(a) => {
+            let b = &a[8..24]
+            let link_local = b[0] == 254u8 && (b[1] & 192u8) == 128u8
+            if (b[0] & 224u8) == 32u8 && !link_local { out.push(fumi.base.quic.format_ipv6(b)) }
+        }
+        None => {}
+    }
+    out
+}
+
+/// Windows のネットワークの変化（NotifyIpInterfaceChange）は未対応。-1 を返し、監視しない
+@cfg(windows)
+pub fn netlink_route() -> i32 { -1 }
+@cfg(windows)
+pub fn drain(fd: i32) -> bool { let _ = fd; false }

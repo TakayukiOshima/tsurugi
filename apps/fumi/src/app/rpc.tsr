@@ -71,9 +71,20 @@ impl Rpc {
     }
 }
 
-/// 待受けの場所。Windows 版は \\.\pipe\fumi-<SID>
+/// 待受けの場所。Linux は <home>/fumi.sock
+@cfg(not(windows))
 pub fn socket_path(home: &str) -> String {
     match std.env.var("FUMI_RPC_SOCKET") { Some(p) => p, None => format("{}/fumi.sock", home) }
+}
+
+/// Windows は名前付きパイプ \\.\pipe\fumi-<プロファイルの場所のハッシュ>。設計書 13章の fumi-<SID> を、
+/// 同じ利用者の複数のプロファイル（試験など）も分けられるようにプロファイルごとにしたもの。同じ利用者だけが接続できることはパイプの ACL で守る
+@cfg(windows)
+pub fn socket_path(home: &str) -> String {
+    match std.env.var("FUMI_RPC_SOCKET") {
+        Some(p) => p,
+        None => format("\\\\.\\pipe\\fumi-{}", enc.hex(&crypto.blake2b(16, home.to_lowercase().replace("\\", "/").as_bytes(), b"fumi-pipe-v1").as_slice()[0..8])),
+    }
 }
 
 pub struct RpcError {
@@ -162,9 +173,11 @@ impl Node {
     pub fn rpc_ready(&mut self, tag: u64) {
         if tag == EPOLL_RPC {
             loop {
-                let c = match &self.rpc.listener { Some(l) => match l.accept() { Some(c) => c, None => break }, None => break }
+                let c = match &mut self.rpc.listener { Some(l) => match l.accept() { Some(c) => c, None => break }, None => break }
                 self.rpc_admit(c)
             }
+            // Windows の名前付きパイプは接続ごとに待受けの口が替わる
+            match &self.rpc.listener { Some(l) => { let lfd = l.fd; self.net.quic.epoll.set(EPOLL_RPC, lfd) }, None => {} }
             return
         }
         let fd = (tag - EPOLL_CLIENT) as i32
@@ -213,6 +226,7 @@ impl Node {
         while i < self.rpc.clients.len() {
             if self.rpc.clients[i].conn.closed {
                 let mut c = self.rpc.clients.remove(i)
+                self.net.quic.epoll.remove(c.conn.fd)
                 c.conn.close()
             } else { i += 1 }
         }

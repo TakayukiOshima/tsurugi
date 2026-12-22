@@ -746,7 +746,94 @@ def scenario_passphrase(base):
     a.stop()
 
 
-SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase}
+WIN_EXE = os.path.join(ROOT, "target", "x86_64-pc-windows-gnu", "debug", "fumi.exe")
+
+
+class WinPeer:
+    """Windows 版のコア（fumi.exe）を wine で動かす。画面・監視プロセスと同じく JSON-RPC（名前付きパイプ）で操作する"""
+    def __init__(self, name, base):
+        self.name = name
+        self.unix_home = os.path.join(base, name)
+        self.home = "Z:" + self.unix_home.replace("/", "\\")
+        self.env = dict(os.environ)
+        self.env.pop("TMPDIR", None)
+        self.env.update({"WINEDEBUG": "-all", "LANG": "C.UTF-8", "FUMI_ARGON2_MEM": "8388608", "FUMI_RPC_ANY_CLIENT": "1",
+                         "FUMI_SETTINGS": "mdns.enabled=off;portmap.enabled=off"})
+        # IPv6 のないカーネルでは wine の wineserver にもシムを読み込ませる（msquic の Windows 版も AF_INET6 を使う）
+        if not ipv6_available():
+            self.env["LD_PRELOAD"] = SHIM
+        self.proc = None
+
+    def run(self, *args, timeout=120):
+        return subprocess.run(["wine", WIN_EXE, "--home", self.home, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+
+    def init(self):
+        out = self.run("init", "--name", self.name)
+        assert out.returncode == 0, out.stdout + out.stderr
+        return out.stdout
+
+    def start(self):
+        self.log = open(os.path.join(os.path.dirname(self.unix_home), self.name + ".log"), "w")
+        self.proc = subprocess.Popen(["wine", WIN_EXE, "--home", self.home, "run", "--headless", "--bind", "127.0.0.1"], env=self.env,
+                                     stdout=self.log, stderr=subprocess.STDOUT)
+        wait_for(lambda: "[ready]" in open(self.log.name).read(), 60, "Windows core ready")
+        return self
+
+    def rpc(self, method, params=None):
+        args = ["rpc", method] + ([json.dumps(params)] if params is not None else [])
+        out = self.run(*args, timeout=60)
+        assert out.returncode == 0, f"{method}: {out.stdout}{out.stderr}"
+        return json.loads(out.stdout)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.rpc("system.shutdown")
+                self.proc.wait(timeout=30)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+
+
+def scenario_windows(base):
+    """Windows 版のコア（mingw-w64 で組み立て、wine で実行）と Linux 版の相互接続：名前付きパイプの JSON-RPC、
+    招待、QUIC の直接接続、E2E 暗号化メッセージの送受信と到達確認、ファイル、正常終了"""
+    if shutil.which("wine") is None or not os.path.exists(WIN_EXE):
+        print("skip windows: build with `tsr build --target=windows` (tools/build-winlibs.sh) and install wine")
+        return
+    subprocess.run(["wineserver", "-k"], capture_output=True)
+    shutil.copy(os.path.join(ROOT, "winlibs", "bin", "msquic.dll"), os.path.dirname(WIN_EXE))
+    a = WinPeer("winalice", base); a.init(); a.start()
+    b = Peer("linbob", base, {"FUMI_DOWNLOADS": os.path.join(base, "dl")}); b.init(); b.start()
+    try:
+        me = a.rpc("me.get")
+        assert me["name"] == "winalice", me
+        inv = a.rpc("contacts.invite.create", {"expires_sec": 3600})
+        b.send(f"/accept {inv['code']}")
+        b.wait(r"\[conn\] winalice direct", 60)
+        b.send("/msg winalice こんにちは、Linux から")
+        b.wait(r"\[status\] .* 到達 delivered", 60)
+        conv = wait_for(lambda: (lambda c: c[0] if c and c[0]["last"] and c[0]["last"]["text"] == "こんにちは、Linux から" else None)(a.rpc("conversations.list")), 60, "message on Windows")
+        assert conv["name"] == "linbob", conv
+        r = a.rpc("messages.send", {"conv": conv["conv"], "text": "Windows から返信"})
+        assert r["msg_id"]
+        b.wait(r"\[msg\] winalice: Windows から返信", 60)
+        wait_for(lambda: a.rpc("messages.page", {"conv": conv["conv"], "limit": 1})[0]["status"] in ("delivered", "read"), 60, "delivery receipt on Windows")
+        # ファイル（Windows から Linux へ）
+        note = os.path.join(base, "from-windows.txt")
+        with open(note, "w") as f:
+            f.write("sent by the Windows core\n")
+        a.rpc("files.offer", {"conv": conv["conv"], "path": "Z:" + note.replace("/", "\\")})
+        b.wait(r"\[file\] from-windows\.txt を受信しました", 60)
+        st = a.rpc("status.get")
+        assert st["direct"] == 1, st
+    finally:
+        a.stop()
+        b.stop()
+        subprocess.run(["wineserver", "-k"], capture_output=True)
+
+
+SCENARIOS = {"direct": scenario_direct, "relay_mailbox": scenario_relay_and_mailbox, "group": scenario_group, "files": scenario_files, "restore": scenario_restore, "recovery": scenario_recovery, "lan": scenario_lan, "portmap": scenario_portmap, "rpc": scenario_rpc, "update": scenario_update, "passphrase": scenario_passphrase, "windows": scenario_windows}
 
 def main():
     global BIN

@@ -1,6 +1,8 @@
-//! UDP（mDNS・NAT-PMP・PCP・SSDP）と、UPnP の制御用の小さな TCP クライアント。
-//! フェーズB は POSIX のソケット API。ソケットは非ブロッキングにして epoll で受信を待つ。
+//! UDP（mDNS・NAT-PMP・PCP・SSDP）と、UPnP の制御用の小さな TCP クライアント、画面の橋渡しの TCP の待受け。
+//! ソケットは非ブロッキングにして、イベントループ（Linux は epoll、Windows は WSAPoll）で受信を待つ。
+//! OS の違い（POSIX のソケットと Winsock）は下の sk_* の関数に閉じ込める。
 
+@cfg(unix)
 extern "C" {
     fn socket(domain: i32, ty: i32, proto: i32) -> i32
     fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32
@@ -17,18 +19,233 @@ extern "C" {
     fn accept4(fd: i32, addr: *mut u8, len: *mut u32, flags: i32) -> i32
 }
 
+@cfg(windows)
+extern "C" {
+    fn socket(domain: i32, ty: i32, proto: i32) -> u64
+    fn setsockopt(s: u64, level: i32, name: i32, val: *const u8, len: i32) -> i32
+    fn bind(s: u64, addr: *const u8, len: i32) -> i32
+    fn connect(s: u64, addr: *const u8, len: i32) -> i32
+    fn sendto(s: u64, buf: *const u8, len: i32, flags: i32, addr: *const u8, alen: i32) -> i32
+    fn recvfrom(s: u64, buf: *mut u8, len: i32, flags: i32, addr: *mut u8, alen: *mut i32) -> i32
+    fn send(s: u64, buf: *const u8, len: i32, flags: i32) -> i32
+    fn recv(s: u64, buf: *mut u8, len: i32, flags: i32) -> i32
+    fn getsockname(s: u64, addr: *mut u8, alen: *mut i32) -> i32
+    fn closesocket(s: u64) -> i32
+    fn WSAPoll(fds: *mut u8, n: u32, timeout: i32) -> i32
+    fn listen(s: u64, backlog: i32) -> i32
+    fn accept(s: u64, addr: *mut u8, len: *mut i32) -> u64
+    fn ioctlsocket(s: u64, cmd: i32, arg: *mut u32) -> i32
+}
+
 const AF_INET: i32 = 2
 const SOCK_DGRAM: i32 = 2
 const SOCK_STREAM: i32 = 1
-const SOCK_NONBLOCK: i32 = 2048
-const SOL_SOCKET: i32 = 1
-const SO_REUSEADDR: i32 = 2
-const SO_REUSEPORT: i32 = 15
 const IPPROTO_IP: i32 = 0
+@cfg(unix)
+const SOL_SOCKET: i32 = 1
+@cfg(unix)
+const SO_REUSEADDR: i32 = 2
+@cfg(unix)
 const IP_MULTICAST_IF: i32 = 32
+@cfg(unix)
 const IP_MULTICAST_TTL: i32 = 33
+@cfg(unix)
 const IP_MULTICAST_LOOP: i32 = 34
+@cfg(unix)
 const IP_ADD_MEMBERSHIP: i32 = 35
+@cfg(windows)
+const SOL_SOCKET: i32 = 65535
+@cfg(windows)
+const SO_REUSEADDR: i32 = 4
+@cfg(windows)
+const IP_MULTICAST_IF: i32 = 9
+@cfg(windows)
+const IP_MULTICAST_TTL: i32 = 10
+@cfg(windows)
+const IP_MULTICAST_LOOP: i32 = 11
+@cfg(windows)
+const IP_ADD_MEMBERSHIP: i32 = 12
+
+// ------------------------------------------------------------ OS の違い
+
+/// 非ブロッキングのソケットを作る。失敗は -1
+@cfg(unix)
+fn sk_open(ty: i32, proto: i32) -> i32 {
+    // SAFETY: 引数は値だけ。SOCK_NONBLOCK（2048）| SOCK_CLOEXEC（524288）
+    unsafe { socket(AF_INET, ty | 2048 | 524288, proto) }
+}
+@cfg(windows)
+fn sk_open(ty: i32, proto: i32) -> i32 {
+    // SAFETY: 作ったソケットを FIONBIO で非ブロッキングにする
+    unsafe {
+        let s = socket(AF_INET, ty, proto)
+        if s == 18446744073709551615u64 { return -1 }
+        let mut one = 1u32
+        let _ = ioctlsocket(s, -2147195266, &mut one as *mut u32)
+        s as i32
+    }
+}
+
+@cfg(unix)
+fn sk_close(fd: i32) {
+    // SAFETY: 呼出し元が所有する fd
+    unsafe { let _ = close(fd) }
+}
+@cfg(windows)
+fn sk_close(fd: i32) {
+    // SAFETY: 呼出し元が所有するソケット
+    unsafe { let _ = closesocket(fd as u64) }
+}
+
+@cfg(unix)
+fn sk_setopt(fd: i32, level: i32, name: i32, val: &[]u8) -> bool {
+    // SAFETY: val は len バイト
+    unsafe { setsockopt(fd, level, name, val.as_ptr(), val.len() as u32) == 0 }
+}
+@cfg(windows)
+fn sk_setopt(fd: i32, level: i32, name: i32, val: &[]u8) -> bool {
+    // SAFETY: 同上
+    unsafe { setsockopt(fd as u64, level, name, val.as_ptr(), val.len() as i32) == 0 }
+}
+
+@cfg(unix)
+fn sk_bind(fd: i32, sa: &[16]u8) -> bool {
+    // SAFETY: sa は sockaddr_in
+    unsafe { bind(fd, sa as *const u8, 16) == 0 }
+}
+@cfg(windows)
+fn sk_bind(fd: i32, sa: &[16]u8) -> bool {
+    // SAFETY: 同上
+    unsafe { bind(fd as u64, sa as *const u8, 16) == 0 }
+}
+
+@cfg(unix)
+fn sk_connect(fd: i32, sa: &[16]u8) {
+    // SAFETY: 同上。非ブロッキングなので結果は書込み可能になるのを待って知る
+    unsafe { let _ = connect(fd, sa as *const u8, 16) }
+}
+@cfg(windows)
+fn sk_connect(fd: i32, sa: &[16]u8) {
+    // SAFETY: 同上
+    unsafe { let _ = connect(fd as u64, sa as *const u8, 16) }
+}
+
+@cfg(unix)
+fn sk_listen(fd: i32) -> bool {
+    // SAFETY: 引数は値だけ
+    unsafe { listen(fd, 32) == 0 }
+}
+@cfg(windows)
+fn sk_listen(fd: i32) -> bool {
+    // SAFETY: 同上
+    unsafe { listen(fd as u64, 32) == 0 }
+}
+
+/// 待っている接続を1つ受け取り、非ブロッキングにする
+@cfg(unix)
+fn sk_accept(fd: i32) -> i32 {
+    // SAFETY: 接続元のアドレスは使わない
+    unsafe { accept4(fd, std.ptr.null_mut[u8](), std.ptr.null_mut[u32](), 2048 | 524288) }
+}
+@cfg(windows)
+fn sk_accept(fd: i32) -> i32 {
+    // SAFETY: 同上
+    unsafe {
+        let s = accept(fd as u64, std.ptr.null_mut[u8](), std.ptr.null_mut[i32]())
+        if s == 18446744073709551615u64 { return -1 }
+        let mut one = 1u32
+        let _ = ioctlsocket(s, -2147195266, &mut one as *mut u32)
+        s as i32
+    }
+}
+
+@cfg(unix)
+fn sk_sendto(fd: i32, data: &[]u8, sa: &[16]u8) -> bool {
+    // SAFETY: data は len バイト、sa は sockaddr_in
+    unsafe { sendto(fd, data.as_ptr(), data.len(), 0, sa as *const u8, 16) == data.len() as isize }
+}
+@cfg(windows)
+fn sk_sendto(fd: i32, data: &[]u8, sa: &[16]u8) -> bool {
+    // SAFETY: 同上
+    unsafe { sendto(fd as u64, data.as_ptr(), data.len() as i32, 0, sa as *const u8, 16) == data.len() as i32 }
+}
+
+/// 1件受け取る。受け取った長さ（なければ -1）と送信元
+@cfg(unix)
+fn sk_recvfrom(fd: i32, buf: &mut Vec[u8], sa: &mut [16]u8) -> i64 {
+    let mut len = 16u32
+    // SAFETY: buf は buf.len() バイト、sa は 16 バイト
+    unsafe { recvfrom(fd, buf.as_mut_ptr(), buf.len(), 0, sa as *mut u8, &mut len as *mut u32) as i64 }
+}
+@cfg(windows)
+fn sk_recvfrom(fd: i32, buf: &mut Vec[u8], sa: &mut [16]u8) -> i64 {
+    let mut len = 16i32
+    // SAFETY: 同上
+    unsafe { recvfrom(fd as u64, buf.as_mut_ptr(), buf.len() as i32, 0, sa as *mut u8, &mut len as *mut i32) as i64 }
+}
+
+@cfg(unix)
+fn sk_send(fd: i32, data: &[]u8) -> i64 {
+    // SAFETY: data は len バイト。MSG_NOSIGNAL（16384）
+    unsafe { send(fd, data.as_ptr(), data.len(), 16384) as i64 }
+}
+@cfg(windows)
+fn sk_send(fd: i32, data: &[]u8) -> i64 {
+    // SAFETY: 同上
+    unsafe { send(fd as u64, data.as_ptr(), data.len() as i32, 0) as i64 }
+}
+
+@cfg(unix)
+fn sk_recv(fd: i32, buf: &mut Vec[u8]) -> i64 {
+    // SAFETY: buf は buf.len() バイト
+    unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), 0) as i64 }
+}
+@cfg(windows)
+fn sk_recv(fd: i32, buf: &mut Vec[u8]) -> i64 {
+    // SAFETY: 同上
+    unsafe { recv(fd as u64, buf.as_mut_ptr(), buf.len() as i32, 0) as i64 }
+}
+
+@cfg(unix)
+fn sk_name(fd: i32) -> [16]u8 {
+    let mut sa = [0u8; 16]
+    let mut len = 16u32
+    // SAFETY: sa は 16 バイト
+    unsafe { let _ = getsockname(fd, &mut sa as *mut u8, &mut len as *mut u32) }
+    sa
+}
+@cfg(windows)
+fn sk_name(fd: i32) -> [16]u8 {
+    let mut sa = [0u8; 16]
+    let mut len = 16i32
+    // SAFETY: 同上
+    unsafe { let _ = getsockname(fd as u64, &mut sa as *mut u8, &mut len as *mut i32) }
+    sa
+}
+
+/// 待つ。write なら書込み可能（接続の完了）、でなければ読込み可能
+@cfg(unix)
+fn wait_fd(fd: i32, write: bool, timeout_ms: i32) -> bool {
+    // pollfd（fd: i32、events: i16、revents: i16）。POLLIN = 1、POLLOUT = 4
+    let mut p = [0u8; 8]
+    p[0] = fd as u8; p[1] = (fd >> 8) as u8; p[2] = (fd >> 16) as u8; p[3] = (fd >> 24) as u8
+    p[4] = if write { 4u8 } else { 1u8 }
+    // SAFETY: p は pollfd 1 件
+    let n = unsafe { poll(&mut p as *mut u8, 1, timeout_ms) }
+    n > 0 && (p[6] != 0u8 || p[7] != 0u8)
+}
+@cfg(windows)
+fn wait_fd(fd: i32, write: bool, timeout_ms: i32) -> bool {
+    // WSAPOLLFD（SOCKET、SHORT events、SHORT revents）。POLLRDNORM = 0x100、POLLWRNORM = 0x10
+    let mut p = [0u8; 16]
+    let v = fd as u64
+    let mut k = 0usize
+    while k < 8 { p[k] = ((v >> ((k as u64) * 8)) & 255u64) as u8; k += 1 }
+    if write { p[8] = 16u8 } else { p[9] = 1u8 }
+    // SAFETY: p は WSAPOLLFD 1 件
+    let n = unsafe { WSAPoll(&mut p as *mut u8, 1, timeout_ms) }
+    n > 0 && (p[10] != 0u8 || p[11] != 0u8)
+}
 
 /// "a.b.c.d" を 4 バイトにする
 pub fn ipv4(s: &str) -> Option[[4]u8] {
@@ -64,19 +281,14 @@ impl Udp {
     /// 待ち受ける（port 0 なら OS が選ぶ）。reuse なら同じポートを他のプロセスと共有する（mDNS の 5353）
     pub fn bind(ip: &str, port: u16, reuse: bool) -> Option[Udp] {
         let a = ipv4(ip)?
-        // SAFETY: 引数はすべて値かこの関数の局所変数へのポインタ。失敗したら fd を閉じる
-        unsafe {
-            let fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 17)
-            if fd < 0 { return None }
-            let one = 1i32
-            if reuse {
-                let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one as *const i32 as *const u8, 4)
-                let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one as *const i32 as *const u8, 4)
-            }
-            let sa = sockaddr(&a, port)
-            if bind(fd, &sa as *const u8, 16) != 0 { let _ = close(fd); return None }
-            Some(Udp { fd: fd })
+        let fd = sk_open(SOCK_DGRAM, 17)
+        if fd < 0 { return None }
+        if reuse {
+            let _ = sk_setopt(fd, SOL_SOCKET, SO_REUSEADDR, &[1u8, 0, 0, 0])
+            reuse_port(fd)
         }
+        if !sk_bind(fd, &sockaddr(&a, port)) { sk_close(fd); return None }
+        Some(Udp { fd: fd })
     }
 
     /// マルチキャストのグループに参加する。iface は送受信に使うインターフェースのアドレス（"0.0.0.0" なら既定）
@@ -86,31 +298,22 @@ impl Udp {
         let mut mreq = [0u8; 8]
         let mut k = 0usize
         while k < 4 { mreq[k] = g[k]; mreq[4 + k] = i[k]; k += 1 }
-        let one = 1u8
-        let ttl = 255u8
-        // SAFETY: mreq は ip_mreq（8 バイト）、他は 1 バイトまたは 4 バイトの値
-        unsafe {
-            let _ = setsockopt(self.fd, IPPROTO_IP, IP_MULTICAST_IF, &i as *const u8, 4)
-            let _ = setsockopt(self.fd, IPPROTO_IP, IP_MULTICAST_LOOP, &one as *const u8, 1)
-            let _ = setsockopt(self.fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl as *const u8, 1)
-            setsockopt(self.fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq as *const u8, 8) == 0
-        }
+        let _ = sk_setopt(self.fd, IPPROTO_IP, IP_MULTICAST_IF, &i)
+        let _ = sk_setopt(self.fd, IPPROTO_IP, IP_MULTICAST_LOOP, opt_byte(1u8).as_slice())
+        let _ = sk_setopt(self.fd, IPPROTO_IP, IP_MULTICAST_TTL, opt_byte(255u8).as_slice())
+        sk_setopt(self.fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq)
     }
 
     pub fn send_to(&self, ip: &str, port: u16, data: &[]u8) -> bool {
         let a = match ipv4(ip) { Some(x) => x, None => return false }
-        let sa = sockaddr(&a, port)
-        // SAFETY: data は len バイト、sa は sockaddr_in
-        unsafe { sendto(self.fd, data.as_ptr(), data.len(), 0, &sa as *const u8, 16) == data.len() as isize }
+        sk_sendto(self.fd, data, &sockaddr(&a, port))
     }
 
     /// 届いている分を1件受け取る。(データ, 送信元 IP, 送信元ポート)
     pub fn recv_from(&self) -> Option[(Vec[u8], String, u16)] {
         let mut buf = Vec.repeat_value(0u8, 9000)
         let mut sa = [0u8; 16]
-        let mut len = 16u32
-        // SAFETY: buf は 9000 バイト、sa は 16 バイト
-        let n = unsafe { recvfrom(self.fd, buf.as_mut_ptr(), 9000, 0, &mut sa as *mut u8, &mut len as *mut u32) }
+        let n = sk_recvfrom(self.fd, &mut buf, &mut sa)
         if n < 0 { return None }
         buf.truncate(n as usize)
         let port = ((sa[2] as u16) << 8) | (sa[3] as u16)
@@ -118,61 +321,53 @@ impl Udp {
     }
 
     pub fn local_port(&self) -> u16 {
-        let mut sa = [0u8; 16]
-        let mut len = 16u32
-        // SAFETY: sa は 16 バイト
-        unsafe { let _ = getsockname(self.fd, &mut sa as *mut u8, &mut len as *mut u32) }
+        let sa = sk_name(self.fd)
         ((sa[2] as u16) << 8) | (sa[3] as u16)
     }
 
     /// timeout_ms だけ受信を待つ（起動時の短い問合せ用）
-    pub fn wait(&self, timeout_ms: i32) -> bool { wait_fd(self.fd, 1, timeout_ms) }
+    pub fn wait(&self, timeout_ms: i32) -> bool { wait_fd(self.fd, false, timeout_ms) }
 }
 
 impl std.ops.Drop for Udp {
-    fn drop(&mut self) {
-        // SAFETY: fd はこの値だけが所有する
-        unsafe { let _ = close(self.fd) }
-    }
+    fn drop(&mut self) { sk_close(self.fd) }
 }
 
-/// pollfd（fd: i32、events: i16、revents: i16）で待つ。events 1=読込み 4=書込み
-fn wait_fd(fd: i32, events: u16, timeout_ms: i32) -> bool {
-    let mut p = [0u8; 8]
-    p[0] = fd as u8; p[1] = (fd >> 8) as u8; p[2] = (fd >> 16) as u8; p[3] = (fd >> 24) as u8
-    p[4] = (events & 255u16) as u8
-    // SAFETY: p は pollfd 1 件
-    let n = unsafe { poll(&mut p as *mut u8, 1, timeout_ms) }
-    n > 0 && (p[6] != 0u8 || p[7] != 0u8)
-}
+/// SO_REUSEPORT（Linux。Windows では SO_REUSEADDR が同じ働きをする）
+@cfg(unix)
+fn reuse_port(fd: i32) { let _ = sk_setopt(fd, SOL_SOCKET, 15, &[1u8, 0, 0, 0]) }
+@cfg(windows)
+fn reuse_port(fd: i32) { let _ = fd }
+
+/// マルチキャストの TTL・ループの値（Linux は 1 バイト、Windows は DWORD）
+@cfg(unix)
+fn opt_byte(v: u8) -> Vec[u8] { Vec.from_slice(&[v]) }
+@cfg(windows)
+fn opt_byte(v: u8) -> Vec[u8] { Vec.from_slice(&[v, 0, 0, 0]) }
 
 /// HTTP/1.1 の要求を送り、応答全体を返す（UPnP の機器記述・SOAP 用。timeout_ms で打ち切る）
 pub fn http_request(ip: &str, port: u16, req: &[]u8, timeout_ms: i32) -> Option[Vec[u8]] {
     let a = ipv4(ip)?
-    // SAFETY: 非ブロッキングの TCP ソケットをこの関数の中で作り、必ず閉じる
-    unsafe {
-        let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 6)
-        if fd < 0 { return None }
-        let sa = sockaddr(&a, port)
-        let _ = connect(fd, &sa as *const u8, 16)
-        if !wait_fd(fd, 4, timeout_ms) { let _ = close(fd); return None }
-        let mut off = 0usize
-        while off < req.len() {
-            let n = send(fd, req.as_ptr().add(off), req.len() - off, 16384)
-            if n <= 0 { if !wait_fd(fd, 4, timeout_ms) { let _ = close(fd); return None } } else { off += n as usize }
-        }
-        let mut out = Vec.new()
-        let mut buf = Vec.repeat_value(0u8, 4096)
-        loop {
-            if out.len() > 1048576 { break }
-            if !wait_fd(fd, 1, timeout_ms) { break }
-            let n = recv(fd, buf.as_mut_ptr(), 4096, 0)
-            if n <= 0 { break }
-            out.extend_from_slice(&buf.as_slice()[0..n as usize])
-        }
-        let _ = close(fd)
-        if out.is_empty() { None } else { Some(out) }
+    let fd = sk_open(SOCK_STREAM, 6)
+    if fd < 0 { return None }
+    sk_connect(fd, &sockaddr(&a, port))
+    if !wait_fd(fd, true, timeout_ms) { sk_close(fd); return None }
+    let mut off = 0usize
+    while off < req.len() {
+        let n = sk_send(fd, &req[off..req.len()])
+        if n <= 0 { if !wait_fd(fd, true, timeout_ms) { sk_close(fd); return None } } else { off += n as usize }
     }
+    let mut out = Vec.new()
+    let mut buf = Vec.repeat_value(0u8, 4096)
+    loop {
+        if out.len() > 1048576 { break }
+        if !wait_fd(fd, false, timeout_ms) { break }
+        let n = sk_recv(fd, &mut buf)
+        if n <= 0 { break }
+        out.extend_from_slice(&buf.as_slice()[0..n as usize])
+    }
+    sk_close(fd)
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// TCP の待受け（画面の橋渡し `fumi ui` がループバックだけで使う）
@@ -184,25 +379,17 @@ pub struct TcpListener {
 impl TcpListener {
     pub fn bind(ip: &str, port: u16) -> Option[TcpListener] {
         let a = ipv4(ip)?
-        // SAFETY: 引数はすべて値かこの関数の局所変数へのポインタ。失敗したら fd を閉じる
-        unsafe {
-            let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | 524288, 6)
-            if fd < 0 { return None }
-            let one = 1i32
-            let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one as *const i32 as *const u8, 4)
-            let sa = sockaddr(&a, port)
-            if bind(fd, &sa as *const u8, 16) != 0 || listen(fd, 32) != 0 { let _ = close(fd); return None }
-            let mut out = [0u8; 16]
-            let mut len = 16u32
-            let _ = getsockname(fd, &mut out as *mut u8, &mut len as *mut u32)
-            Some(TcpListener { fd: fd, port: ((out[2] as u16) << 8) | (out[3] as u16) })
-        }
+        let fd = sk_open(SOCK_STREAM, 6)
+        if fd < 0 { return None }
+        let _ = sk_setopt(fd, SOL_SOCKET, SO_REUSEADDR, &[1u8, 0, 0, 0])
+        if !sk_bind(fd, &sockaddr(&a, port)) || !sk_listen(fd) { sk_close(fd); return None }
+        let out = sk_name(fd)
+        Some(TcpListener { fd: fd, port: ((out[2] as u16) << 8) | (out[3] as u16) })
     }
 
     /// 待っている接続を1つ受け取る（非ブロッキングの fd）
     pub fn accept(&self) -> Option[i32] {
-        // SAFETY: 接続元のアドレスは使わない
-        let fd = unsafe { accept4(self.fd, std.ptr.null_mut[u8](), std.ptr.null_mut[u32](), SOCK_NONBLOCK | 524288) }
+        let fd = sk_accept(self.fd)
         if fd < 0 { None } else { Some(fd) }
     }
 }

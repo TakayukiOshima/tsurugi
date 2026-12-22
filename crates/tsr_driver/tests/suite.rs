@@ -641,6 +641,24 @@ fn debuginfo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// [native.<OS>]：出力の対象の OS のときだけリンクするライブラリを足す（§12.2）
+#[test]
+fn native_per_os() {
+    let dir = std::env::temp_dir().join(format!("tsr-native-os-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    // Linux では libm の cos を使い、Windows 用の存在しないライブラリはリンクしない
+    std::fs::write(
+        dir.join("Tsurugi.toml"),
+        "[package]\nname = \"native_os\"\nversion = \"0.1.0\"\nedition = \"2031\"\n\n[native.linux]\nlink = [\"m\"]\n\n[native.windows]\nlink = [\"no_such_windows_library\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.tsr"), "extern \"C\" {\n    fn cos(x: f64) -> f64\n}\n\nfn main() {\n    // SAFETY: libm の純粋な関数\n    let c = unsafe { cos(0.0) }\n    println(\"{}\", c == 1.0)\n}\n").unwrap();
+    let o = tsr().arg("run").arg("--backend=llvm").current_dir(&dir).output().unwrap();
+    assert_eq!(output_text(&o).trim(), "true", "{}", output_text(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// @cfg(test)：tsr test のビルドでだけ真になり、tsr build では偽になる（§3.12）
 #[test]
 fn cfg_test_predicate() {

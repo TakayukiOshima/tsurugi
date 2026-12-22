@@ -19,7 +19,7 @@ fn reply(c: &mut ipc.Conn, id: &Json, r: Result[Json, (i64, String)]) {
 /// 正しいパスフレーズを受け取るまで待つ
 pub fn wait_unlock(path: &str) -> Result[String, String] {
     let home = ipc.dir_of(path)
-    let l = ipc.Listener.bind(path)?
+    let mut l = ipc.Listener.bind(path)?
     let any = std.env.var("FUMI_RPC_ANY_CLIENT").is_some()
     let mine = match ipc.exe_path(0) { Some(p) => ipc.dir_of(p.as_str()), None => String.new() }
     let mut clients: Vec[ipc.Conn] = Vec.new()

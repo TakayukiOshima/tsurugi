@@ -50,6 +50,10 @@ max_depth = 1024
 [native]
 link = ["m", "z"]       # リンクする C のライブラリ（-l）
 search = ["/opt/lib"]   # ライブラリの検索パス（-L）
+
+[native.windows]        # 出力の対象の OS ごとに足すもの（linux・windows・none・uefi）
+link = ["ws2_32"]
+search = ["winlibs/lib"]
 ```
 
 | 節・キー | 意味 |
@@ -60,7 +64,7 @@ search = ["/opt/lib"]   # ライブラリの検索パス（-L）
 | `dependencies` | 依存関係（§12.3） |
 | `profile.debug` / `profile.release` | `tsr build` / `tsr build --release` の設定 |
 | `comptime` | コンパイル時評価の上限 |
-| `native` | C のライブラリとのリンク |
+| `native` | C のライブラリとのリンク。`[native.<OS>]` の link・search は、出力の対象の OS（§15.3、`@cfg(os = …)` と同じ名前）のときだけ `[native]` の後に足す |
 
 #### 12.2.1 層の強制
 
