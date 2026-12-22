@@ -34,7 +34,7 @@
       <uap:VisualElements DisplayName="Fumi" Description="Pure P2P end-to-end encrypted messenger"
         BackgroundColor="transparent" Square150x150Logo="assets\Square150x150Logo.png" Square44x44Logo="assets\Square44x44Logo.png" />
       <Extensions>
-        <uap5:Extension Category="windows.startupTask" Executable="fumi.exe" EntryPoint="Windows.FullTrustApplication">
+        <uap5:Extension Category="windows.startupTask" Executable="fumi.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="guard">
           <uap5:StartupTask TaskId="FumiGuard" Enabled="true" DisplayName="Fumi" />
         </uap5:Extension>
         <desktop:Extension Category="windows.toastNotificationActivation">
