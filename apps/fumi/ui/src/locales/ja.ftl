@@ -69,6 +69,7 @@ passphrase-placeholder = 8文字以上
 phrase-show = 復旧フレーズを表示する
 phrase-help = 端末を失ったとき、ID と連絡先の復元に使います。誰にも見せないでください。
 reauth-title = 本人の確認
+reauth-hello = Windows Hello で確認する
 reauth-confirm = 確認する
 backup = バックアップ
 backup-export = 書き出す

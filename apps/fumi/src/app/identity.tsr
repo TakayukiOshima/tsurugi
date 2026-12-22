@@ -29,14 +29,26 @@ pub fn id_key_from_entropy(entropy: &Key) -> SignKey {
 
 /// DB の鍵（基本設計書 11.1）。Windows では DPAPI で保護した dbkey.bin、フェーズB（Linux）では
 /// 所有者だけが読める dbkey.bin。パスフレーズを設定した場合は Argon2id の結果と組み合わせ、両方が揃わないと開けない
+/// dbkey.bin を読む。Windows で DPAPI に包まれていなければ（古い版のファイル）、包み直して書き戻す
+fn read_base_key(path: &str) -> Result[Key, String] {
+    let b = std.fs.read(path).map_err(err_str)?
+    let (raw, reseal) = fumi.base.keystore.unseal(b.as_slice())?
+    let k = match crypto.key_from(raw.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
+    if reseal {
+        let sealed = fumi.base.keystore.seal(&k)?
+        let tmp = format("{}.new", path)
+        std.fs.write_private(tmp.as_str(), sealed.as_slice()).map_err(err_str)?
+        std.fs.rename(tmp.as_str(), path).map_err(err_str)?
+    }
+    Ok(k)
+}
+
 pub fn db_key(home: &str, passphrase: Option[String]) -> Result[Key, String] {
     let path = format("{}/dbkey.bin", home)
-    let base = if std.fs.exists(path.as_str()) {
-        let b = std.fs.read(path.as_str()).map_err(err_str)?
-        match crypto.key_from(b.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
-    } else {
+    let base = if std.fs.exists(path.as_str()) { read_base_key(path.as_str())? } else {
         let k = crypto.random_key()
-        std.fs.write_private(path.as_str(), &k).map_err(err_str)?
+        let sealed = fumi.base.keystore.seal(&k)?
+        std.fs.write_private(path.as_str(), sealed.as_slice()).map_err(err_str)?
         k
     }
     let salt_path = format("{}/dbkey.salt", home)
@@ -82,9 +94,7 @@ pub fn change_passphrase(home: &str, store: &Store, passphrase: Option[String]) 
 
 /// 塩を指定して DB の鍵を導く（None なら dbkey.salt を読む）
 pub fn db_key_with(home: &str, passphrase: Option[String], salt: Option[Vec[u8]]) -> Result[Key, String] {
-    let path = format("{}/dbkey.bin", home)
-    let b = std.fs.read(path.as_str()).map_err(err_str)?
-    let base = match crypto.key_from(b.as_slice()) { Some(k) => k, None => return Err(String.from("dbkey.bin is corrupt")) }
+    let base = read_base_key(format("{}/dbkey.bin", home).as_str())?
     let p = match passphrase { Some(p) => p, None => return Ok(base) }
     let salt_v = match salt { Some(s) => s, None => std.fs.read(format("{}/dbkey.salt", home).as_str()).map_err(err_str)? }
     passphrase_key(&base, p.as_str(), salt_v.as_slice())

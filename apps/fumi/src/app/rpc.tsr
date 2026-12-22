@@ -565,11 +565,23 @@ impl Node {
         Err(fail(E_REAUTH, "re-authentication required"))
     }
 
+    fn hello_available(&self) -> bool { match fumi.base.hello.availability() { Ok(v) => v == 0, Err(_) => false } }
+
     fn has_passphrase(&self) -> bool { std.fs.exists(format("{}/dbkey.salt", self.home).as_str()) }
 
     /// 再認証。Windows は Windows Hello（UserConsentVerifier）またはパスフレーズ。
     /// Linux 版はパスフレーズを設定していればその照合、設定していなければ画面での確認（confirm: true）で代える
     fn reauth(&mut self, p: &Json) -> Result[Json, RpcError] {
+        // Windows Hello（画面の窓の前に確認を出す。hwnd は画面が渡す窓。なければ前面の窓）
+        if p.bool_of("windows_hello").unwrap_or(false) {
+            let avail = fumi.base.hello.availability().map_err(|e: String| -> RpcError { fail(E_REAUTH, e.as_str()) })?
+            if avail != 0 { return Err(fail(E_REAUTH, format("Windows Hello is not available ({})", fumi.base.hello.availability_name(avail)).as_str())) }
+            let hwnd = p.int_of("hwnd").unwrap_or(0) as u64
+            let r = fumi.base.hello.verify("Fumi：本人の確認 (confirm it's you)", hwnd).map_err(from_err)?
+            if r != fumi.base.hello.VERIFIED { return Err(fail(E_REAUTH, format("Windows Hello: {}", fumi.base.hello.result_name(r)).as_str())) }
+            let t = self.new_reauth_token()
+            return Ok(json.obj().with("reauth_token", Json.Str(t)).with("expires_in", json.int(REAUTH_SECS as i64)).with("method", json.s("windows_hello")))
+        }
         if self.has_passphrase() {
             let pass = need_str(p, "passphrase")?
             let key = match fumi.app.identity.db_key(self.home.as_str(), Some(pass)) { Ok(k) => k, Err(e) => return Err(fail(E_INTERNAL, e.as_str())) }
@@ -577,6 +589,9 @@ impl Node {
             if !ok { return Err(fail(E_REAUTH, "wrong passphrase")) }
         } else if !p.bool_of("confirm").unwrap_or(false) {
             return Err(fail(E_REAUTH, "confirmation required"))
+        } else if self.hello_available() {
+            // パスフレーズがなく Windows Hello が使えるなら、画面での確認だけでは認めない（13.2）
+            return Err(fail(E_REAUTH, "use Windows Hello"))
         }
         let t = self.new_reauth_token()
         Ok(json.obj().with("reauth_token", Json.Str(t)).with("expires_in", json.int(REAUTH_SECS as i64)))
@@ -600,7 +615,8 @@ impl Node {
             for a in self.my_addrs().iter() { addrs.push(Json.Str(a.clone())) }
             return Ok(json.obj().with("name", Json.Str(self.me.name.clone())).with("id_key", json.b64(&self.me.id.public))
                 .with("short", Json.Str(enc.hex(&self.me.id.public[0..4]))).with("port", json.int(self.net.port as i64)).with("addrs", addrs)
-                .with("passphrase", Json.Bool(self.has_passphrase())))
+                .with("passphrase", Json.Bool(self.has_passphrase()))
+                .with("windows_hello", json.s(match fumi.base.hello.availability() { Ok(v) => fumi.base.hello.availability_name(v), Err(_) => "unavailable" })))
         }
         if m == "conversations.list" { return Ok(self.conversations_list(p)) }
         if m == "messages.page" { return self.messages_page(p) }
