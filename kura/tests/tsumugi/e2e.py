@@ -104,6 +104,9 @@ def udp_echo():
     return s.getsockname()[1]
 
 
+T_CMD = [0.0]
+
+
 def tcp_server():
     """ホストの TCP サーバ：相手が送り終えるまで読み、「tcp:受け取った長さ:」と 1 MB を返して閉じる"""
     import socket
@@ -122,8 +125,12 @@ def tcp_server():
             data += b
         t1 = time.time()
         c.sendall(b"tcp:%d:" % len(data) + b"z" * 1000000)
+        t2 = time.time()
+        c.shutdown(socket.SHUT_WR)
+        while c.recv(65536):
+            pass
         c.close()
-        print("DEBUG tcp_server: upload %d bytes %.1f s, download %.1f s" % (len(data), t1 - t0, time.time() - t1), flush=True)
+        print("DEBUG tcp_server: accept %.1f s after command, upload %d bytes %.1f s, sendall %.1f s, peer close %.1f s" % (t0 - T_CMD[0], len(data), t1 - t0, t2 - t1, time.time() - t2), flush=True)
 
     def loop():
         while True:
@@ -606,11 +613,14 @@ def main():
         code = vm.expect(r"確認コードを入力してください: (\w+)", 60).group(1)
         vm.send(code, slow=True)
         vm.expect(r"\[ok\] 権限 net を付与しました", 60)
+        t_ping = time.time()
         vm.send('/call memo.ping(addr="echo.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*pong:ping", 120)
+        print("DEBUG ping op %.1f s" % (time.time() - t_ping), flush=True)
         vm.send('/call memo.ping(addr="other.tsumugi.test:%d")' % port, slow=True)
         vm.expect(r"\[ok\] memo\.ping\(.*\) => .*no-answer", 120)
         tport = tcp_server()
+        T_CMD[0] = time.time()
         vm.send('/call memo.fetch(addr="echo.tsumugi.test:%d")' % tport, slow=True)
         t_fetch = time.time()
         vm.expect(r"\[ok\] memo\.fetch\(.*\) => .*1000011 bytes, head=tcp:400000", 300)
