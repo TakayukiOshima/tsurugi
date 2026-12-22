@@ -684,6 +684,7 @@ def main():
         vm.p.wait()
         lin.close()
         lin = None
+        os.environ.pop("KURA_QEMU_EXTRA", None)  # DEBUG: keep the first capture
         vm = Proc("kura", kura.qemu_cmd())
         vm.expect(r"kura_rt: persistent store loaded \(\d+ records", 600)
         if tpm:
