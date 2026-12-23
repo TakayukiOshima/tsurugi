@@ -10,7 +10,7 @@ IPv6 を無効にしたカーネル（ipv6.disable=1）では msquic がデュ�
 import os, re, subprocess, sys, tempfile, threading, time, queue, shutil, socket, json, base64
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "target", "debug", "fumi")
+BIN = os.environ.get("FUMI_BIN") or os.path.join(ROOT, "target", "debug", "fumi")
 SHIM = os.path.join(ROOT, "target", "libv4shim.so")
 
 def ipv6_available():
