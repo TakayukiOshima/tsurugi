@@ -1,0 +1,57 @@
+# Fumi のファジング（要件 N-S-07、詳細設計書 16.1）：
+#   変更のたびに 5 分、毎日 8 時間（4 時間の 2 本を種を変えて並べる）
+# 対象は外部入力を読むすべての関数（apps/fumi/src/proto/fuzz.tsr）。失敗すると、対象・回数・入力（16 進）が
+# ログに出るので、同じ P2P_FUZZ_SEED で手元で再現できる
+name: fumi-fuzz
+
+on:
+  push:
+    paths:
+      - "apps/fumi/**"
+      - "packages/p2p-core/**"
+      - "compiler/**"
+      - ".github/workflows/fumi-fuzz.yml"
+  pull_request:
+    paths:
+      - "apps/fumi/**"
+      - "packages/p2p-core/**"
+      - ".github/workflows/fumi-fuzz.yml"
+  schedule:
+    # 毎日 03:17 UTC（日本時間の正午ごろ）
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "対象ごとの秒数"
+        default: "530"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 30 || 300 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && fromJSON('["1"]') || fromJSON('["101", "202"]') }}
+    env:
+      # 対象は 27。毎回は 27 × 11 秒 ≒ 5 分、毎日は 27 × 530 秒 ≒ 4 時間（× 2 本）
+      P2P_FUZZ_SECONDS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '11' || inputs.seconds || '530' }}
+      P2P_FUZZ_SEED: ${{ github.event_name == 'schedule' && format('{0}{1}', matrix.seed, github.run_number) || matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: C のライブラリ（msquic は Microsoft のパッケージリポジトリ）
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/ms.deb" https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+          sudo dpkg -i "$RUNNER_TEMP/ms.deb"
+          sudo apt-get update
+          sudo apt-get install -y clang lld libsodium-dev libsqlcipher-dev libssl-dev libpng-dev libturbojpeg0-dev libcurl4-openssl-dev libmsquic
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: コンパイラ（tsr）を作る
+        run: cargo build --release
+      - name: p2p-core の変異の道具の試験
+        working-directory: packages/p2p-core
+        run: P2P_FUZZ_SECONDS=0 ../../target/release/tsr test fuzz
+      - name: ファジング（種 ${{ env.P2P_FUZZ_SEED }}、対象ごと ${{ env.P2P_FUZZ_SECONDS }} 秒）
+        working-directory: apps/fumi
+        run: ../../target/release/tsr test fuzz_

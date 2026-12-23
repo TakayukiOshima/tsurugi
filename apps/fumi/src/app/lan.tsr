@@ -155,19 +155,8 @@ impl Node {
         for a in m.answers.iter() {
             if a.ty != dns.TYPE_TXT || !a.name.ends_with(SERVICE) { continue }
             if a.name.starts_with(self.lan.instance.as_str()) { continue }
-            let mut port = 0u16
-            let mut pair_port = 0u16
-            let mut keys = Vec.new()
-            let mut name = String.new()
-            let mut token = String.new()
-            for s in dns.parse_txt(a.data.as_slice()).iter() {
-                let (k, v) = kv(s.as_str())
-                if k.as_str() == "p" { port = v.as_str().parse[u16]().unwrap_or(0) }
-                else if k.as_str() == "u" { pair_port = v.as_str().parse[u16]().unwrap_or(0) }
-                else if k.as_str() == "k" && v.len() == 16 { keys.push(v) }
-                else if k.as_str() == "n" { name = v }
-                else if k.as_str() == "t" { token = v }
-            }
+            let an = parse_announce(a.data.as_slice())
+            let (port, pair_port, keys, name, token) = (an.port, an.pair_port, an.keys, an.name, an.token)
             if port == 0 { continue }
             // 同じキーを計算できる連絡先なら、インターネットを経由せずに直接接続する（F-D-03）
             let addr = format("{}:{}", ip, port)
@@ -281,4 +270,26 @@ impl RetainStr for Vec[String] {
         let mut i = 0usize
         while i < self.len() { if self[i].as_str() == s { let _ = self.remove(i) } else { i += 1 } }
     }
+}
+
+/// mDNS の告知の TXT（外部入力。fuzz の対象）
+pub struct Announce {
+    pub port: u16
+    pub pair_port: u16
+    pub keys: Vec[String]
+    pub name: String
+    pub token: String
+}
+
+pub fn parse_announce(txt: &[]u8) -> Announce {
+    let mut an = Announce { port: 0, pair_port: 0, keys: Vec.new(), name: String.new(), token: String.new() }
+    for s in dns.parse_txt(txt).iter() {
+        let (k, v) = kv(s.as_str())
+        if k.as_str() == "p" { an.port = v.as_str().parse[u16]().unwrap_or(0) }
+        else if k.as_str() == "u" { an.pair_port = v.as_str().parse[u16]().unwrap_or(0) }
+        else if k.as_str() == "k" && v.len() == 16 { an.keys.push(v) }
+        else if k.as_str() == "n" { an.name = v }
+        else if k.as_str() == "t" { an.token = v }
+    }
+    an
 }

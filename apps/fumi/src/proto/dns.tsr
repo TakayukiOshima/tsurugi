@@ -160,6 +160,5 @@ fn dns_roundtrip() {
     // 圧縮ポインタの循環は拒否する
     let bad = [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 192u8, 12u8, 0u8, 1u8, 0u8, 1u8]
     assert(Message.decode(&bad).is_none())
-    let mut i = 0
-    while i < 2000 { let _ = Message.decode(fumi.proto.fuzz.mutate(e.as_slice()).as_slice()); i += 1 }
+    // 壊した入力は fumi.proto.fuzz の fuzz_mdns で与える
 }

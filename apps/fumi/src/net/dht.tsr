@@ -29,6 +29,51 @@ pub const KIND_NODE: u8 = 0
 pub const KIND_VALUE: u8 = 1
 pub const KIND_STORE: u8 = 2
 
+/// 届いた要求（外部入力。fuzz の対象）
+pub struct Request {
+    pub ty: u64
+    pub sender: Key
+    pub port: u64
+    pub target: Key
+    pub value: Vec[u8]
+    pub ttl: u64
+    pub token: Vec[u8]
+}
+
+impl Request {
+    pub fn decode(data: &[]u8) -> Option[Request] {
+        let c = Cbor.decode(data).ok()?
+        Some(Request { ty: c.uint(0)?, sender: c.key32(1)?, port: c.uint(2).unwrap_or(0), target: c.key32(3).unwrap_or([0u8; 32]),
+            value: c.bytes(4).unwrap_or(Vec.new()), ttl: c.uint(5).unwrap_or(0), token: c.bytes(6).unwrap_or(Vec.new()) })
+    }
+}
+
+/// 届いた応答（外部入力。fuzz の対象）。ノードは K 件まで、値は MAX_VALUE 以下のものだけ
+pub struct Response {
+    pub sender: Key
+    pub token: Vec[u8]
+    pub nodes: Vec[(Key, String)]
+    pub values: Vec[Vec[u8]]
+    pub stored: bool
+}
+
+impl Response {
+    pub fn decode(data: &[]u8) -> Option[Response] {
+        let c = Cbor.decode(data).ok()?
+        let mut nodes = Vec.new()
+        match c.array(2) {
+            Some(ns) => for n in ns.iter() {
+                match (n.key32(0), n.text(1)) { (Some(id), Some(a)) => if a.len() <= 64 { nodes.push((id, a)) }, _ => {} }
+                if nodes.len() >= K { break }
+            },
+            None => {}
+        }
+        let mut values = Vec.new()
+        match c.array(3) { Some(vs) => for v in vs.iter() { match v.as_bytes() { Some(b) => if b.len() <= MAX_VALUE && values.len() < 100 { values.push(b.clone()) }, None => {} } }, None => {} }
+        Some(Response { sender: c.key32(1)?, token: c.bytes(4).unwrap_or(Vec.new()), nodes: nodes, values: values, stored: c.boolean(5).unwrap_or(false) })
+    }
+}
+
 @derive(Clone, Debug)
 pub struct NodeEntry {
     pub id: Key
@@ -202,10 +247,8 @@ impl Dht {
     // ------------------------------------------------------------ 要求への応答
 
     pub fn handle_request(&mut self, net: &mut Net, stream: u64, data: &[]u8, remote: &str) {
-        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => return }
-        let (ty, sender) = match (c.uint(0), c.key32(1)) { (Some(t), Some(s)) => (t, s), _ => return }
-        let port = c.uint(2).unwrap_or(0)
-        let target = c.key32(3).unwrap_or([0u8; 32])
+        let rq = match Request.decode(data) { Some(r) => r, None => return }
+        let (ty, sender, port, target) = (rq.ty, rq.sender, rq.port, rq.target)
         // 送信元アドレスは接続の相手（IP）と、相手の待ち受けポート
         let sender_addr = if port > 0 && port < 65536 { fumi.net.peer.join_addr(ip_of(remote).as_str(), port as u16) } else { String.new() }
         if !sender_addr.is_empty() { self.add_node(&sender, sender_addr.as_str()) }
@@ -227,7 +270,7 @@ impl Dht {
         r.u(0, ty)
         r.b(1, &self.node_id)
         if ty == T_STORE {
-            let ok = self.store_record(&target, c.bytes(4).unwrap_or(Vec.new()), c.uint(5).unwrap_or(0), c.bytes(6).unwrap_or(Vec.new()).as_slice(), remote)
+            let ok = self.store_record(&target, rq.value, rq.ttl, rq.token.as_slice(), remote)
             r.flag(5, ok)
         } else if ty == T_FIND_NODE || ty == T_FIND_VALUE {
             if ty == T_FIND_VALUE {
@@ -415,28 +458,20 @@ impl Dht {
             None => {}
         }
         if self.probes.remove(&stream).is_some() {
-            let ok = match Cbor.decode(data) { Ok(c) => c.boolean(5).unwrap_or(false), Err(_) => false }
+            let ok = match Response.decode(data) { Some(r) => r.stored, None => false }
             self.probe_result(ok)
             return
         }
         let inf = match self.inflight.remove(&stream) { Some(i) => i, None => return }
-        let c = match Cbor.decode(data) { Ok(c) => c, Err(_) => { self.mark(inf.lookup, inf.addr.as_str(), 3); self.advance(net, inf.lookup); return } }
-        let sender = match c.key32(1) { Some(s) => s, None => return }
+        let r = match Response.decode(data) { Some(r) => r, None => { self.mark(inf.lookup, inf.addr.as_str(), 3); self.advance(net, inf.lookup); return } }
+        let sender = r.sender
         self.add_node(&sender, inf.addr.as_str())
-        let token = c.bytes(4).unwrap_or(Vec.new())
+        let token = r.token
         let mut newc = Vec.new()
-        match c.array(2) {
-            Some(ns) => for n in ns.iter() {
-                match (n.key32(0), n.text(1)) {
-                    (Some(id), Some(a)) => if a.len() <= 64 && id != self.node_id && a != self.self_addr { newc.push(Cand { id: id, addr: a, state: 0, token: Vec.new(), known_id: true }) },
-                    _ => {}
-                }
-                if newc.len() >= K { break }
-            },
-            None => {}
+        for n in r.nodes.iter() {
+            if n.0 != self.node_id && n.1 != self.self_addr { newc.push(Cand { id: n.0, addr: n.1.clone(), state: 0, token: Vec.new(), known_id: true }) }
         }
-        let mut vals = Vec.new()
-        match c.array(3) { Some(vs) => for v in vs.iter() { match v.as_bytes() { Some(b) => if b.len() <= MAX_VALUE { vals.push(b.clone()) }, None => {} } }, None => {} }
+        let vals = r.values
         match self.lookups.get_mut(&inf.lookup) {
             Some(l) => {
                 for cd in l.cands.iter_mut() {
