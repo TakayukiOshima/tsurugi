@@ -592,7 +592,20 @@ impl<'a> ClifGen<'a> {
                             }
                             b.switch_to_block(done);
                         }
-                        Variants::NullPtr { .. } => {}
+                        Variants::NullPtr { dataful, ptr_offset, dataful_offsets, .. } => {
+                            // ポインタが null でなければ、データを持つバリアントのフィールドを drop する
+                            let fo: Vec<(u64, Ty)> = a.variants[*dataful as usize].fields.iter().enumerate().map(|(i, f)| (dataful_offsets[i], mono_ty(self.tcx, &f.ty, s))).collect();
+                            if fo.iter().any(|(_, t)| self.tcx.may_need_drop(t)) {
+                                let pv = b.ins().load(types::I64, MemFlagsData::new(), p, *ptr_offset as i32);
+                                let some = b.create_block();
+                                let done = b.create_block();
+                                b.ins().brif(pv, some, &[], done, &[]);
+                                b.switch_to_block(some);
+                                drop_fields(self, &mut b, &fo);
+                                b.ins().jump(done, &[]);
+                                b.switch_to_block(done);
+                            }
+                        }
                     }
                 }
                 TyKind::Tuple(v) => {

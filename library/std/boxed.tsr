@@ -1,6 +1,7 @@
 //! ヒープ上の単一の値
 
 @lang("Box")
+@nonnull
 pub struct Box[T] {
     ptr: *mut T
 }

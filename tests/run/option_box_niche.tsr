@@ -1,0 +1,44 @@
+// null ポインタ最適化：Option[Box[T]]・Option[Rc[T]] などはタグを持たない（§15.1.4）
+use std.rc.Rc
+use std.sync.Arc
+
+struct Noisy { n: i32 }
+impl Drop for Noisy { fn drop(&mut self) { println("drop {}", self.n) } }
+trait Sh { fn area(&self) -> i32 }
+impl Sh for Noisy { fn area(&self) -> i32 { self.n * 10 } }
+
+enum List { Cons(i32, Box[List]), Nil }
+fn sum(l: &List) -> i32 { match l { List.Cons(v, rest) => *v + sum(rest), List.Nil => 0 } }
+struct Pair { a: u8, b: Box[i32] }
+
+fn main() {
+    assert(std.mem.size_of[Option[Box[i32]]]() == 8)
+    assert(std.mem.size_of[Option[Rc[i32]]]() == 8 && std.mem.size_of[Option[Arc[i32]]]() == 8)
+    assert(std.mem.size_of[Option[Box[dyn Sh]]]() == 16)
+    assert(std.mem.size_of[Option[Pair]]() == 16 && std.mem.size_of[Option[(u8, Box[i32])]]() == 16)
+
+    // None を代入すると、前の Box の中身が drop される
+    let mut o: Option[Box[Noisy]] = Some(Box.new(Noisy { n: 1 }))
+    if let Some(b) = &o { println("has {}", b.n) }
+    o = None
+    println("after reset {}", o.is_none())
+
+    let d: Option[Box[dyn Sh]] = Some(Box.new(Noisy { n: 2 }))
+    match &d { Some(s) => println("area {}", s.area()), None => println("none") }
+    let r = Some(Rc.new(Noisy { n: 3 }))
+    let r2 = r.clone()
+    std.mem.drop(r)
+    println("rc alive {}", r2.as_ref().map(|x| x.n).unwrap_or(0))
+
+    let l = List.Cons(1, Box.new(List.Cons(2, Box.new(List.Nil))))
+    println("sum {}", sum(&l))
+    match Some(Pair { a: 7, b: Box.new(8) }) { Some(Pair { a, b }) => println("{} {}", a, *b), None => {} }
+    let z: Option[Box[()]] = Some(Box.new(()))
+    println("zst {}", z.is_some())
+
+    let mut v: Vec[Option[Box[Noisy]]] = Vec.new()
+    v.push(Some(Box.new(Noisy { n: 4 })))
+    v.push(None)
+    let t = v[0].take()
+    println("took {} {}", t.is_some(), v[0].is_none())
+}

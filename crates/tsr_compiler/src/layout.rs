@@ -202,15 +202,14 @@ impl LayoutCx {
                     let (empty, full, ftys) = if f0.is_empty() { (0u32, 1u32, f1) } else { (1u32, 0u32, f0) };
                     let other_empty = if empty == 0 { a.variants[0].fields.is_empty() } else { a.variants[1].fields.is_empty() };
                     if other_empty && ftys.len() == 1 {
-                        let nonnull = matches!(ftys[0].kind(), TyKind::Ref(..) | TyKind::FnPtr(_));
-                        if nonnull {
+                        if let Some(ptr_offset) = self.nonnull_offset(tcx, &ftys[0], depth + 1) {
                             let fl = self.of_depth(tcx, &ftys[0], depth + 1);
                             return Layout {
                                 size: fl.size,
                                 align: fl.align,
                                 scalar: fl.scalar,
                                 fields: vec![],
-                                variants: Variants::NullPtr { dataful: full, null_variant: empty, ptr_offset: 0, dataful_offsets: vec![0] },
+                                variants: Variants::NullPtr { dataful: full, null_variant: empty, ptr_offset, dataful_offsets: vec![0] },
                                 stride: 0,
                             };
                         }
@@ -261,6 +260,49 @@ impl LayoutCx {
             TyKind::Param(..) | TyKind::Projection(..) | TyKind::Infer(_) => {
                 panic!("layout of non-monomorphic type `{}`", tcx.ty_str(t))
             }
+        }
+    }
+
+    /// 値の中で決して null にならないポインタの位置（§15.1.4）。参照・関数ポインタと、
+    /// `@nonnull` を付けた標準ライブラリの構造体（`Box`・`Rc`・`Arc`）の最初のフィールド、
+    /// およびそれらをフィールドに持つ構造体・タプル（`@repr(C)` でないもの）
+    pub fn nonnull_offset(&self, tcx: &Tcx, t: &Ty, depth: u32) -> Option<u64> {
+        if depth > 64 {
+            return None;
+        }
+        match t.kind() {
+            TyKind::Ref(..) | TyKind::FnPtr(_) => Some(0),
+            TyKind::Adt(d, s) => {
+                let a = tcx.adt(*d);
+                if a.is_enum {
+                    return None;
+                }
+                let l = self.of_depth(tcx, t, depth);
+                let def = tcx.def(*d);
+                if def.has_attr("nonnull") && tcx.packages[def.package as usize].is_std && !a.variants[0].fields.is_empty() {
+                    return Some(l.fields[0]);
+                }
+                if a.repr_c {
+                    return None;
+                }
+                for (i, f) in a.variants[0].fields.iter().enumerate() {
+                    let ft = tcx.normalize_concrete(&erase_regions(&subst(&f.ty, s)));
+                    if let Some(o) = self.nonnull_offset(tcx, &ft, depth + 1) {
+                        return Some(l.fields[i] + o);
+                    }
+                }
+                None
+            }
+            TyKind::Tuple(v) => {
+                let l = self.of_depth(tcx, t, depth);
+                for (i, ft) in v.iter().enumerate() {
+                    if let Some(o) = self.nonnull_offset(tcx, ft, depth + 1) {
+                        return Some(l.fields[i] + o);
+                    }
+                }
+                None
+            }
+            _ => None,
         }
     }
 

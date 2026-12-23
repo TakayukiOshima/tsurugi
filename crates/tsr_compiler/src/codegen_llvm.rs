@@ -478,7 +478,31 @@ impl<'a> LlvmGen<'a> {
                         code.push_str(&blocks);
                         code.push_str("done:\n");
                     }
-                    Variants::NullPtr { .. } => {}
+                    Variants::NullPtr { dataful, ptr_offset, dataful_offsets, .. } => {
+                        // ポインタが null でなければ、データを持つバリアントのフィールドを drop する
+                        let mut body = String::new();
+                        for (fi, f) in a.variants[*dataful as usize].fields.iter().enumerate() {
+                            let ft = mono_ty(self.tcx, &f.ty, s);
+                            if self.tcx.may_need_drop(&ft) {
+                                self.glue_needed.insert(ft.clone());
+                                let gi = Instance { kind: InstKind::DropGlue(ft.clone()), substs: empty_substs() };
+                                let fp = tmp();
+                                let _ = writeln!(body, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", fp, dataful_offsets[fi]);
+                                let _ = writeln!(body, "  call void {}(ptr {})", self.fn_sym(&gi), fp);
+                            }
+                        }
+                        if !body.is_empty() {
+                            let pp = tmp();
+                            let _ = writeln!(code, "  {} = getelementptr inbounds i8, ptr %p, i64 {}", pp, ptr_offset);
+                            let pv = tmp();
+                            let _ = writeln!(code, "  {} = load ptr, ptr {}", pv, pp);
+                            let c = tmp();
+                            let _ = writeln!(code, "  {} = icmp ne ptr {}, null", c, pv);
+                            let _ = writeln!(code, "  br i1 {}, label %some, label %done", c);
+                            let _ = writeln!(code, "some:\n{}  br label %done", body);
+                            code.push_str("done:\n");
+                        }
+                    }
                     Variants::Single => {
                         for (fi, f) in a.variants[0].fields.iter().enumerate() {
                             let ft = mono_ty(self.tcx, &f.ty, s);

@@ -20,6 +20,7 @@ struct ArcInner[T] {
 
 /// スレッド間で共有できる参照カウント。中身は共有参照 `&T` でしか触れられないので、
 /// 変更するには `Mutex`・アトミック型などと組み合わせる
+@nonnull
 pub struct Arc[T] {
     ptr: *mut ArcInner[T]
 }
