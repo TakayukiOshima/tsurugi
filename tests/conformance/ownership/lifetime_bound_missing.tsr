@@ -1,0 +1,4 @@
+// expect: error E3020
+// 境界がなければ 'b を 'a として返せない
+fn pick['a, 'b](x: &'a i32, y: &'b i32) -> &'a i32 { if *x > *y { x } else { y } }
+fn main() {}

@@ -1228,6 +1228,32 @@ impl Tcx {
             .iter()
             .filter(|wp| !(is_trait && is_self_ty(&wp.ty)))
             .partition(|wp| matches!(&wp.ty.kind, ast::TypeKind::Path(p) if p.segments.len() == 1));
+        // ライフタイムどうしの境界 'b: 'a（§7.8）。関数・メソッド・impl に書ける。
+        // 型の定義では、フィールドの型から導かれる関係で足りるので書けない（E3023）
+        if !ga.lifetime_preds.is_empty() {
+            let on_type = matches!(self.def(d).kind, DefKind::Struct | DefKind::Enum | DefKind::Trait | DefKind::TypeAlias);
+            // トレイトの実装のメソッドは、トレイトの宣言にない境界を仮定できない（トレイトを通した呼出しでは検査されないため）
+            let in_trait_impl = self.def(d).kind == DefKind::AssocFn
+                && self.def(d).parent.map(|p| matches!(&self.def(p).ast, DefAst::Impl(i) if i.trait_.is_some())).unwrap_or(false);
+            for lp in &ga.lifetime_preds {
+                if on_type {
+                    self.emit(Diagnostic::error("E3023", "borrowck-lifetime-bound-on-type").span(lp.span).note("borrowck-lifetime-bound-on-type.note"));
+                    continue;
+                }
+                if in_trait_impl {
+                    self.emit(Diagnostic::error("E3023", "borrowck-lifetime-bound-on-impl-method").span(lp.span).note("borrowck-lifetime-bound-on-impl-method.note"));
+                    continue;
+                }
+                let a = self.lower_region(&scope, &Some(lp.lifetime.clone()), lp.span, &mut Elided::Erased);
+                for b in &lp.bounds {
+                    let r = self.lower_region(&scope, &Some(b.clone()), b.span, &mut Elided::Erased);
+                    if a != r && r != Region::Erased && a != Region::Erased {
+                        out.push(Predicate::Outlives(a, r));
+                    }
+                }
+            }
+            self.predicates.insert(d, out.clone());
+        }
         for wp in simple.into_iter().chain(rest) {
             let t = self.lower_ty(&scope, &wp.ty, &mut Elided::Erased, &mut Holes::Forbid);
             if t.is_error() {

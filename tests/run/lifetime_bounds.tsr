@@ -1,0 +1,33 @@
+// ライフタイムどうしの境界 'b: 'a（§7.8）
+fn pick['a, 'b: 'a](x: &'a i32, y: &'b i32) -> &'a i32 { if *x > *y { x } else { y } }
+fn f['a, 'b](x: &'a i32, y: &'b i32) -> &'a i32 where 'b: 'a { let _ = x; y }
+fn s['a: 'static](x: &'a i32) -> &'static i32 { x }
+struct Pair['a] { x: &'a i32 }
+impl['a] Pair['a] {
+    fn other['b: 'a](&self, y: &'b i32) -> &'a i32 { if *self.x > 0 { y } else { self.x } }
+}
+fn main() {
+    let a = 1
+    let b = 2
+    println("{}", *pick(&a, &b))
+    println("{}", *f(&a, &b))
+    static K: i32 = 7
+    println("{}", *s(&K))
+    let p = Pair { x: &a }
+    println("{}", *p.other(&b))
+    println("{}", through(&First {}))
+}
+
+// トレイトの宣言のメソッドの境界は、呼出し側が満たす
+trait Choose {
+    fn choose['a, 'b: 'a](&self, x: &'a i32, y: &'b i32) -> &'a i32
+}
+struct First {}
+impl Choose for First {
+    fn choose['a, 'b](&self, x: &'a i32, y: &'b i32) -> &'a i32 { let _ = y; x }
+}
+fn through[T: Choose](t: &T) -> i32 {
+    let a = 10
+    let b = 20
+    *t.choose(&a, &b)
+}

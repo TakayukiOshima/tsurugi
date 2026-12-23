@@ -35,13 +35,14 @@ Param       = PatternNoOr ":" Type ;
 ExternFn    = { Attr [ NL ] } [ "pub" ] FnDef ;
 
 Generics    = "[" [ GenericParam { "," GenericParam } [ "," ] ] "]" ;
-GenericParam = Lifetime
+GenericParam = Lifetime [ ":" LifetimeBounds ]
             | "comptime" Ident ":" Type
             | Ident [ ":" Bounds ] ;
 Bounds      = TypePath { "+" TypePath } ;
 WhereClause = [ NL ] "where" WherePred { "," { NL } WherePred } [ "," ] [ NL ] ;
                 (* "where" は文脈依存の語（識別子として字句解析する）。述語の前と "," の後の改行は無視する *)
-WherePred   = { NL } Type ":" Bounds ;
+WherePred   = { NL } ( Type ":" Bounds | Lifetime ":" LifetimeBounds ) ;
+LifetimeBounds = Lifetime { "+" Lifetime } ;   (* 'b: 'a + 'c（§7.8） *)
 
 StructDef   = "struct" Ident [ Generics ] [ WhereClause ] ( NamedFields | TupleFields | (* 単位構造体 *) ) ;
 NamedFields = "{" { FieldSep } [ NamedField { FieldSep NamedField } ] { FieldSep } "}" ;
