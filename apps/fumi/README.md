@@ -9,6 +9,9 @@ Fumi は開発者が運用するサーバーを一切持たない、端末同士
 - 画面は TypeScript + Preact（`ui/`）。Windows 版の WebView2 と、Linux 版のブラウザで同じものを使います。
 - 別々のプロセス（＝別々の端末）の間で、E2E 暗号化メッセージ・グループ・ファイルが直接接続・中継・預かり配送のいずれでも届くこと、
   画面からの操作・監視プロセスによる再起動と更新の適用までを、複数プロセスの試験とブラウザの試験で確認しています。
+- 開発は [Tsurugi のリポジトリ](https://github.com/TakayukiOshima/tsurugi)の `apps/fumi` で行い、その `main` に入った変更は
+  [独立リポジトリ](https://github.com/TakayukiOshima/Fumi)へ自動で反映します（Tsurugi の `scripts/sync_fumi.py` と `fumi-sync` ワークフロー）。
+  独立リポジトリで直接変えたファイルは、次の反映で上書きされます（`LICENSE` を除く）。
 
 ## 3つのプロセス（基本設計書 2章）
 

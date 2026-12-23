@@ -1,0 +1,79 @@
+# main の apps/fumi が変わったら、独立リポジトリ TakayukiOshima/Fumi に反映する（scripts/sync_fumi.py）。
+#
+# Fumi へ書き込むための鍵を、このリポジトリの Actions のシークレットに一度だけ登録する（どちらか）：
+#   FUMI_DEPLOY_KEY  Fumi のデプロイキー（書込み可）の秘密鍵。Fumi だけに書ける（推奨）
+#   FUMI_SYNC_TOKEN  Fumi の Contents に書き込める fine-grained personal access token
+# どちらもなければ、反映が必要かどうかだけを確かめて警告を出す（失敗にはしない）
+name: fumi-sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/fumi/**"
+      - "scripts/sync_fumi.py"
+      - ".github/workflows/fumi-sync.yml"
+  workflow_dispatch:
+
+# 続けて押し出されても、順に 1 つずつ反映する
+concurrency:
+  group: fumi-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HAS_KEY: ${{ secrets.FUMI_DEPLOY_KEY != '' }}
+      HAS_TOKEN: ${{ secrets.FUMI_SYNC_TOKEN != '' }}
+    steps:
+      - name: Tsurugi（変更の一覧を作るため履歴ごと）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: tsurugi
+      - name: Fumi（デプロイキー）
+        if: env.HAS_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TakayukiOshima/Fumi
+          ref: main
+          fetch-depth: 200
+          path: fumi
+          ssh-key: ${{ secrets.FUMI_DEPLOY_KEY }}
+      - name: Fumi（トークン）
+        if: env.HAS_KEY != 'true' && env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TakayukiOshima/Fumi
+          ref: main
+          fetch-depth: 200
+          path: fumi
+          token: ${{ secrets.FUMI_SYNC_TOKEN }}
+      - name: Fumi（鍵なし。読むだけ）
+        if: env.HAS_KEY != 'true' && env.HAS_TOKEN != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TakayukiOshima/Fumi
+          ref: main
+          fetch-depth: 200
+          path: fumi
+      - name: 反映
+        working-directory: tsurugi
+        run: |
+          if [ "$HAS_KEY" != true ] && [ "$HAS_TOKEN" != true ]; then
+            if python3 scripts/sync_fumi.py --fumi ../fumi --check; then
+              echo "Fumi は最新です"
+            else
+              echo "::warning title=fumi-sync::Fumi への反映が必要ですが、書き込む鍵（FUMI_DEPLOY_KEY か FUMI_SYNC_TOKEN）がありません。.github/workflows/fumi-sync.yml の先頭を参照してください"
+            fi
+            exit 0
+          fi
+          git -C ../fumi config user.name "github-actions[bot]"
+          git -C ../fumi config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/sync_fumi.py --fumi ../fumi --commit
+          git -C ../fumi push origin HEAD:main
