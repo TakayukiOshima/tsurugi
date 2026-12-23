@@ -1,35 +1,26 @@
 //! 外部入力を解析するコードの頑健性試験（要件 N-S-07、詳細設計書 16.1 のファジング）。
-//! 正しい符号化を元に、ビット反転・切り詰め・追加・置換で壊した入力を各デコーダに与え、
-//! パニックせずに拒否（または正しく復号）することを確かめる。CI では回数を増やして毎日実行する。
+//!
+//! 対象は、相手・LAN・ゲートウェイ・GitHub から届くものを読むすべての関数（proto の全デコーダ、招待コード、
+//! ファイル名の無害化、DHT の要求と応答、mDNS、NAT-PMP・PCP・UPnP、JSON、リリース情報、復号の前段、画像）。
+//! 正しい入力を種にして p2p-core の fuzz で壊し、パニックせずに拒否（または正しく復号）することを確かめる。
+//! CBOR を読む対象は、値の木に戻して型の形を保ったまま壊す変異（構造を理解する入力生成）も使う。
+//!
+//! - 回数は P2P_FUZZ_ITERS（既定 2000）、秒数は P2P_FUZZ_SECONDS（対象ごと。CI の毎回 5 分・毎日の長時間の実行）
+//! - 種は P2P_FUZZ_SEED。失敗すると、対象・回数・入力（16 進）が表示されるので、同じ種で再現できる
+//!
+//! ```text
+//! P2P_FUZZ_SECONDS=10 tsr test fuzz_
+//! ```
 
 use fumi.base.crypto
-use p2p_core.cbor.Cbor
+use fumi.base.enc
+use p2p_core.cbor.{Cbor, MapB}
+use p2p_core.fuzz
 use fumi.proto.msg
+use fumi.proto.dns
 
-fn rnd(n: u64) -> u64 { if n == 0 { 0 } else { crypto.random_u64() % n } }
-
-/// 1回分の変異
-pub fn mutate(src: &[]u8) -> Vec[u8] {
-    let mut v = Vec.from_slice(src)
-    let kinds = rnd(5)
-    let mut k = 0u64
-    while k <= kinds {
-        let op = rnd(5)
-        if v.is_empty() { v.push(rnd(256) as u8) }
-        let pos = rnd(v.len() as u64) as usize
-        if op == 0 { v[pos] = v[pos] ^ (1u8 << rnd(8) as u8) }
-        else if op == 1 { v.truncate(pos) }
-        else if op == 2 { v.insert(pos, rnd(256) as u8) }
-        else if op == 3 { v[pos] = rnd(256) as u8 }
-        else { let extra = crypto.random_bytes(rnd(16) as usize); v.extend_from_slice(extra.as_slice()) }
-        k += 1
-    }
-    v
-}
-
-fn iterations() -> u64 {
-    match std.env.var("FUMI_FUZZ_ITERS") { Some(s) => s.as_str().parse[u64]().unwrap_or(2000), None => 2000 }
-}
+fn seeds(xs: &[]Vec[u8]) -> Vec[Vec[u8]] { fuzz.seeds(xs) }
+fn s(x: &str) -> Vec[u8] { Vec.from_slice(x.as_bytes()) }
 
 fn sample_invite() -> msg.Invite {
     let id = crypto.SignKey.generate()
@@ -40,54 +31,268 @@ fn sample_invite() -> msg.Invite {
         addrs: Vec.from_slice(&[String.from("192.0.2.1:4433")]), expires_at: 99, passphrase: crypto.random_bytes(16), display_name: String.from("試験") }
 }
 
-@test
-fn fuzz_decoders() {
-    let inv = sample_invite()
-    let inv_cbor = inv.to_cbor().encode()
-    let code = inv.to_code()
-    let env = msg.Envelope { kind: msg.KIND_DIRECT, to: crypto.random_bytes(8), body: crypto.random_bytes(40) }.encode()
-    let pay = msg.Payload.new(1, msg.T_TEXT, p2p_core.cbor.text("こんにちは")).encode()
+fn sample_hello() -> Vec[u8] {
     let dev = crypto.SignKey.generate()
     let idk = crypto.SignKey.generate()
     let dl = msg.DeviceList.signed(&idk, 1, Vec.from_slice(&[msg.Device { device_key: dev.public, added_at: 1, name: String.from("pc") }]))
     let binding = msg.CertBinding.make(&dev, crypto.random_key(), dl)
-    let hello = msg.Hello { binding: binding, version: 1, features: Vec.from_slice(&[1u64, 3u64]), passphrase: None, observed: Some(String.from("192.0.2.2:5")),
-        listen_port: 4433, addrs: Vec.new(), id_proof: None, bundle: None }.encode()
+    msg.Hello { binding: binding, version: 1, features: Vec.from_slice(&[1u64, 3u64]), passphrase: Some(crypto.random_bytes(16)), observed: Some(String.from("192.0.2.2:5")),
+        listen_port: 4433, addrs: Vec.from_slice(&[String.from("[2001:db8::1]:4433")]), id_proof: None, bundle: Some(sample_invite().bundle.encode_with_addrs(&[], "x")) }.encode()
+}
+
+// ------------------------------------------------------------ proto（相手から届く CBOR）
+
+@test
+fn fuzz_invite() {
+    let inv = sample_invite()
+    let code = inv.to_code()
+    // 招待の中身（CBOR）：符号化し直して from_code に通す
+    fuzz.run_cbor("invite.cbor", &seeds(&[inv.to_cbor().encode()]), 2400, |b: &[]u8| {
+        let mut c = String.from("fumi:")
+        c.push_str(enc.base32(b).as_str())
+        let _ = msg.Invite.from_code(c.as_str())
+    })
+    // 招待コードの文字列（Base32 と区切り）
+    fuzz.run("invite.code", &seeds(&[s(code.as_str()), s("fumi:"), s("FUMI:AAAA")]), 4096, |b: &[]u8| {
+        let _ = msg.Invite.from_code(String.from_utf8_lossy(b).as_str())
+    })
+    assert(msg.Invite.from_code(code.as_str()).is_some())
+}
+
+@test
+fn fuzz_hello() {
+    let h = sample_hello()
+    fuzz.run_cbor("hello", &seeds(&[h.clone()]), 8192, |b: &[]u8| { let _ = msg.Hello.decode(b) })
+    assert(msg.Hello.decode(h.as_slice()).is_some())
+}
+
+@test
+fn fuzz_envelope_payload() {
+    let env = msg.Envelope { kind: msg.KIND_DIRECT, to: crypto.random_bytes(8), body: crypto.random_bytes(40) }.encode()
+    let mut reply = MapB.new()
+    reply.b(0, crypto.random_bytes(16).as_slice())
+    reply.t(1, "引用")
+    let mut fo = MapB.new()
+    fo.b(0, crypto.random_bytes(16).as_slice()); fo.t(1, "写真.jpg"); fo.u(2, 123456); fo.t(3, "image/jpeg"); fo.b(4, &crypto.random_key()); fo.b(5, &crypto.random_key()); fo.put(6, Cbor.Null)
+    let pays = [
+        msg.Payload.new(1, msg.T_TEXT, p2p_core.cbor.text("こんにちは")).encode(),
+        msg.Payload.new(2, msg.T_TEXT, reply.build()).encode(),
+        msg.Payload.new(3, msg.T_FILE_OFFER, fo.build()).encode(),
+        msg.Payload.new(4, msg.T_EDIT, Cbor.Array(Vec.from_slice(&[Cbor.Bytes(crypto.random_bytes(16)), p2p_core.cbor.text("x")]))).encode(),
+    ]
+    let mut all = Vec.from_slice(&[env])
+    for p in pays.iter() { all.push(p.clone()) }
+    fuzz.run_cbor("envelope", &all, 4096, |b: &[]u8| { let _ = msg.Envelope.decode(b) })
+    fuzz.run_cbor("payload", &all, 4096, |b: &[]u8| { let _ = msg.Payload.decode(b) })
+}
+
+@test
+fn fuzz_frames() {
+    let fs = [msg.frame(msg.F_FETCH, p2p_core.cbor.bytes(b"x")), msg.frame(msg.F_ENVELOPE, p2p_core.cbor.bytes(crypto.random_bytes(60).as_slice()))]
+    let mut two = fs[0].clone()
+    two.extend_from_slice(fs[1].as_slice())
+    fuzz.run_cbor("frame", &seeds(&[fs[0].clone(), fs[1].clone(), two]), 4096, |b: &[]u8| {
+        let _ = msg.parse_frame(b)
+        let mut buf = Vec.from_slice(b)
+        let _ = msg.take_frames(&mut buf, 65536)
+    })
+}
+
+@test
+fn fuzz_keys_and_bundles() {
+    let inv = sample_invite()
+    let dl = inv.bundle.device_list.encode()
+    let bundle = inv.bundle.encode_with_addrs(&[String.from("192.0.2.1:1")], "x")
+    fuzz.run_cbor("device_list", &seeds(&[dl]), 4096, |b: &[]u8| { let _ = msg.DeviceList.decode(b) })
+    fuzz.run_cbor("prekey_bundle", &seeds(&[bundle]), 4096, |b: &[]u8| { let _ = msg.PrekeyBundle.decode_with_addrs(b) })
+}
+
+// ------------------------------------------------------------ session（グループの操作・送信鍵・ラチェット）
+
+@test
+fn fuzz_group() {
+    let dev = crypto.SignKey.generate()
     let gid = crypto.random_bytes(16)
     let gop = fumi.session.group.GroupOp.make(&dev, gid.as_slice(), 1, b"", fumi.session.group.Op.Create { name: String.from("g") }).encode()
-    let bundle = inv.bundle.encode_with_addrs(&[String.from("192.0.2.1:1")], "x")
     let mut own = fumi.session.sender_keys.OwnSenderKey.generate(1)
+    let dist = own.distribution(gid.as_slice())
     let gb = own.encrypt(b"0123456789abcdef", &dev.public, b"plain").encode()
-    let frame = msg.frame(msg.F_FETCH, p2p_core.cbor.bytes(b"x"))
-    let seeds = [inv_cbor, env, pay, hello.clone(), gop, bundle, gb, frame]
-    let n = iterations()
-    let mut i = 0u64
-    while i < n {
-        for s in seeds.iter() {
-            let m = mutate(s.as_slice())
-            let _ = Cbor.decode(m.as_slice())
-            let _ = msg.Envelope.decode(m.as_slice())
-            let _ = msg.Payload.decode(m.as_slice())
-            let _ = msg.Hello.decode(m.as_slice())
-            let _ = msg.DeviceList.decode(m.as_slice())
-            let _ = msg.PrekeyBundle.decode_with_addrs(m.as_slice())
-            let _ = fumi.session.group.GroupOp.decode(m.as_slice())
-            let _ = fumi.session.sender_keys.GroupBody.decode(m.as_slice())
-            let _ = fumi.session.sender_keys.OwnSenderKey.decode(m.as_slice())
-            let _ = fumi.session.ratchet.Ratchet.decode(m.as_slice())
-            let _ = msg.parse_frame(m.as_slice())
-            let mut b = m.clone()
-            let _ = msg.take_frames(&mut b, 65536)
-            let _ = fumi.app.files.sanitize_name(String.from_utf8_lossy(m.as_slice()).as_str())
+    fuzz.run_cbor("group_op", &seeds(&[gop]), 4096, |b: &[]u8| { let _ = fumi.session.group.GroupOp.decode(b) })
+    fuzz.run_cbor("sender_key.dist", &seeds(&[dist.to_cbor().encode()]), 4096, |b: &[]u8| {
+        match Cbor.decode(b) { Ok(c) => { let _ = fumi.session.sender_keys.Distribution.from_cbor(&c) }, Err(_) => {} }
+    })
+    // 送信鍵で暗号化された本文：解析と、受け手の送信鍵での復号（番号の飛び・改ざん）
+    let peer = fumi.session.sender_keys.PeerSenderKey.from_dist(&dist)
+    fuzz.run_cbor("group_body", &seeds(&[gb]), 4096, |b: &[]u8| {
+        match fumi.session.sender_keys.GroupBody.decode(b) {
+            Some(body) => { let mut p = peer.clone(); let _ = p.decrypt(b"0123456789abcdef", &body) }
+            None => {}
         }
-        // 招待コードの文字列
-        let mut cs = Vec.from_slice(code.as_bytes())
-        let p = rnd(cs.len() as u64) as usize
-        cs[p] = (97 + rnd(26)) as u8
-        let _ = msg.Invite.from_code(String.from_utf8_lossy(cs.as_slice()).as_str())
-        i += 1
-    }
-    // 変異していない入力は復号できる
-    assert(msg.Invite.from_code(code.as_str()).is_some())
-    assert(msg.Hello.decode(hello.as_slice()).is_some())
+    })
+    // 保存された状態（DB から読む。壊れた DB でもパニックしない）
+    fuzz.run_cbor("sender_key.state", &seeds(&[own.encode(), peer.encode()]), 4096, |b: &[]u8| {
+        let _ = fumi.session.sender_keys.OwnSenderKey.decode(b)
+        let _ = fumi.session.sender_keys.PeerSenderKey.decode(b)
+    })
+}
+
+@test
+fn fuzz_ratchet() {
+    let shared = crypto.random_key()
+    let spk = crypto.DhKey.generate()
+    let mut a = fumi.session.ratchet.Ratchet.init_initiator(&shared, &spk.public).unwrap()
+    let b0 = fumi.session.ratchet.Ratchet.init_responder(&shared, spk)
+    let (h, ct) = a.encrypt(b"hello", b"ad").unwrap()
+    let mut m = MapB.new()
+    m.b(0, &h.dh); m.u(1, h.pn); m.u(2, h.n); m.b(3, ct.as_slice())
+    // 届いた本文の解析（messaging.on_direct と同じ手順）と、受け手のラチェットでの復号
+    fuzz.run_cbor("ratchet.body", &seeds(&[m.encode()]), 4096, |x: &[]u8| {
+        let body = match Cbor.decode(x) { Ok(v) => v, Err(_) => return }
+        let h = match (body.key32(0), body.uint(1), body.uint(2)) { (Some(d), Some(pn), Some(n)) => fumi.session.ratchet.Header { dh: d, pn: pn, n: n }, _ => return }
+        let ct = match body.bytes(3) { Some(c) => c, None => return }
+        let mut r = b0.clone()
+        let _ = r.decrypt(&h, ct.as_slice(), b"ad")
+    })
+    fuzz.run_cbor("ratchet.state", &seeds(&[a.encode(), b0.encode()]), 8192, |x: &[]u8| { let _ = fumi.session.ratchet.Ratchet.decode(x) })
+}
+
+// ------------------------------------------------------------ net（DHT）
+
+@test
+fn fuzz_dht() {
+    let mut rq = MapB.new()
+    rq.u(0, 3); rq.b(1, &crypto.random_key()); rq.u(2, 4433); rq.b(3, &crypto.random_key()); rq.b(4, b"value"); rq.u(5, 3600); rq.b(6, crypto.random_bytes(16).as_slice())
+    let mut rs = MapB.new()
+    rs.u(0, 4)
+    rs.b(1, &crypto.random_key())
+    let mut n1 = MapB.new()
+    n1.b(0, &crypto.random_key()); n1.t(1, "192.0.2.7:4433")
+    rs.put(2, Cbor.Array(Vec.from_slice(&[n1.build()])))
+    rs.put(3, Cbor.Array(Vec.from_slice(&[Cbor.Bytes(crypto.random_bytes(100))])))
+    rs.b(4, crypto.random_bytes(16).as_slice())
+    rs.flag(5, true)
+    let all = seeds(&[rq.encode(), rs.encode()])
+    fuzz.run_cbor("dht.request", &all, 4096, |b: &[]u8| { let _ = fumi.net.dht.Request.decode(b) })
+    fuzz.run_cbor("dht.response", &all, 65536, |b: &[]u8| {
+        match fumi.net.dht.Response.decode(b) {
+            Some(r) => assert(r.nodes.len() <= fumi.net.dht.K && r.values.len() <= 100),
+            None => {}
+        }
+    })
+}
+
+// ------------------------------------------------------------ LAN（mDNS・近くの端末）
+
+@test
+fn fuzz_mdns() {
+    let txt = dns.txt_data(&[String.from("v=1"), String.from("p=4433"), String.from("u=5000"), String.from("k=0123456789abcdef"), String.from("n=太郎"), String.from("t=abcd")])
+    let mut ptr = Vec.new()
+    dns.encode_name(&mut ptr, "x._fumi._udp.local")
+    let ann = dns.Message { response: true, questions: Vec.new(), answers: Vec.from_slice(&[
+        dns.Record { name: String.from("_fumi._udp.local"), ty: dns.TYPE_PTR, data: ptr },
+        dns.Record { name: String.from("x._fumi._udp.local"), ty: dns.TYPE_TXT, data: txt.clone() }]) }.encode()
+    let q = dns.Message { response: false, questions: Vec.from_slice(&[(String.from("_fumi._udp.local"), dns.TYPE_PTR)]), answers: Vec.new() }.encode()
+    fuzz.run("mdns.message", &seeds(&[ann, q]), 1500, |b: &[]u8| {
+        match dns.Message.decode(b) {
+            Some(m) => for a in m.answers.iter() { let _ = fumi.app.lan.parse_announce(a.data.as_slice()) },
+            None => {}
+        }
+    })
+    fuzz.run("mdns.txt", &seeds(&[txt]), 1500, |b: &[]u8| {
+        let an = fumi.app.lan.parse_announce(b)
+        for k in an.keys.iter() { assert(k.len() == 16) }
+    })
+}
+
+// ------------------------------------------------------------ ゲートウェイ（NAT-PMP・PCP・UPnP）
+
+@test
+fn fuzz_portmap() {
+    let nonce = crypto.random_bytes(12)
+    let mut pcp = Vec.from_slice(&[2u8, 129u8, 0u8, 0u8])
+    let mut k = 4
+    while k < 24 { pcp.push(0u8); k += 1 }
+    pcp.extend_from_slice(nonce.as_slice())
+    while pcp.len() < 42 { pcp.push(0u8) }
+    pcp.push(0x11u8); pcp.push(0x51u8)
+    let mut ip = Vec.from_slice(&[0u8; 10])
+    ip.push(255u8); ip.push(255u8); ip.extend_from_slice(&[203u8, 0u8, 113u8, 9u8])
+    pcp.extend_from_slice(ip.as_slice())
+    fuzz.run("pcp", &seeds(&[pcp.clone()]), 1100, |b: &[]u8| { let _ = fumi.app.portmap.pcp_map_reply(b, nonce.as_slice()) })
+    assert(fumi.app.portmap.pcp_map_reply(pcp.as_slice(), nonce.as_slice()).is_some())
+    let addr = Vec.from_slice(&[0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 203u8, 0u8, 113u8, 9u8])
+    let map = Vec.from_slice(&[0u8, 129u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0x51u8, 0x11u8, 0x51u8, 0u8, 0u8, 14u8, 16u8])
+    fuzz.run("natpmp", &seeds(&[addr, map]), 1100, |b: &[]u8| {
+        let _ = fumi.app.portmap.natpmp_addr_reply(b)
+        let _ = fumi.app.portmap.natpmp_map_reply(b)
+    })
+    let ssdp = s("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n")
+    let desc = s("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>")
+    let soap = s("HTTP/1.1 200 OK\r\n\r\n<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.9</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>")
+    fuzz.run("upnp", &seeds(&[ssdp, desc, soap]), 8192, |b: &[]u8| {
+        let t = String.from_utf8_lossy(b)
+        match fumi.app.portmap.header(t.as_str(), "location") { Some(l) => { let _ = fumi.app.portmap.parse_url(l.as_str()) }, None => {} }
+        let (_, body) = fumi.app.portmap.http_body(b)
+        match fumi.app.portmap.upnp_control(body.as_str()) { Some((_, ctl)) => { let _ = fumi.app.portmap.parse_url(ctl.as_str()) }, None => {} }
+        let _ = fumi.app.portmap.tag(body.as_str(), 0, "NewExternalIPAddress")
+    })
+}
+
+// ------------------------------------------------------------ JSON（画面の API・GitHub）と更新
+
+@test
+fn fuzz_json_and_update() {
+    let rpc = s("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"messages.send\",\"params\":{\"conv\":\"AAAA\",\"text\":\"\\u3042\\ud83d\\ude00\",\"n\":[1,-2,3.5e10,true,null]}}")
+    let gh = s("{\"tag_name\":\"v0.2.0\",\"assets\":[{\"name\":\"release.json\",\"browser_download_url\":\"https://github.com/x/y/releases/download/v0.2.0/release.json\"},{\"name\":\"release.json.sig\",\"browser_download_url\":\"https://example.invalid/sig\"}]}")
+    let manifest = format("{{\"app\":\"fumi\",\"version\":\"0.2.0\",\"critical\":false,\"notes\":\"n\",\"packages\":[{{\"platform\":\"{}\",\"name\":\"fumi-0.2.0\",\"size\":10,\"blake2b\":\"{}\",\"url\":\"u\"}}]}}",
+        fumi.app.update.platform(), enc.base64url(&[7u8; 32]))
+    let all = seeds(&[rpc, gh, s(manifest.as_str())])
+    fuzz.run("json", &all, 8192, |b: &[]u8| {
+        match fumi.base.json.parse_bytes(b) {
+            // 読めたものは書き出して読み直せる
+            Ok(v) => assert(fumi.base.json.parse(v.encode().as_str()).is_ok(), "json does not round-trip"),
+            Err(_) => {}
+        }
+    })
+    fuzz.run("update.assets", &all, 8192, |b: &[]u8| { let _ = fumi.app.update.asset_urls(b) })
+    // リリース情報：署名を通った後の解析（試験用の鍵で毎回署名する）
+    let key = crypto.SignKey.generate()
+    let trust = enc.base64url(&key.public)
+    fuzz.run("update.manifest", &all, 8192, |b: &[]u8| {
+        let sig = key.sign(b)
+        match fumi.app.update.verify_release(b, &sig, trust.as_str()) {
+            Ok(r) => match &r.package { Some(p) => assert(!p.0.contains("/") && p.1 > 0), None => {} },
+            Err(_) => {}
+        }
+        let _ = fumi.app.update.version_cmp(String.from_utf8_lossy(b).as_str(), "0.1.0")
+    })
+}
+
+// ------------------------------------------------------------ ファイル名・復旧フレーズ・画像
+
+@test
+fn fuzz_names_and_phrases() {
+    fuzz.run("sanitize_name", &seeds(&[s("写真.jpg"), s("../../a.exe"), s("CON.txt"), s("a\u{202E}gpj.exe"), s(" . ")]), 600, |b: &[]u8| {
+        let n = fumi.app.files.sanitize_name(String.from_utf8_lossy(b).as_str())
+        assert(!n.is_empty() && !n.contains("/") && !n.contains("\\") && n.as_str() != ".." && n.as_str() != ".", "unsafe file name")
+    })
+    let phrase = fumi.session.bip39.encode(&crypto.random_key(), fumi.session.bip39.Lang.Ja)
+    let joined = phrase.join(" ")
+    fuzz.run("bip39", &seeds(&[s(joined.as_str())]), 1024, |b: &[]u8| {
+        let words = fumi.session.bip39.split_phrase(String.from_utf8_lossy(b).as_str())
+        let _ = fumi.session.bip39.decode(words.as_slice())
+    })
+}
+
+@test
+fn fuzz_images() {
+    // 画像の縮小（受け取る側ではなく、利用者が選んだファイルを読む。壊れたファイルでも落ちない）
+    let png = p2p_core.crypto.unhex("89504e470d0a1a0a0000000d4948445200000004000000040802000000269309290000003549444154789c05c10b0100300405c08702630598023efdbbed0e00ce39ee5e552022558d88ee06339bd97b6f662022f7deccdcdd0f6e3804c93606f83f0000000049454e44ae426082").unwrap()
+    let img = fumi.base.image.decode_png(png.as_slice()).unwrap()
+    let jpg = fumi.base.image.encode_jpeg(&img, 80).unwrap()
+    fuzz.run("image", &seeds(&[png, jpg]), 4096, |b: &[]u8| {
+        let _ = fumi.base.image.decode_png(b)
+        let _ = fumi.base.image.decode_jpeg(b)
+        let _ = fumi.base.image.thumbnail(b)
+    })
 }

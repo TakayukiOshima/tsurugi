@@ -107,7 +107,7 @@ fumi --home ~/.fumi2 init --name alice --restore   # 復旧フレーズから同
 ## 試験
 
 ```bash
-../../target/release/tsr test         # 単体試験 45 件（暗号・CBOR・ラチェット・BIP39 公式ベクタ・JSON・QR・リリース署名・ログ・ファジング等）
+../../target/release/tsr test         # 単体試験 55 件（暗号・CBOR・ラチェット・BIP39 公式ベクタ・JSON・QR・リリース署名・ログ・ファジング等）
 python3 tests/e2e.py                  # 複数プロセスの結合試験
 cd ui && npm test                     # 画面の試験（Playwright。実際のコア2つと fumi ui）
 ```
@@ -128,6 +128,29 @@ cd ui && npm test                     # 画面の試験（Playwright。実際の
 
 画面の試験（`ui/tests/ui.test.cjs`）は、印のない要求の拒否と CSP、招待の作成と QR、受信・未読・既読・到達、入力中、ファイルの送受信（縮小画像）、
 検索、安全番号、QR 画像からの招待の読取り、Esc での操作、グループ、復旧フレーズ（再認証）、設定と表示の言語を確かめます。
+
+### ファジング（`src/proto/fuzz.tsr`、要件 N-S-07・詳細設計書 16.1）
+
+相手・LAN・ゲートウェイ・GitHub から届くものを読むすべての関数、27 の対象に、正しい入力を壊したものを与え、
+パニックせずに拒否する（または正しく読む）ことを確かめます。
+
+| 区分 | 対象 |
+|---|---|
+| proto | 招待（CBOR・コードの文字列）、Hello、封筒、本文、制御フレーム、デバイス一覧、鍵の束 |
+| session | グループの操作、送信鍵の配布・本文（受け手の送信鍵での復号まで）、ラチェットの本文（受け手のラチェットでの復号まで）、保存された状態 |
+| net・LAN | DHT の要求・応答、mDNS のメッセージと告知の TXT |
+| ゲートウェイ | PCP・NAT-PMP の応答、SSDP・UPnP の機器記述と SOAP の応答 |
+| その他 | JSON（画面の API）、GitHub のリリース情報、署名を通った後のリリース情報の解析、ファイル名の無害化、復旧フレーズ、画像（PNG・JPEG・縮小） |
+
+- CBOR を読む対象は、バイト列の変異に加えて、正しい入力を値の木に戻して壊します（構造を理解する入力生成、p2p-core の `fuzz.run_cbor`）。
+  型の入れ替え・境界の値・欄の削除と複製・入れ子を深くするなど、型の形を保ったまま壊すので、最初の数バイトで弾かれずにデコーダの奥まで届きます
+- 回数は `P2P_FUZZ_ITERS`（既定 2000）、秒数は `P2P_FUZZ_SECONDS`（対象ごと）、種は `P2P_FUZZ_SEED`。失敗すると対象・回数・入力（16 進）が表示され、同じ種で再現できます
+- CI（`.github/workflows/fumi-fuzz.yml`）は、変更のたびに 5 分（対象ごと 11 秒）、毎日 8 時間（対象ごと 530 秒 × 種を変えた 2 本）回します
+- 1 秒あたりの入力の数は、署名の検証を含む Hello・招待・リリース情報で 6,000〜9,000、それ以外は 1 万〜60 万です
+
+```bash
+P2P_FUZZ_SECONDS=60 P2P_FUZZ_SEED=7 ../../target/release/tsr test fuzz_
+```
 
 ### NAT の実験室（`tests/natlab.py`）
 
@@ -238,7 +261,7 @@ tests/            e2e.py、tools/v4shim.c・fake_gateway.py
 | 更新 N-U-01〜07 | 実装（上記）。N-U-03 の MSIX のコード署名は Windows 版の監視プロセスが WinVerifyTrust で確かめる。N-U-07 の winget はマニフェストの雛形（`packaging/winget`） |
 | 性能 N-P-01〜07 | 測定（`tests/perf.py` と `tests/natlab.py`、上の「性能の測定」）。仮想ネットワーク上ではすべて目標内 |
 | エラー・ログ 14章 | 14.2 のエラーコードを API の応答に使う。ログは `<home>/logs/fumi.log`（10MB×5 世代、時刻・種類・コードだけ） |
-| セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験。N-S-08 は フェーズD |
+| セキュリティ N-S | N-S-01〜03 は設計どおり、N-S-04 外部への通信はピアと GitHub の版確認（オフ可）だけ、N-S-05 暗号は libsodium のみ、N-S-06 `tsr audit`、N-S-07 変異試験（27 の対象、CI で毎回 5 分・毎日 8 時間。上の「ファジング」）。N-S-08 は フェーズD |
 
 ### Windows 版
 

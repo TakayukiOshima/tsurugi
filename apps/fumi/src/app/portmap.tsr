@@ -36,7 +36,7 @@ pub fn default_gateway() -> Option[String] {
     None
 }
 
-fn header(resp: &str, name: &str) -> Option[String] {
+pub fn header(resp: &str, name: &str) -> Option[String] {
     let lname = name.to_lowercase()
     for line in resp.lines() {
         let l = line.trim()
@@ -49,7 +49,7 @@ fn header(resp: &str, name: &str) -> Option[String] {
 }
 
 /// "http://host:port/path" を分ける
-fn parse_url(u: &str) -> Option[(String, u16, String)] {
+pub fn parse_url(u: &str) -> Option[(String, u16, String)] {
     if !u.starts_with("http://") { return None }
     let rest = u.slice(7, u.len())
     let (hp, path) = match rest.find("/") { Some(i) => (rest.slice(0, i), String.from(rest.slice(i, rest.len()))), None => (rest, String.from("/")) }
@@ -57,7 +57,7 @@ fn parse_url(u: &str) -> Option[(String, u16, String)] {
     Some((h, p, path))
 }
 
-fn tag(xml: &str, start_at: usize, name: &str) -> Option[(String, usize)] {
+pub fn tag(xml: &str, start_at: usize, name: &str) -> Option[(String, usize)] {
     let open = format("<{}>", name)
     let close = format("</{}>", name)
     let s = xml.slice(start_at, xml.len())
@@ -67,7 +67,7 @@ fn tag(xml: &str, start_at: usize, name: &str) -> Option[(String, usize)] {
     Some((String.from(body.slice(0, j).trim()), start_at + i + open.len() + j))
 }
 
-fn http_body(resp: &[]u8) -> (u32, String) {
+pub fn http_body(resp: &[]u8) -> (u32, String) {
     let t = String.from_utf8_lossy(resp)
     let code = match t.as_str().split(" ").nth(1) { Some(c) => c.parse[u32]().unwrap_or(0), None => 0 }
     let body = match t.as_str().find("\r\n\r\n") { Some(i) => String.from(t.as_str().slice(i + 4, t.len())), None => String.new() }
@@ -83,6 +83,26 @@ fn soap(host: &str, port: u16, path: &str, service: &str, action: &str, args: &s
     let (code, b) = http_body(resp.as_slice())
     if code != 200 { return None }
     Some(b)
+}
+
+/// 機器記述（XML）から WANIPConnection（v2・v1）か WANPPPConnection のサービスと制御 URL を得る（外部入力。fuzz の対象）
+pub fn upnp_control(desc: &str) -> Option[(String, String)] {
+    let kinds = ["urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1"]
+    for k in kinds.iter() {
+        let mut pos = 0usize
+        loop {
+            match tag(desc, pos, "serviceType") {
+                Some((st, next)) => {
+                    if st.as_str() == *k {
+                        match tag(desc, next, "controlURL") { Some((cu, _)) => return Some((String.from(*k), cu)), None => break }
+                    }
+                    pos = next
+                }
+                None => break,
+            }
+        }
+    }
+    None
 }
 
 /// UPnP-IGD：SSDP で探し、機器記述から WANIPConnection の制御 URL を得て、ポートを開放する
@@ -104,25 +124,7 @@ pub fn upnp_map(iface: &str, local_ip: &str, port: u16) -> Option[String] {
     let get = format("GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n", path, host, hport)
     let (code, desc) = http_body(udp.http_request(host.as_str(), hport, get.as_bytes(), 2000)?.as_slice())
     if code != 200 { return None }
-    // WANIPConnection（v2・v1）か WANPPPConnection のサービスの制御 URL
-    let kinds = ["urn:schemas-upnp-org:service:WANIPConnection:2", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1"]
-    let mut found: Option[(String, String)] = None
-    for k in kinds.iter() {
-        let mut pos = 0usize
-        loop {
-            match tag(desc.as_str(), pos, "serviceType") {
-                Some((st, next)) => {
-                    if st.as_str() == *k {
-                        match tag(desc.as_str(), next, "controlURL") { Some((cu, _)) => { found = Some((String.from(*k), cu)); break }, None => break }
-                    }
-                    pos = next
-                }
-                None => break,
-            }
-        }
-        if found.is_some() { break }
-    }
-    let (service, ctl) = found?
+    let (service, ctl) = upnp_control(desc.as_str())?
     let ctl_path = if ctl.starts_with("http://") { parse_url(ctl.as_str())?.2 } else { ctl }
     let add = format("<NewRemoteHost></NewRemoteHost><NewExternalPort>{}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Fumi</NewPortMappingDescription><NewLeaseDuration>{}</NewLeaseDuration>",
         port, port, local_ip, LEASE_SECS)
@@ -174,27 +176,42 @@ pub fn pcp_map(gw: &str, local_ip: &str, port: u16) -> Option[String] {
     k = 0
     while k < 16 { r.push(0u8); k += 1 }
     let d = ask(gw, r.as_slice())?
+    pcp_map_reply(d.as_slice(), nonce.as_slice())
+}
+
+/// PCP の MAP の応答から外部アドレスを得る（外部入力。fuzz の対象）
+pub fn pcp_map_reply(d: &[]u8, nonce: &[]u8) -> Option[String] {
     if d.len() < 60 || d[0] != 2u8 || d[1] != 129u8 || d[3] != 0u8 { return None }
-    if &d.as_slice()[24..36] != nonce.as_slice() { return None }
-    let ext_port = be16(d.as_slice(), 42)
-    let ip = &d.as_slice()[44..60]
+    if &d[24..36] != nonce { return None }
+    let ext_port = be16(d, 42)
+    let ip = &d[44..60]
     Some(format("{}.{}.{}.{}:{}", ip[12], ip[13], ip[14], ip[15], ext_port))
 }
 
 /// NAT-PMP（RFC 6886）：外部アドレスの問合せと UDP のマッピング
 pub fn natpmp_map(gw: &str, port: u16) -> Option[String] {
     let a = ask(gw, &[0u8, 0u8])?
-    if a.len() < 12 || a[0] != 0u8 || a[1] != 128u8 || be16(a.as_slice(), 2) != 0 { return None }
-    let ip = udp.ipv4_text(&a.as_slice()[8..12])
+    let ip = natpmp_addr_reply(a.as_slice())?
     let mut r = Vec.from_slice(&[0u8, 1u8, 0u8, 0u8])
     push16(&mut r, port)
     push16(&mut r, port)
     push32(&mut r, LEASE_SECS)
     let m = ask(gw, r.as_slice())?
-    if m.len() < 16 || m[1] != 129u8 || be16(m.as_slice(), 2) != 0 { return None }
-    let ext = be16(m.as_slice(), 10)
-    let _ = be32(m.as_slice(), 12)
+    let ext = natpmp_map_reply(m.as_slice())?
     Some(format("{}:{}", ip, ext))
+}
+
+/// NAT-PMP の外部アドレスの応答（外部入力。fuzz の対象）
+pub fn natpmp_addr_reply(a: &[]u8) -> Option[String] {
+    if a.len() < 12 || a[0] != 0u8 || a[1] != 128u8 || be16(a, 2) != 0 { return None }
+    Some(udp.ipv4_text(&a[8..12]))
+}
+
+/// NAT-PMP の UDP のマッピングの応答から外部ポートを得る（外部入力。fuzz の対象）
+pub fn natpmp_map_reply(m: &[]u8) -> Option[u16] {
+    if m.len() < 16 || m[1] != 129u8 || be16(m, 2) != 0 { return None }
+    let _ = be32(m, 12)
+    Some(be16(m, 10))
 }
 
 impl Node {
