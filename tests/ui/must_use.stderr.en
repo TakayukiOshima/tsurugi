@@ -1,0 +1,25 @@
+warning[W0005]: unused return value of `compute` that must be used
+  --> must_use.tsr:18:5
+   |
+18 |     compute()
+   |     ^^^^^^^^^ 
+   |
+  = note: the computed value is the only result
+  = help: use the value, or discard it explicitly with `let _ =`
+
+warning[W0005]: unused value of type `Token` that must be used
+  --> must_use.tsr:19:5
+   |
+19 |     make()
+   |     ^^^^^^ 
+   |
+  = help: use the value, or discard it explicitly with `let _ =`
+
+warning[W0005]: unused return value of `Builder.build` that must be used
+  --> must_use.tsr:20:5
+   |
+20 |     B {}.build()
+   |     ^^^^^^^^^^^^ 
+   |
+  = help: use the value, or discard it explicitly with `let _ =`
+

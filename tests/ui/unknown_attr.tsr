@@ -1,0 +1,15 @@
+// 未知の属性は警告し、近い名前があれば示す
+@must_us
+fn a() -> i32 { 1 }
+
+@derve(Debug)
+struct S {}
+
+@frobnicate
+fn g() {}
+
+fn main() {
+    let _ = a()
+    let _ = S {}
+    g()
+}

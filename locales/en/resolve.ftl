@@ -36,3 +36,4 @@ resolve-cfg-not = `not` in `@cfg` takes exactly one predicate
 resolve-cfg-operator = unknown `@cfg` operator `{ $name }` (expected `not`, `all` or `any`)
 resolve-cfg-expected = expected a `@cfg` predicate such as `os = "windows"`
 resolve-cfg-arity = `@cfg` takes exactly one predicate; combine several with `all(…)` or `any(…)`
+resolve-unknown-attr = unknown attribute `@{ $name }`; it is ignored

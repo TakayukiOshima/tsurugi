@@ -905,6 +905,7 @@ impl Tcx {
         }
         self.compute_specialization();
         self.check_impls();
+        self.check_attr_names();
         for (k, v) in self.lang.clone() {
             if k == "main" {
                 let _ = v;
@@ -1167,13 +1168,15 @@ impl Tcx {
             let g = self.generics.entry(d).or_default();
             g.params.extend(synth);
         }
-        let must_use = def.has_attr("must_use");
+        let mut must_use = def.has_attr("must_use");
         let mut track_caller = def.has_attr("track_caller");
         if let Some(p) = def.parent {
             if let Some(imp) = self.impls.get(&p) {
                 if let Some(tr) = &imp.trait_ref {
                     if let Some((_, tm)) = self.traits.get(&tr.def).and_then(|t| t.methods.iter().find(|(n, _)| *n == def.name)) {
                         track_caller |= self.def(*tm).has_attr("track_caller");
+                        // トレイトの宣言の @must_use は実装のメソッドにも及ぶ
+                        must_use |= self.def(*tm).has_attr("must_use");
                     }
                 }
             }
@@ -1410,6 +1413,28 @@ impl Tcx {
         }
         if bad {
             self.emit(Diagnostic::error("E2080", "typeck-specialize-lifetime").span(id.span).note("typeck-specialize-lifetime.note"));
+        }
+    }
+
+    /// 未知の属性（§3.1）：言語が定める属性名でなければ警告し、近い名前を示す
+    fn check_attr_names(&self) {
+        const KNOWN: &[&str] = &[
+            "align", "app", "bench", "cfg", "default", "derive", "export", "global_allocator", "intrinsic", "lang", "must_use",
+            "operation", "panic_handler", "permission", "property", "repr", "section", "should_panic", "test", "track_caller",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for def in &self.defs {
+            for a in &def.attrs {
+                let n = a.name.name.as_str();
+                if KNOWN.contains(&n) || !seen.insert(a.span) {
+                    continue;
+                }
+                let mut d = Diagnostic::warning("W0006", "resolve-unknown-attr").arg("name", n).span(a.name.span);
+                if let Some(h) = crate::resolve::best_match(n, KNOWN.iter().copied()) {
+                    d = d.arg("suggestion", &h).fix(a.name.span, &h, "resolve-did-you-mean");
+                }
+                self.emit(d);
+            }
         }
     }
 

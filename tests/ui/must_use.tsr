@@ -1,0 +1,24 @@
+// @must_use の関数の戻り値・型の値を捨てると警告する（理由があれば注記に出す）
+@must_use("the computed value is the only result")
+fn compute() -> i32 { 42 }
+
+@must_use
+struct Token { v: i32 }
+fn make() -> Token { Token { v: 1 } }
+
+// トレイトの宣言の @must_use は実装のメソッドにも及ぶ
+trait Builder {
+    @must_use
+    fn build(&self) -> i32
+}
+struct B {}
+impl Builder for B { fn build(&self) -> i32 { 7 } }
+
+fn main() {
+    compute()
+    make()
+    B {}.build()
+    let _ = compute()
+    let t = make()
+    println("{}", t.v)
+}
