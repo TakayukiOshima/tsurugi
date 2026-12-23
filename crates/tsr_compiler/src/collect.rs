@@ -1426,7 +1426,9 @@ impl Tcx {
         for def in &self.defs {
             for a in &def.attrs {
                 let n = a.name.name.as_str();
-                if KNOWN.contains(&n) || !seen.insert(a.span) {
+                // @nonnull は標準ライブラリの中だけで使う（ポインタが null にならないことを表す。§15.1.4）
+                let std_only = n == "nonnull" && self.packages[def.package as usize].is_std;
+                if KNOWN.contains(&n) || std_only || !seen.insert(a.span) {
                     continue;
                 }
                 let mut d = Diagnostic::warning("W0006", "resolve-unknown-attr").arg("name", n).span(a.name.span);
