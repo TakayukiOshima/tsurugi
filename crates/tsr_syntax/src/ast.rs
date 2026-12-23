@@ -83,6 +83,16 @@ pub struct Generics {
     pub params: Vec<GenericParam>,
     /// where 節の述語
     pub where_preds: Vec<WherePred>,
+    /// ライフタイムどうしの境界 `'b: 'a + 'c`（引数の並びと where 節の両方から集める）
+    pub lifetime_preds: Vec<LifetimePred>,
+    pub span: Span,
+}
+
+/// ライフタイムどうしの境界 `'b: 'a + 'c`：'b は 'a・'c より長く生存する。名前は `'` を除いたもの
+#[derive(Clone, Debug)]
+pub struct LifetimePred {
+    pub lifetime: Ident,
+    pub bounds: Vec<Ident>,
     pub span: Span,
 }
 

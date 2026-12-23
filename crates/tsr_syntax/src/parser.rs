@@ -453,16 +453,20 @@ impl<'a> Parser<'a> {
         let lo = self.span();
         let mut params = vec![];
         if !self.at(K::LBracket) {
-            return Ok(Generics { params, where_preds: vec![], span: lo.shrink_to_lo() });
+            return Ok(Generics { params, where_preds: vec![], lifetime_preds: vec![], span: lo.shrink_to_lo() });
         }
         self.bump();
+        let mut lifetime_preds = vec![];
         while !self.at(K::RBracket) {
             if self.at(K::Lifetime) {
                 let t = self.bump();
-                params.push(GenericParam {
-                    name: Ident { name: self.text_of(t)[1..].to_string(), span: t.span },
-                    kind: GenericParamKind::Lifetime,
-                });
+                let name = Ident { name: self.text_of(t)[1..].to_string(), span: t.span };
+                // 'b: 'a + 'c
+                if self.eat(K::Colon) {
+                    let bounds = self.lifetime_bounds()?;
+                    lifetime_preds.push(LifetimePred { lifetime: name.clone(), bounds, span: t.span.to(self.prev_span()) });
+                }
+                params.push(GenericParam { name, kind: GenericParamKind::Lifetime });
             } else if self.eat(K::KwComptime) {
                 let name = self.ident()?;
                 self.expect(K::Colon)?;
@@ -481,7 +485,20 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(K::RBracket)?;
-        Ok(Generics { params, where_preds: vec![], span: lo.to(self.prev_span()) })
+        Ok(Generics { params, where_preds: vec![], lifetime_preds, span: lo.to(self.prev_span()) })
+    }
+
+    /// ライフタイムの境界の列 `'a + 'b`
+    fn lifetime_bounds(&mut self) -> PResult<Vec<Ident>> {
+        let mut v = vec![];
+        loop {
+            let t = self.expect(K::Lifetime)?;
+            v.push(Ident { name: self.text_of(t)[1..].to_string(), span: t.span });
+            if !self.eat(K::Plus) {
+                break;
+            }
+        }
+        Ok(v)
     }
 
     /// where 節（`where` は文脈依存の語）。直前の改行を越えて書いてもよい。
@@ -501,10 +518,19 @@ impl<'a> Parser<'a> {
         loop {
             while self.eat(K::Newline) {}
             let lo = self.span();
-            let ty = self.ty()?;
-            self.expect(K::Colon)?;
-            let bounds = self.bounds()?;
-            g.where_preds.push(WherePred { ty, bounds, span: lo.to(self.prev_span()) });
+            if self.at(K::Lifetime) {
+                // where 'b: 'a + 'c
+                let t = self.bump();
+                let lifetime = Ident { name: self.text_of(t)[1..].to_string(), span: t.span };
+                self.expect(K::Colon)?;
+                let bounds = self.lifetime_bounds()?;
+                g.lifetime_preds.push(LifetimePred { lifetime, bounds, span: lo.to(self.prev_span()) });
+            } else {
+                let ty = self.ty()?;
+                self.expect(K::Colon)?;
+                let bounds = self.bounds()?;
+                g.where_preds.push(WherePred { ty, bounds, span: lo.to(self.prev_span()) });
+            }
             if !self.eat(K::Comma) {
                 break;
             }

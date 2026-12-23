@@ -1,0 +1,3 @@
+// expect: error E3023
+struct H['a, 'b: 'a] { r: &'a &'b i32 }
+fn main() {}

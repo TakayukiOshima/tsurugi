@@ -58,3 +58,7 @@ borrowck-param-not-static = 型引数 `{ $name }` の生存期間が足りない
     .note = `{ $name }` は短い生存期間の参照を含みうるため、`{ $name }: 'static` の制約を付けてください
 borrowck-scope-env = このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません
     .note = 捕捉した参照を `s.spawn` へ渡せるのは、`std.thread.scope` に直接渡したクロージャと、同じ `Scope` の `s.spawn` に直接渡したクロージャだけです。別のクロージャや別の scope を通さずに、そこで `s.spawn` を呼んでください
+borrowck-lifetime-bound-on-type = `'b: 'a` のようなライフタイムの境界は、型・トレイト・型の別名の定義には書けません
+    .note = 型のライフタイムどうしの関係はフィールドの型から導かれます（`&'a &'b T` は `'b: 'a` を要求します）。境界は、それを必要とする関数や impl に書いてください
+borrowck-lifetime-bound-on-impl-method = トレイトの実装のメソッドには `'b: 'a` のようなライフタイムの境界を書けません
+    .note = トレイトを通した呼出しでは、トレイトの宣言にない境界は検査されません

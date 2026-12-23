@@ -1,0 +1,7 @@
+// expect: error E3023
+trait Pick { fn pick['a, 'b](&self, x: &'a i32, y: &'b i32) -> &'a i32 }
+struct P {}
+impl Pick for P {
+    fn pick['a, 'b: 'a](&self, x: &'a i32, y: &'b i32) -> &'a i32 { y }
+}
+fn main() {}

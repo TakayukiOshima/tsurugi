@@ -1,0 +1,12 @@
+// expect: error E3003
+// 呼出し側で境界が満たされない：y は x より短く生きる
+fn pick['a, 'b: 'a](x: &'a i32, y: &'b i32) -> &'a i32 { if *x > *y { x } else { y } }
+fn main() {
+    let a = 1
+    let r: &i32
+    {
+        let b = 2
+        r = pick(&a, &b)
+    }
+    println("{}", *r)
+}

@@ -58,3 +58,7 @@ borrowck-param-not-static = the type parameter `{ $name }` may not live long eno
     .note = `{ $name }` may contain short-lived references; add the bound `{ $name }: 'static`
 borrowck-scope-env = this closure passes captured references to a scoped thread, but they are not known to live as long as the scope
     .note = only the closure passed directly to `std.thread.scope`, or directly to `s.spawn` of the same `Scope`, can pass the references it captured to `s.spawn`; call `s.spawn` there instead of through another closure or another scope
+borrowck-lifetime-bound-on-type = lifetime bounds like `'b: 'a` cannot be written on a type, trait or type alias definition
+    .note = relations between a type's lifetimes follow from its field types (`&'a &'b T` already requires `'b: 'a`); write the bound on the functions and impls that need it
+borrowck-lifetime-bound-on-impl-method = a method in a trait implementation cannot declare lifetime bounds like `'b: 'a`
+    .note = calls through the trait do not check bounds that the trait's declaration lacks

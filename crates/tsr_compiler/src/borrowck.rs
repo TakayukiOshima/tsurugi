@@ -1037,6 +1037,26 @@ impl<'a> Checker<'a> {
                 }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
+                // 呼出し先の `'b: 'a` 制約：渡したライフタイムの間に同じ関係が成り立たなければならない（§7.8）
+                for p in self.tcx.all_predicates(d) {
+                    let Predicate::Outlives(a, b) = p else {
+                        continue;
+                    };
+                    let inst = |r: Region| match r {
+                        Region::Early(i) => match s.get(i as usize) {
+                            Some(GenericArg::Region(x)) => *x,
+                            _ => Region::Static,
+                        },
+                        x => x,
+                    };
+                    let (a, b) = (inst(a), inst(b));
+                    if a != b && b != Region::Erased && a != Region::Erased {
+                        self.outlives(a, b);
+                        if let (Region::Var(x), Region::Static) = (a, b) {
+                            self.static_bound.insert(x);
+                        }
+                    }
+                }
                 // 呼出し先の `T: 'a` 制約：型引数に含まれるすべての領域が 'a より長く生きる（§7.12）
                 for p in self.tcx.all_predicates(d) {
                     let Predicate::TypeOutlives(t, r) = p else {

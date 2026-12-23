@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：157 コード、182 種類のメッセージ。
+収録数：158 コード、184 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -182,6 +182,8 @@
 | E3020 | このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません | this closure passes captured references to a scoped thread, but they are not known to live as long as the scope | ✓ |
 | E3021 | クロージャは値で捕捉した変数への参照を返せません | a closure cannot return a reference to a variable it captured by value |  |
 | E3022 | 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります | the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here |  |
+| E3023 | トレイトの実装のメソッドには `'b: 'a` のようなライフタイムの境界を書けません | a method in a trait implementation cannot declare lifetime bounds like `'b: 'a` |  |
+| E3023 | `'b: 'a` のようなライフタイムの境界は、型・トレイト・型の別名の定義には書けません | lifetime bounds like `'b: 'a` cannot be written on a type, trait or type alias definition |  |
 
 ## コンパイル時評価（E4xxx）
 
