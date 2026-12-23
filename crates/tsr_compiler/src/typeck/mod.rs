@@ -2709,7 +2709,10 @@ impl<'a> FnCtxt<'a> {
 
     fn check_must_use(&mut self, e: ExprId, t: &Ty) {
         let s = self.resolve(t);
-        if self.tcx.is_result(&s) && !matches!(self.body.expr(e).kind, ExprKind::Assign(..) | ExprKind::AssignOp(..)) {
+        if matches!(self.body.expr(e).kind, ExprKind::Assign(..) | ExprKind::AssignOp(..)) {
+            return;
+        }
+        if self.tcx.is_result(&s) {
             let sp = self.span(e);
             self.err(
                 Diagnostic::error("E2006", "typeck-unused-result")
@@ -2717,7 +2720,49 @@ impl<'a> FnCtxt<'a> {
                     .primary_label("typeck-unused-result.label")
                     .fix(sp.shrink_to_lo(), "let _ = ", "typeck-unused-result.fix"),
             );
+            return;
         }
+        if s.is_unit() || s.is_never() || s.has_error() {
+            return;
+        }
+        // @must_use（§3.1・§9.3）：関数の戻り値か、@must_use の型の値を捨てたら警告する
+        let callee = match &self.body.expr(e).kind {
+            ExprKind::Call(f, _) => self.res.callees.get(f).map(|c| c.0),
+            ExprKind::MethodCall { .. } => self.res.callees.get(&e).map(|c| c.0),
+            _ => None,
+        };
+        let sp = self.span(e);
+        let d = if let Some(c) = callee.filter(|c| self.tcx.fn_sigs.get(c).map(|s| s.must_use).unwrap_or(false)) {
+            let reason = self.must_use_reason(c);
+            let d = Diagnostic::warning("W0005", "typeck-unused-must-use-fn").arg("name", self.tcx.def_name(c));
+            (d, reason)
+        } else if let TyKind::Adt(a, _) = s.kind() {
+            if !self.tcx.def(*a).has_attr("must_use") {
+                return;
+            }
+            let reason = self.tcx.def(*a).attr_str("must_use");
+            (Diagnostic::warning("W0005", "typeck-unused-must-use-ty").arg("ty", self.ty_str(&s)), reason)
+        } else {
+            return;
+        };
+        let (mut d, reason) = d;
+        d = d.span(sp).fix(sp.shrink_to_lo(), "let _ = ", "typeck-unused-must-use-fix");
+        if let Some(r) = reason {
+            d = d.arg("reason", r).note("typeck-unused-must-use-reason");
+        }
+        self.tcx.emit(d);
+    }
+
+    /// `@must_use("理由")` の理由（実装のメソッドなら、トレイトの宣言のものも見る）
+    fn must_use_reason(&self, f: DefId) -> Option<String> {
+        let def = self.tcx.def(f);
+        if let Some(r) = def.attr_str("must_use") {
+            return Some(r);
+        }
+        let p = def.parent?;
+        let tr = self.tcx.impls.get(&p)?.trait_ref.as_ref()?;
+        let (_, tm) = self.tcx.traits.get(&tr.def)?.methods.iter().find(|(n, _)| *n == def.name)?;
+        self.tcx.def(*tm).attr_str("must_use")
     }
 
     // ---------------- struct literals ----------------

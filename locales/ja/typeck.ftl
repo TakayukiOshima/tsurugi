@@ -148,3 +148,7 @@ typeck-global-allocator-multiple = `@global_allocator` はプログラム全体�
 typeck-global-allocator-trait = `@global_allocator` の static の型 `{ $ty }` は `{ $trait }` を実装していません。グローバルアロケータは `std.alloc.Allocator` と `Share` を実装する必要があります
 typeck-property-bad-item = `@property` は関数にだけ付けられます
 typeck-property-bad-signature = プロパティ `{ $name }` は、総称でも async でもない、引数が1〜4個（型は `std.testing.Arbitrary` を実装する）の関数でなければなりません
+typeck-unused-must-use-fn = 使わなければならない `{ $name }` の戻り値を捨てています
+typeck-unused-must-use-ty = 使わなければならない型 `{ $ty }` の値を捨てています
+typeck-unused-must-use-reason = { $reason }
+typeck-unused-must-use-fix = 値を使うか、`let _ =` で明示的に捨ててください

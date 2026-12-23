@@ -1,0 +1,23 @@
+warning[W0006]: 未知の属性 `@must_us` は無視されます
+ --> unknown_attr.tsr:2:2
+  |
+2 | @must_us
+  |  ^^^^^^^ 
+  |
+  = 修正案: 似た名前があります: `must_use`
+
+warning[W0006]: 未知の属性 `@derve` は無視されます
+ --> unknown_attr.tsr:5:2
+  |
+5 | @derve(Debug)
+  |  ^^^^^ 
+  |
+  = 修正案: 似た名前があります: `derive`
+
+warning[W0006]: 未知の属性 `@frobnicate` は無視されます
+ --> unknown_attr.tsr:8:2
+  |
+8 | @frobnicate
+  |  ^^^^^^^^^^ 
+  |
+

@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：155 コード、179 種類のメッセージ。
+収録数：157 コード、182 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -51,7 +51,6 @@
 | E1019 | `{ $name }` は非公開です | `{ $name }` is private |  |
 | E1020 | `{ $ty }` のフィールド `{ $name }` は非公開です | field `{ $name }` of `{ $ty }` is private |  |
 | E1021 | 宣言されていないラベル `{ $name }` です | use of undeclared label `{ $name }` |  |
-| E1022 | `@cfg` のキー・述語・演算子・値の書き方が正しくありません（§3.12） | invalid `@cfg` key, predicate, operator or value |  |
 
 ## 型検査・トレイト（E2xxx）
 
@@ -224,6 +223,9 @@
 | W0002 | 変数 `{ $name }` は mut にする必要がありません | variable `{ $name }` does not need to be mutable |  |
 | W0003 | 到達しないパターンです。前の腕がすべての値を処理しています | unreachable pattern: earlier arms already cover every value |  |
 | W0004 | `if let`・`while let`・`let ... else` のパターンが反駁不能です | irrefutable pattern in `if let`, `while let` or `let ... else` |  |
+| W0005 | 使わなければならない `{ $name }` の戻り値を捨てています | unused return value of `{ $name }` that must be used |  |
+| W0005 | 使わなければならない型 `{ $ty }` の値を捨てています | unused value of type `{ $ty }` that must be used |  |
+| W0006 | 未知の属性 `@{ $name }` は無視されます | unknown attribute `@{ $name }`; it is ignored |  |
 | W0010 | unsafe 関数 `{ $name }` のドキュメントコメントに `# Safety` 節がありません | unsafe function `{ $name }` has no `# Safety` section in its documentation comment |  |
 | W0020 | 操作 `{ $name }` は取り消しにくい操作の名前ですが、危険度が normal です。`risk = needs_approval` を付けてください | operation `{ $name }` looks hard to undo but its risk is `normal`; add `risk = needs_approval` |  |
 

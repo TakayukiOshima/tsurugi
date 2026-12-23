@@ -36,3 +36,4 @@ resolve-cfg-not = `@cfg` の `not` には述語を1つだけ書きます
 resolve-cfg-operator = `@cfg` の演算子 `{ $name }` は使えません（`not`・`all`・`any` のどれか）
 resolve-cfg-expected = `@cfg` には `os = "windows"` のような述語を書きます
 resolve-cfg-arity = `@cfg` には述語を1つだけ書きます。複数の条件は `all(…)` か `any(…)` でまとめます
+resolve-unknown-attr = 未知の属性 `@{ $name }` は無視されます

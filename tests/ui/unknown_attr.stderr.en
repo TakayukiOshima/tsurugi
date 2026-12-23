@@ -1,0 +1,23 @@
+warning[W0006]: unknown attribute `@must_us`; it is ignored
+ --> unknown_attr.tsr:2:2
+  |
+2 | @must_us
+  |  ^^^^^^^ 
+  |
+  = help: a similar name exists: `must_use`
+
+warning[W0006]: unknown attribute `@derve`; it is ignored
+ --> unknown_attr.tsr:5:2
+  |
+5 | @derve(Debug)
+  |  ^^^^^ 
+  |
+  = help: a similar name exists: `derive`
+
+warning[W0006]: unknown attribute `@frobnicate`; it is ignored
+ --> unknown_attr.tsr:8:2
+  |
+8 | @frobnicate
+  |  ^^^^^^^^^^ 
+  |
+

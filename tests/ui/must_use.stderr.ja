@@ -1,0 +1,25 @@
+warning[W0005]: 使わなければならない `compute` の戻り値を捨てています
+  --> must_use.tsr:18:5
+   |
+18 |     compute()
+   |     ^^^^^^^^^ 
+   |
+  = 注記: the computed value is the only result
+  = 修正案: 値を使うか、`let _ =` で明示的に捨ててください
+
+warning[W0005]: 使わなければならない型 `Token` の値を捨てています
+  --> must_use.tsr:19:5
+   |
+19 |     make()
+   |     ^^^^^^ 
+   |
+  = 修正案: 値を使うか、`let _ =` で明示的に捨ててください
+
+warning[W0005]: 使わなければならない `Builder.build` の戻り値を捨てています
+  --> must_use.tsr:20:5
+   |
+20 |     B {}.build()
+   |     ^^^^^^^^^^^^ 
+   |
+  = 修正案: 値を使うか、`let _ =` で明示的に捨ててください
+
