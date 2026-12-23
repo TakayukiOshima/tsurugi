@@ -310,3 +310,14 @@ impl[T, E: std.fmt.Display] Result[T, E] {
 }
 
 impl[T: std.marker.Copy, E: std.marker.Copy] std.marker.Copy for Result[T, E] {}
+
+// ---- ExactSizeIterator（§13.7）----
+impl['a, T] std.iter.ExactSizeIterator for Iter['a, T] {
+    fn len(&self) -> usize { if self.inner.is_some() { 1 } else { 0 } }
+}
+impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T] {
+    fn len(&self) -> usize { if self.inner.is_some() { 1 } else { 0 } }
+}
+impl[T] std.iter.ExactSizeIterator for IntoIter[T] {
+    fn len(&self) -> usize { if self.inner.is_some() { 1 } else { 0 } }
+}

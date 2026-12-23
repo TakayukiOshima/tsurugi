@@ -22,7 +22,7 @@ pub use std.marker.{Copy, Send, Share}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
-pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, FromIterator}
+pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr
@@ -169,6 +169,17 @@ Option の中身を0個か1個、値で返す反復子
 - `fn default() -> Option[T]`
 
 - `impl[T: std.marker.Copy] std.marker.Copy for Option[T] {}`
+**`impl['a, T] std.iter.ExactSizeIterator for Iter['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.ExactSizeIterator for IntoIter[T]`**
+
+- `fn len(&self) -> usize`
 
 ## `std.result`
 
@@ -305,6 +316,17 @@ Result の Ok の中身を0個か1個、値で返す反復子（Err の中身は
 - `pub fn context(self, msg: &str) -> Result[T, std.error.Error]` — 元のエラーを保持したまま説明を追加する（L-E-04）
 
 - `impl[T: std.marker.Copy, E: std.marker.Copy] std.marker.Copy for Result[T, E] {}`
+**`impl['a, T] std.iter.ExactSizeIterator for Iter['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.ExactSizeIterator for IntoIter[T]`**
+
+- `fn len(&self) -> usize`
 
 ## `std.cmp`
 
@@ -778,6 +800,14 @@ pub trait DoubleEndedIterator: Iterator
 - `fn rfold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B` — 末尾から畳み込む
 
 ```tsurugi
+pub trait ExactSizeIterator: Iterator
+```
+残りの要素の数がちょうど分かる反復子
+
+- `fn len(&self) -> usize` — 残りの要素の数
+- `fn is_empty(&self) -> bool` — 残りの要素がないか
+
+```tsurugi
 pub trait FromIterator[A]
 ```
 反復子の要素から値を作る（`Iterator.collect` が使う）
@@ -1121,6 +1151,78 @@ pub struct Cloned['a, I, T]
 **`impl['a, T: 'a + std.clone.Clone, I: DoubleEndedIterator[Item = &'a T]] DoubleEndedIterator for Cloned['a, I, T]`**
 
 - `fn next_back(&mut self) -> Option[T]`
+
+**`impl['a, I: ExactSizeIterator] ExactSizeIterator for &'a mut I`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: DoubleEndedIterator + ExactSizeIterator] ExactSizeIterator for Rev[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: ExactSizeIterator, B, F: FnMut(I.Item) -> B] ExactSizeIterator for Map[I, F]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: ExactSizeIterator, F: FnMut(&I.Item)] ExactSizeIterator for Inspect[I, F]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for Fuse[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T: 'a + std.marker.Copy, I: ExactSizeIterator[Item = &'a T]] ExactSizeIterator for Copied['a, I, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T: 'a + std.clone.Clone, I: ExactSizeIterator[Item = &'a T]] ExactSizeIterator for Cloned['a, I, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for Peekable[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for Enumerate[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Enumerate[I]`**
+
+- `fn next_back(&mut self) -> Option[(usize, I.Item)]`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for Take[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Take[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for Skip[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Skip[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+**`impl[I: ExactSizeIterator] ExactSizeIterator for StepBy[I]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for StepBy[I]`**
+
+- `fn next_back(&mut self) -> Option[I.Item]`
+
+**`impl[A: ExactSizeIterator, B: ExactSizeIterator] ExactSizeIterator for Zip[A, B]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Zip[A, B]`**
+
+- `fn next_back(&mut self) -> Option[(A.Item, B.Item)]`
 
 ## `std.mem`
 
@@ -2097,6 +2199,34 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn as_mut_slice(&mut self) -> &mut []T`
 - `pub fn len(&self) -> usize`
 
+**`impl['a, T] std.iter.ExactSizeIterator for Iter['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for Windows['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for Chunks['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for ChunksExact['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for ChunksMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for ChunksExactMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
 ## `std.str`
 
 文字列スライス（常に有効な UTF-8）
@@ -2700,6 +2830,18 @@ Vec.splice が返す、取り除いた要素の反復子（先頭から値で返
 **`impl[T] std.iter.DoubleEndedIterator for Splice[T]`**
 
 - `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] std.iter.ExactSizeIterator for IntoIter[T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for Drain['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.ExactSizeIterator for Splice[T]`**
+
+- `fn len(&self) -> usize`
 
 ## `std.boxed`
 
@@ -3999,6 +4141,38 @@ BinaryHeap.peek_mut の結果。最大の要素を書き換えられ、手放す
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = T]](items: I) -> BinaryHeap[T]`
 
+**`impl['a, T] std.iter.ExactSizeIterator for DequeIter['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, T] std.iter.ExactSizeIterator for DequeIterMut['a, T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.ExactSizeIterator for DequeIntoIter[T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[T] std.iter.ExactSizeIterator for DequeDrain[T]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for BTreeIter['a, K, V]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for BTreeKeys['a, K, V]`**
+
+- `fn len(&self) -> usize`
+
+**`impl['a, K, V] std.iter.ExactSizeIterator for BTreeValues['a, K, V]`**
+
+- `fn len(&self) -> usize`
+
+**`impl[K: Ord, V] std.iter.ExactSizeIterator for BTreeIntoIter[K, V]`**
+
+- `fn len(&self) -> usize`
+
 ## `std.error`
 
 アプリケーション向けの汎用エラー型（基本設計書 7.1）
@@ -5122,6 +5296,10 @@ pub struct IntoIter[T, comptime N: usize]
 **`impl[T: Copy] []T`**
 
 - `pub fn to_array[comptime N: usize](&self) -> Option[[N]T]` — 長さがちょうど N なら、要素をコピーした配列
+
+**`impl[T, comptime N: usize] std.iter.ExactSizeIterator for IntoIter[T, N]`**
+
+- `fn len(&self) -> usize`
 
 ## `std.atomic`
 

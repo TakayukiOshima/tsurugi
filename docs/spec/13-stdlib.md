@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `FromIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
@@ -220,6 +220,9 @@ trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option[Self.Item]
     fn rev(self) -> Rev[Self]                       // 既定メソッド：rev nth_back rfind rfold
 }
+trait ExactSizeIterator: Iterator {
+    fn len(&self) -> usize                          // 残りの要素の数。既定メソッド：is_empty
+}
 trait Extend[A] { fn extend_one(&mut self, item: A) }     // partition・unzip の集め先
 trait std.ops.Try { type Output; fn from_output(v: Self.Output) -> Self; fn branch(self) -> Result[Self.Output, Self] }
 trait FromIterator[A] { fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self }
@@ -248,8 +251,22 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 17. `by_ref()` は反復子の可変参照を返す。反復子の可変参照 `&mut I` も反復子（`DoubleEndedIterator` も）なので、`it.by_ref().take(3)`・`for x in &mut it` で一部を使い、残りを it から続けて使える。参照を使っている間は it を使えない（E3016）。
 18. `copied()`・`cloned()` は参照の要素（`&T`）をコピー（`T: Copy`）・複製（`T: Clone`）した値にする（元が `DoubleEndedIterator` なら末尾からも）。`eq(other)`・`ne`（`Item: Eq`）は2つの並びが同じ長さで要素がすべて等しいか、`cmp(other)`・`lt`・`le`・`gt`・`ge`（`Item: Ord`）は辞書式の比較（先に尽きた方が小さい）。other は要素の型が同じ `IntoIterator`。`is_sorted()`（`Item: Ord`）・`is_sorted_by(f)`（隣どうしの組すべてで f(前, 後) が `true`）・`is_sorted_by_key(f)` は並びが昇順か。
 19. `DoubleEndedIterator` の `nth_back(n)` は末尾から n 個飛ばした要素、`rfind(p)` は末尾から探した最初の要素、`rfold(init, f)` は末尾から畳み込んだ値。
+20. `ExactSizeIterator` は残りの要素の数 `len()` がちょうど分かる反復子で、`is_empty()` も持つ（プレリュードにある）。実装するのは、スライスの `iter`・`iter_mut`・`windows`・`chunks`・`chunks_exact`・`chunks_mut`・`chunks_exact_mut`、`Vec` の `into_iter`・`drain`・`splice`、配列の `into_iter`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`Option`・`Result` の反復子、整数の範囲 `a..b`（128 ビットの整数を除く）と `a..=b`（32 ビット以下の整数。全体の長さが `usize` に収まるもの）、およびそれらに付けた `rev`・`map`・`inspect`・`fuse`・`copied`・`cloned`・`peekable`・`enumerate`・`take`・`skip`・`step_by`・`zip`、`&mut I`。
+21. 元の反復子が `DoubleEndedIterator` かつ `ExactSizeIterator` なら、`enumerate`・`take`・`skip`・`step_by`・`zip` も末尾から取り出せる。`enumerate` の末尾の番号は、それまでに返した数と残りの数から決まる（`v.iter().enumerate().rev()` は `(n - 1, …)` から始まる）。`take(n)` は先頭の n 個の範囲の外にある末尾の要素を、`zip` は長い方の末尾の余りを捨ててから返す。`step_by(k)` は先頭から k ごとの位置に当たる要素だけを末尾から返す。
 
-> **[v0.1 実装]** `copied`・`cloned` の適合子 `Copied['a, I, T]`・`Cloned['a, I, T]` は、要素の型 T を大きさ 0 の欄（`[0]&'a T`）で持つ（impl の型引数が self の型に現れる必要があるため）。`partition`・`unzip` は1要素ずつ `Extend.extend_one` で足す。`enumerate`・`zip`・`take`・`skip`・`step_by` の適合子は `DoubleEndedIterator` を実装しない（残りの長さを知る `ExactSizeIterator` がないため）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
+```tsurugi
+fn main() {
+    let v = [10, 20, 30, 40, 50]
+    let r: Vec[(usize, i32)] = v.iter().copied().enumerate().rev().take(2).collect()
+    assert(r == [(4, 50), (3, 40)])
+    let s: Vec[i32] = (0..10).step_by(4).rev().collect()
+    assert(s == [8, 4, 0] && v.iter().skip(1).len() == 4)
+    let z: Vec[(i32, char)] = (1..4).zip(['a', 'b'].into_iter()).rev().collect()
+    assert(z == [(2, 'b'), (1, 'a')])
+}
+```
+
+> **[v0.1 実装]** `copied`・`cloned` の適合子 `Copied['a, I, T]`・`Cloned['a, I, T]` は、要素の型 T を大きさ 0 の欄（`[0]&'a T`）で持つ（impl の型引数が self の型に現れる必要があるため）。`partition`・`unzip` は1要素ずつ `Extend.extend_one` で足す。`size_hint` はなく、`ExactSizeIterator` の `len` は各反復子が直接数える（`chain`・`filter`・`flat_map`・`str.chars()` などは実装しない）。`BTreeMap.range`・`range_mut`、`iter_mut` も末尾から反復しない。`BTreeMap.iter` の `next_back` は最初に呼ばれたときに根から右端の葉まで降り、まだ返していない要素の数で前後が出会ったことを判定する。`Option`・`Result` への `collect` は、いったん `Vec` に集めてから目的の型を作る。`take_while`・`skip_while`・`Peekable` は `DoubleEndedIterator` のうち `Peekable` だけを実装する。
 
 ## 13.8 メモリとポインタ
 

@@ -43,6 +43,18 @@ for t, (lo, hi) in INTS.items():
     plo = max(lo, -(2**127))
     phi = min(hi, 2**127 - 1)
     ut = "u" + t[1:] if signed else t
+    # 残りの数（ExactSizeIterator）：Range は 128 ビット以外、RangeInclusive は全体の長さが usize に収まる 32 ビット以下
+    exact = ""
+    if t not in ("i128", "u128"):
+        exact += f"""impl std.iter.ExactSizeIterator for std.ops.Range[{t}] {{
+    fn len(&self) -> usize {{ if self.start < self.end {{ ((self.end as i128) - (self.start as i128)) as usize }} else {{ 0 }} }}
+}}
+"""
+    if t in ("i8", "u8", "i16", "u16", "i32", "u32"):
+        exact += f"""impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[{t}] {{
+    fn len(&self) -> usize {{ if self.start <= self.end {{ ((self.end as i64) - (self.start as i64)) as usize + 1 }} else {{ 0 }} }}
+}}
+"""
     for tr, radix, upper in (("LowerHex", 16, "false"), ("UpperHex", 16, "true"), ("Binary", 2, "false"), ("Octal", 8, "false")):
         out.append(f"""impl std.fmt.{tr} for {t} {{
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {{ std.fmt.fmt_radix(*self as {ut} as u128, {radix}, {upper}, f) }}
@@ -101,7 +113,7 @@ impl std.iter.Iterator for std.ops.RangeInclusive[{t}] {{
         Some(v)
     }}
 }}
-impl std.iter.DoubleEndedIterator for std.ops.Range[{t}] {{
+{exact}impl std.iter.DoubleEndedIterator for std.ops.Range[{t}] {{
     fn next_back(&mut self) -> Option[{t}] {{
         if self.start < self.end {{
             self.end = self.end - 1

@@ -236,3 +236,7 @@ impl[T: Copy] []T {
         }
     }
 }
+
+impl[T, comptime N: usize] std.iter.ExactSizeIterator for IntoIter[T, N] {
+    fn len(&self) -> usize { self.end - self.start }
+}

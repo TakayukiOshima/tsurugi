@@ -667,3 +667,14 @@ impl[T] std.iter.Iterator for Splice[T] {
 impl[T] std.iter.DoubleEndedIterator for Splice[T] {
     fn next_back(&mut self) -> Option[T] { self.it.next_back() }
 }
+
+// ---- ExactSizeIterator（§13.7）----
+impl[T] std.iter.ExactSizeIterator for IntoIter[T] {
+    fn len(&self) -> usize { self.len - self.pos }
+}
+impl['a, T] std.iter.ExactSizeIterator for Drain['a, T] {
+    fn len(&self) -> usize { self.end - self.idx }
+}
+impl[T] std.iter.ExactSizeIterator for Splice[T] {
+    fn len(&self) -> usize { self.it.len - self.it.pos }
+}
