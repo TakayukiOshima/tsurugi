@@ -2519,6 +2519,56 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
+    /// 比較の両辺の型が（参照を同じ深さだけ外しても）一致しないとき、両辺をそれぞれ参照外し
+    /// （組込みの `*` と Deref、配列 → スライス）して同じ型にそろえる。そろえた型と両辺の調整を返す。
+    /// 片側の型が推論中なら何もしない（従来どおり両辺を同じ型として推論する）。
+    fn unify_cmp_operands(&mut self, lt: &Ty, rt: &Ty, l: &Ty, r: &Ty, span: Span) -> Option<(Ty, Vec<Adjust>, Vec<Adjust>)> {
+        let unresolved = |t: &Ty| matches!(t.kind(), TyKind::Infer(InferTy::Var(_)) | TyKind::Error);
+        if unresolved(l) || unresolved(r) || l.has_error() || r.has_error() {
+            return None;
+        }
+        let mut probe = self.inf.clone();
+        if probe.unify(l, r).is_ok() {
+            return None;
+        }
+        let sa = self.autoderef_steps(lt, span);
+        let sb = self.autoderef_steps(rt, span);
+        // 調整の少ない組を優先する
+        let mut pairs: Vec<(usize, usize)> = (0..sa.len()).flat_map(|i| (0..sb.len()).map(move |j| (i, j))).collect();
+        pairs.sort_by_key(|&(i, j)| (sa[i].1.len() + sb[j].1.len(), i.max(j)));
+        for (i, j) in pairs {
+            let (ta, tb) = (self.shallow(&sa[i].0), self.shallow(&sb[j].0));
+            if matches!(ta.kind(), TyKind::Ref(..)) || matches!(tb.kind(), TyKind::Ref(..)) || unresolved(&ta) || unresolved(&tb) {
+                continue;
+            }
+            let mut probe = self.inf.clone();
+            if probe.unify(&ta, &tb).is_ok() {
+                self.inf = probe;
+                return Some((ta, sa[i].1.clone(), sb[j].1.clone()));
+            }
+        }
+        None
+    }
+
+    /// 両辺を `t` の場所にそろえたあとの比較：Eq / Ord のメソッドを参照で呼ぶ
+    fn cmp_via_trait(&mut self, e: ExprId, op: BinOp, t: &Ty, span: Span) -> Ty {
+        let (tn, mn, negate) = match op {
+            BinOp::Eq => ("Eq", "eq", false),
+            BinOp::Ne => ("Eq", "eq", true),
+            BinOp::Lt => ("Ord", "lt", false),
+            BinOp::Le => ("Ord", "le", false),
+            BinOp::Gt => ("Ord", "gt", false),
+            _ => ("Ord", "ge", false),
+        };
+        let Some(tr) = self.tcx.lang(tn) else { return Ty::bool() };
+        let t = self.resolve(t);
+        let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t)].into() };
+        let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| *n == mn).map(|x| x.1).unwrap();
+        self.register(trf.clone(), span);
+        self.res.op_kinds.insert(e, OpKind::Overloaded { method: m, substs: trf.substs, by_ref: true, negate });
+        Ty::bool()
+    }
+
     fn check_binary(&mut self, e: ExprId, op: BinOp, a: ExprId, b: ExprId, expect: &Expect) -> Ty {
         let span = self.span(e);
         match op {
@@ -2541,6 +2591,16 @@ impl<'a> FnCtxt<'a> {
                     l = self.shallow(&li);
                     r = self.shallow(&ri);
                     depth += 1;
+                }
+                // 型が違う（String と &str、Vec[T] と []T など）：両辺を参照外しして同じ型にそろえる（§6.6）
+                if let Some((t, adj_a, adj_b)) = self.unify_cmp_operands(&lt, &rt, &l, &r, span) {
+                    for x in adj_a {
+                        self.add_adjust(a, x);
+                    }
+                    for x in adj_b {
+                        self.add_adjust(b, x);
+                    }
+                    return self.cmp_via_trait(e, op, &t, span);
                 }
                 let builtin = matches!(
                     l.kind(),

@@ -1,0 +1,30 @@
+// 型の違う値の比較：両辺を参照外しして同じ型にそろえる（§5.4.3）
+fn same[T: Eq](a: &T, b: T) -> bool { a == b }
+
+fn main() {
+    let s = String.from("abc")
+    let r: &str = "abc"
+    assert(s == r && r == s && s == "abc" && "abc" == s)
+    assert(s != "abd" && s < "abd" && "abb" < s && &s == r)
+    // 比較は借用するだけ（s はまだ使える）
+    println("{}", s)
+
+    let v = Vec.from([1, 2, 3])
+    let sl: &[]i32 = &[1, 2, 3]
+    assert(v == sl && v == [1, 2, 3] && [1, 2, 4] != v)
+    println("{}", v.len())
+
+    let b = Box.new(5)
+    assert(b == 5 && 5 == b)
+    let x = 3
+    let rx = &x
+    assert(rx == 3 && 3 == rx && same(&2, 2))
+
+    let names = Vec.from([String.from("a"), String.from("b")])
+    assert(names[0] == "a" && names[1] != "a")
+    let mut count = 0
+    for n in &names {
+        if n == "b" { count += 1 }
+    }
+    println("{}", count)
+}
