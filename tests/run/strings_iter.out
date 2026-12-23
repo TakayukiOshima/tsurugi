@@ -1,5 +1,5 @@
 [Tsurugi: 剣 language] len=21
-ascii letters: 15
+letters: 16
 TSURUGI: 剣 LANGUAGE
 ["a", "b", "", "c"]
 sum 1..=10 = 55

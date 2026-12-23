@@ -2416,17 +2416,27 @@ impl std.default.Default for () {
 }
 impl char {
     pub fn is_digit(self) -> bool { self >= '0' && self <= '9' }
-    pub fn is_alphabetic(self) -> bool { (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z') }
-    pub fn is_whitespace(self) -> bool { self == ' ' || self == '\n' || self == '\t' || self == '\r' || self == '\u{B}' || self == '\u{C}' }
+    /// 英字（Unicode の Alphabetic。`é`・`漢`・`ア` を含む）か
+    pub fn is_alphabetic(self) -> bool {
+        if (self as u32) < 128u32 { (self >= 'a' && self <= 'z') || (self >= 'A' && self <= 'Z') } else { std.unicode.is_alphabetic(self) }
+    }
+    /// 空白（Unicode の White_Space。全角空白 U+3000 などを含む）か
+    pub fn is_whitespace(self) -> bool {
+        if (self as u32) < 128u32 { self == ' ' || self == '\n' || self == '\t' || self == '\r' || self == '\u{B}' || self == '\u{C}' } else { std.unicode.is_whitespace(self) }
+    }
     pub fn to_digit(self) -> Option[u32] { if self.is_digit() { Some((self as u32) - 48u32) } else { None } }
-    /// 数字（`0`〜`9`）か英字か
-    pub fn is_alphanumeric(self) -> bool { self.is_alphabetic() || self.is_digit() }
-    /// 数字（`0`〜`9`）か
-    pub fn is_numeric(self) -> bool { self.is_digit() }
-    /// 英大文字（`A`〜`Z`）か
-    pub fn is_uppercase(self) -> bool { self >= 'A' && self <= 'Z' }
-    /// 英小文字（`a`〜`z`）か
-    pub fn is_lowercase(self) -> bool { self >= 'a' && self <= 'z' }
+    /// 英字か数字か（is_alphabetic または is_numeric）
+    pub fn is_alphanumeric(self) -> bool { self.is_alphabetic() || self.is_numeric() }
+    /// 数字（Unicode の一般カテゴリ Nd・Nl・No。`٣`・`Ⅻ`・`½` を含む）か
+    pub fn is_numeric(self) -> bool { if (self as u32) < 128u32 { self.is_digit() } else { std.unicode.is_numeric(self) } }
+    /// 大文字（Unicode の Uppercase）か
+    pub fn is_uppercase(self) -> bool { if (self as u32) < 128u32 { self >= 'A' && self <= 'Z' } else { std.unicode.is_uppercase(self) } }
+    /// 小文字（Unicode の Lowercase）か
+    pub fn is_lowercase(self) -> bool { if (self as u32) < 128u32 { self >= 'a' && self <= 'z' } else { std.unicode.is_lowercase(self) } }
+    /// 大文字にした文字の並び（`ß` → `SS` のように2〜3文字になることがある）
+    pub fn to_uppercase(self) -> std.unicode.ToUppercase { std.unicode.ToUppercase { m: std.unicode.CaseMapping.new(std.unicode.to_upper(self)) } }
+    /// 小文字にした文字の並び（`İ` → `i̇` のように2文字になることがある）
+    pub fn to_lowercase(self) -> std.unicode.ToLowercase { std.unicode.ToLowercase { m: std.unicode.CaseMapping.new(std.unicode.to_lower(self)) } }
     /// 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
     pub fn is_control(self) -> bool { let v = self as u32; v < 32u32 || (v >= 127u32 && v < 160u32) }
     /// ASCII（U+0000〜U+007F）か

@@ -39,7 +39,7 @@ None
 ' ': false false false false false false true false true
 '!': false false false false false true false false true
 '\n': false false false false false false true true true
-'é': false false false false false false false false false
+'é': false false true false true false false false false
 Q q 1 true
 Some(15) Some(15) None Some(7)
 Some('b') Some('3') None

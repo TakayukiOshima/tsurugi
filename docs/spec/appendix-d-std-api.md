@@ -2130,14 +2130,14 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn to_ascii_uppercase(&self) -> String` — ASCII の小文字を大文字にした新しい文字列（ASCII 以外はそのまま）
 - `pub fn to_ascii_lowercase(&self) -> String` — ASCII の大文字を小文字にした新しい文字列（ASCII 以外はそのまま）
 - `pub fn char_indices['a](&'a self) -> CharIndices['a]` — 文字とその位置（バイト）の組を先頭から返す反復子（末尾からも）
-- `pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a]` — 空白（ASCII の空白・タブ・改行・復帰・垂直タブ・改ページ）で区切った空でない部分を返す反復子（末尾からも）
+- `pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a]` — 空白（Unicode の White_Space。全角空白を含む）で区切った空でない部分を返す反復子（末尾からも）
 - `pub fn matches['a, P: Pattern](&'a self, p: P) -> Matches['a, P]` — p に一致する部分を先頭から返す反復子
 - `pub fn match_indices['a, P: Pattern](&'a self, p: P) -> MatchIndices['a, P]` — p に一致する部分とその位置（バイト）を先頭から返す反復子
 - `pub fn char_count(&self) -> usize` — 文字数
 - `pub fn slice(&self, start: usize, end: usize) -> &str` — バイト位置で部分文字列を取り出す。文字の境界でなければパニック
-- `pub fn trim(&self) -> &str`
-- `pub fn trim_start(&self) -> &str`
-- `pub fn trim_end(&self) -> &str`
+- `pub fn trim(&self) -> &str` — 前後の空白（Unicode の White_Space）を取り除く
+- `pub fn trim_start(&self) -> &str` — 先頭の空白（Unicode の White_Space）を取り除く
+- `pub fn trim_end(&self) -> &str` — 末尾の空白（Unicode の White_Space）を取り除く
 - `pub fn split['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
 - `pub fn split_terminator['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — split と同じだが、末尾が空の部分なら返さない（区切りを終端記号として扱う）
 - `pub fn rsplit['a, P: Pattern](&'a self, p: P) -> RSplit['a, P]` — p に一致する部分で区切った部分を末尾から返す反復子
@@ -2146,8 +2146,8 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn lines['a](&'a self) -> Lines['a]` — 行（`\n` で区切り、末尾の `\r` を取り除く）を返す反復子。最後が改行で終われば空の行は返さない
 - `pub fn parse[F: FromStr](&self) -> Result[F, F.Err]`
 - `pub fn repeat(&self, n: usize) -> String`
-- `pub fn to_uppercase(&self) -> String`
-- `pub fn to_lowercase(&self) -> String`
+- `pub fn to_uppercase(&self) -> String` — 大文字にした新しい文字列（Unicode の対応。`ß` → `SS` のように長さが変わることがある）
+- `pub fn to_lowercase(&self) -> String` — 小文字にした新しい文字列（Unicode の対応）。語末の `Σ` は `ς` にする
 
 **`impl std.cmp.Eq for str`**
 
@@ -4919,13 +4919,15 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 **`impl char`**
 
 - `pub fn is_digit(self) -> bool`
-- `pub fn is_alphabetic(self) -> bool`
-- `pub fn is_whitespace(self) -> bool`
+- `pub fn is_alphabetic(self) -> bool` — 英字（Unicode の Alphabetic。`é`・`漢`・`ア` を含む）か
+- `pub fn is_whitespace(self) -> bool` — 空白（Unicode の White_Space。全角空白 U+3000 などを含む）か
 - `pub fn to_digit(self) -> Option[u32]`
-- `pub fn is_alphanumeric(self) -> bool` — 数字（`0`〜`9`）か英字か
-- `pub fn is_numeric(self) -> bool` — 数字（`0`〜`9`）か
-- `pub fn is_uppercase(self) -> bool` — 英大文字（`A`〜`Z`）か
-- `pub fn is_lowercase(self) -> bool` — 英小文字（`a`〜`z`）か
+- `pub fn is_alphanumeric(self) -> bool` — 英字か数字か（is_alphabetic または is_numeric）
+- `pub fn is_numeric(self) -> bool` — 数字（Unicode の一般カテゴリ Nd・Nl・No。`٣`・`Ⅻ`・`½` を含む）か
+- `pub fn is_uppercase(self) -> bool` — 大文字（Unicode の Uppercase）か
+- `pub fn is_lowercase(self) -> bool` — 小文字（Unicode の Lowercase）か
+- `pub fn to_uppercase(self) -> std.unicode.ToUppercase` — 大文字にした文字の並び（`ß` → `SS` のように2〜3文字になることがある）
+- `pub fn to_lowercase(self) -> std.unicode.ToLowercase` — 小文字にした文字の並び（`İ` → `i̇` のように2文字になることがある）
 - `pub fn is_control(self) -> bool` — 制御文字（U+0000〜U+001F、U+007F〜U+009F）か
 - `pub fn is_ascii(self) -> bool` — ASCII（U+0000〜U+007F）か
 - `pub fn is_ascii_digit(self) -> bool`
@@ -5812,5 +5814,105 @@ pub fn forall3[A: Arbitrary + std.fmt.Debug + Clone, B: Arbitrary + std.fmt.Debu
 ```tsurugi
 pub fn forall4[
 ```
+
+## `std.unicode`
+
+文字の性質と大文字・小文字の対応の表（Unicode 15.0.0）。scripts/gen_unicode_tables.pl が生成する。手で編集しない。  性質の表は、性質を持つ文字の閉区間 [先頭, 末尾] を昇順に並べたもの（二分探索で引く）。 大文字・小文字の対応の表は、1文字に対応する文字の連続（先頭, 末尾, 間隔, 差）と、 2〜3文字に対応する文字（ß → SS など）の表に分ける。
+
+```tsurugi
+pub fn is_alphabetic(c: char) -> bool
+```
+英字（Unicode の Alphabetic）か
+
+```tsurugi
+pub fn is_lowercase(c: char) -> bool
+```
+小文字（Unicode の Lowercase）か
+
+```tsurugi
+pub fn is_uppercase(c: char) -> bool
+```
+大文字（Unicode の Uppercase）か
+
+```tsurugi
+pub fn is_whitespace(c: char) -> bool
+```
+空白（Unicode の White_Space）か
+
+```tsurugi
+pub fn is_numeric(c: char) -> bool
+```
+数字（一般カテゴリ Nd・Nl・No）か
+
+```tsurugi
+pub fn is_cased(c: char) -> bool
+```
+大文字・小文字の区別がある文字（Cased）か
+
+```tsurugi
+pub fn is_case_ignorable(c: char) -> bool
+```
+大文字・小文字の判定で読み飛ばす文字（Case_Ignorable）か
+
+```tsurugi
+pub fn to_upper(c: char) -> [3]char
+```
+c の大文字（1〜3文字。足りない分は '\0'）
+
+```tsurugi
+pub fn to_lower(c: char) -> [3]char
+```
+c の小文字（1〜3文字。足りない分は '\0'）。語末のシグマは考えない（Σ → σ）
+
+```tsurugi
+@derive(Clone)
+pub struct CaseMapping
+```
+大文字・小文字に変換した1〜3文字の並び（反復子）
+
+**`impl CaseMapping`**
+
+- `pub fn new(chars: [3]char) -> CaseMapping`
+- `fn next(&mut self) -> Option[char]`
+- `fn next_back(&mut self) -> Option[char]`
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Clone)
+pub struct ToUppercase
+```
+`char.to_uppercase()` の結果：大文字にした1〜3文字を返す反復子。`{}` で表示すると文字を並べる
+
+```tsurugi
+@derive(Clone)
+pub struct ToLowercase
+```
+`char.to_lowercase()` の結果：小文字にした1〜2文字を返す反復子。`{}` で表示すると文字を並べる
+
+**`impl std.iter.Iterator for ToUppercase`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl std.iter.DoubleEndedIterator for ToUppercase`**
+
+- `fn next_back(&mut self) -> Option[char]`
+
+**`impl std.fmt.Display for ToUppercase`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl std.iter.Iterator for ToLowercase`**
+
+- `type Item = char`
+- `fn next(&mut self) -> Option[char]`
+
+**`impl std.iter.DoubleEndedIterator for ToLowercase`**
+
+- `fn next_back(&mut self) -> Option[char]`
+
+**`impl std.fmt.Display for ToLowercase`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 

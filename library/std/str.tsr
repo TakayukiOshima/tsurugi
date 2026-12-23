@@ -116,12 +116,20 @@ impl str {
         true
     }
     /// ASCII の小文字を大文字にした新しい文字列（ASCII 以外はそのまま）
-    pub fn to_ascii_uppercase(&self) -> String { self.to_uppercase() }
+    pub fn to_ascii_uppercase(&self) -> String {
+        let mut s = String.new()
+        for c in self.chars() { s.push(c.to_ascii_uppercase()) }
+        s
+    }
     /// ASCII の大文字を小文字にした新しい文字列（ASCII 以外はそのまま）
-    pub fn to_ascii_lowercase(&self) -> String { self.to_lowercase() }
+    pub fn to_ascii_lowercase(&self) -> String {
+        let mut s = String.new()
+        for c in self.chars() { s.push(c.to_ascii_lowercase()) }
+        s
+    }
     /// 文字とその位置（バイト）の組を先頭から返す反復子（末尾からも）
     pub fn char_indices['a](&'a self) -> CharIndices['a] { CharIndices { it: self.chars() } }
-    /// 空白（ASCII の空白・タブ・改行・復帰・垂直タブ・改ページ）で区切った空でない部分を返す反復子（末尾からも）
+    /// 空白（Unicode の White_Space。全角空白を含む）で区切った空でない部分を返す反復子（末尾からも）
     pub fn split_whitespace['a](&'a self) -> SplitWhitespace['a] {
         SplitWhitespace { s: self, i: 0, end: self.len() }
     }
@@ -155,17 +163,20 @@ impl str {
         unsafe { std.intrinsics.str_from_utf8_unchecked(&b[start..end]) }
     }
 
+    /// 前後の空白（Unicode の White_Space）を取り除く
     pub fn trim(&self) -> &str { self.trim_start().trim_end() }
+    /// 先頭の空白（Unicode の White_Space）を取り除く
     pub fn trim_start(&self) -> &str {
         let b = self.as_bytes()
         let mut i = 0usize
-        while i < b.len() && is_space(b[i]) { i += 1 }
+        while i < b.len() && space_len_at(b, i) > 0 { i += space_len_at(b, i) }
         self.slice(i, b.len())
     }
+    /// 末尾の空白（Unicode の White_Space）を取り除く
     pub fn trim_end(&self) -> &str {
         let b = self.as_bytes()
         let mut j = b.len()
-        while j > 0 && is_space(b[j - 1]) { j -= 1 }
+        while j > 0 && space_len_before(b, j) > 0 { j -= space_len_before(b, j) }
         self.slice(0, j)
     }
     /// p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
@@ -204,17 +215,23 @@ impl str {
         }
         s
     }
+    /// 大文字にした新しい文字列（Unicode の対応。`ß` → `SS` のように長さが変わることがある）
     pub fn to_uppercase(&self) -> String {
         let mut s = String.new()
         for c in self.chars() {
-            if c >= 'a' && c <= 'z' { s.push(((c as u32) - 32u32) as u8 as char) } else { s.push(c) }
+            for u in c.to_uppercase() { s.push(u) }
         }
         s
     }
+    /// 小文字にした新しい文字列（Unicode の対応）。語末の `Σ` は `ς` にする
     pub fn to_lowercase(&self) -> String {
         let mut s = String.new()
-        for c in self.chars() {
-            if c >= 'A' && c <= 'Z' { s.push(((c as u32) + 32u32) as u8 as char) } else { s.push(c) }
+        for (i, c) in self.char_indices() {
+            if c == 'Σ' && final_sigma(self, i) {
+                s.push('ς')
+                continue
+            }
+            for l in c.to_lowercase() { s.push(l) }
         }
         s
     }
@@ -322,6 +339,58 @@ fn char_len_before(b: &[]u8, i: usize) -> usize {
 fn ascii_lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
 
 fn is_space_ext(b: u8) -> bool { is_space(b) || b == 11u8 || b == 12u8 }
+
+/// 位置 i（文字の境界）から始まる文字が空白（White_Space）ならそのバイト数、そうでなければ 0
+fn space_len_at(b: &[]u8, i: usize) -> usize {
+    if b[i] < 128u8 { return if is_space_ext(b[i]) { 1 } else { 0 } }
+    let n = char_len_at(b, i)
+    if std.unicode.is_whitespace(decode_at(b, i, n)) { n } else { 0 }
+}
+
+/// 位置 i（文字の境界、0 より大きい）の直前の文字が空白ならそのバイト数、そうでなければ 0
+fn space_len_before(b: &[]u8, i: usize) -> usize {
+    if b[i - 1] < 128u8 { return if is_space_ext(b[i - 1]) { 1 } else { 0 } }
+    let n = char_len_before(b, i)
+    if std.unicode.is_whitespace(decode_at(b, i - n, n)) { n } else { 0 }
+}
+
+/// 位置 i から始まる n バイトの文字
+fn decode_at(b: &[]u8, i: usize, n: usize) -> char {
+    let mut v = if n == 1 { b[i] as u32 } else if n == 2 { (b[i] as u32) & 31u32 } else if n == 3 { (b[i] as u32) & 15u32 } else { (b[i] as u32) & 7u32 }
+    let mut k = 1usize
+    while k < n {
+        v = (v << 6u32) | ((b[i + k] as u32) & 63u32)
+        k += 1
+    }
+    // SAFETY: b は有効な UTF-8 で、i は文字の境界、n はその文字のバイト数である
+    unsafe { std.intrinsics.transmute[u32, char](v) }
+}
+
+/// 位置 i の `Σ` が語末か：前に（大文字・小文字の判定で読み飛ばす文字を除いて）Cased の文字があり、
+/// 後ろに Cased の文字が続かない（Unicode の Final_Sigma の条件）
+fn final_sigma(s: &str, i: usize) -> bool {
+    let b = s.as_bytes()
+    let mut before = false
+    let mut j = i
+    while j > 0 {
+        let n = char_len_before(b, j)
+        let c = decode_at(b, j - n, n)
+        j -= n
+        if std.unicode.is_case_ignorable(c) { continue }
+        before = std.unicode.is_cased(c)
+        break
+    }
+    if !before { return false }
+    let mut k = i + 2
+    while k < b.len() {
+        let n = char_len_at(b, k)
+        let c = decode_at(b, k, n)
+        k += n
+        if std.unicode.is_case_ignorable(c) { continue }
+        return !std.unicode.is_cased(c)
+    }
+    true
+}
 
 fn trim_start_len[P: Pattern](s: &str, p: &mut P) -> usize {
     let mut a = 0usize
@@ -647,10 +716,10 @@ impl['a] std.iter.Iterator for SplitWhitespace['a] {
     type Item = &'a str
     fn next(&mut self) -> Option[&'a str] {
         let b = self.s.as_bytes()
-        while self.i < self.end && is_space_ext(b[self.i]) { self.i += 1 }
+        while self.i < self.end && space_len_at(b, self.i) > 0 { self.i += space_len_at(b, self.i) }
         if self.i >= self.end { return None }
         let a = self.i
-        while self.i < self.end && !is_space_ext(b[self.i]) { self.i += 1 }
+        while self.i < self.end && space_len_at(b, self.i) == 0 { self.i += char_len_at(b, self.i) }
         Some(self.s.slice(a, self.i))
     }
 }
@@ -658,10 +727,10 @@ impl['a] std.iter.Iterator for SplitWhitespace['a] {
 impl['a] std.iter.DoubleEndedIterator for SplitWhitespace['a] {
     fn next_back(&mut self) -> Option[&'a str] {
         let b = self.s.as_bytes()
-        while self.end > self.i && is_space_ext(b[self.end - 1]) { self.end -= 1 }
+        while self.end > self.i && space_len_before(b, self.end) > 0 { self.end -= space_len_before(b, self.end) }
         if self.end <= self.i { return None }
         let e = self.end
-        while self.end > self.i && !is_space_ext(b[self.end - 1]) { self.end -= 1 }
+        while self.end > self.i && space_len_before(b, self.end) == 0 { self.end -= char_len_before(b, self.end) }
         Some(self.s.slice(self.end, e))
     }
 }
