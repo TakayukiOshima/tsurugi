@@ -487,6 +487,14 @@ pub trait DoubleEndedIterator: Iterator {
     }
 }
 
+/// 残りの要素の数がちょうど分かる反復子
+pub trait ExactSizeIterator: Iterator {
+    /// 残りの要素の数
+    fn len(&self) -> usize
+    /// 残りの要素がないか
+    fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
 /// 反復子の要素から値を作る（`Iterator.collect` が使う）
 pub trait FromIterator[A] {
     fn from_iter[I: IntoIterator[Item = A]](items: I) -> Self
@@ -1209,6 +1217,137 @@ impl['a, T: 'a + std.clone.Clone, I: DoubleEndedIterator[Item = &'a T]] DoubleEn
     fn next_back(&mut self) -> Option[T] {
         match self.it.next_back() {
             Some(x) => Some(x.clone())
+            None => None
+        }
+    }
+}
+
+// ---- ExactSizeIterator の実装と、それを使う DoubleEndedIterator（§13.7）----
+
+impl['a, I: ExactSizeIterator] ExactSizeIterator for &'a mut I {
+    fn len(&self) -> usize { (**self).len() }
+}
+impl[I: DoubleEndedIterator + ExactSizeIterator] ExactSizeIterator for Rev[I] {
+    fn len(&self) -> usize { self.it.len() }
+}
+impl[I: ExactSizeIterator, B, F: FnMut(I.Item) -> B] ExactSizeIterator for Map[I, F] {
+    fn len(&self) -> usize { self.it.len() }
+}
+impl[I: ExactSizeIterator, F: FnMut(&I.Item)] ExactSizeIterator for Inspect[I, F] {
+    fn len(&self) -> usize { self.it.len() }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for Fuse[I] {
+    fn len(&self) -> usize {
+        match &self.it {
+            Some(i) => i.len()
+            None => 0
+        }
+    }
+}
+impl['a, T: 'a + std.marker.Copy, I: ExactSizeIterator[Item = &'a T]] ExactSizeIterator for Copied['a, I, T] {
+    fn len(&self) -> usize { self.it.len() }
+}
+impl['a, T: 'a + std.clone.Clone, I: ExactSizeIterator[Item = &'a T]] ExactSizeIterator for Cloned['a, I, T] {
+    fn len(&self) -> usize { self.it.len() }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for Peekable[I] {
+    fn len(&self) -> usize {
+        match &self.peeked {
+            Some(Some(_)) => self.it.len() + 1
+            Some(None) => 0
+            None => self.it.len()
+        }
+    }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for Enumerate[I] {
+    fn len(&self) -> usize { self.it.len() }
+}
+/// 末尾の要素の番号は、これまでに返した数と残りの数から決まる
+impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Enumerate[I] {
+    fn next_back(&mut self) -> Option[(usize, I.Item)] {
+        let n = self.it.len()
+        match self.it.next_back() {
+            Some(x) => Some((self.i + n - 1, x))
+            None => None
+        }
+    }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for Take[I] {
+    fn len(&self) -> usize {
+        let l = self.it.len()
+        if l < self.n { l } else { self.n }
+    }
+}
+/// 取る範囲の外にある末尾の要素を飛ばしてから返す
+impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Take[I] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        if self.n == 0 { return None }
+        let n = self.n
+        self.n -= 1
+        let l = self.it.len()
+        self.it.nth_back(if l > n { l - n } else { 0 })
+    }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for Skip[I] {
+    fn len(&self) -> usize {
+        let l = self.it.len()
+        if l > self.n { l - self.n } else { 0 }
+    }
+}
+/// 先頭で飛ばす要素の手前まで、末尾から返す
+impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Skip[I] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        if self.len() > 0 { self.it.next_back() } else { None }
+    }
+}
+impl[I: ExactSizeIterator] ExactSizeIterator for StepBy[I] {
+    fn len(&self) -> usize {
+        let l = self.it.len()
+        if self.first {
+            if l == 0 { 0 } else { 1 + (l - 1) / self.step }
+        } else {
+            l / self.step
+        }
+    }
+}
+/// 末尾から、step ごとの位置に当たる最後の要素まで飛ばして返す
+impl[I: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for StepBy[I] {
+    fn next_back(&mut self) -> Option[I.Item] {
+        let l = self.it.len()
+        if self.first {
+            if l == 0 { return None }
+            self.it.nth_back((l - 1) % self.step)
+        } else {
+            if l < self.step { return None }
+            self.it.nth_back(l % self.step)
+        }
+    }
+}
+impl[A: ExactSizeIterator, B: ExactSizeIterator] ExactSizeIterator for Zip[A, B] {
+    fn len(&self) -> usize {
+        let a = self.a.len()
+        let b = self.b.len()
+        if a < b { a } else { b }
+    }
+}
+/// 長い方の末尾の余りを捨ててから、両方の末尾を組にする
+impl[A: DoubleEndedIterator + ExactSizeIterator, B: DoubleEndedIterator + ExactSizeIterator] DoubleEndedIterator for Zip[A, B] {
+    fn next_back(&mut self) -> Option[(A.Item, B.Item)] {
+        let mut la = self.a.len()
+        let mut lb = self.b.len()
+        while la > lb {
+            let _ = self.a.next_back()
+            la -= 1
+        }
+        while lb > la {
+            let _ = self.b.next_back()
+            lb -= 1
+        }
+        match self.a.next_back() {
+            Some(x) => match self.b.next_back() {
+                Some(y) => Some((x, y))
+                None => None
+            }
             None => None
         }
     }

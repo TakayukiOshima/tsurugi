@@ -1472,3 +1472,36 @@ impl[T, comptime N: usize] [N]T {
 // SAFETY: IterMut['a, T] は &'a mut []T と同じ
 unsafe impl['a, T: Send] std.marker.Send for IterMut['a, T] {}
 unsafe impl['a, T: Share] std.marker.Share for IterMut['a, T] {}
+
+// ---- ExactSizeIterator（§13.7）----
+impl['a, T] std.iter.ExactSizeIterator for Iter['a, T] {
+    fn len(&self) -> usize { self.end - self.i }
+}
+impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T] {
+    fn len(&self) -> usize { self.len - self.i }
+}
+impl['a, T] std.iter.ExactSizeIterator for Windows['a, T] {
+    fn len(&self) -> usize { if self.i < self.end { self.end - self.i } else { 0 } }
+}
+impl['a, T] std.iter.ExactSizeIterator for Chunks['a, T] {
+    fn len(&self) -> usize { if self.i < self.end { (self.end - self.i + self.n - 1) / self.n } else { 0 } }
+}
+impl['a, T] std.iter.ExactSizeIterator for ChunksExact['a, T] {
+    fn len(&self) -> usize { if self.i < self.end { (self.end - self.i) / self.n } else { 0 } }
+}
+impl['a, T] std.iter.ExactSizeIterator for ChunksMut['a, T] {
+    fn len(&self) -> usize {
+        match &self.rest {
+            Some(r) => (r.len() + self.n - 1) / self.n
+            None => 0
+        }
+    }
+}
+impl['a, T] std.iter.ExactSizeIterator for ChunksExactMut['a, T] {
+    fn len(&self) -> usize {
+        match &self.rest {
+            Some(r) => r.len() / self.n
+            None => 0
+        }
+    }
+}

@@ -66,6 +66,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i8] {
         Some(v)
     }
 }
+impl std.iter.ExactSizeIterator for std.ops.Range[i8] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[i8] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
+}
 impl std.iter.DoubleEndedIterator for std.ops.Range[i8] {
     fn next_back(&mut self) -> Option[i8] {
         if self.start < self.end {
@@ -251,6 +257,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i16] {
         }
         Some(v)
     }
+}
+impl std.iter.ExactSizeIterator for std.ops.Range[i16] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[i16] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
 }
 impl std.iter.DoubleEndedIterator for std.ops.Range[i16] {
     fn next_back(&mut self) -> Option[i16] {
@@ -438,6 +450,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i32] {
         Some(v)
     }
 }
+impl std.iter.ExactSizeIterator for std.ops.Range[i32] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[i32] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
+}
 impl std.iter.DoubleEndedIterator for std.ops.Range[i32] {
     fn next_back(&mut self) -> Option[i32] {
         if self.start < self.end {
@@ -623,6 +641,9 @@ impl std.iter.Iterator for std.ops.RangeInclusive[i64] {
         }
         Some(v)
     }
+}
+impl std.iter.ExactSizeIterator for std.ops.Range[i64] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
 }
 impl std.iter.DoubleEndedIterator for std.ops.Range[i64] {
     fn next_back(&mut self) -> Option[i64] {
@@ -996,6 +1017,9 @@ impl std.iter.Iterator for std.ops.RangeInclusive[isize] {
         Some(v)
     }
 }
+impl std.iter.ExactSizeIterator for std.ops.Range[isize] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
 impl std.iter.DoubleEndedIterator for std.ops.Range[isize] {
     fn next_back(&mut self) -> Option[isize] {
         if self.start < self.end {
@@ -1182,6 +1206,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u8] {
         Some(v)
     }
 }
+impl std.iter.ExactSizeIterator for std.ops.Range[u8] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[u8] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
+}
 impl std.iter.DoubleEndedIterator for std.ops.Range[u8] {
     fn next_back(&mut self) -> Option[u8] {
         if self.start < self.end {
@@ -1366,6 +1396,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u16] {
         }
         Some(v)
     }
+}
+impl std.iter.ExactSizeIterator for std.ops.Range[u16] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[u16] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
 }
 impl std.iter.DoubleEndedIterator for std.ops.Range[u16] {
     fn next_back(&mut self) -> Option[u16] {
@@ -1552,6 +1588,12 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u32] {
         Some(v)
     }
 }
+impl std.iter.ExactSizeIterator for std.ops.Range[u32] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
+}
+impl std.iter.ExactSizeIterator for std.ops.RangeInclusive[u32] {
+    fn len(&self) -> usize { if self.start <= self.end { ((self.end as i64) - (self.start as i64)) as usize + 1 } else { 0 } }
+}
 impl std.iter.DoubleEndedIterator for std.ops.Range[u32] {
     fn next_back(&mut self) -> Option[u32] {
         if self.start < self.end {
@@ -1736,6 +1778,9 @@ impl std.iter.Iterator for std.ops.RangeInclusive[u64] {
         }
         Some(v)
     }
+}
+impl std.iter.ExactSizeIterator for std.ops.Range[u64] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
 }
 impl std.iter.DoubleEndedIterator for std.ops.Range[u64] {
     fn next_back(&mut self) -> Option[u64] {
@@ -2106,6 +2151,9 @@ impl std.iter.Iterator for std.ops.RangeInclusive[usize] {
         }
         Some(v)
     }
+}
+impl std.iter.ExactSizeIterator for std.ops.Range[usize] {
+    fn len(&self) -> usize { if self.start < self.end { ((self.end as i128) - (self.start as i128)) as usize } else { 0 } }
 }
 impl std.iter.DoubleEndedIterator for std.ops.Range[usize] {
     fn next_back(&mut self) -> Option[usize] {

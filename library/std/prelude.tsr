@@ -13,7 +13,7 @@ pub use std.marker.{Copy, Send, Share}
 pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
-pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, FromIterator}
+pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
 pub use std.fmt.{Display, Debug}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr

@@ -3047,3 +3047,29 @@ impl[T: Ord] std.iter.FromIterator[T] for BinaryHeap[T] {
         h
     }
 }
+
+// ---- ExactSizeIterator（§13.7）----
+impl['a, T] std.iter.ExactSizeIterator for DequeIter['a, T] {
+    fn len(&self) -> usize { self.end - self.i }
+}
+impl['a, T] std.iter.ExactSizeIterator for DequeIterMut['a, T] {
+    fn len(&self) -> usize { std.iter.ExactSizeIterator.len(&self.first) + std.iter.ExactSizeIterator.len(&self.second) }
+}
+impl[T] std.iter.ExactSizeIterator for DequeIntoIter[T] {
+    fn len(&self) -> usize { self.d.len() }
+}
+impl[T] std.iter.ExactSizeIterator for DequeDrain[T] {
+    fn len(&self) -> usize { self.d.len() }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for BTreeIter['a, K, V] {
+    fn len(&self) -> usize { self.left }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for BTreeKeys['a, K, V] {
+    fn len(&self) -> usize { self.it.left }
+}
+impl['a, K, V] std.iter.ExactSizeIterator for BTreeValues['a, K, V] {
+    fn len(&self) -> usize { self.it.left }
+}
+impl[K: Ord, V] std.iter.ExactSizeIterator for BTreeIntoIter[K, V] {
+    fn len(&self) -> usize { self.m.len() }
+}
