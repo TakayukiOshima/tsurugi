@@ -1,0 +1,7 @@
+// expect: error E2001
+// 参照外しでそろわない型どうしは比較できない（§5.4.3）
+fn main() {
+    let a: Option[String] = None
+    let b: Option[&str] = None
+    let _ = a == b
+}

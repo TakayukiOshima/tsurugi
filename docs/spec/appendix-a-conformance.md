@@ -40,6 +40,7 @@
 | §4.7 | 長さの式の表示（定数の係数を前に・括弧） | ui/len_display |
 | §4.7 | 長さの式の不一致で宣言の型注釈を指す | ui/len_decl_label、len_no_solution |
 | §3.1・§9.3 | `@must_use` の警告（関数・型・トレイトのメソッド・理由の注記）と未知の属性の警告 | ui/must_use、unknown_attr |
+| §5.4.3 | 型の違う値の比較（`String == &str`、`Vec[T] == [N]T`、`Box[T] == T`、`&T == T`）と、そろわない型の E2001 | run/cmp_mixed_types、types/cmp_mixed_no_common |
 | §6.3 | `match` のガードは束縛への共有参照で評価し、真になってから値を移す | run/match_guard_by_ref、ownership/guard_fallback_uses_value_ok、guard_then_mutate_ok、guard_move_binding、guard_mutate_binding、guard_mut_ref_binding_write、guard_moved_then_used |
 | §5.5.3 | let チェーン（`if`・`while` の条件で let と条件を `&&` でつなぐ。値は続く条件が真になってから移す） | run/let_chains、patterns/let_chain_ok、let_chain_not_in_else、syntax/let_outside_cond、let_in_parens、ownership/let_chain_fallback_ok、let_chain_move_in_cond、let_chain_mutate_in_cond、let_chain_moved_after、let_chain_committed_before_next_let |
 | §7.4 | &mut を経由した書込みと変数の mut | ownership/write_through_mut_ref_field、write_through_shared_in_mut_ref、reassign_mut_ref_field_needs_mut |
