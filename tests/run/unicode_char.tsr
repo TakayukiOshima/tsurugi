@@ -1,0 +1,22 @@
+// 文字の性質と大文字・小文字の変換は Unicode に従う（§13.5）
+fn main() {
+    println("{} {} {} {} {}", 'é'.is_alphabetic(), '漢'.is_alphabetic(), 'ア'.is_alphabetic(), '1'.is_alphabetic(), '!'.is_alphabetic())
+    println("{} {} {} {}", '٣'.is_numeric(), 'Ⅻ'.is_numeric(), '½'.is_numeric(), 'x'.is_numeric())
+    println("{} {} {} {}", 'É'.is_uppercase(), 'é'.is_lowercase(), 'Ω'.is_uppercase(), '漢'.is_uppercase())
+    println("{} {} {}", '\u{3000}'.is_whitespace(), '\u{A0}'.is_whitespace(), 'a'.is_whitespace())
+    println("{} {}", 'é'.is_alphanumeric(), '½'.is_alphanumeric())
+    println("[{}] [{}] [{}] [{}]", 'ß'.to_uppercase(), 'é'.to_uppercase(), 'İ'.to_lowercase(), 'ǅ'.to_lowercase())
+    println("{}", 'ß'.to_uppercase().count())
+    println("{}", "Straße ÉLAN ǆ".to_uppercase())
+    println("{}", "ΟΔΟΣ ΣΑΣ Σ".to_lowercase())
+    println("{}", "ÀÉÎÕÜ İSTANBUL".to_lowercase())
+    println("[{}]", "\u{3000} 全角 空白\u{3000}".trim())
+    let v: Vec[&str] = "a\u{3000}b\u{2003}c  d".split_whitespace().collect()
+    println("{:?}", v)
+    let w: Vec[&str] = "a\u{3000}b\u{2003}c  d".split_whitespace().rev().collect()
+    println("{:?}", w)
+    println("{}", "Hello ÄÖ".to_ascii_uppercase())
+    let mut n = 0
+    for c in "Ｔｓｕｒｕｇｉ ﾂﾙｷﾞ".chars() { if c.is_alphabetic() { n += 1 } }
+    println("{}", n)
+}

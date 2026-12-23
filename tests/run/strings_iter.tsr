@@ -6,7 +6,7 @@ fn main() {
     for c in t.chars() {
         if c.is_alphabetic() { n += 1 }
     }
-    println("ascii letters: {}", n)
+    println("letters: {}", n)
     println("{}", t.to_uppercase())
     println("{:?}", "a,b,,c".split(",").to_vec())
     let total = (1..=10).fold(0, |acc: i32, x: i32| acc + x)
