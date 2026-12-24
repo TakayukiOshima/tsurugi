@@ -1,0 +1,38 @@
+// 反復子を作る関数（§13.7）と終わりのない範囲 a..（RangeFrom）
+fn main() {
+    let s: Vec[i32] = (0..10).step_by(3).zip(1..).map(|(a, b)| a * b).collect()
+    println("{:?}", s)
+    let e: Vec[(usize, char)] = (0usize..).zip("abc".chars()).collect()
+    println("{:?}", e)
+    println("{:?}", (5u8..).take(3).collect[Vec[u8]]())
+    println("{:?}", (1..).map(|x| x * x).take_while(|x| *x < 50).collect[Vec[i32]]())
+    println("{:?}", std.iter.repeat(7).take(3).collect[Vec[i32]]())
+    println("{:?}", std.iter.repeat_n(String.from("ab"), 2).collect[Vec[String]]())
+    println("{}", std.iter.repeat_n(1, 0).count())
+    let mut c = 0
+    println("{:?}", std.iter.repeat_with(|| { c += 1; c * 10 }).take(3).collect[Vec[i32]]())
+    let mut n = 0
+    let v: Vec[i32] = std.iter.from_fn(|| { n += 1; if n <= 3 { Some(n) } else { None } }).collect()
+    println("{:?}", v)
+    let p: Vec[u32] = std.iter.successors(Some(1u32), |x| x.checked_mul(10)).collect()
+    println("{} {:?}", p.len(), p.last())
+    println("{:?}", std.iter.once(4).chain(std.iter.empty()).chain(std.iter.once_with(|| 5)).collect[Vec[i32]]())
+    println("{} {:?}", std.iter.empty[String]().count(), std.iter.once(1).size_hint())
+    let words = Vec.from(["a", "b"])
+    let joined: Vec[String] = words.iter().zip(std.iter.repeat("!")).map(|(w, s)| format("{}{}", w, s)).collect()
+    println("{:?}", joined)
+    println("{:?}", std.iter.repeat_n('x', 3).rev().collect[String]())
+    // for 文：終わりのない範囲と、整数リテラルを含む zip
+    let mut s = 0
+    for i in 0.. {
+        if i > 3 { break }
+        s += i
+    }
+    println("{}", s)
+    for (i, c) in (1..).zip("ab".chars()) {
+        println("{} {}", i, c)
+    }
+    println("{}", (0..3).zip(1..4).map(|(a, b)| a * b).sum[i32]())
+    println("{:?}", (250u8..).take(5).collect[Vec[u8]]())
+    println("{:?}", (0..).size_hint())
+}

@@ -328,6 +328,16 @@ impl std.iter.Iterator for std.ops.RangeInclusive[{t}] {{
         Some(v)
     }}
 }}
+impl std.iter.Iterator for std.ops.RangeFrom[{t}] {{
+    type Item = {t}
+    fn size_hint(&self) -> (usize, Option[usize]) {{ (usize.MAX, None) }}
+    /// 終わりのない範囲 `a..`：型の最大値を越えて進めるとオーバーフローとして扱う（§4.2）
+    fn next(&mut self) -> Option[{t}] {{
+        let v = self.start
+        self.start = v + 1
+        Some(v)
+    }}
+}}
 {exact}impl std.iter.DoubleEndedIterator for std.ops.Range[{t}] {{
     fn next_back(&mut self) -> Option[{t}] {{
         if self.start < self.end {{

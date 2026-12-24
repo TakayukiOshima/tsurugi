@@ -1379,6 +1379,153 @@ pub struct Cloned['a, I, T]
 
 - `fn next_back(&mut self) -> Option[(A.Item, B.Item)]`
 
+```tsurugi
+pub fn empty[T]() -> Empty[T]
+```
+何も返さない反復子
+
+```tsurugi
+pub struct Empty[T]
+```
+
+**`impl[T] Iterator for Empty[T]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] DoubleEndedIterator for Empty[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] ExactSizeIterator for Empty[T]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub fn once[T](x: T) -> Once[T]
+```
+x を 1 回だけ返す反復子
+
+```tsurugi
+pub struct Once[T]
+```
+
+**`impl[T] Iterator for Once[T]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T] DoubleEndedIterator for Once[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T] ExactSizeIterator for Once[T]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub fn once_with[T, F: FnOnce() -> T](f: F) -> OnceWith[F]
+```
+f() の値を 1 回だけ返す反復子（f は最初に next を呼んだときに呼ぶ）
+
+```tsurugi
+pub struct OnceWith[F]
+```
+
+**`impl[T, F: FnOnce() -> T] Iterator for OnceWith[F]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub fn repeat[T: Clone](x: T) -> Repeat[T]
+```
+x の複製を限りなく返す反復子（`take(n)` などで止める）
+
+```tsurugi
+pub struct Repeat[T]
+```
+
+**`impl[T: Clone] Iterator for Repeat[T]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Clone] DoubleEndedIterator for Repeat[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+```tsurugi
+pub fn repeat_n[T: Clone](x: T, n: usize) -> RepeatN[T]
+```
+x を n 回返す反復子。最後の 1 回は複製せずに x そのものを返す
+
+```tsurugi
+pub struct RepeatN[T]
+```
+
+**`impl[T: Clone] Iterator for RepeatN[T]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+**`impl[T: Clone] DoubleEndedIterator for RepeatN[T]`**
+
+- `fn next_back(&mut self) -> Option[T]`
+
+**`impl[T: Clone] ExactSizeIterator for RepeatN[T]`**
+
+- `fn len(&self) -> usize`
+
+```tsurugi
+pub fn repeat_with[T, F: FnMut() -> T](f: F) -> RepeatWith[F]
+```
+f() の値を限りなく返す反復子
+
+```tsurugi
+pub struct RepeatWith[F]
+```
+
+**`impl[T, F: FnMut() -> T] Iterator for RepeatWith[F]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub fn from_fn[T, F: FnMut() -> Option[T]](f: F) -> FromFn[F]
+```
+f() が返す値を、f() が None を返すまで返す反復子（状態はクロージャが捕捉した変数に持つ）
+
+```tsurugi
+pub struct FromFn[F]
+```
+
+**`impl[T, F: FnMut() -> Option[T]] Iterator for FromFn[F]`**
+
+- `type Item = T`
+- `fn next(&mut self) -> Option[T]`
+
+```tsurugi
+pub fn successors[T, F: FnMut(&T) -> Option[T]](first: Option[T], f: F) -> Successors[T, F]
+```
+first から始めて、直前の値 x に対する f(&x) を次の値として返す反復子。値が None になったら終わる
+
+```tsurugi
+pub struct Successors[T, F]
+```
+
+**`impl[T, F: FnMut(&T) -> Option[T]] Iterator for Successors[T, F]`**
+
+- `type Item = T`
+- `fn size_hint(&self) -> (usize, Option[usize])`
+- `fn next(&mut self) -> Option[T]`
+
 ## `std.mem`
 
 メモリ操作
