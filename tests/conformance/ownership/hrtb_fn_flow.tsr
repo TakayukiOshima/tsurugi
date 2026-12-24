@@ -1,0 +1,13 @@
+// expect: error E3024
+// 関数のシグネチャで、許されていない引数（'y: 'x で長いもの）から戻り値を作りうる（§8.12.1）
+fn both[F: for['a, 'b] Fn(&'a str, &'b str) -> &'a str](f: F) -> String {
+    let a = String.from("left")
+    let r
+    {
+        let b = String.from("right")
+        r = f(a.as_str(), b.as_str())
+    }
+    r.to_string()
+}
+fn first['x, 'y: 'x](a: &'x str, b: &'y str) -> &'x str { if a.len() > 9 { a } else { b } }
+fn main() { println("{}", both(first)) }

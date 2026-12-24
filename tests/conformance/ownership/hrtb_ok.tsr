@@ -1,0 +1,16 @@
+// expect: ok
+// 許された引数からだけ戻り値を作る関数・クロージャ・'static を返すクロージャは渡せる（§8.12.1）
+fn both[F: for['a, 'b] Fn(&'a str, &'b str) -> &'a str](f: F) -> String {
+    let a = String.from("left")
+    let r
+    {
+        let b = String.from("right")
+        r = f(a.as_str(), b.as_str())
+    }
+    r.to_string()
+}
+fn fwd[G: for['x, 'y] Fn(&'x str, &'y str) -> &'x str](g: G) -> String { both(g) }
+fn main() { println("{} {} {}", fwd(|a, _b| a), both(|_a, _b| "static"), more()) }
+fn id[T](x: T) -> T { x }
+fn one[F: for['a] Fn(&'a str) -> &'a str](f: F) -> usize { f("abc").len() }
+fn more() -> usize { one(id) + one(|s| s.trim()) }

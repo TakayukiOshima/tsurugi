@@ -1003,7 +1003,7 @@ fn match_regions(pat: &Ty, actual: &Ty, out: &mut HashMap<u32, Region>) {
     match (pat.kind(), actual.kind()) {
         (TyKind::Ref(rp, _, a), TyKind::Ref(ra, _, b)) => {
             if let Region::Early(i) = rp {
-                if !matches!(ra, Region::Erased) {
+                if !matches!(ra, Region::Erased | Region::Late(_)) {
                     out.entry(*i).or_insert_with(|| ra.clone());
                 }
             }
@@ -1013,7 +1013,7 @@ fn match_regions(pat: &Ty, actual: &Ty, out: &mut HashMap<u32, Region>) {
             for (x, y) in s1.iter().zip(s2.iter()) {
                 match (x, y) {
                     (GenericArg::Ty(a), GenericArg::Ty(b)) => match_regions(a, b, out),
-                    (GenericArg::Region(Region::Early(i)), GenericArg::Region(r)) if !matches!(r, Region::Erased) => {
+                    (GenericArg::Region(Region::Early(i)), GenericArg::Region(r)) if !matches!(r, Region::Erased | Region::Late(_)) => {
                         out.entry(*i).or_insert_with(|| r.clone());
                     }
                     _ => {}

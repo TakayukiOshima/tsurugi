@@ -202,6 +202,9 @@ pub enum Region {
     Early(u32),
     /// 借用検査の領域変数
     Var(u32),
+    /// `for['a]` で束縛した高階のライフタイム（束縛の中の位置）。呼出しごとに選ばれる（§8.12.1）。
+    /// 型検査では消去したライフタイムと同じに扱い、借用検査では呼出しの引数と戻り値の関係だけに使う
+    Late(u32),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -1105,7 +1108,7 @@ pub fn const_lit(ty: &Ty, v: u64) -> Option<String> {
 
 fn write_substs(f: &mut fmt::Formatter<'_>, owner: DefId, s: &[GenericArg], names: &Show<'_>) -> fmt::Result {
     let shown: Vec<(usize, &GenericArg)> =
-        s.iter().enumerate().filter(|(_, a)| !matches!(a, GenericArg::Region(Region::Erased))).collect();
+        s.iter().enumerate().filter(|(_, a)| !matches!(a, GenericArg::Region(Region::Erased | Region::Late(_)))).collect();
     if shown.is_empty() {
         return Ok(());
     }
@@ -1132,7 +1135,7 @@ fn region_name(r: Region) -> String {
         Region::Static => "'static".into(),
         Region::Early(i) => format!("'{}", i),
         Region::Var(v) => format!("'?{}", v),
-        Region::Erased => "'_".into(),
+        Region::Erased | Region::Late(_) => "'_".into(),
     }
 }
 

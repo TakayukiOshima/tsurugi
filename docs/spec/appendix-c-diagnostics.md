@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：165 コード、196 種類のメッセージ。
+収録数：166 コード、197 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -196,6 +196,7 @@
 | E3022 | 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります | the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here |  |
 | E3023 | トレイトの実装のメソッドには `'b: 'a` のようなライフタイムの境界を書けません | a method in a trait implementation cannot declare lifetime bounds like `'b: 'a` |  |
 | E3023 | `'b: 'a` のようなライフタイムの境界は、型・トレイト・型の別名の定義には書けません | lifetime bounds like `'b: 'a` cannot be written on a type, trait or type alias definition |  |
+| E3024 | この関数・クロージャは引数 { $arg } から作った参照を返しうるが、高階のシグネチャはそれを許さない | this function or closure can return a reference made from argument { $arg }, which the higher-ranked signature does not allow | ✓ |
 
 ## コンパイル時評価（E4xxx）
 

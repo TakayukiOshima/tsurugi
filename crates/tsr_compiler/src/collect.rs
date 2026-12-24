@@ -89,6 +89,8 @@ impl Tcx {
         match lt {
             Some(id) if id.name == "static" => Region::Static,
             Some(id) if id.name == "_" => self.elided_region(span, elided),
+            // `for['a]` で束縛した名前（構文解析で `^位置` にしてある。§8.12.1）
+            Some(id) if id.name.starts_with('^') => Region::Late(id.name[1..].parse().unwrap_or(0)),
             Some(id) => match self.scope_param(scope, &id.name) {
                 Some(GenericArg::Region(r)) => r,
                 _ => {

@@ -532,6 +532,143 @@ thread_local! {
     static CLOSURE_DYN_STATIC: std::cell::RefCell<HashMap<(DefId, u32), Vec<(usize, usize)>>> = std::cell::RefCell::new(HashMap::new());
 }
 
+thread_local! {
+    /// クロージャ（本体の所有者, 式）の各引数について、本体が戻り値をその引数から作りうるか（§8.10）
+    static CLOSURE_FLOW: std::cell::RefCell<HashMap<(DefId, u32), Vec<bool>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// クロージャの本体が、各引数から戻り値を作りうるか（まだ検査していなければ診断を出さずに検査する）
+fn closure_flow(tcx: &Tcx, key: (DefId, u32)) -> Option<Vec<bool>> {
+    if let Some(v) = CLOSURE_FLOW.with(|m| m.borrow().get(&key).cloned()) {
+        return Some(v);
+    }
+    let b = tcx.mir_sub.get(&key).cloned()?;
+    run_checker(tcx, &b, true);
+    CLOSURE_FLOW.with(|m| m.borrow().get(&key).cloned())
+}
+
+/// 高階のシグネチャ（引数, 戻り値）で、戻り値に流れてよい引数の位置（§8.12.1）。
+/// 戻り値の領域がすべて `for` で束縛したもの（か 'static）のときに限り決まる。決まらなければ None（どの引数も流れてよい）
+pub fn late_mask(ins: &[Ty], out: &Ty) -> Option<Vec<bool>> {
+    // `for` で束縛したライフタイムを使うシグネチャに限る。戻り値に型引数・関連型など中身の分からない型があれば決めない
+    let has_late = |t: &Ty| {
+        let mut v = vec![];
+        crate::collect::collect_regions(t, &mut v);
+        v.iter().any(|r| matches!(r, Region::Late(_)))
+    };
+    if !has_late(out) && !ins.iter().any(has_late) {
+        return None;
+    }
+    let mut opaque = false;
+    out.walk(&mut |x| opaque |= matches!(x.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Infer(_) | TyKind::Error));
+    if opaque {
+        return None;
+    }
+    let mut rs = vec![];
+    crate::collect::collect_regions(out, &mut rs);
+    let mut late = vec![];
+    for r in rs {
+        match r {
+            Region::Late(i) => late.push(i),
+            Region::Static => {}
+            _ => return None,
+        }
+    }
+    Some(
+        ins.iter()
+            .map(|t| {
+                let mut v = vec![];
+                crate::collect::collect_regions(t, &mut v);
+                v.iter().any(|r| matches!(r, Region::Late(i) if late.contains(i)))
+            })
+            .collect(),
+    )
+}
+
+/// 高階のシグネチャで決まらない呼び出せる値が、各引数から戻り値を作りうるか：戻り値に参照も中身の分からない型も
+/// なければどの引数からも作らない。あればどの引数からも作りうるとみなす
+fn conservative_flow(ins: &[Ty], out: &Ty) -> Vec<bool> {
+    let mut rs = vec![];
+    crate::collect::collect_regions(out, &mut rs);
+    let mut opaque = false;
+    out.walk(&mut |x| opaque |= matches!(x.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Infer(_) | TyKind::Dyn(..) | TyKind::Error));
+    let any = opaque || rs.iter().any(|r| *r != Region::Static);
+    vec![any; ins.len()]
+}
+
+/// 関数 d が各引数から戻り値を作りうるか：戻り値に現れるライフタイム引数（`'a: 'b` で長いものも含める）か、
+/// 戻り値に現れる型引数（またはそれより長く生きる型引数）を含む引数は流れうる（§8.10）
+fn fn_def_flow(tcx: &Tcx, d: DefId) -> Vec<bool> {
+    let sig = tcx.fn_sig(d).clone();
+    let all = vec![true; sig.inputs.len()];
+    if tcx.all_generic_params(d).iter().any(|p| p.infer_from_body) {
+        return all;
+    }
+    let mut rs = vec![];
+    crate::collect::collect_regions(&sig.output, &mut rs);
+    let mut out_r: Vec<Region> = rs.into_iter().filter(|r| *r != Region::Static).collect();
+    if out_r.iter().any(|r| !matches!(r, Region::Early(_))) {
+        return all;
+    }
+    let mut out_p: Vec<u32> = vec![];
+    sig.output.walk(&mut |x| {
+        if let TyKind::Param(i, _) = x.kind() {
+            out_p.push(*i);
+        }
+    });
+    let preds = tcx.all_predicates(d);
+    loop {
+        let n = (out_r.len(), out_p.len());
+        for p in &preds {
+            match p {
+                Predicate::Outlives(a, b) if out_r.contains(b) && !out_r.contains(a) => out_r.push(*a),
+                Predicate::TypeOutlives(t, r) if out_r.contains(r) => t.walk(&mut |x| {
+                    if let TyKind::Param(i, _) = x.kind() {
+                        if !out_p.contains(i) {
+                            out_p.push(*i);
+                        }
+                    }
+                }),
+                _ => {}
+            }
+        }
+        if (out_r.len(), out_p.len()) == n {
+            break;
+        }
+    }
+    sig.inputs
+        .iter()
+        .map(|t| {
+            let mut v = vec![];
+            crate::collect::collect_regions(t, &mut v);
+            let mut hit = v.iter().any(|r| out_r.contains(r));
+            t.walk(&mut |x| {
+                if let TyKind::Param(i, _) = x.kind() {
+                    hit |= out_p.contains(i);
+                }
+            });
+            hit
+        })
+        .collect()
+}
+
+/// 参照・Box を外した中身
+fn peel_callable(t: &Ty, tcx: &Tcx) -> Ty {
+    let mut t = t.clone();
+    for _ in 0..8 {
+        let next = match t.kind() {
+            TyKind::Ref(_, _, i) => i.clone(),
+            TyKind::Adt(d, s) if Some(*d) == tcx.lang("Box") => match s.first() {
+                Some(GenericArg::Ty(i)) => i.clone(),
+                _ => break,
+            },
+            _ => break,
+        };
+        t = next;
+    }
+    t
+}
+
 /// 型に現れるトレイトオブジェクトのライフタイム境界（先行順）
 fn dyn_regions(t: &Ty) -> Vec<Region> {
     let mut v = vec![];
@@ -562,6 +699,10 @@ impl<'a> Checker<'a> {
         self.rcx.nvars - 1
     }
     fn outlives(&mut self, sup: Region, sub: Region) {
+        // 高階のライフタイムは呼出しごとに選ばれるので、ここでは制約を作らない
+        if matches!(sup, Region::Late(_)) || matches!(sub, Region::Late(_)) {
+            return;
+        }
         let (a, b) = (self.rvar(sup), self.rvar(sub));
         if a != b {
             self.rcx.constraints.push((a, b));
@@ -575,22 +716,31 @@ impl<'a> Checker<'a> {
                 // 普遍領域に対応付ける
                 self.universal_params.iter().position(|x| *x == Some(i)).map(|x| x as u32).unwrap_or(0)
             }
-            Region::Erased => 0,
+            Region::Erased | Region::Late(_) => 0,
         }
     }
 
     fn renumber(&mut self, t: &Ty) -> Ty {
-        struct R<'b, 'c>(&'b mut Checker<'c>);
+        // 関数ポインタ型・dyn の中の高階のライフタイム（束縛の中）はそのまま残す（戻り値に流れる引数を決めるのに使う。§8.12.1）
+        struct R<'b, 'c>(&'b mut Checker<'c>, u32);
         impl TyFolder for R<'_, '_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                let binder = matches!(t.kind(), TyKind::FnPtr(_) | TyKind::Dyn(..));
+                self.1 += binder as u32;
+                let r = self.super_fold_ty(t);
+                self.1 -= binder as u32;
+                r
+            }
             fn fold_region(&mut self, r: Region) -> Region {
                 match r {
-                    Region::Erased => Region::Var(self.0.new_var()),
+                    Region::Late(_) if self.1 > 0 => r,
+                    Region::Erased | Region::Late(_) => Region::Var(self.0.new_var()),
                     Region::Early(i) => Region::Var(self.0.rvar(Region::Early(i))),
                     x => x,
                 }
             }
         }
-        R(self).fold_ty(t)
+        R(self, 0).fold_ty(t)
     }
 
     /// a の値を b の場所に置く：a の領域は b の領域より長く生存する（共変）
@@ -794,6 +944,111 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// 高階のライフタイムを持つ呼出し先（`F: for['a] Fn(&'a T) -> &'a U`・`for['a] fn(…)`・`dyn for['a] Fn(…)`）について、
+    /// 戻り値に流れうる引数の位置を求める（§8.12.1）。決められなければ None（すべての引数が流れるとみなす）。
+    /// 渡す側で、渡す値がこの関係を守ることを検査している（check_callable_flow）
+    fn late_flow(&self, func: &Operand, nargs: usize) -> Option<Vec<bool>> {
+        let t = match func {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty_r(p),
+            Operand::Const(_) => return None,
+        };
+        let m = self.required_mask(&t)?;
+        (m.len() == nargs).then_some(m)
+    }
+
+    /// 呼び出せる値の型が求める関係：戻り値に流れてよい引数の位置。何も求めなければ None
+    fn required_mask(&self, t: &Ty) -> Option<Vec<bool>> {
+        let t = peel_callable(t, self.tcx);
+        match t.kind() {
+            TyKind::FnPtr(sig) => late_mask(&sig.inputs, &sig.output),
+            TyKind::Dyn(d, ds, ..) => {
+                self.tcx.fn_trait_kind(*d)?;
+                let (i, o) = self.tcx.dyn_fn_sig(ds);
+                late_mask(&i, &o)
+            }
+            TyKind::Param(..) => {
+                let pr = self.env.preds.iter().find(|p| self.tcx.fn_trait_kind(p.def).is_some() && p.self_ty() == t)?;
+                let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (pr.substs.get(1), pr.substs.get(2)) else { return None };
+                let TyKind::Tuple(ins) = a.kind() else { return None };
+                late_mask(ins, r)
+            }
+            _ => None,
+        }
+    }
+
+    /// 呼び出せる値が実際にどの引数から戻り値を作りうるか（分からない種類の値なら None）
+    fn actual_flow(&self, op: Option<&Operand>, t: &Ty) -> Option<Vec<bool>> {
+        if let Some(Operand::Const(c)) = op {
+            if let ConstKind::Closure(d, e, _) = &c.kind {
+                return closure_flow(self.tcx, (*d, *e));
+            }
+        }
+        let t = peel_callable(t, self.tcx);
+        match t.kind() {
+            TyKind::Closure(d, e, _) => closure_flow(self.tcx, (*d, *e)),
+            TyKind::FnDef(g, _) if matches!(self.tcx.def(*g).kind, DefKind::Fn | DefKind::AssocFn) => Some(fn_def_flow(self.tcx, *g)),
+            TyKind::FnPtr(sig) => Some(late_mask(&sig.inputs, &sig.output).unwrap_or_else(|| conservative_flow(&sig.inputs, &sig.output))),
+            TyKind::Dyn(..) | TyKind::Param(..) => {
+                let (ins, out) = match t.kind() {
+                    TyKind::Dyn(d, ds, ..) => {
+                        self.tcx.fn_trait_kind(*d)?;
+                        self.tcx.dyn_fn_sig(ds)
+                    }
+                    _ => {
+                        let pr = self.env.preds.iter().find(|p| self.tcx.fn_trait_kind(p.def).is_some() && p.self_ty() == t)?;
+                        let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (pr.substs.get(1), pr.substs.get(2)) else { return None };
+                        let TyKind::Tuple(v) = a.kind() else { return None };
+                        (v.clone(), r.clone())
+                    }
+                };
+                Some(late_mask(&ins, &out).unwrap_or_else(|| conservative_flow(&ins, &out)))
+            }
+            _ => None,
+        }
+    }
+
+    /// 型 src の値（op）を、高階のシグネチャ（mask）を求める場所に置く：戻り値を作ってよくない引数から作りうるならエラー（E3024。§8.12.1）
+    fn check_flow_into(&mut self, op: Option<&Operand>, src: &Ty, mask: &[bool], span: Span) {
+        let Some(actual) = self.actual_flow(op, src) else { return };
+        if actual.len() != mask.len() {
+            return;
+        }
+        if let Some(k) = (0..mask.len()).find(|&k| actual[k] && !mask[k]) {
+            let d = Diagnostic::error("E3024", "borrowck-hrtb-flow").arg("arg", (k + 1).to_string()).span(span).note("borrowck-hrtb-flow.note");
+            self.err(d, "E3024");
+        }
+    }
+
+    /// 値を型 dst の場所に置くときの検査（関数ポインタ・dyn Fn の高階のシグネチャ）
+    fn check_callable_flow(&mut self, op: Option<&Operand>, src: &Ty, dst: &Ty, span: Span) {
+        if let Some(m) = self.required_mask(dst) {
+            if !matches!(peel_callable(dst, self.tcx).kind(), TyKind::Param(..)) {
+                self.check_flow_into(op, src, &m, span);
+            }
+        }
+    }
+
+    /// 戻り値の型に現れる領域を変数として集める（`'static`・名前付きライフタイムも普遍領域として含める）
+    fn out_regions(&self, t: &Ty) -> Vec<u32> {
+        let mut v = vec![];
+        crate::collect::collect_regions(t, &mut v);
+        v.into_iter().filter(|r| !matches!(r, Region::Erased | Region::Late(_))).map(|r| self.rvar(r)).collect()
+    }
+
+    /// 結果の領域 o が入力の領域 i で作られうる：i は o より長く生きる
+    fn flow_into_outputs(&mut self, ins: &[u32], outs: &[u32]) {
+        for &o in outs {
+            for &i in ins {
+                if i != o {
+                    self.rcx.constraints.push((i, o));
+                    if o == 0 {
+                        self.static_bound.insert(i);
+                    }
+                }
+            }
+        }
+    }
+
     fn regions_of(t: &Ty, out: &mut Vec<u32>) {
         let mut v = vec![];
         crate::collect::collect_regions(t, &mut v);
@@ -918,6 +1173,10 @@ impl<'a> Checker<'a> {
             self.rvalue_constraints(rv, &h, loc, span);
             self.relate(&h, dest_ty, false, 0);
             return;
+        }
+        if let Rvalue::Use(o) | Rvalue::Cast(_, o, _) = rv {
+            let t = self.operand_ty_r(o);
+            self.check_callable_flow(Some(o), &t, dest_ty, span);
         }
         match rv {
             Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
@@ -1105,7 +1364,22 @@ impl<'a> Checker<'a> {
                 for (a, formal) in args.iter().zip(sig.inputs.iter()) {
                     let f = self.tcx.normalize_concrete_env(&subst(formal, &s), &self.env);
                     let at = self.operand_ty_r(a);
+                    self.check_callable_flow(Some(a), &at, &f, span);
                     self.relate(&at, &f, false, 0);
+                }
+                // 型引数に課した高階の Fn 境界（`F: for['a, 'b] Fn(&'a T, &'b U) -> &'a V`）を、渡した型が守るか（§8.12.1）
+                for p in self.tcx.all_predicates(d) {
+                    let Predicate::Trait(tr) = p else { continue };
+                    if self.tcx.fn_trait_kind(tr.def).is_none() {
+                        continue;
+                    }
+                    let (Some(GenericArg::Ty(a)), Some(GenericArg::Ty(r))) = (tr.substs.get(1), tr.substs.get(2)) else { continue };
+                    let TyKind::Tuple(ins) = a.kind() else { continue };
+                    let Some(m) = late_mask(ins, r) else { continue };
+                    let self_ty = subst(&tr.self_ty(), &s);
+                    // 引数として渡した値（クロージャの定数など）を探す
+                    let op = args.iter().zip(sig.inputs.iter()).find(|(_, f)| **f == tr.self_ty()).map(|(a, _)| a.clone());
+                    self.check_flow_into(op.as_ref(), &self_ty, &m, span);
                 }
                 let out = self.tcx.normalize_concrete_env(&subst(&sig.output, &s), &self.env);
                 self.relate(&out, &dest_ty, false, 0);
@@ -1169,15 +1443,8 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if !cap_rs.is_empty() {
-                    let mut outs = vec![];
-                    Self::regions_of(&dest_ty, &mut outs);
-                    for o in outs {
-                        for i in &cap_rs {
-                            if *i != o {
-                                self.rcx.constraints.push((*i, o));
-                            }
-                        }
-                    }
+                    let outs = self.out_regions(&dest_ty);
+                    self.flow_into_outputs(&cap_rs, &outs);
                 }
                 // 推論されたシグネチャの関係（7.5）
                 if let Some(p) = params.iter().find(|p| p.infer_from_body) {
@@ -1195,22 +1462,25 @@ impl<'a> Checker<'a> {
                 // 関数ポインタ・クロージャ・Fn 境界を持つ値：戻り値の参照はすべての引数の参照と、
                 // 呼び出す値（クロージャが捕捉した参照）に紐づくとみなす
                 let mut ins = vec![];
-                if !matches!(ft.kind(), TyKind::FnPtr(_)) {
-                    Self::regions_of(&ft, &mut ins);
+                // `Fn.call(&self, …)` の `&self` の借用は戻り値（`Self.Output` はその領域を名指せない）に流れないので、
+                // 呼び出す値への参照なら外側の領域を除き、指す先（クロージャが捕捉した参照など）だけを使う（§8.10）
+                let callee = match ft.kind() {
+                    TyKind::Ref(_, _, inner) => inner.clone(),
+                    _ => ft.clone(),
+                };
+                if !matches!(callee.kind(), TyKind::FnPtr(_)) {
+                    Self::regions_of(&callee, &mut ins);
                 }
-                for a in args {
+                let flow = self.late_flow(func, args.len());
+                for (k, a) in args.iter().enumerate() {
+                    if flow.as_ref().is_some_and(|m| !m[k]) {
+                        continue;
+                    }
                     let t = self.operand_ty_r(a);
                     Self::regions_of(&t, &mut ins);
                 }
-                let mut outs = vec![];
-                Self::regions_of(&dest_ty, &mut outs);
-                for o in outs {
-                    for i in &ins {
-                        if *i != o {
-                            self.rcx.constraints.push((*i, o));
-                        }
-                    }
-                }
+                let outs = self.out_regions(&dest_ty);
+                self.flow_into_outputs(&ins, &outs);
             }
             _ => {}
         }
@@ -1470,16 +1740,26 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
     }
     // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
     let mut closure_rels: Vec<(u32, u32)> = vec![];
+    // クロージャの各引数の領域（普遍領域）と戻り値の領域：本体が実際にどの引数から戻り値を作るかを求める（§8.10）
+    let mut param_rs: Vec<Vec<u32>> = vec![];
+    let mut ret_rs: Vec<u32> = vec![];
     let mut env_region: Option<u32> = None;
     let mut scope_envs: HashSet<u32> = HashSet::new();
     let mut env_dyn: HashMap<u32, (usize, usize)> = HashMap::new();
     let closure_sig_tys: Option<(Vec<Ty>, Ty)> = if let BodyKind::Closure(_) = body.kind {
         let mut fold_u = |t: &Ty, ck: &mut Checker| -> (Ty, Vec<u32>) {
-            struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>);
+            struct U<'b, 'c>(&'b mut Checker<'c>, Vec<u32>, u32);
             impl TyFolder for U<'_, '_> {
+                fn fold_ty(&mut self, t: &Ty) -> Ty {
+                    let binder = matches!(t.kind(), TyKind::FnPtr(_) | TyKind::Dyn(..));
+                    self.2 += binder as u32;
+                    let r = self.super_fold_ty(t);
+                    self.2 -= binder as u32;
+                    r
+                }
                 fn fold_region(&mut self, r: Region) -> Region {
-                    // 'static はそのまま（`Box[dyn Tr]` の既定の 'static など）
-                    if r == Region::Static {
+                    // 'static はそのまま（`Box[dyn Tr]` の既定の 'static など）。束縛の中の高階のライフタイムも残す
+                    if r == Region::Static || (matches!(r, Region::Late(_)) && self.2 > 0) {
                         return r;
                     }
                     let v = self.0.rcx.nvars;
@@ -1490,7 +1770,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                     Region::Var(v)
                 }
             }
-            let mut u = U(ck, vec![]);
+            let mut u = U(ck, vec![], 0);
             let r = u.fold_ty(t);
             let vs = u.1;
             (r, vs)
@@ -1503,6 +1783,9 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         let mut in_rs = vec![];
         for a in body.args() {
             let (t, mut rs) = fold_u(&body.locals[a as usize].ty, &mut ck);
+            if !(has_env && a == 1) {
+                param_rs.push(rs.clone());
+            }
             // 環境への参照（&self に当たる）の領域は戻り値に紐づけない：戻り値は捕捉した参照の先は指せるが、
             // 値で捕捉した変数（環境そのもの）は指せない。環境は呼出しの後に解放されうる
             if has_env && a == 1 {
@@ -1616,6 +1899,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
             }
         }
         let (out, out_rs) = fold_u(&body.locals[0].ty, &mut ck);
+        ret_rs = out_rs.clone();
         for o in &out_rs {
             for i in &in_rs {
                 closure_rels.push((*i, *o));
@@ -1647,6 +1931,10 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         ck.rcx.liveness_pts.push(vec![]);
     }
     let (pts, ends) = ck.solve();
+    if let BodyKind::Closure(e) = body.kind {
+        let flow: Vec<bool> = param_rs.iter().map(|rs| rs.iter().any(|i| ret_rs.iter().any(|o| ends[*i as usize].contains(*o as usize)))).collect();
+        CLOSURE_FLOW.with(|m| m.borrow_mut().insert((owner, e), flow));
+    }
     if std::env::var("TSR_DEBUG_BCK").ok().as_deref() == Some(tcx.def(owner).name.as_str()) && !quiet {
         eprintln!("=== borrowck {} ===\n{}", tcx.def_path(owner), body.dump());
         for (i, t) in ck.local_tys.iter().enumerate() {

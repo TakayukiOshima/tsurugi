@@ -1,0 +1,35 @@
+// 高階トレイト境界 for['a]：境界・where 節・dyn・関数ポインタ型（§8.12.1）
+fn pick[F](f: F) -> usize where F: for['a] Fn(&'a str) -> &'a str {
+    let s = String.from("x y")
+    f(s.as_str()).len()
+}
+fn both[F: for['a, 'b] Fn(&'a str, &'b str) -> &'a str](f: F) -> String {
+    let a = String.from("left")
+    let r
+    {
+        let b = String.from("right")
+        r = f(a.as_str(), b.as_str())
+    }
+    r.to_string()
+}
+fn call_ptr(f: for['a] fn(&'a []i32) -> Option[&'a i32]) -> i32 {
+    let v = Vec.from([4, 5, 6])
+    *f(v.as_slice()).unwrap()
+}
+fn dyn_call(f: &dyn for['a] Fn(&'a String) -> &'a str) -> usize {
+    let s = String.from("hello")
+    f(&s).len()
+}
+fn w[F]() -> bool where for['a] F: Fn(&'a i32) -> bool { true }
+fn first_word(s: &str) -> &str { s.split(' ').next().unwrap() }
+// Fn 境界を持つ値の呼出しの戻り値は、呼び出す値の借用ではなく引数の借用に紐づく
+fn via[F: Fn(&str) -> &str](f: F, s: &String) -> &str { f(s.as_str()) }
+fn main() {
+    let owned = String.from("  padded  ")
+    println("[{}]", via(|x| x.trim(), &owned))
+    println("{} {}", pick(first_word), pick(|s| s.trim()))
+    println("{}", both(|a, _b| a))
+    println("{}", call_ptr(|s| s.last()))
+    println("{}", dyn_call(&|s| s.as_str()))
+    println("{}", w[fn(&i32) -> bool]())
+}

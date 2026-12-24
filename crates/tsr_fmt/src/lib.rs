@@ -126,8 +126,10 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
                 let in_use_group = (p == K::LBrace && use_group) || (k == K::RBrace && use_group);
                 // クロージャの引数リスト |x: T| の内側には空白を入れない
                 let closure_inner = (p == K::Pipe && closure_open_just) || (k == K::Pipe && in_closure);
+                // 高階の束縛 `for['a]`：`for` と `[` の間に空白を入れない（`for [a, b] in …` のパターンとは次の字句で区別する）
+                let for_binder = p == K::KwFor && k == K::LBracket && line.get(i + 1).map(|x| x.kind == K::Lifetime).unwrap_or(false);
                 if type_prefix_close && matches!(k, K::Ident | K::KwSelfType | K::Amp | K::Star | K::LBracket | K::LParen | K::KwFn) {
-                } else if in_use_group || closure_inner {
+                } else if in_use_group || closure_inner || for_binder {
                 } else if p == K::RBracket && last_bracket_impl {
                     s.push(' ');
                 } else if needs_space(p, k, prev_prev) {
@@ -151,7 +153,8 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
             if k == K::LBracket {
                 let next_close = line.get(i + 1).map(|x| x.kind == K::RBracket).unwrap_or(false);
                 let after_operand = prev.map(|p| is_operand_end(p) && p != K::Lifetime).unwrap_or(false);
-                bracket_kinds.push(if prev == Some(K::KwImpl) { 2 } else if next_close || !after_operand { 1 } else { 0 });
+                let for_binder = prev == Some(K::KwFor) && line.get(i + 1).map(|x| x.kind == K::Lifetime).unwrap_or(false);
+                bracket_kinds.push(if prev == Some(K::KwImpl) || for_binder { 2 } else if next_close || !after_operand { 1 } else { 0 });
             }
             if k == K::RBracket {
                 let kind = bracket_kinds.pop().unwrap_or(0);

@@ -1,0 +1,4 @@
+// expect: error E3003
+// Fn 境界を持つ値の呼出しの戻り値をそのまま 'static として返せない（§7.8）
+fn keep[F: Fn(&String) -> &str](f: F) -> &'static str { let s = String.from("ab"); f(&s) }
+fn main() {}

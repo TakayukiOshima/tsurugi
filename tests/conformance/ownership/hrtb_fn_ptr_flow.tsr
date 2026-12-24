@@ -1,0 +1,8 @@
+// expect: error E3024
+// 省略したライフタイムの関数ポインタは、どの引数からも戻り値を作りうるとみなす（§8.12.1）
+fn pick(a: &str, b: &str) -> &str { if a.len() > b.len() { a } else { b } }
+fn main() {
+    let p: fn(&str, &str) -> &str = pick
+    let q: for['a, 'b] fn(&'a str, &'b str) -> &'a str = p
+    println("{}", q("x", "yy"))
+}
