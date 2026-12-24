@@ -832,6 +832,7 @@ pub struct Iter['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for Iter['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a T
     fn next(&mut self) -> Option[&'a T] {
         if self.i < self.end {
@@ -852,6 +853,7 @@ pub struct IterMut['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for IterMut['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a mut T
     fn next(&mut self) -> Option[&'a mut T] {
         if self.i < self.len {
@@ -900,6 +902,7 @@ pub struct Windows['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for Windows['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a []T
     fn next(&mut self) -> Option[&'a []T] {
         if self.i >= self.end { return None }
@@ -928,6 +931,7 @@ pub struct Chunks['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for Chunks['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a []T
     fn next(&mut self) -> Option[&'a []T] {
         if self.i >= self.end { return None }
@@ -1034,6 +1038,7 @@ impl['a, T] ChunksExact['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for ChunksExact['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a []T
     fn next(&mut self) -> Option[&'a []T] {
         if self.i >= self.end { return None }
@@ -1091,6 +1096,7 @@ pub struct ChunksMut['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for ChunksMut['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a mut []T
     fn next(&mut self) -> Option[&'a mut []T] {
         let s = match self.rest.take() {
@@ -1134,6 +1140,7 @@ impl['a, T] ChunksExactMut['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for ChunksExactMut['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a mut []T
     fn next(&mut self) -> Option[&'a mut []T] {
         let s = self.rest.take()?

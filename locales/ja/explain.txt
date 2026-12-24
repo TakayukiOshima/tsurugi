@@ -252,3 +252,11 @@ static はプログラムの実行時に存在する変数です。コンパイ�
     loop { 'a: { continue 'a } }
 正しい：
     'l: loop { 'a: { continue 'l } }
+
+## E2088
+実装の関連型は、トレイトがその関連型に宣言した境界を満たさなければなりません（§8.4）。たとえば `IntoIterator` は
+`type IntoIter: Iterator[Item = Self.Item]` と宣言しているので、`IntoIter` は要素が `Item` の反復子でなければなりません。
+誤り：
+    impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[u8]; … }
+正しい：
+    impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[i32]; … }

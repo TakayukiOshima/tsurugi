@@ -177,3 +177,7 @@ typeck-param-default-order = 既定値のない型引数 `{ $name }` は、既�
 # ラベル付きブロック（§5.6.1）
 typeck-unlabeled-in-labeled-block = ラベル付きブロックの直下ではラベルのない `{ $kw }` を使えません。抜けるループかブロックのラベルを書いてください
 typeck-continue-labeled-block = `continue '{ $name }` はラベル付きブロックを対象にできません。continue できるのはループだけです
+
+# 関連型の境界（§8.4）
+typeck-assoc-bound-unmet = 関連型 `{ $name }` = `{ $ty }` は、トレイトが求める `{ $bound }` を実装していません
+typeck-assoc-bound-proj = 関連型 `{ $name }` がトレイトの境界を満たしません: その `{ $assoc }` は `{ $expected }` でなければなりませんが `{ $found }` です

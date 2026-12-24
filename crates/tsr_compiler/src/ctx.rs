@@ -417,6 +417,9 @@ pub struct Tcx {
     pub fn_sigs: HashMap<DefId, FnSig>,
     /// 戻り値の位置の `impl Trait`：(関数, 番号) → 境界（§8.13）
     pub opaques: HashMap<(DefId, u32), OpaqueDef>,
+    /// トレイトの関連型の境界 `type IntoIter: Iterator[Item = Self.Item]`：関連型 → 述語
+    /// （主語は `Self.IntoIter` の射影、トレイトの代入は恒等。§8.4）
+    pub assoc_bounds: HashMap<DefId, Vec<Predicate>>,
     pub adts: HashMap<DefId, Rc<AdtDef>>,
     pub traits: HashMap<DefId, TraitData>,
     pub impls: HashMap<DefId, ImplData>,
@@ -472,6 +475,7 @@ impl Tcx {
             predicates: HashMap::new(),
             fn_sigs: HashMap::new(),
             opaques: HashMap::new(),
+            assoc_bounds: HashMap::new(),
             adts: HashMap::new(),
             traits: HashMap::new(),
             impls: HashMap::new(),

@@ -5,6 +5,9 @@ pub trait Iterator {
     type Item
     fn next(&mut self) -> Option[Self.Item]
 
+    /// 残りの要素数の (下限, 上限)。上限が分からなければ None。
+    /// 既定は (0, None)。正しい値を返すのは実装の責任だが、誤っていても安全性は損なわれない（§13.7）
+    fn size_hint(&self) -> (usize, Option[usize]) { (0, None) }
     fn count(mut self) -> usize {
         let mut n = 0usize
         loop {
@@ -435,6 +438,7 @@ pub trait Iterator {
 
 /// 反復子の可変参照も反復子（`by_ref`、`for x in &mut it`）
 impl['a, I: Iterator] Iterator for &'a mut I {
+    fn size_hint(&self) -> (usize, Option[usize]) { (**self).size_hint() }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] { (**self).next() }
 }
@@ -454,6 +458,19 @@ pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option[Self.Item]
     /// 逆順に返す反復子
     fn rev(self) -> Rev[Self] { Rev { it: self } }
+    /// 末尾から探して、最初に f が真になる要素の（先頭からの）位置
+    fn rposition[P: FnMut(Self.Item) -> bool](&mut self, mut f: P) -> Option[usize] where Self: ExactSizeIterator {
+        let mut i = self.len()
+        loop {
+            match self.next_back() {
+                Some(x) => {
+                    i -= 1
+                    if f(x) { return Some(i) }
+                }
+                None => return None
+            }
+        }
+    }
     /// 末尾から n 個飛ばした要素
     fn nth_back(&mut self, n: usize) -> Option[Self.Item] {
         let mut i = 0usize
@@ -513,7 +530,8 @@ pub trait Product[A] {
 @lang("IntoIterator")
 pub trait IntoIterator {
     type Item
-    type IntoIter
+    /// 反復子。要素の型は Item（§8.4）
+    type IntoIter: Iterator[Item = Self.Item]
     fn into_iter(self) -> Self.IntoIter
 }
 
@@ -530,6 +548,7 @@ pub struct Enumerate[I] {
     i: usize
 }
 impl[I: Iterator] Iterator for Enumerate[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = (usize, I.Item)
     fn next(&mut self) -> Option[(usize, I.Item)] {
         match self.it.next() {
@@ -549,6 +568,11 @@ pub struct Take[I] {
     n: usize
 }
 impl[I: Iterator] Iterator for Take[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let (lo, hi) = self.it.size_hint()
+        let lo = if lo < self.n { lo } else { self.n }
+        match hi { Some(h) => (lo, Some(if h < self.n { h } else { self.n })), None => (lo, Some(self.n)) }
+    }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         if self.n == 0 { return None }
@@ -563,6 +587,11 @@ pub struct Skip[I] {
     n: usize
 }
 impl[I: Iterator] Iterator for Skip[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let (lo, hi) = self.it.size_hint()
+        let sub = |x: usize| if x > self.n { x - self.n } else { 0 }
+        (sub(lo), hi.map(sub))
+    }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         while self.n > 0 {
@@ -583,6 +612,11 @@ pub struct StepBy[I] {
     first: bool
 }
 impl[I: Iterator] Iterator for StepBy[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let f = |n: usize| if self.first { if n == 0 { 0 } else { 1 + (n - 1) / self.step } } else { n / self.step }
+        let (lo, hi) = self.it.size_hint()
+        (f(lo), hi.map(f))
+    }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         if self.first {
@@ -599,6 +633,17 @@ pub struct Zip[A, B] {
     b: B
 }
 impl[A: Iterator, B: Iterator] Iterator for Zip[A, B] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let (alo, ahi) = self.a.size_hint()
+        let (blo, bhi) = self.b.size_hint()
+        let lo = if alo < blo { alo } else { blo }
+        let hi = match (ahi, bhi) {
+            (Some(x), Some(y)) => Some(if x < y { x } else { y })
+            (Some(x), None) => Some(x)
+            (None, y) => y
+        }
+        (lo, hi)
+    }
     type Item = (A.Item, B.Item)
     fn next(&mut self) -> Option[(A.Item, B.Item)] {
         match self.a.next() {
@@ -616,6 +661,7 @@ pub struct Map[I, F] {
     f: F
 }
 impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = B
     fn next(&mut self) -> Option[B] {
         match self.it.next() {
@@ -630,6 +676,7 @@ pub struct Filter[I, P] {
     p: P
 }
 impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         loop {
@@ -667,6 +714,7 @@ pub struct Rev[I] {
     it: I
 }
 impl[I: DoubleEndedIterator] Iterator for Rev[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] { self.it.next_back() }
 }
@@ -681,6 +729,13 @@ pub struct Chain[A, B] {
     b: Option[B]
 }
 impl[A: Iterator, B: Iterator[Item = A.Item]] Iterator for Chain[A, B] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let (alo, ahi) = match &self.a { Some(a) => a.size_hint(), None => (0, Some(0)) }
+        let (blo, bhi) = match &self.b { Some(b) => b.size_hint(), None => (0, Some(0)) }
+        let lo = alo.saturating_add(blo)
+        let hi = match (ahi, bhi) { (Some(x), Some(y)) => x.checked_add(y), _ => None }
+        (lo, hi)
+    }
     type Item = A.Item
     fn next(&mut self) -> Option[A.Item] {
         match &mut self.a {
@@ -716,8 +771,11 @@ impl[A: DoubleEndedIterator, B: DoubleEndedIterator[Item = A.Item]] DoubleEndedI
 
 impl[T] FromIterator[T] for Vec[T] {
     fn from_iter[I: IntoIterator[Item = T]](items: I) -> Vec[T] {
-        let mut v = Vec.new()
-        for x in items { v.push(x) }
+        // 下限の数だけ先に確保する
+        let it = items.into_iter()
+        let (lo, _) = it.size_hint()
+        let mut v = Vec.with_capacity(lo)
+        for x in it { v.push(x) }
         v
     }
 }
@@ -757,6 +815,7 @@ pub struct FilterMap[I, F] {
     f: F
 }
 impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for FilterMap[I, F] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = B
     fn next(&mut self) -> Option[B] {
         loop {
@@ -919,6 +978,7 @@ pub struct TakeWhile[I, P] {
     done: bool
 }
 impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         if self.done { return None }
@@ -943,6 +1003,7 @@ pub struct SkipWhile[I, P] {
     started: bool
 }
 impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for SkipWhile[I, P] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         if self.started { return self.it.next() }
@@ -1020,6 +1081,11 @@ impl[I: Iterator] Peekable[I] where I.Item: std.cmp.Eq {
     }
 }
 impl[I: Iterator] Iterator for Peekable[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let extra = match &self.peeked { Some(Some(_)) => 1usize, Some(None) => return (0, Some(0)), None => 0 }
+        let (lo, hi) = self.it.size_hint()
+        (lo.saturating_add(extra), match hi { Some(h) => h.checked_add(extra), None => None })
+    }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         match self.peeked.take() {
@@ -1067,6 +1133,7 @@ pub struct Scan[I, St, F] {
     f: F
 }
 impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Scan[I, St, F] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = B
     fn next(&mut self) -> Option[B] {
         match self.it.next() {
@@ -1082,6 +1149,7 @@ pub struct Inspect[I, F] {
     f: F
 }
 impl[I: Iterator, F: FnMut(&I.Item)] Iterator for Inspect[I, F] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         match self.it.next() {
@@ -1112,6 +1180,7 @@ pub struct MapWhile[I, F] {
     done: bool
 }
 impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for MapWhile[I, F] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let (_, hi) = self.it.size_hint(); (0, hi) }
     type Item = B
     fn next(&mut self) -> Option[B] {
         if self.done { return None }
@@ -1134,6 +1203,7 @@ pub struct Fuse[I] {
     it: Option[I]
 }
 impl[I: Iterator] Iterator for Fuse[I] {
+    fn size_hint(&self) -> (usize, Option[usize]) { match &self.it { Some(i) => i.size_hint(), None => (0, Some(0)) } }
     type Item = I.Item
     fn next(&mut self) -> Option[I.Item] {
         let r = match &mut self.it {
@@ -1181,6 +1251,7 @@ pub struct Copied['a, I, T] {
     _t: [0]&'a T
 }
 impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = T
     fn next(&mut self) -> Option[T] {
         match self.it.next() {
@@ -1205,6 +1276,7 @@ pub struct Cloned['a, I, T] {
     _t: [0]&'a T
 }
 impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { self.it.size_hint() }
     type Item = T
     fn next(&mut self) -> Option[T] {
         match self.it.next() {

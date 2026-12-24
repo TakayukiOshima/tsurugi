@@ -48,6 +48,20 @@ impl[T] Option[T] {
             None => None
         }
     }
+    /// Some(v) なら Some(&*v)（`Option[String]` → `Option[&str]` など）
+    pub fn as_deref(&self) -> Option[&T.Target] where T: std.ops.Deref {
+        match self {
+            Some(v) => Some(v.deref())
+            None => None
+        }
+    }
+    /// Some(v) なら Some(&mut *v)
+    pub fn as_deref_mut(&mut self) -> Option[&mut T.Target] where T: std.ops.DerefMut {
+        match self {
+            Some(v) => Some(v.deref_mut())
+            None => None
+        }
+    }
     pub fn take(&mut self) -> Option[T] {
         std.mem.replace(self, None)
     }
@@ -268,6 +282,7 @@ pub struct Iter['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for Iter['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a T
     fn next(&mut self) -> Option[&'a T] { self.inner.take() }
 }
@@ -282,6 +297,7 @@ pub struct IterMut['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for IterMut['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a mut T
     fn next(&mut self) -> Option[&'a mut T] { self.inner.take() }
 }
@@ -296,6 +312,7 @@ pub struct IntoIter[T] {
 }
 
 impl[T] std.iter.Iterator for IntoIter[T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] { self.inner.take() }
 }

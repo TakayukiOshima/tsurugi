@@ -1,0 +1,5 @@
+// expect: error E2088
+// 実装の関連型はトレイトの関連型の境界を満たす（§8.4）
+struct Bag {}
+impl IntoIterator for Bag { type Item = i32; type IntoIter = i32; fn into_iter(self) -> i32 { 0 } }
+fn main() {}

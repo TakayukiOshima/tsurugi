@@ -1,0 +1,7 @@
+// expect: ok
+// 関連型の境界の Copy・Debug を型引数の側で使える（§8.4）
+trait Shape { type Area: Copy + std.fmt.Debug; fn area(&self) -> Self.Area }
+struct Sq {}
+impl Shape for Sq { type Area = f64; fn area(&self) -> f64 { 4.0 } }
+fn show[S: Shape](s: &S) { let a = s.area(); let b = a; println("{:?} {:?}", a, b) }
+fn main() { show(&Sq {}) }

@@ -43,6 +43,11 @@ impl std.hash.Hash for i8 {
 }
 impl std.iter.Iterator for std.ops.Range[i8] {
     type Item = i8
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[i8] {
         if self.start < self.end {
             let v = self.start
@@ -55,6 +60,11 @@ impl std.iter.Iterator for std.ops.Range[i8] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[i8] {
     type Item = i8
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[i8] {
         if self.start > self.end { return None }
         let v = self.start
@@ -189,6 +199,177 @@ impl i8 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[i8, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, i8.MAX as u128, (i8.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as i8).wrapping_sub(m as i8) } else { m as i8 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u8
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 8u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u8
+        if x == 0 { return 8u32 }
+        let mut n = 0u32
+        while x >> (7u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u8
+        if x == 0 { return 8u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> i8 {
+        let n = n % 8u32
+        if n == 0u32 { return self }
+        let x = self as u8
+        ((x << n) | (x >> (8u32 - n))) as i8
+    }
+    pub fn rotate_right(self, n: u32) -> i8 { self.rotate_left((8u32 - n % 8u32) % 8u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> i8 { i8.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [1]u8 {
+        let mut b = [0u8; 1]
+        let x = self as u8
+        let mut i = 0usize
+        while i < 1usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [1]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [1]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [1]u8) -> i8 {
+        let mut x: u8 = 0
+        let mut i = 0usize
+        while i < 1usize {
+            x = x | ((b[i] as u8) << ((i * 8) as u32))
+            i += 1
+        }
+        x as i8
+    }
+    pub fn from_be_bytes(b: [1]u8) -> i8 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        i8.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [1]u8) -> i8 { i8.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: i8) -> u8 {
+        if self > other { (self as u8).wrapping_sub(other as u8) } else { (other as u8).wrapping_sub(self as u8) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: i8) -> i8 {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: i8) -> i8 {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[i8] {
+        let mut r: i8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> i8 {
+        let mut r: i8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> i8 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: i8) -> Option[i8] {
+        if rhs == 0 { return None }
+        if self == i8.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: i8) -> Option[i8] {
+        if rhs == 0 { return None }
+        if self == i8.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[i8] { if self == i8.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> i8 { (0 as i8).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        7u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> i8 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as i8
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> u8 { if self < 0 { (0 as u8).wrapping_sub(self as u8) } else { self as u8 } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> i8 { if self < 0 { -self } else { self } }
 }
 
@@ -235,6 +416,11 @@ impl std.hash.Hash for i16 {
 }
 impl std.iter.Iterator for std.ops.Range[i16] {
     type Item = i16
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[i16] {
         if self.start < self.end {
             let v = self.start
@@ -247,6 +433,11 @@ impl std.iter.Iterator for std.ops.Range[i16] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[i16] {
     type Item = i16
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[i16] {
         if self.start > self.end { return None }
         let v = self.start
@@ -381,6 +572,177 @@ impl i16 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[i16, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, i16.MAX as u128, (i16.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as i16).wrapping_sub(m as i16) } else { m as i16 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u16
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 16u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u16
+        if x == 0 { return 16u32 }
+        let mut n = 0u32
+        while x >> (15u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u16
+        if x == 0 { return 16u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> i16 {
+        let n = n % 16u32
+        if n == 0u32 { return self }
+        let x = self as u16
+        ((x << n) | (x >> (16u32 - n))) as i16
+    }
+    pub fn rotate_right(self, n: u32) -> i16 { self.rotate_left((16u32 - n % 16u32) % 16u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> i16 { i16.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [2]u8 {
+        let mut b = [0u8; 2]
+        let x = self as u16
+        let mut i = 0usize
+        while i < 2usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [2]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [2]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [2]u8) -> i16 {
+        let mut x: u16 = 0
+        let mut i = 0usize
+        while i < 2usize {
+            x = x | ((b[i] as u16) << ((i * 8) as u32))
+            i += 1
+        }
+        x as i16
+    }
+    pub fn from_be_bytes(b: [2]u8) -> i16 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        i16.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [2]u8) -> i16 { i16.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: i16) -> u16 {
+        if self > other { (self as u16).wrapping_sub(other as u16) } else { (other as u16).wrapping_sub(self as u16) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: i16) -> i16 {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: i16) -> i16 {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[i16] {
+        let mut r: i16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> i16 {
+        let mut r: i16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> i16 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: i16) -> Option[i16] {
+        if rhs == 0 { return None }
+        if self == i16.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: i16) -> Option[i16] {
+        if rhs == 0 { return None }
+        if self == i16.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[i16] { if self == i16.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> i16 { (0 as i16).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        15u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> i16 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as i16
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> u16 { if self < 0 { (0 as u16).wrapping_sub(self as u16) } else { self as u16 } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> i16 { if self < 0 { -self } else { self } }
 }
 
@@ -427,6 +789,11 @@ impl std.hash.Hash for i32 {
 }
 impl std.iter.Iterator for std.ops.Range[i32] {
     type Item = i32
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[i32] {
         if self.start < self.end {
             let v = self.start
@@ -439,6 +806,11 @@ impl std.iter.Iterator for std.ops.Range[i32] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[i32] {
     type Item = i32
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[i32] {
         if self.start > self.end { return None }
         let v = self.start
@@ -573,6 +945,177 @@ impl i32 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[i32, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, i32.MAX as u128, (i32.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as i32).wrapping_sub(m as i32) } else { m as i32 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u32
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 32u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u32
+        if x == 0 { return 32u32 }
+        let mut n = 0u32
+        while x >> (31u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u32
+        if x == 0 { return 32u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> i32 {
+        let n = n % 32u32
+        if n == 0u32 { return self }
+        let x = self as u32
+        ((x << n) | (x >> (32u32 - n))) as i32
+    }
+    pub fn rotate_right(self, n: u32) -> i32 { self.rotate_left((32u32 - n % 32u32) % 32u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> i32 { i32.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [4]u8 {
+        let mut b = [0u8; 4]
+        let x = self as u32
+        let mut i = 0usize
+        while i < 4usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [4]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [4]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [4]u8) -> i32 {
+        let mut x: u32 = 0
+        let mut i = 0usize
+        while i < 4usize {
+            x = x | ((b[i] as u32) << ((i * 8) as u32))
+            i += 1
+        }
+        x as i32
+    }
+    pub fn from_be_bytes(b: [4]u8) -> i32 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        i32.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [4]u8) -> i32 { i32.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: i32) -> u32 {
+        if self > other { (self as u32).wrapping_sub(other as u32) } else { (other as u32).wrapping_sub(self as u32) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: i32) -> i32 {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: i32) -> i32 {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[i32] {
+        let mut r: i32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> i32 {
+        let mut r: i32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> i32 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: i32) -> Option[i32] {
+        if rhs == 0 { return None }
+        if self == i32.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: i32) -> Option[i32] {
+        if rhs == 0 { return None }
+        if self == i32.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[i32] { if self == i32.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> i32 { (0 as i32).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        31u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> i32 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as i32
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> u32 { if self < 0 { (0 as u32).wrapping_sub(self as u32) } else { self as u32 } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> i32 { if self < 0 { -self } else { self } }
 }
 
@@ -619,6 +1162,11 @@ impl std.hash.Hash for i64 {
 }
 impl std.iter.Iterator for std.ops.Range[i64] {
     type Item = i64
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[i64] {
         if self.start < self.end {
             let v = self.start
@@ -631,6 +1179,11 @@ impl std.iter.Iterator for std.ops.Range[i64] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[i64] {
     type Item = i64
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[i64] {
         if self.start > self.end { return None }
         let v = self.start
@@ -762,6 +1315,177 @@ impl i64 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[i64, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, i64.MAX as u128, (i64.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as i64).wrapping_sub(m as i64) } else { m as i64 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u64
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 64u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u64
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x >> (63u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u64
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> i64 {
+        let n = n % 64u32
+        if n == 0u32 { return self }
+        let x = self as u64
+        ((x << n) | (x >> (64u32 - n))) as i64
+    }
+    pub fn rotate_right(self, n: u32) -> i64 { self.rotate_left((64u32 - n % 64u32) % 64u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> i64 { i64.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [8]u8 {
+        let mut b = [0u8; 8]
+        let x = self as u64
+        let mut i = 0usize
+        while i < 8usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [8]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [8]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [8]u8) -> i64 {
+        let mut x: u64 = 0
+        let mut i = 0usize
+        while i < 8usize {
+            x = x | ((b[i] as u64) << ((i * 8) as u32))
+            i += 1
+        }
+        x as i64
+    }
+    pub fn from_be_bytes(b: [8]u8) -> i64 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        i64.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [8]u8) -> i64 { i64.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: i64) -> u64 {
+        if self > other { (self as u64).wrapping_sub(other as u64) } else { (other as u64).wrapping_sub(self as u64) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: i64) -> i64 {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: i64) -> i64 {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[i64] {
+        let mut r: i64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> i64 {
+        let mut r: i64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> i64 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: i64) -> Option[i64] {
+        if rhs == 0 { return None }
+        if self == i64.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: i64) -> Option[i64] {
+        if rhs == 0 { return None }
+        if self == i64.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[i64] { if self == i64.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> i64 { (0 as i64).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        63u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> i64 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as i64
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> u64 { if self < 0 { (0 as u64).wrapping_sub(self as u64) } else { self as u64 } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> i64 { if self < 0 { -self } else { self } }
 }
 
@@ -808,6 +1532,11 @@ impl std.hash.Hash for i128 {
 }
 impl std.iter.Iterator for std.ops.Range[i128] {
     type Item = i128
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = (self.end as u128).wrapping_sub(self.start as u128)
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[i128] {
         if self.start < self.end {
             let v = self.start
@@ -820,6 +1549,11 @@ impl std.iter.Iterator for std.ops.Range[i128] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[i128] {
     type Item = i128
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = (self.end as u128).wrapping_sub(self.start as u128)
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[i128] {
         if self.start > self.end { return None }
         let v = self.start
@@ -948,6 +1682,177 @@ impl i128 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[i128, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, i128.MAX as u128, (i128.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as i128).wrapping_sub(m as i128) } else { m as i128 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u128
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 128u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u128
+        if x == 0 { return 128u32 }
+        let mut n = 0u32
+        while x >> (127u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u128
+        if x == 0 { return 128u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> i128 {
+        let n = n % 128u32
+        if n == 0u32 { return self }
+        let x = self as u128
+        ((x << n) | (x >> (128u32 - n))) as i128
+    }
+    pub fn rotate_right(self, n: u32) -> i128 { self.rotate_left((128u32 - n % 128u32) % 128u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> i128 { i128.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [16]u8 {
+        let mut b = [0u8; 16]
+        let x = self as u128
+        let mut i = 0usize
+        while i < 16usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [16]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [16]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [16]u8) -> i128 {
+        let mut x: u128 = 0
+        let mut i = 0usize
+        while i < 16usize {
+            x = x | ((b[i] as u128) << ((i * 8) as u32))
+            i += 1
+        }
+        x as i128
+    }
+    pub fn from_be_bytes(b: [16]u8) -> i128 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        i128.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [16]u8) -> i128 { i128.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: i128) -> u128 {
+        if self > other { (self as u128).wrapping_sub(other as u128) } else { (other as u128).wrapping_sub(self as u128) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: i128) -> i128 {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: i128) -> i128 {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[i128] {
+        let mut r: i128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> i128 {
+        let mut r: i128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> i128 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { i128.MIN } else { i128.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: i128) -> Option[i128] {
+        if rhs == 0 { return None }
+        if self == i128.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: i128) -> Option[i128] {
+        if rhs == 0 { return None }
+        if self == i128.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[i128] { if self == i128.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> i128 { (0 as i128).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        127u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> i128 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as i128
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> u128 { if self < 0 { (0 as u128).wrapping_sub(self as u128) } else { self as u128 } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> i128 { if self < 0 { -self } else { self } }
 }
 
@@ -994,6 +1899,11 @@ impl std.hash.Hash for isize {
 }
 impl std.iter.Iterator for std.ops.Range[isize] {
     type Item = isize
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[isize] {
         if self.start < self.end {
             let v = self.start
@@ -1006,6 +1916,11 @@ impl std.iter.Iterator for std.ops.Range[isize] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[isize] {
     type Item = isize
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[isize] {
         if self.start > self.end { return None }
         let v = self.start
@@ -1137,6 +2052,177 @@ impl isize {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[isize, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, true, isize.MAX as u128, (isize.MAX as u128) + 1) {
+            Ok((neg, m)) => Ok(if neg { (0 as isize).wrapping_sub(m as isize) } else { m as isize })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as usize
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 64u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as usize
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x >> (63u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as usize
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> isize {
+        let n = n % 64u32
+        if n == 0u32 { return self }
+        let x = self as usize
+        ((x << n) | (x >> (64u32 - n))) as isize
+    }
+    pub fn rotate_right(self, n: u32) -> isize { self.rotate_left((64u32 - n % 64u32) % 64u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> isize { isize.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [8]u8 {
+        let mut b = [0u8; 8]
+        let x = self as usize
+        let mut i = 0usize
+        while i < 8usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [8]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [8]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [8]u8) -> isize {
+        let mut x: usize = 0
+        let mut i = 0usize
+        while i < 8usize {
+            x = x | ((b[i] as usize) << ((i * 8) as u32))
+            i += 1
+        }
+        x as isize
+    }
+    pub fn from_be_bytes(b: [8]u8) -> isize {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        isize.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [8]u8) -> isize { isize.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: isize) -> usize {
+        if self > other { (self as usize).wrapping_sub(other as usize) } else { (other as usize).wrapping_sub(self as usize) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: isize) -> isize {
+        let q = self / rhs
+        if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: isize) -> isize {
+        let r = self % rhs
+        if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[isize] {
+        let mut r: isize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> isize {
+        let mut r: isize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> isize {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => if self < 0 && exp % 2u32 == 1u32 { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn checked_div(self, rhs: isize) -> Option[isize] {
+        if rhs == 0 { return None }
+        if self == isize.MIN && rhs == -1 { return None }
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: isize) -> Option[isize] {
+        if rhs == 0 { return None }
+        if self == isize.MIN && rhs == -1 { return None }
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[isize] { if self == isize.MIN { None } else { Some(-self) } }
+    pub fn wrapping_neg(self) -> isize { (0 as isize).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        63u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> isize {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as isize
+    }
+    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> usize { if self < 0 { (0 as usize).wrapping_sub(self as usize) } else { self as usize } }
+    pub fn is_positive(self) -> bool { self > 0 }
+    pub fn is_negative(self) -> bool { self < 0 }
     pub fn abs(self) -> isize { if self < 0 { -self } else { self } }
 }
 
@@ -1183,6 +2269,11 @@ impl std.hash.Hash for u8 {
 }
 impl std.iter.Iterator for std.ops.Range[u8] {
     type Item = u8
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[u8] {
         if self.start < self.end {
             let v = self.start
@@ -1195,6 +2286,11 @@ impl std.iter.Iterator for std.ops.Range[u8] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[u8] {
     type Item = u8
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[u8] {
         if self.start > self.end { return None }
         let v = self.start
@@ -1329,6 +2425,189 @@ impl u8 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[u8, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, u8.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as u8).wrapping_sub(m as u8) } else { m as u8 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u8
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 8u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u8
+        if x == 0 { return 8u32 }
+        let mut n = 0u32
+        while x >> (7u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u8
+        if x == 0 { return 8u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> u8 {
+        let n = n % 8u32
+        if n == 0u32 { return self }
+        let x = self as u8
+        ((x << n) | (x >> (8u32 - n))) as u8
+    }
+    pub fn rotate_right(self, n: u32) -> u8 { self.rotate_left((8u32 - n % 8u32) % 8u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> u8 { u8.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [1]u8 {
+        let mut b = [0u8; 1]
+        let x = self as u8
+        let mut i = 0usize
+        while i < 1usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [1]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [1]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [1]u8) -> u8 {
+        let mut x: u8 = 0
+        let mut i = 0usize
+        while i < 1usize {
+            x = x | ((b[i] as u8) << ((i * 8) as u32))
+            i += 1
+        }
+        x as u8
+    }
+    pub fn from_be_bytes(b: [1]u8) -> u8 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        u8.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [1]u8) -> u8 { u8.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: u8) -> u8 {
+        if self > other { (self as u8).wrapping_sub(other as u8) } else { (other as u8).wrapping_sub(self as u8) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: u8) -> u8 {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: u8) -> u8 {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[u8] {
+        let mut r: u8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> u8 {
+        let mut r: u8 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> u8 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => u8.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: u8) -> Option[u8] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: u8) -> Option[u8] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[u8] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> u8 { (0 as u8).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        7u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> u8 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as u8
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> u8 {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[u8] {
+        let mut p: u8 = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.fmt.LowerHex for u16 {
@@ -1374,6 +2653,11 @@ impl std.hash.Hash for u16 {
 }
 impl std.iter.Iterator for std.ops.Range[u16] {
     type Item = u16
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[u16] {
         if self.start < self.end {
             let v = self.start
@@ -1386,6 +2670,11 @@ impl std.iter.Iterator for std.ops.Range[u16] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[u16] {
     type Item = u16
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[u16] {
         if self.start > self.end { return None }
         let v = self.start
@@ -1520,6 +2809,189 @@ impl u16 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[u16, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, u16.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as u16).wrapping_sub(m as u16) } else { m as u16 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u16
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 16u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u16
+        if x == 0 { return 16u32 }
+        let mut n = 0u32
+        while x >> (15u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u16
+        if x == 0 { return 16u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> u16 {
+        let n = n % 16u32
+        if n == 0u32 { return self }
+        let x = self as u16
+        ((x << n) | (x >> (16u32 - n))) as u16
+    }
+    pub fn rotate_right(self, n: u32) -> u16 { self.rotate_left((16u32 - n % 16u32) % 16u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> u16 { u16.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [2]u8 {
+        let mut b = [0u8; 2]
+        let x = self as u16
+        let mut i = 0usize
+        while i < 2usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [2]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [2]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [2]u8) -> u16 {
+        let mut x: u16 = 0
+        let mut i = 0usize
+        while i < 2usize {
+            x = x | ((b[i] as u16) << ((i * 8) as u32))
+            i += 1
+        }
+        x as u16
+    }
+    pub fn from_be_bytes(b: [2]u8) -> u16 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        u16.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [2]u8) -> u16 { u16.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: u16) -> u16 {
+        if self > other { (self as u16).wrapping_sub(other as u16) } else { (other as u16).wrapping_sub(self as u16) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: u16) -> u16 {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: u16) -> u16 {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[u16] {
+        let mut r: u16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> u16 {
+        let mut r: u16 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> u16 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => u16.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: u16) -> Option[u16] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: u16) -> Option[u16] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[u16] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> u16 { (0 as u16).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        15u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> u16 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as u16
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> u16 {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[u16] {
+        let mut p: u16 = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.fmt.LowerHex for u32 {
@@ -1565,6 +3037,11 @@ impl std.hash.Hash for u32 {
 }
 impl std.iter.Iterator for std.ops.Range[u32] {
     type Item = u32
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[u32] {
         if self.start < self.end {
             let v = self.start
@@ -1577,6 +3054,11 @@ impl std.iter.Iterator for std.ops.Range[u32] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[u32] {
     type Item = u32
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[u32] {
         if self.start > self.end { return None }
         let v = self.start
@@ -1711,6 +3193,189 @@ impl u32 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[u32, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, u32.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as u32).wrapping_sub(m as u32) } else { m as u32 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u32
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 32u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u32
+        if x == 0 { return 32u32 }
+        let mut n = 0u32
+        while x >> (31u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u32
+        if x == 0 { return 32u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> u32 {
+        let n = n % 32u32
+        if n == 0u32 { return self }
+        let x = self as u32
+        ((x << n) | (x >> (32u32 - n))) as u32
+    }
+    pub fn rotate_right(self, n: u32) -> u32 { self.rotate_left((32u32 - n % 32u32) % 32u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> u32 { u32.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [4]u8 {
+        let mut b = [0u8; 4]
+        let x = self as u32
+        let mut i = 0usize
+        while i < 4usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [4]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [4]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [4]u8) -> u32 {
+        let mut x: u32 = 0
+        let mut i = 0usize
+        while i < 4usize {
+            x = x | ((b[i] as u32) << ((i * 8) as u32))
+            i += 1
+        }
+        x as u32
+    }
+    pub fn from_be_bytes(b: [4]u8) -> u32 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        u32.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [4]u8) -> u32 { u32.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: u32) -> u32 {
+        if self > other { (self as u32).wrapping_sub(other as u32) } else { (other as u32).wrapping_sub(self as u32) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: u32) -> u32 {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: u32) -> u32 {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[u32] {
+        let mut r: u32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> u32 {
+        let mut r: u32 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> u32 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => u32.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: u32) -> Option[u32] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: u32) -> Option[u32] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[u32] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> u32 { (0 as u32).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        31u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> u32 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as u32
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> u32 {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[u32] {
+        let mut p: u32 = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.fmt.LowerHex for u64 {
@@ -1756,6 +3421,11 @@ impl std.hash.Hash for u64 {
 }
 impl std.iter.Iterator for std.ops.Range[u64] {
     type Item = u64
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[u64] {
         if self.start < self.end {
             let v = self.start
@@ -1768,6 +3438,11 @@ impl std.iter.Iterator for std.ops.Range[u64] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[u64] {
     type Item = u64
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[u64] {
         if self.start > self.end { return None }
         let v = self.start
@@ -1899,6 +3574,189 @@ impl u64 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[u64, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, u64.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as u64).wrapping_sub(m as u64) } else { m as u64 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u64
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 64u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u64
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x >> (63u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u64
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> u64 {
+        let n = n % 64u32
+        if n == 0u32 { return self }
+        let x = self as u64
+        ((x << n) | (x >> (64u32 - n))) as u64
+    }
+    pub fn rotate_right(self, n: u32) -> u64 { self.rotate_left((64u32 - n % 64u32) % 64u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> u64 { u64.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [8]u8 {
+        let mut b = [0u8; 8]
+        let x = self as u64
+        let mut i = 0usize
+        while i < 8usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [8]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [8]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [8]u8) -> u64 {
+        let mut x: u64 = 0
+        let mut i = 0usize
+        while i < 8usize {
+            x = x | ((b[i] as u64) << ((i * 8) as u32))
+            i += 1
+        }
+        x as u64
+    }
+    pub fn from_be_bytes(b: [8]u8) -> u64 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        u64.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [8]u8) -> u64 { u64.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: u64) -> u64 {
+        if self > other { (self as u64).wrapping_sub(other as u64) } else { (other as u64).wrapping_sub(self as u64) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: u64) -> u64 {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: u64) -> u64 {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[u64] {
+        let mut r: u64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> u64 {
+        let mut r: u64 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> u64 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => u64.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: u64) -> Option[u64] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: u64) -> Option[u64] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[u64] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> u64 { (0 as u64).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        63u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> u64 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as u64
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> u64 {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[u64] {
+        let mut p: u64 = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.fmt.LowerHex for u128 {
@@ -1944,6 +3802,11 @@ impl std.hash.Hash for u128 {
 }
 impl std.iter.Iterator for std.ops.Range[u128] {
     type Item = u128
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = self.end - self.start
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[u128] {
         if self.start < self.end {
             let v = self.start
@@ -1956,6 +3819,11 @@ impl std.iter.Iterator for std.ops.Range[u128] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[u128] {
     type Item = u128
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = self.end - self.start
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[u128] {
         if self.start > self.end { return None }
         let v = self.start
@@ -2084,6 +3952,189 @@ impl u128 {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[u128, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, u128.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as u128).wrapping_sub(m as u128) } else { m as u128 })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as u128
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 128u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as u128
+        if x == 0 { return 128u32 }
+        let mut n = 0u32
+        while x >> (127u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as u128
+        if x == 0 { return 128u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> u128 {
+        let n = n % 128u32
+        if n == 0u32 { return self }
+        let x = self as u128
+        ((x << n) | (x >> (128u32 - n))) as u128
+    }
+    pub fn rotate_right(self, n: u32) -> u128 { self.rotate_left((128u32 - n % 128u32) % 128u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> u128 { u128.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [16]u8 {
+        let mut b = [0u8; 16]
+        let x = self as u128
+        let mut i = 0usize
+        while i < 16usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [16]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [16]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [16]u8) -> u128 {
+        let mut x: u128 = 0
+        let mut i = 0usize
+        while i < 16usize {
+            x = x | ((b[i] as u128) << ((i * 8) as u32))
+            i += 1
+        }
+        x as u128
+    }
+    pub fn from_be_bytes(b: [16]u8) -> u128 {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        u128.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [16]u8) -> u128 { u128.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: u128) -> u128 {
+        if self > other { (self as u128).wrapping_sub(other as u128) } else { (other as u128).wrapping_sub(self as u128) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: u128) -> u128 {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: u128) -> u128 {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[u128] {
+        let mut r: u128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> u128 {
+        let mut r: u128 = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> u128 {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => u128.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: u128) -> Option[u128] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: u128) -> Option[u128] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[u128] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> u128 { (0 as u128).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        127u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> u128 {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as u128
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> u128 {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[u128] {
+        let mut p: u128 = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.fmt.LowerHex for usize {
@@ -2129,6 +4180,11 @@ impl std.hash.Hash for usize {
 }
 impl std.iter.Iterator for std.ops.Range[usize] {
     type Item = usize
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d > usize.MAX as u128 { (usize.MAX, None) } else { (d as usize, Some(d as usize)) }
+    }
     fn next(&mut self) -> Option[usize] {
         if self.start < self.end {
             let v = self.start
@@ -2141,6 +4197,11 @@ impl std.iter.Iterator for std.ops.Range[usize] {
 }
 impl std.iter.Iterator for std.ops.RangeInclusive[usize] {
     type Item = usize
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d: u128 = ((self.end as i128) - (self.start as i128)) as u128
+        if d >= usize.MAX as u128 { (usize.MAX, None) } else { (d as usize + 1, Some(d as usize + 1)) }
+    }
     fn next(&mut self) -> Option[usize] {
         if self.start > self.end { return None }
         let v = self.start
@@ -2272,6 +4333,189 @@ impl usize {
         }
     }
     pub fn to_string(self) -> String { format("{}", self) }
+    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[usize, std.str.ParseIntError] {
+        match std.str.parse_radix(s, radix, false, usize.MAX as u128, 0) {
+            Ok((neg, m)) => Ok(if neg { (0 as usize).wrapping_sub(m as usize) } else { m as usize })
+            Err(e) => Err(e)
+        }
+    }
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {
+        let mut x = self as usize
+        let mut n = 0u32
+        while x != 0 {
+            x = x & (x - 1)
+            n += 1
+        }
+        n
+    }
+    pub fn count_zeros(self) -> u32 { 64u32 - self.count_ones() }
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {
+        let mut x = self as usize
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x >> (63u32) == 0 {
+            x = x << 1u32
+            n += 1
+        }
+        n
+    }
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {
+        let mut x = self as usize
+        if x == 0 { return 64u32 }
+        let mut n = 0u32
+        while x & 1 == 0 {
+            x = x >> 1u32
+            n += 1
+        }
+        n
+    }
+    pub fn leading_ones(self) -> u32 { (!self).leading_zeros() }
+    pub fn trailing_ones(self) -> u32 { (!self).trailing_zeros() }
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> usize {
+        let n = n % 64u32
+        if n == 0u32 { return self }
+        let x = self as usize
+        ((x << n) | (x >> (64u32 - n))) as usize
+    }
+    pub fn rotate_right(self, n: u32) -> usize { self.rotate_left((64u32 - n % 64u32) % 64u32) }
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> usize { usize.from_le_bytes(self.to_be_bytes()) }
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [8]u8 {
+        let mut b = [0u8; 8]
+        let x = self as usize
+        let mut i = 0usize
+        while i < 8usize {
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }
+        b
+    }
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [8]u8 {
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [8]u8 { self.to_le_bytes() }
+    pub fn from_le_bytes(b: [8]u8) -> usize {
+        let mut x: usize = 0
+        let mut i = 0usize
+        while i < 8usize {
+            x = x | ((b[i] as usize) << ((i * 8) as u32))
+            i += 1
+        }
+        x as usize
+    }
+    pub fn from_be_bytes(b: [8]u8) -> usize {
+        let mut b = b
+        b.as_mut_slice().reverse()
+        usize.from_le_bytes(b)
+    }
+    pub fn from_ne_bytes(b: [8]u8) -> usize { usize.from_le_bytes(b) }
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: usize) -> usize {
+        if self > other { (self as usize).wrapping_sub(other as usize) } else { (other as usize).wrapping_sub(self as usize) }
+    }
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: usize) -> usize {
+        let q = self / rhs
+        q
+    }
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: usize) -> usize {
+        let r = self % rhs
+        r
+    }
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[usize] {
+        let mut r: usize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = match r.checked_mul(self) { Some(v) => v, None => return None }
+            i += 1
+        }
+        Some(r)
+    }
+    pub fn wrapping_pow(self, exp: u32) -> usize {
+        let mut r: usize = 1
+        let mut i = 0u32
+        while i < exp {
+            r = r.wrapping_mul(self)
+            i += 1
+        }
+        r
+    }
+    pub fn saturating_pow(self, exp: u32) -> usize {
+        match self.checked_pow(exp) {
+            Some(v) => v
+            None => usize.MAX
+        }
+    }
+    pub fn checked_div(self, rhs: usize) -> Option[usize] {
+        if rhs == 0 { return None }
+        
+        Some(self / rhs)
+    }
+    pub fn checked_rem(self, rhs: usize) -> Option[usize] {
+        if rhs == 0 { return None }
+        
+        Some(self % rhs)
+    }
+    pub fn checked_neg(self) -> Option[usize] { if self == 0 { Some(0) } else { None } }
+    pub fn wrapping_neg(self) -> usize { (0 as usize).wrapping_sub(self) }
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {
+        if self <= 0 { panic("ilog2: argument must be positive") }
+        63u32 - self.leading_zeros()
+    }
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {
+        if self <= 0 { panic("ilog10: argument must be positive") }
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {
+            x = x / 10
+            n += 1
+        }
+        n
+    }
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> usize {
+        if self < 0 { panic("isqrt: argument must be non-negative") }
+        if self < 2 { return self }
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 { 4294967296u128 } else { 18446744073709551616u128 }
+        while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) { lo = m } else { hi = m }
+        }
+        lo as usize
+    }
+    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool { self != 0 && self & (self - 1) == 0 }
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> usize {
+        match self.checked_next_power_of_two() {
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }
+    }
+    pub fn checked_next_power_of_two(self) -> Option[usize] {
+        let mut p: usize = 1
+        while p < self {
+            p = match p.checked_mul(2) { Some(v) => v, None => return None }
+        }
+        Some(p)
+    }
 }
 
 impl std.iter.Sum[f64] for f64 {

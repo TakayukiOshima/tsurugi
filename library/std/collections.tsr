@@ -1336,6 +1336,7 @@ pub struct DequeIter['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for DequeIter['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a T
     fn next(&mut self) -> Option[&'a T] {
         if self.i >= self.end { return None }
@@ -1361,6 +1362,7 @@ pub struct DequeIterMut['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for DequeIterMut['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a mut T
     fn next(&mut self) -> Option[&'a mut T] {
         match self.first.next() {
@@ -1449,6 +1451,7 @@ impl[T] std.iter.DoubleEndedIterator for DequeDrain[T] {
 }
 
 impl[T] std.iter.Iterator for DequeDrain[T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] { self.d.pop_front() }
 }
@@ -1459,6 +1462,7 @@ pub struct DequeIntoIter[T] {
 }
 
 impl[T] std.iter.Iterator for DequeIntoIter[T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] { self.d.pop_front() }
 }
@@ -2088,6 +2092,7 @@ impl['a, K: Ord, V] BTreeIter['a, K, V] {
 }
 
 impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = (&'a K, &'a V)
     fn next(&mut self) -> Option[(&'a K, &'a V)] {
         if self.left == 0 { return None }
@@ -2162,6 +2167,7 @@ pub struct BTreeKeys['a, K, V] {
 }
 
 impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a K
     fn next(&mut self) -> Option[&'a K] {
         match self.it.next() {
@@ -2186,6 +2192,7 @@ pub struct BTreeValues['a, K, V] {
 }
 
 impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = &'a V
     fn next(&mut self) -> Option[&'a V] {
         match self.it.next() {
@@ -2210,6 +2217,7 @@ pub struct BTreeIntoIter[K: Ord, V] {
 }
 
 impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = (K, V)
     fn next(&mut self) -> Option[(K, V)] { self.m.pop_first() }
 }

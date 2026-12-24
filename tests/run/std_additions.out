@@ -1,0 +1,30 @@
+Some("tsurugi") None
+matched
+Some(6)
+Ok("ok")
+(5, Some(5)) (0, Some(5)) (3, Some(3))
+(10, Some(10)) (3, Some(3)) (0, Some(0))
+(10, Some(10)) (2, Some(2))
+(2, Some(6)) (3, Some(3))
+(5, Some(5)) (18446744073709551615, Some(18446744073709551615))
+Some(3)
+Ok(-255) Ok(5) Err(Overflow)
+Ok(-128) Err(Overflow) Ok(1295)
+Err(InvalidDigit) Err(Empty)
+3 31 3 16
+3 192 78563412
+[4, 3, 2, 1] [1, 2, 3, 4]
+16909060 -2
+2 -3 1
+8 2147483648 240
+None Some(1073741824) 217 -128
+None None None
+10 2 3 9
+4294967295 13043817825332782212
+true 128 None
+true false
+["a\n", "b\n", "c\n"]
+["x,", "y,", ",", "z"]
+Some("h") None Some("é") None
+abcd!
+[exit 0]

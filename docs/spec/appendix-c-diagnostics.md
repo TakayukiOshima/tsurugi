@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：164 コード、194 種類のメッセージ。
+収録数：165 コード、196 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -161,6 +161,8 @@
 | E2085 | 既定値のない型引数 `{ $name }` は、既定値のある型引数より前に書いてください | the type parameter `{ $name }` without a default must come before the parameters with defaults | ✓ |
 | E2086 | ラベル付きブロックの直下ではラベルのない `{ $kw }` を使えません。抜けるループかブロックのラベルを書いてください | an unlabeled `{ $kw }` cannot be used directly inside a labeled block; write the label of the loop or block it leaves | ✓ |
 | E2087 | `continue '{ $name }` はラベル付きブロックを対象にできません。continue できるのはループだけです | `continue '{ $name }` cannot target a labeled block; only loops can be continued | ✓ |
+| E2088 | 関連型 `{ $name }` がトレイトの境界を満たしません: その `{ $assoc }` は `{ $expected }` でなければなりませんが `{ $found }` です | the associated type `{ $name }` does not satisfy the trait's bound: its `{ $assoc }` must be `{ $expected }`, found `{ $found }` | ✓ |
+| E2088 | 関連型 `{ $name }` = `{ $ty }` は、トレイトが求める `{ $bound }` を実装していません | the associated type `{ $name }` = `{ $ty }` does not implement `{ $bound }`, which the trait requires | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

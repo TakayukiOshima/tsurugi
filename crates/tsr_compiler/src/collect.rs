@@ -950,7 +950,9 @@ impl Tcx {
         }
         self.compute_specialization();
         self.fill_impl_const_tys();
+        self.compute_assoc_bounds();
         self.check_impls();
+        self.check_assoc_bounds();
         self.check_attr_names();
         for (k, v) in self.lang.clone() {
             if k == "main" {
@@ -1604,6 +1606,99 @@ impl Tcx {
                 self.emit(d);
             }
         }
+    }
+
+    /// トレイトの関連型の境界 `type IntoIter: Iterator[Item = Self.Item]`（§8.4）を述語にする
+    fn compute_assoc_bounds(&mut self) {
+        let mut out = vec![];
+        for (tr, td) in &self.traits {
+            for (_, ad) in &td.assoc_tys {
+                let DefAst::TypeAlias(a) = &self.def(*ad).ast else { continue };
+                if a.bounds.is_empty() {
+                    continue;
+                }
+                let scope = self.scope_for(*tr);
+                let proj = Ty::new(TyKind::Projection(*tr, self.identity_substs(*tr), *ad));
+                let mut preds = vec![];
+                for b in &a.bounds {
+                    preds.extend(self.lower_bound(&scope, b, proj.clone()));
+                }
+                out.push((*ad, preds));
+            }
+        }
+        for (ad, preds) in out {
+            self.assoc_bounds.insert(ad, preds);
+        }
+    }
+
+    /// 実装の関連型がトレイトの関連型の境界を満たすか（§8.4）
+    fn check_assoc_bounds(&self) {
+        use crate::typeck::infer::InferTables;
+        use crate::typeck::traits::SelectResult;
+        let mut imps: Vec<DefId> = self.impls.keys().copied().collect();
+        imps.sort();
+        for imp in imps {
+            let id = &self.impls[&imp];
+            let Some(trf) = &id.trait_ref else { continue };
+            let Some(td) = self.traits.get(&trf.def) else { continue };
+            let env = self.param_env(imp);
+            for (name, ad) in &td.assoc_tys {
+                let (Some(bs), Some(at)) = (self.assoc_bounds.get(ad), id.assoc_tys.get(name)) else { continue };
+                if at.has_error() {
+                    continue;
+                }
+                let span = self.impl_item_span(imp, name).unwrap_or(id.span);
+                let mut unmet = false;
+                for p in bs {
+                    let mut inf = InferTables::default();
+                    // 主語の射影を実装の型に置き換える
+                    let fix = |s: &Substs| -> Substs {
+                        let mut v = subst_substs(s, &trf.substs).to_vec();
+                        v[0] = GenericArg::Ty(at.clone());
+                        v.into()
+                    };
+                    match p {
+                        Predicate::Trait(b) => {
+                            let goal = TraitRef { def: b.def, substs: fix(&b.substs) };
+                            if !matches!(self.select(&mut inf, &env, &goal), SelectResult::Ok(_) | SelectResult::Ambiguous) {
+                                unmet = true;
+                                self.emit(
+                                    Diagnostic::error("E2088", "typeck-assoc-bound-unmet")
+                                        .arg("name", name)
+                                        .arg("ty", self.ty_str(at))
+                                        .arg("bound", self.def_name(b.def))
+                                        .span(span),
+                                );
+                            }
+                        }
+                        Predicate::Projection(b, a, t) if !unmet => {
+                            let goal = TraitRef { def: b.def, substs: fix(&b.substs) };
+                            let want = self.normalize(&mut inf, &env, &subst(t, &trf.substs));
+                            let got = self.normalize(&mut inf, &env, &Ty::new(TyKind::Projection(goal.def, goal.substs.clone(), *a)));
+                            if inf.unify(&erase_regions(&want), &erase_regions(&got)).is_err() {
+                                self.emit(
+                                    Diagnostic::error("E2088", "typeck-assoc-bound-proj")
+                                        .arg("name", name)
+                                        .arg("assoc", &self.def(*a).name)
+                                        .arg("expected", self.ty_str(&inf.resolve(&want)))
+                                        .arg("found", self.ty_str(&inf.resolve(&got)))
+                                        .span(span),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn impl_item_span(&self, imp: DefId, name: &str) -> Option<Span> {
+        let DefAst::Impl(i) = &self.def(imp).ast else { return None };
+        i.items.iter().find_map(|it| match &it.kind {
+            ast::ItemKind::TypeAlias(a) if a.name.name == name => Some(a.name.span),
+            _ => None,
+        })
     }
 
     /// トレイトの実装の関連定数で型を省いたものは、トレイトの宣言の型にする（§8.4.1）

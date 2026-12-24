@@ -1,0 +1,9 @@
+// expect: ok
+// 関連型の境界：正規化できない射影 C.IntoIter を反復子として使える（§8.4）
+fn first_two[C: IntoIterator](c: C) -> (Option[C.Item], Option[C.Item]) {
+    let mut it = c.into_iter()
+    let a = it.next()
+    (a, it.next())
+}
+fn hint[C: IntoIterator](c: C) -> usize { c.into_iter().size_hint().0 }
+fn main() { println("{:?} {}", first_two(Vec.from([7, 8, 9])), hint(Vec.from([1, 2, 3]))) }
