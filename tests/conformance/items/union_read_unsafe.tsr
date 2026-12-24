@@ -1,0 +1,7 @@
+// expect: error E5007
+// 共用体のフィールドの読出しは unsafe 操作（§3.4a・条項 11.1）
+union U { a: u32, b: f32 }
+fn main() {
+    let u = U { a: 1 }
+    let _x = u.b
+}

@@ -759,6 +759,9 @@ impl<'a> Tr<'a> {
                     vs.push(self.operand(p, o)?);
                 }
                 let adt = self.tcx.adt(*d);
+                if adt.is_union {
+                    return Err("union value".into());
+                }
                 if !adt.is_enum {
                     return Ok(V::Agg(vs));
                 }

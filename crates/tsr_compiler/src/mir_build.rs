@@ -73,6 +73,10 @@ impl Tcx {
                     return true;
                 }
                 let a = self.adt(*d);
+                // 共用体は中身を解放しない（どのフィールドが有効か分からない。§3.4a）
+                if a.is_union {
+                    return false;
+                }
                 a.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_inner(&subst(&f.ty, s), depth + 1)))
             }
             TyKind::Closure(..) => t.closure_upvars().unwrap_or_default().iter().any(|x| self.needs_drop_inner(x, depth + 1)),
@@ -906,6 +910,12 @@ impl<'a> Builder<'a> {
                 let TyKind::Adt(_, substs) = ty.kind() else { return None };
                 let substs = substs.clone();
                 let a = self.tcx.adt(adt);
+                // 共用体（§3.4a）：与えた1つのフィールドの値だけを置く（すべてのフィールドはオフセット 0）
+                if a.is_union {
+                    let (_, x) = fields.first()?;
+                    let op = self.expr_operand(*x);
+                    return Some(Val::Rv(Rvalue::Aggregate(AggKind::Adt(adt, 0, substs), vec![op])));
+                }
                 let v = &a.variants[vi];
                 let n = v.fields.len();
                 let mut ops: Vec<Option<Operand>> = vec![None; n];

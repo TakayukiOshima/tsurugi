@@ -186,6 +186,13 @@ impl LayoutCx {
                 let field_tys = |vi: usize| -> Vec<Ty> {
                     a.variants[vi].fields.iter().map(|f| tcx.normalize_concrete(&erase_regions(&subst(&f.ty, s)))).collect()
                 };
+                // 共用体（§3.4a）：すべてのフィールドをオフセット 0 に置き、大きさは最も大きいフィールドを整列に合わせて切り上げたもの
+                if a.is_union {
+                    let ls: Vec<Rc<Layout>> = field_tys(0).iter().map(|t| self.of_depth(tcx, t, depth + 1)).collect();
+                    let align = ls.iter().map(|l| l.align).max().unwrap_or(1);
+                    let size = round_up(ls.iter().map(|l| l.size).max().unwrap_or(0), align);
+                    return Layout { size, align, scalar: None, fields: vec![0; ls.len()], variants: Variants::Single, stride: 0 };
+                }
                 if !a.is_enum {
                     let tys = field_tys(0);
                     let (offs, size, align) = self.struct_layout(tcx, &tys, reorder, depth);

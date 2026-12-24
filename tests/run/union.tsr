@@ -1,0 +1,62 @@
+// 共用体（§3.4a）：配置、ビット列の読み替え、ジェネリクス、ManuallyDrop、導出、局所の共用体
+@repr(C)
+union IntOrFloat {
+    i: u32
+    f: f32
+}
+
+union Wide {
+    b: u8
+    q: u64
+}
+
+union Bytes[T: Copy] {
+    v: T
+    raw: [8]u8
+}
+
+@derive(Clone, Copy)
+union Num {
+    i: i64
+    f: f64
+}
+
+union Slot {
+    s: std.mem.ManuallyDrop[String]
+    n: u64
+}
+
+fn bits(x: f32) -> u32 {
+    let u = IntOrFloat { f: x }
+    unsafe { u.i }
+}
+
+fn main() {
+    let mut u = IntOrFloat { f: 1.0 }
+    println("{:x}", unsafe { u.i })
+    u.i = 0x40490fdb
+    println("{}", unsafe { u.f } > 3.14)
+    println("{:x}", bits(-2.0))
+    println("{} {} {}", std.mem.size_of[IntOrFloat](), std.mem.size_of[Wide](), std.mem.align_of[Wide]())
+    let w = Wide { q: 0x0102030405060708 }
+    println("{}", unsafe { w.b })
+    let b = Bytes[u64] { v: 0x1122334455667788 }
+    println("{:?}", unsafe { b.raw })
+    let n = Num { f: 0.5 }
+    let m = n.clone()
+    let k = n
+    println("{:x} {}", unsafe { m.i }, unsafe { k.f })
+    let mut s = Slot { s: std.mem.ManuallyDrop.new(String.from("slot")) }
+    println("{}", unsafe { s.s.len() })
+    unsafe { std.mem.ManuallyDrop.drop(&mut s.s) }
+    s.n = 7
+    println("{}", unsafe { s.n })
+    union Local { x: i64, y: [2]i32 }
+    let mut l = Local { x: -1 }
+    unsafe { l.y[0] = 7 }
+    let r = unsafe { &mut l.y }
+    r[1] = 9
+    println("{:?} {:x}", unsafe { l.y }, unsafe { l.x })
+    let union = 5
+    println("{}", union)
+}

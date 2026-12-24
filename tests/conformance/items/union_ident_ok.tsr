@@ -1,0 +1,7 @@
+// expect: ok
+// union は文脈依存の語：識別子としても使える（§3.4a）
+fn union(a: u32, b: u32) -> u32 { a | b }
+fn main() {
+    let union_ = union(1, 2)
+    let _ = union_
+}

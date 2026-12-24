@@ -27,6 +27,7 @@
 | §4.13 | 型の決まっていない数値リテラルへのメソッド呼出し（既定型で探す） | conformance/types/literal_method_default |
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
 | §4.15 | null の不在 | conformance/types/no_null |
+| §3.4a | 共用体（配置、ビット列の読み替え、ジェネリクス、ManuallyDrop のフィールド、導出、局所の共用体、文脈依存の語） | run/union, conformance/items/union_ok, conformance/items/union_ident_ok, conformance/items/union_read_unsafe, conformance/items/union_lit_fields, conformance/items/union_pattern, conformance/items/union_field_drop, conformance/items/union_borrow_overlap, conformance/items/union_derive_debug, ui/union_errors |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
 | §3.12 | 条件付きコンパイル @cfg・std.target | run/cfg_target（Linux・Windows で別の項目が残る）、ui/cfg_errors、suite cfg_test_predicate |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |

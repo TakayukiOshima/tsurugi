@@ -1,0 +1,11 @@
+union U { a: u32, b: f32 }
+fn main() {
+    let u = U { a: 1 }
+    let _x = u.b
+}
+union V { n: u64, s: String }
+fn f(u: U) {
+    let _y = U { a: 1, b: 2.0 }
+    let U { a } = u
+    let _ = a
+}

@@ -1,0 +1,5 @@
+// expect: error E2051
+// 共用体に導出できるのは Copy と Clone だけ（§3.4a）
+@derive(Debug)
+union U { a: u32 }
+fn main() {}

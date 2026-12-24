@@ -1,0 +1,4 @@
+// expect: error E2093
+// 共用体のフィールドは Copy か ManuallyDrop（§3.4a）
+union U { n: u64, s: String }
+fn main() {}

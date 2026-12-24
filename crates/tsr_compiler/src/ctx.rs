@@ -293,6 +293,8 @@ pub struct VariantDef {
 pub struct AdtDef {
     pub def: DefId,
     pub is_enum: bool,
+    /// 共用体（§3.4a）：フィールドはすべて同じ場所（オフセット 0）に置く
+    pub is_union: bool,
     pub variants: Vec<VariantDef>,
     pub repr_c: bool,
 }

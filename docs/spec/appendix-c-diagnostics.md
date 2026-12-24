@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：168 コード、199 種類のメッセージ。
+収録数：172 コード、205 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -116,6 +116,7 @@
 | E2048 | 配列の繰り返し式には `{ $ty }` が `Copy` である必要があります | array repeat expression requires `{ $ty }` to be `Copy` |  |
 | E2049 | `{ $from }` を `{ $to }` に変換（as）できません | cannot cast `{ $from }` as `{ $to }` |  |
 | E2050 | `@derive` は構造体と列挙型にのみ付けられます | `@derive` can only be applied to structs and enums |  |
+| E2051 | 共用体には `{ $name }` を導出できません（導出できるのは `Copy` と `Clone` だけです） | `{ $name }` cannot be derived for a union; only `Copy` and `Clone` can |  |
 | E2051 | `{ $name }` は derive できません（対応: { $list }） | cannot derive `{ $name }` (supported: { $list }) |  |
 | E2052 | トレイト `{ $trait }` の実装が型 `{ $ty }` について重複しています | conflicting implementations of trait `{ $trait }` for type `{ $ty }` |  |
 | E2054 | `{ $name }` を捕捉するクロージャは関数ポインタに変換できません | a closure that captures `{ $name }` cannot be converted to a function pointer |  |
@@ -165,6 +166,10 @@
 | E2088 | 関連型 `{ $name }` = `{ $ty }` は、トレイトが求める `{ $bound }` を実装していません | the associated type `{ $name }` = `{ $ty }` does not implement `{ $bound }`, which the trait requires | ✓ |
 | E2089 | 関連型 `{ $name }` の引数は { $expected } 個ですが、{ $found } 個与えられました | the associated type `{ $name }` takes { $expected } generic argument(s), but { $found } were given | ✓ |
 | E2090 | 関連型 `{ $name }` の引数はトレイトの宣言と同じでなければなりません：宣言はライフタイム { $elt } 個・型と定数 { $ety } 個、実装はライフタイム { $flt } 個・型と定数 { $fty } 個です | the associated type `{ $name }` must have the same generic parameters as in the trait: the trait declares { $elt } lifetime and { $ety } type/constant parameter(s), the implementation { $flt } and { $fty } | ✓ |
+| E2091 | 共用体のリテラルはちょうど1つのフィールドを初期化します（{ $found } 個書かれています） | a union literal must initialize exactly one field, found { $found } | ✓ |
+| E2092 | 共用体はパターンで分解できません。`unsafe` ブロックの中でフィールドを読んでください | a union cannot be destructured with a pattern; read a field in an `unsafe` block instead | ✓ |
+| E2093 | 共用体には `Drop` を実装できません（`{ $ty }`） | a union cannot implement `Drop` (`{ $ty }`) | ✓ |
+| E2093 | 共用体のフィールド `{ $name }` の型 `{ $ty }` は `Copy` ではありません。共用体はフィールドを解放しません | the union field `{ $name }` has type `{ $ty }`, which is not `Copy`; a union never drops its fields | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 
@@ -222,6 +227,7 @@
 | E5004 | static `{ $name }` はコンパイル時評価（const・comptime・static の初期値）の中では使えません | static `{ $name }` cannot be used during compile-time evaluation (const, comptime or a static initializer) | ✓ |
 | E5005 | インラインアセンブリ `asm(...)` には `unsafe` ブロックが必要です | inline assembly `asm(...)` requires an `unsafe` block | ✓ |
 | E5006 | `asm` の入力には整数・bool・生ポインタだけを渡せます（`{ $ty }` は渡せません） | `asm` operands must be integers, bool or raw pointers (found `{ $ty }`) | ✓ |
+| E5007 | 共用体のフィールド `{ $name }` を読むには `unsafe` ブロックが必要です（どのフィールドが値を持つかコンパイラには分かりません） | reading the union field `{ $name }` requires an `unsafe` block (the compiler does not know which field holds a value) | ✓ |
 | E5010 | `std = "core"` のパッケージでは、ヒープや OS を使う `{ $name }`（{ $module }）は使えません（LR-07） | `{ $name }` ({ $module }) uses the heap or the operating system and is not available in a `std = "core"` package (LR-07) | ✓ |
 | E5011 | `std = "core"` の実行ファイルには、パニック処理の関数（`@panic_handler fn(msg: &str, loc: &str) -> !`）が必要です | a `std = "core"` executable needs a panic handler (`@panic_handler fn(msg: &str, loc: &str) -> !`) | ✓ |
 | E5012 | `std = "alloc"` のパッケージでは、OS を使う `{ $name }`（{ $module }）は使えません（§12.2） | `{ $name }` ({ $module }) uses the operating system and is not available in a `std = "alloc"` package (§12.2) | ✓ |
