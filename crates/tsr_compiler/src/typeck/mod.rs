@@ -3230,6 +3230,11 @@ impl<'a> FnCtxt<'a> {
         } else if let SelectResult::Ok(_) = self.tcx.select(&mut probe, &self.env, &trf) {
             self.inf = probe;
             iter_ty = its.clone();
+        } else if matches!(self.tcx.select(&mut self.inf.clone(), &self.env, &trf), SelectResult::Ambiguous) && !matches!(self.shallow(&its).kind(), TyKind::Infer(_)) {
+            // 型の頭は分かっていて、中に型の決まらない整数リテラルがある反復子（`(1..).zip(v)`、`0..` など）：
+            // 義務として保留し、要素型は関連型の正規化で求める（整数の既定型が決まった後に実装を選ぶ）
+            self.register(trf.clone(), span);
+            iter_ty = its.clone();
         } else {
             let trf2 = TraitRef { def: into_tr, substs: vec![GenericArg::Ty(its.clone())].into() };
             let mut probe = self.inf.clone();

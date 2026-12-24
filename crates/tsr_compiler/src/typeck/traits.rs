@@ -722,7 +722,7 @@ impl Tcx {
                 }
                 Ok(Some(Ty::new(TyKind::Projection(tr, full_substs, assoc))))
             }
-            SelectResult::Ambiguous => Ok(self.uniform_assoc_var(inf, &trf, &name)),
+            SelectResult::Ambiguous => Ok(self.uniform_assoc_var(inf, env, &trf, &name)),
             SelectResult::NoImpl => Err(()),
         }
     }
@@ -730,7 +730,7 @@ impl Tcx {
     /// impl が1つに決まらない関連型でも、当てはまりうるどの impl でも関連型が引数の中の同じ推論変数の値になるなら、
     /// その推論変数を関連型とする。例：整数ごとに `Iterator for Range[i32]` などの impl がある `Range[{integer}].Item` は、
     /// どの impl でも `{integer}` の値そのものなので `{integer}` になる（`(0..3).map(|x| x * x)` の x が整数と分かる）
-    fn uniform_assoc_var(&self, inf: &mut InferTables, trf: &TraitRef, name: &str) -> Option<Ty> {
+    fn uniform_assoc_var(&self, inf: &mut InferTables, env: &ParamEnv, trf: &TraitRef, name: &str) -> Option<Ty> {
         let mut vars: Vec<Ty> = vec![];
         for g in trf.substs.iter() {
             if let GenericArg::Ty(t) = g {
@@ -773,7 +773,21 @@ impl Tcx {
         // 例：`(1..10).into_iter()` の `Range[{integer}].IntoIter` は、頭部で当てはまる impl が
         // `impl[I: Iterator] IntoIterator for I` だけで、その関連型 `I` は `Range[{integer}]` に決まる。
         // 関連型が元の推論変数だけで書けるとき（impl の型引数が残らないとき）に限って使う
-        let (at, probe) = single?;
+        let (at, mut probe) = single?;
+        // 関連型が引数の関連型で書かれていれば（`Zip[A, B].Item = (A.Item, B.Item)`）、先に正規化する。
+        // 例：`(0..3).zip(1..)` の要素は `({integer}, {integer})`
+        let mut has_proj = false;
+        at.walk(&mut |x| {
+            if matches!(x.kind(), TyKind::Projection(..)) {
+                has_proj = true;
+            }
+        });
+        let at = if has_proj {
+            let n = self.normalize(&mut probe, env, &at);
+            probe.resolve(&n)
+        } else {
+            at
+        };
         let roots: Vec<Ty> = vars.iter().map(|v| probe.resolve(v)).collect();
         let mut ok = true;
         at.walk(&mut |x| {

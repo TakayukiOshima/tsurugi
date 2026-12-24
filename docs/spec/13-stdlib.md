@@ -257,6 +257,35 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 21. 元の反復子が `DoubleEndedIterator` かつ `ExactSizeIterator` なら、`enumerate`・`take`・`skip`・`step_by`・`zip` も末尾から取り出せる。`enumerate` の末尾の番号は、それまでに返した数と残りの数から決まる（`v.iter().enumerate().rev()` は `(n - 1, …)` から始まる）。`take(n)` は先頭の n 個の範囲の外にある末尾の要素を、`zip` は長い方の末尾の余りを捨ててから返す。`step_by(k)` は先頭から k ごとの位置に当たる要素だけを末尾から返す。
 22. `size_hint()` は残りの要素数の `(下限, 上限)` を返す（上限が分からなければ `None`）。既定は `(0, None)` で、スライス・`Vec`・範囲・コレクションの反復子と `map`・`filter`・`take`・`skip`・`zip`・`chain`・`step_by`・`peekable` などのアダプタは正しい値を返す。`collect` で `Vec` を作るときは下限の数だけ先に確保する。誤った値を返す実装があっても安全性は損なわれない（確保の量が変わるだけ）。
 23. `DoubleEndedIterator` の `rposition(f)`（`Self: ExactSizeIterator`）は末尾から探して、最初に f が真になる要素の先頭からの位置を返す。
+24. 終わりのない範囲 `a..`（`RangeFrom[T]`、T は整数型）は `a`、`a + 1`、… を限りなく返す反復子で、`take`・`zip`・`take_while` などで止める（`size_hint` は `(usize.MAX, None)`）。値を返すときに次の値を計算するので、型の最大値を返す前にオーバーフローとしてパニックする（`for x in 254u8..` は `254` を返した後、`255` を返す前にパニックする）。整数リテラルの範囲（`(1..).zip(v)`、`for i in 0..`）は型が決まっていなくても反復でき、要素の型は整数の既定型の規則（§4.2）で決まる。`a..b`・`a..=b` の `zip` なども同じ。
+25. `std.iter` は反復子を作る関数を持つ（プレリュードにはない）。
+    | 関数 | 返す反復子 |
+    |---|---|
+    | `empty[T]()` | 何も返さない（`Empty[T]`） |
+    | `once(x)` | x を1回返す（`Once[T]`） |
+    | `once_with(f)` | 最初の `next` で f() を呼んで、その値を1回返す（`OnceWith[F]`） |
+    | `repeat(x)`（`T: Clone`） | x の複製を限りなく返す（`Repeat[T]`） |
+    | `repeat_n(x, n)`（`T: Clone`） | x を n 回返す。最後の1回は複製せず x そのものを返す（`RepeatN[T]`） |
+    | `repeat_with(f)` | f() の値を限りなく返す（`RepeatWith[F]`） |
+    | `from_fn(f)` | f()（`FnMut() -> Option[T]`）が `None` を返すまでその値を返す。状態はクロージャが捕捉した変数に持つ（`FromFn[F]`） |
+    | `successors(first, f)` | first（`Option[T]`）から始めて、直前の値 x への f(&x) を次の値として返し、`None` で終わる（`Successors[T, F]`） |
+
+    `empty`・`once`・`repeat_n` は `DoubleEndedIterator` と `ExactSizeIterator` を、`repeat` は `DoubleEndedIterator` を実装する。
+
+```tsurugi
+fn main() {
+    let words = ["a", "b", "c"]
+    let numbered: Vec[String] = (1..).zip(words.iter()).map(|(i, w)| format("{}:{}", i, w)).collect()
+    assert(numbered == [String.from("1:a"), String.from("2:b"), String.from("3:c")])
+    let mut n = 0
+    let v: Vec[i32] = std.iter.from_fn(|| { n += 1; if n <= 3 { Some(n * n) } else { None } }).collect()
+    assert(v == [1, 4, 9])
+    let p: Vec[u32] = std.iter.successors(Some(1u32), |x| if *x < 100 { Some(*x * 10) } else { None }).collect()
+    assert(p == [1, 10, 100])
+    let line: String = std.iter.repeat('-').take(5).collect()
+    assert(line == "-----")
+}
+```
 
 ```tsurugi
 fn main() {

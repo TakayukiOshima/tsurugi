@@ -38,6 +38,8 @@
 | §4 | 配列の長さの式（`[N + M]T` など）・正規化・逆算・後回しの等式 | run/array_len_expr、types/array_len_expr_normalize_ok、array_len_expr_solve_ok、array_len_expr_mismatch、array_len_expr_no_solution、array_len_expr_ambiguous、array_len_deferred_mismatch、array_len_div_zero |
 | §13.4 | f32 の表示（Display・Debug・指数・精度・符号・幅、f32 として最短の桁数） | run/float32_display |
 | §13.4・§5.7 | ToString（自分の型・列挙型・dyn Display・ジェネリックな境界、固有のメソッドと自分のトレイトの優先） | run/to_string |
+| §13.7 | 終わりのない範囲 a..、std.iter の反復子を作る関数、整数リテラルを含む zip の推論 | run/iter_sources |
+| §13.7 | a.. が型の最大値に達するとパニック | run/range_from_overflow |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
 | §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |
 | §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |

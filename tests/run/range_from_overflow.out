@@ -1,0 +1,4 @@
+254
+panic at <std>/prim.tsr:2371:22: attempt to add with overflow
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]
