@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：166 コード、197 種類のメッセージ。
+収録数：168 コード、199 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -163,6 +163,8 @@
 | E2087 | `continue '{ $name }` はラベル付きブロックを対象にできません。continue できるのはループだけです | `continue '{ $name }` cannot target a labeled block; only loops can be continued | ✓ |
 | E2088 | 関連型 `{ $name }` がトレイトの境界を満たしません: その `{ $assoc }` は `{ $expected }` でなければなりませんが `{ $found }` です | the associated type `{ $name }` does not satisfy the trait's bound: its `{ $assoc }` must be `{ $expected }`, found `{ $found }` | ✓ |
 | E2088 | 関連型 `{ $name }` = `{ $ty }` は、トレイトが求める `{ $bound }` を実装していません | the associated type `{ $name }` = `{ $ty }` does not implement `{ $bound }`, which the trait requires | ✓ |
+| E2089 | 関連型 `{ $name }` の引数は { $expected } 個ですが、{ $found } 個与えられました | the associated type `{ $name }` takes { $expected } generic argument(s), but { $found } were given | ✓ |
+| E2090 | 関連型 `{ $name }` の引数はトレイトの宣言と同じでなければなりません：宣言はライフタイム { $elt } 個・型と定数 { $ety } 個、実装はライフタイム { $flt } 個・型と定数 { $fty } 個です | the associated type `{ $name }` must have the same generic parameters as in the trait: the trait declares { $elt } lifetime and { $ety } type/constant parameter(s), the implementation { $flt } and { $fty } | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

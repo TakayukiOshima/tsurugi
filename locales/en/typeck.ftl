@@ -181,3 +181,6 @@ typeck-continue-labeled-block = `continue '{ $name }` cannot target a labeled bl
 # 関連型の境界（§8.4）
 typeck-assoc-bound-unmet = the associated type `{ $name }` = `{ $ty }` does not implement `{ $bound }`, which the trait requires
 typeck-assoc-bound-proj = the associated type `{ $name }` does not satisfy the trait's bound: its `{ $assoc }` must be `{ $expected }`, found `{ $found }`
+typeck-assoc-generic-count = the associated type `{ $name }` takes { $expected } generic argument(s), but { $found } were given
+    .note = lifetime arguments may be omitted, but type and constant arguments must all be written (`Self.Member[T]`)
+typeck-impl-assoc-generics = the associated type `{ $name }` must have the same generic parameters as in the trait: the trait declares { $elt } lifetime and { $ety } type/constant parameter(s), the implementation { $flt } and { $fty }

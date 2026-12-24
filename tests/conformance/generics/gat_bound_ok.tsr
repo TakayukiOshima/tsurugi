@@ -1,0 +1,12 @@
+// expect: ok
+// 境界と where 節を持つ GAT（§8.4.2）
+trait Container {
+    type Ref['a]: std.fmt.Debug where Self: 'a
+    fn first['a](&'a self) -> Self.Ref['a]
+}
+impl Container for Vec[i32] {
+    type Ref['a] = Option[&'a i32]
+    fn first['a](&'a self) -> Option[&'a i32] { self.iter().next() }
+}
+fn show[C: Container](c: &C) { println("{:?}", c.first()) }
+fn main() { show(&Vec.from([7, 8])) }

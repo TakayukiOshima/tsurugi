@@ -1,0 +1,74 @@
+// ジェネリックな関連型（GAT）：型引数の族・貸し出し反復子・境界と where 節（§8.4.2）
+trait Family {
+    type Member[T]
+    fn wrap[T](x: T) -> Self.Member[T]
+}
+struct OptionFamily
+impl Family for OptionFamily {
+    type Member[T] = Option[T]
+    fn wrap[T](x: T) -> Option[T] { Some(x) }
+}
+struct VecFamily
+impl Family for VecFamily {
+    type Member[T] = Vec[T]
+    fn wrap[T](x: T) -> Vec[T] { Vec.from([x]) }
+}
+fn both[F: Family](a: i32, b: String) -> (F.Member[i32], F.Member[String]) { (F.wrap(a), F.wrap(b)) }
+
+// 貸し出し反復子：返す要素が反復子自身を借用する
+trait Lending {
+    type Item['a] where Self: 'a
+    fn next['a](&'a mut self) -> Option[Self.Item['a]]
+}
+struct Windows { v: Vec[i32], pos: usize }
+impl Lending for Windows {
+    type Item['a] = &'a mut []i32 where Self: 'a
+    fn next['a](&'a mut self) -> Option[&'a mut []i32] {
+        if self.pos + 2 > self.v.len() { return None }
+        self.pos += 1
+        Some(&mut self.v[self.pos - 1..self.pos + 1])
+    }
+}
+fn total[L: Lending](l: &mut L) -> usize where for['a] L.Item['a]: std.fmt.Debug {
+    let mut n = 0
+    while let Some(x) = l.next() {
+        println("{:?}", x)
+        n += 1
+    }
+    n
+}
+
+// 境界と where 節を持つ GAT
+trait Container {
+    type Ref['a]: std.fmt.Debug where Self: 'a
+    fn first['a](&'a self) -> Self.Ref['a]
+}
+impl Container for Vec[i32] {
+    type Ref['a] = Option[&'a i32]
+    fn first['a](&'a self) -> Option[&'a i32] { self.iter().next() }
+}
+fn show[C: Container](c: &C) { println("{:?}", c.first()) }
+
+trait Fam {
+    type M[T]: Clone where T: Clone
+    fn mk[T: Clone](x: T) -> Self.M[T]
+}
+impl Fam for VecFamily {
+    type M[T] = Vec[T] where T: Clone
+    fn mk[T: Clone](x: T) -> Vec[T] { Vec.from([x, x.clone()]) }
+}
+fn dup[F: Fam](x: i32) -> (F.M[i32], F.M[i32]) {
+    let m = F.mk(x)
+    (m.clone(), m)
+}
+
+fn main() {
+    println("{:?} {:?}", both[OptionFamily](1, String.from("a")), both[VecFamily](2, String.from("b")))
+    let mut w = Windows { v: Vec.from([1, 2, 3, 4]), pos: 0 }
+    while let Some(s) = w.next() { s[0] += 10 }
+    println("{:?}", w.v)
+    let mut w2 = Windows { v: Vec.from([5, 6, 7]), pos: 0 }
+    println("{}", total(&mut w2))
+    show(&Vec.from([7, 8]))
+    println("{:?}", dup[VecFamily](4))
+}

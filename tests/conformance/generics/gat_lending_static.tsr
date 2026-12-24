@@ -1,0 +1,22 @@
+// expect: error E3020
+// L.Item['static] は 'static の借用を求める（§8.4.2）
+trait Lending {
+    type Item['a] where Self: 'a
+    fn next['a](&'a mut self) -> Option[Self.Item['a]]
+}
+struct Windows { v: Vec[i32], pos: usize }
+impl Lending for Windows {
+    type Item['a] = &'a mut []i32 where Self: 'a
+    fn next['a](&'a mut self) -> Option[&'a mut []i32] {
+        if self.pos + 2 > self.v.len() { return None }
+        self.pos += 1
+        Some(&mut self.v[self.pos - 1..self.pos + 1])
+    }
+}
+fn count[L: Lending](l: &mut L) -> usize {
+    let mut n = 0
+    while let Some(_x) = l.next() { n += 1 }
+    n
+}
+fn keep[L: Lending](l: &mut L) -> Option[L.Item['static]] { l.next() }
+fn main() { let mut w = Windows { v: Vec.from([1, 2, 3]), pos: 0 }; println("{}", count(&mut w)) }

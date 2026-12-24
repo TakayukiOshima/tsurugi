@@ -1,0 +1,8 @@
+// expect: error E2001
+// 引数の違う射影は別の型（§8.4.2）
+trait Family {
+    type Member[T]
+    fn wrap[T](x: T) -> Self.Member[T]
+}
+fn f[F: Family](m: F.Member[i32]) -> F.Member[bool] { m }
+fn main() {}

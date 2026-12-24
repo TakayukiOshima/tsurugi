@@ -1,0 +1,9 @@
+// expect: error E2088
+// ジェネリックな関連型の境界も実装が満たす（§8.4.2）
+struct NoClone
+trait Fam {
+    type M[T]: Clone where T: Clone
+}
+struct VF
+impl Fam for VF { type M[T] = NoClone }
+fn main() {}

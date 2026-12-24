@@ -661,6 +661,11 @@ impl Tcx {
             })
             .collect::<Vec<_>>()
             .into();
+        // ジェネリックな関連型（§8.4.2）：射影の引数はトレイトの引数の後ろに関連型自身の引数が続く
+        let nt = self.trait_param_count(tr).min(substs.len());
+        let assoc_args: Vec<GenericArg> = substs[nt..].to_vec();
+        let full_substs = substs.clone();
+        let substs: Substs = substs[..nt].to_vec().into();
         let trf = TraitRef { def: tr, substs: substs.clone() };
         let name = self.def(assoc).name.clone();
         match self.select(inf, env, &trf) {
@@ -691,7 +696,9 @@ impl Tcx {
                         isubsts = v.into();
                     }
                 }
-                let t = inf.resolve(&subst(t, &isubsts));
+                let mut isubsts: Vec<GenericArg> = isubsts.iter().cloned().collect();
+                isubsts.extend(assoc_args.iter().cloned());
+                let t = inf.resolve(&subst(t, &Substs::from(isubsts)));
                 let n = self.normalize(inf, env, &t);
                 Ok(Some(inf.resolve(&n)))
             }
@@ -704,7 +711,7 @@ impl Tcx {
                     }
                 }
                 for (ptr, a, t) in projs {
-                    if a != assoc || ptr.def != tr {
+                    if a != assoc || ptr.def != tr || !assoc_args.is_empty() {
                         continue;
                     }
                     let mut probe = inf.clone();
@@ -713,7 +720,7 @@ impl Tcx {
                         return Ok(Some(self.normalize(inf, env, &t)));
                     }
                 }
-                Ok(Some(Ty::new(TyKind::Projection(tr, substs, assoc))))
+                Ok(Some(Ty::new(TyKind::Projection(tr, full_substs, assoc))))
             }
             SelectResult::Ambiguous => Ok(self.uniform_assoc_var(inf, &trf, &name)),
             SelectResult::NoImpl => Err(()),

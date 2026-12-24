@@ -1,0 +1,8 @@
+error[E2090]: the associated type `Member` must have the same generic parameters as in the trait: the trait declares 0 lifetime and 1 type/constant parameter(s), the implementation 0 and 0
+ --> gat_impl_generics.tsr:8:10
+  |
+8 |     type Member = i32
+  |          ^^^^^^ 
+  |
+
+aborting due to 1 previous error(s)

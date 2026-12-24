@@ -1078,6 +1078,8 @@ pub struct TyDisplay<'a> {
     pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
     /// 不透明な型（`impl Trait`）の表示
     pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
+    /// ジェネリックな関連型の自身の引数の数（§8.4.2。`L.Item['a]` と書く）
+    pub assoc_own: &'a dyn Fn(DefId) -> usize,
 }
 
 /// 表示に使う名前の表
@@ -1085,11 +1087,12 @@ pub struct Show<'a> {
     pub name: &'a dyn Fn(DefId) -> String,
     pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
     pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
+    pub assoc_own: &'a dyn Fn(DefId) -> usize,
 }
 
 impl fmt::Display for TyDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits, opaque: self.opaque })
+        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits, opaque: self.opaque, assoc_own: self.assoc_own })
     }
 }
 
@@ -1282,7 +1285,23 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
             if let Some(GenericArg::Ty(st)) = s.first() {
                 write_ty(f, st, names)?;
             }
-            write!(f, ".{}", (names.name)(*a))
+            write!(f, ".{}", (names.name)(*a))?;
+            let own = (names.assoc_own)(*a).min(s.len());
+            if own > 0 {
+                write!(f, "[")?;
+                for (i, g) in s[s.len() - own..].iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    match g {
+                        GenericArg::Ty(t) => write_ty(f, t, names)?,
+                        GenericArg::Region(r) => write!(f, "{}", region_name(*r))?,
+                        GenericArg::Const(c) => write_const(f, c)?,
+                    }
+                }
+                write!(f, "]")?;
+            }
+            Ok(())
         }
         TyKind::Dyn(d, s, a, ..) => {
             let name = (names.name)(*d);
@@ -1323,6 +1342,6 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
 
 impl fmt::Debug for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None, opaque: &|d, i, _| format!("impl#{}.{}", d.0, i) })
+        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None, opaque: &|d, i, _| format!("impl#{}.{}", d.0, i), assoc_own: &|_| 0 })
     }
 }

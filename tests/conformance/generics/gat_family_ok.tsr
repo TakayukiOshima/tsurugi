@@ -1,0 +1,13 @@
+// expect: ok
+// 型引数の族：F.Member[i32] と F.Member[String] を同時に使える（§8.4.2）
+trait Family {
+    type Member[T]
+    fn wrap[T](x: T) -> Self.Member[T]
+}
+struct VF
+impl Family for VF {
+    type Member[T] = Vec[T]
+    fn wrap[T](x: T) -> Vec[T] { Vec.from([x]) }
+}
+fn both[F: Family](a: i32, b: String) -> (F.Member[i32], F.Member[String]) { (F.wrap(a), F.wrap(b)) }
+fn main() { let (x, y) = both[VF](1, String.from("s")); println("{:?} {:?}", x, y) }

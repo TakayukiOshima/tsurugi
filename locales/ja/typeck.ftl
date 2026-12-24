@@ -181,3 +181,6 @@ typeck-continue-labeled-block = `continue '{ $name }` はラベル付きブロ�
 # 関連型の境界（§8.4）
 typeck-assoc-bound-unmet = 関連型 `{ $name }` = `{ $ty }` は、トレイトが求める `{ $bound }` を実装していません
 typeck-assoc-bound-proj = 関連型 `{ $name }` がトレイトの境界を満たしません: その `{ $assoc }` は `{ $expected }` でなければなりませんが `{ $found }` です
+typeck-assoc-generic-count = 関連型 `{ $name }` の引数は { $expected } 個ですが、{ $found } 個与えられました
+    .note = ライフタイムの引数は省略できますが、型・定数の引数はすべて書きます（`Self.Member[T]`）
+typeck-impl-assoc-generics = 関連型 `{ $name }` の引数はトレイトの宣言と同じでなければなりません：宣言はライフタイム { $elt } 個・型と定数 { $ety } 個、実装はライフタイム { $flt } 個・型と定数 { $fty } 個です

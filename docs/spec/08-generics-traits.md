@@ -182,6 +182,59 @@ fn main() {
 3. 関連定数は `Tri.SIDES`（具体的な型）・`T.SIDES`（境界にそのトレイトを持つ型引数）・`Self.SIDES`（トレイトの既定のメソッド・既定値の中）で参照する。値はコンパイル時に計算し（§10）、型引数を通した参照は単相化の後に実装の値（なければ既定値）に決まる。ジェネリックな実装（`impl[T] Size for W[T] { const BYTES: usize = … }`）の値は型引数ごとに計算する。
 4. 関連定数を持つトレイトはトレイトオブジェクトにできない（E2066）。特殊化する実装は関連定数を上書きできない（E2079、§8.6.1）。
 
+### 8.4.2 ジェネリックな関連型
+
+関連型は自身のジェネリクスの引数（ライフタイム・型・定数）を持てる。
+
+1. 宣言：`type Item['a] where Self: 'a`、`type Member[T]`、`type Ref['a]: Debug where Self: 'a`。
+   - 境界（`: Debug`）と where 節は、宣言の引数を使ってよい。
+2. 実装：`type Item['a] = &'a mut []i32 where Self: 'a`。
+   - 引数の数と種類（ライフタイムか、型・定数か）はトレイトの宣言と同じでなければならない（E2090）。
+   - 名前は違ってもよい。
+3. 参照：`Self.Item['a]`・`L.Item['a]`・`F.Member[T]`。
+   - 型と定数の引数はすべて書く（E2089）。
+   - ライフタイムの引数は省略でき、省略した場合はほかの省略したライフタイムと同じに扱う。
+4. 正規化：実装の関連型の引数を、射影に与えた引数で置き換える。たとえば `VecFamily` の `F.Member[String]` は `Vec[String]` になる。
+   - 引数の違う射影は別の型である（`F.Member[i32]` と `F.Member[bool]` は一致しない）。
+5. 借用検査：ライフタイムの引数を持つ射影（`Self.Item['a]`）は、その引数のライフタイムの借用を含みうる型として扱う。
+   - 貸し出し反復子（返す要素が反復子自身を借用する）では、前の要素を使い終わるまで次を取り出せない。
+6. 関連型を持つトレイトと同じく、ジェネリックな関連型を持つトレイトもトレイトオブジェクトにできない（§8.10）。
+
+```tsurugi
+trait Lending {
+    type Item['a] where Self: 'a
+    fn next['a](&'a mut self) -> Option[Self.Item['a]]
+}
+struct Pairs { v: Vec[i32], pos: usize }
+impl Lending for Pairs {
+    type Item['a] = &'a mut []i32 where Self: 'a
+    fn next['a](&'a mut self) -> Option[&'a mut []i32] {
+        if self.pos + 2 > self.v.len() { return None }
+        self.pos += 1
+        Some(&mut self.v[self.pos - 1..self.pos + 1])
+    }
+}
+fn main() {
+    let mut p = Pairs { v: Vec.from([1, 2, 3]), pos: 0 }
+    while let Some(s) = p.next() { s[1] += s[0] }
+    assert(p.v == Vec.from([1, 3, 6]))
+}
+```
+
+```tsurugi
+// error: E3016
+trait Lending {
+    type Item['a] where Self: 'a
+    fn next['a](&'a mut self) -> Option[Self.Item['a]]
+}
+fn two[L: Lending](l: &mut L) {
+    let a = l.next()
+    let b = l.next()
+    let _ = (a, b)
+}
+fn main() {}
+```
+
 ## 8.5 実装（impl）
 
 ```

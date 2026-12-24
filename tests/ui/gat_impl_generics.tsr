@@ -1,0 +1,11 @@
+// 実装の関連型の引数はトレイトの宣言と同じ数・種類（§8.4.2）
+trait Family {
+    type Member[T]
+    fn wrap[T](x: T) -> Self.Member[T]
+}
+struct VF
+impl Family for VF {
+    type Member = i32
+    fn wrap[T](_x: T) -> i32 { 0 }
+}
+fn main() {}

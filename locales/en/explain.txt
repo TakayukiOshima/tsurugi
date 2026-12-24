@@ -253,3 +253,19 @@ Right:
     keep_first(|a, _b| a)
 Functions are judged by their signature (`fn f['x, 'y](a: &'x str, b: &'y str) -> &'x str` is fine),
 function pointers and `Fn` bounds with elided lifetimes are assumed to return from any argument.
+
+## E2089
+A generic associated type (§8.4.2) must be given all of its type and constant arguments.
+Lifetime arguments may be omitted.
+Wrong:
+    fn f[F: Family]() -> F.Member { … }        // trait declares `type Member[T]`
+Right:
+    fn f[F: Family]() -> F.Member[i32] { … }
+
+## E2090
+An implementation's associated type must declare the same generic parameters as the trait (§8.4.2):
+the same number of lifetimes and of type/constant parameters.
+Wrong:
+    impl Family for VecFamily { type Member = Vec[i32] }
+Right:
+    impl Family for VecFamily { type Member[T] = Vec[T] }

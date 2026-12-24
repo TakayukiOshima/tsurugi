@@ -641,7 +641,11 @@ impl Tcx {
         let f = |d: DefId| self.def_name(d);
         let lits = |d: DefId, i: usize, v: u64| self.const_param_ty(d, i).and_then(|ty| crate::ty::const_lit(&ty, v));
         let op = |d: DefId, i: u32, s: &Substs| self.opaque_str(d, i, s);
-        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits, opaque: &op })
+        let own = |a: DefId| {
+            let parent = self.def(a).parent.map(|p| self.all_generic_params(p).len()).unwrap_or(0);
+            self.all_generic_params(a).len().saturating_sub(parent)
+        };
+        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits, opaque: &op, assoc_own: &own })
     }
 
     /// 不透明な型の表示：`impl Iterator[Item = i32] + Send`
@@ -721,6 +725,11 @@ impl Tcx {
         self.generics.get(&d).unwrap_or(&self.empty_generics)
     }
     /// 定義自身の引数をすべて Param / Early にした恒等代入
+    /// トレイトの引数の数（Self を含む）。ジェネリックな関連型の射影の引数から、トレイトの引数を切り出すのに使う（§8.4.2）
+    pub fn trait_param_count(&self, tr: DefId) -> usize {
+        self.all_generic_params(tr).len()
+    }
+
     pub fn identity_substs(&self, d: DefId) -> Substs {
         let mut out = vec![];
         self.push_identity(d, &mut out);
