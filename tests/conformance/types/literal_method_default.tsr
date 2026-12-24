@@ -1,0 +1,9 @@
+// expect: ok
+// 型の決まっていない数値リテラルへのメソッド呼出しは既定型（i32・f64）の固有メソッドとして探す（§4.13）
+fn main() {
+    let x = -5
+    let y = 2.0
+    let a: i32 = x.abs()
+    let b: f64 = y.sqrt()
+    assert(a == 5 && b > 1.4 && 2.5.round() == 3.0)
+}

@@ -21,7 +21,10 @@
 | §2.3.1 | ビット演算子と比較の優先順位 | conformance/syntax/precedence_bitand |
 | §2.3.2 | 比較演算子の連鎖の禁止 | conformance/syntax/chained_comparison |
 | §1.5.1 | 整数リテラルの範囲 | conformance/types/int_literal_range |
+| §4.3 | 浮動小数点数の順序（total_cmp・partial_cmp）、NaN を考慮した min・max・clamp、関連定数と判定メソッド | run/float_ordering |
+| §4.3 | 浮動小数点数に Ord を求めたときの total_cmp の案内 | ui/float_not_ord |
 | §4.12 | 暗黙の型変換の禁止 | conformance/types/no_implicit_conversion、ui/type_mismatch |
+| §4.13 | 型の決まっていない数値リテラルへのメソッド呼出し（既定型で探す） | conformance/types/literal_method_default |
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |

@@ -1,0 +1,17 @@
+error[E2020]: `f64` はトレイト `Ord` を実装していません
+ --> float_not_ord.tsr:3:5
+  |
+3 |     v.sort()
+  |     ^^^^^^^^ 
+  |
+  = 注記: 浮動小数点数は NaN があるため全順序ではありません。`total_cmp`（例：`v.sort_by(|a, b| a.total_cmp(b))`）か `partial_cmp` で比べてください
+
+error[E2020]: `&f64` はトレイト `Ord` を実装していません
+ --> float_not_ord.tsr:4:14
+  |
+4 |     let _m = v.iter().max()
+  |              ^^^^^^^^^^^^^^ 
+  |
+  = 注記: 浮動小数点数は NaN があるため全順序ではありません。`total_cmp`（例：`v.sort_by(|a, b| a.total_cmp(b))`）か `partial_cmp` で比べてください
+
+2 件のエラーのためコンパイルを中止しました

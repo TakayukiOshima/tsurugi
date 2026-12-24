@@ -165,3 +165,6 @@ typeck-opaque-distinct = 戻り値の型の `impl Trait` は、境界が同じ�
 
 # トレイトの関連定数（§8.4.1）
 typeck-impl-const-ty-mismatch = 関連定数 `{ $name }` の型がトレイトと違います: `{ $expected }` が必要ですが `{ $found }` です
+
+# 浮動小数点数の順序（§4.3）
+typeck-float-not-ord = 浮動小数点数は NaN があるため全順序ではありません。`total_cmp`（例：`v.sort_by(|a, b| a.total_cmp(b))`）か `partial_cmp` で比べてください

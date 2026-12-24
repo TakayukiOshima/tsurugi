@@ -1,0 +1,17 @@
+error[E2020]: the trait `Ord` is not implemented for `f64`
+ --> float_not_ord.tsr:3:5
+  |
+3 |     v.sort()
+  |     ^^^^^^^^ 
+  |
+  = note: floating-point numbers are not totally ordered because of NaN; compare with `total_cmp` (e.g. `v.sort_by(|a, b| a.total_cmp(b))`) or `partial_cmp`
+
+error[E2020]: the trait `Ord` is not implemented for `&f64`
+ --> float_not_ord.tsr:4:14
+  |
+4 |     let _m = v.iter().max()
+  |              ^^^^^^^^^^^^^^ 
+  |
+  = note: floating-point numbers are not totally ordered because of NaN; compare with `total_cmp` (e.g. `v.sort_by(|a, b| a.total_cmp(b))`) or `partial_cmp`
+
+aborting due to 2 previous error(s)

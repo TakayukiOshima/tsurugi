@@ -1010,6 +1010,16 @@ impl<'a> FnCtxt<'a> {
         }
         let tname = self.tcx.def_name(tr.def);
         let mut d = Diagnostic::error("E2020", "typeck-trait-not-impl").arg("ty", self.tcx.ty_str(&st)).arg("trait", &tname).span(span);
+        // 浮動小数点数は Ord を実装しない（NaN があるため）：全順序の比較 total_cmp を案内する（§4.3）
+        if self.tcx.is_lang(tr.def, "Ord") {
+            let mut base = st.clone();
+            while let TyKind::Ref(_, _, u) = base.kind() {
+                base = u.clone();
+            }
+            if matches!(base.kind(), TyKind::Float(_)) {
+                d = d.note("typeck-float-not-ord");
+            }
+        }
         // クロージャの呼出し方が足りない：どの捕捉が原因かを示す
         if let (TyKind::Closure(_, idx, _), Some(_)) = (st.kind(), self.tcx.fn_trait_kind(tr.def)) {
             if let Some(ci) = self.res.closures.get(idx) {
@@ -2199,8 +2209,13 @@ impl<'a> FnCtxt<'a> {
 
     fn probe_step(&mut self, s: &Ty, name: &str, allow: &dyn Fn(SelfKind) -> bool) -> Option<(DefId, Substs)> {
         let ok_kind = |tcx: &Tcx, m: DefId| tcx.fn_sigs.get(&m).and_then(|x| x.self_kind).map(|k| allow(k)).unwrap_or(false);
-        // 1. 固有メソッド
-        if let Some(st) = simplify_ty(s) {
+        // 1. 固有メソッド。型の決まっていない数値リテラルの型は既定の型（i32・f64）として探す（§4.13）
+        let s_default = match s.kind() {
+            TyKind::Infer(InferTy::Int(_)) => Some(Ty::new(TyKind::Int(IntTy::I32))),
+            TyKind::Infer(InferTy::Float(_)) => Some(Ty::new(TyKind::Float(FloatTy::F64))),
+            _ => None,
+        };
+        if let Some(st) = simplify_ty(s_default.as_ref().unwrap_or(s)) {
             let imps = self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default();
             for imp in imps {
                 let Some(m) = self.tcx.impls[&imp].items.get(name).copied() else { continue };
@@ -2297,6 +2312,14 @@ impl<'a> FnCtxt<'a> {
     fn check_method_call(&mut self, e: ExprId, recv: ExprId, name: &tsr_syntax::ast::Ident, ga: Option<&Vec<hir::GenericArgHir>>, args: &[ExprId]) -> Ty {
         let rt = self.check_expr(recv);
         let span = self.span(e);
+        // 受け手の型がまだ決まっていなければ（`copied()` の要素型など）、保留中の義務を解いてから探す
+        let mut peel = self.shallow(&rt);
+        while let TyKind::Ref(_, _, u) = peel.kind() {
+            peel = self.shallow(u);
+        }
+        if matches!(peel.kind(), TyKind::Infer(InferTy::Var(_))) {
+            self.select_where_possible();
+        }
         let rts = self.shallow(&rt);
         if rts.is_error() {
             for a in args {

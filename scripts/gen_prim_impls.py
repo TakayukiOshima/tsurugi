@@ -189,7 +189,7 @@ impl {t} {{
 """ + (f"""    pub fn abs(self) -> {t} {{ if self < 0 {{ -self }} else {{ self }} }}
 """ if signed else "") + "}\n")
 
-for t, u in [("f64", "u64"), ("f32", "u32")]:
+for t, u, s, bm1, mx, eps, nanbits in [("f64", "u64", "i64", 63, "1.7976931348623157e308", "2.220446049250313e-16", "0x7ff8000000000000u64"), ("f32", "u32", "i32", 31, "3.4028235e38", "1.1920929e-7", "0x7fc00000u32")]:
     out.append(sums(t, "0.0", "1.0"))
     out.append(f"""impl std.clone.Clone for {t} {{
     fn clone(&self) -> {t} {{ *self }}
@@ -201,9 +201,51 @@ impl std.default.Default for {t} {{
     fn default() -> {t} {{ 0.0 }}
 }}
 impl {t} {{
+    /// 符号ビットの立っていない静かな NaN
+    pub const NAN: {t} = {t}.from_bits({nanbits})
+    pub const INFINITY: {t} = 1.0 / 0.0
+    pub const NEG_INFINITY: {t} = -1.0 / 0.0
+    pub const MAX: {t} = {mx}
+    pub const MIN: {t} = -{mx}
+    /// 1.0 と次に大きい値の差
+    pub const EPSILON: {t} = {eps}
     pub fn abs(self) -> {t} {{ if self < 0.0 {{ -self }} else {{ self }} }}
-    pub fn min(self, other: {t}) -> {t} {{ if self < other {{ self }} else {{ other }} }}
-    pub fn max(self, other: {t}) -> {t} {{ if self > other {{ self }} else {{ other }} }}
+    /// 小さいほう（片方が NaN ならもう片方）
+    pub fn min(self, other: {t}) -> {t} {{ if self.is_nan() || other < self {{ other }} else {{ self }} }}
+    /// 大きいほう（片方が NaN ならもう片方）
+    pub fn max(self, other: {t}) -> {t} {{ if self.is_nan() || other > self {{ other }} else {{ self }} }}
+    /// lo..=hi に収める（NaN は NaN のまま）
+    pub fn clamp(self, lo: {t}, hi: {t}) -> {t} {{
+        assert(lo <= hi, "clamp: lo must not exceed hi")
+        if self < lo {{ lo }} else if self > hi {{ hi }} else {{ self }}
+    }}
+    /// IEEE 754 の全順序（-NaN < -∞ < … < -0.0 < +0.0 < … < +∞ < +NaN）での比較
+    pub fn total_cmp(&self, other: &{t}) -> std.cmp.Ordering {{
+        let mut a = self.to_bits() as {s}
+        let mut b = other.to_bits() as {s}
+        a = a ^ ((((a >> {bm1}) as {u}) >> 1) as {s})
+        b = b ^ ((((b >> {bm1}) as {u}) >> 1) as {s})
+        if a < b {{ std.cmp.Ordering.Less }} else if a > b {{ std.cmp.Ordering.Greater }} else {{ std.cmp.Ordering.Equal }}
+    }}
+    /// 数としての比較。どちらかが NaN なら None
+    pub fn partial_cmp(&self, other: &{t}) -> Option[std.cmp.Ordering] {{
+        if *self < *other {{ Some(std.cmp.Ordering.Less) }}
+        else if *self > *other {{ Some(std.cmp.Ordering.Greater) }}
+        else if *self == *other {{ Some(std.cmp.Ordering.Equal) }}
+        else {{ None }}
+    }}
+    pub fn is_finite(self) -> bool {{ !self.is_nan() && !self.is_infinite() }}
+    pub fn is_infinite(self) -> bool {{ self == {t}.INFINITY || self == {t}.NEG_INFINITY }}
+    /// 符号ビットが立っているか（-0.0 と負の NaN を含む）
+    pub fn is_sign_negative(self) -> bool {{ (self.to_bits() >> {bm1}) == 1 }}
+    pub fn is_sign_positive(self) -> bool {{ !self.is_sign_negative() }}
+    /// 1.0・-1.0（符号ビットによる）か NaN
+    pub fn signum(self) -> {t} {{ if self.is_nan() {{ self }} else if self.is_sign_negative() {{ -1.0 }} else {{ 1.0 }} }}
+    pub fn ceil(self) -> {t} {{ -((-self).floor()) }}
+    /// 0 の方向に切り捨てる
+    pub fn trunc(self) -> {t} {{ if self < 0.0 {{ self.ceil() }} else {{ self.floor() }} }}
+    /// 最も近い整数（ちょうど中間なら 0 から遠いほう）
+    pub fn round(self) -> {t} {{ if self < 0.0 {{ -((-self + 0.5).floor()) }} else {{ (self + 0.5).floor() }} }}
     pub fn sqrt(self) -> {t} {{ std.intrinsics.sqrt_f64(self as f64) as {t} }}
     pub fn floor(self) -> {t} {{ std.intrinsics.floor_f64(self as f64) as {t} }}
     /// e の self 乗

@@ -165,3 +165,6 @@ typeck-opaque-distinct = each `impl Trait` in a return type is a distinct type, 
 
 # トレイトの関連定数（§8.4.1）
 typeck-impl-const-ty-mismatch = the type of the associated constant `{ $name }` differs from the trait: expected `{ $expected }`, found `{ $found }`
+
+# 浮動小数点数の順序（§4.3）
+typeck-float-not-ord = floating-point numbers are not totally ordered because of NaN; compare with `total_cmp` (e.g. `v.sort_by(|a, b| a.total_cmp(b))`) or `partial_cmp`
