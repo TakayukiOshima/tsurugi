@@ -581,5 +581,5 @@ impl Display for f32 {
     fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }
 }
 impl Debug for f32 {
-    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }
+    fn fmt(&self, f: &mut Formatter) -> Result { let v = *self as f64; Debug.fmt(&v, f) }
 }

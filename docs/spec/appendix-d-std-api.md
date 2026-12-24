@@ -5042,9 +5042,26 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 
 **`impl f64`**
 
+- `pub const NAN: f64 = f64.from_bits(0x7ff8000000000000u64)` — 符号ビットの立っていない静かな NaN
+- `pub const INFINITY: f64 = 1.0 / 0.0`
+- `pub const NEG_INFINITY: f64 = -1.0 / 0.0`
+- `pub const MAX: f64 = 1.7976931348623157e308`
+- `pub const MIN: f64 = -1.7976931348623157e308`
+- `pub const EPSILON: f64 = 2.220446049250313e-16` — 1.0 と次に大きい値の差
 - `pub fn abs(self) -> f64`
-- `pub fn min(self, other: f64) -> f64`
-- `pub fn max(self, other: f64) -> f64`
+- `pub fn min(self, other: f64) -> f64` — 小さいほう（片方が NaN ならもう片方）
+- `pub fn max(self, other: f64) -> f64` — 大きいほう（片方が NaN ならもう片方）
+- `pub fn clamp(self, lo: f64, hi: f64) -> f64` — lo..=hi に収める（NaN は NaN のまま）
+- `pub fn total_cmp(&self, other: &f64) -> std.cmp.Ordering` — IEEE 754 の全順序（-NaN < -∞ < … < -0.0 < +0.0 < … < +∞ < +NaN）での比較
+- `pub fn partial_cmp(&self, other: &f64) -> Option[std.cmp.Ordering]` — 数としての比較。どちらかが NaN なら None
+- `pub fn is_finite(self) -> bool`
+- `pub fn is_infinite(self) -> bool`
+- `pub fn is_sign_negative(self) -> bool` — 符号ビットが立っているか（-0.0 と負の NaN を含む）
+- `pub fn is_sign_positive(self) -> bool`
+- `pub fn signum(self) -> f64` — 1.0・-1.0（符号ビットによる）か NaN
+- `pub fn ceil(self) -> f64`
+- `pub fn trunc(self) -> f64` — 0 の方向に切り捨てる
+- `pub fn round(self) -> f64` — 最も近い整数（ちょうど中間なら 0 から遠いほう）
 - `pub fn sqrt(self) -> f64`
 - `pub fn floor(self) -> f64`
 - `pub fn exp(self) -> f64` — e の self 乗

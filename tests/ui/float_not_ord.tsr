@@ -1,0 +1,5 @@
+fn main() {
+    let mut v: Vec[f64] = Vec.from([2.0, 1.0])
+    v.sort()
+    let _m = v.iter().max()
+}

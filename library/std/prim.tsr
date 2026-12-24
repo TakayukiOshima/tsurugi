@@ -2329,9 +2329,51 @@ impl std.default.Default for f64 {
     fn default() -> f64 { 0.0 }
 }
 impl f64 {
+    /// 符号ビットの立っていない静かな NaN
+    pub const NAN: f64 = f64.from_bits(0x7ff8000000000000u64)
+    pub const INFINITY: f64 = 1.0 / 0.0
+    pub const NEG_INFINITY: f64 = -1.0 / 0.0
+    pub const MAX: f64 = 1.7976931348623157e308
+    pub const MIN: f64 = -1.7976931348623157e308
+    /// 1.0 と次に大きい値の差
+    pub const EPSILON: f64 = 2.220446049250313e-16
     pub fn abs(self) -> f64 { if self < 0.0 { -self } else { self } }
-    pub fn min(self, other: f64) -> f64 { if self < other { self } else { other } }
-    pub fn max(self, other: f64) -> f64 { if self > other { self } else { other } }
+    /// 小さいほう（片方が NaN ならもう片方）
+    pub fn min(self, other: f64) -> f64 { if self.is_nan() || other < self { other } else { self } }
+    /// 大きいほう（片方が NaN ならもう片方）
+    pub fn max(self, other: f64) -> f64 { if self.is_nan() || other > self { other } else { self } }
+    /// lo..=hi に収める（NaN は NaN のまま）
+    pub fn clamp(self, lo: f64, hi: f64) -> f64 {
+        assert(lo <= hi, "clamp: lo must not exceed hi")
+        if self < lo { lo } else if self > hi { hi } else { self }
+    }
+    /// IEEE 754 の全順序（-NaN < -∞ < … < -0.0 < +0.0 < … < +∞ < +NaN）での比較
+    pub fn total_cmp(&self, other: &f64) -> std.cmp.Ordering {
+        let mut a = self.to_bits() as i64
+        let mut b = other.to_bits() as i64
+        a = a ^ ((((a >> 63) as u64) >> 1) as i64)
+        b = b ^ ((((b >> 63) as u64) >> 1) as i64)
+        if a < b { std.cmp.Ordering.Less } else if a > b { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    /// 数としての比較。どちらかが NaN なら None
+    pub fn partial_cmp(&self, other: &f64) -> Option[std.cmp.Ordering] {
+        if *self < *other { Some(std.cmp.Ordering.Less) }
+        else if *self > *other { Some(std.cmp.Ordering.Greater) }
+        else if *self == *other { Some(std.cmp.Ordering.Equal) }
+        else { None }
+    }
+    pub fn is_finite(self) -> bool { !self.is_nan() && !self.is_infinite() }
+    pub fn is_infinite(self) -> bool { self == f64.INFINITY || self == f64.NEG_INFINITY }
+    /// 符号ビットが立っているか（-0.0 と負の NaN を含む）
+    pub fn is_sign_negative(self) -> bool { (self.to_bits() >> 63) == 1 }
+    pub fn is_sign_positive(self) -> bool { !self.is_sign_negative() }
+    /// 1.0・-1.0（符号ビットによる）か NaN
+    pub fn signum(self) -> f64 { if self.is_nan() { self } else if self.is_sign_negative() { -1.0 } else { 1.0 } }
+    pub fn ceil(self) -> f64 { -((-self).floor()) }
+    /// 0 の方向に切り捨てる
+    pub fn trunc(self) -> f64 { if self < 0.0 { self.ceil() } else { self.floor() } }
+    /// 最も近い整数（ちょうど中間なら 0 から遠いほう）
+    pub fn round(self) -> f64 { if self < 0.0 { -((-self + 0.5).floor()) } else { (self + 0.5).floor() } }
     pub fn sqrt(self) -> f64 { std.intrinsics.sqrt_f64(self as f64) as f64 }
     pub fn floor(self) -> f64 { std.intrinsics.floor_f64(self as f64) as f64 }
     /// e の self 乗
@@ -2405,9 +2447,51 @@ impl std.default.Default for f32 {
     fn default() -> f32 { 0.0 }
 }
 impl f32 {
+    /// 符号ビットの立っていない静かな NaN
+    pub const NAN: f32 = f32.from_bits(0x7fc00000u32)
+    pub const INFINITY: f32 = 1.0 / 0.0
+    pub const NEG_INFINITY: f32 = -1.0 / 0.0
+    pub const MAX: f32 = 3.4028235e38
+    pub const MIN: f32 = -3.4028235e38
+    /// 1.0 と次に大きい値の差
+    pub const EPSILON: f32 = 1.1920929e-7
     pub fn abs(self) -> f32 { if self < 0.0 { -self } else { self } }
-    pub fn min(self, other: f32) -> f32 { if self < other { self } else { other } }
-    pub fn max(self, other: f32) -> f32 { if self > other { self } else { other } }
+    /// 小さいほう（片方が NaN ならもう片方）
+    pub fn min(self, other: f32) -> f32 { if self.is_nan() || other < self { other } else { self } }
+    /// 大きいほう（片方が NaN ならもう片方）
+    pub fn max(self, other: f32) -> f32 { if self.is_nan() || other > self { other } else { self } }
+    /// lo..=hi に収める（NaN は NaN のまま）
+    pub fn clamp(self, lo: f32, hi: f32) -> f32 {
+        assert(lo <= hi, "clamp: lo must not exceed hi")
+        if self < lo { lo } else if self > hi { hi } else { self }
+    }
+    /// IEEE 754 の全順序（-NaN < -∞ < … < -0.0 < +0.0 < … < +∞ < +NaN）での比較
+    pub fn total_cmp(&self, other: &f32) -> std.cmp.Ordering {
+        let mut a = self.to_bits() as i32
+        let mut b = other.to_bits() as i32
+        a = a ^ ((((a >> 31) as u32) >> 1) as i32)
+        b = b ^ ((((b >> 31) as u32) >> 1) as i32)
+        if a < b { std.cmp.Ordering.Less } else if a > b { std.cmp.Ordering.Greater } else { std.cmp.Ordering.Equal }
+    }
+    /// 数としての比較。どちらかが NaN なら None
+    pub fn partial_cmp(&self, other: &f32) -> Option[std.cmp.Ordering] {
+        if *self < *other { Some(std.cmp.Ordering.Less) }
+        else if *self > *other { Some(std.cmp.Ordering.Greater) }
+        else if *self == *other { Some(std.cmp.Ordering.Equal) }
+        else { None }
+    }
+    pub fn is_finite(self) -> bool { !self.is_nan() && !self.is_infinite() }
+    pub fn is_infinite(self) -> bool { self == f32.INFINITY || self == f32.NEG_INFINITY }
+    /// 符号ビットが立っているか（-0.0 と負の NaN を含む）
+    pub fn is_sign_negative(self) -> bool { (self.to_bits() >> 31) == 1 }
+    pub fn is_sign_positive(self) -> bool { !self.is_sign_negative() }
+    /// 1.0・-1.0（符号ビットによる）か NaN
+    pub fn signum(self) -> f32 { if self.is_nan() { self } else if self.is_sign_negative() { -1.0 } else { 1.0 } }
+    pub fn ceil(self) -> f32 { -((-self).floor()) }
+    /// 0 の方向に切り捨てる
+    pub fn trunc(self) -> f32 { if self < 0.0 { self.ceil() } else { self.floor() } }
+    /// 最も近い整数（ちょうど中間なら 0 から遠いほう）
+    pub fn round(self) -> f32 { if self < 0.0 { -((-self + 0.5).floor()) } else { (self + 0.5).floor() } }
     pub fn sqrt(self) -> f32 { std.intrinsics.sqrt_f64(self as f64) as f32 }
     pub fn floor(self) -> f32 { std.intrinsics.floor_f64(self as f64) as f32 }
     /// e の self 乗

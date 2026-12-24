@@ -1,0 +1,23 @@
+// 浮動小数点数の順序：total_cmp・partial_cmp、NaN を考慮した min・max・clamp、関連定数と判定メソッド（§4.3）
+use std.cmp.Ordering
+
+fn main() {
+    let mut v = Vec.from([3.5, -1.0, f64.NAN, 0.0, -0.0, f64.INFINITY, 2.25, f64.NEG_INFINITY])
+    v.sort_by(|a, b| a.total_cmp(b))
+    println("{:?}", v)
+    let w = Vec.from([2.5, 9.0, -3.0, 4.0])
+    let mx = w.iter().copied().max_by(|a, b| a.total_cmp(b))
+    let mn = w.iter().copied().min_by(|a, b| a.partial_cmp(b).unwrap())
+    println("{:?} {:?}", mx, mn)
+    println("{:?} {:?} {:?}", 1.0.partial_cmp(&2.0), 2.0.partial_cmp(&2.0), f64.NAN.partial_cmp(&1.0))
+    println("{} {}", (-0.0).total_cmp(&0.0) == Ordering.Less, f64.NAN.total_cmp(&f64.INFINITY) == Ordering.Greater)
+    println("{} {} {}", f64.NAN.max(1.0), 2.0.min(f64.NAN), 7.5.clamp(0.0, 5.0))
+    println("{} {} {} {}", 2.5.round(), (-2.5).round(), (-2.7).trunc(), 2.1.ceil())
+    println("{} {} {}", f64.INFINITY.is_finite(), 1.0.is_finite(), (-0.0).is_sign_negative())
+    println("{} {} {}", (-3.0).signum(), f64.MAX > 1e308, f64.EPSILON < 1e-15)
+    let mut fs: Vec[f32] = Vec.from([1.5f32, -2.0f32, 0.5f32])
+    fs.sort_by(f32.total_cmp)
+    println("{:?} {}", fs, f32.INFINITY.is_infinite())
+    const BIG: f64 = f64.MAX / 2.0
+    println("{}", BIG > 1e300)
+}
