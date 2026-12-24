@@ -484,7 +484,7 @@ impl Tcx {
                 return b;
             }
             if segs.len() == 2 {
-                return self.lower_assoc_projection(scope, b, &segs[1].ident);
+                return self.lower_assoc_projection(scope, b, &segs[1].ident, segs[1].args.as_ref());
             }
             self.emit(Diagnostic::error("E1004", "resolve-bad-path").span(span));
             return Ty::error();
@@ -515,7 +515,7 @@ impl Tcx {
                             let base =
                                 self.lower_res_ty(scope, res, segs[i - 1].args.as_ref(), elided, holes, segs[i - 1].ident.span);
                             if i == segs.len() - 1 {
-                                return self.lower_assoc_projection(scope, base, &segs[i].ident);
+                                return self.lower_assoc_projection(scope, base, &segs[i].ident, segs[i].args.as_ref());
                             }
                         }
                     }
@@ -586,12 +586,55 @@ impl Tcx {
     }
 
     /// base.Name の関連型を解決する
-    pub fn lower_assoc_projection(&self, scope: &TyScope, base: Ty, name: &ast::Ident) -> Ty {
+    /// ジェネリックな関連型の引数（`Self.Item['a]`・`F.Member[T]`）を下げる（§8.4.2）。
+    /// 省略したライフタイム引数は消去し、型・定数の引数の数が合わなければ E2089
+    fn lower_assoc_args(&self, scope: &TyScope, ad: DefId, args: Option<&Vec<ast::GenericArg>>, span: Span) -> Option<Vec<GenericArg>> {
+        let parent = self.def(ad).parent.map(|p| self.generics_count_raw(p)).unwrap_or(0);
+        let own: Vec<GenericParamDef> = self.all_generic_params(ad).into_iter().filter(|p| p.index as usize >= parent).collect();
+        let given: Vec<&ast::GenericArg> = args.map(|a| a.iter().collect()).unwrap_or_default();
+        let n_lt = given.iter().filter(|a| matches!(a, ast::GenericArg::Lifetime(_))).count();
+        let n_other = given.len() - n_lt;
+        let want_lt = own.iter().filter(|p| p.kind == GenericParamKind::Lifetime).count();
+        let want_other = own.len() - want_lt;
+        if n_other != want_other || (n_lt != 0 && n_lt != want_lt) {
+            self.emit(
+                Diagnostic::error("E2089", "typeck-assoc-generic-count")
+                    .arg("name", &self.def(ad).name)
+                    .arg("expected", own.len().to_string())
+                    .arg("found", given.len().to_string())
+                    .span(span)
+                    .note("typeck-assoc-generic-count.note"),
+            );
+            return None;
+        }
+        let mut lts = given.iter().filter_map(|a| match a {
+            ast::GenericArg::Lifetime(l) => Some(l),
+            _ => None,
+        });
+        let mut others = given.iter().filter(|a| !matches!(a, ast::GenericArg::Lifetime(_)));
+        let mut out = vec![];
+        for p in &own {
+            out.push(match &p.kind {
+                GenericParamKind::Lifetime => match lts.next() {
+                    Some(l) => GenericArg::Region(self.lower_region(scope, &Some((*l).clone()), l.span, &mut Elided::Erased)),
+                    None => GenericArg::Region(Region::Erased),
+                },
+                _ => match others.next() {
+                    Some(ast::GenericArg::Type(t)) => GenericArg::Ty(self.lower_ty(scope, t, &mut Elided::Erased, &mut Holes::Forbid)),
+                    Some(ast::GenericArg::Const(e)) => GenericArg::Const(self.lower_const_expr(scope, e)),
+                    _ => GenericArg::Ty(Ty::error()),
+                },
+            });
+        }
+        Some(out)
+    }
+
+    pub fn lower_assoc_projection(&self, scope: &TyScope, base: Ty, name: &ast::Ident, args: Option<&Vec<ast::GenericArg>>) -> Ty {
         // impl の中の Self.Name。`impl[I: Iterator] IntoIterator for I { type Item = I.Item }` のように
         // Self が型引数のときは、境界からの解決を先にする（そうしないと I.Item が自分自身を指して循環する）
         let self_is_param = matches!(base.kind(), TyKind::Param(..));
         if !self_is_param {
-            if let Some(t) = self.impl_assoc_alias(scope, &base, name) {
+            if let Some(t) = self.impl_assoc_alias(scope, &base, name, args) {
                 return t;
             }
         }
@@ -617,7 +660,11 @@ impl Tcx {
             let tr = traits[i].clone();
             if let Some(td) = self.traits.get(&tr.def) {
                 if let Some((_, ad)) = td.assoc_tys.iter().find(|(n, _)| *n == name.name) {
-                    return Ty::new(TyKind::Projection(tr.def, tr.substs.clone(), *ad));
+                    // 射影の引数：トレイトの引数の後ろに関連型自身の引数を続ける（§8.4.2）
+                    let Some(extra) = self.lower_assoc_args(scope, *ad, args, name.span) else { return Ty::error() };
+                    let mut s: Vec<GenericArg> = tr.substs.iter().cloned().collect();
+                    s.extend(extra);
+                    return Ty::new(TyKind::Projection(tr.def, s.into(), *ad));
                 }
                 for sup in &td.supertraits {
                     traits.push(TraitRef { def: sup.def, substs: subst_substs(&sup.substs, &tr.substs) });
@@ -629,7 +676,7 @@ impl Tcx {
             }
         }
         if self_is_param {
-            if let Some(t) = self.impl_assoc_alias(scope, &base, name) {
+            if let Some(t) = self.impl_assoc_alias(scope, &base, name, args) {
                 return t;
             }
         }
@@ -640,7 +687,11 @@ impl Tcx {
                     let id = &self.impls[imp];
                     if id.self_ty == base {
                         if let Some(t) = id.assoc_tys.get(&name.name) {
-                            return t.clone();
+                            let Some(ad) = id.items.get(&name.name).copied() else { return t.clone() };
+                            let Some(extra) = self.lower_assoc_args(scope, ad, args, name.span) else { return Ty::error() };
+                            let mut s: Vec<GenericArg> = self.identity_substs(*imp).iter().cloned().collect();
+                            s.extend(extra);
+                            return subst(t, &Substs::from(s));
                         }
                     }
                 }
@@ -656,18 +707,23 @@ impl Tcx {
     }
 
     /// impl の中で `Self.Name`（base が impl の Self 型）を、その impl の `type Name = …` で解決する
-    fn impl_assoc_alias(&self, scope: &TyScope, base: &Ty, name: &ast::Ident) -> Option<Ty> {
+    fn impl_assoc_alias(&self, scope: &TyScope, base: &Ty, name: &ast::Ident, args: Option<&Vec<ast::GenericArg>>) -> Option<Ty> {
         let imp = scope.in_impl?;
         if Some(base) != scope.self_ty.as_ref() {
             return None;
         }
-        let d = self.impls[&imp].items.get(&name.name)?;
-        if self.def(*d).kind != DefKind::AssocTy {
+        let d = *self.impls[&imp].items.get(&name.name)?;
+        if self.def(d).kind != DefKind::AssocTy {
             return None;
         }
-        if let DefAst::TypeAlias(a) = &self.def(*d).ast {
+        if let DefAst::TypeAlias(a) = &self.def(d).ast {
             if let Some(t) = &a.ty {
-                return Some(self.lower_ty(scope, t, &mut Elided::Erased, &mut Holes::Forbid));
+                // 関連型自身のスコープで下げてから、自身の引数を与えた引数で置き換える（§8.4.2）
+                let t = self.lower_ty(&self.scope_for(d), t, &mut Elided::Erased, &mut Holes::Forbid);
+                let extra = self.lower_assoc_args(scope, d, args, name.span)?;
+                let mut s: Vec<GenericArg> = self.identity_substs(imp).iter().cloned().collect();
+                s.extend(extra);
+                return Some(subst(&t, &Substs::from(s)));
             }
         }
         None
@@ -869,12 +925,14 @@ impl Tcx {
                 continue;
             }
             let items = self.impls[&d].items.clone();
-            let scope = self.scope_for(d);
             let mut assoc = HashMap::new();
             for (name, it) in items {
                 if self.def(it).kind == DefKind::AssocTy {
                     if let DefAst::TypeAlias(a) = &self.def(it).ast {
                         if let Some(t) = &a.ty {
+                            // 関連型自身の引数（`type Item['a] = &'a T`）も見えるスコープで下げる（§8.4.2）。
+                            // 引数は impl の引数の後ろの位置になる
+                            let scope = self.scope_for(it);
                             assoc.insert(name, self.lower_ty(&scope, t, &mut Elided::Forbid, &mut Holes::Forbid));
                         }
                     }
@@ -1619,8 +1677,10 @@ impl Tcx {
                 if a.bounds.is_empty() {
                     continue;
                 }
-                let scope = self.scope_for(*tr);
-                let proj = Ty::new(TyKind::Projection(*tr, self.identity_substs(*tr), *ad));
+                // ジェネリックな関連型の境界は自身の引数も使える（§8.4.2）
+                let _ = tr;
+                let scope = self.scope_for(*ad);
+                let proj = Ty::new(TyKind::Projection(*tr, self.identity_substs(*ad), *ad));
                 let mut preds = vec![];
                 for b in &a.bounds {
                     preds.extend(self.lower_bound(&scope, b, proj.clone()));
@@ -1643,19 +1703,28 @@ impl Tcx {
             let id = &self.impls[&imp];
             let Some(trf) = &id.trait_ref else { continue };
             let Some(td) = self.traits.get(&trf.def) else { continue };
-            let env = self.param_env(imp);
             for (name, ad) in &td.assoc_tys {
                 let (Some(bs), Some(at)) = (self.assoc_bounds.get(ad), id.assoc_tys.get(name)) else { continue };
                 if at.has_error() {
                     continue;
                 }
+                // ジェネリックな関連型（§8.4.2）：トレイト側の自身の引数を、実装側の自身の引数（impl の引数の後ろ）に対応させる。
+                // 実装側の関連型の where 節も前提にする
+                let iad = id.items.get(name).copied();
+                let env = self.param_env(iad.unwrap_or(imp));
+                let mut ext: Vec<GenericArg> = trf.substs.iter().cloned().collect();
+                if let Some(iad) = iad {
+                    let n_imp = self.all_generic_params(imp).len();
+                    ext.extend(self.identity_substs(iad).iter().skip(n_imp).cloned());
+                }
+                let ext: Substs = ext.into();
                 let span = self.impl_item_span(imp, name).unwrap_or(id.span);
                 let mut unmet = false;
                 for p in bs {
                     let mut inf = InferTables::default();
                     // 主語の射影を実装の型に置き換える
                     let fix = |s: &Substs| -> Substs {
-                        let mut v = subst_substs(s, &trf.substs).to_vec();
+                        let mut v = subst_substs(s, &ext).to_vec();
                         v[0] = GenericArg::Ty(at.clone());
                         v.into()
                     };
@@ -1675,7 +1744,7 @@ impl Tcx {
                         }
                         Predicate::Projection(b, a, t) if !unmet => {
                             let goal = TraitRef { def: b.def, substs: fix(&b.substs) };
-                            let want = self.normalize(&mut inf, &env, &subst(t, &trf.substs));
+                            let want = self.normalize(&mut inf, &env, &subst(t, &ext));
                             let got = self.normalize(&mut inf, &env, &Ty::new(TyKind::Projection(goal.def, goal.substs.clone(), *a)));
                             if inf.unify(&erase_regions(&want), &erase_regions(&got)).is_err() {
                                 self.emit(
@@ -1934,6 +2003,31 @@ impl Tcx {
                                 );
                             }
                         }
+                    }
+                }
+                // ジェネリックな関連型（§8.4.2）：実装の関連型の引数はトレイトの宣言と同じ数・種類でなければならない
+                for (name, tad) in &td.assoc_tys {
+                    let Some(iad) = id.items.get(name).copied() else { continue };
+                    if self.def(iad).kind != DefKind::AssocTy {
+                        continue;
+                    }
+                    let own = |d: DefId| -> Vec<bool> {
+                        let parent = self.def(d).parent.map(|p| self.all_generic_params(p).len()).unwrap_or(0);
+                        self.all_generic_params(d).iter().filter(|p| p.index as usize >= parent).map(|p| p.kind == GenericParamKind::Lifetime).collect()
+                    };
+                    let (want, got) = (own(*tad), own(iad));
+                    if want != got {
+                        let lt = |v: &[bool]| v.iter().filter(|x| **x).count().to_string();
+                        let ty = |v: &[bool]| v.iter().filter(|x| !**x).count().to_string();
+                        self.emit(
+                            Diagnostic::error("E2090", "typeck-impl-assoc-generics")
+                                .arg("name", name)
+                                .arg("elt", lt(&want))
+                                .arg("ety", ty(&want))
+                                .arg("flt", lt(&got))
+                                .arg("fty", ty(&got))
+                                .span(self.impl_item_span(*imp, name).unwrap_or(id.span)),
+                        );
                     }
                 }
                 for (name, _) in &td.assoc_tys {

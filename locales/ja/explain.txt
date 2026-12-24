@@ -271,3 +271,17 @@ static はプログラムの実行時に存在する変数です。コンパイ�
     keep_first(|a, _b| a)
 関数はシグネチャで判断します（`fn f['x, 'y](a: &'x str, b: &'y str) -> &'x str` は渡せます）。
 省略したライフタイムを持つ関数ポインタ・Fn 境界は、どの引数からも戻り値を作りうるとみなします。
+
+## E2089
+ジェネリックな関連型（§8.4.2）には、型・定数の引数をすべて与えます。ライフタイムの引数は省略できます。
+誤り：
+    fn f[F: Family]() -> F.Member { … }        // トレイトは `type Member[T]` と宣言している
+正しい：
+    fn f[F: Family]() -> F.Member[i32] { … }
+
+## E2090
+実装の関連型は、トレイトの宣言と同じジェネリクスの引数（ライフタイムの数と、型・定数の引数の数）を持ちます（§8.4.2）。
+誤り：
+    impl Family for VecFamily { type Member = Vec[i32] }
+正しい：
+    impl Family for VecFamily { type Member[T] = Vec[T] }

@@ -1124,9 +1124,12 @@ impl<'a> Parser<'a> {
     fn type_alias(&mut self) -> PResult<TypeAlias> {
         self.expect(K::KwType)?;
         let name = self.ident()?;
-        let generics = self.generics()?;
+        let mut generics = self.generics()?;
         let bounds = if self.eat(K::Colon) { self.bounds()? } else { vec![] };
+        // ジェネリックな関連型の where 節（`type Item['a] where Self: 'a`・`type Item['a] = &'a T where Self: 'a`。§8.4.2）
+        self.where_clause(&mut generics)?;
         let ty = if self.eat(K::Eq) { Some(self.ty()?) } else { None };
+        self.where_clause(&mut generics)?;
         Ok(TypeAlias { name, generics, bounds, ty })
     }
 
