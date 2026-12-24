@@ -1,0 +1,6 @@
+// expect: error E2083
+// 自分自身を呼んだ結果だけを返すと中身の型が決まらない（§8.13）
+fn f(n: i32) -> impl std.fmt.Display {
+    if n > 0 { f(n - 1) } else { f(0) }
+}
+fn main() {}

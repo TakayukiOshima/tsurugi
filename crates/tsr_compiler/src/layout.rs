@@ -257,7 +257,7 @@ impl LayoutCx {
                 }
             }
             TyKind::Dyn(..) => Layout { size: 0, align: 8, scalar: None, fields: vec![], variants: Variants::Single, stride: 0 },
-            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Infer(_) => {
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Infer(_) => {
                 panic!("layout of non-monomorphic type `{}`", tcx.ty_str(t))
             }
         }

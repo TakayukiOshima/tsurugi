@@ -4,6 +4,7 @@
 use crate::ctx::*;
 use crate::resolve::Ns;
 use crate::ty::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use tsr_diag::{Diagnostic, Span};
@@ -30,6 +31,8 @@ pub enum Holes<'a> {
     Forbid,
     /// 本体：新しい推論変数を作る
     Infer(&'a mut dyn FnMut() -> Ty),
+    /// 関数のシグネチャ：`_` はエラー、`impl Trait` はこの関数で下ろす（§8.13）
+    Sig(&'a mut dyn FnMut(&TyScope, &[ast::Path], Span, &mut Elided) -> Ty),
 }
 
 pub enum Elided<'a> {
@@ -140,20 +143,31 @@ impl Tcx {
             T::Fn { params, ret, abi_c } => {
                 // 関数ポインタ型の中の参照は 'static 以外を許さない（v0.1）
                 let mut er = Elided::Erased;
+                let mut forbid = Holes::Forbid;
+                let holes = if matches!(holes, Holes::Sig(_)) { &mut forbid } else { holes };
                 let inputs = params.iter().map(|p| self.lower_ty(scope, p, &mut er, holes)).collect();
                 let output = ret.as_ref().map(|r| self.lower_ty(scope, r, &mut er, holes)).unwrap_or_else(Ty::unit);
                 Ty::new(TyKind::FnPtr(Rc::new(FnPtrSig { inputs, output, abi_c: *abi_c })))
             }
             T::Infer => match holes {
                 Holes::Infer(f) => f(),
-                Holes::Forbid => {
+                Holes::Forbid | Holes::Sig(_) => {
                     self.emit(Diagnostic::error("E2002", "typeck-hole-in-signature").span(t.span));
+                    Ty::error()
+                }
+            },
+            T::Impl(bounds) => match holes {
+                Holes::Sig(f) => f(scope, bounds, t.span, elided),
+                _ => {
+                    self.emit(Diagnostic::error("E2082", "typeck-impl-trait-position").span(t.span).note("typeck-impl-trait-position.note"));
                     Ty::error()
                 }
             },
             T::Dyn(bounds) => {
                 // トレイトオブジェクト：主トレイトは1つだけ。ほかに自動トレイト Send・Share と
                 // ライフタイム 'static を書ける（§8.10）
+                let mut forbid = Holes::Forbid;
+                let holes = if matches!(holes, Holes::Sig(_)) { &mut forbid } else { holes };
                 let mut principal: Option<TraitRef> = None;
                 let mut autos = 0u8;
                 let mut auto_principal = None;
@@ -374,7 +388,7 @@ impl Tcx {
                         }
                         _ => match holes {
                             Holes::Infer(f) => f(),
-                            Holes::Forbid => {
+                            Holes::Forbid | Holes::Sig(_) => {
                                 if given_other == 0 && n_other > 0 && !had_binding {
                                     self.emit(
                                         Diagnostic::error("E2010", "typeck-wrong-generic-count")
@@ -637,6 +651,11 @@ impl Tcx {
 
     /// 境界 `self_ty: Trait[Args, Name = Ty, …]` を述語にする。関連型の束縛は Projection 述語になる
     pub fn lower_bound(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty) -> Vec<Predicate> {
+        self.lower_bound_el(scope, p, self_ty, &mut Elided::Erased)
+    }
+
+    /// 省略したライフタイムを `elided` で決める版（戻り値の位置の `impl Trait` の境界。§8.13）
+    pub fn lower_bound_el(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided) -> Vec<Predicate> {
         // ライフタイムの境界 `T: 'a`（構文解析で `'a` という名前の1区間のパスにしてある）
         if let Some(name) = p
             .segments
@@ -662,7 +681,11 @@ impl Tcx {
                 }
             });
         }
-        let Some(tr) = self.lower_trait_path(scope, &path, self_ty, &mut Elided::Erased, &mut Holes::Forbid) else { return vec![] };
+        // `Fn(&str) -> usize` の中の省略した参照は、関数ポインタ型と同じく消去する
+        let is_fn_sugar = path.segments.last().map(|s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")).unwrap_or(false);
+        let mut erased = Elided::Erased;
+        let elided: &mut Elided = if is_fn_sugar { &mut erased } else { elided };
+        let Some(tr) = self.lower_trait_path(scope, &path, self_ty, elided, &mut Holes::Forbid) else { return vec![] };
         let mut out = vec![Predicate::Trait(tr.clone())];
         let mut seen: Vec<String> = vec![];
         for (n, t) in bindings {
@@ -697,7 +720,7 @@ impl Tcx {
                 continue;
             }
             seen.push(n.name.clone());
-            let ty = self.lower_ty(scope, &t, &mut Elided::Erased, &mut Holes::Forbid);
+            let ty = self.lower_ty(scope, &t, elided, &mut Holes::Forbid);
             out.push(Predicate::Projection(owner, ad, ty));
         }
         out
@@ -1046,8 +1069,21 @@ impl Tcx {
     fn compute_fn_sig(&mut self, d: DefId) {
         let DefAst::Fn(f) = self.def(d).ast.clone() else { return };
         let def = self.def(d).clone();
-        let mut synth: Vec<GenericParamDef> = vec![];
+        let synth: RefCell<Vec<GenericParamDef>> = RefCell::new(vec![]);
         let base_idx = self.generics.get(&d).map(|g| g.count()).unwrap_or(0) as u32;
+        // `impl Trait` を書ける関数か（§8.13）：自由関数と固有 impl のメソッド。トレイトの宣言・実装のメソッドと
+        // 外部関数には書けない
+        let impl_trait_ok = f.abi.is_none()
+            && match def.parent {
+                Some(p) => match self.def(p).kind {
+                    DefKind::Impl => self.impls[&p].trait_ref.is_none(),
+                    DefKind::Trait => false,
+                    _ => true,
+                },
+                None => true,
+            };
+        // 引数の位置の `impl Trait`：匿名の型引数（番号, 名前, 境界）
+        let impl_args: RefCell<Vec<(u32, Rc<str>, Vec<ast::Path>)>> = RefCell::new(vec![]);
         let scope = self.scope_for(d);
         let is_intrinsic = def.has_attr("intrinsic");
         let mut input_regions: Vec<Region> = vec![];
@@ -1057,9 +1093,11 @@ impl Tcx {
         let mut self_kind = None;
         {
             let mut mk = |span: Span| -> Region {
+                let mut synth = synth.borrow_mut();
                 let i = base_idx + synth.len() as u32;
+                let name = format!("'_{}", synth.len());
                 synth.push(GenericParamDef {
-                    name: format!("'_{}", synth.len()),
+                    name,
                     index: i,
                     kind: GenericParamKind::Lifetime,
                     span,
@@ -1090,9 +1128,29 @@ impl Tcx {
                 inputs.push(t);
                 input_spans.push(sp.span);
             }
+            let mut arg_impl = |_: &TyScope, bounds: &[ast::Path], span: Span, _: &mut Elided| -> Ty {
+                if !impl_trait_ok {
+                    self.emit(Diagnostic::error("E2082", "typeck-impl-trait-position").span(span).note("typeck-impl-trait-position.note"));
+                    return Ty::error();
+                }
+                let mut synth = synth.borrow_mut();
+                let i = base_idx + synth.len() as u32;
+                let text = bounds.iter().map(|b| self.sm.snippet(b.span).to_string()).collect::<Vec<_>>().join(" + ");
+                let name: Rc<str> = format!("impl {}", text).into();
+                synth.push(GenericParamDef {
+                    name: name.to_string(),
+                    index: i,
+                    kind: GenericParamKind::Type,
+                    span,
+                    synthetic: true,
+                    infer_from_body: false,
+                });
+                impl_args.borrow_mut().push((i, name.clone(), bounds.to_vec()));
+                Ty::new(TyKind::Param(i, name))
+            };
             for p in &f.params {
                 let mut el = Elided::Synth(&mut mk);
-                let t = self.lower_ty(&scope, &p.ty, &mut el, &mut Holes::Forbid);
+                let t = self.lower_ty(&scope, &p.ty, &mut el, &mut Holes::Sig(&mut arg_impl));
                 inputs.push(t);
                 input_spans.push(p.ty.span);
             }
@@ -1118,6 +1176,8 @@ impl Tcx {
             };
         let mut output_err: Option<Span> = None;
         let mut infer_param: Option<u32> = None;
+        // 戻り値の位置の `impl Trait`：不透明な型の境界（Self の代入は後で恒等代入にする）
+        let ret_opaques: RefCell<Vec<(Vec<Predicate>, Span)>> = RefCell::new(vec![]);
         let output = match &f.ret {
             None => Ty::unit(),
             Some(rt) => {
@@ -1132,6 +1192,7 @@ impl Tcx {
                         let i = match infer_param {
                             Some(i) => i,
                             None => {
+                                let mut synth = synth.borrow_mut();
                                 let i = base_idx + synth.len() as u32;
                                 synth.push(GenericParamDef {
                                     name: "'_ret".into(),
@@ -1151,7 +1212,27 @@ impl Tcx {
                     Region::Erased
                 };
                 let mut el = Elided::Synth(&mut out_mk);
-                self.lower_ty(&scope, rt, &mut el, &mut Holes::Forbid)
+                let mut ret_impl = |scope: &TyScope, bounds: &[ast::Path], span: Span, el: &mut Elided| -> Ty {
+                    if !impl_trait_ok {
+                        self.emit(Diagnostic::error("E2082", "typeck-impl-trait-position").span(span).note("typeck-impl-trait-position.note"));
+                        return Ty::error();
+                    }
+                    let k = ret_opaques.borrow().len() as u32;
+                    let self_ty = Ty::new(TyKind::Opaque(d, k, empty_substs()));
+                    let mut preds = vec![];
+                    let mut has_trait = false;
+                    for b in bounds {
+                        let ps = self.lower_bound_el(scope, b, self_ty.clone(), el);
+                        has_trait |= ps.iter().any(|p| matches!(p, Predicate::Trait(_)));
+                        preds.extend(ps);
+                    }
+                    if !has_trait {
+                        self.emit(Diagnostic::error("E2082", "typeck-impl-trait-no-trait").span(span));
+                    }
+                    ret_opaques.borrow_mut().push((preds, span));
+                    self_ty
+                };
+                self.lower_ty(&scope, rt, &mut el, &mut Holes::Sig(&mut ret_impl))
             }
         };
         if let Some(span) = output_err {
@@ -1164,10 +1245,35 @@ impl Tcx {
                     .fix(span, fix, "borrowck-missing-lifetime-ret.fix"),
             );
         }
+        let synth = synth.into_inner();
         if !synth.is_empty() {
             let g = self.generics.entry(d).or_default();
             g.params.extend(synth);
         }
+        // 引数の位置の `impl Trait` の境界を、匿名の型引数の述語にする
+        let impl_args = impl_args.into_inner();
+        if !impl_args.is_empty() {
+            let mut extra = vec![];
+            for (i, name, bounds) in impl_args {
+                let pt = Ty::new(TyKind::Param(i, name));
+                for b in &bounds {
+                    extra.extend(self.lower_bound(&scope, b, pt.clone()));
+                }
+            }
+            self.predicates.entry(d).or_default().extend(extra);
+        }
+        // 戻り値の位置の `impl Trait`：Self の代入を関数の恒等代入にする
+        let ret_opaques = ret_opaques.into_inner();
+        let output = if ret_opaques.is_empty() {
+            output
+        } else {
+            let mut fix = FixOpaque(d, self.identity_substs(d));
+            for (k, (preds, span)) in ret_opaques.into_iter().enumerate() {
+                let preds = preds.iter().map(|p| fold_predicate(&mut fix, p)).collect();
+                self.opaques.insert((d, k as u32), crate::ctx::OpaqueDef { preds, span });
+            }
+            fix.fold_ty(&output)
+        };
         let mut must_use = def.has_attr("must_use");
         let mut track_caller = def.has_attr("track_caller");
         if let Some(p) = def.parent {
@@ -1721,7 +1827,7 @@ pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {
             out.push(*r);
             collect_regions(i, out);
         }
-        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) => {
+        TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) | TyKind::Opaque(_, _, s) => {
             for a in s.iter() {
                 match a {
                     GenericArg::Ty(t) => collect_regions(t, out),
@@ -1757,4 +1863,27 @@ fn dyn_any_lifetime(t: &Ty) -> Ty {
 /// 型の構文が `Self` そのものか
 fn is_self_ty(t: &ast::Type) -> bool {
     matches!(&t.kind, ast::TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" && p.segments[0].args.is_none())
+}
+
+/// 収集中に作った `Opaque(d, k, [])` の代入を、関数 d の恒等代入にする
+struct FixOpaque(DefId, Substs);
+impl TyFolder for FixOpaque {
+    fn fold_ty(&mut self, t: &Ty) -> Ty {
+        let t = self.super_fold_ty(t);
+        if let TyKind::Opaque(d, k, s) = t.kind() {
+            if *d == self.0 && s.is_empty() {
+                return Ty::new(TyKind::Opaque(*d, *k, self.1.clone()));
+            }
+        }
+        t
+    }
+}
+
+pub fn fold_predicate(f: &mut dyn TyFolder, p: &Predicate) -> Predicate {
+    match p {
+        Predicate::Trait(tr) => Predicate::Trait(TraitRef { def: tr.def, substs: f.fold_substs(&tr.substs) }),
+        Predicate::Projection(tr, a, t) => Predicate::Projection(TraitRef { def: tr.def, substs: f.fold_substs(&tr.substs) }, *a, f.fold_ty(t)),
+        Predicate::Outlives(a, b) => Predicate::Outlives(f.fold_region(*a), f.fold_region(*b)),
+        Predicate::TypeOutlives(t, r) => Predicate::TypeOutlives(f.fold_ty(t), f.fold_region(*r)),
+    }
 }

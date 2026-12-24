@@ -237,6 +237,12 @@ impl InferTables {
                 }
                 self.unify_substs(s1, s2)
             }
+            (Opaque(d1, i1, s1), Opaque(d2, i2, s2)) => {
+                if d1 != d2 || i1 != i2 {
+                    return Err(UnifyError::Mismatch);
+                }
+                self.unify_substs(s1, s2)
+            }
             (Projection(t1, s1, a1), Projection(t2, s2, a2)) => {
                 if t1 != t2 || a1 != a2 {
                     return Err(UnifyError::Mismatch);

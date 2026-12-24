@@ -1,0 +1,4 @@
+// expect: error E2020
+// 中身の型は境界を満たさなければならない（§8.13）
+fn f() -> impl Iterator[Item = i32] { 5 }
+fn main() {}

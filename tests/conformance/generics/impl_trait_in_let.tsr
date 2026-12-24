@@ -1,0 +1,5 @@
+// expect: error E2082
+// impl Trait は関数の引数と戻り値の型にだけ書ける（§8.13）
+fn main() {
+    let x: impl std.fmt.Display = 1
+}

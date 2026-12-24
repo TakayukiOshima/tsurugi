@@ -152,3 +152,12 @@ typeck-unused-must-use-fn = unused return value of `{ $name }` that must be used
 typeck-unused-must-use-ty = unused value of type `{ $ty }` that must be used
 typeck-unused-must-use-reason = { $reason }
 typeck-unused-must-use-fix = use the value, or discard it explicitly with `let _ =`
+
+# impl Trait（§8.13）
+typeck-impl-trait-position = `impl Trait` is only allowed in the parameter and return types of functions and inherent methods
+typeck-impl-trait-position.note = use a generic parameter (`[T: Trait]`) or a trait object (`Box[dyn Trait]`) instead
+typeck-impl-trait-no-trait = `impl` needs at least one trait
+typeck-opaque-recursive = cannot infer the type hidden behind `impl Trait`: the function returns the result of calling itself
+typeck-opaque-recursive.note = return a concrete value on every path, or use `Box[dyn Trait]` for a recursive result
+typeck-opaque-unknown = cannot infer the type hidden behind `impl Trait` from the function body
+typeck-opaque-distinct = each `impl Trait` in a return type is a distinct type, even if the bounds are the same

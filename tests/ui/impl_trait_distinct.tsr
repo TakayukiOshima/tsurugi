@@ -1,0 +1,7 @@
+// 別々の関数の impl Trait は別の型（§8.13）
+fn a() -> impl std.fmt.Display { 1 }
+fn b() -> impl std.fmt.Display { 2 }
+fn main() {
+    let mut x = a()
+    x = b()
+}

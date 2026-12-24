@@ -692,6 +692,9 @@ pub enum TyKind {
     /// トレイトオブジェクト：主トレイト、その引数（Self を除く）、追加の自動トレイト（AUTO_SEND・AUTO_SHARE のビット集合）、
     /// 具体型に含まれる参照の生存期間の下限（`dyn Tr + 'a`。省略時は `&'a dyn Tr` なら 'a、それ以外は 'static。§8.10.5）
     Dyn(DefId, Substs, u8, Region),
+    /// 戻り値の位置の `impl Trait`（§8.13）：定義した関数、その中の番号、関数の（親を含む）ジェネリクス引数への代入。
+    /// 呼び出す側からは境界だけが分かる。単相化で中身の型（関数本体から推論した型）に置き換える
+    Opaque(DefId, u32, Substs),
     Infer(InferTy),
     Error,
 }
@@ -909,7 +912,7 @@ impl Ty {
     pub fn has_params(&self) -> bool {
         let mut found = false;
         self.walk(&mut |t| {
-            if matches!(t.kind(), TyKind::Param(..) | TyKind::Projection(..)) {
+            if matches!(t.kind(), TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..)) {
                 found = true
             }
             if let TyKind::Array(_, c) = t.kind() {
@@ -938,7 +941,7 @@ impl Ty {
         match self.kind() {
             TyKind::Tuple(v) => v.iter().for_each(|t| t.walk(f)),
             TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
-            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) => {
+            TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) | TyKind::Opaque(_, _, s) => {
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
                         t.walk(f)
@@ -986,6 +989,7 @@ pub trait TyFolder {
             TyKind::FnDef(d, s) => TyKind::FnDef(*d, self.fold_substs(s)),
             TyKind::Closure(d, i, s) => TyKind::Closure(*d, *i, self.fold_substs(s)),
             TyKind::Projection(tr, s, a) => TyKind::Projection(*tr, self.fold_substs(s), *a),
+            TyKind::Opaque(d, i, s) => TyKind::Opaque(*d, *i, self.fold_substs(s)),
             TyKind::Dyn(d, s, a, r) => TyKind::Dyn(*d, self.fold_substs(s), *a, self.fold_region(*r)),
             TyKind::FnPtr(sig) => TyKind::FnPtr(Rc::new(FnPtrSig {
                 inputs: sig.inputs.iter().map(|x| self.fold_ty(x)).collect(),
@@ -1069,17 +1073,20 @@ pub struct TyDisplay<'a> {
     /// 定義 d の i 番目の値引数が `bool`・`char` なら、値 v をその型のリテラルとして書いたもの（`true`・`'a'`）。
     /// None なら数として書く
     pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
+    /// 不透明な型（`impl Trait`）の表示
+    pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
 }
 
 /// 表示に使う名前の表
 pub struct Show<'a> {
     pub name: &'a dyn Fn(DefId) -> String,
     pub lits: &'a dyn Fn(DefId, usize, u64) -> Option<String>,
+    pub opaque: &'a dyn Fn(DefId, u32, &Substs) -> String,
 }
 
 impl fmt::Display for TyDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits })
+        write_ty(f, self.ty, &Show { name: self.names, lits: self.lits, opaque: self.opaque })
     }
 }
 
@@ -1267,6 +1274,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
             }
         }
         TyKind::Param(_, n) => write!(f, "{}", n),
+        TyKind::Opaque(d, i, s) => write!(f, "{}", (names.opaque)(*d, *i, s)),
         TyKind::Projection(_tr, s, a) => {
             if let Some(GenericArg::Ty(st)) = s.first() {
                 write_ty(f, st, names)?;
@@ -1312,6 +1320,6 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
 
 impl fmt::Debug for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None })
+        write_ty(f, self, &Show { name: &def_table::debug_name, lits: &|_, _, _| None, opaque: &|d, i, _| format!("impl#{}.{}", d.0, i) })
     }
 }

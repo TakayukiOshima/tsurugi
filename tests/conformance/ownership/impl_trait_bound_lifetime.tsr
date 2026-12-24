@@ -1,0 +1,4 @@
+// expect: error E3020
+// 境界に書いたライフタイム（Item = &'static i32）より短い借用は返せない（§8.13）
+fn f(x: &i32) -> impl Iterator[Item = &'static i32] { Some(x).into_iter() }
+fn main() {}
