@@ -219,7 +219,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         return false;
     }
     // 単項演算子の後には空白を入れない
-    let unary_prev = matches!(p, Minus | Bang | Star | Amp | AndAnd) && !pp.map(is_operand_end).unwrap_or(false);
+    // ラベル（'a）は値ではない：`break 'a -1` の - は単項
+    let unary_prev = matches!(p, Minus | Bang | Star | Amp | AndAnd) && (!pp.map(is_operand_end).unwrap_or(false) || pp == Some(Lifetime) && p == Minus);
     if unary_prev {
         return false;
     }

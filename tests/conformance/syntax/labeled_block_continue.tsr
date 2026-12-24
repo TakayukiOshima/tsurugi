@@ -1,0 +1,9 @@
+// expect: error E2087
+// continue の対象はループだけで、ラベル付きブロックは指せない（§5.6.1）
+fn main() {
+    loop {
+        'a: {
+            continue 'a
+        }
+    }
+}

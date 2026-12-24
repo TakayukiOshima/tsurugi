@@ -171,6 +171,15 @@ impl std.iter.FromIterator[String] for String {
         s
     }
 }
+/// `s + "…"`：s をムーブして後ろに付け足す（§13.5）
+impl['a] std.ops.Add[&'a str] for String {
+    type Output = String
+    fn add(mut self, rhs: &'a str) -> String { self.push_str(rhs); self }
+}
+/// `s += "…"`
+impl['a] std.ops.AddAssign[&'a str] for String {
+    fn add_assign(&mut self, rhs: &'a str) { self.push_str(rhs) }
+}
 impl std.clone.Clone for String {
     fn clone(&self) -> String { String { vec: self.vec.clone() } }
 }

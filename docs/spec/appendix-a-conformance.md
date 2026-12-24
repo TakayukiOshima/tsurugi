@@ -53,6 +53,8 @@
 | §7.4 | &mut を経由した書込みと変数の mut | ownership/write_through_mut_ref_field、write_through_shared_in_mut_ref、reassign_mut_ref_field_needs_mut |
 | §5.5.3 | if let | run/if_let_labels、conformance/patterns/if_let_forms、types/if_let_without_else_unit、borrowck-reject/if_let_mut_borrow_then_read、if_let_moves_scrutinee |
 | §5.6 | while let・ラベル付きの break/continue | run/if_let_labels、let_else_comptime、conformance/patterns/if_let_forms、syntax/undeclared_label、label_in_closure、label_on_block、types/labeled_break_value_in_while、borrowck-reject/while_let_borrow_then_push、labeled_break_dangling |
+| §5.6.1 | ラベル付きブロック（値・入れ子のループからの脱出・ムーブ・定数の中） | run/labeled_block, conformance/syntax/labeled_block_ok |
+| §5.6.1 | ラベル付きブロックの誤り（ラベルのない break、continue の対象、値の型の不一致） | conformance/syntax/labeled_block_unlabeled_break, conformance/syntax/labeled_block_continue, conformance/types/labeled_block_type_mismatch |
 | §5.7 | メソッドの探索（値渡しの self を先に選ぶ） | generics/method_by_value_first |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
 | §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |

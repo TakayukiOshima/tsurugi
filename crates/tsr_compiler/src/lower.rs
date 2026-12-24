@@ -20,7 +20,8 @@ pub struct Lowerer<'t> {
     body: Body,
     scopes: Vec<Vec<(String, LocalId)>>,
     /// 囲んでいるループのラベル（内側が後ろ）
-    loops: Vec<Option<String>>,
+    /// break・continue の対象（ラベル、ラベル付きブロックか）
+    loops: Vec<(Option<String>, bool)>,
     /// 次に作るループに付けるラベル
     pending_label: Option<String>,
     in_closure: u32,
@@ -108,19 +109,29 @@ impl<'t> Lowerer<'t> {
     }
     fn push_loop(&mut self) {
         let l = self.pending_label.take();
-        self.loops.push(l);
+        self.loops.push((l, false));
     }
     /// break・continue の対象のループ（内側から何個外側か）
-    fn loop_target(&self, label: &Option<ast::Ident>, span: Span) -> u32 {
+    /// continue なら is_continue。ラベル付きブロック（§5.6.1）へは break だけができ、ラベルのない
+    /// break・continue はラベル付きブロックを越えられない（どれを指すか紛らわしいため）
+    fn loop_target(&self, label: &Option<ast::Ident>, span: Span, is_continue: bool) -> u32 {
         match label {
             None => {
                 if self.loops.is_empty() {
                     self.err(Diagnostic::error("E2018", "typeck-break-outside-loop").span(span));
+                } else if self.loops.last().unwrap().1 {
+                    let kw = if is_continue { "continue" } else { "break" };
+                    self.err(Diagnostic::error("E2086", "typeck-unlabeled-in-labeled-block").arg("kw", kw).span(span));
                 }
                 0
             }
-            Some(l) => match self.loops.iter().rev().position(|x| x.as_deref() == Some(l.name.as_str())) {
-                Some(i) => i as u32,
+            Some(l) => match self.loops.iter().rev().position(|x| x.0.as_deref() == Some(l.name.as_str())) {
+                Some(i) => {
+                    if is_continue && self.loops[self.loops.len() - 1 - i].1 {
+                        self.err(Diagnostic::error("E2087", "typeck-continue-labeled-block").arg("name", &l.name).span(l.span));
+                    }
+                    i as u32
+                }
                 None => {
                     self.err(Diagnostic::error("E1021", "resolve-undeclared-label").arg("name", &l.name).span(l.span).note("resolve-undeclared-label.note"));
                     0
@@ -977,10 +988,18 @@ impl<'t> Lowerer<'t> {
                 let blk = self.add(ExprKind::Block { stmts: vec![Stmt::Expr { expr: m, semi: true }], tail: None, unsafe_: false }, span);
                 ExprKind::Loop(blk, LoopSource::While)
             }
+            // ラベル付きブロック（§5.6.1）：loop { break 'a { … } } と同じ意味
+            A::Labeled(label, inner) if matches!(inner.kind, A::Block(_)) => {
+                let A::Block(b) = &inner.kind else { unreachable!() };
+                self.loops.push((Some(label.name.clone()), true));
+                let blk = self.lower_block(b, false);
+                self.loops.pop();
+                let brk = self.add(ExprKind::Break(Some(blk), 0), inner.span);
+                let body = self.add(ExprKind::Block { stmts: vec![], tail: Some(brk), unsafe_: false }, inner.span);
+                ExprKind::Loop(body, LoopSource::Block)
+            }
             A::Labeled(label, inner) => {
-                if self.loops.iter().any(|l| l.as_deref() == Some(label.name.as_str())) {
-                    // 同じ名前のラベルの入れ子は内側が優先される（警告はしない）
-                }
+                // 同じ名前のラベルの入れ子は内側が優先される（警告はしない）
                 self.pending_label = Some(label.name.clone());
                 let x = self.lower_expr(inner);
                 self.pending_label = None;
@@ -1044,10 +1063,10 @@ impl<'t> Lowerer<'t> {
                 ExprKind::Comptime(x, first)
             }
             A::Break(label, v) => {
-                let t = self.loop_target(label, span);
+                let t = self.loop_target(label, span, false);
                 ExprKind::Break(v.as_ref().map(|x| self.lower_expr(x)), t)
             }
-            A::Continue(label) => ExprKind::Continue(self.loop_target(label, span)),
+            A::Continue(label) => ExprKind::Continue(self.loop_target(label, span, true)),
             A::Return(v) => ExprKind::Return(v.as_ref().map(|x| self.lower_expr(x))),
             A::StructLit { path, fields, base } => {
                 let (res, ty) = match self.classify(path) {

@@ -218,3 +218,18 @@ Wrong:
 Right:
     trait Add[Rhs = Self] { type Output; fn add(self, rhs: Rhs) -> Self.Output }
     struct P[B, A = i32] { a: A, b: B }
+
+## E2086
+Inside a labeled block (and not inside a loop nested in it), `break` and `continue` must name a label, so that it is clear
+whether they leave the block or an enclosing loop (§5.6.1).
+Wrong:
+    loop { 'a: { if done { break } } }
+Right:
+    'outer: loop { 'a: { if done { break 'outer } } }
+
+## E2087
+`continue` can only target a loop. A labeled block is left with `break 'label`, not continued (§5.6.1).
+Wrong:
+    loop { 'a: { continue 'a } }
+Right:
+    'l: loop { 'a: { continue 'l } }

@@ -76,6 +76,8 @@ pub enum LoopSource {
     Loop,
     While,
     For,
+    /// ラベル付きブロック `'a: { … }`（§5.6.1）
+    Block,
 }
 
 #[derive(Clone, Debug)]

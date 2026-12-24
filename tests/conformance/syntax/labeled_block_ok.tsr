@@ -1,0 +1,17 @@
+// expect: ok
+// ラベル付きブロック：値・入れ子のループからの脱出・値のない break（§5.6.1）
+fn main() {
+    let x = 'a: {
+        for i in 0..10 {
+            if i * i > 20 { break 'a i }
+        }
+        -1
+    }
+    let mut n = 0
+    'b: {
+        n += 1
+        if n > 0 { break 'b }
+        n += 100
+    }
+    assert(x == 5 && n == 1)
+}

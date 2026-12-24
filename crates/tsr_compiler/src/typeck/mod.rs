@@ -1467,8 +1467,8 @@ impl<'a> FnCtxt<'a> {
             }
             ExprKind::Loop(b, src) => {
                 self.loops.push(LoopCtx {
-                    break_ty: if *src == hir::LoopSource::Loop { expect.only_has_type() } else { None },
-                    is_loop: *src == hir::LoopSource::Loop,
+                    break_ty: if matches!(src, hir::LoopSource::Loop | hir::LoopSource::Block) { expect.only_has_type() } else { None },
+                    is_loop: matches!(src, hir::LoopSource::Loop | hir::LoopSource::Block),
                     has_break: false,
                 });
                 let bt = self.check_expr_with(*b, Expect::Has(Ty::unit()));
@@ -1505,7 +1505,15 @@ impl<'a> FnCtxt<'a> {
                             None => {
                                 let t = self.check_expr(*x);
                                 if let Some(i) = li {
-                                    self.loops[i].break_ty = Some(t);
+                                    // 値の式の中の break（ラベル付きブロックの本体など）で型が決まっていれば、それとそろえる
+                                    match self.loops[i].break_ty.clone() {
+                                        Some(prev) => {
+                                            if !self.shallow(&t).is_never() {
+                                                self.demand_eq(self.span(*x), &prev, &t);
+                                            }
+                                        }
+                                        None => self.loops[i].break_ty = Some(t),
+                                    }
                                 }
                             }
                         }
@@ -2717,7 +2725,9 @@ impl<'a> FnCtxt<'a> {
         let sym = if assign { format!("{}=", op.symbol()) } else { op.symbol().to_string() };
         let mut d = Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", sym).arg("ty", self.ty_str(&ls)).span(span);
         if ls != rs && !matches!(rs.kind(), TyKind::Infer(_)) {
-            d = d.arg("rhs", self.ty_str(&rs)).note("typeck-binop-unsupported.rhs");
+            let tn = Self::op_trait_name(op).map(|x| x.0).unwrap_or("Add");
+            let tn = if assign { format!("{tn}Assign") } else { tn.to_string() };
+            d = d.arg("rhs", self.ty_str(&rs)).arg("trait", tn).note("typeck-binop-unsupported.rhs");
         }
         self.err(d);
     }

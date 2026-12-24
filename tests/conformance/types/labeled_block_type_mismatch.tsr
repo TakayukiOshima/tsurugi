@@ -1,0 +1,8 @@
+// expect: error E2001
+// ラベル付きブロックの break の値と末尾の式の型はそろう（§5.6.1）
+fn main() {
+    let _x = 'a: {
+        if true { break 'a 1 }
+        "s"
+    }
+}
