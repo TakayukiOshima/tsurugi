@@ -85,6 +85,8 @@
 | §8.7 | 複合代入の Op への後退（Output が左辺の型でなければ誤り）、実装のない右辺の型の案内 | conformance/generics/op_assign_fallback, conformance/generics/op_assign_output_mismatch, ui/binop_rhs_type |
 | §8.4.1 | 関連定数の定義の不足・型の違い・トレイトにない定数・値のない定数・トレイトオブジェクトの禁止 | conformance/generics/trait_const_missing, conformance/generics/trait_const_ty_mismatch, conformance/generics/trait_const_not_member, conformance/items/const_without_value, conformance/generics/trait_const_not_object_safe |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
+| §8.12.1 | 高階トレイト境界 for['a]（境界・where 節・dyn・関数ポインタ型、許されていない引数から戻り値を作る値の検査） | run/hrtb, conformance/ownership/hrtb_ok, conformance/ownership/hrtb_closure_flow, conformance/ownership/hrtb_fn_flow, conformance/ownership/hrtb_dyn_flow, conformance/ownership/hrtb_fn_ptr_flow, conformance/ownership/hrtb_forward_bound, ui/hrtb_flow |
+| §7.8 | 関数ポインタ・Fn 境界を持つ値の呼出しの戻り値をそのまま返すときのライフタイムの検査 | conformance/ownership/fn_ptr_call_static, conformance/ownership/fn_bound_call_static |
 | §8.13 | 引数・戻り値の位置の `impl Trait`（匿名の型引数、不透明な型の推論と境界、単相化） | run/impl_trait, conformance/generics/impl_trait_ok |
 | §8.13 | `impl Trait` を書けない位置、中身の型の再帰・境界の不足、境界外のメソッド、別の不透明な型、自動トレイトを漏らさない | conformance/generics/impl_trait_in_let, conformance/generics/impl_trait_in_trait, conformance/generics/impl_trait_recursive, conformance/generics/impl_trait_bound_unmet, conformance/generics/impl_trait_hidden_method, conformance/generics/impl_trait_distinct, conformance/generics/impl_trait_no_send_leak |
 | §8.13 | 不透明な型の生存期間（局所変数の借用、引数の借用の保持、境界のライフタイム） | conformance/ownership/impl_trait_borrows_local, conformance/ownership/impl_trait_captures_arg, conformance/ownership/impl_trait_bound_lifetime |

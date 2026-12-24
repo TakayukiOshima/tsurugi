@@ -495,6 +495,78 @@ impl<'a> Parser<'a> {
         Ok(Generics { params, where_preds: vec![], lifetime_preds, span: lo.to(self.prev_span()) })
     }
 
+    /// 高階の束縛 `for['a, 'b]`（§8.12.1）。なければ空
+    fn for_binder(&mut self) -> PResult<Vec<String>> {
+        if !(self.at(K::KwFor) && self.peek_n(1) == K::LBracket) {
+            return Ok(vec![]);
+        }
+        self.bump();
+        self.bump();
+        let mut v = vec![];
+        while !self.at(K::RBracket) {
+            let t = self.expect(K::Lifetime)?;
+            v.push(self.text_of(t)[1..].to_string());
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RBracket)?;
+        Ok(v)
+    }
+
+    /// `for['a]` で束縛したライフタイムを、束縛の中の位置を表す名前 `^0`・`^1`…（利用者には書けない）にする。
+    /// 型の下げで高階のライフタイム（呼出しごとに選ばれる）になる
+    fn unbind_lifetimes_ty(t: &mut Type, names: &[String]) {
+        let hit = |l: &mut Ident| {
+            if let Some(i) = names.iter().position(|n| *n == l.name.trim_start_matches('\'')) {
+                l.name = format!("^{}", i);
+            }
+        };
+        match &mut t.kind {
+            TypeKind::Ref { lifetime, inner, .. } => {
+                if let Some(l) = lifetime {
+                    hit(l);
+                }
+                Self::unbind_lifetimes_ty(inner, names);
+            }
+            TypeKind::Ptr { inner, .. } | TypeKind::Slice(inner) => Self::unbind_lifetimes_ty(inner, names),
+            TypeKind::Array { elem, .. } => Self::unbind_lifetimes_ty(elem, names),
+            TypeKind::Tuple(ts) => ts.iter_mut().for_each(|t| Self::unbind_lifetimes_ty(t, names)),
+            TypeKind::Fn { params, ret, .. } => {
+                params.iter_mut().for_each(|t| Self::unbind_lifetimes_ty(t, names));
+                if let Some(r) = ret {
+                    Self::unbind_lifetimes_ty(r, names);
+                }
+            }
+            TypeKind::Path(p) => Self::unbind_lifetimes_path(p, names),
+            TypeKind::Dyn(bs) | TypeKind::Impl(bs) => bs.iter_mut().for_each(|p| Self::unbind_lifetimes_path(p, names)),
+            TypeKind::Never | TypeKind::Infer => {}
+        }
+    }
+    fn unbind_lifetimes_path(p: &mut Path, names: &[String]) {
+        // ライフタイムの境界 `'a`（1区間の `'` で始まるパス）
+        if p.segments.len() == 1 && p.segments[0].args.is_none() && p.segments[0].ident.name.starts_with('\'') {
+            let n = &mut p.segments[0].ident.name;
+            if let Some(i) = names.iter().position(|x| *x == n[1..]) {
+                *n = format!("'^{}", i);
+            }
+            return;
+        }
+        for s in &mut p.segments {
+            for g in s.args.iter_mut().flatten() {
+                match g {
+                    GenericArg::Type(t) | GenericArg::Binding(_, t) => Self::unbind_lifetimes_ty(t, names),
+                    GenericArg::Lifetime(l) => {
+                        if let Some(i) = names.iter().position(|n| *n == l.name.trim_start_matches('\'')) {
+                            l.name = format!("^{}", i);
+                        }
+                    }
+                    GenericArg::Const(_) => {}
+                }
+            }
+        }
+    }
+
     /// ライフタイムの境界の列 `'a + 'b`
     fn lifetime_bounds(&mut self) -> PResult<Vec<Ident>> {
         let mut v = vec![];
@@ -533,9 +605,15 @@ impl<'a> Parser<'a> {
                 let bounds = self.lifetime_bounds()?;
                 g.lifetime_preds.push(LifetimePred { lifetime, bounds, span: lo.to(self.prev_span()) });
             } else {
-                let ty = self.ty()?;
+                // `where for['a] &'a T: Trait` は束縛を述語全体に及ぼす（§8.12.1）
+                let binder = self.for_binder()?;
+                let mut ty = self.ty()?;
                 self.expect(K::Colon)?;
-                let bounds = self.bounds()?;
+                let mut bounds = self.bounds()?;
+                if !binder.is_empty() {
+                    Self::unbind_lifetimes_ty(&mut ty, &binder);
+                    bounds.iter_mut().for_each(|p| Self::unbind_lifetimes_path(p, &binder));
+                }
                 g.where_preds.push(WherePred { ty, bounds, span: lo.to(self.prev_span()) });
             }
             if !self.eat(K::Comma) {
@@ -573,6 +651,13 @@ impl<'a> Parser<'a> {
     }
 
     fn bound(&mut self) -> PResult<Path> {
+        // 高階トレイト境界 `for['a] Fn(&'a T) -> &'a U`（§8.12.1）
+        let binder = self.for_binder()?;
+        if !binder.is_empty() {
+            let mut p = self.path_ty()?;
+            Self::unbind_lifetimes_path(&mut p, &binder);
+            return Ok(p);
+        }
         if self.at(K::Lifetime) {
             let t = self.bump();
             let ident = Ident {
@@ -1162,6 +1247,17 @@ impl<'a> Parser<'a> {
             K::Underscore => {
                 self.bump();
                 TypeKind::Infer
+            }
+            K::KwFor if self.peek_n(1) == K::LBracket => {
+                // `for['a] fn(&'a T) -> &'a U`（§8.12.1）
+                let binder = self.for_binder()?;
+                if !(self.at(K::KwFn) || self.at(K::KwExtern)) {
+                    self.expected("`fn` after `for[...]`");
+                    return Err(());
+                }
+                let mut t = self.ty()?;
+                Self::unbind_lifetimes_ty(&mut t, &binder);
+                t.kind
             }
             K::KwExtern | K::KwFn => {
                 // `extern "C" fn(…) -> R`（C の呼出し規約の関数ポインタ、§11.5.3）

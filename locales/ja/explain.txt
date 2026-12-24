@@ -260,3 +260,14 @@ static はプログラムの実行時に存在する変数です。コンパイ�
     impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[u8]; … }
 正しい：
     impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[i32]; … }
+
+## E3024
+高階のシグネチャを求める場所に渡す関数・クロージャは、シグネチャが許す引数からだけ戻り値を作れます（§8.12.1）。
+`for['a, 'b] Fn(&'a str, &'b str) -> &'a str` では戻り値は1番目の引数だけを借用するので、呼び出す側は
+2番目の引数のデータを呼出しの直後に解放してよいからです。
+誤り：
+    keep_first(|_a, b| b)
+正しい：
+    keep_first(|a, _b| a)
+関数はシグネチャで判断します（`fn f['x, 'y](a: &'x str, b: &'y str) -> &'x str` は渡せます）。
+省略したライフタイムを持つ関数ポインタ・Fn 境界は、どの引数からも戻り値を作りうるとみなします。

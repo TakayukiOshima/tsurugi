@@ -1,0 +1,9 @@
+error[E3024]: this function or closure can return a reference made from argument 2, which the higher-ranked signature does not allow
+  --> hrtb_flow.tsr:11:58
+   |
+11 | fn main() { let c = |_a: &str, b: &str| b; println("{}", both(c)) }
+   |                                                          ^^^^^^^ 
+   |
+  = note: in a signature such as `for['a, 'b] Fn(&'a T, &'b U) -> &'a V`, the result may only borrow from arguments whose lifetimes appear in the result type
+
+aborting due to 1 previous error(s)

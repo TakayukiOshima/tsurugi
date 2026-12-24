@@ -1,0 +1,12 @@
+// expect: error E3024
+// 高階の Fn 境界：許されていない引数から戻り値を作るクロージャは渡せない（§8.12.1）
+fn both[F: for['a, 'b] Fn(&'a str, &'b str) -> &'a str](f: F) -> String {
+    let a = String.from("left")
+    let r
+    {
+        let b = String.from("right")
+        r = f(a.as_str(), b.as_str())
+    }
+    r.to_string()
+}
+fn main() { let c = |_a: &str, b: &str| b; println("{}", both(c)) }

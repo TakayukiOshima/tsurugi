@@ -1,0 +1,13 @@
+// expect: error E3024
+// 省略したライフタイムの Fn 境界を持つ型引数は、名前付きの高階の境界を満たさない（§8.12.1）
+fn both[F: for['a, 'b] Fn(&'a str, &'b str) -> &'a str](f: F) -> String {
+    let a = String.from("left")
+    let r
+    {
+        let b = String.from("right")
+        r = f(a.as_str(), b.as_str())
+    }
+    r.to_string()
+}
+fn fwd[G: Fn(&str, &str) -> &str](g: G) -> String { both(g) }
+fn main() { println("{}", fwd(|a, _b| a)) }

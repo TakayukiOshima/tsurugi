@@ -1,0 +1,7 @@
+// expect: error E3024
+// dyn for['a, 'b] Fn への変換も同じく検査する（§8.12.1）
+fn main() {
+    let c = |_a: &str, b: &str| b
+    let d: &dyn for['a, 'b] Fn(&'a str, &'b str) -> &'a str = &c
+    println("{}", d("x", "y"))
+}

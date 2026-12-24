@@ -62,3 +62,5 @@ borrowck-lifetime-bound-on-type = lifetime bounds like `'b: 'a` cannot be writte
     .note = relations between a type's lifetimes follow from its field types (`&'a &'b T` already requires `'b: 'a`); write the bound on the functions and impls that need it
 borrowck-lifetime-bound-on-impl-method = a method in a trait implementation cannot declare lifetime bounds like `'b: 'a`
     .note = calls through the trait do not check bounds that the trait's declaration lacks
+borrowck-hrtb-flow = this function or closure can return a reference made from argument { $arg }, which the higher-ranked signature does not allow
+    .note = in a signature such as `for['a, 'b] Fn(&'a T, &'b U) -> &'a V`, the result may only borrow from arguments whose lifetimes appear in the result type

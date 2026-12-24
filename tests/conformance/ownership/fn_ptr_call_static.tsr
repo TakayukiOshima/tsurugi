@@ -1,0 +1,4 @@
+// expect: error E3003
+// 関数ポインタの呼出しの戻り値をそのまま 'static として返せない（局所変数の借用）（§7.8）
+fn keep(f: fn(&str) -> &str) -> &'static str { let s = String.from("ab"); f(s.as_str()) }
+fn main() {}
