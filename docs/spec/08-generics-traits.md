@@ -146,6 +146,21 @@ fn main() {
 2. 関連型は `Self.Item`・`T.Item`（`T` は境界にそのトレイトを持つ型引数）で参照する。具体的な型について参照すると、実装から求めた型に置き換えられる（正規化）。
 3. 曖昧な場合（`T` が同名の関連型を持つ複数のトレイトを境界に持つ）は、どちらを指すかを決められずエラーになる。
 
+4. 関連型の宣言には境界を書ける（`type IntoIter: Iterator[Item = Self.Item]`）。
+   - 実装の関連型は境界を満たさなければならない（E2088）。関連型の束縛（`Item = Self.Item`）は、実装の型で置き換えて比べる。
+   - 正規化できない射影（型引数 `C` についての `C.IntoIter` など）は境界を満たすものとして扱う。メソッドの呼出し・トレイトの選択・関連型の正規化（`C.IntoIter` の `Item` は `C.Item`）に使える。
+
+```tsurugi
+fn first_two[C: IntoIterator](c: C) -> (Option[C.Item], Option[C.Item]) {
+    let mut it = c.into_iter()
+    let a = it.next()
+    (a, it.next())
+}
+fn main() {
+    assert(first_two(Vec.from([7, 8, 9])) == (Some(7), Some(8)))
+}
+```
+
 ### 8.4.1 関連定数
 
 ```tsurugi

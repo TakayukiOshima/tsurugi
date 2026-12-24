@@ -29,6 +29,204 @@ def sums(t, zero, one):
 """
     return r
 
+# 整数の追加のメソッド（§13.2.2）：ビット操作・バイト列・ユークリッド除算・べき乗・対数・平方根・基数を指定した解析
+def int_extra(t, signed, ut):
+    bits = 64 if t in ("isize", "usize") else int(t[1:])
+    nb = bits // 8
+    r = f"""    /// radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+    pub fn from_str_radix(s: &str, radix: u32) -> Result[{t}, std.str.ParseIntError] {{
+        match std.str.parse_radix(s, radix, {"true" if signed else "false"}, {t}.MAX as u128, {f"({t}.MAX as u128) + 1" if signed else "0"}) {{
+            Ok((neg, m)) => Ok(if neg {{ (0 as {t}).wrapping_sub(m as {t}) }} else {{ m as {t} }})
+            Err(e) => Err(e)
+        }}
+    }}
+    /// 2進表現の 1 の数
+    pub fn count_ones(self) -> u32 {{
+        let mut x = self as {ut}
+        let mut n = 0u32
+        while x != 0 {{
+            x = x & (x - 1)
+            n += 1
+        }}
+        n
+    }}
+    pub fn count_zeros(self) -> u32 {{ {bits}u32 - self.count_ones() }}
+    /// 上位から続く 0 の数
+    pub fn leading_zeros(self) -> u32 {{
+        let mut x = self as {ut}
+        if x == 0 {{ return {bits}u32 }}
+        let mut n = 0u32
+        while x >> ({bits - 1}u32) == 0 {{
+            x = x << 1u32
+            n += 1
+        }}
+        n
+    }}
+    /// 下位から続く 0 の数
+    pub fn trailing_zeros(self) -> u32 {{
+        let mut x = self as {ut}
+        if x == 0 {{ return {bits}u32 }}
+        let mut n = 0u32
+        while x & 1 == 0 {{
+            x = x >> 1u32
+            n += 1
+        }}
+        n
+    }}
+    pub fn leading_ones(self) -> u32 {{ (!self).leading_zeros() }}
+    pub fn trailing_ones(self) -> u32 {{ (!self).trailing_zeros() }}
+    /// 左に n ビット回転する
+    pub fn rotate_left(self, n: u32) -> {t} {{
+        let n = n % {bits}u32
+        if n == 0u32 {{ return self }}
+        let x = self as {ut}
+        ((x << n) | (x >> ({bits}u32 - n))) as {t}
+    }}
+    pub fn rotate_right(self, n: u32) -> {t} {{ self.rotate_left(({bits}u32 - n % {bits}u32) % {bits}u32) }}
+    /// バイトの順序を逆にする
+    pub fn swap_bytes(self) -> {t} {{ {t}.from_le_bytes(self.to_be_bytes()) }}
+    /// リトルエンディアンのバイト列
+    pub fn to_le_bytes(self) -> [{nb}]u8 {{
+        let mut b = [0u8; {nb}]
+        let x = self as {ut}
+        let mut i = 0usize
+        while i < {nb}usize {{
+            b[i] = (x >> ((i * 8) as u32)) as u8
+            i += 1
+        }}
+        b
+    }}
+    /// ビッグエンディアンのバイト列
+    pub fn to_be_bytes(self) -> [{nb}]u8 {{
+        let mut b = self.to_le_bytes()
+        b.as_mut_slice().reverse()
+        b
+    }}
+    /// 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+    pub fn to_ne_bytes(self) -> [{nb}]u8 {{ self.to_le_bytes() }}
+    pub fn from_le_bytes(b: [{nb}]u8) -> {t} {{
+        let mut x: {ut} = 0
+        let mut i = 0usize
+        while i < {nb}usize {{
+            x = x | ((b[i] as {ut}) << ((i * 8) as u32))
+            i += 1
+        }}
+        x as {t}
+    }}
+    pub fn from_be_bytes(b: [{nb}]u8) -> {t} {{
+        let mut b = b
+        b.as_mut_slice().reverse()
+        {t}.from_le_bytes(b)
+    }}
+    pub fn from_ne_bytes(b: [{nb}]u8) -> {t} {{ {t}.from_le_bytes(b) }}
+    /// 差の絶対値（符号なしの型で返すのであふれない）
+    pub fn abs_diff(self, other: {t}) -> {ut} {{
+        if self > other {{ (self as {ut}).wrapping_sub(other as {ut}) }} else {{ (other as {ut}).wrapping_sub(self as {ut}) }}
+    }}
+    /// ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+    pub fn div_euclid(self, rhs: {t}) -> {t} {{
+        let q = self / rhs
+        {"if self % rhs < 0 { if rhs > 0 { q - 1 } else { q + 1 } } else { q }" if signed else "q"}
+    }}
+    /// ユークリッド除算の余り（0 以上 |rhs| 未満）
+    pub fn rem_euclid(self, rhs: {t}) -> {t} {{
+        let r = self % rhs
+        {"if r < 0 { if rhs < 0 { r - rhs } else { r + rhs } } else { r }" if signed else "r"}
+    }}
+    /// あふれたら None
+    pub fn checked_pow(self, exp: u32) -> Option[{t}] {{
+        let mut r: {t} = 1
+        let mut i = 0u32
+        while i < exp {{
+            r = match r.checked_mul(self) {{ Some(v) => v, None => return None }}
+            i += 1
+        }}
+        Some(r)
+    }}
+    pub fn wrapping_pow(self, exp: u32) -> {t} {{
+        let mut r: {t} = 1
+        let mut i = 0u32
+        while i < exp {{
+            r = r.wrapping_mul(self)
+            i += 1
+        }}
+        r
+    }}
+    pub fn saturating_pow(self, exp: u32) -> {t} {{
+        match self.checked_pow(exp) {{
+            Some(v) => v
+            None => {"if self < 0 && exp % 2u32 == 1u32 { " + t + ".MIN } else { " + t + ".MAX }" if signed else t + ".MAX"}
+        }}
+    }}
+    pub fn checked_div(self, rhs: {t}) -> Option[{t}] {{
+        if rhs == 0 {{ return None }}
+        {"if self == " + t + ".MIN && rhs == -1 { return None }" if signed else ""}
+        Some(self / rhs)
+    }}
+    pub fn checked_rem(self, rhs: {t}) -> Option[{t}] {{
+        if rhs == 0 {{ return None }}
+        {"if self == " + t + ".MIN && rhs == -1 { return None }" if signed else ""}
+        Some(self % rhs)
+    }}
+    pub fn checked_neg(self) -> Option[{t}] {{ {"if self == " + t + ".MIN { None } else { Some(-self) }" if signed else "if self == 0 { Some(0) } else { None }"} }}
+    pub fn wrapping_neg(self) -> {t} {{ (0 as {t}).wrapping_sub(self) }}
+    /// 2 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog2(self) -> u32 {{
+        if self <= 0 {{ panic("ilog2: argument must be positive") }}
+        {bits - 1}u32 - self.leading_zeros()
+    }}
+    /// 10 を底とする対数の整数部分（0 以下ならパニック）
+    pub fn ilog10(self) -> u32 {{
+        if self <= 0 {{ panic("ilog10: argument must be positive") }}
+        let mut x = self
+        let mut n = 0u32
+        while x >= 10 {{
+            x = x / 10
+            n += 1
+        }}
+        n
+    }}
+    /// 平方根の整数部分（負ならパニック）
+    pub fn isqrt(self) -> {t} {{
+        if self < 0 {{ panic("isqrt: argument must be non-negative") }}
+        if self < 2 {{ return self }}
+        // 二分探索：lo*lo <= self < hi*hi
+        let n = self as u128
+        let mut lo: u128 = 1
+        let mut hi: u128 = if n < 18446744073709551616u128 {{ 4294967296u128 }} else {{ 18446744073709551616u128 }}
+        while hi - lo > 1 {{
+            let m = lo + (hi - lo) / 2
+            if m.checked_mul(m).map_or(false, |q| q <= n) {{ lo = m }} else {{ hi = m }}
+        }}
+        lo as {t}
+    }}
+"""
+    if signed:
+        r += f"""    /// 絶対値（符号なしの型で返すので MIN でもあふれない）
+    pub fn unsigned_abs(self) -> {ut} {{ if self < 0 {{ (0 as {ut}).wrapping_sub(self as {ut}) }} else {{ self as {ut} }} }}
+    pub fn is_positive(self) -> bool {{ self > 0 }}
+    pub fn is_negative(self) -> bool {{ self < 0 }}
+"""
+    else:
+        r += f"""    /// 2 のべき乗か（0 は違う）
+    pub fn is_power_of_two(self) -> bool {{ self != 0 && self & (self - 1) == 0 }}
+    /// self 以上の最小の 2 のべき乗（あふれたらパニック）
+    pub fn next_power_of_two(self) -> {t} {{
+        match self.checked_next_power_of_two() {{
+            Some(v) => v
+            None => panic("next_power_of_two: overflow")
+        }}
+    }}
+    pub fn checked_next_power_of_two(self) -> Option[{t}] {{
+        let mut p: {t} = 1
+        while p < self {{
+            p = match p.checked_mul(2) {{ Some(v) => v, None => return None }}
+        }}
+        Some(p)
+    }}
+"""
+    return r
+
 out = ["// 自動生成ファイル: scripts/gen_prim_impls.py で生成する。直接編集しないこと。", ""]
 for t, (lo, hi) in INTS.items():
     signed = t.startswith("i")
@@ -44,6 +242,15 @@ for t, (lo, hi) in INTS.items():
     phi = min(hi, 2**127 - 1)
     ut = "u" + t[1:] if signed else t
     # 残りの数（ExactSizeIterator）：Range は 128 ビット以外、RangeInclusive は全体の長さが usize に収まる 32 ビット以下
+    # size_hint：差を u128 で求め、usize に収まらなければ (usize.MAX, None)
+    if t == "u128":
+        diff = "self.end - self.start"
+    elif t == "i128":
+        diff = "(self.end as u128).wrapping_sub(self.start as u128)"
+    else:
+        diff = "((self.end as i128) - (self.start as i128)) as u128"
+    range_hint = f"let d: u128 = {diff}\n        if d > usize.MAX as u128 {{ (usize.MAX, None) }} else {{ (d as usize, Some(d as usize)) }}"
+    incl_hint = f"let d: u128 = {diff}\n        if d >= usize.MAX as u128 {{ (usize.MAX, None) }} else {{ (d as usize + 1, Some(d as usize + 1)) }}"
     exact = ""
     if t not in ("i128", "u128"):
         exact += f"""impl std.iter.ExactSizeIterator for std.ops.Range[{t}] {{
@@ -90,6 +297,10 @@ impl std.hash.Hash for {t} {{
 }}
 impl std.iter.Iterator for std.ops.Range[{t}] {{
     type Item = {t}
+    fn size_hint(&self) -> (usize, Option[usize]) {{
+        if self.start >= self.end {{ return (0, Some(0)) }}
+        {range_hint}
+    }}
     fn next(&mut self) -> Option[{t}] {{
         if self.start < self.end {{
             let v = self.start
@@ -102,6 +313,10 @@ impl std.iter.Iterator for std.ops.Range[{t}] {{
 }}
 impl std.iter.Iterator for std.ops.RangeInclusive[{t}] {{
     type Item = {t}
+    fn size_hint(&self) -> (usize, Option[usize]) {{
+        if self.start > self.end {{ return (0, Some(0)) }}
+        {incl_hint}
+    }}
     fn next(&mut self) -> Option[{t}] {{
         if self.start > self.end {{ return None }}
         let v = self.start
@@ -186,7 +401,7 @@ impl {t} {{
         }}
     }}
     pub fn to_string(self) -> String {{ format("{{}}", self) }}
-""" + (f"""    pub fn abs(self) -> {t} {{ if self < 0 {{ -self }} else {{ self }} }}
+""" + int_extra(t, signed, ut) + (f"""    pub fn abs(self) -> {t} {{ if self < 0 {{ -self }} else {{ self }} }}
 """ if signed else "") + "}\n")
 
 for t, u, s, bm1, mx, eps, nanbits in [("f64", "u64", "i64", 63, "1.7976931348623157e308", "2.220446049250313e-16", "0x7ff8000000000000u64"), ("f32", "u32", "i32", 31, "3.4028235e38", "1.1920929e-7", "0x7fc00000u32")]:

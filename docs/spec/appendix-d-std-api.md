@@ -49,6 +49,8 @@ pub enum Option[T]
 - `pub fn ok_or[E](self, err: E) -> Result[T, E]`
 - `pub fn as_ref(&self) -> Option[&T]`
 - `pub fn as_mut(&mut self) -> Option[&mut T]`
+- `pub fn as_deref(&self) -> Option[&T.Target] where T: std.ops.Deref` — Some(v) なら Some(&*v)（`Option[String]` → `Option[&str]` など）
+- `pub fn as_deref_mut(&mut self) -> Option[&mut T.Target] where T: std.ops.DerefMut` — Some(v) なら Some(&mut *v)
 - `pub fn take(&mut self) -> Option[T]`
 - `pub fn map[U, F: FnOnce(T) -> U](self, f: F) -> Option[U]`
 - `pub fn and_then[U, F: FnOnce(T) -> Option[U]](self, f: F) -> Option[U]`
@@ -107,6 +109,7 @@ Option.iter の反復子
 
 **`impl['a, T] std.iter.Iterator for Iter['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a T`
 - `fn next(&mut self) -> Option[&'a T]`
 
@@ -121,6 +124,7 @@ Option.iter_mut の反復子
 
 **`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
 
@@ -135,6 +139,7 @@ Option の中身を0個か1個、値で返す反復子
 
 **`impl[T] std.iter.Iterator for IntoIter[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -205,6 +210,7 @@ pub enum Result[T, E]
 
 **`impl[T, E] Result[T, E]`**
 
+- `pub fn as_deref(&self) -> Result[&T.Target, &E] where T: std.ops.Deref` — Ok(v) なら Ok(&*v)（`Result[String, E]` → `Result[&str, &E]` など）
 - `pub fn as_mut(&mut self) -> Result[&mut T, &mut E]`
 - `pub fn map_or[U, F: FnOnce(T) -> U](self, default: U, f: F) -> U` — Ok(v) なら f(v)、Err なら default
 - `pub fn map_or_else[U, D: FnOnce(E) -> U, F: FnOnce(T) -> U](self, d: D, f: F) -> U` — Ok(v) なら f(v)、Err(e) なら d(e)
@@ -249,6 +255,7 @@ Result.iter の反復子
 
 **`impl['a, T] std.iter.Iterator for Iter['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a T`
 - `fn next(&mut self) -> Option[&'a T]`
 
@@ -263,6 +270,7 @@ Result.iter_mut の反復子
 
 **`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
 
@@ -277,6 +285,7 @@ Result の Ok の中身を0個か1個、値で返す反復子（Err の中身は
 
 **`impl[T] std.iter.Iterator for IntoIter[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -838,6 +847,7 @@ pub trait Iterator
 
 - `type Item`
 - `fn next(&mut self) -> Option[Self.Item]`
+- `fn size_hint(&self) -> (usize, Option[usize])` — 残りの要素数の (下限, 上限)。上限が分からなければ None。 既定は (0, None)。正しい値を返すのは実装の責任だが、誤っていても安全性は損なわれない（§13.7）
 - `fn count(mut self) -> usize`
 - `fn last(mut self) -> Option[Self.Item]`
 - `fn nth(&mut self, n: usize) -> Option[Self.Item]`
@@ -898,6 +908,7 @@ pub trait Iterator
 
 **`impl['a, I: Iterator] Iterator for &'a mut I`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -919,6 +930,7 @@ pub trait DoubleEndedIterator: Iterator
 
 - `fn next_back(&mut self) -> Option[Self.Item]` — 末尾の要素を取り出す
 - `fn rev(self) -> Rev[Self]` — 逆順に返す反復子
+- `fn rposition[P: FnMut(Self.Item) -> bool](&mut self, mut f: P) -> Option[usize] where Self: ExactSizeIterator` — 末尾から探して、最初に f が真になる要素の（先頭からの）位置
 - `fn nth_back(&mut self, n: usize) -> Option[Self.Item]` — 末尾から n 個飛ばした要素
 - `fn rfind[P: FnMut(&Self.Item) -> bool](&mut self, mut p: P) -> Option[Self.Item]` — 末尾から探して、p が true を返す最初の要素
 - `fn rfold[B, F: FnMut(B, Self.Item) -> B](mut self, init: B, mut f: F) -> B` — 末尾から畳み込む
@@ -957,7 +969,7 @@ pub trait IntoIterator
 ```
 
 - `type Item`
-- `type IntoIter`
+- `type IntoIter: Iterator[Item = Self.Item]` — 反復子。要素の型は Item（§8.4）
 - `fn into_iter(self) -> Self.IntoIter`
 
 **`impl[I: Iterator] IntoIterator for I`**
@@ -973,6 +985,7 @@ pub struct Enumerate[I]
 
 **`impl[I: Iterator] Iterator for Enumerate[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = (usize, I.Item)`
 - `fn next(&mut self) -> Option[(usize, I.Item)]`
 
@@ -983,6 +996,7 @@ pub struct Take[I]
 
 **`impl[I: Iterator] Iterator for Take[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -993,6 +1007,7 @@ pub struct Skip[I]
 
 **`impl[I: Iterator] Iterator for Skip[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1003,6 +1018,7 @@ pub struct StepBy[I]
 
 **`impl[I: Iterator] Iterator for StepBy[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1013,6 +1029,7 @@ pub struct Zip[A, B]
 
 **`impl[A: Iterator, B: Iterator] Iterator for Zip[A, B]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = (A.Item, B.Item)`
 - `fn next(&mut self) -> Option[(A.Item, B.Item)]`
 
@@ -1022,6 +1039,7 @@ pub struct Map[I, F]
 
 **`impl[I: Iterator, B, F: FnMut(I.Item) -> B] Iterator for Map[I, F]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
@@ -1031,6 +1049,7 @@ pub struct Filter[I, P]
 
 **`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for Filter[I, P]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1050,6 +1069,7 @@ pub struct Rev[I]
 
 **`impl[I: DoubleEndedIterator] Iterator for Rev[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1065,6 +1085,7 @@ pub struct Chain[A, B]
 
 **`impl[A: Iterator, B: Iterator[Item = A.Item]] Iterator for Chain[A, B]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = A.Item`
 - `fn next(&mut self) -> Option[A.Item]`
 
@@ -1091,6 +1112,7 @@ pub struct FilterMap[I, F]
 
 **`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for FilterMap[I, F]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
@@ -1133,6 +1155,7 @@ pub struct TakeWhile[I, P]
 
 **`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for TakeWhile[I, P]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1143,6 +1166,7 @@ pub struct SkipWhile[I, P]
 
 **`impl[I: Iterator, P: FnMut(&I.Item) -> bool] Iterator for SkipWhile[I, P]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1163,6 +1187,7 @@ pub struct Peekable[I: Iterator]
 
 **`impl[I: Iterator] Iterator for Peekable[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1193,6 +1218,7 @@ pub struct Scan[I, St, F]
 
 **`impl[I: Iterator, St, B, F: FnMut(&mut St, I.Item) -> Option[B]] Iterator for Scan[I, St, F]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
@@ -1203,6 +1229,7 @@ pub struct Inspect[I, F]
 
 **`impl[I: Iterator, F: FnMut(&I.Item)] Iterator for Inspect[I, F]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1217,6 +1244,7 @@ pub struct MapWhile[I, F]
 
 **`impl[I: Iterator, B, F: FnMut(I.Item) -> Option[B]] Iterator for MapWhile[I, F]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = B`
 - `fn next(&mut self) -> Option[B]`
 
@@ -1228,6 +1256,7 @@ pub struct Fuse[I]
 
 **`impl[I: Iterator] Iterator for Fuse[I]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = I.Item`
 - `fn next(&mut self) -> Option[I.Item]`
 
@@ -1254,6 +1283,7 @@ pub struct Copied['a, I, T]
 
 **`impl['a, T: 'a + std.marker.Copy, I: Iterator[Item = &'a T]] Iterator for Copied['a, I, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -1269,6 +1299,7 @@ pub struct Cloned['a, I, T]
 
 **`impl['a, T: 'a + std.clone.Clone, I: Iterator[Item = &'a T]] Iterator for Cloned['a, I, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -2025,6 +2056,7 @@ pub struct Iter['a, T]
 
 **`impl['a, T] std.iter.Iterator for Iter['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a T`
 - `fn next(&mut self) -> Option[&'a T]`
 
@@ -2035,6 +2067,7 @@ pub struct IterMut['a, T]
 
 **`impl['a, T] std.iter.Iterator for IterMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
 
@@ -2054,6 +2087,7 @@ pub struct Windows['a, T]
 
 **`impl['a, T] std.iter.Iterator for Windows['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a []T`
 - `fn next(&mut self) -> Option[&'a []T]`
 
@@ -2069,6 +2103,7 @@ pub struct Chunks['a, T]
 
 **`impl['a, T] std.iter.Iterator for Chunks['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a []T`
 - `fn next(&mut self) -> Option[&'a []T]`
 
@@ -2116,6 +2151,7 @@ pub struct ChunksExact['a, T]
 
 **`impl['a, T] std.iter.Iterator for ChunksExact['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a []T`
 - `fn next(&mut self) -> Option[&'a []T]`
 
@@ -2145,6 +2181,7 @@ pub struct ChunksMut['a, T]
 
 **`impl['a, T] std.iter.Iterator for ChunksMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut []T`
 - `fn next(&mut self) -> Option[&'a mut []T]`
 
@@ -2163,6 +2200,7 @@ pub struct ChunksExactMut['a, T]
 
 **`impl['a, T] std.iter.Iterator for ChunksExactMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut []T`
 - `fn next(&mut self) -> Option[&'a mut []T]`
 
@@ -2393,6 +2431,8 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn trim_start(&self) -> &str` — 先頭の空白（Unicode の White_Space）を取り除く
 - `pub fn trim_end(&self) -> &str` — 末尾の空白（Unicode の White_Space）を取り除く
 - `pub fn split['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — p に一致する部分で区切った部分を先頭から返す反復子（区切りが続けば空の部分を返す）
+- `pub fn split_inclusive['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — split と同じだが、区切りを各部分の末尾に含める（末尾が空の部分は返さない）
+- `pub fn get[R: std.ops.RangeBounds[usize]](&self, r: R) -> Option[&str]` — バイト位置の範囲 r の部分。範囲外か文字の境界でなければ None
 - `pub fn split_terminator['a, P: Pattern](&'a self, p: P) -> Split['a, P]` — split と同じだが、末尾が空の部分なら返さない（区切りを終端記号として扱う）
 - `pub fn rsplit['a, P: Pattern](&'a self, p: P) -> RSplit['a, P]` — p に一致する部分で区切った部分を末尾から返す反復子
 - `pub fn splitn['a, P: Pattern](&'a self, n: usize, p: P) -> SplitN['a, P]` — 先頭から最大 n 個に区切る（最後の部分には残りをすべて含める）
@@ -2419,6 +2459,7 @@ pub struct Chars['a]
 **`impl['a] std.iter.Iterator for Chars['a]`**
 
 - `type Item = char`
+- `fn size_hint(&self) -> (usize, Option[usize])` — 1 文字は 1〜4 バイト
 - `fn next(&mut self) -> Option[char]`
 
 **`impl['a] std.iter.DoubleEndedIterator for Chars['a]`**
@@ -2594,6 +2635,11 @@ pub enum ParseIntError
 **`impl std.fmt.Display for ParseIntError`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn parse_radix(s: &str, radix: u32, signed: bool, max_pos: u128, max_neg: u128) -> Result[(bool, u128), ParseIntError]
+```
+radix 進（2〜36）の整数を解析する。符号と絶対値を返す。絶対値の上限は正なら max_pos、負なら max_neg。 signed でなければ `-` は不正な数字
 
 ```tsurugi
 pub fn parse_i128(s: &str, min: i128, max: i128) -> Result[i128, ParseIntError]
@@ -2887,6 +2933,7 @@ pub struct IntoIter[T]
 
 **`impl[T] std.iter.Iterator for IntoIter[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -2935,6 +2982,7 @@ Vec.drain の反復子。まだ返していない要素は idx..end、後ろに�
 
 **`impl['a, T] std.iter.Iterator for Drain['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -2957,6 +3005,7 @@ Vec.splice が返す、取り除いた要素の反復子（先頭から値で返
 
 **`impl[T] std.iter.Iterator for Splice[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -3634,6 +3683,7 @@ VecDeque の要素の参照を先頭から返す反復子
 
 **`impl['a, T] std.iter.Iterator for DequeIter['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a T`
 - `fn next(&mut self) -> Option[&'a T]`
 
@@ -3648,6 +3698,7 @@ VecDeque の要素の可変参照を先頭から返す反復子
 
 **`impl['a, T] std.iter.Iterator for DequeIterMut['a, T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a mut T`
 - `fn next(&mut self) -> Option[&'a mut T]`
 
@@ -3684,6 +3735,7 @@ VecDeque.drain が取り除いた要素を先頭から値で返す反復子。�
 
 **`impl[T] std.iter.Iterator for DequeDrain[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -3694,6 +3746,7 @@ VecDeque の要素を先頭から値で返す反復子
 
 **`impl[T] std.iter.Iterator for DequeIntoIter[T]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
@@ -3826,6 +3879,7 @@ BTreeMap の要素をキーの昇順に返す反復子
 
 **`impl['a, K, V] std.iter.Iterator for BTreeIter['a, K, V]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = (&'a K, &'a V)`
 - `fn next(&mut self) -> Option[(&'a K, &'a V)]`
 
@@ -3850,6 +3904,7 @@ BTreeMap のキーを昇順に返す反復子
 
 **`impl['a, K, V] std.iter.Iterator for BTreeKeys['a, K, V]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a K`
 - `fn next(&mut self) -> Option[&'a K]`
 
@@ -3864,6 +3919,7 @@ BTreeMap の値をキーの昇順に返す反復子
 
 **`impl['a, K, V] std.iter.Iterator for BTreeValues['a, K, V]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = &'a V`
 - `fn next(&mut self) -> Option[&'a V]`
 
@@ -3878,6 +3934,7 @@ BTreeMap の要素をキーの昇順に値で返す反復子
 
 **`impl[K: Ord, V] std.iter.Iterator for BTreeIntoIter[K, V]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = (K, V)`
 - `fn next(&mut self) -> Option[(K, V)]`
 
@@ -5143,6 +5200,38 @@ OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。�
 - `pub fn saturating_add(self, other: i32) -> i32`
 - `pub fn saturating_sub(self, other: i32) -> i32`
 - `pub fn to_string(self) -> String`
+- `pub fn from_str_radix(s: &str, radix: u32) -> Result[i32, std.str.ParseIntError]` — radix 進（2〜36）の文字列を解析する。符号 `+`（符号付きなら `-` も）を付けてよい
+- `pub fn count_ones(self) -> u32` — 2進表現の 1 の数
+- `pub fn count_zeros(self) -> u32`
+- `pub fn leading_zeros(self) -> u32` — 上位から続く 0 の数
+- `pub fn trailing_zeros(self) -> u32` — 下位から続く 0 の数
+- `pub fn leading_ones(self) -> u32`
+- `pub fn trailing_ones(self) -> u32`
+- `pub fn rotate_left(self, n: u32) -> i32` — 左に n ビット回転する
+- `pub fn rotate_right(self, n: u32) -> i32`
+- `pub fn swap_bytes(self) -> i32` — バイトの順序を逆にする
+- `pub fn to_le_bytes(self) -> [4]u8` — リトルエンディアンのバイト列
+- `pub fn to_be_bytes(self) -> [4]u8` — ビッグエンディアンのバイト列
+- `pub fn to_ne_bytes(self) -> [4]u8` — 実行環境のバイト順（対象はリトルエンディアン。§15.3）
+- `pub fn from_le_bytes(b: [4]u8) -> i32`
+- `pub fn from_be_bytes(b: [4]u8) -> i32`
+- `pub fn from_ne_bytes(b: [4]u8) -> i32`
+- `pub fn abs_diff(self, other: i32) -> u32` — 差の絶対値（符号なしの型で返すのであふれない）
+- `pub fn div_euclid(self, rhs: i32) -> i32` — ユークリッド除算の商（余りが 0 以上になる。rhs が 0 ならパニック）
+- `pub fn rem_euclid(self, rhs: i32) -> i32` — ユークリッド除算の余り（0 以上 |rhs| 未満）
+- `pub fn checked_pow(self, exp: u32) -> Option[i32]` — あふれたら None
+- `pub fn wrapping_pow(self, exp: u32) -> i32`
+- `pub fn saturating_pow(self, exp: u32) -> i32`
+- `pub fn checked_div(self, rhs: i32) -> Option[i32]`
+- `pub fn checked_rem(self, rhs: i32) -> Option[i32]`
+- `pub fn checked_neg(self) -> Option[i32]`
+- `pub fn wrapping_neg(self) -> i32`
+- `pub fn ilog2(self) -> u32` — 2 を底とする対数の整数部分（0 以下ならパニック）
+- `pub fn ilog10(self) -> u32` — 10 を底とする対数の整数部分（0 以下ならパニック）
+- `pub fn isqrt(self) -> i32` — 平方根の整数部分（負ならパニック）
+- `pub fn unsigned_abs(self) -> u32` — 絶対値（符号なしの型で返すので MIN でもあふれない）
+- `pub fn is_positive(self) -> bool`
+- `pub fn is_negative(self) -> bool`
 - `pub fn abs(self) -> i32`
 
 **`impl std.iter.Sum[f64] for f64`**
@@ -5409,6 +5498,7 @@ pub struct IntoIter[T, comptime N: usize]
 
 **`impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N]`**
 
+- `fn size_hint(&self) -> (usize, Option[usize])`
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 

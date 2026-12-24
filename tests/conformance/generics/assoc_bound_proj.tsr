@@ -1,0 +1,5 @@
+// expect: error E2088
+// 関連型の境界の束縛（Item = Self.Item）も満たす（§8.4）
+struct Bag {}
+impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[u8]; fn into_iter(self) -> std.vec.IntoIter[u8] { Vec.new().into_iter() } }
+fn main() {}

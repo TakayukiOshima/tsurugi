@@ -496,6 +496,7 @@ impl[T] std.iter.IntoIterator for Vec[T] {
 }
 
 impl[T] std.iter.Iterator for IntoIter[T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] {
         if self.pos >= self.len { return None }
@@ -612,6 +613,7 @@ impl['a, T] Drain['a, T] {
 }
 
 impl['a, T] std.iter.Iterator for Drain['a, T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] {
         if self.idx >= self.end { return None }
@@ -660,6 +662,7 @@ impl[T] Splice[T] {
 }
 
 impl[T] std.iter.Iterator for Splice[T] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] { self.it.next() }
 }

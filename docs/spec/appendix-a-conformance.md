@@ -77,6 +77,8 @@
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
+| §8.4 | 関連型の境界（射影を反復子として使う、Copy・Debug の境界、実装が満たさないときの誤り） | conformance/generics/assoc_bound_ok, conformance/generics/assoc_bound_copy, conformance/generics/assoc_bound_unmet, conformance/generics/assoc_bound_proj |
+| §4.2、§13.2.1、§13.5、§13.7 | 標準ライブラリの追加（as_deref、size_hint・rposition、整数の from_str_radix・ビット操作・バイト列・ユークリッド除算・対数・平方根、split_inclusive・get） | run/std_additions |
 | §8.4.1 | トレイトの関連定数（既定値、実装の値、型引数・Self からの参照、ジェネリックな実装） | run/trait_assoc_const, conformance/generics/trait_const_ok |
 | §8.1 | 型引数の既定値（宣言・省略・置き換え）と、書けない位置・順序の誤り | conformance/generics/param_default_ok, conformance/generics/param_default_fn, conformance/generics/param_default_order |
 | §8.7 | 演算子のトレイト（右辺の型 Rhs、左辺がプリミティブ型の組、複合代入のトレイト、ビット・シフト・Not、プリミティブ型の実装を使うジェネリックなコード） | run/operator_traits |

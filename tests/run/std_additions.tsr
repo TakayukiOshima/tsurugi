@@ -1,0 +1,52 @@
+// 標準ライブラリの追加：as_deref・size_hint・rposition・整数のメソッド・from_str_radix・split_inclusive・get（§4.2、§13）
+fn main() {
+    // Option / Result の as_deref
+    let name: Option[String] = Some(String.from("tsurugi"))
+    let none: Option[String] = None
+    println("{:?} {:?}", name.as_deref(), none.as_deref())
+    match name.as_deref() { Some("tsurugi") => println("matched"), _ => println("no") }
+    let mut b: Option[Box[i32]] = Some(Box.new(5))
+    if let Some(x) = b.as_deref_mut() { *x += 1 }
+    println("{:?}", b.as_deref())
+    let r: Result[String, i32] = Ok(String.from("ok"))
+    println("{:?}", r.as_deref())
+
+    // size_hint
+    let v = Vec.from([1, 2, 3, 4, 5])
+    println("{:?} {:?} {:?}", v.iter().size_hint(), v.iter().filter(|x| **x > 2).size_hint(), v.iter().skip(2).take(10).size_hint())
+    println("{:?} {:?} {:?}", (0..10).size_hint(), (5..=7).size_hint(), (3..1).size_hint())
+    println("{:?} {:?}", v.iter().chain(v.iter()).size_hint(), v.iter().zip(0..2).size_hint())
+    println("{:?} {:?}", "héllo".chars().size_hint(), v.iter().step_by(2).size_hint())
+    let mut p = v.iter().peekable()
+    p.peek()
+    println("{:?} {:?}", p.size_hint(), (0..u64.MAX).size_hint())
+    println("{:?}", v.iter().rposition(|x| *x % 2 == 0))
+
+    // 整数
+    println("{:?} {:?} {:?}", i32.from_str_radix("-ff", 16), u8.from_str_radix("101", 2), u8.from_str_radix("256", 10))
+    println("{:?} {:?} {:?}", i8.from_str_radix("-128", 10), i8.from_str_radix("128", 10), u32.from_str_radix("zz", 36))
+    println("{:?} {:?}", u64.from_str_radix("-1", 10), i64.from_str_radix("", 10))
+    println("{} {} {} {}", 0b1011u8.count_ones(), 1u32.leading_zeros(), 8i32.trailing_zeros(), 0u16.trailing_zeros())
+    println("{} {} {:x}", 0x81u8.rotate_left(1), 0x81u8.rotate_right(1), 0x12345678u32.swap_bytes())
+    println("{:?} {:?}", 0x01020304u32.to_le_bytes(), 0x01020304u32.to_be_bytes())
+    println("{} {}", u32.from_le_bytes([4u8, 3u8, 2u8, 1u8]), i16.from_be_bytes([255u8, 254u8]))
+    println("{} {} {}", (-7).rem_euclid(3), (-7).div_euclid(3), 7.rem_euclid(-3))
+    println("{} {} {}", 3i8.abs_diff(-5), i32.MIN.unsigned_abs(), 10u8.abs_diff(250))
+    println("{:?} {:?} {} {}", 2i32.checked_pow(31), 2i32.checked_pow(30), 3u8.wrapping_pow(6), (-2i8).saturating_pow(9))
+    println("{:?} {:?} {:?}", 5.checked_div(0), i32.MIN.checked_div(-1), 7u8.checked_neg())
+    println("{} {} {} {}", 1024u32.ilog2(), 999u64.ilog10(), 1000i32.ilog10(), 99.isqrt())
+    println("{} {}", u64.MAX.isqrt(), i128.MAX.isqrt())
+    println("{} {} {:?}", 64u32.is_power_of_two(), 65u32.next_power_of_two(), 200u8.checked_next_power_of_two())
+    println("{} {}", (-3).is_negative(), 0.is_positive())
+
+    // 文字列
+    let parts: Vec[&str] = "a\nb\nc\n".split_inclusive('\n').collect()
+    println("{:?}", parts)
+    let parts2: Vec[&str] = "x,y,,z".split_inclusive(",").collect()
+    println("{:?}", parts2)
+    let s = "héllo"
+    println("{:?} {:?} {:?} {:?}", s.get(0..1), s.get(1..2), s.get(1..3), s.get(..10))
+    let mut t = String.from("ab")
+    t += "cd"
+    println("{}", t + "!")
+}

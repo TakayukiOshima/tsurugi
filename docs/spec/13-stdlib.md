@@ -37,7 +37,7 @@
 | 取り出す | `unwrap`・`expect(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` | `unwrap`・`expect(msg)`・`unwrap_err`・`expect_err(msg)`・`unwrap_or(v)`・`unwrap_or_else(f)`・`unwrap_or_default()` |
 | 変換する | `map(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`filter(p)`・`inspect(f)`・`ok_or(e)`・`ok_or_else(f)`・`zip(o)` | `map(f)`・`map_err(f)`・`map_or(v, f)`・`map_or_else(d, f)`・`inspect(f)`・`inspect_err(f)`・`ok()`・`err()`・`context(msg)` |
 | 組み合わせる | `and(o)`・`and_then(f)`・`or(o)`・`or_else(f)`・`xor(o)` | `and(r)`・`and_then(f)`・`or(r)`・`or_else(f)` |
-| 参照 | `as_ref()`・`as_mut()` | `as_ref()`・`as_mut()` |
+| 参照 | `as_ref()`・`as_mut()`・`as_deref()`・`as_deref_mut()`（`T: Deref`。`Option[String]` → `Option[&str]`） | `as_ref()`・`as_mut()`・`as_deref()`（`T: Deref`） |
 | 書き換える | `take()`・`take_if(f)`・`replace(v)`・`insert(v)`・`get_or_insert(v)`・`get_or_insert_with(f)`（後ろの3つは中身への `&mut T` を返し、Option を可変で借りる） | — |
 | 中身の型による | `Option[&T]` の `copied()`（`T: Copy`）・`cloned()`（`T: Clone`、`Option[&mut T]` も）、`Option[Option[T]]` の `flatten()`、`Option[Result[T, E]]` の `transpose()`、`Option[(T, U)]` の `unzip()` | `Result[&T, E]` の `copied()`・`cloned()`、`Result[Result[T, E], E]` の `flatten()`、`Result[Option[T], E]` の `transpose()` |
 | 反復 | `iter()`・`iter_mut()`・`IntoIterator`（`Option[T]`・`&Option[T]`・`&mut Option[T]`）。中身を0個か1個返し（`DoubleEndedIterator`）、`Iterator.flatten` で None を飛ばせる | `iter()`・`iter_mut()`・`IntoIterator`（`Ok` の中身を0個か1個返す。`Err` は飛ばす） |
@@ -148,6 +148,7 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - 分割：`split(p)`（区切りが続けば空の部分も返す。空の文字列は `[""]`）、`split_terminator(p)`（末尾の空の部分を返さない）、`rsplit(p)`（末尾から）、`splitn(n, p)`・`rsplitn(n, p)`（最大 n 個で、最後の部分は残り全体）、`split_once(p)`・`rsplit_once(p)`（最初・最後の一致で2つに分けた `Option[(&str, &str)]`）、`split_whitespace()`（空白で区切った空でない部分。末尾からも）、`lines()`（`\n` で区切り、行末の `\r` を取り除く。最後が改行なら空の行を返さない）。返す部分文字列は元の文字列を借用する。
 - 取り除く：`strip_prefix(p)`・`strip_suffix(p)`（一致すれば残りを `Some`）、`trim_matches(p)`・`trim_start_matches(p)`・`trim_end_matches(p)`（くり返し取り除く）、`trim`・`trim_start`・`trim_end`（Unicode の White_Space。全角空白 U+3000 を含む）。置き換え：`replace(p, to)`・`replacen(p, to, n)`（先頭から n 個まで。空の文字列のパターンはすべての境界に一致するので `"x".replace("", "y")` は `"yxy"`）。
 - 文字：`chars()`、`char_indices()`（バイト位置との組。末尾からも）、`char_count()`、`is_char_boundary(i)`。大文字・小文字：`to_uppercase`・`to_lowercase`（Unicode の対応。`"Straße".to_uppercase()` は `"STRASSE"` のように長さが変わることがあり、`to_lowercase` は語末の `Σ`（前に Cased の文字があり、後ろに続かないもの。Case_Ignorable の文字は読み飛ばす）を `ς` にする）。ASCII：`is_ascii`・`eq_ignore_ascii_case`・`to_ascii_uppercase`・`to_ascii_lowercase`（ASCII の英字だけを変える）。
+- `split_inclusive(p)` は区切りを各部分の末尾に含めて区切る（末尾が空の部分は返さない）。`get(r)` はバイト位置の範囲 r の部分を、範囲外か文字の境界でなければ `None` として返す（パニックしない）。
 - `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。`s + "…"`（`s` をムーブして付け足す、`Add[&str]`）と `s += "…"`（`AddAssign[&str]`）も使える（§8.7）。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
 - `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_uppercase()`・`to_lowercase()`（`std.unicode.ToUppercase`・`ToLowercase`：1〜3文字を返す反復子で、`{}` で表示すると文字を並べる。`'ß'.to_uppercase()` は `S`・`S`）、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。
 
@@ -253,6 +254,8 @@ trait Product[A] { fn product[I: Iterator[Item = A]](it: I) -> Self }
 19. `DoubleEndedIterator` の `nth_back(n)` は末尾から n 個飛ばした要素、`rfind(p)` は末尾から探した最初の要素、`rfold(init, f)` は末尾から畳み込んだ値。
 20. `ExactSizeIterator` は残りの要素の数 `len()` がちょうど分かる反復子で、`is_empty()` も持つ（プレリュードにある）。実装するのは、スライスの `iter`・`iter_mut`・`windows`・`chunks`・`chunks_exact`・`chunks_mut`・`chunks_exact_mut`、`Vec` の `into_iter`・`drain`・`splice`、配列の `into_iter`、`VecDeque` の `iter`・`iter_mut`・`into_iter`・`drain`、`BTreeMap` の `iter`・`keys`・`values`・`into_iter`、`Option`・`Result` の反復子、整数の範囲 `a..b`（128 ビットの整数を除く）と `a..=b`（32 ビット以下の整数。全体の長さが `usize` に収まるもの）、およびそれらに付けた `rev`・`map`・`inspect`・`fuse`・`copied`・`cloned`・`peekable`・`enumerate`・`take`・`skip`・`step_by`・`zip`、`&mut I`。
 21. 元の反復子が `DoubleEndedIterator` かつ `ExactSizeIterator` なら、`enumerate`・`take`・`skip`・`step_by`・`zip` も末尾から取り出せる。`enumerate` の末尾の番号は、それまでに返した数と残りの数から決まる（`v.iter().enumerate().rev()` は `(n - 1, …)` から始まる）。`take(n)` は先頭の n 個の範囲の外にある末尾の要素を、`zip` は長い方の末尾の余りを捨ててから返す。`step_by(k)` は先頭から k ごとの位置に当たる要素だけを末尾から返す。
+22. `size_hint()` は残りの要素数の `(下限, 上限)` を返す（上限が分からなければ `None`）。既定は `(0, None)` で、スライス・`Vec`・範囲・コレクションの反復子と `map`・`filter`・`take`・`skip`・`zip`・`chain`・`step_by`・`peekable` などのアダプタは正しい値を返す。`collect` で `Vec` を作るときは下限の数だけ先に確保する。誤った値を返す実装があっても安全性は損なわれない（確保の量が変わるだけ）。
+23. `DoubleEndedIterator` の `rposition(f)`（`Self: ExactSizeIterator`）は末尾から探して、最初に f が真になる要素の先頭からの位置を返す。
 
 ```tsurugi
 fn main() {

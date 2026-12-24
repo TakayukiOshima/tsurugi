@@ -233,3 +233,11 @@ Wrong:
     loop { 'a: { continue 'a } }
 Right:
     'l: loop { 'a: { continue 'l } }
+
+## E2088
+An associated type in an implementation must satisfy the bounds that the trait declares for it (§8.4). For example,
+`IntoIterator` declares `type IntoIter: Iterator[Item = Self.Item]`, so `IntoIter` must be an iterator whose items are `Item`.
+Wrong:
+    impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[u8]; … }
+Right:
+    impl IntoIterator for Bag { type Item = i32; type IntoIter = std.vec.IntoIter[i32]; … }

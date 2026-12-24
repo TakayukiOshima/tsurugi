@@ -177,3 +177,7 @@ typeck-param-default-order = the type parameter `{ $name }` without a default mu
 # ラベル付きブロック（§5.6.1）
 typeck-unlabeled-in-labeled-block = an unlabeled `{ $kw }` cannot be used directly inside a labeled block; write the label of the loop or block it leaves
 typeck-continue-labeled-block = `continue '{ $name }` cannot target a labeled block; only loops can be continued
+
+# 関連型の境界（§8.4）
+typeck-assoc-bound-unmet = the associated type `{ $name }` = `{ $ty }` does not implement `{ $bound }`, which the trait requires
+typeck-assoc-bound-proj = the associated type `{ $name }` does not satisfy the trait's bound: its `{ $assoc }` must be `{ $expected }`, found `{ $found }`

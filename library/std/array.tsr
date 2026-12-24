@@ -135,6 +135,7 @@ impl[T, comptime N: usize] IntoIter[T, N] {
 }
 
 impl[T, comptime N: usize] std.iter.Iterator for IntoIter[T, N] {
+    fn size_hint(&self) -> (usize, Option[usize]) { let n = std.iter.ExactSizeIterator.len(self); (n, Some(n)) }
     type Item = T
     fn next(&mut self) -> Option[T] {
         if self.start >= self.end { return None }
