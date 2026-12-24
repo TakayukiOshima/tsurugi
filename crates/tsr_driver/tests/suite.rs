@@ -100,6 +100,21 @@ fn ui() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// tests/run のプログラムを実行する。同じ名前の `.in` があれば、その内容を標準入力に渡す（なければ空の標準入力）
+fn output_with_input(c: &mut std::process::Command, f: &Path) -> std::process::Output {
+    let input = std::fs::read(f.with_extension("in")).unwrap_or_default();
+    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let mut sin = child.stdin.take().unwrap();
+    let w = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = sin.write_all(&input);
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = w.join();
+    out
+}
+
 /// 差分テスト：同じプログラムを Cranelift・LLVM・MIR インタプリタで実行し、出力を照合する
 #[test]
 fn differential() {
@@ -110,7 +125,7 @@ fn differential() {
         let native_only = std::fs::read_to_string(&f).map(|s| s.lines().take(3).any(|l| l.trim() == "// backends: native")).unwrap_or(false);
         let modes: &[&str] = if native_only { &["--backend=fast", "--backend=llvm"] } else { &["--backend=fast", "--backend=llvm", "--interp"] };
         for mode in modes.iter().copied() {
-            let out = tsr().current_dir(f.parent().unwrap()).arg("run").arg(mode).arg(f.file_name().unwrap()).output().unwrap();
+            let out = output_with_input(tsr().current_dir(f.parent().unwrap()).arg("run").arg(mode).arg(f.file_name().unwrap()), &f);
             let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
             if got != want {
                 failures.push(format!("{} {}:\n--- want\n{}--- got\n{}", f.display(), mode, want, got));
@@ -231,7 +246,7 @@ fn static_musl() {
     let mut failures = vec![];
     for f in files("run") {
         let want = std::fs::read_to_string(f.with_extension("out")).unwrap_or_default();
-        let out = tsr().current_dir(f.parent().unwrap()).arg("run").arg("--backend=llvm").arg("--static").arg(f.file_name().unwrap()).output().unwrap();
+        let out = output_with_input(tsr().current_dir(f.parent().unwrap()).arg("run").arg("--backend=llvm").arg("--static").arg(f.file_name().unwrap()), &f);
         let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
         if got != want {
             failures.push(format!("{} --static:\n--- want\n{}--- got\n{}", f.display(), want, got));
@@ -1126,7 +1141,7 @@ fn windows_target() {
                 for mode in [None, Some("--release")] {
                     let mut c = tsr();
                     c.current_dir(f.parent().unwrap()).arg("run").arg("--target=windows").args(mode).arg(f.file_name().unwrap());
-                    let out = c.output().unwrap();
+                    let out = output_with_input(&mut c, f);
                     let got = format!("{}[exit {}]\n", output_text(&out), out.status.code().unwrap_or(134));
                     if got != want {
                         failures.lock().unwrap().push(format!("{} {:?}:\n--- want\n{}--- got\n{}", f.display(), mode, want, got));
@@ -1239,7 +1254,7 @@ fn qemu_target(arch: &str) {
                 for mode in [None, Some("--release")] {
                     let mut c = tsr();
                     c.current_dir(f.parent().unwrap()).arg("run").arg(format!("--target={}", arch)).args(mode).arg(f.file_name().unwrap());
-                    let out = c.output().unwrap();
+                    let out = output_with_input(&mut c, f);
                     // qemu-user は対象がシグナルで終わると自分の行を書く（終了状態は同じ）
                     let text: String = output_text(&out).lines().filter(|l| !l.starts_with("qemu: uncaught target signal")).map(|l| format!("{}\n", l)).collect();
                     let got = format!("{}[exit {}]\n", text, out.status.code().unwrap_or(134));

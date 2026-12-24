@@ -1,0 +1,4 @@
+// expect: error E4004
+// 標準入力はコンパイル時評価の中では読めない（§13.9.1）
+const LINE: usize = comptime { match std.io.read_line() { Some(s) => s.len(), None => 0 } }
+fn main() { println("{}", LINE) }

@@ -5614,6 +5614,131 @@ pub unsafe fn write_volatile[T](p: *mut T, v: T)
 ```
 volatile 書込み（MMIO 用）  # Safety p は有効で整列した T を指すこと
 
+## `std.io`
+
+標準入出力（§13.9.1）：標準入力の読込み（`stdin()`・`read_line()`・`lines()`）、 標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ErrorKind
+```
+入出力の誤りの種類
+
+```tsurugi
+@derive(Debug, Clone, Eq)
+pub struct Error
+```
+入出力の誤り
+
+**`impl Error`**
+
+- `pub fn new(kind: ErrorKind, msg: &str) -> Error`
+- `pub fn kind(&self) -> ErrorKind`
+
+**`impl std.fmt.Display for Error`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub trait Read
+```
+読み込み元。`read` は buf に読んで、読んだバイト数を返す（0 は終わり）
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+- `fn read_to_end(&mut self, out: &mut Vec[u8]) -> Result[usize, Error]` — 終わりまで読んで out の後ろに足し、足したバイト数を返す
+- `fn read_to_string(&mut self, out: &mut String) -> Result[usize, Error]` — 終わりまで読んで out の後ろに足す。正しい UTF-8 でなければ InvalidData（out は変えない）
+- `fn read_exact(&mut self, buf: &mut []u8) -> Result[(), Error]` — buf をちょうど埋めるまで読む。途中で終わりに達したら UnexpectedEof
+
+```tsurugi
+pub trait Write
+```
+書込み先。`write` は buf の先頭から書いて、書いたバイト数を返す
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+- `fn flush(&mut self) -> Result[(), Error]` — ためている出力を書き出す（既定では何もしない）
+- `fn write_all(&mut self, buf: &[]u8) -> Result[(), Error]` — buf をすべて書く。書込み先が 1 バイトも受け取らなければ WriteZero
+- `fn write_str(&mut self, s: &str) -> Result[(), Error]` — 文字列を UTF-8 のバイト列として書く
+
+**`impl['a] Read for &'a []u8`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+**`impl Write for Vec[u8]`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+```tsurugi
+pub struct Stdin
+```
+標準入力。先読みのバッファはプロセスで1つで、すべての `Stdin` とスレッドが共有する
+
+```tsurugi
+pub fn stdin() -> Stdin
+```
+標準入力を返す
+
+**`impl Stdin`**
+
+- `pub fn read_line(&self, out: &mut String) -> Result[usize, Error]` — 1 行（改行を含む）を読んで out の後ろに足し、読んだバイト数を返す。終わりに達していれば 0。 正しい UTF-8 でなければ InvalidData（その行は読み捨て、out は変えない）
+- `pub fn lines(&self) -> Lines` — 行ごとの反復子。各行から末尾の改行（`\n` と `\r\n`）を除く
+
+**`impl Read for Stdin`**
+
+- `fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]`
+
+```tsurugi
+pub struct Lines
+```
+標準入力の行の反復子（`Stdin.lines`・`std.io.lines`）。誤りがあればそれを返して終わる
+
+**`impl Iterator for Lines`**
+
+- `type Item = Result[String, Error]`
+- `fn next(&mut self) -> Option[Result[String, Error]]`
+
+```tsurugi
+pub fn read_line() -> Option[String]
+```
+標準入力から 1 行を読み、末尾の改行を除いて返す。終わりに達しているか、読めなければ None
+
+```tsurugi
+pub fn lines() -> Lines
+```
+標準入力の行の反復子（`stdin().lines()` と同じ）
+
+```tsurugi
+pub fn read_to_string() -> Result[String, Error]
+```
+標準入力を終わりまで読んで文字列で返す
+
+```tsurugi
+pub struct Stdout
+```
+標準出力。`print`・`println` と同じく、ためずにすぐ書く
+
+```tsurugi
+pub struct Stderr
+```
+標準エラー出力。`eprint`・`eprintln` と同じく、ためずにすぐ書く
+
+```tsurugi
+pub fn stdout() -> Stdout
+```
+標準出力を返す
+
+```tsurugi
+pub fn stderr() -> Stderr
+```
+標準エラー出力を返す
+
+**`impl Write for Stdout`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
+**`impl Write for Stderr`**
+
+- `fn write(&mut self, buf: &[]u8) -> Result[usize, Error]`
+
 ## `std.math`
 
 浮動小数点の数学関数（C の libm を使う）とビット列との変換。 利用者は `x.exp()`・`x.sin()`・`f32.from_bits(b)` などのメソッドとして使う。

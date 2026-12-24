@@ -1,0 +1,246 @@
+//! 標準入出力（§13.9.1）：標準入力の読込み（`stdin()`・`read_line()`・`lines()`）、
+//! 標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`
+
+/// 入出力の誤りの種類
+@derive(Debug, Clone, Copy, Eq)
+pub enum ErrorKind {
+    /// OS が読み書きに失敗した
+    Other
+    /// 読んだデータが正しい UTF-8 でない
+    InvalidData
+    /// 求めた長さを読む前に終わりに達した（`read_exact`）
+    UnexpectedEof
+    /// 書込み先が 1 バイトも受け取らなかった（`write_all`）
+    WriteZero
+}
+
+/// 入出力の誤り
+@derive(Debug, Clone, Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub msg: String
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, msg: &str) -> Error { Error { kind: kind, msg: String.from(msg) } }
+    pub fn kind(&self) -> ErrorKind { self.kind }
+}
+
+impl std.fmt.Display for Error {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(self.msg.as_str()) }
+}
+
+/// 読み込み元。`read` は buf に読んで、読んだバイト数を返す（0 は終わり）
+pub trait Read {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error]
+
+    /// 終わりまで読んで out の後ろに足し、足したバイト数を返す
+    fn read_to_end(&mut self, out: &mut Vec[u8]) -> Result[usize, Error] {
+        let mut buf = [0u8; 4096]
+        let mut total = 0usize
+        loop {
+            let n = self.read(&mut buf)?
+            if n == 0 { return Ok(total) }
+            out.extend_from_slice(&buf[..n])
+            total += n
+        }
+    }
+
+    /// 終わりまで読んで out の後ろに足す。正しい UTF-8 でなければ InvalidData（out は変えない）
+    fn read_to_string(&mut self, out: &mut String) -> Result[usize, Error] {
+        let mut v = Vec.new()
+        let n = self.read_to_end(&mut v)?
+        match std.str.from_utf8(v.as_slice()) {
+            Ok(s) => {
+                out.push_str(s)
+                Ok(n)
+            }
+            Err(_) => Err(Error.new(ErrorKind.InvalidData, "stream did not contain valid UTF-8")),
+        }
+    }
+
+    /// buf をちょうど埋めるまで読む。途中で終わりに達したら UnexpectedEof
+    fn read_exact(&mut self, buf: &mut []u8) -> Result[(), Error] {
+        let mut done = 0usize
+        while done < buf.len() {
+            let n = self.read(&mut buf[done..])?
+            if n == 0 { return Err(Error.new(ErrorKind.UnexpectedEof, "failed to fill whole buffer")) }
+            done += n
+        }
+        Ok(())
+    }
+}
+
+/// 書込み先。`write` は buf の先頭から書いて、書いたバイト数を返す
+pub trait Write {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error]
+
+    /// ためている出力を書き出す（既定では何もしない）
+    fn flush(&mut self) -> Result[(), Error] { Ok(()) }
+
+    /// buf をすべて書く。書込み先が 1 バイトも受け取らなければ WriteZero
+    fn write_all(&mut self, buf: &[]u8) -> Result[(), Error] {
+        let mut done = 0usize
+        while done < buf.len() {
+            let n = self.write(&buf[done..])?
+            if n == 0 { return Err(Error.new(ErrorKind.WriteZero, "failed to write whole buffer")) }
+            done += n
+        }
+        Ok(())
+    }
+
+    /// 文字列を UTF-8 のバイト列として書く
+    fn write_str(&mut self, s: &str) -> Result[(), Error] { self.write_all(s.as_bytes()) }
+}
+
+/// バイト列のスライスから読む（読んだ分だけスライスを前に進める）
+impl['a] Read for &'a []u8 {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        let n = if buf.len() < self.len() { buf.len() } else { self.len() }
+        let s: &'a []u8 = *self
+        buf[..n].copy_from_slice(&s[..n])
+        *self = &s[n..]
+        Ok(n)
+    }
+}
+
+/// Vec[u8] の後ろに書く
+impl Write for Vec[u8] {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] {
+        self.extend_from_slice(buf)
+        Ok(buf.len())
+    }
+}
+
+// ---------------- 標準入力 ----------------
+
+/// 標準入力。先読みのバッファはプロセスで1つで、すべての `Stdin` とスレッドが共有する
+pub struct Stdin
+
+/// 標準入力を返す
+pub fn stdin() -> Stdin { Stdin }
+
+/// ランタイムから buf に読む（line なら改行で止まる）
+fn raw_read(buf: &mut []u8, line: bool) -> Result[usize, Error] {
+    // SAFETY: buf は buf.len() バイトの書込み可能な領域で、ランタイムはそれ以上書かない
+    let n = unsafe { std.sys.tsr_stdin_read(buf.as_mut_ptr(), buf.len(), if line { 1 } else { 0 }) }
+    if n < 0 { return Err(Error.new(ErrorKind.Other, "failed to read from standard input")) }
+    Ok(n as usize)
+}
+
+impl Stdin {
+    /// 1 行（改行を含む）を読んで out の後ろに足し、読んだバイト数を返す。終わりに達していれば 0。
+    /// 正しい UTF-8 でなければ InvalidData（その行は読み捨て、out は変えない）
+    pub fn read_line(&self, out: &mut String) -> Result[usize, Error] {
+        let mut bytes = Vec.new()
+        let mut buf = [0u8; 512]
+        loop {
+            let n = raw_read(&mut buf, true)?
+            if n == 0 { break }
+            bytes.extend_from_slice(&buf[..n])
+            if buf[n - 1] == 10u8 { break }
+        }
+        match std.str.from_utf8(bytes.as_slice()) {
+            Ok(s) => {
+                out.push_str(s)
+                Ok(bytes.len())
+            }
+            Err(_) => Err(Error.new(ErrorKind.InvalidData, "stream did not contain valid UTF-8")),
+        }
+    }
+
+    /// 行ごとの反復子。各行から末尾の改行（`\n` と `\r\n`）を除く
+    pub fn lines(&self) -> Lines { Lines { done: false } }
+}
+
+impl Read for Stdin {
+    fn read(&mut self, buf: &mut []u8) -> Result[usize, Error] {
+        if buf.len() == 0 { return Ok(0) }
+        raw_read(buf, false)
+    }
+}
+
+/// 標準入力の行の反復子（`Stdin.lines`・`std.io.lines`）。誤りがあればそれを返して終わる
+pub struct Lines {
+    done: bool
+}
+
+impl Iterator for Lines {
+    type Item = Result[String, Error]
+    fn next(&mut self) -> Option[Result[String, Error]] {
+        if self.done { return None }
+        let mut s = String.new()
+        match Stdin.read_line(&Stdin, &mut s) {
+            Ok(0) => {
+                self.done = true
+                None
+            }
+            Ok(_) => Some(Ok(trim_newline(s))),
+            Err(e) => {
+                self.done = true
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+fn trim_newline(s: String) -> String {
+    let t = s.as_str()
+    let t = match t.strip_suffix("\n") { Some(x) => x, None => t }
+    let t = match t.strip_suffix("\r") { Some(x) => x, None => t }
+    if t.len() == s.len() { s } else { String.from(t) }
+}
+
+/// 標準入力から 1 行を読み、末尾の改行を除いて返す。終わりに達しているか、読めなければ None
+pub fn read_line() -> Option[String] {
+    let mut s = String.new()
+    match stdin().read_line(&mut s) {
+        Ok(0) => None,
+        Ok(_) => Some(trim_newline(s)),
+        Err(_) => None,
+    }
+}
+
+/// 標準入力の行の反復子（`stdin().lines()` と同じ）
+pub fn lines() -> Lines { Lines { done: false } }
+
+/// 標準入力を終わりまで読んで文字列で返す
+pub fn read_to_string() -> Result[String, Error] {
+    let mut s = String.new()
+    let mut i = stdin()
+    let _ = i.read_to_string(&mut s)?
+    Ok(s)
+}
+
+// ---------------- 標準出力・標準エラー出力 ----------------
+
+/// 標準出力。`print`・`println` と同じく、ためずにすぐ書く
+pub struct Stdout
+
+/// 標準エラー出力。`eprint`・`eprintln` と同じく、ためずにすぐ書く
+pub struct Stderr
+
+/// 標準出力を返す
+pub fn stdout() -> Stdout { Stdout }
+
+/// 標準エラー出力を返す
+pub fn stderr() -> Stderr { Stderr }
+
+fn raw_write(fd: i32, buf: &[]u8) {
+    // SAFETY: buf は buf.len() バイトの読込み可能な領域
+    unsafe { std.sys.tsr_write(fd, buf.as_ptr(), buf.len()) }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] {
+        raw_write(1, buf)
+        Ok(buf.len())
+    }
+}
+
+impl Write for Stderr {
+    fn write(&mut self, buf: &[]u8) -> Result[usize, Error] {
+        raw_write(2, buf)
+        Ok(buf.len())
+    }
+}

@@ -10,7 +10,7 @@
 |---|---|---|
 | core | OS・ヒープなし | `option` `result` `cmp` `clone` `marker` `default` `convert` `ops` `iter` `mem` `ptr` `intrinsics` `meta` `fmt`（トレイトのみ） `hash` `slice` `array` `str` `prim` `atomic` `alloc`（`Layout`・`Allocator`・`Arena.from_buffer`・`Counting`） |
 | alloc | ヒープあり | `vec` `string` `boxed` `rc` `collections` `error` |
-| std | OS あり | `panic` `process` `env` `fs` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
+| std | OS あり | `panic` `process` `env` `fs` `io` `time` `thread` `sync` `task` `sys`、および出力の組込み関数 |
 
 1. 標準ライブラリは Tsurugi で書かれており、OS とのやり取りだけを小さな C のランタイム（`runtime/tsr_rt.c`）に任せる。
 2. 標準ライブラリの `unsafe` には、すべて `// SAFETY:` の根拠を付ける（§11.7）。
@@ -333,10 +333,40 @@ fn main() {
 |---|---|
 | `std.env` | `args()`（コマンドライン引数の `Vec[String]`）、`var(name)`（環境変数、`Option[String]`） |
 | `std.fs` | `read_to_string(path)`、`write(path, data)`、`read(path)`（バイト列）、`write_bytes`、`write_private`（所有者のみ読み書き可）、`exists`・`is_dir`・`create_dir_all`・`remove_file`・`rename`、位置を指定して読み書きする `File`（`open`・`open_rw`・`len`・`read_at`・`write_at`・`sync`、drop で閉じる）。失敗は `Result[_, IoError]` |
+| `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
 | `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計）、`SystemTime.now()`・`unix_secs()`・`unix_ms()`（実時間） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
+
+### 13.9.1 標準入出力（std.io）
+
+```tsurugi
+use std.io.Write
+
+fn main() {
+    // 1 行ずつ読んで、数の合計を出す（入力が空なら 0）
+    let mut total = 0i64
+    for line in std.io.lines() {
+        for w in line.unwrap().split_whitespace() {
+            total += w.parse[i64]().unwrap_or(0)
+        }
+    }
+    let mut out = std.io.stdout()
+    out.write_str(format("{}\n", total).as_str()).unwrap()
+}
+```
+
+1. 標準入力の先読みのバッファはプロセスで1つで、すべての `Stdin` の値とスレッドが共有する。読込みは行の単位でも、バイトの単位でも、互いに混ぜて行える。
+2. `std.io.read_line()` は 1 行を読み、末尾の改行（`\n` と `\r\n`）を除いた `Option[String]` を返す。入力の終わりに達しているとき、読めないとき、正しい UTF-8 でないときは `None`。
+3. `std.io.lines()`（`stdin().lines()`）は、改行を除いた各行を `Result[String, Error]` で返す反復子である。読めないとき・正しい UTF-8 でないときはその誤りを返して終わる。最後の行が改行で終わらなくても、その行を返す。
+4. `stdin().read_line(&mut s)` は改行を含む 1 行を s の後ろに足し、読んだバイト数を返す（終わりなら 0）。`std.io.read_to_string()` は残りをすべて読む。
+5. トレイト `Read`（`read`。既定のメソッド `read_to_end`・`read_to_string`・`read_exact`）を `Stdin` と `&[]u8` が、`Write`（`write`。既定のメソッド `flush`・`write_all`・`write_str`）を `Stdout`・`Stderr`・`Vec[u8]` が実装する。
+6. 標準出力・標準エラー出力は、`print`・`println` と同じく出力をためずにすぐ書く。`flush` は何もしない。
+7. 誤りは `std.io.Error`（`kind()` が `ErrorKind`：`Other`・`InvalidData`・`UnexpectedEof`・`WriteZero`）で表す。
+8. 標準入力を読むことは入出力なので、コンパイル時評価の中では行えない。`comptime` の中で読もうとすると評価が失敗する（E4004・§10）。
+
+> **[v0.1 実装]** ランタイムの関数 `tsr_stdin_read(buf, len, line)` が先読みのバッファ（64 KiB）を持ち、ロックで守る。MIR インタプリタ（`tsr run --interp`）は処理系自身の標準入力を同じ約束で読む。Kura では、シリアルの入力と、子プロセスに親から渡された入力を読む。
 
 ## 13.10 エラー型
 

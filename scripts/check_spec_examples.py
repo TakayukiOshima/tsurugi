@@ -43,7 +43,7 @@ def main():
                 r = subprocess.run([TSR, "check", src], capture_output=True, text=True, env=env, cwd=tmp)
                 good = r.returncode != 0 and f"[{m.group(1)}]" in r.stderr
             else:
-                r = subprocess.run([TSR, "run", src], capture_output=True, text=True, env=env, cwd=tmp, timeout=120)
+                r = subprocess.run([TSR, "run", src], capture_output=True, text=True, env=env, cwd=tmp, timeout=120, stdin=subprocess.DEVNULL)
                 good = r.returncode == 0
             if good:
                 ok += 1
