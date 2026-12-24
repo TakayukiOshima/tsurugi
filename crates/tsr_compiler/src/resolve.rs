@@ -523,11 +523,13 @@ impl Tcx {
             }
         }
         if ns == Ns::Type {
-            if let Some(r) = self.roots.get(name) {
-                return Some(Res::Def(*r));
-            }
+            // 組込みの型名はパッケージのルート名より先に探す（§3.10）。`f32.tsr` のように型名と同じ名前の
+            // パッケージがあっても、標準ライブラリやほかのモジュールの `f32` は組込みの型のまま
             if let Some(p) = PrimTy::from_name(name) {
                 return Some(Res::Prim(p));
+            }
+            if let Some(r) = self.roots.get(name) {
+                return Some(Res::Def(*r));
             }
         }
         None
