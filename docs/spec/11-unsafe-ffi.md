@@ -10,6 +10,7 @@
 |---|---|
 | 生ポインタ `*const T`・`*mut T` の参照外し（読み書き・借用） | E5002 |
 | `unsafe fn` の呼出し | E5001 |
+| 共用体のフィールドの読出し・借用（§3.4a） | E5007 |
 | `extern` ブロックで宣言した外部関数の呼出し | E5001 |
 | unsafe な組込み関数（`transmute`・`ptr_read`・`ptr_write`・`copy`・`drop_in_place`・`slice_from_raw_parts` など）の呼出し | E5001 |
 

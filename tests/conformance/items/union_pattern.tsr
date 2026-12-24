@@ -1,0 +1,8 @@
+// expect: error E2092
+// 共用体はパターンで分解できない（§3.4a）
+union U { a: u32, b: f32 }
+fn main() {
+    let u = U { a: 1 }
+    let U { a } = u
+    let _ = a
+}

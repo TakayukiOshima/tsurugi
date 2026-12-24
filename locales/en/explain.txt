@@ -269,3 +269,28 @@ Wrong:
     impl Family for VecFamily { type Member = Vec[i32] }
 Right:
     impl Family for VecFamily { type Member[T] = Vec[T] }
+
+## E2091
+A union literal initializes exactly one field (§3.4a); the update syntax `..u` cannot be used.
+Wrong:
+    let u = IntOrFloat { i: 1, f: 2.0 }
+Right:
+    let u = IntOrFloat { f: 2.0 }
+
+## E2092
+A union cannot be destructured with a pattern, because the compiler does not know which field holds a value (§3.4a).
+Read the field you know to be valid inside an `unsafe` block instead:
+    let bits = unsafe { u.i }
+
+## E2093
+A union never drops its fields, so every field must be `Copy` or wrapped in `std.mem.ManuallyDrop[T]`,
+and a union cannot implement `Drop` (§3.4a).
+Wrong:
+    union U { n: u64, s: String }
+Right:
+    union U { n: u64, s: std.mem.ManuallyDrop[String] }
+
+## E5007
+Reading a union field (including taking a reference to it or a compound assignment) requires an `unsafe` block (§3.4a):
+the compiler cannot check that the field holds a valid value. Assigning a field (`u.f = v`) is safe.
+    let bits = unsafe { u.i }

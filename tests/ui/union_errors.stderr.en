@@ -1,0 +1,31 @@
+error[E5007]: reading the union field `b` requires an `unsafe` block (the compiler does not know which field holds a value)
+ --> union_errors.tsr:4:14
+  |
+4 |     let _x = u.b
+  |              ^^^ 
+  |
+  = help: wrap the operation in `unsafe { ... }` after checking the documented safety conditions
+
+error[E2093]: the union field `s` has type `String`, which is not `Copy`; a union never drops its fields
+ --> union_errors.tsr:6:19
+  |
+6 | union V { n: u64, s: String }
+  |                   ^ 
+  |
+  = note: wrap the field type in `std.mem.ManuallyDrop[...]` and drop the value yourself
+
+error[E2091]: a union literal must initialize exactly one field, found 2
+ --> union_errors.tsr:8:14
+  |
+8 |     let _y = U { a: 1, b: 2.0 }
+  |              ^^^^^^^^^^^^^^^^^^ 
+  |
+
+error[E2092]: a union cannot be destructured with a pattern; read a field in an `unsafe` block instead
+ --> union_errors.tsr:9:9
+  |
+9 |     let U { a } = u
+  |         ^^^^^^^ 
+  |
+
+aborting due to 4 previous error(s)

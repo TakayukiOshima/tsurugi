@@ -418,6 +418,7 @@ impl<'a> Parser<'a> {
                 }
             }
             K::KwStruct => ItemKind::Struct(Rc::new(self.struct_def()?)),
+            K::Ident if self.text_of(self.tok()) == "union" && self.peek_n(1) == K::Ident => ItemKind::Struct(Rc::new(self.union_def()?)),
             K::KwEnum => ItemKind::Enum(Rc::new(self.enum_def()?)),
             K::KwTrait => ItemKind::Trait(Rc::new(self.trait_def()?)),
             K::KwImpl => ItemKind::Impl(Rc::new(self.impl_def()?)),
@@ -1025,6 +1026,20 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
+    /// `union 名前[引数] { フィールド }`（`union` は文脈依存の語。§3.4a）
+    fn union_def(&mut self) -> PResult<StructDef> {
+        self.bump();
+        let name = self.ident()?;
+        let mut generics = self.generics()?;
+        self.where_clause(&mut generics)?;
+        if !self.at(K::LBrace) {
+            self.expected("`{` (a union has named fields)");
+            return Err(());
+        }
+        let data = VariantData::Named(self.fields_named()?);
+        Ok(StructDef { name, generics, data, is_union: true })
+    }
+
     fn struct_def(&mut self) -> PResult<StructDef> {
         self.expect(K::KwStruct)?;
         let name = self.ident()?;
@@ -1037,7 +1052,7 @@ impl<'a> Parser<'a> {
         } else {
             VariantData::Unit
         };
-        Ok(StructDef { name, generics, data })
+        Ok(StructDef { name, generics, data, is_union: false })
     }
 
     fn enum_def(&mut self) -> PResult<EnumDef> {
@@ -1625,6 +1640,9 @@ impl<'a> Parser<'a> {
             }
             K::KwUnsafe if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),
             K::KwAsync if self.peek_n(1) == K::KwFn => Ok(Stmt::Item(self.item()?)),
+            K::Ident if self.text_of(self.tok()) == "union" && self.peek_n(1) == K::Ident && matches!(self.peek_n(2), K::LBrace | K::LBracket) => {
+                Ok(Stmt::Item(self.item()?))
+            }
             _ => {
                 let e = self.expr()?;
                 let k = self.peek();

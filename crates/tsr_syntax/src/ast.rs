@@ -173,6 +173,8 @@ pub struct StructDef {
     pub name: Ident,
     pub generics: Generics,
     pub data: VariantData,
+    /// `union`（共用体。§3.4a）：すべてのフィールドが同じ場所を共有する
+    pub is_union: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -16,6 +16,7 @@ pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
     for item in items {
         let Some(attr) = item.attr("derive") else { continue };
         let (name, generics, shape) = match &item.kind {
+            ItemKind::Struct(s) if s.is_union => (s.name.name.clone(), &s.generics, Shape::Union),
             ItemKind::Struct(s) => (s.name.name.clone(), &s.generics, Shape::Struct(&s.data)),
             ItemKind::Enum(e) => (e.name.name.clone(), &e.generics, Shape::Enum(&e.variants)),
             _ => {
@@ -34,8 +35,14 @@ pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
                 );
                 continue;
             }
+            // 共用体（§3.4a）はどのフィールドが有効か分からないので、Copy と Clone（コピーで複製する）だけを導出できる
+            if matches!(shape, Shape::Union) && !matches!(tr.name.as_str(), "Copy" | "Clone") {
+                tcx.emit(Diagnostic::error("E2051", "typeck-derive-union").arg("name", &tr.name).span(tr.span));
+                continue;
+            }
             let path = trait_path(&tr.name);
-            let (params, args) = generic_text(tcx, generics, &path);
+            let bound = if matches!(shape, Shape::Union) { trait_path("Copy") } else { path.clone() };
+            let (params, args) = generic_text(tcx, generics, &bound);
             let _ = writeln!(out, "impl{} {} for {}{} {{", params, path, name, args);
             out.push_str(&body(&tr.name, &name, &shape));
             out.push_str("}\n");
@@ -46,6 +53,7 @@ pub fn expand_derives(tcx: &Tcx, items: &[ast::Item], _file: u32) -> String {
 
 enum Shape<'a> {
     Struct(&'a VariantData),
+    Union,
     Enum(&'a [ast::Variant]),
 }
 
@@ -116,6 +124,10 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
     let mut s = String::new();
     match (tr, shape) {
         ("Copy", _) => {}
+        ("Clone", Shape::Union) => {
+            s.push_str("    fn clone(&self) -> Self { *self }\n");
+        }
+        (_, Shape::Union) => {}
         ("Debug", Shape::Struct(d)) => {
             s.push_str("    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {\n");
             match d {

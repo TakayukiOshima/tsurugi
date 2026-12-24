@@ -1,0 +1,8 @@
+// expect: ok
+// 共用体：1つのフィールドで作り、代入は安全、読出しは unsafe の中（§3.4a）
+union U { a: u32, b: f32 }
+fn main() {
+    let mut u = U { a: 1 }
+    u.b = 2.0
+    let _x = unsafe { u.a }
+}

@@ -1,0 +1,10 @@
+// expect: error E3016
+// 共用体の異なるフィールドも同じ場所として借用検査する（§3.4a）
+union U { a: u32, b: u32 }
+fn main() {
+    let mut u = U { a: 1 }
+    let r = unsafe { &mut u.a }
+    let s = unsafe { &u.b }
+    *r = 2
+    let _ = s
+}

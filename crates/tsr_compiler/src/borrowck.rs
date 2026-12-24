@@ -1238,7 +1238,16 @@ impl<'a> Checker<'a> {
                 if let TyKind::Adt(_, s) = dest_ty.kind() {
                     let a = self.tcx.adt(*d);
                     let s = s.clone();
-                    if let Some(v) = a.variants.get(*vi as usize) {
+                    if a.is_union {
+                        // 共用体のリテラル（§3.4a）：値の型と同じ型のフィールドに置いたものとして関係づける
+                        if let (Some(o), Some(v)) = (ops.first(), a.variants.first()) {
+                            let ot = self.operand_ty_r(o);
+                            let f = v.fields.iter().map(|f| self.tcx.normalize_concrete_env(&subst(&f.ty, &s), &self.env)).find(|ft| erase_regions(ft) == erase_regions(&ot));
+                            if let Some(ft) = f {
+                                self.relate(&ot, &ft, false, 0);
+                            }
+                        }
+                    } else if let Some(v) = a.variants.get(*vi as usize) {
                         for (f, o) in v.fields.iter().zip(ops.iter()) {
                             let ft = self.tcx.normalize_concrete_env(&subst(&f.ty, &s), &self.env);
                             let ot = self.operand_ty_r(o);
@@ -2592,13 +2601,17 @@ impl<'a> Checker<'a> {
         if let StmtKind::StorageDead(_) = st.kind {}
     }
 
-    fn places_overlap(a: &Place, b: &Place) -> bool {
+    fn places_overlap(&self, a: &Place, b: &Place) -> bool {
         if a.local != b.local {
             return false;
         }
+        // 共用体（§3.4a）のフィールドどうしは同じ場所なので、番号が違っても重なる
+        let mut t = self.body.local_ty(a.local).clone();
         for (x, y) in a.proj.iter().zip(b.proj.iter()) {
+            let in_union = matches!(t.kind(), TyKind::Adt(d, _) if self.tcx.adt(*d).is_union);
+            t = crate::mir::proj_ty(self.tcx, &t, x);
             match (x, y) {
-                (Proj::Field(i, _), Proj::Field(j, _)) if i != j => return false,
+                (Proj::Field(i, _), Proj::Field(j, _)) if i != j && !in_union => return false,
                 (Proj::ConstIndex(i), Proj::ConstIndex(j)) if i != j => return false,
                 // 配列・スライスのパターンの要素どうし・残りとの重なり（照合で長さの下限を確かめてある）
                 (Proj::ConstIndexEnd(i, _), Proj::ConstIndexEnd(j, _)) if i != j => return false,
@@ -2695,7 +2708,7 @@ impl<'a> Checker<'a> {
         let ids: Vec<usize> = s.iter().collect();
         for li in ids {
             let l = self.loans[li].clone();
-            if !Self::places_overlap(&l.place, place) {
+            if !self.places_overlap(&l.place, place) {
                 continue;
             }
             if self.loan_at.get(&loc) == Some(&li) {

@@ -285,3 +285,28 @@ static はプログラムの実行時に存在する変数です。コンパイ�
     impl Family for VecFamily { type Member = Vec[i32] }
 正しい：
     impl Family for VecFamily { type Member[T] = Vec[T] }
+
+## E2091
+共用体のリテラルはちょうど1つのフィールドを初期化します（§3.4a）。更新構文 `..u` は使えません。
+誤り：
+    let u = IntOrFloat { i: 1, f: 2.0 }
+正しい：
+    let u = IntOrFloat { f: 2.0 }
+
+## E2092
+どのフィールドが値を持つかコンパイラには分からないので、共用体はパターンで分解できません（§3.4a）。
+有効だと分かっているフィールドを `unsafe` ブロックの中で読んでください：
+    let bits = unsafe { u.i }
+
+## E2093
+共用体はフィールドを解放しないので、フィールドの型は `Copy` か `std.mem.ManuallyDrop[T]` で包んだものにします。
+共用体には `Drop` を実装できません（§3.4a）。
+誤り：
+    union U { n: u64, s: String }
+正しい：
+    union U { n: u64, s: std.mem.ManuallyDrop[String] }
+
+## E5007
+共用体のフィールドを読む（参照を取る・複合代入を含む）には `unsafe` ブロックが必要です（§3.4a）。
+そのフィールドが有効な値を持つことをコンパイラは確かめられません。フィールドへの代入（`u.f = v`）は安全です。
+    let bits = unsafe { u.i }

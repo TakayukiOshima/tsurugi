@@ -281,6 +281,8 @@ pub struct FnCtxt<'a> {
     matches: Vec<(ExprId, bool)>,
     repeats: Vec<(ExprId, Ty, u64)>,
     in_unsafe: u32,
+    /// 代入の左辺に直接書いた共用体のフィールド（`u.f = v`）。書込みだけなので unsafe でなくてよい（§3.4a）
+    union_writes: HashSet<ExprId>,
     comptime_floor: Option<LocalId>,
     diverges: bool,
     reported_unknown: HashSet<Span>,
@@ -379,6 +381,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         matches: vec![],
         repeats: vec![],
         in_unsafe: if tcx.fn_sigs.get(&d).map(|s| s.is_unsafe).unwrap_or(false) { 1 } else { 0 },
+        union_writes: HashSet::new(),
         comptime_floor: None,
         diverges: false,
         reported_unknown: HashSet::new(),
@@ -1367,6 +1370,7 @@ impl<'a> FnCtxt<'a> {
                 if !self.is_place_expr(*l) {
                     self.err(Diagnostic::error("E2023", "typeck-invalid-assign-lhs").span(self.span(*l)));
                 }
+                self.union_writes.insert(*l);
                 let lt = self.check_expr(*l);
                 self.check_coerce(*r, &lt);
                 Ty::unit()
@@ -2417,6 +2421,16 @@ impl<'a> FnCtxt<'a> {
                                 .span(name.span),
                         );
                     }
+                    // 共用体のフィールドを読む（参照を取る・複合代入を含む）には unsafe が要る。どのフィールドが
+                    // 有効かはコンパイラには分からない（§3.4a）。代入の左辺に直接書いた書込みは安全
+                    if adt.is_union && self.in_unsafe == 0 && !self.union_writes.contains(&e) {
+                        self.err(
+                            Diagnostic::error("E5007", "unsafe-union-read")
+                                .arg("name", &name.name)
+                                .span(self.span(e))
+                                .fix(self.span(e), format!("unsafe {{ {} }}", self.tcx.sm.snippet(self.span(e))), "unsafe-call-requires-unsafe.fix"),
+                        );
+                    }
                     for a in adj {
                         self.add_adjust(base, a);
                     }
@@ -3116,6 +3130,17 @@ impl<'a> FnCtxt<'a> {
             }
         }
         let ty = Ty::new(TyKind::Adt(adt_def, substs));
+        // 共用体のリテラルはちょうど1つのフィールドを与える（§3.4a）
+        if self.tcx.adt(adt_def).is_union {
+            if base.is_some() || fields.len() != 1 {
+                if let Some(b) = base {
+                    self.check_expr(b);
+                }
+                self.err(Diagnostic::error("E2091", "typeck-union-lit-fields").arg("found", fields.len()).span(span));
+            }
+            self.res.struct_lits.insert(e, (adt_def, vi, idxs));
+            return ty;
+        }
         match base {
             Some(b) => {
                 self.check_coerce(b, &ty);
@@ -4210,6 +4235,16 @@ impl<'a> FnCtxt<'a> {
             PatKind::Struct { res, fields, rest } => {
                 if let Some((adt, vi, substs)) = self.pat_adt(p, *res, &expected, pat.span) {
                     let a = self.tcx.adt(adt);
+                    // 共用体はパターンで分解できない（どのフィールドが有効か分からない。§3.4a）
+                    if a.is_union {
+                        self.err(Diagnostic::error("E2092", "typeck-union-pattern").span(pat.span));
+                        for (_, fp) in fields {
+                            self.check_pat(*fp, &Ty::error(), bm);
+                        }
+                        let _ = (vi, substs, rest);
+                        self.res.pat_tys[p as usize] = expected.clone();
+                        return;
+                    }
                     let v = &a.variants[vi];
                     let mut idxs = vec![];
                     let mut seen = vec![false; v.fields.len()];

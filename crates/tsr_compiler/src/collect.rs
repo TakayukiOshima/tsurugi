@@ -1012,6 +1012,7 @@ impl Tcx {
         self.fill_impl_const_tys();
         self.compute_assoc_bounds();
         self.check_impls();
+        self.check_union_fields();
         self.check_assoc_bounds();
         self.check_attr_names();
         for (k, v) in self.lang.clone() {
@@ -1147,7 +1148,7 @@ impl Tcx {
         match &def.ast {
             DefAst::Struct(s) => {
                 let (fields, ctor) = lower_fields(self, &s.data, false);
-                AdtDef { def: d, is_enum: false, variants: vec![VariantDef { def: d, name: def.name.clone(), fields, ctor }], repr_c }
+                AdtDef { def: d, is_enum: false, is_union: s.is_union, variants: vec![VariantDef { def: d, name: def.name.clone(), fields, ctor }], repr_c }
             }
             DefAst::Enum(e) => {
                 let mut variants = vec![];
@@ -1156,7 +1157,7 @@ impl Tcx {
                     let (fields, ctor) = lower_fields(self, &v.data, true);
                     variants.push(VariantDef { def: vd, name: v.name.name.clone(), fields, ctor });
                 }
-                AdtDef { def: d, is_enum: true, variants, repr_c }
+                AdtDef { def: d, is_enum: true, is_union: false, variants, repr_c }
             }
             _ => unreachable!(),
         }
@@ -1791,6 +1792,26 @@ impl Tcx {
         }
         for (ic, t) in fill {
             self.const_tys.insert(ic, t);
+        }
+    }
+
+    /// 共用体（§3.4a）のフィールドは Copy か ManuallyDrop[T] でなければならない（共用体は中身を解放しない）。
+    /// 共用体に Drop は実装できない
+    fn check_union_fields(&self) {
+        let mut ids: Vec<DefId> = self.adts.iter().filter(|(_, a)| a.is_union).map(|(d, _)| *d).collect();
+        ids.sort();
+        for d in ids {
+            let a = self.adts[&d].clone();
+            let env = self.param_env(d);
+            for f in &a.variants[0].fields {
+                let manual = matches!(f.ty.kind(), TyKind::Adt(m, _) if self.is_lang(*m, "ManuallyDrop"));
+                if !manual && !self.is_copy(&env, &f.ty) {
+                    self.emit(Diagnostic::error("E2093", "typeck-union-field-drop").arg("name", &f.name).arg("ty", self.ty_str(&f.ty)).span(f.span).note("typeck-union-field-drop.note"));
+                }
+            }
+            if let Some(imp) = self.drop_impl_of(d) {
+                self.emit(Diagnostic::error("E2093", "typeck-union-drop-impl").arg("ty", self.def_name(d)).span(self.def(imp).span));
+            }
         }
     }
 
