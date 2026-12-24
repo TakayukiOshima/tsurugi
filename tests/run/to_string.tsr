@@ -1,0 +1,67 @@
+// ToString（§13.4）：Display を実装するすべての型の to_string()。探索の順序（§5.7）
+struct P {
+    x: i32
+}
+
+impl Display for P {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        f.write_str("P(")?
+        Display.fmt(&self.x, f)?
+        f.write_str(")")
+    }
+}
+
+enum Color {
+    Red
+    Green
+}
+
+impl Display for Color {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str(match self { Color.Red => "red", Color.Green => "green" }) }
+}
+
+fn show[T: ToString](x: &T) -> String { x.to_string() }
+
+// 固有のメソッドは ToString より優先する
+struct A
+
+impl Display for A {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("a") }
+}
+
+impl A {
+    fn to_string(&self) -> String { String.from("inherent") }
+}
+
+// 自分のトレイトの to_string は、包括実装の ToString より優先する
+trait MyToString {
+    fn to_string(&self) -> String
+}
+
+struct C
+
+impl Display for C {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("c") }
+}
+
+impl MyToString for C {
+    fn to_string(&self) -> String { String.from("mine") }
+}
+
+fn main() {
+    let p = P { x: 3 }
+    println("{} {}", p.to_string(), (&p).to_string())
+    println("{} {}", Color.Green.to_string(), show(&p))
+    println("{} {} {} {}", 5.to_string(), 0.1f32.to_string(), 'c'.to_string(), true.to_string())
+    println("{} {}", "abc".to_string(), String.from("s").to_string())
+    let v: Vec[String] = Vec.from([P { x: 1 }, P { x: 2 }]).iter().map(|p| p.to_string()).collect()
+    println("{:?}", v)
+    let b: Box[dyn Display] = Box.new(P { x: 9 })
+    println("{}", b.to_string())
+    println("{}", "x".parse[i32]().unwrap_err().to_string())
+    let a = A
+    println("{}", a.to_string())
+    let c = C
+    println("{} {} {}", c.to_string(), ToString.to_string(&c), MyToString.to_string(&c))
+    assert(p.to_string() == format("{}", p))
+}

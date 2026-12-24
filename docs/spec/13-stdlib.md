@@ -22,7 +22,7 @@
 | 分類 | 名前 |
 |---|---|
 | 型 | `Option` `Some` `None` `Result` `Ok` `Err` `Vec` `String` `Box` `Rc` `HashMap` |
-| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `From` `Into` `FromStr` `Hash` |
+| トレイト | `Clone` `Copy` `Default` `Eq` `Ord` `Ordering` `Drop` `Iterator` `IntoIterator` `DoubleEndedIterator` `ExactSizeIterator` `FromIterator` `Display` `Debug` `ToString` `From` `Into` `FromStr` `Hash` |
 | 組込み関数 | `print` `println` `eprint` `eprintln` `format` `panic` `assert` `assert_eq` `unreachable` `todo` |
 
 利用者の定義はプレリュードの名前を隠す（§3.10）。
@@ -121,6 +121,7 @@ trait Display { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 ```
 - `Display` は利用者向けの表示、`Debug` は開発者向けの表示である。`@derive(Debug)` で生成できる。
+- `ToString`（`fn to_string(&self) -> String`）は、`Display` を実装するすべての型が実装する（`impl[T: Display] ToString for T`）。値は `format("{}", x)` と同じ。`dyn Display` にも使える。整数・浮動小数点数・`bool`・`char`・`str` は同じ名前の固有のメソッドも持ち、それが優先する（結果は同じ）。
 - `LowerHex`・`UpperHex`・`Binary`・`Octal`・`LowerExp`・`UpperExp`（§13.3 の種類 `x`・`X`・`b`・`o`・`e`・`E`）も同じ形のトレイトで、標準ライブラリは整数（前の4つ）・浮動小数点数（後の2つ）に実装する。
 - `Formatter` は、実装から書式の指定を参照するメソッドを持つ：`width()`・`precision()`（`Option[usize]`）、`fill()`、`align()`（`Option[Alignment]`）、`sign_plus()`・`sign_minus()`・`alternate()`・`sign_aware_zero_pad()`、`{:x?}`・`{:X?}` を示す `debug_lower_hex()`・`debug_upper_hex()`（標準の整数の Debug はこれを見て16進で書く）、精度で切り詰めて書く `pad(s)`。幅の埋めは処理系が穴の出力全体に対して行うので、実装が幅を扱う必要はない。
 - 基本型の表示：

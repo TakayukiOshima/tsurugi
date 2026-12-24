@@ -23,7 +23,7 @@ pub use std.default.Default
 pub use std.cmp.{Eq, Ord, Ordering}
 pub use std.ops.{Drop, Fn, FnMut, FnOnce}
 pub use std.iter.{Iterator, IntoIterator, DoubleEndedIterator, ExactSizeIterator, FromIterator}
-pub use std.fmt.{Display, Debug}
+pub use std.fmt.{Display, Debug, ToString}
 pub use std.convert.{From, Into}
 pub use std.str.FromStr
 pub use std.collections.HashMap
@@ -1563,6 +1563,17 @@ pub trait Debug
 ```
 
 - `fn fmt(&self, f: &mut Formatter) -> Result`
+
+```tsurugi
+pub trait ToString
+```
+値を文字列にする（§13.4）。`Display` を実装したすべての型が実装する（`format("{}", x)` と同じ）。 整数・浮動小数点数・真偽値・文字・`str` は同じ名前の固有のメソッドも持つ
+
+- `fn to_string(&self) -> String`
+
+**`impl[T: Display] ToString for T`**
+
+- `fn to_string(&self) -> String`
 
 ```tsurugi
 pub fn print_formatter(f: Formatter, newline: bool, stderr: bool)

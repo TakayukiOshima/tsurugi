@@ -2293,14 +2293,30 @@ impl<'a> FnCtxt<'a> {
         }
         cands.sort_by_key(|(tr, m)| (kind_rank(self.tcx, *m), *tr, *m));
         let mut ambiguous_hit: Option<(DefId, Substs, InferTables)> = None;
+        // 受け手の形が同じなら、具体的な型への実装を、型引数への包括実装（`impl[T: Display] ToString for T`）
+        // より先に選ぶ（§5.7）。包括実装しか当たらなければ、その最初のもの
+        let mut blanket_hit: Option<(u8, DefId, Substs, InferTables)> = None;
         for (tr, m) in cands {
+            let rank = kind_rank(self.tcx, m);
+            if let Some(b) = &blanket_hit {
+                if rank > b.0 {
+                    break;
+                }
+            }
             let mut probe = self.inf.clone();
             let fresh = self.tcx.fresh_substs_for(&mut probe, tr);
             let mut v = fresh.to_vec();
             v[0] = GenericArg::Ty(s.clone());
             let trf = TraitRef { def: tr, substs: v.into() };
             match self.tcx.select(&mut probe, &self.env, &trf) {
-                SelectResult::Ok(_) => {
+                SelectResult::Ok(sel) => {
+                    let blanket = matches!(&sel, crate::typeck::traits::Selection::Impl(i, _) if self.tcx.impls.get(i).map_or(false, |d| matches!(d.self_ty.kind(), TyKind::Param(..))));
+                    if blanket {
+                        if blanket_hit.is_none() {
+                            blanket_hit = Some((rank, m, trf.substs, probe));
+                        }
+                        continue;
+                    }
                     self.inf = probe;
                     return Some((m, trf.substs));
                 }
@@ -2311,6 +2327,10 @@ impl<'a> FnCtxt<'a> {
                 }
                 SelectResult::NoImpl => {}
             }
+        }
+        if let Some((_, m, substs, probe)) = blanket_hit {
+            self.inf = probe;
+            return Some((m, substs));
         }
         if let Some((m, substs, probe)) = ambiguous_hit {
             // 整数リテラルなどで未確定：保留して進める

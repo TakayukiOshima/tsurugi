@@ -233,6 +233,16 @@ pub trait Debug {
     fn fmt(&self, f: &mut Formatter) -> Result
 }
 
+/// 値を文字列にする（§13.4）。`Display` を実装したすべての型が実装する（`format("{}", x)` と同じ）。
+/// 整数・浮動小数点数・真偽値・文字・`str` は同じ名前の固有のメソッドも持つ
+pub trait ToString {
+    fn to_string(&self) -> String
+}
+
+impl[T: Display] ToString for T {
+    fn to_string(&self) -> String { format("{}", self) }
+}
+
 @lang("fmt_print")
 pub fn print_formatter(f: Formatter, newline: bool, stderr: bool) {
     let mut f = f
