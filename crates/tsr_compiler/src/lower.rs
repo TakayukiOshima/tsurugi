@@ -56,6 +56,10 @@ pub fn lower_fn_body(tcx: &Tcx, d: DefId) -> Option<Body> {
 
 pub fn lower_const_body(tcx: &Tcx, d: DefId) -> Option<Body> {
     let DefAst::Const(c) = &tcx.def(d).ast else { return None };
+    // 値のないトレイトの関連定数の宣言には本体がない（§8.4.1）
+    if !c.has_value {
+        return None;
+    }
     let mut l = Lowerer::new(tcx, d);
     let value = l.lower_expr(&c.value);
     l.body.value = value;

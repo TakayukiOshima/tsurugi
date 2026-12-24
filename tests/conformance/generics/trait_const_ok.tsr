@@ -1,0 +1,10 @@
+// expect: ok
+// トレイトの関連定数：実装の値・既定値・型引数からの参照（§8.4.1）
+trait Shape {
+    const SIDES: u32
+    const SOLID: bool = false
+}
+struct Tri {}
+impl Shape for Tri { const SIDES: u32 = 3 }
+fn sides[T: Shape]() -> u32 { T.SIDES }
+fn main() { assert(sides[Tri]() == 3 && !Tri.SOLID) }

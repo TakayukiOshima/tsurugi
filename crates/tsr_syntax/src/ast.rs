@@ -223,6 +223,8 @@ pub struct ConstDef {
     pub value: Expr,
     /// `static`（`static mut` なら Some(true)）。`const` なら None
     pub static_mut: Option<bool>,
+    /// 値を書いたか（トレイトの関連定数の宣言 `const N: usize` は値を省ける。省いたとき value は `()`。§8.4.1）
+    pub has_value: bool,
 }
 
 #[derive(Clone, Debug)]

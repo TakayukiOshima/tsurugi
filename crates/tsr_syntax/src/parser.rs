@@ -426,9 +426,15 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let name = self.ident()?;
                 let ty = if self.eat(K::Colon) { Some(self.ty()?) } else { None };
-                self.expect(K::Eq)?;
-                let value = self.expr()?;
-                ItemKind::Const(Rc::new(ConstDef { name, ty, value, static_mut: None }))
+                // 型を書いて値を省いた宣言（トレイトの関連定数。§8.4.1）
+                if ty.is_some() && !self.at(K::Eq) {
+                    let value = Expr { kind: ExprKind::Tuple(vec![]), span: name.span };
+                    ItemKind::Const(Rc::new(ConstDef { name, ty, value, static_mut: None, has_value: false }))
+                } else {
+                    self.expect(K::Eq)?;
+                    let value = self.expr()?;
+                    ItemKind::Const(Rc::new(ConstDef { name, ty, value, static_mut: None, has_value: true }))
+                }
             }
             K::KwStatic => {
                 self.bump();
@@ -438,7 +444,7 @@ impl<'a> Parser<'a> {
                 let ty = Some(self.ty()?);
                 self.expect(K::Eq)?;
                 let value = self.expr()?;
-                ItemKind::Static(Rc::new(ConstDef { name, ty, value, static_mut: Some(mutable) }))
+                ItemKind::Static(Rc::new(ConstDef { name, ty, value, static_mut: Some(mutable), has_value: true }))
             }
             K::KwUse => ItemKind::Use(Rc::new(self.use_decl()?)),
             _ => {

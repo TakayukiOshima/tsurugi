@@ -33,6 +33,23 @@ pub fn subst_erase(t: &Ty, s: &Substs) -> Ty {
 }
 
 impl Tcx {
+    /// トレイトの関連定数を、実装の定数（なければトレイトの既定値）に解決する（§8.4.1）。それ以外はそのまま
+    pub fn resolve_const(&self, d: DefId, substs: &Substs) -> (DefId, Substs) {
+        let Some(tr) = self.def(d).parent.filter(|p| self.def(*p).kind == DefKind::Trait) else { return (d, substs.clone()) };
+        let s = norm_substs(self, &erase_regions_substs(substs));
+        let n = self.generics_of(tr).count().min(s.len());
+        let trf = TraitRef { def: tr, substs: s[..n].to_vec().into() };
+        let name = self.def(d).name.clone();
+        if let Some((imp, isubsts)) = self.resolve_impl(&trf) {
+            let mut inf = crate::typeck::infer::InferTables::default();
+            let has = |id: &ImplData| id.items.get(&name).map_or(false, |c| self.def(*c).kind == DefKind::Const);
+            if let Some((imp, isubsts)) = self.inherit_item(&mut inf, imp, &isubsts, &has) {
+                return (self.impls[&imp].items[&name], isubsts);
+            }
+        }
+        (d, s)
+    }
+
     /// 具体的な呼出し先を決める（トレイトメソッドなら impl のメソッドへ）
     pub fn resolve_instance(&self, d: DefId, substs: &Substs) -> Instance {
         let substs: Substs = erase_regions_substs(&self.complete_substs(d, substs))

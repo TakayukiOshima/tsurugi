@@ -1,0 +1,4 @@
+// expect: error E2084
+// 値を省けるのはトレイトの中の関連定数だけ（§8.4.1）
+const LIMIT: u32
+fn main() {}

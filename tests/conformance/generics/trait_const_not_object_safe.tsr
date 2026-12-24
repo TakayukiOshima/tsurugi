@@ -1,0 +1,5 @@
+// expect: error E2066
+// 関連定数を持つトレイトはトレイトオブジェクトにできない（§8.4.1）
+trait Shape { const SIDES: u32 }
+fn area(s: &dyn Shape) -> u32 { 0 }
+fn main() {}

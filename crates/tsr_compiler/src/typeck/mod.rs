@@ -1833,6 +1833,35 @@ impl<'a> FnCtxt<'a> {
                 return Ty::new(TyKind::FnDef(m, substs));
             }
         }
+        // トレイトの関連定数（§8.4.1）：境界または impl から探す。値は単相化の後に実装から決める
+        let mut const_traits: Vec<(DefId, DefId)> = vec![];
+        for (tr, td) in &self.tcx.traits {
+            if let Some((_, c)) = td.consts.iter().find(|(n, _)| *n == name.name) {
+                const_traits.push((*tr, *c));
+            }
+        }
+        const_traits.sort();
+        let mut ambiguous_c = vec![];
+        for (tr, c) in const_traits {
+            let mut probe = self.inf.clone();
+            let tsub = self.tcx.fresh_substs_for(&mut probe, tr);
+            let mut tsub_v = tsub.to_vec();
+            tsub_v[0] = GenericArg::Ty(ty.clone());
+            let trf = TraitRef { def: tr, substs: tsub_v.clone().into() };
+            match self.tcx.select(&mut probe, &self.env, &trf) {
+                SelectResult::Ok(_) => {
+                    self.inf = probe;
+                    return self.trait_const_ty(e, c, tsub_v.into(), span);
+                }
+                SelectResult::Ambiguous => ambiguous_c.push((c, probe, tsub_v)),
+                _ => continue,
+            }
+        }
+        if ambiguous_c.len() == 1 {
+            let (c, probe, tsub_v) = ambiguous_c.pop().unwrap();
+            self.inf = probe;
+            return self.trait_const_ty(e, c, tsub_v.into(), span);
+        }
         // トレイトの関連関数：境界または impl から探す
         let mut traits_with: Vec<(DefId, DefId)> = vec![];
         for (tr, td) in &self.tcx.traits {
@@ -1880,6 +1909,21 @@ impl<'a> FnCtxt<'a> {
             );
         }
         Ty::error()
+    }
+
+    /// トレイトの関連定数 c（トレイトの代入 substs）の参照を記録し、型を返す
+    fn trait_const_ty(&mut self, e: ExprId, c: DefId, substs: Substs, span: Span) -> Ty {
+        self.res.callees.insert(e, (c, substs.clone()));
+        match self.tcx.const_tys.get(&c) {
+            Some(t) => {
+                let t = erase_regions(&subst(t, &substs));
+                self.normalize(&t)
+            }
+            None => {
+                self.err(Diagnostic::error("E2027", "typeck-const-needs-type").arg("name", &self.tcx.def(c).name).span(span));
+                Ty::error()
+            }
+        }
     }
 
     fn check_visibility(&mut self, d: DefId, span: Span) {

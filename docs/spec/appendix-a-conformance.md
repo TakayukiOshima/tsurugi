@@ -72,6 +72,8 @@
 | §8.2 | 単相化 | conformance/generics/monomorphization、run/traits_generics |
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
+| §8.4.1 | トレイトの関連定数（既定値、実装の値、型引数・Self からの参照、ジェネリックな実装） | run/trait_assoc_const, conformance/generics/trait_const_ok |
+| §8.4.1 | 関連定数の定義の不足・型の違い・トレイトにない定数・値のない定数・トレイトオブジェクトの禁止 | conformance/generics/trait_const_missing, conformance/generics/trait_const_ty_mismatch, conformance/generics/trait_const_not_member, conformance/items/const_without_value, conformance/generics/trait_const_not_object_safe |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.13 | 引数・戻り値の位置の `impl Trait`（匿名の型引数、不透明な型の推論と境界、単相化） | run/impl_trait, conformance/generics/impl_trait_ok |
 | §8.13 | `impl Trait` を書けない位置、中身の型の再帰・境界の不足、境界外のメソッド、別の不透明な型、自動トレイトを漏らさない | conformance/generics/impl_trait_in_let, conformance/generics/impl_trait_in_trait, conformance/generics/impl_trait_recursive, conformance/generics/impl_trait_bound_unmet, conformance/generics/impl_trait_hidden_method, conformance/generics/impl_trait_distinct, conformance/generics/impl_trait_no_send_leak |

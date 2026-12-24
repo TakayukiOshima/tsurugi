@@ -1,0 +1,9 @@
+// expect: error E2034
+// トレイトにない関連定数は実装に書けない（§8.4.1）
+trait Shape { const SIDES: u32 }
+struct Tri {}
+impl Shape for Tri {
+    const SIDES: u32 = 3
+    const CORNERS: u32 = 3
+}
+fn main() {}

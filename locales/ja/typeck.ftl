@@ -118,6 +118,7 @@ typeck-dyn-multiple = `Send`・`Share` 以外のトレイトを2つ以上持つ 
 typeck-dyn-lifetime = トレイトオブジェクトのライフタイム境界は1つだけです
 typeck-not-object-safe = トレイト `{ $trait }` はトレイトオブジェクト（`dyn { $trait }`）にできません
 typeck-not-object-safe.assoc-type = 関連型 `{ $name }` を持つためです
+typeck-not-object-safe.assoc-const = 関連定数 `{ $name }` を持ちます
 typeck-not-object-safe.no-self = メソッド `{ $name }` に `self` の受け手がないためです。トレイトオブジェクトには `&self` か `&mut self` が必要です
 typeck-not-object-safe.self-by-value = メソッド `{ $name }` が `self` を値で受け取るためです。トレイトオブジェクトには `&self` か `&mut self` が必要です
 typeck-not-object-safe.generic = メソッド `{ $name }` が型引数を持つためです
@@ -161,3 +162,6 @@ typeck-opaque-recursive = `impl Trait` の中身の型を推論できません�
 typeck-opaque-recursive.note = どの経路でも具体的な値を返すか、再帰する結果には `Box[dyn Trait]` を使ってください
 typeck-opaque-unknown = `impl Trait` の中身の型を関数の本体から推論できません
 typeck-opaque-distinct = 戻り値の型の `impl Trait` は、境界が同じでもそれぞれ別の型です
+
+# トレイトの関連定数（§8.4.1）
+typeck-impl-const-ty-mismatch = 関連定数 `{ $name }` の型がトレイトと違います: `{ $expected }` が必要ですが `{ $found }` です

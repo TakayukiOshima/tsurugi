@@ -199,3 +199,12 @@ Wrong:
     fn f(n: i32) -> impl Display { if n > 0 { f(n - 1) } else { f(0) } }
 Right:
     fn f(n: i32) -> impl Display { if n > 0 { format("{}", f(n - 1)) } else { String.from("0") } }
+
+## E2084
+A constant needs a value. Only an associated constant declared inside a trait may omit it; each implementation then gives the
+value (§8.4.1).
+Wrong:
+    const LIMIT: u32
+Right:
+    const LIMIT: u32 = 10
+    trait Shape { const SIDES: u32 }

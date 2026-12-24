@@ -230,6 +230,9 @@ impl Tcx {
             if let Some((n, _)) = td.assoc_tys.first() {
                 return Some(("typeck-not-object-safe.assoc-type", n.clone()));
             }
+            if let Some((n, _)) = td.consts.first() {
+                return Some(("typeck-not-object-safe.assoc-const", n.clone()));
+            }
             for (name, m) in &td.methods {
                 let Some(sig) = self.fn_sigs.get(m) else { continue };
                 match sig.self_kind {

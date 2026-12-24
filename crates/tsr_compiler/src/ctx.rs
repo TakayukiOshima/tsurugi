@@ -310,6 +310,8 @@ impl AdtDef {
 pub struct TraitData {
     pub methods: Vec<(String, DefId)>,
     pub assoc_tys: Vec<(String, DefId)>,
+    /// 関連定数（§8.4.1）
+    pub consts: Vec<(String, DefId)>,
     pub supertraits: Vec<TraitRef>,
     pub is_marker_builtin: bool,
     /// `unsafe trait`：実装には `unsafe impl` が必要

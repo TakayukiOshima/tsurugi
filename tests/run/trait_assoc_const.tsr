@@ -1,0 +1,36 @@
+// トレイトの関連定数：宣言・既定値・実装・型引数と Self からの参照・ジェネリックな実装（§8.4.1）
+trait Shape {
+    const SIDES: u32
+    const NAME: &str = "shape"
+    fn describe(&self) -> String { format("{} with {} sides", Self.NAME, Self.SIDES) }
+}
+struct Tri {}
+struct Sq {}
+impl Shape for Tri { const SIDES: u32 = 3 }
+impl Shape for Sq {
+    const SIDES: u32 = 2 + 2
+    const NAME: &str = "square"
+}
+fn sides[T: Shape](_x: &T) -> u32 { T.SIDES * 10 }
+fn total[A: Shape, B: Shape]() -> u32 { A.SIDES + B.SIDES }
+
+trait Zero { const ZERO: Self }
+impl Zero for i32 { const ZERO: i32 = 0 }
+impl Zero for f64 { const ZERO = 0.0 }
+fn zeros[T: Zero + Copy](n: usize) -> Vec[T] { let mut v = Vec.new(); for _ in 0..n { v.push(T.ZERO) }; v }
+
+struct W[T] { x: T }
+trait Size { const BYTES: usize }
+impl[T] Size for W[T] { const BYTES: usize = std.mem.size_of[T]() * 2 }
+
+fn main() {
+    println("{} {}", Tri.SIDES, Sq.SIDES)
+    println("{} / {}", Tri {}.describe(), Sq {}.describe())
+    println("{} {}", sides(&Tri {}), total[Tri, Sq]())
+    let a: Vec[i32] = zeros(2)
+    let b: Vec[f64] = zeros(3)
+    println("{:?} {:?}", a, b)
+    println("{} {}", W[u8].BYTES, W[i64].BYTES)
+    const K: u32 = Sq.SIDES * 2
+    println("{}", K)
+}

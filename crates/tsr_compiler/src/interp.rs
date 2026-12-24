@@ -760,6 +760,8 @@ impl<'a> Interp<'a> {
             }
             ConstKind::Item(d, s) => {
                 let s = erase_regions_substs(&subst_substs(s, &f.substs));
+                let (d, s) = self.tcx.resolve_const(*d, &s);
+                let d = &d;
                 let body = self.tcx.mir.get(d).cloned();
                 let Some(body) = body else { return self.err("constant has no body", span) };
                 let body = self.tcx.mono_body(&body, &s);
@@ -1809,6 +1811,9 @@ fn eval_body(tcx: &Tcx, body: &Body, substs: &Substs, what: &str, d: DefId, span
 }
 
 pub fn eval_const_item(tcx: &Tcx, d: DefId, substs: &Substs) -> Result<ConstValue, ()> {
+    // トレイトの関連定数は実装の定数にする（§8.4.1）
+    let (d, substs) = tcx.resolve_const(d, substs);
+    let substs = &substs;
     let key = (d, substs.clone());
     if let Some(v) = tcx.const_values.borrow().get(&key) {
         return v.clone();

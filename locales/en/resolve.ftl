@@ -1,6 +1,6 @@
 resolve-duplicate = the name `{ $name }` is defined multiple times
     .previous = previous definition of `{ $name }` here
-resolve-bad-trait-item = only functions and associated types can appear in a trait
+resolve-bad-trait-item = only functions, associated types and associated constants can appear in a trait
 resolve-bad-impl-item = only functions, associated types and constants can appear in an impl
 resolve-unresolved-import = unresolved import `{ $path }`
     .label = `{ $name }` not found
@@ -37,3 +37,6 @@ resolve-cfg-operator = unknown `@cfg` operator `{ $name }` (expected `not`, `all
 resolve-cfg-expected = expected a `@cfg` predicate such as `os = "windows"`
 resolve-cfg-arity = `@cfg` takes exactly one predicate; combine several with `all(…)` or `any(…)`
 resolve-unknown-attr = unknown attribute `@{ $name }`; it is ignored
+
+# トレイトの関連定数（§8.4.1）
+resolve-const-without-value = the constant `{ $name }` needs a value; only a constant declared in a trait may omit it
