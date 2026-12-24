@@ -1675,6 +1675,11 @@ pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result
 浮動小数点数を書く。精度が指定されていれば固定小数点でその桁数に丸める
 
 ```tsurugi
+pub fn fmt_f32(d: f64, f: &mut Formatter) -> Result
+```
+f32 を書く（§13.3）。f64 の fmt_f64 と同じ形（整数値は整数で、それ以外は C の `%g` の形）で、 桁数は f32 として往復で同じ値に戻る最短のもの（`0.1f32` は `0.1`。f64 に広げた値の桁は出さない） d は f32 の値を f64 に広げたもの（f32 の値は f64 で正確に表せる）
+
+```tsurugi
 pub fn fmt_exp(v: f64, upper: bool, is_f32: bool, f: &mut Formatter) -> Result
 ```
 指数表記（`{:e}`・`{:E}`）。精度がなければ最短表現

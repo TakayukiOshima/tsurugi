@@ -28,7 +28,7 @@
 | §4.13 | 型推論・型注釈の要求 | conformance/types/inference、annotations_needed |
 | §4.15 | null の不在 | conformance/types/no_null |
 | §3.4a | 共用体（配置、ビット列の読み替え、ジェネリクス、ManuallyDrop のフィールド、導出、局所の共用体、文脈依存の語） | run/union, conformance/items/union_ok, conformance/items/union_ident_ok, conformance/items/union_read_unsafe, conformance/items/union_lit_fields, conformance/items/union_pattern, conformance/items/union_field_drop, conformance/items/union_borrow_overlap, conformance/items/union_derive_debug, ui/union_errors |
-| §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion |
+| §3.9・§3.10 | インポート・名前の解決と候補の提示 | conformance/modules/unresolved_import、unknown_name_suggestion、conformance/modules/i32（組込みの型名と同じ名前のパッケージ） |
 | §3.12 | 条件付きコンパイル @cfg・std.target | run/cfg_target（Linux・Windows で別の項目が残る）、ui/cfg_errors、suite cfg_test_predicate |
 | §5.6 | for と範囲・配列・可変参照の反復 | run/numeric_casts、run/iter_mut、generics/for_over_copied |
 | §5.4.5 | DerefMut | run/deref_mut、conformance/types/deref_mut_user_type、deref_mut_generic_missing、rc_no_deref_mut、rc_no_deref_mut_coerce、ui/rc_deref_mut、borrowck-reject/deref_mut_immutable_box、deref_mut_while_shared、deref_mut_twice |
@@ -36,6 +36,7 @@
 | §6.2 | 配列・スライスのパターンと束縛して照合（`name @ pat`） | run/slice_patterns、patterns/slice_exhaustive、slice_non_exhaustive、array_non_exhaustive、slice_let_refutable、array_pattern_length、slice_pattern_type、slice_rest_by_value、generic_array_rest_binding_ok、rest_twice、at_binding、let_through_ref_irrefutable、ownership/slice_pattern_disjoint_mut、slice_pattern_overlap、array_pattern_partial_move、index_after_move、slice_pattern_move_out_of_ref |
 | §6.2・§4 | 長さが型引数の配列のパターン（残りの束縛 `[N - k]T`・要素のムーブ・網羅性） | run/generic_array_patterns、patterns/generic_array_rest_binding_ok、generic_array_len_unknown、generic_array_non_exhaustive、generic_array_exact_reachable、types/array_len_sub_mismatch、array_len_sub_return_ok、ownership/generic_array_pattern_moves、generic_array_index_move |
 | §4 | 配列の長さの式（`[N + M]T` など）・正規化・逆算・後回しの等式 | run/array_len_expr、types/array_len_expr_normalize_ok、array_len_expr_solve_ok、array_len_expr_mismatch、array_len_expr_no_solution、array_len_expr_ambiguous、array_len_deferred_mismatch、array_len_div_zero |
+| §13.4 | f32 の表示（Display・Debug・指数・精度・符号・幅、f32 として最短の桁数） | run/float32_display |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
 | §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |
 | §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |

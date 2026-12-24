@@ -473,6 +473,65 @@ pub fn fmt_f64(v: f64, f: &mut Formatter) -> Result {
     }
 }
 
+/// f32 を書く（§13.3）。f64 の fmt_f64 と同じ形（整数値は整数で、それ以外は C の `%g` の形）で、
+/// 桁数は f32 として往復で同じ値に戻る最短のもの（`0.1f32` は `0.1`。f64 に広げた値の桁は出さない）
+/// d は f32 の値を f64 に広げたもの（f32 の値は f64 で正確に表せる）
+pub fn fmt_f32(d: f64, f: &mut Formatter) -> Result {
+    // 精度の指定・NaN・無限大・整数値は f64 と同じ（f32 の値は f64 で正確に表せる）
+    if f.precision().is_some() || d != d || d - d != 0.0 || (d == std.intrinsics.floor_f64(d) && d < 1e16 && d > -1e16) {
+        return fmt_f64(d, f)
+    }
+    if f.sign_plus() && !(d < 0.0) { f.write_str("+")? }
+    // f32 として最短の指数表記（"-1.2345e-7" の形）
+    let mut buf = [0u8; 64]
+    let s: &mut []u8 = &mut buf
+    // SAFETY: tsr_fmt_f64_spec は cap（64）バイトまでしか書き込まない。最短の指数表記は 64 バイトより短い
+    let n = unsafe { std.sys.tsr_fmt_f64_spec(d, 5u64, 18446744073709551615u64, std.intrinsics.slice_ptr_mut(s), 64) }
+    let b: &[]u8 = &buf
+    let b = &b[0..n]
+    // 仮数の数字（符号と小数点を除く）と指数に分ける
+    let mut digits = [0u8; 32]
+    let mut nd = 0usize
+    let mut i = 0usize
+    let neg = b[0] == 45u8
+    if neg { i = 1 }
+    while i < b.len() && b[i] != 101u8 {
+        if b[i] != 46u8 { digits[nd] = b[i]; nd += 1 }
+        i += 1
+    }
+    i += 1
+    let eneg = i < b.len() && b[i] == 45u8
+    if eneg { i += 1 }
+    let mut ex = 0i64
+    while i < b.len() { ex = ex * 10 + (b[i] - 48u8) as i64; i += 1 }
+    if eneg { ex = -ex }
+    let mut out = String.new()
+    if neg { out.push('-') }
+    let dg: &[]u8 = &digits
+    // SAFETY: digits には ASCII の数字だけを書いた
+    let ds = unsafe { std.intrinsics.str_from_utf8_unchecked(&dg[0..nd]) }
+    if ex < -4 || ex >= (nd as i64) {
+        // 指数表記：仮数 e 符号 2 桁以上の指数（f64 の表示と同じ）
+        out.push_str(ds.slice(0, 1))
+        if nd > 1 { out.push('.'); out.push_str(ds.slice(1, nd)) }
+        out.push('e')
+        out.push(if ex < 0 { '-' } else { '+' })
+        let a = if ex < 0 { -ex } else { ex }
+        if a < 10 { out.push('0') }
+        out.push_str(format("{}", a).as_str())
+    } else if ex >= 0 {
+        let k = (ex + 1) as usize
+        out.push_str(ds.slice(0, k))
+        if k < nd { out.push('.'); out.push_str(ds.slice(k, nd)) }
+    } else {
+        out.push_str("0.")
+        let mut z = 0i64
+        while z < -ex - 1 { out.push('0'); z += 1 }
+        out.push_str(ds)
+    }
+    f.write_str(out.as_str())
+}
+
 /// mode：0 固定小数点、1 指数（e）、2 指数（E）、+4 で f32。prec が u64 の最大値なら最短表現
 fn fmt_float_spec(v: f64, mode: u64, prec: u64, f: &mut Formatter) -> Result {
     if f.sign_plus() && !(v < 0.0 || (v == 0.0 && 1.0 / v < 0.0) || v != v) { f.write_str("+")? }
@@ -578,8 +637,14 @@ impl Debug for f64 {
     }
 }
 impl Display for f32 {
-    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f64(*self as f64, f) }
+    fn fmt(&self, f: &mut Formatter) -> Result { fmt_f32(*self as f64, f) }
 }
 impl Debug for f32 {
-    fn fmt(&self, f: &mut Formatter) -> Result { let v = *self as f64; Debug.fmt(&v, f) }
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        fmt_f32(*self as f64, f)?
+        // f64 と同じく、整数値には .0 を付ける（精度の指定がなければ）
+        let v = *self as f64
+        if f.precision().is_none() && v == std.intrinsics.floor_f64(v) && v < 1e16 && v > -1e16 { f.write_str(".0")? }
+        Ok(())
+    }
 }
