@@ -1,0 +1,5 @@
+// expect: error E2001
+// 複合代入を Op で行うとき、Output は左辺の型でなければならない（§8.7）
+struct M { v: i32 }
+impl std.ops.Add for M { type Output = i32; fn add(self, o: M) -> i32 { self.v + o.v } }
+fn main() { let mut m = M { v: 1 }; m += M { v: 2 } }

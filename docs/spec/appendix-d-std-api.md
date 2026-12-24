@@ -555,46 +555,170 @@ pub trait IndexMut[Idx]: Index[Idx]
 - `@track_caller fn index_mut(&mut self, idx: Idx) -> &mut Self.Output`
 
 ```tsurugi
-pub trait Add
+pub trait Add[Rhs = Self]
 ```
+二項演算子 `+`
 
 - `type Output`
-- `fn add(self, rhs: Self) -> Self.Output`
+- `fn add(self, rhs: Rhs) -> Self.Output`
 
 ```tsurugi
-pub trait Sub
+pub trait Sub[Rhs = Self]
 ```
+二項演算子 `-`
 
 - `type Output`
-- `fn sub(self, rhs: Self) -> Self.Output`
+- `fn sub(self, rhs: Rhs) -> Self.Output`
 
 ```tsurugi
-pub trait Mul
+pub trait Mul[Rhs = Self]
 ```
+二項演算子 `*`
 
 - `type Output`
-- `fn mul(self, rhs: Self) -> Self.Output`
+- `fn mul(self, rhs: Rhs) -> Self.Output`
 
 ```tsurugi
-pub trait Div
+pub trait Div[Rhs = Self]
 ```
+二項演算子 `/`
 
 - `type Output`
-- `fn div(self, rhs: Self) -> Self.Output`
+- `fn div(self, rhs: Rhs) -> Self.Output`
 
 ```tsurugi
-pub trait Rem
+pub trait Rem[Rhs = Self]
 ```
+二項演算子 `%`
 
 - `type Output`
-- `fn rem(self, rhs: Self) -> Self.Output`
+- `fn rem(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait BitAnd[Rhs = Self]
+```
+二項演算子 `&`
+
+- `type Output`
+- `fn bitand(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait BitOr[Rhs = Self]
+```
+二項演算子 `|`
+
+- `type Output`
+- `fn bitor(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait BitXor[Rhs = Self]
+```
+二項演算子 `^`
+
+- `type Output`
+- `fn bitxor(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait Shl[Rhs = Self]
+```
+二項演算子 `<<`
+
+- `type Output`
+- `fn shl(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait Shr[Rhs = Self]
+```
+二項演算子 `>>`
+
+- `type Output`
+- `fn shr(self, rhs: Rhs) -> Self.Output`
+
+```tsurugi
+pub trait AddAssign[Rhs = Self]
+```
+複合代入 `+=`
+
+- `fn add_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait SubAssign[Rhs = Self]
+```
+複合代入 `-=`
+
+- `fn sub_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait MulAssign[Rhs = Self]
+```
+複合代入 `*=`
+
+- `fn mul_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait DivAssign[Rhs = Self]
+```
+複合代入 `/=`
+
+- `fn div_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait RemAssign[Rhs = Self]
+```
+複合代入 `%=`
+
+- `fn rem_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait BitAndAssign[Rhs = Self]
+```
+複合代入 `&=`
+
+- `fn bitand_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait BitOrAssign[Rhs = Self]
+```
+複合代入 `|=`
+
+- `fn bitor_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait BitXorAssign[Rhs = Self]
+```
+複合代入 `^=`
+
+- `fn bitxor_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait ShlAssign[Rhs = Self]
+```
+複合代入 `<<=`
+
+- `fn shl_assign(&mut self, rhs: Rhs)`
+
+```tsurugi
+pub trait ShrAssign[Rhs = Self]
+```
+複合代入 `>>=`
+
+- `fn shr_assign(&mut self, rhs: Rhs)`
 
 ```tsurugi
 pub trait Neg
 ```
+単項演算子 `-`
 
 - `type Output`
 - `fn neg(self) -> Self.Output`
+
+```tsurugi
+pub trait Not
+```
+単項演算子 `!`
+
+- `type Output`
+- `fn not(self) -> Self.Output`
 
 ```tsurugi
 @derive(Debug, Clone, Copy, Eq)

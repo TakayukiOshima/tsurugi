@@ -1,0 +1,62 @@
+// 演算子のトレイト：Rhs、左辺がプリミティブ型の組、複合代入のトレイト、ビット・シフト・Not、ジェネリックなコード（§8.7）
+use std.ops.{Add, AddAssign, Mul, MulAssign, Neg, Not, BitOr, BitAnd, BitOrAssign, Shl, Sub}
+
+@derive(Debug, Clone, Copy)
+struct V2 { x: f64, y: f64 }
+impl Add for V2 { type Output = V2; fn add(self, o: V2) -> V2 { V2 { x: self.x + o.x, y: self.y + o.y } } }
+impl Sub for V2 { type Output = V2; fn sub(self, o: V2) -> V2 { V2 { x: self.x - o.x, y: self.y - o.y } } }
+impl Mul[f64] for V2 { type Output = V2; fn mul(self, k: f64) -> V2 { V2 { x: self.x * k, y: self.y * k } } }
+impl Mul for V2 { type Output = f64; fn mul(self, o: V2) -> f64 { self.x * o.x + self.y * o.y } }
+impl Mul[V2] for f64 { type Output = V2; fn mul(self, v: V2) -> V2 { v * self } }
+impl Neg for V2 { type Output = V2; fn neg(self) -> V2 { V2 { x: -self.x, y: -self.y } } }
+impl AddAssign for V2 { fn add_assign(&mut self, o: V2) { self.x += o.x; self.y += o.y } }
+impl MulAssign[f64] for V2 { fn mul_assign(&mut self, k: f64) { self.x *= k; self.y *= k } }
+
+@derive(Debug, Clone, Copy, Eq)
+struct Flags { bits: u8 }
+impl BitOr for Flags { type Output = Flags; fn bitor(self, o: Flags) -> Flags { Flags { bits: self.bits | o.bits } } }
+impl BitAnd for Flags { type Output = bool; fn bitand(self, o: Flags) -> bool { self.bits & o.bits != 0 } }
+impl BitOrAssign for Flags { fn bitor_assign(&mut self, o: Flags) { self.bits |= o.bits } }
+impl Not for Flags { type Output = Flags; fn not(self) -> Flags { Flags { bits: !self.bits } } }
+impl Shl[u32] for Flags { type Output = Flags; fn shl(self, n: u32) -> Flags { Flags { bits: self.bits << n } } }
+
+// String 連結（ムーブして伸ばす）
+struct Text { s: String }
+impl['a] Add[&'a str] for Text { type Output = Text; fn add(mut self, r: &'a str) -> Text { self.s.push_str(r); self } }
+impl['a] AddAssign[&'a str] for Text { fn add_assign(&mut self, r: &'a str) { self.s.push_str(r) } }
+
+fn sum_all[T: Add[Output = T] + Copy](xs: &[]T, zero: T) -> T {
+    let mut acc = zero
+    for x in xs { acc = acc + *x }
+    acc
+}
+fn accumulate[T: AddAssign + Copy](xs: &[]T, mut acc: T) -> T {
+    for x in xs { acc += *x }
+    acc
+}
+fn scale[T: Mul[f64, Output = T]](v: T) -> T { v * 2.0 }
+fn negate[T: Neg[Output = T]](v: T) -> T { -v }
+fn flip[T: Not[Output = T]](v: T) -> T { !v }
+
+fn main() {
+    let a = V2 { x: 1.0, y: 2.0 }
+    let b = V2 { x: 3.0, y: -1.0 }
+    println("{:?} {:?} {:?}", a + b, a - b, a * 3.0)
+    println("{:?} {} {:?}", 2.0 * a, a * b, -a)
+    let mut c = a
+    c += b
+    c *= 0.5
+    println("{:?}", c)
+    let r = Flags { bits: 1 } | Flags { bits: 4 }
+    let mut f = r
+    f |= Flags { bits: 2 }
+    println("{:?} {:?} {} {} {:?} {:?}", r, f, r & Flags { bits: 4 }, r & Flags { bits: 2 }, !r, Flags { bits: 1 } << 3)
+    let mut t = Text { s: String.from("ab") } + "cd"
+    t += "ef"
+    println("{}", t.s)
+    println("{} {} {:?}", sum_all(&[1, 2, 3, 4], 0), sum_all(&[1.5, 2.5], 0.0), sum_all(&[a, b], V2 { x: 0.0, y: 0.0 }))
+    println("{} {:?}", accumulate(&[10u8, 20u8], 5u8), accumulate(&[a, b], a))
+    println("{:?} {} {} {} {}", scale(a), scale(1.25), negate(7), flip(true), flip(0x0fu8))
+    let p: i64 = std.ops.Add.add(40i64, 2i64)
+    println("{}", p)
+}

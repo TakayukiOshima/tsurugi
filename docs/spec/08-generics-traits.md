@@ -14,6 +14,7 @@
 2. 型引数の境界（`T: Ord + Debug`）は、宣言の位置か where 節（§8.1.1）に書く。
 3. 値引数の型は整数型・`bool`・`char` である。実引数はコンパイル時に評価できる式でなければならない（§10.5）。値引数は関数本体の中で、その型の値として使える。リテラルの種類が値引数の型と合わない（`bool` の値引数に整数や文字を書く、整数の値引数に `true` を書く）と E2001。
 4. 型の表示（エラーメッセージ・`std.intrinsics.type_name`）では、値引数をその型のリテラルとして書く（`Flag[true]`、`Sep[':']`、`Sep['\n']`）。
+5. トレイト・構造体・列挙型・型別名の型引数には既定値を `T = 型` と書ける（`trait Add[Rhs = Self]`）。既定値のある型引数は、既定値のないものの後に並べる（E2085）。関数・impl の型引数には書けない（E2085）。型の位置（境界・impl の見出し・型注釈）で既定値のある引数を省くと、既定値を前の引数（トレイトの `Self` を含む）で置き換えたものになる。式の中のパスで型引数をすべて省いたときは、従来どおり推論する。
 
 ### 8.1.1 where 節
 
@@ -183,7 +184,7 @@ impl[ジェネリクス] トレイト for 型 { … }      // トレイト実装
 
 **条項 8.6**：任意の型とトレイトの組について、適用される実装は高々1つでなければならない。
 
-1. **孤児規則**：`impl Trait for Type` は、`Trait` か `Type`（`&Type` を含む）の少なくとも一方を定義したパッケージでのみ書ける（E2032）。これにより、別々のパッケージが同じ組の実装を書いて衝突することを防ぐ。
+1. **孤児規則**：`impl Trait for Type` は、`Trait` か `Type`（`&Type` を含む）か、トレイトの型引数の型（`impl Mul[Vec2] for f64` の `Vec2`。§8.7）の少なくとも一つを定義したパッケージでのみ書ける（E2032）。これにより、別々のパッケージが同じ組の実装を書いて衝突することを防ぐ。
 2. **重なりの禁止**：同じトレイトの2つの実装が、同じ型に当てはまりうるならエラー（E2052）。2つの実装の型の形を単一化でき、かつどちらの境界も満たされないと証明できない場合に「重なる」と判定する。
    - 長さの式どうしは、等式を解き直して矛盾すれば重ならない：`[0]T` と `[N + 1]T`、`[2 * N]T` と `[2 * N + 1]T` は重ならない。`[N + 1]T` と `[N + 2]T`（長さ 2 以上で両方に当てはまる）や、`[3]T` と `[N + 1]T` は重なる。決まらない等式が残る場合は重なりうるとみなす。
 
@@ -245,8 +246,11 @@ fn main() {}
 
 | 構文 | トレイト | メソッド |
 |---|---|---|
-| `a + b` `a - b` `a * b` `a / b` `a % b` | `std.ops.Add` `Sub` `Mul` `Div` `Rem` | `add(self, rhs: Self) -> Self.Output` など |
+| `a + b` `a - b` `a * b` `a / b` `a % b` | `std.ops.Add[Rhs = Self]` `Sub` `Mul` `Div` `Rem` | `add(self, rhs: Rhs) -> Self.Output` など |
+| `a & b` `a \| b` `a ^ b` `a << b` `a >> b` | `std.ops.BitAnd[Rhs = Self]` `BitOr` `BitXor` `Shl` `Shr` | `bitand(self, rhs: Rhs) -> Self.Output` など |
+| `a += b` など（`+=` `-=` `*=` `/=` `%=` `&=` `\|=` `^=` `<<=` `>>=`） | `std.ops.AddAssign[Rhs = Self]` など | `add_assign(&mut self, rhs: Rhs)` など |
 | `-a` | `std.ops.Neg` | `neg(self) -> Self.Output` |
+| `!a` | `std.ops.Not` | `not(self) -> Self.Output` |
 | `a == b` `a != b` | `std.cmp.Eq` | `eq(&self, other: &Self) -> bool` |
 | `a < b` `a <= b` `a > b` `a >= b` | `std.cmp.Ord` | `cmp`（`lt`・`le`・`gt`・`ge` は既定メソッド） |
 | `a[i]` | `std.ops.Index[Idx]`、`IndexMut[Idx]` | `index(&self, i: Idx) -> &Self.Output` |
@@ -257,9 +261,37 @@ fn main() {}
 | `?` のエラー変換 | `std.convert.From[E]` | `from(e: E) -> Self` |
 | `x.clone()`・`Copy` の判定 | `std.clone.Clone`、`std.marker.Copy` | |
 
-1. 算術演算子のトレイトは、両辺が同じ型 `Self` の場合だけを定める（`Vector + f64` のような異なる型の組は書けない）。
-2. 基本型の演算は組込みで、これらのトレイトを経由しない。
-3. ビット演算子・シフト演算子・複合代入の利用者定義はない（複合代入 `a += b` は `a = a + b` として `Add` を使う）。
+1. 二項演算子のトレイトは右辺の型 `Rhs`（既定は `Self`。§8.1）を型引数に持つ。`impl Mul[f64] for Vec2`（`v * 2.0`）や、左辺がプリミティブ型の `impl Mul[Vec2] for f64`（`2.0 * v`）のように、異なる型の組を定められる。結果の型は `Output` で、両辺と違ってよい（`impl Mul for Vec2 { type Output = f64 … }` で内積）。
+2. `a op b` は、左辺がユーザー定義の型・型引数などなら `Op[右辺の型]` を左辺の型について選ぶ。左辺がプリミティブ型で右辺がユーザー定義の型・型引数などなら、左辺の型の `Op[右辺の型]` の実装を選ぶ。どちらもプリミティブ型なら組込みの演算である。実装がなければ E2025 で、右辺の型が違えばそれを `Rhs` とする実装を案内する。
+3. 複合代入 `a op= b`（左辺がプリミティブ型でないとき）は、`OpAssign[右辺の型]` の実装があれば `op_assign(&mut a, b)` を呼ぶ。なければ `Op[右辺の型]` を使って `a = a op b` とする（`Output` は左辺の型でなければならない。E2001）。
+4. プリミティブ型は、整数型が算術・ビット・シフト（右辺は同じ型）・`Not`・（符号付きなら）`Neg`、浮動小数点型が算術・`Neg`、`bool` がビット演算と `Not` の各トレイトと複合代入のトレイトを実装する。プリミティブ型どうしの演算子は組込みのままで、これらの実装は `fn sum[T: Add[Output = T]](…)` のようなジェネリックなコードで使う。
+5. 孤児規則（§8.5）では、`Self` かトレイトの型引数のどれかが同じパッケージの型であればよい（`impl Mul[Vec2] for f64` は `Vec2` のパッケージで書ける）。
+
+```tsurugi
+use std.ops.{Add, Mul, AddAssign}
+
+@derive(Debug, Clone, Copy, Eq)
+struct V2 { x: f64, y: f64 }
+impl Add for V2 { type Output = V2; fn add(self, o: V2) -> V2 { V2 { x: self.x + o.x, y: self.y + o.y } } }
+impl Mul[f64] for V2 { type Output = V2; fn mul(self, k: f64) -> V2 { V2 { x: self.x * k, y: self.y * k } } }
+impl Mul[V2] for f64 { type Output = V2; fn mul(self, v: V2) -> V2 { v * self } }
+impl AddAssign for V2 { fn add_assign(&mut self, o: V2) { self.x += o.x; self.y += o.y } }
+
+fn sum_all[T: Add[Output = T] + Copy](xs: &[]T, zero: T) -> T {
+    let mut acc = zero
+    for x in xs { acc = acc + *x }
+    acc
+}
+fn main() {
+    let a = V2 { x: 1.0, y: 2.0 }
+    let mut b = a * 2.0 + 0.5 * a
+    b += a
+    assert(b == V2 { x: 3.5, y: 7.0 })
+    assert(sum_all(&[1, 2, 3], 0) == 6 && sum_all(&[a, a], V2 { x: 0.0, y: 0.0 }) == a * 2.0)
+}
+```
+
+> **[v0.1 実装]** impl の見出しでライフタイムは省略できない。参照を右辺に取る実装は `impl['a] Add[&'a str] for Text` のように書く。
 
 > **[v0.1 実装]** `Eq` と `Ord` は Rust の `PartialEq`/`Eq`・`PartialOrd`/`Ord` を区別せず、それぞれ1つのトレイトである。異なる型どうしの比較（`String == &str` など）は、トレイトの型引数ではなく、両辺の参照外しでそろえて行う（§5.4.3）。そろわない型の組（`Option[String] == Option[&str]` など）は比較できない。
 

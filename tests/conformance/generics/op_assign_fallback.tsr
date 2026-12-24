@@ -1,0 +1,5 @@
+// expect: ok
+// 複合代入は OpAssign がなければ Op で a = a op b とする（§8.7）
+struct M { v: i32 }
+impl std.ops.Add for M { type Output = M; fn add(self, o: M) -> M { M { v: self.v + o.v } } }
+fn main() { let mut m = M { v: 1 }; m += M { v: 2 }; assert(m.v == 3) }

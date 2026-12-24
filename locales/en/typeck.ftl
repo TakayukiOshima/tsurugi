@@ -168,3 +168,8 @@ typeck-impl-const-ty-mismatch = the type of the associated constant `{ $name }` 
 
 # 浮動小数点数の順序（§4.3）
 typeck-float-not-ord = floating-point numbers are not totally ordered because of NaN; compare with `total_cmp` (e.g. `v.sort_by(|a, b| a.total_cmp(b))`) or `partial_cmp`
+
+# 演算子のトレイト・型引数の既定値（§8.7、§8.1）
+typeck-binop-unsupported.rhs = the right-hand side has type `{ $rhs }`; implement the operator trait with that type as `Rhs` (e.g. `impl Mul[{ $rhs }] for { $ty }`)
+typeck-param-default-here = type parameter defaults can only be given in trait, struct, enum and type alias declarations
+typeck-param-default-order = the type parameter `{ $name }` without a default must come before the parameters with defaults

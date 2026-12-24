@@ -356,4 +356,23 @@ impl char {
     pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }
 """)
+# 演算子のトレイトの実装（§8.7）：ジェネリックなコード（T: Add[Output = T]）からプリミティブ型の演算子を使えるようにする
+ARITH = [("Add", "add", "+"), ("Sub", "sub", "-"), ("Mul", "mul", "*"), ("Div", "div", "/"), ("Rem", "rem", "%")]
+BITS = [("BitAnd", "bitand", "&"), ("BitOr", "bitor", "|"), ("BitXor", "bitxor", "^")]
+SHIFTS = [("Shl", "shl", "<<"), ("Shr", "shr", ">>")]
+def op_impls(t, ops, neg, notop):
+    r = []
+    for tr, m, sym in ops:
+        r.append(f"impl std.ops.{tr} for {t} {{ type Output = {t}; fn {m}(self, rhs: {t}) -> {t} {{ self {sym} rhs }} }}")
+        r.append(f"impl std.ops.{tr}Assign for {t} {{ fn {m}_assign(&mut self, rhs: {t}) {{ *self {sym}= rhs }} }}")
+    if neg:
+        r.append(f"impl std.ops.Neg for {t} {{ type Output = {t}; fn neg(self) -> {t} {{ -self }} }}")
+    if notop:
+        r.append(f"impl std.ops.Not for {t} {{ type Output = {t}; fn not(self) -> {t} {{ !self }} }}")
+    return "\n".join(r) + "\n"
+for t in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"]:
+    out.append(op_impls(t, ARITH + BITS + SHIFTS, t.startswith("i"), True))
+for t in ["f32", "f64"]:
+    out.append(op_impls(t, ARITH, True, False))
+out.append(op_impls("bool", BITS, False, True))
 print("\n".join(out))

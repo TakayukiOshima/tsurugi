@@ -1,0 +1,10 @@
+// expect: ok
+// 型引数の既定値：省くと前の引数で置き換えた既定値になる（§8.1）
+trait Conv[To = Self] { fn conv(&self) -> To }
+impl Conv for i32 { fn conv(&self) -> i32 { *self + 1 } }
+impl Conv[i64] for i32 { fn conv(&self) -> i64 { *self as i64 * 10 } }
+struct W[T = u8] { x: T }
+fn g(w: W) -> u8 { w.x }
+fn same[T: Conv](t: &T) -> T { t.conv() }
+fn wide[T: Conv[i64]](t: &T) -> i64 { t.conv() }
+fn main() { assert(g(W { x: 3 }) == 3 && same(&1) == 2 && wide(&2) == 20) }

@@ -324,6 +324,19 @@ impl Tcx {
         }
     }
 
+    /// 型引数の既定値（名前 → 型の構文）
+    fn param_defaults(&self, d: DefId) -> HashMap<String, ast::Type> {
+        let mut m = HashMap::new();
+        if let Some(ga) = self.generics_ast(d) {
+            for p in &ga.params {
+                if let ast::GenericParamKind::Type { default: Some(t), .. } = &p.kind {
+                    m.insert(p.name.name.clone(), t.clone());
+                }
+            }
+        }
+        m
+    }
+
     fn lower_generic_args(
         &self,
         scope: &TyScope,
@@ -364,7 +377,10 @@ impl Tcx {
         let mut others = args.iter().filter(|a| !matches!(a, ast::GenericArg::Lifetime(_)));
         let n_other = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime).count();
         let given_other = args.len() - given_lt;
-        if !had_binding && ((given_other != n_other && given_other != 0) || (given_lt != 0 && given_lt != n_lt)) {
+        // 既定値を持つ型引数は省ける（§8.1）
+        let defaults = self.param_defaults(def);
+        let n_required = n_other - g.params.iter().filter(|p| p.kind == GenericParamKind::Type && defaults.contains_key(&p.name)).count();
+        if !had_binding && (((given_other < n_required || given_other > n_other) && given_other != 0) || (given_lt != 0 && given_lt != n_lt)) {
             self.emit(
                 Diagnostic::error("E2010", "typeck-wrong-generic-count")
                     .arg("name", self.def_name(def))
@@ -386,10 +402,16 @@ impl Tcx {
                             self.emit(Diagnostic::error("E2011", "typeck-expected-type-arg").span(e.span));
                             Ty::error()
                         }
+                        _ if defaults.contains_key(&p.name) && (given_other > 0 || !matches!(holes, Holes::Infer(_))) => {
+                            // 既定値は宣言の文脈で解釈し、前の引数（Self を含む）で置き換える
+                            let sc = self.scope_for(def);
+                            let dt = self.lower_ty(&sc, &defaults[&p.name], &mut Elided::Erased, &mut Holes::Forbid);
+                            subst(&dt, &out)
+                        }
                         _ => match holes {
                             Holes::Infer(f) => f(),
                             Holes::Forbid | Holes::Sig(_) => {
-                                if given_other == 0 && n_other > 0 && !had_binding {
+                                if given_other < n_required && n_other > 0 && !had_binding {
                                     self.emit(
                                         Diagnostic::error("E2010", "typeck-wrong-generic-count")
                                             .arg("name", self.def_name(def))
@@ -983,6 +1005,17 @@ impl Tcx {
                     Diagnostic::error("E1002", "resolve-duplicate").arg("name", &p.name.name).span(p.name.span).label(prev, "resolve-duplicate.previous"),
                 );
             }
+            // 型引数の既定値（§8.1）：トレイト・構造体・列挙型・型別名の宣言で、既定値のない引数の後にだけ書ける
+            if let ast::GenericParamKind::Type { default: Some(t), .. } = &p.kind {
+                let allowed = matches!(def.kind, DefKind::Trait | DefKind::Struct | DefKind::Enum | DefKind::TypeAlias);
+                if !allowed {
+                    self.emit(Diagnostic::error("E2085", "typeck-param-default-here").span(t.span));
+                }
+            } else if matches!(p.kind, ast::GenericParamKind::Type { default: None, .. })
+                && ga.params.iter().take_while(|q| q.name.span != p.name.span).any(|q| matches!(q.kind, ast::GenericParamKind::Type { default: Some(_), .. }))
+            {
+                self.emit(Diagnostic::error("E2085", "typeck-param-default-order").arg("name", &p.name.name).span(p.name.span));
+            }
             let kind = match &p.kind {
                 ast::GenericParamKind::Lifetime => GenericParamKind::Lifetime,
                 ast::GenericParamKind::Type { .. } => GenericParamKind::Type,
@@ -1319,7 +1352,7 @@ impl Tcx {
         let Some(ga) = self.generics_ast(d) else { return out };
         let scope = self.scope_for(d);
         for p in &ga.params {
-            if let ast::GenericParamKind::Type { bounds } = &p.kind {
+            if let ast::GenericParamKind::Type { bounds, .. } = &p.kind {
                 let Some(GenericArg::Ty(pt)) = self.scope_param(&scope, &p.name.name) else { continue };
                 for b in bounds {
                     out.extend(self.lower_bound(&scope, b, pt.clone()));
@@ -1736,11 +1769,13 @@ impl Tcx {
                 // 孤児規則：トレイトか型の少なくとも一方が同じパッケージ
                 let pkg = self.def(*imp).package;
                 let trait_local = self.def(*tr).package == pkg;
-                let ty_local = match id.self_ty.kind() {
+                // Self か、トレイトの型引数（`impl Mul[V2] for f64` の V2。§8.7）のどれかが同じパッケージの型
+                let is_local = |t: &Ty| match t.kind() {
                     TyKind::Adt(a, _) => self.def(*a).package == pkg,
                     TyKind::Ref(_, _, t) => matches!(t.kind(), TyKind::Adt(a, _) if self.def(*a).package == pkg),
                     _ => false,
                 };
+                let ty_local = is_local(&id.self_ty) || trait_ref.substs.iter().skip(1).any(|a| matches!(a, GenericArg::Ty(t) if is_local(t)));
                 if !trait_local && !ty_local {
                     self.emit(
                         Diagnostic::error("E2032", "typeck-orphan-impl")

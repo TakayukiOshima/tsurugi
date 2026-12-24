@@ -107,7 +107,8 @@ pub struct WherePred {
 #[derive(Clone, Debug)]
 pub enum GenericParamKind {
     Lifetime,
-    Type { bounds: Vec<Path> },
+    /// default は既定の型（`Rhs = Self`。§8.1）
+    Type { bounds: Vec<Path>, default: Option<Type> },
     Const { ty: Type },
 }
 

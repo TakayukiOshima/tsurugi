@@ -76,6 +76,9 @@
 | §8.1.1 | where 節 | run/where_bounds、conformance/generics/where_clause_forms、where_bound_missing、where_impl_unsatisfied |
 | §8.1.2 | 関連型を束縛する境界 | run/where_bounds、conformance/generics/assoc_binding_mismatch、assoc_binding_in_body、assoc_binding_outside_bound、assoc_binding_unknown、assoc_binding_duplicate、ui/assoc_binding_mismatch |
 | §8.4.1 | トレイトの関連定数（既定値、実装の値、型引数・Self からの参照、ジェネリックな実装） | run/trait_assoc_const, conformance/generics/trait_const_ok |
+| §8.1 | 型引数の既定値（宣言・省略・置き換え）と、書けない位置・順序の誤り | conformance/generics/param_default_ok, conformance/generics/param_default_fn, conformance/generics/param_default_order |
+| §8.7 | 演算子のトレイト（右辺の型 Rhs、左辺がプリミティブ型の組、複合代入のトレイト、ビット・シフト・Not、プリミティブ型の実装を使うジェネリックなコード） | run/operator_traits |
+| §8.7 | 複合代入の Op への後退（Output が左辺の型でなければ誤り）、実装のない右辺の型の案内 | conformance/generics/op_assign_fallback, conformance/generics/op_assign_output_mismatch, ui/binop_rhs_type |
 | §8.4.1 | 関連定数の定義の不足・型の違い・トレイトにない定数・値のない定数・トレイトオブジェクトの禁止 | conformance/generics/trait_const_missing, conformance/generics/trait_const_ty_mismatch, conformance/generics/trait_const_not_member, conformance/items/const_without_value, conformance/generics/trait_const_not_object_safe |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.13 | 引数・戻り値の位置の `impl Trait`（匿名の型引数、不透明な型の推論と境界、単相化） | run/impl_trait, conformance/generics/impl_trait_ok |

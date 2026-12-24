@@ -1,0 +1,10 @@
+V2 { x: 4.0, y: 1.0 } V2 { x: -2.0, y: 3.0 } V2 { x: 3.0, y: 6.0 }
+V2 { x: 2.0, y: 4.0 } 1 V2 { x: -1.0, y: -2.0 }
+V2 { x: 2.0, y: 0.5 }
+Flags { bits: 5 } Flags { bits: 7 } true false Flags { bits: 250 } Flags { bits: 8 }
+abcdef
+10 4 V2 { x: 4.0, y: 1.0 }
+35 V2 { x: 5.0, y: 3.0 }
+V2 { x: 2.0, y: 4.0 } 2.5 -7 false 240
+42
+[exit 0]

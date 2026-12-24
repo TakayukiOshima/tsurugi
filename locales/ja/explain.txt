@@ -229,3 +229,12 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 正しい：
     const LIMIT: u32 = 10
     trait Shape { const SIDES: u32 }
+
+## E2085
+型引数の既定値（`T = 型`）を書けるのはトレイト・構造体・列挙型・型別名の宣言だけで、既定値のある型引数は既定値のないものの後に並べます（§8.1）。
+誤り：
+    fn f[T = i32](x: T) {}
+    struct P[A = i32, B] { a: A, b: B }
+正しい：
+    trait Add[Rhs = Self] { type Output; fn add(self, rhs: Rhs) -> Self.Output }
+    struct P[B, A = i32] { a: A, b: B }

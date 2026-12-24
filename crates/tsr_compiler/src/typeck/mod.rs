@@ -1382,20 +1382,21 @@ impl<'a> FnCtxt<'a> {
                     let _ = rt;
                     self.check_builtin_arith(e, *op, &lts, span);
                 } else {
-                    // 複合代入の演算子オーバーロード：a = a + b と同じ意味（a は Copy かムーブ後再代入）
-                    let rt = self.check_expr(*r);
-                    match self.lookup_op_trait(*op, &lts, &rt, span) {
-                        Some(k) => {
+                    // 複合代入の演算子のトレイト（§8.7）：OpAssign があればそれを &mut で呼ぶ。
+                    // なければ Op で a = a op b と同じ意味（a は Copy かムーブ後再代入。Output は a の型）
+                    let rt0 = self.check_expr_with(*r, Expect::Has(lt.clone()));
+                    let rt = self.auto_deref_prim(*r, &rt0);
+                    match self.lookup_op_trait(*op, &lts, &rt, span, true) {
+                        Some((k, _)) => {
                             self.res.op_kinds.insert(e, k);
                         }
-                        None => {
-                            self.err(
-                                Diagnostic::error("E2025", "typeck-binop-unsupported")
-                                    .arg("op", format!("{}=", op.symbol()))
-                                    .arg("ty", self.ty_str(&lts))
-                                    .span(span),
-                            );
-                        }
+                        None => match self.lookup_op_trait(*op, &lts, &rt, span, false) {
+                            Some((k, out)) => {
+                                self.demand_eq(span, &lts, &out);
+                                self.res.op_kinds.insert(e, k);
+                            }
+                            None => self.binop_unsupported(*op, true, &lts, &rt, span),
+                        },
                     }
                 }
                 Ty::unit()
@@ -2562,16 +2563,27 @@ impl<'a> FnCtxt<'a> {
                 }
                 let t0 = self.check_expr_with(x, expect.clone());
                 let t = self.auto_deref_prim(x, &t0);
-                self.check_neg_type(e, &t);
-                t
+                self.check_neg_type(e, &t).unwrap_or(t)
             }
             UnOp::Not => {
-                let t = self.check_expr_with(x, expect.clone());
+                let t0 = self.check_expr_with(x, expect.clone());
+                let t = self.auto_deref_prim(x, &t0);
                 let s = self.shallow(&t);
-                if !matches!(s.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Infer(InferTy::Int(_)) | TyKind::Error) {
-                    self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "!").arg("ty", self.ty_str(&s)).span(self.span(e)));
+                match s.kind() {
+                    TyKind::Bool | TyKind::Int(_) | TyKind::Infer(InferTy::Int(_)) | TyKind::Error => t,
+                    // 演算子のトレイト Not（§8.7）
+                    TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) => match self.lookup_unary_trait("Not", "not", &s, self.span(e)) {
+                        Some((k, out)) => {
+                            self.res.op_kinds.insert(e, k);
+                            out
+                        }
+                        None => Ty::error(),
+                    },
+                    _ => {
+                        self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "!").arg("ty", self.ty_str(&s)).span(self.span(e)));
+                        t
+                    }
                 }
-                t
             }
             UnOp::Deref => {
                 let t = self.check_expr(x);
@@ -2604,32 +2616,44 @@ impl<'a> FnCtxt<'a> {
         }
     }
 
-    fn check_neg_type(&mut self, e: ExprId, t: &Ty) {
+    /// 単項の `-` の型検査。演算子のトレイト Neg を使ったときはその Output を返す
+    fn check_neg_type(&mut self, e: ExprId, t: &Ty) -> Option<Ty> {
         let s = self.shallow(t);
         match s.kind() {
             TyKind::Int(i) if !i.signed() => {
                 self.err(Diagnostic::error("E2004", "typeck-neg-unsigned").arg("ty", i.name()).span(self.span(e)));
             }
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Infer(InferTy::Int(_) | InferTy::Float(_)) | TyKind::Error => {}
-            TyKind::Adt(..) => {
-                if let Some(k) = self.lookup_unary_trait("Neg", "neg", &s, self.span(e)) {
-                    self.res.op_kinds.insert(e, k);
-                }
+            TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) => {
+                let (k, out) = self.lookup_unary_trait("Neg", "neg", &s, self.span(e))?;
+                self.res.op_kinds.insert(e, k);
+                return Some(out);
             }
             _ => self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", "-").arg("ty", self.ty_str(&s)).span(self.span(e))),
         }
+        None
     }
 
-    fn lookup_unary_trait(&mut self, tr_name: &str, m_name: &str, t: &Ty, span: Span) -> Option<OpKind> {
+    /// トレイトの関連型 Output の射影を正規化する
+    fn op_output(&mut self, tr: DefId, substs: &Substs) -> Ty {
+        match self.tcx.traits[&tr].assoc_tys.iter().find(|(n, _)| n == "Output").map(|x| x.1) {
+            Some(od) => self.normalize(&Ty::new(TyKind::Projection(tr, substs.clone(), od))),
+            None => Ty::unit(),
+        }
+    }
+
+    fn lookup_unary_trait(&mut self, tr_name: &str, m_name: &str, t: &Ty, span: Span) -> Option<(OpKind, Ty)> {
         let tr = self.tcx.lang(tr_name)?;
         let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(t.clone())].into() };
         match self.tcx.select(&mut self.inf, &self.env, &trf) {
             SelectResult::Ok(_) => {
                 let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| n == m_name)?.1;
-                Some(OpKind::Overloaded { method: m, substs: trf.substs, by_ref: false, negate: false })
+                let out = self.op_output(tr, &trf.substs);
+                Some((OpKind::Overloaded { method: m, substs: trf.substs, by_ref: false, negate: false }, out))
             }
             _ => {
-                self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", tr_name).arg("ty", self.ty_str(t)).span(span));
+                let sym = if tr_name == "Not" { "!" } else { "-" };
+                self.err(Diagnostic::error("E2025", "typeck-unop-unsupported").arg("op", sym).arg("ty", self.ty_str(t)).span(span));
                 None
             }
         }
@@ -2655,22 +2679,52 @@ impl<'a> FnCtxt<'a> {
             BinOp::Mul => ("Mul", "mul"),
             BinOp::Div => ("Div", "div"),
             BinOp::Rem => ("Rem", "rem"),
+            BinOp::BitAnd => ("BitAnd", "bitand"),
+            BinOp::BitOr => ("BitOr", "bitor"),
+            BinOp::BitXor => ("BitXor", "bitxor"),
+            BinOp::Shl => ("Shl", "shl"),
+            BinOp::Shr => ("Shr", "shr"),
             _ => return None,
         })
     }
 
-    fn lookup_op_trait(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span) -> Option<OpKind> {
+    /// 演算子のトレイト `Op[Rhs]`（§8.7）を左辺の型 lt・右辺の型 rt で選ぶ。(呼出し, Output) を返す。
+    /// assign なら複合代入のトレイト `OpAssign[Rhs]` を選ぶ（Output は ()）
+    fn lookup_op_trait(&mut self, op: BinOp, lt: &Ty, rt: &Ty, span: Span, assign: bool) -> Option<(OpKind, Ty)> {
         let (tn, mn) = Self::op_trait_name(op)?;
-        let tr = self.tcx.lang(tn)?;
-        let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(lt.clone())].into() };
-        match self.tcx.select(&mut self.inf, &self.env, &trf) {
-            SelectResult::Ok(_) => {
-                self.demand_eq(span, lt, rt);
-                let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| *n == mn)?.1;
-                Some(OpKind::Overloaded { method: m, substs: trf.substs, by_ref: false, negate: false })
-            }
-            _ => None,
+        let (tn, mn) = if assign { (format!("{tn}Assign"), format!("{mn}_assign")) } else { (tn.to_string(), mn.to_string()) };
+        let tr = self.tcx.lang(&tn)?;
+        let trf = TraitRef { def: tr, substs: vec![GenericArg::Ty(lt.clone()), GenericArg::Ty(rt.clone())].into() };
+        let mut probe = self.inf.clone();
+        match self.tcx.select(&mut probe, &self.env, &trf) {
+            SelectResult::Ok(_) => self.inf = probe,
+            // 右辺が型の決まっていないリテラルなど：義務として残し、後で決める
+            SelectResult::Ambiguous => self.register(trf.clone(), span),
+            _ => return None,
         }
+        let m = self.tcx.traits[&tr].methods.iter().find(|(n, _)| *n == mn)?.1;
+        let out = if assign { Ty::unit() } else { self.op_output(tr, &trf.substs) };
+        Some((OpKind::Overloaded { method: m, substs: trf.substs, by_ref: assign, negate: false }, out))
+    }
+
+    /// 演算子のトレイトが見つからない二項演算の誤り
+    fn binop_unsupported(&mut self, op: BinOp, assign: bool, lt: &Ty, rt: &Ty, span: Span) {
+        let rs = self.resolve(rt);
+        let ls = self.resolve(lt);
+        if ls.has_error() || rs.has_error() {
+            return;
+        }
+        let sym = if assign { format!("{}=", op.symbol()) } else { op.symbol().to_string() };
+        let mut d = Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", sym).arg("ty", self.ty_str(&ls)).span(span);
+        if ls != rs && !matches!(rs.kind(), TyKind::Infer(_)) {
+            d = d.arg("rhs", self.ty_str(&rs)).note("typeck-binop-unsupported.rhs");
+        }
+        self.err(d);
+    }
+
+    /// 演算子のトレイトで扱う型（ユーザー定義の型・型引数など）か
+    fn is_overloadable(t: &Ty) -> bool {
+        matches!(t.kind(), TyKind::Adt(..) | TyKind::Param(..) | TyKind::Opaque(..) | TyKind::Projection(..) | TyKind::Dyn(..))
     }
 
     /// 比較の両辺の型が（参照を同じ深さだけ外しても）一致しないとき、両辺をそれぞれ参照外し
@@ -2787,16 +2841,6 @@ impl<'a> FnCtxt<'a> {
                 }
                 Ty::bool()
             }
-            BinOp::Shl | BinOp::Shr => {
-                let lt = self.check_expr_with(a, expect.clone());
-                let rt = self.check_expr(b);
-                let ls = self.shallow(&lt);
-                let rs = self.shallow(&rt);
-                if !ls.is_integral() && !ls.is_error() || !rs.is_integral() && !rs.is_error() {
-                    self.err(Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", op.symbol()).arg("ty", self.ty_str(&ls)).span(span));
-                }
-                lt
-            }
             _ => {
                 let mut lt0 = self.check_expr_with(a, expect.clone());
                 if matches!(self.shallow(&lt0).kind(), TyKind::Infer(InferTy::Var(_))) {
@@ -2806,37 +2850,47 @@ impl<'a> FnCtxt<'a> {
                 }
                 let lt = self.auto_deref_prim(a, &lt0);
                 let ls = self.shallow(&lt);
-                if matches!(ls.kind(), TyKind::Adt(..) | TyKind::Param(..)) {
-                    let rt = self.check_expr_with(b, Expect::Has(lt.clone()));
-                    return match self.lookup_op_trait(op, &ls, &rt, span) {
-                        Some(k) => {
-                            let OpKind::Overloaded { method, ref substs, .. } = k else { unreachable!() };
-                            let _ = method;
-                            let tr = self.tcx.lang(Self::op_trait_name(op).unwrap().0).unwrap();
-                            let out_def = self.tcx.traits[&tr].assoc_tys.iter().find(|(n, _)| n == "Output").map(|x| x.1);
-                            let out = match out_def {
-                                Some(od) => self.normalize(&Ty::new(TyKind::Projection(tr, substs.clone(), od))),
-                                None => ls.clone(),
-                            };
+                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                // 演算子のトレイト（§8.7）：左辺がユーザー定義の型・型引数など
+                if Self::is_overloadable(&ls) {
+                    let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
+                    let rt = self.auto_deref_prim(b, &rt0);
+                    return match self.lookup_op_trait(op, &ls, &rt, span, false) {
+                        Some((k, out)) => {
                             self.res.op_kinds.insert(e, k);
                             out
                         }
                         None => {
-                            self.err(
-                                Diagnostic::error("E2025", "typeck-binop-unsupported")
-                                    .arg("op", op.symbol())
-                                    .arg("ty", self.ty_str(&ls))
-                                    .span(span),
-                            );
+                            self.binop_unsupported(op, false, &ls, &rt, span);
                             Ty::error()
                         }
                     };
                 }
-                let rt0 = self.check_expr_with(b, Expect::Has(lt.clone()));
+                let rt0 = if shift { self.check_expr(b) } else { self.check_expr_with(b, Expect::Has(lt.clone())) };
                 if matches!(self.shallow(&rt0).kind(), TyKind::Infer(InferTy::Var(_))) {
                     self.select_where_possible();
                 }
                 let rt = self.auto_deref_prim(b, &rt0);
+                let rs = self.shallow(&rt);
+                // 左辺がプリミティブ型で右辺がユーザー定義の型（`2.0 * v`）：左辺の型の実装を探す
+                if Self::is_overloadable(&rs) && !ls.is_error() {
+                    return match self.lookup_op_trait(op, &ls, &rs, span, false) {
+                        Some((k, out)) => {
+                            self.res.op_kinds.insert(e, k);
+                            out
+                        }
+                        None => {
+                            self.binop_unsupported(op, false, &ls, &rs, span);
+                            Ty::error()
+                        }
+                    };
+                }
+                if shift {
+                    if !ls.is_integral() && !ls.is_error() || !rs.is_integral() && !rs.is_error() {
+                        self.err(Diagnostic::error("E2025", "typeck-binop-unsupported").arg("op", op.symbol()).arg("ty", self.ty_str(&ls)).span(span));
+                    }
+                    return lt;
+                }
                 self.demand_eq(self.span(b), &lt, &rt);
                 self.check_builtin_arith(e, op, &lt, span);
                 lt
