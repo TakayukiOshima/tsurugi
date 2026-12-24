@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：162 コード、192 種類のメッセージ。
+収録数：164 コード、194 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -159,6 +159,8 @@
 | E2084 | 定数 `{ $name }` には値が必要です。値を省けるのはトレイトの中で宣言した定数だけです | the constant `{ $name }` needs a value; only a constant declared in a trait may omit it | ✓ |
 | E2085 | 型引数の既定値を書けるのは、トレイト・構造体・列挙型・型別名の宣言だけです | type parameter defaults can only be given in trait, struct, enum and type alias declarations | ✓ |
 | E2085 | 既定値のない型引数 `{ $name }` は、既定値のある型引数より前に書いてください | the type parameter `{ $name }` without a default must come before the parameters with defaults | ✓ |
+| E2086 | ラベル付きブロックの直下ではラベルのない `{ $kw }` を使えません。抜けるループかブロックのラベルを書いてください | an unlabeled `{ $kw }` cannot be used directly inside a labeled block; write the label of the loop or block it leaves | ✓ |
+| E2087 | `continue '{ $name }` はラベル付きブロックを対象にできません。continue できるのはループだけです | `continue '{ $name }` cannot target a labeled block; only loops can be continued | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

@@ -170,6 +170,10 @@ typeck-impl-const-ty-mismatch = the type of the associated constant `{ $name }` 
 typeck-float-not-ord = floating-point numbers are not totally ordered because of NaN; compare with `total_cmp` (e.g. `v.sort_by(|a, b| a.total_cmp(b))`) or `partial_cmp`
 
 # 演算子のトレイト・型引数の既定値（§8.7、§8.1）
-typeck-binop-unsupported.rhs = the right-hand side has type `{ $rhs }`; implement the operator trait with that type as `Rhs` (e.g. `impl Mul[{ $rhs }] for { $ty }`)
+typeck-binop-unsupported.rhs = the right-hand side has type `{ $rhs }`; implement the operator trait with that type as `Rhs` (e.g. `impl { $trait }[{ $rhs }] for { $ty }`)
 typeck-param-default-here = type parameter defaults can only be given in trait, struct, enum and type alias declarations
 typeck-param-default-order = the type parameter `{ $name }` without a default must come before the parameters with defaults
+
+# ラベル付きブロック（§5.6.1）
+typeck-unlabeled-in-labeled-block = an unlabeled `{ $kw }` cannot be used directly inside a labeled block; write the label of the loop or block it leaves
+typeck-continue-labeled-block = `continue '{ $name }` cannot target a labeled block; only loops can be continued

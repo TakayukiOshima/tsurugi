@@ -2155,15 +2155,21 @@ impl<'a> Parser<'a> {
                 ExprKind::Loop(self.block()?)
             }
             K::Lifetime if self.peek_n(1) == K::Colon => {
-                // ラベル付きのループ
+                // ラベル付きのループ・ブロック（§5.6.1）
                 let label = Ident { name: self.text_of(t).to_string(), span: t.span };
                 self.bump();
                 self.bump();
-                if !matches!(self.peek(), K::KwLoop | K::KwWhile | K::KwFor) {
-                    self.expected("`loop`, `while` or `for` after a label");
+                if !matches!(self.peek(), K::KwLoop | K::KwWhile | K::KwFor | K::LBrace) {
+                    self.expected("`loop`, `while`, `for` or a block after a label");
                     return Err(());
                 }
-                let inner = self.primary()?;
+                let inner = if self.at(K::LBrace) {
+                    let lo = self.span();
+                    let b = self.block()?;
+                    Expr { kind: ExprKind::Block(b), span: lo.to(self.prev_span()) }
+                } else {
+                    self.primary()?
+                };
                 ExprKind::Labeled(label, Box::new(inner))
             }
             K::KwWhile => {

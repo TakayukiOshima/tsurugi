@@ -2675,6 +2675,15 @@ pub struct String
 
 - `fn from_iter[I: std.iter.IntoIterator[Item = String]](items: I) -> String`
 
+**`impl['a] std.ops.Add[&'a str] for String`**
+
+- `type Output = String`
+- `fn add(mut self, rhs: &'a str) -> String`
+
+**`impl['a] std.ops.AddAssign[&'a str] for String`**
+
+- `fn add_assign(&mut self, rhs: &'a str)`
+
 **`impl std.clone.Clone for String`**
 
 - `fn clone(&self) -> String`

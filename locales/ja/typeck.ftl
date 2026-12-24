@@ -170,6 +170,10 @@ typeck-impl-const-ty-mismatch = 関連定数 `{ $name }` の型がトレイト�
 typeck-float-not-ord = 浮動小数点数は NaN があるため全順序ではありません。`total_cmp`（例：`v.sort_by(|a, b| a.total_cmp(b))`）か `partial_cmp` で比べてください
 
 # 演算子のトレイト・型引数の既定値（§8.7、§8.1）
-typeck-binop-unsupported.rhs = 右辺の型は `{ $rhs }` です。その型を `Rhs` として演算子のトレイトを実装してください（例：`impl Mul[{ $rhs }] for { $ty }`）
+typeck-binop-unsupported.rhs = 右辺の型は `{ $rhs }` です。その型を `Rhs` として演算子のトレイトを実装してください（例：`impl { $trait }[{ $rhs }] for { $ty }`）
 typeck-param-default-here = 型引数の既定値を書けるのは、トレイト・構造体・列挙型・型別名の宣言だけです
 typeck-param-default-order = 既定値のない型引数 `{ $name }` は、既定値のある型引数より前に書いてください
+
+# ラベル付きブロック（§5.6.1）
+typeck-unlabeled-in-labeled-block = ラベル付きブロックの直下ではラベルのない `{ $kw }` を使えません。抜けるループかブロックのラベルを書いてください
+typeck-continue-labeled-block = `continue '{ $name }` はラベル付きブロックを対象にできません。continue できるのはループだけです

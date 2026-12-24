@@ -238,3 +238,17 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 正しい：
     trait Add[Rhs = Self] { type Output; fn add(self, rhs: Rhs) -> Self.Output }
     struct P[B, A = i32] { a: A, b: B }
+
+## E2086
+ラベル付きブロックの直下（その中のループの中を除く）では、`break`・`continue` にラベルを書きます。ブロックを抜けるのか外側のループを抜けるのかを明確にするためです（§5.6.1）。
+誤り：
+    loop { 'a: { if done { break } } }
+正しい：
+    'outer: loop { 'a: { if done { break 'outer } } }
+
+## E2087
+`continue` の対象はループだけです。ラベル付きブロックは `break 'ラベル` で抜けます（§5.6.1）。
+誤り：
+    loop { 'a: { continue 'a } }
+正しい：
+    'l: loop { 'a: { continue 'l } }

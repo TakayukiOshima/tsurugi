@@ -156,12 +156,13 @@ Primary     = Literal | Ident | "self" | "Self"
             | IfExpr
             | "match" ExprNoStruct "{" { FieldSep } { MatchArm } "}"
             | [ Label ":" ] LoopExpr
+            | Label ":" Block                          (* ラベル付きブロック。§5.6.1 *)
             | "return" [ Expr ] | "break" [ Label ] [ Expr ] | "continue" [ Label ]
             | [ "move" ] Closure ;
 LoopExpr    = "loop" Block
             | "while" Cond Block
             | "for" Pattern "in" ExprNoStruct Block ;
-Label       = Lifetime ;                                 (* 'outer の形。ループにだけ付けられる（E0010） *)
+Label       = Lifetime ;                                 (* 'outer の形。ループとブロックにだけ付けられる（E0010） *)
 IfExpr      = "if" Cond Block [ "else" ( IfExpr | Block ) ] ;
 Cond        = ExprNoStruct                               (* let を含まない条件 *)
             | CondItem { "&&" CondItem } ;               (* let チェーン（§5.5.3） *)

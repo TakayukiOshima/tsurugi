@@ -1,0 +1,70 @@
+// ラベル付きブロック：値、入れ子のループ・ブロックからの脱出、ムーブ、定数の中（§5.6.1）
+fn classify(n: i32) -> &'static str {
+    'done: {
+        if n < 0 { break 'done "negative" }
+        if n == 0 { break 'done "zero" }
+        if n % 2 == 0 { break 'done "even" }
+        "odd"
+    }
+}
+
+fn find(grid: &[]Vec[i32], target: i32) -> Option[(usize, usize)] {
+    let found = 'search: {
+        for (i, row) in grid.iter().enumerate() {
+            for (j, x) in row.iter().enumerate() {
+                if *x == target { break 'search Some((i, j)) }
+            }
+        }
+        None
+    }
+    found
+}
+
+fn main() {
+    println("{} {} {} {}", classify(-3), classify(0), classify(4), classify(7))
+    let g = [Vec.from([1, 2, 3]), Vec.from([4, 5, 6])]
+    println("{:?} {:?}", find(&g, 5), find(&g, 9))
+    // 値のないラベル付きブロック・ループからの脱出
+    let mut log = Vec.new()
+    'outer: {
+        log.push(1)
+        let mut i = 0
+        loop {
+            i += 1
+            if i == 3 { break 'outer }
+            log.push(10 + i)
+        }
+        log.push(99)
+    }
+    println("{:?}", log)
+    // 入れ子のブロックと loop の中の continue
+    let mut total = 0
+    for k in 0..6 {
+        let v = 'b: {
+            if k % 3 == 0 { break 'b 100 }
+            'inner: {
+                if k == 4 { break 'b -1 }
+                break 'inner
+            }
+            k
+        }
+        if v < 0 { continue }
+        total += v
+    }
+    println("{}", total)
+    // 所有する値をブロックから返す（ムーブ・ドロップ）
+    let s = 'mk: {
+        let a = String.from("x")
+        if total > 0 { break 'mk a + "y" }
+        a
+    }
+    println("{}", s)
+    let mut t = s.clone()
+    t += "z"
+    println("{}", t + "!")
+    const C: i32 = 'c: {
+        if 2 > 1 { break 'c 7 }
+        8
+    }
+    println("{}", C)
+}
