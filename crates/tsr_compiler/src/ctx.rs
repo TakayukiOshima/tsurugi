@@ -239,7 +239,15 @@ pub enum SelfKind {
     RefMut,
 }
 
+/// 戻り値の位置の `impl Trait`（§8.13）の境界。Self は恒等代入の `Opaque(関数, 番号, …)`
 #[derive(Clone, Debug)]
+pub struct OpaqueDef {
+    pub preds: Vec<Predicate>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+
 pub struct FnSig {
     pub inputs: Vec<Ty>,
     pub output: Ty,
@@ -405,6 +413,8 @@ pub struct Tcx {
     pub generics: HashMap<DefId, Generics>,
     pub predicates: HashMap<DefId, Vec<Predicate>>,
     pub fn_sigs: HashMap<DefId, FnSig>,
+    /// 戻り値の位置の `impl Trait`：(関数, 番号) → 境界（§8.13）
+    pub opaques: HashMap<(DefId, u32), OpaqueDef>,
     pub adts: HashMap<DefId, Rc<AdtDef>>,
     pub traits: HashMap<DefId, TraitData>,
     pub impls: HashMap<DefId, ImplData>,
@@ -459,6 +469,7 @@ impl Tcx {
             generics: HashMap::new(),
             predicates: HashMap::new(),
             fn_sigs: HashMap::new(),
+            opaques: HashMap::new(),
             adts: HashMap::new(),
             traits: HashMap::new(),
             impls: HashMap::new(),
@@ -623,7 +634,65 @@ impl Tcx {
     pub fn ty_str(&self, t: &Ty) -> String {
         let f = |d: DefId| self.def_name(d);
         let lits = |d: DefId, i: usize, v: u64| self.const_param_ty(d, i).and_then(|ty| crate::ty::const_lit(&ty, v));
-        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits })
+        let op = |d: DefId, i: u32, s: &Substs| self.opaque_str(d, i, s);
+        format!("{}", TyDisplay { ty: t, names: &f, lits: &lits, opaque: &op })
+    }
+
+    /// 不透明な型の表示：`impl Iterator[Item = i32] + Send`
+    pub fn opaque_str(&self, d: DefId, i: u32, s: &Substs) -> String {
+        let Some(od) = self.opaques.get(&(d, i)) else { return "impl ?".into() };
+        let mut parts: Vec<String> = vec![];
+        let mut traits: Vec<(DefId, String, Vec<String>)> = vec![];
+        for p in &od.preds {
+            match p {
+                Predicate::Trait(tr) => {
+                    let tr = TraitRef { def: tr.def, substs: subst_substs(&tr.substs, s) };
+                    let name = self.def_name(tr.def);
+                    let fn_sugar = matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce");
+                    let args: Vec<String> = tr.substs[1..]
+                        .iter()
+                        .filter_map(|a| match a {
+                            GenericArg::Ty(t) => Some(self.ty_str(t)),
+                            GenericArg::Const(c) => Some(format!("{:?}", c)),
+                            GenericArg::Region(_) => None,
+                        })
+                        .collect();
+                    let text = if fn_sugar && tr.substs.len() == 3 {
+                        let (GenericArg::Ty(a), GenericArg::Ty(r)) = (&tr.substs[1], &tr.substs[2]) else { unreachable!() };
+                        let a = match a.kind() {
+                            TyKind::Tuple(v) => v.iter().map(|x| self.ty_str(x)).collect::<Vec<_>>().join(", "),
+                            _ => self.ty_str(a),
+                        };
+                        if r.is_unit() { format!("{}({})", name, a) } else { format!("{}({}) -> {}", name, a, self.ty_str(r)) }
+                    } else if args.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}[{}]", name, args.join(", "))
+                    };
+                    traits.push((tr.def, text, vec![]));
+                }
+                Predicate::Projection(tr, a, t) => {
+                    if let Some(x) = traits.iter_mut().rev().find(|x| x.0 == tr.def) {
+                        x.2.push(format!("{} = {}", self.def(*a).name, self.ty_str(&subst(t, s))));
+                    } else {
+                        traits.push((tr.def, self.def_name(tr.def), vec![format!("{} = {}", self.def(*a).name, self.ty_str(&subst(t, s)))]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, mut text, binds) in traits {
+            if !binds.is_empty() {
+                if text.ends_with(']') {
+                    text.pop();
+                    text.push_str(&format!(", {}]", binds.join(", ")));
+                } else {
+                    text.push_str(&format!("[{}]", binds.join(", ")));
+                }
+            }
+            parts.push(text);
+        }
+        format!("impl {}", parts.join(" + "))
     }
 
     /// 定義 d の引数リストの i 番目（親の引数を含む）が値引数なら、その型

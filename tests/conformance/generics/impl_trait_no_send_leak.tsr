@@ -1,0 +1,6 @@
+// expect: error E2020
+// 不透明な型は境界に書いた自動トレイトだけを実装する（§8.13）
+fn job() -> impl FnOnce() { || println("hi") }
+fn main() {
+    let h = std.thread.spawn(job())
+}

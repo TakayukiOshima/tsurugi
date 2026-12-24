@@ -1184,6 +1184,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 TypeKind::Dyn(self.bounds()?)
             }
+            K::KwImpl => {
+                self.bump();
+                TypeKind::Impl(self.bounds()?)
+            }
             K::Ident | K::KwSelfType | K::RawIdent => TypeKind::Path(self.path_ty()?),
             _ => {
                 self.expected("type");

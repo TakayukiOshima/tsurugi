@@ -550,10 +550,10 @@ pub fn collect(tcx: &Tcx, roots: Vec<Instance>) -> MonoItems {
 /// 呼び出す値の型が、単相化で解決する必要のあるもの（クロージャ・型引数・それらへの参照）か
 fn is_closure_callee(t: &Ty) -> bool {
     match t.kind() {
-        TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Adt(..) => true,
+        TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Adt(..) => true,
         TyKind::Ref(_, _, inner) => matches!(
             inner.kind(),
-            TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::FnDef(..) | TyKind::Dyn(..) | TyKind::Adt(..)
+            TyKind::Closure(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::FnDef(..) | TyKind::Dyn(..) | TyKind::Adt(..)
         ),
         _ => false,
     }

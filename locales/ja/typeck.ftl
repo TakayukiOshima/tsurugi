@@ -152,3 +152,12 @@ typeck-unused-must-use-fn = 使わなければならない `{ $name }` の戻り
 typeck-unused-must-use-ty = 使わなければならない型 `{ $ty }` の値を捨てています
 typeck-unused-must-use-reason = { $reason }
 typeck-unused-must-use-fix = 値を使うか、`let _ =` で明示的に捨ててください
+
+# impl Trait（§8.13）
+typeck-impl-trait-position = `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます
+typeck-impl-trait-position.note = 代わりに型引数（`[T: Trait]`）かトレイトオブジェクト（`Box[dyn Trait]`）を使ってください
+typeck-impl-trait-no-trait = `impl` にはトレイトを1つ以上書いてください
+typeck-opaque-recursive = `impl Trait` の中身の型を推論できません。関数が自分自身を呼んだ結果を返しています
+typeck-opaque-recursive.note = どの経路でも具体的な値を返すか、再帰する結果には `Box[dyn Trait]` を使ってください
+typeck-opaque-unknown = `impl Trait` の中身の型を関数の本体から推論できません
+typeck-opaque-distinct = 戻り値の型の `impl Trait` は、境界が同じでもそれぞれ別の型です

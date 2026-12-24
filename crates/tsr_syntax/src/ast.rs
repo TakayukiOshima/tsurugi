@@ -287,6 +287,8 @@ pub enum TypeKind {
     Fn { params: Vec<Type>, ret: Option<Box<Type>>, abi_c: bool },
     Never,
     Dyn(Vec<Path>),
+    /// `impl Trait + …`：引数の位置では匿名の型引数、戻り値の位置では不透明な型（§8.13）
+    Impl(Vec<Path>),
     Infer,
 }
 

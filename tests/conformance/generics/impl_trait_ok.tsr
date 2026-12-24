@@ -1,0 +1,5 @@
+// expect: ok
+// 引数・戻り値の位置の impl Trait（§8.13）
+fn total(xs: impl Iterator[Item = i32]) -> i32 { xs.sum() }
+fn evens(n: i32) -> impl Iterator[Item = i32] { (0..n).filter(|x| x % 2 == 0) }
+fn main() { assert(total(evens(5)) == 6) }

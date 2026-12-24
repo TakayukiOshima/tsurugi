@@ -182,3 +182,20 @@ by monomorphization, so implementations cannot be told apart by lifetimes alone 
 
 ## E2081
 `default fn` is only allowed inside a trait implementation, not in an inherent impl, a trait declaration or a free function.
+
+## E2082
+`impl Trait` is only allowed in the parameter and return types of free functions and inherent methods (§8.13). In a parameter it
+is an anonymous generic parameter; in a return type it is an opaque type whose hidden type is inferred from the body. Elsewhere
+(a `let` annotation, a field, a trait method, a closure parameter) use a generic parameter or `Box[dyn Trait]`.
+Wrong:
+    trait Shape { fn parts(&self) -> impl Iterator[Item = i32] }
+Right:
+    trait Shape { fn parts(&self) -> Box[dyn Iterator[Item = i32]] }
+
+## E2083
+The type hidden behind a returned `impl Trait` is inferred from the values the function returns. If every path returns the result
+of calling the function itself, the hidden type would have to contain itself and cannot be inferred (§8.13).
+Wrong:
+    fn f(n: i32) -> impl Display { if n > 0 { f(n - 1) } else { f(0) } }
+Right:
+    fn f(n: i32) -> impl Display { if n > 0 { format("{}", f(n - 1)) } else { String.from("0") } }

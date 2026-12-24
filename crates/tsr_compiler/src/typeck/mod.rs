@@ -199,6 +199,8 @@ pub struct TypeckResults {
     pub scope_closures: HashSet<ExprId>,
     /// Scope.spawn に直接渡したクロージャ → 受け手（`s.spawn(…)` の s）の局所変数（§7.12.9）
     pub spawn_closures: HashMap<ExprId, LocalId>,
+    /// 戻り値の位置の `impl Trait` の中身の型（番号順。関数の型引数で書いたもの。§8.13）
+    pub opaque_hidden: Vec<Ty>,
     pub tainted: bool,
 }
 
@@ -389,6 +391,8 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
     if const_unknown {
         fcx.ret_ty = fcx.inf.new_var();
     }
+    // 戻り値の位置の `impl Trait`（§8.13）：中身の型を推論変数にして本体から推論し、境界を課す
+    let opaque_vars = fcx.open_opaques();
     // 引数
     for (p, t) in body.params.iter().zip(param_tys.iter()) {
         let t = erase_regions(t);
@@ -407,10 +411,75 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         fcx.coerce(value, &t, &ret);
     }
     fcx.finish();
+    fcx.close_opaques(&opaque_vars);
     fcx.res
 }
 
 impl<'a> FnCtxt<'a> {
+    /// 本体の戻り値の型に現れる、この関数の不透明な型を推論変数に置き換え、その境界を課す（§8.13）
+    fn open_opaques(&mut self) -> Vec<Ty> {
+        let d = self.owner;
+        let mut n = 0u32;
+        while self.tcx.opaques.contains_key(&(d, n)) {
+            n += 1;
+        }
+        if n == 0 {
+            return vec![];
+        }
+        let vars: Vec<Ty> = (0..n).map(|_| self.inf.new_var()).collect();
+        struct Open<'v>(DefId, &'v [Ty]);
+        impl TyFolder for Open<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                let t = self.super_fold_ty(t);
+                if let TyKind::Opaque(d, k, _) = t.kind() {
+                    if *d == self.0 {
+                        return self.1[*k as usize].clone();
+                    }
+                }
+                t
+            }
+        }
+        let mut open = Open(d, &vars);
+        self.ret_ty = open.fold_ty(&self.ret_ty);
+        for k in 0..n {
+            let od = self.tcx.opaques[&(d, k)].clone();
+            for p in &od.preds {
+                match crate::collect::fold_predicate(&mut open, p) {
+                    Predicate::Trait(tr) => {
+                        let tr = TraitRef { def: tr.def, substs: erase_regions_substs(&tr.substs) };
+                        self.register(tr, od.span);
+                    }
+                    Predicate::Projection(tr, a, t) => {
+                        self.pending_eq.push((tr.def, erase_regions_substs(&tr.substs), a, erase_regions(&t), od.span));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        vars
+    }
+
+    /// 推論した中身の型を確かめて記録する（§8.13）
+    fn close_opaques(&mut self, vars: &[Ty]) {
+        for (k, v) in vars.iter().enumerate() {
+            let h = self.inf.resolve(v);
+            let span = self.tcx.opaques[&(self.owner, k as u32)].span;
+            let mut recursive = false;
+            h.walk(&mut |x| recursive |= matches!(x.kind(), TyKind::Opaque(d, i, _) if *d == self.owner && *i == k as u32));
+            if recursive {
+                self.err(Diagnostic::error("E2083", "typeck-opaque-recursive").span(span).note("typeck-opaque-recursive.note"));
+                self.res.opaque_hidden.push(Ty::error());
+            } else if h.has_infer() {
+                if !self.res.tainted {
+                    self.err(Diagnostic::error("E2005", "typeck-opaque-unknown").span(span));
+                }
+                self.res.opaque_hidden.push(Ty::error());
+            } else {
+                self.res.opaque_hidden.push(erase_regions(&h));
+            }
+        }
+    }
+
     fn err(&mut self, d: Diagnostic) {
         self.res.tainted = true;
         self.tcx.emit(d);
@@ -545,6 +614,18 @@ impl<'a> FnCtxt<'a> {
                 Some(o) => d.label(o, "typeck-len-declared-here"),
                 None => d,
             };
+            // 別々の関数の `impl Trait` は、境界が同じでも別の型（§8.13）
+            let mut ops: Vec<(DefId, u32)> = vec![];
+            for t in [&e, &f] {
+                t.walk(&mut |x| {
+                    if let TyKind::Opaque(od, k, _) = x.kind() {
+                        if !ops.contains(&(*od, *k)) {
+                            ops.push((*od, *k));
+                        }
+                    }
+                });
+            }
+            let d = if ops.len() >= 2 { d.note("typeck-opaque-distinct") } else { d };
             self.err(d);
             return false;
         }
@@ -1592,7 +1673,8 @@ impl<'a> FnCtxt<'a> {
     fn own_substs_with(&mut self, d: DefId, parent: &[GenericArg], explicit: Option<&Vec<hir::GenericArgHir>>, span: Span) -> Substs {
         let g = self.tcx.generics_of(d).clone();
         let mut out: Vec<GenericArg> = parent.to_vec();
-        let own_nonlt: Vec<&GenericParamDef> = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime).collect();
+        // 引数の位置の `impl Trait` の匿名の型引数（synthetic）は明示できない（§8.13）
+        let own_nonlt: Vec<&GenericParamDef> = g.params.iter().filter(|p| p.kind != GenericParamKind::Lifetime && !p.synthetic).collect();
         if let Some(ex) = explicit {
             if ex.len() != own_nonlt.len() {
                 self.err(
@@ -1608,6 +1690,7 @@ impl<'a> FnCtxt<'a> {
         for p in &g.params {
             out.push(match &p.kind {
                 GenericParamKind::Lifetime => GenericArg::Region(Region::Erased),
+                GenericParamKind::Type if p.synthetic => GenericArg::Ty(self.inf.new_var()),
                 GenericParamKind::Type => match it.next() {
                     Some(hir::GenericArgHir::Ty(t)) => {
                         let t = self.instantiate_holes(t);
@@ -1868,7 +1951,7 @@ impl<'a> FnCtxt<'a> {
                 self.check_args(span, &sig.inputs, args, false, self.owner);
                 sig.output.clone()
             }
-            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Adt(..) if self.callable_info(&ct).is_some() => {
+            TyKind::Closure(..) | TyKind::Ref(..) | TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Adt(..) if self.callable_info(&ct).is_some() => {
                 self.check_fn_like_call(e, callee, &ct, args, span)
             }
             TyKind::Error => {
@@ -2105,7 +2188,11 @@ impl<'a> FnCtxt<'a> {
             Some(SelfKind::Ref) => 1,
             _ => 2,
         };
-        let env_preds = self.env.preds.clone();
+        let mut env_preds = self.env.preds.clone();
+        // 不透明な型（§8.13）：自身の境界
+        if let Some(oe) = self.tcx.opaque_env(s) {
+            env_preds.extend(oe.preds);
+        }
         let mut env_hit: Option<(u8, DefId, Substs)> = None;
         for p in &env_preds {
             if p.self_ty() != *s {
@@ -3257,7 +3344,7 @@ impl<'a> FnCtxt<'a> {
                     let (i, o, _) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
                     return Some((i, o, ClosureKind::Fn, derefs, last_ref));
                 }
-                TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) => {
+                TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Dyn(..) => {
                     let (i, o, k) = self.tcx.callable_sig(&mut self.inf, &self.env, &cur, 0)?;
                     return Some((i, o, k, derefs, last_ref));
                 }

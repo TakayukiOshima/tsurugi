@@ -1,0 +1,6 @@
+// expect: error E2082
+// トレイトのメソッドの戻り値には impl Trait を書けない（§8.13）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+fn main() {}

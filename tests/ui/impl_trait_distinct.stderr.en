@@ -1,0 +1,9 @@
+error[E2001]: mismatched types: expected `impl Display`, found `impl Display`
+ --> impl_trait_distinct.tsr:6:9
+  |
+6 |     x = b()
+  |         ^^^ expected `impl Display`
+  |
+  = note: each `impl Trait` in a return type is a distinct type, even if the bounds are the same
+
+aborting due to 1 previous error(s)

@@ -1,0 +1,90 @@
+// impl Trait：引数の位置の匿名の型引数と、戻り値の位置の不透明な型（§8.13）
+use std.fmt.Display
+
+fn total(xs: impl Iterator[Item = i32]) -> i32 { xs.sum() }
+
+fn show_all(items: &[]impl Display) -> String {
+    let mut s = String.new()
+    for x in items.iter() { s.push_str(&format("<{}>", x)) }
+    s
+}
+
+fn evens(n: i32) -> impl Iterator[Item = i32] { (0..n).filter(|x| x % 2 == 0) }
+
+fn adder(k: i32) -> impl Fn(i32) -> i32 { move |x| x + k }
+
+fn counter() -> impl FnMut() -> i32 {
+    let mut c = 0
+    move || { c += 1; c }
+}
+
+fn doubled(v: &Vec[i32]) -> impl Iterator[Item = i32] + '_ { v.iter().map(|x| *x * 2) }
+fn firsts[T](v: &Vec[T]) -> impl Iterator[Item = &T] { v.iter().take(2) }
+
+fn label(n: i32) -> impl Display { format("#{}", n) }
+
+fn rep[T: Clone](x: T, n: usize) -> impl Iterator[Item = T] { (0..n).map(move |_| x.clone()) }
+fn twice() -> impl Iterator[Item = i32] { evens(4).chain(evens(6)) }
+fn apply_all[F: Fn(i32) -> i32](fs: &Vec[F], x: i32) -> i32 { fs.iter().fold(x, |a, f| f(a)) }
+fn boxed() -> Box[dyn Fn(i32) -> i32] { Box.new(adder(100)) }
+fn pair() -> (impl std.fmt.Display, impl Fn(i32) -> i32) { ("two", |x| x * 3) }
+fn nums() -> impl DoubleEndedIterator[Item = i32] + ExactSizeIterator { Vec.from([1, 2, 3]).into_iter() }
+fn owned() -> impl Iterator[Item = String] { Vec.from([String.from("a"), String.from("b")]).into_iter() }
+struct Bag { v: Vec[i32] }
+impl Bag {
+    fn add_all(&mut self, xs: impl IntoIterator[Item = i32]) { for x in xs { self.v.push(x) } }
+    fn items(&self) -> impl Iterator[Item = i32] + '_ { self.v.iter().copied() }
+    fn big(&self, k: i32) -> impl Iterator[Item = &i32] { self.v.iter().filter(move |x| **x > k) }
+}
+fn conv[T: std.str.FromStr](s: impl std.fmt.Display) -> Option[T] { format("{}", s).parse[T]().ok() }
+const EVENS: usize = comptime { evens(9).count() }
+
+fn main() {
+    println("{}", total(0..5))
+    println("{}", total(Vec.from([1, 2, 3]).into_iter()))
+    println("{}", show_all(&[1, 2]))
+    let e: Vec[i32] = evens(10).collect()
+    println("{:?}", e)
+    let add = adder(10)
+    println("{} {}", add(1), adder(5)(2))
+    let mut c = counter()
+    c(); c()
+    println("{}", c())
+    let v: Vec[i32] = Vec.from([1, 2, 3])
+    for x in doubled(&v) { print("{} ", x) }
+    println("")
+    for x in firsts(&v) { print("{} ", x) }
+    println("")
+    println("{} {}", label(7), format("{}", label(8)))
+    let mut it = evens(7)
+    println("{:?} {:?}", it.next(), it.next())
+
+    let a: Vec[String] = rep(String.from("ab"), 2).collect()
+    let b: Vec[i32] = rep(7, 3).collect()
+    println("{:?} {:?}", a, b)
+    let t: Vec[i32] = twice().collect()
+    println("{:?}", t)
+    let fs = Vec.from([adder(1), adder(2), adder(3)])
+    println("{}", apply_all(&fs, 0))
+    println("{}", boxed()(1))
+    let mut its = Vec.new()
+    its.push(evens(3))
+    its.push(evens(5))
+    for it in its { let v: Vec[i32] = it.collect(); print("{:?} ", v) }
+    println("")
+    let (p, q) = pair()
+    println("{} {}", p, q(4))
+    let n = nums()
+    let r: Vec[i32] = nums().rev().collect()
+    println("{} {:?}", n.len(), r)
+    let mut o = owned()
+    println("{:?}", o.next())
+    for s in o { println("{}", s) }
+    let mut b = Bag { v: Vec.new() }
+    b.add_all([1, 5])
+    b.add_all(8..10)
+    let t: i32 = b.items().sum()
+    let big: Vec[&i32] = b.big(4).collect()
+    println("{} {:?}", t, big)
+    println("{:?} {}", conv[i64](42), EVENS)
+}

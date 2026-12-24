@@ -1,0 +1,9 @@
+error[E2001]: 型が一致しません: `impl Display` が必要ですが `impl Display` です
+ --> impl_trait_distinct.tsr:6:9
+  |
+6 |     x = b()
+  |         ^^^ `impl Display` が必要です
+  |
+  = 注記: 戻り値の型の `impl Trait` は、境界が同じでもそれぞれ別の型です
+
+1 件のエラーのためコンパイルを中止しました

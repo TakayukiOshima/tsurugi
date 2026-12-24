@@ -28,6 +28,21 @@ pub struct ParamEnv {
 }
 
 impl Tcx {
+    /// 不透明な型 t（`impl Trait`。§8.13）の境界を、型引数の境界と同じ形（t を Self とし、上位トレイトに広げたもの）で返す
+    pub fn opaque_env(&self, t: &Ty) -> Option<ParamEnv> {
+        let TyKind::Opaque(d, k, s) = t.kind() else { return None };
+        let od = self.opaques.get(&(*d, *k))?;
+        let mut env = ParamEnv::default();
+        for p in &od.preds {
+            match p {
+                Predicate::Trait(tr) => self.elaborate(&TraitRef { def: tr.def, substs: subst_substs(&tr.substs, s) }, &mut env.preds, 0),
+                Predicate::Projection(tr, a, ty) => env.projs.push((TraitRef { def: tr.def, substs: subst_substs(&tr.substs, s) }, *a, subst(ty, s))),
+                _ => {}
+            }
+        }
+        Some(env)
+    }
+
     pub fn param_env(&self, d: DefId) -> ParamEnv {
         let mut preds: Vec<TraitRef> = vec![];
         let mut projs = vec![];
@@ -127,6 +142,10 @@ impl Tcx {
             TyKind::Param(..) | TyKind::Projection(..) => {
                 let Some(copy) = self.lang("Copy") else { return Some(false) };
                 env.preds.iter().any(|p| p.def == copy && p.self_ty() == t)
+            }
+            TyKind::Opaque(..) => {
+                let Some(copy) = self.lang("Copy") else { return Some(false) };
+                self.opaque_env(&t).map_or(false, |oe| oe.preds.iter().any(|p| p.def == copy))
             }
             TyKind::Adt(..) => {
                 let Some(copy) = self.lang("Copy") else { return Some(false) };
@@ -243,6 +262,8 @@ impl Tcx {
             TyKind::Param(..) | TyKind::Projection(..) => {
                 env.preds.iter().any(|p| p.def == tr && p.self_ty() == t)
             }
+            // 不透明な型は境界に書いた自動トレイトだけを実装する（中身の型からは漏らさない。§8.13）
+            TyKind::Opaque(..) => self.opaque_env(&t).map_or(false, |oe| oe.preds.iter().any(|p| p.def == tr)),
             TyKind::Adt(d, s) => {
                 // 明示的な実装があればそれに従う
                 if self.has_explicit_auto_impl(tr, &t) {
@@ -373,6 +394,21 @@ impl Tcx {
                 if probe.unify_substs(&t.substs, &tr.substs).is_ok() {
                     *inf = probe;
                     return SelectResult::Ok(Selection::Dyn);
+                }
+            }
+        }
+        // 不透明な型（§8.13）：自身の境界
+        if let TyKind::Opaque(..) = self_ty.kind() {
+            if let Some(oe) = self.opaque_env(&self_ty) {
+                for p in &oe.preds {
+                    if p.def != tr.def {
+                        continue;
+                    }
+                    let mut probe = inf.clone();
+                    if probe.unify_substs(&p.substs, &tr.substs).is_ok() {
+                        *inf = probe;
+                        return SelectResult::Ok(Selection::Param);
+                    }
                 }
             }
         }
@@ -572,10 +608,15 @@ impl Tcx {
                 }
                 self.callable_sig(inf, env, &inner, depth + 1)
             }
-            TyKind::Param(..) | TyKind::Projection(..) => {
-                // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) => {
+                // 境界のうち最も制約の緩い呼出し方（Fn → FnMut → FnOnce の順）。不透明な型は自身の境界（§8.13）
+                let oe = self.opaque_env(&t);
+                let preds = match &oe {
+                    Some(oe) => &oe.preds,
+                    None => &env.preds,
+                };
                 let mut best: Option<(Vec<Ty>, Ty, ClosureKind)> = None;
-                for p in &env.preds {
+                for p in preds {
                     let Some(k) = self.fn_trait_kind(p.def) else { continue };
                     if p.self_ty() != t {
                         continue;
@@ -638,8 +679,14 @@ impl Tcx {
                 Ok(Some(inf.resolve(&n)))
             }
             SelectResult::Ok(_) => {
-                // 境界で束縛した関連型（`I: Iterator[Item = T]`）なら、その型にする
-                for (ptr, a, t) in env.projs.clone() {
+                // 境界で束縛した関連型（`I: Iterator[Item = T]`）なら、その型にする。不透明な型は自身の境界（§8.13）
+                let mut projs = env.projs.clone();
+                if let Some(GenericArg::Ty(st)) = substs.first() {
+                    if let Some(oe) = self.opaque_env(&inf.shallow(st)) {
+                        projs.extend(oe.projs);
+                    }
+                }
+                for (ptr, a, t) in projs {
                     if a != assoc || ptr.def != tr {
                         continue;
                     }
@@ -896,10 +943,40 @@ impl Tcx {
         )
     }
 
-    /// 具体型の関連型を正規化する（単相化後）
+    /// 具体型の関連型を正規化する（単相化後）。不透明な型は中身の型にする（§8.13）
     pub fn normalize_concrete(&self, t: &Ty) -> Ty {
+        let t = self.reveal_opaques(t);
         let mut inf = InferTables::default();
-        self.normalize(&mut inf, &ParamEnv::default(), t)
+        self.normalize(&mut inf, &ParamEnv::default(), &t)
+    }
+
+    /// 不透明な型を、定義した関数の本体から推論した中身の型に置き換える（単相化後。§8.13）。
+    /// まだ推論していなければそのまま
+    pub fn reveal_opaques(&self, t: &Ty) -> Ty {
+        let mut has = false;
+        t.walk(&mut |x| has |= matches!(x.kind(), TyKind::Opaque(..)));
+        if !has {
+            return t.clone();
+        }
+        struct R<'a>(&'a Tcx, u32);
+        impl TyFolder for R<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                let t = self.super_fold_ty(t);
+                if let TyKind::Opaque(d, k, s) = t.kind() {
+                    if self.1 < 32 {
+                        if let Some(h) = self.0.typeck.get(d).and_then(|r| r.opaque_hidden.get(*k as usize)) {
+                            let h = subst(h, s);
+                            self.1 += 1;
+                            let r = self.fold_ty(&h);
+                            self.1 -= 1;
+                            return r;
+                        }
+                    }
+                }
+                t
+            }
+        }
+        R(self, 0).fold_ty(t)
     }
 }
 

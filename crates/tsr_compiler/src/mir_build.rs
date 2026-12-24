@@ -76,7 +76,7 @@ impl Tcx {
                 a.variants.iter().any(|v| v.fields.iter().any(|f| self.needs_drop_inner(&subst(&f.ty, s), depth + 1)))
             }
             TyKind::Closure(..) => t.closure_upvars().unwrap_or_default().iter().any(|x| self.needs_drop_inner(x, depth + 1)),
-            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Infer(_) => true,
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Dyn(..) | TyKind::Infer(_) => true,
         }
     }
     /// 値の解放処理が、その型に含まれる参照の先を読む可能性があるか（借用の生存期間の計算に使う）。
@@ -111,7 +111,7 @@ impl Tcx {
                 let a = self.adt(*d);
                 a.variants.iter().any(|v| v.fields.iter().any(|f| self.drop_observes_inner(&subst(&f.ty, s), depth + 1)))
             }
-            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
+            TyKind::Param(..) | TyKind::Projection(..) | TyKind::Opaque(..) | TyKind::Dyn(..) | TyKind::Closure(..) | TyKind::Infer(_) => true,
         }
     }
     pub fn drop_impl_of(&self, adt: DefId) -> Option<DefId> {

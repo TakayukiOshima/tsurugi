@@ -83,6 +83,7 @@ Type        = "&" [ Lifetime ] [ "mut" ] Type          (* 参照 *)
             | "_"                                      (* 推論させる *)
             | "fn" "(" [ Type { "," Type } [ "," ] ] ")" [ "->" Type ]
             | "dyn" Bounds
+            | "impl" Bounds                            (* 関数の引数・戻り値の型でのみ（§8.13） *)
             | TypePath ;
 TypePath    = PathSeg { "." PathSeg } ;
 PathSeg     = ( Ident | "Self" ) [ GenericArgs ] ;

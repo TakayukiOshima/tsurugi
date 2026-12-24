@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：158 コード、184 種類のメッセージ。
+収録数：160 コード、188 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -61,6 +61,7 @@
 | E2003 | リテラル `{ $value }` は `{ $ty }` の範囲（{ $min }..={ $max }）を超えています | literal `{ $value }` out of range for `{ $ty }` ({ $min }..={ $max }) |  |
 | E2004 | 符号なし型 `{ $ty }` の値は符号反転できません | cannot negate a value of unsigned type `{ $ty }` |  |
 | E2005 | comptime 引数 { $names } の値を推論できません | cannot infer the value of comptime parameter(s) { $names } |  |
+| E2005 | `impl Trait` の中身の型を関数の本体から推論できません | cannot infer the type hidden behind `impl Trait` from the function body |  |
 | E2005 | 型を推論できません。型注釈を追加してください | type annotations needed: cannot infer the type here |  |
 | E2006 | `Result` の値が使われていません | unused `Result` value | ✓ |
 | E2007 | パターンが網羅されていません: `{ $pat }` が漏れています | non-exhaustive patterns: `{ $pat }` not covered | ✓ |
@@ -151,6 +152,9 @@
 | E2079 | 特殊化する実装では関連型・関連定数 `{ $name }` を定義できません（親の実装のものを継承します） | a specializing implementation cannot define the associated type or constant `{ $name }` (it is inherited from the parent implementation) | ✓ |
 | E2080 | 特殊化する実装は、ライフタイムで選び分けてはなりません | a specializing implementation must not be selected by lifetimes | ✓ |
 | E2081 | `default fn` はトレイトの実装の中にだけ書けます | `default fn` is only allowed inside a trait implementation | ✓ |
+| E2082 | `impl` にはトレイトを1つ以上書いてください | `impl` needs at least one trait | ✓ |
+| E2082 | `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます | `impl Trait` is only allowed in the parameter and return types of functions and inherent methods | ✓ |
+| E2083 | `impl Trait` の中身の型を推論できません。関数が自分自身を呼んだ結果を返しています | cannot infer the type hidden behind `impl Trait`: the function returns the result of calling itself | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

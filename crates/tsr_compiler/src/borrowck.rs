@@ -521,6 +521,8 @@ pub struct Checker<'a> {
     dyn_static: HashSet<u32>,
     /// std.thread.scope に直接渡したクロージャの本体か
     scope_closure: bool,
+    /// 戻り値の位置の `impl Trait` を持つ関数：中身の型の領域が含むべき普遍領域（関数のどのライフタイム引数にも含まれる。§8.13）
+    opaque_region: Option<u32>,
 }
 
 thread_local! {
@@ -648,6 +650,9 @@ impl<'a> Checker<'a> {
                 self.relate_substs(sa, sb, invariant, depth)
             }
             (TyKind::Projection(_, sa, _), TyKind::Projection(_, sb, _)) => self.relate_substs(sa, sb, true, depth),
+            (TyKind::Opaque(_, _, sa), TyKind::Opaque(_, _, sb)) => self.relate_substs(sa, sb, true, depth),
+            // この関数の不透明な型の場所に中身の値を置く（§8.13）
+            (_, TyKind::Opaque(d, k, _)) if *d == self.owner => self.hidden_flows(a, *k),
             (TyKind::Tuple(x), TyKind::Tuple(y)) => {
                 for (p, q) in x.iter().zip(y.iter()) {
                     self.relate(p, q, invariant, depth + 1);
@@ -660,6 +665,67 @@ impl<'a> Checker<'a> {
             _ => {}
         }
     }
+    /// 不透明な型の中身の値の型 a の領域は、普遍領域 opaque_region と、境界に書いた領域（`Item = &'a T` の 'a など）
+    /// より長く生きる（§8.13）
+    fn hidden_flows(&mut self, a: &Ty, k: u32) {
+        let Some(o) = self.opaque_region else { return };
+        let mut rs = vec![];
+        crate::collect::collect_regions(a, &mut rs);
+        let mut bound: Vec<Region> = vec![];
+        if let Some(od) = self.tcx.opaques.get(&(self.owner, k)) {
+            for p in &od.preds {
+                let (tr, extra) = match p {
+                    Predicate::Trait(tr) => (tr, None),
+                    Predicate::Projection(tr, _, t) => (tr, Some(t)),
+                    _ => continue,
+                };
+                for g in tr.substs.iter().skip(1) {
+                    match g {
+                        GenericArg::Ty(t) => crate::collect::collect_regions(t, &mut bound),
+                        GenericArg::Region(r) => bound.push(*r),
+                        _ => {}
+                    }
+                }
+                if let Some(t) = extra {
+                    crate::collect::collect_regions(t, &mut bound);
+                }
+            }
+        }
+        bound.retain(|r| !matches!(r, Region::Erased));
+        for r in rs {
+            self.outlives(r, Region::Var(o));
+            for b in &bound {
+                self.outlives(r, *b);
+            }
+        }
+    }
+
+    /// 型の中のこの関数の不透明な型を、中身の型（新しい領域変数を付けたもの）に置き換える
+    fn open_own_opaque(&mut self, t: &Ty) -> Option<Ty> {
+        let owner = self.owner;
+        let mut has = false;
+        t.walk(&mut |x| has |= matches!(x.kind(), TyKind::Opaque(d, ..) if *d == owner));
+        if !has {
+            return None;
+        }
+        let hidden: Vec<Ty> = self.tcx.typeck.get(&owner).map(|r| r.opaque_hidden.clone()).unwrap_or_default();
+        struct O<'h>(DefId, &'h [Ty]);
+        impl TyFolder for O<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                if let TyKind::Opaque(d, k, _) = t.kind() {
+                    if *d == self.0 {
+                        if let Some(h) = self.1.get(*k as usize) {
+                            return erase_regions(h);
+                        }
+                    }
+                }
+                self.super_fold_ty(t)
+            }
+        }
+        let opened = O(owner, &hidden).fold_ty(t);
+        Some(self.renumber(&opened))
+    }
+
     fn relate_substs(&mut self, a: &Substs, b: &Substs, invariant: bool, depth: u32) {
         for (x, y) in a.iter().zip(b.iter()) {
             match (x, y) {
@@ -847,6 +913,12 @@ impl<'a> Checker<'a> {
     }
 
     fn rvalue_constraints(&mut self, rv: &Rvalue, dest_ty: &Ty, loc: Loc, span: Span) {
+        // この関数の不透明な型の場所に値を作る：中身の型の場所に作ってから置く（§8.13）
+        if let Some(h) = self.open_own_opaque(dest_ty) {
+            self.rvalue_constraints(rv, &h, loc, span);
+            self.relate(&h, dest_ty, false, 0);
+            return;
+        }
         match rv {
             Rvalue::Use(o) | Rvalue::Cast(CastKind::Unsize, o, _) => {
                 let t = self.operand_ty_r(o);
@@ -1371,6 +1443,7 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         static_bound: HashSet::new(),
         dyn_static: HashSet::new(),
         scope_closure: false,
+        opaque_region: None,
     };
     ck.rcx.nvars = 1;
     // 普遍領域：関数の（親を含む）ライフタイム引数
@@ -1385,6 +1458,14 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                 }
                 ck.rcx.nvars += 1;
             }
+        }
+        // 戻り値の位置の `impl Trait`（§8.13）：呼び出す側は、返した値をすべてのライフタイム引数が有効な間だけ使う。
+        // そこで、それらすべてに含まれる普遍領域を1つ設け、中身の型の領域はそれより長く生きることを求める
+        if tcx.opaques.contains_key(&(owner, 0)) {
+            ck.opaque_region = Some(ck.rcx.nvars);
+            ck.universal_params.push(None);
+            ck.universal_names.push("'_".into());
+            ck.rcx.nvars += 1;
         }
     }
     // クロージャ：引数・戻り値の参照ごとに普遍領域を作り、引数 ⊇ 戻り値とする
@@ -1595,6 +1676,14 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
         // 例：`&'s Ref['a, T]` を受け取る関数では 'a: 's
         for a in body.args() {
             implied_outlives(&ck.local_tys[a as usize], nu as u32, &mut declared);
+        }
+        // ライフタイム引数はどれも、不透明な型の普遍領域を含む
+        if let Some(o) = ck.opaque_region {
+            for u in 1..nu {
+                if ck.universal_params[u].is_some() {
+                    declared.insert((u as u32, o));
+                }
+            }
         }
         // 推移閉包
         loop {
