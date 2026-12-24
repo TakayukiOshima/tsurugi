@@ -1,0 +1,4 @@
+// 実装のない右辺の型への演算子は、その型を Rhs とする実装を案内する（§8.7）
+struct V { x: f64 }
+impl std.ops.Mul[f64] for V { type Output = V; fn mul(self, k: f64) -> V { V { x: self.x * k } } }
+fn main() { let v = V { x: 1.0 }; let _w = v * 2u8 }

@@ -484,7 +484,8 @@ impl<'a> Parser<'a> {
                 if self.eat(K::Colon) {
                     bounds = self.bounds()?;
                 }
-                params.push(GenericParam { name, kind: GenericParamKind::Type { bounds } });
+                let default = if self.eat(K::Eq) { Some(self.ty()?) } else { None };
+                params.push(GenericParam { name, kind: GenericParamKind::Type { bounds, default } });
             }
             if !self.eat(K::Comma) {
                 break;

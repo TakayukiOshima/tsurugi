@@ -45,35 +45,128 @@ pub trait IndexMut[Idx]: Index[Idx] {
     fn index_mut(&mut self, idx: Idx) -> &mut Self.Output
 }
 
+// 演算子のトレイト（§8.7）。Rhs は右辺の型で、省くと Self
+/// 二項演算子 `+`
 @lang("Add")
-pub trait Add {
+pub trait Add[Rhs = Self] {
     type Output
-    fn add(self, rhs: Self) -> Self.Output
+    fn add(self, rhs: Rhs) -> Self.Output
 }
+/// 二項演算子 `-`
 @lang("Sub")
-pub trait Sub {
+pub trait Sub[Rhs = Self] {
     type Output
-    fn sub(self, rhs: Self) -> Self.Output
+    fn sub(self, rhs: Rhs) -> Self.Output
 }
+/// 二項演算子 `*`
 @lang("Mul")
-pub trait Mul {
+pub trait Mul[Rhs = Self] {
     type Output
-    fn mul(self, rhs: Self) -> Self.Output
+    fn mul(self, rhs: Rhs) -> Self.Output
 }
+/// 二項演算子 `/`
 @lang("Div")
-pub trait Div {
+pub trait Div[Rhs = Self] {
     type Output
-    fn div(self, rhs: Self) -> Self.Output
+    fn div(self, rhs: Rhs) -> Self.Output
 }
+/// 二項演算子 `%`
 @lang("Rem")
-pub trait Rem {
+pub trait Rem[Rhs = Self] {
     type Output
-    fn rem(self, rhs: Self) -> Self.Output
+    fn rem(self, rhs: Rhs) -> Self.Output
 }
+/// 二項演算子 `&`
+@lang("BitAnd")
+pub trait BitAnd[Rhs = Self] {
+    type Output
+    fn bitand(self, rhs: Rhs) -> Self.Output
+}
+/// 二項演算子 `|`
+@lang("BitOr")
+pub trait BitOr[Rhs = Self] {
+    type Output
+    fn bitor(self, rhs: Rhs) -> Self.Output
+}
+/// 二項演算子 `^`
+@lang("BitXor")
+pub trait BitXor[Rhs = Self] {
+    type Output
+    fn bitxor(self, rhs: Rhs) -> Self.Output
+}
+/// 二項演算子 `<<`
+@lang("Shl")
+pub trait Shl[Rhs = Self] {
+    type Output
+    fn shl(self, rhs: Rhs) -> Self.Output
+}
+/// 二項演算子 `>>`
+@lang("Shr")
+pub trait Shr[Rhs = Self] {
+    type Output
+    fn shr(self, rhs: Rhs) -> Self.Output
+}
+/// 複合代入 `+=`
+@lang("AddAssign")
+pub trait AddAssign[Rhs = Self] {
+    fn add_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `-=`
+@lang("SubAssign")
+pub trait SubAssign[Rhs = Self] {
+    fn sub_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `*=`
+@lang("MulAssign")
+pub trait MulAssign[Rhs = Self] {
+    fn mul_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `/=`
+@lang("DivAssign")
+pub trait DivAssign[Rhs = Self] {
+    fn div_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `%=`
+@lang("RemAssign")
+pub trait RemAssign[Rhs = Self] {
+    fn rem_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `&=`
+@lang("BitAndAssign")
+pub trait BitAndAssign[Rhs = Self] {
+    fn bitand_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `|=`
+@lang("BitOrAssign")
+pub trait BitOrAssign[Rhs = Self] {
+    fn bitor_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `^=`
+@lang("BitXorAssign")
+pub trait BitXorAssign[Rhs = Self] {
+    fn bitxor_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `<<=`
+@lang("ShlAssign")
+pub trait ShlAssign[Rhs = Self] {
+    fn shl_assign(&mut self, rhs: Rhs)
+}
+/// 複合代入 `>>=`
+@lang("ShrAssign")
+pub trait ShrAssign[Rhs = Self] {
+    fn shr_assign(&mut self, rhs: Rhs)
+}
+/// 単項演算子 `-`
 @lang("Neg")
 pub trait Neg {
     type Output
     fn neg(self) -> Self.Output
+}
+/// 単項演算子 `!`
+@lang("Not")
+pub trait Not {
+    type Output
+    fn not(self) -> Self.Output
 }
 
 @lang("Range")

@@ -856,6 +856,14 @@ impl<'a> Builder<'a> {
                 Val::Rv(Rvalue::UnOp(UnOp::Neg, a))
             }
             ExprKind::Unary(AUnOp::Not, x) => {
+                // 演算子のトレイト Not（§8.7）
+                if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
+                    let a = self.expr_operand(*x);
+                    let t = self.temp(ty.clone(), span);
+                    let f = self.fn_const(method, substs);
+                    self.call(f, vec![a], Place::local(t), false, span);
+                    return Some(Val::Place(Place::local(t)));
+                }
                 let a = self.expr_operand(*x);
                 Val::Rv(Rvalue::UnOp(UnOp::Not, a))
             }
@@ -1301,7 +1309,16 @@ impl<'a> Builder<'a> {
             }
             ExprKind::AssignOp(op, l, r) => {
                 let lt = self.tr.expr_ty_adjusted(*l);
-                if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
+                if let Some(OpKind::Overloaded { method, substs, by_ref: true, .. }) = self.tr.op_kinds.get(&e).cloned() {
+                    // 複合代入のトレイト（AddAssign など。§8.7）：op_assign(&mut a, b)
+                    let y = self.expr_operand(*r);
+                    let p = self.expr_place(*l, true);
+                    let rt = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, lt.clone()), span);
+                    self.assign(Place::local(rt), Rvalue::Ref(BorrowKind::Mut, p), span);
+                    let t = self.temp(Ty::unit(), span);
+                    let f = self.fn_const(method, substs);
+                    self.call(f, vec![Operand::Move(Place::local(rt)), y], Place::local(t), false, span);
+                } else if let Some(OpKind::Overloaded { method, substs, .. }) = self.tr.op_kinds.get(&e).cloned() {
                     let y = self.expr_operand(*r);
                     let p = self.expr_place(*l, true);
                     let x = if self.is_copy(&lt) { Operand::Copy(p.clone()) } else { Operand::Move(p.clone()) };

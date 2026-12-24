@@ -37,7 +37,7 @@ ExternFn    = { Attr [ NL ] } [ "pub" ] FnDef ;
 Generics    = "[" [ GenericParam { "," GenericParam } [ "," ] ] "]" ;
 GenericParam = Lifetime [ ":" LifetimeBounds ]
             | "comptime" Ident ":" Type
-            | Ident [ ":" Bounds ] ;
+            | Ident [ ":" Bounds ] [ "=" Type ] ;
 Bounds      = TypePath { "+" TypePath } ;
 WhereClause = [ NL ] "where" WherePred { "," { NL } WherePred } [ "," ] [ NL ] ;
                 (* "where" は文脈依存の語（識別子として字句解析する）。述語の前と "," の後の改行は無視する *)

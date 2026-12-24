@@ -74,7 +74,7 @@ fn generic_text(tcx: &Tcx, g: &ast::Generics, bound: &str) -> (String, String) {
                 params.push(format!("'{}", p.name.name));
                 args.push(format!("'{}", p.name.name));
             }
-            ast::GenericParamKind::Type { bounds } => {
+            ast::GenericParamKind::Type { bounds, .. } => {
                 let mut bs: Vec<String> = bounds.iter().map(|b| tcx.sm.snippet(b.span).to_string()).collect();
                 bs.push(bound.to_string());
                 params.push(format!("{}: {}", p.name.name, bs.join(" + ")));

@@ -1,0 +1,9 @@
+error[E2025]: operator `*` cannot be applied to type `V`
+ --> binop_rhs_type.tsr:4:44
+  |
+4 | fn main() { let v = V { x: 1.0 }; let _w = v * 2u8 }
+  |                                            ^^^^^^^ 
+  |
+  = note: the right-hand side has type `u8`; implement the operator trait with that type as `Rhs` (e.g. `impl Mul[u8] for V`)
+
+aborting due to 1 previous error(s)

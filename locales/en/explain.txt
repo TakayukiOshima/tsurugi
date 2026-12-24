@@ -208,3 +208,13 @@ Wrong:
 Right:
     const LIMIT: u32 = 10
     trait Shape { const SIDES: u32 }
+
+## E2085
+A type parameter default (`T = Type`) is only allowed in trait, struct, enum and type alias declarations, and the
+parameters with defaults must come after those without (§8.1).
+Wrong:
+    fn f[T = i32](x: T) {}
+    struct P[A = i32, B] { a: A, b: B }
+Right:
+    trait Add[Rhs = Self] { type Output; fn add(self, rhs: Rhs) -> Self.Output }
+    struct P[B, A = i32] { a: A, b: B }
