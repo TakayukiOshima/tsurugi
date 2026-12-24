@@ -273,13 +273,18 @@ fn body(tr: &str, ty: &str, shape: &Shape) -> String {
         }
         ("Ord", Shape::Enum(vs)) => {
             s.push_str("    fn cmp(&self, other: &Self) -> std.cmp.Ordering {\n");
-            s.push_str("        let ia: u32 = match self {\n");
-            for (i, v) in vs.iter().enumerate() {
-                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i);
+            // 判別値を明示した列挙型（§3.4.1）は判別値の順、それ以外は宣言の順に並べる
+            let keys: Vec<i64> = match ast::enum_discriminants(vs) {
+                Ok(ds) if vs.iter().any(|v| v.discr.is_some()) => ds,
+                _ => (0..vs.len() as i64).collect(),
+            };
+            s.push_str("        let ia: i64 = match self {\n");
+            for (v, k) in vs.iter().zip(&keys) {
+                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i64_lit(*k));
             }
-            s.push_str("        }\n        let ib: u32 = match other {\n");
-            for (i, v) in vs.iter().enumerate() {
-                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i);
+            s.push_str("        }\n        let ib: i64 = match other {\n");
+            for (v, k) in vs.iter().zip(&keys) {
+                let _ = writeln!(s, "            {} => {}", rest_pat(ty, v), i64_lit(*k));
             }
             s.push_str("        }\n        if ia != ib { return std.cmp.Ord.cmp(&ia, &ib) }\n        match (self, other) {\n");
             for v in vs.iter() {
@@ -352,5 +357,14 @@ fn rest_pat(ty: &str, v: &ast::Variant) -> String {
         VariantData::Unit => format!("{}.{}", ty, v.name.name),
         VariantData::Tuple(_) => format!("{}.{}(..)", ty, v.name.name),
         VariantData::Named(_) => format!("{}.{} {{ .. }}", ty, v.name.name),
+    }
+}
+
+/// i64 の値をリテラルの式にする（i64.MIN はリテラルで書けないので式にする）
+fn i64_lit(k: i64) -> String {
+    if k == i64::MIN {
+        "(-9223372036854775807 - 1)".into()
+    } else {
+        k.to_string()
     }
 }

@@ -1055,7 +1055,7 @@ impl<'a> Interp<'a> {
                             out.write(dl.stride as usize * i, &v);
                         }
                     }
-                    AggKind::Adt(_, vi, _) => {
+                    AggKind::Adt(ad, vi, _) => {
                         for (i, o) in ops.iter().enumerate() {
                             let v = self.operand(f, o, span)?;
                             let off = self.lcx.field_offset(self.tcx, &dty, Some(*vi), i as u32);
@@ -1063,7 +1063,8 @@ impl<'a> Interp<'a> {
                         }
                         match &dl.variants {
                             Variants::Tagged { tag, tag_offset, .. } => {
-                                out.write(*tag_offset as usize, &Bytes::from_u128(*vi as u128, tag.size() as usize));
+                                let dv = self.tcx.adt(*ad).discr_value(*vi);
+                                out.write(*tag_offset as usize, &Bytes::from_u128(dv as i128 as u128, tag.size() as usize));
                             }
                             Variants::NullPtr { null_variant, ptr_offset, .. } => {
                                 if *vi == *null_variant {
@@ -1121,6 +1122,15 @@ impl<'a> Interp<'a> {
             Variants::Single => 0,
             Variants::Tagged { tag, tag_offset, .. } => {
                 let b = self.read_scalar(Ptr { alloc: r.ptr.alloc, off: r.ptr.off + tag_offset }, tag.size(), span)?;
+                // 判別値を明示した列挙型（§3.4.1）：タグの値からバリアントの番号へ
+                if let TyKind::Adt(ad, _) = r.ty.kind() {
+                    if let Some(ds) = &self.tcx.adt(*ad).discrs {
+                        let raw = b.to_u128();
+                        let bits = tag.size() * 8;
+                        let m = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                        return Ok(ds.iter().position(|x| (*x as i128 as u128) & m == raw & m).unwrap_or(0) as u32);
+                    }
+                }
                 b.to_u128() as u32
             }
             Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
@@ -1179,6 +1189,13 @@ impl<'a> Interp<'a> {
             self.write(Ptr { alloc: Some(tmp), off: 0 }, &v, span)?;
             let d = self.discr(&PlaceRef { ptr: Ptr { alloc: Some(tmp), off: 0 }, meta: None, ty: from.clone(), variant: None }, span)?;
             self.allocs[tmp].live = false;
+            // 判別値を明示した列挙型（§3.4.1）：その値（整数の `as` と同じく切り詰める）
+            if let TyKind::Adt(ad, _) = from.kind() {
+                let a = self.tcx.adt(*ad);
+                if a.discrs.is_some() {
+                    return Ok(Bytes::from_u128(a.discr_value(d) as i128 as u128, tl.size as usize));
+                }
+            }
             return Ok(Bytes::from_u128(d as u128, tl.size as usize));
         }
         let fl = self.layout(&from);

@@ -239,7 +239,7 @@ impl<'t> Types<'t> {
                         e.set(DW_AT_data_member_location, AttributeValue::Udata(*tag_offset));
                         e.set(DW_AT_artificial, AttributeValue::Flag(true));
                         u.get_mut(vp).set(DW_AT_discr, AttributeValue::UnitRef(m));
-                        (0..adt.variants.len()).map(|v| Some(v as u64)).collect()
+                        (0..adt.variants.len()).map(|v| Some(crate::debuginfo::tag_bits_value(adt.discr_value(v as u32), tag.size()))).collect()
                     }
                     Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
                         let tb = self.usize_ty(u);

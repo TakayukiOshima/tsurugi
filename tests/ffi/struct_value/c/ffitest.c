@@ -48,3 +48,7 @@ D4 call_d4(D4 (*cb)(D4, F4), D4 v) { F4 f = { 1, 2, 3, 4 }; return cb(v, f); }
 int32_t u32_is_max(uint32_t x) { return x == 0xFFFFFFFFu; }
 double fpr_last(double a, double b, double c, double d, double e, double f, double g, FI v, D2 w) { return a + b + c + d + e + f + g + v.f * 100 + v.i * 1000 + w.x * 10000 + w.y * 100000; }
 M2 call_m2(M2 (*cb)(M2, FI), M2 m) { FI f = { 0.5f, 7 }; return cb(m, f); }
+/* 判別値を明示した @repr(C) の列挙型（§3.4.1）：C の enum と同じ値で受け渡す */
+typedef enum { RED = 1, GREEN = 2, BLUE = 4, BLACK = -1 } Color;
+int32_t color_val(Color c) { return (int32_t)c; }
+Color color_next(Color c) { switch (c) { case RED: return GREEN; case GREEN: return BLUE; case BLUE: return BLACK; default: return RED; } }

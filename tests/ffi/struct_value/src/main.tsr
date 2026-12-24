@@ -26,7 +26,18 @@ struct F4 { a: f32, b: f32, c: f32, d: f32 }
 @repr(C)
 struct I3 { a: i32, b: i32, c: i32 }
 
+@repr(C)
+@derive(Debug, Clone, Copy)
+enum Color {
+    Red = 1
+    Green = 2
+    Blue = 4
+    Black = -1
+}
+
 extern "C" {
+    fn color_val(c: Color) -> i32
+    fn color_next(c: Color) -> Color
     fn i2_swap(v: I2) -> I2
     fn p_add(x: P, y: P) -> P
     fn m_mix(m: M, k: f64) -> M
@@ -123,4 +134,10 @@ fn main() {
     println("tup {} {}", x, y)
     let d = tsr_scale(D2 { x: 1.0, y: -1.0 }, 2.0)
     println("scale {} {}", d.x, d.y)
+    let mut c = Color.Red
+    for _ in 0..4 {
+        let n = unsafe { color_next(c) }
+        println("color {:?} {} {:?}", c, unsafe { color_val(c) }, n)
+        c = n
+    }
 }

@@ -1075,8 +1075,10 @@ impl<'a> Parser<'a> {
             } else {
                 VariantData::Unit
             };
+            // 判別値の明示 `A = 式`（§3.4.1）
+            let discr = if self.eat(K::Eq) { Some(self.expr()?) } else { None };
             let span = vname.span.to(self.prev_span());
-            variants.push(Variant { name: vname, data, span });
+            variants.push(Variant { name: vname, data, span, discr });
         }
         self.expect(K::RBrace)?;
         Ok(EnumDef { name, generics, variants })

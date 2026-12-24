@@ -1,0 +1,6 @@
+// expect: error E2097
+// @repr(C) の列挙型の判別値は C の int に収まらなければならない（§3.4.1）
+@repr(C)
+enum E { A = 4294967296 }
+
+fn main() {}

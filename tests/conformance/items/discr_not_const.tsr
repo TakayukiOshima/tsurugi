@@ -1,0 +1,7 @@
+// expect: error E2095
+// 判別値に定数の名前は使えない（§3.4.1）
+const K: i64 = 3
+
+enum E { A = K }
+
+fn main() {}

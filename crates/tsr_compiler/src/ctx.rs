@@ -295,11 +295,24 @@ pub struct AdtDef {
     pub is_enum: bool,
     /// 共用体（§3.4a）：フィールドはすべて同じ場所（オフセット 0）に置く
     pub is_union: bool,
+    /// 判別値を明示した列挙型（§3.4.1）の各バリアントの値。明示がなければ None（値はバリアントの番号）
+    pub discrs: Option<Vec<i64>>,
     pub variants: Vec<VariantDef>,
     pub repr_c: bool,
 }
 
 impl AdtDef {
+    /// バリアント v のタグに書く値（判別値の明示がなければ番号）
+    pub fn discr_value(&self, v: u32) -> i64 {
+        match &self.discrs {
+            Some(ds) => ds[v as usize],
+            None => v as i64,
+        }
+    }
+    /// 判別値に負の値があるか（タグを符号付きで読む）
+    pub fn discr_signed(&self) -> bool {
+        self.discrs.as_ref().is_some_and(|ds| ds.iter().any(|x| *x < 0))
+    }
     pub fn non_enum_variant(&self) -> &VariantDef {
         &self.variants[0]
     }

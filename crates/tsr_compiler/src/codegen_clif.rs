@@ -1336,12 +1336,31 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
         }
     }
 
+    /// 判別値を明示した列挙型なら、各バリアントの値
+    fn explicit_discrs(&self, t: &Ty) -> Option<Vec<i64>> {
+        match t.kind() {
+            TyKind::Adt(d, _) => self.tcx().adt(*d).discrs.clone(),
+            _ => None,
+        }
+    }
+
     fn discr(&mut self, r: &PRef) -> Value {
         let l = self.layout(&r.ty);
         match &l.variants {
             Variants::Single => self.b.ins().iconst(types::I32, 0),
             Variants::Tagged { tag, tag_offset, .. } => {
                 let v = self.load(*tag, r.ptr, *tag_offset as i32);
+                // 判別値を明示した列挙型（§3.4.1）：タグの値からバリアントの番号へ
+                if let Some(ds) = self.explicit_discrs(&r.ty) {
+                    let mut acc = self.b.ins().iconst(types::I32, 0);
+                    for (i, x) in ds.iter().enumerate().skip(1) {
+                        let xv = self.iconst(*tag, *x as i128 as u128);
+                        let c = self.b.ins().icmp(IntCC::Equal, v, xv);
+                        let iv = self.b.ins().iconst(types::I32, i as i64);
+                        acc = self.b.ins().select(c, iv, acc);
+                    }
+                    return acc;
+                }
                 if *tag == Prim::I32 {
                     v
                 } else {
@@ -1537,10 +1556,11 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     let p = self.gep(dst.ptr, off);
                     self.store_to(v, p, &ft);
                 }
-                if let AggKind::Adt(_, vi, _) = kind {
+                if let AggKind::Adt(ad, vi, _) = kind {
                     match &l.variants {
                         Variants::Tagged { tag, tag_offset, .. } => {
-                            let tv = self.iconst(*tag, *vi as u128);
+                            let dv = self.tcx().adt(*ad).discr_value(*vi);
+                            let tv = self.iconst(*tag, dv as i128 as u128);
                             self.store(tv, dst.ptr, *tag_offset as i32);
                         }
                         Variants::NullPtr { null_variant, ptr_offset, .. } => {
@@ -1666,8 +1686,16 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     return;
                 }
             };
-            let d = self.discr(&PRef { ptr, meta: None, ty: from.clone(), variant: None });
             let tp = self.layout(to).scalar.unwrap_or(Prim::I32);
+            // 判別値を明示した列挙型（§3.4.1）：タグの値そのもの
+            if let (Some(_), TyKind::Adt(ad, _), Variants::Tagged { tag, tag_offset, .. }) = (self.explicit_discrs(&from), from.kind(), &self.layout(&from).variants) {
+                let signed = self.tcx().adt(*ad).discr_signed();
+                let raw = self.load(*tag, ptr, *tag_offset as i32);
+                let r = self.int_conv(raw, *tag, tp, signed);
+                self.store(r, dst.ptr, 0);
+                return;
+            }
+            let d = self.discr(&PRef { ptr, meta: None, ty: from.clone(), variant: None });
             let r = self.int_conv(d, Prim::I32, tp, false);
             self.store(r, dst.ptr, 0);
             return;

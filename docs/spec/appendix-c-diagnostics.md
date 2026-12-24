@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：172 コード、205 種類のメッセージ。
+収録数：176 コード、210 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -170,6 +170,11 @@
 | E2092 | 共用体はパターンで分解できません。`unsafe` ブロックの中でフィールドを読んでください | a union cannot be destructured with a pattern; read a field in an `unsafe` block instead | ✓ |
 | E2093 | 共用体には `Drop` を実装できません（`{ $ty }`） | a union cannot implement `Drop` (`{ $ty }`) | ✓ |
 | E2093 | 共用体のフィールド `{ $name }` の型 `{ $ty }` は `Copy` ではありません。共用体はフィールドを解放しません | the union field `{ $name }` has type `{ $ty }`, which is not `Copy`; a union never drops its fields | ✓ |
+| E2094 | 列挙型 `{ $name }` はバリアント `{ $variant }` がフィールドを持つので、判別値を明示できません | the enum `{ $name }` cannot give explicit discriminants because its variant `{ $variant }` has fields | ✓ |
+| E2095 | 判別値は整数の定数式（整数リテラル、`-`・`!`、算術とビット演算、括弧）でなければなりません | a discriminant must be an integer constant expression (integer literals, `-`, `!`, arithmetic and bit operators, parentheses) | ✓ |
+| E2095 | `{ $variant }` の判別値（前の値 + 1）が `i64` に収まりません | the discriminant of `{ $variant }` (the previous value + 1) does not fit in `i64` | ✓ |
+| E2096 | `{ $b }` の判別値 `{ $value }` は `{ $a }` がすでに使っています | the discriminant `{ $value }` of `{ $b }` is already used by `{ $a }` | ✓ |
+| E2097 | `{ $variant }` の判別値 `{ $value }` は、`@repr(C)` の列挙型が使う C の `int` に収まりません | the discriminant `{ $value }` of `{ $variant }` does not fit in a C `int`, which `@repr(C)` enums use | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

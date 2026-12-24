@@ -1243,6 +1243,14 @@ impl<'g, 'a> FnCx<'g, 'a> {
         }
     }
 
+    /// 判別値を明示した列挙型なら、各バリアントの値
+    fn explicit_discrs(&self, t: &Ty) -> Option<Vec<i64>> {
+        match t.kind() {
+            TyKind::Adt(d, _) => self.tcx().adt(*d).discrs.clone(),
+            _ => None,
+        }
+    }
+
     fn discr_of(&mut self, r: &PRef) -> String {
         let l = self.layout(&r.ty);
         match &l.variants {
@@ -1250,6 +1258,18 @@ impl<'g, 'a> FnCx<'g, 'a> {
             Variants::Tagged { tag, tag_offset, .. } => {
                 let tp = self.gep(&r.ptr, *tag_offset);
                 let v = self.load(*tag, &tp);
+                // 判別値を明示した列挙型（§3.4.1）：タグの値からバリアントの番号へ
+                if let Some(ds) = self.explicit_discrs(&r.ty) {
+                    let mut acc = "0".to_string();
+                    for (i, x) in ds.iter().enumerate().skip(1) {
+                        let c = self.tmp();
+                        self.emit(&format!("{} = icmp eq {} {}, {}", c, tag.llvm(), v, x));
+                        let t = self.tmp();
+                        self.emit(&format!("{} = select i1 {}, i32 {}, i32 {}", t, c, i, acc));
+                        acc = t;
+                    }
+                    return acc;
+                }
                 if *tag == Prim::I32 {
                     v
                 } else {
@@ -1599,8 +1619,17 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     return;
                 }
             };
-            let d = self.discr_of(&r);
             let tp = self.layout(to).scalar.unwrap_or(Prim::I32);
+            // 判別値を明示した列挙型（§3.4.1）：タグの値そのもの
+            if let (Some(_), TyKind::Adt(ad, _), Variants::Tagged { tag, tag_offset, .. }) = (self.explicit_discrs(&from), from.kind(), &self.layout(&from).variants) {
+                let signed = self.tcx().adt(*ad).discr_signed();
+                let tg = self.gep(&r.ptr, *tag_offset);
+                let raw = self.load(*tag, &tg);
+                let out = self.int_convert(&raw, *tag, tp, signed);
+                self.store(tp, &out, &dst.ptr);
+                return;
+            }
+            let d = self.discr_of(&r);
             let out = self.int_convert(&d, Prim::I32, tp, false);
             self.store(tp, &out, &dst.ptr);
             return;
@@ -1707,7 +1736,8 @@ impl<'g, 'a> FnCx<'g, 'a> {
                     self.store_to(&v, &p, &ft);
                 }
             }
-            AggKind::Adt(_, vi, _) => {
+            AggKind::Adt(adt_def, vi, _) => {
+                let tag_val = self.tcx().adt(*adt_def).discr_value(*vi);
                 for (i, o) in ops.iter().enumerate() {
                     let ft = self.operand_ty(o);
                     let v = self.operand(o);
@@ -1718,7 +1748,7 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 match &l.variants {
                     Variants::Tagged { tag, tag_offset, .. } => {
                         let tp = self.gep(&dst.ptr, *tag_offset);
-                        self.store(*tag, &vi.to_string(), &tp);
+                        self.store(*tag, &tag_val.to_string(), &tp);
                     }
                     Variants::NullPtr { null_variant, ptr_offset, .. } => {
                         if *vi == *null_variant {

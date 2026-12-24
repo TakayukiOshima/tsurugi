@@ -140,13 +140,13 @@ impl DebugInfo {
     /// 重ねた共用体 `name`。判別子があれば、バリアントの名前を値に持つ列挙型 `name::Variant` のメンバー `variant`
     /// を判別子の位置に置く（Visual Studio・WinDbg は `variant = Rect` のように今のバリアントを表示する）。
     /// ヌルポインタ最適化の判別子はポインタそのものなので、ヌルのバリアントだけに名前を付ける
-    fn codeview_enum(&mut self, id: u32, name: &str, bits: u64, align_bits: u64, vnames: &[String], vstructs: &[u32], vars: &Variants) {
+    fn codeview_enum(&mut self, id: u32, name: &str, bits: u64, align_bits: u64, vnames: &[String], vstructs: &[u32], vars: &Variants, adt: &crate::ctx::AdtDef) {
         let mut ms = vec![];
         for (vn, vs) in vnames.iter().zip(vstructs) {
             ms.push(self.member(vn, *vs, bits, 0));
         }
         let disc: Option<(u64, u64, Vec<(usize, u64)>)> = match vars {
-            Variants::Tagged { tag, tag_offset, .. } => Some((tag.size() * 8, *tag_offset * 8, (0..vnames.len()).map(|v| (v, v as u64)).collect())),
+            Variants::Tagged { tag, tag_offset, .. } => Some((tag.size() * 8, *tag_offset * 8, (0..vnames.len()).map(|v| (v, tag_bits_value(adt.discr_value(v as u32), tag.size()))).collect())),
             Variants::NullPtr { null_variant, ptr_offset, .. } => Some((64, *ptr_offset * 8, vec![(*null_variant as usize, 0)])),
             Variants::Single => None,
         };
@@ -299,7 +299,7 @@ impl DebugInfo {
                             tag.size() * 8,
                             tag_offset * 8
                         ));
-                        (Some(m), (0..adt.variants.len()).map(|v| Some(v as u128)).collect())
+                        (Some(m), (0..adt.variants.len()).map(|v| Some(tag_bits_value(adt.discr_value(v as u32), tag.size()) as u128)).collect())
                     }
                     Variants::NullPtr { dataful, null_variant, ptr_offset, .. } => {
                         let tb = self.basic("u64", 64, "DW_ATE_unsigned");
@@ -312,7 +312,7 @@ impl DebugInfo {
                     Variants::Single => (None, vec![None; adt.variants.len()]),
                 };
                 if self.codeview {
-                    self.codeview_enum(id, &name, bits, l.align * 8, &adt.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(), &vstructs, &l.variants);
+                    self.codeview_enum(id, &name, bits, l.align * 8, &adt.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(), &vstructs, &l.variants, &adt);
                     return id;
                 }
                 let vp = self.reserve();
@@ -370,5 +370,14 @@ impl DebugInfo {
             let _ = writeln!(s, "!{} = {}", BASE + i as u32, n);
         }
         s
+    }
+}
+
+/// 判別値をタグの大きさ（バイト）の符号なしの値にする（負の値は2の補数）
+pub fn tag_bits_value(v: i64, size: u64) -> u64 {
+    if size >= 8 {
+        v as u64
+    } else {
+        (v as u64) & ((1u64 << (size * 8)) - 1)
     }
 }

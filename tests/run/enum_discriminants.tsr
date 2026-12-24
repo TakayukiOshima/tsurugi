@@ -1,0 +1,65 @@
+// 列挙型の判別値の明示（§3.4.1）
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
+enum Pri {
+    High = 30
+    Low = 10
+    Mid = 20
+}
+
+@repr(C)
+@derive(Debug, Clone, Copy, Eq)
+enum Flag {
+    Read = 1 << 0
+    Write = 1 << 1
+    Exec = 1 << 2
+    All = 0x7
+}
+
+// 明示のないバリアントは前の値 + 1
+@derive(Debug, Clone, Copy)
+enum E {
+    A = 1
+    B = 5
+    C
+    D = -3
+    F
+}
+
+enum Big {
+    Neg = -9223372036854775807 - 1
+    Pos = 9223372036854775807
+}
+
+const P: Pri = Pri.Mid
+
+fn name(e: E) -> &'static str {
+    match e {
+        E.A => "a"
+        E.B => "b"
+        E.C => "c"
+        E.D => "d"
+        E.F => "f"
+    }
+}
+
+fn main() {
+    for e in [E.A, E.B, E.C, E.D, E.F] {
+        println("{:?} {} {} {}", e, e as i32, e as u8, name(e))
+    }
+    // derive(Ord) は判別値の順
+    let mut v = Vec.from([Pri.High, Pri.Low, Pri.Mid])
+    v.sort()
+    println("{:?} {} {}", v, Pri.Low < Pri.High, P as u8)
+    let mut s = std.collections.HashSet.new()
+    s.insert(Pri.Mid)
+    println("{}", s.contains(&P))
+    // 大きさ：値の範囲が収まる最小の整数。@repr(C) は C の int
+    println("{} {} {} {}", std.mem.size_of[E](), std.mem.size_of[Pri](), std.mem.size_of[Flag](), std.mem.size_of[Big]())
+    println("{} {}", (Flag.Read as i32) | (Flag.Exec as i32), Flag.All == Flag.All)
+    println("{} {}", Big.Neg as i64, Big.Pos as i64)
+    // メモリ上のタグは判別値そのもの（C の enum と同じ）
+    let f = Flag.Exec
+    let raw = unsafe { *(&f as *const Flag as *const i32) }
+    println("{}", raw)
+    println("{}", comptime { (Flag.All as i32) - 1 })
+}
