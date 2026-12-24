@@ -57,6 +57,35 @@ void tsr_write(int32_t fd, const uint8_t *p, size_t len) {
     }
 }
 
+/* 標準入力（std.io）。先読みのバッファはプロセスで1つで、すべてのスレッドが共有する。
+   len バイトまで読んで、読んだバイト数を返す（0 は終わり、-1 は誤り）。line が 0 でなければ改行を読んだ所で止まる。
+   line が 0 なら、バッファが空になった後は読める分だけ（少なくとも 1 バイト）返す */
+static uint8_t g_in[65536];
+static size_t g_in_pos, g_in_len;
+static pthread_mutex_t g_in_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int64_t tsr_stdin_read(uint8_t *buf, size_t len, int32_t line) {
+    pthread_mutex_lock(&g_in_lock);
+    size_t done = 0;
+    int64_t r = 0;
+    while (done < len) {
+        if (g_in_pos == g_in_len) {
+            if (done > 0 && !line) break;
+            ssize_t n;
+            do { n = read(0, g_in, sizeof g_in); } while (n < 0 && errno == EINTR);
+            if (n < 0) { r = done > 0 ? 0 : -1; break; }
+            if (n == 0) break;
+            g_in_pos = 0;
+            g_in_len = (size_t)n;
+        }
+        uint8_t c = g_in[g_in_pos++];
+        buf[done++] = c;
+        if (line && c == '\n') break;
+    }
+    pthread_mutex_unlock(&g_in_lock);
+    return r < 0 ? -1 : (int64_t)done;
+}
+
 /* プロパティテストの子プロセス（tsr_fork_quiet）では、パニックをコアダンプなしの終了にする */
 static int g_quiet_child;
 

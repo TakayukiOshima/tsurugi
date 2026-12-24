@@ -71,6 +71,27 @@ pub fn read_stdin(buf: *mut u8, n: usize) -> isize {
     }
 }
 
+/// std.io の標準入力（runtime/tsr_rt.c の tsr_stdin_read と同じ約束）。len バイトまで読み、line が 0 でなければ改行で止まる。
+/// 何も届いていなければ届くまで待つ（line が 0 なら、1 バイト以上読んだ後は待たずに返す）。子プロセスは親から渡された分で終わる
+@export
+extern "C" fn tsr_stdin_read(buf: *mut u8, len: usize, line: i32) -> i64 {
+    let mut done = 0usize
+    while done < len {
+        // SAFETY: buf は len バイトの書込み可能な領域で、done < len
+        let r = read_stdin(unsafe { buf.add(done) }, 1)
+        if r == 0 { break }
+        if r < 0 {
+            if done > 0 && line == 0 { break }
+            sys.yield_now()
+            continue
+        }
+        done += 1
+        // SAFETY: 直前に書いた 1 バイト
+        if line != 0 && unsafe { *buf.add(done - 1) } == 10u8 { break }
+    }
+    done as i64
+}
+
 // ---------------- 時刻 ----------------
 
 static mut BOOT_UNIX: u64 = 0

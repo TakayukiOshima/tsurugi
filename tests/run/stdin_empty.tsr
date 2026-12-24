@@ -1,0 +1,6 @@
+// 標準入力が空なら、読込みはすぐ終わりになる（§13.9.1）
+fn main() {
+    println("{:?}", std.io.read_line())
+    println("{}", std.io.lines().count())
+    println("{:?}", std.io.read_to_string())
+}

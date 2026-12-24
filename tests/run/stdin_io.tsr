@@ -1,0 +1,55 @@
+// 標準入出力（§13.9.1）：read_line・lines・Stdin.read_line・Read・Write（標準入力は stdin_io.in）
+use std.io.{Read, Write, ErrorKind}
+
+fn main() {
+    // 改行を除いた 1 行
+    println("first: {:?}", std.io.read_line())
+    // 改行を含めて足す（\r\n はそのまま）
+    let mut s = String.from(">")
+    let n = std.io.stdin().read_line(&mut s).unwrap()
+    println("second: {} {:?}", n, s)
+    // バイト単位の読込みと行単位の読込みは同じバッファを使う
+    let mut b = [0u8; 3]
+    std.io.stdin().read_exact(&mut b).unwrap()
+    println("bytes: {:?}", std.str.from_utf8(&b).unwrap())
+    // 残りの行の数の合計（最後の行は改行で終わらない）
+    let mut total = 0i64
+    let mut count = 0
+    for line in std.io.lines() {
+        let line = line.unwrap()
+        count += 1
+        for w in line.split_whitespace() { total += w.parse[i64]().unwrap() }
+    }
+    println("lines {} total {}", count, total)
+    // 終わりに達した後
+    println("eof: {:?} {:?}", std.io.read_line(), std.io.read_to_string().map(|x| x.len()))
+    let mut rest = String.new()
+    println("read_line at eof: {:?}", std.io.stdin().read_line(&mut rest))
+
+    // Write：標準出力・標準エラー出力・Vec[u8]
+    let mut out = std.io.stdout()
+    out.write_str("via stdout\n").unwrap()
+    out.write_all("bytes ok\n".as_bytes()).unwrap()
+    out.flush().unwrap()
+    std.io.stderr().write_str("via stderr\n").unwrap()
+    let mut v: Vec[u8] = Vec.new()
+    v.write_all("xy".as_bytes()).unwrap()
+    v.write_str("z").unwrap()
+    println("{:?}", std.str.from_utf8(v.as_slice()).unwrap())
+
+    // Read：&[]u8
+    let mut src: &[]u8 = "héllo\nwörld".as_bytes()
+    let mut head = [0u8; 1]
+    println("{:?}", src.read(&mut head))
+    let mut t = String.new()
+    println("{:?} {:?}", src.read_to_string(&mut t), t)
+    let mut short: &[]u8 = "ab".as_bytes()
+    let mut four = [0u8; 4]
+    match short.read_exact(&mut four) {
+        Err(e) => println("{:?} {}", e.kind(), e.kind() == ErrorKind.UnexpectedEof),
+        Ok(_) => println("unexpected"),
+    }
+    let mut bad: &[]u8 = &[0xffu8, 0xfeu8]
+    let mut u = String.new()
+    println("{:?}", bad.read_to_string(&mut u).map_err(|e| e.kind()))
+}

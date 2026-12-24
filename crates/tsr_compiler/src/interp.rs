@@ -1590,6 +1590,52 @@ impl<'a> Interp<'a> {
                 }
                 Bytes::default()
             }
+            // 標準入力（std.io）：Rust の標準入力の先読みバッファから読む（ランタイムの tsr_stdin_read と同じ約束）
+            "tsr_stdin_read" => {
+                use std::io::BufRead;
+                let p = args[0].ptr(0);
+                let n = args[1].to_u128() as usize;
+                let line = args[2].to_u128() as u32 != 0;
+                let mut got: Vec<u8> = vec![];
+                let mut failed = false;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                while got.len() < n {
+                    let avail = match lock.fill_buf() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            failed = got.is_empty();
+                            break;
+                        }
+                    };
+                    if avail.is_empty() {
+                        break;
+                    }
+                    let mut k = avail.len().min(n - got.len());
+                    let mut stop = !line;
+                    if line {
+                        if let Some(i) = avail[..k].iter().position(|b| *b == b'\n') {
+                            k = i + 1;
+                            stop = true;
+                        }
+                    }
+                    got.extend_from_slice(&avail[..k]);
+                    lock.consume(k);
+                    if stop {
+                        break;
+                    }
+                }
+                drop(lock);
+                if failed {
+                    Bytes::from_u128((-1i64) as u64 as u128, 8)
+                } else {
+                    let len = got.len();
+                    if len > 0 {
+                        self.write(p, &Bytes { data: got, init: vec![true; len], prov: vec![] }, span)?;
+                    }
+                    Bytes::from_u128(len as u128, 8)
+                }
+            }
             "tsr_fmt_f64" => {
                 let v = f64::from_bits(args[0].to_u128() as u64);
                 let s = fmt_f64(v);

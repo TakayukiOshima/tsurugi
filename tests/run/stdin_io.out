@@ -1,0 +1,15 @@
+first: Some("hello")
+second: 7 ">world\r\n"
+bytes: "abc"
+lines 4 total 51
+eof: None Ok(0)
+read_line at eof: Ok(0)
+via stdout
+bytes ok
+"xyz"
+Ok(1)
+Ok(12) "éllo\nwörld"
+UnexpectedEof true
+Err(InvalidData)
+via stderr
+[exit 0]

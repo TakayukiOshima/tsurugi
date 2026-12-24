@@ -77,6 +77,39 @@ int main(void) {
     return (int)tsr_main();
 }
 
+/* ---------- 標準入力（std.io。tsr_rt.c と同じ約束） ---------- */
+
+static uint8_t g_in[65536];
+static size_t g_in_pos, g_in_len;
+static SRWLOCK g_in_lock = SRWLOCK_INIT;
+
+int64_t tsr_stdin_read(uint8_t *buf, size_t len, int32_t line) {
+    AcquireSRWLockExclusive(&g_in_lock);
+    size_t done = 0;
+    int err = 0;
+    while (done < len) {
+        if (g_in_pos == g_in_len) {
+            if (done > 0 && !line) break;
+            HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+            DWORD got = 0;
+            if (h == NULL || h == INVALID_HANDLE_VALUE) break;
+            if (!ReadFile(h, g_in, (DWORD)sizeof g_in, &got, NULL)) {
+                /* パイプの書き手が閉じたら終わり */
+                if (GetLastError() != ERROR_BROKEN_PIPE && done == 0) err = 1;
+                break;
+            }
+            if (got == 0) break;
+            g_in_pos = 0;
+            g_in_len = got;
+        }
+        uint8_t c = g_in[g_in_pos++];
+        buf[done++] = c;
+        if (line && c == '\n') break;
+    }
+    ReleaseSRWLockExclusive(&g_in_lock);
+    return err ? -1 : (int64_t)done;
+}
+
 /* ---------- 標準出力・パニック・終了 ---------- */
 
 static HANDLE std_handle(int32_t fd) {
