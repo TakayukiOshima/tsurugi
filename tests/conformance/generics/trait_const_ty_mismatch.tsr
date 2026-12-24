@@ -1,0 +1,6 @@
+// expect: error E2035
+// 実装の関連定数の型はトレイトの宣言と同じ（§8.4.1）
+trait Shape { const SIDES: u32 }
+struct Tri {}
+impl Shape for Tri { const SIDES: i64 = 3 }
+fn main() {}

@@ -1,0 +1,6 @@
+// expect: error E2033
+// 既定値のない関連定数は実装で定義する（§8.4.1）
+trait Shape { const SIDES: u32 }
+struct Tri {}
+impl Shape for Tri {}
+fn main() {}

@@ -221,3 +221,11 @@ static はプログラムの実行時に存在する変数です。コンパイ�
     fn f(n: i32) -> impl Display { if n > 0 { f(n - 1) } else { f(0) } }
 正しい：
     fn f(n: i32) -> impl Display { if n > 0 { format("{}", f(n - 1)) } else { String.from("0") } }
+
+## E2084
+定数には値が必要です。値を省けるのはトレイトの中で宣言した関連定数だけで、その値は各実装で定めます（§8.4.1）。
+誤り：
+    const LIMIT: u32
+正しい：
+    const LIMIT: u32 = 10
+    trait Shape { const SIDES: u32 }

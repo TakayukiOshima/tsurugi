@@ -1,6 +1,6 @@
 resolve-duplicate = 名前 `{ $name }` が重複して定義されています
     .previous = `{ $name }` は既にここで定義されています
-resolve-bad-trait-item = トレイトには関数と関連型だけを書けます
+resolve-bad-trait-item = トレイトには関数・関連型・関連定数だけを書けます
 resolve-bad-impl-item = impl には関数・関連型・定数だけを書けます
 resolve-unresolved-import = インポート `{ $path }` を解決できません
     .label = `{ $name }` が見つかりません
@@ -37,3 +37,6 @@ resolve-cfg-operator = `@cfg` の演算子 `{ $name }` は使えません（`not
 resolve-cfg-expected = `@cfg` には `os = "windows"` のような述語を書きます
 resolve-cfg-arity = `@cfg` には述語を1つだけ書きます。複数の条件は `all(…)` か `any(…)` でまとめます
 resolve-unknown-attr = 未知の属性 `@{ $name }` は無視されます
+
+# トレイトの関連定数（§8.4.1）
+resolve-const-without-value = 定数 `{ $name }` には値が必要です。値を省けるのはトレイトの中で宣言した定数だけです

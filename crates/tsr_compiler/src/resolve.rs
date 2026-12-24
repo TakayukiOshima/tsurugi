@@ -218,6 +218,15 @@ impl Tcx {
                                 let ad = self.mk_def(DefKind::AssocTy, &a.name, Some(d), m, ti, DefAst::TypeAlias(a.clone()), pkg);
                                 data.assoc_tys.push((a.name.name.clone(), ad));
                             }
+                            // 関連定数（§8.4.1）。値は既定値
+                            ItemKind::Const(c) => {
+                                let cd = self.mk_def(DefKind::Const, &c.name, Some(d), m, ti, DefAst::Const(c.clone()), pkg);
+                                self.defs[cd.0 as usize].is_pub = true;
+                                if data.consts.iter().any(|(n, _)| *n == c.name.name) {
+                                    self.emit(Diagnostic::error("E1002", "resolve-duplicate").arg("name", &c.name.name).span(c.name.span));
+                                }
+                                data.consts.push((c.name.name.clone(), cd));
+                            }
                             _ => self.emit(Diagnostic::error("E1003", "resolve-bad-trait-item").span(ti.span)),
                         }
                     }
@@ -246,9 +255,17 @@ impl Tcx {
                                 let ad = self.mk_def(DefKind::AssocTy, &a.name, Some(d), m, ii, DefAst::TypeAlias(a.clone()), pkg);
                                 items.insert(a.name.name.clone(), ad);
                             }
-                            ItemKind::Const(c) if i.trait_.is_none() => {
+                            ItemKind::Const(c) => {
                                 let cd = self.mk_def(DefKind::Const, &c.name, Some(d), m, ii, DefAst::Const(c.clone()), pkg);
-                                items.insert(c.name.name.clone(), cd);
+                                if i.trait_.is_some() {
+                                    self.defs[cd.0 as usize].is_pub = true;
+                                }
+                                if !c.has_value {
+                                    self.emit(Diagnostic::error("E2084", "resolve-const-without-value").arg("name", &c.name.name).span(c.name.span));
+                                }
+                                if items.insert(c.name.name.clone(), cd).is_some() {
+                                    self.emit(Diagnostic::error("E1002", "resolve-duplicate").arg("name", &c.name.name).span(c.name.span));
+                                }
                             }
                             _ => self.emit(Diagnostic::error("E1003", "resolve-bad-impl-item").span(ii.span)),
                         }
@@ -272,6 +289,9 @@ impl Tcx {
                 }
                 ItemKind::Const(c) => {
                     let d = self.mk_def(DefKind::Const, &c.name, None, m, item, DefAst::Const(c.clone()), pkg);
+                    if !c.has_value {
+                        self.emit(Diagnostic::error("E2084", "resolve-const-without-value").arg("name", &c.name.name).span(c.name.span));
+                    }
                     self.define(m, Ns::Value, &c.name.name, Res::Def(d), item.is_pub, c.name.span);
                 }
                 ItemKind::Static(c) => {

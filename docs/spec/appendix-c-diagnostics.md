@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：160 コード、188 種類のメッセージ。
+収録数：161 コード、190 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -33,7 +33,7 @@
 | E1001 | インポート `{ $path }` を解決できません | unresolved import `{ $path }` | ✓ |
 | E1002 | 名前 `{ $name }` が重複して定義されています | the name `{ $name }` is defined multiple times |  |
 | E1003 | impl には関数・関連型・定数だけを書けます | only functions, associated types and constants can appear in an impl |  |
-| E1003 | トレイトには関数と関連型だけを書けます | only functions and associated types can appear in a trait |  |
+| E1003 | トレイトには関数・関連型・関連定数だけを書けます | only functions, associated types and associated constants can appear in a trait |  |
 | E1004 | パスの形式が正しくありません | invalid path |  |
 | E1005 | モジュール間の循環インポートがあります: { $cycle } | circular import between modules: { $cycle } | ✓ |
 | E1006 | `Self` は `impl` または `trait` の内側でのみ使えます | `Self` can only be used inside an `impl` or `trait` |  |
@@ -98,6 +98,7 @@
 | E2032 | ここでは `impl { $trait } for { $ty }` を書けません | `impl { $trait } for { $ty }` is not allowed here |  |
 | E2033 | トレイト `{ $trait }` の実装に `{ $name }` がありません | missing `{ $name }` in implementation of trait `{ $trait }` |  |
 | E2034 | `{ $name }` はトレイト `{ $trait }` のメンバーではありません | `{ $name }` is not a member of trait `{ $trait }` |  |
+| E2035 | 関連定数 `{ $name }` の型がトレイトと違います: `{ $expected }` が必要ですが `{ $found }` です | the type of the associated constant `{ $name }` differs from the trait: expected `{ $expected }`, found `{ $found }` |  |
 | E2035 | メソッド `{ $name }` のシグネチャがトレイトの宣言と一致しません | method `{ $name }` has a signature incompatible with the trait |  |
 | E2036 | `{ $ty }` にメソッド `{ $name }` がありません | no method named `{ $name }` found for `{ $ty }` |  |
 | E2037 | フィールド `{ $name }` が複数回指定されています | field `{ $name }` specified more than once |  |
@@ -155,6 +156,7 @@
 | E2082 | `impl` にはトレイトを1つ以上書いてください | `impl` needs at least one trait | ✓ |
 | E2082 | `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます | `impl Trait` is only allowed in the parameter and return types of functions and inherent methods | ✓ |
 | E2083 | `impl Trait` の中身の型を推論できません。関数が自分自身を呼んだ結果を返しています | cannot infer the type hidden behind `impl Trait`: the function returns the result of calling itself | ✓ |
+| E2084 | 定数 `{ $name }` には値が必要です。値を省けるのはトレイトの中で宣言した定数だけです | the constant `{ $name }` needs a value; only a constant declared in a trait may omit it | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

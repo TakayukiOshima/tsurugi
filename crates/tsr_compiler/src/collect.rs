@@ -927,6 +927,7 @@ impl Tcx {
             self.check_object_safety(tr, sp);
         }
         self.compute_specialization();
+        self.fill_impl_const_tys();
         self.check_impls();
         self.check_attr_names();
         for (k, v) in self.lang.clone() {
@@ -1572,6 +1573,28 @@ impl Tcx {
         }
     }
 
+    /// トレイトの実装の関連定数で型を省いたものは、トレイトの宣言の型にする（§8.4.1）
+    fn fill_impl_const_tys(&mut self) {
+        let mut fill = vec![];
+        for (imp, id) in &self.impls {
+            let Some(tr) = &id.trait_ref else { continue };
+            let Some(td) = self.traits.get(&tr.def) else { continue };
+            for (name, c) in &td.consts {
+                let Some(ic) = id.items.get(name) else { continue };
+                if self.def(*ic).kind != DefKind::Const || self.const_tys.contains_key(ic) {
+                    continue;
+                }
+                if let Some(t) = self.const_tys.get(c) {
+                    fill.push((*ic, subst(t, &tr.substs)));
+                }
+            }
+            let _ = imp;
+        }
+        for (ic, t) in fill {
+            self.const_tys.insert(ic, t);
+        }
+    }
+
     fn check_impls(&self) {
         // `default fn` はトレイトの impl の中にだけ書ける
         for (i, d) in self.defs.iter().enumerate() {
@@ -1748,6 +1771,39 @@ impl Tcx {
                         }
                     }
                 }
+                // 関連定数（§8.4.1）：既定値のないものは定義が必要。型はトレイトの宣言と同じ
+                for (name, c) in &td.consts {
+                    match id.items.get(name) {
+                        Some(ic) if self.def(*ic).kind == DefKind::Const => {
+                            if let (Some(it), Some(tt)) = (self.const_tys.get(ic), self.const_tys.get(c)) {
+                                let want = erase_regions(&subst(tt, &trait_ref.substs));
+                                let got = erase_regions(it);
+                                if want != got && !want.has_error() && !got.has_error() {
+                                    self.emit(
+                                        Diagnostic::error("E2035", "typeck-impl-const-ty-mismatch")
+                                            .arg("name", name)
+                                            .arg("expected", self.ty_str(&want))
+                                            .arg("found", self.ty_str(&got))
+                                            .span(self.def(*ic).span)
+                                            .label(self.def(*c).span, "typeck-impl-sig-mismatch.trait"),
+                                    );
+                                }
+                            }
+                        }
+                        _ if specializes => {}
+                        _ => {
+                            let has_default = matches!(&self.def(*c).ast, DefAst::Const(k) if k.has_value);
+                            if !has_default {
+                                self.emit(
+                                    Diagnostic::error("E2033", "typeck-missing-trait-item")
+                                        .arg("name", name)
+                                        .arg("trait", self.def_name(*tr))
+                                        .span(id.span),
+                                );
+                            }
+                        }
+                    }
+                }
                 for (name, _) in &td.assoc_tys {
                     if !id.assoc_tys.contains_key(name) && !specializes {
                         self.emit(
@@ -1759,7 +1815,7 @@ impl Tcx {
                     }
                 }
                 for (name, it) in &id.items {
-                    let known = td.methods.iter().any(|(n, _)| n == name) || td.assoc_tys.iter().any(|(n, _)| n == name);
+                    let known = td.methods.iter().any(|(n, _)| n == name) || td.assoc_tys.iter().any(|(n, _)| n == name) || td.consts.iter().any(|(n, _)| n == name);
                     if !known {
                         self.emit(
                             Diagnostic::error("E2034", "typeck-not-member-of-trait")

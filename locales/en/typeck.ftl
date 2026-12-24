@@ -118,6 +118,7 @@ typeck-dyn-multiple = `dyn` with more than one trait other than `Send` and `Shar
 typeck-dyn-lifetime = a trait object can have only one lifetime bound
 typeck-not-object-safe = the trait `{ $trait }` cannot be made into an object (`dyn { $trait }`)
 typeck-not-object-safe.assoc-type = it has the associated type `{ $name }`
+typeck-not-object-safe.assoc-const = it has the associated constant `{ $name }`
 typeck-not-object-safe.no-self = the method `{ $name }` has no `self` receiver; trait objects need `&self` or `&mut self`
 typeck-not-object-safe.self-by-value = the method `{ $name }` takes `self` by value; trait objects need `&self` or `&mut self`
 typeck-not-object-safe.generic = the method `{ $name }` has type parameters
@@ -161,3 +162,6 @@ typeck-opaque-recursive = cannot infer the type hidden behind `impl Trait`: the 
 typeck-opaque-recursive.note = return a concrete value on every path, or use `Box[dyn Trait]` for a recursive result
 typeck-opaque-unknown = cannot infer the type hidden behind `impl Trait` from the function body
 typeck-opaque-distinct = each `impl Trait` in a return type is a distinct type, even if the bounds are the same
+
+# トレイトの関連定数（§8.4.1）
+typeck-impl-const-ty-mismatch = the type of the associated constant `{ $name }` differs from the trait: expected `{ $expected }`, found `{ $found }`
