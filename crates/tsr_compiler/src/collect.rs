@@ -1148,7 +1148,7 @@ impl Tcx {
         match &def.ast {
             DefAst::Struct(s) => {
                 let (fields, ctor) = lower_fields(self, &s.data, false);
-                AdtDef { def: d, is_enum: false, is_union: s.is_union, variants: vec![VariantDef { def: d, name: def.name.clone(), fields, ctor }], repr_c }
+                AdtDef { def: d, is_enum: false, is_union: s.is_union, variants: vec![VariantDef { def: d, name: def.name.clone(), fields, ctor }], repr_c, discrs: None }
             }
             DefAst::Enum(e) => {
                 let mut variants = vec![];
@@ -1157,10 +1157,65 @@ impl Tcx {
                     let (fields, ctor) = lower_fields(self, &v.data, true);
                     variants.push(VariantDef { def: vd, name: v.name.name.clone(), fields, ctor });
                 }
-                AdtDef { def: d, is_enum: true, is_union: false, variants, repr_c }
+                let discrs = self.enum_discrs(e, repr_c);
+                AdtDef { def: d, is_enum: true, is_union: false, variants, repr_c, discrs }
             }
             _ => unreachable!(),
         }
+    }
+
+    /// 判別値の明示（§3.4.1）を検査して、各バリアントの値を求める。明示がひとつもなければ None
+    fn enum_discrs(&self, e: &ast::EnumDef, repr_c: bool) -> Option<Vec<i64>> {
+        let first = e.variants.iter().find_map(|v| v.discr.as_ref())?;
+        // フィールドを持つバリアントがあれば明示できない
+        if let Some(v) = e.variants.iter().find(|v| !matches!(v.data, ast::VariantData::Unit)) {
+            self.emit(Diagnostic::error("E2094", "typeck-discr-with-fields").arg("name", &e.name.name).arg("variant", &v.name.name).span(first.span).label(v.name.span, "typeck-discr-with-fields.label"));
+            return None;
+        }
+        let vals = match ast::enum_discriminants(&e.variants) {
+            Ok(v) => v,
+            Err((i, sp)) => {
+                let v = &e.variants[i];
+                if v.discr.is_some() {
+                    self.emit(Diagnostic::error("E2095", "typeck-discr-not-const").span(sp).note("typeck-discr-not-const.note"));
+                } else {
+                    self.emit(Diagnostic::error("E2095", "typeck-discr-overflow").arg("variant", &v.name.name).span(sp));
+                }
+                return None;
+            }
+        };
+        let mut ok = true;
+        let mut seen: HashMap<i64, usize> = HashMap::new();
+        for (i, x) in vals.iter().enumerate() {
+            if let Some(j) = seen.insert(*x, i) {
+                let (a, b) = (&e.variants[j], &e.variants[i]);
+                let sp = b.discr.as_ref().map_or(b.name.span, |d| d.span);
+                self.emit(
+                    Diagnostic::error("E2096", "typeck-discr-duplicate")
+                        .arg("value", x.to_string())
+                        .arg("a", &a.name.name)
+                        .arg("b", &b.name.name)
+                        .span(sp)
+                        .label(a.name.span, "typeck-discr-duplicate.previous"),
+                );
+                ok = false;
+            }
+            // @repr(C) の判別値は C の int（4 バイト）
+            if repr_c && i32::try_from(*x).is_err() {
+                let v = &e.variants[i];
+                let sp = v.discr.as_ref().map_or(v.name.span, |d| d.span);
+                self.emit(Diagnostic::error("E2097", "typeck-discr-repr-c").arg("value", x.to_string()).arg("variant", &v.name.name).span(sp));
+                ok = false;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        // 値が番号と同じ（0, 1, 2, …）なら、明示のない列挙型と同じに扱う
+        if vals.iter().enumerate().all(|(i, x)| *x == i as i64) {
+            return None;
+        }
+        Some(vals)
     }
 
     fn compute_fn_sig(&mut self, d: DefId) {

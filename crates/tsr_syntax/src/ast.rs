@@ -182,6 +182,52 @@ pub struct Variant {
     pub name: Ident,
     pub data: VariantData,
     pub span: Span,
+    /// 判別値の明示 `A = 式`（§3.4.1）
+    pub discr: Option<Expr>,
+}
+
+/// 判別値の式（整数リテラル・単項 `-`・`!`・算術とビット演算・括弧）を評価する（§3.4.1）。
+/// 評価できない部分式があればその位置を返す。値は i64 の範囲で計算し、はみ出せばその位置を返す
+pub fn eval_discr_expr(e: &Expr) -> Result<i64, Span> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int(v, _)) => i64::try_from(*v).map_err(|_| e.span),
+        ExprKind::Unary(UnOp::Neg, x) => eval_discr_expr(x)?.checked_neg().ok_or(e.span),
+        ExprKind::Unary(UnOp::Not, x) => Ok(!eval_discr_expr(x)?),
+        ExprKind::Binary(op, a, b) => {
+            let (x, y) = (eval_discr_expr(a)?, eval_discr_expr(b)?);
+            let r = match op {
+                BinOp::Add => x.checked_add(y),
+                BinOp::Sub => x.checked_sub(y),
+                BinOp::Mul => x.checked_mul(y),
+                BinOp::Div => x.checked_div(y),
+                BinOp::Rem => x.checked_rem(y),
+                BinOp::BitAnd => Some(x & y),
+                BinOp::BitOr => Some(x | y),
+                BinOp::BitXor => Some(x ^ y),
+                BinOp::Shl => u32::try_from(y).ok().and_then(|s| x.checked_shl(s)),
+                BinOp::Shr => u32::try_from(y).ok().and_then(|s| x.checked_shr(s)),
+                _ => None,
+            };
+            r.ok_or(e.span)
+        }
+        _ => Err(e.span),
+    }
+}
+
+/// 列挙型のバリアントの判別値。明示がなければ前のバリアントの値 + 1（最初は 0）。
+/// 誤り（評価できない式、i64 のあふれ）があれば、そのバリアントの位置と式の位置
+pub fn enum_discriminants(vs: &[Variant]) -> Result<Vec<i64>, (usize, Span)> {
+    let mut out = Vec::with_capacity(vs.len());
+    let mut next: Option<i64> = Some(0);
+    for (i, v) in vs.iter().enumerate() {
+        let d = match &v.discr {
+            Some(e) => eval_discr_expr(e).map_err(|sp| (i, sp))?,
+            None => next.ok_or((i, v.name.span))?,
+        };
+        out.push(d);
+        next = d.checked_add(1);
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]

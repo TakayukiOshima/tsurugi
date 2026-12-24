@@ -1,0 +1,10 @@
+// 判別値の明示の誤り（§3.4.1）
+enum A { X = 1, Y(i32) }
+const K: i64 = 3
+enum B { X = K }
+enum C { X = 5, Y = 4, Z }
+enum D { X = 9223372036854775807, Y }
+@repr(C)
+enum F { X = 4294967296 }
+enum G { X = 1 / 0 }
+fn main() {}

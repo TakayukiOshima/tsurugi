@@ -26,3 +26,7 @@ fpr 32178
 cb_m2 1 10
 tup 1.5 7
 scale 2 -2
+color Red 1 Green
+color Green 2 Blue
+color Blue 4 Black
+color Black -1 Red

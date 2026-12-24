@@ -223,7 +223,26 @@ impl LayoutCx {
                     }
                 }
                 // @repr(C) の列挙型の判別値は C の enum と同じく int（4 バイト）
-                let tag = if a.repr_c || nv > 65536 { Prim::I32 } else if nv <= 256 { Prim::I8 } else { Prim::I16 };
+                let tag = if let Some(ds) = &a.discrs {
+                    // 判別値を明示した列挙型（§3.4.1）：値の範囲が収まる最小の整数
+                    let (lo, hi) = (*ds.iter().min().unwrap(), *ds.iter().max().unwrap());
+                    let fits = |bits: u32| if lo < 0 { lo >= -(1i64 << (bits - 1)) && hi < (1i64 << (bits - 1)) } else { (hi as u64) < (1u64 << bits) };
+                    if a.repr_c || (!fits(16) && fits(32)) {
+                        Prim::I32
+                    } else if fits(8) {
+                        Prim::I8
+                    } else if fits(16) {
+                        Prim::I16
+                    } else {
+                        Prim::I64
+                    }
+                } else if a.repr_c || nv > 65536 {
+                    Prim::I32
+                } else if nv <= 256 {
+                    Prim::I8
+                } else {
+                    Prim::I16
+                };
                 let mut max_size = 0u64;
                 let mut align = tag.size();
                 let mut vs = vec![];
@@ -233,6 +252,7 @@ impl LayoutCx {
                     let mut all = vec![Ty::int(match tag {
                         Prim::I8 => IntTy::U8,
                         Prim::I16 => IntTy::U16,
+                        Prim::I64 => IntTy::U64,
                         _ => IntTy::U32,
                     })];
                     all.extend(tys.iter().cloned());

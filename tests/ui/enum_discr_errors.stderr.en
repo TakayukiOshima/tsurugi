@@ -1,0 +1,47 @@
+error[E2094]: the enum `A` cannot give explicit discriminants because its variant `Y` has fields
+ --> enum_discr_errors.tsr:2:14
+  |
+2 | enum A { X = 1, Y(i32) }
+  |              ^ 
+  |                 - this variant has fields
+  |
+
+error[E2095]: a discriminant must be an integer constant expression (integer literals, `-`, `!`, arithmetic and bit operators, parentheses)
+ --> enum_discr_errors.tsr:4:14
+  |
+4 | enum B { X = K }
+  |              ^ 
+  |
+  = note: names of constants cannot be used here; the value must also fit in `i64`
+
+error[E2096]: the discriminant `5` of `Z` is already used by `X`
+ --> enum_discr_errors.tsr:5:24
+  |
+5 | enum C { X = 5, Y = 4, Z }
+  |                        ^ 
+  |          - `X` has this value
+  |
+
+error[E2095]: the discriminant of `Y` (the previous value + 1) does not fit in `i64`
+ --> enum_discr_errors.tsr:6:35
+  |
+6 | enum D { X = 9223372036854775807, Y }
+  |                                   ^ 
+  |
+
+error[E2097]: the discriminant `4294967296` of `X` does not fit in a C `int`, which `@repr(C)` enums use
+ --> enum_discr_errors.tsr:8:14
+  |
+8 | enum F { X = 4294967296 }
+  |              ^^^^^^^^^^ 
+  |
+
+error[E2095]: a discriminant must be an integer constant expression (integer literals, `-`, `!`, arithmetic and bit operators, parentheses)
+ --> enum_discr_errors.tsr:9:14
+  |
+9 | enum G { X = 1 / 0 }
+  |              ^^^^^ 
+  |
+  = note: names of constants cannot be used here; the value must also fit in `i64`
+
+aborting due to 6 previous error(s)

@@ -51,7 +51,7 @@ TupleFields = "(" [ [ "pub" ] Type { "," [ "pub" ] Type } [ "," ] ] ")" ;
 FieldSep    = "," | NL ;
 
 EnumDef     = "enum" Ident [ Generics ] [ WhereClause ] "{" { FieldSep } [ Variant { FieldSep Variant } ] { FieldSep } "}" ;
-Variant     = Ident [ TupleFields | NamedFields ] ;
+Variant     = Ident [ TupleFields | NamedFields ] [ "=" Expr ] ;   (* 判別値の明示は §3.4.1 *)
 
 TraitDef    = "trait" Ident [ Generics ] [ ":" Bounds ] [ WhereClause ] AssocItems ;
 ImplDef     = "impl" [ Generics ] [ TypePath "for" ] Type [ WhereClause ] AssocItems ;
