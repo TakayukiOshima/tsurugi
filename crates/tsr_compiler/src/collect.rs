@@ -1056,6 +1056,42 @@ impl Tcx {
                 self.generics.insert(d, g);
             }
         }
+        // 1.5 impl ヘッダで省略したライフタイム（`impl Add[&str] for T`、`impl Display for View['_]`、`impl View`）は、
+        // それぞれ impl の匿名のライフタイム引数にする（§8.4）。メソッドなど impl の中の項目の引数の番号はその分ずらす
+        for i in 0..n {
+            let d = DefId(i as u32);
+            if self.def(d).kind != DefKind::Impl {
+                continue;
+            }
+            let DefAst::Impl(ast) = self.def(d).ast.clone() else { continue };
+            let k = self.count_impl_header_elisions(d, &ast);
+            if k == 0 {
+                continue;
+            }
+            let g = self.generics.entry(d).or_default();
+            let base = g.count() as u32;
+            for j in 0..k {
+                g.params.push(GenericParamDef {
+                    name: format!("'_{}", j),
+                    index: base + j,
+                    kind: GenericParamKind::Lifetime,
+                    span: ast.self_ty.span,
+                    synthetic: true,
+                    infer_from_body: false,
+                });
+            }
+            let children: Vec<DefId> = (0..n).map(|c| DefId(c as u32)).filter(|c| self.def(*c).parent == Some(d)).collect();
+            for c in children {
+                if let Some(cg) = self.generics.get_mut(&c) {
+                    if cg.parent == Some(d) {
+                        cg.parent_count += k as usize;
+                        for p in cg.params.iter_mut() {
+                            p.index += k;
+                        }
+                    }
+                }
+            }
+        }
         // 2. impl ヘッダ（Self 型とトレイト）
         for i in 0..n {
             let d = DefId(i as u32);
@@ -1064,9 +1100,17 @@ impl Tcx {
             }
             let DefAst::Impl(ast) = self.def(d).ast.clone() else { continue };
             let scope = self.scope_for(d);
-            let self_ty = self.lower_ty(&scope, &ast.self_ty, &mut Elided::Forbid, &mut Holes::Forbid);
+            // 省略したライフタイムは、1.5 で加えた匿名のライフタイム引数を現れた順に当てる
+            let synth: Vec<u32> = self.generics.get(&d).map(|g| g.params.iter().filter(|p| p.synthetic && matches!(p.kind, GenericParamKind::Lifetime)).map(|p| p.index).collect()).unwrap_or_default();
+            let next = std::cell::Cell::new(0usize);
+            let mut mk = |_: Span| -> Region {
+                let j = next.get();
+                next.set(j + 1);
+                synth.get(j).map(|i| Region::Early(*i)).unwrap_or(Region::Erased)
+            };
+            let self_ty = self.lower_ty(&scope, &ast.self_ty, &mut Elided::Synth(&mut mk), &mut Holes::Forbid);
             let trait_ref = ast.trait_.as_ref().and_then(|tp| {
-                self.lower_trait_path(&scope, tp, self_ty.clone(), &mut Elided::Forbid, &mut Holes::Forbid)
+                self.lower_trait_path(&scope, tp, self_ty.clone(), &mut Elided::Synth(&mut mk), &mut Holes::Forbid)
             });
             // impl ヘッダのトレイトオブジェクト（`impl Fn for Box[dyn Fn…]` など）は、どの生存期間のものにも当てはまる
             let self_ty = dyn_any_lifetime(&self_ty);
@@ -1286,6 +1330,23 @@ impl Tcx {
             idx += 1;
         }
         Some(g)
+    }
+
+    /// impl ヘッダ（Self 型とトレイト）で省略したライフタイムの数。診断は出さない（2. で下ろすときに出す）
+    fn count_impl_header_elisions(&self, d: DefId, ast: &ast::ImplDef) -> u32 {
+        let before = self.diags.len();
+        let scope = self.scope_for(d);
+        let n = std::cell::Cell::new(0u32);
+        let mut mk = |_: Span| -> Region {
+            n.set(n.get() + 1);
+            Region::Erased
+        };
+        let self_ty = self.lower_ty(&scope, &ast.self_ty, &mut Elided::Synth(&mut mk), &mut Holes::Forbid);
+        if let Some(tp) = &ast.trait_ {
+            let _ = self.lower_trait_path(&scope, tp, self_ty, &mut Elided::Synth(&mut mk), &mut Holes::Forbid);
+        }
+        self.diags.truncate(before);
+        n.get()
     }
 
     fn generics_count_raw(&self, d: DefId) -> usize {

@@ -1,0 +1,14 @@
+// expect: error E3003
+// §7.7 条項 6：省略したライフタイムも借用検査の対象（借用元より長く使えない）
+struct View['a] { s: &'a str }
+impl View {
+    fn head(&self) -> &str { self.s }
+}
+fn main() {
+    let h = {
+        let owned = String.from("hello")
+        let v = View { s: owned.as_str() }
+        v.head()
+    }
+    println("{}", h)
+}

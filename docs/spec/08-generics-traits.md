@@ -395,7 +395,7 @@ fn main() {
 }
 ```
 
-> **[v0.1 実装]** impl の見出しでライフタイムは省略できない。参照を右辺に取る実装は `impl['a] Add[&'a str] for Text` のように書く。
+impl の見出しで省略したライフタイムは §7.7 条項 6 に従う（`impl Add[&str] for Text` は `impl['a] Add[&'a str] for Text` と同じ）。
 
 > **[v0.1 実装]** `Eq` と `Ord` は Rust の `PartialEq`/`Eq`・`PartialOrd`/`Ord` を区別せず、それぞれ1つのトレイトである。異なる型どうしの比較（`String == &str` など）は、トレイトの型引数ではなく、両辺の参照外しでそろえて行う（§5.4.3）。そろわない型の組（`Option[String] == Option[&str]` など）は比較できない。
 
