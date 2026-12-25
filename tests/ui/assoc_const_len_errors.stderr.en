@@ -1,0 +1,22 @@
+error[E4005]: array length must be a compile-time constant (an integer literal, a `const`, a `comptime` parameter, or an associated constant `T.N` of a trait bound)
+ --> assoc_const_len_errors.tsr:6:28
+  |
+6 | fn unknown[T: Block]() -> [T.M]u8 { loop {} }
+  |                            ^^^ 
+  |
+
+error[E2001]: mismatched types: expected `[U.N]u8`, found `[T.N]u8`
+ --> assoc_const_len_errors.tsr:7:52
+  |
+7 | fn conv[T: Block, U: Block](x: [T.N]u8) -> [U.N]u8 { x }
+  |                                                    ^^^^^ expected `[U.N]u8`
+  |
+
+error[E2001]: mismatched types: expected `[4]u8`, found `[6]u8`
+  --> assoc_const_len_errors.tsr:11:21
+   |
+11 |     let _x: [4]u8 = zeros[B]()
+   |                     ^^^^^^^^^^ expected `[4]u8`
+   |
+
+aborting due to 3 previous error(s)

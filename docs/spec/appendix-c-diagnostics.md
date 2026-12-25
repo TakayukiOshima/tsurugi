@@ -221,7 +221,7 @@
 | E4003 | `unsafe` のコードはコンパイル時には実行できません | `unsafe` code cannot run at compile time |  |
 | E4004 | { $what } の評価に失敗しました: { $detail } | evaluation of { $what } failed: { $detail } | ✓ |
 | E4004 | { $what } の評価中にパニックしました: { $detail } | evaluation of { $what } panicked: { $detail } | ✓ |
-| E4005 | 配列の長さはコンパイル時定数（整数リテラル・`const`・`comptime` 引数）である必要があります | array length must be a compile-time constant (an integer literal, a `const`, or a `comptime` parameter) |  |
+| E4005 | 配列の長さはコンパイル時定数（整数リテラル・`const`・`comptime` 引数・境界のトレイトの関連定数 `T.N`）である必要があります | array length must be a compile-time constant (an integer literal, a `const`, a `comptime` parameter, or an associated constant `T.N` of a trait bound) |  |
 | E4006 | `comptime` ブロックの中では `return` を使えません | `return` is not allowed inside a `comptime` block |  |
 
 ## unsafe・FFI（E5xxx）

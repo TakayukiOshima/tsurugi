@@ -1,0 +1,9 @@
+// expect: error E2001
+// §8.4.1：具体的な型の関連定数は値になり、違う長さと一致しない
+trait Block { const N: usize }
+struct B
+impl Block for B { const N: usize = 6 }
+fn zeros[T: Block]() -> [T.N]u8 { [0; T.N] }
+fn main() {
+    let _x: [4]u8 = zeros[B]()
+}

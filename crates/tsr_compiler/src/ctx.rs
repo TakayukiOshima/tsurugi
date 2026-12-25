@@ -471,6 +471,8 @@ pub struct Tcx {
     /// 単相化した本体（クロージャ呼出しを具体的な呼出しに置き換えたもの）
     pub mono_bodies: RefCell<HashMap<crate::mono::Instance, Rc<crate::mir::Body>>>,
     pub const_values: RefCell<HashMap<(DefId, Substs), Result<crate::interp::ConstValue, ()>>>,
+    /// 長さに使う関連定数 `A.N` の値（長さの式）の表（§8.4.1）
+    pub assoc_len_cache: RefCell<HashMap<(DefId, Substs), Option<Const>>>,
     pub comptime_blocks: RefCell<HashMap<(DefId, u32, Substs), Result<crate::interp::ConstValue, ()>>>,
     /// 関数ごとの unsafe ブロックの位置（tsr audit）
     pub unsafe_sites: RefCell<Vec<(DefId, Span)>>,
@@ -522,6 +524,7 @@ impl Tcx {
             closure_sigs: RefCell::new(HashMap::new()),
             mono_bodies: RefCell::new(HashMap::new()),
             const_values: RefCell::new(HashMap::new()),
+            assoc_len_cache: RefCell::new(HashMap::new()),
             comptime_blocks: RefCell::new(HashMap::new()),
             unsafe_sites: RefCell::new(vec![]),
             dyn_checks: RefCell::new(vec![]),

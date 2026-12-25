@@ -1,0 +1,5 @@
+// expect: error E4005
+// §8.4.1：境界のない型引数の関連定数は長さにできない
+trait Block { const N: usize }
+fn g[T]() -> [T.N]u8 { loop {} }
+fn main() {}

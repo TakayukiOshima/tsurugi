@@ -1,0 +1,22 @@
+error[E4005]: 配列の長さはコンパイル時定数（整数リテラル・`const`・`comptime` 引数・境界のトレイトの関連定数 `T.N`）である必要があります
+ --> assoc_const_len_errors.tsr:6:28
+  |
+6 | fn unknown[T: Block]() -> [T.M]u8 { loop {} }
+  |                            ^^^ 
+  |
+
+error[E2001]: 型が一致しません: `[U.N]u8` が必要ですが `[T.N]u8` です
+ --> assoc_const_len_errors.tsr:7:52
+  |
+7 | fn conv[T: Block, U: Block](x: [T.N]u8) -> [U.N]u8 { x }
+  |                                                    ^^^^^ `[U.N]u8` が必要です
+  |
+
+error[E2001]: 型が一致しません: `[4]u8` が必要ですが `[6]u8` です
+  --> assoc_const_len_errors.tsr:11:21
+   |
+11 |     let _x: [4]u8 = zeros[B]()
+   |                     ^^^^^^^^^^ `[4]u8` が必要です
+   |
+
+3 件のエラーのためコンパイルを中止しました

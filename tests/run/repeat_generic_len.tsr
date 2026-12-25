@@ -1,0 +1,11 @@
+// 長さが comptime 引数の [v; N] は単相化した長さで作る（§4）
+fn fill[comptime N: usize](v: u8) -> [N]u8 { [v; N] }
+fn twice[comptime N: usize](v: i64) -> [N * 2]i64 { [v; N * 2] }
+fn strs[comptime N: usize]() -> [N]String { std.array.from_fn(|i| format("s{}", i)) }
+fn main() {
+    println("{:?}", fill[3](7))
+    println("{:?}", fill[12](1))
+    println("{:?}", twice[5](-2))
+    let a: [0]u8 = fill(9)
+    println("{:?} {:?}", a, strs[2]())
+}

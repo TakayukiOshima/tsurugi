@@ -1,0 +1,12 @@
+// expect: error E2035
+// §8.4.1：トレイトの -> [Self.N]u8 に対して、実装の値と違う長さを返す
+trait Block {
+    const N: usize
+    fn fill(&self) -> [Self.N]u8
+}
+struct A
+impl Block for A {
+    const N: usize = 4
+    fn fill(&self) -> [5]u8 { [1; 5] }
+}
+fn main() {}

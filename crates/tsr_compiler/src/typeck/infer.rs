@@ -141,7 +141,12 @@ impl InferTables {
                 self.super_fold_ty(&s)
             }
             fn fold_const(&mut self, c: &Const) -> Const {
-                self.0.deep_const(c)
+                let c = self.0.deep_const(c);
+                // 関連定数 `T.N` の代入の中の推論変数
+                if c.any_leaf(&|x| matches!(x, Const::Assoc(..))) {
+                    return self.super_fold_const(&c);
+                }
+                c
             }
         }
         if !t.has_infer() && !has_const_infer(t) {
@@ -308,10 +313,18 @@ impl InferTables {
         use Const::*;
         let a = a.clone();
         let b = b.clone();
-        let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Infer(_)));
+        let has_infer = |c: &Const| c.has_infer_deep();
         match (&a, &b) {
             _ if a == b => Ok(()),
             (Error, _) | (_, Error) => Ok(()),
+            // 同じ関連定数どうし：代入を単一化する
+            (Assoc(d1, s1, _), Assoc(d2, s2, _)) if d1 == d2 => {
+                if a.has_infer_deep() || b.has_infer_deep() {
+                    let (s1, s2) = (s1.clone(), s2.clone());
+                    return self.unify_substs(&s1, &s2);
+                }
+                Err(UnifyError::Mismatch)
+            }
             // 出現検査：?v = ?v + 1 のような等式は後回しにする
             (Infer(v), _) | (_, Infer(v)) if { let o = if matches!(a, Infer(_)) { &b } else { &a }; o.any_leaf(&|x| *x == Infer(*v)) } => {
                 self.pending_consts.push((a.clone(), b.clone(), None));

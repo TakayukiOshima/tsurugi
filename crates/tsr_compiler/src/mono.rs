@@ -56,6 +56,7 @@ impl Tcx {
             .iter()
             .map(|a| match a {
                 GenericArg::Ty(t) => GenericArg::Ty(self.normalize_concrete(t)),
+                GenericArg::Const(c) => GenericArg::Const(self.normalize_concrete_const(c)),
                 x => x.clone(),
             })
             .collect::<Vec<_>>()
@@ -587,6 +588,7 @@ pub fn norm_substs(tcx: &Tcx, s: &Substs) -> Substs {
     s.iter()
         .map(|a| match a {
             GenericArg::Ty(t) => GenericArg::Ty(tcx.normalize_concrete(t)),
+            GenericArg::Const(c) => GenericArg::Const(tcx.normalize_concrete_const(c)),
             x => x.clone(),
         })
         .collect::<Vec<_>>()

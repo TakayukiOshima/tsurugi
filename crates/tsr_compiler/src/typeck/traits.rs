@@ -909,11 +909,35 @@ impl Tcx {
                 }
                 t
             }
+            // 長さの関連定数 `[A.N]u8`：Self が決まっていれば実装の値にする（§8.4.1）
+            fn fold_const(&mut self, c: &Const) -> Const {
+                let c = self.super_fold_const(c);
+                c.map_leaves(&mut |x| match x {
+                    Const::Assoc(d, s, _) => {
+                        let s: Substs = s
+                            .iter()
+                            .map(|a| match a {
+                                GenericArg::Ty(t) => GenericArg::Ty(self.inf.resolve(t)),
+                                GenericArg::Const(c) => GenericArg::Const(self.inf.deep_const(c)),
+                                x => x.clone(),
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        self.tcx.eval_assoc_len(*d, &s, 0).unwrap_or_else(|| x.clone())
+                    }
+                    x => x.clone(),
+                })
+            }
         }
         let mut has_proj = false;
         t.walk(&mut |x| {
             if matches!(x.kind(), TyKind::Projection(..)) {
                 has_proj = true
+            }
+            if let TyKind::Array(_, c) = x.kind() {
+                if c.any_leaf(&|l| matches!(l, Const::Assoc(..))) {
+                    has_proj = true
+                }
             }
         });
         if !has_proj {
@@ -982,6 +1006,17 @@ impl Tcx {
     }
 
     /// 具体型の関連型を正規化する（単相化後）。不透明な型は中身の型にする（§8.13）
+    /// 単相化した長さの式（関連定数 `A.N` を含む。§8.4.1）を値にする
+    pub fn normalize_concrete_const(&self, c: &Const) -> Const {
+        if !c.any_leaf(&|x| matches!(x, Const::Assoc(..))) {
+            return c.clone();
+        }
+        match self.normalize_concrete(&Ty::new(TyKind::Array(Ty::unit(), c.clone()))).kind() {
+            TyKind::Array(_, c) => c.clone(),
+            _ => c.clone(),
+        }
+    }
+
     pub fn normalize_concrete(&self, t: &Ty) -> Ty {
         let t = self.reveal_opaques(t);
         let mut inf = InferTables::default();

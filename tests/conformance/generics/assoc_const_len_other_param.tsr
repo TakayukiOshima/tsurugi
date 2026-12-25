@@ -1,0 +1,5 @@
+// expect: error E2001
+// §8.4.1：[T.N]u8 と [U.N]u8 は別の型
+trait Block { const N: usize }
+fn conv[T: Block, U: Block](x: [T.N]u8) -> [U.N]u8 { x }
+fn main() {}
