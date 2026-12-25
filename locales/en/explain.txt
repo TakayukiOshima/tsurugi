@@ -184,13 +184,14 @@ by monomorphization, so implementations cannot be told apart by lifetimes alone 
 `default fn` is only allowed inside a trait implementation, not in an inherent impl, a trait declaration or a free function.
 
 ## E2082
-`impl Trait` is only allowed in the parameter and return types of free functions and inherent methods (§8.13). In a parameter it
-is an anonymous generic parameter; in a return type it is an opaque type whose hidden type is inferred from the body. Elsewhere
-(a `let` annotation, a field, a trait method, a closure parameter) use a generic parameter or `Box[dyn Trait]`.
+`impl Trait` is only allowed in the parameter and return types of free functions and inherent methods, and in the return types of
+trait methods (declarations and implementations) (§8.13). In a parameter it is an anonymous generic parameter; in a return type it is
+an opaque type whose hidden type is inferred from the body. Elsewhere (a `let` annotation, a field, a trait method parameter, a closure
+parameter) use a generic parameter or `Box[dyn Trait]`.
 Wrong:
-    trait Shape { fn parts(&self) -> impl Iterator[Item = i32] }
+    trait Sink { fn put(&mut self, x: impl Display) }
 Right:
-    trait Shape { fn parts(&self) -> Box[dyn Iterator[Item = i32]] }
+    trait Sink { fn put[T: Display](&mut self, x: T) }
 
 ## E2083
 The type hidden behind a returned `impl Trait` is inferred from the values the function returns. If every path returns the result
@@ -311,6 +312,15 @@ Right:
 
 ## E2097
 The discriminants of a `@repr(C)` enum must fit in a C `int` (`i32`) (§3.4.1, §11.5.4).
+
+## E2098
+When a trait method returns `impl Trait`, the return type of the implementing method (a concrete type, or the implementation's own
+`impl Trait`) must satisfy the trait's bounds (§8.13.1).
+Wrong:
+    trait C { fn items(&self) -> impl Iterator[Item = i32] }
+    impl C for S { fn items(&self) -> Vec[i32] { … } }
+Right:
+    impl C for S { fn items(&self) -> impl Iterator[Item = i32] { self.v.clone().into_iter() } }
 
 ## E5007
 Reading a union field (including taking a reference to it or a compound assignment) requires an `unsafe` block (§3.4a):

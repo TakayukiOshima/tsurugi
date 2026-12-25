@@ -460,6 +460,7 @@ fn main() {
 2. すべてのメソッドが `&self` か `&mut self` を受け取る（`self` を取らない関連関数、`self` を値で受け取るメソッドは不可）。
 3. メソッドが型引数を持たない（ライフタイム引数はよい）。
 4. メソッドの引数（`self` 以外）と戻り値の型に `Self` を使わない。
+5. メソッドの戻り値の型に `impl Trait` を使わない（中身の型が実装ごとに違うので、vtable で呼べない。§8.13.1）。
 
 **条項 8.10.4（メソッドの呼出しと drop）**
 
@@ -601,7 +602,7 @@ fn main() {
 
 ## 8.13 impl Trait
 
-型の位置に `impl Bounds` と書くと、境界だけを示した型を表す。書けるのは、自由関数と固有 impl のメソッドの引数と戻り値の型だけで、それ以外（`let` の型注釈、構造体のフィールド、トレイトの宣言と実装のメソッド、外部関数、クロージャの引数、関数ポインタ型・`dyn` の中など）は E2082。境界には、トレイトを1つ以上と、`Send`・`Share`、ライフタイムを `+` でつないで書ける（トレイトがなければ E2082）。
+型の位置に `impl Bounds` と書くと、境界だけを示した型を表す。書けるのは、自由関数と固有 impl のメソッドの引数と戻り値の型、トレイトのメソッド（宣言と実装）の戻り値の型（§8.13.1）だけで、それ以外（`let` の型注釈、構造体のフィールド、トレイトのメソッドの引数、外部関数、クロージャの引数、関数ポインタ型・`dyn` の中など）は E2082。境界には、トレイトを1つ以上と、`Send`・`Share`、ライフタイムを `+` でつないで書ける（トレイトがなければ E2082）。
 
 ```tsurugi
 fn total(xs: impl Iterator[Item = i32]) -> i32 { xs.sum() }
@@ -628,5 +629,32 @@ fn main() {
 7. 関数の側では、中身の型に現れる生存期間は、関数のどのライフタイム引数よりも短くないこと（局所変数の借用を中身に含めれば E3003）と、境界に書いたライフタイム（`Item = &'static i32` の `'static` など）より長いことを求める（E3020）。
 8. 単相化では不透明な型を中身の型に置き換えるので、実行時の表現と性能は中身の型を直接返したときと同じ（`Box[dyn Trait]` と違い、確保も間接呼出しもない）。
 
-> **[v0.1 実装]** 境界の中の関連型の束縛にさらに `impl Trait` を書くこと（`impl Iterator[Item = impl Display]`）、トレイトのメソッドの戻り値の `impl Trait` には未対応。
+### 8.13.1 トレイトのメソッドの戻り値
+
+```tsurugi
+trait Container {
+    fn items(&self) -> impl Iterator[Item = i32]
+    fn label(&self) -> impl Display { "container" }
+}
+struct Evens { n: i32 }
+impl Container for Evens {
+    fn items(&self) -> impl Iterator[Item = i32] { (0..self.n).filter(|x| x % 2 == 0) }
+}
+struct Fixed { v: Vec[i32] }
+impl Container for Fixed {
+    fn items(&self) -> std.vec.IntoIter[i32] { self.v.clone().into_iter() }
+}
+fn total[C: Container](c: &C) -> i32 { c.items().sum() }
+fn main() {
+    assert(total(&Evens { n: 7 }) == 12 && total(&Fixed { v: Vec.from([1, 2]) }) == 3)
+    assert(format("{}", Fixed { v: Vec.new() }.label()) == "container")
+}
+```
+1. トレイトのメソッドの宣言の戻り値の型に `impl Bounds` を書ける。不透明な型（§8.13 の 3〜8）で、そのメソッドとトレイトのすべての型引数（`Self` を含む）を引数に持つ。呼び出す側では、`Self` が型引数でも具体的な型でも、境界に書いたトレイトのメソッド・関連型だけが使える。
+2. 実装のメソッドは、トレイト側の `impl Bounds` の位置に、境界を満たす任意の型を書ける：実装自身の `impl Bounds`（中身の型は実装の本体から推論する）か、具体的な型（`std.vec.IntoIter[i32]` など）。その型がトレイト側の境界（関連型の束縛を含む）を満たさなければ E2098。`impl Bounds` 以外の部分はトレイト側と同じ形でなければならない（E2035）。
+3. 既定の本体を持つメソッドも `impl Bounds` を返せる。中身の型は既定の本体から推論し、上書きしない実装ではそれを使う。
+4. 単相化では、`Self` の実装（特殊化を含む）のメソッドの戻り値の型の同じ位置の型に置き換え、それが実装自身の不透明な型ならさらに中身の型にする。実行時の表現は中身の型を直接返したときと同じ。
+5. 戻り値の型に `impl Bounds` を持つメソッドがあるトレイトは `dyn` にできない（E2066、§8.10.3）。メソッドの引数の `impl Bounds` は書けない（E2082。型引数を使う）。
+
+> **[v0.1 実装]** 境界の中の関連型の束縛にさらに `impl Trait` を書くこと（`impl Iterator[Item = impl Display]`）には未対応。
 

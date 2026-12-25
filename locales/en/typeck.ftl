@@ -123,6 +123,7 @@ typeck-not-object-safe.no-self = the method `{ $name }` has no `self` receiver; 
 typeck-not-object-safe.self-by-value = the method `{ $name }` takes `self` by value; trait objects need `&self` or `&mut self`
 typeck-not-object-safe.generic = the method `{ $name }` has type parameters
 typeck-not-object-safe.uses-self = the method `{ $name }` uses `Self` in its parameters or return type
+typeck-not-object-safe.impl-trait = the method `{ $name }` returns `impl Trait`, whose hidden type differs for each implementation
 typeck-unsafe-impl-safe-trait = the trait `{ $trait }` is not unsafe; remove `unsafe` from this impl
 typeck-safe-impl-unsafe-trait = the trait `{ $trait }` is unsafe to implement; write `unsafe impl` and state why it is sound in a `// SAFETY:` comment
 typeck-unsafe-inherent-impl = an inherent impl cannot be `unsafe`
@@ -155,7 +156,7 @@ typeck-unused-must-use-reason = { $reason }
 typeck-unused-must-use-fix = use the value, or discard it explicitly with `let _ =`
 
 # impl Trait（§8.13）
-typeck-impl-trait-position = `impl Trait` is only allowed in the parameter and return types of functions and inherent methods
+typeck-impl-trait-position = `impl Trait` is only allowed in the parameter and return types of functions and inherent methods, and in the return types of trait methods
 typeck-impl-trait-position.note = use a generic parameter (`[T: Trait]`) or a trait object (`Box[dyn Trait]`) instead
 typeck-impl-trait-no-trait = `impl` needs at least one trait
 typeck-opaque-recursive = cannot infer the type hidden behind `impl Trait`: the function returns the result of calling itself
@@ -199,3 +200,5 @@ typeck-discr-overflow = the discriminant of `{ $variant }` (the previous value +
 typeck-discr-duplicate = the discriminant `{ $value }` of `{ $b }` is already used by `{ $a }`
     .previous = `{ $a }` has this value
 typeck-discr-repr-c = the discriminant `{ $value }` of `{ $variant }` does not fit in a C `int`, which `@repr(C)` enums use
+typeck-rpitit-bound = the return type `{ $ty }` of `{ $name }` does not satisfy the bounds of the trait's `impl Trait`
+    .trait = the trait method's return type requires these bounds

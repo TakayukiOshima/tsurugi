@@ -1,0 +1,49 @@
+error[E2098]: `items` の戻り値の型 `Vec[i32]` は、トレイトの `impl Trait` の境界を満たしません
+ --> rpitit_errors.tsr:8:8
+  |
+3 |     fn items(&self) -> impl Iterator[Item = i32]
+  |                        ------------------------- トレイトのメソッドの戻り値の型がこの境界を求めます
+...
+8 |     fn items(&self) -> Vec[i32] { Vec.new() }
+  |        ^^^^^ 
+  |
+
+error[E2035]: メソッド `pair` のシグネチャがトレイトの宣言と一致しません
+ --> rpitit_errors.tsr:9:8
+  |
+4 |     fn pair(&self) -> (impl Display, i32)
+  |        ---- トレイトの宣言はここです
+...
+9 |     fn pair(&self) -> i32 { 1 }
+  |        ^^^^ 
+  |
+
+error[E2098]: `items` の戻り値の型 `impl Iterator[Item = i64]` は、トレイトの `impl Trait` の境界を満たしません
+  --> rpitit_errors.tsr:13:8
+   |
+ 3 |     fn items(&self) -> impl Iterator[Item = i32]
+   |                        ------------------------- トレイトのメソッドの戻り値の型がこの境界を求めます
+...
+13 |     fn items(&self) -> impl Iterator[Item = i64] { 0..3i64 }
+   |        ^^^^^ 
+   |
+
+error[E2098]: `pair` の戻り値の型 `A` は、トレイトの `impl Trait` の境界を満たしません
+  --> rpitit_errors.tsr:14:8
+   |
+ 4 |     fn pair(&self) -> (impl Display, i32)
+   |                        ------------ トレイトのメソッドの戻り値の型がこの境界を求めます
+...
+14 |     fn pair(&self) -> (A, i32) { (A, 1) }
+   |        ^^^^ 
+   |
+
+error[E2066]: トレイト `Container` はトレイトオブジェクト（`dyn Container`）にできません
+  --> rpitit_errors.tsr:17:14
+   |
+17 |     let _d: &dyn Container = &A
+   |              ^^^^^^^^^^^^^ 
+   |
+  = 注記: メソッド `items` が `impl Trait` を返す（中身の型が実装ごとに違う）ためです
+
+5 件のエラーのためコンパイルを中止しました

@@ -42,6 +42,8 @@
 | §13.7 | a.. が型の最大値に達するとパニック | run/range_from_overflow |
 | §3.4.1 | 判別値の明示（as・match・derive(Ord, Hash)・@repr(C)・i64 の範囲・comptime・メモリ上の値） | run/enum_discriminants, conformance/items/discr_ok, ffi/struct_value（C の enum との受け渡し） |
 | §3.4.1 | 判別値の誤り（フィールドを持つ列挙型、定数式でない、あふれ、重複、@repr(C) の範囲） | conformance/items/discr_with_fields, conformance/items/discr_not_const, conformance/items/discr_implicit_overflow, conformance/items/discr_duplicate, conformance/items/discr_repr_c_range, ui/enum_discr_errors |
+| §8.13.1 | トレイトのメソッドの戻り値の impl Trait（既定の本体、具体的な型を返す実装、トレイトとメソッドの型引数、self の借用、組の中の位置） | run/rpitit, conformance/generics/rpitit_ok, conformance/generics/rpitit_borrows_self |
+| §8.13.1 | 誤り（境界を満たさない、関連型の束縛の違い、形の違い、dyn にできない、引数の位置） | conformance/generics/rpitit_bound_unmet, conformance/generics/rpitit_assoc_mismatch, conformance/generics/rpitit_shape_mismatch, conformance/generics/rpitit_not_object_safe, conformance/generics/impl_trait_in_trait, ui/rpitit_errors |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
 | §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |
 | §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |

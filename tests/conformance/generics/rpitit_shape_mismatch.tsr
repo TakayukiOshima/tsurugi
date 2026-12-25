@@ -1,0 +1,10 @@
+// expect: error E2035
+// impl Trait 以外の部分は、トレイト側と同じ形でなければならない（§8.13.1）
+trait Shape {
+    fn pair(&self) -> (impl Display, i32)
+}
+struct Sq
+impl Shape for Sq {
+    fn pair(&self) -> i32 { 1 }
+}
+fn main() {}

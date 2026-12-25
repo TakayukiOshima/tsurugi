@@ -1,0 +1,10 @@
+// expect: error E2098
+// 実装の戻り値の型はトレイト側の境界を満たさなければならない（§8.13.1）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+struct Sq
+impl Shape for Sq {
+    fn parts(&self) -> Vec[i32] { Vec.new() }
+}
+fn main() {}

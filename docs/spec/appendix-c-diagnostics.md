@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：176 コード、210 種類のメッセージ。
+収録数：177 コード、211 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -155,7 +155,7 @@
 | E2080 | 特殊化する実装は、ライフタイムで選び分けてはなりません | a specializing implementation must not be selected by lifetimes | ✓ |
 | E2081 | `default fn` はトレイトの実装の中にだけ書けます | `default fn` is only allowed inside a trait implementation | ✓ |
 | E2082 | `impl` にはトレイトを1つ以上書いてください | `impl` needs at least one trait | ✓ |
-| E2082 | `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます | `impl Trait` is only allowed in the parameter and return types of functions and inherent methods | ✓ |
+| E2082 | `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型、トレイトのメソッドの戻り値の型にだけ書けます | `impl Trait` is only allowed in the parameter and return types of functions and inherent methods, and in the return types of trait methods | ✓ |
 | E2083 | `impl Trait` の中身の型を推論できません。関数が自分自身を呼んだ結果を返しています | cannot infer the type hidden behind `impl Trait`: the function returns the result of calling itself | ✓ |
 | E2084 | 定数 `{ $name }` には値が必要です。値を省けるのはトレイトの中で宣言した定数だけです | the constant `{ $name }` needs a value; only a constant declared in a trait may omit it | ✓ |
 | E2085 | 型引数の既定値を書けるのは、トレイト・構造体・列挙型・型別名の宣言だけです | type parameter defaults can only be given in trait, struct, enum and type alias declarations | ✓ |
@@ -175,6 +175,7 @@
 | E2095 | `{ $variant }` の判別値（前の値 + 1）が `i64` に収まりません | the discriminant of `{ $variant }` (the previous value + 1) does not fit in `i64` | ✓ |
 | E2096 | `{ $b }` の判別値 `{ $value }` は `{ $a }` がすでに使っています | the discriminant `{ $value }` of `{ $b }` is already used by `{ $a }` | ✓ |
 | E2097 | `{ $variant }` の判別値 `{ $value }` は、`@repr(C)` の列挙型が使う C の `int` に収まりません | the discriminant `{ $value }` of `{ $variant }` does not fit in a C `int`, which `@repr(C)` enums use | ✓ |
+| E2098 | `{ $name }` の戻り値の型 `{ $ty }` は、トレイトの `impl Trait` の境界を満たしません | the return type `{ $ty }` of `{ $name }` does not satisfy the bounds of the trait's `impl Trait` | ✓ |
 
 ## 所有権・借用・初期化・ライフタイム（E3xxx）
 

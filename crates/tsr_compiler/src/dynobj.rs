@@ -243,6 +243,10 @@ impl Tcx {
                 if self.generics_of(*m).params.iter().any(|p| p.kind != GenericParamKind::Lifetime) {
                     return Some(("typeck-not-object-safe.generic", name.clone()));
                 }
+                // 戻り値の `impl Trait`（§8.13.1）：中身の型が実装ごとに違うので、vtable で呼べない
+                if self.has_own_opaque(&sig.output, *m) {
+                    return Some(("typeck-not-object-safe.impl-trait", name.clone()));
+                }
                 let mut uses_self = false;
                 for ty in sig.inputs.iter().skip(1).chain(std::iter::once(&sig.output)) {
                     ty.walk(&mut |x| uses_self |= matches!(x.kind(), TyKind::Param(0, _)));

@@ -1,0 +1,18 @@
+// トレイトのメソッドの戻り値の impl Trait の誤り（§8.13.1）
+trait Container {
+    fn items(&self) -> impl Iterator[Item = i32]
+    fn pair(&self) -> (impl Display, i32)
+}
+struct A
+impl Container for A {
+    fn items(&self) -> Vec[i32] { Vec.new() }
+    fn pair(&self) -> i32 { 1 }
+}
+struct B
+impl Container for B {
+    fn items(&self) -> impl Iterator[Item = i64] { 0..3i64 }
+    fn pair(&self) -> (A, i32) { (A, 1) }
+}
+fn main() {
+    let _d: &dyn Container = &A
+}

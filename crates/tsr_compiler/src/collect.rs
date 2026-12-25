@@ -1234,6 +1234,14 @@ impl Tcx {
                 },
                 None => true,
             };
+        // 戻り値の位置の `impl Trait` は、トレイトの宣言と実装のメソッドにも書ける（§8.13.1）
+        let ret_impl_ok = impl_trait_ok
+            || (f.abi.is_none()
+                && def.parent.is_some_and(|p| match self.def(p).kind {
+                    DefKind::Impl => true,
+                    DefKind::Trait => true,
+                    _ => false,
+                }));
         // 引数の位置の `impl Trait`：匿名の型引数（番号, 名前, 境界）
         let impl_args: RefCell<Vec<(u32, Rc<str>, Vec<ast::Path>)>> = RefCell::new(vec![]);
         let scope = self.scope_for(d);
@@ -1365,7 +1373,7 @@ impl Tcx {
                 };
                 let mut el = Elided::Synth(&mut out_mk);
                 let mut ret_impl = |scope: &TyScope, bounds: &[ast::Path], span: Span, el: &mut Elided| -> Ty {
-                    if !impl_trait_ok {
+                    if !ret_impl_ok {
                         self.emit(Diagnostic::error("E2082", "typeck-impl-trait-position").span(span).note("typeck-impl-trait-position.note"));
                         return Ty::error();
                     }
@@ -2159,6 +2167,27 @@ impl Tcx {
         }
         let env = self.param_env(imp_m);
         let mut inf = crate::typeck::infer::InferTables::default();
+        // 戻り値の `impl Trait`（§8.13.1）：トレイト側の不透明な型の位置は、実装の型（具体的な型か、
+        // 実装自身の `impl Trait`）が何であってもよい。その型がトレイト側の境界を満たすかを調べる
+        if self.has_own_opaque(&tsig.output, tr_m) {
+            self.check_rpitit_output(imp_m, tr_m, &isig.output, &tsig.output, &substs, &env);
+            for (a, b) in isig.inputs.iter().zip(&tsig.inputs) {
+                let expected = self.normalize(&mut inf, &env, &erase_regions(&subst(b, &substs)));
+                let got = self.normalize(&mut inf, &env, &erase_regions(a));
+                if expected != got && !expected.has_error() && !got.has_error() && !matches!(expected.kind(), TyKind::Projection(..)) {
+                    self.emit(
+                        Diagnostic::error("E2035", "typeck-impl-sig-mismatch")
+                            .arg("name", &self.def(imp_m).name)
+                            .arg("expected", self.ty_str(&expected))
+                            .arg("found", self.ty_str(&got))
+                            .span(self.def(imp_m).span)
+                            .label(self.def(tr_m).span, "typeck-impl-sig-mismatch.trait"),
+                    );
+                    return;
+                }
+            }
+            return;
+        }
         for (a, b) in isig.inputs.iter().zip(&tsig.inputs).chain(std::iter::once((&isig.output, &tsig.output))) {
             let expected = erase_regions(&subst(b, &substs));
             let expected = self.normalize(&mut inf, &env, &expected);
@@ -2177,6 +2206,118 @@ impl Tcx {
             }
         }
     }
+}
+
+impl Tcx {
+    /// 型の中に、関数 f 自身の不透明な型（`Opaque(f, …)`）があるか
+    pub fn has_own_opaque(&self, t: &Ty, f: DefId) -> bool {
+        let mut has = false;
+        t.walk(&mut |x| has |= matches!(x.kind(), TyKind::Opaque(d, _, _) if *d == f));
+        has
+    }
+
+    /// トレイトのメソッド f の戻り値の型 `tout`（代入 `substs` 済みにする）の不透明な型 `Opaque(f, k, _)` を推論変数に
+    /// 置き換えて、実際の戻り値の型 `actual` と単一化する。成功すれば、k ごとに対応する実際の型
+    pub fn match_trait_opaques(&self, f: DefId, tout: &Ty, substs: &Substs, actual: &Ty) -> Option<Vec<(u32, Ty)>> {
+        let mut inf = crate::typeck::infer::InferTables::default();
+        let mut vars: Vec<(u32, Ty)> = vec![];
+        struct Rep<'a>(DefId, &'a mut crate::typeck::infer::InferTables, &'a mut Vec<(u32, Ty)>);
+        impl TyFolder for Rep<'_> {
+            fn fold_ty(&mut self, t: &Ty) -> Ty {
+                if let TyKind::Opaque(d, k, _) = t.kind() {
+                    if *d == self.0 {
+                        if let Some((_, v)) = self.2.iter().find(|(i, _)| i == k) {
+                            return v.clone();
+                        }
+                        let v = self.1.new_var();
+                        self.2.push((*k, v.clone()));
+                        return v;
+                    }
+                }
+                self.super_fold_ty(t)
+            }
+        }
+        let pat = Rep(f, &mut inf, &mut vars).fold_ty(tout);
+        let pat = erase_regions(&subst(&pat, substs));
+        inf.unify(&pat, &erase_regions(actual)).ok()?;
+        Some(vars.into_iter().map(|(k, v)| (k, inf.resolve(&v))).collect())
+    }
+
+    /// 実装のメソッドの戻り値の型が、トレイト側の `impl Trait` の境界を満たすか（§8.13.1）
+    fn check_rpitit_output(&self, imp_m: DefId, tr_m: DefId, iout: &Ty, tout: &Ty, substs: &[GenericArg], env: &crate::typeck::traits::ParamEnv) {
+        let substs: Substs = substs.to_vec().into();
+        let Some(pairs) = self.match_trait_opaques(tr_m, tout, &substs, iout) else {
+            let expected = erase_regions(&subst(tout, &substs));
+            self.emit(
+                Diagnostic::error("E2035", "typeck-impl-sig-mismatch")
+                    .arg("name", &self.def(imp_m).name)
+                    .arg("expected", self.ty_str(&expected))
+                    .arg("found", self.ty_str(&erase_regions(iout)))
+                    .span(self.def(imp_m).span)
+                    .label(self.def(tr_m).span, "typeck-impl-sig-mismatch.trait"),
+            );
+            return;
+        };
+        for (k, got) in pairs {
+            if got.has_error() || got.has_infer() {
+                continue;
+            }
+            let Some(od) = self.opaques.get(&(tr_m, k)) else { continue };
+            for p in &od.preds {
+                // 境界の Self（不透明な型自身）を実装の型に、トレイトとメソッドの型引数を実装の側の型に置き換える
+                let fix = |t: &Ty| -> Ty { erase_regions(&replace_opaque(&subst(t, &substs), tr_m, k, &got)) };
+                let fix_tr = |tr: &TraitRef| TraitRef { def: tr.def, substs: tr.substs.iter().map(|a| match a { GenericArg::Ty(t) => GenericArg::Ty(fix(t)), GenericArg::Region(_) => GenericArg::Region(Region::Erased), x => x.clone() }).collect::<Vec<_>>().into() };
+                let p = match p {
+                    Predicate::Trait(tr) => Predicate::Trait(fix_tr(tr)),
+                    Predicate::Projection(tr, a, t) => Predicate::Projection(fix_tr(tr), *a, fix(t)),
+                    x => x.clone(),
+                };
+                let mut inf = crate::typeck::infer::InferTables::default();
+                let ok = match &p {
+                    Predicate::Trait(tr) => {
+                        !matches!(self.select(&mut inf, env, &tr), crate::typeck::traits::SelectResult::NoImpl)
+                    }
+                    Predicate::Projection(tr, assoc, want) => {
+                        match self.normalize_projection(&mut inf, env, tr.def, &tr.substs, *assoc) {
+                            Ok(Some(t)) => {
+                                let t = erase_regions(&inf.resolve(&t));
+                                let w = erase_regions(want);
+                                t == w || t.has_infer() || matches!(t.kind(), TyKind::Projection(..))
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => true,
+                };
+                if !ok {
+                    self.emit(
+                        Diagnostic::error("E2098", "typeck-rpitit-bound")
+                            .arg("name", &self.def(imp_m).name)
+                            .arg("ty", self.ty_str(&got))
+                            .span(self.def(imp_m).span)
+                            .label(od.span, "typeck-rpitit-bound.trait"),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 型の中の不透明な型 `Opaque(f, k, _)` を `with` に置き換える
+fn replace_opaque(t: &Ty, f: DefId, k: u32, with: &Ty) -> Ty {
+    struct R<'a>(DefId, u32, &'a Ty);
+    impl TyFolder for R<'_> {
+        fn fold_ty(&mut self, t: &Ty) -> Ty {
+            if let TyKind::Opaque(d, i, _) = t.kind() {
+                if *d == self.0 && *i == self.1 {
+                    return self.2.clone();
+                }
+            }
+            self.super_fold_ty(t)
+        }
+    }
+    R(f, k, with).fold_ty(t)
 }
 
 pub fn collect_regions(t: &Ty, out: &mut Vec<Region>) {

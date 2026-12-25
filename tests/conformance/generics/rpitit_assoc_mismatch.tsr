@@ -1,0 +1,10 @@
+// expect: error E2098
+// 実装の impl Trait の関連型の束縛がトレイト側と違う（§8.13.1）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+struct Sq
+impl Shape for Sq {
+    fn parts(&self) -> impl Iterator[Item = i64] { 0..4i64 }
+}
+fn main() {}

@@ -1,0 +1,71 @@
+// トレイトのメソッドの戻り値の impl Trait（§8.13.1）
+trait Container {
+    fn items(&self) -> impl Iterator[Item = i32]
+    // 既定の本体を持つメソッドも impl Trait を返せる
+    fn label(&self) -> impl Display { "container" }
+    // 既定の本体から、ほかのメソッドの impl Trait を使う
+    fn total(&self) -> i32 { self.items().sum() }
+}
+
+struct Evens {
+    n: i32
+}
+
+struct Fixed {
+    v: Vec[i32]
+}
+
+impl Container for Evens {
+    fn items(&self) -> impl Iterator[Item = i32] { (0..self.n).filter(|x| x % 2 == 0) }
+}
+
+// 実装は具体的な型を返してもよい
+impl Container for Fixed {
+    fn items(&self) -> std.vec.IntoIter[i32] { self.v.clone().into_iter() }
+    fn label(&self) -> String { format("fixed({})", self.v.len()) }
+}
+
+fn show[C: Container](c: &C) -> String { format("{} {}", c.label(), c.total()) }
+
+// トレイトとメソッドの型引数、self の借用、組の中の impl Trait
+trait Source[T] {
+    fn get(&self) -> impl Iterator[Item = &T]
+    fn mapped[F: Fn(&T) -> i64](&self, f: F) -> impl Iterator[Item = i64]
+    fn pair(&self) -> (impl Display, impl Clone)
+}
+
+struct Bag[T] {
+    v: Vec[T]
+}
+
+impl[T: Display + Clone] Source[T] for Bag[T] {
+    fn get(&self) -> impl Iterator[Item = &T] { self.v.iter() }
+    fn mapped[F: Fn(&T) -> i64](&self, f: F) -> impl Iterator[Item = i64] { self.v.iter().map(move |x| f(x)) }
+    fn pair(&self) -> (impl Display, impl Clone) { (self.v.len(), self.v[0].clone()) }
+}
+
+fn sum_len[S: Source[String]](s: &S) -> usize {
+    let mut n = 0
+    for x in s.get() {
+        n += x.len()
+    }
+    n
+}
+
+fn main() {
+    let e = Evens { n: 7 }
+    let f = Fixed { v: Vec.from([1, 2, 3]) }
+    println("{}", show(&e))
+    println("{}", show(&f))
+    println("{:?} {}", e.items().collect[Vec[i32]](), f.label())
+    // 同じメソッドの結果は同じ型
+    let mut it = e.items()
+    it = e.items()
+    println("{}", it.count())
+    let b = Bag { v: Vec.from([String.from("ab"), String.from("cde")]) }
+    println("{}", sum_len(&b))
+    println("{:?}", b.mapped(|s| s.len() as i64 * 10).collect[Vec[i64]]())
+    let (n, first) = b.pair()
+    let _c = first.clone()
+    println("{} {}", n, Source.get(&b).count())
+}
