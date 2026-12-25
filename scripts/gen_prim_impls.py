@@ -600,4 +600,30 @@ for t in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
 for t in ["f32", "f64"]:
     out.append(op_impls(t, ARITH, True, False))
 out.append(op_impls("bool", BITS, False, True))
+# 情報を失わない変換の From（§13.10b）：整数の拡大、整数・f32 から浮動小数点数、bool から整数、char と u8・u32 など
+def from_impls():
+    bits = {"8": 8, "16": 16, "32": 32, "64": 64, "128": 128}
+    r = []
+    def imp(src, dst, body):
+        r.append(f"impl std.convert.From[{src}] for {dst} {{ fn from(value: {src}) -> {dst} {{ {body} }} }}")
+    for a, an in bits.items():
+        for b, bn in bits.items():
+            if bn > an:
+                imp(f"u{a}", f"u{b}", f"value as u{b}")
+                imp(f"i{a}", f"i{b}", f"value as i{b}")
+                imp(f"u{a}", f"i{b}", f"value as i{b}")
+    # usize・isize は 16 ビット以上と決めている
+    for src, dst in [("u8", "usize"), ("u16", "usize"), ("u8", "isize"), ("i8", "isize"), ("i16", "isize")]:
+        imp(src, dst, f"value as {dst}")
+    for src in ["i8", "i16", "u8", "u16"]:
+        imp(src, "f32", "value as f32")
+    for src in ["i8", "i16", "i32", "u8", "u16", "u32", "f32"]:
+        imp(src, "f64", "value as f64")
+    for dst in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"]:
+        imp("bool", dst, f"if value {{ 1 }} else {{ 0 }}")
+    for dst in ["u32", "u64", "u128"]:
+        imp("char", dst, f"value as {dst}")
+    imp("u8", "char", "value as char")
+    return "\n".join(r) + "\n"
+out.append(from_impls())
 print("\n".join(out))

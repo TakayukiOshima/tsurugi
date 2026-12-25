@@ -7,6 +7,16 @@ pub trait Into[T] {
     fn into(self) -> T
 }
 
+/// From を実装した型への変換を、変換元の側から呼べるようにする（§13.10b）
+impl[T, U: From[T]] Into[U] for T {
+    fn into(self) -> U { U.from(self) }
+}
+
 pub trait AsRef[T] {
     fn as_ref(&self) -> &T
+}
+
+/// どの型も自分自身から変換できる（§13.10b）
+impl[T] From[T] for T {
+    fn from(value: T) -> T { value }
 }

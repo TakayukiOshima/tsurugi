@@ -186,6 +186,10 @@ Option の中身を0個か1個、値で返す反復子
 
 - `fn len(&self) -> usize`
 
+**`impl[T] std.convert.From[T] for Option[T]`**
+
+- `fn from(value: T) -> Option[T]`
+
 ## `std.result`
 
 回復可能なエラー（L-E-01）。戻り値の Result を捨てるとコンパイルエラーになる（L-E-02）。
@@ -504,11 +508,19 @@ pub trait Into[T]
 
 - `fn into(self) -> T`
 
+**`impl[T, U: From[T]] Into[U] for T`**
+
+- `fn into(self) -> U`
+
 ```tsurugi
 pub trait AsRef[T]
 ```
 
 - `fn as_ref(&self) -> &T`
+
+**`impl[T] From[T] for T`**
+
+- `fn from(value: T) -> T`
 
 ## `std.ops`
 
@@ -3299,6 +3311,10 @@ pub unsafe fn box_free_moved[T](p: *mut T)
 **`impl[T: std.cmp.Eq] std.cmp.Eq for Box[T]`**
 
 - `fn eq(&self, other: &Box[T]) -> bool`
+
+**`impl[T] std.convert.From[T] for Box[T]`**
+
+- `fn from(value: T) -> Box[T]`
 
 ## `std.rc`
 

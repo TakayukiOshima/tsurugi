@@ -1,0 +1,12 @@
+// expect: ok
+// §13.10b：From を実装した型は Into でも使え、自分自身への変換もある
+struct Id { n: u64 }
+impl From[u32] for Id { fn from(n: u32) -> Id { Id { n: n as u64 } } }
+fn make[T: Into[Id]](t: T) -> Id { t.into() }
+fn main() {
+    let a: Id = 5u32.into()
+    let b = make(6u32)
+    let c = make(Id { n: 7 })
+    let d: u64 = 8u32.into()
+    assert(a.n + b.n + c.n + d == 26)
+}

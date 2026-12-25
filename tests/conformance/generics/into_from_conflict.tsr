@@ -1,0 +1,7 @@
+// expect: error E2052
+// §13.10b：Into を直接実装し、同じ組の From も実装すると実装が重なる
+struct A
+struct B
+impl From[A] for B { fn from(a: A) -> B { B } }
+impl Into[B] for A { fn into(self) -> B { B } }
+fn main() {}
