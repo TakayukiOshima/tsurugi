@@ -872,6 +872,7 @@ impl<'a> Builder<'a> {
                 Val::Rv(Rvalue::UnOp(UnOp::Not, a))
             }
             ExprKind::Binary(op, a, b) if !matches!(op, BinOp::And | BinOp::Or) => self.lower_binary(e, *op, *a, *b),
+            ExprKind::Cast(x, _) if self.tr.coercion_casts.contains(&e) => Val::Op(self.expr_operand(*x)),
             ExprKind::Cast(x, _) => {
                 let xt = self.tr.expr_ty_adjusted(*x);
                 let a = self.expr_operand(*x);

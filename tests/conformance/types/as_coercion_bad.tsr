@@ -1,0 +1,6 @@
+// expect: error E2049
+// §5.9 条項：型強制できない組合せの as はエラー
+fn main() {
+    let x = 1
+    let _r = &x as &mut i32
+}

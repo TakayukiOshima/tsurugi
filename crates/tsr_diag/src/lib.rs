@@ -201,6 +201,10 @@ impl Diags {
     pub fn len(&self) -> usize {
         self.list.borrow().len()
     }
+    /// 先頭の n 件だけを残す（試しに行った検査の診断を取り消す）
+    pub fn truncate(&self, n: usize) {
+        self.list.borrow_mut().truncate(n);
+    }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
