@@ -1,0 +1,41 @@
+// as による型強制の明示（§5.9）：トレイトオブジェクト・スライス・関数ポインタ・上位トレイト・&mut → &
+use std.fmt.Display
+trait Shape { fn area(&self) -> f64 }
+struct Sq { s: f64 }
+impl Shape for Sq { fn area(&self) -> f64 { self.s * self.s } }
+fn main() {
+    let b = Box.new(1) as Box[dyn Display]
+    let x = 5
+    let r = &x as &dyn Display
+    let s = Sq { s: 2.0 }
+    let sh = &s as &dyn Shape
+    let v = Vec.from([Box.new(Sq { s: 1.0 }) as Box[dyn Shape], Box.new(Sq { s: 3.0 })])
+    let arr: [3]i32 = [1, 2, 3]
+    let sl = &arr as &[]i32
+    println("{} {} {} {} {}", b, r, sh.area(), v[1].area(), sl.len())
+    more()
+}
+
+trait Named: Shape { fn name(&self) -> String }
+impl Named for Sq { fn name(&self) -> String { String.from("sq") } }
+fn inc(x: i32) -> i32 { x + 1 }
+fn grow(s: &mut dyn Shape) -> f64 { s.area() }
+fn more() {
+    let f = inc as fn(i32) -> i32
+    let g = (|x: i32| x * 2) as fn(i32) -> i32
+    let v = Vec.from([1, 2, 3])
+    let sl = &v as &[]i32
+    let mut x = 7
+    let r = &mut x as &i32
+    let mut sq = Sq { s: 2.0 }
+    let a = grow(&mut sq as &mut dyn Shape)
+    let n = &sq as &dyn Named
+    let up = n as &dyn Shape
+    let bs = Box.new(Sq { s: 1.5 }) as Box[dyn Shape + Send]
+    let mut ds: Vec[Box[dyn Display]] = Vec.new()
+    ds.push(Box.new(1) as Box[dyn Display])
+    ds.push(Box.new("two") as Box[dyn Display])
+    let e = Vec.new() as Vec[i32]
+    let same = Sq { s: 9.0 } as Sq
+    println("{} {} {:?} {} {} {} {} {} {} {} {} {}", f(1), g(4), sl, r, a, n.name(), up.area(), bs.area(), ds[0], ds[1], e.len(), same.s)
+}

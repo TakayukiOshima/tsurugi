@@ -78,6 +78,7 @@
 | §5.7 | 単位構造体の `A.m(…)`：self を除いた引数の数なら値 A のメソッド呼出し（固有・トレイト・値渡しの self・型引数）、すべての引数なら関連関数としての呼出し | run/unit_struct_method, conformance/items/unit_struct_method_ok |
 | §5.7 | 単位構造体の `A.m(…)` の誤り（引数の数が合わない、self を取らない関連関数） | conformance/items/unit_struct_method_arg_count, conformance/items/unit_struct_assoc_fn_no_self |
 | §5.9 | `as` の飽和変換・128 ビット演算 | run/numeric_casts |
+| §5.9 | 型強制を明示する as（トレイトオブジェクト・スライス・関数ポインタ・上位トレイト・&mut → &、型強制できない組合せ） | run/as_coercion、types/as_coercion_ok、types/as_coercion_bad、types/as_coercion_not_impl |
 | §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
 | §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |

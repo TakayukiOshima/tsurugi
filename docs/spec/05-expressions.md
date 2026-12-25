@@ -368,6 +368,26 @@ fn main() {
 
 `as` は値の変換であり、オーバーフローでパニックしない。
 
+**条項 5.9（型強制の明示）**：
+1. `T` が参照・構造体・列挙型・関数ポインタ・タプル・配列の型なら、`e as T` は暗黙の型強制（§5.8）を明示するもので、`let x: T = e` と同じ変換をする。`e` は `T` を期待型として検査する（`Box.new(1) as Box[dyn Display]` の `Box.new(1)` は `Box[dyn Display]` を目指して推論される）。
+2. 使える変換は §5.8 の表のとおり：`&T`・`Box[T]` からトレイトオブジェクトへ（`T` はそのトレイトを実装しなければならない。E2020）、`&[N]T` → `&[]T`、`&mut T` → `&T`、`Deref` による参照外し（`&Vec[T]` → `&[]T`）、関数項目・捕捉のないクロージャ → 関数ポインタ、トレイトオブジェクトの上位トレイト・自動トレイトを減らす変換、同じ型。
+3. 型強制できない組合せ（`5 as &dyn Display`、`&x as &mut i32`、`String` → `&str`、`(i32, i32)` → `(i64, i64)` など）はエラー（E2049）。
+4. 値は変わらない（ムーブ・借用・ドロップは `let x: T = e` と同じ）。
+
+```tsurugi
+use std.fmt.Display
+fn twice(x: i32) -> i32 { x * 2 }
+fn main() {
+    let items = Vec.from([Box.new(1) as Box[dyn Display], Box.new("two"), Box.new(3.5)])
+    let x = 5
+    let d = &x as &dyn Display
+    let f = twice as fn(i32) -> i32
+    let arr = [1, 2, 3]
+    let s = &arr as &[]i32
+    assert(format("{} {} {}", items[1], d, f(s.len() as i32)) == "two 5 6")
+}
+```
+
 注：基本設計書 4.1 は「`as` は切り捨ての可能性のない変換のみ」としていたが、同書のサンプル `n as u16` と両立しないため、本仕様では上表の意味とした。切り捨てを警告するリントは将来追加する。
 
 ## 5.10 構造体・タプル・配列の式

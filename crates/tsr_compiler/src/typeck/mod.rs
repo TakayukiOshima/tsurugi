@@ -203,6 +203,8 @@ pub struct TypeckResults {
     pub opaque_hidden: Vec<Ty>,
     /// 単位構造体の値 `A` を受け手とするメソッド呼出しとして検査した `A.m(…)`（Call 式。受け手は Body.unit_recvs）
     pub unit_method_calls: HashSet<ExprId>,
+    /// 型強制を明示する `e as T`（§5.9）。調整は e に付けてあり、MIR では e の値そのものになる
+    pub coercion_casts: HashSet<ExprId>,
     pub tainted: bool,
 }
 
@@ -1397,6 +1399,21 @@ impl<'a> FnCtxt<'a> {
             ExprKind::Binary(op, a, b) => self.check_binary(e, *op, *a, *b, &expect),
             ExprKind::Cast(x, t) => {
                 let t = self.instantiate_holes(t);
+                if self.is_coercion_cast_target(&t) {
+                    // 参照・構造体などへの `as` は型強制（§5.8）を明示するもの：`Box.new(1) as Box[dyn Display]`
+                    let xt = self.check_expr_with(*x, Expect::Has(t.clone()));
+                    let before = self.tcx.diags.len();
+                    let tainted = self.res.tainted;
+                    self.coerce(*x, &xt, &t);
+                    if self.tcx.diags.len() != before {
+                        self.tcx.diags.truncate(before);
+                        self.res.tainted = tainted;
+                        let (f, to) = (self.ty_str(&xt), self.ty_str(&t));
+                        self.err(Diagnostic::error("E2049", "typeck-bad-cast").arg("from", f).arg("to", to).span(span));
+                    }
+                    self.res.coercion_casts.insert(e);
+                    return t;
+                }
                 let xe = match self.shallow(&t).kind() {
                     TyKind::Int(_) | TyKind::Float(_) => Expect::None,
                     _ => Expect::None,
@@ -4896,6 +4913,14 @@ impl<'a> FnCtxt<'a> {
             return E.fold_ty(&r);
         }
         r
+    }
+
+    /// `as` の先が数・文字・論理値・生ポインタ以外（参照・構造体・列挙型・関数ポインタ・タプル・配列）か
+    fn is_coercion_cast_target(&mut self, t: &Ty) -> bool {
+        matches!(
+            self.shallow(t).kind(),
+            TyKind::Ref(..) | TyKind::Adt(..) | TyKind::FnPtr(..) | TyKind::Tuple(..) | TyKind::Array(..)
+        )
     }
 
     fn check_casts(&mut self) {
