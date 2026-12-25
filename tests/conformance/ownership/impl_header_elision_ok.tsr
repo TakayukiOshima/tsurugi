@@ -1,0 +1,17 @@
+// expect: ok
+// §7.7 条項 6：impl の見出しで省略したライフタイムは、それぞれ impl の新しいライフタイム引数になる
+use std.ops.Add
+struct Text { s: String }
+impl Add[&str] for Text {
+    type Output = Text
+    fn add(self, o: &str) -> Text { Text { s: format("{}{}", self.s, o) } }
+}
+struct View['a] { s: &'a str }
+impl View {
+    fn first(&self) -> &str { &self.s[0..1] }
+}
+fn main() {
+    let t = Text { s: String.from("a") } + "b"
+    let v = View { s: t.s.as_str() }
+    assert(v.first() == "a")
+}

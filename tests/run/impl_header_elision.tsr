@@ -1,0 +1,59 @@
+// impl の見出しでのライフタイムの省略（§7.7 条項 6）：&T・'_・型の引数の省略、トレイトの引数と Self 型、メソッドの型引数・Iterator の実装
+use std.ops.Add
+use std.fmt.{Display, Formatter}
+struct Name { s: String }
+impl Add[&str] for Name {
+    type Output = Name
+    fn add(self, o: &str) -> Name { Name { s: format("{}{}", self.s, o) } }
+}
+struct View['a] { s: &'a str }
+impl Display for View['_] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { write(f, "<{}>", self.s) }
+}
+impl View {
+    fn len(&self) -> usize { self.s.len() }
+}
+trait Greet { fn hi(&self) -> String }
+impl Greet for &str {
+    fn hi(&self) -> String { format("hi {}", self) }
+}
+impl Greet for (&str, &[]i32) {
+    fn hi(&self) -> String { format("{} {:?}", self.0, self.1) }
+}
+impl Greet for View {
+    fn hi(&self) -> String { format("view {}", self.s) }
+}
+impl From[&str] for Name {
+    fn from(s: &str) -> Name { Name { s: String.from(s) } }
+}
+fn main() {
+    let n = Name { s: String.from("a") } + "b"
+    println("{}", n.s)
+    let v = View { s: "xy" }
+    println("{} {}", v, v.len())
+    let m = Name.from("q")
+    println("{}", m.s)
+    let arr = [1, 2]
+    println("{} | {} | {}", "x".hi(), ("y", &arr as &[]i32).hi(), v.hi())
+    more()
+}
+
+impl View {
+    fn pick[T: Display](&self, t: T) -> String { format("{}:{}", self.s, t) }
+    fn head(&self) -> &str { &self.s[0..1] }
+}
+struct Bytes['a] { b: &'a []u8, i: usize }
+impl Iterator for Bytes['_] {
+    type Item = u8
+    fn next(&mut self) -> Option[u8] {
+        if self.i < self.b.len() { self.i += 1; Some(self.b[self.i - 1]) } else { None }
+    }
+}
+fn more() {
+    let owned = String.from("hello")
+    let v = View { s: owned.as_str() }
+    println("{} {}", v.pick(3), v.head())
+    let data = [3u8, 4u8]
+    let it = Bytes { b: &data as &[]u8, i: 0 }
+    println("{}", it.map(|x| x as u32).sum[u32]())
+}

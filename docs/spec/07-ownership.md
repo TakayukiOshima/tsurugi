@@ -156,6 +156,7 @@ fn main() {
 3. 非公開関数（`pub` でない関数）では、本体から戻り値の参照が実際にどの引数から来るかを調べ、その引数のライフタイムに紐づける（**最小の制約の推論**）。推論は呼出し元の検査に使われるが、シグネチャの意味として公開されない。
 4. 再帰する非公開関数では、戻り値をすべての参照引数に紐づける（保守的な推論）。
 5. 推論で決められない場合は必ず注釈を求める。推論器の判断で安全性を緩めることはない。
+6. **impl の見出し**（Self 型と実装するトレイト）で省略したライフタイム（`&T` のライフタイム、`'_`、ライフタイム引数を持つ型の引数そのものの省略）は、それぞれ別の新しい impl のライフタイム引数になる。`impl Add[&str] for Text` は `impl['a] Add[&'a str] for Text`、`impl Display for View['_]` と `impl View` は `impl['a] Display for View['a]`・`impl['a] View['a]` と同じ。impl の中のメソッドのシグネチャの省略は 1〜5 に従う（`&self` を取るメソッドが返す参照は `self` のライフタイム）。
 
 ```tsurugi
 // error: E3007
@@ -166,6 +167,28 @@ fn main() {}
 ```
 
 注釈すれば受け入れられる：`pub fn longest['a](a: &'a str, b: &'a str) -> &'a str`。
+
+```tsurugi
+use std.ops.Add
+use std.fmt.{Display, Formatter}
+struct Text { s: String }
+impl Add[&str] for Text {
+    type Output = Text
+    fn add(self, o: &str) -> Text { Text { s: format("{}{}", self.s, o) } }
+}
+struct View['a] { s: &'a str }
+impl View {
+    fn first(&self) -> &str { &self.s[0..1] }
+}
+impl Display for View['_] {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { write(f, "<{}>", self.s) }
+}
+fn main() {
+    let t = Text { s: String.from("a") } + "b"
+    let v = View { s: t.s.as_str() }
+    assert(format("{}{}", v, v.first()) == "<ab>a")
+}
+```
 
 ## 7.8 ライフタイムの関係の検査
 

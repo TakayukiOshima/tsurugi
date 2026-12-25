@@ -91,6 +91,7 @@
 | §7.4 | 借用規則 | ui/borrow_conflict、borrowck-reject/mut_while_shared、two_mut_borrows、use_while_mut_borrowed、assign_while_borrowed、assign_through_shared、mut_borrow_of_immutable |
 | §7.5 | NLL・二段階借用・反復子の無効化 | conformance/ownership/nll_ok、two_phase、borrowck-reject/iterator_invalidation、for_shared_ref_invalidation、for_mut_ref_invalidation、into_iter_held_across_push、iter_mut_aliasing |
 | §7.6〜§7.8 | ライフタイム | conformance/ownership/lifetime_elision、missing_lifetime_pub、borrowck-reject/dangling_scope、escaping_via_vec、return_ref_to_local、struct_holding_ref_outlives、lifetime_mismatch、implied_outlives_caller、conformance/ownership/implied_outlives、cell_invariant |
+| §7.7 | impl の見出しでのライフタイムの省略（&T・'_・型の引数の省略、トレイトの引数と Self 型、借用検査、'static ではないこと） | run/impl_header_elision、ownership/impl_header_elision_ok、ownership/impl_header_elision_escape、ownership/impl_header_elision_not_static |
 | §7.9 | 初期化 | borrowck-reject/immutable_and_uninit |
 | §7.10 | 実行時検査（オーバーフロー・RefCell） | run/overflow、refcell_panic |
 | §7.11 | 内部可変性（Cell・RefCell）と共有所有（Rc・Weak） | run/cell_refcell、rc_weak、refcell_panic、conformance/ownership/cell_invariant、borrowck-reject/refcell_ref_outlives、refcell_guard_outlives、cell_store_short_ref |
