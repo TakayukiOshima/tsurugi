@@ -1,0 +1,9 @@
+// expect: error E3022
+// §7.12.3：'static の境界のない型引数を dyn Any にできない
+use std.any.Any
+
+fn boxed[T](x: T) -> Box[dyn Any] { Box.new(x) }
+
+fn main() {
+    let _b = boxed(1)
+}

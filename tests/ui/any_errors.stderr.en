@@ -1,0 +1,27 @@
+error[E3020]: lifetime may not live long enough: data borrowed with lifetime `'_` from a parameter is used where `'static` is required
+ --> any_errors.tsr:4:4
+  |
+4 | fn from_param(x: &i32) -> bool {
+  |    ^^^^^^^^^^ 
+  |
+  = note: the value is stored somewhere that may outlive this call (a type parameter with a `'static` bound, a `Box[dyn Trait]`, `dyn Any`, a thread); pass owned data instead (for example with `.clone()` or `.to_owned()`), or require `'static` in the signature
+
+error[E3022]: the type parameter `T` may not live long enough; it must be valid for `'static` here
+ --> any_errors.tsr:9:35
+  |
+9 | fn boxed[T](x: T) -> Box[dyn Any] { Box.new(x) }
+  |                                   ^^^^^^^^^^^^^^ 
+  |
+  = note: `T` may contain short-lived references; add the bound `T: 'static`
+
+error[E3003]: `n` does not live long enough
+  --> any_errors.tsr:13:13
+   |
+11 | fn main() {
+   |           - `n` is dropped here while still borrowed
+...
+13 |     let r = &n
+   |             ^^ borrowed value does not live long enough
+   |
+
+aborting due to 3 previous error(s)

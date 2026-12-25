@@ -7,6 +7,8 @@
 @intrinsic pub fn align_of_val[T](p: *const T) -> usize
 @intrinsic pub fn needs_drop[T]() -> bool
 @intrinsic pub fn type_name[T]() -> &'static str
+/// 型の識別子（§13.10a）：同じプログラムの中で、型が同じなら同じ値、違えば違う値（128 ビットのハッシュ）
+@intrinsic pub fn type_id[T]() -> u128
 @intrinsic pub unsafe fn drop_in_place[T](p: *mut T)
 @intrinsic pub unsafe fn ptr_read[T](p: *const T) -> T
 @intrinsic pub unsafe fn ptr_write[T](p: *mut T, v: T)

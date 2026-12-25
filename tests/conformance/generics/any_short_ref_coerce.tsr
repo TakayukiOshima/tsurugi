@@ -1,0 +1,13 @@
+// expect: error E3020
+// §13.10a.2：短い参照を含む値は dyn Any にできない（ダウンキャストで 'static の参照として取り出せてしまう）
+use std.any.Any
+
+fn f(x: &i32) -> bool {
+    let a: &dyn Any = &x
+    a.is[&'static i32]()
+}
+
+fn main() {
+    let n = 1
+    println("{}", f(&n))
+}

@@ -956,7 +956,8 @@ impl Tcx {
                     match simplify_ty(&imp.self_ty) {
                         Some(s) => {
                             // 固有 impl は型を定義したパッケージでのみ可能
-                            if let SimpleTy::Adt(a) = s {
+                            // `impl dyn Trait` はトレイトを定義したパッケージでのみ可能（§8.10.4）
+                            if let SimpleTy::Adt(a) | SimpleTy::Dyn(a) = s {
                                 if self.def(a).package != self.def(d).package {
                                     self.emit(
                                         Diagnostic::error("E2031", "typeck-inherent-impl-foreign")

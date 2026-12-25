@@ -1374,6 +1374,7 @@ impl<'a> Interp<'a> {
             }
             "align_of" => Bytes::from_u128(self.layout(&ty0).align as u128, 8),
             "needs_drop" => Bytes::from_u128(self.tcx.may_need_drop(&ty0) as u128, 1),
+            "type_id" => Bytes::from_u128(self.tcx.type_id_of(&ty0), 16),
             "type_name" => {
                 let s = self.tcx.ty_str(&ty0);
                 let a = self.static_str(s.as_bytes())?;

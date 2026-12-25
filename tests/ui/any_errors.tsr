@@ -1,0 +1,17 @@
+// std.any で 'static でない値を扱おうとした誤り（§13.10a）
+use std.any.Any
+
+fn from_param(x: &i32) -> bool {
+    let a: &dyn Any = &x
+    a.is[i32]()
+}
+
+fn boxed[T](x: T) -> Box[dyn Any] { Box.new(x) }
+
+fn main() {
+    let n = 1
+    let r = &n
+    let b: Box[dyn Any] = Box.new(r)
+    println("{} {}", from_param(&n), b.is[i32]())
+    let _c = boxed(2)
+}
