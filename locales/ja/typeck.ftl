@@ -31,6 +31,7 @@ typeck-no-method = `{ $ty }` にメソッド `{ $name }` がありません
 typeck-no-field = 型 `{ $ty }` にフィールド `{ $name }` がありません
     .label = 不明なフィールドです
 typeck-cannot-index = `{ $ty }` を `{ $idx }` で添字アクセスできません
+    .str = 文字列はバイト位置の範囲で添字アクセスします（`&s[a..b]`）。文字は `s.chars().nth(i)`、バイトは `s.as_bytes()[i]` で取り出してください
 typeck-bad-index = 添字には式を1つだけ書いてください
 typeck-invalid-assign-lhs = 代入の左辺が正しくありません
 typeck-binop-unsupported = 演算子 `{ $op }` は型 `{ $ty }` に使えません

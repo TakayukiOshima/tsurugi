@@ -1,0 +1,35 @@
+// 文字列の範囲の添字 &s[a..b]（バイト位置。§13.5）
+fn first_word(s: &str) -> &str {
+    match s.find(' ') {
+        Some(i) => &s[..i]
+        None => &s[..]
+    }
+}
+
+fn main() {
+    let s = String.from("héllo wörld")
+    // 6 種類の範囲
+    println("[{}] [{}] [{}] [{}] [{}] [{}]", &s[0..1], &s[7..], &s[..3], &s[1..=2], &s[..=5], &s[..])
+    let t: &str = "abcdef"
+    println("{} {} {}", &t[2..4], &t[..0], &t[6..])
+    // String から &str への型強制と比較
+    let w: &str = &s[..6]
+    println("{} {} {}", w, &t[..3] == "abc", first_word(&s))
+    // 文字の境界を求めてから切り出す
+    let mut out = Vec.new()
+    for (i, c) in s.char_indices() {
+        if c == 'ö' { out.push(&s[i..i + c.len_utf8()]) }
+    }
+    println("{:?}", out)
+    // 添字を式で
+    let n = s.len()
+    println("{}", &s[n - 3..n])
+    // 部分文字列のさらに部分
+    let sub = &s[7..]
+    println("{} {}", &sub[..3], sub.len())
+    // 日本語（3 バイトの文字）
+    let j = "日本語の文字列"
+    println("{} {}", &j[3..9], &j[..3])
+    // get は境界でなければ None、添字はパニック（別のテスト）
+    println("{:?} {:?}", j.get(0..3), j.get(0..1))
+}

@@ -1,0 +1,7 @@
+// 文字列の範囲の添字が文字の境界でなければ、呼出し元の位置でパニックする（§13.5）
+fn main() {
+    let s = String.from("héllo")
+    println("{}", &s[0..1])
+    let r = &s[0..2]
+    println("{}", r)
+}

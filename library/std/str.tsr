@@ -263,6 +263,63 @@ fn is_char_boundary(b: &[]u8, i: usize) -> bool {
     (b[i] & 192u8) != 128u8
 }
 
+/// `&s[a..b]` の本体：バイト位置の範囲の部分文字列。範囲外・文字の境界でなければパニック（§13.5）
+@track_caller
+fn index_range(s: &str, start: usize, end: usize) -> &str {
+    let b = s.as_bytes()
+    if start > end {
+        panic("byte range starts at {} but ends at {}", start, end)
+    }
+    if end > b.len() {
+        panic("byte index {} is out of bounds of string of length {}", end, b.len())
+    }
+    if !is_char_boundary(b, start) {
+        panic("byte index {} is not a char boundary", start)
+    }
+    if !is_char_boundary(b, end) {
+        panic("byte index {} is not a char boundary", end)
+    }
+    // SAFETY: start と end が文字の境界であることを検査済みのため、部分列も有効な UTF-8 である
+    unsafe { std.intrinsics.str_from_utf8_unchecked(&b[start..end]) }
+}
+
+// 文字列の範囲の添字 `&s[a..b]`・`&s[a..]`・`&s[..b]`・`&s[a..=b]`・`&s[..=b]`・`&s[..]`（バイト位置。§13.5）
+impl std.ops.Index[std.ops.Range[usize]] for str {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.Range[usize]) -> &str { index_range(self, r.start, r.end) }
+}
+impl std.ops.Index[std.ops.RangeFrom[usize]] for str {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeFrom[usize]) -> &str { index_range(self, r.start, self.len()) }
+}
+impl std.ops.Index[std.ops.RangeTo[usize]] for str {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeTo[usize]) -> &str { index_range(self, 0, r.end) }
+}
+impl std.ops.Index[std.ops.RangeInclusive[usize]] for str {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeInclusive[usize]) -> &str {
+        if r.end == usize.MAX { panic("attempted to index str up to maximum usize") }
+        index_range(self, r.start, r.end + 1)
+    }
+}
+impl std.ops.Index[std.ops.RangeToInclusive[usize]] for str {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &str {
+        if r.end == usize.MAX { panic("attempted to index str up to maximum usize") }
+        index_range(self, 0, r.end + 1)
+    }
+}
+impl std.ops.Index[std.ops.RangeFull] for str {
+    type Output = str
+    fn index(&self, _r: std.ops.RangeFull) -> &str { self }
+}
+
 impl std.cmp.Eq for str {
     fn eq(&self, other: &str) -> bool { self.as_bytes() == other.as_bytes() }
 }

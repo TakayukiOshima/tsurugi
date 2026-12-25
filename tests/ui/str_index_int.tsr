@@ -1,0 +1,7 @@
+// 文字列を整数で添字アクセスした誤りに、範囲の添字・chars・as_bytes を案内する（§13.5）
+fn main() {
+    let s = String.from("abc")
+    let t: &str = "xyz"
+    let _a = s[0]
+    let _b = t[1]
+}

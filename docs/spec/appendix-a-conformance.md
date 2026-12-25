@@ -44,6 +44,8 @@
 | §3.4.1 | 判別値の誤り（フィールドを持つ列挙型、定数式でない、あふれ、重複、@repr(C) の範囲） | conformance/items/discr_with_fields, conformance/items/discr_not_const, conformance/items/discr_implicit_overflow, conformance/items/discr_duplicate, conformance/items/discr_repr_c_range, ui/enum_discr_errors |
 | §8.13.1 | トレイトのメソッドの戻り値の impl Trait（既定の本体、具体的な型を返す実装、トレイトとメソッドの型引数、self の借用、組の中の位置） | run/rpitit, conformance/generics/rpitit_ok, conformance/generics/rpitit_borrows_self |
 | §8.13.1 | 誤り（境界を満たさない、関連型の束縛の違い、形の違い、dyn にできない、引数の位置） | conformance/generics/rpitit_bound_unmet, conformance/generics/rpitit_assoc_mismatch, conformance/generics/rpitit_shape_mismatch, conformance/generics/rpitit_not_object_safe, conformance/generics/impl_trait_in_trait, ui/rpitit_errors |
+| §13.5 | 文字列の範囲の添字（6 種類の範囲、String と &str、複数バイトの文字、部分文字列の部分） | run/str_range_index, conformance/types/str_range_index_ok |
+| §13.5 | 文字列の範囲の添字の誤り（文字の境界でない・長さを超えるときの呼出し元の位置でのパニック、整数の添字、& のない取り出し） | run/str_range_index_boundary, run/str_range_index_oob, conformance/types/str_index_int, conformance/types/str_range_by_value, ui/str_index_int |
 | §13.10a | std.any（TypeId、dyn Any の is・downcast_ref・downcast_mut、Box[dyn Any] の downcast、dyn Any + Send、スレッドをまたぐ受け渡し、TypeId をキーにした表、コンパイル時評価） | run/any, conformance/generics/any_ok |
 | §13.10a・§7.12.3 | 短い参照を dyn Any にする・Any を要求する関数に渡す・'static でない型引数 | conformance/generics/any_local_ref, conformance/generics/any_short_ref_coerce, conformance/generics/any_short_ref_bound, conformance/generics/any_param_not_static, ui/any_errors |
 | §8.10.4 | dyn Trait の固有メソッド（定義したパッケージの外では E2031） | conformance/generics/dyn_inherent_impl, run/any |
