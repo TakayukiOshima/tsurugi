@@ -466,4 +466,4 @@ fn main() {
 
 ## 5.14 組込みの関数呼出し
 
-`print`・`println`・`eprint`・`eprintln`・`format`・`panic`・`assert`・`assert_eq`・`unreachable`・`todo` は通常の関数のように呼ぶが、書式文字列をコンパイル時に検査する点で特別である（§13.3）。
+`print`・`println`・`eprint`・`eprintln`・`format`・`write`・`panic`・`assert`・`assert_eq`・`unreachable`・`todo` は通常の関数のように呼ぶが、書式文字列をコンパイル時に検査する点で特別である（§13.3）。

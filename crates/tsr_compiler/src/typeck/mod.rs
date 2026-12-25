@@ -3953,6 +3953,14 @@ impl<'a> FnCtxt<'a> {
 
     // ---------------- builtins (書式化) ----------------
 
+    /// std.fmt.Result（= Result[(), std.fmt.Error]）
+    fn fmt_result_ty(&self) -> Ty {
+        match (self.tcx.lang("Result"), self.tcx.lang("FmtError")) {
+            (Some(r), Some(e)) => Ty::new(TyKind::Adt(r, vec![GenericArg::Ty(Ty::unit()), GenericArg::Ty(Ty::new(TyKind::Adt(e, empty_substs())))].into())),
+            _ => Ty::error(),
+        }
+    }
+
     fn check_builtin(&mut self, e: ExprId, kind: Builtin, args: &[ExprId], span: Span) -> Ty {
         if kind == Builtin::Asm {
             return self.check_asm(args, span);
@@ -3960,6 +3968,7 @@ impl<'a> FnCtxt<'a> {
         let (fmt_start, ret) = match kind {
             Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln => (0, Ty::unit()),
             Builtin::Format => (0, self.tcx.string_ty()),
+            Builtin::Write => (1, self.fmt_result_ty()),
             Builtin::Panic | Builtin::Unreachable | Builtin::Todo => (0, Ty::never()),
             Builtin::Assert => (1, Ty::unit()),
             Builtin::AssertEq => (2, Ty::unit()),
@@ -3968,6 +3977,22 @@ impl<'a> FnCtxt<'a> {
         };
         if self.comptime_floor.is_some() && matches!(kind, Builtin::Print | Builtin::Println | Builtin::Eprint | Builtin::Eprintln) {
             self.err(Diagnostic::error("E4002", "comptime-io").arg("name", format!("{:?}", kind).to_lowercase()).span(span));
+        }
+        if kind == Builtin::Write {
+            // 書込み先は &mut W（W: std.fmt.Write）。値は移さず再借用する（§13.3.1）
+            match args.first() {
+                Some(d) => {
+                    let dt = self.check_expr(*d);
+                    let w = self.inf.new_var();
+                    let want = Ty::mk_ref(Region::Erased, Mutbl::Mut, w.clone());
+                    if self.demand_eq(self.span(*d), &want, &dt) {
+                        if let Some(tr) = self.tcx.lang("FmtWrite") {
+                            self.register(TraitRef { def: tr, substs: vec![GenericArg::Ty(w)].into() }, self.span(*d));
+                        }
+                    }
+                }
+                None => self.err(Diagnostic::error("E2030", "typeck-arg-count").arg("name", "write").arg("expected", 2).arg("found", 0).span(span)),
+            }
         }
         if kind == Builtin::Assert {
             match args.first() {

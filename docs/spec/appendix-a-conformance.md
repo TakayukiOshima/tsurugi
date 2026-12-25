@@ -131,6 +131,8 @@
 | §11.5 | C FFI・`@repr(C)` | conformance/unsafe/ffi_ok、run/repr_c_enum |
 | §13.2.1 | Option と Result のメソッド | run/option_result_combinators、run/result_expect_err_panic、generics/option_copied_requires_copy、generics/option_flatten_requires_nested、ownership/option_get_or_insert_borrows |
 | §13.3 | 書式文字列と書式指定 | run/format_spec、conformance/format/positional_named_ok、unknown_type、minus_flag、unterminated、arg_index_out_of_range、arg_unused、arg_count、hex_needs_integer、exp_needs_float、width_arg_usize、named_unknown、ui/fmt_invalid |
+| §13.3.1 | 組込み関数 write と std.fmt.Write（Formatter・String・利用者の型、入れ子の穴の指定、名前付きの引数） | run/fmt_write, conformance/format/write_ok |
+| §13.3.1 | write の誤り（&mut でない書込み先、Write を実装しない型、結果の無視、書込み先と引数の借用の衝突） | conformance/format/write_not_mut_ref, conformance/format/write_not_write, conformance/format/write_result_unused, conformance/format/write_borrow_conflict |
 | §13.5 | 文字列のパターン・分割・検索、String・char のメソッド | run/str_char_methods、run/string_remove_panic、generics/str_pattern_required、ownership/split_borrows_string |
 | §13.5 | f64・f32・bool・char の FromStr（構文、丸め、無限大・NaN、誤りの型と表示、std.error.Error への変換） | run/parse_float_bool_char, conformance/types/parse_float_ok |
 | §13.5・§9.2 | 解析の誤りの型の食い違い（ParseFloatError と ParseIntError、注釈した String） | conformance/types/parse_float_err_type, conformance/types/parse_err_type_mismatch |

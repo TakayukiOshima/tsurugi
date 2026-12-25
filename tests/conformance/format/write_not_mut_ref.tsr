@@ -1,0 +1,6 @@
+// expect: error E2001
+// §13.3.1：書込み先は &mut W でなければならない
+fn main() {
+    let s = String.new()
+    let _r = write(&s, "x")
+}

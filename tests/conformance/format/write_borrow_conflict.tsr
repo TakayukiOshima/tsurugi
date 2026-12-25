@@ -1,0 +1,6 @@
+// expect: error E3016
+// §13.3.1：書込み先は可変に借用されるので、引数で同じ値を読めない
+fn main() {
+    let mut s = String.new()
+    let _r = write(&mut s, "{}", s.len())
+}

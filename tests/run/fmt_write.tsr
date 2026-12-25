@@ -1,0 +1,31 @@
+// 組込み関数 write と std.fmt.Write（§13.3.1）：Formatter・String・利用者の型への書式化、入れ子の穴の指定
+use std.fmt.{Display, Formatter, Write}
+struct P { x: i32, y: i32 }
+impl Display for P {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        write(f, "({}, {:>3})", self.x, self.y)?
+        write(f, "!")
+    }
+}
+@derive(Debug)
+struct Q { p: i32 }
+struct Sink { n: usize, last: String }
+impl Write for Sink {
+    fn write_str(&mut self, s: &str) -> std.fmt.Result { self.n += s.len(); self.last = String.from(s); Ok(()) }
+}
+fn main() {
+    let p = P { x: 1, y: 2 }
+    println("[{}] [{:>14}] [{:<14}] [{:^14}]", p, p, p, p)
+    let mut s = String.from("head:")
+    write(&mut s, " {} {:05.1} {:?} {name}", 7, 3.14159, Q { p: 1 }, name = "n").unwrap()
+    let r = write(&mut s, "{:#x}", 255)
+    println("{} {:?}", s, r)
+    let mut k = Sink { n: 0, last: String.new() }
+    write(&mut k, "a{}b{}", 10, p).unwrap()
+    println("{} {}", k.n, k.last)
+    let sr = &mut s
+    write(sr, "+").unwrap()
+    write(sr, "+").unwrap()
+    println("{}", s)
+    println("{}", format("{:#?}", Q { p: 3 }))
+}

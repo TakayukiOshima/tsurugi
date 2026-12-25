@@ -51,6 +51,7 @@
 | `print(fmt, args…)` / `println(fmt, args…)` | `()` | 標準出力に書く（`println` は改行を加える） |
 | `eprint(fmt, args…)` / `eprintln(fmt, args…)` | `()` | 標準エラー出力に書く |
 | `format(fmt, args…)` | `String` | 書式化した文字列を返す |
+| `write(dst, fmt, args…)` | `std.fmt.Result` | `dst`（`&mut W`、`W: std.fmt.Write`）に書式化して書き足す（§13.3.1） |
 | `panic(fmt, args…)` | `!` | パニックする（§9.5） |
 | `assert(cond)` / `assert(cond, fmt, args…)` | `()` | `cond` が `false` ならパニックする |
 | `assert_eq(a, b)` | `()` | `a != b` ならパニックし、両方の値を `Debug` で示す |
@@ -111,6 +112,39 @@ fn main() {
     assert(format("{:#?}", Point { x: 1, y: 2 }).as_str() == "Point {\n    x: 1,\n    y: 2,\n}")
     assert(format("{who}={v:>w$}", who = "n", v = 2 + 3, w = 3).as_str() == "n=  5")
     assert(format("{:x?} {:X?}", [10, 255], Point { x: 255, y: 16 }).as_str() == "[a, ff] Point { x: FF, y: 10 }")
+}
+```
+
+### 13.3.1 書込み先への書式化（write）
+
+```tsurugi
+trait Write {
+    fn write_str(&mut self, s: &str) -> fmt.Result
+    fn write_char(&mut self, c: char) -> fmt.Result    // 既定の実装は write_str を呼ぶ
+}
+```
+
+**条項 13.3.1**：
+1. `write(dst, fmt, args…)` は、書式文字列（§13.3 と同じ規則。名前付きの引数も使える）で書式化した結果を `dst` に書き足し、`std.fmt.Result` を返す。`dst` は `&mut W`（`W: std.fmt.Write`）でなければならない（E2001・E2020）。`dst` は移さずに再借用するので、続けて使える。結果は `Result` なので無視できない（E2006。§9.3）。
+2. `std.fmt.Write` は `String` と `Formatter` が実装する。利用者の型も `write_str` を実装すれば書込み先にできる。
+3. `Formatter` に書くとき（`Display`・`Debug` の実装の中の `write(f, …)`）と `String` に書くときは、一時的な文字列を作らずに直接書き足す。`Formatter` への `write` の間、外側の穴の指定（幅・揃えなど）は退避され、`write` の中の穴は自分の指定だけで書式化する。外側の指定は `write` が書いた全体に対して働く（`format("{:>10}", p)` は `p` の `Display` の出力全体を右に揃える）。そのほかの書込み先には、書式化した文字列を `write_str` で1度に渡す。
+4. 引数を書式化する実装が返した誤りは、`format` と同じく無視する。`write` が返す誤りは、書込み先の `write_str` が返したものだけである（`String`・`Formatter` では常に `Ok(())`）。
+5. `write` という名前の関数・変数が見える場所では、その名前はそちらを指す（組込み関数はほかの名前に隠される）。
+
+```tsurugi
+use std.fmt.{Display, Formatter}
+struct Point { x: i32, y: i32 }
+impl Display for Point {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        write(f, "({}, {})", self.x, self.y)
+    }
+}
+fn main() {
+    let p = Point { x: 1, y: 2 }
+    assert(format("[{:>8}]", p) == "[  (1, 2)]")
+    let mut s = String.from("p = ")
+    write(&mut s, "{} / {:.1}", p, 0.25).unwrap()
+    assert(s == "p = (1, 2) / 0.2")
 }
 ```
 

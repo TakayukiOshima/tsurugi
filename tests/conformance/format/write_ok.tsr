@@ -1,0 +1,13 @@
+// expect: ok
+// §13.3.1：write は &mut W（W: Write）に書き足し、書込み先は続けて使える
+use std.fmt.{Display, Formatter}
+struct V { n: i32 }
+impl Display for V {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { write(f, "v{}", self.n) }
+}
+fn main() {
+    let mut s = String.new()
+    write(&mut s, "{}-{:>4}", V { n: 1 }, V { n: 2 }).unwrap()
+    write(&mut s, "{x}", x = 3).unwrap()
+    assert(s == "v1-  v23")
+}

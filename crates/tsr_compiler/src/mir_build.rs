@@ -2166,13 +2166,26 @@ impl<'a> Builder<'a> {
     // ---------------- builtins ----------------
 
     fn build_formatter(&mut self, e: ExprId, args: &[ExprId], span: Span) -> Option<Local> {
-        let fi = self.tr.fmt_info.get(&e).cloned()?;
-        let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
-        let f = self.new_local(fmt_ty.clone(), true, None, span, false);
-        self.push(StmtKind::StorageLive(f), span);
-        self.mark_storage(f);
+        self.tr.fmt_info.get(&e)?;
+        let f = self.formatter_local(span);
         let newf = self.fn_const(self.lang_fn("fmt_new"), empty_substs());
         self.call(newf, vec![], Place::local(f), false, span);
+        self.fmt_pieces(e, args, span, Place::local(f));
+        Some(f)
+    }
+
+    fn formatter_local(&mut self, span: Span) -> Local {
+        let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
+        let f = self.new_local(fmt_ty, true, None, span, false);
+        self.push(StmtKind::StorageLive(f), span);
+        self.mark_storage(f);
+        f
+    }
+
+    /// 書式文字列の断片と穴を、場所 fp の Formatter に順に書く
+    fn fmt_pieces(&mut self, e: ExprId, args: &[ExprId], span: Span, fp: Place) {
+        let Some(fi) = self.tr.fmt_info.get(&e).cloned() else { return };
+        let fmt_ty = Ty::new(TyKind::Adt(self.lang_fn("Formatter"), empty_substs()));
         let write_str = self.lang_fn("fmt_write_str");
         let res_ty = self.tcx.fn_sig(write_str).output.clone();
         let rest = &args[(fi.first_arg + 1).min(args.len())..];
@@ -2184,7 +2197,7 @@ impl<'a> Builder<'a> {
         }
         for piece in &fi.pieces {
             let r = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
-            self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+            self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, fp.clone()), span);
             let out = self.temp(res_ty.clone(), span);
             match piece {
                 FmtPiece::Lit(s) => {
@@ -2226,7 +2239,7 @@ impl<'a> Builder<'a> {
                             flags |= crate::typeck::FMT_NUMERIC;
                         }
                         let rb = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
-                        self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        self.assign(Place::local(rb), Rvalue::Ref(BorrowKind::Mut, fp.clone()), span);
                         let st = self.temp(Ty::usize(), span);
                         let func = self.fn_const(self.lang_fn("fmt_begin"), empty_substs());
                         let fill = Operand::Const(Constant { kind: ConstKind::Char(h.fill), ty: Ty::new(TyKind::Char) });
@@ -2246,7 +2259,7 @@ impl<'a> Builder<'a> {
                     self.call(func, vec![Operand::Move(Place::local(ar)), Operand::Move(Place::local(r))], Place::local(out), false, span);
                     if let Some(st) = start {
                         let re = self.temp(Ty::mk_ref(Region::Erased, Mutbl::Mut, fmt_ty.clone()), span);
-                        self.assign(Place::local(re), Rvalue::Ref(BorrowKind::Mut, Place::local(f)), span);
+                        self.assign(Place::local(re), Rvalue::Ref(BorrowKind::Mut, fp.clone()), span);
                         let u = self.temp(Ty::unit(), span);
                         let func = self.fn_const(self.lang_fn("fmt_end"), empty_substs());
                         self.call(func, vec![Operand::Move(Place::local(re)), Operand::Move(Place::local(st))], Place::local(u), false, span);
@@ -2254,7 +2267,56 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        Some(f)
+    }
+
+    /// `write(dst, "…", 引数…)`（§13.3.1）。dst は再借用し、型で書き方を選ぶ：
+    /// Formatter には外側の穴の指定を退避してそのまま書き足し、String はその中身を出力先にし（どちらも余分な確保をしない）、
+    /// そのほかの W: Write には書式化した結果を write_str で渡す
+    fn lower_write(&mut self, dest: Place, e: ExprId, args: &[ExprId], span: Span) {
+        let Some(&d) = args.first() else { return };
+        if !self.tr.fmt_info.contains_key(&e) {
+            return;
+        }
+        let dt = self.tr.expr_ty_adjusted(d);
+        let TyKind::Ref(_, Mutbl::Mut, inner) = dt.kind() else { return };
+        let inner = inner.clone();
+        let dp = self.expr_place(d, true);
+        let r = self.temp(dt.clone(), span);
+        self.assign(Place::local(r), Rvalue::Ref(BorrowKind::Mut, dp.deref()), span);
+        let reborrow = |this: &mut Self| {
+            let t = this.temp(dt.clone(), span);
+            this.assign(Place::local(t), Rvalue::Ref(BorrowKind::Mut, Place::local(r).deref()), span);
+            Operand::Move(Place::local(t))
+        };
+        let is_adt = |this: &Self, name: &str| matches!(inner.kind(), TyKind::Adt(a, _) if this.tcx.lang.get(name) == Some(a));
+        if is_adt(self, "Formatter") {
+            let st_ty = self.tcx.fn_sig(self.lang_fn("fmt_nested_begin")).output.clone();
+            let st = self.temp(st_ty, span);
+            let a = reborrow(self);
+            let fb = self.fn_const(self.lang_fn("fmt_nested_begin"), empty_substs());
+            self.call(fb, vec![a], Place::local(st), false, span);
+            self.fmt_pieces(e, args, span, Place::local(r).deref());
+            let a = reborrow(self);
+            let fe = self.fn_const(self.lang_fn("fmt_nested_end"), empty_substs());
+            self.call(fe, vec![a, Operand::Move(Place::local(st))], dest, false, span);
+        } else if is_adt(self, "String") {
+            let f = self.formatter_local(span);
+            let a = reborrow(self);
+            let fs = self.fn_const(self.lang_fn("fmt_from_string"), empty_substs());
+            self.call(fs, vec![a], Place::local(f), false, span);
+            self.fmt_pieces(e, args, span, Place::local(f));
+            let a = reborrow(self);
+            let fi = self.fn_const(self.lang_fn("fmt_into_string"), empty_substs());
+            self.call(fi, vec![a, Operand::Move(Place::local(f))], dest, false, span);
+        } else {
+            let f = self.formatter_local(span);
+            let newf = self.fn_const(self.lang_fn("fmt_new"), empty_substs());
+            self.call(newf, vec![], Place::local(f), false, span);
+            self.fmt_pieces(e, args, span, Place::local(f));
+            let a = reborrow(self);
+            let wt = self.fn_const(self.lang_fn("fmt_write_to"), vec![GenericArg::Ty(inner.clone())].into());
+            self.call(wt, vec![a, Operand::Move(Place::local(f))], dest, false, span);
+        }
     }
 
     fn panic_with(&mut self, f: Local, span: Span) {
@@ -2337,6 +2399,7 @@ impl<'a> Builder<'a> {
                 let ff = self.fn_const(self.lang_fn("fmt_finish"), empty_substs());
                 self.call(ff, vec![Operand::Move(Place::local(f))], dest, false, span);
             }
+            Builtin::Write => self.lower_write(dest, e, args, span),
             Builtin::Panic => {
                 let Some(f) = self.build_formatter(e, args, span) else { return };
                 self.panic_with(f, span);

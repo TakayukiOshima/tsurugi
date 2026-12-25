@@ -136,6 +136,8 @@ pub enum Builtin {
     Eprint,
     Eprintln,
     Format,
+    /// write(dst, "…", 引数…) -> std.fmt.Result：dst（&mut W、W: std.fmt.Write）に書式化して書き込む（§13.3.1）
+    Write,
     Panic,
     Assert,
     AssertEq,
@@ -155,6 +157,7 @@ impl Builtin {
             "eprint" => Builtin::Eprint,
             "eprintln" => Builtin::Eprintln,
             "format" => Builtin::Format,
+            "write" => Builtin::Write,
             "panic" => Builtin::Panic,
             "assert" => Builtin::Assert,
             "assert_eq" => Builtin::AssertEq,
