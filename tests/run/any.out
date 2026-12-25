@@ -1,0 +1,26 @@
+i32 5
+String hi
+Point 1 2
+Wrap[u32]
+unknown
+unknown
+true false
+true
+ok 11
+back s
+true true
+true false false
+false true
+Some("i32")
+Some("String")
+Some("Point")
+None
+None
+None
+true
+Vec[Point] f32
+true
+from thread
+195
+18
+[exit 0]

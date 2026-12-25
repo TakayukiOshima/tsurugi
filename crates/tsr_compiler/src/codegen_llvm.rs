@@ -2178,6 +2178,10 @@ impl<'g, 'a> FnCx<'g, 'a> {
                 let v = self.tcx().may_need_drop(&ty0);
                 self.store(Prim::I8, if v { "1" } else { "0" }, &dst.ptr);
             }
+            "type_id" => {
+                let v = self.tcx().type_id_of(&ty0);
+                self.store(Prim::I128, &v.to_string(), &dst.ptr);
+            }
             "type_name" => {
                 let s = self.tcx().ty_str(&ty0);
                 let g = self.g.str_global(s.as_bytes());

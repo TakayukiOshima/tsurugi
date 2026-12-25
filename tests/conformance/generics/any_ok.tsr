@@ -1,0 +1,24 @@
+// expect: ok
+// §13.10a：'static の値は dyn Any にでき、元の型へ戻せる。'static の参照も可
+use std.any.{Any, TypeId}
+
+fn first[T: 'static](v: &[]Box[dyn Any]) -> Option[&T] {
+    for b in v.iter() {
+        if let Some(x) = b.downcast_ref[T]() {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn main() {
+    let s: &'static str = "lit"
+    let mut v: Vec[Box[dyn Any]] = Vec.new()
+    v.push(Box.new(s))
+    v.push(Box.new(7u16))
+    assert(first[u16](&v) == Some(&7u16))
+    assert(first[&str](&v) == Some(&"lit"))
+    assert(first[i64](&v).is_none())
+    let a: &dyn Any = &v
+    assert(a.type_id() == TypeId.of[Vec[Box[dyn Any]]]())
+}

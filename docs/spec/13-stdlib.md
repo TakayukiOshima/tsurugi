@@ -402,6 +402,51 @@ fn main() {
 
 `std.error.Error` はメッセージを持つ汎用のエラー型で、`&str`・`String`・`ParseIntError`・`IoError` から `From` で変換できる。`Result.context` の結果の型である（§9.4）。
 
+## 13.10a 実行時の型の識別（std.any）
+
+`std.any` は、具体的な型を忘れた値（トレイトオブジェクト）から元の型を取り出す手段を与える（core 層）。
+
+```tsurugi
+use std.any.{Any, TypeId}
+
+struct Point { x: i32, y: i32 }
+
+fn describe(v: &dyn Any) -> String {
+    if let Some(n) = v.downcast_ref[i32]() {
+        format("i32 {}", n)
+    } else if let Some(p) = v.downcast_ref[Point]() {
+        format("Point {} {}", p.x, p.y)
+    } else {
+        String.from("unknown")
+    }
+}
+
+fn main() {
+    let mut items: Vec[Box[dyn Any]] = Vec.new()
+    items.push(Box.new(5i32))
+    items.push(Box.new(Point { x: 1, y: 2 }))
+    items.push(Box.new("text"))
+    for it in items.iter() {
+        println("{}", describe(&**it))
+    }
+    let b: Box[dyn Any] = Box.new(String.from("s"))
+    match b.downcast[String]() {
+        Ok(s) => println("{}", *s)
+        Err(_) => println("not a String")
+    }
+    assert(TypeId.of[i32]() != TypeId.of[u32]())
+}
+```
+
+**条項 13.10a.1（TypeId）**：`TypeId.of[T]()` は型 `T` の識別子を返す。同じプログラムの中では、型が同じなら等しく、違えば等しくない。比較・順序・ハッシュ（`Eq`・`Ord`・`Hash`）を持ち、`HashMap` のキーにできる。値は単相化した型（ライフタイムを消去したもの）から決まり、ビルドをまたいで同じとは限らない。名前が同じでも別の項目として定義された型は別の識別子を持つ。組込み関数 `std.intrinsics.type_id[T]()` が 128 ビットの値を返し、コンパイル時評価（第10章）でも使える。
+
+**条項 13.10a.2（Any）**：`trait Any { fn type_id(&self) -> TypeId }` は `impl[T: 'static] Any for T` によって、参照を含まない（または `'static` の参照だけを含む）すべての型が実装する。`'static` を要求するのは、`&'a i32` と `&'static i32` がライフタイムの消去後に同じ識別子になり、ダウンキャストで短い参照を長い参照として取り出せてしまうためである。
+
+1. `&'a i32` などの短い参照を `&dyn Any`・`Box[dyn Any]` に型強制する、または `T: Any` を要求する関数に渡すと誤りとする（§7.12.3）。局所変数への参照なら E3003、引数から借りた参照なら E3020、呼出し元の型引数に `'static` の境界がなければ E3022。
+2. `dyn Any` の固有メソッド `is[T]()`・`downcast_ref[T]()`・`downcast_mut[T]()` は、中身の型が `T` のときだけ `true`・`Some(&T)`・`Some(&mut T)` を返す。`Box[dyn Any]` の `downcast[T]()` は、中身が `T` なら `Ok(Box[T])`、そうでなければ元の箱を `Err` で返す。`dyn Any + Send` にも同じメソッドがあり、スレッドから値を受け渡すときに使える。
+3. `Box[dyn Any]` 自身も `Any` を実装するので、`b.type_id()` は箱の型の識別子になる。中身の識別子は `(*b).type_id()` で得る（`is`・`downcast_ref` は自動参照外しで中身に対して呼ばれる）。
+4. `type_name[T]()`・`type_name_of_val(&x)` は診断用の型の名前を返す。書式は規範ではない。
+
 ## 13.11 互換性
 
 標準ライブラリの公開 API は edition の中で後方互換を保つ。項目の追加は互換な変更、既存の項目のシグネチャの変更と削除は非互換な変更である。

@@ -5618,6 +5618,69 @@ pub struct Counting[A]
 
 - `fn allocate(&self, layout: Layout) -> *mut u8`
 
+## `std.any`
+
+実行時の型の識別と、トレイトオブジェクトの具体的な型への変換（§13.10a）
+
+```tsurugi
+@derive(Clone, Copy, Eq, Ord, Hash)
+pub struct TypeId
+```
+型の識別子。同じプログラムの中で、型が同じなら等しく、違えば等しくない（ビルドをまたいでは変わりうる）
+
+**`impl TypeId`**
+
+- `pub fn of[T: 'static]() -> TypeId` — 型 T の識別子
+
+**`impl std.fmt.Debug for TypeId`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn type_name[T]() -> &'static str
+```
+型 T の名前（診断用。書式は版によって変わりうる）
+
+```tsurugi
+pub fn type_name_of_val[T](_x: &T) -> &'static str
+```
+値 x の型の名前
+
+```tsurugi
+pub trait Any
+```
+実行時に型を調べられる値。`'static` のすべての型が実装する。 `&dyn Any`・`&mut dyn Any`・`Box[dyn Any]` から、元の型へ戻せる
+
+- `fn type_id(&self) -> TypeId` — 値の（トレイトオブジェクトなら中身の）型の識別子
+
+**`impl[T: 'static] Any for T`**
+
+- `fn type_id(&self) -> TypeId`
+
+**`impl dyn Any`**
+
+- `pub fn is[T: 'static](&self) -> bool` — 中身の型が T か
+- `pub fn downcast_ref[T: 'static](&self) -> Option[&T]` — 中身の型が T なら、その参照
+- `pub fn downcast_mut[T: 'static](&mut self) -> Option[&mut T]` — 中身の型が T なら、その可変参照
+
+**`impl dyn Any + Send`**
+
+- `pub fn is[T: 'static](&self) -> bool`
+- `pub fn downcast_ref[T: 'static](&self) -> Option[&T]`
+- `pub fn downcast_mut[T: 'static](&mut self) -> Option[&mut T]`
+
+**`impl Box[dyn Any]`**
+
+- `pub fn downcast[T: 'static](self) -> Result[Box[T], Box[dyn Any]]` — 中身の型が T なら `Ok(Box[T])`、そうでなければ元の箱を `Err` で返す。 `Box[dyn Any]` 自身も Any を実装するので、`b.type_id()` は箱の型の識別子になることに注意（中身は `(*b).type_id()`）
+
+**`impl Box[dyn Any + Send]`**
+
+- `pub fn downcast[T: 'static](self) -> Result[Box[T], Box[dyn Any + Send]]`
+
+**`impl std.fmt.Debug for dyn Any`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
 ## `std.array`
 
 固定長配列 `[N]T` を作る関数と、配列のメソッド

@@ -301,6 +301,21 @@ pub struct AdtDef {
     pub repr_c: bool,
 }
 
+impl Tcx {
+    /// 型の識別子（§13.10a）：単相化した型（ライフタイムは消去）の正規の表記の 128 ビットの FNV-1a ハッシュ。
+    /// 表記は定義の番号を含むので、名前が同じ別の型は別の値になる
+    pub fn type_id_of(&self, t: &Ty) -> u128 {
+        let t = self.normalize_concrete(&crate::ty::erase_regions(t));
+        let key = format!("{:?}", t);
+        let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+        for b in key.as_bytes() {
+            h ^= *b as u128;
+            h = h.wrapping_mul(0x0000000001000000000000000000013B);
+        }
+        h
+    }
+}
+
 impl AdtDef {
     /// バリアント v のタグに書く値（判別値の明示がなければ番号）
     pub fn discr_value(&self, v: u32) -> i64 {

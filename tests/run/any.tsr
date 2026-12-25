@@ -1,0 +1,111 @@
+// std.any：TypeId、dyn Any のダウンキャスト、Box[dyn Any] の downcast、dyn Any + Send（§13.10a）
+use std.any.{Any, TypeId}
+use std.collections.HashMap
+
+struct Point { x: i32, y: i32 }
+
+struct Wrap[T] { v: T }
+
+trait Shape {
+    fn area(&self) -> i32
+}
+struct Sq { s: i32 }
+impl Shape for Sq {
+    fn area(&self) -> i32 { self.s * self.s }
+}
+// トレイトを定義したパッケージは dyn Trait に固有メソッドを加えられる（§8.10.4）
+impl dyn Shape {
+    fn doubled(&self) -> i32 { self.area() * 2 }
+}
+
+fn describe(v: &dyn Any) -> String {
+    if let Some(n) = v.downcast_ref[i32]() {
+        format("i32 {}", n)
+    } else if let Some(s) = v.downcast_ref[String]() {
+        format("String {}", s)
+    } else if let Some(p) = v.downcast_ref[Point]() {
+        format("Point {} {}", p.x, p.y)
+    } else if v.is[Wrap[u32]]() {
+        String.from("Wrap[u32]")
+    } else {
+        String.from("unknown")
+    }
+}
+
+fn id_of[T: 'static](_x: &T) -> TypeId { TypeId.of[T]() }
+
+fn main() {
+    let mut items: Vec[Box[dyn Any]] = Vec.new()
+    items.push(Box.new(5i32))
+    items.push(Box.new(String.from("hi")))
+    items.push(Box.new(Point { x: 1, y: 2 }))
+    items.push(Box.new(Wrap { v: 3u32 }))
+    items.push(Box.new(Wrap { v: 3i32 }))
+    items.push(Box.new(2.5f64))
+    for it in items.iter() {
+        println("{}", describe(&**it))
+    }
+
+    // 可変参照で中身を書き換える
+    let mut x: Box[dyn Any] = Box.new(10i64)
+    if let Some(r) = x.downcast_mut[i64]() {
+        *r += 1
+    }
+    println("{} {}", x.is[i64](), x.is[i32]())
+    println("{}", x.downcast_mut[i32]().is_none())
+    match x.downcast[i64]() {
+        Ok(b) => println("ok {}", *b)
+        Err(_) => println("err")
+    }
+    let y: Box[dyn Any] = Box.new(String.from("s"))
+    match y.downcast[i32]() {
+        Ok(_) => println("bad")
+        Err(back) => println("back {}", back.downcast_ref[String]().unwrap())
+    }
+
+    // 箱自身の識別子と中身の識別子
+    let z: Box[dyn Any] = Box.new(1u8)
+    println("{} {}", z.type_id() == TypeId.of[Box[dyn Any]](), (*z).type_id() == TypeId.of[u8]())
+
+    // TypeId の比較・ハッシュ
+    println("{} {} {}", TypeId.of[i32]() == TypeId.of[i32](), TypeId.of[i32]() == TypeId.of[u32](), TypeId.of[Vec[i32]]() == TypeId.of[Vec[i64]]())
+    println("{} {}", TypeId.of[Wrap[i32]]() == TypeId.of[Wrap[u32]](), id_of(&"x") == TypeId.of[&str]())
+    let mut names: HashMap[TypeId, &str] = HashMap.new()
+    names.insert(TypeId.of[i32](), "i32")
+    names.insert(TypeId.of[String](), "String")
+    names.insert(TypeId.of[Point](), "Point")
+    for it in items.iter() {
+        println("{:?}", names.get(&(**it).type_id()))
+    }
+    println("{}", comptime { TypeId.of[i32]() != TypeId.of[i64]() })
+    println("{} {}", std.any.type_name[Vec[Point]](), std.any.type_name_of_val(&1.5f32))
+
+    // dyn Any + Send でスレッドから値を受け取る
+    let h = std.thread.spawn(|| {
+        let b: Box[dyn Any + Send] = Box.new(String.from("from thread"))
+        b
+    })
+    let b = h.join()
+    println("{}", b.is[String]())
+    match b.downcast[String]() {
+        Ok(s) => println("{}", *s)
+        Err(_) => println("err")
+    }
+
+    // 多数の箱の downcast（解放の確認）
+    let mut vs: Vec[Box[dyn Any]] = Vec.new()
+    for i in 0..100 {
+        if i % 2 == 0 { vs.push(Box.new(format("s{}", i))) } else { vs.push(Box.new(Vec.from([i]))) }
+    }
+    let mut total = 0
+    for b in vs {
+        match b.downcast[String]() {
+            Ok(s) => total += s.len()
+            Err(o) => total += o.downcast_ref[Vec[i32]]().unwrap().len()
+        }
+    }
+    println("{}", total)
+
+    let s: Box[dyn Shape] = Box.new(Sq { s: 3 })
+    println("{}", s.doubled())
+}

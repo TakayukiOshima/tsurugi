@@ -891,6 +891,43 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// トレイト参照 `tr`（型は領域変数を含む）を満たす実装が `T: 'static` を課していれば、
+    /// 実装の型引数 T に当たる実際の型の領域をすべて 'static より長くする（§7.12）
+    fn impl_type_outlives(&mut self, tr: &TraitRef, span: Span) {
+        let erased = TraitRef { def: tr.def, substs: erase_regions_substs(&tr.substs) };
+        if erased.substs.iter().any(|a| matches!(a, GenericArg::Ty(t) if t.has_infer() || t.is_error())) {
+            return;
+        }
+        let mut inf = crate::typeck::infer::InferTables::default();
+        let imp = match self.tcx.select(&mut inf, &self.env, &erased) {
+            crate::typeck::traits::SelectResult::Ok(crate::typeck::traits::Selection::Impl(imp, _)) => imp,
+            _ => return,
+        };
+        let preds: Vec<Predicate> = self.tcx.all_predicates(imp).into_iter().filter(|p| matches!(p, Predicate::TypeOutlives(_, Region::Static))).collect();
+        if preds.is_empty() {
+            return;
+        }
+        let Some(itr) = self.tcx.impls[&imp].trait_ref.clone() else { return };
+        let mut map: HashMap<u32, Ty> = HashMap::new();
+        for (p, a) in itr.substs.iter().zip(tr.substs.iter()) {
+            if let (GenericArg::Ty(p), GenericArg::Ty(a)) = (p, a) {
+                match_params(p, a, &mut map);
+            }
+        }
+        for p in preds {
+            let Predicate::TypeOutlives(pt, _) = p else { continue };
+            let TyKind::Param(i, _) = pt.kind() else { continue };
+            let Some(t) = map.get(i).cloned() else { continue };
+            let mut rs = vec![];
+            Self::regions_of(&t, &mut rs);
+            for x in rs {
+                self.outlives(Region::Var(x), Region::Static);
+                self.static_bound.insert(x);
+            }
+            self.check_param_static(&t, span);
+        }
+    }
+
     /// 型に含まれる呼出し元の型引数 T が `T: 'static` で制約されているか検査する
     fn check_param_static(&mut self, t: &Ty, span: Span) {
         let preds = self.tcx.all_predicates(self.owner);
@@ -1189,6 +1226,11 @@ impl<'a> Checker<'a> {
                         TyKind::Dyn(.., r) => *r,
                         _ => Region::Static,
                     };
+                    // 主トレイトを満たす実装の `T: 'static`（`impl[T: 'static] Any for T` など、§13.10a）
+                    if let TyKind::Dyn(tr, ds, ..) = dst.kind() {
+                        let trf = self.tcx.dyn_trait_ref(&src, *tr, ds);
+                        self.impl_type_outlives(&trf, span);
+                    }
                     let mut rs = vec![];
                     crate::collect::collect_regions(&src, &mut rs);
                     for r in rs {
@@ -1436,6 +1478,18 @@ impl<'a> Checker<'a> {
                     if r == Region::Static {
                         self.check_param_static(&t, span);
                     }
+                }
+                // 呼出し先の型引数のトレイト境界（とトレイトのメソッドなら Self の境界）を満たす実装の `T: 'static`（§7.12）
+                for p in self.tcx.all_predicates(d) {
+                    if let Predicate::Trait(tr) = p {
+                        let tr = TraitRef { def: tr.def, substs: subst_substs(&tr.substs, &s) };
+                        self.impl_type_outlives(&tr, span);
+                    }
+                }
+                if let Some(trd) = self.tcx.trait_of_method(d) {
+                    let n = self.tcx.generics_of(trd).count().min(s.len());
+                    let tr = TraitRef { def: trd, substs: s[..n].to_vec().into() };
+                    self.impl_type_outlives(&tr, span);
                 }
                 // 型引数にクロージャがあれば、戻り値はクロージャが捕捉した参照から作られうる
                 // （`apply(|| &v[0])` の結果は v を借用している）
@@ -2041,6 +2095,16 @@ fn run_checker(tcx: &Tcx, body: &Body, quiet: bool) -> Option<Vec<(u32, u32)>> {
                     ck.err(d, "E3021");
                     continue;
                 }
+            }
+            if !quiet && v == 0 {
+                // 引数の参照が 'static を要求する位置へ流れた（`T: 'static` の型引数、トレイトオブジェクト、Any など。§7.12.3）
+                let span = tcx.def(owner).span;
+                let d = Diagnostic::error("E3020", "borrowck-param-needs-static")
+                    .arg("a", &ck.universal_names[u])
+                    .span(span)
+                    .note("borrowck-param-needs-static.note");
+                ck.err(d, "E3020");
+                continue;
             }
             if !quiet {
                 let span = tcx.def(owner).span;
@@ -3288,5 +3352,30 @@ pub fn borrowck_all(tcx: &mut Tcx, mut front: Option<&mut crate::frontcache::Fro
         let mut b = (*tcx.mir_sub[&k]).clone();
         elaborate_drops(tcx, &mut b);
         tcx.mir_sub.insert(k, Rc::new(b));
+    }
+}
+
+/// impl の宣言側の型 `pat` を実際の型 `act` と構造的に照合し、型引数の番号から実際の型への対応を集める
+fn match_params(pat: &Ty, act: &Ty, out: &mut HashMap<u32, Ty>) {
+    match (pat.kind(), act.kind()) {
+        (TyKind::Param(i, _), _) => {
+            out.entry(*i).or_insert_with(|| act.clone());
+        }
+        (TyKind::Ref(_, _, a), TyKind::Ref(_, _, b)) | (TyKind::Ptr(_, a), TyKind::Ptr(_, b)) | (TyKind::Slice(a), TyKind::Slice(b)) | (TyKind::Array(a, _), TyKind::Array(b, _)) => {
+            match_params(a, b, out)
+        }
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                match_params(x, y, out);
+            }
+        }
+        (TyKind::Adt(da, sa), TyKind::Adt(db, sb)) if da == db => {
+            for (x, y) in sa.iter().zip(sb.iter()) {
+                if let (GenericArg::Ty(x), GenericArg::Ty(y)) = (x, y) {
+                    match_params(x, y, out);
+                }
+            }
+        }
+        _ => {}
     }
 }

@@ -1,0 +1,12 @@
+// expect: error E3020
+// §7.12.3：T: Any を要求する関数に、短い参照を渡せない（Any の実装が T: 'static を課す）
+use std.any.Any
+
+fn tid[T: Any](x: &T) -> bool { x.type_id() == x.type_id() }
+
+fn f(x: &i32) -> bool { tid(&x) }
+
+fn main() {
+    let n = 1
+    println("{}", f(&n))
+}

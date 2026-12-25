@@ -1,0 +1,10 @@
+// expect: error E3003
+// §13.10a.2：局所変数への参照を Box[dyn Any] に入れられない
+use std.any.Any
+
+fn main() {
+    let n = 1
+    let r = &n
+    let a: Box[dyn Any] = Box.new(r)
+    println("{}", a.is[&i32]())
+}

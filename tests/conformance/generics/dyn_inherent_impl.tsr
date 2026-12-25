@@ -1,0 +1,9 @@
+// expect: error E2031
+// §8.10.4：トレイトを定義したパッケージの外では dyn Trait に固有メソッドを加えられない
+use std.any.Any
+
+impl dyn Any {
+    fn hello(&self) -> i32 { 1 }
+}
+
+fn main() {}

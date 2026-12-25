@@ -5,7 +5,7 @@
 診断の構造・表示形式・言語の選び方は [第14章](14-diagnostics.md) を参照。`{ $name }` は差し込まれる値を表す。
 「説明」欄に ✓ がある診断は `tsr explain <コード>` で長い説明（原因・誤った例・正しい例）を表示できる。
 
-収録数：177 コード、211 種類のメッセージ。
+収録数：177 コード、212 種類のメッセージ。
 
 ## 字句・構文（E0xxx）
 
@@ -204,6 +204,7 @@
 | E3017 | `{ $name }` を同時に2回可変借用することはできません | cannot borrow `{ $name }` as mutable more than once at a time | ✓ |
 | E3018 | `{ $name }` は借用されているため代入できません | cannot assign to `{ $name }` because it is borrowed |  |
 | E3020 | ライフタイムが足りない可能性があります: `{ $a }` のデータを `{ $b }` が必要な位置で返しています | lifetime may not live long enough: data with lifetime `{ $a }` is returned where `{ $b }` is required | ✓ |
+| E3020 | ライフタイムが足りない可能性があります: 引数から借りた `{ $a }` のデータを `'static` が必要な位置で使っています | lifetime may not live long enough: data borrowed with lifetime `{ $a }` from a parameter is used where `'static` is required | ✓ |
 | E3020 | このクロージャは捕捉した参照をスコープ付きスレッドへ渡していますが、それらが scope の間有効であることが分かりません | this closure passes captured references to a scoped thread, but they are not known to live as long as the scope | ✓ |
 | E3021 | クロージャは値で捕捉した変数への参照を返せません | a closure cannot return a reference to a variable it captured by value |  |
 | E3022 | 型引数 `{ $name }` の生存期間が足りない可能性があります。ここでは `'static` の間有効である必要があります | the type parameter `{ $name }` may not live long enough; it must be valid for `'static` here |  |

@@ -2157,6 +2157,11 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                 let v = self.b.ins().iconst(types::I8, nd);
                 self.store(v, dst.ptr, 0);
             }
+            "type_id" => {
+                let v = self.tcx().type_id_of(&ty0);
+                let c = self.iconst(Prim::I128, v);
+                self.store(c, dst.ptr, 0);
+            }
             "type_name" => {
                 let s = self.tcx().ty_str(&ty0);
                 let id = self.g.data_bytes(s.as_bytes());
