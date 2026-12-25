@@ -1,0 +1,12 @@
+// expect: ok
+// §7.2：let で構造体・列挙型を分割しても、Copy の欄を取り出しただけなら元の値は使える
+struct R { a: i32, s: String }
+enum E { V(i32, i32) }
+fn main() {
+    let r = R { a: 1, s: String.from("x") }
+    let R { a, .. } = r
+    let e = E.V(2, 3)
+    let E.V(b, c) = e
+    let E.V(d, _) = e
+    assert(a + b + c + d == 8 && r.s == "x" && r.a == 1)
+}

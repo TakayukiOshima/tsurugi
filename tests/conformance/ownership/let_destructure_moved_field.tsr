@@ -1,0 +1,8 @@
+// expect: error E3001
+// §7.2：let の分割でムーブした欄は、元の値から使えない
+struct R { a: i32, s: String }
+fn main() {
+    let r = R { a: 1, s: String.from("x") }
+    let R { s, .. } = r
+    println("{} {}", s, r.s)
+}

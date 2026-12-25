@@ -1,0 +1,51 @@
+// let の分割で場所から直接束縛する：Copy の部分を取り出しても元の値は使え、ムーブするのは束縛した部分だけ（§7.2）
+struct N { n: String }
+impl Drop for N { fn drop(&mut self) { println("drop {}", self.n) } }
+struct R { a: N, b: N, c: i32 }
+fn drops() {
+    let r = R { a: N { n: String.from("a") }, b: N { n: String.from("b") }, c: 3 }
+    {
+        let R { a, c, .. } = r
+        println("inner {} {}", a.n, c)
+    }
+    println("after inner, r.c = {}", r.c)
+    let t = (N { n: String.from("t0") }, N { n: String.from("t1") })
+    let (x, _) = t
+    println("x = {}", x.n)
+    let q = R { a: N { n: String.from("qa") }, b: N { n: String.from("qb") }, c: 9 }
+    let rr = &q
+    let R { c: c2, .. } = *rr
+    println("c2 = {} {}", c2, rr.a.n)
+}
+
+struct P { x: i32, y: i32 }
+struct Q { a: i32, s: String }
+enum E { V(i32, String) }
+struct Outer { p: P, name: String }
+
+fn main() {
+    let p = P { x: 1, y: 2 }
+    let P { x, y } = p
+    println("{} {} {} {}", x, y, p.x, p.y)
+    // Copy でない欄を残して Copy の欄だけ取り出す
+    let q = Q { a: 5, s: String.from("s") }
+    let Q { a, .. } = q
+    println("{} {}", a, q.s)
+    // Copy でない欄をムーブしても、残りの欄は使える
+    let q2 = Q { a: 6, s: String.from("t") }
+    let Q { s, .. } = q2
+    println("{} {}", s, q2.a)
+    // 列挙型のバリアント（反駁不能な形）
+    let e = E.V(7, String.from("e"))
+    let E.V(n, _) = e
+    match e { E.V(_, t) => println("{} {}", n, t) }
+    // 入れ子のフィールドの場所
+    let o = Outer { p: P { x: 8, y: 9 }, name: String.from("o") }
+    let P { x: ox, .. } = o.p
+    println("{} {} {}", ox, o.p.y, o.name)
+    // 参照の参照外しから Copy の欄を取り出す
+    let r = &o
+    let Outer { p: P { y: ry, .. }, .. } = *r
+    println("{} {}", ry, r.name)
+    drops()
+}

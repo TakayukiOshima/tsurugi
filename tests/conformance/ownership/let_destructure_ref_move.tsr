@@ -1,0 +1,8 @@
+// expect: error E3013
+// §7.2：参照の参照外しを分割して、Copy でない欄をムーブできない
+struct R { a: i32, s: String }
+fn take(r: &R) -> String {
+    let R { s, .. } = *r
+    s
+}
+fn main() {}
