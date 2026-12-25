@@ -1,0 +1,9 @@
+// expect: error E2030
+// §5.7：self を取らない関連関数は値 A の呼出しにならない
+struct A
+impl A {
+    fn make(x: i32) -> i32 { x }
+}
+fn main() {
+    let _x = A.make()
+}

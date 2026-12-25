@@ -72,7 +72,7 @@ impl<'t> Lowerer<'t> {
         Lowerer {
             tcx,
             scope: tcx.scope_for(d),
-            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], let_else: vec![], if_let_no_else: vec![] },
+            body: Body { owner: d, exprs: vec![], pats: vec![], locals: vec![], params: vec![], value: 0, closures: vec![], desugared_wild: vec![], let_else: vec![], if_let_no_else: vec![], unit_recvs: Default::default() },
             scopes: vec![vec![]],
             loops: vec![],
             pending_label: None,
@@ -907,7 +907,16 @@ impl<'t> Lowerer<'t> {
                         }
                         (t, _) => self.target_to_expr(t, field.span),
                     };
+                    let unit_recv = match &callee_kind {
+                        ExprKind::TypeRelative { ty, .. } => self.unit_struct_of(ty),
+                        _ => None,
+                    };
                     let c = self.add(callee_kind, field.span);
+                    if let Some(d) = unit_recv {
+                        // `A.m(…)`：A が単位構造体なら、値 `A` を受け手にする場合に備えて式を作っておく（§5.7）
+                        let r = self.add(ExprKind::Path { res: Res::Def(d), generic_args: None }, recv.span);
+                        self.body.unit_recvs.insert(c, r);
+                    }
                     let args = args.iter().map(|a| self.lower_arg(a)).collect();
                     ExprKind::Call(c, args)
                 } else {
@@ -1150,6 +1159,16 @@ impl<'t> Lowerer<'t> {
             A::TypeExpr(_) | A::Error => ExprKind::Error,
         };
         self.add(kind, span)
+    }
+
+    /// 型が（型引数を持たない）単位構造体なら、その定義
+    fn unit_struct_of(&self, ty: &Ty) -> Option<DefId> {
+        let TyKind::Adt(d, substs) = ty.kind() else { return None };
+        if self.tcx.def(*d).kind != DefKind::Struct || !substs.is_empty() {
+            return None;
+        }
+        let a = self.tcx.adts.get(d)?;
+        (a.variants[0].ctor == CtorKind::Unit).then_some(*d)
     }
 
     fn target_to_expr(&mut self, t: Target, span: Span) -> ExprKind {
