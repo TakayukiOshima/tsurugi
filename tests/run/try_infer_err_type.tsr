@@ -1,0 +1,20 @@
+// `?` の時点で誤りの型が決まっていない `s.parse()?`：決まった後に From で変換する（§9.2）
+fn sum(a: &str, b: &str) -> Result[i64, std.error.Error] {
+    let x: i64 = a.parse()?
+    let y: i64 = b.parse()?
+    Ok(x + y)
+}
+
+fn same(a: &str) -> Result[u8, std.str.ParseIntError] {
+    let x: u8 = a.parse()?
+    Ok(x / 2)
+}
+
+fn main() {
+    println("{:?}", sum("1", "2"))
+    match sum("1", "zz") {
+        Ok(_) => println("unexpected"),
+        Err(e) => println("error: {}", e),
+    }
+    println("{:?} {:?}", same("10"), same("300"))
+}

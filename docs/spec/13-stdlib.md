@@ -142,7 +142,12 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - `str` は UTF-8 のバイト列のスライス、`String` は所有する可変長の UTF-8 文字列である。`String` は `Deref[Target = str]` を実装し、`&String` は `&str` に変換される。
 - 長さ（`len()`）はバイト数である。文字の反復は `chars()`、バイトは `as_bytes()`。
 - 部分文字列の境界が文字の途中にあればパニックする。
-- `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す（整数は `ParseIntError`）。
+- `s.parse[T]()` は `T: FromStr` について文字列を解析し、`Result[T, T.Err]` を返す。標準ライブラリの型は次のとおり。前後の空白は受け付けない（先に `trim` する）。
+  - 整数：10 進の数字列（符号付きの型は先頭に `-` を付けてよい）。誤りは `ParseIntError`（空・不正な数字・範囲外）。
+  - `f64`・`f32`：`[+|-] 数字列 [. 数字列] [(e|E) [+|-] 数字列]`（小数点の前後のどちらかに数字が要る。`1.`・`.5` は可）と、大文字・小文字を区別しない `inf`・`infinity`・`nan`（符号を付けてよい）。値はその型で表せる最も近い値に丸める（`f32` も `f64` を経由せず直接丸める）。表せないほど大きければ無限大、小さければ 0。`_`・16 進は受け付けない。誤りは `ParseFloatError`（`Empty`・`Invalid`）。
+  - `bool`：`"true"`・`"false"` だけ（大文字・小文字を区別する）。誤りは `ParseBoolError`。
+  - `char`：ちょうど 1 文字。誤りは `ParseCharError`（`Empty`・`TooManyChars`）。
+  - これらの誤りの型は `Display` を実装し、`std.error.Error` に `From` で変換できる（`?` で使える）。
 - `std.str.from_utf8(b)`・`String.from_utf8(v)` はバイト列を検査して文字列にする（不正なら `Utf8Error`）。`String.from_utf8_lossy(b)` は不正な部分を U+FFFD に置き換える。
 - **パターン**：検索・分割のメソッドの引数は、トレイト `std.str.Pattern` を実装する型（`&str`：部分文字列、`char`：その1文字、`FnMut(char) -> bool`：条件を満たす1文字（`char.is_whitespace` のような関数も）、`&String`、`&&str`）である。空の文字列は、すべての文字の境界に長さ 0 で一致する（`"ab".split("")` は `["", "a", "b", ""]`）。それ以外の型を渡すと E2020。
 - 検索：`find(p)`・`rfind(p)`（一致の始まりのバイト位置）、`contains(p)`・`starts_with(p)`・`ends_with(p)`、`matches(p)`（一致した部分の反復子）・`match_indices(p)`（位置との組）。

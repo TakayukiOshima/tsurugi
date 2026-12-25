@@ -1,0 +1,9 @@
+// expect: ok
+// §13.5：f64・f32・bool・char は FromStr を実装する
+fn main() {
+    let a: f64 = "2.5".parse().unwrap()
+    let b = "1e2".parse[f32]().unwrap()
+    let c: bool = "false".parse().unwrap()
+    let d: char = "z".parse().unwrap()
+    assert(a == 2.5 && b == 100.0 && !c && d == 'z' && "1,5".parse[f64]().is_err())
+}

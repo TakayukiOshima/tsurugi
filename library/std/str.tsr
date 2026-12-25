@@ -874,6 +874,123 @@ impl std.fmt.Display for ParseIntError {
     }
 }
 
+/// 浮動小数点数の解析の誤り（§13.5）
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseFloatError {
+    Empty
+    Invalid
+}
+
+impl std.fmt.Display for ParseFloatError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            ParseFloatError.Empty => f.write_str("cannot parse float from empty string")
+            ParseFloatError.Invalid => f.write_str("invalid float literal")
+        }
+    }
+}
+
+/// `bool` の解析の誤り：`true`・`false` 以外の文字列
+@derive(Debug, Clone, Copy, Eq)
+pub struct ParseBoolError
+
+impl std.fmt.Display for ParseBoolError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("provided string was not `true` or `false`") }
+}
+
+/// `char` の解析の誤り
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseCharError {
+    Empty
+    TooManyChars
+}
+
+impl std.fmt.Display for ParseCharError {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result {
+        match self {
+            ParseCharError.Empty => f.write_str("cannot parse char from empty string")
+            ParseCharError.TooManyChars => f.write_str("too many characters in string")
+        }
+    }
+}
+
+/// 浮動小数点数の構文を検査する：[+-] 数字列 [. 数字列] [(e|E) [+-] 数字列]（小数点の前後のどちらかに数字が要る）、
+/// または大文字・小文字を区別しない inf・infinity・nan（符号を付けてよい）
+pub fn check_float_syntax(s: &str) -> Result[(), ParseFloatError] {
+    let b = s.as_bytes()
+    if b.len() == 0 { return Err(ParseFloatError.Empty) }
+    let mut i = 0usize
+    if b[0] == 43u8 || b[0] == 45u8 { i = 1 }
+    let rest = &s[i..]
+    if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") || rest.eq_ignore_ascii_case("nan") {
+        return Ok(())
+    }
+    let mut digits = 0usize
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        i += 1
+        digits += 1
+    }
+    if i < b.len() && b[i] == 46u8 {
+        i += 1
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return Err(ParseFloatError.Invalid) }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1
+        if i < b.len() && (b[i] == 43u8 || b[i] == 45u8) { i += 1 }
+        let start = i
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i += 1 }
+        if i == start { return Err(ParseFloatError.Invalid) }
+    }
+    if i != b.len() { return Err(ParseFloatError.Invalid) }
+    Ok(())
+}
+
+impl FromStr for f64 {
+    type Err = ParseFloatError
+    fn from_str(s: &str) -> Result[f64, ParseFloatError] {
+        check_float_syntax(s)?
+        // SAFETY: s の len バイトは読める。tsr_parse_f64 はそれだけを読み、構文は検査済み
+        Ok(unsafe { std.sys.tsr_parse_f64(s.as_ptr(), s.len()) })
+    }
+}
+
+impl FromStr for f32 {
+    type Err = ParseFloatError
+    fn from_str(s: &str) -> Result[f32, ParseFloatError] {
+        check_float_syntax(s)?
+        // SAFETY: 同上（f32 へ直接丸めるので、f64 を経由する二重の丸めは起きない）
+        Ok(unsafe { std.sys.tsr_parse_f32(s.as_ptr(), s.len()) })
+    }
+}
+
+impl FromStr for bool {
+    type Err = ParseBoolError
+    fn from_str(s: &str) -> Result[bool, ParseBoolError] {
+        if s == "true" {
+            Ok(true)
+        } else if s == "false" {
+            Ok(false)
+        } else {
+            Err(ParseBoolError)
+        }
+    }
+}
+
+impl FromStr for char {
+    type Err = ParseCharError
+    fn from_str(s: &str) -> Result[char, ParseCharError] {
+        let mut it = s.chars()
+        match it.next() {
+            None => Err(ParseCharError.Empty)
+            Some(c) => if it.next().is_none() { Ok(c) } else { Err(ParseCharError.TooManyChars) }
+        }
+    }
+}
+
 /// radix 進（2〜36）の整数を解析する。符号と絶対値を返す。絶対値の上限は正なら max_pos、負なら max_neg。
 /// signed でなければ `-` は不正な数字
 pub fn parse_radix(s: &str, radix: u32, signed: bool, max_pos: u128, max_neg: u128) -> Result[(bool, u128), ParseIntError] {

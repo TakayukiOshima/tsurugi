@@ -1,0 +1,28 @@
+"1.5" -> 1.5 (4609434218613702656)
+"-2" -> -2 (13835058055282163712)
+"+3." -> 3 (4613937818241073152)
+".25" -> 0.25 (4598175219545276416)
+"1e3" -> 1000 (4652007308841189376)
+"2.5E-2" -> 0.025 (4582862980812216730)
+"1e+5" -> 100000 (4681608360884174848)
+"inf" -> inf (9218868437227405312)
+"-Infinity" -> -inf (18442240474082181120)
+"NaN" -> NaN (9221120237041090560)
+"0.1" -> 0.1 (4591870180066957722)
+"1e400" -> inf (9218868437227405312)
+"4.9e-324" -> 5e-324 (1)
+"" -> err cannot parse float from empty string
+"abc" -> err invalid float literal
+"1.2.3" -> err invalid float literal
+"1e" -> err invalid float literal
+"." -> err invalid float literal
+"-" -> err invalid float literal
+" 1" -> err invalid float literal
+"1_0" -> err invalid float literal
+"0x10" -> err invalid float literal
+16777216 0.1 1036831949 inf
+true あ Err(ParseBoolError) Err(TooManyChars) Err(Empty)
+provided string was not `true` or `false` | too many characters in string | cannot parse float from empty string
+Ok(3.25)
+error: invalid float literal
+[exit 0]

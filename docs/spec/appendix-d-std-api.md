@@ -2842,6 +2842,61 @@ pub enum ParseIntError
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
 
 ```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseFloatError
+```
+浮動小数点数の解析の誤り（§13.5）
+
+**`impl std.fmt.Display for ParseFloatError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct ParseBoolError
+```
+`bool` の解析の誤り：`true`・`false` 以外の文字列
+
+**`impl std.fmt.Display for ParseBoolError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub enum ParseCharError
+```
+`char` の解析の誤り
+
+**`impl std.fmt.Display for ParseCharError`**
+
+- `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+```tsurugi
+pub fn check_float_syntax(s: &str) -> Result[(), ParseFloatError]
+```
+浮動小数点数の構文を検査する：[+-] 数字列 [. 数字列] [(e|E) [+-] 数字列]（小数点の前後のどちらかに数字が要る）、 または大文字・小文字を区別しない inf・infinity・nan（符号を付けてよい）
+
+**`impl FromStr for f64`**
+
+- `type Err = ParseFloatError`
+- `fn from_str(s: &str) -> Result[f64, ParseFloatError]`
+
+**`impl FromStr for f32`**
+
+- `type Err = ParseFloatError`
+- `fn from_str(s: &str) -> Result[f32, ParseFloatError]`
+
+**`impl FromStr for bool`**
+
+- `type Err = ParseBoolError`
+- `fn from_str(s: &str) -> Result[bool, ParseBoolError]`
+
+**`impl FromStr for char`**
+
+- `type Err = ParseCharError`
+- `fn from_str(s: &str) -> Result[char, ParseCharError]`
+
+```tsurugi
 pub fn parse_radix(s: &str, radix: u32, signed: bool, max_pos: u128, max_neg: u128) -> Result[(bool, u128), ParseIntError]
 ```
 radix 進（2〜36）の整数を解析する。符号と絶対値を返す。絶対値の上限は正なら max_pos、負なら max_neg。 signed でなければ `-` は不正な数字
@@ -4628,6 +4683,18 @@ pub struct Error
 **`impl std.convert.From[std.str.ParseIntError] for Error`**
 
 - `fn from(e: std.str.ParseIntError) -> Error`
+
+**`impl std.convert.From[std.str.ParseFloatError] for Error`**
+
+- `fn from(e: std.str.ParseFloatError) -> Error`
+
+**`impl std.convert.From[std.str.ParseBoolError] for Error`**
+
+- `fn from(e: std.str.ParseBoolError) -> Error`
+
+**`impl std.convert.From[std.str.ParseCharError] for Error`**
+
+- `fn from(e: std.str.ParseCharError) -> Error`
 
 **`impl std.convert.From[std.fs.IoError] for Error`**
 

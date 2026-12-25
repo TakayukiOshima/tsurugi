@@ -1,0 +1,33 @@
+// f64・f32・bool・char の FromStr（§13.5）
+fn show_f64(s: &str) {
+    match s.parse[f64]() {
+        Ok(v) => println("{:?} -> {} ({})", s, v, v.to_bits()),
+        Err(e) => println("{:?} -> err {}", s, e),
+    }
+}
+
+fn sum(a: &str, b: &str) -> Result[f64, std.error.Error] {
+    let x: f64 = a.parse()?
+    let y: f64 = b.parse()?
+    Ok(x + y)
+}
+
+fn main() {
+    let xs = ["1.5", "-2", "+3.", ".25", "1e3", "2.5E-2", "1e+5", "inf", "-Infinity", "NaN", "0.1", "1e400", "4.9e-324", "", "abc", "1.2.3", "1e", ".", "-", " 1", "1_0", "0x10"]
+    for s in xs.iter() {
+        show_f64(*s)
+    }
+    let f: f32 = "16777217".parse().unwrap()
+    let g: f32 = "0.1".parse().unwrap()
+    let h: f32 = "1e39".parse().unwrap()
+    println("{} {} {} {}", f, g, g.to_bits(), h)
+    let b: bool = "true".parse().unwrap()
+    let c: char = "あ".parse().unwrap()
+    println("{} {} {:?} {:?} {:?}", b, c, "True".parse[bool](), "ab".parse[char](), "".parse[char]())
+    println("{} | {} | {}", "yes".parse[bool]().unwrap_err(), "xy".parse[char]().unwrap_err(), "".parse[f32]().unwrap_err())
+    println("{:?}", sum("1.25", "2"))
+    match sum("1.25", "x") {
+        Ok(_) => println("unexpected"),
+        Err(e) => println("error: {}", e),
+    }
+}
