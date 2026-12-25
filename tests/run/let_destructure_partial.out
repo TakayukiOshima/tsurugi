@@ -1,0 +1,17 @@
+1 2 1 2
+5 s
+t 6
+7 e
+8 9 o
+9 o
+inner a 3
+drop a
+after inner, r.c = 3
+x = t0
+c2 = 9 qa
+drop qa
+drop qb
+drop t0
+drop t1
+drop b
+[exit 0]

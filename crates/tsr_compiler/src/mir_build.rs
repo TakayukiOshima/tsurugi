@@ -1392,6 +1392,12 @@ impl<'a> Builder<'a> {
                         self.push(StmtKind::StorageLive(m), *span);
                         self.schedule_drop(m);
                     }
+                    // 初期化式が場所（`r`・`r.f`・`*p`）なら、その場所から直接束縛する（§6.1）。
+                    // 一時値に移さないので、Copy の部分を取り出しても元の値は使え、ムーブするのは束縛した部分だけになる
+                    (None, Some(i)) if self.is_plain_place_expr(*i) => {
+                        let place = self.expr_place(*i, false);
+                        self.bind_pat(*pat, place);
+                    }
                     (None, Some(i)) => {
                         let it = self.tr.expr_ty_adjusted(*i);
                         let t = self.new_local(it, false, None, *span, false);
@@ -1418,6 +1424,22 @@ impl<'a> Builder<'a> {
                 }
                 self.pop_scope(span);
             }
+        }
+    }
+
+    /// 調整のない、局所変数から始まるフィールド・参照外しの連なり（`r`・`r.a.b`・`t.0`・`*p`・`(*p).f`）か
+    fn is_plain_place_expr(&self, e: ExprId) -> bool {
+        if self.tr.adjustments.get(&e).map(|a| !a.is_empty()).unwrap_or(false) {
+            return false;
+        }
+        match &self.hir.expr(e).kind {
+            ExprKind::Local(_) => true,
+            ExprKind::Field(x, ..) | ExprKind::TupleField(x, ..) => self.is_plain_place_expr(*x),
+            // 参照外しは組込みの参照・生ポインタのものだけ（Deref の実装を呼ぶものは除く）
+            ExprKind::Unary(AUnOp::Deref, x) => {
+                matches!(self.tr.expr_ty_adjusted(*x).kind(), TyKind::Ref(..)) && self.is_plain_place_expr(*x)
+            }
+            _ => false,
         }
     }
 

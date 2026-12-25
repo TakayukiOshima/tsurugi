@@ -239,6 +239,8 @@ fn needs_space(p: K, k: K, pp: Option<K>) -> bool {
         (_, Comma) | (_, Semi) => false,
         (Comma, _) | (Semi, _) => !matches!(k, RParen | RBracket),
         (_, Dot) | (Dot, _) => false,
+        // パターンの残り `R { a, .. }`・`E.V { .. }` の `{`・`}` との間には空白を入れる
+        (DotDot, RBrace) | (LBrace, DotDot) => true,
         (_, DotDot) | (DotDot, _) | (_, DotDotEq) | (DotDotEq, _) => false,
         (_, Question) => false,
         (At, _) => false,
@@ -279,6 +281,12 @@ mod tests {
         assert!(a.contains("    if x > 2 { println(\"a\") }"));
         let t = format_source("fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n", &Config::default()).unwrap();
         assert_eq!(t, "fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n");
+    }
+
+    #[test]
+    fn struct_pattern_rest() {
+        let src = "fn f(r: R, s: S) -> S {\n    let R { a, .. } = r\n    if let E.V { .. } = e { return s }\n    S { b: a, ..s }\n}\n";
+        assert_eq!(format_source(src, &Config::default()).unwrap(), src);
     }
 
     #[test]

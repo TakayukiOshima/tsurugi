@@ -1,0 +1,9 @@
+// expect: error E3015
+// §7.3：Drop を実装する型を let で分割して欄をムーブできない
+struct N { n: String }
+struct W { n: N }
+impl Drop for W { fn drop(&mut self) {} }
+fn main() {
+    let w = W { n: N { n: String.from("x") } }
+    let W { n } = w
+}
