@@ -31,6 +31,7 @@ typeck-no-method = no method named `{ $name }` found for `{ $ty }`
 typeck-no-field = no field `{ $name }` on type `{ $ty }`
     .label = unknown field
 typeck-cannot-index = cannot index `{ $ty }` with `{ $idx }`
+    .str = strings are indexed by byte ranges (`&s[a..b]`); to get a character use `s.chars().nth(i)`, and for a byte use `s.as_bytes()[i]`
 typeck-bad-index = expected a single index expression
 typeck-invalid-assign-lhs = invalid left-hand side of assignment
 typeck-binop-unsupported = operator `{ $op }` cannot be applied to type `{ $ty }`

@@ -2582,12 +2582,21 @@ impl<'a> FnCtxt<'a> {
             }
         }
         let bts = self.resolve(&bt);
-        self.err(
-            Diagnostic::error("E2017", "typeck-cannot-index")
-                .arg("ty", self.tcx.ty_str(&bts))
-                .arg("idx", self.ty_str(&it))
-                .span(self.span(e)),
-        );
+        let mut d = Diagnostic::error("E2017", "typeck-cannot-index")
+            .arg("ty", self.tcx.ty_str(&bts))
+            .arg("idx", self.ty_str(&it))
+            .span(self.span(e));
+        // 文字列を整数で添字アクセスした：バイト位置の範囲か、文字・バイトのメソッドを案内する（§13.5）
+        let mut base = bts.clone();
+        while let TyKind::Ref(_, _, x) = base.kind() {
+            base = x.clone();
+        }
+        let is_string = matches!(base.kind(), TyKind::Str) || matches!(base.kind(), TyKind::Adt(d, _) if Some(*d) == self.tcx.lang("String"));
+        let it_r = self.resolve(&it);
+        if is_string && (matches!(it_r.kind(), TyKind::Int(_)) || self.inf.var_kind(&it_r) == Some(VarKind::Int)) {
+            d = d.note("typeck-cannot-index.str");
+        }
+        self.err(d);
         Ty::error()
     }
 

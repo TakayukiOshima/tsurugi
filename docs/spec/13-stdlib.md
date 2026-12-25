@@ -149,6 +149,19 @@ trait Debug   { fn fmt(&self, f: &mut Formatter) -> fmt.Result }
 - 分割：`split(p)`（区切りが続けば空の部分も返す。空の文字列は `[""]`）、`split_terminator(p)`（末尾の空の部分を返さない）、`rsplit(p)`（末尾から）、`splitn(n, p)`・`rsplitn(n, p)`（最大 n 個で、最後の部分は残り全体）、`split_once(p)`・`rsplit_once(p)`（最初・最後の一致で2つに分けた `Option[(&str, &str)]`）、`split_whitespace()`（空白で区切った空でない部分。末尾からも）、`lines()`（`\n` で区切り、行末の `\r` を取り除く。最後が改行なら空の行を返さない）。返す部分文字列は元の文字列を借用する。
 - 取り除く：`strip_prefix(p)`・`strip_suffix(p)`（一致すれば残りを `Some`）、`trim_matches(p)`・`trim_start_matches(p)`・`trim_end_matches(p)`（くり返し取り除く）、`trim`・`trim_start`・`trim_end`（Unicode の White_Space。全角空白 U+3000 を含む）。置き換え：`replace(p, to)`・`replacen(p, to, n)`（先頭から n 個まで。空の文字列のパターンはすべての境界に一致するので `"x".replace("", "y")` は `"yxy"`）。
 - 文字：`chars()`、`char_indices()`（バイト位置との組。末尾からも）、`char_count()`、`is_char_boundary(i)`。大文字・小文字：`to_uppercase`・`to_lowercase`（Unicode の対応。`"Straße".to_uppercase()` は `"STRASSE"` のように長さが変わることがあり、`to_lowercase` は語末の `Σ`（前に Cased の文字があり、後ろに続かないもの。Case_Ignorable の文字は読み飛ばす）を `ς` にする）。ASCII：`is_ascii`・`eq_ignore_ascii_case`・`to_ascii_uppercase`・`to_ascii_lowercase`（ASCII の英字だけを変える）。
+- **範囲の添字**：`&s[a..b]`・`&s[a..]`・`&s[..b]`・`&s[a..=b]`・`&s[..=b]`・`&s[..]` はバイト位置の範囲の部分文字列（`&str`）を返す（`str` と `String` の `Index` の実装）。範囲が逆向きか長さを超えるか、両端が文字の境界でなければ、添字を書いた位置でパニックする（`@track_caller`）。パニックさせずに調べるには `get(r)` を使う。
+
+```tsurugi
+fn main() {
+    let s = String.from("héllo wörld")
+    assert(&s[..3] == "hé" && &s[7..] == "wörld" && &s[1..=2] == "é")
+    let j = "日本語"
+    assert(&j[3..6] == "本" && j.get(0..1).is_none())
+}
+```
+  - 結果は大きさの決まらない `str` なので、`&` を付けずに値として取り出せない（E3013）。
+  - 整数の添字 `s[i]` は書けない（E2017。文字は `s.chars().nth(i)`、バイトは `s.as_bytes()[i]` を案内する）。
+  - `&mut s[a..b]`（可変な部分文字列）は v0.1 では提供しない。
 - `split_inclusive(p)` は区切りを各部分の末尾に含めて区切る（末尾が空の部分は返さない）。`get(r)` はバイト位置の範囲 r の部分を、範囲外か文字の境界でなければ `None` として返す（パニックしない）。
 - `String` は `push`・`push_str`・`pop`（末尾の文字）・`insert(i, c)`・`insert_str(i, s)`・`remove(i)`（バイト位置 i の文字を取り除いて返す）・`retain(f)`・`truncate`・`split_off`・`clear`・`make_ascii_uppercase`・`make_ascii_lowercase`・`capacity`・`reserve` を持つ。`s + "…"`（`s` をムーブして付け足す、`Add[&str]`）と `s += "…"`（`AddAssign[&str]`）も使える（§8.7）。位置が文字の境界でないか範囲外ならパニックする（`@track_caller`）。
 - `char` は `is_digit`・`is_alphabetic`・`is_alphanumeric`・`is_numeric`・`is_uppercase`・`is_lowercase`・`is_whitespace`・`is_control`、`is_ascii`・`is_ascii_digit`・`is_ascii_alphabetic`・`is_ascii_alphanumeric`・`is_ascii_uppercase`・`is_ascii_lowercase`・`is_ascii_hexdigit`・`is_ascii_whitespace`・`is_ascii_punctuation`・`is_ascii_graphic`・`is_ascii_control`、`to_uppercase()`・`to_lowercase()`（`std.unicode.ToUppercase`・`ToLowercase`：1〜3文字を返す反復子で、`{}` で表示すると文字を並べる。`'ß'.to_uppercase()` は `S`・`S`）、`to_ascii_uppercase`・`to_ascii_lowercase`・`eq_ignore_ascii_case`、`to_digit()`（10進）・`to_digit_radix(r)`、`char.from_digit(d, r)`・`char.from_u32(v)`（サロゲートと範囲外は `None`）、`len_utf8`・`to_string` を持つ。

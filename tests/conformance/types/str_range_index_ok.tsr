@@ -1,0 +1,9 @@
+// expect: ok
+// §13.5：文字列はバイト位置の範囲で添字アクセスでき、結果は &str
+fn tail(s: &str, n: usize) -> &str { &s[s.len() - n..] }
+fn main() {
+    let s = String.from("abc日本")
+    let a: &str = &s[..3]
+    let b = &s[3..6]
+    assert(a == "abc" && b == "日" && tail(&s, 3) == "本" && &s[..] == "abc日本")
+}

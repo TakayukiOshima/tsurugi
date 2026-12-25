@@ -1,0 +1,17 @@
+error[E2017]: cannot index `String` with `{integer}`
+ --> str_index_int.tsr:5:14
+  |
+5 |     let _a = s[0]
+  |              ^^^^ 
+  |
+  = note: strings are indexed by byte ranges (`&s[a..b]`); to get a character use `s.chars().nth(i)`, and for a byte use `s.as_bytes()[i]`
+
+error[E2017]: cannot index `&str` with `{integer}`
+ --> str_index_int.tsr:6:14
+  |
+6 |     let _b = t[1]
+  |              ^^^^ 
+  |
+  = note: strings are indexed by byte ranges (`&s[a..b]`); to get a character use `s.chars().nth(i)`, and for a byte use `s.as_bytes()[i]`
+
+aborting due to 2 previous error(s)

@@ -180,6 +180,37 @@ impl['a] std.ops.Add[&'a str] for String {
 impl['a] std.ops.AddAssign[&'a str] for String {
     fn add_assign(&mut self, rhs: &'a str) { self.push_str(rhs) }
 }
+// `&s[a..b]` などは str の範囲の添字に任せる（§13.5）
+impl std.ops.Index[std.ops.Range[usize]] for String {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.Range[usize]) -> &str { &self.as_str()[r] }
+}
+impl std.ops.Index[std.ops.RangeFrom[usize]] for String {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeFrom[usize]) -> &str { &self.as_str()[r] }
+}
+impl std.ops.Index[std.ops.RangeTo[usize]] for String {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeTo[usize]) -> &str { &self.as_str()[r] }
+}
+impl std.ops.Index[std.ops.RangeInclusive[usize]] for String {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeInclusive[usize]) -> &str { &self.as_str()[r] }
+}
+impl std.ops.Index[std.ops.RangeToInclusive[usize]] for String {
+    type Output = str
+    @track_caller
+    fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &str { &self.as_str()[r] }
+}
+impl std.ops.Index[std.ops.RangeFull] for String {
+    type Output = str
+    fn index(&self, r: std.ops.RangeFull) -> &str { &self.as_str()[r] }
+}
+
 impl std.clone.Clone for String {
     fn clone(&self) -> String { String { vec: self.vec.clone() } }
 }

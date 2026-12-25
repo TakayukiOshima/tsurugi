@@ -2606,6 +2606,36 @@ pub struct ChunkByMut['a, T, P]
 - `pub fn to_uppercase(&self) -> String` — 大文字にした新しい文字列（Unicode の対応。`ß` → `SS` のように長さが変わることがある）
 - `pub fn to_lowercase(&self) -> String` — 小文字にした新しい文字列（Unicode の対応）。語末の `Σ` は `ς` にする
 
+**`impl std.ops.Index[std.ops.Range[usize]] for str`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.Range[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeFrom[usize]] for str`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeFrom[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeTo[usize]] for str`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeTo[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeInclusive[usize]] for str`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeInclusive[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeToInclusive[usize]] for str`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeFull] for str`**
+
+- `type Output = str`
+- `fn index(&self, _r: std.ops.RangeFull) -> &str`
+
 **`impl std.cmp.Eq for str`**
 
 - `fn eq(&self, other: &str) -> bool`
@@ -2892,6 +2922,36 @@ pub struct String
 **`impl['a] std.ops.AddAssign[&'a str] for String`**
 
 - `fn add_assign(&mut self, rhs: &'a str)`
+
+**`impl std.ops.Index[std.ops.Range[usize]] for String`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.Range[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeFrom[usize]] for String`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeFrom[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeTo[usize]] for String`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeTo[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeInclusive[usize]] for String`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeInclusive[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeToInclusive[usize]] for String`**
+
+- `type Output = str`
+- `@track_caller fn index(&self, r: std.ops.RangeToInclusive[usize]) -> &str`
+
+**`impl std.ops.Index[std.ops.RangeFull] for String`**
+
+- `type Output = str`
+- `fn index(&self, r: std.ops.RangeFull) -> &str`
 
 **`impl std.clone.Clone for String`**
 

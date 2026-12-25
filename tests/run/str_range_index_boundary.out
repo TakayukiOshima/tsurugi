@@ -1,0 +1,4 @@
+h
+panic at str_range_index_boundary.tsr:5:14: byte index 2 is not a char boundary
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

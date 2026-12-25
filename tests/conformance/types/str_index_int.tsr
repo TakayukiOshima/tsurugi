@@ -1,0 +1,6 @@
+// expect: error E2017
+// §13.5：文字列は整数で添字アクセスできない（文字は chars、バイトは as_bytes）
+fn main() {
+    let s = String.from("abc")
+    let _c = s[0]
+}
