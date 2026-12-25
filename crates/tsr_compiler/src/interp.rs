@@ -147,6 +147,8 @@ pub struct Interp<'a> {
     /// std.thread で作ったスレッド：(関数ポインタ, 引数)。実行を始めたら None。
     /// インタプリタはスレッドを協調的に動かす：join・待機（futex）・sleep・yield のときに、まだ動いていないスレッドを最後まで実行する
     threads: Vec<Option<(Ptr, Ptr)>>,
+    /// sleep で進めた単調時計の量（ナノ秒）。インタプリタは実際には待たず、時計だけ進める
+    sleep_offset: u128,
     /// vtable（項目の列）。トレイトオブジェクトの vtable へのポインタは VTABLE_BASE + 番号で表す
     vtables: Vec<Vec<Bytes>>,
     vtable_ids: HashMap<(Ty, Ty), usize>,
@@ -203,6 +205,7 @@ impl<'a> Interp<'a> {
             panicking: false,
             fn_ptrs: vec![],
             threads: vec![],
+            sleep_offset: 0,
             vtables: vec![],
             vtable_ids: HashMap::new(),
             call_stack: vec![],
@@ -1548,6 +1551,12 @@ impl<'a> Interp<'a> {
                 Bytes::default()
             }
             "tsr_sleep_ns" | "tsr_thread_yield" => {
+                if name == "tsr_sleep_ns" {
+                    // 待つ代わりに単調時計を進める（sleep の後の経過時間は眠った時間以上になる）
+                    if let Some(a) = args.first() {
+                        self.sleep_offset = self.sleep_offset.saturating_add(a.to_u128());
+                    }
+                }
                 if let Some(i) = self.threads.iter().position(|t| t.is_some()) {
                     self.run_thread(i, span)?;
                 }
@@ -1716,7 +1725,7 @@ impl<'a> Interp<'a> {
             "tsr_alloc_failed" => return self.err("memory allocation failed", span),
             "tsr_argc" => Bytes::from_u128(std::env::args().count().saturating_sub(0) as u128, 8),
             "tsr_clock_ns" => Bytes::from_u128(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0),
+                (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u128).unwrap_or(0) + self.sleep_offset) & (u64::MAX as u128),
                 8,
             ),
             "tsr_clock_realtime_ns" => Bytes::from_u128(

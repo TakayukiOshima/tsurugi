@@ -52,6 +52,7 @@
 | §13.10b | 変換の誤り（情報を失いうる数値の into、From と Into の重なり、自分自身への From の重なり） | conformance/generics/into_lossy_int, conformance/generics/into_from_conflict, conformance/generics/from_reflexive_conflict |
 | §8.10.4 | dyn Trait の固有メソッド（定義したパッケージの外では E2031） | conformance/generics/dyn_inherent_impl, run/any |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
+| §13.9.2 | std.time の Duration・Instant・SystemTime（作り方・読み方・演算と検査付きの演算・書式と精度・合計・sleep・UNIX_EPOCH・負になる引き算のパニック、u32 以外を掛ける・整数を足す誤り） | run/time_duration、run/time_duration_overflow、types/duration_ok、types/duration_mul_u64、types/duration_add_int |
 | §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |
 | §8.5・§8.6 | 長さの式を含む型を対象とする実装（`impl[comptime N] … for [N + 1]T`）の選択・重なり・comptime 引数の決定（E2074） | run/impl_len_expr、generics/impl_len_expr_ok、impl_len_expr_overlap、impl_len_expr_unconstrained、impl_len_expr_generic_no_impl、impl_len_expr_no_match |
 | §4.7・§8.5 | 掛け算を含む長さの式（多項式の正規化・定数での割り算・多項式の逆算・`[N * N]T` を対象とする実装） | run/array_len_poly、types/array_len_poly_normalize_ok、array_len_poly_solve_ok、array_len_poly_ambiguous、array_len_poly_no_solution、array_len_poly_mismatch、generics/impl_len_poly_ok、impl_len_poly_param_coefficient、impl_len_poly_no_match |

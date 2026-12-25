@@ -27,6 +27,9 @@ impl std.fmt.Display for Error {
 impl std.convert.From[std.str.ParseIntError] for Error {
     fn from(e: std.str.ParseIntError) -> Error { Error { message: format("{}", e) } }
 }
+impl std.convert.From[std.time.SystemTimeError] for Error {
+    fn from(e: std.time.SystemTimeError) -> Error { Error { message: format("{}", e) } }
+}
 impl std.convert.From[std.str.ParseFloatError] for Error {
     fn from(e: std.str.ParseFloatError) -> Error { Error { message: format("{}", e) } }
 }

@@ -1,0 +1,7 @@
+// expect: error E2025
+// §13.9.2 条項 4：Duration に掛けられるのは u32
+use std.time.Duration
+fn main() {
+    let n: u64 = 3
+    let _d = Duration.from_secs(1) * n
+}

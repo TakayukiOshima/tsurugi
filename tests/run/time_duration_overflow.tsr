@@ -1,0 +1,9 @@
+// §13.9.2 条項 4：Duration の引き算が負になるとパニックする（checked_sub は None）
+use std.time.Duration
+fn main() {
+    let a = Duration.from_millis(10)
+    let b = Duration.from_millis(20)
+    println("{:?}", a.checked_sub(b))
+    let c = a - b
+    println("unreachable {:?}", c)
+}

@@ -124,6 +124,16 @@ impl[T] Drop for JoinHandle[T] {
     }
 }
 
+/// 現在のスレッドを d だけ止める（ナノ秒で表せないほど長ければ、表せる最大まで）
+pub fn sleep(d: std.time.Duration) {
+    let ns = match d.as_secs().checked_mul(1000000000) {
+        Some(s) => match s.checked_add(d.subsec_nanos() as u64) { Some(n) => n, None => 18446744073709551615 }
+        None => 18446744073709551615
+    }
+    // SAFETY: 引数に制約はない
+    unsafe { std.sys.tsr_sleep_ns(ns) }
+}
+
 /// 現在のスレッドを ms ミリ秒止める
 pub fn sleep_ms(ms: u64) {
     // SAFETY: 引数に制約はない
