@@ -48,6 +48,8 @@
 | §13.5 | 文字列の範囲の添字の誤り（文字の境界でない・長さを超えるときの呼出し元の位置でのパニック、整数の添字、& のない取り出し） | run/str_range_index_boundary, run/str_range_index_oob, conformance/types/str_index_int, conformance/types/str_range_by_value, ui/str_index_int |
 | §13.10a | std.any（TypeId、dyn Any の is・downcast_ref・downcast_mut、Box[dyn Any] の downcast、dyn Any + Send、スレッドをまたぐ受け渡し、TypeId をキーにした表、コンパイル時評価） | run/any, conformance/generics/any_ok |
 | §13.10a・§7.12.3 | 短い参照を dyn Any にする・Any を要求する関数に渡す・'static でない型引数 | conformance/generics/any_local_ref, conformance/generics/any_short_ref_coerce, conformance/generics/any_short_ref_bound, conformance/generics/any_param_not_static, ui/any_errors |
+| §13.10b | From から導く Into、自分自身・Box・Option への From、情報を失わない数値・文字の From | run/from_into, conformance/generics/into_from_ok |
+| §13.10b | 変換の誤り（情報を失いうる数値の into、From と Into の重なり、自分自身への From の重なり） | conformance/generics/into_lossy_int, conformance/generics/into_from_conflict, conformance/generics/from_reflexive_conflict |
 | §8.10.4 | dyn Trait の固有メソッド（定義したパッケージの外では E2031） | conformance/generics/dyn_inherent_impl, run/any |
 | §13.9.1 | 標準入出力 std.io（行・バイト単位の読込みの共有バッファ、空の入力、Read・Write、UTF-8 の誤り、コンパイル時の読込み） | run/stdin_io（標準入力は stdin_io.in）, run/stdin_empty, conformance/comptime/stdin_at_comptime |
 | §13.6 | 配列の `concat`・`split_array`・`flatten` | run/array_len_expr、generics/array_concat_flatten_ok |

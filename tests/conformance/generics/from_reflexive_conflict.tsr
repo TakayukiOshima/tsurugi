@@ -1,0 +1,5 @@
+// expect: error E2052
+// §13.10b：どの型も自分自身からの From を持つので、利用者が書くと重なる
+struct A
+impl From[A] for A { fn from(v: A) -> A { v } }
+fn main() {}

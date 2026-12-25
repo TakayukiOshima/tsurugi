@@ -365,3 +365,7 @@ impl['a, T] std.iter.ExactSizeIterator for IterMut['a, T] {
 impl[T] std.iter.ExactSizeIterator for IntoIter[T] {
     fn len(&self) -> usize { if self.inner.is_some() { 1 } else { 0 } }
 }
+
+impl[T] std.convert.From[T] for Option[T] {
+    fn from(value: T) -> Option[T] { Some(value) }
+}

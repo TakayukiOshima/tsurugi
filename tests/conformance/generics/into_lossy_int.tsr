@@ -1,0 +1,5 @@
+// expect: error E2020
+// §13.10b：情報を失いうる数値の変換は From・Into では与えない（as を使う）
+fn main() {
+    let _x: i32 = 5i64.into()
+}

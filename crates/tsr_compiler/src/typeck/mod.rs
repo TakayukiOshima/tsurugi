@@ -2073,6 +2073,11 @@ impl<'a> FnCtxt<'a> {
                     self.err(Diagnostic::error("E4002", "comptime-io").arg("name", self.tcx.def_name(d)).span(span));
                 }
                 self.check_args_exp(span, &inputs, args, variadic, d, exp_inputs);
+                // 引数の型が決まったので、呼出し先の述語を選べるところまで選ぶ。`Vec.from([s1, s2])` の
+                // `Vec[?T]: From[?A]` は、引数を見るまで（自分自身からの From と配列からの From で）決まらない
+                if !self.pending.is_empty() {
+                    self.select_where_possible();
+                }
                 output
             }
             TyKind::FnPtr(sig) => {

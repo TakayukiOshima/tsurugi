@@ -96,3 +96,7 @@ impl[T: std.cmp.Eq] std.cmp.Eq for Box[T] {
 // SAFETY: Box は中身を一意に所有するので、中身と同じ条件でスレッドをまたげる
 unsafe impl[T: Send] std.marker.Send for Box[T] {}
 unsafe impl[T: Share] std.marker.Share for Box[T] {}
+
+impl[T] std.convert.From[T] for Box[T] {
+    fn from(value: T) -> Box[T] { Box.new(value) }
+}

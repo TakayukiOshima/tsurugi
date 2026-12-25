@@ -460,6 +460,37 @@ fn main() {
 3. `Box[dyn Any]` 自身も `Any` を実装するので、`b.type_id()` は箱の型の識別子になる。中身の識別子は `(*b).type_id()` で得る（`is`・`downcast_ref` は自動参照外しで中身に対して呼ばれる）。
 4. `type_name[T]()`・`type_name_of_val(&x)` は診断用の型の名前を返す。書式は規範ではない。
 
+## 13.10b 変換（std.convert）
+
+```tsurugi
+trait From[T] { fn from(value: T) -> Self }
+trait Into[T] { fn into(self) -> T }
+```
+
+**条項 13.10b**：
+1. `From` を実装すれば `Into` も使える（`impl[T, U: From[T]] Into[U] for T`）。ふつうは `From` を実装する。`Into` を直接実装してもよいが、同じ組の `From` も実装すると実装が重なりエラー（E2052）。`x.into()` の変換先は期待される型から決める（`let m: M = 5.into()`）。
+2. どの型も自分自身から変換できる（`impl[T] From[T] for T`）。`T: Into[U]` を境界にした関数に `U` そのものも渡せる。
+3. 値を包む変換：`Box[T]`・`Option[T]` は `From[T]`（`Box.new(v)`・`Some(v)`）。
+4. 数値・文字の変換は、情報を失わないものだけを `From` で与える（失いうるものは `as`、§5.9）。
+   - 整数の拡大：符号なし `uN` → `uM`・`iM`（M > N）、符号付き `iN` → `iM`（M > N）。`usize` は `u8`・`u16` から、`isize` は `u8`・`i8`・`i16` から。
+   - 浮動小数点数へ：`i8`・`i16`・`u8`・`u16` → `f32`、それに `i32`・`u32`・`f32` を加えたもの → `f64`。
+   - `bool` → 各整数型（`true` は 1）。`char` → `u32`・`u64`・`u128`（スカラー値）。`u8` → `char`。
+5. ほかに標準ライブラリが与える `From`：`&str` → `String`、`[N]T` → `Vec[T]`、`Vec` → 各コレクション（§13.6）、エラー型（§13.10）。
+
+```tsurugi
+struct Meters { v: f64 }
+impl From[f64] for Meters { fn from(v: f64) -> Meters { Meters { v } } }
+fn total[T: Into[f64]](a: T, b: T) -> f64 { a.into() + b.into() }
+fn main() {
+    let m: Meters = 2.5.into()
+    let w: i64 = 7i32.into()
+    assert(m.v == 2.5 && w == 7 && total(1u8, 2u8) == 3.0)
+    let b: Box[i32] = 3.into()
+    let o: Option[String] = String.from("x").into()
+    assert(*b == 3 && o.is_some())
+}
+```
+
 ## 13.11 互換性
 
 標準ライブラリの公開 API は edition の中で後方互換を保つ。項目の追加は互換な変更、既存の項目のシグネチャの変更と削除は非互換な変更である。
