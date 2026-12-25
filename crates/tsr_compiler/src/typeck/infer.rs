@@ -20,6 +20,8 @@ pub struct InferTables {
     pub const_names: std::collections::HashMap<u32, (std::rc::Rc<str>, String)>,
     /// 推論変数を含む長さの等式が成り立たなかったとき、その等式（診断の注記に使う。いちばん外側の等式が残る）
     pub last_const_fail: Option<(Const, Const)>,
+    /// 単相化後の選択（不透明な型の中身が見えてよい）。クロージャの引数・戻り値の型の不透明な型も中身にする（§8.13）
+    pub reveal: bool,
 }
 
 #[derive(Debug)]

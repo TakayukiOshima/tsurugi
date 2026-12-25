@@ -1,0 +1,5 @@
+// expect: error E2082
+// §8.13 規則 11：型引数の境界の中の impl Trait は書けない
+use std.fmt.Display
+fn f[T: Iterator[Item = impl Display]](t: T) {}
+fn main() {}

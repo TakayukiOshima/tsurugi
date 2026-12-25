@@ -1,0 +1,55 @@
+// 入れ子の impl Trait（§8.13 規則 9〜11）：関連型の束縛・Fn の戻り値、引数の位置、トレイトのメソッド、不透明な型を引数に取るクロージャと collect
+use std.fmt.Display
+fn nums() -> impl Iterator[Item = impl Display] {
+    Vec.from([1, 2, 3]).into_iter()
+}
+fn adder(n: i32) -> impl Fn(i32) -> impl Fn(i32) -> i32 {
+    move |a: i32| move |b: i32| a + b + n
+}
+fn pair() -> (impl Display, impl Display) { (1, "x") }
+fn boxed() -> Box[impl Display] { Box.new(2.5) }
+fn opt() -> Option[impl Iterator[Item = i32]] { Some(Vec.from([4, 5]).into_iter()) }
+fn main() {
+    for x in nums() { print("{} ", x) }
+    println("")
+    println("{}", adder(1)(2)(3))
+    let (a, b) = pair()
+    println("{} {} {}", a, b, boxed())
+    println("{}", opt().unwrap().sum[i32]())
+    more()
+    closures()
+}
+
+fn show(it: impl Iterator[Item = impl Display]) -> String {
+    let mut s = String.new()
+    for x in it { s.push_str(x.to_string().as_str()) }
+    s
+}
+trait Src { fn items(&self) -> impl Iterator[Item = impl Display] }
+struct W { v: Vec[i32] }
+impl Src for W {
+    fn items(&self) -> impl Iterator[Item = impl Display] { self.v.clone().into_iter().map(|x| x * 10) }
+}
+struct P { n: i32 }
+impl P {
+    fn evens(&self) -> impl Iterator[Item = impl Display + Copy] { (0..self.n).filter(|x| x % 2 == 0) }
+}
+fn compose() -> impl Fn(i32) -> impl Iterator[Item = i32] { |n: i32| (0..n).map(|x| x * x) }
+fn more() {
+    println("{}", show(Vec.from(["a", "b"]).into_iter()))
+    let w = W { v: Vec.from([1, 2]) }
+    for x in w.items() { print("{} ", x) }
+    let p = P { n: 7 }
+    let v: Vec[String] = p.evens().map(|x| format("<{}>", x)).collect()
+    println("{:?}", v)
+    println("{}", compose()(4).sum[i32]())
+}
+
+fn one() -> impl Display { 1 }
+fn closures() {
+    let s = Some(one()).map(|x| format("<{}>", x))
+    println("{:?}", s)
+    let v = Vec.from([one(), one()])
+    let w: Vec[String] = v.into_iter().map(|x| x.to_string()).collect()
+    println("{:?}", w)
+}

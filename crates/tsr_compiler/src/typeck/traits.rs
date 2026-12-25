@@ -592,6 +592,10 @@ impl Tcx {
         match t.kind() {
             TyKind::Closure(d, e, s) => {
                 let sig = self.closure_sigs.borrow().get(&(*d, *e)).cloned()?;
+                if inf.reveal {
+                    let inputs = sig.inputs.iter().map(|x| self.reveal_opaques(&erase_regions(&subst(x, s)))).collect();
+                    return Some((inputs, self.reveal_opaques(&erase_regions(&subst(&sig.output, s))), sig.kind));
+                }
                 let inputs = sig.inputs.iter().map(|x| erase_regions(&subst(x, s))).collect();
                 Some((inputs, erase_regions(&subst(&sig.output, s)), sig.kind))
             }
@@ -977,7 +981,7 @@ impl Tcx {
 
     /// 単相化時：具体型に対する impl を決める
     pub fn resolve_impl(&self, tr: &TraitRef) -> Option<(DefId, Substs)> {
-        let mut inf = InferTables::default();
+        let mut inf = InferTables { reveal: true, ..Default::default() };
         let env = ParamEnv::default();
         match self.select(&mut inf, &env, tr) {
             SelectResult::Ok(Selection::Impl(i, s)) => {
@@ -1019,8 +1023,60 @@ impl Tcx {
 
     pub fn normalize_concrete(&self, t: &Ty) -> Ty {
         let t = self.reveal_opaques(t);
-        let mut inf = InferTables::default();
+        let mut inf = InferTables { reveal: true, ..Default::default() };
         self.normalize(&mut inf, &ParamEnv::default(), &t)
+    }
+
+    /// トレイトのメソッド d の `impl Trait` の番号ごとに、実装の戻り値の型 `actual` の中の対応する型を求める。
+    /// 戻り値の型に直接現れないもの（`impl Iterator[Item = impl Display]` の `impl Display`）は、外側の
+    /// 境界の関連型を実際の型で正規化して突き合わせる（§8.13.1）
+    pub fn trait_opaque_pairs(&self, d: DefId, tout: &Ty, s: &Substs, actual: &Ty) -> Option<Vec<(u32, Ty)>> {
+        let mut pairs = self.match_trait_opaques(d, tout, s, actual)?;
+        let mut w = 0;
+        while w < pairs.len() && w < 64 {
+            let k = pairs[w].0;
+            w += 1;
+            let Some(od) = self.opaques.get(&(d, k)) else { continue };
+            for p in &od.preds {
+                let Predicate::Projection(tr, a, want) = p else { continue };
+                let mut missing = false;
+                want.walk(&mut |x| {
+                    if let TyKind::Opaque(d2, j, _) = x.kind() {
+                        missing |= *d2 == d && !pairs.iter().any(|(i, _)| i == j);
+                    }
+                });
+                if !missing {
+                    continue;
+                }
+                let known = pairs.clone();
+                let fix = |t: &Ty| -> Ty {
+                    let mut t = subst(t, s);
+                    for (j, g) in &known {
+                        t = crate::collect::replace_opaque(&t, d, *j, g);
+                    }
+                    erase_regions(&t)
+                };
+                let trs: Substs = tr
+                    .substs
+                    .iter()
+                    .map(|x| match x {
+                        GenericArg::Ty(t) => GenericArg::Ty(fix(t)),
+                        GenericArg::Region(_) => GenericArg::Region(Region::Erased),
+                        x => x.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                let n = self.normalize_concrete(&Ty::new(TyKind::Projection(tr.def, trs, *a)));
+                if let Some(found) = self.match_opaques_in(d, &fix(want), &n) {
+                    for (j, g) in found {
+                        if !pairs.iter().any(|(i, _)| *i == j) {
+                            pairs.push((j, g));
+                        }
+                    }
+                }
+            }
+        }
+        Some(pairs)
     }
 
     /// 不透明な型を、定義した関数の本体から推論した中身の型に置き換える（単相化後。§8.13）。
@@ -1044,7 +1100,7 @@ impl Tcx {
                             if m != *d {
                                 if let (Some(tsig), Some(isig)) = (self.0.fn_sigs.get(d), self.0.fn_sigs.get(&m)) {
                                     let actual = subst(&isig.output, &inst.substs);
-                                    if let Some(pairs) = self.0.match_trait_opaques(*d, &tsig.output, s, &actual) {
+                                    if let Some(pairs) = self.0.trait_opaque_pairs(*d, &tsig.output, s, &actual) {
                                         if let Some((_, h)) = pairs.into_iter().find(|(i, _)| i == k) {
                                             self.1 += 1;
                                             let r = self.fold_ty(&h);

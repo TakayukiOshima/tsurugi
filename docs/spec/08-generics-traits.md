@@ -666,6 +666,27 @@ fn main() {
 7. 関数の側では、中身の型に現れる生存期間は、関数のどのライフタイム引数よりも短くないこと（局所変数の借用を中身に含めれば E3003）と、境界に書いたライフタイム（`Item = &'static i32` の `'static` など）より長いことを求める（E3020）。
 8. 単相化では不透明な型を中身の型に置き換えるので、実行時の表現と性能は中身の型を直接返したときと同じ（`Box[dyn Trait]` と違い、確保も間接呼出しもない）。
 
+**入れ子の impl Trait**
+
+9. 引数・戻り値の位置の `impl Bounds` の境界の中（関連型の束縛 `Item = impl Display`、`Fn(…) -> impl Trait` の戻り値）にも `impl Bounds` を書ける。それぞれが別の匿名の型引数（引数の位置）・不透明な型（戻り値の位置）になり、規則 1〜8 がそのまま当てはまる。トレイトのメソッドの戻り値（§8.13.1）でも同じ。
+10. 戻り値の位置では、入れ子の不透明な型の中身も本体から推論する（`impl Iterator[Item = impl Display]` なら、反復子の要素の型が中身になり、`Display` を満たさなければ E2020）。呼び出す側では、要素は境界に書いたトレイトのメソッドだけが使える。
+11. ほかの位置（型引数の境界・`where` 節・構造体のフィールドなど）の入れ子の `impl Trait` は、これまでどおりエラー（E2082）。
+
+```tsurugi
+use std.fmt.Display
+fn labels(n: i32) -> impl Iterator[Item = impl Display] { (0..n).map(|i| format("#{}", i)) }
+fn adder(n: i32) -> impl Fn(i32) -> impl Fn(i32) -> i32 { move |a: i32| move |b: i32| a + b + n }
+fn join(it: impl Iterator[Item = impl Display]) -> String {
+    let mut s = String.new()
+    for x in it { s.push_str(x.to_string().as_str()) }
+    s
+}
+fn main() {
+    assert(join(labels(3)) == "#0#1#2")
+    assert(adder(1)(2)(3) == 6)
+}
+```
+
 ### 8.13.1 トレイトのメソッドの戻り値
 
 ```tsurugi
