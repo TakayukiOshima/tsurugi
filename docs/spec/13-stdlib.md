@@ -254,6 +254,33 @@ fn main() {
 
 > **[v0.1 実装]** `HashMap`・`HashSet` は開番地法（線形探索）で実装し、削除済みの印を含めた負荷率で作り直す。`VecDeque` は `Vec` と同じく生ポインタの領域を使う環状バッファで、満杯になると容量を2倍にし、折り返していた部分を広げた領域の続きへ移す。`make_contiguous` は折り返していれば容量と同じ大きさの領域を新しく確保して移す（O(n)）。`drain` は `split_off` を2回と `append` で実装し、`DequeDrain` は取り除いた要素を持つ `VecDeque` なので元の `VecDeque` を借りない（Rust の `Drain` と異なり、反復中も元の `VecDeque` を使える）。`range_mut` は `as_mut_slices` の2つのスライスを範囲で切り分けて反復する。`BTreeMap`・`BTreeSet` は最小次数 6（節のキーは 5〜11 個）の B 木で、削除は兄弟から借りるか併合して節の下限を保つ（CLRS の方式）。`BinaryHeap` は `Vec[T]` 上の2分ヒープである。`BTreeMap.iter_mut` は各節のキー・値・子の反復子を積んだスタックで、節のフィールドを別々に借りるので unsafe を使わない。`BTreeOccupiedEntry` は探したキーを持ち、値をそのキーで引き直す（O(log n)）。`extract_range` は下限だけを手がかりに「下限を満たす最小のキー」を取り除く操作（子の最大のキーで降りる先を決め、節の下限を保つ）を k 回くり返す（O(k log² n)）。`split_off` も同じ操作で k 以上の要素を取り出して新しい木に挿入する（移す要素の数を m として O(m log² n)。Rust の O(log n) の分割とは異なる）。`BTreeMap.range_mut` は下限まで降りる道の各節の反復子を、飛ばすキーと子の分だけ進めて積む。`Vec.extract_if` は作るときに長さを 0 にしておき（反復子が手放されずに忘れられても要素が二重に drop されない）、調べた位置と取り除いた個数を持って、残す要素をその個数だけ前へ移す。手放すときにまだ調べていない後ろの部分を詰めて長さを戻す。全体で O(n)。`Vec.splice` は範囲の後ろと範囲を `split_off` で切り離し、置き換えの要素を足してから後ろを `append` で戻す（O(n)）。置き換えは呼んだ時点で終わり、`Splice` は取り除いた要素を持つので元の `Vec` を借りない（Rust の `Splice` は手放すときに置き換え、反復中は元の `Vec` を借りる）。`dedup_by`・`retain_mut` は `swap` だけで要素を動かして最後に `truncate` する。スライスの `sort_unstable_by` は内省ソート（3つの中央値を基準値とする Hoare 分割のクイックソートで、大きい方の区間はループ、小さい方は再帰で扱う。再帰の深さが 2⌊log₂ n⌋+2 を超えた区間はヒープソートに切り替え、長さ 16 以下の区間は挿入ソート）で、要素を `swap` だけで動かす。`rotate_left`・`rotate_right` は3回の反転で実装する。`select_nth_unstable_by` は内省ソートと同じ分割で k を含む側だけを続けて調べるクイックセレクトで、分割の回数が 2⌊log₂ n⌋+2 を超えたらヒープソートに切り替える。配列の `from_fn` は `std.intrinsics.uninit` で作った配列に要素を先頭から書く（パニックは巻き戻さずに中断するので、書いていない要素を drop しない）。`map`・`zip`・`into_vec` は要素を `ptr_read` で移して元の配列を `forget` する。配列を値で反復する `IntoIterator` の `std.array.IntoIter[T, N]` は配列を `ManuallyDrop[[N]T]` に包んで持ち、まだ返していない添字の範囲だけを `ptr_read` で移し、手放すときに `drop_in_place` で drop する（ヒープを使わない）。その drop は要素を drop するだけなので、`Vec` などと同じく、要素の型が参照の先を読まなければ借用の生存期間を延ばさない（§7.4）。`chunks_mut` などスライスの可変版の反復子はすべて、残りの部分を `Option[&mut []T]` で持ち、`split_at_mut` で切り分けるので unsafe を使わない。`Vec.drain` も作るときに長さを範囲の先頭にしておき、手放すときに使い残しを drop して後ろの要素を詰め、長さを戻す（O(n)）。`VecDeque.extract_if` も同じ方式で、論理位置を物理位置に直して1要素ずつ移す（全体で O(n)）。`BTreeMap.extract_if`・`BTreeSet.extract_if` は作るときに表全体を反復子へ移し、`pop_first` で昇順に1つずつ調べて、残す要素は表へ挿入し直す。反復子を手放すとき、まだ調べていない要素を `append` で表へ戻す。全体で O(n log n)。
 
+### 13.6.1 借用した形のキーで引く（std.borrow）
+
+```tsurugi
+trait Borrow[Q] { fn as_borrowed(&self) -> &Q }
+```
+
+**条項 13.6.1**：
+1. `HashMap`・`HashSet` の `get`・`get_mut`・`contains_key`・`contains`・`remove` は、キー `K` そのものの参照の代わりに、`K: Borrow[Q]` を満たす `&Q` を受け取る（`Q: Hash + Eq`）。`BTreeMap`・`BTreeSet` の `get`・`get_mut`・`contains_key`・`contains`・`remove`・`remove_entry` も同じ（`Q: Ord`）。`HashMap[String, V]` を `m.get("key")`（`&str`）で、`BTreeSet[Vec[u8]]` を `&[]u8` で引ける。`Q` は引数から推論する（`m.get(&k)` は `Q = K`）。
+2. 標準ライブラリの実装：どの型も自分自身（`T: Borrow[T]`）、`&T`・`&mut T`・`Box[T]`・`Rc[T]`・`Arc[T]` → `T`、`String` → `str`、`Vec[T]`・`[N]T` → `[]T`。
+3. `K: Borrow[Q]` を実装する型は、`as_borrowed()` が返す `&Q` について `Eq`・`Ord`・`Hash` の結果が `K` 自身と同じでなければならない（違えば表の検索が正しく働かない。未定義動作にはならない）。標準ライブラリの実装はこれを満たす（`String` と `str`、`Vec[T]` と `[]T`、`Box`・`Rc`・`Arc` と中身は、比較・順序・ハッシュ値が同じ）。
+4. 引数が参照を重ねた型（`&&String`、反復子の要素の `&&T` など）なら、いちばん内側の型を `Q` とし、参照を外して渡す（`k: &String` のとき `m.get(&k)` は `m.get(k)` と同じ。`s.contains(x)` で `x: &&i32` も同じ）。`get_mut` など共有参照を受け取るメソッドすべてに適用し、`K` 自身が参照の型（`HashMap[&str, V]`）でも同じ規則で引ける。
+5. トレイトのメソッドは取り込まなくても使える（§5.7.2）ため、メソッドの名前は `borrow` ではなく `as_borrowed` とする（`RefCell.borrow` などと衝突しない）。
+
+```tsurugi
+use std.collections.{HashMap, BTreeSet}
+fn main() {
+    let mut m: HashMap[String, i32] = HashMap.new()
+    m.insert(String.from("apple"), 3)
+    assert(m.get("apple") == Some(&3) && !m.contains_key("pear"))
+    if let Some(v) = m.get_mut("apple") { *v += 1 }
+    assert(m.remove("apple") == Some(4))
+    let s = BTreeSet.from(Vec.from([Vec.from([1u8, 2u8])]))
+    let key: &[]u8 = &[1u8, 2u8]
+    assert(s.contains(key))
+}
+```
+
 ## 13.7 反復子
 
 ```

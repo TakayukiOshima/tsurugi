@@ -1,0 +1,15 @@
+// expect: ok
+// §13.6.1：表は借用した形のキーで引ける。利用者の型も Borrow を実装できる
+use std.borrow.Borrow
+use std.collections.HashMap
+@derive(Eq, Hash)
+struct Name { s: String }
+impl Borrow[str] for Name {
+    fn as_borrowed(&self) -> &str { self.s.as_str() }
+}
+fn main() {
+    let mut m: HashMap[Name, i32] = HashMap.new()
+    m.insert(Name { s: String.from("a") }, 1)
+    let n = Name { s: String.from("a") }
+    assert(m.get("a") == Some(&1) && m.get(&n) == Some(&1) && m.get("b").is_none())
+}

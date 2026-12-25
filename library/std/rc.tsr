@@ -167,3 +167,12 @@ impl[T] std.ops.Drop for Weak[T] {
 impl[T] std.fmt.Debug for Weak[T] {
     fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("(Weak)") }
 }
+
+/// 中身と同じ順序・ハッシュ値（Borrow[T] と一貫させる。§13.6.1）
+impl[T: std.cmp.Ord] std.cmp.Ord for Rc[T] {
+    fn cmp(&self, other: &Rc[T]) -> std.cmp.Ordering { std.cmp.Ord.cmp(&**self, &**other) }
+}
+
+impl[T: std.hash.Hash] std.hash.Hash for Rc[T] {
+    fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
+}

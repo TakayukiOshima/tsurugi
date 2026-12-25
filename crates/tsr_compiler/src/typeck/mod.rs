@@ -2184,6 +2184,29 @@ impl<'a> FnCtxt<'a> {
                         self.demand_eq(self.span(*a), t, &et);
                     }
                 }
+                Some(t) if self.borrow_key_var(t).is_some() => {
+                    // 借用した形のキーで引く引数（`k: &Q` で `K: Borrow[Q]`。§13.6.1）：`&&String` のように
+                    // 参照を重ねた引数は、いちばん内側の型を Q にして参照外しで渡す（`m.get(&k)` で k: &String）
+                    let q = self.borrow_key_var(t).unwrap();
+                    let at = self.check_expr(*a);
+                    let mut inner = self.shallow(&at);
+                    let mut layers = 0;
+                    while let TyKind::Ref(_, _, x) = inner.kind() {
+                        let x = self.shallow(x);
+                        inner = x;
+                        layers += 1;
+                    }
+                    let tm = match self.shallow(t).kind() { TyKind::Ref(_, m, _) => *m, _ => Mutbl::Not };
+                    if layers >= 2 && tm == Mutbl::Not && self.demand_eq(self.span(*a), &q, &inner) {
+                        // &&…X → &X：参照を外してから借用し直す（&**a）
+                        for _ in 0..layers {
+                            self.add_adjust(*a, Adjust::Deref(None));
+                        }
+                        self.add_adjust(*a, Adjust::Borrow(Mutbl::Not));
+                    } else {
+                        self.coerce(*a, &at, t);
+                    }
+                }
                 Some(t) => self.check_coerce(*a, t),
                 None => {
                     // 可変長引数の関数項目は関数ポインタにする（C の関数から関数ポインタへの変換と同じ）
@@ -2202,6 +2225,24 @@ impl<'a> FnCtxt<'a> {
                 }
             }
         }
+    }
+
+    /// 引数の型 `&?Q`（`&mut ?Q`）の ?Q が、未解決の `_: Borrow[?Q]` の義務の Q なら ?Q を返す
+    fn borrow_key_var(&mut self, t: &Ty) -> Option<Ty> {
+        let t = self.shallow(t);
+        let TyKind::Ref(_, _, q) = t.kind() else { return None };
+        let q = self.shallow(q);
+        let TyKind::Infer(InferTy::Var(v)) = q.kind() else { return None };
+        let v = *v;
+        let tr = self.tcx.lang("Borrow")?;
+        let qs: Vec<Ty> = self
+            .pending
+            .iter()
+            .filter(|o| o.tr.def == tr)
+            .filter_map(|o| match o.tr.substs.get(1) { Some(GenericArg::Ty(x)) => Some(x.clone()), _ => None })
+            .collect();
+        let hit = qs.iter().any(|x| matches!(self.shallow(x).kind(), TyKind::Infer(InferTy::Var(w)) if *w == v));
+        if hit { Some(q) } else { None }
     }
 
     // ---------------- methods ----------------

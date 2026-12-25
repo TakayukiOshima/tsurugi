@@ -5,6 +5,7 @@
 //! - BTreeMap・BTreeSet：B 木による順序付きの表と集合
 
 use std.hash.{Hash, Hasher}
+use std.borrow.Borrow
 use std.cmp.Ordering
 use std.ops.Bound
 
@@ -29,7 +30,7 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
 
-    fn index_of(&self, k: &K) -> usize {
+    fn index_of[Q: Hash](&self, k: &Q) -> usize {
         let h = std.hash.hash_of(k)
         (h % (self.slots.len() as u64)) as usize
     }
@@ -97,7 +98,8 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         }
     }
 
-    pub fn get(&self, k: &K) -> Option[&V] {
+    /// k と等しいキーの値。k はキーを借用した形でよい（`HashMap[String, V]` を `&str` で引く。§13.6.1）
+    pub fn get[Q: Hash + Eq](&self, k: &Q) -> Option[&V] where K: Borrow[Q] {
         if self.len == 0 { return None }
         let n = self.slots.len()
         let mut i = self.index_of(k)
@@ -105,7 +107,10 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         while steps < n {
             match &self.slots[i] {
                 Slot.Empty => return None
-                Slot.Full(k2, v) => if *k2 == *k { return Some(v) }
+                Slot.Full(k2, v) => {
+                    let kb: &Q = k2.as_borrowed()
+                    if *kb == *k { return Some(v) }
+                }
                 Slot.Deleted => {}
             }
             i = (i + 1) % n
@@ -114,7 +119,7 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         None
     }
 
-    pub fn get_mut(&mut self, k: &K) -> Option[&mut V] {
+    pub fn get_mut[Q: Hash + Eq](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q] {
         if self.len == 0 { return None }
         let n = self.slots.len()
         let mut i = self.index_of(k)
@@ -122,7 +127,10 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         while steps < n {
             let found = match &self.slots[i] {
                 Slot.Empty => return None
-                Slot.Full(k2, _) => *k2 == *k
+                Slot.Full(k2, _) => {
+                    let kb: &Q = k2.as_borrowed()
+                    *kb == *k
+                }
                 Slot.Deleted => false
             }
             if found {
@@ -137,9 +145,9 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         None
     }
 
-    pub fn contains_key(&self, k: &K) -> bool { self.get(k).is_some() }
+    pub fn contains_key[Q: Hash + Eq](&self, k: &Q) -> bool where K: Borrow[Q] { self.get(k).is_some() }
 
-    pub fn remove(&mut self, k: &K) -> Option[V] {
+    pub fn remove[Q: Hash + Eq](&mut self, k: &Q) -> Option[V] where K: Borrow[Q] {
         if self.len == 0 { return None }
         let n = self.slots.len()
         let mut i = self.index_of(k)
@@ -147,7 +155,10 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         while steps < n {
             let found = match &self.slots[i] {
                 Slot.Empty => return None
-                Slot.Full(k2, _) => *k2 == *k
+                Slot.Full(k2, _) => {
+                    let kb: &Q = k2.as_borrowed()
+                    *kb == *k
+                }
                 Slot.Deleted => false
             }
             if found {
@@ -633,9 +644,9 @@ impl[T: Hash + Eq] HashSet[T] {
         let _ = self.map.insert(v, ())
         true
     }
-    pub fn contains(&self, v: &T) -> bool { self.map.contains_key(v) }
+    pub fn contains[Q: Hash + Eq](&self, v: &Q) -> bool where T: Borrow[Q] { self.map.contains_key(v) }
     /// 値を取り除く。あれば true
-    pub fn remove(&mut self, v: &T) -> bool { self.map.remove(v).is_some() }
+    pub fn remove[Q: Hash + Eq](&mut self, v: &Q) -> bool where T: Borrow[Q] { self.map.remove(v).is_some() }
     pub fn clear(&mut self) { self.map.clear() }
     pub fn iter(&self) -> SetIter[T] { SetIter { it: self.map.iter() } }
     /// f が false を返す値を取り除く
@@ -1538,12 +1549,13 @@ impl[K, V] BNode[K, V] {
 
 impl[K: Ord, V] BNode[K, V] {
     /// k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
-    fn search(&self, k: &K) -> (usize, bool) {
+    fn search[Q: Ord](&self, k: &Q) -> (usize, bool) where K: Borrow[Q] {
         let mut lo = 0usize
         let mut hi = self.keys.len()
         while lo < hi {
             let mid = (lo + hi) / 2
-            match self.keys[mid].cmp(k) {
+            let kb: &Q = self.keys[mid].as_borrowed()
+            match kb.cmp(k) {
                 Ordering.Less => lo = mid + 1
                 Ordering.Equal => return (mid, true)
                 Ordering.Greater => hi = mid
@@ -1601,7 +1613,7 @@ impl[K: Ord, V] BNode[K, V] {
         }
         self.kids[i].insert_absent(k, v)
     }
-    fn find(&self, k: &K) -> Option[&V] {
+    fn find[Q: Ord](&self, k: &Q) -> Option[&V] where K: Borrow[Q] {
         let (i, found) = self.search(k)
         if found { return Some(&self.vals[i]) }
         if self.is_leaf() { return None }
@@ -1614,7 +1626,7 @@ impl[K: Ord, V] BNode[K, V] {
         if self.is_leaf() { panic("BTreeMap: key is missing") }
         self.kids[i].find_key(k)
     }
-    fn find_mut(&mut self, k: &K) -> Option[&mut V] {
+    fn find_mut[Q: Ord](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q] {
         let (i, found) = self.search(k)
         if found { return Some(&mut self.vals[i]) }
         if self.is_leaf() { return None }
@@ -1747,7 +1759,7 @@ impl[K: Ord, V] BNode[K, V] {
         self.kids[i].remove_first_ge(b)
     }
     /// k を取り除く（この節は根か、B 個以上のキーを持つ）
-    fn remove(&mut self, k: &K) -> Option[(K, V)] {
+    fn remove[Q: Ord](&mut self, k: &Q) -> Option[(K, V)] where K: Borrow[Q] {
         let (i, found) = self.search(k)
         if found {
             if self.is_leaf() {
@@ -1805,22 +1817,23 @@ impl[K: Ord, V] BTreeMap[K, V] {
         if r.is_none() { self.len += 1 }
         r
     }
-    pub fn get(&self, k: &K) -> Option[&V] {
+    /// k と等しいキーの値。k はキーを借用した形でよい（`BTreeMap[String, V]` を `&str` で引く。§13.6.1）
+    pub fn get[Q: Ord](&self, k: &Q) -> Option[&V] where K: Borrow[Q] {
         match &self.root { Some(r) => r.find(k), None => None }
     }
-    pub fn get_mut(&mut self, k: &K) -> Option[&mut V] {
+    pub fn get_mut[Q: Ord](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q] {
         match &mut self.root { Some(r) => r.find_mut(k), None => None }
     }
-    pub fn contains_key(&self, k: &K) -> bool { self.get(k).is_some() }
+    pub fn contains_key[Q: Ord](&self, k: &Q) -> bool where K: Borrow[Q] { self.get(k).is_some() }
     /// k を取り除いて値を返す
-    pub fn remove(&mut self, k: &K) -> Option[V] {
+    pub fn remove[Q: Ord](&mut self, k: &Q) -> Option[V] where K: Borrow[Q] {
         match self.remove_entry(k) {
             Some((_, v)) => Some(v)
             None => None
         }
     }
     /// k を取り除いてキーと値を返す
-    pub fn remove_entry(&mut self, k: &K) -> Option[(K, V)] {
+    pub fn remove_entry[Q: Ord](&mut self, k: &Q) -> Option[(K, V)] where K: Borrow[Q] {
         let r = match &mut self.root { Some(r) => r.remove(k), None => None }
         if r.is_some() { self.len -= 1 }
         self.shrink_root()
@@ -2585,9 +2598,9 @@ impl[T: Ord] BTreeSet[T] {
     pub fn clear(&mut self) { self.map.clear() }
     /// 追加する。新しく入ったなら true
     pub fn insert(&mut self, x: T) -> bool { self.map.insert(x, ()).is_none() }
-    pub fn contains(&self, x: &T) -> bool { self.map.contains_key(x) }
+    pub fn contains[Q: Ord](&self, x: &Q) -> bool where T: Borrow[Q] { self.map.contains_key(x) }
     /// 取り除く。入っていたなら true
-    pub fn remove(&mut self, x: &T) -> bool { self.map.remove(x).is_some() }
+    pub fn remove[Q: Ord](&mut self, x: &Q) -> bool where T: Borrow[Q] { self.map.remove(x).is_some() }
     pub fn first(&self) -> Option[&T] {
         match self.map.first_key_value() { Some((k, _)) => Some(k), None => None }
     }

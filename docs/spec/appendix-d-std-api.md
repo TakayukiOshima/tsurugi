@@ -3419,6 +3419,14 @@ pub unsafe fn box_free_moved[T](p: *mut T)
 
 - `fn from(value: T) -> Box[T]`
 
+**`impl[T: std.cmp.Ord] std.cmp.Ord for Box[T]`**
+
+- `fn cmp(&self, other: &Box[T]) -> std.cmp.Ordering`
+
+**`impl[T: std.hash.Hash] std.hash.Hash for Box[T]`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
+
 ## `std.rc`
 
 単一スレッド用の参照カウント（L-M-08、§7.11）  `Rc[T]` は強参照（中身を生かす）、`Weak[T]` は弱参照（中身を生かさない）。 強参照が0になると中身を drop し、強参照・弱参照がともに0になると領域を解放する。
@@ -3491,6 +3499,14 @@ pub struct Weak[T]
 **`impl[T] std.fmt.Debug for Weak[T]`**
 
 - `fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result`
+
+**`impl[T: std.cmp.Ord] std.cmp.Ord for Rc[T]`**
+
+- `fn cmp(&self, other: &Rc[T]) -> std.cmp.Ordering`
+
+**`impl[T: std.hash.Hash] std.hash.Hash for Rc[T]`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
 
 ## `std.cell`
 
@@ -3660,13 +3676,13 @@ pub struct HashMap[K: Hash + Eq, V]
 - `pub fn new() -> HashMap[K, V]`
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
-- `fn index_of(&self, k: &K) -> usize`
+- `fn index_of[Q: Hash](&self, k: &Q) -> usize`
 - `fn grow(&mut self)` — 作り直す。要素が多ければ倍に広げ、そうでなければ同じ大きさで削除済みの印を取り除く
 - `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 値を挿入する。既にあれば古い値を返す
-- `pub fn get(&self, k: &K) -> Option[&V]`
-- `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
-- `pub fn contains_key(&self, k: &K) -> bool`
-- `pub fn remove(&mut self, k: &K) -> Option[V]`
+- `pub fn get[Q: Hash + Eq](&self, k: &Q) -> Option[&V] where K: Borrow[Q]` — k と等しいキーの値。k はキーを借用した形でよい（`HashMap[String, V]` を `&str` で引く。§13.6.1）
+- `pub fn get_mut[Q: Hash + Eq](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q]`
+- `pub fn contains_key[Q: Hash + Eq](&self, k: &Q) -> bool where K: Borrow[Q]`
+- `pub fn remove[Q: Hash + Eq](&mut self, k: &Q) -> Option[V] where K: Borrow[Q]`
 - `pub fn keys(&self) -> Vec[&K]` — キーの一覧（挿入順ではない）
 - `pub fn entries(&self) -> Vec[(&K, &V)]`
 
@@ -3822,8 +3838,8 @@ pub struct HashSet[T: Hash + Eq]
 - `pub fn len(&self) -> usize`
 - `pub fn is_empty(&self) -> bool`
 - `pub fn insert(&mut self, v: T) -> bool` — 値を加える。新しく加えたら true（既にあれば何もせず false）
-- `pub fn contains(&self, v: &T) -> bool`
-- `pub fn remove(&mut self, v: &T) -> bool` — 値を取り除く。あれば true
+- `pub fn contains[Q: Hash + Eq](&self, v: &Q) -> bool where T: Borrow[Q]`
+- `pub fn remove[Q: Hash + Eq](&mut self, v: &Q) -> bool where T: Borrow[Q]` — 値を取り除く。あれば true
 - `pub fn clear(&mut self)`
 - `pub fn iter(&self) -> SetIter[T]`
 - `pub fn retain[F: FnMut(&T) -> bool](&mut self, mut f: F)` — f が false を返す値を取り除く
@@ -4123,13 +4139,13 @@ VecDeque の要素を先頭から値で返す反復子
 
 **`impl[K: Ord, V] BNode[K, V]`**
 
-- `fn search(&self, k: &K) -> (usize, bool)` — k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
+- `fn search[Q: Ord](&self, k: &Q) -> (usize, bool) where K: Borrow[Q]` — k 以上の最初のキーの位置と、それが k と等しいか（二分探索）
 - `fn split_child(&mut self, i: usize)` — 満杯（2B-1 個）の子 i を2つに分け、中央のキーをこの節へ上げる
 - `fn insert_nonfull(&mut self, k: K, v: V) -> Option[V]` — 満杯でない節への挿入。既にあれば値を置き換えて古い値を返す
 - `fn insert_absent(&mut self, k: K, v: V) -> &mut V` — 入っていないと分かっているキーを満杯でない節へ挿入し、入れた値への可変参照を返す
-- `fn find(&self, k: &K) -> Option[&V]`
+- `fn find[Q: Ord](&self, k: &Q) -> Option[&V] where K: Borrow[Q]`
 - `fn find_key(&self, k: &K) -> &K` — 表の中の k と等しいキー（あると分かっているとき）
-- `fn find_mut(&mut self, k: &K) -> Option[&mut V]`
+- `fn find_mut[Q: Ord](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q]`
 - `fn merge(&mut self, i: usize)` — 子 i・キー i・子 i+1 を子 i にまとめる
 - `fn fill(&mut self, i: usize) -> usize` — 子 i が B 個以上のキーを持つようにする（兄弟から借りるか、兄弟とまとめる）。子の新しい位置を返す
 - `fn pop_min(&mut self) -> (K, V)` — 最小のキーを取り除く（この節は根か、B 個以上のキーを持つ）
@@ -4138,7 +4154,7 @@ VecDeque の要素を先頭から値で返す反復子
 - `fn max_satisfies(&self, b: &Bound[&K]) -> bool` — 部分木の最大のキーが下限 b を満たすか
 - `fn first_ge(&self, b: &Bound[&K]) -> Option[(&K, &V)]` — 下限 b を満たす最初のキー（取り除かずに見る）
 - `fn remove_first_ge(&mut self, b: &Bound[&K]) -> Option[(K, V)]` — 下限 b を満たす最初のキーを取り除く（この節は根か、B 個以上のキーを持つ）。 キーを持たずに境界だけで降りるので、木の外にキーの値がなくてもよい
-- `fn remove(&mut self, k: &K) -> Option[(K, V)]` — k を取り除く（この節は根か、B 個以上のキーを持つ）
+- `fn remove[Q: Ord](&mut self, k: &Q) -> Option[(K, V)] where K: Borrow[Q]` — k を取り除く（この節は根か、B 個以上のキーを持つ）
 
 **`impl[K: std.clone.Clone, V: std.clone.Clone] BNode[K, V]`**
 
@@ -4156,11 +4172,11 @@ pub struct BTreeMap[K: Ord, V]
 - `pub fn is_empty(&self) -> bool`
 - `pub fn clear(&mut self)`
 - `pub fn insert(&mut self, k: K, v: V) -> Option[V]` — 挿入する。既にあったキーなら値を置き換えて古い値を返す
-- `pub fn get(&self, k: &K) -> Option[&V]`
-- `pub fn get_mut(&mut self, k: &K) -> Option[&mut V]`
-- `pub fn contains_key(&self, k: &K) -> bool`
-- `pub fn remove(&mut self, k: &K) -> Option[V]` — k を取り除いて値を返す
-- `pub fn remove_entry(&mut self, k: &K) -> Option[(K, V)]` — k を取り除いてキーと値を返す
+- `pub fn get[Q: Ord](&self, k: &Q) -> Option[&V] where K: Borrow[Q]` — k と等しいキーの値。k はキーを借用した形でよい（`BTreeMap[String, V]` を `&str` で引く。§13.6.1）
+- `pub fn get_mut[Q: Ord](&mut self, k: &Q) -> Option[&mut V] where K: Borrow[Q]`
+- `pub fn contains_key[Q: Ord](&self, k: &Q) -> bool where K: Borrow[Q]`
+- `pub fn remove[Q: Ord](&mut self, k: &Q) -> Option[V] where K: Borrow[Q]` — k を取り除いて値を返す
+- `pub fn remove_entry[Q: Ord](&mut self, k: &Q) -> Option[(K, V)] where K: Borrow[Q]` — k を取り除いてキーと値を返す
 - `fn shrink_root(&mut self)` — 根が空になったら、葉なら木を空に、そうでなければ唯一の子を根にする（木の高さが1つ減る）
 - `pub fn first_key_value(&self) -> Option[(&K, &V)]` — 最小のキーとその値
 - `pub fn last_key_value(&self) -> Option[(&K, &V)]` — 最大のキーとその値
@@ -4423,8 +4439,8 @@ pub struct BTreeSet[T: Ord]
 - `pub fn is_empty(&self) -> bool`
 - `pub fn clear(&mut self)`
 - `pub fn insert(&mut self, x: T) -> bool` — 追加する。新しく入ったなら true
-- `pub fn contains(&self, x: &T) -> bool`
-- `pub fn remove(&mut self, x: &T) -> bool` — 取り除く。入っていたなら true
+- `pub fn contains[Q: Ord](&self, x: &Q) -> bool where T: Borrow[Q]`
+- `pub fn remove[Q: Ord](&mut self, x: &Q) -> bool where T: Borrow[Q]` — 取り除く。入っていたなら true
 - `pub fn first(&self) -> Option[&T]`
 - `pub fn last(&self) -> Option[&T]`
 - `pub fn pop_first(&mut self) -> Option[T]`
@@ -5463,6 +5479,14 @@ Receiver を消費して、来た値を順に返す反復子
 - `type Item = T`
 - `fn next(&mut self) -> Option[T]`
 
+**`impl[T: std.cmp.Ord] std.cmp.Ord for Arc[T]`**
+
+- `fn cmp(&self, other: &Arc[T]) -> std.cmp.Ordering`
+
+**`impl[T: std.hash.Hash] std.hash.Hash for Arc[T]`**
+
+- `fn hash(&self, h: &mut std.hash.Hasher)`
+
 ## `std.sys`
 
 OS とのやり取りを閉じ込める薄い層（詳細設計書 12章）。実装は runtime/tsr_rt.c。
@@ -6030,6 +6054,52 @@ volatile 読み出し（MMIO 用）  # Safety p は有効で整列した T を�
 pub unsafe fn write_volatile[T](p: *mut T, v: T)
 ```
 volatile 書込み（MMIO 用）  # Safety p は有効で整列した T を指すこと
+
+## `std.borrow`
+
+借用した形での参照（§13.6.1）。`HashMap[String, V]` を `&str` で引くなど、所有する型の値を その借用した形（String → str、Vec[T] → []T）と同じものとして扱う。  `Borrow[Q]` を実装する型は、`as_borrowed()` が返す `&Q` について、`Eq`・`Ord`・`Hash` の結果が自分自身と同じでなければならない。 トレイトのメソッドは取り込まなくても使えるため（§5.7.2）、`RefCell.borrow` などと衝突しない名前にしている。
+
+```tsurugi
+pub trait Borrow[Q]
+```
+
+- `fn as_borrowed(&self) -> &Q`
+
+**`impl[T] Borrow[T] for T`**
+
+- `fn as_borrowed(&self) -> &T`
+
+**`impl['a, T] Borrow[T] for &'a T`**
+
+- `fn as_borrowed(&self) -> &T`
+
+**`impl['a, T] Borrow[T] for &'a mut T`**
+
+- `fn as_borrowed(&self) -> &T`
+
+**`impl Borrow[str] for String`**
+
+- `fn as_borrowed(&self) -> &str`
+
+**`impl[T] Borrow[[]T] for Vec[T]`**
+
+- `fn as_borrowed(&self) -> &[]T`
+
+**`impl[T, comptime N: usize] Borrow[[]T] for [N]T`**
+
+- `fn as_borrowed(&self) -> &[]T`
+
+**`impl[T] Borrow[T] for Box[T]`**
+
+- `fn as_borrowed(&self) -> &T`
+
+**`impl[T] Borrow[T] for std.rc.Rc[T]`**
+
+- `fn as_borrowed(&self) -> &T`
+
+**`impl[T] Borrow[T] for std.sync.Arc[T]`**
+
+- `fn as_borrowed(&self) -> &T`
 
 ## `std.io`
 

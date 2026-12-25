@@ -779,3 +779,12 @@ impl[T] std.iter.Iterator for IntoIter[T] {
     type Item = T
     fn next(&mut self) -> Option[T] { self.rx.recv().ok() }
 }
+
+/// 中身と同じ順序・ハッシュ値（Borrow[T] と一貫させる。§13.6.1）
+impl[T: std.cmp.Ord] std.cmp.Ord for Arc[T] {
+    fn cmp(&self, other: &Arc[T]) -> std.cmp.Ordering { std.cmp.Ord.cmp(&**self, &**other) }
+}
+
+impl[T: std.hash.Hash] std.hash.Hash for Arc[T] {
+    fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
+}
