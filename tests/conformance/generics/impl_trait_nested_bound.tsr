@@ -1,0 +1,6 @@
+// expect: error E2020
+// §8.13 規則 10：入れ子の不透明な型の中身は、その境界を満たさなければならない
+use std.fmt.Display
+struct N {}
+fn nums() -> impl Iterator[Item = impl Display] { Vec.from([N {}]).into_iter() }
+fn main() {}

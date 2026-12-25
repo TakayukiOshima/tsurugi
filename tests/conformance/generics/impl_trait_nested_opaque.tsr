@@ -1,0 +1,5 @@
+// expect: error E2025
+// §8.13 規則 10：入れ子の不透明な型も、呼び出す側からは境界のトレイトのメソッドだけが使える
+use std.fmt.Display
+fn nums() -> impl Iterator[Item = impl Display] { Vec.from([1]).into_iter() }
+fn main() { for x in nums() { let _y = x + 1 } }

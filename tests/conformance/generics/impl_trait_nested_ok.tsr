@@ -1,0 +1,18 @@
+// expect: ok
+// §8.13 規則 9・10：境界の中の impl Trait（戻り値・引数・トレイトのメソッド）
+use std.fmt.Display
+trait Src { fn items(&self) -> impl Iterator[Item = impl Display] }
+struct W {}
+impl Src for W {
+    fn items(&self) -> impl Iterator[Item = impl Display] { Vec.from(["a", "b"]).into_iter() }
+}
+fn join(it: impl Iterator[Item = impl Display]) -> String {
+    let mut s = String.new()
+    for x in it { s.push_str(x.to_string().as_str()) }
+    s
+}
+fn adder(n: i32) -> impl Fn(i32) -> impl Fn(i32) -> i32 { move |a: i32| move |b: i32| a + b + n }
+fn main() {
+    let w = W {}
+    assert(join(w.items()) == "ab" && adder(1)(2)(3) == 6)
+}

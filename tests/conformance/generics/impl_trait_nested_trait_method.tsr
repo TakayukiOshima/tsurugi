@@ -1,0 +1,8 @@
+// expect: error E2098
+// §8.13 規則 9・§8.13.1：トレイトのメソッドの入れ子の impl Trait の境界を、実装の戻り値の型が満たさなければならない
+use std.fmt.Display
+trait Src { fn items(&self) -> impl Iterator[Item = impl Display] }
+struct N {}
+struct W {}
+impl Src for W { fn items(&self) -> impl Iterator[Item = N] { Vec.from([N {}]).into_iter() } }
+fn main() {}

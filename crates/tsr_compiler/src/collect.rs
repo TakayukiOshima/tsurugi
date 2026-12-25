@@ -891,8 +891,38 @@ impl Tcx {
         self.lower_bound_el(scope, p, self_ty, &mut Elided::Erased)
     }
 
+    /// 戻り値の位置の `impl Trait` を不透明な型 `Opaque(d, k)` にする。境界の関連型の束縛や `Fn(…) -> R` の中の
+    /// `impl Trait`（`impl Iterator[Item = impl Display]`、`impl Fn(i32) -> impl Fn(i32) -> i32`）は、さらに別の不透明な型になる（§8.13）
+    fn lower_ret_opaque(&self, d: DefId, scope: &TyScope, bounds: &[ast::Path], span: Span, el: &mut Elided, opaques: &RefCell<Vec<(Vec<Predicate>, Span)>>) -> Ty {
+        // 外側の番号を先に取る（入れ子の不透明な型はその後の番号になる）
+        let k = {
+            let mut o = opaques.borrow_mut();
+            o.push((vec![], span));
+            (o.len() - 1) as u32
+        };
+        let self_ty = Ty::new(TyKind::Opaque(d, k, empty_substs()));
+        let mut preds = vec![];
+        let mut has_trait = false;
+        let mut nested = |s: &TyScope, b: &[ast::Path], sp: Span, el2: &mut Elided| -> Ty { self.lower_ret_opaque(d, s, b, sp, el2, opaques) };
+        for b in bounds {
+            let ps = self.lower_bound_holes(scope, b, self_ty.clone(), el, &mut Holes::Sig(&mut nested));
+            has_trait |= ps.iter().any(|p| matches!(p, Predicate::Trait(_)));
+            preds.extend(ps);
+        }
+        if !has_trait {
+            self.emit(Diagnostic::error("E2082", "typeck-impl-trait-no-trait").span(span));
+        }
+        opaques.borrow_mut()[k as usize].0 = preds;
+        self_ty
+    }
+
     /// 省略したライフタイムを `elided` で決める版（戻り値の位置の `impl Trait` の境界。§8.13）
     pub fn lower_bound_el(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided) -> Vec<Predicate> {
+        self.lower_bound_holes(scope, p, self_ty, elided, &mut Holes::Forbid)
+    }
+
+    /// `holes` で関連型の束縛・`Fn(…) -> R` の中の `impl Trait` を下ろす版（入れ子の `impl Trait`。§8.13）
+    pub fn lower_bound_holes(&self, scope: &TyScope, p: &ast::Path, self_ty: Ty, elided: &mut Elided, holes: &mut Holes) -> Vec<Predicate> {
         // ライフタイムの境界 `T: 'a`（構文解析で `'a` という名前の1区間のパスにしてある）
         if let Some(name) = p
             .segments
@@ -922,7 +952,7 @@ impl Tcx {
         let is_fn_sugar = path.segments.last().map(|s| matches!(s.ident.name.as_str(), "Fn" | "FnMut" | "FnOnce")).unwrap_or(false);
         let mut erased = Elided::Erased;
         let elided: &mut Elided = if is_fn_sugar { &mut erased } else { elided };
-        let Some(tr) = self.lower_trait_path(scope, &path, self_ty, elided, &mut Holes::Forbid) else { return vec![] };
+        let Some(tr) = self.lower_trait_path(scope, &path, self_ty, elided, holes) else { return vec![] };
         let mut out = vec![Predicate::Trait(tr.clone())];
         let mut seen: Vec<String> = vec![];
         for (n, t) in bindings {
@@ -957,7 +987,7 @@ impl Tcx {
                 continue;
             }
             seen.push(n.name.clone());
-            let ty = self.lower_ty(scope, &t, elided, &mut Holes::Forbid);
+            let ty = self.lower_ty(scope, &t, elided, holes);
             out.push(Predicate::Projection(owner, ad, ty));
         }
         out
@@ -1535,20 +1565,7 @@ impl Tcx {
                         self.emit(Diagnostic::error("E2082", "typeck-impl-trait-position").span(span).note("typeck-impl-trait-position.note"));
                         return Ty::error();
                     }
-                    let k = ret_opaques.borrow().len() as u32;
-                    let self_ty = Ty::new(TyKind::Opaque(d, k, empty_substs()));
-                    let mut preds = vec![];
-                    let mut has_trait = false;
-                    for b in bounds {
-                        let ps = self.lower_bound_el(scope, b, self_ty.clone(), el);
-                        has_trait |= ps.iter().any(|p| matches!(p, Predicate::Trait(_)));
-                        preds.extend(ps);
-                    }
-                    if !has_trait {
-                        self.emit(Diagnostic::error("E2082", "typeck-impl-trait-no-trait").span(span));
-                    }
-                    ret_opaques.borrow_mut().push((preds, span));
-                    self_ty
+                    self.lower_ret_opaque(d, scope, bounds, span, el, &ret_opaques)
                 };
                 self.lower_ty(&scope, rt, &mut el, &mut Holes::Sig(&mut ret_impl))
             }
@@ -1569,14 +1586,41 @@ impl Tcx {
             g.params.extend(synth);
         }
         // 引数の位置の `impl Trait` の境界を、匿名の型引数の述語にする
+        // 境界の中の `impl Trait`（`impl Iterator[Item = impl Display]`）は、さらに匿名の型引数にする（§8.13）
         let impl_args = impl_args.into_inner();
         if !impl_args.is_empty() {
             let mut extra = vec![];
-            for (i, name, bounds) in impl_args {
+            let next_idx = std::cell::Cell::new(self.generics.get(&d).map(|g| g.count()).unwrap_or(0) as u32);
+            let more: RefCell<Vec<GenericParamDef>> = RefCell::new(vec![]);
+            let work = RefCell::new(impl_args);
+            let mut w = 0;
+            loop {
+                let Some((i, name, bounds)) = work.borrow().get(w).cloned() else { break };
+                w += 1;
                 let pt = Ty::new(TyKind::Param(i, name));
+                let mut nested = |_: &TyScope, b: &[ast::Path], span: Span, _: &mut Elided| -> Ty {
+                    let i = next_idx.get();
+                    next_idx.set(i + 1);
+                    let text = b.iter().map(|x| self.sm.snippet(x.span).to_string()).collect::<Vec<_>>().join(" + ");
+                    let name: Rc<str> = format!("impl {}", text).into();
+                    more.borrow_mut().push(GenericParamDef {
+                        name: name.to_string(),
+                        index: i,
+                        kind: GenericParamKind::Type,
+                        span,
+                        synthetic: true,
+                        infer_from_body: false,
+                    });
+                    work.borrow_mut().push((i, name.clone(), b.to_vec()));
+                    Ty::new(TyKind::Param(i, name))
+                };
                 for b in &bounds {
-                    extra.extend(self.lower_bound(&scope, b, pt.clone()));
+                    extra.extend(self.lower_bound_holes(&scope, b, pt.clone(), &mut Elided::Erased, &mut Holes::Sig(&mut nested)));
                 }
+            }
+            let more = more.into_inner();
+            if !more.is_empty() {
+                self.generics.entry(d).or_default().params.extend(more);
             }
             self.predicates.entry(d).or_default().extend(extra);
         }
@@ -2377,6 +2421,11 @@ impl Tcx {
     /// トレイトのメソッド f の戻り値の型 `tout`（代入 `substs` 済みにする）の不透明な型 `Opaque(f, k, _)` を推論変数に
     /// 置き換えて、実際の戻り値の型 `actual` と単一化する。成功すれば、k ごとに対応する実際の型
     pub fn match_trait_opaques(&self, f: DefId, tout: &Ty, substs: &Substs, actual: &Ty) -> Option<Vec<(u32, Ty)>> {
+        self.match_opaques_in(f, &subst(tout, substs), actual)
+    }
+
+    /// 代入済みの型 `pat` の中の `Opaque(f, k, _)` を推論変数にして `actual` と単一化する
+    pub fn match_opaques_in(&self, f: DefId, pat: &Ty, actual: &Ty) -> Option<Vec<(u32, Ty)>> {
         let mut inf = crate::typeck::infer::InferTables::default();
         let mut vars: Vec<(u32, Ty)> = vec![];
         struct Rep<'a>(DefId, &'a mut crate::typeck::infer::InferTables, &'a mut Vec<(u32, Ty)>);
@@ -2395,8 +2444,7 @@ impl Tcx {
                 self.super_fold_ty(t)
             }
         }
-        let pat = Rep(f, &mut inf, &mut vars).fold_ty(tout);
-        let pat = erase_regions(&subst(&pat, substs));
+        let pat = erase_regions(&Rep(f, &mut inf, &mut vars).fold_ty(pat));
         inf.unify(&pat, &erase_regions(actual)).ok()?;
         Some(vars.into_iter().map(|(k, v)| (k, inf.resolve(&v))).collect())
     }
@@ -2416,14 +2464,26 @@ impl Tcx {
             );
             return;
         };
-        for (k, got) in pairs {
+        // 入れ子の `impl Trait`（`Item = impl Display`）は、外側の境界を確かめるときに実装の型と突き合わせて加える
+        let mut pairs = pairs;
+        let mut w = 0;
+        while w < pairs.len() {
+            let (k, got) = pairs[w].clone();
+            w += 1;
             if got.has_error() || got.has_infer() {
                 continue;
             }
             let Some(od) = self.opaques.get(&(tr_m, k)) else { continue };
             for p in &od.preds {
-                // 境界の Self（不透明な型自身）を実装の型に、トレイトとメソッドの型引数を実装の側の型に置き換える
-                let fix = |t: &Ty| -> Ty { erase_regions(&replace_opaque(&subst(t, &substs), tr_m, k, &got)) };
+                // 境界の Self（不透明な型自身）と対応の分かった不透明な型を実装の型に、トレイトとメソッドの型引数を実装の側の型に置き換える
+                let known = pairs.clone();
+                let fix = |t: &Ty| -> Ty {
+                    let mut t = subst(t, &substs);
+                    for (j, g) in &known {
+                        t = replace_opaque(&t, tr_m, *j, g);
+                    }
+                    erase_regions(&t)
+                };
                 let fix_tr = |tr: &TraitRef| TraitRef { def: tr.def, substs: tr.substs.iter().map(|a| match a { GenericArg::Ty(t) => GenericArg::Ty(fix(t)), GenericArg::Region(_) => GenericArg::Region(Region::Erased), x => x.clone() }).collect::<Vec<_>>().into() };
                 let p = match p {
                     Predicate::Trait(tr) => Predicate::Trait(fix_tr(tr)),
@@ -2439,8 +2499,25 @@ impl Tcx {
                         match self.normalize_projection(&mut inf, env, tr.def, &tr.substs, *assoc) {
                             Ok(Some(t)) => {
                                 let t = erase_regions(&inf.resolve(&t));
-                                let w = erase_regions(want);
-                                t == w || t.has_infer() || matches!(t.kind(), TyKind::Projection(..))
+                                let wt = erase_regions(want);
+                                let mut has_opaque = false;
+                                wt.walk(&mut |x| has_opaque |= matches!(x.kind(), TyKind::Opaque(d, ..) if *d == tr_m));
+                                if has_opaque && !t.has_infer() {
+                                    // 残った不透明な型を実装の型と突き合わせ、その境界も確かめる
+                                    match self.match_opaques_in(tr_m, &wt, &t) {
+                                        Some(found) => {
+                                            for (j, g) in found {
+                                                if !pairs.iter().any(|(i, _)| *i == j) {
+                                                    pairs.push((j, g));
+                                                }
+                                            }
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                } else {
+                                    t == wt || t.has_infer() || matches!(t.kind(), TyKind::Projection(..))
+                                }
                             }
                             _ => false,
                         }
@@ -2463,7 +2540,7 @@ impl Tcx {
 }
 
 /// 型の中の不透明な型 `Opaque(f, k, _)` を `with` に置き換える
-fn replace_opaque(t: &Ty, f: DefId, k: u32, with: &Ty) -> Ty {
+pub fn replace_opaque(t: &Ty, f: DefId, k: u32, with: &Ty) -> Ty {
     struct R<'a>(DefId, u32, &'a Ty);
     impl TyFolder for R<'_> {
         fn fold_ty(&mut self, t: &Ty) -> Ty {
