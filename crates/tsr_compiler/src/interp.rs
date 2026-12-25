@@ -1108,7 +1108,12 @@ impl<'a> Interp<'a> {
             Rvalue::Repeat(o, n) => {
                 let v = self.operand(f, o, span)?;
                 let mut out = Bytes::zeroed(dl.size as usize);
-                for i in 0..*n {
+                // 長さが型引数・関連定数の `[x; N]` は、単相化した型の長さを使う
+                let n = match dty.kind() {
+                    TyKind::Array(_, Const::Val(len)) => *len,
+                    _ => *n,
+                };
+                for i in 0..n {
                     out.write((dl.stride * i) as usize, &v);
                 }
                 out

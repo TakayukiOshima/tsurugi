@@ -1607,6 +1607,11 @@ impl<'g, 'a, 'f> FnCx<'g, 'a, 'f> {
                     TyKind::Array(e, _) => e.clone(),
                     _ => return,
                 };
+                // 長さが型引数・関連定数の `[x; N]` は、単相化した型の長さを使う
+                let n = &match dst.ty.kind() {
+                    TyKind::Array(_, Const::Val(len)) => *len,
+                    _ => *n,
+                };
                 let el = self.layout(&et);
                 if el.is_zst() {
                     return;

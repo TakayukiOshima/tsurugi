@@ -98,6 +98,9 @@
 | §8.7 | 演算子のトレイト（右辺の型 Rhs、左辺がプリミティブ型の組、複合代入のトレイト、ビット・シフト・Not、プリミティブ型の実装を使うジェネリックなコード） | run/operator_traits |
 | §8.7 | 複合代入の Op への後退（Output が左辺の型でなければ誤り）、実装のない右辺の型の案内 | conformance/generics/op_assign_fallback, conformance/generics/op_assign_output_mismatch, ui/binop_rhs_type |
 | §8.4.1 | 関連定数の定義の不足・型の違い・トレイトにない定数・値のない定数・トレイトオブジェクトの禁止 | conformance/generics/trait_const_missing, conformance/generics/trait_const_ty_mismatch, conformance/generics/trait_const_not_member, conformance/items/const_without_value, conformance/generics/trait_const_not_object_safe |
+| §8.4.1 | 配列の長さの関連定数（T.N・Self.N・A.N、固有の関連定数、長さの式の中、構造体のフィールド、トレイトの既定値、型引数を持つトレイト、関数で初期化した定数、[v; T.N]） | run/assoc_const_len, conformance/generics/assoc_const_len_ok |
+| §8.4.1 | 配列の長さの関連定数の誤り（実装の長さの違い、別の型引数の定数、見つからない定数、境界のない型引数、値の違う具体的な型） | conformance/generics/assoc_const_len_impl_mismatch, conformance/generics/assoc_const_len_other_param, conformance/generics/assoc_const_len_unknown, conformance/generics/assoc_const_len_unbounded, conformance/generics/assoc_const_len_value_mismatch, ui/assoc_const_len_errors |
+| §4 | 長さが comptime 引数の `[v; N]` を単相化した長さで作る | run/repeat_generic_len |
 | §8.12 | 関数のトレイトの実装の禁止 | conformance/generics/fn_trait_impl |
 | §8.12.1 | 高階トレイト境界 for['a]（境界・where 節・dyn・関数ポインタ型、許されていない引数から戻り値を作る値の検査） | run/hrtb, conformance/ownership/hrtb_ok, conformance/ownership/hrtb_closure_flow, conformance/ownership/hrtb_fn_flow, conformance/ownership/hrtb_dyn_flow, conformance/ownership/hrtb_fn_ptr_flow, conformance/ownership/hrtb_forward_bound, ui/hrtb_flow |
 | §7.8 | 関数ポインタ・Fn 境界を持つ値の呼出しの戻り値をそのまま返すときのライフタイムの検査 | conformance/ownership/fn_ptr_call_static, conformance/ownership/fn_bound_call_static |

@@ -1,0 +1,12 @@
+// 関連定数を配列の長さに使うときの誤り（§8.4.1）
+trait Block { const N: usize }
+struct B
+impl Block for B { const N: usize = 6 }
+
+fn unknown[T: Block]() -> [T.M]u8 { loop {} }
+fn conv[T: Block, U: Block](x: [T.N]u8) -> [U.N]u8 { x }
+fn zeros[T: Block]() -> [T.N]u8 { [0; T.N] }
+
+fn main() {
+    let _x: [4]u8 = zeros[B]()
+}

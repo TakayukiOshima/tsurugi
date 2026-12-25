@@ -571,13 +571,12 @@ impl<'a> FnCtxt<'a> {
                 if let Const::Infer(u32::MAX) = c {
                     return self.0.new_const_var();
                 }
-                if let Const::Op(..) = c {
-                    return c.map_leaves(&mut |x| self.fold_const(x));
-                }
-                c.clone()
+                self.super_fold_const(c)
             }
         }
-        H(&mut self.inf).fold_ty(t)
+        let t = H(&mut self.inf).fold_ty(t);
+        // 書いた型の中の関連定数 `[A.N]u8`（§8.4.1）を値にする
+        self.tcx.normalize(&mut self.inf, &self.env, &t)
     }
 
     fn demand_eq(&mut self, span: Span, expected: &Ty, found: &Ty) -> bool {
@@ -740,6 +739,15 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn recheck_consts(&mut self, final_pass: bool) {
+        // 後回しにした等式の中の関連定数 `T.N`（§8.4.1）：T が決まっていれば値にする
+        if self.inf.pending_consts.iter().any(|(a, b, _)| a.any_leaf(&|x| matches!(x, Const::Assoc(..))) || b.any_leaf(&|x| matches!(x, Const::Assoc(..)))) {
+            let list = std::mem::take(&mut self.inf.pending_consts);
+            for (a, b, sp) in list {
+                let a = self.norm_const(&a);
+                let b = self.norm_const(&b);
+                self.inf.pending_consts.push((a, b, sp));
+            }
+        }
         for (a, b, sp, contradiction) in self.inf.recheck_consts(final_pass) {
             let has_infer = |c: &Const| c.any_leaf(&|x| matches!(x, Const::Infer(_)));
             let span = sp.unwrap_or(self.body.expr(self.body.value).span);
@@ -771,6 +779,17 @@ impl<'a> FnCtxt<'a> {
                 };
                 self.err(d);
             }
+        }
+    }
+
+    /// 長さの式の推論変数を解決し、関連定数を値にする
+    fn norm_const(&mut self, c: &Const) -> Const {
+        let t = Ty::new(TyKind::Array(Ty::unit(), c.clone()));
+        let t = self.inf.resolve(&t);
+        let t = self.tcx.normalize(&mut self.inf, &self.env, &t);
+        match t.kind() {
+            TyKind::Array(_, c) => c.clone(),
+            _ => c.clone(),
         }
     }
 
@@ -4354,7 +4373,7 @@ impl<'a> FnCtxt<'a> {
                             }
                             Const::Error => Ty::error(),
                             // 長さが型引数の配列：長さは実行時に調べ、残りは `[N - k]T`
-                            Const::Param(..) | Const::Op(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
+                            Const::Param(..) | Const::Op(..) | Const::Assoc(..) => Ty::new(TyKind::Array(e.clone(), Const::sub(c.clone(), n as u64))),
                             Const::Infer(_) => {
                                 self.err(Diagnostic::error("E2072", "typeck-slice-pattern-generic-len").arg("ty", self.ty_str(&s)).span(pat.span));
                                 Ty::error()
@@ -4724,10 +4743,7 @@ impl<'a> FnCtxt<'a> {
                     if let Const::Infer(_) = c {
                         return Const::Error;
                     }
-                    if let Const::Op(..) = c {
-                        return c.map_leaves(&mut |x| self.fold_const(x));
-                    }
-                    c.clone()
+                    self.super_fold_const(c)
                 }
             }
             return E.fold_ty(&r);

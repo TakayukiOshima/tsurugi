@@ -1,0 +1,5 @@
+// expect: error E4005
+// §8.4.1：境界のトレイトにない関連定数は長さにできない
+trait Block { const N: usize }
+fn f[T: Block]() -> [T.M]u8 { loop {} }
+fn main() {}

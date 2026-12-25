@@ -1,0 +1,19 @@
+// expect: ok
+// §8.4.1：関連定数を配列の長さに使う。具体的な型では値に置き換わり、[A.N]u8 と [4]u8 は同じ型
+trait Block {
+    const N: usize
+    fn fill(&self) -> [Self.N]u8
+}
+struct A
+impl Block for A {
+    const N: usize = 4
+    fn fill(&self) -> [4]u8 { [1; 4] }
+}
+fn zeros[T: Block]() -> [T.N]u8 { [0; T.N] }
+fn same[T: Block](x: [T.N]u8) -> [T.N]u8 { x }
+fn main() {
+    let a: [4]u8 = zeros[A]()
+    let b: [A.N]u8 = same[A](a)
+    let c: [A.N + 1]u8 = [0; 5]
+    assert(b.len() + c.len() == 9)
+}

@@ -1,0 +1,88 @@
+// 関連定数を配列の長さに使う（§8.4.1）：T.N・Self.N・A.N、長さの式の中、構造体のフィールド、既定値、型引数を持つトレイト、関数で初期化した定数
+trait Block {
+    const N: usize
+    const PAD: usize = 2
+    fn fill(&self) -> [Self.N]u8
+    fn padded(&self) -> [Self.N + Self.PAD]u8 {
+        let mut out = [0u8; Self.N + Self.PAD]
+        let f = self.fill()
+        for i in 0..Self.N { out[i] = f[i] }
+        out
+    }
+}
+struct A
+impl Block for A {
+    const N: usize = 4
+    fn fill(&self) -> [Self.N]u8 { [1; Self.N] }
+}
+struct B
+impl Block for B {
+    const N: usize = 2 * 3
+    const PAD: usize = 0
+    fn fill(&self) -> [6]u8 { [2; 6] }
+}
+struct Buf[T: Block] {
+    data: [T.N]u8,
+    tag: T,
+}
+impl[T: Block] Buf[T] {
+    fn new(tag: T) -> Buf[T] { Buf { data: tag.fill(), tag } }
+    fn doubled(&self) -> [T.N * 2]u8 {
+        let mut out = [0u8; T.N * 2]
+        for i in 0..T.N {
+            out[i] = self.data[i]
+            out[i + T.N] = self.data[i]
+        }
+        out
+    }
+}
+struct C
+impl C {
+    const M: usize = 3
+}
+trait Sized2[W] {
+    const WIDTH: usize
+}
+impl Sized2[u8] for C { const WIDTH: usize = 1 }
+impl Sized2[u32] for C { const WIDTH: usize = 4 }
+fn width_arr[W, T: Sized2[W]]() -> [T.WIDTH]u8 { [9; T.WIDTH] }
+
+fn zeros[T: Block]() -> [T.N]u8 { [0; T.N] }
+
+fn main() {
+    let a: [A.N]u8 = zeros[A]()
+    let b: [6]u8 = zeros[B]()
+    let c: [C.M]i32 = [5, 6, 7]
+    println("{:?} {:?} {:?}", a, b, c)
+    let bb = Buf.new(B)
+    println("{:?} {}", bb.doubled(), bb.doubled().len())
+    println("{:?} {:?}", A.padded_of(), B.padded_of())
+    println("{:?} {:?}", width_arr[u8, C](), width_arr[u32, C]())
+    let z = zeros[A]()
+    let w: [4]u8 = z
+    println("{}", w.len() + std.mem.size_of[[B.N]u16]())
+    more()
+}
+trait PadOf { fn padded_of() -> String }
+impl[T: Block + Default2] PadOf for T {
+    fn padded_of() -> String { format("{:?}", T.make().padded()) }
+}
+trait Default2 { fn make() -> Self }
+impl Default2 for A { fn make() -> A { A } }
+impl Default2 for B { fn make() -> B { B } }
+
+trait Sized3 { const K: usize }
+struct D
+fn compute() -> usize { 3 }
+impl Sized3 for D { const K: usize = compute() }
+fn ks[T: Sized3]() -> [T.K]u16 { [7; T.K] }
+
+// 型引数を推論で決める呼出し
+fn pair_len[T: Block](_x: &T, a: [T.N]u8) -> usize { a.len() * 10 }
+
+fn more() {
+    let k = ks[D]()
+    let k2: [D.K]u16 = k
+    println("{:?} {}", k2, k2.len())
+    println("{}", pair_len(&A, [3; 4]))
+}

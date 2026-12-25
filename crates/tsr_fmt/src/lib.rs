@@ -71,8 +71,6 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
     let mut use_group = false;
     let mut in_closure = false;
     let mut closure_open_just = false;
-    // 直前の字句が文脈上の予約語 `move` か（`move |x| …`）
-    let mut prev_is_move = false;
     // 単独の行の `where` に続く述語の行（`{` まで）は1段下げる
     let mut where_block = false;
     for line in &lines {
@@ -119,7 +117,8 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
         let mut s = "    ".repeat(indent as usize);
         let mut prev: Option<K> = None;
         let mut prev_prev: Option<K> = None;
-        prev_is_move = false;
+        // 直前の字句が文脈上の予約語 `move` か（`move |x| …`）
+        let mut prev_is_move = false;
         for (i, t) in line.iter().enumerate() {
             let k = t.kind;
             let tx = text(t);

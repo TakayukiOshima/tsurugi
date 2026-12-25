@@ -254,38 +254,195 @@ impl Tcx {
     }
 
     pub fn lower_const_expr(&self, scope: &TyScope, e: &ast::Expr) -> Const {
-        match self.fold_const_usize(scope, e, 0) {
-            Some(v) => Const::Val(v),
+        match self.try_lower_const_expr(scope, e, 0) {
+            Some(c) => c,
             None => {
-                if let ast::ExprKind::Name(id) = &e.kind {
-                    if let Some(GenericArg::Const(c)) = self.scope_param(scope, &id.name) {
-                        return c;
-                    }
-                }
-                // 型引数を含む長さの式 `N + M`・`N - 1`・`N * 2` など（§4）。単相化で計算する
-                if let ast::ExprKind::Binary(bop, a, b) = &e.kind {
-                    let op = match bop {
-                        ast::BinOp::Add => Some(ConstOp::Add),
-                        ast::BinOp::Sub => Some(ConstOp::Sub),
-                        ast::BinOp::Mul => Some(ConstOp::Mul),
-                        ast::BinOp::Div => Some(ConstOp::Div),
-                        ast::BinOp::Rem => Some(ConstOp::Rem),
-                        _ => None,
-                    };
-                    if let Some(op) = op {
-                        let a = self.lower_const_expr(scope, a);
-                        let b = self.lower_const_expr(scope, b);
-                        if matches!(op, ConstOp::Div | ConstOp::Rem) && b == Const::Val(0) {
-                            self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));
-                            return Const::Error;
-                        }
-                        return Const::op(op, a, b);
-                    }
-                }
                 self.emit(Diagnostic::error("E4005", "comptime-array-len").span(e.span));
                 Const::Error
             }
         }
+    }
+
+    /// 長さの式を下げる。値に畳み込めなければ、型引数・関連定数（`T.N`、§8.4.1）を含む式にする。
+    /// 長さにできない式なら None（誤りは呼出し元が報告する）
+    pub fn try_lower_const_expr(&self, scope: &TyScope, e: &ast::Expr, depth: u32) -> Option<Const> {
+        if depth > 32 {
+            return None;
+        }
+        if let Some(v) = self.fold_const_usize(scope, e, 0) {
+            return Some(Const::Val(v));
+        }
+        match &e.kind {
+            ast::ExprKind::Name(id) => match self.scope_param(scope, &id.name) {
+                Some(GenericArg::Const(c)) => Some(c),
+                _ => None,
+            },
+            // 型引数を含む長さの式 `N + M`・`N - 1`・`N * 2` など（§4）。単相化で計算する
+            ast::ExprKind::Binary(bop, a, b) => {
+                let op = match bop {
+                    ast::BinOp::Add => ConstOp::Add,
+                    ast::BinOp::Sub => ConstOp::Sub,
+                    ast::BinOp::Mul => ConstOp::Mul,
+                    ast::BinOp::Div => ConstOp::Div,
+                    ast::BinOp::Rem => ConstOp::Rem,
+                    _ => return None,
+                };
+                let a = self.try_lower_const_expr(scope, a, depth + 1)?;
+                let b = self.try_lower_const_expr(scope, b, depth + 1)?;
+                if matches!(op, ConstOp::Div | ConstOp::Rem) && b == Const::Val(0) {
+                    return None;
+                }
+                Some(Const::op(op, a, b))
+            }
+            ast::ExprKind::Field(base, name) => self.lower_assoc_const_len(scope, base, name),
+            ast::ExprKind::Block(b) if b.stmts.is_empty() => self.try_lower_const_expr(scope, b.tail.as_ref()?, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// 長さの位置の `T.N`・`Self.N`・`A.N`（§8.4.1）。トレイトの関連定数なら `Const::Assoc`、
+    /// 固有の関連定数なら値にする
+    fn lower_assoc_const_len(&self, scope: &TyScope, base: &ast::Expr, name: &ast::Ident) -> Option<Const> {
+        let base_ty: Ty = match &base.kind {
+            ast::ExprKind::SelfType => scope.self_ty.clone()?,
+            ast::ExprKind::Name(id) if id.name == "Self" => scope.self_ty.clone()?,
+            ast::ExprKind::Name(id) => match self.scope_param(scope, &id.name) {
+                Some(GenericArg::Ty(t)) => t,
+                Some(_) => return None,
+                None => match self.lookup_scope(scope.module, &id.name, Ns::Type) {
+                    Some(r @ Res::Def(d)) if matches!(self.def(d).kind, DefKind::Struct | DefKind::Enum | DefKind::TypeAlias) => {
+                        self.lower_res_ty(scope, r, None, &mut Elided::Erased, &mut Holes::Forbid, base.span)
+                    }
+                    Some(r @ Res::Prim(_)) => self.lower_res_ty(scope, r, None, &mut Elided::Erased, &mut Holes::Forbid, base.span),
+                    _ => return None,
+                },
+            },
+            _ => return None,
+        };
+        let nm: std::rc::Rc<str> = name.name.as_str().into();
+        let trait_const = |tr: DefId| -> Option<DefId> { self.traits.get(&tr)?.consts.iter().find(|(n, _)| *n == name.name).map(|(_, d)| *d) };
+        // 固有の関連定数（`impl A { const N: usize = 4 }`）
+        if !base_ty.has_params() {
+            if let Some(st) = simplify_ty(&base_ty) {
+                for imp in self.inherent_impls.get(&st).cloned().unwrap_or_default() {
+                    if self.impls[&imp].self_ty != base_ty {
+                        continue;
+                    }
+                    if let Some(cd) = self.impls[&imp].items.get(&name.name).copied() {
+                        if let DefAst::Const(c) = &self.def(cd).ast {
+                            return self.fold_const_usize(&self.scope_for(cd), &c.value, 1).map(Const::Val);
+                        }
+                    }
+                }
+            }
+        }
+        // impl の中の Self.N：実装するトレイトの定数
+        if let Some(imp) = scope.in_impl {
+            if scope.self_ty.as_ref() == Some(&base_ty) {
+                if let Some(tr) = self.impls[&imp].trait_ref.clone() {
+                    if let Some(cd) = trait_const(tr.def) {
+                        return Some(Const::Assoc(cd, tr.substs.clone(), nm));
+                    }
+                }
+            }
+        }
+        // 境界から探す：トレイト内の Self、または T: Trait（上位トレイトも）
+        let mut traits: Vec<TraitRef> = vec![];
+        if let Some(tr) = scope.in_trait {
+            if matches!(base_ty.kind(), TyKind::Param(0, _)) {
+                traits.push(TraitRef { def: tr, substs: self.identity_substs(tr) });
+            }
+        }
+        if let Some(owner) = scope.owner {
+            for p in self.all_predicates(owner) {
+                if let Predicate::Trait(tr) = p {
+                    if tr.self_ty() == base_ty {
+                        traits.push(tr);
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        while i < traits.len() && i < 64 {
+            let tr = traits[i].clone();
+            if let Some(cd) = trait_const(tr.def) {
+                return Some(Const::Assoc(cd, tr.substs.clone(), nm));
+            }
+            if let Some(td) = self.traits.get(&tr.def) {
+                for sup in &td.supertraits {
+                    traits.push(TraitRef { def: sup.def, substs: subst_substs(&sup.substs, &tr.substs) });
+                }
+            }
+            i += 1;
+        }
+        // 具体型：その型の impl のうち、この名前の定数を持つトレイトの impl
+        if !base_ty.has_params() {
+            for imps in self.trait_impls.values() {
+                for imp in imps {
+                    let id = &self.impls[imp];
+                    if id.self_ty != base_ty {
+                        continue;
+                    }
+                    let Some(tr) = id.trait_ref.clone() else { continue };
+                    if let Some(cd) = trait_const(tr.def) {
+                        return Some(Const::Assoc(cd, tr.substs.clone(), nm));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 関連定数 `A.N`（トレイトの定数 d、トレイトへの代入 s）の値を長さの式として求める（§8.4.1）。
+    /// 実装の定数の初期化式が長さの式（整数・const・四則演算・ほかの関連定数）ならそれを、
+    /// そうでなければ（単相化の後）コンパイル時評価の値を使う。Self が具体的でなければ None
+    pub fn eval_assoc_len(&self, d: DefId, s: &Substs, depth: u32) -> Option<Const> {
+        if depth > 16 {
+            return None;
+        }
+        let concrete = s.iter().all(|a| match a {
+            GenericArg::Ty(t) => !t.has_params() && !t.has_infer() && !t.has_error() && !crate::typeck::infer::has_const_infer(t),
+            GenericArg::Const(c) => matches!(c, Const::Val(_)),
+            GenericArg::Region(_) => true,
+        });
+        if !concrete {
+            return None;
+        }
+        let s = crate::ty::erase_regions_substs(s);
+        let key = (d, s.clone());
+        if let Some(v) = self.assoc_len_cache.borrow().get(&key) {
+            if v.is_some() || self.mir.is_empty() {
+                return v.clone();
+            }
+        }
+        let (cd, cs) = self.resolve_const(d, &s);
+        let mut r = None;
+        if let DefAst::Const(c) = &self.def(cd).ast {
+            if c.has_value {
+                if let Some(e) = self.try_lower_const_expr(&self.scope_for(cd), &c.value, 0) {
+                    let e = crate::ty::Subst { substs: &cs }.fold_const(&e);
+                    let e = e.map_leaves(&mut |x| match x {
+                        Const::Assoc(d2, s2, _) => self.eval_assoc_len(*d2, s2, depth + 1).unwrap_or_else(|| x.clone()),
+                        x => x.clone(),
+                    });
+                    if matches!(e, Const::Val(_)) {
+                        r = Some(e);
+                    }
+                }
+            }
+        }
+        // 初期化式が長さの式でない（関数の呼出しなど）：MIR ができていればコンパイル時評価する
+        if r.is_none() && self.mir.contains_key(&cd) {
+            if let Ok(v) = crate::interp::eval_const_item(self, d, &s) {
+                let b = &v.alloc.bytes;
+                let mut x = [0u8; 8];
+                let n = b.len().min(8);
+                x[..n].copy_from_slice(&b[..n]);
+                r = Some(Const::Val(u64::from_le_bytes(x)));
+            }
+        }
+        self.assoc_len_cache.borrow_mut().insert(key, r.clone());
+        r
     }
 
     /// 配列長などの単純な定数式の畳み込み（整数リテラル・const・四則演算）

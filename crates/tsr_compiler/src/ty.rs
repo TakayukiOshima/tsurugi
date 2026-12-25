@@ -216,6 +216,9 @@ pub enum Const {
     /// 長さの式 `a op b`（§4）。`[N + M]T`・`[N - 1]T`（パターンの残り）・`[N * 2]T` など。
     /// 単相化で型引数が値になると計算する
     Op(ConstOp, Rc<Const>, Rc<Const>),
+    /// トレイトの関連定数を長さに使う `[T.N]u8`（§8.4.1）：トレイトの定数の定義、トレイトへの代入（先頭が Self）、
+    /// 定数の名前（表示用）。Self が決まると実装の定数の値（長さの式）に置き換える
+    Assoc(DefId, Substs, Rc<str>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -502,6 +505,39 @@ impl Const {
         }
     }
 
+    /// 推論変数を含むか（関連定数 `T.N` の代入の中の型の推論変数も数える）
+    pub fn has_infer_deep(&self) -> bool {
+        self.any_leaf(&|x| match x {
+            Const::Infer(_) => true,
+            Const::Assoc(_, s, _) => s.iter().any(|a| match a {
+                GenericArg::Ty(t) => {
+                    let mut f = t.has_infer();
+                    t.walk(&mut |y| {
+                        if let TyKind::Array(_, c) = y.kind() {
+                            f |= c.has_infer_deep();
+                        }
+                    });
+                    f
+                }
+                GenericArg::Const(c) => c.has_infer_deep(),
+                _ => false,
+            }),
+            _ => false,
+        })
+    }
+
+    /// 葉の関連定数 `T.N` をすべて訪れる
+    pub fn for_each_assoc(&self, f: &mut dyn FnMut(DefId, &Substs)) {
+        match self {
+            Const::Op(_, a, b) => {
+                a.for_each_assoc(f);
+                b.for_each_assoc(f);
+            }
+            Const::Assoc(d, s, _) => f(*d, s),
+            _ => {}
+        }
+    }
+
     /// 葉のどれかが pred を満たすか
     pub fn any_leaf(&self, pred: &dyn Fn(&Const) -> bool) -> bool {
         match self {
@@ -630,7 +666,7 @@ fn monomial(mut fs: Vec<Const>) -> Const {
 pub struct ConstDisplay<'a>(pub &'a Const);
 impl fmt::Display for ConstDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_const(f, self.0)
+        write_const(f, self.0, None)
     }
 }
 
@@ -919,7 +955,7 @@ impl Ty {
                 found = true
             }
             if let TyKind::Array(_, c) = t.kind() {
-                if c.any_leaf(&|x| matches!(x, Const::Param(..))) {
+                if c.any_leaf(&|x| matches!(x, Const::Param(..) | Const::Assoc(..))) {
                     found = true
                 }
             }
@@ -943,7 +979,18 @@ impl Ty {
         f(self);
         match self.kind() {
             TyKind::Tuple(v) => v.iter().for_each(|t| t.walk(f)),
-            TyKind::Array(t, _) | TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
+            TyKind::Array(t, c) => {
+                t.walk(f);
+                // 長さの関連定数 `[T.N]u8` の代入の中の型
+                c.for_each_assoc(&mut |_, s| {
+                    for a in s.iter() {
+                        if let GenericArg::Ty(t) = a {
+                            t.walk(f)
+                        }
+                    }
+                });
+            }
+            TyKind::Slice(t) | TyKind::Ref(_, _, t) | TyKind::Ptr(_, t) => t.walk(f),
             TyKind::Adt(_, s) | TyKind::FnDef(_, s) | TyKind::Closure(_, _, s) | TyKind::Projection(_, s, _) | TyKind::Dyn(_, s, _, ..) | TyKind::Opaque(_, _, s) => {
                 for a in s.iter() {
                     if let GenericArg::Ty(t) = a {
@@ -969,7 +1016,18 @@ pub trait TyFolder {
         r
     }
     fn fold_const(&mut self, c: &Const) -> Const {
-        c.clone()
+        self.super_fold_const(c)
+    }
+    /// 長さの式の葉（`Op` の中）と、関連定数 `T.N` の代入の中の型をたどる
+    fn super_fold_const(&mut self, c: &Const) -> Const {
+        match c {
+            Const::Op(..) => c.map_leaves(&mut |x| match x {
+                Const::Op(..) => unreachable!(),
+                x => self.fold_const(x),
+            }),
+            Const::Assoc(d, s, n) => Const::Assoc(*d, self.fold_substs(s), n.clone()),
+            _ => c.clone(),
+        }
     }
     fn fold_substs(&mut self, s: &Substs) -> Substs {
         s.iter()
@@ -1033,10 +1091,7 @@ impl TyFolder for Subst<'_> {
                 return x.clone();
             }
         }
-        if let Const::Op(..) = c {
-            return c.map_leaves(&mut |x| self.fold_const(x));
-        }
-        c.clone()
+        self.super_fold_const(c)
     }
 }
 
@@ -1127,7 +1182,7 @@ fn write_substs(f: &mut fmt::Formatter<'_>, owner: DefId, s: &[GenericArg], name
                 Some(l) => write!(f, "{}", l)?,
                 None => write!(f, "{}", v)?,
             },
-            GenericArg::Const(c) => write_const(f, c)?,
+            GenericArg::Const(c) => write_const(f, c, Some(names))?,
         }
     }
     write!(f, "]")
@@ -1142,21 +1197,32 @@ fn region_name(r: Region) -> String {
     }
 }
 
-fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
+fn write_const(f: &mut fmt::Formatter<'_>, c: &Const, names: Option<&Show<'_>>) -> fmt::Result {
     match c {
         Const::Val(v) => write!(f, "{}", v),
         Const::Param(_, n) => write!(f, "{}", n),
         Const::Infer(_) => write!(f, "_"),
         Const::Error => write!(f, "{{error}}"),
+        Const::Assoc(_, s, n) => {
+            match (s.first(), names) {
+                (Some(GenericArg::Ty(t)), Some(names)) => write_ty(f, t, names)?,
+                (Some(GenericArg::Ty(t)), None) => match t.kind() {
+                    TyKind::Param(_, pn) => write!(f, "{}", pn)?,
+                    _ => write!(f, "_")?,
+                },
+                _ => write!(f, "Self")?,
+            }
+            write!(f, ".{}", n)
+        }
         // 定数の係数は前に書く（正規形の `N * 2` は `2 * N`、`N * M * 3` は `3 * N * M`）
         Const::Op(ConstOp::Mul, a, b) if matches!(**b, Const::Val(_)) && !matches!(**a, Const::Val(_)) => {
-            write_const(f, b)?;
+            write_const(f, b, names)?;
             write!(f, " * ")?;
             let need = matches!(&**a, Const::Op(o, ..) if !matches!(o, ConstOp::Mul));
             if need {
                 write!(f, "(")?;
             }
-            write_const(f, a)?;
+            write_const(f, a, names)?;
             if need {
                 write!(f, ")")?;
             }
@@ -1169,7 +1235,7 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
                 if need {
                     write!(f, "(")?;
                 }
-                write_const(f, c)?;
+                write_const(f, c, names)?;
                 if need {
                     write!(f, ")")?;
                 }
@@ -1183,7 +1249,7 @@ fn write_const(f: &mut fmt::Formatter<'_>, c: &Const) -> fmt::Result {
             if need_r {
                 write!(f, "(")?;
             }
-            write_const(f, b)?;
+            write_const(f, b, names)?;
             if need_r {
                 write!(f, ")")?;
             }
@@ -1216,7 +1282,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
         }
         TyKind::Array(t, c) => {
             write!(f, "[")?;
-            write_const(f, c)?;
+            write_const(f, c, Some(names))?;
             write!(f, "]")?;
             write_ty(f, t, names)
         }
@@ -1296,7 +1362,7 @@ pub fn write_ty(f: &mut fmt::Formatter<'_>, t: &Ty, names: &Show<'_>) -> fmt::Re
                     match g {
                         GenericArg::Ty(t) => write_ty(f, t, names)?,
                         GenericArg::Region(r) => write!(f, "{}", region_name(*r))?,
-                        GenericArg::Const(c) => write_const(f, c)?,
+                        GenericArg::Const(c) => write_const(f, c, Some(names))?,
                     }
                 }
                 write!(f, "]")?;
