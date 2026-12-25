@@ -201,6 +201,8 @@ pub struct TypeckResults {
     pub spawn_closures: HashMap<ExprId, LocalId>,
     /// 戻り値の位置の `impl Trait` の中身の型（番号順。関数の型引数で書いたもの。§8.13）
     pub opaque_hidden: Vec<Ty>,
+    /// 単位構造体の値 `A` を受け手とするメソッド呼出しとして検査した `A.m(…)`（Call 式。受け手は Body.unit_recvs）
+    pub unit_method_calls: HashSet<ExprId>,
     pub tainted: bool,
 }
 
@@ -1833,6 +1835,38 @@ impl<'a> FnCtxt<'a> {
     }
 
     /// 型に対する関連関数（T.new()、String.from(...)）
+    /// `ty.name` が self を取るメソッドで、self を除く引数の数が nargs か。固有のものを先に探し、
+    /// 同じ名前の固有の関連項目があればそれだけで決める（check_type_relative と同じ順序）
+    fn unit_method_applies(&self, ty: &Ty, name: &str, nargs: usize) -> bool {
+        let fits = |m: DefId| match self.tcx.fn_sigs.get(&m) {
+            Some(s) => s.self_kind.is_some() && s.inputs.len() == nargs + 1,
+            None => false,
+        };
+        if let Some(st) = simplify_ty(ty) {
+            for imp in self.tcx.inherent_impls.get(&st).cloned().unwrap_or_default() {
+                if let Some(m) = self.tcx.impls[&imp].items.get(name).copied() {
+                    return self.tcx.def(m).kind == DefKind::AssocFn && fits(m);
+                }
+            }
+        }
+        let mut found = false;
+        for (tr, td) in &self.tcx.traits {
+            let Some((_, m)) = td.methods.iter().find(|(n, _)| n == name) else { continue };
+            let mut probe = self.inf.clone();
+            let tsub = self.tcx.fresh_substs_for(&mut probe, *tr);
+            let mut v = tsub.to_vec();
+            v[0] = GenericArg::Ty(ty.clone());
+            let trf = TraitRef { def: *tr, substs: v.into() };
+            if matches!(self.tcx.select(&mut probe, &self.env, &trf), SelectResult::Ok(_)) {
+                if !fits(*m) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+
     fn check_type_relative(&mut self, e: ExprId, ty: &Ty, name: &tsr_syntax::ast::Ident, ga: Option<&Vec<hir::GenericArgHir>>, span: Span) -> Ty {
         let ty = self.shallow(ty);
         // 固有 impl
@@ -1980,6 +2014,15 @@ impl<'a> FnCtxt<'a> {
     }
 
     fn check_call(&mut self, e: ExprId, callee: ExprId, args: &[ExprId], expect: &Expect) -> Ty {
+        // `A.m(…)`（A は単位構造体）：m が self を取り、引数が self の分だけ少なければ値 A のメソッド呼出し（§5.7）
+        if let Some(&recv) = self.body.unit_recvs.get(&callee) {
+            if let ExprKind::TypeRelative { ty, name, generic_args } = self.body.expr(callee).kind.clone() {
+                if self.unit_method_applies(&ty, &name.name, args.len()) {
+                    self.res.unit_method_calls.insert(e);
+                    return self.check_method_call(e, recv, &name, generic_args.as_ref(), args);
+                }
+            }
+        }
         let ct = self.check_expr(callee);
         let ct = self.shallow(&ct);
         let span = self.span(e);

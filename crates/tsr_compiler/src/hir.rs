@@ -33,6 +33,9 @@ pub struct Body {
     pub let_else: Vec<ExprId>,
     /// else のない if let から作った match（then の値は () でなければならない）
     pub if_let_no_else: Vec<ExprId>,
+    /// 単位構造体の型に続く呼出し `A.m(…)` の呼出し先（TypeRelative）→ 値 `A` の式（呼出し先の木には含まれない）。
+    /// `m` が self を取り、引数が self の分だけ少なければ、型検査はこれを受け手とするメソッド呼出しとして扱う（§5.7）
+    pub unit_recvs: std::collections::HashMap<ExprId, ExprId>,
 }
 
 impl Body {

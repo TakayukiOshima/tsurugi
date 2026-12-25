@@ -1,0 +1,11 @@
+// expect: ok
+// §5.7：単位構造体 A の `A.m()` は、m が self を取り引数が self の分だけ少なければ値 A のメソッド呼出し
+struct A
+impl A {
+    fn get(&self) -> i32 { 4 }
+    fn twice(&self, x: i32) -> i32 { x * 2 }
+}
+fn main() {
+    let a = A
+    assert(A.get() == 4 && A.twice(3) == 6 && A.get(&a) == 4 && A.twice(&a, 1) == 2)
+}

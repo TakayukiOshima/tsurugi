@@ -1,0 +1,43 @@
+// 単位構造体の型に続く `A.m(…)`：self の分だけ引数が少なければ値 A のメソッド呼出し、
+// すべての引数を渡せば関連関数としての呼出し（§5.7）
+use std.fmt.Display
+
+struct A
+
+impl A {
+    fn hi(&self) -> i32 { 1 }
+    fn add(&self, x: i32) -> i32 { x + 10 }
+    fn take(self) -> i32 { 3 }
+    fn new() -> A { A }
+    fn wrap[T: Display](&self, t: T) -> String { format("<{}>", t) }
+}
+
+trait Named {
+    fn name(&self) -> String
+}
+
+impl Named for A {
+    fn name(&self) -> String { String.from("A") }
+}
+
+impl Display for A {
+    fn fmt(&self, f: &mut std.fmt.Formatter) -> std.fmt.Result { f.write_str("disp-A") }
+}
+
+struct Empty
+
+impl Iterator for Empty {
+    type Item = i32
+    fn next(&mut self) -> Option[i32] { None }
+}
+
+fn main() {
+    println("{} {} {}", A.hi(), A.add(5), A.take())
+    let a = A.new()
+    println("{} {}", A.hi(&a), A.add(&a, 1))
+    println("{} {}", A.name(), Named.name(&a))
+    println("{} {}", A.wrap(7), A.to_string())
+    println("{:?}", Empty.next())
+    let v: Vec[i32] = Empty.collect()
+    println("{}", v.len())
+}

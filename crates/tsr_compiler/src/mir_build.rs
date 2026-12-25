@@ -1291,6 +1291,19 @@ impl<'a> Builder<'a> {
                 self.dead_block();
                 true
             }
+            ExprKind::Call(callee, args) if self.tr.unit_method_calls.contains(&e) => {
+                // 単位構造体の値を受け手とするメソッド呼出し `A.m(…)`（§5.7）
+                let Some((m, substs)) = self.tr.callees.get(&e).cloned() else { return false };
+                let recv = self.hir.unit_recvs[callee];
+                let mut ops = vec![self.expr_operand(recv)];
+                for a in args {
+                    ops.push(self.expr_operand(*a));
+                }
+                let f = self.fn_const(m, substs);
+                let div = self.ety(e).is_never();
+                self.call(f, ops, dest, div, span);
+                true
+            }
             ExprKind::Call(callee, args) => {
                 self.lower_call(dest, e, *callee, args, span);
                 true

@@ -1,0 +1,10 @@
+// expect: error E2030
+// §5.7：引数の数が self を除いた数とも、self を含めた数とも合わなければエラー
+struct A
+impl A {
+    fn get(&self) -> i32 { 4 }
+}
+fn main() {
+    let a = A
+    let _x = A.get(&a, 2)
+}
