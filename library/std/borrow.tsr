@@ -1,0 +1,47 @@
+//! 借用した形での参照（§13.6.1）。`HashMap[String, V]` を `&str` で引くなど、所有する型の値を
+//! その借用した形（String → str、Vec[T] → []T）と同じものとして扱う。
+//!
+//! `Borrow[Q]` を実装する型は、`as_borrowed()` が返す `&Q` について、`Eq`・`Ord`・`Hash` の結果が自分自身と同じでなければならない。
+//! トレイトのメソッドは取り込まなくても使えるため（§5.7.2）、`RefCell.borrow` などと衝突しない名前にしている。
+
+@lang("Borrow")
+pub trait Borrow[Q] {
+    fn as_borrowed(&self) -> &Q
+}
+
+/// どの型も自分自身の形で借用できる
+impl[T] Borrow[T] for T {
+    fn as_borrowed(&self) -> &T { self }
+}
+
+impl['a, T] Borrow[T] for &'a T {
+    fn as_borrowed(&self) -> &T { *self }
+}
+
+impl['a, T] Borrow[T] for &'a mut T {
+    fn as_borrowed(&self) -> &T { &**self }
+}
+
+impl Borrow[str] for String {
+    fn as_borrowed(&self) -> &str { self.as_str() }
+}
+
+impl[T] Borrow[[]T] for Vec[T] {
+    fn as_borrowed(&self) -> &[]T { self.as_slice() }
+}
+
+impl[T, comptime N: usize] Borrow[[]T] for [N]T {
+    fn as_borrowed(&self) -> &[]T { self.as_slice() }
+}
+
+impl[T] Borrow[T] for Box[T] {
+    fn as_borrowed(&self) -> &T { &**self }
+}
+
+impl[T] Borrow[T] for std.rc.Rc[T] {
+    fn as_borrowed(&self) -> &T { &**self }
+}
+
+impl[T] Borrow[T] for std.sync.Arc[T] {
+    fn as_borrowed(&self) -> &T { &**self }
+}

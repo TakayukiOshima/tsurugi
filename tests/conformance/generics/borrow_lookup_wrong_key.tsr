@@ -1,0 +1,7 @@
+// expect: error E2020
+// §13.6.1：キーの型が Borrow[Q] を実装しない Q では引けない
+use std.collections.HashMap
+fn main() {
+    let m: HashMap[String, i32] = HashMap.new()
+    let _v = m.get(&5u8)
+}

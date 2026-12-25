@@ -1,0 +1,67 @@
+// 借用した形のキーで引く（§13.6.1）：HashMap・HashSet・BTreeMap・BTreeSet、Box のキー、RefCell.borrow と衝突しないこと
+use std.collections.{HashMap, HashSet, BTreeMap, BTreeSet}
+fn tables() {
+    let mut m: HashMap[String, i32] = HashMap.new()
+    m.insert(String.from("a"), 1)
+    m.insert(String.from("b"), 2)
+    let k = String.from("a")
+    println("{:?} {:?} {:?} {}", m.get("a"), m.get(&k), m.get("zz"), m.contains_key("b"))
+    if let Some(v) = m.get_mut("b") { *v += 10 }
+    println("{:?} {:?}", m.remove("b"), m.len())
+    let mut n: HashMap[i64, &str] = HashMap.new()
+    n.insert(5, "five")
+    println("{:?} {:?}", n.get(&5), n.get(&6))
+    let s: HashSet[String] = HashSet.from(Vec.from([String.from("x")]))
+    println("{} {}", s.contains("x"), s.contains("y"))
+    let mut b: BTreeMap[String, i32] = BTreeMap.new()
+    for (i, w) in ["k", "c", "q", "a"].iter().enumerate() { b.insert(String.from(*w), i as i32) }
+    println("{:?}", b.get("q"))
+    let rc = b.remove("c")
+    println("{:?} {:?}", rc, b.contains_key("c"))
+    let bs: BTreeSet[Vec[u8]] = BTreeSet.from(Vec.from([Vec.from([1u8, 2u8])]))
+    let probe: &[]u8 = &[1u8, 2u8]
+    println("{} {}", bs.contains(probe), bs.contains(&Vec.from([3u8])))
+}
+
+/// 参照を重ねたキー（&&String など）、&str のキー、反復子の要素（&&T）で引く
+fn nested() {
+    let mut m: HashMap[&str, i32] = HashMap.new()
+    m.insert("a", 1)
+    let s: &str = "a"
+    let r = &s
+    println("{:?} {:?} {:?} {:?}", m.get("a"), m.get(&s), m.get(&r), m.get(&&&r))
+    let mut b: BTreeMap[String, Vec[i32]] = BTreeMap.new()
+    b.insert(String.from("x"), Vec.from([1]))
+    let k = String.from("x")
+    let kr = &k
+    if let Some(v) = b.get_mut(&kr) { v.push(2) }
+    let keys = Vec.from([String.from("x"), String.from("y")])
+    let found = keys.iter().filter(|k| b.contains_key(k)).count()
+    println("{:?} {}", b.get(&&kr), found)
+    println("{:?} {}", b.remove(&kr), b.len())
+    let set: BTreeSet[i32] = BTreeSet.from(Vec.from([3, 4]))
+    println("{}", [1, 3, 4].iter().filter(|x| set.contains(x)).count())
+}
+
+fn look(m: &HashMap[String, i32], k: &String) -> Option[i32] {
+    m.get(&k).copied()
+}
+
+use std.rc.Rc
+use std.cell.RefCell
+struct K { id: u32 }
+impl K { fn borrow(&self) -> u32 { self.id } }
+fn main() {
+    let r = Rc.new(RefCell.new(5))
+    *r.borrow_mut() += 1
+    println("{} {}", r.borrow(), K { id: 3 }.borrow())
+    let mut m: HashMap[Box[String], i32] = HashMap.new()
+    m.insert(Box.new(String.from("k")), 9)
+    let key = String.from("k")
+    println("{:?} {:?}", m.get(&key), m.get(&Box.new(String.from("k"))))
+    tables()
+    nested()
+    let mut hm: HashMap[String, i32] = HashMap.new()
+    hm.insert(String.from("z"), 26)
+    println("{:?}", look(&hm, &String.from("z")))
+}

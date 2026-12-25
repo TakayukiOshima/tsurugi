@@ -100,3 +100,12 @@ unsafe impl[T: Share] std.marker.Share for Box[T] {}
 impl[T] std.convert.From[T] for Box[T] {
     fn from(value: T) -> Box[T] { Box.new(value) }
 }
+
+/// 中身と同じ順序・ハッシュ値（Borrow[T] と一貫させる。§13.6.1）
+impl[T: std.cmp.Ord] std.cmp.Ord for Box[T] {
+    fn cmp(&self, other: &Box[T]) -> std.cmp.Ordering { std.cmp.Ord.cmp(&**self, &**other) }
+}
+
+impl[T: std.hash.Hash] std.hash.Hash for Box[T] {
+    fn hash(&self, h: &mut std.hash.Hasher) { std.hash.Hash.hash(&**self, h) }
+}
