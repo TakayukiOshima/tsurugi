@@ -218,6 +218,30 @@ size_t tsr_fmt_f64_spec(double v, uint64_t mode, uint64_t prec, uint8_t *buf, si
     return n;
 }
 
+/* 浮動小数点数の解析（§13.5）。構文は呼出し側（std.str）で検査済み：[+-] 数字 [. 数字] [e[+-]数字]、または inf・infinity・nan。
+ * strtod・strtof は最も近い値に丸める。s は NUL で終わらないので複写する */
+static char *tsr_parse_copy(const uint8_t *s, size_t len, char *small, size_t cap) {
+    char *b = len + 1 <= cap ? small : malloc(len + 1);
+    if (!b) tsr_alloc_failed(len + 1);
+    memcpy(b, s, len);
+    b[len] = 0;
+    return b;
+}
+double tsr_parse_f64(const uint8_t *s, size_t len) {
+    char small[128];
+    char *b = tsr_parse_copy(s, len, small, sizeof small);
+    double v = strtod(b, NULL);
+    if (b != small) free(b);
+    return v;
+}
+float tsr_parse_f32(const uint8_t *s, size_t len) {
+    char small[128];
+    char *b = tsr_parse_copy(s, len, small, sizeof small);
+    float v = strtof(b, NULL);
+    if (b != small) free(b);
+    return v;
+}
+
 size_t tsr_argc(void) { return (size_t)g_argc; }
 
 const uint8_t *tsr_argv(size_t i, size_t *len) {

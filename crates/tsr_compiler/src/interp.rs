@@ -1499,7 +1499,7 @@ impl<'a> Interp<'a> {
 
     fn extern_call(&mut self, d: DefId, args: &[Bytes], span: Span) -> R<Bytes> {
         let name = self.tcx.def(d).name.clone();
-        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_fmt_f64_spec" | "tsr_alloc_failed");
+        let allowed_comptime = matches!(name.as_str(), "malloc" | "realloc" | "free" | "tsr_fmt_f64" | "tsr_fmt_f64_spec" | "tsr_parse_f64" | "tsr_parse_f32" | "tsr_alloc_failed");
         if self.mode == Mode::Comptime && !allowed_comptime {
             return self.err(format!("`{}` performs I/O and cannot run at compile time", name), span);
         }
@@ -1665,6 +1665,18 @@ impl<'a> Interp<'a> {
                 let p = args[1].ptr(0);
                 self.write(p, &Bytes { data: s.as_bytes().to_vec(), init: vec![true; s.len()], prov: vec![] }, span)?;
                 Bytes::from_u128(s.len() as u128, 8)
+            }
+            // 浮動小数点数の解析（構文は std.str で検査済み。Rust の解析も最も近い値に丸める）
+            "tsr_parse_f64" | "tsr_parse_f32" => {
+                let p = args[0].ptr(0);
+                let n = args[1].to_u128() as u64;
+                let data = if n == 0 { vec![] } else { self.read_scalar(p, n, span)?.data };
+                let text = String::from_utf8_lossy(&data).to_string();
+                if name == "tsr_parse_f64" {
+                    Bytes::from_u128(text.parse::<f64>().unwrap_or(f64::NAN).to_bits() as u128, 8)
+                } else {
+                    Bytes::from_u128(text.parse::<f32>().unwrap_or(f32::NAN).to_bits() as u128, 4)
+                }
             }
             "tsr_fmt_f64_spec" => {
                 let v = f64::from_bits(args[0].to_u128() as u64);

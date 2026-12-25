@@ -1,0 +1,5 @@
+// expect: error E2001
+// §13.5：浮動小数点数の解析の誤りは ParseIntError ではなく ParseFloatError
+fn main() {
+    let _r: Result[f64, std.str.ParseIntError] = "1.5".parse()
+}

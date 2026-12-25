@@ -1,0 +1,5 @@
+// expect: error E2001
+// §9.2・§13.5：注釈した誤りの型が FromStr.Err と違えばエラー（後から決まる関連型も検査する）
+fn main() {
+    let _r: Result[i32, String] = "7".parse()
+}

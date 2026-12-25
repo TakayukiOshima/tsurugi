@@ -276,6 +276,8 @@ pub struct FnCtxt<'a> {
     loops: Vec<LoopCtx>,
     pending: Vec<Obligation>,
     pending_proj: Vec<(Ty, Ty, Span)>,
+    /// 検査中の式の位置（後で解く関連型の食い違いを報告する位置）
+    cur_span: Span,
     /// 関連型の束縛の義務：(トレイト, トレイト参照の引数, 関連型, 束縛した型, 位置)
     pending_eq: Vec<(DefId, Substs, DefId, Ty, Span)>,
     casts: Vec<(ExprId, Ty, Ty)>,
@@ -377,6 +379,7 @@ pub fn typeck_body(tcx: &Tcx, d: DefId) -> TypeckResults {
         loops: vec![],
         pending: vec![],
         pending_proj: vec![],
+        cur_span: Span::DUMMY,
         pending_eq: vec![],
         casts: vec![],
         int_lits: vec![],
@@ -516,6 +519,7 @@ impl<'a> FnCtxt<'a> {
         struct D<'b> {
             inf: &'b mut InferTables,
             pending: &'b mut Vec<(Ty, Ty, Span)>,
+            span: Span,
         }
         impl TyFolder for D<'_> {
             fn fold_ty(&mut self, t: &Ty) -> Ty {
@@ -524,7 +528,7 @@ impl<'a> FnCtxt<'a> {
                     let has_infer = s.iter().any(|a| matches!(a, GenericArg::Ty(x) if x.has_infer()));
                     if has_infer {
                         let v = self.inf.new_var();
-                        self.pending.push((t.clone(), v.clone(), Span::DUMMY));
+                        self.pending.push((t.clone(), v.clone(), self.span));
                         return v;
                     }
                 }
@@ -540,7 +544,7 @@ impl<'a> FnCtxt<'a> {
         if !has_proj {
             return n;
         }
-        D { inf: &mut self.inf, pending: &mut self.pending_proj }.fold_ty(&n)
+        D { inf: &mut self.inf, pending: &mut self.pending_proj, span: self.cur_span }.fold_ty(&n)
     }
 
     /// 型が決まっている必要がある箇所：保留中の義務を進めてから解決する
@@ -867,7 +871,19 @@ impl<'a> FnCtxt<'a> {
                 let TyKind::Projection(tr, s, a) = proj.kind() else { continue };
                 match self.tcx.normalize_projection(&mut self.inf, &self.env, *tr, s, *a) {
                     Ok(Some(t)) => {
-                        let _ = self.inf.unify(&var, &t);
+                        // 関連型の値が、その間に推論変数へ入った型と食い違えば誤り（`let r: Result[i32, String] = s.parse()`）
+                        if self.inf.unify(&var, &t).is_err() {
+                            let (want, got) = (self.resolve(&var), self.resolve(&t));
+                            if !want.has_error() && !got.has_error() {
+                                self.err(
+                                    Diagnostic::error("E2001", "typeck-mismatch")
+                                        .arg("expected", self.tcx.ty_str(&want))
+                                        .arg("found", self.tcx.ty_str(&got))
+                                        .span(span)
+                                        .primary_label("typeck-mismatch.label"),
+                                );
+                            }
+                        }
                         progress = true;
                     }
                     Ok(None) => self.pending_proj.push((proj.clone(), var, span)),
@@ -1297,7 +1313,9 @@ impl<'a> FnCtxt<'a> {
     fn check_expr_with(&mut self, e: ExprId, expect: Expect) -> Ty {
         let old_div = self.diverges;
         self.diverges = false;
+        let old_span = std::mem::replace(&mut self.cur_span, self.body.expr(e).span);
         let t = self.check_expr_kind(e, expect);
+        self.cur_span = old_span;
         let t = if self.diverges && !t.is_never() && self.is_diverging_expr(e) { Ty::never() } else { t };
         if t.is_never() {
             self.diverges = true;
@@ -3367,8 +3385,12 @@ impl<'a> FnCtxt<'a> {
                 match rs.kind() {
                     TyKind::Adt(rd, rsub) if *rd == resl => {
                         let ret_err = rsub[1].ty();
+                        // 誤りの型がまだ決まっていなければ（`s.parse()?` の `F.Err` など）、戻り値の誤りの型と同じとは決めず、
+                        // From で変換する（決まった後に義務を解く。同じ型なら自分自身からの From、§13.10b）
+                        let err_unknown = matches!(self.shallow(&err).kind(), TyKind::Infer(InferTy::Var(_)))
+                            && !matches!(self.shallow(&ret_err).kind(), TyKind::Infer(_));
                         let mut probe = self.inf.clone();
-                        let from = if probe.unify(&ret_err, &err).is_ok() {
+                        let from = if !err_unknown && probe.unify(&ret_err, &err).is_ok() {
                             self.inf = probe;
                             None
                         } else {
@@ -3378,6 +3400,8 @@ impl<'a> FnCtxt<'a> {
                             match self.tcx.select(&mut self.inf, &self.env, &trf) {
                                 SelectResult::Ok(_) | SelectResult::Ambiguous => {
                                     let m = self.tcx.traits[&from_tr].methods.iter().find(|(n, _)| n == "from").unwrap().1;
+                                    // 決まらなければ後で解く（解けなければ E2020）
+                                    self.register(trf.clone(), span);
                                     Some((m, trf.substs))
                                 }
                                 SelectResult::NoImpl => {
