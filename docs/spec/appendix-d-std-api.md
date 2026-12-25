@@ -1739,6 +1739,54 @@ pub fn print_formatter(f: Formatter, newline: bool, stderr: bool)
 ```
 
 ```tsurugi
+pub trait Write
+```
+文字列を書き込める先（§13.3.1）。組込み関数 `write(dst, "…", 引数…)` の書込み先は `&mut W`（`W: Write`）
+
+- `fn write_str(&mut self, s: &str) -> Result`
+- `fn write_char(&mut self, c: char) -> Result`
+
+**`impl Write for String`**
+
+- `fn write_str(&mut self, s: &str) -> Result`
+- `fn write_char(&mut self, c: char) -> Result`
+
+**`impl Write for Formatter`**
+
+- `fn write_str(&mut self, s: &str) -> Result`
+- `fn write_char(&mut self, c: char) -> Result`
+
+```tsurugi
+pub struct NestedState
+```
+入れ子の `write(f, …)` の間、外側の穴の指定を退避する
+
+```tsurugi
+pub fn nested_begin(f: &mut Formatter) -> NestedState
+```
+`write(f, …)`（f: &mut Formatter）の始まり：外側の穴の指定を退避して消す（f の出力にそのまま書き足す）
+
+```tsurugi
+pub fn nested_end(f: &mut Formatter, st: NestedState) -> Result
+```
+`write(f, …)` の終わり：外側の穴の指定を戻す
+
+```tsurugi
+pub fn from_string(s: &mut String) -> Formatter
+```
+`write(&mut s, …)`（s: String）の始まり：s の中身をそのまま書式化の出力先にする（複写しない）
+
+```tsurugi
+pub fn into_string(s: &mut String, f: Formatter) -> Result
+```
+`write(&mut s, …)` の終わり：出力を s に戻す
+
+```tsurugi
+pub fn write_to[W: Write](w: &mut W, f: Formatter) -> Result
+```
+そのほかの `W: Write` への `write`：書式化した結果を write_str で渡す
+
+```tsurugi
 pub fn finish(f: Formatter) -> String
 ```
 

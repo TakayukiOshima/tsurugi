@@ -1,0 +1,6 @@
+// expect: error E2006
+// §13.3.1・§9.3：write の結果（Result）は無視できない
+fn main() {
+    let mut s = String.new()
+    write(&mut s, "x")
+}

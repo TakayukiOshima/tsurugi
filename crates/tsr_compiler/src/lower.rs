@@ -738,7 +738,7 @@ impl<'t> Lowerer<'t> {
     /// 書式文字列の中で名前で参照した変数（`{x}`・`{:w$}`）を、位置引数として後ろに追加する（§13.3）
     fn capture_fmt_names(&mut self, b: Builtin, args: &mut Vec<ExprId>, named: &[String]) {
         let pos = match b {
-            Builtin::Assert => 1,
+            Builtin::Assert | Builtin::Write => 1,
             Builtin::AssertEq => 2,
             Builtin::SizeOf | Builtin::TypeName | Builtin::Asm => return,
             _ => 0,

@@ -1,5 +1,6 @@
 //! 書式化。print / println / format の書式文字列はコンパイル時に検査される（L-T-07）。
 
+@lang("FmtError")
 @derive(Debug, Clone, Copy, Eq)
 pub struct Error
 
@@ -255,6 +256,77 @@ pub fn print_formatter(f: Formatter, newline: bool, stderr: bool) {
         // SAFETY: s は有効な UTF-8 のバイト列
         std.sys.tsr_write(fd, std.intrinsics.slice_ptr(std.intrinsics.str_as_bytes(s)), s.len())
     }
+}
+
+/// 文字列を書き込める先（§13.3.1）。組込み関数 `write(dst, "…", 引数…)` の書込み先は `&mut W`（`W: Write`）
+@lang("FmtWrite")
+pub trait Write {
+    fn write_str(&mut self, s: &str) -> Result
+    fn write_char(&mut self, c: char) -> Result { self.write_str(c.to_string().as_str()) }
+}
+
+impl Write for String {
+    fn write_str(&mut self, s: &str) -> Result {
+        self.push_str(s)
+        Ok(())
+    }
+    fn write_char(&mut self, c: char) -> Result {
+        self.push(c)
+        Ok(())
+    }
+}
+
+impl Write for Formatter {
+    fn write_str(&mut self, s: &str) -> Result { self.buf.push_str(s); Ok(()) }
+    fn write_char(&mut self, c: char) -> Result { self.buf.push(c); Ok(()) }
+}
+
+/// 入れ子の `write(f, …)` の間、外側の穴の指定を退避する
+pub struct NestedState {
+    flags: u32
+    fill: char
+    width: usize
+    precision: usize
+}
+
+/// `write(f, …)`（f: &mut Formatter）の始まり：外側の穴の指定を退避して消す（f の出力にそのまま書き足す）
+@lang("fmt_nested_begin")
+pub fn nested_begin(f: &mut Formatter) -> NestedState {
+    let st = NestedState { flags: f.flags, fill: f.fill, width: f.width, precision: f.precision }
+    f.flags = 0
+    f.fill = ' '
+    f.width = 0
+    f.precision = 0
+    st
+}
+
+/// `write(f, …)` の終わり：外側の穴の指定を戻す
+@lang("fmt_nested_end")
+pub fn nested_end(f: &mut Formatter, st: NestedState) -> Result {
+    f.flags = st.flags
+    f.fill = st.fill
+    f.width = st.width
+    f.precision = st.precision
+    Ok(())
+}
+
+/// `write(&mut s, …)`（s: String）の始まり：s の中身をそのまま書式化の出力先にする（複写しない）
+@lang("fmt_from_string")
+pub fn from_string(s: &mut String) -> Formatter {
+    Formatter { buf: std.mem.take(s), flags: 0, fill: ' ', width: 0, precision: 0 }
+}
+
+/// `write(&mut s, …)` の終わり：出力を s に戻す
+@lang("fmt_into_string")
+pub fn into_string(s: &mut String, f: Formatter) -> Result {
+    *s = f.buf
+    Ok(())
+}
+
+/// そのほかの `W: Write` への `write`：書式化した結果を write_str で渡す
+@lang("fmt_write_to")
+pub fn write_to[W: Write](w: &mut W, f: Formatter) -> Result {
+    w.write_str(f.buf.as_str())
 }
 
 @lang("fmt_finish")
