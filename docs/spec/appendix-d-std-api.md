@@ -4748,6 +4748,10 @@ pub struct Error
 
 - `fn from(e: std.str.ParseIntError) -> Error`
 
+**`impl std.convert.From[std.time.SystemTimeError] for Error`**
+
+- `fn from(e: std.time.SystemTimeError) -> Error`
+
 **`impl std.convert.From[std.str.ParseFloatError] for Error`**
 
 - `fn from(e: std.str.ParseFloatError) -> Error`
@@ -4872,6 +4876,7 @@ spawn は起動して待たない（作業ディレクトリ・環境変数・�
 - `pub fn env(mut self, key: &str, value: &str) -> Command` — 環境変数を追加・上書きする
 - `pub fn stdin(mut self, data: &[]u8) -> Command` — 標準入力に渡すデータ
 - `pub fn timeout_ms(mut self, ms: u64) -> Command` — 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
+- `pub fn timeout(mut self, d: std.time.Duration) -> Command` — 時間の上限を Duration で（ミリ秒に切り上げる。0 は無制限）
 - `pub fn limits(mut self, l: Limits) -> Command` — 資源の上限（output と start だけが使う）
 - `pub fn spawn(&self) -> Result[Child, std.error.Error]`
 - `pub fn start(&self) -> Result[Process, StartError]` — 起動して待たずに返す。作業ディレクトリ・環境変数・標準入力・時間の上限は output と同じに使い、 結果は Process.poll で受け取る（終わるまで標準出力・標準エラー出力を集める）
@@ -5032,31 +5037,197 @@ pub struct File
 
 ## `std.time`
 
-時刻
+時刻と時間の長さ（§13.9.1）
 
 ```tsurugi
-@derive(Debug, Clone, Copy, Eq)
+@derive(Clone, Copy, Eq, Ord, Hash, Default)
+pub struct Duration
+```
+時間の長さ（秒とナノ秒。負にならない）。`Instant` の差や `std.thread.sleep` に使う
+
+**`impl Duration`**
+
+- `pub const ZERO: Duration = Duration`
+- `pub const MAX: Duration = Duration`
+- `pub const SECOND: Duration = Duration`
+- `pub const MILLISECOND: Duration = Duration`
+- `pub const MICROSECOND: Duration = Duration`
+- `pub const NANOSECOND: Duration = Duration`
+- `@track_caller pub fn new(secs: u64, nanos: u32) -> Duration` — secs 秒と nanos ナノ秒。nanos が 1 秒以上なら秒に繰り上げる（秒があふれればパニック）
+- `pub fn from_secs(secs: u64) -> Duration`
+- `pub fn from_millis(ms: u64) -> Duration`
+- `pub fn from_micros(us: u64) -> Duration`
+- `pub fn from_nanos(ns: u64) -> Duration`
+- `@track_caller pub fn from_secs_f64(secs: f64) -> Duration` — 秒の浮動小数点数から作る。負・NaN・表せないほど大きい値はパニック
+- `pub fn from_secs_f32(secs: f32) -> Duration`
+- `pub fn try_from_secs_f64(secs: f64) -> Option[Duration]` — 秒の浮動小数点数から作る。負・NaN・表せないほど大きい値なら None
+- `pub fn is_zero(&self) -> bool`
+- `pub fn as_secs(&self) -> u64` — 秒の部分（端数を切り捨てた秒数）
+- `pub fn subsec_millis(&self) -> u32` — 1 秒未満の部分（ミリ秒・マイクロ秒・ナノ秒）
+- `pub fn subsec_micros(&self) -> u32`
+- `pub fn subsec_nanos(&self) -> u32`
+- `pub fn as_millis(&self) -> u128` — 全体をミリ秒・マイクロ秒・ナノ秒で（端数は切り捨て）
+- `pub fn as_micros(&self) -> u128`
+- `pub fn as_nanos(&self) -> u128`
+- `pub fn as_secs_f64(&self) -> f64`
+- `pub fn as_secs_f32(&self) -> f32`
+- `pub fn as_millis_f64(&self) -> f64`
+- `pub fn checked_add(self, rhs: Duration) -> Option[Duration]` — 足し算・引き算・掛け算・割り算。あふれる（引き算では負になる・0 で割る）なら None
+- `pub fn checked_sub(self, rhs: Duration) -> Option[Duration]`
+- `pub fn checked_mul(self, rhs: u32) -> Option[Duration]`
+- `pub fn checked_div(self, rhs: u32) -> Option[Duration]`
+- `pub fn saturating_add(self, rhs: Duration) -> Duration` — あふれるなら Duration.MAX、負になるなら Duration.ZERO
+- `pub fn saturating_sub(self, rhs: Duration) -> Duration`
+- `pub fn saturating_mul(self, rhs: u32) -> Duration`
+- `pub fn abs_diff(self, other: Duration) -> Duration` — 2 つの長さの差（大きい方から小さい方を引く）
+- `pub fn mul_f64(self, rhs: f64) -> Duration` — 浮動小数点数倍・浮動小数点数で割る（結果が負・NaN・大きすぎればパニック）
+- `pub fn div_f64(self, rhs: f64) -> Duration`
+- `pub fn div_duration_f64(self, rhs: Duration) -> f64` — 2 つの長さの比
+
+**`impl Add for Duration`**
+
+- `type Output = Duration`
+- `fn add(self, rhs: Duration) -> Duration`
+
+**`impl Sub for Duration`**
+
+- `type Output = Duration`
+- `fn sub(self, rhs: Duration) -> Duration`
+
+**`impl Mul[u32] for Duration`**
+
+- `type Output = Duration`
+- `fn mul(self, rhs: u32) -> Duration`
+
+**`impl Mul[Duration] for u32`**
+
+- `type Output = Duration`
+- `fn mul(self, rhs: Duration) -> Duration`
+
+**`impl Div[u32] for Duration`**
+
+- `type Output = Duration`
+- `fn div(self, rhs: u32) -> Duration`
+
+**`impl AddAssign for Duration`**
+
+- `fn add_assign(&mut self, rhs: Duration)`
+
+**`impl SubAssign for Duration`**
+
+- `fn sub_assign(&mut self, rhs: Duration)`
+
+**`impl MulAssign[u32] for Duration`**
+
+- `fn mul_assign(&mut self, rhs: u32)`
+
+**`impl DivAssign[u32] for Duration`**
+
+- `fn div_assign(&mut self, rhs: u32)`
+
+**`impl std.iter.Sum[Duration] for Duration`**
+
+- `fn sum[I: std.iter.Iterator[Item = Duration]](mut it: I) -> Duration`
+
+**`impl['a] std.iter.Sum[&'a Duration] for Duration`**
+
+- `fn sum[I: std.iter.Iterator[Item = &'a Duration]](mut it: I) -> Duration`
+
+**`impl Debug for Duration`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+**`impl Display for Duration`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
 pub struct Instant
 ```
+単調時計の時刻。経過時間の計測に使う（OS の時刻合わせの影響を受けない）
 
 **`impl Instant`**
 
 - `pub fn now() -> Instant`
+- `pub fn elapsed(&self) -> Duration` — この時刻から今までの経過時間
 - `pub fn elapsed_ns(&self) -> u64`
 - `pub fn elapsed_ms(&self) -> u64`
+- `pub fn duration_since(&self, earlier: Instant) -> Duration` — earlier から self までの時間。earlier の方が後なら Duration.ZERO
+- `pub fn checked_duration_since(&self, earlier: Instant) -> Option[Duration]` — earlier から self までの時間。earlier の方が後なら None
+- `pub fn saturating_duration_since(&self, earlier: Instant) -> Duration`
+- `pub fn checked_add(&self, d: Duration) -> Option[Instant]` — d だけ後・前の時刻。表せなければ None
+- `pub fn checked_sub(&self, d: Duration) -> Option[Instant]`
+
+**`impl Add[Duration] for Instant`**
+
+- `type Output = Instant`
+- `fn add(self, d: Duration) -> Instant`
+
+**`impl Sub[Duration] for Instant`**
+
+- `type Output = Instant`
+- `fn sub(self, d: Duration) -> Instant`
+
+**`impl Sub for Instant`**
+
+- `type Output = Duration`
+- `fn sub(self, earlier: Instant) -> Duration`
+
+**`impl AddAssign[Duration] for Instant`**
+
+- `fn add_assign(&mut self, d: Duration)`
+
+**`impl SubAssign[Duration] for Instant`**
+
+- `fn sub_assign(&mut self, d: Duration)`
 
 ```tsurugi
-@derive(Debug, Clone, Copy, Eq)
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
 pub struct SystemTime
 ```
 実時間（UNIX 時刻）。単調ではなく、OS の時刻合わせで戻ることがある
 
+```tsurugi
+pub const UNIX_EPOCH: SystemTime = SystemTime
+```
+UNIX 時刻の起点（1970-01-01 00:00:00 UTC）
+
 **`impl SystemTime`**
 
+- `pub const UNIX_EPOCH: SystemTime = SystemTime`
 - `pub fn now() -> SystemTime`
 - `pub fn unix_secs(&self) -> u64`
 - `pub fn unix_ms(&self) -> u64`
 - `pub fn unix_ns(&self) -> u64`
+- `pub fn duration_since(&self, earlier: SystemTime) -> Result[Duration, SystemTimeError]` — earlier から self までの時間。earlier の方が後なら、その差を持つ SystemTimeError
+- `pub fn elapsed(&self) -> Result[Duration, SystemTimeError]` — この時刻から今までの経過時間（時刻合わせで戻っていれば SystemTimeError）
+- `pub fn checked_add(&self, d: Duration) -> Option[SystemTime]`
+- `pub fn checked_sub(&self, d: Duration) -> Option[SystemTime]`
+
+**`impl Add[Duration] for SystemTime`**
+
+- `type Output = SystemTime`
+- `fn add(self, d: Duration) -> SystemTime`
+
+**`impl Sub[Duration] for SystemTime`**
+
+- `type Output = SystemTime`
+- `fn sub(self, d: Duration) -> SystemTime`
+
+```tsurugi
+@derive(Debug, Clone, Copy, Eq)
+pub struct SystemTimeError
+```
+`SystemTime.duration_since` で、起点の方が後だったときの誤り。`duration()` はその差
+
+**`impl SystemTimeError`**
+
+- `pub fn duration(&self) -> Duration`
+
+**`impl Display for SystemTimeError`**
+
+- `fn fmt(&self, f: &mut Formatter) -> std.fmt.Result`
 
 ```tsurugi
 pub fn unix_secs() -> u64
@@ -5090,6 +5261,11 @@ pub fn spawn[F: FnOnce() -> T + Send + 'static, T: Send + 'static](f: F) -> Join
 **`impl[T] Drop for JoinHandle[T]`**
 
 - `fn drop(&mut self)`
+
+```tsurugi
+pub fn sleep(d: std.time.Duration)
+```
+現在のスレッドを d だけ止める（ナノ秒で表せないほど長ければ、表せる最大まで）
 
 ```tsurugi
 pub fn sleep_ms(ms: u64)
@@ -6603,6 +6779,7 @@ pub struct Cancelled
 - `pub fn cancel(&self)` — 取り消す（この合図とその子孫）
 - `pub fn is_cancelled(&self) -> bool` — 自分か祖先が取り消されたか
 - `pub fn check(&self) -> Result[(), Cancelled]` — 取り消されていれば Err(Cancelled)。`token.check()?` と書ける
+- `pub fn sleep(&self, d: std.time.Duration) -> bool` — 最大 d だけ眠る（ミリ秒に切り上げる）。取り消されたら早めに戻り、false を返す（眠り切ったら true）
 - `pub fn sleep_ms(&self, ms: u64) -> bool` — 最大 ms ミリ秒眠る。取り消されたら早めに戻り、false を返す（眠り切ったら true）
 
 **`impl Default for CancelToken`**

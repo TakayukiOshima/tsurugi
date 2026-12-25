@@ -1,0 +1,11 @@
+// expect: ok
+// §13.9.2：Duration の演算・比較・合計
+use std.time.{Duration, Instant}
+fn main() {
+    let ds = Vec.from([Duration.from_millis(250), Duration.from_millis(750)])
+    let total: Duration = ds.iter().sum()
+    assert(total == Duration.SECOND && total / 4 == Duration.from_millis(250))
+    assert(Duration.from_secs(1).checked_sub(Duration.from_secs(2)).is_none())
+    let t = Instant.now()
+    assert(t + Duration.from_secs(1) > t && (t + Duration.from_secs(1)) - t == Duration.SECOND)
+}

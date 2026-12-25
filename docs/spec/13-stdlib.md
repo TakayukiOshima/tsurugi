@@ -445,7 +445,7 @@ fn main() {
 | `std.io` | 標準入力の読込み（`read_line()`・`lines()`・`read_to_string()`・`stdin()`）、標準出力・標準エラー出力への書込み（`stdout()`・`stderr()`）、読み書きのトレイト `Read`・`Write`（§13.9.1）。失敗は `Result[_, std.io.Error]` |
 | `std.process` | `exit(code)`、`abort()`、`id()`、`Command`（`new`/`arg`/`spawn`）、`Child`（`try_wait`/`wait`/`kill`/`id`）、`ExitStatus`、`Supervisor`（`new`/`start`/`poll`/`stop`/`pid`/`gave_up`）、`SupervisorEvent` |
 | `std.target` | 出力の対象の性質の定数（§3.12）：`OS`（`"linux"`・`"windows"`・`"none"`・`"uefi"`）、`FAMILY`（`"unix"`・`"windows"`・`"none"`）、`ARCH`（`"x86_64"`・`"aarch64"`・`"riscv64"`）、`EXE_SUFFIX`（Windows は `".exe"`） |
-| `std.time` | `Instant.now()`・`elapsed_ns()`・`elapsed_ms()`（単調時計）、`SystemTime.now()`・`unix_secs()`・`unix_ms()`（実時間） |
+| `std.time` | `Duration`（時間の長さ）、`Instant.now()`・`elapsed()`・`duration_since`（単調時計）、`SystemTime.now()`・`duration_since(UNIX_EPOCH)`・`unix_secs()`（実時間）（§13.9.2） |
 | `std.panic` | `set_hook`、`PanicInfo`（§9.5） |
 
 ### 13.9.1 標準入出力（std.io）
@@ -476,6 +476,34 @@ fn main() {
 8. 標準入力を読むことは入出力なので、コンパイル時評価の中では行えない。`comptime` の中で読もうとすると評価が失敗する（E4004・§10）。
 
 > **[v0.1 実装]** ランタイムの関数 `tsr_stdin_read(buf, len, line)` が先読みのバッファ（64 KiB）を持ち、ロックで守る。MIR インタプリタ（`tsr run --interp`）は処理系自身の標準入力を同じ約束で読む。Kura では、シリアルの入力と、子プロセスに親から渡された入力を読む。
+
+### 13.9.2 時間の長さと時刻（std.time）
+
+**条項 13.9.2**：
+1. `Duration` は負にならない時間の長さで、秒（`u64`）と 1 秒未満のナノ秒（`u32`）を持つ。`Copy`・`Eq`・`Ord`・`Hash`・`Default`（0）を実装する。
+2. 作る：`new(secs, nanos)`（nanos が 1 秒以上なら繰り上げる）、`from_secs`・`from_millis`・`from_micros`・`from_nanos`、`from_secs_f64`・`from_secs_f32`（負・NaN・大きすぎればパニック）、`try_from_secs_f64`（その場合 `None`）。定数 `ZERO`・`MAX`・`SECOND`・`MILLISECOND`・`MICROSECOND`・`NANOSECOND`。
+3. 読む：`as_secs`・`subsec_millis`・`subsec_micros`・`subsec_nanos`、`as_millis`・`as_micros`・`as_nanos`（`u128`、端数は切り捨て）、`as_secs_f64`・`as_secs_f32`・`as_millis_f64`、`is_zero`。
+4. 演算：`+`・`-`（`Duration` どうし）、`*`・`/`（`u32`。`u32 * Duration` も）と複合代入。あふれる・負になる・0 で割るとパニックする（オーバーフロー検査の設定によらない）。`checked_add`・`checked_sub`・`checked_mul`・`checked_div` はその場合 `None`、`saturating_add`・`saturating_sub`・`saturating_mul` は `MAX`・`ZERO` にする。ほかに `abs_diff`・`mul_f64`・`div_f64`・`div_duration_f64`。反復子の `sum()` で合計できる。
+5. 書式：`{:?}` と `{}` は `1.5s`・`2.25ms`・`7µs`・`12ns` の形（1 秒以上は秒、1 ミリ秒以上はミリ秒…）で、末尾の 0 を書かない。精度 `{:.3?}` は小数部の桁数（四捨五入）、幅・揃えも使える。
+6. `Instant`（単調時計）：`now()`、`elapsed()`（今までの `Duration`）、`duration_since(earlier)`（earlier の方が後なら `ZERO`）、`checked_duration_since`・`saturating_duration_since`、`checked_add`・`checked_sub`。`Instant ± Duration`・`Instant - Instant`（`Duration`）・`+=`・`-=`。`Eq`・`Ord`・`Hash` を実装する。
+7. `SystemTime`（実時間）：`now()`、`duration_since(earlier)` と `elapsed()` は `Result[Duration, SystemTimeError]`（時刻合わせで戻っていれば `Err`。`duration()` がその差）、`checked_add`・`checked_sub`、`SystemTime ± Duration`。起点は `std.time.UNIX_EPOCH`（`SystemTime.UNIX_EPOCH` も同じ）。`SystemTimeError` は `std.error.Error` に `?` で変換できる。
+8. `std.thread.sleep(d)` は現在のスレッドを少なくとも `d` だけ止める。`CancelToken.sleep(d)`・`Command.timeout(d)` も `Duration` を受け取る（ミリ秒に切り上げる）。ミリ秒・ナノ秒を受け取る従来の関数（`sleep_ms`・`elapsed_ms` など）も使える。
+
+```tsurugi
+use std.time.{Duration, Instant, SystemTime, UNIX_EPOCH}
+fn main() {
+    let d = Duration.from_millis(1500)
+    assert(d.as_secs() == 1 && d.subsec_millis() == 500 && d * 2 == Duration.from_secs(3))
+    assert(format("{:?} {:.2?} {:?}", d, Duration.from_micros(1234), Duration.from_nanos(7)) == "1.5s 1.23ms 7ns")
+    let start = Instant.now()
+    std.thread.sleep(Duration.from_millis(5))
+    assert(start.elapsed() >= Duration.from_millis(5))
+    let since = SystemTime.now().duration_since(UNIX_EPOCH).unwrap()
+    assert(since.as_secs() > 0)
+}
+```
+
+> **[v0.1 実装]** インタプリタ（`tsr run --interp`）の `sleep` は実際には待たず、単調時計（`Instant`）だけを眠った時間だけ進める。`sleep` の後の `elapsed()` は眠った時間以上になる。
 
 ## 13.10 エラー型
 

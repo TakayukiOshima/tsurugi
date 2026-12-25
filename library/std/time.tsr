@@ -1,6 +1,286 @@
-//! 時刻
+//! 時刻と時間の長さ（§13.9.1）
 
-@derive(Debug, Clone, Copy, Eq)
+use std.ops.{Add, Sub, Mul, Div, AddAssign, SubAssign, MulAssign, DivAssign}
+use std.fmt.{Debug, Display, Formatter}
+
+const NANOS_PER_SEC: u32 = 1000000000
+const NANOS_PER_MILLI: u32 = 1000000
+const NANOS_PER_MICRO: u32 = 1000
+
+/// 時間の長さ（秒とナノ秒。負にならない）。`Instant` の差や `std.thread.sleep` に使う
+@derive(Clone, Copy, Eq, Ord, Hash, Default)
+pub struct Duration {
+    secs: u64
+    /// 常に 1 秒未満（0 ≤ nanos < 10^9）
+    nanos: u32
+}
+
+impl Duration {
+    pub const ZERO: Duration = Duration { secs: 0, nanos: 0 }
+    pub const MAX: Duration = Duration { secs: 18446744073709551615, nanos: 999999999 }
+    pub const SECOND: Duration = Duration { secs: 1, nanos: 0 }
+    pub const MILLISECOND: Duration = Duration { secs: 0, nanos: 1000000 }
+    pub const MICROSECOND: Duration = Duration { secs: 0, nanos: 1000 }
+    pub const NANOSECOND: Duration = Duration { secs: 0, nanos: 1 }
+
+    /// secs 秒と nanos ナノ秒。nanos が 1 秒以上なら秒に繰り上げる（秒があふれればパニック）
+    @track_caller
+    pub fn new(secs: u64, nanos: u32) -> Duration {
+        let extra = (nanos / NANOS_PER_SEC) as u64
+        match secs.checked_add(extra) {
+            Some(s) => Duration { secs: s, nanos: nanos % NANOS_PER_SEC }
+            None => panic("overflow in Duration.new")
+        }
+    }
+    pub fn from_secs(secs: u64) -> Duration { Duration { secs: secs, nanos: 0 } }
+    pub fn from_millis(ms: u64) -> Duration {
+        Duration { secs: ms / 1000, nanos: ((ms % 1000) as u32) * NANOS_PER_MILLI }
+    }
+    pub fn from_micros(us: u64) -> Duration {
+        Duration { secs: us / 1000000, nanos: ((us % 1000000) as u32) * NANOS_PER_MICRO }
+    }
+    pub fn from_nanos(ns: u64) -> Duration {
+        Duration { secs: ns / 1000000000, nanos: (ns % 1000000000) as u32 }
+    }
+    /// 秒の浮動小数点数から作る。負・NaN・表せないほど大きい値はパニック
+    @track_caller
+    pub fn from_secs_f64(secs: f64) -> Duration {
+        match Duration.try_from_secs_f64(secs) {
+            Some(d) => d
+            None => panic("Duration.from_secs_f64: value is negative, NaN or too large")
+        }
+    }
+    pub fn from_secs_f32(secs: f32) -> Duration { Duration.from_secs_f64(secs as f64) }
+    /// 秒の浮動小数点数から作る。負・NaN・表せないほど大きい値なら None
+    pub fn try_from_secs_f64(secs: f64) -> Option[Duration] {
+        if secs.is_nan() || secs < 0.0 || secs >= 18446744073709551616.0 {
+            return None
+        }
+        let whole = secs.trunc()
+        let mut s = whole as u64
+        let mut n = ((secs - whole) * 1000000000.0).round() as u64
+        if n >= 1000000000 {
+            if s == 18446744073709551615 { return None }
+            s += 1
+            n -= 1000000000
+        }
+        Some(Duration { secs: s, nanos: n as u32 })
+    }
+
+    pub fn is_zero(&self) -> bool { self.secs == 0 && self.nanos == 0 }
+    /// 秒の部分（端数を切り捨てた秒数）
+    pub fn as_secs(&self) -> u64 { self.secs }
+    /// 1 秒未満の部分（ミリ秒・マイクロ秒・ナノ秒）
+    pub fn subsec_millis(&self) -> u32 { self.nanos / NANOS_PER_MILLI }
+    pub fn subsec_micros(&self) -> u32 { self.nanos / NANOS_PER_MICRO }
+    pub fn subsec_nanos(&self) -> u32 { self.nanos }
+    /// 全体をミリ秒・マイクロ秒・ナノ秒で（端数は切り捨て）
+    pub fn as_millis(&self) -> u128 { (self.secs as u128) * 1000 + (self.nanos / NANOS_PER_MILLI) as u128 }
+    pub fn as_micros(&self) -> u128 { (self.secs as u128) * 1000000 + (self.nanos / NANOS_PER_MICRO) as u128 }
+    pub fn as_nanos(&self) -> u128 { (self.secs as u128) * 1000000000 + self.nanos as u128 }
+    pub fn as_secs_f64(&self) -> f64 { (self.secs as f64) + (self.nanos as f64) / 1000000000.0 }
+    pub fn as_secs_f32(&self) -> f32 { self.as_secs_f64() as f32 }
+    pub fn as_millis_f64(&self) -> f64 { (self.secs as f64) * 1000.0 + (self.nanos as f64) / 1000000.0 }
+
+    /// 足し算・引き算・掛け算・割り算。あふれる（引き算では負になる・0 で割る）なら None
+    pub fn checked_add(self, rhs: Duration) -> Option[Duration] {
+        let mut secs = match self.secs.checked_add(rhs.secs) { Some(s) => s, None => return None }
+        let mut nanos = self.nanos + rhs.nanos
+        if nanos >= NANOS_PER_SEC {
+            nanos -= NANOS_PER_SEC
+            secs = match secs.checked_add(1) { Some(s) => s, None => return None }
+        }
+        Some(Duration { secs: secs, nanos: nanos })
+    }
+    pub fn checked_sub(self, rhs: Duration) -> Option[Duration] {
+        let mut secs = match self.secs.checked_sub(rhs.secs) { Some(s) => s, None => return None }
+        let nanos = if self.nanos >= rhs.nanos {
+            self.nanos - rhs.nanos
+        } else {
+            secs = match secs.checked_sub(1) { Some(s) => s, None => return None }
+            self.nanos + NANOS_PER_SEC - rhs.nanos
+        }
+        Some(Duration { secs: secs, nanos: nanos })
+    }
+    pub fn checked_mul(self, rhs: u32) -> Option[Duration] {
+        let total = (self.nanos as u64) * (rhs as u64)
+        let extra = total / 1000000000
+        let nanos = (total % 1000000000) as u32
+        match self.secs.checked_mul(rhs as u64) {
+            Some(s) => match s.checked_add(extra) {
+                Some(s2) => Some(Duration { secs: s2, nanos: nanos })
+                None => None
+            }
+            None => None
+        }
+    }
+    pub fn checked_div(self, rhs: u32) -> Option[Duration] {
+        if rhs == 0 { return None }
+        let secs = self.secs / (rhs as u64)
+        let carry = self.secs - secs * (rhs as u64)
+        let extra = carry * 1000000000 / (rhs as u64)
+        let nanos = self.nanos / rhs + extra as u32
+        Some(Duration.new(secs, nanos))
+    }
+    /// あふれるなら Duration.MAX、負になるなら Duration.ZERO
+    pub fn saturating_add(self, rhs: Duration) -> Duration {
+        match self.checked_add(rhs) { Some(d) => d, None => Duration.MAX }
+    }
+    pub fn saturating_sub(self, rhs: Duration) -> Duration {
+        match self.checked_sub(rhs) { Some(d) => d, None => Duration.ZERO }
+    }
+    pub fn saturating_mul(self, rhs: u32) -> Duration {
+        match self.checked_mul(rhs) { Some(d) => d, None => Duration.MAX }
+    }
+    /// 2 つの長さの差（大きい方から小さい方を引く）
+    pub fn abs_diff(self, other: Duration) -> Duration {
+        if self >= other { self - other } else { other - self }
+    }
+    /// 浮動小数点数倍・浮動小数点数で割る（結果が負・NaN・大きすぎればパニック）
+    pub fn mul_f64(self, rhs: f64) -> Duration { Duration.from_secs_f64(self.as_secs_f64() * rhs) }
+    pub fn div_f64(self, rhs: f64) -> Duration { Duration.from_secs_f64(self.as_secs_f64() / rhs) }
+    /// 2 つの長さの比
+    pub fn div_duration_f64(self, rhs: Duration) -> f64 { self.as_secs_f64() / rhs.as_secs_f64() }
+}
+
+impl Add for Duration {
+    type Output = Duration
+    fn add(self, rhs: Duration) -> Duration {
+        match self.checked_add(rhs) { Some(d) => d, None => panic("overflow when adding durations") }
+    }
+}
+impl Sub for Duration {
+    type Output = Duration
+    fn sub(self, rhs: Duration) -> Duration {
+        match self.checked_sub(rhs) { Some(d) => d, None => panic("overflow when subtracting durations") }
+    }
+}
+impl Mul[u32] for Duration {
+    type Output = Duration
+    fn mul(self, rhs: u32) -> Duration {
+        match self.checked_mul(rhs) { Some(d) => d, None => panic("overflow when multiplying duration by scalar") }
+    }
+}
+impl Mul[Duration] for u32 {
+    type Output = Duration
+    fn mul(self, rhs: Duration) -> Duration { rhs * self }
+}
+impl Div[u32] for Duration {
+    type Output = Duration
+    fn div(self, rhs: u32) -> Duration {
+        match self.checked_div(rhs) { Some(d) => d, None => panic("divide by zero error when dividing duration by scalar") }
+    }
+}
+impl AddAssign for Duration {
+    fn add_assign(&mut self, rhs: Duration) { *self = *self + rhs }
+}
+impl SubAssign for Duration {
+    fn sub_assign(&mut self, rhs: Duration) { *self = *self - rhs }
+}
+impl MulAssign[u32] for Duration {
+    fn mul_assign(&mut self, rhs: u32) { *self = *self * rhs }
+}
+impl DivAssign[u32] for Duration {
+    fn div_assign(&mut self, rhs: u32) { *self = *self / rhs }
+}
+impl std.iter.Sum[Duration] for Duration {
+    fn sum[I: std.iter.Iterator[Item = Duration]](mut it: I) -> Duration {
+        let mut acc = Duration.ZERO
+        loop {
+            match it.next() {
+                Some(d) => acc = acc + d
+                None => return acc
+            }
+        }
+    }
+}
+impl['a] std.iter.Sum[&'a Duration] for Duration {
+    fn sum[I: std.iter.Iterator[Item = &'a Duration]](mut it: I) -> Duration {
+        let mut acc = Duration.ZERO
+        loop {
+            match it.next() {
+                Some(d) => acc = acc + *d
+                None => return acc
+            }
+        }
+    }
+}
+
+/// 整数部 int と、frac_digits 桁の小数部 frac を、精度の指定（なければ末尾の 0 を除く）に従って書く
+fn fmt_decimal(f: &mut Formatter, int: u64, frac: u32, frac_digits: u32, unit: &str) -> std.fmt.Result {
+    let mut int = int
+    let mut s = String.new()
+    match f.precision() {
+        Some(p) => {
+            let p = p as u32
+            let mut digits = frac as u64
+            if p < frac_digits {
+                let div = 10u64.pow(frac_digits - p)
+                digits = (digits + div / 2) / div
+                if digits >= 10u64.pow(p) {
+                    int += 1
+                    digits = 0
+                }
+            }
+            s.push_str(int.to_string().as_str())
+            if p > 0 {
+                s.push('.')
+                let shown = if p < frac_digits { p } else { frac_digits }
+                let t = digits.to_string()
+                let mut i = t.len() as u32
+                while i < shown {
+                    s.push('0')
+                    i += 1
+                }
+                s.push_str(t.as_str())
+                let mut j = frac_digits
+                while j < p {
+                    s.push('0')
+                    j += 1
+                }
+            }
+        }
+        None => {
+            s.push_str(int.to_string().as_str())
+            if frac > 0 {
+                let t = frac.to_string()
+                let mut d = String.new()
+                let mut i = t.len() as u32
+                while i < frac_digits {
+                    d.push('0')
+                    i += 1
+                }
+                d.push_str(t.as_str())
+                s.push('.')
+                s.push_str(d.as_str().trim_end_matches('0'))
+            }
+        }
+    }
+    s.push_str(unit)
+    // 幅・揃えは穴全体に対して処理系が埋める。精度は桁数に使ったので、文字列を切り詰めない
+    f.write_str(s.as_str())
+}
+
+/// `1.5s`・`2.25ms`・`7µs`・`12ns` の形（精度 `{:.3?}` と幅も使える）
+impl Debug for Duration {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result {
+        if self.secs > 0 {
+            fmt_decimal(f, self.secs, self.nanos, 9, "s")
+        } else if self.nanos >= NANOS_PER_MILLI {
+            fmt_decimal(f, (self.nanos / NANOS_PER_MILLI) as u64, self.nanos % NANOS_PER_MILLI, 6, "ms")
+        } else if self.nanos >= NANOS_PER_MICRO {
+            fmt_decimal(f, (self.nanos / NANOS_PER_MICRO) as u64, self.nanos % NANOS_PER_MICRO, 3, "µs")
+        } else {
+            fmt_decimal(f, self.nanos as u64, 0, 0, "ns")
+        }
+    }
+}
+impl Display for Duration {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { Debug.fmt(self, f) }
+}
+
+/// 単調時計の時刻。経過時間の計測に使う（OS の時刻合わせの影響を受けない）
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
 pub struct Instant {
     ns: u64
 }
@@ -8,22 +288,131 @@ pub struct Instant {
 impl Instant {
     // SAFETY: tsr_clock_ns は CLOCK_MONOTONIC を読むだけで、メモリに作用しない
     pub fn now() -> Instant { Instant { ns: unsafe { std.sys.tsr_clock_ns() } } }
+    /// この時刻から今までの経過時間
+    pub fn elapsed(&self) -> Duration { Instant.now().saturating_duration_since(*self) }
     pub fn elapsed_ns(&self) -> u64 { Instant.now().ns - self.ns }
     pub fn elapsed_ms(&self) -> u64 { self.elapsed_ns() / 1000000 }
+    /// earlier から self までの時間。earlier の方が後なら Duration.ZERO
+    pub fn duration_since(&self, earlier: Instant) -> Duration { self.saturating_duration_since(earlier) }
+    /// earlier から self までの時間。earlier の方が後なら None
+    pub fn checked_duration_since(&self, earlier: Instant) -> Option[Duration] {
+        if self.ns >= earlier.ns { Some(Duration.from_nanos(self.ns - earlier.ns)) } else { None }
+    }
+    pub fn saturating_duration_since(&self, earlier: Instant) -> Duration {
+        match self.checked_duration_since(earlier) { Some(d) => d, None => Duration.ZERO }
+    }
+    /// d だけ後・前の時刻。表せなければ None
+    pub fn checked_add(&self, d: Duration) -> Option[Instant] {
+        match duration_ns(d) {
+            Some(n) => match self.ns.checked_add(n) { Some(x) => Some(Instant { ns: x }), None => None }
+            None => None
+        }
+    }
+    pub fn checked_sub(&self, d: Duration) -> Option[Instant] {
+        match duration_ns(d) {
+            Some(n) => match self.ns.checked_sub(n) { Some(x) => Some(Instant { ns: x }), None => None }
+            None => None
+        }
+    }
+}
+
+/// 長さをナノ秒の u64 で（表せなければ None）
+fn duration_ns(d: Duration) -> Option[u64] {
+    match d.secs.checked_mul(1000000000) {
+        Some(s) => s.checked_add(d.nanos as u64)
+        None => None
+    }
+}
+
+impl Add[Duration] for Instant {
+    type Output = Instant
+    fn add(self, d: Duration) -> Instant {
+        match self.checked_add(d) { Some(i) => i, None => panic("overflow when adding duration to instant") }
+    }
+}
+impl Sub[Duration] for Instant {
+    type Output = Instant
+    fn sub(self, d: Duration) -> Instant {
+        match self.checked_sub(d) { Some(i) => i, None => panic("overflow when subtracting duration from instant") }
+    }
+}
+/// 2 つの時刻の差（`later - earlier`。earlier の方が後なら Duration.ZERO）
+impl Sub for Instant {
+    type Output = Duration
+    fn sub(self, earlier: Instant) -> Duration { self.duration_since(earlier) }
+}
+impl AddAssign[Duration] for Instant {
+    fn add_assign(&mut self, d: Duration) { *self = *self + d }
+}
+impl SubAssign[Duration] for Instant {
+    fn sub_assign(&mut self, d: Duration) { *self = *self - d }
 }
 
 /// 実時間（UNIX 時刻）。単調ではなく、OS の時刻合わせで戻ることがある
-@derive(Debug, Clone, Copy, Eq)
+@derive(Debug, Clone, Copy, Eq, Ord, Hash)
 pub struct SystemTime {
     ns: u64
 }
 
+/// UNIX 時刻の起点（1970-01-01 00:00:00 UTC）
+pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 }
+
 impl SystemTime {
+    pub const UNIX_EPOCH: SystemTime = SystemTime { ns: 0 }
     // SAFETY: tsr_clock_realtime_ns は CLOCK_REALTIME を読むだけで、メモリに作用しない
     pub fn now() -> SystemTime { SystemTime { ns: unsafe { std.sys.tsr_clock_realtime_ns() } } }
     pub fn unix_secs(&self) -> u64 { self.ns / 1000000000 }
     pub fn unix_ms(&self) -> u64 { self.ns / 1000000 }
     pub fn unix_ns(&self) -> u64 { self.ns }
+    /// earlier から self までの時間。earlier の方が後なら、その差を持つ SystemTimeError
+    pub fn duration_since(&self, earlier: SystemTime) -> Result[Duration, SystemTimeError] {
+        if self.ns >= earlier.ns {
+            Ok(Duration.from_nanos(self.ns - earlier.ns))
+        } else {
+            Err(SystemTimeError { d: Duration.from_nanos(earlier.ns - self.ns) })
+        }
+    }
+    /// この時刻から今までの経過時間（時刻合わせで戻っていれば SystemTimeError）
+    pub fn elapsed(&self) -> Result[Duration, SystemTimeError] { SystemTime.now().duration_since(*self) }
+    pub fn checked_add(&self, d: Duration) -> Option[SystemTime] {
+        match duration_ns(d) {
+            Some(n) => match self.ns.checked_add(n) { Some(x) => Some(SystemTime { ns: x }), None => None }
+            None => None
+        }
+    }
+    pub fn checked_sub(&self, d: Duration) -> Option[SystemTime] {
+        match duration_ns(d) {
+            Some(n) => match self.ns.checked_sub(n) { Some(x) => Some(SystemTime { ns: x }), None => None }
+            None => None
+        }
+    }
+}
+
+impl Add[Duration] for SystemTime {
+    type Output = SystemTime
+    fn add(self, d: Duration) -> SystemTime {
+        match self.checked_add(d) { Some(t) => t, None => panic("overflow when adding duration to system time") }
+    }
+}
+impl Sub[Duration] for SystemTime {
+    type Output = SystemTime
+    fn sub(self, d: Duration) -> SystemTime {
+        match self.checked_sub(d) { Some(t) => t, None => panic("overflow when subtracting duration from system time") }
+    }
+}
+
+/// `SystemTime.duration_since` で、起点の方が後だったときの誤り。`duration()` はその差
+@derive(Debug, Clone, Copy, Eq)
+pub struct SystemTimeError {
+    d: Duration
+}
+
+impl SystemTimeError {
+    pub fn duration(&self) -> Duration { self.d }
+}
+
+impl Display for SystemTimeError {
+    fn fmt(&self, f: &mut Formatter) -> std.fmt.Result { write(f, "second time provided was later than self by {:?}", self.d) }
 }
 
 /// 現在の UNIX 時刻（秒）

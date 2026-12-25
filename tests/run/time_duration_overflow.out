@@ -1,0 +1,4 @@
+None
+panic at <std>/time.tsr:155:61: overflow when subtracting durations
+note: run with `TSR_BACKTRACE=1` to display a backtrace
+[exit 134]

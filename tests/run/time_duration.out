@@ -1,0 +1,10 @@
+1.5s 2.25s 7µs 12ns 0ns
+1.50s 2s      5ms| 1.000s 250ms
+1 500 1500 1500000000 1.5
+5s 1.25s 600ms None
+None 0ns true
+350ms 1.15s 2
+3ms 3s None
+true true 1s None
+true second time provided was later than self by 2s 2s
+[exit 0]

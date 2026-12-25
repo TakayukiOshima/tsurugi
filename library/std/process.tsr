@@ -118,6 +118,12 @@ impl Command {
     pub fn stdin(mut self, data: &[]u8) -> Command { self.input = Vec.from_slice(data); self }
     /// 時間の上限（0 は無制限）。超えたらプロセスグループごと強制終了する
     pub fn timeout_ms(mut self, ms: u64) -> Command { self.timeout_ms = ms; self }
+    /// 時間の上限を Duration で（ミリ秒に切り上げる。0 は無制限）
+    pub fn timeout(mut self, d: std.time.Duration) -> Command {
+        let ms = d.as_millis() + if d.subsec_nanos() % 1000000 != 0 { 1 } else { 0 }
+        self.timeout_ms = if ms > 18446744073709551615 { 18446744073709551615 } else { ms as u64 }
+        self
+    }
     /// 資源の上限（output と start だけが使う）
     pub fn limits(mut self, l: Limits) -> Command { self.limits = l; self }
 

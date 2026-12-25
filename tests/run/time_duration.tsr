@@ -1,0 +1,25 @@
+// std.time の Duration・Instant・SystemTime（§13.9.2）：作り方・読み方・演算・書式・sleep・UNIX_EPOCH
+use std.time.{Duration, Instant, SystemTime, UNIX_EPOCH}
+fn main() {
+    let d = Duration.new(1, 500000000)
+    println("{:?} {:?} {:?} {:?} {:?}", d, Duration.from_millis(2250), Duration.from_micros(7), Duration.from_nanos(12), Duration.ZERO)
+    println("{:.2?} {:.0?} {:>8?}| {:.3?} {:?}", d, Duration.from_millis(1999), Duration.from_millis(5), Duration.from_nanos(1000000001), Duration.from_secs_f64(0.25))
+    println("{} {} {} {} {}", d.as_secs(), d.subsec_millis(), d.as_millis(), d.as_nanos(), d.as_secs_f64())
+    let e = d * 3 + Duration.SECOND - Duration.from_millis(500)
+    println("{:?} {:?} {:?} {:?}", e, e / 4, 2 * Duration.from_millis(300), Duration.from_secs(1).checked_sub(Duration.from_secs(2)))
+    println("{:?} {:?} {}", Duration.MAX.checked_add(Duration.NANOSECOND), Duration.ZERO.saturating_sub(d), d > Duration.SECOND)
+    let total: Duration = Vec.from([Duration.from_millis(100), Duration.from_millis(250)]).into_iter().sum()
+    println("{:?} {:?} {}", total, d.abs_diff(total), Duration.from_secs(3).div_duration_f64(Duration.from_millis(1500)))
+    let mut acc = Duration.ZERO
+    acc += Duration.from_micros(1500)
+    acc *= 2
+    println("{:?} {:?} {:?}", acc, Duration.from_secs(2).mul_f64(1.5), Duration.try_from_secs_f64(-1.0))
+    let start = Instant.now()
+    std.thread.sleep(Duration.from_millis(20))
+    let el = start.elapsed()
+    let later = start + Duration.from_secs(1)
+    println("{} {} {:?} {:?}", el >= Duration.from_millis(20), el < Duration.from_secs(5), later - start, start.checked_duration_since(later))
+    let since = SystemTime.now().duration_since(UNIX_EPOCH).unwrap()
+    let err = UNIX_EPOCH.duration_since(UNIX_EPOCH + Duration.from_secs(2)).unwrap_err()
+    println("{} {} {:?}", since.as_secs() > 1700000000, err, err.duration())
+}
