@@ -206,13 +206,13 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 `default fn` はトレイトの実装の中にだけ書けます。固有の impl・トレイトの宣言・関数には書けません。
 
 ## E2082
-`impl Trait` は自由関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます（§8.13）。引数では匿名の型引数、戻り値では
-中身の型を本体から推論する不透明な型を表します。それ以外（`let` の型注釈・フィールド・トレイトのメソッド・クロージャの引数）では、
-型引数か `Box[dyn Trait]` を使ってください。
+`impl Trait` は自由関数と固有 impl のメソッドの引数と戻り値の型、トレイトのメソッド（宣言と実装）の戻り値の型にだけ書けます
+（§8.13）。引数では匿名の型引数、戻り値では中身の型を本体から推論する不透明な型を表します。それ以外（`let` の型注釈・フィールド・
+トレイトのメソッドの引数・クロージャの引数）では、型引数か `Box[dyn Trait]` を使ってください。
 誤り：
-    trait Shape { fn parts(&self) -> impl Iterator[Item = i32] }
+    trait Sink { fn put(&mut self, x: impl Display) }
 正しい：
-    trait Shape { fn parts(&self) -> Box[dyn Iterator[Item = i32]] }
+    trait Sink { fn put[T: Display](&mut self, x: T) }
 
 ## E2083
 戻り値の `impl Trait` の中身の型は、関数が返す値から推論します。どの経路でも関数自身を呼んだ結果を返すと、中身の型が自分自身を
@@ -327,6 +327,15 @@ static はプログラムの実行時に存在する変数です。コンパイ�
 
 ## E2097
 `@repr(C)` の列挙型の判別値は C の `int`（`i32`）に収まらなければなりません（§3.4.1・§11.5.4）。
+
+## E2098
+トレイトのメソッドの戻り値が `impl Trait` のとき、実装のメソッドの戻り値の型（具体的な型か、実装自身の `impl Trait`）は
+トレイト側の境界を満たさなければなりません（§8.13.1）。
+誤り：
+    trait C { fn items(&self) -> impl Iterator[Item = i32] }
+    impl C for S { fn items(&self) -> Vec[i32] { … } }
+正しい：
+    impl C for S { fn items(&self) -> impl Iterator[Item = i32] { self.v.clone().into_iter() } }
 
 ## E5007
 共用体のフィールドを読む（参照を取る・複合代入を含む）には `unsafe` ブロックが必要です（§3.4a）。

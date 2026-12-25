@@ -1,0 +1,13 @@
+// expect: ok
+// トレイトのメソッドの戻り値の impl Trait：境界を通して使い、実装は具体的な型も返せる（§8.13.1）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+struct Sq
+impl Shape for Sq {
+    fn parts(&self) -> std.ops.Range[i32] { 0..4 }
+}
+fn count[S: Shape](s: &S) -> usize { s.parts().count() }
+fn main() {
+    assert(count(&Sq) == 4)
+}

@@ -123,6 +123,7 @@ typeck-not-object-safe.no-self = メソッド `{ $name }` に `self` の受け�
 typeck-not-object-safe.self-by-value = メソッド `{ $name }` が `self` を値で受け取るためです。トレイトオブジェクトには `&self` か `&mut self` が必要です
 typeck-not-object-safe.generic = メソッド `{ $name }` が型引数を持つためです
 typeck-not-object-safe.uses-self = メソッド `{ $name }` が引数か戻り値の型に `Self` を使うためです
+typeck-not-object-safe.impl-trait = メソッド `{ $name }` が `impl Trait` を返す（中身の型が実装ごとに違う）ためです
 typeck-unsafe-impl-safe-trait = トレイト `{ $trait }` は unsafe ではありません。この impl から `unsafe` を外してください
 typeck-safe-impl-unsafe-trait = トレイト `{ $trait }` の実装は unsafe です。`unsafe impl` と書き、それが健全である理由を `// SAFETY:` コメントに書いてください
 typeck-unsafe-inherent-impl = 固有の impl は `unsafe` にできません
@@ -155,7 +156,7 @@ typeck-unused-must-use-reason = { $reason }
 typeck-unused-must-use-fix = 値を使うか、`let _ =` で明示的に捨ててください
 
 # impl Trait（§8.13）
-typeck-impl-trait-position = `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型にだけ書けます
+typeck-impl-trait-position = `impl Trait` は関数と固有 impl のメソッドの引数と戻り値の型、トレイトのメソッドの戻り値の型にだけ書けます
 typeck-impl-trait-position.note = 代わりに型引数（`[T: Trait]`）かトレイトオブジェクト（`Box[dyn Trait]`）を使ってください
 typeck-impl-trait-no-trait = `impl` にはトレイトを1つ以上書いてください
 typeck-opaque-recursive = `impl Trait` の中身の型を推論できません。関数が自分自身を呼んだ結果を返しています
@@ -199,3 +200,5 @@ typeck-discr-overflow = `{ $variant }` の判別値（前の値 + 1）が `i64` 
 typeck-discr-duplicate = `{ $b }` の判別値 `{ $value }` は `{ $a }` がすでに使っています
     .previous = `{ $a }` がこの値を持ちます
 typeck-discr-repr-c = `{ $variant }` の判別値 `{ $value }` は、`@repr(C)` の列挙型が使う C の `int` に収まりません
+typeck-rpitit-bound = `{ $name }` の戻り値の型 `{ $ty }` は、トレイトの `impl Trait` の境界を満たしません
+    .trait = トレイトのメソッドの戻り値の型がこの境界を求めます

@@ -1,0 +1,8 @@
+container 12
+fixed(3) 6
+[0, 2, 4, 6] fixed(3)
+4
+5
+[20, 30]
+2 2
+[exit 0]

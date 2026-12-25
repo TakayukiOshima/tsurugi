@@ -71,6 +71,8 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
     let mut use_group = false;
     let mut in_closure = false;
     let mut closure_open_just = false;
+    // 直前の字句が文脈上の予約語 `move` か（`move |x| …`）
+    let mut prev_is_move = false;
     // 単独の行の `where` に続く述語の行（`{` まで）は1段下げる
     let mut where_block = false;
     for line in &lines {
@@ -117,6 +119,7 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
         let mut s = "    ".repeat(indent as usize);
         let mut prev: Option<K> = None;
         let mut prev_prev: Option<K> = None;
+        prev_is_move = false;
         for (i, t) in line.iter().enumerate() {
             let k = t.kind;
             let tx = text(t);
@@ -140,7 +143,8 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
             if k == K::Pipe {
                 if in_closure {
                     in_closure = false;
-                } else if !prev.map(is_operand_end).unwrap_or(false) {
+                } else if prev_is_move || !prev.map(is_operand_end).unwrap_or(false) {
+                    // `move |x| …` の `|` もクロージャの引数リストの始まり
                     in_closure = true;
                     closure_open_just = true;
                 }
@@ -180,6 +184,7 @@ pub fn format_source(src: &str, _cfg: &Config) -> Option<String> {
             if !k.is_trivia() {
                 prev_prev = prev;
                 prev = Some(k);
+                prev_is_move = k == K::Ident && tx == "move";
             }
         }
         let last = line.iter().rev().find(|t| !t.kind.is_trivia()).map(|t| t.kind);
@@ -275,5 +280,12 @@ mod tests {
         assert!(a.contains("    if x > 2 { println(\"a\") }"));
         let t = format_source("fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n", &Config::default()).unwrap();
         assert_eq!(t, "fn f(s: &[]u8, g: fn(i32) -> i32) -> [4]u8 { [0u8; 4] }\n");
+    }
+
+    #[test]
+    fn move_closure() {
+        // `move |x| …` の引数リストの内側に空白を入れない
+        let src = "fn f(k: i32) -> i32 {\n    let g = move |x: i32| x + k\n    g(1) | 2\n}\n";
+        assert_eq!(format_source(src, &Config::default()).unwrap(), src);
     }
 }

@@ -1,0 +1,15 @@
+// expect: error E3002
+// 結果は self の借用を保つ（§8.13 の 6）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+struct S { v: Vec[i32] }
+impl Shape for S {
+    fn parts(&self) -> impl Iterator[Item = i32] { self.v.iter().copied() }
+}
+fn main() {
+    let mut s = S { v: Vec.from([1]) }
+    let it = s.parts()
+    s.v.push(2)
+    let _ = it.count()
+}

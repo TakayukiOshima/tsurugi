@@ -1,0 +1,7 @@
+// expect: error E2066
+// impl Trait を返すメソッドを持つトレイトは dyn にできない（§8.13.1）
+trait Shape {
+    fn parts(&self) -> impl Iterator[Item = i32]
+}
+fn f(_s: &dyn Shape) {}
+fn main() {}

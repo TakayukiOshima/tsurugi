@@ -1001,6 +1001,26 @@ impl Tcx {
             fn fold_ty(&mut self, t: &Ty) -> Ty {
                 let t = self.super_fold_ty(t);
                 if let TyKind::Opaque(d, k, s) = t.kind() {
+                    // トレイトのメソッドの `impl Trait`（§8.13.1）：Self が具体的なら、実装のメソッドの戻り値の
+                    // 型の同じ位置の型（実装自身の `impl Trait` ならさらに中身）にする
+                    if self.1 < 32 && self.0.trait_of_method(*d).is_some() && !s.iter().any(|a| matches!(a, GenericArg::Ty(t) if t.has_params() || t.has_infer())) {
+                        let inst = self.0.resolve_instance(*d, s);
+                        if let crate::mono::InstKind::Item(m) = inst.kind {
+                            if m != *d {
+                                if let (Some(tsig), Some(isig)) = (self.0.fn_sigs.get(d), self.0.fn_sigs.get(&m)) {
+                                    let actual = subst(&isig.output, &inst.substs);
+                                    if let Some(pairs) = self.0.match_trait_opaques(*d, &tsig.output, s, &actual) {
+                                        if let Some((_, h)) = pairs.into_iter().find(|(i, _)| i == k) {
+                                            self.1 += 1;
+                                            let r = self.fold_ty(&h);
+                                            self.1 -= 1;
+                                            return r;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if self.1 < 32 {
                         if let Some(h) = self.0.typeck.get(d).and_then(|r| r.opaque_hidden.get(*k as usize)) {
                             let h = subst(h, s);
