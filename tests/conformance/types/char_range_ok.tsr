@@ -1,0 +1,13 @@
+// expect: ok
+// §5.6 項 6a：文字の範囲は反復子で、要素型は char
+fn letters(lo: char, hi: char) -> String {
+    let mut s = String.new()
+    for c in lo..=hi { s.push(c) }
+    s
+}
+fn main() {
+    let a: Vec[char] = ('a'..'d').collect()
+    let b: Option[char] = ('x'..='z').rev().next()
+    let c: Option[char] = ('0'..).nth(5)
+    println("{} {:?} {:?} {:?}", letters('A', 'E'), a, b, c)
+}

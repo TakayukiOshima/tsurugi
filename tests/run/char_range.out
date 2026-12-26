@@ -1,0 +1,15 @@
+abcdefghijklmnopqrstuvwxyz
+['e', 'd', 'c', 'b', 'a']
+26
+(26, Some(26))
+[55294, 55295, 57344, 57345]
+[57344, 55295, 55294]
+(1, Some(1))
+1112064
+xyz
+None
+Some('q') None
+Some(1114110) Some(1114111) None
+0α 1β 2γ 3δ 4ε 
+true
+[exit 0]

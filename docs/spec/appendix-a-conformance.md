@@ -84,6 +84,7 @@
 | §5.11.1 | クロージャの捕捉と借用 | run/closures、closures_methods、conformance/ownership/closure_captures、closure_capture_shared_ref_copy、borrowck-reject/closure_capture_then_mutate、closure_mut_capture_then_read、closure_capture_then_move、move_closure_use_after、closure_mut_capture_immutable、closure_not_mut、two_mut_closures |
 | §5.11.2 | Fn・FnMut・FnOnce | conformance/generics/closure_kind_mismatch、closure_fnonce_as_fnmut、call_fnmut_through_ref、call_fnonce_through_ref、borrowck-reject/fnonce_called_twice |
 | §5.11.3 | 関数ポインタへの変換・寿命・環境の drop | run/closures_fn_ptr、closures_drop、conformance/types/closure_to_fn_ptr、borrowck-reject/closure_escapes_scope、closure_in_loop_dangling、closure_result_borrows_capture、closure_returns_env |
+| §5.6 | 文字の範囲の反復（`'a'..'f'`・`'a'..='z'`・`'a'..`、サロゲートを飛ばす、逆順、size_hint、U+10FFFF を越えるとパニック）、char と整数の混じった範囲、浮動小数点の範囲 | run/char_range、run/char_range_from_overflow_panic、types/char_range_ok、types/char_range_mixed_int、types/float_range_not_iterator |
 | §6.2・§6.5 | パターンの種類・参照に対する束縛 | conformance/patterns/nested_or、string_literals、exhaustive_ranges |
 | §6.4 | 網羅性検査 | conformance/patterns/non_exhaustive、through_reference、ui/non_exhaustive |
 | §6.1 | `let` の反駁不能性、反駁不能な if let の警告 | conformance/patterns/refutable_let、irrefutable_if_let_warns |

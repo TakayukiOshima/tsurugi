@@ -5140,6 +5140,95 @@ impl char {
     /// 1文字の文字列
     pub fn to_string(self) -> String { let mut s = String.new(); s.push(self); s }
 }
+/// 文字の範囲の反復（§13.5）：Unicode スカラー値の順に進み、サロゲート（U+D800〜U+DFFF）を飛ばす
+fn char_succ(c: char) -> char {
+    let v = c as u32
+    let n = if v == 55295u32 { 57344u32 } else { v + 1u32 }
+    match char.from_u32(n) { Some(x) => x, None => panic("overflow in char range") }
+}
+fn char_pred(c: char) -> char {
+    let v = c as u32
+    let n = if v == 57344u32 { 55295u32 } else { v - 1u32 }
+    match char.from_u32(n) { Some(x) => x, None => panic("overflow in char range") }
+}
+/// start 以上 end 未満の文字の数（start <= end のとき）
+fn char_dist(start: char, end: char) -> usize {
+    let a = start as u32
+    let b = end as u32
+    let mut d = (b - a) as usize
+    if a <= 55295u32 && b >= 57344u32 { d = d - 2048 }
+    d
+}
+impl std.iter.Iterator for std.ops.Range[char] {
+    type Item = char
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start >= self.end { return (0, Some(0)) }
+        let d = char_dist(self.start, self.end)
+        (d, Some(d))
+    }
+    fn next(&mut self) -> Option[char] {
+        if self.start < self.end {
+            let v = self.start
+            self.start = char_succ(v)
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.Range[char] {
+    fn next_back(&mut self) -> Option[char] {
+        if self.start < self.end {
+            self.end = char_pred(self.end)
+            Some(self.end)
+        } else {
+            None
+        }
+    }
+}
+impl std.iter.Iterator for std.ops.RangeInclusive[char] {
+    type Item = char
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        if self.start > self.end { return (0, Some(0)) }
+        let d = char_dist(self.start, self.end) + 1
+        (d, Some(d))
+    }
+    fn next(&mut self) -> Option[char] {
+        if self.start > self.end { return None }
+        let v = self.start
+        if v == self.end {
+            if v > '\u{0}' { self.end = char_pred(v) } else { self.start = char_succ(v) }
+        } else {
+            self.start = char_succ(v)
+        }
+        Some(v)
+    }
+}
+impl std.iter.DoubleEndedIterator for std.ops.RangeInclusive[char] {
+    fn next_back(&mut self) -> Option[char] {
+        if self.start > self.end { return None }
+        let v = self.end
+        if v == self.start {
+            if v < '\u{10FFFF}' { self.start = char_succ(v) } else { self.end = char_pred(v) }
+        } else {
+            self.end = char_pred(v)
+        }
+        Some(v)
+    }
+}
+impl std.iter.Iterator for std.ops.RangeFrom[char] {
+    type Item = char
+    fn size_hint(&self) -> (usize, Option[usize]) {
+        let d = char_dist(self.start, '\u{10FFFF}') + 1
+        (d, Some(d))
+    }
+    /// 終わりのない範囲 `c..`：U+10FFFF を越えて進めるとパニックする
+    fn next(&mut self) -> Option[char] {
+        let v = self.start
+        self.start = char_succ(v)
+        Some(v)
+    }
+}
 
 impl std.ops.Add for i8 { type Output = i8; fn add(self, rhs: i8) -> i8 { self + rhs } }
 impl std.ops.AddAssign for i8 { fn add_assign(&mut self, rhs: i8) { *self += rhs } }
